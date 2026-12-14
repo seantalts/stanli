@@ -38,8 +38,8 @@ struct pareto_lccdf_family {
     const double v9 = (x[0] >= 0x0.0p+0) ? 1.0 : 0.0;
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     if (v12 != 0.0) {
-      const double v23 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v23 != 0.0) {
+      const double v19 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v19 != 0.0) {
         reject_scalars(MessageError::Domain, {"pareto_lccdf: Random variable[", "] is ", ", but must be >= 0!"}, {true, false}, {false, false}, {idx, x[0]});
       } else {
       }
@@ -55,9 +55,9 @@ struct pareto_lccdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
     (void)x;
-    return (v25 != 0.0);
+    return (v21 != 0.0);
   }
   static bool check2_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -69,8 +69,8 @@ struct pareto_lccdf_family {
       const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
       const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
       const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-      any |= ((v25 != 0.0)) ? 1 : 0;
+      const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+      any |= ((v21 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -80,10 +80,10 @@ struct pareto_lccdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-    if (v25 != 0.0) {
-      const double v36 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v36 != 0.0) {
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    if (v21 != 0.0) {
+      const double v28 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v28 != 0.0) {
         reject_scalars(MessageError::Domain, {"pareto_lccdf: Scale parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[1]});
       } else {
       }
@@ -99,9 +99,9 @@ struct pareto_lccdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
     (void)x;
-    return (v25 != 0.0);
+    return (v21 != 0.0);
   }
   static bool check3_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -113,8 +113,8 @@ struct pareto_lccdf_family {
       const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
       const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
       const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-      any |= ((v25 != 0.0)) ? 1 : 0;
+      const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+      any |= ((v21 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -124,10 +124,10 @@ struct pareto_lccdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-    if (v25 != 0.0) {
-      const double v36 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v36 != 0.0) {
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    if (v21 != 0.0) {
+      const double v28 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v28 != 0.0) {
         reject_scalars(MessageError::Domain, {"pareto_lccdf: Shape parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[2]});
       } else {
       }
@@ -201,31 +201,31 @@ struct pareto_lccdf_family {
     (void)pre;
     (void)act;
     const double v7 = (x[0] <= x[1]) ? 1.0 : 0.0;
-    const double v12 = (v7 != 0.0) ? x[1] : x[0];
-    const double v13 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[1]);
-    const double v14 = ir::unary_value_of<(ir::UnaryOp)2>(0u, v12);
-    const double v15 = ir::binary_value_of<(ir::BinaryOp)1>(v13, v14);
-    const double v16 = ir::binary_value_of<(ir::BinaryOp)2>(x[2], v15);
-    const double v23 = (v7 != 0.0) ? 0x0.0p+0 : v16;
+    const double v10 = (v7 != 0.0) ? x[1] : x[0];
+    const double v11 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[1]);
+    const double v12 = ir::unary_value_of<(ir::UnaryOp)2>(0u, v10);
+    const double v13 = ir::binary_value_of<(ir::BinaryOp)1>(v11, v12);
+    const double v14 = ir::binary_value_of<(ir::BinaryOp)2>(x[2], v13);
+    const double v19 = (v7 != 0.0) ? 0x0.0p+0 : v14;
     if constexpr (kGrad) {
-      double a23 = 0.0;
-      a23 += 1.0;
-      const double v26 = (v7 != 0.0) ? 0x0.0p+0 : a23;
-      const double v27 = ir::binary_value_of<(ir::BinaryOp)2>(v26, v15);
-      const double v28 = ir::binary_value_of<(ir::BinaryOp)2>(v26, x[2]);
-      const double v29 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v28);
-      const double v30 = ir::binary_value_of<(ir::BinaryOp)3>(v29, v12);
-      const double v31 = ir::binary_value_of<(ir::BinaryOp)3>(v28, x[1]);
-      const double v33 = (v7 != 0.0) ? v30 : 0x0.0p+0;
-      const double v34 = ir::binary_value_of<(ir::BinaryOp)0>(v31, v33);
-      const double v36 = (v7 != 0.0) ? 0x0.0p+0 : v30;
-      g[2] += v27;
-      g[1] += v34;
-      g[0] += v36;
+      double a19 = 0.0;
+      a19 += 1.0;
+      const double v22 = (v7 != 0.0) ? 0x0.0p+0 : a19;
+      const double v23 = ir::binary_value_of<(ir::BinaryOp)2>(v22, v13);
+      const double v24 = ir::binary_value_of<(ir::BinaryOp)2>(v22, x[2]);
+      const double v25 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v24);
+      const double v26 = ir::binary_value_of<(ir::BinaryOp)3>(v25, v10);
+      const double v27 = ir::binary_value_of<(ir::BinaryOp)3>(v24, x[1]);
+      const double v29 = (v7 != 0.0) ? v26 : 0x0.0p+0;
+      const double v30 = ir::binary_value_of<(ir::BinaryOp)0>(v27, v29);
+      const double v32 = (v7 != 0.0) ? 0x0.0p+0 : v26;
+      g[2] += v23;
+      g[1] += v30;
+      g[0] += v32;
     } else {
       (void)g;
     }
-    return v23;
+    return v19;
   }
   template <bool kGrad>
   static void v0_block(const double* const* xb, const double* pre,
@@ -235,42 +235,42 @@ struct pareto_lccdf_family {
     (void)gb;
     (void)act;
     alignas(64) double v7[kB];
+    alignas(64) double v10[kB];
+    alignas(64) double v11[kB];
     alignas(64) double v12[kB];
     alignas(64) double v13[kB];
-    alignas(64) double v14[kB];
-    alignas(64) double v15[kB];
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       v7[i] = (xb[0][i] <= xb[1][i]) ? 1.0 : 0.0;
-      v12[i] = (v7[i] != 0.0) ? xb[1][i] : xb[0][i];
+      v10[i] = (v7[i] != 0.0) ? xb[1][i] : xb[0][i];
     }
-    block_log(xb[1], v13, nb);
-    block_log(v12, v14, nb);
+    block_log(xb[1], v11, nb);
+    block_log(v10, v12, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      v15[i] = ir::binary_value_of<(ir::BinaryOp)1>(v13[i], v14[i]);
-      const double v16 = ir::binary_value_of<(ir::BinaryOp)2>(xb[2][i], v15[i]);
-      const double v23 = (v7[i] != 0.0) ? 0x0.0p+0 : v16;
-      lpb[i] = v23;
+      v13[i] = ir::binary_value_of<(ir::BinaryOp)1>(v11[i], v12[i]);
+      const double v14 = ir::binary_value_of<(ir::BinaryOp)2>(xb[2][i], v13[i]);
+      const double v19 = (v7[i] != 0.0) ? 0x0.0p+0 : v14;
+      lpb[i] = v19;
     }
     if constexpr (kGrad) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         double g[kArgs] = {};
-        double a23 = 0.0;
-        a23 += 1.0;
-        const double v26 = (v7[i] != 0.0) ? 0x0.0p+0 : a23;
-        const double v27 = ir::binary_value_of<(ir::BinaryOp)2>(v26, v15[i]);
-        const double v28 = ir::binary_value_of<(ir::BinaryOp)2>(v26, xb[2][i]);
-        const double v29 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v28);
-        const double v30 = ir::binary_value_of<(ir::BinaryOp)3>(v29, v12[i]);
-        const double v31 = ir::binary_value_of<(ir::BinaryOp)3>(v28, xb[1][i]);
-        const double v33 = (v7[i] != 0.0) ? v30 : 0x0.0p+0;
-        const double v34 = ir::binary_value_of<(ir::BinaryOp)0>(v31, v33);
-        const double v36 = (v7[i] != 0.0) ? 0x0.0p+0 : v30;
-        g[2] += v27;
-        g[1] += v34;
-        g[0] += v36;
+        double a19 = 0.0;
+        a19 += 1.0;
+        const double v22 = (v7[i] != 0.0) ? 0x0.0p+0 : a19;
+        const double v23 = ir::binary_value_of<(ir::BinaryOp)2>(v22, v13[i]);
+        const double v24 = ir::binary_value_of<(ir::BinaryOp)2>(v22, xb[2][i]);
+        const double v25 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v24);
+        const double v26 = ir::binary_value_of<(ir::BinaryOp)3>(v25, v10[i]);
+        const double v27 = ir::binary_value_of<(ir::BinaryOp)3>(v24, xb[1][i]);
+        const double v29 = (v7[i] != 0.0) ? v26 : 0x0.0p+0;
+        const double v30 = ir::binary_value_of<(ir::BinaryOp)0>(v27, v29);
+        const double v32 = (v7[i] != 0.0) ? 0x0.0p+0 : v26;
+        g[2] += v23;
+        g[1] += v30;
+        g[0] += v32;
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }

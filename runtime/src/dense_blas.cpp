@@ -28,8 +28,8 @@ void dtrtri_(const char* uplo, const char* diag, const int* n, double* a,
 // one gave the right inverse in every call that we tested, though with
 // threads not always the single-threaded bits. The symbol exists
 // from macOS 13.3, so it is a weak import and the library still loads on
-// macOS 11. Only accelerated ops call it, and pass_dense_blas gives ops
-// those opcodes only where BLASSetThreading exists (macOS 15 and later).
+// macOS 11. Only accelerated kernel paths call it, and those paths are active
+// only where BLASSetThreading exists (macOS 15 and later).
 void dpotri_new(const char* uplo, const int* n, double* a, const int* lda,
                 int* info) __asm("_dpotri$NEWLAPACK")
     __attribute__((weak_import));
@@ -50,8 +50,8 @@ void dsymm_(const char* side, const char* uplo, const int* m, const int* n,
 
 namespace stanli {
 
-#ifdef STANLI_ACCELERATE
 namespace blas {
+#ifdef STANLI_ACCELERATE
 namespace {
 
 std::atomic<uint64_t> g_calls{0};
@@ -96,6 +96,16 @@ const Thresholds& thresholds() {
       /*glm_min_cols=*/16,
   };
   return t;
+}
+
+bool active() {
+#ifdef STANLI_NO_DEBUG_SWITCHES
+  static const bool on =
+      accelerated_kernels_enabled(blas_thread_control_available());
+  return on;
+#else
+  return accelerated_kernels_active();
+#endif
 }
 
 uint64_t call_count() { return g_calls.load(std::memory_order_relaxed); }
@@ -197,11 +207,34 @@ void symm_lower_left(int64_t m, int64_t n, double alpha, const double* s,
   dsymm_(&side, &lo, &im, &in, &alpha, s, &is, b, &ib, &beta, c, &ic);
 }
 
-}  // namespace blas
 #endif
 
+bool prefers_direct_normal_glm(int64_t rows, int64_t cols, bool y_active,
+                               bool x_active, bool beta_active) {
+#ifdef STANLI_ACCELERATE
+  if (y_active || x_active || !beta_active) return false;
+  const Thresholds& t = thresholds();
+  return rows >= t.glm_min_rows && cols >= t.glm_min_cols &&
+         accelerated_kernels_active();
+#else
+  (void)rows;
+  (void)cols;
+  (void)y_active;
+  (void)x_active;
+  (void)beta_active;
+  return false;
+#endif
+}
+
+}  // namespace blas
+
 bool accelerated_kernels_active() {
-  return accelerated_kernels_active(blas_thread_control_available());
+#ifdef STANLI_ACCELERATE
+  static const bool has_thread_control = blas_thread_control_available();
+  return accelerated_kernels_active(has_thread_control);
+#else
+  return false;
+#endif
 }
 
 bool accelerated_kernels_active(bool thread_control_available) {

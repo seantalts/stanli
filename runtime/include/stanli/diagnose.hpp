@@ -122,6 +122,19 @@ FitDiagnostics diagnose(const DrawSet& d,
                         const std::vector<ParamSummary>& summary,
                         const double* stats, int max_depth);
 
+// Whole-fit diagnostics computed directly from `d`, without computing the
+// summary statistics that diagnostics do not use (mean, sd, quantiles, MCSE).
+// Produces the exact same FitDiagnostics as diagnose(d, summarize(d, names),
+// stats, max_depth).
+FitDiagnostics diagnose_draws(const DrawSet& d,
+                              const std::vector<std::string>& names,
+                              const double* stats, int max_depth);
+
+// Overload reading parameter names from a C array of `d.n_cols` pointers
+// (each entry may be null, treated as empty; `names` itself may be null).
+FitDiagnostics diagnose_draws(const DrawSet& d, const char* const* names,
+                              const double* stats, int max_depth);
+
 // stansummary's table. Column widths adapt to the data.
 std::string format_summary(const std::vector<ParamSummary>& s);
 

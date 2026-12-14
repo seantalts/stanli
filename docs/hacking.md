@@ -208,8 +208,8 @@ Step by step:
    programs then go through `run_stanlir_passes`: dead-code removal,
    splitting of target sums, store forwarding, constant folding and
    loop-invariant hoisting, common-subexpression elimination, the fusion
-   of a GP covariance kernel with the jitter on its diagonal, shared
-   eigendecompositions and the selection of Accelerate kernels. `log_prob`
+   of a GP covariance kernel with the jitter on its diagonal, and shared
+   eigendecompositions. `log_prob`
    then gets the fused GLM pass
    ([`stanlir_fuse_glm.cpp`](../runtime/src/stanlir_fuse_glm.cpp)), and,
    when the build has no JIT or `STANLI_DISABLE_JIT` is set, a pass that
@@ -963,12 +963,12 @@ prints a notice, then is ignored, in an OFF build.
 
 On macOS, `STANLI_ACCELERATE` (on by default on Apple silicon, off by
 default on Intel Macs, unavailable on other systems) links Apple's
-Accelerate framework. A StanLIR pass (`pass_dense_blas`) gives a
-matrix product, a matrix-vector product with data, a Cholesky factor, a
-`multi_normal_cholesky` with data `y` and `mu`, a `multi_normal` of one
-vector with an active covariance, or a `normal_id_glm` with data `y` and `X`
-and an active `beta` an accelerated kernel when the call is at least as large
-as that operation's threshold; the kernel then calls BLAS or LAPACK. Every smaller call runs the same code as a build with
+Accelerate framework. The six canonical dense kernels (matrix product,
+matrix-vector product with data, Cholesky factor, `multi_normal_cholesky` with
+data `y` and `mu`, `multi_normal` of one vector with an active covariance, and
+`normal_id_glm` with data `y` and `X` and an active `beta`) dispatch directly
+to BLAS or LAPACK when the call is at least as large as that operation's
+threshold. Every smaller call runs the same code as a build with
 `-DSTANLI_ACCELERATE=OFF`, and so do Linux, Windows and the browser builds.
 The thresholds and the sweep behind them are in
 [`notes/performance/2026-11-26-accelerate-thresholds.md`](../notes/performance/2026-11-26-accelerate-thresholds.md).
@@ -996,14 +996,14 @@ rounding level ([the thresholds note](../notes/performance/2026-11-26-accelerate
 so with `parallel_blas` on, results can differ by rounding from those with
 it off, and with the number of chains that run in parallel. The
 compiled program carries the option (`ModelProgram::parallel_blas`). On
-macOS 11 to 14, which lack `BLASSetThreading`, the selection pass keeps
-every call on the plain kernels (`kAccelerateWithoutThreadControl` in
+macOS 11 to 14, which lack `BLASSetThreading`, the canonical kernels stay
+on their plain paths (`kAccelerateWithoutThreadControl` in
 `runtime/include/stanli/dense_blas.hpp`), so those systems get no speedup
 and the results of a build without the option. In a build with developer
-switches, `STANLI_NO_ACCELERATE` keeps every call on the plain kernels and
+switches, `STANLI_NO_ACCELERATE` keeps every call on the plain paths and
 `STANLI_PERFORMANCE_CORES` sets the core count that `parallel_blas` uses.
-`stanli_accelerated_kernels()` in the C API says whether the pass can
-select the accelerated kernels in this process. Where it cannot,
+`stanli_accelerated_kernels()` in the C API says whether the canonical
+kernels dispatch to Accelerate in this process. Where it cannot,
 `test_blas_chains_*` and `test_blas_determinism_parallel_blas` skip, and
 `test_blas_determinism_parallel_blas_plain` checks instead that
 `parallel_blas` leaves the gradient's bits unchanged. These tests fail

@@ -39,12 +39,9 @@ STANLI_STDLIB_CDF_LIST_A(STANLI_CHECK_STDLIB_CDF)
 
 void register_stdlib_cdf_a_kernels() {
 #define STANLI_REGISTER_STDLIB_CDF(code, fn, n)                                \
-  register_kernel(                                                             \
-      code,                                                                    \
-      with_cached_micro(Kernel{stdlib::density_fwd<stdlib::fn##_family>,       \
+  register_kernel(code, Kernel{stdlib::density_fwd<stdlib::fn##_family>,       \
                                dens::density_bwd<n>, dens::density_scratch<n>, \
-                               nullptr, backward_reads_none},                  \
-                        dens::density_micro<n>));
+                               nullptr, backward_reads_none});
   STANLI_STDLIB_CDF_LIST_A(STANLI_REGISTER_STDLIB_CDF)
 #undef STANLI_REGISTER_STDLIB_CDF
 }

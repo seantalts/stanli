@@ -128,6 +128,7 @@ static __typeof__(stanli_thread_safe)* p_thread_safe;
 static __typeof__(stanli_resume_size)* p_resume_size;
 static __typeof__(stanli_build_id)* p_build_id;
 static __typeof__(stanli_bridgestan_data)* p_bridgestan_data;
+static __typeof__(stanli_model_bridgestan_data)* p_model_bridgestan_data;
 static __typeof__(stanli_n_unconstrained)* p_n_unconstrained;
 static __typeof__(stanli_grad_err)* p_grad_err;
 static __typeof__(stanli_hessian_with_poll)* p_hessian_with_poll;
@@ -402,6 +403,7 @@ SEXP stanli_bridge_load(SEXP path) {
   BIND("stanli_resume_size", p_resume_size);
   BIND("stanli_build_id", p_build_id);
   BIND("stanli_bridgestan_data", p_bridgestan_data);
+  BIND_OPTIONAL("stanli_model_bridgestan_data", p_model_bridgestan_data);
   BIND("stanli_n_unconstrained", p_n_unconstrained);
   BIND("stanli_grad_err", p_grad_err);
   BIND("stanli_hessian_with_poll", p_hessian_with_poll);
@@ -735,6 +737,34 @@ SEXP stanli_r_build_id(void) {
   require_loaded();
   return ScalarString(mkCharCE(p_build_id(), CE_UTF8));
 }
+typedef struct {
+  char* text;
+  size_t len;
+} owned_utf8_string;
+
+static SEXP owned_utf8_to_sexp_body(void* data) {
+  const owned_utf8_string* s = (const owned_utf8_string*)data;
+  return ScalarString(mkCharLenCE(s->text, (int)s->len, CE_UTF8));
+}
+
+static void owned_utf8_cleanup(void* data) {
+  owned_utf8_string* s = (owned_utf8_string*)data;
+  if (s->text != NULL) {
+    p_string_free(s->text);
+    s->text = NULL;
+  }
+}
+
+static SEXP take_owned_utf8(char* text) {
+  const size_t len = strlen(text);
+  if (len > (size_t)INT_MAX) {
+    p_string_free(text);
+    error("bridgestan_data payload exceeds R's maximum string length");
+  }
+  owned_utf8_string s = {text, len};
+  return R_ExecWithCleanup(owned_utf8_to_sexp_body, &s, owned_utf8_cleanup, &s);
+}
+
 SEXP stanli_r_bridgestan_data(SEXP data, SEXP mir, SEXP name) {
   require_loaded();
   char err[8192] = {0};
@@ -743,10 +773,29 @@ SEXP stanli_r_bridgestan_data(SEXP data, SEXP mir, SEXP name) {
                                     Rf_translateCharUTF8(STRING_ELT(name, 0)),
                                     err, sizeof err);
   if (payload == NULL) error("%s", err[0] ? err : "bridgestan_data failed");
-  SEXP result = PROTECT(ScalarString(mkCharCE(payload, CE_UTF8)));
-  p_string_free(payload);
-  UNPROTECT(1);
-  return result;
+  return take_owned_utf8(payload);
+}
+
+SEXP stanli_r_model_bridgestan_data(SEXP m, SEXP data, SEXP mir, SEXP name,
+                                    SEXP is_whitened) {
+  require_loaded();
+  char err[8192] = {0};
+  const char* data_s = Rf_translateCharUTF8(STRING_ELT(data, 0));
+  const char* mir_s = Rf_translateCharUTF8(STRING_ELT(mir, 0));
+  const char* name_s = Rf_translateCharUTF8(STRING_ELT(name, 0));
+  char* payload = NULL;
+  if (p_model_bridgestan_data != NULL) {
+    payload = p_model_bridgestan_data(model_ptr(m), data_s, mir_s, name_s, err,
+                                      sizeof err);
+  } else if (asLogical(is_whitened) == TRUE) {
+    error(
+        "this stanli runtime does not support bridgestan_data() on a "
+        "whitened model. " OLDER_RUNTIME_ADVICE);
+  } else {
+    payload = p_bridgestan_data(data_s, mir_s, name_s, err, sizeof err);
+  }
+  if (payload == NULL) error("%s", err[0] ? err : "bridgestan_data failed");
+  return take_owned_utf8(payload);
 }
 
 SEXP stanli_r_n_unconstrained(SEXP m) {
@@ -1615,20 +1664,35 @@ static SEXP transpose_draws_3d(double* src, int64_t nchain, int64_t rows,
   return transpose_draws_3d_free(src, nchain, rows, ncol, NULL, ncol);
 }
 
-static double* transpose_3d_to_packed(const double* src, int64_t nchain,
-                                      int64_t rows, int64_t ncol) {
+static double* try_transpose_3d_to_packed(const double* src, int64_t nchain,
+                                          int64_t rows, int64_t ncol) {
   const size_t total = (size_t)(nchain * rows * ncol);
   double* dst = (double*)malloc((total > 0 ? total : 1) * sizeof(double));
-  if (dst == NULL) error("stanli: out of memory");
+  if (dst == NULL) return NULL;
   const int64_t rc = rows * nchain;
+  const int64_t kBlock = 32;
   for (int64_t c = 0; c < nchain; ++c) {
     double* chain_dst = dst + c * rows * ncol;
-    for (int64_t d = 0; d < rows; ++d) {
-      double* row_dst = chain_dst + d * ncol;
-      const int64_t base = d + c * rows;
-      for (int64_t k = 0; k < ncol; ++k) row_dst[k] = src[base + k * rc];
+    const double* chain_src = src + c * rows;
+    for (int64_t kb = 0; kb < ncol; kb += kBlock) {
+      const int64_t ke = kb + kBlock < ncol ? kb + kBlock : ncol;
+      for (int64_t db = 0; db < rows; db += kBlock) {
+        const int64_t de = db + kBlock < rows ? db + kBlock : rows;
+        for (int64_t k = kb; k < ke; ++k) {
+          const double* col_src = chain_src + k * rc;
+          for (int64_t d = db; d < de; ++d)
+            chain_dst[d * ncol + k] = col_src[d];
+        }
+      }
     }
   }
+  return dst;
+}
+
+static double* transpose_3d_to_packed(const double* src, int64_t nchain,
+                                      int64_t rows, int64_t ncol) {
+  double* dst = try_transpose_3d_to_packed(src, nchain, rows, ncol);
+  if (dst == NULL) error("stanli: out of memory");
   return dst;
 }
 
@@ -1856,24 +1920,44 @@ SEXP stanli_r_diagnose(SEXP draws, SEXP dims, SEXP names, SEXP stats,
   const int64_t nchain = INTEGER(dims)[0];
   const int64_t ndraw = INTEGER(dims)[1];
   const int64_t ncol = INTEGER(dims)[2];
+  if (XLENGTH(names) < ncol)
+    error("stanli: names length (%lld) is less than column count (%lld)",
+          (long long)XLENGTH(names), (long long)ncol);
   const char** nm = (const char**)R_alloc((size_t)ncol, sizeof(const char*));
   for (int64_t i = 0; i < ncol; ++i) nm[i] = CHAR(STRING_ELT(names, i));
   const int64_t n_sampler_cols = p_n_sampler_columns();
   double* packed_draws =
-      transpose_3d_to_packed(REAL(draws), nchain, ndraw, ncol);
+      try_transpose_3d_to_packed(REAL(draws), nchain, ndraw, ncol);
+  if (packed_draws == NULL) error("stanli: out of memory");
   double* packed_stats =
-      transpose_3d_to_packed(REAL(stats), nchain, ndraw, n_sampler_cols);
-  const int64_t need =
-      p_diagnose_text(packed_draws, nchain, ndraw, ncol, nm, packed_stats,
-                      asInteger(max_depth), NULL, 0);
-  char* buf = (char*)malloc((size_t)(need > 0 ? need : 1));
+      try_transpose_3d_to_packed(REAL(stats), nchain, ndraw, n_sampler_cols);
+  if (packed_stats == NULL) {
+    free(packed_draws);
+    error("stanli: out of memory");
+  }
+  const int depth = asInteger(max_depth);
+  size_t cap = 65536;
+  char* buf = (char*)malloc(cap);
   if (buf == NULL) {
     free(packed_draws);
     free(packed_stats);
     error("stanli: out of memory");
   }
-  p_diagnose_text(packed_draws, nchain, ndraw, ncol, nm, packed_stats,
-                  asInteger(max_depth), buf, (size_t)(need > 0 ? need : 1));
+  buf[0] = '\0';
+  const int64_t need = p_diagnose_text(packed_draws, nchain, ndraw, ncol, nm,
+                                       packed_stats, depth, buf, cap);
+  if (need > (int64_t)cap) {
+    char* grown = (char*)realloc(buf, (size_t)need);
+    if (grown == NULL) {
+      free(buf);
+      free(packed_draws);
+      free(packed_stats);
+      error("stanli: out of memory");
+    }
+    buf = grown;
+    p_diagnose_text(packed_draws, nchain, ndraw, ncol, nm, packed_stats, depth,
+                    buf, (size_t)need);
+  }
   free(packed_draws);
   free(packed_stats);
   SEXP out = PROTECT(mkString(buf));

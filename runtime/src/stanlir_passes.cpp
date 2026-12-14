@@ -24,14 +24,12 @@
 // the adjoint of a loop-invariant scalar that a vectorized loop reads on
 // every trip, or of an element that it gathers on two trips
 // (pass_vectorize_for_interp).
-#include <stanli/dense_blas.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet_unary.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stanli_jit.h>
 #include <stanli/stanlir_core.hpp>
-#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include "stanlir_passes_internal.hpp"
 
@@ -419,6 +417,9 @@ const FnInfo& AnalysisCache::info(bool activity) {
   }
   // Facts about constants are cached per pass, which may read other data.
   info_->facts.clear();
+  info_->guard_kind.clear();
+  info_->prev_guard.clear();
+  info_->guard_region_len.clear();
   return *info_;
 }
 }  // namespace pass_detail
@@ -2092,6 +2093,44 @@ bool goal_by_op(const Module& m, const FnInfo& I, const Op& guard, ValueId x,
              : call_kernel_implies_goal(m, I, guard, x, g);
 }
 
+// The ops that prove_at reads as guards (FnInfo::guard_kind), and for each
+// op the last guard at or before it in its region (FnInfo::prev_guard), so
+// that the walk up from a point visits only guards: an If whose arm rejects
+// costs a scan of the arm once, not once per query.
+constexpr uint8_t kGuardArm0Rejects = 1, kGuardArm1Rejects = 2, kGuardOp = 4;
+
+uint8_t guard_kind_of(const Module& m, const Op& op) {
+  if (op.kind == OpKind::If && op.n_in == 1 && op.n_regions == 2)
+    return (
+        uint8_t)((region_always_rejects(m, op.region_id(0)) ? kGuardArm0Rejects
+                                                            : 0) |
+                 (region_always_rejects(m, op.region_id(1)) ? kGuardArm1Rejects
+                                                            : 0));
+  if ((op.kind == OpKind::For && op.n_out == 0 && op.n_regions == 1) ||
+      op.kind == OpKind::CallKernel)
+    return kGuardOp;
+  return 0;
+}
+
+void guard_index(const Module& m, const FnInfo& I) {
+  if (!I.prev_guard.empty() || I.ops.empty()) return;
+  I.guard_kind.assign(m.num_ops(), 0);
+  I.prev_guard.assign(m.num_ops(), -1);
+  I.guard_region_len.assign(m.regions.size(), UINT32_MAX);
+  for (RegionId r : I.regions) {
+    int32_t last = -1;
+    const auto& rops = m.region(r).ops;
+    I.guard_region_len[r.v] = (uint32_t)rops.size();
+    for (uint32_t p = 0; p < rops.size(); ++p) {
+      const Op op = m.op(rops[p]);
+      const uint8_t kind = guard_kind_of(m, op);
+      I.guard_kind[rops[p].v] = kind;
+      if (kind) last = (int32_t)p;
+      I.prev_guard[rops[p].v] = last;
+    }
+  }
+}
+
 // With hoist_root and hoist_to, the walk up from `at` continues at hoist_to
 // when it leaves hoist_root, as it will once hoist_root moves there. A region
 // of more than 256 ops is searched only 64 ops back from `at`.
@@ -2121,6 +2160,7 @@ bool prove_at(const Module& m, const FnInfo& I, OpId at, ValueId x,
     }
     return false;
   };
+  guard_index(m, I);
   RegionId cur_r = I.op_region[at.v];
   uint32_t cur_pos = I.op_pos[at.v];
   for (int guard = 0; cur_r.valid() && guard < 16; ++guard) {
@@ -2128,19 +2168,35 @@ bool prove_at(const Module& m, const FnInfo& I, OpId at, ValueId x,
     const uint32_t end_p = std::min<uint32_t>(cur_pos, (uint32_t)rops.size());
     const uint32_t start_p =
         (rops.size() > 256 && end_p > 64) ? (end_p - 64) : 0u;
-    for (uint32_t p = end_p; p > start_p; --p) {
-      const Op g_op = m.op(rops[p - 1]);
-      if (g_op.kind == OpKind::If && g_op.n_in == 1 && g_op.n_regions == 2) {
-        const ValueId cond = m.in(g_op, 0);
-        if (region_always_rejects(m, g_op.region_id(0)) && by_cond(cond, false))
-          return true;
-        if (region_always_rejects(m, g_op.region_id(1)) && by_cond(cond, true))
-          return true;
-      } else if ((g_op.kind == OpKind::For && g_op.n_out == 0 &&
-                  g_op.n_regions == 1) ||
-                 g_op.kind == OpKind::CallKernel) {
-        if (by_op(g_op)) return true;
+    bool indexed = cur_r.v < I.guard_region_len.size() &&
+                   I.guard_region_len[cur_r.v] == rops.size();
+    for (uint32_t p = end_p; p > start_p;) {
+      uint8_t kind = 0;
+      indexed = indexed && rops[p - 1].v < I.prev_guard.size();
+      if (indexed) {
+        const int32_t g = I.prev_guard[rops[p - 1].v];
+        if (g < (int32_t)start_p) break;
+        if (g >= (int32_t)p) {
+          indexed = false;
+          continue;
+        }
+        p = (uint32_t)g;
+        kind = rops[p].v < I.guard_kind.size() ? I.guard_kind[rops[p].v] : 0;
+        if (!kind) continue;
+      } else {
+        // A region that changed after guard_index: classify each op.
+        kind = guard_kind_of(m, m.op(rops[--p]));
+        if (!kind) continue;
       }
+      const OpId g_oi = rops[p];
+      const Op g_op = m.op(g_oi);
+      if (kind & kGuardOp) {
+        if (by_op(g_op)) return true;
+        continue;
+      }
+      const ValueId cond = m.in(g_op, 0);
+      if ((kind & kGuardArm0Rejects) && by_cond(cond, false)) return true;
+      if ((kind & kGuardArm1Rejects) && by_cond(cond, true)) return true;
     }
     const OpId owner = I.region_owner[cur_r.v];
     if (!owner.valid()) break;
@@ -3192,6 +3248,41 @@ int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
             // pow's pullback t * y * b / x is not exactly t.
             if (const_all(m, I, b, 1.0) && may_regroup(I, a)) forward_to(y, a);
             break;
+          case BinaryOp::Fmax:
+          case BinaryOp::Fmin: {
+            // fmax(x, c) and fmin(x, c) against a scalar constant c that is
+            // neither 0 nor NaN are Select(Cmp(x, c), x, c): a NaN x gives c,
+            // and no signed zero can tie, so the value is binary_value's.
+            // The comparison is strict where extremum_rule hands a tie to c
+            // (law 0, or x the second operand of a law-1 op) and not where
+            // it hands it to x, so the adjoint routes as the op's rule did.
+            // Every engine runs the Select inline, where it called the
+            // runtime for the op and for its pullback.
+            if (len(m, y) != 1 || len(m, a) != 1 || len(m, b) != 1 ||
+                m.type(y).elem != Elem::F64 || (op.flags & kEffect))
+              break;
+            const bool is_max = (BinaryOp)op.sub == BinaryOp::Fmax;
+            for (int side = 0; side < 2; ++side) {
+              const ValueId c = side == 0 ? b : a, x = side == 0 ? a : b;
+              double cv = 0.0;
+              if (!const_scalar(m, I, c, &cv) || std::isnan(cv) || cv == 0.0)
+                continue;
+              if (m.type(x).elem != Elem::F64) break;
+              const bool tie_to_x = side == 0 ? op.law == 1 : op.law != 1;
+              const CmpOp cmp = is_max ? (tie_to_x ? CmpOp::Ge : CmpOp::Gt)
+                                       : (tie_to_x ? CmpOp::Le : CmpOp::Lt);
+              Type b1 = Type::scalar();
+              b1.elem = Elem::I1;
+              const ValueId wins = add_value(m, b1);
+              const OpId op1 =
+                  add_op(m, OpKind::Cmp, (uint16_t)cmp, {x, c}, {wins});
+              const OpId op2 = add_op(m, OpKind::Select, 0, {wins, x, c}, {y});
+              two_op_replace.push_back({oi, op1, op2});
+              ++n;
+              break;
+            }
+            break;
+          }
           case BinaryOp::IAdd:
             if (const_all(m, I, b, 0.0) && forward_to(y, a)) break;
             if (const_all(m, I, a, 0.0)) forward_to(y, b);
@@ -4101,13 +4192,16 @@ int fold_constants(Module& m, uint32_t fn_idx, AnalysisCache& C,
       uint8_t k = 0;
       if (op.kind != OpKind::Yield && foldable_op(op)) {
         k = 1;
-        for (ValueId v : all_reads(m, op)) {
-          const uint8_t kv = kind[v.v];
-          if (kv == 0) {
-            k = 0;
-            break;
-          }
-          k = std::max(k, kv);
+        const auto read = [&](ValueId v) {
+          k = kind[v.v] == 0 ? 0 : std::max(k, kind[v.v]);
+          return k != 0;
+        };
+        if (is_control(op.kind)) {
+          for (ValueId v : all_reads(m, op))
+            if (!read(v)) break;
+        } else {
+          for (int j = 0; j < op.n_in; ++j)
+            if (!read(m.in(op, j))) break;
         }
       }
       if (k) {
@@ -4122,14 +4216,17 @@ int fold_constants(Module& m, uint32_t fn_idx, AnalysisCache& C,
   visit(m.functions[fn_idx].body);
   if (candidates.empty()) return 0;
 
-  std::unordered_set<uint32_t> ok;
+  // ok: the candidates that folded, by op.
+  vector<uint8_t> ok(m.num_ops(), 0);
+  size_t n_ok = 0;
   vector<vector<double>> values(candidates.size());
   {
     vector<OpId> all = sources;
     all.insert(all.end(), candidates.begin(), candidates.end());
     FoldEvaluator ev(m, data, all);
     if (ev.run(all)) {
-      for (OpId oi : candidates) ok.insert(oi.v);
+      for (OpId oi : candidates) ok[oi.v] = 1;
+      n_ok = candidates.size();
     } else {
       // Some op throws on these values: run them one at a time, skipping
       // those that read a value that could not be computed.
@@ -4141,7 +4238,8 @@ int fold_constants(Module& m, uint32_t fn_idx, AnalysisCache& C,
         for (ValueId v : all_reads(m, op))
           if (failed.count(v.v)) deps = false;
         if (deps && ev.run({oi})) {
-          ok.insert(oi.v);
+          ok[oi.v] = 1;
+          ++n_ok;
           continue;
         }
         for (int j = 0; j < op.n_out; ++j) failed.insert(m.out(op, j).v);
@@ -4149,7 +4247,7 @@ int fold_constants(Module& m, uint32_t fn_idx, AnalysisCache& C,
     }
     for (size_t c = 0; c < candidates.size(); ++c) {
       const OpId oi = candidates[c];
-      if (!ok.count(oi.v)) continue;
+      if (!ok[oi.v]) continue;
       const Op op = m.op(oi);
       for (int j = 0; j < op.n_out; ++j) {
         const ValueId y = m.out(op, j);
@@ -4158,33 +4256,33 @@ int fold_constants(Module& m, uint32_t fn_idx, AnalysisCache& C,
       }
     }
   }
-  if (ok.empty()) return 0;
+  if (n_ok == 0) return 0;
 
   // A folded value needs a constant when an op that stays reads it.
-  std::unordered_set<uint32_t> needed;
+  vector<uint8_t> needed(m.types.size(), 0);
   std::function<void(RegionId)> mark = [&](RegionId r) {
     for (OpId oi : m.region(r).ops) {
-      if (ok.count(oi.v)) continue;
+      if (ok[oi.v]) continue;
       const Op op = m.op(oi);
-      for (int k = 0; k < op.n_in; ++k) needed.insert(m.in(op, k).v);
+      for (int k = 0; k < op.n_in; ++k) needed[m.in(op, k).v] = 1;
       for (int j = 0; j < op.n_regions; ++j) mark(op.region_id(j));
     }
   };
   mark(m.functions[fn_idx].body);
-  for (ValueId r : m.functions[fn_idx].results) needed.insert(r.v);
+  for (ValueId r : m.functions[fn_idx].results) needed[r.v] = 1;
 
   std::unordered_map<uint32_t, vector<OpId>> replace;
   int folded = 0;
   for (size_t c = 0; c < candidates.size(); ++c) {
     const OpId oi = candidates[c];
-    if (!ok.count(oi.v)) continue;
+    if (!ok[oi.v]) continue;
     vector<OpId> consts;
     size_t at = 0;
     const Op op = m.op(oi);
     for (int j = 0; j < op.n_out; ++j) {
       const ValueId y = m.out(op, j);
       const size_t n = (size_t)len(m, y);
-      if (needed.count(y.v))
+      if (needed[y.v])
         consts.push_back(const_op_for(m, y, values[c].data() + at));
       at += n;
     }
@@ -4216,7 +4314,7 @@ int fold_constants(Module& m, uint32_t fn_idx, AnalysisCache& C,
     }
     m.region(r).ops = std::move(ops);
   }
-  return folded + (int)ok.size();
+  return folded + (int)n_ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -4944,13 +5042,17 @@ class Cse {
   }
 
  private:
+  // The keys that a scope added, as the table holds them (a node's key does
+  // not move when the table grows).
+  using Added = vector<const vector<uint64_t>*>;
+
   void scope(RegionId r) {
-    vector<vector<uint64_t>> added;
+    Added added;
     ops(r, added);
-    for (const auto& k : added) table_.erase(k);
+    for (const vector<uint64_t>* k : added) table_.erase(table_.find(*k));
   }
 
-  void ops(RegionId r, vector<vector<uint64_t>>& added) {
+  void ops(RegionId r, Added& added) {
     for (OpId oi : m_.region(r).ops) {
       if (drop_[oi.v]) continue;
       const Op op = m_.op(oi);
@@ -4970,13 +5072,13 @@ class Cse {
         term(oi, added);
         continue;
       }
-      vector<uint64_t> key;
+      vector<uint64_t>& key = value_key_;
+      key.clear();
       bool guarded = false;
       if (!make_key(oi, op, key, false, &guarded)) continue;
       const auto found = table_.find(key);
       if (found == table_.end()) {
-        table_.emplace(key, oi);
-        added.push_back(std::move(key));
+        added.push_back(&table_.emplace(key, oi).first->first);
         continue;
       }
       if (post_ad_) {
@@ -5245,7 +5347,7 @@ class Cse {
            single(v);
   }
 
-  void term(OpId oi, vector<vector<uint64_t>>& added) {
+  void term(OpId oi, Added& added) {
     const Op op = m_.op(oi);
     if (op.n_out != 1 || op.kind == OpKind::CheckIndex) return;
     const ValueId y = m_.out(op, 0);
@@ -5263,11 +5365,10 @@ class Cse {
     if (!(flags_[y.v] & kWhole) ||
         (phase_ == Phase::Terms && !(flags_[y.v] & kTop)))
       return;
-    vector<uint64_t> at = {~0ull, id->second};
+    const vector<uint64_t> at = {~0ull, id->second};
     const auto found = table_.find(at);
     if (found == table_.end()) {
-      table_.emplace(at, oi);
-      added.push_back(std::move(at));
+      added.push_back(&table_.emplace(at, oi).first->first);
       return;
     }
     const ValueId keep = m_.out(m_.op(found->second), 0);
@@ -5430,6 +5531,8 @@ class Cse {
   std::unordered_set<uint32_t> kept_;
   std::unordered_map<vector<uint64_t>, uint64_t, KeyHash> trees_;
   vector<uint64_t> key_;
+  // ops' key of the op at hand, reused so that a lookup allocates nothing.
+  vector<uint64_t> value_key_;
   // block_mixed: the inputs (and elements) whose trees do not merge, the
   // values with a blocked element, and the bounds.
   static constexpr int kMixedSequential = 4;
@@ -8586,9 +8689,14 @@ int pass_remat_tape(Module& m, uint32_t fn_idx) {
     walk(root);
     return found;
   };
+  // A forward For that runs its own reverse, trip by trip, so its body
+  // pushes nothing for a later reverse loop. (A loop that does push may
+  // still hold adjoint ops, such as a reduction loop's cells.)
   auto is_fused_for = [&](OpId oi) {
     const Op op = m.op(oi);
     if (op.kind != OpKind::For || (op.law & kForReverse)) return false;
+    for (OpId sub : m.region(op.region_id(0)).ops)
+      if (m.op(sub).kind == OpKind::TapePushF64) return false;
     bool has_adj = false;
     std::function<void(RegionId)> walk = [&](RegionId r) {
       for (OpId sub : m.region(r).ops) {
@@ -8949,21 +9057,28 @@ int pass_remat_tape(Module& m, uint32_t fn_idx) {
           return found;
         };
 
-        vector<std::pair<OpId, VMap>> fwd_loops;
-        VMap cur = prefix;
-        for (OpId oi : fops) {
+        // Each loop's map is the prefix and, when `same`, the outputs of the
+        // ops before it. One map grows to each loop in turn: nothing below
+        // changes the outputs of the ops of fwd_r.
+        vector<std::pair<OpId, size_t>> fwd_loops;
+        for (size_t pos = 0; pos < fops.size(); ++pos) {
+          const OpId oi = fops[pos];
           const Op op = m.op(oi);
           if (op.kind == OpKind::For && !(op.law & kForReverse) &&
-              !is_fused_for(oi) && region_pushes_f64(op.region_id(0))) {
-            fwd_loops.push_back({oi, cur});
-          }
-          if (same) {
+              !is_fused_for(oi) && region_pushes_f64(op.region_id(0)))
+            fwd_loops.push_back({oi, pos});
+        }
+        VMap cur = prefix;
+        size_t cur_pos = 0;
+        const auto advance_to = [&](size_t pos) {
+          for (; same && cur_pos < pos; ++cur_pos) {
+            const Op op = m.op(fops[cur_pos]);
             for (int k = 0; k < op.n_out; ++k) {
               const ValueId y = m.out(op, k);
               if (!(y.v < aliased.size() && aliased[y.v])) cur[y.v] = y;
             }
           }
-        }
+        };
         vector<OpId> rev_loops;
         for (OpId oi : rops) {
           const Op op = m.op(oi);
@@ -8978,7 +9093,8 @@ int pass_remat_tape(Module& m, uint32_t fn_idx) {
             const OpId roi = rev_loops[rev_loops.size() - 1 - i];
             const RegionId fb = m.op(foi).region_id(0);
             const RegionId rb = m.op(roi).region_id(0);
-            const VMap child_map = optimize_pair(fb, rb, fwd_loops[i].second);
+            advance_to(fwd_loops[i].second);
+            const VMap child_map = optimize_pair(fb, rb, cur);
             pair_regions(fb, rb, child_map);
           }
         }
@@ -9337,49 +9453,6 @@ void pass_forward_stores_and_inplace(Module& m, uint32_t fn_idx,
       ++stats->inplace_coalesced;
     }
   }
-}
-
-void pass_dense_blas(Module& m, uint32_t fn_idx, PassStats* stats) {
-#ifdef STANLI_ACCELERATE
-  if (!accelerated_kernels_active()) return;
-  const FnInfo I = analyze(m, fn_idx);
-  int n = 0;
-  for (OpId oi : I.ops) {
-    const Op op = m.op(oi);
-    if (op.kind != OpKind::CallKernel ||
-        (KernelCall)op.sub != KernelCall::Forward || op.n_in > 6 ||
-        op.n_out < 1)
-      continue;
-    const KernelSite& site = m.sites[op.aux];
-    stanli::Op g;
-    g.opcode = site.opcode;
-    g.variant = site.variant;
-    g.n_in = op.n_in;
-    for (int k = 0; k < op.n_in; ++k) g.in[k] = k;
-    g.out = op.n_in;
-    g.idata = site.idata.empty() ? nullptr : site.idata.data();
-    g.n_idata = (int64_t)site.idata.size();
-    g.udata = site.udata.get();
-    vector<Slot> slots((size_t)op.n_in + 1);
-    for (int k = 0; k < op.n_in; ++k)
-      slots[(size_t)k].len = len(m, m.in(op, k));
-    slots.back().len = len(m, m.out(op, 0));
-    const uint16_t to = blas::accelerated_opcode(g, slots.data());
-    if (to == site.opcode) continue;
-    KernelSite s;
-    if (!rebind(site, to, site.variant, operand_lengths(m, op),
-                len(m, m.out(op, 0)), &s))
-      continue;
-    m.sites.push_back(std::move(s));
-    m.set_op_aux(oi, (uint32_t)m.sites.size() - 1);
-    ++n;
-  }
-  if (stats) stats->dense_blas_rewrites += n;
-#else
-  (void)m;
-  (void)fn_idx;
-  (void)stats;
-#endif
 }
 
 namespace {
@@ -11673,7 +11746,6 @@ int distinct_data_operands(Module& m, uint32_t fn_idx) {
 // scalar. The trips then share nothing but the target and the adjoints of
 // values from outside the loop.
 int mark_block_loops(Module& m, uint32_t fn_idx) {
-  if (!jit_compiled_in()) return 0;
   if (m.functions[fn_idx].role != FunctionRole::LogProb) return 0;
   int n = 0;
   walk_region(m, m.functions[fn_idx].body, [&](OpId li, RegionId) {
@@ -12434,16 +12506,26 @@ int64_t subtree_size(const Module& m, RegionId r) {
   return n;
 }
 
-// One round: every For whose body holds, at its top level, an If on a
-// condition that the loop does not define becomes If(c) { the loop with c
-// true } else { the loop with c false }. Each copy reads a constant in place
-// of c, so the cleanup that follows folds the branch in it. Inner loops go
-// first. Returns the number of loops unswitched.
+// One round: every For whose body holds, at its top level, an If or a
+// Select on a condition that the loop does not define becomes If(c) { the
+// loop with c true } else { the loop with c false }. Each copy reads a
+// constant in place of c, so the cleanup that follows folds the branch or
+// the select in it, and the arm that the copy does not take is dead: a
+// Select's two arms otherwise both run on every trip. Inner loops go first.
+// Returns the number of loops unswitched.
 int unswitch_round(Module& m, uint32_t fn_idx, int64_t* budget) {
   int n = 0;
+  // A copy's condition is a constant defined outside the loop; it is folded,
+  // not unswitched again.
+  std::unordered_set<uint32_t> consts;
+  walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
+    const Op x = m.op(oi);
+    if (x.kind == OpKind::Const && x.n_out == 1) consts.insert(m.out(x, 0).v);
+  });
   const auto try_loop = [&](OpId li) -> OpId {
     const Op loop = m.op(li);
-    if (loop.kind != OpKind::For || loop.law != 0 || loop.n_regions != 1)
+    if (loop.kind != OpKind::For ||
+        (loop.law & (kForReverse | kLoopPushTrip)) || loop.n_regions != 1)
       return OpId{};
     const RegionId body = loop.region_id(0);
     std::unordered_set<uint32_t> inside;
@@ -12457,9 +12539,12 @@ int unswitch_round(Module& m, uint32_t fn_idx, int64_t* budget) {
     ValueId cond{kNone};
     for (OpId oi : m.region(body).ops) {
       const Op x = m.op(oi);
-      if (x.kind != OpKind::If || x.n_regions != 2 || x.n_in < 1) continue;
+      const bool branch = x.kind == OpKind::If && x.n_regions == 2;
+      const bool select = x.kind == OpKind::Select && x.n_in == 3;
+      if ((!branch && !select) || x.n_in < 1) continue;
       const ValueId c = m.in(x, 0);
-      if (!inside.count(c.v) && len(m, c) == 1 && m.type(c).elem == Elem::I1) {
+      if (!inside.count(c.v) && !consts.count(c.v) && len(m, c) == 1 &&
+          m.type(c).elem == Elem::I1) {
         cond = c;
         break;
       }
@@ -12527,7 +12612,10 @@ int pass_unswitch_loops(Module& m, uint32_t fn_idx, const PassOptions& opt,
     AnalysisCache C(m, fn_idx);
     C.changed(fold_control(m, fn_idx, C, stats));
     copy_propagate(m, fn_idx, C);
-    if (opt.const_fold) C.changed(fold_constants(m, fn_idx, C, opt, stats));
+    if (opt.const_fold) {
+      C.changed(algebraic_identities(m, fn_idx, C, opt, stats));
+      C.changed(fold_constants(m, fn_idx, C, opt, stats));
+    }
     if (opt.licm) {
       const int up = C.changed(Licm(m, fn_idx, C).run());
       if (stats) stats->licm_hoisted += up;
@@ -12931,10 +13019,6 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
   if (opt.vectorize_for_interp) {
     vectorize_for_interp(m, fn_idx, &st);
     check("vectorize_for_interp");
-  }
-  if (opt.dense_blas) {
-    pass_dense_blas(m, fn_idx, &st);
-    check("dense_blas");
   }
   if (opt.dce) {
     pass_dce_and_cleanup(m, fn_idx, &st);

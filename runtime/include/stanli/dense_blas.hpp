@@ -4,16 +4,13 @@
 // Direct calls into the system BLAS and LAPACK (Apple's Accelerate) for the
 // large dense kernels, in a STANLI_ACCELERATE build. Matrices are
 // column-major doubles with explicit leading dimensions. Eigen itself never
-// calls BLAS: only the ops that pass_dense_blas gives an accelerated
-// opcode reach these functions, so every smaller op runs exactly the code of
-// a build without the option.
+// calls BLAS: only the canonical dense kernels that reach the size thresholds
+// in runtime/src/dense_blas.cpp call these functions, so every smaller op runs
+// exactly the code of a build without the option.
 
 #include <cstdint>
 
 namespace stanli {
-
-struct Op;
-struct Slot;
 
 // "accelerate" in a STANLI_ACCELERATE build, "none" otherwise.
 const char* blas_provider();
@@ -24,8 +21,8 @@ bool blas_thread_control_available();
 // Whether the accelerated kernels run on a system without
 // BLASSetThreading (macOS 11 to 14). There Accelerate would choose its own
 // threads for every call, and a large factorization can give different
-// results from one run to the next on a busy machine, so the selection pass
-// keeps every op on the plain kernels: no speedup, and the results of a
+// results from one run to the next on a busy machine, so the canonical
+// kernels stay on their plain paths: no speedup, and the results of a
 // build without the option. It also keeps the library from calling
 // dpotri$NEWLAPACK, a weak import that macOS 11 to 13.2 lack.
 inline constexpr bool kAccelerateWithoutThreadControl = false;
@@ -99,14 +96,24 @@ class BlasCallThreads {
   bool restore_ = false;
 };
 
-// Whether large ops get an accelerated opcode now (pass_dense_blas): false
-// in a build without STANLI_ACCELERATE, when the developer switch
+// Whether large dense ops dispatch to Accelerate BLAS/LAPACK now: false in a
+// build without STANLI_ACCELERATE, when the developer switch
 // STANLI_NO_ACCELERATE is set, or when accelerated_kernels_enabled says no.
+// Side-effect-free status query.
 bool accelerated_kernels_active();
 bool accelerated_kernels_active(bool thread_control_available);
 
-#ifdef STANLI_ACCELERATE
 namespace blas {
+
+// Whether normal_id_glm_lpdf with these dimensions and operand activities
+// dispatches to BLAS inside the direct kernel and should not be fused.
+bool prefers_direct_normal_glm(int64_t rows, int64_t cols, bool y_active,
+                               bool x_active, bool beta_active);
+
+#ifdef STANLI_ACCELERATE
+// Dispatch check for hot kernels: cached when STANLI_NO_DEBUG_SWITCHES is
+// set, otherwise reflects STANLI_NO_ACCELERATE dynamically.
+bool active();
 
 // The smallest sizes at which each accelerated kernel is used. See
 // runtime/src/dense_blas.cpp for the measurements behind them.
@@ -123,10 +130,6 @@ struct Thresholds {
   int64_t glm_min_rows, glm_min_cols;
 };
 const Thresholds& thresholds();
-
-// The accelerated opcode for this op at its bound sizes, or its own opcode
-// when it stays on the plain kernel. Defined beside the kernels.
-uint16_t accelerated_opcode(const Op& op, const Slot* slots);
 
 // Number of calls into BLAS or LAPACK since the process started, for tests.
 uint64_t call_count();
@@ -158,8 +161,9 @@ void symm_lower_left(int64_t m, int64_t n, double alpha, const double* s,
                      int64_t lds, const double* b, int64_t ldb, double beta,
                      double* c, int64_t ldc);
 
-}  // namespace blas
 #endif
+
+}  // namespace blas
 
 }  // namespace stanli
 

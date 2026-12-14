@@ -564,12 +564,96 @@ stanli::ChainState read_resume(const stanli_model& m, int c,
   return state;
 }
 
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "the whitening manifest stores little-endian bytes"
+#endif
+
+// RapidJSON's UTF-8 Writer reserves `2 + 6 * length` bytes in a 32-bit
+// SizeType, so strings longer than this would wrap before writing.
+constexpr size_t kMaxJsonStringLen = (UINT32_MAX - 2u) / 6u;
+constexpr size_t kMaxJsonDepth = 256;
+
+void check_json_string_len(size_t len, const char* field) {
+  if (len > kMaxJsonStringLen)
+    throw std::length_error(std::string("BridgeStan manifest field \"") +
+                            field + "\" exceeds JSON string length limit");
+}
+
+// Enforce nesting depth and string/key length bounds before calling RapidJSON's
+// parser (whose SizeType is 32-bit). Every JSON escape sequence is at least as
+// long as its decoded UTF-8 output, so bounding raw literal bytes bounds both
+// parsed and serialized lengths.
+void check_json_bounds(const std::string& json) {
+  size_t depth = 0;
+  size_t str_len = 0;
+  bool in_string = false;
+  bool escape = false;
+  for (unsigned char ch : json) {
+    if (in_string) {
+      if (escape) {
+        escape = false;
+      } else if (ch == '\\') {
+        escape = true;
+      } else if (ch == '"') {
+        in_string = false;
+        continue;
+      }
+      check_json_string_len(++str_len, "data");
+      continue;
+    }
+    if (ch == '"') {
+      in_string = true;
+      str_len = 0;
+    } else if (ch == '{' || ch == '[') {
+      if (++depth > kMaxJsonDepth)
+        throw std::invalid_argument(
+            "the model's data JSON nesting depth exceeds the maximum "
+            "supported depth");
+    } else if (ch == '}' || ch == ']') {
+      if (depth > 0) --depth;
+    }
+  }
+}
+
+// Standard base64 with `=` padding, matching base64_decode in
+// runtime/src/bridgestan_abi.cpp.
+std::string base64_encode(const void* data, size_t bytes, const char* field) {
+  static constexpr char digits[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  constexpr size_t kMaxRawBytes = (kMaxJsonStringLen / 4) * 3;
+  if (bytes > kMaxRawBytes)
+    throw std::length_error(std::string("BridgeStan manifest field \"") +
+                            field + "\" exceeds JSON string length limit");
+  const size_t encoded_len = ((bytes + 2) / 3) * 4;
+  check_json_string_len(encoded_len, field);
+  const auto* p = static_cast<const unsigned char*>(data);
+  std::string out;
+  out.reserve(encoded_len);
+  for (size_t i = 0; i < bytes; i += 3) {
+    const uint32_t a = p[i];
+    const uint32_t b = i + 1 < bytes ? p[i + 1] : 0;
+    const uint32_t c = i + 2 < bytes ? p[i + 2] : 0;
+    const uint32_t word = (a << 16) | (b << 8) | c;
+    out.push_back(digits[(word >> 18) & 63]);
+    out.push_back(digits[(word >> 12) & 63]);
+    out.push_back(i + 1 < bytes ? digits[(word >> 6) & 63] : '=');
+    out.push_back(i + 2 < bytes ? digits[word & 63] : '=');
+  }
+  return out;
+}
+
 // The data argument bs_model_construct reads: the object in `data_json` with
 // a "__stanli" manifest for this runtime as its first member, replacing any
-// manifest already there.
+// manifest already there. When `whiten` is non-null, the manifest also carries
+// a "whiten" object matching read_whiten in runtime/src/bridgestan_abi.cpp.
 std::string bridgestan_payload(const std::string& data_json,
-                               const std::string& mir,
-                               const std::string& name) {
+                               const std::string& mir, const std::string& name,
+                               const stanli::WhitenSpec* whiten = nullptr) {
+  static_assert(sizeof(double) == 8 && sizeof(int64_t) == 8,
+                "whitening manifest expects 8-byte double and int64_t");
+  check_json_bounds(data_json);
+  check_json_string_len(mir.size(), "mir");
+  check_json_string_len(name.size(), "name");
   stanli_rapidjson::Document data = stanli::parse_data_document(data_json);
   if (!data.IsObject())
     throw std::invalid_argument("the model's data is not a JSON object");
@@ -587,6 +671,33 @@ std::string bridgestan_payload(const std::string& data_json,
       stanli_rapidjson::Value(name.data(),
                               (stanli_rapidjson::SizeType)name.size(), a),
       a);
+  if (whiten != nullptr) {
+    auto pack = [&](const auto& vec, const char* field) {
+      const size_t elem_size = sizeof(vec[0]);
+      if (vec.size() > SIZE_MAX / elem_size)
+        throw std::length_error(std::string("BridgeStan manifest field \"") +
+                                field + "\" exceeds JSON string length limit");
+      const std::string b64 =
+          base64_encode(vec.data(), vec.size() * elem_size, field);
+      return stanli_rapidjson::Value(
+          b64.data(), static_cast<stanli_rapidjson::SizeType>(b64.size()), a);
+    };
+    stanli_rapidjson::Value w(stanli_rapidjson::kObjectType);
+    w.AddMember("q_hat", pack(whiten->q_hat, "whiten.q_hat"), a);
+    w.AddMember("perm", pack(whiten->perm, "whiten.perm"), a);
+    w.AddMember("col_ptr", pack(whiten->col_ptr, "whiten.col_ptr"), a);
+    w.AddMember("row_idx", pack(whiten->row_idx, "whiten.row_idx"), a);
+    w.AddMember("values", pack(whiten->values, "whiten.values"), a);
+    if (whiten->has_c()) {
+      w.AddMember("c", pack(whiten->c, "whiten.c"), a);
+      if (whiten->k > 0) {
+        w.AddMember("k", stanli_rapidjson::Value(whiten->k), a);
+        w.AddMember("b", pack(whiten->cb, "whiten.b"), a);
+        w.AddMember("w", pack(whiten->cw, "whiten.w"), a);
+      }
+    }
+    manifest.AddMember("whiten", w, a);
+  }
   out.AddMember("__stanli", manifest, a);
   // `data` outlives the write below, so its members move rather than copy.
   for (auto& member : data.GetObject())
@@ -1202,8 +1313,9 @@ stanli_message_queue* stanli_set_thread_message_queue(stanli_message_queue* q) {
 
 const char* stanli_build_id(void) { return stanli::runtime_build_id(); }
 
-char* stanli_bridgestan_data(const char* data_json, const char* mir,
-                             const char* name, char* err, size_t err_len) {
+char* stanli_model_bridgestan_data(const stanli_model* m, const char* data_json,
+                                   const char* mir, const char* name, char* err,
+                                   size_t err_len) {
   if (mir == nullptr) {
     put_err(err, err_len, "MIR text is null");
     return nullptr;
@@ -1211,7 +1323,8 @@ char* stanli_bridgestan_data(const char* data_json, const char* mir,
   try {
     const std::string text = bridgestan_payload(
         data_json == nullptr ? "{}" : data_json, mir,
-        name == nullptr || name[0] == '\0' ? "stanli_model" : name);
+        name == nullptr || name[0] == '\0' ? "stanli_model" : name,
+        m != nullptr ? m->whiten.get() : nullptr);
     char* out = static_cast<char*>(std::malloc(text.size() + 1));
     if (out == nullptr) {
       put_err(err, err_len, "out of memory");
@@ -1223,6 +1336,12 @@ char* stanli_bridgestan_data(const char* data_json, const char* mir,
     put_err(err, err_len, e.what());
     return nullptr;
   }
+}
+
+char* stanli_bridgestan_data(const char* data_json, const char* mir,
+                             const char* name, char* err, size_t err_len) {
+  return stanli_model_bridgestan_data(nullptr, data_json, mir, name, err,
+                                      err_len);
 }
 
 int stanli_abi_version(void) { return STANLI_ABI_VERSION; }
@@ -2538,14 +2657,7 @@ int64_t stanli_diagnose_text(const double* draws, int64_t n_chains,
   if (n_chains > 0 && n_draws > 0 && n_cols > 0 && draws == nullptr) return 0;
   try {
     stanli::DrawSet d{draws, n_chains, n_draws, n_cols};
-    std::vector<std::string> nm;
-    if (names != nullptr) {
-      nm.reserve((size_t)n_cols);
-      for (int64_t j = 0; j < n_cols; ++j)
-        nm.push_back(names[j] ? names[j] : "");
-    }
-    const auto summary = stanli::summarize(d, nm);
-    const auto fd = stanli::diagnose(d, summary, stats, max_depth);
+    const auto fd = stanli::diagnose_draws(d, names, stats, max_depth);
     const std::string text = stanli::format_diagnostics(fd);
     if (out != nullptr && out_len > 0) {
       const size_t k = std::min(text.size(), out_len - 1);
@@ -2566,9 +2678,8 @@ int stanli_diagnose_counts(const double* draws, int64_t n_chains,
   if (n_chains > 0 && n_draws > 0 && n_cols > 0 && draws == nullptr) return 1;
   try {
     stanli::DrawSet d{draws, n_chains, n_draws, n_cols};
-    const auto summary = stanli::summarize(d, {});
-    const auto report = stanli::diagnostic_report(
-        stanli::diagnose(d, summary, stats, max_depth));
+    const auto report = stanli::diagnostic_report(stanli::diagnose_draws(
+        d, static_cast<const char* const*>(nullptr), stats, max_depth));
     *n_failed = report.failed;
     *n_unavailable = report.unavailable;
     return 0;

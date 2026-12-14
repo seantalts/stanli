@@ -2168,6 +2168,28 @@ void expect_diagnose_text() {
   expect_true("a short buffer is truncated and terminated",
               need == (int64_t)split.size() + 1 &&
                   std::string(small) == split.substr(0, sizeof small - 1));
+
+  // Long parameter name (> 64 KiB) forces callers with a 64 KiB initial
+  // buffer to retry with the returned required length without truncation.
+  {
+    const std::string long_name = "param_" + std::string(70000, 'x');
+    const char* long_names[] = {long_name.c_str()};
+    std::vector<char> init_buf(65536, '\0');
+    const int64_t long_need =
+        stanli_diagnose_text(d.data(), C, N, 1, long_names, nullptr, 10,
+                             init_buf.data(), init_buf.size());
+    expect_true("long parameter name exceeds 64 KiB",
+                long_need > (int64_t)init_buf.size());
+    std::vector<char> full_buf((size_t)long_need, '\0');
+    const int64_t long_need2 =
+        stanli_diagnose_text(d.data(), C, N, 1, long_names, nullptr, 10,
+                             full_buf.data(), full_buf.size());
+    const std::string full_text(full_buf.data());
+    expect_true("long parameter name retry succeeds untruncated",
+                long_need2 == long_need &&
+                    full_text.size() + 1 == (size_t)long_need &&
+                    full_text.find(long_name) != std::string::npos);
+  }
 }
 
 void expect_null_and_worker_safety() {
@@ -3348,6 +3370,182 @@ void test_bridgestan_data() {
               payload != nullptr &&
                   std::strstr(payload, "\"name\":\"stanli_model\"") != nullptr);
   stanli_string_free(payload);
+}
+
+// stanli_model_bridgestan_data serializes the model's whitening (if any) into
+// "__stanli"."whiten" so bs_model_construct reproduces plain,
+// Cholesky-whitened, and low-rank-whitened models bitwise across gradient,
+// constrain, and unconstrain.
+void test_model_bridgestan_data_roundtrip() {
+  const std::string mir = slurp("tests/fixtures/conj.mir");
+  const std::string conj = slurp("tests/fixtures/conj.json");
+  char err[8192]{};
+
+  stanli_model* plain = stanli_model_new_with_opts(mir.c_str(), conj.c_str(),
+                                                   nullptr, err, sizeof err);
+  expect_true(std::string("plain model builds: ") + err, plain != nullptr);
+  if (plain == nullptr) return;
+
+  const int64_t n = stanli_n_unconstrained(plain);
+  expect_true("conj has 2 unconstrained params", n == 2);
+
+  // Null handle behaves like stanli_bridgestan_data.
+  char* null_payload = stanli_model_bridgestan_data(
+      nullptr, conj.c_str(), mir.c_str(), "conj_null", err, sizeof err);
+  char* plain_ref = stanli_bridgestan_data(conj.c_str(), mir.c_str(),
+                                           "conj_null", err, sizeof err);
+  expect_true("null model handle matches stanli_bridgestan_data",
+              null_payload != nullptr && plain_ref != nullptr &&
+                  std::strcmp(null_payload, plain_ref) == 0);
+  stanli_string_free(null_payload);
+  stanli_string_free(plain_ref);
+
+  const double q_hat[2] = {5.9, -0.31};
+  const int64_t perm[2] = {1, 0};
+  const int64_t col_ptr[3] = {0, 2, 3};
+  const int64_t row_idx[3] = {0, 1, 1};
+  const double values[3] = {1.35, -0.45, 0.82};
+  stanli_model* w0 = stanli_model_whiten(plain, q_hat, n, perm, col_ptr,
+                                         row_idx, values, 3, err, sizeof err);
+  expect_true(std::string("whitened k=0 builds: ") + err, w0 != nullptr);
+
+  const double c[2] = {1.2, 0.85};
+  const double b[2] = {0.3, -0.4};
+  const double w[2] = {0.5, 0.25};
+  stanli_model* w0c = stanli_model_whiten_lowrank(
+      plain, q_hat, n, perm, col_ptr, row_idx, values, 3, 0, c, nullptr,
+      nullptr, err, sizeof err);
+  expect_true(std::string("whitened k=0 with diagonal c builds: ") + err,
+              w0c != nullptr);
+
+  stanli_model* w1 =
+      stanli_model_whiten_lowrank(plain, q_hat, n, perm, col_ptr, row_idx,
+                                  values, 3, 1, c, b, w, err, sizeof err);
+  expect_true(std::string("whitened k=1 builds: ") + err, w1 != nullptr);
+
+  auto verify = [&](const std::string& label, stanli_model* m, bool whitened) {
+    if (m == nullptr) return;
+    char e[8192]{};
+    char* payload = stanli_model_bridgestan_data(m, conj.c_str(), mir.c_str(),
+                                                 label.c_str(), e, sizeof e);
+    expect_true(label + ": payload builds: " + e, payload != nullptr);
+    if (payload == nullptr) return;
+    const bool has_whiten = std::strstr(payload, "\"whiten\":") != nullptr;
+    expect_true(label + ": whiten key presence matches",
+                has_whiten == whitened);
+
+    char* bs_err = nullptr;
+    bs_model* bs = bs_model_construct(payload, 1, &bs_err);
+    stanli_string_free(payload);
+    expect_true(label + ": bs_model_construct: " + (bs_err ? bs_err : ""),
+                bs != nullptr);
+    bs_free_error_msg(bs_err);
+    bs_err = nullptr;
+    if (bs == nullptr) return;
+
+    expect_eq((label + ": bs_name").c_str(), bs_name(bs), label);
+    expect_true(label + ": bs_param_unc_num", bs_param_unc_num(bs) == (int)n);
+    const int n_con = bs_param_num(bs, false, false);
+    expect_true(label + ": n_con matches",
+                n_con == (int)stanli_n_constrained(m));
+
+    const std::vector<std::vector<double>> pts = {
+        {0.0, 0.0}, {0.35, -0.6}, {-1.1, 0.75}};
+    for (const auto& z : pts) {
+      double lp_c = 0.0, lp_bs = 0.0;
+      std::vector<double> g_c((size_t)n), g_bs((size_t)n);
+      expect_true(label + ": stanli_grad",
+                  stanli_grad(m, z.data(), &lp_c, g_c.data()) == 0);
+      expect_true(label + ": bs_log_density_gradient",
+                  bs_log_density_gradient(bs, true, true, z.data(), &lp_bs,
+                                          g_bs.data(), &bs_err) == 0);
+      bs_free_error_msg(bs_err);
+      bs_err = nullptr;
+      expect_true(label + ": lp bitwise parity", same_bits({lp_c}, {lp_bs}));
+      expect_true(label + ": grad bitwise parity", same_bits(g_c, g_bs));
+
+      std::vector<double> th_c((size_t)n_con), th_bs((size_t)n_con);
+      expect_true(label + ": stanli_constrain",
+                  stanli_constrain(m, z.data(), th_c.data()) == 0);
+      expect_true(label + ": bs_param_constrain",
+                  bs_param_constrain(bs, false, false, z.data(), th_bs.data(),
+                                     nullptr, &bs_err) == 0);
+      bs_free_error_msg(bs_err);
+      bs_err = nullptr;
+      expect_true(label + ": constrain bitwise parity", same_bits(th_c, th_bs));
+
+      std::vector<double> z_back((size_t)n);
+      expect_true(
+          label + ": bs_param_unconstrain",
+          bs_param_unconstrain(bs, th_bs.data(), z_back.data(), &bs_err) == 0);
+      bs_free_error_msg(bs_err);
+      bs_err = nullptr;
+      bool all_finite = true;
+      double max_diff = 0.0;
+      for (int64_t i = 0; i < n; ++i) {
+        if (!std::isfinite(z_back[(size_t)i])) {
+          all_finite = false;
+        } else {
+          max_diff =
+              std::max(max_diff, std::abs(z_back[(size_t)i] - z[(size_t)i]));
+        }
+      }
+      expect_true(label + ": unconstrain finite and round-trips z",
+                  all_finite && max_diff < 1e-12);
+
+      // Compare BridgeStan JSON unconstrain against native
+      // stanli_unconstrain_inits.
+      char init_json[256];
+      std::snprintf(init_json, sizeof init_json,
+                    "{\"mu_c\": %.17g, \"sigma\": %.17g}", th_c[0], th_c[1]);
+      std::vector<double> z_native((size_t)n), z_bs_json((size_t)n);
+      expect_true(label + ": stanli_unconstrain_inits",
+                  stanli_unconstrain_inits(m, init_json, z_native.data(), e,
+                                           sizeof e) == 0);
+      expect_true(label + ": bs_param_unconstrain_json",
+                  bs_param_unconstrain_json(bs, init_json, z_bs_json.data(),
+                                            &bs_err) == 0);
+      bs_free_error_msg(bs_err);
+      bs_err = nullptr;
+      expect_true(label + ": unconstrain_json matches native bitwise",
+                  same_bits(z_native, z_bs_json));
+    }
+    bs_model_destruct(bs);
+  };
+
+  verify("conj_plain", plain, false);
+  verify("conj_whiten_k0", w0, true);
+  verify("conj_whiten_k0_diag", w0c, true);
+  verify("conj_whiten_k1", w1, true);
+
+  // Null MIR with a short error buffer truncates cleanly and NUL-terminates.
+  char short_err[16];
+  std::memset(short_err, 'X', sizeof short_err);
+  expect_true("null MIR returns null",
+              stanli_model_bridgestan_data(plain, "{}", nullptr, "x", short_err,
+                                           sizeof short_err) == nullptr);
+  expect_true("short error buffer is NUL-terminated and non-empty",
+              short_err[sizeof short_err - 1] == '\0' &&
+                  std::strlen(short_err) > 0 &&
+                  std::strlen(short_err) < sizeof short_err);
+
+  // Excessive JSON nesting depth is rejected cleanly.
+  std::string deep = "{\"a\":";
+  for (int i = 0; i < 300; ++i) deep += "[";
+  deep += "1";
+  for (int i = 0; i < 300; ++i) deep += "]";
+  deep += "}";
+  err[0] = '\0';
+  expect_true(
+      "excessive JSON nesting depth is refused",
+      stanli_model_bridgestan_data(plain, deep.c_str(), mir.c_str(), "deep",
+                                   err, sizeof err) == nullptr &&
+          std::strstr(err, "nesting depth") != nullptr);
+
+  stanli_model_free(w1);
+  stanli_model_free(w0c);
+  stanli_model_free(w0);
+  stanli_model_free(plain);
 }
 
 struct Compilation {
@@ -6261,6 +6459,7 @@ int main() {
   test_sample_setup_error();
   test_inf_exponent_rejected();
   test_bridgestan_data();
+  test_model_bridgestan_data_roundtrip();
   test_named_source_and_warnings();
   test_tuple_names();
   test_bridgestan_constrain_skips_blocks();

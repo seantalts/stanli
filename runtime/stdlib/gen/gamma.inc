@@ -19,9 +19,9 @@ struct gamma_lpdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[0]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
     (void)x;
-    return (v25 != 0.0);
+    return (v21 != 0.0);
   }
   static bool check1_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -33,8 +33,8 @@ struct gamma_lpdf_family {
       const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
       const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[0]);
       const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-      any |= ((v25 != 0.0)) ? 1 : 0;
+      const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+      any |= ((v21 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -44,10 +44,10 @@ struct gamma_lpdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[0]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-    if (v25 != 0.0) {
-      const double v36 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v36 != 0.0) {
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    if (v21 != 0.0) {
+      const double v28 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v28 != 0.0) {
         reject_scalars(MessageError::Domain, {"gamma_lpdf: Random variable[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[0]});
       } else {
       }
@@ -63,9 +63,9 @@ struct gamma_lpdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
     (void)x;
-    return (v25 != 0.0);
+    return (v21 != 0.0);
   }
   static bool check2_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -77,8 +77,8 @@ struct gamma_lpdf_family {
       const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
       const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
       const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-      any |= ((v25 != 0.0)) ? 1 : 0;
+      const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+      any |= ((v21 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -88,10 +88,10 @@ struct gamma_lpdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-    if (v25 != 0.0) {
-      const double v36 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v36 != 0.0) {
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    if (v21 != 0.0) {
+      const double v28 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v28 != 0.0) {
         reject_scalars(MessageError::Domain, {"gamma_lpdf: Shape parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[1]});
       } else {
       }
@@ -107,9 +107,9 @@ struct gamma_lpdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
     (void)x;
-    return (v25 != 0.0);
+    return (v21 != 0.0);
   }
   static bool check3_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -121,8 +121,8 @@ struct gamma_lpdf_family {
       const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
       const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
       const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-      any |= ((v25 != 0.0)) ? 1 : 0;
+      const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+      any |= ((v21 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -132,10 +132,10 @@ struct gamma_lpdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-    if (v25 != 0.0) {
-      const double v36 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v36 != 0.0) {
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    if (v21 != 0.0) {
+      const double v28 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v28 != 0.0) {
         reject_scalars(MessageError::Domain, {"gamma_lpdf: Inverse scale parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[2]});
       } else {
       }

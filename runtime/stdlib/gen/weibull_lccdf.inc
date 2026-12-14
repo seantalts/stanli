@@ -38,8 +38,8 @@ struct weibull_lccdf_family {
     const double v9 = (x[0] >= 0x0.0p+0) ? 1.0 : 0.0;
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     if (v12 != 0.0) {
-      const double v23 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v23 != 0.0) {
+      const double v19 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v19 != 0.0) {
         reject_scalars(MessageError::Domain, {"weibull_lccdf: Random variable[", "] is ", ", but must be >= 0!"}, {true, false}, {false, false}, {idx, x[0]});
       } else {
       }
@@ -55,9 +55,9 @@ struct weibull_lccdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
     (void)x;
-    return (v25 != 0.0);
+    return (v21 != 0.0);
   }
   static bool check2_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -69,8 +69,8 @@ struct weibull_lccdf_family {
       const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
       const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
       const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-      any |= ((v25 != 0.0)) ? 1 : 0;
+      const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+      any |= ((v21 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -80,10 +80,10 @@ struct weibull_lccdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-    if (v25 != 0.0) {
-      const double v36 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v36 != 0.0) {
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    if (v21 != 0.0) {
+      const double v28 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v28 != 0.0) {
         reject_scalars(MessageError::Domain, {"weibull_lccdf: Shape parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[1]});
       } else {
       }
@@ -99,9 +99,9 @@ struct weibull_lccdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
     (void)x;
-    return (v25 != 0.0);
+    return (v21 != 0.0);
   }
   static bool check3_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -113,8 +113,8 @@ struct weibull_lccdf_family {
       const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
       const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
       const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-      any |= ((v25 != 0.0)) ? 1 : 0;
+      const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+      any |= ((v21 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -124,10 +124,10 @@ struct weibull_lccdf_family {
     const double v12 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v9);
     const double v14 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v16 = (v14 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
-    if (v25 != 0.0) {
-      const double v36 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v36 != 0.0) {
+    const double v21 = ir::binary_value_of<(ir::BinaryOp)15>(v12, v16);
+    if (v21 != 0.0) {
+      const double v28 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v28 != 0.0) {
         reject_scalars(MessageError::Domain, {"weibull_lccdf: Scale parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[2]});
       } else {
       }
@@ -201,33 +201,33 @@ struct weibull_lccdf_family {
     (void)pre;
     (void)act;
     const double v8 = (x[0] == 0x0.0p+0) ? 1.0 : 0.0;
-    const double v14 = (v8 != 0.0) ? 0x1.0000000000000p+0 : x[0];
-    const double v15 = ir::unary_value_of<(ir::UnaryOp)2>(0u, v14);
-    const double v16 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[2]);
-    const double v17 = ir::binary_value_of<(ir::BinaryOp)1>(v15, v16);
-    const double v18 = ir::binary_value_of<(ir::BinaryOp)2>(x[1], v17);
-    const double v19 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v18);
-    const double v20 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v19);
-    const double v28 = (v8 != 0.0) ? 0x0.0p+0 : v20;
+    const double v12 = (v8 != 0.0) ? 0x1.0000000000000p+0 : x[0];
+    const double v13 = ir::unary_value_of<(ir::UnaryOp)2>(0u, v12);
+    const double v14 = ir::unary_value_of<(ir::UnaryOp)2>(0u, x[2]);
+    const double v15 = ir::binary_value_of<(ir::BinaryOp)1>(v13, v14);
+    const double v16 = ir::binary_value_of<(ir::BinaryOp)2>(x[1], v15);
+    const double v17 = ir::unary_value_of<(ir::UnaryOp)1>(0u, v16);
+    const double v18 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v17);
+    const double v24 = (v8 != 0.0) ? 0x0.0p+0 : v18;
     if constexpr (kGrad) {
-      double a28 = 0.0;
-      a28 += 1.0;
-      const double v31 = (v8 != 0.0) ? 0x0.0p+0 : a28;
+      double a24 = 0.0;
+      a24 += 1.0;
+      const double v27 = (v8 != 0.0) ? 0x0.0p+0 : a24;
+      const double v28 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v27);
+      const double v29 = ir::binary_value_of<(ir::BinaryOp)2>(v28, v17);
+      const double v30 = ir::binary_value_of<(ir::BinaryOp)2>(v29, v15);
+      const double v31 = ir::binary_value_of<(ir::BinaryOp)2>(v29, x[1]);
       const double v32 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v31);
-      const double v33 = ir::binary_value_of<(ir::BinaryOp)2>(v32, v19);
-      const double v34 = ir::binary_value_of<(ir::BinaryOp)2>(v33, v17);
-      const double v35 = ir::binary_value_of<(ir::BinaryOp)2>(v33, x[1]);
-      const double v36 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v35);
-      const double v37 = ir::binary_value_of<(ir::BinaryOp)3>(v36, x[2]);
-      const double v38 = ir::binary_value_of<(ir::BinaryOp)3>(v35, v14);
-      const double v40 = (v8 != 0.0) ? 0x0.0p+0 : v38;
-      g[2] += v37;
-      g[1] += v34;
-      g[0] += v40;
+      const double v33 = ir::binary_value_of<(ir::BinaryOp)3>(v32, x[2]);
+      const double v34 = ir::binary_value_of<(ir::BinaryOp)3>(v31, v12);
+      const double v36 = (v8 != 0.0) ? 0x0.0p+0 : v34;
+      g[2] += v33;
+      g[1] += v30;
+      g[0] += v36;
     } else {
       (void)g;
     }
-    return v28;
+    return v24;
   }
   template <bool kGrad>
   static void v0_block(const double* const* xb, const double* pre,
@@ -237,49 +237,49 @@ struct weibull_lccdf_family {
     (void)gb;
     (void)act;
     alignas(64) double v8[kB];
+    alignas(64) double v12[kB];
+    alignas(64) double v13[kB];
     alignas(64) double v14[kB];
     alignas(64) double v15[kB];
     alignas(64) double v16[kB];
     alignas(64) double v17[kB];
-    alignas(64) double v18[kB];
-    alignas(64) double v19[kB];
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
       v8[i] = (xb[0][i] == 0x0.0p+0) ? 1.0 : 0.0;
-      v14[i] = (v8[i] != 0.0) ? 0x1.0000000000000p+0 : xb[0][i];
+      v12[i] = (v8[i] != 0.0) ? 0x1.0000000000000p+0 : xb[0][i];
     }
-    block_log(v14, v15, nb);
-    block_log(xb[2], v16, nb);
+    block_log(v12, v13, nb);
+    block_log(xb[2], v14, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      v17[i] = ir::binary_value_of<(ir::BinaryOp)1>(v15[i], v16[i]);
-      v18[i] = ir::binary_value_of<(ir::BinaryOp)2>(xb[1][i], v17[i]);
+      v15[i] = ir::binary_value_of<(ir::BinaryOp)1>(v13[i], v14[i]);
+      v16[i] = ir::binary_value_of<(ir::BinaryOp)2>(xb[1][i], v15[i]);
     }
-    block_exp(v18, v19, nb);
+    block_exp(v16, v17, nb);
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double v20 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v19[i]);
-      const double v28 = (v8[i] != 0.0) ? 0x0.0p+0 : v20;
-      lpb[i] = v28;
+      const double v18 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v17[i]);
+      const double v24 = (v8[i] != 0.0) ? 0x0.0p+0 : v18;
+      lpb[i] = v24;
     }
     if constexpr (kGrad) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         double g[kArgs] = {};
-        double a28 = 0.0;
-        a28 += 1.0;
-        const double v31 = (v8[i] != 0.0) ? 0x0.0p+0 : a28;
+        double a24 = 0.0;
+        a24 += 1.0;
+        const double v27 = (v8[i] != 0.0) ? 0x0.0p+0 : a24;
+        const double v28 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v27);
+        const double v29 = ir::binary_value_of<(ir::BinaryOp)2>(v28, v17[i]);
+        const double v30 = ir::binary_value_of<(ir::BinaryOp)2>(v29, v15[i]);
+        const double v31 = ir::binary_value_of<(ir::BinaryOp)2>(v29, xb[1][i]);
         const double v32 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v31);
-        const double v33 = ir::binary_value_of<(ir::BinaryOp)2>(v32, v19[i]);
-        const double v34 = ir::binary_value_of<(ir::BinaryOp)2>(v33, v17[i]);
-        const double v35 = ir::binary_value_of<(ir::BinaryOp)2>(v33, xb[1][i]);
-        const double v36 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v35);
-        const double v37 = ir::binary_value_of<(ir::BinaryOp)3>(v36, xb[2][i]);
-        const double v38 = ir::binary_value_of<(ir::BinaryOp)3>(v35, v14[i]);
-        const double v40 = (v8[i] != 0.0) ? 0x0.0p+0 : v38;
-        g[2] += v37;
-        g[1] += v34;
-        g[0] += v40;
+        const double v33 = ir::binary_value_of<(ir::BinaryOp)3>(v32, xb[2][i]);
+        const double v34 = ir::binary_value_of<(ir::BinaryOp)3>(v31, v12[i]);
+        const double v36 = (v8[i] != 0.0) ? 0x0.0p+0 : v34;
+        g[2] += v33;
+        g[1] += v30;
+        g[0] += v36;
         for (int k = 0; k < kArgs; ++k) gb[k][i] = g[k];
       }
     }

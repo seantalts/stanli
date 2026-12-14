@@ -32,6 +32,7 @@ namespace stanli {
 struct BuiltinMatrixMap;
 struct BuiltinSpec;
 struct DensitySpec;
+struct StdlibDensity;
 struct FunctionArgumentShape;
 struct RangeSelection;
 struct WienerForm;
@@ -126,6 +127,8 @@ class MirInterp {
       const mir::Expr& source, bool is_int, const std::vector<int64_t>& dims,
       int64_t storage) const;
   Value density_eval(const mir::Expr& e, const DensitySpec& spec);
+  Value stdlib_density_eval(const mir::Expr& e, const StdlibDensity& d,
+                            const std::vector<Value>& values);
   std::optional<Value> stdlib_call(const mir::Expr& e);
   Value stdlib_intrinsic_eval(const mir::Expr& e);
   std::vector<Value> invoke(const mir::FunDef& f, std::vector<Value> values,
@@ -211,6 +214,7 @@ class MirInterp {
   bool model_types_ = false;
   bool stdlib_ = false;
   bool stdlib_any_empty_ = false;
+  int64_t stdlib_idx_ = 0;
   std::optional<CallTypes> call_types_;
   bool probe_ = false;
   mutable bool probe_failed_ = false;

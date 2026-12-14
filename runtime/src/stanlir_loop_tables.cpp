@@ -3683,6 +3683,32 @@ class LoopDataHoistAndSpec {
         walk(body_r, child);
         return;
       }
+      // Too many trips of the enclosing loops to expand together: expand
+      // this loop alone. Its values that depend only on its own index and
+      // on uniform outer values are the same on every outer trip, so they
+      // can still become a table of `trip` entries indexed by this loop.
+      if (sc.T > 1 && trip >= 2 && trip <= kMax1DTuples) {
+        Scope child;
+        child.parent = &sc;
+        child.inherit_nonuniform = false;
+        child.T = trip;
+        child.loops.push_back({oi, body.args[0], lo, hi, trip});
+        child.tuples.resize((size_t)trip);
+        ValEntry iv_ve;
+        iv_ve.elem_len = 1;
+        iv_ve.uniform = false;
+        iv_ve.iv_deps = 1;
+        iv_ve.cone_cost = 0;
+        iv_ve.data.resize((size_t)trip);
+        for (int64_t k = 0; k < trip; ++k) {
+          child.tuples[(size_t)k] = {};
+          child.tuples[(size_t)k][0] = lo + k;
+          iv_ve.data[(size_t)k] = (double)(lo + k);
+        }
+        child.local_vals[body.args[0].v] = std::move(iv_ve);
+        walk(body_r, child);
+        return;
+      }
     }
 
     // Unexpanded loop: only uniform outer values remain valid inside.

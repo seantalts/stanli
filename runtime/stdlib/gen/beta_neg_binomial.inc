@@ -38,8 +38,8 @@ struct beta_neg_binomial_lpmf_family {
     const double v12 = (x[0] >= 0x0.0p+0) ? 1.0 : 0.0;
     const double v15 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v12);
     if (v15 != 0.0) {
-      const double v20 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v20 != 0.0) {
+      const double v18 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v18 != 0.0) {
         reject_scalars(MessageError::Domain, {"beta_neg_binomial_lpmf: Failures variable[", "] is ", ", but must be >= 0!"}, {true, true}, {false, false}, {idx, x[0]});
       } else {
       }
@@ -55,9 +55,9 @@ struct beta_neg_binomial_lpmf_family {
     const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
     const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+    const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
     (void)x;
-    return (v26 != 0.0);
+    return (v22 != 0.0);
   }
   static bool check2_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -69,8 +69,8 @@ struct beta_neg_binomial_lpmf_family {
       const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
       const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
       const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
-      any |= ((v26 != 0.0)) ? 1 : 0;
+      const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+      any |= ((v22 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -80,10 +80,10 @@ struct beta_neg_binomial_lpmf_family {
     const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
     const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
-    if (v26 != 0.0) {
-      const double v37 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v37 != 0.0) {
+    const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+    if (v22 != 0.0) {
+      const double v29 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v29 != 0.0) {
         reject_scalars(MessageError::Domain, {"beta_neg_binomial_lpmf: Number of successes parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[1]});
       } else {
       }
@@ -99,9 +99,9 @@ struct beta_neg_binomial_lpmf_family {
     const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
     const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+    const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
     (void)x;
-    return (v26 != 0.0);
+    return (v22 != 0.0);
   }
   static bool check3_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -113,8 +113,8 @@ struct beta_neg_binomial_lpmf_family {
       const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
       const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
       const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
-      any |= ((v26 != 0.0)) ? 1 : 0;
+      const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+      any |= ((v22 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -124,10 +124,10 @@ struct beta_neg_binomial_lpmf_family {
     const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
     const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
-    if (v26 != 0.0) {
-      const double v37 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v37 != 0.0) {
+    const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+    if (v22 != 0.0) {
+      const double v29 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v29 != 0.0) {
         reject_scalars(MessageError::Domain, {"beta_neg_binomial_lpmf: Prior success parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[2]});
       } else {
       }
@@ -143,9 +143,9 @@ struct beta_neg_binomial_lpmf_family {
     const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
     const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[3]);
     const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+    const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
     (void)x;
-    return (v26 != 0.0);
+    return (v22 != 0.0);
   }
   static bool check4_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -157,8 +157,8 @@ struct beta_neg_binomial_lpmf_family {
       const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
       const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[3]);
       const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
-      any |= ((v26 != 0.0)) ? 1 : 0;
+      const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+      any |= ((v22 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -168,10 +168,10 @@ struct beta_neg_binomial_lpmf_family {
     const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
     const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[3]);
     const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
-    if (v26 != 0.0) {
-      const double v37 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v37 != 0.0) {
+    const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+    if (v22 != 0.0) {
+      const double v29 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v29 != 0.0) {
         reject_scalars(MessageError::Domain, {"beta_neg_binomial_lpmf: Prior failure parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[3]});
       } else {
       }

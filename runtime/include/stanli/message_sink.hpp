@@ -4,7 +4,7 @@
 // neither a return value nor an exception, and a host embedding the
 // runtime has to be able to catch it: redirect it into its own logging,
 // interleave it with its own output, or drop it. Two paths produce it --
-// the OP_PRINT kernel for the model block and the MIR interpreter for
+// StanLIR Message ops for the model block and the MIR interpreter for
 // transformed data and interpreted generated quantities -- and they used
 // to write to stdout independently, so there was nothing to redirect.
 //

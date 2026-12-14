@@ -593,6 +593,20 @@ test_that("summary and diagnostics read the fit's draws", {
   named <- vapply(dimnames(fit$draws)[[3]], function(n)
     any(grepl(paste0(n, ")"), txt, fixed = TRUE)), logical(1))
   expect_true(any(named))
+
+  # Long parameter name (> 64 KiB) exercises the buffer-overflow retry path
+  # in stanli_r_diagnose() and must return the full untruncated name.
+  long_fit <- fit
+  long_name <- paste0("param_", paste(rep("x", 70000L), collapse = ""))
+  long_fit$columns <- rep(long_name, length(fit$columns))
+  long_txt <- paste(capture.output(stanli_diagnose(long_fit)), collapse = "\n")
+  expect_true(nchar(long_txt) > 65536L)
+  expect_true(grepl(long_name, long_txt, fixed = TRUE))
+
+  # Short column names vector fails cleanly instead of reading out of bounds.
+  short_fit <- fit
+  short_fit$columns <- character(0)
+  expect_error(stanli_diagnose(short_fit), "names length")
 })
 
 test_that("optimize finds a mode the sampler can start from", {

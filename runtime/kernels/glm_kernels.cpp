@@ -6,6 +6,7 @@
 //
 // Zero Stan Math autodiff tape (no rvar, no var, no nested_rev_autodiff) and
 // no <stan/math/prim.hpp> aggregate: only Eigen + prim/err + digamma.
+#include <stanli/block_math_prim.hpp>
 #include <stanli/density_layout.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
@@ -33,42 +34,7 @@
 namespace stanli {
 namespace {
 
-// Knuth TwoSum compensated accumulator, matching stdlib_density.hpp:
-// returns the plain sum once any non-finite term appears.
-struct GlmCompensatedSum {
-  double sum = 0.0;
-  double error = 0.0;
-  double plain = 0.0;
-  int64_t n = 0;
-
-  void add(double x) {
-    if (n++ == 0) {
-      sum = plain = x;
-      return;
-    }
-    two_sum_into(sum, x, error);
-    plain += x;
-  }
-
-  double value() const {
-    if (n <= 1 || !std::isfinite(plain)) return plain;
-    return sum + error;
-  }
-};
-
-inline double lgamma_int(int y) {
-  static constexpr int kTableN = 512;
-  static const auto kTable = []() {
-    std::array<double, kTableN> t{};
-    t[0] = 0.0;
-    t[1] = 0.0;
-    for (int k = 2; k < kTableN; ++k)
-      t[(size_t)k] = stan::math::lgamma(static_cast<double>(k) + 1.0);
-    return t;
-  }();
-  if (y < kTableN) return kTable[(size_t)y];
-  return stan::math::lgamma(static_cast<double>(y) + 1.0);
-}
+inline double lgamma_int(int y) { return block_math::lgamma_factorial(y); }
 
 inline bool all_finite(const double* p, int64_t n) {
   for (int64_t i = 0; i < n; ++i)
@@ -389,8 +355,8 @@ void bernoulli_logit_glm_fwd(KernelCtx& ctx) {
                            ctx.in[2].data, eta_buf);
 
   static constexpr double kCutoff = 20.0;
-  GlmCompensatedSum lp_sum;
-  GlmCompensatedSum d_sum;
+  block_math::CompensatedSum lp_sum;
+  block_math::CompensatedSum d_sum;
   const int* y_ptr = ctx.idata;
   for (int64_t i = 0; i < N; ++i) {
     const int yi = s.scalar_y ? y_ptr[0] : y_ptr[i];
@@ -495,9 +461,9 @@ void poisson_log_glm_fwd(KernelCtx& ctx) {
   const bool keep_norm = !mode.propto;
   const int* y_ptr = ctx.idata;
   const bool vec_norm = keep_norm && !s.scalar_y;
-  GlmCompensatedSum lgy_sum;
-  GlmCompensatedSum lp_sum;
-  GlmCompensatedSum d_sum;
+  block_math::CompensatedSum lgy_sum;
+  block_math::CompensatedSum lp_sum;
+  block_math::CompensatedSum d_sum;
   for (int64_t i = 0; i < N; ++i) {
     const int yi = s.scalar_y ? y_ptr[0] : y_ptr[i];
     const double yd = static_cast<double>(yi);
@@ -640,8 +606,8 @@ void neg_binomial_2_log_glm_fwd(KernelCtx& ctx) {
         Eigen::Map<const Eigen::ArrayXd>(theta_buf, N).exp();
   }
 
-  GlmCompensatedSum d_sum;
-  GlmCompensatedSum g_phi_sum;
+  block_math::CompensatedSum d_sum;
+  block_math::CompensatedSum g_phi_sum;
   const int* y_ptr = ctx.idata;
   const bool vec_lgy = include_y_const && !s.scalar_y;
   const bool vec_lgyp = include_phi_const && (!s.scalar_y || !phi_scalar);

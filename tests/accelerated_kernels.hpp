@@ -1,8 +1,8 @@
 // Whether a test of the accelerated dense kernels has anything to check.
 // Without them (a build without STANLI_ACCELERATE, macOS before 15, or the
-// developer switch STANLI_NO_ACCELERATE) no op gets an accelerated opcode,
-// parallel_blas changes nothing, and such a test only repeats the default
-// path with the plain kernels.
+// developer switch STANLI_NO_ACCELERATE) the canonical dense kernels stay on
+// their plain paths, parallel_blas changes nothing, and such a test only
+// repeats the default path without BLAS/LAPACK.
 #ifndef STANLI_TESTS_ACCELERATED_KERNELS_HPP
 #define STANLI_TESTS_ACCELERATED_KERNELS_HPP
 

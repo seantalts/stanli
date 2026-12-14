@@ -84,3 +84,28 @@ test_that("posterior predictive draws feed the bayesplot tutorial", {
     seq(-1, 1, length.out = 12), yrep[1:50, , drop = FALSE]), NA)
   expect_s3_class(plot, "ggplot")
 })
+
+test_that("posterior S3 generics accept stanli_fit directly", {
+  skip_without_runtime()
+  skip_if_not_installed("posterior")
+  fit <- sample_model(es_model(), chains = 2, warmup = 50, samples = 50,
+                      save_warmup = TRUE, seed = 11, refresh = 0)
+  expected <- stanli::as_draws_array(fit)
+
+  expect_identical(posterior::as_draws(fit), expected)
+  expect_identical(posterior::as_draws_array(fit), expected)
+  expect_identical(posterior::as_draws_df(fit), posterior::as_draws_df(expected))
+  expect_identical(posterior::as_draws_matrix(fit),
+                   posterior::as_draws_matrix(expected))
+  expect_identical(posterior::as_draws_list(fit),
+                   posterior::as_draws_list(expected))
+  expect_equal(posterior::as_draws_rvars(fit),
+               posterior::as_draws_rvars(expected))
+  expect_equal(posterior::summarise_draws(fit, "mean", "sd"),
+               posterior::summarise_draws(expected, "mean", "sd"))
+
+  with_sampler <- posterior::as_draws_array(fit, include_sampler = TRUE)
+  expect_true("lp__" %in% posterior::variables(with_sampler))
+  with_warmup <- posterior::as_draws_array(fit, inc_warmup = TRUE)
+  expect_equal(unname(posterior::niterations(with_warmup)), 100L)
+})

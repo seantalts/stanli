@@ -33,16 +33,9 @@ namespace stanli {
   X(OP_MEAN)                          \
   X(OP_SD)                            \
   X(OP_VARIANCE)                      \
-  X(OP_REP_VEC)                       \
   X(OP_INDEX)                         \
   X(OP_SET_INDEX)                     \
-  X(OP_SET_INDEX_INPLACE)             \
-  X(OP_SLICE)                         \
-  X(OP_SET_SLICE)                     \
-  X(OP_SET_SLICE_INPLACE)             \
   X(OP_SET_SLICE_STRIDED)             \
-  X(OP_SET_SLICE_STRIDED_INPLACE)     \
-  X(OP_SLICE_STRIDED)                 \
   X(OP_GATHER)                        \
   X(OP_CONCAT2)                       \
   X(OP_REP_MAT)                       \
@@ -89,13 +82,6 @@ namespace stanli {
   X(OP_ODE)                           \
   X(OP_RNG)                           \
   X(OP_REDUCE_SUM)                    \
-  X(OP_COMPARE)                       \
-  X(OP_INT_ARITH)                     \
-  X(OP_SELECT)                        \
-  X(OP_REP_VEC_DYNAMIC)               \
-  X(OP_INDEX_DYNAMIC)                 \
-  X(OP_SET_INDEX_DYNAMIC)             \
-  X(OP_MATRIX_EXP_DYNAMIC)            \
   X(OP_EIGENVALUES_SYM)               \
   X(OP_EIGENVECTORS_SYM)              \
   X(OP_LOG_SUM_EXP)                   \
@@ -177,8 +163,6 @@ namespace stanli {
   X(OP_CATEGORICAL)                   \
   X(OP_ALL_INTEGER_DENSITY)           \
   X(OP_RUNTIME_INT_DENSITY)           \
-  X(OP_REJECT)                        \
-  X(OP_PRINT)                         \
   X(OP_DIRICHLET_LPDF)                \
   X(OP_PROD_VEC)                      \
   X(OP_EXTREMA_VEC)                   \
@@ -236,7 +220,6 @@ namespace stanli {
   X(OP_EIGENDECOMPOSE_SYM)            \
   X(OP_SVD)                           \
   X(OP_MULTINOMIAL_SOFTMAX_LPMF)      \
-  X(OP_LINSPACED_INT_DYNAMIC)         \
   X(OP_DIAG_MULTIPLY)                 \
   X(OP_FREE_STRUCTURED)
 
@@ -581,13 +564,6 @@ enum AddVariant : uint8_t {
   kAddTransposeLeft = 2,
 };
 
-// GROUP_DOT over contiguous groups (cell_stride 1), each summed the way
-// OP_DOT sums one vector instead of strictly in order. Re-roll emits it
-// for lanes that each ran OP_DOT, so every lane keeps its scalar value.
-enum GroupDotVariant : uint8_t {
-  kGroupDotAsDot = 1,
-};
-
 // Which DIV reverse-mode grouping a StanLIR Div carries in its law, as for
 // PowZeroBaseLaw.
 enum DivLaw : uint8_t {
@@ -858,18 +834,6 @@ inline double erfc_slope(double x) {
 // (stdlib_mir.hpp). OP_LDLT_D: ldlt_d(matrix), values only.
 #define STANLI_STDLIB_OPCODE_LIST(X) X(OP_LDLT_D)
 
-// The large-size forms of dense kernels, which call the system BLAS and
-// LAPACK in a STANLI_ACCELERATE build (stanli/dense_blas.hpp). Only
-// accelerate_dense_ops emits them, and only in that build. Last, so that the
-// other opcodes keep their numbers.
-#define STANLI_ACCELERATED_OPCODE_LIST(X) \
-  X(OP_GEMM_BLAS)                         \
-  X(OP_MATVEC_BLAS)                       \
-  X(OP_CHOLESKY_BLAS)                     \
-  X(OP_MULTI_NORMAL_CHOL_LPDF_BLAS)       \
-  X(OP_MULTI_NORMAL_LPDF_BLAS)            \
-  X(OP_NORMAL_ID_GLM_LPDF_BLAS)
-
 // Every opcode list, in enum order, named once. The enum and the name
 // table both expand this, so a list added to one cannot be forgotten in
 // the other. PLAIN takes (name), DENSITY takes (code, fn, n) and, for a
@@ -886,8 +850,7 @@ inline double erfc_slope(double x) {
   STANLI_TAIL_INT_CDF_LIST(DENSITY)               \
   STANLI_SCALAR_UNARY_LIST(UNARY)                 \
   STANLI_PASS_OPCODE_LIST(PLAIN)                  \
-  STANLI_STDLIB_OPCODE_LIST(PLAIN)                \
-  STANLI_ACCELERATED_OPCODE_LIST(PLAIN)
+  STANLI_STDLIB_OPCODE_LIST(PLAIN)
 
 enum Opcode : uint16_t {
   OP_NONE_ = 0,
@@ -960,13 +923,8 @@ constexpr uint8_t kMergeableDensity = 1 << 0;
 constexpr uint8_t kMergeableIdataDensity = 1 << 1;
 constexpr uint8_t kMergeableAnyDensity =
     kMergeableDensity | kMergeableIdataDensity;
-constexpr uint8_t kWidenable = 1 << 2;
 // Backward reads adjoints/scratch only, never input or output value buffers.
 constexpr uint8_t kBackwardValueFree = 1 << 3;
-constexpr uint8_t kVariantGrouped = 1 << 4;
-// Immutable payload with no slot ids; the op may be treated as reading all of
-// each input.
-constexpr uint8_t kWholeInputPayload = 1 << 5;
 // Bilinear 2-input op whose backward reads in[1] only when in[0] receives an
 // adjoint, reads in[0] only when in[1] receives an adjoint, and never reads
 // output value buffers.
@@ -1014,65 +972,26 @@ constexpr uint8_t op_traits(uint16_t opcode) {
 #undef STANLI_INT_DENSITY_TRAIT
       return op_trait::kMergeableIdataDensity;
 
-    // Native mixture kernels both widen lane-wise and stash all partials
-    // needed by reverse mode, so their backward does not reread inputs.
-    case OP_LOG_MIX:
-    case OP_LSE2:
-      return op_trait::kWidenable | op_trait::kBackwardValueFree;
-
-    case OP_ADD:
-    case OP_SUB:
-    case OP_NEG:
-      return op_trait::kWidenable | op_trait::kBackwardValueFree;
-
     case OP_MUL:
-      return op_trait::kWidenable | op_trait::kBilinearPrimalReads;
-
     case OP_GEMM:
-    case OP_GEMM_BLAS:
     case OP_MATVEC:
-    case OP_MATVEC_BLAS:
     case OP_DIAG_MULTIPLY:
     case OP_GROUP_DOT:
       return op_trait::kBilinearPrimalReads;
 
-    // A comparison and a select of two already-computed values. Both take
-    // every mix of len-1 and len-n operands, so scalar lanes widen to one
-    // elementwise op. The select's backward reads its condition, so it is
-    // not value-free.
-    case OP_COMPARE:
-    case OP_SELECT:
-      return op_trait::kWidenable;
-
-    // Shape-dispatched elementwise ops that can widen scalar lanes in place.
-    case OP_DIV:
-    case OP_POW:
-    case OP_FMA:
-    case OP_EXPV:
-    case OP_LOGV:
-    case OP_INV_LOGIT:
-    case OP_SQRT:
-    case OP_SQUARE:
-    case OP_LOG1M:
-    case OP_TANHV:
-#define STANLI_SCALAR_UNARY_WIDENABLE(code, fn, value, delta, topology) \
-  case code:
-      STANLI_SCALAR_UNARY_LIST(STANLI_SCALAR_UNARY_WIDENABLE)
-#undef STANLI_SCALAR_UNARY_WIDENABLE
-#define STANLI_SCALAR_BINARY_WIDENABLE(code, fn, name) case code:
-      STANLI_SCALAR_BINARY_LIST(STANLI_SCALAR_BINARY_WIDENABLE)
-#undef STANLI_SCALAR_BINARY_WIDENABLE
-      return op_trait::kWidenable;
-
     // Backward routes adjoints without rereading input OR output values. This
     // permits a later destructive update to reuse an input buffer, and a
     // store-produced output to become the next update's base.
+    case OP_LOG_MIX:
+    case OP_LSE2:
+    case OP_ADD:
+    case OP_SUB:
+    case OP_NEG:
     case OP_ADD_N:
     case OP_SUM_VEC:
     case OP_MEAN:
     case OP_SD:
     case OP_VARIANCE:
-    case OP_REP_VEC:
     case OP_CONCAT2:
     case OP_REP_MAT:
     case OP_CUMSUM:
@@ -1084,34 +1003,18 @@ constexpr uint8_t op_traits(uint16_t opcode) {
     case OP_ADD_DIAG:
     case OP_TRACE:
     case OP_INDEX:
-    case OP_SLICE:
-    case OP_SLICE_STRIDED:
     case OP_GATHER:
     case OP_SET_INDEX:
-    case OP_SET_INDEX_INPLACE:
-    case OP_SET_SLICE:
-    case OP_SET_SLICE_INPLACE:
     case OP_SET_SLICE_STRIDED:
-    case OP_SET_SLICE_STRIDED_INPLACE:
     case OP_LOG_SUM_EXP:
     case OP_LOG_SUM_EXP_ROWS:
     case OP_LOG_DIFF_EXP:
     case OP_SUM_ROWS:
     case OP_SEGMENT_SUM:
     case OP_SLIDING_SUM:
+    case OP_EXTREMA_VEC:
       return op_trait::kBackwardValueFree;
 
-    case OP_PROD_VEC:
-      return op_trait::kVariantGrouped;
-
-    case OP_EXTREMA_VEC:
-      return op_trait::kVariantGrouped | op_trait::kBackwardValueFree;
-
-    case OP_CHECK_LOWER:
-    case OP_CHECK_UPPER:
-    case OP_CHECK_MATCHING_DIMS:
-    case OP_CHECK_LUB_FREE:
-      return op_trait::kWholeInputPayload;
     default:
       return 0;
   }
@@ -1119,33 +1022,6 @@ constexpr uint8_t op_traits(uint16_t opcode) {
 
 constexpr bool has_op_trait(uint16_t opcode, uint8_t trait) {
   return (op_traits(opcode) & trait) != 0;
-}
-
-// Ops no rewrite may run a different number of times than the program says.
-// A merged print prints once, a hoisted draw returns the same number twice,
-// and a folded check throws at compile time. OP_CATEGORICAL remains a boundary
-// because its runtime outcome checks must run as written; its call contract
-// itself is comparable in the variant byte.
-constexpr bool is_effectful_op(uint16_t opcode) {
-  switch (opcode) {
-    case OP_CHECK_STRUCTURED:
-    case OP_CHECK_MATCHING_DIMS:
-    case OP_CHECK_LOWER:
-    case OP_CHECK_UPPER:
-    case OP_CHECK_OFFSET_MULTIPLIER:
-    case OP_CHECK_LUB_FREE:
-    case OP_CATEGORICAL:
-    case OP_ALL_INTEGER_DENSITY:
-    case OP_RUNTIME_INT_DENSITY:
-    case OP_RNG:
-    case OP_PRINT:
-    case OP_REJECT:
-    case OP_REDUCE_SUM:
-    case OP_PAR_FOR:
-      return true;
-    default:
-      return false;
-  }
 }
 
 // "OP_NORMAL_LPDF" for a known opcode, "OP_?" otherwise. Diagnostics and
@@ -1235,32 +1111,12 @@ struct Kernel {
   // Diagnostic description owned by this implementation, not the opcode.
   // Unclassified is intentional: missing metadata never proves tape freedom.
   const char* derivative_mechanism = "unclassified";
-  CachedMicroFn cached_micro = nullptr;
-  // The scalar forward as one micro-op (kernel_types.hpp); null for none.
-  CachedFwdMicroFn fwd_micro = nullptr;
-  // The forward and backward that fwd_micro and cached_micro describe. A
-  // caller that replaces only `forward` or `backward` in a copy of an entry
-  // keeps the old description; comparing these exposes the mismatch.
-  void (*fwd_micro_forward)(KernelCtx&) = nullptr;
-  void (*cached_micro_backward)(KernelCtx&) = nullptr;
   // A row-separable kernel (row_kernel.hpp) declares its rows and cost per
   // row from a call's idata and input lengths; its forward and backward cut
   // the rows by row_plan of the same. Null for every other kernel.
   RowCost (*row_cost)(const int* idata, int64_t n_idata, const int64_t* in_len,
                       int n_in) = nullptr;
 };
-
-inline Kernel with_cached_micro(Kernel k, CachedMicroFn micro) {
-  k.cached_micro = micro;
-  k.cached_micro_backward = k.backward;
-  return k;
-}
-
-inline Kernel with_fwd_micro(Kernel k, CachedFwdMicroFn micro) {
-  k.fwd_micro = micro;
-  k.fwd_micro_forward = k.forward;
-  return k;
-}
 
 inline BackwardPrimalReads backward_primal_reads(const Kernel* kernel,
                                                  uint8_t variant) {

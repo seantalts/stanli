@@ -163,8 +163,8 @@ struct SiteId {
 // are generated from tools/ir_schema/ops.py into stanlir_ops_gen.hpp.
 
 // The primal values that a pullback reads: bit 0 the first operand (x or
-// a), bit 1 the second (b), bit 2 the result.
-inline constexpr uint8_t kReadsA = 1, kReadsB = 2, kReadsY = 4;
+// a), bit 1 the second (b), bit 2 the result, bit 3 a third operand (c).
+inline constexpr uint8_t kReadsA = 1, kReadsB = 2, kReadsY = 4, kReadsC = 8;
 inline uint8_t unary_reads(UnaryOp op) {
   switch (op) {
     case UnaryOp::Exp:
@@ -283,6 +283,12 @@ inline uint8_t binary_reads(BinaryOp op) {
       return kReadsA | kReadsB | kReadsY;
   }
   return kReadsA | kReadsB | kReadsY;
+}
+// fma's partials are seed * b, seed * a and seed; log_mix's rule reads its
+// three operands.
+inline uint8_t ternary_reads(TernaryOp op) {
+  return op == TernaryOp::Fma ? (uint8_t)(kReadsA | kReadsB)
+                              : (uint8_t)(kReadsA | kReadsB | kReadsC);
 }
 inline uint8_t reduce_reads(ReduceOp op) {
   return op == ReduceOp::Sum ? 0 : (uint8_t)(kReadsA | kReadsY);
@@ -863,8 +869,12 @@ inline bool is_unused_primal_operand(const Module& m, const Op& op, int k) {
         return (k == 2 && !(r & kReadsA)) || (k == 3 && !(r & kReadsB)) ||
                (k == 4 && !(r & kReadsY));
       }
-      case AdjMode::TernaryRule:
-        return k == 6;
+      case AdjMode::TernaryRule: {
+        const uint8_t r =
+            ternary_reads(static_cast<TernaryOp>(op.aux & 0xFFFFu));
+        return (k == 3 && !(r & kReadsA)) || (k == 4 && !(r & kReadsB)) ||
+               (k == 5 && !(r & kReadsC)) || (k == 6 && !(r & kReadsY));
+      }
       case AdjMode::ReduceRule: {
         const uint8_t r = reduce_reads(static_cast<ReduceOp>(op.aux));
         return (k == 1 && !(r & kReadsA)) || (k == 2 && !(r & kReadsY));

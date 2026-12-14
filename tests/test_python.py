@@ -1490,6 +1490,18 @@ def test_summary_and_diagnostics():
     ebfmi = fit.ebfmi()
     assert ebfmi.shape == (4,) and (ebfmi > 0.3).all(), ebfmi
 
+    # Long parameter name (> 64 KiB) exercises the buffer-overflow retry path
+    # in Fit.diagnose() and must return the full untruncated name.
+    orig_names = fit.names
+    long_name = "param_" + ("x" * 70000)
+    try:
+        fit.names = [long_name for _ in orig_names]
+        long_text = fit.diagnose()
+        assert len(long_text) > 65536
+        assert long_name in long_text
+    finally:
+        fit.names = orig_names
+
     # A single parameter's summary is the same numbers, not a re-fit.
     one = fit.summary(params=["mu"])
     assert len(one) == 1 and one.names == ["mu"]

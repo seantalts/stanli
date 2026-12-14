@@ -660,8 +660,86 @@ void chol_fwd_t(KernelCtx& ctx) {
   FixM<N, N> a = FixCMap<N, N>(ctx.in[0].data, n, n);
   FixMap<N, N>(ctx.out.data, n, n) = stan::math::cholesky_decompose(a);
 }
+#ifdef STANLI_ACCELERATE
+inline bool use_blas_cholesky(int64_t n) {
+  return n >= blas::thresholds().cholesky_min_n && blas::active();
+}
+
+// The blocked reverse pass of Stan Math's cholesky_lambda (Iain Murray,
+// "Differentiation of the Cholesky decomposition", 2016), step for step,
+// with each block operation a BLAS call. Blocks are views into the n x n
+// factor L and the working adjoint W, both column-major with leading
+// dimension n; W starts as the lower triangle of the output adjoint.
+void chol_blas_bwd(KernelCtx& ctx) {
+  const int64_t n = ctx.idata[0];
+  const double* L = ctx.out.data;
+  ScratchMark mark(ctx_scratch(ctx));
+  double* W = mark.arena()->alloc<double>(static_cast<size_t>(n * n));
+  for (int64_t c = 0; c < n; ++c)
+    for (int64_t r = 0; r < n; ++r)
+      W[r + c * n] = r >= c ? ctx.out_adj_vec.data[r + c * n] : 0.0;
+  const auto at = [n](auto* base, int64_t r, int64_t c) {
+    return base + r + c * n;
+  };
+  int64_t block = std::max<int64_t>(n / 8, 8);
+  block = std::min<int64_t>(block, 128);
+  for (int64_t k = n; k > 0; k -= block) {
+    const int64_t j = std::max<int64_t>(0, k - block);
+    const int64_t nb = k - j, mb = n - k;
+    const double* R = at(L, j, 0);  // nb x j
+    const double* D = at(L, j, j);  // nb x nb, lower
+    const double* B = at(L, k, 0);  // mb x j
+    const double* C = at(L, k, j);  // mb x nb
+    double* R_adj = at(W, j, 0);
+    double* D_adj = at(W, j, j);
+    double* B_adj = at(W, k, 0);
+    double* C_adj = at(W, k, j);
+    if (mb > 0) {
+      blas::trsm_lower(false, false, mb, nb, 1.0, D, n, C_adj, n);
+      blas::gemm(false, false, mb, j, nb, -1.0, C_adj, n, R, n, 1.0, B_adj, n);
+      blas::gemm(true, false, nb, nb, mb, -1.0, C_adj, n, C, n, 1.0, D_adj, n);
+    }
+    // D_adj = D' * tril(D_adj), then copy its lower triangle to the upper.
+    for (int64_t c = 1; c < nb; ++c)
+      for (int64_t r = 0; r < c; ++r) D_adj[r + c * n] = 0.0;
+    blas::trmm_lower_left(true, nb, nb, 1.0, D, n, D_adj, n);
+    for (int64_t c = 1; c < nb; ++c)
+      for (int64_t r = 0; r < c; ++r) D_adj[r + c * n] = D_adj[c + r * n];
+    blas::trsm_lower(true, true, nb, nb, 1.0, D, n, D_adj, n);
+    blas::trsm_lower(false, false, nb, nb, 1.0, D, n, D_adj, n);
+    blas::gemm(true, false, nb, j, mb, -1.0, C_adj, n, B, n, 1.0, R_adj, n);
+    blas::symm_lower_left(nb, j, -1.0, D_adj, n, R, n, 1.0, R_adj, n);
+    for (int64_t d = 0; d < nb; ++d) D_adj[d + d * n] *= 0.5;
+  }
+  double* adj = ctx.in_adj[0].data;
+  for (int64_t c = 0; c < n; ++c)
+    for (int64_t r = c; r < n; ++r) adj[r + c * n] += W[r + c * n];
+}
+
+#endif
+
 void chol_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
+#ifdef STANLI_ACCELERATE
+  if (!ctx.dyn_lengths && use_blas_cholesky(n)) {
+    static constexpr const char* function = "cholesky_decompose";
+    CMapM a(ctx.in[0].data, n, n);
+    stan::math::check_symmetric(function, "m", a);
+    stan::math::check_not_nan(function, "m", a);
+    double* l = ctx.out.data;
+    std::copy(a.data(), a.data() + n * n, l);
+    const int info = blas::potrf_lower(n, l, n);
+    bool positive = info == 0;
+    for (int64_t j = 0; j < n; ++j) {
+      positive = positive && l[j + j * n] > 0.0;
+      for (int64_t i = 0; i < j; ++i) l[i + j * n] = 0.0;
+    }
+    if (!positive)
+      stan::math::throw_domain_error(function, "Matrix",
+                                     " is not positive definite", "m");
+    return;
+  }
+#endif
   if (n == 2 && fixed_small_matrices()) return chol_fwd_t<2>(ctx);
   chol_fwd_t<Eigen::Dynamic>(ctx);
 }
@@ -698,6 +776,12 @@ void chol_bwd_small(KernelCtx& ctx, int n) {
 void chol_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
   const int64_t n = ctx.idata[0];
+#ifdef STANLI_ACCELERATE
+  if (!ctx.dyn_lengths && use_blas_cholesky(n)) {
+    chol_blas_bwd(ctx);
+    return;
+  }
+#endif
   if (n <= 2 && fixed_small_matrices())
     return chol_bwd_small(ctx, static_cast<int>(n));
   CMapM factor(ctx.out.data, n, n);
@@ -736,28 +820,6 @@ void matrix_exp_bwd_n(KernelCtx& ctx, int64_t n) {
   MapM(ctx.in_adj[0].data, n, n) += e.topRightCorner(n, n) * scale;
 }
 void matrix_exp_bwd(KernelCtx& ctx) { matrix_exp_bwd_n(ctx, ctx.idata[0]); }
-int64_t dynamic_square_extent(const KernelCtx& ctx) {
-  if (ctx.n_in != 2 || ctx.in[1].len != 1)
-    throw std::logic_error("dynamic matrix_exp extent is not scalar");
-  const double raw = ctx.in[1].data[0];
-  if (!std::isfinite(raw) || std::trunc(raw) != raw || raw < 0)
-    throw std::domain_error("dynamic matrix_exp extent is invalid");
-  const int64_t n = static_cast<int64_t>(raw);
-  if (n != 0 && n > ctx.in[0].len / n)
-    throw std::out_of_range("dynamic matrix_exp extent exceeds capacity");
-  return n;
-}
-void matrix_exp_dynamic_fwd(KernelCtx& ctx) {
-  const int64_t n = dynamic_square_extent(ctx);
-  std::fill(ctx.out.data, ctx.out.data + ctx.out.len, 0.0);
-  if (n != 0)
-    MapM(ctx.out.data, n, n) =
-        stan::math::matrix_exp(CMapM(ctx.in[0].data, n, n));
-}
-void matrix_exp_dynamic_bwd(KernelCtx& ctx) {
-  const int64_t n = dynamic_square_extent(ctx);
-  matrix_exp_bwd_n(ctx, n);
-}
 
 // ---- inverse / inverse_spd / log_determinant -----------------------------
 // All three use Stan Math itself in both sweeps. Inverse and log_determinant
@@ -1376,8 +1438,9 @@ bool mn_single_shape(const KernelCtx& ctx) {
 double mn_single_fwd(KernelCtx& ctx) {
   static constexpr const char* function = "multi_normal_lpdf";
   const int64_t n = vectorized_layout(ctx.idata, ctx.n_idata, 2).width;
-  const unsigned mask = density_mode(ctx).active & 7u;
-  const bool propto = density_mode(ctx).propto;
+  const DensityMode mode = density_mode(ctx);
+  const unsigned mask = mode.active & 7u;
+  const bool propto = mode.propto;
   const bool record = !values_only(ctx);
   CMapV y(ctx.in[0].data, n), mu(ctx.in[1].data, n);
   CMapM sigma(ctx.in[2].data, n, n);
@@ -1385,6 +1448,54 @@ double mn_single_fwd(KernelCtx& ctx) {
   stan::math::check_finite(function, "Location parameter", mu);
   stan::math::check_not_nan(function, "Random variable", y);
   stan::math::check_symmetric(function, "Covariance matrix", sigma);
+#ifdef STANLI_ACCELERATE
+  // For an active covariance above the BLAS threshold, compute the inverse via
+  // LAPACK dpotrf + dpotri when the matrix is well-conditioned enough that
+  // Stan Math's LDLT check would also accept it; otherwise fall through to the
+  // LDLT path for Stan Math's exact result and error message.
+  if (!ctx.dyn_lengths && (mask & 4u) && !mode.elementwise &&
+      n >= blas::thresholds().mn_cov_min_n && blas::active()) {
+    MatD inverse = MatD::Zero(n, n);
+    inverse.triangularView<Eigen::Lower>() =
+        sigma.triangularView<Eigen::Lower>();
+    if (blas::potrf_lower(n, inverse.data(), n) == 0) {
+      double log_det = 0;
+      for (int64_t i = 0; i < n; ++i) log_det += std::log(inverse(i, i));
+      log_det *= 2;
+      if (blas::potri_lower(n, inverse.data(), n) == 0) {
+        inverse.triangularView<Eigen::StrictlyUpper>() = inverse.transpose();
+        const double smax = sigma.cwiseAbs().maxCoeff();
+        const double imax = inverse.cwiseAbs().maxCoeff();
+        const double cond =
+            (smax > 0.0 && imax > 0.0 && std::isfinite(smax) &&
+             std::isfinite(imax))
+                ? ((sigma / smax).norm() * (inverse / imax).norm()) *
+                      (smax * imax)
+                : std::numeric_limits<double>::infinity();
+        const double cond_limit =
+            1.0 / (1e4 * double(n) * std::numeric_limits<double>::epsilon());
+        if (cond < cond_limit && std::isfinite(log_det)) {
+          if (record) std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
+          double logp = 0.0;
+          if (!propto) logp += stan::math::NEG_LOG_SQRT_TWO_PI * n;
+          VecD difference = (y - mu).eval();
+          VecD half(n);
+          blas::gemv(false, n, n, 1.0, inverse.data(), n, difference.data(),
+                     0.0, half.data());
+          logp += -0.5 * log_det;
+          if (record)
+            MapM(ctx.scratch + 2 * n, n, n) +=
+                0.5 * (half * half.transpose() - inverse);
+          logp += -0.5 * stan::math::dot_product(difference, half);
+          if (record && (mask & 1u)) Eigen::Map<VecD>(ctx.scratch, n) += -half;
+          if (record && (mask & 2u))
+            Eigen::Map<VecD>(ctx.scratch + n, n) += half;
+          return logp;
+        }
+      }
+    }
+  }
+#endif
   auto factor = stan::math::make_ldlt_factor(sigma);
   stan::math::check_ldlt_factor(function, "LDLT_Factor of covariance parameter",
                                 factor);
@@ -1480,12 +1591,37 @@ double mnc_direct_fwd(KernelCtx& ctx) {
   CMapM L(ctx.in[2].data, n, n);
   mnc_checks(y, mu, L);
   if (n == 0) return 0.0;
-  if (record) std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
 
   double logp(0.0);
   if (!propto) logp += stan::math::NEG_LOG_SQRT_TWO_PI * n;
   // include_summand<propto, T_y, T_loc, T_covar_elem>.
   if (propto && mask == 0) return logp;
+
+#ifdef STANLI_ACCELERATE
+  if (!ctx.dyn_lengths && propto && !mode.elementwise && mask == 0x4u &&
+      n >= blas::thresholds().tri_inverse_min_n && blas::active()) {
+    VecD y_minus_mu = y - mu;
+    MatD inv_L = MatD::Zero(n, n);
+    inv_L.triangularView<Eigen::Lower>() = L.triangularView<Eigen::Lower>();
+    // A zero on the diagonal: keep Stan Math's infinities and NaNs.
+    if (blas::trtri_lower(n, inv_L.data(), n) != 0)
+      inv_L = stan::math::mdivide_left_tri<Eigen::Lower>(L);
+    VecD half_v = y_minus_mu;
+    blas::trmv_lower(false, n, inv_L.data(), n, half_v.data());
+    logp += stan::math::sum(stan::math::log(inv_L.diagonal()));
+    if (record) {
+      std::fill_n(ctx.scratch, 2 * n, 0.0);
+      VecD scaled_diff_v = half_v;
+      blas::trmv_lower(true, n, inv_L.data(), n, scaled_diff_v.data());
+      MapM(ctx.scratch + 2 * n, n, n) =
+          scaled_diff_v * half_v.transpose() - inv_L.transpose();
+    }
+    logp -= 0.5 * stan::math::sum(stan::math::dot_self(half_v));
+    return logp;
+  }
+#endif
+
+  if (record) std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
 
   Eigen::RowVectorXd half;
   VecD scaled_diff;
@@ -1604,9 +1740,33 @@ void mnc_fwd(KernelCtx& ctx) {
 int64_t gemm_rows(const KernelCtx& ctx, int64_t live) {
   return ctx.dyn_lengths ? live : ctx.idata[0];
 }
+#ifdef STANLI_ACCELERATE
+inline bool buffers_overlap(const double* a, int64_t na, const double* b,
+                            int64_t nb) {
+  if (na <= 0 || nb <= 0 || a == nullptr || b == nullptr) return false;
+  const auto a0 = reinterpret_cast<std::uintptr_t>(a);
+  const auto a1 = a0 + static_cast<std::uintptr_t>(na) * sizeof(double);
+  const auto b0 = reinterpret_cast<std::uintptr_t>(b);
+  const auto b1 = b0 + static_cast<std::uintptr_t>(nb) * sizeof(double);
+  return a0 < b1 && b0 < a1;
+}
+inline bool use_blas_gemm(int64_t ra, int64_t ca, int64_t cb) {
+  return std::min({ra, ca, cb}) >= blas::thresholds().gemm_min_dim &&
+         blas::active();
+}
+#endif
 void gemm_fwd_dynamic(KernelCtx& ctx) {
   const int64_t ra = gemm_rows(ctx, ctx.out.len),
                 ca = live_product_cols(ctx, 3), cb = ctx.idata[2];
+#ifdef STANLI_ACCELERATE
+  if (!ctx.dyn_lengths && use_blas_gemm(ra, ca, cb) &&
+      !buffers_overlap(ctx.out.data, ra * cb, ctx.in[0].data, ra * ca) &&
+      !buffers_overlap(ctx.out.data, ra * cb, ctx.in[1].data, ca * cb)) {
+    blas::gemm(false, false, ra, cb, ca, 1.0, ctx.in[0].data, ra,
+               ctx.in[1].data, ca, 0.0, ctx.out.data, ra);
+    return;
+  }
+#endif
   CMapM A(ctx.in[0].data, ra, ca);
   CMapM B(ctx.in[1].data, ca, cb);
   MapM(ctx.out.data, ra, cb) = A * B;
@@ -1614,6 +1774,30 @@ void gemm_fwd_dynamic(KernelCtx& ctx) {
 void gemm_bwd_dynamic(KernelCtx& ctx) {
   const int64_t ra = gemm_rows(ctx, ctx.out_adj_vec.len),
                 ca = live_product_cols(ctx, 3), cb = ctx.idata[2];
+#ifdef STANLI_ACCELERATE
+  if (!ctx.dyn_lengths && use_blas_gemm(ra, ca, cb)) {
+    const double* dO = ctx.out_adj_vec.data;
+    const bool ok0 =
+        !ctx.in_adj[0].data ||
+        (!buffers_overlap(ctx.in_adj[0].data, ra * ca, dO, ra * cb) &&
+         !buffers_overlap(ctx.in_adj[0].data, ra * ca, ctx.in[1].data,
+                          ca * cb));
+    const bool ok1 =
+        !ctx.in_adj[1].data ||
+        (!buffers_overlap(ctx.in_adj[1].data, ca * cb, ctx.in[0].data,
+                          ra * ca) &&
+         !buffers_overlap(ctx.in_adj[1].data, ca * cb, dO, ra * cb));
+    if (ok0 && ok1) {
+      if (ctx.in_adj[0].data)
+        blas::gemm(false, true, ra, ca, cb, 1.0, dO, ra, ctx.in[1].data, ca,
+                   1.0, ctx.in_adj[0].data, ra);
+      if (ctx.in_adj[1].data)
+        blas::gemm(true, false, ca, cb, ra, 1.0, ctx.in[0].data, ra, dO, ra,
+                   1.0, ctx.in_adj[1].data, ca);
+      return;
+    }
+  }
+#endif
   CMapM A(ctx.in[0].data, ra, ca);
   CMapM B(ctx.in[1].data, ca, cb);
   CMapM dO(ctx.out_adj_vec.data, ra, cb);
@@ -1869,7 +2053,129 @@ int64_t nid_glm_scratch(const Op& op, const Slot* slots) {
   return n;
 }
 
-void nid_glm_fwd(KernelCtx& ctx) { ctx.out.data[0] = nid_glm_eval(ctx); }
+#ifdef STANLI_ACCELERATE
+// normal_id_glm with data y (one per row) and a data design X, and an active
+// beta: Stan Math's prim normal_id_glm_lpdf step for step, with X * beta and
+// X' * mu_derivative from dgemv. The partials of alpha, beta and sigma go to
+// scratch in nid_glm_eval's layout, so nid_glm_bwd reads them.
+double nid_glm_blas_value(KernelCtx& ctx) {
+  static constexpr const char* function = "normal_id_glm_lpdf";
+  const GlmLayout layout = glm_layout(ctx.idata, ctx.n_idata);
+  const int64_t rows = layout.rows, cols = layout.cols;
+  const DensityMode mode = density_mode(ctx);
+  const bool propto = mode.propto;
+  const bool alpha_var = mode.is_active(2), sigma_var = mode.is_active(4);
+  const int64_t na = ctx.in[2].len, ns = ctx.in[4].len;
+  CMapV y(ctx.in[0].data, rows), beta(ctx.in[3].data, cols);
+  CMapV alpha(ctx.in[2].data, na), sigma(ctx.in[4].data, ns);
+  const double* x = ctx.in[1].data;
+  if (ns == 1)
+    stan::math::check_positive_finite(function, "Scale vector", sigma(0));
+  else
+    stan::math::check_positive_finite(function, "Scale vector", sigma);
+  const bool record = !values_only(ctx);
+  if (rows == 0 || ns == 0) {
+    if (record) std::fill_n(ctx.scratch, na + cols + ns, 0.0);
+    return 0;
+  }
+
+  double* d_alpha = nullptr;
+  double* d_beta = nullptr;
+  double* d_sigma = nullptr;
+  if (record) {
+    d_alpha = ctx.scratch;
+    d_beta = d_alpha + na;
+    d_sigma = d_beta + cols;
+    std::fill_n(ctx.scratch, na + cols + ns, 0.0);
+  }
+
+  Eigen::ArrayXd y_scaled(rows);
+  blas::gemv(false, rows, cols, 1.0, x, rows, beta.data(), 0.0,
+             y_scaled.data());
+  double y_scaled_sq_sum;
+  const auto finish = [&](const auto& inv_sigma) {
+    if (na == 1)
+      y_scaled = (y.array() - y_scaled - alpha(0)) * inv_sigma;
+    else
+      y_scaled = (y.array() - y_scaled - alpha.array()) * inv_sigma;
+    if (!record) {
+      y_scaled_sq_sum = (y_scaled * y_scaled).sum();
+      return;
+    }
+    const VecD mu_derivative = (inv_sigma * y_scaled).matrix();
+    blas::gemv(true, rows, cols, 1.0, x, rows, mu_derivative.data(), 0.0,
+               d_beta);
+    if (alpha_var) {
+      if (na == 1)
+        d_alpha[0] = mu_derivative.sum();
+      else
+        Eigen::Map<VecD>(d_alpha, na) = mu_derivative;
+    }
+    if (sigma_var) {
+      if constexpr (std::is_same_v<std::decay_t<decltype(inv_sigma)>, double>) {
+        y_scaled_sq_sum = (y_scaled * y_scaled).sum();
+        d_sigma[0] = (y_scaled_sq_sum - double(rows)) * inv_sigma;
+      } else {
+        const Eigen::ArrayXd y_scaled_sq = y_scaled * y_scaled;
+        y_scaled_sq_sum = y_scaled_sq.sum();
+        Eigen::Map<Eigen::ArrayXd>(d_sigma, ns) = (y_scaled_sq - 1) * inv_sigma;
+      }
+    } else {
+      y_scaled_sq_sum = (y_scaled * y_scaled).sum();
+    }
+  };
+  if (ns == 1)
+    finish(1.0 / sigma(0));
+  else
+    finish((1.0 / sigma.array()).eval());
+
+  if (!std::isfinite(y_scaled_sq_sum)) {
+    stan::math::check_finite(function, "Vector of dependent variables", y);
+    stan::math::check_finite(function, "Weight vector", beta);
+    if (na == 1)
+      stan::math::check_finite(function, "Intercept", alpha(0));
+    else
+      stan::math::check_finite(function, "Intercept", alpha);
+    stan::math::check_finite(function, "Matrix of independent variables",
+                             y_scaled_sq_sum);
+  }
+  double logp = 0.0;
+  if (!propto) logp += stan::math::NEG_LOG_SQRT_TWO_PI * rows;
+  if (!propto || sigma_var) {
+    if (ns == 1)
+      logp -= rows * std::log(sigma(0));
+    else
+      logp -= stan::math::sum(stan::math::log(sigma));
+  }
+  logp -= 0.5 * y_scaled_sq_sum;
+  if (record)
+    for (int64_t i = 0; i < na + cols + ns; ++i)
+      ctx.scratch[i] = 0.0 + ctx.scratch[i];
+  return logp;
+}
+#endif
+
+void nid_glm_fwd(KernelCtx& ctx) {
+#ifdef STANLI_ACCELERATE
+  if (!ctx.dyn_lengths && ctx.n_in == 5) {
+    const DensityMode mode = density_mode(ctx);
+    const GlmLayout layout = glm_layout(ctx.idata, ctx.n_idata);
+    const int64_t rows = layout.rows, cols = layout.cols;
+    const int64_t na = ctx.in[2].len, ns = ctx.in[4].len;
+    const blas::Thresholds& t = blas::thresholds();
+    if (!mode.is_active(0) && !mode.is_active(1) && mode.is_active(3) &&
+        !mode.elementwise && !layout.row_vector_design() &&
+        ctx.in[0].len == rows && ctx.in[1].len == rows * cols &&
+        ctx.in[3].len == cols && (na == 1 || na == rows) &&
+        (ns == 1 || ns == rows) && rows >= t.glm_min_rows &&
+        cols >= t.glm_min_cols && blas::active()) {
+      ctx.out.data[0] = nid_glm_blas_value(ctx);
+      return;
+    }
+  }
+#endif
+  ctx.out.data[0] = nid_glm_eval(ctx);
+}
 
 void nid_glm_bwd(KernelCtx& ctx) {
   const DensityMode mode = density_mode(ctx);
@@ -3279,330 +3585,6 @@ STANLI_TAIL_CDF_LIST(STANLI_TAIL_CDF_KERNEL)
 STANLI_TAIL_INT_CDF_LIST(STANLI_TAIL_INT_CDF_KERNEL)
 #undef STANLI_TAIL_INT_CDF_KERNEL
 
-#ifdef STANLI_ACCELERATE
-// ---- accelerated forms of the large dense kernels -------------------------
-// pass_dense_blas (runtime/src/stanlir_passes.cpp) gives an op one of these
-// opcodes only when its static sizes reach the threshold in
-// blas::thresholds(), and never with dynamic lengths (dyn_lengths), so
-// the plain kernels above still run every smaller op. The results agree with
-// the plain kernels to rounding; they are not bitwise equal.
-
-// out = A * B; idata = {rows_a, cols_a, cols_b}.
-void gemm_blas_fwd(KernelCtx& ctx) {
-  const int64_t ra = ctx.idata[0], ca = ctx.idata[1], cb = ctx.idata[2];
-  blas::gemm(false, false, ra, cb, ca, 1.0, ctx.in[0].data, ra, ctx.in[1].data,
-             ca, 0.0, ctx.out.data, ra);
-}
-void gemm_blas_bwd(KernelCtx& ctx) {
-  const int64_t ra = ctx.idata[0], ca = ctx.idata[1], cb = ctx.idata[2];
-  const double* dO = ctx.out_adj_vec.data;
-  if (ctx.in_adj[0].data)
-    blas::gemm(false, true, ra, ca, cb, 1.0, dO, ra, ctx.in[1].data, ca, 1.0,
-               ctx.in_adj[0].data, ra);
-  if (ctx.in_adj[1].data)
-    blas::gemm(true, false, ca, cb, ra, 1.0, ctx.in[0].data, ra, dO, ra, 1.0,
-               ctx.in_adj[1].data, ca);
-}
-
-// out = X * beta with data X; idata = {rows, cols}.
-void matvec_blas_fwd(KernelCtx& ctx) {
-  const int64_t rows = ctx.idata[0], cols = ctx.idata[1];
-  blas::gemv(false, rows, cols, 1.0, ctx.in[0].data, rows, ctx.in[1].data, 0.0,
-             ctx.out.data);
-}
-void matvec_blas_bwd(KernelCtx& ctx) {
-  if (!ctx.in_adj[1].data) return;
-  const int64_t rows = ctx.idata[0], cols = ctx.idata[1];
-  blas::gemv(true, rows, cols, 1.0, ctx.in[0].data, rows, ctx.out_adj_vec.data,
-             1.0, ctx.in_adj[1].data);
-}
-
-// cholesky_decompose with LAPACK's dpotrf and the checks and messages of
-// Stan Math's double overload.
-void chol_blas_fwd(KernelCtx& ctx) {
-  static constexpr const char* function = "cholesky_decompose";
-  const int64_t n = ctx.idata[0];
-  CMapM a(ctx.in[0].data, n, n);
-  stan::math::check_symmetric(function, "m", a);
-  stan::math::check_not_nan(function, "m", a);
-  double* l = ctx.out.data;
-  std::copy(a.data(), a.data() + n * n, l);
-  const int info = blas::potrf_lower(n, l, n);
-  bool positive = info == 0;
-  for (int64_t j = 0; j < n; ++j) {
-    positive = positive && l[j + j * n] > 0.0;
-    for (int64_t i = 0; i < j; ++i) l[i + j * n] = 0.0;
-  }
-  if (!positive)
-    stan::math::throw_domain_error(function, "Matrix",
-                                   " is not positive definite", "m");
-}
-
-// The blocked reverse pass of Stan Math's cholesky_lambda (Iain Murray,
-// "Differentiation of the Cholesky decomposition", 2016), step for step,
-// with each block operation a BLAS call. Blocks are views into the n x n
-// factor L and the working adjoint W, both column-major with leading
-// dimension n; W starts as the lower triangle of the output adjoint.
-void chol_blas_bwd(KernelCtx& ctx) {
-  if (!ctx.in_adj[0].data) return;
-  const int64_t n = ctx.idata[0];
-  const double* L = ctx.out.data;
-  double* W = ctx.scratch;
-  for (int64_t c = 0; c < n; ++c)
-    for (int64_t r = 0; r < n; ++r)
-      W[r + c * n] = r >= c ? ctx.out_adj_vec.data[r + c * n] : 0.0;
-  const auto at = [n](auto* base, int64_t r, int64_t c) {
-    return base + r + c * n;
-  };
-  int64_t block = std::max<int64_t>(n / 8, 8);
-  block = std::min<int64_t>(block, 128);
-  for (int64_t k = n; k > 0; k -= block) {
-    const int64_t j = std::max<int64_t>(0, k - block);
-    const int64_t nb = k - j, mb = n - k;
-    const double* R = at(L, j, 0);  // nb x j
-    const double* D = at(L, j, j);  // nb x nb, lower
-    const double* B = at(L, k, 0);  // mb x j
-    const double* C = at(L, k, j);  // mb x nb
-    double* R_adj = at(W, j, 0);
-    double* D_adj = at(W, j, j);
-    double* B_adj = at(W, k, 0);
-    double* C_adj = at(W, k, j);
-    if (mb > 0) {
-      blas::trsm_lower(false, false, mb, nb, 1.0, D, n, C_adj, n);
-      blas::gemm(false, false, mb, j, nb, -1.0, C_adj, n, R, n, 1.0, B_adj, n);
-      blas::gemm(true, false, nb, nb, mb, -1.0, C_adj, n, C, n, 1.0, D_adj, n);
-    }
-    // D_adj = D' * tril(D_adj), then copy its lower triangle to the upper.
-    for (int64_t c = 1; c < nb; ++c)
-      for (int64_t r = 0; r < c; ++r) D_adj[r + c * n] = 0.0;
-    blas::trmm_lower_left(true, nb, nb, 1.0, D, n, D_adj, n);
-    for (int64_t c = 1; c < nb; ++c)
-      for (int64_t r = 0; r < c; ++r) D_adj[r + c * n] = D_adj[c + r * n];
-    blas::trsm_lower(true, true, nb, nb, 1.0, D, n, D_adj, n);
-    blas::trsm_lower(false, false, nb, nb, 1.0, D, n, D_adj, n);
-    blas::gemm(true, false, nb, j, mb, -1.0, C_adj, n, B, n, 1.0, R_adj, n);
-    blas::symm_lower_left(nb, j, -1.0, D_adj, n, R, n, 1.0, R_adj, n);
-    for (int64_t d = 0; d < nb; ++d) D_adj[d + d * n] *= 0.5;
-  }
-  double* adj = ctx.in_adj[0].data;
-  for (int64_t c = 0; c < n; ++c)
-    for (int64_t r = c; r < n; ++r) adj[r + c * n] += W[r + c * n];
-}
-int64_t chol_blas_scratch(const Op& op, const Slot*) {
-  return op.n_idata > 0 ? int64_t(op.idata[0]) * op.idata[0] : 0;
-}
-
-// multi_normal_cholesky with propto and only L active, with the inverse of L
-// from LAPACK's dtrtri and the two triangular products from dtrmv. It writes
-// only the n*n partial of L, so mnc_blas_eligible must keep every other
-// activity mask and propto=false on mnc_direct_fwd.
-bool mnc_blas_eligible(const Op& op, const Slot* slots) {
-  if (op.n_in != 3 || op.out < 0 || slots == nullptr || op.in[0] < 0 ||
-      op.in[1] < 0 || op.in[2] < 0)
-    return false;
-  const DensityMode mode = density_mode(op);
-  return mode.propto && !mode.elementwise && mode.active == 0x4u &&
-         mnc_path(op.variant, op.idata, op.n_idata, op.n_in,
-                  slots[op.in[0]].len, slots[op.in[1]].len, slots[op.in[2]].len,
-                  slots[op.out].len) != kMncGeneric;
-}
-int64_t mnc_blas_scratch(const Op& op, const Slot* slots) {
-  if (!mnc_blas_eligible(op, slots)) return tail_density_scratch<3>(op, slots);
-  const int64_t n = vectorized_layout(op.idata, op.n_idata, 2).width;
-  return n * n;
-}
-double mnc_blas_fwd_value(KernelCtx& ctx) {
-  const int64_t n = vectorized_layout(ctx.idata, ctx.n_idata, 2).width;
-  CMapV y(ctx.in[0].data, n), mu(ctx.in[1].data, n);
-  CMapM L(ctx.in[2].data, n, n);
-  mnc_checks(y, mu, L);
-  if (n == 0) return 0.0;
-
-  VecD y_minus_mu = y - mu;
-  MatD inv_L = MatD::Zero(n, n);
-  inv_L.triangularView<Eigen::Lower>() = L.triangularView<Eigen::Lower>();
-  // A zero on the diagonal: keep Stan Math's infinities and NaNs.
-  if (blas::trtri_lower(n, inv_L.data(), n) != 0)
-    inv_L = stan::math::mdivide_left_tri<Eigen::Lower>(L);
-  VecD half = y_minus_mu;
-  blas::trmv_lower(false, n, inv_L.data(), n, half.data());
-
-  double logp(0.0);
-  logp += stan::math::sum(stan::math::log(inv_L.diagonal()));
-  if (!values_only(ctx)) {
-    VecD scaled_diff = half;
-    blas::trmv_lower(true, n, inv_L.data(), n, scaled_diff.data());
-    MapM(ctx.scratch, n, n) =
-        scaled_diff * half.transpose() - inv_L.transpose();
-  }
-  logp -= 0.5 * stan::math::sum(stan::math::dot_self(half));
-  return logp;
-}
-void mnc_blas_fwd(KernelCtx& ctx) { ctx.out.data[0] = mnc_blas_fwd_value(ctx); }
-
-// multi_normal for one vector with an active covariance: mn_single_fwd with
-// the inverse from LAPACK's dpotrf and dpotri. Stan Math decides rejection
-// with an LDLT factor, so this path takes a covariance only when it can
-// tell that the LDLT would accept it too: dpotrf succeeds, and the smallest
-// eigenvalue, which is at least 1 / |Sigma^-1|_F, is far above the rounding
-// error of a factorization, 1e4 * n * eps * |Sigma|_F. Any other
-// covariance, non-finite ones included, goes to mn_single_fwd, which gives
-// Stan Math's result and Stan Math's error.
-double mn_blas_fwd_value(KernelCtx& ctx) {
-  static constexpr const char* function = "multi_normal_lpdf";
-  const int64_t n = vectorized_layout(ctx.idata, ctx.n_idata, 2).width;
-  const bool propto = density_mode(ctx).propto;
-  const unsigned mask = density_mode(ctx).active & 7u;
-  const bool record = !values_only(ctx);
-  CMapV y(ctx.in[0].data, n), mu(ctx.in[1].data, n);
-  CMapM sigma(ctx.in[2].data, n, n);
-  // mn_single_fwd's checks, in its order.
-  stan::math::check_positive(function, "Covariance matrix rows", sigma.rows());
-  stan::math::check_finite(function, "Location parameter", mu);
-  stan::math::check_not_nan(function, "Random variable", y);
-  stan::math::check_symmetric(function, "Covariance matrix", sigma);
-  MatD inverse = MatD::Zero(n, n);
-  inverse.triangularView<Eigen::Lower>() = sigma.triangularView<Eigen::Lower>();
-  if (blas::potrf_lower(n, inverse.data(), n) != 0) return mn_single_fwd(ctx);
-  double log_det = 0;
-  for (int64_t i = 0; i < n; ++i) log_det += std::log(inverse(i, i));
-  log_det *= 2;
-  if (blas::potri_lower(n, inverse.data(), n) != 0) return mn_single_fwd(ctx);
-  inverse.triangularView<Eigen::StrictlyUpper>() = inverse.transpose();
-  const double smax = sigma.cwiseAbs().maxCoeff();
-  const double imax = inverse.cwiseAbs().maxCoeff();
-  const double cond =
-      (smax > 0.0 && imax > 0.0 && std::isfinite(smax) && std::isfinite(imax))
-          ? ((sigma / smax).norm() * (inverse / imax).norm()) * (smax * imax)
-          : std::numeric_limits<double>::infinity();
-  const double cond_limit =
-      1.0 / (1e4 * double(n) * std::numeric_limits<double>::epsilon());
-  if (!(cond < cond_limit) || !std::isfinite(log_det))
-    return mn_single_fwd(ctx);
-
-  if (record) std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
-  double logp = 0.0;
-  if (!propto) logp += stan::math::NEG_LOG_SQRT_TWO_PI * n;
-  VecD difference = (y - mu).eval();
-  VecD half(n);
-  blas::gemv(false, n, n, 1.0, inverse.data(), n, difference.data(), 0.0,
-             half.data());
-  logp += -0.5 * log_det;
-  if (record)
-    MapM(ctx.scratch + 2 * n, n, n) +=
-        0.5 * (half * half.transpose() - inverse);
-  logp += -0.5 * stan::math::dot_product(difference, half);
-  if (record && (mask & 1u)) Eigen::Map<VecD>(ctx.scratch, n) += -half;
-  if (record && (mask & 2u)) Eigen::Map<VecD>(ctx.scratch + n, n) += half;
-  return logp;
-}
-void mn_blas_fwd(KernelCtx& ctx) { ctx.out.data[0] = mn_blas_fwd_value(ctx); }
-
-// normal_id_glm with data y (one per row) and a data design X, and an active
-// beta: Stan Math's prim normal_id_glm_lpdf step for step, with X * beta and
-// X' * mu_derivative from dgemv. The partials of alpha, beta and sigma go to
-// scratch in nid_glm_eval's layout, so nid_glm_bwd reads them.
-double nid_glm_blas_value(KernelCtx& ctx) {
-  static constexpr const char* function = "normal_id_glm_lpdf";
-  const GlmLayout layout = glm_layout(ctx.idata, ctx.n_idata);
-  const int64_t rows = layout.rows, cols = layout.cols;
-  const DensityMode mode = density_mode(ctx);
-  const bool propto = mode.propto;
-  const bool alpha_var = mode.is_active(2), sigma_var = mode.is_active(4);
-  const int64_t na = ctx.in[2].len, ns = ctx.in[4].len;
-  CMapV y(ctx.in[0].data, rows), beta(ctx.in[3].data, cols);
-  CMapV alpha(ctx.in[2].data, na), sigma(ctx.in[4].data, ns);
-  const double* x = ctx.in[1].data;
-  if (ns == 1)
-    stan::math::check_positive_finite(function, "Scale vector", sigma(0));
-  else
-    stan::math::check_positive_finite(function, "Scale vector", sigma);
-  const bool record = !values_only(ctx);
-  if (rows == 0 || ns == 0) {
-    if (record) std::fill_n(ctx.scratch, na + cols + ns, 0.0);
-    return 0;
-  }
-
-  double* d_alpha = ctx.scratch;
-  double* d_beta = d_alpha + na;
-  double* d_sigma = d_beta + cols;
-  if (record) std::fill_n(ctx.scratch, na + cols + ns, 0.0);
-
-  Eigen::ArrayXd y_scaled(rows);
-  blas::gemv(false, rows, cols, 1.0, x, rows, beta.data(), 0.0,
-             y_scaled.data());
-  double y_scaled_sq_sum;
-  const auto finish = [&](const auto& inv_sigma) {
-    if (na == 1)
-      y_scaled = (y.array() - y_scaled - alpha(0)) * inv_sigma;
-    else
-      y_scaled = (y.array() - y_scaled - alpha.array()) * inv_sigma;
-    if (!record) {
-      y_scaled_sq_sum = (y_scaled * y_scaled).sum();
-      return;
-    }
-    const VecD mu_derivative = (inv_sigma * y_scaled).matrix();
-    blas::gemv(true, rows, cols, 1.0, x, rows, mu_derivative.data(), 0.0,
-               d_beta);
-    if (alpha_var) {
-      if (na == 1)
-        d_alpha[0] = mu_derivative.sum();
-      else
-        Eigen::Map<VecD>(d_alpha, na) = mu_derivative;
-    }
-    if (sigma_var) {
-      if constexpr (std::is_same_v<std::decay_t<decltype(inv_sigma)>, double>) {
-        y_scaled_sq_sum = (y_scaled * y_scaled).sum();
-        d_sigma[0] = (y_scaled_sq_sum - double(rows)) * inv_sigma;
-      } else {
-        const Eigen::ArrayXd y_scaled_sq = y_scaled * y_scaled;
-        y_scaled_sq_sum = y_scaled_sq.sum();
-        Eigen::Map<Eigen::ArrayXd>(d_sigma, ns) = (y_scaled_sq - 1) * inv_sigma;
-      }
-    } else {
-      y_scaled_sq_sum = (y_scaled * y_scaled).sum();
-    }
-  };
-  if (ns == 1)
-    finish(1.0 / sigma(0));
-  else
-    finish((1.0 / sigma.array()).eval());
-
-  if (!std::isfinite(y_scaled_sq_sum)) {
-    stan::math::check_finite(function, "Vector of dependent variables", y);
-    stan::math::check_finite(function, "Weight vector", beta);
-    if (na == 1)
-      stan::math::check_finite(function, "Intercept", alpha(0));
-    else
-      stan::math::check_finite(function, "Intercept", alpha);
-    stan::math::check_finite(function, "Matrix of independent variables",
-                             y_scaled_sq_sum);
-  }
-  double logp = 0.0;
-  if (!propto) logp += stan::math::NEG_LOG_SQRT_TWO_PI * rows;
-  if (!propto || sigma_var) {
-    if (ns == 1)
-      logp -= rows * std::log(sigma(0));
-    else
-      logp -= stan::math::sum(stan::math::log(sigma));
-  }
-  logp -= 0.5 * y_scaled_sq_sum;
-  if (record)
-    for (int64_t i = 0; i < na + cols + ns; ++i)
-      ctx.scratch[i] = 0.0 + ctx.scratch[i];
-  return logp;
-}
-void nid_glm_blas_fwd(KernelCtx& ctx) {
-  ctx.out.data[0] = nid_glm_blas_value(ctx);
-}
-void mnc_blas_bwd(KernelCtx& ctx) {
-  if (!ctx.in_adj[2].data) return;
-  const int64_t n = vectorized_layout(ctx.idata, ctx.n_idata, 2).width;
-  for (int64_t i = 0; i < n * n; ++i)
-    ctx.in_adj[2].data[i] += ctx.out_adj * ctx.scratch[i];
-}
-#endif
-
 template <typename F>
 void grouped_unary_fwd(KernelCtx& ctx, F&& f) {
   const int64_t groups = ctx.idata[0], width = ctx.idata[1];
@@ -3723,9 +3705,6 @@ void register_matrix_kernels() {
                                       backward_reads_out0_only});
   register_kernel(OP_MATRIX_EXP, Kernel{matrix_exp_fwd, matrix_exp_bwd, nullptr,
                                         nullptr, backward_reads_in0_only});
-  register_kernel(
-      OP_MATRIX_EXP_DYNAMIC,
-      Kernel{matrix_exp_dynamic_fwd, matrix_exp_dynamic_bwd, nullptr});
   register_kernel(OP_INVERSE, Kernel{inverse_fwd, inverse_bwd, nullptr, nullptr,
                                      backward_reads_in0_only});
   register_kernel(OP_INVERSE_SPD,
@@ -3763,95 +3742,6 @@ void register_matrix_kernels() {
                     backward_reads_none};
   normal_glm.derivative_mechanism = "recorded_partials";
   register_kernel(OP_NORMAL_ID_GLM_LPDF, normal_glm);
-#ifdef STANLI_ACCELERATE
-  register_kernel(OP_GEMM_BLAS, Kernel{gemm_blas_fwd, gemm_blas_bwd, nullptr});
-  register_kernel(OP_MATVEC_BLAS,
-                  Kernel{matvec_blas_fwd, matvec_blas_bwd, nullptr});
-  register_kernel(OP_CHOLESKY_BLAS,
-                  Kernel{chol_blas_fwd, chol_blas_bwd, chol_blas_scratch,
-                         nullptr, backward_reads_out0_only});
-  register_kernel(OP_MULTI_NORMAL_CHOL_LPDF_BLAS,
-                  Kernel{mnc_blas_fwd, mnc_blas_bwd, mnc_blas_scratch, nullptr,
-                         backward_reads_none});
-  {
-    Kernel glm{nid_glm_blas_fwd, nid_glm_bwd, nid_glm_scratch, nullptr,
-               backward_reads_none};
-    glm.derivative_mechanism = "recorded_partials";
-    register_kernel(OP_NORMAL_ID_GLM_LPDF_BLAS, glm);
-  }
-  register_kernel(
-      OP_MULTI_NORMAL_LPDF_BLAS,
-      Kernel{mn_blas_fwd, tail_density_bwd<3>, tail_density_scratch<3>, nullptr,
-             backward_reads_none});
-#endif
 }
-
-#ifdef STANLI_ACCELERATE
-namespace blas {
-uint16_t accelerated_opcode(const Op& op, const Slot* slots) {
-  if (op.dyn_lengths) return op.opcode;
-  const Thresholds& t = thresholds();
-  switch (op.opcode) {
-    case OP_GEMM:
-      if (op.n_idata >= 3 &&
-          std::min({op.idata[0], op.idata[1], op.idata[2]}) >= t.gemm_min_dim)
-        return OP_GEMM_BLAS;
-      break;
-    case OP_MATVEC:
-      if (op.n_idata >= 2 &&
-          ((op.idata[0] >= t.gemv_min_rows && op.idata[1] >= t.gemv_min_cols) ||
-           (op.idata[0] >= t.gemv_tall_min_rows &&
-            op.idata[1] >= t.gemv_tall_min_cols)))
-        return OP_MATVEC_BLAS;
-      break;
-    case OP_CHOLESKY:
-      if (op.n_idata >= 1 && op.idata[0] >= t.cholesky_min_n)
-        return OP_CHOLESKY_BLAS;
-      break;
-    case OP_MULTI_NORMAL_CHOL_LPDF:
-      if (mnc_blas_eligible(op, slots) &&
-          vectorized_layout(op.idata, op.n_idata, 2).width >=
-              t.tri_inverse_min_n)
-        return OP_MULTI_NORMAL_CHOL_LPDF_BLAS;
-      break;
-    case OP_MULTI_NORMAL_LPDF: {
-      if (op.n_in != 3 || op.out < 0 || op.in[0] < 0 || op.in[1] < 0 ||
-          op.in[2] < 0 || slots[op.out].len != 1 ||
-          !(density_mode(op).active & 4u) || density_mode(op).elementwise)
-        break;
-      const VectorizedLayout layout =
-          vectorized_layout(op.idata, op.n_idata, 2);
-      const int64_t n = layout.width;
-      if (layout.is_array(0) || layout.is_array(1) ||
-          slots[op.in[0]].len != n || slots[op.in[1]].len != n ||
-          slots[op.in[2]].len != n * n || n < t.mn_cov_min_n)
-        break;
-      return OP_MULTI_NORMAL_LPDF_BLAS;
-    }
-    case OP_NORMAL_ID_GLM_LPDF: {
-      if (op.n_in != 5 || op.out < 0) break;
-      for (int k = 0; k < 5; ++k)
-        if (op.in[k] < 0) return op.opcode;
-      const DensityMode mode = density_mode(op);
-      if (mode.is_active(0) || mode.is_active(1) || !mode.is_active(3) ||
-          mode.elementwise)
-        break;
-      const GlmLayout layout = glm_layout(op.idata, op.n_idata);
-      const int64_t rows = layout.rows, cols = layout.cols;
-      const int64_t na = slots[op.in[2]].len, ns = slots[op.in[4]].len;
-      if (layout.row_vector_design() || slots[op.in[0]].len != rows ||
-          slots[op.in[1]].len != rows * cols || slots[op.in[3]].len != cols ||
-          (na != 1 && na != rows) || (ns != 1 && ns != rows) ||
-          rows < t.glm_min_rows || cols < t.glm_min_cols)
-        break;
-      return OP_NORMAL_ID_GLM_LPDF_BLAS;
-    }
-    default:
-      break;
-  }
-  return op.opcode;
-}
-}  // namespace blas
-#endif
 
 }  // namespace stanli

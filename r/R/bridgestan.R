@@ -30,8 +30,8 @@ bridgestan_data <- function(model) {
   load_runtime()
   mir <- if (isTRUE(model$source$is_mir)) model$source$code else
     suppressWarnings(embedded_mir(model$source$code, character(), NULL))
-  .Call("stanli_r_bridgestan_data", model$source$data_json, mir,
-        model$model_name)
+  .Call("stanli_r_model_bridgestan_data", model$ptr, model$source$data_json,
+        mir, model$model_name, !is.null(model$whitening))
 }
 
 nutpie_version <- function() {

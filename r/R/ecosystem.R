@@ -254,3 +254,57 @@ bridge_sampler.stanli_fit <- function(samples, repetitions = 1, method = "normal
 launch_shinystan.stanli_fit <- function(object, ...) {
   shinystan::launch_shinystan(as_stanfit(object), ...)
 }
+
+as_draws.stanli_fit <- function(x, include_sampler = FALSE,
+                                inc_warmup = FALSE, ...) {
+  posterior::as_draws_array(
+    fit_draws_raw_array(x, include_sampler = include_sampler,
+                        inc_warmup = inc_warmup),
+    ...
+  )
+}
+
+as_draws_array.stanli_fit <- function(x, include_sampler = FALSE,
+                                      inc_warmup = FALSE, ...) {
+  posterior::as_draws_array(
+    fit_draws_raw_array(x, include_sampler = include_sampler,
+                        inc_warmup = inc_warmup),
+    ...
+  )
+}
+
+as_draws_df.stanli_fit <- function(x, include_sampler = FALSE,
+                                   inc_warmup = FALSE, ...) {
+  posterior::as_draws_df(
+    fit_draws_raw_array(x, include_sampler = include_sampler,
+                        inc_warmup = inc_warmup),
+    ...
+  )
+}
+
+as_draws_matrix.stanli_fit <- function(x, include_sampler = FALSE,
+                                       inc_warmup = FALSE, ...) {
+  posterior::as_draws_matrix(
+    fit_draws_raw_array(x, include_sampler = include_sampler,
+                        inc_warmup = inc_warmup),
+    ...
+  )
+}
+
+as_draws_list.stanli_fit <- function(x, include_sampler = FALSE,
+                                     inc_warmup = FALSE, ...) {
+  posterior::as_draws_list(
+    fit_draws_raw_array(x, include_sampler = include_sampler,
+                        inc_warmup = inc_warmup),
+    ...
+  )
+}
+
+as_draws_rvars.stanli_fit <- function(x, include_sampler = FALSE,
+                                      inc_warmup = FALSE, ...) {
+  posterior::as_draws_rvars(
+    fit_draws_raw_array(x, include_sampler = include_sampler,
+                        inc_warmup = inc_warmup),
+    ...
+  )
+}

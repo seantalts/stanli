@@ -38,7 +38,6 @@
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_block_plan.hpp>
 #include <stanli/stanlir_core.hpp>
-#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
 
@@ -49,6 +48,7 @@
 #include <algorithm>
 #include <functional>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -1435,6 +1435,31 @@ class ReverseAd {
   void clone_into(RegionId src, RegionId dst, bool emit_yield = true);
   void emit_fused_for(OpId oi, RegionId dst);
 
+  // Reduction loops (match_reduce_loop): a For whose carried values only
+  // sum (TwoSum, plain) or Or pure per-trip terms. Its forward is a block
+  // loop that adds each term to a scalar cell; its reverse is a block loop
+  // that recomputes the body and pulls back each term with the sum's
+  // adjoint as the seed, with nothing on the tape.
+  struct ReduceLoop {
+    OpId oi;
+    ReduceLoopShape shape;
+    std::vector<ValueId> acc;  // per carry: its cell's value (comp: the pair's)
+    RegionId tmpl;             // the forward block body
+  };
+  void plan_reduce_loops();
+  void make_reduce_cells();
+  void emit_reduce_forward(const ReduceLoop& rl, RegionId dst);
+  void gen_reduce_for(const ReduceLoop& rl, ValueMap& map);
+  void name_trip_cells(RegionId rr,
+                       const std::unordered_map<uint32_t, ValueId>& renamed,
+                       const std::vector<OpId>& recomputed);
+  const ReduceLoop* reduce_of(OpId oi) const {
+    const auto it = reduce_idx_.find(oi.v);
+    return it == reduce_idx_.end() ? nullptr : &reduce_[it->second];
+  }
+  std::vector<ReduceLoop> reduce_;
+  std::unordered_map<uint32_t, size_t> reduce_idx_;
+
   // --- Bwd
   struct Transfer {
     ValueId src, dst;
@@ -2025,7 +2050,7 @@ bool ReverseAd::reads(const Op& op, uint8_t mask) const {
     case OpKind::Binary:
       return (binary_reads((BinaryOp)op.sub) & mask) != 0;
     case OpKind::Ternary:
-      return (mask & (kReadsA | kReadsB)) != 0;
+      return (ternary_reads((TernaryOp)op.sub) & mask) != 0;
     case OpKind::Reduce:
       return (reduce_reads((ReduceOp)op.sub) & mask) != 0;
     case OpKind::Const:
@@ -2391,7 +2416,7 @@ void ReverseAd::assign_cells() {
   // Compute each cell class's LCA owning region across all its values.
   std::vector<uint32_t> roots;
   std::map<uint32_t, RegionId> class_owner;  // root -> owning region
-  for (size_t v = 0; v < m_.types.size(); ++v) {
+  for (size_t v = 0; v < info_.defined.size(); ++v) {
     if (!info_.defined[v] || !active(m_, ValueId{(uint32_t)v}) || va_[v])
       continue;
     const uint32_t root = cell_class(ValueId{(uint32_t)v});
@@ -2418,7 +2443,7 @@ void ReverseAd::assign_cells() {
   fn.n_adj_entry = offset;
   for (uint32_t root : roots)
     if (class_owner[root] != fn.body) assign_root(root);
-  for (size_t v = 0; v < m_.types.size(); ++v) {
+  for (size_t v = 0; v < info_.defined.size(); ++v) {
     if (!info_.defined[v] || !active(m_, ValueId{(uint32_t)v}) || va_[v])
       continue;
     fn.val_to_adj_cell[v] = class_id_[cell_class(ValueId{(uint32_t)v})];
@@ -2612,7 +2637,8 @@ void ReverseAd::mark_reads(OpId oi) {
     case OpKind::Ternary:
     case OpKind::Reduce:
       for (int k = 0; k < op.n_in; ++k)
-        if (reads(op, k == 0 ? kReadsA : kReadsB)) need(m_.in(op, k));
+        if (reads(op, k == 0 ? kReadsA : k == 1 ? kReadsB : kReadsC))
+          need(m_.in(op, k));
       if (reads(op, kReadsY)) need(m_.out(op));
       break;
     case OpKind::Select:
@@ -3019,7 +3045,7 @@ bool ReverseAd::plan_rev(OpId oi) {
         push_flag_[oi.v] = 1;
       } else if (op.kind == OpKind::If) {
         push_flag_[oi.v] = repeated && !if_remat_[oi.v] ? 1 : 0;
-      } else if (repeated && !fused_for_[oi.v]) {
+      } else if (repeated && !fused_for_[oi.v] && !reduce_of(oi)) {
         auto varies = [&](ValueId v) {
           const RegionId d = info_.def_region[v.v];
           return d.valid() && tape_repeated_[d.v];
@@ -3125,6 +3151,458 @@ void ReverseAd::emit_fused_for(OpId oi, RegionId dst) {
   }
 }
 
+// Reduction loops. A For whose carried values only add up (or Or) one
+// pure scalar term per trip (match_reduce_loop) runs its forward as a block
+// loop that adds each term to a scalar cell, committed lane by lane in trip
+// order, so a sum gets the bits of the scalar loop (a TwoSum pair's cell is
+// compensated by the same TwoSum). Its reverse is a second block loop, in
+// trip order, that recomputes each trip's term and pulls it back with the
+// sum's adjoint as the seed: nothing goes on the tape. A loop whose new body
+// plan_block_loop refuses keeps its ordinary forward and reverse.
+void ReverseAd::plan_reduce_loops() {
+  reduce_.clear();
+  reduce_idx_.clear();
+  const Function& fn = m_.functions[fn_idx_];
+  if (!opt_.joint || opt_.multi_sweep || fn.role != FunctionRole::LogProb)
+    return;
+  auto const_value = [&](ValueId v, double* x) {
+    if (v.v >= info_.def_op.size() || !info_.def_op[v.v].valid()) return false;
+    const Op d = m_.op(info_.def_op[v.v]);
+    if (d.kind != OpKind::Const || m_.type(v).size() != 1) return false;
+    *x = m_.pool[d.aux];
+    return true;
+  };
+  // The body ops that the reverse can recompute: scalar values, and a
+  // branch that only rejects (the forward has run it already).
+  auto recomputable = [&](const Op& x) {
+    switch (x.kind) {
+      case OpKind::Const:
+      case OpKind::Unary:
+      case OpKind::Binary:
+      case OpKind::Ternary:
+      case OpKind::Cmp:
+      case OpKind::Select:
+      case OpKind::Cast:
+      case OpKind::Extract:
+      case OpKind::CheckIndex:
+        break;
+      case OpKind::If: {
+        if (x.n_out != 0) return false;
+        for (int r = 0; r < x.n_regions; ++r)
+          for (OpId ri : m_.region(x.region_id(r)).ops) {
+            const OpKind k = m_.op(ri).kind;
+            if (k != OpKind::Reject && k != OpKind::Const && k != OpKind::Yield)
+              return false;
+          }
+        return true;
+      }
+      default:
+        return false;
+    }
+    for (int k = 0; k < x.n_out; ++k)
+      if (m_.type(m_.out(x, k)).size() != 1) return false;
+    return true;
+  };
+  for (OpId oi : info_.ops) {
+    const Op op = m_.op(oi);
+    if (op.kind != OpKind::For || fused_for_[oi.v]) continue;
+    bool skip = false;
+    for (RegionId r = info_.op_region[oi.v]; r.valid() && !skip;
+         r = info_.region_parent[r.v])
+      skip = fused_body_[r.v] || info_.in_pullback[r.v];
+    if (skip) continue;
+    // A loop shorter than one block runs as the JIT's scalar epilogue, where
+    // a reduction's cells cost a load and a store per trip that the scalar
+    // loop's carried registers do not. Measured with the JIT: +7% to +18%
+    // (sw_hurdle_gamma 40 trips, examplemodels_cjs_mnl_ran 19,
+    // stanguide_map_rect_logistic 12), against -10% to -47% in the
+    // interpreter.
+    const int64_t trips = static_trips(m_, info_.def_op, op);
+    if (trips >= 0 && trips < kBlockLanes) continue;
+    ReduceLoopShape shape;
+    if (!match_reduce_loop(m_, oi, &shape, &info_.def_op)) continue;
+    const RegionId body = op.region_id(0);
+    const Region br = m_.region(body);  // a copy: regions grow below
+    const int nc = op.n_out;
+    bool ok = true;
+    for (int k = 0; k < nc && ok; ++k) {
+      const ValueId o = m_.out(op, k);
+      const ReduceCarry& c = shape.carries[(size_t)k];
+      if (c.kind == ReduceCarry::kMap) {
+        // The trips write every element, so the initial vector is dead.
+        double lo = 1.0, hi = 0.0;
+        ok = const_value(m_.in(op, 0), &lo) && const_value(m_.in(op, 1), &hi) &&
+             lo == 0.0 && hi + 1.0 == (double)m_.type(o).size();
+        continue;
+      }
+      // A sum starts at +0.0 and an Or at false, which an AdjZero gives.
+      double x = 1.0;
+      ok = const_value(m_.in(op, 2 + k), &x) && x == 0.0 && !std::signbit(x);
+      if (c.kind == ReduceCarry::kOr) {
+        ok = ok && !active(m_, c.term);
+      } else if (c.kind != ReduceCarry::kSum) {
+        // The pair's sum and compensation meet in one addition and nowhere
+        // else, so both have that addition's adjoint.
+        ok = ok && info_.uses[o.v].size() == 1;
+        if (ok && c.kind == ReduceCarry::kTwoSumSum) {
+          int j = 0;
+          while (j < nc &&
+                 !(j != k &&
+                   shape.carries[(size_t)j].kind == ReduceCarry::kTwoSumComp &&
+                   shape.carries[(size_t)j].term == c.term))
+            ++j;
+          ok = j < nc && info_.uses[m_.out(op, j).v].size() == 1 &&
+               info_.uses[o.v][0].first ==
+                   info_.uses[m_.out(op, j).v][0].first &&
+               m_.op(info_.uses[o.v][0].first).kind == OpKind::Binary &&
+               (BinaryOp)m_.op(info_.uses[o.v][0].first).sub == BinaryOp::Add;
+        }
+      }
+    }
+    std::vector<uint8_t> red(m_.num_ops(), 0);
+    for (OpId r : shape.reduction_ops) red[r.v] = 1;
+    for (OpId boi : br.ops) {
+      if (!ok) break;
+      const Op x = m_.op(boi);
+      if (red[boi.v] || x.kind == OpKind::Yield) continue;
+      ok = recomputable(x);
+    }
+    if (!ok) continue;
+
+    // The forward body: the term ops, then each term added to its cell.
+    ReduceLoop rl;
+    rl.oi = oi;
+    rl.shape = shape;
+    rl.acc.resize((size_t)nc);
+    for (int k = 0; k < nc; ++k)
+      rl.acc[(size_t)k] =
+          b_.new_value(shape.carries[(size_t)k].kind == ReduceCarry::kMap
+                           ? Type::vec((int32_t)m_.type(m_.out(op, k)).size())
+                           : Type::scalar(Elem::F64));
+    rl.tmpl = RegionId{(uint32_t)m_.regions.size()};
+    m_.regions.emplace_back();
+    m_.region(rl.tmpl).args = {br.args[0]};
+    for (OpId boi : br.ops)
+      if (!red[boi.v] && m_.op(boi).kind != OpKind::Yield)
+        m_.region(rl.tmpl).ops.push_back(boi);
+    const RegionId saved = b_.current_region();
+    b_.set_region(rl.tmpl);
+    for (int k = 0; k < nc; ++k) {
+      const ReduceCarry& c = shape.carries[(size_t)k];
+      if (c.kind == ReduceCarry::kTwoSumComp) continue;
+      if (c.kind == ReduceCarry::kMap) {
+        // AdjAccum::Index operands: (dst, val, idx).
+        b_.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Index,
+                {rl.acc[(size_t)k], c.term, br.args[0]}, {}, 0, 0, kEffect);
+        continue;
+      }
+      const ValueId t =
+          c.kind == ReduceCarry::kOr ? b_.cast(CastOp::ToF64, c.term) : c.term;
+      b_.emit(
+          OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {rl.acc[(size_t)k], t},
+          {}, 0, 0,
+          (uint8_t)(kEffect |
+                    (c.kind == ReduceCarry::kTwoSumSum ? kCompensated : 0)));
+    }
+    b_.emit(OpKind::Yield, 0, {}, {});
+    b_.set_region(saved);
+
+    // Whether every engine runs it in blocks: plan it with the cells alone.
+    Function probe;
+    probe.val_to_adj_cell.assign(m_.types.size(), kNone);
+    probe.n_adj = 0;
+    for (int k = 0; k < nc; ++k) {
+      probe.val_to_adj_cell[rl.acc[(size_t)k].v] = (uint32_t)k;
+      probe.adj_cell_offset.push_back(probe.n_adj);
+      probe.n_adj += (int64_t)m_.type(rl.acc[(size_t)k]).size();
+    }
+    probe.n_adj_cells = (uint32_t)nc;
+    probe.comp_cell.assign((size_t)nc, kNone);
+    for (int k = 0; k < nc; ++k)
+      if (shape.carries[(size_t)k].kind == ReduceCarry::kTwoSumSum)
+        for (int j = 0; j < nc; ++j)
+          if (shape.carries[(size_t)j].kind == ReduceCarry::kTwoSumComp &&
+              shape.carries[(size_t)j].term == shape.carries[(size_t)k].term)
+            probe.comp_cell[(size_t)k] = (uint32_t)j;
+    if (!plan_block_loop(m_, probe, rl.tmpl.v)) {
+      m_.region(rl.tmpl).ops.clear();
+      continue;
+    }
+
+    // Nothing in the body goes on the tape; the reverse reads what the
+    // body reads from outside it, and the bounds.
+    std::function<void(RegionId)> untape = [&](RegionId r) {
+      tape_repeated_[r.v] = 0;
+      for (OpId boi : m_.region(r).ops) {
+        const Op x = m_.op(boi);
+        for (int k = 0; k < x.n_in; ++k) {
+          const ValueId v = m_.in(x, k);
+          if (!inside(info_.def_region[v.v], body)) needed_[v.v] = 1;
+        }
+        for (int k = 0; k < x.n_regions; ++k) untape(x.region_id(k));
+      }
+    };
+    untape(body);
+    needed_[m_.in(op, 0).v] = needed_[m_.in(op, 1).v] = 1;
+    reduce_idx_[oi.v] = reduce_.size();
+    reduce_.push_back(std::move(rl));
+  }
+  const size_t nv = m_.types.size();
+  const size_t no = m_.num_ops();
+  const size_t nr = m_.regions.size();
+  tape_repeated_.resize(nr, 0);
+  fused_body_.resize(nr, 0);
+  needed_.resize(nv, 0);
+  remat_.resize(nv, 0);
+  versioned_.resize(nv, 0);
+  overwriter_.resize(nv, OpId{});
+  va_.resize(nv, 0);
+  fused_outer_.resize(nv, 0);
+  in_place_.resize(no, 0);
+  save_old_.resize(no, 0);
+  scratch_push_.resize(no, 0);
+  push_flag_.resize(no, 0);
+  pb_.resize(no, 0);
+  rev_.resize(no, 0);
+  if_remat_.resize(no, 0);
+  fused_for_.resize(no, 0);
+  op_recip_.resize(no, ValueId{});
+}
+
+// The reduction cells, after assign_cells: one per carry, and a TwoSum
+// pair's compensation cell beside its sum's.
+void ReverseAd::make_reduce_cells() {
+  if (reduce_.empty()) return;
+  Function& fn = m_.functions[fn_idx_];
+  for (uint32_t v = (uint32_t)uf_.size(); v < m_.types.size(); ++v)
+    uf_.push_back(v);
+  fn.val_to_adj_cell.resize(m_.types.size(), kNone);
+  for (const ReduceLoop& rl : reduce_) {
+    std::vector<uint32_t> cell(rl.acc.size());
+    for (size_t k = 0; k < rl.acc.size(); ++k) {
+      cell[k] = (uint32_t)fn.adj_cell_offset.size();
+      fn.adj_cell_offset.push_back(fn.n_adj);
+      fn.n_adj += m_.type(rl.acc[k]).size();
+      fn.val_to_adj_cell[rl.acc[k].v] = cell[k];
+      members_.push_back({rl.acc[k].v});
+    }
+    fn.n_adj_cells = (uint32_t)fn.adj_cell_offset.size();
+    fn.comp_cell.resize(fn.n_adj_cells, kNone);
+    const auto& cs = rl.shape.carries;
+    for (size_t k = 0; k < cs.size(); ++k) {
+      if (cs[k].kind != ReduceCarry::kTwoSumSum) continue;
+      for (size_t j = 0; j < cs.size(); ++j)
+        if (cs[j].kind == ReduceCarry::kTwoSumComp &&
+            cs[j].term == cs[k].term) {
+          fn.comp_cell[cell[k]] = cell[j];
+          comp_value_[cell[k]] = rl.acc[j];
+        }
+    }
+  }
+}
+
+void ReverseAd::emit_reduce_forward(const ReduceLoop& rl, RegionId dst) {
+  const Op op = m_.op(rl.oi);
+  const auto& cs = rl.shape.carries;
+  b_.set_region(dst);
+  for (size_t k = 0; k < cs.size(); ++k) {
+    const ValueId a = rl.acc[k];
+    if (cs[k].kind != ReduceCarry::kMap) {
+      b_.emit(OpKind::AdjZero, 0, {a}, {}, 0, 0, kEffect);
+      continue;
+    }
+    // -0.0 + term is term, bit for bit (a signed zero and a NaN too).
+    const ValueId nz = b_.broadcast(b_.constant(-0.0), m_.type(a));
+    b_.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Assign, {a, nz}, {}, 0, 0,
+            kEffect);
+  }
+  const RegionId rr{(uint32_t)m_.regions.size()};
+  m_.regions.emplace_back();
+  clone_into(rl.tmpl, rr);
+  b_.set_region(dst);
+  b_.emit(OpKind::For, 0, {m_.in(op, 0), m_.in(op, 1)}, {}, 0, kForBlock, 0, 1,
+          rr);
+  for (size_t k = 0; k < cs.size(); ++k) {
+    const ValueId out = m_.out(op, (int)k), acc = rl.acc[k];
+    Type rt = m_.type(acc);
+    switch (cs[k].kind) {
+      case ReduceCarry::kTwoSumSum: {
+        // The compensation joins the sum, which is then the pair's value
+        // (the scalar loop's sum + comp), and the pair's comp is +0.0.
+        size_t j = 0;
+        while (cs[j].kind != ReduceCarry::kTwoSumComp ||
+               cs[j].term != cs[k].term)
+          ++j;
+        const ValueId c = b_.emit1(OpKind::AdjRead, 0, {rl.acc[j]}, rt);
+        b_.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {acc, c}, {}, 0, 0,
+                kEffect);
+        b_.emit(OpKind::AdjZero, 0, {rl.acc[j]}, {}, 0, 0, kEffect);
+        b_.emit(OpKind::AdjRead, 0, {acc}, {out});
+        break;
+      }
+      case ReduceCarry::kTwoSumComp:
+        b_.emit(OpKind::Copy, 0, {m_.in(op, 2 + (int)k)}, {out});
+        break;
+      case ReduceCarry::kSum:
+      case ReduceCarry::kMap:
+        b_.emit(OpKind::AdjRead, 0, {acc}, {out});
+        break;
+      case ReduceCarry::kOr: {
+        const ValueId r = b_.emit1(OpKind::AdjRead, 0, {acc}, rt);
+        b_.emit(OpKind::Cmp, (uint16_t)CmpOp::Ne, {r, b_.constant(0.0)}, {out});
+        break;
+      }
+    }
+  }
+}
+
+void ReverseAd::gen_reduce_for(const ReduceLoop& rl, ValueMap& map) {
+  const Op op = m_.op(rl.oi);
+  const RegionId body = op.region_id(0);
+  const auto& cs = rl.shape.carries;
+  settle_all();
+  // Each term's adjoint is its sum's, or its element's of a map.
+  struct Seed {
+    ValueId term, adj;
+    bool map;
+  };
+  std::vector<Seed> seeds;
+  for (size_t k = 0; k < cs.size(); ++k) {
+    const ValueId o = m_.out(op, (int)k);
+    if (!active(m_, o)) continue;
+    if ((cs[k].kind == ReduceCarry::kTwoSumSum ||
+         cs[k].kind == ReduceCarry::kSum || cs[k].kind == ReduceCarry::kMap) &&
+        active(m_, cs[k].term))
+      seeds.push_back(
+          {cs[k].term, adj_read(o), cs[k].kind == ReduceCarry::kMap});
+    release(o);
+  }
+  if (seeds.empty()) return;
+  std::vector<uint8_t> red(m_.num_ops(), 0);
+  for (OpId r : rl.shape.reduction_ops) red[r.v] = 1;
+  std::set<uint32_t> skip_cells;
+  for (size_t k = 1; k < m_.region(body).args.size(); ++k)
+    if (active(m_, m_.region(body).args[k]))
+      skip_cells.insert(cell_class(m_.region(body).args[k]));
+  for (OpId r : rl.shape.reduction_ops) {
+    const Op x = m_.op(r);
+    for (int k = 0; k < x.n_out; ++k)
+      if (active(m_, m_.out(x, k))) skip_cells.insert(cell_class(m_.out(x, k)));
+  }
+
+  const ValueId lo = pv(map, m_.in(op, 0)), hi = pv(map, m_.in(op, 1));
+  const RegionId parent = b_.current_region();
+  const RegionId rr{(uint32_t)m_.regions.size()};
+  m_.regions.emplace_back();
+  const ValueId iv0 = m_.region(body).args[0];
+  const ValueId iv = fresh(iv0);
+  m_.region(rr).args = {iv};
+  b_.set_region(rr);
+  ValueMap bm = map;
+  bm[iv0.v] = iv;
+  const std::vector<OpId> ops = m_.region(body).ops;
+  // The trip's values again.
+  std::unordered_map<uint32_t, ValueId> renamed;  // body value -> its copy
+  std::vector<OpId> recomputed;
+  for (OpId boi : ops) {
+    const Op x = m_.op(boi);
+    for (int k = 0; k < x.n_out; ++k) adjv_.erase(m_.out(x, k).v);
+    if (red[boi.v] || x.kind == OpKind::Yield || x.kind == OpKind::If) continue;
+    if (x.kind == OpKind::CheckIndex) {
+      bm[m_.out(x).v] = pv(bm, m_.in(x, 0));
+      continue;
+    }
+    std::vector<ValueId> ins, outs;
+    for (int k = 0; k < x.n_in; ++k) ins.push_back(pv(bm, m_.in(x, k)));
+    for (int k = 0; k < x.n_out; ++k) {
+      outs.push_back(fresh(m_.out(x, k)));
+      bm[m_.out(x, k).v] = outs.back();
+      renamed[m_.out(x, k).v] = outs.back();
+    }
+    recomputed.push_back(
+        b_.emit(x.kind, x.sub, ins, outs, x.aux, x.law, x.flags));
+  }
+  loops_.push_back({body, static_trips(m_, info_.def_op, op), {}});
+  for (ValueId v : owned_[body.v])
+    if (!skip_cells.count(cell_class(v)))
+      b_.emit(OpKind::AdjZero, 0, {v}, {}, 0, 0, kEffect);
+  for (const Seed& sd : seeds) {
+    const ValueId t = sd.term;
+    const ValueId g = sd.map ? b_.extract(sd.adj, {iv}) : sd.adj;
+    if (va(t))
+      contribute(t, g);
+    else
+      accum(AdjMode::Whole, {t, g});
+  }
+  for (size_t k = ops.size(); k-- > 0;) {
+    if (red[ops[k].v]) continue;
+    if (rev_[ops[k].v]) gen_op(ops[k], bm);
+    release_defs(ops[k]);
+  }
+  flush_all_recips();
+  settle_all();
+  name_trip_cells(rr, renamed, recomputed);
+  b_.emit(OpKind::Yield, 0, {}, {});
+  b_.set_region(parent);
+  const OpenLoop folds = loops_.back();
+  loops_.pop_back();
+  b_.emit(OpKind::For, 0, {lo, hi}, {}, 0, kForBlock, 0, 1, rr);
+  for (uint32_t c : folds.flush) {
+    const ValueId cell_v{members_[c].front()}, comp = comp_value_[c];
+    b_.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole,
+            {cell_v, adj_read(comp)}, {}, 0, 0, kEffect);
+    b_.emit(OpKind::AdjZero, 0, {comp}, {}, 0, 0, kEffect);
+  }
+}
+
+// The reverse of a reduction loop names each trip's adjoint cells by the
+// copies that it defines (so that a block plan sees them as the trip's own,
+// as in a forward loop), and a copy needed only as such a name is a
+// constant rather than a recomputed value.
+void ReverseAd::name_trip_cells(
+    RegionId rr, const std::unordered_map<uint32_t, ValueId>& renamed,
+    const std::vector<OpId>& recomputed) {
+  Function& fn = m_.functions[fn_idx_];
+  fn.val_to_adj_cell.resize(m_.types.size(), kNone);
+  std::vector<uint8_t> is_copy(m_.num_ops(), 0);
+  for (OpId oi : recomputed) is_copy[oi.v] = 1;
+  std::vector<uint8_t> named(m_.types.size(), 0), used(m_.types.size(), 0);
+  for (OpId oi : m_.region(rr).ops) {
+    const Op op = m_.op(oi);
+    for (int k = 0; k < op.n_in; ++k) {
+      const ValueId v = m_.in(op, k);
+      if (!is_cell_operand(op, k)) {
+        if (!is_copy[oi.v]) used[v.v] = 1;
+        continue;
+      }
+      const auto it = renamed.find(v.v);
+      if (it == renamed.end() || fn.val_to_adj_cell[v.v] == kNone) continue;
+      m_.operands[op.first_in + (uint32_t)k] = it->second;
+      fn.val_to_adj_cell[it->second.v] = fn.val_to_adj_cell[v.v];
+      named[it->second.v] = 1;
+    }
+  }
+  for (size_t p = recomputed.size(); p-- > 0;) {
+    const Op op = m_.op(recomputed[p]);
+    if (op.n_out != 1) continue;
+    const ValueId y = m_.out(op);
+    if (used[y.v]) {
+      for (int k = 0; k < op.n_in; ++k) used[m_.in(op, k).v] = 1;
+    } else if (named[y.v]) {
+      Op c = op;
+      c.kind = OpKind::Const;
+      c.sub = 0;
+      c.n_in = 0;
+      c.first_in = 0;
+      c.law = 0;
+      c.flags = 0;
+      c.aux = (uint32_t)m_.pool.size();
+      m_.pool.push_back(0.0);
+      m_.replace_op(recomputed[p], c);
+    }
+  }
+}
+
 void ReverseAd::clone_into(RegionId src, RegionId dst, bool emit_yield) {
   m_.region(dst).args = m_.region(src).args;
   const std::vector<OpId> ops = m_.region(src).ops;
@@ -3157,6 +3635,10 @@ void ReverseAd::clone_into(RegionId src, RegionId dst, bool emit_yield) {
     }
     if (op.kind == OpKind::For && fused_for_[oi.v]) {
       emit_fused_for(oi, dst);
+      continue;
+    }
+    if (const ReduceLoop* rl = reduce_of(oi)) {
+      emit_reduce_forward(*rl, dst);
       continue;
     }
     if (op.kind == OpKind::CustomVjp) {
@@ -3319,6 +3801,10 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
     case OpKind::For:
       if (fused_for_[oi.v]) return;
       flush_all_recips();
+      if (const ReduceLoop* rl = reduce_of(oi)) {
+        gen_reduce_for(*rl, map);
+        return;
+      }
       gen_for(oi, map);
       return;
     case OpKind::While:
@@ -3591,14 +4077,14 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
                                      val(y, reads(op, kReadsY)),
                                      seed};
       // The rules that run through binary_pullback (log_sum_exp,
-      // log_diff_exp, lmultiply) read both cells before they write either,
-      // so when both operands are one value, the second write would drop
-      // the first partial. Each side then gets its own rule, a's first, as
-      // Stan Math's chain() adds a's partial and then b's to one adjoint.
+      // log_diff_exp, lmultiply) and Div (whose WASM lane helper reads both
+      // cells before writing either) would drop the first partial when both
+      // operands are one value. Each side then gets its own rule, a's first,
+      // as Stan Math's chain() adds a's partial and then b's to one adjoint.
       const BinaryOp bop = (BinaryOp)op.sub;
       if (active == 3u && in(0) == in(1) &&
-          (bop == BinaryOp::LogSumExp || bop == BinaryOp::LogDiffExp ||
-           bop == BinaryOp::MultiplyLog)) {
+          (bop == BinaryOp::Div || bop == BinaryOp::LogSumExp ||
+           bop == BinaryOp::LogDiffExp || bop == BinaryOp::MultiplyLog)) {
         accum(AdjMode::BinaryRule, ins, (uint32_t)op.sub | 1u << 16, op.law);
         active = 2u;
       }
@@ -3627,8 +4113,14 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
       const uint32_t active =
           (cell(0) ? 1u : 0u) | (cell(1) ? 2u : 0u) | (cell(2) ? 4u : 0u);
       if (active == 0) return;
-      const std::vector<ValueId> ins{in(0),    in(1),    in(2), P(in(0)),
-                                     P(in(1)), P(in(2)), y,     seed};
+      const std::vector<ValueId> ins{in(0),
+                                     in(1),
+                                     in(2),
+                                     val(in(0), reads(op, kReadsA)),
+                                     val(in(1), reads(op, kReadsB)),
+                                     val(in(2), reads(op, kReadsC)),
+                                     val(y, reads(op, kReadsY)),
+                                     seed};
       // log_mix_rule runs through special_pullback, which reads every cell
       // before it writes any: as for a Binary above, operands that are one
       // value each get their own rule, in operand order.
@@ -4487,9 +4979,11 @@ AdResult ReverseAd::run() {
   plan_reciprocals();
   plan_values();
   plan_fused_loops();
+  plan_reduce_loops();
   plan_saves();
   plan_versions();
   assign_cells();
+  make_reduce_cells();
   const Function src = m_.functions[fn_idx_];
   for (OpId oi : m_.region(src.body).ops) plan_rev(oi);
 
@@ -4505,6 +4999,9 @@ AdResult ReverseAd::run() {
     b_.set_region(fb_body);
     gen_region(src.body, {}, {});
     settle_all();
+    // The reduction loops' templates share the source body's ops; the
+    // passes below must not see those ops in a second region.
+    for (const ReduceLoop& rl : reduce_) m_.region(rl.tmpl).ops.clear();
     {
       Function& fb = m_.functions[res.fwdbwd_fn];
       const Function& s = m_.functions[fn_idx_];
@@ -4524,21 +5021,18 @@ AdResult ReverseAd::run() {
     run_post_ad_passes(m_, res.fwdbwd_fn);
     pass_optimize_adj_zeroing(m_, res.fwdbwd_fn, src.params, src.results);
     layout_values(m_);
-    if (jit_compiled_in()) {
-      for (const auto& [src_oi, ad_oi] : for_pairs_) {
-        const Op sop = m_.op(src_oi);
-        const Op aop = m_.op(ad_oi);
-        if (sop.kind == OpKind::For && aop.kind == OpKind::For &&
-            (sop.law & kForBlock) &&
-            !(sop.law & (kForReverse | kLoopPushTrip)) && sop.n_out == 0 &&
-            (aop.law & kForBlock) &&
-            !(aop.law & (kForReverse | kLoopPushTrip)) && aop.n_out == 0 &&
-            block_simd_eligible(m_, m_.functions[fn_idx_], sop.first_region) &&
-            block_simd_eligible(m_, m_.functions[res.fwdbwd_fn],
-                                aop.first_region)) {
-          m_.or_op_law(src_oi, kForChunkReduce);
-          m_.or_op_law(ad_oi, kForChunkReduce);
-        }
+    for (const auto& [src_oi, ad_oi] : for_pairs_) {
+      const Op sop = m_.op(src_oi);
+      const Op aop = m_.op(ad_oi);
+      if (sop.kind == OpKind::For && aop.kind == OpKind::For &&
+          (sop.law & kForBlock) && !(sop.law & (kForReverse | kLoopPushTrip)) &&
+          sop.n_out == 0 && (aop.law & kForBlock) &&
+          !(aop.law & (kForReverse | kLoopPushTrip)) && aop.n_out == 0 &&
+          block_simd_eligible(m_, m_.functions[fn_idx_], sop.first_region) &&
+          block_simd_eligible(m_, m_.functions[res.fwdbwd_fn],
+                              aop.first_region)) {
+        m_.or_op_law(src_oi, kForChunkReduce);
+        m_.or_op_law(ad_oi, kForChunkReduce);
       }
     }
     return res;
@@ -4584,19 +5078,17 @@ AdResult ReverseAd::run() {
     fwd_fn.comp_cell = bwd.comp_cell;
   }
   layout_values(m_);
-  if (jit_compiled_in()) {
-    for (const auto& [src_oi, ad_oi] : for_pairs_) {
-      const Op sop = m_.op(src_oi);
-      const Op aop = m_.op(ad_oi);
-      if (sop.kind == OpKind::For && aop.kind == OpKind::For &&
-          (sop.law & kForBlock) && !(sop.law & (kForReverse | kLoopPushTrip)) &&
-          sop.n_out == 0 && (aop.law & kForBlock) &&
-          !(aop.law & (kForReverse | kLoopPushTrip)) && aop.n_out == 0 &&
-          block_simd_eligible(m_, m_.functions[fn_idx_], sop.first_region) &&
-          block_simd_eligible(m_, m_.functions[res.fwd_fn], aop.first_region)) {
-        m_.or_op_law(src_oi, kForChunkReduce);
-        m_.or_op_law(ad_oi, kForChunkReduce);
-      }
+  for (const auto& [src_oi, ad_oi] : for_pairs_) {
+    const Op sop = m_.op(src_oi);
+    const Op aop = m_.op(ad_oi);
+    if (sop.kind == OpKind::For && aop.kind == OpKind::For &&
+        (sop.law & kForBlock) && !(sop.law & (kForReverse | kLoopPushTrip)) &&
+        sop.n_out == 0 && (aop.law & kForBlock) &&
+        !(aop.law & (kForReverse | kLoopPushTrip)) && aop.n_out == 0 &&
+        block_simd_eligible(m_, m_.functions[fn_idx_], sop.first_region) &&
+        block_simd_eligible(m_, m_.functions[res.fwd_fn], aop.first_region)) {
+      m_.or_op_law(src_oi, kForChunkReduce);
+      m_.or_op_law(ad_oi, kForChunkReduce);
     }
   }
   return res;

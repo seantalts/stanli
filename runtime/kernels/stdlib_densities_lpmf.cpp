@@ -27,13 +27,11 @@ STANLI_STDLIB_LPMF_LIST(STANLI_CHECK_STDLIB_LPMF)
 }  // namespace stdlib
 
 void register_stdlib_lpmf_kernels() {
-#define STANLI_REGISTER_STDLIB_LPMF(code, fn, n_int, n_real, tier)             \
-  register_kernel(                                                             \
-      code, with_cached_micro(Kernel{stdlib::density_fwd<stdlib::fn##_family>, \
-                                     dens::density_bwd<n_real>,                \
-                                     dens::density_scratch<n_real>, nullptr,   \
-                                     backward_reads_none},                     \
-                              dens::density_micro<n_real>));
+#define STANLI_REGISTER_STDLIB_LPMF(code, fn, n_int, n_real, tier)           \
+  register_kernel(                                                           \
+      code, Kernel{stdlib::density_fwd<stdlib::fn##_family>,                 \
+                   dens::density_bwd<n_real>, dens::density_scratch<n_real>, \
+                   nullptr, backward_reads_none});
   STANLI_STDLIB_LPMF_LIST(STANLI_REGISTER_STDLIB_LPMF)
 #undef STANLI_REGISTER_STDLIB_LPMF
 }

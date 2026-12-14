@@ -1,17 +1,17 @@
-// The accelerated dense kernels (STANLI_ACCELERATE): which ops the pass at
-// the end of lowering gives them, and how close they come to the plain
-// kernels they replace.
+// The accelerated dense kernels (STANLI_ACCELERATE): threshold-gated BLAS and
+// LAPACK dispatch inside the six canonical dense kernels, and how close they
+// come to the plain Eigen/Stan Math paths they replace.
 //
-//  * Below an operation's threshold the op keeps its opcode, so it runs the
-//    plain kernel and its results are bitwise those of a build without the
-//    option. At the threshold it gets the accelerated opcode, whose kernel
-//    calls BLAS or LAPACK.
-//  * Above the threshold the accelerated kernels agree with the plain ones
-//    to rounding. The Cholesky adjoint is also checked against central
-//    finite differences of the factor, which neither kernel shares.
+//  * Below an operation's threshold the canonical kernel runs its plain path
+//    with zero BLAS/LAPACK calls, so its results are bitwise those of a build
+//    without the option. At the threshold it dispatches to Accelerate.
+//  * Above the threshold the accelerated paths agree with the plain paths
+//    (selected via STANLI_NO_ACCELERATE=1) to rounding. The Cholesky adjoint is
+//    also checked against central finite differences of the factor, which
+//    neither path shares.
 //
-// In a build without the option the pass must leave every op alone, and a
-// lowered program never contains an accelerated opcode.
+// In a build without the option accelerated_kernels_active() is false and
+// blas::prefers_direct_normal_glm() is false.
 //
 // Argument: the MIR of tests/accelerate/dense_model.stan.
 #include "env_helpers.hpp"
@@ -20,8 +20,8 @@
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
 #include <stanli/dense_blas.hpp>
-#include "stanlir_census.hpp"
 #include <stanli/optable.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 
 #include <Eigen/Dense>
 
@@ -31,10 +31,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <limits>
-#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -43,48 +43,23 @@ namespace {
 using Mat = Eigen::MatrixXd;
 using Vec = Eigen::VectorXd;
 
-// The opcode that pass_dense_blas gives one kernel call at these sizes:
-// the accelerated opcode where the accelerated kernels are active, else the
-// call's own opcode. `thread_control` stands for whether BLASSetThreading
-// exists, as in accelerated_kernels_active.
-uint16_t opcode_after_pass(uint16_t opcode, std::vector<int> idata,
-                           std::vector<int64_t> in_lens, int64_t out_len,
-                           uint8_t variant, bool thread_control) {
-  using namespace stanli;
-  std::vector<Slot> slots(in_lens.size() + 1);
-  Op op;
-  op.opcode = opcode;
-  op.variant = variant;
-  op.n_in = (int)in_lens.size();
-  for (size_t k = 0; k < in_lens.size(); ++k) {
-    slots[k].len = in_lens[k];
-    op.in[k] = (int)k;
-  }
-  slots.back().len = out_len;
-  op.out = (int)in_lens.size();
-  op.idata = idata.empty() ? nullptr : idata.data();
-  op.n_idata = (int64_t)idata.size();
-  if (!accelerated_kernels_active(thread_control)) return opcode;
 #ifdef STANLI_ACCELERATE
-  return blas::accelerated_opcode(op, slots.data());
-#else
-  return opcode;
-#endif
-}
+struct NoAccelerateScope {
+  NoAccelerateScope() { test_setenv("STANLI_NO_ACCELERATE", "1"); }
+  ~NoAccelerateScope() { test_unsetenv("STANLI_NO_ACCELERATE"); }
+  NoAccelerateScope(const NoAccelerateScope&) = delete;
+  NoAccelerateScope& operator=(const NoAccelerateScope&) = delete;
+};
 
-uint16_t opcode_after_pass(uint16_t opcode, std::vector<int> idata,
-                           std::vector<int64_t> in_lens, int64_t out_len,
-                           uint8_t variant = 0) {
-  return opcode_after_pass(opcode, std::move(idata), std::move(in_lens),
-                           out_len, variant,
-                           stanli::blas_thread_control_available());
-}
-
-#ifdef STANLI_ACCELERATE
 // The largest difference relative to the largest magnitude of `want`.
+// Any unexpected non-finite entry fails the tolerance check.
 double scaled_error(const double* got, const double* want, int64_t len) {
   double worst = 0, scale = 0;
-  for (int64_t i = 0; i < len; ++i) scale = std::max(scale, std::abs(want[i]));
+  for (int64_t i = 0; i < len; ++i) {
+    if (!std::isfinite(got[i]) || !std::isfinite(want[i]))
+      return std::numeric_limits<double>::infinity();
+    scale = std::max(scale, std::abs(want[i]));
+  }
   for (int64_t i = 0; i < len; ++i)
     worst = std::max(worst, std::abs(got[i] - want[i]));
   return scale > 0 ? worst / scale : worst;
@@ -120,7 +95,7 @@ struct Run {
   uint64_t calls = 0;
 };
 
-Run run_gemm(uint16_t opcode, const Mat& a, const Mat& b) {
+Run run_gemm(const Mat& a, const Mat& b) {
   using namespace stanli;
   const int dims[] = {(int)a.rows(), (int)a.cols(), (int)b.cols()};
   Run r;
@@ -138,8 +113,8 @@ Run run_gemm(uint16_t opcode, const Mat& a, const Mat& b) {
   ctx.in_adj[0] = {r.adj0.data(), r.adj0.size()};
   ctx.in_adj[1] = {r.adj1.data(), r.adj1.size()};
   ctx.out_adj_vec = {dO.data(), dO.size()};
-  const Kernel* k = find_kernel(opcode);
-  if (!registered(k, opcode)) return r;
+  const Kernel* k = find_kernel(OP_GEMM);
+  if (!registered(k, OP_GEMM)) return r;
   const uint64_t before = blas::call_count();
   k->forward(ctx);
   k->backward(ctx);
@@ -147,7 +122,7 @@ Run run_gemm(uint16_t opcode, const Mat& a, const Mat& b) {
   return r;
 }
 
-Run run_matvec(uint16_t opcode, const Mat& x, const Vec& b) {
+Run run_matvec(const Mat& x, const Vec& b) {
   using namespace stanli;
   const int dims[] = {(int)x.rows(), (int)x.cols()};
   Run r;
@@ -164,8 +139,8 @@ Run run_matvec(uint16_t opcode, const Mat& x, const Vec& b) {
   ctx.in_adj[0] = {nullptr, x.size()};
   ctx.in_adj[1] = {r.adj1.data(), r.adj1.size()};
   ctx.out_adj_vec = {dO.data(), dO.size()};
-  const Kernel* k = find_kernel(opcode);
-  if (!registered(k, opcode)) return r;
+  const Kernel* k = find_kernel(OP_MATVEC);
+  if (!registered(k, OP_MATVEC)) return r;
   const uint64_t before = blas::call_count();
   k->forward(ctx);
   k->backward(ctx);
@@ -173,7 +148,7 @@ Run run_matvec(uint16_t opcode, const Mat& x, const Vec& b) {
   return r;
 }
 
-Run run_cholesky(uint16_t opcode, const Mat& a, const Mat& seed_adj) {
+Run run_cholesky(const Mat& a, const Mat& seed_adj) {
   using namespace stanli;
   const int64_t n = a.rows();
   const int dims[] = {(int)n};
@@ -190,8 +165,8 @@ Run run_cholesky(uint16_t opcode, const Mat& a, const Mat& seed_adj) {
   ctx.out = {r.out.data(), n * n};
   ctx.out_adj_vec = {const_cast<double*>(seed_adj.data()), n * n};
   ctx.scratch = scratch.data();
-  const Kernel* k = find_kernel(opcode);
-  if (!registered(k, opcode)) return r;
+  const Kernel* k = find_kernel(OP_CHOLESKY);
+  if (!registered(k, OP_CHOLESKY)) return r;
   const uint64_t before = blas::call_count();
   k->forward(ctx);
   k->backward(ctx);
@@ -199,28 +174,26 @@ Run run_cholesky(uint16_t opcode, const Mat& a, const Mat& seed_adj) {
   return r;
 }
 
-// multi_normal_cholesky with data y and mu and an active factor, propto: the
-// shape of a Gaussian process likelihood.
-Run run_mnc(uint16_t opcode, const Vec& y, const Vec& mu, const Mat& L,
-            double* lp) {
+// multi_normal_cholesky with the given variant (default 0x84: propto, only L
+// active, the shape of a Gaussian process likelihood).
+Run run_mnc(const Vec& y, const Vec& mu, const Mat& L, double* lp,
+            uint8_t variant = 0x84) {
   using namespace stanli;
   const int64_t n = y.size();
   // The vector layout: width, one y, one mu, no arrays.
   const int dims[] = {(int)n, 1, 1, 0};
   Run r;
   r.adj0 = Mat::Constant(n, n, 0.25);
-  const Kernel* k = find_kernel(opcode);
-  if (!registered(k, opcode)) return r;
-  // Ask each kernel for its scratch: the plain kernel keeps one partial per
-  // input element, the BLAS kernel only the n*n partial of L.
+  const Kernel* k = find_kernel(OP_MULTI_NORMAL_CHOL_LPDF);
+  if (!registered(k, OP_MULTI_NORMAL_CHOL_LPDF)) return r;
   Slot slots[4];
   slots[0].len = n;
   slots[1].len = n;
   slots[2].len = n * n;
   slots[3].len = 1;
   Op op;
-  op.opcode = opcode;
-  op.variant = 0x84;
+  op.opcode = OP_MULTI_NORMAL_CHOL_LPDF;
+  op.variant = variant;
   op.in[0] = 0;
   op.in[1] = 1;
   op.in[2] = 2;
@@ -231,17 +204,18 @@ Run run_mnc(uint16_t opcode, const Vec& y, const Vec& mu, const Mat& L,
   std::vector<double> scratch(
       (size_t)std::max<int64_t>(1, k->scratch_size(op, slots)));
   double out = 0;
+  Vec dy = Vec::Zero(n), dmu = Vec::Zero(n);
   KernelCtx ctx;
   ctx.n_in = 3;
   ctx.idata = dims;
   ctx.n_idata = 4;
-  ctx.variant = 0x84;
+  ctx.variant = variant;
   ctx.in[0] = {const_cast<double*>(y.data()), n};
   ctx.in[1] = {const_cast<double*>(mu.data()), n};
   ctx.in[2] = {const_cast<double*>(L.data()), n * n};
-  ctx.in_adj[0] = {nullptr, n};
-  ctx.in_adj[1] = {nullptr, n};
-  ctx.in_adj[2] = {r.adj0.data(), n * n};
+  ctx.in_adj[0] = {(variant & 1) ? dy.data() : nullptr, n};
+  ctx.in_adj[1] = {(variant & 2) ? dmu.data() : nullptr, n};
+  ctx.in_adj[2] = {(variant & 4) ? r.adj0.data() : nullptr, n * n};
   ctx.out = {&out, 1};
   ctx.out_adj = 1.0;
   ctx.scratch = scratch.data();
@@ -263,8 +237,7 @@ struct MnRun {
   std::string error;
   uint64_t calls = 0;
 };
-MnRun run_mn(uint16_t opcode, const Vec& y, const Vec& mu, const Mat& sigma,
-             uint8_t variant) {
+MnRun run_mn(const Vec& y, const Vec& mu, const Mat& sigma, uint8_t variant) {
   using namespace stanli;
   const int64_t n = y.size();
   const int dims[] = {(int)n, 1, 1, 0};
@@ -288,8 +261,8 @@ MnRun run_mn(uint16_t opcode, const Vec& y, const Vec& mu, const Mat& sigma,
   ctx.out = {&out, 1};
   ctx.out_adj = 1.0;
   ctx.scratch = scratch.data();
-  const Kernel* k = find_kernel(opcode);
-  if (!registered(k, opcode)) return r;
+  const Kernel* k = find_kernel(OP_MULTI_NORMAL_LPDF);
+  if (!registered(k, OP_MULTI_NORMAL_LPDF)) return r;
   const uint64_t before = blas::call_count();
   try {
     k->forward(ctx);
@@ -310,8 +283,8 @@ struct GlmRun {
   std::string error;
   uint64_t calls = 0;
 };
-GlmRun run_glm(uint16_t opcode, const Vec& y, const Mat& x, const Vec& alpha,
-               const Vec& beta, const Vec& sigma, uint8_t variant) {
+GlmRun run_glm(const Vec& y, const Mat& x, const Vec& alpha, const Vec& beta,
+               const Vec& sigma, uint8_t variant) {
   using namespace stanli;
   const int64_t rows = x.rows(), cols = x.cols();
   const int dims[] = {(int)rows, (int)cols, 0};
@@ -319,6 +292,8 @@ GlmRun run_glm(uint16_t opcode, const Vec& y, const Mat& x, const Vec& alpha,
   r.dalpha = Vec::Zero(alpha.size());
   r.dbeta = Vec::Zero(cols);
   r.dsigma = Vec::Zero(sigma.size());
+  Vec dy = Vec::Zero(rows);
+  Mat dx = Mat::Zero(rows, cols);
   std::vector<double> scratch(
       (size_t)(rows + rows * cols + alpha.size() + cols + sigma.size()));
   double out = 0;
@@ -332,16 +307,16 @@ GlmRun run_glm(uint16_t opcode, const Vec& y, const Mat& x, const Vec& alpha,
   ctx.in[2] = {const_cast<double*>(alpha.data()), alpha.size()};
   ctx.in[3] = {const_cast<double*>(beta.data()), cols};
   ctx.in[4] = {const_cast<double*>(sigma.data()), sigma.size()};
-  ctx.in_adj[0] = {nullptr, rows};
-  ctx.in_adj[1] = {nullptr, rows * cols};
+  ctx.in_adj[0] = {(variant & 1) ? dy.data() : nullptr, rows};
+  ctx.in_adj[1] = {(variant & 2) ? dx.data() : nullptr, rows * cols};
   ctx.in_adj[2] = {(variant & 4) ? r.dalpha.data() : nullptr, alpha.size()};
   ctx.in_adj[3] = {(variant & 8) ? r.dbeta.data() : nullptr, cols};
   ctx.in_adj[4] = {(variant & 16) ? r.dsigma.data() : nullptr, sigma.size()};
   ctx.out = {&out, 1};
   ctx.out_adj = 1.0;
   ctx.scratch = scratch.data();
-  const Kernel* k = find_kernel(opcode);
-  if (!registered(k, opcode)) return r;
+  const Kernel* k = find_kernel(OP_NORMAL_ID_GLM_LPDF);
+  if (!registered(k, OP_NORMAL_ID_GLM_LPDF)) return r;
   const uint64_t before = blas::call_count();
   try {
     k->forward(ctx);
@@ -362,158 +337,121 @@ void check_close(const std::string& what, const Mat& got, const Mat& want,
 }
 #endif
 
-void thresholds_select_opcodes() {
+void prefers_direct_normal_glm_policy() {
   using namespace stanli;
 #ifdef STANLI_ACCELERATE
   const blas::Thresholds& t = blas::thresholds();
-  const int g = (int)t.gemm_min_dim, c = (int)t.cholesky_min_n,
-            m = (int)t.tri_inverse_min_n, vr = (int)t.gemv_min_rows,
-            vc = (int)t.gemv_min_cols;
+  const int64_t gr = t.glm_min_rows, gc = t.glm_min_cols;
+  const bool active = accelerated_kernels_active();
+  expect_true(
+      "prefers_direct_normal_glm at threshold",
+      blas::prefers_direct_normal_glm(gr, gc, false, false, true) == active);
+  expect_true("prefers_direct_normal_glm fewer rows",
+              !blas::prefers_direct_normal_glm(gr - 1, gc, false, false, true));
+  expect_true("prefers_direct_normal_glm fewer cols",
+              !blas::prefers_direct_normal_glm(gr, gc - 1, false, false, true));
+  expect_true("prefers_direct_normal_glm data beta",
+              !blas::prefers_direct_normal_glm(gr, gc, false, false, false));
+  expect_true("prefers_direct_normal_glm active X",
+              !blas::prefers_direct_normal_glm(gr, gc, false, true, true));
+  expect_true("prefers_direct_normal_glm active y",
+              !blas::prefers_direct_normal_glm(gr, gc, true, false, true));
 #else
-  const int g = 24, c = 32, m = 32, vr = 256, vc = 64;
+  expect_true("prefers_direct_normal_glm false without STANLI_ACCELERATE",
+              !blas::prefers_direct_normal_glm(8192, 64, false, false, true));
 #endif
-  const bool on = std::string(blas_provider()) != "none";
-  const auto expect_op = [&](const std::string& what, uint16_t got,
-                             uint16_t accelerated, uint16_t plain) {
-    expect_true(what + ": " + opcode_name(got),
-                got == (on ? accelerated : plain));
-  };
-  expect_op("gemm below threshold",
-            opcode_after_pass(OP_GEMM, {g, g, g - 1},
-                              {int64_t(g) * g, int64_t(g) * (g - 1)},
-                              int64_t(g) * (g - 1)),
-            OP_GEMM, OP_GEMM);
-  expect_op("gemm at threshold",
-            opcode_after_pass(OP_GEMM, {g, g, g},
-                              {int64_t(g) * g, int64_t(g) * g}, int64_t(g) * g),
-            OP_GEMM_BLAS, OP_GEMM);
-  expect_op("matvec below threshold",
-            opcode_after_pass(OP_MATVEC, {vr, vc - 1},
-                              {int64_t(vr) * (vc - 1), vc - 1}, vr),
-            OP_MATVEC, OP_MATVEC);
-  expect_op("matvec at threshold",
-            opcode_after_pass(OP_MATVEC, {vr, vc}, {int64_t(vr) * vc, vc}, vr),
-            OP_MATVEC_BLAS, OP_MATVEC);
-  expect_op("cholesky below threshold",
-            opcode_after_pass(OP_CHOLESKY, {c - 1}, {int64_t(c - 1) * (c - 1)},
-                              int64_t(c - 1) * (c - 1)),
-            OP_CHOLESKY, OP_CHOLESKY);
-  expect_op(
-      "cholesky at threshold",
-      opcode_after_pass(OP_CHOLESKY, {c}, {int64_t(c) * c}, int64_t(c) * c),
-      OP_CHOLESKY_BLAS, OP_CHOLESKY);
-  expect_op(
-      "multi_normal_cholesky below threshold",
-      opcode_after_pass(OP_MULTI_NORMAL_CHOL_LPDF, {m - 1, 1, 1, 0},
-                        {m - 1, m - 1, int64_t(m - 1) * (m - 1)}, 1, 0x84),
-      OP_MULTI_NORMAL_CHOL_LPDF, OP_MULTI_NORMAL_CHOL_LPDF);
-  expect_op("multi_normal_cholesky at threshold",
-            opcode_after_pass(OP_MULTI_NORMAL_CHOL_LPDF, {m, 1, 1, 0},
-                              {m, m, int64_t(m) * m}, 1, 0x84),
-            OP_MULTI_NORMAL_CHOL_LPDF_BLAS, OP_MULTI_NORMAL_CHOL_LPDF);
-  // multi_normal with a covariance: only one vector with an active
-  // covariance is accelerated.
-#ifdef STANLI_ACCELERATE
-  const int v = (int)t.mn_cov_min_n;
-#else
-  const int v = 64;
-#endif
-  expect_op(
-      "multi_normal below threshold",
-      opcode_after_pass(OP_MULTI_NORMAL_LPDF, {v - 1, 1, 1, 0},
-                        {v - 1, v - 1, int64_t(v - 1) * (v - 1)}, 1, 0x86),
-      OP_MULTI_NORMAL_LPDF, OP_MULTI_NORMAL_LPDF);
-  expect_op("multi_normal at threshold",
-            opcode_after_pass(OP_MULTI_NORMAL_LPDF, {v, 1, 1, 0},
-                              {v, v, int64_t(v) * v}, 1, 0x86),
-            OP_MULTI_NORMAL_LPDF_BLAS, OP_MULTI_NORMAL_LPDF);
-  expect_op("multi_normal with data covariance",
-            opcode_after_pass(OP_MULTI_NORMAL_LPDF, {v, 1, 1, 0},
-                              {v, v, int64_t(v) * v}, 1, 0x82),
-            OP_MULTI_NORMAL_LPDF, OP_MULTI_NORMAL_LPDF);
-  expect_op("multi_normal with an array of vectors",
-            opcode_after_pass(OP_MULTI_NORMAL_LPDF, {v, 3, 3, 3},
-                              {3 * v, 3 * v, int64_t(v) * v}, 1, 0x86),
-            OP_MULTI_NORMAL_LPDF, OP_MULTI_NORMAL_LPDF);
-  // normal_id_glm with data y and X and an active beta, on a design that
-  // reaches the threshold; a thin design, an active X and a row-vector
-  // design keep the plain kernel.
-#ifdef STANLI_ACCELERATE
-  const int gr = (int)t.glm_min_rows, gc = (int)t.glm_min_cols;
-#else
-  const int gr = 4096, gc = 24;
-#endif
-  const auto glm = [&](int rows, int cols, uint8_t variant, int flags) {
-    return opcode_after_pass(OP_NORMAL_ID_GLM_LPDF, {rows, cols, flags},
-                             {rows, int64_t(rows) * cols, 1, cols, 1}, 1,
-                             variant);
-  };
-  expect_op("normal_id_glm at threshold", glm(gr, gc, 0x1c, 0),
-            OP_NORMAL_ID_GLM_LPDF_BLAS, OP_NORMAL_ID_GLM_LPDF);
-  expect_op("normal_id_glm, propto, beta only", glm(gr, gc, 0x88, 0),
-            OP_NORMAL_ID_GLM_LPDF_BLAS, OP_NORMAL_ID_GLM_LPDF);
-  expect_op("normal_id_glm with fewer rows", glm(gr - 1, gc, 0x1c, 0),
-            OP_NORMAL_ID_GLM_LPDF, OP_NORMAL_ID_GLM_LPDF);
-  expect_op("normal_id_glm with fewer columns", glm(gr, gc - 1, 0x1c, 0),
-            OP_NORMAL_ID_GLM_LPDF, OP_NORMAL_ID_GLM_LPDF);
-  expect_op("normal_id_glm with data beta", glm(gr, gc, 0x14, 0),
-            OP_NORMAL_ID_GLM_LPDF, OP_NORMAL_ID_GLM_LPDF);
-  expect_op("normal_id_glm with an active X", glm(gr, gc, 0x1e, 0),
-            OP_NORMAL_ID_GLM_LPDF, OP_NORMAL_ID_GLM_LPDF);
-  expect_op("normal_id_glm with an active y", glm(gr, gc, 0x1d, 0),
-            OP_NORMAL_ID_GLM_LPDF, OP_NORMAL_ID_GLM_LPDF);
-  // Every other activity keeps Stan Math's nested tape.
-  expect_op("multi_normal_cholesky with active y",
-            opcode_after_pass(OP_MULTI_NORMAL_CHOL_LPDF, {m, 1, 1, 0},
-                              {m, m, int64_t(m) * m}, 1, 0x85),
-            OP_MULTI_NORMAL_CHOL_LPDF, OP_MULTI_NORMAL_CHOL_LPDF);
-  // The BLAS kernel computes only the propto density with only L active.
-  // Every other mask, propto=false and the elementwise form keep the direct
-  // kernel, which has the y and mu partials and the constant.
-  for (unsigned variant : {0x04u, 0x00u, 0x81u, 0x82u, 0x86u, 0x87u, 0xC4u})
-    expect_op("multi_normal_cholesky variant " + std::to_string(variant),
-              opcode_after_pass(OP_MULTI_NORMAL_CHOL_LPDF, {m, 1, 1, 0},
-                                {m, m, int64_t(m) * m}, 1, (uint8_t)variant),
-              OP_MULTI_NORMAL_CHOL_LPDF, OP_MULTI_NORMAL_CHOL_LPDF);
 }
 
 #ifdef STANLI_ACCELERATE
-void accelerated_kernels_agree() {
+void thresholds_dispatch_blas() {
   using namespace stanli;
+  if (!accelerated_kernels_active()) return;
   const blas::Thresholds& t = blas::thresholds();
   {
-    const int64_t n = t.gemm_min_dim;
-    const Mat a = seed(n + 3, n, 0.1), b = seed(n, n + 5, 0.9);
-    const Run plain = run_gemm(OP_GEMM, a, b);
-    const Run fast = run_gemm(OP_GEMM_BLAS, a, b);
-    expect_true("plain gemm makes no BLAS call", plain.calls == 0);
-    expect_true("accelerated gemm calls BLAS", fast.calls == 3);
-    check_close("gemm value", fast.out, plain.out, 1e-14);
-    check_close("gemm adjoint of A", fast.adj0, plain.adj0, 1e-14);
-    check_close("gemm adjoint of B", fast.adj1, plain.adj1, 1e-14);
+    const int64_t g = t.gemm_min_dim;
+    expect_true("gemm below threshold makes no BLAS call",
+                run_gemm(seed(g, g, 0.1), seed(g, g - 1, 0.2)).calls == 0);
+    expect_true("gemm at threshold calls BLAS",
+                run_gemm(seed(g, g, 0.1), seed(g, g, 0.2)).calls == 3);
   }
   {
-    const Mat x = seed(t.gemv_min_rows, t.gemv_min_cols, 0.4);
-    const Vec b = seed(t.gemv_min_cols, 1, 1.1);
-    const Run plain = run_matvec(OP_MATVEC, x, b);
-    const Run fast = run_matvec(OP_MATVEC_BLAS, x, b);
-    expect_true("accelerated matvec calls BLAS", fast.calls == 2);
-    check_close("matvec value", fast.out, plain.out, 1e-14);
-    check_close("matvec adjoint", fast.adj1, plain.adj1, 1e-14);
+    const int64_t vr = t.gemv_min_rows, vc = t.gemv_min_cols;
+    expect_true(
+        "matvec below threshold makes no BLAS call",
+        run_matvec(seed(vr, vc - 1, 0.1), seed(vc - 1, 1, 0.2)).calls == 0);
+    expect_true("matvec at threshold calls BLAS",
+                run_matvec(seed(vr, vc, 0.1), seed(vc, 1, 0.2)).calls == 2);
   }
-  for (int64_t n : {t.cholesky_min_n, t.cholesky_min_n + 1, int64_t(200),
-                    int64_t(257), int64_t(512)}) {
-    const Mat a = spd(n);
-    const Mat w = seed(n, n, 0.5);
-    const Run plain = run_cholesky(OP_CHOLESKY, a, w);
-    const Run fast = run_cholesky(OP_CHOLESKY_BLAS, a, w);
-    expect_true("plain cholesky makes no BLAS call", plain.calls == 0);
-    expect_true("accelerated cholesky calls LAPACK", fast.calls > 0);
-    const std::string at = " n=" + std::to_string(n);
-    check_close("cholesky factor" + at, fast.out, plain.out, 1e-14);
-    check_close("cholesky adjoint vs cholesky_lambda" + at, fast.adj0,
-                plain.adj0, 1e-12);
+  {
+    const int64_t c = t.cholesky_min_n;
+    expect_true("cholesky below threshold makes no BLAS call",
+                run_cholesky(spd(c - 1), seed(c - 1, c - 1, 0.5)).calls == 0);
+    expect_true("cholesky at threshold calls LAPACK",
+                run_cholesky(spd(c), seed(c, c, 0.5)).calls > 0);
   }
+  {
+    const int64_t m = t.tri_inverse_min_n;
+    double lp = 0;
+    expect_true("multi_normal_cholesky below threshold makes no BLAS call",
+                run_mnc(seed(m - 1, 1, 0.2), seed(m - 1, 1, 1.7) * 0.1,
+                        spd(m - 1).llt().matrixL(), &lp)
+                        .calls == 0);
+    const Mat L = spd(m).llt().matrixL();
+    const Vec y = seed(m, 1, 0.2), mu = seed(m, 1, 1.7) * 0.1;
+    expect_true("multi_normal_cholesky at threshold calls BLAS",
+                run_mnc(y, mu, L, &lp, 0x84).calls == 3);
+    // The BLAS path computes only the propto density with only L active.
+    for (uint8_t variant :
+         {uint8_t(0x04), uint8_t(0x00), uint8_t(0x81), uint8_t(0x82),
+          uint8_t(0x85), uint8_t(0x86), uint8_t(0x87)})
+      expect_true("multi_normal_cholesky variant " +
+                      std::to_string(int(variant)) + " makes no BLAS call",
+                  run_mnc(y, mu, L, &lp, variant).calls == 0);
+  }
+  {
+    const int64_t v = t.mn_cov_min_n;
+    expect_true(
+        "multi_normal below threshold makes no BLAS call",
+        run_mn(seed(v - 1, 1, 0.2), seed(v - 1, 1, 1.7) * 0.1, spd(v - 1), 0x86)
+                .calls == 0);
+    const Mat sigma = spd(v);
+    const Vec y = seed(v, 1, 0.2), mu = seed(v, 1, 1.7) * 0.1;
+    expect_true("multi_normal at threshold calls LAPACK",
+                run_mn(y, mu, sigma, 0x86).calls == 3);
+    expect_true("multi_normal with data covariance makes no BLAS call",
+                run_mn(y, mu, sigma, 0x82).calls == 0);
+  }
+  {
+    const int64_t gr = t.glm_min_rows, gc = t.glm_min_cols;
+    const Mat x = seed(gr, gc, 0.3) * 0.5;
+    const Vec beta = seed(gc, 1, 1.1) * 0.2;
+    const Vec y = (x * beta + seed(gr, 1, 2.0) * 0.3).eval();
+    const Vec a1 = Vec::Constant(1, 0.1), s1 = Vec::Constant(1, 0.7);
+    expect_true("normal_id_glm at threshold calls BLAS",
+                run_glm(y, x, a1, beta, s1, 0x1c).calls == 2);
+    expect_true("normal_id_glm propto beta only calls BLAS",
+                run_glm(y, x, a1, beta, s1, 0x88).calls == 2);
+    expect_true(
+        "normal_id_glm fewer rows makes no BLAS call",
+        run_glm(y.head(gr - 1), x.topRows(gr - 1), a1, beta, s1, 0x1c).calls ==
+            0);
+    expect_true(
+        "normal_id_glm fewer cols makes no BLAS call",
+        run_glm(y, x.leftCols(gc - 1), a1, beta.head(gc - 1), s1, 0x1c).calls ==
+            0);
+    expect_true("normal_id_glm data beta makes no BLAS call",
+                run_glm(y, x, a1, beta, s1, 0x14).calls == 0);
+    expect_true("normal_id_glm active X makes no BLAS call",
+                run_glm(y, x, a1, beta, s1, 0x1e).calls == 0);
+    expect_true("normal_id_glm active y makes no BLAS call",
+                run_glm(y, x, a1, beta, s1, 0x1d).calls == 0);
+  }
+}
+
+void accelerated_kernels_agree() {
+  using namespace stanli;
+  if (!accelerated_kernels_active()) return;
+  const blas::Thresholds& t = blas::thresholds();
   {
     // Directional derivative along a symmetric E of sum(W .* chol(A)):
     // the adjoint, which reads only the lower triangle, against a central
@@ -522,7 +460,7 @@ void accelerated_kernels_agree() {
     const Mat a = spd(n), w = seed(n, n, 0.5);
     Mat e = seed(n, n, 2.3);
     e = ((e + e.transpose()) * 0.5).eval();
-    const Run fast = run_cholesky(OP_CHOLESKY_BLAS, a, w);
+    const Run fast = run_cholesky(a, w);
     if (fast.adj0.size() == 0) return;
     double analytic = 0;
     for (int64_t c = 0; c < n; ++c)
@@ -546,26 +484,123 @@ void accelerated_kernels_agree() {
         rel, analytic, numeric);
     expect_true("cholesky adjoint matches finite differences", rel <= 1e-6);
   }
-  // multi_normal with an active covariance: the accelerated kernel against
+
+  if (skip_without_debug_switches("STANLI_NO_ACCELERATE")) return;
+
+  {
+    const int64_t n = t.gemm_min_dim;
+    const Mat a = seed(n + 3, n, 0.1), b = seed(n, n + 5, 0.9);
+    const Run fast = run_gemm(a, b);
+    Run plain;
+    {
+      const NoAccelerateScope off;
+      plain = run_gemm(a, b);
+    }
+    expect_true("plain gemm makes no BLAS call", plain.calls == 0);
+    expect_true("accelerated gemm calls BLAS", fast.calls == 3);
+    check_close("gemm value", fast.out, plain.out, 1e-14);
+    check_close("gemm adjoint of A", fast.adj0, plain.adj0, 1e-14);
+    check_close("gemm adjoint of B", fast.adj1, plain.adj1, 1e-14);
+    // Aliased output (out == A) must stay on Eigen and match A * B.
+    const Mat sq_a = seed(n, n, 0.2), sq_b = seed(n, n, 0.8);
+    const Mat want_sq = (sq_a * sq_b).eval();
+    Mat aliased = sq_a;
+    const int sq_dims[] = {(int)n, (int)n, (int)n};
+    KernelCtx actx;
+    actx.n_in = 2;
+    actx.idata = sq_dims;
+    actx.n_idata = 3;
+    actx.in[0] = {aliased.data(), aliased.size()};
+    actx.in[1] = {const_cast<double*>(sq_b.data()), sq_b.size()};
+    actx.out = {aliased.data(), aliased.size()};
+    const Kernel* gk = find_kernel(OP_GEMM);
+    const uint64_t b_alias = blas::call_count();
+    gk->forward(actx);
+    expect_true("aliased gemm makes no BLAS call",
+                blas::call_count() - b_alias == 0);
+    check_close("aliased gemm value", aliased, want_sq, 1e-14);
+  }
+  {
+    const Mat x = seed(t.gemv_min_rows, t.gemv_min_cols, 0.4);
+    const Vec b = seed(t.gemv_min_cols, 1, 1.1);
+    const Run fast = run_matvec(x, b);
+    Run plain;
+    {
+      const NoAccelerateScope off;
+      plain = run_matvec(x, b);
+    }
+    expect_true("plain matvec makes no BLAS call", plain.calls == 0);
+    expect_true("accelerated matvec calls BLAS", fast.calls == 2);
+    check_close("matvec value", fast.out, plain.out, 1e-14);
+    check_close("matvec adjoint", fast.adj1, plain.adj1, 1e-14);
+    // Packed dynamic-length matvec at threshold must stay on Eigen.
+    const int d_dims[] = {(int)t.gemv_min_rows + 8, (int)t.gemv_min_cols};
+    Vec dout = Vec::Zero(t.gemv_min_rows);
+    Vec dadj = Vec::Constant(t.gemv_min_cols, 0.5);
+    Mat dseed = seed(t.gemv_min_rows, 1, 0.7);
+    KernelCtx dctx;
+    dctx.n_in = 2;
+    dctx.idata = d_dims;
+    dctx.n_idata = 2;
+    dctx.dyn_lengths = true;
+    dctx.in[0] = {const_cast<double*>(x.data()), x.size()};
+    dctx.in[1] = {const_cast<double*>(b.data()), b.size()};
+    dctx.out = {dout.data(), dout.size()};
+    dctx.in_adj[0] = {nullptr, x.size()};
+    dctx.in_adj[1] = {dadj.data(), dadj.size()};
+    dctx.out_adj_vec = {dseed.data(), dseed.size()};
+    const Kernel* mk = find_kernel(OP_MATVEC);
+    const uint64_t b_dyn = blas::call_count();
+    mk->forward(dctx);
+    mk->backward(dctx);
+    expect_true("dyn_lengths matvec makes no BLAS call",
+                blas::call_count() - b_dyn == 0);
+    check_close("dyn_lengths matvec value", dout, plain.out, 1e-14);
+    check_close("dyn_lengths matvec adjoint", dadj, plain.adj1, 1e-14);
+  }
+  for (int64_t n : {t.cholesky_min_n, t.cholesky_min_n + 1, int64_t(200),
+                    int64_t(257), int64_t(512)}) {
+    const Mat a = spd(n);
+    const Mat w = seed(n, n, 0.5);
+    const Run fast = run_cholesky(a, w);
+    Run plain;
+    {
+      const NoAccelerateScope off;
+      plain = run_cholesky(a, w);
+    }
+    expect_true("plain cholesky makes no BLAS call", plain.calls == 0);
+    expect_true("accelerated cholesky calls LAPACK", fast.calls > 0);
+    const std::string at = " n=" + std::to_string(n);
+    check_close("cholesky factor" + at, fast.out, plain.out, 1e-14);
+    check_close("cholesky adjoint vs cholesky_lambda" + at, fast.adj0,
+                plain.adj0, 1e-12);
+  }
+  // multi_normal with an active covariance: the accelerated path against
   // the plain one, for each activity that keeps the covariance active.
   for (int64_t n : {t.mn_cov_min_n, int64_t(151)}) {
     const Mat sigma = spd(n);
     const Vec y = seed(n, 1, 0.2), mu = seed(n, 1, 1.7) * 0.1;
     for (uint8_t variant : {uint8_t(0x84), uint8_t(0x86), uint8_t(0x87),
                             uint8_t(0x04), uint8_t(0x06), uint8_t(0x07)}) {
-      const MnRun plain = run_mn(OP_MULTI_NORMAL_LPDF, y, mu, sigma, variant);
-      const MnRun fast =
-          run_mn(OP_MULTI_NORMAL_LPDF_BLAS, y, mu, sigma, variant);
+      const MnRun fast = run_mn(y, mu, sigma, variant);
+      MnRun plain;
+      {
+        const NoAccelerateScope off;
+        plain = run_mn(y, mu, sigma, variant);
+      }
       const std::string at = " n=" + std::to_string(n) +
                              " variant=" + std::to_string(int(variant));
       expect_true("plain multi_normal succeeds" + at, plain.error.empty());
+      expect_true("plain multi_normal makes no BLAS call" + at,
+                  plain.calls == 0);
       expect_true("accelerated multi_normal succeeds" + at, fast.error.empty());
       expect_true("accelerated multi_normal calls LAPACK" + at, fast.calls > 0);
       const double lp_rel =
           std::abs(fast.lp - plain.lp) / std::max(1.0, std::abs(plain.lp));
       std::printf("%-44s relative error %.2e\n",
                   ("multi_normal lp" + at).c_str(), lp_rel);
-      expect_true("multi_normal lp" + at, lp_rel <= 1e-13);
+      expect_true("multi_normal lp" + at,
+                  std::isfinite(fast.lp) && lp_rel <= 1e-13);
       check_close("multi_normal adjoint of Sigma" + at, fast.dsigma,
                   plain.dsigma, 1e-12);
       check_close("multi_normal adjoint of mu" + at, fast.dmu, plain.dmu,
@@ -573,9 +608,9 @@ void accelerated_kernels_agree() {
       check_close("multi_normal adjoint of y" + at, fast.dy, plain.dy, 1e-12);
     }
   }
-  // Rejections: whenever the plain kernel throws, the accelerated one
-  // throws the same message, and a covariance that the Cholesky path cannot
-  // vouch for gets the plain kernel's result exactly.
+  // Rejections: whenever the plain path throws, the accelerated one throws
+  // the same message, and a covariance that the Cholesky path cannot vouch for
+  // gets the plain path's result exactly.
   {
     const int64_t n = t.mn_cov_min_n;
     const Vec y = seed(n, 1, 0.2), mu = seed(n, 1, 1.7) * 0.1;
@@ -603,9 +638,12 @@ void accelerated_kernels_agree() {
     bad.push_back({"nearly singular", near});
     bad.push_back({"zero", Mat::Zero(n, n)});
     for (const Bad& b : bad) {
-      const MnRun plain = run_mn(OP_MULTI_NORMAL_LPDF, y, mu, b.sigma, 0x86);
-      const MnRun fast =
-          run_mn(OP_MULTI_NORMAL_LPDF_BLAS, y, mu, b.sigma, 0x86);
+      const MnRun fast = run_mn(y, mu, b.sigma, 0x86);
+      MnRun plain;
+      {
+        const NoAccelerateScope off;
+        plain = run_mn(y, mu, b.sigma, 0x86);
+      }
       const std::string what = std::string("multi_normal, ") + b.what;
       std::printf("%-44s plain: %s\n", what.c_str(),
                   plain.error.empty() ? "accepted" : plain.error.c_str());
@@ -620,10 +658,10 @@ void accelerated_kernels_agree() {
       }
     }
   }
-  // normal_id_glm: the accelerated kernel against the plain one for each
+  // normal_id_glm: the accelerated path against the plain one for each
   // activity with an active beta, scalar and vector alpha and sigma, and the
-  // plain kernel's errors for a non-positive or non-finite scale and
-  // non-finite data.
+  // plain path's errors for a non-positive or non-finite scale and non-finite
+  // data.
   {
     const int64_t rows = t.glm_min_rows, cols = t.glm_min_cols;
     const Mat x = seed(rows, cols, 0.3) * 0.5;
@@ -637,14 +675,18 @@ void accelerated_kernels_agree() {
       for (int shape = 0; shape < 4; ++shape) {
         const Vec& alpha = (shape & 1) ? av : a1;
         const Vec& sigma = (shape & 2) ? sv : s1;
-        const GlmRun plain =
-            run_glm(OP_NORMAL_ID_GLM_LPDF, y, x, alpha, beta, sigma, variant);
-        const GlmRun fast = run_glm(OP_NORMAL_ID_GLM_LPDF_BLAS, y, x, alpha,
-                                    beta, sigma, variant);
+        const GlmRun fast = run_glm(y, x, alpha, beta, sigma, variant);
+        GlmRun plain;
+        {
+          const NoAccelerateScope off;
+          plain = run_glm(y, x, alpha, beta, sigma, variant);
+        }
         const std::string at = " variant=" + std::to_string(int(variant)) +
                                ((shape & 1) ? " alpha vector" : "") +
                                ((shape & 2) ? " sigma vector" : "");
         expect_true("plain normal_id_glm succeeds" + at, plain.error.empty());
+        expect_true("plain normal_id_glm makes no BLAS call" + at,
+                    plain.calls == 0);
         expect_true("accelerated normal_id_glm succeeds" + at,
                     fast.error.empty());
         expect_true("accelerated normal_id_glm calls BLAS" + at,
@@ -653,7 +695,8 @@ void accelerated_kernels_agree() {
             std::abs(fast.lp - plain.lp) / std::max(1.0, std::abs(plain.lp));
         std::printf("%-44s relative error %.2e\n",
                     ("normal_id_glm lp" + at).c_str(), lp_rel);
-        expect_true("normal_id_glm lp" + at, lp_rel <= 1e-13);
+        expect_true("normal_id_glm lp" + at,
+                    std::isfinite(fast.lp) && lp_rel <= 1e-13);
         check_close("normal_id_glm adjoint of beta" + at, fast.dbeta,
                     plain.dbeta, 1e-13);
         check_close("normal_id_glm adjoint of alpha" + at, fast.dalpha,
@@ -661,6 +704,40 @@ void accelerated_kernels_agree() {
         check_close("normal_id_glm adjoint of sigma" + at, fast.dsigma,
                     plain.dsigma, 1e-13);
       }
+    // Value-only GLM with null scratch must not dereference or offset nullptr.
+    {
+      const int vdims[] = {(int)rows, (int)cols, 0};
+      double vout_fast = 0.0, vout_plain = 0.0;
+      EvalState vstate;
+      vstate.values_only = true;
+      KernelCtx vctx;
+      vctx.n_in = 5;
+      vctx.idata = vdims;
+      vctx.n_idata = 3;
+      vctx.variant = 0x1c;
+      vctx.in[0] = {const_cast<double*>(y.data()), rows};
+      vctx.in[1] = {const_cast<double*>(x.data()), rows * cols};
+      vctx.in[2] = {const_cast<double*>(a1.data()), a1.size()};
+      vctx.in[3] = {const_cast<double*>(beta.data()), cols};
+      vctx.in[4] = {const_cast<double*>(s1.data()), s1.size()};
+      vctx.out = {&vout_fast, 1};
+      vctx.scratch = nullptr;
+      vctx.eval_state = &vstate;
+      const Kernel* glm_k = find_kernel(OP_NORMAL_ID_GLM_LPDF);
+      const uint64_t bv = blas::call_count();
+      glm_k->forward(vctx);
+      expect_true("value-only normal_id_glm calls BLAS once",
+                  blas::call_count() - bv == 1);
+      vctx.out = {&vout_plain, 1};
+      {
+        const NoAccelerateScope off;
+        glm_k->forward(vctx);
+      }
+      const double vrel = std::abs(vout_fast - vout_plain) /
+                          std::max(1.0, std::abs(vout_plain));
+      expect_true("value-only normal_id_glm matches plain",
+                  std::isfinite(vout_fast) && vrel <= 1e-13);
+    }
     const double nan = std::numeric_limits<double>::quiet_NaN(),
                  inf = std::numeric_limits<double>::infinity();
     struct Bad {
@@ -682,10 +759,12 @@ void accelerated_kernels_agree() {
     xnan(7, 1) = nan;
     bad.push_back({"nan in x", y, s1, xnan});
     for (const Bad& b : bad) {
-      const GlmRun plain =
-          run_glm(OP_NORMAL_ID_GLM_LPDF, b.y, b.x, a1, beta, b.sigma, 0x1c);
-      const GlmRun fast = run_glm(OP_NORMAL_ID_GLM_LPDF_BLAS, b.y, b.x, a1,
-                                  beta, b.sigma, 0x1c);
+      const GlmRun fast = run_glm(b.y, b.x, a1, beta, b.sigma, 0x1c);
+      GlmRun plain;
+      {
+        const NoAccelerateScope off;
+        plain = run_glm(b.y, b.x, a1, beta, b.sigma, 0x1c);
+      }
       const std::string what = std::string("normal_id_glm, ") + b.what;
       std::printf("%-44s plain: %s\n", what.c_str(),
                   plain.error.empty() ? "accepted" : plain.error.c_str());
@@ -696,26 +775,26 @@ void accelerated_kernels_agree() {
     const Mat L = spd(n).llt().matrixL();
     const Vec y = seed(n, 1, 0.2), mu = seed(n, 1, 1.7) * 0.1;
     double lp_plain = 0, lp_fast = 0;
-    const Run plain = run_mnc(OP_MULTI_NORMAL_CHOL_LPDF, y, mu, L, &lp_plain);
-    const Run fast =
-        run_mnc(OP_MULTI_NORMAL_CHOL_LPDF_BLAS, y, mu, L, &lp_fast);
+    const Run fast = run_mnc(y, mu, L, &lp_fast);
+    Run plain;
+    {
+      const NoAccelerateScope off;
+      plain = run_mnc(y, mu, L, &lp_plain);
+    }
+    expect_true("plain multi_normal_cholesky makes no BLAS call",
+                plain.calls == 0);
     expect_true("accelerated multi_normal_cholesky calls BLAS", fast.calls > 0);
     const std::string at = " n=" + std::to_string(n);
     const double lp_rel = std::abs(lp_fast - lp_plain) / std::abs(lp_plain);
     std::printf("%-44s relative error %.2e\n",
                 ("multi_normal_cholesky lp" + at).c_str(), lp_rel);
-    expect_true("multi_normal_cholesky lp" + at, lp_rel <= 1e-13);
+    expect_true("multi_normal_cholesky lp" + at,
+                std::isfinite(lp_fast) && lp_rel <= 1e-13);
     check_close("multi_normal_cholesky adjoint of L" + at, fast.adj0,
                 plain.adj0, 1e-12);
   }
 }
-#endif
 
-}  // namespace
-
-namespace {
-
-#ifdef STANLI_ACCELERATE
 bool same_bits(const Mat& a, const Mat& b) {
   return a.rows() == b.rows() && a.cols() == b.cols() &&
          std::equal(a.data(), a.data() + a.size(), b.data(),
@@ -754,7 +833,7 @@ void default_threads() {
             gbeta = seed(16, 1, 0.6), gsigma = Vec::Constant(1, 1.3);
   const Mat gx = seed(4096, 16, 0.8);
   double lp = 0;
-  struct Kernel {
+  struct KernelCase {
     const char* name;
     std::function<void()> run;
     uint64_t by_default;   // calls that may use threads without parallel_blas
@@ -767,24 +846,17 @@ void default_threads() {
   // product makes 3 dgemm, the matrix-vector product 2 dgemv,
   // multi_normal_cholesky 1 dtrtri and 2 dtrmv, multi_normal dpotrf, dpotri
   // and 1 dgemv, and normal_id_glm 2 dgemv.
-  const Kernel kernels[] = {
-      {"gemm", [&] { run_gemm(OP_GEMM_BLAS, a, b); }, 0, 3},
-      {"matvec", [&] { run_matvec(OP_MATVEC_BLAS, x, beta); }, 0, 2},
-      {"cholesky", [&] { run_cholesky(OP_CHOLESKY_BLAS, factor_in, w); }, 0,
-       31 + 28},
-      {"multi_normal_cholesky",
-       [&] { run_mnc(OP_MULTI_NORMAL_CHOL_LPDF_BLAS, y, mu, L, &lp); }, 0, 3},
-      {"multi_normal",
-       [&] { run_mn(OP_MULTI_NORMAL_LPDF_BLAS, y, mu, sigma, 0x84); }, 0, 3},
-      {"normal_id_glm",
-       [&] {
-         run_glm(OP_NORMAL_ID_GLM_LPDF_BLAS, gy, gx, galpha, gbeta, gsigma,
-                 0x08);
-       },
+  const KernelCase kernels[] = {
+      {"gemm", [&] { run_gemm(a, b); }, 0, 3},
+      {"matvec", [&] { run_matvec(x, beta); }, 0, 2},
+      {"cholesky", [&] { run_cholesky(factor_in, w); }, 0, 31 + 28},
+      {"multi_normal_cholesky", [&] { run_mnc(y, mu, L, &lp); }, 0, 3},
+      {"multi_normal", [&] { run_mn(y, mu, sigma, 0x84); }, 0, 3},
+      {"normal_id_glm", [&] { run_glm(gy, gx, galpha, gbeta, gsigma, 0x08); },
        0, 2},
   };
   const int cores = performance_cores();
-  for (const Kernel& k : kernels) {
+  for (const KernelCase& k : kernels) {
     const std::string at = std::string(k.name) + ": ";
     {
       const ParallelChainsScope chains(1);
@@ -835,10 +907,10 @@ void default_threads_keep_bits() {
   const Vec y = seed(m, 1, 0.2), mu = seed(m, 1, 1.7) * 0.1;
   const auto all = [&] {
     std::vector<Run> runs;
-    runs.push_back(run_gemm(OP_GEMM_BLAS, pa, pb));
-    runs.push_back(run_cholesky(OP_CHOLESKY_BLAS, ca, cw));
+    runs.push_back(run_gemm(pa, pb));
+    runs.push_back(run_cholesky(ca, cw));
     double lp = 0;
-    runs.push_back(run_mnc(OP_MULTI_NORMAL_CHOL_LPDF_BLAS, y, mu, L, &lp));
+    runs.push_back(run_mnc(y, mu, L, &lp));
     runs.back().out = Mat::Constant(1, 1, lp);
     return runs;
   };
@@ -870,15 +942,6 @@ void default_threads_keep_bits() {
 }
 #endif
 
-bool accelerated(uint16_t opcode) {
-  using namespace stanli;
-  return opcode == OP_GEMM_BLAS || opcode == OP_MATVEC_BLAS ||
-         opcode == OP_CHOLESKY_BLAS ||
-         opcode == OP_MULTI_NORMAL_CHOL_LPDF_BLAS ||
-         opcode == OP_MULTI_NORMAL_LPDF_BLAS ||
-         opcode == OP_NORMAL_ID_GLM_LPDF_BLAS;
-}
-
 // The data of the dense test model: N x N factors, an N x N by N x P
 // product and an M x K by K matrix-vector product.
 stanli::DataMap dense_model_data(int n, int p, int m, int k) {
@@ -900,24 +963,6 @@ stanli::DataMap dense_model_data(int n, int p, int m, int k) {
   return d;
 }
 
-// The accelerated opcodes in the log density and write_array programs of the
-// dense test model, lowered with N x N factors, an N x N by N x P product
-// and an M x K by K matrix-vector product.
-std::vector<uint16_t> accelerated_ops(const std::string& mir, int n, int p,
-                                      int m, int k) {
-  const stanli::CompiledModel cm =
-      stanli::compile_model(mir, dense_model_data(n, p, m, k));
-  std::vector<uint16_t> found;
-  for (const stanli::ir::KernelSite* site :
-       stanli::testutil::direct_sites(cm.program))
-    if (accelerated(site->opcode)) found.push_back(site->opcode);
-  if (cm.write_array)
-    for (const stanli::ir::KernelSite* site :
-         stanli::testutil::direct_sites(cm.write_array->program))
-      if (accelerated(site->opcode)) found.push_back(site->opcode);
-  return found;
-}
-
 // parallel_blas is a property of the lowered program: both programs carry
 // the compile option.
 void parallel_blas_flag(const std::string& mir) {
@@ -934,10 +979,6 @@ void parallel_blas_flag(const std::string& mir) {
   }
 }
 
-bool contains(const std::vector<uint16_t>& ops, uint16_t opcode) {
-  return std::find(ops.begin(), ops.end(), opcode) != ops.end();
-}
-
 void lowered_programs(const char* mir_path) {
   using namespace stanli;
   if (mir_path == nullptr) {
@@ -946,37 +987,56 @@ void lowered_programs(const char* mir_path) {
   }
   const std::string mir = slurp(mir_path);
   parallel_blas_flag(mir);
-  const bool on = std::string(blas_provider()) != "none";
-  const std::vector<uint16_t> large = accelerated_ops(mir, 64, 32, 256, 64);
-  const std::vector<uint16_t> small = accelerated_ops(mir, 16, 8, 64, 16);
-  std::printf(
-      "dense model: %zu accelerated ops above the thresholds, %zu "
-      "below\n",
-      large.size(), small.size());
-  expect_true("no accelerated op below the thresholds", small.empty());
-  expect_true("accelerated_kernels_active says whether ops are accelerated",
-              accelerated_kernels_active() == !large.empty());
-  if (!on) {
-    expect_true("a build without STANLI_ACCELERATE lowers no accelerated op",
-                large.empty());
-    return;
-  }
-  for (uint16_t opcode : {OP_GEMM_BLAS, OP_MATVEC_BLAS, OP_CHOLESKY_BLAS,
-                          OP_MULTI_NORMAL_CHOL_LPDF_BLAS})
-    expect_true(std::string("dense model lowers ") + opcode_name(opcode),
-                contains(large, opcode));
+  const auto eval_model = [&](int n, int p, int m, int k) {
+    const CompiledModel cm = compile_model(mir, dense_model_data(n, p, m, k));
+    Executor exec(cm.program);
+    std::fill_n(exec.params_data(), exec.n_params(), 0.1);
+    std::vector<double> grad((size_t)exec.n_params(), 0.0);
+    const double lp = exec.gradient(grad.data());
+    expect_true("dense model gradient is finite", std::isfinite(lp));
+  };
+#ifdef STANLI_ACCELERATE
+  const uint64_t b_small = blas::call_count();
+  eval_model(16, 8, 64, 16);
+  const uint64_t small_calls = blas::call_count() - b_small;
+  const uint64_t b_large = blas::call_count();
+  eval_model(64, 32, 256, 64);
+  const uint64_t large_calls = blas::call_count() - b_large;
+  std::printf("dense model: %llu BLAS calls above thresholds, %llu below\n",
+              (unsigned long long)large_calls, (unsigned long long)small_calls);
+  expect_true("no BLAS calls below the thresholds", small_calls == 0);
+  expect_true("accelerated_kernels_active matches BLAS dispatch on large model",
+              accelerated_kernels_active() == (large_calls > 0));
   if (skip_without_debug_switches("STANLI_NO_ACCELERATE")) return;
-  test_setenv("STANLI_NO_ACCELERATE", "1");
-  const std::vector<uint16_t> off = accelerated_ops(mir, 64, 32, 256, 64);
-  const bool active_off = accelerated_kernels_active();
-  test_unsetenv("STANLI_NO_ACCELERATE");
-  expect_true("STANLI_NO_ACCELERATE lowers no accelerated op", off.empty());
+  // Toggle STANLI_NO_ACCELERATE without calling accelerated_kernels_active()
+  // first, and verify restoring it immediately re-enables BLAS dispatch.
+  uint64_t off_calls = 0;
+  bool active_off = true;
+  {
+    const NoAccelerateScope off;
+    const uint64_t b_off = blas::call_count();
+    eval_model(64, 32, 256, 64);
+    off_calls = blas::call_count() - b_off;
+    active_off = accelerated_kernels_active();
+  }
+  const uint64_t b_restored = blas::call_count();
+  eval_model(64, 32, 256, 64);
+  const uint64_t restored_calls = blas::call_count() - b_restored;
+  expect_true("STANLI_NO_ACCELERATE makes no BLAS calls", off_calls == 0);
   expect_true("STANLI_NO_ACCELERATE turns accelerated_kernels_active off",
               !active_off);
+  expect_true("unsetting STANLI_NO_ACCELERATE re-enables BLAS calls",
+              accelerated_kernels_active() == (restored_calls > 0));
+#else
+  eval_model(16, 8, 64, 16);
+  eval_model(64, 32, 256, 64);
+  expect_true("a build without STANLI_ACCELERATE has no accelerated kernels",
+              !accelerated_kernels_active());
+#endif
 }
 
 // Where BLASSetThreading exists every accelerated call runs on its own
-// thread. Without it the accelerated kernels stay on by policy
+// thread. Without it the accelerated kernels stay off by policy
 // (kAccelerateWithoutThreadControl); the choice of kernels reads nothing
 // else about the system.
 void thread_policy() {
@@ -985,14 +1045,11 @@ void thread_policy() {
               accelerated_kernels_enabled(true));
   expect_true("no accelerated kernels without thread control",
               !accelerated_kernels_enabled(false));
-  // Without BLASSetThreading (macOS 11 to 14) the pass selects nothing.
   for (bool control : {true, false}) {
-    const uint16_t got = opcode_after_pass(
-        OP_GEMM, {64, 64, 64}, {64 * 64, 64 * 64}, 64 * 64, 0, control);
     const bool on = std::string(blas_provider()) != "none";
-    expect_true(std::string("gemm at 64 ") + (control ? "with" : "without") +
-                    " thread control: " + opcode_name(got),
-                got == (on && control ? OP_GEMM_BLAS : OP_GEMM));
+    expect_true(std::string("accelerated_kernels_active ") +
+                    (control ? "with" : "without") + " thread control",
+                accelerated_kernels_active(control) == (on && control));
   }
   // Accelerate's own threads: only for a program with parallel_blas, and
   // only while the chains that run in parallel leave cores free.
@@ -1058,10 +1115,11 @@ void thread_policy() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  thresholds_select_opcodes();
+  prefers_direct_normal_glm_policy();
   thread_policy();
   lowered_programs(argc > 1 ? argv[1] : nullptr);
 #ifdef STANLI_ACCELERATE
+  thresholds_dispatch_blas();
   accelerated_kernels_agree();
   if (stanli::blas_thread_control_available()) {
     default_threads();

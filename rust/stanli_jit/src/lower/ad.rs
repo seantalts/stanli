@@ -519,6 +519,86 @@ impl<'a, 'b> Lower<'a, 'b> {
         Ok(())
     }
 
+    /// The term `t * dy/dx` that a UnaryRule adds to the cell, for the rules
+    /// whose scalar form is written here rather than in the runtime. The
+    /// block path (block_simd.rs) uses it lane by lane, so the two agree.
+    pub(super) fn unary_rule_term(
+        &mut self,
+        op_: u16,
+        t: Value,
+        xv: Value,
+        yv: Value,
+    ) -> Option<Value> {
+        Some(match op_ {
+            un::EXP => self.b.ins().fmul(t, yv),
+            un::LOG => self.b.ins().fdiv(t, xv),
+            un::LOG1P => {
+                let one = self.fconst(1.0);
+                let d = self.b.ins().fadd(one, xv);
+                self.b.ins().fdiv(t, d)
+            }
+            un::SIN => {
+                let cs = self.call_un(fns::COS, xv);
+                self.b.ins().fmul(t, cs)
+            }
+            un::COS => {
+                let s = self.call_un(fns::SIN, xv);
+                let ns = self.b.ins().fneg(s);
+                self.b.ins().fmul(t, ns)
+            }
+            un::TAN => {
+                let yy = self.b.ins().fmul(yv, yv);
+                let one = self.fconst(1.0);
+                let d = self.b.ins().fadd(one, yy);
+                self.b.ins().fmul(t, d)
+            }
+            un::SQUARE => {
+                let two = self.fconst(2.0);
+                let t2 = self.b.ins().fmul(t, two);
+                self.b.ins().fmul(t2, xv)
+            }
+            un::TANH => {
+                let ch = self.call_un(fns::COSH, xv);
+                let d = self.b.ins().fmul(ch, ch);
+                self.b.ins().fdiv(t, d)
+            }
+            un::SINH => {
+                let ch = self.call_un(fns::COSH, xv);
+                self.b.ins().fmul(t, ch)
+            }
+            un::COSH => {
+                let sh = self.call_un(fns::SINH, xv);
+                self.b.ins().fmul(t, sh)
+            }
+            un::LOGIT => {
+                let xx = self.b.ins().fmul(xv, xv);
+                let d = self.b.ins().fsub(xv, xx);
+                self.b.ins().fdiv(t, d)
+            }
+            _ => return None,
+        })
+    }
+
+    /// Whether the scalar UnaryRule calls the runtime's unary_pullback.
+    pub(super) fn unary_rule_via_runtime(op_: u16) -> bool {
+        matches!(
+            op_,
+            un::LGAMMA
+                | un::DIGAMMA
+                | un::LOG1P_EXP
+                | un::INV_LOGIT
+                | un::LOG1M
+                | un::TABLE
+                | un::INV
+                | un::EXPM1
+                | un::ERF
+                | un::ERFC
+                | un::ATAN
+                | un::ASIN
+                | un::ACOS
+        )
+    }
+
     pub(super) fn unary_rule(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
         if o.n_in < 4 {
             return bad(oi, o, "UnaryRule needs (dst, x, y, seed)");
@@ -546,22 +626,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         // functions (digamma, logistic_slope, log1m's rule) or graph table
         // rows (Inv, Expm1, Erf, Erfc, Atan, Asin, Acos and Table), whose
         // arithmetic groups differently from the textbook form.
-        let via_runtime = matches!(
-            op_,
-            un::LGAMMA
-                | un::DIGAMMA
-                | un::LOG1P_EXP
-                | un::INV_LOGIT
-                | un::LOG1M
-                | un::TABLE
-                | un::INV
-                | un::EXPM1
-                | un::ERF
-                | un::ERFC
-                | un::ATAN
-                | un::ASIN
-                | un::ACOS
-        );
+        let via_runtime = Self::unary_rule_via_runtime(op_);
         let n = self.len(seed);
         for v in [dst, x, y] {
             if self.len(v) < n {
@@ -693,38 +758,23 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
             match op_ {
                 un::NEG => l.put_adj_neg(ow, c, i, t),
-                un::EXP => {
-                    let yv = l.ld(ym, i);
-                    let v = l.b.ins().fmul(t, yv);
-                    l.put_adj(ow, c, i, v);
-                }
-                un::LOG => {
-                    let v = l.b.ins().fdiv(t, xv);
-                    l.put_adj(ow, c, i, v);
-                }
-                un::LOG1P => {
-                    let one = l.fconst(1.0);
-                    let d = l.b.ins().fadd(one, xv);
-                    let v = l.b.ins().fdiv(t, d);
-                    l.put_adj(ow, c, i, v);
-                }
-                un::SIN => {
-                    let cs = l.call_un(fns::COS, xv);
-                    let v = l.b.ins().fmul(t, cs);
-                    l.put_adj(ow, c, i, v);
-                }
-                un::COS => {
-                    let s = l.call_un(fns::SIN, xv);
-                    let ns = l.b.ins().fneg(s);
-                    let v = l.b.ins().fmul(t, ns);
-                    l.put_adj(ow, c, i, v);
-                }
-                un::TAN => {
-                    let yv = l.ld(ym, i);
-                    let yy = l.b.ins().fmul(yv, yv);
-                    let one = l.fconst(1.0);
-                    let d = l.b.ins().fadd(one, yy);
-                    let v = l.b.ins().fmul(t, d);
+                un::EXP
+                | un::LOG
+                | un::LOG1P
+                | un::SIN
+                | un::COS
+                | un::TAN
+                | un::SQUARE
+                | un::TANH
+                | un::SINH
+                | un::COSH
+                | un::LOGIT => {
+                    let yv = if matches!(op_, un::EXP | un::TAN) {
+                        l.ld(ym, i)
+                    } else {
+                        xv
+                    };
+                    let v = l.unary_rule_term(op_, t, xv, yv).expect("listed above");
                     l.put_adj(ow, c, i, v);
                 }
                 un::SQRT => {
@@ -757,12 +807,6 @@ impl<'a, 'b> Lower<'a, 'b> {
                         })?;
                     }
                 }
-                un::SQUARE => {
-                    let two = l.fconst(2.0);
-                    let t2 = l.b.ins().fmul(t, two);
-                    let v = l.b.ins().fmul(t2, xv);
-                    l.put_adj(ow, c, i, v);
-                }
                 un::FABS => {
                     // fabs_rule: NaN poisons the cell; zero drops the seed.
                     let nan = l.is_nan(xv);
@@ -781,28 +825,6 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let r = l.b.ins().select(pos, plus, r);
                     let r = l.b.ins().select(nan, qnan, r);
                     l.st(c, i, r);
-                }
-                un::TANH => {
-                    let ch = l.call_un(fns::COSH, xv);
-                    let d = l.b.ins().fmul(ch, ch);
-                    let v = l.b.ins().fdiv(t, d);
-                    l.put_adj(ow, c, i, v);
-                }
-                un::SINH => {
-                    let ch = l.call_un(fns::COSH, xv);
-                    let v = l.b.ins().fmul(t, ch);
-                    l.put_adj(ow, c, i, v);
-                }
-                un::COSH => {
-                    let sh = l.call_un(fns::SINH, xv);
-                    let v = l.b.ins().fmul(t, sh);
-                    l.put_adj(ow, c, i, v);
-                }
-                un::LOGIT => {
-                    let xx = l.b.ins().fmul(xv, xv);
-                    let d = l.b.ins().fsub(xv, xx);
-                    let v = l.b.ins().fdiv(t, d);
-                    l.put_adj(ow, c, i, v);
                 }
                 _ => {}
             }

@@ -125,8 +125,8 @@ int main() {
 
   // ---- print goes wherever the host says --------------------------------
   // Both print paths are exercised: the transformed-data one runs in the
-  // MIR interpreter at compile time, the model-block one in the OP_PRINT
-  // kernel at evaluation time. They were two separate writes to stdout,
+  // MIR interpreter at compile time, the model-block one via a StanLIR
+  // Message op at evaluation time. They were two separate writes to stdout,
   // which a host embedding the runtime cannot redirect or interleave with
   // its own output.
   {

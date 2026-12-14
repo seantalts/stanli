@@ -1,4 +1,4 @@
-// Shared backward, scratch, and micro-op machinery for the density and CDF
+// Shared backward and scratch machinery for the density and CDF
 // kernel shards.
 //
 // Elementary continuous densities and CDFs live in runtime/stdlib/
@@ -106,29 +106,6 @@ void density_bwd(KernelCtx& ctx) {
     }
     off += ctx.in[k].len;
   }
-}
-
-template <int NArgs>
-bool density_micro(const KernelCtx& ctx, std::vector<BwdMicro>& out) {
-  const DensityMode mode = density_mode(ctx);
-  if (mode.elementwise || ctx.out.len != 1) return false;
-  const unsigned mask = mode.active;
-  int64_t n_partials = 0;
-  for (int k = 0; k < NArgs; ++k) n_partials += ctx.in[k].len;
-  for (int k = 0; k < NArgs; ++k)
-    if (((mask >> k) & 1u) != 0 && ctx.in_adj[k].data != nullptr &&
-        ctx.in[k].len != 1)
-      return false;
-  const double* connected = ctx.scratch + n_partials;
-  int64_t off = 0;
-  for (int k = 0; k < NArgs; ++k) {
-    if (((mask >> k) & 1u) != 0 && ctx.in_adj[k].data != nullptr)
-      out.push_back(bwd_micro(kMicroScaled, ctx.in_adj[k].data,
-                              ctx.out_adj_vec.data, ctx.scratch + off,
-                              connected));
-    off += ctx.in[k].len;
-  }
-  return true;
 }
 
 // Elementwise ops need one partial per argument per element, even for

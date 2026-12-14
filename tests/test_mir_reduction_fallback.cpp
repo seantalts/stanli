@@ -1,5 +1,6 @@
-// MIR<double>/MIR<var> reductions, matrix algebra and discrete densities vs the
-// graph kernel table.
+// MIR reductions, matrix algebra and discrete densities vs the graph kernel
+// table; the discrete densities by the default tier's contract against
+// 60-digit values.
 #include <stanli/kernel_call.hpp>
 #include <stanli/mir.hpp>
 #include <stanli/mir_interp.hpp>
@@ -7,6 +8,7 @@
 
 #include <stan/math.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -151,10 +153,51 @@ double sum_r(const std::vector<double>& r) {
   return s;
 }
 
+// Reference log-density values to 60 digits (mpmath at mp.dps = 60, evaluated
+// at the same binary inputs) for value-only MirInterp contract checks.
+struct Truth {
+  const char* name;
+  double lp;
+};
+const std::vector<Truth> kTruth = {
+    {"bernoulli_lpmf", -2.428148315969391555249393},
+    {"bernoulli_logit_lpmf", -3.017092472031114346522167},
+    {"poisson_lpmf", -9.847484484290574720412373},
+    {"poisson_log_lpmf", -7.664775642929616515490639},
+    {"neg_binomial_2_lpmf", -8.393082432742638242310968},
+    {"neg_binomial_2_log_lpmf", -7.588123888644611696570964},
+    {"binomial_lpmf", -5.263607191846095179827618},
+    {"binomial_logit_lpmf", -5.379860695746480842043512},
+};
+const Truth* truth_of(const std::string& name) {
+  for (const Truth& t : kTruth)
+    if (name == t.name) return &t;
+  return nullptr;
+}
+
+// The default tier's contract (tools/hp/contract.py, with A = 0): y passes
+// against the true value t when |y - t| <= max(20 U |t|, |c - t|), or when y
+// is within 10 ULP of the reference c (the kernel, standing in for CmdStan).
+void expect_contract(const std::string& what, double got, double ref,
+                     double t) {
+  const double U = std::ldexp(1.0, -53);
+  const double S = std::fabs(t);
+  const double err = std::fabs(got - t);
+  const uint64_t g = ordered(got), c = ordered(ref);
+  if (err <= std::max(20 * U * S, std::fabs(ref - t)) ||
+      (g > c ? g - c : c - g) <= 10)
+    return;
+  ++failures;
+  std::printf("FAIL %-40s got %.17g kernel %.17g true %.17g\n", what.c_str(),
+              got, ref, t);
+}
+
 // Runs MIR<double>/MIR<var> on name(args...) and compares value and gradient
-// against expected(vals), a generic (std::vector<Val<T>>&) -> Val<T> lambda.
+// against expected(vals), a generic (std::vector<Val<T>>&) -> Val<T> lambda:
+// within 2 ULP, or by the contract against kTruth where it holds the call.
 template <typename Expected>
 void check(const std::string& name, std::vector<Arg> args, Expected expected) {
+  const Truth* truth = truth_of(name);
   FunDef f;
   f.name = "rhs";
   Expr call;
@@ -184,7 +227,10 @@ void check(const std::string& name, std::vector<Arg> args, Expected expected) {
     Val<double> ref = expected(vals);
     MirInterp interp(defs, name + " double");
     auto out = interp.call(f, vals);
-    expect_close(name + " MIR", sum_r(out.r), sum_r(ref.r));
+    if (truth)
+      expect_contract(name + " MIR", sum_r(out.r), sum_r(ref.r), truth->lp);
+    else
+      expect_close(name + " MIR", sum_r(out.r), sum_r(ref.r));
   }
 }
 

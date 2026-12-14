@@ -7,6 +7,7 @@
 #ifndef STANLI_KERNELS_STDLIB_CORE_EMIT_HPP
 #define STANLI_KERNELS_STDLIB_CORE_EMIT_HPP
 
+#include <stanli/block_math.hpp>
 #include <stanli/message.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
@@ -14,11 +15,6 @@
 
 #include <stan/math/prim/fun/Eigen.hpp>
 #include <stan/math/prim/fun/binomial_coefficient_log.hpp>
-#include <stan/math/prim/fun/digamma.hpp>
-#include <stan/math/prim/fun/inv_logit.hpp>
-#include <stan/math/prim/fun/lbeta.hpp>
-#include <stan/math/prim/fun/lgamma.hpp>
-#include <stan/math/prim/fun/log1p_exp.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -38,17 +34,6 @@
 #define STANLI_CORE_IF_NO_JIT(...) __VA_ARGS__
 #endif
 
-// Portable auto-vectorization hint for independent kForBlock lanes.
-#ifndef STANLI_LANES
-#if defined(__clang__)
-#define STANLI_LANES _Pragma("clang loop vectorize(assume_safety)")
-#elif defined(__GNUC__)
-#define STANLI_LANES _Pragma("GCC ivdep")
-#else
-#define STANLI_LANES
-#endif
-#endif
-
 // Portable function attributes (safe on GCC, Clang, Emscripten, and MSVC).
 #if defined(__clang__) || defined(__GNUC__)
 #define STANLI_CORE_NOINLINE __attribute__((noinline))
@@ -65,7 +50,28 @@ namespace stanli {
 namespace stdlib_core {
 
 inline constexpr bool kHasJit = (STANLI_CORE_HAS_JIT != 0);
-inline constexpr int kB = 64;
+
+// Shared 64-lane block_* helpers and CompensatedSum come from
+// <stanli/block_math.hpp>. On WASM SIMD128 builds, block_{log,exp,log1p*,
+// log1m*,log1p_exp,inv_logit} intentionally use the shared branch-free
+// polynomial fast paths (<= 1-2 ULP for log/exp/log1p/log1m, up to 3 ULP for
+// log1p_exp and 4 ULP for inv_logit, matching stdlib_density.hpp).
+using block_math::block_digamma;
+using block_math::block_erfc;
+using block_math::block_exp;
+using block_math::block_inv_logit;
+using block_math::block_lbeta;
+using block_math::block_lgamma;
+using block_math::block_log;
+using block_math::block_log1m;
+using block_math::block_log1m_unchecked;
+using block_math::block_log1p;
+using block_math::block_log1p_exp;
+using block_math::block_log1p_unchecked;
+using block_math::block_pow;
+using block_math::chunk_reduce_64_plain;
+using block_math::CompensatedSum;
+using block_math::kB;
 
 // Knuth two-sum addition matching stanlir_interp.cpp::fold_add, including
 // cold scaled TwoSum error recovery when |c + x| overflows the unscaled error
@@ -83,26 +89,6 @@ inline void fold_add(double& c, double x, double& e) {
     e += err;
   }
   c = s;
-}
-
-// Canonical 64-lane 4xF64X2 interleaved plain fadd tree reduction, matching
-// stanlir_interp.cpp::chunk_reduce_64_plain and rust/stanli_jit/src/lower.rs
-// bit-for-bit.
-inline double chunk_reduce_64_plain(const double* buf) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-  double s[8] = {-0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0};
-  for (int k = 0; k < kB; k += 8) {
-    for (int j = 0; j < 8; ++j) s[j] += buf[k + j];
-  }
-  const double s02 = s[0] + s[2];
-  const double s13 = s[1] + s[3];
-  const double s46 = s[4] + s[6];
-  const double s57 = s[5] + s[7];
-  const double sl0 = s02 + s46;
-  const double sl1 = s13 + s57;
-  return sl0 + sl1;
 }
 
 inline double block_sum(const double* v, int m) {
@@ -123,150 +109,6 @@ inline bool try_combine_chunk_comp(double dst, double dst_comp, double cs,
   out_dst = ns;
   out_comp = ne;
   return true;
-}
-
-// M1 chunk-tree + outer two_sum accumulator with cold !isfinite scalar-order
-// replay.
-struct CompensatedSum {
-  double sum = 0.0;
-  double comp = 0.0;
-
-  void add(double x) { fold_add(sum, x, comp); }
-
-  void add_chunk_64(const double* buf) {
-    const double cs = chunk_reduce_64_plain(buf);
-    if (!try_combine_chunk_comp(sum, comp, cs, sum, comp)) {
-      for (int i = 0; i < kB; ++i) fold_add(sum, buf[i], comp);
-    }
-  }
-
-  void add_block(const double* buf, int nb) {
-    if (nb == kB) {
-      add_chunk_64(buf);
-      return;
-    }
-    for (int i = 0; i < nb; ++i) add(buf[i]);
-  }
-
-  double value() const { return std::isfinite(sum) ? (sum + comp) : sum; }
-};
-
-// ---------------------------------------------------------------------------
-// 64-lane block transcendental helpers (isolated out of arithmetic loops so
-// surrounding STANLI_LANES loops auto-vectorize to NEON / AVX2 / WASM f64x2).
-// ---------------------------------------------------------------------------
-
-STANLI_CORE_NOINLINE inline void block_log(const double* in, double* out,
-                                           int nb) noexcept {
-#if defined(__x86_64__) && !defined(__AVX2__)
-  for (int i = 0; i < nb; ++i) out[i] = std::log(in[i]);
-#else
-  if (nb == kB) {
-    Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
-    y = Eigen::Map<const Eigen::Array<double, kB, 1>>(in).log();
-    return;
-  }
-  Eigen::Map<Eigen::ArrayXd> y(out, nb);
-  y = Eigen::Map<const Eigen::ArrayXd>(in, nb).log();
-#endif
-}
-
-STANLI_CORE_NOINLINE inline void block_exp(const double* in, double* out,
-                                           int nb) noexcept {
-  if (nb == kB) {
-    Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
-    y = Eigen::Map<const Eigen::Array<double, kB, 1>>(in).exp();
-    return;
-  }
-  Eigen::Map<Eigen::ArrayXd> y(out, nb);
-  y = Eigen::Map<const Eigen::ArrayXd>(in, nb).exp();
-}
-
-STANLI_CORE_NOINLINE inline void block_log1p(const double* in, double* out,
-                                             int nb) {
-  bool below = false;
-  for (int i = 0; i < nb; ++i) below |= (in[i] < -1.0);
-  if (below) {
-    for (int i = 0; i < nb; ++i)
-      out[i] = ir::unary_value_of<ir::UnaryOp::Log1p>(ir::kLog1pChecked, in[i]);
-    return;
-  }
-  Eigen::Map<Eigen::ArrayXd> y(out, nb);
-  y = Eigen::Map<const Eigen::ArrayXd>(in, nb).log1p();
-}
-
-STANLI_CORE_NOINLINE inline void block_log1p_unchecked(const double* in,
-                                                       double* out,
-                                                       int nb) noexcept {
-#if defined(__x86_64__) && !defined(__AVX2__)
-  for (int i = 0; i < nb; ++i) out[i] = std::log1p(in[i]);
-#else
-  if (nb == kB) {
-    Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
-    y = Eigen::Map<const Eigen::Array<double, kB, 1>>(in).log1p();
-    return;
-  }
-  Eigen::Map<Eigen::ArrayXd> y(out, nb);
-  y = Eigen::Map<const Eigen::ArrayXd>(in, nb).log1p();
-#endif
-}
-
-STANLI_CORE_NOINLINE inline void block_log1m(const double* in, double* out,
-                                             int nb) {
-  bool above = false;
-  for (int i = 0; i < nb; ++i) above |= (in[i] > 1.0);
-  if (above) {
-    for (int i = 0; i < nb; ++i)
-      out[i] = ir::unary_value_of<ir::UnaryOp::Log1m>(0u, in[i]);
-    return;
-  }
-  alignas(64) double neg[kB];
-  STANLI_LANES
-  for (int i = 0; i < nb; ++i) neg[i] = -in[i];
-  block_log1p_unchecked(neg, out, nb);
-}
-
-STANLI_CORE_NOINLINE inline void block_log1m_unchecked(const double* in,
-                                                       double* out,
-                                                       int nb) noexcept {
-#if defined(__x86_64__) && !defined(__AVX2__)
-  for (int i = 0; i < nb; ++i) out[i] = std::log1p(-in[i]);
-#else
-  alignas(64) double neg[kB];
-  STANLI_LANES
-  for (int i = 0; i < nb; ++i) neg[i] = -in[i];
-  block_log1p_unchecked(neg, out, nb);
-#endif
-}
-
-STANLI_CORE_NOINLINE inline void block_pow(const double* a, const double* b,
-                                           double* out, int nb) noexcept {
-  for (int i = 0; i < nb; ++i) out[i] = std::pow(a[i], b[i]);
-}
-
-STANLI_CORE_NOINLINE inline void block_lgamma(const double* in, double* out,
-                                              int nb) noexcept {
-  for (int i = 0; i < nb; ++i) out[i] = stan::math::lgamma(in[i]);
-}
-
-STANLI_CORE_NOINLINE inline void block_digamma(const double* in, double* out,
-                                               int nb) noexcept {
-  for (int i = 0; i < nb; ++i) out[i] = stan::math::digamma(in[i]);
-}
-
-STANLI_CORE_NOINLINE inline void block_erfc(const double* in, double* out,
-                                            int nb) noexcept {
-  for (int i = 0; i < nb; ++i) out[i] = std::erfc(in[i]);
-}
-
-STANLI_CORE_NOINLINE inline void block_log1p_exp(const double* in, double* out,
-                                                 int nb) noexcept {
-  for (int i = 0; i < nb; ++i) out[i] = stan::math::log1p_exp(in[i]);
-}
-
-STANLI_CORE_NOINLINE inline void block_inv_logit(const double* in, double* out,
-                                                 int nb) noexcept {
-  for (int i = 0; i < nb; ++i) out[i] = stan::math::inv_logit(in[i]);
 }
 
 // Execution context for generated StanLIR-Core C++ functions.

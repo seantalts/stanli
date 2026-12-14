@@ -2413,8 +2413,7 @@ static void test_block_hold_reuses_long_buffers() {
     const Op op = m.op(OpId{oi});
     if (op.kind == OpKind::For && (op.law & kForBlock)) ++blocks;
   }
-  check(blocks == (jit_compiled_in() ? 1 : 0),
-        "long held buffers: the loop runs in blocks");
+  check(blocks == 1, "long held buffers: the loop runs in blocks");
   const AdResult ad = build_reverse_ad(m, fn);
   lower_to_core(m);
   InterpRunner r(m, ad, fn);

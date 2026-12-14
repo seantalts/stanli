@@ -9,7 +9,6 @@
 // stated relative tolerance where it may regroup sums or fuse into an FMA.
 #include "expect.hpp"
 
-#include <stanli/dense_blas.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
@@ -2826,7 +2825,7 @@ void test_block_loops() {
     const ir::Op op = p.m.op(OpId{oi});
     if (op.kind == OpKind::For && (op.law & kForBlock)) ++marked;
   }
-  expect_count("block loops", marked, jit_compiled_in() ? 1 : 0);
+  expect_count("block loops", marked, 1);
   check_parity("block loop", before, p, pts);
   check_parity("block loop native", before, p, pts, 0.0, true);
 }
@@ -3853,7 +3852,6 @@ void test_full_pipeline_complex_model() {
     pass_fuse_gp_diagonal_updates(q.m, q.fn, st);
     pass_eigen_share(q.m, q.fn, st);
     pass_vectorize_for_interp(q.m, q.fn, st);
-    pass_dense_blas(q.m, q.fn, st);
     pass_dce_and_cleanup(q.m, q.fn, st);
   };
   Prog with = before, without = before;
@@ -3865,38 +3863,6 @@ void test_full_pipeline_complex_model() {
   dump_region(without.m, without.m.functions[without.fn].body, 0, b);
   expect_true("same program without stats", a == b);
   expect_true("passes did something", total_ops(with) < total_ops(before));
-
-  // Dense BLAS: a small product keeps its plain kernel; a large one gets
-  // the accelerated kernel where this build and system enable it.
-  for (int n : {2, 40}) {
-    KernelSite mm;
-    if (!bind_kernel_site(OP_GEMM, 0, {n * n, n * n}, n * n, {n, n, n}, nullptr,
-                          &mm)) {
-      expect_true("gemm kernel registered", false);
-      break;
-    }
-    std::vector<double> bv, x;
-    for (int k = 0; k < n * n; ++k) {
-      bv.push_back(0.01 * (k % 7) - 0.02);
-      x.push_back(0.1 * ((k * 3) % 11) - 0.5);
-    }
-    const Prog prod = build([&](Builder& b) {
-      const ValueId a = b.param(Type::mat(n, n));
-      const uint32_t s = b.add_site(mm);
-      const ValueId c =
-          b.call_kernel(s, {a, b.constant_vec(bv)}, {Type::mat(n, n)})[0];
-      b.target_add(b.reduce(ReduceOp::Sum, mul(b, c, c)));
-    });
-    Prog q = prod;
-    PassStats st;
-    pass_dense_blas(q.m, q.fn, &st);
-    const int want = n >= 32 && accelerated_kernels_active() ? 1 : 0;
-    expect_count("dense blas rewrites n=" + std::to_string(n),
-                 st.dense_blas_rewrites, want);
-    // BLAS may group the products differently from Eigen.
-    check_parity("dense blas n=" + std::to_string(n), prod, q, {x},
-                 want ? 1e-12 : 0.0);
-  }
 }
 
 }  // namespace
@@ -6515,6 +6481,91 @@ void test_unswitch_loops() {
   expect_count("unswitch off", st.loops_unswitched, 0);
 }
 
+// A loop whose body selects between two per-trip values on a condition
+// made before the loop: the loop is copied once per value of the condition,
+// and each copy computes only the arm that it takes.
+void test_unswitch_select() {
+  const Prog before = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::vec(2));
+        const ValueId y = b.data(Type::vec(4), 0);
+        const ValueId t0 = b.extract(th, {i32(b, 0)});
+        const ValueId t1 = b.extract(th, {i32(b, 1)});
+        const ValueId big = b.cmp(CmpOp::Ge, t1, b.constant(0.5));
+        const auto loop = b.for_loop(
+            i32(b, 0), i32(b, 3), {b.constant(0.0)},
+            [&](ValueId i, const std::vector<ValueId>& c) {
+              const ValueId d = b.binary(BinaryOp::Sub, b.extract(y, {i}), t0);
+              const ValueId s = b.unary(UnaryOp::Sin, d);
+              const ValueId k = b.unary(UnaryOp::Cos, d);
+              const ValueId v = b.select(big, mul(b, s, t1), k);
+              return std::vector<ValueId>{add(b, c[0], v)};
+            });
+        b.target_add(loop[0]);
+      },
+      {0.1, 0.7, -0.4, 1.3});
+  Prog p = before;
+  const PassStats st = run_stanlir_passes(p.m, p.fn, PassOptions{});
+  expect_true("select loop unswitched", st.loops_unswitched >= 1);
+  int loops = 0, with_both = 0;
+  ir::pass_detail::walk_region(
+      p.m, p.m.functions[p.fn].body, [&](OpId oi, RegionId) {
+        const ir::Op op = p.m.op(oi);
+        if (op.kind != OpKind::For) return;
+        ++loops;
+        const RegionId r = op.region_id(0);
+        if (count_in(p.m, r, OpKind::Unary, (int)UnaryOp::Sin, true) > 0 &&
+            count_in(p.m, r, OpKind::Unary, (int)UnaryOp::Cos, true) > 0)
+          ++with_both;
+      });
+  expect_true("one loop per arm", loops >= 2);
+  expect_count("no loop computes both arms", with_both, 0);
+  const std::vector<std::vector<double>> points = {
+      {0.3, 0.9}, {0.3, 0.1}, {-1.0, 0.5}, {0.2, 0.4999999999999999}};
+  // The rest of the passes may regroup the sum (1 ULP), as in
+  // test_unswitch_loops.
+  check_parity("unswitch select", before, p, points, 1e-13);
+  check_parity("unswitch select native", before, p, points, 1e-13, true);
+}
+
+// fmax and fmin against a nonzero constant become a select, which every
+// engine runs inline, with the value and the adjoint of the op's rule: a
+// tie goes to x where the rule gives it to x (law 1, x first), to the
+// constant where the rule gives it to the constant (law 0), and a NaN x
+// gives the constant.
+void test_fmax_const_select() {
+  const Prog before = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId c = b.constant(0.5);
+        const ValueId lo = b.constant(-0.5);
+        ValueId t = b.binary(BinaryOp::Fmax, th, c, 1);
+        t = add(b, t, mul(b, b.constant(2.0), b.binary(BinaryOp::Fmax, th, c)));
+        t = add(b, t,
+                mul(b, b.constant(3.0), b.binary(BinaryOp::Fmax, c, th, 2)));
+        t = add(b, t,
+                mul(b, b.constant(5.0), b.binary(BinaryOp::Fmin, th, c, 1)));
+        t = add(b, t,
+                mul(b, b.constant(7.0), b.binary(BinaryOp::Fmin, lo, th)));
+        // 0 is not rewritten: fmax(-0, 0) is +0.
+        t = add(b, t,
+                mul(b, b.constant(11.0),
+                    b.binary(BinaryOp::Fmax, th, b.constant(0.0), 1)));
+        b.target_add(t);
+      },
+      {});
+  Prog p = before;
+  pass_const_fold_and_licm(p.m, p.fn, PassOptions{});
+  pass_dce_and_cleanup(p.m, p.fn);
+  expect_count("fmax against 0 stays", count(p, OpKind::Binary, BinaryOp::Fmax),
+               1);
+  expect_count("fmin goes", count(p, OpKind::Binary, BinaryOp::Fmin), 0);
+  const std::vector<std::vector<double>> points = {
+      {0.5}, {-0.5}, {0.25}, {2.0}, {-3.0}, {0.0}, {-0.0}};
+  check_parity("fmax select", before, p, points);
+  check_parity("fmax select native", before, p, points, 0.0, true);
+}
+
 // An evaluation that fails in a block loop with a compensated target
 // leaves lp and its compensation as generated code leaves them: the
 // function's compensation is not added to lp on the way out.
@@ -6530,8 +6581,7 @@ void test_failed_block_loop_frame() {
     const ir::Op op = p.m.op(OpId{oi});
     if (op.kind == OpKind::For && (op.law & kForBlock)) ++blocks;
   }
-  expect_count("failed block loop: block loops", blocks,
-               jit_compiled_in() ? 1 : 0);
+  expect_count("failed block loop: block loops", blocks, 1);
   std::vector<double> x(3 * (size_t)n);
   for (int k = 0; k < n; ++k) {
     x[(size_t)k] = 0.3 * std::sin(1.3 * k);
@@ -7523,6 +7573,8 @@ void test_remat_tape() {
 
   // Rematerializable closure with Extract + FMA: y = a * d[i] + b; split saves
   // both i and y (2 slots), pass_remat_tape drops y and keeps only i (1 slot).
+  // The sum starts at a parameter, not +0.0, so the reverse AD does not
+  // recompute it without a tape as a reduction loop (plan_reduce_loops).
   {
     Prog p = build(
         [](Builder& b) {
@@ -7530,7 +7582,7 @@ void test_remat_tape() {
           ValueId bb = b.param(Type::scalar());
           ValueId d = b.data(Type::vec(5), 0);
           auto out =
-              b.for_loop(i32(b, 0), i32(b, 4), {b.constant(0.0)},
+              b.for_loop(i32(b, 0), i32(b, 4), {bb},
                          [&](ValueId i, const std::vector<ValueId>& cur) {
                            ValueId di = b.extract(d, {i});
                            ValueId y = add(b, mul(b, a, di), bb);
@@ -12983,9 +13035,7 @@ void test_m4_vec_stdlib_semantics() {
     walk_ops(after.m, after.m.functions[after.fn].body, [&](const ir::Op& op) {
       if (op.kind == OpKind::For && (op.law & kForBlock)) ++n_block_loops;
     });
-    expect_true("m4 normal vec has kForBlock", jit_compiled_in()
-                                                   ? (n_block_loops >= 1)
-                                                   : (n_block_loops == 0));
+    expect_true("m4 normal vec has kForBlock", n_block_loops >= 1);
 
     // Valid point: parity against reference + bitwise Interp == JIT.
     const std::vector<double> valid_pt = {
@@ -13123,9 +13173,7 @@ void test_m4_partition_data_select_loops() {
     // Verify each hot loop has at most 1 transcendental (Log xor Log1m).
     int log_only_loops = 0, log1m_only_loops = 0;
     walk_ops(after.m, after.m.functions[after.fn].body, [&](const ir::Op& op) {
-      if (op.kind != OpKind::For ||
-          (jit_compiled_in() && !(op.law & kForBlock)))
-        return;
+      if (op.kind != OpKind::For || !(op.law & kForBlock)) return;
       int n_log = 0, n_log1m = 0;
       walk_ops(after.m, op.region_id(0), [&](const ir::Op& bop) {
         if (bop.kind == OpKind::Unary && (UnaryOp)bop.sub == UnaryOp::Log)
@@ -13331,8 +13379,7 @@ void test_m5_fuse_elementwise_into_loops() {
       expect_count("m5 gamma 0 vector Ternary left",
                    count_vec_kind(after, OpKind::Ternary), 0);
       expect_true("m5 gamma kForBlock preserved",
-                  jit_compiled_in() ? (count_block_loops(after) >= 1)
-                                    : (count_block_loops(after) == 0));
+                  count_block_loops(after) >= 1);
 
       const std::vector<double> pt = {
           0.5, 1.2, 0.8, 2.3, 1.1, 0.4, 1.7, 0.9,  // y[8]
@@ -13380,7 +13427,7 @@ void test_m5_fuse_elementwise_into_loops() {
     expect_count("m5 single-use 0 vector Unary left",
                  count_vec_kind(after, OpKind::Unary), 0);
     expect_count("m5 single-use kForBlock preserved", count_block_loops(after),
-                 jit_compiled_in() ? 1 : 0);
+                 1);
     const std::vector<double> pt = {0.1, -0.2, 0.5, -0.7, 0.0, 0.3, -0.4, 0.8};
     check_parity("m5 single-use exp", before, after, {pt}, 1e-12, false);
     check_parity("m5 single-use exp jit", before, after, {pt}, 1e-12, true);
@@ -15049,6 +15096,8 @@ int main() {
       {"fuse_run_dots", test_fuse_run_dots},
       {"gather_kernels", test_gather_kernels},
       {"unswitch_loops", test_unswitch_loops},
+      {"unswitch_select", test_unswitch_select},
+      {"fmax_const_select", test_fmax_const_select},
       {"failed_block_loop_frame", test_failed_block_loop_frame},
       {"inline_stdlib_scalar_and_vector", test_inline_stdlib_scalar_and_vector},
       {"inline_stdlib_lpmf_dispatch", test_inline_stdlib_lpmf_dispatch},

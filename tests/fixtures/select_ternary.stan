@@ -1,6 +1,5 @@
-// Ternaries that lower to OP_COMPARE + OP_SELECT, and ternaries that must
-// keep their island because Stan would not evaluate the untaken arm
-// (tests/test_island.cpp, test_select_ternary).
+// Ternaries covering both guarded arms that must not evaluate the untaken
+// branch and changepoint/generated-quantities branches in StanLIR.
 data {
   int<lower=1> N;
   array[N] real x;
@@ -21,24 +20,22 @@ model {
   // and without CSE, as it does for any loop over beta[k] * x[n].
   beta ~ normal(0, 1);
   theta ~ normal(0, 1);
-  // The untaken arm overflows to +inf and then becomes NaN. A select still
-  // evaluates it; neither its value nor its zero-seeded backward may reach
-  // the result.
+  // The untaken arm overflows to +inf and then becomes NaN; neither its value
+  // nor its adjoint may reach the result.
   target += (theta > -50) ? -theta : (beta[2] + big + big) - (big + big);
-  // log can poison an adjoint (0 * 1 / theta at theta = 0): keeps the island.
+  // log can poison an adjoint (0 * 1 / theta at theta = 0): must not evaluate untaken arm.
   target += (theta > 1) ? log(theta) : -0.5 * theta;
-  // Division by zero in the untaken arm: keeps the island.
+  // Division by zero in the untaken arm: must not evaluate untaken arm.
   target += (theta > 0) ? 1 / (1 + theta) : 1 / theta;
-  // A short-circuit condition: keeps the island.
+  // A short-circuit condition: must preserve short-circuit evaluation.
   target += (theta > 0 && xc > 0) ? beta[1] : beta[2];
-  // A changepoint: arms that only index, lowered to a select. The loop's
-  // lanes widen to one COMPARE and one SELECT.
+  // A changepoint: loop-carried ternary with indexed arms lowered to If branches.
   for (n in 1:N)
     mu[n] = ((x[n] < xc) ? beta[1] : beta[2]) * x[n];
   y ~ normal(mu, 1);
 }
 generated quantities {
-  // write_array lowers the same select; the cross-path harness compares its
-  // graph with the interpreter.
+  // write_array lowers the ternary to an If branch; the cross-path harness
+  // compares its compiled output with the interpreter.
   real pick = (xc < 0) ? beta[1] : -beta[2];
 }

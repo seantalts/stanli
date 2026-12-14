@@ -314,6 +314,7 @@ endif()
 option(STANLI_WASM_SIDE
   "Build libstanli.so as an Emscripten side module for webR" OFF)
 if(EMSCRIPTEN AND STANLI_WASM_SIDE)
+  add_compile_definitions(STANLI_WASM_SIDE=1)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
   # webR puts every side module in one symbol table, and the first module
   # to define a name wins. wasm-ld exports and imports every default-visibility
@@ -576,6 +577,9 @@ set(STANLI_IR_SOURCES
   runtime/src/stanlir_fuse_glm.cpp
   runtime/src/stanlir_reroll.cpp
   runtime/src/stanlir_profile.cpp)
+if(EMSCRIPTEN)
+  list(APPEND STANLI_IR_SOURCES runtime/src/stanlir_wasm_emit.cpp)
+endif()
 if(MSVC)
   set_source_files_properties(${STANLI_IR_SOURCES}
     PROPERTIES COMPILE_OPTIONS "/we4062")
@@ -985,8 +989,8 @@ if(EMSCRIPTEN)
     "SHELL:-s MAXIMUM_MEMORY=4GB"
     "SHELL:-s STACK_SIZE=8MB"
     "SHELL:-s ENVIRONMENT=web,worker,node"
-    "SHELL:-s EXPORTED_FUNCTIONS=${STANLI_CAPI_EXPORTS},_malloc,_free"
-    "SHELL:-s EXPORTED_RUNTIME_METHODS=cwrap,UTF8ToString,stringToNewUTF8,HEAPF64,addFunction,removeFunction"
+    "SHELL:-s EXPORTED_FUNCTIONS=${STANLI_CAPI_EXPORTS},_malloc,_free,_stanli_wasm_math_unary,_stanli_wasm_math_ternary,_stanli_wasm_table_value,_stanli_wasm_table_pullback,_stanli_wasm_binary_value,_stanli_wasm_binary_pullback,_stanli_wasm_ternary_pullback,_stanli_wasm_call_kernel,_stanli_wasm_block_unary,_stanli_wasm_block_binary,_stanli_wasm_tape_grow,_stanli_wasm_message,_stanli_wasm_check_index,_stanli_wasm_dot_value,_stanli_wasm_dot_pullback,_stanli_wasm_cast_i32_fail,_stanli_wasm_tape_underflow"
+    "SHELL:-s EXPORTED_RUNTIME_METHODS=cwrap,UTF8ToString,stringToNewUTF8,HEAPF64,addFunction,removeFunction,ENV"
     "SHELL:-s ALLOW_TABLE_GROWTH=1")
 
 # The webR runtime: the same capi surface as a relocatable SIDE_MODULE
@@ -1743,7 +1747,7 @@ set(STANLI_TESTS
   test_stanlir test_stanlir_passes test_stanlir_verify test_stanlir_lower test_stanlir_fuse_glm
   test_stanlir_fuzzer
   test_stanlir_background_jit
-  test_stanlir_reroll test_stanlir_profile
+  test_stanlir_reroll test_stanlir_profile test_stanlir_wasm_emit
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
   test_odevariadic test_callback_values test_algebra test_brmsmono
   test_udf_activity
@@ -1767,6 +1771,17 @@ foreach(_shard RANGE ${_stdlib_matrix_last})
                    --shard ${_shard}/${STANLI_STDLIB_MATRIX_SHARDS}
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
+if(NOT EMSCRIPTEN)
+  target_sources(test_stanlir_wasm_emit PRIVATE runtime/src/stanlir_wasm_emit.cpp)
+  if(MSVC)
+    set_source_files_properties(runtime/src/stanlir_wasm_emit.cpp
+      PROPERTIES COMPILE_OPTIONS "/we4062")
+  else()
+    set_source_files_properties(runtime/src/stanlir_wasm_emit.cpp
+      PROPERTIES COMPILE_OPTIONS "-Werror=switch")
+  endif()
+endif()
+stanli_embed_stanc(test_stanlir_wasm_emit)
 # Pure StanLIR IR unit test: links stanli_ir without heavy Stan Math kernels,
 # SUNDIALS, MIR fixtures or the Stan Math test PCH.
 add_executable(test_stanlir_stage tests/test_stanlir_stage.cpp)
@@ -1778,7 +1793,6 @@ add_test(NAME test_stanlir_stage COMMAND test_stanlir_stage
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 stanli_add_test(test_cross_path DEBUG_SWITCHES_ONLY)
 stanli_add_test(test_rapidjson_ns SOURCES tests/test_rapidjson_ns_stock.cpp)
-stanli_add_test(test_micro)
 stanli_add_test(test_stdlib_density SOURCES
   tests/test_stdlib_density_part1.cpp tests/test_stdlib_density_part2.cpp
   tests/test_stdlib_density_part3.cpp tests/test_stdlib_density_part4.cpp
@@ -2500,7 +2514,7 @@ endforeach()
 set(STANLI_SAN_PR_TESTS
   test_stanlir test_stanlir_passes test_stanlir_stage test_stanlir_verify
   test_stanlir_lower test_stanlir_fuse_glm test_stanlir_fuzzer
-  test_stanlir_background_jit test_stanlir_reroll test_stanlir_profile
+  test_stanlir_background_jit test_stanlir_reroll test_stanlir_profile test_stanlir_wasm_emit
   test_stanli_jit test_row_kernel test_parfor_loops test_reduce_sum
   test_wa_parallel
   # These exist only with STANLI_EMBED_STANC (the _jit ones also need the

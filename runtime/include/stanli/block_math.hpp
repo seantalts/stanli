@@ -1,0 +1,421 @@
+// Shared 64-lane block transcendental math built on block_math_prim.hpp.
+//
+// Single source of truth for stdlib_density.hpp, stdlib_core_emit.hpp, and
+// stanlir_interp.cpp. Consumers that only need CompensatedSum,
+// lgamma_int_table/lgamma_factorial, or branch-free polynomials (e.g.
+// fused_glm_math.hpp, glm_kernels.cpp) should include
+// <stanli/block_math_prim.hpp> to avoid pulling in Eigen/Stan Math headers.
+// Keeps Stan Math includes narrow (no <stan/math.hpp> aggregate, no rev tape).
+#ifndef STANLI_BLOCK_MATH_HPP
+#define STANLI_BLOCK_MATH_HPP
+
+#include <stanli/block_math_prim.hpp>
+#include <stanli/optable.hpp>
+
+#include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/fun/digamma.hpp>
+#include <stan/math/prim/fun/inv_logit.hpp>
+#include <stan/math/prim/fun/lbeta.hpp>
+#include <stan/math/prim/fun/lgamma.hpp>
+#include <stan/math/prim/fun/log1m.hpp>
+#include <stan/math/prim/fun/log1p.hpp>
+#include <stan/math/prim/fun/log1p_exp.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <limits>
+
+namespace stanli {
+namespace block_math {
+
+namespace detail {
+
+// UB-free pointer-range overlap test using std::less<const double*>.
+inline bool buffers_overlap(const double* a, const double* b, int nb) noexcept {
+  if (nb <= 0) return false;
+  const std::less<const double*> lt{};
+  return lt(a, b + nb) && lt(b, a + nb);
+}
+
+// Run a unary block helper safely over overlapping (in-place or shifted)
+// buffers of arbitrary length nb by staging kB-lane chunks in memmove order.
+template <typename Fn>
+inline void run_unary_overlap(const double* in, double* out, int nb, Fn fn) {
+  alignas(64) double saved[kB];
+  const std::less<const double*> lt{};
+  if (lt(in, out)) {
+    for (int end = nb; end > 0;) {
+      const int off = end > kB ? end - kB : 0;
+      const int m = end - off;
+      std::memcpy(saved, in + off, static_cast<size_t>(m) * sizeof(double));
+      fn(saved, out + off, m);
+      end = off;
+    }
+  } else {
+    for (int off = 0; off < nb; off += kB) {
+      const int m = (nb - off) < kB ? (nb - off) : kB;
+      std::memcpy(saved, in + off, static_cast<size_t>(m) * sizeof(double));
+      fn(saved, out + off, m);
+    }
+  }
+}
+
+}  // namespace detail
+
+// ---------------------------------------------------------------------------
+// Canonical 64-lane block transcendental helpers (isolated out of arithmetic
+// loops so surrounding STANLI_LANES loops auto-vectorize to NEON / AVX2 /
+// WASM f64x2). Every unary helper is safe for in-place and shifted overlap.
+// ---------------------------------------------------------------------------
+
+// log and exp of a block's first nb lanes: Eigen's packet functions where
+// they are faster than libm's (NEON; AVX2 builds), branch-free SIMD128
+// polynomials on WASM (Eigen 5.0.1 has no WASM SIMD128 packet math, so its
+// Array::exp/log fall back to scalar musl libm), and libm's otherwise (the
+// SSE2 baseline of x86-64, where Eigen's packet log takes 4 ns an element
+// and glibc's log 2.9). The choice is the build's, so all engines take the
+// same one.
+STANLI_BLOCK_NOINLINE inline void block_log(const double* in, double* out,
+                                            int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_log);
+    return;
+  }
+#if defined(__wasm_simd128__)
+  constexpr double kMinNorm = 2.2250738585072014e-308;
+  constexpr double kMaxNorm = 1.7976931348623157e+308;
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double x = in[i];
+    const bool ok = (x >= kMinNorm) & (x <= kMaxNorm);
+    special |= ok ? 0 : 1;
+    out[i] = log_normal(ok ? x : 1.0);
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      const double x = in[i];
+      if (!(x >= kMinNorm && x <= kMaxNorm)) out[i] = std::log(x);
+    }
+  }
+#elif defined(__x86_64__) && !defined(__AVX2__)
+  for (int i = 0; i < nb; ++i) out[i] = std::log(in[i]);
+#else
+  if (nb == kB) {
+    Eigen::Map<Eigen::Array<double, kB, 1> > y(out);
+    y = Eigen::Map<const Eigen::Array<double, kB, 1> >(in).log();
+    return;
+  }
+  Eigen::Map<Eigen::ArrayXd> y(out, nb);
+  y = Eigen::Map<const Eigen::ArrayXd>(in, nb).log();
+#endif
+}
+
+STANLI_BLOCK_NOINLINE inline void block_exp(const double* in, double* out,
+                                            int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_exp);
+    return;
+  }
+#if defined(__wasm_simd128__)
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double x = in[i];
+    const bool ok = std::fabs(x) <= 700.0;
+    special |= ok ? 0 : 1;
+    out[i] = exp_normal(ok ? x : 0.0);
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      const double x = in[i];
+      if (!(std::fabs(x) <= 700.0)) out[i] = std::exp(x);
+    }
+  }
+#else
+  if (nb == kB) {
+    Eigen::Map<Eigen::Array<double, kB, 1> > y(out);
+    y = Eigen::Map<const Eigen::Array<double, kB, 1> >(in).exp();
+    return;
+  }
+  Eigen::Map<Eigen::ArrayXd> y(out, nb);
+  y = Eigen::Map<const Eigen::ArrayXd>(in, nb).exp();
+#endif
+}
+
+// Unchecked (noexcept) 64-lane log1p for FOR_BLOCK SIMD lowering.
+STANLI_BLOCK_NOINLINE inline void block_log1p_unchecked(const double* in,
+                                                        double* out,
+                                                        int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_log1p_unchecked);
+    return;
+  }
+#if defined(__wasm_simd128__)
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double u = in[i];
+    const bool ok = (u >= 0.0) & (u <= 1.0);
+    special |= ok ? 0 : 1;
+    const double r = log1p_unit(ok ? u : 0.0);
+    out[i] = (u == 0.0) ? u : r;
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      const double u = in[i];
+      if (!(u >= 0.0 && u <= 1.0)) out[i] = std::log1p(u);
+    }
+  }
+#elif defined(__x86_64__) && !defined(__AVX2__)
+  for (int i = 0; i < nb; ++i) out[i] = std::log1p(in[i]);
+#else
+  if (nb == kB) {
+    Eigen::Map<Eigen::Array<double, kB, 1> > y(out);
+    y = Eigen::Map<const Eigen::Array<double, kB, 1> >(in).log1p();
+    return;
+  }
+  Eigen::Map<Eigen::ArrayXd> y(out, nb);
+  y = Eigen::Map<const Eigen::ArrayXd>(in, nb).log1p();
+#endif
+}
+
+// Checked log1p: Stan Math's log1p throws for x < -1. When a lane is below,
+// raise on the first invalid lane before writing any output (safe even when
+// in and out overlap).
+STANLI_BLOCK_NOINLINE inline void block_log1p(const double* in, double* out,
+                                              int nb) {
+  bool below = false;
+  for (int i = 0; i < nb; ++i) below |= (in[i] < -1.0);
+  if (below) {
+    for (int i = 0; i < nb; ++i) {
+      if (in[i] < -1.0) (void)stan::math::log1p(in[i]);
+    }
+    return;
+  }
+  block_log1p_unchecked(in, out, nb);
+}
+
+// Unchecked (noexcept) 64-lane log1m for FOR_BLOCK SIMD lowering (used only
+// when kMayThrow is cleared).
+STANLI_BLOCK_NOINLINE inline void block_log1m_unchecked(const double* in,
+                                                        double* out,
+                                                        int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_log1m_unchecked);
+    return;
+  }
+#if defined(__wasm_simd128__)
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double x = in[i];
+    const bool ok = (x >= -1.0) & (x < 1.0);
+    special |= ok ? 0 : 1;
+    const double xs = ok ? x : 0.0;
+    const bool use_log = xs > 0.25;
+    const double r_small = log1p_unit(use_log ? 0.0 : -xs);
+    const double u1 = use_log ? (1.0 - xs) : 1.0;
+    const double c = use_log ? ((1.0 - u1) - xs) : 0.0;
+    const double r_large = log_normal(u1) + c / u1;
+    const double r = use_log ? r_large : r_small;
+    out[i] = (x == 0.0) ? -x : r;
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      const double x = in[i];
+      if (!(x >= -1.0 && x < 1.0)) out[i] = std::log1p(-x);
+    }
+  }
+#elif defined(__x86_64__) && !defined(__AVX2__)
+  for (int i = 0; i < nb; ++i) out[i] = std::log1p(-in[i]);
+#else
+  alignas(64) double neg[kB];
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) neg[i] = -in[off + i];
+    if (m == kB) {
+      Eigen::Map<Eigen::Array<double, kB, 1> > y(out + off);
+      y = Eigen::Map<const Eigen::Array<double, kB, 1> >(neg).log1p();
+    } else {
+      Eigen::Map<Eigen::ArrayXd> y(out + off, m);
+      y = Eigen::Map<const Eigen::ArrayXd>(neg, m).log1p();
+    }
+  }
+#endif
+}
+
+// Checked log1m: Stan Math's log1m throws for x > 1. When a lane is above,
+// raise on the first invalid lane before writing any output (safe even when
+// in and out overlap).
+STANLI_BLOCK_NOINLINE inline void block_log1m(const double* in, double* out,
+                                              int nb) {
+  bool above = false;
+  for (int i = 0; i < nb; ++i) above |= (in[i] > 1.0);
+  if (above) {
+    for (int i = 0; i < nb; ++i) {
+      if (in[i] > 1.0) (void)stan::math::log1m(in[i]);
+    }
+    return;
+  }
+  block_log1m_unchecked(in, out, nb);
+}
+
+STANLI_BLOCK_NOINLINE inline void block_pow(const double* a, const double* b,
+                                            double* out, int nb) noexcept {
+  for (int i = 0; i < nb; ++i) out[i] = std::pow(a[i], b[i]);
+}
+
+inline void block_lgamma(const double* in, double* out, int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_lgamma);
+    return;
+  }
+  const double* tbl = lgamma_int_table();
+  for (int i = 0; i < nb; ++i) {
+    const double x = in[i];
+    if (x >= 1.0 && x < 512.0) {
+      const int k = static_cast<int>(x);
+      if (static_cast<double>(k) == x) {
+        out[i] = tbl[static_cast<size_t>(k)];
+        continue;
+      }
+    }
+    out[i] = stan::math::lgamma(x);
+  }
+}
+
+STANLI_BLOCK_NOINLINE inline void block_lbeta(const double* a, const double* b,
+                                              double* out, int nb) noexcept {
+  for (int i = 0; i < nb; ++i) {
+    if (a[i] < 0.0 || b[i] < 0.0) {
+      out[i] = std::numeric_limits<double>::quiet_NaN();
+      continue;
+    }
+    out[i] = stan::math::lbeta(a[i], b[i]);
+  }
+}
+
+#if defined(__clang__) || defined(__GNUC__)
+[[gnu::noinline, gnu::const]]
+#else
+STANLI_BLOCK_NOINLINE
+#endif
+inline double stdlib_digamma(double x) noexcept {
+  return stan::math::digamma(x);
+}
+
+STANLI_BLOCK_NOINLINE inline void block_digamma(const double* in, double* out,
+                                                int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_digamma);
+    return;
+  }
+  for (int i = 0; i < nb; ++i) out[i] = stdlib_digamma(in[i]);
+}
+
+// Composed exp_normal + log1p_unit on WASM SIMD128: <= 3 ULP worst-case error
+// (well within Stan's k=20 ULP contract), with exact scalar fallback for
+// |x| > 700 or NaN.
+STANLI_BLOCK_NOINLINE inline void block_log1p_exp(const double* in, double* out,
+                                                  int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_log1p_exp);
+    return;
+  }
+#if defined(__wasm_simd128__)
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double x = in[i];
+    const double a = std::fabs(x);
+    const bool ok = a <= 700.0;
+    special |= ok ? 0 : 1;
+    const double u = exp_normal(ok ? -a : 0.0);
+    const double l = log1p_unit(u);
+    out[i] = (x > 0.0 ? x : 0.0) + l;
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      if (!(std::fabs(in[i]) <= 700.0)) out[i] = stan::math::log1p_exp(in[i]);
+    }
+  }
+#else
+  for (int i = 0; i < nb; ++i) out[i] = stan::math::log1p_exp(in[i]);
+#endif
+}
+
+// Composed exp_normal + division on WASM SIMD128: <= 4 ULP worst-case error
+// (well within TESTING.md's k=20 scaled-error contract), with exact scalar
+// fallback for |x| > 700 or NaN.
+STANLI_BLOCK_NOINLINE inline void block_inv_logit(const double* in, double* out,
+                                                  int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_inv_logit);
+    return;
+  }
+#if defined(__wasm_simd128__)
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double x = in[i];
+    const double a = std::fabs(x);
+    const bool ok = a <= 700.0;
+    special |= ok ? 0 : 1;
+    const double u = exp_normal(ok ? -a : 0.0);
+    out[i] = (x >= 0.0 ? 1.0 : u) / (1.0 + u);
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      if (!(std::fabs(in[i]) <= 700.0)) out[i] = stan::math::inv_logit(in[i]);
+    }
+  }
+#else
+  for (int i = 0; i < nb; ++i) out[i] = stan::math::inv_logit(in[i]);
+#endif
+}
+
+// erfc of a block's lanes, isolated out of arithmetic loops so the surrounding
+// arithmetic vectorizes under STANLI_LANES.
+STANLI_BLOCK_NOINLINE inline void block_erfc(const double* in, double* out,
+                                             int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_erfc);
+    return;
+  }
+  for (int i = 0; i < nb; ++i) out[i] = std::erfc(in[i]);
+}
+
+// Pullback of erfc(x) over a block's lanes using packet exp(-x^2) and the
+// shared erfc_slope_from_exp Dekker square-error correction for |x| > 2.
+STANLI_BLOCK_NOINLINE inline void block_erfc_pullback(const double* x,
+                                                      const double* seed,
+                                                      double* acc, int nb) {
+  alignas(64) double neg_x2[kB], ex[kB];
+  bool any_large = false;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    neg_x2[i] = -(x[i] * x[i]);
+    any_large |= std::fabs(x[i]) > 2.0;
+  }
+  block_exp(neg_x2, ex, nb);
+  if (!any_large) {
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double slope = ex[i] == 0.0 ? -0.0 : -(kTwoOverSqrtPi * ex[i]);
+      acc[i] += seed[i] * slope;
+    }
+    return;
+  }
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i)
+    acc[i] += seed[i] * erfc_slope_from_exp(x[i], ex[i]);
+}
+
+}  // namespace block_math
+}  // namespace stanli
+
+#endif

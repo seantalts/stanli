@@ -39,8 +39,8 @@ struct pareto_type_2_cdf_family {
     const double v10 = (x[0] >= 0x0.0p+0) ? 1.0 : 0.0;
     const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
     if (v13 != 0.0) {
-      const double v24 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v24 != 0.0) {
+      const double v20 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v20 != 0.0) {
         reject_scalars(MessageError::Domain, {"pareto_type_2_cdf: Random variable[", "] is ", ", but must be nonnegative!"}, {true, false}, {false, false}, {idx, x[0]});
       } else {
       }
@@ -56,9 +56,9 @@ struct pareto_type_2_cdf_family {
     const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
     const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+    const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
     (void)x;
-    return (v26 != 0.0);
+    return (v22 != 0.0);
   }
   static bool check2_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -70,8 +70,8 @@ struct pareto_type_2_cdf_family {
       const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
       const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
       const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
-      any |= ((v26 != 0.0)) ? 1 : 0;
+      const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+      any |= ((v22 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -81,10 +81,10 @@ struct pareto_type_2_cdf_family {
     const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
     const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
-    if (v26 != 0.0) {
-      const double v37 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v37 != 0.0) {
+    const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+    if (v22 != 0.0) {
+      const double v29 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v29 != 0.0) {
         reject_scalars(MessageError::Domain, {"pareto_type_2_cdf: Scale parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[2]});
       } else {
       }
@@ -100,9 +100,9 @@ struct pareto_type_2_cdf_family {
     const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
     const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[3]);
     const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+    const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
     (void)x;
-    return (v26 != 0.0);
+    return (v22 != 0.0);
   }
   static bool check3_fails_block(const double* const* xb, int nb) {
     int any = 0;
@@ -114,8 +114,8 @@ struct pareto_type_2_cdf_family {
       const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
       const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[3]);
       const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-      const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
-      any |= ((v26 != 0.0)) ? 1 : 0;
+      const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+      any |= ((v22 != 0.0)) ? 1 : 0;
     }
     return any != 0;
   }
@@ -125,10 +125,10 @@ struct pareto_type_2_cdf_family {
     const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
     const double v15 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[3]);
     const double v17 = (v15 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v26 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
-    if (v26 != 0.0) {
-      const double v37 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v37 != 0.0) {
+    const double v22 = ir::binary_value_of<(ir::BinaryOp)15>(v13, v17);
+    if (v22 != 0.0) {
+      const double v29 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v29 != 0.0) {
         reject_scalars(MessageError::Domain, {"pareto_type_2_cdf: Shape parameter[", "] is ", ", but must be positive finite!"}, {true, false}, {false, false}, {idx, x[3]});
       } else {
       }
@@ -162,8 +162,8 @@ struct pareto_type_2_cdf_family {
     const double v10 = (x[0] >= x[1]) ? 1.0 : 0.0;
     const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
     if (v13 != 0.0) {
-      const double v24 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v24 != 0.0) {
+      const double v20 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v20 != 0.0) {
         reject_scalars(MessageError::Domain, {"pareto_type_2_cdf: Random variable[", "] is ", ", but must be greater than or equal to ", ""}, {true, false, false}, {false, false, true}, {idx, x[0], x[1]});
       } else {
       }

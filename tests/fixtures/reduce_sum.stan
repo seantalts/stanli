@@ -11,7 +11,7 @@
 //
 // `never` slices a zero-length array and must return zero without the callee
 // running at all -- its body rejects, so a lowering that reached it would
-// leave an OP_REJECT in the graph.
+// leave a reject in the lowered IR.
 //
 // `scaled` runs in transformed data, which is evaluated at load by the MIR
 // interpreter and never sees the op graph. That engine carries its own copy

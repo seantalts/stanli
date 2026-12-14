@@ -19,7 +19,7 @@
 #include <functional>
 #include <vector>
 
-#ifdef STANLI_ACCELERATE
+#if defined(STANLI_ACCELERATE) && !defined(STANLI_NO_DEBUG_SWITCHES)
 namespace {
 
 using Mat = Eigen::MatrixXd;
@@ -58,9 +58,15 @@ double ns_per_call(const std::function<void()>& f, double min_ms) {
 }
 
 struct Case {
+  stanli::ScratchArena work;
+  stanli::EvalState eval;
   stanli::KernelCtx ctx;
   std::vector<std::vector<double>> buffers;
   std::vector<int> idata;
+  Case() {
+    eval.work = &work;
+    ctx.eval_state = &eval;
+  }
   double* add(int64_t len, double phase) {
     buffers.emplace_back((size_t)len);
     for (int64_t i = 0; i < len; ++i)
@@ -69,25 +75,56 @@ struct Case {
   }
 };
 
-void compare(const char* name, const char* shape, Case& c, uint16_t plain,
-             uint16_t fast, double min_ms) {
+void compare(const char* name, const char* shape, Case& c, uint16_t opcode,
+             bool expect_blas, double min_ms) {
   using namespace stanli;
-  const Kernel* kp = find_kernel(plain);
-  const Kernel* kf = find_kernel(fast);
+  const Kernel* k = find_kernel(opcode);
+  auto run_once = [&] {
+    c.work.reset();
+    k->forward(c.ctx);
+    k->backward(c.ctx);
+  };
   // Each backward accumulates into its input adjoints; their values do not
   // affect the timing.
-  const double tp = ns_per_call(
-      [&] {
-        kp->forward(c.ctx);
-        kp->backward(c.ctx);
-      },
-      min_ms);
-  const double tf = ns_per_call(
-      [&] {
-        kf->forward(c.ctx);
-        kf->backward(c.ctx);
-      },
-      min_ms);
+  setenv("STANLI_NO_ACCELERATE", "1", 1);
+  const uint64_t bp = blas::call_count();
+  run_once();
+  const uint64_t plain_calls = blas::call_count() - bp;
+  if (plain_calls != 0) {
+    std::fprintf(stderr,
+                 "bench_dense_blas: STANLI_NO_ACCELERATE=1 did not disable "
+                 "BLAS for %s %s (%llu calls)\n",
+                 name, shape, (unsigned long long)plain_calls);
+    std::exit(2);
+  }
+  const double tp = ns_per_call(run_once, min_ms);
+
+  unsetenv("STANLI_NO_ACCELERATE");
+  const uint64_t bf = blas::call_count();
+  run_once();
+  const uint64_t fast_calls = blas::call_count() - bf;
+  if (expect_blas && fast_calls == 0) {
+    std::fprintf(stderr,
+                 "bench_dense_blas: expected BLAS dispatch for %s %s but got "
+                 "0 BLAS calls\n",
+                 name, shape);
+    std::exit(2);
+  }
+  if (!expect_blas && fast_calls != 0) {
+    std::fprintf(stderr,
+                 "bench_dense_blas: unexpected BLAS dispatch for %s %s "
+                 "(%llu calls)\n",
+                 name, shape, (unsigned long long)fast_calls);
+    std::exit(2);
+  }
+  if (!expect_blas) {
+    std::printf(
+        "%-22s %-16s plain %12.1f ns  (below threshold, 0 BLAS calls)\n", name,
+        shape, tp);
+    std::fflush(stdout);
+    return;
+  }
+  const double tf = ns_per_call(run_once, min_ms);
   std::printf("%-22s %-16s plain %12.1f ns  accelerated %12.1f ns  %.2fx\n",
               name, shape, tp, tf, tp / tf);
   std::fflush(stdout);
@@ -97,14 +134,26 @@ void compare(const char* name, const char* shape, Case& c, uint16_t plain,
 #endif
 
 int main(int argc, char** argv) {
-#ifndef STANLI_ACCELERATE
+#if !defined(STANLI_ACCELERATE)
   (void)argc;
   (void)argv;
   std::printf("bench_dense_blas needs a STANLI_ACCELERATE build\n");
   return 1;
+#elif defined(STANLI_NO_DEBUG_SWITCHES)
+  (void)argc;
+  (void)argv;
+  std::printf(
+      "bench_dense_blas needs STANLI_DEBUG_SWITCHES=ON to toggle "
+      "STANLI_NO_ACCELERATE\n");
+  return 1;
 #else
   using namespace stanli;
+  if (!accelerated_kernels_active()) {
+    std::printf("bench_dense_blas needs active accelerated kernels\n");
+    return 1;
+  }
   const double min_ms = argc > 1 ? std::atof(argv[1]) : 20.0;
+  const blas::Thresholds& t = blas::thresholds();
   char shape[64];
 
   // gemm: square, and the rectangular shapes of corpus models.
@@ -135,7 +184,8 @@ int main(int argc, char** argv) {
     c.ctx.in_adj[1] = {c.add(lb, 0.5), lb};
     c.ctx.out_adj_vec = {c.add(lo, 0.6), lo};
     std::snprintf(shape, sizeof shape, "%dx%dx%d", s[0], s[1], s[2]);
-    compare("gemm", shape, c, OP_GEMM, OP_GEMM_BLAS, min_ms);
+    compare("gemm", shape, c, OP_GEMM,
+            std::min({s[0], s[1], s[2]}) >= t.gemm_min_dim, min_ms);
   }
 
   // matrix-vector product with data X: rows x cols.
@@ -161,7 +211,10 @@ int main(int argc, char** argv) {
     c.ctx.in_adj[1] = {c.add(s[1], 0.5), s[1]};
     c.ctx.out_adj_vec = {c.add(s[0], 0.6), s[0]};
     std::snprintf(shape, sizeof shape, "%dx%d", s[0], s[1]);
-    compare("matvec", shape, c, OP_MATVEC, OP_MATVEC_BLAS, min_ms);
+    const bool matvec_blas =
+        (s[0] >= t.gemv_min_rows && s[1] >= t.gemv_min_cols) ||
+        (s[0] >= t.gemv_tall_min_rows && s[1] >= t.gemv_tall_min_cols);
+    compare("matvec", shape, c, OP_MATVEC, matvec_blas, min_ms);
   }
 
   // normal_id_glm with data y and X, active alpha, beta and sigma (0x1c).
@@ -198,7 +251,7 @@ int main(int argc, char** argv) {
     c.ctx.scratch = c.add(rows + lx + 2 + cols, 0.0);
     std::snprintf(shape, sizeof shape, "%dx%d", rows, cols);
     compare("normal_id_glm", shape, c, OP_NORMAL_ID_GLM_LPDF,
-            OP_NORMAL_ID_GLM_LPDF_BLAS, min_ms);
+            rows >= t.glm_min_rows && cols >= t.glm_min_cols, min_ms);
   }
 
   for (int n : {4,  8,  12, 16, 24,  32,  36,  40,  44,  48,
@@ -222,7 +275,7 @@ int main(int argc, char** argv) {
     c.ctx.out_adj_vec = {c.add(nn, 0.3), nn};
     c.ctx.scratch = c.add(nn, 0.4);
     std::snprintf(shape, sizeof shape, "%d", n);
-    compare("cholesky", shape, c, OP_CHOLESKY, OP_CHOLESKY_BLAS, min_ms);
+    compare("cholesky", shape, c, OP_CHOLESKY, n >= t.cholesky_min_n, min_ms);
 
     Case d;
     d.idata = {n, 1, 1, 0};
@@ -241,9 +294,9 @@ int main(int argc, char** argv) {
     double out = 0;
     d.ctx.out = {&out, 1};
     d.ctx.out_adj = 1.0;
-    d.ctx.scratch = d.add(nn, 0.8);
+    d.ctx.scratch = d.add(2 * n + nn, 0.8);
     compare("multi_normal_cholesky", shape, d, OP_MULTI_NORMAL_CHOL_LPDF,
-            OP_MULTI_NORMAL_CHOL_LPDF_BLAS, min_ms);
+            n >= t.tri_inverse_min_n, min_ms);
     // multi_normal with data y and active mu and covariance (0x86).
     Case e;
     e.idata = {n, 1, 1, 0};
@@ -263,8 +316,8 @@ int main(int argc, char** argv) {
     e.ctx.out = {&out_e, 1};
     e.ctx.out_adj = 1.0;
     e.ctx.scratch = e.add(2 * n + nn, 0.8);
-    compare("multi_normal", shape, e, OP_MULTI_NORMAL_LPDF,
-            OP_MULTI_NORMAL_LPDF_BLAS, min_ms);
+    compare("multi_normal", shape, e, OP_MULTI_NORMAL_LPDF, n >= t.mn_cov_min_n,
+            min_ms);
   }
   return 0;
 #endif

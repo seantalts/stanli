@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <exception>
 #include <mutex>
 #include <string>
@@ -19,6 +20,165 @@
 
 #ifdef STANLI_HAS_JIT
 #include <stanli_jit_exec.h>
+#elif defined(__EMSCRIPTEN__) && !defined(STANLI_WASM_SIDE)
+#include <emscripten/em_js.h>
+#include <stanli/stanlir_wasm_emit.hpp>
+#endif
+
+#if defined(__EMSCRIPTEN__) && !defined(STANLI_WASM_SIDE)
+// EM_JS declarations must live at global scope so Emscripten links all
+// __em_js__* symbols cleanly.
+// clang-format off: the bodies are JavaScript, which clang-format breaks.
+EM_JS(int32_t, stanli_wasm_jit_probe, (), {
+  if (typeof Module._stanliWasmJitAvail === "number") {
+    return Module._stanliWasmJitAvail;
+  }
+  if (typeof WebAssembly !== "object" ||
+      typeof WebAssembly.Module !== "function" ||
+      typeof WebAssembly.validate !== "function") {
+    Module._stanliWasmJitAvail = 0;
+    Module._stanliWasmSimd128 = 0;
+    return 0;
+  }
+  // Minimal valid SIMD128 probe: () -> v128 { v128.const 0; end }
+  // Code section payload = 22 (0x16) bytes, function body = 20 (0x14) bytes.
+  var simdProbe = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b,
+    0x03, 0x02, 0x01, 0x00,
+    0x0a, 0x16, 0x01, 0x14, 0x00,
+    0xfd, 0x0c,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0x0b
+  ]);
+  try {
+    Module._stanliWasmSimd128 = WebAssembly.validate(simdProbe) ? 1 : 0;
+    Module._stanliWasmJitAvail = 1;
+  } catch (e) {
+    Module._stanliWasmSimd128 = 0;
+    Module._stanliWasmJitAvail = 0;
+  }
+  return Module._stanliWasmJitAvail;
+});
+
+EM_JS(int32_t, stanli_wasm_jit_has_simd128, (), {
+  if (typeof Module._stanliWasmSimd128 !== "number") {
+    return 0;
+  }
+  return Module._stanliWasmSimd128;
+});
+
+EM_JS(int32_t, stanli_wasm_jit_instantiate,
+      (const uint8_t* ptr, int32_t len), {
+  try {
+    var bytes = HEAPU8.slice(ptr, ptr + len);
+    // A test or a developer can see each generated module (wasm-dis it).
+    if (typeof Module.onStanliJitModule === "function")
+      Module.onStanliJitModule(bytes);
+    var imports = {
+      env: {
+        memory: wasmMemory,
+        math_unary: _stanli_wasm_math_unary,
+        math_ternary: _stanli_wasm_math_ternary,
+        table_value: _stanli_wasm_table_value,
+        table_pullback: _stanli_wasm_table_pullback,
+        binary_value: _stanli_wasm_binary_value,
+        binary_pullback: _stanli_wasm_binary_pullback,
+        ternary_pullback: _stanli_wasm_ternary_pullback,
+        call_kernel: _stanli_wasm_call_kernel,
+        block_unary: _stanli_wasm_block_unary,
+        block_binary: _stanli_wasm_block_binary,
+        tape_grow: _stanli_wasm_tape_grow,
+        message: _stanli_wasm_message,
+        check_index: _stanli_wasm_check_index,
+        dot_value: _stanli_wasm_dot_value,
+        dot_pullback: _stanli_wasm_dot_pullback,
+        cast_i32_fail: _stanli_wasm_cast_i32_fail,
+        tape_underflow: _stanli_wasm_tape_underflow
+      }
+    };
+    if (!Module._stanliJitSlots) Module._stanliJitSlots = [];
+    var slots = Module._stanliJitSlots;
+    var handle = slots.indexOf(null);
+    if (handle < 0) {
+      handle = slots.length;
+      slots.push(null);
+    }
+    var isMainBrowser = (typeof window !== "undefined" &&
+                         typeof WorkerGlobalScope === "undefined");
+    if (!isMainBrowser || len <= 4096) {
+      var mod = new WebAssembly.Module(bytes);
+      var inst = new WebAssembly.Instance(mod, imports);
+      slots[handle] = { ready: 1, exports: inst.exports };
+      return handle;
+    }
+    var slot = { ready: 0, exports: null };
+    slots[handle] = slot;
+    WebAssembly.compile(bytes).then(function(mod) {
+      return WebAssembly.instantiate(mod, imports);
+    }).then(function(inst) {
+      if (slots[handle] === slot) {
+        slot.exports = inst.exports;
+        slot.ready = 1;
+      }
+    }).catch(function() {
+      if (slots[handle] === slot) slot.ready = -1;
+    });
+    return handle;
+  } catch (e) {
+    return -1;
+  }
+});
+
+EM_JS(int32_t, stanli_wasm_jit_state, (int32_t handle), {
+  var slots = Module._stanliJitSlots;
+  if (!slots || handle < 0 || handle >= slots.length || !slots[handle]) {
+    return -1;
+  }
+  return slots[handle].ready;
+});
+
+// All child WASM invocations catch JS/WASM traps and return -1 so C++ can
+// mark wasm_broken and fall back cleanly to InterpRunner without terminating
+// across noexcept.
+EM_JS(int32_t, stanli_wasm_jit_run_f64,
+      (int32_t handle, int32_t which, int32_t ctx), {
+  try {
+    var ex = Module._stanliJitSlots[handle].exports;
+    if (which === 0) ex.run_forward(ctx);
+    else if (which === 2) ex.run_fwd_bwd(ctx);
+    else ex.run_plain(ctx);
+    return 0;
+  } catch (e) {
+    return -1;
+  }
+});
+
+EM_JS(int32_t, stanli_wasm_jit_run_bwd,
+      (int32_t handle, int32_t ctx, double seed), {
+  try {
+    Module._stanliJitSlots[handle].exports.run_backward(ctx, seed);
+    return 0;
+  } catch (e) {
+    return -1;
+  }
+});
+
+EM_JS(int32_t, stanli_wasm_jit_run_wa, (int32_t handle, int32_t ctx), {
+  try {
+    return Module._stanliJitSlots[handle].exports.run_write_array(ctx);
+  } catch (e) {
+    return -1;
+  }
+});
+
+EM_JS(void, stanli_wasm_jit_free, (int32_t handle), {
+  var slots = Module._stanliJitSlots;
+  if (slots && handle >= 0 && handle < slots.length) {
+    slots[handle] = null;
+  }
+});
+// clang-format on
 #endif
 
 namespace stanli {
@@ -74,6 +234,27 @@ bool has_loop(const Module& m) {
     const Op op = m.op(OpId{k});
     if (op.kind == OpKind::For || op.kind == OpKind::While) return true;
   }
+  return false;
+}
+#endif
+
+#if defined(__EMSCRIPTEN__) && !defined(STANLI_WASM_SIDE)
+// Whether a function body runs a loop. Unlike has_loop, this walks only the
+// ops that the functions reach: the arena keeps the loops that passes
+// replaced (arK's scalar loops, after vectorization), and those never run.
+bool region_runs_loop(const Module& m, RegionId r) {
+  for (OpId oi : m.region(r).ops) {
+    const Op op = m.op(oi);
+    if (op.kind == OpKind::For || op.kind == OpKind::While) return true;
+    for (int k = 0; k < op.n_regions; ++k)
+      if (region_runs_loop(m, op.region_id(k))) return true;
+  }
+  return false;
+}
+
+bool runs_loop(const Module& m) {
+  for (const auto& f : m.functions)
+    if (region_runs_loop(m, f.body)) return true;
   return false;
 }
 #endif
@@ -230,7 +411,8 @@ uint32_t jit_compile_after(const WorkEstimate& w, const JitPolicy& policy) {
 }
 
 bool jit_compiled_in() noexcept {
-#ifdef STANLI_HAS_JIT
+#if defined(STANLI_HAS_JIT) || \
+    (defined(__EMSCRIPTEN__) && !defined(STANLI_WASM_SIDE))
   return true;
 #else
   return false;
@@ -240,6 +422,8 @@ bool jit_compiled_in() noexcept {
 bool jit_available() noexcept {
 #ifdef STANLI_HAS_JIT
   return stanli_jit_available() != 0;
+#elif defined(__EMSCRIPTEN__) && !defined(STANLI_WASM_SIDE)
+  return stanli_wasm_jit_probe() != 0;
 #else
   return false;
 #endif
@@ -297,6 +481,20 @@ struct JitRunner::Impl {
     retired.push_back(stale);
     exec.store(fresh, std::memory_order_release);
     return fresh;
+  }
+#elif defined(__EMSCRIPTEN__) && !defined(STANLI_WASM_SIDE)
+  int32_t wasm_handle = -1;
+  int64_t wasm_scratch_doubles = 64;
+  uint32_t wasm_fwd_fn = kNone;
+  uint32_t wasm_bwd_fn = kNone;
+  uint32_t wasm_fwdbwd_fn = kNone;
+  uint32_t wasm_wa_fn = kNone;
+  uint32_t wasm_plain_fn = kNone;
+  bool wasm_simd128 = false;
+  mutable std::atomic<bool> wasm_broken{false};
+
+  ~Impl() {
+    if (wasm_handle >= 0) stanli_wasm_jit_free(wasm_handle);
   }
 #endif
 };
@@ -379,9 +577,82 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
     finish("disabled");
     return r;
   }
-#ifndef STANLI_HAS_JIT
+#if !defined(STANLI_HAS_JIT) && \
+    !(defined(__EMSCRIPTEN__) && !defined(STANLI_WASM_SIDE))
   (void)want;
+  (void)jacobian;
   finish("not_built");
+  return r;
+#elif defined(__EMSCRIPTEN__) && !defined(STANLI_WASM_SIDE)
+  (void)want;
+  (void)jacobian;
+  if (!jit_available()) {
+    finish("exec_unavailable");
+    return r;
+  }
+  // A module without a loop runs each op once, and most of its work is in
+  // kernels, which compiled code reaches through an import and the
+  // interpreter calls directly; compiled, it ran slower. Measured under Node
+  // (tools/bench_interp_wasm.py, 13 models): the 11 models whose functions
+  // run no loop were slower compiled (radon_pooled 22.7 -> 31.3 us, arK
+  // 1.65 -> 2.07 us), the 2 that run loops faster (multi_occupancy 61.8 ->
+  // 42.3 us, covid19imperial_v2 557 -> 444 us, against the base build).
+  if (policy.mode != JitMode::Force) {
+    if (!runs_loop(m)) {
+      finish("no_loop");
+      return r;
+    }
+    if (I.ops < policy.loop_min_ops) {
+      finish("below_threshold");
+      return r;
+    }
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  WasmEmitOptions wopt;
+  wopt.emit_simd128 = stanli_wasm_jit_has_simd128() != 0;
+  if (entries.fwd != kNone &&
+      m.functions[entries.fwd].role == FunctionRole::FwdBwd) {
+    wopt.fwdbwd_fn = entries.fwd;
+  } else if (entries.fwd != kNone &&
+             m.functions[entries.fwd].role == FunctionRole::LogProbDouble) {
+    wopt.plain_fn = entries.fwd;
+  } else {
+    wopt.fwd_fn = entries.fwd;
+  }
+  wopt.bwd_fn = entries.bwd;
+  wopt.wa_fn = entries.write_array;
+  const WasmEmitResult emitted = emit_stanlir_wasm(m, wopt);
+  if (!emitted.ok) {
+    finish("unsupported: " + emitted.reason);
+    return r;
+  }
+  if (policy.stats)
+    emit_diagnostic(
+        "stanli_jit: " + label + " wasm " +
+        (wopt.emit_simd128 ? "simd128" : "scalar") +
+        " block_loops=" + std::to_string(emitted.stats.block_loops) +
+        " slots_in_locals=" + std::to_string(emitted.stats.slots_in_locals) +
+        " chunk_loops=" + std::to_string(emitted.stats.chunk_loops));
+  const int32_t handle = stanli_wasm_jit_instantiate(
+      emitted.wasm_bytes.data(),
+      static_cast<int32_t>(emitted.wasm_bytes.size()));
+  if (handle < 0) {
+    finish("wasm_compile_disabled");
+    return r;
+  }
+  I.wasm_handle = handle;
+  I.wasm_scratch_doubles = emitted.scratch_doubles;
+  I.wasm_fwd_fn = wopt.fwd_fn;
+  I.wasm_bwd_fn = wopt.bwd_fn;
+  I.wasm_fwdbwd_fn = wopt.fwdbwd_fn;
+  I.wasm_wa_fn = wopt.wa_fn;
+  I.wasm_plain_fn = wopt.plain_fn;
+  I.wasm_simd128 = wopt.emit_simd128;
+  I.code_bytes = emitted.wasm_bytes.size();
+  I.compile_ms = std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - t0)
+                     .count();
+  finish("");
   return r;
 #else
   if (!jit_available()) {
@@ -498,6 +769,88 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
             totals().jit_runs.fetch_add(1, std::memory_order_relaxed);
         }
         return rc;
+      }
+    }
+  }
+#elif defined(__EMSCRIPTEN__) && !defined(STANLI_WASM_SIDE)
+  if (I.fallback.empty() && I.wasm_handle >= 0 &&
+      !I.wasm_broken.load(std::memory_order_acquire)) {
+    const int32_t st = stanli_wasm_jit_state(I.wasm_handle);
+    if (st < 0) {
+      if (!I.wasm_broken.exchange(true, std::memory_order_acq_rel) && I.stats)
+        emit_diagnostic("stanli_jit: " + I.label +
+                        " async compile failed, interpreting");
+    } else if (st > 0) {
+      int which = -1;
+      if (fn == I.wasm_fwd_fn)
+        which = 0;
+      else if (fn == I.wasm_bwd_fn)
+        which = 1;
+      else if (fn == I.wasm_fwdbwd_fn)
+        which = 2;
+      else if (fn == I.wasm_wa_fn)
+        which = 3;
+      else if (fn == I.wasm_plain_fn)
+        which = 4;
+      if (which >= 0) {
+        if (!frame.module) frame.module = &m;
+        // Depth-indexed scratch stack (std::deque keeps element references
+        // stable across nested growth) so nested WASM runs (e.g. reduce_sum or
+        // solver callbacks) never reallocate an outer frame's scratch buffer.
+        thread_local std::deque<std::vector<double> > scratch_stack;
+        thread_local size_t scratch_depth = 0;
+        struct ScratchDepthGuard {
+          size_t& depth;
+          explicit ScratchDepthGuard(size_t& d) : depth(d) { ++depth; }
+          ~ScratchDepthGuard() { --depth; }
+        };
+        const size_t depth = scratch_depth;
+        ScratchDepthGuard depth_guard(scratch_depth);
+        if (scratch_stack.size() <= depth) scratch_stack.resize(depth + 1);
+        std::vector<double>& scratch = scratch_stack[depth];
+        if (static_cast<int64_t>(scratch.size()) < I.wasm_scratch_doubles) {
+          scratch.resize(static_cast<size_t>(I.wasm_scratch_doubles), 0.0);
+        }
+        WasmExecCtx ctx{};
+        sync_frame_to_wasm_ctx(frame, scratch.data(), &ctx);
+        const int32_t ctx_ptr =
+            static_cast<int32_t>(reinterpret_cast<uintptr_t>(&ctx));
+        int32_t rc = 0;
+        if (which == 0 || which == 2 || which == 4) {
+          rc = stanli_wasm_jit_run_f64(I.wasm_handle, which, ctx_ptr);
+        } else if (which == 1) {
+          rc = stanli_wasm_jit_run_bwd(I.wasm_handle, ctx_ptr, frame.lp_adj);
+        } else {
+          rc = stanli_wasm_jit_run_wa(I.wasm_handle, ctx_ptr);
+        }
+        if (rc < 0) {
+          // A trap may have partially mutated vals/adj/tape/lp, so re-running
+          // the interpreter on this frame is unsafe. Fail this run and disable
+          // WASM execution for subsequent runs on this runner.
+          if (!I.wasm_broken.exchange(true, std::memory_order_acq_rel) &&
+              I.stats)
+            emit_diagnostic("stanli_jit: " + I.label +
+                            " wasm trap, failing run");
+          if (!frame.exception)
+            frame.exception = std::make_exception_ptr(std::runtime_error(
+                "StanLIR: WebAssembly trap during execution"));
+          return 1;
+        } else {
+          sync_wasm_ctx_to_frame(ctx, &frame);
+          if (ctx.status != 0 || frame.exception) rc = 1;
+          if (I.count) {
+            // The first run in WebAssembly says so, as a compile does: an
+            // Emscripten build never reaches the summary at exit.
+            if (I.jit_runs.fetch_add(1, std::memory_order_relaxed) == 0 &&
+                I.stats)
+              emit_diagnostic("stanli_jit: " + I.label +
+                              " ran wasm fn=" + std::to_string(fn) +
+                              (I.wasm_simd128 ? " simd128" : " scalar"));
+            if (I.stats)
+              totals().jit_runs.fetch_add(1, std::memory_order_relaxed);
+          }
+          return rc;
+        }
       }
     }
   }

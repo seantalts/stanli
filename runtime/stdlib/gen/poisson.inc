@@ -38,8 +38,8 @@ struct poisson_lpmf_family {
     const double v10 = (x[0] >= 0x0.0p+0) ? 1.0 : 0.0;
     const double v13 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v10);
     if (v13 != 0.0) {
-      const double v18 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v18 != 0.0) {
+      const double v16 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v16 != 0.0) {
         reject_scalars(MessageError::Domain, {"poisson_lpmf: Random variable[", "] is ", ", but must be >= 0!"}, {true, true}, {false, false}, {idx, x[0]});
       } else {
       }
@@ -73,8 +73,8 @@ struct poisson_lpmf_family {
     const double v8 = (x[1] >= 0x0.0p+0) ? 1.0 : 0.0;
     const double v11 = ir::unary_value_of<(ir::UnaryOp)28>(0u, v8);
     if (v11 != 0.0) {
-      const double v22 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
-      if (v22 != 0.0) {
+      const double v18 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
+      if (v18 != 0.0) {
         reject_scalars(MessageError::Domain, {"poisson_lpmf: Rate parameter[", "] is ", ", but must be nonnegative!"}, {true, false}, {false, false}, {idx, x[1]});
       } else {
       }
@@ -124,10 +124,10 @@ struct poisson_lpmf_family {
     const double v11 = (x[1] == 0x0.0p+0) ? 1.0 : 0.0;
     const double v13 = v3;
     const double v15 = (v13 != 0x0.0p+0) ? 1.0 : 0.0;
-    const double v24 = ir::binary_value_of<(ir::BinaryOp)14>(v11, v15);
-    const double v33 = ir::binary_value_of<(ir::BinaryOp)15>(v8, v24);
-    const double v39 = (v33 != 0.0) ? -std::numeric_limits<double>::infinity() : 0x0.0p+0;
-    return v39;
+    const double v20 = ir::binary_value_of<(ir::BinaryOp)14>(v11, v15);
+    const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v8, v20);
+    const double v31 = (v25 != 0.0) ? -std::numeric_limits<double>::infinity() : 0x0.0p+0;
+    return v31;
   }
   static bool outside_support_block(const double* const* xb, int nb) {
     int any = 0;
@@ -141,10 +141,10 @@ struct poisson_lpmf_family {
       const double v11 = (x[1] == 0x0.0p+0) ? 1.0 : 0.0;
       const double v13 = v3;
       const double v15 = (v13 != 0x0.0p+0) ? 1.0 : 0.0;
-      const double v24 = ir::binary_value_of<(ir::BinaryOp)14>(v11, v15);
-      const double v33 = ir::binary_value_of<(ir::BinaryOp)15>(v8, v24);
-      const double v39 = (v33 != 0.0) ? -std::numeric_limits<double>::infinity() : 0x0.0p+0;
-      any |= ((v39 == -std::numeric_limits<double>::infinity())) ? 1 : 0;
+      const double v20 = ir::binary_value_of<(ir::BinaryOp)14>(v11, v15);
+      const double v25 = ir::binary_value_of<(ir::BinaryOp)15>(v8, v20);
+      const double v31 = (v25 != 0.0) ? -std::numeric_limits<double>::infinity() : 0x0.0p+0;
+      any |= ((v31 == -std::numeric_limits<double>::infinity())) ? 1 : 0;
     }
     return any != 0;
   }

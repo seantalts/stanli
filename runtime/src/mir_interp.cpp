@@ -965,6 +965,13 @@ MirInterp::Value MirInterp::density_eval(const mir::Expr& e,
         AllIntegerMode::of(plan.variant).propto))};
     return result;
   }
+  // A stdlib density runs its Stan function, unless propto drops terms or
+  // the call is elementwise: its kernel handles those.
+  if (const StdlibDensity* sd = stdlib_density(spec.opcode)) {
+    const DensityMode mode = DensityMode::of(plan.variant);
+    if (!mode.elementwise && !mode.propto)
+      return stdlib_density_eval(e, *sd, values);
+  }
   if (plan.empty_result) {
     Value result;
     result.r = {0.0};
@@ -990,6 +997,158 @@ MirInterp::Value MirInterp::density_eval(const mir::Expr& e,
   result.r = {run_kernel_call(e, spec.opcode, plan.variant,
                               std::move(plan.idata), std::move(inputs), 1)[0]};
   return result;
+}
+
+// Evaluates any scalar or vectorized stdlib density/LPMF/CDF directly
+// through runtime/stdlib/gen/stdlib_mir.inc (StdlibDensity parts).
+MirInterp::Value MirInterp::stdlib_density_eval(
+    const mir::Expr& e, const StdlibDensity& d,
+    const std::vector<Value>& values) {
+  const size_t n_args = values.size();
+  auto arg_len = [&](size_t k) -> size_t {
+    return values[k].is_int ? values[k].i.size() : values[k].r.size();
+  };
+  auto arg_is_vec = [&](size_t k) -> bool {
+    if (arg_len(k) > 1) return true;
+    const mir::UnsizedView& v = e.args[k].unsized;
+    return v.depth > 0 || (v.leaf != mir::UnsizedLeaf::Int &&
+                           v.leaf != mir::UnsizedLeaf::Real);
+  };
+
+  size_t N = 1;
+  bool any_empty = false;
+  for (size_t k = 0; k < n_args; ++k) {
+    const size_t lk = arg_len(k);
+    if (lk == 0) any_empty = true;
+    if (lk > N) N = lk;
+  }
+
+  auto make_scalar_arg = [&](size_t k, size_t idx) -> Value {
+    Value v;
+    const size_t lk = arg_len(k);
+    const size_t at = lk <= 1 ? 0 : idx;
+    if (static_cast<int>(k) < d.n_int) {
+      const int iv = values[k].is_int ? values[k].i.at(at)
+                                      : static_cast<int>(values[k].r.at(at));
+      v.is_int = true;
+      v.i = {iv};
+      v.r = {static_cast<double>(iv)};
+    } else {
+      const double rv = values[k].is_int
+                            ? static_cast<double>(values[k].i.at(at))
+                            : values[k].r.at(at);
+      v.r = {rv};
+    }
+    return v;
+  };
+
+  std::vector<bool> arg_types;
+  arg_types.reserve(n_args);
+  for (size_t k = 0; k < n_args; ++k) arg_types.push_back(autodiff(e.args[k]));
+
+  // Build one sub-interpreter and rebind its environment per element so
+  // hooks_ (four std::functions) are copied once per density call.
+  MirInterp sub(*d.funs, where_, hooks_);
+  sub.native_extrema_ = native_extrema_;
+  sub.udf_depth_ = udf_depth_ + 1;
+  sub.propto_ctx_ = false;
+  sub.refuse_propto_ = refuse_propto_;
+  sub.model_types_ = model_types_;
+  sub.stdlib_ = true;
+  auto reset_sub = [&]() {
+    sub.env_.clear();
+    sub.decl_dims_.clear();
+    sub.assign_shape_.clear();
+    sub.returned_ = Value{};
+    sub.returned_values_.clear();
+  };
+
+  auto run_checks = [&]() {
+    sub.stdlib_any_empty_ = any_empty;
+    for (const StdlibDensity::Check& chk : d.checks) {
+      size_t M = 1;
+      bool chk_empty = false;
+      for (size_t k = 0; k < n_args; ++k) {
+        if (((chk.args >> k) & 1u) == 0) continue;
+        const size_t lk = arg_len(k);
+        if (lk == 0) chk_empty = true;
+        if (lk > M) M = lk;
+      }
+      if (chk_empty) continue;
+      const bool is_vec = chk.named >= 0 &&
+                          static_cast<size_t>(chk.named) < n_args &&
+                          arg_is_vec(static_cast<size_t>(chk.named));
+      sub.bind_argument_types(chk.fn, &arg_types);
+      for (size_t idx = 0; idx < M; ++idx) {
+        reset_sub();
+        sub.stdlib_idx_ = is_vec ? static_cast<int64_t>(idx + 1) : 0;
+        for (size_t k = 0; k < chk.fn.arg_names.size() && k < n_args; ++k) {
+          if (((chk.args >> k) & 1u) == 0) continue;
+          sub.env_[chk.fn.arg_names[k]] = make_scalar_arg(k, idx);
+        }
+        (void)sub.exec_all(chk.fn.body);
+      }
+    }
+  };
+
+  const double empty_val = d.multiplicative ? 1.0 : 0.0;
+  if (d.order == StdlibDensity::Order::First) {
+    run_checks();
+    if (any_empty) {
+      Value r;
+      r.r = {empty_val};
+      return r;
+    }
+  } else {
+    if (any_empty) {
+      Value r;
+      r.r = {empty_val};
+      return r;
+    }
+    run_checks();
+  }
+
+  sub.stdlib_any_empty_ = false;
+  sub.stdlib_idx_ = 0;
+  if (d.support) {
+    for (size_t idx = 0; idx < N; ++idx) {
+      reset_sub();
+      std::vector<Value> sargs;
+      sargs.reserve(n_args);
+      for (size_t k = 0; k < n_args; ++k)
+        sargs.push_back(make_scalar_arg(k, idx));
+      std::vector<Value> out =
+          sub.invoke(*d.support, std::move(sargs), arg_types);
+      const bool outside =
+          !out.empty() &&
+          (out[0].is_int ? out[0].i.at(0) != 0 : out[0].r.at(0) != 0.0);
+      if (outside) {
+        Value r;
+        r.r = {d.multiplicative ? 0.0
+                                : -std::numeric_limits<double>::infinity()};
+        return r;
+      }
+    }
+  }
+
+  double acc = d.multiplicative ? 1.0 : 0.0;
+  for (size_t idx = 0; idx < N; ++idx) {
+    reset_sub();
+    std::vector<Value> targs;
+    targs.reserve(n_args);
+    for (size_t k = 0; k < n_args; ++k)
+      targs.push_back(make_scalar_arg(k, idx));
+    std::vector<Value> out = sub.invoke(d.terms, std::move(targs), arg_types);
+    if (out.empty() || out[0].r.empty())
+      fail(e.name + " returned no value", e.raw);
+    if (d.multiplicative)
+      acc = acc * out[0].r[0];
+    else
+      acc = acc + out[0].r[0];
+  }
+  Value r;
+  r.r = {acc};
+  return r;
 }
 
 std::optional<MirInterp::Value> MirInterp::stdlib_call(const mir::Expr& e) {
@@ -1061,8 +1220,12 @@ MirInterp::Value MirInterp::stdlib_intrinsic_eval(const mir::Expr& e) {
     return r;
   };
   if (e.name == "any_empty") return integer(stdlib_any_empty_);
-  // Nothing here vectorizes a check yet: every argument is a scalar.
-  if (e.name == "stanli_idx") return integer(false);
+  if (e.name == "stanli_idx") {
+    r.is_int = true;
+    r.i = {static_cast<int>(stdlib_idx_)};
+    r.r = {static_cast<double>(stdlib_idx_)};
+    return r;
+  }
   // fixed6 formats its argument in a message; elsewhere it is the value.
   if (e.name == "fixed6" && e.args.size() == 1) {
     Value v = eval(e.args[0]);
@@ -1909,6 +2072,8 @@ MirInterp MirInterp::function_scope(bool propto) {
   sub.refuse_propto_ = refuse_propto_;
   sub.model_types_ = model_types_;
   sub.stdlib_ = stdlib_;
+  sub.stdlib_any_empty_ = stdlib_any_empty_;
+  sub.stdlib_idx_ = stdlib_idx_;
   return sub;
 }
 

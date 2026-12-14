@@ -1,0 +1,321 @@
+// Lightweight stdlib-only primitives for 64-lane block math:
+//   - CompensatedSum (overflow-safe Knuth TwoSum + 64-lane chunk reduction)
+//   - Single 513-entry integer lgamma lookup table + lgamma_factorial
+//   - Branch-free polynomial primitives (madd, exp_normal, log_normal,
+//     log1p_unit) shared by WASM SIMD128 block helpers and fused_glm_math.hpp
+//
+// Zero Eigen, Boost, TBB, SUNDIALS, or Stan Math headers.
+#ifndef STANLI_BLOCK_MATH_PRIM_HPP
+#define STANLI_BLOCK_MATH_PRIM_HPP
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+
+// Portable auto-vectorization hint for independent 64-lane block loops: the
+// lanes are independent and the buffers do not overlap, which compilers cannot
+// prove; clang's cost model also declines width-2 loops with selects that pay.
+#ifndef STANLI_LANES
+#if defined(__clang__)
+#define STANLI_LANES _Pragma("clang loop vectorize(assume_safety)")
+#elif defined(__GNUC__)
+#define STANLI_LANES _Pragma("GCC ivdep")
+#else
+#define STANLI_LANES
+#endif
+#endif
+
+// Portable function attributes (safe on GCC, Clang, Emscripten, and MSVC).
+#ifndef STANLI_BLOCK_NOINLINE
+#if defined(__clang__) || defined(__GNUC__)
+#define STANLI_BLOCK_NOINLINE __attribute__((noinline))
+#define STANLI_BLOCK_ALWAYS_INLINE __attribute__((always_inline)) inline
+#elif defined(_MSC_VER)
+#define STANLI_BLOCK_NOINLINE __declspec(noinline)
+#define STANLI_BLOCK_ALWAYS_INLINE __forceinline
+#else
+#define STANLI_BLOCK_NOINLINE
+#define STANLI_BLOCK_ALWAYS_INLINE inline
+#endif
+#endif
+
+namespace stanli {
+namespace block_math {
+
+// Canonical 64-lane block width shared across emitted density kernels,
+// StanLIR-Core fallback emission, and FOR_BLOCK SIMD lowering.
+inline constexpr int kB = 64;
+
+// Canonical 64-lane 4xF64X2 interleaved plain fadd tree reduction, matching
+// stanlir_interp.cpp::chunk_reduce_64_plain and rust/stanli_jit/src/lower.rs
+// bit-for-bit.
+inline double chunk_reduce_64_plain(const double* buf) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  double s[8] = {-0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0};
+  for (int k = 0; k < kB; k += 8) {
+    for (int j = 0; j < 8; ++j) s[j] += buf[k + j];
+  }
+  const double s02 = s[0] + s[2];
+  const double s13 = s[1] + s[3];
+  const double s46 = s[4] + s[6];
+  const double s57 = s[5] + s[7];
+  const double sl0 = s02 + s46;
+  const double sl1 = s13 + s57;
+  return sl0 + sl1;
+}
+
+// Knuth two-sum exact rounding error of s = fl(a + b).
+STANLI_BLOCK_ALWAYS_INLINE double two_sum_err(double a, double b,
+                                              double s) noexcept {
+  const double b_part = s - a;
+  return (a - (s - b_part)) + (b - b_part);
+}
+
+// A sum with overflow-safe Knuth two-sum error term, added in order. The plain
+// sum alongside it decides once a term is not finite; a sum of one term is
+// that term, -0 and NaN payloads included. Includes cold scaled TwoSum error
+// recovery when |sum + x| is finite but unscaled two_sum_err overflows
+// (e.g. -0x1.8p971 + DBL_MAX), and 64-lane chunk-tree accumulation with cold
+// !isfinite scalar-order replay.
+struct CompensatedSum {
+  double sum = 0.0;
+  double error = 0.0;
+  double plain = 0.0;
+  int64_t n = 0;
+
+  void add(double x) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+    if (n++ == 0) {
+      sum = plain = x;
+      return;
+    }
+    const double s = sum + x;
+    if (std::isfinite(s)) {
+      double err = two_sum_err(sum, x, s);
+      if (!std::isfinite(err)) {
+        err = 2.0 * two_sum_err(0.5 * sum, 0.5 * x, 0.5 * s);
+      }
+      error += err;
+    }
+    sum = s;
+    plain += x;
+  }
+
+  void add_chunk_64(const double* buf) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+    const double cs = chunk_reduce_64_plain(buf);
+    if (std::isfinite(cs)) {
+      if (n == 0) {
+        sum = plain = cs;
+        n = 1;
+        return;
+      }
+      const double ns = sum + cs;
+      if (std::isfinite(ns)) {
+        double err = two_sum_err(sum, cs, ns);
+        if (!std::isfinite(err)) {
+          err = 2.0 * two_sum_err(0.5 * sum, 0.5 * cs, 0.5 * ns);
+        }
+        const double ne = error + err;
+        if (std::isfinite(ne)) {
+          sum = ns;
+          error = ne;
+          plain += cs;
+          ++n;
+          return;
+        }
+      }
+    }
+    for (int i = 0; i < kB; ++i) add(buf[i]);
+  }
+
+  void add_block(const double* buf, int nb) {
+    if (nb == kB) {
+      add_chunk_64(buf);
+      return;
+    }
+    for (int i = 0; i < nb; ++i) add(buf[i]);
+  }
+
+  double value() const {
+    if (n <= 1 || !std::isfinite(plain)) return plain;
+    return std::isfinite(sum) ? (sum + error) : sum;
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Shared branch-free polynomial primitives (WASM SIMD128 & portable scalar).
+// ---------------------------------------------------------------------------
+
+// A fused multiply-add where the hardware has one. Baseline x86-64 has none,
+// and std::fma is then a library call; the unfused form costs at most about
+// one more rounding in the polynomials.
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__FMA__)
+STANLI_BLOCK_ALWAYS_INLINE double madd(double a, double b, double c) noexcept {
+  return std::fma(a, b, c);
+}
+#else
+STANLI_BLOCK_ALWAYS_INLINE double madd(double a, double b, double c) noexcept {
+  return a * b + c;
+}
+#endif
+
+// exp(x) for |x| <= 700: range reduction by ln(2) + degree-13 Taylor
+// polynomial (truncation r^14 / 14! < 5e-18; <= 2 ULP total error with
+// Estrin evaluation on WASM SIMD128 and <= 1 ULP with Horner + FMA).
+STANLI_BLOCK_ALWAYS_INLINE double exp_normal(double x) noexcept {
+  constexpr double kInvLn2 = 1.44269504088896338700e+00;
+  // fdlibm's split of ln 2: kLn2Hi has 32 trailing zero bits, so k * kLn2Hi
+  // is exact for |k| < 2^20.
+  constexpr double kLn2Hi = 6.93147180369123816490e-01;
+  constexpr double kLn2Lo = 1.90821492927058770002e-10;
+  const double k = std::rint(x * kInvLn2);
+  const double r = (x - k * kLn2Hi) - k * kLn2Lo;
+#if defined(__wasm_simd128__)
+  // Estrin evaluation reduces serial dependency depth from 13 to 4 on f64x2
+  // (<= 2 ULP for exp, <= 3 ULP composed with log1p_unit; within k=20).
+  const double r2 = r * r;
+  const double r4 = r2 * r2;
+  const double r8 = r4 * r4;
+  const double p01 = 1.0 + r;
+  const double p23 = 0.5 + r * (1.0 / 6.0);
+  const double p45 = (1.0 / 24.0) + r * (1.0 / 120.0);
+  const double p67 = (1.0 / 720.0) + r * (1.0 / 5040.0);
+  const double p89 = (1.0 / 40320.0) + r * (1.0 / 362880.0);
+  const double p1011 = (1.0 / 3628800.0) + r * (1.0 / 39916800.0);
+  const double p1213 = (1.0 / 479001600.0) + r * (1.0 / 6227020800.0);
+  const double q03 = p01 + r2 * p23;
+  const double q47 = p45 + r2 * p67;
+  const double q811 = p89 + r2 * p1011;
+  const double p = (q03 + r4 * q47) + r8 * (q811 + r4 * p1213);
+#else
+  double p = 1.0 / 6227020800.0;
+  p = madd(p, r, 1.0 / 479001600.0);
+  p = madd(p, r, 1.0 / 39916800.0);
+  p = madd(p, r, 1.0 / 3628800.0);
+  p = madd(p, r, 1.0 / 362880.0);
+  p = madd(p, r, 1.0 / 40320.0);
+  p = madd(p, r, 1.0 / 5040.0);
+  p = madd(p, r, 1.0 / 720.0);
+  p = madd(p, r, 1.0 / 120.0);
+  p = madd(p, r, 1.0 / 24.0);
+  p = madd(p, r, 1.0 / 6.0);
+  p = madd(p, r, 0.5);
+  p = madd(p, r, 1.0);
+  p = madd(p, r, 1.0);
+#endif
+  const int64_t bits = (static_cast<int64_t>(k) + 1023) << 52;
+  double scale;
+  std::memcpy(&scale, &bits, sizeof scale);
+  return p * scale;
+}
+
+// fdlibm e_log.c minimax polynomial for positive normal x (<= 1 ULP).
+STANLI_BLOCK_ALWAYS_INLINE double log_normal(double x) noexcept {
+  constexpr double kLn2Hi = 6.93147180369123816490e-01;
+  constexpr double kLn2Lo = 1.90821492927058770002e-10;
+  constexpr double Lg1 = 6.666666666666735130e-01;
+  constexpr double Lg2 = 3.999999999940941908e-01;
+  constexpr double Lg3 = 2.857142874366239149e-01;
+  constexpr double Lg4 = 2.222219843214978396e-01;
+  constexpr double Lg5 = 1.818357216161805012e-01;
+  constexpr double Lg6 = 1.531383769920937332e-01;
+  constexpr double Lg7 = 1.479819860511658591e-01;
+  uint64_t ix;
+  std::memcpy(&ix, &x, sizeof ix);
+  // Reduce m to [sqrt(2)/2, sqrt(2)] without branches.
+  const int64_t k =
+      static_cast<int64_t>((ix + 0x00095f619980c433ULL) >> 52) - 1023;
+  const uint64_t mbits = ix - (static_cast<uint64_t>(k) << 52);
+  double m;
+  std::memcpy(&m, &mbits, sizeof m);
+  const double f = m - 1.0;
+  const double s = f / (2.0 + f);
+  const double z = s * s;
+  const double w = z * z;
+  const double t1 = w * (Lg2 + w * (Lg4 + w * Lg6));
+  const double t2 = z * (Lg1 + w * (Lg3 + w * (Lg5 + w * Lg7)));
+  const double R = t2 + t1;
+  const double hfsq = 0.5 * f * f;
+  const double dk = static_cast<double>(k);
+  return dk * kLn2Hi - ((hfsq - (s * (hfsq + R) + dk * kLn2Lo)) - f);
+}
+
+// log1p(u) for u in [0, 1]. fdlibm's s_log1p.c minimax polynomial (<= 1 ULP):
+// 1 + u is reduced to m * 2^k with m in [sqrt(2)/2, sqrt(2)), k in {0, 1}.
+STANLI_BLOCK_ALWAYS_INLINE double log1p_unit(double u) noexcept {
+  constexpr double kLn2Hi = 6.93147180369123816490e-01;
+  constexpr double kLn2Lo = 1.90821492927058770002e-10;
+  constexpr double kSqrt2 = 1.41421356237309514547e+00;
+  constexpr double Lp1 = 6.666666666666735130e-01;
+  constexpr double Lp2 = 3.999999999940941908e-01;
+  constexpr double Lp3 = 2.857142874366239149e-01;
+  constexpr double Lp4 = 2.222219843214978396e-01;
+  constexpr double Lp5 = 1.818357216161805012e-01;
+  constexpr double Lp6 = 1.531383769920937332e-01;
+  constexpr double Lp7 = 1.479819860511658591e-01;
+  const double u1 = 1.0 + u;
+  const bool big = u1 >= kSqrt2;
+  const double k = big ? 1.0 : 0.0;
+  // u1 - 1 is exact (Sterbenz), and so is u - (u1 - 1): it is the rounding
+  // error of 1 + u.
+  const double c = big ? (u - (u1 - 1.0)) / u1 : 0.0;
+  const double f = big ? 0.5 * u1 - 1.0 : u;
+  const double hfsq = 0.5 * f * f;
+  const double s = f / (2.0 + f);
+  const double z = s * s;
+#if defined(__wasm_simd128__)
+  const double w = z * z;
+  const double t1 = w * (Lp2 + w * (Lp4 + w * Lp6));
+  const double t2 = z * (Lp1 + w * (Lp3 + w * (Lp5 + w * Lp7)));
+  const double R = t2 + t1;
+#else
+  const double R =
+      z * (Lp1 +
+           z * (Lp2 + z * (Lp3 + z * (Lp4 + z * (Lp5 + z * (Lp6 + z * Lp7))))));
+#endif
+  // With k = 0 and c = 0 this is fdlibm's f - (hfsq - s * (hfsq + R)).
+  return k * kLn2Hi - ((hfsq - (s * (hfsq + R) + (k * kLn2Lo + c))) - f);
+}
+
+// ---------------------------------------------------------------------------
+// Single 513-entry integer lgamma lookup table: table[k] = lgamma(k) for
+// k = 1..512, table[0] = +inf.
+// ---------------------------------------------------------------------------
+
+inline constexpr int kLgammaIntTableN = 513;
+
+inline const double* lgamma_int_table() noexcept {
+  struct Table {
+    double v[kLgammaIntTableN];
+  };
+  static const Table kLgammaIntTable = []() {
+    Table t{};
+    t.v[0] = std::numeric_limits<double>::infinity();
+    for (int k = 1; k < kLgammaIntTableN; ++k)
+      t.v[k] = std::lgamma(static_cast<double>(k));
+    return t;
+  }();
+  return kLgammaIntTable.v;
+}
+
+// lgamma(y + 1) = log(y!) for non-negative integer y, backed by
+// lgamma_int_table(). Checks bounds before adding 1 so INT_MAX cannot
+// trigger signed integer overflow.
+inline double lgamma_factorial(int y) noexcept {
+  if (y >= 0 && y < kLgammaIntTableN - 1)
+    return lgamma_int_table()[static_cast<size_t>(y + 1)];
+  return std::lgamma(static_cast<double>(y) + 1.0);
+}
+
+}  // namespace block_math
+}  // namespace stanli
+
+#endif
