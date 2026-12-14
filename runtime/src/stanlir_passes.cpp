@@ -6644,25 +6644,100 @@ bool provably_bounded_for_scale(const Module& m, const FnInfo& I, ValueId v,
   return std::isfinite(bound) && (bound * scale <= kMaxSafeScaledAbs);
 }
 
+}  // namespace
+
+namespace pass_detail {
+
+static double bounded_max_abs_rec(const Module& m, const FnInfo& I, ValueId v,
+                                  int depth) {
+  const double b = derive_facts(m, I, v, kMaxAbs).max_abs;
+  if (std::isfinite(b)) return b;
+  if (depth >= 8) return INFINITY;
+  const OpId d_id = I.def(v);
+  if (!d_id.valid()) return INFINITY;
+  const Op op = m.op(d_id);
+  if (op.kind == OpKind::Cast && (CastOp)op.sub == CastOp::ToF64 &&
+      op.n_in == 1) {
+    const Elem e = m.type(m.in(op, 0)).elem;
+    if (e == Elem::I1) return 1.0;
+    if (e == Elem::I32) return 2147483648.0;
+  }
+  if (op.kind == OpKind::Select && op.n_in == 3) {
+    const double a = bounded_max_abs_rec(m, I, m.in(op, 1), depth + 1);
+    const double c = bounded_max_abs_rec(m, I, m.in(op, 2), depth + 1);
+    return (std::isfinite(a) && std::isfinite(c)) ? std::max(a, c) : INFINITY;
+  }
+  if (op.kind == OpKind::If && op.n_regions == 2) {
+    int slot = -1;
+    for (int j = 0; j < op.n_out; ++j)
+      if (m.out(op, j) == v) slot = j;
+    if (slot >= 0) {
+      const auto y0 = yield_of(m, m.region(op.region_id(0)));
+      const auto y1 = yield_of(m, m.region(op.region_id(1)));
+      if (y0 && y1 && slot < y0->n_in && slot < y1->n_in) {
+        const double a =
+            bounded_max_abs_rec(m, I, m.in(*y0, slot), depth + 1);
+        const double c =
+            bounded_max_abs_rec(m, I, m.in(*y1, slot), depth + 1);
+        return (std::isfinite(a) && std::isfinite(c)) ? std::max(a, c)
+                                                      : INFINITY;
+      }
+    }
+  }
+  if (op.kind == OpKind::Unary && op.n_in == 1 &&
+      ((UnaryOp)op.sub == UnaryOp::Neg || (UnaryOp)op.sub == UnaryOp::Fabs)) {
+    return bounded_max_abs_rec(m, I, m.in(op, 0), depth + 1);
+  }
+  if (op.kind == OpKind::Binary && op.n_in == 2) {
+    const auto bo = (BinaryOp)op.sub;
+    if (bo == BinaryOp::Add || bo == BinaryOp::Sub) {
+      const double a = bounded_max_abs_rec(m, I, m.in(op, 0), depth + 1);
+      const double c = bounded_max_abs_rec(m, I, m.in(op, 1), depth + 1);
+      return (std::isfinite(a) && std::isfinite(c)) ? (a + c) : INFINITY;
+    }
+    if (bo == BinaryOp::Mul) {
+      const double a = bounded_max_abs_rec(m, I, m.in(op, 0), depth + 1);
+      const double c = bounded_max_abs_rec(m, I, m.in(op, 1), depth + 1);
+      return (std::isfinite(a) && std::isfinite(c)) ? (a * c) : INFINITY;
+    }
+    if (bo == BinaryOp::Fmin) {
+      double hi = 0.0;
+      if (const_scalar(m, I, m.in(op, 1), &hi) && std::isfinite(hi)) {
+        const OpId a_id = I.def(m.in(op, 0));
+        double lo = 0.0;
+        if (a_id.valid() && m.op(a_id).kind == OpKind::Binary &&
+            (BinaryOp)m.op(a_id).sub == BinaryOp::Fmax &&
+            const_scalar(m, I, m.in(m.op(a_id), 1), &lo) && std::isfinite(lo))
+          return std::max(std::abs(lo), std::abs(hi));
+      }
+    }
+  }
+  return INFINITY;
+}
+
+bool reduction_terms_reorder_safe(const Module& m, const FnInfo& I,
+                                  const std::vector<ValueId>& terms,
+                                  int64_t N) {
+  if (N <= 1 || terms.empty()) return true;
+  const double scale = (double)N * (double)terms.size();
+  for (ValueId term : terms) {
+    const double b = bounded_max_abs_rec(m, I, term, 0);
+    if (!std::isfinite(b) || b * scale > kMaxSafeScaledAbs) return false;
+  }
+  return true;
+}
+
 int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
-                                const PassOptions& opt, PassStats* stats,
-                                int64_t* eval_ops) {
+                                const PassOptions& /*opt*/, PassStats* stats,
+                                const FnInfo& I, const StageMap& stage,
+                                LoopDataSliceEvaluator& slice_ev) {
   static constexpr int64_t kMaxFoldTrips = int64_t{1} << 20;
-  static constexpr int64_t kMaxTotalEvals = int64_t{8} << 20;
   static constexpr size_t kMaxFlattenLeaves = 64;
   static constexpr size_t kMaxTreeVisits = 256;
 
-  if (*eval_ops >= kMaxTotalEvals) return 0;
+  PrepEvalBudget& budget = slice_ev.budget();
+  if (budget.eval_exhausted()) return 0;
 
-  const double* data = opt.data_ptr;
-  int64_t data_size = opt.data_size;
-  if (!data && !m.data_pool.empty()) {
-    data = m.data_pool.data();
-    data_size = (int64_t)m.data_pool.size();
-  }
-
-  const FnInfo I = analyze(m, fn_idx);
-  const StageMap stage(m, fn_idx);
   const RegionId fn_body = m.functions[fn_idx].body;
 
   enum class TreeNodeKind : uint8_t { Leaf, Add, Sub, Neg };
@@ -6702,160 +6777,13 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
     int folded_terms = 0;
   };
 
-  struct DataEvalSummary {
-    bool ok = false;
-    bool all_finite = true;
-    bool all_zero = true;
-    bool any_zero = false;
-    bool any_pos = false;
-    bool any_neg = false;
-    bool first_true = false;
-    int64_t true_count = 0;
-    double sum = 0.0;
-    double comp = 0.0;
-    double sum_abs = 0.0;
-    double max_abs = 0.0;
-  };
+  using DataEvalSummary = LoopDataEvalSummary;
 
   vector<LoopPlan> plans;
   {
-    std::unique_ptr<FoldEvaluator> ev;
-    const auto ensure_ev = [&]() -> FoldEvaluator& {
-      if (!ev) {
-        const vector<OpId> top_ops = m.region(fn_body).ops;
-        ev = std::make_unique<FoldEvaluator>(m, data, top_ops, eval_ops);
-      }
-      return *ev;
-    };
-
-    const auto eval_data_expr = [&](ValueId target, RegionId body_r, ValueId iv,
-                                    int64_t lo, int64_t N) -> DataEvalSummary {
-      static constexpr size_t kMaxSliceOps = 256;
-      DataEvalSummary res;
-      if (len(m, target) != 1 || stage.of(target).kind == Stage::Gradient)
-        return res;
-      // Check remaining eval_ops budget BEFORE collecting the backward slice.
-      if (*eval_ops + N > kMaxTotalEvals) return res;
-      // Iteratively collect topological backward slice of `target`, capped at
-      // kMaxSliceOps to bound compile-time work on deep pure-data chains.
-      vector<OpId> outer_ops;
-      vector<OpId> inner_ops;
-      std::unordered_set<uint32_t> visited;
-      struct SliceFrame {
-        ValueId v{};
-        bool expanded = false;
-      };
-      static constexpr size_t kMaxSliceSteps = kMaxSliceOps * 4;
-      size_t slice_steps = 0;
-      vector<SliceFrame> work;
-      work.push_back({target, false});
-      while (!work.empty()) {
-        if (++slice_steps > kMaxSliceSteps || work.size() > kMaxSliceOps)
-          return res;
-        const SliceFrame fr = work.back();
-        work.pop_back();
-        if (fr.expanded) {
-          const OpId d_id = I.def(fr.v);
-          const RegionId dr = I.region_of(fr.v);
-          if (dr.valid() && I.within(dr, body_r))
-            inner_ops.push_back(d_id);
-          else
-            outer_ops.push_back(d_id);
-          continue;
-        }
-        if (!visited.insert(fr.v.v).second) continue;
-        if (visited.size() > kMaxSliceOps) return res;
-        const OpId d_id = I.def(fr.v);
-        if (!d_id.valid()) {
-          if (fr.v != iv) return res;
-          continue;
-        }
-        const Op d = m.op(d_id);
-        if (d.kind == OpKind::Arg) {
-          if (!data || (int64_t)d.aux + len(m, fr.v) > data_size) return res;
-          work.push_back({fr.v, true});
-          continue;
-        }
-        if (d.kind == OpKind::Const) {
-          work.push_back({fr.v, true});
-          continue;
-        }
-        if (d.n_regions != 0 || !pure_kind(m, d) ||
-            (d.flags & kMayThrow) != 0 ||
-            stage.of(fr.v).kind == Stage::Gradient) {
-          return res;
-        }
-        if (work.size() + 1 + (size_t)d.n_in > kMaxSliceOps) return res;
-        work.push_back({fr.v, true});
-        for (int k = d.n_in - 1; k >= 0; --k) {
-          work.push_back({m.in(d, k), false});
-        }
-      }
-
-      const int64_t est_evals =
-          (int64_t)outer_ops.size() +
-          N * std::max<int64_t>(1, (int64_t)inner_ops.size());
-      if (*eval_ops + est_evals > kMaxTotalEvals) return res;
-
-      FoldEvaluator& fe = ensure_ev();
-      for (OpId oi : outer_ops) {
-        if (!fe.run_one(oi)) return res;
-      }
-
-      // Debit trip-loop cost before running even when inner_ops is empty.
-      if (inner_ops.empty()) *eval_ops += N;
-
-      // Neumaier compensated sum across iv = lo..hi.
-      double sum = 0.0;
-      double comp = 0.0;
-      double sum_abs = 0.0;
-      for (int64_t t = 0; t < N; ++t) {
-        const double iv_val = (double)(lo + t);
-        fe.set(iv, &iv_val);
-        for (OpId oi : inner_ops) {
-          if (!fe.run_one(oi)) return res;
-        }
-        const double val = *fe.value(target);
-        if (!std::isfinite(val)) {
-          res.all_finite = false;
-        } else {
-          if (val == 0.0)
-            res.any_zero = true;
-          else
-            res.all_zero = false;
-          if (val > 0.0) res.any_pos = true;
-          if (val < 0.0) res.any_neg = true;
-          const double aval = std::abs(val);
-          res.max_abs = std::max(res.max_abs, aval);
-          sum_abs += aval;
-          const double next = sum + val;
-          if (std::abs(sum) >= aval)
-            comp += (sum - next) + val;
-          else
-            comp += (val - next) + sum;
-          sum = next;
-        }
-        if (val != 0.0) {
-          ++res.true_count;
-          if (t == 0) res.first_true = true;
-        }
-      }
-      const double sum_hi = sum + comp;
-      double sum_lo = 0.0;
-      if (std::isfinite(sum_hi) && std::isfinite(sum) && std::isfinite(comp)) {
-        sum_lo = (std::abs(sum) >= std::abs(comp)) ? ((sum - sum_hi) + comp)
-                                                   : ((comp - sum_hi) + sum);
-        if (!std::isfinite(sum_lo)) sum_lo = 0.0;
-      }
-      res.sum = sum_hi;
-      res.comp = sum_lo;
-      res.sum_abs = sum_abs;
-      res.ok = true;
-      return res;
-    };
 
     for (OpId li : I.ops) {
-      if (*eval_ops >= kMaxTotalEvals) break;
+      if (budget.eval_exhausted()) break;
       const Op loop = m.op(li);
       int64_t lo = 0, hi = -1;
       if (loop.kind != OpKind::For || loop.n_out != 0 ||
@@ -6928,7 +6856,7 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
           continue;
         }
         te.orig_unbounded = !provably_bounded_for_scale(m, I, root, (double)N);
-        if (*eval_ops >= kMaxTotalEvals) {
+        if (budget.eval_exhausted()) {
           entries.push_back(std::move(te));
           continue;
         }
@@ -7063,7 +6991,7 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
                 const ValueId d_val = a_inv ? b : a;
                 const ValueId inv = a_inv ? a : b;
                 const DataEvalSummary ds =
-                    eval_data_expr(d_val, body_r, iv, lo, N);
+                    slice_ev.eval_scalar_summary(d_val, body_r, iv, lo, N);
                 const bool inv_finite = provably_finite(m, I, inv);
                 const bool same_sign = !(ds.any_pos && ds.any_neg);
                 const bool sign_safe =
@@ -7137,7 +7065,8 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
                 f64(m, m.in(def, 1))) {
               const ValueId a = m.in(def, 0), b = m.in(def, 1);
               if (!is_loop_inv(a) && is_loop_inv(b)) {
-                const DataEvalSummary ds = eval_data_expr(a, body_r, iv, lo, N);
+                const DataEvalSummary ds =
+                    slice_ev.eval_scalar_summary(a, body_r, iv, lo, N);
                 const bool same_sign = !(ds.any_pos && ds.any_neg);
                 const bool bound_safe =
                     std::isfinite(ds.sum_abs) &&
@@ -7216,7 +7145,7 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
               const ValueId inv_t = m.in(def, 1);
               const ValueId inv_f = m.in(def, 2);
               const DataEvalSummary cs =
-                  eval_data_expr(cond, body_r, iv, lo, N);
+                  slice_ev.eval_scalar_summary(cond, body_r, iv, lo, N);
               if (cs.ok) {
                 const int64_t k_t = cs.true_count;
                 const int64_t k_f = N - k_t;
@@ -7246,7 +7175,8 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
 
           // Rule D: pure Stage::Data leaf +/- d(iv).
           if (stage.of(t).kind != Stage::Gradient) {
-            const DataEvalSummary ds = eval_data_expr(t, body_r, iv, lo, N);
+            const DataEvalSummary ds =
+                slice_ev.eval_scalar_summary(t, body_r, iv, lo, N);
             const bool same_sign = !(ds.any_pos && ds.any_neg);
             const bool bound_safe =
                 std::isfinite(ds.sum_abs) && ds.sum_abs <= kMaxSafeScaledAbs;
@@ -7407,9 +7337,10 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
 
       if (plan.folded_terms > 0) plans.push_back(std::move(plan));
     }
-  }  // FoldEvaluator destroyed here before mutating Module.
+  }
 
   if (plans.empty()) return 0;
+  slice_ev.reset();
 
   auto scalar_f64 = [](bool is_var) {
     Type t = Type::scalar(Elem::F64);
@@ -7617,8 +7548,6 @@ std::pair<ValueId, ValueId> emit_twosum_step(Builder& b, ValueId sum,
 //   body.args = (iv, sum, comp), Yield(s, new_comp)
 // where `s = sum + term`, `new_comp = comp + Select(|s| < +inf, e, 0.0)`,
 // and neither `sum` nor `comp` has any other uses in the loop.
-}  // namespace
-namespace pass_detail {
 bool match_twosum_carried_loop(const Module& m, const FnInfo& I, const Op& loop,
                                RegionId body_r, ValueId* sum_arg,
                                ValueId* comp_arg, ValueId* term_out,
@@ -7739,17 +7668,14 @@ bool match_twosum_carried_loop(const Module& m, const FnInfo& I, const Op& loop,
   if (y_comp_out) *y_comp_out = y_comp;
   return true;
 }
-}  // namespace pass_detail
-namespace {
-
 // Collapses pure scalar-carried additive For(lo, hi, {init}) or 2-carried
 // Knuth TwoSum For(lo, hi, {init_sum, init_comp}) loops whose per-trip
 // increment `term` is loop-invariant (e.g. after data-partitioning a
 // value-returning `bernoulli_lpmf(y | p_scalar)` into y==1 / y==0 loops) into
 // O(1) `init + N * term` (or TwoSum of `(init_sum, init_comp)` + `N * term`).
 int fold_carried_add_invariant_loops(Module& m, uint32_t fn_idx,
-                                     PassStats* stats) {
-  const FnInfo I = analyze(m, fn_idx);
+                                     PassStats* stats, const FnInfo& I,
+                                     LoopDataSliceEvaluator* slice_ev) {
   const RegionId fn_body = m.functions[fn_idx].body;
 
   struct CarriedPlan {
@@ -7842,6 +7768,7 @@ int fold_carried_add_invariant_loops(Module& m, uint32_t fn_idx,
     touched_parents.insert(parent_r.v);
   }
   if (plans.empty()) return 0;
+  if (slice_ev) slice_ev->reset();
 
   std::unordered_map<uint32_t, const CarriedPlan*> by_loop;
   for (const auto& p : plans) by_loop[p.loop_oi.v] = &p;
@@ -7899,26 +7826,15 @@ int fold_carried_add_invariant_loops(Module& m, uint32_t fn_idx,
 //   OR_{iv} (INV && DATA(iv)) == INV && (OR_{iv} DATA(iv)).
 // Evaluates the data-only conjunction across iv = lo..hi at prep time and
 // replaces the O(N) loop with an O(1) boolean expression.
-int fold_bool_or_reduction_loops(Module& m, uint32_t fn_idx,
-                                 const PassOptions& opt, PassStats* stats,
-                                 int64_t* eval_ops) {
+int fold_bool_or_reduction_loops(Module& m, const PassOptions& /*opt*/,
+                                 PassStats* stats, const FnInfo& I,
+                                 const StageMap& stage,
+                                 LoopDataSliceEvaluator& slice_ev) {
   static constexpr int64_t kMaxFoldTrips = int64_t{1} << 20;
-  static constexpr int64_t kMaxTotalEvals = int64_t{8} << 20;
-  static constexpr size_t kMaxSliceOps = 256;
   static constexpr size_t kMaxTerms = 32;
 
-  if (*eval_ops >= kMaxTotalEvals) return 0;
-
-  const double* data = opt.data_ptr;
-  int64_t data_size = opt.data_size;
-  if (!data && !m.data_pool.empty()) {
-    data = m.data_pool.data();
-    data_size = (int64_t)m.data_pool.size();
-  }
-
-  const FnInfo I = analyze(m, fn_idx);
-  const StageMap stage(m, fn_idx);
-  const RegionId fn_body = m.functions[fn_idx].body;
+  PrepEvalBudget& budget = slice_ev.budget();
+  if (budget.eval_exhausted()) return 0;
 
   struct OrPlan {
     OpId loop_oi{};
@@ -7932,110 +7848,9 @@ int fold_bool_or_reduction_loops(Module& m, uint32_t fn_idx,
   std::unordered_set<uint32_t> touched_parents;
 
   {
-    std::unique_ptr<FoldEvaluator> ev;
-    const auto ensure_ev = [&]() -> FoldEvaluator& {
-      if (!ev) {
-        const vector<OpId> top_ops = m.region(fn_body).ops;
-        ev = std::make_unique<FoldEvaluator>(m, data, top_ops, eval_ops);
-      }
-      return *ev;
-    };
-
-    auto eval_any_data_conj = [&](const vector<ValueId>& data_cs,
-                                  RegionId body_r, ValueId iv, int64_t lo,
-                                  int64_t N, bool* any_true) -> bool {
-      *any_true = false;
-      if (*eval_ops + N > kMaxTotalEvals) return false;
-      vector<OpId> outer_ops;
-      vector<OpId> inner_ops;
-      std::unordered_set<uint32_t> visited;
-      struct SliceFrame {
-        ValueId v{};
-        bool expanded = false;
-      };
-      static constexpr size_t kMaxSliceSteps = kMaxSliceOps * 4;
-      size_t slice_steps = 0;
-      vector<SliceFrame> work;
-      for (ValueId target : data_cs) {
-        if (len(m, target) != 1 || stage.of(target).kind == Stage::Gradient)
-          return false;
-        work.push_back({target, false});
-      }
-      while (!work.empty()) {
-        if (++slice_steps > kMaxSliceSteps || work.size() > kMaxSliceOps)
-          return false;
-        const SliceFrame fr = work.back();
-        work.pop_back();
-        if (fr.expanded) {
-          const OpId d_id = I.def(fr.v);
-          const RegionId dr = I.region_of(fr.v);
-          if (dr.valid() && I.within(dr, body_r))
-            inner_ops.push_back(d_id);
-          else
-            outer_ops.push_back(d_id);
-          continue;
-        }
-        if (!visited.insert(fr.v.v).second) continue;
-        if (visited.size() > kMaxSliceOps) return false;
-        const OpId d_id = I.def(fr.v);
-        if (!d_id.valid()) {
-          if (fr.v != iv) return false;
-          continue;
-        }
-        const Op d = m.op(d_id);
-        if (d.kind == OpKind::Arg) {
-          if (!data || (int64_t)d.aux + len(m, fr.v) > data_size) return false;
-          work.push_back({fr.v, true});
-          continue;
-        }
-        if (d.kind == OpKind::Const) {
-          work.push_back({fr.v, true});
-          continue;
-        }
-        if (d.n_regions != 0 || !pure_kind(m, d) ||
-            (d.flags & kMayThrow) != 0 ||
-            stage.of(fr.v).kind == Stage::Gradient) {
-          return false;
-        }
-        if (work.size() + 1 + (size_t)d.n_in > kMaxSliceOps) return false;
-        work.push_back({fr.v, true});
-        for (int k = d.n_in - 1; k >= 0; --k)
-          work.push_back({m.in(d, k), false});
-      }
-
-      const int64_t est_evals =
-          (int64_t)outer_ops.size() +
-          N * std::max<int64_t>(1, (int64_t)inner_ops.size());
-      if (*eval_ops + est_evals > kMaxTotalEvals) return false;
-
-      FoldEvaluator& fe = ensure_ev();
-      for (OpId oi : outer_ops) {
-        if (!fe.run_one(oi)) return false;
-      }
-      if (inner_ops.empty()) *eval_ops += N;
-      for (int64_t t = 0; t < N; ++t) {
-        const double iv_val = (double)(lo + t);
-        fe.set(iv, &iv_val);
-        for (OpId oi : inner_ops) {
-          if (!fe.run_one(oi)) return false;
-        }
-        bool all_t = true;
-        for (ValueId target : data_cs) {
-          if (*fe.value(target) == 0.0) {
-            all_t = false;
-            break;
-          }
-        }
-        if (all_t) {
-          *any_true = true;
-          return true;
-        }
-      }
-      return true;
-    };
 
     for (OpId li : I.ops) {
-      if (*eval_ops >= kMaxTotalEvals) break;
+      if (budget.eval_exhausted()) break;
       const Op loop = m.op(li);
       int64_t lo = 0, hi = -1;
       if (loop.kind != OpKind::For || loop.n_out != 1 || loop.n_in != 3 ||
@@ -8164,7 +7979,8 @@ int fold_bool_or_reduction_loops(Module& m, uint32_t fn_idx,
         if (!ok) break;
         if (!data_cs.empty()) {
           bool any_true = false;
-          if (!eval_any_data_conj(data_cs, body_r, iv, lo, N, &any_true)) {
+          if (!slice_ev.eval_any_conjunction(data_cs, body_r, iv, lo, N,
+                                             &any_true)) {
             ok = false;
             break;
           }
@@ -8180,9 +7996,10 @@ int fold_bool_or_reduction_loops(Module& m, uint32_t fn_idx,
       plans.push_back(std::move(plan));
       touched_parents.insert(parent_r.v);
     }
-  }  // Destroy FoldEvaluator before mutating Module.
+  }
 
   if (plans.empty()) return 0;
+  slice_ev.reset();
 
   std::unordered_map<uint32_t, const OrPlan*> by_loop;
   for (const auto& p : plans) by_loop[p.loop_oi.v] = &p;
@@ -8250,28 +8067,21 @@ int fold_bool_or_reduction_loops(Module& m, uint32_t fn_idx,
   return (int)plans.size();
 }
 
-}  // namespace
+}  // namespace pass_detail
 
 int pass_fold_loop_target_terms(Module& m, uint32_t fn_idx,
                                 const PassOptions& opt, PassStats* stats,
                                 int64_t* total_eval_ops) {
-  if (fn_idx >= m.functions.size()) return 0;
-  const FunctionRole role = m.functions[fn_idx].role;
-  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
-      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
-    return 0;
-  int64_t local_eval_ops = 0;
-  int64_t* eval_ops = total_eval_ops ? total_eval_ops : &local_eval_ops;
-  int total = 0;
-  for (int round = 0; round < 2; ++round) {
-    int n = fold_loop_target_terms_once(m, fn_idx, opt, stats, eval_ops);
-    n += fold_carried_add_invariant_loops(m, fn_idx, stats);
-    n += fold_bool_or_reduction_loops(m, fn_idx, opt, stats, eval_ops);
-    if (n == 0) break;
-    total += n;
-    pass_dce_and_cleanup(m, fn_idx, stats);
-  }
-  return total;
+  PrepEvalBudget budget;
+  if (total_eval_ops) budget.eval_ops = *total_eval_ops;
+  StagedLoopEvalOptions sopt;
+  sopt.fold_target_terms = true;
+  sopt.fold_carried_add_inv = true;
+  sopt.fold_bool_or = true;
+  const StagedLoopEvalResult res =
+      run_staged_loop_partial_eval(m, fn_idx, opt, sopt, &budget, stats);
+  if (total_eval_ops) *total_eval_ops = budget.eval_ops;
+  return res.target_fold_rewrites;
 }
 
 int pass_guard_inv_target_loops(Module& m, uint32_t fn_idx, PassStats* stats) {

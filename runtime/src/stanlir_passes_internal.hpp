@@ -5,6 +5,7 @@
 
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_passes.hpp>
+#include <stanli/stanlir_stage.hpp>
 
 #include <algorithm>
 #include <climits>
@@ -526,6 +527,155 @@ bool op_may_throw_at(const Module& m, const FnInfo& I, const Op& op, OpId at,
 OpId clone_op(Module& m, OpId oi, std::unordered_map<uint32_t, ValueId>& vmap);
 bool is_hoistable_unary_kernel(const KernelSite& s, int64_t u_len);
 ValueId inline_const_i1(Builder& b, bool v);
+
+// Cumulative preparation-time budget shared across loop-data partial
+// evaluation, data-guard partitioning, loop data-reduction folding, and
+// multi-shape trace recording (`pass_loop_data_tables`).
+struct PrepEvalBudget {
+  static constexpr int64_t kDefaultMaxEvalOps = int64_t{8} << 20;
+  static constexpr int64_t kDefaultMaxTableBytes = int64_t{4} << 20;
+  static constexpr int64_t kDefaultRecordMaxEvalOps = int64_t{1} << 24;
+  static constexpr int64_t kDefaultRecordMaxTableBytes = int64_t{64} << 20;
+
+  int64_t eval_ops = 0;
+  int64_t record_eval_ops = 0;
+  int64_t table_bytes = 0;
+  int64_t record_table_bytes = 0;
+  int64_t max_eval_ops = kDefaultMaxEvalOps;
+  int64_t max_table_bytes = kDefaultMaxTableBytes;
+  int64_t record_max_eval_ops = kDefaultRecordMaxEvalOps;
+  int64_t record_max_table_bytes = kDefaultRecordMaxTableBytes;
+
+  bool eval_exhausted() const { return eval_ops >= max_eval_ops; }
+  bool can_eval(int64_t n) const {
+    return n >= 0 && eval_ops <= max_eval_ops - n;
+  }
+  bool can_table(int64_t bytes) const {
+    return bytes >= 0 && table_bytes <= max_table_bytes - bytes;
+  }
+};
+
+struct LoopDataSlice {
+  std::vector<OpId> outer_ops;
+  std::vector<OpId> inner_ops;
+};
+
+struct LoopDataEvalSummary {
+  bool ok = false;
+  bool all_finite = true;
+  bool all_zero = true;
+  bool any_zero = false;
+  bool any_pos = false;
+  bool any_neg = false;
+  bool first_true = false;
+  int64_t true_count = 0;
+  double sum = 0.0;
+  double comp = 0.0;
+  double sum_abs = 0.0;
+  double max_abs = 0.0;
+};
+
+// Reusable backward-slice collector and FoldEvaluator driver for pure data
+// expressions inside counted For loops. Caches evaluated `outer_ops` across
+// slices and charges a shared `PrepEvalBudget`.
+class LoopDataSliceEvaluator {
+ public:
+  static constexpr size_t kDefaultMaxSliceOps = 256;
+
+  LoopDataSliceEvaluator(Module& m, uint32_t fn_idx, const FnInfo& I,
+                         const StageMap& stage, const PassOptions& opt,
+                         PrepEvalBudget* budget);
+  LoopDataSliceEvaluator(const LoopDataSliceEvaluator&) = delete;
+  LoopDataSliceEvaluator& operator=(const LoopDataSliceEvaluator&) = delete;
+  ~LoopDataSliceEvaluator();
+
+  // Release FoldEvaluator before mutating `m`.
+  void reset();
+
+  bool collect_slice(const std::vector<ValueId>& roots, RegionId body_r,
+                     ValueId iv, LoopDataSlice* out,
+                     size_t max_slice_ops = kDefaultMaxSliceOps) const;
+
+  LoopDataEvalSummary eval_scalar_summary(ValueId root, RegionId body_r,
+                                          ValueId iv, int64_t lo, int64_t N);
+
+  bool eval_any_conjunction(const std::vector<ValueId>& roots, RegionId body_r,
+                            ValueId iv, int64_t lo, int64_t N, bool* any_true);
+
+  bool eval_partition(ValueId cond, RegionId body_r, ValueId iv, int64_t lo,
+                      int64_t N, std::vector<int32_t>* idx_true,
+                      std::vector<int32_t>* idx_false);
+
+  PrepEvalBudget& budget() { return *budget_; }
+  const PrepEvalBudget& budget() const { return *budget_; }
+
+ private:
+  FoldEvaluator& ensure_ev();
+  bool check_and_eval_outer(const std::vector<OpId>& outer_ops,
+                            int64_t inner_cost);
+
+  Module& m_;
+  uint32_t fn_;
+  const FnInfo& I_;
+  const StageMap& stage_;
+  const double* data_ = nullptr;
+  int64_t data_size_ = 0;
+  PrepEvalBudget* budget_ = nullptr;
+  std::unique_ptr<FoldEvaluator> ev_;
+  std::vector<uint8_t> outer_done_;
+  std::vector<uint8_t> outer_failed_;
+};
+
+struct StagedLoopEvalOptions {
+  bool hoist_and_spec = false;
+  bool partition_selects = false;
+  bool fold_target_terms = false;
+  bool fold_carried_add_inv = false;
+  bool fold_bool_or = false;
+  int max_rounds = 2;
+};
+
+struct StagedLoopEvalResult {
+  int hoist_and_spec_rewrites = 0;
+  int partition_rewrites = 0;
+  int target_fold_rewrites = 0;
+};
+
+int loop_data_tables_with_budget(Module& m, uint32_t fn_idx,
+                                 const PassOptions& opt,
+                                 const LoopTableOptions& topt, PassStats* stats,
+                                 PrepEvalBudget* budget);
+
+int partition_data_select_loops_once(Module& m, uint32_t fn_idx,
+                                     const PassOptions& opt, PassStats* stats,
+                                     const FnInfo& I, const StageMap& stage,
+                                     LoopDataSliceEvaluator& slice_ev);
+
+// Whether reordering N additive terms (e.g. partitioning a loop into
+// true/false index subsets) cannot overflow a finite sum into +/-Inf:
+// every term has a provable finite bound with N * |terms| * max_abs <=
+// kMaxSafeScaledAbs.
+bool reduction_terms_reorder_safe(const Module& m, const FnInfo& I,
+                                  const std::vector<ValueId>& terms, int64_t N);
+
+int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
+                                const PassOptions& opt, PassStats* stats,
+                                const FnInfo& I, const StageMap& stage,
+                                LoopDataSliceEvaluator& slice_ev);
+
+int fold_carried_add_invariant_loops(
+    Module& m, uint32_t fn_idx, PassStats* stats, const FnInfo& I,
+    LoopDataSliceEvaluator* slice_ev = nullptr);
+
+int fold_bool_or_reduction_loops(Module& m, const PassOptions& opt,
+                                 PassStats* stats, const FnInfo& I,
+                                 const StageMap& stage,
+                                 LoopDataSliceEvaluator& slice_ev);
+
+StagedLoopEvalResult run_staged_loop_partial_eval(
+    Module& m, uint32_t fn_idx, const PassOptions& opt,
+    const StagedLoopEvalOptions& sopt, PrepEvalBudget* budget,
+    PassStats* stats = nullptr);
 
 }  // namespace pass_detail
 

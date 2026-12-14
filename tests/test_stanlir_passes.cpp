@@ -4690,8 +4690,8 @@ void test_codex_adversarial_and_edge_cases() {
         },
         {});
     LoopTableOptions tight;
-    // Enough for one 4-trip copy loop (~12-16 evals), not two.
-    tight.max_evals = 20;
+    // Enough for 6 Const loads + one 4-trip copy loop (~22 evals), not two.
+    tight.max_evals = 24;
     const Prog p = recorded(before, nullptr, tight);
     expect_count("shared max_evals: only 1 of 2 collapsed",
                  count(p, OpKind::For), 1);
@@ -13891,8 +13891,12 @@ void test_inline_value_returning_vec_stdlib() {
             const ValueId f = b.emit1(OpKind::Extract, 0, {flag, iv},
                                       Type::scalar(Elem::I32));
             const ValueId cond = b.cmp(CmpOp::Eq, f, b.constant_i32(1));
-            const ValueId xi =
+            const ValueId xi_raw =
                 b.emit1(OpKind::Extract, 0, {x, iv}, Type::scalar(Elem::F64));
+            const ValueId xi = b.binary(
+                BinaryOp::Fmin,
+                b.binary(BinaryOp::Fmax, xi_raw, b.constant(-1e20)),
+                b.constant(1e20));
             // Heavy op gated by Stage::Data cond so partition triggers.
             const ValueId a = b.binary(BinaryOp::Add, xi,
                                        b.unary(UnaryOp::Log, b.constant(1.0)));
@@ -15037,6 +15041,612 @@ void test_custom_vjp_pullback_activity() {
               !m.type(pb_nested).has(kNeedsAdjoint));
 }
 
+void test_unified_loop_data_eval() {
+  std::function<void(const Module&, RegionId,
+                     const std::function<void(const ir::Op&)>&)>
+      walk_ops = [&](const Module& m, RegionId r,
+                     const std::function<void(const ir::Op&)>& fn) {
+        for (OpId oi : m.region(r).ops) {
+          const ir::Op op = m.op(oi);
+          fn(op);
+          for (int k = 0; k < op.n_regions; ++k)
+            walk_ops(m, op.region_id(k), fn);
+        }
+      };
+
+  // 1a. Non-zero positive lo bounds in pass_partition_data_select_loops:
+  //     For(lo=5, hi=24) with mixed data predicate splits into 2 dense loops
+  //     using exact original iteration values 5..24, preserving lp & grads.
+  {
+    std::vector<double> y_data(25, 0.0);
+    std::vector<double> pt(25, 0.5);
+    for (int i = 0; i < 25; ++i) {
+      y_data[(size_t)i] = (i % 3 == 0) ? 1.0 : 0.0;
+      pt[(size_t)i] = 0.15 + 0.025 * i;
+    }
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId y = b.data(Type::vec(25), 0);
+          const ValueId theta = b.param(Type::vec(25), true, true);
+          const ValueId one = b.constant(1.0);
+          b.for_loop(b.constant_i32(5), b.constant_i32(24), {},
+                     [&](ValueId iv, const std::vector<ValueId>&) {
+                       const ValueId yi =
+                           b.emit1(OpKind::Extract, 0, {y, iv}, Type::scalar(),
+                                   0, 0, 0u);
+                       const ValueId ti =
+                           b.emit1(OpKind::Extract, 0, {theta, iv},
+                                   Type::scalar(), 0, 0, 0u);
+                       const ValueId cond = b.cmp(CmpOp::Eq, yi, one);
+                       const ValueId t1 =
+                           b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log, {ti},
+                                   Type::scalar(), 0, 0, 0u);
+                       const ValueId t2 =
+                           b.emit1(OpKind::Unary, (uint16_t)UnaryOp::InvLogit,
+                                   {ti}, Type::scalar(), 0, 0, 0u);
+                       b.target_add(b.select(cond, t1, t2));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        y_data);
+    Prog after = before;
+    PassOptions opt;
+    const int changed =
+        pass_partition_data_select_loops(after.m, after.fn, opt);
+    expect_true("unified nonzero-lo partition splits loop", changed >= 1);
+    int n_for = 0, log_only = 0, invl_only = 0;
+    walk_ops(after.m, after.m.functions[after.fn].body, [&](const ir::Op& op) {
+      if (op.kind != OpKind::For) return;
+      ++n_for;
+      int n_log = 0, n_invl = 0;
+      walk_ops(after.m, op.region_id(0), [&](const ir::Op& bop) {
+        if (bop.kind == OpKind::Unary && (UnaryOp)bop.sub == UnaryOp::Log)
+          ++n_log;
+        if (bop.kind == OpKind::Unary && (UnaryOp)bop.sub == UnaryOp::InvLogit)
+          ++n_invl;
+      });
+      if (n_log == 1 && n_invl == 0) ++log_only;
+      if (n_log == 0 && n_invl == 1) ++invl_only;
+    });
+    expect_count("unified nonzero-lo partition emitted 2 loops", n_for, 2);
+    expect_count("unified nonzero-lo partition log-only loop", log_only, 1);
+    expect_count("unified nonzero-lo partition invl-only loop", invl_only, 1);
+    check_parity("unified nonzero-lo partition parity", before, after, {pt},
+                 1e-13);
+  }
+
+  // 1b. Signed negative endpoints (lo=-10, hi=9) and empty range (lo=5, hi=3)
+  //     exercised directly via run_staged_loop_partial_eval.
+  {
+    std::vector<double> y_data(20, 0.0);
+    std::vector<double> pt(20, 0.5);
+    for (int i = 0; i < 20; ++i) {
+      y_data[(size_t)i] = (i % 2 == 0) ? 1.0 : 0.0;
+      pt[(size_t)i] = 0.2 + 0.03 * i;
+    }
+    const Prog before_neg = build(
+        [&](Builder& b) {
+          const ValueId y = b.data(Type::vec(20), 0);
+          const ValueId theta = b.param(Type::vec(20), true, true);
+          const ValueId ten = b.constant_i32(10);
+          const ValueId one = b.constant(1.0);
+          b.for_loop(b.constant_i32(-10), b.constant_i32(9), {},
+                     [&](ValueId iv, const std::vector<ValueId>&) {
+                       const ValueId idx = b.emit1(
+                           OpKind::Binary, (uint16_t)BinaryOp::Add, {iv, ten},
+                           Type::scalar(Elem::I32), 0, 0, 0u);
+                       const ValueId yi =
+                           b.emit1(OpKind::Extract, 0, {y, idx}, Type::scalar(),
+                                   0, 0, 0u);
+                       const ValueId ti =
+                           b.emit1(OpKind::Extract, 0, {theta, idx},
+                                   Type::scalar(), 0, 0, 0u);
+                       const ValueId cond = b.cmp(CmpOp::Eq, yi, one);
+                       const ValueId t1 =
+                           b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log, {ti},
+                                   Type::scalar(), 0, 0, 0u);
+                       const ValueId t2 =
+                           b.emit1(OpKind::Unary, (uint16_t)UnaryOp::InvLogit,
+                                   {ti}, Type::scalar(), 0, 0, 0u);
+                       b.target_add(b.select(cond, t1, t2));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        y_data);
+    Prog after_neg = before_neg;
+    pass_detail::PrepEvalBudget bud;
+    pass_detail::StagedLoopEvalOptions sopt;
+    sopt.partition_selects = true;
+    const auto res = pass_detail::run_staged_loop_partial_eval(
+        after_neg.m, after_neg.fn, PassOptions{}, sopt, &bud);
+    expect_true("unified signed-neg partition splits",
+                res.partition_rewrites >= 1);
+    expect_true("unified signed-neg debited eval_ops", bud.eval_ops > 0);
+    expect_true("unified signed-neg debited table_bytes", bud.table_bytes > 0);
+    check_parity("unified signed-neg partition parity", before_neg, after_neg,
+                 {pt}, 1e-13);
+
+    // Empty range (hi < lo) declines cleanly.
+    Prog empty_p = build(
+        [&](Builder& b) {
+          const ValueId y = b.data(Type::vec(20), 0);
+          const ValueId theta = b.param(Type::vec(20), true, true);
+          const ValueId one = b.constant(1.0);
+          b.for_loop(b.constant_i32(5), b.constant_i32(3), {},
+                     [&](ValueId iv, const std::vector<ValueId>&) {
+                       const ValueId yi =
+                           b.emit1(OpKind::Extract, 0, {y, iv}, Type::scalar(),
+                                   0, 0, 0u);
+                       const ValueId ti =
+                           b.emit1(OpKind::Extract, 0, {theta, iv},
+                                   Type::scalar(), 0, 0, 0u);
+                       const ValueId cond = b.cmp(CmpOp::Eq, yi, one);
+                       const ValueId t1 =
+                           b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log, {ti},
+                                   Type::scalar(), 0, 0, 0u);
+                       const ValueId t2 =
+                           b.emit1(OpKind::Unary, (uint16_t)UnaryOp::InvLogit,
+                                   {ti}, Type::scalar(), 0, 0, 0u);
+                       b.target_add(b.select(cond, t1, t2));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        y_data);
+    pass_detail::PrepEvalBudget bud_empty;
+    const auto res_empty = pass_detail::run_staged_loop_partial_eval(
+        empty_p.m, empty_p.fn, PassOptions{}, sopt, &bud_empty);
+    expect_count("unified empty range partition declines",
+                 res_empty.partition_rewrites, 0);
+  }
+
+  // 2. Throwing data guards:
+  //    2a. Unflagged Log1m (no kMayThrow, no domain proof) in eager Select is
+  //        caught by op_may_throw_at and MUST NOT split.
+  //    2b. Two genuinely failing lazy If arms MUST NOT split so first-error
+  //        ordering is preserved.
+  //    2c. Dual-throwing uniform-true predicate folds in-place (1 loop).
+  {
+    std::vector<double> mixed_y(25, 0.0);
+    for (int i = 0; i < 25; ++i) mixed_y[(size_t)i] = (i % 2 == 0) ? 1.0 : 0.0;
+
+    // 2a: unflagged Log1m without domain proof.
+    Prog unflagged_log1m = build(
+        [&](Builder& b) {
+          const ValueId y = b.data(Type::vec(25), 0);
+          const ValueId theta = b.param(Type::vec(25), true, true);
+          const ValueId one = b.constant(1.0);
+          b.for_loop(b.constant_i32(3), b.constant_i32(22), {},
+                     [&](ValueId iv, const std::vector<ValueId>&) {
+                       const ValueId yi =
+                           b.emit1(OpKind::Extract, 0, {y, iv}, Type::scalar(),
+                                   0, 0, 0u);
+                       const ValueId ti =
+                           b.emit1(OpKind::Extract, 0, {theta, iv},
+                                   Type::scalar(), 0, 0, 0u);
+                       const ValueId cond = b.cmp(CmpOp::Eq, yi, one);
+                       const ValueId t1 =
+                           b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log, {ti},
+                                   Type::scalar(), 0, 0, 0u);
+                       const ValueId t2 =
+                           b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m,
+                                   {ti}, Type::scalar(), 0, 0, 0u);
+                       b.target_add(b.select(cond, t1, t2));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        mixed_y);
+    expect_count("unified unflagged Log1m eager Select NOT split",
+                 pass_partition_data_select_loops(
+                     unflagged_log1m.m, unflagged_log1m.fn, PassOptions{}),
+                 0);
+
+    // 2b: two genuinely failing lazy If arms (both use unflagged Log1m).
+    Prog lazy_dual = build(
+        [&](Builder& b) {
+          const ValueId y = b.data(Type::vec(25), 0);
+          const ValueId theta = b.param(Type::vec(25), true, true);
+          const ValueId one = b.constant(1.0);
+          b.for_loop(b.constant_i32(0), b.constant_i32(19), {},
+                     [&](ValueId iv, const std::vector<ValueId>&) {
+                       const ValueId yi =
+                           b.emit1(OpKind::Extract, 0, {y, iv}, Type::scalar(),
+                                   0, 0, 0u);
+                       const ValueId ti =
+                           b.emit1(OpKind::Extract, 0, {theta, iv},
+                                   Type::scalar(), 0, 0, 0u);
+                       const ValueId cond = b.cmp(CmpOp::Eq, yi, one);
+                       const ValueId v = b.if_else(
+                           cond,
+                           [&]() {
+                             return std::vector<ValueId>{b.emit1(
+                                 OpKind::Unary, (uint16_t)UnaryOp::Log1m, {ti},
+                                 Type::scalar(), 0, 0, 0u)};
+                           },
+                           [&]() {
+                             return std::vector<ValueId>{b.emit1(
+                                 OpKind::Unary, (uint16_t)UnaryOp::Log1m, {ti},
+                                 Type::scalar(), 0, 0, 0u)};
+                           })[0];
+                       b.target_add(v);
+                       return std::vector<ValueId>{};
+                     });
+        },
+        mixed_y);
+    {
+      const pass_detail::FnInfo Il =
+          pass_detail::analyze(lazy_dual.m, lazy_dual.fn);
+      std::vector<ValueId> lterms;
+      walk_ops(lazy_dual.m, lazy_dual.m.functions[lazy_dual.fn].body,
+               [&](const ir::Op& op) {
+                 if (op.kind == OpKind::TargetAdd && op.n_in == 1)
+                   lterms.push_back(lazy_dual.m.in(op, 0));
+               });
+      expect_true("unified lazy dual-Log1m passes reorder_safe",
+                  pass_detail::reduction_terms_reorder_safe(lazy_dual.m, Il,
+                                                            lterms, 20));
+    }
+    expect_count("unified lazy dual-Log1m If NOT split",
+                 pass_partition_data_select_loops(lazy_dual.m, lazy_dual.fn,
+                                                  PassOptions{}),
+                 0);
+
+    // 2d: uniform-true eager Select with unflagged Log1m MUST NOT fold (DCE
+    //     would drop the unflagged Log1m and suppress its domain check at x>1).
+    {
+      std::vector<double> all_one(25, 1.0);
+      Prog uni_unflagged = build(
+          [&](Builder& b) {
+            const ValueId y = b.data(Type::vec(25), 0);
+            const ValueId theta = b.param(Type::vec(25), true, true);
+            const ValueId one = b.constant(1.0);
+            b.for_loop(b.constant_i32(3), b.constant_i32(22), {},
+                       [&](ValueId iv, const std::vector<ValueId>&) {
+                         const ValueId yi =
+                             b.emit1(OpKind::Extract, 0, {y, iv},
+                                     Type::scalar(), 0, 0, 0u);
+                         const ValueId ti =
+                             b.emit1(OpKind::Extract, 0, {theta, iv},
+                                     Type::scalar(), 0, 0, 0u);
+                         const ValueId cond = b.cmp(CmpOp::Eq, yi, one);
+                         const ValueId t1 =
+                             b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log,
+                                     {ti}, Type::scalar(), 0, 0, 0u);
+                         const ValueId t2 =
+                             b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m,
+                                     {ti}, Type::scalar(), 0, 0, 0u);
+                         b.target_add(b.select(cond, t1, t2));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          all_one);
+      expect_count(
+          "unified uniform eager unflagged Log1m NOT folded",
+          pass_partition_data_select_loops(uni_unflagged.m, uni_unflagged.fn,
+                                           PassOptions{}),
+          0);
+    }
+
+    // 2e: mixed-predicate eager Select where Log1m(Select(c, ti, 0)) throws
+    //     only on c==true and is dropped in the true partition MUST NOT split.
+    {
+      Prog mixed_asym = build(
+          [&](Builder& b) {
+            const ValueId y = b.data(Type::vec(25), 0);
+            const ValueId theta = b.param(Type::vec(25), true, true);
+            const ValueId one = b.constant(1.0);
+            const ValueId zero = b.constant(0.0);
+            b.for_loop(b.constant_i32(3), b.constant_i32(22), {},
+                       [&](ValueId iv, const std::vector<ValueId>&) {
+                         const ValueId yi =
+                             b.emit1(OpKind::Extract, 0, {y, iv},
+                                     Type::scalar(), 0, 0, 0u);
+                         const ValueId ti =
+                             b.emit1(OpKind::Extract, 0, {theta, iv},
+                                     Type::scalar(), 0, 0, 0u);
+                         const ValueId cond = b.cmp(CmpOp::Eq, yi, one);
+                         const ValueId log1m_in = b.select(cond, ti, zero);
+                         const ValueId t_bad = b.emit1(
+                             OpKind::Unary, (uint16_t)UnaryOp::Log1m,
+                             {log1m_in}, Type::scalar(), 0, 0, 0u);
+                         const ValueId t_ok =
+                             b.emit1(OpKind::Unary, (uint16_t)UnaryOp::InvLogit,
+                                     {ti}, Type::scalar(), 0, 0, 0u);
+                         b.target_add(b.select(cond, t_ok, t_bad));
+                         return std::vector<ValueId>{};
+                       });
+          },
+          mixed_y);
+      expect_count(
+          "unified mixed eager asymmetric unflagged Log1m NOT split",
+          pass_partition_data_select_loops(mixed_asym.m, mixed_asym.fn,
+                                           PassOptions{}),
+          0);
+    }
+
+    // 2c: dual-throwing uniform-true predicate folds in-place (1 loop).
+    std::vector<double> all_one_y(25, 1.0);
+    std::vector<double> pt(25, 0.4);
+    const Prog before_uni = build(
+        [&](Builder& b) {
+          const ValueId y = b.data(Type::vec(25), 0);
+          const ValueId theta = b.param(Type::vec(25), true, true);
+          const ValueId one = b.constant(1.0);
+          b.for_loop(b.constant_i32(3), b.constant_i32(22), {},
+                     [&](ValueId iv, const std::vector<ValueId>&) {
+                       const ValueId yi =
+                           b.emit1(OpKind::Extract, 0, {y, iv}, Type::scalar(),
+                                   0, 0, 0u);
+                       const ValueId ti =
+                           b.emit1(OpKind::Extract, 0, {theta, iv},
+                                   Type::scalar(), 0, 0, 0u);
+                       const ValueId cond = b.cmp(CmpOp::Eq, yi, one);
+                       const ValueId t1 =
+                           b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log, {ti},
+                                   Type::scalar(), 0, 0, kMayThrow);
+                       const ValueId t2 =
+                           b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m,
+                                   {ti}, Type::scalar(), 0, 0, kMayThrow);
+                       b.target_add(b.select(cond, t1, t2));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        all_one_y);
+    Prog after_uni = before_uni;
+    expect_count("unified dual-throw uniform cond folds in-place",
+                 pass_partition_data_select_loops(after_uni.m, after_uni.fn,
+                                                  PassOptions{}),
+                 1);
+    int n_for = 0;
+    walk_ops(after_uni.m, after_uni.m.functions[after_uni.fn].body,
+             [&](const ir::Op& op) {
+               if (op.kind == OpKind::For) ++n_for;
+             });
+    expect_count("unified dual-throw uniform stays 1 loop", n_for, 1);
+    check_parity("unified dual-throw uniform parity", before_uni, after_uni,
+                 {pt}, 1e-13);
+  }
+
+  // 3. Reordering overflow guard: alternating unbounded signed sum
+  //    (+exp(theta), -exp(theta)) MUST NOT be reordered across split arms.
+  {
+    std::vector<double> alt_y(20, 0.0);
+    for (int i = 0; i < 20; ++i) alt_y[(size_t)i] = (i % 2 == 0) ? 1.0 : 0.0;
+    Prog alt_p = build(
+        [&](Builder& b) {
+          const ValueId y = b.data(Type::vec(20), 0);
+          const ValueId x = b.param(Type::scalar(), true, true);
+          const ValueId one = b.constant(1.0);
+          b.for_loop(b.constant_i32(0), b.constant_i32(19), {},
+                     [&](ValueId iv, const std::vector<ValueId>&) {
+                       const ValueId yi =
+                           b.emit1(OpKind::Extract, 0, {y, iv}, Type::scalar(),
+                                   0, 0, 0u);
+                       const ValueId cond = b.cmp(CmpOp::Eq, yi, one);
+                       const ValueId pos =
+                           b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Exp, {x},
+                                   Type::scalar(), 0, 0, 0u);
+                       const ValueId neg =
+                           b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Neg, {pos},
+                                   Type::scalar(), 0, 0, 0u);
+                       b.target_add(b.select(cond, pos, neg));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        alt_y);
+    expect_count("unified alternating unbounded sum NOT split",
+                 pass_partition_data_select_loops(alt_p.m, alt_p.fn,
+                                                  PassOptions{}),
+                 0);
+  }
+
+  // 4. +/-Inf trip-0 sign preservation in pass_fold_loop_target_terms:
+  //    For(0, 3) with Select(y[iv] == 1, log(theta), 0.0), y = {1, 0, 1, 0}
+  //    folds to 2 * log(theta), preserving -inf at theta=0 and +inf at +inf.
+  {
+    const std::vector<double> y_data = {1.0, 0.0, 1.0, 0.0};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId y = b.data(Type::vec(4), 0);
+          const ValueId theta = b.param(Type::scalar(), true, true);
+          const ValueId lt = b.unary(UnaryOp::Log, theta);
+          const ValueId one = b.constant(1.0);
+          const ValueId zero = b.constant(0.0);
+          b.for_loop(b.constant_i32(0), b.constant_i32(3), {},
+                     [&](ValueId iv, const std::vector<ValueId>&) {
+                       const ValueId yi =
+                           b.emit1(OpKind::Extract, 0, {y, iv}, Type::scalar(),
+                                   0, 0, 0u);
+                       const ValueId cond = b.cmp(CmpOp::Eq, yi, one);
+                       b.target_add(b.select(cond, lt, zero));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        y_data);
+    Prog after = before;
+    PassOptions opt;
+    const int folded = pass_fold_loop_target_terms(after.m, after.fn, opt);
+    expect_count("unified trip0 inf-sign fold count", folded, 1);
+    check_parity("unified trip0 finite parity", before, after, {{1.75}}, 1e-13);
+    check_parity("unified trip0 -inf parity", before, after, {{0.0}}, 0.0);
+    check_parity("unified trip0 +inf parity", before, after,
+                 {{std::numeric_limits<double>::infinity()}}, 0.0);
+  }
+
+  // 5. Direct LoopDataSliceEvaluator outer_ops cache hit + nested IV decline
+  //    + shared PrepEvalBudget exhaustion & Recorder budget debits.
+  {
+    const std::vector<double> y_data = {1.0, 2.0, 3.0, 4.0};
+    // 5a: Two slices sharing outer_ops charge outer_ops only once.
+    ValueId root1{}, root2{}, loop_iv{};
+    RegionId loop_body{};
+    Prog p_cache = build(
+        [&](Builder& b) {
+          const ValueId y = b.data(Type::vec(4), 0);
+          const ValueId s1 = b.unary(UnaryOp::Exp, b.constant(1.0));
+          const ValueId s2 = b.unary(UnaryOp::Log, s1);
+          const ValueId theta = b.param(Type::scalar(), true, true);
+          b.for_loop(b.constant_i32(0), b.constant_i32(3), {},
+                     [&](ValueId iv, const std::vector<ValueId>&) {
+                       loop_iv = iv;
+                       loop_body = b.current_region();
+                       const ValueId yi =
+                           b.emit1(OpKind::Extract, 0, {y, iv}, Type::scalar(),
+                                   0, 0, 0u);
+                       root1 = b.binary(BinaryOp::Add, yi, s2);
+                       root2 = b.binary(BinaryOp::Sub, yi, s2);
+                       b.target_add(b.binary(BinaryOp::Mul, root1, theta));
+                       b.target_add(b.binary(BinaryOp::Mul, root2, theta));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        y_data);
+    const pass_detail::FnInfo I = pass_detail::analyze(p_cache.m, p_cache.fn);
+    const StageMap stage(p_cache.m, p_cache.fn);
+    pass_detail::PrepEvalBudget bud;
+    pass_detail::LoopDataSliceEvaluator ev(p_cache.m, p_cache.fn, I, stage,
+                                           PassOptions{}, &bud);
+    const auto s1 = ev.eval_scalar_summary(root1, loop_body, loop_iv, 0, 4);
+    expect_true("unified slice cache eval 1 ok", s1.ok);
+    const int64_t after_1 = bud.eval_ops;
+    const auto s2 = ev.eval_scalar_summary(root2, loop_body, loop_iv, 0, 4);
+    expect_true("unified slice cache eval 2 ok", s2.ok);
+    const int64_t delta_2 = bud.eval_ops - after_1;
+    // Slice 1 runs 4 outer ops (Arg, Const, Exp, Log) + 4*2 inner ops = 12;
+    // Slice 2 hits the outer_ops cache and runs only 4*2 = 8 inner ops!
+    expect_true("unified slice outer_ops cached on 2nd eval",
+                after_1 > delta_2 && delta_2 == 8);
+    ev.reset();
+
+    // 5b: Nested loop slice capturing an enclosing IV must decline.
+    ValueId nested_root{}, inner_iv{};
+    RegionId inner_body{};
+    Prog p_nest = build(
+        [&](Builder& b) {
+          const ValueId y = b.data(Type::vec(4), 0);
+          const ValueId theta = b.param(Type::scalar(), true, true);
+          b.for_loop(b.constant_i32(0), b.constant_i32(3), {},
+                     [&](ValueId outer_iv, const std::vector<ValueId>&) {
+                       b.for_loop(b.constant_i32(0), b.constant_i32(3), {},
+                                  [&](ValueId iv, const std::vector<ValueId>&) {
+                                    inner_iv = iv;
+                                    inner_body = b.current_region();
+                                    const ValueId yi =
+                                        b.emit1(OpKind::Extract, 0, {y, iv},
+                                                Type::scalar(), 0, 0, 0u);
+                                    const ValueId o_f64 =
+                                        b.cast(CastOp::ToF64, outer_iv);
+                                    nested_root =
+                                        b.binary(BinaryOp::Add, yi, o_f64);
+                                    b.target_add(b.binary(BinaryOp::Mul,
+                                                          nested_root, theta));
+                                    return std::vector<ValueId>{};
+                                  });
+                       return std::vector<ValueId>{};
+                     });
+        },
+        y_data);
+    const pass_detail::FnInfo In = pass_detail::analyze(p_nest.m, p_nest.fn);
+    const StageMap sn(p_nest.m, p_nest.fn);
+    pass_detail::PrepEvalBudget bn;
+    pass_detail::LoopDataSliceEvaluator evn(p_nest.m, p_nest.fn, In, sn,
+                                            PassOptions{}, &bn);
+    pass_detail::LoopDataSlice nslice;
+    expect_true("unified nested enclosing-IV slice declines",
+                !evn.collect_slice({nested_root}, inner_body, inner_iv,
+                                   &nslice));
+    evn.reset();
+
+    // 5c: Exhausted budget & Recorder debit accounting.
+    Prog p1 = build(
+        [&](Builder& b) {
+          const ValueId y = b.data(Type::vec(4), 0);
+          const ValueId theta = b.param(Type::scalar(), true, true);
+          b.for_loop(b.constant_i32(0), b.constant_i32(3), {},
+                     [&](ValueId iv, const std::vector<ValueId>&) {
+                       const ValueId yi =
+                           b.emit1(OpKind::Extract, 0, {y, iv}, Type::scalar(),
+                                   0, 0, 0u);
+                       const ValueId ly = b.unary(UnaryOp::Lgamma, yi);
+                       b.target_add(b.binary(BinaryOp::Mul, ly, theta));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        y_data);
+    PassOptions opt;
+    int64_t exhausted_evals = int64_t{8} << 20;
+    int64_t tbl_bytes = 0;
+    expect_count("unified exhausted evals hoist_and_spec",
+                 pass_loop_data_hoist_and_spec(p1.m, p1.fn, opt, nullptr,
+                                               &tbl_bytes, &exhausted_evals),
+                 0);
+    expect_count(
+        "unified exhausted evals fold_loop_target_terms",
+        pass_fold_loop_target_terms(p1.m, p1.fn, opt, nullptr,
+                                    &exhausted_evals),
+        0);
+
+    Prog p2 = p1;
+    int64_t near_cap_bytes = (int64_t{4} << 20) - 8;
+    int64_t fresh_evals = 0;
+    pass_loop_data_hoist_and_spec(p2.m, p2.fn, opt, nullptr, &near_cap_bytes,
+                                  &fresh_evals);
+    expect_true("unified table_bytes respects 4 MiB cap",
+                near_cap_bytes <= (int64_t{4} << 20));
+
+    Prog p_rec = p1;
+    pass_detail::PrepEvalBudget rec_bud;
+    pass_detail::loop_data_tables_with_budget(p_rec.m, p_rec.fn, opt, {},
+                                              nullptr, &rec_bud);
+    expect_true("unified Recorder debits record_eval_ops",
+                rec_bud.record_eval_ops > 0);
+
+    // Exhausted Recorder budget: no over-debit past record_max_eval_ops.
+    Prog p_rec_exh = p1;
+    pass_detail::PrepEvalBudget rec_exh;
+    rec_exh.record_eval_ops = rec_exh.record_max_eval_ops;
+    expect_count("unified Recorder exhausted budget makes 0 rewrites",
+                 pass_detail::loop_data_tables_with_budget(
+                     p_rec_exh.m, p_rec_exh.fn, opt, {}, nullptr, &rec_exh),
+                 0);
+    expect_true("unified Recorder exhausted budget does not over-debit",
+                rec_exh.record_eval_ops == rec_exh.record_max_eval_ops);
+
+    // Speculative Recorder rollback: keeps eval_ops debit, releases
+    // rejected plan's table_bytes reservation back to 0.
+    const std::vector<double> y_rb{1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+    Prog p_rb = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(1));
+          const ValueId yv = b.data(Type::vec(6), 0);
+          const ValueId t0 = b.extract(th, {i32(b, 0)});
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 2),
+              {b.constant_vec({0.0, 0.0}), b.constant(0.0)},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 2));
+                const ValueId cnt = add(b, c[0], b.gather_run(yv, at, 2));
+                const ValueId acc =
+                    add(b, c[1], mul(b, t0, b.extract(cnt, {i32(b, 0)})));
+                return std::vector<ValueId>{cnt, acc};
+              });
+          b.target_add(out[1]);
+        },
+        y_rb);
+    PassStats rb_st;
+    pass_detail::PrepEvalBudget rb_bud;
+    pass_detail::loop_data_tables_with_budget(p_rb.m, p_rb.fn, opt, {}, &rb_st,
+                                              &rb_bud);
+    expect_count("unified Recorder rollback drops speculative loop",
+                 rb_st.recorded_loops, 0);
+    // 6 non-speculative setup Consts/Args + 3 speculative loop trips (~20+
+    // evals): confirms speculative evals stayed debited after rollback.
+    expect_true("unified Recorder rollback debits speculative record_eval_ops",
+                rb_bud.record_eval_ops >= 20);
+    expect_count("unified Recorder rollback releases record_table_bytes",
+                 (int)rb_bud.record_table_bytes, 0);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -15150,6 +15760,7 @@ int main() {
       {"trackb_compiler_perf", test_trackb_compiler_perf},
       {"poisson_o1_fold", test_poisson_o1_fold},
       {"custom_vjp_pullback_activity", test_custom_vjp_pullback_activity},
+      {"unified_loop_data_eval", test_unified_loop_data_eval},
   };
   for (const auto& c : cases) {
     const int before = failures;
