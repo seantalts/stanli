@@ -840,10 +840,19 @@ void test_block_wrappers() {
                         nb, i, out[i], want);
           check(ulp_near(out[i], want, c.ulps), msg);
           if (!c.lane_exact) continue;
-          alignas(64) double alone_in[1] = {x}, alone[1];
+          // Full 64-lane buffers, so that a packet load or store past
+          // nb = 1 stays inside them; the sentinels show none is written.
+          alignas(64) double alone_in[64], alone[64];
+          for (int j = 0; j < 64; ++j) {
+            alone_in[j] = x;
+            alone[j] = kSentinel;
+          }
           c.fn(alone_in, alone, 1);
           check(same(out[i], alone[0]),
                 std::string(msg) + ": not the bits of a block of its own");
+          for (int j = 1; j < 64; ++j)
+            check(same(alone[j], kSentinel),
+                  std::string(msg) + ": a block of one wrote past its lane");
           if (c.fallback(x))
             check(same(out[i], want),
                   std::string(msg) + ": not the exact fallback bits");

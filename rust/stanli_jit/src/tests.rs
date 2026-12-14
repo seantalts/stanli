@@ -8612,11 +8612,19 @@ fn table_gather_matches_data(
     // Only a table read in each trip of the block itself lets the gather
     // skip its checks.
     let skipped = crate::lower::unchecked_simd_gathers(&mt, bt.entries[0]);
-    let per_trip_block = at == IndexAt::PerTrip && law & crate::slr1_gen::FOR_BLOCK != 0;
-    let want = usize::from(per_trip_block && fact);
+    let block = law & crate::slr1_gen::FOR_BLOCK != 0;
+    let want = usize::from(at == IndexAt::PerTrip && block && fact);
     assert_eq!(
         skipped, want,
         "law={law} at={at:?} alias={alias:?} hi={hi:?}"
+    );
+    // A block law must give a SIMD block, so that a check that it keeps is
+    // a check of the block and not of a scalar fallback; law 0 gives none.
+    let clif = crate::lower::function_clif(&mt, bt.entries[0], 2).unwrap();
+    assert_eq!(
+        clif.contains("f64x2"),
+        block,
+        "law={law} at={at:?} alias={alias:?} hi={hi:?}: f64x2 only in a block"
     );
     let p: Vec<f64> = (0..TG_P_LEN).map(|i| 0.5 + 0.01 * i as f64).collect();
     let data = [p, entries.to_vec(), hi.into_iter().collect()].concat();
@@ -8755,6 +8763,88 @@ fn table_read_indices_with_a_dynamic_trip_count() {
                 let short = tg_fits(trips - 1);
                 let (rc, _) = table_gather_matches_data(&short, law, IndexAt::PerTrip, None, hi);
                 assert_ne!(rc, 0, "law={law} trips={trips}");
+            }
+        }
+    }
+}
+
+/// A value whose slot lies inside the slots of the Const table `t` can
+/// change an element of `t` after its Const op: SLR1 lets the slots of
+/// different values overlap. `fixed_values` then leaves `t` out of
+/// `SlotFacts::consts`, so the loop reads `t` from its frame slots, gets no
+/// range for `k = t[iv]`, and every gather by `k` keeps its checks.
+#[test]
+fn alias_over_table() {
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE};
+    let fits = tg_fits(70);
+    // `alias`: the element of `t` to overwrite and the value to put there.
+    let build = |from_table: bool, law: u8, alias: Option<(i64, f64)>| {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let p = b.arg(TG_P_LEN as i32, 0);
+        let t = if from_table {
+            b.konst_vec(&fits)
+        } else {
+            b.arg(fits.len() as i32, TG_P_LEN as u32)
+        };
+        if let Some((at, x)) = alias {
+            let off = b.types[t as usize].2 + at;
+            b.types.push((0, 1, off));
+            let a = (b.types.len() - 1) as u32;
+            let pool_at = b.pool.len() as u32;
+            b.pool.push(x);
+            b.emit(op::CONST, 0, 0, &[], &[a], 0, 0, pool_at);
+        }
+        let lo = b.konst(0.0);
+        let hi = b.konst((fits.len() - 1) as f64);
+        let mut k_v = 0;
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            let k = b.extract(t, iv);
+            k_v = k;
+            let pi = b.extract(p, k);
+            let l = b.unary(un::LOG, pi);
+            b.target_add(l);
+            vec![]
+        });
+        let loop_oi = b.ops.len() - 1;
+        assert_eq!(b.ops[loop_oi].kind, op::FOR);
+        b.ops[loop_oi].law |= law;
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        (b, fwd, k_v, slr)
+    };
+    let p: Vec<f64> = (0..TG_P_LEN).map(|i| 0.5 + 0.01 * i as f64).collect();
+    let data = [p, fits.clone()].concat();
+    let table = callouts();
+    for law in [FOR_BLOCK | FOR_CHUNK_REDUCE, FOR_BLOCK, 0] {
+        let mut cases = vec![None, Some((5, 3.0))];
+        for at in [0, 5, 63, 64, 69] {
+            cases.extend(TG_BAD.iter().map(|&x| Some((at, x))));
+        }
+        for alias in cases {
+            let what = format!("law={law} alias={alias:?}");
+            let (bt, ft, k, slr_t) = build(true, law, alias);
+            let (ba, _, _, slr_a) = build(false, law, alias);
+            let mt = crate::slr1::decode(&slr_t).unwrap();
+            let fact = crate::lower::table_read_ranges(&mt)
+                .iter()
+                .any(|&(v, _)| v == k);
+            assert_eq!(fact, alias.is_none(), "{what}");
+            if law & FOR_BLOCK != 0 {
+                let (nt, simd) = unchecked_simd_gathers(&slr_t, ft);
+                assert!(simd, "{what}: the loop must run as a block");
+                assert_eq!(nt, usize::from(alias.is_none()), "{what}");
+            }
+            let good = alias.is_none_or(|(_, x)| fits.contains(&x));
+            for level in [0, 2] {
+                let (jt, ja) = (jit(&slr_t, level), jit(&slr_a, level));
+                let mut tt = TestFrame::new(&bt, 0, data.clone(), &table);
+                let mut ta = TestFrame::new(&ba, 0, data.clone(), &table);
+                let (rt, ra) = (tt.run(&jt, 0), ta.run(&ja, 0));
+                assert_eq!(rt, ra, "{what} level={level}");
+                assert_eq!(rt == 0, good, "{what} level={level}");
+                assert_eq!(tt.f.lp.to_bits(), ta.f.lp.to_bits(), "{what} level={level}");
+                assert_eq!(tt.errors, ta.errors, "{what} level={level}");
             }
         }
     }

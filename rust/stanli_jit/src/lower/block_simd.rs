@@ -2494,25 +2494,36 @@ impl<'a, 'b> Lower<'a, 'b> {
         stages: &[GuardedStage],
         val_slots: &HashMap<u32, cranelift_codegen::ir::StackSlot>,
     ) -> HashSet<u32> {
-        fn count_writers(m: &Module, r: u32, n: &mut HashMap<u32, u32>, depth: u32) {
+        /// Counts the writers in region `r` of each value; false if it could
+        /// not see every region (too deep or out of range), so the counts
+        /// may miss a writer.
+        fn count_writers(m: &Module, r: u32, n: &mut HashMap<u32, u32>, depth: u32) -> bool {
             if r as usize >= m.regions.len() || depth >= MAX_DEPTH {
-                return;
+                return false;
             }
             for &a in &m.regions[r as usize].args {
                 *n.entry(a).or_insert(0) += 2;
             }
             for &oi in &m.regions[r as usize].ops {
-                let o = &m.ops[oi as usize];
+                let Some(o) = m.ops.get(oi as usize) else {
+                    return false;
+                };
                 for k in 0..o.n_out as usize {
                     *n.entry(m.output(o, k)).or_insert(0) += 1;
                 }
                 for k in 0..o.n_regions as usize {
-                    count_writers(m, m.region_of(o, k), n, depth + 1);
+                    if !count_writers(m, m.region_of(o, k), n, depth + 1) {
+                        return false;
+                    }
                 }
             }
+            true
         }
         let mut writers: HashMap<u32, u32> = HashMap::default();
-        count_writers(self.m, body, &mut writers, 0);
+        if !count_writers(self.m, body, &mut writers, 0) {
+            // Every gather keeps its checks.
+            return HashSet::default();
+        }
         let mut ready: HashSet<u32> = HashSet::default();
         let mut out: HashSet<u32> = HashSet::default();
         for gs in stages {
