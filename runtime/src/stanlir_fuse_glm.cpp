@@ -1214,8 +1214,12 @@ bool IrGlmFuser::fuse_rows(OpId oi) {
   const uint8_t variant = site.variant;
   constexpr uint8_t rows_form =
       kCategoricalScalarOutcome | kCategoricalRows | kCategoricalArgAutodiff;
-  if ((variant & rows_form) != rows_form || site.udata || site.stateful ||
-      site.dyn_lengths)
+  // A rows call that returns each row's term (vectorize_loops') leaves the
+  // TargetAdd to add the terms in row order, as the loop did. A GLM call
+  // returns one sum per group, which rounds and overflows differently: with
+  // a target of 1.7e308, 33 terms of -6e306 keep it finite, but sum to -inf.
+  if ((variant & rows_form) != rows_form || site.out_len != 1 || site.udata ||
+      site.stateful || site.dyn_lengths)
     return false;
   // The rows call goes only to a TargetAdd, which the GLMs' TargetAdds
   // replace.

@@ -9601,7 +9601,7 @@ bool interleave_chains(const Module& m, const FnInfo& I, const Region& body,
 //   lane, as one grouped call, and a categorical density of a lane outcome
 //   and a row lane that only the TargetAdd reads, as one call of its rows
 //   form that returns each row's term, which the TargetAdd adds in trip
-//   order as the loop did;
+//   order as the loop did (when that TargetAdd is the loop's only one);
 // - single-element Inserts at known positions that fill a loop-invariant
 //   vector (an unrolled inner loop), as the row of the stored lanes;
 // - a Reduce of a row lane (any ReduceOp, law and aux), as one call of
@@ -9650,6 +9650,9 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
       continue;
     const OpId yield_op = body_ops.back();
     const ValueId iv = body_args[0];
+    int body_target_adds = 0;
+    for (OpId oi : body_ops)
+      body_target_adds += m.op(oi).kind == OpKind::TargetAdd;
     // Lane values must not escape except through Inserts and the
     // TargetAdd; the index must feed indices only.
     bool escapes = false;
@@ -10197,11 +10200,17 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
           // TargetAdd adds in trip order as the loop did. A sum of the
           // terms would add them before the target does, which rounds and
           // overflows differently: with a target of 1e308, terms -1e308 and
-          // -1e308 sum to -inf, but the loop's target stays finite.
+          // -1e308 sum to -inf, but the loop's target stays finite. That
+          // order holds only while the TargetAdd is the loop's only one: the
+          // vectorized body adds each TargetAdd's lane whole, so a trip's
+          // term would come before the earlier trips' terms of the other
+          // TargetAdds (terms -1e308 and then 1e308 on each of two trips
+          // keep the loop's target finite, but give -inf as two lanes).
           const bool density = rs.opcode == OP_CATEGORICAL;
           if (density) {
             // The outcomes, one per trip; the term goes only to the TargetAdd.
-            if (I.n_uses(out0) != 1 || !operand(m.in(op, 0), &y, false))
+            if (body_target_adds != 1 || I.n_uses(out0) != 1 ||
+                !operand(m.in(op, 0), &y, false))
               return 0;
             const Type yt = Type::vec((int32_t)tile_len, m.type(y).elem);
             if (!same_shape(m.type(y), yt)) {
@@ -11026,35 +11035,50 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
       return ok;
     };
     // Strip-mine large TargetAdd-only vectorized loops into tiles of
-    // kStripMineTile lanes inside an outer For loop (plus a static tail if
+    // kStripMineTile lanes inside an outer For loop (plus static tails if
     // trip is not a multiple of kStripMineTile), keeping temporaries and
     // adjoints tile-sized so they fit in L2 cache and bound peak RSS.
     constexpr int64_t kStripMineTile = 4096;
+    static_assert(kStripMineTile >= 2 * kFoldMinTerms);
     bool done = false;
     if (loop.n_out == 0 && trip >= 2 * kStripMineTile) {
-      int64_t tile_n = kStripMineTile;
+      const int64_t tile_n = kStripMineTile;
       int64_t q = trip / tile_n;
-      int64_t r = trip % tile_n;
-      if (r == 1) {
+      const int64_t r = trip % tile_n;
+      // The static tails after the q full tiles, as (length, first trip).
+      // The loop's TargetAdds fold compensated (mark_target_folds), and so
+      // does each tile's of at least kFoldMinTerms terms. A remainder of
+      // fewer would fold uncompensated, so it joins the last full tile, and
+      // the two split as tile_n + r - kFoldMinTerms and kFoldMinTerms terms.
+      vector<std::pair<int64_t, int64_t>> tails;
+      if (r > 0 && r < kFoldMinTerms) {
         --q;
-        r += tile_n;
+        const int64_t head = tile_n + r - kFoldMinTerms;
+        tails.push_back({head, q * tile_n});
+        tails.push_back({kFoldMinTerms, q * tile_n + head});
+      } else if (r > 0) {
+        tails.push_back({r, q * tile_n});
       }
       vector<OpId> pre_ops, loop_ops, tail_ops;
       vector<ValueId> dummy_slots;
       vector<Interleave> dummy_il;
       std::unordered_map<uint32_t, std::pair<ValueId, bool>> shared_uniform;
+      const auto emit_tails = [&] {
+        for (const auto& [n, off] : tails)
+          if (!emit_range(n, off, 0, ValueId{}, tail_ops, pre_ops, dummy_slots,
+                          dummy_il, shared_uniform))
+            return false;
+        return true;
+      };
       bool sm_ok = false;
       if (q == 1) {
         // Avoid emitting a trivial 1-trip For(0..0) loop (whose dynamic
         // Gather(kGatherRun, all_idx, 0) slice would otherwise be orphaned at
-        // top level after trivial loop unrolling). Emit two direct static
-        // ranges instead.
+        // top level after trivial loop unrolling). Emit the tile and the
+        // tails as direct static ranges instead.
         sm_ok = emit_range(tile_n, 0, 0, ValueId{}, pre_ops, pre_ops,
-                           dummy_slots, dummy_il, shared_uniform);
-        if (sm_ok && r > 0) {
-          sm_ok = emit_range(r, tile_n, 0, ValueId{}, tail_ops, pre_ops,
-                             dummy_slots, dummy_il, shared_uniform);
-        }
+                           dummy_slots, dummy_il, shared_uniform) &&
+                emit_tails();
         if (sm_ok) {
           pre_ops.insert(pre_ops.end(), tail_ops.begin(), tail_ops.end());
           replace[li.v] = std::move(pre_ops);
@@ -11072,11 +11096,8 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
         loop_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IMul,
                                   {tile_iv, c_step.second}, {tile_base}));
         sm_ok = emit_range(tile_n, 0, q * tile_n, tile_base, loop_ops, pre_ops,
-                           dummy_slots, dummy_il, shared_uniform);
-        if (sm_ok && r > 0) {
-          sm_ok = emit_range(r, q * tile_n, 0, ValueId{}, tail_ops, pre_ops,
-                             dummy_slots, dummy_il, shared_uniform);
-        }
+                           dummy_slots, dummy_il, shared_uniform) &&
+                emit_tails();
         if (sm_ok) {
           loop_ops.push_back(add_op(m, OpKind::Yield, 0, {}, {}));
           const RegionId body_r{(uint32_t)m.regions.size()};

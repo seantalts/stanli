@@ -253,12 +253,14 @@ Outcome evaluate(Compiled& c, const std::vector<double>& x) {
   return o;
 }
 
-// Equal as numbers (so +0 == -0), or both NaN; with rtol > 0, within rtol
-// relative to max(1, |want|).
+// Equal as numbers, or both NaN; with rtol > 0, within rtol relative to
+// max(1, |want|). With rtol 0 (the same bits), a zero also needs want's
+// sign.
 bool matches(double got, double want, double rtol) {
   if (std::isnan(got) || std::isnan(want))
     return std::isnan(got) && std::isnan(want);
-  if (got == want) return true;
+  if (got == want)
+    return rtol > 0 || got != 0 || std::signbit(got) == std::signbit(want);
   if (rtol <= 0 || std::isinf(got) || std::isinf(want)) return false;
   return std::fabs(got - want) <= rtol * std::max(1.0, std::fabs(want));
 }
@@ -3111,15 +3113,18 @@ void test_vectorize_mixture_loops() {
 // with `logit` categorical_logit of the cumsum. `bad` makes one outcome
 // out of range. With `hand`, the program computes q = theta[jj] .* alpha[ii]
 // - beta[ii] as one vector before the loop, as a model vectorized by hand
-// does, and each trip reads q[i].
+// does, and each trip reads q[i]. With `prior`, a `target += prior` comes
+// before the loop; with `y_all` >= 0, every response is y_all.
 Prog rating_scale_program(int n, int persons, int items, bool logit, bool bad,
-                          bool hand = false) {
+                          bool hand = false,
+                          std::optional<double> prior = std::nullopt,
+                          int y_all = -1) {
   const int m = 3;
   std::vector<int32_t> jj, ii, ys;
   for (int i = 0; i < n; ++i) {
     jj.push_back((i * 7) % persons);
     ii.push_back((i * 3) % items);
-    ys.push_back((i * 5) % (m + 1));
+    ys.push_back(y_all >= 0 ? y_all : (i * 5) % (m + 1));
   }
   if (bad) ys[n / 2] = m + 1;
   return build([&](Builder& b) {
@@ -3127,6 +3132,7 @@ Prog rating_scale_program(int n, int persons, int items, bool logit, bool bad,
     const ValueId alpha = b.param(Type::vec(items));
     const ValueId beta = b.param(Type::vec(items));
     const ValueId kappa = b.param(Type::vec(m));
+    if (prior) b.target_add(b.constant(*prior));
     const ValueId jv = b.constant_ivec(jj), iv = b.constant_ivec(ii),
                   yv = b.constant_ivec(ys);
     const uint8_t variant =
@@ -3214,10 +3220,11 @@ std::vector<std::vector<double>> rating_scale_points(int params) {
 // vectorize_loops batches the trips of a rating scale model
 // mechanically: the per-trip vectors become rows, the cumsum and softmax
 // calls their grouped forms, and the categorical calls one call of its rows
-// form. pass_fuse_categorical_glm then rewrites the rows as one
-// categorical_logit_glm call, whose rows are the trips' logits
-// j * q - cumsum(append_row(0, kappa))[j]. A loop over a q computed by hand
-// as one vector takes the same two steps.
+// form, which returns each row's term. A loop over a q computed by hand as
+// one vector takes the same step. pass_fuse_categorical_glm leaves that
+// call alone: one categorical_logit_glm call would add each group's terms
+// before the target does (test_categorical_glm_rows covers the rows calls
+// that it takes).
 void test_vectorize_rating_scale_loops() {
   const int n = 60, persons = 12, items = 4;
   const std::vector<std::vector<double>> pts =
@@ -3250,17 +3257,38 @@ void test_vectorize_rating_scale_loops() {
         // add the shared parameters' adjoints in another order.
         check_parity(tag + "rows", before, p, pts, 1e-13, true);
         expect_same_lp(tag + "rows", before, p, pts);
-        expect_count(tag + "glm fused", pass_fuse_categorical_glm(p.m, p.fn),
-                     1);
-        expect_count(tag + "one glm",
-                     count_kernel(p, OP_CATEGORICAL_LOGIT_GLM_LPMF), 1);
-        expect_count(tag + "no categorical", count_kernel(p, OP_CATEGORICAL),
-                     0);
-        expect_count(tag + "no softmax", count_kernel(p, OP_SOFTMAX), 0);
-        // The GLM normalizes each row's logits in its own order.
-        check_parity(tag + "rating scale", before, p, pts, 1e-12, true);
+        expect_count(tag + "glm not fused",
+                     pass_fuse_categorical_glm(p.m, p.fn), 0);
+        expect_count(tag + "rows call kept", count_categorical_rows(p), 1);
+        expect_count(tag + "no glm",
+                     count_kernel(p, OP_CATEGORICAL_LOGIT_GLM_LPMF), 0);
+        expect_same_lp(tag + "rows kept", before, p, pts);
       }
     }
+  {
+    // target += 1.7e308, then 33 rows whose logits are [0, -6e306, -6e306,
+    // -6e306] at outcome 2, each a term of -6e306: the loop's target stays
+    // finite at 1.7e308 - 33 * 6e306, where one sum of the rows' terms,
+    // -1.98e308, is -inf.
+    const int rows = 33;
+    const Prog before = rating_scale_program(rows, persons, items, true, false,
+                                             false, 1.7e308, 1);
+    std::vector<double> x((size_t)(persons + 2 * items), 0.0);
+    x.insert(x.end(), {6e306, 0.0, 0.0});
+    Prog p;
+    expect_count("glm overflow vectorized", vectorized(before, &p), 1);
+    expect_count("glm overflow not fused", pass_fuse_categorical_glm(p.m, p.fn),
+                 0);
+    check_parity("glm overflow", before, p, {x}, 0.0, true);
+    auto c = compile(p, true);
+    const Outcome o = evaluate(*c, x);
+    expect_true("glm overflow runs", !o.threw);
+    expect_true("glm overflow lp finite", std::isfinite(o.lp));
+    expect_true("glm overflow lp_double finite", std::isfinite(o.lp_double));
+    double want = 1.7e308;
+    for (int r = 0; r < rows; ++r) want -= 6e306;
+    expect_match("glm overflow lp", o.lp, want, 1e-15);
+  }
   {
     // An outcome out of range on one trip: the rows call throws as the
     // loop did, at the same row, and the GLM does not take the rows.
@@ -3289,6 +3317,9 @@ struct StridedRows {
   // A `target += 1e-30 * mu[0]` after the loop, so that mu has an adjoint
   // of 1e-30 before the loop's pullbacks add theirs.
   bool later_use = false;
+  // A `target += each_trip` after each trip's categorical term, read from
+  // data on each trip.
+  std::optional<double> each_trip;
 };
 Prog strided_rows_program(const StridedRows& c) {
   return build([&](Builder& b) {
@@ -3307,6 +3338,9 @@ Prog strided_rows_program(const StridedRows& c) {
     cat.adjoint_mask = 2;
     const uint32_t s_cat = b.add_site(cat);
     if (c.prior) b.target_add(b.constant(*c.prior));
+    const ValueId each = c.each_trip ? b.constant_vec(std::vector<double>(
+                                           (size_t)(c.hi + 1), *c.each_trip))
+                                     : ValueId{};
     b.for_loop(
         i32(b, c.lo), i32(b, c.hi), {},
         [&](ValueId i, const std::vector<ValueId>&) {
@@ -3316,6 +3350,7 @@ Prog strided_rows_program(const StridedRows& c) {
           const ValueId row = b.gather_run(mu, at, c.w);
           const ValueId y = b.cast(CastOp::ToF64, b.extract(yv, {i}));
           b.target_add(b.call_kernel(s_cat, {y, row}, {Type::scalar()})[0]);
+          if (c.each_trip) b.target_add(b.extract(each, {i}));
           return std::vector<ValueId>{};
         });
     if (c.later_use)
@@ -3407,6 +3442,30 @@ void test_vectorize_strided_rows_edges() {
     expect_true("target overflow runs", !o.threw);
     expect_match("target overflow lp", o.lp, -1e308, 0.0);
     expect_match("target overflow lp_double", o.lp_double, -1e308, 0.0);
+  }
+  {
+    // Each of two trips adds a term of -1e308, then 1e308: the loop's
+    // target goes -1e308, 0, -1e308, 0. A lane of the rows' terms that one
+    // TargetAdd adds before the other TargetAdd's lane gives -inf, so the
+    // rows do not batch while another TargetAdd shares the loop.
+    StridedRows c{2, 2, 0, 1};
+    c.ys = {2, 2};
+    c.each_trip = 1e308;
+    const std::vector<double> x{0, -1e308, 0, -1e308};
+    const Prog before = strided_rows_program(c);
+    int loops = 0;
+    const Prog p = vectorized_rows(before, &loops);
+    expect_count("two target adds no rows call", count_categorical_rows(p), 0);
+    check_parity("two target adds", before, p, {x}, 0.0, true);
+    for (bool native : {false, true}) {
+      auto cp = compile(p, native);
+      const Outcome o = evaluate(*cp, x);
+      const std::string tag =
+          std::string("two target adds") + (native ? " native" : "");
+      expect_true(tag + " runs", !o.threw);
+      expect_match(tag + " lp", o.lp, 0.0, 0.0);
+      expect_match(tag + " lp_double", o.lp_double, 0.0, 0.0);
+    }
   }
   {
     // mu[0]'s adjoint is 1e-30 before the loop's pullbacks run. Row 0
@@ -11408,10 +11467,31 @@ void test_vectorize_strip_mine() {
     }
   };
 
-  // 1. Exact tile multiple (N = 2 * kTile), non-multiple (N = 2 * kTile + 7),
-  //    and r == 1 edge case (N = 3 * kTile + 1, which adjusts to q = 2 tiles +
-  //    tail of kTile + 1), in Default and Fast modes.
-  for (int64_t N : {2 * kTile, 2 * kTile + 7, 3 * kTile + 1}) {
+  // The elements that each TargetAdd adds, outside loops and in the tile
+  // loop's body.
+  const auto target_add_lens = [](const Prog& p) {
+    std::vector<int64_t> lens;
+    for (OpId oi : p.m.region(p.m.functions[p.fn].body).ops) {
+      const ir::Op op = p.m.op(oi);
+      if (op.kind == OpKind::TargetAdd)
+        lens.push_back(p.m.type(p.m.in(op, 0)).size());
+      if (op.kind == OpKind::For)
+        for (OpId boi : p.m.region(op, 0).ops)
+          if (p.m.op(boi).kind == OpKind::TargetAdd)
+            lens.push_back(p.m.type(p.m.in(p.m.op(boi), 0)).size());
+    }
+    return lens;
+  };
+
+  // 1. Exact tile multiple (N = 2 * kTile), a remainder of at least
+  //    kFoldMinTerms (N = 2 * kTile + 300), and remainders below it (N = 2 *
+  //    kTile + 7, and N = 3 * kTile + 1), whose last full tile and remainder
+  //    become two tiles of kTile + r - kFoldMinTerms and kFoldMinTerms
+  //    elements. The tile loop runs the full tiles when there are two or
+  //    more; one full tile is a static range.
+  for (int64_t N : {2 * kTile, 2 * kTile + 300, 2 * kTile + 7, 3 * kTile + 1}) {
+    const int64_t r = N % kTile;
+    const int64_t loop_tiles = N / kTile - (r > 0 && r < kFoldMinTerms);
     const int64_t M = 8;
     const Prog base = build_gather_log_loop(N, M);
     const std::vector<double> x = {0.2, 0.5, 1.3, 2.7, 0.8, 1.9, 0.35, 3.1};
@@ -11448,13 +11528,67 @@ void test_vectorize_strip_mine() {
       }
       const std::string tag =
           "strip_mine N=" + std::to_string(N) + (true ? " def" : " fast");
-      expect_count(tag + " has tiled For", for_count, 1);
-      expect_true(tag + " has tiled OP_GATHER", tiled_gather_count >= 1);
+      expect_count(tag + " has tiled For", for_count, loop_tiles >= 2);
+      if (loop_tiles >= 2)
+        expect_true(tag + " has tiled OP_GATHER", tiled_gather_count >= 1);
       expect_true(tag + " loop temp <= kTile", max_loop_out <= kTile);
+      // Every tile adds kFoldMinTerms to kTile terms, so its fold is
+      // compensated as the loop's was.
+      const std::vector<int64_t> lens = target_add_lens(opt);
+      expect_true(tag + " has TargetAdds", !lens.empty());
+      for (int64_t n : lens)
+        expect_true(tag + " tile of " + std::to_string(n) + " terms",
+                    n >= kFoldMinTerms && n <= kTile);
 
       check_parity(tag, base, opt, {x}, 1e-12, true);
       check_interp_jit_bits(tag, opt, x);
     }
+  }
+
+  // 1b. N = 2 * kTile + 255: 2 * kTile terms of log(0.5) = -log(2), then 255
+  //     of log(1 - 2^-42), about -2^-42. The loop's 8447 terms fold
+  //     compensated; a tail of 255 alone would not, and would lose each of
+  //     its terms, which are below half an ULP of the target. The tiles keep
+  //     every term: the same bits as the loop.
+  {
+    const int64_t N = 2 * kTile + 255;
+    const Prog base = build([&](Builder& b) {
+      const ValueId theta = b.param(Type::vec(2));
+      std::vector<int32_t> idx((size_t)N, 0);
+      for (int64_t i = 2 * kTile; i < N; ++i) idx[(size_t)i] = 1;
+      const ValueId idx_arr = b.constant_ivec(idx);
+      b.for_loop(i32(b, 0), i32(b, (int32_t)(N - 1)), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   const ValueId x =
+                       b.extract(theta, {b.extract(idx_arr, {iv})});
+                   b.target_add(b.unary(UnaryOp::Log, x));
+                   return std::vector<ValueId>{};
+                 });
+    });
+    const std::vector<double> x{0.5, 1.0 - std::ldexp(1.0, -42)};
+    Prog opt = base;
+    PassOptions po = PassOptions{};
+    po.vectorize_for_interp = true;
+    expect_count("strip_mine short tail vectorized",
+                 run_stanlir_passes(opt.m, opt.fn, po).loops_vectorized, 1);
+    assert_module_valid(opt.m, IrStage::High, "strip_mine_short_tail");
+    const std::vector<int64_t> lens = target_add_lens(opt);
+    expect_true("strip_mine short tail has TargetAdds", !lens.empty());
+    for (int64_t n : lens)
+      expect_true("strip_mine short tail tile of " + std::to_string(n),
+                  n >= kFoldMinTerms && n <= kTile);
+    check_parity("strip_mine short tail", base, opt, {x}, 0.0, true);
+    check_interp_jit_bits("strip_mine short tail", opt, x);
+    // The compensated sum is within 2 ULP of the true one; the tail's
+    // terms add 255 * 2^-42, about 64 ULP of the target.
+    auto c = compile(opt, true);
+    const Outcome o = evaluate(*c, x);
+    const double tail = 255 * std::log1p(-std::ldexp(1.0, -42));
+    const double head = 2 * kTile * std::log(0.5);
+    const double ulp = std::nextafter(-head, INFINITY) + head;
+    expect_true("strip_mine short tail runs", !o.threw);
+    expect_true("strip_mine short tail keeps the tail",
+                std::fabs(o.lp - (head + tail)) <= 2 * ulp);
   }
 
   // 2. Error order on throwing density op: competing failures across tile 0,

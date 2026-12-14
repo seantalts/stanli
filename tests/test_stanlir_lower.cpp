@@ -3248,10 +3248,16 @@ void test_post_stdlib_unswitch_von_mises() {
       std::printf("FAIL %s threw: '%s' / '%s'\n", at, eb.c_str(), eo.c_str());
       continue;
     }
-    // Equal, infinities included, or within rtol.
+    // Equal, or both finite and within rtol. An infinite `want` needs `got`
+    // to be the same infinity: close() alone would accept any value, since
+    // |got - want| <= rtol * |want| holds.
     const auto near = [](const std::string& what, double got, double want,
                          double rtol) {
-      if (got != want) close(what, got, want, rtol);
+      if (got == want) return;
+      if (std::isinf(want) || std::isinf(got))
+        report_mismatch(what, got, want, "infinities differ");
+      else
+        close(what, got, want, rtol);
     };
     // Stan Math's prim von_mises_lpdf loses extreme kappa (0 at 1e300,
     // NaN at DBL_MAX), where the stdlib density stays finite
