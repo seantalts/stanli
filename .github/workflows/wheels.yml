@@ -3492,6 +3492,8 @@ jobs:
           node tests/test_wasm.cjs web/stanli.js web/stanli-compiler.js
           node tests/test_worker_diagnostics.cjs web/stanli.js \
             web/stanli-compiler.js
+          node tests/test_worker_progress.cjs web/stanli.js \
+            web/stanli-compiler.js
 
       - name: Assemble the page and the npm package
         run: |

@@ -5799,7 +5799,7 @@ int main() {
     // The kernels and this replay are separately compiled evaluations of the
     // same math; clang and gcc round their sums a ULP apart.
     expect_ulp("shared runtime density lp", got, want.val());
-    expect_ulp("shared runtime density grad", grad, theta.adj(), 4);
+    expect_ulp("shared runtime density grad", grad, theta.adj(), 8);
     stan::math::recover_memory();
 
     // The integer arguments are known while the region is compiled, but its

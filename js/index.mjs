@@ -150,7 +150,13 @@ function pathfinderInitOptions(value) {
  * @param {function(Object)} [opts.onLive]  Streaming draws while NUTS
  *   runs: {liveMeta: {names, warmup, samples}} once per call, then
  *   {live: {phase: "warmup"|"sampling", i, nCon?, rows?}} where rows is
- *   a transferred ArrayBuffer of constrained draws, nCon wide.
+ *   a transferred ArrayBuffer of constrained draws, nCon wide. A message
+ *   comes after the first transition and after the last transition of
+ *   each phase. Between those, a message comes only when at least 100 ms
+ *   have passed since the previous one, so the last warmup message
+ *   starts the interval for the first draws. A chunk of draws also goes
+ *   out early once it holds 20 rows or 65536 numbers, whichever is fewer
+ *   rows (at least one row).
  *   Pathfinder streams {live: {phase: "path", iter, lp}} instead, one
  *   message per L-BFGS iterate.
  * @returns {Promise<{names: string[], samples: number, generatedStart: number,

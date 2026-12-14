@@ -10,6 +10,21 @@ importScripts("stanli.js");
 
 const ready = createStanli();
 
+// The shortest interval between two ordinary live sampler messages. The
+// first transition and the last transition of each phase are always
+// reported; between them a message goes out only when LIVE_MS has passed
+// since the previous one. The last warmup message therefore starts the
+// interval for the first draws, unless LIVE_ROWS or LIVE_VALUES fills a
+// chunk sooner. The page repaints at most every 60 ms, so a shorter interval
+// would only add message traffic.
+const LIVE_MS = 100;
+// A chunk of streamed draws holds at most LIVE_ROWS rows and at most
+// LIVE_VALUES numbers (512 KiB), whichever bound is lower, so that a fast
+// model with thousands of parameters does not build megabytes of draws
+// between two messages. A row wider than LIVE_VALUES goes out alone.
+const LIVE_ROWS = 20;
+const LIVE_VALUES = 65536;
+
 // The stanli compiler (stanc3 plus the portable-MIR encoder) loads only when
 // a request arrives with Stan source. Apps that ship a fixed model compile it
 // to MIR ahead of time and never pay for the compiler.
@@ -310,24 +325,40 @@ onmessage = async (e) => {
             M._stanli_output_column_name(model, BigInt(i))));
 
       // Stream: the page plots the chain as it grows from the constrained
-      // parameters, the first columns of each row, in chunks of 20 rows to
-      // keep message traffic sane. Streaming is opt-in: without a live
-      // consumer the sampler runs the plain path and pays nothing for
-      // callbacks or message traffic.
+      // parameters, the first columns of each row. Streaming is opt-in:
+      // without a live consumer the sampler runs the plain path and pays
+      // nothing for callbacks or message traffic.
+      //
+      // Post by elapsed time, not by transition count. One transition costs
+      // anywhere from microseconds to seconds (ldaK5 runs about a thousand
+      // gradients of 2.5 ms each per warmup transition), so any fixed count
+      // either floods the page or leaves it silent for minutes. A message
+      // goes out on the first transition, at most every LIVE_MS after that,
+      // and on the last transition of each phase. A chunk of draws also goes
+      // out as soon as it reaches rowCap rows.
       let live = null;
       if (req.live && !pathfinder) {
         const nLive = Number(M._stanli_n_constrained(model));
         postMessage({ liveMeta: { names: names.slice(0, nLive), warmup,
                                   samples } });
+        const rowCap = Math.max(1, Math.min(LIVE_ROWS,
+                                            Math.floor(LIVE_VALUES / nLive)));
         let pend = [];
+        let lastPost = -Infinity;
+        const due = (force) => {
+          const now = performance.now();
+          if (!force && now - lastPost < LIVE_MS) return false;
+          lastPost = now;
+          return true;
+        };
         live = {
           onWarmup(i) {
-            if (i % 25 === 0 || i + 1 === warmup)
+            if (due(i + 1 === warmup))
               postMessage({ live: { phase: "warmup", i: i + 1 } });
           },
           onRow(i, rowPtr) {
             pend.push(M.HEAPF64.slice(rowPtr / 8, rowPtr / 8 + nLive));
-            if (pend.length >= 20 || i + 1 === samples) {
+            if (due(i + 1 === samples || pend.length >= rowCap)) {
               const chunk = new Float64Array(pend.length * nLive);
               pend.forEach((r, k) => chunk.set(r, k * nLive));
               pend = [];
