@@ -115,6 +115,7 @@ struct LowerResult {
   // whether or not MirIslandOptions::include_jacobian added it. Without
   // one, the programs for both settings are the same.
   bool jacobian_terms = false;
+  int restarts = 0;
 };
 
 // How a whole-model log_prob program lowers reduce_sum. Nothing here

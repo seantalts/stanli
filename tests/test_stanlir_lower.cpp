@@ -25,7 +25,9 @@
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace stanli {
@@ -482,6 +484,381 @@ void test_loops() {
       check_fd("nested", is, is.inputs(), {1.0});
     }
   }
+}
+
+
+// Covers refusal handling after removing all thread_local state:
+// 1. Nested rolled-loop with an inner int-loop whose mutated integer is used
+//    as a declaration extent: inner int-loop unrolls locally while outer loop
+//    stays rolled.
+// 2. Statement versioning (TernaryIf extent choice) inside a rolled loop:
+//    statement versions locally while outer loop stays rolled.
+// 3. Outer int-loop unrolling outside every rolled loop.
+// 4. Concurrent multi-threaded lowering mixing all three cases plus a genuine
+//    refusal, verifying zero cross-thread state leakage.
+void test_model_loop_refusal_no_tls() {
+  auto make_ternary = [](Expr c, Expr t, Expr f) {
+    Expr e;
+    e.kind = Expr::TernaryIf;
+    e.args = {std::move(c), std::move(t), std::move(f)};
+    e.unsized = kInt;
+    e.data_only = true;
+    return e;
+  };
+  auto make_x_opts = []() {
+    MirIslandOptions o;
+    o.bind_extern = [](const std::string& name, OuterValue* ov) {
+      if (name != "x") return false;
+      *ov = scalar_in();
+      return true;
+    };
+    return o;
+  };
+  auto count_fors = [](const Module& m) {
+    size_t fors = 0;
+    for (uint32_t oi = 0; oi < m.num_ops(); ++oi)
+      fors += m.op(OpId{oi}).kind == OpKind::For;
+    return fors;
+  };
+
+  // Case 1: nested rolled loop + inner int-loop unrolling.
+  auto make_nested_int_loop = []() {
+    return std::vector<Stmt>{
+        decl("s", "SReal"),
+        assign("s", lit_real(0)),
+        for_("n", lit_int(1), lit_int(3),
+             {decl("c", "SInt"),
+              assign("c", lit_int(0)),
+              for_("i", lit_int(1), lit_int(4),
+                   {assign("c",
+                           fun("Plus__", {var("c", kInt), lit_int(1)}, kInt))}),
+              decl("v", "SVector", {var("c", kInt)}),
+              assign("v", fun("rep_vector", {var("x"), var("c", kInt)}, kVec)),
+              assign("s", add(var("s"), fun("sum", {var("v", kVec)})))}),
+        target(var("s"))};
+  };
+  {
+    ModelPasses passes;
+    passes.enabled = false;
+    Island is;
+    is.res = lower_mir_model(make_nested_int_loop(), make_x_opts(), passes);
+    is.values = {{"x", {0.7}}};
+    if (lowered("nested int-loop refusal", is)) {
+      const size_t fors = count_fors(*is.res.program->module);
+      expect_true("nested int-loop keeps outer For rolled", fors >= 1);
+      expect_true("nested int-loop avoids whole-model restart",
+                  is.res.restarts == 0);
+      const Run r = run(is, is.inputs(), {});
+      close("nested int-loop lp", r.lp, 12.0 * 0.7);
+      close("nested int-loop grad", grad_of(is, r, "x"), 12.0);
+    }
+  }
+
+  // Case 2: version_stmt refusal (TernaryIf extent) inside a rolled loop.
+  auto make_version_stmt = [&]() {
+    Expr cond = cmp("Greater__", var("i", kInt, true), lit_int(1));
+    cond.unsized = kInt;
+    cond.data_only = true;
+    Expr choice = make_ternary(cond, lit_int(2), lit_int(3));
+    return std::vector<Stmt>{
+        for_("i", lit_int(1), lit_int(3),
+             {target(fun("sum",
+                         {fun("rep_vector", {var("x"), choice}, kVec)}))})};
+  };
+  {
+    ModelPasses passes;
+    passes.enabled = false;
+    Island is;
+    is.res = lower_mir_model(make_version_stmt(), make_x_opts(), passes);
+    is.values = {{"x", {0.5}}};
+    if (lowered("version_stmt in rolled loop", is)) {
+      const size_t fors = count_fors(*is.res.program->module);
+      expect_true("version_stmt keeps outer For rolled", fors >= 1);
+      expect_true("version_stmt avoids whole-model restart",
+                  is.res.restarts == 0);
+      const Run r = run(is, is.inputs(), {});
+      // i=1 -> 3*x, i=2 -> 2*x, i=3 -> 2*x => 7*x
+      close("version_stmt lp", r.lp, 7.0 * 0.5);
+      close("version_stmt grad", grad_of(is, r, "x"), 7.0);
+    }
+  }
+
+  // Case 3: outer int-loop unrolling outside any rolled loop.
+  auto make_outer_int_loop = []() {
+    return std::vector<Stmt>{
+        decl("c", "SInt"),
+        assign("c", lit_int(0)),
+        for_("i", lit_int(1), lit_int(4),
+             {assign("c",
+                     fun("Plus__", {var("c", kInt), var("i", kInt)}, kInt))}),
+        decl("v", "SVector", {var("c", kInt)}),
+        assign("v", fun("rep_vector", {var("x"), var("c", kInt)}, kVec)),
+        target(fun("sum", {var("v", kVec)}))};
+  };
+  {
+    ModelPasses passes;
+    passes.enabled = false;
+    Island is;
+    is.res = lower_mir_model(make_outer_int_loop(), make_x_opts(), passes);
+    is.values = {{"x", {0.4}}};
+    if (lowered("outer int-loop refusal", is)) {
+      const size_t fors = count_fors(*is.res.program->module);
+      expect_true("outer int-loop unrolled", fors == 0);
+      expect_true("outer int-loop uses whole-model restart",
+                  is.res.restarts >= 1);
+      const Run r = run(is, is.inputs(), {});
+      close("outer int-loop lp", r.lp, 10.0 * 0.4);
+      close("outer int-loop grad", grad_of(is, r, "x"), 10.0);
+    }
+  }
+
+  // Case 4: two successive local retries from one LoopSnapshot (inner int-loop
+  // unroll + version_stmt inside the same outer rolled loop).
+  auto make_multi_local_retry = [&]() {
+    Expr cond = cmp("Greater__", var("n", kInt, true), lit_int(1));
+    cond.unsized = kInt;
+    cond.data_only = true;
+    Expr choice = make_ternary(cond, lit_int(2), lit_int(3));
+    return std::vector<Stmt>{
+        decl("s", "SReal"),
+        assign("s", lit_real(0)),
+        for_("n", lit_int(1), lit_int(3),
+             {decl("c", "SInt"),
+              assign("c", lit_int(0)),
+              for_("i", lit_int(1), lit_int(3),
+                   {assign("c", fun("Plus__", {var("c", kInt), lit_int(1)},
+                                    kInt))}),
+              decl("v", "SVector", {var("c", kInt)}),
+              assign("v", fun("rep_vector", {var("x"), var("c", kInt)}, kVec)),
+              assign("s", add(var("s"), fun("sum", {var("v", kVec)}))),
+              target(fun("sum",
+                         {fun("rep_vector", {var("x"), choice}, kVec)}))}),
+        target(var("s"))};
+  };
+  {
+    ModelPasses passes;
+    passes.enabled = false;
+    Island is;
+    is.res = lower_mir_model(make_multi_local_retry(), make_x_opts(), passes);
+    is.values = {{"x", {0.5}}};
+    if (lowered("multi local retry from one snapshot", is)) {
+      const size_t fors = count_fors(*is.res.program->module);
+      expect_true("multi local retry keeps outer For rolled", fors >= 1);
+      expect_true("multi local retry avoids whole-model restart",
+                  is.res.restarts == 0);
+      const Run r = run(is, is.inputs(), {});
+      // s: 3 * 3 * x = 9x; version_stmt: (3 + 2 + 2) * x = 7x => 16x
+      close("multi local retry lp", r.lp, 16.0 * 0.5);
+      close("multi local retry grad", grad_of(is, r, "x"), 16.0);
+    }
+  }
+
+  // Case 5: repeated callee across snapshot boundary (loop stays rolled in
+  // first call before outer loop, then refuses inside outer loop -> must fall
+  // back cleanly to whole-model restart).
+  FunDef helper_fn;
+  helper_fn.name = "count_and_scale";
+  helper_fn.arg_names = {"x", "use_extent"};
+  helper_fn.arg_views = {kReal, kInt};
+  helper_fn.arg_data_only = {false, true};
+  helper_fn.results = {kReal};
+  helper_fn.body = {
+      decl("c", "SInt"),
+      assign("c", lit_int(0)),
+      for_("i", lit_int(1), lit_int(3),
+           {assign("c", fun("Plus__", {var("c", kInt), lit_int(1)}, kInt))}),
+      if_(cmp("Greater__", var("use_extent", kInt, true), lit_int(0)),
+          {decl("v", "SVector", {var("c", kInt)}),
+           assign("v", fun("rep_vector", {var("x"), var("c", kInt)}, kVec)),
+           ret(fun("sum", {var("v", kVec)}))}),
+      ret(mul(var("x"), var("c", kInt)))};
+  FunMap helper_funs{{"count_and_scale", &helper_fn}};
+  auto make_repeated_callee = []() {
+    return std::vector<Stmt>{
+        target(fun("count_and_scale", {var("x"), lit_int(0)}, kReal,
+                   Expr::Lib::UserDefined)),
+        for_("n", lit_int(1), lit_int(2),
+             {target(fun("count_and_scale", {var("x"), lit_int(1)}, kReal,
+                         Expr::Lib::UserDefined))})};
+  };
+  {
+    ModelPasses passes;
+    passes.enabled = false;
+    MirIslandOptions o = make_x_opts();
+    o.funs = &helper_funs;
+    Island is;
+    is.res = lower_mir_model(make_repeated_callee(), o, passes);
+    is.values = {{"x", {0.6}}};
+    if (lowered("repeated callee across snapshot boundary", is)) {
+      const Module& m = *is.res.program->module;
+      std::vector<OpId> fn_fors;
+      std::map<uint32_t, double> const_vals;
+      std::function<void(RegionId)> collect_fors = [&](RegionId rid) {
+        for (OpId oi : m.region(rid).ops) {
+          const ir::Op op = m.op(oi);
+          if (op.kind == OpKind::Const && op.n_out == 1)
+            const_vals[m.out(op).v] = m.pool[op.aux];
+          if (op.kind == OpKind::For) fn_fors.push_back(oi);
+          for (uint16_t r = 0; r < op.n_regions; ++r)
+            collect_fors(op.region_id(r));
+        }
+      };
+      collect_fors(m.functions[is.res.program->plain_fn].body);
+      expect_true("repeated callee keeps only outer For", fn_fors.size() == 1);
+      if (fn_fors.size() == 1) {
+        const ir::Op fop = m.op(fn_fors[0]);
+        const ValueId lo_v = m.in(fop, 0);
+        const ValueId hi_v = m.in(fop, 1);
+        expect_true("repeated callee outer For is 1..2",
+                    const_vals.count(lo_v.v) && const_vals[lo_v.v] == 1.0 &&
+                        const_vals.count(hi_v.v) && const_vals[hi_v.v] == 2.0);
+      }
+      expect_true("repeated callee falls back to whole-model restart",
+                  is.res.restarts >= 1);
+      const Run r = run(is, is.inputs(), {});
+      // First call: 3*x; outer loop (2 trips): 2 * 3*x = 6*x => 9*x
+      close("repeated callee lp", r.lp, 9.0 * 0.6);
+      close("repeated callee grad", grad_of(is, r, "x"), 9.0);
+    }
+  }
+
+  // Case 6: while_loop inside a rolled for_loop with a TernaryIf extent choice
+  // (exercises stable source_body pointers on version_stmt retry).
+  auto make_while_in_for = [&]() {
+    Expr cond = cmp("Greater__", var("n", kInt, true), lit_int(1));
+    cond.unsized = kInt;
+    cond.data_only = true;
+    Expr choice = make_ternary(cond, lit_int(2), lit_int(3));
+    return std::vector<Stmt>{
+        for_("n", lit_int(1), lit_int(3),
+             {decl("k", "SInt"),
+              assign("k", lit_int(0)),
+              while_(cmp("Less__", var("k", kInt), var("n", kInt)),
+                     {target(fun("sum",
+                                 {fun("rep_vector", {var("x"), choice},
+                                      kVec)})),
+                      assign("k", fun("Plus__", {var("k", kInt), lit_int(1)},
+                                      kInt))})})};
+  };
+  {
+    ModelPasses passes;
+    passes.enabled = false;
+    Island is;
+    is.res = lower_mir_model(make_while_in_for(), make_x_opts(), passes);
+    is.values = {{"x", {0.3}}};
+    if (lowered("while_loop version_stmt inside rolled for", is)) {
+      expect_true("while_loop version_stmt avoids whole-model restart",
+                  is.res.restarts == 0);
+      const Run r = run(is, is.inputs(), {});
+      // n=1: 1*3x = 3x; n=2: 2*2x = 4x; n=3: 3*2x = 6x => 13x
+      close("while_loop version_stmt lp", r.lp, 13.0 * 0.3);
+      close("while_loop version_stmt grad", grad_of(is, r, "x"), 13.0);
+    }
+  }
+
+  // Case 7: recursive callee whose active loop `self` refuses in the base
+  // case: local retry must decline because an earlier occurrence of `self` is
+  // active on stmt_stack_, falling back to whole-model restart.
+  FunDef rec_fn;
+  rec_fn.name = "rec_loop";
+  rec_fn.arg_names = {"x", "d"};
+  rec_fn.arg_views = {kReal, kInt};
+  rec_fn.arg_data_only = {false, true};
+  rec_fn.results = {kReal};
+  rec_fn.body = {
+      decl("s", "SReal"),
+      assign("s", lit_real(0)),
+      for_("i", lit_int(1), lit_int(2),
+           {if_(cmp("Greater__", var("d", kInt, true), lit_int(0)),
+                {assign("s",
+                        add(var("s"),
+                            fun("rec_loop",
+                                {var("x"),
+                                 fun("Minus__", {var("d", kInt), lit_int(1)},
+                                     kInt)},
+                                kReal, Expr::Lib::UserDefined)))},
+                {decl("v", "SVector",
+                      {fun("Plus__", {var("i", kInt), lit_int(0)}, kInt)}),
+                 assign("v",
+                        fun("rep_vector",
+                            {var("x"),
+                             fun("Plus__", {var("i", kInt), lit_int(0)}, kInt)},
+                            kVec)),
+                 assign("s", add(var("s"), fun("sum", {var("v", kVec)})))})}),
+      ret(var("s"))};
+  FunMap rec_funs{{"rec_loop", &rec_fn}};
+  {
+    ModelPasses passes;
+    passes.enabled = false;
+    MirIslandOptions o = make_x_opts();
+    o.funs = &rec_funs;
+    std::vector<Stmt> body = {
+        target(fun("rec_loop", {var("x"), lit_int(1)}, kReal,
+                   Expr::Lib::UserDefined))};
+    Island is;
+    is.res = lower_mir_model(body, o, passes);
+    is.values = {{"x", {0.4}}};
+    if (lowered("recursive active self loop refusal", is)) {
+      // Inner recursive occurrence of `self` declines local retry because an
+      // earlier occurrence is active on stmt_stack_; the outermost `self`
+      // catches it and unrolls `self` across all recursion levels (0 Fors).
+      expect_true("recursive self loop unrolled across all levels",
+                  count_fors(*is.res.program->module) == 0);
+      expect_true("recursive self loop handled at outermost snapshot",
+                  is.res.restarts == 0);
+      const Run r = run(is, is.inputs(), {});
+      // d=1 calls d=0 twice; each d=0 sums rep_vector(x, 1) + rep_vector(x, 2)
+      // = 3*x => 6*x total.
+      close("recursive self loop lp", r.lp, 6.0 * 0.4);
+      close("recursive self loop grad", grad_of(is, r, "x"), 6.0);
+    }
+  }
+
+  // Case 8: concurrent multi-threaded lowering exercising active-loop refusals,
+  // local retries, whole-model restarts, and unwinding with zero leakage.
+  ensure_kernels_registered();
+  std::atomic<int> thread_errors{0};
+  std::vector<std::thread> workers;
+  for (int tid = 0; tid < 8; ++tid) {
+    workers.emplace_back([&, tid]() {
+      ModelPasses passes;
+      passes.enabled = false;
+      MirIslandOptions o = make_x_opts();
+      o.funs = &helper_funs;
+      for (int iter = 0; iter < 24; ++iter) {
+        const int mode = (tid + iter) % 6;
+        if (mode == 0) {
+          auto res = lower_mir_model(make_nested_int_loop(), o, passes);
+          if (!res.ok || count_fors(*res.program->module) < 1)
+            ++thread_errors;
+        } else if (mode == 1) {
+          auto res = lower_mir_model(make_multi_local_retry(), o, passes);
+          if (!res.ok || count_fors(*res.program->module) < 1)
+            ++thread_errors;
+        } else if (mode == 2) {
+          auto res = lower_mir_model(make_repeated_callee(), o, passes);
+          if (!res.ok) ++thread_errors;
+        } else if (mode == 3) {
+          auto res = lower_mir_model(make_while_in_for(), o, passes);
+          if (!res.ok) ++thread_errors;
+        } else if (mode == 4) {
+          auto res = lower_mir_model(make_outer_int_loop(), o, passes);
+          if (!res.ok || count_fors(*res.program->module) != 0)
+            ++thread_errors;
+        } else {
+          // Genuine refusal unwinding through an active rolled loop.
+          std::vector<Stmt> bad = {
+              for_("i", lit_int(1), lit_int(3),
+                   {assign("no_such_var", var("x"))})};
+          auto res = lower_mir_model(bad, o, passes);
+          if (res.ok) ++thread_errors;
+        }
+      }
+    });
+  }
+  for (std::thread& t : workers) t.join();
+  expect_true("concurrent multi-threaded lowering zero errors",
+              thread_errors.load() == 0);
 }
 
 void test_break_continue() {
@@ -2898,6 +3275,7 @@ int main() {
       {"loops", test_loops},
       {"model_loop_refusal", test_model_loop_refusal},
       {"model_loop_snapshot_unroll", test_model_loop_snapshot_unroll},
+      {"model_loop_refusal_no_tls", test_model_loop_refusal_no_tls},
       {"break_continue", test_break_continue},
       {"function_return", test_function_return},
       {"target_messages", test_target_messages},
