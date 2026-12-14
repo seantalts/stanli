@@ -25,7 +25,8 @@ let () =
       , Arg.String set_passes
       , "none, o1 (the shipping passes), or a comma-separated list of \
          optimization_settings field names (optionally starting with o1 and \
-         using -<pass> to disable passes)" )
+         using -<pass> to disable passes; preserve_stability cannot be \
+         disabled)" )
     ; ( "--include-path"
       , Arg.String (fun path -> include_paths := path :: !include_paths)
       , "directory to search for Stan includes (repeatable)" )

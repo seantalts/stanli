@@ -50,7 +50,7 @@ The reference binary accepts four additional flags that R never passes:
 | --- | --- |
 | `--model-only` | Omit user-defined functions not called by any model block. Native tools pass this; the embedded compiler does the same. |
 | `--stdlib` | Compile stanli's Stan standard library (stanc3's `--stdlib` mode). |
-| `--passes SPEC` | Override optimization passes: `none`, `o1` (default), or a comma-separated list of pass names (optionally starting with `o1` and using `-<pass>` to disable passes). |
+| `--passes SPEC` | Override optimization passes: `none`, `o1` (default), or a comma-separated list of pass names (optionally starting with `o1` and using `-<pass>` to disable passes; `preserve_stability` cannot be disabled). |
 | `-o PATH`, `--output PATH` | Write portable MIR to `PATH` instead of standard output. |
 
 ## Output contract

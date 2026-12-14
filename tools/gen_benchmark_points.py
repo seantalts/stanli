@@ -239,8 +239,9 @@ def _model_job(name, stan, data, lib, probe, seed, warmup, draws, timeout, point
     with tempfile.TemporaryDirectory(prefix="stanli-points-") as scratch:
         mir = pathlib.Path(scratch) / "model.sexp"
         try:
+            extra = ["--vectorize-loops", "on"] if pathlib.Path(probe).name == "stanli-vectorize-probe" else []
             compiled = subprocess.run(
-                [str(probe), "--output", str(mir), str(stan)],
+                [str(probe), *extra, "--output", str(mir), str(stan)],
                 capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return name, dict(base, error=f"stanc timed out after {timeout} s")

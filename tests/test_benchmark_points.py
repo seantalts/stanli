@@ -371,11 +371,11 @@ DATA = '{"N": 3, "y": [0.1, -0.2, 0.3]}'
 
 
 @unittest.skipUnless(GENERATOR_REQUIRED or (stanli_library() and COMPILER.exists()),
-                     "needs a built libstanli and the vectorize probe")
+                     "needs a built libstanli and stanli-compile")
 class GeneratorTests(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(stanli_library(), f"no library at {os.environ.get('STANLI_LIB')}")
-        self.assertTrue(COMPILER.exists(), f"no vectorize probe at {COMPILER}")
+        self.assertTrue(COMPILER.exists(), f"no stanli-compile at {COMPILER}")
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = pathlib.Path(self.temp.name)
