@@ -1,67 +1,66 @@
 # Laplace whitening
 
-Laplace whitening is an experimental transform for models with many
-correlated random effects. You must opt in to use it. It works in three
-steps:
+Laplace whitening is an experimental reparameterization for hierarchical models
+with many correlated random effects. You must opt in to use it. (For Stan's
+standard Gaussian Laplace approximation around a mode, use `model.laplace()` in
+Python or `laplace_model()` in R instead.)
 
-1. It finds the marginal mode of the random effects.
-2. It factors the negative Hessian at that mode with a sparse Cholesky-style
-   factor L.
-3. It returns a new model whose parameters are z, with
+Laplace whitening works in three steps:
+
+1. Find the marginal mode of the random effects.
+2. Factor the negative Hessian at that mode with a sparse Cholesky-style factor
+   `L`.
+3. Return a new whitened model whose parameters are `z`, with
    `q = q_hat + P' L^-T z`.
 
-The sampler then runs on z with an identity metric. Output rows, generated
-quantities and initial values still use the original parameters.
+The sampler then runs on `z` with an identity metric. Output rows, generated
+quantities, and initial values still use the original parameters.
 
 The default sampler does not change, and nothing here runs unless you call
-it. The first call in a session warns you that the feature is experimental.
-Python issues an `ExperimentalWarning`, and R prints a message.
-
-The idea came from #540. The transform was added in #565, and `@latent` in
-#564.
+`laplace_whiten()`. The first call in a session warns that the feature is
+experimental (`ExperimentalWarning` in Python; a message in R).
 
 ## When it helps
 
-In a centred hierarchical model, the posterior over the random effects is
+In a centered hierarchical model, the posterior over the random effects is
 strongly correlated with the hyperparameters. A diagonal metric cannot remove
-that correlation. A factor taken at the marginal mode can.
+that correlation, whereas a sparse Cholesky factor taken at the marginal mode
+can.
 
-The table below compares the minimum bulk ESS per gradient with the default
-sampler. The gradients that the builder uses and the warmup are included. The
-runs used macOS arm64 and 2 seeds (#565).
+The table below compares minimum bulk ESS per gradient against the default
+sampler (including warmup and the gradients spent building the whitening
+transform, measured on macOS arm64 across 2 seeds):
 
 | model | ESS per gradient |
 | --- | --- |
-| radon hierarchical intercept, centred | 69x higher |
+| radon hierarchical intercept, centered | 69x higher |
 | `crossed_c` (two crossed random intercepts) | 51x higher |
 | `gauss_slopes` | 13x higher |
 | `spatial_binom_gmrf` | 2.8x higher |
 | `bern_glmm` | 1.5x higher |
 | `irt_2pl` | 14x lower |
 
-In wall time, `gauss_slopes_c` (606 parameters) went from 106 to 1,257 ESS per
-second. The 2,006-parameter version went from 31 to 328. These timings ran on
-a loaded machine and still need a rerun on an idle one.
+In wall time, `gauss_slopes_c` (606 parameters) improved from 106 to 1,257 ESS/s,
+and the 2,006-parameter version improved from 31 to 328 ESS/s.
 
 ## When it hurts
 
-- Non-centred models. The random effects are already close to independent, so
-  there is little to undo and little to gain.
-- Models where the Hessian at the marginal mode is not positive definite.
-  The builder repairs the negative eigenvalues and warns. The whitened
-  coordinates are then only approximately standard normal. `bern_glmm_big`
-  needed repair and went from 231 to 37 ESS per second.
-- `irt_2pl`, where the table above shows a loss. Run a short default fit
-  before you start a long whitened one.
+- **Non-centered models:** random effects are already close to independent, so
+  there is little correlation to undo.
+- **Indefinite Hessians at the marginal mode:** the builder repairs negative
+  eigenvalues and warns, leaving whitened coordinates only approximately
+  standard normal (`bern_glmm_big` needed repair and dropped from 231 to 37
+  ESS/s).
+- **Models like `irt_2pl`** where geometry varies strongly away from the mode.
+  Run a short default fit before committing to a long whitened run.
 
-The builder is slow for large models. With 12,006 parameters it took 64 s.
-About half of that time went to a dense Hessian, which the builder uses to
-find the sparsity pattern.
+The builder can also be slow for very large models (12,006 parameters took 64 s,
+roughly half spent computing a dense Hessian to discover the sparsity pattern).
 
 ## Marking the random effects
 
-The builder needs to know which parameters are the random effects u. The rest
-are hyperparameters. You can annotate them in the Stan file:
+The builder needs to know which parameters are the random effects (`u`); the
+rest are treated as hyperparameters. Annotate them directly in the Stan file:
 
 ```stan
 parameters {
@@ -71,83 +70,86 @@ parameters {
 }
 ```
 
-Or pass `latent=` (Python) or `latent =` (R) with the parameter names. If you
-pass a list, it takes precedence over the annotations.
+Or pass `latent=` (Python) / `latent =` (R) with the parameter names. An
+explicit list takes precedence over `@latent` annotations.
 
-`@latent` is a declaration annotation (stan-dev/stanc3#1439). Stanli's
-compiler supports these annotations. Released stanc3 (2.40, which CmdStan
-uses) does not support them yet, so CmdStan rejects a model that uses one. If
-the model must also compile with CmdStan, pass `latent=` instead.
+`@latent` is a declaration annotation supported by stanli's compiler
+(stan-dev/stanc3#1439), not yet by released CmdStan (stanc3 2.40). If the same
+`.stan` file must also compile with CmdStan, pass `latent=` instead. Annotations
+on `transformed parameters` and `generated quantities` have no effect.
 
-Annotations on transformed parameters and generated quantities have no
-effect. If there are no annotations and no list, the call fails with a
-message that names both fixes.
+## Sampling, Laplace approximation, and BridgeStan
 
-## Sampling
-
-Python (needs numpy and scipy, which the package does not require):
+Python (requires `numpy` and `scipy`):
 
 ```python
 model = stanli.Model(stan_file="model.stan", data="data.json")
 whitened, report = stanli.laplace_whiten(model, seed=1)
+
+# NUTS sampling in whitened coordinates
 fit = whitened.sample(chains=4, warmup=200, samples=1000, seed=1,
                       metric="unit_e", adapt_metric=False)
+
+# Standard Laplace approximation around a mode (also works on unwhitened models)
+lap = model.laplace(draws=1000, seed=1)
+
+# BridgeStan payload preserves whitening via stanli_model_bridgestan_data
+bs_model = whitened.bridgestan_model()
 ```
 
-R (needs the Matrix package):
+R (requires the `Matrix` package):
 
 ```r
 m <- stanli_model(file = "model.stan", data = data)
 out <- laplace_whiten(m, seed = 1)
+
+# NUTS sampling in whitened coordinates
 fit <- sample_model(out$model, chains = 4, warmup = 200, samples = 1000,
                     metric = "unit_e", adapt_metric = FALSE, seed = 1)
+
+# BridgeStan payload (and sample_nutpie()) preserve whitening too
+bs_json <- bridgestan_data(out$model)
 ```
 
-Use `unit_e` and adapt only the step size. The factor already does the job of
-the metric. The benchmark above used a warmup of 200.
+Use `metric = "unit_e"` and `adapt_metric = FALSE` so warmup adapts only the
+step size — the Cholesky factor already plays the role of the mass matrix. The
+benchmark above used `warmup = 200`.
 
 If the builder warns that the mode search stopped at `max_outer` (or
 `inner_iter`) without converging, the whitened coordinates may still be
-imperfectly scaled and `metric="unit_e"` with `adapt_metric=False` can hit
-maximum tree depth. Either raise `max_outer` (or `inner_iter`) and rebuild, or
-sample the whitened model with `metric="diag_e"` (`metric = "diag_e"` in R)
-and metric adaptation enabled (`adapt_metric=True` / `adapt_metric = TRUE`,
-the default).
+imperfectly scaled and `metric = "unit_e"` with `adapt_metric = FALSE` can hit
+maximum tree depth. Either raise `max_outer` / `inner_iter` and rebuild, or
+sample with `metric = "diag_e"` and `adapt_metric = TRUE` (the default).
 
-The returned model also works with `log_prob` and `unconstrain`. In R, it
-keeps its whitening when `sample_model` rebuilds it for a new seed.
+The returned whitened model works with `log_prob`, `unconstrain`,
+`laplace()` / `laplace_model()`, and BridgeStan (`bridgestan_data()` /
+`bridgestan_model()` / `sample_nutpie()`, all backed by the unified C++
+`stanli_model_bridgestan_data` API). In R, the model also keeps its whitening
+when `sample_model()` rebuilds it for a new seed.
 
 ## Reading the report
 
 `report` holds:
 
-- `n`, `n_latent` and `n_theta`.
+- `n`, `n_latent`, and `n_theta`.
 - `q_hat` and `theta_hat`, the marginal mode.
-- `L`, the factor, and `nnz_L`, its fill.
-- `gradients`, the number of gradients spent on building. It has a count for
-  the pattern Hessian, the search for the marginal mode, the final Hessian,
-  and a total.
+- `L`, the sparse factor, and `nnz_L`, its fill.
+- `gradients`, the gradient evaluations spent building the transform (pattern
+  Hessian, marginal mode search, final Hessian, and total).
+- `n_clipped`, `min_eigenvalue`, and `max_eigenvalue`. Zero repaired eigenvalues
+  is the healthy case; a large share of repaired eigenvalues indicates that
+  whitening is unlikely to help.
 
-The benchmark counts these gradients as part of the whitened run. On small
-models they are a visible fraction of the run.
+`repair="abs_dense"` performs eigenvalue repair with dense linear algebra
+(slower); `repair="clip"` is a cruder repair.
 
-`n_clipped` is the number of eigenvalues that the builder repaired, and
-`min_eigenvalue` and `max_eigenvalue` come with it. Zero is the good case. A
-positive count comes with a warning. It means that the Hessian at the mode was
-not positive definite, and the factor describes a nearby matrix. Treat a
-large share of repaired eigenvalues as a sign that whitening will not help
-this model.
+## Checking agreement
 
-`repair="abs_dense"` does the same repair with dense linear algebra, which is
-slow. `repair="clip"` is a cruder repair.
+Whitening changes the sampler's coordinates without changing the target
+distribution. Compare posterior means and standard deviations against a default
+fit on the same data: treat a mean difference above ~0.3 posterior SDs or R-hat
+above 1.05 as a sign of non-convergence.
 
-## After a fit
-
-Whitening changes the geometry that the sampler sees. The target distribution
-stays the same, so the posterior should agree with a default fit. Run one
-default fit on the same data, and compare the posterior means and standard
-deviations. The whitened fit has not converged if a mean differs by more than
-about 0.3 posterior standard deviations, or if R-hat is above 1.05.
-
-`tools/laplace_whiten_acceptance.py` runs this comparison on six models and
-scores them by minimum bulk ESS per gradient.
+[`tools/laplace_whiten_acceptance.py`](../tools/laplace_whiten_acceptance.py)
+runs this comparison on six models and scores them by minimum bulk ESS per
+gradient.

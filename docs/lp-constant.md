@@ -1,48 +1,56 @@
 # lp__ and dropped constants
 
-Under `~`, and in `target += foo_lupdf(...)`, Stan Math leaves out the terms
-of a log density that depend only on data. They do not change the posterior.
-stanli leaves out the same terms, so its `lp__` matches CmdStan's.
+Under `~` statements and `target += foo_lupdf(...)` / `foo_lupmf(...)` calls
+(`propto = true`), Stan drops normalizing-constant terms that depend only on
+data. Those terms do not affect the posterior or its gradients. Under
+`foo_lpdf(...)` / `foo_lpmf(...)` (`propto = false`), all terms are kept so
+`lp__` matches the exact log density.
 
-Stan Math decides which terms to keep from the argument types.
-`y ~ normal(mu, sigma)` with `sigma` as data drops `-log(sigma)`; with
-`sigma` as a parameter it keeps it. A stanli kernel therefore passes each data
-argument to Stan Math as `double` and each parameter as an autodiff variable.
-Every combination costs one template instantiation, so a kernel does this
-only for the arguments whose type changes which terms are kept. The kernels
-are in
-[`runtime/kernels/densities.cpp`](../runtime/kernels/densities.cpp) and
-[`runtime/kernels/matrix_fns.cpp`](../runtime/kernels/matrix_fns.cpp).
+## Automatic `Stage::Data` `propto` pruning
 
-`multi_student_t` and its Cholesky form bind every argument as autodiff and
-then subtract the `nu` and `Sigma` terms that Stan Math drops when those
-arguments are data. Their `lp__` agrees with CmdStan to within rounding.
+In StanLIR, densities implemented in stanli's Stan standard library
+([`runtime/stdlib/`](../runtime/stdlib/)) are written as plain textbook math
+with no manual `include_summand` guards. Instead, StanLIR handles `propto`
+automatically during lowering:
 
-## Releases up to 0.26.0
+1. **Stage analysis** classifies every operation as `Stage::Data` (depends only
+   on data and constants) or parameter-dependent.
+2. **Additive pruning** (`prune_additive_terms` in
+   [`runtime/src/stanlir_lower_mir.cpp`](../runtime/src/stanlir_lower_mir.cpp))
+   walks the additive expression trees (`Add`, `Sub`, `Neg`, `Select`, `If`,
+   `For`) of any `propto = true` density call and drops pure finite
+   `Stage::Data` terms automatically.
+3. **Checks and non-finite guards stay intact.** Domain and support checks run
+   before any pruning, so invalid inputs reject identically whether `propto` is
+   `true` or `false`.
 
-These densities bound every argument as autodiff to save binary size. They
-kept terms that CmdStan drops, so their `lp__` was shifted by a constant:
+For `propto = true` calls, this guarantees:
 
-- `wishart`, `inv_wishart` and their Cholesky forms, `multi_gp` and its
-  Cholesky form, and `lkj_cov`, whenever an argument was data;
-- `lkj_corr`, `lkj_corr_cholesky`, the multinomial family and `wiener`, only
-  when every argument was data.
+- **Exact gradients** matching CmdStan.
+- **Exact `lp__` differences** between any two parameter points (matching
+  CmdStan up to a parameter-independent additive constant).
+- **Zero extra template instantiations** for different data/parameter argument
+  splits, because pruning happens in StanLIR rather than via combinatorial C++
+  template instantiations.
 
-The shift did not depend on the parameters, so gradients, `write_array` values
-and the posterior were unchanged. It was lower than CmdStan's for the Wishart
-family: `S ~ inv_wishart(4, I)` on a 2 x 2 matrix reported 3.224 less. A
-pinned seed gave a different chain from the same posterior. Binding the data
-arguments as `double` fixed this and made the shared library 208 KB larger.
-The size trade-off behind the old design is in the
-[earlier version of this page](https://github.com/seantalts/stanli/blob/d922c3cb8c9adf4baa22fa6706057e2455e2fef2/docs/lp-constant.md).
+For `propto = false` calls (`foo_lpdf` / `foo_lpmf`), pruning is disabled and
+stanli computes the exact `lp__` including all data-only normalizing constants.
+
+Specialized C++ kernels that remain outside the Stan stdlib (such as GLMs in
+[`runtime/kernels/densities.cpp`](../runtime/kernels/densities.cpp) and matrix
+helpers in [`runtime/kernels/matrix_fns.cpp`](../runtime/kernels/matrix_fns.cpp))
+likewise drop data-only terms when called with `propto = true`.
 
 ## How it is checked
 
-[`tests/fixtures/propto_data_arguments.stan`](../tests/fixtures/propto_data_arguments.stan)
-and [`propto_multi_gp.stan`](../tests/fixtures/propto_multi_gp.stan) call
-each of the densities above under `~` with every split of its arguments into
-data and parameters, against CmdStan references.
-[`tools/gen_propto_fixtures.py`](../tools/gen_propto_fixtures.py) writes both,
-and CTest checks that they are current. The corpus replay checks the
-densities that corpus models use. The generated signature models do not check
-this, because they call `foo_lpdf(...)`, which always keeps every term.
+- [`tests/fixtures/propto_data_arguments.stan`](../tests/fixtures/propto_data_arguments.stan)
+  and [`tests/fixtures/propto_multi_gp.stan`](../tests/fixtures/propto_multi_gp.stan)
+  (generated by [`tools/gen_propto_fixtures.py`](../tools/gen_propto_fixtures.py))
+  test densities under `~` across every data/parameter argument split against
+  CmdStan references.
+- Stdlib density and matrix test suites verify exact `lp__` for `propto = false`,
+  exact non-finite rejection parity for `propto = true`, and two-point `lp__`
+  difference parity plus exact gradients for `propto = true`.
+- The corpus replay verifies every model against CmdStan references, checking
+  exact `lp__` for models without `propto` calls and constant-offset `lp__`
+  parity across all evaluated points for models with `propto` calls.

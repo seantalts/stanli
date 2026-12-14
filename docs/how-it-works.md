@@ -1,335 +1,393 @@
 # How stanli works and why it is fast
 
-## Abstract
+## The big picture
 
-HMC and NUTS evaluate the same log density and its gradient many times. Only
-the parameter values change between calls. stanli reads the Stan program and
-its data once, prepares a plan for computing the gradient, and reuses that
-plan for every gradient.
+HMC and NUTS evaluate the exact same log density and gradient thousands of times
+per chain. Only the unconstrained parameter vector `q` changes between leapfrog
+steps; the model, the data, and every tensor shape stay fixed.
 
-stanli uses the official `stanc` compiler to parse and optimize your program,
-then translates the result into two programs in its own small language,
-StanLIR. One computes the log density and the other writes the outputs that
-CmdStan writes. When the model loads, stanli simplifies both programs using
-the data, and writes a reverse program that computes the gradient. Each
-gradient loads the new parameters and runs the forward and reverse programs.
-stanli's interpreter runs them at first. In a build that includes the
-Cranelift JIT, a program that runs often is translated into machine code.
+CmdStan pays two separate costs for that loop:
 
-stanli's speed rests on four ideas:
+1. **Per-model C++ compilation:** `stanc3` emits C++, and a C++ compiler and
+   linker build a model binary before sampling can start.
+2. **Per-gradient autodiff tape construction:** on every single leapfrog step,
+   Stan Math allocates `var`/`vari` tape nodes, records the forward pass
+   dynamically, walks the tape in reverse, copies out the gradient, and rewinds
+   the arena ([`tools/bench_cmdstan_grad.cpp`](../tools/bench_cmdstan_grad.cpp)).
 
-1. No C++ build for each model. stanli does not compile and link generated
-   C++, so preparing a model takes much less time.
-2. A reverse program that stanli writes once. Stan Math rebuilds an autodiff
-   tape for the whole model at every gradient. stanli's reverse program is
-   fixed when the model loads, and the tape that it reads holds only values,
-   in storage that stanli reuses.
-3. Operations over whole vectors. One call of a precompiled kernel can
-   evaluate a vector expression or a density over all observations. The
-   cost of starting a kernel is then paid once per vector, instead of once
-   per element.
-4. Simplifying the model with the loaded data. stanli computes expressions
-   that depend only on data once, when the model loads. Inside a loop, it
-   computes the data-only values of every trip ahead of time and reads them
-   from a table ([example](#using-the-data-inside-loops)).
+stanli eliminates both. It embeds `stanc3` directly, lowers the model once at
+load time into **StanLIR** (Stan's Linear/Loop IR), specializes it against the
+loaded data, differentiates the IR statically into a fixed forward program and a
+fixed reverse program, and executes them over preallocated storage with zero C++
+compilation and zero per-gradient tape reconstruction:
 
-Models with large vector operations gain the most. The
-[benchmark page](benchmarks.md) reports the measured effects.
-
-## What each gradient repeats
-
-At an HMC position `q`, each leapfrog step needs `log p(q)` and its gradient.
-It helps to separate the work done once per model from the work done once per
-gradient.
-
-Reverse-mode autodiff works in two steps. It first computes values and saves
-the local information that the derivatives need. It then sets the derivative
-of the result to 1 and applies the chain rule in reverse order. The saved
-record is called the autodiff tape.
-
-CmdStan does its work in two parts. Once per model, `stanc` translates the
-model to C++, and a C++ compiler builds and links it. Then, at every gradient
-call, CmdStan creates the autodiff inputs and records that call's work on
-Stan Math's reverse-mode tape. It runs the reverse pass, copies out the
-gradient, and frees the autodiff memory.
-[`tools/bench_cmdstan_grad.cpp`](../tools/bench_cmdstan_grad.cpp) shows this
-sequence. Compiling and recording are separate costs. Compiling fixes the
-machine code, but Stan Math still builds the tape each time that code runs.
-
-Stan Math stores each `var`'s `vari` in an arena that hands out memory in
-blocks, and `recover_memory()` frees it all at once. So memory itself is
-cheap. The cost is in building the tape again at every gradient, and in
-writing and reading its records through cache and memory. Vectorized
-functions and `var_value` matrices cut the number of records a lot, so there
-is not one tape object per observation.
-
-stanli still uses `stanc` for parsing, type checking and Stan-specific
-optimization. It replaces the C++ build for each model, and the tape that is
-built at each gradient, with programs that stanli writes once:
-
-| stage | CmdStan with dynamic Stan Math reverse mode | stanli |
+| Stage | CmdStan (dynamic Stan Math reverse mode) | stanli (`0.36.0` StanLIR) |
 | --- | --- | --- |
-| Before a call | Arena blocks and tape-vector capacity may be available for reuse. | The forward and reverse programs, the frame of values, the tape storage and a context for each kernel call already exist. |
-| Forward | Compute values while creating autodiff records or callback state. | Run the forward program, which computes values and pushes onto the tape only the values that the reverse program needs. |
-| Reverse | Traverse the work registered during this evaluation and follow its operand references. | Run the reverse program, a fixed list of ops that reads those values back. |
-| Cleanup | Rewind the tape and arena; the retained memory is empty again. | Keep the programs and their storage for the next call. |
+| Model load | `stanc3` → C++ codegen → C++ compile & link. | Embedded `stanc3` → Portable MIR (`STANLI6:`) → StanLIR-High passes → static reverse-mode AD → StanLIR-Core. |
+| Before a call | Arena blocks and tape capacity may be reused. | Forward/reverse programs, value frame, tape storage, `EvalState`, `ScratchArena`, and kernel contexts already exist. |
+| Forward | Compute values while building dynamic `vari` records / callbacks. | Run the fixed forward program, pushing only the values the reverse program actually needs onto the tape. |
+| Reverse | Walk dynamically recorded callbacks and operand pointers. | Run the fixed reverse program, popping values and accumulating adjoints into preassigned slots. |
+| Cleanup | Rewind the Stan Math tape and arena. | Keep the programs, frame, tape, and scratch slabs for the next leapfrog step. |
+
+At startup, gradients run immediately on a flat pre-decoded bytecode VM
+(`VmFunc`) while the native **Cranelift JIT** compiles hot loops and programs in
+the background and hands off seamlessly with identical bits. In browsers, Node,
+and webR, a built-in **WASM SIMD128 JIT** compiles StanLIR-Core directly into a
+WebAssembly module sharing linear memory zero-copy with `stanli.wasm`.
+
+## End-to-end architecture
+
+```text
+  Stan source + data    +    runtime/stdlib/*.stanfunctions (@vjp pullbacks)
+         |                                      |
+         v                                      v
+  +-------------------------------------------------------------------------+
+  | FRONTEND                                                                |
+  |  Embedded stanc3 (native) or stanc.js (browser/QuickJS) + --stdlib      |
+  |  -> streaming binary Portable MIR ("STANLI6:")                          |
+  +-------------------------------------------------------------------------+
+         |
+         |  (transformed data, init, data-only probes -> double-only MirInterp)
+         v
+  +-------------------------------------------------------------------------+
+  | STANLIR-HIGH & OPTIMIZATION PIPELINE (stanlir_pipeline.cpp)             |
+  |  1. Lower MIR -> StanLIR-High (stanlir_lower_mir.cpp)                   |
+  |  2. Loop-table recorder & data folding (stanlir_loop_tables.cpp)        |
+  |  3. AnalysisCache / ValueFacts fixed point: DCE, store forwarding,      |
+  |     const/data fold, LICM, CSE, GP jitter & eigendecomp sharing, GLM    |
+  |  4. Stdlib density inlining + automatic Stage::Data propto pruning      |
+  |  5. High-IR parallel loop outlining (OP_PAR_FOR / ParForTeam)           |
+  |  6. Static reverse-mode AD (ReverseAd -> fwd + bwd, kForBlock loops)    |
+  |  7. 64-lane BlockLoopPlan ("PLN1") + lower_to_core -> StanLIR-Core      |
+  +-------------------------------------------------------------------------+
+         |
+         +-----------------------------+-----------------------------+
+         v                             v                             v
+  +------------------+      +---------------------+      +-------------------+
+  | Native Cranelift |      |  WASM SIMD128 JIT   |      | Flat Pre-Decoded  |
+  | JIT (SLR1+PLN1)  |      | (stanlir_wasm_emit) |      | Bytecode VM       |
+  | Async background |      | Zero-copy shared    |      | (VmFunc)          |
+  | compile, 64-lane |      | WebAssembly.Memory, |      | Instant startup,  |
+  | SIMD, W^X safe   |      | f64x2 + scalar f64  |      | fallback & oracle |
+  +------------------+      +---------------------+      +-------------------+
+         \                             |                             /
+          +----------------------------+----------------------------+
+                                       v
+  +-------------------------------------------------------------------------+
+  | KERNELS & RUNTIME                                                       |
+  |  Pure-double analytic & stdlib kernels, fused GLMs, canonical Apple     |
+  |  Accelerate BLAS/LAPACK dispatch inside dense kernels, recorder.hpp &   |
+  |  legacy.hpp fallback, per-runner EvalState + 64B-aligned ScratchArena   |
+  +-------------------------------------------------------------------------+
+```
+
+## Frontend: embedded `stanc3`, `--stdlib`, and Portable MIR
+
+stanli does not reimplement a Stan parser or type checker. Native builds link
+`stanc3` directly ([`compiler/native/stanc_embed.ml`](../compiler/native/stanc_embed.ml)),
+and browser/QuickJS builds use `stanc.js`
+([`compiler/js/stanli_stancjs.ml`](../compiler/js/stanli_stancjs.ml)). The
+compiler runs parsing, type checking, AD-level taint analysis (`DataOnly` vs.
+`AutoDiffable`), and Stan-level optimizations, then serializes the MIR into a
+versioned streaming binary wire format prefixed with **`STANLI6:`**
+([`compiler/ocaml/portable_mir.ml`](../compiler/ocaml/portable_mir.ml),
+[`compiler/portable_ir/SCHEMA.md`](../compiler/portable_ir/SCHEMA.md)).
+
+Standard library distributions and special functions live as readable
+`.stanfunctions` files under [`runtime/stdlib/`](../runtime/stdlib/README.md)
+(scalar densities, matrix densities, and special functions). Functions that need
+hand-crafted, cancellation-free derivatives carry a **`@vjp(pullback)`**
+annotation: the forward pass runs the primal Stan body, and the reverse pass
+runs the custom pullback directly without differentiating the primal body. At
+build time, `stanc --stdlib` compiles these files into embedded Portable MIR
+(`gen/stdlib_mir.inc`), and the runtime decodes only the functions a model
+actually calls.
 
 ## From Stan source to a StanLIR program
 
-Consider this statement:
+Consider a typical hierarchical sampling statement:
 
 ```stan
 y ~ normal(mu + tau * theta_tilde, sigma);
 ```
 
-CmdStan's generated C++ calls arithmetic and probability functions from Stan
-Math. What is specific to the model is mostly which functions run, in what
-order, with what shapes, and how they connect. stanli stores that arrangement
-as a StanLIR program. Written informally, the statement becomes three ops:
+Most of what is model-specific is which operations run, in what order, with what
+shapes, and how they connect. Lowering
+([`runtime/src/stanlir_lower_mir.cpp`](../runtime/src/stanlir_lower_mir.cpp))
+translates `log_prob` and `write_array` from Portable MIR into **StanLIR-High**,
+a typed SSA-like IR with explicit arithmetic ops, structured control flow
+(`For`, `While`, `If`), and `CallKernel` ops for precompiled C++ kernels.
+Written informally, the statement above becomes:
 
 ```text
-scaled = tau * theta_tilde                       # vector scale
-theta  = mu + scaled                             # scalar broadcast
-target += CallKernel NORMAL_LPDF(y, theta, sigma) # summed vector density
+scaled = tau * theta_tilde                         # vector scale
+theta  = mu + scaled                               # scalar broadcast
+target += CallKernel NORMAL_LPDF(y, theta, sigma)  # summed vector density
 ```
 
-The C++ code for each kernel, such as `NORMAL_LPDF`, is already compiled into
-the stanli shared library. StanLIR also has its own ops for arithmetic, for
-loops (`For` and `While`) and for branches (`If`), so a loop in the model
-stays a loop in the program.
+### The `ModelPipeline` (`stanlir_pipeline.cpp`)
 
-Preparing a model goes through these stages:
+Once lowered to StanLIR-High,
+[`runtime/src/stanlir_pipeline.cpp`](../runtime/src/stanlir_pipeline.cpp) runs a
+canonical 7-phase optimization and lowering schedule (each stage is verified and
+inspectable via `--dump-passes`):
 
-```text
-Stan source + data
-        |
-        v
-stanc: parse, type check, optimize
-        |
-        v
-lowering: compiler representation -> one StanLIR program
-          for log_prob and one for write_array
-        |
-        v
-StanLIR passes: fold data and constants, remove repeated work,
-                build per-trip data tables
-        |
-        v
-reverse-mode AD: a forward and a reverse program for log_prob
-```
+1. **Normalize (`lower`):** verify the lowered StanLIR-High function.
+2. **Prep-Data:** record data-only expressions inside constant-bound loops into
+   precomputed tables (`pass_loop_data_tables`,
+   [`runtime/src/stanlir_loop_tables.cpp`](../runtime/src/stanlir_loop_tables.cpp))
+   and hoist loop-invariant data expressions.
+3. **Scalar & Loop fixed point:** reroll unrolled scalar density runs into
+   vector calls, then iterate the core optimization passes
+   ([`runtime/include/stanli/stanlir_passes.hpp`](../runtime/include/stanli/stanlir_passes.hpp)):
+   dead-code elimination, target-sum splitting, store-to-load forwarding,
+   constant and data folding, loop-invariant code motion (LICM), loop
+   unswitching, common subexpression elimination (CSE), GP covariance-plus-jitter
+   fusion, shared eigendecomposition (values + vectors), and fused GLM gathers
+   ([`runtime/src/stanlir_fuse_glm.cpp`](../runtime/src/stanlir_fuse_glm.cpp)).
+   All passes share an **`AnalysisCache`** and interval/finiteness
+   **`ValueFacts`**
+   ([`runtime/src/stanlir_passes_internal.hpp`](../runtime/src/stanlir_passes_internal.hpp))
+   that automatically invalidate only when a pass mutates the IR.
+4. **Stdlib density inlining & automatic `Stage::Data` `propto` pruning:**
+   when the native JIT is available, `pass_inline_stdlib_densities`
+   ([`runtime/src/stanlir_stdlib_inline.cpp`](../runtime/src/stanlir_stdlib_inline.cpp))
+   expands eligible vectorized stdlib densities into StanLIR `kForBlock` loops
+   so surrounding arithmetic, gathers, and broadcasts fuse directly into one
+   pass over memory. Every StanLIR value carries a **`Stage`** (`Build`, `Data`,
+   or `Gradient`, plus its loop nesting depth in
+   [`runtime/include/stanli/stanlir_stage.hpp`](../runtime/include/stanli/stanlir_stage.hpp)).
+   For `propto = true` (`~`) calls, StanLIR automatically prunes top-level
+   additive `Stage::Data` terms—so stdlib `.stanfunctions` are written as plain
+   textbook math with no manual `include_summand` guards, while `propto = false`
+   keeps every constant exact.
+5. **Loop cleanup:** fuse elementwise producers into loops, hoist loop-invariant
+   divisions and unary ops past gathers, lower integer powers, and batch
+   whole-container gathers into kernel calls.
+6. **High-IR parallel loop outlining (`OP_PAR_FOR`):** when multi-threaded
+   within-chain parallelism is enabled, `pass_outline_parfor_loops`
+   ([`runtime/src/parfor_loop.cpp`](../runtime/src/parfor_loop.cpp)) outlines
+   eligible high-IR `log_prob` loops into `OP_PAR_FOR` kernel calls backed by a
+   deterministic chunk-partitioning **`ParForTeam`**
+   ([`runtime/src/stanlir_parfor.cpp`](../runtime/src/stanlir_parfor.cpp)) with
+   fixed pairwise summation (`parfor_sum`).
+7. **Reverse-Mode AD, `BlockLoopPlan`, and StanLIR-Core:**
+   - **`ReverseAd`** ([`runtime/src/stanlir_ad.cpp`](../runtime/src/stanlir_ad.cpp))
+     differentiates the optimized `log_prob` function at the IR level into a
+     paired forward function and backward function. `CustomVjp` ops expand to
+     their primal forward and hand-written `@vjp` reverse sweep. Reduction and
+     map loops with enough trips become 64-lane **`kForBlock`** loops.
+   - **`BlockLoopPlan`** (`PLN1`,
+     [`runtime/src/stanlir_block_plan.cpp`](../runtime/src/stanlir_block_plan.cpp))
+     computes a verified 64-lane SIMD execution plan once in C++ (tile layout,
+     affine induction variables, contiguous-bounds checks, uniform-arm skipping,
+     and compensated shadow-write reductions) and shares it with all three
+     backends so they produce identical bits.
+   - **`lower_to_core`** ([`runtime/src/stanlir_core.cpp`](../runtime/src/stanlir_core.cpp))
+     lowers the post-AD module into **StanLIR-Core**, the minimal, verified
+     backend dialect executed by every engine.
 
-[`docs/hacking.md`](hacking.md#life-of-a-gradient) names the files for each
-stage.
+[`docs/hacking.md`](hacking.md#life-of-a-gradient) maps every source file in
+this pipeline.
 
-### Storage is assigned once
+## Three execution engines over StanLIR-Core
 
-The runner that runs a program keeps, from one evaluation to the next, a
-frame that holds every value of the program, a tape, and a context for each
-kernel call. A kernel call may save partial derivatives in scratch space on
-the tape. The tape keeps the largest size that it has needed, so a gradient
-allocates tape memory only when it needs more than every earlier gradient
-did.
+Every StanLIR-Core program can execute on three engines, all sharing the same
+precompiled C++ kernels and `IrFrame` layout:
 
-A gradient evaluation is then:
+### 1. Native Cranelift JIT (`rust/stanli_jit`)
 
-1. Read the unconstrained parameters.
-2. Run the forward program, computing values and pushing onto the tape what
-   the reverse program needs.
-3. Seed the log density with adjoint 1.
-4. Run the reverse program, which pops those values and accumulates
-   adjoints.
-5. Copy the parameter adjoints to the caller's gradient vector.
+The native JIT ([`rust/stanli_jit/src/`](../rust/stanli_jit/src/),
+[`runtime/src/stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp))
+serializes StanLIR-Core into the compact `SLR1` wire format with trailing `PLN1`
+`BlockLoopPlan` records and compiles it to native x86-64 or AArch64 machine code
+via Cranelift:
 
-stanli does not rebuild names, shapes, offsets or kernel lookups in this loop.
+- **Instant startup with async background handoff:** under `JitMode::Auto`
+  (`JitCompile::Background`), a model starts running immediately on the bytecode
+  VM so short runs and tests pay zero JIT latency. Once a hot program hits
+  `min_runs` (16 evaluations by default), a background worker compiles it while
+  sampling continues, and each runner swaps to native code at the next
+  evaluation (`STANLI_JIT_SYNC=1` forces synchronous compilation;
+  `STANLI_DISABLE_JIT=1` forces VM-only execution).
+- **64-lane SIMD `kForBlock` lowering:**
+  [`rust/stanli_jit/src/lower/block_simd.rs`](../rust/stanli_jit/src/lower/block_simd.rs)
+  lowers `PLN1` plans into 64-lane `f64x2` SIMD loops with exact horizontal
+  chunk reductions and Knuth `two_sum` compensated outer folds, matching the
+  bytecode VM bit-for-bit.
+- **16-byte explicit stack-slot alignment:**
+  [`rust/stanli_jit/src/lower/mod.rs`](../rust/stanli_jit/src/lower/mod.rs)
+  rounds every explicit stack slot to a 16-byte boundary so 128-bit vector
+  spills never straddle cache lines or 16 KB page boundaries on Apple silicon
+  (avoiding up to 7× environment-dependent slowdowns).
+- **Clean W^X and `fork()` fallback:**
+  [`rust/stanli_jit/src/memory.rs`](../rust/stanli_jit/src/memory.rs) handles
+  OS-specific W^X transitions (`MAP_JIT` + `pthread_jit_write_protect_np` on
+  macOS arm64, `mmap` RW → `mprotect` RX on Linux/macOS x86-64, `VirtualAlloc` →
+  `VirtualProtect` on Windows) and tracks a `pthread_atfork` epoch so forked
+  children safely reinstall code. If the OS denies executable mappings (e.g.
+  seccomp or hardened entitlements), the runner falls back cleanly to the
+  bytecode VM.
 
-The kernels come in several kinds:
+### 2. WASM SIMD128 JIT (`stanlir_wasm_emit.cpp`)
 
-- Analytic kernels work directly on arrays of doubles. They save what the
-  reverse pass needs in fixed scratch.
-- Generic probability kernels use a small recording scalar type
-  ([`recorder.hpp`](../runtime/include/stanli/recorder.hpp)), so that the
-  existing Stan Math template computes its usual partial derivatives. The
-  kernel reads vector arguments in place and writes the partials of a vector
-  input straight into scratch. The Stan Math code still allocates its own
-  Eigen temporaries.
-- `normal_lpdf`, `cauchy_lpdf`, `student_t_lpdf`, `lognormal_lpdf`,
-  `beta_lpdf`, `gamma_lpdf` and `ordered_logistic_lpmf` (shared cutpoints)
-  have fused kernels
-  ([`density_fused.cpp`](../runtime/kernels/density_fused.cpp)).
-  `normal_lpdf` allocates nothing. `cauchy_lpdf` allocates one work array
-  above 512 elements, and only when both the outcome and the location are
-  parameters. The others use stack scratch up to 128 elements and one work
-  array above that.
-- A function with no analytic or recorder path builds a nested Stan Math
-  tape inside its kernel
-  ([`legacy.hpp`](../runtime/include/stanli/legacy.hpp)). This keeps
-  language coverage, and the cost of dynamic autodiff stays inside that one
-  kernel.
+For browser, Node.js, and webR builds,
+[`runtime/src/stanlir_wasm_emit.cpp`](../runtime/src/stanlir_wasm_emit.cpp) is a
+zero-dependency C++ emitter that compiles StanLIR-Core directly into a compact
+WebAssembly binary module:
 
-So stanli keeps the frame and reuses the tape storage. Some kernels
-still allocate temporaries.
+- **Zero-copy shared memory:** generated modules import `env.memory` directly
+  from `stanli.wasm`, reading and writing the `IrFrame` value buffer, tape, and
+  kernel contexts in place with no marshaling copies.
+- **SIMD128 (`f64x2`) with scalar fallback:** `kForBlock` loops and vector ops
+  emit `v128` / `f64x2` instructions when `emit_simd128` is enabled, or pure
+  scalar `f64` instructions on runtimes without SIMD128.
 
-## Why interpretation is cheap enough
+### 3. Flat pre-decoded bytecode VM (`VmFunc`)
 
-An interpreter adds a cost to dispatch each operation. What matters is how
-much work each dispatch does.
+[`runtime/src/stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp) compiles
+each StanLIR-Core function into a flat, pre-decoded **`VmFunc`** instruction
+array with resolved frame offsets, direct kernel descriptors, and cached 64-lane
+`BlockLoopPlan` executors. It serves three roles:
 
-A vector operation makes the dispatch cost small. One `NORMAL_LPDF` call can
-process 1,000 observations in compiled C++ and pay the dispatch cost once.
-Its kernel loops over contiguous values and partials. Eigen or the compiler
-may use SIMD instructions in some kernels, but stanli does not require SIMD.
-Some kernels keep a scalar order of summation so that their results agree
-with Stan Math.
+1. **Instant startup:** executes the first evaluations immediately while the
+   background Cranelift JIT compiles.
+2. **Universal fallback:** runs anywhere native JIT mappings are disabled or
+   unavailable.
+3. **Bit-exact oracle:** cross-checked against both the Cranelift JIT and the
+   WASM JIT in CI.
 
-Scalar code, such as a recurrence that must run one step at a time, pays the
-dispatch cost for every op in the interpreter. In a build that includes the
-Cranelift JIT, the runner translates a program that has run a few times into
-machine code, loops included, and runs that instead of interpreting it. Kernel calls
-from the generated code still run the same precompiled kernels.
+## Kernels, memory reuse, and linear algebra
 
-CmdStan has no interpreter dispatch. But its reverse mode still builds and
-traverses the autodiff state that each expression needs. For models with many
-medium or large vector operations, that cost can be larger than stanli's
-dispatch cost. When one large Cholesky factorization or matrix multiplication
-dominates a model, both runtimes spend most of their time in the same
-numerical code, so their speed is usually similar.
+### Preallocated frames, `EvalState`, and `ScratchArena`
+
+A compiled model runner allocates its value frame, adjoint frame, tape storage,
+and kernel call contexts once. On each leapfrog step:
+
+1. Copy the unconstrained parameters into the frame.
+2. Run the forward program, computing values and pushing only needed reverse
+   state onto the tape (which retains its high-water capacity across calls).
+3. Seed the log density adjoint with `1.0`.
+4. Run the reverse program, popping tape values and accumulating adjoints.
+5. Copy parameter adjoints to the caller's gradient buffer.
+
+Per-evaluation resources—RNG streams, parallel reduction context, evaluation
+flags, and working scratch—travel in **`EvalState`**, which carries a
+per-runner 64-byte-aligned bump-allocating **`ScratchArena`**
+([`runtime/include/stanli/kernel_types.hpp`](../runtime/include/stanli/kernel_types.hpp)).
+Owned per chain/worker and never shared across threads, `ScratchArena` hands out
+aligned slab buffers and rewinds via a `Mark` at the end of each kernel scope,
+eliminating hot-path heap and thread-local storage churn.
+
+### Precompiled kernels and canonical Apple Accelerate dispatch
+
+All three execution engines call the same precompiled C++ kernels under
+[`runtime/kernels/`](../runtime/kernels/):
+
+- **Pure-double analytic & stdlib-generated kernels:** scalar and vectorized
+  densities generated from `runtime/stdlib/scalar/`
+  ([`runtime/kernels/stdlib_densities.cpp`](../runtime/kernels/stdlib_densities.cpp)),
+  fused GLM gather kernels
+  ([`runtime/kernels/fused_glm_gather.cpp`](../runtime/kernels/fused_glm_gather.cpp),
+  [`runtime/kernels/glm_kernels.cpp`](../runtime/kernels/glm_kernels.cpp)), and
+  analytic linear algebra kernels.
+- **Canonical Apple Accelerate BLAS/LAPACK dispatch:** dense matrix kernels such
+  as Cholesky decomposition, GEMM, triangular solves, and multivariate normal
+  factorizations dispatch directly to pure-double BLAS/LAPACK (and Apple
+  Accelerate on macOS builds above size thresholds) *inside* the canonical dense
+  kernels themselves
+  ([`runtime/kernels/matrix_fns.cpp`](../runtime/kernels/matrix_fns.cpp),
+  [`runtime/kernels/matrix_solve.cpp`](../runtime/kernels/matrix_solve.cpp))—no
+  separate BLAS IR opcodes or lowering pass are needed.
+- **Recording-scalar generic kernels:** densities without a bespoke analytic
+  kernel instantiate Stan Math's own template with a lightweight recording
+  scalar ([`runtime/include/stanli/recorder.hpp`](../runtime/include/stanli/recorder.hpp))
+  that writes partials directly into scratch in plain doubles.
+- **Nested Stan Math fallback:** long-tail functions with no analytic or
+  recorder implementation run a localized Stan Math autodiff tape inside their
+  kernel ([`runtime/include/stanli/legacy.hpp`](../runtime/include/stanli/legacy.hpp)),
+  preserving full Stan language coverage while keeping dynamic autodiff confined
+  to that single call.
 
 ## Recovering vector operations from scalar loops
 
-Explicit loops are common in Stan and are often clearer than hand-vectorized
-code. Before stanli sees a model, a pass of stanc3 that stanli's compiler
-pipeline selects rewrites some elementwise loops into vector statements. A loop that remains becomes a StanLIR `For` loop, and the StanLIR passes then work on the
-loop as a whole: they move values that do not change between trips out of
-the loop, and they fold expressions that depend only on data. In a build
-without the JIT, one more pass turns simple loops that map whole containers
-element by element into vector ops, so that the interpreter dispatches one op
-for the whole vector instead of one op per element.
+Explicit `for` loops are idiomatic in Stan and often clearer than
+hand-vectorized code. stanli optimizes them at several layers:
 
-A recurrence, such as an HMM forward recursion, computes the state at time
-`t` from the state at time `t - 1`. Evaluating all time steps as one vector
-would change the calculation, so such a loop stays sequential. The JIT
-compiles it into machine code.
-
-### Using the data inside loops
-
-Sometimes the data selects different work for each observation. For example:
-
-```stan
-for (n in 1:N) {
-  if (group[n] == 1)
-    y[n] ~ normal(mu_1, sigma_1);
-  else
-    y[n] ~ student_t(nu, mu_2, sigma_2);
-}
-```
-
-If `group` is data, stanli knows the outcome of every branch when the model
-loads. For a loop with constant bounds, a pass computes
-each scalar that depends only on the trip index, constants and data once for
-every trip, with the interpreter, and the loop then reads it from a table.
-The values in the tables have the bits that the loop would compute, so the log
-density and its gradient do not change. When the whole body of a loop runs
-under one condition that depends only on data, and that condition skips at
-least half the trips, the loop runs only the trips where the condition holds.
-A loop where the data-only part throws on some trip keeps its form, so it
-throws at run time as CmdStan would. The tables of one program are limited
-to 64 MiB in all.
-
-This works only when the condition depends on data alone. If the branch
-depends on a parameter, its outcome can change at every gradient evaluation,
-so it stays a runtime `If`.
-
-### The passes
-
-[`stanlir_passes.hpp`](../runtime/include/stanli/stanlir_passes.hpp)
-describes every StanLIR pass and what it may change in each floating-point
-mode. In order, they remove dead code, split the sums that are added to the
-target, forward stores to the loads that follow them, fold constants and
-data and hoist loop-invariant values, eliminate repeated work, fuse a GP
-covariance kernel with the jitter that is added to its diagonal, share one eigendecomposition between
-its values and vectors, and remove dead code again. (On Apple silicon running
-macOS 15+ in builds with Accelerate, the six canonical dense kernels dispatch
-directly to BLAS and LAPACK above their size thresholds.) In the log density,
-the
-fused GLM pass follows. The archived
-[op-graph optimization notes](internal/archive/graph-engine-optimizations.md)
-describe the passes of the engine that StanLIR replaced, with their
-measurements.
-
-stanli fuses a multiply and the add that uses it into one fused
-multiply-add, so its results may differ from the scalar order in their last
-bits; they are held to the true value, not to CmdStan's order. Differential
-and cross-path tests check for exact equality where it is expected, and for
-documented bounds otherwise; see [`TESTING.md`](../TESTING.md).
-
-## Scalar recurrences and branches on parameters
-
-When control flow depends on a parameter, the branch that runs may change
-between evaluations. StanLIR keeps the branch as an `If` op. Reverse-mode
-differentiation keeps the program's branches, so the reverse program runs on
-plain doubles and differentiates the branch that actually ran, as CmdStan's
-autodiff does.
-
-An ODE solver calls the right-hand side at times that it picks during
-integration, so the right-hand side stays a callable StanLIR program of its
-own. The state solve runs on doubles, and the Jacobian comes from the
-program's reverse pass or from Stan Math autodiff. A right-hand side that the
-lowerer does not accept makes the model fail to load, with the reason.
-In a build with the JIT, the runner compiles a solver callback into machine
-code on its first run. The [corpus table](benchmarks.md#full-corpus) reports
-the resulting timings.
+1. **Compiler vectorization:** `stanc3`'s pipeline rewrites simple elementwise
+   loops into vector statements before lowering.
+2. **Loop-data tables:** when a loop has constant bounds and data-only
+   expressions (including data-dependent branches such as
+   `if (group[n] == 1)`), `pass_loop_data_tables`
+   ([`runtime/src/stanlir_loop_tables.cpp`](../runtime/src/stanlir_loop_tables.cpp))
+   evaluates the data-only values once at model load and stores them in compact
+   per-trip tables (capped at 64 MiB per program). When a data-only guard skips
+   at least half of the trips, the loop iterates only over active trips. A loop
+   whose data-only computation throws on some trip is left intact so it throws
+   at runtime just as CmdStan does.
+3. **Stdlib inlining & 64-lane `kForBlock` SIMD:** inlined vectorized densities
+   and reduction/map loops lower into `kForBlock` loops executed in 64-lane
+   chunks via `BlockLoopPlan` (`PLN1`), fusing gathers, broadcasts, and target
+   accumulations in registers.
+4. **Within-chain parallelism (`OP_PAR_FOR`):** long independent `log_prob`
+   loops can be outlined at the high-IR level into `OP_PAR_FOR` chunks run by
+   `ParForTeam` with deterministic reduction order.
 
 <a id="retained-loops"></a>
 
-## Loops with control flow
+### Loops with control flow, recurrences, and solver callbacks
 
-Every loop stays a loop in StanLIR, including a `while`, a loop with `break`
-or `continue`, and a loop whose body branches on a parameter: a `break` or
-`continue` becomes a flag that the loop carries. When the lowerer cannot
-lower a loop body in rolled form, it lowers the model again with that loop
-unrolled. The archived
-[op-graph optimization notes](internal/archive/graph-engine-optimizations.md#retained-loops)
-describe how the engine that StanLIR replaced handled such loops.
+Every loop that cannot be vectorized stays a structured loop in StanLIR—including
+`while` loops, `for` loops with `break` or `continue` (carried as loop flags),
+loops whose body branches on a parameter, and sequential recurrences (such as
+HMM forward passes, GARCH filters, or AR recursions) where trip `t` depends on
+trip `t - 1`.
 
-## Measured behavior and limits
+- **Parameter-dependent branches** stay as runtime `If` ops in both the forward
+  and backward functions, differentiating whichever arm ran on that evaluation
+  (inside loops, branch bits are recorded on the tape).
+- **ODE, DAE, algebraic, and quadrature callbacks** stay callable StanLIR
+  programs of their own. The state solve runs on plain doubles, sensitivities
+  come from the callback's reverse pass (or Stan Math autodiff where required),
+  and the JIT compiles solver callbacks on their first run.
 
-The [benchmark page](benchmarks.md) reports setup time and warm gradients
-across the application corpus.
-[How we measure](benchmarks.md#how-we-measure) describes the numerical check
-that each pair must pass.
+## Measured behavior, accuracy, and limits
 
-The shape of the computation matters more than the number of parameters.
-With large vector operations and independent observations, the dispatch cost
-is spread over many elements. Dense linear algebra and ODEs share most of
-their Stan Math work with CmdStan. Sequential models have less work to batch.
+The [benchmark page](benchmarks.md#full-corpus-results) reports model load time
+and warm gradient throughput across the application corpus, and
+[how we measure](benchmarks.md#appendix-how-we-measure) documents the numerical
+checks every model must pass.
 
-The shared library contains stanc and all the precompiled operations, so it
-is larger than a runtime that contains one model.
-[Install size](install-size.md) has the size breakdown.
+- **Workload shape matters more than parameter count:** models with medium-to-large
+  vector operations and independent observations gain the most from fixed
+  forward/reverse programs and 64-lane `kForBlock` fusion. Models dominated by a
+  single large Cholesky factorization or ODE solve spend most of their time in
+  the same underlying numerical routines as CmdStan.
+- **Floating-point accuracy:** stanli may fuse `a * b + c` into an FMA and
+  uses compensated chunk reductions in `kForBlock` loops, so results can differ
+  from CmdStan's scalar evaluation order in the last bits while staying accurate
+  to the mathematical value. Cross-path tests verify exact bit parity between
+  the bytecode VM and Cranelift JIT, and the
+  [corpus replay](../TESTING.md#every-model) checks log density, every gradient
+  component, and `write_array` output against CmdStan ([`TESTING.md`](../TESTING.md)).
+- **Library size:** because stanli embeds `stanc3` and all precompiled kernels
+  in one library, the shared binary is larger than a single compiled CmdStan
+  model; see [install size](install-size.md).
 
-stanli tests correctness separately from performance. The
-[corpus replay](../TESTING.md#every-model) compares stanli with recorded CmdStan
-output: the log density, every gradient component and, where available, the
-complete `write_array` output, including generated quantities. Cross-path
-tests compare configurations of the compiled path with each other, and the
-interpreter oracle compares the compiled path with the MIR interpreter.
-[`TESTING.md`](../TESTING.md) has the evidence and the known limits.
+## Where the MIR interpreter fits
 
-## Appendix: where the MIR interpreter fits
+Alongside StanLIR, stanli includes a double-only tree-walking MIR interpreter,
+**`MirInterp`**
+([`runtime/include/stanli/mir_interp.hpp`](../runtime/include/stanli/mir_interp.hpp)).
+It never runs in the sampler's `log_prob` gradient hot loop. stanli uses it only
+for:
 
-The MIR interpreter walks stanc's intermediate representation (called MIR in
-the source) and keeps variables in an environment. Gradient speed comes from
-the StanLIR programs. stanli uses the interpreter in these places:
+- `transformed data` (evaluated once at model load);
+- constrained initial values supplied by the caller;
+- data-only MIR probes and size expressions during lowering;
+- standalone Stan functions that return a tuple or use constructs not lowered to
+  StanLIR;
+- `stanli_check --interp`, the reference oracle for testing.
 
-- transformed data, at model load;
-- constrained initial values, when a caller supplies them;
-- standalone functions that return a tuple or that the StanLIR lowerer
-  refuses;
-- `stanli_check --interp`, the oracle that checks the compiled path.
-
-The log density and `write_array` never run in the MIR interpreter. A
-construct that the StanLIR lowerer does not support makes the model fail to
-compile, with the reason.
-
-For the three small models followed through each layer, see
-[lowering-walkthrough.md](lowering-walkthrough.md).
+For a concrete step-by-step trace of three small Stan models through every layer
+of this architecture, see [lowering-walkthrough.md](lowering-walkthrough.md).

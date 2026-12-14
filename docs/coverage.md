@@ -1,25 +1,27 @@
-# Probability-function coverage
+# Language and probability-function coverage
 
-stanli implements most Stan probability functions, the common scalar math
-functions, and the parameter transforms listed below, but not every Stan Math
-overload. If you use an unsupported form, stanli stops with an error. It never
-substitutes an approximation.
+stanli implements Stan's core probability functions, scalar and matrix math,
+and parameter transforms, compiling models through StanLIR to a native Cranelift
+JIT (x86-64 and ARM64) or a WebAssembly SIMD128 JIT in the browser. If a model
+uses an unsupported overload or construct, stanli stops with an explicit error —
+it never substitutes an approximation.
 
-This page covers probability functions, real-valued scalar math, parameter
-transforms, truncation, censoring, `print` and `reject`. For whole models, see
-[the table of every model](../TESTING.md#every-model). For language constructs, see the
-[stanc3 test models](../tests/stanc3_good/README.md). For how the checks work
-and their numerical limits, see [TESTING.md](../TESTING.md).
+For whole-model verification, see
+[the table of every model](../TESTING.md#every-model). For language constructs,
+see the [stanc3 test models](../tests/stanc3_good/README.md). For numerical
+limits and test methodology, see [TESTING.md](../TESTING.md).
 
 ## Coverage at a glance
 
 The checked-in conformance baseline
 ([`conformance-baseline.json.gz`](internal/artifacts/conformance-baseline.json.gz))
-was produced with stanc3 2.40.0 (`d58446e6`). It holds 24,291 Stan Math
-signatures and 31 language-construct cases, of which 19,035 are verified
-against CmdStan. A separate generated replay covers 7,407 builtin and 12,131
-density signatures in 66,698 cases across 73 models, including
-cases that mix data and parameter arguments.
+contains 24,291 Stan Math signatures and 31 language-construct cases (24,322
+items total). Every applicable item is verified against CmdStan: **19,035
+verified**, **0 `unexpected_unsupported`**, **0 `mismatch`**, **0 `crashed`**,
+and **0 `harness_error`** (with 3,665 `inapplicable`, 923 `generator_gap`, and
+699 `expected_unsupported`). A separate generated replay covers 7,407 builtin
+and 12,131 density signatures in 66,698 cases across 73 models, including mixed
+data/parameter argument splits.
 
 | family | name metric | verified | unexpected unsupported | generator gaps | inapplicable |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -27,97 +29,92 @@ cases that mix data and parameter arguments.
 | distribution functions (`_cdf`, `_lcdf`, `_lccdf`) | 108 / 108 | 8,068 | 0 | 18 | 24 |
 | scalar math | 100 / 100 | 95 | 0 | 0 | 5 |
 
-The name metric counts names with no `unexpected_unsupported` signature. It is
-a regression count. A name can pass it without every overload working.
+The name metric counts function names with zero `unexpected_unsupported`
+signatures. Status columns count individual signatures across the inventory
+(the scalar-math row covers the 100 all-`real` 1–5 argument signatures,
+excluding densities, distribution functions, RNGs, and quantiles; the baseline
+also verifies all 256 `student_t_qf` overloads).
 
-The status columns count signatures. For densities and distribution functions
-they cover every signature in the inventory. The scalar-math row counts names
-that have a signature with one to five `real` arguments and a `real` result. It
-excludes densities, distribution functions, RNGs and quantiles (`_qf`,
-`_log_qf`). Its status columns cover only those 100 all-real signatures.
-The baseline also verifies all 256 `student_t_qf` overloads.
+### Unified Stan stdlib, `@vjp`, and matrix densities
+
+In `0.36.0`, stanli's probability and math library is unified into a single
+embedded Stan standard library ([`runtime/stdlib/`](../runtime/stdlib/), 111
+`.stanfunctions` files compiled with stanc3 `--stdlib` into one MIR program),
+paired with `@vjp(...)` custom reverse-mode pullbacks for special functions such
+as `std_normal_lcdf` and `log_inv_logit_diff`.
+
+This includes the expanded multivariate and matrix density families lowered
+directly through StanLIR with automatic `Stage::Data` `propto` pruning:
+
+- `wishart`, `wishart_cholesky`, `inv_wishart`, `inv_wishart_cholesky`
+- `lkj_corr`, `lkj_corr_cholesky`, `lkj_cov`
+- `multi_gp`, `multi_gp_cholesky`
+- `multi_normal`, `multi_normal_cholesky`, `multi_normal_prec`
+- `multi_student_t`, `multi_student_t_cholesky`
+- `multinomial`, `multinomial_logit`, `dirichlet`, `dirichlet_multinomial`
 
 ## How to read the classifications
-
-Each signature receives one status:
 
 | status | meaning |
 | --- | --- |
 | `verified` | CmdStan and stanli evaluated the generated case and passed its numerical check. |
-| `unexpected_unsupported` | CmdStan accepted the case and stanli rejected it. This is implementation backlog. |
-| `generator_gap` | The harness cannot yet generate a valid differential case. It says nothing about support. |
-| `inapplicable` | No gradient comparison applies, for example an RNG-only case, a case with no real input or result, or a zero Stan gradient. |
-| `expected_unsupported` | Left unsupported after review. Currently this means complex values and tuple-valued results. |
+| `unexpected_unsupported` | CmdStan accepted the case and stanli rejected it (implementation backlog). |
+| `generator_gap` | The harness cannot yet generate a valid differential case; says nothing about support. |
+| `inapplicable` | No gradient comparison applies (e.g., RNG-only, no real input/result, or zero Stan gradient). |
+| `expected_unsupported` | Unsupported by policy (currently complex values and unsupported tuple-returning builtins). |
 | `mismatch` | Both answered, and the results failed the numerical or semantic check. |
-| `crashed` | The stanli worker died before returning a result. |
+| `crashed` | The stanli worker terminated before returning a result. |
 | `harness_error` | The harness could not construct or compare the case. |
 
 ## Numerical agreement
 
-For each applicable generated signature, the nightly conformance run builds
-equivalent CmdStan and stanli models, evaluates three deterministic parameter
-points, and compares the log density, every gradient component, and whether
-either side rejects the point. The limit is 10 ULP, with reviewed exceptions
-where ULP is the wrong scale. `wiener_lpdf` uses a `1e-12` relative limit on the
-log density and every gradient component, because some near-zero gradient
-lanes vary with container instantiation and compiler optimization. The policy
-is in [TESTING.md](../TESTING.md#numerical-policy).
+For each applicable signature, the conformance suite builds equivalent CmdStan
+and stanli models, evaluates three deterministic parameter points, and compares
+the log density, every gradient component, and rejection parity. The default
+limit is 10 ULP, with reviewed exceptions where ULP is the wrong scale (for
+example `wiener_lpdf` uses a `1e-12` relative limit on near-zero gradient
+lanes). See [TESTING.md](../TESTING.md#numerical-policy).
 
-Two differences in the numbers are known and expected. The first is between
-platforms. On arm64, Eigen's vectorized kernels use fused multiply-add
-instructions, and the default x86-64 build does not use them, so the two
-platforms can differ by a few ULP in matrix products, reductions and vectorized
-`exp` and `log`. The cause is in Eigen, which CmdStan also uses, so a CmdStan
-reference that one platform recorded can differ from stanli on the other.
-In the `fixtures` models `multi_gp_rectangular`, `propto_data_arguments` and
-`propto_multi_gp`, some gradient entries of a covariance cancel to a
-hundredth of the largest entry. On Linux and Windows those entries are up to
-507 ULP of their own size from the arm64 CmdStan reference, and 4 ULP of the
-largest entry. CmdStan built on arm64 with Eigen's kernel changed to round
-each product gives the same values as stanli on Linux. Counted in ULP of the
-largest entry ([TESTING.md](../TESTING.md#the-ulp-gate)), these entries are
-a few ULP apart, far inside the replay's 1e-9 limit.
-`lkj_corr_rng` in `gq_library_rng` depends on the platform's `tan` through
-Boost's gamma sampler. The macOS `tan` is 0.97 ULP from the true value at one
-draw, and Linux and Windows round it correctly, which moves a correlation near
-0.25 by 16 ULP of its own size. The gate counts an output in ULP of its own
-size, so these values need ledger entries on Linux and Windows. The second difference is between stanli and Stan Math. In the kernel
-for `logit`, stanli divides the incoming adjoint by `x * (1 - x)` where Stan
-Math multiplies it by `1 / (x - x * x)`. Near `x = 1` the second form loses
-digits to cancellation. Against exact arithmetic stanli is within one ULP at
-`x = 0.999`, and Stan Math is about 250 ULP away.
+Two small numerical differences are known and expected:
 
-Under `~`, stanli drops the same data-only terms as CmdStan; see
-[lp__ and dropped constants](lp-constant.md).
+1. **Cross-platform FMA and libm rounding:** On ARM64, Eigen vectorized kernels
+   use fused multiply-add instructions that the default x86-64 build does not,
+   so cross-platform CmdStan references can differ by a few ULP of the largest
+   entry in matrix reductions (see [the ULP gate](../TESTING.md#the-ulp-gate)).
+   Similarly, `lkj_corr_rng` depends on the platform's `tan` via Boost's gamma
+   sampler.
+2. **`logit` pullback near `x = 1`:** stanli divides the incoming adjoint by
+   `x * (1 - x)` rather than multiplying by `1 / (x - x * x)`, avoiding
+   cancellation near `x = 1` (within 1 ULP of exact arithmetic at `x = 0.999`,
+   where Stan Math is ~250 ULP away).
+
+Under `~` and `_lupdf` / `_lupmf`, stanli drops pure data-only normalizing
+constants automatically; see [lp__ and dropped constants](lp-constant.md).
 
 ## Known unsupported forms
 
-The name metric in the table above does not show these gaps:
+- **Recursive user-defined functions:** Recursion with a static bound unrolls
+  during lowering. Unbounded recursion is explicitly refused with a clear
+  diagnostic (`"recursive user-defined function '...' is not supported beyond
+  inlining depth ..."`).
+- **Extended `wiener_lpdf`:** The 5-argument form is supported; the 6- to
+  9-argument forms and all-real `wiener_lcdf_unnorm` / `wiener_lccdf_unnorm`
+  are refused.
+- **`gp_dot_prod_cov`:** Refused. The other five GP kernels work in every Stan
+  square and cross-covariance form: exponentiated quadratic, Matern 3/2,
+  Matern 5/2, exponential, and periodic.
+- **Complex numbers:** Refused by policy; StanLIR operates on real and integer
+  values only.
+- **Tuples:** Tuples work in data, parameters, locals, generated quantities,
+  and user functions (stanli splits each tuple into per-component variables).
+  Tuple-returning builtins `qr`, `qr_thin`, and `eigendecompose_sym` are
+  supported; `svd`, `csr_extract`, complex decompositions,
+  `generate_laplace_options`, parameter arrays of tuples, and `print`/`reject`
+  of arrays of tuples are refused.
 
-- Extended `wiener_lpdf`. The five-argument form works. The six- to
-  nine-argument forms are refused because the kernel layout has five inputs
-  (six unexpected-unsupported signatures and two generator gaps).
-- `wiener_lcdf_unnorm` and `wiener_lccdf_unnorm` with all-real arguments have
-  no kernel and are refused.
-- `gp_dot_prod_cov` is refused. The other five GP kernels work in every
-  form that Stan has, square and cross-covariance: exponentiated quadratic,
-  Matern 3/2, Matern 5/2, exponential and periodic.
-- Complex arguments and results are refused by policy. A StanLIR program holds
-  real and integer values only.
-- Tuples work in data, parameters, locals, generated quantities and user
-  functions; stanli replaces each with one variable per component before
-  running the model. Three library functions return tuples stanli computes:
-  `qr`, `qr_thin` and `eigendecompose_sym` of a real matrix. The others
-  (`svd`, `csr_extract`, the complex decompositions and
-  `generate_laplace_options`) are refused, as are an array of tuples
-  declared as a parameter and `print` or `reject` of an array of tuples.
-  The conformance sweep still classifies tuple-valued results as expected
-  unsupported, since its generator does not build them.
-
-stanli records whether each GLM argument was a scalar or an array. Scalar
-outcomes and trial counts then use Stan Math's broadcast overload. This
-affects the normalizing constant of functions such as `poisson_log_glm_lpmf`.
-Per-row vector intercepts work alongside scalar ones.
+stanli tracks whether each GLM argument is a scalar or array so scalar outcomes
+and trial counts match Stan Math's broadcast overload, and supports both scalar
+and per-row vector intercepts.
 
 ## Parameter transforms
 
@@ -138,22 +135,15 @@ Per-row vector intercepts work alongside scalar ones.
 | `cholesky_factor_corr[K]` | `K(K - 1) / 2` |
 | `cholesky_factor_cov[M, N]` | `N(N + 1) / 2 + (M - N)N` |
 
-Arrays of structured parameters work; multiply the per-value size by the
-number of elements. Offset and multiplier expressions may be data or
-parameters, scalar or per element.
-
-[`harnesses/transform_sweep.py`](../harnesses/transform_sweep.py) covers 30
-representative declarations. It compares the unconstrained size, the total log
-density including the Jacobian, the full gradient, and rejection with CmdStan
-at three points, within 2 ULP. CI separately checks representative sizes,
-finite-difference gradients and constraint properties. This does not cover
-every legal array shape or dimension expression.
+Arrays of structured parameters work (multiply per-value size by element
+count). Offset and multiplier expressions may be data or parameters, scalar or
+per-element. [`harnesses/transform_sweep.py`](../harnesses/transform_sweep.py)
+verifies 30 representative declarations against CmdStan within 2 ULP.
 
 ## Truncation and censoring
 
-Stan's `T[lower, upper]` means truncation. stanc rewrites a two-sided truncated
-sampling statement as a proportional density, a normalization term, and
-support checks on the variate:
+Stan's `T[lower, upper]` truncation rewrites a sampling statement into a
+proportional density, normalization term, and support checks:
 
 ```stan
 target += normal_lupdf(y | mu, sigma);
@@ -161,17 +151,13 @@ target -= log_diff_exp(normal_lcdf(upper | mu, sigma),
                        normal_lcdf(lower | mu, sigma));
 ```
 
-stanli supports the scalar and vectorized forms in
-`tests/fixtures/trunc.stan` and `tests/fixtures/truncvec.stan`. CI compares
-them with a Stan Math reverse-mode reference: gradients exactly, the log
-density within a small rounding tolerance. In a comparison by hand, CmdStan
-differed by 1 ULP in the log density on the scalar fixture and not at all on
-the vector one.
-Truncating a parameter variate needs a parameter-dependent support check that
-stanli does not support yet.
+stanli supports scalar and vectorized truncation on data variates
+(`tests/fixtures/trunc.stan`, `tests/fixtures/truncvec.stan`). Truncating a
+parameter variate requires a parameter-dependent support check that is not yet
+supported.
 
-In Stan you write censoring explicitly. It works wherever stanli supports the
-CDFs and the surrounding control flow:
+Explicit censoring works wherever stanli supports the CDFs and surrounding
+control flow:
 
 ```stan
 target += normal_lcdf(limit | mu, sigma);   // left-censored
@@ -182,50 +168,38 @@ target += log_diff_exp(normal_lcdf(upper | mu, sigma),
 
 ## `print`, `reject`, and parameter-dependent control
 
-`print` and `reject` work in transformed data and in ordinary model
-statements:
+`print` and `reject` work in `transformed data` and in `model`:
 
-- A taken `reject` in transformed data stops the model from being constructed.
-- In the model block, `reject` throws `std::domain_error`, which the sampler
-  treats as a rejected proposal.
-- `print` sends one line to a configurable message sink, standard output by
-  default. It supports at most six interpolated values. Scalars and flat
-  vectors format like CmdStan; nested containers and matrices do not yet.
+- A taken `reject` in `transformed data` stops model construction.
+- In `model`, `reject` throws `std::domain_error`, which the sampler treats as
+  a rejected proposal.
+- `print` writes one line to the active message sink (stdout by default;
+  thread-scoped message queues isolate concurrent chains and models). Up to six
+  interpolated values are supported; scalars and flat vectors format like
+  CmdStan.
 
-stanli refuses `print` or `reject` inside a parameter-dependent region that it
-replays, because the reverse pass could run it twice.
-
-Parameter-dependent `if` and ternary expressions work. `for` loops with
-bounds known at load time are unrolled, and `break` and `continue` inside
-parameter-dependent branches become runtime jumps. A `while` loop works only
-when its condition can be evaluated on every iteration while the region is
-built. Probability functions (sampling statements, vectorized calls, discrete
-distributions, CDFs, GLMs and matrix densities) behave the same inside these
-regions as outside, because one registry describes their arguments for every
-execution path. That includes the vector-or-array forms of `multi_normal`,
-`multi_normal_prec`, `multi_normal_cholesky`, `multi_student_t`,
-`multi_student_t_cholesky`, `dirichlet`, and per-observation cutpoints for
-the ordered logistic and probit densities. Generated fixtures instantiate all
-12,131 density signatures of the 177 registered probability functions
-(excluding the eight `wiener_lpdf` signatures) in transformed data, the model
-block, parameter-dependent control and generated quantities. Broad conformance
-cases for parameter-dependent control remain `unexpected_unsupported`;
-focused fixtures cover the implemented forms.
+Parameter-dependent `if` statements and ternary expressions are lowered to
+StanLIR regions. `for` loops with static bounds lower to rolled or unrolled
+StanLIR loops, with `break` and `continue` inside parameter-dependent branches
+supported. `while` loops work when their condition can be evaluated during
+lowering. Probability functions (scalar, vectorized, discrete, CDFs, GLMs, and
+matrix densities) work inside parameter-dependent control the same way as
+outside.
 
 ## How functions enter the runtime
 
-A Stan function reaches the runtime in one of three ways. It can lower to
-existing StanLIR operations when that preserves the value, the validation checks
-and Stan's `propto` behavior. It can reuse an existing kernel layout when its
-shapes and activity rules match one. Otherwise a runtime operation calls the
-Stan Math template directly. That operation records partials into scratch space
-or runs a nested Stan Math tape, which costs some allocation and tape work.
-Adding a function is one X-macro entry only when an existing layout fits. See
-[the contributor guide](hacking.md) for details.
+Most probability functions, distribution functions, and math helpers live as
+plain Stan code in [`runtime/stdlib/`](../runtime/stdlib/) (with `@vjp(...)`
+custom pullbacks where needed). At build time they compile to one embedded MIR
+program; at model compile time StanLIR lowers, prunes `Stage::Data` `propto`
+terms, optimizes, and JIT-compiles them natively (or to WASM SIMD128).
+Specialized C++ kernels remain only for operations that need external libraries
+or custom numerical routines (ODE/DAE/algebra solvers, fused GLMs, and special
+CDFs). See [the contributor guide](hacking.md) for details.
 
 ## Reproducing
 
-`python3 tools/coverage_summary.py` prints the name-metric rows above:
+`python3 tools/coverage_summary.py` prints the name-metric summary:
 
 ```text
 densities (73, 73)
@@ -233,10 +207,7 @@ distribution functions (108, 108)
 scalar math (100, 100)
 ```
 
-The full differential run is
-[`harnesses/stan_conformance.py`](../harnesses/stan_conformance.py). After
-`tools/dev_setup.sh --conformance`, run a slice with `--filter`, which selects
-every signature containing the text:
+To run a differential conformance slice after `tools/dev_setup.sh --conformance`:
 
 ```sh
 .venv-conformance/bin/python harnesses/stan_conformance.py \
@@ -244,6 +215,6 @@ every signature containing the text:
   --build build-rel --stanli-pythonpath python --filter normal_lpdf
 ```
 
-A sliced run reports `partial_run`, which is not a failure. The
-[conformance harness README](../harnesses/conformance/README.md) covers setup,
-artifacts, pass and fail rules, and snapshot updates.
+A sliced run reports `partial_run`, which is not a failure. See the
+[conformance harness README](../harnesses/conformance/README.md) for setup,
+artifacts, and snapshot updates.

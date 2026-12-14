@@ -1,59 +1,35 @@
 # stanli for R
 
-Compile and sample Stan models without a C++ toolchain.
+Compile and sample Stan models in R with no C++ toolchain.
 
 ## Install
 
 ```r
-# prebuilt binaries from R-universe (recommended)
+# Prebuilt binaries from R-universe (recommended)
 install.packages("stanli", repos = "https://seantalts.r-universe.dev")
 
-# or from source
-# install.packages("remotes")
+# Or from source:
 # remotes::install_github("seantalts/stanli@*release", subdir = "r")
-
-# or from a checkout, after install.packages("jsonlite")
-# R CMD INSTALL r
 ```
 
-On macOS and Windows, R-universe installs a prebuilt binary. A source install
-compiles a small C bridge with the tools that R needs for any source package:
-Xcode command line tools on macOS, `r-base-dev` on Debian and Ubuntu, or
-Rtools on Windows. The sampler is never compiled on your machine.
-
-Then, once per machine:
+Then download the matching prebuilt runtime once per machine (and again after
+upgrading `stanli`):
 
 ```r
 stanli_install()
 ```
 
-This downloads the runtime for your platform (about 10 MB) into
-`tools::R_user_dir("stanli", "cache")`. Each package version uses the runtime
-from its own release, so run `stanli_install()` again after you upgrade the
-package. Nothing else is downloaded. To use a runtime library that you built
-yourself, set `STANLI_RUNTIME`.
+This downloads the ~30 MB StanLIR runtime (with embedded `stanc3`, Stan Math,
+Cranelift native JIT, and Apple Accelerate BLAS on macOS) into
+`tools::R_user_dir("stanli", "cache")`. To use a locally built runtime, set
+`STANLI_RUNTIME`.
 
-### Installing from main
-
-To try changes that are not yet in a release, install the package from the
-main branch and then the runtime that was built from the same commit:
+To try unreleased changes from `main`:
 
 ```r
 remotes::install_github("seantalts/stanli", subdir = "r")
 stanli::stanli_install("dev")
 ```
-
-The runtime for a commit appears about an hour after the commit lands on
-main, so a commit that was merged in the last hour may not have one yet.
-Only the last 10 commits on main keep a runtime, so reinstall the package
-from main if yours is older.
-
-Installing the R package from main alone still uses the latest release's
-runtime by default. Run `stanli::stanli_install("dev")` as well to try runtime
-fixes on main. For example, `multinomial_rng` is supported on main but is
-missing from the v0.30.1 runtime. If an error names that function and shows
-build `abi6-f63191b99347`, use both installation steps above and restart R
-to load the new runtime.
 
 ## Quick start
 
@@ -63,434 +39,210 @@ library(stanli)
 m <- stanli_model(file = "eight_schools.stan", data = list(J = 8L, y = y, sigma = s))
 fit <- sample_model(m, chains = 4, seed = 1)
 
-summary(fit)          # mean, MCSE, sd, quantiles, bulk/tail ESS, R-hat
-stanli_diagnose(fit)  # divergences, treedepth, E-BFMI, R-hat, ESS
-as_draws_array(fit)   # a posterior::draws_array
+summary(fit)                     # mean, MCSE, sd, quantiles, bulk/tail ESS, R-hat
+stanli_diagnose(fit)             # divergences, treedepth, E-BFMI, R-hat, ESS
+posterior::as_draws_array(fit)   # works regardless of package load order
 ```
 
-To pass the model source as a string, use `code =` in place of `file =`.
-Sampling four chains of Eight Schools and printing the summary and
-diagnostics takes about 70 ms.
-
-stanli looks for `#include` files in the directory that contains `file`. To
-add shared directories, pass `include_paths = c("shared", "vendor/stan")`.
-stanli searches them in order, then the file's directory (or the current
-directory when you use `code`). `sample_cstan()` and `cstan_model()` take
-`include_paths` too. The model keeps the included code after it compiles, so
-later sampling does not read those files again.
+Pass `code =` instead of `file =` to compile from a string. For `#include`
+directives, pass `include_paths = c("shared", "vendor/stan")` (also supported
+by `sample_cstan()` and `cstan_model()`).
 
 ## Sampling and diagnostics
 
-Chains run in parallel by default. Each chain has its own executor and
-random number stream, so a parallel run gives exactly the same draws as a
-sequential one.
+Four chains run in parallel by default, each with its own RNG stream so
+parallel runs match sequential runs bit for bit. When `seed = NULL` (the
+default across all inference functions), `stanli` draws a seed from R's
+`.Random.seed`, so `set.seed()` controls reproducibility as expected in R.
 
-While it samples, stanli prints the progress and elapsed time of each chain.
-It also prints notices for rejected proposals, and warnings for divergences,
-maximum treedepth or low E-BFMI. Set `refresh = 0` to turn off the progress,
-timing and warnings. The notices for rejected proposals print either way, as
-in CmdStan; `show_messages = FALSE` drops them, along with anything the model
-prints.
-Once a chain has post-warmup divergences or maximum-treedepth hits, its
-progress lines show the counts so far:
+Progress and timing print in CmdStan format every `refresh` iterations
+(`refresh = 0` turns off progress, timing, and warnings; `show_messages = FALSE`
+also drops rejected-proposal notices and model `print()` output). Ctrl-C (or
+RStudio's Stop button) stops every chain cleanly after its current transition.
 
-```text
-Chain [1] Iteration: 1100 / 2000 [ 55%]  (Sampling)  3 divergent, 12 at max treedepth (10)
-```
+- **Draw filtering (`pars`, `include`):** Pass `pars = c("mu", "tau")` (or
+  `pars = "big_gq", include = FALSE`) to `sample_model()` to filter columns
+  *before* allocation, avoiding memory overhead on wide models.
+- **Fast native diagnostics:** `summary(fit)` and `stanli_diagnose(fit)` run
+  in native C++ using Stan's own estimators (rank-normalized split R-hat,
+  bulk/tail ESS, MCSE, E-BFMI) and stay fast even on wide fits with thousands
+  of parameters.
+- **Starting values:** `init` takes an unconstrained vector or a
+  chains-by-parameters matrix; `unconstrain(m, list(mu = 0.5, sigma = 1.2))`
+  converts constrained values, and `init_radius = 0` starts at the origin.
 
-`fit$report` holds the exact times and problem counts for each chain.
-Ctrl-C (or RStudio's stop button) stops every chain after its current
-transition.
+### Metric, step size, and continuing chains
 
-`summary()` uses Stan's own estimators (rank-normalized split R-hat, bulk and
-tail ESS, MCSE), so its output matches `stansummary`. `stanli_diagnose()` runs
-the standard checks. One of them is E-BFMI, which detects a heavy tail that
-the sampler has explored badly.
-
-`init` is an unconstrained vector, or a matrix with one row per chain.
-`unconstrain(m, list(mu = 0.5, sigma = 1.2))` builds it from constrained
-values. It names any parameter that is missing, the wrong size, or outside
-its support. `init_radius = 0` starts at the origin.
-
-### Metric and step size
-
-`metric` is `"diag_e"` (the default), `"dense_e"` or `"unit_e"`, as in CmdStan.
-`inv_metric` sets the starting inverse metric: a vector for `"diag_e"`, a
-matrix for `"dense_e"`, or a list with one per chain. `step_size` sets the
-initial step size (default 1). `adapt_engaged = FALSE` turns adaptation off,
-so the metric and step size stay as given. `adapt_metric = FALSE` keeps
-adaptation on for the step size only and leaves `inv_metric` as supplied.
-After sampling, `fit$metric`, `fit$step_size` and `fit$inv_metric` hold the
-values that each chain adapted. This example reuses them from a pilot run:
+`metric` accepts `"diag_e"` (default), `"dense_e"`, or `"unit_e"`. Pass
+`inv_metric`, `step_size`, `adapt_engaged = FALSE`, or `adapt_metric = FALSE`
+to control adaptation, or reuse adapted settings from a pilot run:
 
 ```r
 pilot <- sample_model(m, seed = 1, metric = "dense_e")
-fit <- sample_model(m, seed = 2, metric = "dense_e", warmup = 0,
-                    adapt_engaged = FALSE, inv_metric = pilot$inv_metric,
-                    step_size = mean(pilot$step_size))
+fit <- sample_model(
+  m, seed = 2, metric = "dense_e", warmup = 0, adapt_engaged = FALSE,
+  inv_metric = pilot$inv_metric, step_size = mean(pilot$step_size)
+)
 ```
 
-With fewer than 150 warmup iterations, Stan does not adapt the metric and
-keeps any metric that you supplied. `warmup = 0` needs `adapt_engaged =
-FALSE`, as in the example, and then sampling runs at exactly `step_size`.
-With adaptation left on, `warmup = 0` is an error, as in CmdStan and
-cmdstanr.
-
-`sample_more(fit, samples = 1000)` continues each chain from where it
-stopped. Each chain keeps its step size, metric and random stream, and there
-is no new warmup. The function returns a new fit with the new draws appended.
-The draws are the same, bit for bit, as asking for all of them in the first
-call:
+Continue existing chains without new warmup (bit-identical to requesting all
+draws in one call):
 
 ```r
 fit <- sample_model(m, seed = 1, samples = 1000)
-fit <- sample_more(fit, samples = 1000)   # 2000 per chain
+fit <- sample_more(fit, samples = 1000)   # 2000 draws per chain
 ```
 
 ### Within-chain parallelism
 
-To run eligible `reduce_sum` calls on worker threads, build the model with
-`stanli_model(..., threads_per_chain = 4)`, or pass `threads_per_chain = 4`
-to `sample_cstan()` or `cstan_model(code)$sample()`, which build the model
-themselves. Sampling, optimization, the approximate methods and direct
-gradients then use that count; `sample_nutpie()` does not use it. Small or
-unsupported calls run serially. To use another count, build a new model. The
-rounding can change with the count, and so can the draws. Passing
-`threads_per_chain` to `sample_model()` or `sample_more()` is deprecated.
-`fit$model$reduce_sum_count` and `fit$model$reduce_sum_fallbacks` report what
-was kept. See
+Build the model with `stanli_model(..., threads_per_chain = 4)` (or pass
+`threads_per_chain = 4` to `sample_cstan()` / `cstan_model(code)$sample()`) to
+parallelize eligible `reduce_sum` calls. Check `fit$model$reduce_sum_count`
+and `fit$model$reduce_sum_fallbacks`; see
 [native reductions](../docs/native-reduce-sum.md).
 
-### Workflow packages
+## Ecosystem integration
 
-`bayesplot`, `loo`, `tidybayes` and `posterior` are optional. Their functions
-work on a fit directly, for example `bayesplot::nuts_params(fit)`,
-`bayesplot::log_posterior(fit)`, `bayesplot::rhat(fit)`,
-`bayesplot::neff_ratio(fit)` and `tidybayes::spread_draws(fit, mu, theta[j])`.
-`loo::loo(fit)` works when the model declares pointwise `log_lik` in
-generated quantities.
+`stanli` integrates directly with the R Stan ecosystem without requiring C++
+compilation:
 
-stanli's `neff_ratio()` uses bulk ESS, while bayesplot's CmdStanMCMC method
-uses basic ESS. `summary(fit)` prints the stansummary table. For cmdstanr's
-default table, use `posterior::summarise_draws(as_draws_array(fit))`.
-`as_draws_array()` and the methods for these packages leave out saved warmup
-unless you pass `inc_warmup = TRUE`.
-
-[Coming from cmdstanr](../docs/from-cmdstanr.md) translates the API call by
-call. [Teaching with stanli](../docs/teaching.md) covers classroom setup,
-offline labs, and models generated by brms and Rethinking.
+- **`posterior`:** All `posterior::as_draws*()` S3 methods (`as_draws`,
+  `as_draws_array`, `as_draws_df`, `as_draws_matrix`, `as_draws_list`,
+  `as_draws_rvars`) are registered automatically via `NAMESPACE`, regardless
+  of package load order.
+- **`bayesplot`, `loo`, `tidybayes`:** `bayesplot::nuts_params(fit)`,
+  `bayesplot::log_posterior(fit)`, `bayesplot::rhat(fit)`,
+  `bayesplot::neff_ratio(fit)`, `tidybayes::spread_draws(fit, ...)`, and
+  `loo::loo(fit)` (when `log_lik` is in `generated quantities`) work directly
+  on a `stanli_fit`.
+- **Coming from `cmdstanr` or teaching (`brms`, `rmsb`, `rethinking`):** See
+  [Coming from cmdstanr](../docs/from-cmdstanr.md) and
+  [Teaching with stanli](../docs/teaching.md).
 
 ## Other algorithms
 
-stanli runs Stan's own implementations of these algorithms on the same
-model:
+All Stan inference algorithms run on the same compiled `stanli_model`:
 
 ```r
-vi <- variational_model(m, algorithm = "meanfield")  # or "fullrank": ADVI
+op <- optimize_model(m)                              # L-BFGS MLE (jacobian = FALSE)
+vi <- variational_model(m, algorithm = "meanfield")  # ADVI ("meanfield" or "fullrank")
 pf <- pathfinder_model(m)                            # single-path Pathfinder
-la <- laplace_model(m)                               # normal at the posterior mode
-op <- optimize_model(m)                              # L-BFGS mode (jacobian = FALSE)
-gq <- sample_model(m, fixed_param = TRUE)            # only generated quantities move
+la <- laplace_model(m)                               # Laplace approx (jacobian = TRUE)
+gq <- sample_model(m, fixed_param = TRUE)            # fixed-parameter / GQ draws
 fit <- sample_model(m, pathfinder_init = list())     # NUTS started from Pathfinder
 ```
 
-The three approximations return a `stanli_fit` with one chain of independent
-draws, so `as_draws_array()`, `summary()` and `as_stanfit()` work. Their
-`fit$sampler` holds `lp__` and `lp_approx__` (the log density of the model
-and of the approximation). `stanli_diagnose()` and `nuts_params()` need a NUTS
-fit. Argument names follow cmdstanr. If Stan reports a problem with a run,
-such as ADVI stopping at its iteration limit, stanli repeats it as a warning.
+- `optimize_model()` defaults to `jacobian = FALSE` (penalized maximum
+  likelihood, matching `cmdstanr` v1.0); pass `jacobian = TRUE` for the
+  unconstrained posterior mode, and pass `op$unconstrained` to
+  `sample_model(init = )` to start NUTS at the mode.
+- `variational_model()`, `pathfinder_model()`, and `laplace_model()` return a
+  one-chain `stanli_fit` (`summary()`, `as_draws_array()`, and `as_stanfit()`
+  all work), with `lp__` and `lp_approx__` in `fit$sampler`.
+- **WALNUTS:** `sample_walnuts(m, chains = 4, max_error = 0.5)` runs NUTS with
+  within-trajectory step-size adaptation
+  ([arXiv:2506.18746](https://arxiv.org/abs/2506.18746)), built into the
+  runtime.
 
-stanli does not check any of the approximations against the posterior. When
-the posterior is far from normal on the unconstrained scale, they can be
-badly wrong, more often in the spread than in the centre. Compare with
-`sample_model()` before you rely on one.
+## BridgeStan, nutpie, and Laplace whitening
 
-`optimize_model()` returns the mode. Pass its `$unconstrained` element to
-`sample_model(init = )`. `pathfinder_init` accepts `num_iterations`,
-`num_elbo_draws`, `history_size` and `init_radius`. You cannot combine it
-with `init`, and it does no PSIS resampling.
-
-## Laplace whitening
-
-`laplace_whiten(m, latent = "a")` is experimental. It finds the Laplace mode
-of the hyperparameters. It returns `$model`, a model whose random effects are
-whitened around that mode. Sample that model with `metric = "unit_e"` and
-`adapt_metric = FALSE`. `laplace_whiten()` needs the Matrix package. See
-[Laplace whitening](../docs/laplace-whitening.md).
-
-## nutpie
-
-`sample_nutpie()` samples the model with the
-[nutpie](https://github.com/pymc-devs/nutpie) sampler. nutpie calls the model
-through the runtime's BridgeStan interface. You need the nutpieR package,
-version 1.9.0 or later, which is not on CRAN:
+`stanli` implements the BridgeStan C interface, so external samplers can drive
+any `stanli_model` via `stanli_runtime_path()` and `bridgestan_data(m)`.
 
 ```r
-install.packages("nutpieR", repos = c("https://andytimm.r-universe.dev",
-                                      "https://cloud.r-project.org"))
-fit <- sample_nutpie(m, chains = 4, seed = 1, adaptation = "low_rank")
+# Sample with nutpie (requires nutpieR >= 1.9.0)
+fit <- sample_nutpie(m, chains = 4, adaptation = "low_rank")
 ```
 
-The result is a `stanli_fit`, so `summary()`, `stanli_diagnose()`,
-`as_draws_array()`, `log_lik()` and the fit adapters work on it. Its `lp__`
-is the same quantity as in `sample_model()`. `fit$inv_metric` is `NULL`,
-because `sample_model(inv_metric = )` cannot take nutpie's mass matrix. To
-pass other `nutpieR::nutpie_sample()` arguments, such as `target_accept` and
-`max_treedepth`, use `...`.
+For hierarchical models with correlated random effects, the experimental
+`laplace_whiten(m, latent = "a")` (requires `Matrix`) and `whiten(...)`
+reparameterize random effects around a Laplace mode
+([Laplace whitening](../docs/laplace-whitening.md)). `bridgestan_data(whiten(...))`
+preserves the whitening transform, so `sample_nutpie()` and other BridgeStan
+clients see the whitened parameter space.
 
-To drive any other BridgeStan client, load `stanli_runtime_path()` as the
-model library and pass `bridgestan_data(m)` as the data argument.
+## RStan and CmdStanR adapters
 
-## WALNUTS
+Three adapters let existing `rstan`, `brms`, `rmsb`, or `cmdstanr` code work
+with `stanli` fits:
 
-`sample_walnuts()` samples the model with WALNUTS
-([arXiv:2506.18746](https://arxiv.org/abs/2506.18746)), a version of NUTS
-that halves its step size inside a trajectory where the posterior is hard,
-such as the neck of a funnel. It is built into the runtime, so it needs no
-other package:
+| Adapter | Returns | Notes |
+| --- | --- | --- |
+| `as_stanfit(fit)` | S4 subclass of `rstan::stanfit` with live `log_prob()`, `grad_log_prob()`, `constrain_pars()`, `unconstrain_pars()` | Loads `rstan` only on conversion; supports `loo::loo_moment_match(sf, cores = 1)` and ShinyStan. Pass `plain = TRUE` if code checks `class(x) == "stanfit"`. |
+| `as_stanmodel(code)` | Wraps Stan code so `rstan::sampling()`, `rstan::vb()`, and `rstan::optimizing()` run on `stanli` | Works for `rstan`, `brms`, and `rmsb` workflows without C++ compilation. |
+| `as_rfit(fit)` | S3 object with `stanli::extract()`, `summary()$summary`, `get_sampler_params()`, `get_elapsed_time()` | Never loads `rstan`. |
+| `as_cstanfit(fit)`, `sample_cstan()`, `cstan_model(code)$sample()` | `CmdStanMCMC`-style `$draws()`, `$summary()`, `$sampler_diagnostics()`, `$metadata()`, `$inv_metric()`, `$time()`, `$loo()` | Drop-in for most `cmdstanr` sampling calls (in-memory, no CSV files). |
 
-```r
-fit <- sample_walnuts(m, chains = 4, seed = 1, max_error = 0.5)
-fit <- sample_walnuts(m, pathfinder_init = list())  # Pathfinder starting points
-```
-
-The chains run one after another. Seeds, chain ids and starting values work
-as in `sample_model()`. Without `init` or `pathfinder_init`, chain 1 starts
-where NUTS chain 1 with the same seed starts. `pathfinder_init` accepts the
-same options as in `sample_model()` and cannot be combined with `init`. It runs one Pathfinder path, keyed on the
-first chain id, to generate all chains' starts; splitting a run into separate
-calls can therefore change those starts. The result is a `stanli_fit`, so
-`summary()`, `as_draws_array()`, `log_lik()` and the fit adapters work on it.
-`fit$sampler` holds `lp__` and
-`stepsize__`: the runtime does not report divergences, tree depths or the
-adapted metric for WALNUTS. For the same reason, `sample_more()`,
-`stanli_diagnose()` and `nuts_params()` refuse the fit. There is no thinning
-and no saved warmup.
-
-## Fit adapters
-
-If you have code written for RStan or CmdStanR, three adapters turn a fit
-into the kind of object that the code expects:
-
-| Adapter | Returns | Needs | Limit |
-| --- | --- | --- | --- |
-| `as_stanfit(fit)` | An S4 subclass of `rstan::stanfit` with live density, gradient and transform methods | RStan, loaded on conversion only | Passes `inherits(x, "stanfit")`; exact class-equality checks fail unless `plain = TRUE`, and RStan's native resampling does not work |
-| `as_rfit(fit)` | An S3 object with RStan-style `extract()`, `summary()$summary`, `get_sampler_params()` and `get_elapsed_time()` | stanli, plus posterior for summaries | Not an RStan object: code calling `rstan::extract()` must call `stanli::extract()` |
-| `as_cstanfit(fit)`, `sample_cstan()`, `cstan_model(code)$sample()` | An object with CmdStanR-style `$draws()`, `$summary()`, `$sampler_diagnostics()`, `$metadata()`, `$inv_metric()`, `$num_chains()`, `$time()` and `$loo()` | stanli, plus posterior and loo for those methods | Its own `stanli_cstanfit` class; no CSV, executable or `$output()` methods, no LOO moment matching |
-
-### as_stanfit
-
-`as_stanfit()` builds the object in memory from stored arrays, with no CSV
-files and no C++ compilation. It keeps the model, so `rstan::log_prob()`,
-`grad_log_prob()`, `constrain_pars()`, `unconstrain_pars()` and
-`get_num_upars()` work:
-
-```r
-sf <- as_stanfit(fit)
-rstan::extract(sf)
-q <- fit$unconstrained[1, 1, ]
-rstan::log_prob(sf, q, gradient = TRUE)
-rstan::unconstrain_pars(sf, rstan::constrain_pars(sf, q))
-```
-
-Extraction, summaries, plotting, ordinary LOO, ShinyStan, and
-`loo::loo_moment_match(sf, loo = loo::loo(sf), cores = 1)` work. The density
-methods always include the Jacobian of the parameter transforms, so
-`adjust_transform = FALSE` is an error. When `constrain_pars()` computes
-random generated quantities, it advances the random number generator of the
-model that the fit keeps. Initial values and adaptation text are empty.
-Declarations with zero elements cannot be recovered from column names.
-
-A fit from `variational_model()`, `pathfinder_model()` or `laplace_model()`
-converts to a one-chain `stanfit` with no warmup, no sampler statistics, and
-`lp__` and `lp_approx__` as its last columns. A fixed-parameter fit converts
-with algorithm `"Fixed_param"`.
-
-CRAN has RStan binaries for supported macOS and Windows R versions; install
-with `install.packages("rstan", type = "binary")` to avoid a C++ toolchain.
-Linux classrooms should set up a binary install. In a fresh session, load
-RStan before rethinking. Otherwise rethinking's placeholder `stanfit` class
-causes problems.
-
-`saveRDS()` keeps the draws but not the live model. After `readRDS()`, recreate
-the model from the same source and data and attach it:
-
-```r
-saved <- readRDS("fit.rds")
-m <- stanli_model(file = "model.stan", data = original_data)
-sf <- as_stanfit(saved, model = m)  # a saved stanli_fit or stanli_stanfit
-```
-
-Without a model, extraction and summaries still work, and density calls say
-how to attach one. To make permuted extraction reproducible, set R's seed
-before the conversion.
-
-### as_rfit
-
-```r
-native <- as_rfit(fit)
-post <- stanli::extract(native)       # named, draw-first parameter arrays
-summary(native)$summary               # RStan-shaped summary matrix
-stanli::get_sampler_params(native)    # one matrix per chain
-stanli::get_elapsed_time(native)      # chain-by-phase seconds
-```
-
-`as_rfit()` never loads RStan. It needs no runtime for saved draws. The
-result keeps class `stanli_fit`, so the bayesplot, loo and tidybayes methods
-still work. `n_eff` and `se_mean` use posterior's basic ESS, so they can
-differ from RStan's. Permuted extraction leaves out warmup and keeps joint
-draws together. To reproduce it, set R's seed before `as_rfit()`.
-
-### as_cstanfit, sample_cstan and cstan_model
-
-```r
-fit <- sample_cstan(
-  model_code = "parameters { real mu; } model { mu ~ normal(0, 1); }",
-  chains = 4, parallel_chains = 4, iter_warmup = 500, iter_sampling = 1000,
-  init = list(mu = 0), seed = 42, refresh = 0
-)
-fit$draws("mu")
-fit$summary("mu", "mean", "sd", "rhat", "ess_bulk")
-```
-
-`sample_cstan()` takes CmdStanR's sampler arguments, including `metric`,
-`inv_metric`, `step_size`, `adapt_engaged` and `threads_per_chain`, and
-returns the same object as `as_cstanfit()`. Unknown options are an error.
-`init` can be a constrained list, a list with one list per chain, or a
-function that returns a list. Parameters that you leave out start at random
-values. `cstan_model(code)$sample(...)` takes the same arguments, so you can
-reuse a CmdStanR sampling call by changing only the constructor.
-
-Summaries use posterior's rank-normalized R-hat and bulk/tail ESS, as
-CmdStanR does. `$metadata()` gives iteration counts before thinning.
-Diagnostic columns are in alphabetical order, so select them by name. stanli
-records the time for each chain but not the overall wall time.
-`$stanli_fit()` returns the original fit.
-
-## rstan-style code
-
-`as_stanmodel()` wraps Stan code so that `rstan::sampling()` and `rstan::vb()`
-run on stanli, with no C++ compilation:
-
-```r
-m <- as_stanmodel(code)                      # or a .stan path, or an rstan stanmodel
-fit <- rstan::sampling(m, data = d, chains = 4, iter = 2000, seed = 1)
-rstan::extract(fit); print(fit); rstan::log_prob(fit, q)
-```
-
-The result is a `stanli_stanfit`. stanli does not change anything in
-rstan's namespace. This works for plain rstan workflows. It also works for
-packages that call `sampling()` on a model that you supply, such as a
-function that takes a `stanmodel` argument.
-
-`iter`, `warmup`, `thin`, `chains`, `seed`, `init`, `pars`, `include`, `cores`,
-`control` and `algorithm = "Fixed_param"` follow rstan. `control` takes
-`adapt_delta`, `max_treedepth`, `stepsize`, `metric` and `adapt_engaged`. Any
-other entry gives an error that names it. `algorithm = "HMC"`, `sample_file`
-and `diagnostic_file` also give errors.
-
-`init` takes every rstan form: `"random"`, a radius, `"0"`, a list, a list of
-lists with one per chain, or a function with or without a `chain_id`
-argument. Parameters that a list leaves out start at random points, and
-names that are not parameters are ignored. If a start has a non-finite log
-density or gradient, stanli draws a new one, up to 100 times. As in rstan,
-the default `seed` draw advances your R random seed, and nothing else does.
-
-What does not work:
-
-- Models compiled ahead of time inside other packages, such as rstanarm, RBesT,
-  OncoBayes2 and prophet. They call their own compiled models and never call
-  `sampling()` on Stan code.
-- `rstan::optimizing()` with `hessian = TRUE`, `draws` above 0, an
-  `algorithm` other than `"LBFGS"`, or the optimizer's tolerances. Plain
-  `optimizing()` works: it returns the penalized maximum likelihood, as
-  rstan does.
-- `vb()` with `importance_resampling = TRUE` or `keep_every` other than 1.
-
-`as_stanfit(fit, plain = TRUE)` returns an object of class exactly `stanfit`
-for code that checks `class(x) == "stanfit"`. It keeps the draws and drops the
-model, so `log_prob()` and the other model methods do not work on it.
-`as_stanfit(plain_fit, model = m)` attaches a model again.
+`saveRDS()` saves the draws but not the native model pointer; after
+`readRDS()`, rebuild the model and reattach it with
+`as_stanfit(saved, model = m)` if you need live density or transform methods.
 
 ## API reference
 
 ```r
-stanli_install(); stanli_available(); stanli_runtime_path()
+stanli_install(); stanli_available(); stanli_runtime_path(); stanli_build_id()
 
-m <- stanli_model(file = NULL, code = NULL, data = NULL, mir = NULL, seed = 1,
-                  threads_per_chain = 1, include_paths = NULL,
-                  allow_interpreter = TRUE)
-stanli_check_syntax(code)
-log_prob_grad(m, q)                 # log density and gradient
-log_prob_hessian(m, q)              # and the Hessian at q
-unconstrain(m, values)              # constrained list -> unconstrained vector
+m <- stanli_model(file = NULL, code = NULL, data = NULL, mir = NULL,
+                  seed = NULL, threads_per_chain = 1, include_paths = NULL,
+                  allow_interpreter = TRUE, parallel_blas = FALSE)
+stanli_check_syntax(code, include_paths = NULL)
+log_prob_grad(m, q); log_prob_hessian(m, q)
+parameter_names(m); parameter_annotations(m)
+unconstrain(m, values)
 
-fit <- sample_model(m, chains = 4, seed = 1, warmup = 1000, samples = 1000,
-                    thin = 1, delta = 0.8, max_depth = 10, save_warmup = FALSE,
-                    init = NULL, init_radius = 2, pathfinder_init = NULL,
-                    parallel_chains = NULL, refresh = 100,
-                    fixed_param = FALSE,
-                    metric = "diag_e", inv_metric = NULL, step_size = NULL,
-                    adapt_engaged = NULL, adapt_metric = TRUE,
-                    show_messages = TRUE)
+fit <- sample_model(
+  m, chains = 4, seed = NULL, warmup = 1000, samples = 1000, thin = 1,
+  delta = 0.8, max_depth = 10, save_warmup = FALSE, init = NULL,
+  init_radius = 2, pathfinder_init = NULL, parallel_chains = NULL,
+  refresh = 100, fixed_param = FALSE, metric = "diag_e", inv_metric = NULL,
+  step_size = NULL, adapt_engaged = NULL, adapt_metric = TRUE,
+  chain_id = 1L, show_messages = TRUE, pars = NULL, include = TRUE
+)
+sample_more(fit, samples = 1000, refresh = 100, parallel_chains = NULL,
+            show_messages = TRUE)
+
 optimize_model(m, seed = NULL, iter = 2000, init = NULL, init_radius = 2,
                jacobian = FALSE)
-variational_model(m, algorithm = "meanfield", iter = 10000, draws = 1000, ...)
-pathfinder_model(m, draws = 1000, ...)
-laplace_model(m, mode = NULL, draws = 1000, ...)
-sample_nutpie(m, chains = 4, seed = 1, warmup = NULL, samples = 1000,
-              adaptation = "diag", ...)   # needs nutpieR
-sample_walnuts(m, chains = 4, seed = 1, warmup = 1000, samples = 1000,
-               max_error = 0.5, init = NULL, init_radius = 2, chain_id = 1,
-               refresh = 100, pathfinder_init = NULL)
-laplace_whiten(m, latent = NULL, init = NULL, seed = 1, ...)  # experimental, needs Matrix
-whiten(m, q_hat, perm, L, lowrank = NULL); parameter_annotations(m)
-bridgestan_data(m); stanli_build_id()
+variational_model(m, algorithm = "meanfield", seed = NULL, iter = 10000,
+                  draws = 1000, ...)
+pathfinder_model(m, seed = NULL, num_paths = 1, draws = 1000, ...)
+laplace_model(m, seed = NULL, draws = 1000, mode = NULL, jacobian = TRUE, ...)
+sample_nutpie(m, chains = 4, seed = NULL, warmup = NULL, samples = 1000,
+              adaptation = "diag", ...)
+sample_walnuts(m, chains = 4, seed = NULL, warmup = 1000, samples = 1000,
+               max_error = 0.5, ...)
+
+laplace_whiten(m, latent = NULL, init = NULL, seed = NULL, ...)
+whiten(m, q_hat, perm, L, lowrank = NULL)
+bridgestan_data(m)
 
 summary(fit); stanli_diagnose(fit); log_lik(fit)
 as_draws_array(fit, include_sampler = FALSE, inc_warmup = FALSE)
 as_stanfit(fit, plain = FALSE); as_rfit(fit); as_cstanfit(fit)
-as_stanmodel(code, model_name = NULL)   # rstan::sampling() and vb() on stanli
-sample_cstan(model_code, data, ...); cstan_model(model_code)
+as_stanmodel(code, model_name = NULL, include_paths = NULL)
+sample_cstan(model_code, data, ...); cstan_model(model_code, include_paths = NULL)
 ```
 
-Each function's help page (`?sample_model`) lists every argument.
+Run `?sample_model` (or any function's help page) for full argument details.
 
-## Platforms
+## Platforms and limits
 
-R-universe has binaries for macOS, Windows, and Ubuntu Linux on x86_64 and
-arm64; see [Teaching](../docs/teaching.md#linux-labs) for the Linux repository
-URL. The runtime is a separate shared library of about 30 MB. It contains
-stan-math, the density kernels and the interpreter. The package and the
-runtime each carry a layout version. If the versions do not match, stanli
-stops with a message that says which one to update.
+- **Platforms:** Prebuilt R-universe binaries and runtimes for macOS (arm64,
+  x86_64), Windows x86_64, and Linux (x86_64, arm64; see
+  [Teaching](../docs/teaching.md#linux-labs)), plus **webR** in the browser
+  (using the WASM SIMD128 JIT with scalar/interpreter fallback). Native
+  runtimes embed `stanc3` in-process; source builds without an embedded
+  compiler can use an external [stanli-compile](../docs/stanli-compile.md) or
+  V8 / QuickJSR.
+- **Multi-path Pathfinder:** `num_paths > 1` is an error because Stan 2.40's
+  multi-path service reads past an array bound while resampling.
+- **Ahead-of-time R packages:** Packages that ship precompiled C++ models
+  (such as `rstanarm`, `RBesT`, `prophet`) do not call `rstan::sampling()` on
+  Stan code and are not intercepted by `as_stanmodel()`.
+- **Standalone generated quantities & CSV files:** Standalone GQ over an
+  earlier fit is not yet available, and draws are kept in memory rather than
+  written to per-chain CSV files.
 
-The macOS, Linux and Windows x86_64 runtimes include the Stan compiler, which
-runs in the R process; no separate program is started. (Older Windows
-runtimes shipped a `stanli-compile.exe` beside the runtime, which some
-endpoint security software blocked. A source build without the embedded
-compiler still uses a `stanli-compile` executable in the runtime's folder;
-[docs/stanli-compile.md](../docs/stanli-compile.md) describes how R calls it,
-so other builds can supply their own.) If neither is available, R uses the
-bundled JavaScript build of the same compiler through V8, or through QuickJSR
-when V8 is not installed. webR uses that build too.
-
-## Limits
-
-- `optimize_model()` defaults to `jacobian = FALSE` (penalized maximum
-  likelihood, matching CmdStan and cmdstanr); pass `jacobian = TRUE` for the
-  unconstrained posterior mode. `laplace_model()` defaults to
-  `jacobian = TRUE`. The first `jacobian = FALSE` call compiles the model's
-  log density again without the Jacobian terms.
-- `pathfinder_model()` runs a single path. Multi-path Pathfinder, cmdstanr's
-  default, is not available: Stan 2.40's multi-path service reads past the end
-  of an array while it resamples. `num_paths` above 1 is an error, and a
-  single path has no importance resampling or Pareto k.
-- Standalone generated quantities over an earlier fit's draws are not
-  available.
-- Draws are kept in memory. There are no per-chain CSV files.
-
-How stanli works is in [docs/how-it-works.md](../docs/how-it-works.md), how it
-is tested in [TESTING.md](../TESTING.md), and how fast it is in
-[docs/benchmarks.md](../docs/benchmarks.md).
+See [docs/how-it-works.md](../docs/how-it-works.md),
+[TESTING.md](../TESTING.md), and [docs/benchmarks.md](../docs/benchmarks.md)
+for architecture, verification, and speed numbers.
