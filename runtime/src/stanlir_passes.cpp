@@ -158,10 +158,13 @@ namespace {
 // view of value v's reads, in pre-order.
 
 void info_walk(const Module& m, FnInfo& in, RegionId r, RegionId parent,
-               OpId owner) {
+               OpId owner, uint32_t depth, bool repeated, bool pullback) {
   in.in_fn[r.v] = 1;
+  in.in_pullback[r.v] = pullback ? 1 : 0;
   in.region_parent[r.v] = parent;
   in.region_owner[r.v] = owner;
+  in.region_depth[r.v] = depth;
+  in.region_repeated[r.v] = repeated ? 1 : 0;
   in.regions.push_back(r);
   for (ValueId a : m.region(r).args) {
     in.def_region[a.v] = r;
@@ -181,113 +184,9 @@ void info_walk(const Module& m, FnInfo& in, RegionId r, RegionId parent,
       in.def_region[y.v] = r;
     }
     for (int k = 0; k < op.n_regions; ++k)
-      info_walk(m, in, op.region_id(k), r, oi);
-  }
-}
-
-// Calls edge(a, b) for each forward edge from value a to value b along
-// which a derivative can flow (as compute_activity builds them), over the
-// ops `ops`.
-template <class F>
-void derivative_edges(const Module& m, const vector<OpId>& ops, F&& edge_any) {
-  auto edge = [&](ValueId a, ValueId b) {
-    if (f64(m, a) && f64(m, b)) edge_any(a, b);
-  };
-  for (OpId oi : ops) {
-    const Op op = m.op(oi);
-    switch (op.kind) {
-      case OpKind::CustomVjp:
-        // A derivative reaches the results from the differentiable
-        // arguments only, through the pullback; the primal results that
-        // the op passes on carry none.
-        for (int k = 0; k < op.n_out; ++k)
-          for (int j = 0; j < (int)op.aux; ++j) edge(m.in(op, j), m.out(op, k));
-        break;
-      case OpKind::For: {
-        const Region& body = m.region(op, 0);
-        const std::optional<Op> y = yield_of(m, body);
-        for (int k = 0; k < op.n_out && (size_t)k + 1 < body.args.size(); ++k) {
-          const ValueId a = body.args[(size_t)k + 1];
-          edge(m.in(op, 2 + k), a);
-          if (y && k < y->n_in) edge(m.in(*y, k), a);
-          edge(a, m.out(op, k));
-        }
-        break;
-      }
-      case OpKind::While: {
-        const Region& before = m.region(op, 0);
-        const Region& after = m.region(op, 1);
-        const std::optional<Op> yb = yield_of(m, before);
-        const std::optional<Op> ya = yield_of(m, after);
-        for (int k = 0; k < op.n_in && (size_t)k < before.args.size(); ++k) {
-          edge(m.in(op, k), before.args[(size_t)k]);
-          if (ya && k < ya->n_in) edge(m.in(*ya, k), before.args[(size_t)k]);
-        }
-        for (int j = 0; yb && j < op.n_out && j + 1 < yb->n_in; ++j) {
-          if ((size_t)j < after.args.size())
-            edge(m.in(*yb, j + 1), after.args[(size_t)j]);
-          edge(m.in(*yb, j + 1), m.out(op, j));
-        }
-        break;
-      }
-      case OpKind::If:
-        for (int b = 0; b < op.n_regions; ++b) {
-          const std::optional<Op> y = yield_of(m, m.region(op, b));
-          for (int k = 0; y && k < op.n_out && k < y->n_in; ++k)
-            edge(m.in(*y, k), m.out(op, k));
-        }
-        break;
-      case OpKind::Yield:
-      case OpKind::TargetAdd:
-        break;
-      case OpKind::CallKernel: {
-        const KernelSite& site = m.sites[op.aux];
-        if (site.backward == nullptr) break;
-        for (int k = 0; k < op.n_out; ++k)
-          for (int j = 0; j < op.n_in; ++j)
-            if ((site.adjoint_mask >> j) & 1u) edge(m.in(op, j), m.out(op, k));
-        break;
-      }
-      case OpKind::Const:
-      case OpKind::Arg:
-      case OpKind::Unary:
-      case OpKind::Binary:
-      case OpKind::Ternary:
-      case OpKind::Cmp:
-      case OpKind::Select:
-      case OpKind::Cast:
-      case OpKind::Extract:
-      case OpKind::Insert:
-      case OpKind::Gather:
-      case OpKind::ScatterAdd:
-      case OpKind::Broadcast:
-      case OpKind::Reshape:
-      case OpKind::Concat:
-      case OpKind::Reduce:
-      case OpKind::Reject:
-      case OpKind::FatalError:
-      case OpKind::Print:
-      case OpKind::Rng:
-      case OpKind::TapePushF64:
-      case OpKind::TapePopF64:
-      case OpKind::TapePushBit:
-      case OpKind::TapePopBit:
-      case OpKind::TapePushTrip:
-      case OpKind::TapePopTrip:
-      case OpKind::TapeReadF64:
-      case OpKind::TapeReadBit:
-      case OpKind::TapeReadTrip:
-      case OpKind::AdjAccum:
-      case OpKind::AdjZero:
-      case OpKind::AdjRead:
-      case OpKind::Copy:
-      case OpKind::CheckIndex:
-      case OpKind::DotRun:
-      case OpKind::Count_:
-        for (int k = 0; k < op.n_out; ++k)
-          for (int j = 0; j < op.n_in; ++j) edge(m.in(op, j), m.out(op, k));
-        break;
-    }
+      info_walk(m, in, op.region_id(k), r, oi, depth + 1,
+                repeated || is_loop(op.kind),
+                pullback || op.kind == OpKind::CustomVjp);
   }
 }
 
@@ -296,13 +195,12 @@ void info_activity(const Module& m, uint32_t fn_idx, FnInfo& in) {
   const size_t nv = m.types.size();
   // The edges grouped by source value (a counting sort; two walks).
   vector<uint32_t> start(nv + 1, 0);
-  derivative_edges(m, in.ops, [&](ValueId a, ValueId) { ++start[a.v + 1]; });
+  derivative_edges(m, in, [&](ValueId a, ValueId) { ++start[a.v + 1]; });
   for (size_t v = 0; v < nv; ++v) start[v + 1] += start[v];
   vector<uint32_t> to(start[nv]);
   {
     vector<uint32_t> at(start.begin(), start.end() - 1);
-    derivative_edges(m, in.ops,
-                     [&](ValueId a, ValueId b) { to[at[a.v]++] = b.v; });
+    derivative_edges(m, in, [&](ValueId a, ValueId b) { to[at[a.v]++] = b.v; });
   }
   const Function& fn = m.functions[fn_idx];
   vector<uint32_t> stack;
@@ -340,7 +238,10 @@ FnInfo analyze(const Module& m, uint32_t fn_idx, bool activity) {
 
   in.region_parent.assign(nr, RegionId{});
   in.region_owner.assign(nr, OpId{});
+  in.region_depth.assign(nr, 0);
+  in.region_repeated.assign(nr, 0);
   in.in_fn.assign(nr, 0);
+  in.in_pullback.assign(nr, 0);
   in.op_region.assign(no, RegionId{});
   in.op_pos.assign(no, 0);
   const Function& fn = m.functions[fn_idx];
@@ -350,7 +251,7 @@ FnInfo analyze(const Module& m, uint32_t fn_idx, bool activity) {
     in.is_arg[p.v] = 1;
   }
   for (ValueId r : fn.results) ++in.uses[r.v];
-  info_walk(m, in, fn.body, RegionId{}, OpId{});
+  info_walk(m, in, fn.body, RegionId{}, OpId{}, 0, false, false);
   // users: a counting sort of the operand reads by value, in pre-order.
   in.users.start.assign(nv + 1, 0);
   for (OpId oi : in.ops) {
@@ -391,9 +292,12 @@ bool same_info(const FnInfo& a, const FnInfo& b) {
                       return x.first == y.first && x.second == y.second;
                     }) &&
          same_ids(a.region_parent, b.region_parent) &&
-         same_ids(a.region_owner, b.region_owner) && a.in_fn == b.in_fn &&
-         same_ids(a.op_region, b.op_region) && a.op_pos == b.op_pos &&
-         same_ids(a.regions, b.regions) && same_ids(a.ops, b.ops) &&
+         same_ids(a.region_owner, b.region_owner) &&
+         a.region_depth == b.region_depth &&
+         a.region_repeated == b.region_repeated && a.in_fn == b.in_fn &&
+         a.in_pullback == b.in_pullback && same_ids(a.op_region, b.op_region) &&
+         a.op_pos == b.op_pos && same_ids(a.regions, b.regions) &&
+         same_ids(a.ops, b.ops) &&
          (!a.has_activity || !b.has_activity || a.active == b.active);
 }
 }  // namespace
@@ -612,6 +516,8 @@ namespace {
 // ---------------------------------------------------------------------------
 // Op classes
 
+}  // namespace
+namespace pass_detail {
 bool stateful_kernel(const Module& m, const Op& op) {
   if (op.kind != OpKind::CallKernel) return false;
   const KernelSite& s = m.sites[op.aux];
@@ -620,8 +526,6 @@ bool stateful_kernel(const Module& m, const Op& op) {
 
 // An op whose results depend only on its operands and which changes
 // nothing else (it may still throw).
-}  // namespace
-namespace pass_detail {
 bool pure_kind(const Module& m, const Op& op) {
   if (op.flags & kEffect) return false;
   if (op.kind == OpKind::Insert && (op.law & kInsertSaveOld)) return false;
@@ -4660,7 +4564,7 @@ int copy_propagate(Module& m, uint32_t fn_idx, AnalysisCache& C) {
     const Op op = m.op(oi);
     if (op.kind != OpKind::Copy || op.n_in != 1 || op.n_out != 1) continue;
     if (!same_shape(m.type(m.in(op, 0)), m.type(m.out(op, 0)))) continue;
-    rm.set(m.out(op, 0), m.in(op, 0));
+    rm.set(m.out(op, 0), rm.get(m.in(op, 0)));
     ++n;
   }
   apply_remap(m, fn_idx, rm);
@@ -5110,7 +5014,7 @@ class Cse {
   void find_sinks() {
     const size_t nv = m_.types.size();
     vector<vector<uint32_t>> bwd(nv);
-    derivative_edges(m_, I_.ops,
+    derivative_edges(m_, I_,
                      [&](ValueId a, ValueId b) { bwd[b.v].push_back(a.v); });
     sink_.assign(nv, 0);
     vector<uint32_t> stack;

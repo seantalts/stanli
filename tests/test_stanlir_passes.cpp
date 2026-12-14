@@ -14937,6 +14937,106 @@ void test_poisson_o1_fold() {
   }
 }
 
+void test_custom_vjp_pullback_activity() {
+  Module m;
+  Builder b(m);
+  const Type tf = Type::scalar(Elem::F64);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  // x: active differentiable input; z: active parameter feeding only the
+  // primal values; c: inactive differentiable input paired with active primal.
+  const ValueId x = b.param(tf, /*static_var=*/true, /*active=*/true);
+  const ValueId z = b.param(tf, /*static_var=*/true, /*active=*/true);
+  const ValueId c = b.param(tf, /*static_var=*/true, /*active=*/false);
+  const ValueId primal = b.binary(BinaryOp::Mul, z, z);
+  const ValueId primal2 = b.binary(BinaryOp::Add, z, b.constant(1.0));
+
+  const RegionId pb{(uint32_t)m.regions.size()};
+  m.regions.emplace_back();
+  const ValueId dy = b.new_value(tf);
+  m.region(pb).args.push_back(dy);
+  ValueId pb_mul{};
+  ValueId pb_nested{};
+  RegionId pb_then{};
+  RegionId pb_else{};
+  {
+    const RegionId saved = b.current_region();
+    b.set_region(pb);
+    pb_mul = b.binary(BinaryOp::Mul, x, dy);
+    const ValueId cond = b.cmp(CmpOp::Gt, x, b.constant(0.0));
+    const ValueId two = b.constant(2.0);
+    const std::vector<ValueId> if_out = b.if_else(
+        cond,
+        [&]() {
+          pb_then = b.current_region();
+          pb_nested = b.binary(BinaryOp::Mul, pb_mul, two);
+          return std::vector<ValueId>{pb_nested};
+        },
+        [&]() {
+          pb_else = b.current_region();
+          return std::vector<ValueId>{pb_mul};
+        });
+    b.emit(OpKind::Yield, 0, {if_out[0]}, {});
+    b.set_region(saved);
+  }
+
+  const RegionId pb2{(uint32_t)m.regions.size()};
+  m.regions.emplace_back();
+  const ValueId dy2 = b.new_value(tf);
+  m.region(pb2).args.push_back(dy2);
+  {
+    const RegionId saved = b.current_region();
+    b.set_region(pb2);
+    b.emit(OpKind::Yield, 0, {dy2}, {});
+    b.set_region(saved);
+  }
+
+  Type out_t = tf;
+  out_t.flags = kStaticVar;
+  const ValueId y = b.new_value(out_t);
+  b.emit(OpKind::CustomVjp, 0, {x, primal}, {y}, /*aux=*/1, 0, 0, 1, pb);
+  const ValueId y2 = b.new_value(out_t);
+  b.emit(OpKind::CustomVjp, 0, {c, primal2}, {y2}, /*aux=*/1, 0, 0, 1, pb2);
+  b.target_add(y);
+  b.target_add(y2);
+  assert_function_valid(m, FuncId{fn}, IrStage::High,
+                        "test_custom_vjp_pullback_activity");
+
+  const pass_detail::FnInfo info =
+      pass_detail::analyze(m, fn, /*activity=*/true);
+  expect_true("body not in_pullback",
+              !info.in_pullback[m.functions[fn].body.v]);
+  expect_true("pb in_pullback", info.in_pullback[pb.v] != 0);
+  expect_true("pb_then in_pullback", info.in_pullback[pb_then.v] != 0);
+  expect_true("pb_else in_pullback", info.in_pullback[pb_else.v] != 0);
+  expect_true("pb2 in_pullback", info.in_pullback[pb2.v] != 0);
+  expect_true("x active", info.act(x));
+  expect_true("z active", info.act(z));
+  expect_true("c not active", !info.act(c));
+  expect_true("primal active", info.act(primal));
+  expect_true("primal2 active", info.act(primal2));
+  expect_true("y active via diff input x", info.act(y));
+  expect_true("y2 not active despite active primal2", !info.act(y2));
+  expect_true("dy not active", !info.act(dy));
+  expect_true("pb_mul not active", !info.act(pb_mul));
+  expect_true("pb_nested not active", !info.act(pb_nested));
+
+  compute_activity(m, fn);
+  expect_true("x needs adjoint", m.type(x).has(kNeedsAdjoint));
+  expect_true("y needs adjoint", m.type(y).has(kNeedsAdjoint));
+  expect_true("z does not need adjoint", !m.type(z).has(kNeedsAdjoint));
+  expect_true("primal does not need adjoint",
+              !m.type(primal).has(kNeedsAdjoint));
+  expect_true("primal2 does not need adjoint",
+              !m.type(primal2).has(kNeedsAdjoint));
+  expect_true("c does not need adjoint", !m.type(c).has(kNeedsAdjoint));
+  expect_true("y2 does not need adjoint", !m.type(y2).has(kNeedsAdjoint));
+  expect_true("dy does not need adjoint", !m.type(dy).has(kNeedsAdjoint));
+  expect_true("pb_mul does not need adjoint",
+              !m.type(pb_mul).has(kNeedsAdjoint));
+  expect_true("pb_nested does not need adjoint",
+              !m.type(pb_nested).has(kNeedsAdjoint));
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -15049,6 +15149,7 @@ int main() {
       {"grad_densities_codex_r1", test_grad_densities_codex_r1},
       {"trackb_compiler_perf", test_trackb_compiler_perf},
       {"poisson_o1_fold", test_poisson_o1_fold},
+      {"custom_vjp_pullback_activity", test_custom_vjp_pullback_activity},
   };
   for (const auto& c : cases) {
     const int before = failures;

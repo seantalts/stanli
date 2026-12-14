@@ -161,6 +161,7 @@ struct UserLists {
     const Use* e;
     const Use* begin() const { return b; }
     const Use* end() const { return e; }
+    bool empty() const { return b == e; }
     size_t size() const { return (size_t)(e - b); }
     const Use& operator[](size_t k) const { return b[k]; }
   };
@@ -209,7 +210,11 @@ struct FnInfo {
   UserLists users;
   std::vector<RegionId> region_parent;
   std::vector<OpId> region_owner;
-  std::vector<uint8_t> in_fn;
+  std::vector<uint32_t> region_depth;
+  std::vector<uint8_t> region_repeated, in_fn;
+  // A region inside a CustomVjp's pullback: the reverse sweep copies its
+  // ops (gen_custom_vjp), and the planners leave them alone.
+  std::vector<uint8_t> in_pullback;
   std::vector<RegionId> op_region;
   std::vector<uint32_t> op_pos;
   std::vector<RegionId> regions;
@@ -250,6 +255,114 @@ struct FnInfo {
     return false;
   }
 };
+
+// Calls edge(a, b) for each forward edge from value a to value b along
+// which a derivative can flow, over the non-pullback ops of `info`.
+template <class F>
+void derivative_edges(const Module& m, const FnInfo& info, F&& edge_any) {
+  auto edge = [&](ValueId a, ValueId b) {
+    if (f64(m, a) && f64(m, b)) edge_any(a, b);
+  };
+  for (OpId oi : info.ops) {
+    // A pullback computes adjoints, not values: nothing in it is active.
+    if (info.in_pullback[info.op_region[oi.v].v]) continue;
+    const Op op = m.op(oi);
+    switch (op.kind) {
+      case OpKind::CustomVjp:
+        // A derivative reaches the results from the differentiable
+        // arguments only, through the pullback; the primal results that
+        // the op passes on carry none.
+        for (int k = 0; k < op.n_out; ++k)
+          for (int j = 0; j < (int)op.aux; ++j) edge(m.in(op, j), m.out(op, k));
+        break;
+      case OpKind::For: {
+        const Region& body = m.region(op, 0);
+        const std::optional<Op> y = yield_of(m, body);
+        for (int k = 0; k < op.n_out && (size_t)k + 1 < body.args.size(); ++k) {
+          const ValueId a = body.args[(size_t)k + 1];
+          edge(m.in(op, 2 + k), a);
+          if (y && k < y->n_in) edge(m.in(*y, k), a);
+          edge(a, m.out(op, k));
+        }
+        break;
+      }
+      case OpKind::While: {
+        const Region& before = m.region(op, 0);
+        const Region& after = m.region(op, 1);
+        const std::optional<Op> yb = yield_of(m, before);
+        const std::optional<Op> ya = yield_of(m, after);
+        for (int k = 0; k < op.n_in && (size_t)k < before.args.size(); ++k) {
+          edge(m.in(op, k), before.args[(size_t)k]);
+          if (ya && k < ya->n_in) edge(m.in(*ya, k), before.args[(size_t)k]);
+        }
+        for (int j = 0; yb && j < op.n_out && j + 1 < yb->n_in; ++j) {
+          if ((size_t)j < after.args.size())
+            edge(m.in(*yb, j + 1), after.args[(size_t)j]);
+          edge(m.in(*yb, j + 1), m.out(op, j));
+        }
+        break;
+      }
+      case OpKind::If:
+        for (int b = 0; b < op.n_regions; ++b) {
+          const std::optional<Op> y = yield_of(m, m.region(op, b));
+          for (int k = 0; y && k < op.n_out && k < y->n_in; ++k)
+            edge(m.in(*y, k), m.out(op, k));
+        }
+        break;
+      case OpKind::Yield:
+      case OpKind::TargetAdd:
+        break;
+      case OpKind::CallKernel: {
+        const KernelSite& site = m.sites[op.aux];
+        if (site.backward == nullptr) break;
+        for (int k = 0; k < op.n_out; ++k)
+          for (int j = 0; j < op.n_in; ++j)
+            if ((site.adjoint_mask >> j) & 1u) edge(m.in(op, j), m.out(op, k));
+        break;
+      }
+      case OpKind::Const:
+      case OpKind::Arg:
+      case OpKind::Unary:
+      case OpKind::Binary:
+      case OpKind::Ternary:
+      case OpKind::Cmp:
+      case OpKind::Select:
+      case OpKind::Cast:
+      case OpKind::Extract:
+      case OpKind::Insert:
+      case OpKind::Gather:
+      case OpKind::ScatterAdd:
+      case OpKind::Broadcast:
+      case OpKind::Reshape:
+      case OpKind::Concat:
+      case OpKind::Reduce:
+      case OpKind::Reject:
+      case OpKind::FatalError:
+      case OpKind::Print:
+      case OpKind::Rng:
+      case OpKind::TapePushF64:
+      case OpKind::TapePopF64:
+      case OpKind::TapePushBit:
+      case OpKind::TapePopBit:
+      case OpKind::TapePushTrip:
+      case OpKind::TapePopTrip:
+      case OpKind::TapeReadF64:
+      case OpKind::TapeReadBit:
+      case OpKind::TapeReadTrip:
+      case OpKind::AdjAccum:
+      case OpKind::AdjZero:
+      case OpKind::AdjRead:
+      case OpKind::Copy:
+      case OpKind::CheckIndex:
+      case OpKind::DotRun:
+        for (int k = 0; k < op.n_out; ++k)
+          for (int j = 0; j < op.n_in; ++j) edge(m.in(op, j), m.out(op, k));
+        break;
+      case OpKind::Count_:
+        break;
+    }
+  }
+}
 
 struct Affine {
   uint32_t iv = kNone;
@@ -367,6 +480,7 @@ bool affine_of(const Module& m, const FnInfo& I, ValueId v, Affine* out,
                int depth = 0);
 int64_t const_flat_index(const Module& m, const FnInfo& I, const Op& op,
                          int first, int count, const Type& t);
+bool stateful_kernel(const Module& m, const Op& op);
 bool pure_kind(const Module& m, const Op& op);
 std::vector<ValueId> all_reads(const Module& m, const Op& op);
 int dead_code(Module& m, uint32_t fn_idx);
