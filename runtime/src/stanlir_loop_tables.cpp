@@ -724,8 +724,9 @@ class Recorder {
       RecPlan::Slot& sl = plan_.slots[(size_t)s];
       if (b == kKnown) {
         sl.pristine =
-            sl.pristine && std::memcmp(ev_->value(v), sl.known.data(),
-                                       sl.known.size() * sizeof(double)) == 0;
+            sl.pristine && (sl.known.empty() ||
+                            std::memcmp(ev_->value(v), sl.known.data(),
+                                        sl.known.size() * sizeof(double)) == 0);
         continue;
       }
       sl.pristine = false;
@@ -1699,12 +1700,10 @@ AliasClasses build_alias_classes(const Module& m, uint32_t fn_idx,
 // (idata = {flat_idx, T, L, flags}, flags = grouped | (pairwise << 1)) so
 // reverse AD accumulates in descending trip order, preserving per-trip sum
 // boundaries when Extract is loop-local and add_sum pairwise reduction for
-// OP_ADD/OP_SUB/OP_MUL kernels (OP_DIV with an active scalar is only hoisted
-// when the active scalar is operand 0 and operand 1 is inactive, with
-// pairwise == 0); active external slices require non-overlapping alias-class
-// accesses across the loop body; and active scalar ops are not copied across
-// trips. Ops that may throw or call checked Stan Math functions stay in the
-// loop.
+// OP_ADD/OP_SUB/OP_MUL kernels; active external slices require non-overlapping
+// alias-class accesses across the loop body; and active scalar ops are not
+// copied across trips. Ops that may throw or call checked Stan Math functions
+// stay in the loop.
 int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
                       std::optional<AliasClasses>& alias_cache) {
   if (for_oi.v >= I.op_region.size() || !I.op_region[for_oi.v].valid())
@@ -2014,8 +2013,7 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
           s.dyn_lengths != 0 || s.may_throw || !s.idata.empty())
         continue;
       if (op.n_in == 2 && s.variant == 0 &&
-          (s.opcode == OP_ADD || s.opcode == OP_SUB || s.opcode == OP_MUL ||
-           s.opcode == OP_DIV)) {
+          (s.opcode == OP_ADD || s.opcode == OP_SUB || s.opcode == OP_MUL)) {
         kernel = true;
         kernel_binary = true;
       } else if (op.n_in == 1 && is_hoistable_unary_kernel(s, L)) {
@@ -2066,15 +2064,6 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
       if (!I.act(u)) {
         ok = can_outside(u, 0);
       } else {
-        // OP_DIV vector/vector uses div_partials when operand 1 is active,
-        // which differs from scalar-divisor / scalar-numerator formulas in
-        // div_bwd. In Default mode, only allow spreading an active scalar
-        // numerator (k == 0) when the divisor (operand 1) is inactive.
-        if (kernel_binary && m.sites[op.aux].opcode == OP_DIV &&
-            (k != 0 || I.act(m.in(op, 1)))) {
-          ok = false;
-          break;
-        }
         ok = check_active_scalar(oi, k, u, &active_scalars[(size_t)k]);
         if (ok) {
           auto& as = active_scalars[(size_t)k];
@@ -2083,8 +2072,7 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
             ok = false;
             break;
           }
-          const bool pairwise =
-              kernel_binary && m.sites[op.aux].opcode != OP_DIV;
+          const bool pairwise = kernel_binary;
           const int32_t spread_flags =
               (as.grouped ? 1 : 0) | (pairwise ? 2 : 0);
           const int64_t base_len = len(m, as.base);

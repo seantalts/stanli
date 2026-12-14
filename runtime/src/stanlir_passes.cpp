@@ -2009,15 +2009,6 @@ bool value_satisfies_prop(const Module& m, const FnInfo& I, OpId at_oi,
                  prove_prop_at(m, I, at_oi, m.in(op, 1), ValProp::Finite,
                                depth + 1);
         break;
-      case OP_FMA:
-        if (prop == ValProp::NotNan && op.n_in == 3)
-          return prove_prop_at(m, I, at_oi, m.in(op, 0), ValProp::Finite,
-                               depth + 1) &&
-                 prove_prop_at(m, I, at_oi, m.in(op, 1), ValProp::Finite,
-                               depth + 1) &&
-                 prove_prop_at(m, I, at_oi, m.in(op, 2), ValProp::Finite,
-                               depth + 1);
-        break;
       case OP_ADD_N:
         if (prop == ValProp::NotNan && op.n_in >= 2) {
           bool ok = true;
@@ -2843,20 +2834,6 @@ bool expand_to_leaf_guards(const Module& m, uint32_t fn_idx, const FnInfo& I,
             if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0),
                                       ValProp::Finite, &tmp, depth + 1) &&
                 expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 1),
-                                      ValProp::Finite, &tmp, depth + 1)) {
-              *leaves = std::move(tmp);
-              return true;
-            }
-          }
-          break;
-        case OP_FMA:
-          if (prop == ValProp::NotNan && op.n_in == 3) {
-            vector<LeafGuard> tmp = *leaves;
-            if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0),
-                                      ValProp::Finite, &tmp, depth + 1) &&
-                expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 1),
-                                      ValProp::Finite, &tmp, depth + 1) &&
-                expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 2),
                                       ValProp::Finite, &tmp, depth + 1)) {
               *leaves = std::move(tmp);
               return true;
@@ -13301,10 +13278,8 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
               (lv == 1 && len(m, out) > 1) ? (double)len(m, out) : 1.0;
           switch (s.opcode) {
             case OP_SUM_VEC:
-            case OP_SUM_ROWS:
             case OP_MEAN:
             case OP_LOG_SUM_EXP:
-            case OP_LOG_SUM_EXP_ROWS:
             case OP_NEG:
               contrib = bound_of(out, depth + 1);
               break;
@@ -13321,13 +13296,6 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
             case OP_MUL:
               if (uop.n_in == 2) {
                 const double scale = const_max_abs(m.in(uop, 1 - k));
-                if (std::isfinite(scale))
-                  contrib = bcast * scale * bound_of(out, depth + 1);
-              }
-              break;
-            case OP_DIV:
-              if (uop.n_in == 2 && k == 0) {
-                const double scale = const_max_inv(m.in(uop, 1));
                 if (std::isfinite(scale))
                   contrib = bcast * scale * bound_of(out, depth + 1);
               }
@@ -13716,21 +13684,10 @@ int pass_lower_pow_int(Module& m, uint32_t fn_idx) {
     if (op.n_in != 2 || op.n_out != 1 || op.n_regions != 0 || op_is_pinned(op))
       continue;
 
-    uint8_t pow_law = kPowZeroBaseGuarded;
-    uint8_t adj_mask = 0x1;
-    if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Pow) {
-      pow_law = op.law;
-    } else if (op.kind == OpKind::CallKernel &&
-               (KernelCall)op.sub == KernelCall::Forward) {
-      const KernelSite& s = m.site(op.site_id());
-      if (s.opcode != OP_POW || s.stateful || s.make_state != nullptr ||
-          s.dyn_lengths != 0 || s.n_in != 2)
-        continue;
-      pow_law = s.variant;
-      adj_mask = (uint8_t)(s.adjoint_mask & 0x1u);
-    } else {
+    if (op.kind != OpKind::Binary || (BinaryOp)op.sub != BinaryOp::Pow)
       continue;
-    }
+    const uint8_t pow_law = op.law;
+    const uint8_t adj_mask = 0x1;
 
     const ValueId a = m.in(op, 0);
     const ValueId b = m.in(op, 1);

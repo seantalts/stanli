@@ -70,7 +70,8 @@ void report_at_exit() {
   if (more) profile_report();
 }
 
-// The cost of one ProfileScope, which each op's time includes.
+// Approximate per-op profiling overhead (one clock read + counter/tape update),
+// matching the work done by the VM's ProfEnter/ProfLeave pair.
 double scope_overhead_ns() {
   static const double ns = [] {
     OpProfile p(1, 1);

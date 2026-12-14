@@ -5460,8 +5460,7 @@ void test_codex_adversarial_and_edge_cases() {
   }
 
   // 23. Codex R5 Must-Fix #1: OP_GATHER variant 2 pairwise flag for
-  //     OP_ADD/OP_SUB/OP_MUL kernel broadcasts (T=2, L=10 > kPairwiseBlock)
-  //     and OP_DIV active-divisor refusal in Default mode.
+  //     OP_ADD/OP_SUB/OP_MUL kernel broadcasts (T=2, L=10 > kPairwiseBlock).
   {
     // Cumulative cnt rows for Codex's T=2, L=10 reproducer:
     //   trip 0: [1e308, 0, 0, 0, 0, 1e308, -1e308, -1e308, 0, 0]
@@ -5520,96 +5519,6 @@ void test_codex_adversarial_and_edge_cases() {
       expect_count(tag + ": flags", seen_flags, extract_inside ? 3 : 2);
       check_finite_grad(tag, pd, {0.0, 0.0}, 0.0, 0.0);
       check_bits(tag, before, pd, {{0.0, 0.0}, {-0.0, 0.0}, {0.25, -0.5}});
-    }
-
-    // OP_DIV with active scalar divisor must NOT hoist in Default mode;
-    // OP_DIV with active scalar numerator and inactive divisor DOES hoist
-    // with pairwise=0.
-    const std::vector<double> ddata{2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
-                                    9.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0,
-                                    8.0, 9.0, 2.0, 3.0, 4.0, 5.0};
-    {
-      const Prog div_act_den = build(
-          [&](Builder& b) {
-            const ValueId x = b.param(Type::vec(1));
-            const ValueId dv = b.data(Type::vec(20), 0);
-            KernelSite div_site;
-            if (!bind_kernel_site(OP_DIV, 0, {10, 1}, 10, {}, nullptr,
-                                  &div_site))
-              throw std::logic_error("OP_DIV not registered");
-            div_site.may_throw = false;
-            div_site.adjoint_mask = 0x3;
-            const uint32_t div_idx = b.add_site(std::move(div_site));
-            const auto out = b.for_loop(
-                i32(b, 0), i32(b, 1),
-                {b.constant_vec(std::vector<double>(20, 0.0))},
-                [&](ValueId i, const std::vector<ValueId>& c) {
-                  const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 10));
-                  const ValueId sl = b.gather_run(dv, at, 10);
-                  const ValueId v =
-                      b.call_kernel(div_idx, {sl, b.extract(x, {i32(b, 0)})},
-                                    {Type::vec(10)})[0];
-                  ValueId p = c[0];
-                  for (int j = 0; j < 10; ++j) {
-                    const ValueId pos = b.binary(BinaryOp::IAdd, at, i32(b, j));
-                    p = b.insert(p, {pos}, b.extract(v, {i32(b, j)}));
-                  }
-                  return std::vector<ValueId>{p};
-                });
-            b.target_add(b.reduce(ReduceOp::Sum, out[0]));
-          },
-          ddata);
-      const Prog pd = recorded(div_act_den);
-      expect_count("op_div active scalar divisor default: loop kept",
-                   count(pd, OpKind::For), 1);
-      expect_count("op_div active scalar divisor default: no OP_GATHER",
-                   count_kernel(pd, OP_GATHER, nullptr), 0);
-      check_bits("op_div active scalar divisor default", div_act_den, pd,
-                 {{1.5}, {1e-200}});
-    }
-    {
-      const Prog div_act_num = build(
-          [&](Builder& b) {
-            const ValueId x = b.param(Type::vec(1));
-            const ValueId dv = b.data(Type::vec(20), 0);
-            KernelSite div_site;
-            if (!bind_kernel_site(OP_DIV, 0, {1, 10}, 10, {}, nullptr,
-                                  &div_site))
-              throw std::logic_error("OP_DIV not registered");
-            div_site.may_throw = false;
-            div_site.adjoint_mask = 0x3;
-            const uint32_t div_idx = b.add_site(std::move(div_site));
-            const auto out = b.for_loop(
-                i32(b, 0), i32(b, 1),
-                {b.constant_vec(std::vector<double>(20, 0.0))},
-                [&](ValueId i, const std::vector<ValueId>& c) {
-                  const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, 10));
-                  const ValueId sl = b.gather_run(dv, at, 10);
-                  const ValueId v =
-                      b.call_kernel(div_idx, {b.extract(x, {i32(b, 0)}), sl},
-                                    {Type::vec(10)})[0];
-                  ValueId p = c[0];
-                  for (int j = 0; j < 10; ++j) {
-                    const ValueId pos = b.binary(BinaryOp::IAdd, at, i32(b, j));
-                    p = b.insert(p, {pos}, b.extract(v, {i32(b, j)}));
-                  }
-                  return std::vector<ValueId>{p};
-                });
-            b.target_add(b.reduce(ReduceOp::Sum, out[0]));
-          },
-          ddata);
-      const Prog pd = recorded(div_act_num);
-      expect_count("op_div active scalar num default: loop eliminated",
-                   count(pd, OpKind::For), 0);
-      int seen_flags = -1;
-      for (const KernelSite& s : pd.m.sites) {
-        if (s.opcode == OP_GATHER && s.variant == 2 && s.idata.size() == 4)
-          seen_flags = s.idata[3];
-      }
-      expect_count("op_div active scalar num default: flags pairwise=0",
-                   seen_flags, 1);
-      check_bits("op_div active scalar num default", div_act_num, pd,
-                 {{1.5}, {-0.0}});
     }
   }
 

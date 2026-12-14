@@ -85,12 +85,9 @@ namespace stanli {
   X(OP_EIGENVALUES_SYM)               \
   X(OP_EIGENVECTORS_SYM)              \
   X(OP_LOG_SUM_EXP)                   \
-  X(OP_LOG_SUM_EXP_ROWS)              \
-  X(OP_SUM_ROWS)                      \
   X(OP_REDUCE_ROWS)                   \
   X(OP_LSE2)                          \
   X(OP_LOG_DIFF_EXP)                  \
-  X(OP_LOG_MIX)                       \
   X(OP_SOFTMAX)                       \
   X(OP_SUM_VEC)                       \
   X(OP_ADD)                           \
@@ -113,7 +110,6 @@ namespace stanli {
   X(OP_SORT_ASC)                      \
   X(OP_SORT_DESC)                     \
   X(OP_ORDERING)                      \
-  X(OP_FMA)                           \
   X(OP_ATAN2)                         \
   X(OP_BETA_FN)                       \
   X(OP_FDIM)                          \
@@ -545,17 +541,6 @@ inline double pow_zero_base_partial(uint8_t law, double seed, double base,
   return 0.0;
 }
 
-// A source matrix divided by a scalar uses Stan's reciprocal-multiply
-// overload, even for a one-element matrix. Keep that static shape and the
-// source scalar types through lowering; lengths alone cannot recover them.
-enum DivVariant : uint8_t {
-  kDivMatrixScalar = 1,
-  kDivMatrixActive = 2,
-  kDivScalarActive = 4,
-  // Independent source scalar calls keep scalar arithmetic when vectorized.
-  kDivScalarLanes = 8,
-};
-
 // ADD of one matrix and its transpose. The two views share scalar var
 // nodes, so Stan's callback interleaves their updates coefficient by
 // coefficient. idata[0] is the square matrix width.
@@ -982,8 +967,6 @@ constexpr uint8_t op_traits(uint16_t opcode) {
     // Backward routes adjoints without rereading input OR output values. This
     // permits a later destructive update to reuse an input buffer, and a
     // store-produced output to become the next update's base.
-    case OP_LOG_MIX:
-    case OP_LSE2:
     case OP_ADD:
     case OP_SUB:
     case OP_NEG:
@@ -1007,9 +990,6 @@ constexpr uint8_t op_traits(uint16_t opcode) {
     case OP_SET_INDEX:
     case OP_SET_SLICE_STRIDED:
     case OP_LOG_SUM_EXP:
-    case OP_LOG_SUM_EXP_ROWS:
-    case OP_LOG_DIFF_EXP:
-    case OP_SUM_ROWS:
     case OP_SEGMENT_SUM:
     case OP_SLIDING_SUM:
     case OP_EXTREMA_VEC:

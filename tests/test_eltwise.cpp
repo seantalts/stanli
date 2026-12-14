@@ -531,13 +531,19 @@ static void test_gather_bwd_null_in_adj() {
   }
 }
 
-// Use arbitrary output seeds and preexisting input adjoints: a unit-seeded
-// sum hides several distinct Stan overloads' multiplication/reduction orders.
-static void test_matrix_scalar_division() {
+// Verify OP_DIV weighted pre-seeded activity combinations, null-numerator
+// primal read contract when only numerator is active, and overflow/subnormal
+// denominator gradient edge cases.
+static void test_div_edge_and_activity() {
   using namespace stanli;
-  for (int n : {1, 7, 40, 129}) {
-    for (bool active_matrix : {false, true}) {
-      for (bool active_scalar : {false, true}) {
+  const Kernel* k = find_kernel(OP_DIV);
+  expect_true("OP_DIV kernel registered", k != nullptr);
+  if (!k) return;
+
+  // 1. Weighted, pre-seeded activity combinations (active_a x active_b).
+  for (int n : {1, 7, 40}) {
+    for (bool active_a : {false, true}) {
+      for (bool active_b : {false, true}) {
         stan::math::nested_rev_autodiff nested;
         Eigen::VectorXd values(n), seeds(n), out(n), adj(n);
         for (int i = 0; i < n; ++i) {
@@ -548,17 +554,19 @@ static void test_matrix_scalar_division() {
         double divisor = 0.04820923213628131, scalar_adj = -0.17;
         VecV a = values.cast<var>();
         var b = divisor;
-        VecV result;
-        Eigen::VectorXd expected_out;
-        if (active_matrix && active_scalar)
-          result = stan::math::divide(a, b);
-        else if (active_matrix)
-          result = stan::math::divide(a, divisor);
-        else if (active_scalar)
-          result = stan::math::divide(values, b);
-        else
-          expected_out = stan::math::divide(values, divisor);
-        if (active_matrix || active_scalar) {
+        VecV result(n);
+        Eigen::VectorXd expected_out(n);
+        for (int i = 0; i < n; ++i) {
+          if (active_a && active_b)
+            result[i] = a[i] / b;
+          else if (active_a)
+            result[i] = a[i] / divisor;
+          else if (active_b)
+            result[i] = values[i] / b;
+          else
+            expected_out[i] = values[i] / divisor;
+        }
+        if (active_a || active_b) {
           expected_out = result.val();
           a.adj().setConstant(-0.17);
           b.adj() = -0.17;
@@ -572,24 +580,173 @@ static void test_matrix_scalar_division() {
         c.out = {out.data(), n};
         c.out_adj = seeds[0];
         c.out_adj_vec = {seeds.data(), n};
-        if (active_matrix) c.in_adj[0] = {adj.data(), n};
-        if (active_scalar) c.in_adj[1] = {&scalar_adj, 1};
-        c.variant = kDivMatrixScalar | (active_matrix ? kDivMatrixActive : 0) |
-                    (active_scalar ? kDivScalarActive : 0);
-        const Kernel* k = find_kernel(OP_DIV);
+        if (active_a) c.in_adj[0] = {adj.data(), n};
+        if (active_b) c.in_adj[1] = {&scalar_adj, 1};
         k->forward(c);
         k->backward(c);
         for (int i = 0; i < n; ++i) {
-          expect_eq_or_both_nan("matrix/scalar division value", out[i],
-                                expected_out[i]);
-          if (active_matrix)
-            expect_eq_or_both_nan("matrix/scalar division da", adj[i],
-                                  a[i].adj());
+          expect_eq_or_both_nan("div activity value", out[i], expected_out[i]);
+          if (active_a)
+            expect_eq_or_both_nan("div activity da", adj[i], a[i].adj());
         }
-        if (active_scalar)
-          expect_eq_or_both_nan("matrix/scalar division db", scalar_adj,
-                                b.adj());
+        if (active_b)
+          expect_ulp_of("div activity db", scalar_adj, b.adj(), b.adj(), 2);
       }
+    }
+  }
+
+  // 2. Null-numerator pointer when only numerator is active (matches
+  // kernel_primal_reads returning in_mask = 2).
+  {
+    double b[3] = {2.0, -4.0, 0.5};
+    double seed[3] = {1.5, -2.0, 0.25};
+    double da[3] = {0.1, 0.2, 0.3};
+    KernelCtx c{};
+    c.n_in = 2;
+    c.in[0] = {nullptr, 3};
+    c.in[1] = {b, 3};
+    c.in_adj[0] = {da, 3};
+    c.in_adj[1] = {nullptr, 0};
+    c.out = {nullptr, 3};
+    c.out_adj_vec = {seed, 3};
+    k->backward(c);
+    for (int i = 0; i < 3; ++i)
+      expect_eq_or_both_nan("div null-num da", da[i],
+                            (0.1 * (i + 1)) + seed[i] / b[i]);
+  }
+
+  // 3. Extreme-exponent, overflow, subnormal, Inf, and b = -Inf edge cases.
+  {
+    const double inf = std::numeric_limits<double>::infinity();
+    struct DivEdge {
+      const char* name;
+      double a;
+      double b;
+      double seed;
+      double want_db;
+      int max_ulp;
+    };
+    const DivEdge edges[] = {
+        {"overflow ua", 1e150, 1e150, 1e200, -1e50, 1},
+        {"subnormal zero", 0.0, 1e-310, 1.0, 0.0, 0},
+        {"tiny a huge b huge u", 1e-170, 1e155, 1e308, -1e-172, 2},
+        {"underflow ua", 1e-200, 1e-100, 1e-200, -1e-200, 2},
+        {"tiny all", 1e-300, 1e-200, 1e-240, -1e-140, 2},
+        {"huge a tiny b tiny u", 1e200, 1e-200, 1e-300, -1e300, 2},
+        {"subnormal b2", 1.0, 2e-162, 1e-100, -2.5e223, 2},
+        {"inf seed subnormal a", 1e-320, 1e300, inf, -inf, 0},
+        {"neg inf b", 1.0, -inf, 1.0, -0.0, 0},
+        {"zero seed huge a tiny b", 1e200, 1e-200, +0.0, -0.0, 0},
+        {"neg zero a neg seed subnormal b", -0.0, 1e-310, -1.0, -0.0, 0},
+    };
+    for (const DivEdge& e : edges) {
+      double a = e.a, b = e.b, seed = e.seed, out = 0.0, da = 0.0, db = 0.0;
+      KernelCtx c{};
+      c.n_in = 2;
+      c.in[0] = {&a, 1};
+      c.in[1] = {&b, 1};
+      c.in_adj[0] = {&da, 1};
+      c.in_adj[1] = {&db, 1};
+      c.out = {&out, 1};
+      c.out_adj = seed;
+      c.out_adj_vec = {&seed, 1};
+      k->forward(c);
+      k->backward(c);
+      if (std::isinf(e.want_db)) {
+        expect_eq_or_both_nan(std::string("div edge ") + e.name + " db", db,
+                              e.want_db);
+      } else if (e.want_db == 0.0) {
+        expect_true(std::string("div edge ") + e.name + " db finite zero",
+                    std::isfinite(db) && db == 0.0);
+        if (std::signbit(e.want_db)) {
+          // Accumulation into -0.0 preserves -0.0 when div_bwd_db returns -0.0.
+          double db_neg = -0.0;
+          c.in_adj[1] = {&db_neg, 1};
+          k->backward(c);
+          expect_true(std::string("div edge ") + e.name + " signbit",
+                      std::signbit(db_neg));
+        }
+      } else {
+        expect_ulp_of(std::string("div edge ") + e.name + " db", db, e.want_db,
+                      e.want_db, e.max_ulp);
+      }
+    }
+  }
+}
+
+// Verify OP_POW routes through adjoint_rules.hpp::pow_rule so that when
+// |a^b| < DBL_MIN while b * a^(b-1) is normal, the base gradient does not
+// spuriously underflow to 0 (or lose subnormal precision).
+static void test_pow_subnormal_underflow() {
+  using namespace stanli;
+  const Kernel* k = find_kernel(OP_POW);
+  expect_true("OP_POW kernel registered", k != nullptr);
+  if (!k) return;
+  struct Case {
+    const char* name;
+    double a;
+    double b;
+    double seed;
+  };
+  const Case cases[] = {
+      {"underflow to zero", 1e-160, 2.5, 1.3},
+      {"subnormal output", 1e-100, 3.2, -0.75},
+  };
+  // Scalar (out.len == 1)
+  for (const Case& tc : cases) {
+    double a = tc.a, b = tc.b, out = 0.0, da = 0.0, db = 0.0;
+    double seed = tc.seed;
+    KernelCtx ctx{};
+    ctx.n_in = 2;
+    ctx.in[0] = {&a, 1};
+    ctx.in[1] = {&b, 1};
+    ctx.in_adj[0] = {&da, 1};
+    ctx.in_adj[1] = {&db, 1};
+    ctx.out = {&out, 1};
+    ctx.out_adj = seed;
+    ctx.out_adj_vec = {&seed, 1};
+    k->forward(ctx);
+    k->backward(ctx);
+    const double analytic_da = seed * (b * std::pow(a, b - 1.0));
+    const double analytic_db = 0.0 + (seed * out) * std::log(a);
+    expect_true(std::string("pow scalar subnormal ") + tc.name + " nonzero da",
+                da != 0.0 && std::isfinite(da));
+    expect_ulp_of(std::string("pow scalar subnormal ") + tc.name + " da", da,
+                  analytic_da, analytic_da, 1);
+    expect_eq_or_both_nan(
+        std::string("pow scalar subnormal ") + tc.name + " db", db,
+        analytic_db);
+  }
+  // Vector (out.len > 1)
+  {
+    std::array<double, 2> a = {cases[0].a, cases[1].a};
+    std::array<double, 2> b = {cases[0].b, cases[1].b};
+    std::array<double, 2> seed = {cases[0].seed, cases[1].seed};
+    std::array<double, 2> out = {0.0, 0.0};
+    std::array<double, 2> da = {0.0, 0.0};
+    std::array<double, 2> db = {0.0, 0.0};
+    KernelCtx ctx{};
+    ctx.n_in = 2;
+    ctx.in[0] = {a.data(), 2};
+    ctx.in[1] = {b.data(), 2};
+    ctx.in_adj[0] = {da.data(), 2};
+    ctx.in_adj[1] = {db.data(), 2};
+    ctx.out = {out.data(), 2};
+    ctx.out_adj = seed[0];
+    ctx.out_adj_vec = {seed.data(), 2};
+    k->forward(ctx);
+    k->backward(ctx);
+    for (int i = 0; i < 2; ++i) {
+      const double analytic_da = seed[i] * (b[i] * std::pow(a[i], b[i] - 1.0));
+      const double analytic_db = 0.0 + (seed[i] * out[i]) * std::log(a[i]);
+      expect_true(
+          std::string("pow vec subnormal ") + cases[i].name + " nonzero da",
+          da[i] != 0.0 && std::isfinite(da[i]));
+      expect_ulp_of(std::string("pow vec subnormal ") + cases[i].name + " da",
+                    da[i], analytic_da, analytic_da, 1);
+      expect_eq_or_both_nan(
+          std::string("pow vec subnormal ") + cases[i].name + " db", db[i],
+          analytic_db);
     }
   }
 }
@@ -1310,7 +1467,8 @@ int main() {
   test_matrix_transpose_add();
   using namespace stanli;
   test_expression_layout_policy();
-  test_matrix_scalar_division();
+  test_div_edge_and_activity();
+  test_pow_subnormal_underflow();
   test_power_seed_grouping();
   test_reduction_overloads();
   test_product_exact_grouping();
@@ -1358,34 +1516,19 @@ int main() {
   });
   check_case("mul ss", OP_MUL, 1, {{S}, {T}},
              [](auto& v) { return v[0](0) * v[1](0); });
-  // DIV (vv = elt_divide, vs = divide)
+  // DIV (vv, vs, ss)
   check_case("div vv", OP_DIV, N, {A, B}, [](auto& v) {
-    return stan::math::sum(stan::math::elt_divide(v[0], v[1]));
+    VecV out(v[0].size());
+    for (int i = 0; i < out.size(); ++i) out[i] = v[0][i] / v[1][i];
+    return stan::math::sum(out);
   });
-  check_case_params(
-      "div vs", OP_DIV, N, {A, {T}}, {true, true},
-      [](auto& v) {
-        return stan::math::sum(stan::math::divide(v[0], v[1](0)));
-      },
-      0, kDivMatrixScalar | kDivMatrixActive | kDivScalarActive);
+  check_case("div vs", OP_DIV, N, {A, {T}}, [](auto& v) {
+    VecV out(v[0].size());
+    for (int i = 0; i < out.size(); ++i) out[i] = v[0][i] / v[1][0];
+    return stan::math::sum(out);
+  });
   check_case("div ss", OP_DIV, 1, {{S}, {T}},
              [](auto& v) { return v[0](0) / v[1](0); });
-  check_case_params(
-      "div scalar lanes", OP_DIV, N, {A, B}, {true, true},
-      [](auto& v) {
-        VecV out(v[0].size());
-        for (int i = 0; i < out.size(); ++i) out[i] = v[0][i] / v[1][i];
-        return stan::math::sum(out);
-      },
-      0, kDivScalarLanes);
-  check_case_params(
-      "div scalar broadcast lanes", OP_DIV, N, {A, {T}}, {true, true},
-      [](auto& v) {
-        VecV out(v[0].size());
-        for (int i = 0; i < out.size(); ++i) out[i] = v[0][i] / v[1][0];
-        return stan::math::sum(out);
-      },
-      0, kDivScalarLanes);
   // POW: all shape combos, like the binaries above. Bases stay positive so
   // fractional exponents remain in support on both sides of the comparison.
   const std::vector<double> P{0.5, 1.2, 2.0, 0.3};

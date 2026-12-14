@@ -8075,9 +8075,9 @@ int main() {
   }
 
   // Vector fma from --O1 partial evaluation (`k .* t + c` becomes
-  // fma(k, t, c)): OP_FMA is FUSED, so the reference is stan::math::fma,
-  // and the data avoids powers of two -- with t = 2.0/-1.0/0.5 the
-  // products are exact and fused equals unfused bitwise, which once let
+  // fma(k, t, c)): TernaryOp::Fma is FUSED, so the reference is
+  // stan::math::fma, and the data avoids powers of two -- with t = 2.0/-1.0/0.5
+  // the products are exact and fused equals unfused bitwise, which once let
   // both implementations pass this test.
   {
     DataMap d = DataMap::from_json(R"({"N": 3, "t": [1.7, -0.3, 0.9]})");

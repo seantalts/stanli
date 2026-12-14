@@ -70,9 +70,6 @@ void test_broadcast_scalar_adjoints() {
       {"add x+s", OP_ADD, 1, 2, sum_w.value()},
       {"sub s-x", OP_SUB, 0, 2, sum_w.value()},
       {"sub x-s", OP_SUB, 1, 2, -sum_w.value()},
-      {"fma s*x+x", OP_FMA, 0, 3, sum_wx.value()},
-      {"fma x*s+x", OP_FMA, 1, 3, sum_wx.value()},
-      {"fma x*x+s", OP_FMA, 2, 3, sum_w.value()},
   };
   for (const Case& c : cases) {
     OpList g;

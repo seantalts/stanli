@@ -16,6 +16,7 @@
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
+#include <stanli/stanlir_profile.hpp>
 #include <stanli/stanlir_semantics.hpp>
 #include <stanli/stanlir_verify.hpp>
 
@@ -6528,8 +6529,32 @@ void test_interp_flat_vm_parity() {
                           const std::vector<std::vector<double>>& pts) {
     InterpRunner r_vm(M.m, M.ad, M.lp, M.wa);
     InterpRunner r_ref(M.m, M.ad, M.lp, M.wa);
-    r_vm.set_use_reference_interp(false);
-    r_ref.set_use_reference_interp(true);
+    r_ref.set_profile(
+        std::make_shared<OpProfile>(M.m.num_ops(), M.m.functions.size()));
+    std::unique_ptr<InterpRunner> r_jit;
+    std::shared_ptr<const JitRunner> jit_code, jit_lp_code;
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      pol.count_runs = true;
+      JitEntries e;
+      if (M.ad.fwdbwd_fn != kNone) {
+        e.fwd = M.ad.fwdbwd_fn;
+      } else {
+        e.fwd = M.ad.fwd_fn;
+        e.bwd = M.ad.bwd_fn;
+      }
+      jit_code = JitRunner::compile(M.m, e, pol, tag);
+      expect_true(tag + " jit compiled", jit_code && jit_code->compiled());
+      JitEntries e_lp;
+      e_lp.fwd = M.lp;
+      jit_lp_code = JitRunner::compile(M.m, e_lp, pol, tag + "_lp");
+      expect_true(tag + " jit lp compiled",
+                  jit_lp_code && jit_lp_code->compiled());
+      r_jit = std::make_unique<InterpRunner>(M.m, M.ad, M.lp, M.wa);
+      r_jit->set_jit(jit_code);
+      r_jit->set_values_jit(jit_lp_code);
+    }
     for (size_t pi = 0; pi < pts.size(); ++pi) {
       const auto& pt = pts[pi];
       const std::string ptag = tag + " pt" + std::to_string(pi);
@@ -6618,6 +6643,73 @@ void test_interp_flat_vm_parity() {
                       same_bits(g_vm[k], g_ref[k]));
         }
       }
+      // 3. Independent Cranelift JIT oracle when available (both forward_double
+      // and gradient).
+      if (r_jit) {
+        double lp_dj = 0.0;
+        std::string err_dj, pr_dj;
+        int cls_dj = 0;
+        r_jit->set_print_sink(&pr_dj);
+        try {
+          lp_dj = r_jit->forward_double(pt.data());
+        } catch (const FatalError& e) {
+          cls_dj = 2;
+          err_dj = e.what();
+        } catch (const std::domain_error& e) {
+          cls_dj = 1;
+          err_dj = e.what();
+        } catch (const std::out_of_range& e) {
+          cls_dj = 3;
+          err_dj = e.what();
+        }
+        r_jit->set_print_sink(nullptr);
+        expect_eq(ptag + " jit fwd_double cls", (int64_t)cls_d_vm,
+                  (int64_t)cls_dj);
+        expect_true(ptag + " jit fwd_double print", pr_d_vm == pr_dj);
+        if (cls_d_vm != 0) {
+          expect_true(ptag + " jit fwd_double msg", err_d_vm == err_dj);
+        } else {
+          expect_true(ptag + " jit fwd_double lp bits",
+                      same_bits(lp_d_vm, lp_dj));
+        }
+
+        double lp_j = 0.0;
+        std::vector<double> g_j(pt.size(), 0.0);
+        std::string err_j, pr_j;
+        int cls_j = 0;
+        r_jit->set_print_sink(&pr_j);
+        try {
+          lp_j = r_jit->gradient(pt.data(), 1.0, g_j.data());
+        } catch (const FatalError& e) {
+          cls_j = 2;
+          err_j = e.what();
+        } catch (const std::domain_error& e) {
+          cls_j = 1;
+          err_j = e.what();
+        } catch (const std::out_of_range& e) {
+          cls_j = 3;
+          err_j = e.what();
+        }
+        r_jit->set_print_sink(nullptr);
+        expect_eq(ptag + " jit grad cls", (int64_t)cls_vm, (int64_t)cls_j);
+        expect_true(ptag + " jit print sink", pr_vm == pr_j);
+        if (cls_vm != 0) {
+          expect_true(ptag + " jit grad msg", err_vm == err_j);
+        } else {
+          expect_true(ptag + " jit grad lp bits", same_bits(lp_vm, lp_j));
+          for (size_t k = 0; k < pt.size(); ++k) {
+            expect_true(ptag + " jit g[" + std::to_string(k) + "] bits",
+                        same_bits(g_vm[k], g_j[k]));
+          }
+        }
+      }
+    }
+    if (r_jit && !pts.empty()) {
+      expect_true(tag + " jit ran gradient without fallback",
+                  jit_code->jit_runs() > 0 && jit_code->interp_runs() == 0);
+      expect_true(
+          tag + " jit ran values without fallback",
+          jit_lp_code->jit_runs() > 0 && jit_lp_code->interp_runs() == 0);
     }
   };
 
@@ -6760,8 +6852,8 @@ void test_interp_flat_vm_parity() {
         opt, FunctionRole::Callback);
     InterpRunner r_vm(M->m, M->ad, M->lp);
     InterpRunner r_ref(M->m, M->ad, M->lp);
-    r_vm.set_use_reference_interp(false);
-    r_ref.set_use_reference_interp(true);
+    r_ref.set_profile(
+        std::make_shared<OpProfile>(M->m.num_ops(), M->m.functions.size()));
     std::vector<double> in = {0.5, -1.25, 2.0};
     double res_vm[2] = {}, res_ref[2] = {};
     double jac_vm[6] = {}, jac_ref[6] = {};
@@ -6779,6 +6871,13 @@ void test_interp_flat_vm_parity() {
     for (int k = 0; k < 6; ++k)
       expect_true("vm_jac J[" + std::to_string(k) + "]",
                   same_bits(jac_vm[k], jac_ref[k]));
+    // Analytical ground truth: y0 = exp(x0), y1 = x1 * x2 at (0.5, -1.25, 2.0).
+    expect_true("vm_jac res[0] exact", same_bits(res_vm[0], std::exp(0.5)));
+    expect_true("vm_jac res[1] exact", same_bits(res_vm[1], -2.5));
+    const double exp_jac[6] = {std::exp(0.5), 0.0, 0.0, 0.0, 2.0, -1.25};
+    for (int k = 0; k < 6; ++k)
+      expect_true("vm_jac J_exact[" + std::to_string(k) + "]",
+                  same_bits(jac_vm[k], exp_jac[k]));
   }
 
   // Case 4: Coalesced vector Add/Sub alias (verifying coalescer produced an
@@ -6865,8 +6964,8 @@ void test_interp_flat_vm_parity() {
     auto run_null_check = [&](const std::string& tag, bool prime_first) {
       InterpRunner r_vm(M->m, M->ad, M->lp);
       InterpRunner r_ref(M->m, M->ad, M->lp);
-      r_vm.set_use_reference_interp(false);
-      r_ref.set_use_reference_interp(true);
+      r_ref.set_profile(
+          std::make_shared<OpProfile>(M->m.num_ops(), M->m.functions.size()));
       double pt = 2.0, g_vm = 0.0, g_ref = 0.0;
       if (prime_first) {
         double lp_vm = r_vm.gradient(&pt, 1.0, &g_vm);
@@ -6993,6 +7092,15 @@ void test_interp_flat_vm_parity() {
           b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, sw[0], c3), sw[1]));
     });
     compare_model("vm_direct_parallel_swap", *M, {{1.5, -2.25}, {0.0, -0.0}});
+    // Analytical ground truth: 3 swaps of (u0, w0) -> (w0, u0), lp = 3*w0 + u0.
+    InterpRunner r_sw(M->m, M->ad, M->lp);
+    const double pt_sw[2] = {1.5, -2.25};
+    double g_sw[2] = {};
+    const double lp_sw = r_sw.gradient(pt_sw, 1.0, g_sw);
+    expect_true("vm_direct_parallel_swap lp exact",
+                same_bits(lp_sw, 3.0 * (-2.25) + 1.5));
+    expect_true("vm_direct_parallel_swap g[0] exact", same_bits(g_sw[0], 1.0));
+    expect_true("vm_direct_parallel_swap g[1] exact", same_bits(g_sw[1], 3.0));
   }
 
   // Case 9: Partial-overlap vector Add (output overlaps input at shifted
@@ -7020,15 +7128,20 @@ void test_interp_flat_vm_parity() {
     ad.fwd_fn = fn;
     InterpRunner r_vm(m, ad, fn);
     InterpRunner r_ref(m, ad, fn);
-    r_vm.set_use_reference_interp(false);
-    r_ref.set_use_reference_interp(true);
+    r_ref.set_profile(
+        std::make_shared<OpProfile>(m.num_ops(), m.functions.size()));
     const double pt[4] = {1.0, 2.0, 3.0, 5.0};
     const double lp_vm = r_vm.forward_double(pt);
     const double lp_ref = r_ref.forward_double(pt);
     expect_true("vm_partial_overlap lp bits", same_bits(lp_vm, lp_ref));
-    for (int k = 0; k < 4; ++k)
+    expect_true("vm_partial_overlap lp exact", same_bits(lp_vm, 39.0));
+    const double expected_vals[4] = {1.0, 6.0, 11.0, 22.0};
+    for (int k = 0; k < 4; ++k) {
       expect_true("vm_partial_overlap vals[" + std::to_string(k) + "]",
                   same_bits(r_vm.frame().vals[k], r_ref.frame().vals[k]));
+      expect_true("vm_partial_overlap exact[" + std::to_string(k) + "]",
+                  same_bits(r_vm.frame().vals[k], expected_vals[k]));
+    }
 
     // 9b. Multi-output TapePopF64 and TapeReadF64 underflow atomicity:
     // 2 outputs (vec(2) + scalar = 3 elems total) with only 1 elem on tape.
@@ -7046,8 +7159,8 @@ void test_interp_flat_vm_parity() {
       tad.bwd_fn = tfn;
       InterpRunner t_vm(tm, tad, tfn);
       InterpRunner t_ref(tm, tad, tfn);
-      t_vm.set_use_reference_interp(false);
-      t_ref.set_use_reference_interp(true);
+      t_ref.set_profile(
+          std::make_shared<OpProfile>(tm.num_ops(), tm.functions.size()));
       const auto run_underflow = [&](InterpRunner& r, const std::string& tag) {
         const double sentinel = -123.5;
         for (int64_t k = 0; k < tm.n_vals; ++k) r.frame().vals[k] = sentinel;
@@ -7079,6 +7192,280 @@ void test_interp_flat_vm_parity() {
       const std::string e_vm = run_underflow(t_vm, tag + "_vm");
       const std::string e_ref = run_underflow(t_ref, tag + "_ref");
       expect_true(tag + " msg parity", e_vm == e_ref);
+    }
+  }
+
+  // Case 10: interpret() and interpret_op() with frame.pool == nullptr must
+  // read constants from Module::pool without dereferencing null.
+  {
+    Module cm;
+    Builder cb(cm);
+    const uint32_t cfn = cb.begin_function(FunctionRole::LogProb);
+    ValueId c = cb.constant(3.25);
+    cb.target_add(c);
+    layout_values(cm);
+    std::vector<double> vals((size_t)cm.n_vals, 0.0);
+    IrFrame f;
+    f.vals = vals.data();
+    f.n_vals = (int64_t)vals.size();
+    f.pool = nullptr;
+    expect_eq("interpret null pool rc", (int64_t)interpret(cm, cfn, f),
+              (int64_t)0);
+    expect_true("interpret null pool lp", same_bits(f.lp, 3.25));
+
+    std::fill(vals.begin(), vals.end(), 0.0);
+    f.lp = 0.0;
+    const OpId const_oi = cm.region(cm.functions[cfn].body).ops[0];
+    expect_eq("interpret_op null pool rc",
+              (int64_t)interpret_op(cm, cfn, f, const_oi), (int64_t)0);
+    expect_true("interpret_op null pool val",
+                same_bits(vals[(size_t)cm.val_offset[c.v]], 3.25));
+  }
+
+  // Case 11: Bytecode rollback to PC 0 after spilling >8 inline instructions
+  // must not resurrect stale inline instructions.
+  {
+    Module rm;
+    Builder rb(rm);
+    const uint32_t rfn = rb.begin_function(FunctionRole::LogProb);
+    ValueId cond = rb.param(Type::scalar());
+    ValueId one = rb.param(Type::scalar());
+    // If is the very first op (PC 0), with >8 ops in the malformed then-arm
+    // and a valid else-arm yielding `one`. Rolling back after spilling >8
+    // instructions truncates `code` all the way to 0 before emitting
+    // FallbackOp.
+    auto res = rb.if_else(
+        cond,
+        [&]() -> std::vector<ValueId> {
+          ValueId cur = one;
+          for (int k = 0; k < 10; ++k) cur = rb.binary(BinaryOp::Add, cur, one);
+          return {cur};
+        },
+        [&]() -> std::vector<ValueId> { return {one}; });
+    const OpId if_oi = rm.region(rm.functions[rfn].body).ops[0];
+    rm.region(rm.op(if_oi).region_id(0)).ops.pop_back();
+    layout_values(rm);
+    std::vector<double> vals((size_t)rm.n_vals, -99.0);
+    vals[(size_t)rm.val_offset[cond.v]] = 0.0;  // false -> take valid else arm
+    vals[(size_t)rm.val_offset[one.v]] = 1.0;
+    IrFrame f;
+    f.vals = vals.data();
+    f.n_vals = (int64_t)vals.size();
+    f.pool = rm.pool.data();
+    const int32_t rc = interpret(rm, rfn, f);
+    expect_eq("vm_spill_rollback_pc0 rc == 0", (int64_t)rc, (int64_t)0);
+    expect_true("vm_spill_rollback_pc0 out == 1.0",
+                same_bits(vals[(size_t)rm.val_offset[res[0].v]], 1.0));
+  }
+
+  // Case 12: Manually marked kForChunkReduce loop with >256 body ops (exceeds
+  // block planner limit) must use the 64-lane canonical chunk-reduction tree in
+  // exec_for_64, giving 1.0 for [1e16, 1, -1e16, 0, ...] instead of 0.0.
+  {
+    Module cm;
+    Builder cb(cm);
+    const uint32_t cfn = cb.begin_function(FunctionRole::LogProb);
+    ValueId arr = cb.param(Type::vec(64));
+    ValueId zero = cb.constant(0.0);
+    cb.for_loop(cb.constant_i32(0), cb.constant_i32(63), {},
+                [&](ValueId iv, const std::vector<ValueId>&) {
+                  ValueId v = cb.extract(arr, {iv});
+                  // >256 pure ops so plan_block_loop rejects the body.
+                  for (int k = 0; k < 260; ++k)
+                    v = cb.binary(BinaryOp::Add, v, zero);
+                  cb.target_add(v);
+                  return std::vector<ValueId>{};
+                });
+    const OpId for_oi = cm.region(cm.functions[cfn].body).ops.back();
+    cm.set_op_law(for_oi, cm.op(for_oi).law | kForBlock | kForChunkReduce);
+    layout_values(cm);
+    expect_true("chunk_reduce_64_fallback exceeds block planner",
+                !plan_block_loop(cm, cm.functions[cfn],
+                                 cm.op(for_oi).first_region, nullptr));
+    AdResult ad;
+    ad.fwd_fn = cfn;
+    InterpRunner r(cm, ad, cfn);
+    std::vector<double> pt(64, 0.0);
+    pt[0] = 1e16;
+    pt[1] = 1.0;
+    pt[2] = -1e16;
+    const double lp = r.forward_double(pt.data());
+    expect_true("chunk_reduce_64_fallback lp == 1.0", same_bits(lp, 1.0));
+
+    // 12a. Compensated kForChunkReduce fallback: incoming 1e16 + 64-trip chunk
+    // summing to 1.0 + tail -1e16 == 1.0 (requires try_combine_chunk_comp).
+    {
+      Module cc;
+      Builder b(cc);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      ValueId arr = b.param(Type::vec(65));
+      ValueId init = b.param(Type::scalar());
+      ValueId zero = b.constant(0.0);
+      b.target_add(init);
+      const OpId init_ta = cc.region(cc.functions[fn].body).ops.back();
+      cc.or_op_flags(init_ta, kCompensated);
+      b.for_loop(b.constant_i32(0), b.constant_i32(64), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   ValueId v = b.extract(arr, {iv});
+                   for (int k = 0; k < 260; ++k)
+                     v = b.binary(BinaryOp::Add, v, zero);
+                   b.target_add(v);
+                   return std::vector<ValueId>{};
+                 });
+      const OpId fi = cc.region(cc.functions[fn].body).ops.back();
+      cc.set_op_law(fi, cc.op(fi).law | kForBlock | kForChunkReduce);
+      // Mark the loop body's TargetAdd as kCompensated.
+      for (OpId boi : cc.region(cc.op(fi), 0).ops)
+        if (cc.op(boi).kind == OpKind::TargetAdd)
+          cc.or_op_flags(boi, kCompensated);
+      layout_values(cc);
+      expect_true("chunk_reduce_64_comp exceeds block planner",
+                  !plan_block_loop(cc, cc.functions[fn], cc.op(fi).first_region,
+                                   nullptr));
+      AdResult cad;
+      cad.fwd_fn = fn;
+      InterpRunner cr(cc, cad, fn);
+      std::vector<double> cpt(66, 0.0);
+      cpt[1] = 1.0;     // in 64-trip chunk
+      cpt[64] = -1e16;  // in 1-trip tail
+      cpt[65] = 1e16;   // incoming init
+      expect_true("chunk_reduce_64_comp lp == 1.0",
+                  same_bits(cr.forward_double(cpt.data()), 1.0));
+    }
+
+    // 12b. Two plain TargetAdd sites in one fallback chunk:
+    // site 0 has [1e16, 0, -1e16, 0, ...] -> chunk sum 0.0;
+    // site 1 has [1.0, 0, 0, 0, ...] -> chunk sum 1.0;
+    // combined == 1.0 (whereas collapsing per lane first gives 1e16+1=1e16 ->
+    // 1e16-1e16 = 0.0!).
+    {
+      Module cc;
+      Builder b(cc);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      ValueId a0 = b.param(Type::vec(64));
+      ValueId a1 = b.param(Type::vec(64));
+      ValueId zero = b.constant(0.0);
+      b.for_loop(b.constant_i32(0), b.constant_i32(63), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   ValueId v0 = b.extract(a0, {iv});
+                   ValueId v1 = b.extract(a1, {iv});
+                   for (int k = 0; k < 260; ++k)
+                     v0 = b.binary(BinaryOp::Add, v0, zero);
+                   b.target_add(v0);
+                   b.target_add(v1);
+                   return std::vector<ValueId>{};
+                 });
+      const OpId fi = cc.region(cc.functions[fn].body).ops.back();
+      cc.set_op_law(fi, cc.op(fi).law | kForBlock | kForChunkReduce);
+      layout_values(cc);
+      AdResult cad;
+      cad.fwd_fn = fn;
+      InterpRunner cr(cc, cad, fn);
+      std::vector<double> cpt(128, 0.0);
+      cpt[0] = 1e16;
+      cpt[2] = -1e16;
+      cpt[64 + 0] = 1.0;  // same lane 0 as 1e16!
+      expect_true("chunk_reduce_64_two_sites lp == 1.0",
+                  same_bits(cr.forward_double(cpt.data()), 1.0));
+    }
+
+    // 12c. Mid-chunk Reject after incoming 1e16, lane 0 adding -1e16, lane 1
+    // adding +1.0, lane 2 rejecting: exact scalar prefix replay leaves
+    // frame.lp == 1.0 and executes the loop body ops exactly once per executed
+    // trip (0..2) without double-execution (valid kForBlock IR).
+    {
+      Module cc;
+      Builder b(cc);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      ValueId arr = b.param(Type::vec(64));
+      ValueId init = b.param(Type::scalar());
+      ValueId zero = b.constant(0.0);
+      b.target_add(init);
+      b.for_loop(b.constant_i32(0), b.constant_i32(63), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   ValueId bad = b.cmp(CmpOp::Eq, iv, b.constant_i32(2));
+                   b.if_else(
+                       bad,
+                       [&] {
+                         b.reject("mid-chunk reject", {init});
+                         return std::vector<ValueId>{};
+                       },
+                       [&] { return std::vector<ValueId>{}; });
+                   ValueId v = b.extract(arr, {iv});
+                   for (int k = 0; k < 260; ++k)
+                     v = b.binary(BinaryOp::Add, v, zero);
+                   b.target_add(v);
+                   return std::vector<ValueId>{};
+                 });
+      const OpId fi = cc.region(cc.functions[fn].body).ops.back();
+      OpId cmp_op{};
+      for (OpId boi : cc.region(cc.op(fi).region_id(0)).ops)
+        if (cc.op(boi).kind == OpKind::If) {
+          cmp_op = boi;
+          break;
+        }
+      cc.set_op_law(fi, cc.op(fi).law | kForBlock | kForChunkReduce);
+      layout_values(cc);
+      AdResult cad;
+      cad.fwd_fn = fn;
+      InterpRunner cr(cc, cad, fn);
+      auto prof =
+          std::make_shared<OpProfile>(cc.num_ops(), cc.functions.size());
+      cr.set_profile(prof);
+      std::vector<double> cpt(65, 0.0);
+      cpt[0] = -1e16;
+      cpt[1] = 1.0;
+      cpt[64] = 1e16;
+      bool threw = false;
+      try {
+        (void)cr.forward_double(cpt.data());
+      } catch (const std::domain_error&) {
+        threw = true;
+      }
+      expect_true("chunk_reduce_64_reject threw domain_error", threw);
+      expect_true("chunk_reduce_64_reject frame.lp == 1.0",
+                  same_bits(cr.frame().lp, 1.0));
+      expect_eq("chunk_reduce_64_reject body ran once per trip 0..2",
+                (int64_t)prof->cur[cmp_op.v].count, (int64_t)3);
+    }
+
+    // 12d. Combine-overflow fallback: site 1 has finite chunk sum 1.5*H which
+    // overflows init + 1.5*H = 0.5*H + 1.5*H = +inf so try_combine_chunk_plain
+    // returns false, and replay_log() computes 0.5*H - H + 1.5*H == H (!= init)
+    // in exact scalar trip order.
+    {
+      Module cc;
+      Builder b(cc);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      ValueId a1 = b.param(Type::vec(64));
+      ValueId a2 = b.param(Type::vec(64));
+      ValueId init = b.param(Type::scalar());
+      ValueId zero = b.constant(0.0);
+      b.target_add(init);
+      b.for_loop(b.constant_i32(0), b.constant_i32(63), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   ValueId v1 = b.extract(a1, {iv});
+                   ValueId v2 = b.extract(a2, {iv});
+                   for (int k = 0; k < 260; ++k)
+                     v1 = b.binary(BinaryOp::Add, v1, zero);
+                   b.target_add(v1);
+                   b.target_add(v2);
+                   return std::vector<ValueId>{};
+                 });
+      const OpId fi = cc.region(cc.functions[fn].body).ops.back();
+      cc.set_op_law(fi, cc.op(fi).law | kForBlock | kForChunkReduce);
+      layout_values(cc);
+      AdResult cad;
+      cad.fwd_fn = fn;
+      InterpRunner cr(cc, cad, fn);
+      const double H = 0x1p1023;
+      std::vector<double> cpt(129, 0.0);
+      cpt[1] = 1.5 * H;    // site 1, trip 1
+      cpt[64 + 0] = -H;    // site 2, trip 0
+      cpt[128] = 0.5 * H;  // incoming init (!= H)
+      const double lp_ovf = cr.forward_double(cpt.data());
+      expect_true("chunk_reduce_64_combine_overflow finite H != init",
+                  same_bits(lp_ovf, H) && !same_bits(lp_ovf, 0.5 * H));
     }
   }
 }

@@ -377,8 +377,13 @@ int main() {
     }
     return r;
   });
-  check("fma", {real(as), real(bs), real(xs)},
-        [](auto& a) { return kernel(a, 3, OP_FMA, 0, {}, {}, a[0].r.size()); });
+  check("fma", {real(as), real(bs), real(xs)}, [](auto& a) {
+    const size_t n = a[0].r.size();
+    auto r = out_like(a, {(int64_t)n}, n);
+    for (size_t i = 0; i < n; ++i)
+      r.r[i] = stan::math::fma(a[0].r[i], a[1].r[i], a[2].r[i]);
+    return r;
+  });
   check("gp_exp_quad_cov", {real(xs), real({1.3}), real({0.9})}, [](auto& a) {
     const int64_t n = (int64_t)a[0].r.size();
     return kernel(a, 3, OP_GP_COV, kGpExpQuad, {(int)n, 1}, {n, n},
