@@ -30,44 +30,13 @@ namespace ir {
 
 namespace {
 
+using pass_detail::inline_const_i1;
+using pass_detail::ins_of;
+using pass_detail::is_loop;
+using pass_detail::len;
+using pass_detail::stateful_kernel;
+using pass_detail::walk_region;
 using std::vector;
-
-bool is_loop(OpKind k) { return k == OpKind::For || k == OpKind::While; }
-
-vector<ValueId> ins_of(const Module& m, const Op& op) {
-  vector<ValueId> v((size_t)op.n_in);
-  for (int k = 0; k < op.n_in; ++k) v[(size_t)k] = m.in(op, k);
-  return v;
-}
-
-int64_t len(const Module& m, ValueId v) { return m.type(v).size(); }
-
-template <typename F>
-void walk_region(const Module& m, RegionId r, F&& f) {
-  for (OpId oi : m.region(r).ops) {
-    f(oi, r);
-    const Op op = m.op(oi);
-    for (int k = 0; k < op.n_regions; ++k) walk_region(m, op.region_id(k), f);
-  }
-}
-
-bool stateful_kernel(const Module& m, const Op& op) {
-  if (op.kind != OpKind::CallKernel) return false;
-  return m.site(op.site_id()).stateful;
-}
-
-}  // namespace
-
-namespace {
-
-ValueId inline_const_i1(Builder& b, bool v) {
-  const double d = v ? 1.0 : 0.0;
-  const uint32_t at = (uint32_t)b.module().pool.size();
-  b.module().pool.push_back(d);
-  Type t = Type::scalar(Elem::I1);
-  t.flags = kData;
-  return b.emit1(OpKind::Const, 0, {}, t, at);
-}
 
 bool stdlib_region_always_rejects(const Module& m, RegionId rr) {
   for (OpId oi : m.region(rr).ops) {

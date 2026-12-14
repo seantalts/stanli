@@ -7,7 +7,7 @@ build supplying its own compiler — uses it.
 
 This page documents the contract the R package expects. The reference
 implementation is
-[`compiler/js/stanli_compiler_cli.ml`](../compiler/js/stanli_compiler_cli.ml).
+[`compiler/native/stanli_compiler_cli.ml`](../compiler/native/stanli_compiler_cli.ml).
 The native CLI tools call it the same way from
 [`tools/stanc_process.cpp`](../tools/stanc_process.cpp).
 
@@ -44,13 +44,14 @@ Flags always appear in this order, with `SOURCE` last:
 The reference binary also searches the directory of `SOURCE` after any
 `--include-path` directories.
 
-The reference binary accepts three additional flags that R never passes:
+The reference binary accepts four additional flags that R never passes:
 
 | Flag | Meaning |
 | --- | --- |
 | `--model-only` | Omit user-defined functions not called by any model block. Native tools pass this; the embedded compiler does the same. |
 | `--stdlib` | Compile stanli's Stan standard library (stanc3's `--stdlib` mode). |
-| `--passes SPEC` | Override optimization passes: `none`, `o1` (default), or a comma-separated list of pass names (for testing). |
+| `--passes SPEC` | Override optimization passes: `none`, `o1` (default), or a comma-separated list of pass names (optionally starting with `o1` and using `-<pass>` to disable passes; `preserve_stability` cannot be disabled). |
+| `-o PATH`, `--output PATH` | Write portable MIR to `PATH` instead of standard output. |
 
 ## Output contract
 
@@ -89,8 +90,8 @@ as the runtime:
 1. Check out `STANC3_SRC_REPO` at `STANC3_SRC_SHA` from
    [`deps/pins.env`](../deps/pins.env).
 2. Install stanli's OCaml overlay with
-   `tools/stanc_embed/install_overlay.sh js <stanc3 checkout>`.
-3. Build `src/stanli_stancjs/stanli_compiler_cli.exe` with dune (as
+   `tools/stanc_embed/install_overlay.sh native <stanc3 checkout>`.
+3. Build `src/stanc_embed/stanli_compiler_cli.exe` with dune (as
    [`tools/dev_setup.sh`](../tools/dev_setup.sh) does) and install it as
    `stanli-compile`.
 

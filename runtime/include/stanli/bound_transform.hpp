@@ -13,6 +13,7 @@
 #ifndef STANLI_BOUND_TRANSFORM_HPP
 #define STANLI_BOUND_TRANSFORM_HPP
 
+#include <stanli/callable_transform.hpp>
 #include <stanli/pairwise_sum.hpp>
 
 #include <stan/math.hpp>
@@ -20,7 +21,11 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <functional>
+#include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <vector>
 
 namespace stanli {
 namespace bound {
@@ -129,13 +134,16 @@ inline double masked_sum(const double* x, const double* bound, int64_t n,
                       [&](int64_t i) { return bound[i] == inf ? 0.0 : x[i]; });
 }
 
-// rev lb_constrain(matrix, scalar, lp):
+// rev lb_constrain / ub_constrain(matrix, scalar, lp):
 //   exp_x = x.val().array().exp() (strided -> scalar std::exp);
-//   ret = exp_x + lb;  lp += x.val().sum() (here pairwise);
-//   bwd: x.adj += ret.adj * exp_x + lp.adj
-// The matrix-bound overload differs only in reading lb per element, and in
-// giving lb its own adjoint lane instead of the sum of all of them.
-inline void lower_forward(const Args& c) {
+//   lower: ret = exp_x + lb;  bwd: x.adj +=  ret.adj * exp_x + lp.adj
+//   upper: ret = ub - exp_x;  bwd: x.adj += -ret.adj * exp_x + lp.adj
+//   lp += x.val().sum() (here pairwise).
+// The matrix-bound overload differs only in reading the bound per element, and
+// in giving the bound its own adjoint lane instead of the sum of all of them.
+template <bool IsLower>
+inline void one_sided_forward(const Args& c) {
+  constexpr double kInf = IsLower ? kNegInf : kPosInf;
   const int64_t n = c.n;
   if (n == 0) {  // what the loops and the sums below give for no elements
     *c.jac = 0.0;
@@ -143,111 +151,80 @@ inline void lower_forward(const Args& c) {
   }
   const double* x = c.x;
   double* exp_x = c.scratch;
-  const Bound lb(c.a, c.a_len);
-  if (has_inf(lb, n, kNegInf)) {
-    if (!lb.varies()) {
-      // One shared -inf: the container is the identity end to end.
+  const Bound b(c.a, c.a_len);
+  const auto constrained = [](double ex, double bound) {
+    if constexpr (IsLower)
+      return ex + bound;
+    else
+      return bound - ex;
+  };
+  if (has_inf(b, n, kInf)) {
+    if (!b.varies()) {
+      // One shared +/-inf: the container is the identity end to end.
       for (int64_t i = 0; i < n; ++i) c.out[i] = x[i];
       *c.jac = 0.0;
       return;
     }
     for (int64_t i = 0; i < n; ++i) {
       exp_x[i] = std::exp(x[i]);
-      c.out[i] = lb[i] == kNegInf ? x[i] : exp_x[i] + lb[i];
+      c.out[i] = b[i] == kInf ? x[i] : constrained(exp_x[i], b[i]);
     }
-    *c.jac = masked_sum(x, lb.p, n, kNegInf);
+    *c.jac = masked_sum(x, b.p, n, kInf);
     return;
   }
   for (int64_t i = 0; i < n; ++i) {
     exp_x[i] = std::exp(x[i]);
-    c.out[i] = exp_x[i] + lb[i];
+    c.out[i] = constrained(exp_x[i], b[i]);
   }
   *c.jac = pairwise_sum(x, n);
 }
-inline void lower_backward(const Args& c, const Adjoints& d) {
+
+template <bool IsLower>
+inline void one_sided_backward(const Args& c, const Adjoints& d) {
+  constexpr double kInf = IsLower ? kNegInf : kPosInf;
   const int64_t n = c.n;
   const double* exp_x = c.scratch;
   const double* dout = d.dout;
-  const Bound lb(c.a, c.a_len);
-  if (has_inf(lb, n, kNegInf)) {
+  const Bound b(c.a, c.a_len);
+  const auto dx_term = [](double dy, double ex, double jac_adj) {
+    if constexpr (IsLower)
+      return dy * ex + jac_adj;
+    else
+      return -dy * ex + jac_adj;
+  };
+  if (has_inf(b, n, kInf)) {
     // Identity elements pass ret.adj straight through and take no jacobian
     // share; their bound, having stayed out of the value, collects nothing.
     if (d.x) {
-      if (!lb.varies())
-        for (int64_t i = 0; i < n; ++i) d.x[i] += dout[i];
-      else
-        for (int64_t i = 0; i < n; ++i)
-          d.x[i] += lb[i] == kNegInf ? dout[i] : dout[i] * exp_x[i] + d.jac_adj;
-    }
-    if (lb.varies()) {
-      BoundAdj lba(d.a, lb);
-      for (int64_t i = 0; i < n; ++i)
-        if (lb[i] != kNegInf) lba.add(i, dout[i]);
-    }
-    return;
-  }
-  if (d.x)
-    for (int64_t i = 0; i < n; ++i) d.x[i] += dout[i] * exp_x[i] + d.jac_adj;
-  // Parameter-dependent bound: rev lb_constrain adds ret.adj() straight
-  // through, summed only where one bound serves the whole container.
-  add_bound_adj(d.a, lb, dout, n);
-}
-
-// rev ub_constrain(matrix, scalar, lp):
-//   exp_x stored; ret = ub - exp_x; lp += x.sum();
-//   bwd: x.adj += -ret.adj * exp_x + lp.adj
-inline void upper_forward(const Args& c) {
-  const int64_t n = c.n;
-  if (n == 0) {
-    *c.jac = 0.0;
-    return;
-  }
-  const double* x = c.x;
-  double* exp_x = c.scratch;
-  const Bound ub(c.a, c.a_len);
-  if (has_inf(ub, n, kPosInf)) {
-    if (!ub.varies()) {
-      for (int64_t i = 0; i < n; ++i) c.out[i] = x[i];
-      *c.jac = 0.0;
-      return;
-    }
-    for (int64_t i = 0; i < n; ++i) {
-      exp_x[i] = std::exp(x[i]);
-      c.out[i] = ub[i] == kPosInf ? x[i] : ub[i] - exp_x[i];
-    }
-    *c.jac = masked_sum(x, ub.p, n, kPosInf);
-    return;
-  }
-  for (int64_t i = 0; i < n; ++i) {
-    exp_x[i] = std::exp(x[i]);
-    c.out[i] = ub[i] - exp_x[i];
-  }
-  *c.jac = pairwise_sum(x, n);
-}
-inline void upper_backward(const Args& c, const Adjoints& d) {
-  const int64_t n = c.n;
-  const double* exp_x = c.scratch;
-  const double* dout = d.dout;
-  const Bound ub(c.a, c.a_len);
-  if (has_inf(ub, n, kPosInf)) {
-    if (d.x) {
-      if (!ub.varies())
+      if (!b.varies())
         for (int64_t i = 0; i < n; ++i) d.x[i] += dout[i];
       else
         for (int64_t i = 0; i < n; ++i)
           d.x[i] +=
-              ub[i] == kPosInf ? dout[i] : -dout[i] * exp_x[i] + d.jac_adj;
+              b[i] == kInf ? dout[i] : dx_term(dout[i], exp_x[i], d.jac_adj);
     }
-    if (ub.varies()) {
-      BoundAdj uba(d.a, ub);
+    if (b.varies()) {
+      BoundAdj ba(d.a, b);
       for (int64_t i = 0; i < n; ++i)
-        if (ub[i] != kPosInf) uba.add(i, dout[i]);
+        if (b[i] != kInf) ba.add(i, dout[i]);
     }
     return;
   }
   if (d.x)
-    for (int64_t i = 0; i < n; ++i) d.x[i] += -dout[i] * exp_x[i] + d.jac_adj;
-  add_bound_adj(d.a, ub, dout, n);
+    for (int64_t i = 0; i < n; ++i)
+      d.x[i] += dx_term(dout[i], exp_x[i], d.jac_adj);
+  // Parameter-dependent bound: rev lb_/ub_constrain adds ret.adj() straight
+  // through, summed only where one bound serves the whole container.
+  add_bound_adj(d.a, b, dout, n);
+}
+
+inline void lower_forward(const Args& c) { one_sided_forward<true>(c); }
+inline void lower_backward(const Args& c, const Adjoints& d) {
+  one_sided_backward<true>(c, d);
+}
+inline void upper_forward(const Args& c) { one_sided_forward<false>(c); }
+inline void upper_backward(const Args& c, const Adjoints& d) {
+  one_sided_backward<false>(c, d);
 }
 
 // The lower-upper bound transform keeps q = t / (1 + t) with t = exp(-|x|)
@@ -527,7 +504,274 @@ inline void offset_multiplier_backward(const Args& c, const Adjoints& d) {
   }
 }
 
+template <typename T>
+inline void check_offset_multiplier(const T* mu, int64_t mu_len, const T* sigma,
+                                    int64_t sigma_len, int64_t rows,
+                                    bool name_elements = true) {
+  static constexpr const char* function = "offset_multiplier_constrain";
+  for (int64_t i = 0; i < mu_len; ++i) {
+    const double v = stan::math::value_of(mu[i]);
+    if (!std::isfinite(v))
+      stan::math::check_finite(
+          function,
+          name_elements ? element_name("offset", mu_len > 1, i, rows).c_str()
+                        : "offset",
+          v);
+  }
+  for (int64_t i = 0; i < sigma_len; ++i) {
+    const double v = stan::math::value_of(sigma[i]);
+    if (!(std::isfinite(v) && v > 0.0))
+      stan::math::check_positive_finite(
+          function,
+          name_elements
+              ? element_name("multiplier", sigma_len > 1, i, rows).c_str()
+              : "multiplier",
+          v);
+  }
+}
+
 }  // namespace bound
+
+// Unified span-based structured transform dispatch (all 12 transforms, both
+// constrain and unconstrain, including sum_to_zero_matrix) keyed by
+// CallableTransformKind. Shared by the graph constraint kernels
+// (runtime/kernels/constrain.cpp) and callable transforms
+// (runtime/src/program_transform.cpp).
+namespace structured {
+
+struct Shape {
+  int64_t batch = 1;
+  int64_t in_rows = 0;
+  int64_t in_cols = 0;
+  int64_t out_rows = 0;
+  int64_t out_cols = 0;
+  int64_t inner_in = 0;
+};
+
+template <CallableTransformKind K, bool IsMatrix = false>
+constexpr bool kMatrixRaw = K == CallableTransformKind::StochasticColumn ||
+                            K == CallableTransformKind::StochasticRow ||
+                            (K == CallableTransformKind::SumToZero && IsMatrix);
+
+template <CallableTransformKind K, bool IsMatrix = false>
+constexpr bool kMatrixCon =
+    kMatrixRaw<K, IsMatrix> || K == CallableTransformKind::CholeskyFactorCorr ||
+    K == CallableTransformKind::CorrMatrix ||
+    K == CallableTransformKind::CovMatrix ||
+    K == CallableTransformKind::CholeskyFactorCov;
+
+// Leaf element widths (constrained input, unconstrained output) for one
+// unconstrain leaf, derived from kind and Shape dimensions.
+inline void free_leaf_widths(CallableTransformKind kind, const Shape& s,
+                             int64_t* in_leaf, int64_t* out_leaf) {
+  const bool sum_to_zero_mat =
+      kind == CallableTransformKind::SumToZero && s.in_cols != 0;
+  const bool mat_in = sum_to_zero_mat ||
+                      kind == CallableTransformKind::StochasticColumn ||
+                      kind == CallableTransformKind::StochasticRow ||
+                      kind == CallableTransformKind::CholeskyFactorCorr ||
+                      kind == CallableTransformKind::CorrMatrix ||
+                      kind == CallableTransformKind::CovMatrix ||
+                      kind == CallableTransformKind::CholeskyFactorCov;
+  const bool mat_out = sum_to_zero_mat ||
+                       kind == CallableTransformKind::StochasticColumn ||
+                       kind == CallableTransformKind::StochasticRow;
+  *in_leaf = mat_in ? s.in_rows * s.in_cols : s.in_rows;
+  *out_leaf = mat_out ? s.out_rows * s.out_cols : s.out_rows;
+}
+
+template <CallableTransformKind K, bool IsMatrix = false, typename Y,
+          typename Lp>
+inline auto apply_constrain_leaf(const Y& y, Lp& lp, int64_t out_rows,
+                                 int64_t out_cols,
+                                 bool check_unit_vector_norm = true) {
+  if constexpr (K == CallableTransformKind::Simplex)
+    return stan::math::simplex_constrain(y, lp);
+  else if constexpr (K == CallableTransformKind::Ordered)
+    return stan::math::ordered_constrain(y, lp);
+  else if constexpr (K == CallableTransformKind::PositiveOrdered)
+    return stan::math::positive_ordered_constrain(y, lp);
+  else if constexpr (K == CallableTransformKind::CholeskyFactorCorr)
+    return stan::math::cholesky_corr_constrain(y, static_cast<int>(out_rows),
+                                               lp);
+  else if constexpr (K == CallableTransformKind::UnitVector) {
+    if constexpr (!std::is_same_v<stan::value_type_t<Y>, double>) {
+      return stan::math::unit_vector_constrain(y, lp);
+    } else {
+      if (check_unit_vector_norm)
+        return stan::math::unit_vector_constrain(y, lp);
+      stan::math::check_nonzero_size("unit_vector", "y", y);
+      const double SN = stan::math::dot_self(y);
+      lp -= 0.5 * SN;
+      return Eigen::VectorXd(y.array() / std::sqrt(SN));
+    }
+  } else if constexpr (K == CallableTransformKind::SumToZero && IsMatrix) {
+    // Volume preserving: intentionally leave lp untouched.
+    // Pinned Stan Math rev sum_to_zero_constrain(Matrix<var>) returns a 1x1
+    // zero matrix for empty (0xC or Rx0) input; return the full zero matrix
+    // directly so callers copying out_rows * out_cols never read OOB.
+    using Mat =
+        Eigen::Matrix<stan::value_type_t<Y>, Eigen::Dynamic, Eigen::Dynamic>;
+    if (y.rows() == 0 || y.cols() == 0)
+      return Mat(Mat::Zero(out_rows, out_cols));
+    return Mat(stan::math::sum_to_zero_constrain(y));
+  } else if constexpr (K == CallableTransformKind::SumToZero)
+    // Volume preserving: intentionally leave lp untouched.
+    return stan::math::sum_to_zero_constrain(y);
+  else if constexpr (K == CallableTransformKind::StochasticColumn)
+    return stan::math::stochastic_column_constrain(y, lp);
+  else if constexpr (K == CallableTransformKind::StochasticRow)
+    return stan::math::stochastic_row_constrain(y, lp);
+  else if constexpr (K == CallableTransformKind::CorrMatrix)
+    return stan::math::corr_matrix_constrain(
+        y, static_cast<Eigen::Index>(out_rows), lp);
+  else if constexpr (K == CallableTransformKind::CovMatrix)
+    return stan::math::cov_matrix_constrain(
+        y, static_cast<Eigen::Index>(out_rows), lp);
+  else
+    return stan::math::cholesky_factor_constrain(
+        y, static_cast<int>(out_rows), static_cast<int>(out_cols), lp);
+}
+
+template <typename T>
+inline void constrain_span(CallableTransformKind kind, const Shape& s,
+                           const T* in, T* out, T& lp) {
+  using Vec = Eigen::Matrix<T, Eigen::Dynamic, 1>;
+  using Mat = Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic>;
+  const auto run = [&](auto tag, auto mat_tag) {
+    constexpr CallableTransformKind K = decltype(tag)::value;
+    constexpr bool IsMatrix = decltype(mat_tag)::value;
+    const int64_t con =
+        kMatrixCon<K, IsMatrix> ? s.out_rows * s.out_cols : s.out_rows;
+    for (int64_t b = 0; b < s.batch; ++b) {
+      const T* input = in + b * s.inner_in;
+      T* output = out + b * con;
+      if constexpr (kMatrixRaw<K, IsMatrix>) {
+        const int64_t rr =
+            s.out_rows -
+            (K == CallableTransformKind::StochasticColumn || IsMatrix);
+        const int64_t rc =
+            s.out_cols -
+            (K == CallableTransformKind::StochasticRow || IsMatrix);
+        const auto x = apply_constrain_leaf<K, IsMatrix>(
+            Eigen::Map<const Mat>(input, rr, rc), lp, s.out_rows, s.out_cols);
+        for (int64_t i = 0; i < con; ++i) output[i] = x.data()[i];
+      } else {
+        const auto x = apply_constrain_leaf<K, IsMatrix>(
+            Eigen::Map<const Vec>(input, s.inner_in), lp, s.out_rows,
+            s.out_cols);
+        for (int64_t i = 0; i < con; ++i) output[i] = x.data()[i];
+      }
+    }
+  };
+  switch (kind) {
+#define STANLI_CONSTRAIN_CASE(K)                            \
+  case CallableTransformKind::K:                            \
+    run(std::integral_constant<CallableTransformKind,       \
+                               CallableTransformKind::K>{}, \
+        std::false_type{});                                 \
+    break
+    STANLI_CONSTRAIN_CASE(Ordered);
+    STANLI_CONSTRAIN_CASE(PositiveOrdered);
+    STANLI_CONSTRAIN_CASE(Simplex);
+    STANLI_CONSTRAIN_CASE(UnitVector);
+    case CallableTransformKind::SumToZero:
+      if (s.out_cols != 0)
+        run(std::integral_constant<CallableTransformKind,
+                                   CallableTransformKind::SumToZero>{},
+            std::true_type{});
+      else
+        run(std::integral_constant<CallableTransformKind,
+                                   CallableTransformKind::SumToZero>{},
+            std::false_type{});
+      break;
+      STANLI_CONSTRAIN_CASE(StochasticColumn);
+      STANLI_CONSTRAIN_CASE(StochasticRow);
+      STANLI_CONSTRAIN_CASE(CholeskyFactorCorr);
+      STANLI_CONSTRAIN_CASE(CorrMatrix);
+      STANLI_CONSTRAIN_CASE(CovMatrix);
+    default:
+      run(std::integral_constant<CallableTransformKind,
+                                 CallableTransformKind::CholeskyFactorCov>{},
+          std::false_type{});
+      break;
+#undef STANLI_CONSTRAIN_CASE
+  }
+}
+
+template <typename T>
+inline void unconstrain_span(CallableTransformKind kind, const Shape& s,
+                             const T* in, T* out) {
+  using Vec = Eigen::Matrix<T, Eigen::Dynamic, 1>;
+  using Mat = Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic>;
+  int64_t inner_in = 0, free_len = 0;
+  free_leaf_widths(kind, s, &inner_in, &free_len);
+  const int64_t total_in = s.batch * inner_in;
+  const int64_t total_out = s.batch * free_len;
+  const bool overlaps = s.batch > 0 && total_in > 0 && total_out > 0 &&
+                        std::less<const T*>{}(in, out + total_out) &&
+                        std::less<const T*>{}(out, in + total_in);
+  std::vector<T> staged;
+  T* dst = out;
+  if (overlaps) {
+    staged.resize(static_cast<size_t>(total_out));
+    dst = staged.data();
+  }
+  for (int64_t b = 0; b < s.batch; ++b) {
+    const T* input = in + b * inner_in;
+    T* output = dst + b * free_len;
+    const auto store = [&](const auto& x) {
+      if (static_cast<int64_t>(x.size()) != free_len)
+        throw std::invalid_argument("unconstrain_span: output width mismatch");
+      for (int64_t i = 0; i < free_len; ++i) output[i] = x.data()[i];
+    };
+    const auto vec = [&]() { return Eigen::Map<const Vec>(input, inner_in); };
+    const auto mat = [&]() {
+      return Mat(Eigen::Map<const Mat>(input, s.in_rows, s.in_cols));
+    };
+    switch (kind) {
+      case CallableTransformKind::Ordered:
+        store(Vec(stan::math::ordered_free(vec())));
+        break;
+      case CallableTransformKind::PositiveOrdered:
+        store(Vec(stan::math::positive_ordered_free(vec())));
+        break;
+      case CallableTransformKind::Simplex:
+        store(Vec(stan::math::simplex_free(vec())));
+        break;
+      case CallableTransformKind::UnitVector:
+        store(Vec(stan::math::unit_vector_free(vec())));
+        break;
+      case CallableTransformKind::SumToZero:
+        if (s.in_cols != 0)
+          store(Mat(stan::math::sum_to_zero_free(mat())));
+        else
+          store(Vec(stan::math::sum_to_zero_free(Vec(vec()))));
+        break;
+      case CallableTransformKind::StochasticColumn:
+        store(Mat(stan::math::stochastic_column_free(mat())));
+        break;
+      case CallableTransformKind::StochasticRow:
+        store(Mat(stan::math::stochastic_row_free(mat())));
+        break;
+      case CallableTransformKind::CholeskyFactorCorr:
+        store(Vec(stan::math::cholesky_corr_free(mat())));
+        break;
+      case CallableTransformKind::CorrMatrix:
+        store(Vec(stan::math::corr_matrix_free(mat())));
+        break;
+      case CallableTransformKind::CovMatrix:
+        store(Vec(stan::math::cov_matrix_free(mat())));
+        break;
+      default:
+        store(Vec(stan::math::cholesky_factor_free(mat())));
+        break;
+    }
+  }
+  if (overlaps) std::copy(staged.begin(), staged.end(), out);
+}
+
+}  // namespace structured
 }  // namespace stanli
 
 #endif

@@ -8,40 +8,20 @@ import json
 import pathlib
 import sys
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-import metrics  # noqa: E402
-import verify_refs  # noqa: E402
+if __package__:
+    from . import metrics
+    from .. import numerical_gates
+else:
+    for _dir in (pathlib.Path(__file__).resolve().parent,
+                 pathlib.Path(__file__).resolve().parent.parent):
+        if str(_dir) not in sys.path:
+            sys.path.insert(0, str(_dir))
+    import metrics  # noqa: E402
+    import numerical_gates  # noqa: E402
 
 ARMS = ("cmdstan", "default")
-
-NORMAL_LCDF = ("Stan Math's normal_lcdf, normal_lccdf and std_normal_lcdf gradients are approximate "
-               "(relative error 2e-7 to 7e-7 at sample arguments); both arms agree")
-DIAGNOSIS = {
-    "cm_lba1": NORMAL_LCDF,
-    "s2_cens_interval": NORMAL_LCDF,
-    "s2_cumulative_probit": NORMAL_LCDF,
-    "s2_mi_trunc_lb": NORMAL_LCDF,
-    "s2_weights_trunc": NORMAL_LCDF,
-    "sw_cens": NORMAL_LCDF,
-    "sw_trunc": NORMAL_LCDF,
-    "hmm_drive_0": "forward recursion over the data; double-precision gradient error 1e-11 of the largest entry, equal in all arms",
-    "hmm_drive_1": "forward recursion over the data; double-precision gradient error 1e-11 of the largest entry, equal in all arms",
-    "hmm_gaussian": "forward recursion over the data; double-precision gradient error 1e-11 of the largest entry, equal in all arms",
-    "iohmm_reg": "forward recursion over the data; double-precision gradient error 1e-11 of the largest entry, equal in all arms",
-    "logistic_regression_rhs": "bernoulli_logit_glm drops log1p(exp(eta)) for eta below -20, up to 2e-9 per observation; mirroring the cutoff brings the log density to 1e-14",
-    "s2_com_poisson": "gradient of shape at points 1 and 2 is 0 in all arms because the model branches on nu == 1 (excluded)",
-    "kronecker_gp": "eigendecomposition of repeated eigenvalues; 435 of 438 gradients non-finite in CmdStan at point 2 (excluded there)",
-    "i320_gp_expquad": "Cholesky pivot 3.7e-12; reference converged (80 against 160 digits)",
-    "s2_gp_by_gr": "Cholesky pivot 1.8e-12; reference converged",
-    "sw_gp": "Cholesky pivot 1.1e-12; reference converged",
-}
-
-EXCLUDED = {
-    ("s2_com_poisson", "1", "grad"): "nu == 1 branch",
-    ("s2_com_poisson", "2", "grad"): "nu == 1 branch",
-    ("kronecker_gp", "2", "grad"): "non-finite reference gradient",
-}
+DIAGNOSIS = numerical_gates.HP_DIAGNOSIS
+EXCLUDED = numerical_gates.HP_EXCLUDED
 
 
 def load(d):
@@ -86,7 +66,7 @@ def summarize(results):
         diffs = [o["lp_dps_diff"] for o in sp if "lp_dps_diff" in o]
         row["dps_diff"] = max(diffs) if diffs else None
         errs = lambda a: [x for x in (row[a, "lp"], row[a, "grad"]) if x is not None]
-        row["validity"] = metrics.validity(errs("cmdstan"), errs("default"), m in verify_refs.ILL_CONDITIONED) if sp else "unscored"
+        row["validity"] = metrics.validity(errs("cmdstan"), errs("default"), m in numerical_gates.ILL_CONDITIONED) if sp else "unscored"
         rows[m] = row
     return rows
 

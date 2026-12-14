@@ -1240,7 +1240,9 @@ void scratch_backward(KernelCtx& c) {
   g_scratch.consistent &= c.in[0].data[0] == c.scratch[1];
   if (c.in_adj[0].data) c.in_adj[0].data[0] += c.out_adj * c.scratch[0];
 }
-BackwardPrimalReads scratch_reads(uint8_t) { return BackwardPrimalReads{1, 0}; }
+BackwardPrimalReads scratch_reads(uint8_t, uint8_t, int) {
+  return BackwardPrimalReads{1, 0};
+}
 
 void test_kernel_scratch_in_loop() {
   auto M = make([](Builder& b) {

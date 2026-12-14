@@ -8,6 +8,7 @@
 #include <stanli/extrema_grouping.hpp>
 #include <stanli/mir.hpp>
 #include <stanli/mir_interp.hpp>
+#include <stanli/packet_unary.hpp>
 #include <stan/math.hpp>
 #include <stan/model/indexing.hpp>
 #include <algorithm>
@@ -1463,6 +1464,210 @@ void test_extrema_rule_is_not_the_label() {
   }
 }
 
+// Contract test: every registered kernel advertising Kernel::adj_overwrite must
+// honor kCtxAdjOverwrite by overwriting NaN-poisoned in_adj buffers with exact,
+// finite gradients matching a zero-initialized accumulation pass.
+void test_kernel_adj_overwrite_contracts() {
+  using namespace stanli;
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  auto verify_case = [&](uint16_t opcode, const char* label, uint8_t variant,
+                         std::vector<std::vector<double>> inputs,
+                         int64_t out_len, std::vector<double> out_adj,
+                         std::vector<int> idata, int64_t scratch_len,
+                         uint8_t active_mask) {
+    const Kernel* k = find_kernel(opcode);
+    expect_true(std::string("kernel registered: ") + label,
+                k && k->forward && k->backward && k->adj_overwrite);
+    if (!k || !k->forward || !k->backward || !k->adj_overwrite) return;
+    const int n_in = static_cast<int>(inputs.size());
+    int64_t in_lens[6] = {};
+    for (int i = 0; i < n_in; ++i)
+      in_lens[i] = static_cast<int64_t>(inputs[i].size());
+    for (int i = 0; i < n_in; ++i) {
+      if (((active_mask >> i) & 1u) == 0) continue;
+      int64_t wlen = -1;
+      const bool ok = k->adj_overwrite(variant, i, in_lens[i], out_len, in_lens,
+                                       n_in, &wlen);
+      expect_true(std::string("adj_overwrite true: ") + label,
+                  ok && wlen == in_lens[i]);
+    }
+
+    std::vector<double> out(static_cast<size_t>(out_len), 0.0);
+    std::vector<double> scratch(static_cast<size_t>(scratch_len), 0.0);
+    KernelCtx ctx{};
+    ctx.n_in = n_in;
+    ctx.variant = variant;
+    for (int i = 0; i < n_in; ++i)
+      ctx.in[i] = Desc{inputs[i].data(), in_lens[i]};
+    ctx.out = Desc{out.data(), out_len};
+    ctx.idata = idata.empty() ? nullptr : idata.data();
+    ctx.n_idata = static_cast<int64_t>(idata.size());
+    ctx.scratch = scratch.empty() ? nullptr : scratch.data();
+    k->forward(ctx);
+
+    auto run_bwd = [&](double init_val, uint8_t flags) {
+      std::vector<std::vector<double>> adj(static_cast<size_t>(n_in));
+      KernelCtx b = ctx;
+      b.unit_seed = flags;
+      b.out_adj = out_adj.empty() ? 0.0 : out_adj[0];
+      b.out_adj_vec = Desc{out_adj.empty() ? nullptr : out_adj.data(), out_len};
+      for (int i = 0; i < n_in; ++i) {
+        if (((active_mask >> i) & 1u) != 0) {
+          adj[i].assign(static_cast<size_t>(in_lens[i]), init_val);
+          b.in_adj[i] = Desc{adj[i].data(), in_lens[i]};
+        } else {
+          b.in_adj[i] = Desc{nullptr, 0};
+        }
+      }
+      k->backward(b);
+      return adj;
+    };
+
+    const auto ref = run_bwd(0.0, 0);
+    const auto ow = run_bwd(kNaN, kCtxAdjOverwrite);
+    for (int i = 0; i < n_in; ++i) {
+      if (((active_mask >> i) & 1u) == 0) continue;
+      for (int64_t j = 0; j < in_lens[i]; ++j) {
+        expect_true(std::string("finite overwrite adj: ") + label,
+                    std::isfinite(ow[i][j]));
+        expect_eq_or_both_nan(std::string("exact overwrite adj: ") + label,
+                              ow[i][j], ref[i][j]);
+      }
+    }
+  };
+
+  int tested = 0;
+  for (uint16_t op = 0; op < OP_COUNT_; ++op) {
+    const Kernel* k = find_kernel(op);
+    if (!k || !k->adj_overwrite) continue;
+    ++tested;
+    switch (op) {
+      case OP_ADD:
+      case OP_SUB:
+      case OP_MUL:
+        verify_case(op, opcode_name(op), 0, {{1.5}, {-0.75}}, 1, {2.25}, {}, 0,
+                    0x3);
+        verify_case(op, opcode_name(op), 0,
+                    {{1.5, -2.0, 0.5, 3.0}, {-0.75, 1.25, -0.5, 2.0}}, 4,
+                    {0.5, -1.5, 2.0, 0.25}, {}, 0, 0x3);
+        verify_case(op, opcode_name(op), 0, {{1.5}, {-0.75, 1.25, -0.5, 2.0}},
+                    4, {0.5, -1.5, 2.0, 0.25}, {}, 0, 0x3);
+        verify_case(op, opcode_name(op), 0, {{1.5, -2.0, 0.5, 3.0}, {-0.75}}, 4,
+                    {0.5, -1.5, 2.0, 0.25}, {}, 0, 0x3);
+        // Empty-vector scalar broadcast overwrites the 1-element scalar cell.
+        verify_case(op, opcode_name(op), 0, {{1.5}, {}}, 0, {}, {}, 0, 0x1);
+        verify_case(op, opcode_name(op), 0, {{}, {-0.75}}, 0, {}, {}, 0, 0x2);
+        if (op == OP_ADD) {
+          int64_t lens[2] = {4, 4};
+          int64_t wlen = -1;
+          expect_true(
+              "OP_ADD transpose-right rejects adj_overwrite",
+              !k->adj_overwrite(kAddTransposeRight, 0, 4, 4, lens, 2, &wlen));
+          expect_true(
+              "OP_ADD transpose-left rejects adj_overwrite",
+              !k->adj_overwrite(kAddTransposeLeft, 1, 4, 4, lens, 2, &wlen));
+        }
+        break;
+      case OP_DOT: {
+        verify_case(OP_DOT, "OP_DOT v0", 0,
+                    {{1.5, -2.0, 0.5, 3.0}, {-0.75, 1.25, -0.5, 2.0}}, 1,
+                    {1.75}, {}, 0, 0x3);
+        verify_case(OP_DOT, "OP_DOT v1 (dot_self)", 1,
+                    {{1.5, -2.0, 0.5, 3.0}, {1.5, -2.0, 0.5, 3.0}}, 1, {1.75},
+                    {}, 0, 0x1);
+        verify_case(OP_DOT, "OP_DOT kDotEigen", kDotEigen,
+                    {{1.5, -2.0, 0.5, 3.0}, {-0.75, 1.25, -0.5, 2.0}}, 1,
+                    {1.75}, {}, 0, 0x3);
+        int64_t bad_lens[2] = {4, 3};
+        int64_t wlen = -1;
+        expect_true("OP_DOT mismatched lens rejects adj_overwrite",
+                    !k->adj_overwrite(0, 0, 4, 1, bad_lens, 2, &wlen));
+        expect_true("OP_DOT dot_self rejects k=1",
+                    !k->adj_overwrite(1, 1, 4, 1, bad_lens, 2, &wlen));
+        break;
+      }
+      case OP_NEG:
+      case OP_EXPV:
+      case OP_LOGV:
+      case OP_INV_LOGIT:
+      case OP_SQRT:
+      case OP_SQUARE:
+        verify_case(op, opcode_name(op), 0, {{1.5}}, 1, {2.25}, {}, 0, 0x1);
+        verify_case(op, opcode_name(op), 0, {{0.5, 1.5, 2.5, 3.5}}, 4,
+                    {0.5, -1.5, 2.0, 0.25}, {}, 0, 0x1);
+        if (op == OP_LOGV) {
+          verify_case(OP_LOGV, "OP_LOGV packet", kPacketUnaryVariant,
+                      {{0.5, 1.5, 2.5, 3.5}}, 4, {0.5, -1.5, 2.0, 0.25}, {2}, 0,
+                      0x1);
+        }
+        if (op == OP_INV_LOGIT) {
+          verify_case(OP_INV_LOGIT, "OP_INV_LOGIT scalar-exact vec",
+                      kUnaryScalarExact, {{-2.0, 0.5, 1.5, 3.5}}, 4,
+                      {0.5, -1.5, 2.0, 0.25}, {}, 0, 0x1);
+        }
+        break;
+      case OP_POW_INT:
+        for (uint8_t v = 0; v <= 5; ++v) {
+          const bool scalar_e = (v & 1u) != 0;
+          verify_case(
+              OP_POW_INT,
+              scalar_e ? "OP_POW_INT scalar exp" : "OP_POW_INT vec exp", v,
+              {{0.5, 1.5, -2.0, 3.0}}, 4, {0.5, -1.5, 2.0, 0.25},
+              scalar_e ? std::vector<int>{3} : std::vector<int>{0, 1, 2, 3}, 0,
+              0x1);
+        }
+        break;
+      case OP_CATEGORICAL_LOGIT_GLM_LPMF: {
+        // 2 rows, 2 cols, 3 classes: X(4), alpha(3), beta(6), scratch(14).
+        const std::vector<int> idata = {1, 2, 2, 2, 0};
+        const std::vector<std::vector<double>> ins = {
+            {0.5, -0.25, 1.0, 0.75},
+            {0.1, -0.2, 0.3},
+            {0.4, -0.1, 0.2, 0.5, -0.3, 0.6},
+        };
+        verify_case(OP_CATEGORICAL_LOGIT_GLM_LPMF, "CLGLM connected",
+                    DensityMode{7, false, false}.byte(), ins, 1, {1.5}, idata,
+                    14, 0x7);
+        verify_case(OP_CATEGORICAL_LOGIT_GLM_LPMF, "CLGLM connected propto",
+                    DensityMode{7, false, true}.byte(), ins, 1, {1.5}, idata,
+                    14, 0x7);
+        verify_case(OP_CATEGORICAL_LOGIT_GLM_LPMF, "CLGLM partial active",
+                    DensityMode{5, false, false}.byte(), ins, 1, {1.5}, idata,
+                    14, 0x5);
+        verify_case(OP_CATEGORICAL_LOGIT_GLM_LPMF, "CLGLM disconnected",
+                    DensityMode{0, false, true}.byte(), ins, 1, {1.5}, idata,
+                    14, 0x7);
+        // Large-row compensated path (> kPlainSumMax = 32 rows).
+        constexpr int kRows = 36;
+        std::vector<int> big_idata;
+        big_idata.reserve(kRows + 3);
+        for (int r = 0; r < kRows; ++r) big_idata.push_back((r % 3) + 1);
+        big_idata.push_back(kRows);
+        big_idata.push_back(2);
+        big_idata.push_back(0);
+        std::vector<double> big_x(static_cast<size_t>(kRows * 2));
+        for (int i = 0; i < kRows * 2; ++i)
+          big_x[static_cast<size_t>(i)] = 0.05 * ((i % 7) - 3);
+        const std::vector<std::vector<double>> big_ins = {
+            std::move(big_x),
+            {0.1, -0.2, 0.3},
+            {0.4, -0.1, 0.2, 0.5, -0.3, 0.6},
+        };
+        verify_case(OP_CATEGORICAL_LOGIT_GLM_LPMF, "CLGLM large rows",
+                    DensityMode{7, false, false}.byte(), big_ins, 1, {1.25},
+                    big_idata, kRows * 2 + 3 + 6 + 1, 0x7);
+        break;
+      }
+      default:
+        expect_true(
+            std::string("untested adj_overwrite kernel: ") + opcode_name(op),
+            false);
+        break;
+    }
+  }
+  expect_true("tested all adj_overwrite kernels", tested == 12);
+}
+
 int main() {
   test_matrix_transpose_add();
   using namespace stanli;
@@ -1955,6 +2160,8 @@ int main() {
       }
     }
   }
+
+  test_kernel_adj_overwrite_contracts();
 
   return finish("test_eltwise");
 }

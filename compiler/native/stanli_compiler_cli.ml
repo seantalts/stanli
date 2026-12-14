@@ -4,14 +4,18 @@ let () =
   let include_paths = ref [] in
   let filename = ref None in
   let messages_json = ref None in
+  let output = ref None in
   let model = ref None in
   let passes = ref None in
   let usage =
-    "usage: stanli_compiler_cli [--model-only] [--stdlib] [--passes SPEC] [--include-path DIR]... [--filename NAME] [--messages-json PATH] MODEL.stan" in
+    "usage: stanli-compile [--model-only] [--stdlib] [--passes SPEC] \
+     [--include-path DIR]... [--filename NAME] [--messages-json PATH] \
+     [-o|--output PATH] MODEL.stan" in
   let set_passes spec =
     match Stanli_pipeline.parse_pass_override spec with
     | Ok selected -> passes := Some selected
     | Error message -> raise (Arg.Bad ("--passes: " ^ message)) in
+  let set_output path = output := Some path in
   Arg.parse
     [ ("--model-only", Arg.Set model_only, "compile only model entry points")
     ; ( "--stdlib"
@@ -20,8 +24,9 @@ let () =
     ; ( "--passes"
       , Arg.String set_passes
       , "none, o1 (the shipping passes), or a comma-separated list of \
-         optimization_settings field names to run instead of the shipping \
-         passes" )
+         optimization_settings field names (optionally starting with o1 and \
+         using -<pass> to disable passes; preserve_stability cannot be \
+         disabled)" )
     ; ( "--include-path"
       , Arg.String (fun path -> include_paths := path :: !include_paths)
       , "directory to search for Stan includes (repeatable)" )
@@ -31,6 +36,12 @@ let () =
     ; ( "--messages-json"
       , Arg.String (fun path -> messages_json := Some path)
       , "also write the warnings to PATH as JSON" )
+    ; ( "-o"
+      , Arg.String set_output
+      , "write portable MIR to PATH instead of stdout" )
+    ; ( "--output"
+      , Arg.String set_output
+      , "write portable MIR to PATH instead of stdout" )
     ]
     (fun path ->
       match !model with
@@ -41,7 +52,11 @@ let () =
     prerr_endline usage;
     exit 2);
   let path = Option.get !model in
-  let code = In_channel.with_open_bin path In_channel.input_all in
+  let code =
+    try In_channel.with_open_bin path In_channel.input_all
+    with Sys_error message ->
+      prerr_endline message;
+      exit 1 in
   let compilation =
     Stanli_pipeline.compile_portable ~model_only:!model_only
       ~stdlib_mode:!stdlib_mode ?passes:!passes ~model_name:"embedded_model" code
@@ -53,6 +68,19 @@ let () =
     (fun warning ->
       Fmt.epr "%a@." (Frontend.Warnings.pp ?printed_filename:!filename ~code) warning)
     compilation.warnings;
+  let write_file path writer =
+    let channel =
+      try open_out_bin path
+      with Sys_error message ->
+        prerr_endline message;
+        exit 1 in
+    try
+      writer channel;
+      close_out channel
+    with Sys_error message ->
+      close_out_noerr channel;
+      prerr_endline message;
+      exit 1 in
   Option.iter
     (fun path ->
       let warning w =
@@ -64,12 +92,16 @@ let () =
       let json =
         `Assoc [("warnings", `List (List.map warning compilation.warnings))]
       in
-      Out_channel.with_open_bin path (fun out ->
+      write_file path (fun out ->
           Yojson.Basic.to_channel out json;
-          Out_channel.output_char out '\n'))
+          output_char out '\n'))
     !messages_json;
   match compilation.result with
-  | Ok encoded -> print_string encoded
+  | Ok encoded -> (
+      match !output with
+      | None -> print_string encoded
+      | Some out_path ->
+          write_file out_path (fun channel -> output_string channel encoded))
   | Error (Stanli_pipeline.Internal_error message)
    |Error (Stanli_pipeline.Unsupported message) ->
       prerr_endline message;

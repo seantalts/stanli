@@ -140,19 +140,6 @@ void bound_constrain(const TransformCall& tr, stan::math::var* reg,
   });
 }
 
-// Stan Math's scalar offset_multiplier_constrain checks each element's
-// offset and multiplier, naming neither by index.
-template <typename T>
-void check_offset_multiplier_elements(const TransformCall& tr, const T* reg) {
-  for (int i = 0; i < tr.in_len[1]; ++i)
-    stan::math::check_finite("offset_multiplier_constrain", "offset",
-                             stan::math::value_of(reg[tr.in[1] + i]));
-  for (int i = 0; i < tr.in_len[2]; ++i)
-    stan::math::check_positive_finite("offset_multiplier_constrain",
-                                      "multiplier",
-                                      stan::math::value_of(reg[tr.in[2] + i]));
-}
-
 template <typename T>
 void run_transform(const TransformCall& tr, T* reg) {
   T lp = 0.0;
@@ -202,32 +189,15 @@ void run_transform(const TransformCall& tr, T* reg) {
     case CallableTransformKind::OffsetMultiplier:
       // Stan Math checks a vector or matrix offset and multiplier whole
       // before it transforms anything, so a message names the element.
-      if (tr.eigen != 0) {
-        const auto whole = [&](int k, const auto& check) {
-          const int n = tr.in_len[k];
-          if (n == 1) return check(stan::math::value_of(reg[tr.in[k]]));
-          if (n == 0) return;
-          std::vector<double> v(static_cast<size_t>(n));
-          for (int i = 0; i < n; ++i)
-            v[static_cast<size_t>(i)] = stan::math::value_of(reg[tr.in[k] + i]);
-          if (tr.eigen == 1)
-            check(Eigen::Map<const Eigen::VectorXd>(v.data(), n));
-          else if (tr.eigen == 2)
-            check(Eigen::Map<const Eigen::RowVectorXd>(v.data(), n));
-          else if (tr.rows > 0)
-            check(Eigen::Map<const Eigen::MatrixXd>(v.data(), tr.rows,
-                                                    n / tr.rows));
-        };
-        whole(1, [](const auto& mu) {
-          stan::math::check_finite("offset_multiplier_constrain", "offset", mu);
-        });
-        whole(2, [](const auto& sigma) {
-          stan::math::check_positive_finite("offset_multiplier_constrain",
-                                            "multiplier", sigma);
-        });
-      }
+      if (tr.eigen != 0)
+        bound::check_offset_multiplier(reg + tr.in[1], tr.in_len[1],
+                                       reg + tr.in[2], tr.in_len[2],
+                                       tr.eigen == 3 ? tr.rows : 0, true);
       if (!unconstrain) {
-        if (tr.out_len > 0) check_offset_multiplier_elements(tr, reg);
+        if (tr.eigen == 0 && tr.out_len > 0)
+          bound::check_offset_multiplier(reg + tr.in[1], tr.in_len[1],
+                                         reg + tr.in[2], tr.in_len[2], 0,
+                                         false);
         bound_constrain(tr, reg, bound::offset_multiplier_forward,
                         bound::offset_multiplier_backward);
         return;
@@ -237,111 +207,18 @@ void run_transform(const TransformCall& tr, T* reg) {
             reg[tr.in[0] + i], bound(1, i), bound(2, i));
       break;
     default: {
-      using Vec = Eigen::Matrix<T, Eigen::Dynamic, 1>;
-      using Mat = Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic>;
-      if (tr.direction == TransformDirection::Unconstrain) {
-        const int free_len = tr.out_len / std::max(tr.batch, 1);
-        for (int b = 0; b < tr.batch; ++b) {
-          const T* input = reg + tr.in[0] + b * tr.inner_raw;
-          T* output = reg + tr.out + b * free_len;
-          const auto store = [&](const auto& x) {
-            for (int i = 0; i < free_len; ++i) output[i] = x.data()[i];
-          };
-          Eigen::Map<const Mat> m(input, tr.in_rows, std::max(tr.in_cols, 1));
-          Eigen::Map<const Vec> v(input, tr.inner_raw);
-          switch (tr.kind) {
-            case CallableTransformKind::Ordered:
-              store(Vec(stan::math::ordered_free(v)));
-              break;
-            case CallableTransformKind::PositiveOrdered:
-              store(Vec(stan::math::positive_ordered_free(v)));
-              break;
-            case CallableTransformKind::Simplex:
-              store(Vec(stan::math::simplex_free(v)));
-              break;
-            case CallableTransformKind::UnitVector:
-              store(Vec(stan::math::unit_vector_free(v)));
-              break;
-            case CallableTransformKind::SumToZero:
-              if (tr.in_cols)
-                store(Mat(stan::math::sum_to_zero_free(Mat(m))));
-              else
-                store(Vec(stan::math::sum_to_zero_free(Vec(v))));
-              break;
-            case CallableTransformKind::StochasticColumn:
-              store(Mat(stan::math::stochastic_column_free(Mat(m))));
-              break;
-            case CallableTransformKind::StochasticRow:
-              store(Mat(stan::math::stochastic_row_free(Mat(m))));
-              break;
-            case CallableTransformKind::CholeskyFactorCorr:
-              store(Vec(stan::math::cholesky_corr_free(Mat(m))));
-              break;
-            case CallableTransformKind::CorrMatrix:
-              store(Vec(stan::math::corr_matrix_free(Mat(m))));
-              break;
-            case CallableTransformKind::CovMatrix:
-              store(Vec(stan::math::cov_matrix_free(Mat(m))));
-              break;
-            default:
-              store(Vec(stan::math::cholesky_factor_free(Mat(m))));
-              break;
-          }
-        }
-        break;
-      }
-      const int con = tr.out_len / std::max(tr.batch, 1);
-      for (int b = 0; b < tr.batch; ++b) {
-        const T* input = reg + tr.in[0] + b * tr.inner_raw;
-        T* output = reg + tr.out + b * con;
-        if (tr.kind == CallableTransformKind::StochasticColumn ||
-            tr.kind == CallableTransformKind::StochasticRow ||
-            (tr.kind == CallableTransformKind::SumToZero && tr.out_cols)) {
-          const int rr = tr.out_rows -
-                         (tr.kind == CallableTransformKind::StochasticColumn ||
-                          tr.kind == CallableTransformKind::SumToZero);
-          const int rc =
-              tr.out_cols - (tr.kind == CallableTransformKind::StochasticRow ||
-                             tr.kind == CallableTransformKind::SumToZero);
-          Eigen::Map<const Mat> y(input, rr, rc);
-          Mat x;
-          if (tr.kind == CallableTransformKind::StochasticColumn)
-            x = stan::math::stochastic_column_constrain(y, lp);
-          else if (tr.kind == CallableTransformKind::StochasticRow)
-            x = stan::math::stochastic_row_constrain(y, lp);
-          else
-            x = stan::math::sum_to_zero_constrain(y);
-          for (int i = 0; i < con; ++i) output[i] = x.data()[i];
-          continue;
-        }
-        Eigen::Map<const Vec> y(input, tr.inner_raw);
-        if (tr.out_cols) {
-          Mat x;
-          if (tr.kind == CallableTransformKind::CholeskyFactorCorr)
-            x = stan::math::cholesky_corr_constrain(y, tr.out_rows, lp);
-          else if (tr.kind == CallableTransformKind::CorrMatrix)
-            x = stan::math::corr_matrix_constrain(y, tr.out_rows, lp);
-          else if (tr.kind == CallableTransformKind::CovMatrix)
-            x = stan::math::cov_matrix_constrain(y, tr.out_rows, lp);
-          else
-            x = stan::math::cholesky_factor_constrain(y, tr.out_rows,
-                                                      tr.out_cols, lp);
-          for (int i = 0; i < con; ++i) output[i] = x.data()[i];
-        } else {
-          Vec x;
-          if (tr.kind == CallableTransformKind::Ordered)
-            x = stan::math::ordered_constrain(y, lp);
-          else if (tr.kind == CallableTransformKind::PositiveOrdered)
-            x = stan::math::positive_ordered_constrain(y, lp);
-          else if (tr.kind == CallableTransformKind::Simplex)
-            x = stan::math::simplex_constrain(y, lp);
-          else if (tr.kind == CallableTransformKind::UnitVector)
-            x = stan::math::unit_vector_constrain(y, lp);
-          else
-            x = stan::math::sum_to_zero_constrain(y);
-          for (int i = 0; i < con; ++i) output[i] = x[i];
-        }
-      }
+      structured::Shape s;
+      s.batch = tr.batch;
+      s.in_rows = tr.in_rows;
+      s.in_cols = tr.in_cols;
+      s.out_rows = tr.out_rows;
+      s.out_cols = tr.out_cols;
+      s.inner_in = tr.inner_raw;
+      if (unconstrain)
+        structured::unconstrain_span(tr.kind, s, reg + tr.in[0], reg + tr.out);
+      else
+        structured::constrain_span(tr.kind, s, reg + tr.in[0], reg + tr.out,
+                                   lp);
       break;
     }
   }

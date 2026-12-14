@@ -351,13 +351,13 @@ def stanli_library():
     return next((c for c in candidates if c.exists()), None)
 
 
-PROBE = (pathlib.Path(os.environ["STANLI_VECTORIZE_PROBE"])
-         if os.environ.get("STANLI_VECTORIZE_PROBE") else toolchain.vectorize_probe())
-# CTest names the library and the probe of a build that has both, so there a
-# missing one fails. Run by hand or in the static checks, which build
+COMPILER = (pathlib.Path(os.environ["STANLI_COMPILE"])
+            if os.environ.get("STANLI_COMPILE") else toolchain.stanli_compile())
+# CTest names the library and stanli-compile of a build that has both, so there
+# a missing one fails. Run by hand or in the static checks, which build
 # nothing, the class skips without them.
 GENERATOR_REQUIRED = bool(os.environ.get("STANLI_LIB") and
-                          os.environ.get("STANLI_VECTORIZE_PROBE"))
+                          os.environ.get("STANLI_COMPILE"))
 GOOD = """data { int<lower=0> N; vector[N] y; }
 parameters { real mu; real<lower=0> sigma; }
 model {
@@ -370,12 +370,12 @@ BROKEN = GOOD.replace("y ~ normal(mu, sigma);", "target += log(-square(mu) - 1);
 DATA = '{"N": 3, "y": [0.1, -0.2, 0.3]}'
 
 
-@unittest.skipUnless(GENERATOR_REQUIRED or (stanli_library() and PROBE.exists()),
-                     "needs a built libstanli and the vectorize probe")
+@unittest.skipUnless(GENERATOR_REQUIRED or (stanli_library() and COMPILER.exists()),
+                     "needs a built libstanli and stanli-compile")
 class GeneratorTests(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(stanli_library(), f"no library at {os.environ.get('STANLI_LIB')}")
-        self.assertTrue(PROBE.exists(), f"no vectorize probe at {PROBE}")
+        self.assertTrue(COMPILER.exists(), f"no stanli-compile at {COMPILER}")
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = pathlib.Path(self.temp.name)
@@ -390,7 +390,7 @@ class GeneratorTests(unittest.TestCase):
         import gen_benchmark_points as gen
         options = dict(seed=7, warmup=30, draws=40, jobs=2, timeout=120)
         options.update(changes)
-        gen.generate(self.cases, lib=stanli_library(), probe=PROBE, output=output, **options)
+        gen.generate(self.cases, lib=stanli_library(), probe=COMPILER, output=output, **options)
         return bp.load(output)
 
     def test_reference_run_records_ten_points_counts_and_hashes(self):
@@ -416,7 +416,7 @@ class GeneratorTests(unittest.TestCase):
         good = doc["models"]["good"]
         mir = self.root / "good.sexp"
         import subprocess
-        subprocess.run([str(PROBE), "--vectorize-loops", "on", "--output", str(mir),
+        subprocess.run([str(COMPILER), "--output", str(mir),
                         str(self.cases["good"][0])], check=True, capture_output=True)
         run = gen.run_chain(stanli_library(), mir, self.cases["good"][1], 7, 30, 40)
         self.assertEqual(good["iterations"], bp.select_iterations(run["n_leapfrog"], 10))

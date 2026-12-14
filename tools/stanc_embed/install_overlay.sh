@@ -22,6 +22,7 @@ case "$TARGET" in
     ;;
 esac
 
+rm -rf "$SRC/$STANC3_DIR"
 mkdir -p "$SRC/$STANC3_DIR"
 
 cp compiler/ocaml/*.ml compiler/ocaml/*.mli "$LOCAL_DIR"/*.ml \

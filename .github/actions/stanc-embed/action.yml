@@ -163,9 +163,9 @@ runs:
         embed_dir=$(stanc_embed_dir)
         stanc_embed_artifact_matches "$embed_dir/stanc_embed.o" \
           "$STANC3_SRC_SHA" "$OPAM_SWITCH"
-        test -x "$embed_dir/stanli-vectorize-probe"
+        test -x "$embed_dir/stanli-compile"
         stanc_embed_artifact_matches \
-          "$embed_dir/stanli-vectorize-probe" \
+          "$embed_dir/stanli-compile" \
           "$STANC3_SRC_SHA" "$OPAM_SWITCH"
         for symbol in caml_c_thread_register caml_c_thread_unregister; do
           nm -g "$embed_dir/stanc_embed.o" | awk -v wanted="$symbol" '

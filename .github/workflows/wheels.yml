@@ -99,7 +99,7 @@ jobs:
                 echo docs ;;
               tests/test_bench_select.py|tests/test_bench_interp_wasm.py|tests/test_corpus_bench.py|tests/test_corpus_bench_cache.py|tests/benchmark_artifact_fixture.py)
                 echo docs ;;
-              tests/test_benchmark_points.py|tests/test_corpus_inventory.py|tests/test_corpus_reports.py|tests/test_gen_web_models.py|tests/test_testing_table.py|tests/test_benchmark_charts.py)
+              tests/test_benchmark_points.py|tests/test_corpus_inventory.py|tests/test_corpus_reports.py|tests/test_gen_web_models.py|tests/test_numerical_gates.py|tests/test_testing_table.py|tests/test_benchmark_charts.py)
                 echo docs ;;
               r/inst/js/*) echo full ;;
               r/*) echo r ;;
@@ -120,7 +120,7 @@ jobs:
               CMakeLists.txt|cmake/*) echo true ;;
               tools/stanli_check.cpp|tools/stanc_process.cpp|tools/*.hpp) echo true ;;
               tests/cross_path.hpp|tests/env_helpers.hpp|tests/tbb_stub.cpp) echo true ;;
-              tools/verify_refs.py|tools/corpus_inventory.py|tools/check_status.py) echo true ;;
+              tools/verify_refs.py|tools/numerical_gates.py|tools/corpus_inventory.py|tools/check_status.py) echo true ;;
               tools/toolchain.py|tools/gen_fixtures.py|tools/hp/*) echo true ;;
               tests/ulp_ledger.json|docs/internal/artifacts/corpus-refs*.json.gz) echo true ;;
               .github/macos/*|.github/actions/*|.github/workflows/wheels.yml) echo true ;;
@@ -227,7 +227,7 @@ jobs:
         run: |
           for test in bench_select bench_interp_wasm corpus_bench corpus_bench_cache \
               benchmark_points corpus_inventory corpus_reports \
-              gen_web_models testing_table corpus_sampling toolchain \
+              gen_web_models numerical_gates testing_table corpus_sampling toolchain \
               benchmark_charts; do
             python3 "tests/test_$test.py"
           done
@@ -1780,7 +1780,7 @@ jobs:
           embed_dir=$(stanc_embed_dir)
           stanc_embed_artifact_matches "$embed_dir/stanc_embed.o"
           test -d "$embed_dir/include/caml"
-          test -x "$embed_dir/stanli-vectorize-probe"
+          test -x "$embed_dir/stanli-compile"
           symbols=$(nm -g "$embed_dir/stanc_embed.o")
           for symbol in caml_c_thread_register caml_c_thread_unregister; do
             # A here-string, not a pipe: grep -q stops at the first match,
@@ -2309,9 +2309,9 @@ jobs:
       - name: Stage stanli-compile
         run: |
           source tools/stanc_embed/provenance.sh
-          stanli_stancjs_artifact_matches browser-compilers/stanli_compiler_cli \
-            "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" stancjs
-          install -m 755 browser-compilers/stanli_compiler_cli \
+          stanc_embed_artifact_matches browser-compilers/stanli-compile \
+            "$STANC3_SRC_SHA" stancjs
+          install -m 755 browser-compilers/stanli-compile \
             deps/stanc3/stanli-compile
           deps/stanc3/stanli-compile tests/fixtures/es.stan > /tmp/es.portable-mir
           head -c 8 /tmp/es.portable-mir | grep -q '^STANLI6:'
@@ -2555,9 +2555,9 @@ jobs:
       - name: Stage stanli-compile
         run: |
           source tools/stanc_embed/provenance.sh
-          stanli_stancjs_artifact_matches browser-compilers/stanli_compiler_cli \
-            "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" stancjs
-          install -m 755 browser-compilers/stanli_compiler_cli \
+          stanc_embed_artifact_matches browser-compilers/stanli-compile \
+            "$STANC3_SRC_SHA" stancjs
+          install -m 755 browser-compilers/stanli-compile \
             deps/stanc3/stanli-compile
       # For the trim step below. san-pr-tsan reads this cache and builds
       # the same target with the same flags.
@@ -2669,9 +2669,9 @@ jobs:
       - name: Stage stanli-compile
         run: |
           source tools/stanc_embed/provenance.sh
-          stanli_stancjs_artifact_matches browser-compilers/stanli_compiler_cli \
-            "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" stancjs
-          install -m 755 browser-compilers/stanli_compiler_cli \
+          stanc_embed_artifact_matches browser-compilers/stanli-compile \
+            "$STANC3_SRC_SHA" stancjs
+          install -m 755 browser-compilers/stanli-compile \
             deps/stanc3/stanli-compile
       - name: Swap, so an ASan cache miss degrades instead of OOM-killing
         run: |
@@ -2829,9 +2829,9 @@ jobs:
       - name: Stage stanli-compile
         run: |
           source tools/stanc_embed/provenance.sh
-          stanli_stancjs_artifact_matches browser-compilers/stanli_compiler_cli \
-            "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" stancjs
-          install -m 755 browser-compilers/stanli_compiler_cli \
+          stanc_embed_artifact_matches browser-compilers/stanli-compile \
+            "$STANC3_SRC_SHA" stancjs
+          install -m 755 browser-compilers/stanli-compile \
             deps/stanc3/stanli-compile
       - name: Restore the TSan compiler cache
         id: tsan-cache
@@ -2972,9 +2972,9 @@ jobs:
       - name: Stage stanli-compile
         run: |
           source tools/stanc_embed/provenance.sh
-          stanli_stancjs_artifact_matches browser-compilers/stanli_compiler_cli \
-            "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" stancjs
-          install -m 755 browser-compilers/stanli_compiler_cli \
+          stanc_embed_artifact_matches browser-compilers/stanli-compile \
+            "$STANC3_SRC_SHA" stancjs
+          install -m 755 browser-compilers/stanli-compile \
             deps/stanc3/stanli-compile
       - name: Snapshot main's compiler cache
         run: python3 tools/ccache_delta.py snapshot .ccache "$RUNNER_TEMP/ccache-jit-off.snapshot"
@@ -3245,10 +3245,10 @@ jobs:
           path: |
             deps/stanc3/stanli-compiler.js
             deps/stanc3/stanli-compiler.js.stamp
-            deps/stanc3/stanli_compiler_cli
-            deps/stanc3/stanli_compiler_cli.stamp
+            deps/stanc3/stanli-compile
+            deps/stanc3/stanli-compile.stamp
           key: >-
-            browser-compilers-v4-ubuntu-24.04-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-dune${{ env.DUNE_VERSION }}-jsoo6.4.1-${{ hashFiles('compiler/ocaml/**', 'compiler/js/**', 'tools/stanc_embed/**') }}
+            browser-compilers-v5-ubuntu-24.04-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-dune${{ env.DUNE_VERSION }}-jsoo6.4.1-${{ hashFiles('compiler/ocaml/**', 'compiler/js/**', 'compiler/native/**', 'tools/stanc_embed/**') }}
 
       - name: opam ${{ env.OPAM_VERSION }}
         if: steps.stancjs-cache.outputs.cache-hit != 'true'
@@ -3279,21 +3279,22 @@ jobs:
            dune subst)
           mkdir -p deps/stanc3
           tools/stanc_embed/install_overlay.sh js deps/stanc3-src
+          tools/stanc_embed/install_overlay.sh native deps/stanc3-src
           (cd deps/stanc3-src &&
            eval "$(opam env --switch=stancjs)" &&
            dune build --profile release \
              src/stanli_stancjs/stanli_stancjs.bc.js \
-             src/stanli_stancjs/stanli_compiler_cli.exe)
+             src/stanc_embed/stanli_compiler_cli.exe)
           cp deps/stanc3-src/_build/default/src/stanli_stancjs/stanli_stancjs.bc.js \
             deps/stanc3/stanli-compiler.js
-          cp deps/stanc3-src/_build/default/src/stanli_stancjs/stanli_compiler_cli.exe \
-            deps/stanc3/stanli_compiler_cli
-          chmod +x deps/stanc3/stanli_compiler_cli
+          cp deps/stanc3-src/_build/default/src/stanc_embed/stanli_compiler_cli.exe \
+            deps/stanc3/stanli-compile
+          chmod +x deps/stanc3/stanli-compile
           source tools/stanc_embed/provenance.sh
           stanli_stancjs_expected_stamp "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" \
             stancjs > deps/stanc3/stanli-compiler.js.stamp
-          cp deps/stanc3/stanli-compiler.js.stamp \
-            deps/stanc3/stanli_compiler_cli.stamp
+          stanc_embed_expected_stamp "$STANC3_SRC_SHA" \
+            stancjs > deps/stanc3/stanli-compile.stamp
         env:
           OPAMYES: '1'
 
@@ -3306,8 +3307,8 @@ jobs:
           source tools/stanc_embed/provenance.sh
           stanli_stancjs_artifact_matches deps/stanc3/stanli-compiler.js \
             "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" stancjs
-          stanli_stancjs_artifact_matches deps/stanc3/stanli_compiler_cli \
-            "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" stancjs
+          stanc_embed_artifact_matches deps/stanc3/stanli-compile \
+            "$STANC3_SRC_SHA" stancjs
           cat deps/stanc3/stanli-compiler.js.stamp
 
       - name: Native and JavaScript compilers emit identical bytes
@@ -3315,7 +3316,7 @@ jobs:
           {
             node tests/test_portable_stancjs.cjs \
               deps/stanc3/stanli-compiler.js \
-              deps/stanc3/stanli_compiler_cli
+              deps/stanc3/stanli-compile
             node tests/test_worker_compiler.cjs js/worker.js \
               deps/stanc3/stanli-compiler.js
             wc -c deps/stanc3/stanli-compiler.js
@@ -3334,8 +3335,8 @@ jobs:
           mkdir -p browser-dist
           cp deps/stanc3/stanli-compiler.js \
             deps/stanc3/stanli-compiler.js.stamp \
-            deps/stanc3/stanli_compiler_cli \
-            deps/stanc3/stanli_compiler_cli.stamp browser-dist/
+            deps/stanc3/stanli-compile \
+            deps/stanc3/stanli-compile.stamp browser-dist/
 
       - uses: actions/upload-artifact@v4
         with:

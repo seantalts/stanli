@@ -30,6 +30,7 @@
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
+#include "stanlir_passes_internal.hpp"
 
 #include <cstdint>
 
@@ -71,23 +72,40 @@ class ModelPipeline {
   }
 
   bool hoist_and_spec() {
-    return pass_loop_data_hoist_and_spec(m_, fn_, opt_, nullptr,
-                                         &hoist_table_bytes_,
-                                         &hoist_eval_ops_) > 0;
+    pass_detail::StagedLoopEvalOptions sopt;
+    sopt.hoist_and_spec = true;
+    return pass_detail::run_staged_loop_partial_eval(m_, fn_, opt_, sopt,
+                                                     &prep_budget_)
+               .hoist_and_spec_rewrites > 0;
+  }
+
+  bool partition_data_selects() {
+    pass_detail::StagedLoopEvalOptions sopt;
+    sopt.partition_selects = true;
+    return pass_detail::run_staged_loop_partial_eval(m_, fn_, opt_, sopt,
+                                                     &prep_budget_)
+               .partition_rewrites > 0;
   }
 
   bool fold_loop_target_terms() {
-    return pass_fold_loop_target_terms(m_, fn_, opt_, nullptr,
-                                       &hoist_eval_ops_) > 0;
+    pass_detail::StagedLoopEvalOptions sopt;
+    sopt.fold_target_terms = true;
+    sopt.fold_carried_add_inv = true;
+    sopt.fold_bool_or = true;
+    return pass_detail::run_staged_loop_partial_eval(m_, fn_, opt_, sopt,
+                                                     &prep_budget_)
+               .target_fold_rewrites > 0;
   }
 
   // 2. Prep-Data.
   void prep_data() {
-    pass_loop_data_tables(m_, fn_, opt_);
+    pass_detail::loop_data_tables_with_budget(m_, fn_, opt_, {}, nullptr,
+                                              &prep_budget_);
     stage("loop_data_tables");
     if (hoist_and_spec()) {
       stage("loop_data_hoist_and_spec");
-      pass_loop_data_tables(m_, fn_, opt_);
+      pass_detail::loop_data_tables_with_budget(m_, fn_, opt_, {}, nullptr,
+                                                &prep_budget_);
       stage("loop_data_tables_post_hoist");
     }
   }
@@ -152,7 +170,7 @@ class ModelPipeline {
     pass_const_fold_and_licm(m_, fn_, opt_);
     pass_dce_and_cleanup(m_, fn_);
     stage("licm_post_stdlib_hoist");
-    if (pass_partition_data_select_loops(m_, fn_, opt_) > 0) {
+    if (partition_data_selects()) {
       stage("partition_data_select_loops");
       pass_cse(m_, fn_, opt_);
       pass_dce_and_cleanup(m_, fn_);
@@ -197,8 +215,7 @@ class ModelPipeline {
   const uint32_t fn_;
   const ModelPasses& passes_;
   PassOptions opt_;
-  int64_t hoist_table_bytes_ = 0;
-  int64_t hoist_eval_ops_ = 0;
+  pass_detail::PrepEvalBudget prep_budget_;
 };
 
 }  // namespace

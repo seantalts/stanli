@@ -479,7 +479,10 @@ void dynamic_slice_bwd(KernelCtx& ctx) {
 //   variant 3/4/5: 2-input tiled gather where in[1] is the scalar tile offset
 //                  `off` into idata (variant 4 has no adjacent duplicates;
 //                  variant 5 forces compensated scatter_add).
-BackwardPrimalReads gather_primal_reads(uint8_t variant) {
+BackwardPrimalReads gather_primal_reads(uint8_t variant, uint8_t in_active,
+                                        int n_in) {
+  (void)in_active;
+  (void)n_in;
   if (variant >= 3 && variant <= 5) return {0x2, 0};
   return {0, 0};
 }
@@ -643,7 +646,8 @@ void set_slice_strided_bwd(KernelCtx& ctx) {
 // static library dropped by the linker.
 void register_elementwise_kernels() {
   register_kernel(OP_ADD_N, Kernel{add_n_fwd, add_n_bwd, nullptr});
-  register_kernel(OP_MATVEC, Kernel{matvec_fwd, matvec_bwd, nullptr});
+  register_kernel(OP_MATVEC, Kernel{matvec_fwd, matvec_bwd, nullptr, nullptr,
+                                    backward_reads_bilinear});
   register_kernel(OP_SUM_VEC, Kernel{sum_vec_fwd, sum_vec_bwd, nullptr});
   register_kernel(OP_SEGMENT_SUM,
                   Kernel{segment_sum_fwd, segment_sum_bwd, nullptr});

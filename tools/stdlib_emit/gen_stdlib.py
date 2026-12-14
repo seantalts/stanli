@@ -120,13 +120,13 @@ def arg_names(fam, mask):
 # ------------------------------------------------------- lowering a probe
 
 def probe_tool():
-    named = os.environ.get("STANLI_VECTORIZE_PROBE")
+    named = os.environ.get("STANLI_COMPILE")
     if named:
         return pathlib.Path(named)
     out = subprocess.check_output(
         ["bash", "-c", "source tools/stanc_embed/provenance.sh && stanc_embed_dir"],
         cwd=REPO, text=True).strip()
-    return pathlib.Path(out) / "stanli-vectorize-probe"
+    return pathlib.Path(out) / "stanli-compile"
 
 
 def probe(fam, env, *what):
@@ -1377,7 +1377,7 @@ def emit_family_core(fam, env, n_elems=128, int_data=None, fn_name=None):
         "\n".join(decls_p) + "\n}\nmodel {\n" +
         f"  for (stanli_i in 1:stanli_N) target += {fam['name']}({call});\n}}\n")
     sexp = work / f"core_{fam['base']}.sexp"
-    subprocess.run([str(tool), "--vectorize-loops", "off", "--output",
+    subprocess.run([str(tool), "--passes", "o1,-vectorize_loops", "--output",
                     str(sexp), str(stan)], check=True)
     dj = work / f"core_{fam['base']}.json"
     d = {"stanli_N": n_elems}

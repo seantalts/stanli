@@ -348,23 +348,40 @@ void special_ew_bwd(KernelCtx& ctx) {
   }
 }
 
+BackwardPrimalReads reduce_rows_primal_reads(uint8_t variant, uint8_t in_active,
+                                             int n_in) {
+  (void)in_active;
+  (void)n_in;
+  if (variant == static_cast<uint8_t>(ir::ReduceOp::Sum))
+    return BackwardPrimalReads{0, 0};
+  return BackwardPrimalReads{};
+}
+
+BackwardPrimalReads special_binary_primal_reads(uint8_t variant,
+                                                uint8_t in_active, int n_in) {
+  (void)variant;
+  if (n_in != 2) return BackwardPrimalReads{};
+  return BackwardPrimalReads{static_cast<uint8_t>(in_active ? 3u : 0u), 0};
+}
+
 }  // namespace
 
 void register_mixture_kernels() {
   register_kernel(OP_SPECIAL_ELEMENTWISE,
                   Kernel{special_ew_fwd, special_ew_bwd, nullptr});
   register_kernel(OP_LOG_SUM_EXP, Kernel{lse_fwd, lse_bwd, lse_scratch});
-  Kernel reduce_rows{reduce_rows_fwd, reduce_rows_bwd, nullptr};
+  Kernel reduce_rows{reduce_rows_fwd, reduce_rows_bwd, nullptr, nullptr,
+                     reduce_rows_primal_reads};
   reduce_rows.row_cost = reduce_rows_cost;
   register_kernel(OP_REDUCE_ROWS, reduce_rows);
-  register_kernel(
-      OP_LSE2,
-      Kernel{special_binary_fwd<STANLI_JIT_SPECIAL_LOG_SUM_EXP>,
-             special_binary_bwd<STANLI_JIT_SPECIAL_LOG_SUM_EXP>, nullptr});
-  register_kernel(
-      OP_LOG_DIFF_EXP,
-      Kernel{special_binary_fwd<STANLI_JIT_SPECIAL_LOG_DIFF_EXP>,
-             special_binary_bwd<STANLI_JIT_SPECIAL_LOG_DIFF_EXP>, nullptr});
+  register_kernel(OP_LSE2,
+                  Kernel{special_binary_fwd<STANLI_JIT_SPECIAL_LOG_SUM_EXP>,
+                         special_binary_bwd<STANLI_JIT_SPECIAL_LOG_SUM_EXP>,
+                         nullptr, nullptr, special_binary_primal_reads});
+  register_kernel(OP_LOG_DIFF_EXP,
+                  Kernel{special_binary_fwd<STANLI_JIT_SPECIAL_LOG_DIFF_EXP>,
+                         special_binary_bwd<STANLI_JIT_SPECIAL_LOG_DIFF_EXP>,
+                         nullptr, nullptr, special_binary_primal_reads});
 }
 
 }  // namespace stanli

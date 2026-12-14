@@ -27,7 +27,7 @@ import time
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "harnesses"))
-from corpus_bench import (PhaseFailure, Runner, VECTORIZE_PROBE,  # noqa: E402
+from corpus_bench import (PhaseFailure, Runner, STANLI_COMPILE,  # noqa: E402
                           parse_timing)
 from corpus_inventory import corpus_cases, materialize_data  # noqa: E402
 
@@ -104,8 +104,8 @@ def main():
                                       directory / "data.json")
             source.write_bytes(case.source.read_bytes())
             shutil.copyfile(materialize_data(case, directory), data_json)
-            runner.require(f"{name}/mir", [VECTORIZE_PROBE, "--vectorize-loops", "on",
-                                           "--output", mir, source], args.timeout)
+            runner.require(f"{name}/mir", [STANLI_COMPILE, "--output", mir, source],
+                           args.timeout)
             for round_index in range(args.rounds):
                 order = rotation(names, round_index)
                 record["orders"].append(order)

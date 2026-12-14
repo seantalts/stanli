@@ -6,8 +6,8 @@
 Each .stanfunctions file under runtime/stdlib/matrix, scalar and special
 (runtime/stdlib/README.md describes the layout) compiles to its own
 program, together with the files of common/ and special/ whose functions it
-calls, with the build's pinned stanc pipeline (the embedded stanc's
-vectorize probe with --stdlib, and the shipping passes). The binary payloads
+calls, with the build's pinned stanc pipeline (`stanli-compile --stdlib`,
+which runs the shipping passes). The binary payloads
 of their portable MIR, unchanged, follow one another as the bytes of a C++
 array initializer in runtime/stdlib/gen/stdlib_mir.inc (the base64 envelope
 would take a third more space in the library). stdlib_names.inc beside it
@@ -106,8 +106,8 @@ def compile_program(tool, root, rel, files):
     stan.write_text("functions {\n" +
                     "".join(f"#include {f}\n" for f in files) + "}\n")
     out = stan.with_suffix(".mir")
-    subprocess.run([str(tool), "--vectorize-loops", "on", "--stdlib",
-                    "--output", str(out), str(stan)], check=True)
+    subprocess.run([str(tool), "--stdlib", "--output", str(out), str(stan)],
+                   check=True)
     text = out.read_text()
     if not text.startswith("STANLI6:"):
         sys.exit(f"gen_stdlib_mir: {rel}: not portable MIR")
@@ -136,7 +136,7 @@ def main():
     tool = probe_tool()
     if not tool.is_file():
         sys.exit(f"gen_stdlib_mir: no compiler at {tool}; build the "
-                 "embedded stanc or set STANLI_VECTORIZE_PROBE")
+                 "embedded stanc or set STANLI_COMPILE")
     files = sources()
     defs = {f: definitions(f) for f in files}
     # Every function, for what a program includes; the kept ones, for

@@ -142,8 +142,8 @@ if [ "$WANT_EMBED" = 1 ]; then
   EMBED_DIR=$(stanc_embed_dir)
   if stanc_embed_artifact_matches "$EMBED_DIR/stanc_embed.o" \
        "$STANC3_SRC_SHA" &&
-     [ -x "$EMBED_DIR/stanli-vectorize-probe" ] &&
-     stanc_embed_artifact_matches "$EMBED_DIR/stanli-vectorize-probe" \
+     [ -x "$EMBED_DIR/stanli-compile" ] &&
+     stanc_embed_artifact_matches "$EMBED_DIR/stanli-compile" \
        "$STANC3_SRC_SHA"; then
     echo "embedded compiler artifacts match the source and producer inputs"
   else
@@ -152,14 +152,14 @@ if [ "$WANT_EMBED" = 1 ]; then
   fi
 else
   step "building stanli-compile for the non-embedded tools"
-  # Build only the native CLI target; the JS overlay's default alias also
-  # builds JavaScript and needs js_of_ocaml. Dune handles incremental rebuilds.
-  tools/stanc_embed/install_overlay.sh js deps/stanc3-src
+  # Build only the native CLI target from the native overlay. Dune handles
+  # incremental rebuilds.
+  tools/stanc_embed/install_overlay.sh native deps/stanc3-src
   (cd deps/stanc3-src &&
    opam exec --switch="$OPAM_SWITCH" -- dune build -j "$BUILD_JOBS" \
-     --profile release src/stanli_stancjs/stanli_compiler_cli.exe)
+     --profile release src/stanc_embed/stanli_compiler_cli.exe)
   install -m 755 \
-    deps/stanc3-src/_build/default/src/stanli_stancjs/stanli_compiler_cli.exe \
+    deps/stanc3-src/_build/default/src/stanc_embed/stanli_compiler_cli.exe \
     "deps/stanc3/stanli-compile$EXE_SUFFIX"
 fi
 

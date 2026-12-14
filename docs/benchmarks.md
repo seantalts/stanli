@@ -748,7 +748,7 @@ its CmdStan, Stan or Stan Math head, its tracked files or its `bin/stanc`.
 that you used it.
 
 `--stanc` (alias `--cmdstan-stanc`) and `--stancflags` choose CmdStan's
-compiler. Stanli uses the `stanli-vectorize-probe` in
+compiler. Stanli uses `stanli-compile` in
 `deps/stanc3/embed/<key>/`. `--resume` requires identical sources, inputs,
 binaries and settings. When a command times out, the harness kills its
 process group. A timeout never counts as a completed measurement.

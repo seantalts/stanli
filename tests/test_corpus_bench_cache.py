@@ -38,7 +38,7 @@ def fake_args(root, **changes):
 
 def fake_expected():
     return dict(
-        executables=dict(bench="bench", vectorize_probe="probe", stanc="stanc-sha"),
+        executables=dict(bench="bench", stanli_compile="compiler", stanc="stanc-sha"),
         sources={"harnesses/corpus_bench.py": "harness", "tools/bench_grad.cpp": "grad",
                  "tools/bench_cmdstan_grad.cpp": "driver", "tools/benchmark_timer.hpp": "timer"},
         toolchains=dict(cmdstan={"head": "c", "tracked_diff_sha256": "cd"},
@@ -514,7 +514,7 @@ class MainWiringTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = pathlib.Path(self.temp.name)
-        for name in ("bench", "stanc", "probe"):
+        for name in ("bench", "stanc", "stanli-compile"):
             (self.root / name).write_text(name)
         for name in ("cmdstan", "pdb", "home"):
             (self.root / name).mkdir()
@@ -577,7 +577,7 @@ class MainWiringTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             status = corpus_bench.main([str(self.root / "cmdstan"), str(self.root / "pdb"),
                 str(self.root / output), "--stanc", str(self.root / "stanc"),
-                "--bench", str(self.root / "bench"), "--vectorize-probe", str(self.root / "probe"),
+                "--bench", str(self.root / "bench"), "--stanli-compile", str(self.root / "stanli-compile"),
                 *extra])
         return status, pathlib.Path(str(self.root / output) + ".run")
 
@@ -896,7 +896,7 @@ class CacheKeyTests(unittest.TestCase):
     def test_stanli_side_and_worktree_paths_do_not_change_the_key(self):
         base = self.key()
         expected = fake_expected()
-        expected["executables"].update(bench="new-bench", vectorize_probe="new-probe")
+        expected["executables"].update(bench="new-bench", stanli_compile="new-compiler")
         expected["sources"].update({"harnesses/corpus_bench.py": "edited",
                                     "tools/bench_grad.cpp": "edited"})
         expected["toolchains"]["stanli_math"]["head"] = "elsewhere"

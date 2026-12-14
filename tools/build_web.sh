@@ -47,11 +47,15 @@ tools/with_retry.sh git -C "$STANC3_SRC" fetch -q origin "$STANC3_SRC_SHA"
 git -C "$STANC3_SRC" cat-file -e "${STANC3_SRC_SHA}^{commit}"
 
 PORTABLE_STANCJS=deps/stanc3/stanli-compiler.js
-PORTABLE_CLI=deps/stanc3/stanli_compiler_cli
+PORTABLE_CLI=$(stanc_embed_dir)/stanli-compile
+if [ ! -x "$PORTABLE_CLI" ] ||
+   ! stanc_embed_artifact_matches "$PORTABLE_CLI"        "$STANC3_SRC_SHA" "$OPAM_SWITCH"; then
+  PORTABLE_CLI=deps/stanc3/stanli-compile
+fi
 if stanli_stancjs_artifact_matches "$PORTABLE_STANCJS" \
      "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" "$OPAM_SWITCH" &&
-   stanli_stancjs_artifact_matches "$PORTABLE_CLI" \
-     "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" "$OPAM_SWITCH"; then
+   stanc_embed_artifact_matches "$PORTABLE_CLI" \
+     "$STANC3_SRC_SHA" "$OPAM_SWITCH"; then
   echo "browser compiler artifacts match the configured sources"
 else
   echo "building the browser compiler from $STANC3_SRC_SHA"
@@ -59,6 +63,7 @@ else
   STANCJS_WORKTREE="$STANCJS_TMP_ROOT/source"
   PORTABLE_STANCJS_TMP="${PORTABLE_STANCJS}.tmp.$$"
   PORTABLE_STANCJS_STAMP_TMP="${PORTABLE_STANCJS}.stamp.tmp.$$"
+  PORTABLE_CLI=deps/stanc3/stanli-compile
   PORTABLE_CLI_TMP="${PORTABLE_CLI}.tmp.$$"
   PORTABLE_CLI_STAMP_TMP="${PORTABLE_CLI}.stamp.tmp.$$"
   cleanup_stancjs() {
@@ -79,21 +84,23 @@ else
   )
   mkdir -p deps/stanc3
   tools/stanc_embed/install_overlay.sh js "$STANCJS_WORKTREE"
+  tools/stanc_embed/install_overlay.sh native "$STANCJS_WORKTREE"
   (
     cd "$STANCJS_WORKTREE"
     eval "$(opam env --switch="$OPAM_SWITCH")"
     dune build -j "$BUILD_JOBS" --profile release \
       src/stanli_stancjs/stanli_stancjs.bc.js \
-      src/stanli_stancjs/stanli_compiler_cli.exe
+      src/stanc_embed/stanli_compiler_cli.exe
   )
   cp "$STANCJS_WORKTREE/_build/default/src/stanli_stancjs/stanli_stancjs.bc.js" \
     "$PORTABLE_STANCJS_TMP"
-  cp "$STANCJS_WORKTREE/_build/default/src/stanli_stancjs/stanli_compiler_cli.exe" \
+  cp "$STANCJS_WORKTREE/_build/default/src/stanc_embed/stanli_compiler_cli.exe" \
     "$PORTABLE_CLI_TMP"
   chmod +x "$PORTABLE_CLI_TMP"
   stanli_stancjs_expected_stamp "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" \
     "$OPAM_SWITCH" > "$PORTABLE_STANCJS_STAMP_TMP"
-  cp "$PORTABLE_STANCJS_STAMP_TMP" "$PORTABLE_CLI_STAMP_TMP"
+  stanc_embed_expected_stamp "$STANC3_SRC_SHA" \
+    "$OPAM_SWITCH" > "$PORTABLE_CLI_STAMP_TMP"
   mv -f "$PORTABLE_STANCJS_TMP" "$PORTABLE_STANCJS"
   mv -f "$PORTABLE_STANCJS_STAMP_TMP" "${PORTABLE_STANCJS}.stamp"
   mv -f "$PORTABLE_CLI_TMP" "$PORTABLE_CLI"

@@ -1,16 +1,16 @@
 open Middle
 
-let compile ?(passes = Stanli_pipeline.default_pass_selection)
+let compile ?(passes = Stanli_pipeline.Shipping)
     ?(prune_unused_sections = true) ?(model_only = false) ?(cache_signatures = true) code =
   match
-    Stanli_pipeline.compile_mir_with_passes ~passes ~prune_unused_sections ~model_only ~cache_signatures
+    Stanli_pipeline.compile_mir ~passes ~prune_unused_sections ~model_only ~cache_signatures
       ~model_name:"pass_selection_test" code
   with
   | {result= Ok mir; _} -> mir
   | {result= Error _; _} -> failwith "Stan source did not compile"
 
 let passes vectorize_loops =
-  {Stanli_pipeline.default_pass_selection with vectorize_loops}
+  Stanli_pipeline.Only {Stanli_pipeline.production_settings with vectorize_loops}
 
 let compile_portable code =
   match
@@ -43,7 +43,7 @@ let compile_upstream_o0 code =
 let encode mir = Portable_mir.encode mir
 
 let compile_result ~passes code =
-  Stanli_pipeline.compile_mir_with_passes ~passes
+  Stanli_pipeline.compile_mir ~passes
     ~model_name:"pass_selection_test" code
 
 let compile_o0 code =
@@ -360,9 +360,10 @@ let partial_eval_integer_test () =
   |} in
   let mir =
     match
-      Stanli_pipeline.compile_mir_with_passes
+      Stanli_pipeline.compile_mir
         ~passes:
-          {Stanli_pipeline.default_pass_selection with partial_evaluation= true}
+          (Stanli_pipeline.Only
+             {Stanli_pipeline.production_settings with partial_evaluation= true})
         ~model_name:"partial_eval_int" code
     with
     | {result= Ok mir; _} -> mir
@@ -376,9 +377,9 @@ let partial_eval_integer_test () =
   let rec stmt (s : Stmt.Located.t) =
     Stmt.Pattern.fold (fun found e -> found || int_fma e)
       (fun found s -> found || stmt s) false s.pattern in
-  require (has_call "fma" mir) "fast_math=true did not fuse a real multiply-add";
+  require (has_call "fma" mir) "partial_evaluation=true did not fuse a real multiply-add";
   require (not (List.exists stmt mir.Program.log_prob))
-    "fast_math=true turned an integer index into a real fma"
+    "partial_evaluation=true turned an integer index into a real fma"
 
 (* Partial evaluation must not rewrite an expression into one that throws for
    inputs the original accepts, that computes something else, or that skips a
@@ -400,9 +401,10 @@ let partial_eval_domain_test () =
   |} in
   let mir =
     match
-      Stanli_pipeline.compile_mir_with_passes
+      Stanli_pipeline.compile_mir
         ~passes:
-          {Stanli_pipeline.default_pass_selection with partial_evaluation= true}
+          (Stanli_pipeline.Only
+             {Stanli_pipeline.production_settings with partial_evaluation= true})
         ~model_name:"partial_eval_domain" code
     with
     | {result= Ok mir; _} -> mir
@@ -433,7 +435,7 @@ let partial_eval_domain_test () =
     @ if anywhere indexes_slice then []
       else ["dropped the bounds check of an index into a slice"] in
   require (problems = [])
-    ("fast_math=true " ^ String.concat "; " problems)
+    ("partial_evaluation=true " ^ String.concat "; " problems)
 
 let () =
   let builtin_sets = Lazy.force Stan_math_signatures.lazy_signatures_alist in
@@ -450,8 +452,7 @@ let () =
   partial_eval_domain_test ();
   tuple_tests ();
   List.iter (fun code ->
-      match (Stanli_pipeline.compile_mir_with_passes
-        ~passes:Stanli_pipeline.default_pass_selection ~model_name:"undefined" code).result with
+      match (Stanli_pipeline.compile_mir ~model_name:"undefined" code).result with
       | Error (Stanli_pipeline.Frontend_error _) -> ()
       | _ -> failwith "undefined user function escaped the lazy environment scan")
     [ "functions { real f(real x); } model {}"
@@ -528,7 +529,8 @@ let () =
       let upstream_bytes =
         encode
           (compile_upstream
-             ~settings:(Stanli_pipeline.production_settings (passes false))
+             ~settings:
+               {Stanli_pipeline.production_settings with vectorize_loops= false}
              code) in
       require
         (String.equal pass_off_bytes upstream_bytes)
@@ -1082,7 +1084,7 @@ let tuple_phase_a_tests () =
   | Error _ -> failwith "promotion model did not compile")
     [ (fun code -> Stanli_pipeline.compile_mir ~passes:No_passes
                      ~model_name:"pass_selection_test" code)
-    ; compile_result ~passes:Stanli_pipeline.default_pass_selection ];
+    ; compile_result ~passes:Stanli_pipeline.Shipping ];
   (* A statement Phase A cannot rewrite: a check of a whole tuple. Over a
      split tuple it names the variable; over a tuple expression it is left
      for the runtime to refuse. *)
@@ -1203,6 +1205,23 @@ let pass_override_tests () =
   require
     (count_log_prob_fors inlined = 1)
     "function_inlining alone vectorized or unrolled the loop";
+  let no_vec = mir (parse_passes "o1,-vectorize_loops") in
+  require
+    (count_log_prob_fors no_vec = 1)
+    "o1,-vectorize_loops still vectorized the loop";
+  require
+    (String.equal (encode no_vec) (encode (compile ~passes:(passes false) code)))
+    "o1,-vectorize_loops differs from production_settings with vectorize_loops=false";
+  let o1_with_inline = mir (parse_passes "o1,function_inlining") in
+  require
+    (not (has_user_call "sq" o1_with_inline))
+    "o1,function_inlining did not inline the user function";
+  (match Stanli_pipeline.parse_pass_override "o1,-bogus" with
+   | Ok _ -> failwith "an unknown negated pass name was accepted"
+   | Error _ -> ());
+  (match Stanli_pipeline.parse_pass_override "o1,-preserve_stability" with
+   | Ok _ -> failwith "o1,-preserve_stability was accepted"
+   | Error _ -> ());
   match Stanli_pipeline.parse_pass_override "function_inlining,bogus" with
   | Ok _ -> failwith "an unknown pass name was accepted"
   | Error message ->

@@ -67,50 +67,16 @@ namespace ir {
 namespace {
 
 // A construct outside what this lowerer covers. The caller keeps its other
-// path; nothing about the model is wrong.
+// path; nothing about the model is wrong. Carries the innermost rolled loop,
+// int-loop mark, and version statement captured at the throw site so refusal
+// handling requires no thread-local side channels.
 struct Refuse {
   std::string why;
+  const mir::Stmt* refused_loop = nullptr;
+  size_t refused_mark = 0;
+  const mir::Stmt* version_stmt = nullptr;
 };
-// The innermost rolled loop that a whole-model lowering is inside
-// (Lowerer::rolled_for), and the one that was open when the last refusal
-// was thrown. A whole model rolls its loops first; a refusal inside one
-// means its body may need the loop variable as a compile-time integer, so
-// lower_model lowers again with that loop unrolled.
-thread_local const mir::Stmt* t_rolled_loop = nullptr;
-thread_local const mir::Stmt* t_refused_loop = nullptr;
-// The rolled loops, in lowering order, after which an integer that was
-// known before them is not: a refusal outside every rolled loop may come
-// from such an integer used as a size or an index.
-// Function-local static thread_local (rather than namespace-scope
-// thread_local) avoids Clang's synthetic _ZTW TLS-init wrapper, which under
-// Emscripten -fwasm-exceptions omits the LLVM "funclet" operand bundle when
-// referenced inside a catch block and causes WasmEHPrepare to turn the catch
-// handler into `unreachable`.
-std::vector<const mir::Stmt*>& t_int_loops() {
-  static thread_local std::vector<const mir::Stmt*> loops;
-  return loops;
-}
-// The size of t_int_loops() when t_rolled_loop began, and its value at the
-// last refusal: the loops after it in t_int_loops() are nested in the
-// refused loop, and ran to the end before the refusal.
-thread_local size_t t_rolled_mark = 0;
-thread_local size_t t_refused_mark = 0;
-// The statements being lowered, outermost first, as their original
-// statements (Lowerer::origin), and the statement that the last refusal
-// asks to version (Lowerer::version_stmt): a refusal for an integer that
-// is not known names the innermost statement on this stack with a
-// conditional integer that version_stmt can split on.
-std::vector<const mir::Stmt*>& t_stmt_stack() {
-  static thread_local std::vector<const mir::Stmt*> stack;
-  return stack;
-}
-thread_local const mir::Stmt* t_version_stmt = nullptr;
-[[noreturn]] void refuse(std::string why, const mir::Stmt* version = nullptr) {
-  t_refused_loop = t_rolled_loop;
-  t_refused_mark = t_rolled_mark;
-  t_version_stmt = version;
-  throw Refuse{std::move(why)};
-}
+[[noreturn]] void refuse(std::string why) { throw Refuse{std::move(why)}; }
 
 // The first whole assignment to a container whose size is not known yet:
 // an outer name of deferred size (MirIslandOptions::deferred_outer), or a
@@ -809,8 +775,34 @@ class Lowerer {
   // for_stmt adds a loop that it unrolls after a refusal (LoopSnapshot).
   std::set<const mir::Stmt*>* unroll_loops_ = nullptr;
   // Whole models: the statements that version_stmt splits, which a refusal
-  // for an integer that is not known named.
-  const std::set<const mir::Stmt*>* version_stmts_ = nullptr;
+  // for an integer that is not known named. for_stmt adds one locally when
+  // retrying a rolled loop from a LoopSnapshot.
+  std::set<const mir::Stmt*>* version_stmts_ = nullptr;
+  // The innermost rolled loop currently being lowered (for_stmt), and the
+  // size of int_loops_ when it began: loops pushed after rolled_mark_ are
+  // nested in rolled_loop_ and ran to completion before a refusal.
+  const mir::Stmt* rolled_loop_ = nullptr;
+  size_t rolled_mark_ = 0;
+  // Rolled loops, in lowering order, after which a previously known integer
+  // became unknown: a refusal may come from such an integer used as an extent
+  // or index.
+  std::vector<const mir::Stmt*> int_loops_;
+  // Statements currently being lowered, outermost first (as origin(&s)).
+  // `stable` is false inside temporary MIR copies (e.g. check-only function
+  // prefixes) whose Stmt* pointers are destroyed on unwind.
+  struct StmtFrame {
+    const mir::Stmt* stmt = nullptr;
+    bool stable = true;
+  };
+  std::vector<StmtFrame> stmt_stack_;
+  int temp_mir_depth_ = 0;
+  // Original statements lowered so far, used to check whether a statement
+  // chosen for versioning was already lowered before a LoopSnapshot.
+  std::vector<const mir::Stmt*> seen_stmts_;
+  [[noreturn]] void refuse(std::string why,
+                           const mir::Stmt* version = nullptr) const {
+    throw Refuse{std::move(why), rolled_loop_, rolled_mark_, version};
+  }
   // The statement that each lowered copy of a statement (version_extent,
   // version_stmt) was made from, so that a retry names the same statement
   // whichever copy refused.
@@ -819,8 +811,10 @@ class Lowerer {
     const auto found = origin_.find(s);
     return found == origin_.end() ? s : found->second;
   }
+  std::vector<const mir::Stmt*> origin_log_;
   void map_origin(const mir::Stmt& copy, const mir::Stmt& from) {
-    origin_[&copy] = origin(&from);
+    if (origin_.emplace(&copy, origin(&from)).second)
+      origin_log_.push_back(&copy);
     for (size_t k = 0; k < copy.body.size() && k < from.body.size(); ++k)
       map_origin(copy.body[k], from.body[k]);
   }
@@ -993,6 +987,7 @@ class Lowerer {
   void rolled_for(const mir::Stmt& s, const Val& lo, const Val& hi);
   void compensated_for(const mir::Stmt& s, const Val& lo, const Val& hi);
   void while_loop(const mir::Stmt* for_stmt, const mir::Stmt& body,
+                  const std::vector<mir::Stmt>& source_body,
                   const mir::Expr* cond, const Val* lo);
   std::vector<std::string> carried_names(const mir::Stmt& body);
 
@@ -1337,13 +1332,14 @@ class Lowerer {
     RegionId reject_region;
     bool track_target = false, compensate_next_loop = false;
     bool roll_next_loop = false, iter_terms = false, prebinding = false;
-    // The refusal state (t_*) at the loop.
-    size_t int_loops = 0, refused_mark = 0;
-    const mir::Stmt* refused_loop = nullptr;
-    const mir::Stmt* version = nullptr;
+    // Lowerer loop/statement/versioning logs and deferred/Jacobian state.
+    size_t int_loops = 0, seen_stmts = 0;
+    size_t versioned_stmts = 0, versioned_lists = 0, origin_log = 0;
+    std::string last_deferred;
+    bool jacobian_terms = false;
   };
   LoopSnapshot take_snapshot();
-  void restore_snapshot(LoopSnapshot& at);
+  void restore_snapshot(const LoopSnapshot& at);
   // LoopSnapshots taken and not yet released.
   int open_snapshots_ = 0;
   // The loops that stayed rolled, in order: a loop that refuses after
@@ -2177,7 +2173,9 @@ void Lowerer::for_stmt(const mir::Stmt& s) {
   // elsewhere, and no enclosing runtime If or try_int could see the
   // refusal or the restored scopes.
   const mir::Stmt* const self = origin(&s);
-  const bool known_trips = roll_first_ && lo.known && hi.known && !moving_bound;
+  const bool stable_loop = temp_mir_depth_ == 0;
+  const bool known_trips =
+      roll_first_ && stable_loop && lo.known && hi.known && !moving_bound;
   struct Open {
     Lowerer& L;
     std::optional<LoopSnapshot> at;
@@ -2187,8 +2185,12 @@ void Lowerer::for_stmt(const mir::Stmt& s) {
       if (--L.open_snapshots_ == 0) L.value_set_log_.clear();
     }
   } open{*this, std::nullopt};
+  const bool self_active_earlier =
+      stmt_stack_.size() > 1 &&
+      std::any_of(stmt_stack_.begin(), stmt_stack_.end() - 1,
+                  [self](const StmtFrame& f) { return f.stmt == self; });
   if (known_trips && unroll_loops_ && runtime_ifs_ == 0 &&
-      refusal_catchers_ == 0 &&
+      refusal_catchers_ == 0 && !self_active_earlier &&
       std::find(rolled_.begin(), rolled_.end(), self) == rolled_.end()) {
     const int64_t trips =
         std::max<int64_t>(0, (int64_t)hi.kv[0] - (int64_t)lo.kv[0] + 1);
@@ -2198,54 +2200,95 @@ void Lowerer::for_stmt(const mir::Stmt& s) {
     }
   }
   struct Restore {
+    Lowerer& L;
     const mir::Stmt* loop;
     size_t mark;
     ~Restore() {
-      t_rolled_loop = loop;
-      t_rolled_mark = mark;
+      L.rolled_loop_ = loop;
+      L.rolled_mark_ = mark;
     }
-  } restore{t_rolled_loop, t_rolled_mark};
+  } restore{*this, rolled_loop_, rolled_mark_};
   struct KeepOutcomes {
     bool& flag;
     bool saved;
     ~KeepOutcomes() { flag = saved; }
   } keep_outcomes{rolled_outcomes_, rolled_outcomes_};
+  bool outcomes_for_self = rolled_outcomes_;
   if (known_trips) {
     const int64_t trips =
         std::max<int64_t>(0, (int64_t)hi.kv[0] - (int64_t)lo.kv[0] + 1);
     std::set<std::string> seen_while;
     const bool body_while = has_while(body, funs_, &seen_while);
-    rolled_outcomes_ =
+    outcomes_for_self =
         !opts.in_write_array &&
         (body_while ||
          (carries_state(s) && trips * mir_nodes(s) >= kRolledOutcomeMin));
-    t_rolled_loop = self;
-    t_rolled_mark = t_int_loops().size();
-    // A loop that may exit early leaves its flags and results unknown
-    // after it; unrolled, known values keep them known.
-    if (exits) t_int_loops().push_back(self);
   }
-  std::optional<Refuse> caught;
-  try {
-    if (exits || moving_bound)
-      while_loop(&s, body, nullptr, &lo);
-    else
-      rolled_for(s, lo, hi);
-  } catch (const Refuse& r) {
-    caught.emplace(r);
-  }
-  if (caught) {
-    // lower_model_once's choice: a loop nested in this one that made a
-    // known integer unknown, then a statement to version, then this loop.
-    bool here = open.at && caught->why != kOverOpBudget &&
-                t_refused_loop == self && t_version_stmt == nullptr;
-    for (size_t k = t_refused_mark; here && k < t_int_loops().size(); ++k)
-      here = unroll_loops_->count(t_int_loops()[k]) != 0;
-    if (!here) throw std::move(*caught);
+  while (true) {
+    if (known_trips) {
+      rolled_outcomes_ = outcomes_for_self;
+      rolled_loop_ = self;
+      rolled_mark_ = int_loops_.size();
+      // A loop that may exit early leaves its flags and results unknown
+      // after it; unrolled, known values keep them known.
+      if (exits) int_loops_.push_back(self);
+    }
+    std::optional<Refuse> caught;
+    try {
+      if (exits || moving_bound)
+        while_loop(&s, body, s.body, nullptr, &lo);
+      else
+        rolled_for(s, lo, hi);
+    } catch (const Refuse& r) {
+      caught.emplace(r);
+    }
+    if (!caught) break;
+    if (!open.at || caught->why == kOverOpBudget ||
+        caught->refused_loop != self) {
+      throw std::move(*caught);
+    }
+    // lower_model_once's exact priority: a loop nested in this one that made
+    // a known integer unknown, then a statement to version, then this loop.
+    const mir::Stmt* nested = nullptr;
+    for (size_t k = int_loops_.size(); !nested && k-- > caught->refused_mark;)
+      if (!unroll_loops_->count(int_loops_[k])) nested = int_loops_[k];
+    auto on_stmt_stack = [&](const mir::Stmt* target) {
+      return std::any_of(
+          stmt_stack_.begin(), stmt_stack_.end(),
+          [target](const StmtFrame& f) { return f.stmt == target; });
+    };
+    if (nested && nested != self) {
+      // Handle locally only if `nested` neither stayed rolled before open.at
+      // nor is still active on stmt_stack_ (e.g. a recursive outer call);
+      // otherwise lower_model must restart so earlier uses unroll it too.
+      if (std::find(rolled_.begin(), rolled_.begin() + open.at->rolled,
+                    nested) != rolled_.begin() + open.at->rolled ||
+          on_stmt_stack(nested)) {
+        throw std::move(*caught);
+      }
+      restore_snapshot(*open.at);
+      unroll_loops_->insert(nested);
+      continue;
+    }
+    if (!nested && caught->version_stmt) {
+      const mir::Stmt* v = caught->version_stmt;
+      // Handle locally only if `v` is strictly inside `self` and was never
+      // lowered before open.at.
+      if (!version_stmts_ || version_stmts_->count(v) || on_stmt_stack(v) ||
+          std::find(seen_stmts_.begin(),
+                    seen_stmts_.begin() + open.at->seen_stmts,
+                    v) != seen_stmts_.begin() + open.at->seen_stmts) {
+        throw std::move(*caught);
+      }
+      restore_snapshot(*open.at);
+      version_stmts_->insert(v);
+      continue;
+    }
     restore_snapshot(*open.at);
     unroll_loops_->insert(self);
-    t_rolled_loop = restore.loop;
-    t_rolled_mark = restore.mark;
+    rolled_loop_ = restore.loop;
+    rolled_mark_ = restore.mark;
+    rolled_outcomes_ = keep_outcomes.saved;
     // The unrolled form that a lowering with this loop in unroll_loops_
     // takes (must_unroll above).
     const long first = (long)lo.kv[0], last = (long)hi.kv[0];
@@ -2291,14 +2334,17 @@ Lowerer::LoopSnapshot Lowerer::take_snapshot() {
   at.roll_next_loop = roll_next_loop_;
   at.iter_terms = iter_terms_;
   at.prebinding = prebinding_;
-  at.int_loops = t_int_loops().size();
-  at.refused_mark = t_refused_mark;
-  at.refused_loop = t_refused_loop;
-  at.version = t_version_stmt;
+  at.int_loops = int_loops_.size();
+  at.seen_stmts = seen_stmts_.size();
+  at.versioned_stmts = versioned_stmts_.size();
+  at.versioned_lists = versioned_lists_.size();
+  at.origin_log = origin_log_.size();
+  at.last_deferred = last_deferred_;
+  at.jacobian_terms = jacobian_terms_;
   return at;
 }
 
-void Lowerer::restore_snapshot(LoopSnapshot& at) {
+void Lowerer::restore_snapshot(const LoopSnapshot& at) {
   b_.rollback(at.module);
   const uint32_t first_value = (uint32_t)at.module.types;
   for (size_t k = value_set_log_.size(); k-- > at.value_set_log;) {
@@ -2314,16 +2360,16 @@ void Lowerer::restore_snapshot(LoopSnapshot& at) {
   data_scalars_.erase(data_scalars_.lower_bound(first_value),
                       data_scalars_.end());
   undo_scopes(at.scopes, false);
-  frames_ = std::move(at.frames);
-  results_ = std::move(at.results);
-  assigned_outer = std::move(at.assigned_outer);
-  zero_decls_ = std::move(at.zero_decls);
-  adopted_ = std::move(at.adopted);
-  decl_count_ = std::move(at.decl_count);
-  pending_formal_exprs_ = std::move(at.pending_formal_exprs);
-  jac_sum_ = std::move(at.jac_sum);
-  expr_view_ = std::move(at.expr_view);
-  reduce_sum_notice_ = std::move(at.reduce_sum_notice);
+  frames_ = at.frames;
+  results_ = at.results;
+  assigned_outer = at.assigned_outer;
+  zero_decls_ = at.zero_decls;
+  adopted_ = at.adopted;
+  decl_count_ = at.decl_count;
+  pending_formal_exprs_ = at.pending_formal_exprs;
+  jac_sum_ = at.jac_sum;
+  expr_view_ = at.expr_view;
+  reduce_sum_notice_ = at.reduce_sum_notice;
   params_in_ = at.params_in;
   rejects_ = at.rejects;
   extent_versions_ = at.extent_versions;
@@ -2340,10 +2386,15 @@ void Lowerer::restore_snapshot(LoopSnapshot& at) {
   roll_next_loop_ = at.roll_next_loop;
   iter_terms_ = at.iter_terms;
   prebinding_ = at.prebinding;
-  t_int_loops().resize(at.int_loops);
-  t_refused_mark = at.refused_mark;
-  t_refused_loop = at.refused_loop;
-  t_version_stmt = at.version;
+  int_loops_.resize(at.int_loops);
+  seen_stmts_.resize(at.seen_stmts);
+  for (size_t k = origin_log_.size(); k-- > at.origin_log;)
+    origin_.erase(origin_log_[k]);
+  origin_log_.resize(at.origin_log);
+  versioned_stmts_.resize(at.versioned_stmts);
+  versioned_lists_.resize(at.versioned_lists);
+  last_deferred_ = at.last_deferred;
+  jacobian_terms_ = at.jacobian_terms;
 }
 
 void Lowerer::unroll(const mir::Stmt& s, long k, long hi) {
@@ -2421,11 +2472,12 @@ void Lowerer::rolled_for(const mir::Stmt& s, const Val& lo, const Val& hi) {
         return ys;
       });
   rebind(outs);
-  for (const Val& before : shapes)
-    if (before.known && before.is_int) {
-      t_int_loops().push_back(origin(&s));
-      break;
-    }
+  if (temp_mir_depth_ == 0)
+    for (const Val& before : shapes)
+      if (before.known && before.is_int) {
+        int_loops_.push_back(origin(&s));
+        break;
+      }
 }
 
 // The region map's loop under compensate_terms. Each iteration adds its
@@ -2544,6 +2596,7 @@ void Lowerer::compensated_for(const mir::Stmt& s, const Val& lo,
 // whose bound may change: the condition re-reads the bound, as the C++ that
 // stanc emits does, and tests the break and return flags (Fable A1.2).
 void Lowerer::while_loop(const mir::Stmt* loop, const mir::Stmt& body,
+                         const std::vector<mir::Stmt>& source_body,
                          const mir::Expr* cond, const Val* lo) {
   push_scope();
   bind(kBreak, known_scalar(0, true), false);
@@ -2608,10 +2661,8 @@ void Lowerer::while_loop(const mir::Stmt* loop, const mir::Stmt& body,
           iv.is_int = true;
           iv.v = lookup(counter)->val.v;
           bind(loop->loopvar, iv, false);
-          stmts(body.body);
-        } else {
-          stmts(body.body);
         }
+        stmts(source_body);
         pop_scope();
         if (loop) {
           Binding* i = lookup(counter);
@@ -2659,7 +2710,7 @@ void Lowerer::while_stmt(const mir::Stmt& s) {
   mir::Stmt body;
   body.kind = mir::Stmt::SList;
   body.body = s.body;
-  while_loop(nullptr, body, &s.cond, nullptr);
+  while_loop(nullptr, body, s.body, &s.cond, nullptr);
 }
 
 void Lowerer::fold_exiting_while(const mir::Stmt& s, int64_t trip,
@@ -2693,7 +2744,7 @@ void Lowerer::fold_exiting_while(const mir::Stmt& s, int64_t trip,
   mir::Stmt body;
   body.kind = mir::Stmt::SList;
   body.body = s.body;
-  while_loop(nullptr, body, &s.cond, nullptr);
+  while_loop(nullptr, body, s.body, &s.cond, nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -2818,10 +2869,14 @@ void Lowerer::stmts(const std::vector<mir::Stmt>& list, size_t from) {
 }
 
 void Lowerer::stmt(const mir::Stmt& s) {
-  t_stmt_stack().push_back(origin(&s));
+  const mir::Stmt* const orig = origin(&s);
+  const bool stable = temp_mir_depth_ == 0;
+  stmt_stack_.push_back(StmtFrame{orig, stable});
+  if (stable) seen_stmts_.push_back(orig);
   struct PopStmt {
-    ~PopStmt() { t_stmt_stack().pop_back(); }
-  } pop_stmt;
+    std::vector<StmtFrame>& stack;
+    ~PopStmt() { stack.pop_back(); }
+  } pop_stmt{stmt_stack_};
   if (version_stmts_ && version_stmts_->count(origin(&s)) && version_stmt(s))
     return;
   switch (s.kind) {
@@ -4153,8 +4208,9 @@ std::string brief(const mir::Expr& e, int depth = 0) {
 void Lowerer::refuse_unknown_int(std::string why) {
   const mir::Stmt* version = nullptr;
   if (roll_first_ && version_stmts_)
-    for (size_t k = t_stmt_stack().size(); !version && k-- > 0;) {
-      const mir::Stmt* s = t_stmt_stack()[k];
+    for (size_t k = stmt_stack_.size(); !version && k-- > 0;) {
+      if (!stmt_stack_[k].stable) continue;
+      const mir::Stmt* s = stmt_stack_[k].stmt;
       if (!version_stmts_->count(s) && stmt_choice(*s)) version = s;
     }
   refuse(std::move(why), version);
@@ -6457,7 +6513,9 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
   call->kernel = find_kernel(spec.opcode);
   BackwardPrimalReads reads{(uint8_t)(inner.primal_read_mask & 0x3Fu),
                             (uint8_t)(inner.primal_read_mask >> 6)};
-  if (inner.primal_reads) reads = inner.primal_reads(a.variant);
+  if (inner.primal_reads)
+    reads = inner.primal_reads(a.variant, a.activity_mask,
+                               static_cast<int>(lens.size()));
 
   KernelSite site;
   site.opcode = OP_RUNTIME_INT_DENSITY;
@@ -7025,7 +7083,19 @@ std::optional<Val> Lowerer::stdlib_call(const mir::Expr& e,
   const mir::FunDef& target_f = check_only ? *check_only : f;
   std::optional<Val> out =
       check_only ? std::nullopt : custom_vjp_call(f, args, vars, propto);
-  if (!out) out = function_body(target_f, args, vars, propto);
+  if (!out) {
+    struct TempMirGuard {
+      int& depth;
+      bool active;
+      TempMirGuard(int& d, bool on) : depth(d), active(on) {
+        if (active) ++depth;
+      }
+      ~TempMirGuard() {
+        if (active) --depth;
+      }
+    } temp_guard(temp_mir_depth_, check_only.has_value());
+    out = function_body(target_f, args, vars, propto);
+  }
   if (!out) refuse(f.name + " returned no value");
   if (propto && !shape && out->scalar() && !out->is_int) {
     if (out->known) {
@@ -7185,7 +7255,19 @@ Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
   const mir::FunDef& target_f = check_only ? *check_only : f;
   std::optional<Val> out =
       check_only ? std::nullopt : custom_vjp_call(f, args, vars, propto);
-  if (!out) out = function_body(target_f, args, vars, propto);
+  if (!out) {
+    struct TempMirGuard {
+      int& depth;
+      bool active;
+      TempMirGuard(int& d, bool on) : depth(d), active(on) {
+        if (active) ++depth;
+      }
+      ~TempMirGuard() {
+        if (active) --depth;
+      }
+    } temp_guard(temp_mir_depth_, check_only.has_value());
+    out = function_body(target_f, args, vars, propto);
+  }
   if (void_call) return known_scalar(0, true);
   if (!out) refuse(f.name + " returned no value");
   return *out;
@@ -7839,9 +7921,7 @@ class LowererCalls final : public RegionCalls {
     *out = e;
     return L_.literalize_locals(out);
   }
-  [[noreturn]] void refuse(const std::string& why) override {
-    stanli::ir::refuse(why);
-  }
+  [[noreturn]] void refuse(const std::string& why) override { L_.refuse(why); }
   bool unreachable() const override { return L_.unreachable(); }
 
  private:
@@ -7899,7 +7979,8 @@ Val Lowerer::ranged_kernel(uint16_t opcode, const RuntimeRange& r, Val out,
     refuse(name + ": graph kernel is unavailable");
   uint8_t reads = site.primal_read_mask;
   if (site.primal_reads) {
-    const BackwardPrimalReads pr = site.primal_reads(variant);
+    const BackwardPrimalReads pr =
+        site.primal_reads(variant, adjoint_mask & 0x1u, 1);
     reads = (uint8_t)((pr.input_mask & 0x3Fu) | (pr.output_mask << 6));
     site.primal_reads = nullptr;
   }
@@ -8560,7 +8641,8 @@ Val Lowerer::call(const mir::Expr& e) {
         paired->arity == 1 && active && mir::eigen_leaf(e.args[0]) ? 1
         : paired->arity == 2 && !active                            ? kDotEigen
                                                                    : 0;
-    return kernel(OP_DOT, {a, b}, Val{}, variant, 0x3, {}, e.name);
+    return kernel(OP_DOT, {a, b}, Val{}, variant, variant == 1 ? 0x1 : 0x3, {},
+                  e.name);
   }
 
   if (const BuiltinSpec* grouped = shaped_builtin_spec(
@@ -9831,18 +9913,6 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
                                const std::vector<bool>& live,
                                const std::vector<bool>& vars, bool propto,
                                const ModelPasses& passes) {
-  // The whole-model lowering that calls this is in progress: keep its loop
-  // state.
-  struct Restore {
-    const mir::Stmt* rolled = t_rolled_loop;
-    const mir::Stmt* refused = t_refused_loop;
-    std::vector<const mir::Stmt*> int_loops = t_int_loops();
-    ~Restore() {
-      t_rolled_loop = rolled;
-      t_refused_loop = refused;
-      t_int_loops() = std::move(int_loops);
-    }
-  } restore;
   ModelPasses chunk_passes = passes;
   chunk_passes.after_stage = nullptr;
   // As lower_model: loops stay rolled, and a loop whose rolled body refuses
@@ -9850,9 +9920,6 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
   std::map<std::string, OuterValue> local_shapes;
   std::set<const mir::Stmt*> unroll_loops;
   while (true) {
-    t_rolled_loop = nullptr;
-    t_refused_loop = nullptr;
-    t_int_loops().clear();
     auto m = std::make_shared<Module>();
     Lowerer L(*m, funs);
     L.opts.funs = funs;
@@ -9895,8 +9962,12 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
       r.program = std::move(p);
       return r;
     } catch (const Refuse& r) {
-      const mir::Stmt* loop = t_refused_loop;
-      const auto& int_loops = t_int_loops();
+      const mir::Stmt* loop = nullptr;
+      const auto& int_loops = L.int_loops_;
+      if (r.refused_loop)
+        for (size_t k = int_loops.size(); !loop && k-- > r.refused_mark;)
+          if (!unroll_loops.count(int_loops[k])) loop = int_loops[k];
+      if (!loop) loop = r.refused_loop;
       for (size_t k = int_loops.size(); !loop && k-- > 0;)
         if (!unroll_loops.count(int_loops[k])) loop = int_loops[k];
       if (loop && unroll_loops.insert(loop).second) continue;
@@ -9919,21 +9990,15 @@ LowerResult lower_model_once(
     const ModelPasses& passes, int64_t unroll_max, size_t op_budget,
     const std::map<std::string, OuterValue>& local_shapes,
     std::set<const mir::Stmt*>& unroll_loops,
-    const std::set<const mir::Stmt*>& version_stmts,
-    const mir::Stmt** refused_loop, const mir::Stmt** version) {
+    std::set<const mir::Stmt*>& version_stmts, const mir::Stmt** refused_loop,
+    const mir::Stmt** version) {
   auto m = std::make_shared<Module>();
   Lowerer L(*m, options.funs);
   L.opts = options;
   L.roll_first_ = true;
   L.unroll_loops_ = &unroll_loops;
   L.version_stmts_ = &version_stmts;
-  t_stmt_stack().clear();
-  t_version_stmt = nullptr;
   *version = nullptr;
-  t_rolled_loop = nullptr;
-  t_refused_loop = nullptr;
-  t_rolled_mark = t_refused_mark = 0;
-  t_int_loops().clear();
   *refused_loop = nullptr;
   L.unroll_max = unroll_max;
   L.op_budget = op_budget;
@@ -10037,15 +10102,15 @@ LowerResult lower_model_once(
     // comes first: unrolling it may be enough, and costs less than
     // unrolling every trip of the outer loop. Then a statement to version
     // on a literal choice, which costs two copies of one statement.
-    const auto& int_loops = t_int_loops();
-    if (t_refused_loop)
-      for (size_t k = int_loops.size(); !*refused_loop && k-- > t_refused_mark;)
+    const auto& int_loops = L.int_loops_;
+    if (r.refused_loop)
+      for (size_t k = int_loops.size(); !*refused_loop && k-- > r.refused_mark;)
         if (!unroll_loops.count(int_loops[k])) *refused_loop = int_loops[k];
-    if (!*refused_loop && t_version_stmt) {
-      *version = t_version_stmt;
+    if (!*refused_loop && r.version_stmt) {
+      *version = r.version_stmt;
       return refused(r.why);
     }
-    if (!*refused_loop) *refused_loop = t_refused_loop;
+    if (!*refused_loop) *refused_loop = r.refused_loop;
     // Outside every rolled loop: the latest loop that made a known integer
     // unknown, if one has not been unrolled yet.
     for (size_t k = int_loops.size(); !*refused_loop && k-- > 0;)
@@ -10065,6 +10130,7 @@ LowerResult lower_model(const std::vector<mir::Stmt>& body,
   MirIslandOptions o = options;
   std::map<std::string, OuterValue> local_shapes;
   std::set<const mir::Stmt*> unroll_loops, version_stmts;
+  int restarts = 0;
   while (true) {
     try {
       const mir::Stmt* refused_loop = nullptr;
@@ -10073,15 +10139,29 @@ LowerResult lower_model(const std::vector<mir::Stmt>& body,
                                        local_shapes, unroll_loops,
                                        version_stmts, &refused_loop, &version);
       // A refusal inside a rolled loop: lower again with it unrolled.
-      if (!r.ok && version && version_stmts.insert(version).second) continue;
-      if (!r.ok && refused_loop && unroll_loops.insert(refused_loop).second)
+      if (!r.ok && version && version_stmts.insert(version).second) {
+        ++restarts;
         continue;
+      }
+      if (!r.ok && refused_loop && unroll_loops.insert(refused_loop).second) {
+        ++restarts;
+        continue;
+      }
+      r.restarts = restarts;
       return r;
     } catch (const AdoptShape& adopt) {
-      if (!adopt.local)
-        return refused("internal: outer " + adopt.name + " has no size");
-      if (!local_shapes.emplace(adopt.name, adopt.view).second)
-        return refused("internal: " + adopt.name + " sized twice");
+      if (!adopt.local) {
+        LowerResult r =
+            refused("internal: outer " + adopt.name + " has no size");
+        r.restarts = restarts;
+        return r;
+      }
+      if (!local_shapes.emplace(adopt.name, adopt.view).second) {
+        LowerResult r = refused("internal: " + adopt.name + " sized twice");
+        r.restarts = restarts;
+        return r;
+      }
+      ++restarts;
     }
   }
 }

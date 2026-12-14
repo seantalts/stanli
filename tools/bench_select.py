@@ -139,6 +139,17 @@ def run(argv, timeout):
     return done.stdout, None
 
 
+def resolve_compiler(embed_dir):
+    embed_dir = pathlib.Path(embed_dir)
+    cli = embed_dir / "stanli-compile"
+    if cli.exists():
+        return cli, []
+    probe = embed_dir / "stanli-vectorize-probe"
+    if probe.exists():
+        return probe, ["--vectorize-loops", "on"]
+    return cli, []
+
+
 def arm_tools(build):
     build = build.absolute()
     cache = (build / "CMakeCache.txt").read_text()
@@ -146,9 +157,11 @@ def arm_tools(build):
     embed = subprocess.check_output(
         ["bash", "-c", "source tools/stanc_embed/provenance.sh && stanc_embed_dir"],
         cwd=source, text=True).strip()
-    tools = dict(build=build, source=source, probe=pathlib.Path(embed) / "stanli-vectorize-probe",
+    compiler, compiler_args = resolve_compiler(embed)
+    tools = dict(build=build, source=source, compiler=compiler,
+                 compiler_args=compiler_args,
                  bench=build / "bench_grad", manifest=build / "execution_manifest")
-    for key in ("probe", "bench", "manifest"):
+    for key in ("compiler", "bench", "manifest"):
         if not tools[key].exists():
             raise SystemExit(f"missing {tools[key]}")
     return tools
@@ -160,7 +173,7 @@ def identity(tools):
     dirty = subprocess.run(["git", "-C", tools["source"], "status", "--porcelain",
                             "--untracked-files=no"], capture_output=True, text=True).stdout
     return dict(source=str(tools["source"]), head=head, dirty=bool(dirty.strip()),
-                **{k + "_sha256": sha(tools[k]) for k in ("probe", "bench", "manifest")})
+                **{k + "_sha256": sha(tools[k]) for k in ("compiler", "bench", "manifest")})
 
 
 def prepare(arm, tools, name, stan, data, out):
@@ -169,7 +182,7 @@ def prepare(arm, tools, name, stan, data, out):
     work.mkdir(parents=True, exist_ok=True)
     source, mir = work / f"{name}.stan", work / "model.sexp"
     shutil.copyfile(stan, source)
-    steps = (("compile", [tools["probe"], "--vectorize-loops", "on", "--output", mir, source], 900),
+    steps = (("compile", [tools["compiler"], *tools["compiler_args"], "--output", mir, source], 900),
              ("manifest", [tools["manifest"], mir, data, "--program"], 300))
     texts = {}
     for step, argv, timeout in steps:
