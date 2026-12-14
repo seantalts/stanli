@@ -46,7 +46,7 @@ Everything in stanli obeys three design principles from
 3. **The IR fixes meaning; engines choose a schedule.** *What* a program
    computes—including floating-point reduction associativity and FMA
    contraction—is locked in the IR so the interpreter and JIT agree bit-for-bit
-   on the same prepared program and platform.
+   on finite values (comparing NaNs by class) on the same prepared program and platform.
 
 ```text
   Stan source + data    +    runtime/stdlib/*.stanfunctions (@vjp pullbacks)
@@ -121,8 +121,10 @@ browser/QuickJS builds use `stanc.js`
 ([`stanli_stancjs.ml`](../compiler/js/stanli_stancjs.ml)). `stanc3` runs
 parsing, type checking, AD taint analysis (`DataOnly` vs. `AutoDiffable`), and
 Stan-level optimizations, then emits base64-wrapped Portable MIR prefixed with **`STANLI6:`**.
-At build time, `stanc3 --stdlib` compiles the standard library into `stdlib_mir.inc`
-([`portable_mir.ml`](../compiler/ocaml/portable_mir.ml),
+The standard library (`runtime/stdlib/*.stanfunctions`) is precompiled offline by
+[`tools/stdlib_emit/gen_stdlib_mir.py`](../tools/stdlib_emit/gen_stdlib_mir.py)
+invoking `stanc --stdlib` to generate the checked-in `stdlib_mir.inc`, which
+normal builds embed as-is ([`portable_mir.ml`](../compiler/ocaml/portable_mir.ml),
 [`SCHEMA.md`](../compiler/portable_ir/SCHEMA.md)).
 
 Consider a typical hierarchical sampling statement:
@@ -276,15 +278,17 @@ The native JIT ([`rust/stanli_jit/README.md`](../rust/stanli_jit/README.md),
 compact `SLR1` wire format with its trailing `PLN1` `BlockLoopPlan` section and
 compiles hot programs to native x86-64 or AArch64 machine code:
 
-- **Async background compilation with bit-identical handoff:** under
+- **Background compilation with seamless handoff:** under
   `JitMode::Auto`, sampling starts immediately on `VmFunc`. Heavy or
-  dynamic-loop programs queue for background compilation on the first
-  evaluation, while short programs apply a `min_runs` threshold (16 evaluations
-  by default); once compiled, each runner swaps to native code at the next
-  evaluation
+  dynamic-loop programs queue for compilation on the first evaluation (running
+  asynchronously on a background worker when cores are free, or inline when
+  chains occupy all available cores), while short programs apply a `min_runs`
+  threshold (16 evaluations by default); once compiled, each runner swaps to
+  native code at the next evaluation
   (`STANLI_JIT_SYNC=1` forces synchronous compile; `STANLI_DISABLE_JIT=1`
-  forces VM-only). Because `VmFunc == JIT` bit-for-bit, draws never depend on
-  which step the handoff occurs.
+  forces VM-only). Because `VmFunc` and the JIT agree bit-for-bit on finite
+  values (comparing NaNs by class), draws never depend on which step the
+  handoff occurs.
 - **64-lane SIMD register fusion + native `BLOCK_*` callouts:**
   [`block_simd.rs`](../rust/stanli_jit/src/lower/block_simd.rs) fuses algebraic
   glue in Cranelift's 128-bit `F64X2` registers instead of spilling temporaries

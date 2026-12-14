@@ -106,13 +106,15 @@ guides for full language examples.
   (`OP_PAR_FOR`).
 - **Flat register/slot machine (`IrFrame` + `VmFunc`):** every leapfrog step
   runs over preallocated value and adjoint slots (with high-water tape storage
-  that grows only if needed, zero allocation in steady state) via a flat
-  pre-decoded bytecode VM compiled lazily on first evaluation—giving instant
-  zero-compile startup, universal W^X fallback, and a reference oracle.
+  that grows only if needed, zero allocation in steady state). Before native
+  code is ready—and on W^X-restricted or JIT-disabled paths—a flat pre-decoded
+  bytecode VM (`VmFunc`, compiled lazily on first evaluation) executes
+  immediately with no C++ compilation wait and serves as a reference oracle.
 - **Two zero-C++-compiler JITs:** a **Cranelift native JIT** compiles
-  programs asynchronously in the background (queuing heavy or dynamic-loop
-  programs on the first evaluation, and short programs after 16 runs) with
-  bit-identical mid-sampling handoff, 64-lane SIMD register fusion, and native
+  programs in the background when worker cores are free, or inline when chains
+  occupy all cores (queuing heavy or dynamic-loop programs on the first
+  evaluation, and short programs after 16 runs), with bit-identical handoff on
+  finite values (NaNs compared by class), 64-lane SIMD register fusion, and native
   `BLOCK_*` transcendentals; in SIMD128-capable browsers and Node.js, a
   zero-dependency **WASM SIMD128 JIT** compiles StanLIR-Core directly into
   WebAssembly sharing linear memory zero-copy (while webR builds run with JIT
