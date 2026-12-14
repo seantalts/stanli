@@ -84,10 +84,10 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
 <line class="ref" x1="54.0" x2="54.0" y1="92" y2="372"/>
 <line class="medline" stroke-dasharray="4 3" x1="170.0" x2="170.0" y1="88" y2="372"/>
 <text class="ink" x="176.0" y="104" font-size="12" font-weight="600" text-anchor="start">median +3.3s saved</text>
-<rect class="card" x="456" y="100" width="388" height="80" rx="6"/>
-<text class="ink" x="468" y="122" font-size="12.5" font-weight="600">Total across all 404 models: 7.2h saved (66%)</text>
-<text class="ink2" x="468" y="143" font-size="11.5">CmdStan 10.8h → Stanli 3.7h (29m compile + 6.7h sampling)</text>
-<text class="ink2" x="468" y="164" font-size="11.5">404/404 faster · 0 slower · min +1.2s · 18 save ≥ 1m · max +4.8h</text>
+<rect class="card" x="446" y="100" width="398" height="80" rx="6"/>
+<text class="ink" x="458" y="122" font-size="12.5" font-weight="600">All 404 models: 10.8h → 3.7h (7.2h saved, 66%)</text>
+<text class="ink2" x="458" y="143" font-size="11.5">Time saved: 29m from skipping compile + 6.7h from faster sampling</text>
+<text class="ink2" x="458" y="164" font-size="11.5">404/404 faster · 0 slower · min +1.2s · 18 save ≥ 1m · max +4.8h</text>
 <text class="ink2" x="828.2" y="358" font-size="10.5" text-anchor="end">ctsem_ctsm_post4_100 +4.8h</text>
 <text class="muted" x="14" y="232" font-size="11" text-anchor="middle" transform="rotate(-90 14 232)">Number of models</text>
 <text class="muted" x="453" y="412" font-size="11" text-anchor="middle">Wall-clock time saved per fit (signed log scale)</text>
