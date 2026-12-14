@@ -606,15 +606,14 @@ AdjOpEffects decode_adj_op_effects(const Module& m, const Function& f,
         op.sub == static_cast<uint16_t>(KernelCall::DensityBackwardPop) ||
         op.sub == static_cast<uint16_t>(KernelCall::DensityBackwardRead);
     const DensityMode dm = DensityMode::of(site.variant);
-    // OP_DOT variant 1 (dot_self) writes 2*out_adj*in[0] to in_adj[0] only.
-    const int limit =
-        (!is_dens && site.opcode == OP_DOT && site.variant == 1) ? 1 : n;
     const int64_t out_len = k_out >= 1 ? val_len(m.in(op, 2 * n + k_out)) : -1;
+    int64_t primal_lens[6] = {};
+    for (int j = 0; j < n && j < 6 && n + j < op.n_in; ++j)
+      primal_lens[j] = val_len(m.in(op, n + j));
     bool shape_ok =
-        site.dyn_lengths == 0 &&
-        (is_dens || kernel_supports_adj_overwrite(site.opcode, site.variant));
+        site.dyn_lengths == 0 && (is_dens || site.adj_overwrite != nullptr);
 
-    for (int k = 0; k < limit && k < op.n_in; ++k) {
+    for (int k = 0; k < n && k < op.n_in; ++k) {
       if (((site.adjoint_mask >> k) & 1u) == 0) continue;
       if (is_dens && !dm.is_active(k)) continue;
       const ValueId orig = m.in(op, k);
@@ -625,37 +624,9 @@ AdjOpEffects decode_adj_op_effects(const Module& m, const Function& f,
       int64_t wlen = primal_len;
       bool k_ok = orig_len > 0 && primal_len == orig_len;
       if (!is_dens) {
-        switch (site.opcode) {
-          case OP_NEG:
-          case OP_EXPV:
-          case OP_LOGV:
-          case OP_INV_LOGIT:
-          case OP_SQRT:
-          case OP_SQUARE:
-          case OP_POW_INT:
-            wlen = out_len;
-            k_ok = k_ok && k_out >= 1 && out_len == orig_len;
-            break;
-          case OP_ADD:
-          case OP_SUB:
-          case OP_MUL:
-            wlen = (primal_len == 1) ? 1 : out_len;
-            k_ok = k_ok && k_out >= 1 &&
-                   (primal_len == 1 || primal_len == out_len);
-            break;
-          case OP_DOT:
-            k_ok =
-                k_ok &&
-                (site.variant == 1 ||
-                 (n >= 2 && val_len(m.in(op, n)) == val_len(m.in(op, n + 1))));
-            break;
-          case OP_CATEGORICAL_LOGIT_GLM_LPMF:
-            k_ok = k_ok && k < 3;
-            break;
-          default:
-            k_ok = false;
-            break;
-        }
+        k_ok = k_ok && site.adj_overwrite != nullptr &&
+               site.adj_overwrite(site.variant, k, orig_len, out_len,
+                                  primal_lens, n, &wlen);
       }
       shape_ok = shape_ok && k_ok;
       eff.writes.push_back({c, k_ok ? wlen : 0});

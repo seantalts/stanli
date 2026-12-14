@@ -5322,6 +5322,7 @@ class Cse {
         key.push_back((uint64_t)(uintptr_t)s.forward);
         key.push_back((uint64_t)(uintptr_t)s.backward);
         key.push_back((uint64_t)(uintptr_t)s.primal_reads);
+        key.push_back((uint64_t)(uintptr_t)s.adj_overwrite);
         key.push_back((uint64_t)(uintptr_t)s.udata.get());
         key.push_back((uint64_t)s.scratch_len);
         key.push_back((uint64_t)s.dyn_lengths |

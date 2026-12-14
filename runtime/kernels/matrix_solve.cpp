@@ -453,24 +453,41 @@ int64_t left_solve_scratch(const Op& op, const Slot*) {
   return (op.variant & 1u) && n > 0 ? n * (n + 1) : 0;
 }
 
+template <bool Left>
+BackwardPrimalReads solve_primal_reads(uint8_t variant, uint8_t in_active,
+                                       int n_in) {
+  (void)variant;
+  if (n_in != 2) return BackwardPrimalReads{};
+  if (in_active == 0) return BackwardPrimalReads{0, 0};
+  constexpr uint8_t kABit = Left ? 1u : 2u;
+  return BackwardPrimalReads{
+      kABit, static_cast<uint8_t>((in_active & kABit) ? 1u : 0u)};
+}
+
 }  // namespace
 
 void register_solve_kernels() {
   register_kernel(OP_MDIVIDE_LEFT,
-                  Kernel{solve_fwd<true>, solve_bwd<true>, left_solve_scratch});
+                  Kernel{solve_fwd<true>, solve_bwd<true>, left_solve_scratch,
+                         nullptr, solve_primal_reads<true>});
   register_kernel(OP_MDIVIDE_RIGHT,
-                  Kernel{solve_fwd<false>, solve_bwd<false>, nullptr});
+                  Kernel{solve_fwd<false>, solve_bwd<false>, nullptr, nullptr,
+                         solve_primal_reads<false>});
   register_kernel(OP_MDIVIDE_LEFT_SPD,
                   Kernel{solve_fwd<true, SolveKind::Spd>,
-                         solve_bwd<true, SolveKind::Spd>, nullptr});
+                         solve_bwd<true, SolveKind::Spd>, nullptr, nullptr,
+                         solve_primal_reads<true>});
   register_kernel(OP_MDIVIDE_RIGHT_SPD,
                   Kernel{solve_fwd<false, SolveKind::Spd>,
-                         solve_bwd<false, SolveKind::Spd>, nullptr});
+                         solve_bwd<false, SolveKind::Spd>, nullptr, nullptr,
+                         solve_primal_reads<false>});
   register_kernel(OP_MDIVIDE_LEFT_TRI_LOW,
                   Kernel{solve_fwd<true, SolveKind::TriLow>,
-                         solve_bwd<true, SolveKind::TriLow>, nullptr});
+                         solve_bwd<true, SolveKind::TriLow>, nullptr, nullptr,
+                         solve_primal_reads<true>});
   register_kernel(OP_MDIVIDE_RIGHT_TRI_LOW,
                   Kernel{solve_fwd<false, SolveKind::TriLow>,
-                         solve_bwd<false, SolveKind::TriLow>, nullptr});
+                         solve_bwd<false, SolveKind::TriLow>, nullptr, nullptr,
+                         solve_primal_reads<false>});
 }
 }  // namespace stanli

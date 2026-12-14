@@ -635,8 +635,7 @@ struct Verifier {
                     static_cast<uint16_t>(KernelCall::DensityBackwardPop) ||
                 op.sub ==
                     static_cast<uint16_t>(KernelCall::DensityBackwardRead);
-            if (!is_dens &&
-                !kernel_supports_adj_overwrite(site.opcode, site.variant)) {
+            if (!is_dens && site.adj_overwrite == nullptr) {
               pop_scope();
               return fail("CallKernel opcode does not support kAdjOverwrite",
                           fn_id, r, oi);

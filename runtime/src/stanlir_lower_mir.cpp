@@ -6457,7 +6457,9 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
   call->kernel = find_kernel(spec.opcode);
   BackwardPrimalReads reads{(uint8_t)(inner.primal_read_mask & 0x3Fu),
                             (uint8_t)(inner.primal_read_mask >> 6)};
-  if (inner.primal_reads) reads = inner.primal_reads(a.variant);
+  if (inner.primal_reads)
+    reads = inner.primal_reads(a.variant, a.activity_mask,
+                               static_cast<int>(lens.size()));
 
   KernelSite site;
   site.opcode = OP_RUNTIME_INT_DENSITY;
@@ -7899,7 +7901,8 @@ Val Lowerer::ranged_kernel(uint16_t opcode, const RuntimeRange& r, Val out,
     refuse(name + ": graph kernel is unavailable");
   uint8_t reads = site.primal_read_mask;
   if (site.primal_reads) {
-    const BackwardPrimalReads pr = site.primal_reads(variant);
+    const BackwardPrimalReads pr =
+        site.primal_reads(variant, adjoint_mask & 0x1u, 1);
     reads = (uint8_t)((pr.input_mask & 0x3Fu) | (pr.output_mask << 6));
     site.primal_reads = nullptr;
   }
@@ -8560,7 +8563,8 @@ Val Lowerer::call(const mir::Expr& e) {
         paired->arity == 1 && active && mir::eigen_leaf(e.args[0]) ? 1
         : paired->arity == 2 && !active                            ? kDotEigen
                                                                    : 0;
-    return kernel(OP_DOT, {a, b}, Val{}, variant, 0x3, {}, e.name);
+    return kernel(OP_DOT, {a, b}, Val{}, variant, variant == 1 ? 0x1 : 0x3, {},
+                  e.name);
   }
 
   if (const BuiltinSpec* grouped = shaped_builtin_spec(

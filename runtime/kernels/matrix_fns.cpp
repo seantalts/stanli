@@ -3654,6 +3654,28 @@ void log_softmax_bwd(KernelCtx& ctx) {
   }
 }
 
+template <int NArgs>
+bool adj_overwrite_first_n(uint8_t variant, int k, int64_t orig_len,
+                           int64_t out_len, const int64_t* in_len, int n_in,
+                           int64_t* written_len) {
+  (void)variant;
+  (void)out_len;
+  (void)in_len;
+  if (k < 0 || k >= NArgs || k >= n_in || orig_len <= 0) return false;
+  if (written_len) *written_len = orig_len;
+  return true;
+}
+
+BackwardPrimalReads quad_form_primal_reads(uint8_t variant, uint8_t in_active,
+                                           int n_in) {
+  (void)variant;
+  if (n_in != 2) return BackwardPrimalReads{};
+  return BackwardPrimalReads{
+      static_cast<uint8_t>(((in_active & 2u) ? 3u : 0u) |
+                           ((in_active & 1u) ? 2u : 0u)),
+      0};
+}
+
 }  // namespace
 
 void register_matrix_kernels() {
@@ -3696,7 +3718,7 @@ void register_matrix_kernels() {
   register_kernel(
       OP_CATEGORICAL_LOGIT_GLM_LPMF,
       Kernel{clglm_fwd, recorded_tail_bwd<3>, recorded_tail_scratch<3>, nullptr,
-             backward_reads_none});
+             backward_reads_none, adj_overwrite_first_n<3>});
   register_kernel(OP_ORDERED_LOGISTIC_GLM_LPMF,
                   Kernel{olglm_fwd, olglm_bwd, recorded_tail_scratch<3>});
   register_kernel(OP_DIAG_MATRIX, Kernel{diag_fwd, diag_bwd, nullptr, nullptr,
@@ -3712,12 +3734,15 @@ void register_matrix_kernels() {
                          backward_reads_in0_only});
   register_kernel(OP_LOG_DETERMINANT, Kernel{log_det_fwd, log_det_bwd, nullptr,
                                              nullptr, backward_reads_in0_only});
-  register_kernel(OP_QUAD_FORM, Kernel{qf_fwd, qf_bwd, nullptr});
+  register_kernel(OP_QUAD_FORM, Kernel{qf_fwd, qf_bwd, nullptr, nullptr,
+                                       quad_form_primal_reads});
   register_kernel(OP_ADD_DIAG, Kernel{add_diag_fwd, add_diag_bwd, nullptr,
                                       nullptr, backward_reads_none});
   register_kernel(OP_DIAG_MULTIPLY,
-                  Kernel{diag_multiply_fwd, diag_multiply_bwd, nullptr});
-  register_kernel(OP_QUAD_FORM_SYM, Kernel{qfs_fwd, qfs_bwd, nullptr});
+                  Kernel{diag_multiply_fwd, diag_multiply_bwd, nullptr, nullptr,
+                         backward_reads_bilinear});
+  register_kernel(OP_QUAD_FORM_SYM, Kernel{qfs_fwd, qfs_bwd, nullptr, nullptr,
+                                           quad_form_primal_reads});
   register_kernel(OP_MULTI_NORMAL_CHOL_LPDF,
                   Kernel{mnc_fwd, tail_density_bwd<3>, tail_density_scratch<3>,
                          nullptr, backward_reads_none});
@@ -3725,7 +3750,8 @@ void register_matrix_kernels() {
                   Kernel{mn_fwd, mn_bwd, tail_density_scratch<3>, nullptr,
                          backward_reads_none});
 
-  register_kernel(OP_GEMM, Kernel{gemm_fwd, gemm_bwd, nullptr});
+  register_kernel(OP_GEMM, Kernel{gemm_fwd, gemm_bwd, nullptr, nullptr,
+                                  backward_reads_bilinear});
   register_kernel(OP_CROSSPROD, Kernel{crossprod_fwd, crossprod_bwd, nullptr,
                                        nullptr, backward_reads_in0_only});
   register_kernel(OP_MULT_LOWER_TRI_SELF_TRANSPOSE,

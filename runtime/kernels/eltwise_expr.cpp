@@ -863,6 +863,45 @@ int64_t dispersion_scratch(const Op& op, const Slot* slots) {
 STANLI_SCALAR_UNARY_LIST(STANLI_DEFINE_UNARY)
 #undef STANLI_DEFINE_UNARY
 
+bool add_adj_overwrite(uint8_t variant, int k, int64_t orig_len,
+                       int64_t out_len, const int64_t* in_len, int n_in,
+                       int64_t* written_len) {
+  if (variant != 0) return false;
+  return adj_overwrite_binary_broadcast(variant, k, orig_len, out_len, in_len,
+                                        n_in, written_len);
+}
+
+BackwardPrimalReads div_primal_reads(uint8_t variant, uint8_t in_active,
+                                     int n_in) {
+  (void)variant;
+  if (n_in != 2) return BackwardPrimalReads{};
+  if (in_active == 0) return BackwardPrimalReads{0, 0};
+  return BackwardPrimalReads{static_cast<uint8_t>((in_active & 2u) ? 3u : 2u),
+                             0};
+}
+
+BackwardPrimalReads dot_primal_reads(uint8_t variant, uint8_t in_active,
+                                     int n_in) {
+  if (variant == 1)
+    return BackwardPrimalReads{static_cast<uint8_t>((in_active & 1u) ? 1u : 0u),
+                               0};
+  return backward_reads_bilinear(variant, in_active, n_in);
+}
+
+bool dot_adj_overwrite(uint8_t variant, int k, int64_t orig_len,
+                       int64_t out_len, const int64_t* in_len, int n_in,
+                       int64_t* written_len) {
+  (void)out_len;
+  if (k < 0 || k >= n_in || orig_len <= 0) return false;
+  if (variant == 1) {
+    if (k != 0) return false;
+  } else {
+    if (k >= 2 || n_in < 2 || !in_len || in_len[0] != in_len[1]) return false;
+  }
+  if (written_len) *written_len = orig_len;
+  return true;
+}
+
 }  // namespace
 
 void register_eltwise_kernels() {
@@ -870,21 +909,29 @@ void register_eltwise_kernels() {
   register_kernel(code, Kernel{name##_ufwd, name##_ubwd, nullptr});
   STANLI_SCALAR_UNARY_LIST(STANLI_REGISTER_UNARY)
 #undef STANLI_REGISTER_UNARY
+  register_kernel(OP_ADD, Kernel{add_fwd, add_bwd, nullptr, nullptr,
+                                 backward_reads_none, add_adj_overwrite});
   register_kernel(
-      OP_ADD, Kernel{add_fwd, add_bwd, nullptr, nullptr, backward_reads_none});
+      OP_SUB, Kernel{sub_fwd, sub_bwd, nullptr, nullptr, backward_reads_none,
+                     adj_overwrite_binary_broadcast});
   register_kernel(
-      OP_SUB, Kernel{sub_fwd, sub_bwd, nullptr, nullptr, backward_reads_none});
-  register_kernel(OP_MUL, Kernel{mul_fwd, mul_bwd, nullptr});
-  register_kernel(OP_DIV, Kernel{div_fwd, div_bwd, nullptr});
+      OP_MUL, Kernel{mul_fwd, mul_bwd, nullptr, nullptr,
+                     backward_reads_bilinear, adj_overwrite_binary_broadcast});
+  register_kernel(
+      OP_DIV, Kernel{div_fwd, div_bwd, nullptr, nullptr, div_primal_reads});
   register_kernel(OP_POW, Kernel{pow_fwd, pow_bwd, nullptr});
-  register_kernel(OP_POW_INT, Kernel{pow_int_fwd, pow_int_bwd, nullptr, nullptr,
-                                     backward_reads_in0_only});
-  register_kernel(OP_DOT, Kernel{dot_fwd, dot_bwd, nullptr});
-  register_kernel(OP_GROUP_DOT, Kernel{group_dot_fwd, group_dot_bwd, nullptr});
+  register_kernel(OP_POW_INT,
+                  Kernel{pow_int_fwd, pow_int_bwd, nullptr, nullptr,
+                         backward_reads_in0_only, adj_overwrite_unary});
+  register_kernel(OP_DOT, Kernel{dot_fwd, dot_bwd, nullptr, nullptr,
+                                 dot_primal_reads, dot_adj_overwrite});
+  register_kernel(OP_GROUP_DOT, Kernel{group_dot_fwd, group_dot_bwd, nullptr,
+                                       nullptr, backward_reads_bilinear});
   register_kernel(OP_NEG, Kernel{negu_fwd, negu_bwd, nullptr, nullptr,
-                                 backward_reads_none});
-  register_kernel(OP_EXPV, Kernel{expv_fwd, expv_bwd, nullptr, nullptr,
-                                  backward_reads_out0_only});
+                                 backward_reads_none, adj_overwrite_unary});
+  register_kernel(OP_EXPV,
+                  Kernel{expv_fwd, expv_bwd, nullptr, nullptr,
+                         backward_reads_out0_only, adj_overwrite_unary});
   register_kernel(OP_TANHV, Kernel{tanhv_fwd, tanhv_bwd, nullptr, nullptr,
                                    backward_reads_in0_only});
   register_kernel(OP_CUMSUM, Kernel{cumsum_fwd, cumsum_bwd, nullptr, nullptr,
@@ -895,13 +942,17 @@ void register_eltwise_kernels() {
                                        nullptr, backward_reads_none});
   register_kernel(OP_ORDERING, Kernel{ordering_fwd, ordering_bwd, nullptr,
                                       nullptr, backward_reads_none});
-  register_kernel(OP_LOGV, Kernel{logv_fwd, logv_bwd, nullptr, nullptr,
-                                  backward_reads_in0_only});
-  register_kernel(OP_INV_LOGIT, Kernel{invlogit_fwd, invlogit_bwd, nullptr});
-  register_kernel(OP_SQRT, Kernel{sqrtv_fwd, sqrtv_bwd, nullptr, nullptr,
-                                  backward_reads_out0_only});
-  register_kernel(OP_SQUARE, Kernel{squarev_fwd, squarev_bwd, nullptr, nullptr,
-                                    backward_reads_in0_only});
+  register_kernel(
+      OP_LOGV, Kernel{logv_fwd, logv_bwd, nullptr, nullptr,
+                      backward_reads_in0_only, adj_overwrite_unary});
+  register_kernel(OP_INV_LOGIT, Kernel{invlogit_fwd, invlogit_bwd, nullptr,
+                                       nullptr, nullptr, adj_overwrite_unary});
+  register_kernel(OP_SQRT,
+                  Kernel{sqrtv_fwd, sqrtv_bwd, nullptr, nullptr,
+                         backward_reads_out0_only, adj_overwrite_unary});
+  register_kernel(OP_SQUARE,
+                  Kernel{squarev_fwd, squarev_bwd, nullptr, nullptr,
+                         backward_reads_in0_only, adj_overwrite_unary});
   register_kernel(OP_LOG1M, Kernel{log1mv_fwd, log1mv_bwd, nullptr, nullptr,
                                    backward_reads_in0_only});
   register_kernel(OP_LOGIT, Kernel{logitv_fwd, logitv_bwd, nullptr, nullptr,

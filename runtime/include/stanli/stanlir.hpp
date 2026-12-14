@@ -254,10 +254,48 @@ inline bool unary_has_pullback(UnaryOp op) {
   }
   return true;
 }
+inline bool binary_has_pullback(BinaryOp op) {
+  switch (op) {
+    case BinaryOp::IAdd:
+    case BinaryOp::ISub:
+    case BinaryOp::IMul:
+    case BinaryOp::IDiv:
+    case BinaryOp::IMod:
+    case BinaryOp::And:
+    case BinaryOp::Or:
+    case BinaryOp::TripCount:
+    case BinaryOp::Count_:
+      return false;
+    case BinaryOp::Add:
+    case BinaryOp::Sub:
+    case BinaryOp::Mul:
+    case BinaryOp::Div:
+    case BinaryOp::Pow:
+    case BinaryOp::Fmax:
+    case BinaryOp::Fmin:
+    case BinaryOp::Atan2:
+    case BinaryOp::Hypot:
+    case BinaryOp::LogSumExp:
+    case BinaryOp::LogDiffExp:
+    case BinaryOp::MultiplyLog:
+    case BinaryOp::Lbeta:
+      return true;
+  }
+  return false;
+}
 inline uint8_t binary_reads(BinaryOp op) {
   switch (op) {
     case BinaryOp::Add:
     case BinaryOp::Sub:
+    case BinaryOp::IAdd:
+    case BinaryOp::ISub:
+    case BinaryOp::IMul:
+    case BinaryOp::IDiv:
+    case BinaryOp::IMod:
+    case BinaryOp::And:
+    case BinaryOp::Or:
+    case BinaryOp::TripCount:
+    case BinaryOp::Count_:
       return 0;
     case BinaryOp::Mul:
     case BinaryOp::Fmax:
@@ -271,15 +309,6 @@ inline uint8_t binary_reads(BinaryOp op) {
     case BinaryOp::Div:
     case BinaryOp::Pow:
     case BinaryOp::Hypot:
-    case BinaryOp::IAdd:
-    case BinaryOp::ISub:
-    case BinaryOp::IMul:
-    case BinaryOp::IDiv:
-    case BinaryOp::IMod:
-    case BinaryOp::And:
-    case BinaryOp::Or:
-    case BinaryOp::TripCount:
-    case BinaryOp::Count_:
       return kReadsA | kReadsB | kReadsY;
   }
   return kReadsA | kReadsB | kReadsY;
@@ -368,29 +397,6 @@ inline bool is_backward_kernel_call(uint16_t sub) {
          call == KernelCall::DensityBackwardRead;
 }
 
-// Whether a backward CallKernel site honors kCtxAdjOverwrite (writing `=`
-// instead of `+=` to every non-null in_adj[k] of its full length).
-inline bool kernel_supports_adj_overwrite(uint16_t opcode, uint8_t variant) {
-  switch (opcode) {
-    case OP_ADD:
-      return variant == 0;
-    case OP_SUB:
-    case OP_MUL:
-    case OP_DOT:
-    case OP_NEG:
-    case OP_EXPV:
-    case OP_LOGV:
-    case OP_INV_LOGIT:
-    case OP_SQRT:
-    case OP_SQUARE:
-    case OP_POW_INT:
-    case OP_CATEGORICAL_LOGIT_GLM_LPMF:
-      return true;
-    default:
-      return false;
-  }
-}
-
 // Whether an AdjAccum op mode/sub supports kAdjOverwrite (full-cell store).
 inline bool adj_accum_supports_overwrite(const Op& op) {
   if (op.kind != OpKind::AdjAccum) return false;
@@ -399,29 +405,12 @@ inline bool adj_accum_supports_overwrite(const Op& op) {
     case AdjMode::Slice:
     case AdjMode::Lp:
       return true;
-    case AdjMode::UnaryRule: {
-      const uint16_t uop = static_cast<uint16_t>(op.aux & 0xFFFFu);
-      return uop != static_cast<uint16_t>(UnaryOp::Floor) &&
-             uop != static_cast<uint16_t>(UnaryOp::Ceil) &&
-             uop != static_cast<uint16_t>(UnaryOp::Trunc) &&
-             uop != static_cast<uint16_t>(UnaryOp::Round) &&
-             uop != static_cast<uint16_t>(UnaryOp::INeg) &&
-             uop != static_cast<uint16_t>(UnaryOp::Not) &&
-             uop != static_cast<uint16_t>(UnaryOp::IAbs);
-    }
+    case AdjMode::UnaryRule:
+      return unary_has_pullback(static_cast<UnaryOp>(op.aux & 0xFFFFu));
     case AdjMode::BinaryRule: {
-      const uint16_t bop = static_cast<uint16_t>(op.aux & 0xFFFFu);
-      return bop == static_cast<uint16_t>(BinaryOp::Add) ||
-             bop == static_cast<uint16_t>(BinaryOp::Sub) ||
-             bop == static_cast<uint16_t>(BinaryOp::Mul) ||
-             bop == static_cast<uint16_t>(BinaryOp::Div) ||
-             bop == static_cast<uint16_t>(BinaryOp::Pow) ||
-             bop == static_cast<uint16_t>(BinaryOp::Atan2) ||
-             bop == static_cast<uint16_t>(BinaryOp::Hypot) ||
-             bop == static_cast<uint16_t>(BinaryOp::LogSumExp) ||
-             bop == static_cast<uint16_t>(BinaryOp::LogDiffExp) ||
-             bop == static_cast<uint16_t>(BinaryOp::MultiplyLog) ||
-             bop == static_cast<uint16_t>(BinaryOp::Lbeta);
+      const BinaryOp bop = static_cast<BinaryOp>(op.aux & 0xFFFFu);
+      return binary_has_pullback(bop) && bop != BinaryOp::Fmax &&
+             bop != BinaryOp::Fmin;
     }
     case AdjMode::TernaryRule:
       return true;
@@ -567,6 +556,7 @@ struct KernelSite {
   KernelFn forward = nullptr;
   KernelFn backward = nullptr;
   BackwardPrimalReadFn primal_reads = nullptr;
+  AdjOverwriteFn adj_overwrite = nullptr;
   int64_t scratch_len = 0;
   std::vector<int32_t> idata;
   std::shared_ptr<const void> udata;
@@ -751,15 +741,33 @@ struct Module {
 // both Forward CallKernel ops (inputs at 0..op.n_in-1) and Backward CallKernel
 // ops (original inputs at 0..op.law-1), so ReverseAd::plan_values,
 // ReverseAd::gen_kernel, and stanlir_verify share one contract.
+inline BackwardPrimalReads eval_site_primal_reads(const KernelSite& s,
+                                                  uint8_t in_active,
+                                                  int n_fwd_in) {
+  if (!s.primal_reads) {
+    return BackwardPrimalReads{static_cast<uint8_t>(s.primal_read_mask & 0x3Fu),
+                               static_cast<uint8_t>(s.primal_read_mask >> 6)};
+  }
+  const bool has_dyn =
+      s.dyn_lengths != 0 && s.dyn_extent_in >= 0 && s.dyn_extent_in < 6;
+  const int logical_n_in =
+      has_dyn ? static_cast<int>(s.dyn_extent_in) : n_fwd_in;
+  BackwardPrimalReads r = s.primal_reads(s.variant, in_active, logical_n_in);
+  // Dynamic-length sites read their extent/range bounds from inputs in
+  // [dyn_extent_in, n_fwd_in) inside apply_dynamic_length / live_product_cols.
+  if (has_dyn && n_fwd_in > s.dyn_extent_in) {
+    const int capped = n_fwd_in < 6 ? n_fwd_in : 6;
+    const uint8_t all_phys =
+        static_cast<uint8_t>((1u << static_cast<unsigned>(capped)) - 1u);
+    const uint8_t dyn_keep = static_cast<uint8_t>(
+        all_phys & ~((1u << static_cast<unsigned>(s.dyn_extent_in)) - 1u));
+    r.input_mask = static_cast<uint8_t>(r.input_mask | dyn_keep);
+  }
+  return r;
+}
+
 inline BackwardPrimalReads kernel_primal_reads(const Module& m, const Op& op,
                                                const KernelSite& s) {
-  uint8_t in_mask = static_cast<uint8_t>(s.primal_read_mask & 0x3Fu);
-  uint8_t out_mask = static_cast<uint8_t>(s.primal_read_mask >> 6);
-  if (s.primal_reads) {
-    const BackwardPrimalReads r = s.primal_reads(s.variant);
-    in_mask = r.input_mask;
-    out_mask = r.output_mask;
-  }
   const int n_fwd_in = is_backward_kernel_call(op.sub)
                            ? static_cast<int>(op.law)
                            : static_cast<int>(op.n_in);
@@ -771,94 +779,7 @@ inline BackwardPrimalReads kernel_primal_reads(const Module& m, const Op& op,
       in_active |= static_cast<uint8_t>(1u << k);
     }
   }
-  // Dynamic-length sites read their extent/range bounds from inputs at or above
-  // dyn_extent_in inside apply_dynamic_length / live_product_cols.
-  const uint8_t dyn_keep =
-      (s.dyn_lengths != 0 && s.dyn_extent_in >= 0 && s.dyn_extent_in < 6)
-          ? static_cast<uint8_t>(
-                in_mask &
-                ~((1u << static_cast<unsigned>(s.dyn_extent_in)) - 1u))
-          : 0u;
-  if (s.primal_reads == nullptr &&
-      has_op_trait(s.opcode, op_trait::kBilinearPrimalReads) &&
-      ((s.dyn_lengths == 0 && n_fwd_in == 2) ||
-       (s.dyn_lengths != 0 && s.dyn_extent_in == 2))) {
-    in_mask = static_cast<uint8_t>(
-        (((in_active & 1u) ? 2u : 0u) | ((in_active & 2u) ? 1u : 0u)) |
-        dyn_keep);
-    out_mask = 0;
-  } else if (s.primal_reads == nullptr && s.dyn_lengths == 0) {
-    switch (s.opcode) {
-      case OP_DOT:
-        if (s.variant == 1) {
-          in_mask = (in_active & 1u) ? 1u : 0u;
-          out_mask = 0;
-        } else if (n_fwd_in == 2) {
-          in_mask = static_cast<uint8_t>(((in_active & 1u) ? 2u : 0u) |
-                                         ((in_active & 2u) ? 1u : 0u));
-          out_mask = 0;
-        }
-        break;
-      case OP_REDUCE_ROWS:
-        if (s.variant == static_cast<uint8_t>(ReduceOp::Sum)) {
-          in_mask = 0;
-          out_mask = 0;
-        }
-        break;
-      case OP_LSE2:
-      case OP_LOG_DIFF_EXP:
-        if (n_fwd_in == 2) {
-          in_mask = in_active ? 3u : 0u;
-          out_mask = 0;
-        }
-        break;
-      case OP_DIV:
-        if (n_fwd_in == 2) {
-          if (in_active == 0) {
-            in_mask = 0;
-            out_mask = 0;
-          } else if ((in_active & 2u) == 0) {
-            in_mask = 2u;
-            out_mask = 0;
-          } else {
-            in_mask = 3u;
-            out_mask = 0;
-          }
-        }
-        break;
-      case OP_QUAD_FORM:
-      case OP_QUAD_FORM_SYM:
-        if (n_fwd_in == 2) {
-          in_mask = static_cast<uint8_t>(((in_active & 2u) ? 3u : 0u) |
-                                         ((in_active & 1u) ? 2u : 0u));
-          out_mask = 0;
-        }
-        break;
-      case OP_MDIVIDE_LEFT:
-      case OP_MDIVIDE_RIGHT:
-      case OP_MDIVIDE_LEFT_SPD:
-      case OP_MDIVIDE_RIGHT_SPD:
-      case OP_MDIVIDE_LEFT_TRI_LOW:
-      case OP_MDIVIDE_RIGHT_TRI_LOW:
-        if (n_fwd_in == 2) {
-          const bool left =
-              (s.opcode == OP_MDIVIDE_LEFT || s.opcode == OP_MDIVIDE_LEFT_SPD ||
-               s.opcode == OP_MDIVIDE_LEFT_TRI_LOW);
-          const uint8_t a_bit = left ? 1u : 2u;
-          if (in_active == 0) {
-            in_mask = 0;
-            out_mask = 0;
-          } else {
-            in_mask = a_bit;
-            out_mask = (in_active & a_bit) ? 1u : 0u;
-          }
-        }
-        break;
-      default:
-        break;
-    }
-  }
-  return BackwardPrimalReads{in_mask, out_mask};
+  return eval_site_primal_reads(s, in_active, n_fwd_in);
 }
 
 // Whether operand k of a post-AD op is an unread primal placeholder (emitted

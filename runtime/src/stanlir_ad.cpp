@@ -100,10 +100,9 @@ bool bind_kernel_site(uint16_t opcode, uint8_t variant,
   s.forward = k->forward;
   s.backward = k->backward;
   s.primal_reads = k->primal_reads;
+  s.adj_overwrite = k->adj_overwrite;
   if (s.primal_reads == nullptr &&
-      (has_op_trait(opcode, op_trait::kBackwardValueFree) ||
-       (opcode == OP_REDUCE_ROWS &&
-        variant == static_cast<uint8_t>(ReduceOp::Sum))))
+      has_op_trait(opcode, op_trait::kBackwardValueFree))
     s.primal_read_mask = 0;
   s.idata = std::move(idata);
   s.udata = std::move(udata);
@@ -4989,15 +4988,10 @@ std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
     w.u8(s.backward ? 1 : 0);
     w.u8(s.stateful || s.make_state ? 1 : 0);
     w.u8(s.may_throw ? 1 : 0);
-    uint8_t in_mask = (uint8_t)(s.primal_read_mask & 0x3Fu);
-    uint8_t out_mask = (uint8_t)(s.primal_read_mask >> 6);
-    if (s.primal_reads) {
-      const BackwardPrimalReads r = s.primal_reads(s.variant);
-      in_mask = r.input_mask;
-      out_mask = r.output_mask;
-    }
-    w.u8(in_mask);
-    w.u8(out_mask);
+    const BackwardPrimalReads r =
+        eval_site_primal_reads(s, s.adjoint_mask, static_cast<int>(s.n_in));
+    w.u8(r.input_mask);
+    w.u8(r.output_mask);
     // SLR1 v2: the inputs that receive an adjoint (KernelSite::adjoint_mask),
     // and the dynamic-length contract (dyn_lengths, dyn_extent_in,
     // dyn_capacity).

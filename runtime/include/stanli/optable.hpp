@@ -869,34 +869,104 @@ struct BackwardPrimalReads {
   constexpr bool none() const { return input_mask == 0 && output_mask == 0; }
 };
 
-using BackwardPrimalReadFn = BackwardPrimalReads (*)(uint8_t variant);
+using BackwardPrimalReadFn = BackwardPrimalReads (*)(uint8_t variant,
+                                                     uint8_t in_active,
+                                                     int n_in);
 
 // Contracts are registered beside the implementation they describe. These
-// callbacks accept the variant even where today's implementation has one
-// rule for every variant.
-constexpr BackwardPrimalReads backward_reads_none(uint8_t variant) {
+// callbacks accept variant, active-input mask, and logical input count even
+// where today's implementation has one rule for every call.
+constexpr BackwardPrimalReads backward_reads_none(uint8_t variant,
+                                                  uint8_t in_active, int n_in) {
   (void)variant;
+  (void)in_active;
+  (void)n_in;
   return BackwardPrimalReads{0, 0};
 }
 
-constexpr BackwardPrimalReads backward_reads_in0_only(uint8_t variant) {
+constexpr BackwardPrimalReads backward_reads_in0_only(uint8_t variant,
+                                                      uint8_t in_active,
+                                                      int n_in) {
   (void)variant;
+  (void)in_active;
+  (void)n_in;
   return BackwardPrimalReads{0x01u, 0};
 }
 
-constexpr BackwardPrimalReads backward_reads_in1_only(uint8_t variant) {
+constexpr BackwardPrimalReads backward_reads_in1_only(uint8_t variant,
+                                                      uint8_t in_active,
+                                                      int n_in) {
   (void)variant;
+  (void)in_active;
+  (void)n_in;
   return BackwardPrimalReads{0x02u, 0};
 }
 
-constexpr BackwardPrimalReads backward_reads_out0_only(uint8_t variant) {
+constexpr BackwardPrimalReads backward_reads_out0_only(uint8_t variant,
+                                                       uint8_t in_active,
+                                                       int n_in) {
   (void)variant;
+  (void)in_active;
+  (void)n_in;
   return BackwardPrimalReads{0, 0x01u};
 }
 
-constexpr BackwardPrimalReads backward_reads_inputs_only(uint8_t variant) {
+constexpr BackwardPrimalReads backward_reads_inputs_only(uint8_t variant,
+                                                         uint8_t in_active,
+                                                         int n_in) {
   (void)variant;
+  (void)in_active;
+  (void)n_in;
   return BackwardPrimalReads{BackwardPrimalReads::kAllInputs, 0};
+}
+
+// Bilinear 2-input op whose backward reads in[1] only when in[0] receives an
+// adjoint, reads in[0] only when in[1] receives an adjoint, and never reads
+// output value buffers.
+constexpr BackwardPrimalReads backward_reads_bilinear(uint8_t variant,
+                                                      uint8_t in_active,
+                                                      int n_in) {
+  (void)variant;
+  if (n_in != 2) return BackwardPrimalReads{};
+  return BackwardPrimalReads{
+      static_cast<uint8_t>(((in_active & 1u) ? 2u : 0u) |
+                           ((in_active & 2u) ? 1u : 0u)),
+      0};
+}
+
+// Whether a backward kernel call with `variant` honors kCtxAdjOverwrite
+// (writing `=` instead of `+=` to in_adj[k] of full length `orig_len`).
+// When true, stores the exact element count written into `*written_len`
+// (when non-null).
+using AdjOverwriteFn = bool (*)(uint8_t variant, int k, int64_t orig_len,
+                                int64_t out_len, const int64_t* in_len,
+                                int n_in, int64_t* written_len);
+
+constexpr bool adj_overwrite_unary(uint8_t variant, int k, int64_t orig_len,
+                                   int64_t out_len, const int64_t* in_len,
+                                   int n_in, int64_t* written_len) {
+  (void)variant;
+  (void)in_len;
+  if (k != 0 || k >= n_in || out_len <= 0 || out_len != orig_len) return false;
+  if (written_len) *written_len = out_len;
+  return true;
+}
+
+constexpr bool adj_overwrite_binary_broadcast(uint8_t variant, int k,
+                                              int64_t orig_len, int64_t out_len,
+                                              const int64_t* in_len, int n_in,
+                                              int64_t* written_len) {
+  (void)variant;
+  (void)in_len;
+  if (k < 0 || k >= 2 || k >= n_in) return false;
+  if (orig_len == 1) {
+    if (out_len < 0) return false;
+    if (written_len) *written_len = 1;
+    return true;
+  }
+  if (out_len <= 0 || orig_len != out_len) return false;
+  if (written_len) *written_len = out_len;
+  return true;
 }
 
 // Opt-in facts that the StanLIR rewrites (stanlir_collapse.cpp,
@@ -910,10 +980,6 @@ constexpr uint8_t kMergeableAnyDensity =
     kMergeableDensity | kMergeableIdataDensity;
 // Backward reads adjoints/scratch only, never input or output value buffers.
 constexpr uint8_t kBackwardValueFree = 1 << 3;
-// Bilinear 2-input op whose backward reads in[1] only when in[0] receives an
-// adjoint, reads in[0] only when in[1] receives an adjoint, and never reads
-// output value buffers.
-constexpr uint8_t kBilinearPrimalReads = 1 << 6;
 }  // namespace op_trait
 
 // Immediates after a kMergeableIdataDensity op's outcomes: the vectorized
@@ -956,13 +1022,6 @@ constexpr uint8_t op_traits(uint16_t opcode) {
       STANLI_INT_DENSITY_LIST(STANLI_INT_DENSITY_TRAIT)
 #undef STANLI_INT_DENSITY_TRAIT
       return op_trait::kMergeableIdataDensity;
-
-    case OP_MUL:
-    case OP_GEMM:
-    case OP_MATVEC:
-    case OP_DIAG_MULTIPLY:
-    case OP_GROUP_DOT:
-      return op_trait::kBilinearPrimalReads;
 
     // Backward routes adjoints without rereading input OR output values. This
     // permits a later destructive update to reuse an input buffer, and a
@@ -1088,6 +1147,8 @@ struct Kernel {
   // callback lives on the registered implementation so replacing a kernel
   // cannot accidentally inherit an opcode-only promise.
   BackwardPrimalReadFn primal_reads = nullptr;
+  // Null means backward does not honor kCtxAdjOverwrite.
+  AdjOverwriteFn adj_overwrite = nullptr;
   // Diagnostic description owned by this implementation, not the opcode.
   // Unclassified is intentional: missing metadata never proves tape freedom.
   const char* derivative_mechanism = "unclassified";
@@ -1098,10 +1159,12 @@ struct Kernel {
                       int n_in) = nullptr;
 };
 
-inline BackwardPrimalReads backward_primal_reads(const Kernel* kernel,
-                                                 uint8_t variant) {
-  return kernel && kernel->primal_reads ? kernel->primal_reads(variant)
-                                        : BackwardPrimalReads{};
+inline BackwardPrimalReads backward_primal_reads(
+    const Kernel* kernel, uint8_t variant,
+    uint8_t in_active = BackwardPrimalReads::kAllInputs, int n_in = 6) {
+  return kernel && kernel->primal_reads
+             ? kernel->primal_reads(variant, in_active, n_in)
+             : BackwardPrimalReads{};
 }
 
 // The most common Kernel::scratch_size shape: one scratch double per
