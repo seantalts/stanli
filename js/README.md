@@ -3,8 +3,9 @@
 Full [Stan](https://mc-stan.org) in WebAssembly — no server and no C++
 toolchain. `stanc3` (compiled to JavaScript) turns your Stan model into
 portable MIR, and the WebAssembly build of the StanLIR runtime runs Stan's
-samplers using a **WASM SIMD128 JIT** with a clean scalar/interpreter fallback
-on engines without SIMD128. Live demo:
+samplers using a **WASM SIMD128 JIT** (with a scalar `f64` codegen mode and
+`VmFunc` bytecode interpreter fallback). Shipped `stanli.wasm` is compiled with
+`-msimd128`, so loading it requires a WebAssembly SIMD128-capable engine. Live demo:
 <https://seantalts.github.io/stanli/>.
 
 ## Install

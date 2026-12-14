@@ -180,7 +180,7 @@ backward() -> gradient
   [`tools/sampler_trace.py`](../tools/sampler_trace.py) compares full traces
   against CmdStan.
 
-## Repository layout
+## Layout
 
 | Path | Owns |
 | --- | --- |

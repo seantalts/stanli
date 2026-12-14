@@ -7,7 +7,8 @@ real models, median gradients are **<!--gen:corpus_median-->2.69x<!--/gen-->**
 faster than CmdStan's, with an estimated
 **<!--gen:corpus_total_median-->28x<!--/gen-->** speedup in total
 compile+sample time (model setup plus warm gradient time over a fixed
-gradient budget; see [total sampling estimate](docs/benchmarks.md#total-sampling-estimate)).
+gradient budget; see [docs/benchmarks.md](docs/benchmarks.md) for the
+measured revision and [methodology](docs/benchmarks.md#total-sampling-estimate)).
 
 [![PyPI](https://img.shields.io/pypi/v/stanli.svg)](https://pypi.org/project/stanli/)
 [![npm](https://img.shields.io/npm/v/@seantalts/stanli.svg)](https://www.npmjs.com/package/@seantalts/stanli)
@@ -27,11 +28,11 @@ Every language package wraps the same StanLIR runtime and Stan algorithms
 | Language | Install | Guide |
 | --- | --- | --- |
 | **Python** | `pip install stanli` | [python/README.md](python/README.md), [PyPI](https://pypi.org/project/stanli/) |
-| **R** | `install.packages("stanli", repos = "https://seantalts.r-universe.dev")` then `stanli_install()` | [r/README.md](r/README.md) |
+| **R** | `install.packages("stanli", repos = "https://seantalts.r-universe.dev")` then `stanli::stanli_install()` | [r/README.md](r/README.md) |
 | **Browser (WASM)** | `npm install @seantalts/stanli` | [js/README.md](js/README.md), [npm](https://www.npmjs.com/package/@seantalts/stanli) |
 
 The Python wheel depends only on NumPy and bundles the compiler and runtime.
-In R, `stanli_install()` downloads the matching prebuilt runtime once per
+In R, `stanli::stanli_install()` downloads the matching prebuilt runtime once per
 release. You never compile C++ or Stan Math.
 
 ## 30-second example
@@ -103,20 +104,24 @@ guides for full language examples.
   load time, differentiates statically into a Joint `FwdBwd` program, and
   outlines eligible heavy loops for deterministic within-chain parallelism
   (`OP_PAR_FOR`).
-- **Flat preallocated register/slot machine (`IrFrame` + `VmFunc`):** every
-  leapfrog step runs over preallocated value, adjoint, and tape slots via a
-  flat pre-decoded bytecode VM—giving instant zero-compile startup, universal
-  W^X fallback, and a bit-exact reference oracle.
-- **Two zero-C++-compiler JITs:** a **Cranelift native JIT** compiles hot
-  programs asynchronously in the background with bit-identical mid-sampling
-  handoff, 64-lane SIMD register fusion, and native `BLOCK_*` transcendentals;
-  in browsers and Node.js, a zero-dependency **WASM SIMD128 JIT** compiles
-  StanLIR-Core directly into WebAssembly sharing linear memory zero-copy
-  (while webR builds run with JIT disabled on the `VmFunc` interpreter).
-- **Stan-Math-in-Stan (`runtime/stdlib/` + `@vjp`):** 110+ distributions are
-  written in ordinary readable Stan `.stanfunctions` (getting staging,
-  automatic `propto` pruning, SIMD, and JIT compilation for free) on top of
-  pure-double BLAS/LAPACK primitives (with Apple Accelerate on macOS).
+- **Flat register/slot machine (`IrFrame` + `VmFunc`):** every leapfrog step
+  runs over preallocated value and adjoint slots (with high-water tape storage
+  that grows only if needed, zero allocation in steady state) via a flat
+  pre-decoded bytecode VM compiled lazily on first evaluation—giving instant
+  zero-compile startup, universal W^X fallback, and a reference oracle.
+- **Two zero-C++-compiler JITs:** a **Cranelift native JIT** compiles
+  programs asynchronously in the background (queuing heavy or dynamic-loop
+  programs on the first evaluation, and short programs after 16 runs) with
+  bit-identical mid-sampling handoff, 64-lane SIMD register fusion, and native
+  `BLOCK_*` transcendentals; in SIMD128-capable browsers and Node.js, a
+  zero-dependency **WASM SIMD128 JIT** compiles StanLIR-Core directly into
+  WebAssembly sharing linear memory zero-copy (while webR builds run with JIT
+  disabled on `VmFunc`).
+- **Stan-Math-in-Stan (`runtime/stdlib/` + `@vjp`):** over 100 distributions
+  and helpers (111 `.stanfunctions` files) are written in ordinary readable
+  Stan (getting staging, automatic `propto` pruning, SIMD, and JIT compilation
+  for free) on top of pure-double BLAS/LAPACK primitives (with Apple Accelerate
+  enabled by default on Apple silicon for selected dense kernels).
 
 Read [docs/how-it-works.md](docs/how-it-works.md) for the full architectural
 story or [docs/lowering-walkthrough.md](docs/lowering-walkthrough.md) to trace

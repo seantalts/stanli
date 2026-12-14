@@ -54,8 +54,9 @@ Everything in stanli obeys three design principles from
          v                                      v
   +-------------------------------------------------------------------------+
   | FRONTEND                                                                |
-  |  Embedded stanc3 (native) or stanc.js (browser/QuickJS) + --stdlib      |
-  |  -> streaming binary Portable MIR ("STANLI6:")                          |
+  |  Embedded stanc3 (native) or stanc.js (browser/QuickJS)                 |
+  |  -> base64-wrapped Portable MIR ("STANLI6:")                            |
+  |  (build-time stanc3 --stdlib -> embedded stdlib_mir.inc)                |
   +-------------------------------------------------------------------------+
          |
          |  (transformed data, init, data-only probes -> double-only MirInterp)
@@ -86,8 +87,8 @@ Everything in stanli obeys three design principles from
                                        v
   +-------------------------------------------------------------------------+
   | KERNELS & RUNTIME                                                       |
-  |  Pure-double BLAS/LAPACK primitives (with canonical Apple Accelerate    |
-  |  dispatch on macOS), AOT stdlib .inc kernels, fused GLMs, recorder.hpp  |
+  |  Pure-double BLAS/LAPACK primitives (Apple Accelerate on Apple silicon  |
+  |  for selected dense kernels), AOT stdlib .inc kernels, fused GLMs,      |
   |  & legacy.hpp fallback, per-runner EvalState + 64B-aligned ScratchArena |
   +-------------------------------------------------------------------------+
 ```
@@ -119,7 +120,8 @@ stanli does not reimplement a Stan parser or type checker. Native builds link
 browser/QuickJS builds use `stanc.js`
 ([`stanli_stancjs.ml`](../compiler/js/stanli_stancjs.ml)). `stanc3` runs
 parsing, type checking, AD taint analysis (`DataOnly` vs. `AutoDiffable`), and
-Stan-level optimizations, then streams Portable MIR prefixed with **`STANLI6:`**
+Stan-level optimizations, then emits base64-wrapped Portable MIR prefixed with **`STANLI6:`**.
+At build time, `stanc3 --stdlib` compiles the standard library into `stdlib_mir.inc`
 ([`portable_mir.ml`](../compiler/ocaml/portable_mir.ml),
 [`SCHEMA.md`](../compiler/portable_ir/SCHEMA.md)).
 
@@ -178,7 +180,7 @@ bloat binary size and compile times.
 stanli draws a sharp boundary between **distributions (in Stan)** and
 **structured linear algebra / solvers (in pure-double C++)**:
 
-- **~110+ distributions and special functions in [`runtime/stdlib/`](../runtime/stdlib/README.md):**
+- **Over 100 distributions and helpers (111 `.stanfunctions` files) in [`runtime/stdlib/`](../runtime/stdlib/README.md):**
   univariate densities, multivariate distributions (`wishart*`, `inv_wishart*`,
   `lkj_corr*`, `multi_gp*`, `multi_student_t*`, `multinomial*`, etc.), and
   elementary CDFs live as readable `.stanfunctions` files. Functions needing
@@ -212,8 +214,8 @@ stanli draws a sharp boundary between **distributions (in Stan)** and
 - **Pure-double BLAS/LAPACK primitives underneath:** matrix multiplication,
   Cholesky decompositions, triangular solves, QR/SVD, and eigendecompositions
   stay as pure-double C++ kernels under [`runtime/kernels/`](../runtime/kernels/)—
-  with canonical **Apple Accelerate BLAS/LAPACK** dispatch directly inside the
-  dense kernels on macOS
+  with canonical **Apple Accelerate BLAS/LAPACK** dispatch enabled by default
+  on Apple silicon for selected dense kernels
   ([`matrix_fns.cpp`](../runtime/kernels/matrix_fns.cpp),
   [`matrix_solve.cpp`](../runtime/kernels/matrix_solve.cpp))—alongside fused
   GLM kernels ([`fused_glm_gather.cpp`](../runtime/kernels/fused_glm_gather.cpp),
@@ -229,9 +231,10 @@ native JIT is disallowed. stanli executes `StanLIR-Core` on a **flat
 preallocated register/slot machine** from millisecond zero:
 
 - **Preallocated `IrFrame`, `EvalState`, and `ScratchArena`:** a compiled
-  runner allocates its flat value frame, adjoint frame, high-water tape
-  storage, and kernel contexts once
-  (`IrFrame` in [`stanlir.hpp`](../runtime/include/stanli/stanlir.hpp)).
+  runner preallocates its flat value frame, adjoint frame, and kernel contexts
+  once (`IrFrame` in [`stanlir.hpp`](../runtime/include/stanli/stanlir.hpp)),
+  and retains high-water tape storage that grows only if a call needs more
+  capacity (zero allocation in steady state).
   Per-evaluation resources—RNG streams, parallel reduction state, flags, and
   working scratch—travel in `EvalState`, backed by a per-runner 64-byte-aligned
   bump-allocating `ScratchArena`
@@ -240,8 +243,9 @@ preallocated register/slot machine** from millisecond zero:
   the frame, runs the fixed sweeps, and copies out the gradient with zero
   hot-path heap or tape reconstruction.
 - **Flat pre-decoded bytecode VM (`VmFunc`):**
-  [`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp) lowers each
-  StanLIR-Core function into a flat, pre-decoded **`VmFunc`** instruction array
+  [`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp) lazily compiles
+  each StanLIR-Core function on first evaluation into a flat, pre-decoded
+  **`VmFunc`** instruction array
   with resolved frame offsets, direct kernel descriptors, and cached 64-lane
   `BlockLoopPlan` executors—never a recursive tree-walker. It serves three
   roles:
@@ -273,9 +277,11 @@ compact `SLR1` wire format with its trailing `PLN1` `BlockLoopPlan` section and
 compiles hot programs to native x86-64 or AArch64 machine code:
 
 - **Async background compilation with bit-identical handoff:** under
-  `JitMode::Auto`, sampling starts immediately on `VmFunc`. Once a program hits
-  `min_runs` (16 evaluations by default), a background worker compiles it while
-  sampling continues, swapping to native code at the next evaluation
+  `JitMode::Auto`, sampling starts immediately on `VmFunc`. Heavy or
+  dynamic-loop programs queue for background compilation on the first
+  evaluation, while short programs apply a `min_runs` threshold (16 evaluations
+  by default); once compiled, each runner swaps to native code at the next
+  evaluation
   (`STANLI_JIT_SYNC=1` forces synchronous compile; `STANLI_DISABLE_JIT=1`
   forces VM-only). Because `VmFunc == JIT` bit-for-bit, draws never depend on
   which step the handoff occurs.
@@ -307,10 +313,12 @@ WebAssembly binary module:
 - **Zero-copy shared linear memory:** generated modules import `env.memory`
   directly from `stanli.wasm`, reading and writing the `IrFrame`, tape, and
   kernel contexts in place with no marshaling copies.
-- **WASM SIMD128 (`f64x2`) with clean fallback:** `kForBlock` loops and vector
-  ops emit `v128` / `f64x2` instructions when SIMD128 is enabled, falling back
-  cleanly to scalar `f64` emission or `VmFunc` on runtimes without SIMD128.
-  (webR builds compile with JIT disabled and execute directly on `VmFunc`.)
+- **WASM SIMD128 (`f64x2`) with scalar & VM modes:** shipped `stanli.wasm` is
+  compiled with `-msimd128` (requiring a SIMD128-capable browser or engine).
+  Inside generated JIT modules, `kForBlock` loops and vector ops emit `v128` /
+  `f64x2` instructions by default, with a scalar `f64` codegen fallback mode
+  and `VmFunc` bytecode fallback under strict CSP or disabled JIT. (webR builds
+  compile with JIT disabled and execute directly on `VmFunc`.)
 
 ## Staging, loop-table recorder, and automatic within-chain parallelism
 
@@ -364,13 +372,14 @@ as ODEs):
   directly with pullbacks with no tape traffic.
 - **Register-fused 64-lane `kForBlock` tiles** run primal and pullback together
   while values stay hot in registers and L1.
-- **Automatic within-chain parallelism (`OP_PAR_FOR`):** when multi-threaded
-  within-chain execution is enabled, `pass_outline_parfor_loops`
+- **Automatic within-chain parallelism (`OP_PAR_FOR`):** `pass_outline_parfor_loops`
   ([`parfor_loop.cpp`](../runtime/src/parfor_loop.cpp)) outlines heavy
   independent `log_prob` loops at High-IR into `OP_PAR_FOR` chunks executed by
   **`ParForTeam`** ([`stanlir_parfor.cpp`](../runtime/src/stanlir_parfor.cpp))
-  with fixed pairwise summation (`parfor_sum`), delivering multi-thread
-  speedups with **byte-identical** draws regardless of thread count (see
+  with fixed pairwise summation (`parfor_sum`). Outlining runs even for
+  single-threaded `log_prob`, with the runtime thread count controlling
+  parallel dispatch, delivering multi-thread speedups with **byte-identical**
+  draws regardless of thread count (see
   [native-reduce-sum.md](native-reduce-sum.md)).
 
 ### Recovering vector operations from scalar loops
@@ -408,8 +417,9 @@ numerical guarantees:
   tile turns non-finite—replicated identically across `VmFunc` and both JITs.
 - **Bit-identical interpreter and JIT:** fixed reduction order,
   `-ffp-contract=off` in C++, shared `BlockLoopPlan`, and shared math callouts
-  guarantee **`VmFunc == Cranelift JIT` bit-for-bit** on the same prepared
-  program and platform.
+  guarantee **`VmFunc == Cranelift JIT` bit-for-bit** on finite values (and
+  matching NaN class, per [`TESTING.md`](../TESTING.md#numerical-policy)) on
+  the same prepared program and platform.
 - **Verification is not correctness:** schema codegen and `verify_module`
   prevent structural IR bugs; layered differential testing catches semantic
   bugs ([`TESTING.md`](../TESTING.md)):
