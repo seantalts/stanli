@@ -33,6 +33,7 @@ language: [Python](../python/README.md), [R](../r/README.md), or
 | Page | Read it when |
 | --- | --- |
 | [How it works](how-it-works.md) | You want to understand the StanLIR architecture and why it is faster than compiled C++. |
+| [Optimization passes](optimizations.md) | You want a plain-English guide to the major optimization passes `stanli` runs on your model. |
 | [Lowering walkthrough](lowering-walkthrough.md) | You want to trace three small models through every compiler and runtime layer. |
 | [Hacking on stanli](hacking.md) | You want to build `stanli`, modify it, or verify a change. |
 | [Runtime source map](../runtime/src/README.md) | You are looking for a specific file in the runtime. |

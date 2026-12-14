@@ -326,6 +326,10 @@ WebAssembly binary module:
 
 ## Staging, loop-table recorder, and automatic within-chain parallelism
 
+> For a plain-English, Stan-first walkthrough of the major optimization passes in
+> `ModelPipeline`—with concrete Stan snippets and safety guardrails—see
+> [Optimization passes](optimizations.md).
+
 In MCMC, data loads once ("preparation") and gradients run tens of thousands of
 times. [`StageMap`](../runtime/include/stanli/stanlir_stage.hpp) assigns every
 SSA value a binding-time order (`Build < Data < Gradient`, per loop depth)
