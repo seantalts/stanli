@@ -479,7 +479,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build-rel/rust
-          key: cargo-target-v2-${{ matrix.plat }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
+          key: cargo-target-v2-${{ matrix.plat }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'runtime/include/stanli/stanli_jit.h', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
           restore-keys: cargo-target-v2-${{ matrix.plat }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-
 
       - name: Refresh exact-hit prelinked JIT archive timestamp
@@ -1091,7 +1091,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build-rel/rust
-          key: cargo-target-v2-manylinux_2_28_x86_64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
+          key: cargo-target-v2-manylinux_2_28_x86_64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'runtime/include/stanli/stanli_jit.h', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
           restore-keys: cargo-target-v2-manylinux_2_28_x86_64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-
 
       - name: Stage restored JIT cargo target for build-oracle
@@ -1317,7 +1317,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build-rel/rust
-          key: cargo-target-v2-macosx_11_0_arm64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
+          key: cargo-target-v2-macosx_11_0_arm64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'runtime/include/stanli/stanli_jit.h', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
           restore-keys: cargo-target-v2-macosx_11_0_arm64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-
 
       - name: Refresh exact-hit prelinked JIT archive timestamp
@@ -1962,7 +1962,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build-rel/rust
-          key: cargo-target-v2-win_amd64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
+          key: cargo-target-v2-win_amd64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'runtime/include/stanli/stanli_jit.h', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
           restore-keys: cargo-target-v2-win_amd64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-
 
       # Pull requests save only what they add to main's cache, as a delta
@@ -2534,7 +2534,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build-tsan/rust
-          key: cargo-target-v2-tsan-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
+          key: cargo-target-v2-tsan-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'runtime/include/stanli/stanli_jit.h', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
           restore-keys: cargo-target-v2-tsan-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-
       - name: Refresh exact-hit prelinked JIT archive timestamp
         if: steps.cargo-target.outputs.cache-hit == 'true'
@@ -2810,7 +2810,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build-tsan/rust
-          key: cargo-target-v2-tsan-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
+          key: cargo-target-v2-tsan-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'runtime/include/stanli/stanli_jit.h', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
           restore-keys: cargo-target-v2-tsan-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-
       - name: Refresh exact-hit prelinked JIT archive timestamp
         if: steps.cargo-target.outputs.cache-hit == 'true'

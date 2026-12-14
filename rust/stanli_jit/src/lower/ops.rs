@@ -897,21 +897,15 @@ impl<'a, 'b> Lower<'a, 'b> {
             _ => {}
         }
         // The interpreter's unary_value: Stan Math functions and table rows.
-        let via_runtime = matches!(
-            sub,
-            un::INV_LOGIT
-                | un::LOGIT
-                | un::LOG1M
-                | un::IABS
-                | un::TABLE
-                | un::DIGAMMA
-                | un::LOG1P_EXP
-        );
+        let via_runtime = un::value_via_runtime(sub);
         let code = sub as i64 | ((o.aux as i64 & 0xFFFF) << 16);
         // Stan Math's log1p (aux kLog1pChecked) throws for x < -1: that case
         // calls the runtime for its message, and every other x (NaN
         // included) is std::log1p.
         let checked_log1p = sub == un::LOG1P && o.aux == LOG1P_CHECKED;
+        // Stan Math's log1m(x) is log1p(-x), which returns a NaN -x as it
+        // is; it throws for x > 1, a case that calls the runtime for its
+        // message.
         let (xm, ym) = (self.vm(x), self.vm(y));
         // Vectorized block callout for non-throwing runtime/special unary ops
         // (`n >= 4`). Each `vec_callout` entry in `block_callout` runs the exact
@@ -957,7 +951,18 @@ impl<'a, 'b> Lower<'a, 'b> {
                     Ok(())
                 })?;
             }
-            let r = if via_runtime {
+            let r = if sub == un::LOG1M {
+                let one = l.fconst(1.0);
+                let above = l.b.ins().fcmp(FloatCC::GreaterThan, v, one);
+                l.cold_if(above, false, |l| {
+                    l.call_value(fns::UNARY_VALUE, code, &[v]);
+                    Ok(())
+                })?;
+                let neg = l.b.ins().fneg(v);
+                let r = l.call_un(fns::LOG1P, neg);
+                let nan = l.b.ins().fcmp(FloatCC::Unordered, v, v);
+                l.b.ins().select(nan, neg, r)
+            } else if via_runtime {
                 l.call_value(fns::UNARY_VALUE, code, &[v])
             } else if let Some(id) = callout {
                 l.call_un(id, v)
@@ -1006,16 +1011,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         // The interpreter's binary_value: std::fmax/fmin (libms differ on
         // signed zeros), atan2, hypot and the Stan Math functions.
-        let via_runtime = matches!(
-            sub,
-            bin::FMAX
-                | bin::FMIN
-                | bin::ATAN2
-                | bin::HYPOT
-                | bin::LOG_SUM_EXP
-                | bin::LOG_DIFF_EXP
-                | bin::LBETA
-        );
+        let via_runtime = bin::value_via_runtime(sub);
         if n == 1
             && (bin::IADD..=bin::TRIP_COUNT).contains(&sub)
             && sub != bin::AND

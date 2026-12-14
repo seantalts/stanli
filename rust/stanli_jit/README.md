@@ -11,12 +11,13 @@ which the StanLIR loop engine uses by default; its other client is
 
 ## The interface
 
-- [`include/stanli_jit.h`](include/stanli_jit.h) is a byte-for-byte copy of
-  0A's `runtime/include/stanli/stanli_jit.h` at commit `16990d91`
-  (`STANLI_SLR1_VERSION` 1, `STANLI_JIT_ABI_VERSION` 1). It declares
-  `stanli_jit_compile`, `stanli_jit_code_free` and `stanli_jit_version`,
-  the frame offsets, and the 42 callouts. Do not edit the copy; copy the
-  header again when 0A changes it.
+- [`runtime/include/stanli/stanli_jit.h`](../../runtime/include/stanli/stanli_jit.h)
+  is the runtime's header, which the crate reads in place: `src/header.rs`
+  embeds it with `include_bytes!` and reads its numbers when the crate is
+  built. The crate keeps no copy, so it builds only inside the stanli tree
+  (`publish = false`). The header declares `stanli_jit_compile`,
+  `stanli_jit_code_free` and `stanli_jit_version`, the frame offsets, and
+  the callouts.
 - [`include/stanli_jit_exec.h`](include/stanli_jit_exec.h) is this crate's
   own companion header. It declares `stanli_jit_available`,
   `stanli_jit_exec_install`, `stanli_jit_exec_run`,
@@ -260,7 +261,7 @@ from MSYS2, GCC 16.2):
   `STANLI_JIT_EXEC_ERR_UNAVAILABLE`. Large frames rely on inline stack
   probes. The crate registers no unwind tables (`RtlAddFunctionTable`), so
   a crash dump will not unwind through JIT frames.
-- A checkout with `core.autocrlf` gives `include/stanli_jit.h` CRLF line
+- A checkout with `core.autocrlf` gives `stanli_jit.h` CRLF line
   endings; `header.rs` accepts them.
 
 The runtime's worker thread compiles in the background on Windows as

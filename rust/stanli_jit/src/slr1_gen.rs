@@ -179,6 +179,65 @@ pub mod un {
     pub const DIGAMMA: u16 = 32;
     pub const LOG1P_EXP: u16 = 33;
     pub const COUNT: u16 = 34;
+
+    /// Per op: has a pullback, the JIT computes the value with the
+    /// runtime's callout, the JIT computes the pullback with the runtime's
+    /// callout (SubOp.pullback, .value_via_runtime, .pullback_via_runtime).
+    const RULES: [[bool; 3]; COUNT as usize] = [
+        [true, false, false],  // NEG
+        [true, false, false],  // EXP
+        [true, false, false],  // LOG
+        [true, false, false],  // LOG1P
+        [true, false, true],   // EXPM1
+        [true, false, false],  // SIN
+        [true, false, false],  // COS
+        [true, false, false],  // TAN
+        [true, false, false],  // SQRT
+        [true, false, false],  // SQUARE
+        [true, false, false],  // FABS
+        [true, false, false],  // TANH
+        [true, false, false],  // SINH
+        [true, false, false],  // COSH
+        [true, false, false],  // ATAN
+        [true, false, true],   // ASIN
+        [true, false, true],   // ACOS
+        [true, false, true],   // LGAMMA
+        [true, false, true],   // ERF
+        [true, false, true],   // ERFC
+        [false, false, false], // FLOOR
+        [false, false, false], // CEIL
+        [false, false, false], // TRUNC
+        [false, false, false], // ROUND
+        [true, false, true],   // INV
+        [true, true, true],    // INV_LOGIT
+        [true, true, false],   // LOGIT
+        [false, false, false], // INEG
+        [false, false, false], // NOT
+        [true, false, false],  // LOG1M
+        [false, true, false],  // IABS
+        [true, true, true],    // TABLE
+        [true, true, true],    // DIGAMMA
+        [true, true, true],    // LOG1P_EXP
+    ];
+
+    const fn rule(sub: u16, k: usize) -> bool {
+        (sub as usize) < RULES.len() && RULES[sub as usize][k]
+    }
+
+    /// Whether the op has a pullback.
+    pub const fn has_pullback(sub: u16) -> bool {
+        rule(sub, 0)
+    }
+
+    /// Whether the JIT computes the value with the runtime's callout.
+    pub const fn value_via_runtime(sub: u16) -> bool {
+        rule(sub, 1)
+    }
+
+    /// Whether the JIT computes the pullback with the runtime's callout.
+    pub const fn pullback_via_runtime(sub: u16) -> bool {
+        rule(sub, 2)
+    }
 }
 
 pub mod bin {
@@ -204,6 +263,52 @@ pub mod bin {
     pub const MULTIPLY_LOG: u16 = 19;
     pub const LBETA: u16 = 20;
     pub const COUNT: u16 = 21;
+
+    /// Per op: has a pullback, the JIT computes the value with the
+    /// runtime's callout, the JIT computes the pullback with the runtime's
+    /// callout (SubOp.pullback, .value_via_runtime, .pullback_via_runtime).
+    const RULES: [[bool; 3]; COUNT as usize] = [
+        [true, false, false],  // ADD
+        [true, false, false],  // SUB
+        [true, false, false],  // MUL
+        [true, false, false],  // DIV
+        [true, false, false],  // POW
+        [true, true, false],   // FMAX
+        [true, true, false],   // FMIN
+        [true, true, false],   // ATAN2
+        [true, true, false],   // HYPOT
+        [false, false, false], // IADD
+        [false, false, false], // ISUB
+        [false, false, false], // IMUL
+        [false, false, false], // IDIV
+        [false, false, false], // IMOD
+        [false, false, false], // AND
+        [false, false, false], // OR
+        [false, false, false], // TRIP_COUNT
+        [true, true, true],    // LOG_SUM_EXP
+        [true, true, true],    // LOG_DIFF_EXP
+        [true, false, false],  // MULTIPLY_LOG
+        [true, true, true],    // LBETA
+    ];
+
+    const fn rule(sub: u16, k: usize) -> bool {
+        (sub as usize) < RULES.len() && RULES[sub as usize][k]
+    }
+
+    /// Whether the op has a pullback.
+    pub const fn has_pullback(sub: u16) -> bool {
+        rule(sub, 0)
+    }
+
+    /// Whether the JIT computes the value with the runtime's callout.
+    pub const fn value_via_runtime(sub: u16) -> bool {
+        rule(sub, 1)
+    }
+
+    /// Whether the JIT computes the pullback with the runtime's callout.
+    pub const fn pullback_via_runtime(sub: u16) -> bool {
+        rule(sub, 2)
+    }
 }
 
 pub mod ternary {

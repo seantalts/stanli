@@ -160,169 +160,10 @@ struct SiteId {
 };
 
 // OpKind, UnaryOp, BinaryOp, TernaryOp, CmpOp, ReduceOp, CastOp, KernelCall,
-// AdjMode, ForLaw, OpFlags, kOpTraits, and shared law/aux/threshold constants
-// are generated from tools/ir_schema/ops.py into stanlir_ops_gen.hpp.
-
-// The primal values that a pullback reads: bit 0 the first operand (x or
-// a), bit 1 the second (b), bit 2 the result, bit 3 a third operand (c).
-inline constexpr uint8_t kReadsA = 1, kReadsB = 2, kReadsY = 4, kReadsC = 8;
-inline uint8_t unary_reads(UnaryOp op) {
-  switch (op) {
-    case UnaryOp::Exp:
-    case UnaryOp::Tan:
-    case UnaryOp::Sqrt:
-      return kReadsY;
-    // expm1's rule (the graph's table row) reads x where y <= -0.5.
-    case UnaryOp::Expm1:
-    case UnaryOp::InvLogit:
-    case UnaryOp::Table:
-      return kReadsA | kReadsY;
-    case UnaryOp::IAbs:
-    case UnaryOp::Neg:
-    case UnaryOp::Floor:
-    case UnaryOp::Ceil:
-    case UnaryOp::Trunc:
-    case UnaryOp::Round:
-    case UnaryOp::INeg:
-    case UnaryOp::Not:
-    case UnaryOp::Count_:
-      return 0;
-    case UnaryOp::Log:
-    case UnaryOp::Log1p:
-    case UnaryOp::Sin:
-    case UnaryOp::Cos:
-    case UnaryOp::Square:
-    case UnaryOp::Fabs:
-    case UnaryOp::Tanh:
-    case UnaryOp::Sinh:
-    case UnaryOp::Cosh:
-    case UnaryOp::Atan:
-    case UnaryOp::Asin:
-    case UnaryOp::Acos:
-    case UnaryOp::Lgamma:
-    case UnaryOp::Erf:
-    case UnaryOp::Erfc:
-    case UnaryOp::Inv:
-    case UnaryOp::Logit:
-    case UnaryOp::Log1m:
-    case UnaryOp::Digamma:
-    case UnaryOp::Log1pExp:
-      return kReadsA;
-  }
-  return kReadsA;
-}
-// Floor, ceil, trunc and round have no pullback (Stan's derivative is 0 and
-// a disconnected operand must not turn an infinite adjoint into NaN).
-inline bool unary_has_pullback(UnaryOp op) {
-  switch (op) {
-    case UnaryOp::Floor:
-    case UnaryOp::Ceil:
-    case UnaryOp::Trunc:
-    case UnaryOp::Round:
-    case UnaryOp::INeg:
-    case UnaryOp::IAbs:
-    case UnaryOp::Not:
-    case UnaryOp::Count_:
-      return false;
-    case UnaryOp::Neg:
-    case UnaryOp::Exp:
-    case UnaryOp::Log:
-    case UnaryOp::Log1p:
-    case UnaryOp::Expm1:
-    case UnaryOp::Sin:
-    case UnaryOp::Cos:
-    case UnaryOp::Tan:
-    case UnaryOp::Sqrt:
-    case UnaryOp::Square:
-    case UnaryOp::Fabs:
-    case UnaryOp::Tanh:
-    case UnaryOp::Sinh:
-    case UnaryOp::Cosh:
-    case UnaryOp::Atan:
-    case UnaryOp::Asin:
-    case UnaryOp::Acos:
-    case UnaryOp::Lgamma:
-    case UnaryOp::Erf:
-    case UnaryOp::Erfc:
-    case UnaryOp::Inv:
-    case UnaryOp::InvLogit:
-    case UnaryOp::Logit:
-    case UnaryOp::Log1m:
-    case UnaryOp::Table:
-    case UnaryOp::Digamma:
-    case UnaryOp::Log1pExp:
-      return true;
-  }
-  return true;
-}
-inline bool binary_has_pullback(BinaryOp op) {
-  switch (op) {
-    case BinaryOp::IAdd:
-    case BinaryOp::ISub:
-    case BinaryOp::IMul:
-    case BinaryOp::IDiv:
-    case BinaryOp::IMod:
-    case BinaryOp::And:
-    case BinaryOp::Or:
-    case BinaryOp::TripCount:
-    case BinaryOp::Count_:
-      return false;
-    case BinaryOp::Add:
-    case BinaryOp::Sub:
-    case BinaryOp::Mul:
-    case BinaryOp::Div:
-    case BinaryOp::Pow:
-    case BinaryOp::Fmax:
-    case BinaryOp::Fmin:
-    case BinaryOp::Atan2:
-    case BinaryOp::Hypot:
-    case BinaryOp::LogSumExp:
-    case BinaryOp::LogDiffExp:
-    case BinaryOp::MultiplyLog:
-    case BinaryOp::Lbeta:
-      return true;
-  }
-  return false;
-}
-inline uint8_t binary_reads(BinaryOp op) {
-  switch (op) {
-    case BinaryOp::Add:
-    case BinaryOp::Sub:
-    case BinaryOp::IAdd:
-    case BinaryOp::ISub:
-    case BinaryOp::IMul:
-    case BinaryOp::IDiv:
-    case BinaryOp::IMod:
-    case BinaryOp::And:
-    case BinaryOp::Or:
-    case BinaryOp::TripCount:
-    case BinaryOp::Count_:
-      return 0;
-    case BinaryOp::Mul:
-    case BinaryOp::Fmax:
-    case BinaryOp::Fmin:
-    case BinaryOp::Atan2:
-    case BinaryOp::LogSumExp:
-    case BinaryOp::LogDiffExp:
-    case BinaryOp::MultiplyLog:
-    case BinaryOp::Lbeta:
-      return kReadsA | kReadsB;
-    case BinaryOp::Div:
-    case BinaryOp::Pow:
-    case BinaryOp::Hypot:
-      return kReadsA | kReadsB | kReadsY;
-  }
-  return kReadsA | kReadsB | kReadsY;
-}
-// fma's partials are seed * b, seed * a and seed; log_mix's rule reads its
-// three operands.
-inline uint8_t ternary_reads(TernaryOp op) {
-  return op == TernaryOp::Fma ? (uint8_t)(kReadsA | kReadsB)
-                              : (uint8_t)(kReadsA | kReadsB | kReadsC);
-}
-inline uint8_t reduce_reads(ReduceOp op) {
-  return op == ReduceOp::Sum ? 0 : (uint8_t)(kReadsA | kReadsY);
-}
+// AdjMode, ForLaw, OpFlags, kOpTraits, shared law/aux/threshold constants,
+// and what each sub-op's pullback reads and writes (unary_reads,
+// unary_has_pullback, binary_reads, adj_supports_overwrite and so on) are
+// generated from tools/ir_schema/ops.py into stanlir_ops_gen.hpp.
 
 struct Op {
   OpKind kind = OpKind::Const;
@@ -398,35 +239,10 @@ inline bool is_backward_kernel_call(uint16_t sub) {
          call == KernelCall::DensityBackwardRead;
 }
 
-// Whether an AdjAccum op mode/sub supports kAdjOverwrite (full-cell store).
+// Whether an AdjAccum op may store its result in full (kAdjOverwrite).
 inline bool adj_accum_supports_overwrite(const Op& op) {
-  if (op.kind != OpKind::AdjAccum) return false;
-  switch (static_cast<AdjMode>(op.sub)) {
-    case AdjMode::Whole:
-    case AdjMode::Slice:
-    case AdjMode::Lp:
-      return true;
-    case AdjMode::UnaryRule:
-      return unary_has_pullback(static_cast<UnaryOp>(op.aux & 0xFFFFu));
-    case AdjMode::BinaryRule: {
-      const BinaryOp bop = static_cast<BinaryOp>(op.aux & 0xFFFFu);
-      return binary_has_pullback(bop) && bop != BinaryOp::Fmax &&
-             bop != BinaryOp::Fmin;
-    }
-    case AdjMode::TernaryRule:
-      return true;
-    case AdjMode::Assign:
-    case AdjMode::Index:
-    case AdjMode::Scatter:
-    case AdjMode::GatherFrom:
-    case AdjMode::InsertPull:
-    case AdjMode::SelectRoute:
-    case AdjMode::ReduceRule:
-    case AdjMode::DotRule:
-    case AdjMode::Count_:
-      return false;
-  }
-  return false;
+  return op.kind == OpKind::AdjAccum &&
+         adj_supports_overwrite(static_cast<AdjMode>(op.sub), op.aux);
 }
 
 // Decoded adjoint-cell effects of one IR op (reads, writes, implicit

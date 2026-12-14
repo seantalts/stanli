@@ -491,6 +491,277 @@ inline constexpr const char* adj_mode_name(AdjMode v) {
   return "?";
 }
 
+// The primal values that a pullback reads: bit 0 the first operand (x or
+// a), bit 1 the second (b), bit 2 the result, bit 3 a third operand (c).
+inline constexpr uint8_t kReadsA = 1, kReadsB = 2, kReadsY = 4, kReadsC = 8;
+inline constexpr uint8_t unary_reads(UnaryOp op) {
+  switch (op) {
+    case UnaryOp::Neg:
+    case UnaryOp::Floor:
+    case UnaryOp::Ceil:
+    case UnaryOp::Trunc:
+    case UnaryOp::Round:
+    case UnaryOp::INeg:
+    case UnaryOp::Not:
+    case UnaryOp::IAbs:
+    case UnaryOp::Count_:
+      return 0;
+    case UnaryOp::Exp:
+    case UnaryOp::Tan:
+    case UnaryOp::Sqrt:
+      return kReadsY;
+    case UnaryOp::Log:
+    case UnaryOp::Log1p:
+    case UnaryOp::Sin:
+    case UnaryOp::Cos:
+    case UnaryOp::Square:
+    case UnaryOp::Fabs:
+    case UnaryOp::Tanh:
+    case UnaryOp::Sinh:
+    case UnaryOp::Cosh:
+    case UnaryOp::Atan:
+    case UnaryOp::Asin:
+    case UnaryOp::Acos:
+    case UnaryOp::Lgamma:
+    case UnaryOp::Erf:
+    case UnaryOp::Erfc:
+    case UnaryOp::Inv:
+    case UnaryOp::Logit:
+    case UnaryOp::Log1m:
+    case UnaryOp::Digamma:
+    case UnaryOp::Log1pExp:
+      return kReadsA;
+    case UnaryOp::Expm1:
+    case UnaryOp::InvLogit:
+    case UnaryOp::Table:
+      return static_cast<uint8_t>(kReadsA | kReadsY);
+  }
+  return kReadsA;
+}
+inline constexpr bool unary_has_pullback(UnaryOp op) {
+  switch (op) {
+    case UnaryOp::Neg:
+    case UnaryOp::Exp:
+    case UnaryOp::Log:
+    case UnaryOp::Log1p:
+    case UnaryOp::Expm1:
+    case UnaryOp::Sin:
+    case UnaryOp::Cos:
+    case UnaryOp::Tan:
+    case UnaryOp::Sqrt:
+    case UnaryOp::Square:
+    case UnaryOp::Fabs:
+    case UnaryOp::Tanh:
+    case UnaryOp::Sinh:
+    case UnaryOp::Cosh:
+    case UnaryOp::Atan:
+    case UnaryOp::Asin:
+    case UnaryOp::Acos:
+    case UnaryOp::Lgamma:
+    case UnaryOp::Erf:
+    case UnaryOp::Erfc:
+    case UnaryOp::Inv:
+    case UnaryOp::InvLogit:
+    case UnaryOp::Logit:
+    case UnaryOp::Log1m:
+    case UnaryOp::Table:
+    case UnaryOp::Digamma:
+    case UnaryOp::Log1pExp:
+      return true;
+    case UnaryOp::Floor:
+    case UnaryOp::Ceil:
+    case UnaryOp::Trunc:
+    case UnaryOp::Round:
+    case UnaryOp::INeg:
+    case UnaryOp::Not:
+    case UnaryOp::IAbs:
+    case UnaryOp::Count_:
+      return false;
+  }
+  return true;
+}
+inline constexpr uint8_t binary_reads(BinaryOp op) {
+  switch (op) {
+    case BinaryOp::Add:
+    case BinaryOp::Sub:
+    case BinaryOp::IAdd:
+    case BinaryOp::ISub:
+    case BinaryOp::IMul:
+    case BinaryOp::IDiv:
+    case BinaryOp::IMod:
+    case BinaryOp::And:
+    case BinaryOp::Or:
+    case BinaryOp::TripCount:
+    case BinaryOp::Count_:
+      return 0;
+    case BinaryOp::Mul:
+    case BinaryOp::Fmax:
+    case BinaryOp::Fmin:
+    case BinaryOp::Atan2:
+    case BinaryOp::LogSumExp:
+    case BinaryOp::LogDiffExp:
+    case BinaryOp::MultiplyLog:
+    case BinaryOp::Lbeta:
+      return static_cast<uint8_t>(kReadsA | kReadsB);
+    case BinaryOp::Div:
+    case BinaryOp::Pow:
+    case BinaryOp::Hypot:
+      return static_cast<uint8_t>(kReadsA | kReadsB | kReadsY);
+  }
+  return static_cast<uint8_t>(kReadsA | kReadsB | kReadsY);
+}
+inline constexpr bool binary_has_pullback(BinaryOp op) {
+  switch (op) {
+    case BinaryOp::Add:
+    case BinaryOp::Sub:
+    case BinaryOp::Mul:
+    case BinaryOp::Div:
+    case BinaryOp::Pow:
+    case BinaryOp::Fmax:
+    case BinaryOp::Fmin:
+    case BinaryOp::Atan2:
+    case BinaryOp::Hypot:
+    case BinaryOp::LogSumExp:
+    case BinaryOp::LogDiffExp:
+    case BinaryOp::MultiplyLog:
+    case BinaryOp::Lbeta:
+      return true;
+    case BinaryOp::IAdd:
+    case BinaryOp::ISub:
+    case BinaryOp::IMul:
+    case BinaryOp::IDiv:
+    case BinaryOp::IMod:
+    case BinaryOp::And:
+    case BinaryOp::Or:
+    case BinaryOp::TripCount:
+    case BinaryOp::Count_:
+      return false;
+  }
+  return false;
+}
+inline constexpr uint8_t ternary_reads(TernaryOp op) {
+  switch (op) {
+    case TernaryOp::Fma:
+      return static_cast<uint8_t>(kReadsA | kReadsB);
+    case TernaryOp::LogMix:
+    case TernaryOp::Count_:
+      return static_cast<uint8_t>(kReadsA | kReadsB | kReadsC);
+  }
+  return static_cast<uint8_t>(kReadsA | kReadsB | kReadsC);
+}
+inline constexpr uint8_t reduce_reads(ReduceOp op) {
+  switch (op) {
+    case ReduceOp::Sum:
+      return 0;
+    case ReduceOp::Max:
+    case ReduceOp::Min:
+    case ReduceOp::LogSumExp:
+    case ReduceOp::Count_:
+      return static_cast<uint8_t>(kReadsA | kReadsY);
+  }
+  return static_cast<uint8_t>(kReadsA | kReadsY);
+}
+// Whether a UnaryRule or BinaryRule AdjAccum may store its result in
+// full (kAdjOverwrite): the rule has a pullback that writes every
+// active operand's cell.
+inline constexpr bool unary_rule_overwrites(UnaryOp op) {
+  switch (op) {
+    case UnaryOp::Neg:
+    case UnaryOp::Exp:
+    case UnaryOp::Log:
+    case UnaryOp::Log1p:
+    case UnaryOp::Expm1:
+    case UnaryOp::Sin:
+    case UnaryOp::Cos:
+    case UnaryOp::Tan:
+    case UnaryOp::Sqrt:
+    case UnaryOp::Square:
+    case UnaryOp::Fabs:
+    case UnaryOp::Tanh:
+    case UnaryOp::Sinh:
+    case UnaryOp::Cosh:
+    case UnaryOp::Atan:
+    case UnaryOp::Asin:
+    case UnaryOp::Acos:
+    case UnaryOp::Lgamma:
+    case UnaryOp::Erf:
+    case UnaryOp::Erfc:
+    case UnaryOp::Inv:
+    case UnaryOp::InvLogit:
+    case UnaryOp::Logit:
+    case UnaryOp::Log1m:
+    case UnaryOp::Table:
+    case UnaryOp::Digamma:
+    case UnaryOp::Log1pExp:
+      return true;
+    case UnaryOp::Floor:
+    case UnaryOp::Ceil:
+    case UnaryOp::Trunc:
+    case UnaryOp::Round:
+    case UnaryOp::INeg:
+    case UnaryOp::Not:
+    case UnaryOp::IAbs:
+    case UnaryOp::Count_:
+      return false;
+  }
+  return true;
+}
+inline constexpr bool binary_rule_overwrites(BinaryOp op) {
+  switch (op) {
+    case BinaryOp::Add:
+    case BinaryOp::Sub:
+    case BinaryOp::Mul:
+    case BinaryOp::Div:
+    case BinaryOp::Pow:
+    case BinaryOp::Atan2:
+    case BinaryOp::Hypot:
+    case BinaryOp::LogSumExp:
+    case BinaryOp::LogDiffExp:
+    case BinaryOp::MultiplyLog:
+    case BinaryOp::Lbeta:
+      return true;
+    case BinaryOp::Fmax:
+    case BinaryOp::Fmin:
+    case BinaryOp::IAdd:
+    case BinaryOp::ISub:
+    case BinaryOp::IMul:
+    case BinaryOp::IDiv:
+    case BinaryOp::IMod:
+    case BinaryOp::And:
+    case BinaryOp::Or:
+    case BinaryOp::TripCount:
+    case BinaryOp::Count_:
+      return false;
+  }
+  return false;
+}
+// Whether an AdjAccum in `mode`, with the op's aux, may store its
+// result in full (kAdjOverwrite) instead of adding it.
+inline constexpr bool adj_supports_overwrite(AdjMode mode, uint32_t aux) {
+  switch (mode) {
+    case AdjMode::UnaryRule:
+      return unary_rule_overwrites(static_cast<UnaryOp>(aux & 0xFFFFu));
+    case AdjMode::BinaryRule:
+      return binary_rule_overwrites(static_cast<BinaryOp>(aux & 0xFFFFu));
+    case AdjMode::Whole:
+    case AdjMode::Slice:
+    case AdjMode::Lp:
+    case AdjMode::TernaryRule:
+      return true;
+    case AdjMode::Assign:
+    case AdjMode::Index:
+    case AdjMode::Scatter:
+    case AdjMode::GatherFrom:
+    case AdjMode::InsertPull:
+    case AdjMode::SelectRoute:
+    case AdjMode::ReduceRule:
+    case AdjMode::DotRule:
+    case AdjMode::Count_:
+      return false;
+  }
+  return false;
+}
+
 enum ForLaw : uint8_t {
   kForReverse = 1u << 0,
   kLoopPushTrip = 1u << 1,

@@ -14,9 +14,13 @@
 #include <stan/math/prim/fun/inv_logit.hpp>
 #include <stan/math/prim/fun/lbeta.hpp>
 #include <stan/math/prim/fun/lgamma.hpp>
+#include <stan/math/prim/fun/log1m.hpp>
 #include <stan/math/prim/fun/log1p.hpp>
 #include <stan/math/prim/fun/log1p_exp.hpp>
+#include <stan/math/prim/fun/log_diff_exp.hpp>
+#include <stan/math/prim/fun/log_sum_exp.hpp>
 #include <stan/math/prim/fun/logit.hpp>
+#include <stan/math/prim/fun/multiply_log.hpp>
 
 #include <cmath>
 #include <cstdint>
@@ -141,7 +145,7 @@ STANLI_FOLD_OP inline double unary_value_of(uint32_t aux, double x) {
   } else if constexpr (op == UnaryOp::Not) {
     return x == 0.0 ? 1.0 : 0.0;
   } else if constexpr (op == UnaryOp::Log1m) {
-    return special_value(STANLI_JIT_SPECIAL_LOG1M, x, 0.0, 0.0);
+    return stan::math::log1m(x);
   } else if constexpr (op == UnaryOp::IAbs) {
     return (double)int_abs(to_int(x));
   } else if constexpr (op == UnaryOp::Table) {
@@ -236,7 +240,9 @@ inline double unary_value(UnaryOp op, uint32_t aux, double x) {
 // Where the graph has a table row for an op, the pullback is that row, so
 // that StanLIR and the graph kernel agree bitwise (Inv, Expm1, Erf, Erfc,
 // Atan, Asin and Acos group their arithmetic differently from the textbook
-// form).
+// form). table_pullback_of inlines a row; table_pullback dispatches at run
+// time. Cos keeps its own form, t * -sin(x), which the JIT also emits; the
+// row's -(seed * sin(x)) can differ from it in the sign of a NaN.
 template <UnaryOp op>
 STANLI_FOLD_OP inline void unary_pullback_of(uint32_t aux, double x, double y,
                                              double t, double& acc) {
@@ -252,15 +258,15 @@ STANLI_FOLD_OP inline void unary_pullback_of(uint32_t aux, double x, double y,
   } else if constexpr (op == UnaryOp::Log) {
     acc += t / x;
   } else if constexpr (op == UnaryOp::Log1p) {
-    acc += t / (1.0 + x);
+    table_pullback_of<OP_LOG1P>(x, y, t, acc);
   } else if constexpr (op == UnaryOp::Expm1) {
     table_pullback(OP_EXPM1, x, y, t, acc);
   } else if constexpr (op == UnaryOp::Sin) {
-    acc += t * std::cos(x);
+    table_pullback_of<OP_SIN>(x, y, t, acc);
   } else if constexpr (op == UnaryOp::Cos) {
     acc += t * -std::sin(x);
   } else if constexpr (op == UnaryOp::Tan) {
-    acc += t * (1.0 + y * y);
+    table_pullback_of<OP_TAN>(x, y, t, acc);
   } else if constexpr (op == UnaryOp::Sqrt) {
     if (y != 0.0) acc += t / (2.0 * y);
   } else if constexpr (op == UnaryOp::Square) {
@@ -271,9 +277,9 @@ STANLI_FOLD_OP inline void unary_pullback_of(uint32_t aux, double x, double y,
     const double ch = std::cosh(x);
     acc += t / (ch * ch);
   } else if constexpr (op == UnaryOp::Sinh) {
-    acc += t * std::cosh(x);
+    table_pullback_of<OP_SINH>(x, y, t, acc);
   } else if constexpr (op == UnaryOp::Cosh) {
-    acc += t * std::sinh(x);
+    table_pullback_of<OP_COSH>(x, y, t, acc);
   } else if constexpr (op == UnaryOp::Atan) {
     table_pullback(OP_ATAN, x, y, t, acc);
   } else if constexpr (op == UnaryOp::Asin) {
@@ -281,7 +287,7 @@ STANLI_FOLD_OP inline void unary_pullback_of(uint32_t aux, double x, double y,
   } else if constexpr (op == UnaryOp::Acos) {
     table_pullback(OP_ACOS, x, y, t, acc);
   } else if constexpr (op == UnaryOp::Lgamma) {
-    acc += t * stan::math::digamma(x);
+    table_pullback_of<OP_LGAMMA>(x, y, t, acc);
   } else if constexpr (op == UnaryOp::Erf) {
     table_pullback(OP_ERF, x, y, t, acc);
   } else if constexpr (op == UnaryOp::Erfc) {
@@ -289,9 +295,7 @@ STANLI_FOLD_OP inline void unary_pullback_of(uint32_t aux, double x, double y,
   } else if constexpr (op == UnaryOp::Inv) {
     table_pullback(OP_INV, x, y, t, acc);
   } else if constexpr (op == UnaryOp::Log1m) {
-    double adj[3] = {acc, 0.0, 0.0};
-    special_pullback(STANLI_JIT_SPECIAL_LOG1M, x, 0.0, 0.0, y, t, adj);
-    acc = adj[0];
+    acc += t / (x - 1.0);
   } else if constexpr (op == UnaryOp::Table) {
     table_pullback(aux, x, y, t, acc);
   } else if constexpr (op == UnaryOp::InvLogit) {
@@ -301,7 +305,7 @@ STANLI_FOLD_OP inline void unary_pullback_of(uint32_t aux, double x, double y,
   } else if constexpr (op == UnaryOp::Digamma) {
     table_pullback(OP_DIGAMMA, x, y, t, acc);
   } else if constexpr (op == UnaryOp::Log1pExp) {
-    acc += t * stan::math::inv_logit(x);
+    table_pullback_of<OP_LOG1P_EXP>(x, y, t, acc);
   }
 }
 
@@ -435,11 +439,11 @@ STANLI_FOLD_OP inline double binary_value_of(double a, double b) {
   } else if constexpr (op == BinaryOp::TripCount) {
     return (double)std::max<int64_t>(0, (int64_t)b - (int64_t)a + 1);
   } else if constexpr (op == BinaryOp::LogSumExp) {
-    return special_value(STANLI_JIT_SPECIAL_LOG_SUM_EXP, a, b, 0.0);
+    return stan::math::log_sum_exp(a, b);
   } else if constexpr (op == BinaryOp::LogDiffExp) {
-    return special_value(STANLI_JIT_SPECIAL_LOG_DIFF_EXP, a, b, 0.0);
+    return stan::math::log_diff_exp(a, b);
   } else if constexpr (op == BinaryOp::MultiplyLog) {
-    return special_value(STANLI_JIT_SPECIAL_MULTIPLY_LOG, a, b, 0.0);
+    return stan::math::multiply_log(a, b);
   } else if constexpr (op == BinaryOp::Lbeta) {
     return stan::math::lbeta(a, b);
   } else {
@@ -551,14 +555,17 @@ STANLI_FOLD_OP inline void binary_pullback_of(uint8_t law, double a, double b,
   } else if constexpr (op == BinaryOp::LogSumExp ||
                        op == BinaryOp::LogDiffExp ||
                        op == BinaryOp::MultiplyLog) {
-    constexpr uint32_t id =
-        op == BinaryOp::LogSumExp    ? STANLI_JIT_SPECIAL_LOG_SUM_EXP
-        : op == BinaryOp::LogDiffExp ? STANLI_JIT_SPECIAL_LOG_DIFF_EXP
-                                     : STANLI_JIT_SPECIAL_MULTIPLY_LOG;
-    double adj[3] = {-0.0, -0.0, -0.0};
-    special_pullback(id, a, b, 0.0, y, t, adj);
-    ca += adj[0];
-    cb += adj[1];
+    // Each rule adds once into its adjoints, so this sum is the rule's
+    // own sum into ca and cb.
+    double da = -0.0, db = -0.0;
+    if constexpr (op == BinaryOp::LogSumExp)
+      lse2_rule(t, a, b, da, db);
+    else if constexpr (op == BinaryOp::LogDiffExp)
+      log_diff_exp_rule(t, a, b, da, db);
+    else
+      lmultiply_rule(t, a, b, da, db);
+    ca += da;
+    cb += db;
   } else if constexpr (op == BinaryOp::Lbeta) {
     const double dab = stan::math::digamma(a + b);
     ca += t * (stan::math::digamma(a) - dab);

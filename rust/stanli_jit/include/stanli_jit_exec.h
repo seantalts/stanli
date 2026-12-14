@@ -26,7 +26,7 @@
 #ifndef STANLI_JIT_EXEC_H
 #define STANLI_JIT_EXEC_H
 
-#include "stanli_jit.h"
+#include <stanli/stanli_jit.h>
 
 #ifdef __cplusplus
 extern "C" {
