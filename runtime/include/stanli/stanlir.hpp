@@ -25,6 +25,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <limits>
@@ -1056,6 +1057,24 @@ class SiteStorage {
   ScratchArena scratch_;
 };
 
+// Zeroes dst[0, n). Small models' adjoint arrays hold a few doubles, and
+// clang turns a loop of zero stores into a call to bzero, so up to 15
+// doubles are zeroed by memsets of fixed size, each of which compiles to
+// stores. InterpRunner uses it to clear adjoints before each gradient.
+inline void zero_values(double* dst, size_t n) {
+  if (n >= 16) {
+    std::memset(dst, 0, n * sizeof(double));
+    return;
+  }
+  for (size_t chunk = 8; chunk > 1; chunk /= 2) {
+    if (n & chunk) {
+      std::memset(dst, 0, chunk * sizeof(double));
+      dst += chunk;
+    }
+  }
+  if (n & 1) *dst = 0.0;
+}
+
 // Runs a module at IrStage::Core; the constructor verifies the stage.
 class InterpRunner {
  public:
@@ -1150,6 +1169,9 @@ class InterpRunner {
   uint32_t wa_fn_;
   std::vector<double> vals_;
   std::vector<double> adj_;
+  // The adjoint cells that a reverse sweep zeroes before it starts: the
+  // sweep function's n_adj_entry, or all of adj_.
+  int64_t adj_zero_ = 0;
   // Parameters saved by forward() on a joint FwdBwd runner for legacy
   // forward()+reverse() callers.
   std::vector<double> last_params_;

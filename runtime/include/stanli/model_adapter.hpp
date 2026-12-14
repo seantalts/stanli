@@ -172,7 +172,9 @@ inline void gradient<stanli::ExecutorModel>(const stanli::ExecutorModel& model,
   stanli::Executor& ex = model.executor();
   const int64_t n = ex.n_params();
   Eigen::Map<Eigen::VectorXd>(ex.params_data(), n) = x;
-  grad_f.resize(n);
+  // A sampler passes the same vector every time; Eigen's resize is an
+  // out-of-line call even when the size already matches.
+  if (grad_f.size() != n) grad_f.resize(n);
   try {
     f = ex.gradient(grad_f.data());
   } catch (const std::exception& e) {

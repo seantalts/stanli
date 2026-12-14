@@ -160,6 +160,63 @@ int main() {
            std::isinf(lp_propto) && lp_propto < 0);
   }
 
+  // A sampler passes the same gradient vector to every proposal, and the
+  // specialization skips the resize when its size already matches. Reuse one
+  // pre-sized vector across valid, rejected and valid proposals. The rejected
+  // proposal must be -inf with every component zero. The valid proposal
+  // after it must match a fresh executor bit for bit, so no state from the
+  // rejection survives in the executor's adjoints or in the vector.
+  {
+    const std::string mir = slurp("tests/fixtures/island_guard_chain.mir");
+    const std::string data = slurp("tests/fixtures/island_guard_chain.json");
+    CompiledModel cm = compile_model(mir, DataMap::from_json(data));
+    Executor ex(std::move(cm.program));
+    ExecutorModel model(ex);
+    const int64_t n = ex.n_params();
+    expect("reuse: two parameters", n == 2);
+
+    // Parameters are (a, b). b <= 0 rejects; a <= 0 and a > 0 take
+    // different branches, so the two valid points use different adjoints.
+    const double points[3][2] = {{-1.5, 2.0}, {0.0, -1.0}, {3.0, 1.5}};
+    auto fresh = [&](const double* p, double& f, Eigen::VectorXd& g) {
+      CompiledModel cm2 = compile_model(mir, DataMap::from_json(data));
+      Executor ex2(std::move(cm2.program));
+      ExecutorModel model2(ex2);
+      Eigen::VectorXd q(n);
+      for (int64_t i = 0; i < n; ++i) q(i) = p[i];
+      stan::callbacks::logger logger;
+      stan::model::gradient(model2, q, f, g, logger);
+    };
+
+    Eigen::VectorXd grad(n);
+    const double* storage = grad.data();
+    stan::callbacks::logger logger;
+    for (int k = 0; k < 3; ++k) {
+      const std::string tag = "reuse point" + std::to_string(k);
+      Eigen::VectorXd q(n);
+      for (int64_t i = 0; i < n; ++i) q(i) = points[k][i];
+      double f = 0;
+      stan::model::gradient(model, q, f, grad, logger);
+      expect(tag + " kept the vector's storage",
+             grad.data() == storage && grad.size() == n);
+      if (k == 1) {
+        expect(tag + " rejected is -inf", std::isinf(f) && f < 0);
+        for (int64_t i = 0; i < n; ++i)
+          expect_eq(tag + " g" + std::to_string(i), grad(i), 0.0);
+        continue;
+      }
+      double f_fresh = 0;
+      Eigen::VectorXd g_fresh;
+      fresh(points[k], f_fresh, g_fresh);
+      expect(tag + " is finite", std::isfinite(f));
+      expect_eq(tag + " lp", f, f_fresh);
+      for (int64_t i = 0; i < n; ++i) {
+        expect(tag + " g" + std::to_string(i) + " nonzero", grad(i) != 0.0);
+        expect_eq(tag + " g" + std::to_string(i), grad(i), g_fresh(i));
+      }
+    }
+  }
+
   if (failures == 0) std::printf("test_model_adapter OK\n");
   return failures == 0 ? 0 : 1;
 }

@@ -2475,6 +2475,36 @@ void test_ordered_logistic_glm_location_scratch() {
   }
 }
 
+// zero_values clears adjoints before each gradient. Below 16 doubles it
+// zeroes chunks of 8, 4, 2 and 1; at 16 and above it makes one memset. Every
+// length from 0 to 33 covers each chunk combination, both sides of the
+// boundary at 16 (15, 16, 17) and an unaligned start. The test checks that
+// [0, n) becomes +0.0 and that the cells before and after keep their
+// poisoned bits.
+void test_zero_values_prefix() {
+  constexpr size_t kGuard = 9;
+  double poison;
+  const uint64_t poison_bits = 0x7ff8dead0000beefULL;  // quiet NaN, payload
+  std::memcpy(&poison, &poison_bits, sizeof poison);
+  for (size_t start = 0; start < 2; ++start) {
+    for (size_t n = 0; n <= 33; ++n) {
+      std::vector<double> buf(start + n + kGuard, poison);
+      zero_values(buf.data() + start, n);
+      const std::string t =
+          "start=" + std::to_string(start) + " n=" + std::to_string(n);
+      for (size_t i = 0; i < start; ++i)
+        expect_true(t + " before[" + std::to_string(i) + "] kept",
+                    same_bits(buf[i], poison));
+      for (size_t i = 0; i < n; ++i)
+        expect_true(t + " [" + std::to_string(i) + "] zeroed",
+                    same_bits(buf[start + i], 0.0));
+      for (size_t i = n; i < n + kGuard; ++i)
+        expect_true(t + " [" + std::to_string(i) + "] kept",
+                    same_bits(buf[start + i], poison));
+    }
+  }
+}
+
 void test_lazy_branch_adjoint_zeroing() {
   // A large active vector defined only inside an If branch should live past
   // n_adj_entry so untaken branches pay zero entry memset cost, while taken
@@ -8180,6 +8210,7 @@ int main() {
       {"density_pullback_long", test_density_pullback_long},
       {"ordered_logistic_glm_location_scratch",
        test_ordered_logistic_glm_location_scratch},
+      {"zero_values_prefix", test_zero_values_prefix},
       {"lazy_branch_adjoint_zeroing", test_lazy_branch_adjoint_zeroing},
       {"fused_independent_loops", test_fused_independent_loops},
       {"activity_primal_reads_and_inplace_linear_adj",
