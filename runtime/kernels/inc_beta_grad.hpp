@@ -21,9 +21,13 @@
 //   * where the series of both sides would be long (large a and b near the
 //     mean of the distribution, where it needs on the order of
 //     sqrt(a + b) terms and loses accuracy with each), integrates by
-//     tanh-sinh quadrature instead.
-// It returns false when neither method gives finite partials; the caller then
-// uses Stan Math's formulas. Accuracy and timing:
+//     tanh-sinh quadrature instead;
+//   * where quadrature fails too, sums a series that provably stops, first
+//     one whose terms decay from the start, then one whose terms grow
+//     before they fall (log_inc_beta_grad lists the steps).
+// It returns false when no step gives finite partials in a and b; the
+// caller then uses Stan Math's formulas. After the last step the partial in
+// z may be non-finite while the others are kept. Accuracy and timing:
 // notes/performance/2026-12-14-beta-lcdf-gradient.md.
 #ifndef STANLI_KERNELS_INC_BETA_GRAD_HPP
 #define STANLI_KERNELS_INC_BETA_GRAD_HPP
@@ -98,28 +102,63 @@ namespace inc_beta_detail {
 constexpr double kTol = 0x1p-56;
 constexpr double kMaxTerms = 1e6;
 
-// Whether a series whose term ratios are all at most rho stops (by the test
-// in series_log_grad) within kMaxTerms terms: t_k <= rho^k, and the test
-// passes once rho^k rho / (1 - rho) <= kTol.
-inline bool series_converges(double rho) {
-  if (!(rho < 1.0)) return false;
-  if (rho == 0.0) return true;
-  const double terms = std::log(kTol * (1.0 - rho) / rho) / std::log(rho);
-  return terms < kMaxTerms;
+// Bounds on the length of the series of 2F1(A, 1; P1; x), whose term ratio
+// (A + k) x / (P1 + k) moves monotonically from its k = 0 value to x.
+// rho = max(A x / P1, x) is its largest value. Where rho < 1 the terms decay
+// at least as fast as rho^k from the start, and mean_terms = rho / (1 - rho)
+// is the mean term index of that geometric series, which sets the rounding
+// error of the sum (series_log_inc_beta_grad). Where rho is above
+// r = (1 + x) / 2, the ratio falls to r by k0 = (A x - r P1) / (r - x), and
+// from there the terms decay at least as fast as r^k. Where rho >= 1
+// (grows: the terms rise before they fall) that is the only bound, and
+// mean_terms is k0 + r / (1 - r). At x = 1e-15, A = 1e16 + 1, P1 = 2, rho
+// is 5 and the ratio is below 1/2 from k = 18.
+struct SeriesBound {
+  double rho, x, k0 = INFINITY, mean_terms = INFINITY;
+  bool grows;
+};
+inline SeriesBound series_bound(double A, double P1, double x) {
+  SeriesBound out;
+  out.x = x;
+  out.rho = std::fmax(A * x / P1, x);
+  out.grows = !(out.rho < 1.0);
+  if (!out.grows) out.mean_terms = out.rho / (1.0 - out.rho);
+  const double r = 0.5 * (1.0 + x);
+  if (out.rho > r && r < 1.0) {
+    out.k0 = std::ceil((A * x - r * P1) / (r - x));
+    if (out.grows) out.mean_terms = out.k0 + r / (1.0 - r);
+  }
+  return out;
+}
+
+// Whether the series provably stops (by the test in series_log_grad, once
+// a ratio r bounds the later terms: r^k r / (1 - r) <= kTol) within
+// kMaxTerms terms: from the start with ratio rho, or, where late is true,
+// also after k0 terms with ratio (1 + x) / 2.
+inline bool series_stops(const SeriesBound& s, bool late) {
+  const auto terms = [](double r) {
+    return r == 0.0 ? 1.0 : std::log(kTol * (1.0 - r) / r) / std::log(r);
+  };
+  if (!s.grows && terms(s.rho) < kMaxTerms) return true;
+  return late && s.k0 + terms(0.5 * (1.0 + s.x)) < kMaxTerms;
 }
 
 // d log V / dx, d log V / dp and d log V / dq for V = I_x(p, q), from
 //   V = x^p (1 - x)^q / (p B(p, q)) F,  F = 2F1(p + q, 1; p + 1; x),
-// whose term ratio (p + q + k) x / (p + 1 + k) lies between its k = 0 value
-// and x; rho bounds it and must pass series_converges. x + x_lo is x to
+// whose term ratio (p + q + k) x / (p + 1 + k) moves monotonically from its
+// k = 0 value to x. rho is SeriesBound::rho, and the series must provably
+// stop within kMaxTerms (series_stops). x + x_lo is x to
 // twice the precision (x_lo is 0 on the I side), and u = 1 - x. The parts
 // that do not depend on F are passed in:
 //   lead_p = log x + psi(p + q) - psi(p + 1),
 //   lead_q = log(1 - x) + psi(p + q) - psi(q).
+// mag is the larger of |lead_p| + |F's part of d_p| and the same for d_q,
+// the scale of the rounding error in d_p and d_q where those parts cancel.
 // Returns false if the series did not stop.
 inline bool series_log_grad(double p, double q, double x, double x_lo, double u,
                             double rho, double lead_p, double lead_q,
-                            double& d_x, double& d_p, double& d_q) {
+                            double& d_x, double& d_p, double& d_q,
+                            double& mag) {
   // t_{k+1} = t_k (A + k) x / (P1 + k), A = p + q, P1 = p + 1.
   // dF/dA = sum_k t_k S_k with S_k = sum_{j<k} 1/(A + j); dF/dP1 = -sum_k
   // t_k sum_{j<k} 1/(P1 + j). Their sum dF/dp is (1 - q) * sum_k t_k D_k
@@ -132,8 +171,12 @@ inline bool series_log_grad(double p, double q, double x, double x_lo, double u,
   // Tail bounds after term k with all later ratios <= rho:
   //   sum_{m>0} t rho^m                    = t g,        g = rho/(1-rho)
   //   sum_{m>0} t rho^m (s + m inc)        = t (s g + inc g2), g2 = g/(1-rho)
-  // where inc bounds each later increment of s.
-  const double g = rho / (1.0 - rho), g2 = g / (1.0 - rho);
+  // where inc bounds each later increment of s. Where the terms grow
+  // (rho >= 1) no ratio bounds them all from the start; there rho is the
+  // larger of x and the next ratio, which bounds every later one once the
+  // ratios fall.
+  const bool grows = !(rho < 1.0);
+  double g = rho / (1.0 - rho), g2 = g / (1.0 - rho);
   bool converged = false;
   for (double k = 0; k < kMaxTerms; k += 1.0) {
     const double inv_a = 1.0 / (A + k);  // 1/(A + k)
@@ -146,6 +189,12 @@ inline bool series_log_grad(double p, double q, double x, double x_lo, double u,
     F += t;
     dF_dA += t * s_A;
     dF_dD += t * s_D;
+    if (grows) {
+      const double next = std::fmax((A + (k + 1.0)) / (P1 + (k + 1.0)) * x, x);
+      if (!(next < 1.0)) continue;
+      g = next / (1.0 - next);
+      g2 = g / (1.0 - next);
+    }
     if (t * g <= kTol * F && t * (s_A * g + inv_a * g2) <= kTol * dF_dA &&
         t * (s_D * g + inc_d * g2) <= kTol * dF_dD) {
       converged = true;
@@ -155,21 +204,29 @@ inline bool series_log_grad(double p, double q, double x, double x_lo, double u,
   if (!converged) return false;
   // d V / dx is the density x^(p-1) (1-x)^(q-1) / B(p, q) = V p / (x u F).
   d_x = p / (x * u * F);
-  d_p = lead_p + ((1.0 - q) / P1) * (dF_dD / F);
-  d_q = lead_q + dF_dA / F;
+  const double f_p = ((1.0 - q) / P1) * (dF_dD / F), f_q = dF_dA / F;
+  d_p = lead_p + f_p;
+  d_q = lead_q + f_q;
+  mag = std::fmax(std::fabs(lead_p) + std::fabs(f_p),
+                  std::fabs(lead_q) + std::fabs(f_q));
   return true;
 }
 
 // Returns d * (v / p) for v, p > 0 without overflow or underflow in v / p.
+// Where v / p or the product is not normal, the exponents are split off
+// (frexp) and added, so the result has two roundings, not the error of
+// exp(log |d| + log v - log p), which grows with |log v| (about 700 ULP at
+// v = 1e-310).
 inline double scale_by_ratio(double d, double v, double p) {
   const double r = v / p;
   if (std::isnormal(r)) {
     const double out = d * r;
     if (std::isnormal(out) || out == 0.0) return out;
   }
-  if (d == 0.0) return d;
-  return std::copysign(
-      std::exp(std::log(std::fabs(d)) + std::log(v) - std::log(p)), d);
+  int ed, ev, ep;
+  const double md = std::frexp(d, &ed), mv = std::frexp(v, &ev),
+               mp = std::frexp(p, &ep);
+  return std::ldexp(md * mv / mp, ed + ev - ep);
 }
 
 // Sums of tanh-sinh quadrature: of w(t) = (t/t0)^(a-1) ((1-t)/(1-t0))^(b-1),
@@ -396,12 +453,17 @@ inline bool quadrature_log_grad(double a, double b, double z, bool upper,
 
 // The partials of log P from the series of one side (see log_inc_beta_grad),
 // choosing among the sides that use_i and use_c allow. Returns false if
-// neither is allowed or the result is not finite. last_resort says that the
+// neither is allowed or the partials are not finite. bound_i and bound_c are
+// the sides' SeriesBound. late marks step 4 of log_inc_beta_grad, where the
+// partial in z need not be finite, but the estimated rounding error of the
+// others must be within kLateRelErr of the larger of them. last_resort
+// says that the
 // caller has no other method left, so a V of 0 or a subnormal from Boost is
 // used as it is (below).
 inline bool series_log_inc_beta_grad(double a, double b, double z, bool upper,
-                                     double I, double rho_i, double rho_c,
-                                     bool use_i, bool use_c, bool last_resort,
+                                     double I, const SeriesBound& bound_i,
+                                     const SeriesBound& bound_c, bool use_i,
+                                     bool use_c, bool last_resort, bool late,
                                      double& d_z, double& d_a, double& d_b) {
   if (!use_i && !use_c) return false;
   const double A = a + b;
@@ -414,23 +476,23 @@ inline bool series_log_inc_beta_grad(double a, double b, double z, bool upper,
   // of dI/da and dI/db, V * (sum of the magnitudes of the bracket's terms +
   // rounding of the series). V is that side's regularized value; the series
   // terms carry a relative error of about their index, whose mean is
-  // kbar = rho / (1 - rho), on a d(log F) of about kbar log1p(kbar / A). The
+  // kbar (SeriesBound::mean_terms), on a d(log F) of about
+  // kbar log1p(kbar / A). The
   // complement's psi differences follow from psi(y + 1) = psi(y) + 1/y; they
   // are only estimates here.
   bool complement = use_c;
   if (use_i && use_c) {
-    const auto series_error = [A](double rho) {
-      const double kbar = rho / (1.0 - rho);
+    const auto series_error = [A](double kbar) {
       return kbar * std::log1p(kbar / A);
     };
     const double dpsi_a1 = dl_a1 + std::log1p(b / (a + 1.0)) - 1.0 / A;
     const double dpsi_b = dl_b + std::log1p(a / b);
     const double logs = std::fabs(log_z) + std::fabs(log1m_z);
     const double error_i = I * (logs + std::fabs(dpsi_a1) + std::fabs(dpsi_b) +
-                                series_error(rho_i));
-    const double error_c =
-        (1.0 - I) * (logs + std::fabs(dpsi_b - 1.0 / b) +
-                     std::fabs(dpsi_a1 + 1.0 / a) + series_error(rho_c));
+                                series_error(bound_i.mean_terms));
+    const double error_c = (1.0 - I) * (logs + std::fabs(dpsi_b - 1.0 / b) +
+                                        std::fabs(dpsi_a1 + 1.0 / a) +
+                                        series_error(bound_c.mean_terms));
     complement = error_c < error_i;
   }
   // The series of the side other than P gives P's partials through
@@ -440,7 +502,7 @@ inline bool series_log_inc_beta_grad(double a, double b, double z, bool upper,
   // return 0 for a complement far above the smallest double: ibetac at
   // y = 0.5, a = 1e-200, b = 1e-150 is 0, against about 1e-50), unless the
   // caller has no better method left (last_resort) and P > 0; then
-  // V is taken as it is, and scale_by_ratio goes through logs.
+  // V is taken as it is, and scale_by_ratio splits off the exponents.
   double V = 0.0, P = 0.0;
   if (complement != upper) {
     const double Ic =
@@ -462,29 +524,42 @@ inline bool series_log_inc_beta_grad(double a, double b, double z, bool upper,
   // log x + psi(A) - psi(p + 1) and log(1 - x) + psi(A) - psi(q), with the
   // logs of x and of A/(p + 1) taken together (log_mul1p): near rho = 1
   // they cancel.
-  double dx, dp, dq;
+  double dx, dp, dq, mag;
   const bool ok =
-      complement ? series_log_grad(
-                       b, a, x, x_lo, z, rho_c,
-                       log_mul1p(x, log1m_z, a / (b + 1.0)) +
-                           digamma_diff_less_log(b + 1.0, a) - 1.0 / A,
-                       log_mul1p(z, log_z, b / a) + digamma_diff_less_log(a, b),
-                       dx, dp, dq)
-                 : series_log_grad(
-                       a, b, x, 0.0, 1.0 - z, rho_i,
-                       log_mul1p(z, log_z, b / (a + 1.0)) + dl_a1 - 1.0 / A,
-                       log_mul1p(1.0 - z, log1m_z, a / b) + dl_b, dx, dp, dq);
+      complement
+          ? series_log_grad(
+                b, a, x, x_lo, z, bound_c.rho,
+                log_mul1p(x, log1m_z, a / (b + 1.0)) +
+                    digamma_diff_less_log(b + 1.0, a) - 1.0 / A,
+                log_mul1p(z, log_z, b / a) + digamma_diff_less_log(a, b), dx,
+                dp, dq, mag)
+          : series_log_grad(
+                a, b, x, 0.0, 1.0 - z, bound_i.rho,
+                log_mul1p(z, log_z, b / (a + 1.0)) + dl_a1 - 1.0 / A,
+                log_mul1p(1.0 - z, log1m_z, a / b) + dl_b, dx, dp, dq, mag);
   if (!ok) return false;
   // d log V / dz, / da and / db; dx/dz = -1 on the complement side.
   double gz = complement ? -dx : dx;
   double ga = complement ? dq : dp;
   double gb = complement ? dp : dq;
+  // The rounding error of d log P: about 2^-53 mag in d log V, times V / P.
+  double err = 0x1p-53 * mag;
   if (complement != upper) {
     gz = -scale_by_ratio(gz, V, P);
     ga = -scale_by_ratio(ga, V, P);
     gb = -scale_by_ratio(gb, V, P);
+    err = scale_by_ratio(err, V, P);
   }
-  if (!(std::isfinite(gz) && std::isfinite(ga) && std::isfinite(gb)))
+  // 1e-9 is the corpus gate's bound on relative error. err is an estimate,
+  // not a bound: on 52 random points that step 4 accepts, the measured
+  // error (against mpmath) reached 1.2e-9 of the larger partial. At
+  // z = 1e-15, a = 1, b = 1e16 the estimate is 6e-11 (measured: 2.6e-11 in
+  // d_b); at z = 1 - 7.8e-8, a = 3.6e9, b = 0.0015, where V / P is 1e122,
+  // it is about 1e3 times the partials, which come out near 1e110.
+  constexpr double kLateRelErr = 1e-9;
+  if (late && !(err <= kLateRelErr * std::fmax(std::fabs(ga), std::fabs(gb))))
+    return false;
+  if (!(std::isfinite(ga) && std::isfinite(gb) && (std::isfinite(gz) || late)))
     return false;
   d_z = gz;
   d_a = ga;
@@ -499,42 +574,68 @@ inline bool series_log_inc_beta_grad(double a, double b, double z, bool upper,
 // value of ibeta(a, b, z). Requires a and b positive and finite (the callers
 // check this first). Returns false, leaving the outputs unspecified, at z = 0
 // and z = 1 (where callers keep Stan Math's partials) and wherever it cannot
-// give finite partials.
+// give finite partials in a and b. d_z may be infinite or NaN where only the
+// last method below succeeds; callers that need it then take the density
+// over P.
 inline bool log_inc_beta_grad(double a, double b, double z, bool upper,
                               double I, double& d_z, double& d_a, double& d_b) {
   using namespace inc_beta_detail;  // NOLINT(build/namespaces)
   if (!(z > 0.0 && z < 1.0)) return false;
   // Both sides are B_x(p, q) = x^p (1-x)^q / p * F with
-  // F = 2F1(p + q, 1; p + 1; x), whose term ratio moves monotonically from
-  // its k = 0 value to x. I side: (p, q, x) = (a, b, z). Complement:
-  // (b, a, 1 - z). rho is the largest term ratio, and rho / (1 - rho) the
-  // mean term index of a geometric series with that ratio.
+  // F = 2F1(p + q, 1; p + 1; x). I side: (p, q, x) = (a, b, z).
+  // Complement: (b, a, 1 - z).
   const double A = a + b;
-  const double rho_i = std::fmax(A * z / (a + 1.0), z);
-  const double rho_c = std::fmax(A * (1.0 - z) / (b + 1.0), 1.0 - z);
-  // The series where that mean is at most kSeriesMeanTerms; quadrature
-  // where both sides exceed it (large a and b near the mean of the
-  // distribution); and the series where quadrature fails, as long as it
-  // provably converges (quadrature cannot resolve a shape below about 0.05
-  // at an end where the density is unbounded). Against mpmath, on 71
-  // points near the mean with a + b from 30 to 1e6 and 40 with a + b from
-  // 1e5 to 1e9, no partial missed the default tier with this bound, while
-  // with a bound of 300 eight did (by up to 50 times 2^-53 of the larger
-  // partial), and with the series wherever it converges 44 did (up to
-  // 4.5e3).
-  // There the series takes 2 to 9 us a call and quadrature 26 to 98 us
+  const SeriesBound bound_i = series_bound(A, a + 1.0, z);
+  const SeriesBound bound_c = series_bound(A, b + 1.0, 1.0 - z);
+  // In order:
+  //   1. the series where its mean term index is at most kSeriesMeanTerms;
+  //   2. quadrature (large a and b near the mean of the distribution);
+  //   3. the series where its terms decay from the start and it provably
+  //      stops within kMaxTerms (quadrature cannot resolve a shape below
+  //      about 0.05 at an end where the density is unbounded);
+  //   4. the series where it stops within kMaxTerms after its terms first
+  //      grow, accepting a partial in z that overflows.
+  // The first three require all three partials finite: a non-finite one
+  // marks a method that has failed (quadrature at z = 6.4e-5,
+  // a = 0.00118, b = 1.08e7 gives a non-finite d_z with d_a = -1.4e-14,
+  // where the true d_a is about -1e-303, and the series of step 3 gives it).
+  // Step 4 runs only where the others fail, which would otherwise leave
+  // Stan Math's partials:
+  //   * at z = 1e-15, a = 1, b = 1e16, quadrature misses the layer of
+  //     width 1/b next to z, and Stan Math gives d/d(log b) = -10 for
+  //     beta_lcdf, against 4.54e-4. The I side's series stops within 75
+  //     terms; I is 1 - e^-10 there and the partials of log I are
+  //     differences of terms about e^10 times larger, so they keep only
+  //     about 11 digits (1.6e-12 and 2.6e-11 relative error in d_a, d_b).
+  //     Growing series are not taken earlier for that reason: at z = 1e-3,
+  //     a = 1, b = 1e4 the I side's series gives d log I / db to 4.9e-12
+  //     relative error, quadrature to 1.5e-15.
+  //   * at z = 1e-310, a = b = 1, d log I / dz = 1/z overflows, while
+  //     d_a = log z and d_b = 1 are finite and needed whether or not z is a
+  //     parameter.
+  // Against mpmath, on 71 points near the mean with a + b from 30 to 1e6
+  // and 40 with a + b from 1e5 to 1e9, no partial missed the default tier
+  // with kSeriesMeanTerms = 100, while with 300 eight did (by up to 50
+  // times 2^-53 of the larger partial), and with the series wherever it
+  // converges 44 did (up to 4.5e3). There the series takes 2 to 9 us a call
+  // and quadrature 26 to 98 us
   // (notes/performance/2026-12-14-beta-lcdf-gradient.md).
   constexpr double kSeriesMeanTerms = 100.0;
-  const auto short_series = [](double rho) {
-    return rho < 1.0 && rho <= kSeriesMeanTerms * (1.0 - rho);
+  const auto short_series = [](const SeriesBound& s) {
+    return !s.grows && s.mean_terms <= kSeriesMeanTerms;
   };
-  return series_log_inc_beta_grad(a, b, z, upper, I, rho_i, rho_c,
-                                  short_series(rho_i), short_series(rho_c),
-                                  false, d_z, d_a, d_b) ||
+  constexpr bool kLastResort = true, kLate = true;
+  return series_log_inc_beta_grad(a, b, z, upper, I, bound_i, bound_c,
+                                  short_series(bound_i), short_series(bound_c),
+                                  !kLastResort, !kLate, d_z, d_a, d_b) ||
          quadrature_log_grad(a, b, z, upper, d_z, d_a, d_b) ||
-         series_log_inc_beta_grad(a, b, z, upper, I, rho_i, rho_c,
-                                  series_converges(rho_i),
-                                  series_converges(rho_c), true, d_z, d_a, d_b);
+         series_log_inc_beta_grad(a, b, z, upper, I, bound_i, bound_c,
+                                  series_stops(bound_i, !kLate),
+                                  series_stops(bound_c, !kLate), kLastResort,
+                                  !kLate, d_z, d_a, d_b) ||
+         series_log_inc_beta_grad(
+             a, b, z, upper, I, bound_i, bound_c, series_stops(bound_i, kLate),
+             series_stops(bound_c, kLate), kLastResort, kLate, d_z, d_a, d_b);
 }
 
 }  // namespace dens

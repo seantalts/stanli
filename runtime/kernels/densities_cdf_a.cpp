@@ -462,7 +462,9 @@ using namespace stan::math;  // NOLINT(build/namespaces)
 // beta_lcdf and beta_lccdf as in Stan Math (the same checks, messages and
 // values), with the partials from log_inc_beta_grad instead of
 // grad_reg_inc_beta. Where that returns false (y = 0, y = 1, or no finite
-// result) the partials are Stan Math's.
+// result), and where the value is -inf (I or 1 - I is 0, as 1 - I is at
+// y = 1 - 2^-53, a = 2, b = 3), the partials are Stan Math's, so that a
+// non-finite value keeps Stan Math's non-finite partials with it.
 template <bool Complement, typename T_y, typename T_alpha, typename T_beta>
 stan::return_type_t<T_y, T_alpha, T_beta> beta_log_cdf(
     const char* function, const T_y& y, const T_alpha& alpha,
@@ -495,19 +497,29 @@ stan::return_type_t<T_y, T_alpha, T_beta> beta_log_cdf(
     const T_partials_return beta_dbl = beta_vec.val(n);
     const T_partials_return I =
         stan::math::inc_beta(alpha_dbl, beta_dbl, y_dbl);
-    log_p += stan::math::log(Complement ? 1.0 - I : I);
+    const T_partials_return P = Complement ? 1.0 - I : I;
+    log_p += stan::math::log(P);
     if constexpr (stan::is_any_autodiff_v<T_y, T_alpha, T_beta>) {
+      constexpr double sign = Complement ? -1.0 : 1.0;
+      // Stan Math's partial in y: the density over P.
+      const auto density_over_P = [&] {
+        return sign * stan::math::pow(1 - y_dbl, beta_dbl - 1) *
+               stan::math::pow(y_dbl, alpha_dbl - 1) * stan::math::inv(P) /
+               stan::math::beta(alpha_dbl, beta_dbl);
+      };
       T_partials_return d_y = 0, d_alpha = 0, d_beta = 0;
-      if (!log_inc_beta_grad(alpha_dbl, beta_dbl, y_dbl, Complement, I, d_y,
-                             d_alpha, d_beta)) {
+      if (P > 0.0 && log_inc_beta_grad(alpha_dbl, beta_dbl, y_dbl, Complement,
+                                       I, d_y, d_alpha, d_beta)) {
+        // d_y may overflow where the others are finite (at y = 1e-310,
+        // a = b = 1); Stan Math's form gives inf there, or the finite value
+        // where only log_inc_beta_grad's form overflows.
+        if (!std::isfinite(d_y)) d_y = density_over_P();
+      } else {
         // Stan Math's partials.
-        constexpr double sign = Complement ? -1.0 : 1.0;
         const T_partials_return betafunc =
             stan::math::beta(alpha_dbl, beta_dbl);
-        const T_partials_return inv_Pn =
-            stan::math::inv(Complement ? 1.0 - I : I);
-        d_y = sign * stan::math::pow(1 - y_dbl, beta_dbl - 1) *
-              stan::math::pow(y_dbl, alpha_dbl - 1) * inv_Pn / betafunc;
+        const T_partials_return inv_Pn = stan::math::inv(P);
+        d_y = density_over_P();
         T_partials_return g1 = 0, g2 = 0;
         if constexpr (stan::is_any_autodiff_v<T_alpha, T_beta>) {
           stan::math::grad_reg_inc_beta(

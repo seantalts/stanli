@@ -74,20 +74,76 @@ Which method runs:
    the end of the node range is not negligible: it cannot resolve a shape
    below about 0.05 at an end where the density is unbounded;
 3. otherwise the series on a side whose ratio bound proves that it stops
-   within 1e6 terms;
-4. otherwise, and at y = 0 and y = 1, Stan Math's formulas
+   within 1e6 terms with its terms decaying from the first;
+4. otherwise the series on a side whose terms first grow (first ratio
+   A x / P1 >= 1) but provably stop within 1e6 terms once the ratio has
+   fallen to (1 + x)/2. Here a non-finite partial in y does not reject the
+   partials in a and b, and the result is kept only where the estimated
+   rounding error, 2^-53 (|lead| + |series part|) V/P, is within 1e-9 of the
+   larger shape partial;
+5. otherwise, and at y = 0 and y = 1, Stan Math's formulas
    (`grad_reg_inc_beta` and its y partial), so the endpoints keep CmdStan's
    values, including -inf in beta at y = 1 and NaN in alpha at y = 0.
 
 A series that does not stop within its 1e6-term limit, or partials that are
-not finite, count as failure of that step, never as a result.
+not finite (in steps 1 to 3, any of the three), count as failure of that
+step, never as a result.
 
 `beta_lcdf` and `beta_lccdf` in `runtime/kernels/densities_cdf_a.cpp` keep
 Stan Math's checks, messages and values (`inc_beta`, then `log` of I or
-1 - I). So at y = 1 - 2^-53, `beta_lccdf(y | 2, 3)` is still -inf, because
-I rounds to 1, while its partials are finite (+1.08333, -36.4868). The
-X-list macro calls `cdf_impl::fn`, which finds these two and Stan Math's
-functions for the other CDFs.
+1 - I). Where that value is -inf (I or 1 - I is 0), the partials are Stan
+Math's too, so that a non-finite value keeps Stan Math's non-finite
+partials: at y = 1 - 2^-53, `beta_lccdf(y | 2, 3)` is -inf because I rounds
+to 1, and its partials are Stan Math's (they were finite, +1.08333 and
+-36.4868, before the round 3 change below), and likewise at y = 0.5,
+a = 1e-200, b = 1e-150, where 1 - I is about 1e-50 but rounds to 0. Where
+only the partial in y overflows after step 4, the kernel takes Stan Math's
+density over P for it. The X-list macro calls `cdf_impl::fn`, which finds
+these two and Stan Math's functions for the other CDFs.
+
+### Round 3 fixes (against `e63fd5404`)
+
+- At y = 1e-15, a = 1, b = 1e16 every step failed and the partials were
+  Stan Math's: d/d(log beta) = -10 for `beta_lcdf` (true: 4.540e-4) and
+  +220254.66 for `beta_lccdf` (true: -10). The I side's first term ratio is
+  5, so steps 1 and 3 do not apply, and quadrature misses the layer of
+  width 1/b next to z: past |tau| = 3 the node scan stops at the first
+  negligible term, before it reaches the layer, so each halving of the step
+  halves the sum. (Fixing the scan is left for later.) Step 4 takes the I
+  side, which stops within 75 terms. I is 1 - e^-10 there and the partials
+  of log I are differences of terms about e^10 times larger, so they are
+  accurate to 1.6e-12 (d alpha) and 2.6e-11 (d beta) relative, not to
+  20 ULP. The `a2f5db3a6` version, whose complement series stopped
+  unconverged at 1e6 terms, had d beta right only because a = 1 removes
+  the series from it, and d alpha 3% off.
+- Growing series are not admitted before quadrature: at y = 1e-3, a = 1,
+  b = 1e4, the I side's series gives d beta to 4.9e-12 relative, quadrature
+  to 1.5e-15.
+- At y = 1e-310, a = b = 1, d log I/dy = 1/y overflows, and the finite
+  shape partials (log y and 1) were rejected with it, whether or not y is a
+  parameter. The kernel cannot tell: every argument reaches it as an
+  autodiff type. Step 4 accepts them; d_y is then Stan Math's density over
+  P (+inf for the CDF, -1 for the CCDF).
+- `scale_by_ratio` formed d V/P through exp(log |d| + log V - log P) where
+  V/P is subnormal, which loses about |log V| ULP (1.6e-13 relative at
+  V = 1e-310); it now splits off the exponents with `frexp`.
+
+On 300000 random (y, a, b) with a, b from 1e-4 to 1e16 and y from 1e-320
+to 1 - 1e-16, against `e63fd5404`: every point where it gave partials gives
+the same bits, except 38 subnormal results, which changed through
+`scale_by_ratio`. Step 4 gives partials at 2644 points where it used Stan
+Math's formulas. On 52 of those sampled at random and checked against
+mpmath at 60 digits, the largest error is 1.2e-9 of the larger shape
+partial (most are below 1e-10). Stan Math's errors at the same points run
+from 1.3e-11 to 1.3 of the larger partial, and its partials are not finite
+at 8 of them. At one point, `beta_lcdf(0.99995798 | 215486.5, 0.0104)`, the
+new error (7.9e-11) is larger than Stan Math's (1.35e-11). Without the error estimate, step 4 gave partials near 1e110 at
+y = 1 - 7.8e-8, a = 3.6e9, b = 0.0015, where V/P is 1e122.
+
+`cm_betadiscrete`, paired and interleaved (e63fd5404, new, new, e63fd5404)
+`bench_grad --timed`, 3 rounds of 10 points, median of the means: 182.1 us
+per gradient at e63fd5404, 181.3 us now (0.995). Its gradients are the same
+bits.
 
 Not routed here, though they share Stan Math's routine: `beta_proportion_lcdf`
 and `_lccdf`, `neg_binomial_lcdf` and `_lccdf`, and the `student_t` CDFs call
