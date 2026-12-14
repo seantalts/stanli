@@ -8,36 +8,24 @@
 // rev overloads reuse their arena copies.
 //
 // out = constrained values, out2 = summed log-jacobian term.
-#include <stanli/stanlir_model_runner.hpp>
-#include <stanli/kernel_call.hpp>
+#include <stanli/bound_transform.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet.hpp>
-#include <stanli/bound_transform.hpp>
 #include <stanli/pairwise_sum.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 
 #include <stan/math.hpp>
+
+#include <algorithm>
+#include <limits>
+#include <stdexcept>
+#include <vector>
 
 namespace stanli {
 namespace {
 
-using bound::element_name;
-
 int64_t matrix_rows(const KernelCtx& ctx) {
   return ctx.n_idata > 0 ? ctx.idata[0] : 0;
-}
-
-void check_offset_multiplier(const Desc& mu, const Desc& sigma, int64_t rows) {
-  static constexpr const char* function = "offset_multiplier_constrain";
-  for (int64_t i = 0; i < mu.len; ++i)
-    if (!std::isfinite(mu.data[i]))
-      stan::math::check_finite(
-          function, element_name("offset", mu.len > 1, i, rows).c_str(),
-          mu.data[i]);
-  for (int64_t i = 0; i < sigma.len; ++i)
-    if (!(std::isfinite(sigma.data[i]) && sigma.data[i] > 0.0))
-      stan::math::check_positive_finite(
-          function, element_name("multiplier", sigma.len > 1, i, rows).c_str(),
-          sigma.data[i]);
 }
 
 // The arithmetic is in bound_transform.hpp, which the register program's
@@ -91,70 +79,17 @@ int64_t constrain_scratch(const Op& op, const Slot* slots) {
 // both explicit makes an empty outer batch a plain zero-iteration loop. The
 // kind is compile-time data, so registration still installs direct function
 // pointers and adds no dispatch to the execution path.
-enum class StructuredKind {
-  Simplex,
-  Ordered,
-  PositiveOrdered,
-  CholeskyCorr,
-  UnitVector,
-  SumToZero,
-  StochasticColumn,
-  StochasticRow,
-  CorrMatrix,
-  CovMatrix,
-  CholeskyCov
-};
-
-template <StructuredKind K, typename Y, typename Lp>
-auto apply_structured(Y& y, Lp& lp, const KernelCtx& ctx) {
-  if constexpr (K == StructuredKind::Simplex)
-    return stan::math::simplex_constrain(y, lp);
-  else if constexpr (K == StructuredKind::Ordered)
-    return stan::math::ordered_constrain(y, lp);
-  else if constexpr (K == StructuredKind::PositiveOrdered)
-    return stan::math::positive_ordered_constrain(y, lp);
-  else if constexpr (K == StructuredKind::CholeskyCorr)
-    return stan::math::cholesky_corr_constrain(y, (int)ctx.idata[2], lp);
-  else if constexpr (K == StructuredKind::UnitVector) {
-    if constexpr (!std::is_same_v<stan::value_type_t<Y>, double>) {
-      return stan::math::unit_vector_constrain(y, lp);
-    } else {
-      if (values_only(ctx) || (ctx.variant & kUnitVectorChecksNorm))
-        return stan::math::unit_vector_constrain(y, lp);
-      stan::math::check_nonzero_size("unit_vector", "y", y);
-      const double SN = stan::math::dot_self(y);
-      lp -= 0.5 * SN;
-      return Eigen::VectorXd(y.array() / std::sqrt(SN));
-    }
-  } else if constexpr (K == StructuredKind::SumToZero)
-    // Volume preserving: intentionally leave lp untouched.
-    return stan::math::sum_to_zero_constrain(y);
-  else if constexpr (K == StructuredKind::StochasticColumn)
-    return stan::math::stochastic_column_constrain(y, lp);
-  else if constexpr (K == StructuredKind::StochasticRow)
-    return stan::math::stochastic_row_constrain(y, lp);
-  else if constexpr (K == StructuredKind::CorrMatrix)
-    return stan::math::corr_matrix_constrain(y, (Eigen::Index)ctx.idata[2], lp);
-  else if constexpr (K == StructuredKind::CovMatrix)
-    return stan::math::cov_matrix_constrain(y, (Eigen::Index)ctx.idata[2], lp);
-  else
-    return stan::math::cholesky_factor_constrain(y, (int)ctx.idata[2],
-                                                 (int)ctx.idata[3], lp);
+template <CallableTransformKind K, bool IsMatrix = false, typename Y,
+          typename Lp>
+auto apply_structured(const Y& y, Lp& lp, const KernelCtx& ctx) {
+  return structured::apply_constrain_leaf<K, IsMatrix>(
+      y, lp, ctx.idata[2], ctx.n_idata > 3 ? ctx.idata[3] : 0,
+      values_only(ctx) || (ctx.variant & kUnitVectorChecksNorm));
 }
 
-template <StructuredKind K>
-constexpr bool kMatrixStructured =
-    K == StructuredKind::CholeskyCorr || K == StructuredKind::CorrMatrix ||
-    K == StructuredKind::CovMatrix || K == StructuredKind::CholeskyCov ||
-    K == StructuredKind::StochasticColumn || K == StructuredKind::StochasticRow;
-
-template <StructuredKind K>
-constexpr bool kMatrixInput =
-    K == StructuredKind::StochasticColumn || K == StructuredKind::StochasticRow;
-
-template <StructuredKind K>
+template <CallableTransformKind K, bool IsMatrix = false>
 int64_t structured_output_width(const KernelCtx& ctx) {
-  if constexpr (kMatrixStructured<K>)
+  if constexpr (structured::kMatrixCon<K, IsMatrix>)
     return ctx.idata[2] * ctx.idata[3];
   else
     return ctx.idata[2];
@@ -227,28 +162,30 @@ Eigen::MatrixXd cov_matrix_rev_values(
   return L.triangularView<Eigen::Lower>() * L.transpose();
 }
 
-template <StructuredKind K>
+template <CallableTransformKind K, bool IsMatrix = false>
 void structured_fwd(KernelCtx& ctx) {
   const int64_t nb = ctx.idata[0], inner_raw = ctx.idata[1];
-  const int64_t inner_con = structured_output_width<K>(ctx);
+  const int64_t inner_con = structured_output_width<K, IsMatrix>(ctx);
   double lp = 0.0;
-  if constexpr (K == StructuredKind::CholeskyCorr)
+  if constexpr (K == CallableTransformKind::CholeskyFactorCorr)
     ctx.scratch[0] = values_only(ctx) ? 0.0 : 1.0;
   for (int64_t b = 0; b < nb; ++b) {
-    if constexpr (kMatrixInput<K>) {
+    if constexpr (structured::kMatrixRaw<K, IsMatrix>) {
       const int64_t raw_rows =
-          ctx.idata[2] - (K == StructuredKind::StochasticColumn ? 1 : 0);
+          ctx.idata[2] -
+          (K == CallableTransformKind::StochasticColumn || IsMatrix);
       const int64_t raw_cols =
-          ctx.idata[3] - (K == StructuredKind::StochasticRow ? 1 : 0);
+          ctx.idata[3] -
+          (K == CallableTransformKind::StochasticRow || IsMatrix);
       const Eigen::Map<const Eigen::MatrixXd> y(ctx.in[0].data + b * inner_raw,
                                                 raw_rows, raw_cols);
-      const auto x = apply_structured<K>(y, lp, ctx);
+      const auto x = apply_structured<K, IsMatrix>(y, lp, ctx);
       for (int64_t i = 0; i < inner_con; ++i)
         ctx.out.data[b * inner_con + i] = x.data()[i];
     } else {
       const Eigen::Map<const Eigen::VectorXd> y(ctx.in[0].data + b * inner_raw,
                                                 inner_raw);
-      if constexpr (K == StructuredKind::CholeskyCorr) {
+      if constexpr (K == CallableTransformKind::CholeskyFactorCorr) {
         if (!values_only(ctx)) {
           bool eligible = ctx.scratch[0] != 0.0;
           double* retained =
@@ -260,7 +197,7 @@ void structured_fwd(KernelCtx& ctx) {
           continue;
         }
       }
-      if constexpr (K == StructuredKind::CovMatrix) {
+      if constexpr (K == CallableTransformKind::CovMatrix) {
         if (!values_only(ctx)) {
           const auto x = cov_matrix_rev_values(y, ctx.idata[2], lp);
           std::copy_n(x.data(), inner_con, ctx.out.data + b * inner_con);
@@ -270,10 +207,10 @@ void structured_fwd(KernelCtx& ctx) {
       const auto x = apply_structured<K>(y, lp, ctx);
       for (int64_t i = 0; i < inner_con; ++i)
         ctx.out.data[b * inner_con + i] = x.data()[i];
-      if constexpr (K == StructuredKind::Ordered) {
+      if constexpr (K == CallableTransformKind::Ordered) {
         double* exp_x = ctx.scratch + b * inner_raw;
         for (int64_t n = 1; n < inner_raw; ++n) exp_x[n - 1] = std::exp(y(n));
-      } else if constexpr (K == StructuredKind::PositiveOrdered) {
+      } else if constexpr (K == CallableTransformKind::PositiveOrdered) {
         double* exp_x = ctx.scratch + b * inner_raw;
         for (int64_t n = 0; n < inner_raw; ++n) exp_x[n] = std::exp(y(n));
       }
@@ -305,14 +242,14 @@ void simplex_bwd_batch(KernelCtx& ctx, int64_t b, int64_t inner_raw,
   }
 }
 
-template <StructuredKind K>
+template <CallableTransformKind K>
 void ordered_bwd_batch(KernelCtx& ctx, int64_t b, int64_t inner_raw,
                        int64_t inner_con) {
   const double* exp_x = ctx.scratch + b * inner_raw;
   const double* seed = ctx.out_adj_vec.data + b * inner_con;
   double* x_adj = ctx.in_adj[0].data + b * inner_raw;
   double rolling = 0.0;
-  if constexpr (K == StructuredKind::Ordered) {
+  if constexpr (K == CallableTransformKind::Ordered) {
     for (int64_t n = inner_raw - 1; n > 0; --n) {
       rolling += seed[n];
       if (rolling != 0.0) x_adj[n] += exp_x[n - 1] * rolling;
@@ -437,17 +374,17 @@ bool cholesky_cov_bwd_batch(KernelCtx& ctx, int64_t b, int64_t inner_raw,
   return true;
 }
 
-template <StructuredKind K>
+template <CallableTransformKind K, bool IsMatrix = false>
 void structured_bwd(KernelCtx& ctx) {
-  if (ctx.in_adj[0].data == nullptr) return;
+  if (ctx.in_adj[0].data == nullptr || ctx.idata[1] == 0) return;
   const int64_t nb = ctx.idata[0], inner_raw = ctx.idata[1];
-  const int64_t inner_con = structured_output_width<K>(ctx);
-  if constexpr (K == StructuredKind::Simplex) {
+  const int64_t inner_con = structured_output_width<K, IsMatrix>(ctx);
+  if constexpr (K == CallableTransformKind::Simplex) {
     for (int64_t b = 0; b < nb; ++b)
       simplex_bwd_batch(ctx, b, inner_raw, inner_con);
     return;
   }
-  if constexpr (K == StructuredKind::SumToZero) {
+  if constexpr (K == CallableTransformKind::SumToZero && !IsMatrix) {
     // Volume preserving: the Jacobian term has no adjoint.
     Eigen::VectorXd z_adj(inner_con);
     for (int64_t b = 0; b < nb; ++b) {
@@ -459,13 +396,13 @@ void structured_bwd(KernelCtx& ctx) {
     }
     return;
   }
-  if constexpr (K == StructuredKind::Ordered ||
-                K == StructuredKind::PositiveOrdered) {
+  if constexpr (K == CallableTransformKind::Ordered ||
+                K == CallableTransformKind::PositiveOrdered) {
     for (int64_t b = 0; b < nb; ++b)
       ordered_bwd_batch<K>(ctx, b, inner_raw, inner_con);
     return;
   }
-  if constexpr (K == StructuredKind::CholeskyCorr) {
+  if constexpr (K == CallableTransformKind::CholeskyFactorCorr) {
     if (ctx.scratch[0] != 0.0) {
       for (int64_t b = 0; b < nb; ++b)
         cholesky_corr_bwd_batch(ctx, b, inner_raw, inner_con);
@@ -473,12 +410,12 @@ void structured_bwd(KernelCtx& ctx) {
     }
   }
   int64_t b_start = 0;
-  if constexpr (K == StructuredKind::CovMatrix) {
+  if constexpr (K == CallableTransformKind::CovMatrix) {
     for (; b_start < nb; ++b_start)
       if (!cov_matrix_bwd_batch(ctx, b_start, inner_raw, inner_con)) break;
     if (b_start == nb) return;
   }
-  if constexpr (K == StructuredKind::CholeskyCov) {
+  if constexpr (K == CallableTransformKind::CholeskyFactorCov) {
     for (; b_start < nb; ++b_start)
       if (!cholesky_cov_bwd_batch(ctx, b_start, inner_raw, inner_con)) break;
     if (b_start == nb) return;
@@ -489,20 +426,24 @@ void structured_bwd(KernelCtx& ctx) {
     var lp = 0.0;
     const Eigen::Map<const Eigen::VectorXd> seed(
         ctx.out_adj_vec.data + b * inner_con, inner_con);
-    if constexpr (kMatrixInput<K>) {
+    if constexpr (structured::kMatrixRaw<K, IsMatrix>) {
       const int64_t raw_rows =
-          ctx.idata[2] - (K == StructuredKind::StochasticColumn ? 1 : 0);
+          ctx.idata[2] -
+          (K == CallableTransformKind::StochasticColumn || IsMatrix);
       const int64_t raw_cols =
-          ctx.idata[3] - (K == StructuredKind::StochasticRow ? 1 : 0);
+          ctx.idata[3] -
+          (K == CallableTransformKind::StochasticRow || IsMatrix);
       Eigen::Matrix<var, -1, -1> y(raw_rows, raw_cols);
       for (int64_t i = 0; i < inner_raw; ++i)
         y.data()[i] = ctx.in[0].data[b * inner_raw + i];
-      const auto x = apply_structured<K>(y, lp, ctx);
+      const auto x = apply_structured<K, IsMatrix>(y, lp, ctx);
       // Eigen storage is column-major here, matching the old explicit
       // j*rows+i flattening and therefore its dot-product construction order.
       Eigen::Matrix<var, -1, 1> flat(inner_con);
       for (int64_t i = 0; i < inner_con; ++i) flat(i) = x.data()[i];
-      var objective = stan::math::dot_product(seed, flat) + ctx.out2_adj * lp;
+      var objective = stan::math::dot_product(seed, flat);
+      if constexpr (!(K == CallableTransformKind::SumToZero && IsMatrix))
+        objective += ctx.out2_adj * lp;
       stan::math::grad(objective.vi_);
       for (int64_t i = 0; i < inner_raw; ++i)
         ctx.in_adj[0].data[b * inner_raw + i] += y.data()[i].adj();
@@ -510,8 +451,8 @@ void structured_bwd(KernelCtx& ctx) {
       Eigen::Matrix<var, -1, 1> y(inner_raw);
       for (int64_t i = 0; i < inner_raw; ++i)
         y(i) = ctx.in[0].data[b * inner_raw + i];
-      const auto x = apply_structured<K>(y, lp, ctx);
-      if constexpr (kMatrixStructured<K>) {
+      const auto x = apply_structured<K, IsMatrix>(y, lp, ctx);
+      if constexpr (structured::kMatrixCon<K, IsMatrix>) {
         Eigen::Matrix<var, -1, 1> flat(inner_con);
         for (int64_t i = 0; i < inner_con; ++i) flat(i) = x.data()[i];
         var objective = stan::math::dot_product(seed, flat) + ctx.out2_adj * lp;
@@ -526,15 +467,16 @@ void structured_bwd(KernelCtx& ctx) {
   }
 }
 
-template <StructuredKind K>
+template <CallableTransformKind K, bool IsMatrix = false>
 void register_structured(uint16_t opcode) {
-  constexpr bool kNeedsScratch =
-      K == StructuredKind::Ordered || K == StructuredKind::PositiveOrdered;
+  constexpr bool kNeedsScratch = K == CallableTransformKind::Ordered ||
+                                 K == CallableTransformKind::PositiveOrdered;
   register_kernel(
-      opcode, Kernel{structured_fwd<K>, structured_bwd<K>,
-                     K == StructuredKind::CholeskyCorr ? cholesky_corr_scratch
-                     : kNeedsScratch                   ? constrain_scratch
-                                                       : nullptr});
+      opcode, Kernel{structured_fwd<K, IsMatrix>, structured_bwd<K, IsMatrix>,
+                     K == CallableTransformKind::CholeskyFactorCorr
+                         ? cholesky_corr_scratch
+                     : kNeedsScratch ? constrain_scratch
+                                     : nullptr});
 }
 
 // offset_multiplier_constrain is written natively rather than replayed
@@ -542,61 +484,19 @@ void register_structured(uint16_t opcode) {
 // (`vector<offset=mu, multiplier=tau>[J] theta`), so mu and sigma are
 // usually parameters themselves and it sits on the hot path.
 void offset_mult_fwd(KernelCtx& ctx) {
-  check_offset_multiplier(ctx.in[1], ctx.in[2], matrix_rows(ctx));
+  bound::check_offset_multiplier(ctx.in[1].data, ctx.in[1].len, ctx.in[2].data,
+                                 ctx.in[2].len, matrix_rows(ctx));
   bound::offset_multiplier_forward(bound_args(ctx));
 }
 void offset_mult_bwd(KernelCtx& ctx) {
   bound::offset_multiplier_backward(bound_args(ctx), bound_adjoints(ctx));
 }
 
-// sum_to_zero_matrix[N, M] is the two-axis form: (N-1)*(M-1) unconstrained
-// in, N x M out with every row AND every column summing to zero. Not the
-// vector transform applied per row, and not the same free size. Also
-// volume-preserving, so out2 stays 0. idata contains batch, raw width, rows,
-// and columns; each element is flattened column-major like the other matrix
-// transforms.
-void sum_to_zero_mat_fwd(KernelCtx& ctx) {
-  const int64_t nb = ctx.idata[0], raw = ctx.idata[1];
-  const int64_t R = ctx.idata[2], C = ctx.idata[3], con = R * C;
-  for (int64_t b = 0; b < nb; ++b) {
-    Eigen::MatrixXd y(R - 1, C - 1);
-    for (int64_t j = 0; j < C - 1; ++j)
-      for (int64_t i = 0; i < R - 1; ++i)
-        y(i, j) = ctx.in[0].data[b * raw + j * (R - 1) + i];
-    const Eigen::MatrixXd x = stan::math::sum_to_zero_constrain(y);
-    for (int64_t j = 0; j < C; ++j)
-      for (int64_t i = 0; i < R; ++i)
-        ctx.out.data[b * con + j * R + i] = x(i, j);
-  }
-  ctx.out2.data[0] = 0.0;
-}
-void sum_to_zero_mat_bwd(KernelCtx& ctx) {
-  if (ctx.in_adj[0].data == nullptr || ctx.idata[1] == 0) return;
-  const int64_t nb = ctx.idata[0], raw = ctx.idata[1];
-  const int64_t R = ctx.idata[2], C = ctx.idata[3], con = R * C;
-  using stan::math::var;
-  for (int64_t b = 0; b < nb; ++b) {
-    stan::math::nested_rev_autodiff nested;
-    Eigen::Matrix<var, -1, -1> y(R - 1, C - 1);
-    for (int64_t j = 0; j < C - 1; ++j)
-      for (int64_t i = 0; i < R - 1; ++i)
-        y(i, j) = ctx.in[0].data[b * raw + j * (R - 1) + i];
-    auto x = stan::math::sum_to_zero_constrain(y);
-    var seeded = 0.0;
-    for (int64_t j = 0; j < C; ++j)
-      for (int64_t i = 0; i < R; ++i)
-        seeded += ctx.out_adj_vec.data[b * con + j * R + i] * x(i, j);
-    stan::math::grad(seeded.vi_);
-    for (int64_t j = 0; j < C - 1; ++j)
-      for (int64_t i = 0; i < R - 1; ++i)
-        ctx.in_adj[0].data[b * raw + j * (R - 1) + i] += y(i, j).adj();
-  }
-}
-
 // offset_multiplier_unconstrain is composed from elementwise ops, so its
 // argument checks run as their own op on (offset, multiplier).
 void check_offset_multiplier_fwd(KernelCtx& ctx) {
-  check_offset_multiplier(ctx.in[0], ctx.in[1], matrix_rows(ctx));
+  bound::check_offset_multiplier(ctx.in[0].data, ctx.in[0].len, ctx.in[1].data,
+                                 ctx.in[1].len, matrix_rows(ctx));
   ctx.out.data[0] = 0.0;
 }
 
@@ -612,53 +512,84 @@ void check_lub_free_fwd(KernelCtx& ctx) {
   ctx.out.data[0] = 0.0;
 }
 
-// The structured inverse transforms (`simplex_unconstrain`, ...), with Stan
-// Math's *_free functions through the same TransformCall the interpreter
-// runs. in[0] holds the constrained leaves in graph order; idata is
+// The structured inverse transforms (`simplex_unconstrain`, ...), via the
+// shared span-based structured::unconstrain_span helper. in[0] holds the
+// constrained leaves in graph order; idata is
 // {kind, in_rows, in_cols, batch, out_rows, out_cols}. Stan Math has no rev
 // overloads for these, so the pullback differentiates the same templated
 // arithmetic on a nested tape, as CmdStan's autodiff does.
-TransformCall free_structured_call(const KernelCtx& ctx) {
-  TransformCall tr;
-  tr.kind = static_cast<CallableTransformKind>(ctx.idata[0]);
-  tr.direction = TransformDirection::Unconstrain;
-  tr.n_in = 1;
-  tr.in_rows = ctx.idata[1];
-  tr.in_cols = ctx.idata[2];
-  tr.batch = ctx.idata[3];
-  tr.out_rows = ctx.idata[4];
-  tr.out_cols = ctx.idata[5];
-  tr.inner_raw = tr.in_cols ? tr.in_rows * tr.in_cols : tr.in_rows;
-  tr.in[0] = 0;
-  tr.in_len[0] = (int32_t)ctx.in[0].len;
-  tr.out = (int32_t)ctx.in[0].len;
-  tr.out_len = (int32_t)ctx.out.len;
-  tr.jac = tr.out + tr.out_len;
-  return tr;
+structured::Shape free_structured_shape(const KernelCtx& ctx,
+                                        CallableTransformKind* kind,
+                                        int64_t* in_leaf, int64_t* out_leaf) {
+  if (ctx.n_idata < 6 || ctx.idata == nullptr)
+    throw std::invalid_argument("OP_FREE_STRUCTURED: incomplete idata");
+  *kind = static_cast<CallableTransformKind>(ctx.idata[0]);
+  structured::Shape s;
+  s.in_rows = ctx.idata[1];
+  s.in_cols = ctx.idata[2];
+  s.batch = ctx.idata[3];
+  s.out_rows = ctx.idata[4];
+  s.out_cols = ctx.idata[5];
+  int64_t exp_rows = 0, exp_cols = 0;
+  bool exp_mat = false;
+  if (s.in_rows < 0 || s.in_cols < 0 || s.out_rows < 0 || s.out_cols < 0 ||
+      !free_leaf_shape(*kind, s.in_rows, s.in_cols, &exp_rows, &exp_cols,
+                       &exp_mat) ||
+      s.out_rows != exp_rows || s.out_cols != exp_cols) {
+    throw std::invalid_argument("OP_FREE_STRUCTURED: invalid shape");
+  }
+  structured::free_leaf_widths(*kind, s, in_leaf, out_leaf);
+  s.inner_in = *in_leaf;
+  const int64_t max_i64 = std::numeric_limits<int64_t>::max();
+  if (s.batch < 0 || *in_leaf < 0 || *out_leaf < 0)
+    throw std::invalid_argument("OP_FREE_STRUCTURED: span length mismatch");
+  if ((*in_leaf > 0 && s.batch > max_i64 / *in_leaf) ||
+      (*out_leaf > 0 && s.batch > max_i64 / *out_leaf)) {
+    throw std::invalid_argument("OP_FREE_STRUCTURED: span overflow");
+  }
+  if (ctx.in[0].len < s.batch * *in_leaf ||
+      ctx.out.len < s.batch * *out_leaf) {
+    throw std::invalid_argument("OP_FREE_STRUCTURED: span length mismatch");
+  }
+  return s;
 }
 void free_structured_fwd(KernelCtx& ctx) {
-  const TransformCall tr = free_structured_call(ctx);
-  std::vector<double> reg((size_t)tr.jac + 1, 0.0);
-  std::copy(ctx.in[0].data, ctx.in[0].data + ctx.in[0].len, reg.begin());
-  run_transform_call(tr, reg.data());
-  std::copy(reg.begin() + tr.out, reg.begin() + tr.out + tr.out_len,
-            ctx.out.data);
+  CallableTransformKind kind{};
+  int64_t in_leaf = 0, out_leaf = 0;
+  const structured::Shape s =
+      free_structured_shape(ctx, &kind, &in_leaf, &out_leaf);
+  structured::unconstrain_span(kind, s, ctx.in[0].data, ctx.out.data);
 }
 void free_structured_bwd(KernelCtx& ctx) {
-  if (ctx.in_adj[0].data == nullptr || ctx.out.len == 0) return;
+  if (ctx.in_adj[0].data == nullptr) return;
   using stan::math::var;
-  const TransformCall tr = free_structured_call(ctx);
-  stan::math::nested_rev_autodiff nested;
-  std::vector<var> reg((size_t)tr.jac + 1, var(0.0));
-  for (int64_t i = 0; i < ctx.in[0].len; ++i)
-    reg[(size_t)i] = ctx.in[0].data[i];
-  run_transform_call(tr, reg.data());
-  var seeded = 0.0;
-  for (int32_t i = 0; i < tr.out_len; ++i)
-    seeded += ctx.out_adj_vec.data[i] * reg[(size_t)(tr.out + i)];
-  stan::math::grad(seeded.vi_);
-  for (int64_t i = 0; i < ctx.in[0].len; ++i)
-    ctx.in_adj[0].data[i] += reg[(size_t)i].adj();
+  CallableTransformKind kind{};
+  int64_t in_leaf = 0, out_leaf = 0;
+  const structured::Shape s =
+      free_structured_shape(ctx, &kind, &in_leaf, &out_leaf);
+  if (ctx.in_adj[0].len < s.batch * in_leaf ||
+      ctx.out_adj_vec.len < s.batch * out_leaf) {
+    throw std::invalid_argument(
+        "OP_FREE_STRUCTURED: adjoint span length mismatch");
+  }
+  if (s.batch == 0 || out_leaf == 0) return;
+  structured::Shape leaf = s;
+  leaf.batch = 1;
+  for (int64_t b = 0; b < s.batch; ++b) {
+    stan::math::nested_rev_autodiff nested;
+    std::vector<var> in(static_cast<size_t>(in_leaf));
+    for (int64_t i = 0; i < in_leaf; ++i)
+      in[static_cast<size_t>(i)] = ctx.in[0].data[b * in_leaf + i];
+    std::vector<var> out(static_cast<size_t>(out_leaf));
+    structured::unconstrain_span(kind, leaf, in.data(), out.data());
+    var seeded = 0.0;
+    for (int64_t i = 0; i < out_leaf; ++i)
+      seeded += ctx.out_adj_vec.data[b * out_leaf + i] *
+                out[static_cast<size_t>(i)];
+    stan::math::grad(seeded.vi_);
+    for (int64_t i = 0; i < in_leaf; ++i)
+      ctx.in_adj[0].data[b * in_leaf + i] += in[static_cast<size_t>(i)].adj();
+  }
 }
 
 }  // namespace
@@ -672,26 +603,32 @@ void register_constrain_kernels() {
                   Kernel{check_lub_free_fwd, nullptr, nullptr});
   register_kernel(OP_CONSTRAIN_OFFSET_MULT,
                   Kernel{offset_mult_fwd, offset_mult_bwd, nullptr});
-  register_structured<StructuredKind::UnitVector>(OP_CONSTRAIN_UNIT_VECTOR);
-  register_structured<StructuredKind::SumToZero>(OP_CONSTRAIN_SUM_TO_ZERO);
-  register_kernel(OP_CONSTRAIN_SUM_TO_ZERO_MAT,
-                  Kernel{sum_to_zero_mat_fwd, sum_to_zero_mat_bwd, nullptr});
-  register_structured<StructuredKind::CorrMatrix>(OP_CONSTRAIN_CORR_MATRIX);
-  register_structured<StructuredKind::CovMatrix>(OP_CONSTRAIN_COV_MATRIX);
-  register_structured<StructuredKind::CholeskyCov>(OP_CONSTRAIN_CHOL_COV);
+  register_structured<CallableTransformKind::UnitVector>(
+      OP_CONSTRAIN_UNIT_VECTOR);
+  register_structured<CallableTransformKind::SumToZero>(
+      OP_CONSTRAIN_SUM_TO_ZERO);
+  register_structured<CallableTransformKind::SumToZero, true>(
+      OP_CONSTRAIN_SUM_TO_ZERO_MAT);
+  register_structured<CallableTransformKind::CorrMatrix>(
+      OP_CONSTRAIN_CORR_MATRIX);
+  register_structured<CallableTransformKind::CovMatrix>(
+      OP_CONSTRAIN_COV_MATRIX);
+  register_structured<CallableTransformKind::CholeskyFactorCov>(
+      OP_CONSTRAIN_CHOL_COV);
   register_kernel(OP_CONSTRAIN_LOWER,
                   Kernel{clower_fwd, clower_bwd, constrain_scratch});
   register_kernel(OP_CONSTRAIN_UPPER,
                   Kernel{cupper_fwd, cupper_bwd, constrain_scratch});
   register_kernel(OP_CONSTRAIN_LU, Kernel{clu_fwd, clu_bwd, constrain_scratch});
-  register_structured<StructuredKind::CholeskyCorr>(OP_CONSTRAIN_CHOL_CORR);
-  register_structured<StructuredKind::Simplex>(OP_CONSTRAIN_SIMPLEX);
-  register_structured<StructuredKind::Ordered>(OP_CONSTRAIN_ORDERED);
-  register_structured<StructuredKind::PositiveOrdered>(
+  register_structured<CallableTransformKind::CholeskyFactorCorr>(
+      OP_CONSTRAIN_CHOL_CORR);
+  register_structured<CallableTransformKind::Simplex>(OP_CONSTRAIN_SIMPLEX);
+  register_structured<CallableTransformKind::Ordered>(OP_CONSTRAIN_ORDERED);
+  register_structured<CallableTransformKind::PositiveOrdered>(
       OP_CONSTRAIN_POS_ORDERED);
-  register_structured<StructuredKind::StochasticColumn>(
+  register_structured<CallableTransformKind::StochasticColumn>(
       OP_CONSTRAIN_STOCHASTIC_COLUMN);
-  register_structured<StructuredKind::StochasticRow>(
+  register_structured<CallableTransformKind::StochasticRow>(
       OP_CONSTRAIN_STOCHASTIC_ROW);
 }
 

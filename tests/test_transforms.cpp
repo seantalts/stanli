@@ -128,7 +128,7 @@ static double ulps_of_scale(double got, double want, double scale) {
 
 static void expect_within(const std::string& what, double distance,
                           double bound) {
-  if (distance > bound) {
+  if (!(distance <= bound)) {
     ++failures;
     std::printf("FAIL %s: %g ULP over the bound %g\n", what.c_str(), distance,
                 bound);
@@ -1241,6 +1241,507 @@ static void check_paths(const PathCase& c) {
   }
 }
 
+// Verify OP_FREE_STRUCTURED (all 12 structured transforms, plus SumToZeroMat)
+// forward + backward gradients + edge cases, and OP_CONSTRAIN_SUM_TO_ZERO_MAT
+// through the unified structured transform helper.
+static void test_structured_free_kernel() {
+  using namespace stanli;
+  using K = CallableTransformKind;
+  using stan::math::var;
+
+  struct FreeCase {
+    const char* name;
+    K kind;
+    uint16_t constrain_op;
+    int batch;
+    int in_rows;
+    int in_cols;
+    int out_rows;
+    int out_cols;
+    std::vector<double> raw;
+  };
+
+  const std::vector<FreeCase> cases = {
+      {"ordered", K::Ordered, OP_CONSTRAIN_ORDERED, 2, 4, 0, 4, 0,
+       {-0.5, 0.2, -0.3, 0.4, 0.1, -0.4, 0.3, -0.2}},
+      {"positive_ordered", K::PositiveOrdered, OP_CONSTRAIN_POS_ORDERED, 2, 4,
+       0, 4, 0, {-0.2, 0.3, -0.1, 0.5, 0.4, -0.3, 0.2, -0.5}},
+      {"simplex", K::Simplex, OP_CONSTRAIN_SIMPLEX, 2, 4, 0, 3, 0,
+       {0.2, -0.4, 0.7, -0.3, 0.5, -0.1}},
+      {"unit_vector", K::UnitVector, OP_CONSTRAIN_UNIT_VECTOR, 2, 3, 0, 3, 0,
+       {0.4, -0.6, 0.8, -0.5, 0.2, 0.9}},
+      {"sum_to_zero_vec", K::SumToZero, OP_CONSTRAIN_SUM_TO_ZERO, 2, 4, 0, 3, 0,
+       {0.3, -0.5, 0.2, -0.4, 0.6, -0.1}},
+      {"sum_to_zero_mat", K::SumToZero, OP_CONSTRAIN_SUM_TO_ZERO_MAT, 2, 3, 4,
+       2, 3,
+       {0.2, -0.3, 0.4, -0.1, 0.5, -0.2, -0.4, 0.1, -0.2, 0.3, -0.5, 0.6}},
+      {"stochastic_column", K::StochasticColumn, OP_CONSTRAIN_STOCHASTIC_COLUMN,
+       2, 3, 2, 2, 2, {0.2, -0.4, 0.5, -0.1, -0.3, 0.6, -0.2, 0.4}},
+      {"stochastic_row", K::StochasticRow, OP_CONSTRAIN_STOCHASTIC_ROW, 2, 2, 3,
+       2, 2, {0.3, -0.2, 0.4, -0.5, -0.1, 0.5, -0.3, 0.2}},
+      {"cholesky_corr", K::CholeskyFactorCorr, OP_CONSTRAIN_CHOL_CORR, 2, 3, 3,
+       3, 0, {0.2, -0.3, 0.4, -0.4, 0.1, -0.2}},
+      {"corr_matrix", K::CorrMatrix, OP_CONSTRAIN_CORR_MATRIX, 2, 3, 3, 3, 0,
+       {0.2, -0.3, 0.4, -0.4, 0.1, -0.2}},
+      {"cov_matrix", K::CovMatrix, OP_CONSTRAIN_COV_MATRIX, 2, 3, 3, 6, 0,
+       {0.1, -0.2, 0.3, 0.2, -0.1, 0.25, -0.15, 0.2, -0.1, 0.3, 0.05, -0.2}},
+      {"cholesky_cov", K::CholeskyFactorCov, OP_CONSTRAIN_CHOL_COV, 2, 3, 2, 5,
+       0, {0.1, -0.2, 0.3, 0.4, -0.1, -0.2, 0.15, -0.25, 0.3, 0.2}},
+  };
+
+  const Kernel& free_k = *find_kernel(OP_FREE_STRUCTURED);
+  for (const FreeCase& c : cases) {
+    const int inner_raw = static_cast<int>(c.raw.size()) / c.batch;
+    const int inner_con = c.in_cols ? c.in_rows * c.in_cols : c.in_rows;
+    const int con_len = c.batch * inner_con;
+    const int free_len = static_cast<int>(c.raw.size());
+
+    // 1. Constrain via graph kernel to obtain valid constrained inputs.
+    std::vector<double> con(static_cast<size_t>(con_len), 0.0);
+    double jac = 0.0;
+    const std::vector<int> con_idata =
+        c.in_cols ? std::vector<int>{c.batch, inner_raw, c.in_rows, c.in_cols}
+                  : std::vector<int>{c.batch, inner_raw, c.in_rows};
+    std::vector<double> scratch(
+        static_cast<size_t>(1 + c.batch * (3 * inner_raw + c.in_rows + 1)),
+        0.0);
+    KernelCtx con_ctx;
+    con_ctx.n_in = 1;
+    con_ctx.in[0] = {const_cast<double*>(c.raw.data()),
+                     static_cast<int64_t>(c.raw.size())};
+    con_ctx.out = {con.data(), con_len};
+    con_ctx.out2 = {&jac, 1};
+    con_ctx.scratch = scratch.data();
+    con_ctx.idata = con_idata.data();
+    con_ctx.n_idata = static_cast<int>(con_idata.size());
+    const Kernel& ck = *find_kernel(c.constrain_op);
+    ck.forward(con_ctx);
+
+    // For SumToZeroMat, also verify constrain backward gradients against
+    // run_transform_call(var*) and confirm non-finite out2_adj is ignored.
+    if (c.kind == K::SumToZero && c.in_cols != 0) {
+      expect_eq("sum_to_zero_mat jac is 0", jac, 0.0);
+      std::vector<double> dout(static_cast<size_t>(con_len));
+      for (int i = 0; i < con_len; ++i)
+        dout[static_cast<size_t>(i)] = 0.5 - 0.125 * double(i % 7);
+      std::vector<double> raw_adj(c.raw.size(), 0.0);
+      con_ctx.in_adj[0] = {raw_adj.data(),
+                           static_cast<int64_t>(raw_adj.size())};
+      con_ctx.out_adj_vec = {dout.data(), con_len};
+      con_ctx.out2_adj = std::numeric_limits<double>::quiet_NaN();
+      ck.backward(con_ctx);
+
+      TransformCall ctr;
+      ctr.kind = K::SumToZero;
+      ctr.direction = TransformDirection::Constrain;
+      ctr.n_in = 1;
+      ctr.batch = c.batch;
+      ctr.inner_raw = inner_raw;
+      ctr.out_rows = c.in_rows;
+      ctr.out_cols = c.in_cols;
+      ctr.in[0] = 0;
+      ctr.in_len[0] = free_len;
+      ctr.out = free_len;
+      ctr.out_len = con_len;
+      ctr.jac = free_len + con_len;
+      stan::math::nested_rev_autodiff nested;
+      std::vector<var> vreg(static_cast<size_t>(ctr.jac + 1), var(0.0));
+      for (int i = 0; i < free_len; ++i)
+        vreg[static_cast<size_t>(i)] = c.raw[static_cast<size_t>(i)];
+      run_transform_call(ctr, vreg.data());
+      var obj = 0.0;
+      for (int i = 0; i < con_len; ++i)
+        obj += dout[static_cast<size_t>(i)] *
+               vreg[static_cast<size_t>(ctr.out + i)];
+      obj.grad();
+      for (int i = 0; i < con_len; ++i)
+        expect_eq("sum_to_zero_mat con val " + std::to_string(i),
+                  con[static_cast<size_t>(i)],
+                  vreg[static_cast<size_t>(ctr.out + i)].val());
+      for (int i = 0; i < free_len; ++i)
+        expect_within("sum_to_zero_mat con adj " + std::to_string(i),
+                      std::fabs(raw_adj[static_cast<size_t>(i)] -
+                                vreg[static_cast<size_t>(i)].adj()),
+                      1e-13);
+      // Independent central FD check on OP_CONSTRAIN_SUM_TO_ZERO_MAT.
+      const double eps = 1e-6;
+      for (int i = 0; i < free_len; ++i) {
+        auto eval_obj = [&](double delta) {
+          std::vector<double> r = c.raw;
+          r[static_cast<size_t>(i)] += delta;
+          std::vector<double> o(static_cast<size_t>(con_len), 0.0);
+          double j = 0.0;
+          KernelCtx kctx = con_ctx;
+          kctx.in[0] = {r.data(), static_cast<int64_t>(r.size())};
+          kctx.out = {o.data(), con_len};
+          kctx.out2 = {&j, 1};
+          ck.forward(kctx);
+          double acc = 0.0;
+          for (int m = 0; m < con_len; ++m)
+            acc += dout[static_cast<size_t>(m)] * o[static_cast<size_t>(m)];
+          return acc;
+        };
+        const double fd = (eval_obj(eps) - eval_obj(-eps)) / (2.0 * eps);
+        expect_within("sum_to_zero_mat con fd " + std::to_string(i),
+                      std::fabs(raw_adj[static_cast<size_t>(i)] - fd), 1e-8);
+      }
+    }
+
+    // 2. Run OP_FREE_STRUCTURED forward and backward.
+    std::vector<double> freed(static_cast<size_t>(free_len), 0.0);
+    std::vector<double> seed(static_cast<size_t>(free_len));
+    for (int i = 0; i < free_len; ++i)
+      seed[static_cast<size_t>(i)] = 0.6 + 0.1 * double(i % 5);
+    std::vector<double> in_adj(static_cast<size_t>(con_len), 0.0);
+    const int free_idata[6] = {static_cast<int>(c.kind), c.in_rows,
+                               c.in_cols, c.batch, c.out_rows, c.out_cols};
+    KernelCtx fctx;
+    fctx.n_in = 1;
+    fctx.in[0] = {con.data(), con_len};
+    fctx.out = {freed.data(), free_len};
+    fctx.in_adj[0] = {in_adj.data(), con_len};
+    fctx.out_adj_vec = {seed.data(), free_len};
+    fctx.idata = free_idata;
+    fctx.n_idata = 6;
+    free_k.forward(fctx);
+    free_k.backward(fctx);
+
+    // 3. Compare against run_transform_call (double and var) and round-trip.
+    TransformCall ftr;
+    ftr.kind = c.kind;
+    ftr.direction = TransformDirection::Unconstrain;
+    ftr.n_in = 1;
+    ftr.in_rows = c.in_rows;
+    ftr.in_cols = c.in_cols;
+    ftr.batch = c.batch;
+    ftr.out_rows = c.out_rows;
+    ftr.out_cols = c.out_cols;
+    ftr.inner_raw = inner_con;
+    ftr.in[0] = 0;
+    ftr.in_len[0] = con_len;
+    ftr.out = con_len;
+    ftr.out_len = free_len;
+    ftr.jac = con_len + free_len;
+    std::vector<double> dreg(static_cast<size_t>(ftr.jac + 1), 0.0);
+    std::copy(con.begin(), con.end(), dreg.begin());
+    run_transform_call(ftr, dreg.data());
+
+    const std::string tag = std::string("free_structured ") + c.name;
+    for (int i = 0; i < free_len; ++i) {
+      expect_eq(tag + " fwd parity " + std::to_string(i),
+                freed[static_cast<size_t>(i)],
+                dreg[static_cast<size_t>(ftr.out + i)]);
+      // UnitVector is scale-invariant (norm is lost on constrain).
+      if (c.kind != K::UnitVector)
+        expect_within(tag + " roundtrip " + std::to_string(i),
+                      std::fabs(freed[static_cast<size_t>(i)] -
+                                c.raw[static_cast<size_t>(i)]),
+                      1e-11);
+    }
+
+    {
+      stan::math::nested_rev_autodiff nested;
+      std::vector<var> vreg(static_cast<size_t>(ftr.jac + 1), var(0.0));
+      for (int i = 0; i < con_len; ++i)
+        vreg[static_cast<size_t>(i)] = con[static_cast<size_t>(i)];
+      run_transform_call(ftr, vreg.data());
+      var obj = 0.0;
+      for (int i = 0; i < free_len; ++i)
+        obj += seed[static_cast<size_t>(i)] *
+               vreg[static_cast<size_t>(ftr.out + i)];
+      obj.grad();
+      for (int i = 0; i < con_len; ++i)
+        expect_within(tag + " bwd adj " + std::to_string(i),
+                      std::fabs(in_adj[static_cast<size_t>(i)] -
+                                vreg[static_cast<size_t>(i)].adj()),
+                      1e-13);
+    }
+    if (c.kind == K::Ordered || c.kind == K::PositiveOrdered) {
+      const double eps = 1e-6;
+      for (int i = 0; i < con_len; ++i) {
+        auto eval_free = [&](double delta) {
+          std::vector<double> inp = con;
+          inp[static_cast<size_t>(i)] += delta;
+          std::vector<double> out(static_cast<size_t>(free_len), 0.0);
+          KernelCtx kctx = fctx;
+          kctx.in[0] = {inp.data(), con_len};
+          kctx.out = {out.data(), free_len};
+          free_k.forward(kctx);
+          double acc = 0.0;
+          for (int m = 0; m < free_len; ++m)
+            acc += seed[static_cast<size_t>(m)] * out[static_cast<size_t>(m)];
+          return acc;
+        };
+        const double fd = (eval_free(eps) - eval_free(-eps)) / (2.0 * eps);
+        expect_within(tag + " bwd fd " + std::to_string(i),
+                      std::fabs(in_adj[static_cast<size_t>(i)] - fd), 1e-7);
+      }
+    }
+  }
+
+  // Edge case: zero-batch OP_FREE_STRUCTURED (fwd + bwd no-op).
+  {
+    const int idata[6] = {static_cast<int>(K::Simplex), 4, 0, 0, 3, 0};
+    KernelCtx fctx;
+    fctx.n_in = 1;
+    fctx.in[0] = {nullptr, 0};
+    fctx.out = {nullptr, 0};
+    fctx.in_adj[0] = {nullptr, 0};
+    fctx.out_adj_vec = {nullptr, 0};
+    fctx.idata = idata;
+    fctx.n_idata = 6;
+    free_k.forward(fctx);
+    free_k.backward(fctx);
+  }
+
+  // Edge case: 1x3 and 3x1 SumToZero matrix have empty raw input (0x2 / 2x0).
+  // Verify graph kernel AND callable double/var paths fill all 3 zeros with no
+  // OOB read from Stan Math rev 1x1 empty-input return.
+  for (const auto& rc : std::vector<std::pair<int, int>>{{1, 3}, {3, 1}}) {
+    const int R = rc.first, C = rc.second;
+    const std::string tag =
+        "sum_to_zero_mat " + std::to_string(R) + "x" + std::to_string(C);
+    const Kernel& ck = *find_kernel(OP_CONSTRAIN_SUM_TO_ZERO_MAT);
+    std::vector<double> out(static_cast<size_t>(R * C), 1.0);
+    double jac = 1.0;
+    const int idata[4] = {1, 0, R, C};
+    KernelCtx ctx;
+    ctx.n_in = 1;
+    ctx.in[0] = {nullptr, 0};
+    ctx.out = {out.data(), R * C};
+    ctx.out2 = {&jac, 1};
+    ctx.idata = idata;
+    ctx.n_idata = 4;
+    ck.forward(ctx);
+    expect_eq(tag + " kernel jac", jac, 0.0);
+    for (int i = 0; i < R * C; ++i)
+      expect_eq(tag + " kernel out " + std::to_string(i),
+                out[static_cast<size_t>(i)], 0.0);
+    std::vector<double> dout(static_cast<size_t>(R * C), 1.0);
+    ctx.in_adj[0] = {nullptr, 0};
+    ctx.out_adj_vec = {dout.data(), R * C};
+    ck.backward(ctx);
+
+    TransformCall tr;
+    tr.kind = K::SumToZero;
+    tr.direction = TransformDirection::Constrain;
+    tr.n_in = 1;
+    tr.batch = 1;
+    tr.inner_raw = 0;
+    tr.out_rows = R;
+    tr.out_cols = C;
+    tr.in[0] = 0;
+    tr.in_len[0] = 0;
+    tr.out = 0;
+    tr.out_len = R * C;
+    tr.jac = R * C;
+    std::vector<double> dreg(static_cast<size_t>(tr.jac + 1), 1.0);
+    run_transform_call(tr, dreg.data());
+    expect_eq(tag + " double jac", dreg[static_cast<size_t>(tr.jac)], 0.0);
+    for (int i = 0; i < R * C; ++i)
+      expect_eq(tag + " double out " + std::to_string(i),
+                dreg[static_cast<size_t>(tr.out + i)], 0.0);
+    {
+      stan::math::nested_rev_autodiff nested;
+      std::vector<var> vreg(static_cast<size_t>(tr.jac + 1), var(1.0));
+      run_transform_call(tr, vreg.data());
+      expect_eq(tag + " var jac", vreg[static_cast<size_t>(tr.jac)].val(), 0.0);
+      for (int i = 0; i < R * C; ++i)
+        expect_eq(tag + " var out " + std::to_string(i),
+                  vreg[static_cast<size_t>(tr.out + i)].val(), 0.0);
+    }
+  }
+
+  // Edge case: shifted 1-element overlapping in/out buffer (batch = 2).
+  // Leaf 0 writes buf[1..3], overlapping leaf 1 unread input buf[3..5].
+  {
+    std::vector<double> buf = {-1.0, 0.2, 1.5, -0.5, 0.1, 0.9, 0.0};
+    std::vector<double> ref(6, 0.0);
+    const int idata[6] = {static_cast<int>(K::Ordered), 3, 0, 2, 3, 0};
+    KernelCtx ref_ctx;
+    ref_ctx.n_in = 1;
+    ref_ctx.in[0] = {buf.data(), 6};
+    ref_ctx.out = {ref.data(), 6};
+    ref_ctx.idata = idata;
+    ref_ctx.n_idata = 6;
+    free_k.forward(ref_ctx);
+
+    KernelCtx ov_ctx = ref_ctx;
+    ov_ctx.out = {buf.data() + 1, 6};
+    free_k.forward(ov_ctx);
+    for (int i = 0; i < 6; ++i)
+      expect_eq("free_structured shifted overlap " + std::to_string(i),
+                buf[static_cast<size_t>(i + 1)], ref[static_cast<size_t>(i)]);
+  }
+
+  // Edge cases: incomplete idata, mismatched in_rows/out_rows, and short spans
+  // in both forward and backward (including truncated out.len == 0).
+  const auto expect_invalid = [&](const char* label, KernelCtx fctx,
+                                  bool backward, const char* substr = "") {
+    bool threw = false;
+    std::string msg;
+    try {
+      if (backward)
+        free_k.backward(fctx);
+      else
+        free_k.forward(fctx);
+    } catch (const std::invalid_argument& e) {
+      threw = true;
+      msg = e.what();
+    }
+    expect_true(std::string("free_structured invalid ") + label,
+                threw && msg.find(substr) != std::string::npos);
+  };
+  {
+    std::vector<double> in(3, 0.0), out(3, 0.0), adj(3, 0.0), seed(3, 1.0);
+    const int ok_idata[6] = {static_cast<int>(K::Ordered), 3, 0, 1, 3, 0};
+    const int bad_shape[6] = {static_cast<int>(K::Ordered), 2, 0, 1, 3, 0};
+    KernelCtx base;
+    base.n_in = 1;
+    base.in[0] = {in.data(), 3};
+    base.out = {out.data(), 3};
+    base.in_adj[0] = {adj.data(), 3};
+    base.out_adj_vec = {seed.data(), 3};
+    base.idata = ok_idata;
+    base.n_idata = 6;
+
+    KernelCtx short_in = base;
+    short_in.in[0].len = 2;
+    expect_invalid("fwd short in", short_in, false);
+    expect_invalid("bwd short in", short_in, true);
+
+    KernelCtx zero_out = base;
+    zero_out.out.len = 0;
+    expect_invalid("bwd truncated out.len=0", zero_out, true);
+
+    KernelCtx short_adj = base;
+    short_adj.in_adj[0].len = 2;
+    expect_invalid("bwd short in_adj", short_adj, true);
+
+    KernelCtx mismatch = base;
+    mismatch.idata = bad_shape;
+    expect_invalid("fwd mismatched dims", mismatch, false);
+    expect_invalid("bwd mismatched dims", mismatch, true);
+
+    KernelCtx bad_idata = base;
+    bad_idata.n_idata = 4;
+    expect_invalid("fwd short idata", bad_idata, false);
+    expect_invalid("bwd short idata", bad_idata, true);
+
+    const int neg_out[6] = {static_cast<int>(K::StochasticColumn), 0, 0, 1, -1,
+                            0};
+    KernelCtx neg_ctx = base;
+    neg_ctx.idata = neg_out;
+    expect_invalid("fwd negative out_rows", neg_ctx, false);
+    expect_invalid("bwd negative out_rows", neg_ctx, true);
+
+    const int neg_cols[6] = {static_cast<int>(K::StochasticRow), 0, 0, 1, 0,
+                             -1};
+    KernelCtx neg_col_ctx = base;
+    neg_col_ctx.idata = neg_cols;
+    expect_invalid("fwd negative out_cols", neg_col_ctx, false);
+    expect_invalid("bwd negative out_cols", neg_col_ctx, true);
+
+    // 100001 x 100000 -> 100000 x 100000; INT_MAX * 1e10 overflows int64_t.
+    const int ovf_batch[6] = {static_cast<int>(K::StochasticColumn),
+                              100001,
+                              100000,
+                              std::numeric_limits<int>::max(),
+                              100000,
+                              100000};
+    KernelCtx ovf_ctx = base;
+    ovf_ctx.idata = ovf_batch;
+    expect_invalid("fwd overflow batch", ovf_ctx, false, "overflow");
+    expect_invalid("bwd overflow batch", ovf_ctx, true, "overflow");
+  }
+
+  // Edge errors: invalid / NaN / Inf constrained inputs throw std::domain_error
+  // with expected diagnostic substrings.
+  const auto expect_free_throws = [&](const char* label, K kind, int in_r,
+                                      int in_c, int out_r, int out_c,
+                                      std::vector<double> bad,
+                                      const char* substr) {
+    const int out_len = out_c ? out_r * out_c : out_r;
+    std::vector<double> out(static_cast<size_t>(out_len), 0.0);
+    const int idata[6] = {static_cast<int>(kind), in_r, in_c, 1, out_r, out_c};
+    KernelCtx fctx;
+    fctx.n_in = 1;
+    fctx.in[0] = {bad.data(), static_cast<int64_t>(bad.size())};
+    fctx.out = {out.data(), out_len};
+    fctx.idata = idata;
+    fctx.n_idata = 6;
+    bool threw = false;
+    std::string msg;
+    try {
+      free_k.forward(fctx);
+    } catch (const std::domain_error& e) {
+      threw = true;
+      msg = e.what();
+    }
+    expect_true(std::string("free_structured throws ") + label,
+                threw && msg.find(substr) != std::string::npos);
+  };
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  expect_free_throws("unordered", K::Ordered, 3, 0, 3, 0, {1.0, 0.5, 2.0},
+                     "ordered");
+  expect_free_throws("nan ordered", K::Ordered, 3, 0, 3, 0, {0.0, nan, 2.0},
+                     "ordered");
+  expect_free_throws("bad simplex", K::Simplex, 3, 0, 2, 0, {0.5, 0.5, 0.5},
+                     "simplex");
+  expect_free_throws("inf simplex", K::Simplex, 3, 0, 2, 0, {inf, 0.0, 0.0},
+                     "simplex");
+  expect_free_throws("bad unit_vector", K::UnitVector, 3, 0, 3, 0,
+                     {1.0, 1.0, 1.0}, "unit_vector");
+  expect_free_throws("bad sum_to_zero_mat", K::SumToZero, 2, 2, 1, 1,
+                     {1.0, 2.0, 3.0, 4.0}, "sum_to_zero");
+}
+
+static void test_offset_multiplier_validation() {
+  using namespace stanli;
+  const double inf = std::numeric_limits<double>::infinity();
+  const auto expect_om_throws = [&](const char* label,
+                                    const std::vector<double>& mu,
+                                    const std::vector<double>& sg,
+                                    uint8_t eigen, int rows,
+                                    const char* substr) {
+    TransformCall tr;
+    tr.kind = CallableTransformKind::OffsetMultiplier;
+    tr.direction = TransformDirection::Constrain;
+    tr.n_in = 3;
+    tr.eigen = eigen;
+    tr.rows = rows;
+    const int n = static_cast<int>(std::max(mu.size(), sg.size()));
+    tr.in[0] = 0;
+    tr.in_len[0] = n;
+    tr.in[1] = n;
+    tr.in_len[1] = static_cast<int>(mu.size());
+    tr.in[2] = n + tr.in_len[1];
+    tr.in_len[2] = static_cast<int>(sg.size());
+    tr.out = tr.in[2] + tr.in_len[2];
+    tr.out_len = n;
+    tr.jac = tr.out + n;
+    std::vector<double> reg(static_cast<size_t>(tr.jac + 1), 0.0);
+    std::copy(mu.begin(), mu.end(), reg.begin() + tr.in[1]);
+    std::copy(sg.begin(), sg.end(), reg.begin() + tr.in[2]);
+    bool threw = false;
+    std::string msg;
+    try {
+      run_transform_call(tr, reg.data());
+    } catch (const std::domain_error& e) {
+      threw = true;
+      msg = e.what();
+    }
+    expect_true(std::string("om throws ") + label,
+                threw && msg.find(substr) != std::string::npos);
+  };
+  expect_om_throws("scalar inf offset", {inf}, {1.0}, 0, 0, "offset");
+  expect_om_throws("scalar zero mult", {0.0}, {0.0}, 0, 0, "multiplier");
+  expect_om_throws("vec bad offset", {0.0, inf}, {1.0, 1.0}, 1, 0, "offset[2]");
+  expect_om_throws("mat bad mult", {0.0, 0.0, 0.0, 0.0}, {1.0, 1.0, -1.0, 1.0},
+                   3, 2, "multiplier[1, 2]");
+}
+
 static void test_program_transform_paths() {
   using K = stanli::CallableTransformKind;
   const double inf = std::numeric_limits<double>::infinity();
@@ -1269,6 +1770,7 @@ static void test_program_transform_paths() {
       {"lu container infinite", K::LowerUpper, xs, lo_inf, hi_inf},
       {"lu container shared lower", K::LowerUpper, xs, {-0.5}, hi},
       {"lower scalar", K::Lower, {0.3}, {-2.0}, {}},
+      {"upper scalar", K::Upper, {0.3}, {2.0}, {}},
       {"lower container", K::Lower, xs, {0.5}, {}},
       {"lower container per-element", K::Lower, xs, lo_inf, {}},
       {"upper container", K::Upper, xs, {0.5}, {}},
@@ -1417,6 +1919,8 @@ int main() {
   }
   test_long_jacobian_sums();
   test_program_transform_paths();
+  test_structured_free_kernel();
+  test_offset_multiplier_validation();
   print_ulp_measure("test_transforms", "lu cases lp", lu_case_worst_lp,
                     kLuCaseLpUlp);
   print_ulp_measure("test_transforms", "lu cases gradient", lu_case_worst_grad,
