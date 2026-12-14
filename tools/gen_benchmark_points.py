@@ -32,7 +32,7 @@ import benchmark_points as bp
 import toolchain
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-PROBE = toolchain.vectorize_probe()
+STANLI_COMPILE = toolchain.stanli_compile()
 POINTS = 10
 SAMPLER_COLS = 7
 STAT_TREEDEPTH, STAT_LEAPFROG, STAT_DIVERGENT = 3, 4, 5
@@ -240,7 +240,7 @@ def _model_job(name, stan, data, lib, probe, seed, warmup, draws, timeout, point
         mir = pathlib.Path(scratch) / "model.sexp"
         try:
             compiled = subprocess.run(
-                [str(probe), "--vectorize-loops", "on", "--output", str(mir), str(stan)],
+                [str(probe), "--output", str(mir), str(stan)],
                 capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return name, dict(base, error=f"stanc timed out after {timeout} s")
@@ -317,7 +317,7 @@ def generate(cases, lib, probe, output, seed=1, warmup=1000, draws=1000, jobs=8,
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--lib", type=pathlib.Path, required=True, help="libstanli shared library")
-    parser.add_argument("--probe", type=pathlib.Path, default=PROBE)
+    parser.add_argument("--probe", type=pathlib.Path, default=STANLI_COMPILE)
     parser.add_argument("--pdb", type=pathlib.Path, default=REPO / "deps/posteriordb")
     parser.add_argument("--output", type=pathlib.Path, default=bp.DEFAULT_PATH)
     parser.add_argument("--seed", type=int, default=1)

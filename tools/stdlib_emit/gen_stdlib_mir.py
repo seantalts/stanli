@@ -106,8 +106,8 @@ def compile_program(tool, root, rel, files):
     stan.write_text("functions {\n" +
                     "".join(f"#include {f}\n" for f in files) + "}\n")
     out = stan.with_suffix(".mir")
-    subprocess.run([str(tool), "--vectorize-loops", "on", "--stdlib",
-                    "--output", str(out), str(stan)], check=True)
+    subprocess.run([str(tool), "--stdlib", "--output", str(out), str(stan)],
+                   check=True)
     text = out.read_text()
     if not text.startswith("STANLI6:"):
         sys.exit(f"gen_stdlib_mir: {rel}: not portable MIR")
@@ -136,7 +136,7 @@ def main():
     tool = probe_tool()
     if not tool.is_file():
         sys.exit(f"gen_stdlib_mir: no compiler at {tool}; build the "
-                 "embedded stanc or set STANLI_VECTORIZE_PROBE")
+                 "embedded stanc or set STANLI_COMPILE")
     files = sources()
     defs = {f: definitions(f) for f in files}
     # Every function, for what a program includes; the kept ones, for

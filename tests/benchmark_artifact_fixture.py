@@ -33,7 +33,7 @@ def artifact_fixture(dropped=(), point_sources=None, counts=None):
         identity=dict(protocol="stanli-corpus-v5", config=config,
             inputs={name: dict(stan=name + "-stan", data=name + "-data", collection="posteriordb")
                     for name in ("good", "failed")},
-            executables=dict(bench="bench-hash", vectorize_probe="probe-hash", stanc="b" * 64),
+            executables=dict(bench="bench-hash", stanli_compile="compiler-hash", stanc="b" * 64),
             threads={"STAN_NUM_THREADS": "1"},
             stanli_source=dict(head="s" * 40),
             toolchains=dict(cmdstan=dict(head="c" * 40), math=dict(head="m" * 40)),

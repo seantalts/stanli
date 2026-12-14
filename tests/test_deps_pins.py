@@ -219,11 +219,11 @@ class CompilerRecordTests(unittest.TestCase):
     def test_the_active_embed_stamp_must_name_the_pin(self):
         active = self.embed("0" * 16, A)
         self.assertEqual(self.check(embed_dir=active), [])
-        active = self.embed("1" * 16, B, artifact="stanli-vectorize-probe")
+        active = self.embed("1" * 16, B, artifact="stanli-compile")
         problems = self.check(embed_dir=active)
         self.assertEqual(
             [(p["name"], p["expected"], p["found"]) for p in problems],
-            [(f"deps/stanc3/embed/{'1' * 16}/stanli-vectorize-probe.stamp", A, B)])
+            [(f"deps/stanc3/embed/{'1' * 16}/stanli-compile.stamp", A, B)])
         self.assertIn("tools/dev_setup.sh --embed", toolchain.format_problems(problems))
 
     def test_other_embed_keys_are_caches_and_are_not_checked(self):

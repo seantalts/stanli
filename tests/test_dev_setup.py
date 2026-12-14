@@ -53,8 +53,8 @@ sed -n "s/^$pin=//p" deps/pins.env > "$record"
         self.script("tools/stanc_embed/build.sh", """
 mkdir -p deps/stanc3/embed/testkey
 touch deps/stanc3/embed/testkey/stanc_embed.o
-printf '#!/usr/bin/env bash\nexit 0\n' > deps/stanc3/embed/testkey/stanli-vectorize-probe
-chmod +x deps/stanc3/embed/testkey/stanli-vectorize-probe
+printf '#!/usr/bin/env bash\nexit 0\n' > deps/stanc3/embed/testkey/stanli-compile
+chmod +x deps/stanc3/embed/testkey/stanli-compile
 echo build >> embed-builds.log
 """)
         self.script("tools/stanc_embed/install_overlay.sh", "true\n")
@@ -85,9 +85,9 @@ case "$1" in
   switch) echo stanc3-55 ;;
   var) echo /test-opam/lib ;;
   exec)
-    mkdir -p _build/default/src/stanli_stancjs
+    mkdir -p _build/default/src/stanc_embed
     printf '#!/usr/bin/env bash\necho portable\n' > \
-      _build/default/src/stanli_stancjs/stanli_compiler_cli.exe ;;
+      _build/default/src/stanc_embed/stanli_compiler_cli.exe ;;
 esac
 """)
         self.script("fake-bin/cmake", """

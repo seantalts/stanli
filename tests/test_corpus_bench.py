@@ -381,7 +381,7 @@ class SetupEstimateFixture(unittest.TestCase):
         self.source, self.data = self.root / "input.stan", self.root / "input.json"
         self.source.write_text("parameters { real x; } model { x ~ normal(0,1); }")
         self.data.write_text("{}")
-        self.args = SimpleNamespace(vectorize_probe=self.root / "probe",
+        self.args = SimpleNamespace(stanli_compile=self.root / "stanli-compile",
             stanc=self.root / "stanc", stancflags="--O1", build_timeout=900,
             gradient_timeout=60, rounds=2, warmup_ms=20, measure_ms=40, points=3,
             cmdstan=self.root / "cmdstan", bench=self.root / "bench")
@@ -666,7 +666,7 @@ class CompilerSelectionTests(unittest.TestCase):
             root = pathlib.Path(temp)
             source = root / "m.stan"
             source.write_text("parameters { real x; } model { x ~ normal(0, 1); }")
-            args = SimpleNamespace(vectorize_probe=root / "probe", stanc=root / "stanc",
+            args = SimpleNamespace(stanli_compile=root / "stanli-compile", stanc=root / "stanc",
                 stancflags="--O1 --vectorize-loops", build_timeout=900,
                 cmdstan=root / "cmdstan", bench=root / "bench")
             runner = mock.Mock()
@@ -675,8 +675,8 @@ class CompilerSelectionTests(unittest.TestCase):
                 commands, _ = build_model("m", source, root / "data.json",
                                            root / "build", runner, args)
             calls = runner.run.call_args_list
-            self.assertEqual(calls[0].args[1][:3],
-                             [args.vectorize_probe, "--vectorize-loops", "on"])
+            self.assertEqual(calls[0].args[1][:2],
+                             [args.stanli_compile, "--output"])
             self.assertEqual(calls[1].args[1][0], args.stanc)
             self.assertEqual(calls[1].args[1][-2:], ["--O1", "--vectorize-loops"])
             self.assertEqual(commands["stanli"][0], args.bench)

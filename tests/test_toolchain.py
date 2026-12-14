@@ -76,8 +76,8 @@ class EmbedDirTests(unittest.TestCase):
             cwd=REPO, text=True).strip()
         self.assertEqual(toolchain.embed_dir(), pathlib.Path(out))
         self.assertRegex(out, r"/deps/stanc3/embed/[0-9a-f]{16}$")
-        self.assertEqual(toolchain.vectorize_probe(),
-                         pathlib.Path(out) / "stanli-vectorize-probe")
+        self.assertEqual(toolchain.stanli_compile(),
+                         pathlib.Path(out) / "stanli-compile")
 
 
 class UpstreamAgreementTests(unittest.TestCase):

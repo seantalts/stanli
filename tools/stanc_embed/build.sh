@@ -66,15 +66,15 @@ else
 fi
 (cd "$SRC" &&
  dune build -j "$BUILD_JOBS" --profile release \
-   src/stanc_embed/stanli_vectorize_probe.exe)
+   src/stanc_embed/stanli_compiler_cli.exe)
 [ -n "$OBJ" ] && [ -f "$OBJ" ] || {
   echo "dune did not produce the embedded stanc object" >&2
   exit 1
 }
-PROBE=$(find "$SRC/_build" \
-  -path '*/src/stanc_embed/stanli_vectorize_probe.exe' | head -1)
-[ -n "$PROBE" ] && [ -f "$PROBE" ] || {
-  echo "dune did not produce the vectorization measurement probe" >&2
+CLI=$(find "$SRC/_build" \
+  -path '*/src/stanc_embed/stanli_compiler_cli.exe' | head -1)
+[ -n "$CLI" ] && [ -f "$CLI" ] || {
+  echo "dune did not produce stanli-compile" >&2
   exit 1
 }
 
@@ -83,32 +83,32 @@ PROBE=$(find "$SRC/_build" \
 # reject a cache entry left behind by an earlier encoder or build recipe. Each
 # stamp moves last and therefore commits the artifact beside it.
 OUT=$OUT_DIR/stanc_embed.o
-PROBE_OUT=$OUT_DIR/stanli-vectorize-probe
+CLI_OUT=$OUT_DIR/stanli-compile
 TMP_OBJECT="${OUT}.tmp.$$"
 TMP_STAMP="${OUT}.stamp.tmp.$$"
-TMP_PROBE="${PROBE_OUT}.tmp.$$"
-TMP_PROBE_STAMP="${PROBE_OUT}.stamp.tmp.$$"
+TMP_CLI="${CLI_OUT}.tmp.$$"
+TMP_CLI_STAMP="${CLI_OUT}.stamp.tmp.$$"
 TMP_INCLUDE="$OUT_DIR/include.tmp.$$"
 cleanup() {
-  rm -f "$TMP_OBJECT" "$TMP_STAMP" "$TMP_PROBE" "$TMP_PROBE_STAMP"
+  rm -f "$TMP_OBJECT" "$TMP_STAMP" "$TMP_CLI" "$TMP_CLI_STAMP"
   rm -rf "$TMP_INCLUDE"
 }
 trap cleanup EXIT
 cp -f "$OBJ" "$TMP_OBJECT"
 chmod u+w "$TMP_OBJECT"
-cp -f "$PROBE" "$TMP_PROBE"
-chmod 755 "$TMP_PROBE"
+cp -f "$CLI" "$TMP_CLI"
+chmod 755 "$TMP_CLI"
 mkdir -p "$TMP_INCLUDE"
 cp -R "$(ocamlc -where)/caml" "$TMP_INCLUDE/"
 ocamlopt -config-var native_c_libraries > "$TMP_INCLUDE/native_c_libraries"
 stanc_embed_expected_stamp "$STANC3_SRC_SHA" "$SWITCH" > "$TMP_STAMP"
-cp -f "$TMP_STAMP" "$TMP_PROBE_STAMP"
+cp -f "$TMP_STAMP" "$TMP_CLI_STAMP"
 rm -rf "$OUT_DIR/include"
 mv "$TMP_INCLUDE" "$OUT_DIR/include"
 mv -f "$TMP_OBJECT" "$OUT"
 mv -f "$TMP_STAMP" "${OUT}.stamp"
-mv -f "$TMP_PROBE" "$PROBE_OUT"
-mv -f "$TMP_PROBE_STAMP" "${PROBE_OUT}.stamp"
+mv -f "$TMP_CLI" "$CLI_OUT"
+mv -f "$TMP_CLI_STAMP" "${CLI_OUT}.stamp"
 trap - EXIT
 echo "embedded stanc object: $OUT ($(du -h "$OUT" | cut -f1))"
-echo "vectorization measurement probe: $PROBE_OUT"
+echo "native compiler CLI: $CLI_OUT"

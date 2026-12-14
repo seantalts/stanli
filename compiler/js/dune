@@ -20,11 +20,6 @@
   (pps js_of_ocaml-ppx))
  (modes js))
 
-(executable
- (name stanli_compiler_cli)
- (libraries fmt yojson frontend stanli_compiler)
- (modules stanli_compiler_cli))
-
 (env
  (release
   (js_of_ocaml
@@ -47,4 +42,4 @@
 
 (alias
  (name default)
- (deps stanli_stancjs.bc.js stanli_compiler_cli.exe))
+ (deps stanli_stancjs.bc.js))

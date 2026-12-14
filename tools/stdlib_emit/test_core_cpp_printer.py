@@ -94,7 +94,7 @@ def lower_stan(tool, manifest, work, name, stan_src, data_dict):
     stan.write_text(stan_src)
     dj.write_text(json.dumps(data_dict))
     subprocess.run(
-        [str(tool), "--vectorize-loops", "off", "--output", str(sexp), str(stan)],
+        [str(tool), "--passes", "o1,-vectorize_loops", "--output", str(sexp), str(stan)],
         check=True)
     res = subprocess.run(
         [str(manifest), str(sexp), str(dj), "--program", "--messages",

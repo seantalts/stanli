@@ -33,8 +33,8 @@ def embed_dir():
     return pathlib.Path(out.strip())
 
 
-def vectorize_probe():
-    return embed_dir() / "stanli-vectorize-probe"
+def stanli_compile():
+    return embed_dir() / "stanli-compile"
 
 
 def parse_pins(text):
@@ -185,7 +185,7 @@ COMPILER_RECORDS = (
      "STANC3_UPSTREAM_SHA", "harnesses/conformance/build_stanc.sh"),
 )
 # The artifacts in one embedded-compiler directory (deps/stanc3/embed/<key>).
-EMBED_ARTIFACTS = ("stanc_embed.o", "stanli-vectorize-probe")
+EMBED_ARTIFACTS = ("stanc_embed.o", "stanli-compile")
 EMBED_FIX = "tools/dev_setup.sh --embed --no-build"
 
 

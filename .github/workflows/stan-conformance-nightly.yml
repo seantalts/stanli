@@ -106,10 +106,10 @@ jobs:
             rm -f deps/stanc3/stanc deps/stanc3/stanc.src
           fi
           ./harnesses/conformance/build_stanc.sh --stanli "$OPAM_SWITCH"
-          tools/stanc_embed/install_overlay.sh js deps/stanc3-src
+          tools/stanc_embed/install_overlay.sh native deps/stanc3-src
           (cd deps/stanc3-src &&
            opam exec --switch="$OPAM_SWITCH" -- dune build -j 2 \
-             --profile release src/stanli_stancjs/stanli_compiler_cli.exe)
+             --profile release src/stanc_embed/stanli_compiler_cli.exe)
 
       - name: Build the public stanli Python runtime
         run: |
@@ -122,7 +122,7 @@ jobs:
           mkdir -p python/stanli/_bin
           cp build-rel/libstanli.so python/stanli/_bin/
           install -m 755 \
-            deps/stanc3-src/_build/default/src/stanli_stancjs/stanli_compiler_cli.exe \
+            deps/stanc3-src/_build/default/src/stanc_embed/stanli_compiler_cli.exe \
             python/stanli/_bin/stanli-compile
 
       - name: Emit the deterministic partition manifest

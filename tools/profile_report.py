@@ -210,8 +210,8 @@ def run(args):
         src = work / f"{args.model}.stan"
         shutil.copyfile(stan, src)
         mir = work / f"{args.model}.mir"
-        subprocess.run([str(toolchain.vectorize_probe()), "--vectorize-loops", "on",
-                        "--output", str(mir), str(src)], check=True)
+        subprocess.run([str(toolchain.stanli_compile()), "--output", str(mir),
+                        str(src)], check=True)
         out = pathlib.Path(args.out) if args.out else work / "profile.jsonl"
         cmd = [str(args.bench), str(mir), str(data)]
         if args.evals:

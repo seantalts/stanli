@@ -2066,14 +2066,14 @@ if(Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE} tests/test_benchmark_points.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   # The point generator's tests load this build's library into Python and
-  # run the vectorize probe built beside the embedded object; with both
+  # run the stanli-compile CLI built beside the embedded object; with both
   # named, a missing one fails them. Not in a sanitizer build, whose library
   # an ordinary interpreter cannot load, nor on Windows, where the tests do
   # not look for a DLL.
   if(STANLI_EMBED_OBJECT AND NOT STANLI_SANITIZE AND NOT WIN32)
     get_filename_component(_stanli_embed_dir "${STANLI_EMBED_OBJECT}" DIRECTORY)
     set_tests_properties(test_benchmark_points PROPERTIES ENVIRONMENT
-      "STANLI_LIB=$<TARGET_FILE:stanli_shared>;STANLI_VECTORIZE_PROBE=${_stanli_embed_dir}/stanli-vectorize-probe")
+      "STANLI_LIB=$<TARGET_FILE:stanli_shared>;STANLI_COMPILE=${_stanli_embed_dir}/stanli-compile")
   endif()
   add_test(NAME test_corpus_inventory
            COMMAND ${Python3_EXECUTABLE} tests/test_corpus_inventory.py
@@ -2362,9 +2362,9 @@ if(Python3_Interpreter_FOUND)
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   # The committed C++ of the standard-library densities (runtime/stdlib/gen)
   # is what this build's pipeline emits from runtime/stdlib/*.stan.
-  # The emitter lowers each family with the vectorize probe built beside
+  # The emitter lowers each family with stanli-compile built beside
   # the embedded object. The generated text is the same on every platform,
-  # so the builds that have the probe check it; Windows does not build one.
+  # so the builds that have the CLI check it; Windows does not run this.
   if(STANLI_EMBED_OBJECT AND NOT WIN32)
     add_test(NAME test_stdlib_generated
              COMMAND ${Python3_EXECUTABLE} tools/stdlib_emit/gen_stdlib.py
@@ -2373,7 +2373,7 @@ if(Python3_Interpreter_FOUND)
     get_filename_component(_stanli_embed_dir "${STANLI_EMBED_OBJECT}"
                            DIRECTORY)
     set_tests_properties(test_stdlib_generated PROPERTIES ENVIRONMENT
-      "STANLI_VECTORIZE_PROBE=${_stanli_embed_dir}/stanli-vectorize-probe")
+      "STANLI_COMPILE=${_stanli_embed_dir}/stanli-compile")
     # The same for the Stan functions of runtime/stdlib, whose portable MIR
     # the build embeds as it is (runtime/stdlib/gen).
     add_test(NAME test_stdlib_mir_generated
@@ -2381,7 +2381,7 @@ if(Python3_Interpreter_FOUND)
                      tools/stdlib_emit/gen_stdlib_mir.py --check
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(test_stdlib_mir_generated PROPERTIES ENVIRONMENT
-      "STANLI_VECTORIZE_PROBE=${_stanli_embed_dir}/stanli-vectorize-probe")
+      "STANLI_COMPILE=${_stanli_embed_dir}/stanli-compile")
     if(STANLI_STAN_DENSITY_ORACLE)
       # The driver links what a stanli_add_test executable links. The
       # shipped libstanli hides the internal symbols that the driver calls.
@@ -2403,7 +2403,7 @@ if(Python3_Interpreter_FOUND)
                WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
       set_tests_properties(test_core_cpp_printer PROPERTIES
         LABELS "stan_math_oracle"
-        ENVIRONMENT "STANLI_VECTORIZE_PROBE=${_stanli_embed_dir}/stanli-vectorize-probe;CXX=${CMAKE_CXX_COMPILER}")
+        ENVIRONMENT "STANLI_COMPILE=${_stanli_embed_dir}/stanli-compile;CXX=${CMAKE_CXX_COMPILER}")
     endif()
   endif()
   add_test(NAME test_check_interp
@@ -2419,6 +2419,12 @@ if(Python3_Interpreter_FOUND)
   # It picks the passes, so it needs the compiler executable.
   set(_stanli_compile
       "${CMAKE_CURRENT_SOURCE_DIR}/deps/stanc3/stanli-compile${CMAKE_EXECUTABLE_SUFFIX}")
+  if(STANLI_EMBED_OBJECT)
+    get_filename_component(_stanli_embed_dir "${STANLI_EMBED_OBJECT}" DIRECTORY)
+    if(EXISTS "${_stanli_embed_dir}/stanli-compile")
+      set(_stanli_compile "${_stanli_embed_dir}/stanli-compile")
+    endif()
+  endif()
   if(EXISTS "${_stanli_compile}")
     add_test(NAME test_compile_time_values
              COMMAND ${Python3_EXECUTABLE} tests/test_compile_time_values.py

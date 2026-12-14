@@ -46,7 +46,7 @@ CACHE_STEM = "model"
 DEFAULT_CACHE = pathlib.Path("~/.cache/stanli/corpus-bench")
 BENCH = REPO / "build-rel/bench_grad"
 STANC = toolchain.PINNED_STANC
-VECTORIZE_PROBE = toolchain.vectorize_probe()
+STANLI_COMPILE = toolchain.stanli_compile()
 COLS = ["model", "params", "stanli_compile_s", "stanli_prep_s",
         "cmdstan_stanc_s", "cmdstan_build_s", "stanli_ns_grad", "cmdstan_ns_grad",
         "stanli_ns_grad_mad", "cmdstan_ns_grad_mad", "paired_speedup",
@@ -421,7 +421,7 @@ def stanli_compile(name, stan, work, runner, args, setup):
     source, mir = work / f"{name}.stan", work / "model.sexp"
     source.write_bytes(stan.read_bytes())
     setup_phase(runner, setup, "stanli_compile", f"{name}/stanli-mir",
-        [args.vectorize_probe, "--vectorize-loops", "on", "--output", mir, source],
+        [args.stanli_compile, "--output", mir, source],
         args.build_timeout)
     return mir, source
 
@@ -892,7 +892,7 @@ def main(argv=None):
     parser.add_argument("--stanc", "--cmdstan-stanc", type=pathlib.Path, default=STANC,
                         help="compiler for the CmdStan model header")
     parser.add_argument("--stancflags", default="", help="flags for CmdStan header generation")
-    parser.add_argument("--vectorize-probe", type=pathlib.Path, default=VECTORIZE_PROBE)
+    parser.add_argument("--stanli-compile", type=pathlib.Path, default=STANLI_COMPILE)
     parser.add_argument("--build-cache", type=pathlib.Path,
                         help="directory of reusable CmdStan builds "
                              f"(default: $STANLI_BENCH_CACHE or {DEFAULT_CACHE})")
@@ -919,7 +919,7 @@ def main(argv=None):
         parser.error("--points must be 1..100")
     if args.gradient_timeout <= (args.warmup_ms + args.points * (args.measure_ms + 2)) / 1000:
         parser.error("gradient timeout must exceed warmup plus measurement")
-    for key in ("cmdstan", "pdb", "output", "bench", "stanc", "vectorize_probe", "points_file"):
+    for key in ("cmdstan", "pdb", "output", "bench", "stanc", "stanli_compile", "points_file"):
         setattr(args, key, getattr(args, key).absolute())
     if any(os.getenv(k, "0") != "0" for k in ("STANLI_PROFILE", "STANLI_PROFILE_PREP")):
         parser.error("disable profiling for comparative measurements")
@@ -979,7 +979,7 @@ def main(argv=None):
                         threads=THREAD_ENV, sources=identities,
                         stanli_source=checkout_identity(REPO),
                         executables={k: sha(getattr(args, k)) for k in
-                                     ("bench", "stanc", "vectorize_probe")},
+                                     ("bench", "stanc", "stanli_compile")},
                         toolchains={**({"unpinned": pin_check["mismatches"]}
                                        if pin_check["mismatches"] else {}),
                                     "cmdstan": checkout_identity(args.cmdstan),
