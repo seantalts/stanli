@@ -121,6 +121,25 @@
   .plots canvas { border: 1px solid #8883; border-radius: 6px;
                   max-width: 100%; }
   .times { font-size: .8rem; opacity: .7; margin-top: .5rem; }
+  /* The results tree: one row per declared variable, opened an index at
+     a time. Rows past the first page of a long container load on demand. */
+  td:first-child { white-space: nowrap; }
+  tr.grp td:first-child { font-weight: 600; }
+  .tw { display: inline-block; width: 1.1rem; opacity: .65;
+        font-size: .75em; }
+  .shape { font-weight: 400; opacity: .6; font-size: .8em;
+           margin-left: .35em; }
+  .pill { font: .68rem system-ui; padding: 0 .45em; margin-left: .45em;
+          border: 1px solid #8886; border-radius: 1em; opacity: .75; }
+  tr.const td { opacity: .8; }
+  tr.more td { text-align: left; }
+  tr.more button, button.mini { font: .78rem system-ui; padding: .1rem .55rem;
+                                margin-right: .4rem; }
+  .pfilter { font: inherit; font-size: .85rem; width: 15rem; margin-top: .7rem;
+             background: transparent; color: inherit; padding: .2rem .4rem;
+             border: 1px solid #8884; border-radius: 4px; }
+  tr.plotrow td { white-space: normal; }
+  .cnote { font: .85rem system-ui, sans-serif; opacity: .8; padding: .3rem 0; }
   .gq { margin-top: .8rem; }
   .gq summary { cursor: pointer; font-weight: 600; }
   .gq table { margin-top: .4rem; }
@@ -137,6 +156,8 @@
             font-family: ui-monospace, monospace; }
   .cmp canvas { border: 1px solid #8883; border-radius: 6px;
                 max-width: 100%; display: block; margin-bottom: .5rem; }
+  /* display: block above would otherwise override the hidden attribute. */
+  .cmp canvas[hidden] { display: none; }
   .cmp .cplots { width: 100%; }
   .cmp table { width: 100%; }
   /* A wide summary table scrolls inside its own column instead of
@@ -250,6 +271,7 @@ graph and runs Stan Dynamic HMC,
   <div class="plots" id="plots">
     <canvas id="trace" width="620" height="180" hidden></canvas>
     <canvas id="hist" width="420" height="180" hidden></canvas>
+    <div class="cnote" hidden></div>
   </div>
 </div>
 <div id="out"></div>
@@ -938,6 +960,7 @@ $("run").onclick = async () => {
   singleSelName = null;
   cmpSelName = null;
   pfView = null;
+  resetResults();
   const mode = samplerMode();
   const nChains = Math.max(1, parseInt($("chains").value, 10) || 4);
   const seed = parseInt($("seed").value, 10) || 1;
@@ -1035,6 +1058,7 @@ function cmpCol(which) {
       `<div class="cplots">` +
       `<canvas class="ctrace" width="540" height="170"></canvas>` +
       `<canvas class="chist" width="540" height="140" hidden></canvas>` +
+      `<div class="cnote" hidden></div>` +
       `</div>` +
       `<div class="times"></div><div class="ctable"></div>`;
   return col;
@@ -1100,24 +1124,11 @@ async function runCompare(opts, nChains, seed, compiled, tWall) {
   cmpMode = "both";
   const wall = performance.now() - tWall;
 
+  TREE = buildTree(rn.fit.names, resultSectionStart(rn.fit));
   for (const [w, r] of [["nuts", rn], ["walnuts", rw]]) {
     const perChain = r.ms.sample / nChains;
-    // Constant columns (a Viterbi state that never moves, a fixed
-    // generated quantity) have no ESS; they are excluded rather than
-    // reported as a NaN minimum.
-    let minEss = Infinity;
-    for (const n of r.fit.names) {
-      const e = rhatEss(r.fit, n).ess;
-      if (Number.isFinite(e)) minEss = Math.min(minEss, e);
-    }
-    const essText = Number.isFinite(minEss)
-        ? `min ESS ${minEss.toFixed(0)} ` +
-          `(${(minEss / (perChain / 1000)).toFixed(0)}/s)`
-        : "min ESS n/a";
-    cols[w].querySelector(".times").textContent =
-        `${perChain < 1000 ? perChain.toFixed(0) + " ms"
-                           : (perChain / 1000).toFixed(1) + " s"} ` +
-        `sampling per chain · ${essText}`;
+    minEssLater(r.fit, perChain, cols[w].querySelector(".times"),
+                `${msText(perChain)} sampling per chain · `);
   }
   $("times").textContent =
       `${nChains} chains each, all in parallel: ` +
@@ -1125,24 +1136,22 @@ async function runCompare(opts, nChains, seed, compiled, tWall) {
       `(stanc ${compiled.ms.stanc.toFixed(0)} ms, once); ` +
       `click a row to compare that parameter`;
 
+  const box = filterBox();
+  if (box) wrap.before(box);
   for (const w of ["nuts", "walnuts"]) {
-    const f = cmpFits[w];
     const div = cols[w].querySelector(".ctable");
-    div.innerHTML = summaryTable(f);
-    showDiagnostics(div, f);
-    for (const tr of div.querySelectorAll("tr[data-n]"))
-      tr.onclick = () => cmpSelect(tr.dataset.n);
+    makeView(div, cmpFits[w], "sum");
+    showDiagnostics(div, cmpFits[w]);
   }
-  cmpSelect(cmpFits.nuts.names[0]);
+  cmpSelect(TREE.order[0]);
+  pump(10, true);
 }
 
-// Reveal a selected row's section and, when plots are parked below it, the
-// plots too. Scrolling only the parameter row leaves the graph below the
-// viewport when the selected row is near the bottom of the page.
+// Scroll a selected row into view and, when plots are parked below it,
+// the plots too. Scrolling only the parameter row leaves the graph below
+// the viewport when the selected row is near the bottom of the page.
 function revealResultRow(tr) {
   if (!tr) return;
-  const details = tr.closest("details");
-  if (details) details.open = true;
   const next = tr.nextElementSibling;
   const target = next && next.classList.contains("plotrow") ? next : tr;
   target.scrollIntoView({ block: "nearest" });
@@ -1150,12 +1159,16 @@ function revealResultRow(tr) {
 
 // Arrow keys step the selected parameter in every finished result view,
 // unless focus is in a form control (the model picker owns its own arrows).
+// They walk the leaves in the order that the tree shows them, skip the
+// variables that the filter hides, and open the group that holds the next
+// one.
 let cmpSelName = null;
 document.addEventListener("keydown", (e) => {
   if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
   const t = e.target;
   if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
-  const names = cmpFits ? cmpFits.nuts.names : fit ? fit.names : [];
+  if (!TREE || !(cmpFits || fit)) return;
+  const names = TREE.order.filter((n) => TREE.show[TREE.leaf.get(n).top]);
   if (!names.length) return;
   const current = cmpFits ? cmpSelName : singleSelName;
   const at = names.indexOf(current);
@@ -1168,40 +1181,54 @@ document.addEventListener("keydown", (e) => {
   e.preventDefault();
   if (cmpFits) cmpSelect(names[next]);
   else {
-    const tr = $("out").querySelector(
-        `tr[data-n="${CSS.escape(names[next])}"]`);
+    revealName(names[next]);
+    const tr = leafRow($("out"), names[next]);
     if (tr) showPlots(tr, singleMode, false);
   }
-  revealResultRow($("out").querySelector(
-      `tr[data-n="${CSS.escape(names[next])}"]`));
+  revealResultRow(leafRow($("out"), names[next]));
 });
 
 function cmpSelect(name) {
   cmpSelName = name;
+  revealName(name);
   if (cmpMode === "nutspf") { pfPaint(); return; }
+  const shown = labelOf(name);
   // The shared scales: y across both samplers' draws of this parameter,
   // x likewise for the histograms.
-  let lo = Infinity, hi = -Infinity;
-  for (const w of ["nuts", "walnuts"])
-    for (const ch of cmpFits[w].chains)
-      for (const x of ch[name] || []) {
-        if (x < lo) lo = x;
-        if (x > hi) hi = x;
-      }
+  let lo = Infinity, hi = -Infinity, n = 0, nonFinite = false;
+  const draws = {};
+  for (const w of ["nuts", "walnuts"]) {
+    if (!(name in cmpFits[w].chains[0])) continue;
+    draws[w] = allDraws(cmpFits[w], name);
+    n += draws[w].length;
+    for (const x of draws[w]) {
+      if (!Number.isFinite(x)) nonFinite = true;
+      if (x < lo) lo = x;
+      if (x > hi) hi = x;
+    }
+  }
+  // One value in every draw of both samplers: there is nothing to plot.
+  // A NaN or an infinity among the draws is never constant, as in the
+  // single-run table.
+  const flat = !nonFinite && lo === hi, value = lo;
   if (!(hi > lo)) { lo -= 1; hi += 1; }
+  const discrete = smallIntegerSupport(Object.values(draws));
   for (const w of ["nuts", "walnuts"]) {
     const col = $(`col-${w}`);
     const f = cmpFits[w];
-    if (!(name in f.chains[0])) continue;
+    if (!draws[w]) continue;
     placeComparisonPlots(col, name);
-    drawTrace(col.querySelector(".ctrace"), f, name,
-              `${name}  ${SAMPLER_LABEL[w]}, ${f.chains.length} chains`,
-              lo, hi);
+    markSelected(col, name);
     const h = col.querySelector(".chist");
-    h.hidden = false;
-    drawHist(h, allDraws(f, name), name, lo, hi);
-    for (const tr of col.querySelectorAll("tr[data-n]"))
-      tr.classList.toggle("selected", tr.dataset.n === name);
+    setNote(col, flat ? constantNote(shown, value, n) : "");
+    if (flat) {
+      col.querySelector(".ctrace").hidden = h.hidden = true;
+      continue;
+    }
+    drawTrace(col.querySelector(".ctrace"), f, name,
+              `${shown}  ${SAMPLER_LABEL[w]}, ${f.chains.length} chains`,
+              lo, hi);
+    drawHist(h, draws[w], shown, lo, hi, null, discrete);
   }
 }
 
@@ -1210,21 +1237,14 @@ function cmpSelect(name) {
 // during moves, preserving their drawing contexts and live-run contents.
 function placeComparisonPlots(col, name) {
   const plots = col.querySelector(".cplots");
-  const tr = Array.from(col.querySelectorAll("tr[data-n]"))
-      .find((row) => row.dataset.n === name);
+  const tr = leafRow(col, name);
   if (!plots || !tr) return;
-  const details = tr.closest("details");
-  if (details) details.open = true;
-  col.querySelector("tr.plotrow")?.remove();
-  const row = document.createElement("tr");
-  row.className = "plotrow";
-  const cell = document.createElement("td");
-  cell.colSpan = tr.cells.length;
-  cell.appendChild(plots);
-  row.appendChild(cell);
-  tr.after(row);
+  const cur = plots.closest("tr.plotrow");
+  if (cur && tr.nextElementSibling === cur) return;
+  const old = col.querySelector("tr.plotrow");
+  tr.after(plotRow(tr, plots));
+  old?.remove();
 }
-
 
 // ---- NUTS vs Pathfinder ----------------------------------------------------
 // A different comparison from NUTS vs WALNUTS, because Pathfinder is not
@@ -1247,6 +1267,7 @@ function pfCol() {
       `<h3>Pathfinder</h3>` +
       `<canvas class="cpath" width="540" height="170"></canvas>` +
       `<div class="cap cpathcap"></div>` +
+      `<div class="cnote" hidden></div>` +
       `<canvas class="chist" width="540" height="140" hidden></canvas>` +
       `<canvas class="cqq" width="540" height="200" hidden></canvas>` +
       `<div class="times"></div>`;
@@ -1288,16 +1309,6 @@ function liveMoments(live) {
   });
   return out;
 }
-function fitMoments(f) {
-  const out = {};
-  for (const name of f.names) {
-    const xs = allDraws(f, name);
-    const mean = meanOf(xs);
-    out[name] = { mean, sd: Math.sqrt(varOf(xs, mean)) };
-  }
-  return out;
-}
-
 // One row per parameter, both methods on it, plus the discrepancy that
 // says whether the difference matters: how far apart the means are in
 // units of NUTS's own sd.
@@ -1308,40 +1319,26 @@ function resultSectionStart(f) {
       : f.names.length;
 }
 
-function pfTablePart(names) {
-  let html = "<table><tr><th>parameter</th><th>NUTS mean</th><th>NUTS sd</th>" +
-             "<th>PF mean</th><th>PF sd</th>" +
-             "<th>|&Delta;mean| / NUTS sd</th></tr>";
-  for (const n of names)
-    html += `<tr data-n="${n}"><td>${n}</td><td class="nm"></td>` +
-            `<td class="nsd"></td><td class="pm"></td><td class="psd"></td>` +
-            `<td class="ds"></td></tr>`;
-  return html + "</table>";
-}
-function pfTable(f) {
-  const start = resultSectionStart(f);
-  let html = pfTablePart(f.names.slice(0, start));
-  if (start < f.names.length)
-    html += `<details class="gq"><summary>Generated quantities ` +
-            `(${f.names.length - start})</summary>` +
-            pfTablePart(f.names.slice(start)) + "</details>";
-  return html;
-}
 const pfFmt = (x) => (x == null || !Number.isFinite(x) ? "-"
     : Math.abs(x) >= 1000 ? x.toFixed(0) : x.toPrecision(4));
-function pfTableUpdate(root, nuts, pf) {
-  for (const tr of root.querySelectorAll("tr[data-n]")) {
-    const n = tr.dataset.n;
-    const a = nuts && nuts[n], b = pf && pf[n];
-    tr.querySelector(".nm").textContent = pfFmt(a && a.mean);
-    tr.querySelector(".nsd").textContent = pfFmt(a && a.sd);
-    tr.querySelector(".pm").textContent = pfFmt(b && b.mean);
-    tr.querySelector(".psd").textContent = pfFmt(b && b.sd);
-    const cell = tr.querySelector(".ds");
-    const d = a && b && a.sd > 0 ? Math.abs(a.mean - b.mean) / a.sd : NaN;
-    cell.textContent = Number.isFinite(d) ? d.toFixed(2) : "-";
-    cell.className = "ds" + (d > 0.3 ? " bad" : "");
-  }
+// pfView.mom holds where each side's moments come from right now: the
+// live NUTS rows while it runs, then the finished fits.
+function pfFillRow(v, tr, n) {
+  const m = pfView && pfView.mom;
+  if (!m) return;
+  const a = m.nuts(n), b = m.pf(n), c = tr.cells;
+  c[1].textContent = pfFmt(a && a.mean);
+  c[2].textContent = pfFmt(a && a.sd);
+  c[3].textContent = pfFmt(b && b.mean);
+  c[4].textContent = pfFmt(b && b.sd);
+  const d = a && b && a.sd > 0 ? Math.abs(a.mean - b.mean) / a.sd : NaN;
+  c[5].textContent = Number.isFinite(d) ? d.toFixed(2) : "-";
+  c[5].className = d > 0.3 ? "bad" : "";
+}
+// Only the rows on screen; a collapsed group costs nothing per repaint.
+function pfTableUpdate(v) {
+  for (const tr of v.sum.querySelectorAll("tr[data-n]"))
+    pfFillRow(null, tr, tr.dataset.n);
 }
 
 // Everything that depends on NUTS's draws repaints on one throttle tick:
@@ -1355,34 +1352,52 @@ function pfPaint() {
                          : liveColumn(v.live, cmpSelName);
   const pf = v.pfFit && cmpSelName in v.pfFit.chains[0]
       ? allDraws(v.pfFit, cmpSelName) : null;
-  for (const tr of v.sum.querySelectorAll("tr[data-n]")) {
-    const selected = tr.dataset.n === cmpSelName;
-    tr.classList.toggle("selected", selected);
-    if (selected) {
-      const details = tr.closest("details");
-      if (details) details.open = true;
+  markSelected(v.sum, cmpSelName);
+  const shown = labelOf(cmpSelName);
+  const live = v.nutsFit ? null : liveMoments(v.live);
+  v.mom = {
+    nuts: v.nutsFit ? (n) => momentsOf(v.nutsFit, n)
+                    : (n) => live && live[n],
+    pf: v.pfFit ? (n) => momentsOf(v.pfFit, n) : () => null,
+  };
+  pfTableUpdate(v);
+  let lo = Infinity, hi = -Infinity, nonFinite = false;
+  const span = (xs) => {
+    for (const x of xs) {
+      if (!Number.isFinite(x)) nonFinite = true;
+      if (x < lo) lo = x;
+      if (x > hi) hi = x;
     }
+  };
+  if (nuts) span(nuts);
+  if (pf) span(pf);
+  const n = (nuts ? nuts.length : 0) + (pf ? pf.length : 0);
+  // A value that never changes has no trace, histogram or quantiles. A
+  // NaN or an infinity among the draws is never constant.
+  const flat = n > 1 && !nonFinite && lo === hi;
+  const ncol = v.cols.nuts, pcol = v.cols.pathfinder;
+  for (const col of [ncol, pcol])
+    setNote(col, flat ? constantNote(shown, lo, n) : "");
+  if (flat) {
+    for (const c of [ncol.querySelector(".chist"), pcol.querySelector(".chist"),
+                     pcol.querySelector(".cqq")])
+      c.hidden = true;
+    if (v.nutsFit) ncol.querySelector(".ctrace").hidden = true;
+    return;
   }
-  pfTableUpdate(v.sum, v.nutsFit ? fitMoments(v.nutsFit) : liveMoments(v.live),
-                v.pfMoments);
   if (v.nutsFit && cmpSelName in v.nutsFit.chains[0])
-    drawTrace(v.cols.nuts.querySelector(".ctrace"), v.nutsFit, cmpSelName,
-              `${cmpSelName}  ${SAMPLER_LABEL.nuts}, ` +
+    drawTrace(ncol.querySelector(".ctrace"), v.nutsFit, cmpSelName,
+              `${shown}  ${SAMPLER_LABEL.nuts}, ` +
               `${v.nutsFit.chains.length} chains`);
   if (!nuts || nuts.length < 2) return;
-  let lo = Infinity, hi = -Infinity;
-  const span = (xs) => {
-    for (const x of xs) { if (x < lo) lo = x; if (x > hi) hi = x; }
-  };
-  span(nuts);
-  if (pf) span(pf);
   if (!(hi > lo)) { lo -= 1; hi += 1; }
-  drawHist(v.cols.nuts.querySelector(".chist"), nuts, cmpSelName, lo, hi,
-           pf && { xs: pf, label: "Pathfinder" });
+  const discrete = smallIntegerSupport([nuts, pf]);
+  drawHist(ncol.querySelector(".chist"), nuts, shown, lo, hi,
+           pf && { xs: pf, label: "Pathfinder" }, discrete);
   if (!pf) return;
-  drawHist(v.cols.pathfinder.querySelector(".chist"), pf, cmpSelName, lo, hi,
-           { xs: nuts, label: "NUTS" });
-  drawQQ(v.cols.pathfinder.querySelector(".cqq"), nuts, pf, cmpSelName);
+  drawHist(pcol.querySelector(".chist"), pf, shown, lo, hi,
+           { xs: nuts, label: "NUTS" }, discrete);
+  drawQQ(pcol.querySelector(".cqq"), nuts, pf, shown);
 }
 
 const khatClass = (k) => (k < 0.5 ? "ok" : k < 0.7 ? "warn" : "bad");
@@ -1403,7 +1418,7 @@ async function runNutsPathfinder(opts, nChains, seed, compiled, tWall) {
 
   const live = newLive(nChains);
   const pfLive = newLive(1);
-  const v = { live, cols, sum, nutsFit: null, pfFit: null, pfMoments: null,
+  const v = { live, cols, sum, nutsFit: null, pfFit: null, mom: null,
               pf: null };
   pfView = v;
 
@@ -1463,12 +1478,12 @@ async function runNutsPathfinder(opts, nChains, seed, compiled, tWall) {
   v.pfFit = { names: pfJob.r.names, samples: pfJob.r.samples,
               generatedStart: pfJob.r.generatedStart,
               chains: [pfJob.r.columns] };
-  v.pfMoments = fitMoments(v.pfFit);
-  sum.innerHTML = pfTable(v.pfFit);
-  for (const tr of sum.querySelectorAll("tr[data-n]"))
-    tr.onclick = () => cmpSelect(tr.dataset.n);
-  if (!cmpSelName || !v.pfFit.names.includes(cmpSelName))
-    cmpSelName = v.pfFit.names[0];
+  TREE = buildTree(v.pfFit.names, resultSectionStart(v.pfFit));
+  const box = filterBox();
+  if (box) sum.before(box);
+  makeView(sum, v.pfFit, "pf");
+  if (!cmpSelName || !TREE.leaf.has(cmpSelName)) cmpSelName = TREE.order[0];
+  revealName(cmpSelName);
   const k = v.pf.khat;
   const elbo = v.pf.selectedElbo;
   cols.pathfinder.querySelector(".times").innerHTML =
@@ -1497,18 +1512,9 @@ async function runNutsPathfinder(opts, nChains, seed, compiled, tWall) {
   cmpFits = { nuts: v.nutsFit, pathfinder: v.pfFit };
   const wall = performance.now() - tWall;
 
-  let minEss = Infinity;
-  for (const n of v.nutsFit.names) {
-    const e = rhatEss(v.nutsFit, n).ess;
-    if (Number.isFinite(e)) minEss = Math.min(minEss, e);
-  }
   const perChain = ms.sample / nChains;
-  cols.nuts.querySelector(".times").textContent =
-      `${msText(perChain)} sampling per chain · ` +
-      (Number.isFinite(minEss)
-          ? `min ESS ${minEss.toFixed(0)} ` +
-            `(${(minEss / (perChain / 1000)).toFixed(0)}/s)`
-          : "min ESS n/a");
+  minEssLater(v.nutsFit, perChain, cols.nuts.querySelector(".times"),
+              `${msText(perChain)} sampling per chain · `);
   $("times").textContent =
       `${nChains} NUTS chains and one Pathfinder path, all in parallel: ` +
       `${(wall / 1000).toFixed(1)} s wall ` +
@@ -1525,9 +1531,16 @@ function allDraws(f, name) {
   parts.forEach((p, i) => out.set(p, i * f.samples));
   return out;
 }
-function meanOf(xs) { let s = 0; for (const x of xs) s += x; return s / xs.length; }
+// Indexed loops: for-of over a typed-array view goes through an iterator
+// and costs as much as the FFT below. The order of the sum is the same.
+function meanOf(xs) {
+  let s = 0;
+  for (let i = 0; i < xs.length; ++i) s += xs[i];
+  return s / xs.length;
+}
 function varOf(xs, m) {
-  let s = 0; for (const x of xs) s += (x - m) * (x - m);
+  let s = 0;
+  for (let i = 0; i < xs.length; ++i) s += (xs[i] - m) * (xs[i] - m);
   return s / (xs.length - 1);
 }
 
@@ -1542,28 +1555,108 @@ function splitChains(f, name) {
   }
   return seqs;
 }
+
+// In-place radix-2 FFT of re + i*im, whose length is a power of two.
+// The twiddles and the bit-reversal swaps are made once per length.
+const FFT_TABLES = new Map();
+function fft(re, im) {
+  const n = re.length;
+  let tables = FFT_TABLES.get(n);
+  if (!tables) {
+    const tw = new Float64Array(n), swaps = [];
+    for (let k = 0; k < n / 2; ++k) {
+      tw[2 * k] = Math.cos(2 * Math.PI * k / n);
+      tw[2 * k + 1] = -Math.sin(2 * Math.PI * k / n);
+    }
+    for (let i = 1, j = 0; i < n; ++i) {
+      let bit = n >> 1;
+      for (; j & bit; bit >>= 1) j ^= bit;
+      j ^= bit;
+      if (i < j) swaps.push(i, j);
+    }
+    FFT_TABLES.set(n, (tables = { tw, swaps: Int32Array.from(swaps) }));
+  }
+  const { tw, swaps } = tables;
+  for (let s = 0; s < swaps.length; s += 2) {
+    const i = swaps[s], j = swaps[s + 1];
+    let t = re[i]; re[i] = re[j]; re[j] = t;
+    t = im[i]; im[i] = im[j]; im[j] = t;
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const half = len >> 1, step = 2 * (n / len);
+    for (let k = 0; k < half; ++k) {
+      const wr = tw[k * step], wi = tw[k * step + 1];
+      for (let a = k; a < n; a += len) {
+        const b = a + half;
+        const xr = re[b] * wr - im[b] * wi, xi = re[b] * wi + im[b] * wr;
+        re[b] = re[a] - xr; im[b] = im[a] - xi;
+        re[a] += xr; im[a] += xi;
+      }
+    }
+  }
+}
+// The autocovariance at lags 0..maxLag of centered sequences, averaged
+// over the sequences: sum_i d_i d_{i+t} / n / m. Zero-padding to at least 2n
+// keeps the circular correlation from wrapping. Two real sequences share
+// one complex transform, a + ib, and |A_k|^2 + |B_k|^2 is
+// (|Z_k|^2 + |Z_{N-k}|^2) / 2, so m sequences cost m/2 forward FFTs and
+// one inverse for their summed power spectrum.
+function autocov(seqs, maxLag) {
+  const m = seqs.length, n = seqs[0].length;
+  let N = 2;
+  while (N < 2 * n) N <<= 1;
+  const re = new Float64Array(N), im = new Float64Array(N);
+  const pow = new Float64Array(N);
+  for (let s = 0; s < m; s += 2) {
+    re.fill(0);
+    im.fill(0);
+    const a = seqs[s], b = seqs[s + 1];
+    re.set(a);
+    if (b) im.set(b);
+    fft(re, im);
+    for (let k = 0; k < N; ++k) {
+      const j = (N - k) & (N - 1);
+      pow[k] += (re[k] * re[k] + im[k] * im[k] +
+                 re[j] * re[j] + im[j] * im[j]) / 2;
+    }
+  }
+  // pow is real and even, so the forward transform is the inverse times N.
+  re.set(pow);
+  im.fill(0);
+  fft(re, im);
+  const out = new Float64Array(maxLag + 1);
+  for (let t = 0; t <= maxLag; ++t) out[t] = re[t] / N / n / m;
+  return out;
+}
+// Both are unchanged when every draw is multiplied by a constant, so
+// the work happens in units of a power of two `scale` that bounds every
+// deviation from a sequence mean and every sequence mean's deviation
+// from their mean. Squares and power spectra then stay far from
+// overflow even for draws near 1e300, and dividing by a power of two is
+// exact, so ordinary draws give the same bits as unscaled arithmetic.
 function rhatEss(f, name) {
   const seqs = splitChains(f, name);
   const m = seqs.length, n = seqs[0].length;
-  const means = seqs.map(meanOf);
-  const vars = seqs.map((s, i) => varOf(s, means[i]));
+  const mu = seqs.map(meanOf), grand = meanOf(mu);
+  let big = 0;
+  for (let s = 0; s < m; ++s) {
+    big = Math.max(big, Math.abs(mu[s] - grand));
+    for (let i = 0; i < n; ++i) big = Math.max(big, Math.abs(seqs[s][i] - mu[s]));
+  }
+  if (!(big > 0 && big < Infinity)) return { rhat: NaN, ess: NaN };
+  const scale = 2 ** Math.min(1023, Math.ceil(Math.log2(big)));
+  const devs = seqs.map((xs, s) => xs.map((x) => (x - mu[s]) / scale));
+  const means = mu.map((x) => (x - grand) / scale);
+  const vars = devs.map((d) => varOf(d, 0));
   const W = meanOf(vars);
-  const B = n * varOf(means, meanOf(means));
+  const B = n * varOf(means, 0);
   const varplus = ((n - 1) / n) * W + B / n;
   if (!(W > 0)) return { rhat: NaN, ess: NaN };
   const rhat = Math.sqrt(varplus / W);
   // Autocovariance averaged over sequences, summed in Geyer's initial
   // positive pairs.
   const maxLag = Math.min(n - 1, 500);
-  const acov = new Float64Array(maxLag + 1);
-  for (let s = 0; s < m; ++s) {
-    const xs = seqs[s], mu = means[s];
-    for (let t = 0; t <= maxLag; ++t) {
-      let a = 0;
-      for (let i = 0; i + t < n; ++i) a += (xs[i] - mu) * (xs[i + t] - mu);
-      acov[t] += a / n / m;
-    }
-  }
+  const acov = autocov(devs, maxLag);
   const rho = (t) => 1 - (W - acov[t]) / varplus;
   let sumRho = 0;
   for (let t = 1; t + 1 <= maxLag; t += 2) {
@@ -1574,45 +1667,594 @@ function rhatEss(f, name) {
   const ess = (m * n) / (1 + 2 * sumRho);
   return { rhat, ess: Math.min(ess, m * n) };
 }
+
+// Each column's statistics are computed once per fit, when a row first
+// needs them, and kept for as long as the fit is.
+const STATS = new WeakMap(), MOMENTS = new WeakMap();
+function cachedStats(f, name) {
+  const m = STATS.get(f);
+  return m && m.get(name);
+}
 function colStats(f, name) {
+  let m = STATS.get(f);
+  if (!m) STATS.set(f, (m = new Map()));
+  let st = m.get(name);
+  if (st) return st;
   const xs = allDraws(f, name);
   const sorted = Float64Array.from(xs).sort();
   const mean = meanOf(xs);
   const q = (p) => sorted[Math.min(xs.length - 1, Math.floor(p * xs.length))];
-  return { mean, sd: Math.sqrt(varOf(xs, mean)),
-           q5: q(0.05), q50: q(0.5), q95: q(0.95), ...rhatEss(f, name) };
+  // One value in every draw: a fixed entry of a Cholesky factor, an
+  // indicator that never moves. It has no spread to diagnose. A NaN or
+  // an infinity among the draws is never constant.
+  const constant = xs.length > 0 && Number.isFinite(sorted[0]) &&
+                   sorted[0] === sorted[xs.length - 1];
+  st = { mean, sd: constant ? 0 : Math.sqrt(varOf(xs, mean)),
+         q5: q(0.05), q50: q(0.5), q95: q(0.95), constant,
+         ...(constant ? { rhat: NaN, ess: NaN } : rhatEss(f, name)) };
+  m.set(name, st);
+  return st;
+}
+function momentsOf(f, name) {
+  const st = cachedStats(f, name);
+  if (st) return st;
+  let m = MOMENTS.get(f);
+  if (!m) MOMENTS.set(f, (m = new Map()));
+  let r = m.get(name);
+  if (!r) {
+    const xs = allDraws(f, name), mean = meanOf(xs);
+    m.set(name, (r = { mean, sd: Math.sqrt(varOf(xs, mean)) }));
+  }
+  return r;
 }
 
-function summaryTablePart(f, names) {
-  const fmt = (x) => (Math.abs(x) >= 1000 ? x.toFixed(0) : x.toPrecision(4));
-  let html = "<table><tr><th>parameter</th><th>mean</th><th>sd</th>" +
-             "<th>5%</th><th>50%</th><th>95%</th><th>R&#770;</th>" +
-             "<th>ESS</th></tr>";
-  names.forEach((n) => {
-    const st = colStats(f, n);
-    const badR = st.rhat > 1.01 ? ' class="bad"' : "";
-    html += `<tr data-n="${n}"><td>${n}</td><td>${fmt(st.mean)}</td>` +
-            `<td>${fmt(st.sd)}</td><td>${fmt(st.q5)}</td>` +
-            `<td>${fmt(st.q50)}</td><td>${fmt(st.q95)}</td>` +
-            `<td${badR}>${st.rhat.toFixed(3)}</td>` +
-            `<td>${st.ess.toFixed(0)}</td></tr>`;
-  });
-  return html + "</table>";
+// ---- the background queue --------------------------------------------------
+// Stats fill in after the rows that show them exist. Work for rows on
+// screen goes first; work nobody is looking at yet (group summaries, the
+// minimum ESS) goes second. Each slice runs at most `budget` ms, so the
+// page answers clicks however wide the model is.
+const QUEUES = [[], []], HEADS = [0, 0];
+let pumpPending = false;
+function enqueue(background, job) {
+  QUEUES[background ? 1 : 0].push(job);
+  schedulePump();
 }
-function summaryTable(f) {
-  const start = resultSectionStart(f);
-  let html = summaryTablePart(f, f.names.slice(0, start));
-  if (start < f.names.length)
-    html += `<details class="gq"><summary>Generated quantities ` +
-            `(${f.names.length - start})</summary>` +
-            summaryTablePart(f, f.names.slice(start)) + "</details>";
-  return html;
+function schedulePump() {
+  if (pumpPending) return;
+  pumpPending = true;
+  setTimeout(() => { pumpPending = false; pump(12); }, 0);
+}
+function pump(budget, visibleOnly) {
+  const t0 = performance.now();
+  for (let q = 0; q < (visibleOnly ? 1 : 2); ++q) {
+    const jobs = QUEUES[q];
+    while (HEADS[q] < jobs.length) {
+      if (performance.now() - t0 > budget) return schedulePump();
+      jobs[HEADS[q]++]();
+    }
+    jobs.length = HEADS[q] = 0;
+  }
+  if (QUEUES[1].length) schedulePump();
+}
+function whenStats(f, names, done) {
+  for (const n of names) enqueue(true, () => colStats(f, n));
+  enqueue(true, done);
+}
+
+// The smallest ESS over the parameters and transformed parameters, filled
+// in when the queue reaches it. Generated quantities are left out: there
+// can be thousands of them. Constant columns have no ESS and are skipped.
+function minEssLater(f, perChain, el, prefix) {
+  const names = f.names.slice(0, resultSectionStart(f));
+  el.textContent = prefix + "min ESS …";
+  el.title = "over parameters and transformed parameters";
+  whenStats(f, names, () => {
+    let minEss = Infinity;
+    for (const n of names) {
+      const e = colStats(f, n).ess;
+      if (Number.isFinite(e)) minEss = Math.min(minEss, e);
+    }
+    el.textContent = prefix + (Number.isFinite(minEss)
+        ? `min ESS ${minEss.toFixed(0)} ` +
+          `(${(minEss / (perChain / 1000)).toFixed(0)}/s)`
+        : "min ESS n/a");
+  });
+}
+
+// ---- the results tree ------------------------------------------------------
+// Stan writes one column per element of a container. stanli spells them
+// as CmdStan does: theta.1 .. theta.8, L.1.1 .. L.4.4 with the first
+// index fastest, and a tuple slot after ':' (x.2:1.3). The bracket
+// spelling beta[1,2], with a tuple field as t.1 or arr[1].2[3], parses
+// too. parseName returns the variable and its index groups and fields:
+// ["x", [{i: ["2"]}, {f: "1"}, {i: ["3"]}]]. Each name picks its own
+// spelling: brackets when it has one, dots otherwise.
+function parseName(name) {
+  const brackets = name.includes("[");
+  const base = /^[^.:[]*/.exec(name)[0];
+  const segs = [];
+  const re = brackets ? /\[([^\]]*)\]|[.:]([^.:[]+)/y : /([.:])([^.:]+)/y;
+  re.lastIndex = base.length;
+  while (re.lastIndex < name.length) {
+    const m = re.exec(name);
+    if (!m) return [name, []];
+    if (brackets) {
+      if (m[1] != null) segs.push({ i: m[1].split(",").map((s) => s.trim()) });
+      else segs.push({ f: m[2] });
+    } else if (m[1] === "." && /^\d+$/.test(m[2])) {
+      const last = segs[segs.length - 1];
+      if (last && last.i) last.i.push(m[2]);
+      else segs.push({ i: [m[2]] });
+    } else segs.push({ f: m[2] });
+  }
+  return base ? [base, segs] : [name, []];
+}
+
+// A label for a node `taken` steps below its variable: fixed indices,
+// then a dot for each one still open, as in beta[2, ·], or beta[2,3]
+// once every index is fixed.
+function partialLabel(base, segs, taken, sep) {
+  let s = base;
+  for (const seg of segs) {
+    if (!taken) break;
+    if (seg.f != null) { s += sep + seg.f; --taken; continue; }
+    const k = Math.min(taken, seg.i.length);
+    s += "[" + seg.i.map((v, j) => (j < k ? v : "·"))
+                    .join(k < seg.i.length ? ", " : ",") + "]";
+    taken -= k;
+  }
+  return s;
+}
+
+// The tree for one run's column names. Each index of a container is one
+// level, so beta[3, 4] opens into rows beta[1, ·] .. beta[3, ·] and each
+// of those into its four elements. Variables keep declaration order;
+// the elements of a container sort by index. Sections: 0 holds the
+// parameters and transformed parameters, 1 the generated quantities.
+// Every table of a run shares this tree, so opening a group in one
+// comparison column opens it in the other. A name that is both a column
+// and the prefix of others (x beside x.1) becomes the group's first
+// child, so neither hides the other whatever order the columns come in.
+function buildTree(names, start) {
+  const T = { nodes: [], leaf: new Map(), tops: [], show: [], order: [],
+              sec: null };
+  const node = (parent) => {
+    const n = { id: T.nodes.length, parent, kids: new Map(), list: [],
+                depth: parent && parent.parent ? parent.depth + 1 : 0,
+                top: parent ? parent.top : -1, sec: parent ? parent.sec : 0,
+                name: null, label: "", dims: [], tuple: false, n: 0,
+                idx: 0, open: false, shown: 0 };
+    T.nodes.push(n);
+    return n;
+  };
+  T.sec = [node(null), node(null)];
+  T.sec[1].sec = 1;
+  names.forEach((name, col) => {
+    const [base, segs] = parseName(name);
+    const sep = name.includes("[") ? "." : ":";
+    const steps = [];
+    segs.forEach((seg) => {
+      if (seg.f != null) steps.push({ key: "f" + seg.f, field: true });
+      else seg.i.forEach((v, j) => steps.push({ key: v, rest: seg.i.slice(j) }));
+    });
+    let at = T.sec[col < start ? 0 : 1];
+    at.n++;
+    let kid = at.kids.get(base);
+    if (!kid) {
+      at.kids.set(base, (kid = node(at)));
+      kid.top = T.tops.push(kid) - 1;
+      kid.label = base;
+    }
+    at = kid;
+    steps.forEach((st, k) => {
+      at.n++;
+      if (st.field) at.tuple = true;
+      else st.rest.forEach((v, d) => { at.dims[d] = Math.max(at.dims[d] || 0, +v || 0); });
+      let next = at.kids.get(st.key);
+      if (!next) {
+        at.kids.set(st.key, (next = node(at)));
+        next.key = st.field ? NaN : +st.key;
+        next.label = partialLabel(base, segs, k + 1, sep);
+      }
+      at = next;
+    });
+    if (at.name != null) return;  // a duplicate name
+    at.name = name;
+    at.label = partialLabel(base, segs, steps.length, sep);
+    at.n++;
+    T.leaf.set(name, at);
+  });
+  const walk = (n) => {
+    n.list = [...n.kids.values()];
+    n.kids = null;
+    if (n.list.length && n.list.every((k) => Number.isFinite(k.key)))
+      n.list.sort((a, b) => a.key - b.key);
+    if (n.name != null && n.list.length) {
+      const self = node(n);
+      self.name = n.name;
+      self.label = n.label;
+      self.n = 1;
+      self.key = NaN;
+      T.leaf.set(n.name, self);
+      n.name = null;
+      n.list.unshift(self);
+    }
+    n.list.forEach((k, i) => { k.idx = i; walk(k); });
+    if (n.name != null) T.order.push(n.name);
+    // Elements 1..d of every index, each present once: a dense
+    // container whose shape can be shown as [d1 × d2]. Anything else
+    // (x.0, x[-2], gaps, a column beside its elements) shows a count.
+    const d = n.dims;
+    n.dense = !d.length || (n.list.length === d[0] &&
+        n.list.every((k, i) => k.key === i + 1 &&
+            (d.length === 1 || (k.dense && k.dims.length === d.length - 1 &&
+                                k.dims.every((x, j) => x === d[j + 1])))));
+  };
+  T.sec.forEach(walk);
+  T.show = T.tops.map(() => true);
+  return T;
+}
+// What a column is called on screen: theta[3] for the column theta.3.
+// The CSV keeps the column names as they are.
+const labelOf = (name) => (TREE && TREE.leaf.get(name)?.label) || name;
+function leavesOf(node, out = []) {
+  if (node.name != null) out.push(node.name);
+  for (const k of node.list) leavesOf(k, out);
+  return out;
+}
+
+// ---- results tables ----------------------------------------------------------
+// A view is one table pair (parameters, generated quantities) rendering
+// TREE for one fit. Rows exist only for what is open: a collapsed group
+// is one row, the generated quantities render when their section first
+// opens, and a container longer than PAGE_MAX shows PAGE rows at a time.
+const PAGE = 50, PAGE_MAX = 100;
+let TREE = null, views = [], filterQ = "";
+const SUM_HEAD = ["parameter", "mean", "sd", "5%", "50%", "95%", "R&#770;",
+                  "ESS"];
+const PF_HEAD = ["parameter", "NUTS mean", "NUTS sd", "PF mean", "PF sd",
+                 "|&Delta;mean| / NUTS sd"];
+
+function resetResults() {
+  TREE = null;
+  views = [];
+  filterQ = "";
+  for (const q of [0, 1]) QUEUES[q].length = HEADS[q] = 0;
+  setNote($("plotshome"), "");
+}
+
+function makeView(root, f, kind) {
+  const head = kind === "pf" ? PF_HEAD : SUM_HEAD;
+  const table = "<table><thead><tr>" +
+      head.map((h) => `<th>${h}</th>`).join("") +
+      "</tr></thead><tbody></tbody></table>";
+  const box = document.createElement("div");
+  const gq = TREE.sec[1].n;
+  box.innerHTML = table + (gq ? `<details class="gq"><summary>Generated ` +
+                                `quantities (${gq})</summary>${table}</details>`
+                              : "");
+  root.appendChild(box);
+  const v = { root: box, fit: f, kind, ncols: head.length, tree: TREE,
+              body: [...box.querySelectorAll("tbody")], done: [false, false],
+              details: box.querySelector("details"),
+              fill: kind === "pf" ? pfFillRow : sumFillRow,
+              fillGroup: kind === "pf" ? null : sumFillGroup };
+  views.push(v);
+  // A toggle can arrive after a new run has replaced this view and its
+  // tree; it then has nothing to render.
+  if (v.details)
+    v.details.addEventListener("toggle", () => {
+      if (TREE !== v.tree || !views.includes(v)) return;
+      if (v.details.open) { renderSection(v, 1); pump(10, true); }
+    });
+  box.addEventListener("click", (e) => onTableClick(v, e));
+  box.addEventListener("keydown", (e) => onGroupKey(v, e));
+  renderSection(v, 0);
+  // Group rows summarize their elements once every element has stats.
+  if (v.fillGroup && TREE.sec[0].list.some((k) => k.name == null))
+    whenStats(f, f.names.slice(0, resultSectionStart(f)),
+              () => refreshGroups(f));
+  return v;
+}
+
+function rowHtml(v, node) {
+  const pad = (extra) =>
+      ` style="padding-left:${(0.6 + 1.1 * node.depth + extra).toFixed(2)}rem"`;
+  const at = ` data-t="${node.top}" data-d="${node.depth}"`;
+  const rest = "<td></td>".repeat(v.ncols - 1);
+  if (node.name != null)
+    return `<tr data-n="${escA(node.name)}"${at}><td${pad(1.1)}>` +
+           `${esc(node.label)}</td>${rest}</tr>`;
+  const shape = !node.dense ? `(${node.n})`
+      : node.dims.length ? `[${node.dims.join(" × ")}]`
+      : node.tuple ? "tuple" : "";
+  return `<tr class="grp" data-g="${node.id}"${at} tabindex="0" ` +
+         `role="button" aria-expanded="${node.open}"><td${pad(0)}>` +
+         `<span class="tw" aria-hidden="true">` +
+         `${node.open ? "▼" : "▶"}</span>${esc(node.label)}` +
+         `<span class="shape">${shape}</span></td>${rest}</tr>`;
+}
+function subtreeHtml(v, node, out) {
+  out.push(rowHtml(v, node));
+  if (node.name == null && node.open) kidsHtml(v, node, 0, node.shown, out);
+}
+function kidsHtml(v, node, from, to, out) {
+  for (let i = from; i < to; ++i) subtreeHtml(v, node.list[i], out);
+  const left = node.list.length - to;
+  if (left > 0)
+    out.push(`<tr class="more" data-m="${node.id}" data-t="${node.top}" ` +
+             `data-d="${node.depth + 1}"><td colspan="${v.ncols}" ` +
+             `style="padding-left:${(1.7 + 1.1 * (node.depth + 1)).toFixed(2)}rem">` +
+             `<button class="plain mini" data-more="${Math.min(PAGE, left)}">` +
+             `Show ${Math.min(PAGE, left)} more</button>` +
+             `<button class="plain mini" data-more="all">Show all ` +
+             `(${node.list.length})</button></td></tr>`);
+  return out;
+}
+// Insert rows after `ref` and queue their cells.
+function insertRows(v, ref, html) {
+  const end = ref.nextElementSibling;
+  ref.insertAdjacentHTML("afterend", html.join(""));
+  for (let r = ref.nextElementSibling; r && r !== end; r = r.nextElementSibling)
+    queueFill(v, r);
+  if (filterQ) applyFilter(v);
+}
+function queueFill(v, tr) {
+  enqueue(false, () => {
+    if (!tr.isConnected) return;
+    if (tr.dataset.n != null) v.fill(v, tr, tr.dataset.n);
+    else if (tr.dataset.g && v.fillGroup)
+      v.fillGroup(v, tr, TREE.nodes[+tr.dataset.g]);
+  });
+}
+function renderSection(v, s) {
+  if (v.done[s] || !v.body[s]) return;
+  v.done[s] = true;
+  const html = [];
+  for (const node of TREE.sec[s].list) subtreeHtml(v, node, html);
+  v.body[s].innerHTML = html.join("");
+  for (const r of v.body[s].rows) queueFill(v, r);
+  if (filterQ) applyFilter(v);
+}
+// Remove the rows below a group row. The plots may sit in one of them;
+// they go back where they came from rather than out of the document.
+function dropSubtree(tr) {
+  const d = +tr.dataset.d;
+  for (let r = tr.nextElementSibling; r && +r.dataset.d > d;) {
+    const next = r.nextElementSibling;
+    if (r.classList.contains("plotrow")) parkPlots(r);
+    r.remove();
+    r = next;
+  }
+}
+function parkPlots(row) {
+  const plots = row.querySelector("#plots, .cplots");
+  if (!plots) return;
+  if (plots.id === "plots") $("plotshome").appendChild(plots);
+  else {
+    const col = row.closest(".col");
+    col.insertBefore(plots, col.querySelector(".times"));
+  }
+}
+
+function setOpen(node, open) {
+  node.open = open;
+  if (open && !node.shown)
+    node.shown = node.list.length > PAGE_MAX ? PAGE : node.list.length;
+  for (const v of views) {
+    const tr = v.root.querySelector(`tr[data-g="${node.id}"]`);
+    if (!tr) continue;
+    dropSubtree(tr);
+    tr.setAttribute("aria-expanded", open);
+    tr.querySelector(".tw").textContent = open ? "▼" : "▶";
+    if (!open) continue;
+    insertRows(v, tr, kidsHtml(v, node, 0, node.shown, []));
+    if (v.fillGroup) whenStats(v.fit, leavesOf(node), () => refreshGroups(v.fit));
+  }
+}
+function showMore(node, to) {
+  const from = node.shown;
+  node.shown = Math.min(to, node.list.length);
+  for (const v of views) {
+    const more = v.root.querySelector(`tr[data-m="${node.id}"]`);
+    if (!more) continue;
+    const prev = more.previousElementSibling;
+    more.remove();
+    insertRows(v, prev, kidsHtml(v, node, from, node.shown, []));
+  }
+}
+// Make a leaf's row exist in every view: open its section, every group
+// above it, and enough pages of each.
+function revealName(name) {
+  const leaf = TREE && TREE.leaf.get(name);
+  if (!leaf) return;
+  for (const v of views)
+    if (leaf.sec === 1 && v.details) {
+      renderSection(v, 1);
+      v.details.open = true;
+    }
+  const chain = [];
+  for (let p = leaf; p.parent; p = p.parent) chain.unshift(p);
+  for (let i = 0; i + 1 < chain.length; ++i) {
+    const g = chain[i], c = chain[i + 1];
+    if (!g.open) setOpen(g, true);
+    if (c.idx >= g.shown) showMore(g, Math.ceil((c.idx + 1) / PAGE) * PAGE);
+  }
+  pump(10, true);
+}
+// After rows were added, put the selection's highlight and plots back
+// if its row is among them.
+function restoreSelection() {
+  if (cmpMode === "nutspf") return pfPaint();
+  if (cmpMode === "both") {
+    if (!cmpSelName) return;
+    for (const w of ["nuts", "walnuts"]) {
+      const col = $(`col-${w}`);
+      if (!leafRow(col, cmpSelName)) continue;
+      placeComparisonPlots(col, cmpSelName);
+      markSelected(col, cmpSelName);
+    }
+    return;
+  }
+  const tr = singleSelName && leafRow($("out"), singleSelName);
+  if (tr && !tr.nextElementSibling?.classList.contains("plotrow"))
+    showPlots(tr, singleMode, false);
+}
+function onTableClick(v, e) {
+  const btn = e.target.closest("button[data-more]");
+  const tr = e.target.closest("tr");
+  if (!tr || tr.classList.contains("plotrow") || tr.closest("thead")) return;
+  if (btn) {
+    const node = TREE.nodes[+tr.dataset.m];
+    showMore(node, btn.dataset.more === "all" ? Infinity
+                                              : node.shown + PAGE);
+  } else if (tr.dataset.g) {
+    const node = TREE.nodes[+tr.dataset.g];
+    setOpen(node, !node.open);
+  } else if (tr.dataset.n != null) {
+    if (cmpMode) cmpSelect(tr.dataset.n);
+    else showPlots(tr, singleMode, true);
+    return;
+  } else return;
+  restoreSelection();
+  pump(10, true);
+}
+
+// A group row is a disclosure button: Enter or Space toggles it, the
+// right arrow opens it and the left arrow closes it.
+function onGroupKey(v, e) {
+  const tr = e.target;
+  if (!tr.dataset || !tr.dataset.g || TREE !== v.tree) return;
+  const node = TREE.nodes[+tr.dataset.g];
+  const open = e.key === "Enter" || e.key === " " ? !node.open
+      : e.key === "ArrowRight" ? true : e.key === "ArrowLeft" ? false : null;
+  if (open == null) return;
+  e.preventDefault();
+  if (open === node.open) return;
+  setOpen(node, open);
+  restoreSelection();
+  pump(10, true);
+}
+
+const escA = (s) => esc(s).replace(/"/g, "&quot;");
+const leafRow = (root, name) =>
+    root.querySelector(`tr[data-n="${CSS.escape(name)}"]`);
+function markSelected(root, name) {
+  for (const tr of root.querySelectorAll("tr.selected"))
+    tr.classList.remove("selected");
+  leafRow(root, name)?.classList.add("selected");
+}
+function plotRow(tr, plots) {
+  const row = document.createElement("tr");
+  row.className = "plotrow";
+  row.dataset.t = tr.dataset.t;
+  row.dataset.d = tr.dataset.d;
+  row.hidden = tr.hidden;
+  const cell = document.createElement("td");
+  cell.colSpan = tr.cells.length;
+  cell.appendChild(plots);
+  row.appendChild(cell);
+  return row;
+}
+
+// The filter keeps the variables whose name contains the text.
+function filterBox() {
+  if (TREE.order.length <= 10) return null;
+  const box = document.createElement("input");
+  box.type = "search";
+  box.className = "pfilter";
+  box.placeholder = "Filter parameters…";
+  box.setAttribute("aria-label", "Filter parameters");
+  box.oninput = () => {
+    filterQ = box.value.trim().toLowerCase();
+    TREE.show = TREE.tops.map((t) => !filterQ ||
+                                     t.label.toLowerCase().includes(filterQ));
+    views.forEach(applyFilter);
+  };
+  return box;
+}
+function applyFilter(v) {
+  for (const body of v.body)
+    for (const tr of body.rows) tr.hidden = !TREE.show[+tr.dataset.t];
+}
+
+// Constant values print exactly; everything else to four digits. A
+// statistic that does not exist prints as a dash, never NaN.
+const fmt = (x) => (!Number.isFinite(x) ? "—"
+    : Math.abs(x) >= 1000 ? x.toFixed(0) : x.toPrecision(4));
+const exact = (x) => (String(x).length <= 10 ? String(x) : x.toPrecision(6));
+function sumFillRow(v, tr, name) {
+  const st = colStats(v.fit, name), c = tr.cells;
+  if (st.constant) {
+    const x = exact(st.q50);
+    if (!tr.classList.contains("const")) {
+      tr.classList.add("const");
+      c[0].insertAdjacentHTML("beforeend", '<span class="pill">constant</span>');
+    }
+    [x, "0", x, x, x, "—", "—"].forEach((t, i) => {
+      c[i + 1].textContent = t;
+    });
+    return;
+  }
+  [st.mean, st.sd, st.q5, st.q50, st.q95].forEach((x, i) => {
+    c[i + 1].textContent = fmt(x);
+  });
+  c[6].textContent = Number.isFinite(st.rhat) ? st.rhat.toFixed(3) : "—";
+  c[6].className = st.rhat > 1.01 ? "bad" : "";
+  c[7].textContent = Number.isFinite(st.ess) ? st.ess.toFixed(0) : "—";
+}
+// A group's worst R-hat and smallest ESS over its elements, once every
+// element has its stats; null before that.
+function groupStats(f, node) {
+  let rhat = -Infinity, ess = Infinity, varying = 0;
+  for (const name of leavesOf(node)) {
+    const st = cachedStats(f, name);
+    if (!st) return null;
+    if (st.constant) continue;
+    ++varying;
+    if (st.rhat > rhat) rhat = st.rhat;
+    if (st.ess < ess) ess = st.ess;
+  }
+  return { rhat, ess, varying };
+}
+function sumFillGroup(v, tr, node) {
+  const gs = groupStats(v.fit, node), c = tr.cells;
+  if (!gs) return;
+  if (!gs.varying) {
+    c[1].innerHTML = '<span class="pill">constant</span>';
+    return;
+  }
+  tr.title = `R̂ and ESS: the worst over its ${node.n} elements`;
+  c[6].textContent = Number.isFinite(gs.rhat) ? gs.rhat.toFixed(3) : "—";
+  c[6].className = gs.rhat > 1.01 ? "bad" : "";
+  c[7].textContent = Number.isFinite(gs.ess) ? gs.ess.toFixed(0) : "—";
+}
+function refreshGroups(f) {
+  for (const v of views)
+    if (v.fit === f && v.fillGroup)
+      for (const tr of v.root.querySelectorAll("tr.grp"))
+        v.fillGroup(v, tr, TREE.nodes[+tr.dataset.g]);
+}
+
+const constantNote = (name, x, n) =>
+    `${name} is constant (${exact(x)}) across all ` +
+    `${n.toLocaleString("en-US")} draws — no trace or histogram`;
+// The one-line note that stands in for a plot. `root` holds a .cnote.
+function setNote(root, text) {
+  const el = root.querySelector(".cnote");
+  if (!el) return;
+  el.textContent = text;
+  el.hidden = !text;
 }
 
 function render(ms, nChains, mode) {
   const label = SAMPLER_LABEL[mode];
   const pathfinder = mode === "pathfinder";
-  $("out").innerHTML = summaryTable(fit);
+  $("out").innerHTML = "";
+  TREE = buildTree(fit.names, resultSectionStart(fit));
+  const box = filterBox();
+  if (box) $("out").appendChild(box);
+  makeView($("out"), fit, "sum");
   showDiagnostics($("out"), fit);
   const perChain = ms.sample / nChains;
   $("times").textContent =
@@ -1626,8 +2268,7 @@ function render(ms, nChains, mode) {
       ` (stanc ${ms.stanc.toFixed(0)} ms, once); ` +
       (pathfinder ? "click a row for a histogram"
                   : "click a row for trace + histogram");
-  for (const tr of $("out").querySelectorAll("tr[data-n]"))
-    tr.onclick = () => showPlots(tr, mode, true);
+  pump(10, true);
 }
 
 // The plots follow the selection: one pair, parked above the table while
@@ -1645,27 +2286,26 @@ function showPlots(tr, mode, toggle) {
     singleSelName = null;
     return;
   }
-  if (prev) {
-    prev.previousElementSibling?.classList.remove("selected");
-    prev.remove();
-  }
-  const row = document.createElement("tr");
-  row.className = "plotrow";
-  const cell = document.createElement("td");
-  cell.colSpan = 8;
-  cell.appendChild(plots);
-  row.appendChild(cell);
-  tr.after(row);
-  tr.classList.add("selected");
-  const name = tr.dataset.n;
+  if (prev) prev.remove();
+  markSelected($("out"), tr.dataset.n);
+  tr.after(plotRow(tr, plots));
+  const name = tr.dataset.n, shown = labelOf(name);
   singleSelName = name;
+  const st = colStats(fit, name);
+  setNote(plots, st.constant ? constantNote(shown, st.q50,
+                                            fit.chains.length * fit.samples)
+                             : "");
+  if (st.constant) {
+    $("trace").hidden = $("hist").hidden = true;
+    return;
+  }
   // Same reason as the live view: Pathfinder's draws have no serial
   // order, so the histogram is the whole of what there is to see.
   if (mode === "pathfinder") $("trace").hidden = true;
   else
     drawTrace($("trace"), fit, name,
-              `${name}  trace, ${fit.chains.length} chains`);
-  drawHist($("hist"), allDraws(fit, name), name);
+              `${shown}  trace, ${fit.chains.length} chains`);
+  drawHist($("hist"), allDraws(fit, name), shown);
 }
 
 // ---- plots -----------------------------------------------------------------
@@ -1677,6 +2317,9 @@ const PAD = { l: 52, r: 10, t: 20, b: 28 };
 function axes(c, g, o) {
   const ink = getComputedStyle(document.body).color;
   const x0 = PAD.l, x1 = c.width - PAD.r, y0 = PAD.t, y1 = c.height - PAD.b;
+  const span = (a, b) => (b === a ? 0 : 1 / (b - a));
+  const X = (v) => x0 + (x1 - x0) * (v - o.xlo) * span(o.xlo, o.xhi);
+  const Y = (v) => y1 - (y1 - y0) * (v - o.ylo) * span(o.ylo, o.yhi);
   g.strokeStyle = "#8886";
   g.lineWidth = 1;
   g.beginPath();
@@ -1694,23 +2337,25 @@ function axes(c, g, o) {
   for (const [v, y] of [[o.ylo, y1], [(o.ylo + o.yhi) / 2, (y0 + y1) / 2],
                         [o.yhi, y0]])
     g.fillText(fmt(v), x0 - 6, y + 3);
-  g.textAlign = "left";
-  g.fillText(fmt(o.xlo), x0, y1 + 14);
-  g.textAlign = "right";
-  g.fillText(fmt(o.xhi), x1, y1 + 14);
-  g.textAlign = "center";
-  g.fillText(o.xlabel, (x0 + x1) / 2, y1 + 14);
+  if (o.xticks) {
+    // Integer values under their bars; the title already names the axis.
+    g.textAlign = "center";
+    for (const v of o.xticks) g.fillText(String(v), X(v), y1 + 14);
+  } else {
+    g.textAlign = "left";
+    g.fillText(fmt(o.xlo), x0, y1 + 14);
+    g.textAlign = "right";
+    g.fillText(fmt(o.xhi), x1, y1 + 14);
+    g.textAlign = "center";
+    g.fillText(o.xlabel, (x0 + x1) / 2, y1 + 14);
+  }
   g.save();
   g.translate(12, (y0 + y1) / 2);
   g.rotate(-Math.PI / 2);
   g.fillText(o.ylabel, 0, 0);
   g.restore();
   g.textAlign = "left";
-  const span = (a, b) => (b === a ? 0 : 1 / (b - a));
-  return {
-    X: (v) => x0 + (x1 - x0) * (v - o.xlo) * span(o.xlo, o.xhi),
-    Y: (v) => y1 - (y1 - y0) * (v - o.ylo) * span(o.ylo, o.yhi),
-  };
+  return { X, Y };
 }
 
 // The live view while a sampler runs: every chain's trace of the first
@@ -1789,18 +2434,36 @@ function drawTrace(c, f, name, title, ylo, yhi) {
 // two shapes compare even when one method produced ten times the draws.
 // Two methods whose posteriors differ then differ visibly in place,
 // rather than in the reader's memory of the panel above.
-function drawHist(c, xs, name, xlo, xhi, overlay) {
+//
+// `discrete` (by default, whether the draws are small integers) gives one
+// bar per integer instead of 40 bins: binning 0/1 draws into 40 bins
+// would leave 38 empty ones and put the bars at fractional positions.
+function drawHist(c, xs, name, xlo, xhi, overlay, discrete) {
   let lo = xlo, hi = xhi;
   if (lo == null || hi == null) {
     lo = Infinity; hi = -Infinity;
     for (const x of xs) { if (x < lo) lo = x; if (x > hi) hi = x; }
     if (!(hi > lo)) { lo -= 1; hi += 1; }
   }
-  const nb = 40;
+  if (discrete == null)
+    discrete = smallIntegerSupport([xs, overlay && overlay.xs]);
+  let nb = 40, xticks = null, minV = 0;
+  if (discrete) {
+    // The bar count comes from the integer bounds; the edges at half
+    // integers are only for display, and are exact because
+    // smallIntegerSupport keeps every draw within 2^51 of zero.
+    minV = Math.round(lo);
+    nb = Math.round(hi) - minV + 1;
+    lo = minV - 0.5;
+    hi = minV + nb - 0.5;
+    xticks = [];
+    for (let k = 0; k < nb; k += Math.ceil(nb / 15)) xticks.push(minV + k);
+  }
+  const slot = discrete ? (x) => x - minV
+                        : (x) => ((x - lo) / (hi - lo) * nb) | 0;
   const bin = (vs, scale) => {
     const k = new Array(nb).fill(0);
-    for (const x of vs)
-      ++k[Math.min(nb - 1, Math.max(0, ((x - lo) / (hi - lo) * nb) | 0))];
+    for (const x of vs) ++k[Math.min(nb - 1, Math.max(0, slot(x)))];
     return scale === 1 ? k : k.map((v) => v * scale);
   };
   const counts = bin(xs, 1);
@@ -1812,13 +2475,14 @@ function drawHist(c, xs, name, xlo, xhi, overlay) {
   g.clearRect(0, 0, c.width, c.height);
   const { X, Y } = axes(c, g, {
     title: name + "  posterior" + (overlay ? `  (outline: ${overlay.label})` : ""),
-    xlabel: name, ylabel: "draws",
+    xlabel: name, ylabel: "draws", xticks,
     xlo: lo, xhi: hi, ylo: 0, yhi: peak });
   const edge = (b) => X(lo + (hi - lo) * b / nb);
+  const gap = discrete ? (edge(1) - edge(0)) * 0.15 : 1;
   g.fillStyle = "#4a7";
   counts.forEach((k, b) => {
-    g.fillRect(edge(b) + 1, Y(k), Math.max(edge(b + 1) - edge(b) - 2, 1),
-               Y(0) - Y(k));
+    g.fillRect(edge(b) + gap, Y(k),
+               Math.max(edge(b + 1) - edge(b) - 2 * gap, 1), Y(0) - Y(k));
   });
   if (!over) return;
   g.strokeStyle = "#47a";
@@ -1832,6 +2496,28 @@ function drawHist(c, xs, name, xlo, xhi, overlay) {
   g.lineTo(edge(nb), Y(0));
   g.stroke();
   g.lineWidth = 1;
+}
+
+// Whether every draw is an integer and they take 2 to 20 distinct values
+// within 60 of each other: an indicator or a small count. `sets` may
+// hold nulls; comparison views pass every side so both draw alike.
+// Integers beyond 2^51 are left to ordinary bins: their half-integer
+// bar edges are not representable in a double.
+function smallIntegerSupport(sets) {
+  const seen = new Set();
+  let lo = Infinity, hi = -Infinity;
+  for (const xs of sets) {
+    if (!xs) continue;
+    for (const x of xs) {
+      if (!Number.isInteger(x) || Math.abs(x) > 2 ** 51) return false;
+      if (seen.has(x)) continue;
+      if (seen.size === 20) return false;
+      seen.add(x);
+      if (x < lo) lo = x;
+      if (x > hi) hi = x;
+    }
+  }
+  return seen.size >= 2 && hi - lo <= 60;
 }
 
 // Pathfinder's quantiles against NUTS's, with the y = x line. A normal
