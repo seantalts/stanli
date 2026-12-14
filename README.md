@@ -97,18 +97,28 @@ guides for full language examples.
 
 ## How it works
 
-`stanc3` parses and optimizes your Stan model into portable MIR. Stanli lowers
-it into **StanLIR** (backed by a unified Stan standard library with
-`@vjp(...)` custom derivatives), folds data-known constants, and generates the
-reverse-mode autodiff program once when the model loads. Execution starts
-immediately in the StanLIR interpreter while the **Cranelift native JIT**
-compiles hot programs to machine code asynchronously in the background (using
-Apple Accelerate BLAS on macOS). In browsers, Node, and webR, a **WASM
-SIMD128 JIT** compiles hot blocks with a clean scalar/interpreter fallback.
+- **StanLIR (one core IR):** embedded `stanc3` lowers your model into a typed,
+  staged IR (`Data` vs. `Gradient`), folds data-only work and loop tables at
+  load time, differentiates statically into a Joint `FwdBwd` program, and
+  outlines eligible heavy loops for deterministic within-chain parallelism
+  (`OP_PAR_FOR`).
+- **Flat preallocated register/slot machine (`IrFrame` + `VmFunc`):** every
+  leapfrog step runs over preallocated value, adjoint, and tape slots via a
+  flat pre-decoded bytecode VM—giving instant zero-compile startup, universal
+  W^X fallback, and a bit-exact reference oracle.
+- **Two zero-C++-compiler JITs:** a **Cranelift native JIT** compiles hot
+  programs asynchronously in the background with bit-identical mid-sampling
+  handoff, 64-lane SIMD register fusion, and native `BLOCK_*` transcendentals;
+  in browsers, Node, and webR, a zero-dependency **WASM SIMD128 JIT** compiles
+  StanLIR-Core directly into WebAssembly sharing linear memory zero-copy.
+- **Stan-Math-in-Stan (`runtime/stdlib/` + `@vjp`):** 110+ distributions are
+  written in ordinary readable Stan `.stanfunctions` (getting staging,
+  automatic `propto` pruning, SIMD, and JIT compilation for free) on top of
+  pure-double BLAS/LAPACK primitives (with Apple Accelerate on macOS).
 
-Read [docs/how-it-works.md](docs/how-it-works.md) for the full explanation or
-[docs/lowering-walkthrough.md](docs/lowering-walkthrough.md) to trace three
-models step by step.
+Read [docs/how-it-works.md](docs/how-it-works.md) for the full architectural
+story or [docs/lowering-walkthrough.md](docs/lowering-walkthrough.md) to trace
+three models step by step.
 
 ## Documentation
 
