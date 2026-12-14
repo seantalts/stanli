@@ -183,9 +183,9 @@ int pass_fuse_glm_gather(ir::Module& m, uint32_t fn_idx,
                          const FuseGlmOptions& options);
 
 // The rows of a rating scale or partial credit model as
-// categorical_logit_glm calls. pass_reroll_densities batches the trips of
-// such a model mechanically into n rows of K = m + 1 logits, row r the
-// cumulative sum of (0, q[r] - t_r):
+// categorical_logit_glm calls. vectorize_loops and pass_reroll_densities
+// batch the trips of such a model mechanically into n rows of K = m + 1
+// logits, row r the cumulative sum of (0, q[r] - t_r):
 //
 //   lp = categorical_rows(y | [softmax_rows](cumsum_rows(C)))
 //   target += lp
@@ -204,9 +204,10 @@ int pass_fuse_glm_gather(ir::Module& m, uint32_t fn_idx,
 // its TargetAdd, and Q, V and the factors finite where they are data, so
 // that the categorical call would raise no error of its own that the GLM
 // does not. The GLM normalizes each row in its own order, so the value
-// moves by rounding. The rows calls of vectorize_loops, which return each
-// row's term for the TargetAdd to add in row order, stay: a GLM call's sum
-// of a group's terms can overflow where that order does not. Returns the
+// moves by rounding. A rows call of vectorize_loops returns each row's term
+// for the TargetAdd to add in row order; its GLM calls do the same
+// (DensityMode::elementwise), since one sum of a group's terms can overflow
+// where adding them to the target one at a time does not. Returns the
 // number of rows calls rewritten.
 int pass_fuse_categorical_glm(ir::Module& m, uint32_t fn_idx);
 

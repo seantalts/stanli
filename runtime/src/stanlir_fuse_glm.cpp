@@ -1214,13 +1214,16 @@ bool IrGlmFuser::fuse_rows(OpId oi) {
   const uint8_t variant = site.variant;
   constexpr uint8_t rows_form =
       kCategoricalScalarOutcome | kCategoricalRows | kCategoricalArgAutodiff;
-  // A rows call that returns each row's term (vectorize_loops') leaves the
-  // TargetAdd to add the terms in row order, as the loop did. A GLM call
-  // returns one sum per group, which rounds and overflows differently: with
-  // a target of 1.7e308, 33 terms of -6e306 keep it finite, but sum to -inf.
-  if ((variant & rows_form) != rows_form || site.out_len != 1 || site.udata ||
-      site.stateful || site.dyn_lengths)
+  if ((variant & rows_form) != rows_form || site.udata || site.stateful ||
+      site.dyn_lengths)
     return false;
+  // A rows call that returns each row's term (vectorize_loops') leaves the
+  // TargetAdd to add the terms one at a time, as the loop did. Its GLMs then
+  // return each row's term too (DensityMode::elementwise): one sum per group
+  // would overflow where the loop does not, as 33 terms of -6e306 after a
+  // target of 1.7e308 do. Each term is a log probability, at most 0, so the
+  // groups' order of the rows cannot overflow where the loop's does not.
+  const bool per_row = site.out_len != 1;
   // The rows call goes only to a TargetAdd, which the GLMs' TargetAdds
   // replace.
   const ValueId lp = m_.out(cat, 0);
@@ -1358,13 +1361,15 @@ bool IrGlmFuser::fuse_rows(OpId oi) {
     KernelSite glm;
     if (!bind_kernel_site(
             OP_CATEGORICAL_LOGIT_GLM_LPMF,
-            DensityMode{mask, false, (variant & kCategoricalPropto) != 0}
+            DensityMode{mask, per_row, (variant & kCategoricalPropto) != 0}
                 .byte(),
-            {(int64_t)g.size(), w, w}, 1, std::move(idata), nullptr, &glm))
+            {(int64_t)g.size(), w, w}, per_row ? (int64_t)g.size() : 1,
+            std::move(idata), nullptr, &glm))
       return give_up();
     glm.adjoint_mask = mask;
-    const ValueId term = b.call_kernel(b.add_site(std::move(glm)),
-                                       {xs, alpha, beta}, {Type::scalar()})[0];
+    const ValueId term = b.call_kernel(
+        b.add_site(std::move(glm)), {xs, alpha, beta},
+        {per_row ? Type::vec((int32_t)g.size()) : Type::scalar()})[0];
     b.set_region(at_ta);
     b.emit(OpKind::TargetAdd, 0, {term}, {}, 0, 0, m_.op(ta).flags);
   }

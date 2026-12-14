@@ -3221,10 +3221,10 @@ std::vector<std::vector<double>> rating_scale_points(int params) {
 // mechanically: the per-trip vectors become rows, the cumsum and softmax
 // calls their grouped forms, and the categorical calls one call of its rows
 // form, which returns each row's term. A loop over a q computed by hand as
-// one vector takes the same step. pass_fuse_categorical_glm leaves that
-// call alone: one categorical_logit_glm call would add each group's terms
-// before the target does (test_categorical_glm_rows covers the rows calls
-// that it takes).
+// one vector takes the same step. pass_fuse_categorical_glm then makes that
+// call a categorical_logit_glm call that also returns each row's term, so
+// the target still adds the terms one at a time
+// (test_categorical_glm_rows covers the rows calls that return one sum).
 void test_vectorize_rating_scale_loops() {
   const int n = 60, persons = 12, items = 4;
   const std::vector<std::vector<double>> pts =
@@ -3257,19 +3257,23 @@ void test_vectorize_rating_scale_loops() {
         // add the shared parameters' adjoints in another order.
         check_parity(tag + "rows", before, p, pts, 1e-13, true);
         expect_same_lp(tag + "rows", before, p, pts);
-        expect_count(tag + "glm not fused",
-                     pass_fuse_categorical_glm(p.m, p.fn), 0);
-        expect_count(tag + "rows call kept", count_categorical_rows(p), 1);
-        expect_count(tag + "no glm",
-                     count_kernel(p, OP_CATEGORICAL_LOGIT_GLM_LPMF), 0);
-        expect_same_lp(tag + "rows kept", before, p, pts);
+        expect_count(tag + "glm fused", pass_fuse_categorical_glm(p.m, p.fn),
+                     1);
+        expect_count(tag + "rows call gone", count_categorical_rows(p), 0);
+        expect_count(tag + "glm",
+                     count_kernel(p, OP_CATEGORICAL_LOGIT_GLM_LPMF), 1);
+        // One group of rows, each term formed as the loop forms it and
+        // added in the loop's order.
+        check_parity(tag + "glm", before, p, pts, 1e-13, true);
+        expect_same_lp(tag + "glm", before, p, pts);
       }
     }
   {
     // target += 1.7e308, then 33 rows whose logits are [0, -6e306, -6e306,
     // -6e306] at outcome 2, each a term of -6e306: the loop's target stays
     // finite at 1.7e308 - 33 * 6e306, where one sum of the rows' terms,
-    // -1.98e308, is -inf.
+    // -1.98e308, is -inf. The GLM returns each row's term, as the rows
+    // call does, and the target stays finite.
     const int rows = 33;
     const Prog before = rating_scale_program(rows, persons, items, true, false,
                                              false, 1.7e308, 1);
@@ -3277,8 +3281,9 @@ void test_vectorize_rating_scale_loops() {
     x.insert(x.end(), {6e306, 0.0, 0.0});
     Prog p;
     expect_count("glm overflow vectorized", vectorized(before, &p), 1);
-    expect_count("glm overflow not fused", pass_fuse_categorical_glm(p.m, p.fn),
-                 0);
+    expect_count("glm overflow fused", pass_fuse_categorical_glm(p.m, p.fn), 1);
+    expect_count("glm overflow glm",
+                 count_kernel(p, OP_CATEGORICAL_LOGIT_GLM_LPMF), 1);
     check_parity("glm overflow", before, p, {x}, 0.0, true);
     auto c = compile(p, true);
     const Outcome o = evaluate(*c, x);
