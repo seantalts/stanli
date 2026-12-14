@@ -21,6 +21,8 @@
 // are visible to two-phase lookup inside Stan Math headers.
 #include <stan/math/prim.hpp>
 
+#include "inc_beta_grad.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -452,10 +454,86 @@ void poisson_lcdf_fused_fwd(KernelCtx& ctx) {
 
 }  // namespace
 
-#define STANLI_DEFINE_CDF_FWD_VEC(code, fn, n)                             \
-  void fn##_fwd_gen(KernelCtx& ctx) {                                      \
-    cdf_fwd_dispatch<n>(                                                   \
-        code, ctx, [](const auto&... a) { return stan::math::fn(a...); }); \
+// The CDF kernels below call cdf_impl::fn. A function defined here replaces
+// Stan Math's of the same name; the others are Stan Math's.
+namespace cdf_impl {
+using namespace stan::math;  // NOLINT(build/namespaces)
+
+// beta_lcdf and beta_lccdf as in Stan Math (the same checks, messages and
+// values), with the partials in alpha and beta from inc_beta_grad_ab
+// instead of grad_reg_inc_beta.
+template <bool Complement, typename T_y, typename T_alpha, typename T_beta>
+stan::return_type_t<T_y, T_alpha, T_beta> beta_log_cdf(
+    const char* function, const T_y& y, const T_alpha& alpha,
+    const T_beta& beta_param) {
+  using T_partials_return = stan::partials_return_t<T_y, T_alpha, T_beta>;
+  stan::math::check_consistent_sizes(function, "Random variable", y,
+                                     "First shape parameter", alpha,
+                                     "Second shape parameter", beta_param);
+  if (stan::math::size_zero(y, alpha, beta_param)) return 0;
+  const stan::ref_type_t<T_y> y_ref = y;
+  const stan::ref_type_t<T_alpha> alpha_ref = alpha;
+  const stan::ref_type_t<T_beta> beta_ref = beta_param;
+  stan::math::check_positive_finite(function, "First shape parameter",
+                                    alpha_ref);
+  stan::math::check_positive_finite(function, "Second shape parameter",
+                                    beta_ref);
+  stan::math::check_bounded(function, "Random variable",
+                            stan::math::value_of(y_ref), 0, 1);
+
+  auto ops_partials =
+      stan::math::make_partials_propagator(y_ref, alpha_ref, beta_ref);
+  const stan::scalar_seq_view<stan::ref_type_t<T_y>> y_vec(y_ref);
+  const stan::scalar_seq_view<stan::ref_type_t<T_alpha>> alpha_vec(alpha_ref);
+  const stan::scalar_seq_view<stan::ref_type_t<T_beta>> beta_vec(beta_ref);
+  const size_t N = stan::math::max_size(y, alpha, beta_param);
+  constexpr double sign = Complement ? -1.0 : 1.0;
+  T_partials_return log_p(0.0);
+  for (size_t n = 0; n < N; ++n) {
+    const T_partials_return y_dbl = y_vec.val(n);
+    const T_partials_return alpha_dbl = alpha_vec.val(n);
+    const T_partials_return beta_dbl = beta_vec.val(n);
+    const T_partials_return I =
+        stan::math::inc_beta(alpha_dbl, beta_dbl, y_dbl);
+    const T_partials_return Pn = Complement ? 1.0 - I : I;
+    log_p += stan::math::log(Pn);
+    if constexpr (stan::is_any_autodiff_v<T_y, T_alpha, T_beta>) {
+      const T_partials_return inv_Pn = stan::math::inv(Pn);
+      if constexpr (stan::is_autodiff_v<T_y>) {
+        stan::math::partials<0>(ops_partials)[n] +=
+            sign * stan::math::pow(1 - y_dbl, beta_dbl - 1) *
+            stan::math::pow(y_dbl, alpha_dbl - 1) * inv_Pn /
+            stan::math::beta(alpha_dbl, beta_dbl);
+      }
+      if constexpr (stan::is_any_autodiff_v<T_alpha, T_beta>) {
+        T_partials_return ga = 0, gb = 0;
+        inc_beta_grad_ab(alpha_dbl, beta_dbl, y_dbl, I, ga, gb);
+        if constexpr (stan::is_autodiff_v<T_alpha>)
+          stan::math::partials<1>(ops_partials)[n] += sign * ga * inv_Pn;
+        if constexpr (stan::is_autodiff_v<T_beta>)
+          stan::math::partials<2>(ops_partials)[n] += sign * gb * inv_Pn;
+      }
+    }
+  }
+  return ops_partials.build(log_p);
+}
+
+template <typename... T>
+auto beta_lcdf(const T&... a) {
+  return beta_log_cdf<false>("beta_lcdf", a...);
+}
+
+template <typename... T>
+auto beta_lccdf(const T&... a) {
+  return beta_log_cdf<true>("beta_lccdf", a...);
+}
+
+}  // namespace cdf_impl
+
+#define STANLI_DEFINE_CDF_FWD_VEC(code, fn, n)                                \
+  void fn##_fwd_gen(KernelCtx& ctx) {                                         \
+    cdf_fwd_dispatch<n>(code, ctx,                                            \
+                        [](const auto&... a) { return cdf_impl::fn(a...); }); \
   }
 
 STANLI_SCALAR_CDF_LIST_A(STANLI_DEFINE_CDF_FWD_VEC)
