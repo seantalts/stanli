@@ -269,12 +269,31 @@ STANLI_BLOCK_NOINLINE inline void block_pow(const double* a, const double* b,
   for (int i = 0; i < nb; ++i) out[i] = std::pow(a[i], b[i]);
 }
 
+// lgamma(k) for k = 1..kLgammaIntTableN - 1 as stan::math::lgamma computes
+// it, table[0] = +inf. lgamma_int_table() (block_math_prim.hpp, which must
+// not include Stan Math) takes std::lgamma, which can differ from it where
+// Stan Math calls Boost; this one gives block_lgamma's lookup the bits of
+// its fallback, and of the interpreter's scalar op, on every platform.
+inline const double* stan_lgamma_int_table() noexcept {
+  struct Table {
+    double v[kLgammaIntTableN];
+  };
+  static const Table kTable = []() {
+    Table t{};
+    t.v[0] = std::numeric_limits<double>::infinity();
+    for (int k = 1; k < kLgammaIntTableN; ++k)
+      t.v[k] = stan::math::lgamma(static_cast<double>(k));
+    return t;
+  }();
+  return kTable.v;
+}
+
 inline void block_lgamma(const double* in, double* out, int nb) noexcept {
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_lgamma);
     return;
   }
-  const double* tbl = lgamma_int_table();
+  const double* tbl = stan_lgamma_int_table();
   for (int i = 0; i < nb; ++i) {
     const double x = in[i];
     if (x >= 1.0 && x < 512.0) {

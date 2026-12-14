@@ -545,10 +545,13 @@ Eigen::Matrix<stan::math::var, -1, 1> categorical_vars(const Desc& input) {
 // replay: repeated selections share log nodes, and replacing that tape with
 // counts would regroup low bits (pinned in test_lower.cpp).
 //
-// kCategoricalRows runs that scalar-outcome rule once per row.
+// kCategoricalRows runs that scalar-outcome rule once per row. Its output
+// is either the rows' lps summed in order (one element) or each row's lp
+// (one element per row).
 struct CategoricalRows {
   int64_t rows;
   int64_t width;
+  bool per_row;
 };
 
 CategoricalRows categorical_rows(const KernelCtx& ctx) {
@@ -556,7 +559,9 @@ CategoricalRows categorical_rows(const KernelCtx& ctx) {
       (ctx.variant & kCategoricalRows) ? ctx.in[0].len : int64_t{1};
   if (ctx.in[0].len != rows || rows < 1 || ctx.in[1].len % rows != 0)
     throw std::logic_error("categorical scalar outcome has wrong width");
-  return {rows, ctx.in[1].len / rows};
+  if (ctx.out.len != 1 && ctx.out.len != rows)
+    throw std::logic_error("categorical rows output has wrong width");
+  return {rows, ctx.in[1].len / rows, ctx.out.len != 1};
 }
 
 int64_t categorical_scratch(const KernelShape& shape) {
@@ -606,22 +611,27 @@ void categorical_row_adjoint(uint8_t variant, int outcome,
 }
 
 void categorical_fwd(KernelCtx& ctx) {
-  if (ctx.n_in != 2 || ctx.out.len != 1)
+  if (ctx.n_in != 2 || ctx.out.len < 1)
     throw std::logic_error("malformed categorical op");
   if (ctx.variant & kCategoricalScalarOutcome) {
     const CategoricalRows rows = categorical_rows(ctx);
-    // Left to right, as the chained ADD_N of per-row terms adds them.
+    // Each row's lp, or their sum left to right, as the chained ADD_N of
+    // per-row terms adds them.
     double lp = 0.0;
     for (int64_t r = 0; r < rows.rows; ++r) {
       const Eigen::Map<const Eigen::VectorXd> arg(
           ctx.in[1].data + r * rows.width, rows.width);
       const double row = categorical_row_value(
           ctx, r, categorical_outcome(ctx.in[0].data[r]), arg);
-      lp = r == 0 ? row : lp + row;
+      if (rows.per_row)
+        ctx.out.data[r] = row;
+      else
+        lp = r == 0 ? row : lp + row;
     }
-    ctx.out.data[0] = lp;
+    if (!rows.per_row) ctx.out.data[0] = lp;
     return;
   }
+  if (ctx.out.len != 1) throw std::logic_error("malformed categorical op");
   const std::vector<int> outcomes = categorical_outcomes(ctx);
   if ((ctx.variant & kCategoricalArgAutodiff) && !values_only(ctx)) {
     stan::math::nested_rev_autodiff nested;
@@ -649,9 +659,13 @@ void categorical_bwd(KernelCtx& ctx) {
           ctx.in[1].data + r * rows.width, rows.width);
       const double normalizer =
           (ctx.variant & kCategoricalLogit) ? ctx.scratch[r] : 0.0;
+      // A per-row output seeds each row with its own adjoint.
+      double seed = ctx.out_adj;
+      if (rows.per_row)
+        seed = ctx.out_adj_vec.data ? ctx.out_adj_vec.data[r] : 0.0;
       categorical_row_adjoint(
           ctx.variant, categorical_outcome(ctx.in[0].data[r]), arg, normalizer,
-          ctx.in_adj[1].data + r * rows.width, ctx.out_adj);
+          ctx.in_adj[1].data + r * rows.width, seed);
     }
     return;
   }

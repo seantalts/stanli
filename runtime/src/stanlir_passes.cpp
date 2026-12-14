@@ -9592,10 +9592,16 @@ bool interleave_chains(const Module& m, const FnInfo& I, const Region& body,
 //   scalars or loop-invariant vectors of w elements (a lane repeats w
 //   times, an invariant vector once per trip, each through a Gather);
 // - a Concat of such pieces, as one Gather of their concatenation;
+// - a run of w elements that the trip reads at stride w from a
+//   loop-invariant container of static length (an array of vectors read
+//   row by row), as one run Gather of the trips' rows, or as the container
+//   itself when the trips read all of it and nothing else can have added
+//   to its adjoint before (see the Gather case below);
 // - a call that has a rows form (rows_site): cumsum and softmax of a row
 //   lane, as one grouped call, and a categorical density of a lane outcome
 //   and a row lane that only the TargetAdd reads, as one call of its rows
-//   form, which adds the rows' terms in trip order before the target does;
+//   form that returns each row's term, which the TargetAdd adds in trip
+//   order as the loop did;
 // - single-element Inserts at known positions that fill a loop-invariant
 //   vector (an unrolled inner loop), as the row of the stored lanes;
 // - a Reduce of a row lane (any ReduceOp, law and aux), as one call of
@@ -9976,9 +9982,8 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
         *out = materialized[v.v] = c.second;
         return true;
       };
-      // Row lanes (see above), by the per-trip vector, and the rows calls
-      // that only the TargetAdd reads, by the per-trip term.
-      std::unordered_map<uint32_t, ValueId> rows, summed;
+      // Row lanes (see above), by the per-trip vector.
+      std::unordered_map<uint32_t, ValueId> rows;
       std::map<std::pair<uint32_t, int64_t>, ValueId> spread_rows;
       auto row_type = [&](const Type& like, int64_t w) {
         Type t = Type::vec((int32_t)(tile_len * w), like.elem);
@@ -10142,10 +10147,28 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
           if (!outside(base) || !f64(m, base) || w < 2 || ot.rank != 1 ||
               !affine_of(m, I, m.in(op, 1), &a) || a.iv != iv.v || a.coef != w)
             return -1;
+          // The run's start is an I32 constant and its row lane an I32-sized
+          // vector: a container of static length that fits in an int32_t
+          // bounds both once the run is inside it.
+          if (m.type(base).size_class != SizeClass::Static ||
+              len(m, base) > INT32_MAX)
+            return 0;
           const int64_t start = w * (lo + static_off) + a.off;
           if (start < 0 || start + tile_len * w > len(m, base)) return 0;
           const Type rt = row_type(ot, w);
-          if (start == 0 && len(m, base) == tile_len * w &&
+          // The container itself, when the trips read all of it, gives the
+          // rows' pullbacks its adjoint to add into in place of a fresh one.
+          // That has the same bits only while nothing else has added to it
+          // yet: the container is data, or a function argument that only
+          // this Gather reads (a value that an op defines may share its
+          // adjoint cell with another value, stanlir_ad.cpp). Otherwise the
+          // Gather keeps the rows' adjoints apart, and its pullback adds
+          // each to the container's as the trips' Gathers did.
+          const OpId bd = I.def(base);
+          const bool own_adjoint =
+              !I.act(base) || (I.n_uses(base) == 1 &&
+                               (!bd.valid() || m.op(bd).kind == OpKind::Arg));
+          if (own_adjoint && start == 0 && len(m, base) == tile_len * w &&
               same_shape(m.type(base), rt)) {
             rows[out0.v] = base;
             return 1;
@@ -10163,14 +10186,19 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
         if (op.kind == OpKind::CallKernel &&
             (KernelCall)op.sub == KernelCall::Forward &&
             !(op.flags & kEffect) &&
-            rows_site(m.sites[op.aux], tile_len, &rs)) {
+            rows_site(m.sites[op.aux], tile_len, &rs, true)) {
           const int64_t w = rs.in_len[(size_t)rs.n_in - 1] / tile_len;
           ValueId z, y;
           if (!row_operand(m.in(op, op.n_in - 1), w, &z) ||
               len(m, z) != tile_len * w)
             return 0;
           vector<ValueId> ins{z};
-          const bool density = rs.out_len == 1;
+          // A density's rows form returns each row's term, a lane that the
+          // TargetAdd adds in trip order as the loop did. A sum of the
+          // terms would add them before the target does, which rounds and
+          // overflows differently: with a target of 1e308, terms -1e308 and
+          // -1e308 sum to -inf, but the loop's target stays finite.
+          const bool density = rs.opcode == OP_CATEGORICAL;
           if (density) {
             // The outcomes, one per trip; the term goes only to the TargetAdd.
             if (I.n_uses(out0) != 1 || !operand(m.in(op, 0), &y, false))
@@ -10186,8 +10214,10 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
             ins.insert(ins.begin(), y);
             if (rs.may_throw) throwers.push_back(0);
           }
-          (density ? summed : rows)[out0.v] = re.call(
-              op, std::move(rs), ins, density ? ot : row_type(m.type(z), w));
+          (density ? vec : rows)[out0.v] = re.call(
+              op, std::move(rs), ins,
+              density ? lane_type(Elem::F64, (uint8_t)(ot.flags & kStaticVar))
+                      : row_type(m.type(z), w));
           return 1;
         }
         const int64_t w = ot.rank == 1 && ot.size_class == SizeClass::Static &&
@@ -10771,13 +10801,6 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
             break;
           }
           case OpKind::TargetAdd: {
-            if (const auto st = summed.find(m.in(op, 0).v);
-                st != summed.end()) {
-              ++target_adds;
-              emitted.push_back(add_op(m, OpKind::TargetAdd, 0, {st->second},
-                                       {}, 0, 0, op.flags));
-              break;
-            }
             const auto it = vec.find(m.in(op, 0).v);
             if (it == vec.end()) {
               ok = false;
@@ -11648,7 +11671,8 @@ ValueId RowEmitter::call(const Op& o, KernelSite site,
             o.law, (uint8_t)(throws ? o.flags : o.flags & ~kMayThrow));
 }
 
-bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out) {
+bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out,
+               bool per_row) {
   if (!s.idata.empty() || s.udata || s.stateful || s.dyn_lengths || rows < 1 ||
       s.n_in < 1)
     return false;
@@ -11671,14 +11695,17 @@ bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out) {
           !(s.variant & kCategoricalScalarOutcome) ||
           (s.variant & kCategoricalRows) ||
           !bind_kernel_site(OP_CATEGORICAL, s.variant | kCategoricalRows,
-                            {rows, rows * w}, 1, {}, nullptr, &r))
+                            {rows, rows * w}, per_row ? rows : 1, {}, nullptr,
+                            &r))
         return false;
       r.may_throw = s.may_throw;
       break;
     default:
       return false;
   }
-  r.unit_seed = s.unit_seed;
+  // unit_seed promises one seed of 1 for a scalar result; the rows of a
+  // per-row result each have their own.
+  r.unit_seed = per_row && s.opcode == OP_CATEGORICAL ? 0 : s.unit_seed;
   r.adjoint_mask = s.adjoint_mask;
   *out = std::move(r);
   return true;
