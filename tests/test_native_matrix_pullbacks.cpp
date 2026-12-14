@@ -1,6 +1,9 @@
 // Differential checks against the previously used nested Stan Math tape.
 #include "expect.hpp"
 
+#ifdef STANLI_ACCELERATE
+#include <stanli/dense_blas.hpp>
+#endif
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet.hpp>
@@ -276,9 +279,17 @@ static void chol(int n) {
   auto factor = stan::math::cholesky_decompose(av);
   Var objective = stan::math::sum(stan::math::elt_multiply(factor, seed));
   stan::math::grad(objective.vi_);
+  // Canonical OP_CHOLESKY dispatches Apple Accelerate dpotrf_/dtrsm_ at or
+  // above cholesky_min_n when STANLI_ACCELERATE is active (1-2 ULP vs Eigen).
+#ifdef STANLI_ACCELERATE
+  const bool exact = !(stanli::blas::active() &&
+                       n >= stanli::blas::thresholds().cholesky_min_n);
+#else
+  const bool exact = true;
+#endif
   for (int i = 0; i < n * n; ++i) {
-    check(out.data()[i], factor.val().data()[i], "Cholesky value", true);
-    check(adj.data()[i], 0.125 + av.adj().data()[i], "Cholesky adjoint", true);
+    check(out.data()[i], factor.val().data()[i], "Cholesky value", exact);
+    check(adj.data()[i], 0.125 + av.adj().data()[i], "Cholesky adjoint", exact);
   }
   ctx.in_adj[0].data = nullptr;
   k.backward(ctx);

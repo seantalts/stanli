@@ -180,6 +180,12 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     runtime/kernels/stdlib_densities_cdf_a.cpp
     runtime/kernels/stdlib_densities_cdf_b.cpp
     APPEND PROPERTY COMPILE_OPTIONS -fno-trapping-math)
+  # GCC synthesizes glibc sincos() from separate cos()+sin() calls in
+  # von_mises_lpdf block loops while emitting separate cos/sin in scalar paths;
+  # on glibc 2.28 (manylinux_2_28) sincos() differs by 1 ULP from cos()/sin(),
+  # breaking bitwise tile-vs-scalar parity in test_tile_calls.
+  set_property(SOURCE runtime/kernels/stdlib_densities.cpp
+    APPEND PROPERTY COMPILE_OPTIONS -fno-builtin-sin -fno-builtin-cos)
 endif()
 
 # normal, cauchy, student_t, lognormal, beta, gamma and ordered_logistic

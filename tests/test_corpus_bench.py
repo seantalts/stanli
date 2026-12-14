@@ -193,7 +193,8 @@ class TimingTests(unittest.TestCase):
             check_pair(self.pair(cmdstan=driver_output(values=lambda k: [-3.0 - k])))
         checked = check_pair(self.pair())
         self.assertEqual(checked, dict(kept_points=[0, 1, 2], dropped_points=[], width=2,
-                                       scaled_errors=[0, 0, 0], max_scaled_error=0))
+                                       scaled_errors=[0, 0, 0], max_scaled_error=0,
+                                       lp_comparison="direct"))
         off = check_pair(self.pair(cmdstan=driver_output(
             values=lambda k: [-3.0 - k, 2.0 + k + (1e-10 if k == 1 else 0)])))
         self.assertEqual((off["scaled_errors"][0], off["scaled_errors"][2]), (0, 0))
@@ -205,9 +206,61 @@ class TimingTests(unittest.TestCase):
         noisy_gradient = driver_output(values=lambda k: [-3.0 - k, 9.0])
         self.assertEqual(check_pair(self.pair(cmdstan=noisy_gradient), lp_only)["kept_points"],
                          [0, 1, 2])
+        # Constant propto offset across >= 2 points with distinct reference LPs passes.
+        shifted = driver_output(values=lambda k: [-2.0 - k, 2.0 + k])
+        shifted_checked = check_pair(self.pair(cmdstan=shifted), lp_only)
+        self.assertEqual(shifted_checked["kept_points"], [0, 1, 2])
+        self.assertEqual(shifted_checked["lp_comparison"], "pairwise_differences")
+        # Non-constant lp mismatch still fails.
+        with self.assertRaisesRegex(PhaseFailure, r"^point 1: density mismatch: scaled error 0\.25 > 1e-09$"):
+            check_pair(self.pair(cmdstan=driver_output(
+                values=lambda k: [-3.0 - k + (1.0 if k == 1 else 0.0), 2.0 + k])), lp_only)
+        # Single finite point cannot verify a constant offset.
         with self.assertRaisesRegex(PhaseFailure, r"^point 0: density mismatch: scaled error 0\.333 > 1e-09$"):
-            check_pair(self.pair(cmdstan=driver_output(values=lambda k: [-2.0 - k, 2.0 + k])),
+            check_pair(self.pair(stanli=driver_output(dropped=(1, 2)),
+                                 cmdstan=driver_output(dropped=(1, 2), values=lambda k: [-2.0 - k, 2.0 + k])),
                        lp_only)
+        # Identical reference LPs across points cannot verify a constant offset.
+        with self.assertRaisesRegex(PhaseFailure, r"^point 0: density mismatch: scaled error 0\.333 > 1e-09$"):
+            check_pair(self.pair(stanli=driver_output(values=lambda k: [-3.0, 2.0]),
+                                 cmdstan=driver_output(values=lambda k: [-2.0, 2.0])),
+                       lp_only)
+
+    def test_propto_offset_rejects_overflow_and_inflated_offset_changes(self):
+        lp_only = Gate(limit=1e-9, lp_only=True, reason="test")
+        # Huge opposing finite LPs (1e308 vs -1e308) with a mismatched gradient must fail, never NaN-bypass.
+        with self.assertRaisesRegex(PhaseFailure, r"mismatch"):
+            check_pair(self.pair(
+                stanli=driver_output(values=lambda k: [1e308, 1.0]),
+                cmdstan=driver_output(values=lambda k: [-1e308, 2.0])))
+        # Distinct finite reference LPs with matching gradients whose within-engine
+        # difference overflows to +inf must be rejected by the fallback finiteness guard
+        # (points 1 and 2 have matching finite differences 0 == 0, so rejection relies
+        # strictly on the overflow guard on pairs involving point 0).
+        stanli_ovf = [-1e308, 1e308, 1e308]
+        cmdstan_ovf = [0.0, 1.0, 1.0]
+        with self.assertRaisesRegex(PhaseFailure, r"mismatch"):
+            check_pair(self.pair(
+                stanli=driver_output(values=lambda k: [stanli_ovf[k], 2.0 + k]),
+                cmdstan=driver_output(values=lambda k: [cmdstan_ovf[k], 2.0 + k])))
+        # Non-constant LP error masked by a large first-point anchor must be caught
+        # by all-pairs within-engine LP difference checking.
+        stanli_anchor = [-1e16, 0.0, 0.0]
+        cmdstan_anchor = [-1e16, 0.0, 1.0]
+        with self.assertRaisesRegex(PhaseFailure, r"mismatch"):
+            check_pair(self.pair(
+                stanli=driver_output(values=lambda k: [stanli_anchor[k], 2.0 + k]),
+                cmdstan=driver_output(values=lambda k: [cmdstan_anchor[k], 2.0 + k])))
+        # Huge constant offset cannot inflate the denominator to hide different LP changes (100 vs 1).
+        with self.assertRaisesRegex(PhaseFailure, r"density mismatch"):
+            check_pair(self.pair(
+                stanli=driver_output(values=lambda k: [1e12 + 100.0 * k, 0.0]),
+                cmdstan=driver_output(values=lambda k: [float(k), 0.0])), lp_only)
+        # Huge constant offset cannot erase LP change differences via float rounding (2 vs 1).
+        with self.assertRaisesRegex(PhaseFailure, r"density mismatch"):
+            check_pair(self.pair(
+                stanli=driver_output(values=lambda k: [1e16 + 2.0 * k, 0.0]),
+                cmdstan=driver_output(values=lambda k: [float(k), 0.0])), lp_only)
 
     def test_a_model_limit_replaces_1e_9_for_lp_and_gradient(self):
         loose = Gate(limit=1e-8, lp_only=False, reason="test")

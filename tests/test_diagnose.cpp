@@ -14,6 +14,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <string>
@@ -315,8 +316,28 @@ int main() {
       if (std::isnan(want)) {
         expect(what + " is NaN", std::isnan(got));
       } else {
-        // Exact bit-for-bit parity (0 ULP) against Stan's estimators.
-        if (got != want) {
+        // Exact bit-for-bit parity (0 ULP, including zero sign) against Stan.
+        if (std::memcmp(&got, &want, sizeof(double)) != 0) {
+          ++failures;
+          std::printf("FAIL %-45s got %.17g want %.17g (diff %.3e)\n",
+                      what.c_str(), got, want, std::fabs(got - want));
+        }
+      }
+    };
+
+    // FFT-based estimators (ess_bulk, ess_tail, mcse_mean, mcse_sd) can differ
+    // by 1-2 ULP on ARM64 when the runtime compiles at -O3 (NEON Eigen::FFT)
+    // and this test TU compiles at -O0 (STANLI_FAST_TEST_TUS).
+    const auto expect_fft_close = [](const std::string& what, double got,
+                                     double want) {
+      if (std::isnan(want)) {
+        expect(what + " is NaN", std::isnan(got));
+      } else if (std::memcmp(&got, &want, sizeof(double)) != 0) {
+        const bool ok =
+            std::isfinite(got) && std::isfinite(want) &&
+            (want == 0.0 ? got == 0.0
+                         : std::fabs(got - want) <= 1e-13 * std::fabs(want));
+        if (!ok) {
           ++failures;
           std::printf("FAIL %-45s got %.17g want %.17g (diff %.3e)\n",
                       what.c_str(), got, want, std::fabs(got - want));
@@ -341,14 +362,22 @@ int main() {
           for (int64_t i = 0; i < ds.n_draws; ++i) m(i, c) = ds.at(c, i)[j];
         const Eigen::VectorXd flat = m.reshaped();
         if (flat.hasNaN()) {
-          expect_same(col_lbl + " mean", sum[(size_t)j].mean,
-                      std::numeric_limits<double>::quiet_NaN());
-          expect_same(col_lbl + " rhat", sum[(size_t)j].rhat,
-                      std::numeric_limits<double>::quiet_NaN());
-          expect_same(col_lbl + " ess_bulk", sum[(size_t)j].ess_bulk,
-                      std::numeric_limits<double>::quiet_NaN());
-          expect_same(col_lbl + " ess_tail", sum[(size_t)j].ess_tail,
-                      std::numeric_limits<double>::quiet_NaN());
+          const double qnan = std::numeric_limits<double>::quiet_NaN();
+          expect_same(col_lbl + " mean", sum[(size_t)j].mean, qnan);
+          expect_same(col_lbl + " sd", sum[(size_t)j].sd, qnan);
+          expect_same(col_lbl + " q5", sum[(size_t)j].q5, qnan);
+          expect_same(col_lbl + " q50", sum[(size_t)j].q50, qnan);
+          expect_same(col_lbl + " q95", sum[(size_t)j].q95, qnan);
+          expect_same(col_lbl + " rhat_bulk", sum[(size_t)j].rhat_bulk, qnan);
+          expect_same(col_lbl + " rhat_tail", sum[(size_t)j].rhat_tail, qnan);
+          expect_same(col_lbl + " rhat", sum[(size_t)j].rhat, qnan);
+          expect_fft_close(col_lbl + " ess_bulk", sum[(size_t)j].ess_bulk,
+                           qnan);
+          expect_fft_close(col_lbl + " ess_tail", sum[(size_t)j].ess_tail,
+                           qnan);
+          expect_fft_close(col_lbl + " mcse_mean", sum[(size_t)j].mcse_mean,
+                           qnan);
+          expect_fft_close(col_lbl + " mcse_sd", sum[(size_t)j].mcse_sd, qnan);
           continue;
         }
         const double ref_mean = flat.mean();
@@ -378,13 +407,14 @@ int main() {
         expect_same(col_lbl + " rhat_tail", sum[(size_t)j].rhat_tail,
                     ref_rh.second);
         expect_same(col_lbl + " rhat", sum[(size_t)j].rhat, ref_rhat);
-        expect_same(col_lbl + " ess_bulk", sum[(size_t)j].ess_bulk,
-                    ref_es.first);
-        expect_same(col_lbl + " ess_tail", sum[(size_t)j].ess_tail,
-                    ref_es.second);
-        expect_same(col_lbl + " mcse_mean", sum[(size_t)j].mcse_mean,
-                    ref_mcse_mean);
-        expect_same(col_lbl + " mcse_sd", sum[(size_t)j].mcse_sd, ref_mcse_sd);
+        expect_fft_close(col_lbl + " ess_bulk", sum[(size_t)j].ess_bulk,
+                         ref_es.first);
+        expect_fft_close(col_lbl + " ess_tail", sum[(size_t)j].ess_tail,
+                         ref_es.second);
+        expect_fft_close(col_lbl + " mcse_mean", sum[(size_t)j].mcse_mean,
+                         ref_mcse_mean);
+        expect_fft_close(col_lbl + " mcse_sd", sum[(size_t)j].mcse_sd,
+                         ref_mcse_sd);
       }
 
       // diagnose_draws() must match diagnose(ds, sum, ...) identically.

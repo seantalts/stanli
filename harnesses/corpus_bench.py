@@ -259,8 +259,15 @@ def kept_points(pair):
             if a["finite"] and b["finite"]]
 
 
+def _scaled_diff(x, y):
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return math.nan
+    scale = max(abs(x), abs(y), 1.0)
+    return abs(x - y) / scale
+
+
 def check_pair(pair, gate=numerical_gates.DEFAULT):
-    kept, dropped, errors, width = [], [], [], None
+    kept, dropped, finite_pairs, width = [], [], [], None
     for a, b in zip(pair["stanli"]["points"], pair["cmdstan"]["points"]):
         k = a["point"]
         if not a["finite"] and not b["finite"]:
@@ -271,18 +278,87 @@ def check_pair(pair, gate=numerical_gates.DEFAULT):
             raise PhaseFailure(f"point {k} is non-finite in {bad} but finite in {good}")
         if len(a["values"]) != len(b["values"]):
             raise PhaseFailure(f"point {k}: density/gradient widths differ")
-        compared = zip(a["values"][:1], b["values"][:1]) if gate.lp_only else zip(a["values"], b["values"])
-        error = max(abs(x - y) / max(abs(x), abs(y), 1) for x, y in compared)
-        if error > gate.limit:
-            what = "density" if gate.lp_only else "density/gradient"
-            raise PhaseFailure(f"point {k}: {what} mismatch: scaled error {error:.3g} > {gate.limit:g}")
+        finite_pairs.append((k, a["values"], b["values"]))
         kept.append(k)
-        errors.append(error)
         width = len(a["values"])
-    if not kept:
+    if not finite_pairs:
         raise PhaseFailure("no point is finite in both engines")
-    return dict(kept_points=kept, dropped_points=dropped, scaled_errors=errors,
-                max_scaled_error=max(errors), width=width)
+
+    # Direct comparison first: preserves exact behavior for zero-offset models
+    # and checks every gradient directly regardless of propto LP shifts.
+    what = "density" if gate.lp_only else "density/gradient"
+    direct_errors = []
+    grad_errors = []
+    first_direct_failure = None
+    for k, av, bv in finite_pairs:
+        lp_err = _scaled_diff(av[0], bv[0])
+        if gate.lp_only:
+            g_err = 0.0
+            err = lp_err
+        else:
+            g_err = 0.0
+            for x, y in zip(av[1:], bv[1:]):
+                d = _scaled_diff(x, y)
+                if not math.isfinite(d):
+                    raise PhaseFailure(f"point {k}: {what} mismatch: non-finite scaled error")
+                if d > g_err:
+                    g_err = d
+            if g_err > gate.limit:
+                raise PhaseFailure(f"point {k}: {what} mismatch: scaled error {g_err:.3g} > {gate.limit:g}")
+            err = lp_err if not math.isfinite(lp_err) else max(lp_err, g_err)
+        grad_errors.append(g_err)
+        direct_errors.append(err)
+        if first_direct_failure is None and (not math.isfinite(err) or err > gate.limit):
+            first_direct_failure = (k, err)
+
+    if first_direct_failure is None:
+        return dict(kept_points=kept, dropped_points=dropped, scaled_errors=direct_errors,
+                    max_scaled_error=max(direct_errors), width=width, lp_comparison="direct")
+
+    # Automatic Stage::Data propto pruning can drop data-only normalizing
+    # constants (e.g. -0.5*log(2*pi) in lognormal) that Stan Math retains,
+    # shifting lp by one additive constant across all points while leaving
+    # gradients exact. Verify all pairwise within-engine lp differences
+    # (independent of the constant offset and immune to single-anchor rounding)
+    # only when >= 2 finite points have distinct finite reference LPs.
+    distinct_refs = {bv[0] for _, _, bv in finite_pairs if math.isfinite(bv[0])}
+    if len(finite_pairs) >= 2 and len(distinct_refs) >= 2:
+        n_pts = len(finite_pairs)
+        max_lp_diff = [0.0] * n_pts
+        all_ok = True
+        for i in range(n_pts):
+            ai, bi = finite_pairs[i][1][0], finite_pairs[i][2][0]
+            if not (math.isfinite(ai) and math.isfinite(bi)):
+                all_ok = False
+                break
+            for j in range(i + 1, n_pts):
+                aj, bj = finite_pairs[j][1][0], finite_pairs[j][2][0]
+                if not (math.isfinite(aj) and math.isfinite(bj)):
+                    all_ok = False
+                    break
+                d = _scaled_diff(aj - ai, bj - bi)
+                if not math.isfinite(d) or d > gate.limit:
+                    all_ok = False
+                    break
+                if d > max_lp_diff[i]:
+                    max_lp_diff[i] = d
+                if d > max_lp_diff[j]:
+                    max_lp_diff[j] = d
+            if not all_ok:
+                break
+        if all_ok:
+            diff_errors = [
+                max_lp_diff[idx] if gate.lp_only else max(max_lp_diff[idx], grad_errors[idx])
+                for idx in range(n_pts)
+            ]
+            return dict(kept_points=kept, dropped_points=dropped, scaled_errors=diff_errors,
+                        max_scaled_error=max(diff_errors), width=width,
+                        lp_comparison="pairwise_differences")
+
+    fk, ferr = first_direct_failure
+    if not math.isfinite(ferr):
+        raise PhaseFailure(f"point {fk}: {what} mismatch: non-finite scaled error")
+    raise PhaseFailure(f"point {fk}: {what} mismatch: scaled error {ferr:.3g} > {gate.limit:g}")
 
 
 def strip_values(pair):

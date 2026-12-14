@@ -7,6 +7,9 @@
 #include "expect.hpp"
 
 #include "oplist.hpp"
+#ifdef STANLI_ACCELERATE
+#include <stanli/dense_blas.hpp>
+#endif
 #include <stanli/optable.hpp>
 #include <stanli/packet.hpp>
 
@@ -445,15 +448,34 @@ void check_multi_normal(const std::string& tag, int n, int m, uint8_t variant,
   stan::math::grad(scaled.vi_);
 
   // NaN payloads are not part of the density contract; all other values,
-  // including signed zero and infinity, must agree bit for bit.
-  auto compare = [&](const std::string& what, double a, double b) {
+  // including signed zero and infinity, must agree bit for bit unless the
+  // canonical propto L-only MNC kernel dispatched directly to Apple Accelerate.
+#ifdef STANLI_ACCELERATE
+  const bool accelerated = stanli::blas::active() && m == 1 &&
+                           opcode == OP_MULTI_NORMAL_CHOL_LPDF && propto &&
+                           !ay && !am && aS &&
+                           n >= stanli::blas::thresholds().tri_inverse_min_n;
+#else
+  const bool accelerated = false;
+#endif
+  auto compare_exact = [&](const std::string& what, double a, double b) {
     if (!(std::isnan(a) && std::isnan(b))) expect_bits(what, a, b);
+  };
+  auto compare = [&](const std::string& what, double a, double b) {
+    if (std::isnan(a) && std::isnan(b)) return;
+    if (accelerated) {
+      if (bits(a) == bits(b)) return;
+      if (std::isfinite(a) && std::isfinite(b) &&
+          std::fabs(a - b) <= 1e-12 * std::max(1.0, std::fabs(b)))
+        return;
+    }
+    expect_bits(what, a, b);
   };
   compare(tag + " total", got, scaled.val());
   compare(tag + " value only", value_only, scaled.val());
-  compare(tag + " reused total", again, scaled.val());
+  compare_exact(tag + " reused total", again, got);
   for (size_t i = 0; i < grad.size(); ++i)
-    compare(tag + " reused gradient", repeated[i], grad[i]);
+    compare_exact(tag + " reused gradient", repeated[i], grad[i]);
   size_t at = 0;
   if (ay)
     for (int k = 0; k < m; ++k)

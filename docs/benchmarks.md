@@ -572,7 +572,14 @@ difference. Both drivers use the same timer,
 
 For a pair to count, the two engines must agree at every point on the log
 density and on every gradient component. They agree when the scaled error
-`abs(a-b) / max(abs(a), abs(b), 1) <= 1e-9`.
+`abs(a-b) / max(abs(a), abs(b), 1) <= 1e-9`. Because both drivers evaluate the
+proportional log density (`propto = true`), automatic `Stage::Data` constant
+pruning can drop data-only normalizing constants that Stan Math keeps; when
+gradients agree and at least two retained points have distinct reference log
+densities, the harness also accepts pairs whose within-engine pairwise log
+density differences `a_j - a_i` vs `b_j - b_i` agree within the same limit and
+records `lp_comparison: "pairwise_differences"` (instead of `"direct"`) on the
+pair check result.
 
 The models below have their own gate. For some, the harness compares only
 the log density, because CmdStan's gradient is no reference for them. Some
