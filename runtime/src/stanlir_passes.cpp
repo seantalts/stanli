@@ -11055,10 +11055,18 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
       // split that moves trips into another tile changes which terms come
       // first. With a = -1e308 and b = 1e308 on trips 8191 and 8192, the
       // loop gives 0, but a tail that holds both trips adds both a terms
-      // first and gives -inf. A loop with more TargetAdds keeps tiles of
-      // tile_n trips and a tail of r, even a tail of one trip.
+      // first and gives -inf. A loop with more TargetAdds keeps the tiles
+      // that it had before the split: tiles of tile_n trips and a tail of
+      // r, where a tail of one trip joins the last full tile.
       vector<std::pair<int64_t, int64_t>> tails;
-      if (body_target_adds <= 1 && r > 0 && r < kFoldMinTerms) {
+      if (body_target_adds > 1) {
+        if (r == 1) {
+          --q;
+          tails.push_back({tile_n + 1, q * tile_n});
+        } else if (r > 0) {
+          tails.push_back({r, q * tile_n});
+        }
+      } else if (r > 0 && r < kFoldMinTerms) {
         --q;
         const int64_t head = tile_n + r - kFoldMinTerms;
         tails.push_back({head, q * tile_n});
