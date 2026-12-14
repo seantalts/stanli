@@ -7075,6 +7075,7 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
     const uint32_t io_fn = ad.fwdbwd_fn != kNone ? ad.fwdbwd_fn : ad.fwd_fn;
     const Function& bwd = m.functions[adj_fn];
     adj_.assign((size_t)bwd.n_adj, 0.0);
+    adj_zero_ = bwd.n_adj_entry >= 0 ? bwd.n_adj_entry : (int64_t)adj_.size();
     const auto cells = [&](const std::vector<ValueId>& vs) {
       std::vector<CellAt> out;
       for (ValueId v : vs) {
@@ -7151,14 +7152,9 @@ int64_t InterpRunner::n_results() const {
   return n;
 }
 
-void InterpRunner::prepare(int32_t mode, bool values_only) {
-  prepare_eval(mode, values_only);
-  frame_.tape.reset();
-  frame_.lp = 0.0;
-  frame_.mode = mode;
-}
-
-void InterpRunner::prepare_eval(int32_t mode, bool values_only) {
+// Inline: a small model's whole evaluation costs a few times this setup,
+// and every caller is in this file.
+inline void InterpRunner::prepare_eval(int32_t mode, bool values_only) {
   // set_data may have bound other data, or the module's again.
   if (prefill_ && frame_.data != prefill_->data) fill_args();
   frame_.reverse_ready = false;
@@ -7171,6 +7167,13 @@ void InterpRunner::prepare_eval(int32_t mode, bool values_only) {
   eval_.wa_rng = nullptr;
 }
 
+inline void InterpRunner::prepare(int32_t mode, bool values_only) {
+  prepare_eval(mode, values_only);
+  frame_.tape.reset();
+  frame_.lp = 0.0;
+  frame_.mode = mode;
+}
+
 namespace {
 // Callbacks copy a few scalars per call, where a call to memcpy costs more
 // than the copy.
@@ -7179,14 +7182,6 @@ inline void copy_values(double* dst, const double* src, int64_t n) {
     for (int64_t k = 0; k < n; ++k) dst[k] = src[k];
   } else {
     std::memcpy(dst, src, (size_t)n * sizeof(double));
-  }
-}
-// The same for zeroing: small models' adjoint arrays hold a few doubles.
-inline void zero_values(double* dst, size_t n) {
-  if (n <= 16) {
-    for (size_t k = 0; k < n; ++k) dst[k] = 0.0;
-  } else {
-    std::memset(dst, 0, n * sizeof(double));
   }
 }
 }  // namespace
@@ -7306,11 +7301,8 @@ double InterpRunner::forward(const double* params) {
       src += p.len;
     }
     const uint64_t zero_start = prof_ ? profile_ticks() : 0;
-    const Function& fb = m_.functions[ad_.fwdbwd_fn];
-    const int64_t n_zero =
-        fb.n_adj_entry >= 0 ? fb.n_adj_entry : (int64_t)adj_.size();
-    zero_values(adj_.data(), (size_t)n_zero);
-    if (prof_) note_zeroed(n_zero, zero_start);
+    zero_values(adj_.data(), (size_t)adj_zero_);
+    if (prof_) note_zeroed(adj_zero_, zero_start);
     frame_.lp_adj = 1.0;
     STANLI_RUN_DIRECT(fwd, ad_.fwdbwd_fn);
     frame_.reverse_ready = true;
@@ -7346,11 +7338,8 @@ double InterpRunner::gradient(const double* params, double lp_adj,
     params += p.len;
   }
   const uint64_t zero_start = prof_ ? profile_ticks() : 0;
-  const Function& fb = m_.functions[ad_.fwdbwd_fn];
-  const int64_t n_zero =
-      fb.n_adj_entry >= 0 ? fb.n_adj_entry : (int64_t)adj_.size();
-  zero_values(adj_.data(), (size_t)n_zero);
-  if (prof_) note_zeroed(n_zero, zero_start);
+  zero_values(adj_.data(), (size_t)adj_zero_);
+  if (prof_) note_zeroed(adj_zero_, zero_start);
   frame_.lp_adj = lp_adj;
   STANLI_RUN_DIRECT(fwd, ad_.fwdbwd_fn);
   for (const CellAt& p : param_cells_) {
@@ -7380,11 +7369,8 @@ void InterpRunner::run_backward(const double* seeds, double lp_adj,
     throw std::logic_error(
         "StanLIR: a reverse sweep needs a successful forward first");
   const uint64_t zero_start = prof_ ? profile_ticks() : 0;
-  const Function& bwd = m_.functions[ad_.bwd_fn];
-  const int64_t n_zero =
-      bwd.n_adj_entry >= 0 ? bwd.n_adj_entry : (int64_t)adj_.size();
-  zero_values(adj_.data(), (size_t)n_zero);
-  if (prof_) note_zeroed(n_zero, zero_start);
+  zero_values(adj_.data(), (size_t)adj_zero_);
+  if (prof_) note_zeroed(adj_zero_, zero_start);
   if (frame_.multi_sweep)
     frame_.tape.rewind_cursors();
   else

@@ -214,6 +214,16 @@ unresolved; do not drop models, change the threshold, or silently rebaseline
 to make the result pass. Include baseline/candidate revisions, commands,
 coverage, raw-result links, and the comparison in the PR.
 
+For major architectural or cross-cutting changes — such as retiring or replacing
+kernel families, rewriting JIT or block-SIMD lowering, overhauling IR passes or
+value representation, or bumping compiler/runtime backends — also run at least
+one full quiet-machine **Linux x86_64** paired ABBA corpus sweep
+(`harnesses/ab_bench_corpus.py --rounds 3 --load-limit 2.5` against the
+pre-change baseline) in parallel with macOS work, even when macOS spot checks
+look flat. Report the x86_64 median/geomean and inspect every model that
+regresses by more than 10% (filing or updating follow-up issues for any
+confirmed x86_64-specific regressions not fixed before merge).
+
 ### Required checks and follow-up
 
 Use focused regression tests for the behavior being changed. PR CI retains

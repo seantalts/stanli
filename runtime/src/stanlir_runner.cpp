@@ -558,8 +558,13 @@ struct StanLirRunner::Impl {
   // there is some. Reverse sweeps follow a forward, so only forwards count.
   // Only the start of an evaluation calls it, so a runner never switches
   // within one, and a reverse sweep reads the tape of its own forward.
+  // A runner that never runs the values group keeps its slot, so every
+  // evaluation passes here: the test stays inline and attach does the rest.
   void on_run(JitGroup g = kMainGroup) {
-    if (!slot || attached[g]) return;
+    if (slot && !attached[g]) attach(g);
+  }
+
+  [[gnu::noinline]] void attach(JitGroup g) {
     const JitResult* r = slot->on_run(g);
     if (!r) return;
     if (r->jit) {
@@ -648,7 +653,7 @@ double StanLirRunner::gradient(ReduceExecutionContext* context,
   const StanLirProgram& p = *impl_->program;
   if (p.ad.fwdbwd_fn != kNone) {
     impl_->interp.set_reduce_context(context);
-    if (impl_->slot) impl_->on_run();
+    impl_->on_run();
     const double lp = impl_->interp.gradient(in, 1.0, grad);
     if (out) impl_->interp.read_results(p.ad.fwdbwd_fn, out);
     return lp;
@@ -658,7 +663,7 @@ double StanLirRunner::gradient(ReduceExecutionContext* context,
   if (p.ad.bwd_fn == kNone)
     throw std::logic_error("StanLIR: the program has no reverse function");
   impl_->interp.set_reduce_context(context);
-  if (impl_->slot) impl_->on_run();
+  impl_->on_run();
   const double lp = impl_->interp.forward(in);
   if (out) impl_->interp.read_results(p.ad.fwd_fn, out);
   impl_->interp.reverse(nullptr, 1.0, grad);
