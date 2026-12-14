@@ -22,6 +22,7 @@ import json
 import lzma
 import math
 import os
+import platform
 import pathlib
 import re
 import subprocess
@@ -724,7 +725,7 @@ def record(models, ctx, args):
         "flags": [f for f in compile_flags[1:]
                   if not f.startswith(("-I", "-O"))],
         "ref_driver_sha256": cmdstan_ref.driver_digest(driver),
-        "platform": f"{os.uname().sysname} {os.uname().machine}",
+        "platform": f"{platform.system()} {platform.machine()}",
     }
     for key, sub in (("cmdstan", ""), ("stan", "stan"),
                      ("math", "stan/lib/stan_math")):
