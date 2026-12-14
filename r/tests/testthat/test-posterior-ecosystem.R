@@ -101,8 +101,8 @@ test_that("posterior S3 generics accept stanli_fit directly", {
                    posterior::as_draws_list(expected))
   expect_equal(posterior::as_draws_rvars(fit),
                posterior::as_draws_rvars(expected))
-  expect_equal(posterior::summarise_draws(fit),
-               posterior::summarise_draws(expected))
+  expect_equal(posterior::summarise_draws(fit, "mean", "sd"),
+               posterior::summarise_draws(expected, "mean", "sd"))
 
   with_sampler <- posterior::as_draws_array(fit, include_sampler = TRUE)
   expect_true("lp__" %in% posterior::variables(with_sampler))
