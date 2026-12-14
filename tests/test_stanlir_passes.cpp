@@ -11591,6 +11591,52 @@ void test_vectorize_strip_mine() {
                 std::fabs(o.lp - (head + tail)) <= 2 * ulp);
   }
 
+  // 1c. N = 2 * kTile + r (r = 255 and r = 1) with two TargetAdds, of a[i]
+  //     and then b[i] on each trip, where a[8191] = a[8192] = -1e308,
+  //     b[8191] = b[8192] = 1e308, and every other term is 0. The loop's
+  //     target stays 0. A tile adds all of its a before its b, so the tail
+  //     stays r trips: a tile that held trips 8191 and 8192 (kTile + 255 -
+  //     kFoldMinTerms and kFoldMinTerms, or kTile + 1) would add both
+  //     -1e308 terms before their 1e308 partners (-inf).
+  for (const int64_t r : {int64_t{255}, int64_t{1}}) {
+    const int64_t N = 2 * kTile + r;
+    const Prog base = build([&](Builder& b) {
+      const ValueId theta = b.param(Type::vec(3));
+      std::vector<int32_t> ia((size_t)N, 0), ib((size_t)N, 0);
+      for (int64_t i : {2 * kTile - 1, 2 * kTile}) {
+        ia[(size_t)i] = 1;
+        ib[(size_t)i] = 2;
+      }
+      const ValueId ia_arr = b.constant_ivec(ia);
+      const ValueId ib_arr = b.constant_ivec(ib);
+      b.for_loop(i32(b, 0), i32(b, (int32_t)(N - 1)), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   b.target_add(b.extract(theta, {b.extract(ia_arr, {iv})}));
+                   b.target_add(b.extract(theta, {b.extract(ib_arr, {iv})}));
+                   return std::vector<ValueId>{};
+                 });
+    });
+    const std::vector<double> x{0.0, -1e308, 1e308};
+    Prog opt = base;
+    PassOptions po = PassOptions{};
+    po.vectorize_for_interp = true;
+    expect_count("strip_mine two adds vectorized",
+                 run_stanlir_passes(opt.m, opt.fn, po).loops_vectorized, 1);
+    assert_module_valid(opt.m, IrStage::High, "strip_mine_two_adds");
+    std::vector<int64_t> lens = target_add_lens(opt);
+    std::sort(lens.begin(), lens.end());
+    expect_true("strip_mine two adds tiles of kTile and the remainder",
+                lens == std::vector<int64_t>{r, r, kTile, kTile});
+    check_parity("strip_mine two adds", base, opt, {x}, 0.0, true);
+    check_interp_jit_bits("strip_mine two adds", opt, x);
+    for (const bool jit : {false, true}) {
+      auto c = compile(opt, jit);
+      const Outcome o = evaluate(*c, x);
+      expect_true("strip_mine two adds runs", !o.threw);
+      expect_true("strip_mine two adds lp is 0", o.lp == 0.0);
+    }
+  }
+
   // 2. Error order on throwing density op: competing failures across tile 0,
   //    middle tile, and tail must report the first failing element's error.
   auto build_throwing_loop =
