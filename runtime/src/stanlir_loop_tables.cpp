@@ -2815,9 +2815,11 @@ int loop_data_tables_with_budget(Module& m, uint32_t fn_idx,
   return total;
 }
 
-LoopDataSliceEvaluator::LoopDataSliceEvaluator(
-    Module& m, uint32_t fn_idx, const FnInfo& I, const StageMap& stage,
-    const PassOptions& opt, PrepEvalBudget* budget)
+LoopDataSliceEvaluator::LoopDataSliceEvaluator(Module& m, uint32_t fn_idx,
+                                               const FnInfo& I,
+                                               const StageMap& stage,
+                                               const PassOptions& opt,
+                                               PrepEvalBudget* budget)
     : m_(m), fn_(fn_idx), I_(I), stage_(stage), budget_(budget) {
   data_ = opt.data_ptr;
   data_size_ = opt.data_size;
@@ -2839,8 +2841,8 @@ FoldEvaluator& LoopDataSliceEvaluator::ensure_ev() {
   if (!ev_) {
     const RegionId fn_body = m_.functions[fn_].body;
     const vector<OpId> top_ops = m_.region(fn_body).ops;
-    ev_ = std::make_unique<FoldEvaluator>(m_, data_, top_ops,
-                                          &budget_->eval_ops);
+    ev_ =
+        std::make_unique<FoldEvaluator>(m_, data_, top_ops, &budget_->eval_ops);
     outer_done_.assign(m_.num_ops(), 0);
     outer_failed_.assign(m_.num_ops(), 0);
   }
@@ -2913,8 +2915,8 @@ bool LoopDataSliceEvaluator::collect_slice(const vector<ValueId>& roots,
   return true;
 }
 
-bool LoopDataSliceEvaluator::check_and_eval_outer(
-    const vector<OpId>& outer_ops, int64_t inner_cost) {
+bool LoopDataSliceEvaluator::check_and_eval_outer(const vector<OpId>& outer_ops,
+                                                  int64_t inner_cost) {
   int64_t uncached_outer = 0;
   for (OpId oi : outer_ops) {
     if (oi.v < outer_failed_.size() && outer_failed_[oi.v]) return false;
@@ -2996,9 +2998,10 @@ LoopDataEvalSummary LoopDataSliceEvaluator::eval_scalar_summary(
   return res;
 }
 
-bool LoopDataSliceEvaluator::eval_any_conjunction(
-    const vector<ValueId>& roots, RegionId body_r, ValueId iv, int64_t lo,
-    int64_t N, bool* any_true) {
+bool LoopDataSliceEvaluator::eval_any_conjunction(const vector<ValueId>& roots,
+                                                  RegionId body_r, ValueId iv,
+                                                  int64_t lo, int64_t N,
+                                                  bool* any_true) {
   *any_true = false;
   if (N < 1 || !budget_->can_eval(N)) return false;
   LoopDataSlice slice;
@@ -3819,10 +3822,9 @@ class LoopDataHoistAndSpec {
         int64_t budget =
             o1_space
                 ? std::max<int64_t>(0, budget_->max_eval_ops - *eval_count_)
-                : std::min<int64_t>(
-                      std::max<int64_t>(0, budget_->max_eval_ops -
-                                               *eval_count_),
-                      65536);
+                : std::min<int64_t>(std::max<int64_t>(0, budget_->max_eval_ops -
+                                                             *eval_count_),
+                                    65536);
         for (int64_t t = 0; t < n_eval && ok; ++t) {
           for (size_t k = 0; k < reads.size(); ++k)
             set_ev_for_tuple(reads[k], *rvals[k], t);
@@ -4538,7 +4540,6 @@ int partition_data_select_loops_once(Module& m, uint32_t fn_idx,
   int total_rewrites = 0;
   int64_t reserved_table_bytes = 0;
   {
-
     struct PartitionPlan {
       OpId loop_oi{};
       RegionId parent_r{};
@@ -4568,8 +4569,8 @@ int partition_data_select_loops_once(Module& m, uint32_t fn_idx,
       if (loop.kind != OpKind::For ||
           (loop.n_out != 0 && loop.n_out != 1 && loop.n_out != 2) ||
           (loop.law & (kForReverse | kLoopPushTrip)) != 0 ||
-          loop.n_regions != 1 || !for_bounds(m, I, loop, &lo, &hi) ||
-          hi < lo || !fits_i32(lo) || !fits_i32(hi))
+          loop.n_regions != 1 || !for_bounds(m, I, loop, &lo, &hi) || hi < lo ||
+          !fits_i32(lo) || !fits_i32(hi))
         continue;
       const int64_t N = hi - lo + 1;
       if (N < 1 || N > kMaxTrips) continue;
@@ -4725,9 +4726,8 @@ int partition_data_select_loops_once(Module& m, uint32_t fn_idx,
               split_table_bytes +=
                   (int64_t)idx_false.size() * (int64_t)sizeof(double);
           } else {
-            split_table_bytes =
-                (int64_t)(idx_true.size() + idx_false.size()) *
-                (int64_t)sizeof(double);
+            split_table_bytes = (int64_t)(idx_true.size() + idx_false.size()) *
+                                (int64_t)sizeof(double);
           }
           if (!budget.can_table(reserved_table_bytes + split_table_bytes))
             continue;
@@ -5077,8 +5077,8 @@ StagedLoopEvalResult run_staged_loop_partial_eval(
     }
 
     if (sopt.fold_bool_or && !b->eval_exhausted()) {
-      const int n = fold_bool_or_reduction_loops(
-          m, opt, stats, ensure_I(), ensure_stage(), ensure_ev());
+      const int n = fold_bool_or_reduction_loops(m, opt, stats, ensure_I(),
+                                                 ensure_stage(), ensure_ev());
       if (n > 0) {
         round_fold_rewrites += n;
         invalidate();

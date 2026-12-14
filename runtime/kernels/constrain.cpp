@@ -547,8 +547,7 @@ structured::Shape free_structured_shape(const KernelCtx& ctx,
       (*out_leaf > 0 && s.batch > max_i64 / *out_leaf)) {
     throw std::invalid_argument("OP_FREE_STRUCTURED: span overflow");
   }
-  if (ctx.in[0].len < s.batch * *in_leaf ||
-      ctx.out.len < s.batch * *out_leaf) {
+  if (ctx.in[0].len < s.batch * *in_leaf || ctx.out.len < s.batch * *out_leaf) {
     throw std::invalid_argument("OP_FREE_STRUCTURED: span length mismatch");
   }
   return s;
@@ -584,8 +583,8 @@ void free_structured_bwd(KernelCtx& ctx) {
     structured::unconstrain_span(kind, leaf, in.data(), out.data());
     var seeded = 0.0;
     for (int64_t i = 0; i < out_leaf; ++i)
-      seeded += ctx.out_adj_vec.data[b * out_leaf + i] *
-                out[static_cast<size_t>(i)];
+      seeded +=
+          ctx.out_adj_vec.data[b * out_leaf + i] * out[static_cast<size_t>(i)];
     stan::math::grad(seeded.vi_);
     for (int64_t i = 0; i < in_leaf; ++i)
       ctx.in_adj[0].data[b * in_leaf + i] += in[static_cast<size_t>(i)].adj();

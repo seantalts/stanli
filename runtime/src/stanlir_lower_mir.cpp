@@ -7921,9 +7921,7 @@ class LowererCalls final : public RegionCalls {
     *out = e;
     return L_.literalize_locals(out);
   }
-  [[noreturn]] void refuse(const std::string& why) override {
-    L_.refuse(why);
-  }
+  [[noreturn]] void refuse(const std::string& why) override { L_.refuse(why); }
   bool unreachable() const override { return L_.unreachable(); }
 
  private:
@@ -9992,8 +9990,8 @@ LowerResult lower_model_once(
     const ModelPasses& passes, int64_t unroll_max, size_t op_budget,
     const std::map<std::string, OuterValue>& local_shapes,
     std::set<const mir::Stmt*>& unroll_loops,
-    std::set<const mir::Stmt*>& version_stmts,
-    const mir::Stmt** refused_loop, const mir::Stmt** version) {
+    std::set<const mir::Stmt*>& version_stmts, const mir::Stmt** refused_loop,
+    const mir::Stmt** version) {
   auto m = std::make_shared<Module>();
   Lowerer L(*m, options.funs);
   L.opts = options;

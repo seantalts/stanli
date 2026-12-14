@@ -374,16 +374,14 @@ void register_mixture_kernels() {
                      reduce_rows_primal_reads};
   reduce_rows.row_cost = reduce_rows_cost;
   register_kernel(OP_REDUCE_ROWS, reduce_rows);
-  register_kernel(
-      OP_LSE2,
-      Kernel{special_binary_fwd<STANLI_JIT_SPECIAL_LOG_SUM_EXP>,
-             special_binary_bwd<STANLI_JIT_SPECIAL_LOG_SUM_EXP>, nullptr,
-             nullptr, special_binary_primal_reads});
-  register_kernel(
-      OP_LOG_DIFF_EXP,
-      Kernel{special_binary_fwd<STANLI_JIT_SPECIAL_LOG_DIFF_EXP>,
-             special_binary_bwd<STANLI_JIT_SPECIAL_LOG_DIFF_EXP>, nullptr,
-             nullptr, special_binary_primal_reads});
+  register_kernel(OP_LSE2,
+                  Kernel{special_binary_fwd<STANLI_JIT_SPECIAL_LOG_SUM_EXP>,
+                         special_binary_bwd<STANLI_JIT_SPECIAL_LOG_SUM_EXP>,
+                         nullptr, nullptr, special_binary_primal_reads});
+  register_kernel(OP_LOG_DIFF_EXP,
+                  Kernel{special_binary_fwd<STANLI_JIT_SPECIAL_LOG_DIFF_EXP>,
+                         special_binary_bwd<STANLI_JIT_SPECIAL_LOG_DIFF_EXP>,
+                         nullptr, nullptr, special_binary_primal_reads});
 }
 
 }  // namespace stanli

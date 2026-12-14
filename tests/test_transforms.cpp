@@ -1262,31 +1262,114 @@ static void test_structured_free_kernel() {
   };
 
   const std::vector<FreeCase> cases = {
-      {"ordered", K::Ordered, OP_CONSTRAIN_ORDERED, 2, 4, 0, 4, 0,
+      {"ordered",
+       K::Ordered,
+       OP_CONSTRAIN_ORDERED,
+       2,
+       4,
+       0,
+       4,
+       0,
        {-0.5, 0.2, -0.3, 0.4, 0.1, -0.4, 0.3, -0.2}},
-      {"positive_ordered", K::PositiveOrdered, OP_CONSTRAIN_POS_ORDERED, 2, 4,
-       0, 4, 0, {-0.2, 0.3, -0.1, 0.5, 0.4, -0.3, 0.2, -0.5}},
-      {"simplex", K::Simplex, OP_CONSTRAIN_SIMPLEX, 2, 4, 0, 3, 0,
+      {"positive_ordered",
+       K::PositiveOrdered,
+       OP_CONSTRAIN_POS_ORDERED,
+       2,
+       4,
+       0,
+       4,
+       0,
+       {-0.2, 0.3, -0.1, 0.5, 0.4, -0.3, 0.2, -0.5}},
+      {"simplex",
+       K::Simplex,
+       OP_CONSTRAIN_SIMPLEX,
+       2,
+       4,
+       0,
+       3,
+       0,
        {0.2, -0.4, 0.7, -0.3, 0.5, -0.1}},
-      {"unit_vector", K::UnitVector, OP_CONSTRAIN_UNIT_VECTOR, 2, 3, 0, 3, 0,
+      {"unit_vector",
+       K::UnitVector,
+       OP_CONSTRAIN_UNIT_VECTOR,
+       2,
+       3,
+       0,
+       3,
+       0,
        {0.4, -0.6, 0.8, -0.5, 0.2, 0.9}},
-      {"sum_to_zero_vec", K::SumToZero, OP_CONSTRAIN_SUM_TO_ZERO, 2, 4, 0, 3, 0,
+      {"sum_to_zero_vec",
+       K::SumToZero,
+       OP_CONSTRAIN_SUM_TO_ZERO,
+       2,
+       4,
+       0,
+       3,
+       0,
        {0.3, -0.5, 0.2, -0.4, 0.6, -0.1}},
-      {"sum_to_zero_mat", K::SumToZero, OP_CONSTRAIN_SUM_TO_ZERO_MAT, 2, 3, 4,
-       2, 3,
+      {"sum_to_zero_mat",
+       K::SumToZero,
+       OP_CONSTRAIN_SUM_TO_ZERO_MAT,
+       2,
+       3,
+       4,
+       2,
+       3,
        {0.2, -0.3, 0.4, -0.1, 0.5, -0.2, -0.4, 0.1, -0.2, 0.3, -0.5, 0.6}},
-      {"stochastic_column", K::StochasticColumn, OP_CONSTRAIN_STOCHASTIC_COLUMN,
-       2, 3, 2, 2, 2, {0.2, -0.4, 0.5, -0.1, -0.3, 0.6, -0.2, 0.4}},
-      {"stochastic_row", K::StochasticRow, OP_CONSTRAIN_STOCHASTIC_ROW, 2, 2, 3,
-       2, 2, {0.3, -0.2, 0.4, -0.5, -0.1, 0.5, -0.3, 0.2}},
-      {"cholesky_corr", K::CholeskyFactorCorr, OP_CONSTRAIN_CHOL_CORR, 2, 3, 3,
-       3, 0, {0.2, -0.3, 0.4, -0.4, 0.1, -0.2}},
-      {"corr_matrix", K::CorrMatrix, OP_CONSTRAIN_CORR_MATRIX, 2, 3, 3, 3, 0,
+      {"stochastic_column",
+       K::StochasticColumn,
+       OP_CONSTRAIN_STOCHASTIC_COLUMN,
+       2,
+       3,
+       2,
+       2,
+       2,
+       {0.2, -0.4, 0.5, -0.1, -0.3, 0.6, -0.2, 0.4}},
+      {"stochastic_row",
+       K::StochasticRow,
+       OP_CONSTRAIN_STOCHASTIC_ROW,
+       2,
+       2,
+       3,
+       2,
+       2,
+       {0.3, -0.2, 0.4, -0.5, -0.1, 0.5, -0.3, 0.2}},
+      {"cholesky_corr",
+       K::CholeskyFactorCorr,
+       OP_CONSTRAIN_CHOL_CORR,
+       2,
+       3,
+       3,
+       3,
+       0,
        {0.2, -0.3, 0.4, -0.4, 0.1, -0.2}},
-      {"cov_matrix", K::CovMatrix, OP_CONSTRAIN_COV_MATRIX, 2, 3, 3, 6, 0,
+      {"corr_matrix",
+       K::CorrMatrix,
+       OP_CONSTRAIN_CORR_MATRIX,
+       2,
+       3,
+       3,
+       3,
+       0,
+       {0.2, -0.3, 0.4, -0.4, 0.1, -0.2}},
+      {"cov_matrix",
+       K::CovMatrix,
+       OP_CONSTRAIN_COV_MATRIX,
+       2,
+       3,
+       3,
+       6,
+       0,
        {0.1, -0.2, 0.3, 0.2, -0.1, 0.25, -0.15, 0.2, -0.1, 0.3, 0.05, -0.2}},
-      {"cholesky_cov", K::CholeskyFactorCov, OP_CONSTRAIN_CHOL_COV, 2, 3, 2, 5,
-       0, {0.1, -0.2, 0.3, 0.4, -0.1, -0.2, 0.15, -0.25, 0.3, 0.2}},
+      {"cholesky_cov",
+       K::CholeskyFactorCov,
+       OP_CONSTRAIN_CHOL_COV,
+       2,
+       3,
+       2,
+       5,
+       0,
+       {0.1, -0.2, 0.3, 0.4, -0.1, -0.2, 0.15, -0.25, 0.3, 0.2}},
   };
 
   const Kernel& free_k = *find_kernel(OP_FREE_STRUCTURED);
@@ -1393,8 +1476,12 @@ static void test_structured_free_kernel() {
     for (int i = 0; i < free_len; ++i)
       seed[static_cast<size_t>(i)] = 0.6 + 0.1 * double(i % 5);
     std::vector<double> in_adj(static_cast<size_t>(con_len), 0.0);
-    const int free_idata[6] = {static_cast<int>(c.kind), c.in_rows,
-                               c.in_cols, c.batch, c.out_rows, c.out_cols};
+    const int free_idata[6] = {static_cast<int>(c.kind),
+                               c.in_rows,
+                               c.in_cols,
+                               c.batch,
+                               c.out_rows,
+                               c.out_cols};
     KernelCtx fctx;
     fctx.n_in = 1;
     fctx.in[0] = {con.data(), con_len};
@@ -1628,27 +1715,24 @@ static void test_structured_free_kernel() {
     expect_invalid("fwd short idata", bad_idata, false);
     expect_invalid("bwd short idata", bad_idata, true);
 
-    const int neg_out[6] = {static_cast<int>(K::StochasticColumn), 0, 0, 1, -1,
-                            0};
+    const int neg_out[6] = {
+        static_cast<int>(K::StochasticColumn), 0, 0, 1, -1, 0};
     KernelCtx neg_ctx = base;
     neg_ctx.idata = neg_out;
     expect_invalid("fwd negative out_rows", neg_ctx, false);
     expect_invalid("bwd negative out_rows", neg_ctx, true);
 
-    const int neg_cols[6] = {static_cast<int>(K::StochasticRow), 0, 0, 1, 0,
-                             -1};
+    const int neg_cols[6] = {
+        static_cast<int>(K::StochasticRow), 0, 0, 1, 0, -1};
     KernelCtx neg_col_ctx = base;
     neg_col_ctx.idata = neg_cols;
     expect_invalid("fwd negative out_cols", neg_col_ctx, false);
     expect_invalid("bwd negative out_cols", neg_col_ctx, true);
 
     // 100001 x 100000 -> 100000 x 100000; INT_MAX * 1e10 overflows int64_t.
-    const int ovf_batch[6] = {static_cast<int>(K::StochasticColumn),
-                              100001,
-                              100000,
-                              std::numeric_limits<int>::max(),
-                              100000,
-                              100000};
+    const int ovf_batch[6] = {
+        static_cast<int>(K::StochasticColumn), 100001, 100000,
+        std::numeric_limits<int>::max(),       100000, 100000};
     KernelCtx ovf_ctx = base;
     ovf_ctx.idata = ovf_batch;
     expect_invalid("fwd overflow batch", ovf_ctx, false, "overflow");
@@ -1700,41 +1784,40 @@ static void test_structured_free_kernel() {
 static void test_offset_multiplier_validation() {
   using namespace stanli;
   const double inf = std::numeric_limits<double>::infinity();
-  const auto expect_om_throws = [&](const char* label,
-                                    const std::vector<double>& mu,
-                                    const std::vector<double>& sg,
-                                    uint8_t eigen, int rows,
-                                    const char* substr) {
-    TransformCall tr;
-    tr.kind = CallableTransformKind::OffsetMultiplier;
-    tr.direction = TransformDirection::Constrain;
-    tr.n_in = 3;
-    tr.eigen = eigen;
-    tr.rows = rows;
-    const int n = static_cast<int>(std::max(mu.size(), sg.size()));
-    tr.in[0] = 0;
-    tr.in_len[0] = n;
-    tr.in[1] = n;
-    tr.in_len[1] = static_cast<int>(mu.size());
-    tr.in[2] = n + tr.in_len[1];
-    tr.in_len[2] = static_cast<int>(sg.size());
-    tr.out = tr.in[2] + tr.in_len[2];
-    tr.out_len = n;
-    tr.jac = tr.out + n;
-    std::vector<double> reg(static_cast<size_t>(tr.jac + 1), 0.0);
-    std::copy(mu.begin(), mu.end(), reg.begin() + tr.in[1]);
-    std::copy(sg.begin(), sg.end(), reg.begin() + tr.in[2]);
-    bool threw = false;
-    std::string msg;
-    try {
-      run_transform_call(tr, reg.data());
-    } catch (const std::domain_error& e) {
-      threw = true;
-      msg = e.what();
-    }
-    expect_true(std::string("om throws ") + label,
-                threw && msg.find(substr) != std::string::npos);
-  };
+  const auto expect_om_throws =
+      [&](const char* label, const std::vector<double>& mu,
+          const std::vector<double>& sg, uint8_t eigen, int rows,
+          const char* substr) {
+        TransformCall tr;
+        tr.kind = CallableTransformKind::OffsetMultiplier;
+        tr.direction = TransformDirection::Constrain;
+        tr.n_in = 3;
+        tr.eigen = eigen;
+        tr.rows = rows;
+        const int n = static_cast<int>(std::max(mu.size(), sg.size()));
+        tr.in[0] = 0;
+        tr.in_len[0] = n;
+        tr.in[1] = n;
+        tr.in_len[1] = static_cast<int>(mu.size());
+        tr.in[2] = n + tr.in_len[1];
+        tr.in_len[2] = static_cast<int>(sg.size());
+        tr.out = tr.in[2] + tr.in_len[2];
+        tr.out_len = n;
+        tr.jac = tr.out + n;
+        std::vector<double> reg(static_cast<size_t>(tr.jac + 1), 0.0);
+        std::copy(mu.begin(), mu.end(), reg.begin() + tr.in[1]);
+        std::copy(sg.begin(), sg.end(), reg.begin() + tr.in[2]);
+        bool threw = false;
+        std::string msg;
+        try {
+          run_transform_call(tr, reg.data());
+        } catch (const std::domain_error& e) {
+          threw = true;
+          msg = e.what();
+        }
+        expect_true(std::string("om throws ") + label,
+                    threw && msg.find(substr) != std::string::npos);
+      };
   expect_om_throws("scalar inf offset", {inf}, {1.0}, 0, 0, "offset");
   expect_om_throws("scalar zero mult", {0.0}, {0.0}, 0, 0, "multiplier");
   expect_om_throws("vec bad offset", {0.0, inf}, {1.0, 1.0}, 1, 0, "offset[2]");

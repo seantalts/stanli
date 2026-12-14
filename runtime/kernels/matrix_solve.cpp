@@ -473,14 +473,14 @@ void register_solve_kernels() {
   register_kernel(OP_MDIVIDE_RIGHT,
                   Kernel{solve_fwd<false>, solve_bwd<false>, nullptr, nullptr,
                          solve_primal_reads<false>});
-  register_kernel(OP_MDIVIDE_LEFT_SPD,
-                  Kernel{solve_fwd<true, SolveKind::Spd>,
-                         solve_bwd<true, SolveKind::Spd>, nullptr, nullptr,
-                         solve_primal_reads<true>});
-  register_kernel(OP_MDIVIDE_RIGHT_SPD,
-                  Kernel{solve_fwd<false, SolveKind::Spd>,
-                         solve_bwd<false, SolveKind::Spd>, nullptr, nullptr,
-                         solve_primal_reads<false>});
+  register_kernel(
+      OP_MDIVIDE_LEFT_SPD,
+      Kernel{solve_fwd<true, SolveKind::Spd>, solve_bwd<true, SolveKind::Spd>,
+             nullptr, nullptr, solve_primal_reads<true>});
+  register_kernel(
+      OP_MDIVIDE_RIGHT_SPD,
+      Kernel{solve_fwd<false, SolveKind::Spd>, solve_bwd<false, SolveKind::Spd>,
+             nullptr, nullptr, solve_primal_reads<false>});
   register_kernel(OP_MDIVIDE_LEFT_TRI_LOW,
                   Kernel{solve_fwd<true, SolveKind::TriLow>,
                          solve_bwd<true, SolveKind::TriLow>, nullptr, nullptr,

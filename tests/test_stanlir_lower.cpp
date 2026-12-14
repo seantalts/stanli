@@ -486,7 +486,6 @@ void test_loops() {
   }
 }
 
-
 // Covers refusal handling after removing all thread_local state:
 // 1. Nested rolled-loop with an inner int-loop whose mutated integer is used
 //    as a declaration extent: inner int-loop unrolls locally while outer loop
@@ -524,11 +523,9 @@ void test_model_loop_refusal_no_tls() {
   // Case 1: nested rolled loop + inner int-loop unrolling.
   auto make_nested_int_loop = []() {
     return std::vector<Stmt>{
-        decl("s", "SReal"),
-        assign("s", lit_real(0)),
+        decl("s", "SReal"), assign("s", lit_real(0)),
         for_("n", lit_int(1), lit_int(3),
-             {decl("c", "SInt"),
-              assign("c", lit_int(0)),
+             {decl("c", "SInt"), assign("c", lit_int(0)),
               for_("i", lit_int(1), lit_int(4),
                    {assign("c",
                            fun("Plus__", {var("c", kInt), lit_int(1)}, kInt))}),
@@ -560,10 +557,9 @@ void test_model_loop_refusal_no_tls() {
     cond.unsized = kInt;
     cond.data_only = true;
     Expr choice = make_ternary(cond, lit_int(2), lit_int(3));
-    return std::vector<Stmt>{
-        for_("i", lit_int(1), lit_int(3),
-             {target(fun("sum",
-                         {fun("rep_vector", {var("x"), choice}, kVec)}))})};
+    return std::vector<Stmt>{for_(
+        "i", lit_int(1), lit_int(3),
+        {target(fun("sum", {fun("rep_vector", {var("x"), choice}, kVec)}))})};
   };
   {
     ModelPasses passes;
@@ -620,19 +616,17 @@ void test_model_loop_refusal_no_tls() {
     cond.data_only = true;
     Expr choice = make_ternary(cond, lit_int(2), lit_int(3));
     return std::vector<Stmt>{
-        decl("s", "SReal"),
-        assign("s", lit_real(0)),
+        decl("s", "SReal"), assign("s", lit_real(0)),
         for_("n", lit_int(1), lit_int(3),
-             {decl("c", "SInt"),
-              assign("c", lit_int(0)),
+             {decl("c", "SInt"), assign("c", lit_int(0)),
               for_("i", lit_int(1), lit_int(3),
-                   {assign("c", fun("Plus__", {var("c", kInt), lit_int(1)},
-                                    kInt))}),
+                   {assign("c",
+                           fun("Plus__", {var("c", kInt), lit_int(1)}, kInt))}),
               decl("v", "SVector", {var("c", kInt)}),
               assign("v", fun("rep_vector", {var("x"), var("c", kInt)}, kVec)),
               assign("s", add(var("s"), fun("sum", {var("v", kVec)}))),
-              target(fun("sum",
-                         {fun("rep_vector", {var("x"), choice}, kVec)}))}),
+              target(
+                  fun("sum", {fun("rep_vector", {var("x"), choice}, kVec)}))}),
         target(var("s"))};
   };
   {
@@ -663,8 +657,7 @@ void test_model_loop_refusal_no_tls() {
   helper_fn.arg_data_only = {false, true};
   helper_fn.results = {kReal};
   helper_fn.body = {
-      decl("c", "SInt"),
-      assign("c", lit_int(0)),
+      decl("c", "SInt"), assign("c", lit_int(0)),
       for_("i", lit_int(1), lit_int(3),
            {assign("c", fun("Plus__", {var("c", kInt), lit_int(1)}, kInt))}),
       if_(cmp("Greater__", var("use_extent", kInt, true), lit_int(0)),
@@ -729,16 +722,14 @@ void test_model_loop_refusal_no_tls() {
     cond.unsized = kInt;
     cond.data_only = true;
     Expr choice = make_ternary(cond, lit_int(2), lit_int(3));
-    return std::vector<Stmt>{
-        for_("n", lit_int(1), lit_int(3),
-             {decl("k", "SInt"),
-              assign("k", lit_int(0)),
-              while_(cmp("Less__", var("k", kInt), var("n", kInt)),
-                     {target(fun("sum",
-                                 {fun("rep_vector", {var("x"), choice},
-                                      kVec)})),
-                      assign("k", fun("Plus__", {var("k", kInt), lit_int(1)},
-                                      kInt))})})};
+    return std::vector<Stmt>{for_(
+        "n", lit_int(1), lit_int(3),
+        {decl("k", "SInt"), assign("k", lit_int(0)),
+         while_(
+             cmp("Less__", var("k", kInt), var("n", kInt)),
+             {target(fun("sum", {fun("rep_vector", {var("x"), choice}, kVec)})),
+              assign("k",
+                     fun("Plus__", {var("k", kInt), lit_int(1)}, kInt))})})};
   };
   {
     ModelPasses passes;
@@ -766,17 +757,15 @@ void test_model_loop_refusal_no_tls() {
   rec_fn.arg_data_only = {false, true};
   rec_fn.results = {kReal};
   rec_fn.body = {
-      decl("s", "SReal"),
-      assign("s", lit_real(0)),
+      decl("s", "SReal"), assign("s", lit_real(0)),
       for_("i", lit_int(1), lit_int(2),
            {if_(cmp("Greater__", var("d", kInt, true), lit_int(0)),
-                {assign("s",
-                        add(var("s"),
-                            fun("rec_loop",
-                                {var("x"),
-                                 fun("Minus__", {var("d", kInt), lit_int(1)},
-                                     kInt)},
-                                kReal, Expr::Lib::UserDefined)))},
+                {assign("s", add(var("s"),
+                                 fun("rec_loop",
+                                     {var("x"),
+                                      fun("Minus__",
+                                          {var("d", kInt), lit_int(1)}, kInt)},
+                                     kReal, Expr::Lib::UserDefined)))},
                 {decl("v", "SVector",
                       {fun("Plus__", {var("i", kInt), lit_int(0)}, kInt)}),
                  assign("v",
@@ -792,9 +781,8 @@ void test_model_loop_refusal_no_tls() {
     passes.enabled = false;
     MirIslandOptions o = make_x_opts();
     o.funs = &rec_funs;
-    std::vector<Stmt> body = {
-        target(fun("rec_loop", {var("x"), lit_int(1)}, kReal,
-                   Expr::Lib::UserDefined))};
+    std::vector<Stmt> body = {target(fun("rec_loop", {var("x"), lit_int(1)},
+                                         kReal, Expr::Lib::UserDefined))};
     Island is;
     is.res = lower_mir_model(body, o, passes);
     is.values = {{"x", {0.4}}};
@@ -829,12 +817,10 @@ void test_model_loop_refusal_no_tls() {
         const int mode = (tid + iter) % 6;
         if (mode == 0) {
           auto res = lower_mir_model(make_nested_int_loop(), o, passes);
-          if (!res.ok || count_fors(*res.program->module) < 1)
-            ++thread_errors;
+          if (!res.ok || count_fors(*res.program->module) < 1) ++thread_errors;
         } else if (mode == 1) {
           auto res = lower_mir_model(make_multi_local_retry(), o, passes);
-          if (!res.ok || count_fors(*res.program->module) < 1)
-            ++thread_errors;
+          if (!res.ok || count_fors(*res.program->module) < 1) ++thread_errors;
         } else if (mode == 2) {
           auto res = lower_mir_model(make_repeated_callee(), o, passes);
           if (!res.ok) ++thread_errors;
@@ -843,13 +829,11 @@ void test_model_loop_refusal_no_tls() {
           if (!res.ok) ++thread_errors;
         } else if (mode == 4) {
           auto res = lower_mir_model(make_outer_int_loop(), o, passes);
-          if (!res.ok || count_fors(*res.program->module) != 0)
-            ++thread_errors;
+          if (!res.ok || count_fors(*res.program->module) != 0) ++thread_errors;
         } else {
           // Genuine refusal unwinding through an active rolled loop.
-          std::vector<Stmt> bad = {
-              for_("i", lit_int(1), lit_int(3),
-                   {assign("no_such_var", var("x"))})};
+          std::vector<Stmt> bad = {for_("i", lit_int(1), lit_int(3),
+                                        {assign("no_such_var", var("x"))})};
           auto res = lower_mir_model(bad, o, passes);
           if (res.ok) ++thread_errors;
         }

@@ -13893,10 +13893,10 @@ void test_inline_value_returning_vec_stdlib() {
             const ValueId cond = b.cmp(CmpOp::Eq, f, b.constant_i32(1));
             const ValueId xi_raw =
                 b.emit1(OpKind::Extract, 0, {x, iv}, Type::scalar(Elem::F64));
-            const ValueId xi = b.binary(
-                BinaryOp::Fmin,
-                b.binary(BinaryOp::Fmax, xi_raw, b.constant(-1e20)),
-                b.constant(1e20));
+            const ValueId xi =
+                b.binary(BinaryOp::Fmin,
+                         b.binary(BinaryOp::Fmax, xi_raw, b.constant(-1e20)),
+                         b.constant(1e20));
             // Heavy op gated by Stage::Data cond so partition triggers.
             const ValueId a = b.binary(BinaryOp::Add, xi,
                                        b.unary(UnaryOp::Log, b.constant(1.0)));
@@ -15071,9 +15071,8 @@ void test_unified_loop_data_eval() {
           const ValueId one = b.constant(1.0);
           b.for_loop(b.constant_i32(5), b.constant_i32(24), {},
                      [&](ValueId iv, const std::vector<ValueId>&) {
-                       const ValueId yi =
-                           b.emit1(OpKind::Extract, 0, {y, iv}, Type::scalar(),
-                                   0, 0, 0u);
+                       const ValueId yi = b.emit1(OpKind::Extract, 0, {y, iv},
+                                                  Type::scalar(), 0, 0, 0u);
                        const ValueId ti =
                            b.emit1(OpKind::Extract, 0, {theta, iv},
                                    Type::scalar(), 0, 0, 0u);
@@ -15135,9 +15134,8 @@ void test_unified_loop_data_eval() {
                        const ValueId idx = b.emit1(
                            OpKind::Binary, (uint16_t)BinaryOp::Add, {iv, ten},
                            Type::scalar(Elem::I32), 0, 0, 0u);
-                       const ValueId yi =
-                           b.emit1(OpKind::Extract, 0, {y, idx}, Type::scalar(),
-                                   0, 0, 0u);
+                       const ValueId yi = b.emit1(OpKind::Extract, 0, {y, idx},
+                                                  Type::scalar(), 0, 0, 0u);
                        const ValueId ti =
                            b.emit1(OpKind::Extract, 0, {theta, idx},
                                    Type::scalar(), 0, 0, 0u);
@@ -15174,9 +15172,8 @@ void test_unified_loop_data_eval() {
           const ValueId one = b.constant(1.0);
           b.for_loop(b.constant_i32(5), b.constant_i32(3), {},
                      [&](ValueId iv, const std::vector<ValueId>&) {
-                       const ValueId yi =
-                           b.emit1(OpKind::Extract, 0, {y, iv}, Type::scalar(),
-                                   0, 0, 0u);
+                       const ValueId yi = b.emit1(OpKind::Extract, 0, {y, iv},
+                                                  Type::scalar(), 0, 0, 0u);
                        const ValueId ti =
                            b.emit1(OpKind::Extract, 0, {theta, iv},
                                    Type::scalar(), 0, 0, 0u);
@@ -15217,9 +15214,8 @@ void test_unified_loop_data_eval() {
           const ValueId one = b.constant(1.0);
           b.for_loop(b.constant_i32(3), b.constant_i32(22), {},
                      [&](ValueId iv, const std::vector<ValueId>&) {
-                       const ValueId yi =
-                           b.emit1(OpKind::Extract, 0, {y, iv}, Type::scalar(),
-                                   0, 0, 0u);
+                       const ValueId yi = b.emit1(OpKind::Extract, 0, {y, iv},
+                                                  Type::scalar(), 0, 0, 0u);
                        const ValueId ti =
                            b.emit1(OpKind::Extract, 0, {theta, iv},
                                    Type::scalar(), 0, 0, 0u);
@@ -15248,9 +15244,8 @@ void test_unified_loop_data_eval() {
           const ValueId one = b.constant(1.0);
           b.for_loop(b.constant_i32(0), b.constant_i32(19), {},
                      [&](ValueId iv, const std::vector<ValueId>&) {
-                       const ValueId yi =
-                           b.emit1(OpKind::Extract, 0, {y, iv}, Type::scalar(),
-                                   0, 0, 0u);
+                       const ValueId yi = b.emit1(OpKind::Extract, 0, {y, iv},
+                                                  Type::scalar(), 0, 0, 0u);
                        const ValueId ti =
                            b.emit1(OpKind::Extract, 0, {theta, iv},
                                    Type::scalar(), 0, 0, 0u);
@@ -15301,9 +15296,8 @@ void test_unified_loop_data_eval() {
             const ValueId one = b.constant(1.0);
             b.for_loop(b.constant_i32(3), b.constant_i32(22), {},
                        [&](ValueId iv, const std::vector<ValueId>&) {
-                         const ValueId yi =
-                             b.emit1(OpKind::Extract, 0, {y, iv},
-                                     Type::scalar(), 0, 0, 0u);
+                         const ValueId yi = b.emit1(OpKind::Extract, 0, {y, iv},
+                                                    Type::scalar(), 0, 0, 0u);
                          const ValueId ti =
                              b.emit1(OpKind::Extract, 0, {theta, iv},
                                      Type::scalar(), 0, 0, 0u);
@@ -15319,11 +15313,10 @@ void test_unified_loop_data_eval() {
                        });
           },
           all_one);
-      expect_count(
-          "unified uniform eager unflagged Log1m NOT folded",
-          pass_partition_data_select_loops(uni_unflagged.m, uni_unflagged.fn,
-                                           PassOptions{}),
-          0);
+      expect_count("unified uniform eager unflagged Log1m NOT folded",
+                   pass_partition_data_select_loops(
+                       uni_unflagged.m, uni_unflagged.fn, PassOptions{}),
+                   0);
     }
 
     // 2e: mixed-predicate eager Select where Log1m(Select(c, ti, 0)) throws
@@ -15337,17 +15330,16 @@ void test_unified_loop_data_eval() {
             const ValueId zero = b.constant(0.0);
             b.for_loop(b.constant_i32(3), b.constant_i32(22), {},
                        [&](ValueId iv, const std::vector<ValueId>&) {
-                         const ValueId yi =
-                             b.emit1(OpKind::Extract, 0, {y, iv},
-                                     Type::scalar(), 0, 0, 0u);
+                         const ValueId yi = b.emit1(OpKind::Extract, 0, {y, iv},
+                                                    Type::scalar(), 0, 0, 0u);
                          const ValueId ti =
                              b.emit1(OpKind::Extract, 0, {theta, iv},
                                      Type::scalar(), 0, 0, 0u);
                          const ValueId cond = b.cmp(CmpOp::Eq, yi, one);
                          const ValueId log1m_in = b.select(cond, ti, zero);
-                         const ValueId t_bad = b.emit1(
-                             OpKind::Unary, (uint16_t)UnaryOp::Log1m,
-                             {log1m_in}, Type::scalar(), 0, 0, 0u);
+                         const ValueId t_bad =
+                             b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m,
+                                     {log1m_in}, Type::scalar(), 0, 0, 0u);
                          const ValueId t_ok =
                              b.emit1(OpKind::Unary, (uint16_t)UnaryOp::InvLogit,
                                      {ti}, Type::scalar(), 0, 0, 0u);
@@ -15356,11 +15348,10 @@ void test_unified_loop_data_eval() {
                        });
           },
           mixed_y);
-      expect_count(
-          "unified mixed eager asymmetric unflagged Log1m NOT split",
-          pass_partition_data_select_loops(mixed_asym.m, mixed_asym.fn,
-                                           PassOptions{}),
-          0);
+      expect_count("unified mixed eager asymmetric unflagged Log1m NOT split",
+                   pass_partition_data_select_loops(mixed_asym.m, mixed_asym.fn,
+                                                    PassOptions{}),
+                   0);
     }
 
     // 2c: dual-throwing uniform-true predicate folds in-place (1 loop).
@@ -15373,9 +15364,8 @@ void test_unified_loop_data_eval() {
           const ValueId one = b.constant(1.0);
           b.for_loop(b.constant_i32(3), b.constant_i32(22), {},
                      [&](ValueId iv, const std::vector<ValueId>&) {
-                       const ValueId yi =
-                           b.emit1(OpKind::Extract, 0, {y, iv}, Type::scalar(),
-                                   0, 0, 0u);
+                       const ValueId yi = b.emit1(OpKind::Extract, 0, {y, iv},
+                                                  Type::scalar(), 0, 0, 0u);
                        const ValueId ti =
                            b.emit1(OpKind::Extract, 0, {theta, iv},
                                    Type::scalar(), 0, 0, 0u);
@@ -15418,9 +15408,8 @@ void test_unified_loop_data_eval() {
           const ValueId one = b.constant(1.0);
           b.for_loop(b.constant_i32(0), b.constant_i32(19), {},
                      [&](ValueId iv, const std::vector<ValueId>&) {
-                       const ValueId yi =
-                           b.emit1(OpKind::Extract, 0, {y, iv}, Type::scalar(),
-                                   0, 0, 0u);
+                       const ValueId yi = b.emit1(OpKind::Extract, 0, {y, iv},
+                                                  Type::scalar(), 0, 0, 0u);
                        const ValueId cond = b.cmp(CmpOp::Eq, yi, one);
                        const ValueId pos =
                            b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Exp, {x},
@@ -15433,10 +15422,9 @@ void test_unified_loop_data_eval() {
                      });
         },
         alt_y);
-    expect_count("unified alternating unbounded sum NOT split",
-                 pass_partition_data_select_loops(alt_p.m, alt_p.fn,
-                                                  PassOptions{}),
-                 0);
+    expect_count(
+        "unified alternating unbounded sum NOT split",
+        pass_partition_data_select_loops(alt_p.m, alt_p.fn, PassOptions{}), 0);
   }
 
   // 4. +/-Inf trip-0 sign preservation in pass_fold_loop_target_terms:
@@ -15453,9 +15441,8 @@ void test_unified_loop_data_eval() {
           const ValueId zero = b.constant(0.0);
           b.for_loop(b.constant_i32(0), b.constant_i32(3), {},
                      [&](ValueId iv, const std::vector<ValueId>&) {
-                       const ValueId yi =
-                           b.emit1(OpKind::Extract, 0, {y, iv}, Type::scalar(),
-                                   0, 0, 0u);
+                       const ValueId yi = b.emit1(OpKind::Extract, 0, {y, iv},
+                                                  Type::scalar(), 0, 0, 0u);
                        const ValueId cond = b.cmp(CmpOp::Eq, yi, one);
                        b.target_add(b.select(cond, lt, zero));
                        return std::vector<ValueId>{};
@@ -15489,9 +15476,8 @@ void test_unified_loop_data_eval() {
                      [&](ValueId iv, const std::vector<ValueId>&) {
                        loop_iv = iv;
                        loop_body = b.current_region();
-                       const ValueId yi =
-                           b.emit1(OpKind::Extract, 0, {y, iv}, Type::scalar(),
-                                   0, 0, 0u);
+                       const ValueId yi = b.emit1(OpKind::Extract, 0, {y, iv},
+                                                  Type::scalar(), 0, 0, 0u);
                        root1 = b.binary(BinaryOp::Add, yi, s2);
                        root2 = b.binary(BinaryOp::Sub, yi, s2);
                        b.target_add(b.binary(BinaryOp::Mul, root1, theta));
@@ -15524,25 +15510,23 @@ void test_unified_loop_data_eval() {
         [&](Builder& b) {
           const ValueId y = b.data(Type::vec(4), 0);
           const ValueId theta = b.param(Type::scalar(), true, true);
-          b.for_loop(b.constant_i32(0), b.constant_i32(3), {},
-                     [&](ValueId outer_iv, const std::vector<ValueId>&) {
-                       b.for_loop(b.constant_i32(0), b.constant_i32(3), {},
-                                  [&](ValueId iv, const std::vector<ValueId>&) {
-                                    inner_iv = iv;
-                                    inner_body = b.current_region();
-                                    const ValueId yi =
-                                        b.emit1(OpKind::Extract, 0, {y, iv},
-                                                Type::scalar(), 0, 0, 0u);
-                                    const ValueId o_f64 =
-                                        b.cast(CastOp::ToF64, outer_iv);
-                                    nested_root =
-                                        b.binary(BinaryOp::Add, yi, o_f64);
-                                    b.target_add(b.binary(BinaryOp::Mul,
-                                                          nested_root, theta));
-                                    return std::vector<ValueId>{};
-                                  });
-                       return std::vector<ValueId>{};
-                     });
+          b.for_loop(
+              b.constant_i32(0), b.constant_i32(3), {},
+              [&](ValueId outer_iv, const std::vector<ValueId>&) {
+                b.for_loop(
+                    b.constant_i32(0), b.constant_i32(3), {},
+                    [&](ValueId iv, const std::vector<ValueId>&) {
+                      inner_iv = iv;
+                      inner_body = b.current_region();
+                      const ValueId yi = b.emit1(OpKind::Extract, 0, {y, iv},
+                                                 Type::scalar(), 0, 0, 0u);
+                      const ValueId o_f64 = b.cast(CastOp::ToF64, outer_iv);
+                      nested_root = b.binary(BinaryOp::Add, yi, o_f64);
+                      b.target_add(b.binary(BinaryOp::Mul, nested_root, theta));
+                      return std::vector<ValueId>{};
+                    });
+                return std::vector<ValueId>{};
+              });
         },
         y_data);
     const pass_detail::FnInfo In = pass_detail::analyze(p_nest.m, p_nest.fn);
@@ -15551,9 +15535,9 @@ void test_unified_loop_data_eval() {
     pass_detail::LoopDataSliceEvaluator evn(p_nest.m, p_nest.fn, In, sn,
                                             PassOptions{}, &bn);
     pass_detail::LoopDataSlice nslice;
-    expect_true("unified nested enclosing-IV slice declines",
-                !evn.collect_slice({nested_root}, inner_body, inner_iv,
-                                   &nslice));
+    expect_true(
+        "unified nested enclosing-IV slice declines",
+        !evn.collect_slice({nested_root}, inner_body, inner_iv, &nslice));
     evn.reset();
 
     // 5c: Exhausted budget & Recorder debit accounting.
@@ -15563,9 +15547,8 @@ void test_unified_loop_data_eval() {
           const ValueId theta = b.param(Type::scalar(), true, true);
           b.for_loop(b.constant_i32(0), b.constant_i32(3), {},
                      [&](ValueId iv, const std::vector<ValueId>&) {
-                       const ValueId yi =
-                           b.emit1(OpKind::Extract, 0, {y, iv}, Type::scalar(),
-                                   0, 0, 0u);
+                       const ValueId yi = b.emit1(OpKind::Extract, 0, {y, iv},
+                                                  Type::scalar(), 0, 0, 0u);
                        const ValueId ly = b.unary(UnaryOp::Lgamma, yi);
                        b.target_add(b.binary(BinaryOp::Mul, ly, theta));
                        return std::vector<ValueId>{};
@@ -15579,11 +15562,10 @@ void test_unified_loop_data_eval() {
                  pass_loop_data_hoist_and_spec(p1.m, p1.fn, opt, nullptr,
                                                &tbl_bytes, &exhausted_evals),
                  0);
-    expect_count(
-        "unified exhausted evals fold_loop_target_terms",
-        pass_fold_loop_target_terms(p1.m, p1.fn, opt, nullptr,
-                                    &exhausted_evals),
-        0);
+    expect_count("unified exhausted evals fold_loop_target_terms",
+                 pass_fold_loop_target_terms(p1.m, p1.fn, opt, nullptr,
+                                             &exhausted_evals),
+                 0);
 
     Prog p2 = p1;
     int64_t near_cap_bytes = (int64_t{4} << 20) - 8;

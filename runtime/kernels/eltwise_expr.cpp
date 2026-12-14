@@ -917,8 +917,8 @@ void register_eltwise_kernels() {
   register_kernel(
       OP_MUL, Kernel{mul_fwd, mul_bwd, nullptr, nullptr,
                      backward_reads_bilinear, adj_overwrite_binary_broadcast});
-  register_kernel(
-      OP_DIV, Kernel{div_fwd, div_bwd, nullptr, nullptr, div_primal_reads});
+  register_kernel(OP_DIV,
+                  Kernel{div_fwd, div_bwd, nullptr, nullptr, div_primal_reads});
   register_kernel(OP_POW, Kernel{pow_fwd, pow_bwd, nullptr});
   register_kernel(OP_POW_INT,
                   Kernel{pow_int_fwd, pow_int_bwd, nullptr, nullptr,
@@ -942,9 +942,9 @@ void register_eltwise_kernels() {
                                        nullptr, backward_reads_none});
   register_kernel(OP_ORDERING, Kernel{ordering_fwd, ordering_bwd, nullptr,
                                       nullptr, backward_reads_none});
-  register_kernel(
-      OP_LOGV, Kernel{logv_fwd, logv_bwd, nullptr, nullptr,
-                      backward_reads_in0_only, adj_overwrite_unary});
+  register_kernel(OP_LOGV,
+                  Kernel{logv_fwd, logv_bwd, nullptr, nullptr,
+                         backward_reads_in0_only, adj_overwrite_unary});
   register_kernel(OP_INV_LOGIT, Kernel{invlogit_fwd, invlogit_bwd, nullptr,
                                        nullptr, nullptr, adj_overwrite_unary});
   register_kernel(OP_SQRT,

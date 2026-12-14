@@ -3670,10 +3670,9 @@ BackwardPrimalReads quad_form_primal_reads(uint8_t variant, uint8_t in_active,
                                            int n_in) {
   (void)variant;
   if (n_in != 2) return BackwardPrimalReads{};
-  return BackwardPrimalReads{
-      static_cast<uint8_t>(((in_active & 2u) ? 3u : 0u) |
-                           ((in_active & 1u) ? 2u : 0u)),
-      0};
+  return BackwardPrimalReads{static_cast<uint8_t>(((in_active & 2u) ? 3u : 0u) |
+                                                  ((in_active & 1u) ? 2u : 0u)),
+                             0};
 }
 
 }  // namespace

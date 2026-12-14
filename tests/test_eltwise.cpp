@@ -1464,7 +1464,6 @@ void test_extrema_rule_is_not_the_label() {
   }
 }
 
-
 // Contract test: every registered kernel advertising Kernel::adj_overwrite must
 // honor kCtxAdjOverwrite by overwriting NaN-poisoned in_adj buffers with exact,
 // finite gradients matching a zero-initialized accumulation pass.
@@ -1561,12 +1560,12 @@ void test_kernel_adj_overwrite_contracts() {
         if (op == OP_ADD) {
           int64_t lens[2] = {4, 4};
           int64_t wlen = -1;
-          expect_true("OP_ADD transpose-right rejects adj_overwrite",
-                      !k->adj_overwrite(kAddTransposeRight, 0, 4, 4, lens, 2,
-                                        &wlen));
-          expect_true("OP_ADD transpose-left rejects adj_overwrite",
-                      !k->adj_overwrite(kAddTransposeLeft, 1, 4, 4, lens, 2,
-                                        &wlen));
+          expect_true(
+              "OP_ADD transpose-right rejects adj_overwrite",
+              !k->adj_overwrite(kAddTransposeRight, 0, 4, 4, lens, 2, &wlen));
+          expect_true(
+              "OP_ADD transpose-left rejects adj_overwrite",
+              !k->adj_overwrite(kAddTransposeLeft, 1, 4, 4, lens, 2, &wlen));
         }
         break;
       case OP_DOT: {
@@ -1610,12 +1609,12 @@ void test_kernel_adj_overwrite_contracts() {
       case OP_POW_INT:
         for (uint8_t v = 0; v <= 5; ++v) {
           const bool scalar_e = (v & 1u) != 0;
-          verify_case(OP_POW_INT,
-                      scalar_e ? "OP_POW_INT scalar exp" : "OP_POW_INT vec exp",
-                      v, {{0.5, 1.5, -2.0, 3.0}}, 4, {0.5, -1.5, 2.0, 0.25},
-                      scalar_e ? std::vector<int>{3}
-                               : std::vector<int>{0, 1, 2, 3},
-                      0, 0x1);
+          verify_case(
+              OP_POW_INT,
+              scalar_e ? "OP_POW_INT scalar exp" : "OP_POW_INT vec exp", v,
+              {{0.5, 1.5, -2.0, 3.0}}, 4, {0.5, -1.5, 2.0, 0.25},
+              scalar_e ? std::vector<int>{3} : std::vector<int>{0, 1, 2, 3}, 0,
+              0x1);
         }
         break;
       case OP_CATEGORICAL_LOGIT_GLM_LPMF: {
@@ -1660,9 +1659,9 @@ void test_kernel_adj_overwrite_contracts() {
         break;
       }
       default:
-        expect_true(std::string("untested adj_overwrite kernel: ") +
-                        opcode_name(op),
-                    false);
+        expect_true(
+            std::string("untested adj_overwrite kernel: ") + opcode_name(op),
+            false);
         break;
     }
   }

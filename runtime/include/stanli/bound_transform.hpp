@@ -505,9 +505,9 @@ inline void offset_multiplier_backward(const Args& c, const Adjoints& d) {
 }
 
 template <typename T>
-inline void check_offset_multiplier(const T* mu, int64_t mu_len,
-                                    const T* sigma, int64_t sigma_len,
-                                    int64_t rows, bool name_elements = true) {
+inline void check_offset_multiplier(const T* mu, int64_t mu_len, const T* sigma,
+                                    int64_t sigma_len, int64_t rows,
+                                    bool name_elements = true) {
   static constexpr const char* function = "offset_multiplier_constrain";
   for (int64_t i = 0; i < mu_len; ++i) {
     const double v = stan::math::value_of(mu[i]);
@@ -549,15 +549,13 @@ struct Shape {
 };
 
 template <CallableTransformKind K, bool IsMatrix = false>
-constexpr bool kMatrixRaw =
-    K == CallableTransformKind::StochasticColumn ||
-    K == CallableTransformKind::StochasticRow ||
-    (K == CallableTransformKind::SumToZero && IsMatrix);
+constexpr bool kMatrixRaw = K == CallableTransformKind::StochasticColumn ||
+                            K == CallableTransformKind::StochasticRow ||
+                            (K == CallableTransformKind::SumToZero && IsMatrix);
 
 template <CallableTransformKind K, bool IsMatrix = false>
 constexpr bool kMatrixCon =
-    kMatrixRaw<K, IsMatrix> ||
-    K == CallableTransformKind::CholeskyFactorCorr ||
+    kMatrixRaw<K, IsMatrix> || K == CallableTransformKind::CholeskyFactorCorr ||
     K == CallableTransformKind::CorrMatrix ||
     K == CallableTransformKind::CovMatrix ||
     K == CallableTransformKind::CholeskyFactorCov;
@@ -667,11 +665,11 @@ inline void constrain_span(CallableTransformKind kind, const Shape& s,
     }
   };
   switch (kind) {
-#define STANLI_CONSTRAIN_CASE(K)                                 \
-  case CallableTransformKind::K:                                 \
-    run(std::integral_constant<CallableTransformKind,            \
-                               CallableTransformKind::K>{},      \
-        std::false_type{});                                      \
+#define STANLI_CONSTRAIN_CASE(K)                            \
+  case CallableTransformKind::K:                            \
+    run(std::integral_constant<CallableTransformKind,       \
+                               CallableTransformKind::K>{}, \
+        std::false_type{});                                 \
     break
     STANLI_CONSTRAIN_CASE(Ordered);
     STANLI_CONSTRAIN_CASE(PositiveOrdered);
@@ -687,11 +685,11 @@ inline void constrain_span(CallableTransformKind kind, const Shape& s,
                                    CallableTransformKind::SumToZero>{},
             std::false_type{});
       break;
-    STANLI_CONSTRAIN_CASE(StochasticColumn);
-    STANLI_CONSTRAIN_CASE(StochasticRow);
-    STANLI_CONSTRAIN_CASE(CholeskyFactorCorr);
-    STANLI_CONSTRAIN_CASE(CorrMatrix);
-    STANLI_CONSTRAIN_CASE(CovMatrix);
+      STANLI_CONSTRAIN_CASE(StochasticColumn);
+      STANLI_CONSTRAIN_CASE(StochasticRow);
+      STANLI_CONSTRAIN_CASE(CholeskyFactorCorr);
+      STANLI_CONSTRAIN_CASE(CorrMatrix);
+      STANLI_CONSTRAIN_CASE(CovMatrix);
     default:
       run(std::integral_constant<CallableTransformKind,
                                  CallableTransformKind::CholeskyFactorCov>{},
@@ -710,10 +708,9 @@ inline void unconstrain_span(CallableTransformKind kind, const Shape& s,
   free_leaf_widths(kind, s, &inner_in, &free_len);
   const int64_t total_in = s.batch * inner_in;
   const int64_t total_out = s.batch * free_len;
-  const bool overlaps =
-      s.batch > 0 && total_in > 0 && total_out > 0 &&
-      std::less<const T*>{}(in, out + total_out) &&
-      std::less<const T*>{}(out, in + total_in);
+  const bool overlaps = s.batch > 0 && total_in > 0 && total_out > 0 &&
+                        std::less<const T*>{}(in, out + total_out) &&
+                        std::less<const T*>{}(out, in + total_in);
   std::vector<T> staged;
   T* dst = out;
   if (overlaps) {

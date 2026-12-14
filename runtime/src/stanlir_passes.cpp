@@ -6675,10 +6675,8 @@ static double bounded_max_abs_rec(const Module& m, const FnInfo& I, ValueId v,
       const auto y0 = yield_of(m, m.region(op.region_id(0)));
       const auto y1 = yield_of(m, m.region(op.region_id(1)));
       if (y0 && y1 && slot < y0->n_in && slot < y1->n_in) {
-        const double a =
-            bounded_max_abs_rec(m, I, m.in(*y0, slot), depth + 1);
-        const double c =
-            bounded_max_abs_rec(m, I, m.in(*y1, slot), depth + 1);
+        const double a = bounded_max_abs_rec(m, I, m.in(*y0, slot), depth + 1);
+        const double c = bounded_max_abs_rec(m, I, m.in(*y1, slot), depth + 1);
         return (std::isfinite(a) && std::isfinite(c)) ? std::max(a, c)
                                                       : INFINITY;
       }
@@ -6781,7 +6779,6 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
 
   vector<LoopPlan> plans;
   {
-
     for (OpId li : I.ops) {
       if (budget.eval_exhausted()) break;
       const Op loop = m.op(li);
@@ -7848,7 +7845,6 @@ int fold_bool_or_reduction_loops(Module& m, const PassOptions& /*opt*/,
   std::unordered_set<uint32_t> touched_parents;
 
   {
-
     for (OpId li : I.ops) {
       if (budget.eval_exhausted()) break;
       const Op loop = m.op(li);

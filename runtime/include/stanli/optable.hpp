@@ -928,10 +928,9 @@ constexpr BackwardPrimalReads backward_reads_bilinear(uint8_t variant,
                                                       int n_in) {
   (void)variant;
   if (n_in != 2) return BackwardPrimalReads{};
-  return BackwardPrimalReads{
-      static_cast<uint8_t>(((in_active & 1u) ? 2u : 0u) |
-                           ((in_active & 2u) ? 1u : 0u)),
-      0};
+  return BackwardPrimalReads{static_cast<uint8_t>(((in_active & 1u) ? 2u : 0u) |
+                                                  ((in_active & 2u) ? 1u : 0u)),
+                             0};
 }
 
 // Whether a backward kernel call with `variant` honors kCtxAdjOverwrite
