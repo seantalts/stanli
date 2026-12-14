@@ -22,15 +22,18 @@
 
 All timings were measured on <!--gen:benchmark_hardware-->Apple M3 Ultra<!--/gen-->.
 
-![Speed of every model, Stanli against CmdStan](benchmark-by-model.svg)
+![Distribution of speedup over CmdStan across all models](benchmark-by-model.svg)
 
 <a id="by-kind"></a>
 
 ![Speed by kind of model, Stanli against CmdStan](benchmark-by-category.svg)
 
-Both charts show the gradient speedup and the speedup of
+![Time saved per model, Stanli against CmdStan](benchmark-time-saved.svg)
+
+The first two charts show the gradient speedup and the speedup of
 [total sampling](#total-sampling-estimate), which adds each engine's setup
-time. Each model has one kind, listed in
+time; the third shows the wall-clock time won or lost per fit in seconds,
+minutes, or hours. Each model has one kind, listed in
 [`tools/model_categories.json`](../tools/model_categories.json). A kind with
 fewer than five measured models is shown under Other.
 

@@ -52,23 +52,58 @@ class RenderTests(unittest.TestCase):
         self.categories["unmeasured"] = "other"
         self.out = charts.render(self.rows, self.categories)
 
-    def test_both_charts_are_well_formed_and_repeatable(self):
-        self.assertEqual(sorted(self.out), ["benchmark-by-category.svg", "benchmark-by-model.svg"])
+    def test_all_three_charts_are_well_formed_and_repeatable(self):
+        self.assertEqual(
+            sorted(self.out),
+            ["benchmark-by-category.svg", "benchmark-by-model.svg", "benchmark-time-saved.svg"],
+        )
         for text in self.out.values():
             ET.fromstring(text)
         self.assertEqual(self.out, charts.render(self.rows, self.categories))
 
-    def test_by_model_draws_one_bar_per_measured_model_and_the_median(self):
-        root = ET.fromstring(self.out["benchmark-by-model.svg"])
-        bars = [e for e in root.iter("{http://www.w3.org/2000/svg}rect")
-                if e.get("class") == "grad" and e.get("rx") is None]
-        dots = [e for e in root.iter("{http://www.w3.org/2000/svg}circle")
-                if e.get("class") == "total" and e.get("r") == "1.7"]
-        self.assertEqual((len(bars), len(dots)), (10, 5))
-        self.assertIn("median gradient 1.45x", self.out["benchmark-by-model.svg"])
-        self.assertIn("median total sampling 22x", self.out["benchmark-by-model.svg"])
-        self.assertIn("faster in 5 of 10 models", self.out["benchmark-by-model.svg"])
-        self.assertIn("glm_4 6x", self.out["benchmark-by-model.svg"])
+    def test_by_model_draws_aligned_speedup_histograms_and_medians(self):
+        text = self.out["benchmark-by-model.svg"]
+        root = ET.fromstring(text)
+        grad_bars = [e for e in root.iter("{http://www.w3.org/2000/svg}rect")
+                     if e.get("class") == "grad" and e.get("rx") == "1.2"]
+        total_bars = [e for e in root.iter("{http://www.w3.org/2000/svg}rect")
+                      if e.get("class") == "total" and e.get("rx") == "1.2"]
+        self.assertGreater(len(grad_bars), 0)
+        self.assertGreater(len(total_bars), 0)
+        self.assertIn("median 1.45x", text)
+        self.assertIn("median 22x", text)
+        self.assertIn("5/10 faster", text)
+        self.assertIn("5/5 faster", text)
+        self.assertIn("glm_4 6x", text)
+
+    def test_time_saved_handles_wins_losses_and_setup_breakdown(self):
+        text = self.out["benchmark-time-saved.svg"]
+        self.assertIn("Faster on 5 of 5 models", text)
+        self.assertIn("median +21s saved", text)
+        mixed = [
+            {"model": "win_compile", "paired_speedup": "2",
+             "cmdstan_stanc_s": "0.5", "cmdstan_build_s": "4.5",
+             "stanli_compile_s": "0.01", "stanli_prep_s": "0.01",
+             "cmdstan_estimated_s": "5.2", "stanli_estimated_s": "0.12"},
+            {"model": "win_sample", "paired_speedup": "3",
+             "cmdstan_stanc_s": "0.5", "cmdstan_build_s": "2.5",
+             "stanli_compile_s": "0.02", "stanli_prep_s": "0.03",
+             "cmdstan_estimated_s": "93.0", "stanli_estimated_s": "30.05"},
+            {"model": "slow_model", "paired_speedup": "0.5",
+             "cmdstan_stanc_s": "0.5", "cmdstan_build_s": "1.0",
+             "stanli_compile_s": "0.1", "stanli_prep_s": "0.1",
+             "cmdstan_estimated_s": "10.0", "stanli_estimated_s": "22.0"},
+        ]
+        svg = charts.render_time_saved(mixed)
+        root = ET.fromstring(svg)
+        self.assertIn("Time lost (1)", svg)
+        self.assertIn("Mostly compile time saved (1)", svg)
+        self.assertIn("Mostly sampling time saved (1)", svg)
+        self.assertIn("2/3 faster", svg)
+        self.assertIn("1 slower", svg)
+        loss_bars = [e for e in root.iter("{http://www.w3.org/2000/svg}rect")
+                     if e.get("class") == "loss" and e.get("rx") == "1"]
+        self.assertEqual(len(loss_bars), 1)
 
     def test_by_category_orders_rows_by_median(self):
         text = self.out["benchmark-by-category.svg"]
