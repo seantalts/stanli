@@ -8,7 +8,7 @@
 
 run profiles a corpus model (any name in tools/corpus_inventory.py) or a
 tests/fixtures/NAME.stan at its reference point: it compiles the source with
-the vectorize probe, as the corpus benchmark does, takes the first point of
+`stanli-compile`, as the corpus benchmark does, takes the first point of
 the model's reference run from the benchmark points file (the fixed first
 point when there is none), runs `bench_grad MIR DATA --profile` and prints
 its report. show prints the main tables of a saved profile. diff compares two

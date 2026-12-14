@@ -67,6 +67,19 @@ let () =
     (fun warning ->
       Fmt.epr "%a@." (Frontend.Warnings.pp ?printed_filename:!filename ~code) warning)
     compilation.warnings;
+  let write_file path writer =
+    let channel =
+      try open_out_bin path
+      with Sys_error message ->
+        prerr_endline message;
+        exit 1 in
+    try
+      writer channel;
+      close_out channel
+    with Sys_error message ->
+      close_out_noerr channel;
+      prerr_endline message;
+      exit 1 in
   Option.iter
     (fun path ->
       let warning w =
@@ -78,21 +91,16 @@ let () =
       let json =
         `Assoc [("warnings", `List (List.map warning compilation.warnings))]
       in
-      Out_channel.with_open_bin path (fun out ->
+      write_file path (fun out ->
           Yojson.Basic.to_channel out json;
-          Out_channel.output_char out '\n'))
+          output_char out '\n'))
     !messages_json;
   match compilation.result with
   | Ok encoded -> (
       match !output with
       | None -> print_string encoded
-      | Some out_path -> (
-          try
-            Out_channel.with_open_bin out_path (fun channel ->
-                output_string channel encoded)
-          with Sys_error message ->
-            prerr_endline message;
-            exit 1))
+      | Some out_path ->
+          write_file out_path (fun channel -> output_string channel encoded))
   | Error (Stanli_pipeline.Internal_error message)
    |Error (Stanli_pipeline.Unsupported message) ->
       prerr_endline message;

@@ -204,15 +204,19 @@ let parse_pass_override = function
                 if String.starts_with ~prefix:"-" item then
                   (false, String.sub item 1 (String.length item - 1))
                 else (true, item) in
-              match List.assoc_opt name pass_setters with
-              | Some set -> Ok (set value settings)
-              | None ->
-                  Error
-                    (Fmt.str
-                       "unknown pass '%s'; expected none, o1, or a \
-                        comma-separated list of (optionally negated with -): %s"
-                       item
-                       (String.concat ", " pass_names))))
+              match (value, name) with
+              | false, "preserve_stability" ->
+                  Error "preserve_stability cannot be disabled"
+              | _ -> (
+                  match List.assoc_opt name pass_setters with
+                  | Some set -> Ok (set value settings)
+                  | None ->
+                      Error
+                        (Fmt.str
+                           "unknown pass '%s'; expected none, o1, or a \
+                            comma-separated list of (optionally negated with -): %s"
+                           item
+                           (String.concat ", " pass_names)))))
         (Ok start) items
       |> Result.map (fun settings -> Only settings)
 

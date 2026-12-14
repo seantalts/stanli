@@ -1219,6 +1219,9 @@ let pass_override_tests () =
   (match Stanli_pipeline.parse_pass_override "o1,-bogus" with
    | Ok _ -> failwith "an unknown negated pass name was accepted"
    | Error _ -> ());
+  (match Stanli_pipeline.parse_pass_override "o1,-preserve_stability" with
+   | Ok _ -> failwith "o1,-preserve_stability was accepted"
+   | Error _ -> ());
   match Stanli_pipeline.parse_pass_override "function_inlining,bogus" with
   | Ok _ -> failwith "an unknown pass name was accepted"
   | Error message ->

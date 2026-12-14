@@ -6,8 +6,8 @@
 Each .stanfunctions file under runtime/stdlib/matrix, scalar and special
 (runtime/stdlib/README.md describes the layout) compiles to its own
 program, together with the files of common/ and special/ whose functions it
-calls, with the build's pinned stanc pipeline (the embedded stanc's
-vectorize probe with --stdlib, and the shipping passes). The binary payloads
+calls, with the build's pinned stanc pipeline (`stanli-compile --stdlib`,
+which runs the shipping passes). The binary payloads
 of their portable MIR, unchanged, follow one another as the bytes of a C++
 array initializer in runtime/stdlib/gen/stdlib_mir.inc (the base64 envelope
 would take a third more space in the library). stdlib_names.inc beside it
