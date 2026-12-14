@@ -14,7 +14,7 @@
 
 (executable
  (name stanli_stancjs)
- (libraries std fmt js_of_ocaml driver stan_math_signatures stanli_compiler)
+ (libraries std fmt js_of_ocaml driver stanli_compiler)
  (modules conversion stanli_stancjs)
  (preprocess
   (pps js_of_ocaml-ppx))

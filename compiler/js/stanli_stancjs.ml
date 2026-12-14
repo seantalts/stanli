@@ -31,18 +31,7 @@ let compile_portable ~model_only name code includes filename :
        |Error (Stanli_pipeline.Unsupported message) ->
           wrap_error ?printed_filename ~code ~color_output ~warnings message
 
-let dump_stan_math_signatures () =
-  Js.string @@ Fmt.str "%a" Stan_math_signatures.pretty_print_all_math_sigs ()
-
-let dump_stan_math_distributions () =
-  Js.string
-  @@ Fmt.str "%a" Stan_math_signatures.pretty_print_all_math_distributions ()
-
 let () =
-  Js.export "dump_stan_math_signatures"
-    (Js.Unsafe.callback dump_stan_math_signatures);
-  Js.export "dump_stan_math_distributions"
-    (Js.Unsafe.callback dump_stan_math_distributions);
   let export_portable js_name ~model_only =
     Js.export js_name
       (Js.Unsafe.callback_with_arity 4 (compile_portable ~model_only)) in
