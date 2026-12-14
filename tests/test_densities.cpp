@@ -2139,6 +2139,12 @@ static void check_beta_log_cdf_partials() {
        4.540199100968753225627e-20, kNoY, false, 1e-9},
       {true, 1e-15, 1.0, 1e16, 2.971364091835366655467,
        -1.000000000000000577705e-15, kNoY, false, 1e-9},
+      // d_alpha is 2e3 times smaller than d_beta. Each one must meet 1e-9
+      // relative error on its own: a bound on the larger of the two once
+      // took the late series here with 2.6e-9 relative error in d_alpha.
+      // alpha d_alpha = -9.960304187736327336 (mpmath, 90 digits).
+      {false, 0.99995798, 215486.5, 0.0104, -4.62224045948879736614e-5,
+       99.00984677007817315288, kNoY, false, 1e-9},
       // Neither series converges within its term limit (rho is 1 - 1e-12):
       // quadrature.
       {false, 0.5, 1e12, 1e12, -5.6418958354787382644e-7,

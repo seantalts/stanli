@@ -152,13 +152,13 @@ inline bool series_stops(const SeriesBound& s, bool late) {
 // that do not depend on F are passed in:
 //   lead_p = log x + psi(p + q) - psi(p + 1),
 //   lead_q = log(1 - x) + psi(p + q) - psi(q).
-// mag is the larger of |lead_p| + |F's part of d_p| and the same for d_q,
-// the scale of the rounding error in d_p and d_q where those parts cancel.
+// mag_p is |lead_p| + |F's part of d_p|, the scale of the rounding error in
+// d_p where those parts cancel; mag_q is the same for d_q.
 // Returns false if the series did not stop.
 inline bool series_log_grad(double p, double q, double x, double x_lo, double u,
                             double rho, double lead_p, double lead_q,
                             double& d_x, double& d_p, double& d_q,
-                            double& mag) {
+                            double& mag_p, double& mag_q) {
   // t_{k+1} = t_k (A + k) x / (P1 + k), A = p + q, P1 = p + 1.
   // dF/dA = sum_k t_k S_k with S_k = sum_{j<k} 1/(A + j); dF/dP1 = -sum_k
   // t_k sum_{j<k} 1/(P1 + j). Their sum dF/dp is (1 - q) * sum_k t_k D_k
@@ -207,8 +207,8 @@ inline bool series_log_grad(double p, double q, double x, double x_lo, double u,
   const double f_p = ((1.0 - q) / P1) * (dF_dD / F), f_q = dF_dA / F;
   d_p = lead_p + f_p;
   d_q = lead_q + f_q;
-  mag = std::fmax(std::fabs(lead_p) + std::fabs(f_p),
-                  std::fabs(lead_q) + std::fabs(f_q));
+  mag_p = std::fabs(lead_p) + std::fabs(f_p);
+  mag_q = std::fabs(lead_q) + std::fabs(f_q);
   return true;
 }
 
@@ -524,40 +524,50 @@ inline bool series_log_inc_beta_grad(double a, double b, double z, bool upper,
   // log x + psi(A) - psi(p + 1) and log(1 - x) + psi(A) - psi(q), with the
   // logs of x and of A/(p + 1) taken together (log_mul1p): near rho = 1
   // they cancel.
-  double dx, dp, dq, mag;
+  double dx, dp, dq, mag_p, mag_q;
   const bool ok =
-      complement
-          ? series_log_grad(
-                b, a, x, x_lo, z, bound_c.rho,
-                log_mul1p(x, log1m_z, a / (b + 1.0)) +
-                    digamma_diff_less_log(b + 1.0, a) - 1.0 / A,
-                log_mul1p(z, log_z, b / a) + digamma_diff_less_log(a, b), dx,
-                dp, dq, mag)
-          : series_log_grad(
-                a, b, x, 0.0, 1.0 - z, bound_i.rho,
-                log_mul1p(z, log_z, b / (a + 1.0)) + dl_a1 - 1.0 / A,
-                log_mul1p(1.0 - z, log1m_z, a / b) + dl_b, dx, dp, dq, mag);
+      complement ? series_log_grad(
+                       b, a, x, x_lo, z, bound_c.rho,
+                       log_mul1p(x, log1m_z, a / (b + 1.0)) +
+                           digamma_diff_less_log(b + 1.0, a) - 1.0 / A,
+                       log_mul1p(z, log_z, b / a) + digamma_diff_less_log(a, b),
+                       dx, dp, dq, mag_p, mag_q)
+                 : series_log_grad(
+                       a, b, x, 0.0, 1.0 - z, bound_i.rho,
+                       log_mul1p(z, log_z, b / (a + 1.0)) + dl_a1 - 1.0 / A,
+                       log_mul1p(1.0 - z, log1m_z, a / b) + dl_b, dx, dp, dq,
+                       mag_p, mag_q);
   if (!ok) return false;
   // d log V / dz, / da and / db; dx/dz = -1 on the complement side.
   double gz = complement ? -dx : dx;
   double ga = complement ? dq : dp;
   double gb = complement ? dp : dq;
-  // The rounding error of d log P: about 2^-53 mag in d log V, times V / P.
-  double err = 0x1p-53 * mag;
+  // The rounding errors of d log P / da and / db: about 2^-53 times the
+  // magnitude of each one's terms in d log V, times V / P.
+  double err_a = 0x1p-53 * (complement ? mag_q : mag_p);
+  double err_b = 0x1p-53 * (complement ? mag_p : mag_q);
   if (complement != upper) {
     gz = -scale_by_ratio(gz, V, P);
     ga = -scale_by_ratio(ga, V, P);
     gb = -scale_by_ratio(gb, V, P);
-    err = scale_by_ratio(err, V, P);
+    err_a = scale_by_ratio(err_a, V, P);
+    err_b = scale_by_ratio(err_b, V, P);
   }
-  // 1e-9 is the corpus gate's bound on relative error. err is an estimate,
-  // not a bound: on 52 random points that step 4 accepts, the measured
-  // error (against mpmath) reached 1.2e-9 of the larger partial. At
-  // z = 1e-15, a = 1, b = 1e16 the estimate is 6e-11 (measured: 2.6e-11 in
-  // d_b); at z = 1 - 7.8e-8, a = 3.6e9, b = 0.0015, where V / P is 1e122,
-  // it is about 1e3 times the partials, which come out near 1e110.
+  // 1e-9 is the corpus gate's bound on relative error, and each partial
+  // must meet it on its own. err_a and err_b are estimates, not bounds.
+  // A test against the larger of the two partials let through 2.6e-9
+  // relative error in d_a at z = 0.99995798, a = 215486.5, b = 0.0104,
+  // where d_b is 2e3 times larger; there the estimate for d_a is 1.6e-9,
+  // so the series is refused and Stan Math's partials stay (4.3e-11). On
+  // 52 random points that the earlier test accepted, the measured error
+  // (against mpmath) reached 1.2e-9 of the larger partial. At z = 1e-15,
+  // a = 1, b = 1e16 the estimates are 3.1e-12 in d_a and 4.4e-12 in d_b
+  // (measured: 1.6e-12 and 2.6e-11); at z = 1 - 7.8e-8, a = 3.6e9,
+  // b = 0.0015, where V / P is 1e122, they are about 1e3 times the
+  // partials, which come out near 1e110.
   constexpr double kLateRelErr = 1e-9;
-  if (late && !(err <= kLateRelErr * std::fmax(std::fabs(ga), std::fabs(gb))))
+  if (late && !(err_a <= kLateRelErr * std::fabs(ga) &&
+                err_b <= kLateRelErr * std::fabs(gb)))
     return false;
   if (!(std::isfinite(ga) && std::isfinite(gb) && (std::isfinite(gz) || late)))
     return false;
