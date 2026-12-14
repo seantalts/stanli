@@ -460,8 +460,9 @@ namespace cdf_impl {
 using namespace stan::math;  // NOLINT(build/namespaces)
 
 // beta_lcdf and beta_lccdf as in Stan Math (the same checks, messages and
-// values), with the partials in alpha and beta from inc_beta_grad_ab
-// instead of grad_reg_inc_beta.
+// values), with the partials from log_inc_beta_grad instead of
+// grad_reg_inc_beta. Where that returns false (y = 0, y = 1, or no finite
+// result) the partials are Stan Math's.
 template <bool Complement, typename T_y, typename T_alpha, typename T_beta>
 stan::return_type_t<T_y, T_alpha, T_beta> beta_log_cdf(
     const char* function, const T_y& y, const T_alpha& alpha,
@@ -487,7 +488,6 @@ stan::return_type_t<T_y, T_alpha, T_beta> beta_log_cdf(
   const stan::scalar_seq_view<stan::ref_type_t<T_alpha>> alpha_vec(alpha_ref);
   const stan::scalar_seq_view<stan::ref_type_t<T_beta>> beta_vec(beta_ref);
   const size_t N = stan::math::max_size(y, alpha, beta_param);
-  constexpr double sign = Complement ? -1.0 : 1.0;
   T_partials_return log_p(0.0);
   for (size_t n = 0; n < N; ++n) {
     const T_partials_return y_dbl = y_vec.val(n);
@@ -495,24 +495,35 @@ stan::return_type_t<T_y, T_alpha, T_beta> beta_log_cdf(
     const T_partials_return beta_dbl = beta_vec.val(n);
     const T_partials_return I =
         stan::math::inc_beta(alpha_dbl, beta_dbl, y_dbl);
-    const T_partials_return Pn = Complement ? 1.0 - I : I;
-    log_p += stan::math::log(Pn);
+    log_p += stan::math::log(Complement ? 1.0 - I : I);
     if constexpr (stan::is_any_autodiff_v<T_y, T_alpha, T_beta>) {
-      const T_partials_return inv_Pn = stan::math::inv(Pn);
-      if constexpr (stan::is_autodiff_v<T_y>) {
-        stan::math::partials<0>(ops_partials)[n] +=
-            sign * stan::math::pow(1 - y_dbl, beta_dbl - 1) *
-            stan::math::pow(y_dbl, alpha_dbl - 1) * inv_Pn /
+      T_partials_return d_y = 0, d_alpha = 0, d_beta = 0;
+      if (!log_inc_beta_grad(alpha_dbl, beta_dbl, y_dbl, Complement, I, d_y,
+                             d_alpha, d_beta)) {
+        // Stan Math's partials.
+        constexpr double sign = Complement ? -1.0 : 1.0;
+        const T_partials_return betafunc =
             stan::math::beta(alpha_dbl, beta_dbl);
+        const T_partials_return inv_Pn =
+            stan::math::inv(Complement ? 1.0 - I : I);
+        d_y = sign * stan::math::pow(1 - y_dbl, beta_dbl - 1) *
+              stan::math::pow(y_dbl, alpha_dbl - 1) * inv_Pn / betafunc;
+        T_partials_return g1 = 0, g2 = 0;
+        if constexpr (stan::is_any_autodiff_v<T_alpha, T_beta>) {
+          stan::math::grad_reg_inc_beta(
+              g1, g2, alpha_dbl, beta_dbl, y_dbl,
+              stan::math::digamma(alpha_dbl), stan::math::digamma(beta_dbl),
+              stan::math::digamma(alpha_dbl + beta_dbl), betafunc);
+        }
+        d_alpha = sign * g1 * inv_Pn;
+        d_beta = sign * g2 * inv_Pn;
       }
-      if constexpr (stan::is_any_autodiff_v<T_alpha, T_beta>) {
-        T_partials_return ga = 0, gb = 0;
-        inc_beta_grad_ab(alpha_dbl, beta_dbl, y_dbl, I, ga, gb);
-        if constexpr (stan::is_autodiff_v<T_alpha>)
-          stan::math::partials<1>(ops_partials)[n] += sign * ga * inv_Pn;
-        if constexpr (stan::is_autodiff_v<T_beta>)
-          stan::math::partials<2>(ops_partials)[n] += sign * gb * inv_Pn;
-      }
+      if constexpr (stan::is_autodiff_v<T_y>)
+        stan::math::partials<0>(ops_partials)[n] += d_y;
+      if constexpr (stan::is_autodiff_v<T_alpha>)
+        stan::math::partials<1>(ops_partials)[n] += d_alpha;
+      if constexpr (stan::is_autodiff_v<T_beta>)
+        stan::math::partials<2>(ops_partials)[n] += d_beta;
     }
   }
   return ops_partials.build(log_p);

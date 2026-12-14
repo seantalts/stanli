@@ -1,6 +1,8 @@
 # beta_lcdf and beta_lccdf partials in alpha and beta
 
-Dated 2026-12-14, macOS arm64 (M3 Ultra), base `488c73e6c`.
+Dated 2026-12-14, macOS arm64 (M3 Ultra), base `488c73e6c`. Revised the
+same day after review: each section describes the revised version first,
+and the first version (commit `a2f5db3a6`) under "First version".
 
 ## Cause
 
@@ -25,6 +27,95 @@ I side, where the ratio of terms tends to z. At z = 0.9 that is about 300 terms
 `inc_beta` a second time.
 
 ## Change
+
+`runtime/kernels/inc_beta_grad.hpp` (`log_inc_beta_grad`) computes the
+partials of log P in y, alpha and beta, where P is I_z(a, b) for `beta_lcdf`
+and 1 - I_z(a, b) for `beta_lccdf`:
+
+- the 2F1 series of Stan Math's `grad_reg_inc_beta`, summed in linear space
+  (two divisions and a few multiplications per term), with a tail bound that
+  stops at 2^-56 of each sum;
+- on the side with the smaller estimated rounding error: the I side
+  (a, b, z) or the complement 1 - I = I_{1-z}(b, a). The estimate is
+  V * (sum of the magnitudes of the terms in d log V + kbar log1p(kbar/A) for
+  the rounding of the series), with V that side's regularized value and
+  kbar = rho/(1 - rho) the mean term index for the largest term ratio rho;
+- the partials of log P directly. Where the series is of P's own side no
+  regularized value enters at all; otherwise d log P = -(V/P) d log V with
+  V and P from Boost's `ibeta` and `ibetac` (never 1 - I), scaled through
+  logs where V/P or the product would overflow or underflow. If Boost gives
+  0 or a subnormal for V or P, P's own series is used if its kbar is in
+  bounds. Otherwise this step fails and the next method runs, because Boost
+  can return 0 for a value far above the smallest double: at y = 0.5 and
+  at y = 0.995, with a = 1e-200, b = 1e-150, `ibetac` returns 0 where 1 - I is about 1e-50.
+  Only in step 3 below, with no better method left, is a subnormal V or P
+  used as it is (P must be positive);
+- the partial in y from the same series: dV/dx = V p / (x (1 - x) F);
+- psi(p + q) - psi(q) and psi(p + q) - psi(p + 1) from
+  `digamma_diff_less_log`, which takes the offset q (not p + q) and returns
+  the difference less log1p(q/p). The log part is added to log x in one
+  logarithm (`log_mul1p`) where |log x| >= 1/2, since near rho = 1 the two
+  cancel; otherwise it is added with the exact offset. Where b + a rounds to
+  b (a = 1, b = 1e16) the offset a/b is kept;
+- 1 - z carried with its rounding error on the complement side, so the error
+  of x^k does not grow with k.
+
+Which method runs:
+
+1. the series, on a side whose kbar is at most 100;
+2. otherwise (both sides long: large a and b near the mean, or a large shape
+   with z in a narrow band near the mean) tanh-sinh quadrature of
+   d log P/da = E[log t - psi(a) + psi(a + b) | region], and likewise for b,
+   with the integrand normalized at the mode and split there, its exponent
+   summed as v c1 + (a-1) log1pmx(v/t0) + (b-1) log1pmx(-v/u0) so that it
+   does not cancel for large a and b, and the smaller region's integral used
+   (E over [0, 1] is 0) where the larger one's would cancel. It returns
+   false if a sum does not converge in 10 halvings of the step or a term at
+   the end of the node range is not negligible: it cannot resolve a shape
+   below about 0.05 at an end where the density is unbounded;
+3. otherwise the series on a side whose ratio bound proves that it stops
+   within 1e6 terms;
+4. otherwise, and at y = 0 and y = 1, Stan Math's formulas
+   (`grad_reg_inc_beta` and its y partial), so the endpoints keep CmdStan's
+   values, including -inf in beta at y = 1 and NaN in alpha at y = 0.
+
+A series that does not stop within its 1e6-term limit, or partials that are
+not finite, count as failure of that step, never as a result.
+
+`beta_lcdf` and `beta_lccdf` in `runtime/kernels/densities_cdf_a.cpp` keep
+Stan Math's checks, messages and values (`inc_beta`, then `log` of I or
+1 - I). So at y = 1 - 2^-53, `beta_lccdf(y | 2, 3)` is still -inf, because
+I rounds to 1, while its partials are finite (+1.08333, -36.4868). The
+X-list macro calls `cdf_impl::fn`, which finds these two and Stan Math's
+functions for the other CDFs.
+
+Not routed here, though they share Stan Math's routine: `beta_proportion_lcdf`
+and `_lccdf`, `neg_binomial_lcdf` and `_lccdf`, and the `student_t` CDFs call
+`grad_reg_inc_beta` with their own parameter maps, and `beta_cdf` uses
+`inc_beta_dda`/`inc_beta_ddb`. Each needs its own sweep of the argument
+ranges it reaches before it switches.
+
+### Review fixes (against `a2f5db3a6`)
+
+The first version computed dI/da and dI/db and let the caller divide by
+I or 1 - I. Review found:
+
+- (A + k)^2 in the term ratio overflowed at y = 1e-155, a = 1, b = 1e155,
+  and d/(x y) in the digamma difference underflowed at y = 0.5,
+  a = 1e-200, b = 1e-150. Both gave NaN, which a zero seed does not clear.
+- psi(b + a) - psi(b) was formed from the rounded b + a, which drops a/b at
+  a = 1, b = 1e16. That reversed the sign of d/d(log beta) of `beta_lcdf`
+  (-0.418 instead of +0.582).
+- At y = 0.5, a = b = 1e12, the series ran to its 1e6-term limit and
+  returned the unconverged sum (-2.40e-7 instead of -5.64e-7 for
+  d/dalpha `beta_lcdf`). Stan Math's `grad_reg_inc_beta` and
+  `inc_beta_dda` return NaN there.
+- `beta_lccdf` divided by 1 - I from `inc_beta`: -11.0716 instead of
+  -11.0629 for d/dbeta at y = 0.99999, a = b = 3. With P subnormal,
+  1/P and the subnormal dI/da lost bits: 1.833333313 instead of 11/6 at
+  `beta_lcdf(2^-350 | 3, 1)`.
+
+### First version
 
 `runtime/kernels/inc_beta_grad.hpp` computes dI/da and dI/db:
 
@@ -64,6 +155,70 @@ and `_lccdf`, `neg_binomial_lcdf` and `_lccdf`, and the `student_t` CDFs call
 ranges it reaches before it switches.
 
 ## Accuracy
+
+Reference: mpmath at 40 to 400 digits from the exact doubles, by two methods
+that do not share the code's algebra: log I from the 2F1 series of DLMF
+8.17.8 (the faster side, the other through log1p(-V)), differentiated
+numerically at a relative step; and, for large a and b, mp.quad of
+E[log t - psi(a) + psi(a + b) | region]. The two agree to the printed digits
+at a = b = 1e4 and 1e12. mpmath's own `betainc` is not a usable reference
+at these extremes (at y = 1e-155, a = 1, b = 1e155 it gives -0.4228 for
+d log I/da, as does Stan Math; the true value is -0.6830).
+
+The measure below is the contract's: |g - t| / (2^-53 S) with
+S = max(|t_alpha|, |t_beta|, A), where A, the sum over 1-ULP nudges of y,
+alpha and beta of |change in t| / 2^-53, comes from the reference. The
+default tier passes at 20.
+
+| Sweep | Stan Math max / over 20 / non-finite | first version | revised |
+| --- | --- | --- | --- |
+| 400 points: a, b log-uniform in [1e-3, 1e4]; y uniform, within 1e-12 of 0 or of 1 (1600 partials) | non-finite / 519 / 312 | non-finite / 62 / 264 | 10 / 0 / 0 |
+| 71 points near the mean, a + b from 30 to 1e6 (284) | non-finite / 45 / 160 | 1e13 / 33 / 0 | 8.7 / 0 / 0 |
+| 40 points near the mean, a + b from 1e5 to 1e9 (160) | all non-finite | 4.9e5 / 46 / 0 | 18 / 0 / 0 |
+| 26 points near the mean with one shape in [0.01, 3], the other in [1e3, 1e8] (104) | 1.2e13 / 70 / 0 | 4e8 / 7 / 0 | 12 / 0 / 0 |
+
+The fourth sweep generated 29 points; 3 were dropped because the reference
+computation failed for them, so they are not checked. The partial in y was
+swept separately on 542 points from the same ranges (both CDFs, 1084
+partials). Its reference is the density over P (or minus the density
+over 1 - I) with P from the same series, and its scale comes from the same
+nudges. The revised maximum is 18.1, with none over 20 and none
+non-finite.
+
+Not swept: shapes below 1e-3, and shapes above 1e4 more than about 6
+standard deviations from the mean. Only the regression points of the test
+below reach there.
+
+In the first sweep 201 partials are 0 in both the result and the
+double-rounded reference (the true values underflow); the maximum is over
+the rest.
+
+Quadrature against the series, both run on every point of the near-mean
+sweeps: below a + b of about 1e4 the series is as accurate; above it the
+series misses the tier at up to 4.5e3 while quadrature stays within 18.
+With a kbar bound of 300 instead of 100, eight partials of the second sweep
+miss (by up to 50; none of the third); with the series wherever it
+converges, 44 of the two sweeps (up to 4.5e3). Five
+more points with one shape in [3e4, 1e6] and the other in [0.3, 3], near
+the mean, where the quadrature runs, agree with the series reference to
+about 1e-15.
+
+`tests/test_densities.cpp` (`check_beta_log_cdf_partials`) checks values
+against Stan Math bit for bit and partials against these
+references at 28 points within 20 * 2^-53 of the larger shape partial
+(and, where the beta partial matters on the log scale, within 20 * 2^-53 of
+itself): every
+reproduction above, both CDFs at y = 0 and y = 1 against Stan Math
+(including its NaN and infinities), a symmetric pair
+(beta_lcdf(0.75 | 2.5, 4) and beta_lccdf(0.25 | 4, 2.5)), the y partial at
+four points, and a vector y and beta with scalar alpha under seeds 1,
+-2.75 and 0 (every partial finite and equal to the seed times the scalar
+kernel's). Against the first version, 38 of these checks fail.
+
+`cm_betadiscrete`: `tools/verify_refs.py` passes at all 3 evaluation
+points, worst 8.1e-14 from CmdStan's own (less accurate) gradient.
+
+### First version
 
 Reference: mpmath at 40 to 50 digits, inputs converted from the exact
 doubles. Error of each partial as the ULP of max(|t|, 1e-3 I):
@@ -121,6 +276,45 @@ against mpmath under that bound; Stan Math's partials fail 3 of its 7
 
 ## Speed
 
+Paired, interleaved (base, new, first version, first version, new, base)
+`bench_grad --timed` on `cm_betadiscrete`, 3 rounds of 10 points each,
+mean over points: base `2bef635c1` (Stan Math) 2200.6 us per gradient,
+first version 183.8 us, revised 183.0 us (12.0x faster than base). Its
+calls all take the series.
+
+The final revision (after the change to Boost's zero complement above), paired
+and interleaved (base, revised, first, first, revised, base), 2 rounds,
+median, us per gradient:
+
+| Model | Base | First version | Revised | Revised / first |
+| --- | --- | --- | --- | --- |
+| cm_betadiscrete | 2093.71 | 172.09 | 173.27 | 1.007 |
+| cm_betagate | 36.60 | 37.39 | 37.09 | 0.992 |
+| epinow2_estimate_secondary | 12.67 | 12.87 | 12.75 | 0.990 |
+| epinow2_estimate_infections | 35.96 | 35.38 | 35.69 | 1.009 |
+| s2_zi_beta | 2.79 | 2.76 | 2.76 | 1.00 |
+| hdbayes_pwe_npp | 2.38 | 2.37 | 2.39 | 1.01 |
+
+All are within 1% of the first version. Points that need quadrature (both
+sides long) now take 26 to 160 us where the first version's series took up
+to 96 us and missed the tier; none of these models reaches them at its
+evaluation points. `bench_grad` grew by 1056 bytes over the first version
+(1808 over base).
+
+Per call of the helper on single points (mean of 20 calls): 0.1 to 1.5 us
+for the regression points that take the series, and 2.4 to 8.8 us (median
+by bin) for series with kbar from 30 to 300. Quadrature takes 26 to 98 us
+on the near-mean points with a + b from 1e3 to 1e9, 85 us at a = b = 1e12,
+160 us at 1e16, and 12 to 140 us with one shape below 3 and the other from
+3e4 to 1e6. For comparison, the first version measured Stan Math's
+`grad_reg_inc_beta` at 2 to 15 us on cm_betadiscrete's points and up to
+46 ms near the mean at a, b of 1e4 to 1e6.
+
+Not rerun for the revision: the `corpus_bench.py` comparison against
+CmdStan below.
+
+### First version
+
 Per call of the helper on the 353 (a, b, z) of the benchmark's point 2: 335 ns,
 of which Boost's `ibetac` (complement side only) takes about 224 ns; the CDF's
 own `inc_beta` takes 240 ns. Stan Math's `grad_reg_inc_beta` took 2 to 15 us
@@ -146,10 +340,14 @@ grew by 752 bytes.
 
 ## Open
 
-- Large a and b near the mean: finite but up to 8e3 ULP (see Accuracy);
-  an asymptotic (normal-approximation) expansion would be needed there.
-
-- `ibetac` is now the larger part of a call on the complement side. Deriving
+- The values stay Stan Math's: log(1 - I) for `beta_lccdf` is -inf where I
+  rounds to 1 even though `ibetac` is finite, and Boost's `inc_beta` is off
+  by 1e-5 at a = b = 1e12, y = 0.5 (0.311 at 1e16, against 0.5). The
+  partials there are right for the true function, not for that value.
+- Quadrature returns false for a shape below about 0.05 at an end where the
+  density is unbounded; then the series must converge within 1e6 terms or
+  the partials are Stan Math's. No point of the sweeps reached that step.
+- `ibetac` is the larger part of a call on the complement side. Deriving
   the complement from the series and a log-beta would remove it, at the cost
   of about one ULP per unit of the exponent.
 - Route the other `grad_reg_inc_beta` and `inc_beta_dda`/`ddb` callers after

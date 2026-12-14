@@ -1,48 +1,58 @@
-// Partial derivatives of the regularized incomplete beta function
-// I_z(a, b) with respect to a and b.
+// Partial derivatives of log P in z, a and b, where P is the regularized
+// incomplete beta function I_z(a, b) or its complement 1 - I_z(a, b).
 //
 // Stan Math's grad_reg_inc_beta sums the 2F1(a + b, 1; a + 1; z) series in
 // log space, with several exp/log calls per term for each of four partials
 // (two of which it discards), and always on the I side. Near z = 1 it needs
 // hundreds of terms, and where I is close to 1 its result cancels to a small
-// difference of large terms. This version
-//   * sums the same series in linear space (one division per term);
+// difference of large terms. log_inc_beta_grad
+//   * sums the same series in linear space;
 //   * may sum the series of the complement 1 - I = I_{1-z}(b, a) instead,
 //     choosing the side with the smaller error estimate (below);
-//   * takes the regularized value from Boost (ibeta or ibetac) rather than
-//     from exp(a log z + b log1m z) / B(a, b), whose rounding grows with the
-//     size of the exponent;
-//   * forms psi(p + q) - psi(q) and psi(p + q) - psi(p + 1) directly
-//     (digamma_diff) instead of subtracting two rounded digamma values.
-// Values of the CDFs that use it are unchanged; only these partials change.
-// On 651 random points (a, b log-uniform in [1e-3, 1e4]) its error against
-// mpmath was 1 ULP at the median and below 3.6e3 ULP at the 99th percentile,
-// against 7e3 ULP and unbounded for grad_reg_inc_beta, and it met the default
-// tier at every point (notes/performance/2026-12-14-beta-lcdf-gradient.md).
+//   * returns the partials of log P directly. It scales by a ratio of
+//     regularized values (from Boost's ibeta and ibetac) only when it sums
+//     the other side's series, so no partial passes through a product with a
+//     subnormal P;
+//   * forms differences of digamma values from the exact offset between
+//     their arguments (digamma_diff_less_log), so psi(b + a) - psi(b) keeps
+//     a even where b + a rounds to b, and takes the log of x together with
+//     the log that psi(p + q) - psi(p + 1) approaches (log_mul1p), which
+//     would otherwise cancel against it;
+//   * where the series of both sides would be long (large a and b near the
+//     mean of the distribution, where it needs on the order of
+//     sqrt(a + b) terms and loses accuracy with each), integrates by
+//     tanh-sinh quadrature instead.
+// It returns false when neither method gives finite partials; the caller then
+// uses Stan Math's formulas. Accuracy and timing:
+// notes/performance/2026-12-14-beta-lcdf-gradient.md.
 #ifndef STANLI_KERNELS_INC_BETA_GRAD_HPP
 #define STANLI_KERNELS_INC_BETA_GRAD_HPP
 
 #include <stan/math/prim.hpp>
 
+#include <cfloat>
 #include <cmath>
-#include <cstdint>
 
 namespace stanli {
 namespace dens {
 
-// psi(y) - psi(x) for x, y > 0. Taking both arguments, rather than x and an
-// offset, keeps y exactly the value the caller passes (for example the same
-// p + q that its series uses): recomputing it as x + (y - x) would round, and
-// near 0 the error is multiplied by psi'(y) ~ 1/y^2.
-inline double digamma_diff(double x, double y) {
-  if (y < x) return -digamma_diff(y, x);
-  const double d = y - x;
+// psi(x + d) - psi(x) - log1p(d/x), for x > 0 and d >= 0: the difference
+// of digamma values less that of logs. Callers add log1p(d/x), or fold it
+// into a log that would otherwise cancel against it (log_mul1p below).
+// Taking the offset d, not x + d, keeps it exact where x + d rounds to x.
+inline double digamma_diff_less_log(double x, double d) {
+  const double x0 = x;
+  double y = x + d;
   // psi(x + 1) = psi(x) + 1/x, so each shift adds 1/x - 1/y = d/(x y) >= 0.
-  double shifted = 0.0;
-  while (x < 10.0) {
-    shifted += d / (x * y);
-    x += 1.0;
-    y += 1.0;
+  // x y is normal throughout once it is at the start (both only grow, and
+  // y < 2^1000 leaves room for ten shifts); otherwise divide twice.
+  double shifted = 0.0, n = 0.0;
+  if (x < 10.0) {
+    if (x * y >= DBL_MIN && y < 0x1p1000) {
+      for (; x < 10.0; x += 1.0, y += 1.0, n += 1.0) shifted += d / (x * y);
+    } else {
+      for (; x < 10.0; x += 1.0, y += 1.0, n += 1.0) shifted += (d / x) / y;
+    }
   }
   // psi(y) ~ log y - 1/(2y) - sum_k B_2k / (2k y^2k). For x >= 10 the first
   // omitted term (k = 9) is below 2^-54 relative to the difference. Measured
@@ -51,7 +61,8 @@ inline double digamma_diff(double x, double y) {
                                       -1.0 / 240, 1.0 / 132,     -691.0 / 32760,
                                       1.0 / 12,   -3617.0 / 8160};
   const double r = x / y, one_minus_r = d / y;
-  const double inv_x2 = 1.0 / (x * x);
+  // x^-2 underflows to 0 only where every term of the tail is negligible.
+  const double inv_x2 = x < 0x1p500 ? 1.0 / (x * x) : 0.0;
   // c_k (x^-2k - y^-2k) = c_k x^-2k (1 - r^2k), and
   // 1 - r^2k = (1 - r)(1 + r + ... + r^(2k-1)) has no cancellation.
   double tail = 0.0, x_pow = 1.0, r_pow = 1.0, geometric = 0.0;
@@ -63,54 +74,358 @@ inline double digamma_diff(double x, double y) {
     x_pow *= inv_x2;
     tail += c * x_pow * (one_minus_r * geometric);
   }
-  return shifted + std::log1p(d / x) + d / (2.0 * x * y) + tail;
+  // After n shifts the logs differ by log1p(d/x) - log1p(d/x0)
+  // = -log1p(n d / (x0 y)), with x and y shifted and x0 the argument.
+  const double logs = n > 0.0 ? -std::log1p(n * (d / x0) / y) : 0.0;
+  return shifted + logs + (d / x) / (2.0 * y) + tail;
 }
 
-// Sets ga = dI/da and gb = dI/db for I = I_z(a, b), given that I. Requires
-// a and b positive and finite (the callers check this first).
-inline void inc_beta_grad_ab(double a, double b, double z, double I, double& ga,
-                             double& gb) {
-  if (!(z > 0.0 && z < 1.0)) {
-    // At z = 0 and z = 1 keep Stan Math's result, including its non-finite
-    // partials, so these endpoints behave as they do in CmdStan. No series
-    // runs there.
-    stan::math::grad_reg_inc_beta(
-        ga, gb, a, b, z, stan::math::digamma(a), stan::math::digamma(b),
-        stan::math::digamma(a + b), stan::math::beta(a, b));
-    return;
+// log(v) + log1p(c) for v > 0 and c > -1. Where |log v| is large the two
+// can cancel, so it takes the log of the product instead (an absolute error
+// of about 2 ULP); near v = 1 it adds them, keeping the exact offset c.
+inline double log_mul1p(double v, double log_v, double c) {
+  if (std::fabs(log_v) >= 0.5) {
+    const double prod = v * (1.0 + c);
+    if (std::isnormal(prod)) return std::log(prod);
   }
-  // Both sides are B_x(p, q) = x^p (1-x)^q / p * F with
-  // F = 2F1(p + q, 1; p + 1; x) = sum_k t_k, whose term ratio
-  // (p + q + k) x / (p + 1 + k) moves monotonically from its k = 0 value to
-  // x. I side: (p, q, x) = (a, b, z). Complement: (b, a, 1 - z). rho is the
-  // largest term ratio; with rho < 1 the terms only decrease. At least one
-  // side has rho < 1, since both failing would need a + b >= a + b + 2.
+  return log_v + std::log1p(c);
+}
+
+namespace inc_beta_detail {
+
+// The series stops at 2^-56 of each sum, and gives up after kMaxTerms terms
+// (grad_2F1's limit).
+constexpr double kTol = 0x1p-56;
+constexpr double kMaxTerms = 1e6;
+
+// Whether a series whose term ratios are all at most rho stops (by the test
+// in series_log_grad) within kMaxTerms terms: t_k <= rho^k, and the test
+// passes once rho^k rho / (1 - rho) <= kTol.
+inline bool series_converges(double rho) {
+  if (!(rho < 1.0)) return false;
+  if (rho == 0.0) return true;
+  const double terms = std::log(kTol * (1.0 - rho) / rho) / std::log(rho);
+  return terms < kMaxTerms;
+}
+
+// d log V / dx, d log V / dp and d log V / dq for V = I_x(p, q), from
+//   V = x^p (1 - x)^q / (p B(p, q)) F,  F = 2F1(p + q, 1; p + 1; x),
+// whose term ratio (p + q + k) x / (p + 1 + k) lies between its k = 0 value
+// and x; rho bounds it and must pass series_converges. x + x_lo is x to
+// twice the precision (x_lo is 0 on the I side), and u = 1 - x. The parts
+// that do not depend on F are passed in:
+//   lead_p = log x + psi(p + q) - psi(p + 1),
+//   lead_q = log(1 - x) + psi(p + q) - psi(q).
+// Returns false if the series did not stop.
+inline bool series_log_grad(double p, double q, double x, double x_lo, double u,
+                            double rho, double lead_p, double lead_q,
+                            double& d_x, double& d_p, double& d_q) {
+  // t_{k+1} = t_k (A + k) x / (P1 + k), A = p + q, P1 = p + 1.
+  // dF/dA = sum_k t_k S_k with S_k = sum_{j<k} 1/(A + j); dF/dP1 = -sum_k
+  // t_k sum_{j<k} 1/(P1 + j). Their sum dF/dp is (1 - q) * sum_k t_k D_k
+  // with D_k = sum_{j<k} 1/((A + j)(P1 + j)), which has no cancellation.
+  // D_k is kept as P1 D_k, whose terms P1/(P1 + j) * 1/(A + j) stay normal
+  // where 1/((A + j)(P1 + j)) would underflow.
+  const double A = p + q, P1 = p + 1.0;
+  double t = 1.0, F = 1.0, dF_dA = 0.0, dF_dD = 0.0;
+  double s_A = 0.0, s_D = 0.0;
+  // Tail bounds after term k with all later ratios <= rho:
+  //   sum_{m>0} t rho^m                    = t g,        g = rho/(1-rho)
+  //   sum_{m>0} t rho^m (s + m inc)        = t (s g + inc g2), g2 = g/(1-rho)
+  // where inc bounds each later increment of s.
+  const double g = rho / (1.0 - rho), g2 = g / (1.0 - rho);
+  bool converged = false;
+  for (double k = 0; k < kMaxTerms; k += 1.0) {
+    const double inv_a = 1.0 / (A + k);  // 1/(A + k)
+    const double inv_b = 1.0 / (P1 + k);
+    const double inc_d = (P1 * inv_b) * inv_a;  // P1/((A + k)(P1 + k))
+    s_A += inv_a;
+    s_D += inc_d;
+    const double ratio = (A + k) * inv_b;  // (A + k)/(P1 + k)
+    t *= ratio * x + ratio * x_lo;
+    F += t;
+    dF_dA += t * s_A;
+    dF_dD += t * s_D;
+    if (t * g <= kTol * F && t * (s_A * g + inv_a * g2) <= kTol * dF_dA &&
+        t * (s_D * g + inc_d * g2) <= kTol * dF_dD) {
+      converged = true;
+      break;
+    }
+  }
+  if (!converged) return false;
+  // d V / dx is the density x^(p-1) (1-x)^(q-1) / B(p, q) = V p / (x u F).
+  d_x = p / (x * u * F);
+  d_p = lead_p + ((1.0 - q) / P1) * (dF_dD / F);
+  d_q = lead_q + dF_dA / F;
+  return true;
+}
+
+// Returns d * (v / p) for v, p > 0 without overflow or underflow in v / p.
+inline double scale_by_ratio(double d, double v, double p) {
+  const double r = v / p;
+  if (std::isnormal(r)) {
+    const double out = d * r;
+    if (std::isnormal(out) || out == 0.0) return out;
+  }
+  if (d == 0.0) return d;
+  return std::copysign(
+      std::exp(std::log(std::fabs(d)) + std::log(v) - std::log(p)), d);
+}
+
+// Sums of tanh-sinh quadrature: of w(t) = (t/t0)^(a-1) ((1-t)/(1-t0))^(b-1),
+// of w log(t/t0) and of w log((1-t)/(1-t0)), with the magnitudes of the
+// last two for the convergence test.
+struct QuadSums {
+  double w = 0.0, w_l1 = 0.0, w_l2 = 0.0, abs_l1 = 0.0, abs_l2 = 0.0;
+  void add(const QuadSums& o, double scale_self, double scale_o) {
+    w = w * scale_self + o.w * scale_o;
+    w_l1 = w_l1 * scale_self + o.w_l1 * scale_o;
+    w_l2 = w_l2 * scale_self + o.w_l2 * scale_o;
+    abs_l1 = abs_l1 * scale_self + o.abs_l1 * scale_o;
+    abs_l2 = abs_l2 * scale_self + o.abs_l2 * scale_o;
+  }
+};
+
+// The integrand of QuadSums for shapes a, b, normalized at t0 (u0 = 1 - t0).
+// Its exponent (a-1) log(t/t0) + (b-1) log((1-t)/u0) is small where its two
+// terms are large (near the mode for large a and b), so it is summed as
+//   v c1 + (a-1) (log(t/t0) - v/t0) + (b-1) (log((1-t)/u0) + v/u0)
+// with v = t - t0, the brackets from log1pmx, and c1 = (a-1)/t0 - (b-1)/u0
+// (the slope at t0) with a numerator formed with one rounding.
+struct BetaIntegrand {
+  double t0, u0, log_t0, log_u0, am1, bm1, c1;
+  BetaIntegrand(double a, double b, double t0_, double u0_)
+      : t0(t0_),
+        u0(u0_),
+        log_t0(std::log(t0_)),
+        log_u0(std::log(u0_)),
+        am1(a - 1.0),
+        bm1(b - 1.0) {
+    const double bt = bm1 * t0, bt_err = std::fma(bm1, t0, -bt);
+    c1 = (std::fma(am1, u0, -bt) - bt_err) / (t0 * u0);
+  }
+  // log(w), log(t/t0) and log((1-t)/u0) at offset v = t - t0. t_edge and
+  // u_edge are t and 1 - t when they are known more precisely than from v
+  // (next to t = 0 or t = 1), and otherwise negative.
+  void at(double v, double t_edge, double u_edge, double& log_w, double& l1,
+          double& l2) const {
+    const auto policy = stan::math::boost_policy_t<>();
+    double m1, m2;  // l1 - v/t0 and l2 + v/u0
+    if (std::fabs(v) <= 0.5 * t0) {
+      m1 = boost::math::log1pmx(v / t0, policy);
+      l1 = m1 + v / t0;
+    } else {
+      l1 = std::log(t_edge >= 0.0 ? t_edge : t0 + v) - log_t0;
+      m1 = l1 - v / t0;
+    }
+    if (std::fabs(v) <= 0.5 * u0) {
+      m2 = boost::math::log1pmx(-v / u0, policy);
+      l2 = m2 - v / u0;
+    } else {
+      l2 = std::log(u_edge >= 0.0 ? u_edge : u0 - v) - log_u0;
+      m2 = l2 + v / u0;
+    }
+    log_w = v * c1 + am1 * m1 + bm1 * m2;
+  }
+};
+
+// Adds to `out` the QuadSums over t0 + [v_lo, v_hi] by tanh-sinh. t_lo is
+// t at v_lo and u_hi is 1 - t at v_hi, as exactly as the caller has them
+// (0 at an end of [0, 1]). Each node is placed by its distance from the
+// nearer end, so t (near the low end) and 1 - t (near the high end) keep
+// their relative precision. Returns false if the sums did not converge or
+// are not finite.
+inline bool tanh_sinh_interval(const BetaIntegrand& f, double v_lo, double v_hi,
+                               double t_lo, double u_hi, QuadSums& out) {
+  const double L = v_hi - v_lo;
+  if (!(L > 0.0)) return true;
+  // Nodes tau = k h map to s = L (1 + tanh(pi/2 sinh tau)) / 2 from the low
+  // end. With q = exp(-pi |sinh tau|), the distance to the nearer end is
+  // L q/(1+q), and ds/dtau = L pi/2 cosh tau * 2 q / (1 + q)^2.
+  constexpr double kHalfPi = 1.5707963267948966;
+  const auto at = [&](double tau) {
+    const double q = std::exp(-2.0 * kHalfPi * std::fabs(std::sinh(tau)));
+    const double to_near_end = L * q / (1.0 + q), to_far_end = L / (1.0 + q);
+    const double s = tau < 0 ? to_near_end : to_far_end;
+    const double r = tau < 0 ? to_far_end : to_near_end;
+    const double v = s <= r ? v_lo + s : v_hi - r;
+    double log_w, l1, l2;
+    f.at(v, s <= r ? t_lo + s : -1.0, r < s ? u_hi + r : -1.0, log_w, l1, l2);
+    QuadSums n;
+    n.w = std::exp(log_w) *
+          (L * kHalfPi * std::cosh(tau) * 2.0 * q / ((1.0 + q) * (1.0 + q)));
+    n.w_l1 = n.w * l1;
+    n.w_l2 = n.w * l2;
+    n.abs_l1 = std::fabs(n.w_l1);
+    n.abs_l2 = std::fabs(n.w_l2);
+    return n;
+  };
+  // At |tau| = 6.5 the distance to the nearer end is below L * 1e-300. A
+  // term that is not negligible there means the integrand is too singular at
+  // that end for this rule.
+  constexpr double kTauMax = 6.5;
+  constexpr double kNegligible = 0x1p-60;
+  QuadSums total;
+  double h = 1.0;
+  for (int level = 0; level <= 10; ++level, h *= 0.5) {
+    // Level 0 has every tau = k h; later levels add the odd multiples of h.
+    QuadSums add;
+    const double step = level == 0 ? h : 2.0 * h;
+    for (int dir = -1; dir <= 1; dir += 2) {
+      for (double tau = (level == 0 && dir < 0) ? 0.0 : h;; tau += step) {
+        const QuadSums n = at(dir * tau);
+        add.add(n, 1.0, 1.0);
+        // A zero term (exp underflow, as in a far tail) is negligible too.
+        if (tau > 3.0 &&
+            (n.w == 0.0 ||
+             (n.w < kNegligible * (total.w + add.w) &&
+              n.abs_l1 <= kNegligible * (total.abs_l1 + add.abs_l1) &&
+              n.abs_l2 <= kNegligible * (total.abs_l2 + add.abs_l2))))
+          break;
+        if (tau + step > kTauMax) return false;
+      }
+    }
+    // total holds the sums at spacing 2h, already times 2h.
+    QuadSums next = total;
+    next.add(add, level == 0 ? 0.0 : 0.5, h);
+    // The relative error of tanh-sinh at spacing h is about the square of
+    // the change from spacing 2h, so a change below 2^-30 leaves about 2^-60.
+    const bool done =
+        level >= 3 && std::fabs(next.w - total.w) <= 0x1p-30 * next.w &&
+        std::fabs(next.w_l1 - total.w_l1) <= 0x1p-30 * next.abs_l1 &&
+        std::fabs(next.w_l2 - total.w_l2) <= 0x1p-30 * next.abs_l2;
+    total = next;
+    if (done) {
+      if (!(std::isfinite(total.w) && std::isfinite(total.w_l1) &&
+            std::isfinite(total.w_l2)))
+        return false;
+      out.add(total, 1.0, 1.0);
+      return true;
+    }
+  }
+  return false;
+}
+
+// The partials of log P by quadrature, where P is the integral of
+// t^(a-1) (1-t)^(b-1) / B(a, b) over [0, z] (upper false) or [z, 1]:
+//   d log P / da = E[log t - (psi(a) - psi(a + b)) | region],
+// and likewise for b with log(1 - t). Both regions are integrated. The one
+// that holds t0 (below) is split there and normalized there; the other is
+// normalized at z, where it is largest, so that its exponents stay small.
+// Since E[log t - psi(a) + psi(a + b)] = 0 over [0, 1], P's partials are
+// also -(V/P) E[... | other region], with V the other region's integral;
+// that form is taken when V < P, where the first one would cancel.
+inline bool quadrature_log_grad(double a, double b, double z, bool upper,
+                                double& d_z, double& d_a, double& d_b) {
+  // t0 is the mode where there is one. Otherwise it is z, moved toward the
+  // end where the density is unbounded until the factor that decays away
+  // from that end is within e of 1, so that w stays below e on the far side
+  // and cannot overflow.
+  double t0 = z;
+  if (a > 1.0 && b > 1.0) {
+    t0 = (a - 1.0) / ((a - 1.0) + (b - 1.0));
+  } else if (a > 1.0) {
+    t0 = std::fmax(z, 1.0 - 1.0 / (a - 1.0));
+  } else if (b > 1.0) {
+    t0 = std::fmin(z, 1.0 / (b - 1.0));
+  }
+  if (!(t0 > 0.0 && t0 < 1.0)) return false;
+  // 1 - t0 and 1 - z are exact at or above 1/2.
+  const BetaIntegrand f0(a, b, t0, 1.0 - t0), fz(a, b, z, 1.0 - z);
+  const double vz = z - t0;
+  // log of w(z)/w(t0), the ratio of the two normalizations.
+  double log_wz = 0.0;
+  if (vz != 0.0) {
+    double l1, l2;
+    f0.at(vz, z, 1.0 - z, log_wz, l1, l2);
+  }
+  QuadSums lower, upper_sums;
+  bool ok;
+  if (t0 < z) {
+    ok = tanh_sinh_interval(f0, -t0, 0.0, 0.0, f0.u0, lower) &&
+         tanh_sinh_interval(f0, 0.0, vz, t0, fz.u0, lower) &&
+         tanh_sinh_interval(fz, 0.0, fz.u0, z, 0.0, upper_sums);
+  } else {
+    ok = tanh_sinh_interval(fz, -z, 0.0, 0.0, fz.u0, lower) &&
+         tanh_sinh_interval(f0, vz, 0.0, z, f0.u0, upper_sums) &&
+         tanh_sinh_interval(f0, 0.0, f0.u0, t0, 0.0, upper_sums);
+  }
+  if (!ok) return false;
+  // Which normalization each region has: at t0 (holds_t0) or at z.
+  const bool lower_at_t0 = t0<z, upper_at_t0 = t0> z;
+  const QuadSums& own = upper ? upper_sums : lower;
+  const QuadSums& other = upper ? lower : upper_sums;
+  const bool own_at_t0 = upper ? upper_at_t0 : lower_at_t0;
+  const bool other_at_t0 = upper ? lower_at_t0 : upper_at_t0;
+  const BetaIntegrand& f_own = own_at_t0 ? f0 : fz;
+  const BetaIntegrand& f_other = other_at_t0 ? f0 : fz;
+  if (!(own.w > 0.0)) return false;
+  // log t - (psi(a) - psi(A)) = k_a + log(t / anchor) with
+  // k_a = log(anchor) + psi(A) - psi(a), which is small near the mean.
+  const double dl_ab = digamma_diff_less_log(a, b);
+  const double dl_ba = digamma_diff_less_log(b, a);
+  const auto k_a = [&](const BetaIntegrand& f) {
+    return log_mul1p(f.t0, f.log_t0, b / a) + dl_ab;
+  };
+  const auto k_b = [&](const BetaIntegrand& f) {
+    return log_mul1p(f.u0, f.log_u0, a / b) + dl_ba;
+  };
+  // log(V / P) with both regions on one normalization. The products below
+  // are formed in logs, since the factors can be subnormal (exp(-723) at
+  // y = 2.5e-10, a = 42, b = 2336) while the products are not.
+  const double log_ratio = (other_at_t0 ? 0.0 : log_wz) -
+                           (own_at_t0 ? 0.0 : log_wz) + std::log(other.w) -
+                           std::log(own.w);
+  const auto times_ratio = [log_ratio](double e) {
+    return e == 0.0
+               ? e
+               : std::copysign(std::exp(log_ratio + std::log(std::fabs(e))), e);
+  };
+  if (log_ratio < 0.0) {
+    d_a = -times_ratio(k_a(f_other) + other.w_l1 / other.w);
+    d_b = -times_ratio(k_b(f_other) + other.w_l2 / other.w);
+  } else {
+    d_a = k_a(f_own) + own.w_l1 / own.w;
+    d_b = k_b(f_own) + own.w_l2 / own.w;
+  }
+  // The density at z over P.
+  d_z = (upper ? -1.0 : 1.0) *
+        std::exp((own_at_t0 ? log_wz : 0.0) - std::log(own.w));
+  return std::isfinite(d_z) && std::isfinite(d_a) && std::isfinite(d_b);
+}
+
+// The partials of log P from the series of one side (see log_inc_beta_grad),
+// choosing among the sides that use_i and use_c allow. Returns false if
+// neither is allowed or the result is not finite. last_resort says that the
+// caller has no other method left, so a V of 0 or a subnormal from Boost is
+// used as it is (below).
+inline bool series_log_inc_beta_grad(double a, double b, double z, bool upper,
+                                     double I, double rho_i, double rho_c,
+                                     bool use_i, bool use_c, bool last_resort,
+                                     double& d_z, double& d_a, double& d_b) {
+  if (!use_i && !use_c) return false;
   const double A = a + b;
-  const double rho_i = std::fmax(A * z / (a + 1.0), z);
-  const double rho_c = std::fmax(A * (1.0 - z) / (b + 1.0), 1.0 - z);
   const double log_z = std::log(z), log1m_z = std::log1p(-z);
-  // psi(A) - psi(a + 1) and psi(A) - psi(b), which the I side uses.
-  const double dpsi_a1 = digamma_diff(a + 1.0, A);
-  const double dpsi_b = digamma_diff(b, A);
+  // psi(A) - psi(a + 1) = psi(A + 1) - psi(a + 1) - 1/A, and psi(A) - psi(b),
+  // each split into the difference of logs and the rest.
+  const double dl_a1 = digamma_diff_less_log(a + 1.0, b);
+  const double dl_b = digamma_diff_less_log(b, a);
   // Take the side with the smaller estimate of the absolute rounding error
-  // of its partials, V * (sum of the magnitudes of the bracket's terms +
+  // of dI/da and dI/db, V * (sum of the magnitudes of the bracket's terms +
   // rounding of the series). V is that side's regularized value; the series
   // terms carry a relative error of about their index, whose mean is
   // kbar = rho / (1 - rho), on a d(log F) of about kbar log1p(kbar / A). The
   // complement's psi differences follow from psi(y + 1) = psi(y) + 1/y; they
-  // are only estimates here, and are recomputed below if that side is taken.
-  // A side with rho >= 1 (growing terms) is never taken.
-  const auto series_error = [A](double rho) {
-    const double kbar = rho / (1.0 - rho);
-    return kbar * std::log1p(kbar / A);
-  };
-  const double logs = std::fabs(log_z) + std::fabs(log1m_z);
-  bool complement;
-  if (rho_i >= 1.0) {
-    complement = true;
-  } else if (rho_c >= 1.0) {
-    complement = false;
-  } else {
+  // are only estimates here.
+  bool complement = use_c;
+  if (use_i && use_c) {
+    const auto series_error = [A](double rho) {
+      const double kbar = rho / (1.0 - rho);
+      return kbar * std::log1p(kbar / A);
+    };
+    const double dpsi_a1 = dl_a1 + std::log1p(b / (a + 1.0)) - 1.0 / A;
+    const double dpsi_b = dl_b + std::log1p(a / b);
+    const double logs = std::fabs(log_z) + std::fabs(log1m_z);
     const double error_i = I * (logs + std::fabs(dpsi_a1) + std::fabs(dpsi_b) +
                                 series_error(rho_i));
     const double error_c =
@@ -118,64 +433,108 @@ inline void inc_beta_grad_ab(double a, double b, double z, double I, double& ga,
                      std::fabs(dpsi_a1 + 1.0 / a) + series_error(rho_c));
     complement = error_c < error_i;
   }
-  const double p = complement ? b : a;
-  const double q = complement ? a : b;
+  // The series of the side other than P gives P's partials through
+  // P = 1 - V: d log P = -(V / P) d log V. Where Boost gives 0 or a
+  // subnormal for V or P, sum P's own series if it is allowed. Otherwise
+  // give up (quadrature is more accurate than a subnormal V, and Boost can
+  // return 0 for a complement far above the smallest double: ibetac at
+  // y = 0.5, a = 1e-200, b = 1e-150 is 0, against about 1e-50), unless the
+  // caller has no better method left (last_resort) and P > 0; then
+  // V is taken as it is, and scale_by_ratio goes through logs.
+  double V = 0.0, P = 0.0;
+  if (complement != upper) {
+    const double Ic =
+        boost::math::ibetac(a, b, z, stan::math::boost_policy_t<>());
+    V = complement ? Ic : I;
+    P = complement ? I : Ic;
+    if (!(std::isnormal(V) && std::isnormal(P))) {
+      if (upper ? use_c : use_i)
+        complement = upper;
+      else if (!(P > 0.0 && last_resort))
+        return false;
+    }
+  }
   const double x = complement ? 1.0 - z : z;
   // 1 - x is exact for x >= 1/2, and then (1 - x) - z is exact too, so
   // x + x_lo is 1 - z to twice the precision. Without it the rounding of x
   // would grow linearly with the term index.
   const double x_lo = complement ? (1.0 - x) - z : 0.0;
-  const double log_x = complement ? log1m_z : log_z;
-  const double log1m_x = complement ? log_z : log1m_z;
-  const double rho = complement ? rho_c : rho_i;
+  // log x + psi(A) - psi(p + 1) and log(1 - x) + psi(A) - psi(q), with the
+  // logs of x and of A/(p + 1) taken together (log_mul1p): near rho = 1
+  // they cancel.
+  double dx, dp, dq;
+  const bool ok =
+      complement ? series_log_grad(
+                       b, a, x, x_lo, z, rho_c,
+                       log_mul1p(x, log1m_z, a / (b + 1.0)) +
+                           digamma_diff_less_log(b + 1.0, a) - 1.0 / A,
+                       log_mul1p(z, log_z, b / a) + digamma_diff_less_log(a, b),
+                       dx, dp, dq)
+                 : series_log_grad(
+                       a, b, x, 0.0, 1.0 - z, rho_i,
+                       log_mul1p(z, log_z, b / (a + 1.0)) + dl_a1 - 1.0 / A,
+                       log_mul1p(1.0 - z, log1m_z, a / b) + dl_b, dx, dp, dq);
+  if (!ok) return false;
+  // d log V / dz, / da and / db; dx/dz = -1 on the complement side.
+  double gz = complement ? -dx : dx;
+  double ga = complement ? dq : dp;
+  double gb = complement ? dp : dq;
+  if (complement != upper) {
+    gz = -scale_by_ratio(gz, V, P);
+    ga = -scale_by_ratio(ga, V, P);
+    gb = -scale_by_ratio(gb, V, P);
+  }
+  if (!(std::isfinite(gz) && std::isfinite(ga) && std::isfinite(gb)))
+    return false;
+  d_z = gz;
+  d_a = ga;
+  d_b = gb;
+  return true;
+}
 
-  // t_{k+1} = t_k (A + k) x / (P1 + k), A = p + q, P1 = p + 1.
-  // dF/dA = sum_k t_k S_k with S_k = sum_{j<k} 1/(A + j); dF/dP1 = -sum_k
-  // t_k sum_{j<k} 1/(P1 + j). Their sum dF/dp is (1 - q) * sum_k t_k D_k
-  // with D_k = sum_{j<k} 1/((A + j)(P1 + j)), which has no cancellation.
-  const double P1 = p + 1.0;
-  double t = 1.0, F = 1.0, dF_dA = 0.0, dF_dD = 0.0;
-  double s_A = 0.0, s_D = 0.0;
-  // Tail bounds after term k with all later ratios <= rho:
-  //   sum_{m>0} t rho^m                    = t g,        g = rho/(1-rho)
-  //   sum_{m>0} t rho^m (s + m inc)        = t (s g + inc g2), g2 = g/(1-rho)
-  // where inc bounds each later increment of s. Stop once each is below
-  // 2^-56 of its sum.
-  const double g = rho / (1.0 - rho), g2 = g / (1.0 - rho);
-  constexpr double kTol = 0x1p-56;
-  // grad_2F1 stops after 1e6 terms without raising an error; so does this.
-  constexpr int64_t kMaxTerms = 1000000;
-  for (int64_t k = 0; k < kMaxTerms; ++k) {
-    const double ak = A + static_cast<double>(k);
-    const double bk = P1 + static_cast<double>(k);
-    const double inv = 1.0 / (ak * bk);
-    const double inv_a = bk * inv;  // 1/(A + k)
-    s_A += inv_a;
-    s_D += inv;
-    const double ratio = ak * ak * inv;  // (A + k)/(P1 + k)
-    t *= ratio * x + ratio * x_lo;
-    F += t;
-    dF_dA += t * s_A;
-    dF_dD += t * s_D;
-    if (t * g <= kTol * F && t * (s_A * g + inv_a * g2) <= kTol * dF_dA &&
-        t * (s_D * g + inv * g2) <= kTol * dF_dD)
-      break;
-  }
-  const double V =
-      complement ? boost::math::ibetac(a, b, z, stan::math::boost_policy_t<>())
-                 : I;
-  // d log V / dp and d log V / dq.
-  const double dpsi_p1 = complement ? digamma_diff(P1, A) : dpsi_a1;
-  const double dpsi_q = complement ? digamma_diff(q, A) : dpsi_b;
-  const double dlog_dp = (log_x + dpsi_p1) + (1.0 - q) * dF_dD / F;
-  const double dlog_dq = (log1m_x + dpsi_q) + dF_dA / F;
-  if (complement) {
-    ga = -V * dlog_dq;
-    gb = -V * dlog_dp;
-  } else {
-    ga = V * dlog_dp;
-    gb = V * dlog_dq;
-  }
+}  // namespace inc_beta_detail
+
+// Sets d_z, d_a and d_b to the partials of log P in z, a and b, where
+// P = I_z(a, b) (upper false) or 1 - I_z(a, b) (upper true), given I, the
+// value of ibeta(a, b, z). Requires a and b positive and finite (the callers
+// check this first). Returns false, leaving the outputs unspecified, at z = 0
+// and z = 1 (where callers keep Stan Math's partials) and wherever it cannot
+// give finite partials.
+inline bool log_inc_beta_grad(double a, double b, double z, bool upper,
+                              double I, double& d_z, double& d_a, double& d_b) {
+  using namespace inc_beta_detail;  // NOLINT(build/namespaces)
+  if (!(z > 0.0 && z < 1.0)) return false;
+  // Both sides are B_x(p, q) = x^p (1-x)^q / p * F with
+  // F = 2F1(p + q, 1; p + 1; x), whose term ratio moves monotonically from
+  // its k = 0 value to x. I side: (p, q, x) = (a, b, z). Complement:
+  // (b, a, 1 - z). rho is the largest term ratio, and rho / (1 - rho) the
+  // mean term index of a geometric series with that ratio.
+  const double A = a + b;
+  const double rho_i = std::fmax(A * z / (a + 1.0), z);
+  const double rho_c = std::fmax(A * (1.0 - z) / (b + 1.0), 1.0 - z);
+  // The series where that mean is at most kSeriesMeanTerms; quadrature
+  // where both sides exceed it (large a and b near the mean of the
+  // distribution); and the series where quadrature fails, as long as it
+  // provably converges (quadrature cannot resolve a shape below about 0.05
+  // at an end where the density is unbounded). Against mpmath, on 71
+  // points near the mean with a + b from 30 to 1e6 and 40 with a + b from
+  // 1e5 to 1e9, no partial missed the default tier with this bound, while
+  // with a bound of 300 eight did (by up to 50 times 2^-53 of the larger
+  // partial), and with the series wherever it converges 44 did (up to
+  // 4.5e3).
+  // There the series takes 2 to 9 us a call and quadrature 26 to 98 us
+  // (notes/performance/2026-12-14-beta-lcdf-gradient.md).
+  constexpr double kSeriesMeanTerms = 100.0;
+  const auto short_series = [](double rho) {
+    return rho < 1.0 && rho <= kSeriesMeanTerms * (1.0 - rho);
+  };
+  return series_log_inc_beta_grad(a, b, z, upper, I, rho_i, rho_c,
+                                  short_series(rho_i), short_series(rho_c),
+                                  false, d_z, d_a, d_b) ||
+         quadrature_log_grad(a, b, z, upper, d_z, d_a, d_b) ||
+         series_log_inc_beta_grad(a, b, z, upper, I, rho_i, rho_c,
+                                  series_converges(rho_i),
+                                  series_converges(rho_c), true, d_z, d_a, d_b);
 }
 
 }  // namespace dens

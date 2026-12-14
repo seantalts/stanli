@@ -2058,18 +2058,27 @@ static void check_collapsed_legacy_cdfs() {
   }
 }
 
-// beta_lcdf and beta_lccdf take their partials in alpha and beta from
-// inc_beta_grad_ab. Their values must stay Stan Math's bit for bit, and the
-// partials must meet the default tier against 40-digit mpmath values
-// (|g - t| <= 20 * 2^-53 * the largest partial). The points cover both
-// sides of the series and the side-choice cases from
-// notes/performance/2026-12-14-beta-lcdf-gradient.md; at 1 - 2^-40, Stan
+// beta_lcdf and beta_lccdf take their partials from log_inc_beta_grad
+// (runtime/kernels/inc_beta_grad.hpp). Their values must stay Stan Math's
+// bit for bit, and the partials must meet the default tier against mpmath
+// values at 40 to 400 digits (|g - t| <= 20 * 2^-53 * the larger of the two
+// shape partials; the partial in y against 20 * 2^-53 * itself). The points
+// cover both sides of the series, the side-choice cases, the quadrature
+// (a = b = 1e12) and the inputs where an earlier version overflowed, lost
+// the offset in psi(b + a) - psi(b), returned an unconverged series, or took
+// 1 - I or 1/P, or scaled by a complement that Boost gave as 0
+// (notes/performance/2026-12-14-beta-lcdf-gradient.md). At 1 - 2^-40, Stan
 // Math's grad_reg_inc_beta stops at its 1e6-term limit.
 static void check_beta_log_cdf_partials() {
   using namespace stanli;
+  constexpr double kNoY = std::numeric_limits<double>::quiet_NaN();
   struct Case {
     bool complement;
     double y, alpha, beta, d_alpha, d_beta;
+    double d_y = kNoY;  // checked, with y a parameter, where given
+    // d_beta against 20 * 2^-53 * itself, as on the scale of log(beta)
+    // (beta d_beta), where it is not small next to d_alpha.
+    bool beta_relative = false;
   };
   const Case cases[] = {
       {false, 0.9, 2.8, 1.2, -8.206390602736292212e-2,
@@ -2091,11 +2100,60 @@ static void check_beta_log_cdf_partials() {
       {true, 0.5, 0.001, 0.001, 5.0000082036806428614e+2,
        -5.0000082036806428614e+2},
       {true, 0.01, 0.3, 80.0, 3.8257340196880807647, -1.5506782293538711423e-2},
+      // (A + k)^2 overflowed in the series and gave NaN.
+      {false, 1e-155, 1.0, 1e155, -0.68298634588784423784,
+       5.8197670686932641293e-156, kNoY, true},
+      {true, 1e-155, 1.0, 1e155, 1.1735630272247269478,
+       -1.0000000000000000143e-155, kNoY, true},
+      // x y underflowed in the digamma difference; ibetac gives 0 here.
+      {false, 0.5, 1e-200, 1e-150, -9.999999999999999937e+149,
+       9.9999999999999996951e+99},
+      {true, 0.5, 1e-200, 1e-150, 1.0000000000000000179e+200,
+       -9.999999999999999937e+149},
+      // ibetac is 0 here too, and P's own series is long (rho = 0.995):
+      // the complement's series may not be scaled by that 0.
+      {false, 0.995, 1e-200, 1e-150, -9.999999999999999937e+149,
+       9.9999999999999996951e+99},
+      {true, 0.005, 1e-150, 1e-200, 9.9999999999999996951e+99,
+       -9.999999999999999937e+149},
+      // b + a rounds to b: psi(b + a) - psi(b) must keep a. In d/dt at
+      // beta = 1e16 exp(t) the dropped a/b is O(1): +0.58198 for the CDF,
+      // -1 for the CCDF.
+      {false, 1e-16, 1.0, 1e16, -0.68298634588784420316,
+       5.8197670686932641453e-17, kNoY, true},
+      {true, 1e-16, 1.0, 1e16, 1.1735630272247269023,
+       -1.0000000000000000291e-16, kNoY, true},
+      // Neither series converges within its term limit (rho is 1 - 1e-12):
+      // quadrature.
+      {false, 0.5, 1e12, 1e12, -5.6418958354787382644e-7,
+       5.6418958354787382644e-7, 2256758.334190743053001},
+      {true, 0.5, 1e12, 1e12, 5.6418958354787382644e-7,
+       -5.6418958354787382644e-7},
+      // The CCDF's denominator is ibetac, not 1 - I. At 1 - 2^-53 the value
+      // log(1 - I) is -inf (I rounds to 1), but the partials are finite.
+      {true, 0.99999, 3.0, 3.0, 0.7833258333108333133, -11.062926714985529527,
+       -299998.49999086524037},
+      {false, 0.99999, 3.0, 3.0, -7.8331408345964643849e-15,
+       1.1062760771597650985e-13, 2.999940000272724660794e-9},
+      {true, 1.0 - 0x1p-53, 2.0, 3.0, 1.0833333333333332501,
+       -36.486800569677101406},
+      {false, 1.0 - 0x1p-53, 2.0, 3.0, -5.9299739701245504573e-48,
+       1.9972225627505616643e-46},
+      // P = I is subnormal: no 1/P, and no partial passes through a
+      // subnormal product. d/dy = a/y = 3 * 2^350.
+      {false, 0x1p-350, 3.0, 1.0, -242.6015131959808583, 1.8333333333333333333,
+       6.8804958479702145348e+105},
+      // A symmetric pair: 1 - 0.75 = 0.25 exactly, and
+      // beta_lcdf(y | a, b) = beta_lccdf(1 - y | b, a).
+      {false, 0.75, 2.5, 4.0, -0.022512070824971101508,
+       0.028969502020227429529},
+      {true, 0.25, 4.0, 2.5, 0.028969502020227429529, -0.022512070824971101508},
   };
   for (const Case& c : cases) {
     const uint16_t op = c.complement ? OP_BETA_LCCDF : OP_BETA_LCDF;
+    const bool with_y = !std::isnan(c.d_y);
     auto r = testutil::run_density(op, {{c.y}, {c.alpha}, {c.beta}},
-                                   {false, true, true});
+                                   {with_y, true, true});
     const double value = c.complement
                              ? stan::math::beta_lccdf(c.y, c.alpha, c.beta)
                              : stan::math::beta_lcdf(c.y, c.alpha, c.beta);
@@ -2103,24 +2161,89 @@ static void check_beta_log_cdf_partials() {
     std::snprintf(tag, sizeof tag, "beta_%s(%.17g | %.17g, %.17g)",
                   c.complement ? "lccdf" : "lcdf", c.y, c.alpha, c.beta);
     expect_eq(std::string(tag) + " value", r.value, value);
+    const size_t k = with_y ? 1 : 0;
     const double bound =
         20 * 0x1p-53 * std::max(std::fabs(c.d_alpha), std::fabs(c.d_beta));
     expect_true(std::string(tag) + " d_alpha",
-                std::fabs(r.grad[0] - c.d_alpha) <= bound);
-    expect_true(std::string(tag) + " d_beta",
-                std::fabs(r.grad[1] - c.d_beta) <= bound);
+                std::fabs(r.grad[k] - c.d_alpha) <= bound);
+    expect_true(
+        std::string(tag) + " d_beta",
+        std::fabs(r.grad[k + 1] - c.d_beta) <=
+            (c.beta_relative ? 20 * 0x1p-53 * std::fabs(c.d_beta) : bound));
+    if (with_y)
+      expect_true(
+          std::string(tag) + " d_y",
+          std::fabs(r.grad[0] - c.d_y) <= 20 * 0x1p-53 * std::fabs(c.d_y));
   }
-  // At y = 1, the partials stay Stan Math's, including d_beta = -inf.
-  {
-    auto r = testutil::run_density(OP_BETA_LCDF, {{1.0}, {2.0}, {3.0}},
-                                   {false, true, true});
-    stan::math::var a = 2.0, b = 3.0;
-    stan::math::var lp = stan::math::beta_lcdf(1.0, a, b);
-    lp.grad();
-    expect_eq("beta_lcdf(1 | 2, 3) value", r.value, lp.val());
-    expect_eq("beta_lcdf(1 | 2, 3) d_alpha", r.grad[0], a.adj());
-    expect_eq("beta_lcdf(1 | 2, 3) d_beta", r.grad[1], b.adj());
-    stan::math::recover_memory();
+  // At y = 0 and y = 1 the value and every partial stay Stan Math's,
+  // including its infinities and NaNs.
+  for (bool complement : {false, true})
+    for (double y : {0.0, 1.0})
+      for (auto [a0, b0] : {std::pair{2.0, 3.0}, std::pair{0.5, 0.7}}) {
+        const uint16_t op = complement ? OP_BETA_LCCDF : OP_BETA_LCDF;
+        auto r =
+            testutil::run_density(op, {{y}, {a0}, {b0}}, {true, true, true});
+        stan::math::var yv = y, a = a0, b = b0;
+        stan::math::var lp = complement ? stan::math::beta_lccdf(yv, a, b)
+                                        : stan::math::beta_lcdf(yv, a, b);
+        lp.grad();
+        char tag[96];
+        std::snprintf(tag, sizeof tag, "beta_%s(%g | %g, %g)",
+                      complement ? "lccdf" : "lcdf", y, a0, b0);
+        expect_eq_or_both_nan(std::string(tag) + " value", r.value, lp.val());
+        expect_eq_or_both_nan(std::string(tag) + " d_y", r.grad[0], yv.adj());
+        expect_eq_or_both_nan(std::string(tag) + " d_alpha", r.grad[1],
+                              a.adj());
+        expect_eq_or_both_nan(std::string(tag) + " d_beta", r.grad[2], b.adj());
+        stan::math::recover_memory();
+      }
+  // A vector y and beta with a scalar alpha, scaled by a seed. alpha's
+  // partial sums over the elements, so one non-finite element would turn it
+  // into NaN even under a zero seed. Each partial must be the seed times the
+  // scalar kernel's.
+  const std::vector<double> ys{1e-155, 0.3, 1e-16}, betas{1e155, 2.5, 1e16};
+  const double alpha = 1.0;
+  for (uint16_t op : {OP_BETA_LCDF, OP_BETA_LCCDF}) {
+    double sum_alpha = 0.0;
+    std::vector<double> d_beta;
+    for (size_t i = 0; i < ys.size(); ++i) {
+      auto r = testutil::run_density(op, {{ys[i]}, {alpha}, {betas[i]}},
+                                     {false, true, true});
+      sum_alpha += r.grad[0];
+      d_beta.push_back(r.grad[1]);
+    }
+    for (double weight : {1.0, -2.75, 0.0}) {
+      OpList g;
+      const int y_slot = g.add_slot((int64_t)ys.size(), false);
+      const int a_slot = g.add_slot(1, true);
+      const int b_slot = g.add_slot((int64_t)betas.size(), true);
+      const int w = g.add_slot(1, false), lp = g.add_slot(1, false);
+      const int scaled = g.add_slot(1, false);
+      testutil::add_density(g, op, {y_slot, a_slot, b_slot}, lp);
+      g.add_op(OP_MUL, {lp, w}, scaled);
+      g.result_slot = scaled;
+      OpListRunner ex(std::move(g));
+      for (size_t i = 0; i < ys.size(); ++i) {
+        ex.value_ptr(y_slot)[i] = ys[i];
+        ex.param_ptr(b_slot)[i] = betas[i];
+      }
+      ex.param_ptr(a_slot)[0] = alpha;
+      ex.value_ptr(w)[0] = weight;
+      std::vector<double> grad(1 + betas.size());
+      ex.gradient(grad.data());
+      char tag[96];
+      std::snprintf(tag, sizeof tag, "beta_%s vector seed %g",
+                    op == OP_BETA_LCCDF ? "lccdf" : "lcdf", weight);
+      // Equal as numbers (the adjoint sum may turn -0 into +0) and finite.
+      const auto same = [](double got, double want) {
+        return std::isfinite(got) && got == want;
+      };
+      expect_true(std::string(tag) + " d_alpha",
+                  same(grad[0], weight * sum_alpha));
+      for (size_t i = 0; i < betas.size(); ++i)
+        expect_true(std::string(tag) + " d_beta[" + std::to_string(i) + "]",
+                    same(grad[1 + i], weight * d_beta[i]));
+    }
   }
 }
 
