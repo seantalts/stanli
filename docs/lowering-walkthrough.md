@@ -1,42 +1,42 @@
-# Tutorial: three small models through every layer
+# Lowering walkthrough: three models through the `0.36.0` StanLIR pipeline
 
-This tutorial follows three small models through each layer of stanli,
-from Stan source to gradient. The models are in order of how often their
-shape occurs in practice:
+This walkthrough traces three small Stan models step by step through every
+layer of stanli's `0.36.0` architecture—from Stan source to Portable MIR
+(`STANLI6:`), StanLIR-High, optimization passes and reverse-mode AD,
+`BlockLoopPlan` and StanLIR-Core, and execution on the bytecode VM, Cranelift
+JIT, or WASM SIMD128 JIT:
 
-1. **A linear regression.** This is the normal path. Nearly every real
-   model takes it.
-2. **A branch on a parameter.** The branch that runs can change at every
-   evaluation. You will see how stanli keeps it.
-3. **A recurrence.** Each step reads what the previous step wrote, so no
-   pass can turn the loop into vector operations.
+1. **A linear regression.** The normal path taken by nearly every real model.
+2. **A branch on a parameter.** Control flow that can change at every leapfrog
+   step.
+3. **A sequential recurrence.** A loop where trip `t` reads what trip `t - 1`
+   wrote, so it stays sequential.
 
-The MIR listings below are what stanc prints. `execution_manifest
---program` prints a StanLIR program as text, but its exact form changes
-as the compiler changes, so this tutorial describes the programs in
-words. The last section shows how to print them yourself.
+The MIR snippets below show what `stanc3` produces. `execution_manifest
+--program` and `stanli_check --dump-passes=...` print the live StanLIR IR, so
+the final section gives commands to inspect all three models yourself.
 
-If you have not read [how-it-works.md](how-it-works.md), here is the one
-paragraph that you need from it. stanli does not generate C++ for a model.
-It translates a model into a program in its own small language, StanLIR,
-whose operations are arithmetic, loops, branches and calls of precompiled
-kernels. When the model loads, stanli also writes a reverse program for
-the gradient. It runs the program forward to get the value and the
-reverse program to get the gradient, first in its interpreter and, in a
-build with the Cranelift JIT, later as machine code.
+If you have not read [how-it-works.md](how-it-works.md), the short version is:
+stanli does not generate or compile C++ for a model. It lowers the model's
+Portable MIR into **StanLIR-High**, runs data-aware optimization passes,
+differentiates the IR statically with `ReverseAd` into paired forward and
+backward programs, lowers to **StanLIR-Core**, and runs immediately on a flat
+pre-decoded bytecode VM (`VmFunc`) while handing off to the native Cranelift
+JIT (or WASM SIMD128 JIT in browsers/Node/webR).
 
-These terms appear throughout:
+### Key terms
 
-| word | meaning |
+| Term | Meaning |
 | --- | --- |
-| value | one result in a StanLIR program: a scalar, vector or matrix with a fixed type and size |
-| op | one step of a program: reads some values and writes others; a `For`, `While` or `If` op holds nested lists of ops |
-| kernel | the precompiled C++ that a `CallKernel` op runs: a `forward` function and a `backward` function |
-| adjoint | the running derivative of the final answer with respect to some value; the reverse program reads and updates these |
-| tape | the values that the forward program saves for the reverse program, in storage that stanli keeps between evaluations |
-| scratch | working memory of one kernel call, on the tape, where a forward saves what its backward will need |
+| `Value` | One SSA-like result in StanLIR: a scalar, vector, or matrix with a fixed type and shape. |
+| `Stage` | When a value is first known (`Build`, `Data`, or `Gradient`, plus loop nesting depth in [`stanlir_stage.hpp`](../runtime/include/stanli/stanlir_stage.hpp)). |
+| `Op` | One step of a StanLIR program; `For`, `While`, and `If` hold nested regions of ops. |
+| Kernel | Precompiled C++ invoked by a `CallKernel` op (pure-double analytic, stdlib-generated, recorder, or nested Stan Math). |
+| Adjoint | The running derivative of the log density with respect to a value; accumulated by the backward program. |
+| Tape | Forward values saved for the reverse pass in a reusable buffer kept across evaluations. |
+| `ScratchArena` | Per-runner 64-byte-aligned bump allocator inside `EvalState` ([`kernel_types.hpp`](../runtime/include/stanli/kernel_types.hpp)) for temporary kernel workspace. |
 
-## Part 1: the normal path
+## Part 1: linear regression (the normal path)
 
 ### The model
 
@@ -59,154 +59,159 @@ model {
 }
 ```
 
-This is a linear regression with priors. It has no branches and no
-loops. Most models that people run have this shape, and what stanli
-does here carries over directly to GLMs and hierarchical models.
+This model has no branches and no explicit loops. Everything stanli does here
+carries over directly to GLMs and hierarchical models.
 
-### Layer 1: the compiler's tree
+### Layer 1: embedded `stanc3` and Portable MIR (`STANLI6:`)
 
-stanli does not parse Stan itself. It links in the official compiler,
-stanc3, and asks it for its typed intermediate representation, the MIR.
-`stanc --debug-transformed-mir` prints the MIR. Here is the sampling
-statement, trimmed:
+stanli links `stanc3` directly ([`compiler/native/stanc_embed.ml`](../compiler/native/stanc_embed.ml),
+or `stanc.js` in browser/QuickJS builds) and serializes the typed, optimized
+MIR into its streaming binary **`STANLI6:`** wire format
+([`compiler/ocaml/portable_mir.ml`](../compiler/ocaml/portable_mir.ml)). Here
+is the sampling statement in MIR (trimmed):
 
-```
+```text
 (FunApp (StanLib normal_lpdf (FnLpdf true) AoS)
   ((Var y)   ... (adlevel DataOnly) ...
    (FunApp (StanLib Plus ...))  ... (adlevel AutoDiffable) ...))
 ```
 
-Two annotations on this tree control everything that follows.
+Two compiler annotations drive lowering:
 
-**`adlevel`** is the result of the compiler's taint analysis.
-`AutoDiffable` means that a parameter reaches this expression.
-`DataOnly` means that the expression is fixed once the data is read.
-Lowering trusts these labels completely. stanli computes a `DataOnly`
-subtree when the model loads, either directly or through the passes
-that fold data, so its result becomes a constant, or a table of values
-inside a loop. The gradient has to flow through an `AutoDiffable`
-subtree, so that subtree must become something differentiable.
+- **`adlevel`:** `DataOnly` means an expression is fixed once the data loads;
+  `AutoDiffable` means a parameter reaches it. Lowering trusts these labels so
+  `DataOnly` subtrees fold at load time into constants or per-trip data tables,
+  while `AutoDiffable` subtrees become differentiable StanLIR ops.
+- **`(FnLpdf true)`:** indicates a `~` sampling statement (`propto = true`), so
+  additive terms that depend only on constants and data can be dropped.
 
-**`(FnLpdf true)`** says that the model wrote this density with `~`, so
-its constant terms are dropped. This is the `lup` ("log unnormalized
-probability") in the internal name that CmdStan uses. Which terms get
-dropped depends on which arguments are parameters. The `adlevel` of
-each argument gives exactly that information, and Layer 2 uses it.
+### Layer 2: lowering to StanLIR-High (`stanlir_lower_mir.cpp`)
 
-### Layer 2: the StanLIR program
+[`runtime/src/stanlir_lower_mir.cpp`](../runtime/src/stanlir_lower_mir.cpp)
+walks the decoded MIR and emits the `log_prob` function in **StanLIR-High**:
 
-Lowering ([`stanlir_lower_mir.cpp`](../runtime/src/stanlir_lower_mir.cpp))
-walks the tree and writes the `log_prob` program. For this model, the
-program does these things in order:
+1. Reads the three unconstrained parameters from the input buffer. `sigma`
+   passes through its `<lower=0>` transform kernel (`exp`), returning both the
+   positive `sigma` and the log Jacobian adjustment.
+2. Computes `alpha + beta * x` as a scalar-vector multiply followed by a
+   broadcast add. `x` and `y` are bound directly from the loaded data pool.
+3. Emits a `normal_lpdf` call for the sampling statement (`y`, mean vector,
+   `sigma`) and three scalar `normal_lpdf` calls for the priors. Each density
+   carries a `DensityMode` variant byte
+   ([`runtime/include/stanli/kernel_types.hpp`](../runtime/include/stanli/kernel_types.hpp))
+   encoding which arguments are active (bits 0–5), elementwise mode (bit 6),
+   and `propto` (bit 7): `0x86` for the likelihood (mean and `sigma` active,
+   `propto` on) and `0x81` for each prior (argument 0 active, `propto` on).
+4. Adds the log Jacobian term to `target`.
 
-- It reads the three unconstrained parameters from its input. `sigma`
-  goes through the kernel of its `<lower=0>` transform, which returns the
-  positive `sigma` that the model sees and the log Jacobian of the
-  transform.
-- It computes `alpha + beta * x`: one multiply of a scalar by a vector,
-  then one broadcast add. The data vector `x` is not computed by any op.
-  stanli loads the data into the program when the model loads.
-- It calls the `normal_lpdf` kernel once for the sampling statement, with
-  the observed `y`, the vector of means and `sigma`. One number comes out,
-  the summed log density, and the program adds it to the target. This is
-  one call for any N.
-- It calls the density three more times for the priors, with scalar
-  arguments.
-- It adds the Jacobian term to the target last, as CmdStan adds it to its
-  accumulator.
+The op count does not grow with `N`; only the vector lengths do.
 
-The number of ops does not grow with N. Only the sizes of the vectors
-grow. CmdStan's generated C++ builds autodiff records for the same
-statement on every evaluation. stanli runs the same short list of ops over
-vectors that already exist.
+### Layer 3: `ModelPipeline` passes and automatic `Stage::Data` pruning
 
-Each density call carries a *variant* byte. It is worth decoding once,
-because this is where the `adlevel` labels end up. For a density call,
-bits 0-5 mark which arguments are autodiffable, bit 6 marks the
-elementwise form, and bit 7 marks the dropped-constants form
-(`DensityMode` in
-[`kernel_types.hpp`](../runtime/include/stanli/kernel_types.hpp)). The
-sampling statement gets `0x86`: propto, with arguments 1 and 2 (the mean
-and `sigma`) active and argument 0 (the data `y`) inactive. The priors get
-`0x81`: propto with only argument 0 active, because in a prior the
-"observation" is the parameter. The kernel uses this byte to compute
-exactly the data/parameter combination that CmdStan's generated code
-would have used. That is why the dropped constants, and therefore the log
-density, match CmdStan.
+[`runtime/src/stanlir_pipeline.cpp`](../runtime/src/stanlir_pipeline.cpp) now
+optimizes the StanLIR-High function through its canonical phases, sharing a
+single [`AnalysisCache` and `ValueFacts`](../runtime/src/stanlir_passes_internal.hpp)
+across passes:
 
-### Layer 2½: write it as a loop
+- **Scalar & loop fixed point:** folds constants and data, forwards stores,
+  hoists loop invariants, eliminates dead code and common subexpressions, and
+  checks for fused GLM or dot-product patterns.
+- **Stdlib density inlining & `Stage::Data` `propto` pruning:** `normal_lpdf`
+  is defined as plain textbook Stan in
+  [`runtime/stdlib/scalar/normal_lpdf.stanfunctions`](../runtime/stdlib/scalar/normal_lpdf.stanfunctions)
+  with no manual `include_summand` guards. When `pass_inline_stdlib_densities`
+  ([`runtime/src/stanlir_stdlib_inline.cpp`](../runtime/src/stanlir_stdlib_inline.cpp))
+  inlines the density (on JIT-enabled builds), StanLIR inspects each value's
+  `Stage` (`Build` / `Data` / `Gradient`) and automatically drops top-level
+  additive `Stage::Data` terms for `propto = true` calls—so `-0.5 * log(2 * pi())`
+  disappears automatically while `propto = false` keeps it exact. Inlining also
+  lets `alpha + beta * x` fuse directly into the density's loop body, avoiding
+  an intermediate length-`N` vector write and read.
 
-Real models often say the same thing element by element:
+### Layer 3½: what if you wrote it as a loop?
+
+Real Stan models often write the likelihood element by element:
 
 ```stan
-  for (n in 1:N) {
-    y[n] ~ normal(alpha + beta * x[n], sigma);
-  }
+for (n in 1:N) {
+  y[n] ~ normal(alpha + beta * x[n], sigma);
+}
 ```
 
-A pass of stanc3 that stanli's compiler pipeline selects rewrites some
-loops like this into the vectorized statement before stanli sees the
-model. A loop that stays a loop becomes a StanLIR `For` op whose body
-calls the density once per trip. The passes move work that does not
-change between trips out of the loop. In a build with the JIT, the loop
-becomes a loop in machine code. In a build without the JIT, a pass turns
-a loop whose body maps containers element by element, or adds one term
-to the target per trip, into whole-vector ops, so that the interpreter
-dispatches one op for the whole vector instead of one op per element.
+Several layers cooperate on this loop:
 
-### Layer 3: forward, or where the math lives
+1. `stanc3`'s optimization pipeline vectorizes simple elementwise loops before
+   lowering.
+2. Any loop that remains becomes a StanLIR `For` op. `pass_loop_data_tables`
+   ([`runtime/src/stanlir_loop_tables.cpp`](../runtime/src/stanlir_loop_tables.cpp))
+   precomputes data-only loop expressions into tables, and LICM hoists
+   loop-invariant work out of the body.
+3. For independent loops with enough iterations, `ReverseAd` marks the loop
+   `kForBlock`, and [`plan_block_loop`](../runtime/src/stanlir_block_plan.cpp)
+   builds a 64-lane SIMD **`BlockLoopPlan`** (`PLN1`) shared by the bytecode
+   VM, Cranelift JIT, and WASM SIMD128 JIT.
+4. When within-chain parallelism is enabled and the loop is large enough,
+   `pass_outline_parfor_loops`
+   ([`runtime/src/parfor_loop.cpp`](../runtime/src/parfor_loop.cpp)) outlines
+   the high-IR loop into an `OP_PAR_FOR` kernel run across threads by
+   `ParForTeam`.
 
-Reverse-mode AD ([`stanlir_ad.cpp`](../runtime/src/stanlir_ad.cpp)) turns
-the program into a forward function and a backward function. The forward
-function computes the same values as the program and also pushes onto the
-tape what the backward function will need.
+### Layer 4: static reverse-mode AD and StanLIR-Core
 
-Most ops do what you would write yourself: an add adds and a multiply
-multiplies. A density call is more interesting, because a density forward
-has a second job. It must save what the backward will need. The
-`normal_lpdf` kernel's forward computes the summed log density. It also
-writes into its scratch the partial derivative of the result with respect
-to every element of every active argument: here one partial for each mean
-and one accumulated partial for `sigma`.
+[`ReverseAd`](../runtime/src/stanlir_ad.cpp) differentiates the optimized
+StanLIR-High function once at load time into two fixed functions:
 
-stanli does not write its own derivatives for most densities. A generic
-density kernel binds each active argument as a small recording scalar
-([`recorder.hpp`](../runtime/include/stanli/recorder.hpp)) and calls the
-same `stan::math` template that CmdStan calls. stan-math's
-operands-and-partials code computes the value and the partials in plain
-doubles, and the recorder points them at the scratch. A few common
-densities, `normal_lpdf` among them, have fused kernels
-([`density_fused.cpp`](../runtime/kernels/density_fused.cpp)) that
-[`test_density_fused`](../tests/test_density_fused.cpp) compares with the
-Stan Math code.
+- **Forward function:** computes the log density and pushes onto the tape only
+  the intermediate values (or kernel scratch) the reverse sweep needs. If a
+  density stayed as a kernel call (for example on a no-JIT or WASM build), its
+  stdlib-generated kernel
+  ([`runtime/kernels/stdlib_densities.cpp`](../runtime/kernels/stdlib_densities.cpp))
+  or recording-scalar kernel
+  ([`runtime/include/stanli/recorder.hpp`](../runtime/include/stanli/recorder.hpp))
+  computes both the value and partials in plain doubles using `EvalState`'s
+  `ScratchArena`. (Long-tail functions with no analytic or recorder path use a
+  localized nested Stan Math tape in
+  [`runtime/include/stanli/legacy.hpp`](../runtime/include/stanli/legacy.hpp).)
+- **Backward function:** seeds the log density adjoint with `1.0` and walks the
+  operations in reverse:
+  - target additions pass the adjoint unchanged to each term;
+  - each density pullback (inlined loop body or kernel backward) accumulates
+    partials into the adjoints of active inputs—skipping `DataOnly` `y`;
+  - the broadcast add and scalar-vector multiply reduce vector adjoints back
+    onto `alpha` and `beta`;
+  - the `<lower=0>` transform pullback multiplies `sigma`'s adjoint by the
+    transform derivative and adds the log Jacobian adjoint.
 
-### Layer 4: backward, or the program read in reverse
+Finally, [`lower_to_core`](../runtime/src/stanlir_core.cpp) lowers the module
+into **StanLIR-Core** (stripping `CustomVjp` ops into their primal/pullback
+forms and canonicalizing `Copy` and `Reduce` ops) and verifies every invariant.
 
-The backward function runs the ops in reverse order. It starts with the
-adjoint of the log density set to 1, and each step adds contributions to
-the adjoints of its inputs:
+### Layer 5: executing StanLIR-Core
 
-- The additions to the target pass their adjoint to every term unchanged.
-- Each density call's backward multiplies each partial saved in its
-  scratch by the output adjoint and adds the product into the argument's
-  adjoint. The data argument gets nothing, as the variant byte said.
-- The broadcast add and the scalar-times-vector multiply sum the vector
-  adjoints back onto `alpha` and `beta`.
-- The transform of `sigma` multiplies the adjoint of the constrained
-  `sigma` by the slope of the transform, adds the Jacobian term's adjoint,
-  and writes the result to the adjoint of the unconstrained `sigma`.
+- **Bytecode VM (`VmFunc`):**
+  [`runtime/src/stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp)
+  compiles the StanLIR-Core functions into a flat, pre-decoded instruction
+  array and runs the first evaluations immediately with zero JIT startup delay.
+- **Native Cranelift JIT:** once the program reaches `min_runs` (16 by default),
+  [`runtime/src/stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp)
+  serializes StanLIR-Core plus its trailing `PLN1` block plans (`SLR1` wire
+  format) and compiles them on a background thread via `rust/stanli_jit`.
+  [`block_simd.rs`](../rust/stanli_jit/src/lower/block_simd.rs) emits 64-lane
+  `f64x2` SIMD loops with compensated outer reductions, and each runner swaps
+  to native machine code at the start of the next evaluation with bit-identical
+  results.
+- **WASM SIMD128 JIT:** in browser, Node, and webR builds,
+  [`runtime/src/stanlir_wasm_emit.cpp`](../runtime/src/stanlir_wasm_emit.cpp)
+  emits a compact WebAssembly binary module sharing `env.memory` zero-copy with
+  `stanli.wasm`, using `f64x2` (`v128`) SIMD128 or scalar `f64` fallback.
 
-At the end, the adjoints of the three unconstrained parameters are the
-gradient, in declaration order.
+### Where `MirInterp` runs
 
-### The MIR interpreter
-
-One more part of the runtime belongs here. Transformed data runs once,
-when the model loads, on a plain tree-walking interpreter over the MIR.
-The interpreter keeps names and Stan semantics and does no lowering. It
-also computes data-only expressions that the lowerer asks it for. It is
-slow, but none of its work is inside the sampler's inner loop. The log
-density and generated quantities always run as StanLIR.
+`transformed data` (not present in this small model) runs once at model load on
+the double-only MIR interpreter
+([`runtime/include/stanli/mir_interp.hpp`](../runtime/include/stanli/mir_interp.hpp)),
+which also answers data-only size/condition probes during lowering. `log_prob`
+and `write_array` always execute as StanLIR-Core.
 
 ## Part 2: a branch on a parameter
 
@@ -230,55 +235,41 @@ model {
 }
 ```
 
-The model has one decision and one density. This example is about the
-decision. The density gives the branch something downstream that uses
-its result.
-
 ### A branch that stays a branch
 
-In the MIR, the condition has the annotation that causes the problem:
+In the Portable MIR, the condition carries `adlevel AutoDiffable`:
 
-```
+```text
 (IfElse ((FunApp (StanLib Greater__ ...)
-           (Var theta)  ... (adlevel AutoDiffable) ...
-           (Lit Int 0)  ... (adlevel DataOnly) ...)) ...)
+           (Var theta) ... (adlevel AutoDiffable) ...
+           (Lit Int 0) ... (adlevel DataOnly) ...)) ...)
 ```
 
-`adlevel AutoDiffable` on an `if` condition means that stanli cannot
-resolve the branch at load time. If the condition depended only on
-data, stanli would know which arm runs. This condition changes with
-`theta` at every leapfrog step.
+Because `theta > 0` depends on a parameter (`Stage::Gradient`), no load-time
+pass can fold it away. Lowering emits a StanLIR `If` op holding two nested
+regions (one per arm), each yielding its value of `m` into the same output
+`ValueId`. (Per Stan semantics, an unassigned local starts as `NaN`.)
 
-StanLIR has an op for this: `If`. It takes the condition and holds two
-nested lists of ops, one for each arm. Each arm ends by yielding its value
-of `m`, so the result is in the same place whichever arm ran. The density
-call after the `If` is the same kind of call as in Part 1, whether its mean
-came out of a branch or not. Stan defines an unassigned local
-variable to be NaN, so `m` starts as NaN.
+### The backward of a branch
 
-### The backward: the arm that ran
-
-The backward function has an `If` too, on the same condition. It runs the
-reverse of the arm that the forward ran, so the gradient is the derivative
-of the branch that ran, which is what CmdStan's generated C++ computes for
-the same statement. (Inside a loop, where the condition can change from
-trip to trip, the forward pushes one bit per trip onto the tape, or the
-backward computes the condition again.)
+`ReverseAd` emits a matching `If` op in the backward function on the same
+condition, running the reverse of whichever arm ran in the forward pass. Inside
+a loop where the condition can flip from trip to trip, the forward pass pushes
+one condition bit per trip onto the tape and the backward pass pops it in
+reverse order.
 
 ### Check it by hand
 
-This model is small enough to check on paper. `stanli_check` evaluates it
-at `theta` = 0.1, and the data below sets `y` = 0.7.
+Evaluate at `theta = 0.1` with `y = 0.7`:
 
-At `theta` = 0.1 the condition is true, so `m` = 0.2. The
-dropped-constants log density is -(0.7 - 0.2)²/2 = -0.125. The gradient
-is (0.7 - 0.2) · d(m)/d(theta) = 0.5 · 2 = 1. The 2 in that product is the
-derivative of the arm that ran. It flows through the density's backward
-(from Part 1), into the reverse of the `If`, and out to `theta`.
-`stanli_check` prints these two values, up to the last-bit error of
-computing 0.7 - 0.2 in floating point.
+- `theta > 0` is true, so `m = 2 * 0.1 = 0.2`.
+- The `propto` log density is `-(0.7 - 0.2)^2 / 2 = -0.125`.
+- The gradient is `(0.7 - 0.2) * d(m)/d(theta) = 0.5 * 2 = 1.0`.
 
-## Part 3: a recurrence
+The factor `2` comes from the taken arm's backward region, flows through the
+`normal_lpdf` pullback, and accumulates onto `theta`'s adjoint.
+
+## Part 3: a sequential recurrence
 
 ### The model
 
@@ -304,66 +295,58 @@ model {
 }
 ```
 
-The model keeps a two-element state and updates it ten times. Each step
-reads what the previous step wrote. This is a miniature HMM forward pass,
-GARCH volatility update or AR filter, all of which are *sequential*
-models. The density is written as an explicit `lp += normal_lpdf(...)`,
-which keeps all constants.
+This is a miniature HMM forward pass, GARCH volatility filter, or AR recursion.
+The explicit `lp += normal_lpdf(...)` keeps all normalizing constants
+(`propto = false`).
 
-### A loop that stays a loop
+### A loop that stays sequential
 
-No pass can turn this loop into vector operations: iteration t reads the
-`s` that iteration t-1 wrote, so computing the iterations together would
-change the math. The loop becomes a StanLIR `For` op with ten trips. The
-state `s` and the running `lp` are values that the loop carries from one
-trip to the next. The body computes the dot product, the `tanh`, the
-scaled second element, the density and an `lgamma` call.
-
-`w` does not appear as a computation anywhere. `[0.8, 0.2]'` is
-`DataOnly`, so stanli computes it when the model loads, and its values
-become constants of the program.
+Trip `t` reads the `s` written by trip `t - 1`, so neither vectorization nor
+`kForBlock` SIMD can run iterations concurrently without changing the math. The
+loop stays a sequential StanLIR `For` op with 10 trips carrying `(s, lp)`.
+Meanwhile, `w = [0.8, 0.2]'` has `Stage::Data`, so constant/data folding
+materializes it once at load time and no ops compute `w` during sampling.
 
 ### The backward of a loop
 
-The dot product's derivative with respect to `w` needs the values of `s`
-at the moment the dot product ran. But each trip writes a new `s`, so by
-the time the backward runs, the values that an earlier trip read are gone
-from the loop's carried values. Reverse-mode AD handles this when it
-writes the forward function: in a loop body, the forward pushes each value
-that the backward will need onto the tape, once per trip. The backward
-function runs the trips in reverse order and pops those values as it goes.
+Each trip overwrites `s`, yet the backward pass of `tanh(a)`, `dot_product`,
+`normal_lpdf`, and `lgamma` needs the intermediate values from each trip.
+`ReverseAd` analyzes the loop once at load time: the forward loop pushes only
+the required per-trip values onto the tape, and the backward loop runs from
+`t = 10` down to `1`, popping those values in reverse and accumulating adjoints
+into the carried state.
 
-Reverse-mode autodiff always makes this trade. It must remember enough of
-the forward pass to run the chain rule backward. CmdStan remembers by
-recording a tape node for every operation, on every evaluation. stanli
-decides once, at load, which values to remember, and the tape holds only
-those values.
+At startup, `VmFunc` interprets the 10-trip loop immediately; after `min_runs`
+evaluations, the Cranelift JIT compiles the entire forward and backward loops
+into native machine code (still calling precompiled kernels where needed, such
+as `lgamma`).
 
-In a build with the JIT, the runner compiles both functions into machine
-code once the program has run often enough, loop included. The kernel
-calls, such as `lgamma`, still run the same precompiled kernels, and their
-backward functions are the same code that the interpreter calls.
+## Reproduce it yourself
 
-## Reproduce it
-
-From a built checkout (see [hacking.md](hacking.md)), save the three
-models as `ex1.stan`, `ex2.stan` and `ex3.stan`. Save this data as
-`ex1.json`:
+From a built checkout (see [hacking.md](hacking.md)), save the three models as
+`ex1.stan`, `ex2.stan`, and `ex3.stan`. Save `ex1.json`:
 
 ```json
 {"N": 5, "x": [-2, -1, 0, 1, 2], "y": [-1.9, -1.1, 0.2, 0.9, 2.1]}
 ```
 
-Save `{"y": 0.7}` as `ex23.json`. Then write the unoptimized MIR of each
-model (an encoded document that `execution_manifest` reads, not the tree
-printed above), and evaluate the model:
+and save `{"y": 0.7}` as `ex23.json`. Then emit Portable MIR (`STANLI6:`),
+inspect the StanLIR programs and pipeline stages, and evaluate `log_prob` and
+its gradient:
 
-```
+```bash
+# Emit Portable MIR (unoptimized stanc3 passes)
 build-rel/stanli_check --emit-mir ex1.stan --passes none > ex1.mir
-build-rel/execution_manifest ex1.mir ex1.json --program  # the StanLIR programs
-build-rel/execution_manifest ex1.mir ex1.json            # which engine runs each part
-build-rel/stanli_check ex1.stan ex1.json                 # lp and gradient at one point
+
+# Inspect the prepared StanLIR-Core programs and execution summary
+build-rel/execution_manifest ex1.mir ex1.json --program
+build-rel/execution_manifest ex1.mir ex1.json
+
+# Evaluate log density and gradient at one point (and optionally dump passes)
+build-rel/stanli_check ex1.stan ex1.json
+build-rel/stanli_check ex1.stan ex1.json --dump-passes=lower,stanlir_passes,inline_stdlib_densities
 ```
 
-Use the same commands for `ex2` and `ex3`, with `ex23.json`.
-`STANLI_DISABLE_JIT=1` runs the interpreter alone.
+Run the same commands on `ex2.stan` and `ex3.stan` with `ex23.json`. Set
+`STANLI_DISABLE_JIT=1` to run on the flat bytecode VM alone, or
+`STANLI_JIT_SYNC=1` to compile synchronously with Cranelift.
