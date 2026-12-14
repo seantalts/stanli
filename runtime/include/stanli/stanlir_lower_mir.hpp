@@ -331,7 +331,6 @@ struct MirIslandOptions {
 // GLM gather fusion, and the interpreter's loop vectorization.
 struct ModelPasses {
   bool enabled = true;
-  bool cse_regroup = false;  // PassOptions::cse_regroup
   bool vectorize_for_interp = false;
   // STANLI_DUMP_PASSES-style hook: called with each stage's name after it
   // runs (may be empty).
@@ -415,11 +414,6 @@ struct StdlibPartCall {
   bool propto = false;
   // stanli_idx(): an I32 value, or invalid for 0.
   ValueId idx;
-  // Optional scalar-broadcast split for AOT kernel emission (gen_stdlib.py):
-  //   0 = none, 1 = keep only terms depending exclusively on split_scalars
-  //   (once), 2 = drop terms depending exclusively on split_scalars (loop).
-  uint8_t split_mode = 0;
-  uint32_t split_scalars = 0;
 };
 
 // Lowers the body of `f`, a stdlib function or a part of one, into the

@@ -16,10 +16,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <map>
-#include <mutex>
 #include <initializer_list>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -195,16 +195,6 @@ void simplify_emitted_inline_check(Builder& b, size_t start_idx,
   process(emitted);
 }
 
-thread_local ValueId* g_stdlib_vec_out = nullptr;
-
-struct ScopedStdlibVecOut {
-  ValueId* prev;
-  explicit ScopedStdlibVecOut(ValueId* out) : prev(g_stdlib_vec_out) {
-    g_stdlib_vec_out = out;
-  }
-  ~ScopedStdlibVecOut() { g_stdlib_vec_out = prev; }
-};
-
 // ---- The densities that runtime/stdlib/scalar defines (stdlib_mir.hpp),
 // lowered from the parts of their Stan functions.
 
@@ -218,62 +208,6 @@ ValueId as_i1(Builder& b, ValueId v) {
 // Stan Math's return of 0 for a propto call with no autodiff argument.
 bool propto_returns(const StdlibDensity& d, uint32_t active, bool propto) {
   return !d.no_propto && propto && (active & d.propto_args) == 0;
-}
-
-// The size of the terms of `d`: the ops that they lower to with every real
-// argument autodiff and no propto, counting the ops inside regions (a @vjp
-// call's pullback is code at every call site too), and whether they are
-// straight-line.
-struct TermSize {
-  size_t ops = 0;
-  bool straight = true;
-};
-TermSize term_size(const StdlibDensity& d) {
-  static std::mutex lock;
-  static std::map<uint16_t, TermSize> measured;
-  const std::lock_guard<std::mutex> guard(lock);
-  const auto it = measured.find(d.opcode);
-  if (it != measured.end()) return it->second;
-  Module m;
-  Builder b(m);
-  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
-  StdlibPartCall call;
-  call.funs = d.funs;
-  for (size_t k = 0; k < d.f->arg_names.size(); ++k) {
-    const bool is_int = (int)k < d.n_int;
-    call.args.push_back(b.param(Type::scalar(is_int ? Elem::I32 : Elem::F64),
-                                !is_int, !is_int));
-    if (!is_int) call.autodiff |= 1u << k;
-  }
-  lower_stdlib_part(b, fn, d.terms, call);
-  TermSize s;
-  walk_region(m, m.functions[fn].body, [&](OpId oi, RegionId) {
-    ++s.ops;
-    if (m.op(oi).n_regions > 0) s.straight = false;
-  });
-  return measured.emplace(d.opcode, s).first->second;
-}
-
-// The ops that the scalar calls of one CDF in one function may inline in
-// all (call sites times the size of its terms); past it they stay kernel
-// calls. A density (_lpdf, _lpmf) always inlines, so that propto prunes its
-// terms. Measured on Apple M-series, JIT on:
-//   - rmsb_ormcon_probit inlines its 4 std_normal_lcdf calls (4 x 472 =
-//     1888 ops) and takes 15% less time per gradient than with kernel
-//     calls;
-//   - epinow2_estimate_infections, inlining its 58 lognormal_lcdf calls
-//     (58 x 121 = 7018 ops), takes 4-11% more time per gradient, and its
-//     preparation goes from 34 ms to 54 ms;
-//   - epinow2_estimate_secondary has 122 such calls (14762 ops).
-// The budget sits between the win and the loss.
-constexpr size_t kStdlibCdfInlineBudget = 4096;
-
-bool is_density(const StdlibDensity& d) { return !d.no_propto; }
-
-// A vectorized call runs its terms as a SIMD loop, which needs straight-line
-// terms; a _cdf's product does not fit the loop's sum.
-bool mir_vec_inline(const StdlibDensity& d) {
-  return !d.multiplicative && term_size(d).straight;
 }
 
 ValueId emit_mir_density(const StdlibDensity& d, Builder& b, uint32_t fn,
@@ -302,17 +236,43 @@ ValueId emit_mir_density(const StdlibDensity& d, Builder& b, uint32_t fn,
       })[0];
 }
 
-// A vectorized call (N > 1) as emit_speculative_checked_block_loop's
-// checked loop.
-void emit_mir_density_vec(const StdlibDensity& d, Builder& b, uint32_t fn,
-                          const std::vector<ValueId>& args, int64_t N,
-                          uint32_t active, bool propto,
-                          uint8_t target_add_flags, uint32_t data_mask) {
-  const bool zero = propto_returns(d, active, propto);
-  if (zero && d.order == StdlibDensity::Order::AfterBoth) {
-    if (g_stdlib_vec_out) *g_stdlib_vec_out = b.constant(0.0);
-    return;
+// The arguments of a call at trip `iv` that `mask` names (all of them for
+// 0): an element of each container, the scalars themselves. The others stay
+// invalid, which the lowering reads as 0.
+StdlibPartCall density_elems(const StdlibDensity& d, Builder& b,
+                             const std::vector<ValueId>& args,
+                             const std::vector<bool>& is_vec, ValueId iv,
+                             uint32_t mask, uint32_t active, bool propto) {
+  StdlibPartCall call;
+  call.funs = d.funs;
+  call.autodiff = active;
+  call.propto = propto;
+  call.args.resize(args.size());
+  for (size_t k = 0; k < args.size(); ++k) {
+    if (mask != 0u && ((mask >> k) & 1u) == 0u) continue;
+    if (!is_vec[k]) {
+      call.args[k] = args[k];
+      continue;
+    }
+    Type et = Type::scalar(b.module().type(args[k]).elem);
+    et.flags = (uint8_t)(b.module().type(args[k]).flags & kStaticVar);
+    call.args[k] = b.emit1(OpKind::Extract, 0, {args[k], iv}, et, 0, 0, 0u);
   }
+  return call;
+}
+
+// A vectorized call (N > 1) as emit_speculative_checked_block_loop's
+// checked loop: each check over every element in argument order, then the
+// support, then the terms, summed (a _cdf multiplies them). With
+// `to_target` the sum goes to the target and the result is invalid;
+// otherwise the result is the call's value.
+ValueId emit_mir_density_vec(const StdlibDensity& d, Builder& b, uint32_t fn,
+                             const std::vector<ValueId>& args, int64_t N,
+                             uint32_t active, bool propto, bool to_target,
+                             uint8_t target_add_flags, uint32_t data_mask) {
+  const bool zero = propto_returns(d, active, propto);
+  if (zero && d.order == StdlibDensity::Order::AfterBoth)
+    return to_target ? ValueId{} : b.constant(0.0);
   const size_t K = args.size();
   std::vector<bool> is_vec(K);
   uint32_t vec_mask = 0;
@@ -320,32 +280,21 @@ void emit_mir_density_vec(const StdlibDensity& d, Builder& b, uint32_t fn,
     is_vec[k] = len(b.module(), args[k]) > 1;
     if (is_vec[k]) vec_mask |= 1u << k;
   }
-  // The arguments of trip iv that `mask` names (all of them for 0); the
-  // others stay invalid, which the lowering reads as 0.
-  const auto elems = [&, args](Builder& bb, ValueId iv,
-                               uint32_t mask) -> StdlibPartCall {
-    StdlibPartCall call;
-    call.funs = d.funs;
-    call.autodiff = active;
-    call.propto = propto;
-    call.args.resize(K);
-    for (size_t k = 0; k < K; ++k) {
-      if (mask != 0u && ((mask >> k) & 1u) == 0u) continue;
-      if (!is_vec[k]) {
-        call.args[k] = args[k];
-        continue;
-      }
-      Type et = Type::scalar(bb.module().type(args[k]).elem);
-      et.flags = (uint8_t)(bb.module().type(args[k]).flags & kStaticVar);
-      call.args[k] = bb.emit1(OpKind::Extract, 0, {args[k], iv}, et, 0, 0, 0u);
-    }
-    return call;
+  const auto elems = [&d, args, is_vec, active, propto](
+                         Builder& bb, ValueId iv,
+                         uint32_t mask) -> StdlibPartCall {
+    return density_elems(d, bb, args, is_vec, iv, mask, active, propto);
   };
+  // A product has no TargetAdd form: the loop yields it, and the target
+  // takes the value.
+  const bool yield_value = !to_target || d.multiplicative;
+  ValueId value{};
   SpeculativeCheckedLoopSpec spec;
   spec.lo = b.constant_i32(0);
   spec.hi = b.constant_i32((int32_t)(N - 1));
   spec.target_add_flags = target_add_flags;
-  spec.out_value = g_stdlib_vec_out;
+  spec.out_value = yield_value ? &value : nullptr;
+  spec.product = d.multiplicative;
   for (const StdlibDensity::Check& c : d.checks) {
     const bool vec_name = is_vec[(size_t)c.named];
     SpeculativeArgCheck chk;
@@ -383,41 +332,67 @@ void emit_mir_density_vec(const StdlibDensity& d, Builder& b, uint32_t fn,
       return lower_stdlib_part(bb, fn, d.terms, elems(bb, iv, 0u));
     };
   emit_speculative_checked_block_loop(b, spec);
+  if (!to_target) return value;
+  if (yield_value)
+    b.emit(OpKind::TargetAdd, 0, {value}, {}, 0, 0,
+           (uint8_t)(kEffect | target_add_flags));
+  return ValueId{};
 }
 
-// The density of `opcode` that the pass inlines: the stdlib's Stan
-// function. density_n_int does not decode it, so that a call that cannot
-// inline (a vectorized call of a density off the graduated list) decodes
-// nothing: decoding and splitting cost 0.1-0.3 ms per density.
-int density_n_int(uint16_t opcode) {
-  return std::max(stdlib_density_n_int(opcode), 0);
+// An elementwise call (pass_reroll_densities makes them from unrolled scalar
+// calls): element n of the result is the scalar call at element n, checks,
+// support and terms, in element order, as those scalar calls ran.
+ValueId emit_mir_density_elementwise(const StdlibDensity& d, Builder& b,
+                                     uint32_t fn,
+                                     const std::vector<ValueId>& args,
+                                     int64_t M, uint32_t active, bool propto) {
+  Module& m = b.module();
+  std::vector<bool> is_vec(args.size());
+  for (size_t k = 0; k < args.size(); ++k) is_vec[k] = len(m, args[k]) > 1;
+  const ValueId init = b.emit1(OpKind::Broadcast, 0, {b.constant(0.0)},
+                               Type::vec((int32_t)M, Elem::F64));
+  ValueId carried_v{}, yielded{};
+  const std::vector<ValueId> outs = b.for_loop(
+      b.constant_i32(0), b.constant_i32((int32_t)(M - 1)), {init},
+      [&](ValueId iv,
+          const std::vector<ValueId>& carried) -> std::vector<ValueId> {
+        carried_v = carried[0];
+        const StdlibPartCall call =
+            density_elems(d, b, args, is_vec, iv, 0u, active, propto);
+        const ValueId lp =
+            emit_mir_density(d, b, fn, call.args, active, propto);
+        yielded = b.insert(carried[0], {iv}, lp);
+        return {yielded};
+      });
+  const uint8_t var_flag = (uint8_t)(m.type(yielded).flags & kStaticVar);
+  m.types[carried_v.v].flags = var_flag;
+  m.types[outs[0].v].flags = var_flag;
+  return outs[0];
 }
-bool density_inline(uint16_t opcode) { return stdlib_density(opcode); }
-// Whether `sites` scalar calls of `opcode` in one function inline.
-bool density_within_budget(uint16_t opcode, size_t sites) {
-  const StdlibDensity* d = stdlib_density(opcode);
-  return d == nullptr || is_density(*d) ||
-         sites * term_size(*d).ops <= kStdlibCdfInlineBudget;
+
+// A call with an empty container returns the identity (0, or 1 for a
+// _cdf). Every container of the call is empty, since the lowering checked
+// their sizes, so only the checks that read no container can fail, and
+// they run only when Stan Math checks before its return for an empty
+// argument.
+ValueId emit_mir_density_empty(const StdlibDensity& d, Builder& b, uint32_t fn,
+                               const std::vector<ValueId>& args,
+                               uint32_t active, bool propto) {
+  uint32_t container_mask = 0;
+  for (size_t k = 0; k < args.size(); ++k)
+    if (len(b.module(), args[k]) != 1) container_mask |= 1u << k;
+  if (d.order == StdlibDensity::Order::First) {
+    StdlibPartCall call;
+    call.funs = d.funs;
+    call.args = args;
+    call.autodiff = active;
+    call.propto = propto;
+    for (const StdlibDensity::Check& c : d.checks)
+      if ((c.args & container_mask) == 0u) lower_stdlib_part(b, fn, c.fn, call);
+  }
+  return b.constant(d.multiplicative ? 1.0 : 0.0);
 }
-bool density_vec_inline(uint16_t opcode) {
-  const StdlibDensity* d = stdlib_density(opcode);
-  return d && mir_vec_inline(*d);
-}
-ValueId emit_density(uint16_t opcode, Builder& b, uint32_t fn,
-                     const std::vector<ValueId>& args, uint8_t active,
-                     bool propto) {
-  return emit_mir_density(*stdlib_density(opcode), b, fn, args, active, propto);
-}
-bool emit_density_vec(uint16_t opcode, Builder& b, uint32_t fn,
-                      const std::vector<ValueId>& args, int64_t N,
-                      uint8_t active, bool propto, uint8_t target_add_flags,
-                      uint32_t data_mask) {
-  const StdlibDensity* d = stdlib_density(opcode);
-  if (!d) return false;
-  emit_mir_density_vec(*d, b, fn, args, N, active, propto, target_add_flags,
-                       data_mask);
-  return true;
-}
+
 // bernoulli_lpmf's check of theta, for the elementwise calls that
 // pass_reroll_densities makes.
 void emit_bernoulli_theta_check(Builder& b, uint32_t fn,
@@ -435,43 +410,41 @@ void emit_bernoulli_theta_check(Builder& b, uint32_t fn,
 
 }  // namespace
 
-bool is_lgamma_discrete_lpmf(uint16_t opcode) {
-  switch (opcode) {
-    case OP_POISSON_LPMF:
-    case OP_POISSON_LOG_LPMF:
-    case OP_BINOMIAL_LPMF:
-    case OP_BINOMIAL_LOGIT_LPMF:
-    case OP_NEG_BINOMIAL_2_LPMF:
-    case OP_NEG_BINOMIAL_2_LOG_LPMF:
-      return true;
-    default:
-      return false;
+namespace {
+
+// The stdlib density that a kernel call computes, and how its integer
+// arguments arrive: in the site's idata, as runtime values of input 0 in
+// log_prob (RuntimeOutcomeCall), or as runtime values of input 0 in
+// write_array (RuntimeIntDensity). opcode is 0 for any other call.
+struct DensityCallOf {
+  uint16_t opcode = 0;
+  DensityMode mode;
+  const RuntimeOutcomeCall* outcome = nullptr;
+  const RuntimeIntDensity* ints = nullptr;
+};
+DensityCallOf density_call_of(const KernelSite& site) {
+  DensityCallOf dc;
+  if (site.opcode == OP_RUNTIME_INT_DENSITY) {
+    if (site.udata == nullptr) return dc;
+    if (site.forward == &runtime_outcome_fwd) {
+      dc.outcome = static_cast<const RuntimeOutcomeCall*>(site.udata.get());
+      dc.opcode = dc.outcome->opcode;
+      dc.mode = DensityMode::of(dc.outcome->variant);
+    } else {
+      dc.ints = static_cast<const RuntimeIntDensity*>(site.udata.get());
+      dc.opcode = dc.ints->spec->opcode;
+      // write_array: no autodiff argument.
+      dc.mode = DensityMode{0, false, dc.ints->propto};
+    }
+  } else {
+    dc.opcode = site.opcode;
+    dc.mode = DensityMode::of(site.variant);
   }
+  if (stdlib_density_n_int(dc.opcode) < 0) dc.opcode = 0;
+  return dc;
 }
 
-bool stdlib_vec_inline_graduated(uint16_t opcode) {
-  switch (opcode) {
-    case OP_BERNOULLI_LPMF:
-    case OP_BERNOULLI_LOGIT_LPMF:
-    case OP_BINOMIAL_LPMF:
-    case OP_BINOMIAL_LOGIT_LPMF:
-    case OP_POISSON_LPMF:
-    case OP_POISSON_LOG_LPMF:
-    case OP_NEG_BINOMIAL_2_LPMF:
-    case OP_NEG_BINOMIAL_2_LOG_LPMF:
-    case OP_BETA_LPDF:
-    case OP_CAUCHY_LPDF:
-    case OP_LOGNORMAL_LPDF:
-    case OP_GAMMA_LPDF:
-    case OP_INV_GAMMA_LPDF:
-    case OP_NORMAL_LPDF:
-    case OP_STD_NORMAL_LPDF:
-    case OP_STUDENT_T_LPDF:
-      return true;
-    default:
-      return false;
-  }
-}
+}  // namespace
 
 int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
                                  const PassOptions& opt, PassStats* stats) {
@@ -479,6 +452,16 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
   if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
       role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
     return 0;
+  // Most programs (and every program that finish_program sees after the
+  // model pipeline) have no density call: skip the analysis.
+  bool any_density_call = false;
+  walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
+    const Op op = m.op(oi);
+    any_density_call =
+        any_density_call || (op.kind == OpKind::CallKernel &&
+                             density_call_of(m.site(op.site_id())).opcode != 0);
+  });
+  if (!any_density_call) return 0;
 
   std::vector<uint8_t> act_flags;
   std::vector<uint32_t> use_counts;
@@ -490,140 +473,105 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
   };
   const StageMap stage(m, fn_idx);
 
-  // Determine if `op` is a scalar (N == 1) or vectorized (N > 1) stdlib
-  // density call eligible for StanLIR inlining. Returns N (> 0) if eligible,
-  // or 0 if not eligible.
-  auto classify_any = [&](const Op& op, bool allow_vec) -> int64_t {
+  // The shape of a stdlib density call: n elements (1 for a scalar call),
+  // elementwise (a vector of n values) or summed, or empty (a container of
+  // length 0). ok is false for an op that is not such a call, or one whose
+  // shape no emitter below takes; pass_inline_stdlib_densities' caller
+  // refuses a program in which one stays (inline_stdlib_densities_complete).
+  struct CallShape {
+    bool ok = false;
+    int64_t n = 1;
+    bool elementwise = false;
+    bool empty = false;
+  };
+  // A call that nothing reads (kKeepUnread) inlines too.
+  auto classify = [&](const Op& op) -> CallShape {
+    CallShape no;
     if (op.kind != OpKind::CallKernel ||
         (KernelCall)op.sub != KernelCall::Forward ||
-        (op.flags & (kEffect | kKeepUnread)) != 0 || op.n_out != 1 ||
-        op.n_regions != 0)
-      return 0;
-    const Type& out_t = m.type(m.out(op, 0));
-    if (out_t.size_class != SizeClass::Static || out_t.size() != 1 ||
-        out_t.elem != Elem::F64)
-      return 0;
+        (op.flags & kEffect) != 0 || op.n_out != 1 || op.n_regions != 0)
+      return no;
+    // No density site is stateful or has runtime lengths: only
+    // Lowerer::ranged_kernel (log_sum_exp, prod) sets dyn_lengths.
     const KernelSite& site = m.site(op.site_id());
     if (site.stateful || site.make_state != nullptr || site.dyn_lengths != 0 ||
         site.dyn_extent_in >= 0)
-      return 0;
-
-    if (site.opcode == OP_RUNTIME_INT_DENSITY &&
-        site.forward == &runtime_outcome_fwd && site.udata != nullptr) {
-      const auto& call =
-          *static_cast<const RuntimeOutcomeCall*>(site.udata.get());
-      const int n_int = density_n_int(call.opcode);
-      if (n_int <= 0 || call.n_int != n_int ||
-          DensityMode::of(call.variant).elementwise || op.n_in < 1)
-        return 0;
+      return no;
+    const DensityCallOf dc = density_call_of(site);
+    if (dc.opcode == 0) return no;
+    const uint16_t opcode = dc.opcode;
+    const int n_int = stdlib_density_n_int(opcode);
+    const RuntimeOutcomeCall* rcall = dc.outcome;
+    const DensityMode mode = dc.mode;
+    const Type& out_t = m.type(m.out(op, 0));
+    if (out_t.size_class != SizeClass::Static || out_t.elem != Elem::F64)
+      return no;
+    CallShape s;
+    s.elementwise = mode.elementwise;
+    if (!s.elementwise && out_t.size() != 1) return no;
+    // Every container has the call's length; a length of 1 is a scalar.
+    int64_t N = s.elementwise ? out_t.size() : 1;
+    const auto take = [&](int64_t L) {
+      if (L == 0) s.empty = true;
+      if (L <= 1) return true;
+      if (N == 1) N = L;
+      return N == L;
+    };
+    int first_real = 0;
+    if (dc.ints) {
+      // Each integer argument reads its values from input 0.
+      if ((int)dc.ints->arguments.size() != n_int + op.n_in - 1) return no;
+      for (int k = 0; k < (int)dc.ints->arguments.size(); ++k)
+        if (dc.ints->arguments[(size_t)k].integer != (k < n_int)) return no;
+      for (int k = 0; k < n_int; ++k)
+        if (!take(dc.ints->arguments[(size_t)k].len)) return no;
+      first_real = 1;
+    } else if (rcall) {
+      // Lowerer::runtime_outcome_density takes scalar integers only.
+      if (rcall->n_int != n_int || op.n_in < 1) return no;
       const Type& it0 = m.type(m.in(op, 0));
-      if (it0.size_class != SizeClass::Static || it0.elem != Elem::F64)
-        return 0;
-      // For RuntimeOutcomeCall, only support scalar runtime integer slots
-      // (either all n_int slots scalar for N == 1, or N > 1 where int args
-      // are scalar runtime slots / known constant vectors).
-      if ((int)call.slots.size() != n_int || it0.size() != n_int) return 0;
-      int64_t N = 1;
-      for (int k = 1; k < op.n_in; ++k) {
-        const ValueId in_v = m.in(op, k);
-        const Type& it = m.type(in_v);
-        if (it.size_class != SizeClass::Static || it.elem != Elem::F64)
-          return 0;
-        const int64_t L = it.size();
-        if (L <= 0) return 0;
-        if (L > 1) {
-          if (N == 1)
-            N = L;
-          else if (N != L)
-            return 0;
-        }
-        if (is_active(in_v) && ((site.adjoint_mask >> k) & 1u) == 0) return 0;
-      }
-      if (N == 1) return density_inline(call.opcode) ? 1 : 0;
-      if (!allow_vec ||
-          (!opt.inline_all_vec_stdlib &&
-           !stdlib_vec_inline_graduated(call.opcode)) ||
-          !density_vec_inline(call.opcode))
-        return 0;
-      return N;
-    }
-
-    if (DensityMode::of(site.variant).elementwise ||
-        stdlib_density_n_int(site.opcode) < 0)
-      return 0;
-
-    int64_t N = 1;
-    const int n_int = density_n_int(site.opcode);
-    if (n_int == 1) {
-      const int64_t L = (int64_t)site.idata.size();
-      if (L <= 0) return 0;
-      if (L > 1) N = L;
+      if (it0.size_class != SizeClass::Static || it0.elem != Elem::F64 ||
+          (int)rcall->slots.size() != n_int || it0.size() != n_int)
+        return no;
+      first_real = 1;
+    } else if (n_int == 1) {
+      if (!take((int64_t)site.idata.size())) return no;
     } else if (n_int == 2) {
       IntGroups groups;
       if (!try_int_groups(site.idata.data(), (int64_t)site.idata.size(), 2,
                           &groups))
-        return 0;
-      for (int g = 0; g < 2; ++g) {
-        const int64_t L = groups.group[g].count;
-        if (L <= 0) return 0;
-        if (L > 1) {
-          if (N == 1)
-            N = L;
-          else if (N != L)
-            return 0;
-        }
-      }
+        return no;
+      // Two containers (a container of one too) of different sizes: Stan
+      // Math's size check rejects the call, as the lowering does before it
+      // makes one.
+      if (!groups.group[0].scalar && !groups.group[1].scalar &&
+          groups.group[0].count != groups.group[1].count)
+        return no;
+      for (int g = 0; g < 2; ++g)
+        if (!take(groups.group[g].count)) return no;
     } else if (n_int > 2) {
-      return 0;
+      return no;
     }
-
-    for (int k = 0; k < op.n_in; ++k) {
+    for (int k = first_real; k < op.n_in; ++k) {
       const ValueId in_v = m.in(op, k);
       const Type& it = m.type(in_v);
-      if (it.size_class != SizeClass::Static || it.elem != Elem::F64) return 0;
-      const int64_t L = it.size();
-      if (L <= 0) return 0;
-      if (L > 1) {
-        if (N == 1)
-          N = L;
-        else if (N != L)
-          return 0;
-      }
-      // Do not inline if the kernel site intentionally suppresses adjoint flow
-      // into an active argument: inlined ops propagate adjoints through all
-      // active operands.
-      if (is_active(in_v) && ((site.adjoint_mask >> k) & 1u) == 0) return 0;
+      if (it.size_class != SizeClass::Static || it.elem != Elem::F64) return no;
+      if (!take(it.size())) return no;
+      // An active argument that the site gives no adjoint, or that the
+      // variant marks inactive (so a kernel would drop its partial): the
+      // inlined ops would pass it one. The lowering never makes such a call.
+      if (is_active(in_v) && (((site.adjoint_mask >> k) & 1u) == 0 ||
+                              !mode.is_active(k - first_real)))
+        return no;
     }
-    if (N == 1) return density_inline(site.opcode) ? 1 : 0;
-    return allow_vec &&
-                   (opt.inline_all_vec_stdlib ||
-                    stdlib_vec_inline_graduated(site.opcode)) &&
-                   density_vec_inline(site.opcode)
-               ? N
-               : 0;
-  };
-  // The density that a call computes.
-  auto call_opcode = [&](const Op& op) -> uint16_t {
-    const KernelSite& site = m.site(op.site_id());
-    if (site.opcode == OP_RUNTIME_INT_DENSITY &&
-        site.forward == &runtime_outcome_fwd && site.udata != nullptr)
-      return static_cast<const RuntimeOutcomeCall*>(site.udata.get())->opcode;
-    return site.opcode;
-  };
-  // The calls of each density that the function could inline, for the
-  // budget (density_within_budget).
-  std::unordered_map<uint16_t, size_t> sites;
-  walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
-    const Op op = m.op(oi);
-    if (classify_any(op, opt.inline_vec_stdlib) > 0) ++sites[call_opcode(op)];
-  });
-  auto classify_call = [&](const Op& op, bool allow_vec) -> int64_t {
-    const int64_t N = classify_any(op, allow_vec);
-    if (N > 0) {
-      const uint16_t opcode = call_opcode(op);
-      if (!density_within_budget(opcode, sites[opcode])) return 0;
+    if (s.elementwise) {
+      if (s.empty || out_t.size() <= 0 || out_t.size() > N) return no;
+      s.n = out_t.size();
+    } else {
+      s.n = N;
     }
-    return N;
+    s.ok = true;
+    return s;
   };
 
   // Determine if `op` is an elementwise vectorized OP_BERNOULLI_LPMF call
@@ -671,18 +619,21 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
 
   Builder b(m);
   int n_inlined = 0;
-  int n_norm_hoisted = 0;
+  // The ops from here on are the inlined densities' (cse_regroup_from).
+  const uint32_t first_new_op = (uint32_t)m.num_ops();
   std::function<void(RegionId)> rewrite = [&](RegionId r) {
     const vector<OpId> orig_ops = m.region(r).ops;
-    // Map CallKernel index -> consumed TargetAdd index in `orig_ops` for
-    // vectorized (N > 1) direct-TargetAdd stdlib calls.
+    // A summed vectorized call whose only use is a TargetAdd that follows it
+    // with no effect between: the loop adds to the target itself. Maps the
+    // call's index in `orig_ops` to the TargetAdd's.
     std::unordered_map<size_t, size_t> vec_ta_of;
     std::unordered_set<size_t> consumed_ta;
     for (size_t i = 0; i < orig_ops.size(); ++i) {
       const Op op = m.op(orig_ops[i]);
       if (op.n_regions > 0) continue;
-      const int64_t N = classify_call(op, /*allow_vec=*/opt.inline_vec_stdlib);
-      if (N <= 1) continue;
+      const CallShape shape = classify(op);
+      if (!shape.ok || shape.empty || shape.elementwise || shape.n <= 1)
+        continue;
       const ValueId old_out = m.out(op, 0);
       if (old_out.v >= use_counts.size() || use_counts[old_out.v] != 1 ||
           old_out.v >= single_user.size() || !single_user[old_out.v].valid())
@@ -692,8 +643,6 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
       if (ta_op.kind != OpKind::TargetAdd || ta_op.n_in != 1 ||
           m.in(ta_op, 0) != old_out)
         continue;
-      // Find ta_oi in orig_ops after i with no intervening
-      // effect/throwing/region op.
       size_t ta_idx = orig_ops.size();
       bool barrier = false;
       for (size_t j = i + 1; j < orig_ops.size(); ++j) {
@@ -723,8 +672,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
         m.region(r).ops.push_back(oi);
         continue;
       }
-      const int64_t elem_bern_N =
-          opt.inline_vec_stdlib ? is_elementwise_bernoulli(op) : 0;
+      const int64_t elem_bern_N = is_elementwise_bernoulli(op);
       if (elem_bern_N > 1) {
         const KernelSite site = m.site(op.site_id());
         const ValueId p_v = m.in(op, 0);
@@ -821,214 +769,153 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
         ++n_inlined;
         continue;
       }
-      const auto vit = vec_ta_of.find(i);
-      const bool is_vec_ta = vit != vec_ta_of.end();
-      const int64_t N = classify_call(op, /*allow_vec=*/opt.inline_vec_stdlib);
-      if (N > 0) {
-        const KernelSite site = m.site(op.site_id());
-        const vector<ValueId> ins = ins_of(m, op);
-        const ValueId old_out = m.out(op, 0);
-        b.set_region(r);
-        uint16_t opcode = site.opcode;
-        DensityMode mode = DensityMode::of(site.variant);
-        vector<ValueId> full_args;
-        uint8_t full_active = mode.active;
-        uint32_t data_mask = 0u;
-        if (site.opcode == OP_RUNTIME_INT_DENSITY &&
-            site.forward == &runtime_outcome_fwd && site.udata != nullptr) {
-          const auto& call =
-              *static_cast<const RuntimeOutcomeCall*>(site.udata.get());
-          opcode = call.opcode;
-          mode = DensityMode::of(call.variant);
-          full_active = (uint8_t)(mode.active << call.n_int);
-          const bool int_is_data = stage.of(ins[0]).kind != Stage::Gradient;
-          if (call.n_int == 1) {
-            full_args.push_back(b.cast(CastOp::ToI32, ins[0]));
-            if (int_is_data) data_mask |= 1u;
-          } else {
-            for (int j = 0; j < call.n_int; ++j) {
-              const ValueId elem =
-                  b.emit1(OpKind::Extract, 0, {ins[0], b.constant_i32(j)},
-                          Type::scalar(Elem::F64));
-              full_args.push_back(b.cast(CastOp::ToI32, elem));
-              if (int_is_data) data_mask |= 1u << j;
-            }
-          }
-          for (size_t k = 1; k < ins.size(); ++k) {
-            if (stage.of(ins[k]).kind != Stage::Gradient)
-              data_mask |= 1u << (call.n_int + (int)(k - 1));
-            full_args.push_back(ins[k]);
-          }
+      const CallShape shape = classify(op);
+      if (!shape.ok) {
+        m.region(r).ops.push_back(oi);
+        continue;
+      }
+      const KernelSite site = m.site(op.site_id());
+      const vector<ValueId> ins = ins_of(m, op);
+      const ValueId old_out = m.out(op, 0);
+      b.set_region(r);
+      const DensityCallOf dc = density_call_of(site);
+      const uint16_t opcode = dc.opcode;
+      const DensityMode mode = dc.mode;
+      vector<ValueId> full_args;
+      uint8_t full_active = mode.active;
+      uint32_t data_mask = 0u;
+      if (dc.ints) {
+        const int n_int = stdlib_density_n_int(opcode);
+        full_active = (uint8_t)(mode.active << n_int);
+        const bool int_is_data = stage.of(ins[0]).kind != Stage::Gradient;
+        for (int j = 0; j < n_int; ++j) {
+          const RuntimeIntDensity::Argument& a = dc.ints->arguments[(size_t)j];
+          const ValueId v =
+              a.len == 1
+                  ? b.emit1(OpKind::Extract, 0,
+                            {ins[0], b.constant_i32((int32_t)a.offset)},
+                            Type::scalar(Elem::F64))
+                  : b.gather_run(ins[0], b.constant_i32((int32_t)a.offset),
+                                 (int32_t)a.len);
+          full_args.push_back(b.cast(CastOp::ToI32, v));
+          if (int_is_data) data_mask |= 1u << j;
+        }
+        for (size_t k = 1; k < ins.size(); ++k) {
+          if (stage.of(ins[k]).kind != Stage::Gradient)
+            data_mask |= 1u << (n_int + (int)(k - 1));
+          full_args.push_back(ins[k]);
+        }
+      } else if (dc.outcome) {
+        const RuntimeOutcomeCall& call = *dc.outcome;
+        full_active = (uint8_t)(mode.active << call.n_int);
+        const bool int_is_data = stage.of(ins[0]).kind != Stage::Gradient;
+        if (call.n_int == 1) {
+          full_args.push_back(b.cast(CastOp::ToI32, ins[0]));
+          if (int_is_data) data_mask |= 1u;
         } else {
-          const int n_int = density_n_int(site.opcode);
-          full_active = (uint8_t)(mode.active << n_int);
-          if (n_int == 1) {
-            if (site.idata.size() == 1) {
-              full_args.push_back(b.constant_i32(site.idata[0]));
-            } else {
-              full_args.push_back(b.constant_ivec(site.idata));
-            }
-            data_mask |= 1u;
-          } else if (n_int == 2) {
-            const IntGroups groups =
-                int_groups(site.idata.data(), (int64_t)site.idata.size(), 2);
-            for (int g = 0; g < 2; ++g) {
-              if (groups.group[g].count == 1) {
-                full_args.push_back(b.constant_i32(groups.group[g].values[0]));
-              } else {
-                std::vector<int32_t> vals(
-                    groups.group[g].values,
-                    groups.group[g].values + groups.group[g].count);
-                full_args.push_back(b.constant_ivec(vals));
-              }
-              data_mask |= 1u << g;
-            }
-          }
-          for (size_t k = 0; k < ins.size(); ++k) {
-            if (stage.of(ins[k]).kind != Stage::Gradient)
-              data_mask |= 1u << (n_int + (int)k);
-            full_args.push_back(ins[k]);
+          for (int j = 0; j < call.n_int; ++j) {
+            const ValueId elem =
+                b.emit1(OpKind::Extract, 0, {ins[0], b.constant_i32(j)},
+                        Type::scalar(Elem::F64));
+            full_args.push_back(b.cast(CastOp::ToI32, elem));
+            if (int_is_data) data_mask |= 1u << j;
           }
         }
-        if (N == 1) {
-          const ValueId res = emit_density(opcode, b, fn_idx, full_args,
-                                           full_active, mode.propto);
-          if (res.valid()) {
-            b.emit(OpKind::Copy, 0, {res}, {old_out});
-            ++n_inlined;
-            continue;
-          }
-        } else if (is_vec_ta) {
-          const Op ta_op = m.op(orig_ops[vit->second]);
-          const uint8_t ta_flags =
-              (uint8_t)((ta_op.flags & ~kEffect) | kCompensated);
-          ScopedStdlibVecOut guard(nullptr);
-          if (emit_density_vec(opcode, b, fn_idx, full_args, N, full_active,
-                               mode.propto, ta_flags, data_mask)) {
-            ++n_inlined;
-            continue;
-          }
-        } else if (opt.inline_all_vec_stdlib ||
-                   !is_lgamma_discrete_lpmf(opcode)) {
-          ValueId res{};
-          ScopedStdlibVecOut guard(&res);
-          if (emit_density_vec(opcode, b, fn_idx, full_args, N, full_active,
-                               mode.propto, 0u, data_mask) &&
-              res.valid()) {
-            b.emit(OpKind::Copy, 0, {res}, {old_out});
-            ++n_inlined;
-            continue;
+        for (size_t k = 1; k < ins.size(); ++k) {
+          if (stage.of(ins[k]).kind != Stage::Gradient)
+            data_mask |= 1u << (call.n_int + (int)(k - 1));
+          full_args.push_back(ins[k]);
+        }
+      } else {
+        const int n_int = stdlib_density_n_int(site.opcode);
+        full_active = (uint8_t)(mode.active << n_int);
+        const auto int_arg = [&](const int32_t* v, int64_t count) {
+          full_args.push_back(
+              count == 1 ? b.constant_i32(v[0])
+                         : b.constant_ivec(std::vector<int32_t>(v, v + count)));
+        };
+        if (n_int == 1) {
+          int_arg(site.idata.data(), (int64_t)site.idata.size());
+          data_mask |= 1u;
+        } else if (n_int == 2) {
+          const IntGroups groups =
+              int_groups(site.idata.data(), (int64_t)site.idata.size(), 2);
+          for (int g = 0; g < 2; ++g) {
+            int_arg(groups.group[g].values, groups.group[g].count);
+            data_mask |= 1u << g;
           }
         }
-      } else if (op.kind == OpKind::CallKernel &&
-                 (KernelCall)op.sub == KernelCall::Forward &&
-                 (op.flags & (kEffect | kKeepUnread)) == 0 && op.n_out == 1 &&
-                 op.n_regions == 0) {
-        // Hoist compile-time constant integer normalizing terms (lchoose /
-        // -lgamma(y+1)) out of elementwise !propto discrete LPMF calls into a
-        // Const vector + propto CallKernel + Add, avoiding redundant per-eval
-        // lgamma calls without any runtime cache sidecar.
-        const KernelSite site = m.site(op.site_id());
-        const DensityMode mode = DensityMode::of(site.variant);
-        const ValueId old_out = m.out(op, 0);
-        const Type out_t = m.type(old_out);
-        if (mode.elementwise && !mode.propto && mode.active != 0 &&
-            !site.stateful && site.make_state == nullptr &&
-            site.dyn_lengths == 0 && site.dyn_extent_in < 0 &&
-            out_t.size_class == SizeClass::Static && out_t.elem == Elem::F64 &&
-            out_t.size() > 1 &&
-            (site.opcode == OP_BINOMIAL_LOGIT_LPMF ||
-             site.opcode == OP_BINOMIAL_LPMF ||
-             site.opcode == OP_POISSON_LPMF ||
-             site.opcode == OP_POISSON_LOG_LPMF)) {
-          const int64_t len = out_t.size();
-          std::vector<double> c((size_t)len, 0.0);
-          bool ok = true;
-          bool all_zero = true;
-          if (site.opcode == OP_BINOMIAL_LOGIT_LPMF ||
-              site.opcode == OP_BINOMIAL_LPMF) {
-            IntGroups groups;
-            if (!try_int_groups(site.idata.data(), (int64_t)site.idata.size(),
-                                2, &groups)) {
-              ok = false;
-            } else {
-              const auto& g0 = groups.group[0];
-              const auto& g1 = groups.group[1];
-              if ((g0.count != 1 && g0.count != len) ||
-                  (g1.count != 1 && g1.count != len)) {
-                ok = false;
-              } else {
-                for (int64_t k = 0; k < len; ++k) {
-                  const int32_t nv = g0.values[g0.count == 1 ? 0 : k];
-                  const int32_t Nv = g1.values[g1.count == 1 ? 0 : k];
-                  if (Nv < 0 || nv < 0 || nv > Nv || Nv > 1000000) {
-                    ok = false;
-                    break;
-                  }
-                  if (nv > 0 && nv < Nv) {
-                    c[(size_t)k] = stanli::binomial_coefficient_log_f64(
-                        (double)Nv, (double)nv);
-                    all_zero = false;
-                  }
-                }
-              }
-            }
-          } else {
-            const int64_t ilen = (int64_t)site.idata.size();
-            if (ilen != 1 && ilen != len) {
-              ok = false;
-            } else {
-              for (int64_t k = 0; k < len; ++k) {
-                const int32_t yv = site.idata[ilen == 1 ? 0 : (size_t)k];
-                if (yv < 0 || yv > 1000000) {
-                  ok = false;
-                  break;
-                }
-                if (yv > 1) {
-                  c[(size_t)k] = -std::lgamma((double)yv + 1.0);
-                  all_zero = false;
-                }
-              }
-            }
-          }
-          if (ok) {
-            b.set_region(r);
-            KernelSite psite = site;
-            psite.variant = DensityMode{mode.active, true, true}.byte();
-            const uint32_t psid = b.add_site(std::move(psite));
-            const vector<ValueId> ins = ins_of(m, op);
-            if (all_zero) {
-              b.emit(OpKind::CallKernel, (uint16_t)KernelCall::Forward, ins,
-                     {old_out}, psid, op.law, op.flags);
-            } else {
-              const ValueId lp_p =
-                  b.emit1(OpKind::CallKernel, (uint16_t)KernelCall::Forward,
-                          ins, out_t, psid, op.law, op.flags);
-              const ValueId c_val = b.constant_vec(c);
-              b.emit(OpKind::Binary, (uint16_t)BinaryOp::Add, {c_val, lp_p},
-                     {old_out});
-            }
-            ++n_norm_hoisted;
-            continue;
-          }
+        for (size_t k = 0; k < ins.size(); ++k) {
+          if (stage.of(ins[k]).kind != Stage::Gradient)
+            data_mask |= 1u << (n_int + (int)k);
+          full_args.push_back(ins[k]);
         }
       }
-      m.region(r).ops.push_back(oi);
+      const StdlibDensity& d = *stdlib_density(opcode);
+      const auto vit = vec_ta_of.find(i);
+      ValueId res{};
+      if (shape.empty) {
+        res = emit_mir_density_empty(d, b, fn_idx, full_args, full_active,
+                                     mode.propto);
+      } else if (shape.elementwise) {
+        res = emit_mir_density_elementwise(d, b, fn_idx, full_args, shape.n,
+                                           full_active, mode.propto);
+      } else if (shape.n == 1) {
+        res =
+            emit_mir_density(d, b, fn_idx, full_args, full_active, mode.propto);
+      } else if (vit != vec_ta_of.end()) {
+        const Op ta_op = m.op(orig_ops[vit->second]);
+        emit_mir_density_vec(
+            d, b, fn_idx, full_args, shape.n, full_active, mode.propto, true,
+            (uint8_t)((ta_op.flags & ~kEffect) | kCompensated), data_mask);
+      } else {
+        res =
+            emit_mir_density_vec(d, b, fn_idx, full_args, shape.n, full_active,
+                                 mode.propto, false, 0u, data_mask);
+      }
+      // An unread call keeps its terms, as mark_unread_ops kept the kernel
+      // call: Stan Math's reverse sweep runs their partials with a zero
+      // adjoint, which gives NaN where a partial is infinite.
+      if (res.valid())
+        b.emit(OpKind::Copy, 0, {res}, {old_out}, 0, 0,
+               (op.flags & kKeepUnread) ? (uint8_t)(kKeepUnread | kMayThrow)
+                                        : (uint8_t)0);
+      ++n_inlined;
     }
   };
   rewrite(m.functions[fn_idx].body);
+  // The densities have no kernel: a call that no emitter took cannot run.
+  walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
+    const Op op = m.op(oi);
+    if (op.kind != OpKind::CallKernel) return;
+    const KernelSite& site = m.site(op.site_id());
+    const uint16_t opcode = density_call_of(site).opcode;
+    if (opcode == 0) return;
+    std::string lens;
+    for (int k = 0; k < op.n_in; ++k)
+      lens += (k ? "," : "") + std::to_string(len(m, m.in(op, k)));
+    throw std::logic_error(
+        std::string("pass_inline_stdlib_densities: a call of ") +
+        opcode_name(opcode) + " (variant " + std::to_string(site.variant) +
+        ", inputs of length " + lens + ", dyn_lengths " +
+        std::to_string(site.dyn_lengths) + ") has no inlined form");
+  });
 
-  if (n_inlined == 0 && n_norm_hoisted == 0) return 0;
+  if (n_inlined == 0) return 0;
 
   PassStats local;
   PassStats* st = stats ? stats : &local;
   st->stdlib_inlined += n_inlined;
+  // A value that a density's terms share (log(lambda) in pareto_type_2) gets
+  // one pullback with the summed seed, where two could each overflow.
+  PassOptions cse_opt = opt;
+  cse_opt.cse_regroup_from = first_new_op;
   for (int round = 0; round < 2; ++round) {
     st->branches_folded += pass_detail_ifs_to_selects(m, fn_idx);
     if (opt.const_fold || opt.licm)
       pass_const_fold_and_licm(m, fn_idx, opt, st);
     if (opt.dce) pass_dce_and_cleanup(m, fn_idx, st);
-    if (opt.cse) pass_cse(m, fn_idx, opt, st);
+    if (opt.cse) pass_cse(m, fn_idx, cse_opt, st);
   }
   if (opt.dce) pass_dce_and_cleanup(m, fn_idx, st);
   if (pass_detail_hoist_check_loops_to_leaf_guards(m, fn_idx, st) > 0 &&
@@ -1085,7 +972,25 @@ void emit_speculative_checked_block_loop(
   auto emit_body_loop = [&]() {
     if (spec.out_value != nullptr) {
       if (!spec.emit_body) {
-        *spec.out_value = b.constant(0.0);
+        *spec.out_value = b.constant(spec.product ? 1.0 : 0.0);
+        return;
+      }
+      if (spec.product) {
+        ValueId carried_p{}, yielded_p{};
+        const std::vector<ValueId> outs = b.for_loop(
+            spec.lo, spec.hi, {b.constant(1.0)},
+            [&](ValueId iv,
+                const std::vector<ValueId>& carried) -> std::vector<ValueId> {
+              carried_p = carried[0];
+              yielded_p =
+                  b.binary(BinaryOp::Mul, carried[0], spec.emit_body(b, iv));
+              return {yielded_p};
+            });
+        const uint8_t var_flag =
+            (uint8_t)(b.module().type(yielded_p).flags & kStaticVar);
+        b.module().types[carried_p.v].flags = var_flag;
+        b.module().types[outs[0].v].flags = var_flag;
+        *spec.out_value = outs[0];
         return;
       }
       ValueId sum_carried{};

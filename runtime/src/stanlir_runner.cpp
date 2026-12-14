@@ -80,6 +80,12 @@ uint32_t compile_after_runs(const StanLirProgram& p, const JitPolicy& policy) {
       return std::min<uint32_t>(after, 4);
     case ProgramKind::Island:
     case ProgramKind::Function:
+#if defined(__EMSCRIPTEN__) && !defined(STANLI_WASM_SIDE)
+      // Emscripten compiles synchronously (no background compiler thread), so
+      // wait until the second run under JitMode::Auto so one-off evaluations
+      // pay zero JIT compile latency.
+      return std::max<uint32_t>(after, 2);
+#endif
       break;
   }
   return after;

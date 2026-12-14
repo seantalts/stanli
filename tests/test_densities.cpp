@@ -169,11 +169,19 @@ static void check_elt(
   const EltRun f =
       run_elt_fused(opcode, variant, n, vals, params, std::move(fused_idata));
   const EltRun l = run_elt_lanes(opcode, variant, n, vals, params, lane_idata);
-  expect_eq(tag + " lp", f.value, l.value);
+  // Two programs (one elementwise call, a call per lane) that the passes
+  // may contract and hoist differently: within 20 ULP of max(|lane|, F),
+  // F = 0 for values and the largest lane partial for a partial.
+  expect_ulp_of(tag + " lp", f.value, l.value, l.value, 20);
   for (int64_t i = 0; i < n; ++i)
-    expect_eq(tag + " out" + std::to_string(i), f.out[i], l.out[i]);
-  for (size_t i = 0; i < f.grad.size(); ++i)
-    expect_eq(tag + " g" + std::to_string(i), f.grad[i], l.grad[i]);
+    expect_ulp_of(tag + " out" + std::to_string(i), f.out[i], l.out[i],
+                  l.out[i], 20);
+  double floor = 0;
+  for (double g : l.grad) floor = std::max(floor, std::abs(g));
+  expect_true(tag + " grad size", f.grad.size() == l.grad.size());
+  for (size_t i = 0; i < f.grad.size() && i < l.grad.size(); ++i)
+    expect_ulp_of(tag + " g" + std::to_string(i), f.grad[i], l.grad[i],
+                  std::max(std::abs(l.grad[i]), floor), 20);
 }
 
 // Arguments for a reference call: an active input is a var (vector or
@@ -215,8 +223,15 @@ struct TrueValue {
   uint64_t max_ulp;
 };
 
-// One density op through the Executor against `ref`, bitwise: the value and
-// the gradient of every active input, in slot order.
+// One density op through the Executor against `ref`: the value and the
+// gradient of every active input, in slot order, by the default tier's
+// bound (tools/hp/contract.py) with Stan Math standing in for the true value:
+// within max(20, grad_ulp) ULP of max(|ref|, F), F = 0 for the value and the
+// largest reference partial for a partial. A stdlib density runs as inlined
+// StanLIR, which need not round as Stan Math's code does: normal's sigma
+// partial adds each element's -1/sigma + z^2/sigma, 22 ULP from the 60-digit
+// value on "normal ppp" where Stan Math's (sum z^2 - N) / sigma is 2, out of
+// terms that sum to 6.9 in magnitude.
 template <class Ref>
 static void check_density(const std::string& tag, uint16_t opcode,
                           const std::vector<std::vector<double>>& vals,
@@ -228,21 +243,26 @@ static void check_density(const std::string& tag, uint16_t opcode,
   DensityArgs args(vals, active);
   stan::math::var lp = ref(args);
   lp.grad();
+  const int64_t budget = (int64_t)std::max<uint64_t>(20, grad_ulp);
   if (truth != nullptr)
     expect_ulp_measured("test_densities", tag + " value", r.value, truth->value,
                         truth->max_ulp);
   else
-    expect_eq(tag + " value", r.value, lp.val());
+    expect_ulp_of(tag + " value", r.value, lp.val(), lp.val(), budget);
+  double floor = 0;
+  for (size_t k = 0; k < vals.size(); ++k)
+    if (active[k])
+      for (Eigen::Index i = 0; i < args.vars[k].size(); ++i)
+        floor = std::max(floor, std::abs(args.vars[k](i).adj()));
   size_t g = 0;
   for (size_t k = 0; k < vals.size(); ++k)
     if (active[k])
       for (Eigen::Index i = 0; i < args.vars[k].size(); ++i, ++g) {
         const std::string gname =
             tag + " d" + std::to_string(k) + "[" + std::to_string(i) + "]";
-        if (grad_ulp > 0)
-          expect_ulp(gname, r.grad[g], args.vars[k](i).adj(), grad_ulp);
-        else
-          expect_eq(gname, r.grad[g], args.vars[k](i).adj());
+        const double want = args.vars[k](i).adj();
+        expect_ulp_of(gname, r.grad[g], want, std::max(std::abs(want), floor),
+                      budget);
       }
   if (g != r.grad.size()) {
     ++failures;
@@ -257,7 +277,10 @@ static stanli::testutil::RunResult run_bernoulli_variant(
     const std::vector<double>& theta) {
   using namespace stanli;
   OpList g;
-  const int theta_slot = g.add_slot((int64_t)theta.size(), true);
+  // theta is a parameter when the variant marks it active, and data
+  // otherwise: a stdlib density's variant follows its arguments' activity.
+  const int theta_slot =
+      g.add_slot((int64_t)theta.size(), (variant & 0x01u) != 0);
   const int lp = g.add_slot(1, false);
   OpListOp op;
   op.opcode = opcode;
@@ -273,9 +296,10 @@ static stanli::testutil::RunResult run_bernoulli_variant(
   g.result_slot = lp;
 
   OpListRunner ex(std::move(g));
-  for (size_t i = 0; i < theta.size(); ++i) ex.params_data()[i] = theta[i];
+  for (size_t i = 0; i < theta.size(); ++i)
+    ex.value_ptr(theta_slot)[i] = theta[i];
   stanli::testutil::RunResult r;
-  r.grad.assign(theta.size(), 0.0);
+  r.grad.assign((size_t)ex.n_params(), 0.0);
   r.value = ex.gradient(r.grad.data());
   return r;
 }
@@ -419,6 +443,11 @@ static void check_bernoulli_run(const std::string& tag, uint16_t opcode,
                         *true_value, 1);
   else
     expect_ulp(tag + " value", got.value, want.value, 2);
+  if ((variant & 0x01u) == 0) {
+    // theta is data: no parameter, no gradient.
+    expect_true(tag + " no gradient", got.grad.empty());
+    return;
+  }
   expect_true(tag + " grad size", got.grad.size() == want.grad.size());
   const size_t n = std::min(got.grad.size(), want.grad.size());
   for (size_t i = 0; i < n; ++i)
@@ -494,14 +523,19 @@ static EltRun run_bernoulli_elt_reference(uint16_t opcode, uint8_t variant,
 static void check_bernoulli_elt(const std::string& tag, uint16_t opcode,
                                 uint8_t variant, const std::vector<int>& y,
                                 const std::vector<double>& theta) {
+  const bool active = (variant & 0x01u) != 0;
   const EltRun got =
-      run_elt_fused(opcode, variant, (int64_t)y.size(), {theta}, {true}, y);
+      run_elt_fused(opcode, variant, (int64_t)y.size(), {theta}, {active}, y);
   const EltRun want = run_bernoulli_elt_reference(opcode, variant, y, theta);
   expect_ulp(tag + " value", got.value, want.value, 2);
   expect_true(tag + " out size", got.out.size() == want.out.size());
   const size_t n_out = std::min(got.out.size(), want.out.size());
   for (size_t i = 0; i < n_out; ++i)
     expect_ulp(tag + " out" + std::to_string(i), got.out[i], want.out[i], 2);
+  if (!active) {
+    expect_true(tag + " no gradient", got.grad.empty());
+    return;
+  }
   expect_true(tag + " grad size", got.grad.size() == want.grad.size());
   const size_t n_grad = std::min(got.grad.size(), want.grad.size());
   for (size_t i = 0; i < n_grad; ++i)
@@ -540,68 +574,6 @@ static void expect_exception_parity(const std::string& tag,
                 got.kind.c_str(), got.message.c_str(), want.kind.c_str(),
                 want.message.c_str());
   }
-}
-
-// Exercise one forward context repeatedly. Executor-bound variants and idata
-// are immutable, so a direct registered-kernel call is the only focused way
-// to prove that a valid call cannot leave partials/connectivity behind for a
-// subsequent empty or inactive call using the same scratch bytes.
-static void check_bernoulli_scratch_reset(const std::string& tag,
-                                          uint16_t opcode) {
-  using namespace stanli;
-  const Kernel* k = find_kernel(opcode);
-  expect_true(tag + " registered",
-              k != nullptr && k->forward != nullptr && k->backward != nullptr);
-  if (k == nullptr || k->forward == nullptr || k->backward == nullptr) return;
-
-  int y = 1;
-  double theta = opcode == OP_BERNOULLI_LPMF ? 0.4 : 0.3;
-  double out = 0.0;
-  double scratch[2] = {-77.0, -88.0};
-  KernelCtx ctx;
-  ctx.in[0] = Desc{&theta, 1};
-  ctx.n_in = 1;
-  ctx.out = Desc{&out, 1};
-  ctx.scratch = scratch;
-  ctx.idata = &y;
-  ctx.n_idata = 1;
-
-  ctx.variant = 0x01u;  // active, full density
-  k->forward(ctx);
-  expect_eq(tag + " valid connected", scratch[1], 1.0);
-
-  ctx.variant = 0x00u;  // inactive, full density
-  k->forward(ctx);
-  expect_eq(tag + " inactive partial", scratch[0], 0.0);
-  expect_eq(tag + " inactive connected", scratch[1], 0.0);
-  double adj = 0.0;
-  ctx.in_adj[0] = Desc{&adj, 1};
-  ctx.out_adj = std::numeric_limits<double>::infinity();
-  k->backward(ctx);
-  expect_eq(tag + " inactive pullback", adj, 0.0);
-
-  ctx.variant = 0x01u;
-  k->forward(ctx);
-  expect_eq(tag + " refill connected", scratch[1], 1.0);
-  ctx.n_idata = 0;
-  k->forward(ctx);
-  expect_eq(tag + " empty value", out, 0.0);
-  expect_eq(tag + " empty partial", scratch[0], 0.0);
-  expect_eq(tag + " empty connected", scratch[1], 0.0);
-  adj = 0.0;
-  k->backward(ctx);
-  expect_eq(tag + " empty pullback", adj, 0.0);
-
-  ctx.idata = &y;
-  ctx.n_idata = 1;
-  ctx.variant = 0x81u;  // active propto
-  k->forward(ctx);
-  expect_eq(tag + " propto connected", scratch[1], 1.0);
-  ctx.variant = 0x80u;  // inactive propto drops the only summand
-  k->forward(ctx);
-  expect_eq(tag + " dropped value", out, 0.0);
-  expect_eq(tag + " dropped partial", scratch[0], 0.0);
-  expect_eq(tag + " dropped connected", scratch[1], 0.0);
 }
 
 static void check_scalar_poisson_lcdf() {
@@ -1444,16 +1416,18 @@ static void check_fused_cdf_edge_cases() {
     for (double g : r_both.grad)
       expect_eq("logistic_lccdf {-Inf, +Inf} zero grad", g, 0.0);
 
-    // Mismatched vector lengths must throw invalid_argument, not read OOB.
+    // Mismatched vector lengths never reach a stdlib density: the lowering
+    // rejects the call with Stan's size message, and a hand-built call of
+    // that shape has no inlined form, which the program build refuses.
     bool threw = false;
     try {
       (void)testutil::run_one_op(OP_LOGISTIC_LCDF,
                                  {{0.1, 0.2}, {0.0, 0.1, 0.2}, {1.0}},
                                  {true, true, true}, {}, 0x7u);
-    } catch (const std::invalid_argument&) {
+    } catch (const std::logic_error&) {
       threw = true;
     }
-    expect_true("logistic_lcdf mismatched lengths throw", threw);
+    expect_true("logistic_lcdf mismatched lengths are refused", threw);
   }
 
   // COR-03: poisson_lcdf mismatched lengths must throw invalid_argument, not
@@ -2306,20 +2280,22 @@ int main() {
   }
 
   // Each density's value and active gradients against the same call with
-  // the same activity.
+  // the same activity. normal's sigma partial is 24 ULP from Stan Math's
+  // and 22 from the 60-digit value; its terms sum to A = 6.9 in magnitude
+  // against |t| = 0.236, so the contract allows 20 A / |t| = 585 ULP.
   check_density(
       "normal ppp", OP_NORMAL_LPDF, {ys, {0.25}, {1.4}}, {true, true, true}, {},
       [](DensityArgs& a) {
         return stan::math::normal_lpdf<false>(a.v(0), a.s(1), a.s(2));
       },
-      nullptr, 20);
+      nullptr, 30);
   check_density(
       "normal dpp", OP_NORMAL_LPDF, {ys, {0.25}, {1.4}}, {false, true, true},
       {},
       [](DensityArgs& a) {
         return stan::math::normal_lpdf<false>(a.d(0), a.s(1), a.s(2));
       },
-      nullptr, 20);
+      nullptr, 30);
   check_density(
       "normal dpd", OP_NORMAL_LPDF,
       {ys, {0.1, -0.2, 0.3, 0.05, -0.6}, {15, 10, 16, 11, 9}},
@@ -2608,10 +2584,6 @@ int main() {
     stan::math::recover_memory();
   }
 
-  check_bernoulli_scratch_reset("bernoulli scratch", OP_BERNOULLI_LPMF);
-  check_bernoulli_scratch_reset("bernoulli_logit scratch",
-                                OP_BERNOULLI_LOGIT_LPMF);
-
   // ---- elementwise variant (bit 6) vs the scalar lanes it replaces --------
   {
     std::vector<double> mus{0.1, -0.2, 0.3, 0.05, -0.6};
@@ -2622,13 +2594,16 @@ int main() {
     check_elt("elt normal svv propto", OP_NORMAL_LPDF, 0x86, N,
               {ys, {0.25}, {1.4}}, {false, true, true});
 
-    // Every activity mask, propto off and on, all-vector arguments.
+    // Every activity mask, propto off and on, all-vector arguments; the
+    // arguments that the mask marks active are the parameters.
     for (unsigned m = 1; m < 8; ++m) {
+      const std::vector<bool> params = {(m & 1u) != 0, (m & 2u) != 0,
+                                        (m & 4u) != 0};
       check_elt("elt normal mask" + std::to_string(m), OP_NORMAL_LPDF,
-                (uint8_t)m, N, {ys, mus, pos}, {true, true, true});
+                (uint8_t)m, N, {ys, mus, pos}, params);
       check_elt("elt normal mask" + std::to_string(m) + " propto",
                 OP_NORMAL_LPDF, (uint8_t)(0x80u | m), N, {ys, mus, pos},
-                {true, true, true});
+                params);
     }
 
     // idata-outcome lpmfs: fused idata is the concatenated outcomes, each

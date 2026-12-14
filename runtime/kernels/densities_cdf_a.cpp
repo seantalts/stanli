@@ -1,6 +1,6 @@
 // Distribution functions (special-function and discrete CDF/LCDF/LCCDFs).
-// Elementary continuous CDFs live in runtime/stdlib/
-// (stdlib_densities_cdf_{a,b}.cpp).
+// Elementary continuous CDFs are Stan functions in runtime/stdlib, inlined
+// as StanLIR.
 //
 // Each remaining CDF uses two all-active recorder instantiations rather than
 // the 2^NArgs scalar-vs-vector template grid:

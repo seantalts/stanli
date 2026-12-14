@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "stanli/stanlir.hpp"
@@ -49,6 +51,9 @@ constexpr bool unary_lane_call_ok(UnaryOp u) {
 // in a BinaryRule, the pullback. block_simd.rs lists the same ops.
 constexpr bool binary_lane_call_ok(BinaryOp b) {
   switch (b) {
+    case BinaryOp::Pow:
+    case BinaryOp::Fmax:
+    case BinaryOp::Fmin:
     case BinaryOp::LogSumExp:
     case BinaryOp::LogDiffExp:
     case BinaryOp::MultiplyLog:
@@ -181,15 +186,30 @@ struct ReduceLoopShape {
 bool match_reduce_loop(const Module& m, OpId loop, ReduceLoopShape* out,
                        const std::vector<OpId>* def_op = nullptr);
 
+// The scalar constants of one function: the value of each Const op, by
+// ValueId, and the Const values that the top of the function's body defines.
+// A plan reads the constants that a body uses but does not define from here.
+// A caller that plans many loops of one function builds this once and passes
+// it to each plan, so that each plan costs time in the size of its body, not
+// of the function.
+struct FnConsts {
+  std::unordered_map<uint32_t, double> vals;
+  std::unordered_set<uint32_t> top_level;
+};
+FnConsts collect_fn_consts(const Module& m, const Function& fn);
+
 // Analyze a single forward kForBlock body region. Returns true (and populates
 // *out if non-null) iff the body is eligible for 64-lane SIMD execution.
+// `consts`, if given, must be collect_fn_consts(m, fn); without it a plan
+// that fills *out collects them itself.
 bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
-                     BlockLoopPlan* out = nullptr);
+                     BlockLoopPlan* out = nullptr,
+                     const FnConsts* consts = nullptr);
 
 // Fills plan->arm_guards and plan->arm_skips for an eligible body (called by
 // plan_block_loop when it fills a plan).
 void plan_arm_skips(const Module& m, const Function& fn, uint32_t body_reg,
-                    BlockLoopPlan* plan);
+                    BlockLoopPlan* plan, const FnConsts* consts = nullptr);
 
 // Collect BlockLoopPlan entries for all eligible forward kForBlock loops in
 // every function of `m` (serialized in SLR1's trailing PLN1 section).

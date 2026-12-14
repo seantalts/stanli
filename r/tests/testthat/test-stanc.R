@@ -438,6 +438,9 @@ test_that("the webR helper calls stanli_compile and reports its messages", {
     status
   }
 
+  # A global export is found without reading CommonJS module.exports.
+  ctx$eval("Object.defineProperty(globalThis, 'module', {configurable: true,
+    get: function() { throw new Error('module.exports was read'); }});")
   source <- enc2utf8("model { // π ☃ θ\n}")
   model_name <- enc2utf8("webr_'π\\name")
   expect_warning(
@@ -451,6 +454,15 @@ test_that("the webR helper calls stanli_compile and reports its messages", {
   expect_identical(calls$name, model_name)
   expect_identical(calls$source, source)
   expect_identical(calls$warnings, 1L)
+  ctx$eval("delete globalThis.module;")
+
+  ctx$eval("globalThis.__stanli_write = Module.FS.writeFile;
+  Module.FS.writeFile = function() { throw new Error('disk full'); };")
+  expect_error(stanli:::mir_from_webr(eval_js, "model {}"),
+               "stanli_compile: could not write the MIR: Error: disk full",
+               fixed = TRUE)
+  expect_identical(ctx$eval("String(globalThis.__stanli_webr.ok)"), "false")
+  ctx$eval("Module.FS.writeFile = globalThis.__stanli_write;")
 
   ctx$eval("globalThis.stanli_compile = function(name, source, includes, file) {
     globalThis.__stanli_calls.portable += 1;
@@ -473,7 +485,7 @@ test_that("the webR helper calls stanli_compile and reports its messages", {
                "stanli_compile: portable failure", fixed = TRUE)
   calls <- jsonlite::fromJSON(
     ctx$eval("JSON.stringify(globalThis.__stanli_calls)"))
-  expect_identical(calls$portable, 3L)
+  expect_identical(calls$portable, 4L)
 
   ctx$eval("globalThis.stanli_compile = {};")
   expect_error(stanli:::mir_from_webr(eval_js, "model {}"),

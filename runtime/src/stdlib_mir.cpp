@@ -7,6 +7,9 @@
 #include <stanli/optable.hpp>
 
 #include <algorithm>
+#include <functional>
+#include <map>
+#include <utility>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -551,6 +554,171 @@ std::vector<const StdlibDensity*> stdlib_densities() {
               return a->opcode < b->opcode;
             });
   return out;
+}
+
+namespace {
+
+// The arguments (bits over the terms' formals) that an expression reads,
+// through the locals in `deps`.
+uint32_t expr_deps(const mir::Expr& e,
+                   const std::map<std::string, uint32_t>& deps) {
+  uint32_t m = 0;
+  if (e.kind == mir::Expr::Var) {
+    const auto it = deps.find(e.name);
+    if (it != deps.end()) m |= it->second;
+  }
+  for (const mir::Expr& a : e.args) m |= expr_deps(a, deps);
+  return m;
+}
+
+void stmt_deps(const mir::Stmt& s, std::map<std::string, uint32_t>* deps) {
+  if (s.kind == mir::Stmt::Decl && s.has_init)
+    (*deps)[s.decl_id] |= expr_deps(s.init, *deps);
+  if (s.kind == mir::Stmt::Assignment)
+    (*deps)[s.lhs] |= expr_deps(s.rhs, *deps);
+  for (const mir::Stmt& c : s.body) stmt_deps(c, deps);
+}
+
+bool uses_var(const mir::Expr& e, const std::string& name) {
+  if (e.kind == mir::Expr::Var && e.name == name) return true;
+  for (const mir::Expr& a : e.args)
+    if (uses_var(a, name)) return true;
+  return false;
+}
+
+bool is_op(const mir::Expr& e, const char* name, size_t n) {
+  return e.kind == mir::Expr::FunApp && e.fn_lib == mir::Expr::Lib::StanLib &&
+         e.name == name && e.args.size() == n;
+}
+
+}  // namespace
+
+const mir::FunDef& stdlib_density_propto_terms(const StdlibDensity& d,
+                                               uint32_t active) {
+  static std::mutex lock;
+  static std::map<std::pair<const StdlibDensity*, uint32_t>,
+                  std::unique_ptr<mir::FunDef>>
+      built;
+  const std::lock_guard<std::mutex> guard(lock);
+  auto& slot = built[{&d, active}];
+  if (slot) return *slot;
+  auto f = std::make_unique<mir::FunDef>(d.terms);
+  std::map<std::string, uint32_t> deps;
+  for (size_t k = 0; k < f->arg_names.size(); ++k)
+    deps[f->arg_names[k]] = 1u << k;
+  for (const mir::Stmt& s : f->body) stmt_deps(s, &deps);
+  // An accumulator is a top-level local whose definitions are all sums:
+  // its declaration, `v = e` with e not reading v, and `v = v + e` /
+  // `v = v - e` (self_sum).
+  const auto self_sum = [](const mir::Stmt& s) {
+    return (is_op(s.rhs, "Plus__", 2) || is_op(s.rhs, "Minus__", 2)) &&
+           s.rhs.args[0].kind == mir::Expr::Var && s.rhs.args[0].name == s.lhs;
+  };
+  std::map<std::string, bool> accumulator;
+  for (const mir::Stmt& s : f->body) {
+    if (s.kind == mir::Stmt::Decl) accumulator.emplace(s.decl_id, true);
+    if (s.kind == mir::Stmt::Assignment) {
+      const bool sum =
+          s.lhs_idx.empty() && (self_sum(s) || !uses_var(s.rhs, s.lhs));
+      if (!sum) accumulator[s.lhs] = false;
+    }
+  }
+  // A variable that a nested statement assigns is not an accumulator.
+  std::function<void(const mir::Stmt&)> nested = [&](const mir::Stmt& s) {
+    for (const mir::Stmt& c : s.body) {
+      if (c.kind == mir::Stmt::Assignment) accumulator[c.lhs] = false;
+      nested(c);
+    }
+  };
+  for (const mir::Stmt& s : f->body) nested(s);
+  // Replaces each additive term of `e` that reads no autodiff argument by
+  // 0; an accumulator's own terms are pruned where it is defined.
+  std::function<void(mir::Expr&)> prune = [&](mir::Expr& e) {
+    if (is_op(e, "Plus__", 2) || is_op(e, "Minus__", 2)) {
+      prune(e.args[0]);
+      prune(e.args[1]);
+      return;
+    }
+    if (is_op(e, "PMinus__", 1) || is_op(e, "PPlus__", 1)) {
+      prune(e.args[0]);
+      return;
+    }
+    if (e.kind == mir::Expr::Var) {
+      const auto it = accumulator.find(e.name);
+      if (it != accumulator.end() && it->second) return;
+    }
+    if ((expr_deps(e, deps) & active) != 0) return;
+    mir::Expr zero;
+    zero.kind = mir::Expr::LitReal;
+    zero.lit = 0.0;
+    zero.unsized = e.unsized;
+    zero.unsized.leaf = mir::UnsizedLeaf::Real;
+    zero.data_only = true;
+    e = std::move(zero);
+  };
+  // Every read of each variable, anywhere.
+  std::map<std::string, int> reads;
+  std::function<void(const mir::Expr&)> count_expr = [&](const mir::Expr& e) {
+    if (e.kind == mir::Expr::Var) ++reads[e.name];
+    for (const mir::Expr& a : e.args) count_expr(a);
+  };
+  std::function<void(const mir::Stmt&)> count_stmt = [&](const mir::Stmt& s) {
+    count_expr(s.init);
+    count_expr(s.rhs);
+    count_expr(s.target);
+    for (const mir::Expr& x : s.lhs_idx) count_expr(x);
+    for (const mir::Expr& x : s.fn_args) count_expr(x);
+    for (const mir::Stmt& c : s.body) count_stmt(c);
+  };
+  for (const mir::Stmt& s : f->body) count_stmt(s);
+  mir::Stmt& ret = f->body.back();
+  // The accumulators that the result sums, through other accumulators. An
+  // accumulator that is read anywhere else (as in square(z)) stays whole:
+  // repeat until every summed accumulator is read only as a term of a sum.
+  std::set<std::string> summed;
+  for (;;) {
+    summed.clear();
+    std::map<std::string, int> term_reads;
+    std::function<void(const mir::Expr&)> collect = [&](const mir::Expr& e) {
+      if (is_op(e, "Plus__", 2) || is_op(e, "Minus__", 2)) {
+        collect(e.args[0]);
+        collect(e.args[1]);
+      } else if (is_op(e, "PMinus__", 1) || is_op(e, "PPlus__", 1)) {
+        collect(e.args[0]);
+      } else if (e.kind == mir::Expr::Var) {
+        const auto it = accumulator.find(e.name);
+        if (it == accumulator.end() || !it->second) return;
+        ++term_reads[e.name];
+        if (!summed.insert(e.name).second) return;
+        for (const mir::Stmt& s : f->body) {
+          if (s.kind == mir::Stmt::Decl && s.decl_id == e.name && s.has_init)
+            collect(s.init);
+          if (s.kind == mir::Stmt::Assignment && s.lhs == e.name) {
+            if (self_sum(s)) ++term_reads[e.name];
+            collect(self_sum(s) ? s.rhs.args[1] : s.rhs);
+          }
+        }
+      }
+    };
+    collect(ret.rhs);
+    bool stable = true;
+    for (const std::string& name : summed)
+      if (term_reads[name] != reads[name]) {
+        accumulator[name] = false;
+        stable = false;
+      }
+    if (stable) break;
+  }
+  for (auto& [name, ok] : accumulator) ok = ok && summed.count(name) > 0;
+  for (mir::Stmt& s : f->body) {
+    if (s.kind == mir::Stmt::Decl && s.has_init && accumulator[s.decl_id])
+      prune(s.init);
+    if (s.kind == mir::Stmt::Assignment && accumulator[s.lhs])
+      prune(self_sum(s) ? s.rhs.args[1] : s.rhs);
+  }
+  prune(ret.rhs);
+  slot = std::move(f);
+  return *slot;
 }
 
 Eigen::VectorXd stdlib_ldlt_d(const Eigen::MatrixXd& a) {

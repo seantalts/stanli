@@ -32,12 +32,14 @@ struct PassOptions {
   // Loop unswitching (pass_unswitch_loops).
   bool unswitch = true;
   bool cse = true;
-  // Lets Cse merge identical parameter-dependent values, so that their
-  // adjoints are summed before one pullback (at the cost of CmdStan's
-  // grouping). tools/stdlib_emit lowers its densities with it: a value that
-  // two terms share (log(lambda)) then has one pullback with the summed seed,
-  // where two pullbacks could each overflow.
-  bool cse_regroup = false;
+  // Cse merges identical parameter-dependent values of the ops at this
+  // index and after, so that their adjoints are summed before one pullback
+  // (at the cost of CmdStan's grouping); 0 lets it merge any. The default
+  // merges none. pass_inline_stdlib_densities sets it to the first op that
+  // it emits: a value that a density's terms share (log(lambda)) then has
+  // one pullback with the summed seed, where two pullbacks could each
+  // overflow, and the model's own values keep CmdStan's grouping.
+  uint32_t cse_regroup_from = UINT32_MAX;
   bool eigen_share = true;
   bool target_sums = true;
   bool gp_cov_fusion = true;
@@ -52,16 +54,6 @@ struct PassOptions {
   // either, only values that depend on constants alone are folded.
   const double* data_ptr = nullptr;
   int64_t data_size = 0;
-  // When true, pass_inline_stdlib_densities inlines vectorized (N > 1) calls
-  // into StanLIR kForBlock loops (for the Cranelift JIT, and under
-  // STANLI_DISABLE_JIT=1 in JIT-compiled builds for bit-parity testing without
-  // probing executable memory). Disabled when the JIT is unavailable at
-  // runtime (no-JIT builds, WASM, or W^X-restricted processes) so AOT-compiled
-  // C++ stdlib_densities kernels run SIMD directly.
-  bool inline_vec_stdlib = true;
-  // When true, pass_inline_stdlib_densities inlines vectorized (N > 1) calls
-  // for all supported stdlib families, not just the graduated set (for tests).
-  bool inline_all_vec_stdlib = false;
 };
 
 struct PassStats {
@@ -174,6 +166,12 @@ void pass_forward_stores_and_inplace(Module& m, uint32_t fn_idx,
 // grouped differently.
 void pass_vectorize_for_interp(Module& m, uint32_t fn_idx,
                                PassStats* stats = nullptr);
+
+// Sinks TargetAdd of scalar addition / 1-output If trees whose leaves are
+// compensated TwoSum For-reduction loops (the shape of stdlib densities
+// called inside user-defined *_lpdf wrappers) directly into TargetAdd inside
+// those loops, enabling kForBlock + kForChunkReduce + FwdBwd fusion.
+int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx);
 
 // The site of `s`'s call over `rows` rows, when `s` has a rows form that
 // vectorize_loops and pass_reroll_densities batch trips into: OP_CUMSUM,
@@ -384,11 +382,13 @@ int pass_unswitch_loops(Module& m, uint32_t fn_idx, const PassOptions& opt,
 int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
                        PassStats* stats = nullptr);
 
-// Inlines scalar (N == 1, non-elementwise) calls to standard-library densities
-// (runtime/stdlib) into High-stage StanLIR before reverse AD, then runs
-// constant folding, LICM, CSE, branch folding, and DCE on the function when
-// any call was inlined. Vector (N > 1) and elementwise calls stay on their
-// kernels. Returns the number of calls inlined.
+// Inlines every call of a standard-library density, CDF or LPMF
+// (runtime/stdlib) into High-stage StanLIR before reverse AD: scalar,
+// vectorized (a checked loop) and elementwise calls, and calls with an empty
+// container. Then runs constant folding, LICM, CSE, branch folding, and DCE
+// on the function when any call was inlined. These functions have no kernel,
+// so the pass throws std::logic_error when a call of one is left. Returns
+// the number of calls inlined.
 int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
                                  const PassOptions& opt,
                                  PassStats* stats = nullptr);
@@ -463,6 +463,9 @@ struct SpeculativeCheckedLoopSpec {
   bool is_var = false;
   // Optional flags for the post-loop TargetAdd(local_lp) (e.g. kCompensated).
   uint8_t target_add_flags = 0;
+  // A _cdf's value: the loop multiplies the terms instead of summing them.
+  // Needs out_value.
+  bool product = false;
   // Optional output pointer for value-returning vectorized densities (e.g.
   // inside log_sum_exp, Add, Select). When non-null, emits a scalar-carried
   // For(lo, hi, {0.0}) accumulator loop (guarded by If(any_oos) { yield -inf }

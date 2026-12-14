@@ -342,9 +342,6 @@ struct CompileOptions {
   int reduce_sum_threads = 1;
   int64_t reduce_sum_min_chunk_ns = 30000;
   int reduce_sum_max_chunks = 1024;
-  // ir::PassOptions::cse_regroup, for tools/stdlib_emit's lowering (through
-  // execution_manifest --program --cse-regroup); models leave it off.
-  bool cse_regroup = false;
   // Lets the accelerated BLAS calls of this model use Accelerate's own
   // threads while the chains leave cores free; results can then differ by
   // rounding. Does nothing in a build without STANLI_ACCELERATE. See

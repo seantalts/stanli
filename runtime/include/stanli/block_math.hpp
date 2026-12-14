@@ -317,47 +317,51 @@ STANLI_BLOCK_NOINLINE inline void block_digamma(const double* in, double* out,
   for (int i = 0; i < nb; ++i) out[i] = stdlib_digamma(in[i]);
 }
 
-// Composed exp_normal + log1p_unit on WASM SIMD128: <= 3 ULP worst-case error
-// (well within Stan's k=20 ULP contract), with exact scalar fallback for
-// |x| > 700 or NaN.
+// Composed exp_normal + log1p_unit: <= 3 ULP worst-case error (well within
+// Stan's k=20 ULP contract), with exact scalar fallback for |x| > 700 or NaN.
 STANLI_BLOCK_NOINLINE inline void block_log1p_exp(const double* in, double* out,
                                                   int nb) noexcept {
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_log1p_exp);
     return;
   }
-#if defined(__wasm_simd128__)
-  int special = 0;
-  STANLI_LANES
-  for (int i = 0; i < nb; ++i) {
-    const double x = in[i];
-    const double a = std::fabs(x);
-    const bool ok = a <= 700.0;
-    special |= ok ? 0 : 1;
-    const double u = exp_normal(ok ? -a : 0.0);
-    const double l = log1p_unit(u);
-    out[i] = (x > 0.0 ? x : 0.0) + l;
-  }
-  if (special) [[unlikely]] {
-    for (int i = 0; i < nb; ++i) {
-      if (!(std::fabs(in[i]) <= 700.0)) out[i] = stan::math::log1p_exp(in[i]);
+  // Split exp_normal and log1p_unit into two chunked loops over a small L1
+  // buffer so neither loop spills vector constants on 32-register targets.
+  alignas(64) double u[kB];
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    int special = 0;
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) {
+      const double x = in[off + i];
+      const double a = std::fabs(x);
+      const bool ok = a <= 700.0;
+      special |= ok ? 0 : 1;
+      u[i] = exp_normal(ok ? -a : 0.0);
+    }
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) {
+      const double x = in[off + i];
+      out[off + i] = (x > 0.0 ? x : 0.0) + log1p_unit(u[i]);
+    }
+    if (special) [[unlikely]] {
+      for (int i = 0; i < m; ++i) {
+        if (!(std::fabs(in[off + i]) <= 700.0))
+          out[off + i] = stan::math::log1p_exp(in[off + i]);
+      }
     }
   }
-#else
-  for (int i = 0; i < nb; ++i) out[i] = stan::math::log1p_exp(in[i]);
-#endif
 }
 
-// Composed exp_normal + division on WASM SIMD128: <= 4 ULP worst-case error
-// (well within TESTING.md's k=20 scaled-error contract), with exact scalar
-// fallback for |x| > 700 or NaN.
+// Composed exp_normal + division: <= 4 ULP worst-case error (well within
+// TESTING.md's k=20 scaled-error contract), with exact scalar fallback for
+// |x| > 700 or NaN.
 STANLI_BLOCK_NOINLINE inline void block_inv_logit(const double* in, double* out,
                                                   int nb) noexcept {
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_inv_logit);
     return;
   }
-#if defined(__wasm_simd128__)
   int special = 0;
   STANLI_LANES
   for (int i = 0; i < nb; ++i) {
@@ -373,9 +377,6 @@ STANLI_BLOCK_NOINLINE inline void block_inv_logit(const double* in, double* out,
       if (!(std::fabs(in[i]) <= 700.0)) out[i] = stan::math::inv_logit(in[i]);
     }
   }
-#else
-  for (int i = 0; i < nb; ++i) out[i] = stan::math::inv_logit(in[i]);
-#endif
 }
 
 // erfc of a block's lanes, isolated out of arithmetic loops so the surrounding

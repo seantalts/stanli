@@ -7,9 +7,9 @@ Prefer one general mechanism to several special ones. When a result
 suggests a pattern, name the pattern and test it; a new pass, matcher,
 threshold or fused kernel should be the exception, and replacing existing
 ones with something more general is the goal. Adding a new distribution
-should rarely require writing a new compiler pass. Keep `gen_stdlib.py`
-strictly C++-specific; lower elementwise distributions to StanLIR loops,
-and preserve structured linear algebra and multivariate ops (`CallKernel`)
+should rarely require writing a new compiler pass. Lower elementwise
+distributions to StanLIR loops, and preserve structured linear algebra and
+multivariate ops (`CallKernel`)
 rather than lowering away mathematical structure. Three patterns have held
 so far:
 

@@ -1875,12 +1875,11 @@ int main(int argc, char** argv) {
         call("normal_lpdf", {real(0.3), real(0.2), real(1.5)}, true));
     check(a.r.size() == 1 && std::abs(a.r[0] - full) <= 1e-15,
           "stdlib density without propto in MirInterp");
-    // MirInterp interprets the unpruned textbook .stanfunctions source
-    // directly (independent of StanLIR's C++ kernels); StanLIR prunes
-    // Stage::Data additive terms during lowering. All-data propto calls
-    // execute checks and return 0.0.
-    check(b.r.size() == 1 && std::abs(b.r[0] - full) <= 1e-15 && kept != full,
-          "stdlib density propto evaluates full source in MirInterp");
+    // propto drops the terms that read no autodiff argument, as Stan Math
+    // and the lowering do (stdlib_density_propto_terms), and gives 0 when
+    // no real argument is autodiff.
+    check(b.r.size() == 1 && std::abs(b.r[0] - kept) <= 1e-15 && kept != full,
+          "stdlib density propto drops the data terms in MirInterp");
     check(c.r.size() == 1 && c.r[0] == 0.0,
           "stdlib density propto of data only is 0 in MirInterp");
     // Vectorized scalar stdlib density/LPMF/CDF dispatch through stdlib_mir.inc

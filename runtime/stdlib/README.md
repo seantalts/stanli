@@ -14,7 +14,7 @@ library defines, the MIR lowering (`Lowerer::stdlib_call` in
 (`MirInterp::stdlib_call` in `runtime/include/stanli/mir_interp.hpp`)
 inline it at the call.
 
-The scalar densities of `scalar/` also become C++ kernels: see
+The scalar densities of `scalar/` have no C++ kernel: see
 [Scalar densities](#scalar-densities).
 
 ## Layout
@@ -24,7 +24,7 @@ The scalar densities of `scalar/` also become C++ kernels: see
 | `common/checks.stanfunctions` | Stan Math's argument checks, with its messages. |
 | `common/matrix_checks.stanfunctions` | The checks of matrix arguments. |
 | `common/math.stanfunctions` | Helpers that several functions share (`lkj_constant`, `symmetric_part`, `log_determinant_chol`, `to_col_vectors`). |
-| `common/log_Phi_std.stanfunctions`, `log_erfc_dx.stanfunctions`, `log1m_exp_pos.stanfunctions` | Helpers of the scalar densities. |
+| `common/log_Phi_std.stanfunctions`, `log_erfc_dx.stanfunctions`, `log1m_exp_pos.stanfunctions`, `log_i0_minus_z.stanfunctions` | Helpers of the scalar densities. |
 | `matrix/*.stanfunctions` | `wishart`, `inv_wishart`, `lkj_corr`, `multi_gp` and `multi_student_t` and their Cholesky forms; `lkj_cov`, `multi_normal_prec`, `multinomial`, `multinomial_logit` and `dirichlet_multinomial`. |
 | `scalar/*.stanfunctions` | The scalar densities, CDFs and LPMFs: `normal_lpdf`, `gamma_lcdf`, `poisson_lpmf` and 85 more. |
 | `special/*.stanfunctions` | Functions with a hand-written derivative (`@vjp`): `std_normal_lcdf_scaled`, `log_inv_logit_diff`. |
@@ -121,8 +121,8 @@ with a different message.
 ## Scalar densities
 
 A file in `scalar/` defines one density, CDF or LPMF of scalar arguments
-with a C++ kernel (`STANLI_STDLIB_DENSITY_LIST`, `_LPMF_LIST` and
-`_CDF_LIST` in `optable.hpp`). `gamma_lpdf.stanfunctions` is typical:
+(`STANLI_STDLIB_DENSITY_LIST`, `_LPMF_LIST` and `_CDF_LIST` in
+`optable.hpp`). `gamma_lpdf.stanfunctions` is typical:
 
     real gamma_lpdf(real y, real alpha, real beta) {
       check_positive_finite("gamma_lpdf", "Random variable", y);
@@ -138,18 +138,32 @@ Its statements come in the order that `StdlibDensity` in
 `if (any_empty()) return 0;` in Stan Math's order, then the support guards
 (`if (cond) return negative_infinity();`), then the textbook-math terms.
 Explicit `include_summand` guards are not needed: for `propto = true` calls,
-StanLIR automatically prunes top-level additive `Stage::Data` terms (while
-preserving every term exact for `propto = false`). `stdlib_mir.cpp` splits
-the function into those parts, and two consumers read them:
+the terms that read no autodiff argument are dropped (each top-level
+additive term of the result; `propto = false` keeps every term).
+`stdlib_mir.cpp` splits the function into those parts, and two engines
+run them:
 
 - `pass_inline_stdlib_densities` (`runtime/src/stanlir_stdlib_inline.cpp`)
-  lowers a model's call in place when its terms are small enough. It
-  drops the terms that `propto` excludes for the call's arguments.
-- `tools/stdlib_emit/gen_stdlib.py build-rel` prints each family's C++
-  kernel (`gen/<family>.inc`) from the parts, as `execution_manifest
-  --stdlib-table` lists them, and from the StanLIR of probe programs. Run
-  it after changing a file in `scalar/`; `--check` (the
-  `test_stdlib_generated` ctest) fails if a kernel is out of date.
+  lowers every call: a scalar call in place, a vectorized call as a loop
+  that runs each check over every element in argument order, then the
+  support, then the terms (summed; a `_cdf` multiplies them), an
+  elementwise call as a loop of scalar calls, and a call with an empty
+  container as the identity. It runs in `log_prob`, `write_array`, solver
+  callbacks and every other program (`finish_program`), and throws when a
+  call of a shape that it does not take is left. Its CSE merges a value
+  that the density's terms share (`PassOptions::cse_regroup_from`), so that
+  the value has one pullback.
+- `MirInterp::stdlib_density_eval` runs the same parts, and drops the
+  same terms for `propto` (`stdlib_density_propto_terms`).
+
+These densities have no kernel. Their opcodes stay kernel calls until the
+pass runs, so that the passes before it see a density call, and
+`kernels/densities.cpp` registers a placeholder that throws if one runs.
+
+Each arm of a select runs for every input (see
+[Conditional expressions](#conditional-expressions)), so a density whose
+terms switch form, as `von_mises_lpdf` does at `kappa >= 7.75`, clamps the
+input of each arm.
 
 A scalar density takes its messages, check order and support from Stan
 Math, so `verify_refs` and `tests/test_stdlib_density.cpp` compare it with
@@ -167,10 +181,14 @@ runs `g` and never differentiates `f`'s body.
 
 A pullback runs once per gradient and may only compute: a `print`,
 `reject` or `fatal_error` that can run there is refused. A solver callback
-(ODE, DAE, algebraic solver, quadrature) is differentiated as a whole,
-which would lose the pullback. So inside a callback, a call of a stdlib
-function that has `@vjp` or calls one (`stdlib_reaches_vjp`) runs Stan
-Math's function instead, as CmdStan does.
+(ODE, DAE, algebraic solver, quadrature) is differentiated by reverse
+sweeps of its StanLIR program, which run a `CustomVjp`'s pullback. A
+stdlib density that reaches `@vjp` (`normal_lcdf`, `std_normal_lcdf`) is
+inlined there as everywhere, and keeps Stan Math's derivative
+(`test_stdlib_custom_vjp` checks rk45 and bdf). A call of another stdlib
+function that has `@vjp` or calls one (`stdlib_reaches_vjp`) still runs
+Stan Math's function inside a callback, and a user function with `@vjp`
+is refused there.
 
 Write `f` so that it is accurate. Write `g` so that it does not cancel.
 The comments in `special/log_inv_logit_diff.stanfunctions` show an
@@ -186,4 +204,9 @@ used here loses none.
   Math, closed forms and finite differences. It checks linearity in `dy`,
   every activity mask and shape, and that the interpreter and the JIT give
   the same bits.
+- `tests/test_stdlib_density.cpp`: every scalar density, CDF and LPMF
+  through the StanLIR program that `pass_inline_stdlib_densities` makes,
+  against Stan Math and the true values of `tests/stdlib_density_points.inc`
+  (`tools/stdlib_emit/density_points.py`), and against `MirInterp` for
+  every family of `optable.hpp` (`test_every_family`).
 - `test_stdlib_mir_generated`: the committed `gen/` files are current.

@@ -164,8 +164,7 @@ StanLIR-High function once at load time into two fixed functions:
 - **Forward function:** computes the log density and pushes onto the tape only
   the intermediate values (or kernel scratch) the reverse sweep needs. If a
   density stayed as a kernel call (for example on a no-JIT or WASM build), its
-  stdlib-generated kernel
-  ([`runtime/kernels/stdlib_densities.cpp`](../runtime/kernels/stdlib_densities.cpp))
+  precompiled kernel under [`runtime/kernels/`](../runtime/kernels/)
   or recording-scalar kernel
   ([`runtime/include/stanli/recorder.hpp`](../runtime/include/stanli/recorder.hpp))
   computes both the value and partials in plain doubles using `EvalState`'s

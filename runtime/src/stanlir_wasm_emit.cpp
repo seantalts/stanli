@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <optional>
 #include <unordered_map>
 #include <functional>
 #include <set>
@@ -458,12 +459,20 @@ enum class RetKind : uint8_t { F64Lp, Void, I32Status };
 // The most locals that the WebAssembly JS API lets one function declare.
 constexpr size_t kWasmMaxFunctionLocals = 50000;
 
+enum class HelperId : uint8_t {
+  ChunkReduce64 = 0,
+  TwoSumMem = 1,
+  TwoSumVal = 2
+};
+constexpr size_t kHelperCount = 3;
+
 struct EmittedFunc {
   std::string export_name;
   FuncSig sig;
   std::vector<uint8_t> local_types;  // excluding params
   WasmBuf code;
   std::vector<std::pair<size_t, ImportId>> call_fixups;
+  std::vector<std::pair<size_t, HelperId>> helper_fixups;
 };
 
 // ---------------------------------------------------------------------------
@@ -651,16 +660,24 @@ class FuncEmitter {
     }
   }
 
-  void emit_call(ImportId id) {
+  void emit_call(ImportId id, bool force_no_spill = false) {
     used_imports_[static_cast<size_t>(id)] = true;
     // The arguments are on the stack already, so the target goes through
     // the locals without touching it.
-    const bool spill = !reads_no_target(id) && l_lp_ != 0;
+    const bool spill = !force_no_spill && !reads_no_target(id) && l_lp_ != 0;
     if (spill) spill_lp();
     out_->code.u8(kOpCall);
     out_->call_fixups.emplace_back(out_->code.bytes.size(), id);
     out_->code.u8(static_cast<uint8_t>(id));
     if (spill) reload_lp();
+  }
+
+  void emit_helper_call(HelperId id) {
+    out_->code.u8(kOpCall);
+    out_->helper_fixups.emplace_back(out_->code.bytes.size(), id);
+    // 2-byte padded ULEB128 placeholder (holds function indices up to 16383).
+    out_->code.u8(0);
+    out_->code.u8(0);
   }
 
   void spill_lp() {
@@ -1047,85 +1064,19 @@ class FuncEmitter {
 
   // Emit Knuth TwoSum compensated addition matching fold_add in
   // stanlir_interp.cpp: sum_addr (f64*), comp_addr (f64*), addend in
-  // val_f64_local. Clobbers l_f1_..l_f4_; preserves l_f0_ and l_f5_.
+  // val_f64_local. Calls the shared private $two_sum_mem helper.
   void emit_two_sum_into(uint32_t sum_addr_local, uint32_t comp_addr_local,
                          uint32_t val_f64_local) {
     WasmBuf& c = out_->code;
-    constexpr double kInf = std::numeric_limits<double>::infinity();
     c.local_get(sum_addr_local);
-    c.f64_load();
-    c.local_set(l_f1_);  // c
-    c.local_get(l_f1_);
-    c.local_get(val_f64_local);
-    c.u8(kOpF64Add);
-    c.local_set(l_f2_);  // s
-    c.local_get(sum_addr_local);
-    c.local_get(l_f2_);
-    c.f64_store();
-    // if (std::isfinite(s))
-    c.local_get(l_f2_);
-    c.u8(kOpF64Abs);
-    c.f64_const(kInf);
-    c.u8(kOpF64Lt);
-    c.if_();
-    c.local_get(l_f2_);
-    c.local_get(l_f1_);
-    c.u8(kOpF64Sub);
-    c.local_set(l_f3_);  // z
-    c.local_get(l_f1_);
-    c.local_get(l_f2_);
-    c.local_get(l_f3_);
-    c.u8(kOpF64Sub);
-    c.u8(kOpF64Sub);
-    c.local_get(val_f64_local);
-    c.local_get(l_f3_);
-    c.u8(kOpF64Sub);
-    c.u8(kOpF64Add);
-    c.local_set(l_f4_);  // err
-    // if (!std::isfinite(err)) rescale by 0.5 and multiply by 2.0
-    c.local_get(l_f4_);
-    c.u8(kOpF64Abs);
-    c.f64_const(kInf);
-    c.u8(kOpF64Lt);
-    c.u8(kOpI32Eqz);
-    c.if_();
-    c.local_get(l_f1_);
-    c.f64_const(0.5);
-    c.u8(kOpF64Mul);
-    c.local_set(l_f1_);  // 0.5 * c
-    c.local_get(l_f2_);
-    c.f64_const(0.5);
-    c.u8(kOpF64Mul);
-    c.local_set(l_f2_);  // 0.5 * s
-    c.local_get(l_f2_);
-    c.local_get(l_f1_);
-    c.u8(kOpF64Sub);
-    c.local_set(l_f3_);  // z_h
-    c.f64_const(2.0);
-    c.local_get(l_f1_);
-    c.local_get(l_f2_);
-    c.local_get(l_f3_);
-    c.u8(kOpF64Sub);
-    c.u8(kOpF64Sub);
-    c.local_get(val_f64_local);
-    c.f64_const(0.5);
-    c.u8(kOpF64Mul);
-    c.local_get(l_f3_);
-    c.u8(kOpF64Sub);
-    c.u8(kOpF64Add);
-    c.u8(kOpF64Mul);
-    c.local_set(l_f4_);
-    c.end();
     c.local_get(comp_addr_local);
-    c.local_get(comp_addr_local);
-    c.f64_load();
-    c.local_get(l_f4_);
-    c.u8(kOpF64Add);
-    c.f64_store();
-    c.end();
+    c.local_get(val_f64_local);
+    emit_helper_call(HelperId::TwoSumMem);
   }
 
   // emit_two_sum_into on a sum and a compensation held in locals.
+  // Inlines the fast TwoSum path (zero call overhead in hot TargetAdd loops)
+  // and outlines only the cold overflow-rescaling slow path to $two_sum_val.
   void emit_two_sum_locals(uint32_t sum_local, uint32_t comp_local,
                            uint32_t val_f64_local) {
     WasmBuf& c = out_->code;
@@ -1155,38 +1106,16 @@ class FuncEmitter {
     c.local_get(l_f3_);
     c.u8(kOpF64Sub);
     c.u8(kOpF64Add);
-    c.local_set(l_f4_);  // err
-    c.local_get(l_f4_);
+    c.local_tee(l_f4_);  // err
     c.u8(kOpF64Abs);
     c.f64_const(kInf);
     c.u8(kOpF64Lt);
     c.u8(kOpI32Eqz);
     c.if_();
     c.local_get(l_f1_);
-    c.f64_const(0.5);
-    c.u8(kOpF64Mul);
-    c.local_set(l_f1_);
     c.local_get(l_f2_);
-    c.f64_const(0.5);
-    c.u8(kOpF64Mul);
-    c.local_set(l_f2_);
-    c.local_get(l_f2_);
-    c.local_get(l_f1_);
-    c.u8(kOpF64Sub);
-    c.local_set(l_f3_);
-    c.f64_const(2.0);
-    c.local_get(l_f1_);
-    c.local_get(l_f2_);
-    c.local_get(l_f3_);
-    c.u8(kOpF64Sub);
-    c.u8(kOpF64Sub);
     c.local_get(val_f64_local);
-    c.f64_const(0.5);
-    c.u8(kOpF64Mul);
-    c.local_get(l_f3_);
-    c.u8(kOpF64Sub);
-    c.u8(kOpF64Add);
-    c.u8(kOpF64Mul);
+    emit_helper_call(HelperId::TwoSumVal);
     c.local_set(l_f4_);
     c.end();
     c.local_get(comp_local);
@@ -1914,9 +1843,25 @@ class FuncEmitter {
     std::unordered_map<uint32_t, uint32_t> mask_tile;   // tile -> mask tile
     std::unordered_map<uint32_t, uint32_t> any_local;   // tile -> i32 local
     std::unordered_map<uint32_t, uint32_t> index_tile;  // op -> term tile
-    uint32_t trip_addr = 0;  // i32: scratch + lane * 8
-    uint32_t iv_i32 = 0;     // i32: lo + t + lane
-    uint32_t iv = 0;         // the loop's IV value
+    std::unordered_set<uint32_t> direct_index;  // in-place AdjMode::Index ops
+    std::unordered_map<uint32_t, uint32_t>
+        extract_ptr;  // op -> i32 base byte ptr
+    std::unordered_map<uint32_t, uint32_t>
+        index_ptr;  // op -> i32 base byte ptr
+    std::unordered_map<uint32_t, std::array<uint32_t, 4>> target_acc;
+    std::vector<std::array<uint32_t, 4>> shadow_acc;
+    uint32_t lp_adj_local = 0;  // hoisted (0.0 + ctx->lp_adj) splatted
+    bool has_lp_adj = false;
+    bool reg_fused = false;
+    uint32_t fused_sub = 0;     // 0..3 within an 8-lane fused step
+    uint32_t lane_sub_off = 0;  // 0, 16, 32, 48 byte offset
+    uint32_t trip_addr = 0;     // i32: scratch + lane * 8
+    uint32_t e_bytes = 0;       // i32: lane * 8
+    uint32_t base_iv = 0;       // i32: lo + t
+    uint32_t iv_i32 = 0;        // i32: lo + t + lane
+    uint32_t iv = 0;            // the loop's IV value
+    bool iv_val_used = true;
+    bool iv_i32_used = true;
   };
 
   // ---- Block lanes. One step of a block pass runs W consecutive lanes
@@ -1940,6 +1885,15 @@ class FuncEmitter {
     // Pure ops whose values nothing in the block reads (a Reject message
     // operand, an affine index): the lanes skip them.
     std::unordered_set<uint32_t> dead_ops;
+    // Values kept as raw v128 all-1s/all-0s masks (when W == 2) instead of
+    // 1.0/0.0 f64x2 lanes, avoiding bitselect/ne round-trips.
+    std::unordered_set<uint32_t> mask_vals;
+    // Single-use pure ops deferred and emitted directly onto the WASM operand
+    // stack at their single use site (avoiding local.set/local.get spills in
+    // V8 Liftoff).
+    std::unordered_map<uint32_t, OpId> stack_op;
+    // Loop-invariant body ops hoisted before the outer chunk loop.
+    std::unordered_set<uint32_t> hoisted_ops;
   };
 
   uint8_t lane_type(const Lanes& L) const {
@@ -2031,7 +1985,56 @@ class FuncEmitter {
     c.local_get(m);
     c.simd(kSimdV128Bitselect);
   }
-  // cond != 0 ? a : b for the three lane locals.
+  // Push a lane value onto the WASM stack, emitting single-use pure ops
+  // directly onto the operand stack to avoid local.set/local.get spills.
+  bool push_lane_val(Lanes& L, const BlockPass& bp, ValueId v) {
+    WasmBuf& c = out_->code;
+    const auto sit = L.stack_op.find(v.v);
+    if (sit == L.stack_op.end()) {
+      c.local_get(L.val.at(v.v));
+      return true;
+    }
+    const OpId oi = sit->second;
+    const Op x = m_.op(oi);
+    if (x.kind == OpKind::Extract) {
+      c.local_get(bp.extract_ptr.at(oi.v));
+      c.local_get(bp.e_bytes);
+      c.u8(kOpI32Add);
+      if (L.W == 2)
+        c.v128_load(bp.lane_sub_off);
+      else
+        c.f64_load(bp.lane_sub_off);
+      return true;
+    }
+    if (x.kind == OpKind::AdjRead) {
+      c.local_get(L.cell.at(adj_off(m_.in(x, 0))));
+      return true;
+    }
+    return lane_push_pure_op(L, bp, x);
+  }
+  // Push `v` as a mask (i32 for W == 1, raw v128 all-1s/all-0s for W == 2).
+  bool lane_push_mask(Lanes& L, const BlockPass& bp, ValueId v) {
+    WasmBuf& c = out_->code;
+    if (!push_lane_val(L, bp, v)) return false;
+    if (L.W == 2 && L.mask_vals.count(v.v)) return true;
+    lane_const(L, 0.0);
+    lane_op(L, kOpF64Ne, kSimdF64x2Ne);
+    return true;
+  }
+  // cond != 0 ? a : b (`a_v`, `b_v`, `cond_v` may be stackified / raw masks).
+  bool lane_select_vals(Lanes& L, const BlockPass& bp, ValueId cond_v,
+                        ValueId a_v, ValueId b_v) {
+    WasmBuf& c = out_->code;
+    if (!push_lane_val(L, bp, a_v)) return false;
+    if (!push_lane_val(L, bp, b_v)) return false;
+    if (!lane_push_mask(L, bp, cond_v)) return false;
+    if (L.W == 2)
+      c.simd(kSimdV128Bitselect);
+    else
+      c.u8(kOpSelect);
+    return true;
+  }
+  // cond != 0 ? a : b for three f64/f64x2 locals.
   void lane_select(const Lanes& L, uint32_t cond, uint32_t a, uint32_t b) {
     WasmBuf& c = out_->code;
     c.local_get(a);
@@ -2127,10 +2130,8 @@ class FuncEmitter {
     }
   }
 
-  // The lanes' value of a pure op (an op of a pure If region, which the
-  // interpreter evaluates with unary_value and binary_value), or of a
-  // top-level op without its block-only treatment.
-  bool lane_pure_op(Lanes& L, const Op& x, uint32_t y) {
+  // Push the lanes' value of a pure op onto the WASM stack.
+  bool lane_push_pure_op(Lanes& L, const BlockPass& bp, const Op& x) {
     WasmBuf& c = out_->code;
     bool ok = true;
     auto args = [&](int k) { return L.val.at(m_.in(x, k).v); };
@@ -2141,13 +2142,18 @@ class FuncEmitter {
       case OpKind::Unary: {
         const auto u = static_cast<UnaryOp>(x.sub);
         if (L.W == 2 && unary_is_simd_native(u, x.aux)) {
-          c.local_get(args(0));
+          if (!push_lane_val(L, bp, m_.in(x, 0))) return false;
           emit_unary_simd(u);
         } else if (L.W == 2 && u == UnaryOp::Not) {
-          c.local_get(args(0));
-          lane_const(L, 0.0);
-          c.simd(kSimdF64x2Eq);
-          lane_mask_to_f64(L);
+          if (L.mask_vals.count(m_.in(x, 0).v)) {
+            if (!push_lane_val(L, bp, m_.in(x, 0))) return false;
+            c.simd(kSimdV128Not);
+          } else {
+            if (!push_lane_val(L, bp, m_.in(x, 0))) return false;
+            lane_const(L, 0.0);
+            c.simd(kSimdF64x2Eq);
+          }
+          if (!L.mask_vals.count(m_.out(x, 0).v)) lane_mask_to_f64(L);
         } else {
           per_lane(
               L,
@@ -2162,19 +2168,15 @@ class FuncEmitter {
       case OpKind::Binary: {
         const auto b = static_cast<BinaryOp>(x.sub);
         if (L.W == 2 && binary_is_simd_native(b)) {
-          c.local_get(args(0));
-          c.local_get(args(1));
+          if (!push_lane_val(L, bp, m_.in(x, 0))) return false;
+          if (!push_lane_val(L, bp, m_.in(x, 1))) return false;
           emit_binary_simd(b);
         } else if (L.W == 2 && (b == BinaryOp::And || b == BinaryOp::Or)) {
-          // (a != 0) and/or (b != 0) as 1.0 / 0.0.
-          c.local_get(args(0));
-          lane_const(L, 0.0);
-          c.simd(kSimdF64x2Ne);
-          c.local_get(args(1));
-          lane_const(L, 0.0);
-          c.simd(kSimdF64x2Ne);
+          // (a != 0) and/or (b != 0), keeping raw v128 mask when possible.
+          if (!lane_push_mask(L, bp, m_.in(x, 0))) return false;
+          if (!lane_push_mask(L, bp, m_.in(x, 1))) return false;
           c.simd(b == BinaryOp::And ? kSimdV128And : kSimdV128Or);
-          lane_mask_to_f64(L);
+          if (!L.mask_vals.count(m_.out(x, 0).v)) lane_mask_to_f64(L);
         } else {
           per_lane(
               L,
@@ -2205,22 +2207,24 @@ class FuncEmitter {
           break;
         }
         // contracted_fma(neg_p ? -a : a, b, neg_c ? -c : c), as a*b + c.
-        c.local_get(args(0));
+        if (!push_lane_val(L, bp, m_.in(x, 0))) return false;
         if (x.aux & kFmaNegProduct) lane_op(L, kOpF64Neg, kSimdF64x2Neg);
-        c.local_get(args(1));
+        if (!push_lane_val(L, bp, m_.in(x, 1))) return false;
         lane_op(L, kOpF64Mul, kSimdF64x2Mul);
-        c.local_get(args(2));
+        if (!push_lane_val(L, bp, m_.in(x, 2))) return false;
         if (x.aux & kFmaNegAddend) lane_op(L, kOpF64Neg, kSimdF64x2Neg);
         lane_op(L, kOpF64Add, kSimdF64x2Add);
         break;
       case OpKind::Cmp:
-        c.local_get(args(0));
-        c.local_get(args(1));
+        if (!push_lane_val(L, bp, m_.in(x, 0))) return false;
+        if (!push_lane_val(L, bp, m_.in(x, 1))) return false;
         lane_cmp(L, static_cast<CmpOp>(x.sub));
-        lane_mask_to_f64(L);
+        if (!(L.W == 2 && L.mask_vals.count(m_.out(x, 0).v)))
+          lane_mask_to_f64(L);
         break;
       case OpKind::Select:
-        lane_select(L, args(0), args(1), args(2));
+        if (!lane_select_vals(L, bp, m_.in(x, 0), m_.in(x, 1), m_.in(x, 2)))
+          return false;
         break;
       case OpKind::Cast:
         c.local_get(args(0));
@@ -2233,8 +2237,12 @@ class FuncEmitter {
       default:
         return fail("block lanes: unexpected op in a pure region");
     }
-    if (!ok) return false;
-    c.local_set(y);
+    return ok;
+  }
+
+  bool lane_pure_op(Lanes& L, const BlockPass& bp, const Op& x, uint32_t y) {
+    if (!lane_push_pure_op(L, bp, x)) return false;
+    out_->code.local_set(y);
     return true;
   }
 
@@ -2254,7 +2262,10 @@ class FuncEmitter {
     for (size_t i = begin; i < end; ++i) {
       const OpId oi = body.ops[i];
       const Op x = m_.op(oi);
-      if (L.callout_ops.count(oi.v) || L.dead_ops.count(oi.v)) continue;
+      if (L.callout_ops.count(oi.v) || L.dead_ops.count(oi.v) ||
+          L.hoisted_ops.count(oi.v))
+        continue;
+      if (x.n_out == 1 && L.stack_op.count(m_.out(x, 0).v)) continue;
       auto arg = [&](int k) { return L.val.at(m_.in(x, k).v); };
       switch (x.kind) {
         case OpKind::Yield:
@@ -2263,7 +2274,7 @@ class FuncEmitter {
         case OpKind::Ternary:
         case OpKind::Cmp:
         case OpKind::Select:
-          if (!lane_pure_op(L, x, L.val.at(m_.out(x, 0).v))) return false;
+          if (!lane_pure_op(L, bp, x, L.val.at(m_.out(x, 0).v))) return false;
           break;
         case OpKind::Unary: {
           const ValueId xv = m_.in(x, 0);
@@ -2276,13 +2287,13 @@ class FuncEmitter {
               return false;
             lane_splat(L);
             c.local_set(y);
-          } else if (!lane_pure_op(L, x, y)) {
+          } else if (!lane_pure_op(L, bp, x, y)) {
             return false;
           }
           break;
         }
         case OpKind::Binary:
-          if (!lane_pure_op(L, x, L.val.at(m_.out(x, 0).v))) return false;
+          if (!lane_pure_op(L, bp, x, L.val.at(m_.out(x, 0).v))) return false;
           break;
         case OpKind::Cast: {
           const uint32_t y = L.val.at(m_.out(x, 0).v);
@@ -2305,7 +2316,7 @@ class FuncEmitter {
             c.local_get(arg(0));
             lane_op(L, kOpF64Trunc, kSimdF64x2Trunc);
             c.local_set(y);
-          } else if (!lane_pure_op(L, x, y)) {
+          } else if (!lane_pure_op(L, bp, x, y)) {
             return false;
           }
           break;
@@ -2319,18 +2330,29 @@ class FuncEmitter {
             // idx = iv + off for every lane: check the lanes, then load W
             // consecutive elements.
             lane_check_affine(L, bp, aff->second, blen, fail_depth);
-            LocalGuard i0(this, kValI32);
-            c.local_get(bp.iv_i32);
-            if (aff->second != 0) {
-              c.i32_const(aff->second);
+            auto pit = bp.extract_ptr.find(oi.v);
+            if (pit != bp.extract_ptr.end()) {
+              c.local_get(pit->second);
+              c.local_get(bp.e_bytes);
               c.u8(kOpI32Add);
+              if (L.W == 2)
+                c.v128_load(bp.lane_sub_off);
+              else
+                c.f64_load(bp.lane_sub_off);
+            } else {
+              LocalGuard i0(this, kValI32);
+              c.local_get(bp.iv_i32);
+              if (aff->second != 0) {
+                c.i32_const(aff->second);
+                c.u8(kOpI32Add);
+              }
+              c.local_set(i0);
+              push_addr_idx(l_vals_, val_off(base), i0);
+              if (L.W == 2)
+                c.v128_load();
+              else
+                c.f64_load();
             }
-            c.local_set(i0);
-            push_addr_idx(l_vals_, val_off(base), i0);
-            if (L.W == 2)
-              c.v128_load();
-            else
-              c.f64_load();
             c.local_set(y);
           } else {
             lane_check_index0(L, arg(1), blen, fail_depth);
@@ -2378,17 +2400,18 @@ class FuncEmitter {
           break;
         }
         case OpKind::If: {
-          const uint32_t cond = arg(0);
+          const ValueId cond_v = m_.in(x, 0);
           if (x.n_out == 0) {
             bool reject_on_true = true;
             for (const auto& ri : plan.reject_ifs)
               if (ri.op_idx == oi.v) reject_on_true = ri.reject_on_true;
-            c.local_get(cond);
-            lane_const(L, 0.0);
-            if (reject_on_true)
-              lane_op(L, kOpF64Ne, kSimdF64x2Ne);
-            else
-              lane_op(L, kOpF64Eq, kSimdF64x2Eq);
+            if (!lane_push_mask(L, bp, cond_v)) return false;
+            if (!reject_on_true) {
+              if (L.W == 2)
+                c.simd(kSimdV128Not);
+              else
+                c.u8(kOpI32Eqz);
+            }
             lane_fail_if(L, fail_depth);
             break;
           }
@@ -2401,25 +2424,52 @@ class FuncEmitter {
                 break;
               }
               lane_outs(L, rx);
-              if (!lane_pure_op(L, rx, L.val.at(m_.out(rx, 0).v))) return false;
+              if (!lane_pure_op(L, bp, rx, L.val.at(m_.out(rx, 0).v)))
+                return false;
             }
           }
           const Op yt = m_.op(OpId{yields[0]}), ye = m_.op(OpId{yields[1]});
           for (int k = 0; k < x.n_out; ++k) {
-            lane_select(L, cond, L.val.at(m_.in(yt, k).v),
-                        L.val.at(m_.in(ye, k).v));
+            if (!lane_select_vals(L, bp, cond_v, m_.in(yt, k), m_.in(ye, k)))
+              return false;
             c.local_set(L.val.at(m_.out(x, k).v));
           }
           break;
         }
         case OpKind::TargetAdd:
-          c.local_get(arg(0));
-          lane_store(L, bp.trip_addr, block_tile_off(bp.target_tile.at(oi.v)));
+          if (bp.reg_fused) {
+            const uint32_t acc = bp.target_acc.at(oi.v)[bp.fused_sub];
+            c.local_get(acc);
+            if (!push_lane_val(L, bp, m_.in(x, 0))) return false;
+            c.simd(kSimdF64x2Add);
+            c.local_set(acc);
+          } else {
+            if (!push_lane_val(L, bp, m_.in(x, 0))) return false;
+            lane_store(L, bp.trip_addr,
+                       block_tile_off(bp.target_tile.at(oi.v)));
+          }
           break;
-        case OpKind::AdjZero:
+        case OpKind::AdjZero: {
+          const int64_t off = adj_off(m_.in(x, 0));
+          // Fuse AdjZero(c) immediately followed by AdjAccum(Lp, c):
+          // bp.lp_adj_local already holds (0.0 + ctx->lp_adj) splatted.
+          if (bp.has_lp_adj && i + 1 < end) {
+            const OpId noi = body.ops[i + 1];
+            const Op nx = m_.op(noi);
+            if (!L.callout_ops.count(noi.v) && !L.dead_ops.count(noi.v) &&
+                nx.kind == OpKind::AdjAccum &&
+                static_cast<AdjMode>(nx.sub) == AdjMode::Lp &&
+                adj_off(m_.in(nx, 0)) == off) {
+              c.local_get(bp.lp_adj_local);
+              c.local_set(L.cell.at(off));
+              ++i;
+              break;
+            }
+          }
           lane_const(L, 0.0);
-          c.local_set(L.cell.at(adj_off(m_.in(x, 0))));
+          c.local_set(L.cell.at(off));
           break;
+        }
         case OpKind::AdjRead:
           c.local_get(L.cell.at(adj_off(m_.in(x, 0))));
           c.local_set(L.val.at(m_.out(x, 0).v));
@@ -2448,23 +2498,47 @@ class FuncEmitter {
     struct Dst {
       uint32_t cell = 0;  // local, when a cell of the body
       int32_t tile = -1;  // shadow tile otherwise
+      int32_t shadow_idx = -1;
     };
     auto next_dst = [&](int operand) -> Dst {
       const int64_t off = adj_off(m_.in(x, operand));
       const auto it = L.cell.find(off);
-      if (it != L.cell.end()) return {it->second, -1};
+      if (it != L.cell.end()) return {it->second, -1, -1};
       const size_t k = (*shadow_next)++;
       if (k >= plan.shadow_writes.size() ||
           plan.shadow_writes[k].op_idx != oi.v ||
           plan.shadow_writes[k].occ != operand)
-        return {0, -2};
-      return {0, static_cast<int32_t>(bp.shadow_tiles[k])};
+        return {0, -2, -1};
+      return {0, static_cast<int32_t>(bp.shadow_tiles[k]),
+              static_cast<int32_t>(k)};
+    };
+    // Stores the lane term currently on the Wasm stack into shadow tile `d`,
+    // or accumulates it into `shadow_acc` under register-fused 4x2 chunking.
+    auto store_shadow = [&](const Dst& d) {
+      if (bp.reg_fused) {
+        const uint32_t acc = bp.shadow_acc[d.shadow_idx][bp.fused_sub];
+        c.local_set(l_v0_);
+        c.local_get(acc);
+        c.local_get(l_v0_);
+        c.simd(kSimdF64x2Add);
+        c.local_set(acc);
+      } else {
+        lane_store(L, bp.trip_addr, block_tile_off(d.tile));
+      }
     };
     // dst += term (term = the lane value left on the stack by push_term).
     auto accumulate = [&](const Dst& d, const std::function<void()>& term) {
       if (d.tile >= 0) {
-        term();
-        lane_store(L, bp.trip_addr, block_tile_off(d.tile));
+        if (bp.reg_fused) {
+          const uint32_t acc = bp.shadow_acc[d.shadow_idx][bp.fused_sub];
+          c.local_get(acc);
+          term();
+          c.simd(kSimdF64x2Add);
+          c.local_set(acc);
+        } else {
+          term();
+          lane_store(L, bp.trip_addr, block_tile_off(d.tile));
+        }
       } else {
         c.local_get(d.cell);
         term();
@@ -2479,10 +2553,12 @@ class FuncEmitter {
         if (d.tile == -2) break;
         if (mode == AdjMode::Assign) {
           // Only a cell of the body: the planner refuses a shadow Assign.
-          c.local_get(arg(1));
+          if (!push_lane_val(L, bp, m_.in(x, 1))) return false;
           c.local_set(d.cell);
         } else {
-          accumulate(d, [&] { c.local_get(arg(1)); });
+          bool ok = true;
+          accumulate(d, [&] { ok = push_lane_val(L, bp, m_.in(x, 1)); });
+          if (!ok) return false;
         }
         return true;
       }
@@ -2490,9 +2566,13 @@ class FuncEmitter {
         const Dst d = next_dst(0);
         if (d.tile == -2) break;
         accumulate(d, [&] {
-          c.local_get(l_ctx_);
-          c.f64_load(kOffLpAdj);
-          lane_splat(L);
+          if (bp.has_lp_adj) {
+            c.local_get(bp.lp_adj_local);
+          } else {
+            c.local_get(l_ctx_);
+            c.f64_load(kOffLpAdj);
+            lane_splat(L);
+          }
         });
         return true;
       }
@@ -2500,13 +2580,31 @@ class FuncEmitter {
         const Dst d = next_dst(0);
         if (d.tile == -2) break;
         const bool want = x.aux != 0;
+        const ValueId cond_v = m_.in(x, 1);
+        if (L.W == 2 && d.tile < 0) {
+          // cell += term only in routed lanes, using raw v128 mask directly.
+          c.local_get(d.cell);
+          c.local_get(arg(2));
+          c.simd(kSimdF64x2Add);
+          c.local_get(d.cell);
+          if (!lane_push_mask(L, bp, cond_v)) return false;
+          if (!want) c.simd(kSimdV128Not);
+          c.simd(kSimdV128Bitselect);
+          c.local_set(d.cell);
+          return true;
+        }
         LocalGuard sel(this, lane_type(L));  // 1.0 / 0.0 per lane
-        c.local_get(arg(1));
-        lane_const(L, 0.0);
-        if (want)
-          lane_op(L, kOpF64Ne, kSimdF64x2Ne);
-        else
-          lane_op(L, kOpF64Eq, kSimdF64x2Eq);
+        if (L.W == 2 && L.mask_vals.count(cond_v.v)) {
+          if (!push_lane_val(L, bp, cond_v)) return false;
+          if (!want) c.simd(kSimdV128Not);
+        } else {
+          c.local_get(arg(1));
+          lane_const(L, 0.0);
+          if (want)
+            lane_op(L, kOpF64Ne, kSimdF64x2Ne);
+          else
+            lane_op(L, kOpF64Eq, kSimdF64x2Eq);
+        }
         lane_mask_to_f64(L);
         c.local_set(sel);
         LocalGuard zero(this, lane_type(L));
@@ -2539,6 +2637,30 @@ class FuncEmitter {
         return true;
       }
       case AdjMode::Index: {
+        if (bp.direct_index.count(oi.v)) {
+          // Infallible affine-index loop: update adj directly in place
+          // without round-tripping through a scratch tile.
+          const int64_t aoff = adj_off(m_.in(x, 0));
+          if (aoff >= 0) {
+            c.local_get(bp.index_ptr.at(oi.v));
+            c.local_get(bp.e_bytes);
+            c.u8(kOpI32Add);
+            c.local_tee(l_i2_);
+            c.local_get(l_i2_);
+            if (L.W == 2) {
+              c.v128_load(bp.lane_sub_off);
+              if (!push_lane_val(L, bp, m_.in(x, 1))) return false;
+              c.simd(kSimdF64x2Add);
+              c.v128_store(bp.lane_sub_off);
+            } else {
+              c.f64_load(bp.lane_sub_off);
+              if (!push_lane_val(L, bp, m_.in(x, 1))) return false;
+              c.u8(kOpF64Add);
+              c.f64_store(bp.lane_sub_off);
+            }
+          }
+          return true;
+        }
         // The term goes to a tile, applied after the block; an index that
         // is iv + off is not stored, since the apply computes it.
         const uint32_t tile = bp.index_tile.at(oi.v);
@@ -2549,10 +2671,11 @@ class FuncEmitter {
         } else {
           lane_check_index0(L, arg(2), size, fail_depth);
           c.local_get(arg(2));
-          lane_store(L, bp.trip_addr, block_tile_off(tile + 1));
+          lane_store(L, bp.trip_addr,
+                     block_tile_off(tile + 1) + bp.lane_sub_off);
         }
-        c.local_get(arg(1));
-        lane_store(L, bp.trip_addr, block_tile_off(tile));
+        if (!push_lane_val(L, bp, m_.in(x, 1))) return false;
+        lane_store(L, bp.trip_addr, block_tile_off(tile) + bp.lane_sub_off);
         return true;
       }
       case AdjMode::UnaryRule: {
@@ -2570,6 +2693,191 @@ class FuncEmitter {
             lane_op(L, kOpF64Mul, kSimdF64x2Mul);
           });
           return true;
+        }
+        // Inline elementary unary pullbacks directly in lane ops (SIMD128 /
+        // scalar f64) matching stanlir_semantics.hpp::unary_pullback_of bit
+        // for bit, avoiding per-lane host TablePullback calls.
+        const uint32_t xv = arg(1), yv = arg(2), tv = arg(3);
+        auto mask_select = [&]() {
+          if (L.W == 2)
+            c.simd(kSimdV128Bitselect);
+          else
+            c.u8(kOpSelect);
+        };
+        switch (u) {
+          case UnaryOp::Neg:
+            if (d.tile >= 0) {
+              lane_const(L, -0.0);
+              c.local_get(tv);
+              lane_op(L, kOpF64Sub, kSimdF64x2Sub);
+              store_shadow(d);
+            } else {
+              c.local_get(d.cell);
+              c.local_get(tv);
+              lane_op(L, kOpF64Sub, kSimdF64x2Sub);
+              c.local_set(d.cell);
+            }
+            return true;
+          case UnaryOp::Exp:
+            accumulate(d, [&] {
+              c.local_get(tv);
+              c.local_get(yv);
+              lane_op(L, kOpF64Mul, kSimdF64x2Mul);
+            });
+            return true;
+          case UnaryOp::Log:
+            accumulate(d, [&] {
+              c.local_get(tv);
+              c.local_get(xv);
+              lane_op(L, kOpF64Div, kSimdF64x2Div);
+            });
+            return true;
+          case UnaryOp::Log1p:
+            accumulate(d, [&] {
+              c.local_get(tv);
+              lane_const(L, 1.0);
+              c.local_get(xv);
+              lane_op(L, kOpF64Add, kSimdF64x2Add);
+              lane_op(L, kOpF64Div, kSimdF64x2Div);
+            });
+            return true;
+          case UnaryOp::Log1m:
+            accumulate(d, [&] {
+              c.local_get(tv);
+              c.local_get(xv);
+              lane_const(L, 1.0);
+              lane_op(L, kOpF64Sub, kSimdF64x2Sub);
+              lane_op(L, kOpF64Div, kSimdF64x2Div);
+            });
+            return true;
+          case UnaryOp::Square:
+            accumulate(d, [&] {
+              c.local_get(tv);
+              lane_const(L, 2.0);
+              lane_op(L, kOpF64Mul, kSimdF64x2Mul);
+              c.local_get(xv);
+              lane_op(L, kOpF64Mul, kSimdF64x2Mul);
+            });
+            return true;
+          case UnaryOp::Tan:
+            accumulate(d, [&] {
+              c.local_get(tv);
+              lane_const(L, 1.0);
+              c.local_get(yv);
+              c.local_get(yv);
+              lane_op(L, kOpF64Mul, kSimdF64x2Mul);
+              lane_op(L, kOpF64Add, kSimdF64x2Add);
+              lane_op(L, kOpF64Mul, kSimdF64x2Mul);
+            });
+            return true;
+          case UnaryOp::Logit:
+            accumulate(d, [&] {
+              c.local_get(tv);
+              c.local_get(xv);
+              c.local_get(xv);
+              c.local_get(xv);
+              lane_op(L, kOpF64Mul, kSimdF64x2Mul);
+              lane_op(L, kOpF64Sub, kSimdF64x2Sub);
+              lane_op(L, kOpF64Div, kSimdF64x2Div);
+            });
+            return true;
+          case UnaryOp::Sqrt: {
+            LocalGuard acc0(this, lane_type(L));
+            if (d.tile >= 0)
+              lane_const(L, -0.0);
+            else
+              c.local_get(d.cell);
+            c.local_set(acc0);
+            // (y != 0.0) ? (acc0 + t / (2.0 * y)) : acc0
+            c.local_get(acc0);
+            c.local_get(tv);
+            lane_const(L, 2.0);
+            c.local_get(yv);
+            lane_op(L, kOpF64Mul, kSimdF64x2Mul);
+            lane_op(L, kOpF64Div, kSimdF64x2Div);
+            lane_op(L, kOpF64Add, kSimdF64x2Add);
+            c.local_get(acc0);
+            c.local_get(yv);
+            lane_const(L, 0.0);
+            lane_op(L, kOpF64Ne, kSimdF64x2Ne);
+            mask_select();
+            if (d.tile >= 0)
+              store_shadow(d);
+            else
+              c.local_set(d.cell);
+            return true;
+          }
+          case UnaryOp::Inv: {
+            // -(isfinite(x*x) && x*x != 0.0 ? t / (x*x) : (t / x) / x)
+            LocalGuard x2(this, lane_type(L));
+            c.local_get(xv);
+            c.local_get(xv);
+            lane_op(L, kOpF64Mul, kSimdF64x2Mul);
+            c.local_set(x2);
+            accumulate(d, [&] {
+              c.local_get(tv);
+              c.local_get(x2);
+              lane_op(L, kOpF64Div, kSimdF64x2Div);
+              c.local_get(tv);
+              c.local_get(xv);
+              lane_op(L, kOpF64Div, kSimdF64x2Div);
+              c.local_get(xv);
+              lane_op(L, kOpF64Div, kSimdF64x2Div);
+              c.local_get(x2);
+              lane_op(L, kOpF64Abs, kSimdF64x2Abs);
+              lane_const(L, std::numeric_limits<double>::infinity());
+              lane_op(L, kOpF64Lt, kSimdF64x2Lt);
+              c.local_get(x2);
+              lane_const(L, 0.0);
+              lane_op(L, kOpF64Ne, kSimdF64x2Ne);
+              lane_op(L, kOpI32And, kSimdV128And);
+              mask_select();
+              lane_op(L, kOpF64Neg, kSimdF64x2Neg);
+            });
+            return true;
+          }
+          case UnaryOp::Fabs: {
+            // isnan(x) ? NaN : x > 0 ? acc + t : x < 0 ? acc - t : acc
+            LocalGuard acc0(this, lane_type(L));
+            if (d.tile >= 0)
+              lane_const(L, -0.0);
+            else
+              c.local_get(d.cell);
+            c.local_set(acc0);
+            LocalGuard r1(this, lane_type(L));
+            c.local_get(acc0);
+            c.local_get(tv);
+            lane_op(L, kOpF64Sub, kSimdF64x2Sub);
+            c.local_get(acc0);
+            c.local_get(xv);
+            lane_const(L, 0.0);
+            lane_op(L, kOpF64Lt, kSimdF64x2Lt);
+            mask_select();
+            c.local_set(r1);
+            LocalGuard r2(this, lane_type(L));
+            c.local_get(acc0);
+            c.local_get(tv);
+            lane_op(L, kOpF64Add, kSimdF64x2Add);
+            c.local_get(r1);
+            c.local_get(xv);
+            lane_const(L, 0.0);
+            lane_op(L, kOpF64Gt, kSimdF64x2Gt);
+            mask_select();
+            c.local_set(r2);
+            lane_const(L, std::numeric_limits<double>::quiet_NaN());
+            c.local_get(r2);
+            c.local_get(xv);
+            c.local_get(xv);
+            lane_op(L, kOpF64Ne, kSimdF64x2Ne);
+            mask_select();
+            if (d.tile >= 0)
+              store_shadow(d);
+            else
+              c.local_set(d.cell);
+            return true;
+          }
+          default:
+            break;
         }
         // unary_pullback(u, sub_aux, x, y, seed, dst) per lane, starting
         // from the cell or from -0.0.
@@ -2593,7 +2901,7 @@ class FuncEmitter {
             },
             &ok);
         if (d.tile >= 0)
-          lane_store(L, bp.trip_addr, block_tile_off(d.tile));
+          store_shadow(d);
         else
           c.local_set(d.cell);
         return ok;
@@ -2606,7 +2914,82 @@ class FuncEmitter {
         if (act_a && (da = next_dst(0)).tile == -2) break;
         if (act_b && (db = next_dst(1)).tile == -2) break;
         const uint32_t a = arg(2), b = arg(3), y = arg(4), s = arg(5);
-        if (bop == BinaryOp::Div || binary_lane_call_ok(bop)) {
+        if (bop == BinaryOp::Div) {
+          auto mask_select = [&]() {
+            if (L.W == 2)
+              c.simd(kSimdV128Bitselect);
+            else
+              c.u8(kOpSelect);
+          };
+          if (x.law == kDivSafeGrouping) {
+            LocalGuard ret(this, lane_type(L));
+            if (act_a || act_b) {
+              c.local_get(s);
+              c.local_get(b);
+              lane_op(L, kOpF64Div, kSimdF64x2Div);
+              c.local_set(ret);
+            }
+            if (act_a) accumulate(da, [&] { c.local_get(ret); });
+            if (act_b) {
+              accumulate(db, [&] {
+                c.local_get(y);
+                lane_op(L, kOpF64Neg, kSimdF64x2Neg);
+                c.local_get(s);
+                c.local_get(ret);
+                c.local_get(y);
+                lane_const(L, 0.0);
+                lane_op(L, kOpF64Eq, kSimdF64x2Eq);
+                mask_select();
+                lane_op(L, kOpF64Mul, kSimdF64x2Mul);
+              });
+            }
+          } else {
+            if (act_a) {
+              accumulate(da, [&] {
+                c.local_get(s);
+                c.local_get(b);
+                lane_op(L, kOpF64Div, kSimdF64x2Div);
+              });
+            }
+            if (act_b) {
+              LocalGuard b2(this, lane_type(L));
+              c.local_get(b);
+              c.local_get(b);
+              lane_op(L, kOpF64Mul, kSimdF64x2Mul);
+              c.local_set(b2);
+              accumulate(db, [&] {
+                // squared = -(s * a) / b2
+                c.local_get(s);
+                c.local_get(a);
+                lane_op(L, kOpF64Mul, kSimdF64x2Mul);
+                lane_op(L, kOpF64Neg, kSimdF64x2Neg);
+                c.local_get(b2);
+                lane_op(L, kOpF64Div, kSimdF64x2Div);
+                // split = -(s / b) * (a / b)
+                c.local_get(s);
+                c.local_get(b);
+                lane_op(L, kOpF64Div, kSimdF64x2Div);
+                lane_op(L, kOpF64Neg, kSimdF64x2Neg);
+                c.local_get(a);
+                c.local_get(b);
+                lane_op(L, kOpF64Div, kSimdF64x2Div);
+                lane_op(L, kOpF64Mul, kSimdF64x2Mul);
+                // isfinite(b2) & (b2 != 0.0)
+                c.local_get(b2);
+                lane_op(L, kOpF64Abs, kSimdF64x2Abs);
+                lane_const(L, std::numeric_limits<double>::infinity());
+                lane_op(L, kOpF64Lt, kSimdF64x2Lt);
+                c.local_get(b2);
+                lane_const(L, 0.0);
+                lane_op(L, kOpF64Ne, kSimdF64x2Ne);
+                lane_op(L, kOpI32And, kSimdV128And);
+                mask_select();
+              });
+            }
+          }
+          return true;
+        }
+        if (binary_lane_call_ok(bop)) {
           // binary_pullback per lane through the helper, starting from the
           // cells or from -0.0 (an inactive side goes to a sink).
           LocalGuard oa0(this, kValF64), oa1(this, kValF64), ob0(this, kValF64),
@@ -2663,7 +3046,7 @@ class FuncEmitter {
               c.u8(1);
             }
             if (d.tile >= 0)
-              lane_store(L, bp.trip_addr, block_tile_off(d.tile));
+              store_shadow(d);
             else
               c.local_set(d.cell);
           };
@@ -2687,7 +3070,7 @@ class FuncEmitter {
               lane_const(L, -0.0);
               c.local_get(s);
               lane_op(L, kOpF64Sub, kSimdF64x2Sub);
-              lane_store(L, bp.trip_addr, block_tile_off(db.tile));
+              store_shadow(db);
             } else {
               c.local_get(db.cell);
               c.local_get(s);
@@ -2776,69 +3159,16 @@ class FuncEmitter {
     c.u8(kOpF64Lt);
   }
 
-  // dst = chunk_reduce_64_plain(tile): eight partial sums s[j] over lanes
-  // j, j + 8, ..., then ((s0 + s2) + (s4 + s6)) + ((s1 + s3) + (s5 + s7)).
+  // dst = chunk_reduce_64_plain(tile): calls the module's shared private
+  // $chunk_reduce_64(addr) helper to keep per-loop WASM bytecode small so V8
+  // tiers up to TurboFan quickly.
   void emit_chunk_tree(uint32_t tile, uint32_t dst_f64_local) {
     WasmBuf& c = out_->code;
     const uint32_t base = block_tile_off(tile);
-    if (simd_) {
-      LocalGuard s0(this, kValV128), s1(this, kValV128), s2(this, kValV128),
-          s3(this, kValV128);
-      const uint32_t s[4] = {s0, s1, s2, s3};
-      for (uint32_t p = 0; p < 4; ++p) {
-        c.f64_const(-0.0);
-        c.simd(kSimdF64x2Splat);
-        c.local_set(s[p]);
-      }
-      for (uint32_t k = 0; k < 8; ++k)
-        for (uint32_t p = 0; p < 4; ++p) {
-          c.local_get(s[p]);
-          c.local_get(l_scratch_);
-          c.v128_load(base + (k * 8 + p * 2) * 8);
-          c.simd(kSimdF64x2Add);
-          c.local_set(s[p]);
-        }
-      // (s0, s1) + (s2, s3) = (s02, s13); (s4, s5) + (s6, s7) = (s46, s57).
-      c.local_get(s0);
-      c.local_get(s1);
-      c.simd(kSimdF64x2Add);
-      c.local_get(s2);
-      c.local_get(s3);
-      c.simd(kSimdF64x2Add);
-      c.simd(kSimdF64x2Add);
-      c.local_tee(s0);
-      c.f64x2_extract(0);
-      c.local_get(s0);
-      c.f64x2_extract(1);
-      c.u8(kOpF64Add);
-      c.local_set(dst_f64_local);
-      return;
-    }
-    LocalGuard g0(this, kValF64), g1(this, kValF64), g2(this, kValF64),
-        g3(this, kValF64), g4(this, kValF64), g5(this, kValF64),
-        g6(this, kValF64), g7(this, kValF64);
-    const uint32_t s[8] = {g0, g1, g2, g3, g4, g5, g6, g7};
-    for (uint32_t j = 0; j < 8; ++j) {
-      c.f64_const(-0.0);
-      for (uint32_t k = 0; k < 8; ++k) {
-        c.local_get(l_scratch_);
-        c.f64_load(base + (k * 8 + j) * 8);
-        c.u8(kOpF64Add);
-      }
-      c.local_set(s[j]);
-    }
-    auto add = [&](uint32_t x, uint32_t y) {
-      c.local_get(x);
-      c.local_get(y);
-      c.u8(kOpF64Add);
-    };
-    add(s[0], s[2]);
-    add(s[4], s[6]);
-    c.u8(kOpF64Add);
-    add(s[1], s[3]);
-    add(s[5], s[7]);
-    c.u8(kOpF64Add);
-    c.u8(kOpF64Add);
+    c.local_get(l_scratch_);
+    c.i32_const(static_cast<int32_t>(base));
+    c.u8(kOpI32Add);
+    emit_helper_call(HelperId::ChunkReduce64);
     c.local_set(dst_f64_local);
   }
 
@@ -2909,21 +3239,21 @@ class FuncEmitter {
     const Region& body = m_.region(op, 0);
     if (body.args.size() != 1) return true;
     BlockLoopPlan plan;
-    if (!plan_block_loop(m_, fn_, op.region_id(0).v, &plan)) return true;
+    if (!plan_block_loop(m_, fn_, op.region_id(0).v, &plan, &fn_consts()))
+      return true;
     *emitted = true;
+    return emit_block_for_body(op, plan, lo, trip);
+  }
+
+  bool emit_block_for_body(const Op& op, const BlockLoopPlan& plan, uint32_t lo,
+                           uint32_t trip) {
+    const Region& body = m_.region(op, 0);
 
     // find_or_plan_block_loop: both bounds are Const ops at the top of the
     // function's body.
-    auto is_const_bound = [&](ValueId v) {
-      for (OpId coi : m_.region(fn_.body).ops) {
-        const Op def = m_.op(coi);
-        if (def.n_out == 1 && m_.out(def, 0) == v)
-          return def.kind == OpKind::Const;
-      }
-      return false;
-    };
+    const auto& top = fn_consts().top_level;
     const bool const_bounds =
-        is_const_bound(m_.in(op, 0)) && is_const_bound(m_.in(op, 1));
+        top.count(m_.in(op, 0).v) != 0 && top.count(m_.in(op, 1).v) != 0;
     const bool chunk_law = (op.law & kForChunkReduce) != 0;
 
     BlockPass bp;
@@ -2962,22 +3292,22 @@ class FuncEmitter {
       const Op x = m_.op(oi);
       if (x.kind == OpKind::AdjAccum &&
           static_cast<AdjMode>(x.sub) == AdjMode::Index) {
-        bp.index_tile[oi.v] = n_tiles;
-        n_tiles += 2;
         index_ops.push_back(oi);
       }
     }
-    const int64_t need = kBlockScratchBase + int64_t{n_tiles} * kBlockLanes;
-    if (scratch_doubles_ < need) scratch_doubles_ = need;
 
     WasmBuf& c = out_->code;
     const ValueId iv = body.args[0];
     const uint32_t ok = new_local(kValI32);
+    const uint32_t i32_ok = new_local(kValI32);
     const uint32_t chunk = new_local(kValI32);
     const uint32_t B = new_local(kValI64);
     const uint32_t t = new_local(kValI64);
     const uint32_t e = new_local(kValI32);
+    const uint32_t nb_i32 = new_local(kValI32);
     bp.trip_addr = new_local(kValI32);
+    bp.e_bytes = new_local(kValI32);
+    bp.base_iv = new_local(kValI32);
     bp.iv_i32 = new_local(kValI32);
     bp.iv = iv.v;
 
@@ -2992,19 +3322,16 @@ class FuncEmitter {
     auto lane_local = [&] { return new_local(lane_type(L)); };
     L.val[iv.v] = lane_local();
     std::unordered_set<uint32_t> defined{iv.v};
-    auto define = [&](const Op& x) {
-      for (int k = 0; k < x.n_out; ++k) {
-        const ValueId y = m_.out(x, k);
-        defined.insert(y.v);
-        L.val[y.v] = lane_local();
-      }
+    auto define_id = [&](const Op& x) {
+      for (int k = 0; k < x.n_out; ++k) defined.insert(m_.out(x, k).v);
     };
     for (OpId oi : body.ops) {
       const Op x = m_.op(oi);
-      define(x);
+      define_id(x);
       if (x.kind == OpKind::If && x.n_out > 0)
         for (uint32_t r = 0; r < 2; ++r)
-          for (OpId ri : m_.regions[x.first_region + r].ops) define(m_.op(ri));
+          for (OpId ri : m_.regions[x.first_region + r].ops)
+            define_id(m_.op(ri));
     }
     for (int64_t off : plan.cell_tiles) L.cell[off] = lane_local();
     // Operands that name an adjoint cell or a container rather than read a
@@ -3048,13 +3375,18 @@ class FuncEmitter {
     // Liveness within the lanes, backwards over the body: an op runs when
     // it has an effect or a check (the interpreter's block fails on a
     // check), or when a live op reads its value.
+    std::unordered_set<uint32_t> live;
     {
-      std::unordered_set<uint32_t> live;
       auto mark_ins = [&](const Op& x) {
         for (int k = 0; k < x.n_in; ++k) {
           if (!value_operand(x, k)) continue;
-          // An affine Extract index comes from the IV, not its lane value.
+          // An affine Extract or AdjAccum::Index comes from the IV, not its
+          // lane value.
           if (x.kind == OpKind::Extract && L.affine.count(m_.in(x, k).v))
+            continue;
+          if (x.kind == OpKind::AdjAccum &&
+              static_cast<AdjMode>(x.sub) == AdjMode::Index && k == 2 &&
+              L.affine.count(m_.in(x, k).v))
             continue;
           live.insert(m_.in(x, k).v);
         }
@@ -3108,6 +3440,82 @@ class FuncEmitter {
         mark_ins(x);
       }
     }
+    bp.iv_val_used = live.count(iv.v) != 0;
+
+    // Check whether the block body is provably infallible (no rejecting If,
+    // no CheckIndex, no Cast(ToI32), no throwing scalar op, and every Extract
+    // and AdjAccum::Index has affine bounds proven by iv_range_).
+    auto affine_bounds_proven = [&](int32_t off, int64_t size) {
+      const auto it = iv_range_.find(bp.iv);
+      return it != iv_range_.end() && it->second.first + off >= 0 &&
+             it->second.second + off < size;
+    };
+    auto pure_op_infallible = [](const Op& x) {
+      if (x.kind == OpKind::Unary) {
+        const auto u = static_cast<UnaryOp>(x.sub);
+        if (u == UnaryOp::Log1m || u == UnaryOp::Logit || u == UnaryOp::Table ||
+            (u == UnaryOp::Log1p && x.aux != 0))
+          return false;
+      } else if (x.kind == OpKind::Binary) {
+        const auto b = static_cast<BinaryOp>(x.sub);
+        if (b == BinaryOp::IMod || b == BinaryOp::LogDiffExp) return false;
+      } else if (x.kind == OpKind::Ternary) {
+        if (static_cast<TernaryOp>(x.sub) == TernaryOp::LogMix) return false;
+      }
+      return true;
+    };
+    bool infallible_body = true;
+    bp.iv_i32_used = false;
+    for (OpId oi : body.ops) {
+      if (L.dead_ops.count(oi.v)) continue;
+      const Op x = m_.op(oi);
+      if (!pure_op_infallible(x)) infallible_body = false;
+      if (x.kind == OpKind::If) {
+        if (x.n_out == 0) {
+          infallible_body = false;
+        } else {
+          for (uint32_t r = 0; r < 2; ++r)
+            for (OpId ri : m_.regions[x.first_region + r].ops)
+              if (!pure_op_infallible(m_.op(ri))) infallible_body = false;
+        }
+      } else if (x.kind == OpKind::CheckIndex ||
+                 (x.kind == OpKind::Cast &&
+                  static_cast<CastOp>(x.sub) == CastOp::ToI32)) {
+        infallible_body = false;
+      } else if (x.kind == OpKind::Extract) {
+        const auto aff = L.affine.find(m_.in(x, 1).v);
+        if (aff == L.affine.end()) {
+          infallible_body = false;
+        } else {
+          bp.extract_ptr[oi.v] = new_local(kValI32);
+          if (!affine_bounds_proven(aff->second, val_len(m_.in(x, 0)))) {
+            infallible_body = false;
+            bp.iv_i32_used = true;
+          }
+        }
+      } else if (x.kind == OpKind::AdjAccum &&
+                 static_cast<AdjMode>(x.sub) == AdjMode::Index) {
+        const auto aff = L.affine.find(m_.in(x, 2).v);
+        if (aff == L.affine.end() ||
+            !affine_bounds_proven(aff->second, val_len(m_.in(x, 0)))) {
+          infallible_body = false;
+          if (aff != L.affine.end()) bp.iv_i32_used = true;
+        }
+      }
+    }
+
+    // Constant-bound trip specialization: skip unreachable full/tail/scalar
+    // code copies to keep emitted WASM small for fast V8 TurboFan tier-up.
+    int64_t lo0 = 0, lo1 = 0, hi0 = 0, hi1 = 0;
+    const bool has_const_trip =
+        int_range(m_.in(op, 0), &lo0, &lo1) && lo0 == lo1 &&
+        int_range(m_.in(op, 1), &hi0, &hi1) && hi0 == hi1;
+    // The passes to keep and the runtime B come from the same plan.
+    const WasmBlockTripPlan trip_plan =
+        wasm_block_trip_plan(has_const_trip, lo0, hi0, const_bounds, L.W);
+    const int64_t const_B = trip_plan.B;
+    const bool need_full = trip_plan.need_full;
+    const bool need_tail = trip_plan.need_tail;
 
     // Segments: the block callouts run once per block over B lanes, as in
     // the interpreter, between fused lane loops over the other ops. A value
@@ -3147,6 +3555,64 @@ class FuncEmitter {
         }
       }
     }
+
+    // Check whether any AdjMode::Index op's adjoint array overlaps a shadow
+    // write.
+    bool shadow_overlaps_index = false;
+    for (OpId ioi : index_ops) {
+      const ValueId dst = m_.in(m_.op(ioi), 0);
+      const int64_t a0 = adj_off(dst);
+      const int64_t a1 = a0 + val_len(dst);
+      for (const BlockShadowWrite& sw : plan.shadow_writes) {
+        if (sw.adj_off >= a0 && sw.adj_off < a1) shadow_overlaps_index = true;
+      }
+    }
+    const bool is_check_only = plan.target_adds.empty() &&
+                               plan.shadow_writes.empty() &&
+                               index_ops.empty() && bp.mask_tile.empty();
+    // Register-fused 4x2 SIMD chunk accumulation: keeps 4 v128 accumulators
+    // per target/shadow term in registers across an 8x8-lane (64-lane) chunk,
+    // eliminating all scratch tile stores/loads, $chunk_reduce_64 calls, and
+    // per-chunk shadow loads/stores while matching chunk_reduce_64_plain
+    // bit-for-bit. Also handles 4x-unrolled check-only loops (e.g.
+    // check_finite).
+    const bool use_reg_fused =
+        simd_ && need_full && (!has_const_trip || const_B == kBlockLanes) &&
+        callouts.empty() && bp.mask_tile.empty() && !shadow_overlaps_index &&
+        ((chunk_law &&
+          (!plan.target_adds.empty() || !plan.shadow_writes.empty()) &&
+          (plan.target_adds.size() + plan.shadow_writes.size()) <= 12 &&
+          body.ops.size() <= 96) ||
+         (is_check_only && !body.ops.empty() && body.ops.size() <= 48));
+
+    // For an infallible body without register-fused replay, an affine
+    // AdjMode::Index that is the sole writer of its adjoint array (and
+    // uncompensated) can update adj directly in place without a scratch tile.
+    // Under use_reg_fused, keep AdjMode::Index tiled so chunk_combine overflow
+    // can replay the chunk cleanly without double-updating adj.
+    std::vector<OpId> tiled_index_ops;
+    for (OpId ioi : index_ops) {
+      const Op io = m_.op(ioi);
+      const bool comp = (io.flags & kCompensated) != 0;
+      bool alone = true;
+      for (OpId other : index_ops)
+        if (other != ioi &&
+            adj_off(m_.in(m_.op(other), 0)) == adj_off(m_.in(io, 0)))
+          alone = false;
+      if (!use_reg_fused && infallible_body && alone && !comp &&
+          L.affine.count(m_.in(io, 2).v)) {
+        bp.direct_index.insert(ioi.v);
+        bp.index_ptr[ioi.v] = new_local(kValI32);
+      } else {
+        bp.index_tile[ioi.v] = n_tiles;
+        n_tiles += L.affine.count(m_.in(io, 2).v) ? 1 : 2;
+        if (L.affine.count(m_.in(io, 2).v))
+          bp.index_ptr[ioi.v] = new_local(kValI32);
+        tiled_index_ops.push_back(ioi);
+      }
+    }
+    const int64_t need = kBlockScratchBase + int64_t{n_tiles} * kBlockLanes;
+    if (scratch_doubles_ < need) scratch_doubles_ = need;
     const size_t n_seg = callouts.size() + 1;
     std::vector<size_t> seg_begin(n_seg, 0), seg_end(n_seg, body.ops.size());
     for (size_t k = 0; k < callouts.size(); ++k) {
@@ -3165,7 +3631,9 @@ class FuncEmitter {
     for (size_t k = 0; k < n_seg; ++k)
       for (size_t i = seg_begin[k]; i < seg_end[k]; ++i) {
         const OpId oi = body.ops[i];
-        if (L.callout_ops.count(oi.v) || L.dead_ops.count(oi.v)) continue;
+        if (L.callout_ops.count(oi.v) || L.dead_ops.count(oi.v) ||
+            L.hoisted_ops.count(oi.v))
+          continue;
         const Op x = m_.op(oi);
         const int loc = static_cast<int>(2 * k);
         note_op(x, loc);
@@ -3239,8 +3707,342 @@ class FuncEmitter {
                     kBlockLanes, l_f0_);
     }
 
+    // Hoist (0.0 + ctx->lp_adj) splatted once before the loop when any
+    // AdjAccum(Lp) appears in the body.
+    for (OpId oi : body.ops) {
+      if (L.dead_ops.count(oi.v)) continue;
+      const Op x = m_.op(oi);
+      if (x.kind == OpKind::AdjAccum &&
+          static_cast<AdjMode>(x.sub) == AdjMode::Lp) {
+        bp.has_lp_adj = true;
+        break;
+      }
+    }
+    if (bp.has_lp_adj) {
+      bp.lp_adj_local = lane_local();
+      c.f64_const(0.0);
+      c.local_get(l_ctx_);
+      c.f64_load(kOffLpAdj);
+      c.u8(kOpF64Add);
+      lane_splat(L);
+      c.local_set(bp.lp_adj_local);
+    }
+
+    // Identify boolean-only body values that can stay as raw v128 masks
+    // (0xFFFF.../0x0000...) in SIMD128 mode instead of converting to/from
+    // 1.0/0.0 f64x2 lanes on every Cmp/Not/And/Or/Select/If.
+    if (L.W == 2) {
+      auto is_mask_def = [&](const Op& x) {
+        if (x.kind == OpKind::Cmp) return true;
+        if (x.kind == OpKind::Unary &&
+            static_cast<UnaryOp>(x.sub) == UnaryOp::Not &&
+            L.plan_vals.count(m_.in(x, 0).v))
+          return true;
+        if (x.kind == OpKind::Binary &&
+            (static_cast<BinaryOp>(x.sub) == BinaryOp::And ||
+             static_cast<BinaryOp>(x.sub) == BinaryOp::Or))
+          return true;
+        return false;
+      };
+      auto is_mask_use = [&](const Op& x, int k) {
+        if (x.kind == OpKind::Unary &&
+            static_cast<UnaryOp>(x.sub) == UnaryOp::Not && k == 0 &&
+            L.plan_vals.count(m_.in(x, 0).v))
+          return true;
+        if (x.kind == OpKind::Binary &&
+            (static_cast<BinaryOp>(x.sub) == BinaryOp::And ||
+             static_cast<BinaryOp>(x.sub) == BinaryOp::Or) &&
+            (k == 0 || k == 1))
+          return true;
+        if (x.kind == OpKind::Select && k == 0) return true;
+        if (x.kind == OpKind::If && k == 0) return true;
+        if (x.kind == OpKind::AdjAccum &&
+            static_cast<AdjMode>(x.sub) == AdjMode::SelectRoute && k == 1)
+          return true;
+        return false;
+      };
+      for (OpId oi : body.ops) {
+        if (L.callout_ops.count(oi.v) || L.dead_ops.count(oi.v) ||
+            L.hoisted_ops.count(oi.v))
+          continue;
+        const Op x = m_.op(oi);
+        if (is_mask_def(x) && x.n_out == 1 && !val_tile.count(m_.out(x, 0).v))
+          L.mask_vals.insert(m_.out(x, 0).v);
+        if (x.kind == OpKind::If && x.n_out > 0) {
+          for (uint32_t r = 0; r < 2; ++r)
+            for (OpId ri : m_.regions[x.first_region + r].ops) {
+              const Op rx = m_.op(ri);
+              if (is_mask_def(rx) && rx.n_out == 1)
+                L.mask_vals.insert(m_.out(rx, 0).v);
+            }
+        }
+      }
+      auto check_uses = [&](const Op& x) {
+        for (int k = 0; k < x.n_in; ++k) {
+          if (!is_mask_use(x, k)) L.mask_vals.erase(m_.in(x, k).v);
+        }
+      };
+      for (OpId oi : body.ops) {
+        if (L.dead_ops.count(oi.v)) continue;
+        const Op x = m_.op(oi);
+        if (L.callout_ops.count(oi.v)) {
+          for (int k = 0; k < x.n_in; ++k) L.mask_vals.erase(m_.in(x, k).v);
+          continue;
+        }
+        check_uses(x);
+        if (x.kind == OpKind::If && x.n_out > 0) {
+          for (uint32_t r = 0; r < 2; ++r)
+            for (OpId ri : m_.regions[x.first_region + r].ops)
+              check_uses(m_.op(ri));
+        }
+      }
+    }
+
+    // Hoist loop-invariant body ops before the outer loop:
+    // 1. Any local adjoint cell whose ONLY writes are AdjZero(off) +
+    //    AdjAccum(Lp, off) is loop-invariant (= bp.lp_adj_local).
+    // 2. Any pure infallible op whose inputs are all loop-invariant (outside
+    //    values or already-hoisted body ops) is evaluated once before the loop.
+    {
+      std::unordered_set<int64_t> invar_lp_cells;
+      if (bp.has_lp_adj) {
+        std::unordered_map<int64_t, int> cell_writes;
+        for (OpId oi : body.ops) {
+          if (L.dead_ops.count(oi.v)) continue;
+          const Op x = m_.op(oi);
+          if (x.kind == OpKind::AdjZero) {
+            ++cell_writes[adj_off(m_.in(x, 0))];
+          } else if (x.kind == OpKind::AdjAccum) {
+            const auto mode = static_cast<AdjMode>(x.sub);
+            const int n_dst = mode == AdjMode::BinaryRule    ? 2
+                              : mode == AdjMode::TernaryRule ? 3
+                                                             : 1;
+            for (int d = 0; d < n_dst; ++d) ++cell_writes[adj_off(m_.in(x, d))];
+          }
+        }
+        for (size_t i = 0; i + 1 < body.ops.size(); ++i) {
+          const OpId oi = body.ops[i], noi = body.ops[i + 1];
+          if (L.dead_ops.count(oi.v) || L.dead_ops.count(noi.v)) continue;
+          const Op x = m_.op(oi), nx = m_.op(noi);
+          if (x.kind == OpKind::AdjZero && nx.kind == OpKind::AdjAccum &&
+              static_cast<AdjMode>(nx.sub) == AdjMode::Lp) {
+            const int64_t off = adj_off(m_.in(x, 0));
+            if (L.cell.count(off) && !cell_tile.count(off) &&
+                adj_off(m_.in(nx, 0)) == off && cell_writes[off] == 2) {
+              invar_lp_cells.insert(off);
+              L.cell[off] = bp.lp_adj_local;
+              L.hoisted_ops.insert(oi.v);
+              L.hoisted_ops.insert(noi.v);
+            }
+          }
+        }
+      }
+      std::unordered_set<uint32_t> invar_vals;
+      for (const auto& [v, loc] : L.val)
+        if (!defined.count(v)) invar_vals.insert(v);
+      for (OpId oi : body.ops) {
+        if (L.dead_ops.count(oi.v) || L.callout_ops.count(oi.v) ||
+            L.hoisted_ops.count(oi.v))
+          continue;
+        const Op x = m_.op(oi);
+        if (x.n_out != 1) continue;
+        const uint32_t yv = m_.out(x, 0).v;
+        if (val_tile.count(yv)) continue;
+        if (x.kind == OpKind::AdjRead) {
+          const int64_t off = adj_off(m_.in(x, 0));
+          if (invar_lp_cells.count(off)) {
+            L.val[yv] = bp.lp_adj_local;
+            invar_vals.insert(yv);
+            L.hoisted_ops.insert(oi.v);
+          }
+          continue;
+        }
+        bool pure_invar = false;
+        if (x.kind == OpKind::Const) {
+          pure_invar = true;
+        } else if (x.kind == OpKind::Unary && L.W == 2) {
+          const auto u = static_cast<UnaryOp>(x.sub);
+          pure_invar = (unary_is_simd_native(u, x.aux) || u == UnaryOp::Not) &&
+                       invar_vals.count(m_.in(x, 0).v);
+        } else if (x.kind == OpKind::Binary && L.W == 2) {
+          const auto b = static_cast<BinaryOp>(x.sub);
+          pure_invar = (binary_is_simd_native(b) || b == BinaryOp::And ||
+                        b == BinaryOp::Or) &&
+                       invar_vals.count(m_.in(x, 0).v) &&
+                       invar_vals.count(m_.in(x, 1).v);
+        } else if (x.kind == OpKind::Ternary && (x.aux & kFmaContracted)) {
+          pure_invar = invar_vals.count(m_.in(x, 0).v) &&
+                       invar_vals.count(m_.in(x, 1).v) &&
+                       invar_vals.count(m_.in(x, 2).v);
+        } else if (x.kind == OpKind::Cmp) {
+          pure_invar = invar_vals.count(m_.in(x, 0).v) &&
+                       invar_vals.count(m_.in(x, 1).v);
+        } else if (x.kind == OpKind::Select) {
+          pure_invar = invar_vals.count(m_.in(x, 0).v) &&
+                       invar_vals.count(m_.in(x, 1).v) &&
+                       invar_vals.count(m_.in(x, 2).v);
+        }
+        if (pure_invar) {
+          const uint32_t loc = lane_local();
+          L.val[yv] = loc;
+          if (!lane_pure_op(L, bp, x, loc)) return false;
+          invar_vals.insert(yv);
+          L.hoisted_ops.insert(oi.v);
+        }
+      }
+    }
+
+    // Single-use expression stackification (W == 2): defer pure single-use ops
+    // to their unique consumer site so values stay on the WASM operand stack
+    // rather than spilling through local.set/local.get in V8 Liftoff.
+    if (L.W == 2) {
+      std::unordered_map<uint32_t, int> use_count;
+      std::unordered_map<uint32_t, size_t> single_use_pos;
+      std::unordered_map<uint32_t, bool> single_use_ok;
+      auto consumer_accepts_stack = [&](const Op& ux, int k) -> bool {
+        if (ux.kind == OpKind::Unary && k == 0) {
+          const auto u = static_cast<UnaryOp>(ux.sub);
+          return L.plan_vals.count(m_.in(ux, 0).v) &&
+                 (unary_is_simd_native(u, ux.aux) || u == UnaryOp::Not);
+        }
+        if (ux.kind == OpKind::Binary && (k == 0 || k == 1)) {
+          const auto b = static_cast<BinaryOp>(ux.sub);
+          return binary_is_simd_native(b) || b == BinaryOp::And ||
+                 b == BinaryOp::Or;
+        }
+        if (ux.kind == OpKind::Ternary && k < 3)
+          return (ux.aux & kFmaContracted) != 0;
+        if (ux.kind == OpKind::Cmp && (k == 0 || k == 1)) return true;
+        if (ux.kind == OpKind::Select && k < 3) return true;
+        if (ux.kind == OpKind::If && ux.n_out == 0 && k == 0) return true;
+        if (ux.kind == OpKind::TargetAdd && k == 0) return true;
+        if (ux.kind == OpKind::AdjAccum && k == 1) {
+          const auto mode = static_cast<AdjMode>(ux.sub);
+          return mode == AdjMode::Whole || mode == AdjMode::Assign ||
+                 mode == AdjMode::Index;
+        }
+        return false;
+      };
+      for (size_t i = 0; i < body.ops.size(); ++i) {
+        const OpId oi = body.ops[i];
+        if (L.dead_ops.count(oi.v) || L.hoisted_ops.count(oi.v)) continue;
+        const Op x = m_.op(oi);
+        const bool is_co = L.callout_ops.count(oi.v) != 0;
+        for (int k = 0; k < x.n_in; ++k) {
+          if (!value_operand(x, k)) continue;
+          const uint32_t v = m_.in(x, k).v;
+          ++use_count[v];
+          single_use_pos[v] = i;
+          single_use_ok[v] = !is_co && consumer_accepts_stack(x, k);
+        }
+        if (x.kind == OpKind::If && x.n_out > 0) {
+          for (uint32_t r = 0; r < 2; ++r)
+            for (OpId ri : m_.regions[x.first_region + r].ops) {
+              const Op rx = m_.op(ri);
+              for (int k = 0; k < rx.n_in; ++k) {
+                if (!value_operand(rx, k)) continue;
+                const uint32_t v = m_.in(rx, k).v;
+                ++use_count[v];
+                single_use_ok[v] = false;
+              }
+            }
+        }
+      }
+      // Map each body op index to its segment index so stackification never
+      // crosses a callout barrier.
+      std::vector<size_t> op_seg(body.ops.size(), 0);
+      for (size_t s = 0; s < n_seg; ++s)
+        for (size_t i = seg_begin[s]; i < seg_end[s]; ++i) op_seg[i] = s;
+      auto is_stack_producer = [&](OpId oi, const Op& x, size_t di,
+                                   size_t ui) -> bool {
+        if (x.n_out != 1 || L.callout_ops.count(oi.v) ||
+            L.dead_ops.count(oi.v) || L.hoisted_ops.count(oi.v))
+          return false;
+        if (op_seg[di] != op_seg[ui]) return false;
+        switch (x.kind) {
+          case OpKind::Const:
+          case OpKind::Cmp:
+          case OpKind::Select:
+            return true;
+          case OpKind::Extract: {
+            const auto aff = L.affine.find(m_.in(x, 1).v);
+            return aff != L.affine.end() && bp.extract_ptr.count(oi.v) &&
+                   affine_bounds_proven(aff->second, val_len(m_.in(x, 0)));
+          }
+          case OpKind::Unary: {
+            const auto u = static_cast<UnaryOp>(x.sub);
+            return L.plan_vals.count(m_.in(x, 0).v) &&
+                   (unary_is_simd_native(u, x.aux) || u == UnaryOp::Not);
+          }
+          case OpKind::Binary: {
+            const auto b = static_cast<BinaryOp>(x.sub);
+            return binary_is_simd_native(b) || b == BinaryOp::And ||
+                   b == BinaryOp::Or;
+          }
+          case OpKind::Ternary:
+            return (x.aux & kFmaContracted) != 0;
+          case OpKind::AdjRead: {
+            const int64_t off = adj_off(m_.in(x, 0));
+            if (!L.cell.count(off)) return false;
+            for (size_t k = di + 1; k < ui; ++k) {
+              const Op mx = m_.op(body.ops[k]);
+              if (mx.kind == OpKind::AdjZero && adj_off(m_.in(mx, 0)) == off)
+                return false;
+              if (mx.kind == OpKind::AdjAccum) {
+                const auto mode = static_cast<AdjMode>(mx.sub);
+                const int n_dst = mode == AdjMode::BinaryRule    ? 2
+                                  : mode == AdjMode::TernaryRule ? 3
+                                                                 : 1;
+                for (int d = 0; d < n_dst; ++d)
+                  if (adj_off(m_.in(mx, d)) == off) return false;
+              }
+            }
+            return true;
+          }
+          default:
+            return false;
+        }
+      };
+      for (size_t di = 0; di < body.ops.size(); ++di) {
+        const OpId oi = body.ops[di];
+        const Op x = m_.op(oi);
+        if (x.n_out != 1) continue;
+        const uint32_t v = m_.out(x, 0).v;
+        if (v == iv.v || val_tile.count(v)) continue;
+        auto uc = use_count.find(v);
+        if (uc == use_count.end() || uc->second != 1) continue;
+        if (!single_use_ok[v]) continue;
+        const size_t ui = single_use_pos[v];
+        if (ui <= di) continue;
+        if (is_stack_producer(oi, x, di, ui)) L.stack_op[v] = oi;
+      }
+    }
+
+    // Allocate lane locals only for live, non-stackified body outputs.
+    for (OpId oi : body.ops) {
+      if (L.dead_ops.count(oi.v)) continue;
+      const Op x = m_.op(oi);
+      for (int k = 0; k < x.n_out; ++k) {
+        const ValueId y = m_.out(x, k);
+        if (!L.stack_op.count(y.v) && !L.val.count(y.v))
+          L.val[y.v] = lane_local();
+      }
+      if (x.kind == OpKind::If && x.n_out > 0) {
+        for (uint32_t r = 0; r < 2; ++r)
+          for (OpId ri : m_.regions[x.first_region + r].ops) {
+            const Op rx = m_.op(ri);
+            for (int k = 0; k < rx.n_out; ++k) {
+              const ValueId y = m_.out(rx, k);
+              if (!L.val.count(y.v)) L.val[y.v] = lane_local();
+            }
+          }
+      }
+    }
+
     // B and the conditions of vm_run_block_for.
-    if (const_bounds) {
+    if (has_const_trip) {
+      c.i64_const(const_B);
+    } else if (const_bounds) {
       c.local_get(trip);
       c.i64_const(~int64_t{3});
       c.u8(kOpI64And);
@@ -3253,17 +4055,9 @@ class FuncEmitter {
       c.i64_const(kBlockLanes);
     }
     c.local_set(B);
-    c.local_get(trip);
-    c.i64_const(kMinBlockTrips);
-    c.u8(kOpI64GeS);
-    c.local_get(trip);
-    c.local_get(B);
-    c.u8(kOpI64GeS);
-    c.u8(kOpI32And);
     c.local_get(lo);
     c.i64_const(std::numeric_limits<int32_t>::min());
     c.u8(kOpI64GeS);
-    c.u8(kOpI32And);
     c.local_get(lo);
     c.i64_const(std::numeric_limits<int32_t>::max());
     c.u8(kOpI64LeS);
@@ -3273,6 +4067,15 @@ class FuncEmitter {
     c.local_get(lo);
     c.u8(kOpI64Sub);
     c.u8(kOpI64LeS);
+    c.u8(kOpI32And);
+    c.local_tee(i32_ok);
+    c.local_get(trip);
+    c.i64_const(kMinBlockTrips);
+    c.u8(kOpI64GeS);
+    c.u8(kOpI32And);
+    c.local_get(trip);
+    c.local_get(B);
+    c.u8(kOpI64GeS);
     c.u8(kOpI32And);
     c.local_set(ok);
     if (chunk_law) {
@@ -3290,59 +4093,104 @@ class FuncEmitter {
       c.u8(kOpF64ConvertI64S);
       store_end(iv);
     };
-    // trip_addr = scratch + e * 8.
-    auto set_trip_addr = [&]() {
-      c.local_get(l_scratch_);
-      c.local_get(e);
-      c.i32_const(3);
-      c.u8(kOpI32Shl);
-      c.u8(kOpI32Add);
-      c.local_set(bp.trip_addr);
-    };
     // for (e = 0; e < nb; e += step) { body }, nb the pass's lane count.
     uint32_t nb = B;
+    const bool has_any_tiles = n_tiles > 0;
     auto lanes = [&](int step, const std::function<bool()>& emit_lane) {
+      c.local_get(nb);
+      c.u8(kOpI32WrapI64);
+      c.local_set(nb_i32);
       c.i32_const(0);
       c.local_set(e);
+      c.i32_const(0);
+      c.local_set(bp.e_bytes);
       c.block();
       c.loop();
       c.local_get(e);
-      c.u8(kOpI64ExtendI32S);
-      c.local_get(nb);
-      c.u8(kOpI64GeS);
+      c.local_get(nb_i32);
+      c.u8(kOpI32GeS);
       c.br_if(1);
-      set_trip_addr();
+      if (has_any_tiles) {
+        c.local_get(l_scratch_);
+        c.local_get(bp.e_bytes);
+        c.u8(kOpI32Add);
+        c.local_set(bp.trip_addr);
+      }
       if (!emit_lane()) return false;
       c.local_get(e);
       c.i32_const(step);
       c.u8(kOpI32Add);
       c.local_set(e);
+      c.local_get(bp.e_bytes);
+      c.i32_const(step * 8);
+      c.u8(kOpI32Add);
+      c.local_set(bp.e_bytes);
       c.br(0);
       c.end();
       c.end();
       return true;
     };
 
-    // One block pass over nb lanes from trip t, then t += nb. A failed check
-    // leaves the pass's block before any term is added, and the caller runs
-    // those trips one at a time. A full pass (B lanes) runs the callouts once
-    // over the block and may sum by chunks, as exec_block_plan_for
-    // does. The tail pass covers the trips after the last full block, which
-    // the interpreter runs one at a time: its lanes call the scalar functions
-    // (unary_value, unary_pullback) in place of the callouts, and it adds
-    // the terms lane by lane, so it gives the bits of those trips.
+    bool any_comp_index = false;
+    for (OpId ioi : tiled_index_ops)
+      if ((m_.op(ioi).flags & kCompensated) != 0) any_comp_index = true;
+    const bool need_scalar =
+        trip_plan.need_scalar || !infallible_body || use_reg_fused;
+    // When there are no block callouts and no compensated tiled index ops,
+    // full blocks and the tail pass share the exact same lane body and fold.
+    const bool unify_pass = !use_reg_fused && callouts.empty() && need_full &&
+                            need_tail && !any_comp_index;
+
     const uint32_t end = new_local(kValI64);
     const uint32_t nt = new_local(kValI64);
+    const uint32_t unified_chunk = new_local(kValI32);
+    const uint32_t is_tail_l = new_local(kValI32);
     Lanes LT = L;
     LT.callout_ops.clear();
     LT.slope.clear();
-    auto emit_pass = [&](bool tail) -> bool {
+    // `pass_mode`: 0 = full, 1 = tail, 2 = unified (nb = nt, chunk =
+    // unified_chunk).
+    auto emit_pass = [&](int pass_mode) -> bool {
+      const bool tail = (pass_mode == 1);
       Lanes& PL = tail ? LT : L;
-      nb = tail ? nt : B;
+      nb = (pass_mode == 0) ? B : nt;
       c.block();
       for (const auto& [tile, loc] : bp.any_local) {
         c.i32_const(0);
         c.local_set(loc);
+      }
+      // Precompute base_iv = (i32)(lo + t) and affine Extract/Index base
+      // byte pointers once per block instead of every lane group.
+      c.local_get(lo);
+      c.local_get(t);
+      c.u8(kOpI64Add);
+      c.u8(kOpI32WrapI64);
+      c.local_set(bp.base_iv);
+      for (const auto& [op_id, ptr_loc] : bp.extract_ptr) {
+        const Op ex = m_.op(OpId{op_id});
+        const int32_t off = PL.affine.at(m_.in(ex, 1).v);
+        c.local_get(bp.base_iv);
+        if (off != 0) {
+          c.i32_const(off);
+          c.u8(kOpI32Add);
+        }
+        c.local_set(l_i0_);
+        push_addr_idx(l_vals_, val_off(m_.in(ex, 0)), l_i0_);
+        c.local_set(ptr_loc);
+      }
+      for (const auto& [op_id, ptr_loc] : bp.index_ptr) {
+        const Op io = m_.op(OpId{op_id});
+        const int64_t aoff = adj_off(m_.in(io, 0));
+        if (aoff < 0) continue;
+        const int32_t off = PL.affine.at(m_.in(io, 2).v);
+        c.local_get(bp.base_iv);
+        if (off != 0) {
+          c.i32_const(off);
+          c.u8(kOpI32Add);
+        }
+        c.local_set(l_i0_);
+        push_addr_idx(l_adj_, aoff, l_i0_);
+        c.local_set(ptr_loc);
       }
       // The segments, each W lanes at a time in trip order, and the
       // callouts between them.
@@ -3358,24 +4206,24 @@ class FuncEmitter {
         const size_t se = tail ? body.ops.size() : seg_end[k];
         bool used = se > sb || (!tail && !seg_store[k].empty());
         if (used && !lanes(PL.W, [&] {
-              // iv lanes: lo + t + e (+ 1).
-              c.local_get(lo);
-              c.local_get(t);
-              c.u8(kOpI64Add);
-              c.local_get(e);
-              c.u8(kOpI64ExtendI32S);
-              c.u8(kOpI64Add);
-              c.local_tee(l_k0_);
-              c.u8(kOpI32WrapI64);
-              c.local_set(bp.iv_i32);
-              c.local_get(l_k0_);
-              c.u8(kOpF64ConvertI64S);
-              if (PL.W == 2) {
-                c.simd(kSimdF64x2Splat);
-                c.f64x2_const(0.0, 1.0);
-                c.simd(kSimdF64x2Add);
+              if (bp.iv_i32_used || bp.iv_val_used) {
+                c.local_get(bp.base_iv);
+                c.local_get(e);
+                c.u8(kOpI32Add);
+                if (bp.iv_i32_used && bp.iv_val_used)
+                  c.local_tee(bp.iv_i32);
+                else if (bp.iv_i32_used)
+                  c.local_set(bp.iv_i32);
+                if (bp.iv_val_used) {
+                  c.u8(kOpF64ConvertI32S);
+                  if (PL.W == 2) {
+                    c.simd(kSimdF64x2Splat);
+                    c.f64x2_const(0.0, 1.0);
+                    c.simd(kSimdF64x2Add);
+                  }
+                  c.local_set(PL.val.at(iv.v));
+                }
               }
-              c.local_set(PL.val.at(iv.v));
               auto load_tile = [&](uint32_t tile, uint32_t loc) {
                 c.local_get(bp.trip_addr);
                 if (PL.W == 2)
@@ -3424,10 +4272,11 @@ class FuncEmitter {
         return fail("block lanes: shadow writes differ from the plan");
 
       c.block();  // folded
-      if (chunk_law && !tail) {
+      if (chunk_law && !tail &&
+          (!plan.target_adds.empty() || !plan.shadow_writes.empty())) {
         // Chunk sums with tentative commit; depth 0 inside is the failure
         // exit, which falls through to the lane-by-lane fold.
-        c.local_get(chunk);
+        c.local_get(pass_mode == 2 ? unified_chunk : chunk);
         c.if_();
         c.block();
         const uint32_t tlp = new_local(kValF64), tlpc = new_local(kValF64);
@@ -3499,7 +4348,8 @@ class FuncEmitter {
         c.end();
       }
       // Lane by lane: the target terms, then the shadow terms.
-      if (!lanes(1, [&]() {
+      if ((!plan.target_adds.empty() || !plan.shadow_writes.empty()) &&
+          !lanes(1, [&]() {
             for (size_t k = 0; k < plan.target_adds.size(); ++k) {
               c.local_get(bp.trip_addr);
               c.f64_load(block_tile_off(target_tiles[k]));
@@ -3536,87 +4386,83 @@ class FuncEmitter {
           }))
         return false;
       c.end();  // folded
-      // The indexed terms, lane by lane in body order. A term at iv + off
-      // into a cell that no other indexed term of the loop writes goes W
-      // lanes at a time: its lanes write distinct elements, so the order
-      // does not matter. The trips of the tail pass add as the interpreter does
-      // for one trip: compensated for a kCompensated op.
-      std::vector<OpId> idx_scalar, idx_vec;
-      for (OpId ioi : index_ops) {
-        const Op io = m_.op(ioi);
-        const bool comp = tail && (io.flags & kCompensated) != 0;
-        bool alone = true;
-        for (OpId other : index_ops)
-          if (other != ioi &&
-              adj_off(m_.in(m_.op(other), 0)) == adj_off(m_.in(io, 0)))
-            alone = false;
-        (PL.affine.count(m_.in(io, 2).v) && alone && !comp ? idx_vec
-                                                           : idx_scalar)
-            .push_back(ioi);
-      }
-      // i0 = lo + t + e + off, the element of lane e.
-      auto affine_index = [&](const Op& io) {
-        c.local_get(lo);
-        c.local_get(t);
-        c.u8(kOpI64Add);
-        c.u8(kOpI32WrapI64);
-        c.local_get(e);
-        c.u8(kOpI32Add);
-        const int32_t off = PL.affine.at(m_.in(io, 2).v);
-        if (off != 0) {
-          c.i32_const(off);
-          c.u8(kOpI32Add);
+      auto emit_tiled_idx_inline = [&](Lanes& IPL, bool is_tail) -> bool {
+        // The tiled indexed terms, lane by lane in body order.
+        std::vector<OpId> idx_scalar, idx_vec;
+        for (OpId ioi : tiled_index_ops) {
+          const Op io = m_.op(ioi);
+          const bool comp = is_tail && (io.flags & kCompensated) != 0;
+          bool alone = true;
+          for (OpId other : tiled_index_ops)
+            if (other != ioi &&
+                adj_off(m_.in(m_.op(other), 0)) == adj_off(m_.in(io, 0)))
+              alone = false;
+          (IPL.affine.count(m_.in(io, 2).v) && alone && !comp ? idx_vec
+                                                              : idx_scalar)
+              .push_back(ioi);
         }
-        c.local_set(l_i0_);
-      };
-      if (!idx_vec.empty() && !lanes(PL.W, [&]() {
-            for (OpId ioi : idx_vec) {
-              const Op io = m_.op(ioi);
-              const int64_t aoff = adj_off(m_.in(io, 0));
-              if (aoff < 0) continue;
-              affine_index(io);
-              push_addr_idx(l_adj_, aoff, l_i0_);
-              c.local_tee(l_i2_);
-              c.local_get(l_i2_);
-              if (PL.W == 2)
-                c.v128_load();
-              else
-                c.f64_load();
-              c.local_get(bp.trip_addr);
-              if (PL.W == 2) {
-                c.v128_load(block_tile_off(bp.index_tile.at(ioi.v)));
-                c.simd(kSimdF64x2Add);
-                c.v128_store();
-              } else {
-                c.f64_load(block_tile_off(bp.index_tile.at(ioi.v)));
-                c.u8(kOpF64Add);
-                c.f64_store();
-              }
-            }
-            return true;
-          }))
-        return false;
-      if (!idx_scalar.empty() && !lanes(1, [&]() {
-            for (OpId ioi : idx_scalar) {
-              const Op io = m_.op(ioi);
-              const uint32_t tile = bp.index_tile.at(ioi.v);
-              if (PL.affine.count(m_.in(io, 2).v)) {
+        auto affine_index = [&](const Op& io) {
+          c.local_get(bp.base_iv);
+          c.local_get(e);
+          c.u8(kOpI32Add);
+          const int32_t off = IPL.affine.at(m_.in(io, 2).v);
+          if (off != 0) {
+            c.i32_const(off);
+            c.u8(kOpI32Add);
+          }
+          c.local_set(l_i0_);
+        };
+        if (!idx_vec.empty() && !lanes(IPL.W, [&]() {
+              for (OpId ioi : idx_vec) {
+                const Op io = m_.op(ioi);
+                const int64_t aoff = adj_off(m_.in(io, 0));
+                if (aoff < 0) continue;
                 affine_index(io);
-              } else {
+                push_addr_idx(l_adj_, aoff, l_i0_);
+                c.local_tee(l_i2_);
+                c.local_get(l_i2_);
+                if (IPL.W == 2)
+                  c.v128_load();
+                else
+                  c.f64_load();
                 c.local_get(bp.trip_addr);
-                c.f64_load(block_tile_off(tile + 1));
-                c.u8(kOpI32TruncF64S);
-                c.local_set(l_i0_);
+                if (IPL.W == 2) {
+                  c.v128_load(block_tile_off(bp.index_tile.at(ioi.v)));
+                  c.simd(kSimdF64x2Add);
+                  c.v128_store();
+                } else {
+                  c.f64_load(block_tile_off(bp.index_tile.at(ioi.v)));
+                  c.u8(kOpF64Add);
+                  c.f64_store();
+                }
               }
-              c.local_get(bp.trip_addr);
-              c.f64_load(block_tile_off(tile));
-              c.local_set(l_f0_);
-              emit_adj_update_elem(m_.in(io, 0), l_i0_, l_f0_, false,
-                                   tail && (io.flags & kCompensated) != 0);
-            }
-            return true;
-          }))
-        return false;
+              return true;
+            }))
+          return false;
+        if (!idx_scalar.empty() && !lanes(1, [&]() {
+              for (OpId ioi : idx_scalar) {
+                const Op io = m_.op(ioi);
+                const uint32_t tile = bp.index_tile.at(ioi.v);
+                if (IPL.affine.count(m_.in(io, 2).v)) {
+                  affine_index(io);
+                } else {
+                  c.local_get(bp.trip_addr);
+                  c.f64_load(block_tile_off(tile + 1));
+                  c.u8(kOpI32TruncF64S);
+                  c.local_set(l_i0_);
+                }
+                c.local_get(bp.trip_addr);
+                c.f64_load(block_tile_off(tile));
+                c.local_set(l_f0_);
+                emit_adj_update_elem(m_.in(io, 0), l_i0_, l_f0_, false,
+                                     is_tail && (io.flags & kCompensated) != 0);
+              }
+              return true;
+            }))
+          return false;
+        return true;
+      };
+      if (!emit_tiled_idx_inline(PL, tail)) return false;
       c.local_get(t);
       c.local_get(nb);
       c.u8(kOpI64Add);
@@ -3627,64 +4473,608 @@ class FuncEmitter {
     c.i64_const(0);
     c.local_set(t);
     c.loop();  // blocks
-    c.local_get(ok);
-    c.local_get(t);
-    c.local_get(B);
-    c.u8(kOpI64Add);
-    c.local_get(trip);
-    c.u8(kOpI64LeS);
-    c.u8(kOpI32And);
-    c.if_();
-    {
+    if (use_reg_fused) {
+      // Collect TargetAdd ops in body order (matching plan.target_adds).
+      std::vector<OpId> target_ops;
+      for (OpId oi : body.ops)
+        if (m_.op(oi).kind == OpKind::TargetAdd) target_ops.push_back(oi);
+      if (target_ops.size() != plan.target_adds.size())
+        return fail("block loop: target adds differ from the plan");
+      for (OpId toi : target_ops) {
+        std::array<uint32_t, 4> acc{};
+        for (int s = 0; s < 4; ++s) acc[s] = new_local(kValV128);
+        bp.target_acc[toi.v] = acc;
+      }
+      bp.shadow_acc.resize(plan.shadow_writes.size());
+      for (size_t k = 0; k < plan.shadow_writes.size(); ++k)
+        for (int s = 0; s < 4; ++s) bp.shadow_acc[k][s] = new_local(kValV128);
+
+      struct FusedTent {
+        int64_t aoff, coff;
+        uint32_t s, e;    // hoisted outer locals across chunks
+        uint32_t ts, te;  // tentative per-chunk locals
+      };
+      std::vector<FusedTent> tents;
+      std::vector<size_t> sw_tent_idx(plan.shadow_writes.size(), 0);
+      for (size_t k = 0; k < plan.shadow_writes.size(); ++k) {
+        const BlockShadowWrite& sw = plan.shadow_writes[k];
+        const int64_t aoff = adj_off(ValueId{sw.dst});
+        if (aoff != sw.adj_off)
+          return fail("block loop: shadow cell offset differs from its plan");
+        const int64_t coff =
+            sw.compensated ? comp_off(ValueId{sw.dst}) : int64_t{-1};
+        size_t ti = 0;
+        while (ti < tents.size() && tents[ti].aoff != aoff) ++ti;
+        if (ti == tents.size()) {
+          tents.push_back({aoff, -1, new_local(kValF64), new_local(kValF64),
+                           new_local(kValF64), new_local(kValF64)});
+        }
+        if (coff >= 0 && tents[ti].coff < 0) tents[ti].coff = coff;
+        sw_tent_idx[k] = ti;
+      }
+
+      const uint32_t fused_failed = new_local(kValI32);
+      const uint32_t tlp = new_local(kValF64), tlpc = new_local(kValF64);
+      const uint32_t cs = new_local(kValF64);
+      auto emit_reduce_4x2 = [&](const std::array<uint32_t, 4>& acc) {
+        c.local_get(acc[0]);
+        c.local_get(acc[1]);
+        c.simd(kSimdF64x2Add);
+        c.local_get(acc[2]);
+        c.local_get(acc[3]);
+        c.simd(kSimdF64x2Add);
+        c.simd(kSimdF64x2Add);
+        c.local_tee(l_v0_);
+        c.f64x2_extract(0);
+        c.local_get(l_v0_);
+        c.f64x2_extract(1);
+        c.u8(kOpF64Add);
+        c.local_set(cs);
+      };
+
+      c.i32_const(0);
+      c.local_set(fused_failed);
+      // Enter register-fused 64-lane chunk loop if ok && (is_check_only ||
+      // chunk) && t + 64 <= trip.
+      c.local_get(ok);
+      if (!is_check_only) {
+        c.local_get(chunk);
+        c.u8(kOpI32And);
+      }
+      c.local_get(t);
+      c.i64_const(kBlockLanes);
+      c.u8(kOpI64Add);
+      c.local_get(trip);
+      c.u8(kOpI64LeS);
+      c.u8(kOpI32And);
+      c.if_();
+      {
+        // Load hoisted outer shadow accumulators ONCE before all chunks.
+        for (const FusedTent& tc : tents) {
+          push_addr(l_adj_, tc.aoff);
+          c.f64_load();
+          c.local_set(tc.s);
+          if (tc.coff >= 0) {
+            push_addr(l_adj_, tc.coff);
+            c.f64_load();
+            c.local_set(tc.e);
+          }
+        }
+        c.block();  // exit_fused
+        c.loop();   // fused_chunks
+        c.block();  // chunk_fail
+        const uint32_t fail_depth = c.depth;
+        // Precompute base_iv = (i32)(lo + t) and affine Extract base pointers.
+        c.local_get(lo);
+        c.local_get(t);
+        c.u8(kOpI64Add);
+        c.u8(kOpI32WrapI64);
+        c.local_set(bp.base_iv);
+        for (const auto& [op_id, ptr_loc] : bp.extract_ptr) {
+          const Op ex = m_.op(OpId{op_id});
+          const int32_t off = L.affine.at(m_.in(ex, 1).v);
+          c.local_get(bp.base_iv);
+          if (off != 0) {
+            c.i32_const(off);
+            c.u8(kOpI32Add);
+          }
+          c.local_set(l_i0_);
+          push_addr_idx(l_vals_, val_off(m_.in(ex, 0)), l_i0_);
+          c.local_set(ptr_loc);
+        }
+        for (const auto& [op_id, ptr_loc] : bp.index_ptr) {
+          const Op io = m_.op(OpId{op_id});
+          const int64_t aoff = adj_off(m_.in(io, 0));
+          if (aoff < 0) continue;
+          const int32_t off = L.affine.at(m_.in(io, 2).v);
+          c.local_get(bp.base_iv);
+          if (off != 0) {
+            c.i32_const(off);
+            c.u8(kOpI32Add);
+          }
+          c.local_set(l_i0_);
+          push_addr_idx(l_adj_, aoff, l_i0_);
+          c.local_set(ptr_loc);
+        }
+        if (!target_ops.empty() || !plan.shadow_writes.empty()) {
+          // Initialize all 4x2 accumulators to (-0.0, -0.0).
+          c.f64x2_const(-0.0, -0.0);
+          c.local_set(l_v0_);
+          for (OpId toi : target_ops)
+            for (int s = 0; s < 4; ++s) {
+              c.local_get(l_v0_);
+              c.local_set(bp.target_acc[toi.v][s]);
+            }
+          for (size_t k = 0; k < plan.shadow_writes.size(); ++k)
+            for (int s = 0; s < 4; ++s) {
+              c.local_get(l_v0_);
+              c.local_set(bp.shadow_acc[k][s]);
+            }
+        }
+        // 8 iterations x 4 f64x2 pairs = 64 lanes.
+        const bool need_e = bp.iv_i32_used || bp.iv_val_used;
+        if (need_e) {
+          c.i32_const(0);
+          c.local_set(e);
+        }
+        c.i32_const(0);
+        c.local_set(bp.e_bytes);
+        bp.reg_fused = true;
+        c.block();
+        c.loop();
+        c.local_get(bp.e_bytes);
+        c.i32_const(kBlockLanes * 8);
+        c.u8(kOpI32GeS);
+        c.br_if(1);
+        if (!tiled_index_ops.empty()) {
+          c.local_get(l_scratch_);
+          c.local_get(bp.e_bytes);
+          c.u8(kOpI32Add);
+          c.local_set(bp.trip_addr);
+        }
+        for (uint32_t sub = 0; sub < 4; ++sub) {
+          bp.fused_sub = sub;
+          bp.lane_sub_off = sub * 16;
+          if (need_e) {
+            c.local_get(bp.base_iv);
+            c.local_get(e);
+            c.u8(kOpI32Add);
+            if (sub != 0) {
+              c.i32_const(static_cast<int32_t>(sub * 2));
+              c.u8(kOpI32Add);
+            }
+            if (bp.iv_i32_used && bp.iv_val_used)
+              c.local_tee(bp.iv_i32);
+            else if (bp.iv_i32_used)
+              c.local_set(bp.iv_i32);
+            if (bp.iv_val_used) {
+              c.u8(kOpF64ConvertI32S);
+              c.simd(kSimdF64x2Splat);
+              c.f64x2_const(0.0, 1.0);
+              c.simd(kSimdF64x2Add);
+              c.local_set(L.val.at(iv.v));
+            }
+          }
+          size_t shadow_next = 0;
+          if (!emit_lane_ops(L, body, 0, body.ops.size(), plan, bp, fail_depth,
+                             &shadow_next))
+            return false;
+          if (shadow_next != plan.shadow_writes.size())
+            return fail("block lanes: shadow writes differ from the plan");
+        }
+        if (need_e) {
+          c.local_get(e);
+          c.i32_const(8);
+          c.u8(kOpI32Add);
+          c.local_set(e);
+        }
+        c.local_get(bp.e_bytes);
+        c.i32_const(64);
+        c.u8(kOpI32Add);
+        c.local_set(bp.e_bytes);
+        c.br(0);
+        c.end();
+        c.end();
+        bp.reg_fused = false;
+        bp.fused_sub = 0;
+        bp.lane_sub_off = 0;
+
+        // Tentative chunk combine directly into hoisted locals (br_if 0 exits
+        // chunk_fail on non-finite overflow).
+        if (!plan.target_adds.empty()) {
+          c.local_get(l_lp_);
+          c.local_set(tlp);
+          c.local_get(l_lpc_);
+          c.local_set(tlpc);
+          for (size_t k = 0; k < plan.target_adds.size(); ++k) {
+            emit_reduce_4x2(bp.target_acc[target_ops[k].v]);
+            emit_chunk_combine(tlp, tlpc, plan.target_adds[k].compensated, cs,
+                               0);
+          }
+        }
+        for (const FusedTent& tc : tents) {
+          c.local_get(tc.s);
+          c.local_set(tc.ts);
+          if (tc.coff >= 0) {
+            c.local_get(tc.e);
+            c.local_set(tc.te);
+          }
+        }
+        for (size_t k = 0; k < plan.shadow_writes.size(); ++k) {
+          const FusedTent& tc = tents[sw_tent_idx[k]];
+          emit_reduce_4x2(bp.shadow_acc[k]);
+          emit_chunk_combine(tc.ts, tc.te,
+                             plan.shadow_writes[k].compensated && tc.coff >= 0,
+                             cs, 0);
+        }
+        // Commit target + hoisted shadow accumulators.
+        if (!plan.target_adds.empty()) {
+          c.local_get(tlp);
+          c.local_set(l_lp_);
+          c.local_get(tlpc);
+          c.local_set(l_lpc_);
+        }
+        for (const FusedTent& tc : tents) {
+          c.local_get(tc.ts);
+          c.local_set(tc.s);
+          if (tc.coff >= 0) {
+            c.local_get(tc.te);
+            c.local_set(tc.e);
+          }
+        }
+        // Fold any tiled indexed terms for this 64-lane chunk.
+        if (!tiled_index_ops.empty()) {
+          nb = B;
+          std::vector<OpId> idx_scalar, idx_vec;
+          for (OpId ioi : tiled_index_ops) {
+            const Op io = m_.op(ioi);
+            bool alone = true;
+            for (OpId other : tiled_index_ops)
+              if (other != ioi &&
+                  adj_off(m_.in(m_.op(other), 0)) == adj_off(m_.in(io, 0)))
+                alone = false;
+            (L.affine.count(m_.in(io, 2).v) && alone ? idx_vec : idx_scalar)
+                .push_back(ioi);
+          }
+          auto affine_index = [&](const Op& io) {
+            c.local_get(bp.base_iv);
+            c.local_get(e);
+            c.u8(kOpI32Add);
+            const int32_t off = L.affine.at(m_.in(io, 2).v);
+            if (off != 0) {
+              c.i32_const(off);
+              c.u8(kOpI32Add);
+            }
+            c.local_set(l_i0_);
+          };
+          if (!idx_vec.empty()) {
+            c.i32_const(0);
+            c.local_set(bp.e_bytes);
+            c.block();
+            c.loop();
+            c.local_get(bp.e_bytes);
+            c.i32_const(kBlockLanes * 8);
+            c.u8(kOpI32GeS);
+            c.br_if(1);
+            c.local_get(l_scratch_);
+            c.local_get(bp.e_bytes);
+            c.u8(kOpI32Add);
+            c.local_set(bp.trip_addr);
+            for (OpId ioi : idx_vec) {
+              const Op io = m_.op(ioi);
+              const int64_t aoff = adj_off(m_.in(io, 0));
+              if (aoff < 0) continue;
+              const uint32_t tbase = block_tile_off(bp.index_tile.at(ioi.v));
+              c.local_get(bp.index_ptr.at(ioi.v));
+              c.local_get(bp.e_bytes);
+              c.u8(kOpI32Add);
+              c.local_set(l_i2_);
+              for (uint32_t sub = 0; sub < 4; ++sub) {
+                const uint32_t soff = sub * 16;
+                c.local_get(l_i2_);
+                c.local_get(l_i2_);
+                c.v128_load(soff);
+                c.local_get(bp.trip_addr);
+                c.v128_load(tbase + soff);
+                c.simd(kSimdF64x2Add);
+                c.v128_store(soff);
+              }
+            }
+            c.local_get(bp.e_bytes);
+            c.i32_const(64);
+            c.u8(kOpI32Add);
+            c.local_set(bp.e_bytes);
+            c.br(0);
+            c.end();
+            c.end();
+          }
+          if (!idx_scalar.empty() && !lanes(1, [&]() {
+                for (OpId ioi : idx_scalar) {
+                  const Op io = m_.op(ioi);
+                  const uint32_t tile = bp.index_tile.at(ioi.v);
+                  if (L.affine.count(m_.in(io, 2).v)) {
+                    affine_index(io);
+                  } else {
+                    c.local_get(bp.trip_addr);
+                    c.f64_load(block_tile_off(tile + 1));
+                    c.u8(kOpI32TruncF64S);
+                    c.local_set(l_i0_);
+                  }
+                  c.local_get(bp.trip_addr);
+                  c.f64_load(block_tile_off(tile));
+                  c.local_set(l_f0_);
+                  emit_adj_update_elem(m_.in(io, 0), l_i0_, l_f0_, false,
+                                       false);
+                }
+                return true;
+              }))
+            return false;
+        }
+        c.local_get(t);
+        c.i64_const(kBlockLanes);
+        c.u8(kOpI64Add);
+        c.local_tee(t);
+        c.i64_const(kBlockLanes);
+        c.u8(kOpI64Add);
+        c.local_get(trip);
+        c.u8(kOpI64LeS);
+        c.br_if(1);  // chunk_fail(0) -> fused_chunks(1)
+        c.br(2);     // chunk_fail(0) -> fused_chunks(1) -> exit_fused(2)
+        c.end();     // chunk_fail
+        c.i32_const(1);
+        c.local_set(fused_failed);
+        c.br(1);  // fused_chunks(0) -> exit_fused(1)
+        c.end();  // fused_chunks
+        c.end();  // exit_fused
+        // Store hoisted outer shadow accumulators back ONCE after all chunks.
+        for (const FusedTent& tc : tents) {
+          push_addr(l_adj_, tc.aoff);
+          c.local_get(tc.s);
+          c.f64_store();
+          if (tc.coff >= 0) {
+            push_addr(l_adj_, tc.coff);
+            c.local_get(tc.e);
+            c.f64_store();
+          }
+        }
+      }
+      c.end();
+      c.local_get(fused_failed);
+      c.if_();
+      {
+        c.local_get(t);
+        c.i64_const(kBlockLanes);
+        c.u8(kOpI64Add);
+        c.local_set(end);
+      }
+      c.else_();
+      {
+        c.local_get(trip);
+        c.local_set(end);
+        if (need_tail) {
+          c.local_get(i32_ok);
+          c.if_();
+          c.local_get(trip);
+          c.local_get(t);
+          c.u8(kOpI64Sub);
+          c.i64_const(-static_cast<int64_t>(L.W));
+          c.u8(kOpI64And);
+          c.local_tee(nt);
+          c.i64_const(0);
+          c.u8(kOpI64GtS);
+          c.local_get(nt);
+          c.i64_const(kBlockLanes);
+          c.u8(kOpI64LeS);
+          c.u8(kOpI32And);
+          c.if_();
+          if (!emit_pass(1)) return false;
+          c.end();  // fail block
+          c.end();
+          c.end();
+        }
+      }
+      c.end();
+    } else if (unify_pass) {
+      // Single emitted pass handles both full B-lane blocks and the tail.
+      c.block();  // break to scalar
+      c.local_get(ok);
       c.local_get(t);
       c.local_get(B);
       c.u8(kOpI64Add);
-      c.local_set(end);
-      if (!emit_pass(false)) return false;
-      c.br(2);  // fail block(0), if(1), blocks(2)
+      c.local_get(trip);
+      c.u8(kOpI64LeS);
+      c.u8(kOpI32And);
+      c.if_();
+      {
+        c.local_get(B);
+        c.local_set(nt);
+        c.local_get(chunk);
+        c.local_set(unified_chunk);
+        c.i32_const(0);
+        c.local_set(is_tail_l);
+      }
+      c.else_();
+      {
+        c.local_get(i32_ok);
+        c.local_get(trip);
+        c.local_get(t);
+        c.u8(kOpI64Sub);
+        c.i64_const(-static_cast<int64_t>(L.W));
+        c.u8(kOpI64And);
+        c.local_tee(nt);
+        c.i64_const(0);
+        c.u8(kOpI64GtS);
+        c.u8(kOpI32And);
+        c.local_get(nt);
+        c.i64_const(kBlockLanes);
+        c.u8(kOpI64LeS);
+        c.u8(kOpI32And);
+        c.if_();
+        {
+          c.i32_const(0);
+          c.local_set(unified_chunk);
+          c.i32_const(1);
+          c.local_set(is_tail_l);
+        }
+        c.else_();
+        {
+          c.local_get(trip);
+          c.local_set(end);
+          c.br(2);  // else(0), else(1), break-to-scalar(2)
+        }
+        c.end();
+      }
       c.end();
+      c.local_get(t);
+      c.local_get(nt);
+      c.u8(kOpI64Add);
+      c.local_set(end);
+      if (!emit_pass(2)) return false;
+      // Succeeded: continue blocks loop if full block; else set end = trip
+      // and fall through to scalar for any final odd trip.
+      c.local_get(is_tail_l);
+      c.u8(kOpI32Eqz);
+      c.br_if(2);  // fail_block(0), break-to-scalar(1), blocks(2)
+      c.local_get(trip);
+      c.local_set(end);
+      c.end();  // fail_block
+      c.end();  // break-to-scalar
+    } else if (need_full) {
+      c.local_get(ok);
+      c.local_get(t);
+      c.local_get(B);
+      c.u8(kOpI64Add);
+      c.local_get(trip);
+      c.u8(kOpI64LeS);
+      c.u8(kOpI32And);
+      c.if_();
+      {
+        c.local_get(B);
+        c.local_set(nt);
+        c.local_get(chunk);
+        c.local_set(unified_chunk);
+        c.i32_const(1);
+        c.local_set(is_tail_l);
+      }
+      c.else_();
+      {
+        c.local_get(ok);
+        c.local_get(B);
+        c.i64_const(kBlockLanes);
+        c.u8(kOpI64Eq);
+        c.u8(kOpI32And);
+        c.local_get(t);
+        c.i64_const(0);
+        c.u8(kOpI64GtS);
+        c.u8(kOpI32And);
+        c.local_get(trip);
+        c.local_get(t);
+        c.u8(kOpI64Sub);
+        c.i64_const(-4);
+        c.u8(kOpI64And);
+        c.local_tee(nt);
+        c.i64_const(4);
+        c.u8(kOpI64GeS);
+        c.u8(kOpI32And);
+        c.if_();
+        {
+          c.i32_const(0);
+          c.local_set(unified_chunk);
+          c.i32_const(1);
+          c.local_set(is_tail_l);
+        }
+        c.else_();
+        {
+          c.i32_const(0);
+          c.local_set(is_tail_l);
+        }
+        c.end();
+      }
+      c.end();
+      c.local_get(is_tail_l);
+      c.if_();
+      {
+        c.local_get(t);
+        c.local_get(nt);
+        c.u8(kOpI64Add);
+        c.local_set(end);
+        if (!emit_pass(2)) return false;
+        c.br(2);  // fail block(0), if(1), blocks(2)
+        c.end();
+      }
+      c.else_();
+      c.local_get(trip);
+      c.local_set(end);
+      if (need_tail) {
+        c.local_get(i32_ok);
+        c.if_();
+        c.local_get(trip);
+        c.local_get(t);
+        c.u8(kOpI64Sub);
+        c.i64_const(-static_cast<int64_t>(L.W));
+        c.u8(kOpI64And);
+        c.local_tee(nt);
+        c.i64_const(0);
+        c.u8(kOpI64GtS);
+        c.local_get(nt);
+        c.i64_const(kBlockLanes);
+        c.u8(kOpI64LeS);
+        c.u8(kOpI32And);
+        c.if_();
+        if (!emit_pass(1)) return false;
+        c.end();  // fail block
+        c.end();
+        c.end();
+      }
+      c.end();
+    } else {
+      c.local_get(trip);
+      c.local_set(end);
+      if (need_tail) {
+        c.local_get(i32_ok);
+        c.if_();
+        c.local_get(trip);
+        c.local_get(t);
+        c.u8(kOpI64Sub);
+        c.i64_const(-static_cast<int64_t>(L.W));
+        c.u8(kOpI64And);
+        c.local_tee(nt);
+        c.i64_const(0);
+        c.u8(kOpI64GtS);
+        c.local_get(nt);
+        c.i64_const(kBlockLanes);
+        c.u8(kOpI64LeS);
+        c.u8(kOpI32And);
+        c.if_();
+        if (!emit_pass(1)) return false;
+        c.end();  // fail block
+        c.end();
+        c.end();
+      }
     }
-    c.else_();
-    c.local_get(trip);
-    c.local_set(end);
-    // The tail, in whole lane groups; an odd last trip runs alone.
-    c.local_get(ok);
-    c.if_();
-    c.local_get(trip);
-    c.local_get(t);
-    c.u8(kOpI64Sub);
-    c.i64_const(-static_cast<int64_t>(L.W));
-    c.u8(kOpI64And);
-    c.local_tee(nt);
-    c.i64_const(0);
-    c.u8(kOpI64GtS);
-    c.if_();
-    if (!emit_pass(true)) return false;
-    c.end();  // fail block
-    c.end();
-    c.end();
-    c.end();
 
-    // Trips [t, end), one at a time.
-    c.block();
-    c.loop();
-    c.local_get(t);
-    c.local_get(end);
-    c.u8(kOpI64GeS);
-    c.br_if(1);
-    set_iv();
-    if (!emit_region(op.region_id(0))) return false;
-    c.local_get(t);
-    c.i64_const(1);
-    c.u8(kOpI64Add);
-    c.local_set(t);
-    c.br(0);
-    c.end();
-    c.end();
-    c.local_get(t);
-    c.local_get(trip);
-    c.u8(kOpI64LtS);
-    c.br_if(0);  // blocks
+    if (need_scalar) {
+      // Trips [t, end), one at a time.
+      c.block();
+      c.loop();
+      c.local_get(t);
+      c.local_get(end);
+      c.u8(kOpI64GeS);
+      c.br_if(1);
+      set_iv();
+      if (!emit_region(op.region_id(0))) return false;
+      c.local_get(t);
+      c.i64_const(1);
+      c.u8(kOpI64Add);
+      c.local_set(t);
+      c.br(0);
+      c.end();
+      c.end();
+      c.local_get(t);
+      c.local_get(trip);
+      c.u8(kOpI64LtS);
+      c.br_if(0);  // blocks
+    }
     c.end();
     // The IV ends at its last trip, as after exec_block_plan_for.
     c.local_get(trip);
@@ -4187,10 +5577,19 @@ class FuncEmitter {
       case OpKind::CallKernel:
       case OpKind::Rng: {
         keep_in_memory(op);
+        bool no_lp_spill = false;
+        if (op.kind == OpKind::CallKernel && !(op.flags & kCompensated) &&
+            op.sub < static_cast<uint16_t>(KernelCall::DensityBackwardPop) &&
+            op.aux < m_.sites.size()) {
+          const KernelSite& site = m_.sites[op.aux];
+          if (site.udata == nullptr && site.dyn_lengths == 0 &&
+              site.scratch_len == 0)
+            no_lp_spill = true;
+        }
         c.local_get(l_ctx_);
         c.i32_const(static_cast<int32_t>(fn_idx_));
         c.i32_const(static_cast<int32_t>(oi.v));
-        emit_call(ImportId::CallKernel);
+        emit_call(ImportId::CallKernel, no_lp_spill);
         emit_check_status();
         return true;
       }
@@ -5110,16 +6509,140 @@ class FuncEmitter {
         const ValueId dst = m_.in(op, 0), x = m_.in(op, 1), y = m_.in(op, 2),
                       seed = m_.in(op, 3);
         const int64_t n = val_len(seed), ld = val_len(dst);
+        const auto u = static_cast<UnaryOp>(op.aux & 0xFFFFu);
         if (overwrite && ld == 1 && n > 1) emit_adj_zero_scalar(dst, comp);
         LocalGuard idx(this, kValI32);
         LocalGuard dst_idx(this, kValI32);
         loop_begin(idx, n);
-        c.i32_const(static_cast<int32_t>(op.aux));
-        load_elem(x, idx);
-        load_elem(y, idx);
-        load_elem(seed, idx);
-        c.f64_const(overwrite ? 0.0 : -0.0);
-        emit_call(ImportId::TablePullback);
+        bool inlined = true;
+        switch (u) {
+          case UnaryOp::Neg:
+            c.f64_const(overwrite ? 0.0 : -0.0);
+            load_elem(seed, idx);
+            c.u8(kOpF64Sub);
+            break;
+          case UnaryOp::Exp:
+            c.f64_const(overwrite ? 0.0 : -0.0);
+            load_elem(seed, idx);
+            load_elem(y, idx);
+            c.u8(kOpF64Mul);
+            c.u8(kOpF64Add);
+            break;
+          case UnaryOp::Log:
+            c.f64_const(overwrite ? 0.0 : -0.0);
+            load_elem(seed, idx);
+            load_elem(x, idx);
+            c.u8(kOpF64Div);
+            c.u8(kOpF64Add);
+            break;
+          case UnaryOp::Log1p:
+            c.f64_const(overwrite ? 0.0 : -0.0);
+            load_elem(seed, idx);
+            c.f64_const(1.0);
+            load_elem(x, idx);
+            c.u8(kOpF64Add);
+            c.u8(kOpF64Div);
+            c.u8(kOpF64Add);
+            break;
+          case UnaryOp::Log1m:
+            c.f64_const(overwrite ? 0.0 : -0.0);
+            load_elem(seed, idx);
+            load_elem(x, idx);
+            c.f64_const(1.0);
+            c.u8(kOpF64Sub);
+            c.u8(kOpF64Div);
+            c.u8(kOpF64Add);
+            break;
+          case UnaryOp::Square:
+            c.f64_const(overwrite ? 0.0 : -0.0);
+            load_elem(seed, idx);
+            c.f64_const(2.0);
+            c.u8(kOpF64Mul);
+            load_elem(x, idx);
+            c.u8(kOpF64Mul);
+            c.u8(kOpF64Add);
+            break;
+          case UnaryOp::Tan:
+            c.f64_const(overwrite ? 0.0 : -0.0);
+            load_elem(seed, idx);
+            c.f64_const(1.0);
+            load_elem(y, idx);
+            c.local_tee(l_f1_);
+            c.local_get(l_f1_);
+            c.u8(kOpF64Mul);
+            c.u8(kOpF64Add);
+            c.u8(kOpF64Mul);
+            c.u8(kOpF64Add);
+            break;
+          case UnaryOp::Logit:
+            c.f64_const(overwrite ? 0.0 : -0.0);
+            load_elem(seed, idx);
+            load_elem(x, idx);
+            c.local_tee(l_f1_);
+            c.local_get(l_f1_);
+            c.local_get(l_f1_);
+            c.u8(kOpF64Mul);
+            c.u8(kOpF64Sub);
+            c.u8(kOpF64Div);
+            c.u8(kOpF64Add);
+            break;
+          case UnaryOp::Sqrt:
+            load_elem(y, idx);
+            c.local_set(l_f1_);
+            c.f64_const(overwrite ? 0.0 : -0.0);
+            load_elem(seed, idx);
+            c.f64_const(2.0);
+            c.local_get(l_f1_);
+            c.u8(kOpF64Mul);
+            c.u8(kOpF64Div);
+            c.u8(kOpF64Add);
+            c.f64_const(overwrite ? 0.0 : -0.0);
+            c.local_get(l_f1_);
+            c.f64_const(0.0);
+            c.u8(kOpF64Ne);
+            c.u8(kOpSelect);
+            break;
+          case UnaryOp::Inv:
+            load_elem(x, idx);
+            c.local_tee(l_f1_);
+            c.local_get(l_f1_);
+            c.u8(kOpF64Mul);
+            c.local_set(l_f2_);  // x2
+            load_elem(seed, idx);
+            c.local_set(l_f3_);
+            c.f64_const(overwrite ? 0.0 : -0.0);
+            c.local_get(l_f3_);
+            c.local_get(l_f2_);
+            c.u8(kOpF64Div);
+            c.local_get(l_f3_);
+            c.local_get(l_f1_);
+            c.u8(kOpF64Div);
+            c.local_get(l_f1_);
+            c.u8(kOpF64Div);
+            c.local_get(l_f2_);
+            c.u8(kOpF64Abs);
+            c.f64_const(std::numeric_limits<double>::infinity());
+            c.u8(kOpF64Lt);
+            c.local_get(l_f2_);
+            c.f64_const(0.0);
+            c.u8(kOpF64Ne);
+            c.u8(kOpI32And);
+            c.u8(kOpSelect);
+            c.u8(kOpF64Neg);
+            c.u8(kOpF64Add);
+            break;
+          default:
+            inlined = false;
+            break;
+        }
+        if (!inlined) {
+          c.i32_const(static_cast<int32_t>(op.aux));
+          load_elem(x, idx);
+          load_elem(y, idx);
+          load_elem(seed, idx);
+          c.f64_const(overwrite ? 0.0 : -0.0);
+          emit_call(ImportId::TablePullback);
+        }
         c.local_set(l_f0_);
         if (ld == 1) {
           c.i32_const(0);
@@ -5185,6 +6708,90 @@ class FuncEmitter {
             }
             c.local_set(l_f0_);
             emit_adj_update_elem(dst_b, ib, l_f0_, overwrite && lb == n, comp);
+          }
+        } else if (bop == BinaryOp::Div) {
+          load_elem(seed, idx);
+          c.local_set(l_f5_);
+          load_elem(b, ib);
+          c.local_set(l_f4_);
+          if (op.law == kDivSafeGrouping) {
+            c.local_get(l_f5_);
+            c.local_get(l_f4_);
+            c.u8(kOpF64Div);
+            c.local_set(l_f3_);  // ret = seed / b
+            if (act_a) {
+              c.f64_const(overwrite ? 0.0 : -0.0);
+              c.local_get(l_f3_);
+              c.u8(kOpF64Add);
+              c.local_set(l_f0_);
+              emit_adj_update_elem(dst_a, ia, l_f0_, overwrite && la == n,
+                                   comp);
+            }
+            if (act_b) {
+              load_elem(y, idx);
+              c.local_set(l_f2_);
+              c.f64_const(overwrite ? 0.0 : -0.0);
+              c.local_get(l_f2_);
+              c.u8(kOpF64Neg);
+              c.local_get(l_f5_);
+              c.local_get(l_f3_);
+              c.local_get(l_f2_);
+              c.f64_const(0.0);
+              c.u8(kOpF64Eq);
+              c.u8(kOpSelect);
+              c.u8(kOpF64Mul);
+              c.u8(kOpF64Add);
+              c.local_set(l_f0_);
+              emit_adj_update_elem(dst_b, ib, l_f0_, overwrite && lb == n,
+                                   comp);
+            }
+          } else {
+            if (act_a) {
+              c.f64_const(overwrite ? 0.0 : -0.0);
+              c.local_get(l_f5_);
+              c.local_get(l_f4_);
+              c.u8(kOpF64Div);
+              c.u8(kOpF64Add);
+              c.local_set(l_f0_);
+              emit_adj_update_elem(dst_a, ia, l_f0_, overwrite && la == n,
+                                   comp);
+            }
+            if (act_b) {
+              load_elem(a, ia);
+              c.local_set(l_f2_);
+              c.local_get(l_f4_);
+              c.local_get(l_f4_);
+              c.u8(kOpF64Mul);
+              c.local_set(l_f3_);  // b2
+              c.f64_const(overwrite ? 0.0 : -0.0);
+              c.local_get(l_f5_);
+              c.local_get(l_f2_);
+              c.u8(kOpF64Mul);
+              c.u8(kOpF64Neg);
+              c.local_get(l_f3_);
+              c.u8(kOpF64Div);
+              c.local_get(l_f5_);
+              c.local_get(l_f4_);
+              c.u8(kOpF64Div);
+              c.u8(kOpF64Neg);
+              c.local_get(l_f2_);
+              c.local_get(l_f4_);
+              c.u8(kOpF64Div);
+              c.u8(kOpF64Mul);
+              c.local_get(l_f3_);
+              c.u8(kOpF64Abs);
+              c.f64_const(std::numeric_limits<double>::infinity());
+              c.u8(kOpF64Lt);
+              c.local_get(l_f3_);
+              c.f64_const(0.0);
+              c.u8(kOpF64Ne);
+              c.u8(kOpI32And);
+              c.u8(kOpSelect);
+              c.u8(kOpF64Add);
+              c.local_set(l_f0_);
+              emit_adj_update_elem(dst_b, ib, l_f0_, overwrite && lb == n,
+                                   comp);
+            }
           }
         } else {
           c.local_get(l_scratch_);
@@ -5395,6 +7002,13 @@ class FuncEmitter {
     return fail("unhandled AdjMode");
   }
 
+  // The function's constants, which each block loop's plan reads: collected
+  // once, at the first block loop.
+  const FnConsts& fn_consts() {
+    if (!fn_consts_) fn_consts_ = collect_fn_consts(m_, fn_);
+    return *fn_consts_;
+  }
+
   const Module& m_;
   uint32_t fn_idx_;
   const Function& fn_;
@@ -5409,6 +7023,7 @@ class FuncEmitter {
   uint32_t l_lp_ = 0, l_lpc_ = 0;
   std::unordered_map<uint32_t, OpId> def_;
   std::unordered_map<uint32_t, std::pair<int64_t, int64_t>> iv_range_;
+  std::optional<FnConsts> fn_consts_;
   EmittedFunc* out_ = nullptr;
   std::string* err_ = nullptr;
 
@@ -5612,10 +7227,247 @@ WasmEmitResult emit_stanlir_wasm(const Module& m, const WasmEmitOptions& opts) {
   res.stats.imports_used = static_cast<uint32_t>(active_imports.size());
   res.stats.functions_emitted = static_cast<uint32_t>(funcs.size());
 
+  // Append shared private helpers on demand so per-loop WASM bytecode stays
+  // compact and V8 tiers up to TurboFan quickly.
+  std::array<bool, kHelperCount> need_helper{};
+  for (const auto& ef : funcs)
+    for (const auto& [off, hid] : ef.helper_fixups)
+      need_helper[static_cast<size_t>(hid)] = true;
+  std::array<uint32_t, kHelperCount> helper_fn_idx{};
+
+  if (need_helper[static_cast<size_t>(HelperId::ChunkReduce64)]) {
+    EmittedFunc helper;
+    helper.sig = FuncSig{{kValI32}, {kValF64}};
+    WasmBuf& hc = helper.code;
+    constexpr uint32_t p_addr = 0;
+    if (opts.emit_simd128) {
+      // Locals: 1 = i32 (k), 2..5 = v128 (s0..s3)
+      helper.local_types = {kValI32, kValV128, kValV128, kValV128, kValV128};
+      constexpr uint32_t l_k = 1;
+      for (uint32_t p = 0; p < 4; ++p) {
+        hc.f64x2_const(-0.0, -0.0);
+        hc.local_set(2 + p);
+      }
+      hc.i32_const(8);
+      hc.local_set(l_k);
+      hc.loop();
+      for (uint32_t p = 0; p < 4; ++p) {
+        hc.local_get(2 + p);
+        hc.local_get(p_addr);
+        hc.v128_load(p * 16);
+        hc.simd(kSimdF64x2Add);
+        hc.local_set(2 + p);
+      }
+      hc.local_get(p_addr);
+      hc.i32_const(64);
+      hc.u8(kOpI32Add);
+      hc.local_set(p_addr);
+      hc.local_get(l_k);
+      hc.i32_const(1);
+      hc.u8(kOpI32Sub);
+      hc.local_tee(l_k);
+      hc.br_if(0);
+      hc.end();
+      hc.local_get(2);
+      hc.local_get(3);
+      hc.simd(kSimdF64x2Add);
+      hc.local_get(4);
+      hc.local_get(5);
+      hc.simd(kSimdF64x2Add);
+      hc.simd(kSimdF64x2Add);
+      hc.local_tee(2);
+      hc.f64x2_extract(0);
+      hc.local_get(2);
+      hc.f64x2_extract(1);
+      hc.u8(kOpF64Add);
+      hc.u8(kOpEnd);
+    } else {
+      // Locals: 1 = i32 (k), 2..9 = f64 (g0..g7)
+      helper.local_types = {kValI32, kValF64, kValF64, kValF64, kValF64,
+                            kValF64, kValF64, kValF64, kValF64};
+      constexpr uint32_t l_k = 1;
+      for (uint32_t j = 0; j < 8; ++j) {
+        hc.f64_const(-0.0);
+        hc.local_set(2 + j);
+      }
+      hc.i32_const(8);
+      hc.local_set(l_k);
+      hc.loop();
+      for (uint32_t j = 0; j < 8; ++j) {
+        hc.local_get(2 + j);
+        hc.local_get(p_addr);
+        hc.f64_load(j * 8);
+        hc.u8(kOpF64Add);
+        hc.local_set(2 + j);
+      }
+      hc.local_get(p_addr);
+      hc.i32_const(64);
+      hc.u8(kOpI32Add);
+      hc.local_set(p_addr);
+      hc.local_get(l_k);
+      hc.i32_const(1);
+      hc.u8(kOpI32Sub);
+      hc.local_tee(l_k);
+      hc.br_if(0);
+      hc.end();
+      auto add = [&](uint32_t a, uint32_t b) {
+        hc.local_get(a);
+        hc.local_get(b);
+        hc.u8(kOpF64Add);
+      };
+      add(2, 4);
+      add(6, 8);
+      hc.u8(kOpF64Add);
+      add(3, 5);
+      add(7, 9);
+      hc.u8(kOpF64Add);
+      hc.u8(kOpF64Add);
+      hc.u8(kOpEnd);
+    }
+    helper_fn_idx[static_cast<size_t>(HelperId::ChunkReduce64)] =
+        next_fn_idx + static_cast<uint32_t>(funcs.size());
+    funcs.push_back(std::move(helper));
+  }
+
+  if (need_helper[static_cast<size_t>(HelperId::TwoSumMem)]) {
+    EmittedFunc helper;
+    helper.sig = FuncSig{{kValI32, kValI32, kValF64}, {}};
+    helper.local_types = {kValF64, kValF64, kValF64, kValF64};
+    WasmBuf& hc = helper.code;
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    constexpr uint32_t p_sum = 0, p_comp = 1, p_x = 2;
+    constexpr uint32_t l_c = 3, l_s = 4, l_z = 5, l_err = 6;
+    hc.local_get(p_sum);
+    hc.f64_load();
+    hc.local_set(l_c);
+    hc.local_get(l_c);
+    hc.local_get(p_x);
+    hc.u8(kOpF64Add);
+    hc.local_set(l_s);
+    hc.local_get(p_sum);
+    hc.local_get(l_s);
+    hc.f64_store();
+    hc.local_get(l_s);
+    hc.u8(kOpF64Abs);
+    hc.f64_const(kInf);
+    hc.u8(kOpF64Lt);
+    hc.if_();
+    hc.local_get(l_s);
+    hc.local_get(l_c);
+    hc.u8(kOpF64Sub);
+    hc.local_set(l_z);
+    hc.local_get(l_c);
+    hc.local_get(l_s);
+    hc.local_get(l_z);
+    hc.u8(kOpF64Sub);
+    hc.u8(kOpF64Sub);
+    hc.local_get(p_x);
+    hc.local_get(l_z);
+    hc.u8(kOpF64Sub);
+    hc.u8(kOpF64Add);
+    hc.local_set(l_err);
+    hc.local_get(l_err);
+    hc.u8(kOpF64Abs);
+    hc.f64_const(kInf);
+    hc.u8(kOpF64Lt);
+    hc.u8(kOpI32Eqz);
+    hc.if_();
+    hc.local_get(l_c);
+    hc.f64_const(0.5);
+    hc.u8(kOpF64Mul);
+    hc.local_set(l_c);
+    hc.local_get(l_s);
+    hc.f64_const(0.5);
+    hc.u8(kOpF64Mul);
+    hc.local_set(l_s);
+    hc.local_get(l_s);
+    hc.local_get(l_c);
+    hc.u8(kOpF64Sub);
+    hc.local_set(l_z);
+    hc.f64_const(2.0);
+    hc.local_get(l_c);
+    hc.local_get(l_s);
+    hc.local_get(l_z);
+    hc.u8(kOpF64Sub);
+    hc.u8(kOpF64Sub);
+    hc.local_get(p_x);
+    hc.f64_const(0.5);
+    hc.u8(kOpF64Mul);
+    hc.local_get(l_z);
+    hc.u8(kOpF64Sub);
+    hc.u8(kOpF64Add);
+    hc.u8(kOpF64Mul);
+    hc.local_set(l_err);
+    hc.end();
+    hc.local_get(p_comp);
+    hc.local_get(p_comp);
+    hc.f64_load();
+    hc.local_get(l_err);
+    hc.u8(kOpF64Add);
+    hc.f64_store();
+    hc.end();
+    hc.u8(kOpEnd);
+    helper_fn_idx[static_cast<size_t>(HelperId::TwoSumMem)] =
+        next_fn_idx + static_cast<uint32_t>(funcs.size());
+    funcs.push_back(std::move(helper));
+  }
+
+  if (need_helper[static_cast<size_t>(HelperId::TwoSumVal)]) {
+    EmittedFunc helper;
+    helper.sig = FuncSig{{kValF64, kValF64, kValF64}, {kValF64}};
+    helper.local_types = {kValF64, kValF64, kValF64};
+    WasmBuf& hc = helper.code;
+    constexpr uint32_t p_c = 0, p_s = 1, p_x = 2;
+    constexpr uint32_t l_ch = 3, l_sh = 4, l_z = 5;
+    hc.local_get(p_c);
+    hc.f64_const(0.5);
+    hc.u8(kOpF64Mul);
+    hc.local_set(l_ch);
+    hc.local_get(p_s);
+    hc.f64_const(0.5);
+    hc.u8(kOpF64Mul);
+    hc.local_set(l_sh);
+    hc.local_get(l_sh);
+    hc.local_get(l_ch);
+    hc.u8(kOpF64Sub);
+    hc.local_set(l_z);
+    hc.f64_const(2.0);
+    hc.local_get(l_ch);
+    hc.local_get(l_sh);
+    hc.local_get(l_z);
+    hc.u8(kOpF64Sub);
+    hc.u8(kOpF64Sub);
+    hc.local_get(p_x);
+    hc.f64_const(0.5);
+    hc.u8(kOpF64Mul);
+    hc.local_get(l_z);
+    hc.u8(kOpF64Sub);
+    hc.u8(kOpF64Add);
+    hc.u8(kOpF64Mul);
+    hc.u8(kOpEnd);
+    helper_fn_idx[static_cast<size_t>(HelperId::TwoSumVal)] =
+        next_fn_idx + static_cast<uint32_t>(funcs.size());
+    funcs.push_back(std::move(helper));
+  }
+
+  if (next_fn_idx + funcs.size() >= 16384) {
+    res.reason = "too many functions in emitted WASM module";
+    return res;
+  }
+
+  auto patch_u32_2byte = [](std::vector<uint8_t>& bytes, size_t off,
+                            uint32_t val) {
+    bytes[off] = static_cast<uint8_t>((val & 0x7fu) | 0x80u);
+    bytes[off + 1] = static_cast<uint8_t>((val >> 7) & 0x7fu);
+  };
   for (auto& ef : funcs) {
     for (const auto& [off, id] : ef.call_fixups) {
       ef.code.bytes[off] =
           static_cast<uint8_t>(import_fn_idx[static_cast<size_t>(id)]);
+    }
+    for (const auto& [off, hid] : ef.helper_fixups) {
+      patch_u32_2byte(ef.code.bytes, off,
+                      helper_fn_idx[static_cast<size_t>(hid)]);
     }
   }
 
@@ -5679,8 +7531,12 @@ WasmEmitResult emit_stanlir_wasm(const Module& m, const WasmEmitOptions& opts) {
   // 4. Export Section
   {
     WasmBuf sec;
-    sec.u32(static_cast<uint32_t>(funcs.size()));
+    uint32_t n_exports = 0;
+    for (const auto& ef : funcs)
+      if (!ef.export_name.empty()) ++n_exports;
+    sec.u32(n_exports);
     for (size_t i = 0; i < funcs.size(); ++i) {
+      if (funcs[i].export_name.empty()) continue;
       sec.str(funcs[i].export_name);
       sec.u8(0x00);
       sec.u32(next_fn_idx + static_cast<uint32_t>(i));
@@ -5946,10 +7802,112 @@ int32_t stanli_wasm_call_kernel(stanli::ir::WasmExecCtx* ctx, uint32_t fn_idx,
     if (ctx) ctx->status = 1;
     return 1;
   }
+  const auto& m = *static_cast<const stanli::ir::Module*>(f->module);
+  const stanli::ir::Op op = m.op(stanli::ir::OpId{op_idx});
+  // Direct fast path for normal scratchless, static-length CallKernel ops
+  // (avoids full WasmExecCtx<->IrFrame sync and the large interpret_op switch).
+  if (op.kind == stanli::ir::OpKind::CallKernel &&
+      !(op.flags & stanli::ir::kCompensated) &&
+      op.sub <
+          static_cast<uint16_t>(stanli::ir::KernelCall::DensityBackwardPop) &&
+      op.aux < m.sites.size()) {
+    const stanli::ir::KernelSite& site = m.sites[op.aux];
+    if (site.udata == nullptr && site.dyn_lengths == 0 &&
+        site.scratch_len == 0) {
+      stanli::KernelCtx& kc = f->ctxs[op.aux];
+      kc.variant = site.variant;
+      kc.idata = site.idata.empty() ? nullptr : site.idata.data();
+      kc.n_idata = static_cast<int64_t>(site.idata.size());
+      kc.udata = nullptr;
+      kc.eval_state = f->eval_state;
+      kc.unit_seed =
+          (site.unit_seed ? stanli::kCtxUnitSeed : 0) |
+          ((op.flags & stanli::ir::kAdjOverwrite) ? stanli::kCtxAdjOverwrite
+                                                  : 0);
+      kc.state = f->states ? f->states[op.aux] : nullptr;
+      kc.dyn_lengths = 0;
+      kc.dyn_extent_in = -1;
+      kc.dyn_capacity = 0;
+      kc.scratch = nullptr;
+      const auto call = static_cast<stanli::ir::KernelCall>(op.sub);
+      const bool backward = call == stanli::ir::KernelCall::BackwardPop ||
+                            call == stanli::ir::KernelCall::BackwardRead;
+      auto V = [&](stanli::ir::ValueId v) -> double* {
+        return f->vals + m.val_offset[v.v];
+      };
+      auto L = [&](stanli::ir::ValueId v) -> int64_t {
+        return m.types[v.v].size();
+      };
+      int32_t rc = 0;
+      if (!backward) {
+        const int n = op.n_in;
+        for (int k = 0; k < n; ++k) {
+          const stanli::ir::ValueId iv = m.in(op, k);
+          kc.in[k] = stanli::Desc{V(iv), L(iv)};
+        }
+        kc.n_in = n;
+        const stanli::ir::ValueId o0 = m.out(op, 0);
+        kc.out = stanli::Desc{V(o0), L(o0)};
+        if (op.n_out > 1) {
+          const stanli::ir::ValueId o1 = m.out(op, 1);
+          kc.out2 = stanli::Desc{V(o1), L(o1)};
+        } else {
+          kc.out2 = stanli::Desc{nullptr, 0};
+        }
+        kc.out_adj = 0.0;
+        kc.out_adj_vec = stanli::Desc{nullptr, 0};
+        kc.out2_adj = 0.0;
+        rc = stanli_ir_call(&kc, site.forward, f);
+      } else {
+        const stanli::ir::Function& fn = m.functions[fn_idx];
+        auto has_cell = [&](stanli::ir::ValueId v) {
+          return v.v < fn.val_to_adj_cell.size() &&
+                 fn.val_to_adj_cell[v.v] != stanli::ir::kNone;
+        };
+        auto C = [&](stanli::ir::ValueId v) -> double* {
+          return f->adj + fn.adj_cell_offset[fn.val_to_adj_cell[v.v]];
+        };
+        const int n = op.law;
+        const int k_out = (op.n_in - 2 * n) / 2;
+        for (int k = 0; k < n; ++k) {
+          const stanli::ir::ValueId orig = m.in(op, k);
+          const stanli::ir::ValueId val = m.in(op, n + k);
+          kc.in[k] = stanli::Desc{V(val), L(val)};
+          const bool receives =
+              has_cell(orig) && ((site.adjoint_mask >> k) & 1u);
+          kc.in_adj[k] = stanli::Desc{receives ? C(orig) : nullptr, L(orig)};
+        }
+        kc.n_in = n;
+        const stanli::ir::ValueId out0 = m.in(op, 2 * n);
+        const stanli::ir::ValueId val0 = m.in(op, 2 * n + k_out);
+        kc.out = stanli::Desc{V(val0), L(val0)};
+        if (has_cell(out0)) {
+          double* c0 = C(out0);
+          const int64_t l0 = L(out0);
+          kc.out_adj_vec = stanli::Desc{c0, l0};
+          kc.out_adj = l0 > 0 ? c0[0] : 0.0;
+        } else {
+          kc.out_adj_vec = stanli::Desc{nullptr, L(out0)};
+          kc.out_adj = 0.0;
+        }
+        if (k_out > 1) {
+          const stanli::ir::ValueId out1 = m.in(op, 2 * n + 1);
+          const stanli::ir::ValueId val1 = m.in(op, 2 * n + k_out + 1);
+          kc.out2 = stanli::Desc{V(val1), L(val1)};
+          kc.out2_adj = has_cell(out1) && L(out1) > 0 ? C(out1)[0] : 0.0;
+        } else {
+          kc.out2 = stanli::Desc{nullptr, 0};
+          kc.out2_adj = 0.0;
+        }
+        rc = stanli_ir_call(&kc, site.backward, f);
+      }
+      if (rc != 0) ctx->status = 1;
+      return rc;
+    }
+  }
 #if defined(__EMSCRIPTEN__)
   stanli::ir::sync_wasm_ctx_to_frame(*ctx, f);
 #endif
-  const auto& m = *static_cast<const stanli::ir::Module*>(f->module);
   const int32_t rc =
       stanli::ir::interpret_op(m, fn_idx, *f, stanli::ir::OpId{op_idx});
 #if defined(__EMSCRIPTEN__)

@@ -6548,13 +6548,10 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
 }  // namespace
 
 // Prunes top-level additive sub-expressions from scalar F64 `result` over the
-// ops emitted in `b.current_region()` from `start_op` onward.
-// - DropIfDisjoint: drops finite pure terms with (dep & mask) == 0.
-//   Used for Stage::Data propto pruning (mask = active formal bits) and for
-//   loop split (mask = non-scalar formal bits).
-// - DropIfTouches: drops terms with (dep & mask) != 0.
-//   Used for once split (mask = non-scalar formal bits).
-// Returns invalid ValueId{} if all additive terms were pruned (meaning 0.0).
+// ops emitted in `b.current_region()` from `start_op` onward: drops the
+// finite pure terms with (dep & mask) == 0, for Stage::Data propto pruning
+// (mask = the active formals' bits). Returns invalid ValueId{} if all
+// additive terms were pruned (meaning 0.0).
 ValueId prune_additive_terms(
     Module& m, Builder& b, size_t start_op, ValueId result,
     const std::vector<std::pair<ValueId, uint32_t>>& seed_deps, uint32_t mask,
@@ -7166,29 +7163,16 @@ ValueId Lowerer::stdlib_part(const mir::FunDef& f, const StdlibPartCall& call) {
   if (f.results.empty()) return ValueId{};
   if (!out) refuse(f.name + " returned no value");
   ValueId res = materialize(*out);
-  if ((call.propto || call.split_mode != 0) && m_.type(res).size() == 1 &&
+  if (call.propto && m_.type(res).size() == 1 &&
       m_.type(res).elem == Elem::F64) {
     std::vector<std::pair<ValueId, uint32_t>> seed_deps;
     for (size_t k = 0; k < args.size() && k < 32; ++k) {
       if (args[k].v.valid()) seed_deps.push_back({args[k].v, 1u << k});
       if (call.args[k].valid()) seed_deps.push_back({call.args[k], 1u << k});
     }
-    if (call.propto) {
-      res =
-          prune_additive_terms(m_, b_, start_op, res, seed_deps, call.autodiff,
+    res = prune_additive_terms(m_, b_, start_op, res, seed_deps, call.autodiff,
                                AdditivePruneMode::DropIfDisjoint);
-      if (!res.valid()) return b_.constant(0.0);
-    }
-    if (call.split_mode != 0) {
-      const uint32_t all_bits = (1u << args.size()) - 1u;
-      const uint32_t vec_mask = all_bits & ~call.split_scalars;
-      const AdditivePruneMode smode = call.split_mode == 1
-                                          ? AdditivePruneMode::DropIfTouches
-                                          : AdditivePruneMode::DropIfDisjoint;
-      res = prune_additive_terms(m_, b_, start_op, res, seed_deps, vec_mask,
-                                 smode);
-      if (!res.valid()) return b_.constant(0.0);
-    }
+    if (!res.valid()) return b_.constant(0.0);
   }
   return res;
 }
@@ -7306,15 +7290,11 @@ std::optional<Val> Lowerer::custom_vjp_call(const mir::FunDef& f,
     any_var = any_var || vars[k];
   }
   if (!any_var) return std::nullopt;
-  // A solver differentiates its callback with its own AD, which cannot run
-  // a pullback. Differentiating the primal instead would give f different
-  // derivatives in different places.
-  if (m_.functions[fn_].role == FunctionRole::Callback) {
-    // Lowerer::call does not inline a stdlib function that reaches @vjp
-    // in a callback (stdlib_reaches_vjp): it calls Stan Math's function,
-    // for the reason that its comment gives. So a stdlib @vjp is not
-    // expected here, and this return is only a fallback.
-    if (stdlib_depth_ > 0) return std::nullopt;
+  // A user @vjp stays refused in a solver callback. A stdlib density that
+  // reaches @vjp (normal_lcdf, std_normal_lcdf) is inlined there like any
+  // other call, and the callback's reverse sweeps run its pullback, so it
+  // keeps Stan Math's derivative (test_stdlib_custom_vjp's ODE case).
+  if (m_.functions[fn_].role == FunctionRole::Callback && stdlib_depth_ == 0) {
     refuse("@vjp function '" + f.name +
            "' is not supported inside solver callbacks");
   }
@@ -9379,6 +9359,10 @@ std::shared_ptr<StanLirProgram> finish_program(std::shared_ptr<Module> m,
                                                bool multi_sweep,
                                                bool fma = true,
                                                bool joint = false) {
+  // A stdlib density has no kernel: every program inlines its calls,
+  // including the programs (solver callbacks, islands) that run no model
+  // pipeline. For a model's programs the pipeline has inlined them already.
+  pass_inline_stdlib_densities(*m, fn, PassOptions{});
   auto p = std::make_shared<StanLirProgram>();
   p->plain_fn = fn;
   p->multi_sweep = multi_sweep;

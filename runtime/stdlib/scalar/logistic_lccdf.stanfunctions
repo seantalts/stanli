@@ -8,8 +8,6 @@ real logistic_lccdf(real y, real mu, real sigma) {
   if (y == positive_infinity()) return negative_infinity();
   real y_safe = is_inf(y) ? 0.0 : y;
   real z = (y_safe - mu) / sigma;
-  real neg_z = -z;
-  real neg_abs = z < 0.0 ? z : neg_z;
-  real val = (z < 0.0 ? 0.0 : neg_z) - log1p(exp(neg_abs));
+  real val = -log1p_exp(z);
   return is_inf(y) ? 0.0 : val;
 }

@@ -965,12 +965,9 @@ MirInterp::Value MirInterp::density_eval(const mir::Expr& e,
         AllIntegerMode::of(plan.variant).propto))};
     return result;
   }
-  // A stdlib density runs its Stan function, unless propto drops terms or
-  // the call is elementwise: its kernel handles those.
+  // A stdlib density has no kernel: it runs its Stan function.
   if (const StdlibDensity* sd = stdlib_density(spec.opcode)) {
-    const DensityMode mode = DensityMode::of(plan.variant);
-    if (!mode.elementwise && !mode.propto)
-      return stdlib_density_eval(e, *sd, values);
+    return stdlib_density_eval(e, *sd, values);
   }
   if (plan.empty_result) {
     Value result;
@@ -1091,22 +1088,27 @@ MirInterp::Value MirInterp::stdlib_density_eval(
     }
   };
 
+  // propto drops the terms that read no autodiff argument, and with none
+  // among the real arguments Stan Math returns 0 before the support.
+  uint32_t active = 0;
+  for (size_t k = 0; k < n_args && k < 32; ++k)
+    if (arg_types[k]) active |= 1u << k;
+  const bool drop = !d.no_propto && propto(e);
+  const bool keep = !drop || (active & d.propto_args) != 0;
   const double empty_val = d.multiplicative ? 1.0 : 0.0;
-  if (d.order == StdlibDensity::Order::First) {
+  const auto value = [](double x) {
+    Value r;
+    r.r = {x};
+    return r;
+  };
+  if (d.order == StdlibDensity::Order::First) run_checks();
+  if (any_empty) return value(empty_val);
+  if (d.order == StdlibDensity::Order::AfterEmpty ||
+      (d.order == StdlibDensity::Order::AfterBoth && keep))
     run_checks();
-    if (any_empty) {
-      Value r;
-      r.r = {empty_val};
-      return r;
-    }
-  } else {
-    if (any_empty) {
-      Value r;
-      r.r = {empty_val};
-      return r;
-    }
-    run_checks();
-  }
+  if (!keep) return value(0.0);
+  const mir::FunDef& terms =
+      drop ? stdlib_density_propto_terms(d, active) : d.terms;
 
   sub.stdlib_any_empty_ = false;
   sub.stdlib_idx_ = 0;
@@ -1138,7 +1140,7 @@ MirInterp::Value MirInterp::stdlib_density_eval(
     targs.reserve(n_args);
     for (size_t k = 0; k < n_args; ++k)
       targs.push_back(make_scalar_arg(k, idx));
-    std::vector<Value> out = sub.invoke(d.terms, std::move(targs), arg_types);
+    std::vector<Value> out = sub.invoke(terms, std::move(targs), arg_types);
     if (out.empty() || out[0].r.empty())
       fail(e.name + " returned no value", e.raw);
     if (d.multiplicative)
@@ -1152,6 +1154,10 @@ MirInterp::Value MirInterp::stdlib_density_eval(
 }
 
 std::optional<MirInterp::Value> MirInterp::stdlib_call(const mir::Expr& e) {
+  // A density runs through density_eval (stdlib_density_eval), which
+  // applies propto, as the lowering keeps it a kernel call until
+  // pass_inline_stdlib_densities.
+  if (stdlib_density_name(e.name)) return std::nullopt;
   std::vector<mir::UnsizedView> views;
   for (const mir::Expr& a : e.args) views.push_back(a.unsized);
   bool elementwise = false;

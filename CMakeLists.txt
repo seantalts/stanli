@@ -166,28 +166,6 @@ if(NOT EMSCRIPTEN AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     APPEND PROPERTY COMPILE_OPTIONS -fmath-errno)
 endif()
 
-# The standard-library density kernels run each element's terms over a
-# block of lanes, with selects where a rule picks (the pullback of abs, a
-# support). GCC's default -ftrapping-math keeps it from if-converting a
-# select whose arms are floating-point arithmetic, so such a loop stays
-# scalar; clang ignores FP exceptions by default. Nothing reads the
-# exception flags, and the values do not change.
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-  set_property(SOURCE
-    runtime/kernels/stdlib_densities.cpp
-    runtime/kernels/stdlib_densities_b.cpp
-    runtime/kernels/stdlib_densities_lpmf.cpp
-    runtime/kernels/stdlib_densities_cdf_a.cpp
-    runtime/kernels/stdlib_densities_cdf_b.cpp
-    APPEND PROPERTY COMPILE_OPTIONS -fno-trapping-math)
-  # GCC synthesizes glibc sincos() from separate cos()+sin() calls in
-  # von_mises_lpdf block loops while emitting separate cos/sin in scalar paths;
-  # on glibc 2.28 (manylinux_2_28) sincos() differs by 1 ULP from cos()/sin(),
-  # breaking bitwise tile-vs-scalar parity in test_tile_calls.
-  set_property(SOURCE runtime/kernels/stdlib_densities.cpp
-    APPEND PROPERTY COMPILE_OPTIONS -fno-builtin-sin -fno-builtin-cos)
-endif()
-
 # normal, cauchy, student_t, lognormal, beta, gamma and ordered_logistic
 # (shared cutpoints) have fused kernels (runtime/kernels/density_fused.cpp).
 # With this option ON the Stan Math instantiations they replace stay compiled,
@@ -499,11 +477,6 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/glm_kernels.cpp
   runtime/kernels/fused_glm_gather.cpp
   runtime/kernels/densities_cdf_a.cpp
-  runtime/kernels/stdlib_densities.cpp
-  runtime/kernels/stdlib_densities_b.cpp
-  runtime/kernels/stdlib_densities_lpmf.cpp
-  runtime/kernels/stdlib_densities_cdf_a.cpp
-  runtime/kernels/stdlib_densities_cdf_b.cpp
   runtime/kernels/probability_fns.cpp
   runtime/kernels/matrix_fns.cpp
   runtime/kernels/dlm_obs.cpp
@@ -599,6 +572,36 @@ else()
     runtime/src/stanlir_profile.cpp
     runtime/src/stanlir_reroll.cpp
     PROPERTIES COMPILE_OPTIONS "-Werror=switch;-Werror=switch-enum")
+endif()
+if(EMSCRIPTEN)
+  # One-shot MIR/StanLIR compiler passes and the fallback interpreter do not
+  # run in the steady-state WASM JIT gradient loop. Compiling them at -Oz
+  # shrinks stanli.wasm significantly and keeps their loop bodies compact so
+  # model prep does not flood V8's background TurboFan tier-up queue ahead of
+  # the JIT-emitted gradient module.
+  set_property(SOURCE
+    runtime/src/stanlir_ad.cpp
+    runtime/src/stanlir_passes.cpp
+    runtime/src/stanlir_lower_mir.cpp
+    runtime/src/stanlir_stdlib_inline.cpp
+    runtime/src/stanlir_block_plan.cpp
+    runtime/src/stanlir_wasm_emit.cpp
+    runtime/src/stanlir_verify.cpp
+    runtime/src/stanlir_pipeline.cpp
+    runtime/src/stanlir_fuse_glm.cpp
+    runtime/src/stanlir_reroll.cpp
+    runtime/src/stanlir_stage.cpp
+    runtime/src/stanlir_core.cpp
+    runtime/src/stanlir_builder.cpp
+    runtime/src/stanlir_interp.cpp
+    runtime/src/lower.cpp
+    runtime/src/lower_direct.cpp
+    runtime/src/mir_reader.cpp
+    runtime/src/mir_decode.cpp
+    runtime/src/portable_mir_reader.cpp
+    runtime/src/mir_interp.cpp
+    runtime/src/init_interp.cpp
+    APPEND PROPERTY COMPILE_OPTIONS -Oz)
 endif()
 if(NOT EMSCRIPTEN)
   list(APPEND STANLI_RUNTIME_SOURCES runtime/src/bridgestan_abi.cpp)
@@ -1797,6 +1800,8 @@ if(NOT EMSCRIPTEN)
   endif()
 endif()
 stanli_embed_stanc(test_stanlir_wasm_emit)
+# The end-to-end cases of pass_sink_target_add_twosum compile Stan source.
+stanli_embed_stanc(test_stanlir_passes)
 # Pure StanLIR IR unit test: links stanli_ir without heavy Stan Math kernels,
 # SUNDIALS, MIR fixtures or the Stan Math test PCH.
 add_executable(test_stanlir_stage tests/test_stanlir_stage.cpp)
@@ -2334,9 +2339,6 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME test_stanc3_good_harness
            COMMAND ${Python3_EXECUTABLE} tests/test_stanc3_good.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME test_gen_stdlib
-           COMMAND ${Python3_EXECUTABLE} tests/test_gen_stdlib.py
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_interp_oracle
            COMMAND ${Python3_EXECUTABLE} tools/check_interp.py
                    --check $<TARGET_FILE:stanli_check> --jobs 4
@@ -2369,51 +2371,20 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME test_ir_schema_generated
            COMMAND ${Python3_EXECUTABLE} tools/ir_schema/gen_ir.py --check
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  # The committed C++ of the standard-library densities (runtime/stdlib/gen)
-  # is what this build's pipeline emits from runtime/stdlib/*.stan.
-  # The emitter lowers each family with stanli-compile built beside
-  # the embedded object. The generated text is the same on every platform,
-  # so the builds that have the CLI check it; Windows does not run this.
+  # The Stan functions of runtime/stdlib, whose portable MIR the build
+  # embeds as it is (runtime/stdlib/gen), compiled by the stanli-compile
+  # built beside the embedded object. The generated text is the same on
+  # every platform, so the builds that have the CLI check it; Windows does
+  # not run this.
   if(STANLI_EMBED_OBJECT AND NOT WIN32)
-    add_test(NAME test_stdlib_generated
-             COMMAND ${Python3_EXECUTABLE} tools/stdlib_emit/gen_stdlib.py
-                     ${CMAKE_BINARY_DIR} --check
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     get_filename_component(_stanli_embed_dir "${STANLI_EMBED_OBJECT}"
                            DIRECTORY)
-    set_tests_properties(test_stdlib_generated PROPERTIES ENVIRONMENT
-      "STANLI_COMPILE=${_stanli_embed_dir}/stanli-compile")
-    # The same for the Stan functions of runtime/stdlib, whose portable MIR
-    # the build embeds as it is (runtime/stdlib/gen).
     add_test(NAME test_stdlib_mir_generated
              COMMAND ${Python3_EXECUTABLE}
                      tools/stdlib_emit/gen_stdlib_mir.py --check
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(test_stdlib_mir_generated PROPERTIES ENVIRONMENT
       "STANLI_COMPILE=${_stanli_embed_dir}/stanli-compile")
-    if(STANLI_STAN_DENSITY_ORACLE)
-      # The driver links what a stanli_add_test executable links. The
-      # shipped libstanli hides the internal symbols that the driver calls.
-      set(_core_cpp_link $<TARGET_OBJECTS:stanli_tbb_stub>
-          -Wl,-rpath,$<TARGET_FILE_DIR:${STANLI_TEST_RUNTIME_TARGET}>
-          $<TARGET_FILE:${STANLI_TEST_RUNTIME_TARGET}>)
-      if(NOT STANLI_TEST_RUNTIME_TARGET STREQUAL "stanli_test_runtime")
-        list(APPEND _core_cpp_link $<TARGET_FILE:sundials>)
-        if(STANLI_ENABLE_JIT)
-          list(APPEND _core_cpp_link $<TARGET_FILE:stanli_jit>)
-        endif()
-        if(STANLI_ACCELERATE)
-          list(APPEND _core_cpp_link -Wl,-framework,Accelerate)
-        endif()
-      endif()
-      add_test(NAME test_core_cpp_printer
-               COMMAND ${Python3_EXECUTABLE} tools/stdlib_emit/test_core_cpp_printer.py
-                       ${CMAKE_BINARY_DIR} ${_core_cpp_link} -lpthread -ldl -lm
-               WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-      set_tests_properties(test_core_cpp_printer PROPERTIES
-        LABELS "stan_math_oracle"
-        ENVIRONMENT "STANLI_COMPILE=${_stanli_embed_dir}/stanli-compile;CXX=${CMAKE_CXX_COMPILER}")
-    endif()
   endif()
   add_test(NAME test_check_interp
            COMMAND ${Python3_EXECUTABLE} tests/test_check_interp.py

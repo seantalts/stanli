@@ -518,6 +518,22 @@ impl Builder {
             }
             u32_(w, p.proven_indirect_adj_idx.len() as u32);
             p.proven_indirect_adj_idx.iter().for_each(|&v| u32_(w, v));
+            u32_(w, p.arm_guards.len() as u32);
+            for g in &p.arm_guards {
+                u32_(w, g.cond);
+                w.push(u8::from(g.when_true));
+                u32_(w, g.finite.len() as u32);
+                g.finite.iter().for_each(|&v| u32_(w, v));
+            }
+            u32_(w, p.arm_skips.len() as u32);
+            for s in &p.arm_skips {
+                u32_(w, s.op_idx);
+                u32_(w, s.guard);
+                w.push(s.fill_mask);
+                for &f in &s.fill {
+                    w.extend_from_slice(&f.to_le_bytes());
+                }
+            }
         }
     }
 

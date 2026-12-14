@@ -23,7 +23,15 @@
 
 stanc_js_ctx <- new.env(parent = emptyenv())
 
-stan_include_paths <- function(include_paths = NULL, file = NULL) {
+# The directories that compilation searches: none when the code has no
+# #include and the caller named none, else include_paths followed by the
+# directory of `file` (or the working directory).
+resolve_include_paths <- function(code, include_paths = NULL, file = NULL) {
+  # "" stays valid so that the compiler can warn about an empty model.
+  if (!is.character(code) || length(code) != 1L || is.na(code))
+    stop("code must be a single string of Stan source", call. = FALSE)
+  if (is.null(include_paths) && !grepl("#include", code, fixed = TRUE))
+    return(character())
   if (is.null(include_paths)) include_paths <- character()
   if (!is.character(include_paths) || anyNA(include_paths) ||
       any(!nzchar(include_paths)))
@@ -110,41 +118,44 @@ default_js_engine <- function(
        call. = FALSE)
 }
 
-# Takes the request as one JSON string and returns the outcome as one JSON
-# string, so that neither engine's conversion of R values is involved. The
-# export is looked up on every call.
-js_compile_wrapper <- "globalThis.__stanli_r_compile = function (request) {
-  var q = JSON.parse(request);
-  function exported(name) {
-    if (Object.prototype.hasOwnProperty.call(globalThis, name))
-      return {present: true, value: globalThis[name]};
-    var common = globalThis.module && globalThis.module.exports;
-    if (common && Object.prototype.hasOwnProperty.call(common, name))
-      return {present: true, value: common[name]};
-    return {present: false, value: null};
-  }
-  var name = 'stanli_compile';
-  var found = exported(name);
-  if (!found.present)
-    return JSON.stringify({e: 'no stanli_compile() export',
-                           c: 'JavaScript compiler'});
-  var compile = found.value;
-  if (typeof compile !== 'function')
-    return JSON.stringify({e: 'export is not a function', c: name});
+# __stanli_invoke() calls the stanli_compile() export, looked up on every
+# call, and returns {ok, result, warnings} or {ok: false, error}. It is ES5 so
+# that every engine runs it; the V8/QuickJSR and webR adapters below differ
+# only in how the request and the outcome travel.
+js_compile_core <- "function __stanli_invoke(name, src, includes, file) {
+  var fn = 'stanli_compile', g = globalThis, compile;
+  var has = Object.prototype.hasOwnProperty, common;
+  if (has.call(g, fn)) compile = g[fn];
+  else if ((common = g.module && g.module.exports) && has.call(common, fn))
+    compile = common[fn];
+  else return {ok: false,
+               error: 'JavaScript compiler: no stanli_compile() export'};
+  function fail(message) { return {ok: false, error: fn + ': ' + message}; }
+  if (typeof compile !== 'function') return fail('export is not a function');
   try {
-    var r = q.named ? compile(q.name, q.src, q.includes, q.file)
-                    : compile(q.name, q.src, q.includes);
+    var r = file === null ? compile(name, src, includes)
+                          : compile(name, src, includes, file);
     if (!r || typeof r !== 'object')
-      return JSON.stringify({e: 'compiler returned no result object', c: name});
-    if (r.errors) return JSON.stringify({e: String(r.errors), c: name});
-    if (typeof r.result === 'undefined')
-      return JSON.stringify({e: 'compiler returned no MIR', c: name});
-    return JSON.stringify({r: String(r.result), c: name,
-                           w: (r.warnings || []).map(String)});
+      return fail('compiler returned no result object');
+    if (r.errors) return fail(String(r.errors));
+    if (typeof r.result === 'undefined') return fail('compiler returned no MIR');
+    return {ok: true, result: String(r.result),
+            warnings: (r.warnings || []).map(String)};
   } catch (e) {
-    return JSON.stringify({e: String(e), c: name});
+    return fail(String(e));
   }
-};"
+}"
+
+# Takes the request as one JSON string and returns the outcome as one JSON
+# string, so that neither engine's conversion of R values is involved.
+js_compile_wrapper <- paste0("globalThis.__stanli_r_compile = (function () {
+", js_compile_core, "
+  return function (request) {
+    var q = JSON.parse(request);
+    return JSON.stringify(__stanli_invoke(q.name, q.src, q.includes,
+                                          q.named ? q.file : null));
+  };
+})();")
 
 # Defines the wrapper in ctx, a context of the given engine, and caches the
 # function that calls it as the session's compiler for that engine.
@@ -187,10 +198,9 @@ mir_from_js <- function(code, name = "stanli_model", include_paths = character()
     auto_unbox = TRUE)
   out <- compile(as.character(request))
   parsed <- jsonlite::fromJSON(out, simplifyVector = TRUE)
-  if (!is.null(parsed$e))
-    stop(parsed$c, ": ", paste(parsed$e, collapse = "\n"), call. = FALSE)
-  warn_compiler(parsed$w)
-  parsed$r
+  if (!isTRUE(parsed$ok)) stop(parsed$error, call. = FALSE)
+  warn_compiler(parsed$warnings)
+  parsed$result
 }
 
 # The stanli-compile executable beside the runtime, or NULL. It is only
@@ -341,53 +351,31 @@ mir_from_webr <- function(eval_js, code, name = "stanli_model",
     sprintf("includes[%s] = Module.FS.readFile(%s, {encoding: 'utf8'});",
             js_string_literal(name), js_string_literal(path))
   }, character(1))
-  src_js <- js_string_literal(src)
-  name_js <- js_string_literal(name)
-  mirf_js <- js_string_literal(mirf)
-  file_js <- if (is.null(file)) "null" else js_string_literal(file)
-  # The script leaves its outcome in globalThis.__stanli_webr and returns
-  # whether compilation failed; the error and each warning are then read as
-  # separate values, since eval_js converts only scalars.
-  failed <- eval_js(sprintf("(() => {
-    const done = (error, warnings) => {
-      globalThis.__stanli_webr = {failed: error !== null, error: error,
-                                  warnings: warnings};
-      return error !== null;
-    };
-    const src = Module.FS.readFile(%s, {encoding: 'utf8'});
-    const includes = Object.create(null);
+  # The script leaves __stanli_invoke()'s outcome in globalThis.__stanli_webr
+  # and returns whether compilation failed; the error and each warning are
+  # then read as separate values, since eval_js converts only scalars. The
+  # core travels with every script, so no earlier evaluation is assumed.
+  failed <- eval_js(sprintf("(function () {
     %s
-    function exported(name) {
-      if (Object.prototype.hasOwnProperty.call(globalThis, name))
-        return {present: true, value: globalThis[name]};
-      const common = globalThis.module && globalThis.module.exports;
-      if (common && Object.prototype.hasOwnProperty.call(common, name))
-        return {present: true, value: common[name]};
-      return {present: false, value: null};
+    var src = Module.FS.readFile(%s, {encoding: 'utf8'});
+    var includes = Object.create(null);
+    %s
+    var o = __stanli_invoke(%s, src, includes, %s);
+    if (o.ok) {
+      try {
+        Module.FS.writeFile(%s, o.result);
+      } catch (e) {
+        o = {ok: false, error: 'stanli_compile: could not write the MIR: ' +
+                               String(e)};
+      }
     }
-    const name = 'stanli_compile';
-    const found = exported(name);
-    if (!found.present)
-      return done('JavaScript compiler: no stanli_compile() export', []);
-    const compile = found.value;
-    if (typeof compile !== 'function')
-      return done(name + ': export is not a function', []);
-    const file = %s;
-    try {
-      const r = file === null ? compile(%s, src, includes)
-                              : compile(%s, src, includes, file);
-      if (!r || typeof r !== 'object')
-        return done(name + ': compiler returned no result object', []);
-      if (r.errors) return done(name + ': ' + String(r.errors), []);
-      if (typeof r.result === 'undefined')
-        return done(name + ': compiler returned no MIR', []);
-      Module.FS.writeFile(%s, String(r.result));
-      return done(null, (r.warnings || []).map(String));
-    } catch (e) {
-      return done(name + ': ' + String(e), []);
-    }
-  })()", src_js, paste(include_js, collapse = "\n"),
-    file_js, name_js, name_js, mirf_js))
+    o.result = null;
+    globalThis.__stanli_webr = o;
+    return !o.ok;
+  })()", js_compile_core, js_string_literal(src),
+    paste(include_js, collapse = "\n"), js_string_literal(name),
+    if (is.null(file)) "null" else js_string_literal(file),
+    js_string_literal(mirf)))
   # V8 hands every value back as a string, webR as the R scalar.
   if (isTRUE(as.logical(failed)))
     stop(eval_js("globalThis.__stanli_webr.error"), call. = FALSE)

@@ -21,11 +21,34 @@ inline void pow_rule(uint8_t law, double t, double va, double vb, double vd,
     return;
   }
   const double m = t * vd;
-  if (std::fabs(vd) < std::numeric_limits<double>::min() && va > 0.0 &&
-      va < 1.0 && std::isfinite(vb)) {
+  // t * b * pow(a, b - 1) directly when y or a nonzero t * y is subnormal:
+  // m * b / a would underflow first, though the partial need not (a seed of
+  // 1e-200 at a = y = 1e-200 has the partial 1e-200, not 0).
+  const bool tiny =
+      std::fabs(vd) < std::numeric_limits<double>::min() ||
+      (t != 0.0 && std::fabs(m) < std::numeric_limits<double>::min());
+  if (tiny && va > 0.0 && va < 1.0 && std::isfinite(vb)) {
     const double p = std::pow(va, vb - 1.0);
-    const double bp = vb * p;
-    adj_a += std::isfinite(bp) ? t * bp : (t * p) * vb;
+    if (std::isfinite(p)) {
+      const double bp = vb * p;
+      adj_a += std::isfinite(bp) ? t * bp : (t * p) * vb;
+    } else if (vb == 0.0) {
+      // The partial of pow(a, 0) is 0, though pow(a, -1) overflows for a
+      // subnormal a (0 * inf would be NaN).
+      adj_a += t * vb;
+    } else {
+      // pow(a, b - 1) overflows for a subnormal a, though t * b times it
+      // need not (t = 1e-320 at a = 2^-1074, b = 0.01 gives about 0.013).
+      // Split it into two equal factors q and scale t and b by one each.
+      // Here t * y is subnormal and pow(a, b - 1) overflows, so a < 2^-972,
+      // |t| < 2^-971, |b| < 0.054 and q lies in [2^512, 2^566]. Then t * q
+      // and b * q are both normal or zero, and their product underflows or
+      // overflows only when the partial does. Applying b to t * q first
+      // would underflow: t = 1e-320, b = 1e-200 gives (t * q) * b of about
+      // 2e-359, where the partial is about 2.024e-197.
+      const double q = std::pow(va, 0.5 * (vb - 1.0));
+      adj_a += (t * q) * (vb * q);
+    }
   } else {
     adj_a += m * vb / va;
   }

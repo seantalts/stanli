@@ -12,8 +12,9 @@ real beta_binomial_lpmf(int n, int N, real alpha, real beta) {
   real lp = 0;
   lp += lchoose(N, n);
   // Keep the lbeta subtraction inside each element to avoid N-fold
-  // cancellation when alpha, beta are large; gen_stdlib still hoists
-  // lbeta(alpha, beta) into pre[] when alpha, beta are scalar.
+  // cancellation when alpha, beta are large; LICM still hoists
+  // lbeta(alpha, beta) out of a vectorized call's loop when alpha, beta are
+  // scalar.
   lp += lbeta(n + alpha, N - n + beta) - lbeta(alpha, beta);
   return lp;
 }

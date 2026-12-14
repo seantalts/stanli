@@ -6,9 +6,38 @@ real von_mises_lpdf(real y, real mu, real kappa) {
   check_nonnegative("von_mises_lpdf", "Scale parameter", kappa);
   check_finite("von_mises_lpdf", "Scale parameter", kappa);
   if (any_empty()) return 0;
+  // For kappa >= 7.75, kappa cos(mu - y) - log(I_0(kappa)) is
+  // kappa (cos(mu - y) - 1) - (log(I_0(kappa)) - kappa), so that the two
+  // terms do not cancel at large kappa. Each arm reads a clamped angle, so
+  // that the arm that is not taken stays finite (runtime/stdlib/README.md).
+  //
+  // The large-kappa term kappa (cos(mu - y) - 1) = -2 kappa sh^2, with
+  // sh = sin((mu - y) / 2), has two forms:
+  // - For |sh| <= 0.25 it is (kappa * sh) * (-2 sh). cos(mu - y) - 1 would
+  //   cancel there. The reverse sweep multiplies the seed by the bounded
+  //   sine before it scales by kappa, so kappa = 1e308 at mu = y gives
+  //   d/dmu = 0, not -2 kappa = -Inf times sh = 0 (NaN). Its largest
+  //   intermediate, 2 |kappa * sh|, is at most kappa / 2.
+  // - For |sh| > 0.25 it is kappa * (cos(mu - y) - 1). Here
+  //   cos(mu - y) - 1 <= -0.125, so it does not cancel, and the reverse
+  //   sweep forms -kappa sin(mu - y), which is at most kappa in magnitude.
+  //   The first form would overflow: at kappa = 1.5e308 and mu - y = pi/2,
+  //   2 kappa sh is about 2.1e308, though d/dmu = -1.5e308.
+  real big = kappa >= 7.75 ? 1.0 : 0.0;
+  real d = mu - y;
+  real d_big = big != 0.0 ? d : 0.0;
+  real d_small = big != 0.0 ? 0.0 : d;
+  real sh = sin(0.5 * d_big);
+  real near = abs(sh) <= 0.25 ? 1.0 : 0.0;
+  real sh_near = near != 0.0 ? sh : 0.0;
+  real d_far = near != 0.0 ? 0.0 : d_big;
+  real c_small = cos(d_small);
   real lp = 0;
-  lp += kappa * cos(mu - y);
+  lp += big != 0.0
+            ? (near != 0.0 ? (kappa * sh_near) * (-2.0 * sh_near)
+                           : kappa * (cos(d_far) - 1.0))
+            : kappa * c_small;
   lp += -1.837877066409345483560659472811235279723;  // -log(2 * pi)
-  lp += -log_modified_bessel_first_kind(0, kappa);
+  lp += -von_mises_log_i0(kappa);
   return lp;
 }

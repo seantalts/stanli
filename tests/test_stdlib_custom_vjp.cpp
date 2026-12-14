@@ -798,12 +798,16 @@ struct OdeRhs {
   }
 };
 
-// A solver differentiates its callback, which would skip a pullback: the
-// callback calls Stan Math's functions, and the gradient is CmdStan's, Stan
-// Math's dncdf included (the derivative of std_normal_lcdf's primal differs
-// from it by up to 6e-5).
+// A solver differentiates its callback with reverse sweeps, so the gradient
+// keeps Stan Math's derivatives, its approximate dncdf included (the
+// derivative of std_normal_lcdf's primal differs from it by up to 6e-5):
+// std_normal_lcdf, a stdlib density, is inlined with its pullback, and
+// log_inv_logit_diff calls Stan Math's function (stdlib_reaches_vjp). Both
+// rk45, which sweeps the right-hand side, and bdf, which also takes its
+// Jacobian.
 void in_solver_callback() {
-  const std::string src = R"(
+  for (const std::string solver : {"rk45", "bdf"}) {
+    const std::string src = R"(
 functions {
   vector rhs(real t, vector y, real th) {
     return [std_normal_lcdf(th * y[1] - 2) + log_inv_logit_diff(th + 3, y[1])]';
@@ -811,26 +815,38 @@ functions {
 }
 parameters { real th; }
 model {
-  array[1] vector[1] ys = ode_rk45_tol(rhs, [0.5]', 0, {0.5}, 1e-10, 1e-10,
+  array[1] vector[1] ys = ode_)" +
+                            solver +
+                            R"(_tol(rhs, [0.5]', 0, {0.5}, 1e-10, 1e-10,
                                        10000, th);
   target += ys[1][1];
 }
 )";
-  const std::string mir = stanc("ode_callback", src);
-  for (double th : {0.8, 1.3}) {
-    const Run r = run(mir, "{}", {th});
-    stan::math::nested_rev_autodiff nested;
-    stan::math::var thv = th;
-    Eigen::VectorXd y0(1);
-    y0 << 0.5;
-    const auto ys =
-        stan::math::ode_rk45_tol(OdeRhs{}, y0, 0.0, std::vector<double>{0.5},
-                                 1e-10, 1e-10, 10000, nullptr, thv);
-    stan::math::var lp = ys[0](0);
-    lp.grad();
-    const std::string at = "ODE callback at th = " + std::to_string(th);
-    near(at + ": log density", r.lp, lp.val(), 1e-9);
-    near(at + ": gradient", r.grad[0], thv.adj(), 1e-9);
+    const std::string mir = stanc("ode_callback_" + solver, src);
+    for (double th : {0.8, 1.3}) {
+      const Run r = run(mir, "{}", {th});
+      stan::math::nested_rev_autodiff nested;
+      stan::math::var thv = th;
+      Eigen::VectorXd y0(1);
+      y0 << 0.5;
+      const auto ys = solver == "rk45"
+                          ? stan::math::ode_rk45_tol(
+                                OdeRhs{}, y0, 0.0, std::vector<double>{0.5},
+                                1e-10, 1e-10, 10000, nullptr, thv)
+                          : stan::math::ode_bdf_tol(
+                                OdeRhs{}, y0, 0.0, std::vector<double>{0.5},
+                                1e-10, 1e-10, 10000, nullptr, thv);
+      stan::math::var lp = ys[0](0);
+      lp.grad();
+      const std::string at =
+          "ODE " + solver + " callback at th = " + std::to_string(th);
+      // bdf's Newton iterations at tolerance 1e-10 leave the two solves
+      // 3.8e-9 apart (measured at th = 0.8); losing the pullback would put
+      // the gradient about 6e-6 off.
+      const double tol = solver == "rk45" ? 1e-9 : 1e-8;
+      near(at + ": log density", r.lp, lp.val(), tol);
+      near(at + ": gradient", r.grad[0], thv.adj(), tol);
+    }
   }
 }
 

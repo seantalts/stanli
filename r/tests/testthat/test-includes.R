@@ -79,6 +79,14 @@ test_that("include errors retain filenames and paths do not leak", {
     expect_error(stanli_model(code = "model {}", include_paths = paths), "include_paths")
 })
 
+test_that("include resolution rejects code that is not a single string", {
+  for (code in list(c("model {}", "invalid Stan"), NA_character_, 1L, NULL))
+    expect_error(stanli:::resolve_include_paths(code, character()),
+                 "code must be a single string of Stan source", fixed = TRUE)
+  # The empty model still reaches the compiler, which warns about it.
+  expect_identical(stanli:::resolve_include_paths(""), character())
+})
+
 test_that("the R JavaScript compiler uses Stan's nested include semantics", {
   skip_without_js_compiler()
   f <- include_fixture()

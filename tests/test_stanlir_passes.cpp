@@ -21,6 +21,12 @@
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include "../runtime/src/stanlir_passes_internal.hpp"
+#ifdef STANLI_EMBED_STANC
+#include <stanli/compile.hpp>
+#include <stanli/data.hpp>
+#include <stanli/stanc_result.hpp>
+#include <stanli/stanlir_model_runner.hpp>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -178,6 +184,14 @@ std::unique_ptr<Compiled> compile(const Prog& p, bool native = false,
                                   bool* native_ran = nullptr) {
   auto c = std::make_unique<Compiled>();
   c->m = std::make_unique<Module>(p.m);
+  // A stdlib density has no kernel: every program inlines its calls before
+  // AD. Here that runs with every optimization off, so that a program
+  // written with density calls is the reference for its optimized form.
+  {
+    PassOptions none;
+    none.const_fold = none.licm = none.cse = none.dce = false;
+    pass_inline_stdlib_densities(*c->m, p.fn, none);
+  }
   c->ad = build_reverse_ad(*c->m, p.fn);
   lower_to_core(*c->m);
   c->r = std::make_unique<InterpRunner>(*c->m, c->ad, p.fn);
@@ -1297,8 +1311,10 @@ void test_target_sums_split_and_scale() {
 Prog whole_terms_program() {
   return build([](Builder& b) {
     const ValueId th = b.param(Type::vec(2));
+    // y depends on th, so the variant marks it active.
     KernelSite site;
-    if (!bind_kernel_site(OP_NORMAL_LPDF, 0, {1, 1, 1}, 1, {}, nullptr, &site))
+    if (!bind_kernel_site(OP_NORMAL_LPDF, DensityMode{1, false, false}.byte(),
+                          {1, 1, 1}, 1, {}, nullptr, &site))
       throw std::logic_error("no OP_NORMAL_LPDF kernel");
     const uint32_t s = b.add_site(site);
     auto x = [&](int k) { return b.extract(th, {i32(b, k)}); };
@@ -1547,8 +1563,12 @@ void test_hoist_counted_terms() {
 Prog density_run_program(bool carried) {
   return build([&](Builder& b) {
     const ValueId th = b.param(Type::vec(40));
+    // y, and with `carried` mu, depend on th: the variant marks them active.
     KernelSite site;
-    if (!bind_kernel_site(OP_NORMAL_LPDF, 0, {1, 1, 1}, 1, {}, nullptr, &site))
+    const uint8_t active = carried ? 3u : 1u;
+    if (!bind_kernel_site(OP_NORMAL_LPDF,
+                          DensityMode{active, false, false}.byte(), {1, 1, 1},
+                          1, {}, nullptr, &site))
       throw std::logic_error("no OP_NORMAL_LPDF kernel");
     const uint32_t s = b.add_site(site);
     const ValueId sigma = b.constant(1.5);
@@ -2346,9 +2366,11 @@ void test_vectorize_unrolled_inner_loop() {
       [](Builder& b) {
         const ValueId th = b.param(Type::vec(4));
         const ValueId x = b.data(Type::vec(16), 0);
+        // mu depends on th, so the variant marks it active.
         KernelSite site;
-        if (!bind_kernel_site(OP_NORMAL_LPDF, 0, {1, 1, 1}, 1, {}, nullptr,
-                              &site))
+        if (!bind_kernel_site(OP_NORMAL_LPDF,
+                              DensityMode{2, false, false}.byte(), {1, 1, 1}, 1,
+                              {}, nullptr, &site))
           throw std::logic_error("no OP_NORMAL_LPDF kernel");
         const uint32_t s = b.add_site(site);
         const ValueId a = b.extract(th, {i32(b, 0)});
@@ -2472,9 +2494,11 @@ Prog interleaved_store_program(bool nan_y) {
       [](Builder& b) {
         const ValueId th = b.param(Type::vec(4));
         const ValueId x = b.data(Type::vec(12), 0);
+        // mu and sigma depend on th, so the variant marks them active.
         KernelSite site;
-        if (!bind_kernel_site(OP_NORMAL_LPDF, 0, {1, 1, 1}, 1, {}, nullptr,
-                              &site))
+        if (!bind_kernel_site(OP_NORMAL_LPDF,
+                              DensityMode{6, false, false}.byte(), {1, 1, 1}, 1,
+                              {}, nullptr, &site))
           throw std::logic_error("no OP_NORMAL_LPDF kernel");
         const ValueId sigma = b.extract(th, {i32(b, 3)});
         std::vector<double> zeros(36, 0.0);
@@ -5664,7 +5688,7 @@ void test_div_zero_numerator_partial() {
   }
 }
 
-// target += -log(th0) and target += th1 * log(th0): with cse_regroup the
+// target += -log(th0) and target += th1 * log(th0): with cse_regroup_from 0 the
 // two logs merge into one, whose pullback runs once with the summed seed
 // th1 - 1, which stays finite at th0 = 1e-309 where the two pullbacks
 // (+-1/th0) each overflow; without it (Default) both stay.
@@ -5684,7 +5708,7 @@ void test_cse_regroup() {
   }
   Prog p = before;
   PassOptions o = PassOptions{};
-  o.cse_regroup = true;
+  o.cse_regroup_from = 0;
   run_stanlir_passes(p.m, p.fn, o);
   expect_count("cse_regroup: one log", count(p, OpKind::Unary, UnaryOp::Log),
                1);
@@ -6599,40 +6623,30 @@ void test_inline_stdlib_scalar_and_vector() {
         check_parity(tag + " interp==jit", after, after, f.pts, 0.0, true);
       }
     }
-    // Vector (N > 1, direct TargetAdd): graduated families inline to kForBlock
-    // loops by default; non-graduated families (weibull) stay on their C++
-    // kernel unless inline_all_vec_stdlib is enabled.
+    // Vector (N > 1, direct TargetAdd): every family inlines to a checked
+    // loop.
     {
-      const bool graduated = f.op != OP_WEIBULL_LPDF;
       const Prog vec_before =
           stdlib_density_prog(f.op, f.arity, 8, DensityMode{all, false, false});
       Prog vec_after = vec_before;
       const int n = pass_inline_stdlib_densities(vec_after.m, vec_after.fn,
                                                  PassOptions{});
-      expect_count(std::string(f.name) + " vector default dispatch", n,
-                   graduated ? 1 : 0);
-      expect_count(std::string(f.name) + " vector CallKernel count",
-                   count(vec_after, OpKind::CallKernel), graduated ? 0 : 1);
-      // With inline_all_vec_stdlib=true, every family inlines cleanly.
-      Prog vec_all = vec_before;
-      PassOptions all_opt;
-      all_opt.inline_all_vec_stdlib = true;
-      const int n_all =
-          pass_inline_stdlib_densities(vec_all.m, vec_all.fn, all_opt);
-      expect_count(std::string(f.name) + " vector inline_all", n_all, 1);
-      expect_count(std::string(f.name) + " vector inline_all CallKernel",
-                   count(vec_all, OpKind::CallKernel), 0);
+      expect_count(std::string(f.name) + " vector inlined", n, 1);
+      expect_count(std::string(f.name) + " vector CallKernel removed",
+                   count(vec_after, OpKind::CallKernel), 0);
     }
-    // Elementwise calls must STAY on CallKernel.
+    // Elementwise calls inline to a loop of scalar calls.
     {
       const Prog elt_before =
           stdlib_density_prog(f.op, f.arity, 1, DensityMode{all, true, false});
       Prog elt_after = elt_before;
       const int n = pass_inline_stdlib_densities(elt_after.m, elt_after.fn,
                                                  PassOptions{});
-      expect_count(std::string(f.name) + " elementwise stays on kernel", n, 0);
-      expect_count(std::string(f.name) + " elementwise CallKernel kept",
-                   count(elt_after, OpKind::CallKernel), 1);
+      expect_count(std::string(f.name) + " elementwise inlined", n, 1);
+      expect_count(std::string(f.name) + " elementwise CallKernel removed",
+                   count(elt_after, OpKind::CallKernel), 0);
+      check_parity(std::string(f.name) + " elementwise", elt_before, elt_after,
+                   f.pts, 1e-13, false);
     }
   }
 }
@@ -6730,16 +6744,27 @@ void test_inline_stdlib_lpmf_dispatch() {
         expect_count(std::string(c.name) + " vector CallKernel removed",
                      count(vec_after, OpKind::CallKernel), 0);
     }
-    // Elementwise (N = 8) must stay on native CallKernel.
+    // Elementwise (N = 8) inlines to a loop of scalar calls.
     {
       const Prog elt_before =
           build_lpmf(c.op, c.vec_idata, 8, DensityMode{1, true, false});
       Prog elt_after = elt_before;
       const int n = pass_inline_stdlib_densities(elt_after.m, elt_after.fn,
                                                  PassOptions{});
-      expect_count(std::string(c.name) + " elt stays on native kernel", n, 0);
-      expect_count(std::string(c.name) + " elt CallKernel kept",
-                   count(elt_after, OpKind::CallKernel), 1);
+      expect_count(std::string(c.name) + " elt inlined", n, 1);
+      int density_calls = 0;
+      std::function<void(RegionId)> scan = [&](RegionId r) {
+        for (OpId oi : elt_after.m.region(r).ops) {
+          const ir::Op op = elt_after.m.op(oi);
+          if (op.kind == OpKind::CallKernel &&
+              elt_after.m.site(op.site_id()).opcode == c.op)
+            ++density_calls;
+          for (int k = 0; k < op.n_regions; ++k) scan(op.region_id(k));
+        }
+      };
+      scan(elt_after.m.functions[elt_after.fn].body);
+      expect_count(std::string(c.name) + " elt density call removed",
+                   density_calls, 0);
     }
   }
 }
@@ -12933,7 +12958,6 @@ void test_m4_vec_stdlib_semantics() {
     });
     Prog after = before;
     PassOptions opt;
-    opt.inline_all_vec_stdlib = true;
     const int n = pass_inline_stdlib_densities(after.m, after.fn, opt);
     expect_count("m4 normal vec inlined", n, 1);
     expect_count("m4 normal vec CallKernel", count(after, OpKind::CallKernel),
@@ -13707,7 +13731,6 @@ void test_inline_value_returning_vec_stdlib() {
     });
     Prog after = before;
     PassOptions opt;
-    opt.inline_all_vec_stdlib = true;
     expect_count("val-vec normal inlined",
                  pass_inline_stdlib_densities(after.m, after.fn, opt), 1);
     expect_count("val-vec normal CallKernel", count(after, OpKind::CallKernel),
@@ -13786,9 +13809,9 @@ void test_inline_value_returning_vec_stdlib() {
             ob.error.find("Probability parameter[") == std::string::npos);
   }
 
-  // 6. Elementwise OP_BERNOULLI_LPMF guards (Codex R1 #4 & #5):
-  //    - invalid y (not in {0, 1}) stays on the kernel
-  //    - mixed y with broadcast scalar p (len(p) == 1) stays on the kernel
+  // 6. Elementwise OP_BERNOULLI_LPMF guards (Codex R1 #4 & #5): invalid y
+  //    (not in {0, 1}) and mixed y with a broadcast scalar p (len(p) == 1)
+  //    skip the vector form and inline as a loop of scalar calls.
   {
     std::vector<int32_t> y_bad(64, 0);
     y_bad[3] = 2;
@@ -13805,10 +13828,12 @@ void test_inline_value_returning_vec_stdlib() {
       const ValueId ev = b.call_kernel(sid, {p}, {Type::vec(64)})[0];
       b.target_add(b.reduce(ReduceOp::Sum, ev));
     });
-    expect_count("elem-vec bernoulli invalid y not inlined",
+    expect_count("elem-vec bernoulli invalid y inlined as scalar calls",
                  pass_inline_stdlib_densities(prog_bad_y.m, prog_bad_y.fn,
                                               PassOptions{}),
-                 0);
+                 1);
+    expect_count("elem-vec bernoulli invalid y CallKernel removed",
+                 count(prog_bad_y, OpKind::CallKernel), 0);
 
     std::vector<int32_t> y_mix(64);
     for (int i = 0; i < 64; ++i) y_mix[(size_t)i] = i & 1;
@@ -13825,10 +13850,10 @@ void test_inline_value_returning_vec_stdlib() {
       const ValueId ev = b.call_kernel(sid, {p}, {Type::vec(64)})[0];
       b.target_add(b.reduce(ReduceOp::Sum, ev));
     });
-    expect_count("elem-vec bernoulli mixed-y scalar-p not inlined",
+    expect_count("elem-vec bernoulli mixed-y scalar-p inlined as scalar calls",
                  pass_inline_stdlib_densities(prog_scalar_p.m, prog_scalar_p.fn,
                                               PassOptions{}),
-                 0);
+                 1);
   }
 
   // 7. Compensated Knuth TwoSum accuracy on N=4096 value-returning
@@ -14636,11 +14661,9 @@ void test_trackb_compiler_perf() {
                     std::isnan(r1.grad[3]));
   }
 
-  // 4. Value-returning vectorized lgamma discrete LPMF (e.g.
-  //    stanguide_changepoint poisson_lpmf) stays on the optimized C++ kernel
-  //    instead of expanding into a scalar carried-TwoSum loop, and
-  //    opt.inline_vec_stdlib=false disables ALL N>1 stdlib inlining (including
-  //    value-returning calls and elementwise bernoulli).
+  // 4. Value-returning vectorized calls (e.g. stanguide_changepoint's
+  //    poisson_lpmf) inline to a carried two-sum loop, as every stdlib call
+  //    does.
   {
     const std::vector<int32_t> y(16, 3);
     Prog pois = build([&](Builder& b) {
@@ -14657,9 +14680,9 @@ void test_trackb_compiler_perf() {
     });
     PassOptions po;
     const int n_pois = pass_inline_stdlib_densities(pois.m, pois.fn, po);
-    expect_count("val-vec poisson_lpmf stays on C++ kernel", n_pois, 0);
-    expect_count("val-vec poisson_lpmf CallKernel preserved",
-                 count(pois, OpKind::CallKernel), 1);
+    expect_count("val-vec poisson_lpmf inlined", n_pois, 1);
+    expect_count("val-vec poisson_lpmf CallKernel removed",
+                 count(pois, OpKind::CallKernel), 0);
 
     const std::vector<int32_t> yb = {1, 0, 1, 0, 0, 1, 0, 1};
     Prog val_norm = build([&](Builder& b) {
@@ -14674,13 +14697,12 @@ void test_trackb_compiler_perf() {
       ValueId lp = b.call_kernel(sid, {p}, {Type::scalar()})[0];
       b.target_add(b.binary(BinaryOp::Add, lp, b.constant(1.0)));
     });
-    PassOptions no_vec;
-    no_vec.inline_vec_stdlib = false;
-    expect_count("inline_vec_stdlib=false skips val-vec bernoulli",
-                 pass_inline_stdlib_densities(val_norm.m, val_norm.fn, no_vec),
-                 0);
-    expect_count("inline_vec_stdlib=false keeps CallKernel",
-                 count(val_norm, OpKind::CallKernel), 1);
+    expect_count(
+        "val-vec bernoulli inlined",
+        pass_inline_stdlib_densities(val_norm.m, val_norm.fn, PassOptions{}),
+        1);
+    expect_count("val-vec bernoulli CallKernel removed",
+                 count(val_norm, OpKind::CallKernel), 0);
   }
 }
 
@@ -15629,6 +15651,144 @@ void test_unified_loop_data_eval() {
   }
 }
 
+#ifdef STANLI_EMBED_STANC
+// The log density of a Stan model, compiled by the embedded stanc3 and the
+// full pipeline, at the unconstrained point q.
+double model_lp(const std::string& name, const std::string& code,
+                const std::string& data, const std::vector<double>& q) {
+  const StancResult sr = embedded_stanc_compile(
+      code.c_str(), (name + ".stan").c_str(), nullptr, 0, 0);
+  if (!sr.mir) throw std::runtime_error(name + ": stanc3: " + sr.error);
+  CompiledModel cm = compile_model(*sr.mir, DataMap::from_json(data), 1);
+  Executor ex(std::move(cm.program));
+  if (ex.n_params() != (int64_t)q.size())
+    throw std::runtime_error(name + ": parameter count");
+  for (size_t k = 0; k < q.size(); ++k) ex.params_data()[k] = q[k];
+  std::vector<double> g(q.size(), 0.0);
+  return ex.gradient(g.data());
+}
+
+// pass_sink_target_add_twosum moves the terms of a user-defined *_lpdf
+// wrapper into the live target. A finite target must not become infinite
+// (or an infinite one finite) because of that move: the wrapper sums its
+// own terms first, and only then adds the sum to the target.
+void test_sink_target_add_twosum_keeps_nonfinite_class() {
+  std::string y = "[";
+  for (int k = 0; k < 40; ++k)
+    y += (k ? "," : "") + std::to_string(0.05 * k - 1.0);
+  y += "]";
+  const std::string data = "{\"N\": 40, \"y\": " + y + "}";
+  // 1. The review case: the wrapper adds a and b after the density, and the
+  //    model adds a before it. Splitting the wrapper's sum would give
+  //    1e308 + 1e308 = +Inf before -1e308 arrives.
+  {
+    const double lp = model_lp("sink_twosum_ab", R"(
+functions {
+  real wrap_lpdf(vector y, real mu, real a, real b) {
+    return normal_lpdf(y | mu, 1) + a + b;
+  }
+}
+data { int N; vector[N] y; }
+parameters { real mu; real a; real b; }
+model {
+  target += a;
+  target += wrap_lpdf(y | mu, a, b);
+}
+)",
+                               data, {0.0, 1e308, -1e308});
+    expect_true("sink twosum: a + wrapper(+a, -a) stays finite, got " +
+                    std::to_string(lp),
+                std::isfinite(lp) && lp == 1e308);
+  }
+  // 2. Rule 3: the wrapper adds a bounded constant, which Rule 1 may split
+  //    off, to the density. The density's own sum of three terms near
+  //    -0.6e308 overflows to -Inf, so the target is -Inf whatever came
+  //    before. Adding the loop's terms to a target of 1e308 one by one
+  //    would instead stay finite. (A wrapper that returns only the density
+  //    becomes a direct `target += normal_lpdf(...)`, which the stdlib
+  //    inliner handles before this pass runs.)
+  std::string yb = "[";
+  for (int k = 0; k < 40; ++k)
+    yb +=
+        (k ? "," : "") + std::string(k < 3 ? "1.0954451150103322e154" : "0.25");
+  yb += "]";
+  const std::string data_big = "{\"N\": 40, \"y\": " + yb + "}";
+  {
+    const double lp = model_lp("sink_twosum_rule3", R"(
+functions {
+  real wrap_lpdf(vector y, real mu) { return normal_lpdf(y | mu, 1) + 0.5; }
+}
+data { int N; vector[N] y; }
+parameters { real mu; real c; }
+model {
+  target += c;
+  target += wrap_lpdf(y | mu);
+}
+)",
+                               data_big, {0.0, 1e308});
+    expect_true(
+        "sink twosum: wrapper sum overflows to -Inf, got " + std::to_string(lp),
+        lp == -kInf);
+  }
+  // 3. Two reductions in one wrapper: each sums to about -1.2e308 (two
+  //    terms near -0.6e308), so their sum and the wrapper are -Inf; adding
+  //    both loops' terms to the target from 1e308 would stay finite.
+  std::string y2 = "[";
+  for (int k = 0; k < 40; ++k)
+    y2 +=
+        (k ? "," : "") + std::string(k < 2 ? "1.0954451150103322e154" : "0.25");
+  y2 += "]";
+  const std::string data_two = "{\"N\": 40, \"y\": " + y2 + "}";
+  {
+    const double lp = model_lp("sink_twosum_two", R"(
+functions {
+  real wrap_lpdf(vector y, real mu) {
+    return normal_lpdf(y | mu, 1) + normal_lpdf(y | -mu, 1);
+  }
+}
+data { int N; vector[N] y; }
+parameters { real mu; real c; }
+model {
+  target += c;
+  target += wrap_lpdf(y | mu);
+}
+)",
+                               data_two, {0.0, 1e308});
+    expect_true("sink twosum: two reductions overflow to -Inf, got " +
+                    std::to_string(lp),
+                lp == -kInf);
+  }
+  // 4. Rule 1 splits a sum of two conditionals into one TargetAdd each.
+  //    Each conditional has a reduction in one arm and a parameter in the
+  //    other. At mu = 0 both take the parameter arm, so the wrapper returns
+  //    a + b = 1e308 - 1e308 = 0 and the target stays 1e308. If both arms
+  //    of each conditional were not bounded, the split would add +1e308 to
+  //    the target first and give +Inf.
+  {
+    const double lp = model_lp("sink_twosum_if_if", R"(
+functions {
+  real wrap_lpdf(vector y, real mu, real a, real b) {
+    return (mu > 5 ? normal_lpdf(y | mu, 1) : a)
+           + (mu > 6 ? normal_lpdf(y | -mu, 1) : b);
+  }
+}
+data { int N; vector[N] y; }
+parameters { real mu; real a; real b; real c; }
+model {
+  target += c;
+  target += wrap_lpdf(y | mu, a, b);
+}
+)",
+                               data, {0.0, 1e308, -1e308, 1e308});
+    expect_true(
+        "sink twosum: c + (if1 + if2) at +1e308 / -1e308 stays "
+        "finite, got " +
+            std::to_string(lp),
+        lp == 1e308);
+  }
+}
+#endif
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -15743,6 +15903,10 @@ int main() {
       {"poisson_o1_fold", test_poisson_o1_fold},
       {"custom_vjp_pullback_activity", test_custom_vjp_pullback_activity},
       {"unified_loop_data_eval", test_unified_loop_data_eval},
+#ifdef STANLI_EMBED_STANC
+      {"sink_target_add_twosum_keeps_nonfinite_class",
+       test_sink_target_add_twosum_keeps_nonfinite_class},
+#endif
   };
   for (const auto& c : cases) {
     const int before = failures;

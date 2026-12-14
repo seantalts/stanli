@@ -323,7 +323,8 @@ void test_compensated_sum_edges() {
 // A summed integer-outcome density over kN observations, as re-roll and
 // partition emit for a loop of scalar calls. The value is held to the exact
 // sum of the scalar calls' values, which CmdStan adds one at a time. The
-// gradient and a rejection are held to Stan Math's vector call, bit for bit.
+// gradient is held to Stan Math's vector call by the default tier's bound,
+// and a rejection to its message.
 template <typename Scalar, typename Vector>
 void check_summed_density(const std::string& name, uint16_t opcode, bool propto,
                           const std::vector<int>& y, std::vector<double> arg,
@@ -363,8 +364,15 @@ void check_summed_density(const std::string& name, uint16_t opcode, bool propto,
   reference(arg, want_grad);
   expect_ulp_of(name + " summed value", value, want.value(), magnitude.value(),
                 kUlp);
+  // The gradient by the default tier's bound (tools/hp/contract.py) with
+  // Stan Math's vector call standing in for the true value: 20 ULP of the
+  // largest entry. An entry such as poisson_log's n - exp(alpha) cancels,
+  // and stanli's exp (block_math.hpp) need not round as libm's does.
+  double floor = 0;
+  for (double g : want_grad) floor = std::max(floor, std::abs(g));
   for (size_t i = 0; i < arg.size(); ++i)
-    expect_eq(name + " gradient " + std::to_string(i), grad[i], want_grad[i]);
+    expect_ulp_of(name + " gradient " + std::to_string(i), grad[i],
+                  want_grad[i], std::max(std::abs(want_grad[i]), floor), 20);
 
   arg[arg.size() / 2] = invalid;
   std::string got_error, want_error;

@@ -8,7 +8,11 @@
 // and arithmetic as stan-math's cvodes_integrator_adjoint_vari with every
 // input a var, which ran the forward solve again on a nested tape in the
 // backward pass; its vectors have fixed-length operations
-// (fixed_nvector.hpp) and nothing is allocated per call. Anything that solve
+// (fixed_nvector.hpp). CVODES' memory, the vectors, the linear solvers, the
+// checkpoint interpolation workspace and the backward problem live in the
+// op's state and are reinitialized for each call (DirectAdjoint::start).
+// CVodeF still allocates a checkpoint list for each solve; the backward pass
+// frees it with CVodeAdjReInit once it has used it. Anything that solve
 // would reject or fail on (invalid arguments, a CVODES error, a throwing
 // right-hand side) runs stan-math's solve instead, which raises its error.
 #include <stanli/fixed_nvector.hpp>
@@ -104,7 +108,7 @@ class DirectAdjoint {
     cb_.grad.resize((size_t)n_in_);
     error_ = nullptr;
     try {
-      create(spec);
+      start(spec);
       double t_init = t0;
       y_.assign((size_t)(N * S), 0.0);
       for (int64_t n = 0; n < N; ++n) {
@@ -198,7 +202,10 @@ class DirectAdjoint {
             return release(), false;
         }
       }
-      if (error_) return release(), false;
+      // The checkpoints are used up: free them now rather than at the next
+      // call's start, keeping the interpolation workspace and the backward
+      // problem for that call.
+      if (error_ || CVodeAdjReInit(mem_) < 0) return release(), false;
       rhs(t_init, y0_.data(), f_.data());
       *t0_adj =
           0.0 + -Eigen::Map<const Eigen::VectorXd>(state_backward_.data(), S_)
@@ -210,9 +217,10 @@ class DirectAdjoint {
       release();
       return false;
     }
-    release();
     return true;
   }
+
+  OdeAdjointMemoryCounts counts() const { return counts_; }
 
  private:
   static bool same(const std::vector<double>& a, const double* b) {
@@ -249,9 +257,33 @@ class DirectAdjoint {
            finite(theta, (size_t)P) && finite(spec.x_r.data(), spec.x_r.size());
   }
 
+  // CVODES' memory at (t0_, y0_). The first call creates it; later calls
+  // for the same spec and sizes reinitialize it in place. CVodeReInit and
+  // CVodeAdjReInit set every field of the step, its counters and the
+  // checkpoint list as CVodeInit and CVodeAdjInit do, and keep the
+  // tolerances, the linear solvers, the interpolation data that each step
+  // overwrites, and the backward problem, which CVodeReInitB and
+  // CVodeQuadReInitB restart. They also keep the optional inputs, and the
+  // backward pass changes one: replaying the forward solve from its first
+  // checkpoint sets the initial step to the last solve's (CVAckpntGet), so
+  // the options are set again as on new memory. A solve then gives the bits
+  // of a solve on new memory, without its allocations.
+  void start(const OdeAdjointSpec& spec) {
+    if (mem_ && created_for_ == &spec && created_S_ == S_ && created_P_ == P_) {
+      std::copy(y0_.begin(), y0_.end(), state_forward_.begin());
+      stan::math::cvodes_set_options(mem_, spec.max_num_steps);
+      if (CVodeReInit(mem_, t0_, nv_forward_) < 0 || CVodeAdjReInit(mem_) < 0)
+        throw std::runtime_error("CVODES reinitialization failed");
+      ++counts_.reused;
+      return;
+    }
+    create(spec);
+  }
+
   // CVODES' memory and vectors, as cvodes_solver sets them up.
   void create(const OdeAdjointSpec& spec) {
     release();
+    ++counts_.created;
     if (SUNContext_Create(nullptr, &context_) != 0) throw std::bad_alloc();
     state_forward_ = y0_;
     state_backward_.assign((size_t)S_, 0.0);
@@ -271,7 +303,6 @@ class DirectAdjoint {
     mem_ = CVodeCreate(spec.solver_forward, context_);
     if (!mem_ || !a_forward_ || !a_backward_ || !ls_forward_ || !ls_backward_)
       throw std::bad_alloc();
-    backward_initialized_ = false;
     const auto ok = [](int flag) {
       if (flag < 0) throw std::runtime_error("CVODES setup failed");
     };
@@ -284,6 +315,9 @@ class DirectAdjoint {
     ok(CVodeSetJacFn(mem_, &cv_jacobian));
     ok(CVodeAdjInit(mem_, spec.num_steps_between_checkpoints,
                     spec.interpolation_polynomial));
+    created_for_ = &spec;
+    created_S_ = S_;
+    created_P_ = P_;
   }
   N_Vector vec(std::vector<double>& data) {
     N_Vector v =
@@ -306,6 +340,8 @@ class DirectAdjoint {
     ls_forward_ = ls_backward_ = nullptr;
     a_forward_ = a_backward_ = nullptr;
     context_ = nullptr;
+    created_for_ = nullptr;
+    backward_initialized_ = false;
     valid_ = false;
   }
 
@@ -407,10 +443,14 @@ class DirectAdjoint {
            nv_atol_forward_ = nullptr, nv_atol_backward_ = nullptr;
   SUNMatrix a_forward_ = nullptr, a_backward_ = nullptr;
   SUNLinearSolver ls_forward_ = nullptr, ls_backward_ = nullptr;
+  // What the memory was created for (start).
+  const OdeAdjointSpec* created_for_ = nullptr;
+  int64_t created_S_ = 0, created_P_ = 0;
   int index_backward_ = 0;
   bool backward_initialized_ = false;
   bool valid_ = false;
   std::exception_ptr error_;
+  OdeAdjointMemoryCounts counts_;
 };
 
 struct OdeAdjointState : KernelState {
@@ -559,6 +599,10 @@ void ode_adjoint_bwd(KernelCtx& ctx) {
 }
 
 }  // namespace
+
+OdeAdjointMemoryCounts ode_adjoint_memory_counts(const KernelState& state) {
+  return static_cast<const OdeAdjointState&>(state).direct.counts();
+}
 
 void register_ode_adjoint_kernels() {
   register_kernel(OP_ODE_ADJOINT, Kernel{ode_adjoint_fwd, ode_adjoint_bwd,

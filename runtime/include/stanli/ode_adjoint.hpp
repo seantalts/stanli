@@ -4,6 +4,7 @@
 
 #include <stanli/callback.hpp>
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,17 @@ struct OdeAdjointSpec : RetainedCallback {
   int solver_forward = 0;
   int solver_backward = 0;
 };
+
+struct KernelState;
+
+// How many times an adjoint ODE op's kernel state created CVODES' memory,
+// and how many times it reinitialized the memory that it already held.
+// Tests use these counts to check that the memory is reused.
+struct OdeAdjointMemoryCounts {
+  int64_t created = 0;
+  int64_t reused = 0;
+};
+OdeAdjointMemoryCounts ode_adjoint_memory_counts(const KernelState& state);
 
 }  // namespace stanli
 

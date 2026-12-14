@@ -29,6 +29,7 @@
 #include <stanli/packet_unary.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stanli_jit.h>
+#include <stanli/stanlir_block_plan.hpp>
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include "stanlir_passes_internal.hpp"
@@ -48,6 +49,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <stdexcept>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -4449,9 +4451,11 @@ class Licm {
       if (op.kind == OpKind::If && (op.law & kIfPushBit)) return false;
       if (invariant_reject_if(li, oi, op)) {
         is_reject_guard = true;
-      } else if (!pure_subtree(m_, op, false) ||
-                 subtree_may_throw_at(li, oi, op)) {
+      } else if (!pure_subtree(m_, op, true)) {
         return false;
+      } else if (subtree_may_throw_at(li, oi, op)) {
+        if (reject_barrier) return false;
+        throws = true;
       }
     } else if (!pure_kind(m_, op)) {
       return false;
@@ -4678,13 +4682,36 @@ vector<OpId> subtree_ops(const Module& m, RegionId r) {
 }
 
 // Live values of region `r` (and nested regions) when `seeds` are live.
-vector<uint8_t> region_live(const Module& m, RegionId r,
-                            const vector<ValueId>& seeds) {
-  vector<uint8_t> live_op(m.num_ops(), 0), live_val(m.types.size(), 0);
-  for (ValueId v : seeds) live_val[v.v] = 1;
-  liveness(m, subtree_ops(m, r), live_op, live_val);
-  return live_val;
-}
+// One RegionLive serves many calls: it keeps its arrays (one entry per op
+// and per value of the module) and zeroes only the entries that its last
+// call set, so a pass that asks once per loop does not clear the whole
+// module for each loop. A result holds until the next call.
+class RegionLive {
+ public:
+  const vector<uint8_t>& operator()(const Module& m, RegionId r,
+                                    const vector<ValueId>& seeds) {
+    for (OpId oi : ops_) live_op_[oi.v] = 0;
+    for (ValueId v : set_) live_val_[v.v] = 0;
+    if (live_op_.size() < m.num_ops()) live_op_.resize(m.num_ops(), 0);
+    if (live_val_.size() < m.types.size()) live_val_.resize(m.types.size(), 0);
+    ops_ = subtree_ops(m, r);
+    for (ValueId v : seeds) live_val_[v.v] = 1;
+    liveness(m, ops_, live_op_, live_val_);
+    // liveness sets live_val only for the inputs of these ops (a Yield's
+    // among them), so these and the seeds are what the next call zeroes.
+    set_ = seeds;
+    for (OpId oi : ops_) {
+      const Op op = m.op(oi);
+      for (int k = 0; k < op.n_in; ++k) set_.push_back(m.in(op, k));
+    }
+    return live_val_;
+  }
+
+ private:
+  vector<uint8_t> live_op_, live_val_;
+  vector<OpId> ops_;
+  vector<ValueId> set_;
+};
 
 template <typename T>
 vector<T> keep_mask(const vector<T>& v, const vector<uint8_t>& keep,
@@ -4698,6 +4725,7 @@ vector<T> keep_mask(const vector<T>& v, const vector<uint8_t>& keep,
 int prune_carried(Module& m, uint32_t fn_idx, AnalysisCache& C) {
   const FnInfo& I = C.info(false);
   int pruned = 0;
+  RegionLive region_live, region_live_b;
   for (OpId oi : I.ops) {
     const Op op = m.op(oi);
     if (op.kind == OpKind::For && !(op.law & kForReverse)) {
@@ -4715,7 +4743,7 @@ int prune_carried(Module& m, uint32_t fn_idx, AnalysisCache& C) {
         const Op yop = m.op(yi);
         for (size_t k = 0; k < n; ++k)
           if (need[k]) seeds.push_back(m.in(yop, (int)k));
-        const vector<uint8_t> live = region_live(m, rb, seeds);
+        const vector<uint8_t>& live = region_live(m, rb, seeds);
         for (size_t k = 0; k < n; ++k)
           if (!need[k] && live[m.region(rb).args[k + 1].v]) {
             need[k] = 1;
@@ -4749,8 +4777,8 @@ int prune_carried(Module& m, uint32_t fn_idx, AnalysisCache& C) {
           if (need_f[j]) sb.push_back(m.in(ybop, (int)j + 1));
         for (size_t k = 0; k < nc; ++k)
           if (need_c[k]) sa.push_back(m.in(yaop, (int)k));
-        const vector<uint8_t> lb = region_live(m, rb, sb);
-        const vector<uint8_t> la = region_live(m, ra, sa);
+        const vector<uint8_t>& lb = region_live_b(m, rb, sb);
+        const vector<uint8_t>& la = region_live(m, ra, sa);
         for (size_t j = 0; j < nf; ++j)
           if (!need_f[j] && la[m.region(ra).args[j].v]) {
             need_f[j] = 1;
@@ -4865,7 +4893,7 @@ class Cse {
       : m_(m),
         post_ad_(m.functions[fn_idx].role == FunctionRole::FwdBwd),
         I_(analyze(m, fn_idx, !post_ad_)),
-        regroup_(opt.cse_regroup),
+        regroup_from_(opt.cse_regroup_from),
         fn_(fn_idx),
         drop_(m.num_ops(), 0) {
     if (post_ad_) {
@@ -5293,7 +5321,7 @@ class Cse {
         const ValueId y = m_.out(op, j);
         // PR #755: a static read of an active value stays next to its reader.
         if (all_const_idx && I_.act(y)) return false;
-        if (!regroup_ && !may_regroup(I_, y)) {
+        if (!may_regroup(I_, y) && oi.v < regroup_from_) {
           if (!guarded) return false;
           *guarded = true;
         }
@@ -5396,7 +5424,7 @@ class Cse {
   Module& m_;
   bool post_ad_;
   FnInfo I_;
-  bool regroup_;
+  uint32_t regroup_from_;
   uint32_t fn_;
   vector<uint8_t> aliased_;
   vector<uint8_t> cell_ref_;
@@ -8320,6 +8348,46 @@ int64_t compact_pool(Module& m) {
   return removed;
 }
 
+namespace {
+
+// A map from a value to the value that stands for it in a scope, which reads
+// through to the map of the enclosing scope. pass_remat_tape gives each
+// nested loop its own map; a copy of the enclosing map per loop would cost
+// time in the size of the enclosing scope for every loop.
+class ScopedVMap {
+ public:
+  explicit ScopedVMap(const ScopedVMap* parent = nullptr) : parent_(parent) {}
+  const ValueId* find(uint32_t k) const {
+    const auto it = local_.find(k);
+    if (it != local_.end()) return &it->second;
+    if (erased_.count(k)) return nullptr;
+    return parent_ ? parent_->find(k) : nullptr;
+  }
+  bool count(uint32_t k) const { return find(k) != nullptr; }
+  ValueId at(uint32_t k) const {
+    const ValueId* v = find(k);
+    if (!v) throw std::out_of_range("ScopedVMap::at");
+    return *v;
+  }
+  ValueId& operator[](uint32_t k) {
+    erased_.erase(k);
+    return local_[k];
+  }
+  void erase(uint32_t k) {
+    local_.erase(k);
+    if (parent_ && parent_->count(k)) erased_.insert(k);
+  }
+  // Restores the entries of the enclosing scopes that erase() hid.
+  void unhide() { erased_.clear(); }
+
+ private:
+  const ScopedVMap* parent_;
+  std::unordered_map<uint32_t, ValueId> local_;
+  std::unordered_set<uint32_t> erased_;
+};
+
+}  // namespace
+
 int pass_remat_tape(Module& m, uint32_t fn_idx) {
   if (fn_idx >= m.functions.size() ||
       m.functions[fn_idx].role != FunctionRole::FwdBwd)
@@ -8404,8 +8472,7 @@ int pass_remat_tape(Module& m, uint32_t fn_idx) {
     return has_adj;
   };
 
-  auto remat_alu_op = [&](const Op& op,
-                          const std::unordered_map<uint32_t, ValueId>& outer) {
+  auto remat_alu_op = [&](const Op& op, const ScopedVMap& outer) {
     if (op.n_out != 1 || op.n_regions != 0 || (op.flags & kEffect))
       return false;
     const ValueId y = m.out(op, 0);
@@ -8510,11 +8577,11 @@ int pass_remat_tape(Module& m, uint32_t fn_idx) {
 
   int total_dropped = 0;
 
-  using VMap = std::unordered_map<uint32_t, ValueId>;
+  using VMap = ScopedVMap;
 
   auto optimize_pair = [&](RegionId fwd_body, RegionId rev_body,
                            const VMap& outer_map) -> VMap {
-    VMap child_map = outer_map;
+    VMap child_map(&outer_map);
     const auto& fops = m.region(fwd_body).ops;
     const auto& rops = m.region(rev_body).ops;
     if (fops.size() < 2 || rops.size() < 2) return child_map;
@@ -8555,7 +8622,7 @@ int pass_remat_tape(Module& m, uint32_t fn_idx) {
     }
 
     // Build availability map for reverse body: outer values + kept slots.
-    VMap avail = outer_map;
+    VMap avail(&outer_map);
     for (int j = 0; j < n; ++j) {
       if (!drop[j]) avail[fvals[j].v] = pvals[j];
     }
@@ -8585,9 +8652,9 @@ int pass_remat_tape(Module& m, uint32_t fn_idx) {
         avail[fv.v] = outer_map.at(fv.v);
         continue;
       }
-      auto prev_it = avail.find(fv.v);
-      if (prev_it != avail.end() && prev_it->second != pv) {
-        rm.set(pv, prev_it->second);
+      const ValueId* prev = avail.find(fv.v);
+      if (prev && *prev != pv) {
+        rm.set(pv, *prev);
         drop[j] = 1;
         continue;
       }
@@ -8687,9 +8754,10 @@ int pass_remat_tape(Module& m, uint32_t fn_idx) {
       remap_region(rev_body, rm);
     }
 
-    // Export all values that now live in rev_body's scope to nested pairs.
-    for (const auto& kv : avail) child_map[kv.first] = kv.second;
-    return child_map;
+    // Export all values that now live in rev_body's scope to nested pairs:
+    // the outer map and avail's own entries, whatever avail erased.
+    avail.unhide();
+    return avail;
   };
 
   std::function<void(RegionId, RegionId, const VMap&)> pair_regions =
@@ -8704,7 +8772,7 @@ int pass_remat_tape(Module& m, uint32_t fn_idx) {
         for (OpId oi : fops)
           if (m.op(oi).kind == OpKind::While) has_while = true;
 
-        VMap prefix = outer_map;
+        VMap prefix(&outer_map);
         if (same) {
           for (ValueId a : m.region(fwd_r).args)
             if (!(a.v < aliased.size() && aliased[a.v])) prefix[a.v] = a;
@@ -8712,7 +8780,7 @@ int pass_remat_tape(Module& m, uint32_t fn_idx) {
 
         // First recurse into any fused For loops in fwd_r (when same).
         if (same) {
-          VMap cur = prefix;
+          VMap cur(&prefix);
           for (OpId oi : fops) {
             const Op op = m.op(oi);
             if (is_fused_for(oi)) {
@@ -8756,7 +8824,7 @@ int pass_remat_tape(Module& m, uint32_t fn_idx) {
               !is_fused_for(oi) && region_pushes_f64(op.region_id(0)))
             fwd_loops.push_back({oi, pos});
         }
-        VMap cur = prefix;
+        VMap cur(&prefix);
         size_t cur_pos = 0;
         const auto advance_to = [&](size_t pos) {
           for (; same && cur_pos < pos; ++cur_pos) {
@@ -12719,6 +12787,333 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
     check("inplace_coalesce_final");
   }
   return st;
+}
+
+int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
+  const FunctionRole role = m.functions.at(fn_idx).role;
+  if (role != FunctionRole::LogProb) return 0;
+  // Sink TargetAdd of scalar addition / 1-output If trees whose leaves are
+  // compensated TwoSum For-reduction loops (the shape of stdlib densities
+  // called inside user-defined *_lpdf wrappers) directly into TargetAdd
+  // inside those loops, enabling kForBlock + kForChunkReduce + FwdBwd fusion.
+  const auto is_twosum_for = [&](const FnInfo& I, OpId oi,
+                                 ReduceLoopShape* out_shape, int* sum_k,
+                                 int* comp_k) -> bool {
+    const Op op = m.op(oi);
+    if (op.kind != OpKind::For || op.n_out != 2 || op.n_regions != 1 ||
+        (op.law & (kForReverse | kLoopPushTrip)) != 0 || op.n_in < 4)
+      return false;
+    ReduceLoopShape shape;
+    if (!match_reduce_loop(m, oi, &shape, &I.def_op)) return false;
+    if (shape.carries.size() != 2) return false;
+    int sk = -1, ck = -1;
+    for (int k = 0; k < 2; ++k) {
+      if (shape.carries[(size_t)k].kind == ReduceCarry::kTwoSumSum) sk = k;
+      if (shape.carries[(size_t)k].kind == ReduceCarry::kTwoSumComp) ck = k;
+    }
+    if (sk < 0 || ck < 0 ||
+        shape.carries[(size_t)sk].term != shape.carries[(size_t)ck].term)
+      return false;
+    const ValueId term = shape.carries[(size_t)sk].term;
+    if (len(m, term) != 1 || !f64(m, term)) return false;
+    for (int k = 0; k < 2; ++k) {
+      const ValueId init = m.in(op, 2 + k);
+      const OpId id = I.def(init);
+      if (!id.valid() || m.op(id).kind != OpKind::Const) return false;
+      const double v = m.pool[m.op(id).aux];
+      if (v != 0.0 || std::signbit(v)) return false;
+    }
+    bool pure_body = true;
+    walk_region(m, op.region_id(0), [&](OpId boi, RegionId) {
+      const Op bo = m.op(boi);
+      if (bo.kind == OpKind::TargetAdd || bo.kind == OpKind::Reject ||
+          bo.kind == OpKind::FatalError || bo.kind == OpKind::Print ||
+          bo.kind == OpKind::Rng || bo.kind == OpKind::CallKernel)
+        pure_body = false;
+    });
+    if (!pure_body) return false;
+    if (out_shape) *out_shape = std::move(shape);
+    if (sum_k) *sum_k = sk;
+    if (comp_k) *comp_k = ck;
+    return true;
+  };
+  const auto is_twosum_add = [&](const FnInfo& I, OpId add_oi, RegionId r,
+                                 OpId* loop_oi_out,
+                                 ReduceLoopShape* shape_out) -> bool {
+    const Op op = m.op(add_oi);
+    if (op.kind != OpKind::Binary || (BinaryOp)op.sub != BinaryOp::Add ||
+        op.n_in != 2 || op.n_out != 1)
+      return false;
+    const ValueId a = m.in(op, 0), b = m.in(op, 1);
+    if (a == b || I.n_uses(a) != 1 || I.n_uses(b) != 1) return false;
+    const OpId da = I.def(a), db = I.def(b);
+    if (!da.valid() || da != db || I.op_region[da.v] != r) return false;
+    ReduceLoopShape sh;
+    int sk = -1, ck = -1;
+    if (!is_twosum_for(I, da, &sh, &sk, &ck)) return false;
+    const ValueId s = m.out(m.op(da), sk), c = m.out(m.op(da), ck);
+    if (!((a == s && b == c) || (a == c && b == s))) return false;
+    if (loop_oi_out) *loop_oi_out = da;
+    if (shape_out) *shape_out = std::move(sh);
+    return true;
+  };
+  const auto no_barrier = [&](RegionId r, size_t lo_p, size_t hi_p) -> bool {
+    const auto& rops = m.region(r).ops;
+    for (size_t p = lo_p + 1; p < hi_p; ++p) {
+      bool bad = false;
+      const auto chk = [&](OpId xoi) {
+        const Op x = m.op(xoi);
+        if (x.kind == OpKind::TargetAdd || x.kind == OpKind::FatalError ||
+            x.kind == OpKind::Print || x.kind == OpKind::Rng)
+          bad = true;
+      };
+      chk(rops[p]);
+      const Op op = m.op(rops[p]);
+      for (int k = 0; !bad && k < op.n_regions; ++k)
+        walk_region(m, op.region_id(k), [&](OpId xoi, RegionId) { chk(xoi); });
+      if (bad) return false;
+    }
+    return true;
+  };
+  const std::function<bool(const FnInfo&, ValueId, RegionId, int)>
+      leads_to_twosum =
+          [&](const FnInfo& I, ValueId v, RegionId r, int depth) -> bool {
+    if (depth > 12 || len(m, v) != 1 || !f64(m, v) || I.n_uses(v) != 1)
+      return false;
+    const OpId d = I.def(v);
+    if (!d.valid() || I.op_region[d.v] != r) return false;
+    const Op op = m.op(d);
+    if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Add &&
+        op.n_in == 2 && op.n_out == 1) {
+      if (is_twosum_add(I, d, r, nullptr, nullptr)) return true;
+      return leads_to_twosum(I, m.in(op, 0), r, depth + 1) ||
+             leads_to_twosum(I, m.in(op, 1), r, depth + 1);
+    }
+    if (op.kind == OpKind::If && op.n_out == 1 && op.n_regions == 2) {
+      for (int b = 0; b < 2; ++b) {
+        const RegionId br = op.region_id(b);
+        const auto& bops = m.region(br).ops;
+        if (bops.empty() || m.op(bops.back()).kind != OpKind::Yield ||
+            m.op(bops.back()).n_in != 1)
+          return false;
+      }
+      for (int b = 0; b < 2; ++b) {
+        const RegionId br = op.region_id(b);
+        const ValueId yv = m.in(m.op(m.region(br).ops.back()), 0);
+        if (leads_to_twosum(I, yv, br, depth + 1)) return true;
+      }
+    }
+    return false;
+  };
+
+  // Moving the wrapper's terms into the live target changes where the sums
+  // round, and so where they can overflow: with a target of 1e308, a
+  // wrapper `normal_lpdf(...) + a + b` at a = 1e308, b = -1e308 returns a
+  // finite value, but adding a and b to the target one at a time gives
+  // +Inf. The rewrite keeps the nonfinite class of the result only when
+  // every value that it moves is bounded, whenever it is finite, by
+  // kMaxSafeScaledAbs (derive_facts kMaxAbs). Adding such a value to a
+  // finite double cannot overflow (it is far below half an ulp of DBL_MAX),
+  // and up to 2^53 of them sum to less than 1e116. Then no partial sum
+  // overflows in either order, and both results are nonfinite exactly when
+  // the target or one of the values already is, with the same class.
+  const auto bounded = [&](const FnInfo& I, ValueId v) {
+    return derive_facts(m, I, v, kMaxAbs).max_abs <= kMaxSafeScaledAbs;
+  };
+  // Whether the tree of v, which Rules 1 and 3 would take apart, has only
+  // bounded leaves: the term of each TwoSum loop and every other addend.
+  // An If node that is the whole operand of the TargetAdd (depth 0) moves
+  // the TargetAdd into its branches unchanged (Rule 2), where the TargetAdd
+  // of each branch is checked again. An If node below an addition is
+  // different: Rule 1 gives it a TargetAdd of its own, so its result is
+  // added to the target before the other addends. Then the yielded value of
+  // each arm must pass this check too. Otherwise `TargetAdd(if1 + if2)`,
+  // where the arms that are taken yield +1e308 and -1e308, would add +1e308
+  // to a target of 1e308 first and give +Inf. `has_loop` says whether the
+  // tree reaches a TwoSum loop.
+  const std::function<bool(const FnInfo&, ValueId, RegionId, int, bool*)>
+      safe_to_split = [&](const FnInfo& I, ValueId v, RegionId r, int depth,
+                          bool* has_loop) -> bool {
+    if (depth > 12) return false;
+    const OpId d = I.def(v);
+    if (d.valid() && I.op_region[d.v] == r && I.n_uses(v) == 1 &&
+        len(m, v) == 1 && f64(m, v)) {
+      const Op op = m.op(d);
+      if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Add &&
+          op.n_in == 2 && op.n_out == 1) {
+        OpId loop_oi;
+        ReduceLoopShape sh;
+        if (is_twosum_add(I, d, r, &loop_oi, &sh)) {
+          *has_loop = true;
+          return bounded(I, sh.carries[0].term);
+        }
+        return safe_to_split(I, m.in(op, 0), r, depth + 1, has_loop) &&
+               safe_to_split(I, m.in(op, 1), r, depth + 1, has_loop);
+      }
+      if (op.kind == OpKind::If && leads_to_twosum(I, v, r, depth)) {
+        // leads_to_twosum checked that each arm ends in a one-value Yield.
+        *has_loop = true;
+        if (depth == 0) return true;
+        for (int b = 0; b < 2; ++b) {
+          const RegionId br = op.region_id(b);
+          const ValueId yv = m.in(m.op(m.region(br).ops.back()), 0);
+          if (!safe_to_split(I, yv, br, depth + 1, has_loop)) return false;
+        }
+        return true;
+      }
+    }
+    return bounded(I, v);
+  };
+
+  int sunk = 0;
+  for (int iter = 0; iter < 64; ++iter) {
+    const FnInfo I = analyze(m, fn_idx);
+    bool changed = false;
+    vector<RegionId> regs;
+    walk_regions(m, m.functions[fn_idx].body,
+                 [&](RegionId r) { regs.push_back(r); });
+    for (RegionId r : regs) {
+      if (changed) break;
+      const auto rops = m.region(r).ops;
+      std::unordered_map<uint32_t, size_t> pos;
+      for (size_t p = 0; p < rops.size(); ++p) pos[rops[p].v] = p;
+      for (size_t p = 0; p < rops.size() && !changed; ++p) {
+        const Op ta = m.op(rops[p]);
+        if (ta.kind != OpKind::TargetAdd || ta.n_in != 1) continue;
+        const ValueId v = m.in(ta, 0);
+        if (!leads_to_twosum(I, v, r, 0)) continue;
+        bool has_loop = false;
+        if (!safe_to_split(I, v, r, 0, &has_loop) || !has_loop) continue;
+        const OpId d = I.def(v);
+        const size_t dp = pos.at(d.v);
+        if (!no_barrier(r, dp, p)) continue;
+        const uint8_t ta_flags = (uint8_t)(ta.flags | kCompensated | kEffect);
+        const Op dop = m.op(d);
+        // Rule 3: TargetAdd(s + c) where (s, c) is a TwoSum For loop.
+        OpId loop_oi;
+        ReduceLoopShape sh;
+        if (is_twosum_add(I, d, r, &loop_oi, &sh)) {
+          const size_t lp = pos.at(loop_oi.v);
+          if (!no_barrier(r, lp, p)) continue;
+          const Op lop = m.op(loop_oi);
+          const RegionId old_br = lop.region_id(0);
+          const ValueId lo = m.in(lop, 0), hi = m.in(lop, 1);
+          const ValueId iv = m.region(old_br).args[0];
+          const ValueId term = sh.carries[0].term;
+          std::unordered_set<uint32_t> red_set;
+          for (OpId roi : sh.reduction_ops) red_set.insert(roi.v);
+          const RegionId new_br{(uint32_t)m.regions.size()};
+          m.regions.emplace_back();
+          m.region(new_br).args = {iv};
+          for (OpId boi : m.region(old_br).ops) {
+            if (red_set.count(boi.v) || m.op(boi).kind == OpKind::Yield)
+              continue;
+            m.region(new_br).ops.push_back(boi);
+          }
+          m.region(new_br).ops.push_back(
+              add_op(m, OpKind::TargetAdd, 0, {term}, {}, 0, 0, ta_flags));
+          m.region(new_br).ops.push_back(add_op(m, OpKind::Yield, 0, {}, {}));
+          Op fl = lop;
+          fl.n_in = 2;
+          fl.first_in = (uint32_t)m.operands.size();
+          m.operands.push_back(lo);
+          m.operands.push_back(hi);
+          fl.n_out = 0;
+          fl.first_out = (uint32_t)m.operands.size();
+          fl.law = (uint8_t)(lop.law | kForBlock);
+          fl.n_regions = 1;
+          fl.first_region = new_br.v;
+          const OpId new_loop = m.add_op(fl);
+          vector<OpId> out;
+          out.reserve(rops.size());
+          for (size_t q = 0; q < rops.size(); ++q) {
+            if (q == lp)
+              out.push_back(new_loop);
+            else if (q == dp || q == p)
+              continue;
+            else
+              out.push_back(rops[q]);
+          }
+          m.region(r).ops = std::move(out);
+          changed = true;
+          ++sunk;
+          break;
+        }
+        // Rule 2: TargetAdd(If(cond) { Yield(a) } else { Yield(b) }).
+        if (dop.kind == OpKind::If && dop.n_out == 1 && dop.n_regions == 2) {
+          for (int b = 0; b < 2; ++b) {
+            const RegionId br = dop.region_id(b);
+            auto& bops = m.region(br).ops;
+            const ValueId yv = m.in(m.op(bops.back()), 0);
+            bops.pop_back();
+            bops.push_back(
+                add_op(m, OpKind::TargetAdd, 0, {yv}, {}, 0, 0, ta_flags));
+            bops.push_back(add_op(m, OpKind::Yield, 0, {}, {}));
+          }
+          Op ni = dop;
+          ni.n_out = 0;
+          ni.first_out = (uint32_t)m.operands.size();
+          const OpId new_if = m.add_op(ni);
+          vector<OpId> out;
+          out.reserve(rops.size());
+          for (size_t q = 0; q < rops.size(); ++q) {
+            if (q == dp)
+              out.push_back(new_if);
+            else if (q == p)
+              continue;
+            else
+              out.push_back(rops[q]);
+          }
+          m.region(r).ops = std::move(out);
+          changed = true;
+          ++sunk;
+          break;
+        }
+        // Rule 1: TargetAdd(a + b) -> TargetAdd(a); TargetAdd(b).
+        if (dop.kind == OpKind::Binary && (BinaryOp)dop.sub == BinaryOp::Add) {
+          const ValueId a = m.in(dop, 0), b = m.in(dop, 1);
+          const bool la = leads_to_twosum(I, a, r, 0);
+          const bool lb = leads_to_twosum(I, b, r, 0);
+          ValueId first = a, second = b;
+          if (!la && lb) {
+            first = b;
+            second = a;
+          } else if (la && lb) {
+            const size_t pa = pos.at(I.def(a).v), pb = pos.at(I.def(b).v);
+            if (pb < pa) {
+              first = b;
+              second = a;
+            }
+          }
+          const OpId ta1 =
+              add_op(m, OpKind::TargetAdd, 0, {first}, {}, 0, 0, ta_flags);
+          const OpId ta2 =
+              add_op(m, OpKind::TargetAdd, 0, {second}, {}, 0, 0, ta_flags);
+          vector<OpId> out;
+          out.reserve(rops.size() + 1);
+          for (size_t q = 0; q < rops.size(); ++q) {
+            if (q == dp) continue;
+            if (q == p) {
+              out.push_back(ta1);
+              out.push_back(ta2);
+            } else {
+              out.push_back(rops[q]);
+            }
+          }
+          m.region(r).ops = std::move(out);
+          changed = true;
+          ++sunk;
+          break;
+        }
+      }
+    }
+    if (!changed) break;
+  }
+  if (sunk > 0) {
+    assert_function_valid(m, FuncId{fn_idx}, IrStage::High,
+                          "sink_target_add_twosum");
+  }
+  return sunk;
 }
 
 namespace {}  // namespace

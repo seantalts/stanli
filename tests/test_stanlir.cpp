@@ -1972,39 +1972,48 @@ int count_call(const Module& m, RegionId region, KernelCall sub) {
   return n;
 }
 
-ValueId normal_site(Builder& b, const std::vector<ValueId>& ins, uint8_t active,
-                    uint8_t adjoint_mask = 0) {
+// skew_normal_lcdf(y | mu, sigma, 0.5), a Stan Math kernel whose pullback
+// is a density's (density_bwd): ins = {y, mu, sigma}, which the bits of
+// `active` and `adjoint_mask` name.
+ValueId cdf_site(Builder& b, const std::vector<ValueId>& ins, uint8_t active,
+                 uint8_t adjoint_mask = 0) {
+  const std::vector<ValueId> args = {ins[0], ins[1], ins[2], b.constant(0.5)};
   std::vector<int64_t> lens;
-  for (ValueId v : ins) lens.push_back(b.module().type(v).size());
+  for (ValueId v : args) lens.push_back(b.module().type(v).size());
   KernelSite s;
-  if (!bind_kernel_site(OP_NORMAL_LPDF,
+  if (!bind_kernel_site(OP_SKEW_NORMAL_LCDF,
                         DensityMode{active, false, false}.byte(), lens, 1, {},
                         nullptr, &s))
-    throw std::logic_error("no normal_lpdf kernel");
+    throw std::logic_error("no skew_normal_lcdf kernel");
   s.adjoint_mask = adjoint_mask ? adjoint_mask : active;
-  return b.call_kernel(b.add_site(std::move(s)), ins, {Type::scalar()})[0];
+  return b.call_kernel(b.add_site(std::move(s)), args, {Type::scalar()})[0];
 }
 
 void test_density_pullback_inline() {
+  using stan::math::var;
   const std::vector<double> yv = {0.3, -1.1, 2.0};
   const std::vector<double> x = {0.9, -0.4, 1.3, 0.4};  // th[3], ls
-  const double half_log_2pi = 0.5 * std::log(2 * M_PI);
-  // The log density and its gradient, by hand. The fourth term's sigma is
-  // a parameter that its variant marks inactive: the term adds no partial
-  // for it.
+  // The log density and its gradient from Stan Math, each term with the
+  // activity that its variant gives. The fourth term's sigma is a parameter
+  // that its variant marks inactive: the term adds no partial for it.
   double want_lp = 0;
   std::vector<double> want_g(4, 0.0);
-  const double s = std::exp(x[3]);
-  for (int i = 0; i < 3; ++i) {
-    const double z1 = (yv[i] - x[i]) / s;
-    const double z2 = (x[i] - x[3]) / 1.5;
-    want_lp += 2 * (-0.5 * z1 * z1 - x[3] - half_log_2pi);
-    want_lp += -0.5 * z2 * z2 - std::log(1.5) - half_log_2pi;
-    want_g[i] += 2 * z1 / s - z2 / 1.5;
-    want_g[3] += (z1 * z1 - 1) + z2 / 1.5;
+  {
+    stan::math::nested_rev_autodiff nested;
+    Eigen::Matrix<var, -1, 1> th(3);
+    for (int i = 0; i < 3; ++i) th(i) = x[(size_t)i];
+    const var ls = x[3];
+    const var sig = stan::math::exp(ls);
+    const Eigen::Map<const Eigen::VectorXd> y(yv.data(), 3);
+    const var lp = stan::math::skew_normal_lcdf(y, th, sig, 0.5) +
+                   stan::math::skew_normal_lcdf(th, ls, 1.5, 0.5) +
+                   stan::math::skew_normal_lcdf(ls, ls, ls, 0.5) +
+                   stan::math::skew_normal_lcdf(y, th, sig.val(), 0.5);
+    stan::math::grad(lp.vi_);
+    want_lp = lp.val();
+    for (int i = 0; i < 3; ++i) want_g[(size_t)i] = th(i).adj();
+    want_g[3] = ls.adj();
   }
-  want_lp += -std::log(x[3]) - half_log_2pi;
-  want_g[3] += -1 / x[3];
 
   std::vector<double> g_first;
   for (bool multi : {false, true}) {
@@ -2017,14 +2026,14 @@ void test_density_pullback_inline() {
           const ValueId y = b.constant_vec(yv);
           const ValueId sig = b.unary(UnaryOp::Exp, ls);
           // Data outcome, vector location, scalar scale.
-          b.target_add(normal_site(b, {y, th, sig}, 0x6));
+          b.target_add(cdf_site(b, {y, th, sig}, 0x6));
           // A scalar location broadcast over a vector outcome.
-          b.target_add(normal_site(b, {th, ls, b.constant(1.5)}, 0x3));
+          b.target_add(cdf_site(b, {th, ls, b.constant(1.5)}, 0x3));
           // One cell behind all three inputs.
-          b.target_add(normal_site(b, {ls, ls, ls}, 0x7));
+          b.target_add(cdf_site(b, {ls, ls, ls}, 0x7));
           // An input that the variant marks inactive, though the adjoint
           // mask lets every input through.
-          b.target_add(normal_site(b, {y, th, sig}, 0x2, 0x7));
+          b.target_add(cdf_site(b, {y, th, sig}, 0x2, 0x7));
         },
         opt);
     const std::string tag = multi ? "multi-sweep" : "single sweep";
@@ -2088,8 +2097,8 @@ void test_density_pullback_long() {
             const ValueId ls = b.param(Type::scalar());
             const ValueId y = b.constant_vec(yv);
             const ValueId sig = b.unary(UnaryOp::Exp, ls);
-            b.target_add(normal_site(b, {y, th, sig}, 0x6));
-            b.target_add(normal_site(b, {th, y, sig}, 0x5));
+            b.target_add(cdf_site(b, {y, th, sig}, 0x6));
+            b.target_add(cdf_site(b, {th, y, sig}, 0x5));
           },
           opt);
       const std::string tag =

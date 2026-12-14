@@ -29,6 +29,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 #ifdef _WIN32
 #include <malloc.h>
 #endif
@@ -819,30 +821,48 @@ struct CachedBlockPlan {
 void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
                         const BlockLoopPlan& plan, blk::Prog& p);
 
-const CachedBlockPlan& find_or_plan_block_loop(
+// The plans of one function's block loops, by For op, and the function's
+// constants, which every plan reads. A plan is allocated only for a For op
+// that runs, so the index costs one pointer per op of the module, not one
+// plan per op.
+struct BlockPlanCache {
+  std::vector<std::unique_ptr<CachedBlockPlan>> plans;
+  const Function* consts_fn = nullptr;
+  FnConsts consts;
+};
+
+// Plans block loop `oi` into its slot of `cache`, the first time it runs.
+[[gnu::noinline]] const CachedBlockPlan& plan_block_loop_into(
     const Module& m, const Function& fn, OpId oi, const Op& op,
-    std::vector<CachedBlockPlan>& cache) {
-  if (cache.size() <= oi.v) cache.resize(m.num_ops());
-  CachedBlockPlan& cp = cache[oi.v];
-  if (!cp.checked) {
-    cp.checked = true;
-    auto is_const_bound = [&](ValueId v) {
-      for (OpId coi : m.region(fn.body).ops) {
-        const Op def = m.op(coi);
-        if (def.n_out == 1 && m.out(def, 0) == v)
-          return def.kind == OpKind::Const;
-      }
-      return false;
-    };
-    cp.const_bounds =
-        is_const_bound(m.in(op, 0)) && is_const_bound(m.in(op, 1));
-    cp.eligible = plan_block_loop(m, fn, op.first_region, &cp.plan);
-    if (cp.eligible) {
-      compile_block_prog(m, fn, op, cp.plan, cp.prog);
-      cp.eligible = cp.prog.ok;
-    }
+    BlockPlanCache& cache) {
+  if (cache.plans.size() <= oi.v) cache.plans.resize(m.num_ops());
+  std::unique_ptr<CachedBlockPlan>& slot = cache.plans[oi.v];
+  slot = std::make_unique<CachedBlockPlan>();
+  CachedBlockPlan& cp = *slot;
+  cp.checked = true;
+  if (cache.consts_fn != &fn) {
+    cache.consts = collect_fn_consts(m, fn);
+    cache.consts_fn = &fn;
+  }
+  // Both bounds are Const ops at the top of the function's body.
+  const auto& top = cache.consts.top_level;
+  cp.const_bounds =
+      top.count(m.in(op, 0).v) != 0 && top.count(m.in(op, 1).v) != 0;
+  cp.eligible =
+      plan_block_loop(m, fn, op.first_region, &cp.plan, &cache.consts);
+  if (cp.eligible) {
+    compile_block_prog(m, fn, op, cp.plan, cp.prog);
+    cp.eligible = cp.prog.ok;
   }
   return cp;
+}
+
+const CachedBlockPlan& find_or_plan_block_loop(const Module& m,
+                                               const Function& fn, OpId oi,
+                                               const Op& op,
+                                               BlockPlanCache& cache) {
+  if (oi.v < cache.plans.size() && cache.plans[oi.v]) return *cache.plans[oi.v];
+  return plan_block_loop_into(m, fn, oi, op, cache);
 }
 
 const BlockCalloutInfo* find_block_callout(OpKind kind, uint16_t sub) {
@@ -860,15 +880,21 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
   using blk::Instr;
   using blk::K;
   p = blk::Prog{};
-  std::vector<int32_t> tile_of(m.types.size(), -1);
-  std::vector<uint8_t> in_body(m.types.size(), 0);
+  // Maps, not vectors sized to the module: one function may hold thousands
+  // of block loops.
+  std::unordered_map<uint32_t, int32_t> tile_of;
+  std::unordered_set<uint32_t> in_body;
+  const auto tile = [&](ValueId v) -> int32_t {
+    const auto it = tile_of.find(v.v);
+    return it == tile_of.end() ? -1 : it->second;
+  };
   int32_t nt = 0;
   for (uint32_t v : plan.body_vals) {
     tile_of[v] = nt++;
-    in_body[v] = 1;
+    in_body.insert(v);
   }
   const Region& body = m.region(loop, 0);
-  p.iv = tile_of[body.args[0].v];
+  p.iv = tile(body.args[0]);
   const int32_t cell0 = nt;
   nt += (int32_t)plan.cell_tiles.size();
   p.shadow0 = nt;
@@ -877,7 +903,7 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
   p.sink = nt++;
   p.scratch = nt++;
   const auto operand = [&](ValueId v) -> int32_t {
-    if (tile_of[v.v] >= 0) return tile_of[v.v];
+    if (const int32_t t = tile(v); t >= 0) return t;
     tile_of[v.v] = nt;
     p.splats.push_back({v.v, nt});
     return nt++;
@@ -912,7 +938,7 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
   const auto emit_op = [&](OpId oi, bool pure, const auto& self) -> void {
     const Op x = m.op(oi);
     const auto in = [&](int k) { return m.in(x, k); };
-    const auto out = [&](int k) { return tile_of[m.out(x, k).v]; };
+    const auto out = [&](int k) { return tile(m.out(x, k)); };
     Instr I{};
     switch (x.kind) {
       case OpKind::Yield:
@@ -924,7 +950,7 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
       case OpKind::Unary: {
         const ValueId xv = in(0);
         const auto u = (UnaryOp)x.sub;
-        if (!in_body[xv.v]) {
+        if (!in_body.count(xv.v)) {
           // Cranelift calls once and splats (block_simd.rs).
           p.inv_unary.push_back({operand(xv), out(0), u, x.aux});
           return;
@@ -1452,8 +1478,7 @@ void vm_prof_enter(VmScratch& sc, OpProfile* prof, uint32_t oi,
 void vm_prof_leave(VmScratch& sc, OpProfile* prof, const TapeArena& t);
 int32_t vm_run_block_for(const Module& m, uint32_t fn_idx, IrFrame& f,
                          Skips skips, VmScratch& sc, OpProfile* prof, OpId oi,
-                         int64_t lo, int64_t trip,
-                         std::vector<CachedBlockPlan>* block_plans);
+                         int64_t lo, int64_t trip, BlockPlanCache* block_plans);
 
 struct ChunkSite {
   uint32_t oi;
@@ -1497,7 +1522,7 @@ struct ColdCtx {
   Skips skips_;
   VmScratch* sc_ = nullptr;
   OpProfile* prof_ = nullptr;
-  std::vector<CachedBlockPlan>* block_plans_ = nullptr;
+  BlockPlanCache* block_plans_ = nullptr;
   mutable ChunkCapture* capture_ = nullptr;
 
   double* V(ValueId v) const { return f_.vals + m_.val_offset[v.v]; }
@@ -2794,8 +2819,7 @@ struct ColdCtx {
 
 int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
                            IrFrame& f, Skips skips, VmScratch& sc,
-                           OpProfile* prof,
-                           std::vector<CachedBlockPlan>* block_cache,
+                           OpProfile* prof, BlockPlanCache* block_cache,
                            ValueId iv_val, int64_t lo, int64_t start,
                            int64_t count);
 
@@ -2804,12 +2828,13 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
 // give the same bits for kForChunkReduce sums. `B` lanes run per full block
 // (0: no full block); the trips after the last full block run as one partial
 // block with the scalar loop's semantics (see blk::Prog).
-int32_t exec_block_plan_for(const Module& m_, uint32_t fn_idx, IrFrame& f_,
-                            Skips skips_, VmScratch& vm_sc_, OpProfile* prof_,
-                            std::vector<CachedBlockPlan>* block_cache_,
-                            OpId loop_oi, const Op& op,
-                            const CachedBlockPlan& cp, int64_t lo, int64_t trip,
-                            int64_t B, bool chunk_reduce) {
+// Kept out of line: inlined into vm_run_block_for it makes the small loops
+// of an interpreted gradient slower.
+[[gnu::noinline]] int32_t exec_block_plan_for(
+    const Module& m_, uint32_t fn_idx, IrFrame& f_, Skips skips_,
+    VmScratch& vm_sc_, OpProfile* prof_, BlockPlanCache* block_cache_,
+    OpId loop_oi, const Op& op, const CachedBlockPlan& cp, int64_t lo,
+    int64_t trip, int64_t B, bool chunk_reduce) {
   const Function& fn_ = m_.functions[fn_idx];
   const auto V = [&](ValueId v) -> double* {
     return f_.vals + m_.val_offset[v.v];
@@ -3390,6 +3415,18 @@ int32_t exec_block_plan_for(const Module& m_, uint32_t fn_idx, IrFrame& f_,
     commit_deferred(B);
     count_ops(B);
   }
+  if (B == 64 && s > 0 && s < trip && (trip - s) >= 4) {
+    const int64_t nt = (trip - s) & ~int64_t{3};
+    g_block_runs.fetch_add(1, std::memory_order_relaxed);
+    if (run_tiles(s, nt, true)) {
+      commit_lanes(nt);
+      commit_deferred(nt);
+      count_ops(nt);
+    } else if (replay_scalar(s, nt) != 0) {
+      return 1;
+    }
+    s += nt;
+  }
   if (s < trip) {
     const int64_t n = trip - s;
     if (n <= kTile && run_tiles(s, n, false)) {
@@ -3409,18 +3446,20 @@ int32_t exec_block_plan_for(const Module& m_, uint32_t fn_idx, IrFrame& f_,
 // Dispatches a kForBlock loop via exec_block_plan_for when eligible and
 // affine-index bounds hold. Returns 0 on success, 1 on runtime error, or -1
 // to fall through to the VM's scalar loop.
-[[gnu::noinline]] int32_t vm_run_block_for(
-    const Module& m, uint32_t fn_idx, IrFrame& f, Skips skips, VmScratch& sc,
-    OpProfile* prof, OpId oi, int64_t lo, int64_t trip,
-    std::vector<CachedBlockPlan>* block_plans) {
+[[gnu::noinline]] int32_t vm_run_block_for(const Module& m, uint32_t fn_idx,
+                                           IrFrame& f, Skips skips,
+                                           VmScratch& sc, OpProfile* prof,
+                                           OpId oi, int64_t lo, int64_t trip,
+                                           BlockPlanCache* block_plans) {
   if (lo < std::numeric_limits<int32_t>::min() ||
       lo > std::numeric_limits<int32_t>::max() ||
       trip > (int64_t)std::numeric_limits<int32_t>::max() - lo + 1)
     return -1;
   const Function& fn = m.functions[fn_idx];
   const Op op = m.op(oi);
-  std::vector<CachedBlockPlan> local_cache;
-  auto& cache = block_plans ? *block_plans : local_cache;
+  // Built only without a cache: a gradient runs this for every block loop.
+  std::optional<BlockPlanCache> local_cache;
+  BlockPlanCache& cache = block_plans ? *block_plans : local_cache.emplace();
   const CachedBlockPlan& cp = find_or_plan_block_loop(m, fn, oi, op, cache);
   if (!cp.eligible) return -1;
   for (const auto& cc : cp.plan.contig_checks) {
@@ -3926,8 +3965,7 @@ inline int64_t vm_checked_index(double raw, int64_t size) {
 class VmCompiler {
  public:
   VmCompiler(const Module& m, const Function& fn, IrFrame& f, Skips skips,
-             std::vector<CachedBlockPlan>* block_plans = nullptr,
-             bool profile = false)
+             BlockPlanCache* block_plans = nullptr, bool profile = false)
       : m_(m),
         fn_(fn),
         f_(f),
@@ -5112,7 +5150,7 @@ class VmCompiler {
   const Function& fn_;
   IrFrame& f_;
   Skips skips_;
-  std::vector<CachedBlockPlan>* block_plans_ = nullptr;
+  BlockPlanCache* block_plans_ = nullptr;
   bool profile_ = false;
   size_t reserve_hint_ = 0;
   VmFunc* vm_ = nullptr;
@@ -5188,10 +5226,11 @@ struct VmScratch {
   while (!sc.prof_stack.empty()) vm_prof_leave(sc, prof, t);
 }
 
-[[gnu::noinline]] int32_t vm_run_fallback(
-    const Module& m, uint32_t fn_idx, IrFrame& f, Skips skips, VmScratch& sc,
-    OpProfile* prof, std::vector<CachedBlockPlan>* block_plans,
-    uint32_t op_id) {
+[[gnu::noinline]] int32_t vm_run_fallback(const Module& m, uint32_t fn_idx,
+                                          IrFrame& f, Skips skips,
+                                          VmScratch& sc, OpProfile* prof,
+                                          BlockPlanCache* block_plans,
+                                          uint32_t op_id) {
   return ColdCtx{m,    m.functions[fn_idx], fn_idx, f, skips, &sc,
                  prof, block_plans}
       .exec_fallback_op(OpId{op_id});
@@ -5240,7 +5279,6 @@ struct VmScratch {
 #endif
       for (uint32_t n = 0; n < len; ++n) yv[n] = std::log(xv[n]);
       break;
-#if defined(__wasm_simd128__)
     case UnaryOp::InvLogit:
       if (len >= 4) {
         stanli::block_math::block_inv_logit(xv, yv, (int)len);
@@ -5255,7 +5293,6 @@ struct VmScratch {
       }
       for (uint32_t n = 0; n < len; ++n) yv[n] = stan::math::log1p_exp(xv[n]);
       break;
-#endif
     case UnaryOp::Sqrt:
       for (uint32_t n = 0; n < len; ++n) yv[n] = std::sqrt(xv[n]);
       break;
@@ -5906,7 +5943,7 @@ struct VmScratch {
 
 int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
                 Skips skips, VmScratch& sc, OpProfile* prof = nullptr,
-                std::vector<CachedBlockPlan>* block_plans = nullptr) {
+                BlockPlanCache* block_plans = nullptr) {
   double* const vals = f.vals;
   double* const adj = f.adj;
   const double* const pool =
@@ -6864,8 +6901,7 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
 
 int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
                            IrFrame& f, Skips skips, VmScratch& sc,
-                           OpProfile* prof,
-                           std::vector<CachedBlockPlan>* block_cache,
+                           OpProfile* prof, BlockPlanCache* block_cache,
                            ValueId iv_val, int64_t lo, int64_t start,
                            int64_t count) {
   VmCompiler compiler(m, m.functions[fn_idx], f, skips, block_cache,
@@ -6898,10 +6934,10 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
 
 // Runs a compiled VM function on `frame`, recording function-level timing and
 // unwinding any active profiling scopes on error or exception.
-int32_t run_vm_function(
-    const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& frame,
-    Skips skips, VmScratch& sc, OpProfile* prof = nullptr,
-    std::vector<CachedBlockPlan>* block_plans = nullptr) noexcept {
+int32_t run_vm_function(const VmFunc& vm, const Module& m, uint32_t fn_idx,
+                        IrFrame& frame, Skips skips, VmScratch& sc,
+                        OpProfile* prof = nullptr,
+                        BlockPlanCache* block_plans = nullptr) noexcept {
   const uint64_t t0 =
       __builtin_expect(prof != nullptr, 0) ? profile_ticks() : 0;
   try {
@@ -6942,7 +6978,7 @@ int32_t run_vm_function(
 
 int32_t interpret(const Module& m, uint32_t fn_idx, IrFrame& frame) noexcept {
   try {
-    std::vector<CachedBlockPlan> block_plans;
+    BlockPlanCache block_plans;
     VmCompiler compiler(m, m.functions[fn_idx], frame, Skips{}, &block_plans,
                         false);
     VmFunc vm;
@@ -6979,7 +7015,7 @@ int32_t interpret_op(const Module& m, uint32_t fn_idx, IrFrame& frame,
 struct InterpRunner::VmCache {
   struct Slot {
     std::unique_ptr<VmFunc> func;
-    std::vector<CachedBlockPlan> block_plans;
+    BlockPlanCache block_plans;
   };
   std::vector<Slot> slots;
   VmScratch scratch;
@@ -7757,9 +7793,13 @@ extern "C" int32_t jit_binary_value(stanli_jit_frame* frame, uint32_t op,
     return store_error(frame, std::current_exception());
   }
 }
-extern "C" void jit_binary_pullback(uint32_t op, uint32_t law, double a,
-                                    double b, double y, double seed,
-                                    double* adj) noexcept {
+// Flattened so that the compiler inlines binary_pullback here, whatever else
+// this file holds: the JIT calls this once per lane of a block loop's
+// pullback.
+extern "C" [[gnu::flatten]] void jit_binary_pullback(uint32_t op, uint32_t law,
+                                                     double a, double b,
+                                                     double y, double seed,
+                                                     double* adj) noexcept {
   try {
     stanli::ir::binary_pullback((stanli::ir::BinaryOp)op, (uint8_t)law, a, b, y,
                                 seed, adj[0], adj[1]);

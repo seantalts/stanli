@@ -194,7 +194,7 @@ backward() -> gradient
 | [`runtime/src/stanlir_model_runner.cpp`](../runtime/src/stanlir_model_runner.cpp), [`stanlir_runner.cpp`](../runtime/src/stanlir_runner.cpp), [`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp), [`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp), [`stanlir_wasm_emit.cpp`](../runtime/src/stanlir_wasm_emit.cpp) | `Executor`, `StanLirRunner`, flat `VmFunc` bytecode interpreter, Cranelift JIT bridge, browser WASM emitter. |
 | [`rust/stanli_jit/`](../rust/stanli_jit/README.md) | Cranelift native JIT crate (`slr1.rs`, `slr1_gen.rs`, `lib.rs`). |
 | [`runtime/stdlib/`](../runtime/stdlib/README.md) | Stan-authored stdlib functions (`.stanfunctions`), `@vjp` pullbacks, and generated MIR/kernel tables. |
-| [`runtime/kernels/`](../runtime/kernels/), [`runtime/src/dense_blas.cpp`](../runtime/src/dense_blas.cpp) | Precompiled C++ kernels (`densities.cpp`, `stdlib_densities*.cpp`, `elementwise.cpp`, `constrain.cpp`, `matrix_fns.cpp`, `library_fns.cpp`, `probability_fns.cpp`, `ode.cpp`, etc.) and Accelerate BLAS/LAPACK dispatch. |
+| [`runtime/kernels/`](../runtime/kernels/), [`runtime/src/dense_blas.cpp`](../runtime/src/dense_blas.cpp) | Precompiled C++ kernels (`densities.cpp`, `elementwise.cpp`, `constrain.cpp`, `matrix_fns.cpp`, `library_fns.cpp`, `probability_fns.cpp`, `ode.cpp`, etc.) and Accelerate BLAS/LAPACK dispatch. |
 | [`runtime/src/reduce_sum.cpp`](../runtime/src/reduce_sum.cpp), [`stanlir_parfor.cpp`](../runtime/src/stanlir_parfor.cpp), [`row_kernel.cpp`](../runtime/src/row_kernel.cpp), [`whiten.cpp`](../runtime/src/whiten.cpp) | Deterministic within-chain parallelism (`reduce_sum`, `ParFor`, row-separable kernels) and Laplace whitening. |
 | [`runtime/src/nuts.cpp`](../runtime/src/nuts.cpp), [`algorithms.cpp`](../runtime/src/algorithms.cpp), [`rng_draw.cpp`](../runtime/src/rng_draw.cpp) | NUTS sampler, Laplace/ADVI/Pathfinder/fixed_param services, shared RNG draws. |
 | [`runtime/src/capi.cpp`](../runtime/src/capi.cpp), [`python/`](../python/), [`r/`](../r/), [`js/`](../js/), [`web/`](../web/) | Stable C ABI, Python ctypes package, R package (`r/src/stanli_capi.h` mirrors `capi.h`), npm package, and browser demo. |
@@ -266,12 +266,11 @@ First decide which layer owns the function:
    distributions, and pure Stan Math functions.**
    Write or edit the `.stanfunctions` file under `runtime/stdlib/scalar/`,
    `matrix/`, or `special/` (using `@vjp(pullback_fn)` when a hand-written
-   derivative avoids cancellation). `stanc --stdlib` compiles it to embedded
-   portable MIR, and scalar densities also generate C++ kernels. Regenerate
-   after edits:
+   derivative avoids cancellation). `stanc --stdlib` compiles it to the
+   embedded portable MIR (`runtime/stdlib/gen/stdlib_mir.inc`), which the
+   StanLIR passes inline; no C++ kernel is generated. Regenerate after edits:
    ```sh
    python3 tools/stdlib_emit/gen_stdlib_mir.py
-   python3 tools/stdlib_emit/gen_stdlib.py build-rel   # when editing scalar/
    ```
    See [`runtime/stdlib/README.md`](../runtime/stdlib/README.md) for the full
    conventions, intrinsics, check ordering, and tests.
@@ -469,7 +468,6 @@ python3 tools/verify_refs.py deps/posteriordb \
 python3 tools/ir_schema/gen_ir.py --check
 python3 tools/gen_docs.py --check
 python3 tools/stdlib_emit/gen_stdlib_mir.py --check
-python3 tools/stdlib_emit/gen_stdlib.py build-rel --check
 tools/check_r_capi_copy.sh
 python3 tools/check_isa_baseline.py build-rel/libstanli.so
 ```

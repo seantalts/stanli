@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -544,10 +545,11 @@ void test_control_flow_effects_and_fallback() {
 }
 
 #ifdef STANLI_EMBED_STANC
-void check_compiled_stan_model(const std::string& label,
-                               const std::string& stan_code,
-                               const std::string& data_json,
-                               bool expect_simd_ops = false) {
+// Returns the program, for checks on its module.
+std::shared_ptr<const StanLirProgram> check_compiled_stan_model(
+    const std::string& label, const std::string& stan_code,
+    const std::string& data_json, bool expect_simd_ops = false,
+    WasmEmitStats* simd_stats = nullptr) {
   const StancResult sr = embedded_stanc_compile(
       stan_code.c_str(), (label + ".stan").c_str(), nullptr, 0, 0);
   check(sr.mir.has_value(), label + ": stanc failed: " + sr.error);
@@ -576,6 +578,8 @@ void check_compiled_stan_model(const std::string& label,
       label.c_str(), r_simd.wasm_bytes.size(), v_simd.simd_ops,
       r_simd.stats.imports_used, r_scalar.wasm_bytes.size(),
       r_simd.stats.ops_emitted);
+  if (simd_stats) *simd_stats = r_simd.stats;
+  return cm.program.program;
 }
 
 void test_real_stan_models() {
@@ -908,9 +912,131 @@ void test_run_bounds_checks_and_local_reuse() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// The passes that the emitter keeps for a kForBlock loop with a constant
+// trip count must cover every pass that the run time dispatch can take with
+// the same B. A 32-trip loop whose bounds are defined inside a branch (for
+// example bernoulli_logit_lpmf(head(y, 32) | ...) under `if (a > 0)`) runs
+// with B = 64, so it takes no full block and needs the tail pass. When the
+// emitter decided with B = 32 it dropped the tail and scalar passes, and the
+// loop added nothing to the target.
+void test_block_trip_plan_matches_dispatch() {
+  for (int W : {1, 2}) {
+    for (bool const_bounds : {false, true}) {
+      for (int64_t lo : {int64_t{1}, int64_t{0}, int64_t{-5}}) {
+        for (int64_t trip = 0; trip <= 300; ++trip) {
+          const WasmBlockTripPlan p =
+              wasm_block_trip_plan(true, lo, lo + trip - 1, const_bounds, W);
+          const std::string tag =
+              "W=" + std::to_string(W) +
+              " const_bounds=" + std::to_string(const_bounds) +
+              " lo=" + std::to_string(lo) + " trip=" + std::to_string(trip);
+          check(p.trip == trip, "trip count: " + tag);
+          const int64_t want_B = (const_bounds && trip < kBlockLanes)
+                                     ? (trip & ~int64_t{3})
+                                     : kBlockLanes;
+          check(p.B == want_B, "B as vm_run_block_for: " + tag);
+          // The run time dispatch in emit_block_for, with B = p.B.
+          const bool ok = p.i32_ok && trip >= 9 && trip >= p.B;
+          int64_t t = 0;
+          bool full = false, tail = false, scalar = false;
+          while (ok && p.B > 0 && t + p.B <= trip) {
+            t += p.B;
+            full = true;
+          }
+          // The unified 4-lane tail after full 64-lane blocks belongs to the
+          // full pass and runs only when the full pass exists.
+          if (full && p.B == kBlockLanes && ((trip - t) & ~int64_t{3}) >= 4)
+            t += (trip - t) & ~int64_t{3};
+          const int64_t nt = (trip - t) & -int64_t{W};
+          if (p.i32_ok && nt > 0 && nt <= kBlockLanes) {
+            t += nt;
+            tail = true;
+          }
+          if (t < trip) scalar = true;
+          check(!full || p.need_full, "full pass reachable: " + tag);
+          check(!tail || p.need_tail, "tail pass reachable: " + tag);
+          check(!scalar || p.need_scalar, "scalar pass reachable: " + tag);
+        }
+      }
+    }
+  }
+  // The case from the review: a branch-local 32-trip loop.
+  const WasmBlockTripPlan branch = wasm_block_trip_plan(true, 1, 32, false, 2);
+  check(branch.B == kBlockLanes && !branch.need_full && branch.need_tail,
+        "branch-local 32-trip loop: B = 64 and the tail pass is kept");
+  const WasmBlockTripPlan top = wasm_block_trip_plan(true, 1, 32, true, 2);
+  check(top.B == 32 && top.need_full && !top.need_tail && !top.need_scalar,
+        "top-level 32-trip loop: one full block of 32 lanes");
+  const WasmBlockTripPlan unknown = wasm_block_trip_plan(false, 0, 0, true, 2);
+  check(unknown.need_full && unknown.need_tail && unknown.need_scalar,
+        "unknown trip count keeps every pass");
+}
+
+#ifdef STANLI_EMBED_STANC
+// A density loop over 32 constant trips inside a branch emits and validates
+// with every pass that its run time dispatch reaches.
+bool is_top_level_const(const Module& m, uint32_t fn, ValueId v) {
+  for (OpId oi : m.region(m.functions[fn].body).ops) {
+    const ir::Op op = m.op(oi);
+    if (op.n_out == 1 && m.out(op, 0) == v) return op.kind == OpKind::Const;
+  }
+  return false;
+}
+
+// Whether a kForBlock For anywhere in function fn has a bound that is not
+// a top-level Const (the case where the block width stays 64).
+bool has_branch_local_block_loop(const Module& m, uint32_t fn, RegionId r) {
+  for (OpId oi : m.region(r).ops) {
+    const ir::Op op = m.op(oi);
+    if (op.kind == OpKind::For && (op.law & kForBlock) != 0 &&
+        (!is_top_level_const(m, fn, m.in(op, 0)) ||
+         !is_top_level_const(m, fn, m.in(op, 1))))
+      return true;
+    for (int k = 0; k < op.n_regions; ++k)
+      if (has_branch_local_block_loop(m, fn, op.region_id(k))) return true;
+  }
+  return false;
+}
+
+void test_branch_local_short_density_loop() {
+  WasmEmitStats stats;
+  const auto prog = check_compiled_stan_model(
+      "branch_local_32_trip",
+      R"(
+      data { int<lower=1> N; array[N] int<lower=0,upper=1> y; vector[N] x; }
+      parameters { real a; }
+      model {
+        a ~ normal(0, 1);
+        if (a > 0)
+          target += bernoulli_logit_lpmf(head(y, 32) | head(x, 32) + a);
+      }
+      )",
+      R"({"N": 40, "y": [0,1,0,1,1,0,1,0,0,1,1,1,0,0,1,0,
+          0,1,0,1,1,0,1,0,0,1,1,1,0,0,1,0,1,1,0,0,1,0,1,0],
+          "x": [-1.5,-1.3,-1.1,-0.9,-0.7,-0.5,-0.3,-0.1,0.1,0.3,0.5,0.7,
+                0.9,1.1,1.3,1.5,-1.5,-1.3,-1.1,-0.9,-0.7,-0.5,-0.3,-0.1,
+                0.1,0.3,0.5,0.7,0.9,1.1,1.3,1.5,0.2,0.4,0.6,0.8,1.0,1.2,
+                1.4,1.6]})",
+      /*expect_simd_ops=*/false, &stats);
+  // The model must reach the case: a block loop whose bounds the branch
+  // defines, so that it runs with B = 64 and only the tail pass.
+  check(stats.block_loops >= 1, "branch_local_32_trip: a block loop emitted");
+  bool branch_local = false;
+  if (prog && prog->module)
+    for (uint32_t f : {prog->ad.fwd_fn, prog->plain_fn})
+      if (f != kNone && has_branch_local_block_loop(
+                            *prog->module, f, prog->module->functions[f].body))
+        branch_local = true;
+  check(branch_local,
+        "branch_local_32_trip: the block loop's bounds are not top-level");
+}
+#endif
+
 }  // namespace
 
 int main() {
+  test_block_trip_plan_matches_dispatch();
   test_synthetic_ops_and_block_simd();
   test_control_flow_effects_and_fallback();
   test_simd_probe_and_opcodes();
@@ -918,6 +1044,7 @@ int main() {
   test_run_bounds_checks_and_local_reuse();
 #ifdef STANLI_EMBED_STANC
   test_real_stan_models();
+  test_branch_local_short_density_loop();
 #endif
   return finish("test_stanlir_wasm_emit");
 }

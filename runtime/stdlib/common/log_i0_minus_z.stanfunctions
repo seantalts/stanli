@@ -1,0 +1,49 @@
+// log(I_0(z)) - z for z >= 7.75, from the asymptotic series that Stan Math's
+// log_modified_bessel_first_kind(0, z) evaluates there, without adding and
+// subtracting z: von_mises_lpdf at large kappa (1e6, 1e308) needs it
+// without cancellation. Its derivative by AD, -0.5 / z - p'(1 / z) / (p z^2),
+// is 1 - I_1(z) / I_0(z) with the sign changed, also without cancellation.
+real log_i0_minus_z(real z) {
+  real r = 1.0 / z;
+  if (z < 500.0) {
+    real p_mid
+        = 3.98942280401425088e-01
+          + r * (4.98677850604961985e-02
+          + r * (2.80506233928312623e-02
+          + r * (2.92211225166047873e-02
+          + r * (4.44207299493659561e-02
+          + r * (1.30970574605856719e-01
+          + r * (-3.35052280231727022e+00
+          + r * (2.33025711583514727e+02
+          + r * (-1.13366350697172355e+04
+          + r * (4.24057674317867331e+05
+          + r * (-1.23157028595698731e+07
+          + r * (2.80231938155267516e+08
+          + r * (-5.01883999713777929e+09
+          + r * (7.08029243015109113e+10
+          + r * (-7.84261082124811106e+11
+          + r * (6.76825737854096565e+12
+          + r * (-4.49034849696138065e+13
+          + r * (2.24155239966958995e+14
+          + r * (-8.13426467865659318e+14
+          + r * (2.02391097391687777e+15
+          + r * (-3.08675715295370878e+15
+          + r * 2.17587543863819074e+15))))))))))))))))))));
+    return log(p_mid) - 0.5 * log(z);
+  }
+  real p_far
+      = 3.98942280401432905e-01
+        + r * (4.98677850491434560e-02
+        + r * (2.80506308916506102e-02
+        + r * (2.92179096853915176e-02 + r * 4.53371208762579442e-02)));
+  return log(p_far) - 0.5 * log(z);
+}
+
+// log(I_0(kappa)) - (kappa >= 7.75 ? kappa : 0), branching so only the
+// active regime evaluates its Bessel series or call.
+real von_mises_log_i0(real kappa) {
+  if (kappa >= 7.75) {
+    return log_i0_minus_z(kappa);
+  }
+  return log_modified_bessel_first_kind(0, kappa);
+}

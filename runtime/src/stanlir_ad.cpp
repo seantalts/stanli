@@ -1307,6 +1307,7 @@ class ReverseAd {
   // (FunctionRole::FwdBwd).
   std::vector<uint8_t> fused_for_, fused_body_, tape_repeated_, fused_outer_;
   std::vector<std::pair<OpId, OpId>> for_pairs_;
+  std::vector<OpId> bwd_chunk_candidates_;
   // Rematerialization: values the Bwd recomputes instead of saving, and Ifs
   // whose condition it recomputes instead of pushing a bit.
   std::vector<uint8_t> remat_, if_remat_;
@@ -2947,7 +2948,7 @@ void ReverseAd::plan_reduce_loops() {
     // stanguide_map_rect_logistic 12), against -10% to -47% in the
     // interpreter.
     const int64_t trips = static_trips(m_, info_.def_op, op);
-    if (trips >= 0 && trips < kBlockLanes) continue;
+    if (trips >= 0 && trips < 48) continue;
     ReduceLoopShape shape;
     if (!match_reduce_loop(m_, oi, &shape, &info_.def_op)) continue;
     const RegionId body = op.region_id(0);
@@ -3275,7 +3276,9 @@ void ReverseAd::gen_reduce_for(const ReduceLoop& rl, ValueMap& map) {
   b_.set_region(parent);
   const OpenLoop folds = loops_.back();
   loops_.pop_back();
-  b_.emit(OpKind::For, 0, {lo, hi}, {}, 0, kForBlock, 0, 1, rr);
+  const OpId bwd_oi =
+      b_.emit(OpKind::For, 0, {lo, hi}, {}, 0, kForBlock, 0, 1, rr);
+  bwd_chunk_candidates_.push_back(bwd_oi);
   for (uint32_t c : folds.flush) {
     const ValueId cell_v{members_[c].front()}, comp = comp_value_[c];
     b_.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole,
@@ -4764,6 +4767,16 @@ AdResult ReverseAd::run() {
         m_.or_op_law(ad_oi, kForChunkReduce);
       }
     }
+    auto mark_one = [&](uint32_t fn, const std::vector<OpId>& cands) {
+      for (OpId oi : cands) {
+        const Op op = m_.op(oi);
+        if (op.kind == OpKind::For && (op.law & kForBlock) &&
+            !(op.law & (kForReverse | kLoopPushTrip)) && op.n_out == 0 &&
+            block_simd_eligible(m_, m_.functions[fn], op.first_region))
+          m_.or_op_law(oi, kForChunkReduce);
+      }
+    };
+    mark_one(res.fwdbwd_fn, bwd_chunk_candidates_);
     return res;
   }
 
@@ -4820,6 +4833,16 @@ AdResult ReverseAd::run() {
       m_.or_op_law(ad_oi, kForChunkReduce);
     }
   }
+  auto mark_one = [&](uint32_t fn, const std::vector<OpId>& cands) {
+    for (OpId oi : cands) {
+      const Op op = m_.op(oi);
+      if (op.kind == OpKind::For && (op.law & kForBlock) &&
+          !(op.law & (kForReverse | kLoopPushTrip)) && op.n_out == 0 &&
+          block_simd_eligible(m_, m_.functions[fn], op.first_region))
+        m_.or_op_law(oi, kForChunkReduce);
+    }
+  };
+  mark_one(res.bwd_fn, bwd_chunk_candidates_);
   return res;
 }
 
@@ -5079,6 +5102,20 @@ std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
       }
       w.u32((uint32_t)p.proven_indirect_adj_idx.size());
       for (uint32_t oi : p.proven_indirect_adj_idx) w.u32(oi);
+      w.u32((uint32_t)p.arm_guards.size());
+      for (const BlockLoopPlan::ArmGuard& g : p.arm_guards) {
+        w.u32(g.cond);
+        w.u8(g.when_true ? 1 : 0);
+        w.u32((uint32_t)g.finite.size());
+        for (uint32_t v : g.finite) w.u32(v);
+      }
+      w.u32((uint32_t)p.arm_skips.size());
+      for (const BlockLoopPlan::ArmSkip& s : p.arm_skips) {
+        w.u32(s.op_idx);
+        w.u32(s.guard);
+        w.u8(s.fill_mask);
+        for (int k = 0; k < 3; ++k) w.f64(s.fill[k]);
+      }
     }
   }
   return std::move(w.out);
