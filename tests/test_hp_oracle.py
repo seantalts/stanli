@@ -7,7 +7,8 @@ algebraic solver, integrate_1d and ODE solves.
 
 Only the gate tests run without mpmath. The dense-product tests need numpy
 and skip without it. The classes that compile a model need deps/stanc3/stanc,
-which configuring the build requires, and fail without it."""
+which configuring the build requires, built from STANC3_SRC_SHA, and fail
+without it."""
 
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ import math
 import os
 import pathlib
 import random
+import shutil
 import sys
 import tempfile
 import unittest
@@ -39,7 +41,6 @@ except ImportError:
     HAVE_MP = False
 
 HAVE_NP = HAVE_MP and mpdense.np is not None
-STANC = REPO / "deps" / "stanc3" / "stanc"
 U = 2.0 ** -53
 
 
@@ -584,12 +585,10 @@ class Interpreter(unittest.TestCase):
     """Small models through stanc and the interpreter."""
 
     def interp(self, code, data=None):
-        from common import compile_mir
+        from common import compile_code
         from mpinterp import Interp
-        d = pathlib.Path(tempfile.mkdtemp())
-        (d / "m.stan").write_text(code)
         mp.dps = 50
-        return Interp(compile_mir(d / "m.stan"), data or {})
+        return Interp(compile_code(code), data or {})
 
     def tearDown(self):
         mp.dps = 15
@@ -714,6 +713,7 @@ class ReviewFixes(unittest.TestCase):
         import hp_eval
         from mpinterp import Interp
         d = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
         (d / "m.stan").write_text(code)
 
         class Seeded(Interp):

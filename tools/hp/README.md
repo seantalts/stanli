@@ -4,8 +4,10 @@ A high-precision reference for stanli's log density and gradient, used to
 measure how far CmdStan and stanli each are from the true value.
 
 The reference is an mpmath interpreter over stanli's MIR (`stanc --O0
---debug-optimized-mir`). It evaluates `log_prob_propto_jacobian` at 80 digits
-with the same propto term dropping as Stan Math. It needs `mpmath` and, for
+--debug-optimized-mir`, from the pinned stanc3; see
+[Where the MIR comes from](#where-the-mir-comes-from)). It evaluates
+`log_prob_propto_jacobian` at 80 digits with the same propto term dropping
+as Stan Math. It needs `mpmath` and, for
 speed, `gmpy2` and `numpy` (for [the dense path](#the-dense-path)); point
 `PYTHONPATH` at a directory holding them. Without `numpy` the results are the
 same, only slower.
@@ -98,8 +100,9 @@ within 10 ULP of CmdStan passes, as `cmdstan` with the reason
 `cmdstan_ulps`. Scoring CmdStan itself drops both clauses that use `c`.
 
 **Provenance.** The calibration numbers in this README and in TESTING.md were
-measured against CmdStan on MIR from stanc3 `1083383`, not the pinned
-`6909f36`. The stanli arm awaits a build against the pinned `6909f36`.
+measured against CmdStan on MIR from stanc3 `1083383`, not `6909f36`,
+which `deps/pins.env` pinned at the time. The pin has moved since, and the
+calibration has not been repeated against the current pin.
 
 ## Points
 
@@ -253,10 +256,40 @@ the old bound, or stanli more than 5 ULP farther from it than CmdStan.
 `platform_bounds`, which `tools/verify_refs.py --truth-bounds-from` writes
 from replay logs of other platforms. The tool adds no entries.
 
+## Where the MIR comes from
+
+`common.py` compiles each model with `deps/stanc3/stanc`, which
+`tools/dev_setup.sh` builds from `STANC3_SRC_SHA` in `deps/pins.env`, the
+same stanc3 that stanli embeds. Before the first compile it checks that
+`deps/stanc3/stanc.src`, the record of that build, names this revision, and
+it stops with the command that rebuilds the compiler when it does not.
+Other tools read stanli's portable MIR (`STANLI6:`). The reference reads
+stanc3's own S-expression MIR instead, so that it does not depend on
+`compiler/ocaml/portable_mir.ml`, and a bug there shows up as a difference
+from the reference.
+
+The S-expression format has no schema of its own. It is the printed form of
+stanc3's MIR types (`Program.t`, `Stmt.Fixed`, `Expr.Fixed`) at the pinned
+revision. `sexp.py` parses it into nested lists, and `mpinterp.py` reads:
+
+- the program fields `functions_block` (each with `fdname`, `fdargs` and
+  `fdbody`), `prepare_data`, `log_prob` and `generate_quantities`;
+- statements and expressions as `((pattern P) (meta M))`, where an
+  expression's meta holds its type and its autodiff level (`pat`, `meta`,
+  `ty_of` and `ad_of` in `mpinterp.py`);
+- the fields of the statement patterns, such as `decl_id`, `decl_type`
+  and `initialize` of `Decl`, `loopvar`, `lower`, `upper` and `body` of
+  `For`, `constrain` and `dims` of `FnReadParam`, and `var` of
+  `FnWriteParam`.
+
+A pin bump can change any of these. `tests/test_hp_reference.py` and
+`tests/test_hp_oracle.py` compile small models through them to catch that.
+
 ## Other files
 
-`census.py` and `census_report.py` record why
-multiprecision stanli (Stan Math with a wider scalar type) was not used.
+`census.py` (with the same pinned stanc3, or the one that `--stanc` names)
+and `census_report.py` record why multiprecision stanli (Stan Math with a
+wider scalar type) was not used.
 `mpinterp.py` is the interpreter; `mpdens.py`, `mpextra.py`, `mpfun.py`,
 `mptrans.py` and `mpvals.py` hold densities, transforms, functions and value
 types. `contract.py` holds the default gate, the condition scale, the points
