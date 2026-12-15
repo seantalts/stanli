@@ -11,7 +11,11 @@
 //!
 //! `KernelBuilder` follows `emit_simd_lane_ops` op for op, with the same
 //! storage rules as `RegFusedStorage` and `TileStageStorage`, and emits each
-//! `F64X2` instruction as the same lane operation on 4 lanes. Ops that it
+//! `F64X2` instruction as the same lane operation on 4 lanes, so finite,
+//! `±0.0` and `±Inf` results have the same bits. A NaN can carry a
+//! different payload when two NaNs meet, because Cranelift may swap the
+//! operands of an add or multiply to fold a memory load; see
+//! `crate::x86_simd`. Ops that it
 //! does not cover (the 32-bit integer ones) make it decline, and the caller
 //! keeps the `F64X2` loop. Checks that the `F64X2` loop makes as it goes
 //! (`CAST_TO_I32` ranges, reject-ifs) go into one mask that the caller
@@ -86,6 +90,8 @@ pub(super) struct KernelPlan {
     pub shadow_any: Vec<(usize, u16)>,
     /// The mask accumulator of failed checks, if any.
     pub fail: Option<u16>,
+    /// The kernel's machine code (filled in once it is known to fit).
+    pub code: Vec<u8>,
 }
 
 /// The rejection: the op that the kernel cannot run.
@@ -499,6 +505,11 @@ impl KernelBuilder<'_, '_> {
                         };
                         let av = self.get_val(input(0))?;
                         let bv = self.get_val(input(1))?;
+                        // IR operand order. Cranelift may commute an add or
+                        // multiply to fold a load, so when both operands
+                        // are NaNs with different payloads the two paths
+                        // can return different NaNs (x86 returns the first
+                        // operand's). Every other result has the same bits.
                         let yv = self.alu(op, av, bv);
                         self.put_val(y, yv);
                     }
@@ -896,6 +907,7 @@ impl Lower<'_, '_> {
                 shadows: Vec::new(),
                 shadow_any: Vec::new(),
                 fail: None,
+                code: Vec::new(),
             },
             vals: HashMap::default(),
             masks: HashMap::default(),
@@ -936,7 +948,12 @@ impl Lower<'_, '_> {
                 return None;
             }
         }
-        Some(kb.out)
+        // Encode now, so that a kernel that does not fit (too many
+        // accumulators or arguments, or a stack frame too deep to skip
+        // probes) keeps the F64X2 loop instead of failing the compile.
+        let mut kp = kb.out;
+        kp.code = crate::x86_simd::compile(&kp.k, self.avx?).ok()?;
+        Some(kp)
     }
 
     /// Calls the kernel of `kp` over `nbytes` (a multiple of 32; of 64 when
@@ -951,10 +968,7 @@ impl Lower<'_, '_> {
         nbytes: Value,
         iv_base: Option<Value>,
     ) -> Result<(cranelift_codegen::ir::StackSlot, Layout), Fail> {
-        let abi = self.avx.expect("AVX kernels are on");
-        let bytes = crate::x86_simd::compile(&kp.k, abi)
-            .map_err(|e| (ERR_INTERNAL, format!("AVX block kernel: {}", e.0)))?;
-        let at = self.code.borrow_mut().place_kernel(bytes)?;
+        let at = self.code.borrow_mut().place_kernel(kp.code.clone())?;
         let l = kp.k.layout();
         let slot = stack_slot(&mut self.b, l.size() as u32);
         self.b.ins().stack_store(PTR, nbytes, slot, Layout::NBYTES);

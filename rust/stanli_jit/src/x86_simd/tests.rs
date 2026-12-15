@@ -629,8 +629,11 @@ impl Bufs {
     }
 }
 
-/// Compares two runs, treating any two NaNs as equal (the emulator and the
-/// reference both use Rust arithmetic; hardware NaN payloads differ).
+/// Compares two runs, treating any two NaNs as equal. NaN payloads are not
+/// part of the contract: when two NaNs with different payloads meet, x86
+/// returns the first operand's, and operand order can differ between the
+/// kernel, Cranelift's `F64X2` code and the Rust reference. Every other
+/// value, `±0.0` and `±Inf` included, must match bit for bit.
 fn same(k: &Kernel, a: &Bufs, b: &Bufs, what: &str) {
     let l = k.layout();
     let eq = |x: u64, y: u64| x == y || (f(x).is_nan() && f(y).is_nan());
@@ -682,7 +685,7 @@ fn allocation_matches_the_reference_under_pressure() {
             same(&k, &want, &got, &format!("case {case} {abi:?}"));
             // Encoding never panics, and the code ends with vzeroupper; ret
             // before its constant pool.
-            let code = p.encode();
+            let code = p.encode().unwrap();
             assert!(code.windows(4).any(|w| w == [0xC5, 0xF8, 0x77, 0xC3]));
         }
     }
@@ -738,8 +741,8 @@ fn win64_saves_only_the_vector_registers_it_uses() {
         ptr: p,
         src: Src::V(e),
     });
-    let sysv = allocate(&k, Abi::SysV).unwrap().encode();
-    let win = allocate(&k, Abi::Win64).unwrap().encode();
+    let sysv = allocate(&k, Abi::SysV).unwrap().encode().unwrap();
+    let win = allocate(&k, Abi::Win64).unwrap().encode().unwrap();
     // Temporaries come from ymm3 up, so this kernel touches no ymm6..15 and
     // the two ABIs differ only in the argument register.
     assert_eq!(sysv.len(), win.len());
@@ -765,11 +768,98 @@ fn win64_saves_only_the_vector_registers_it_uses() {
             src: Src::V(v),
         });
     }
-    let win = allocate(&big, Abi::Win64).unwrap().encode();
+    let win = allocate(&big, Abi::Win64).unwrap().encode().unwrap();
     // `vmovupd [rsp+d], xmm6` (c5 f9 11 74 24 ..) saves xmm6.
     assert!(win.windows(4).any(|w| w == [0xC5, 0xF9, 0x11, 0x74]));
-    let sysv = allocate(&big, Abi::SysV).unwrap().encode();
+    let sysv = allocate(&big, Abi::SysV).unwrap().encode().unwrap();
     assert!(!sysv.windows(4).any(|w| w == [0xC5, 0xF9, 0x11, 0x74]));
+}
+
+/// A kernel with `n_add` reduction accumulators, each adding one loaded
+/// value.
+fn reductions(n_add: u16) -> Kernel {
+    let mut k = Kernel::default();
+    let p = k.ptr();
+    let d = k.vreg();
+    let v = k.push(Inst::Load { dst: d, ptr: p });
+    for _ in 0..n_add {
+        let acc = k.acc_add();
+        k.push(Inst::AccAdd { acc, v: Src::V(v) });
+    }
+    k
+}
+
+/// The generated code has no stack probes, so a frame that would reach
+/// past `MAX_FRAME` bytes below the caller's stack pointer (and so might
+/// skip the Windows guard page) is refused. The caller then keeps the
+/// `F64X2` loop.
+#[test]
+fn oversized_frames_are_refused() {
+    for abi in [Abi::SysV, Abi::Win64] {
+        // 13 accumulator halves fit in registers past the minimum of free
+        // temporaries; the rest take 32 bytes each on the stack.
+        assert!(crate::x86_simd::compile(&reductions(40), abi).is_ok());
+        for n_add in [57, 64, 161, 200] {
+            let err = crate::x86_simd::compile(&reductions(n_add), abi).unwrap_err();
+            assert!(
+                err.0.contains("MAX_FRAME"),
+                "{abi:?} n_add={n_add}: {err:?}"
+            );
+        }
+        // Every kernel that is accepted stays within the limit.
+        let mut largest = 0;
+        for n_add in 0..80u16 {
+            if crate::x86_simd::compile(&reductions(n_add), abi).is_ok() {
+                largest = n_add;
+            }
+        }
+        assert!((40..57).contains(&largest), "{abi:?}: largest {largest}");
+    }
+}
+
+/// Counts stop at their caps instead of wrapping or panicking, even after
+/// more than `u16::MAX` requests, and a kernel that passed a cap is refused.
+#[test]
+fn counts_past_their_caps_are_refused() {
+    type Take = fn(&mut Kernel) -> u16;
+    type Count = fn(&Kernel) -> u16;
+    let takes: [(&str, Take, Count); 4] = [
+        ("ptr", Kernel::ptr, |k| k.n_ptrs),
+        ("scalar", Kernel::scalar, |k| k.n_scalars),
+        ("acc_add", Kernel::acc_add, |k| k.n_add),
+        ("acc_or", Kernel::acc_or, |k| k.n_or),
+    ];
+    for (what, take, count) in takes {
+        let mut k = Kernel::default();
+        for i in 0..MAX_COUNT {
+            assert_eq!(take(&mut k), i, "{what}");
+        }
+        assert!(!k.over_capacity, "{what}");
+        for _ in 0..70_000u32 {
+            take(&mut k);
+        }
+        assert!(k.over_capacity, "{what}");
+        assert_eq!(count(&k), MAX_COUNT, "{what}");
+        for abi in [Abi::SysV, Abi::Win64] {
+            let err = allocate(&k, abi).unwrap_err();
+            assert!(err.0.contains("too many"), "{what}: {err:?}");
+            assert!(crate::x86_simd::compile(&k, abi).is_err(), "{what}");
+        }
+    }
+    let mut k = Kernel {
+        n_vregs: VReg::MAX - 1,
+        ..Kernel::default()
+    };
+    k.vreg();
+    assert!(k.over_capacity);
+    assert!(allocate(&k, Abi::SysV).is_err());
+    // A pointer count over MAX_PTRS but under the cap is refused too.
+    let mut k = Kernel::default();
+    for _ in 0..=MAX_PTRS {
+        k.ptr();
+    }
+    assert!(!k.over_capacity);
+    assert!(allocate(&k, Abi::SysV).is_err());
 }
 
 // ---- the machine code itself ------------------------------------------------
@@ -869,7 +959,7 @@ mod native {
             .iter()
             .flatten()
             .any(|m| format!("{m:?}").contains("Ymm(15)")));
-        let code = prog.encode();
+        let code = prog.encode().unwrap();
         let mem = crate::memory::ExecMem::install(&code).expect("exec memory");
         let mut rng = Rng(7);
         let mut bufs = Bufs::new(&k, 12, &mut rng);
@@ -893,9 +983,11 @@ mod native {
                 "mov rsi, 0x5151",
                 "mov rdi, 0xD1D1",
                 "mov r15, 0xF1F1",
-                "sub rsp, 40",
+                // Rust enters `asm!` with rsp 16-byte aligned, so 32 bytes
+                // of Win64 shadow space keep it aligned at the call.
+                "sub rsp, 32",
                 "call r14",
-                "add rsp, 40",
+                "add rsp, 32",
                 "movups [r13], xmm6",
                 "movups [r13 + 16], xmm7",
                 "movups [r13 + 32], xmm8",
@@ -916,6 +1008,18 @@ mod native {
                 out("rsi") _,
                 out("rdi") _,
                 out("r15") _,
+                // `clobber_abi("win64")` leaves out xmm6..xmm15, which this
+                // block loads itself.
+                out("xmm6") _,
+                out("xmm7") _,
+                out("xmm8") _,
+                out("xmm9") _,
+                out("xmm10") _,
+                out("xmm11") _,
+                out("xmm12") _,
+                out("xmm13") _,
+                out("xmm14") _,
+                out("xmm15") _,
                 clobber_abi("win64"),
             );
         }

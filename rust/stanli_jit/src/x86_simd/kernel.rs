@@ -15,8 +15,9 @@
 //! accumulators (`Inst::AccAdd`) keep one register per group, so lane `k`
 //! of the run adds into accumulator lane `k % 8`. That is the lane order of
 //! Cranelift's four `F64X2` accumulators in `block_simd.rs`, so the sums
-//! have the same bits. A kernel with an `AccAdd` needs `nbytes % 64 == 0`;
-//! any other kernel takes a multiple of 32.
+//! have the same bits (up to the payload of a NaN; see `mod.rs`). A kernel
+//! with an `AccAdd` needs `nbytes % 64 == 0`; any other kernel takes a
+//! multiple of 32.
 //!
 //! Register allocation is linear scan over each group's straight-line code.
 //! Three registers are scratch for operands that are not in a register
@@ -28,6 +29,13 @@
 //! Every lane operation is one IEEE-754 operation with the same rounding as
 //! the `F64X2` code it replaces. Only `Inst::Fma` fuses, and the caller
 //! emits it only where Cranelift's lowering would.
+//!
+//! A kernel that does not fit is refused with [`TooBig`], and the caller
+//! keeps the `F64X2` code. That happens when an argument or accumulator
+//! count passes its cap, when allocation runs out of registers, and when
+//! the stack frame would pass [`MAX_FRAME`]. The function has no stack
+//! probes, so its frame must stay within one 4 KiB page below the
+//! caller's stack pointer (the Windows guard page rule).
 
 use super::enc::{Alu, Asm, CmpPred, Cond, Gpr, Label, Mem, Ymm};
 use super::enc::{R10, R11, R12, R13, R14, R15, R8, R9, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP};
@@ -174,6 +182,13 @@ impl Inst {
     }
 }
 
+/// The most pointer arguments, scalar arguments, reduction accumulators or
+/// mask accumulators that a kernel may count (each separately; `allocate`
+/// also holds pointers to [`MAX_PTRS`]). Far more than any
+/// kernel that fits the stack frame needs; it keeps every count and
+/// argument offset well inside its integer type.
+pub const MAX_COUNT: u16 = 4096;
+
 /// A kernel: its instructions and the counts of its arguments.
 #[derive(Clone, Debug, Default)]
 pub struct Kernel {
@@ -183,32 +198,61 @@ pub struct Kernel {
     pub n_scalars: u16,
     pub n_add: u16,
     pub n_or: u16,
+    /// Set when a count would pass its cap. The count then stays at the
+    /// cap, the index returned is not valid, and `allocate` refuses the
+    /// kernel.
+    pub over_capacity: bool,
+}
+
+/// The next index of a count capped at `cap`, or `None` at the cap.
+fn bump(n: &mut u16, cap: u16) -> Option<u16> {
+    if *n >= cap {
+        return None;
+    }
+    *n += 1;
+    Some(*n - 1)
 }
 
 impl Kernel {
     pub fn vreg(&mut self) -> VReg {
-        self.n_vregs += 1;
-        self.n_vregs - 1
+        match self.n_vregs.checked_add(1) {
+            Some(n) if n < VReg::MAX => {
+                self.n_vregs = n;
+                n - 1
+            }
+            _ => {
+                self.over_capacity = true;
+                0
+            }
+        }
+    }
+
+    /// Takes the next index of the count that `field` selects. At the cap
+    /// it marks the kernel over capacity and returns 0.
+    fn next(&mut self, field: fn(&mut Kernel) -> &mut u16, cap: u16) -> u16 {
+        match bump(field(self), cap) {
+            Some(i) => i,
+            None => {
+                self.over_capacity = true;
+                0
+            }
+        }
     }
 
     pub fn ptr(&mut self) -> u16 {
-        self.n_ptrs += 1;
-        self.n_ptrs - 1
+        self.next(|k| &mut k.n_ptrs, MAX_COUNT)
     }
 
     pub fn scalar(&mut self) -> u16 {
-        self.n_scalars += 1;
-        self.n_scalars - 1
+        self.next(|k| &mut k.n_scalars, MAX_COUNT)
     }
 
     pub fn acc_add(&mut self) -> u16 {
-        self.n_add += 1;
-        self.n_add - 1
+        self.next(|k| &mut k.n_add, MAX_COUNT)
     }
 
     pub fn acc_or(&mut self) -> u16 {
-        self.n_or += 1;
-        self.n_or - 1
+        self.next(|k| &mut k.n_or, MAX_COUNT)
     }
 
     /// Appends `inst` and returns its destination (or `VReg::MAX`).
@@ -426,6 +470,9 @@ pub struct TooBig(pub &'static str);
 
 /// Allocates registers for `k`.
 pub fn allocate(k: &Kernel, abi: Abi) -> Result<Program, TooBig> {
+    if k.over_capacity {
+        return Err(TooBig("too many arguments or accumulators"));
+    }
     if k.n_ptrs as usize > MAX_PTRS {
         return Err(TooBig("too many pointer arguments"));
     }
@@ -815,7 +862,9 @@ impl Ctx<'_> {
                     if d != ra {
                         out.push(MInst::Mov { dst: d, src: ra });
                     }
-                    // dst = b * a + c: multiplication commutes exactly.
+                    // dst = b * a + c. Swapping the factors gives the same
+                    // bits, except that a NaN payload can differ when both
+                    // factors are NaNs (see `mod.rs`).
                     out.push(MInst::Fma213 {
                         dst: d,
                         b: rb,
@@ -878,6 +927,13 @@ impl Ctx<'_> {
 
 // ---- encoding --------------------------------------------------------------
 
+/// The most bytes that the function may move `rsp` below its entry value
+/// (pushes plus the frame). The code has no stack probes, so the lowest
+/// byte it touches must lie within one 4 KiB page of the caller's stack
+/// pointer: a Windows stack grows only through its single guard page. This
+/// leaves 512 bytes of margin below 4096.
+pub const MAX_FRAME: i32 = 3584;
+
 /// The stack frame of a program: offsets from rsp after the prologue.
 struct Frame {
     size: i32,
@@ -918,6 +974,12 @@ impl Frame {
             saved_xmm,
             saved_gpr,
         }
+    }
+
+    /// Bytes below the entry `rsp` (which points at the return address)
+    /// that the function moves the stack: the pushes and the frame.
+    fn depth(&self) -> i32 {
+        8 * self.saved_gpr.len() as i32 + self.size
     }
 
     fn slot(&self, s: Slot) -> Mem {
@@ -984,16 +1046,28 @@ impl Program {
         (bytes, at)
     }
 
-    /// The machine code of the function: `extern fn(args: *mut u8)` in this
-    /// program's ABI.
-    pub fn encode(&self) -> Vec<u8> {
+    fn frame(&self) -> Frame {
         let mut used = [false; 16];
         for m in self.all() {
             for r in mi_regs(m) {
                 used[r.0 as usize] = true;
             }
         }
-        let f = Frame::new(self, &used);
+        Frame::new(self, &used)
+    }
+
+    /// The machine code of the function: `extern fn(args: *mut u8)` in this
+    /// program's ABI. `Err` when its frame passes [`MAX_FRAME`].
+    pub fn encode(&self) -> Result<Vec<u8>, TooBig> {
+        // The other counts are capped at MAX_COUNT; this keeps the frame
+        // sums in `Frame::new` from overflowing `i32`.
+        if 32 * i64::from(self.n_spill) > i64::from(MAX_FRAME) {
+            return Err(TooBig("stack frame larger than MAX_FRAME"));
+        }
+        let f = self.frame();
+        if f.depth() > MAX_FRAME {
+            return Err(TooBig("stack frame larger than MAX_FRAME"));
+        }
         let (pool, pool_at) = self.pool();
         let mut a = Asm::new();
         for &r in &f.saved_gpr {
@@ -1048,7 +1122,7 @@ impl Program {
         }
         a.vzeroupper();
         a.ret();
-        a.finish(&pool)
+        Ok(a.finish(&pool))
     }
 }
 

@@ -18,10 +18,16 @@
 //! crate writes these instructions as data and never executes them itself
 //! on a CPU without them.
 //!
-//! Lanes are bit-for-bit the `F64X2` code's lanes: each lane operation is
-//! the same IEEE-754 operation, fused multiply-adds appear only where the
+//! Each lane operation is the same IEEE-754 operation as in the `F64X2`
+//! code, fused multiply-adds (one rounding) appear only where the
 //! Cranelift lowering fuses, and reductions keep the `F64X2` code's
-//! accumulator order (see `kernel.rs`).
+//! accumulator order (see `kernel.rs`). So every finite, `±0.0` and `±Inf` result has the same
+//! bits as the `F64X2` code's. A NaN result stays a NaN, but its payload
+//! can differ when two NaNs with different payloads meet. On x86 the
+//! result of such an operation is the first source operand's NaN. The
+//! kernel keeps the IR's operand order, while Cranelift may swap the
+//! operands of an add or multiply when it folds a memory load into the
+//! instruction.
 
 pub mod enc;
 pub mod kernel;
@@ -44,7 +50,9 @@ pub fn host_supports() -> bool {
 }
 
 /// Allocates registers for `k` and encodes it as a function
-/// `extern fn(args: *mut u8)` in `abi`. `Err` when it does not fit.
+/// `extern fn(args: *mut u8)` in `abi`. `Err` when it does not fit (too
+/// many arguments or accumulators, or a stack frame that passes
+/// [`kernel::MAX_FRAME`]); the caller then keeps the `F64X2` code.
 pub fn compile(k: &kernel::Kernel, abi: kernel::Abi) -> Result<Vec<u8>, kernel::TooBig> {
-    Ok(kernel::allocate(k, abi)?.encode())
+    kernel::allocate(k, abi)?.encode()
 }
