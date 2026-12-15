@@ -9666,3 +9666,427 @@ fn failing_checks_pass_no_arguments_from_hot_code() {
         .collect();
     assert_eq!(t.errors, want);
 }
+
+// ---- AVX block kernels (x86_simd, lower/avx_block.rs) -----------------------
+
+/// Compiles at opt level 2 with AVX block kernels on or off. Returns the JIT
+/// and the number of distinct kernels in the code.
+fn jit_avx(slr: &[u8], on: bool) -> (Jit, usize) {
+    let opt = Options {
+        abi_version: ABI_VERSION,
+        flags: crate::FLAG_VERIFY_IR,
+        opt_level: 2,
+        reserved: 0,
+    };
+    let m = crate::slr1::decode(slr).expect("decode");
+    let compiled = crate::lower::compile_with_avx(&m, &opt, on).expect("compile");
+    let kernels = compiled
+        .symbols
+        .iter()
+        .filter(|s| s.2.starts_with("avx_block_"))
+        .count();
+    let mut code = crate::empty_code();
+    code.code = compiled.code.as_ptr() as *mut u8;
+    code.code_len = compiled.code.len();
+    code.n_entries = compiled.entry_offset.len() as u32;
+    code.entry_offset = compiled.entry_offset;
+    let mut exec = std::ptr::null_mut();
+    let rc = unsafe { crate::stanli_jit_exec_install(&code, &mut exec, std::ptr::null_mut(), 0) };
+    assert_eq!(rc, 0, "install");
+    (Jit { exec }, kernels)
+}
+
+/// Runs entry 0 of `b` with AVX kernels on and off on the same data and
+/// requires the same status and the same bits everywhere. Returns the number
+/// of kernels in the AVX build (0 on hosts without AVX2 and FMA, and for
+/// loops that lower without block code).
+fn avx_same(b: &Builder, n_adj: i64, data: &[f64], what: &str) -> usize {
+    let (k_on, _table, t_off, t_on) = avx_runs(b, n_adj, data, what);
+    assert_eq!(t_off.state(), t_on.state(), "{what}: frame");
+    assert_eq!(
+        t_off.f.lp_comp.to_bits(),
+        t_on.f.lp_comp.to_bits(),
+        "{what}: lp_comp"
+    );
+    k_on
+}
+
+/// The number of kernels in the AVX build, the callout table that the
+/// frames point at, and the frames run with AVX off and on.
+type AvxRuns = (usize, Vec<usize>, Box<TestFrame>, Box<TestFrame>);
+
+/// Runs entry 0 of `b` with AVX kernels off and on and checks the status.
+fn avx_runs(b: &Builder, n_adj: i64, data: &[f64], what: &str) -> AvxRuns {
+    let slr = b.serialize(&offsets());
+    let table = callouts();
+    let (j_off, k_off) = jit_avx(&slr, false);
+    let (j_on, k_on) = jit_avx(&slr, true);
+    assert_eq!(k_off, 0, "{what}: kernels with AVX off");
+    let mut t_off = TestFrame::new(b, n_adj, data.to_vec(), &table);
+    let mut t_on = TestFrame::new(b, n_adj, data.to_vec(), &table);
+    let rc_off = t_off.run(&j_off, 0);
+    let rc_on = t_on.run(&j_on, 0);
+    assert_eq!(rc_off, rc_on, "{what}: status");
+    if !crate::x86_simd::host_supports() {
+        assert_eq!(k_on, 0, "{what}: AVX kernels on a host without AVX2");
+    }
+    (k_on, table, t_off, t_on)
+}
+
+/// On a host with AVX2 and FMA, a test's cases must have run some kernels.
+fn assert_some_kernels(n: usize) {
+    if crate::x86_simd::host_supports() {
+        assert!(n > 0, "no AVX kernel was emitted");
+    }
+}
+
+/// Data for `n` lanes: smooth values, or ones with signed zeros,
+/// infinities, a NaN and subnormals mixed in.
+fn avx_data(n: usize, special: bool) -> Vec<f64> {
+    (0..n)
+        .map(|k| {
+            let x = 0.75 + 0.031 * (k as f64) - 0.002 * ((k * k) % 17) as f64;
+            if !special {
+                return x;
+            }
+            match k % 23 {
+                3 => -0.0,
+                5 => 0.0,
+                7 => f64::INFINITY,
+                11 => f64::NEG_INFINITY,
+                13 => f64::NAN,
+                17 => 4.9e-324,
+                19 => -x,
+                _ => x,
+            }
+        })
+        .collect()
+}
+
+/// A body that uses every lane op of the kernels: compares, selects,
+/// masks, square roots, divisions, contracted multiply-adds, the lane
+/// index and outer scalars, summed into the target. With `tile` a callout
+/// splits it into fused runs over stack tiles; without, it runs in
+/// registers with reduction accumulators.
+#[test]
+fn avx_block_forward_matches_f64x2() {
+    use crate::slr1_gen::K_COMPENSATED;
+    use crate::slr1_gen::{ternary, FMA_CONTRACTED, FMA_NEG_ADDEND, FOR_BLOCK, FOR_CHUNK_REDUCE};
+    let mut kernels = 0;
+    for tile in [false, true] {
+        for comp in [false, true] {
+            for special in [false, true] {
+                for n in [64usize, 68, 70, 127, 128, 130, 256, 300] {
+                    let mut b = Builder::default();
+                    let fwd = b.begin_function();
+                    let x = b.arg(n as i32, 0);
+                    let y = b.arg(n as i32, n as u32);
+                    let s = b.arg(1, 2 * n as u32);
+                    let lo = b.konst(0.0);
+                    let hi = b.konst((n - 1) as f64);
+                    let half = b.konst(0.5);
+                    let k3 = b.konst(3.0);
+                    let from = b.ops.len();
+                    b.for_loop(lo, hi, &[], |b, iv, _| {
+                        let xi = b.extract(x, iv);
+                        let yi = b.extract(y, iv);
+                        let s0 = b.extract(s, lo);
+                        let d = b.binary(B_SUB, xi, yi);
+                        let q = b.binary(bin::DIV, d, s0);
+                        let q2 = b.unary(un::SQUARE, q);
+                        let ax = b.unary(un::FABS, xi);
+                        let r = b.unary(un::SQRT, ax);
+                        let lt = b.cmp(cmp::LT, xi, yi);
+                        let ge = b.cmp(cmp::GE, r, half);
+                        let both = b.binary(bin::AND, lt, ge);
+                        let either = b.binary(bin::OR, lt, ge);
+                        let nb = b.unary(un::NOT, both);
+                        let sel = b.select(both, q2, r);
+                        let sel2 = b.select(nb, sel, d);
+                        let ne = b.cmp(cmp::NE, xi, yi);
+                        let eq = b.cmp(cmp::EQ, xi, yi);
+                        let le = b.cmp(cmp::LE, xi, k3);
+                        let gt = b.cmp(C_GT, yi, k3);
+                        let m1 = b.binary(B_ADD, ne, eq);
+                        let m2 = b.binary(B_MUL, le, gt);
+                        let m3 = b.binary(B_ADD, m1, m2);
+                        let m4 = b.binary(B_ADD, m3, either);
+                        let inv = b.unary(U_INV, yi);
+                        let ng = b.unary(U_NEG, inv);
+                        let ivh = b.binary(B_MUL, iv, half);
+                        let fm = b.scalar();
+                        b.emit(
+                            op::TERNARY,
+                            ternary::FMA,
+                            0,
+                            &[ivh, inv, sel2],
+                            &[fm],
+                            0,
+                            0,
+                            FMA_CONTRACTED | FMA_NEG_ADDEND,
+                        );
+                        let t1 = b.binary(B_ADD, fm, ng);
+                        let t2 = b.binary(B_ADD, t1, m4);
+                        let t3 = if tile {
+                            let l = b.unary(un::LOG, ax);
+                            let lh = b.binary(B_MUL, l, half);
+                            b.binary(B_ADD, t2, lh)
+                        } else {
+                            t2
+                        };
+                        let oi = b.ops.len();
+                        b.target_add(t3);
+                        if comp {
+                            b.ops[oi].flags |= K_COMPENSATED;
+                        }
+                        vec![]
+                    });
+                    for oi in from..b.ops.len() {
+                        if b.ops[oi].kind == op::FOR {
+                            b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
+                        }
+                    }
+                    b.entries[0] = fwd;
+                    let mut data = avx_data(n, special);
+                    data.extend(avx_data(n, false).iter().map(|v| 1.5 - v));
+                    data.push(0.375);
+                    let what = format!("tile={tile} comp={comp} special={special} n={n}");
+                    kernels += avx_same(&b, 0, &data, &what);
+                }
+            }
+        }
+    }
+    assert_some_kernels(kernels);
+}
+
+/// Adjoint accumulation in block bodies: a compensated shadow write into
+/// an outer cell, contiguous `ADJ_ACCUM::INDEX` adds into two arrays, and
+/// a body-local cell, in registers and over tiles.
+#[test]
+fn avx_block_adjoints_match_f64x2() {
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE, K_COMPENSATED};
+    let mut kernels = 0;
+    for tile in [false, true] {
+        for n in [64usize, 68, 100, 128, 192] {
+            let la = n;
+            let mut b = Builder::default();
+            let fwd = b.begin_function();
+            let x = b.arg(n as i32, 0);
+            let a_vec = b.arg(la as i32, n as u32);
+            let b_vec = b.arg(la as i32, (n + la) as u32);
+            let s_dst = b.arg(1, (n + 2 * la) as u32);
+            let one = b.konst(1.0);
+            let lo = b.konst(0.0);
+            let hi = b.konst((n - 1) as f64);
+            let from = b.ops.len();
+            b.for_loop(lo, hi, &[], |b, iv, _| {
+                let xi = b.extract(x, iv);
+                let g = if tile {
+                    let l = b.unary(un::LOG, xi);
+                    b.binary(B_ADD, l, one)
+                } else {
+                    b.binary(B_ADD, xi, one)
+                };
+                let sq = b.unary(un::SQUARE, g);
+                let oi = b.ops.len();
+                b.emit(op::ADJ_ACCUM, adj::WHOLE, 0, &[s_dst, sq], &[], 0, 0, 0);
+                b.ops[oi].flags |= K_COMPENSATED;
+                b.emit(op::ADJ_ACCUM, A_INDEX, 0, &[a_vec, g, iv], &[], 0, 0, 0);
+                let h = b.binary(bin::DIV, one, g);
+                b.emit(op::ADJ_ACCUM, A_INDEX, 0, &[b_vec, h, iv], &[], 0, 0, 0);
+                vec![]
+            });
+            b.cells(fwd, &[a_vec, b_vec, s_dst]);
+            {
+                let f = &mut b.functions[fwd as usize];
+                let s_cell = f.val_to_cell[s_dst as usize];
+                let comp_cell = f.cells.len() as u32;
+                f.cells.push(f.n_adj);
+                f.n_adj += 1;
+                f.comp = vec![u32::MAX; f.cells.len()];
+                f.comp[s_cell as usize] = comp_cell;
+            }
+            mark_for_block(&mut b, from);
+            for oi in from..b.ops.len() {
+                if b.ops[oi].kind == op::FOR {
+                    b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
+                }
+            }
+            b.entries[0] = fwd;
+            let mut data = vec![0.0; n + 2 * la + 1];
+            for (k, d) in data[..n].iter_mut().enumerate() {
+                *d = 1.1 + 0.07 * (k as f64);
+            }
+            let n_adj = b.functions[fwd as usize].n_adj;
+            kernels += avx_same(&b, n_adj, &data, &format!("tile={tile} n={n}"));
+        }
+    }
+    assert_some_kernels(kernels);
+}
+
+/// A block body with no reductions (no `FOR_CHUNK_REDUCE`) runs its whole
+/// groups of 4 lanes in a kernel and the rest in `F64X2` pairs and a scalar
+/// tail, for static and data-dependent trip counts.
+#[test]
+fn avx_block_elementwise_matches_f64x2() {
+    let mut kernels = 0;
+    for from_data in [false, true] {
+        for n in [4usize, 5, 6, 7, 8, 10, 13, 63, 64, 70, 130] {
+            let mut b = Builder::default();
+            let fwd = b.begin_function();
+            let x = b.arg(n as i32, 0);
+            let a_vec = b.arg(n as i32, n as u32);
+            let b_vec = b.arg(n as i32, 2 * n as u32);
+            let one = b.konst(1.0);
+            let half = b.konst(0.5);
+            let lo = b.konst(0.0);
+            let hi = if from_data {
+                let nb = b.arg(1, 3 * n as u32);
+                b.extract(nb, lo)
+            } else {
+                b.konst((n - 1) as f64)
+            };
+            let from = b.ops.len();
+            b.for_loop(lo, hi, &[], |b, iv, _| {
+                let xi = b.extract(x, iv);
+                let sq = b.binary(B_MUL, xi, xi);
+                let g = b.binary(B_ADD, sq, one);
+                let r = b.unary(un::SQRT, g);
+                let ivh = b.binary(B_MUL, iv, half);
+                let h = b.binary(bin::DIV, ivh, r);
+                b.emit(op::ADJ_ACCUM, A_INDEX, 0, &[a_vec, g, iv], &[], 0, 0, 0);
+                b.emit(op::ADJ_ACCUM, A_INDEX, 0, &[b_vec, h, iv], &[], 0, 0, 0);
+                vec![]
+            });
+            b.cells(fwd, &[a_vec, b_vec]);
+            mark_for_block(&mut b, from);
+            b.entries[0] = fwd;
+            let mut data = vec![0.0; 3 * n + 1];
+            for (k, d) in data[..n].iter_mut().enumerate() {
+                *d = -1.3 + 0.11 * (k as f64);
+            }
+            data[3 * n] = (n - 1) as f64;
+            let n_adj = b.functions[fwd as usize].n_adj;
+            let what = format!("from_data={from_data} n={n}");
+            kernels += avx_same(&b, n_adj, &data, &what);
+        }
+    }
+    assert_some_kernels(kernels);
+}
+
+/// A register-fused body with `n_targets` target adds of `x[i] * k`. Each
+/// target add takes one reduction accumulator, and past the 13 free vector
+/// registers each accumulator takes 64 bytes of the kernel's stack frame.
+fn many_target_adds(n: usize, n_targets: usize) -> Builder {
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE};
+    let mut b = Builder::default();
+    let fwd = b.begin_function();
+    let x = b.arg(n as i32, 0);
+    let lo = b.konst(0.0);
+    let hi = b.konst((n - 1) as f64);
+    let ks: Vec<u32> = (0..n_targets).map(|t| b.konst(1.0 + t as f64)).collect();
+    let from = b.ops.len();
+    b.for_loop(lo, hi, &[], |b, iv, _| {
+        let xi = b.extract(x, iv);
+        for &k in &ks {
+            let y = b.binary(B_MUL, xi, k);
+            b.target_add(y);
+        }
+        vec![]
+    });
+    for oi in from..b.ops.len() {
+        if b.ops[oi].kind == op::FOR {
+            b.ops[oi].law |= FOR_BLOCK | FOR_CHUNK_REDUCE;
+        }
+    }
+    b.entries[0] = fwd;
+    b
+}
+
+/// A body with so many target adds that the kernel's frame would pass
+/// `x86_simd::kernel::MAX_FRAME` (one page with no stack probes) keeps the
+/// `F64X2` loop: it compiles, runs and gives the same bits, with no kernel.
+/// The counts straddle the frame limit: 40 target adds fit, and without the
+/// frame guard the planner would still emit kernels for 64 and 100 (it
+/// stops on its own somewhere above 100), so only the guard keeps them out.
+#[test]
+fn avx_block_oversized_frame_falls_back_to_f64x2() {
+    let n = 128;
+    let data: Vec<f64> = (0..n).map(|k| 0.5 + 0.01 * k as f64).collect();
+    let small = avx_same(&many_target_adds(n, 40), 0, &data, "40 target adds");
+    assert_some_kernels(small);
+    for t in [64, 100] {
+        let what = format!("{t} target adds");
+        let big = avx_same(&many_target_adds(n, t), 0, &data, &what);
+        assert_eq!(big, 0, "{what}: a kernel with a frame past MAX_FRAME");
+    }
+}
+
+/// `ADJ_ACCUM::INDEX` adds `x[i] + y[i]` and `x[i] * y[i]` into two arrays
+/// where `x` and `y` hold NaNs with different payloads (and some lanes where
+/// only one side is NaN). x86 returns the first operand's NaN, and Cranelift
+/// may commute an add or multiply to fold a load, so the payloads may
+/// differ between the paths. Every adjoint must still be NaN on both paths
+/// where either is, and every other value must have the same bits.
+#[test]
+fn avx_block_indexed_adjoint_nans_stay_nan() {
+    let nan_a = f64::from_bits(0x7FF8_0000_0000_0A0A);
+    let nan_b = f64::from_bits(0xFFF8_0000_0000_0B0B);
+    let mut kernels = 0;
+    for n in [8usize, 13, 64, 70] {
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let y = b.arg(n as i32, n as u32);
+        let a_vec = b.arg(n as i32, 2 * n as u32);
+        let m_vec = b.arg(n as i32, 3 * n as u32);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let from = b.ops.len();
+        b.for_loop(lo, hi, &[], |b, iv, _| {
+            let xi = b.extract(x, iv);
+            let yi = b.extract(y, iv);
+            let s = b.binary(B_ADD, xi, yi);
+            let p = b.binary(B_MUL, yi, xi);
+            b.emit(op::ADJ_ACCUM, A_INDEX, 0, &[a_vec, s, iv], &[], 0, 0, 0);
+            b.emit(op::ADJ_ACCUM, A_INDEX, 0, &[m_vec, p, iv], &[], 0, 0, 0);
+            vec![]
+        });
+        b.cells(fwd, &[a_vec, m_vec]);
+        mark_for_block(&mut b, from);
+        b.entries[0] = fwd;
+        let mut data = vec![0.0; 4 * n];
+        for k in 0..n {
+            let (xv, yv) = match k % 4 {
+                0 => (nan_a, nan_b),
+                1 => (nan_b, nan_a),
+                2 => (nan_a, 1.5 + k as f64),
+                _ => (0.25 * k as f64, -0.5),
+            };
+            data[k] = xv;
+            data[n + k] = yv;
+        }
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let what = format!("n={n}");
+        let (k_on, _table, t_off, t_on) = avx_runs(&b, n_adj, &data, &what);
+        kernels += k_on;
+        assert_eq!(t_off.adj.len(), t_on.adj.len(), "{what}: adjoints");
+        let mut n_nan = 0;
+        for (j, (x0, x1)) in t_off.adj.iter().zip(&t_on.adj).enumerate() {
+            if x0.is_nan() || x1.is_nan() {
+                assert!(
+                    x0.is_nan() && x1.is_nan(),
+                    "{what}: adjoint {j}: {x0} vs {x1}"
+                );
+                n_nan += 1;
+            } else {
+                assert_eq!(x0.to_bits(), x1.to_bits(), "{what}: adjoint {j}");
+            }
+        }
+        // Lanes 0..3 of each group of 4 give NaN in both arrays.
+        assert_eq!(n_nan, 2 * (3 * (n / 4) + (n % 4).min(3)), "{what}: NaNs");
+        assert_eq!(t_off.vals.len(), t_on.vals.len());
+        assert_eq!(t_off.f.lp.to_bits(), t_on.f.lp.to_bits(), "{what}: lp");
+    }
+    assert_some_kernels(kernels);
+}

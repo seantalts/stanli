@@ -18,6 +18,7 @@ mod slr1;
 mod slr1_gen;
 #[cfg(test)]
 mod tests;
+mod x86_simd;
 
 // ---- stanli_jit.h ----------------------------------------------------------
 

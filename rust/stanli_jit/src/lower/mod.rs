@@ -49,6 +49,7 @@ use crate::slr1_gen::{
     LOOP_PUSH_TRIP, OP_FLAG_ADJ_OVERWRITE, OP_FLAG_EFFECT, OP_FLAG_MAY_THROW, RULE_NEG_ADDEND,
     RULE_NEG_PRODUCT,
 };
+use crate::x86_simd::kernel::Abi;
 use crate::{fns, Options, ERR_BAD_IR, ERR_INTERNAL, ERR_RELOC, ERR_TOO_LARGE, ERR_UNSUPPORTED};
 use crate::{FLAG_VERIFY_IR, NO_ENTRY};
 use cranelift_codegen::control::ControlPlane;
@@ -62,8 +63,10 @@ use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use std::cell::RefCell;
 
 mod ad;
+mod avx_block;
 mod block_simd;
 mod callouts;
 mod ops;
@@ -252,6 +255,9 @@ struct Target {
     native_fma: bool,
     /// Enable opt-level > 0 lowering optimizations (lazy Selects, block SIMD).
     opt: bool,
+    /// Block lane code may call AVX kernels in this ABI (`avx_block.rs`):
+    /// set when the CPU has AVX2 and FMA.
+    avx: Option<Abi>,
 }
 
 /// The ISA for `opt`.
@@ -320,11 +326,16 @@ fn make_isa(opt: &Options) -> Result<Target, Fail> {
     let isa = ib
         .finish(flags)
         .map_err(|e| cg(format!("building the ISA: {e}")))?;
+    let avx = crate::x86_simd::host_supports().then(|| match isa.default_call_conv() {
+        CallConv::WindowsFastcall => Abi::Win64,
+        _ => Abi::SysV,
+    });
     Ok(Target {
         isa,
         native_round,
         native_fma,
         opt: opt.opt_level > 0,
+        avx,
     })
 }
 
@@ -394,8 +405,18 @@ pub(crate) fn compile_with_native_fma(
     compile_with_target(m, target)
 }
 
+/// Compiles with AVX block kernels off, or on where the CPU has them.
+#[cfg(test)]
+pub(crate) fn compile_with_avx(m: &Module, opt: &Options, on: bool) -> Result<Compiled, Fail> {
+    let mut target = make_isa(opt)?;
+    if !on {
+        target.avx = None;
+    }
+    compile_with_target(m, target)
+}
+
 fn compile_with_target(m: &Module, target: Target) -> Result<Compiled, Fail> {
-    let mut code = Pieces::default();
+    let code = RefCell::new(Pieces::default());
     let mut entry_offset = [NO_ENTRY; ENTRY_COUNT];
     let mut chunks = Chunks::default();
     let facts = slot_facts(m);
@@ -421,16 +442,28 @@ fn compile_with_target(m: &Module, target: Target) -> Result<Compiled, Fail> {
             return Err((ERR_BAD_IR, format!("entry {k} names function {fi}")));
         };
         let promo = std::rc::Rc::new(plan(m, f, vals.clone()));
-        plan_chunks(m, fi, &target, &mut code, &mut chunks, &facts, &promo).map_err(ctx)?;
-        let bytes =
-            compile_fn(m, fi, &target, FnBody::Whole, &chunks, &facts, &promo).map_err(ctx)?;
-        entry_offset[k] = code.place(bytes, ENTRY_NAMES[k].into())?;
+        plan_chunks(m, fi, &target, &code, &mut chunks, &facts, &promo).map_err(ctx)?;
+        let bytes = compile_fn(
+            m,
+            fi,
+            &target,
+            FnBody::Whole,
+            &chunks,
+            &facts,
+            &promo,
+            &code,
+        )
+        .map_err(ctx)?;
+        entry_offset[k] = code.borrow_mut().place(bytes, ENTRY_NAMES[k].into())?;
     }
     if let Some(zero) = &m.jacobian {
         let bytes = jacobian_driver(m, &target, zero, entry_offset[0], entry_offset[1])
             .map_err(|(rc, msg)| (rc, format!("the Jacobian entry: {msg}")))?;
-        entry_offset[ENTRY_JACOBIAN] = code.place(bytes, ENTRY_NAMES[ENTRY_JACOBIAN].into())?;
+        entry_offset[ENTRY_JACOBIAN] = code
+            .borrow_mut()
+            .place(bytes, ENTRY_NAMES[ENTRY_JACOBIAN].into())?;
     }
+    let code = code.into_inner();
     let symbols = code.symbols();
     Ok(Compiled {
         code: code.join(),
@@ -655,6 +688,8 @@ fn jacobian_driver(
 struct Pieces {
     parts: Vec<(usize, Vec<u8>, String)>,
     len: usize,
+    /// Offsets of the AVX kernels placed so far, by their code.
+    kernels: HashMap<Vec<u8>, u64>,
 }
 
 impl Pieces {
@@ -671,6 +706,18 @@ impl Pieces {
         }
         self.parts.push((at, bytes, name));
         Ok(at as u64)
+    }
+
+    /// Places an AVX block kernel, once per distinct code; returns its
+    /// offset.
+    fn place_kernel(&mut self, bytes: Vec<u8>) -> Result<u64, Fail> {
+        if let Some(&at) = self.kernels.get(&bytes) {
+            return Ok(at);
+        }
+        let name = format!("avx_block_{}", self.kernels.len());
+        let at = self.place(bytes.clone(), name)?;
+        self.kernels.insert(bytes, at);
+        Ok(at)
     }
 
     fn symbols(&self) -> Vec<(u64, u64, String)> {
@@ -695,7 +742,7 @@ struct Planner<'p> {
     m: &'p Module,
     fi: u32,
     target: &'p Target,
-    code: &'p mut Pieces,
+    code: &'p RefCell<Pieces>,
     chunks: &'p mut Chunks,
     facts: &'p SlotFacts,
     promo: &'p std::rc::Rc<Promo>,
@@ -708,7 +755,7 @@ fn plan_chunks(
     m: &Module,
     fi: u32,
     target: &Target,
-    code: &mut Pieces,
+    code: &RefCell<Pieces>,
     chunks: &mut Chunks,
     facts: &SlotFacts,
     promo: &std::rc::Rc<Promo>,
@@ -816,11 +863,15 @@ impl Planner<'_> {
                 self.chunks,
                 self.facts,
                 self.promo,
+                self.code,
             )?;
             let bytes = finish_fn(func, self.target)?;
             let role = (0..SLR1_ENTRY_COUNT).find(|&k| m.entries[k] == self.fi);
             let role = role.map_or("fn", |k| ENTRY_NAMES[k]);
-            let offset = self.code.place(bytes, format!("{role}_r{r}_ops{a}_{b}"))?;
+            let offset = self
+                .code
+                .borrow_mut()
+                .place(bytes, format!("{role}_r{r}_ops{a}_{b}"))?;
             self.chunks.at.entry(r).or_default().push(Chunk {
                 start: a,
                 end: b,
@@ -1160,6 +1211,7 @@ struct Sigs {
 }
 
 /// Compiles `body` of function `fi` as `(frame, code_base) -> status`.
+#[allow(clippy::too_many_arguments)]
 fn compile_fn(
     m: &Module,
     fi: u32,
@@ -1168,11 +1220,16 @@ fn compile_fn(
     chunks: &Chunks,
     facts: &SlotFacts,
     promo: &std::rc::Rc<Promo>,
+    code: &RefCell<Pieces>,
 ) -> Result<Vec<u8>, Fail> {
-    finish_fn(build(m, fi, target, body, chunks, facts, promo)?, target)
+    finish_fn(
+        build(m, fi, target, body, chunks, facts, promo, code)?,
+        target,
+    )
 }
 
 /// The Cranelift function for `body` of function `fi`, not yet compiled.
+#[allow(clippy::too_many_arguments)]
 fn build(
     m: &Module,
     fi: u32,
@@ -1181,6 +1238,7 @@ fn build(
     chunks: &Chunks,
     facts: &SlotFacts,
     promo: &std::rc::Rc<Promo>,
+    code: &RefCell<Pieces>,
 ) -> Result<Function, Fail> {
     let isa = &*target.isa;
     let cc: CallConv = isa.default_call_conv();
@@ -1290,6 +1348,8 @@ fn build(
             sigs,
             native_round: target.native_round,
             native_fma: target.native_fma,
+            avx: target.avx.filter(|_| target.opt),
+            code,
             on_stack: vec![false; m.regions.len()],
             depth: 0,
             msg_slot: None,
@@ -1695,19 +1755,30 @@ fn fixed_values(m: &Module) -> HashMap<u32, (Sp, i64)> {
 /// for tests of parent-vs-child chunk lowering.
 #[cfg(test)]
 pub(crate) fn planned_function_clif(m: &Module, fi: u32, level: u32) -> Result<String, Fail> {
-    let target = make_isa(&crate::Options {
+    let mut target = make_isa(&crate::Options {
         abi_version: crate::slr1::ABI_VERSION,
         flags: 0,
         opt_level: level,
         reserved: 0,
     })?;
+    // The Cranelift text of the F64X2 block code, on any host.
+    target.avx = None;
     let f = &m.functions[fi as usize];
     let facts = slot_facts(m);
     let promo = std::rc::Rc::new(plan(m, f, multi_vals(m)));
-    let mut code = Pieces::default();
+    let code = RefCell::new(Pieces::default());
     let mut chunks = Chunks::default();
-    plan_chunks(m, fi, &target, &mut code, &mut chunks, &facts, &promo)?;
-    let func = build(m, fi, &target, FnBody::Whole, &chunks, &facts, &promo)?;
+    plan_chunks(m, fi, &target, &code, &mut chunks, &facts, &promo)?;
+    let func = build(
+        m,
+        fi,
+        &target,
+        FnBody::Whole,
+        &chunks,
+        &facts,
+        &promo,
+        &code,
+    )?;
     Ok(func.display().to_string())
 }
 
@@ -1715,23 +1786,25 @@ pub(crate) fn planned_function_clif(m: &Module, fi: u32, level: u32) -> Result<S
 /// text form, for tests of the chunks' code.
 #[cfg(test)]
 pub(crate) fn chunk_clifs(m: &Module, fi: u32, level: u32) -> Result<Vec<String>, Fail> {
-    let target = make_isa(&crate::Options {
+    let mut target = make_isa(&crate::Options {
         abi_version: crate::slr1::ABI_VERSION,
         flags: 0,
         opt_level: level,
         reserved: 0,
     })?;
+    // The Cranelift text of the F64X2 block code, on any host.
+    target.avx = None;
     let f = &m.functions[fi as usize];
     let facts = slot_facts(m);
     let promo = std::rc::Rc::new(plan(m, f, multi_vals(m)));
-    let mut code = Pieces::default();
+    let code = RefCell::new(Pieces::default());
     let mut chunks = Chunks::default();
-    plan_chunks(m, fi, &target, &mut code, &mut chunks, &facts, &promo)?;
+    plan_chunks(m, fi, &target, &code, &mut chunks, &facts, &promo)?;
     let mut out = Vec::new();
     for (&r, cs) in &chunks.at {
         for c in cs {
             let body = FnBody::Range(r, c.start, c.end);
-            let func = build(m, fi, &target, body, &chunks, &facts, &promo)?;
+            let func = build(m, fi, &target, body, &chunks, &facts, &promo, &code)?;
             out.push(func.display().to_string());
         }
     }
@@ -1742,12 +1815,14 @@ pub(crate) fn chunk_clifs(m: &Module, fi: u32, level: u32) -> Result<Vec<String>
 /// text form, for tests of the code's shape.
 #[cfg(test)]
 pub(crate) fn function_clif(m: &Module, fi: u32, level: u32) -> Result<String, Fail> {
-    let target = make_isa(&crate::Options {
+    let mut target = make_isa(&crate::Options {
         abi_version: crate::slr1::ABI_VERSION,
         flags: 0,
         opt_level: level,
         reserved: 0,
     })?;
+    // The Cranelift text of the F64X2 block code, on any host.
+    target.avx = None;
     let f = &m.functions[fi as usize];
     let facts = slot_facts(m);
     let promo = std::rc::Rc::new(plan(m, f, multi_vals(m)));
@@ -1759,6 +1834,7 @@ pub(crate) fn function_clif(m: &Module, fi: u32, level: u32) -> Result<String, F
         &Chunks::default(),
         &facts,
         &promo,
+        &RefCell::new(Pieces::default()),
     )?;
     Ok(func.display().to_string())
 }
@@ -2704,6 +2780,10 @@ struct Lower<'a, 'b> {
     sigs: Sigs,
     native_round: bool,
     native_fma: bool,
+    /// AVX block kernels' ABI, when they are on (`avx_block.rs`).
+    avx: Option<Abi>,
+    /// The code buffer, where AVX block kernels are placed.
+    code: &'a RefCell<Pieces>,
     on_stack: Vec<bool>,
     depth: u32,
     /// Stack buffer for message text, and its size.
