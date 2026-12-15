@@ -949,16 +949,34 @@ class Lowerer {
     Val base;
     ValueId lo, hi;
   };
-  std::optional<RuntimeRange> runtime_range(const mir::Expr& arg);
+  // `v[lo:hi]` of a vector, v and its bounds evaluated once, in order.
+  // When v is a variable and the bounds turn out known, `literal` is a copy
+  // of the argument with the bounds as literals, which reads v again but
+  // no bound; otherwise `range` holds v and the bounds after Stan's checks.
+  struct RangeArgument {
+    const mir::Expr* literal = nullptr;
+    RuntimeRange range;
+  };
+  // nullopt, having evaluated nothing, unless `arg` is a range of a vector
+  // with a bound that is not a literal.
+  std::optional<RangeArgument> runtime_range(const mir::Expr& arg);
+  // A copy of `e` whose argument k is `arg`, kept alive with the lowering.
+  const mir::Expr& with_argument(const mir::Expr& e, size_t k,
+                                 const mir::Expr& arg);
+  std::deque<mir::Expr> rewritten_exprs_;
   // A kernel whose input k is the range `rs[k]` (KernelSite
   // kDynamicRange), for at most two ranges.
   Val ranged_kernel(uint16_t opcode, const std::vector<RuntimeRange>& rs,
                     Val out, uint8_t variant, uint8_t adjoint_mask,
                     const std::string& name);
   // prod of a var vector's range with runtime bounds.
-  std::optional<Val> prod_of_runtime_range(const mir::Expr& arg);
+  std::optional<Val> prod_of_runtime_range(const mir::Expr& e);
   // dot_product with an argument that is a range with runtime bounds.
   std::optional<Val> dot_product_of_runtime_ranges(const mir::Expr& e);
+  // A paired reduction (dot_product, dot_self, squared_distance) of its
+  // lowered arguments a and b (b is a for one argument).
+  Val paired_reduction(const mir::Expr& e, const BuiltinSpec& paired,
+                       const Val& a, const Val& b);
   // `read`: the region needs the caller's value. An outer name that the
   // region first overwrites whole, unconditionally, needs only its view.
   Binding* extern_binding(const std::string& name, bool read = true);
@@ -2022,6 +2040,18 @@ bool total_scalar(const mir::Expr& e) {
   for (const mir::Expr& a : e.args)
     if (!total_scalar(a)) return false;
   return true;
+}
+
+// `v[lo:hi]` of a vector or row vector v with a bound that is not a
+// literal, from the syntax alone (Lowerer::runtime_range).
+bool vector_range(const mir::Expr& a) {
+  if (a.kind != mir::Expr::Indexed || a.args.size() != 2 ||
+      !(mir::is_unsized(a.args[0], mir::UnsizedLeaf::Vector) ||
+        mir::is_unsized(a.args[0], mir::UnsizedLeaf::RowVector)) ||
+      a.args[1].kind != mir::Expr::IndexBetween || a.args[1].args.size() != 2)
+    return false;
+  return a.args[1].args[0].kind != mir::Expr::LitInt ||
+         a.args[1].args[1].kind != mir::Expr::LitInt;
 }
 
 // `c ? i : j` with integer literals i and j and a plain condition c.
@@ -5384,9 +5414,14 @@ std::optional<Val> Lowerer::log_sum_exp_range(const mir::Expr& e) {
   if (e.fn_lib != mir::Expr::Lib::StanLib || e.name != "log_sum_exp" ||
       e.args.size() != 1)
     return std::nullopt;
-  const std::optional<RuntimeRange> r = runtime_range(e.args[0]);
+  const std::optional<RangeArgument> r = runtime_range(e.args[0]);
   if (!r) return std::nullopt;
-  return ranged_kernel(OP_LOG_SUM_EXP, {*r}, Val{}, 0,
+  // Known bounds: the ordinary log_sum_exp of the static slice.
+  if (r->literal) return call(with_argument(e, 0, *r->literal));
+  // The checks passed, so a range of an empty vector is empty.
+  if (r->range.base.len == 0)
+    return known_scalar(-std::numeric_limits<double>::infinity(), false);
+  return ranged_kernel(OP_LOG_SUM_EXP, {r->range}, Val{}, 0,
                        autodiff(e.args[0].args[0]) ? 0x1 : 0x0, e.name);
 }
 
@@ -7938,29 +7973,46 @@ class LowererCalls final : public RegionCalls {
 };
 }  // namespace
 
-std::optional<Lowerer::RuntimeRange> Lowerer::runtime_range(
+std::optional<Lowerer::RangeArgument> Lowerer::runtime_range(
     const mir::Expr& arg) {
-  if (arg.kind != mir::Expr::Indexed || arg.args.size() != 2 ||
-      arg.args[1].kind != mir::Expr::IndexBetween ||
-      arg.args[1].args.size() != 2 ||
-      !(mir::is_unsized(arg.args[0], mir::UnsizedLeaf::Vector) ||
-        mir::is_unsized(arg.args[0], mir::UnsizedLeaf::RowVector)))
-    return std::nullopt;
-  long known_lo = 0, known_hi = 0;
-  if (try_int(arg.args[1].args[0], &known_lo) &&
-      try_int(arg.args[1].args[1], &known_hi))
-    return std::nullopt;  // a static slice
-  RuntimeRange r;
-  r.base = to_real(expr(arg.args[0]));
-  if (r.base.scalar() || r.base.len <= 0) return std::nullopt;
-  const Val lo = expr(arg.args[1].args[0]);
-  const Val hi = expr(arg.args[1].args[1]);
+  // Matched on the syntax alone, so a call that is not ranged evaluates
+  // nothing here.
+  if (!vector_range(arg)) return std::nullopt;
+  const mir::Expr& lo_e = arg.args[1].args[0];
+  const mir::Expr& hi_e = arg.args[1].args[1];
+  // Stan evaluates v, then lo, then hi, each once, and then checks the
+  // bounds. A bound can have an effect (a _lp function) or throw, so
+  // neither is evaluated again, whatever it turns out to be.
+  RangeArgument out;
+  const Val base = expr(arg.args[0]);
+  const Val lo = expr(lo_e);
+  const Val hi = expr(hi_e);
   if (!lo.scalar() || !lo.is_int || !hi.scalar() || !hi.is_int)
     refuse("a range bound must be an int");
+  // Known bounds of a variable: the static slice, from a copy of the
+  // argument with the bounds as literals, which reads the variable again
+  // but no bound. Another v keeps its one evaluation as a range.
+  if (lo.known && hi.known && arg.args[0].kind == mir::Expr::Var) {
+    mir::Expr literal = arg;
+    for (int k = 0; k < 2; ++k) {
+      mir::Expr& bound = literal.args[1].args[(size_t)k];
+      const long v = (long)(k == 0 ? lo : hi).kv[0];
+      bound.kind = mir::Expr::LitInt;
+      bound.lit_i = v;
+      bound.raw = std::to_string(v);
+      bound.args.clear();
+    }
+    out.literal = &rewritten_exprs_.emplace_back(std::move(literal));
+    return out;
+  }
+  RuntimeRange& r = out.range;
+  r.base = to_real(base);
+  if (r.base.scalar()) refuse("a range of a scalar");
   r.lo = materialize(lo);
   r.hi = materialize(hi);
   // Stan checks both bounds of a non-empty range; chain the checked bounds
   // out of the If so downstream ranged kernels depend on the bounds checks.
+  // Against an empty v, a non-empty range always throws.
   const std::vector<ValueId> checked = b_.if_else(
       b_.cmp(CmpOp::Le, r.lo, r.hi),
       [&] {
@@ -7973,7 +8025,14 @@ std::optional<Lowerer::RuntimeRange> Lowerer::runtime_range(
       [&] { return std::vector<ValueId>{r.lo, r.hi}; });
   r.lo = checked[0];
   r.hi = checked[1];
-  return r;
+  return out;
+}
+
+const mir::Expr& Lowerer::with_argument(const mir::Expr& e, size_t k,
+                                        const mir::Expr& arg) {
+  mir::Expr copy = e;
+  copy.args.at(k) = arg;
+  return rewritten_exprs_.emplace_back(std::move(copy));
 }
 
 Val Lowerer::ranged_kernel(uint16_t opcode, const std::vector<RuntimeRange>& rs,
@@ -8023,70 +8082,88 @@ Val Lowerer::ranged_kernel(uint16_t opcode, const std::vector<RuntimeRange>& rs,
   return out;
 }
 
-std::optional<Val> Lowerer::prod_of_runtime_range(const mir::Expr& arg) {
+std::optional<Val> Lowerer::prod_of_runtime_range(const mir::Expr& e) {
   // prod(v[lo:hi]) of a var vector whose bounds are runtime integers: the
   // in-order product of the slice, as Stan Math takes it of a Matrix<var>.
+  const mir::Expr& arg = e.args[0];
   if (!autodiff(arg) || arg.kind != mir::Expr::Indexed ||
       arg.args.size() != 2 || arg.args[0].unsized.depth != 0)
     return std::nullopt;
-  const std::optional<RuntimeRange> r = runtime_range(arg);
+  const std::optional<RangeArgument> r = runtime_range(arg);
   if (!r) return std::nullopt;
-  return ranged_kernel(OP_PROD_VEC, {*r}, Val{}, 2, 0x1, "prod");
+  // Known bounds: the ordinary prod of the static slice.
+  if (r->literal) return call(with_argument(e, 0, *r->literal));
+  // The checks passed, so a range of an empty vector is empty.
+  if (r->range.base.len == 0) return known_scalar(1.0, false);
+  return ranged_kernel(OP_PROD_VEC, {r->range}, Val{}, 2, 0x1, "prod");
 }
 
 std::optional<Val> Lowerer::dot_product_of_runtime_ranges(const mir::Expr& e) {
   // dot_product(x[a:b], y[c:d]) where a bound is a runtime integer (a
   // convolution's window): one dot over the two ranges in place, so a loop
   // of them stays rolled. An argument that is not a range is the range of
-  // all its elements. Stan checks x's range, then y's, then that the two
-  // sizes match.
+  // all its elements. Stan evaluates x's argument and checks its range,
+  // then y's, then checks that the two sizes match; each argument is
+  // evaluated once.
   if (e.fn_lib != mir::Expr::Lib::StanLib || e.name != "dot_product" ||
       e.args.size() != 2)
     return std::nullopt;
+  const BuiltinSpec* paired =
+      shaped_builtin_spec(e.name, 2, BuiltinShapePolicy::PairedReduction);
+  if (!paired) return std::nullopt;
   const auto vector_like = [](const mir::Expr& a) {
     return mir::is_unsized(a, mir::UnsizedLeaf::Vector) ||
            mir::is_unsized(a, mir::UnsizedLeaf::RowVector);
   };
-  const auto runtime_between = [&](const mir::Expr& a) {
-    long lo = 0, hi = 0;
-    return a.kind == mir::Expr::Indexed && a.args.size() == 2 &&
-           a.args[1].kind == mir::Expr::IndexBetween &&
-           a.args[1].args.size() == 2 && vector_like(a.args[0]) &&
-           !(try_int(a.args[1].args[0], &lo) &&
-             try_int(a.args[1].args[1], &hi));
-  };
-  const bool ranged[2] = {runtime_between(e.args[0]),
-                          runtime_between(e.args[1])};
-  if (!ranged[0] && !ranged[1]) return std::nullopt;
+  // Whether each argument is a range with a bound that is not a literal,
+  // from the syntax alone: nothing is evaluated before the call is known
+  // to lower here.
+  const bool is_range[2] = {vector_range(e.args[0]), vector_range(e.args[1])};
+  if (!is_range[0] && !is_range[1]) return std::nullopt;
   for (int k = 0; k < 2; ++k)
-    if (!ranged[k] && !vector_like(e.args[k])) return std::nullopt;
-  std::vector<RuntimeRange> rs;
-  std::vector<ValueId> sizes;
+    if (!is_range[k] && !vector_like(e.args[k])) return std::nullopt;
+  // Each argument in order: a range with runtime bounds, or a value (a
+  // whole vector, or a range whose bounds turned out known).
+  std::optional<RuntimeRange> rs[2];
+  Val whole[2];
   for (int k = 0; k < 2; ++k) {
-    RuntimeRange r;
-    if (ranged[k]) {
-      const std::optional<RuntimeRange> got = runtime_range(e.args[k]);
-      // A range of an empty vector stays with the general indexing.
-      if (!got) refuse_unknown_int("a runtime range of an empty vector");
-      r = *got;
-    } else {
-      r.base = to_real(expr(e.args[k]));
-      if (r.base.scalar() || r.base.len <= 0)
-        refuse_unknown_int("dot_product of an empty vector and a range");
+    const mir::Expr& a = e.args[(size_t)k];
+    if (!is_range[k]) {
+      whole[k] = to_real(expr(a));
+      continue;
+    }
+    const std::optional<RangeArgument> got = runtime_range(a);
+    if (!got) refuse("internal: dot_product range did not match");
+    if (got->literal)
+      whole[k] = to_real(expr(*got->literal));
+    else
+      rs[k] = got->range;
+  }
+  // Every bound known: the ordinary dot of the two values.
+  if (!rs[0] && !rs[1]) return paired_reduction(e, *paired, whole[0], whole[1]);
+  std::vector<ValueId> sizes;
+  bool empty = false;
+  for (int k = 0; k < 2; ++k) {
+    if (!rs[k]) {
+      if (whole[k].scalar()) refuse("dot_product of a scalar");
+      RuntimeRange r;
+      r.base = whole[k];
       r.lo = b_.constant_i32(1);
       r.hi = b_.constant_i32((int32_t)r.base.len);
+      rs[k] = r;
     }
+    const RuntimeRange& r = *rs[k];
+    empty = empty || r.base.len == 0;
     // The range's size: hi - lo + 1, or 0 when hi < lo.
     const ValueId span =
         b_.binary(BinaryOp::IAdd, b_.binary(BinaryOp::ISub, r.hi, r.lo),
                   b_.constant_i32(1));
     sizes.push_back(
         b_.select(b_.cmp(CmpOp::Le, r.lo, r.hi), span, b_.constant_i32(0)));
-    rs.push_back(std::move(r));
   }
   // Stan Math's check_matching_sizes. The second range's bounds come out of
   // the If, so the dot cannot run before the check.
-  RuntimeRange& y = rs[1];
+  RuntimeRange& y = *rs[1];
   const std::vector<ValueId> checked = b_.if_else(
       b_.cmp(CmpOp::Ne, sizes[0], sizes[1]),
       [&] {
@@ -8103,12 +8180,42 @@ std::optional<Val> Lowerer::dot_product_of_runtime_ranges(const mir::Expr& e) {
       [&] { return std::vector<ValueId>{y.lo, y.hi}; });
   y.lo = checked[0];
   y.hi = checked[1];
+  // An empty vector's range that passed its checks is empty, and so is the
+  // other one once the sizes match: the dot of nothing.
+  if (empty) return known_scalar(0.0, false);
   // As the paired reduction: a double dot is Eigen's dot() (kDotEigen).
   const bool active[2] = {autodiff(e.args[0]), autodiff(e.args[1])};
   const uint8_t variant = active[0] || active[1] ? 0 : kDotEigen;
-  return ranged_kernel(OP_DOT, rs, Val{}, variant,
+  return ranged_kernel(OP_DOT, {*rs[0], *rs[1]}, Val{}, variant,
                        (uint8_t)((active[0] ? 1u : 0u) | (active[1] ? 2u : 0u)),
                        e.name);
+}
+
+Val Lowerer::paired_reduction(const mir::Expr& e, const BuiltinSpec& paired,
+                              const Val& a, const Val& b) {
+  try {
+    std::vector<FunctionArgumentShape> shapes{shape_of(a, false)};
+    if (paired.arity == 2) shapes.push_back(shape_of(b, false));
+    (void)builtin_layout(paired, shapes, e.name, any_autodiff(e));
+  } catch (const std::invalid_argument& error) {
+    refuse(builtin_error_message(e.name, error));
+  }
+  if (paired.difference) {
+    const Val d = elementwise_binary(BinaryOp::Sub, a, b, 0, false);
+    return kernel(OP_DOT, {d, d}, Val{}, 0, 0x3, {}, e.name);
+  }
+  // The Matrix<var> dot_self overload sums squares in source order and
+  // contributes (2 * seed) * x once, unlike a two-input dot product, so it
+  // takes variant 1.
+  // A double dot_product is Eigen's dot() (kDotEigen); Eigen 5 folds it
+  // with four fused multiply-add packet accumulators.
+  const bool active = any_autodiff(e);
+  const uint8_t variant =
+      paired.arity == 1 && active && mir::eigen_leaf(e.args[0]) ? 1
+      : paired.arity == 2 && !active                            ? kDotEigen
+                                                                : 0;
+  return kernel(OP_DOT, {a, b}, Val{}, variant, variant == 1 ? 0x1 : 0x3, {},
+                e.name);
 }
 
 ExpressionLayout Lowerer::known_layout(const mir::Expr& e) {
@@ -8722,29 +8829,7 @@ Val Lowerer::call(const mir::Expr& e) {
           e.name, e.args.size(), BuiltinShapePolicy::PairedReduction)) {
     const Val a = to_real(expr(e.args[0]));
     const Val b = paired->arity == 2 ? to_real(expr(e.args[1])) : a;
-    try {
-      std::vector<FunctionArgumentShape> shapes{shape_of(a, false)};
-      if (paired->arity == 2) shapes.push_back(shape_of(b, false));
-      (void)builtin_layout(*paired, shapes, e.name, any_autodiff(e));
-    } catch (const std::invalid_argument& error) {
-      refuse(builtin_error_message(e.name, error));
-    }
-    if (paired->difference) {
-      const Val d = elementwise_binary(BinaryOp::Sub, a, b, 0, false);
-      return kernel(OP_DOT, {d, d}, Val{}, 0, 0x3, {}, e.name);
-    }
-    // The Matrix<var> dot_self overload sums squares in source order and
-    // contributes (2 * seed) * x once, unlike a two-input dot product, so it
-    // takes variant 1.
-    // A double dot_product is Eigen's dot() (kDotEigen); Eigen 5 folds it
-    // with four fused multiply-add packet accumulators.
-    const bool active = any_autodiff(e);
-    const uint8_t variant =
-        paired->arity == 1 && active && mir::eigen_leaf(e.args[0]) ? 1
-        : paired->arity == 2 && !active                            ? kDotEigen
-                                                                   : 0;
-    return kernel(OP_DOT, {a, b}, Val{}, variant, variant == 1 ? 0x1 : 0x3, {},
-                  e.name);
+    return paired_reduction(e, *paired, a, b);
   }
 
   if (const BuiltinSpec* grouped = shaped_builtin_spec(
@@ -9307,7 +9392,7 @@ Val Lowerer::call(const mir::Expr& e) {
   if (e.args.size() == 1) {
     const bool integer = mir::is_unsized(e, mir::UnsizedLeaf::Int);
     if (e.name == "prod" && !integer)
-      if (std::optional<Val> r = prod_of_runtime_range(e.args[0])) return *r;
+      if (std::optional<Val> r = prod_of_runtime_range(e)) return *r;
     const size_t rejects_before = rejects_;
     const Val a = expr(e.args[0]);
     if (e.name == "sum") {

@@ -25,7 +25,7 @@ extern "C" {
 #define STANLI_JIT_ABI_VERSION 9u
 /* "SLR1" read as a little-endian uint32_t. */
 #define STANLI_SLR1_MAGIC 0x31524C53u
-#define STANLI_SLR1_VERSION 5u
+#define STANLI_SLR1_VERSION 6u
 
 /* Reserved kernel site opcodes (the SLR1 site record's opcode). Generated
  * code may compute these runtime kernels inline and call the kernel only

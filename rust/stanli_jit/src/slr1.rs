@@ -327,6 +327,76 @@ fn bad<T>(msg: String) -> Result<T, Fail> {
     Err((ERR_BAD_IR, msg))
 }
 
+/// `kDotEigen` (packet_unary.hpp): a double dot product as Eigen's dot().
+const DOT_EIGEN: u8 = 2;
+
+/// A kernel call whose site takes runtime ranges (KernelSite
+/// kDynamicRange): the j-th flagged input takes its bounds from inputs
+/// `dyn_extent_in + 2j` and `+ 2j + 1`, scalars that generated code loads
+/// as doubles, and the call has a scalar result. A backward call passes
+/// the forward's inputs twice (`kernel_arity`), each with its bounds.
+fn check_dynamic_range(
+    oi: usize,
+    o: &Op,
+    site: &Site,
+    operands: &[u32],
+    types: &[Ty],
+) -> Result<(), Fail> {
+    use crate::slr1_gen::call;
+    let fail = |why: &str| -> Result<(), Fail> {
+        bad(format!(
+            "op {oi} (CallKernel): dynamic-range site {} {why}",
+            o.aux
+        ))
+    };
+    let ranges = site.dyn_lengths & 0x3F;
+    let e = site.dyn_extent_in;
+    if site.dyn_lengths & (1 << 6) != 0 {
+        return fail("has a dynamic output");
+    }
+    if ranges == 0 {
+        return fail("flags no range");
+    }
+    if !(1..=6).contains(&e) || ranges >> e != 0 {
+        return fail("flags an input past dyn_extent_in");
+    }
+    let e = e as usize;
+    let n = e + 2 * ranges.count_ones() as usize;
+    if n > 6 {
+        return fail("has more than six inputs");
+    }
+    if site.opcode == SITE_RANGED_DOT && site.variant != 0 && site.variant != DOT_EIGEN {
+        return fail("is a ranged dot of an unsupported variant");
+    }
+    let scalar = |v: u32| types.get(v as usize).is_some_and(|t| t.len == 1);
+    let operand = |k: usize| operands[o.first_in as usize + k];
+    let groups: &[usize] = match o.sub {
+        call::FORWARD | call::FORWARD_SAVE_SCRATCH => {
+            if o.n_in as usize != n {
+                return fail("is called with the wrong number of inputs");
+            }
+            if o.n_out < 1 || !scalar(operands[o.first_out as usize]) {
+                return fail("has a result that is not a scalar");
+            }
+            &[0]
+        }
+        call::BACKWARD_POP | call::BACKWARD_READ => {
+            let rest = (o.n_in as usize).checked_sub(2 * n);
+            if o.law as usize != n || !rest.is_some_and(|k| k >= 2 && k % 2 == 0) {
+                return fail("is called with the wrong number of inputs");
+            }
+            &[0, 1]
+        }
+        _ => return fail("has an unsupported kernel call"),
+    };
+    for &g in groups {
+        if !(e..n).all(|k| scalar(operand(g * n + k))) {
+            return fail("has a bound that is not a scalar");
+        }
+    }
+    Ok(())
+}
+
 struct Reader<'a> {
     buf: &'a [u8],
     at: usize,
@@ -783,6 +853,18 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
             dyn_capacity,
             scratch_len,
         });
+    }
+
+    for (oi, o) in ops.iter().enumerate() {
+        if o.kind != op::CALL_KERNEL {
+            continue;
+        }
+        // A missing site is the lowering's error (`kernel_call`).
+        if let Some(site) = sites.get(o.aux as usize) {
+            if site.dyn_lengths & crate::slr1_gen::DYN_RANGE != 0 {
+                check_dynamic_range(oi, o, site, &operands, &types)?;
+            }
+        }
     }
 
     let n_messages = r.count(4, "messages")?;

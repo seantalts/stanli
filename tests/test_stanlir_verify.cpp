@@ -2322,6 +2322,82 @@ void test_custom_vjp_rules() {
   }
 }
 
+// A kernel site of runtime ranges (kDynamicRange): dot_product(a[lo:hi],
+// b[lo:hi]) as the lowering builds it, with bounds in inputs 2..5. The
+// verifier checks the range mask, the arity dyn_extent_in + 2 * ranges,
+// that the bounds are scalars and that the result is a scalar.
+void test_dynamic_range_site_layout() {
+  enum Defect {
+    kNone,
+    kNoRange,
+    kPastExtent,
+    kArity,
+    kDynamicOutput,
+    kVectorBound,
+    kVectorResult
+  };
+  const auto build = [](Defect d, Module* m) {
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId a = b.param(Type::vec(5));
+    const ValueId bv = b.param(Type::vec(4));
+    std::vector<ValueId> bounds;
+    for (int k = 0; k < 4; ++k)
+      bounds.push_back(b.cast(CastOp::ToF64, b.constant_i32(1 + k % 2)));
+    if (d == kVectorBound) bounds[3] = b.param(Type::vec(2));
+    KernelSite site;
+    expect(bind_kernel_site(stanli::OP_DOT, 0, {5, 4, 1, 1, 1, 1}, 1, {},
+                            nullptr, &site),
+           "bind ranged OP_DOT");
+    site.primal_reads = nullptr;
+    site.primal_read_mask = 0x3F;
+    site.adjoint_mask = 0x3;
+    site.dyn_lengths = 0x3 | stanli::kDynamicRange;
+    site.dyn_extent_in = 2;
+    site.dyn_capacity = 5;
+    if (d == kNoRange) site.dyn_lengths = stanli::kDynamicRange;
+    if (d == kPastExtent) site.dyn_extent_in = 1;
+    if (d == kArity) site.dyn_lengths = 0x1 | stanli::kDynamicRange;
+    if (d == kDynamicOutput) site.dyn_lengths |= stanli::kDynamicLengthOutput;
+    const uint32_t at = b.add_site(std::move(site));
+    const ValueId y =
+        b.call_kernel(at, {a, bv, bounds[0], bounds[1], bounds[2], bounds[3]},
+                      {d == kVectorResult ? Type::vec(2) : Type::scalar()})[0];
+    b.target_add(d == kVectorResult ? b.reduce(ReduceOp::Sum, y) : y);
+    return fn;
+  };
+  {
+    Module m;
+    const uint32_t fn = build(kNone, &m);
+    expect_valid(m, IrStage::High, "dynamic-range OP_DOT High valid");
+    AdOptions jopt;
+    jopt.joint = true;
+    (void)build_reverse_ad(m, fn, jopt);
+    expect_valid(m, IrStage::PostAD,
+                 "dynamic-range OP_DOT FwdBwd PostAD valid");
+  }
+  const struct {
+    Defect d;
+    const char* label;
+    const char* message;
+  } bad[] = {
+      {kNoRange, "dynamic-range site without a range", "flags no range"},
+      {kPastExtent, "dynamic-range flag past dyn_extent_in",
+       "flags an input past dyn_extent_in"},
+      {kArity, "dynamic-range arity", "arity is not dyn_extent_in + 2"},
+      {kDynamicOutput, "dynamic-range dynamic output",
+       "cannot have a dynamic output"},
+      {kVectorBound, "dynamic-range vector bound",
+       "bound is not a numeric scalar"},
+      {kVectorResult, "dynamic-range vector result", "result is not a scalar"},
+  };
+  for (const auto& c : bad) {
+    Module m;
+    (void)build(c.d, &m);
+    expect_invalid(m, IrStage::High, c.label, c.message);
+  }
+}
+
 int main() {
   test_structural_bounds();
   test_stage_and_arity();
@@ -2342,6 +2418,7 @@ int main() {
   test_for_chunk_reduce_flag_legality();
   test_for_block_and_keep_unread_invariants();
   test_custom_vjp_rules();
+  test_dynamic_range_site_layout();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;

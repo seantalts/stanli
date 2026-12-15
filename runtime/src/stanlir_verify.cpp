@@ -602,6 +602,44 @@ struct Verifier {
               }
             }
           }
+          if (m.sites[op.aux].dyn_lengths & kDynamicRange) {
+            // Runtime ranges (apply_dynamic_range): range k of the j-th
+            // flagged input reads its bounds from inputs dyn_extent_in + 2j
+            // and + 2j + 1, scalars, and the result has a fixed shape.
+            const KernelSite& site = m.sites[op.aux];
+            const uint8_t ranges = site.dyn_lengths & 0x3Fu;
+            int n_ranged = 0;
+            for (int k = 0; k < 6; ++k) n_ranged += (ranges >> k) & 1;
+            const int n_data = static_cast<int>(site.dyn_extent_in);
+            const int n_fwd = n_data + 2 * n_ranged;
+            const char* bad = nullptr;
+            if (site.dyn_lengths & kDynamicLengthOutput)
+              bad = "a dynamic-range site cannot have a dynamic output";
+            else if (ranges == 0)
+              bad = "a dynamic-range site flags no range";
+            else if (n_data < 1 || n_data > 6 || (ranges >> n_data) != 0)
+              bad = "a dynamic-range site flags an input past dyn_extent_in";
+            else if (n_fwd > 6)
+              bad = "a dynamic-range site has more than six inputs";
+            else if (is_backward_kernel_call(op.sub)
+                         ? static_cast<int>(op.law) != n_fwd
+                         : static_cast<int>(op.n_in) != n_fwd)
+              bad =
+                  "a dynamic-range CallKernel's arity is not "
+                  "dyn_extent_in + 2 * ranges";
+            for (int k = n_data; !bad && k < n_fwd; ++k) {
+              const Type& t = m.types[m.in(op, k).v];
+              if (t.size() != 1 || (t.elem != Elem::F64 && t.elem != Elem::I32))
+                bad = "a dynamic-range bound is not a numeric scalar";
+            }
+            if (!bad && !is_backward_kernel_call(op.sub) &&
+                (op.n_out < 1 || m.types[m.out(op, 0).v].size() != 1))
+              bad = "a dynamic-range CallKernel's result is not a scalar";
+            if (bad) {
+              pop_scope();
+              return fail(bad, fn_id, r, oi);
+            }
+          }
           if (compensated) {
             if (!is_backward_kernel_call(op.sub)) {
               pop_scope();

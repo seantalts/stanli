@@ -92,6 +92,8 @@ struct SiteRec {
     dyn_capacity: i64,
     variant: u8,
     scratch_len: i64,
+    /// The site's opcode; 0 writes 1.
+    opcode: u16,
 }
 
 impl Builder {
@@ -389,7 +391,7 @@ impl Builder {
         }
         u32_(&mut w, self.sites.len() as u32);
         for st in &self.sites {
-            u16_(&mut w, 1); // opcode
+            u16_(&mut w, if st.opcode == 0 { 1 } else { st.opcode });
             for x in [
                 st.variant,
                 0,
@@ -3742,6 +3744,130 @@ fn jacobian_requests_are_checked() {
 }
 
 // ---- Core stage decode enforcement -----------------------------------------
+
+/// A buffer of the previous SLR1 version is refused at decode, before any
+/// of its sites are read: version 6 added the layout of several runtime
+/// ranges on one kernel site.
+#[test]
+fn previous_slr1_version_rejected_at_decode() {
+    let mut slr = kernel_calls(1, false).serialize(&offsets());
+    assert!(crate::slr1::decode(&slr).is_ok());
+    slr[4..8].copy_from_slice(&(SLR1_VERSION - 1).to_le_bytes());
+    let (code, msg) = crate::slr1::decode(&slr).expect_err("an old version must fail");
+    assert_eq!(code, crate::ERR_BAD_ABI);
+    assert!(
+        msg.contains(&format!("SLR1 version {}", SLR1_VERSION - 1)),
+        "got: {msg}"
+    );
+}
+
+/// How `ranged_site` breaks the layout of a kernel site of runtime ranges.
+#[derive(Clone, Copy, PartialEq)]
+enum RangeDefect {
+    None,
+    NoRange,
+    PastExtent,
+    DynamicOutput,
+    Arity,
+    VectorBound,
+    VectorResult,
+    Variant,
+    BackwardArity,
+}
+
+/// A kernel of two runtime ranges as the runtime serializes it: inputs a
+/// and b, then two bounds per range, and a backward call over the inputs
+/// and their primal copies. `dot` makes it a SITE_RANGED_DOT site.
+fn ranged_site(defect: RangeDefect, dot: bool) -> Builder {
+    use crate::slr1_gen::call;
+    let mut b = Builder::new();
+    b.sites = vec![SiteRec {
+        opcode: if dot { crate::slr1::SITE_RANGED_DOT } else { 0 },
+        adjoint_mask: 0x3,
+        dyn_lengths: match defect {
+            RangeDefect::NoRange => crate::slr1_gen::DYN_RANGE,
+            RangeDefect::DynamicOutput => 0x43 | crate::slr1_gen::DYN_RANGE,
+            _ => 0x3 | crate::slr1_gen::DYN_RANGE,
+        },
+        dyn_extent_in: if defect == RangeDefect::PastExtent {
+            1
+        } else {
+            2
+        },
+        dyn_capacity: 5,
+        variant: if defect == RangeDefect::Variant { 1 } else { 0 },
+        ..Default::default()
+    }];
+    let fwd = b.begin_function();
+    let x = b.arg(5, 0);
+    let y = b.arg(4, 1);
+    let mut ins = vec![x, y];
+    for k in 0..4 {
+        ins.push(b.konst(1.0 + (k % 2) as f64));
+    }
+    if defect == RangeDefect::VectorBound {
+        ins[5] = b.konst_vec(&[1.0, 2.0]);
+    }
+    if defect == RangeDefect::Arity {
+        ins.pop();
+    }
+    let out = if defect == RangeDefect::VectorResult {
+        b.vec(2)
+    } else {
+        b.scalar()
+    };
+    b.emit(op::CALL_KERNEL, call::FORWARD, 0, &ins, &[out], 0, 0, 0);
+    // The backward: the inputs, their primal copies, the output and its
+    // adjoint.
+    let mut bwd = ins.clone();
+    bwd.extend_from_slice(&ins);
+    bwd.extend_from_slice(&[out, out]);
+    let law = if defect == RangeDefect::BackwardArity {
+        5
+    } else {
+        6
+    };
+    b.emit(
+        op::CALL_KERNEL,
+        call::BACKWARD_READ,
+        law,
+        &bwd,
+        &[],
+        0,
+        0,
+        0,
+    );
+    b.entries[0] = fwd;
+    b
+}
+
+/// The decoder checks every kernel call of a site of runtime ranges: its
+/// range mask, its arity of dyn_extent_in + 2 bounds per range, scalar
+/// bounds and result, and a ranged dot's variant. A malformed site is a
+/// clean ERR_BAD_IR, never a read past the operands.
+#[test]
+fn malformed_dynamic_range_sites_rejected_at_decode() {
+    for dot in [false, true] {
+        let slr = ranged_site(RangeDefect::None, dot).serialize(&offsets());
+        assert!(crate::slr1::decode(&slr).is_ok());
+    }
+    for (defect, want) in [
+        (RangeDefect::NoRange, "flags no range"),
+        (RangeDefect::PastExtent, "flags an input past dyn_extent_in"),
+        (RangeDefect::DynamicOutput, "has a dynamic output"),
+        (RangeDefect::Arity, "wrong number of inputs"),
+        (RangeDefect::VectorBound, "bound that is not a scalar"),
+        (RangeDefect::VectorResult, "result that is not a scalar"),
+        (RangeDefect::Variant, "unsupported variant"),
+        (RangeDefect::BackwardArity, "wrong number of inputs"),
+    ] {
+        let dot = defect == RangeDefect::Variant;
+        let slr = ranged_site(defect, dot).serialize(&offsets());
+        let (code, msg) = crate::slr1::decode(&slr).expect_err(want);
+        assert_eq!(code, crate::ERR_BAD_IR, "{want}: {msg}");
+        assert!(msg.contains(want), "{want}: got {msg}");
+    }
+}
 
 #[test]
 fn non_core_ops_rejected_at_decode() {
