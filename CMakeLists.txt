@@ -1046,7 +1046,9 @@ if(EMSCRIPTEN)
 # artifact is for -- side modules are not binary compatible across
 # webR's Emscripten bumps. The WebAssembly JIT works here as in the browser
 # build: emitted modules import webR's memory and reach stanli's helpers
-# through the shared function table (see stanlir_jit_runner.cpp).
+# through the shared function table. The module must not contain EM_JS or
+# EM_ASM code, which webR's loader would eval() inside dyn.load(); see
+# stanlir_jit_runner.cpp and tests/check_wasm_exports.py.
 if(STANLI_WASM_SIDE)
   # add_executable, not add_library: Emscripten's CMake platform archives
   # a SHARED library instead of linking it, so the side module is spelled

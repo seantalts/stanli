@@ -10,9 +10,14 @@
 // When the bundled compiler is supplied, load that exact tracked artifact
 // through webR's host-JavaScript bridge and exercise its portable result too.
 // The same run checks the WebAssembly JIT inside webR: eight schools must
-// compile to a module that shares webR's memory, run it, and give the
-// interpreter's gradient bit for bit; with WebAssembly compilation blocked
-// it must fall back to the interpreter and give the same bits.
+// compile to a SIMD128 module that shares webR's memory, run it, and give
+// the interpreter's gradient bit for bit. Where the JIT cannot run, it must
+// fall back to the interpreter and give the same bits.
+//
+// The side module is loaded with JavaScript eval() blocked, as a page's
+// Content-Security-Policy without 'unsafe-eval' blocks it. webR's loader
+// evaluates EM_JS code with eval() inside dyn.load(), so a module with EM_JS
+// would fail to load there.
 //
 // Usage: node tests/test_webr.mjs build-wasm-side/libstanli.so \
 //          r/inst/js/stanc.js
@@ -45,10 +50,51 @@ if (!compilerOnly) {
   await webR.FS.writeFile('/tmp/libstanli.so',
                           new Uint8Array(fs.readFileSync(soPath)));
 
+  // __stanli_block_eval(true) blocks eval() except where the code carries
+  // the marker /*eval-ok*/, and counts each blocked call. The test reaches
+  // JavaScript through webr::eval_js, which calls eval() on a fixed
+  // trampoline and then on the code it is given, so the trampoline is let
+  // through too. __stanli_block_eval(false) puts the real eval() back, so
+  // that webR's own calls are direct evals again, as in production.
+  await webR.evalR(`
+    eval_js <- get0("eval_js", envir = asNamespace("webr"))
+    eval_js('
+      const realEval = globalThis.eval;
+      globalThis.__stanli_blocked_evals = 0;
+      globalThis.__stanli_block_eval = (on) => {
+        globalThis.eval = !on ? realEval : function(code) {
+          if (typeof code === "string" &&
+              (code.startsWith("globalThis.Module.webr.evalJs(") ||
+               code.includes("/*eval-ok*/"))) {
+            return realEval(code);
+          }
+          globalThis.__stanli_blocked_evals += 1;
+          throw new EvalError("eval blocked by the test");
+        };
+      };
+      0')
+    block_eval <- function(on) eval_js(sprintf(
+      '/*eval-ok*/ globalThis.__stanli_block_eval(%s); 0',
+      if (on) 'true' else 'false'))
+    block_eval(TRUE)
+    block_eval(FALSE)
+  `).catch((e) => {
+    // A newer webR may reach JavaScript some other way; then this test, not
+    // the side module, needs updating.
+    console.error('FAIL the test cannot turn eval() back on through ' +
+                  'webr::eval_js: ' + String(e.message || e));
+    process.exit(1);
+  });
+
   // The symbols the R bridge dlsyms, stanli_abi_version first: it is the
   // handshake, and the one a hand-kept export list forgot once already.
   const res = await webR.evalR(`
-    dyn.load('/tmp/libstanli.so')
+    block_eval(TRUE)
+    loaded <- tryCatch({
+      dyn.load('/tmp/libstanli.so')
+      NULL
+    }, error = function(e) conditionMessage(e), finally = block_eval(FALSE))
+    if (!is.null(loaded)) stop('FAIL dyn.load with eval() blocked: ', loaded)
     syms <- c('stanli_abi_version', 'stanli_model_new_with_opts',
               'stanli_exact_lp', 'stanli_grad', 'stanli_hessian',
               'stanli_sample_multi_metric',
@@ -64,7 +110,10 @@ if (!compilerOnly) {
               'stanli_n_param_blocks', 'stanli_param_block_name',
               'stanli_param_block_size')
     syms[!vapply(syms, is.loaded, logical(1))]
-  `);
+  `).catch((e) => {
+    console.error(String(e.message || e));
+    process.exit(1);
+  });
   const missing = (await res.toJs()).values;
   if (missing.length > 0) {
     console.error('FAIL symbols missing from the side module:', missing.join(' '));
@@ -239,21 +288,38 @@ if (!compilerOnly && compilerPath) {
   await webR.FS.writeFile(
       '/tmp/jit.json',
       new Uint8Array(fs.readFileSync('tests/fixtures/eight_schools.json')));
+  // A second copy of the runtime, which first meets the JIT with eval()
+  // blocked: it has to load, then interpret.
+  await webR.FS.writeFile('/tmp/libstanli-noeval.so',
+                          new Uint8Array(fs.readFileSync(soPath)));
   await webR.flush();
   const runs = await webR.evalR(String.raw`
     eval_js <- get0("eval_js", envir = asNamespace("webr"))
-    fn_ptr <- function(name) {
-      s <- capture.output(print(getNativeSymbolInfo(name)$address))[1]
+    fn_ptr <- function(name, lib) {
+      p <- getNativeSymbolInfo(name, PACKAGE = lib)$address
+      s <- capture.output(print(p))[1]
       strtoi(sub("^<pointer: 0x([0-9a-fA-F]+)>$", "\\1", s), 16L)
     }
-    eval_js(sprintf('globalThis.__stanli_fns = {
-      model_new: %d, n: %d, grad: %d, free: %d}; "ok"',
-      fn_ptr("stanli_model_new_with_opts"), fn_ptr("stanli_n_unconstrained"),
-      fn_ptr("stanli_grad"), fn_ptr("stanli_model_free")))
-    # Three gradients of eight schools at a fixed point. "blocked" makes
-    # WebAssembly.Module throw, as a Content-Security-Policy would.
-    eval_js('globalThis.__stanli_grad = (blocked) => {
-      const f = globalThis.__stanli_fns, call = (p) => wasmTable.get(p);
+    fns_js <- function(lib) sprintf(
+      '{model_new: %d, n: %d, grad: %d, free: %d}',
+      fn_ptr("stanli_model_new_with_opts", lib),
+      fn_ptr("stanli_n_unconstrained", lib),
+      fn_ptr("stanli_grad", lib), fn_ptr("stanli_model_free", lib))
+    block_eval(TRUE)
+    dyn.load("/tmp/libstanli-noeval.so")
+    block_eval(FALSE)
+    eval_js(sprintf('globalThis.__stanli_fns = {main: %s, noeval: %s}; "ok"',
+                    fns_js("libstanli"), fns_js("libstanli-noeval")))
+    # Three gradients of eight schools at a fixed point, returned as the
+    # hex of each double's bits so that -0 and NaN payloads compare too.
+    # "no-wasm" makes WebAssembly.Module throw. "no-eval" blocks eval()
+    # and uses the second runtime, whose JIT hooks are not installed yet.
+    eval_js('globalThis.__stanli_grad = (mode) => {
+      const f = globalThis.__stanli_fns[mode === "no-eval" ? "noeval" : "main"];
+      const call = (p) => wasmTable.get(p);
+      const bits = (p, n) => Array.from(
+          new BigUint64Array(wasmMemory.buffer, p, n),
+          (b) => b.toString(16).padStart(16, "0"));
       const cstr = (s) => {
         const b = new TextEncoder().encode(s), p = Module._malloc(b.length + 1);
         const h = new Uint8Array(wasmMemory.buffer);
@@ -262,15 +328,22 @@ if (!compilerOnly && compilerPath) {
         return p;
       };
       const RealModule = WebAssembly.Module;
+      const blockedBefore = globalThis.__stanli_blocked_evals;
       let modules = 0;
       Module.onStanliJitModule = () => { modules += 1; };
-      if (blocked) WebAssembly.Module = function() { throw new Error("blocked"); };
+      if (mode === "no-wasm")
+        WebAssembly.Module = function() { throw new Error("blocked"); };
+      if (mode === "no-eval") globalThis.__stanli_block_eval(true);
       try {
         const mir = cstr(Module.FS.readFile("/tmp/jit.mir", {encoding: "utf8"}));
         const data = cstr(Module.FS.readFile("/tmp/jit.json", {encoding: "utf8"}));
         const err = Module._malloc(4096);
         const m = call(f.model_new)(mir, data, 0, err, 4096);
-        if (!m) return JSON.stringify({error: "model_new: " + UTF8ToString(err)});
+        if (!m) {
+          const h = new Uint8Array(wasmMemory.buffer, err, 4096);
+          return JSON.stringify({error: "model_new: " +
+              new TextDecoder().decode(h.subarray(0, h.indexOf(0)))});
+        }
         const n = Number(call(f.n)(m));
         const q = Module._malloc(8 * n), lp = Module._malloc(8);
         const g = Module._malloc(8 * n);
@@ -279,50 +352,64 @@ if (!compilerOnly && compilerPath) {
         let rc = 0;
         for (let k = 0; k < 3; ++k) rc |= call(f.grad)(m, q, lp, g);
         const v = new Float64Array(wasmMemory.buffer);
-        const out = {rc, modules, lp: v[lp / 8],
-                     grad: Array.from(v.subarray(g / 8, g / 8 + n))};
+        const out = {rc, modules, finite: Number.isFinite(v[lp / 8]),
+                     lp: bits(lp, 1)[0], grad: bits(g, n),
+                     blocked_evals:
+                         globalThis.__stanli_blocked_evals - blockedBefore};
         call(f.free)(m);
         for (const p of [mir, data, err, q, lp, g]) Module._free(p);
         return JSON.stringify(out);
       } finally {
+        globalThis.__stanli_block_eval(false);
         WebAssembly.Module = RealModule;
         delete Module.onStanliJitModule;
       }
     }; "ok"')
     Sys.setenv(STANLI_DISABLE_JIT = "1")
-    interp <- eval_js("globalThis.__stanli_grad(false)")
+    interp <- eval_js('globalThis.__stanli_grad("")')
     Sys.unsetenv("STANLI_DISABLE_JIT")
     Sys.setenv(STANLI_JIT_FORCE = "1", STANLI_JIT_SYNC = "1",
                STANLI_JIT_STATS = "1")
-    jit <- eval_js("globalThis.__stanli_grad(false)")
-    blocked <- eval_js("globalThis.__stanli_grad(true)")
+    jit <- eval_js('globalThis.__stanli_grad("")')
+    no_wasm <- eval_js('globalThis.__stanli_grad("no-wasm")')
+    no_eval <- eval_js('globalThis.__stanli_grad("no-eval")')
     Sys.unsetenv(c("STANLI_JIT_FORCE", "STANLI_JIT_SYNC", "STANLI_JIT_STATS"))
-    c(interp, jit, blocked)
-  `);
-  const [interp, jit, blocked] =
+    c(interp, jit, no_wasm, no_eval)
+  `).catch((e) => {
+    console.error('FAIL webR JIT: ' + String(e.message || e));
+    process.exit(1);
+  });
+  const [interp, jit, noWasm, noEval] =
       (await runs.toJs()).values.map((v) => JSON.parse(v));
   const stats = (await webR.flush())
       .filter((m) => m.type === 'stderr' && m.data.startsWith('stanli_jit:'))
       .map((m) => m.data);
-  const same = (a, b) => Object.is(a.lp, b.lp) && a.grad.length === b.grad.length &&
-      a.grad.every((x, i) => Object.is(x, b.grad[i]));
+  const same = (a, b) => a.lp === b.lp && a.grad.length === b.grad.length &&
+      a.grad.every((x, i) => x === b.grad[i]);
   const fail = (why) => {
     console.error('FAIL webR JIT: ' + why);
-    console.error(JSON.stringify({interp, jit, blocked, stats}, null, 1));
+    console.error(JSON.stringify({interp, jit, noWasm, noEval, stats}, null, 1));
     process.exit(1);
   };
-  for (const run of [interp, jit, blocked]) {
+  for (const run of [interp, jit, noWasm, noEval]) {
     if (run.error) fail(run.error);
-    if (run.rc !== 0 || !Number.isFinite(run.lp)) fail('gradient failed');
+    if (run.rc !== 0 || !run.finite) fail('gradient failed');
   }
   if (interp.modules !== 0) fail('STANLI_DISABLE_JIT still emitted a module');
   if (jit.modules < 1) fail('no module was emitted');
   if (!stats.some((l) => / compiled ops=/.test(l))) fail('nothing compiled');
-  if (!stats.some((l) => / ran wasm /.test(l))) fail('compiled code never ran');
+  // Node and every browser that webR supports have SIMD128.
+  if (!stats.some((l) => / ran wasm fn=\d+ simd128\b/.test(l)))
+    fail('compiled SIMD128 code never ran');
   if (!stats.some((l) => / fallback=wasm_compile_disabled/.test(l)))
     fail('blocked WebAssembly did not fall back to the interpreter');
+  if (noEval.blocked_evals < 1) fail('the JIT hooks never tried eval()');
+  if (noEval.modules !== 0) fail('a module was emitted with eval() blocked');
+  if (!stats.some((l) => / fallback=exec_unavailable/.test(l)))
+    fail('blocked eval() did not fall back to the interpreter');
   if (!same(interp, jit)) fail('JIT gradient differs from the interpreter');
-  if (!same(interp, blocked)) fail('fallback gradient differs');
+  if (!same(interp, noWasm)) fail('no-wasm fallback gradient differs');
+  if (!same(interp, noEval)) fail('no-eval fallback gradient differs');
   console.log('webr JIT OK: ' +
               stats.filter((l) => / ran wasm /.test(l)).join('; '));
 }
