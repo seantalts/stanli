@@ -4242,9 +4242,12 @@ fn perf_map_file_is_written_on_install() {
     let path = format!("/tmp/perf-{}.map", std::process::id());
     let lines = perf_map_lines(&std::fs::read_to_string(path).unwrap());
     let fwd = base + e.entry_offset[0];
+    // Use rfind: another parallel test may have mapped and freed the same
+    // address while STANLI_JIT_PERF_MAP=1 was set, leaving an earlier entry
+    // at the same base address before our appended line.
     let l = lines
         .iter()
-        .find(|l| l.0 == fwd)
+        .rfind(|l| l.0 == fwd)
         .expect("the forward entry");
     assert!(l.1 > 0 && l.2.starts_with("stanli_jit") && l.2.ends_with("_fwd"));
 }
