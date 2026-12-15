@@ -223,6 +223,8 @@ pub struct Site {
     pub opcode: u16,
     pub variant: u8,
     pub unit_seed: u8,
+    /// KernelSite::n_in: the number of inputs of a forward call.
+    pub n_in: u8,
     /// The kernel has a KernelState (KernelSite::make_state): every call
     /// passes the frame's `states[site]`.
     pub stateful: bool,
@@ -333,8 +335,10 @@ const DOT_EIGEN: u8 = 2;
 /// A kernel call whose site takes runtime ranges (KernelSite
 /// kDynamicRange): the j-th flagged input takes its bounds from inputs
 /// `dyn_extent_in + 2j` and `+ 2j + 1`, scalars that generated code loads
-/// as doubles, and the call has a scalar result. A backward call passes
-/// the forward's inputs twice (`kernel_arity`), each with its bounds.
+/// as doubles, and the call has one scalar result. The site's `n_in` is
+/// that count of inputs. A backward call passes the forward's inputs twice
+/// (`kernel_arity`): the originals, then the primal copies that the kernel
+/// reads, each with its bounds. Then come the result and its saved value.
 fn check_dynamic_range(
     oi: usize,
     o: &Op,
@@ -365,25 +369,35 @@ fn check_dynamic_range(
     if n > 6 {
         return fail("has more than six inputs");
     }
+    if site.n_in as usize != n {
+        return fail("has a site arity that is not dyn_extent_in + 2 * ranges");
+    }
     if site.opcode == SITE_RANGED_DOT && site.variant != 0 && site.variant != DOT_EIGEN {
         return fail("is a ranged dot of an unsupported variant");
     }
-    let scalar = |v: u32| types.get(v as usize).is_some_and(|t| t.len == 1);
+    // A true scalar: rank 0, not a vector of one element.
+    let scalar = |v: u32| {
+        types
+            .get(v as usize)
+            .is_some_and(|t| t.rank == 0 && t.len == 1)
+    };
     let operand = |k: usize| operands[o.first_in as usize + k];
     let groups: &[usize] = match o.sub {
         call::FORWARD | call::FORWARD_SAVE_SCRATCH => {
-            if o.n_in as usize != n {
+            if o.n_in as usize != n || o.n_out != 1 {
                 return fail("is called with the wrong number of inputs");
             }
-            if o.n_out < 1 || !scalar(operands[o.first_out as usize]) {
+            if !scalar(operands[o.first_out as usize]) {
                 return fail("has a result that is not a scalar");
             }
             &[0]
         }
         call::BACKWARD_POP | call::BACKWARD_READ => {
-            let rest = (o.n_in as usize).checked_sub(2 * n);
-            if o.law as usize != n || !rest.is_some_and(|k| k >= 2 && k % 2 == 0) {
+            if o.law as usize != n || o.n_in as usize != 2 * n + 2 {
                 return fail("is called with the wrong number of inputs");
+            }
+            if !scalar(operand(2 * n)) || !scalar(operand(2 * n + 1)) {
+                return fail("has a result that is not a scalar");
             }
             &[0, 1]
         }
@@ -802,7 +816,7 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
         let opcode = r.u16("a site")?;
         let variant = r.u8("a site")?;
         let unit_seed = r.u8("a site")?;
-        let _n_in = r.u8("a site")?;
+        let n_in = r.u8("a site")?;
         let _has_backward = r.u8("a site")?;
         let stateful = r.u8("a site")? != 0;
         let _may_throw = r.u8("a site")?;
@@ -846,6 +860,7 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
             opcode,
             variant,
             unit_seed,
+            n_in,
             stateful,
             adjoint_mask,
             dyn_lengths,

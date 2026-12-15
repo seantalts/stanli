@@ -94,6 +94,8 @@ struct SiteRec {
     scratch_len: i64,
     /// The site's opcode; 0 writes 1.
     opcode: u16,
+    /// The site's n_in; 0 writes 6.
+    n_in: u8,
 }
 
 impl Builder {
@@ -395,7 +397,7 @@ impl Builder {
             for x in [
                 st.variant,
                 0,
-                6,
+                if st.n_in == 0 { 6 } else { st.n_in },
                 1,
                 st.stateful as u8,
                 1,
@@ -3769,10 +3771,17 @@ enum RangeDefect {
     PastExtent,
     DynamicOutput,
     Arity,
+    SiteArity,
     VectorBound,
+    OneElementBound,
     VectorResult,
+    OneElementResult,
     Variant,
     BackwardArity,
+    BackwardEmptySavedBound,
+    BackwardOneElementSavedBound,
+    BackwardNoResultPair,
+    BackwardOneElementResult,
 }
 
 /// A kernel of two runtime ranges as the runtime serializes it: inputs a
@@ -3796,6 +3805,11 @@ fn ranged_site(defect: RangeDefect, dot: bool) -> Builder {
         },
         dyn_capacity: 5,
         variant: if defect == RangeDefect::Variant { 1 } else { 0 },
+        n_in: if defect == RangeDefect::SiteArity {
+            5
+        } else {
+            0
+        },
         ..Default::default()
     }];
     let fwd = b.begin_function();
@@ -3805,23 +3819,38 @@ fn ranged_site(defect: RangeDefect, dot: bool) -> Builder {
     for k in 0..4 {
         ins.push(b.konst(1.0 + (k % 2) as f64));
     }
-    if defect == RangeDefect::VectorBound {
-        ins[5] = b.konst_vec(&[1.0, 2.0]);
+    match defect {
+        RangeDefect::VectorBound => ins[5] = b.konst_vec(&[1.0, 2.0]),
+        RangeDefect::OneElementBound => ins[5] = b.konst_vec(&[1.0]),
+        _ => {}
     }
     if defect == RangeDefect::Arity {
         ins.pop();
     }
-    let out = if defect == RangeDefect::VectorResult {
-        b.vec(2)
-    } else {
-        b.scalar()
+    let out = match defect {
+        RangeDefect::VectorResult => b.vec(2),
+        RangeDefect::OneElementResult => b.vec(1),
+        _ => b.scalar(),
     };
     b.emit(op::CALL_KERNEL, call::FORWARD, 0, &ins, &[out], 0, 0, 0);
     // The backward: the inputs, their primal copies, the output and its
     // adjoint.
+    let mut saved = ins.clone();
+    match defect {
+        RangeDefect::BackwardEmptySavedBound => saved[4] = b.vec(0),
+        RangeDefect::BackwardOneElementSavedBound => saved[4] = b.konst_vec(&[1.0]),
+        _ => {}
+    }
     let mut bwd = ins.clone();
-    bwd.extend_from_slice(&ins);
-    bwd.extend_from_slice(&[out, out]);
+    bwd.extend_from_slice(&saved);
+    match defect {
+        RangeDefect::BackwardNoResultPair => {}
+        RangeDefect::BackwardOneElementResult => {
+            let one = b.vec(1);
+            bwd.extend_from_slice(&[out, one]);
+        }
+        _ => bwd.extend_from_slice(&[out, out]),
+    }
     let law = if defect == RangeDefect::BackwardArity {
         5
     } else {
@@ -3842,9 +3871,12 @@ fn ranged_site(defect: RangeDefect, dot: bool) -> Builder {
 }
 
 /// The decoder checks every kernel call of a site of runtime ranges: its
-/// range mask, its arity of dyn_extent_in + 2 bounds per range, scalar
-/// bounds and result, and a ranged dot's variant. A malformed site is a
-/// clean ERR_BAD_IR, never a read past the operands.
+/// range mask, the site's serialized n_in and the call's arity of
+/// dyn_extent_in + 2 bounds per range, scalar bounds and result (a vector
+/// of one element is not a scalar), and a ranged dot's variant. A backward
+/// call must also have scalar primal copies of its bounds and the pair of
+/// its result and saved value. A malformed site is a clean ERR_BAD_IR,
+/// never a read past the operands.
 #[test]
 fn malformed_dynamic_range_sites_rejected_at_decode() {
     for dot in [false, true] {
@@ -3856,10 +3888,26 @@ fn malformed_dynamic_range_sites_rejected_at_decode() {
         (RangeDefect::PastExtent, "flags an input past dyn_extent_in"),
         (RangeDefect::DynamicOutput, "has a dynamic output"),
         (RangeDefect::Arity, "wrong number of inputs"),
+        (RangeDefect::SiteArity, "site arity that is not"),
         (RangeDefect::VectorBound, "bound that is not a scalar"),
+        (RangeDefect::OneElementBound, "bound that is not a scalar"),
         (RangeDefect::VectorResult, "result that is not a scalar"),
+        (RangeDefect::OneElementResult, "result that is not a scalar"),
         (RangeDefect::Variant, "unsupported variant"),
         (RangeDefect::BackwardArity, "wrong number of inputs"),
+        (
+            RangeDefect::BackwardEmptySavedBound,
+            "bound that is not a scalar",
+        ),
+        (
+            RangeDefect::BackwardOneElementSavedBound,
+            "bound that is not a scalar",
+        ),
+        (RangeDefect::BackwardNoResultPair, "wrong number of inputs"),
+        (
+            RangeDefect::BackwardOneElementResult,
+            "result that is not a scalar",
+        ),
     ] {
         let dot = defect == RangeDefect::Variant;
         let slr = ranged_site(defect, dot).serialize(&offsets());
