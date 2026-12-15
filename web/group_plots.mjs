@@ -33,21 +33,21 @@ export function groupEntries(node) {
   return out;
 }
 
-// The plot that a group gets. Two indices on every element, with more
-// than one row and more than one column and at most `maxSide` distinct
-// values of each, make a heatmap. Its rows and columns are the distinct
+// The plot that a group gets. Two indices on every element, with at most
+// `maxSide` distinct values of each, make a heatmap, a 1 × K or K × 1
+// matrix included. Its rows and columns are the distinct
 // index values, so a sparse matrix (x[1,1] beside x[900,900]) gets a
 // small grid with empty cells rather than a huge one. cell[r * ncols + c]
 // is the entry's position in `entries`, or -1 for an empty cell. Every
-// other group is a caterpillar plot of its elements in order.
+// other group, a wider matrix included, is a caterpillar plot of its
+// elements in order, split into pages (see pageRange).
 export function groupShape(entries, maxSide = 100) {
   if (!entries.length) return { kind: "empty" };
   if (entries.every((e) => e.index && e.index.length === 2)) {
     const uniq = (j) => [...new Set(entries.map((e) => e.index[j]))]
         .sort((a, b) => a - b);
     const rows = uniq(0), cols = uniq(1);
-    if (rows.length > 1 && cols.length > 1 &&
-        rows.length <= maxSide && cols.length <= maxSide) {
+    if (rows.length <= maxSide && cols.length <= maxSide) {
       const ri = new Map(rows.map((v, i) => [v, i]));
       const ci = new Map(cols.map((v, i) => [v, i]));
       const cell = new Int32Array(rows.length * cols.length).fill(-1);
@@ -60,19 +60,36 @@ export function groupShape(entries, maxSide = 100) {
   return { kind: "caterpillar" };
 }
 
-// Round tick values from lo to hi, about `n` of them: the step of 1, 2
-// or 5 times a power of ten that is nearest to (hi - lo) / n. None when
-// the range is empty or not finite.
+// Where v sits between lo and hi, as a fraction. When the width of the
+// range overflows, as -1e308 to 1e308 does, each value is halved first.
+// Halving is exact except for subnormals, so the plain form comes first.
+export function fraction(v, lo, hi) {
+  const w = hi - lo;
+  return Number.isFinite(w) ? (v - lo) / w
+                            : (v / 2 - lo / 2) / (hi / 2 - lo / 2);
+}
+
+// Round tick values from lo to hi, about `n` of them and never more than
+// 32: the step of 1, 2 or 5 times a power of ten that is nearest to
+// (hi - lo) / n. None when the range is empty or not finite. A range
+// narrower than the precision of its values, such as 1 to 1 + 2^-52,
+// gets the ticks that are still distinct after rounding.
 export function niceTicks(lo, hi, n = 5) {
   if (!Number.isFinite(lo) || !Number.isFinite(hi) || !(hi > lo)) return [];
-  const raw = (hi - lo) / Math.max(1, n);
+  const raw = (hi / 2 - lo / 2) / Math.max(1, n) * 2;
   const p = 10 ** Math.floor(Math.log10(raw));
+  if (!(p > 0) || !Number.isFinite(p)) return [];
   const near = (s) => Math.abs(Math.log(s / raw));
   const step = [1, 2, 5, 10].map((m) => m * p)
       .reduce((a, b) => (near(b) < near(a) ? b : a));
+  const k0 = Math.ceil(lo / step);
+  const count = Math.min(32, Math.floor(hi / step - k0 + 1e-9) + 1);
+  if (!Number.isFinite(k0) || !(count > 0)) return [];
   const out = [];
-  for (let k = Math.ceil(lo / step); k * step <= hi + step * 1e-9; ++k)
-    out.push(Number((k * step).toPrecision(12)));
+  for (let i = 0; i < count; ++i) {
+    const t = Number(((k0 + i) * step).toPrecision(12));
+    if (t >= lo && t <= hi && !(t <= out[out.length - 1])) out.push(t);
+  }
   return out;
 }
 
@@ -94,12 +111,11 @@ export function paddedDomain(values, pad = 0.05) {
   for (const v of values)
     if (Number.isFinite(v)) { if (v < lo) lo = v; if (v > hi) hi = v; }
   if (lo > hi) return { lo: -1, hi: 1 };
-  if (lo === hi) {
-    const d = Math.abs(lo) * 0.1 || 1;
-    return { lo: lo - d, hi: hi + d };
-  }
-  const d = (hi - lo) * pad;
-  return { lo: lo - d, hi: hi + d };
+  // The padding is taken from half the width, which cannot overflow,
+  // and the ends stay finite.
+  const d = lo === hi ? Math.abs(lo) * 0.1 || 1 : (hi / 2 - lo / 2) * (2 * pad);
+  const M = Number.MAX_VALUE;
+  return { lo: Math.max(-M, lo - d), hi: Math.min(M, hi + d) };
 }
 
 // Cut a label to `maxW` pixels, ending in an ellipsis when it is cut.
@@ -115,12 +131,13 @@ const roughWidth = (s) => s.length * 6.6;
 // ---- caterpillar plot ------------------------------------------------------
 // One row per element: a thin line over the 90% interval [q5, q95], a
 // thick bar over the 50% interval [q25, q75] and a dot at the median.
-// Rows are `rowH` high; a group longer than `maxRows` shows its first
-// `maxRows` elements and says so, because a canvas taller than a few
-// thousand pixels fails in some browsers. `rows` is [{label, st}].
+// Rows are `rowH` high. A layout holds at most `maxRows` rows, because a
+// canvas taller than a few thousand pixels fails in some browsers; the
+// page shows a longer group a page at a time (see pageRange). `rows` is
+// [{label, st}].
 export function caterpillarLayout(rows, opts = {}) {
   const width = opts.width || 620, measure = opts.measure || roughWidth;
-  const maxRows = opts.maxRows || 250;
+  const maxRows = opts.maxRows || CAT_PAGE;
   const shown = Math.min(rows.length, maxRows);
   const rowH = opts.rowH || (shown <= 12 ? 22 : 16);
   const used = rows.slice(0, shown);
@@ -135,7 +152,7 @@ export function caterpillarLayout(rows, opts = {}) {
     if (r.st) vals.push(r.st.q5, r.st.q95, r.st.q50, r.st.mean);
   const { lo, hi } = paddedDomain(vals);
   const X = (v) => (v === -Infinity ? x0 : v === Infinity ? x1
-      : Math.min(x1, Math.max(x0, x0 + (x1 - x0) * (v - lo) / (hi - lo))));
+      : Math.min(x1, Math.max(x0, x0 + (x1 - x0) * fraction(v, lo, hi))));
   return {
     kind: "caterpillar", title: opts.title || "", width, height, x0, x1,
     top, rowH, lo, hi, X, bottomAxis, total: rows.length, shown,
@@ -145,6 +162,27 @@ export function caterpillarLayout(rows, opts = {}) {
                              text: fitLabel(r.label, labelW - 12, measure) })),
   };
 }
+// The elements from..to (to excluded) of page `p` of a caterpillar plot
+// of n elements, and how many pages there are. A page out of range is
+// clamped to the first or the last one.
+export const CAT_PAGE = 60;
+export function pageRange(n, p, size = CAT_PAGE) {
+  const pages = Math.max(1, Math.ceil(n / size));
+  const page = Math.min(pages - 1, Math.max(0, Math.floor(p) || 0));
+  return { page, pages, from: page * size, to: Math.min(n, (page + 1) * size) };
+}
+
+// The scale from CSS pixels to the pixels behind a canvas w × h: the
+// device pixel ratio, lowered when it would make the canvas wider or
+// taller than 4096 pixels or larger than 16 million of them, the limits
+// of iOS Safari. The bounds leave room for rounding to whole pixels.
+export function backingScale(w, h, dpr = 1) {
+  w = Math.max(1, w);
+  h = Math.max(1, h);
+  return Math.min(dpr > 0 ? dpr : 1, 4095 / w, 4095 / h,
+                  Math.sqrt(15.99e6 / (w * h)));
+}
+
 // The row under the point (x, y), or -1.
 export function caterpillarHit(L, x, y) {
   if (x < 0 || x > L.width) return -1;
@@ -221,8 +259,8 @@ const RAMPS = {
 export function scalePosition(scale, v) {
   if (!Number.isFinite(v) || scale.kind === "none") return NaN;
   if (!(scale.hi > scale.lo)) return 0.5;
-  const t = scale.reversed ? (scale.hi - v) / (scale.hi - scale.lo)
-                           : (v - scale.lo) / (scale.hi - scale.lo);
+  const t = scale.reversed ? 1 - fraction(v, scale.lo, scale.hi)
+                           : fraction(v, scale.lo, scale.hi);
   return Math.min(1, Math.max(0, t));
 }
 // The [r, g, b] color of v, or null when it has none.
@@ -380,10 +418,12 @@ export function drawHeatmap(g, L, scale, values, theme, hover = null) {
     g.lineWidth = 1;
   }
   // The legend: the scale from its top value down to its bottom one.
+  // Each step mixes the two ends rather than adding a part of their
+  // difference, which overflows for a range such as -1e308 to 1e308.
   const lg = L.legend, n = 64;
   if (scale.kind !== "none") {
     for (let i = 0; i < n; ++i) {
-      const v = scale.hi - (scale.hi - scale.lo) * (i + 0.5) / n;
+      const u = (i + 0.5) / n, v = scale.hi * (1 - u) + scale.lo * u;
       g.fillStyle = cssColor(colorAt(scale, v, theme.dark));
       g.fillRect(lg.x, lg.y + lg.h * i / n, lg.w, lg.h / n + 0.5);
     }

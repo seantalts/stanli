@@ -128,6 +128,9 @@
   .gscroll canvas { display: block; }
   .gscroll canvas[hidden] { display: none; }
   .gcap { font: .75rem system-ui, sans-serif; opacity: .7; margin-top: .3rem; }
+  .gpager { display: flex; gap: .5rem; align-items: center;
+            font: .75rem system-ui, sans-serif; margin-bottom: .3rem; }
+  .gpager[hidden] { display: none; }
   .gtip {
     position: absolute; z-index: 4; pointer-events: none; max-width: 24rem;
     padding: .3rem .5rem; border: 1px solid #8886; border-radius: 4px;
@@ -301,7 +304,10 @@ graph and runs Stan Dynamic HMC,
   <div class="plots" id="plots">
     <canvas id="trace" width="620" height="180" hidden></canvas>
     <canvas id="hist" width="420" height="180" hidden></canvas>
-    <div class="gwrap" id="gwrap" hidden><div class="gscroll"><canvas
+    <div class="gwrap" id="gwrap" hidden><div class="gpager" id="gpager"
+      hidden><button type="button" class="plain mini" id="gprev">‹ Previous</button><span
+      id="gpage" role="status"></span><button type="button" class="plain mini"
+      id="gnext">Next ›</button></div><div class="gscroll"><canvas
       id="gplot" width="620" height="180"></canvas></div><div class="gtip"
       id="gtip" hidden></div><div class="gcap" id="gcap"></div></div>
     <div class="cnote" hidden></div>
@@ -1611,10 +1617,16 @@ function allDraws(f, name) {
 }
 // Indexed loops: for-of over a typed-array view goes through an iterator
 // and costs as much as the FFT below. The order of the sum is the same.
+// A sum of finite draws that overflows, as draws of 1e308 do, is done
+// again over each draw divided by the count, which stays finite.
 function meanOf(xs) {
   let s = 0;
   for (let i = 0; i < xs.length; ++i) s += xs[i];
-  return s / xs.length;
+  if (Number.isFinite(s) || !xs.length) return s / xs.length;
+  const n = xs.length;
+  s = 0;
+  for (let i = 0; i < n; ++i) s += xs[i] / n;
+  return s;
 }
 function varOf(xs, m) {
   let s = 0;
@@ -2190,8 +2202,11 @@ function restoreSelection() {
     return;
   }
   if (singleSelGroup != null) {
+    // A group whose row is gone (its parent was closed) loses the
+    // selection, so its plot does not stay behind above the table.
     const g = groupRow($("out"), singleSelGroup);
-    if (g && !g.nextElementSibling?.classList.contains("plotrow"))
+    if (!g) hideGroupPlot();
+    else if (!g.nextElementSibling?.classList.contains("plotrow"))
       showGroupPlot(g, false);
     return;
   }
@@ -2228,11 +2243,18 @@ function onTableClick(v, e) {
   pump(10, true);
 }
 
-// A group row is a disclosure button: Enter or Space toggles it, the
-// right arrow opens it and the left arrow closes it.
+// A group row is a disclosure button: Space toggles it, the right arrow
+// opens it and the left arrow closes it. In a single run Enter selects
+// the group for its summary plot, or clears it, as a click on its name
+// does; a comparison has no group plot, so there Enter toggles it too.
 function onGroupKey(v, e) {
   const tr = e.target;
   if (!tr.dataset || !tr.dataset.g || TREE !== v.tree) return;
+  if (e.key === "Enter" && !cmpMode && v.fit === fit) {
+    e.preventDefault();
+    showGroupPlot(tr, true);
+    return;
+  }
   const node = TREE.nodes[+tr.dataset.g];
   const open = e.key === "Enter" || e.key === " " ? !node.open
       : e.key === "ArrowRight" ? true : e.key === "ArrowLeft" ? false : null;
@@ -2541,7 +2563,8 @@ function render(ms, nChains, mode) {
       ` (stanc ${ms.stanc.toFixed(0)} ms, once); ` +
       (pathfinder ? "click a row for a histogram"
                   : "click a row for trace + histogram") +
-      "; click a container's name to plot all of its elements";
+      "; click a container's name, or press Enter on it, to plot all " +
+      "of its elements";
   pump(10, true);
 }
 
@@ -2592,8 +2615,9 @@ function showPlots(tr, mode, toggle) {
 // The statistics come through the background queue, so a large container
 // leaves the page responsive while they are computed. group_plots.mjs
 // holds the layouts and the drawing; this part handles the canvas, the
-// mouse and the selection.
-const CAT_MAX = 250;
+// mouse and the selection. A caterpillar plot of a long group shows a
+// page of GP.CAT_PAGE elements at a time, with buttons for the others,
+// and only that page's statistics are computed.
 let groupSeq = 0, groupView = null;
 function showGroupPlot(tr, toggle) {
   const id = +tr.dataset.g, plots = $("plots");
@@ -2627,16 +2651,30 @@ function hideGroupPlot() {
   $("gtip").hidden = true;
 }
 function drawGroup(node) {
-  const seq = ++groupSeq, f = fit, tree = TREE;
   const entries = GP.groupEntries(node);
-  const shape = GP.groupShape(entries);
-  const names = (shape.kind === "heatmap" ? entries
-                                          : entries.slice(0, CAT_MAX))
-      .map((e) => e.name);
-  groupView = { fit: f, tree, node, entries, shape, layout: null,
+  groupView = { fit, tree: TREE, node, entries,
+                shape: GP.groupShape(entries), page: 0, layout: null,
                 hover: null };
   $("gwrap").hidden = false;
+  showGroupPage(0);
+}
+// Show page `p` of the group's plot, once its statistics are in.
+function showGroupPage(p) {
+  const gv = groupView, seq = ++groupSeq, f = gv.fit, tree = gv.tree;
+  const heat = gv.shape.kind === "heatmap";
+  const pr = GP.pageRange(gv.entries.length, heat ? 0 : p);
+  gv.page = pr.page;
+  gv.items = heat ? gv.entries : gv.entries.slice(pr.from, pr.to);
+  gv.layout = null;
+  gv.hover = null;
   $("gtip").hidden = true;
+  $("gpager").hidden = heat || pr.pages < 2;
+  $("gpage").textContent = `Elements ${(pr.from + 1).toLocaleString("en-US")}` +
+      `–${pr.to.toLocaleString("en-US")} of ` +
+      `${gv.entries.length.toLocaleString("en-US")}`;
+  $("gprev").disabled = pr.page === 0;
+  $("gnext").disabled = pr.page === pr.pages - 1;
+  const names = gv.items.map((e) => e.name);
   const paint = () => {
     if (seq === groupSeq && fit === f && TREE === tree) paintGroup();
   };
@@ -2656,7 +2694,7 @@ function paintGroup() {
   const label = gv.node.label;
   if (gv.shape.kind === "heatmap") {
     const { rows, cols, cell } = gv.shape;
-    gv.values = gv.entries.map((e) => colStats(f, e.name).mean);
+    gv.values = gv.items.map((e) => colStats(f, e.name).mean);
     gv.scale = GP.colorScale(gv.values);
     gv.layout = GP.heatmapLayout(gv.shape, {
       width: 620, measure: measureIn("10px system-ui"),
@@ -2670,25 +2708,24 @@ function paintGroup() {
                  "no element. " : "") +
         "Hover a cell for its intervals and R̂.";
   } else {
-    const rows = gv.entries.slice(0, CAT_MAX).map((e) => (
+    const rows = gv.items.map((e) => (
         { name: e.name, label: e.label, st: colStats(f, e.name) }));
     gv.layout = GP.caterpillarLayout(rows, {
-      width: 620, maxRows: CAT_MAX,
-      measure: measureIn("11px ui-monospace, monospace"),
+      width: 620, measure: measureIn("11px ui-monospace, monospace"),
       title: `${label}  posterior intervals, ${n} element${n > 1 ? "s" : ""}` });
     $("gcap").textContent =
         "Dot: median. Thick bar: 50% interval. Thin line: 90% interval. " +
         "A red name has R̂ above 1.01." +
-        (n > CAT_MAX ? ` Showing the first ${CAT_MAX} of ` +
-                       `${n.toLocaleString("en-US")} elements.` : "");
+        (n > rows.length ? " Each page has its own horizontal scale." : "");
   }
   $("gplot").hidden = false;
   repaintGroup();
 }
 // A canvas `w` × `h` CSS pixels, backed by device pixels so that lines
-// and text stay sharp on a HiDPI screen. Its border sits outside that.
+// and text stay sharp on a HiDPI screen, within the size limits of iOS
+// (see GP.backingScale). Its border sits outside that.
 function sizeCanvas(c, w, h) {
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = GP.backingScale(w, h, window.devicePixelRatio || 1);
   const W = Math.round(w * dpr), H = Math.round(h * dpr);
   if (c.width !== W || c.height !== H) {
     c.width = W;
@@ -2716,6 +2753,12 @@ function repaintGroup() {
   else GP.drawCaterpillar(g, L, groupTheme(), gv.hover ?? -1);
 }
 DARK.addEventListener("change", repaintGroup);
+$("gprev").addEventListener("click", () => {
+  if (groupView) showGroupPage(groupView.page - 1);
+});
+$("gnext").addEventListener("click", () => {
+  if (groupView) showGroupPage(groupView.page + 1);
+});
 // The element under the mouse gets an outline and a tooltip. The canvas
 // may be drawn smaller than its layout (max-width: 100%), so the mouse
 // position scales by the size that it is drawn at.
