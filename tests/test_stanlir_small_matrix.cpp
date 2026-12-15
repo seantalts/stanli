@@ -1,0 +1,839 @@
+// pass_inline_small_matrix (stanlir_small_matrix.hpp).
+//
+// The oracle of each case is the same program with the kernel call: the
+// pass's program must throw what it throws, with the same message, and
+// otherwise give its log density and gradient within 1e-11 relative to
+// max(1, |value|), with NaN and infinity where the kernel has them. Each case
+// runs the inlined program on the region interpreter against the kernel
+// program, then on generated code against the interpreter, where the two
+// engines must agree in every bit. The end-to-end cases compile Stan source
+// through the whole pipeline and compare it with Stan Math's reverse mode.
+#include "expect.hpp"
+
+#include <stanli/optable.hpp>
+#include <stanli/stanlir.hpp>
+#include <stanli/stanlir_core.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_passes.hpp>
+#include <stanli/stanlir_small_matrix.hpp>
+#include <stan/math.hpp>
+#ifdef STANLI_EMBED_STANC
+#include <stanli/compile.hpp>
+#include <stanli/data.hpp>
+#include <stanli/stanc_result.hpp>
+#include <stanli/stanlir_model_runner.hpp>
+#include "stanlir_census.hpp"
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <typeinfo>
+#include <utility>
+#include <vector>
+
+using namespace stanli;
+using namespace stanli::ir;
+
+namespace {
+
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+constexpr double kInf = std::numeric_limits<double>::infinity();
+constexpr double kRtol = 1e-11;
+
+using Vec = std::vector<double>;
+
+struct Prog {
+  Module m;
+  uint32_t fn = kNone;
+};
+
+// ---------------------------------------------------------------------------
+// The differential oracle (as in test_stanlir_passes.cpp)
+
+struct Compiled {
+  std::unique_ptr<Module> m;
+  AdResult ad;
+  std::unique_ptr<InterpRunner> r;
+  std::shared_ptr<const JitRunner> jit;
+  std::string sink;
+};
+
+std::unique_ptr<Compiled> compile(const Prog& p, bool native,
+                                  bool* native_ran) {
+  auto c = std::make_unique<Compiled>();
+  c->m = std::make_unique<Module>(p.m);
+  c->ad = build_reverse_ad(*c->m, p.fn);
+  lower_to_core(*c->m);
+  c->r = std::make_unique<InterpRunner>(*c->m, c->ad, p.fn);
+  c->r->set_print_sink(&c->sink);
+  *native_ran = false;
+  if (native && jit_available()) {
+    JitPolicy policy;
+    policy.mode = JitMode::Force;
+    JitEntries e;
+    e.fwd = c->ad.fwd_fn;
+    e.bwd = c->ad.bwd_fn;
+    auto code = JitRunner::compile(*c->m, e, policy, "test");
+    if (code && code->compiled()) {
+      c->r->set_jit(code);
+      c->jit = code;
+      *native_ran = true;
+    } else if (code) {
+      std::printf("note: JIT fallback: %s\n", code->fallback().c_str());
+    }
+  }
+  return c;
+}
+
+struct Outcome {
+  bool threw = false, threw_double = false;
+  std::string error, error_double;
+  double lp = 0, lp_double = 0;
+  Vec grad;
+};
+
+Outcome evaluate(Compiled& c, const Vec& x) {
+  Outcome o;
+  try {
+    o.lp = c.r->forward(x.data());
+    o.grad.assign(x.size(), 0.0);
+    c.r->backward(o.grad.data());
+  } catch (const std::exception& e) {
+    o.threw = true;
+    o.error = std::string(typeid(e).name()) + ": " + e.what();
+  }
+  try {
+    o.lp_double = c.r->forward_double(x.data());
+  } catch (const std::exception& e) {
+    o.threw_double = true;
+    o.error_double = std::string(typeid(e).name()) + ": " + e.what();
+  }
+  return o;
+}
+
+// Equal, or both NaN; with rtol > 0, within rtol of max(1, |want|). An
+// infinity matches only itself.
+bool matches(double got, double want, double rtol) {
+  if (std::isnan(got) || std::isnan(want))
+    return std::isnan(got) && std::isnan(want);
+  if (got == want)
+    return rtol > 0 || got != 0 || std::signbit(got) == std::signbit(want);
+  if (rtol <= 0 || std::isinf(got) || std::isinf(want)) return false;
+  return std::fabs(got - want) <= rtol * std::max(1.0, std::fabs(want));
+}
+
+void expect_match(const std::string& what, double got, double want,
+                  double rtol) {
+  if (!matches(got, want, rtol))
+    report_mismatch(what, got, want,
+                    rtol > 0 ? "not within tolerance" : "bits differ");
+}
+
+void expect_text(const std::string& what, const std::string& got,
+                 const std::string& want) {
+  if (got == want) return;
+  ++failures;
+  std::printf("FAIL %s: '%s' want '%s'\n", what.c_str(), got.c_str(),
+              want.c_str());
+}
+
+// `after` on engine `native` against `before` on the interpreter.
+void check_parity(const std::string& name, const Prog& before,
+                  const Prog& after, const std::vector<Vec>& points,
+                  double rtol, bool native) {
+  bool ran = false, unused = false;
+  auto a = compile(before, false, &unused);
+  auto b = compile(after, native, &ran);
+  if (native && jit_available())
+    expect_true(name + " runs generated code", ran);
+  for (size_t p = 0; p < points.size(); ++p) {
+    const std::string at = name + " point " + std::to_string(p);
+    const Outcome want = evaluate(*a, points[p]);
+    const Outcome got = evaluate(*b, points[p]);
+    expect_true(at + " throws alike", got.threw == want.threw);
+    expect_text(at + " error", got.error, want.error);
+    if (!got.threw && !want.threw) {
+      expect_match(at + " lp", got.lp, want.lp, rtol);
+      // Where the log density is not finite the sampler rejects the point
+      // without reading the gradient, and the order of the operations
+      // decides whether a partial is infinite or NaN.
+      if (std::isfinite(want.lp))
+        for (size_t k = 0; k < want.grad.size(); ++k)
+          expect_match(at + " grad[" + std::to_string(k) + "]", got.grad[k],
+                       want.grad[k], rtol);
+    }
+    expect_true(at + " double throws alike",
+                got.threw_double == want.threw_double);
+    expect_text(at + " double error", got.error_double, want.error_double);
+    if (!got.threw_double && !want.threw_double)
+      expect_match(at + " lp_double", got.lp_double, want.lp_double, rtol);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Kernel call programs
+
+// One kernel call. Input k is a slice of the parameter vector when bit k of
+// `param` is set, else the data in `data[k]`. The log density is the sum of
+// the result's elements times distinct weights, or only its first element's
+// with `partial`. With `symmetric_weights` the weights of an m x m result
+// are symmetric: see test_quad_form_sym_split.
+struct Call {
+  uint16_t opcode = 0;
+  uint8_t variant = 0;
+  std::vector<int32_t> idata;
+  std::vector<int64_t> in_len;
+  int64_t out_len = 0;
+  uint8_t param = 0;
+  std::vector<Vec> data;
+  bool partial = false;
+  bool symmetric_weights = false;
+};
+
+Prog program(const Call& c) {
+  Prog p;
+  Vec pool;
+  std::vector<int64_t> at(c.in_len.size(), -1);
+  int64_t n_param = 0;
+  for (size_t k = 0; k < c.in_len.size(); ++k) {
+    if ((c.param >> k) & 1u) {
+      n_param += c.in_len[k];
+      continue;
+    }
+    at[k] = (int64_t)pool.size();
+    pool.insert(pool.end(), c.data.at(k).begin(), c.data.at(k).end());
+  }
+  p.m.data_pool = pool;
+  Builder b(p.m);
+  p.fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId th = b.param(Type::vec((int32_t)n_param));
+  std::vector<ValueId> ins;
+  int64_t off = 0;
+  for (size_t k = 0; k < c.in_len.size(); ++k) {
+    const int32_t n = (int32_t)c.in_len[k];
+    if ((c.param >> k) & 1u) {
+      ins.push_back(b.gather_run(th, b.constant_i32((int32_t)off), n));
+      off += n;
+    } else {
+      ins.push_back(b.data(Type::vec(n), at[k]));
+    }
+  }
+  KernelSite site;
+  if (!bind_kernel_site(c.opcode, c.variant, c.in_len, c.out_len, c.idata,
+                        nullptr, &site))
+    throw std::logic_error("no kernel for opcode " + std::to_string(c.opcode));
+  site.adjoint_mask = c.param;
+  const uint32_t s = b.add_site(std::move(site));
+  const ValueId y = b.call_kernel(s, ins, {Type::vec((int32_t)c.out_len)})[0];
+  if (c.partial) {
+    b.target_add(b.binary(BinaryOp::Mul, b.extract(y, {b.constant_i32(0)}),
+                          b.constant(0.75)));
+  } else {
+    Vec w((size_t)c.out_len);
+    const size_t m = (size_t)std::lround(std::sqrt((double)c.out_len));
+    for (size_t k = 0; k < w.size(); ++k) {
+      size_t at_k = k;
+      if (c.symmetric_weights)
+        at_k = std::min(k % m, k / m) + m * std::max(k % m, k / m);
+      w[k] = 0.25 + 0.375 * (double)at_k * (at_k % 2 ? -1.0 : 1.0);
+    }
+    b.target_add(
+        b.reduce(ReduceOp::Sum, b.binary(BinaryOp::Mul, y, b.constant_vec(w))));
+  }
+  return p;
+}
+
+void count_calls(const Module& m, RegionId r, uint16_t opcode, bool in_if,
+                 int* top, int* cold) {
+  for (OpId oi : m.region(r).ops) {
+    const Op op = m.op(oi);
+    if (op.kind == OpKind::CallKernel && m.site(op.site_id()).opcode == opcode)
+      ++*(in_if ? cold : top);
+    for (int k = 0; k < op.n_regions; ++k)
+      count_calls(m, op.region_id(k), opcode, in_if || op.kind == OpKind::If,
+                  top, cold);
+  }
+}
+
+Prog inlined(const Prog& before) {
+  Prog after = before;
+  pass_inline_small_matrix(after.m, after.fn, PassOptions{});
+  return after;
+}
+
+// The pass replaces the call (`cold`: a guarded copy of it stays in an If
+// arm), and both programs agree at every point on both engines.
+void check_call(const std::string& name, const Call& c,
+                const std::vector<Vec>& points, bool cold) {
+  const Prog before = program(c);
+  const Prog after = inlined(before);
+  int top = 0, in_if = 0;
+  count_calls(after.m, after.m.functions[after.fn].body, c.opcode, false, &top,
+              &in_if);
+  expect_true(name + ": the call is inlined", top == 0);
+  expect_true(name + ": guarded kernel calls", in_if == (cold ? 1 : 0));
+  check_parity(name + " (interpreter)", before, after, points, kRtol, false);
+  check_parity(name + " (native)", after, after, points, 0.0, true);
+}
+
+// A deterministic stream in [-1, 1].
+struct Stream {
+  uint64_t s;
+  explicit Stream(uint64_t seed) : s(seed * 2654435761u + 12345u) {}
+  double next() {
+    s = s * 6364136223846793005ull + 1442695040888963407ull;
+    return (double)(s >> 11) / (double)(1ull << 53) * 2.0 - 1.0;
+  }
+  Vec take(int64_t n) {
+    Vec v((size_t)n);
+    for (double& x : v) x = next();
+    return v;
+  }
+};
+
+// A symmetric positive definite n x n matrix, column-major: M M' + n I.
+Vec spd(int64_t n, Stream& r) {
+  const Vec m = r.take(n * n);
+  Vec a((size_t)(n * n));
+  for (int64_t i = 0; i < n; ++i)
+    for (int64_t j = 0; j < n; ++j) {
+      double s = i == j ? (double)n : 0.0;
+      for (int64_t k = 0; k < n; ++k) s += m[i + k * n] * m[j + k * n];
+      a[(size_t)(i + j * n)] = s;
+    }
+  return a;
+}
+
+// A lower triangular n x n matrix with diagonal entries of magnitude in
+// [0.5, 1.5]; the strict upper triangle holds `upper`.
+Vec lower(int64_t n, Stream& r, double upper) {
+  Vec l = r.take(n * n);
+  for (int64_t i = 0; i < n; ++i) {
+    for (int64_t j = i + 1; j < n; ++j) l[(size_t)(i + j * n)] = upper;
+    const double d = l[(size_t)(i + i * n)];
+    l[(size_t)(i + i * n)] = (d < 0 ? -1.0 : 1.0) * (1.0 + 0.5 * d);
+  }
+  return l;
+}
+
+Vec cat(Vec a, const Vec& b) {
+  a.insert(a.end(), b.begin(), b.end());
+  return a;
+}
+
+// ---------------------------------------------------------------------------
+// Cases
+
+void test_products() {
+  for (int64_t m = 1; m <= 6; ++m)
+    for (int64_t k = 1; k <= 6; ++k)
+      for (int64_t n : {int64_t{1}, int64_t{2}, int64_t{6}}) {
+        if (m > 3 && k > 3 && n == 2) continue;
+        const std::string name = "multiply " + std::to_string(m) + "x" +
+                                 std::to_string(k) + " by " +
+                                 std::to_string(k) + "x" + std::to_string(n);
+        Stream r((uint64_t)(m * 100 + k * 10 + n));
+        for (uint8_t param : {uint8_t{3}, uint8_t{2}, uint8_t{1}}) {
+          Call c;
+          c.opcode = OP_GEMM;
+          c.idata = {(int32_t)m, (int32_t)k, (int32_t)n};
+          c.in_len = {m * k, k * n};
+          c.out_len = m * n;
+          c.param = param;
+          c.data = {r.take(m * k), r.take(k * n)};
+          const int64_t np = (param & 1 ? m * k : 0) + (param & 2 ? k * n : 0);
+          Vec edge = r.take(np);
+          edge[0] = kInf;
+          if (np > 2) edge[np - 1] = kNaN;
+          check_call(name + " mask " + std::to_string(param), c,
+                     {r.take(np), r.take(np), edge}, false);
+        }
+      }
+  // A matrix times a vector of data, as the lowering calls OP_MATVEC.
+  for (int64_t m = 1; m <= 6; ++m)
+    for (int64_t k = 1; k <= 6; ++k) {
+      Stream r((uint64_t)(m * 7 + k));
+      Call c;
+      c.opcode = OP_MATVEC;
+      c.idata = {(int32_t)m, (int32_t)k};
+      c.in_len = {m * k, k};
+      c.out_len = m;
+      c.param = 2;
+      c.data = {r.take(m * k), {}};
+      c.data[0][0] = kInf;
+      check_call("matvec " + std::to_string(m) + "x" + std::to_string(k), c,
+                 {r.take(k), r.take(k)}, false);
+    }
+}
+
+void test_cholesky() {
+  for (int64_t n = 1; n <= 6; ++n) {
+    Stream r((uint64_t)(n + 40));
+    Call c;
+    c.opcode = OP_CHOLESKY;
+    c.idata = {(int32_t)n};
+    c.in_len = {n * n};
+    c.out_len = n * n;
+    c.param = 1;
+    std::vector<Vec> pts = {spd(n, r), spd(n, r)};
+    Vec indefinite = spd(n, r);
+    indefinite[(size_t)((n - 1) * (n + 1))] = -1.0;  // the last pivot
+    pts.push_back(indefinite);
+    Vec nan_diag = spd(n, r);
+    nan_diag[0] = kNaN;
+    pts.push_back(nan_diag);
+    Vec inf_diag = spd(n, r);
+    inf_diag[(size_t)((n - 1) * (n + 1))] = kInf;
+    pts.push_back(inf_diag);
+    if (n > 1) {
+      // Off the tolerance of check_symmetric, then inside it, then a NaN
+      // and an infinity off the diagonal (which fail the test).
+      for (double eps : {1e-3, 1e-9}) {
+        Vec a = spd(n, r);
+        a[(size_t)(n * (n - 1))] += eps;  // a(0, n-1)
+        pts.push_back(a);
+      }
+      Vec nan_off = spd(n, r);
+      nan_off[1] = kNaN;  // a(1, 0) only
+      pts.push_back(nan_off);
+      Vec inf_off = spd(n, r);
+      inf_off[1] = inf_off[(size_t)n] = kInf;
+      pts.push_back(inf_off);
+      // A zero pivot after the first.
+      Vec zero_pivot((size_t)(n * n), 0.0);
+      for (int64_t i = 0; i < n; ++i)
+        for (int64_t j = 0; j < n; ++j) zero_pivot[(size_t)(i + j * n)] = 1.0;
+      pts.push_back(zero_pivot);
+    }
+    check_call("cholesky " + std::to_string(n), c, pts, true);
+  }
+}
+
+void test_tri_low() {
+  for (int64_t n = 1; n <= 6; ++n)
+    for (int64_t k : {int64_t{1}, int64_t{2}, int64_t{6}})
+      for (bool vec : {true, false}) {
+        if (vec && k != 1) continue;
+        // Variant bits: 0 a var result, 1 a vector dividend, 2 a var
+        // divisor, 3 a var dividend.
+        for (uint8_t param : {uint8_t{3}, uint8_t{1}, uint8_t{2}}) {
+          Stream r((uint64_t)(n * 31 + k * 3 + param));
+          Call c;
+          c.opcode = OP_MDIVIDE_LEFT_TRI_LOW;
+          c.variant = (uint8_t)(1u | (vec ? 2u : 0u) | (param & 1 ? 4u : 0u) |
+                                (param & 2 ? 8u : 0u));
+          c.idata = {(int32_t)n, (int32_t)k};
+          c.in_len = {n * n, n * k};
+          c.out_len = n * k;
+          c.param = param;
+          // The strict upper triangle is never read: NaN there changes
+          // nothing.
+          const Vec l = lower(n, r, kNaN), bb = r.take(n * k);
+          c.data = {l, bb};
+          const auto point = [&](Vec lv, Vec bv) {
+            Vec x;
+            if (param & 1) x = cat(x, lv);
+            if (param & 2) x = cat(x, bv);
+            return x;
+          };
+          std::vector<Vec> pts = {point(lower(n, r, kNaN), r.take(n * k)),
+                                  point(lower(n, r, 0.5), r.take(n * k))};
+          // A zero diagonal entry over a zero right-hand side, and over a
+          // nonzero one; a NaN and an infinite diagonal entry; an infinity
+          // below the diagonal; an infinite right-hand side.
+          Vec z = lower(n, r, 0.0), zb = r.take(n * k);
+          z[0] = 0.0;
+          zb[0] = 0.0;
+          pts.push_back(point(z, zb));
+          pts.push_back(point(z, r.take(n * k)));
+          Vec nd = lower(n, r, 0.0);
+          nd[(size_t)((n - 1) * (n + 1))] = kNaN;
+          pts.push_back(point(nd, r.take(n * k)));
+          Vec id = lower(n, r, 0.0);
+          id[0] = kInf;
+          pts.push_back(point(id, r.take(n * k)));
+          if (n > 1) {
+            Vec il = lower(n, r, 0.0);
+            il[1] = kInf;
+            pts.push_back(point(il, r.take(n * k)));
+          }
+          Vec ib = r.take(n * k);
+          ib[0] = kInf;
+          pts.push_back(point(lower(n, r, 0.0), ib));
+          if (!(param & 1)) {
+            // A data divisor: the zero diagonal lives in the program.
+            c.data[0][0] = 0.0;
+            Vec zero_b = r.take(n * k);
+            zero_b[0] = 0.0;
+            pts.push_back(zero_b);
+          }
+          check_call("mdivide_left_tri_low " + std::to_string(n) + "x" +
+                         std::to_string(k) + (vec ? " vector" : "") + " mask " +
+                         std::to_string(param),
+                     c, pts, false);
+        }
+      }
+}
+
+void test_quad_forms() {
+  for (bool sym : {false, true})
+    for (int64_t n = 1; n <= 6; ++n)
+      for (int64_t m : {int64_t{1}, int64_t{2}, int64_t{5}})
+        for (bool vec : {true, false}) {
+          if (vec && m != 1) continue;
+          for (uint8_t param : {uint8_t{3}, uint8_t{1}, uint8_t{2}}) {
+            Stream r((uint64_t)(n * 13 + m + param + (sym ? 100 : 0)));
+            Call c;
+            c.opcode = sym ? OP_QUAD_FORM_SYM : OP_QUAD_FORM;
+            // Bit 0 a vector, bit 1 a var result (the reverse-mode
+            // vector overload's association).
+            c.variant = (uint8_t)((vec ? 1u : 0u) | 2u);
+            c.idata = {(int32_t)n, (int32_t)m};
+            c.in_len = {n * n, n * m};
+            c.out_len = vec ? 1 : m * m;
+            c.param = param;
+            c.data = {spd(n, r), r.take(n * m)};
+            c.symmetric_weights = sym;
+            const auto point = [&](Vec av, Vec bv) {
+              Vec x;
+              if (param & 1) x = cat(x, av);
+              if (param & 2) x = cat(x, bv);
+              return x;
+            };
+            std::vector<Vec> pts = {point(spd(n, r), r.take(n * m)),
+                                    point(spd(n, r), r.take(n * m))};
+            // Overflow in the products, then infinities and NaN.
+            Vec big = spd(n, r);
+            for (double& x : big) x *= 1e300;
+            pts.push_back(point(big, r.take(n * m)));
+            Vec ib = r.take(n * m);
+            ib[0] = kInf;
+            pts.push_back(point(spd(n, r), ib));
+            Vec na = spd(n, r);
+            na[0] = kNaN;
+            pts.push_back(point(na, r.take(n * m)));
+            if (n > 1 && (param & 1)) {
+              // An asymmetric A: quad_form_sym rejects it.
+              Vec as = spd(n, r);
+              as[(size_t)n] += 0.5;
+              pts.push_back(point(as, r.take(n * m)));
+            }
+            check_call(std::string(sym ? "quad_form_sym " : "quad_form ") +
+                           std::to_string(n) + "x" + std::to_string(m) +
+                           (vec ? " vector" : "") + " mask " +
+                           std::to_string(param),
+                       c, pts, sym && n > 1 && (param & 1));
+          }
+        }
+}
+
+// The adjoint of quad_form_sym's result reaches A as the gradient of
+// 0.5 (C + C'), which is symmetric. Stan Math sends the result's adjoint
+// to A as if the result were C = B' A B, so with asymmetric weights it
+// splits the partials of A(i,j) and A(j,i) differently. Their sum, which is
+// all that a model whose A(i,j) and A(j,i) come from one expression sees,
+// is the same.
+void test_quad_form_sym_split() {
+  for (int64_t n = 2; n <= 6; ++n) {
+    Stream r((uint64_t)(n + 500));
+    Call c;
+    c.opcode = OP_QUAD_FORM_SYM;
+    c.variant = 2;
+    c.idata = {(int32_t)n, 3};
+    c.in_len = {n * n, n * 3};
+    c.out_len = 9;
+    c.param = 1;
+    c.data = {{}, r.take(n * 3)};
+    const Prog before = program(c);
+    const Prog after = inlined(before);
+    bool unused = false;
+    auto a = compile(before, false, &unused);
+    auto b = compile(after, false, &unused);
+    const Vec x = spd(n, r);
+    const Outcome want = evaluate(*a, x), got = evaluate(*b, x);
+    const std::string name = "quad_form_sym split " + std::to_string(n);
+    expect_true(name + " runs", !want.threw && !got.threw);
+    if (want.threw || got.threw) continue;
+    expect_match(name + " lp", got.lp, want.lp, kRtol);
+    for (int64_t i = 0; i < n; ++i)
+      for (int64_t j = 0; j <= i; ++j) {
+        const size_t ij = (size_t)(i + j * n), ji = (size_t)(j + i * n);
+        expect_match(
+            name + " grad pair " + std::to_string(i) + "," + std::to_string(j),
+            got.grad[ij] + (i == j ? 0.0 : got.grad[ji]),
+            want.grad[ij] + (i == j ? 0.0 : want.grad[ji]), kRtol);
+        expect_match(name + " symmetric grad", got.grad[ij], got.grad[ji],
+                     kRtol);
+      }
+  }
+}
+
+// The double vector overload of quad_form_sym, b . (A b), with no
+// symmetrization (variant bit 1 clear). The pass checks the symmetry of a
+// data A when it runs, so no guarded call stays.
+void test_quad_form_double_vector() {
+  for (bool sym : {false, true})
+    for (int64_t n = 1; n <= 6; ++n) {
+      Stream r((uint64_t)(n * 3 + (sym ? 1 : 0)));
+      Call c;
+      c.opcode = sym ? OP_QUAD_FORM_SYM : OP_QUAD_FORM;
+      c.variant = 1;
+      c.idata = {(int32_t)n, 1};
+      c.in_len = {n * n, n};
+      c.out_len = 1;
+      c.param = 2;
+      c.data = {spd(n, r), {}};
+      Vec ib = r.take(n);
+      ib[n - 1] = kInf;
+      check_call(std::string(sym ? "quad_form_sym" : "quad_form") +
+                     " double vector " + std::to_string(n),
+                 c, {r.take(n), r.take(n), ib}, false);
+    }
+}
+
+// An asymmetric data A: the kernel call that the guard keeps rejects.
+void test_quad_form_sym_asymmetric_data() {
+  for (bool vec : {true, false}) {
+    Call c;
+    c.opcode = OP_QUAD_FORM_SYM;
+    c.variant = vec ? 1 : 2;
+    c.idata = {3, vec ? 1 : 2};
+    c.in_len = {9, vec ? 3 : 6};
+    c.out_len = vec ? 1 : 4;
+    c.param = 2;
+    c.data = {{2, 0.5, 0, 0.25, 2, 0, 0, 0, 2}, {}};
+    const Prog before = program(c);
+    const Prog after = inlined(before);
+    const Vec x = vec ? Vec{1, 2, 3} : Vec{1, 2, 3, 4, 5, 6};
+    bool unused = false;
+    auto compiled = compile(after, false, &unused);
+    const Outcome o = evaluate(*compiled, x);
+    expect_true(
+        "quad_form_sym asymmetric data rejects: " + o.error,
+        o.threw && o.error.find("is not symmetric") != std::string::npos);
+    check_parity(
+        std::string("quad_form_sym asymmetric data") + (vec ? " vector" : ""),
+        before, after, {x}, kRtol, true);
+  }
+}
+
+// A result that the model reads in part keeps its kernel call: Stan Math
+// runs the pullback of every element, and with an infinite input the
+// unread elements' partials make the gradient NaN.
+void test_partial_read_keeps_kernel() {
+  Call c;
+  c.opcode = OP_GEMM;
+  c.idata = {2, 2, 2};
+  c.in_len = {4, 4};
+  c.out_len = 4;
+  c.param = 3;
+  c.partial = true;
+  const Prog before = program(c);
+  const Prog after = inlined(before);
+  int top = 0, cold = 0;
+  count_calls(after.m, after.m.functions[after.fn].body, OP_GEMM, false, &top,
+              &cold);
+  expect_true("partial read: the call stays", top == 1);
+  check_parity("partial read", before, after,
+               {{0.5, 1, 2, 3, 4, 5, 6, 7}, {1, 2, 3, 4, kInf, 1, 2, 3}}, kRtol,
+               true);
+}
+
+// Once the multiply-adds of the inlined calls reach kSmallMatrixFlopBudget,
+// the rest keep their kernels. A chained product reads the scalars of the
+// one before it.
+void test_budget_and_chains() {
+  const int32_t n = 6;
+  const int calls = (int)(kSmallMatrixFlopBudget / (n * n * n)) + 2;
+  KernelSite gemm;
+  if (!bind_kernel_site(OP_GEMM, 0, {n * n, n * n}, n * n, {n, n, n}, nullptr,
+                        &gemm))
+    throw std::logic_error("no OP_GEMM kernel");
+  Prog before;
+  Builder b(before.m);
+  before.fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId th = b.param(Type::vec(n * n));
+  ValueId x = th;
+  for (int k = 0; k < calls; ++k) {
+    const ValueId scaled =
+        b.binary(BinaryOp::Mul, th, b.constant(1.0 / (n + k)));
+    x = b.call_kernel(b.add_site(gemm), {x, scaled}, {Type::vec(n * n)})[0];
+  }
+  b.target_add(b.reduce(ReduceOp::Sum, x));
+  const Prog after = inlined(before);
+  int top = 0, cold = 0;
+  count_calls(after.m, after.m.functions[after.fn].body, OP_GEMM, false, &top,
+              &cold);
+  expect_true("budget: the calls past it stay",
+              top == calls - (int)(kSmallMatrixFlopBudget / (n * n * n)));
+  Stream r(7);
+  Vec a = r.take(n * n);
+  for (double& v : a) v *= 0.5;
+  check_parity("budget and chains", before, after, {a}, 1e-10, false);
+  check_parity("budget and chains (native)", after, after, {a}, 0.0, true);
+}
+
+#ifdef STANLI_EMBED_STANC
+struct ModelRun {
+  double lp = 0;
+  Vec grad;
+};
+
+ModelRun run_model(const std::string& name, const char* code,
+                   const std::string& data, const Vec& q,
+                   std::vector<uint16_t> absent) {
+  const StancResult sr =
+      embedded_stanc_compile(code, (name + ".stan").c_str(), nullptr, 0, 0);
+  if (!sr.mir) throw std::runtime_error(name + ": stanc3: " + sr.error);
+  CompiledModel cm = compile_model(*sr.mir, DataMap::from_json(data), 1);
+  for (const KernelSite* s : testutil::direct_sites(cm.program))
+    for (uint16_t op : absent)
+      expect_true(name + ": no call of opcode " + std::to_string(op),
+                  s->opcode != op);
+  Executor ex(std::move(cm.program));
+  if (ex.n_params() != (int64_t)q.size())
+    throw std::runtime_error(name + ": parameter count");
+  for (size_t k = 0; k < q.size(); ++k) ex.params_data()[k] = q[k];
+  ModelRun out;
+  out.grad.assign(q.size(), 0.0);
+  out.lp = ex.gradient(out.grad.data());
+  return out;
+}
+
+void expect_model(const std::string& name, const ModelRun& got,
+                  const stan::math::var& lp,
+                  const std::vector<stan::math::var>& xs) {
+  stan::math::grad(lp.vi_);
+  expect_match(name + " lp", got.lp, lp.val(), kRtol);
+  for (size_t k = 0; k < xs.size(); ++k)
+    expect_match(name + " grad[" + std::to_string(k) + "]", got.grad[k],
+                 xs[k].adj(), kRtol);
+  stan::math::recover_memory();
+}
+
+// A chain of every inlined family through the whole pipeline, against
+// Stan Math's reverse mode on the same expression.
+void test_model_chain() {
+  const char* code = R"(
+parameters {
+  vector[3] v;
+  matrix[3, 3] M;
+  matrix[3, 2] S;
+  vector[3] b;
+}
+model {
+  matrix[3, 3] Q = quad_form_diag(M, v);
+  matrix[3, 3] A = multiply(S, S') + diag_matrix(rep_vector(2.0, 3));
+  matrix[3, 3] L = cholesky_decompose(A);
+  vector[3] y = mdivide_left_tri_low(L, b);
+  target += sum(Q) + dot_self(y) + quad_form_sym(A, b) + sum(M * b)
+            + quad_form(M, b);
+}
+)";
+  Stream r(99);
+  const Vec q = r.take(3 + 9 + 6 + 3);
+  const ModelRun got = run_model("chain", code, "{}", q,
+                                 {OP_GEMM, OP_MATVEC, OP_DIAG_MATRIX,
+                                  OP_MDIVIDE_LEFT_TRI_LOW, OP_QUAD_FORM});
+  using stan::math::var;
+  std::vector<var> xs(q.begin(), q.end());
+  Eigen::Matrix<var, -1, 1> v(3), b(3);
+  Eigen::Matrix<var, -1, -1> M(3, 3), S(3, 2);
+  size_t at = 0;
+  for (int i = 0; i < 3; ++i) v(i) = xs[at++];
+  for (int j = 0; j < 3; ++j)
+    for (int i = 0; i < 3; ++i) M(i, j) = xs[at++];
+  for (int j = 0; j < 2; ++j)
+    for (int i = 0; i < 3; ++i) S(i, j) = xs[at++];
+  for (int i = 0; i < 3; ++i) b(i) = xs[at++];
+  using stan::math::multiply;
+  const Eigen::Matrix<var, -1, -1> Q = stan::math::quad_form_diag(M, v);
+  const Eigen::Matrix<var, -1, -1> A =
+      stan::math::add(multiply(S, stan::math::transpose(S)),
+                      stan::math::diag_matrix(Eigen::VectorXd::Constant(3, 2)));
+  const Eigen::Matrix<var, -1, -1> L = stan::math::cholesky_decompose(A);
+  const Eigen::Matrix<var, -1, 1> y = stan::math::mdivide_left_tri_low(L, b);
+  const var lp = stan::math::sum(Q) + stan::math::dot_self(y) +
+                 stan::math::quad_form_sym(A, b) +
+                 stan::math::sum(multiply(M, b)) + stan::math::quad_form(M, b);
+  expect_model("chain", got, lp, xs);
+}
+
+// quad_form_diag multiplies no structural zero, as Stan Math's
+// v.asDiagonal() * M * v.asDiagonal() does not: an infinite M(0,0) makes
+// one infinite element, and the sum is infinite, not NaN.
+void test_quad_form_diag_infinity() {
+  const char* code = R"(
+data { matrix[2, 2] M; }
+parameters { vector[2] v; }
+model { target += sum(quad_form_diag(M, v)); }
+)";
+  const ModelRun got = run_model("quad_form_diag", code,
+                                 "{\"M\": [[Infinity, 1.0], [2.0, 3.0]]}",
+                                 {0.5, -1.5}, {OP_GEMM, OP_DIAG_MATRIX});
+  expect_true("quad_form_diag of an infinite element: lp is +inf",
+              std::isinf(got.lp) && got.lp > 0);
+}
+
+// A non-positive-definite matrix and an asymmetric one reject with Stan
+// Math's messages through the whole pipeline.
+void test_model_rejects() {
+  const char* code = R"(
+parameters { matrix[2, 2] A; }
+model { target += sum(cholesky_decompose(A)); }
+)";
+  const auto message = [&](const Vec& q) -> std::string {
+    try {
+      run_model("reject", code, "{}", q, {});
+    } catch (const std::exception& e) {
+      return e.what();
+    }
+    return "";
+  };
+  const std::string indefinite = message({1.0, 2.0, 2.0, 1.0});
+  expect_true("cholesky of an indefinite matrix rejects: " + indefinite,
+              indefinite.find("is not positive definite") != std::string::npos);
+  const std::string asym = message({2.0, 0.5, 0.25, 2.0});
+  expect_true("cholesky of an asymmetric matrix rejects: " + asym,
+              asym.find("is not symmetric") != std::string::npos);
+}
+#endif
+
+}  // namespace
+
+int main() {
+  const std::vector<std::pair<const char*, void (*)()>> cases = {
+      {"products", test_products},
+      {"cholesky", test_cholesky},
+      {"tri_low", test_tri_low},
+      {"quad_forms", test_quad_forms},
+      {"quad_form_double_vector", test_quad_form_double_vector},
+      {"quad_form_sym_split", test_quad_form_sym_split},
+      {"quad_form_sym_asymmetric_data", test_quad_form_sym_asymmetric_data},
+      {"partial_read_keeps_kernel", test_partial_read_keeps_kernel},
+      {"budget_and_chains", test_budget_and_chains},
+#ifdef STANLI_EMBED_STANC
+      {"model_chain", test_model_chain},
+      {"quad_form_diag_infinity", test_quad_form_diag_infinity},
+      {"model_rejects", test_model_rejects},
+#endif
+  };
+  for (const auto& c : cases) {
+    const int before = failures;
+    try {
+      c.second();
+    } catch (const std::exception& e) {
+      ++failures;
+      std::printf("FAIL %s threw: %s\n", c.first, e.what());
+    }
+    std::printf("%s %s\n", failures == before ? "ok" : "FAILED", c.first);
+  }
+  return finish("test_stanlir_small_matrix");
+}

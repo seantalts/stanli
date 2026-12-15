@@ -38,6 +38,7 @@
 #include <stanli/structured_check.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_passes.hpp>
+#include <stanli/stanlir_small_matrix.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_parfor.hpp>
 #include <stanli/parfor_loop.hpp>
@@ -8333,6 +8334,11 @@ std::optional<Val> Lowerer::matrix_function(const mir::Expr& e) {
     const int64_t n = v.len;
     if (m.rows != n || m.cols != n)
       refuse("quad_form_diag: the matrix and the vector do not conform");
+    if (n >= 1 && n <= kSmallMatrixMaxDim) {
+      Val out = matrix(n, n);
+      out.v = emit_quad_form_diag(b_, materialize(m), materialize(v), n);
+      return out;
+    }
     const Val d = kernel(OP_DIAG_MATRIX, {v}, matrix(n, n), 0, 0x1, {}, e.name);
     const Val left = kernel(OP_GEMM, {d, m}, matrix(n, n), 0, 0x3,
                             {(int32_t)n, (int32_t)n, (int32_t)n}, e.name);

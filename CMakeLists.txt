@@ -550,6 +550,7 @@ set(STANLI_IR_SOURCES
   runtime/src/stanlir_pipeline.cpp
   runtime/src/stanlir_loop_tables.cpp
   runtime/src/stanlir_stdlib_inline.cpp
+  runtime/src/stanlir_small_matrix.cpp
   runtime/src/stanlir_lower_mir.cpp
   runtime/src/stdlib_mir.cpp
   runtime/src/stanlir_runner.cpp
@@ -587,6 +588,7 @@ if(EMSCRIPTEN)
     runtime/src/stanlir_passes.cpp
     runtime/src/stanlir_lower_mir.cpp
     runtime/src/stanlir_stdlib_inline.cpp
+    runtime/src/stanlir_small_matrix.cpp
     runtime/src/stanlir_block_plan.cpp
     runtime/src/stanlir_wasm_emit.cpp
     runtime/src/stanlir_verify.cpp
@@ -1780,6 +1782,7 @@ set(STANLI_TESTS
   test_solve test_solve_forwards test_solve_reuse
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture
   test_stanlir test_stanlir_passes test_stanlir_verify test_stanlir_lower test_stanlir_fuse_glm
+  test_stanlir_small_matrix
   test_stanlir_fuzzer
   test_stanlir_background_jit
   test_stanlir_reroll test_stanlir_profile test_stanlir_wasm_emit
@@ -1825,6 +1828,8 @@ stanli_embed_stanc(test_stanlir_passes)
 stanli_embed_stanc(test_sparse_indicator_mv)
 # runtime_range_dot_source compiles Stan source.
 stanli_embed_stanc(test_stanlir_lower)
+# The end-to-end cases compare whole models with Stan Math.
+stanli_embed_stanc(test_stanlir_small_matrix)
 # Pure StanLIR IR unit test: links stanli_ir without heavy Stan Math kernels,
 # SUNDIALS, MIR fixtures or the Stan Math test PCH.
 add_executable(test_stanlir_stage tests/test_stanlir_stage.cpp)
@@ -2578,7 +2583,7 @@ endforeach()
 # without running the heavy Stan Math density-oracle shards or full corpus.
 set(STANLI_SAN_PR_TESTS
   test_stanlir test_stanlir_passes test_stanlir_stage test_stanlir_verify
-  test_stanlir_lower test_stanlir_fuse_glm test_stanlir_fuzzer
+  test_stanlir_lower test_stanlir_fuse_glm test_stanlir_small_matrix test_stanlir_fuzzer
   test_stanlir_background_jit test_stanlir_reroll test_stanlir_profile test_stanlir_wasm_emit
   test_stanli_jit test_row_kernel test_parfor_loops test_reduce_sum
   test_wa_parallel test_callback_runner_lifetime

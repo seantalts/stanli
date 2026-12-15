@@ -13,6 +13,8 @@
 //                    (stanlir_unique_row.hpp) and the GLM and dot fusions.
 //   4. Stdlib-Inline vectorized stdlib densities become StanLIR loops, and
 //                    the passes that the inlined loops expose run again.
+//   4b. Small-Matrix matrix kernels of at most 6 x 6 become scalar ops
+//                    (stanlir_small_matrix.hpp).
 //   5. Loop cleanup  elementwise fusion and the hoists that need the fused
 //                    loops; then whole-container gathers become kernels.
 //                    A product of a sparse data matrix carries the matrix
@@ -32,6 +34,7 @@
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_unique_row.hpp>
+#include <stanli/stanlir_small_matrix.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include "stanlir_passes_internal.hpp"
 
@@ -58,6 +61,7 @@ class ModelPipeline {
       stage("stanlir_passes");
       pass_inline_stdlib_densities(m_, fn_, opt_);
       stage("inline_stdlib_densities");
+      small_matrix();
       pass_fuse_run_dots(m_, fn_, false);
       stage("fuse_run_dots");
       sparse_data_products();
@@ -65,6 +69,7 @@ class ModelPipeline {
     }
     scalar_and_loop();
     const int n_inlined = stdlib_inline();
+    small_matrix();
     loop_cleanup(n_inlined);
     if (outline_parfor) pass_outline_parfor_loops(m_, fn_);
   }
@@ -184,6 +189,13 @@ class ModelPipeline {
       stage("cse_post_partition");
     }
     return n_inlined;
+  }
+
+  // 4b. Small-Matrix. After the fixed point, whose fusions match the kernel
+  // calls, and before the loop cleanup, which hoists the scalars.
+  void small_matrix() {
+    if (pass_inline_small_matrix(m_, fn_, opt_) > 0)
+      stage("inline_small_matrix");
   }
 
   // 5. Loop cleanup.

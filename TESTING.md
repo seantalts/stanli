@@ -1182,6 +1182,18 @@ infinite entry (left alone), and trials shared by every row. The interpreter
 and the JIT must give the same bits, a second gradient must repeat them, and
 each rewritten program must emit as WebAssembly.
 
+The compiler replaces small matrix products, quadratic forms, Cholesky
+factors and triangular solves of at most 6 x 6 with scalar operations.
+[`tests/test_stanlir_small_matrix.cpp`](tests/test_stanlir_small_matrix.cpp)
+runs each operation at sizes 1 to 6, for each activity mask, against the
+kernel call that it replaces. The two must throw the same error. Otherwise
+the log density and the gradient must agree within 1e-11 relative. The test
+compares gradients only where the log density is finite. The edge points
+include matrices that are not positive definite or not symmetric, zero and
+non-finite diagonals, and infinite or NaN entries. On generated code the
+inlined program must match the interpreter in every bit. Whole models
+compare the pipeline with Stan Math.
+
 When we add a regression test, we first check that it fails against the
 source from before the fix.
 
