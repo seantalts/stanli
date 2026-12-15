@@ -3424,23 +3424,62 @@ void clglm_rows_fwd(KernelCtx& ctx, const GlmLayout& layout) {
   Eigen::Map<MatD> exp_lin(scratch.alloc<double>(rc), rows, classes);
   Eigen::Map<VecD> inv_sum(scratch.alloc<double>(static_cast<size_t>(rows)),
                            rows);
-  lin.noalias() = x * beta;
+  if (cols == 1) {
+    // An outer product, which Eigen runs as a packed GEMM for long x. Each
+    // entry is the one rounded product x_i * beta_k either way. (The GEMM
+    // adds it to +0, which turns a -0 product into +0; a logit's sign of zero
+    // reaches no output, since it only enters exp(l - max) and l - max.)
+    for (int64_t k = 0; k < classes; ++k) {
+      const double b = beta(0, k);
+      double* l = lin.col(k).data();
+      for (int64_t i = 0; i < rows; ++i) l[i] = x(i, 0) * b;
+    }
+  } else {
+    lin.noalias() = x * beta;
+  }
   lin.rowwise() += alpha.transpose();
   bool finite = true;
-  for (int64_t i = 0; i < rows; ++i) {
-    const double m = lin.row(i).maxCoeff();
-    double sum = 0;
+  if (__builtin_expect(lin.allFinite(), 1)) {
+    // The usual case, one column at a time: the columns are contiguous, so
+    // the max, the scaling and the sum vectorize, where the row loop below
+    // walks the column-major matrix with a stride. Each row's max, terms and
+    // sum are formed in the row loop's order (k = 0, 1, ...), so the bits
+    // are the same.
+    Eigen::Map<VecD> lin_max(scratch.alloc<double>(static_cast<size_t>(rows)),
+                             rows);
+    lin_max = lin.col(0);
+    for (int64_t k = 1; k < classes; ++k)
+      lin_max = lin_max.cwiseMax(lin.col(k));
     for (int64_t k = 0; k < classes; ++k) {
-      exp_lin(i, k) = std::isfinite(m) ? std::exp(lin(i, k) - m)
-                                       : (lin(i, k) == m ? 1.0 : 0.0);
-      sum += exp_lin(i, k);
+      const double* l = lin.col(k).data();
+      double* e = exp_lin.col(k).data();
+      for (int64_t i = 0; i < rows; ++i) e[i] = std::exp(l[i] - lin_max(i));
     }
-    inv_sum(i) = 1.0 / sum;
-    const double l = lin(i, (scalar_y ? y[0] : y[i]) - 1);
-    const double row =
-        std::log(inv_sum(i)) + ((std::isinf(m) && l == m) ? 0.0 : (l - m));
-    ctx.out.data[i] = row;
-    finite = finite && std::isfinite(row);
+    inv_sum = exp_lin.col(0);
+    for (int64_t k = 1; k < classes; ++k) inv_sum += exp_lin.col(k);
+    inv_sum = inv_sum.cwiseInverse();
+    for (int64_t i = 0; i < rows; ++i) {
+      const double l = lin(i, (scalar_y ? y[0] : y[i]) - 1);
+      const double row = std::log(inv_sum(i)) + (l - lin_max(i));
+      ctx.out.data[i] = row;
+      finite = finite && std::isfinite(row);
+    }
+  } else {
+    for (int64_t i = 0; i < rows; ++i) {
+      const double m = lin.row(i).maxCoeff();
+      double sum = 0;
+      for (int64_t k = 0; k < classes; ++k) {
+        exp_lin(i, k) = std::isfinite(m) ? std::exp(lin(i, k) - m)
+                                         : (lin(i, k) == m ? 1.0 : 0.0);
+        sum += exp_lin(i, k);
+      }
+      inv_sum(i) = 1.0 / sum;
+      const double l = lin(i, (scalar_y ? y[0] : y[i]) - 1);
+      const double row =
+          std::log(inv_sum(i)) + ((std::isinf(m) && l == m) ? 0.0 : (l - m));
+      ctx.out.data[i] = row;
+      finite = finite && std::isfinite(row);
+    }
   }
   if (__builtin_expect(!finite, 0)) {
     stan::math::check_finite(function, "Weight vector", beta);
@@ -3451,10 +3490,15 @@ void clglm_rows_fwd(KernelCtx& ctx, const GlmLayout& layout) {
   double* dx = ctx.scratch;
   double* g = dx + rows * cols;
   double* xs = g + rows * classes;
+  // g(i, k) = (k == y_i ? 1 : 0) - p(i, k), column by column.
+  for (int64_t k = 0; k < classes; ++k) {
+    const double* e = exp_lin.col(k).data();
+    double* gk = g + k * rows;
+    for (int64_t i = 0; i < rows; ++i) gk[i] = 0.0 - e[i] * inv_sum(i);
+  }
   for (int64_t i = 0; i < rows; ++i) {
-    const int yi = (scalar_y ? y[0] : y[i]) - 1;
-    for (int64_t k = 0; k < classes; ++k)
-      g[i + k * rows] = (k == yi ? 1.0 : 0.0) - exp_lin(i, k) * inv_sum(i);
+    const int64_t yi = (scalar_y ? y[0] : y[i]) - 1;
+    g[i + yi * rows] = 1.0 - exp_lin(i, yi) * inv_sum(i);
   }
   if (active & 1u) {
     const Eigen::Map<const MatD> gm(g, rows, classes);
@@ -3487,20 +3531,27 @@ void clglm_rows_bwd(KernelCtx& ctx) {
         ctx.in_adj[0].data[i + c * rows] += w[i] * dx[i + c * rows];
   // The intercept and weights add one term per row. Where the outcome's 1
   // and the probabilities cancel, a plain sum of thousands of rows rounds at
-  // the scale of its partial sums, which sit far above the result.
-  if ((active & 2u) && ctx.in_adj[1].data)
+  // the scale of its partial sums, which sit far above the result. The terms
+  // of one sum are formed into a buffer first, so that compensated_sum's
+  // lanes vectorize.
+  const bool alpha_adj = (active & 2u) && ctx.in_adj[1].data;
+  const bool beta_adj = (active & 4u) && ctx.in_adj[2].data;
+  if (!alpha_adj && !beta_adj) return;
+  ScratchMark scratch(ctx_scratch(ctx));
+  double* terms = scratch.alloc<double>(static_cast<size_t>(rows));
+  if (alpha_adj)
     for (int64_t k = 0; k < classes; ++k) {
-      CompensatedSum sum;
-      for (int64_t i = 0; i < rows; ++i) sum.add(w[i] * g[i + k * rows]);
-      ctx.in_adj[1].data[k] += sum.result();
+      const double* gk = g + k * rows;
+      for (int64_t i = 0; i < rows; ++i) terms[i] = w[i] * gk[i];
+      ctx.in_adj[1].data[k] += compensated_sum(terms, rows);
     }
-  if ((active & 4u) && ctx.in_adj[2].data)
+  if (beta_adj)
     for (int64_t k = 0; k < classes; ++k)
       for (int64_t c = 0; c < cols; ++c) {
-        CompensatedSum sum;
-        for (int64_t i = 0; i < rows; ++i)
-          sum.add(xs[i + c * rows] * w[i] * g[i + k * rows]);
-        ctx.in_adj[2].data[c + k * cols] += sum.result();
+        const double* gk = g + k * rows;
+        const double* xc = xs + c * rows;
+        for (int64_t i = 0; i < rows; ++i) terms[i] = xc[i] * w[i] * gk[i];
+        ctx.in_adj[2].data[c + k * cols] += compensated_sum(terms, rows);
       }
 }
 
