@@ -26,51 +26,109 @@ function spawn() {
   return slot;
 }
 
+// A signal that only the real abort of `signal` aborts. Another listener
+// on `signal` could stop the abort event from reaching ours, and anyone
+// can dispatch a synthetic "abort" event on it; neither reaches the
+// dependent signal. Where AbortSignal.any is missing, the listeners
+// below check `aborted` before they act.
+function privateSignal(signal) {
+  if (!signal) return null;
+  return typeof AbortSignal !== "undefined" &&
+      typeof AbortSignal.any === "function"
+      ? AbortSignal.any([signal]) : signal;
+}
+
 // A request that is still waiting for a worker leaves the queue as soon
 // as its signal aborts, so a stopped run gives up its place in line.
+// A waiter is handed a slot, or the error that kept it from getting one.
 function acquire(signal) {
   const slot = pool.find((s) => !s.busy);
   if (slot) {
     slot.busy = true;
     return Promise.resolve(slot);
   }
-  if (pool.length < MAX_WORKERS) return Promise.resolve(spawn());
+  if (pool.length < MAX_WORKERS) {
+    try {
+      return Promise.resolve(spawn());
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  }
   return new Promise((resolve, reject) => {
-    const waiter = (s) => {
+    const done = () => {
       if (signal) signal.removeEventListener("abort", onAbort);
-      resolve(s);
+    };
+    const waiter = {
+      signal,
+      give: (s) => { done(); resolve(s); },
+      fail: (e) => { done(); reject(e); },
     };
     const onAbort = () => {
-      waiters.splice(waiters.indexOf(waiter), 1);
+      if (!signal.aborted) return;
+      done();
+      const k = waiters.indexOf(waiter);
+      if (k >= 0) waiters.splice(k, 1);
       reject(signal.reason);
     };
-    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    if (signal) signal.addEventListener("abort", onAbort);
     waiters.push(waiter);
   });
 }
 
+// The next request in the queue. Signals can abort in an order that puts
+// the abort of one request in the middle of another's, so a request whose
+// signal has aborted but whose listener has not run yet fails here.
+function nextWaiter() {
+  while (waiters.length) {
+    const w = waiters.shift();
+    if (!w.signal || !w.signal.aborted) return w;
+    w.fail(w.signal.reason);
+  }
+  return null;
+}
+
 function release(slot) {
-  const next = waiters.shift();
-  if (next) next(slot);  // handed over still busy
+  const next = nextWaiter();
+  if (next) next.give(slot);  // handed over still busy
   else slot.busy = false;
 }
 
 // Nothing can interrupt a worker in the middle of a run, so cancelling
-// terminates it. A fresh worker takes its place for the next request in
-// the queue; it loads the runtime again on first use.
+// terminates it and frees its place in the pool. The handlers come off
+// first, so a reply that the worker already queued is dropped.
 function discard(slot) {
   slot.dead = true;
+  slot.worker.onmessage = null;
+  slot.worker.onerror = null;
   slot.worker.terminate();
-  pool.splice(pool.indexOf(slot), 1);
-  const next = waiters.shift();
-  if (next) next(spawn());
+  const k = pool.indexOf(slot);
+  if (k >= 0) pool.splice(k, 1);
+}
+
+// Fresh workers take the free places for the requests in the queue; each
+// loads the runtime again on first use. A request whose worker cannot be
+// created fails with that error instead of waiting for good.
+function refill() {
+  while (pool.length < MAX_WORKERS) {
+    const next = nextWaiter();
+    if (!next) return;
+    let slot;
+    try {
+      slot = spawn();
+    } catch (e) {
+      next.fail(e);
+      continue;
+    }
+    next.give(slot);
+  }
 }
 
 // `opts.signal` is an optional AbortSignal. Aborting it rejects the
 // request with the signal's reason (an AbortError unless the caller gave
 // another) and terminates the worker if the request already holds one.
+// Once the worker has answered, an abort changes nothing.
 function request(msg, opts) {
-  const signal = opts.signal;
+  const signal = privateSignal(opts.signal);
   if (signal && signal.aborted) return Promise.reject(signal.reason);
   return acquire(signal).then((slot) => {
     if (signal && signal.aborted) {
@@ -79,7 +137,17 @@ function request(msg, opts) {
     }
     const w = slot.worker;
     let onAbort = null;
+    const detach = () => {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+      onAbort = null;
+      w.onmessage = null;
+      w.onerror = null;
+    };
     return new Promise((resolve, reject) => {
+      const settle = (f, x) => {
+        detach();
+        f(x);
+      };
       w.onmessage = (e) => {
         const m = e.data;
         if (m.status) {
@@ -90,25 +158,26 @@ function request(msg, opts) {
           if (opts.onLive) opts.onLive(m);
           return;
         }
-        if (m.error) reject(new Error(m.error));
-        else resolve(m.done);
+        if (m.error) settle(reject, new Error(m.error));
+        else settle(resolve, m.done);
       };
       w.onerror = (e) => {
-        reject(new Error("stanli worker: " + (e.message ||
-                                              "failed to load")));
+        settle(reject, new Error("stanli worker: " + (e.message ||
+                                                      "failed to load")));
       };
       if (signal) {
         onAbort = () => {
+          if (!signal.aborted) return;
+          detach();
           discard(slot);
           reject(signal.reason);
+          refill();
         };
-        signal.addEventListener("abort", onAbort, { once: true });
+        signal.addEventListener("abort", onAbort);
       }
       w.postMessage(msg);
     }).finally(() => {
-      if (onAbort) signal.removeEventListener("abort", onAbort);
-      w.onmessage = null;
-      w.onerror = null;
+      detach();
       if (!slot.dead) release(slot);
     });
   });

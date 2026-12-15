@@ -28,14 +28,15 @@ function extract(name) {
   return lines.slice(k, end + 1).join("\n");
 }
 const names = ["parseName", "partialLabel", "buildTree", "sortCompare",
-               "sortTree", "statValue", "sortValue", "matchesFilter",
-               "filterCount"];
+               "sortTree", "groupWorst", "leavesOf", "statValue",
+               "groupStats", "sortValue", "matchesFilter", "filterCount"];
 // The fit is a plain map from column name to statistics here.
-const ctx = vm.createContext({ colStats: (f, name) => f[name] });
+const ctx = vm.createContext({ colStats: (f, name) => f[name],
+                               cachedStats: (f, name) => f[name] });
 vm.runInContext(names.map(extract).join("\n") +
                 `\nthis.api = { ${names.join(", ")} };`, ctx);
-const { buildTree, sortCompare, sortTree, sortValue, matchesFilter,
-        filterCount } = ctx.api;
+const { buildTree, sortCompare, sortTree, statValue, groupStats, sortValue,
+        matchesFilter, filterCount } = ctx.api;
 
 // NaN goes last in both directions.
 const sorted = (xs, dir) => [...xs].sort((a, b) => sortCompare(a, b, dir));
@@ -123,6 +124,35 @@ assert.deepEqual(kids(ux), ["x.1", "x", "x.2"]);
 const V = buildTree(["x10", "x2", "b"], 3);
 sortTree(V, sortValue(V, {}, "name"), 1);
 assert.deepEqual(Array.from(V.order), ["b", "x2", "x10"]);
+
+// A group's row and its place in the order come from the same R-hat. One
+// element with an infinite R-hat makes the group's R-hat infinite: the
+// row shows a dash, and the group sorts as missing, not by the finite
+// R-hat of its other element.
+const W = buildTree(["a", "z.1", "z.2"], 3);
+const wfit = { a: { rhat: 1.0, ess: 500 },
+               "z.1": { rhat: Infinity, ess: 300 },
+               "z.2": { rhat: 1.02, ess: 200 } };
+const z = W.sec[0].list.find((n) => n.label === "z");
+for (const dir of [1, -1]) {
+  sortTree(W, sortValue(W, wfit, "rhat"), dir);
+  assert.deepEqual(Array.from(W.sec[0].list, (n) => n.label), ["a", "z"]);
+}
+const gs = groupStats(wfit, z);
+assert.equal(gs.rhat, Infinity);
+assert.ok(!Number.isFinite(gs.rhat), "the row shows a dash");
+assert.equal(gs.ess, 200);
+assert.ok(Number.isNaN(statValue(wfit, z, "rhat")));
+assert.equal(statValue(wfit, z, "ess"), 200);
+// A constant element (NaN) does not count, and neither does a group made
+// only of them.
+const cfit = { a: { rhat: 1.0 }, "z.1": { rhat: NaN, constant: true },
+               "z.2": { rhat: 1.02 } };
+assert.equal(statValue(cfit, z, "rhat"), 1.02);
+assert.equal(groupStats(cfit, z).rhat, 1.02);
+cfit["z.2"] = { rhat: NaN, constant: true };
+assert.ok(Number.isNaN(statValue(cfit, z, "rhat")));
+assert.equal(groupStats(cfit, z).varying, 0);
 
 // The filter ignores case, and the count reads naturally.
 assert.ok(matchesFilter("theta", ""));

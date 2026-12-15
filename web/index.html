@@ -1040,8 +1040,12 @@ $("run").onclick = async () => {
       $("err").textContent = String(e.message || e);
       markCompileError($("err").textContent);
     }
+  } finally {
+    // When one chain fails, the others are still running. Aborting
+    // stops them, since Stop goes away with this run.
+    ctl.abort();
+    if (running === ctl) endRun("");
   }
-  if (running === ctl) endRun("");
 };
 
 async function runSingle(mode, opts, nChains, seed, compiled, tWall) {
@@ -1489,80 +1493,84 @@ async function runNutsPathfinder(opts, nChains, seed, compiled, tWall) {
     cols.nuts.querySelector(".times").textContent =
         `${msText(performance.now() - t0)} elapsed`;
   }, 200);
-  opts.signal?.addEventListener("abort", () => clearInterval(clock));
-
-  const pfHandler = liveHandler(pfLive, progress, redrawPath);
-  const nutsHandler = liveHandler(live, progress, redrawNuts);
-  const jobs = [];
-  // Pathfinder goes in first so it holds a pool slot from the start; it
-  // is one extra job beside the chains, and it gives the slot back in
-  // milliseconds.
-  jobs.push(sample({
-    ...opts, code: undefined, seed, sampler: "pathfinder",
-    onLive: (m) => pfHandler(0, m),
-  }).then((r) => ({ w: "pathfinder", r })));
-  for (let c = 0; c < nChains; ++c)
+  // The clock stops however the run ends: done, stopped, or failed.
+  try {
+    const pfHandler = liveHandler(pfLive, progress, redrawPath);
+    const nutsHandler = liveHandler(live, progress, redrawNuts);
+    const jobs = [];
+    // Pathfinder goes in first so it holds a pool slot from the start; it
+    // is one extra job beside the chains, and it gives the slot back in
+    // milliseconds.
     jobs.push(sample({
-      ...opts, code: undefined, seed: seed + c, sampler: "nuts",
-      onLive: (m) => nutsHandler(c, m),
-    }).then((r) => ({ w: "nuts", r })));
-  // The Pathfinder job is awaited on its own below, so a failure there
-  // would leave the chains' rejections unclaimed until the Promise.all
-  // that never runs. Claiming them here keeps the first error the one
-  // that gets reported.
-  for (const j of jobs) j.catch(() => {});
+      ...opts, code: undefined, seed, sampler: "pathfinder",
+      onLive: (m) => pfHandler(0, m),
+    }).then((r) => ({ w: "pathfinder", r })));
+    for (let c = 0; c < nChains; ++c)
+      jobs.push(sample({
+        ...opts, code: undefined, seed: seed + c, sampler: "nuts",
+        onLive: (m) => nutsHandler(c, m),
+      }).then((r) => ({ w: "nuts", r })));
+    // The Pathfinder job is awaited on its own below, so a failure there
+    // would leave the chains' rejections unclaimed until the Promise.all
+    // that never runs. Claiming them here keeps the first error the one
+    // that gets reported.
+    for (const j of jobs) j.catch(() => {});
 
-  // The Pathfinder half lands first and its panels settle immediately;
-  // the NUTS half keeps streaming into the same shared axes.
-  const pfJob = await jobs[0];
-  v.pf = pfJob.r.pathfinder;
-  v.pfFit = { names: pfJob.r.names, samples: pfJob.r.samples,
-              generatedStart: pfJob.r.generatedStart,
-              chains: [pfJob.r.columns] };
-  TREE = buildTree(v.pfFit.names, resultSectionStart(v.pfFit));
-  const box = filterBox();
-  if (box) sum.before(box);
-  makeView(sum, v.pfFit, "pf");
-  if (!cmpSelName || !TREE.leaf.has(cmpSelName)) cmpSelName = TREE.order[0];
-  revealName(cmpSelName);
-  const k = v.pf.khat;
-  const elbo = v.pf.selectedElbo;
-  cols.pathfinder.querySelector(".times").innerHTML =
-      `${msText(v.pf.elapsedMs)} total · ` +
-      (Number.isFinite(k)
-          ? `<span class="khat ${khatClass(k)}">k&#770; ${k.toFixed(2)}</span>`
-          : `k&#770; n/a`) +
-      ` · ELBO ${Number.isFinite(elbo) ? elbo.toPrecision(4) : "n/a"} ` +
-      `at iterate ${v.pf.selectedIter}`;
-  cols.pathfinder.querySelector(".times").insertAdjacentHTML("afterend",
-      `<div class="cap">k&#770; &gt; 0.7: importance weights unreliable, ` +
-      `draws should not be trusted. A small k&#770; says the weights are ` +
-      `stable, never that the approximation covers the posterior.</div>`);
-  drawPath(cols.pathfinder.querySelector(".cpath"), pfLive.path,
-           [v.pf.selectedIter], cols.pathfinder.querySelector(".cpathcap"));
-  pfPaint();
+    // The Pathfinder half lands first and its panels settle immediately;
+    // the NUTS half keeps streaming into the same shared axes.
+    const pfJob = await jobs[0];
+    v.pf = pfJob.r.pathfinder;
+    v.pfFit = { names: pfJob.r.names, samples: pfJob.r.samples,
+                generatedStart: pfJob.r.generatedStart,
+                chains: [pfJob.r.columns] };
+    TREE = buildTree(v.pfFit.names, resultSectionStart(v.pfFit));
+    const box = filterBox();
+    if (box) sum.before(box);
+    makeView(sum, v.pfFit, "pf");
+    if (!cmpSelName || !TREE.leaf.has(cmpSelName)) cmpSelName = TREE.order[0];
+    revealName(cmpSelName);
+    const k = v.pf.khat;
+    const elbo = v.pf.selectedElbo;
+    cols.pathfinder.querySelector(".times").innerHTML =
+        `${msText(v.pf.elapsedMs)} total · ` +
+        (Number.isFinite(k)
+            ? `<span class="khat ${khatClass(k)}">` +
+              `k&#770; ${k.toFixed(2)}</span>`
+            : `k&#770; n/a`) +
+        ` · ELBO ${Number.isFinite(elbo) ? elbo.toPrecision(4) : "n/a"} ` +
+        `at iterate ${v.pf.selectedIter}`;
+    cols.pathfinder.querySelector(".times").insertAdjacentHTML("afterend",
+        `<div class="cap">k&#770; &gt; 0.7: importance weights unreliable, ` +
+        `draws should not be trusted. A small k&#770; says the weights are ` +
+        `stable, never that the approximation covers the posterior.</div>`);
+    drawPath(cols.pathfinder.querySelector(".cpath"), pfLive.path,
+             [v.pf.selectedIter], cols.pathfinder.querySelector(".cpathcap"));
+    pfPaint();
 
-  const done = await Promise.all(jobs);
-  clearInterval(clock);
-  const rs = done.filter((d) => d.w === "nuts").map((d) => d.r);
-  const ms = { lower: 0, sample: 0 };
-  for (const r of rs)
-    for (const key of ["lower", "sample"]) ms[key] += r.ms[key];
-  v.nutsFit = await completedFit(rs, "nuts", opts.signal);
-  showDiagnostics(cols.nuts.querySelector(".ctable"), v.nutsFit);
-  cmpFits = { nuts: v.nutsFit, pathfinder: v.pfFit };
-  const wall = performance.now() - tWall;
+    const done = await Promise.all(jobs);
+    clearInterval(clock);
+    const rs = done.filter((d) => d.w === "nuts").map((d) => d.r);
+    const ms = { lower: 0, sample: 0 };
+    for (const r of rs)
+      for (const key of ["lower", "sample"]) ms[key] += r.ms[key];
+    v.nutsFit = await completedFit(rs, "nuts", opts.signal);
+    showDiagnostics(cols.nuts.querySelector(".ctable"), v.nutsFit);
+    cmpFits = { nuts: v.nutsFit, pathfinder: v.pfFit };
+    const wall = performance.now() - tWall;
 
-  const perChain = ms.sample / nChains;
-  minEssLater(v.nutsFit, perChain, cols.nuts.querySelector(".times"),
-              `${msText(perChain)} sampling per chain · `);
-  $("times").textContent =
-      `${nChains} NUTS chains and one Pathfinder path, all in parallel: ` +
-      `${(wall / 1000).toFixed(1)} s wall ` +
-      `(stanc ${compiled.ms.stanc.toFixed(0)} ms, once); ` +
-      `Pathfinder's whole run was ${msText(v.pf.elapsedMs)}. ` +
-      `Click a row or use the arrow keys to compare that parameter`;
-  pfPaint();
+    const perChain = ms.sample / nChains;
+    minEssLater(v.nutsFit, perChain, cols.nuts.querySelector(".times"),
+                `${msText(perChain)} sampling per chain · `);
+    $("times").textContent =
+        `${nChains} NUTS chains and one Pathfinder path, all in parallel: ` +
+        `${(wall / 1000).toFixed(1)} s wall ` +
+        `(stanc ${compiled.ms.stanc.toFixed(0)} ms, once); ` +
+        `Pathfinder's whole run was ${msText(v.pf.elapsedMs)}. ` +
+        `Click a row or use the arrow keys to compare that parameter`;
+    pfPaint();
+  } finally {
+    clearInterval(clock);
+  }
 }
 
 // ---- summaries -------------------------------------------------------------
@@ -2297,19 +2305,27 @@ function sortTree(T, value, dir) {
   };
   T.sec.forEach(walk);
 }
-// A leaf's statistic. A group's is the worst R̂ or the smallest ESS of
-// its children, as its row shows them, or else its first child's value.
-function statValue(f, n, key) {
-  if (n.name != null) {
-    const x = colStats(f, n.name)[key];
-    return Number.isFinite(x) ? x : NaN;
-  }
-  if (key !== "rhat" && key !== "ess") return n.list.length ? n.list[0].sv : NaN;
+// The worst of a group's R̂ values (the largest) or ESS values (the
+// smallest), NaN when it has none. NaN values do not count; infinite
+// ones do. A group row shows this value, and sorts by it.
+function groupWorst(key, xs) {
   let worst = NaN;
-  for (const k of n.list)
-    if (Number.isNaN(worst) || (key === "rhat" ? k.sv > worst : k.sv < worst))
-      worst = k.sv;
+  for (const x of xs)
+    if (!Number.isNaN(x) &&
+        (Number.isNaN(worst) || (key === "rhat" ? x > worst : x < worst)))
+      worst = x;
   return worst;
+}
+// A leaf's statistic. A group's is the worst R̂ or the smallest ESS over
+// its elements, as its row shows it, or else its first child's value.
+// Either is missing (NaN) when it is not finite.
+function statValue(f, n, key) {
+  let x;
+  if (n.name != null) x = colStats(f, n.name)[key];
+  else if (key === "rhat" || key === "ess")
+    x = groupWorst(key, leavesOf(n).map((name) => colStats(f, name)[key]));
+  else return n.list.length ? n.list[0].sv : NaN;
+  return Number.isFinite(x) ? x : NaN;
 }
 // The value that `key` sorts the nodes of tree T by; null is the order
 // of the model.
@@ -2408,16 +2424,16 @@ function sumFillRow(v, tr, name) {
 // A group's worst R-hat and smallest ESS over its elements, once every
 // element has its stats; null before that.
 function groupStats(f, node) {
-  let rhat = -Infinity, ess = Infinity, varying = 0;
+  const rhats = [], esss = [];
   for (const name of leavesOf(node)) {
     const st = cachedStats(f, name);
     if (!st) return null;
     if (st.constant) continue;
-    ++varying;
-    if (st.rhat > rhat) rhat = st.rhat;
-    if (st.ess < ess) ess = st.ess;
+    rhats.push(st.rhat);
+    esss.push(st.ess);
   }
-  return { rhat, ess, varying };
+  return { rhat: groupWorst("rhat", rhats), ess: groupWorst("ess", esss),
+           varying: rhats.length };
 }
 function sumFillGroup(v, tr, node) {
   const gs = groupStats(v.fit, node), c = tr.cells;
