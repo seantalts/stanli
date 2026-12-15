@@ -627,13 +627,14 @@ impl<'a, 'b> Lower<'a, 'b> {
                                 Ok(())
                             })?;
                         }
-                        if self.light_depth > 0 && self.deferred_adj.is_none() {
+                        if self.promo_depth > 0 {
                             let zero_keys: Vec<(Sp, i64)> = self
                                 .promo
                                 .slots
                                 .iter()
                                 .copied()
                                 .filter(|&(sp, off)| sp == Sp::Adj && off < count)
+                                .filter(|k| !self.memory_slots.contains(k))
                                 .collect();
                             for key in zero_keys {
                                 let v = self.var_of(key);
@@ -1443,10 +1444,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         // Pre-seed actively promoted `Adj` keys touched anywhere in the body
         // so a cold failure edge positioned before an adjoint write in program
         // order still flushes updates carried around the backedge from prior
-        // trips. Gated on active promotion (`light_depth > 0` or `held`) so a
-        // later non-light loop never flushes a stale SSA variable left over in
-        // `self.vars` from an earlier light loop.
-        if (self.light_depth > 0 || !self.held.is_empty())
+        // trips. Gated on active promotion (`promo_depth > 0` or `held`) so a
+        // later loop outside every scope never flushes a stale SSA variable
+        // left over in `self.vars` from an earlier loop scope.
+        if (self.promo_depth > 0 || !self.held.is_empty())
             && body_region != NONE
             && (body_region as usize) < self.m.regions.len()
         {
@@ -1466,7 +1467,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 .filter(|k| {
                     k.0 == Sp::Adj
                         && self.vars.contains_key(k)
-                        && ((self.light_depth > 0 && self.promo.slots.contains(k))
+                        && ((self.promo_depth > 0 && self.promo.slots.contains(k))
                             || self.held.contains(k))
                 })
                 .collect();
@@ -1486,52 +1487,72 @@ impl<'a, 'b> Lower<'a, 'b> {
         Ok(())
     }
 
-    /// Enters a light function body (`SlotFacts::light_body`): loads the
-    /// variables of the promoted slots that the body touches, as a light
-    /// loop's preheader does, and lowers the body inside the light scope.
-    pub(super) fn enter_light_body(&mut self) {
+    /// Enters the promotion scope of a whole body or a chunk that calls no
+    /// chunk (see `Promo`), and lowers it inside the scope. Each promoted
+    /// slot that it reads before it writes is loaded just before the first
+    /// op of its own region that touches it (`load_pending`): that op runs
+    /// before every later one, so the load defines the variable ahead of
+    /// every use, and the variable lives no longer than it must. A slot
+    /// that a single op without regions touches alone stays in memory
+    /// (`memory_slots`): a variable would save it nothing, and a wide op
+    /// (a tape push of hundreds of scalars) would hold them all at once.
+    pub(super) fn enter_scope(&mut self, fn_body: FnBody) {
         let m = self.m;
-        let body = self.f.body as usize;
-        let mut keys = Vec::new();
+        let (r, start, end) = match fn_body {
+            FnBody::Whole => (self.f.body, 0, usize::MAX),
+            FnBody::Range(r, start, end) => (r, start, end),
+        };
+        let body = r as usize;
+        let n = m.regions[body].ops.len();
+        let start = start.min(n);
+        let ops = &m.regions[body].ops[start..end.min(n).max(start)];
         let mut seen = HashSet::default();
         let mut on_stack = vec![false; m.regions.len()];
         on_stack[body] = true;
-        for &a in &m.regions[body].args {
-            self.touched_value(a, &mut keys, &mut seen);
+        let mut args = Vec::new();
+        if matches!(fn_body, FnBody::Whole) {
+            for &a in &m.regions[body].args {
+                self.touched_value(a, &mut args, &mut seen);
+            }
         }
-        for &qi in &m.regions[body].ops {
-            let q = m.ops[qi as usize];
-            self.touched(&q, &mut keys, &mut seen, &mut on_stack, 1);
-        }
-        if self.f.role == crate::slr1::ROLE_FWDBWD {
-            let (adj_keys, val_keys): (Vec<_>, Vec<_>) =
-                keys.into_iter().partition(|k| k.0 == Sp::Adj);
-            self.load_promoted(val_keys);
-            if !adj_keys.is_empty() {
-                let first_adj = m.regions[body]
-                    .ops
-                    .iter()
-                    .position(|&qi| touches_adj(m, &m.ops[qi as usize], 0));
-                if let Some(at) = first_adj {
-                    let first_op = m.ops[m.regions[body].ops[at] as usize];
-                    let load_at =
-                        if first_op.kind == op::ADJ_ZERO && (first_op.law & ADJ_ZERO_PREFIX) != 0 {
-                            at + 1
-                        } else {
-                            at
-                        };
-                    if load_at == 0 {
-                        self.load_promoted(adj_keys);
-                    } else if load_at < m.regions[body].ops.len() {
-                        self.deferred_adj = Some((load_at, adj_keys));
-                    }
+        // Per slot: the ops that touch it, and whether one of them has
+        // regions (the arguments count as two, so they stay promoted).
+        let mut users: HashMap<(Sp, i64), (u32, bool)> =
+            args.iter().map(|&k| (k, (2, false))).collect();
+        let mut per_op = Vec::with_capacity(ops.len());
+        for &qi in ops {
+            let (mut keys, mut own, mut first) =
+                (Vec::new(), HashSet::default(), HashSet::default());
+            self.scope_loads(&[qi], &mut keys, &mut own, &mut first, &mut on_stack, 1);
+            let nested = m.ops[qi as usize].n_regions > 0;
+            let mut load = Vec::new();
+            for key in keys {
+                let u = users.entry(key).or_default();
+                u.0 += 1;
+                u.1 |= nested;
+                if seen.insert(key) && !first.contains(&key) {
+                    load.push(key);
                 }
             }
-        } else {
-            self.load_promoted(keys);
+            per_op.push(load);
         }
-        self.light_depth += 1;
-        self.light_base = self.scopes.len();
+        let memory: HashSet<(Sp, i64)> = users
+            .into_iter()
+            .filter(|&(k, (n, nested))| n == 1 && !nested && !self.body_local.contains(&k))
+            .map(|(k, _)| k)
+            .collect();
+        for load in &mut per_op {
+            load.retain(|k| !memory.contains(k));
+        }
+        self.memory_slots = memory;
+        self.load_promoted(args);
+        self.pending = Some(Pending {
+            region: r,
+            start,
+            loads: per_op,
+        });
+        self.promo_depth += 1;
+        self.promo_base = self.scopes.len();
     }
 
     /// Defines the variables of promoted slots `keys` from memory (or 0.0
@@ -1554,23 +1575,24 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
     }
 
-    /// A For or While. The outermost light loop around a point loads the
-    /// variables of the promoted slots that it touches (see `Promo`).
+    /// A For or While. Outside every promotion scope, a loop that calls no
+    /// chunk starts one: it loads the variables of the promoted slots that
+    /// it touches (see `Promo`).
     pub(super) fn lower_loop(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
-        let enter = self.light_depth == 0
+        let enter = self.promo_depth == 0
             && !self.promo.slots.is_empty()
-            && self.facts.light_loop(self.m, o);
+            && !self.chunks.called_by(self.m, o);
         if enter {
             let mut keys = Vec::new();
             let mut seen = HashSet::default();
             let mut on_stack = vec![false; self.m.regions.len()];
             self.touched(o, &mut keys, &mut seen, &mut on_stack, 0);
             self.load_promoted(keys);
-            self.light_depth += 1;
+            self.promo_depth += 1;
         }
-        let outer_base = self.light_base;
+        let outer_base = self.promo_base;
         if enter {
-            self.light_base = self.scopes.len();
+            self.promo_base = self.scopes.len();
         }
         let r = if o.kind == op::FOR {
             self.lower_for(oi, o)
@@ -1578,8 +1600,8 @@ impl<'a, 'b> Lower<'a, 'b> {
             self.lower_while(oi, o)
         };
         if enter {
-            self.light_depth -= 1;
-            self.light_base = outer_base;
+            self.promo_depth -= 1;
+            self.promo_base = outer_base;
         }
         r
     }
@@ -1625,6 +1647,87 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
             on_stack[ri] = false;
         }
+    }
+
+    /// The promoted slots that ops `ops` touch, as `touched` finds them, with
+    /// three exceptions that spare a scope dead loads. A value read from its
+    /// source (`SlotFacts::sources`) never touches its slot. An adjoint cell
+    /// counts only for ops that touch adjoints (AdjZero, AdjRead, AdjAccum,
+    /// backward kernel calls, or ops whose regions hold one); other ops
+    /// neither read nor write one. And at `depth` 1 (the ops of the
+    /// scope's own region, which store each write at once), the slot of a
+    /// scalar that an op without regions writes before anything touches it
+    /// goes to `first` as well: that write defines its variable ahead of
+    /// every later use. Returns whether `ops` touch adjoints.
+    pub(super) fn scope_loads(
+        &self,
+        ops: &[u32],
+        keys: &mut Vec<(Sp, i64)>,
+        seen: &mut HashSet<(Sp, i64)>,
+        first: &mut HashSet<(Sp, i64)>,
+        on_stack: &mut Vec<bool>,
+        depth: u32,
+    ) -> bool {
+        let m = self.m;
+        let mut any_adj = false;
+        for &qi in ops {
+            let q = m.ops[qi as usize];
+            // Nested regions first, to learn whether the op touches adjoints.
+            let mut inner = Vec::new();
+            let mut adj = match q.kind {
+                op::ADJ_ZERO | op::ADJ_READ | op::ADJ_ACCUM => true,
+                op::CALL_KERNEL => q.sub != CALL_FORWARD && q.sub != CALL_FORWARD_SAVE_SCRATCH,
+                _ => false,
+            };
+            let mut args = Vec::new();
+            for k in 0..q.n_regions as usize {
+                let ri = m.region_of(&q, k) as usize;
+                if ri >= m.regions.len() || on_stack[ri] || depth >= MAX_DEPTH {
+                    adj = true;
+                    continue;
+                }
+                args.extend(m.regions[ri].args.iter().copied());
+                on_stack[ri] = true;
+                let ops = &m.regions[ri].ops;
+                adj |= self.scope_loads(ops, &mut inner, seen, first, on_stack, depth + 1);
+                on_stack[ri] = false;
+            }
+            any_adj |= adj;
+            let touch = |v: u32, keys: &mut Vec<(Sp, i64)>, seen: &mut HashSet<_>| {
+                if m.ty(v).len != 1 || self.facts.sources.contains_key(&v) {
+                    return;
+                }
+                let cell = cell_at(self.f, v).filter(|_| adj).map(|at| (Sp::Adj, at));
+                for key in std::iter::once((Sp::Vals, m.ty(v).off)).chain(cell) {
+                    if self.promo.slots.contains(&key) && seen.insert(key) {
+                        keys.push(key);
+                    }
+                }
+            };
+            for k in 0..q.n_in as usize {
+                touch(m.input(&q, k), keys, seen);
+            }
+            let folds = fold_targets(m, self.f, &q);
+            for k in 0..q.n_out as usize {
+                let y = m.output(&q, k);
+                let key = (Sp::Vals, m.ty(y).off);
+                if depth == 1 && q.n_regions == 0 && folds.is_empty() && !seen.contains(&key) {
+                    first.insert(key);
+                }
+                touch(y, keys, seen);
+            }
+            for a in args {
+                touch(a, keys, seen);
+            }
+            for (_, len, comp) in folds {
+                let key = (Sp::Adj, comp);
+                if len == 1 && self.promo.slots.contains(&key) && seen.insert(key) {
+                    keys.push(key);
+                }
+            }
+            keys.append(&mut inner);
+        }
+        any_adj
     }
 
     /// Adds the promoted slots of scalar `v` (its value and adjoint cell)
