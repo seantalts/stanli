@@ -127,5 +127,30 @@ class EvalPointParity(unittest.TestCase):
         self.assert_same(out.splitlines(), "JavaScript")
 
 
+class BuildOnce(unittest.TestCase):
+    """build_once in tools/check_protocol.hpp, which stanli_check --points
+    uses to build each executor once. No model makes that build throw, so
+    the throwing path is exercised here directly."""
+
+    def test_a_failed_build_rethrows_the_same_exception(self):
+        with tempfile.TemporaryDirectory() as work:
+            exe = POINTS_BINARY or compile_points(work)
+            if exe is None:
+                missing("no C++ compiler: set CXX or pass the binary",
+                        "STANLI_REQUIRE_CXX")
+            out = subprocess.run([str(exe), "--build-once"],
+                                 capture_output=True, text=True,
+                                 check=True).stdout
+        self.assertEqual(out.splitlines(), [
+            # The same class and message at every call, and one build.
+            "domain_error bad build | second line calls=1",
+            "domain_error bad build | second line calls=1",
+            "domain_error bad build | second line calls=1",
+            "value 7 same=1 calls=1",
+            "value 7 same=1 calls=1",
+            "value 7 same=1 calls=1",
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()

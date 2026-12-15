@@ -781,10 +781,14 @@ def batch_points(stan, dj, check_bin, wanted, timeout, args=(), no_wa=False):
     A point missing from the result runs alone through check_point, which
     is what keeps a failure's detail -- its exit status, signal and last
     line of stderr -- the same as before. A run that times out, exits
-    nonzero, failed to compile, or lacks a block or a status record for
-    any point is not trusted at all: every point runs alone. The run gets
-    the per-point timeout, since it does all that any one point's run does
-    and more, so a point that would time out alone cannot pass here.
+    nonzero, failed to compile, or left a status file it cannot read is
+    not trusted at all: every point runs alone. Neither is a run whose
+    framing is in doubt (check_status.strict_points: a model print that
+    reads as `POINT k`, a block that does not end with its result), or
+    one where a block's result line and the point's status record
+    disagree about whether evaluation threw. The run gets the per-point
+    timeout, since it does all that any one point's run does and more, so
+    a point that would time out alone cannot pass here.
     """
     want_wa = {k: "values" in pt and not no_wa for k, pt in wanted.items()}
     points = list(wanted)
@@ -794,11 +798,17 @@ def batch_points(stan, dj, check_bin, wanted, timeout, args=(), no_wa=False):
            + (["--wa-values"] if any(want_wa.values()) else []))
     try:
         proc, status = run_check(cmd, timeout)
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        # ValueError covers json.JSONDecodeError: a status file that a
+        # crash tore anywhere but at its last line.
         return {}
-    blocks = check_status.split_points(proc.stdout)
+    blocks = check_status.strict_points(proc.stdout, points)
     if (proc.returncode != 0 or not (status.compile or {}).get("ok")
-            or list(blocks) != points or set(status.points) != set(points)):
+            or blocks is None or set(status.points) != set(points)):
+        return {}
+    kinds = {k: parse_status(text)[:1] for k, text in blocks.items()}
+    if any((kinds[k] == ["OK"]) != (status.points[k].get("ok") is True)
+           for k in points):
         return {}
     ran, head = {}, check_status.prelude(proc.stdout)
     for k in points:
@@ -807,18 +817,18 @@ def batch_points(stan, dj, check_bin, wanted, timeout, args=(), no_wa=False):
             text = "".join(line for line in text.splitlines(keepends=True)
                            if not line.startswith(("WANAMES", "WAVALS")))
         single = subprocess.CompletedProcess(cmd, 0, head + text, "")
-        if batch_settles(wanted[k], single):
+        if batch_settles(wanted[k], kinds[k]):
             ran[k] = (single, check_status.CheckStatus(
                 compile=status.compile, points={k: status.points[k]}))
     return ran
 
 
-def batch_settles(pt, proc):
-    """Can check_point score this point from its batch block alone? Yes
-    for an OK line, and for a rejection where the reference records one;
-    any other result fails the point, and its detail needs the process
-    of a run of its own."""
-    kind = parse_status(proc.stdout)[:1]
+def batch_settles(pt, kind):
+    """Can check_point score this point from its batch block alone, given
+    the first field of the block's result line? Yes for an OK line, and
+    for a rejection where the reference records one; any other result
+    fails the point, and its detail needs the process of a run of its
+    own."""
     return kind == ["OK"] or (kind == ["EVAL_FAIL"] and "values" not in pt)
 
 
@@ -1136,6 +1146,13 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
         except subprocess.TimeoutExpired:
             return ("TIMEOUT", 0.0, 0, 0, f"point {point}")
     got = parse_status(proc.stdout)
+    record = status.points.get(point)
+    if got[:1] == ["OK"] and record is not None and record.get("ok") is False:
+        # Evaluation threw, whatever stdout seems to say: the status record
+        # is structured, and a line of the message (or of an older
+        # stanli_check that printed it unjoined) could read as a result.
+        got = ["EVAL_FAIL"] + check_status.one_line(
+            record.get("message", "")).split()
     kind = got[0] if got else ""
     if "values" not in pt:
         if kind == "EVAL_FAIL":

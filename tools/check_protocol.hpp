@@ -11,6 +11,8 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -61,6 +63,27 @@ inline std::string one_line(std::string s) {
       out += s[i];
   }
   return out;
+}
+
+// `*store`, built by `make()` the first time it is asked for. A build that
+// throws is kept in `*error` as the exception itself, and every later call
+// rethrows it without calling `make` again. So under `--points` each point
+// reports the same exception type and message that a separate `--point`
+// run would, not a copy of it as some other class.
+template <class T, class Make>
+T& build_once(std::unique_ptr<T>* store, std::exception_ptr* error,
+              Make&& make) {
+  if (!*store) {
+    if (*error) std::rethrow_exception(*error);
+    try {
+      *store = make();
+    } catch (...) {
+      *error = std::current_exception();
+      store->reset();
+      throw;
+    }
+  }
+  return **store;
 }
 
 // Appends the points of a `--points N,N,...` list to `out`. Returns false

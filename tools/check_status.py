@@ -78,8 +78,16 @@ def read(path):
     path = pathlib.Path(path)
     if not path.exists():
         return status
-    for line in path.read_text(encoding="utf-8").splitlines():
-        record = json.loads(line)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for i, line in enumerate(lines):
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            # A run that died while writing a record leaves it torn. Only
+            # the last line can be torn; any other bad line is an error.
+            if i == len(lines) - 1:
+                break
+            raise
         if record["record"] == "compile":
             status.compile = record
         else:
@@ -213,6 +221,31 @@ def split_points(out):
             blocks[current] = ""
         elif current is not None:
             blocks[current] += line
+    return blocks
+
+
+def strict_points(out, points):
+    """{point: text} like split_points, or None when the framing of
+    `--points` output is in any doubt.
+
+    A model print can read as `POINT k` or as a result line, and
+    split_points cannot tell it from the real one. This trusts the output
+    only when every line that reads as `POINT k` is a header for one of
+    `points`, in that order and once each, and each block ends with its
+    result line (OK or EVAL_FAIL), which stanli_check prints last. The
+    caller still has to check each result against the point's status
+    record.
+    """
+    headers = [int(m.group(1)) for m in
+               (_POINT_HEADER.fullmatch(line.rstrip("\r\n"))
+                for line in out.splitlines()) if m]
+    if headers != list(points):
+        return None
+    blocks = split_points(out)
+    for text in blocks.values():
+        last = text.splitlines()[-1:]
+        if not last or last[0].split()[:1] not in (["OK"], ["EVAL_FAIL"]):
+            return None
     return blocks
 
 

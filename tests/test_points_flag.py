@@ -5,7 +5,7 @@ Usage: tests/test_points_flag.py [STANLI_CHECK]. Without the argument the
 test runs build-rel/stanli_check or build/stanli_check (or $STANLI_CHECK),
 and skips when none is built.
 """
-import json
+import base64
 import os
 import pathlib
 import subprocess
@@ -41,14 +41,15 @@ else:
 
 @unittest.skipIf(CHECK is None, "no stanli_check built")
 class PointsFlag(unittest.TestCase):
-    def run_full(self, model, *flags, returncode=0):
-        """(stdout, {point: status record}) of one run."""
+    def run_full(self, model, *flags, returncode=0, mir=None):
+        """(stdout, {point: status record}) of one run. `mir` replaces the
+        model's fixture MIR."""
         with tempfile.TemporaryDirectory() as tmp:
             status = pathlib.Path(tmp) / "status.jsonl"
             proc = subprocess.run(
                 [str(CHECK), str(FIX / (model + ".stan")),
                  str(FIX / (model + ".json")),
-                 "--mir", str(FIX / (model + ".mir")), *flags,
+                 "--mir", str(mir or FIX / (model + ".mir")), *flags,
                  "--status-json", str(status)],
                 capture_output=True, text=True, timeout=120)
             self.assertEqual(proc.returncode, returncode,
@@ -60,12 +61,12 @@ class PointsFlag(unittest.TestCase):
     def run_check(self, model, *flags):
         return self.run_full(model, "--wa-values", *flags)[0]
 
-    def assert_same_as_alone(self, model, points, *flags):
+    def assert_same_as_alone(self, model, points, *flags, mir=None):
         """Every point of one --points run prints, and records, exactly what
         a separate --point run does. The status records compare whole, so a
         point that throws must report the same error class and message."""
         out, records = self.run_full(
-            model, "--points", ",".join(map(str, points)), *flags)
+            model, "--points", ",".join(map(str, points)), *flags, mir=mir)
         together = split_points(out)
         self.assertEqual(list(together), points, (model, out))
         self.assertEqual(sorted(records), sorted(points), model)
@@ -76,16 +77,11 @@ class PointsFlag(unittest.TestCase):
             text = head + text
             kind = check_status.parse_status(text)[0]
             alone, alone_records = self.run_full(
-                model, "--point", str(k), *flags,
+                model, "--point", str(k), *flags, mir=mir,
                 returncode=1 if kind == "EVAL_FAIL" else 0)
-            # --points joins a multi-line error onto one line; nothing else
-            # may differ.
-            want = "".join(
-                check_status.one_line(line) + "\n"
-                if line.startswith(("EVAL_FAIL ", "WANAMES FAIL ")) else line
-                for line in alone.splitlines(keepends=True))
-            self.assertEqual(text, want, (model, k, flags))
+            self.assertEqual(text, alone, (model, k, flags))
             self.assertEqual(records[k], alone_records[k], (model, k, flags))
+        return out, records
 
     def test_points_print_what_each_point_prints_alone(self):
         # gq_scalar_rng_complete draws RNG columns, alg_noparam has no
@@ -115,6 +111,36 @@ class PointsFlag(unittest.TestCase):
         self.assertEqual(results[2][0], "OK")
         self.assertEqual(records[0]["error"], "domain_error")
         self.assertTrue(records[1]["ok"] and records[2]["ok"])
+
+    def test_a_multiline_error_is_one_line_alone_and_together(self):
+        # A rejection whose message has a line that reads as a result. No
+        # Stan string literal can hold a newline, so the message is patched
+        # into the fixture's MIR. Both --point and --points must print it
+        # on one line, so that no reader takes `OK 7 8` for the result.
+        model = "points_mixed_outcomes"
+        wire = (FIX / (model + ".mir")).read_text().strip()
+        magic, _, payload = wire.partition(":")
+        old = b"x is above 0.05; found x = "
+        new = b"x is above\nOK 7 8\nfound x= "
+        self.assertEqual(len(old), len(new))
+        raw = base64.b64decode(payload)
+        self.assertEqual(raw.count(old), 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            mir = pathlib.Path(tmp) / "multiline.mir"
+            mir.write_text(magic + ":" + base64.b64encode(
+                raw.replace(old, new)).decode())
+            alone, records = self.run_full(model, "--point", "0", mir=mir,
+                                           returncode=1)
+            self.assertEqual(alone, "transformed data runs once\n"
+                             "EVAL_FAIL x is above | OK 7 8 | found x= 0.1\n")
+            self.assertEqual(check_status.parse_status(alone)[0], "EVAL_FAIL")
+            self.assertEqual(records[0]["message"],
+                             "x is above\nOK 7 8\nfound x= 0.1")
+            for flags in ((), ("--wa-values",)):
+                out, _ = self.assert_same_as_alone(model, [0, 2, 3], *flags,
+                                                   mir=mir)
+                self.assertEqual(
+                    check_status.point_results(out)[0][0], "EVAL_FAIL")
 
     def test_points_record_what_each_point_records_alone(self):
         for model in ("gq_scalar_rng_complete", "alg_noparam", "ar1"):
