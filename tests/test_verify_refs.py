@@ -282,7 +282,21 @@ class ProbePointTest(unittest.TestCase):
     def test_silent_nonzero_exit_is_a_crash(self):
         status, detail = self.verdict("exit 3")
         self.assertEqual(status, "CRASH")
-        self.assertIn("exit 3, no output", detail)
+        self.assertEqual(detail, "exit 3 with no point record")
+
+    def test_a_printed_ok_does_not_hide_a_nonzero_exit(self):
+        # stanli_check exits 0 after every OK it prints, so an OK line
+        # followed by exit 3 and no point record is a crash.
+        status, detail = self.verdict('echo "OK -3.5 1 -2"\nexit 3')
+        self.assertEqual(status, "CRASH")
+        self.assertEqual(detail, "exit 3 with no point record")
+
+    def test_a_partial_utf8_character_before_a_signal_is_a_crash(self):
+        # The run dies in the middle of a two-byte UTF-8 character on
+        # stdout. Decoding stdout must not raise before the signal is read.
+        status, detail = self.verdict("printf '\\303'\nkill -SEGV $$")
+        self.assertEqual(status, "CRASH")
+        self.assertEqual(detail, "killed by signal 11")
 
     def test_clean_rejection_passes(self):
         # The model is outside its declared support at this point and says
@@ -460,6 +474,30 @@ class CheckModelPointsTest(unittest.TestCase):
                 'else echo "OK -3.5 1 -2"; fi')
         self.assertEqual(status, "OK")
         self.assertIn(f"QUARANTINE {MODEL} point 1: test", notes)
+
+    # Crashes that the replay of a quarantined or unreferenced point
+    # (probe_point) must report: a SIGSEGV after half a UTF-8 character on
+    # stdout, and exit 3 after a printed OK.
+    PROBE_CRASHES = (
+        ("printf '\\303'; kill -SEGV $$", "killed by signal 11"),
+        ('echo "OK -3.5 1 -2"; exit 3', "exit 3 with no point record"))
+
+    def assert_probe_crashes(self, ref=None):
+        for crash, detail in self.PROBE_CRASHES:
+            with self.subTest(crash=crash):
+                _, status, _, _, _, got, _ = self.run_check(
+                    f'if [ "$point" = 1 ]; then {crash}; fi\n'
+                    'echo "OK -3.5 1 -2"', ref)
+                self.assertEqual(status, "CRASH")
+                self.assertEqual(got, f"point 1: {detail}")
+
+    def test_a_quarantined_point_may_not_crash(self):
+        with unittest.mock.patch.dict(QUARANTINED, {(MODEL, 1): "test"}):
+            self.assert_probe_crashes()
+
+    def test_an_unreferenced_point_may_not_crash(self):
+        points = {k: v for k, v in REF["points"].items() if k != "1"}
+        self.assert_probe_crashes({"primary": 0, "points": points})
 
     def test_a_mismatch_point_floors_only_its_named_values(self):
         # The named value is held to 4x the deviation recorded at the

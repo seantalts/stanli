@@ -969,9 +969,9 @@ def probe_point(model, stan, dj, check_bin, point, timeout, opts=None):
     No CmdStan values means no parity check, so the bar here is only what
     the run can be held to on its own evidence:
 
-      * It must not crash. A signal, or a nonzero exit with none of
-        stanli_check's machine-readable lines on stdout, is a hard
-        failure. This is the whole reason the extra points are run: a
+      * It must not crash. A signal, a torn status file, or a nonzero
+        exit with no point record (crash_detail, as in check_point) is a
+        hard failure, whatever stdout printed before it. This is the whole reason the extra points are run: a
         SIGSEGV is not a numerical disagreement anyone needs a reference
         to adjudicate.
       * A clean rejection passes. stanli_check prints EVAL_FAIL only when
@@ -1002,19 +1002,23 @@ def probe_point(model, stan, dj, check_bin, point, timeout, opts=None):
     not depend on the evaluation point, so a model that compiled at its
     recorded point must compile at every other one.
     """
-    kwargs = {"capture_output": True, "text": True, "cwd": REPO,
-              "timeout": timeout}
     try:
-        proc = subprocess.run(
+        proc, status = run_check(
             [str(check_bin), str(stan), str(dj), "--point", str(point)]
-            + (list(opts.args) if opts else []),
-            **kwargs)
+            + (list(opts.args) if opts else []), timeout)
     except subprocess.TimeoutExpired:
         return ("POINT_TIMEOUT", "")
-    if proc.returncode < 0:
-        # Before stdout: a model's print can spell a result line.
-        return ("CRASH", fail_detail(proc, []))
+    # A crash is decided before stdout is read, exactly as in check_point:
+    # a model's print can spell a result line.
+    record = status.points.get(point)
+    crash = crash_detail(proc, status, record)
+    if crash:
+        return ("CRASH", crash)
     got = parse_status(proc.stdout)
+    if (record is not None and record.get("ok") is False
+            and got[:1] != ["EVAL_FAIL"]):
+        # The status record says evaluation threw, whatever stdout says.
+        got = ["EVAL_FAIL"]
     kind = got[0] if got else ""
     if kind == "EVAL_FAIL":
         return ("OK", "")
