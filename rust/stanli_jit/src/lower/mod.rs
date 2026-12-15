@@ -1299,6 +1299,7 @@ fn build(
             fail,
             uses_adj: false,
             folds: Vec::new(),
+            bools: Default::default(),
             promo,
             body_local,
             pending: None,
@@ -2718,6 +2719,10 @@ struct Lower<'a, 'b> {
     /// While lowering a kCompensated op: the cells that it adds to and that
     /// have a compensation cell, as (start, length, compensation start).
     folds: Vec<(i64, i64, i64)>,
+    /// The condition of each `bool_f64` result, so that `nonzero` of one
+    /// tests the condition and not the double. A value's condition is
+    /// defined before it, so it dominates every use of the value.
+    bools: HashMap<Value, Value>,
     promo: std::rc::Rc<Promo>,
     /// Promoted scalar slots that never cross the function boundary (a
     /// `ROLE_FWDBWD` function whose whole body is one scope): initialized to
@@ -3577,9 +3582,15 @@ impl<'a, 'b> Lower<'a, 'b> {
     fn bool_f64(&mut self, c: Value) -> Value {
         let one = self.fconst(1.0);
         let zero = self.fconst(0.0);
-        self.b.ins().select(c, one, zero)
+        let r = self.b.ins().select(c, one, zero);
+        self.bools.insert(r, c);
+        r
     }
+    /// x != 0.0 as an i8 condition.
     fn nonzero(&mut self, x: Value) -> Value {
+        if let Some(&c) = self.bools.get(&x) {
+            return c;
+        }
         let z = self.fconst(0.0);
         self.b.ins().fcmp(FloatCC::NotEqual, x, z)
     }
