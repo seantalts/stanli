@@ -535,6 +535,27 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/executor_pool.cpp
   runtime/src/data.cpp
   runtime/src/data_var_context.cpp)
+# On Linux x86-64 GCC, align the loops of the elementwise and matrix kernels to
+# 32 bytes. Their hot loops are short (a copy, scale or add of 20 to 30 bytes in
+# add_diag and mul), and how fast they run depended on where the linker put
+# them. After a commit that changed none of them (#847), s2_sar ran the same
+# instructions per gradient 15% slower on an i9-13900K: the cycles that it
+# lost were in add_diag_fwd, add_diag_bwd and mul_fwd, and most of them were
+# cycles in which the front end delivered no uops. The flag brought it back.
+# Aligning to 64 bytes fixed s2_sar too, but slowed some of the smallest
+# models by 5% to 17%. Aligning every kernel file to 32 bytes left s2_sar
+# 4% slow.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND
+   CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag(-falign-loops=32 STANLI_HAVE_ALIGN_LOOPS)
+  if(STANLI_HAVE_ALIGN_LOOPS)
+    set_property(SOURCE runtime/kernels/elementwise.cpp
+                        runtime/kernels/matrix_fns.cpp
+                 APPEND PROPERTY COMPILE_OPTIONS -falign-loops=32)
+  endif()
+endif()
 # StanLIR IR, passes, verifier, AD, interpreter, JIT runner and MIR lowering
 # live in their own object library so pure IR unit tests and StanLIR-only
 # rebuilds do not compile heavy Stan Math kernel translation units.
