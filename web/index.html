@@ -1494,6 +1494,8 @@ async function runNutsPathfinder(opts, nChains, seed, compiled, tWall) {
         `${msText(performance.now() - t0)} elapsed`;
   }, 200);
   // The clock stops however the run ends: done, stopped, or failed.
+  // `over` keeps a Pathfinder result that lands after that from drawing.
+  let over = false;
   try {
     const pfHandler = liveHandler(pfLive, progress, redrawPath);
     const nutsHandler = liveHandler(live, progress, redrawNuts);
@@ -1510,44 +1512,41 @@ async function runNutsPathfinder(opts, nChains, seed, compiled, tWall) {
         ...opts, code: undefined, seed: seed + c, sampler: "nuts",
         onLive: (m) => nutsHandler(c, m),
       }).then((r) => ({ w: "nuts", r })));
-    // The Pathfinder job is awaited on its own below, so a failure there
-    // would leave the chains' rejections unclaimed until the Promise.all
-    // that never runs. Claiming them here keeps the first error the one
-    // that gets reported.
-    for (const j of jobs) j.catch(() => {});
-
     // The Pathfinder half lands first and its panels settle immediately;
-    // the NUTS half keeps streaming into the same shared axes.
-    const pfJob = await jobs[0];
-    v.pf = pfJob.r.pathfinder;
-    v.pfFit = { names: pfJob.r.names, samples: pfJob.r.samples,
-                generatedStart: pfJob.r.generatedStart,
-                chains: [pfJob.r.columns] };
-    TREE = buildTree(v.pfFit.names, resultSectionStart(v.pfFit));
-    const box = filterBox();
-    if (box) sum.before(box);
-    makeView(sum, v.pfFit, "pf");
-    if (!cmpSelName || !TREE.leaf.has(cmpSelName)) cmpSelName = TREE.order[0];
-    revealName(cmpSelName);
-    const k = v.pf.khat;
-    const elbo = v.pf.selectedElbo;
-    cols.pathfinder.querySelector(".times").innerHTML =
-        `${msText(v.pf.elapsedMs)} total · ` +
-        (Number.isFinite(k)
-            ? `<span class="khat ${khatClass(k)}">` +
-              `k&#770; ${k.toFixed(2)}</span>`
-            : `k&#770; n/a`) +
-        ` · ELBO ${Number.isFinite(elbo) ? elbo.toPrecision(4) : "n/a"} ` +
-        `at iterate ${v.pf.selectedIter}`;
-    cols.pathfinder.querySelector(".times").insertAdjacentHTML("afterend",
-        `<div class="cap">k&#770; &gt; 0.7: importance weights unreliable, ` +
-        `draws should not be trusted. A small k&#770; says the weights are ` +
-        `stable, never that the approximation covers the posterior.</div>`);
-    drawPath(cols.pathfinder.querySelector(".cpath"), pfLive.path,
-             [v.pf.selectedIter], cols.pathfinder.querySelector(".cpathcap"));
-    pfPaint();
-
-    const done = await Promise.all(jobs);
+    // the NUTS half keeps streaming into the same shared axes. Nothing
+    // waits on Pathfinder alone: a chain that fails while Pathfinder still
+    // runs ends the run at once, and the caller then stops every job.
+    const pfShown = jobs[0].then((pfJob) => {
+      if (over || opts.signal?.aborted) return;
+      v.pf = pfJob.r.pathfinder;
+      v.pfFit = { names: pfJob.r.names, samples: pfJob.r.samples,
+                  generatedStart: pfJob.r.generatedStart,
+                  chains: [pfJob.r.columns] };
+      TREE = buildTree(v.pfFit.names, resultSectionStart(v.pfFit));
+      const box = filterBox();
+      if (box) sum.before(box);
+      makeView(sum, v.pfFit, "pf");
+      if (!cmpSelName || !TREE.leaf.has(cmpSelName)) cmpSelName = TREE.order[0];
+      revealName(cmpSelName);
+      const k = v.pf.khat;
+      const elbo = v.pf.selectedElbo;
+      cols.pathfinder.querySelector(".times").innerHTML =
+          `${msText(v.pf.elapsedMs)} total · ` +
+          (Number.isFinite(k)
+              ? `<span class="khat ${khatClass(k)}">` +
+                `k&#770; ${k.toFixed(2)}</span>`
+              : `k&#770; n/a`) +
+          ` · ELBO ${Number.isFinite(elbo) ? elbo.toPrecision(4) : "n/a"} ` +
+          `at iterate ${v.pf.selectedIter}`;
+      cols.pathfinder.querySelector(".times").insertAdjacentHTML("afterend",
+          `<div class="cap">k&#770; &gt; 0.7: importance weights unreliable, ` +
+          `draws should not be trusted. A small k&#770; says the weights are ` +
+          `stable, never that the approximation covers the posterior.</div>`);
+      drawPath(cols.pathfinder.querySelector(".cpath"), pfLive.path,
+               [v.pf.selectedIter], cols.pathfinder.querySelector(".cpathcap"));
+      pfPaint();
+    });
+    const [done] = await Promise.all([Promise.all(jobs), pfShown]);
     clearInterval(clock);
     const rs = done.filter((d) => d.w === "nuts").map((d) => d.r);
     const ms = { lower: 0, sample: 0 };
@@ -1569,6 +1568,7 @@ async function runNutsPathfinder(opts, nChains, seed, compiled, tWall) {
         `Click a row or use the arrow keys to compare that parameter`;
     pfPaint();
   } finally {
+    over = true;
     clearInterval(clock);
   }
 }

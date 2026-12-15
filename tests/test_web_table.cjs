@@ -1,5 +1,6 @@
 // The demo page's results table: how sorting orders the parameter tree
-// and how the filter matches and counts. The functions come out of the
+// and how the filter matches and counts, and how a NUTS-and-Pathfinder
+// run ends when one of its jobs fails. The functions come out of the
 // page's own module script by name, so this checks the code that ships,
 // with no browser and no wasm build.
 //
@@ -19,7 +20,8 @@ const script = /<script type="module">\n([\s\S]*?)\n<\/script>/.exec(page)[1];
 // top-level const runs to its first line that ends in ";".
 function extract(name) {
   const lines = script.split("\n");
-  const fn = lines.findIndex((l) => l.startsWith(`function ${name}(`));
+  const fn = lines.findIndex((l) => l.startsWith(`function ${name}(`) ||
+      l.startsWith(`async function ${name}(`));
   const k = fn >= 0 ? fn
       : lines.findIndex((l) => l.startsWith(`const ${name} =`));
   assert.ok(k >= 0, `web/index.html has no top-level ${name}`);
@@ -162,4 +164,137 @@ assert.equal(filterCount(2, 5), "2 of 5 variables");
 assert.equal(filterCount(1, 1), "1 of 1 variable");
 assert.equal(filterCount(0, 5), "no variable matches");
 
-console.log("test_web_table: ok");
+// runNutsPathfinder: a NUTS chain that fails while Pathfinder still runs
+// ends the run at once. The run's promise rejects, the elapsed-time clock
+// stops, and the caller's abort reaches Pathfinder and the other chains.
+// A Pathfinder result that arrives after that draws nothing.
+function nutsPathfinderContext({ pathfinderIgnoresAbort = false } = {}) {
+  const el = new Proxy({}, {
+    get: (t, k) => (k in t ? t[k] : k === "querySelector" ? () => el
+                    : typeof k === "string" ? () => {} : undefined),
+    set: (t, k, x) => { t[k] = x; return true; },
+  });
+  const c = {
+    timers: new Set(), nextTimer: 1, cleared: [], jobs: [], drawn: 0,
+    document: { createElement: () => el }, $: () => el, performance: {
+      now: () => 0 },
+    setInterval() { const id = c.nextTimer++; c.timers.add(id); return id; },
+    clearInterval(id) { c.cleared.push(id); c.timers.delete(id); },
+    cmpCol: () => el, pfCol: () => el, throttled: (fn) => fn,
+    newLive: () => ({ drawn: [], warm: [], path: [[]] }),
+    liveHandler: () => () => {},
+    // A job settles only when the test says so, or rejects when its
+    // signal aborts, as a cancelled worker call does. With
+    // pathfinderIgnoresAbort, Pathfinder's job ignores the abort.
+    sample(o) {
+      const job = { sampler: o.sampler, seed: o.seed, settled: false };
+      job.promise = new Promise((resolve, reject) => {
+        job.resolve = (r) => { job.settled = true; resolve(r); };
+        job.reject = (e) => { job.settled = true; reject(e); };
+        if (pathfinderIgnoresAbort && o.sampler === "pathfinder") return;
+        o.signal.addEventListener("abort", () => job.reject(
+            Object.assign(new Error("aborted"), { name: "AbortError" })));
+      });
+      c.jobs.push(job);
+      return job.promise;
+    },
+    buildTree: () => ({ leaf: new Set(["x"]), order: ["x"] }),
+    resultSectionStart: () => 1, filterBox: () => null,
+    makeView: () => { ++c.drawn; }, revealName() {}, drawPath() {},
+    pfPaint() {}, liveTrace() {}, showDiagnostics() {}, minEssLater() {},
+    completedFit: async () => ({}),
+    cmpMode: null, pfView: null, TREE: null, cmpSelName: null,
+    cmpFits: null, SAMPLER_LABEL: { nuts: "NUTS" },
+  };
+  vm.createContext(c);
+  vm.runInContext(["msText", "khatClass", "runNutsPathfinder"].map(extract)
+                      .join("\n") + "\nthis.run = runNutsPathfinder;", c);
+  return c;
+}
+// The way the page calls it: the caller aborts the run in its finally.
+function startRun(c) {
+  const ctl = new AbortController();
+  const opts = { warmup: 10, samples: 10, signal: ctl.signal };
+  const p = (async () => {
+    try {
+      await c.run(opts, 2, 1, { ms: { stanc: 0 } }, 0);
+    } finally {
+      ctl.abort();
+    }
+  })();
+  return { ctl, p };
+}
+const pfResult = { names: ["x"], samples: 1,
+                   generatedStart: 1, columns: {},
+                   pathfinder: { elapsedMs: 5, khat: 0.2, selectedElbo: -1,
+                                 selectedIter: 3 } };
+const nutsResult = { ms: { lower: 1, sample: 2 } };
+const tick = () => new Promise((r) => setTimeout(r, 0));
+const state = (p) => Promise.race([
+  p.then(() => "resolved", () => "rejected"),
+  tick().then(() => "pending"),
+]);
+
+let completed = false;
+process.on("beforeExit", () => {
+  if (!completed) {
+    console.error("test_web_table: exited before the test finished");
+    process.exit(1);
+  }
+});
+(async () => {
+  {
+    const c = nutsPathfinderContext();
+    const { ctl, p } = startRun(c);
+    p.catch(() => {});
+    assert.deepEqual(c.jobs.map((j) => j.sampler),
+                     ["pathfinder", "nuts", "nuts"]);
+    assert.equal(c.timers.size, 1);
+    const [clock] = c.timers;
+    c.jobs[1].reject(new Error("chain 1 failed"));
+    assert.equal(await state(p), "rejected");
+    await assert.rejects(p, /chain 1 failed/);
+    assert.ok(ctl.signal.aborted, "the caller aborts the other jobs");
+    assert.ok(c.jobs.every((j) => j.settled),
+              "Pathfinder and the other chain are cancelled");
+    assert.ok(c.cleared.includes(clock), "the clock stops");
+    assert.equal(c.timers.size, 0);
+    assert.equal(c.drawn, 0, "Pathfinder drew nothing");
+  }
+  {
+    // A Pathfinder reply that was already on its way when the run ended
+    // still arrives, and draws nothing.
+    const c = nutsPathfinderContext({ pathfinderIgnoresAbort: true });
+    const { p } = startRun(c);
+    p.catch(() => {});
+    c.jobs[2].reject(new Error("chain 2 failed"));
+    await assert.rejects(p, /chain 2 failed/);
+    assert.ok(!c.jobs[0].settled);
+    c.jobs[0].resolve(pfResult);
+    await tick();
+    assert.equal(c.drawn, 0);
+    assert.equal(c.timers.size, 0);
+  }
+  {
+    // A run that succeeds draws Pathfinder as soon as it lands, while the
+    // chains still run, and then finishes with the chains.
+    const c = nutsPathfinderContext();
+    const { ctl, p } = startRun(c);
+    c.jobs[0].resolve(pfResult);
+    assert.equal(await state(p), "pending");
+    assert.equal(c.drawn, 1);
+    assert.equal(c.timers.size, 1, "the clock runs until NUTS is done");
+    c.jobs[1].resolve(nutsResult);
+    c.jobs[2].resolve(nutsResult);
+    await p;
+    assert.equal(c.drawn, 1);
+    assert.equal(c.timers.size, 0);
+    assert.ok(ctl.signal.aborted);
+    assert.ok(c.cmpFits && c.cmpFits.pathfinder, "both fits are kept");
+  }
+  completed = true;
+  console.log("test_web_table: ok");
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
