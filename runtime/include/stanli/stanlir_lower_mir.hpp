@@ -329,11 +329,15 @@ struct MirIslandOptions {
 // The StanLIR passes that a whole-model program runs before reverse AD
 // (lower_mir_model), in order: per-trip data tables, run_stanlir_passes,
 // GLM gather fusion, and the interpreter's loop vectorization.
+struct UniqueRowStats;
+
 struct ModelPasses {
   bool enabled = true;
   bool vectorize_for_interp = false;
-  // pass_unique_rows (stanlir_unique_row.hpp).
+  // pass_unique_rows (stanlir_unique_row.hpp), and where it counts its
+  // rewrites (may be null).
   bool unique_rows = true;
+  UniqueRowStats* unique_row_stats = nullptr;
   // STANLI_DUMP_PASSES-style hook: called with each stage's name after it
   // runs (may be empty).
   std::function<void(const char*, const Module&, uint32_t)> after_stage;

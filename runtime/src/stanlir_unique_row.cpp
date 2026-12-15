@@ -98,6 +98,7 @@ struct Term {
   OpId op;  // the density or GLM call
   Family family = Family::Normal;
   bool glm = false;
+  bool scalar_y = false;  // a GLM's outcome is one value shared by every row
   DensityMode mode;
   int64_t N = 0;
   ValueId sigma;  // normal: the scale
@@ -420,6 +421,7 @@ class UniqueRows {
     }
     const int64_t groups = t->family == Family::BinomialLogit ? 2 : 1;
     if (L.n_outcomes != groups * t->N) return false;
+    t->scalar_y = L.scalar_outcome(0);
     t->y.assign(L.outcomes, L.outcomes + t->N);
     if (groups == 2) t->trials.assign(L.outcomes + t->N, L.outcomes + 2 * t->N);
     return true;
@@ -441,15 +443,16 @@ class UniqueRows {
     return r;
   }
 
-  // X_u * beta: the design's distinct rows (column-major) times beta.
+  // X_u * beta: the design's distinct rows (column-major), each entry
+  // times the power of two `scale`, times beta.
   ValueId product_u(Builder& b, ValueId X, ValueId beta, int64_t N, int64_t P,
-                    const RowGroups& g) {
+                    const RowGroups& g, double scale) {
     const double* x = values(X);
     const int64_t U = g.count();
     std::vector<double> xu((size_t)(U * P));
     for (int64_t k = 0; k < P; ++k)
       for (int64_t u = 0; u < U; ++u)
-        xu[(size_t)(k * U + u)] = x[k * N + g.first[(size_t)u]];
+        xu[(size_t)(k * U + u)] = scale * x[k * N + g.first[(size_t)u]];
     const ValueId Xu = data_vec(b, xu);
     KernelSite site;
     if (!bind_kernel_site(OP_MATVEC, 0, {U * P, P}, U, {(int32_t)U, (int32_t)P},
@@ -500,24 +503,28 @@ class UniqueRows {
     return r;
   }
 
-  // A normal term's centred statistics, as data vectors over the groups,
-  // from double-double sums: the count n, the mean ybar, twice the residual
-  // d = sum(y - ybar) of its rounding, and S = sum((y - ybar)^2). Then
+  // A normal term's centred statistics per group, from double-double
+  // sums: the count n, the mean ybar, twice the residual d = sum(y - ybar)
+  // of its rounding, and the square root of S = sum((y - ybar)^2). Then
   // sum((y - eta)^2) = S + r (2 d + n r) with r = ybar - eta, which does
-  // not cancel the way sum(y^2) - 2 eta sum(y) + n eta^2 does.
-  struct NormalStats {
-    ValueId n, ybar, twod, S;
+  // not cancel the way sum(y^2) - 2 eta sum(y) + n eta^2 does. Nothing when
+  // a statistic is not finite.
+  struct NormalData {
+    std::vector<double> n, ybar, twod, root_s;
   };
-  NormalStats normal_stats(Builder& b, const Term& t, const RowGroups& g) {
+  std::optional<NormalData> normal_data(const Term& t,
+                                        const RowGroups& g) const {
     const int64_t U = g.count();
     const Sums z = sums(t, g);
-    std::vector<double> ybar((size_t)U), twod((size_t)U), S((size_t)U);
+    NormalData r{z.cnt, std::vector<double>((size_t)U),
+                 std::vector<double>((size_t)U),
+                 std::vector<double>((size_t)U)};
     for (int64_t u = 0; u < U; ++u)
-      ybar[(size_t)u] = z.sy[(size_t)u] / z.cnt[(size_t)u];
+      r.ybar[(size_t)u] = z.sy[(size_t)u] / z.cnt[(size_t)u];
     std::vector<CompSum> ds((size_t)U), ss((size_t)U);
     for (int64_t n = 0; n < t.N; ++n) {
       const size_t u = (size_t)g.group_of[(size_t)n];
-      const double a = t.y[(size_t)n], c = -ybar[u];
+      const double a = t.y[(size_t)n], c = -r.ybar[u];
       const double e = a + c, bb = e - a;
       const double err = (a - (e - bb)) + (c - bb);
       ds[u].add(e);
@@ -529,27 +536,43 @@ class UniqueRows {
       ss[u].add(err * err);
     }
     for (int64_t u = 0; u < U; ++u) {
-      twod[(size_t)u] = 2.0 * ds[(size_t)u].value();
-      S[(size_t)u] = ss[(size_t)u].value();
+      r.twod[(size_t)u] = 2.0 * ds[(size_t)u].value();
+      r.root_s[(size_t)u] = std::sqrt(std::max(0.0, ss[(size_t)u].value()));
+      if (!std::isfinite(r.ybar[(size_t)u]) ||
+          !std::isfinite(r.twod[(size_t)u]) ||
+          !std::isfinite(r.root_s[(size_t)u]))
+        return std::nullopt;
     }
-    return {data_vec(b, z.cnt), data_vec(b, ybar), data_vec(b, twod),
-            data_vec(b, S)};
+    return r;
+  }
+  struct NormalStats {
+    ValueId n, ybar, twod, root_s;
+  };
+  NormalStats normal_stats(Builder& b, const NormalData& d) {
+    return {data_vec(b, d.n), data_vec(b, d.ybar), data_vec(b, d.twod),
+            data_vec(b, d.root_s)};
   }
 
-  // -sum((y - eta)^2) / (2 sigma^2) over the groups.
-  ValueId normal_quadratic(Builder& b, const NormalStats& ns, ValueId eta,
-                           ValueId sigma) {
-    const ValueId r = b.binary(BinaryOp::Sub, ns.ybar, eta);
+  // sum(((y - eta) / sigma)^2) over the groups, from the residuals
+  // r = ybar - eta: each statistic is scaled by 1 / sigma before it is
+  // squared, as normal_id_glm scales its residuals, so neither sigma^2 nor
+  // S needs to be finite on its own.
+  ValueId normal_sum_sq(Builder& b, const NormalStats& ns, ValueId r,
+                        ValueId sigma) {
+    const ValueId inv =
+        b.binary(BinaryOp::Div, b.constant(1.0), sigma, kDivSafeGrouping);
+    const ValueId z = b.binary(BinaryOp::Mul, r, inv);
+    const ValueId a = b.binary(BinaryOp::Mul, ns.root_s, inv);
     const ValueId w =
-        b.binary(BinaryOp::Add, ns.twod, b.binary(BinaryOp::Mul, ns.n, r));
-    const ValueId q =
-        b.binary(BinaryOp::Add, ns.S, b.binary(BinaryOp::Mul, r, w));
-    const ValueId Q = b.reduce(ReduceOp::Sum, q);
-    return b.binary(BinaryOp::Div, b.binary(BinaryOp::Mul, Q, b.constant(-0.5)),
-                    b.unary(UnaryOp::Square, sigma), kDivSafeGrouping);
+        b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, ns.twod, inv),
+                 b.binary(BinaryOp::Mul, ns.n, z));
+    const ValueId q = b.binary(BinaryOp::Add, b.unary(UnaryOp::Square, a),
+                               b.binary(BinaryOp::Mul, z, w));
+    return b.reduce(ReduceOp::Sum, q);
   }
 
-  // The term's log density over the distinct predictors eta.
+  // The term's log density over the distinct predictors eta (for normal,
+  // the residuals r = ybar - eta).
   ValueId collapsed(Builder& b, const Term& t, ValueId eta, const RowGroups& g,
                     const NormalStats& ns) {
     const int64_t U = g.count(), N = t.N;
@@ -559,7 +582,8 @@ class UniqueRows {
     const std::vector<double>& sy = z.sy;
     switch (t.family) {
       case Family::Normal: {
-        ValueId lp = normal_quadratic(b, ns, eta, t.sigma);
+        ValueId lp = b.binary(BinaryOp::Mul, normal_sum_sq(b, ns, eta, t.sigma),
+                              b.constant(-0.5));
         if (!propto || t.sigma_active)
           lp = b.binary(BinaryOp::Add, lp,
                         b.binary(BinaryOp::Mul, b.constant(-(double)N),
@@ -612,8 +636,13 @@ class UniqueRows {
                      b.unary(UnaryOp::Exp, eta)));
         ValueId lp = b.reduce(ReduceOp::Sum, term);
         if (!propto) {
+          // poisson_log_glm subtracts lgamma(y + 1) once for a scalar y;
+          // poisson_log, and the GLM for a vector y, once per row.
           CompSum lg;
-          for (double y : t.y) lg.add(stan::math::lgamma(y + 1.0));
+          if (t.glm && t.scalar_y)
+            lg.add(stan::math::lgamma(t.y[0] + 1.0));
+          else
+            for (double y : t.y) lg.add(stan::math::lgamma(y + 1.0));
           lp = b.binary(BinaryOp::Add, lp, b.constant(-lg.value()));
         }
         return lp;
@@ -622,28 +651,36 @@ class UniqueRows {
     throw std::logic_error("pass_unique_rows: unknown family");
   }
 
-  // Whether every element of eta is finite and, for a normal term, the
-  // scale is positive and finite and the scaled sum of squares does not
-  // overflow. Then the original term raises no error and has the collapsed
-  // value to rounding. Otherwise the original runs and decides between an
-  // error and a non-finite value: normal_id_glm rejects where its sum of
-  // squares overflows, where normal_lpdf gives -inf. The guard's values
+  // Whether the collapsed term may run. For a normal term, `eta` holds the
+  // residuals ybar - eta: the scale must be positive and finite and
+  // the sum of squared scaled residuals below 2^1023, checked before it is
+  // halved. Near the overflow the per-row sum may round the other way, so
+  // there the original decides: normal_id_glm rejects where its sum of
+  // squares overflows, where normal_lpdf gives -inf. For the other
+  // families every predictor must be finite. Otherwise the original runs,
+  // so its errors and non-finite results stay the same. The guard's values
   // reach no target, so the reverse pass has no pullback for them; the
   // collapsed term's own ops stay inside the branch, so that their
   // pullbacks never run, with a zero adjoint, when the fallback is taken.
   ValueId guard(Builder& b, const Term& t, ValueId eta, const NormalStats& ns) {
+    if (t.family == Family::Normal) {
+      const ValueId inf = b.constant(std::numeric_limits<double>::infinity());
+      const ValueId pos = b.cmp(CmpOp::Gt, t.sigma, b.constant(0.0));
+      const ValueId bounded = b.cmp(CmpOp::Lt, t.sigma, inf);
+      const ValueId sum_ok = b.cmp(
+          CmpOp::Lt, normal_sum_sq(b, ns, eta, t.sigma), b.constant(0x1p1023));
+      return b.binary(BinaryOp::And, sum_ok,
+                      b.binary(BinaryOp::And, pos, bounded));
+    }
+    return all_finite_ir(b, eta);
+  }
+
+  // Whether every element of v is finite (false for a NaN).
+  static ValueId all_finite_ir(Builder& b, ValueId v) {
     const ValueId inf = b.constant(std::numeric_limits<double>::infinity());
-    const ValueId fin = b.cmp(CmpOp::Lt, b.unary(UnaryOp::Fabs, eta), inf);
-    const ValueId ok =
-        b.cmp(CmpOp::Eq, b.reduce(ReduceOp::Min, b.cast(CastOp::ToF64, fin)),
-              b.constant(1.0));
-    if (t.family != Family::Normal) return ok;
-    const ValueId pos = b.cmp(CmpOp::Gt, t.sigma, b.constant(0.0));
-    const ValueId bounded = b.cmp(CmpOp::Lt, t.sigma, inf);
-    const ValueId quad = normal_quadratic(b, ns, eta, t.sigma);
-    const ValueId sum_ok = b.cmp(CmpOp::Lt, b.unary(UnaryOp::Fabs, quad), inf);
-    return b.binary(BinaryOp::And, b.binary(BinaryOp::And, ok, sum_ok),
-                    b.binary(BinaryOp::And, pos, bounded));
+    const ValueId fin = b.cmp(CmpOp::Lt, b.unary(UnaryOp::Fabs, v), inf);
+    return b.cmp(CmpOp::Eq, b.reduce(ReduceOp::Min, b.cast(CastOp::ToF64, fin)),
+                 b.constant(1.0));
   }
 
   // Replaces the ops of region r: `drop` goes, and `at` becomes `with`.
@@ -665,23 +702,33 @@ class UniqueRows {
     // U = N / 2 ran 11% slower; a poisson GLM with U = N / 4 ran faster.
     const std::optional<RowGroups> g = group_rows(t.key, t.N, t.N / 4);
     if (!g) return false;
+    const bool normal = t.family == Family::Normal;
+    std::optional<NormalData> nd;
+    if (normal && !(nd = normal_data(t, *g))) return false;
     const RegionId home = region_of_[t.op.v];
     const RegionId tmp{(uint32_t)m_.regions.size()};
     m_.regions.emplace_back();
     Builder b(m_);
     b.set_region(tmp);
-    const ValueId pu = product_u(b, t.X, t.beta, t.N, t.P, *g);
+    const ValueId pu = product_u(b, t.X, t.beta, t.N, t.P, *g, 1.0);
+    NormalStats ns;
+    if (normal) ns = normal_stats(b, *nd);
+    // The predictor, or for normal the residual. A GLM's residual keeps
+    // normal_id_glm's order, (y - X * beta) - alpha, so that an intercept
+    // small next to X * beta is not rounded away; the vector form's
+    // residual is y - mu, as normal_lpdf forms it.
     ValueId eta;
     if (!t.glm) {
       eta = rebuild(b, t.mu, t, pu, *g);
-    } else if (len(t.alpha) == 1) {
-      eta = b.binary(BinaryOp::Add, pu, t.alpha);
+      if (normal) eta = b.binary(BinaryOp::Sub, ns.ybar, eta);
     } else {
-      eta = b.binary(BinaryOp::Add, pu,
-                     data_vec(b, restrict(values(t.alpha), *g)));
+      const ValueId alpha = len(t.alpha) == 1
+                                ? t.alpha
+                                : data_vec(b, restrict(values(t.alpha), *g));
+      eta = normal ? b.binary(BinaryOp::Sub,
+                              b.binary(BinaryOp::Sub, ns.ybar, pu), alpha)
+                   : b.binary(BinaryOp::Add, pu, alpha);
     }
-    NormalStats ns;
-    if (t.family == Family::Normal) ns = normal_stats(b, t, *g);
     const ValueId ok = guard(b, t, eta, ns);
     const RegionId rt{(uint32_t)m_.regions.size()};
     const RegionId re{rt.v + 1};
@@ -724,29 +771,70 @@ class UniqueRows {
     if (!all_finite(X, N * P)) return false;
     std::vector<const double*> key;
     for (int64_t k = 0; k < P; ++k) key.push_back(X + k * N);
-    // A gather back to N rows costs about one multiply-add per row: take
+    // A gather back to N rows, and its scaling below, costs about one
+    // multiply-add per row: take
     // the rewrite when it halves the work, 2 * (U * P + N) <= N * P, or
     // when one row is all there is.
     const int64_t max_u = std::max<int64_t>(1, (N * P / 2 - N) / P);
     const std::optional<RowGroups> g = group_rows(key, N, max_u);
     if (!g) return false;
     const int64_t U = g->count();
+    // The reverse pass of the gather adds a group's row adjoints before it
+    // multiplies by X_u, and that sum can overflow where every product of
+    // an entry and an adjoint that the original adds is finite (entries of
+    // 1e-300 under row adjoints of 1e308). So X_u holds X times s, a power
+    // of two above the largest group's count, and the gathered product is
+    // multiplied by 1 / s: the reverse pass divides each row adjoint by s
+    // before the sum, and a sum of fewer than s of them stays finite.
+    // Scaling X_u and the forward values by a power of two is exact, and
+    // where s * X_u * beta is not finite the original product runs instead.
+    // Dividing an adjoint by s rounds it only when the quotient is
+    // subnormal, by at most 2^-1075, so the gradient moves by at most
+    // N * s * max|x| * 2^-1075; the rewrite needs s * max|x| <= 2^52,
+    // which keeps that under N * 2^-1023.
+    std::vector<int64_t> cnt((size_t)U, 0);
+    for (int32_t u : g->group_of) ++cnt[(size_t)u];
+    const int64_t most = *std::max_element(cnt.begin(), cnt.end());
+    double scale = 2.0;
+    while (scale <= (double)most) scale *= 2.0;
+    double xmax = 0.0;
+    for (int64_t k = 0; k < N * P; ++k) xmax = std::max(xmax, std::fabs(X[k]));
+    if (xmax * scale > 0x1p52) return false;
     const RegionId tmp{(uint32_t)m_.regions.size()};
     m_.regions.emplace_back();
     Builder b(m_);
     b.set_region(tmp);
-    const ValueId pu = product_u(b, m_.in(op, 0), m_.in(op, 1), N, P, *g);
+    const ValueId pu =
+        product_u(b, m_.in(op, 0), m_.in(op, 1), N, P, *g, scale);
+    const ValueId ok = all_finite_ir(b, pu);
+    const RegionId rt{(uint32_t)m_.regions.size()};
+    const RegionId re{rt.v + 1};
+    m_.regions.emplace_back();
+    m_.regions.emplace_back();
     const ValueId out = m_.out(op, 0);
+    b.set_region(rt);
+    const ValueId wide = b.new_value(m_.type(out));
     if (U == 1) {
       const ValueId e = b.extract(pu, {b.constant_i32(0)});
-      b.emit(OpKind::Broadcast, 0, {e}, {out});
+      b.emit(OpKind::Broadcast, 0, {e}, {wide});
     } else {
       const ValueId idx = b.constant_ivec(g->group_of);
-      b.emit(OpKind::Gather, 0, {pu, idx}, {out}, 0, 0, kMayThrow);
+      b.emit(OpKind::Gather, 0, {pu, idx}, {wide}, 0, 0, kMayThrow);
     }
+    b.emit(OpKind::Yield, 0,
+           {b.binary(BinaryOp::Mul, wide, b.constant(1.0 / scale))}, {});
+    // The fallback: the original product.
+    const ValueId inner = b.new_value(m_.type(out));
+    m_.operands[op.first_out] = inner;
+    m_.region(re).ops = {oi};
+    b.set_region(re);
+    b.emit(OpKind::Yield, 0, {inner}, {});
+    b.set_region(tmp);
+    b.emit(OpKind::If, 0, {ok}, {out}, 0, 0, 0, 2, rt);
     std::vector<OpId> with = std::move(m_.region(tmp).ops);
     m_.region(tmp).ops.clear();
     splice(region_of_[oi.v], oi, {}, with);
+    fallback_.insert(re.v);
     if (debug_env("STANLI_UNIQUE_ROW_DIAG"))
       emit_diagnosticf("[unique_rows] product N=%lld P=%lld U=%lld",
                        (long long)N, (long long)P, (long long)U);

@@ -519,6 +519,7 @@ class DirectHost {
     // than it runs the scalar loop, so every build vectorizes.
     mp.vectorize_for_interp = true;
     mp.unique_rows = lo_.compile_options.unique_rows;
+    mp.unique_row_stats = lo_.compile_options.unique_row_stats;
     return mp;
   }
 

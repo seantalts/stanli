@@ -136,7 +136,10 @@ struct Eval {
 struct Compiled {
   std::optional<Executor> ex;
   int64_t matvec_rows = -1;  // the shortest OP_MATVEC output
-  std::string wasm_error;    // why the WebAssembly emitter declined
+  // The terms that pass_unique_rows collapsed and the products that it
+  // deduplicated.
+  int collapsed = 0, deduplicated = 0;
+  std::string wasm_error;  // why the WebAssembly emitter declined
 };
 
 Compiled compile(const std::string& mir, const std::string& data,
@@ -144,12 +147,16 @@ Compiled compile(const std::string& mir, const std::string& data,
   JitEnv env(mode);
   CompileOptions o;
   o.unique_rows = unique_rows;
+  ir::UniqueRowStats stats;
+  o.unique_row_stats = &stats;
   CompiledModel cm = compile_model(mir, DataMap::from_json(data), 1, o);
   Compiled c;
   for (const ir::KernelSite& s : cm.program.program->module->sites)
     if (s.opcode == OP_MATVEC &&
         (c.matvec_rows < 0 || s.out_len < c.matvec_rows))
       c.matvec_rows = s.out_len;
+  c.collapsed = stats.terms_collapsed;
+  c.deduplicated = stats.products_deduplicated;
   const ir::WasmEmitResult w = ir::emit_stanlir_wasm(*cm.program.program);
   if (!w.ok || w.wasm_bytes.empty())
     c.wasm_error = w.reason.empty() ? "no bytes" : w.reason;
@@ -388,7 +395,8 @@ void check_family(const std::string& family, bool glm, const std::string& fn,
       what + ": the collapsed program emits as WebAssembly: " + on_i.wasm_error,
       on_i.wasm_error.empty());
   expect_true(what + ": the term is collapsed",
-              on_i.matvec_rows > 0 && on_i.matvec_rows * 4 <= N);
+              on_i.matvec_rows > 0 && on_i.matvec_rows * 4 <= N &&
+                  on_i.collapsed == 1 && on_i.deduplicated == 0);
   int k = 0;
   for (const std::vector<double>& q : points(K, family == "normal")) {
     const std::string at = what + " point " + std::to_string(k++);
@@ -442,8 +450,9 @@ void test_out_of_support() {
       data.replace(at, data.find_first_of(",]", at) - at, c.bad);
       Compiled off = compile(mir, data, false, JitEnv::Interp);
       Compiled on = compile(mir, data, true, JitEnv::Interp);
-      expect_true(what + ": not collapsed",
-                  on.matvec_rows < 0 || on.matvec_rows == 200);
+      expect_true(
+          what + ": not collapsed",
+          (on.matvec_rows < 0 || on.matvec_rows == 200) && on.collapsed == 0);
       const std::vector<double> q{0.2, -0.1, 0.3};
       const Eval want = eval(*off.ex, q), got = eval(*on.ex, q);
       expect_true(what + ": rejects", !want.error.empty());
@@ -483,7 +492,9 @@ void test_group_limit() {
     Compiled off_c = compile(mir, data, false, JitEnv::Interp);
     Compiled on = compile(mir, data, true, JitEnv::Interp);
     expect_true(what + (N == 64 ? ": collapsed" : ": not collapsed"),
-                N == 64 ? on.matvec_rows == 16 : on.matvec_rows != 16);
+                N == 64 ? on.matvec_rows == 16 && on.collapsed == 1 &&
+                              on.deduplicated == 0
+                        : on.matvec_rows != 16 && on.collapsed == 0);
     const std::vector<double> q{0.2, -0.1, 0.3};
     agree(what, eval(*on.ex, q), eval(*off_c.ex, q));
   }
@@ -536,6 +547,10 @@ void test_products() {
     expect_true(
         what + ": the product has " + std::to_string(c.matvec_rows) + " rows",
         on.matvec_rows == c.matvec_rows);
+    const bool deduped = c.matvec_rows != N;
+    expect_true(what + ": no term is collapsed", on.collapsed == 0);
+    expect_true(what + (deduped ? ": deduplicated" : ": not deduplicated"),
+                on.deduplicated == (deduped ? 1 : 0));
     for (const std::vector<double>& q :
          {std::vector<double>{0.1, -0.2, 0.3, 0.05, -0.1, 0.4},
           std::vector<double>{kInf, -0.2, 0.3, 0.05, -0.1, 0.4},
@@ -544,9 +559,200 @@ void test_products() {
       agree(what, got, eval(*off.ex, q));
       expect_true(what + ": interpreter and JIT give the same bits",
                   same_bits(got, eval(*on_j.ex, q)));
+      expect_true(what + ": the JIT ran",
+                  !ir::jit_available() || on_j.ex->runs_native());
       expect_true(what + ": a second gradient gives the same bits",
                   same_bits(got, eval(*on.ex, q)));
     }
+  }
+}
+
+// N rows that are all the same: X = x in each of K columns, outcomes y.
+std::string same_rows(int N, int K, double x, const std::string& y_json) {
+  std::string X = "[";
+  for (int n = 0; n < N; ++n)
+    X += (n ? "," : "") + json_reals(std::vector<double>((size_t)K, x));
+  return "{\"N\":" + std::to_string(N) + ",\"K\":" + std::to_string(K) +
+         ",\"X\":" + X +
+         "],\"off\":" + json_reals(std::vector<double>(N, 0.0)) +
+         ",\"T\":" + json_ints(std::vector<int>(N, 1)) + ",\"y\":" + y_json +
+         "}";
+}
+
+// The normal terms at the edges of the range of a double, on 16 equal rows
+// with X = 1, every one collapsed. Parameters are beta, alpha and sigma.
+void test_normal_range() {
+  const struct {
+    const char* what;
+    double y;
+    std::vector<double> q;
+    bool glm_rejects;  // normal_id_glm's sum of squares overflows
+  } cases[] = {
+      // ((y - eta) / sigma)^2 = 1.6e307 per row: the sum overflows, which
+      // the guard must see before it halves the sum.
+      {"y = 1e153, sigma = 0.25", 1e153, {0.0, 0.0, 0.25}, true},
+      // y - X * beta = 0 exactly, and then the intercept: forming
+      // X * beta + alpha first would round alpha away.
+      {"y = X * beta = 1e16, alpha = 1", 1e16, {1e16, 1.0, 1.0}, false},
+      // sigma^2 overflows, (y / sigma)^2 = 1e-4 does not.
+      {"y = 1e153, sigma = 1e155", 1e153, {0.0, 0.0, 1e155}, false},
+  };
+  for (const auto& c : cases)
+    for (bool glm : {false, true})
+      for (const char* fn : {"lpdf", "lupdf"}) {
+        const std::string what =
+            std::string("normal") + (glm ? "_glm " : " ") + fn + " " + c.what;
+        const std::string mir = stanc(model("normal", glm, fn));
+        const std::string data =
+            same_rows(16, 1, 1.0, json_reals(std::vector<double>(16, c.y)));
+        Compiled off = compile(mir, data, false, JitEnv::Interp);
+        Compiled on = compile(mir, data, true, JitEnv::Interp);
+        Compiled on_j = compile(mir, data, true, JitEnv::Jit);
+        expect_true(what + ": collapsed", on.matvec_rows == 1 &&
+                                              on.collapsed == 1 &&
+                                              on.deduplicated == 0);
+        const Eval want = eval(*off.ex, c.q), got = eval(*on.ex, c.q);
+        if (glm)
+          expect_true(what + ": the original rejects iff expected",
+                      want.error.empty() != c.glm_rejects);
+        agree(what, got, want);
+        expect_true(what + ": interpreter and JIT give the same bits",
+                    same_bits(got, eval(*on_j.ex, c.q)));
+      }
+  // The values the original gives, so that a rewrite that matched a wrong
+  // original would still fail: -8 and a beta gradient of -16 (propto, with
+  // log sigma = 0), and -0.0008 - 16 log(1e155); the prior on alpha adds
+  // -alpha^2 / 2 to each.
+  const std::string mir = stanc(model("normal", true, "lupdf"));
+  Compiled on = compile(
+      mir, same_rows(16, 1, 1.0, json_reals(std::vector<double>(16, 1e16))),
+      true, JitEnv::Interp);
+  const Eval e = eval(*on.ex, {1e16, 1.0, 1.0});
+  expect_true("normal_glm y = 1e16: lp -8.5, d/dbeta -16",
+              e.error.empty() && e.lp == -8.5 && e.grad[0] == -16.0);
+  Compiled big = compile(
+      mir, same_rows(16, 1, 1.0, json_reals(std::vector<double>(16, 1e153))),
+      true, JitEnv::Interp);
+  const Eval f = eval(*big.ex, {0.0, 0.0, 1e155});
+  expect_true("normal_glm sigma = 1e155: lp -0.0008 - 16 log(sigma)",
+              f.error.empty() &&
+                  std::fabs(f.lp - (-0.0008 - 16 * std::log(1e155))) <= 1e-9);
+}
+
+// poisson_log_glm with one outcome shared by every row subtracts
+// lgamma(y + 1) once; with a vector of outcomes, once per row.
+void test_poisson_scalar_outcome() {
+  for (bool scalar : {true, false})
+    for (const char* fn : {"lpmf", "lupmf"})
+      for (bool equal_rows : {true, false}) {
+        const std::string what = std::string("poisson_glm ") +
+                                 (scalar ? "scalar y " : "vector y ") + fn +
+                                 (equal_rows ? " equal rows" : "");
+        const std::string mir =
+            stanc(std::string(kData) +
+                  "array[N] int y; int ys; }\n"
+                  "parameters { vector[K] beta; real alpha; }\n"
+                  "model { target += poisson_log_glm_" +
+                  fn + "(" + (scalar ? "ys" : "y") + " | X, alpha, beta); }\n");
+        std::string data =
+            equal_rows
+                ? same_rows(16, 2, 0.5, json_ints(std::vector<int>(16, 3)))
+                : design_data(400, 2, 3, "poisson", 5);
+        data.back() = ',';
+        data += "\"ys\":3}";
+        Compiled off = compile(mir, data, false, JitEnv::Interp);
+        Compiled on = compile(mir, data, true, JitEnv::Interp);
+        expect_true(what + ": collapsed",
+                    on.collapsed == 1 && on.deduplicated == 0);
+        for (const std::vector<double>& q :
+             {std::vector<double>{0.0, 0.0, 0.0},
+              std::vector<double>{0.3, -0.4, 0.2}}) {
+          const Eval want = eval(*off.ex, q), got = eval(*on.ex, q);
+          agree(what, got, want);
+        }
+        if (equal_rows && scalar && std::strcmp(fn, "lpmf") == 0) {
+          // eta = 0: 16 (3 * 0 - 1) - lgamma(4).
+          const Eval e = eval(*on.ex, {0.0, 0.0, 0.0});
+          expect_true(what + ": -16 - log(6)",
+                      std::fabs(e.lp - (-16.0 - std::log(6.0))) <= 1e-13);
+        }
+      }
+}
+
+// A deduplicated product whose row adjoints add up past DBL_MAX within a
+// group while every entry times its adjoint, and the gradient, is finite:
+// 16 rows of 1e-300 under adjoints of 1e308 give 1.6e9 per coefficient.
+// The mirror: X * beta within a factor of the scale of DBL_MAX, where the
+// original product runs instead. And the other end: adjoints that the scale
+// pushes below the normal range, which may round by up to
+// N * s * max|x| * 2^-1075, and an X large enough that this bound would
+// pass 2^-1023, where the product is left alone.
+void test_product_range() {
+  const std::string mir = stanc(
+      "data { int N; int K; matrix[N, K] X; vector[N] w; }\n"
+      "parameters { vector[K] beta; }\n"
+      "model { target += dot_product(w, X * beta); }\n");
+  const struct {
+    const char* what;
+    int N, K, groups;
+    double x, w, beta;
+    double grad;     // the original's last gradient entry, when it is set
+    bool deduped;    // the pass rewrites the product
+    double abs_tol;  // the bound on the change in the gradient, or 0
+  } cases[] = {
+      {"broadcast, X = 1e-300, w = 1e308", 16, 1, 1, 1e-300, 1e308, 0.5, 1.6e9,
+       true, 0},
+      {"gather, X = 1e-300, w = 1e308", 64, 4, 2, 1e-300, 1e308, 0.5, 6.4e9,
+       true, 0},
+      {"broadcast, X * beta = 1e307", 16, 1, 1, 1.0, 1e-10, 1e307, 0, true, 0},
+      {"gather, X * beta = 2e307", 64, 4, 2, 1.0, 1e-10, 5e306, 0, true, 0},
+      // 16 * 2^-1074 per coefficient, which the rewrite may round to 0.
+      {"broadcast, w = 5e-324", 16, 1, 1, 1.0, 5e-324, 0.5, 16 * 0x1p-1074,
+       true, 16 * 32 * 0x1p-1075},
+      {"gather, w = 5e-324", 64, 4, 2, 1.0, 5e-324, 0.5, 64 * 0x1p-1074, true,
+       64 * 64 * 2 * 0x1p-1075},
+      {"broadcast, X = 1e300", 16, 1, 1, 1e300, 1e-320, 0.5, 0, false, 0},
+  };
+  for (const auto& c : cases) {
+    const std::string what = std::string("product ") + c.what;
+    std::string X = "[";
+    for (int n = 0; n < c.N; ++n) {
+      std::vector<double> row((size_t)c.K, c.x);
+      row[0] *= 1 + n % c.groups;
+      X += (n ? "," : "") + json_reals(row);
+    }
+    const std::string data =
+        "{\"N\":" + std::to_string(c.N) + ",\"K\":" + std::to_string(c.K) +
+        ",\"X\":" + X + "],\"w\":" + json_reals(std::vector<double>(c.N, c.w)) +
+        "}";
+    Compiled off = compile(mir, data, false, JitEnv::Interp);
+    Compiled on = compile(mir, data, true, JitEnv::Interp);
+    Compiled on_j = compile(mir, data, true, JitEnv::Jit);
+    expect_true(what + ": the program emits as WebAssembly: " + on.wasm_error,
+                on.wasm_error.empty());
+    expect_true(what + (c.deduped ? ": deduplicated" : ": not deduplicated"),
+                c.deduped ? on.matvec_rows == c.groups &&
+                                on.deduplicated == 1 && on.collapsed == 0
+                          : on.deduplicated == 0 && on.collapsed == 0);
+    const std::vector<double> q((size_t)c.K, c.beta);
+    const Eval want = eval(*off.ex, q), got = eval(*on.ex, q);
+    if (c.abs_tol == 0) {
+      agree(what, got, want);
+    } else {
+      bool ok = got.error.empty() && want.error.empty() && got.lp == want.lp;
+      for (size_t k = 0; k < want.grad.size(); ++k)
+        ok = ok && std::fabs(got.grad[k] - want.grad[k]) <= c.abs_tol;
+      expect_true(what + ": within N * s * max|x| * 2^-1075", ok);
+    }
+    if (c.grad != 0)
+      expect_true(what + ": the original's gradient",
+                  std::fabs(want.grad.back() - c.grad) <= 1e-6 * c.grad &&
+                      std::isfinite(got.grad.back()));
+    const Eval jit = eval(*on_j.ex, q);
+    expect_true(what + ": the JIT ran",
+                !ir::jit_available() || on_j.ex->runs_native());
+    expect_true(what + ": interpreter and JIT give the same bits",
+                same_bits(got, jit));
   }
 }
 
@@ -560,6 +766,9 @@ int main() {
   test_out_of_support();
   test_group_limit();
   test_products();
+  test_normal_range();
+  test_poisson_scalar_outcome();
+  test_product_range();
   std::printf("worst relative difference: lp %.3g, gradient %.3g\n", worst_lp,
               worst_grad);
   return finish("test_stanlir_unique_row");

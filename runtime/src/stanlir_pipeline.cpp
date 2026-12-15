@@ -137,7 +137,8 @@ class ModelPipeline {
     // Before the GLM fusion, which would take the GLM calls that this
     // collapses, and before stdlib inlining, which turns the densities into
     // loops.
-    if (passes_.unique_rows && pass_unique_rows(m_, fn_) > 0)
+    if (passes_.unique_rows &&
+        pass_unique_rows(m_, fn_, passes_.unique_row_stats) > 0)
       stage("unique_rows");
     // The rows that pass_reroll_densities and the loop vectorizer batch from
     // the trips of a rating scale or partial credit model.

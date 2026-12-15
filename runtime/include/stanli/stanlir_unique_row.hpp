@@ -26,8 +26,11 @@
 //      each pass over every distinct row.
 //
 //      The rewritten term runs only when every distinct predictor is finite
-//      and, for normal, the scale is positive and finite and the quadratic
-//      term is finite. Otherwise the original term runs on all N rows, so
+//      or, for normal, when the scale is positive and finite and the sum of
+//      squared scaled residuals is below 2^1023. The normal residuals keep
+//      the original's order ((y - X * beta) - alpha for the GLM) and are
+//      scaled by 1 / sigma before they are squared, as normal_id_glm does.
+//      Otherwise the original term runs on all N rows, so
 //      each rejection, its message and its index, and every infinite or NaN
 //      result, is the original's. Terms
 //      whose outcomes are out of the family's support, or not finite, are
@@ -37,6 +40,13 @@
 //      to the N rows (a broadcast when U is 1), when that halves the
 //      multiply-adds. The gather's reverse pass adds each row's adjoint into
 //      its distinct row in descending row order, the same in every engine.
+//      So that this sum cannot overflow where the original's products of
+//      entries and adjoints stay finite, X_u holds X times a power of two s
+//      above the largest group, and the gathered rows are multiplied by
+//      1 / s. Where s * X_u * beta is not finite the original product runs
+//      in the other arm of an If. Dividing tiny adjoints by s can round
+//      them, so the rewrite needs s * max|x| <= 2^52, which bounds the
+//      change in the gradient by N * 2^-1023.
 //
 // Every engine runs the result: the pass emits only ordinary StanLIR ops
 // (a matrix-vector call, elementwise ops, a Reduce, a Gather and an If).
