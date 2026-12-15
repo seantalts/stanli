@@ -1026,6 +1026,7 @@ $("run").onclick = async () => {
   singleSelName = null;
   hideGroupPlot();
   cmpSelName = null;
+  cmpSelGroup = null;
   pfView = null;
   resetResults();
   const mode = samplerMode();
@@ -1229,46 +1230,157 @@ function revealResultRow(tr) {
   target.scrollIntoView({ block: "nearest" });
 }
 
-// Arrow keys step the selected parameter in every finished result view,
-// unless focus is in a form control (the model picker owns its own arrows).
-// They walk the leaves in the order that the tree shows them, skip the
-// variables that the filter hides, and open the group that holds the next
-// one.
+// The arrow keys move through the results tree as a file browser's tree
+// does, in every finished result view. Up and down step through the
+// rows that show, groups included, in the order on screen; they do not
+// open or close anything. Right opens a closed group, or steps into an
+// open one's first row. Left closes an open group, or steps up to the
+// group that holds the row. Landing on a group in a single run shows its
+// summary plot. Focus in a form control or an editor keeps its own
+// arrows, and so do arrows with a modifier, which the browser uses.
 let cmpSelName = null;
+// In a comparison, the id of the selected group. Its row is highlighted
+// and the arrows act on it; the plots stay with cmpSelName.
+let cmpSelGroup = null;
 document.addEventListener("keydown", (e) => {
-  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+  const step = { ArrowDown: 1, ArrowUp: -1, ArrowRight: 0, ArrowLeft: 0 };
+  if (!(e.key in step) || e.metaKey || e.ctrlKey || e.altKey) return;
   const t = e.target;
-  if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
+  if (t && (t.isContentEditable ||
+            /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
   if (!TREE || !(cmpFits || fit)) return;
-  const names = TREE.order.filter((n) => TREE.show[TREE.leaf.get(n).top]);
-  if (!names.length) return;
-  const current = cmpFits ? cmpSelName : singleSelName;
-  let at = names.indexOf(current);
-  // From a selected group, down goes to its first element and up to the
-  // element before it.
-  if (!cmpFits && singleSelGroup != null) {
-    const mine = new Set(leavesOf(TREE.nodes[singleSelGroup]));
-    const first = names.findIndex((n) => mine.has(n));
-    if (first >= 0) at = e.key === "ArrowDown" ? first - 1 : first;
+  const live = views.filter((v) => v.tree === TREE);
+  if (!live.length) return;
+  // The row that has focus, if it is in a table; otherwise the selection.
+  const focused = t && t.closest && t.closest("tr[data-n], tr[data-g]");
+  const v = focused && live.find((w) => w.root.contains(focused));
+  // A focused group's row has opened or closed itself on this press
+  // (onGroupKey); all that is left is to select it.
+  if (e.defaultPrevented) {
+    if (v && focused.dataset.g && !isSelected(focused)) selectRow(focused);
+    return;
   }
-  const next = at < 0
-      ? (e.key === "ArrowDown" ? 0 : names.length - 1)
-      : e.key === "ArrowDown"
-      ? Math.min(names.length - 1, at + 1)
-      : Math.max(0, at - 1);
-  if (names[next] === current) return;
+  const view = v || live[0];
+  let rows = navRows(view);
+  if (!rows.length) return;
+  const cur = v && rows.includes(focused) ? focused : selectedRow(view);
+  const at = rows.indexOf(cur);
+  let to = null;
+  if (step[e.key]) {
+    // Down from the last row of a long container's page shows the next
+    // page first.
+    if (step[e.key] > 0 && at >= 0 && showNextPage(cur)) rows = navRows(view);
+    to = at < 0 ? rows[step[e.key] > 0 ? 0 : rows.length - 1]
+                : rows[at + step[e.key]];
+  } else if (at >= 0) {
+    const d = +cur.dataset.d;
+    const node = cur.dataset.g ? TREE.nodes[+cur.dataset.g] : null;
+    if (e.key === "ArrowRight") {
+      if (!node) return;
+      if (!node.open) return openGroup(e, cur, node, true);
+      const next = rows[at + 1];
+      if (next && +next.dataset.d > d) to = next;
+    } else if (node && node.open) {
+      return openGroup(e, cur, node, false);
+    } else {
+      // The group above a row is the nearest row before it that sits
+      // less deep. Rows of the top level have none.
+      for (let i = at - 1; i >= 0 && !to; --i)
+        if (+rows[i].dataset.d < d) to = rows[i];
+    }
+  }
+  if (!to) return;
   e.preventDefault();
-  if (cmpFits) cmpSelect(names[next]);
-  else {
-    revealName(names[next]);
-    const tr = leafRow($("out"), names[next]);
-    if (tr) showPlots(tr, singleMode, false);
-  }
-  revealResultRow(leafRow($("out"), names[next]));
+  selectRow(to);
+  focusRow(to, focused);
 });
+// If the row after `tr`, past its plots, is a "Show more" row, show the
+// next page of that container and return true.
+function showNextPage(tr) {
+  let r = tr.nextElementSibling;
+  while (r && r.classList.contains("plotrow")) r = r.nextElementSibling;
+  if (!r || r.dataset.m == null || r.hidden) return false;
+  const node = TREE.nodes[+r.dataset.m];
+  showMore(node, node.shown + PAGE);
+  pump(10, true);
+  return true;
+}
+// Open or close the group of row `tr`, selecting it first if it is not
+// the selection, so the arrows act on what is highlighted.
+function openGroup(e, tr, node, open) {
+  e.preventDefault();
+  if (!isSelected(tr)) selectRow(tr);
+  setOpen(node, open);
+  restoreSelection();
+  pump(10, true);
+}
+// The rows that the arrow keys step through, in the order on screen: the
+// parameters and groups that the filter shows, and the generated
+// quantities while their section is open. Rows of plots and "Show more"
+// rows are skipped.
+function navRows(v) {
+  const out = [];
+  v.body.forEach((body, s) => {
+    if (s === 1 && !v.details?.open) return;
+    for (const tr of body.rows)
+      if (!tr.hidden && (tr.dataset.n != null || tr.dataset.g)) out.push(tr);
+  });
+  return out;
+}
+// The row of the selection in view `v`. A selection whose row is gone,
+// because a group above it was closed, counts as that group's row.
+function selectedRow(v) {
+  const g = cmpFits ? cmpSelGroup : singleSelGroup;
+  const name = cmpFits ? cmpSelName : singleSelName;
+  let node = g != null ? TREE.nodes[g] : name ? TREE.leaf.get(name) : null;
+  for (; node && node.parent; node = node.parent) {
+    const tr = node.name != null ? leafRow(v.root, node.name)
+                                 : groupRow(v.root, node.id);
+    if (tr) return tr;
+  }
+  return null;
+}
+function isSelected(tr) {
+  if (tr.dataset.g)
+    return +tr.dataset.g === (cmpFits ? cmpSelGroup : singleSelGroup);
+  return tr.dataset.n === (cmpFits ? (cmpSelGroup == null && cmpSelName)
+                                   : singleSelName);
+}
+// Select a parameter's or a group's row as a click on it would, but
+// never clear the selection: in a single run a group shows its summary
+// plot and a parameter its trace and histogram. A comparison has no
+// group plot, so there a group's row is only highlighted.
+function selectRow(tr) {
+  if (cmpFits) {
+    if (tr.dataset.n != null) cmpSelect(tr.dataset.n);
+    else {
+      cmpSelGroup = +tr.dataset.g;
+      markCmpSelection();
+    }
+  } else if (tr.dataset.g) showGroupPlot(tr, false);
+  else showPlots(tr, singleMode, false);
+  revealResultRow(tr);
+  tr.scrollIntoView({ block: "nearest" });
+}
+// Move focus to `tr` if a row of the table had it, so that focus and the
+// selection stay together.
+function focusRow(tr, focused) {
+  if (focused && focused !== tr && tr.isConnected)
+    tr.focus({ preventScroll: true });
+}
+// In a comparison, the highlight sits on the selected group's row when
+// there is one, and otherwise on the parameter whose plots show.
+function markCmpSelection() {
+  for (const v of views) {
+    if (v.tree !== TREE) continue;
+    markRow(v.root, (cmpSelGroup != null ? groupRow(v.root, cmpSelGroup)
+                     : cmpSelName && leafRow(v.root, cmpSelName)) || null);
+  }
+}
 
 function cmpSelect(name) {
   cmpSelName = name;
+  cmpSelGroup = null;
   revealName(name);
   if (cmpMode === "nutspf") { pfPaint(); return; }
   const shown = labelOf(name);
@@ -1431,7 +1543,7 @@ function pfPaint() {
                          : liveColumn(v.live, cmpSelName);
   const pf = v.pfFit && cmpSelName in v.pfFit.chains[0]
       ? allDraws(v.pfFit, cmpSelName) : null;
-  markSelected(v.sum, cmpSelName);
+  markCmpSelection();
   const shown = labelOf(cmpSelName);
   const live = v.nutsFit ? null : liveMoments(v.live);
   v.mom = {
@@ -2074,8 +2186,9 @@ function rowHtml(v, node) {
   const at = ` data-t="${node.top}" data-d="${node.depth}"`;
   const rest = "<td></td>".repeat(v.ncols - 1);
   if (node.name != null)
-    return `<tr data-n="${escA(node.name)}"${at}><td${pad(1.1)}>` +
-           `${esc(node.label)}</td>${rest}</tr>`;
+    // tabindex -1: the arrow keys move focus onto a parameter's row.
+    return `<tr data-n="${escA(node.name)}"${at} tabindex="-1">` +
+           `<td${pad(1.1)}>${esc(node.label)}</td>${rest}</tr>`;
   const shape = !node.dense ? `(${node.n})`
       : node.dims.length ? `[${node.dims.join(" × ")}]`
       : node.tuple ? "tuple" : "";
@@ -2206,8 +2319,8 @@ function restoreSelection() {
       const col = $(`col-${w}`);
       if (!leafRow(col, cmpSelName)) continue;
       placeComparisonPlots(col, cmpSelName);
-      markSelected(col, cmpSelName);
     }
+    markCmpSelection();
     return;
   }
   if (singleSelGroup != null) {
@@ -2234,7 +2347,7 @@ function onTableClick(v, e) {
     showMore(node, btn.dataset.more === "all" ? Infinity
                                               : node.shown + PAGE);
   } else if (tr.dataset.g) {
-    // In a single run, the arrow opens and closes a group and the rest of
+    // In a single run, the triangle opens and closes a group and the rest of
     // its row selects it for a summary plot. A comparison has no group
     // plot, so there the whole row opens and closes it.
     if (!cmpMode && v.fit === fit && !e.target.closest(".tw")) {
@@ -2256,6 +2369,10 @@ function onTableClick(v, e) {
 // opens it and the left arrow closes it. In a single run Enter selects
 // the group for its summary plot, or clears it, as a click on its name
 // does; a comparison has no group plot, so there Enter toggles it too.
+// An arrow that opens or closes the group is used up here, so the
+// document's listener does not also step on the same press; an arrow
+// that changes nothing (right on an open group, left on a closed one)
+// goes on to that listener, which steps in or up.
 function onGroupKey(v, e) {
   const tr = e.target;
   if (!tr.dataset || !tr.dataset.g || TREE !== v.tree) return;
@@ -2267,9 +2384,8 @@ function onGroupKey(v, e) {
   const node = TREE.nodes[+tr.dataset.g];
   const open = e.key === "Enter" || e.key === " " ? !node.open
       : e.key === "ArrowRight" ? true : e.key === "ArrowLeft" ? false : null;
-  if (open == null) return;
+  if (open == null || open === node.open) return;
   e.preventDefault();
-  if (open === node.open) return;
   setOpen(node, open);
   restoreSelection();
   pump(10, true);
@@ -2373,7 +2489,7 @@ function sortCompare(a, b, dir) {
 }
 // Sort every list in the tree T by `value(node)`, which runs on a node
 // after its own children are sorted. Ties keep the order of the model.
-// T.order, the order that the arrow keys step through, follows.
+// T.order, the order of the parameters on screen, follows.
 function sortTree(T, value, dir) {
   const visit = (n) => {
     n.list.forEach(visit);
@@ -2463,9 +2579,9 @@ function rerenderViews() {
     was.forEach((done, s) => { if (done) renderSection(v, s); });
   }
   const sel = cmpFits ? cmpSelName : singleSelName;
-  if (sel) revealName(sel);
-  else if (!cmpFits && singleSelGroup != null)
-    revealNode(TREE.nodes[singleSelGroup]);
+  const grp = cmpFits ? cmpSelGroup : singleSelGroup;
+  if (grp != null) revealNode(TREE.nodes[grp]);
+  else if (sel) revealName(sel);
   restoreSelection();
   pump(10, true);
 }
