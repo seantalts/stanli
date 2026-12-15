@@ -117,8 +117,8 @@ guides for full language examples.
   finite values (NaNs compared by class), 64-lane SIMD register fusion, and native
   `BLOCK_*` transcendentals; in SIMD128-capable browsers and Node.js, a
   zero-dependency **WASM SIMD128 JIT** compiles StanLIR-Core directly into
-  WebAssembly sharing linear memory zero-copy (while webR builds run with JIT
-  disabled on `VmFunc`).
+  WebAssembly sharing linear memory zero-copy, in the browser build and in
+  the webR runtime alike.
 - **Stan-Math-in-Stan (`runtime/stdlib/` + `@vjp`):** over 100 distributions
   and helpers (111 `.stanfunctions` files) are written in ordinary readable
   Stan (getting staging, automatic `propto` pruning, SIMD, and JIT compilation

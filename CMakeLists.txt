@@ -1032,7 +1032,7 @@ if(EMSCRIPTEN)
     "SHELL:-s MAXIMUM_MEMORY=4GB"
     "SHELL:-s STACK_SIZE=8MB"
     "SHELL:-s ENVIRONMENT=web,worker,node"
-    "SHELL:-s EXPORTED_FUNCTIONS=${STANLI_CAPI_EXPORTS},_malloc,_free,_stanli_wasm_math_unary,_stanli_wasm_math_ternary,_stanli_wasm_table_value,_stanli_wasm_table_pullback,_stanli_wasm_binary_value,_stanli_wasm_binary_pullback,_stanli_wasm_ternary_pullback,_stanli_wasm_call_kernel,_stanli_wasm_block_unary,_stanli_wasm_block_binary,_stanli_wasm_tape_grow,_stanli_wasm_message,_stanli_wasm_check_index,_stanli_wasm_dot_value,_stanli_wasm_dot_pullback,_stanli_wasm_cast_i32_fail,_stanli_wasm_tape_underflow"
+    "SHELL:-s EXPORTED_FUNCTIONS=${STANLI_CAPI_EXPORTS},_malloc,_free"
     "SHELL:-s EXPORTED_RUNTIME_METHODS=cwrap,UTF8ToString,stringToNewUTF8,HEAPF64,addFunction,removeFunction,ENV"
     "SHELL:-s ALLOW_TABLE_GROWTH=1")
 
@@ -1044,7 +1044,11 @@ if(EMSCRIPTEN)
 # configuration (-DSTANLI_WASM_SIDE=ON) rather than a second target in
 # the browser build. The emsdk version must match the webR release the
 # artifact is for -- side modules are not binary compatible across
-# webR's Emscripten bumps.
+# webR's Emscripten bumps. The WebAssembly JIT works here as in the browser
+# build: emitted modules import webR's memory and reach stanli's helpers
+# through the shared function table. The module must not contain EM_JS or
+# EM_ASM code, which webR's loader would eval() inside dyn.load(); see
+# stanlir_jit_runner.cpp and tests/check_wasm_exports.py.
 if(STANLI_WASM_SIDE)
   # add_executable, not add_library: Emscripten's CMake platform archives
   # a SHARED library instead of linking it, so the side module is spelled

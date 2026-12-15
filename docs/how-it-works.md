@@ -319,8 +319,19 @@ WebAssembly binary module:
   compiled with `-msimd128` (requiring a SIMD128-capable browser or engine).
   Inside generated JIT modules, `kForBlock` loops and vector ops emit `v128` /
   `f64x2` instructions by default, with a scalar `f64` codegen fallback mode
-  and `VmFunc` bytecode fallback under strict CSP or disabled JIT. (webR builds
-  compile with JIT disabled and execute directly on `VmFunc`.)
+  and `VmFunc` bytecode fallback when the JIT is disabled or cannot run. The
+  webR runtime, a side module, runs the same JIT: generated modules import
+  webR's memory and reach stanli's helpers through the shared function table.
+- **Content-Security-Policy:** compiling a generated module needs
+  `'wasm-unsafe-eval'` (or `'unsafe-eval'`), which stanli.wasm and webR
+  need anyway. The browser build compiles its JavaScript hooks in at link
+  time, so it needs nothing more. The webR runtime contains no EM_JS code,
+  because webR's loader would install it with `eval()` inside `dyn.load()`.
+  Instead, the first JIT attempt installs the hooks with `eval()`. On a page
+  whose policy omits `'unsafe-eval'`, that call fails, and the model runs
+  on the interpreter. `dyn.load()` still succeeds. Compiling Stan code in
+  webR is a separate limit: the R package runs stanc.js through
+  `webr::eval_js`, which itself calls `eval()`.
 
 ## Staging, loop-table recorder, and automatic within-chain parallelism
 

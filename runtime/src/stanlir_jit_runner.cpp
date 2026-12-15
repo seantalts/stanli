@@ -20,22 +20,59 @@
 
 #ifdef STANLI_HAS_JIT
 #include <stanli_jit_exec.h>
-#elif defined(__EMSCRIPTEN__) && !defined(STANLI_WASM_SIDE)
+#elif defined(__EMSCRIPTEN__)
 #include <emscripten/em_js.h>
 #include <stanli/stanlir_wasm_emit.hpp>
 #endif
 
-#if defined(__EMSCRIPTEN__) && !defined(STANLI_WASM_SIDE)
+#if defined(__EMSCRIPTEN__)
+// The WebAssembly JIT runs in both Emscripten builds: the browser build,
+// which is a main module, and the webR runtime, which is a side module that
+// webR's main module loads with dlopen. The JavaScript below must work in
+// both. The loader evaluates a side module's EM_JS bodies inside the main
+// module's JavaScript, so they can name only what every main module defines
+// (Module, wasmMemory, wasmTable). The C helpers that the emitted module
+// imports are hidden in the side module, so they reach JavaScript as
+// function pointers, that is, as indices into the shared function table.
+//
+// The two builds install the JavaScript differently. The browser build
+// declares each hook with EM_JS, which Emscripten compiles into stanli.js at
+// link time. A side module's EM_JS bodies are different: webR's loader
+// installs them with eval() inside dlopen, and a page whose
+// Content-Security-Policy omits 'unsafe-eval' makes eval throw. dyn.load()
+// would then fail, and the interpreter could not run either. So in the side
+// module each hook is a function pointer, null until the first JIT probe.
+// The probe evaluates the bodies once, behind a guard that turns a
+// JavaScript exception into "no JIT" (see install_wasm_jit_hooks below).
+//
+// STANLI_JIT_JS(ret, name, sig, (params), { body }) declares one hook. sig
+// is the Emscripten signature of the function pointer that the side module
+// calls through: i is int32_t or a pointer, d is double, v is void.
+#ifdef STANLI_WASM_SIDE
+#define STANLI_JIT_JS(ret, name, sig, params, ...) \
+  static ret(*name) params = nullptr;              \
+  static constexpr const char name##_sig[] = sig;  \
+  static constexpr const char name##_src[] = #params "<::>" #__VA_ARGS__;
+#else
 // EM_JS declarations must live at global scope so Emscripten links all
 // __em_js__* symbols cleanly.
+#define STANLI_JIT_JS(ret, name, sig, params, ...) \
+  EM_JS(ret, name, params, __VA_ARGS__)
+#endif
 // clang-format off: the bodies are JavaScript, which clang-format breaks.
-EM_JS(int32_t, stanli_wasm_jit_probe, (), {
+STANLI_JIT_JS(int32_t, stanli_wasm_jit_probe, "i", (), {
   if (typeof Module._stanliWasmJitAvail === "number") {
     return Module._stanliWasmJitAvail;
   }
+  // A host without the JS API, or a main module that does not expose its
+  // memory and function table, cannot run an emitted module: interpret.
   if (typeof WebAssembly !== "object" ||
       typeof WebAssembly.Module !== "function" ||
-      typeof WebAssembly.validate !== "function") {
+      typeof WebAssembly.validate !== "function" ||
+      typeof wasmMemory === "undefined" ||
+      !(wasmMemory instanceof WebAssembly.Memory) ||
+      typeof wasmTable === "undefined" ||
+      !(wasmTable instanceof WebAssembly.Table)) {
     Module._stanliWasmJitAvail = 0;
     Module._stanliWasmSimd128 = 0;
     return 0;
@@ -61,42 +98,35 @@ EM_JS(int32_t, stanli_wasm_jit_probe, (), {
   return Module._stanliWasmJitAvail;
 });
 
-EM_JS(int32_t, stanli_wasm_jit_has_simd128, (), {
+STANLI_JIT_JS(int32_t, stanli_wasm_jit_has_simd128, "i", (), {
   if (typeof Module._stanliWasmSimd128 !== "number") {
     return 0;
   }
   return Module._stanliWasmSimd128;
 });
 
-EM_JS(int32_t, stanli_wasm_jit_instantiate,
-      (const uint8_t* ptr, int32_t len), {
+STANLI_JIT_JS(int32_t, stanli_wasm_jit_instantiate, "iiii",
+      (const uint8_t* ptr, int32_t len, const uint32_t* helpers), {
   try {
-    var bytes = HEAPU8.slice(ptr, ptr + len);
+    var bytes = new Uint8Array(wasmMemory.buffer).slice(ptr, ptr + len);
     // A test or a developer can see each generated module (wasm-dis it).
     if (typeof Module.onStanliJitModule === "function")
       Module.onStanliJitModule(bytes);
-    var imports = {
-      env: {
-        memory: wasmMemory,
-        math_unary: _stanli_wasm_math_unary,
-        math_ternary: _stanli_wasm_math_ternary,
-        table_value: _stanli_wasm_table_value,
-        table_pullback: _stanli_wasm_table_pullback,
-        binary_value: _stanli_wasm_binary_value,
-        binary_pullback: _stanli_wasm_binary_pullback,
-        ternary_pullback: _stanli_wasm_ternary_pullback,
-        call_kernel: _stanli_wasm_call_kernel,
-        block_unary: _stanli_wasm_block_unary,
-        block_binary: _stanli_wasm_block_binary,
-        tape_grow: _stanli_wasm_tape_grow,
-        message: _stanli_wasm_message,
-        check_index: _stanli_wasm_check_index,
-        dot_value: _stanli_wasm_dot_value,
-        dot_pullback: _stanli_wasm_dot_pullback,
-        cast_i32_fail: _stanli_wasm_cast_i32_fail,
-        tape_underflow: _stanli_wasm_tape_underflow
-      }
-    };
+    // The order of wasm_jit_helpers() below.
+    var names = [
+      "math_unary", "math_ternary", "table_value", "table_pullback",
+      "binary_value", "binary_pullback", "ternary_pullback", "call_kernel",
+      "block_unary", "block_binary", "tape_grow", "message", "check_index",
+      "dot_value", "dot_pullback", "cast_i32_fail", "tape_underflow"
+    ];
+    var env = { memory: wasmMemory };
+    var fns = new Uint32Array(wasmMemory.buffer, helpers, names.length);
+    for (var i = 0; i < names.length; ++i) {
+      var fn = wasmTable.get(fns[i]);
+      if (typeof fn !== "function") return -1;
+      env[names[i]] = fn;
+    }
+    var imports = { env: env };
     if (!Module._stanliJitSlots) Module._stanliJitSlots = [];
     var slots = Module._stanliJitSlots;
     var handle = slots.indexOf(null);
@@ -130,7 +160,7 @@ EM_JS(int32_t, stanli_wasm_jit_instantiate,
   }
 });
 
-EM_JS(int32_t, stanli_wasm_jit_state, (int32_t handle), {
+STANLI_JIT_JS(int32_t, stanli_wasm_jit_state, "ii", (int32_t handle), {
   var slots = Module._stanliJitSlots;
   if (!slots || handle < 0 || handle >= slots.length || !slots[handle]) {
     return -1;
@@ -141,7 +171,7 @@ EM_JS(int32_t, stanli_wasm_jit_state, (int32_t handle), {
 // All child WASM invocations catch JS/WASM traps and return -1 so C++ can
 // mark wasm_broken and fall back cleanly to InterpRunner without terminating
 // across noexcept.
-EM_JS(int32_t, stanli_wasm_jit_run_f64,
+STANLI_JIT_JS(int32_t, stanli_wasm_jit_run_f64, "iiii",
       (int32_t handle, int32_t which, int32_t ctx), {
   try {
     var ex = Module._stanliJitSlots[handle].exports;
@@ -154,7 +184,7 @@ EM_JS(int32_t, stanli_wasm_jit_run_f64,
   }
 });
 
-EM_JS(int32_t, stanli_wasm_jit_run_bwd,
+STANLI_JIT_JS(int32_t, stanli_wasm_jit_run_bwd, "iiid",
       (int32_t handle, int32_t ctx, double seed), {
   try {
     Module._stanliJitSlots[handle].exports.run_backward(ctx, seed);
@@ -164,7 +194,7 @@ EM_JS(int32_t, stanli_wasm_jit_run_bwd,
   }
 });
 
-EM_JS(int32_t, stanli_wasm_jit_run_wa, (int32_t handle, int32_t ctx), {
+STANLI_JIT_JS(int32_t, stanli_wasm_jit_run_wa, "iii", (int32_t handle, int32_t ctx), {
   try {
     return Module._stanliJitSlots[handle].exports.run_write_array(ctx);
   } catch (e) {
@@ -172,13 +202,112 @@ EM_JS(int32_t, stanli_wasm_jit_run_wa, (int32_t handle, int32_t ctx), {
   }
 });
 
-EM_JS(void, stanli_wasm_jit_free, (int32_t handle), {
+STANLI_JIT_JS(void, stanli_wasm_jit_free, "vi", (int32_t handle), {
   var slots = Module._stanliJitSlots;
   if (slots && handle >= 0 && handle < slots.length) {
     slots[handle] = null;
   }
 });
 // clang-format on
+
+#ifdef STANLI_WASM_SIDE
+// emscripten_run_script_int(script), except that a JavaScript exception
+// returns 0 instead of unwinding through C++. C++ catch (...) catches only
+// C++ exceptions under -fwasm-exceptions, so the guard is written in
+// WebAssembly: catch_all catches anything that JavaScript throws, such as
+// the EvalError that a Content-Security-Policy raises.
+extern "C" int32_t stanli_run_script_guarded(const char* script);
+__asm__(
+    ".functype emscripten_run_script_int (i32) -> (i32)\n"
+    ".hidden stanli_run_script_guarded\n"
+    ".globl stanli_run_script_guarded\n"
+    ".type stanli_run_script_guarded,@function\n"
+    "stanli_run_script_guarded:\n"
+    ".functype stanli_run_script_guarded (i32) -> (i32)\n"
+    "try i32\n"
+    "local.get 0\n"
+    "call emscripten_run_script_int\n"
+    "catch_all\n"
+    "i32.const 0\n"
+    "end_try\n"
+    "end_function\n");
+
+// Install the hooks above, once. The script evaluates each body in the
+// scope of webR's main-module JavaScript, the scope in which the loader
+// would evaluate an EM_JS body, and turns it into a function pointer with
+// Module.addFunction. It writes the pointers only after every hook is
+// ready, so a failure leaves them all null. Returns whether the hooks are
+// installed.
+static bool install_wasm_jit_hooks() {
+  struct Hook {
+    const char* src;
+    size_t len;
+    void* slot;
+    const char* sig;
+  };
+#define STANLI_JIT_HOOK(name)                            \
+  {                                                      \
+    name##_src, sizeof name##_src - 1, &name, name##_sig \
+  }
+  const Hook hooks[] = {
+      STANLI_JIT_HOOK(stanli_wasm_jit_probe),
+      STANLI_JIT_HOOK(stanli_wasm_jit_has_simd128),
+      STANLI_JIT_HOOK(stanli_wasm_jit_instantiate),
+      STANLI_JIT_HOOK(stanli_wasm_jit_state),
+      STANLI_JIT_HOOK(stanli_wasm_jit_run_f64),
+      STANLI_JIT_HOOK(stanli_wasm_jit_run_bwd),
+      STANLI_JIT_HOOK(stanli_wasm_jit_run_wa),
+      STANLI_JIT_HOOK(stanli_wasm_jit_free),
+  };
+#undef STANLI_JIT_HOOK
+  // Each source is "(C params)<::>{ body }", as EM_JS stores it. The
+  // parameter names are what is left of each C parameter after its type,
+  // as in Emscripten's loader. The script names only Module, wasmMemory
+  // and wasmTable, like the bodies, because a host may evaluate it in the
+  // global scope rather than in the main module's. The $ names keep the
+  // script's own variables apart from the names that the bodies use.
+  std::string specs;
+  for (const Hook& h : hooks) {
+    specs += "[" + std::to_string(reinterpret_cast<uintptr_t>(h.src)) + "," +
+             std::to_string(h.len) + "," +
+             std::to_string(reinterpret_cast<uintptr_t>(h.slot)) + ",\"" +
+             h.sig + "\"],";
+  }
+  const std::string script =
+      "(function ($specs) {\n"
+      "  var $fns = [];\n"
+      "  for (var $i = 0; $i < $specs.length; ++$i) {\n"
+      "    var $src = new TextDecoder().decode(new Uint8Array(\n"
+      "        wasmMemory.buffer, $specs[$i][0], $specs[$i][1]));\n"
+      "    var $parts = $src.split('<::>');\n"
+      "    var $params = $parts[0].slice(1, -1).trim();\n"
+      "    var $names = ($params === '' || $params === 'void') ? [] :\n"
+      "        $params.split(',').map(function ($p) {\n"
+      "          return $p.trim().split(' ').pop().replace(/\\*/g, '');\n"
+      "        });\n"
+      "    var $fn = eval('(' + $names.join(',') + ') => ' + $parts[1]);\n"
+      "    $fns.push(Module.addFunction($fn, $specs[$i][3]));\n"
+      "  }\n"
+      "  var $heap = new Uint32Array(wasmMemory.buffer);\n"
+      "  for (var $i = 0; $i < $specs.length; ++$i)\n"
+      "    $heap[$specs[$i][2] >> 2] = $fns[$i];\n"
+      "  return 1;\n"
+      "})([" +
+      specs + "])";
+  return stanli_run_script_guarded(script.c_str()) == 1;
+}
+#endif
+
+// Whether the JavaScript hooks can be called. Always true in the browser
+// build, where they are compiled in.
+static bool wasm_jit_hooks_ready() {
+#ifdef STANLI_WASM_SIDE
+  static const bool installed = install_wasm_jit_hooks();
+  return installed;
+#else
+  return true;
+#endif
+}
 #endif
 
 namespace stanli {
@@ -238,7 +367,36 @@ bool has_loop(const Module& m) {
 }
 #endif
 
-#if defined(__EMSCRIPTEN__) && !defined(STANLI_WASM_SIDE)
+#if defined(__EMSCRIPTEN__)
+// The C helpers that an emitted module imports, as function pointers, in the
+// order of the names in stanli_wasm_jit_instantiate. A function pointer is
+// an index into the function table, which in webR is shared by the main
+// module and every side module.
+const uint32_t* wasm_jit_helpers() {
+  static const uint32_t helpers[] = {
+      (uint32_t)(uintptr_t)&stanli_wasm_math_unary,
+      (uint32_t)(uintptr_t)&stanli_wasm_math_ternary,
+      (uint32_t)(uintptr_t)&stanli_wasm_table_value,
+      (uint32_t)(uintptr_t)&stanli_wasm_table_pullback,
+      (uint32_t)(uintptr_t)&stanli_wasm_binary_value,
+      (uint32_t)(uintptr_t)&stanli_wasm_binary_pullback,
+      (uint32_t)(uintptr_t)&stanli_wasm_ternary_pullback,
+      (uint32_t)(uintptr_t)&stanli_wasm_call_kernel,
+      (uint32_t)(uintptr_t)&stanli_wasm_block_unary,
+      (uint32_t)(uintptr_t)&stanli_wasm_block_binary,
+      (uint32_t)(uintptr_t)&stanli_wasm_tape_grow,
+      (uint32_t)(uintptr_t)&stanli_wasm_message,
+      (uint32_t)(uintptr_t)&stanli_wasm_check_index,
+      (uint32_t)(uintptr_t)&stanli_wasm_dot_value,
+      (uint32_t)(uintptr_t)&stanli_wasm_dot_pullback,
+      (uint32_t)(uintptr_t)&stanli_wasm_cast_i32_fail,
+      (uint32_t)(uintptr_t)&stanli_wasm_tape_underflow,
+  };
+  static_assert(sizeof helpers / sizeof helpers[0] == 17,
+                "keep in step with the names in stanli_wasm_jit_instantiate");
+  return helpers;
+}
+
 // Whether a function body runs a loop. Unlike has_loop, this walks only the
 // ops that the functions reach: the arena keeps the loops that passes
 // replaced (arK's scalar loops, after vectorization), and those never run.
@@ -411,8 +569,7 @@ uint32_t jit_compile_after(const WorkEstimate& w, const JitPolicy& policy) {
 }
 
 bool jit_compiled_in() noexcept {
-#if defined(STANLI_HAS_JIT) || \
-    (defined(__EMSCRIPTEN__) && !defined(STANLI_WASM_SIDE))
+#if defined(STANLI_HAS_JIT) || defined(__EMSCRIPTEN__)
   return true;
 #else
   return false;
@@ -422,8 +579,8 @@ bool jit_compiled_in() noexcept {
 bool jit_available() noexcept {
 #ifdef STANLI_HAS_JIT
   return stanli_jit_available() != 0;
-#elif defined(__EMSCRIPTEN__) && !defined(STANLI_WASM_SIDE)
-  return stanli_wasm_jit_probe() != 0;
+#elif defined(__EMSCRIPTEN__)
+  return wasm_jit_hooks_ready() && stanli_wasm_jit_probe() != 0;
 #else
   return false;
 #endif
@@ -482,7 +639,7 @@ struct JitRunner::Impl {
     exec.store(fresh, std::memory_order_release);
     return fresh;
   }
-#elif defined(__EMSCRIPTEN__) && !defined(STANLI_WASM_SIDE)
+#elif defined(__EMSCRIPTEN__)
   int32_t wasm_handle = -1;
   int64_t wasm_scratch_doubles = 64;
   uint32_t wasm_fwd_fn = kNone;
@@ -593,13 +750,12 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
     finish("disabled");
     return r;
   }
-#if !defined(STANLI_HAS_JIT) && \
-    !(defined(__EMSCRIPTEN__) && !defined(STANLI_WASM_SIDE))
+#if !defined(STANLI_HAS_JIT) && !defined(__EMSCRIPTEN__)
   (void)want;
   (void)jacobian;
   finish("not_built");
   return r;
-#elif defined(__EMSCRIPTEN__) && !defined(STANLI_WASM_SIDE)
+#elif defined(__EMSCRIPTEN__)
   (void)want;
   (void)jacobian;
   if (!jit_available()) {
@@ -651,7 +807,7 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
         " chunk_loops=" + std::to_string(emitted.stats.chunk_loops));
   const int32_t handle = stanli_wasm_jit_instantiate(
       emitted.wasm_bytes.data(),
-      static_cast<int32_t>(emitted.wasm_bytes.size()));
+      static_cast<int32_t>(emitted.wasm_bytes.size()), wasm_jit_helpers());
   if (handle < 0) {
     finish("wasm_compile_disabled");
     return r;
@@ -788,7 +944,7 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
       }
     }
   }
-#elif defined(__EMSCRIPTEN__) && !defined(STANLI_WASM_SIDE)
+#elif defined(__EMSCRIPTEN__)
   if (I.fallback.empty() && I.wasm_handle >= 0 &&
       !I.wasm_broken.load(std::memory_order_acquire)) {
     int32_t st = I.wasm_ready.load(std::memory_order_acquire);

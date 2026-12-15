@@ -6,6 +6,10 @@ Eigen or Boost symbols, a compiled rstan model in another package binds to
 stanli's copies (or stanli binds to the model's), and the two were built
 against different Stan Math versions (issue #652).
 
+It also rejects EM_JS and EM_ASM code. webR's loader installs it with
+eval() inside dyn.load(), which fails on a page whose
+Content-Security-Policy omits 'unsafe-eval'.
+
 Usage: python3 tests/check_wasm_exports.py build-wasm-side/libstanli.so
 """
 
@@ -17,6 +21,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 # Emitted by wasm-ld for every side module; the dynamic loader calls them.
 LINKER_EXPORTS = {"__wasm_call_ctors", "__wasm_apply_data_relocs"}
+
+# Exports through which webR's loader finds EM_JS and EM_ASM JavaScript.
+EVAL_AT_LOAD = re.compile(r"__em_js__|__start_em_asm$")
 
 # Type info and vtables of libc++ and Boost types that those libraries mark
 # visibility("default") themselves, so that modules agree on exception types.
@@ -104,14 +111,18 @@ def main(path):
                            if not SHARED_RTTI.match(name))
     private_imports = sorted({name for _, name in imports
                               if name.startswith(PRIVATE_PREFIXES)})
+    eval_at_load = sorted(name for name in exports
+                          if EVAL_AT_LOAD.match(name))
     print(f"{path}: {len(exports)} exports, {len(imports)} imports")
     for label, names in (("exports outside the C API", extra_exports),
+                         ("EM_JS or EM_ASM exports, which webR evaluates "
+                          "with eval() at load", eval_at_load),
                          ("imports of private C++ symbols", private_imports)):
         if names:
             print(f"{len(names)} {label}, for example:")
             for name in names[:10]:
                 print(f"  {name}")
-    return 1 if extra_exports or private_imports else 0
+    return 1 if extra_exports or private_imports or eval_at_load else 0
 
 
 if __name__ == "__main__":
