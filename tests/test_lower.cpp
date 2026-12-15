@@ -2496,8 +2496,10 @@ int main() {
 
   // Section A2's matrix functions share shapes but not implementations:
   // inverse_spd uses an LDLT, log_determinant a pivoted QR, and quad_form is
-  // deliberately not the symmetrising quad_form_sym operation. Pin all five
-  // as native opcodes and compare their composed reverse pass to Stan Math.
+  // deliberately not the symmetrising quad_form_sym operation. Pin four as
+  // native opcodes; quad_form of this 2 x 2 parameter matrix becomes scalar
+  // ops (stanlir_small_matrix.hpp). Compare the composed reverse pass to
+  // Stan Math.
   {
     DataMap d;
     CompiledModel matrix_functions =
@@ -2508,7 +2510,7 @@ int main() {
           "A2 inverse_spd opcode census");
     check(count_opcode(matrix_functions, OP_LOG_DETERMINANT) == 1,
           "A2 log determinant opcode census");
-    check(count_opcode(matrix_functions, OP_QUAD_FORM) == 1,
+    check(count_opcode(matrix_functions, OP_QUAD_FORM) == 0,
           "A2 quad form opcode census");
     check(count_opcode(matrix_functions, OP_ADD_DIAG) == 1,
           "A2 add diag opcode census");

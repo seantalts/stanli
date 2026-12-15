@@ -176,10 +176,15 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
       return c;
     }
     case OP_DIAG_MULTIPLY: {
-      // Variant 0: diag_pre_multiply(v, M); 1: diag_post_multiply(M, v).
-      if (op.n_in != 2 || id.size() != 2 || s.variant > 1) return std::nullopt;
+      // Variant 2: the diag_pre_multiply(v, M) of quad_form_diag; 3: its
+      // diag_post_multiply(M, v). A model's own diag_pre_multiply or
+      // diag_post_multiply (0 or 1) keeps its kernel: Stan Math sums each
+      // row or column of the vector's adjoint in one callback, and the
+      // inlined products would add the terms one at a time in reverse.
+      if (op.n_in != 2 || id.size() != 2 || s.variant < 2 || s.variant > 3)
+        return std::nullopt;
       c.shape = Shape::Diag;
-      c.post = s.variant == 1;
+      c.post = (s.variant & 1u) != 0;
       c.rows = id[0];
       c.cols = id[1];
       const int64_t nv = c.post ? c.cols : c.rows;

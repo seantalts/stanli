@@ -34,12 +34,16 @@
 //                                    subtraction, and skipping no zero, so a
 //                                    zero or non-finite diagonal gives the
 //                                    same infinities and NaNs.
-//   diag_pre_multiply and            v(i) * M(i,j) or v(j) * M(i,j). The
-//   diag_post_multiply               lowering writes quad_form_diag(M, v) of
-//     (OP_DIAG_MULTIPLY)             at most kSmallMatrixMaxDim rows as the
-//                                    two, as Stan Math's v.asDiagonal() * M
-//                                    * v.asDiagonal() multiplies no
-//                                    structural zero.
+//   diag_pre_multiply and            v(i) * M(i,j) or v(j) * M(i,j), only
+//   diag_post_multiply               in the pair that the lowering writes
+//     (OP_DIAG_MULTIPLY, variant     for quad_form_diag(M, v) of at most
+//     2 or 3)                        kSmallMatrixMaxDim rows: Stan Math's
+//                                    v.asDiagonal() * M * v.asDiagonal()
+//                                    multiplies var scalars and no
+//                                    structural zero. A model's own call
+//                                    keeps its kernel, whose pullback sums
+//                                    the vector's adjoint in Stan Math's
+//                                    order.
 //
 // Where the result can differ from Stan Math's:
 //

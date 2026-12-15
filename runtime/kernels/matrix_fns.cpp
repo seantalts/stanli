@@ -1004,14 +1004,16 @@ void qf_bwd(KernelCtx& ctx) { qf_bwd_impl(ctx, ctx.variant & 1u); }
 // ---- add_diag(A, d) -------------------------------------------------------
 // idata = {rows, cols}; variant 0 is a vector diagonal, 1 is a scalar.
 // ---- diag_pre_multiply(v, M) and diag_post_multiply(M, v) ---------------
-// Variant 0: in = {v (rows), M}; variant 1: in = {M, v (cols)}.
-// idata = {rows, cols}. The adjoints follow Stan Math's reverse callbacks
-// (rev/fun/diag_*_multiply.hpp). Their operands are var views, which Eigen
-// cannot load as packets, so each row or column sum runs in coefficient
-// order from the first coefficient; the loops below keep that order.
+// Variant bit 0 clear: in = {v (rows), M}; set: in = {M, v (cols)}. Bit 1
+// marks the pair that quad_form_diag lowers to, which the kernel runs the
+// same way. idata = {rows, cols}. The adjoints follow Stan Math's reverse
+// callbacks (rev/fun/diag_*_multiply.hpp). Their operands are var views,
+// which Eigen cannot load as packets, so each row or column sum runs in
+// coefficient order from the first coefficient; the loops below keep that
+// order.
 void diag_multiply_fwd(KernelCtx& ctx) {
   const int64_t rows = ctx.idata[0], cols = ctx.idata[1];
-  const bool pre = ctx.variant == 0;
+  const bool pre = (ctx.variant & 1u) == 0;
   const double* v = ctx.in[pre ? 0 : 1].data;
   const double* m = ctx.in[pre ? 1 : 0].data;
   for (int64_t j = 0; j < cols; ++j)
@@ -1021,7 +1023,7 @@ void diag_multiply_fwd(KernelCtx& ctx) {
 void diag_multiply_bwd(KernelCtx& ctx) {
   const int64_t rows = ctx.idata[0], cols = ctx.idata[1];
   if (rows == 0 || cols == 0) return;
-  const bool pre = ctx.variant == 0;
+  const bool pre = (ctx.variant & 1u) == 0;
   const double* g = ctx.out_adj_vec.data;
   const double* v = ctx.in[pre ? 0 : 1].data;
   const double* m = ctx.in[pre ? 1 : 0].data;

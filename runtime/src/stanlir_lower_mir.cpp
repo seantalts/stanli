@@ -8337,11 +8337,12 @@ std::optional<Val> Lowerer::matrix_function(const mir::Expr& e) {
     if (n >= 1 && n <= kSmallMatrixMaxDim) {
       // Stan Math's v.asDiagonal() * M * v.asDiagonal(), which multiplies
       // no structural zero: (v(i) * M(i,j)) * v(j), the products of
-      // diag_pre_multiply and then diag_post_multiply. The small-matrix
-      // pass inlines both under its budget.
-      const Val pre = kernel(OP_DIAG_MULTIPLY, {v, m}, matrix(n, n), 0, 0x3,
+      // diag_pre_multiply and then diag_post_multiply. Variant bit 1 tells
+      // the small-matrix pass that Stan Math computes these entries as var
+      // products, so the pass may inline both under its budget.
+      const Val pre = kernel(OP_DIAG_MULTIPLY, {v, m}, matrix(n, n), 2, 0x3,
                              {(int32_t)n, (int32_t)n}, e.name);
-      return kernel(OP_DIAG_MULTIPLY, {pre, v}, matrix(n, n), 1, 0x3,
+      return kernel(OP_DIAG_MULTIPLY, {pre, v}, matrix(n, n), 3, 0x3,
                     {(int32_t)n, (int32_t)n}, e.name);
     }
     const Val d = kernel(OP_DIAG_MATRIX, {v}, matrix(n, n), 0, 0x1, {}, e.name);

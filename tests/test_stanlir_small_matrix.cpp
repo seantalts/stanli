@@ -759,9 +759,25 @@ void test_quad_form_sym_asymmetric_data() {
   }
 }
 
-// diag_pre_multiply(v, M) and diag_post_multiply(M, v), which the lowering
-// also calls for quad_form_diag.
+// diag_pre_multiply(v, M) and diag_post_multiply(M, v) as the lowering
+// calls them for quad_form_diag (variant 2 or 3), which the pass inlines.
+// A model's own call (variant 0 or 1) keeps its kernel.
 void test_diag_multiply() {
+  for (bool post : {false, true}) {
+    Stream r(post ? 60 : 61);
+    Call c;
+    c.opcode = OP_DIAG_MULTIPLY;
+    c.variant = post ? 1 : 0;
+    c.idata = {3, 3};
+    c.in_len = {9, 3};
+    if (!post) std::swap(c.in_len[0], c.in_len[1]);
+    c.out_len = 9;
+    c.param = 3;
+    c.data = {r.take(c.in_len[0]), r.take(c.in_len[1])};
+    check_call(std::string(post ? "diag_post_multiply" : "diag_pre_multiply") +
+                   " of the model",
+               c, {r.take(12)}, false, true);
+  }
   for (bool post : {false, true})
     for (int64_t rows = 1; rows <= 6; ++rows)
       for (int64_t cols : {int64_t{1}, int64_t{3}, int64_t{6}})
@@ -770,7 +786,7 @@ void test_diag_multiply() {
           const int64_t nv = post ? cols : rows;
           Call c;
           c.opcode = OP_DIAG_MULTIPLY;
-          c.variant = post ? 1 : 0;
+          c.variant = post ? 3 : 2;
           c.idata = {(int32_t)rows, (int32_t)cols};
           c.in_len = post ? std::vector<int64_t>{rows * cols, nv}
                           : std::vector<int64_t>{nv, rows * cols};
@@ -854,7 +870,7 @@ void test_diag_multiply_budget() {
   const int64_t fit = kSmallMatrixFlopBudget / (n * n);
   const int calls = (int)fit + 3;
   KernelSite post;
-  if (!bind_kernel_site(OP_DIAG_MULTIPLY, 1, {n * n, n}, n * n, {n, n}, nullptr,
+  if (!bind_kernel_site(OP_DIAG_MULTIPLY, 3, {n * n, n}, n * n, {n, n}, nullptr,
                         &post))
     throw std::logic_error("no OP_DIAG_MULTIPLY kernel");
   post.adjoint_mask = 3;
