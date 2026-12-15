@@ -1824,10 +1824,20 @@ add_test(NAME test_stanlir_stage COMMAND test_stanlir_stage
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 stanli_add_test(test_cross_path DEBUG_SWITCHES_ONLY)
 stanli_add_test(test_rapidjson_ns SOURCES tests/test_rapidjson_ns_stock.cpp)
-stanli_add_test(test_stdlib_density SOURCES
+stanli_add_test(test_stdlib_density NO_REGISTER SOURCES
   tests/test_stdlib_density_part1.cpp tests/test_stdlib_density_part2.cpp
   tests/test_stdlib_density_part3.cpp tests/test_stdlib_density_part4.cpp
   tests/test_stdlib_density_part5.cpp)
+# Every density family in one process takes over four minutes under
+# AddressSanitizer, so ctest runs its test groups in shards.
+set(STANLI_STDLIB_DENSITY_SHARDS 8)
+math(EXPR _stdlib_density_last "${STANLI_STDLIB_DENSITY_SHARDS} - 1")
+foreach(_shard RANGE ${_stdlib_density_last})
+  add_test(NAME test_stdlib_density_${_shard}
+           COMMAND $<TARGET_FILE:test_stdlib_density>
+                   --shard ${_shard}/${STANLI_STDLIB_DENSITY_SHARDS}
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+endforeach()
 # @vjp functions, compiled from Stan source by the embedded stanc3: once on
 # the interpreter and once with every program on the JIT, both verifying the
 # IR after each pass.
