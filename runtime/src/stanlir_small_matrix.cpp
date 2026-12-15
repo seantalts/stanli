@@ -14,8 +14,9 @@
 // kernel's pullback term for term. For the Cholesky factor and the
 // triangular solve it is the derivative of the arithmetic that the forward
 // pass ran, which agrees with Stan Math's closed forms wherever they are
-// finite. A Cholesky factor near the boundary of positive definiteness is
-// the kernel's, chosen by an If, with the kernel's pullback. The average
+// finite. A Cholesky factor near the boundary of positive definiteness, and
+// a triangular solve with a zero, subnormal or NaN diagonal entry, are the
+// kernel's, chosen by an If, with the kernel's pullback. The average
 // 0.5 * (C + C') of quad_form_sym is a CustomVjp, whose pullback passes the
 // result's adjoint to C unchanged, as Stan Math's does.
 #include <stanli/stanlir_small_matrix.hpp>
@@ -50,8 +51,17 @@ constexpr double kSymmetryTolerance = 1e-8;
 // The scalar Cholesky factor stands for the kernel's only when each pivot
 // is above this fraction of its diagonal entry of A. Below it, rounding in
 // the order of the operations could put the pivot on the other side of
-// zero from Eigen's, so the kernel decides.
-constexpr double kPivotMargin = 1e-8;
+// zero from Eigen's, so the kernel decides. Near the margin, the scalar
+// factor and its gradient differ from the kernel's by about 2e-16 over the
+// fraction (relative): 2e-11 at 1e-5, which misses the 1e-11 bound of the
+// tests, and 2e-12 at 1e-4.
+constexpr double kPivotMargin = 1e-4;
+
+// The scalar triangular solve stands for the kernel's only when every
+// |L(i,i)| is above this. Below it (a zero, a subnormal or a NaN), Eigen's
+// reciprocal 1 / L(i,i) can overflow or round differently from the scalar
+// division, and which entries are infinite or NaN can differ.
+constexpr double kTriDiagFloor = 1e-300;
 
 enum class Shape : uint8_t { Product, Cholesky, TriLow, QuadForm, Diag };
 
@@ -406,7 +416,7 @@ class Inliner {
         out = cholesky(c.rows, a, op);
         break;
       case Shape::TriLow:
-        out = tri_low(c.rows, c.cols, a, bv);
+        out = tri_low(c.rows, c.cols, a, bv, op);
         break;
       case Shape::QuadForm:
         out = quad_form(c, a, bv, op);
@@ -471,26 +481,32 @@ class Inliner {
       for (int64_t i = 0; i < k; ++i) L(i, k) = zero;
     }
     // The lower triangle, column by column: the scalars, or the kernel's.
-    Elems low;
+    vector<int64_t> idx;
     for (int64_t j = 0; j < n; ++j)
-      for (int64_t i = j; i < n; ++i) low.push_back(L(i, j));
+      for (int64_t i = j; i < n; ++i) idx.push_back(i + j * n);
+    Elems low;
+    for (int64_t k : idx) low.push_back(l[(size_t)k]);
+    const Elems chosen = or_kernel(ok, op, low, idx);
+    for (size_t p = 0; p < idx.size(); ++p) l[(size_t)idx[p]] = chosen[p];
+    return l;
+  }
+
+  // If `ok`, the scalars; otherwise the original kernel runs on the original
+  // inputs, with its own pullback, and the result is its elements at `idx`.
+  Elems or_kernel(ValueId ok, const Op& op, const Elems& scalars,
+                  const vector<int64_t>& idx) {
     const uint32_t at_site = b_.add_site(m_.site(op.site_id()));
     vector<ValueId> ins;
     for (int k = 0; k < op.n_in; ++k) ins.push_back(m_.in(op, k));
     const Type out = m_.type(m_.out(op, 0));
-    const Elems chosen = b_.if_else(
-        ok, [&] { return low; },
+    return b_.if_else(
+        ok, [&] { return scalars; },
         [&] {
           const ValueId f = b_.call_kernel(at_site, ins, {out})[0];
           Elems e;
-          for (int64_t j = 0; j < n; ++j)
-            for (int64_t i = j; i < n; ++i) e.push_back(element(f, i + j * n));
+          for (int64_t k : idx) e.push_back(element(f, k));
           return e;
         });
-    size_t p = 0;
-    for (int64_t j = 0; j < n; ++j)
-      for (int64_t i = j; i < n; ++i) L(i, j) = chosen[p++];
-    return l;
   }
 
   // Element k of x by an Extract at a constant index, which cannot throw.
@@ -503,29 +519,44 @@ class Inliner {
   // Eigen's triangular kernel for a lower L and a matrix right-hand side,
   // column by column: x(i) = r(i) / L(i,i), then r(s) = r(s) - x(i) * L(s,i)
   // below it, a product and then a subtraction as Eigen rounds them (the
-  // Sub is kNoContract, so contract_fma does not fuse them). It
-  // reads only the lower triangle of L. Eigen multiplies by 1 / L(i,i)
-  // instead, which can differ in the last bit. Which entries are infinite
-  // or NaN is the same for a zero or non-finite L(i,i) (0 / 0 and 0 * inf
-  // are both NaN), but not for a subnormal one, whose reciprocal overflows
-  // to infinity in Eigen's kernel. The quotient's
-  // pullback, -(adj / L(i,i)) * x(i) (kDivSafeGrouping), does not underflow
-  // where adj * r(i) would.
-  Elems tri_low(int64_t n, int64_t k, ValueId lv, ValueId bv) {
+  // Sub is kNoContract, so contract_fma does not fuse them). It reads only
+  // the lower triangle of L. Eigen multiplies by 1 / L(i,i) instead, which
+  // can differ in the last bit. When some |L(i,i)| is not above
+  // kTriDiagFloor (zero, subnormal or NaN), that difference can change
+  // which entries are infinite or NaN, so the kernel runs instead, with its
+  // own pullback. Such an L(i,i) is replaced by 1 in the scalar ops, so that
+  // their partials stay finite and the zero adjoint that they receive on
+  // the kernel's path adds nothing. The quotient's pullback,
+  // -(adj / L(i,i)) * x(i) (kDivSafeGrouping), does not underflow where
+  // adj * r(i) would.
+  Elems tri_low(int64_t n, int64_t k, ValueId lv, ValueId bv, const Op& op) {
+    const ValueId one = b_.constant(1.0);
+    const ValueId floor = b_.constant(kTriDiagFloor);
+    ValueId ok;
+    Elems diag((size_t)n);
+    for (int64_t i = 0; i < n; ++i) {
+      const ValueId lii = at(lv, i + i * n);
+      const ValueId good =
+          b_.cmp(CmpOp::Gt, b_.unary(UnaryOp::Fabs, lii), floor);
+      ok = conj(ok, good);
+      diag[(size_t)i] = b_.select(good, lii, one);
+    }
     Elems out((size_t)(n * k));
     for (int64_t j = 0; j < k; ++j) {
       Elems r((size_t)n);
       for (int64_t i = 0; i < n; ++i) r[(size_t)i] = at(bv, i + j * n);
       for (int64_t i = 0; i < n; ++i) {
         const ValueId x = b_.binary(BinaryOp::Div, r[(size_t)i],
-                                    at(lv, i + i * n), kDivSafeGrouping);
+                                    diag[(size_t)i], kDivSafeGrouping);
         out[(size_t)(i + j * n)] = x;
         for (int64_t s = i + 1; s < n; ++s)
           r[(size_t)s] = b_.binary(BinaryOp::Sub, r[(size_t)s],
                                    mul(x, at(lv, s + i * n)), kNoContract);
       }
     }
-    return out;
+    vector<int64_t> idx(out.size());
+    for (size_t p = 0; p < idx.size(); ++p) idx[p] = (int64_t)p;
+    return or_kernel(ok, op, out, idx);
   }
 
   // diag_pre_multiply(v, M), v(i) * M(i,j), or diag_post_multiply(M, v),

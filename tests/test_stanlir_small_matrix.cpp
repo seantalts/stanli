@@ -264,15 +264,16 @@ Prog inlined(const Prog& before) {
 }
 
 // The pass replaces the call (`cold`: a guarded copy of it stays in an If
-// arm), and both programs agree at every point on both engines.
+// arm; `kept`: a guard on data fails, so the call stays as it was), and
+// both programs agree at every point on both engines.
 void check_call(const std::string& name, const Call& c,
-                const std::vector<Vec>& points, bool cold) {
+                const std::vector<Vec>& points, bool cold, bool kept = false) {
   const Prog before = program(c);
   const Prog after = inlined(before);
   int top = 0, in_if = 0;
   count_calls(after.m, after.m.functions[after.fn].body, c.opcode, false, &top,
               &in_if);
-  expect_true(name + ": the call is inlined", top == 0);
+  expect_true(name + ": the call is inlined", top == (kept ? 1 : 0));
   expect_true(name + ": guarded kernel calls", in_if == (cold ? 1 : 0));
   check_parity(name + " (interpreter)", before, after, points, kRtol, false);
   check_parity(name + " (native)", after, after, points, 0.0, true);
@@ -437,9 +438,8 @@ void test_cholesky_boundary() {
   check_call("cholesky boundary", c, {rejected, accepted}, true);
 
   // A 4 x 4 L L' whose last pivot is `ratio` times its diagonal entry:
-  // just above kPivotMargin (the scalar factor) and just below it (the
-  // kernel's).
-  for (double ratio : {3e-8, 1e-6, 5e-9}) {
+  // just above kPivotMargin (the scalar factor) and below it (the kernel's).
+  for (double ratio : {1.2e-4, 1e-3, 5e-5, 3e-8, 5e-9}) {
     Stream r(77);
     const int64_t n = 4;
     Vec l((size_t)(n * n), 0.0);
@@ -462,6 +462,21 @@ void test_cholesky_boundary() {
     c4.out_len = n * n;
     check_call("cholesky near the margin " + std::to_string(ratio), c4, {a},
                true);
+  }
+
+  // A 3 x 3 matrix whose last pivot is `ratio` of its diagonal entry. At
+  // 1.2e-8 and 1.2e-5 (below kPivotMargin) the scalar factor differed from
+  // the kernel's in the last entry by about 2e-16 / ratio relative, more
+  // than the 1e-11 bound; at 1.2e-4 (above it) the scalar factor is within.
+  // The first matrix is the one given in review.
+  const double tail = 0.09 + 0.27 * 0.27 / 1.99;  // |L(2,0:2)|^2
+  for (double a33 :
+       {0.12663316734874375, tail / (1 - 1.2e-5), tail / (1 - 1.2e-4)}) {
+    const Vec near = {1, 0.1, 0.3, 0.1, 2, 0.3, 0.3, 0.3, a33};
+    const std::string name = "cholesky near pivot " + std::to_string(a33);
+    expect_true(name + ": the kernel accepts it",
+                !evaluate(*kernel, near).threw);
+    check_call(name, c, {near}, true);
   }
 }
 
@@ -516,48 +531,90 @@ void test_tri_low() {
           Vec ib = r.take(n * k);
           ib[0] = kInf;
           pts.push_back(point(lower(n, r, 0.0), ib));
+          // A var divisor keeps the kernel in an If arm for a zero or
+          // subnormal diagonal entry.
+          const std::string name = "mdivide_left_tri_low " + std::to_string(n) +
+                                   "x" + std::to_string(k) +
+                                   (vec ? " vector" : "") + " mask " +
+                                   std::to_string(param);
+          check_call(name, c, pts, param & 1);
           if (!(param & 1)) {
-            // A data divisor: the zero diagonal lives in the program.
+            // A data divisor with a zero diagonal entry: the guard fails
+            // when the pass runs, and the kernel call stays.
             c.data[0][0] = 0.0;
             Vec zero_b = r.take(n * k);
             zero_b[0] = 0.0;
-            pts.push_back(zero_b);
+            check_call(name + " zero data diagonal", c, {zero_b, r.take(n * k)},
+                       false, true);
           }
-          check_call("mdivide_left_tri_low " + std::to_string(n) + "x" +
-                         std::to_string(k) + (vec ? " vector" : "") + " mask " +
-                         std::to_string(param),
-                     c, pts, false);
         }
       }
 }
 
+// Solves whose kernel result is NaN or infinite because of a zero or a
+// subnormal L(i,i), each run for every activity mask.
+//
 // L = [[1, 0], [0.1, 0]] and b = [0.1, 0.010000000000000002]: the residual
 // b(1) - x(0) * L(1,0) is zero when the product is rounded before the
 // subtraction, as in Eigen, so x(1) is 0 / 0 = NaN. A fused multiply-add
 // leaves a positive residual and gives +inf.
+//
+// L = [[0.1, 0], [0.1, 0]] and b = [0.3, 0.30000000000000004]: Eigen
+// multiplies b(0) by 1 / 0.1, which rounds differently from 0.3 / 0.1, and
+// leaves a zero residual (NaN) where the division leaves a positive one
+// (+inf).
+//
+// L = diag(1, 1e-310) and b = [1, 1e-310]: 1 / 1e-310 overflows, so the
+// kernel's x(1) is +inf where 1e-310 / 1e-310 is 1.
 void test_tri_low_zero_pivot() {
-  for (uint8_t param : {uint8_t{3}, uint8_t{1}, uint8_t{2}}) {
-    Call c;
-    c.opcode = OP_MDIVIDE_LEFT_TRI_LOW;
-    c.variant =
-        (uint8_t)(1u | 2u | (param & 1 ? 4u : 0u) | (param & 2 ? 8u : 0u));
-    c.idata = {2, 1};
-    c.in_len = {4, 2};
-    c.out_len = 2;
-    c.param = param;
-    const Vec l = {1, 0.1, 0, 0}, bb = {0.1, 0.010000000000000002};
-    c.data = {l, bb};
-    Vec x;
-    if (param & 1) x = cat(x, l);
-    if (param & 2) x = cat(x, bb);
-    bool unused = false;
-    auto kernel = compile(program(c), false, &unused);
-    const Outcome o = evaluate(*kernel, x);
-    expect_true("tri_low zero pivot: the kernel gives NaN",
-                !o.threw && std::isnan(o.lp));
-    check_call("tri_low zero pivot mask " + std::to_string(param), c, {x},
-               false);
-  }
+  struct Case {
+    const char* name;
+    Vec l, b;
+    bool nan;  // otherwise infinite
+  };
+  const Case cases[] = {
+      {"zero pivot", {1, 0.1, 0, 0}, {0.1, 0.010000000000000002}, true},
+      {"zero pivot reciprocal",
+       {0.1, 0.1, 0, 0},
+       {0.3, 0.30000000000000004},
+       true},
+      {"subnormal pivot", {1, 0, 0, 1e-310}, {1, 1e-310}, false},
+  };
+  for (const Case& t : cases)
+    for (uint8_t param : {uint8_t{3}, uint8_t{1}, uint8_t{2}}) {
+      Call c;
+      c.opcode = OP_MDIVIDE_LEFT_TRI_LOW;
+      c.variant =
+          (uint8_t)(1u | 2u | (param & 1 ? 4u : 0u) | (param & 2 ? 8u : 0u));
+      c.idata = {2, 1};
+      c.in_len = {4, 2};
+      c.out_len = 2;
+      c.param = param;
+      c.data = {t.l, t.b};
+      Vec x;
+      if (param & 1) x = cat(x, t.l);
+      if (param & 2) x = cat(x, t.b);
+      bool unused = false;
+      auto kernel = compile(program(c), false, &unused);
+      const Outcome o = evaluate(*kernel, x);
+      const std::string name =
+          std::string("tri_low ") + t.name + " mask " + std::to_string(param);
+      expect_true(name + ": the kernel gives " + (t.nan ? "NaN" : "infinity"),
+                  !o.threw && (t.nan ? std::isnan(o.lp) : std::isinf(o.lp)));
+      check_call(name, c, {x}, param & 1, !(param & 1));
+    }
+
+  // A data L(0,0) of 1e-200 is above kTriDiagFloor: the guard passes when
+  // the pass runs, and no kernel call stays.
+  Call c;
+  c.opcode = OP_MDIVIDE_LEFT_TRI_LOW;
+  c.variant = (uint8_t)(1u | 2u | 8u);
+  c.idata = {1, 1};
+  c.in_len = {1, 1};
+  c.out_len = 1;
+  c.param = 2;
+  c.data = {{1e-200}, {1e-200}};
+  check_call("tri_low tiny data pivot", c, {{1e-200}, {3e-200}}, false);
 }
 
 void test_quad_forms() {
@@ -880,9 +937,9 @@ model {
 )";
   Stream r(99);
   const Vec q = r.take(3 + 9 + 6 + 3);
-  const ModelRun got = run_model("chain", code, "{}", q,
-                                 {OP_GEMM, OP_MATVEC, OP_DIAG_MATRIX,
-                                  OP_MDIVIDE_LEFT_TRI_LOW, OP_QUAD_FORM});
+  const ModelRun got =
+      run_model("chain", code, "{}", q,
+                {OP_GEMM, OP_MATVEC, OP_DIAG_MATRIX, OP_QUAD_FORM});
   using stan::math::var;
   std::vector<var> xs(q.begin(), q.end());
   Eigen::Matrix<var, -1, 1> v(3), b(3);
@@ -935,8 +992,7 @@ model {
   target += 1e-150 * mdivide_left_tri_low(L, b)[1];
 }
 )";
-  const ModelRun got = run_model("tri_low underflow", code, "{}", {0.1},
-                                 {OP_MDIVIDE_LEFT_TRI_LOW});
+  const ModelRun got = run_model("tri_low underflow", code, "{}", {0.1}, {});
   using stan::math::var;
   std::vector<var> xs = {var(0.1)};
   Eigen::Matrix<var, -1, -1> L(1, 1);
@@ -958,9 +1014,9 @@ data { vector[2] b; }
 parameters { real u; real t; }
 model { target += sum(mdivide_left_tri_low([[1, 0], [u, t]], b)); }
 )";
-  const ModelRun zero = run_model("tri_low zero pivot", solve,
-                                  "{\"b\": [0.1, 0.010000000000000002]}",
-                                  {0.1, 0.0}, {OP_MDIVIDE_LEFT_TRI_LOW});
+  const ModelRun zero =
+      run_model("tri_low zero pivot", solve,
+                "{\"b\": [0.1, 0.010000000000000002]}", {0.1, 0.0}, {});
   expect_true("tri_low zero pivot model: lp is NaN", std::isnan(zero.lp));
 
   const char* chol = R"(

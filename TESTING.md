@@ -1194,11 +1194,13 @@ must be where the kernel has them. This is a relative bound, not an ULP
 bound. The test compares gradients only where the log density is finite.
 The edge points include matrices that are not positive definite or not
 symmetric, zero and non-finite diagonals, and infinite or NaN entries.
-Regression cases cover Cholesky pivots that are zero in exact arithmetic,
-a zero pivot of a triangular solve, `quad_form_sym` with asymmetric weights,
-and a solve whose pullback would underflow. On generated code the inlined
-program must match the interpreter in every bit. Whole models compare the
-pipeline with Stan Math.
+Regression cases cover Cholesky pivots that are zero in exact arithmetic
+or just above the margin where the kernel takes over, triangular solves
+with a zero or subnormal diagonal entry, `quad_form_sym` with asymmetric
+weights, and a solve whose pullback would underflow. On generated code the
+inlined program must match the interpreter in every bit, except that any
+NaN matches any other NaN. Whole models compare the pipeline with Stan
+Math.
 
 When we add a regression test, we first check that it fails against the
 source from before the fix.
