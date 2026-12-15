@@ -17129,9 +17129,9 @@ int main() {
        test_literal_reduction_keeps_loop_rolled},
       {"literal_extrema_fold_matches_loop",
        test_literal_extrema_fold_matches_loop},
-#endif
       {"extrema_unknown_phase_folds_only_when_phases_agree",
        test_extrema_unknown_phase_folds_only_when_phases_agree},
+#endif
   };
   for (const auto& c : cases) {
     const int before = failures;

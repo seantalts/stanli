@@ -154,18 +154,6 @@ endif()
 # between the kernels and the var-path references (measured: 2 ULP on
 # eight-schools d/dmu). Cost is well inside the performance budget.
 target_compile_options(stanmath INTERFACE -ffp-contract=off)
-# Let the compiler evaluate both arms of a floating-point select. Under
-# GCC's default -ftrapping-math, a comparison such as `x <= 700.0 ? a : b`
-# may raise an exception flag, so GCC keeps the branch and leaves the loop
-# scalar ("control flow in loop"): the shipped SSE2 build ran
-# block_inv_logit and block_log1p_exp one lane at a time. No stanli code or
-# dependency reads the exception flags, the computed values do not change,
-# and clang already defaults to -fno-trapping-math. This assumes the default
-# floating-point environment, in which every exception is masked: code that
-# unmasks an exception to trap on it could see traps from arms that the
-# source does not evaluate. The flag is an INTERFACE option of stanmath, so
-# every target that links stanmath compiles with it too.
-target_compile_options(stanmath INTERFACE -fno-trapping-math)
 
 # Clang can speculate every pow() in the recorder's piecewise CDF formulas,
 # evaluating unused tail approximations on ordinary inputs. Preserve libm's
@@ -622,6 +610,13 @@ endif()
 add_library(stanli_ir_objects OBJECT ${STANLI_IR_SOURCES})
 target_include_directories(stanli_ir_objects PRIVATE runtime/include)
 target_link_libraries(stanli_ir_objects PRIVATE stanmath)
+# Let GCC evaluate both arms of floating-point selects in block_math.hpp
+# (block_inv_logit, block_log1p_exp) so the shipped SSE2 build auto-vectorizes
+# instead of leaving them scalar under -ftrapping-math. Scoped PRIVATE to the
+# stanli IR and runtime object libraries (not stanmath INTERFACE) so external
+# Stan Math/Services callers keep their default flags. Assumes the standard
+# masked-FP-exception environment; clang already defaults to -fno-trapping-math.
+target_compile_options(stanli_ir_objects PRIVATE -fno-trapping-math)
 if(STANLI_ENABLE_JIT)
   # stanlir_jit_runner.cpp and stanlir_runner.cpp call the crate under
   # STANLI_HAS_JIT and include stanli_jit_exec.h. Every library built from
@@ -651,6 +646,7 @@ endif()
 add_library(stanli_runtime_objects OBJECT ${STANLI_RUNTIME_SOURCES})
 target_include_directories(stanli_runtime_objects PRIVATE runtime/include)
 target_link_libraries(stanli_runtime_objects PRIVATE stanmath)
+target_compile_options(stanli_runtime_objects PRIVATE -fno-trapping-math)
 if(NOT EMSCRIPTEN)
   # Preserve Threads::Threads' compile requirements (notably -pthread on
   # Linux) now that these sources are compiled outside their final targets.
