@@ -2487,6 +2487,20 @@ void test_values_compile_lazily() {
     expect_eq("the min_runs-th values run compiles",
               values_compiles([&] { h.forward_values(&x, nullptr); }), 1.0);
   }
+  // Compiled values code alone leaves the gradient interpreted, which
+  // gradient_engine() tells apart from engine().
+  {
+    auto p = heavy_program(true);
+    StanLirRunner v(p, true);
+    for (uint32_t k = 0; k < min_runs; ++k) v.forward_values(&x, nullptr);
+    expect_true("values code alone: engine() is Native",
+                v.engine() == Engine::Native);
+    expect_true("values code alone: the gradient interprets",
+                v.gradient_engine() == Engine::Interp);
+    v.gradient(nullptr, &x, nullptr, &gx);
+    expect_true("after a gradient: the gradient runs the code",
+                v.gradient_engine() == Engine::Native);
+  }
   // Four chains that each evaluate the values once.
   {
     auto p = heavy_program(true);

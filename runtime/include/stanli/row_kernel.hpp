@@ -103,6 +103,26 @@ int running_chains();
 // the running chains, and at least 1.
 int row_threads(int team_threads);
 
+// While it lives, holds up to `want` helper threads (threads besides the
+// chain's own) for a team run of an auto chain's outlined loop
+// (parfor_loop.hpp), from the performance cores that neither the running
+// chains nor other such runs hold. It takes them in one atomic step, so
+// that two chains that dispatch at once cannot both count the same free
+// cores. helpers() is what it got, possibly 0.
+class HelperReservation {
+ public:
+  explicit HelperReservation(int want);
+  ~HelperReservation();
+  HelperReservation(const HelperReservation&) = delete;
+  HelperReservation& operator=(const HelperReservation&) = delete;
+  int helpers() const { return helpers_; }
+
+ private:
+  int helpers_ = 0;
+};
+// The helper threads that HelperReservations hold now. For tests.
+int reserved_helpers();
+
 // Runs fn(state, c) once for every chunk c of `plan`. With a team in the
 // evaluation (EvalState::reduce), work_ns >= kRowDispatchMinNs and
 // row_threads > 1, the chunks go to the team, which takes only workers that

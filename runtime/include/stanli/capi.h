@@ -344,6 +344,13 @@ const char* stanli_reduce_sum_fallback(const stanli_model* m, int64_t i);
 void stanli_parfor_dispatch_counts(int64_t* team, int64_t* serial,
                                    int64_t* auto_probe, int64_t* auto_declined);
 
+/* The threads, counting its own, that stanli_sample gives each chain with
+ * threads_per_chain on auto when `concurrent_chains` chains run at once and
+ * STAN_NUM_THREADS is not set: from the performance cores that this process
+ * may use, as the runtime counts them. 1 means no spare threads. For tests
+ * and diagnostics. */
+int stanli_auto_threads_per_chain(int concurrent_chains);
+
 void stanli_model_free(stanli_model* m);
 
 int64_t stanli_n_unconstrained(const stanli_model* m);

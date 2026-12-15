@@ -2567,21 +2567,21 @@ void test_threads_per_chain_auto() {
     // A chain that gets spare cores times its loop: kParForAutoProbes (2)
     // runs of generated code at least, and at most kParForAutoMaxProbes (16)
     // per choice, which generated code that arrives late can make two.
-    // Whether it gets them depends on the cores: two chains at once need
-    // 4, a chain alone 2. The C API does not report the cores that the
-    // runtime counts, so this guesses them from the logical CPUs, assuming
-    // at most two per core; a CPU quota or mask below that would break it.
-    const unsigned cpus = std::thread::hardware_concurrency();
+    // Whether it gets them depends on the cores that the runtime counts
+    // (with a CPU mask or cgroup quota), so ask it rather than guess.
+    // Nothing else samples now, so the chains of one call are all that run.
+    const bool two_get_cores = stanli_auto_threads_per_chain(2) > 1;
+    const bool one_gets_cores = stanli_auto_threads_per_chain(1) > 1;
     const auto timed = [](const Counts& c) {
       return c.auto_probe >= 2 * 2 && c.auto_probe <= 2 * 2 * 16;
     };
     for (const Counts* c : {&auto_delta, &default_delta, &sequential_delta})
       expect_true("auto threads: at most kParForAutoMaxProbes timed runs",
                   c->auto_probe <= 2 * 2 * 16);
-    if (cpus >= 8)
+    if (two_get_cores)
       expect_true("auto threads: two chains at once each time the loop",
                   timed(auto_delta) && timed(default_delta));
-    if (cpus >= 4)
+    if (one_gets_cores)
       expect_true(
           "auto threads: chains alone time the loop and run it on a "
           "team (" +

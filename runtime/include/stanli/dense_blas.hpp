@@ -53,6 +53,13 @@ int performance_cores();
 // for tests.
 int cgroup_v2_cpu_limit(const char* cpu_max);
 int cgroup_v1_cpu_limit(const char* quota_us, const char* period_us);
+// The part of `path`, a cgroup v2 path from /proc/self/cgroup, below the
+// root of the cgroup2 file system mounted at /sys/fs/cgroup, which
+// `mountinfo` (the text of /proc/self/mountinfo) gives: a container
+// without its own cgroup namespace may mount only its own subtree there.
+// `path` itself when no such mount is found or the path is not under its
+// root. Exposed for tests.
+const char* cgroup_v2_below_mount_root(const char* mountinfo, const char* path);
 // Reads at most len - 1 bytes of `path` into buf with open and read (no
 // stdio), and ends them with a NUL. Returns the bytes read, or -1 when the
 // file cannot be opened (or on Windows). Exposed for tests.

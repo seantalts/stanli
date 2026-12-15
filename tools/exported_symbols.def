@@ -15,6 +15,7 @@ EXPORTS
   stanli_model_new_from_stan_named
   stanli_reduce_sum_count
   stanli_parfor_dispatch_counts
+  stanli_auto_threads_per_chain
   stanli_n_reduce_sum_fallbacks
   stanli_reduce_sum_fallback
   stanli_has_embedded_stanc

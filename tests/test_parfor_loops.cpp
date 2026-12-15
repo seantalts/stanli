@@ -22,6 +22,7 @@
 #include <stanli/stanlir_verify.hpp>
 #include <stanli/threading.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -1599,7 +1600,74 @@ void check_auto_thread_budget() {
                 read_small_file(path.string().c_str(), buf, sizeof buf) == -1);
   }
 #endif
+  // A container without its own cgroup namespace sees the host's path in
+  // /proc/self/cgroup, but mounts only its subtree at /sys/fs/cgroup.
+  {
+    const char* bind =
+        "21 26 0:19 / /proc rw,nosuid - proc proc rw\n"
+        "30 26 0:26 /docker/abc /sys/fs/cgroup ro,nosuid shared:9 - cgroup2 "
+        "cgroup2 rw\n";
+    expect_true("mountinfo: the subtree below the mount root",
+                std::string(cgroup_v2_below_mount_root(
+                    bind, "/docker/abc/sub")) == "/sub");
+    expect_true(
+        "mountinfo: the mount root itself",
+        std::string(cgroup_v2_below_mount_root(bind, "/docker/abc")).empty());
+    expect_true("mountinfo: a path outside the root stays",
+                std::string(cgroup_v2_below_mount_root(
+                    bind, "/docker/abcd/x")) == "/docker/abcd/x");
+    const char* host = "30 26 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
+    expect_true("mountinfo: a root mount keeps the path",
+                std::string(cgroup_v2_below_mount_root(host, "/user.slice")) ==
+                    "/user.slice");
+    const char* v1 =
+        "30 26 0:26 /docker/abc /sys/fs/cgroup ro - tmpfs tmpfs ro\n";
+    expect_true(
+        "mountinfo: no cgroup2 mount keeps the path",
+        std::string(cgroup_v2_below_mount_root(v1, "/docker/abc/s")) ==
+                "/docker/abc/s" &&
+            std::string(cgroup_v2_below_mount_root("", "/a")) == "/a" &&
+            std::string(cgroup_v2_below_mount_root(nullptr, "/a")) == "/a");
+  }
   expect_true("performance_cores is positive", performance_cores() >= 1);
+
+  // The helper threads of auto chains' team runs come from one budget: the
+  // cores less the running chains (at least 1). Reservations made at once,
+  // even from two threads, never hold more than that.
+  {
+    const int budget = std::max(0, performance_cores() - active_chains());
+    expect_true("helper reservation: none held before",
+                reserved_helpers() == 0);
+    {
+      HelperReservation first(budget + 3);
+      expect_true("helper reservation: at most the free cores",
+                  first.helpers() == budget && reserved_helpers() == budget);
+      HelperReservation second(1);
+      expect_true("helper reservation: none left for a second",
+                  second.helpers() == 0 && reserved_helpers() == budget);
+    }
+    expect_true("helper reservation: released", reserved_helpers() == 0);
+    HelperReservation none(0);
+    expect_true("helper reservation: asking for none takes none",
+                none.helpers() == 0 && reserved_helpers() == 0);
+    if (native_threads) {
+      std::atomic<int> most{0};
+      std::vector<std::thread> holders;
+      for (int t = 0; t < 4; ++t)
+        holders.emplace_back([&] {
+          for (int i = 0; i < 2000; ++i) {
+            HelperReservation r(2);
+            const int held = reserved_helpers();
+            int seen = most.load();
+            while (held > seen && !most.compare_exchange_weak(seen, held)) {
+            }
+          }
+        });
+      for (auto& t : holders) t.join();
+      expect_true("helper reservation: concurrent holders stay in the budget",
+                  most.load() <= budget && reserved_helpers() == 0);
+    }
+  }
 
   // A ParForOnly context starts no threads for reduce_sum-style run():
   // it runs the indices in order on the calling thread.

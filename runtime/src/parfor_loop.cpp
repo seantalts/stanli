@@ -1239,13 +1239,14 @@ struct ParForState : KernelState {
     recheck_native = false;
   }
 
-  // Whether the site now runs generated code: any of its runners does, since
-  // a team run may leave runner 0 idle.
+  // Whether the site's gradient now runs generated code: that of any of its
+  // runners does, since a team run may leave runner 0 idle. Compiled values
+  // code alone does not count: the timed runs are gradients.
   bool runs_native() const {
     if (g_parfor_cost_override.load(std::memory_order_relaxed) > 0.0)
       return g_parfor_cost_native.load(std::memory_order_relaxed);
     for (const auto& w : workers)
-      if (w->runner->engine() == ir::Engine::Native) return true;
+      if (w->runner->gradient_engine() == ir::Engine::Native) return true;
     return false;
   }
 
@@ -1452,6 +1453,8 @@ void parfor_forward(KernelCtx& c) {
   // whether it runs after the site chose to stay serial.
   bool probe = false;
   bool declined = false;
+  // An auto chain's team run holds its helper threads until it returns.
+  std::optional<HelperReservation> helpers;
   ReduceExecutionContext* const context =
       c.eval_state != nullptr ? c.eval_state->reduce : nullptr;
   if (state.spec.chunks > 1 && context != nullptr &&
@@ -1485,6 +1488,11 @@ void parfor_forward(KernelCtx& c) {
       // The thread count comes first, so that an auto chain starts its
       // team's threads only when it will use them.
       threads = row_threads(context->threads());
+      if (on_auto && threads > 1) {
+        // Only the cores that no other chain's team run holds now.
+        helpers.emplace(threads - 1);
+        threads = 1 + helpers->helpers();
+      }
       if (threads > 1) {
         if (on_auto && !context->team_started()) {
           try {
@@ -1494,6 +1502,7 @@ void parfor_forward(KernelCtx& c) {
             state.decline();
             declined = true;
             threads = 1;
+            helpers.reset();
           }
         } else {
           team = &context->team();
@@ -1587,7 +1596,7 @@ void parfor_forward(KernelCtx& c) {
       const double ns =
           std::chrono::duration<double, std::nano>(Clock::now() - started)
               .count();
-      state.record_probe(ns, w.runner->engine() == ir::Engine::Native);
+      state.record_probe(ns, w.runner->gradient_engine() == ir::Engine::Native);
     }
   }
   if (state.values_only) return;

@@ -2291,6 +2291,11 @@ void stanli_parfor_dispatch_counts(int64_t* team, int64_t* serial,
   if (auto_declined != nullptr) *auto_declined = c.auto_declined;
 }
 
+int stanli_auto_threads_per_chain(int concurrent_chains) {
+  return stanli::auto_threads_per_chain(concurrent_chains,
+                                        stanli::performance_cores());
+}
+
 int64_t stanli_n_reduce_sum_fallbacks(const stanli_model* m) {
   return m == nullptr ? 0 : (int64_t)m->reduce_sum_fallbacks.size();
 }
@@ -2487,8 +2492,7 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
                ? std::min(n_chains, std::max(1, opts->num_threads))
                : 1) +
           stanli::running_chains();
-      const int spare = stanli::auto_threads_per_chain(
-          concurrent, stanli::performance_cores());
+      const int spare = stanli_auto_threads_per_chain(concurrent);
       if (spare > 1) {
         // Every context exists before any executor borrows one, and the
         // guard is armed before the first does, so an exception here never

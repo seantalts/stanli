@@ -506,6 +506,19 @@ JitRunner::JitRunner() : impl_(std::make_unique<Impl>()) {}
 JitRunner::~JitRunner() = default;
 
 bool JitRunner::compiled() const noexcept { return impl_->fallback.empty(); }
+bool JitRunner::runs_native(uint32_t fn) const noexcept {
+#ifdef STANLI_HAS_JIT
+  const Impl& I = *impl_;
+  if (fn == kNone || !I.fallback.empty() ||
+      I.broken.load(std::memory_order_acquire))
+    return false;
+  for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k)
+    if (I.entry_fn[k] == fn) return true;
+#else
+  (void)fn;
+#endif
+  return false;
+}
 const std::string& JitRunner::fallback() const noexcept {
   return impl_->fallback;
 }

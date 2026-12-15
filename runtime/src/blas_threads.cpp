@@ -9,7 +9,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
+#include <vector>
 
 #ifdef __APPLE__
 #include <sys/sysctl.h>
@@ -29,7 +31,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <vector>
 #endif
 
 // The functions are weak imports below a macOS 15 deployment target, so the
@@ -103,6 +104,47 @@ int cgroup_v1_cpu_limit(const char* quota_us, const char* period_us) {
   at = period_us;
   const int64_t period = read_count(at, &at);
   return quota_cpus(quota, period);
+}
+
+const char* cgroup_v2_below_mount_root(const char* mountinfo,
+                                       const char* path) {
+  if (mountinfo == nullptr || path == nullptr) return path;
+  // A line is "id parent major:minor root mount-point options [optional
+  // fields] - fstype source super-options", with blanks between fields.
+  for (const char* line = mountinfo; *line != '\0';) {
+    const char* eol = line;
+    while (*eol != '\0' && *eol != '\n') ++eol;
+    const char* field[5] = {};
+    size_t len[5] = {};
+    const char* at = line;
+    int n = 0;
+    for (; n < 5 && at < eol; ++n) {
+      while (at < eol && *at == ' ') ++at;
+      field[n] = at;
+      while (at < eol && *at != ' ') ++at;
+      len[n] = static_cast<size_t>(at - field[n]);
+    }
+    const char* dash = at;
+    while (dash + 2 < eol &&
+           !(dash[0] == ' ' && dash[1] == '-' && dash[2] == ' '))
+      ++dash;
+    static const char kMount[] = "/sys/fs/cgroup";
+    static const char kType[] = "cgroup2 ";
+    if (n == 5 && dash + 2 < eol && len[4] == sizeof kMount - 1 &&
+        std::strncmp(field[4], kMount, len[4]) == 0 &&
+        static_cast<size_t>(eol - (dash + 3)) >= sizeof kType - 1 &&
+        std::strncmp(dash + 3, kType, sizeof kType - 1) == 0) {
+      const char* root = field[3];
+      size_t root_len = len[3];
+      while (root_len > 0 && root[root_len - 1] == '/') --root_len;
+      if (std::strncmp(path, root, root_len) == 0 &&
+          (path[root_len] == '/' || path[root_len] == '\0'))
+        return path + root_len;
+      return path;
+    }
+    line = *eol == '\n' ? eol + 1 : eol;
+  }
+  return path;
 }
 
 int read_small_file(const char* path, char* buf, size_t len) {
@@ -180,7 +222,14 @@ int linux_cgroup_cpu_limit() {
     const std::string controllers = entry.substr(c1 + 1, c2 - c1 - 1);
     const std::string path = entry.substr(c2 + 1);
     if (controllers.empty()) {
-      walk("/sys/fs/cgroup", path, v2);
+      // Inside a container the mount may hold only the container's subtree
+      // of the hierarchy that `path` names.
+      std::vector<char> mounts(256 * 1024);
+      if (read_small_file("/proc/self/mountinfo", mounts.data(),
+                          mounts.size()) < 0)
+        mounts[0] = '\0';
+      walk("/sys/fs/cgroup",
+           cgroup_v2_below_mount_root(mounts.data(), path.c_str()), v2);
       continue;
     }
     bool has_cpu = false;

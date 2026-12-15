@@ -56,6 +56,7 @@ RowPlan row_plan(int64_t rows, double ns_per_row, int64_t align) {
 
 namespace {
 std::atomic<int> g_active_chains{0};
+std::atomic<int> g_reserved_helpers{0};
 std::atomic<int64_t> g_team_runs{0}, g_serial_runs{0};
 }  // namespace
 
@@ -76,6 +77,28 @@ int running_chains() { return g_active_chains.load(std::memory_order_relaxed); }
 int row_threads(int team_threads) {
   const int per_chain = std::max(1, performance_cores() / active_chains());
   return std::max(1, std::min(team_threads, per_chain));
+}
+
+HelperReservation::HelperReservation(int want) {
+  if (want <= 0) return;
+  const int cores = performance_cores();
+  int held = g_reserved_helpers.load(std::memory_order_relaxed);
+  for (;;) {
+    const int take = std::min(want, cores - active_chains() - held);
+    if (take <= 0) return;
+    if (g_reserved_helpers.compare_exchange_weak(held, held + take,
+                                                 std::memory_order_relaxed)) {
+      helpers_ = take;
+      return;
+    }
+  }
+}
+HelperReservation::~HelperReservation() {
+  if (helpers_ > 0)
+    g_reserved_helpers.fetch_sub(helpers_, std::memory_order_relaxed);
+}
+int reserved_helpers() {
+  return g_reserved_helpers.load(std::memory_order_relaxed);
 }
 
 namespace {
