@@ -7475,7 +7475,9 @@ std::optional<Val> Lowerer::function_body(const mir::FunDef& f,
 // with strict comparisons, keeping the first extremum, as the register
 // program's EXTREMA_RANGE does for var and int operands; its reverse rule
 // sends the adjoint to that element. A data container reduces with the
-// grouping of its source layout, and is refused when that is unknown.
+// grouping of its source layout, and is refused when that is unknown. Known
+// values of an array literal whose phase depends on its allocation fold
+// only if every phase gives the same result.
 Val Lowerer::extrema(const mir::Expr& e, const mir::ExtremaCall& call) {
   const bool maximum = call.kind == mir::ExtremaKind::Max;
   if (call.surface == mir::ExtremaSurface::IntPair) {
@@ -7524,9 +7526,16 @@ Val Lowerer::extrema(const mir::Expr& e, const mir::ExtremaCall& call) {
   if (a.known) {
     // Known values fold with the law that the Reduce op below would apply
     // at run time, so a NaN or a tie of +0 and -0 gives the same result as
-    // when the values arrive in a loop. Without a known layout the
-    // reduction is refused below, an unrolled loop gets here with known
-    // values, and those fold in ascending order as before.
+    // when the values arrive in a loop. Integers, and other values without
+    // a known layout, fold in ascending order. An array literal whose
+    // packet phase depends on its allocation folds only when the ascending
+    // order and every packet phase agree, and is refused otherwise.
+    if (!integer && !active && mir::allocation_phased_literal(e.args[0])) {
+      if (const std::optional<double> r =
+              extrema_any_phase(a.kv.data(), (int64_t)a.kv.size(), maximum))
+        return known_scalar(*r, false);
+      refuse(e.name + ": the result depends on an unknown packet phase");
+    }
     if (integer || !layout.known()) {
       double r = a.kv[0];
       for (double x : a.kv)

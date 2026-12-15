@@ -11,6 +11,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <optional>
 #include <utility>
 
 namespace stanli {
@@ -84,6 +86,28 @@ inline double extrema_phased(const double* data, int64_t len, int64_t offset,
   return reduce_phased(
       data, len, offset,
       Eigen::internal::scalar_min_op<double, double, Eigen::PropagateFast>());
+}
+
+// The max or min of data[0, len) when its packet phase is unknown: the
+// value if the ascending scalar fold and Eigen's reduction at every packet
+// phase give the same bits, and nothing otherwise. A NaN, or a tie of +0
+// and -0, can make the phases disagree; the caller then has no single value
+// that Stan Math would give, and must not fold.
+inline std::optional<double> extrema_any_phase(const double* data, int64_t len,
+                                               bool maximum) {
+  if (len <= 0) return std::nullopt;
+  double scalar = data[0];
+  for (int64_t i = 1; i < len; ++i)
+    if (maximum ? scalar < data[i] : data[i] < scalar) scalar = data[i];
+  const auto bits = [](double x) {
+    uint64_t b;
+    std::memcpy(&b, &x, sizeof b);
+    return b;
+  };
+  for (int64_t offset = 0; offset < extrema_phase_modulus(); ++offset)
+    if (bits(extrema_phased(data, len, offset, maximum)) != bits(scalar))
+      return std::nullopt;
+  return scalar;
 }
 
 inline double prod_phased(const double* data, int64_t len, int64_t offset) {

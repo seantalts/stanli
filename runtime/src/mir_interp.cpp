@@ -3324,6 +3324,22 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
                               native.kind == mir::ExtremaKind::Max)};
         return r;
       }
+      if (mir::allocation_phased_literal(e.args[0])) {
+        // Stan Math's result can depend on where the storage lands (an
+        // array literal under AVX). Give it only when the ascending order
+        // and every packet phase agree, and otherwise decline, as the
+        // graph lowering does.
+        const std::optional<double> m =
+            extrema_any_phase(a.r.data(), static_cast<int64_t>(a.r.size()),
+                              native.kind == mir::ExtremaKind::Max);
+        if (!m)
+          fail(e.name +
+                   ": the result depends on a packet phase that "
+                   "compile-time evaluation does not know",
+               e.raw);
+        r.r = {*m};
+        return r;
+      }
       if (!layout.packet_access()) {
         // Indexed views have no packet traversal.  Keep the same strict
         // comparison and ascending coefficient order as Eigen's default

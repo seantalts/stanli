@@ -456,8 +456,9 @@ static void chol_vs_stan(stanli::KernelCtx& ctx, const Mat& a,
 // evaluation's scratch arena. A warmed arena holds old values: the second
 // and later calls must neither read them nor grow the arena, and each call
 // leaves the arena's watermark where it found it. Infinite and nearly
-// singular input give Stan Math's values or Stan Math's message.
-static void chol_warmed_arena() {
+// singular input give Stan Math's values or Stan Math's message; the
+// blocked size (n = 40) runs unless `unblocked_only` is set (see main).
+static void chol_warmed_arena(bool unblocked_only) {
   using namespace stanli;
   const auto spd = [](int n, double ridge) {
     Mat m(n, n);
@@ -511,6 +512,7 @@ static void chol_warmed_arena() {
 
   const double inf = std::numeric_limits<double>::infinity();
   for (int n : {3, 8, 40}) {
+    if (unblocked_only && n > 35) continue;
     char tag[64];
     Mat a = spd(n, 0.5);
     a(0, 0) = inf;
@@ -1819,7 +1821,7 @@ int main(int argc, char** argv) {
   for (int n : {1, 2, 3, 4, 7, 11, 16, 17, 31, 32, 33, 35, 36, 40, 64})
     for (int misalign : {0, 1})
       if (!unblocked_only || n <= 35) chol_in_place(n, misalign);
-  chol_warmed_arena();
+  chol_warmed_arena(unblocked_only);
   for (int n : {0, 1, 2, 5, 10, 20})
     for (bool active : {false, true})
       for (unsigned seed_val = 1; seed_val <= 4; ++seed_val)

@@ -331,6 +331,16 @@ inline bool source_binary_elementwise(const std::string& name) {
          name == "elt_divide" || name == "plus";
 }
 
+// True for an array literal whose packet phase depends on where operator new
+// places its storage (new_std_vector_layout is unknown). Stan Math's max and
+// min of it can then differ from run to run when the values hold a NaN or a
+// tie of +0 and -0.
+inline bool allocation_phased_literal(const Expr& e) {
+  return e.kind == Expr::FunApp && e.fn_lib == Expr::Lib::Internal &&
+         e.name == "FnMakeArray" && reduction_container(e) &&
+         !new_std_vector_layout(static_cast<int64_t>(e.args.size())).known();
+}
+
 // Conservative source-level counterpart of Lowering::Val::layout for the MIR
 // interpreter. Both product and extrema consume this one classification so a
 // newly admitted expression cannot acquire two different grouping rules.

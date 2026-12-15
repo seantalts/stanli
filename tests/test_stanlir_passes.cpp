@@ -11,6 +11,7 @@
 
 #include <stanli/density_registry.hpp>
 #include <stanli/expression_layout.hpp>
+#include <stanli/extrema_grouping.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
@@ -16544,6 +16545,79 @@ model {
               reject_first.find("q too large at 4") != std::string::npos);
 }
 
+// When the packet phase of a container is unknown (an array literal under
+// AVX), known values may fold only to the one value that Stan Math gives
+// wherever the storage starts. Each phase is controlled here by placing the
+// values at that offset in an aligned buffer, and Stan Math's reduction of
+// a Map there is the reference: Stan Math's max and min map a std::vector
+// in the same way. A NaN, or a tie of +0 and -0, can make the phases
+// disagree; 1.0 / min({1, 0, -0, 1}) is then -Inf at one phase and +Inf in
+// ascending order, and extrema_any_phase must decline.
+void test_extrema_unknown_phase_folds_only_when_phases_agree() {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const int64_t modulus = stanli::extrema_phase_modulus();
+  const auto bits = [](double x) {
+    uint64_t b;
+    std::memcpy(&b, &x, sizeof b);
+    return b;
+  };
+  const std::vector<std::vector<double>> cases = {
+      {1.0, 0.0, -0.0, 1.0},
+      {0.0, nan, 2.0, 3.0},
+      {nan, 1.0, 2.0, 3.0, 4.0},
+      {1.0, -0.0, 0.0, 2.0, -0.0, 0.0, 3.0, 4.0, 5.0},
+      {1.0, 2.0, 3.0, 4.0, 5.0},
+      {3.0, -1.0, 2.0, 7.0, 0.5, -4.0, 6.0}};
+  int declined = 0;
+  for (size_t c = 0; c < cases.size(); ++c) {
+    const std::vector<double>& values = cases[c];
+    const int64_t len = static_cast<int64_t>(values.size());
+    for (const bool maximum : {true, false}) {
+      const std::string label =
+          "extrema case " + std::to_string(c) + (maximum ? " max" : " min");
+      double scalar = values[0];
+      for (double x : values)
+        if (maximum ? scalar < x : x < scalar) scalar = x;
+      bool agree = true;
+      for (int64_t shift = 0; shift < modulus; ++shift) {
+        alignas(64) double buffer[32];
+        std::copy(values.begin(), values.end(), buffer + shift);
+        const Eigen::Map<const Eigen::VectorXd> mapped(buffer + shift, len);
+        const double stan = maximum ? mapped.maxCoeff() : mapped.minCoeff();
+        const double phased =
+            stanli::extrema_phased(values.data(), len, shift, maximum);
+        expect_true(label + ": phase " + std::to_string(shift) +
+                        " replays Stan Math's Map",
+                    bits(phased) == bits(stan));
+        agree = agree && bits(stan) == bits(scalar);
+      }
+      const std::optional<double> got =
+          stanli::extrema_any_phase(values.data(), len, maximum);
+      expect_true(label + ": folds exactly when every phase agrees",
+                  got.has_value() == agree);
+      if (got)
+        expect_true(label + ": folds to the agreed value",
+                    bits(*got) == bits(scalar));
+      declined += !got;
+    }
+  }
+  // Values without a NaN or a signed-zero tie always fold.
+  for (size_t c = 4; c < cases.size(); ++c)
+    for (const bool maximum : {true, false})
+      expect_true("extrema case " + std::to_string(c) + ": folds",
+                  stanli::extrema_any_phase(cases[c].data(),
+                                            (int64_t)cases[c].size(), maximum)
+                      .has_value());
+  // With packets, the review's cases do disagree, so the test exercises the
+  // decline.
+  if (modulus > 1) {
+    const std::vector<double>& zeros = cases[0];
+    expect_true("1.0 / min({1, 0, -0, 1}) has no single phase-free value",
+                !stanli::extrema_any_phase(zeros.data(), 4, false));
+    expect_true("some NaN case has no single phase-free value", declined > 1);
+  }
+}
+
 // Known literal values fold with the law that a rolled loop applies to the
 // same values read from data: Stan Math's max of a new std::vector and min
 // of a new row vector, NaN and signed zero included. The packet law can
@@ -16557,16 +16631,64 @@ void test_literal_extrema_fold_matches_loop() {
   // Trip i reduces {0, NaN, 2 i, 3 i} and [0, -0]; trip 1 has the literal's
   // values. The trips differ, so the loop is not folded to one trip. Where
   // the packets of a new std::vector of 4 have no fixed phase (AVX), Stan
-  // Math's result depends on the allocation; stanli then refuses the rolled
-  // reduction, and the unrolled loop folds in ascending order.
-  const bool array_phase_known = stanli::new_std_vector_layout(4).known();
+  // Math's result depends on the allocation. stanli then folds the literal
+  // only if every phase gives the same value, and refuses it otherwise;
+  // test_extrema_unknown_phase_folds_only_when_phases_agree covers that.
+  // Other containers without a known layout still fold in ascending order
+  // on every target: a signed-zero tie in transformed data compiles.
+  {
+    const StancResult sr =
+        embedded_stanc_compile(R"(
+data { int N; vector[N] x; }
+transformed data { real v = 1.0 / min(sort_asc(x)); }
+parameters { real mu; }
+model { target += mu * (v > 0 ? 1 : -1); }
+)",
+                               "sorted_extrema.stan", nullptr, 0, 0);
+    if (!sr.mir) throw std::runtime_error("sorted_extrema: " + sr.error);
+    CompiledModel cm = compile_model(
+        *sr.mir, DataMap::from_json("{\"N\": 4, \"x\": [1, 0, -0.0, 1]}"), 1);
+    Executor ex(std::move(cm.program));
+    ex.params_data()[0] = 1.0;
+    double g = 0.0;
+    (void)ex.gradient(&g);
+    expect_true("min(sort_asc) with a signed-zero tie folds", std::abs(g) == 1);
+  }
+  const std::vector<double> literal{0.0, nan, 2.0, 3.0};
+  if (!stanli::new_std_vector_layout(4).known()) {
+    const StancResult sr =
+        embedded_stanc_compile(R"(
+parameters { real mu; }
+model {
+  real m = max({0.0, not_a_number(), 2.0, 3.0});
+  target += mu * (is_nan(m) ? 10 : m);
+}
+)",
+                               "literal_extrema_avx.stan", nullptr, 0, 0);
+    if (!sr.mir) throw std::runtime_error("literal_extrema_avx: " + sr.error);
+    const std::optional<double> want =
+        stanli::extrema_any_phase(literal.data(), 4, true);
+    try {
+      CompiledModel cm = compile_model(*sr.mir, DataMap::from_json("{}"), 1);
+      Executor ex(std::move(cm.program));
+      ex.params_data()[0] = 1.0;
+      double g = 0.0;
+      (void)ex.gradient(&g);
+      expect_true("unknown phase literal: folds only when the phases agree",
+                  want.has_value());
+      if (want) expect_eq("unknown phase literal: d/dmu", g, *want);
+    } catch (const std::exception& e) {
+      expect_true(std::string("unknown phase literal: refused for the "
+                              "phase, got '") +
+                      e.what() + "'",
+                  !want && std::string(e.what()).find("packet phase") !=
+                               std::string::npos);
+    }
+    return;
+  }
   const auto max_ref = [&](double scale) {
-    const std::vector<double> values{0.0, nan, 2.0 * scale, 3.0 * scale};
-    if (array_phase_known) return stan::math::max(values);
-    double r = values[0];
-    for (double x : values)
-      if (r < x) r = x;
-    return r;
+    return stan::math::max(std::vector<double>{
+        literal[0], literal[1], literal[2] * scale, literal[3] * scale});
   };
   Eigen::RowVectorXd zeros(2);
   zeros << 0.0, -0.0;
@@ -16883,6 +17005,8 @@ int main() {
       {"literal_extrema_fold_matches_loop",
        test_literal_extrema_fold_matches_loop},
 #endif
+      {"extrema_unknown_phase_folds_only_when_phases_agree",
+       test_extrema_unknown_phase_folds_only_when_phases_agree},
   };
   for (const auto& c : cases) {
     const int before = failures;
