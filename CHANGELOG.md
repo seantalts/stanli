@@ -1,5 +1,221 @@
 # Changelog
 
+## 0.37.0
+
+`0.37.0` delivers a **~15%+ cumulative Linux x86-64 corpus speedup** over
+`0.36.0` through a new direct 256-bit AVX2+FMA `FOR_BLOCK` JIT micro-assembler,
+data-aware sparse and unique-row linear-algebra compression, inline fixed
+small-matrix lowering, cautious auto spare-core parallelism for heavy NUTS
+models, and retirement of all 88 legacy AOT C++ density kernels. It also brings
+the **WASM SIMD128 JIT to webR** (`3.1x–3.9x` faster gradients in browser R)
+and overhauls the browser demo with a collapsible hierarchical results tree,
+FFT ESS, and group plots.
+
+### Performance
+
+- **Direct x86-64 256-bit AVX2+FMA `FOR_BLOCK` micro-assembler:** Added a
+  self-contained 256-bit YMM micro-assembler in `rust/stanli_jit` for flat
+  64-lane `FOR_BLOCK` inner loops (with runtime CPUID dispatch keeping static
+  binaries x86-64-v1 baseline clean and automatic Cranelift `F64X2` fallback on
+  older CPUs, ARM64, and WASM). Delivers `-2.19%` geomean across 398 models on
+  Linux x86-64, with top wins on `arK` (1.45x), `radon_pooled` (1.34x),
+  `logearn_*` (1.31x–1.33x), and `nes` (1.32x) (#852).
+- **Sparse/0-1 `X * beta` compression, unique-row & sufficient-statistic
+  collapse, and inline small-matrix ops (`d <= 6`):** Stage-1 specialization
+  now compresses sparse and 0/1 indicator data design matrices, deduplicates
+  repeated predictor rows and collapses eligible likelihoods to sufficient
+  statistics, and lowers fixed small-matrix products, Cholesky solves, and
+  quadratic forms directly in StanLIR. Delivers `-2.13%` geomean across 398
+  models on Linux x86-64, including `nes_logit_model` (42.6x),
+  `walker_rw1_model` (3.29x), `rstanarm_glm_gaussian` (2.57x),
+  `bmgarch_bekk_arma` (1.85x), `bmgarch_ccc` (1.73x), `nn_rbm1bJ10` (1.69x),
+  `i319_pois_fixed` (1.57x), `prophet` (1.18x), and `ctsem_ctsm` (1.13x) (#847).
+- **Cautious auto spare-core `parfor` for heavy NUTS models:** Added
+  `STANLI_THREADS_PER_CHAIN_AUTO` (`0`, new default) to assign idle physical
+  cores to heavy outlined `OP_PAR_FOR` loops when `chains < cores` and measured
+  native gradient cost is `>= 200 us`, with cgroup v1/v2 quota awareness, lazy
+  thread startup, exact bit-reproducible chunk reductions, and zero overhead on
+  small/medium models (explicit `threads_per_chain = 1` or `STAN_NUM_THREADS=1`
+  opts out cleanly) (#849).
+- **Retired all 88 legacy AOT C++ density kernels & CVODES adjoint reuse:**
+  Removed `-55,848` net LOC of legacy C++ density templates in favor of the
+  Stan-written standard library (`+25.2%` WASM JIT speed, `-15.4%` WASM binary
+  size, `-4.7%` native dylib size) and reused CVODES adjoint memory across
+  evaluations (#835).
+- **JIT, block math, and kernel optimizations:**
+  - Branch directly on comparison predicates in the Cranelift JIT and simplify
+    `std_normal_lcdf_scaled` to a single return (`+1.7%` corpus geomean on
+    Linux x86-64; `sw_cens` 1.093x Linux / 1.126x macOS) (#851).
+  - Vectorized SSE2 block math, windowed `parfor` captures, JIT table
+    bounds-check elision, rolled literal-reduction & convolution loops, JIT
+    scalar promotion across chunk-free scopes, cold callout check blocks,
+    32-byte loop alignment on Linux x86-64 GCC, `beta_lcdf`/`beta_lccdf`
+    linear-space tanh-sinh quadrature (`12x–16.6x` on `cm_betadiscrete`),
+    vectorized per-row `categorical_logit_glm`, `lgamma` / row-wise
+    categorical / mixture optimizations, native JIT `log1m`, and trimmed
+    small-model dispatch overhead (#836, #837, #838, #839, #840, #841, #842,
+    #843, #844, #850).
+
+### Features
+
+- **webR WASM SIMD128 JIT:** Enabled the StanLIR-Core to WebAssembly SIMD128
+  JIT in webR side-module builds using `wasmTable.get(ptr)` helper dispatch and
+  lazy `Module.addFunction` hook installation wrapped in WebAssembly
+  `try`/`catch_all`. Keeps `dyn.load()` completely `eval()`-free with clean
+  interpreter fallback under strict CSP, delivering `3.1x–3.9x` faster
+  gradients in webR 0.6.0/0.6.1 with bit-identical results (#853).
+- **Browser demo UX overhaul:** Replaced the flat results table with a
+  hierarchical collapsible parameter tree, lazy time-sliced posterior stats and
+  FFT ESS (`565x` faster initial render), paginated caterpillar and 2D heatmap
+  group plots, file-tree arrow-key navigation, filter/sort and Stop controls,
+  discrete integer bar plots, constant-parameter plot suppression, and
+  throttled worker progress updates (#831, #835, #841, #845).
+
+### Fixes
+
+- Hardened Python `fork()` safety, fixed WASM `scalar_math`/`Erfc` NaN-sign
+  parity, fixed the `ldaK5` browser worker hang, and resolved ASan and parallel
+  test flakes (`signature_refs`, `test_parfor_loops`,
+  `perf_map_file_is_written_on_install`, `test_bench_interp_wasm`) (#835, #840,
+  #841, #843, #853).
+
+### Docs and internal
+
+- Aligned speedup histograms and added wall-clock time-saved benchmark charts
+  (#833, #834).
+- Unified the native `stanli-compile` CLI, `KernelShape` descriptors, solver
+  callback lifetimes, check protocol, TLS-free MIR lowering, and
+  schema-generated scalar AD metadata (#830, #832, #836).
+- Cut heavy PR CI wall time from ~62 min to ~20 min via multi-point
+  `stanli_check --points` batching, PR `wasm` browser builds, `win_amd64`
+  `signature_refs_smoke`, and Clang test PCH `-fno-pch-timestamp` ccache reuse
+  (#846, #848).
+
+## 0.36.0
+
+> **Heads-up: major architectural release.** `0.36.0` replaces stanli's runtime
+> engine end-to-end with **StanLIR** (a new staged intermediate representation
+> and static reverse-mode autodiff pipeline), a **Cranelift native JIT** on
+> macOS, Linux, and Windows, a **WASM SIMD128 JIT** in the browser, a flat
+> bytecode VM, and a new standard library written directly in Stan. We ran
+> extensive release qualification across all platforms—418 numerical replays,
+> 19,035 Stan conformance checks, multi-platform W^X/`fork()`/soak/fuzz tests,
+> and 4-chain NUTS parity against CmdStan—but because almost every layer under
+> the hood changed, **please report any bugs, crashes, or unexpected results**
+> at https://github.com/seantalts/stanli/issues. If you ever suspect a native
+> JIT issue, setting `STANLI_DISABLE_JIT=1` falls back cleanly to the bytecode
+> interpreter and is very helpful to include in a bug report.
+
+Across the 404-model corpus against CmdStan 2.40.0 on Apple M3 Ultra, median
+gradient speedup rises to **2.79x** (geomean **3.34x**), with **403 of 404**
+models faster than CmdStan and a **30x** median estimated total
+compile+sampling speedup. Native and WebAssembly binaries also shrink by
+roughly a quarter as combinatorial C++ density templates give way to StanLIR
+and the Stan-written standard library.
+
+### Architecture & Performance
+
+- **StanLIR + Cranelift native JIT (macOS, Linux, Windows x64):** Models lower
+  once from embedded `stanc3` Portable MIR (`STANLI6:`) into StanLIR, fold
+  data-only expressions and loop tables at load time, differentiate statically
+  into a Joint `FwdBwd` program, and compile hot loops to native x86-64 /
+  ARM64 machine code via Cranelift with 64-element SIMD register fusion and
+  native `BLOCK_*` math callouts. Sampling starts immediately on the bytecode
+  VM and hands off to native code mid-run with bit-identical finite results
+  (#780, #787, #789, #808, #819).
+- **WASM SIMD128 JIT & flat bytecode VM:** Added a zero-dependency C++
+  `StanLIR-Core -> WASM` SIMD128 emitter for SIMD128-capable browsers and
+  Node.js (sharing linear memory zero-copy) and replaced the recursive tree
+  interpreter with a lazy flat pre-decoded bytecode VM (`VmFunc`), speeding up
+  the native interpreter path by **2.76x** geomean (`29.18 -> 10.59 us/grad`)
+  (#799, #824, #825).
+- **Stan-Math-in-Stan stdlib + `@vjp(...)` custom pullbacks:** Over 100
+  univariate and multivariate distributions now live as readable
+  `.stanfunctions` in `runtime/stdlib/`, compiled via `stanc3 --stdlib` with
+  `@vjp(...)` custom reverse-mode rules and automatic `Stage::Data` `propto`
+  pruning (no manual `include_summand`). Pure-double dense linear algebra
+  kernels dispatch directly to Apple Accelerate BLAS/LAPACK on Apple silicon
+  (#810, #811, #813, #815, #816, #824).
+- **Automatic within-chain parallelism (`OP_PAR_FOR`):** Eligible heavy
+  independent `for` loops (above ~200 us estimated work) outline automatically
+  and execute across threads with deterministic chunk reduction (#801).
+- **7x Apple Silicon stack-alignment jitter fix:** Enforced 16-byte explicit
+  stack-slot alignment in Cranelift so 16-byte NEON spills never straddle
+  16 KB pages depending on `argv`/environment layout (`radon_county_intercept`
+  -46.5%, `radon_variable_slope_noncentered` -42.6%) (#822).
+- **73x faster wide-fit `stanli_diagnose()` & 28x faster `summary()`:**
+  Eliminated redundant two-pass computation and shared rank-normalization
+  across parallel column tiles (`5,102` columns x 4 chains x 1,000 draws:
+  `22.25 s -> 0.30 s` in R with 0-ULP parity) (#824).
+- **Real-world `rmsb::borm()` speedups (#807):** Inlined `@vjp` pullbacks for
+  `std_normal_lcdf` and `log_inv_logit_diff` turn `rmsb::borm()` probit models
+  from 1.87x slower than CmdStan into **3.0x faster** (`3.4x` faster on
+  logistic) (#809, #810, #813).
+- **Smaller binaries & leaner runtime:** Replaced ad-hoc `thread_local`
+  scratch vectors with a unified `EvalState` `ScratchArena`, retired
+  `MirInterp<var>` and legacy kernel/opcode scaffolding, and cut stripped
+  `libstanli.dylib` by ~27%, `libstanli.a` by ~47%, and `stanli.wasm` by ~23%
+  (#814, #821, #822, #824, #825).
+
+### Features & Behavior Changes
+
+- **Python inference parity:** Added `Model.fixed_param()`, `Model.laplace()`,
+  `Model.pathfinder()`, and `Model.variational()` alongside `sample()` and
+  `optimize()` in the numpy-only Python package (#819).
+- **`cmdstanr` v1.0 & R/Python defaults (#807):**
+  - `optimize_model()` (R) and `Model.optimize()` (Python) now default to
+    `jacobian = FALSE` / `jacobian=False` (matching `cmdstanr` v1.0 and
+    `rstan::optimizing()`); `laplace_model()` / `Model.laplace()` keep
+    `jacobian = TRUE` / `jacobian=True` (#809).
+  - `seed` now defaults to `NULL` (R, respecting `set.seed()` / `.Random.seed`
+    discipline) and `None` (Python, fresh entropy per call) instead of a fixed
+    default seed (#809).
+  - R `sample_model()` supports `pars` and `include` with C-level pre-allocation
+    draw filtering (#809).
+- **R ecosystem & BridgeStan polish:**
+  - `posterior::as_draws*` S3 methods now register automatically via
+    `r/NAMESPACE` regardless of package load order (#824).
+  - `bridgestan_data(whiten(...))` now preserves whitening across both Python
+    and R via a single C++ manifest codec (`stanli_model_bridgestan_data`)
+    (#824).
+  - Partial constrained inits (`unconstrain(..., partial = TRUE)`) now run
+    natively in `InitInterp` without round-tripping through `write_array` or
+    JSON (#823).
+- **Removed `--fast-math` mode:** Dropped fast-math mode across the compiler,
+  runtime, and bindings so all runs follow one accurate numerical contract
+  (#793).
+
+### Fixes
+
+- **JSON data loader hardening:** Guarded against malformed nested JSON,
+  ragged/mixed arrays, and deep nesting (caught by libFuzzer ASan+UBSan)
+  (#812).
+- **Thread-scoped message capture:** Replaced process-global message capture
+  with per-thread/worker-propagated `stanli_message_queue`, eliminating
+  cross-talk across concurrent Python handles and BridgeStan memory retention
+  (#821).
+- **OCaml compiler & R bridge hardening:** Fixed 1-tuple function calls,
+  left-to-right tuple/array evaluation order, `#include` file-descriptor leaks
+  on compile errors, and replaced positional R bridge option lists with
+  validated named lists (#820).
+- **R/Python correctness & reliability:** Fixed `OptimizeResult` 2D+ reshaping,
+  zero-size `Fit` indexing, post-warmup `summary()`/`stanli_diagnose()`,
+  `rstan::constrain_pars()`, `laplace_whiten` locking, explicit clean refusal
+  of recursive user-defined functions, and automated Windows 16/32 KiB
+  probestack + `FreeLibrary` unload checks (#809, #817, #818, #823).
+
+### Docs & Verification
+
+- Overhauled all human-facing documentation for StanLIR (`README.md`,
+  `python/README.md`, `r/README.md`, `js/README.md`, `docs/how-it-works.md`,
+  `docs/lowering-walkthrough.md`, `docs/hacking.md`, and user guides), added a
+  plain-English `docs/optimizations.md` and `0.36.0` breakdown in
+  `docs/install-size.md`, and refreshed all 404-model corpus and
+  interpreter/WASM benchmarks (#827, #828).
+- Full Stan conformance suite verified **19,035** cases with **0 mismatches,
+  0 crashes, and 0 regressions** (with 80-digit `mpmath` arbitration), plus
+  418/418 corpus numerical replays within `1e-9` (#809, #821, #823).
+
 ## 0.35.0
 
 Most of the models whose gradients were still slower than CmdStan's in
