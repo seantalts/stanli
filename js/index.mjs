@@ -19,18 +19,34 @@ const MAX_WORKERS = Math.max(
     2, Math.min(8, ((typeof navigator !== "undefined" &&
                      navigator.hardwareConcurrency) || 4)));
 
-function acquire() {
-  let slot = pool.find((s) => !s.busy);
-  if (!slot && pool.length < MAX_WORKERS) {
-    slot = { worker: new Worker(new URL("./worker.js", import.meta.url)),
-             busy: false };
-    pool.push(slot);
-  }
+function spawn() {
+  const slot = { worker: new Worker(new URL("./worker.js", import.meta.url)),
+                 busy: true, dead: false };
+  pool.push(slot);
+  return slot;
+}
+
+// A request that is still waiting for a worker leaves the queue as soon
+// as its signal aborts, so a stopped run gives up its place in line.
+function acquire(signal) {
+  const slot = pool.find((s) => !s.busy);
   if (slot) {
     slot.busy = true;
     return Promise.resolve(slot);
   }
-  return new Promise((res) => waiters.push(res));
+  if (pool.length < MAX_WORKERS) return Promise.resolve(spawn());
+  return new Promise((resolve, reject) => {
+    const waiter = (s) => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve(s);
+    };
+    const onAbort = () => {
+      waiters.splice(waiters.indexOf(waiter), 1);
+      reject(signal.reason);
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    waiters.push(waiter);
+  });
 }
 
 function release(slot) {
@@ -39,9 +55,30 @@ function release(slot) {
   else slot.busy = false;
 }
 
+// Nothing can interrupt a worker in the middle of a run, so cancelling
+// terminates it. A fresh worker takes its place for the next request in
+// the queue; it loads the runtime again on first use.
+function discard(slot) {
+  slot.dead = true;
+  slot.worker.terminate();
+  pool.splice(pool.indexOf(slot), 1);
+  const next = waiters.shift();
+  if (next) next(spawn());
+}
+
+// `opts.signal` is an optional AbortSignal. Aborting it rejects the
+// request with the signal's reason (an AbortError unless the caller gave
+// another) and terminates the worker if the request already holds one.
 function request(msg, opts) {
-  return acquire().then((slot) => {
+  const signal = opts.signal;
+  if (signal && signal.aborted) return Promise.reject(signal.reason);
+  return acquire(signal).then((slot) => {
+    if (signal && signal.aborted) {
+      release(slot);
+      throw signal.reason;
+    }
     const w = slot.worker;
+    let onAbort = null;
     return new Promise((resolve, reject) => {
       w.onmessage = (e) => {
         const m = e.data;
@@ -60,11 +97,19 @@ function request(msg, opts) {
         reject(new Error("stanli worker: " + (e.message ||
                                               "failed to load")));
       };
+      if (signal) {
+        onAbort = () => {
+          discard(slot);
+          reject(signal.reason);
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
       w.postMessage(msg);
     }).finally(() => {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
       w.onmessage = null;
       w.onerror = null;
-      release(slot);
+      if (!slot.dead) release(slot);
     });
   });
 }
@@ -77,6 +122,7 @@ function request(msg, opts) {
  * @param {object} [opts]
  * @param {number} [opts.chains=2] Workers to warm (first gets stanc3).
  * @param {function} [opts.onProgress]
+ * @param {AbortSignal} [opts.signal]
  */
 export function preload(opts) {
   const o = opts || {};
@@ -90,6 +136,8 @@ export function preload(opts) {
 /** Compile Stan source to portable MIR (one worker loads stanc3).
  * @param {Object} opts
  * @param {string} opts.code
+ * @param {AbortSignal} [opts.signal]  Aborting it stops the compile, as
+ *   in sample().
  * @returns {Promise<{mir: string, warnings: string[],
  *                    ms: {stanc: number}}>}
  *   `warnings` are the compiler's warnings. */
@@ -159,6 +207,11 @@ function pathfinderInitOptions(value) {
  *   rows (at least one row).
  *   Pathfinder streams {live: {phase: "path", iter, lp}} instead, one
  *   message per L-BFGS iterate.
+ * @param {AbortSignal} [opts.signal]  Aborting it stops the run: the
+ *   promise rejects with the signal's reason (an AbortError by default)
+ *   and the worker that runs the chain is terminated, so the pool
+ *   replaces it with a fresh one. A call still waiting for a worker
+ *   never starts.
  * @returns {Promise<{names: string[], samples: number, generatedStart: number,
  *                    columns: Object<string, Float64Array>,
  *                    exactLp: boolean,
@@ -224,15 +277,16 @@ export function sample(opts) {
  * configuration. Returns the native R/Python diagnostic report as text,
  * using only post-warmup draws. Inputs are copied, never transferred away.
  * WALNUTS and Pathfinder do not expose the required sampler statistics.
+ * `opts.signal` cancels it, as in sample().
  * @returns {Promise<string>} */
-export async function diagnose(fits) {
-  return (await diagnoseReport(fits)).text;
+export async function diagnose(fits, opts) {
+  return (await diagnoseReport(fits, opts)).text;
 }
 
 /** diagnose(), with the report's verdict as numbers: `failed` checks and
  * `unavailable` ones, which could not be computed.
  * @returns {Promise<{text: string, failed: number, unavailable: number}>} */
-export async function diagnoseReport(fits) {
+export async function diagnoseReport(fits, opts) {
   const chains = Array.isArray(fits) ? fits : [fits];
   const first = chains[0];
   if (!first || !Number.isInteger(first.samples) || first.samples < 1 ||
@@ -254,5 +308,6 @@ export async function diagnoseReport(fits) {
   return request({ cmd: "diagnose", names: first.names, samples: first.samples,
                    maxDepth: first.maxDepth,
                    chains: chains.map((fit) => fit.columns),
-                   stats: chains.map((fit) => fit.samplerStats) }, {});
+                   stats: chains.map((fit) => fit.samplerStats) },
+                 { signal: opts && opts.signal });
 }

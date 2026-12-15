@@ -138,6 +138,20 @@
   .pfilter { font: inherit; font-size: .85rem; width: 15rem; margin-top: .7rem;
              background: transparent; color: inherit; padding: .2rem .4rem;
              border: 1px solid #8884; border-radius: 4px; }
+  /* The filter's count and Clear button sit on its line. */
+  .ftools { display: flex; align-items: baseline; gap: .5rem;
+            flex-wrap: wrap; }
+  .ftools button.mini { margin-right: 0; }
+  .fcount { font-size: .8rem; opacity: .7; }
+  /* A summary header is a button that sorts by its column. The arrow
+     shows the direction; the faint double arrow marks a column that the
+     table is not sorted by. */
+  th button.sort { all: unset; cursor: pointer; white-space: nowrap; }
+  th button.sort:focus-visible { outline: 2px solid #4a7;
+                                 outline-offset: 2px; border-radius: 2px; }
+  th .si { display: inline-block; min-width: 1em; margin-left: .15rem;
+           font-size: .75em; opacity: .35; text-align: center; }
+  th[aria-sort] .si { opacity: 1; }
   tr.plotrow td { white-space: normal; }
   .cnote { font: .85rem system-ui, sans-serif; opacity: .8; padding: .3rem 0; }
   .gq { margin-top: .8rem; }
@@ -228,7 +242,9 @@ graph and runs Stan Dynamic HMC,
 </div>
 
 <div class="bar">
-  <button id="run">Run</button><span class="hint" id="runhint"></span>
+  <button id="run">Run</button><button id="stop" class="plain" hidden
+    title="Stop the run; the page is ready for another">Stop</button><span
+    class="hint" id="runhint"></span>
   <label>sampler <select id="sampler">
     <option value="nuts">Stan-dard Dynamic HMC</option>
     <option value="walnuts">WALNUTS</option>
@@ -771,12 +787,13 @@ let cmpMode = null;
 let singleMode = null;
 let singleSelName = null;
 
-async function completedFit(results, sampler) {
+async function completedFit(results, sampler, signal) {
   let diagnostics = null;
   if (sampler === "nuts") {
     try {
-      diagnostics = await diagnoseReport(results);
+      diagnostics = await diagnoseReport(results, { signal });
     } catch (err) {
+      if (signal && signal.aborted) throw err;
       // A reporting failure must not discard successfully sampled draws.
       diagnostics = { text: "Sampling diagnostics unavailable: " + err.message,
                       failed: null };
@@ -841,7 +858,7 @@ async function runChains(sampler, opts, nChains, seed, onLive) {
   for (const r of results)
     for (const k of ["lower", "sample"]) ms[k] += r.ms[k];
   return {
-    fit: await completedFit(results, sampler),
+    fit: await completedFit(results, sampler, opts.signal),
     // Pathfinder only: which iterate of each path the ELBO chose.
     selected: results.map((r) => (r.pathfinder ? r.pathfinder.selectedIter
                                                : -1)),
@@ -938,12 +955,34 @@ function markCompileError(msg) {
   caretTo(code, errLine, +m[2]);
 }
 
+// The run in progress, as its AbortController; null when the page is idle.
+// Stop aborts it, which terminates the worker of every chain (see sample()
+// in stanli.mjs), and puts the controls back at once, so Run works again
+// without a reload. The stopped run then unwinds through its AbortError.
+// By then it is no longer the current run, so it leaves the controls and
+// the status line alone.
+let running = null;
+function endRun(status) {
+  running = null;
+  $("run").disabled = false;
+  $("run").textContent = "Run";
+  $("stop").hidden = true;
+  $("status").textContent = status;
+}
+$("stop").onclick = () => {
+  if (!running) return;
+  running.abort();
+  endRun("stopped");
+};
+
 $("run").onclick = async () => {
   $("err").textContent = "";
   clearErrLine();
   if (dataError()) return;
+  const ctl = (running = new AbortController());
   $("run").disabled = true;
   $("run").textContent = "Running\u2026";
+  $("stop").hidden = false;
   // Park the plots before the table they may be sitting in is wiped.
   $("plotshome").appendChild($("plots"));
   $("out").innerHTML = "";
@@ -979,13 +1018,14 @@ $("run").onclick = async () => {
             initRadius: Number($("pfradius").value),
           }
         : null,
+    signal: ctl.signal,
   };
   try {
     // Compile once; every chain of every sampler then runs from the same
     // MIR, in its own worker, all simultaneously.
     $("status").textContent = "compiling (stanc3)";
     const tWall = performance.now();
-    const compiled = await compile({ code: opts.code });
+    const compiled = await compile({ code: opts.code, signal: ctl.signal });
     const runOpts = { ...opts, mir: compiled.mir };
     if (mode === "both") {
       await runCompare(runOpts, nChains, seed, compiled, tWall);
@@ -996,12 +1036,12 @@ $("run").onclick = async () => {
     }
     $("csv").hidden = false;
   } catch (e) {
-    $("err").textContent = String(e.message || e);
-    markCompileError($("err").textContent);
+    if (!ctl.signal.aborted) {
+      $("err").textContent = String(e.message || e);
+      markCompileError($("err").textContent);
+    }
   }
-  $("run").disabled = false;
-  $("run").textContent = "Run";
-  $("status").textContent = "";
+  if (running === ctl) endRun("");
 };
 
 async function runSingle(mode, opts, nChains, seed, compiled, tWall) {
@@ -1117,7 +1157,7 @@ async function runCompare(opts, nChains, seed, compiled, tWall) {
     const ms = { lower: 0, sample: 0 };
     for (const r of rs)
       for (const k of ["lower", "sample"]) ms[k] += r.ms[k];
-    return { fit: await completedFit(rs, w), ms };
+    return { fit: await completedFit(rs, w, opts.signal), ms };
   };
   const [rn, rw] = await Promise.all([collect("nuts"), collect("walnuts")]);
   cmpFits = { nuts: rn.fit, walnuts: rw.fit };
@@ -1449,6 +1489,7 @@ async function runNutsPathfinder(opts, nChains, seed, compiled, tWall) {
     cols.nuts.querySelector(".times").textContent =
         `${msText(performance.now() - t0)} elapsed`;
   }, 200);
+  opts.signal?.addEventListener("abort", () => clearInterval(clock));
 
   const pfHandler = liveHandler(pfLive, progress, redrawPath);
   const nutsHandler = liveHandler(live, progress, redrawNuts);
@@ -1507,7 +1548,7 @@ async function runNutsPathfinder(opts, nChains, seed, compiled, tWall) {
   const ms = { lower: 0, sample: 0 };
   for (const r of rs)
     for (const key of ["lower", "sample"]) ms[key] += r.ms[key];
-  v.nutsFit = await completedFit(rs, "nuts");
+  v.nutsFit = await completedFit(rs, "nuts", opts.signal);
   showDiagnostics(cols.nuts.querySelector(".ctable"), v.nutsFit);
   cmpFits = { nuts: v.nutsFit, pathfinder: v.pfFit };
   const wall = performance.now() - tWall;
@@ -1879,7 +1920,7 @@ function buildTree(names, start) {
       n.name = null;
       n.list.unshift(self);
     }
-    n.list.forEach((k, i) => { k.idx = i; walk(k); });
+    n.list.forEach((k, i) => { k.idx = k.ord = i; walk(k); });
     if (n.name != null) T.order.push(n.name);
     // Elements 1..d of every index, each present once: a dense
     // container whose shape can be shown as [d1 × d2]. Anything else
@@ -1912,6 +1953,8 @@ const PAGE = 50, PAGE_MAX = 100;
 let TREE = null, views = [], filterQ = "";
 const SUM_HEAD = ["parameter", "mean", "sd", "5%", "50%", "95%", "R&#770;",
                   "ESS"];
+// What each SUM_HEAD column sorts by: the name, or a statistic.
+const SUM_KEYS = ["name", "mean", "sd", "q5", "q50", "q95", "rhat", "ess"];
 const PF_HEAD = ["parameter", "NUTS mean", "NUTS sd", "PF mean", "PF sd",
                  "|&Delta;mean| / NUTS sd"];
 
@@ -1919,14 +1962,22 @@ function resetResults() {
   TREE = null;
   views = [];
   filterQ = "";
+  sortKey = sortFit = null;
+  sortDir = 1;
+  ++sortSeq;
   for (const q of [0, 1]) QUEUES[q].length = HEADS[q] = 0;
   setNote($("plotshome"), "");
 }
 
 function makeView(root, f, kind) {
   const head = kind === "pf" ? PF_HEAD : SUM_HEAD;
-  const table = "<table><thead><tr>" +
-      head.map((h) => `<th>${h}</th>`).join("") +
+  const th = kind === "pf" ? (h) => `<th>${h}</th>`
+      : (h, i) => `<th><button type="button" class="sort" ` +
+                  `data-k="${SUM_KEYS[i]}" title="Sort by this column. ` +
+                  `Click again to reverse, a third time for the model's ` +
+                  `order">${h}<span class="si" ` +
+                  `aria-hidden="true"></span></button></th>`;
+  const table = "<table><thead><tr>" + head.map(th).join("") +
       "</tr></thead><tbody></tbody></table>";
   const box = document.createElement("div");
   const gq = TREE.sec[1].n;
@@ -1950,6 +2001,7 @@ function makeView(root, f, kind) {
   box.addEventListener("click", (e) => onTableClick(v, e));
   box.addEventListener("keydown", (e) => onGroupKey(v, e));
   renderSection(v, 0);
+  paintSortHeaders();
   // Group rows summarize their elements once every element has stats.
   if (v.fillGroup && TREE.sec[0].list.some((k) => k.name == null))
     whenStats(f, f.names.slice(0, resultSectionStart(f)),
@@ -2101,6 +2153,8 @@ function restoreSelection() {
     showPlots(tr, singleMode, false);
 }
 function onTableClick(v, e) {
+  const sort = e.target.closest("button.sort");
+  if (sort) return sortBy(v, sort.dataset.k);
   const btn = e.target.closest("button[data-more]");
   const tr = e.target.closest("tr");
   if (!tr || tr.classList.contains("plotrow") || tr.closest("thead")) return;
@@ -2157,25 +2211,173 @@ function plotRow(tr, plots) {
   return row;
 }
 
-// The filter keeps the variables whose name contains the text.
+// The filter keeps the variables whose name contains the text, ignoring
+// case, and updates on every keystroke. A count of the variables that
+// match shows while it is in use; Escape or Clear empties it.
 function filterBox() {
-  if (TREE.order.length <= 10) return null;
-  const box = document.createElement("input");
-  box.type = "search";
-  box.className = "pfilter";
-  box.placeholder = "Filter parameters…";
-  box.setAttribute("aria-label", "Filter parameters");
-  box.oninput = () => {
+  if (TREE.tops.length <= 1) return null;
+  const wrap = document.createElement("div");
+  wrap.className = "ftools";
+  wrap.innerHTML =
+      `<input type="search" class="pfilter" placeholder="Filter parameters…" ` +
+      `aria-label="Filter parameters">` +
+      `<button type="button" class="plain mini" hidden>Clear</button>` +
+      `<span class="fcount" role="status"></span>`;
+  const [box, clear, count] = wrap.children;
+  const update = () => {
     filterQ = box.value.trim().toLowerCase();
-    TREE.show = TREE.tops.map((t) => !filterQ ||
-                                     t.label.toLowerCase().includes(filterQ));
+    TREE.show = TREE.tops.map((t) => matchesFilter(t.label, filterQ));
+    clear.hidden = !filterQ;
+    count.textContent = filterQ
+        ? filterCount(TREE.show.filter(Boolean).length, TREE.tops.length) : "";
     views.forEach(applyFilter);
   };
-  return box;
+  box.oninput = update;
+  box.onkeydown = (e) => {
+    if (e.key !== "Escape" || !box.value) return;
+    e.preventDefault();
+    box.value = "";
+    update();
+  };
+  clear.onclick = () => {
+    box.value = "";
+    update();
+    box.focus();
+  };
+  return wrap;
 }
+// `q` is already trimmed and lower case.
+const matchesFilter = (label, q) => !q || label.toLowerCase().includes(q);
+const filterCount = (n, of) =>
+    n ? `${n} of ${of} variable${of === 1 ? "" : "s"}` : "no variable matches";
 function applyFilter(v) {
   for (const body of v.body)
     for (const tr of body.rows) tr.hidden = !TREE.show[+tr.dataset.t];
+}
+
+// ---- sorting ----------------------------------------------------------------
+// A click on a summary header orders the rows by that column, a second
+// click reverses the order, and a third puts back the order of the
+// model. Each level of the tree sorts on its own: variables among
+// variables, the elements of a container among themselves. The parameter
+// column sorts variable names alphabetically and keeps the elements of a
+// container in index order. A group row sorts by what it shows: its
+// worst R̂ and its smallest ESS. For the other columns, which it leaves
+// empty, it sorts by its first element in the new order. A missing value
+// (the R̂ and ESS of a constant column, or a statistic that cannot be
+// computed) sorts last in either direction.
+//
+// R̂ starts from high to low and every other column from low to high, so
+// the first click on either diagnostic puts the problems at the top. The
+// order follows the fit of the table that was clicked; in a comparison
+// both tables share one tree, so the other table follows it too.
+let sortKey = null, sortDir = 1, sortFit = null, sortSeq = 0;
+
+// NaN sorts last whichever way `dir` points.
+function sortCompare(a, b, dir) {
+  const an = Number.isNaN(a), bn = Number.isNaN(b);
+  if (an || bn) return an - bn;
+  return dir * (a - b);
+}
+// Sort every list in the tree T by `value(node)`, which runs on a node
+// after its own children are sorted. Ties keep the order of the model.
+// T.order, the order that the arrow keys step through, follows.
+function sortTree(T, value, dir) {
+  const visit = (n) => {
+    n.list.forEach(visit);
+    n.list.sort((a, b) => sortCompare(a.sv, b.sv, dir) || a.ord - b.ord);
+    n.list.forEach((k, i) => { k.idx = i; });
+    n.sv = value(n);
+  };
+  T.sec.forEach(visit);
+  T.order = [];
+  const walk = (n) => {
+    if (n.name != null) T.order.push(n.name);
+    n.list.forEach(walk);
+  };
+  T.sec.forEach(walk);
+}
+// A leaf's statistic. A group's is the worst R̂ or the smallest ESS of
+// its children, as its row shows them, or else its first child's value.
+function statValue(f, n, key) {
+  if (n.name != null) {
+    const x = colStats(f, n.name)[key];
+    return Number.isFinite(x) ? x : NaN;
+  }
+  if (key !== "rhat" && key !== "ess") return n.list.length ? n.list[0].sv : NaN;
+  let worst = NaN;
+  for (const k of n.list)
+    if (Number.isNaN(worst) || (key === "rhat" ? k.sv > worst : k.sv < worst))
+      worst = k.sv;
+  return worst;
+}
+// The value that `key` sorts the nodes of tree T by; null is the order
+// of the model.
+function sortValue(T, f, key) {
+  if (key === "name") {
+    const rank = new Map([...T.tops]
+        .sort((a, b) => a.label.localeCompare(b.label, "en",
+                                               { numeric: true }))
+        .map((t, i) => [t, i]));
+    return (n) => (rank.has(n) ? rank.get(n) : n.ord);
+  }
+  return key ? (n) => statValue(f, n, key) : (n) => n.ord;
+}
+function sortBy(v, key) {
+  if (TREE !== v.tree) return;
+  const first = key === "rhat" ? -1 : 1;
+  const same = sortKey === key && sortFit === v.fit;
+  if (same && sortDir !== first) {
+    sortKey = sortFit = null;
+    sortDir = 1;
+  } else {
+    sortDir = same ? -sortDir : first;
+    sortKey = key;
+    sortFit = v.fit;
+  }
+  const seq = ++sortSeq, tree = TREE, f = v.fit, dir = sortDir;
+  const by = sortKey;
+  const apply = () => {
+    // A later click, or a new run, has taken over.
+    if (seq !== sortSeq || TREE !== tree) return;
+    sortTree(tree, sortValue(tree, f, by), dir);
+    rerenderViews();
+    paintSortHeaders();
+  };
+  if (!by || by === "name") return apply();
+  // Sorting needs every column's statistics. They come from the
+  // background queue, in slices, so a wide model keeps the page
+  // responsive; the header shows an ellipsis until they are in.
+  paintSortHeaders(true);
+  whenStats(f, f.names, apply);
+}
+// Draw the rows of every view again in the order of the tree. The plots
+// are parked first; the selection is then revealed, so its row and its
+// plots come back even if the new order put them on a later page.
+function rerenderViews() {
+  for (const v of views) {
+    if (v.tree !== TREE) continue;
+    for (const row of v.root.querySelectorAll("tr.plotrow")) parkPlots(row);
+    const was = v.done;
+    v.done = [false, false];
+    was.forEach((done, s) => { if (done) renderSection(v, s); });
+  }
+  const sel = cmpFits ? cmpSelName : singleSelName;
+  if (sel) revealName(sel);
+  restoreSelection();
+  pump(10, true);
+}
+function paintSortHeaders(pending) {
+  for (const v of views)
+    for (const b of v.root.querySelectorAll("button.sort")) {
+      const on = v.fit === sortFit && b.dataset.k === sortKey;
+      const th = b.parentElement;
+      if (on) th.setAttribute("aria-sort", sortDir > 0 ? "ascending"
+                                                       : "descending");
+      else th.removeAttribute("aria-sort");
+      b.lastChild.textContent = !on ? "↕" : pending ? "…"
+          : sortDir > 0 ? "▲" : "▼";
+    }
 }
 
 // Constant values print exactly; everything else to four digits. A

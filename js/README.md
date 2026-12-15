@@ -94,8 +94,8 @@ mode does no PSIS resampling.
 
 | Function | Does |
 | --- | --- |
-| `sample({code \| mir, data, seed, warmup, samples, delta, sampler, maxError, pathfinderInit, onProgress, onLive})` | Compile (unless `mir` is given) and draw. Defaults: `seed` 1, `warmup` 1000, `samples` 1000, `delta` 0.8, `sampler` `"nuts"`. |
-| `compile({code})` | Compile Stan source to portable MIR once, for reuse across `sample()` calls. Returns `{mir, warnings}`. |
+| `sample({code \| mir, data, seed, warmup, samples, delta, sampler, maxError, pathfinderInit, onProgress, onLive, signal})` | Compile (unless `mir` is given) and draw. Defaults: `seed` 1, `warmup` 1000, `samples` 1000, `delta` 0.8, `sampler` `"nuts"`. |
+| `compile({code, signal})` | Compile Stan source to portable MIR once, for reuse across `sample()` calls. Returns `{mir, warnings}`. |
 | `diagnose(fit \| fits)` | Text diagnostic report for NUTS fits. |
 | `diagnoseReport(fit \| fits)` | `{ text, failed, unavailable }`: the report and its verdict as counts. |
 | `preload({chains})` | Start loading the compiler and WASM runtime in the background. |
@@ -103,6 +103,19 @@ mode does no PSIS resampling.
 `data` is an object or JSON text. stanli passes `NaN` and infinities through
 as Stan expects. For live plots, `onLive` receives draws while NUTS runs, or
 each path iterate while Pathfinder runs.
+
+To stop a call early, pass an `AbortSignal` as `signal`. Aborting it
+rejects the promise with an `AbortError` and terminates the worker that runs
+the call; the pool starts a fresh worker for the next call. One controller
+can stop every chain of a run:
+
+```js
+const stop = new AbortController();
+const fits = Promise.all([1, 2, 3, 4].map((c) =>
+    sample({ mir, data, seed: c, signal: stop.signal })));
+// later, e.g. from a Stop button:
+stop.abort();
+```
 
 ## Platforms
 

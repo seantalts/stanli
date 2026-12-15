@@ -284,6 +284,10 @@ jobs:
             web/index.html | sed '1d;$d' > "$inline"
           test -s "$inline"
           node --check "$inline"
+      - name: Check the demo table and cancelling a run
+        run: |
+          node tests/test_web_table.cjs
+          node tests/test_worker_abort.cjs
 
   # Extra build configuration for downstream embedding; run after merge.
   no-stdio:
