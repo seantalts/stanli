@@ -83,9 +83,10 @@ class RowSplitScope {
 // calling thread: below it, waking workers costs more than they save.
 inline constexpr double kRowDispatchMinNs = 200'000;
 
-// While it lives, one more chain of this process is running. The chain
-// pool (nuts.cpp) holds one per running chain, so that chains that finish
-// early leave their cores to the rest.
+// While it lives, one more chain of this process is running. run_nuts
+// (nuts.cpp) holds one for each chain, so that chains that finish early
+// leave their cores to the rest, and chains of separate sampling calls
+// share them.
 class ActiveChainScope {
  public:
   ActiveChainScope();
@@ -95,10 +96,32 @@ class ActiveChainScope {
 };
 // The running chains, at least 1.
 int active_chains();
+// The running chains, possibly 0.
+int running_chains();
 // The threads a row kernel of a chain may use: its team's (threads_per_chain),
 // but no more than the performance cores (dense_blas.hpp) divided between
 // the running chains, and at least 1.
 int row_threads(int team_threads);
+
+// While it lives, holds up to `want` helper threads (threads besides the
+// chain's own) for a team run of an auto chain's outlined loop
+// (parfor_loop.hpp), from the performance cores that neither the running
+// chains nor other such runs hold. It takes them in one atomic step, so
+// that two chains that dispatch at once cannot both count the same free
+// cores. helpers() is what it got, possibly 0.
+class HelperReservation {
+ public:
+  explicit HelperReservation(int want);
+  ~HelperReservation();
+  HelperReservation(const HelperReservation&) = delete;
+  HelperReservation& operator=(const HelperReservation&) = delete;
+  int helpers() const { return helpers_; }
+
+ private:
+  int helpers_ = 0;
+};
+// The helper threads that HelperReservations hold now. For tests.
+int reserved_helpers();
 
 // Runs fn(state, c) once for every chunk c of `plan`. With a team in the
 // evaluation (EvalState::reduce), work_ns >= kRowDispatchMinNs and

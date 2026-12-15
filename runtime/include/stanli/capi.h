@@ -56,20 +56,34 @@ int stanli_abi_version(void);
 int stanli_has_embedded_stanc(void);
 
 /* Model construction options. Call stanli_model_opts_init before setting
- * fields: seed 1, one thread per chain, allow_interpreter 1,
- * execution_report 0, parallel_write_array STANLI_PARALLEL_WA_AUTO,
- * parallel_blas 0.
+ * fields: seed 1, threads_per_chain STANLI_THREADS_PER_CHAIN_AUTO,
+ * allow_interpreter 1, execution_report 0, parallel_write_array
+ * STANLI_PARALLEL_WA_AUTO, parallel_blas 0.
  *
  * seed is the model-construction seed: RNG calls in transformed data draw from
  * create_rng(seed, 0) once, when the model is built, exactly as CmdStan's
  * generated constructor does, so the same seed reproduces the same transformed
  * data. Generated-quantities draws are separate; see stanli_wa_seed_chain.
  *
- * threads_per_chain must be positive; >1 requires stanli_thread_safe().
- * Eligible reduce_sum calls compile to parallel loops over fixed chunks, with a
- * persistent worker team owned by this handle. Sampling clones get their own
- * teams. One thread runs the same chunks serially. Ineligible calls stay
- * serial.
+ * threads_per_chain is STANLI_THREADS_PER_CHAIN_AUTO (0, the default) or
+ * positive; >1 requires stanli_thread_safe(). Eligible reduce_sum calls
+ * compile to parallel loops over fixed chunks, with a persistent worker team
+ * owned by this handle. Sampling clones get their own teams. One thread runs
+ * the same chunks serially. Ineligible calls stay serial.
+ *
+ * STANLI_THREADS_PER_CHAIN_AUTO builds the model as for one thread. Then
+ * stanli_sample gives each chain spare threads only when all of these hold:
+ * the build has threads, the model has a long log_prob loop that stanli
+ * split into fixed chunks, STAN_NUM_THREADS is not set in the environment,
+ * and the chains that run at once (with those of other sampling calls in the
+ * process) are fewer than the performance cores, which on Linux also count
+ * the CPU mask and the cgroup CPU quota.
+ * Each chain then gets at most performance cores / chains running at once
+ * (and at most 8) threads, which only those loops use, and a loop uses them
+ * only after its first timed runs on the chain's own thread take at least
+ * 200 microseconds. Every other model runs exactly as with 1. The chunks
+ * do not depend on the number of threads, so draws are the same bits
+ * either way. Set 1 to keep every chain on one thread.
  *
  * allow_interpreter 0 makes construction fail, naming the parts, when parts
  * of the model have no compiled path and would run through the MIR
@@ -103,6 +117,7 @@ typedef enum {
   STANLI_PARALLEL_WA_OFF = 1,
   STANLI_PARALLEL_WA_FORCE = 2
 } stanli_parallel_wa;
+#define STANLI_THREADS_PER_CHAIN_AUTO 0
 typedef struct {
   uint32_t seed;
   int threads_per_chain;
@@ -319,6 +334,22 @@ int stanli_exact_lp(void);
 int stanli_reduce_sum_count(const stanli_model* m);
 int64_t stanli_n_reduce_sum_fallbacks(const stanli_model* m);
 const char* stanli_reduce_sum_fallback(const stanli_model* m, int64_t i);
+
+/* Runs of outlined parallel loops in this process since it started, for
+ * tests and diagnostics; any pointer may be null. team: runs on a team.
+ * serial: runs on the chain's own thread, except the runs of a loop that
+ * chose to stay serial on a chain with threads_per_chain on auto. auto_probe:
+ * of serial, the runs that such a chain timed before its loop chose.
+ * auto_declined: choices by a loop on such a chain to stay serial. */
+void stanli_parfor_dispatch_counts(int64_t* team, int64_t* serial,
+                                   int64_t* auto_probe, int64_t* auto_declined);
+
+/* The threads, counting its own, that stanli_sample gives each chain with
+ * threads_per_chain on auto when `concurrent_chains` chains run at once and
+ * STAN_NUM_THREADS is not set: from the performance cores that this process
+ * may use, as the runtime counts them. 1 means no spare threads. For tests
+ * and diagnostics. */
+int stanli_auto_threads_per_chain(int concurrent_chains);
 
 void stanli_model_free(stanli_model* m);
 

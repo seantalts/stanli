@@ -248,7 +248,7 @@ createStanli().then((M) => {
       const optsP = M._malloc(24);
       M._stanli_model_opts_init(optsP);
       const fields = new Int32Array(M.HEAPF64.buffer, optsP, 6);
-      if (fields[0] !== 1 || fields[1] !== 1 || fields[2] !== 1 ||
+      if (fields[0] !== 1 || fields[1] !== 0 || fields[2] !== 1 ||
           fields[3] !== 0 || fields[4] !== 0 || fields[5] !== 0)
         fail("model_opts_init wrote " + Array.from(fields));
       const m = M._stanli_model_new_with_opts(mirP, dataP, optsP, errPtr,

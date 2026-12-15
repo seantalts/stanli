@@ -1,6 +1,7 @@
 #include <stanli/parfor_loop.hpp>
 
 #include <stanli/debug_switch.hpp>
+#include <stanli/dense_blas.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/reduce_sum.hpp>
 #include <stanli/row_kernel.hpp>
@@ -9,9 +10,11 @@
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_stage.hpp>
 #include <stanli/stanlir_verify.hpp>
+#include <stanli/threading.hpp>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -37,6 +40,12 @@ using ir::Op;
 std::atomic<int64_t> g_forced_parfor_chunks{0};
 std::atomic<int64_t> g_parfor_team_runs{0};
 std::atomic<int64_t> g_parfor_serial_runs{0};
+std::atomic<int64_t> g_parfor_auto_probe_runs{0};
+std::atomic<int64_t> g_parfor_auto_declined_runs{0};
+// ParForCostScope: > 0 replaces the measured loop time on auto chains, and
+// g_parfor_cost_native then says whether the site runs generated code.
+std::atomic<double> g_parfor_cost_override{0.0};
+std::atomic<bool> g_parfor_cost_native{true};
 
 int64_t env_parfor_chunks() {
   static const int64_t val = []() -> int64_t {
@@ -63,9 +72,48 @@ ParForScope::~ParForScope() {
   g_forced_parfor_chunks.store(previous_, std::memory_order_relaxed);
 }
 
+ParForCostScope::ParForCostScope(double ns, bool native)
+    : previous_(g_parfor_cost_override.load(std::memory_order_relaxed)),
+      previous_native_(g_parfor_cost_native.load(std::memory_order_relaxed)) {
+  g_parfor_cost_native.store(native, std::memory_order_relaxed);
+  g_parfor_cost_override.store(ns, std::memory_order_relaxed);
+}
+
+ParForCostScope::~ParForCostScope() {
+  g_parfor_cost_override.store(previous_, std::memory_order_relaxed);
+  g_parfor_cost_native.store(previous_native_, std::memory_order_relaxed);
+}
+
 ParForDispatchCounts parfor_dispatch_counts() {
   return {g_parfor_team_runs.load(std::memory_order_relaxed),
-          g_parfor_serial_runs.load(std::memory_order_relaxed)};
+          g_parfor_serial_runs.load(std::memory_order_relaxed),
+          g_parfor_auto_probe_runs.load(std::memory_order_relaxed),
+          g_parfor_auto_declined_runs.load(std::memory_order_relaxed)};
+}
+
+int auto_threads_per_chain(int concurrent_chains, int performance_cores) {
+  // More threads than this add little: a loop has at most kParForMaxChunks
+  // chunks of about kParForChunkNs each, and every thread keeps its own
+  // runner.
+  constexpr int kMaxThreads = 8;
+#if defined(__EMSCRIPTEN__)
+  (void)concurrent_chains;
+  (void)performance_cores;
+  (void)kMaxThreads;
+  return 1;
+#else
+  if (!thread_safe_build() || concurrent_chains < 1 ||
+      concurrent_chains >= performance_cores)
+    return 1;
+  const int per_chain =
+      std::min(kMaxThreads, performance_cores / concurrent_chains);
+  return per_chain >= 2 ? per_chain : 1;
+#endif
+}
+
+bool stan_num_threads_pinned() {
+  const char* v = std::getenv("STAN_NUM_THREADS");
+  return v != nullptr && *v != '\0';
 }
 
 namespace {
@@ -1159,6 +1207,83 @@ struct ParForState : KernelState {
   bool values_only = false;
   bool ready = false;
 
+  // On an auto chain (a ParForOnly context): whether the site still times
+  // its serial runs, or has chosen the team or the chain's thread for the
+  // context `gate_context` (ReduceExecutionContext::id).
+  enum class AutoGate : uint8_t { Probing, Team, Serial };
+  AutoGate gate = AutoGate::Probing;
+  uint64_t gate_context = 0;
+  int probes_native = 0;
+  int probes_any = 0;
+  double best_native_ns = std::numeric_limits<double>::infinity();
+  double best_any_ns = std::numeric_limits<double>::infinity();
+  // The site chose the team from interpreted runs alone, and has not yet
+  // timed generated code: it times the loop again when that arrives.
+  bool recheck_native = false;
+  // The site has already timed its loop again once for this context.
+  bool rechecked = false;
+
+  // Starts the choice afresh for the context `id`.
+  void reset_gate(uint64_t id) {
+    gate = AutoGate::Probing;
+    gate_context = id;
+    rechecked = false;
+    restart_probes();
+  }
+
+  void restart_probes() {
+    probes_native = 0;
+    probes_any = 0;
+    best_native_ns = std::numeric_limits<double>::infinity();
+    best_any_ns = std::numeric_limits<double>::infinity();
+    recheck_native = false;
+  }
+
+  // Whether the site's gradient now runs generated code: that of any of its
+  // runners does, since a team run may leave runner 0 idle. Compiled values
+  // code alone does not count: the timed runs are gradients.
+  bool runs_native() const {
+    if (g_parfor_cost_override.load(std::memory_order_relaxed) > 0.0)
+      return g_parfor_cost_native.load(std::memory_order_relaxed);
+    for (const auto& w : workers)
+      if (w->runner->gradient_engine() == ir::Engine::Native) return true;
+    return false;
+  }
+
+  // Records one timed serial run of the whole loop and chooses once there
+  // are enough (kParForAutoProbes, kParForAutoMaxProbes).
+  void record_probe(double ns, bool native) {
+    if (native) {
+      best_native_ns = std::min(best_native_ns, ns);
+      ++probes_native;
+    } else {
+      best_any_ns = std::min(best_any_ns, ns);
+      ++probes_any;
+    }
+    double best = 0.0;
+    if (probes_native >= kParForAutoProbes) {
+      best = best_native_ns;
+    } else if (probes_native + probes_any >= kParForAutoMaxProbes) {
+      best = std::min(best_native_ns, best_any_ns);
+    } else {
+      return;
+    }
+    if (best >= kParForAutoMinNs) {
+      gate = AutoGate::Team;
+      recheck_native = probes_native < kParForAutoProbes && !rechecked;
+    } else {
+      decline();
+    }
+  }
+
+  // Chooses the chain's thread, and counts the choice once: the runs after
+  // it touch no shared counter.
+  void decline() {
+    gate = AutoGate::Serial;
+    recheck_native = false;
+    g_parfor_auto_declined_runs.fetch_add(1, std::memory_order_relaxed);
+  }
+
   ParForState(const ParForSpec& s, const KernelShape& shape) : spec(s) {
     if (!spec.program)
       throw std::logic_error("OP_PAR_FOR missing child program");
@@ -1324,11 +1449,66 @@ void parfor_forward(KernelCtx& c) {
   const int64_t forced = active_parfor_override();
   int threads = 1;
   ir::ParForTeam* team = nullptr;
-  if (state.spec.chunks > 1 && c.eval_state != nullptr &&
-      c.eval_state->reduce != nullptr &&
+  // Whether this run times the loop for an auto chain's choice, and
+  // whether it runs after the site chose to stay serial.
+  bool probe = false;
+  bool declined = false;
+  // An auto chain's team run holds its helper threads until it returns.
+  std::optional<HelperReservation> helpers;
+  ReduceExecutionContext* const context =
+      c.eval_state != nullptr ? c.eval_state->reduce : nullptr;
+  if (state.spec.chunks > 1 && context != nullptr &&
       (state.spec.work_ns >= kParForDispatchMinNs || forced > 0)) {
-    team = &c.eval_state->reduce->team();
-    threads = row_threads(team->threads());
+    using Gate = ParForState::AutoGate;
+    // An auto context in a build without threads, or with one thread, can
+    // never run a team: the loop runs as with no context at all.
+    const bool on_auto = context->parfor_only();
+    const bool can_team =
+        !on_auto || (thread_safe_build() && context->threads() > 1);
+    if (on_auto && can_team) {
+      if (state.gate_context != context->id()) state.reset_gate(context->id());
+      if (state.gate == Gate::Team && state.recheck_native &&
+          state.runs_native()) {
+        // Generated code arrived after an interpreted choice of the team:
+        // time the loop again, once.
+        state.rechecked = true;
+        state.restart_probes();
+        state.gate = Gate::Probing;
+      }
+    }
+    if (!can_team) {
+      // As with no context.
+    } else if (on_auto && state.gate == Gate::Probing) {
+      // Only gradient runs are timed: a values-only run skips the reverse
+      // sweep and would make the loop look cheaper than a sampler sees it.
+      probe = !state.values_only;
+    } else if (on_auto && state.gate == Gate::Serial) {
+      declined = true;
+    } else {
+      // The thread count comes first, so that an auto chain starts its
+      // team's threads only when it will use them.
+      threads = row_threads(context->threads());
+      if (on_auto && threads > 1) {
+        // Only the cores that no other chain's team run holds now.
+        helpers.emplace(threads - 1);
+        threads = 1 + helpers->helpers();
+      }
+      if (threads > 1) {
+        if (on_auto && !context->team_started()) {
+          try {
+            team = &context->team();
+          } catch (const std::exception&) {
+            // Threads that cannot start leave the chain on its own thread.
+            state.decline();
+            declined = true;
+            threads = 1;
+            helpers.reset();
+          }
+        } else {
+          team = &context->team();
+        }
+      }
+    }
   }
 
   if (threads > 1 && team != nullptr) {
@@ -1355,7 +1535,12 @@ void parfor_forward(KernelCtx& c) {
 
   // Serial path (tpc == 1, no team, or saturated cores): exact same chunk
   // partition, pairwise value sum, and chunk-order gradient accumulation.
-  g_parfor_serial_runs.fetch_add(1, std::memory_order_relaxed);
+  // A declined auto site counts nothing, so its runs cost what they cost
+  // without the context.
+  if (!declined) g_parfor_serial_runs.fetch_add(1, std::memory_order_relaxed);
+  if (probe) g_parfor_auto_probe_runs.fetch_add(1, std::memory_order_relaxed);
+  using Clock = std::chrono::steady_clock;
+  const Clock::time_point started = probe ? Clock::now() : Clock::time_point{};
   ParForState::WorkerSlot& w = *state.workers[0];
   for (const auto& b : state.spec.bindings) {
     state.in_data[(size_t)b.input] = c.in[b.input].data;
@@ -1373,6 +1558,11 @@ void parfor_forward(KernelCtx& c) {
       }
     }
   }
+  // The BLAS policy of a team's threads (stanlir_parfor.cpp run_chunk):
+  // a chunk calls Accelerate on its own thread alone wherever it runs, so
+  // a chunk gives the same bits on the team and here.
+  const ParallelChainsScope single_threaded_blas(
+      ParallelChainsScope::kUnknownParallelism);
   for (int64_t ch = 0; ch < state.spec.chunks; ++ch) {
     int64_t c_lo = 0, c_hi = 0;
     state.spec.chunk_bounds(ch, &c_lo, &c_hi);
@@ -1397,6 +1587,18 @@ void parfor_forward(KernelCtx& c) {
   }
   c.out.data[0] =
       ir::parfor_sum(state.chunk_values.data(), state.chunk_values.size());
+  if (probe) {
+    const double forced_ns =
+        g_parfor_cost_override.load(std::memory_order_relaxed);
+    if (forced_ns > 0.0) {
+      state.record_probe(forced_ns, state.runs_native());
+    } else {
+      const double ns =
+          std::chrono::duration<double, std::nano>(Clock::now() - started)
+              .count();
+      state.record_probe(ns, w.runner->gradient_engine() == ir::Engine::Native);
+    }
+  }
   if (state.values_only) return;
   state.ready = true;
 }

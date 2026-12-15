@@ -8,6 +8,7 @@
 // in runtime/src/dense_blas.cpp call these functions, so every smaller op runs
 // exactly the code of a build without the option.
 
+#include <cstddef>
 #include <cstdint>
 
 namespace stanli {
@@ -41,8 +42,28 @@ bool blas_may_thread(bool parallel_blas, int parallel_chains,
 // Apple; on Linux the logical CPUs of cpu_core on a hybrid Intel CPU (else
 // all of them) over the threads per core; on Windows the cores of the
 // highest efficiency class; else std::thread's hardware_concurrency. The
-// developer switch STANLI_PERFORMANCE_CORES replaces it for tests.
+// developer switch STANLI_PERFORMANCE_CORES replaces it for tests. On
+// Linux it is also at most the CPUs of the process's affinity mask and of
+// its cgroup's CPU quota.
 int performance_cores();
+
+// The CPUs, rounded up, that a cgroup v2 cpu.max ("quota period", or "max
+// period" for none) or a cgroup v1 cpu.cfs_quota_us and cpu.cfs_period_us
+// (-1 for none) allow; 0 when they set no limit or cannot be read. Exposed
+// for tests.
+int cgroup_v2_cpu_limit(const char* cpu_max);
+int cgroup_v1_cpu_limit(const char* quota_us, const char* period_us);
+// The part of `path`, a cgroup v2 path from /proc/self/cgroup, below the
+// root of the cgroup2 file system mounted at /sys/fs/cgroup, which
+// `mountinfo` (the text of /proc/self/mountinfo) gives: a container
+// without its own cgroup namespace may mount only its own subtree there.
+// `path` itself when no such mount is found or the path is not under its
+// root. Exposed for tests.
+const char* cgroup_v2_below_mount_root(const char* mountinfo, const char* path);
+// Reads at most len - 1 bytes of `path` into buf with open and read (no
+// stdio), and ends them with a NUL. Returns the bytes read, or -1 when the
+// file cannot be opened (or on Windows). Exposed for tests.
+int read_small_file(const char* path, char* buf, size_t len);
 
 // While it lives, the evaluation on this thread belongs to a program
 // lowered with (or without) parallel_blas. Executor sets it around each

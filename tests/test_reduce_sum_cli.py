@@ -28,9 +28,12 @@ with tempfile.TemporaryDirectory() as directory:
     assert one.stdout == parallel.stdout, 'threads_per_chain changed draws'
     assert len(parallel.stdout.strip().splitlines()) == 11, 'missing header/draws'
     assert '1 retained reductions, 0 chunked row kernels; up to 8 active sampling threads' in parallel.stderr
-    invalid = subprocess.run(command + ['--threads-per-chain', '0'],
+    invalid = subprocess.run(command + ['--threads-per-chain', '-1'],
                              capture_output=True, text=True, timeout=60)
     assert invalid.returncode == 2 and 'must be positive' in invalid.stderr
+    auto = subprocess.run(command + ['--num-threads', '2', '--threads-per-chain', '0'],
+                          capture_output=True, text=True, check=True, timeout=60)
+    assert auto.stdout == parallel.stdout, 'threads_per_chain auto changed draws'
     def single(n):
         path.write_text(json.dumps(dict(N=n, P=3, active_slice=0, kind=1,
                                        chunk=0, start=1, end=n,

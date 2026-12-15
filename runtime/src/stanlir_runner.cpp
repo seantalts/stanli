@@ -607,6 +607,18 @@ Engine StanLirRunner::engine() const {
   return impl_->interp.jit() ? Engine::Native : Engine::Interp;
 }
 
+Engine StanLirRunner::gradient_engine() const {
+  // gradient() runs fwdbwd_fn alone, or fwd_fn and then bwd_fn.
+  const AdResult& ad = impl_->program->ad;
+  const JitRunner* code = impl_->interp.gradient_jit();
+  const bool native =
+      code != nullptr &&
+      (ad.fwdbwd_fn != kNone
+           ? code->runs_native(ad.fwdbwd_fn)
+           : code->runs_native(ad.fwd_fn) && code->runs_native(ad.bwd_fn));
+  return native ? Engine::Native : Engine::Interp;
+}
+
 const StanLirProgram& StanLirRunner::program() const { return *impl_->program; }
 
 void StanLirRunner::set_print_sink(std::string* sink) {

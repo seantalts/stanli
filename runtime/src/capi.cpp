@@ -13,9 +13,11 @@
 #include <stanli/mir_decode.hpp>
 #include <stanli/nuts.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/parfor_loop.hpp>
 #include <stanli/stanc_result.hpp>
 #include <stanli/reduce_sum.hpp>
 #include <stanli/rejection.hpp>
+#include <stanli/row_kernel.hpp>
 #include <stanli/walnuts.hpp>
 #include <stanli/rng_draw.hpp>
 #include <stanli/laplace.hpp>
@@ -194,6 +196,10 @@ struct stanli_model {
   // Declared before ex so the executor dies before its borrowed team.
   std::unique_ptr<stanli::ReduceExecutionContext> reduce_team;
   int threads_per_chain = 1;
+  // threads_per_chain was STANLI_THREADS_PER_CHAIN_AUTO: the model was
+  // lowered as for one thread, and stanli_sample may give each chain spare
+  // cores for its outlined loops (parfor_loop.hpp).
+  bool threads_auto = false;
   int reduce_sum_count = 0;
   // Row-separable kernel calls that log_prob cuts into chunks.
   int row_chunk_count = 0;
@@ -726,15 +732,20 @@ static stanli_model* model_new(const char* mir_text, const char* data_json,
                                const stanli_model_opts& opts, char* err,
                                size_t err_len) {
   const uint32_t seed = opts.seed;
-  const int threads_per_chain = opts.threads_per_chain;
+  const bool threads_auto =
+      opts.threads_per_chain == STANLI_THREADS_PER_CHAIN_AUTO;
+  const int threads_per_chain = threads_auto ? 1 : opts.threads_per_chain;
   try {
     if (threads_per_chain < 1)
-      throw std::invalid_argument("threads_per_chain must be positive");
+      throw std::invalid_argument(
+          "threads_per_chain must be positive, or "
+          "STANLI_THREADS_PER_CHAIN_AUTO (0)");
     if (threads_per_chain > 1 && !stanli::thread_safe_build())
       throw std::invalid_argument(
           "threads_per_chain > 1 requires a thread-safe runtime");
     auto m = std::make_unique<stanli_model>();
     m->threads_per_chain = threads_per_chain;
+    m->threads_auto = threads_auto;
     stanli::DataMap data = stanli::DataMap::from_json(data_json);
     stanli::CompileOptions options;
     options.reduce_sum_threads = threads_per_chain;
@@ -816,7 +827,7 @@ void stanli_model_opts_init(stanli_model_opts* o) {
   if (o == nullptr) return;
   *o = stanli_model_opts{};
   o->seed = 1;
-  o->threads_per_chain = 1;
+  o->threads_per_chain = STANLI_THREADS_PER_CHAIN_AUTO;
   o->allow_interpreter = 1;
   o->execution_report = 0;
   o->parallel_write_array = STANLI_PARALLEL_WA_AUTO;
@@ -1464,6 +1475,7 @@ stanli_model* stanli_model_whiten_lowrank(
     auto m = std::make_unique<stanli_model>();
     m->cm = inner->cm;
     m->threads_per_chain = inner->threads_per_chain;
+    m->threads_auto = inner->threads_auto;
     m->reduce_sum_count = inner->reduce_sum_count;
     m->row_chunk_count = inner->row_chunk_count;
     m->parfor_count = inner->parfor_count;
@@ -2269,6 +2281,21 @@ int stanli_reduce_sum_count(const stanli_model* m) {
   return m == nullptr ? 0 : m->reduce_sum_count;
 }
 
+void stanli_parfor_dispatch_counts(int64_t* team, int64_t* serial,
+                                   int64_t* auto_probe,
+                                   int64_t* auto_declined) {
+  const stanli::ParForDispatchCounts c = stanli::parfor_dispatch_counts();
+  if (team != nullptr) *team = c.team;
+  if (serial != nullptr) *serial = c.serial;
+  if (auto_probe != nullptr) *auto_probe = c.auto_probe;
+  if (auto_declined != nullptr) *auto_declined = c.auto_declined;
+}
+
+int stanli_auto_threads_per_chain(int concurrent_chains) {
+  return stanli::auto_threads_per_chain(concurrent_chains,
+                                        stanli::performance_cores());
+}
+
 int64_t stanli_n_reduce_sum_fallbacks(const stanli_model* m) {
   return m == nullptr ? 0 : (int64_t)m->reduce_sum_fallbacks.size();
 }
@@ -2429,6 +2456,7 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
     // Chain 0 samples on the model's own executor; the rest get clones.
     // Teams outlive the clones that borrow them. Chain 0 already owns a team.
     std::vector<std::unique_ptr<stanli::ReduceExecutionContext>> reduce_teams;
+    std::vector<std::unique_ptr<stanli::ReduceExecutionContext>> spare_teams;
     auto clones = stanli::clone_executors(*m->ex, n_chains - 1);
     if (m->wants_team()) {
       for (auto& clone : clones) {
@@ -2440,6 +2468,45 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
     std::vector<stanli::Executor*> execs;
     execs.push_back(m->ex.get());
     for (auto& c : clones) execs.push_back(c.get());
+    // threads_per_chain on auto: when the chains that run at once leave
+    // cores free, each chain gets a context whose team only outlined loops
+    // use, and only once a loop measures as long (parfor_loop.hpp). A model
+    // without such a loop, STAN_NUM_THREADS in the environment, or a build
+    // without threads gets nothing. Chain 0's own context comes back when
+    // the run ends.
+    struct RestoreContext {
+      stanli::Executor& ex;
+      stanli::ReduceExecutionContext* context;
+      bool active = false;
+      ~RestoreContext() {
+        if (active) ex.set_reduce_context(context);
+      }
+    } restore_context{*m->ex, m->reduce_team.get()};
+    if (m->threads_auto && m->parfor_count > 0 &&
+        !stanli::stan_num_threads_pinned()) {
+      // The chains of other sampling calls that run now count too; each
+      // team also shares the cores with every chain that runs when it
+      // dispatches (row_threads).
+      const int concurrent =
+          (stanli::thread_safe_build()
+               ? std::min(n_chains, std::max(1, opts->num_threads))
+               : 1) +
+          stanli::running_chains();
+      const int spare = stanli_auto_threads_per_chain(concurrent);
+      if (spare > 1) {
+        // Every context exists before any executor borrows one, and the
+        // guard is armed before the first does, so an exception here never
+        // leaves chain 0's executor holding a freed context.
+        spare_teams.reserve(execs.size());
+        for (size_t c = 0; c < execs.size(); ++c)
+          spare_teams.push_back(
+              std::make_unique<stanli::ReduceExecutionContext>(
+                  spare, stanli::ReduceExecutionContext::ParForOnly{}));
+        restore_context.active = true;
+        for (size_t c = 0; c < execs.size(); ++c)
+          execs[c]->set_reduce_context(spare_teams[c].get());
+      }
+    }
 
     stanli::ChainProgressObserver progress_observer;
     if (progress != nullptr && refresh > 0) {

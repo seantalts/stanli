@@ -1147,6 +1147,8 @@ class InterpRunner {
   // compiled for it alone, instead of set_jit's code.
   void set_values_jit(std::shared_ptr<const JitRunner> code);
   const JitRunner* jit() const { return jit_ ? jit_.get() : values_jit_.get(); }
+  // set_jit's code alone, which runs the gradient; null until there is some.
+  const JitRunner* gradient_jit() const { return jit_.get(); }
   // Counts and times every op of every run in `prof` (stanlir_profile.hpp),
   // which must come from profile_open for this runner's module. Generated
   // code is not profiled: a profiled runner must not have set_jit's code.

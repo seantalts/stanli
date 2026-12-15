@@ -5,9 +5,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
+#include <vector>
 
 #ifdef __APPLE__
 #include <sys/sysctl.h>
@@ -18,12 +22,15 @@
 #include <fstream>
 #include <string>
 #endif
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <vector>
 #endif
 
 // The functions are weak imports below a macOS 15 deployment target, so the
@@ -58,6 +65,191 @@ bool blas_may_thread(bool parallel_blas, int parallel_chains,
 }
 
 namespace {
+// Reads the number at `text` (digits after optional blanks), or -1 when
+// there is none; `end` gets the first character after it.
+int64_t read_count(const char* text, const char** end) {
+  while (*text == ' ' || *text == '\t') ++text;
+  if (*text < '0' || *text > '9') return -1;
+  int64_t n = 0;
+  while (*text >= '0' && *text <= '9') {
+    if (n > (int64_t(1) << 50)) return -1;
+    n = n * 10 + (*text++ - '0');
+  }
+  *end = text;
+  return n;
+}
+
+// CPUs that `quota` microseconds per `period` allow, rounded up; 0 for no
+// limit.
+int quota_cpus(int64_t quota, int64_t period) {
+  if (quota <= 0 || period <= 0) return 0;
+  const int64_t cpus = (quota + period - 1) / period;
+  return cpus > (1 << 20) ? 0 : static_cast<int>(cpus);
+}
+}  // namespace
+
+int cgroup_v2_cpu_limit(const char* cpu_max) {
+  if (cpu_max == nullptr) return 0;
+  const char* at = cpu_max;
+  const int64_t quota = read_count(at, &at);
+  if (quota < 0) return 0;  // "max" or nothing to read
+  const int64_t period = read_count(at, &at);
+  return quota_cpus(quota, period);
+}
+
+int cgroup_v1_cpu_limit(const char* quota_us, const char* period_us) {
+  if (quota_us == nullptr || period_us == nullptr) return 0;
+  const char* at = quota_us;
+  const int64_t quota = read_count(at, &at);  // -1 has no digits: no limit
+  at = period_us;
+  const int64_t period = read_count(at, &at);
+  return quota_cpus(quota, period);
+}
+
+const char* cgroup_v2_below_mount_root(const char* mountinfo,
+                                       const char* path) {
+  if (mountinfo == nullptr || path == nullptr) return path;
+  // A line is "id parent major:minor root mount-point options [optional
+  // fields] - fstype source super-options", with blanks between fields.
+  for (const char* line = mountinfo; *line != '\0';) {
+    const char* eol = line;
+    while (*eol != '\0' && *eol != '\n') ++eol;
+    const char* field[5] = {};
+    size_t len[5] = {};
+    const char* at = line;
+    int n = 0;
+    for (; n < 5 && at < eol; ++n) {
+      while (at < eol && *at == ' ') ++at;
+      field[n] = at;
+      while (at < eol && *at != ' ') ++at;
+      len[n] = static_cast<size_t>(at - field[n]);
+    }
+    const char* dash = at;
+    while (dash + 2 < eol &&
+           !(dash[0] == ' ' && dash[1] == '-' && dash[2] == ' '))
+      ++dash;
+    static const char kMount[] = "/sys/fs/cgroup";
+    static const char kType[] = "cgroup2 ";
+    if (n == 5 && dash + 2 < eol && len[4] == sizeof kMount - 1 &&
+        std::strncmp(field[4], kMount, len[4]) == 0 &&
+        static_cast<size_t>(eol - (dash + 3)) >= sizeof kType - 1 &&
+        std::strncmp(dash + 3, kType, sizeof kType - 1) == 0) {
+      const char* root = field[3];
+      size_t root_len = len[3];
+      while (root_len > 0 && root[root_len - 1] == '/') --root_len;
+      if (std::strncmp(path, root, root_len) == 0 &&
+          (path[root_len] == '/' || path[root_len] == '\0'))
+        return path + root_len;
+      return path;
+    }
+    line = *eol == '\n' ? eol + 1 : eol;
+  }
+  return path;
+}
+
+int read_small_file(const char* path, char* buf, size_t len) {
+  if (buf == nullptr || len == 0) return -1;
+  buf[0] = '\0';
+#ifdef _WIN32
+  (void)path;
+  return -1;
+#else
+  const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  size_t got = 0;
+  while (got + 1 < len) {
+    const ssize_t n = ::read(fd, buf + got, len - 1 - got);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (n == 0) break;
+    got += static_cast<size_t>(n);
+  }
+  ::close(fd);
+  buf[got] = '\0';
+  return static_cast<int>(got);
+#endif
+}
+
+namespace {
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+// The smallest CPU quota of this process's cgroup and its parents, in
+// CPUs rounded up, or 0 when none limits it. cgroup v2 keeps the quota in
+// cpu.max; v1 in the cpu controller's cpu.cfs_quota_us and
+// cpu.cfs_period_us. Inside a container the cgroup is usually the root of
+// the mount, so the files at the root count too.
+int linux_cgroup_cpu_limit() {
+  char cgroups[4096];
+  if (read_small_file("/proc/self/cgroup", cgroups, sizeof cgroups) < 0)
+    cgroups[0] = '\0';
+  int limit = 0;
+  const auto take = [&limit](int cpus) {
+    if (cpus > 0 && (limit == 0 || cpus < limit)) limit = cpus;
+  };
+  // Walks from `dir` (a path ending in the cgroup, under `root`) up to
+  // `root`, calling `read_dir` on each directory.
+  const auto walk = [](std::string root, std::string path,
+                       const auto& read_dir) {
+    for (;;) {
+      read_dir(root + path);
+      if (path.empty() || path == "/") break;
+      const size_t slash = path.rfind('/');
+      path = slash == std::string::npos ? std::string() : path.substr(0, slash);
+    }
+  };
+  char buf[128], period[128];
+  const auto v2 = [&](const std::string& dir) {
+    if (read_small_file((dir + "/cpu.max").c_str(), buf, sizeof buf) > 0)
+      take(cgroup_v2_cpu_limit(buf));
+  };
+  const auto v1 = [&](const std::string& dir) {
+    if (read_small_file((dir + "/cpu.cfs_quota_us").c_str(), buf, sizeof buf) >
+            0 &&
+        read_small_file((dir + "/cpu.cfs_period_us").c_str(), period,
+                        sizeof period) > 0)
+      take(cgroup_v1_cpu_limit(buf, period));
+  };
+  // Lines are "id:controllers:path"; v2's is "0::path".
+  for (const char* line = cgroups; *line != '\0';) {
+    const char* eol = line;
+    while (*eol != '\0' && *eol != '\n') ++eol;
+    const std::string entry(line, eol);
+    line = *eol == '\n' ? eol + 1 : eol;
+    const size_t c1 = entry.find(':');
+    const size_t c2 = c1 == std::string::npos ? c1 : entry.find(':', c1 + 1);
+    if (c2 == std::string::npos) continue;
+    const std::string controllers = entry.substr(c1 + 1, c2 - c1 - 1);
+    const std::string path = entry.substr(c2 + 1);
+    if (controllers.empty()) {
+      // Inside a container the mount may hold only the container's subtree
+      // of the hierarchy that `path` names.
+      std::vector<char> mounts(256 * 1024);
+      if (read_small_file("/proc/self/mountinfo", mounts.data(),
+                          mounts.size()) < 0)
+        mounts[0] = '\0';
+      walk("/sys/fs/cgroup",
+           cgroup_v2_below_mount_root(mounts.data(), path.c_str()), v2);
+      continue;
+    }
+    bool has_cpu = false;
+    for (size_t at = 0; at <= controllers.size();) {
+      size_t comma = controllers.find(',', at);
+      if (comma == std::string::npos) comma = controllers.size();
+      if (controllers.compare(at, comma - at, "cpu") == 0) has_cpu = true;
+      at = comma + 1;
+    }
+    if (!has_cpu) continue;
+    walk("/sys/fs/cgroup/cpu", path, v1);
+    walk("/sys/fs/cgroup/cpu,cpuacct", path, v1);
+  }
+  v2("/sys/fs/cgroup");
+  v1("/sys/fs/cgroup/cpu");
+  v1("/sys/fs/cgroup/cpu,cpuacct");
+  return limit;
+}
+#endif
+
 #ifdef __linux__
 // The number of CPUs in a sysfs list such as "0-15,24", or 0.
 int count_cpu_list(const char* path) {
@@ -93,13 +285,18 @@ int linux_performance_cores() {
     logical = hc > 0 ? static_cast<int>(hc) : 1;
   }
   int cores = std::max(1, logical / smt);
-  // sysfs counts every CPU; a CPU mask (taskset, a container) may allow fewer.
-  // The wasm build defines __linux__ for TBB, and its libc has no affinity
-  // call.
+  // sysfs counts every CPU; a CPU mask (taskset, a container) may allow
+  // fewer. The mask lists logical CPUs, so it too is divided by the threads
+  // per core. The wasm build defines __linux__ for TBB, and its libc has no
+  // affinity call.
 #ifndef __EMSCRIPTEN__
   cpu_set_t mask;
   if (sched_getaffinity(0, sizeof mask, &mask) == 0)
-    cores = std::min(cores, std::max(1, CPU_COUNT(&mask)));
+    cores = std::min(cores, std::max(1, CPU_COUNT(&mask) / smt));
+  // A CPU quota (a container's --cpus, a systemd CPUQuota) caps the time
+  // the process may run, whatever the mask allows.
+  if (const int quota = linux_cgroup_cpu_limit(); quota > 0)
+    cores = std::min(cores, quota);
 #endif
   return cores;
 }

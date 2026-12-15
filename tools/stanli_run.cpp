@@ -10,6 +10,11 @@
 //        [--save-warmup] [--init-radius X] [--summary] [--timings]
 //        [--timings-json PATH]
 //
+// --threads-per-chain 0, the default, is auto: as capi.h's
+// STANLI_THREADS_PER_CHAIN_AUTO, chains get spare cores only for long
+// outlined loops, and only when STAN_NUM_THREADS is unset and the chains
+// leave cores free. --threads-per-chain 1 keeps every chain on one thread.
+//
 // --timings prints the prep, sampling and output seconds to stderr;
 // --timings-json writes them to PATH as {"prep_s", "sample_s", "output_s"}.
 //
@@ -30,7 +35,9 @@
 // energy__) to each CSV row, which is what tools/sampler_trace.py diffs
 // against a real CmdStan run.
 #include <stanli/compile.hpp>
+#include <stanli/dense_blas.hpp>
 #include <stanli/diagnose.hpp>
+#include <stanli/parfor_loop.hpp>
 #include <stanli/nuts.hpp>
 #include <stanli/reduce_sum.hpp>
 #include <stanli/optable.hpp>
@@ -79,7 +86,8 @@ int main(int argc, char** argv) {
   // sequential run -- so there is nothing to opt into.
   int n_threads = 0;
   bool threads_asked = false;
-  int threads_per_chain = 1;
+  // 0: auto (see the top of this file).
+  int threads_per_chain = 0;
   for (int i = 3; i < argc; ++i) {
     const std::string k = argv[i];
     if (k == "--timings") {
@@ -139,10 +147,14 @@ int main(int argc, char** argv) {
     } else if (k == "--stanli-compile")
       compiler = v;
   }
-  if (threads_per_chain < 1) {
-    std::fprintf(stderr, "stanli_run: --threads-per-chain must be positive\n");
+  if (threads_per_chain < 0) {
+    std::fprintf(stderr,
+                 "stanli_run: --threads-per-chain must be positive, or 0 "
+                 "for auto\n");
     return 2;
   }
+  const bool threads_auto = threads_per_chain == 0;
+  if (threads_auto) threads_per_chain = 1;
   if (threads_per_chain > 1 && !stanli::thread_safe_build()) {
     std::fprintf(stderr,
                  "stanli_run: within-chain threading requires a TLS-safe "
@@ -217,6 +229,23 @@ int main(int argc, char** argv) {
                   threads_per_chain));
           executor->set_reduce_context(reduce_teams.back().get());
         }
+    }
+    if (threads_auto && parfor_sites > 0 &&
+        !stanli::stan_num_threads_pinned()) {
+      const int spare = stanli::auto_threads_per_chain(
+          std::min(n_threads, n_chains), stanli::performance_cores());
+      if (spare > 1) {
+        std::fprintf(stderr,
+                     "stanli_run: %td parallel loops; up to %d threads per "
+                     "chain for loops that measure long enough\n",
+                     parfor_sites, spare);
+        for (auto* executor : execs) {
+          reduce_teams.push_back(
+              std::make_unique<stanli::ReduceExecutionContext>(
+                  spare, stanli::ReduceExecutionContext::ParForOnly{}));
+          executor->set_reduce_context(reduce_teams.back().get());
+        }
+      }
     }
     const bool have_wa = cm.write_array && !cm.write_array->columns.empty();
     const std::string note = stanli::interpreter_warning(cm);

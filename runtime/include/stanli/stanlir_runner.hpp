@@ -122,6 +122,9 @@ class StanLirRunner {
 
   // Native once this runner runs generated code.
   Engine engine() const;
+  // Native once this runner's gradient runs generated code. engine() is
+  // already Native when only the values function (forward_values) does.
+  Engine gradient_engine() const;
   const StanLirProgram& program() const;
   void set_print_sink(std::string* sink);
   // The team that the program's reduce_sum kernels run their children on.

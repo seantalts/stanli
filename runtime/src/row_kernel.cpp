@@ -56,6 +56,7 @@ RowPlan row_plan(int64_t rows, double ns_per_row, int64_t align) {
 
 namespace {
 std::atomic<int> g_active_chains{0};
+std::atomic<int> g_reserved_helpers{0};
 std::atomic<int64_t> g_team_runs{0}, g_serial_runs{0};
 }  // namespace
 
@@ -70,21 +71,45 @@ ActiveChainScope::ActiveChainScope() {
 ActiveChainScope::~ActiveChainScope() {
   g_active_chains.fetch_sub(1, std::memory_order_relaxed);
 }
-int active_chains() {
-  return std::max(1, g_active_chains.load(std::memory_order_relaxed));
-}
+int active_chains() { return std::max(1, running_chains()); }
+int running_chains() { return g_active_chains.load(std::memory_order_relaxed); }
 
 int row_threads(int team_threads) {
   const int per_chain = std::max(1, performance_cores() / active_chains());
   return std::max(1, std::min(team_threads, per_chain));
 }
 
+HelperReservation::HelperReservation(int want) {
+  if (want <= 0) return;
+  const int cores = performance_cores();
+  int held = g_reserved_helpers.load(std::memory_order_relaxed);
+  for (;;) {
+    const int take = std::min(want, cores - active_chains() - held);
+    if (take <= 0) return;
+    if (g_reserved_helpers.compare_exchange_weak(held, held + take,
+                                                 std::memory_order_relaxed)) {
+      helpers_ = take;
+      return;
+    }
+  }
+}
+HelperReservation::~HelperReservation() {
+  if (helpers_ > 0)
+    g_reserved_helpers.fetch_sub(helpers_, std::memory_order_relaxed);
+}
+int reserved_helpers() {
+  return g_reserved_helpers.load(std::memory_order_relaxed);
+}
+
 namespace {
 // The threads that row_for would run `plan` on: more than one only with a
 // team, enough work and spare cores.
 int dispatch_threads(const KernelCtx& ctx, const RowPlan& plan) {
+  // A ParForOnly context (spare cores on auto) lends its team to outlined
+  // loops alone.
   if (plan.chunks <= 1 || plan.work_ns < kRowDispatchMinNs ||
-      ctx.eval_state == nullptr || ctx.eval_state->reduce == nullptr)
+      ctx.eval_state == nullptr || ctx.eval_state->reduce == nullptr ||
+      ctx.eval_state->reduce->parfor_only())
     return 1;
   return row_threads(ctx.eval_state->reduce->team().threads());
 }

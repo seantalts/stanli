@@ -166,6 +166,10 @@ class JitRunner {
 
   // Whether native code was installed.
   bool compiled() const noexcept;
+  // Whether run() runs function `fn` as native code: the code was installed,
+  // has an entry for `fn` and has not failed. Always false on wasm, which
+  // compiles in the background of the browser.
+  bool runs_native(uint32_t fn) const noexcept;
   // Why not: "disabled", "not_built", "exec_unavailable", "below_threshold",
   // "too_large", "unsupported: ..." or "error: ..."; empty when compiled.
   const std::string& fallback() const noexcept;

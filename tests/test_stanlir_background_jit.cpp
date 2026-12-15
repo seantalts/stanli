@@ -127,12 +127,16 @@ void test_switch_between_gradients() {
                 r.engine() == Engine::Interp);
     expect_true("second gradient bits", gradient(r, 1.5) == want);
     expect_true("still interprets", r.engine() == Engine::Interp);
+    expect_true("the gradient interprets",
+                r.gradient_engine() == Engine::Interp);
     expect_eq("nothing compiled yet", (double)count.n(), 0.0);
   }
   wait_for_background_jit();
   expect_eq("compiled once", (double)count.n(), 1.0);
   expect_true("bits after the switch", gradient(r, 1.5) == want);
   expect_true("runs the code", r.engine() == Engine::Native);
+  expect_true("the gradient runs the code",
+              r.gradient_engine() == Engine::Native);
   // Another runner of the program takes the code at its first run.
   StanLirRunner r2(prog, true);
   expect_true("new runner bits", gradient(r2, 1.5) == want);

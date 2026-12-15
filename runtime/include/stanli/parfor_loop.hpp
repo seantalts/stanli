@@ -15,6 +15,11 @@
 // combine in fixed chunk order 0..C-1, guaranteeing bit-identical lp, grad,
 // and MCMC draws across all threads_per_chain. Lowest failing chunk's
 // exception always wins deterministically.
+//
+// threads_per_chain left on auto (capi.h) gives a sampling chain spare
+// cores only for these loops (auto_threads_per_chain), and a loop uses
+// them only once its measured serial time reaches kParForAutoMinNs. A
+// model with no outlined loop never builds a team.
 #ifndef STANLI_PARFOR_LOOP_HPP
 #define STANLI_PARFOR_LOOP_HPP
 
@@ -38,6 +43,24 @@ inline constexpr int64_t kParForMaxChunks = 32;
 // Estimated work below which OP_PAR_FOR stays serial even if a team exists
 // (unless a test override forced outlining).
 inline constexpr double kParForDispatchMinNs = 200'000.0;
+// On a chain whose threads_per_chain was left on auto (a ParForOnly
+// ReduceExecutionContext), an OP_PAR_FOR site first runs its chunks in
+// order on the chain's thread and times the whole loop. Only when the
+// fastest of those runs took at least this long does the site use the
+// team; otherwise it stays serial for the rest of the chain. The choice
+// only changes which thread runs a chunk: the chunks, and so every bit of
+// the result, are the same either way.
+inline constexpr double kParForAutoMinNs = 200'000.0;
+// The gradient runs that a site times before it chooses: kParForAutoProbes
+// runs of generated code, or kParForAutoMaxProbes runs of any engine when
+// no generated code arrives (a build or program without the JIT), since an
+// interpreted run would otherwise make the loop look slower than it
+// becomes. A site that chose the team from interpreted runs alone times
+// its loop again, once, when generated code arrives. A site keeps its
+// choice only for the context that it chose under, so every sampling call
+// chooses afresh.
+inline constexpr int kParForAutoProbes = 2;
+inline constexpr int kParForAutoMaxProbes = 16;
 
 // Immutable specification attached to an OP_PAR_FOR KernelSite::udata.
 struct ParForSpec {
@@ -117,6 +140,37 @@ class ParForScope {
   int64_t previous_;
 };
 
+// While it lives, every OP_PAR_FOR site on an auto chain takes `ns` as
+// the measured time of its loop instead of reading the clock, and takes
+// `native` as whether the site runs generated code. ns <= 0 restores the
+// clock and the engine. For tests, which must not depend on the speed of
+// the machine or on when the JIT finishes; not for concurrent use.
+class ParForCostScope {
+ public:
+  explicit ParForCostScope(double ns, bool native = true);
+  ~ParForCostScope();
+  ParForCostScope(const ParForCostScope&) = delete;
+  ParForCostScope& operator=(const ParForCostScope&) = delete;
+
+ private:
+  double previous_;
+  bool previous_native_;
+};
+
+// threads_per_chain left on auto: the threads each sampling chain may use,
+// counting its own, when `concurrent_chains` chains run at once on a
+// machine with `performance_cores` physical performance cores
+// (dense_blas.hpp). 1, meaning no team at all, unless this build has
+// threads, the chains leave at least one core free
+// (concurrent_chains < performance_cores) and every chain can have two
+// threads. Otherwise performance_cores / concurrent_chains, so that the
+// chains together never use more threads than there are cores.
+int auto_threads_per_chain(int concurrent_chains, int performance_cores);
+
+// Whether the environment pins the thread count: STAN_NUM_THREADS is set
+// (to anything). Then threads_per_chain on auto means one thread per chain.
+bool stan_num_threads_pinned();
+
 // Result of static kParallelSafe analysis on a single For op.
 struct ParForAnalysis {
   bool safe = false;
@@ -145,6 +199,13 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
 struct ParForDispatchCounts {
   int64_t team = 0;
   int64_t serial = 0;
+  // Of `serial`: runs on an auto chain that timed the loop before the site
+  // chose (probe).
+  int64_t auto_probe = 0;
+  // Choices by a site on an auto chain to stay serial, one per choice. The
+  // runs after such a choice are counted nowhere, so that they cost no more
+  // than the loop itself.
+  int64_t auto_declined = 0;
 };
 ParForDispatchCounts parfor_dispatch_counts();
 
