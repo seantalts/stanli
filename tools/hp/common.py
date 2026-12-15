@@ -9,6 +9,7 @@ compile, so the reference never reads MIR from a compiler that the pins do
 not name.
 """
 import functools
+import os
 import pathlib
 import subprocess
 import sys
@@ -27,8 +28,24 @@ PDB = REPO / "deps" / "posteriordb" / "posterior_database"
 # stanli's stanc3 build and the record of the revision that it was built
 # from, as toolchain.COMPILER_RECORDS lists them.
 _BINARIES, _RECORD, PIN_KEY, STANC_FIX = toolchain.COMPILER_RECORDS[0]
-STANC = REPO / _BINARIES[0]
 STANC_RECORD = REPO / _RECORD
+
+
+def _windows():
+    return os.name == "nt"
+
+
+def stanc_path(root, windows=None):
+    """The host's stanc3 executable under root: stanc.exe on Windows and
+    stanc elsewhere, as dev_setup.sh names it with $EXE_SUFFIX. A build with
+    the other name, which may be stale, is never chosen in its place."""
+    if windows is None:
+        windows = _windows()
+    suffix = ".exe" if windows else ""
+    return pathlib.Path(root) / next(b for b in _BINARIES if pathlib.PurePath(b).suffix == suffix)
+
+
+STANC = stanc_path(REPO)
 
 
 def check_stanc(stanc, record, expected):
@@ -49,9 +66,8 @@ def check_stanc(stanc, record, expected):
 
 @functools.cache
 def pinned_stanc():
-    """deps/stanc3/stanc, after checking that it is the pinned build."""
-    stanc = next((REPO / b for b in _BINARIES if (REPO / b).is_file()), STANC)
-    return check_stanc(stanc, STANC_RECORD, toolchain.pins()[PIN_KEY])
+    """stanc_path(REPO), after checking that it is the pinned build."""
+    return check_stanc(stanc_path(REPO), STANC_RECORD, toolchain.pins()[PIN_KEY])
 
 
 def mir_text(code, stanc=None):

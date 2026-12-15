@@ -695,7 +695,8 @@ class HpOracleFixes(unittest.TestCase):
     def test_common_paths_are_repo_relative(self):
         import common
         self.assertEqual(common.PDB, REPO / "deps" / "posteriordb" / "posterior_database")
-        self.assertEqual(common.STANC, REPO / "deps" / "stanc3" / "stanc")
+        exe = "stanc.exe" if os.name == "nt" else "stanc"
+        self.assertEqual(common.STANC, REPO / "deps" / "stanc3" / exe)
         self.assertEqual(common.STANC_RECORD, REPO / "deps" / "stanc3" / "stanc.src")
         self.assertEqual(common.PIN_KEY, "STANC3_SRC_SHA")
 
@@ -714,6 +715,51 @@ class HpOracleFixes(unittest.TestCase):
                 common.check_stanc(stanc, record, "abc")
             record.write_text("abc\n")
             self.assertEqual(common.check_stanc(stanc, record, "abc"), stanc)
+
+    def test_the_host_executable_is_chosen_when_both_exist(self):
+        import tempfile
+        import common
+        import toolchain
+        self.addCleanup(common.pinned_stanc.cache_clear)
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            (root / "deps" / "stanc3").mkdir(parents=True)
+            for name in ("stanc", "stanc.exe"):
+                (root / "deps" / "stanc3" / name).write_text("")
+            (root / "deps" / "stanc3" / "stanc.src").write_text("abc\n")
+            for windows, name in ((True, "stanc.exe"), (False, "stanc")):
+                want = root / "deps" / "stanc3" / name
+                self.assertEqual(common.stanc_path(root, windows=windows), want)
+                common.pinned_stanc.cache_clear()
+                with mock.patch.object(common, "REPO", root), \
+                     mock.patch.object(common, "STANC_RECORD", root / "deps" / "stanc3" / "stanc.src"), \
+                     mock.patch.object(common, "_windows", return_value=windows), \
+                     mock.patch.object(toolchain, "pins", return_value={common.PIN_KEY: "abc"}):
+                    self.assertEqual(common.pinned_stanc(), want)
+
+    def test_a_failed_pin_check_stops_before_any_model(self):
+        import tempfile
+        import common
+        import hp_eval
+        import survey
+        import toolchain
+        self.addCleanup(common.pinned_stanc.cache_clear)
+        for mod, argv, worker in ((hp_eval, ["hp_eval.py", "m1", "m2", "--out"], "run_model"),
+                                  (survey, ["survey.py", "--out"], "one")):
+            with tempfile.TemporaryDirectory() as out:
+                common.pinned_stanc.cache_clear()
+                with mock.patch.object(toolchain, "pins",
+                                       return_value={common.PIN_KEY: "not-the-pin"}), \
+                     mock.patch.object(sys, "argv", argv + [out]), \
+                     mock.patch.object(common.v, "replay_refs") as replay, \
+                     mock.patch.object(mod, worker) as run:
+                    with self.assertRaises(SystemExit) as cm:
+                        mod.main()
+                self.assertNotIn(cm.exception.code, (0, None))
+                self.assertIn(common.STANC_FIX, str(cm.exception.code))
+                replay.assert_not_called()
+                run.assert_not_called()
+                self.assertEqual(list(pathlib.Path(out).rglob("*.json")), [])
 
     def test_compiling_leaves_no_temporary_directory(self):
         import tempfile
