@@ -14,6 +14,8 @@
 //                    the passes that the inlined loops expose run again.
 //   5. Loop cleanup  elementwise fusion and the hoists that need the fused
 //                    loops; then whole-container gathers become kernels.
+//                    A product of a sparse data matrix carries the matrix
+//                    in compressed form.
 //   6. ParFor        a long log_prob loop becomes a parallel kernel call.
 //   7. AD and core   finish_program: build_reverse_ad, lower_to_core.
 //
@@ -56,6 +58,7 @@ class ModelPipeline {
       stage("inline_stdlib_densities");
       pass_fuse_run_dots(m_, fn_, false);
       stage("fuse_run_dots");
+      sparse_data_products();
       return;
     }
     scalar_and_loop();
@@ -205,6 +208,12 @@ class ModelPipeline {
     }
     pass_gather_kernels(m_, fn_);
     stage("gather_kernels");
+    sparse_data_products();
+  }
+
+  void sparse_data_products() {
+    if (pass_sparse_data_products(m_, fn_, opt_) > 0)
+      stage("sparse_data_products");
   }
 
   Module& m_;

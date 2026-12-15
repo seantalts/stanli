@@ -82,6 +82,8 @@ void count() { g_calls.fetch_add(1, std::memory_order_relaxed); }
 // n = 64. The product starts at 32 for the same reason: kronecker_gp's
 // 30 x 30 x 30 products ran 2.2x faster with Accelerate and the gradient
 // 1.012x slower. See notes/performance/2026-11-26-accelerate-thresholds.md.
+// sparse_product_limits (stanlir_sparse_mv.cpp) repeats the gemm and gemv
+// shapes: change both together.
 const Thresholds& thresholds() {
   static const Thresholds t{
       /*gemm_min_dim=*/32,

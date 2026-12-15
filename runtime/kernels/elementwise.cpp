@@ -4,6 +4,7 @@
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
+#include <stanli/sparse_data_product.hpp>
 
 #include <stan/math/prim/fun/prod.hpp>
 #include <stan/math/prim/fun/max.hpp>
@@ -54,6 +55,8 @@ bool use_blas_gemv(int64_t rows, int64_t cols) {
 #endif
 
 void matvec_fwd(KernelCtx& ctx) {
+  // A data X that pass_sparse_data_products compressed.
+  if (ctx.udata != nullptr && sparse_matvec_forward(ctx)) return;
   const int64_t rows = ctx.dyn_lengths ? ctx.out.len : ctx.idata[0];
   const int64_t cols = live_product_cols(ctx, 2);
 #ifdef STANLI_ACCELERATE
@@ -69,6 +72,7 @@ void matvec_fwd(KernelCtx& ctx) {
   outm.noalias() = Xm * bm;
 }
 void matvec_bwd(KernelCtx& ctx) {
+  if (ctx.udata != nullptr && sparse_matvec_backward(ctx)) return;
   const int64_t rows = ctx.dyn_lengths ? ctx.out_adj_vec.len : ctx.idata[0];
   const int64_t cols = live_product_cols(ctx, 2);
   if (ctx.in_adj[1].data != nullptr) {

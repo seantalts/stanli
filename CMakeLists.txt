@@ -473,6 +473,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/kernel_registry.cpp
   runtime/src/stanlir_model_runner.cpp
   runtime/kernels/elementwise.cpp
+  runtime/kernels/sparse_data_product.cpp
   runtime/kernels/densities.cpp
   runtime/kernels/glm_kernels.cpp
   runtime/kernels/fused_glm_gather.cpp
@@ -554,6 +555,7 @@ set(STANLI_IR_SOURCES
   runtime/src/stanlir_runner.cpp
   runtime/src/stanlir_jit_runner.cpp
   runtime/src/stanlir_fuse_glm.cpp
+  runtime/src/stanlir_sparse_mv.cpp
   runtime/src/stanlir_reroll.cpp
   runtime/src/stanlir_profile.cpp)
 if(EMSCRIPTEN)
@@ -1431,6 +1433,10 @@ set_tests_properties(test_prep_profile PROPERTIES
 add_executable(bench_dense_blas EXCLUDE_FROM_ALL
   tools/bench_dense_blas.cpp tests/tbb_stub.cpp)
 target_link_libraries(bench_dense_blas PRIVATE stanli)
+# Crossover sweep behind the limits of the sparse data-matrix products.
+add_executable(bench_sparse_product EXCLUDE_FROM_ALL
+  tools/bench_sparse_product.cpp tests/tbb_stub.cpp)
+target_link_libraries(bench_sparse_product PRIVATE stanli)
 # Stress of Accelerate's BLAS and LAPACK routines with its own threads, each
 # call compared with the single-threaded result. Needs macOS 15 or later.
 if(APPLE)
@@ -1784,7 +1790,8 @@ set(STANLI_TESTS
   test_structured_arrays test_pathfinder test_algorithms test_unconstrain
   test_init_interp test_constrain_structured test_csr_times_vector
   test_hmm_marginal
-  test_laplace)
+  test_laplace
+  test_sparse_indicator_mv)
 foreach(STANLI_TEST IN LISTS STANLI_TESTS)
   stanli_add_test(${STANLI_TEST})
 endforeach()

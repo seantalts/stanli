@@ -16,6 +16,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/packet.hpp>
 #include <stanli/pairwise_sum.hpp>
+#include <stanli/sparse_data_product.hpp>
 #include <stanli/stdlib_mir.hpp>
 
 #include "std_normal_lcdf.hpp"
@@ -1889,10 +1890,13 @@ bool gemm_is_2x2(const KernelCtx& ctx) {
          ctx.idata[1] == 2 && (ctx.idata[2] == 1 || ctx.idata[2] == 2);
 }
 void gemm_fwd(KernelCtx& ctx) {
+  // A data X that pass_sparse_data_products compressed.
+  if (ctx.udata != nullptr && sparse_gemm_forward(ctx)) return;
   if (!gemm_is_2x2(ctx)) return gemm_fwd_dynamic(ctx);
   ctx.idata[2] == 1 ? gemm_fwd_2x2<1>(ctx) : gemm_fwd_2x2<2>(ctx);
 }
 void gemm_bwd(KernelCtx& ctx) {
+  if (ctx.udata != nullptr && sparse_gemm_backward(ctx)) return;
   if (!gemm_is_2x2(ctx)) return gemm_bwd_dynamic(ctx);
   ctx.idata[2] == 1 ? gemm_bwd_2x2<1>(ctx) : gemm_bwd_2x2<2>(ctx);
 }

@@ -262,6 +262,19 @@ y ~ bernoulli(theta); // internally: y[n] == 1 ? log(theta[n]) : log1m(theta[n])
 - **Indexed gather kernels (`pass_gather_kernels`):** After loop cleanup, long
   indexed lookups (`alpha[group]`) with proven in-range constant indices lower
   to a single `OP_GATHER` kernel.
+- **Sparse and 0/1 data matrices (`pass_sparse_data_products`):** When `X` in
+  `X * beta` or `X * B` is a data matrix with mostly zero entries, `stanli`
+  stores its nonzeros in compressed sparse column form, and the product and
+  its gradient visit only those entries. A 0/1 design matrix (dummy-coded or
+  one-hot, as `model.matrix()`, brms and rstanarm build) keeps only the
+  positions of its ones, so its product adds without multiplying. The limits
+  on size and on the fraction of nonzeros come from
+  `tools/bench_sparse_product.cpp`; they are stricter for the large shapes
+  where the dense product calls BLAS. *Guardrail:* IEEE-754 gives
+  `0 * inf = NaN` and `0 * NaN = NaN`, so whenever `beta`, `B` or the
+  incoming gradient holds a non-finite value, that call runs the dense
+  product and returns its exact bits. An `X` with a non-finite entry is never
+  compressed.
 - **Common subexpression elimination, or CSE (`pass_cse`):** Reuses an identical
   calculation already computed in an enclosing or earlier scope. Specialized
   passes also share one matrix decomposition between `eigenvalues_sym(A)` and
