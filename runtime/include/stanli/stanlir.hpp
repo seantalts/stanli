@@ -395,7 +395,9 @@ struct KernelSite {
   // dyn_lengths, dyn_extent_in and dyn_capacity name the operands that are
   // logical views into a fixed capacity. Each call applies
   // apply_dynamic_length to its own context; a forward zeroes the output's
-  // tail past the live length.
+  // tail past the live length. A site of runtime ranges (kDynamicRange)
+  // checks each range against its own input's length; its dyn_capacity is
+  // the longest of those inputs.
   uint8_t dyn_lengths = 0;
   int8_t dyn_extent_in = -1;
   int64_t dyn_capacity = 0;

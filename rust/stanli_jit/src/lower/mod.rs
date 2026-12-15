@@ -39,7 +39,7 @@
 
 use crate::slr1::{
     op, Fail, FrameOffsets, Module, Op, ENTRY_COUNT, ENTRY_JACOBIAN, NONE, SITE_DIRECT_COMP,
-    SITE_LOOP_BOUNDS, SITE_NOEXCEPT, SITE_TABLE_READ, SLR1_ENTRY_COUNT,
+    SITE_LOOP_BOUNDS, SITE_NOEXCEPT, SITE_RANGED_DOT, SITE_TABLE_READ, SLR1_ENTRY_COUNT,
 };
 use crate::slr1_gen::{
     adj, bin, block_callout, call, cast, cmp, special, ternary, un, ADJ_ZERO_PREFIX,

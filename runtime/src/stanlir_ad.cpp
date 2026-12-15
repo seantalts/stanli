@@ -35,6 +35,7 @@
 // ends and the next one's begins, and a transfer between versions in one
 // cell is skipped.
 #include <stanli/message_sink.hpp>
+#include <stanli/packet_unary.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_block_plan.hpp>
 #include <stanli/stanlir_core.hpp>
@@ -4981,10 +4982,18 @@ std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
   for (double x : m.pool) w.f64(x);
   w.u32((uint32_t)m.sites.size());
   for (const KernelSite& s : m.sites) {
+    // A dot of two runtime ranges (Lowerer::dot_product_of_runtime_ranges),
+    // which generated code computes inline (stanli_jit.h).
+    const bool ranged_dot =
+        s.opcode == OP_DOT && (s.variant == 0 || s.variant == kDotEigen) &&
+        s.n_in == 6 && s.dyn_lengths == (0x3u | kDynamicRange) &&
+        s.dyn_extent_in == 2 && s.scratch_len == 0 && !s.unit_seed &&
+        !s.stateful && !s.make_state && s.udata == nullptr;
     const uint16_t wire_op =
-        (s.opcode == OP_GATHER && (s.variant == 5 || s.variant == 6) &&
-         s.scratch_len == 0 && !s.may_throw && !s.dyn_lengths && !s.stateful &&
-         !s.make_state)
+        ranged_dot ? STANLI_JIT_SITE_RANGED_DOT
+        : (s.opcode == OP_GATHER && (s.variant == 5 || s.variant == 6) &&
+           s.scratch_len == 0 && !s.may_throw && !s.dyn_lengths &&
+           !s.stateful && !s.make_state)
             ? STANLI_JIT_SITE_DIRECT_COMP
             : s.opcode;
     w.u16(wire_op);

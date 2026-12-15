@@ -368,10 +368,11 @@ inline constexpr uint8_t kEigFromPair = 1u;
 // Bit 6 of a dynamic-length mask names the output; bits 0..5 name inputs.
 inline constexpr uint8_t kDynamicLengthOutput = 1u << 6;
 // Bit 7: the flagged inputs are runtime ranges `x[lo:hi]` of their slots.
-// in[dyn_extent_in] holds lo and in[dyn_extent_in + 1] holds hi, both
-// 1-based; each flagged input (and its adjoint) becomes the view of
-// elements lo..hi, empty when hi < lo. The lowering has already checked
-// the bounds in Stan's order.
+// The j-th flagged input (in input order) takes its bounds from
+// in[dyn_extent_in + 2j] (lo) and in[dyn_extent_in + 2j + 1] (hi), both
+// 1-based; it (and its adjoint) becomes the view of its elements lo..hi,
+// empty when hi < lo. The lowering has already checked the bounds in
+// Stan's order, and that ranges a kernel pairs up have equal lengths.
 inline constexpr uint8_t kDynamicRange = 1u << 7;
 static_assert(sizeof(KernelShape::in_len) / sizeof(int64_t) == 6,
               "a dynamic-length mask has one bit per input");
@@ -442,25 +443,32 @@ inline SolverActivity solver_activity(const KernelShape& shape) {
 }
 
 inline void apply_dynamic_range(KernelCtx& c, bool forward) {
-  assert(c.in[c.dyn_extent_in].len == 1 && c.in[c.dyn_extent_in + 1].len == 1);
-  const double lo = c.in[c.dyn_extent_in].data[0];
-  const double hi = c.in[c.dyn_extent_in + 1].data[0];
-  int64_t begin = 0, len = 0;
-  if (hi >= lo) {
-    if (!(lo >= 1) || !(hi <= static_cast<double>(c.dyn_capacity)) ||
+  constexpr int kMaxIn = static_cast<int>(sizeof(c.in) / sizeof(c.in[0]));
+  int64_t begin[kMaxIn] = {}, len[kMaxIn] = {};
+  int bound = c.dyn_extent_in;
+  // Every range is checked before any view moves.
+  for (int k = 0; k < c.dyn_extent_in; ++k) {
+    if (!(c.dyn_lengths & (1u << k))) continue;
+    assert(bound + 1 < kMaxIn && c.in[bound].len == 1 &&
+           c.in[bound + 1].len == 1);
+    const double lo = c.in[bound].data[0];
+    const double hi = c.in[bound + 1].data[0];
+    bound += 2;
+    if (!(hi >= lo)) continue;
+    if (!(lo >= 1) || !(hi <= static_cast<double>(c.in[k].len)) ||
         lo != static_cast<double>(static_cast<int64_t>(lo)) ||
         hi != static_cast<double>(static_cast<int64_t>(hi)))
       throw std::domain_error("logical range exceeds graph capacity");
-    begin = static_cast<int64_t>(lo) - 1;
-    len = static_cast<int64_t>(hi) - begin;
+    begin[k] = static_cast<int64_t>(lo) - 1;
+    len[k] = static_cast<int64_t>(hi) - begin[k];
   }
-  for (size_t k = 0; k < sizeof(c.in) / sizeof(c.in[0]); ++k)
+  for (int k = 0; k < c.dyn_extent_in; ++k)
     if (c.dyn_lengths & (1u << k)) {
-      if (c.in[k].data) c.in[k].data += begin;
-      c.in[k].len = len;
+      if (c.in[k].data) c.in[k].data += begin[k];
+      c.in[k].len = len[k];
       if (!forward) {
-        if (c.in_adj[k].data) c.in_adj[k].data += begin;
-        c.in_adj[k].len = len;
+        if (c.in_adj[k].data) c.in_adj[k].data += begin[k];
+        c.in_adj[k].len = len[k];
       }
     }
   c.n_in = c.dyn_extent_in;

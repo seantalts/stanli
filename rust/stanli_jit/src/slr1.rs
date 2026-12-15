@@ -82,6 +82,7 @@ pub const SITE_TABLE_READ: u16 = define("STANLI_JIT_SITE_TABLE_READ") as u16;
 pub const SITE_LOOP_BOUNDS: u16 = define("STANLI_JIT_SITE_LOOP_BOUNDS") as u16;
 pub const SITE_NOEXCEPT: u16 = define("STANLI_JIT_SITE_NOEXCEPT") as u16;
 pub const SITE_DIRECT_COMP: u16 = define("STANLI_JIT_SITE_DIRECT_COMP") as u16;
+pub const SITE_RANGED_DOT: u16 = define("STANLI_JIT_SITE_RANGED_DOT") as u16;
 pub const MAX_IR_BYTES: usize = define("STANLI_JIT_MAX_IR_BYTES") as usize;
 pub const NONE: u32 = u32::MAX;
 
@@ -757,6 +758,18 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
             return bad(format!(
                 "kernel site with dyn_lengths {dyn_lengths:#x} has extent input \
                  {dyn_extent_in} and capacity {dyn_capacity}"
+            ));
+        }
+        if opcode == SITE_RANGED_DOT
+            && (dyn_lengths != 0x3 | crate::slr1_gen::DYN_RANGE
+                || dyn_extent_in != 2
+                || scratch_len != 0
+                || stateful
+                || unit_seed != 0)
+        {
+            return bad(format!(
+                "a ranged dot site with dyn_lengths {dyn_lengths:#x}, extent input \
+                 {dyn_extent_in} and scratch {scratch_len}"
             ));
         }
         sites.push(Site {

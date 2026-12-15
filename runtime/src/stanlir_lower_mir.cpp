@@ -950,12 +950,15 @@ class Lowerer {
     ValueId lo, hi;
   };
   std::optional<RuntimeRange> runtime_range(const mir::Expr& arg);
-  // A kernel whose input 0 is the range `r` (KernelSite kDynamicRange).
-  Val ranged_kernel(uint16_t opcode, const RuntimeRange& r, Val out,
-                    uint8_t variant, uint8_t adjoint_mask,
+  // A kernel whose input k is the range `rs[k]` (KernelSite
+  // kDynamicRange), for at most two ranges.
+  Val ranged_kernel(uint16_t opcode, const std::vector<RuntimeRange>& rs,
+                    Val out, uint8_t variant, uint8_t adjoint_mask,
                     const std::string& name);
   // prod of a var vector's range with runtime bounds.
   std::optional<Val> prod_of_runtime_range(const mir::Expr& arg);
+  // dot_product with an argument that is a range with runtime bounds.
+  std::optional<Val> dot_product_of_runtime_ranges(const mir::Expr& e);
   // `read`: the region needs the caller's value. An outer name that the
   // region first overwrites whole, unconditionally, needs only its view.
   Binding* extern_binding(const std::string& name, bool read = true);
@@ -5383,7 +5386,7 @@ std::optional<Val> Lowerer::log_sum_exp_range(const mir::Expr& e) {
     return std::nullopt;
   const std::optional<RuntimeRange> r = runtime_range(e.args[0]);
   if (!r) return std::nullopt;
-  return ranged_kernel(OP_LOG_SUM_EXP, *r, Val{}, 0,
+  return ranged_kernel(OP_LOG_SUM_EXP, {*r}, Val{}, 0,
                        autodiff(e.args[0].args[0]) ? 0x1 : 0x0, e.name);
 }
 
@@ -7973,33 +7976,48 @@ std::optional<Lowerer::RuntimeRange> Lowerer::runtime_range(
   return r;
 }
 
-Val Lowerer::ranged_kernel(uint16_t opcode, const RuntimeRange& r, Val out,
-                           uint8_t variant, uint8_t adjoint_mask,
+Val Lowerer::ranged_kernel(uint16_t opcode, const std::vector<RuntimeRange>& rs,
+                           Val out, uint8_t variant, uint8_t adjoint_mask,
                            const std::string& name) {
-  // The kernel sees elements lo..hi of input 0 as its whole input
-  // (apply_dynamic_range); the bounds are inputs 1 and 2, read again by the
-  // backward to place the adjoint.
+  // The kernel sees elements lo..hi of input k as its whole input k
+  // (apply_dynamic_range); the bounds of range k are inputs n + 2k and
+  // n + 2k + 1, read again by the backward to place the adjoint.
+  const int n = (int)rs.size();
+  if (n < 1 || n > 2) refuse(name + ": a kernel takes one or two ranges");
+  std::vector<int64_t> lens;
+  int64_t capacity = 0;
+  for (const RuntimeRange& r : rs) {
+    lens.push_back(r.base.len);
+    capacity = std::max(capacity, r.base.len);
+  }
+  lens.insert(lens.end(), (size_t)(2 * n), 1);
   KernelSite site;
-  if (!bind_kernel_site(opcode, variant, {r.base.len, 1, 1}, 1, {}, nullptr,
-                        &site))
+  if (!bind_kernel_site(opcode, variant, lens, 1, {}, nullptr, &site))
     refuse(name + ": graph kernel is unavailable");
+  const uint8_t ranged = (uint8_t)((1u << n) - 1u);
+  const uint8_t bounds = (uint8_t)(((1u << (2 * n)) - 1u) << n);
   uint8_t reads = site.primal_read_mask;
   if (site.primal_reads) {
     const BackwardPrimalReads pr =
-        site.primal_reads(variant, adjoint_mask & 0x1u, 1);
+        site.primal_reads(variant, adjoint_mask & ranged, n);
     reads = (uint8_t)((pr.input_mask & 0x3Fu) | (pr.output_mask << 6));
     site.primal_reads = nullptr;
   }
-  site.primal_read_mask = (uint8_t)(reads | 0x6u);
-  site.adjoint_mask = adjoint_mask & 0x1u;
-  site.dyn_lengths = (uint8_t)(0x1u | kDynamicRange);
-  site.dyn_extent_in = 1;
-  site.dyn_capacity = r.base.len;
+  site.primal_read_mask = (uint8_t)(reads | bounds);
+  site.adjoint_mask = adjoint_mask & ranged;
+  site.dyn_lengths = (uint8_t)(ranged | kDynamicRange);
+  site.dyn_extent_in = (int8_t)n;
+  site.dyn_capacity = capacity;
   const uint32_t at = b_.add_site(std::move(site));
-  const ValueId lo = b_.cast(CastOp::ToF64, r.lo);
-  const ValueId hi = b_.cast(CastOp::ToF64, r.hi);
-  out.v =
-      b_.call_kernel(at, {materialize(r.base), lo, hi}, {Type::scalar()})[0];
+  std::vector<ValueId> bound_ins;
+  for (const RuntimeRange& r : rs) {
+    bound_ins.push_back(b_.cast(CastOp::ToF64, r.lo));
+    bound_ins.push_back(b_.cast(CastOp::ToF64, r.hi));
+  }
+  std::vector<ValueId> ins;
+  for (const RuntimeRange& r : rs) ins.push_back(materialize(r.base));
+  ins.insert(ins.end(), bound_ins.begin(), bound_ins.end());
+  out.v = b_.call_kernel(at, ins, {Type::scalar()})[0];
   out.known = false;
   out.kv.clear();
   return out;
@@ -8013,7 +8031,84 @@ std::optional<Val> Lowerer::prod_of_runtime_range(const mir::Expr& arg) {
     return std::nullopt;
   const std::optional<RuntimeRange> r = runtime_range(arg);
   if (!r) return std::nullopt;
-  return ranged_kernel(OP_PROD_VEC, *r, Val{}, 2, 0x1, "prod");
+  return ranged_kernel(OP_PROD_VEC, {*r}, Val{}, 2, 0x1, "prod");
+}
+
+std::optional<Val> Lowerer::dot_product_of_runtime_ranges(const mir::Expr& e) {
+  // dot_product(x[a:b], y[c:d]) where a bound is a runtime integer (a
+  // convolution's window): one dot over the two ranges in place, so a loop
+  // of them stays rolled. An argument that is not a range is the range of
+  // all its elements. Stan checks x's range, then y's, then that the two
+  // sizes match.
+  if (e.fn_lib != mir::Expr::Lib::StanLib || e.name != "dot_product" ||
+      e.args.size() != 2)
+    return std::nullopt;
+  const auto vector_like = [](const mir::Expr& a) {
+    return mir::is_unsized(a, mir::UnsizedLeaf::Vector) ||
+           mir::is_unsized(a, mir::UnsizedLeaf::RowVector);
+  };
+  const auto runtime_between = [&](const mir::Expr& a) {
+    long lo = 0, hi = 0;
+    return a.kind == mir::Expr::Indexed && a.args.size() == 2 &&
+           a.args[1].kind == mir::Expr::IndexBetween &&
+           a.args[1].args.size() == 2 && vector_like(a.args[0]) &&
+           !(try_int(a.args[1].args[0], &lo) &&
+             try_int(a.args[1].args[1], &hi));
+  };
+  const bool ranged[2] = {runtime_between(e.args[0]),
+                          runtime_between(e.args[1])};
+  if (!ranged[0] && !ranged[1]) return std::nullopt;
+  for (int k = 0; k < 2; ++k)
+    if (!ranged[k] && !vector_like(e.args[k])) return std::nullopt;
+  std::vector<RuntimeRange> rs;
+  std::vector<ValueId> sizes;
+  for (int k = 0; k < 2; ++k) {
+    RuntimeRange r;
+    if (ranged[k]) {
+      const std::optional<RuntimeRange> got = runtime_range(e.args[k]);
+      // A range of an empty vector stays with the general indexing.
+      if (!got) refuse_unknown_int("a runtime range of an empty vector");
+      r = *got;
+    } else {
+      r.base = to_real(expr(e.args[k]));
+      if (r.base.scalar() || r.base.len <= 0)
+        refuse_unknown_int("dot_product of an empty vector and a range");
+      r.lo = b_.constant_i32(1);
+      r.hi = b_.constant_i32((int32_t)r.base.len);
+    }
+    // The range's size: hi - lo + 1, or 0 when hi < lo.
+    const ValueId span =
+        b_.binary(BinaryOp::IAdd, b_.binary(BinaryOp::ISub, r.hi, r.lo),
+                  b_.constant_i32(1));
+    sizes.push_back(
+        b_.select(b_.cmp(CmpOp::Le, r.lo, r.hi), span, b_.constant_i32(0)));
+    rs.push_back(std::move(r));
+  }
+  // Stan Math's check_matching_sizes. The second range's bounds come out of
+  // the If, so the dot cannot run before the check.
+  RuntimeRange& y = rs[1];
+  const std::vector<ValueId> checked = b_.if_else(
+      b_.cmp(CmpOp::Ne, sizes[0], sizes[1]),
+      [&] {
+        MessageSpec spec;
+        spec.chunks = {"dot_product: size of v1 (", ") and size of v2 (",
+                       ") must match in size"};
+        spec.error = MessageError::InvalidArgument;
+        MessageShape shape;
+        shape.integer = true;
+        spec.shapes = {shape, shape};
+        b_.message(OpKind::Reject, spec, {sizes[0], sizes[1]});
+        return std::vector<ValueId>{y.lo, y.hi};
+      },
+      [&] { return std::vector<ValueId>{y.lo, y.hi}; });
+  y.lo = checked[0];
+  y.hi = checked[1];
+  // As the paired reduction: a double dot is Eigen's dot() (kDotEigen).
+  const bool active[2] = {autodiff(e.args[0]), autodiff(e.args[1])};
+  const uint8_t variant = active[0] || active[1] ? 0 : kDotEigen;
+  return ranged_kernel(OP_DOT, rs, Val{}, variant,
+                       (uint8_t)((active[0] ? 1u : 0u) | (active[1] ? 2u : 0u)),
+                       e.name);
 }
 
 ExpressionLayout Lowerer::known_layout(const mir::Expr& e) {
@@ -8392,6 +8487,7 @@ Val Lowerer::call(const mir::Expr& e) {
   }
   if (e.fn_suffix == mir::FnSuffix::Rng) return rng(e);
   if (std::optional<Val> lse = log_sum_exp_range(e)) return *lse;
+  if (std::optional<Val> dot = dot_product_of_runtime_ranges(e)) return *dot;
   CallableTransformSpec transform_spec;
   if (callable_transform(e.name, &transform_spec))
     return transform(e, transform_spec);
