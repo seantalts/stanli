@@ -1218,112 +1218,173 @@ impl<'a, 'b> Lower<'a, 'b> {
             .collect();
         let unroll4 = hot_ops.len() <= 32 && (plan.reject_ifs.is_empty() || batch_reject);
 
-        // Inner F64X2 loop (64 lanes: 8x4 pairs when unroll4, else 32x1 pair).
-        self.b.switch_to_block(inner_head);
-        let cur_bo = self.b.use_var(inner_bo_var);
-        let cur_end = self.b.use_var(inner_end_var);
-        let cont = self.b.ins().icmp(IntCC::SignedLessThan, cur_bo, cur_end);
-        self.b.ins().brif(cont, inner_body, &[], chunk_commit, &[]);
+        // On AVX2 + FMA CPUs one kernel call runs the 64 lanes
+        // (`avx_block.rs`); otherwise the F64X2 loop below does.
+        let avx = self.avx_kernel(
+            &hot_ops,
+            plan,
+            avx_block::Mode::Reg {
+                iv_val,
+                op_to_sh: &op_to_sh,
+            },
+        );
+        let avx_used = avx.is_some();
+        if let Some(kp) = avx {
+            self.b.switch_to_block(inner_head);
+            let ptrs: Vec<Value> = kp
+                .ptrs
+                .iter()
+                .map(|p| match *p {
+                    avx_block::PtrArg::Extract(oi) => {
+                        self.b.ins().iadd(extract_bases[&oi], start_bo)
+                    }
+                    avx_block::PtrArg::Index(oi) => self.b.ins().iadd(index_bases[&oi], start_bo),
+                    _ => unreachable!("register blocks use no tiles"),
+                })
+                .collect();
+            let nb = self.iconst(512);
+            let (slot, l) = self.avx_call(&kp, plan, &ptrs, nb, Some(base_f))?;
+            let load_acc = |s: &mut Self, vars: &[Variable; 4], acc: u16| {
+                for (q, &v) in vars.iter().enumerate() {
+                    let x =
+                        s.b.ins()
+                            .stack_load(PTR, F64X2, slot, l.add_out(acc) + 16 * q as i32);
+                    s.b.def_var(v, x);
+                }
+            };
+            for (idx, &acc) in kp.targets.iter().enumerate() {
+                load_acc(self, &t_accs[idx], acc);
+            }
+            for &(k, acc) in &kp.shadows {
+                load_acc(self, &sh_accs[k], acc);
+            }
+            for &(k, o) in &kp.shadow_any {
+                let m = self
+                    .b
+                    .ins()
+                    .stack_load(PTR, types::I64X2, slot, l.or_out(o));
+                self.b.def_var(sh_any[k].expect("a SELECT_ROUTE shadow"), m);
+            }
+            if let Some(o) = kp.fail {
+                let m = self
+                    .b
+                    .ins()
+                    .stack_load(PTR, types::I64X2, slot, l.or_out(o));
+                let failed = self.any_mask_nonzero(m);
+                let ok = self.b.create_block();
+                self.b.ins().brif(failed, cold_replay, &[], ok, &[]);
+                self.b.switch_to_block(ok);
+            }
+            self.b.ins().jump(chunk_commit, &[]);
+        } else {
+            // Inner F64X2 loop (64 lanes: 8x4 pairs when unroll4, else 32x1 pair).
+            self.b.switch_to_block(inner_head);
+            let cur_bo = self.b.use_var(inner_bo_var);
+            let cur_end = self.b.use_var(inner_end_var);
+            let cont = self.b.ins().icmp(IntCC::SignedLessThan, cur_bo, cur_end);
+            self.b.ins().brif(cont, inner_body, &[], chunk_commit, &[]);
 
-        self.b.switch_to_block(inner_body);
-        let cur_iv_x2 = self.b.use_var(iv_x2_var);
-        let mut outer_splats: HashMap<u32, Value> = HashMap::default();
-        if unroll4 {
-            let mut iv_lane = cur_iv_x2;
-            for lp in 0..4usize {
-                let bo_lp = if lp == 0 {
-                    cur_bo
-                } else {
-                    self.b.ins().iadd_imm_s(cur_bo, (lp * 16) as i64)
-                };
+            self.b.switch_to_block(inner_body);
+            let cur_iv_x2 = self.b.use_var(iv_x2_var);
+            let mut outer_splats: HashMap<u32, Value> = HashMap::default();
+            if unroll4 {
+                let mut iv_lane = cur_iv_x2;
+                for lp in 0..4usize {
+                    let bo_lp = if lp == 0 {
+                        cur_bo
+                    } else {
+                        self.b.ins().iadd_imm_s(cur_bo, (lp * 16) as i64)
+                    };
+                    let mut storage = RegFusedStorage::new(
+                        plan,
+                        bo_lp,
+                        iv_val,
+                        iv_lane,
+                        &extract_bases,
+                        &index_bases,
+                        &op_to_sh,
+                        &mut outer_splats,
+                        cold_replay,
+                        rej_accs.map(|a| a[lp]),
+                    );
+                    let mut rmasks = HashMap::default();
+                    self.emit_simd_lane_ops(&hot_ops, plan, &consts, &mut storage, &mut rmasks)?;
+                    for (idx, &(v, _comp)) in storage.iter_targets.iter().enumerate() {
+                        let a = self.b.use_var(t_accs[idx][lp]);
+                        let ns = self.b.ins().fadd(a, v);
+                        self.b.def_var(t_accs[idx][lp], ns);
+                    }
+                    for &(k, _comp, v, opt_mask) in &storage.iter_shadows {
+                        let a = self.b.use_var(sh_accs[k][lp]);
+                        let ns = self.b.ins().fadd(a, v);
+                        self.b.def_var(sh_accs[k][lp], ns);
+                        if let (Some(mask_v), Some(any_v)) = (opt_mask, sh_any[k]) {
+                            let ca = self.b.use_var(any_v);
+                            let na = self.b.ins().bor(ca, mask_v);
+                            self.b.def_var(any_v, na);
+                        }
+                    }
+                    iv_lane = self.b.ins().fadd(iv_lane, consts.two_x2);
+                }
+                let next_bo = self.b.ins().iadd_imm_s(cur_bo, 64);
+                self.b.def_var(inner_bo_var, next_bo);
+                self.b.def_var(iv_x2_var, iv_lane);
+                self.b.ins().jump(inner_head, &[]);
+            } else {
                 let mut storage = RegFusedStorage::new(
                     plan,
-                    bo_lp,
+                    cur_bo,
                     iv_val,
-                    iv_lane,
+                    cur_iv_x2,
                     &extract_bases,
                     &index_bases,
                     &op_to_sh,
                     &mut outer_splats,
                     cold_replay,
-                    rej_accs.map(|a| a[lp]),
+                    rej_accs.map(|a| a[0]),
                 );
                 let mut rmasks = HashMap::default();
                 self.emit_simd_lane_ops(&hot_ops, plan, &consts, &mut storage, &mut rmasks)?;
+
+                // Rotate 4xF64X2 plain fadd chunk accumulators for TargetAdds and ShadowWrites.
                 for (idx, &(v, _comp)) in storage.iter_targets.iter().enumerate() {
-                    let a = self.b.use_var(t_accs[idx][lp]);
-                    let ns = self.b.ins().fadd(a, v);
-                    self.b.def_var(t_accs[idx][lp], ns);
+                    let acc = t_accs[idx];
+                    let a0 = self.b.use_var(acc[0]);
+                    let a1 = self.b.use_var(acc[1]);
+                    let a2 = self.b.use_var(acc[2]);
+                    let a3 = self.b.use_var(acc[3]);
+                    let ns = self.b.ins().fadd(a0, v);
+                    self.b.def_var(acc[0], a1);
+                    self.b.def_var(acc[1], a2);
+                    self.b.def_var(acc[2], a3);
+                    self.b.def_var(acc[3], ns);
                 }
                 for &(k, _comp, v, opt_mask) in &storage.iter_shadows {
-                    let a = self.b.use_var(sh_accs[k][lp]);
-                    let ns = self.b.ins().fadd(a, v);
-                    self.b.def_var(sh_accs[k][lp], ns);
+                    let acc = sh_accs[k];
+                    let a0 = self.b.use_var(acc[0]);
+                    let a1 = self.b.use_var(acc[1]);
+                    let a2 = self.b.use_var(acc[2]);
+                    let a3 = self.b.use_var(acc[3]);
+                    let ns = self.b.ins().fadd(a0, v);
+                    self.b.def_var(acc[0], a1);
+                    self.b.def_var(acc[1], a2);
+                    self.b.def_var(acc[2], a3);
+                    self.b.def_var(acc[3], ns);
                     if let (Some(mask_v), Some(any_v)) = (opt_mask, sh_any[k]) {
                         let ca = self.b.use_var(any_v);
                         let na = self.b.ins().bor(ca, mask_v);
                         self.b.def_var(any_v, na);
                     }
                 }
-                iv_lane = self.b.ins().fadd(iv_lane, consts.two_x2);
-            }
-            let next_bo = self.b.ins().iadd_imm_s(cur_bo, 64);
-            self.b.def_var(inner_bo_var, next_bo);
-            self.b.def_var(iv_x2_var, iv_lane);
-            self.b.ins().jump(inner_head, &[]);
-        } else {
-            let mut storage = RegFusedStorage::new(
-                plan,
-                cur_bo,
-                iv_val,
-                cur_iv_x2,
-                &extract_bases,
-                &index_bases,
-                &op_to_sh,
-                &mut outer_splats,
-                cold_replay,
-                rej_accs.map(|a| a[0]),
-            );
-            let mut rmasks = HashMap::default();
-            self.emit_simd_lane_ops(&hot_ops, plan, &consts, &mut storage, &mut rmasks)?;
 
-            // Rotate 4xF64X2 plain fadd chunk accumulators for TargetAdds and ShadowWrites.
-            for (idx, &(v, _comp)) in storage.iter_targets.iter().enumerate() {
-                let acc = t_accs[idx];
-                let a0 = self.b.use_var(acc[0]);
-                let a1 = self.b.use_var(acc[1]);
-                let a2 = self.b.use_var(acc[2]);
-                let a3 = self.b.use_var(acc[3]);
-                let ns = self.b.ins().fadd(a0, v);
-                self.b.def_var(acc[0], a1);
-                self.b.def_var(acc[1], a2);
-                self.b.def_var(acc[2], a3);
-                self.b.def_var(acc[3], ns);
+                let next_bo = self.b.ins().iadd_imm_s(cur_bo, 16);
+                let next_iv = self.b.ins().fadd(cur_iv_x2, consts.two_x2);
+                self.b.def_var(inner_bo_var, next_bo);
+                self.b.def_var(iv_x2_var, next_iv);
+                self.b.ins().jump(inner_head, &[]);
             }
-            for &(k, _comp, v, opt_mask) in &storage.iter_shadows {
-                let acc = sh_accs[k];
-                let a0 = self.b.use_var(acc[0]);
-                let a1 = self.b.use_var(acc[1]);
-                let a2 = self.b.use_var(acc[2]);
-                let a3 = self.b.use_var(acc[3]);
-                let ns = self.b.ins().fadd(a0, v);
-                self.b.def_var(acc[0], a1);
-                self.b.def_var(acc[1], a2);
-                self.b.def_var(acc[2], a3);
-                self.b.def_var(acc[3], ns);
-                if let (Some(mask_v), Some(any_v)) = (opt_mask, sh_any[k]) {
-                    let ca = self.b.use_var(any_v);
-                    let na = self.b.ins().bor(ca, mask_v);
-                    self.b.def_var(any_v, na);
-                }
-            }
-
-            let next_bo = self.b.ins().iadd_imm_s(cur_bo, 16);
-            let next_iv = self.b.ins().fadd(cur_iv_x2, consts.two_x2);
-            self.b.def_var(inner_bo_var, next_bo);
-            self.b.def_var(iv_x2_var, next_iv);
-            self.b.ins().jump(inner_head, &[]);
         }
+        let rej_accs = if avx_used { None } else { rej_accs };
 
         // Commit this 64-lane chunk via canonical plain 4xF64X2 tree + one
         // outer two_sum (when kCompensated), falling back to exact scalar
@@ -1552,13 +1613,53 @@ impl<'a, 'b> Lower<'a, 'b> {
         let consts = self.make_simd_consts(plan.uses_adj);
         let k_var = self.b.declare_var(I64);
         let iv_x2_var = self.b.declare_var(F64X2);
-        self.b.def_var(k_var, zero_i);
         let lo_f = self.i_to_f(lo);
-        let vlo = self.b.ins().splat(F64X2, lo_f);
+        let pairs_bytes = self.b.ins().ishl_imm_s(pairs, 3);
+        // A body with no reductions and no checks runs its whole groups of
+        // 4 lanes in one AVX kernel call (`avx_block.rs`); the pair loop
+        // below runs the rest. Lanes are independent here, so the split
+        // changes no bits.
+        let avx = if plan.target_adds.is_empty() && plan.shadow_writes.is_empty() {
+            self.avx_kernel(
+                &ops,
+                plan,
+                avx_block::Mode::Reg {
+                    iv_val,
+                    op_to_sh: &op_to_sh,
+                },
+            )
+            .filter(|kp| kp.fail.is_none() && kp.k.n_add == 0 && kp.k.n_or == 0)
+        } else {
+            None
+        };
+        let start_bo = if let Some(kp) = avx {
+            let ptrs: Vec<Value> = kp
+                .ptrs
+                .iter()
+                .map(|p| match *p {
+                    avx_block::PtrArg::Extract(oi) => extract_bases[&oi],
+                    avx_block::PtrArg::Index(oi) => index_bases[&oi],
+                    _ => unreachable!("register blocks use no tiles"),
+                })
+                .collect();
+            let quad_bytes = self.b.ins().band_imm_s(pairs_bytes, !31);
+            self.avx_call(&kp, plan, &ptrs, quad_bytes, Some(lo_f))?;
+            quad_bytes
+        } else {
+            zero_i
+        };
+        self.b.def_var(k_var, start_bo);
+        let first_f = if start_bo == zero_i {
+            lo_f
+        } else {
+            let start_lanes = self.b.ins().ushr_imm_s(start_bo, 3);
+            let start_f = self.i_to_f(start_lanes);
+            self.b.ins().fadd(lo_f, start_f)
+        };
+        let vlo = self.b.ins().splat(F64X2, first_f);
         let step01 = self.b.ins().insertlane(consts.zero_x2, consts.one_v, 1);
         let iv0 = self.b.ins().fadd(vlo, step01);
         self.b.def_var(iv_x2_var, iv0);
-        let pairs_bytes = self.b.ins().ishl_imm_s(pairs, 3);
         self.b.ins().jump(vec_head, &[]);
 
         // Main register-fused F64X2 loop: byte_off = 0, 16, 32, ..., pairs*8 - 16.
@@ -2137,7 +2238,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         Ok(())
     }
 
-    fn adj_offset(&self, v: u32) -> Option<i64> {
+    pub(super) fn adj_offset(&self, v: u32) -> Option<i64> {
         if !self.has_cell(v) {
             return None;
         }
@@ -3177,6 +3278,41 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
         }
 
+        let tiles = avx_block::Tiles {
+            outer: &outer_splats,
+            vals: &val_ptrs,
+            cells: &cell_ptrs,
+            dsts: &adj_dst_ptrs,
+            masks: &mask_ptrs,
+            shadow_any: shadow_any_taken,
+            shadow_idx,
+        };
+        if let Some(kp) = self.avx_kernel(run_ops, plan, avx_block::Mode::Tile(tiles)) {
+            let ptrs: Vec<Value> = kp
+                .ptrs
+                .iter()
+                .map(|p| match *p {
+                    avx_block::PtrArg::Extract(oi) => affine_extract_bases[&oi],
+                    avx_block::PtrArg::Index(oi) => affine_adj_idx_bases[&oi],
+                    avx_block::PtrArg::Val(v) => val_ptrs[&v],
+                    avx_block::PtrArg::Cell(off) => cell_ptrs[&off],
+                    avx_block::PtrArg::Dst(oi, occ) => adj_dst_ptrs[&(oi, occ)],
+                    avx_block::PtrArg::Mask(oi, occ) => mask_ptrs[&(oi, occ)],
+                })
+                .collect();
+            let (slot, l) = self.avx_call(&kp, plan, &ptrs, nbytes, None)?;
+            for &(k, o) in &kp.shadow_any {
+                let var = shadow_any_taken[k].expect("a SELECT_ROUTE shadow");
+                let m = self
+                    .b
+                    .ins()
+                    .stack_load(PTR, types::I64X2, slot, l.or_out(o));
+                let cur = self.b.use_var(var);
+                let next = self.b.ins().bor(cur, m);
+                self.b.def_var(var, next);
+            }
+            return Ok(());
+        }
         let consts = self.make_simd_consts(needs_lp_seed);
         self.step_loop(nbytes, 32, &mut |l, boff| {
             let Ix::D(boff) = boff else { unreachable!() };
