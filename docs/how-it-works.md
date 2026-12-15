@@ -319,8 +319,9 @@ WebAssembly binary module:
   compiled with `-msimd128` (requiring a SIMD128-capable browser or engine).
   Inside generated JIT modules, `kForBlock` loops and vector ops emit `v128` /
   `f64x2` instructions by default, with a scalar `f64` codegen fallback mode
-  and `VmFunc` bytecode fallback under strict CSP or disabled JIT. (webR builds
-  compile with JIT disabled and execute directly on `VmFunc`.)
+  and `VmFunc` bytecode fallback under strict CSP or disabled JIT. The webR
+  runtime, a side module, runs the same JIT: generated modules import webR's
+  memory and reach stanli's helpers through the shared function table.
 
 ## Staging, loop-table recorder, and automatic within-chain parallelism
 

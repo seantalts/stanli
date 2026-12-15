@@ -3257,6 +3257,9 @@ jobs:
           ccache -s
       - name: Check that it exports only the C API
         run: python3 tests/check_wasm_exports.py build-wasm-side/libstanli.so
+      # STANLI_ENABLE_JIT above is the native Cranelift JIT. The WebAssembly
+      # JIT is always built for Emscripten, and with the compiler argument
+      # test_webr.mjs checks that it compiles and runs inside webR.
       - name: Load it into webR
         run: |
           npm install webr@0.6.0

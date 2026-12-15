@@ -18,6 +18,11 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 # Emitted by wasm-ld for every side module; the dynamic loader calls them.
 LINKER_EXPORTS = {"__wasm_call_ctors", "__wasm_apply_data_relocs"}
 
+# The JavaScript bodies of the WebAssembly JIT's EM_JS functions. The loader
+# reads them from these exports when it loads the module. The names are
+# stanli's own, so no other package defines them.
+EM_JS_EXPORT = re.compile(r"__em_js__stanli_wasm_jit_\w+$")
+
 # Type info and vtables of libc++ and Boost types that those libraries mark
 # visibility("default") themselves, so that modules agree on exception types.
 SHARED_RTTI = re.compile(r"_ZT[ISV](N?St|N5boost)")
@@ -101,7 +106,8 @@ def main(path):
     imports, exports = read_module(path)
     allowed = capi_names() | LINKER_EXPORTS
     extra_exports = sorted(name for name in set(exports) - allowed
-                           if not SHARED_RTTI.match(name))
+                           if not SHARED_RTTI.match(name)
+                           and not EM_JS_EXPORT.match(name))
     private_imports = sorted({name for _, name in imports
                               if name.startswith(PRIVATE_PREFIXES)})
     print(f"{path}: {len(exports)} exports, {len(imports)} imports")
