@@ -1140,25 +1140,59 @@ if(STANLI_FAST_TEST_TUS)
 # CMake's default per-target PCH would build one copy for every executable, so
 # REUSE_FROM is essential here.
 #
-# recorder.hpp must come first. stan-math's prim value_of calls value_of
-# unqualified from inside a template, so stanli's rvar overload must be
-# declared before that template is defined.
-set(STANLI_TEST_PCH <stanli/recorder.hpp> <stan/math.hpp>)
+# It holds Stan Math and no stanli header, so editing a stanli header never
+# rebuilds the PCH. A test that includes stanli/recorder.hpp cannot use it:
+# stan-math's prim value_of calls value_of unqualified from inside a
+# template, so stanli's rvar overload must be declared before that template
+# is defined.
+set(STANLI_TEST_PCH <stan/math.hpp>)
+
+# Clang records the modification time of every header in a PCH. A fresh
+# checkout gives every header a new one, so the PCH's bytes change on each
+# CI run and ccache, which hashes the PCH into the key of every object that
+# uses it, then misses on all of them.
+set(STANLI_TEST_PCH_OPTIONS "SHELL:-Xclang -fno-pch-timestamp")
+
+# Test translation units that do not parse <stan/math.hpp> themselves. The
+# PCH would make each of them slower: loading it costs more than they spend
+# on their own headers. They compile in any build, PCH or not, so leaving a
+# test off this list costs compile time only.
+set(STANLI_TESTS_WITHOUT_PCH
+  test_algebra test_blas_backend test_bridgestan test_brmsmono
+  test_callback_values test_cross_path test_custom_vjp test_dynamic_index
+  test_e2e test_execution_report test_executor test_fixed_nvector
+  test_function_shape test_init_interp test_json_writer test_lower_views
+  test_multichain test_nuts test_parfor_loops test_pass_dump test_pool
+  test_rapidjson_ns test_recorder test_reduce_sum test_rejectprint
+  test_row_kernel test_sampling test_solve_reuse test_stanlir_background_jit
+  test_stanlir_fuse_glm test_stanlir_fuzzer test_stanlir_profile
+  test_stanlir_reroll test_stanlir_verify test_stanlir_wasm_emit
+  test_structured_arrays test_tile_calls test_udf_activity test_wa_parallel
+  test_walnuts)
 
 # REUSE_FROM requires identical compiler flags between the PCH owner and its
 # consumers. Both therefore compile at -O0. These flags affect only the test
 # scaffolding; the linked stanli runtime object library remains a Release build.
 function(stanli_configure_test_tu NAME)
   target_compile_options(${NAME} PRIVATE -O0)
-  target_precompile_headers(${NAME} REUSE_FROM stanli_test_pch)
+  if(NOT NAME IN_LIST STANLI_TESTS_WITHOUT_PCH)
+    target_compile_options(${NAME} PRIVATE ${STANLI_TEST_PCH_OPTIONS})
+    target_precompile_headers(${NAME} REUSE_FROM stanli_test_pch)
+  endif()
 endfunction()
+
+# Runtime sources that some test targets compile again. They do not include
+# Stan Math, so the test PCH would only slow them down.
+set_property(SOURCE runtime/src/stanc_embed_c.cpp
+                    runtime/src/stanlir_wasm_emit.cpp
+             PROPERTY SKIP_PRECOMPILE_HEADERS ON)
 
 # The owner exists only to produce the shared PCH. Do not use tbb_stub.cpp as
 # its source: force-including stan-math would collide with the class definition
 # in the stub's non-Apple branch.
 add_library(stanli_test_pch OBJECT tests/pch_anchor.cpp)
 target_link_libraries(stanli_test_pch PRIVATE ${STANLI_TEST_RUNTIME_TARGET})
-target_compile_options(stanli_test_pch PRIVATE -O0)
+target_compile_options(stanli_test_pch PRIVATE -O0 ${STANLI_TEST_PCH_OPTIONS})
 target_precompile_headers(stanli_test_pch PRIVATE ${STANLI_TEST_PCH})
 endif()
 
