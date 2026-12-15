@@ -502,24 +502,29 @@ void test_group_limit() {
 
 // X * beta under a density the pass does not collapse: the product over
 // the distinct rows, gathered back to N rows (or broadcast when every row
-// is the same). With N = 300 and K = 5 the gather pays off for U <= 90.
+// is the same). With N = 600 and K = 5 the gather halves the work for
+// U <= 180. It must also save 2048 multiply-adds, (N - U) * K >= 2048:
+// with U = 4, N = 414 is enough and N = 413 is not.
 void test_products() {
   const std::string mir = stanc(
       "data { int N; int K; matrix[N, K] X; vector[N] y; }\n"
       "parameters { vector[K] beta; real<lower=0> sigma; }\n"
       "model { y ~ student_t(4, X * beta, sigma); }\n");
-  const int N = 300, K = 5;
+  const int K = 5;
   const struct {
     const char* what;
+    int N;
     int groups;           // row n repeats row n % groups
     int64_t matvec_rows;  // the product's rows after the pass
     bool inf_entry;       // one entry of X is +inf
   } cases[] = {
-      {"U=1", 1, 1, false},       {"U=4", 4, 4, false},
-      {"U=90", 90, 90, false},    {"U=91", 91, N, false},
-      {"U=N/2", N / 2, N, false}, {"U=4, an inf in X", 4, N, true},
+      {"U=1", 600, 1, 1, false},        {"U=4", 600, 4, 4, false},
+      {"U=180", 600, 180, 180, false},  {"U=181", 600, 181, 600, false},
+      {"U=N/2", 600, 300, 600, false},  {"U=4, an inf in X", 600, 4, 600, true},
+      {"U=4, N=414", 414, 4, 4, false}, {"U=4, N=413", 413, 4, 413, false},
   };
   for (const auto& c : cases) {
+    const int N = c.N;
     const std::string what = std::string("student_t product ") + c.what;
     Rng r{11};
     std::string X = "[";
@@ -537,8 +542,9 @@ void test_products() {
       X += (n ? "," : "") + text;
       y.push_back(r.unit() * 3);
     }
-    const std::string data =
-        "{\"N\":300,\"K\":5,\"X\":" + X + "],\"y\":" + json_reals(y) + "}";
+    const std::string data = "{\"N\":" + std::to_string(N) +
+                             ",\"K\":5,\"X\":" + X +
+                             "],\"y\":" + json_reals(y) + "}";
     Compiled off = compile(mir, data, false, JitEnv::Interp);
     Compiled on = compile(mir, data, true, JitEnv::Interp);
     Compiled on_j = compile(mir, data, true, JitEnv::Jit);
@@ -704,7 +710,8 @@ void test_poisson_scalar_outcome() {
 // pushes below the normal range, which may round by up to
 // (N * max|x| + U) * s * 2^-1075, and an X large enough that s, a power of
 // two of at least 2 N max(1, max|x|), would pass 2^52, where the product is
-// left alone.
+// left alone. K is wide enough that each rewrite saves the 2048
+// multiply-adds that the pass requires: (16 - 1) * 160 and (64 - 2) * 40.
 void test_product_range() {
   const std::string mir = stanc(
       "data { int N; int K; matrix[N, K] X; vector[N] w; }\n"
@@ -719,33 +726,33 @@ void test_product_range() {
     double abs_tol;  // the bound on the change in the gradient, or 0
     bool pairs;      // rows alternate in pairs between all x and all -x
   } cases[] = {
-      {"broadcast, X = 1e-300, w = 1e308", 16, 1, 1, 1e-300, 1e308, 0.5, 1.6e9,
-       true, 0, false},
-      {"gather, X = 1e-300, w = 1e308", 64, 4, 2, 1e-300, 1e308, 0.5, 6.4e9,
+      {"broadcast, X = 1e-300, w = 1e308", 16, 160, 1, 1e-300, 1e308, 0.5,
+       1.6e9, true, 0, false},
+      {"gather, X = 1e-300, w = 1e308", 64, 40, 2, 1e-300, 1e308, 0.5, 6.4e9,
        true, 0, false},
       // Each group's adjoints add to 3.2e308 and cancel between the groups:
       // the original's sums over the rows stay below 2e307 and give zeros.
-      {"gather, X = +-1 in pairs, w = 1e307", 64, 4, 2, 1.0, 1e307, 0.5, 0,
+      {"gather, X = +-1 in pairs, w = 1e307", 64, 40, 2, 1.0, 1e307, 0.5, 0,
        true, 0, true},
-      {"broadcast, X * beta = 1e307", 16, 1, 1, 1.0, 1e-10, 1e307, 0, true, 0,
-       false},
-      {"gather, X * beta = 2e307", 64, 4, 2, 1.0, 1e-10, 5e306, 0, true, 0,
+      {"broadcast, X * beta = 1e307", 16, 160, 1, 1.0, 1e-10, 6.25e304, 0, true,
+       0, false},
+      {"gather, X * beta = 2e307", 64, 40, 2, 1.0, 1e-10, 5e305, 0, true, 0,
        false},
       // 16 * 2^-1074 per coefficient, which the rewrite may round to 0, by
       // less than (N * max|x| + U) * s * 2^-1075: the adjoints divided by s
       // round to zero. The bounds are written with 2^-1074 / 2, since
       // 2^-1075 itself rounds to zero.
-      {"broadcast, w = 5e-324", 16, 1, 1, 1.0, 5e-324, 0.5, 16 * 0x1p-1074,
+      {"broadcast, w = 5e-324", 16, 160, 1, 1.0, 5e-324, 0.5, 16 * 0x1p-1074,
        true, 16 * 32 * 0x1p-1074 / 2, false},
       // N = 64 and max|x| = 2: s = 256.
-      {"gather, w = 5e-324", 64, 4, 2, 1.0, 5e-324, 0.5, 64 * 0x1p-1074, true,
+      {"gather, w = 5e-324", 64, 40, 2, 1.0, 5e-324, 0.5, 64 * 0x1p-1074, true,
        (64 * 2 + 2) * 256 * 0x1p-1074 / 2, false},
       // The adjoints divided by s stay normal, but X_u^T times their sum,
       // 2^-1075, rounds to zero before the multiply by s: the original's
       // 16 * 2^-1074 becomes 0, within the bound's U * s * 2^-1075 term.
-      {"broadcast, X = 2^-600, w = 2^-474", 16, 1, 1, 0x1p-600, 0x1p-474, 0.5,
+      {"broadcast, X = 2^-600, w = 2^-474", 16, 160, 1, 0x1p-600, 0x1p-474, 0.5,
        16 * 0x1p-1074, true, (16 * 0x1p-600 + 1) * 32 * 0x1p-1074 / 2, false},
-      {"broadcast, X = 1e300", 16, 1, 1, 1e300, 1e-320, 0.5, 0, false, 0,
+      {"broadcast, X = 1e300", 16, 160, 1, 1e300, 1e-320, 0.5, 0, false, 0,
        false},
   };
   for (const auto& c : cases) {
@@ -800,12 +807,13 @@ void test_product_range() {
   }
 }
 
-// Eight distinct rows, row i = [(-1)^i, i * 2^-20, 0, 0], each once under
-// a zero adjoint and then seven times under adjoints of 3 * 2^1022, in the
-// order 0, 1, 3, 2, 5, 4, 6, 7. The original's sums over the rows cancel
-// and give a first gradient entry of exactly 0. Each group's adjoints add
-// to 21 * 2^1022 / s, and the grouped X_u^T times those sums adds eight
-// of them: with s at least N max|x|, no partial sum can overflow in any
+// Eight distinct rows of 40 entries, row i = [(-1)^i, i * 2^-20, 0, ...,
+// 0], so that the rewrite saves 56 * 40 >= 2048 multiply-adds. Each comes
+// once under a zero adjoint and then seven times under adjoints of
+// 3 * 2^1022, in the order 0, 1, 3, 2, 5, 4, 6, 7. The original's sums over the
+// rows cancel and give a first gradient entry of exactly 0. Each group's
+// adjoints add to 21 * 2^1022 / s, and the grouped X_u^T times those sums adds
+// eight of them: with s at least N max|x|, no partial sum can overflow in any
 // order and the entry stays 0, not NaN.
 void test_product_cancellation() {
   const std::string mir = stanc(
@@ -819,18 +827,21 @@ void test_product_cancellation() {
   for (int r = 0; r < 7; ++r)
     for (int i : order) ids.push_back(i), w.push_back(3 * 0x1p1022);
   std::string X = "[";
-  for (size_t n = 0; n < ids.size(); ++n)
-    X += (n ? "," : "") +
-         json_reals({ids[n] % 2 ? -1.0 : 1.0, ids[n] * 0x1p-20, 0.0, 0.0});
+  for (size_t n = 0; n < ids.size(); ++n) {
+    std::vector<double> row(40, 0.0);
+    row[0] = ids[n] % 2 ? -1.0 : 1.0;
+    row[1] = ids[n] * 0x1p-20;
+    X += (n ? "," : "") + json_reals(row);
+  }
   const std::string data =
-      "{\"N\":64,\"K\":4,\"X\":" + X + "],\"w\":" + json_reals(w) + "}";
+      "{\"N\":64,\"K\":40,\"X\":" + X + "],\"w\":" + json_reals(w) + "}";
   const std::string what = "product, 8 rows of +-1 under w = 3 * 2^1022";
   Compiled off = compile(mir, data, false, JitEnv::Interp);
   Compiled on = compile(mir, data, true, JitEnv::Interp);
   Compiled on_j = compile(mir, data, true, JitEnv::Jit);
   expect_true(what + ": deduplicated",
               on.matvec_rows == 8 && on.deduplicated == 1 && on.collapsed == 0);
-  const std::vector<double> q(4, 0.5);
+  const std::vector<double> q(40, 0.5);
   const Eval want = eval(*off.ex, q), got = eval(*on.ex, q);
   agree(what, got, want);
   expect_true(what + ": the first gradient entry is 0",

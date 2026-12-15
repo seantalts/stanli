@@ -77,6 +77,14 @@ namespace {
 // Fewer rows than this are not worth an analysis.
 constexpr int64_t kMinRows = 16;
 
+// The fewest multiply-adds, (N - U) * P, that a deduplicated product must
+// save. With fewer, its fixed costs outweigh the saving: products of 40 rows
+// (s2_s_by: N = 40, P = 8, U = 9; sw_nonlinear and s2_nlf: N = 40, P = 1,
+// U = 1) ran 13% to 52% slower on x86_64. Measured on an M-series Mac,
+// products that save 400 to 2500 ran from 1% faster to 6% slower, and
+// prophet (N = 1169, P = 25, U = 26) ran 17% faster.
+constexpr int64_t kMinProductSaved = 2048;
+
 // -log(2 pi) / 2, as normal_lpdf adds it.
 constexpr double kNegLogSqrtTwoPi = -0.918938533204672741780329736405617639;
 
@@ -805,10 +813,15 @@ class UniqueRows {
     std::vector<const double*> key;
     for (int64_t k = 0; k < P; ++k) key.push_back(X + k * N);
     // A gather back to N rows, and its scaling below, costs about one
-    // multiply-add per row: take
-    // the rewrite when it halves the work, 2 * (U * P + N) <= N * P, or
-    // when one row is all there is.
-    const int64_t max_u = std::max<int64_t>(1, (N * P / 2 - N) / P);
+    // multiply-add per row: take the rewrite when it halves the work,
+    // 2 * (U * P + N) <= N * P, or when one row is all there is. The If,
+    // the finiteness check and the scaling also cost a fixed amount, so the
+    // rewrite must save at least kMinProductSaved multiply-adds,
+    // (N - U) * P >= kMinProductSaved, that is U <= N - kMinProductSaved / P
+    // rounded up.
+    const int64_t max_u = std::min(std::max<int64_t>(1, (N * P / 2 - N) / P),
+                                   N - (kMinProductSaved + P - 1) / P);
+    if (max_u < 1) return false;
     const std::optional<RowGroups> g = group_rows(key, N, max_u);
     if (!g) return false;
     const int64_t U = g->count();
