@@ -9,7 +9,6 @@
 #include <stan/math/prim/err/check_size_match.hpp>
 #include <stan/math/prim/prob/discrete_range_lpmf.hpp>
 #include <stan/math/prim/prob/hypergeometric_lpmf.hpp>
-#include <stan/math/prim/fun/binomial_coefficient_log.hpp>
 #include <stan/math/prim/fun/lgamma.hpp>
 
 #include <algorithm>
@@ -1048,10 +1047,6 @@ DensityCallPlan density_call_plan(
                              layout.vector_counts, layout.array_mask);
   }
   return plan;
-}
-
-double binomial_coefficient_log_f64(double n, double k) {
-  return stan::math::binomial_coefficient_log(n, k);
 }
 
 }  // namespace stanli

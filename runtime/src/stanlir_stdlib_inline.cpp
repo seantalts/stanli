@@ -393,21 +393,6 @@ ValueId emit_mir_density_empty(const StdlibDensity& d, Builder& b, uint32_t fn,
   return b.constant(d.multiplicative ? 1.0 : 0.0);
 }
 
-// bernoulli_lpmf's check of theta, for the elementwise calls that
-// pass_reroll_densities makes.
-void emit_bernoulli_theta_check(Builder& b, uint32_t fn,
-                                const std::vector<ValueId>& args, ValueId idx) {
-  const StdlibDensity* d = stdlib_density(OP_BERNOULLI_LPMF);
-  for (const StdlibDensity::Check& c : d->checks)
-    if (c.named == 1) {
-      StdlibPartCall call;
-      call.funs = d->funs;
-      call.args = args;
-      call.idx = idx;
-      lower_stdlib_part(b, fn, c.fn, call);
-    }
-}
-
 }  // namespace
 
 namespace {
@@ -574,49 +559,6 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
     return s;
   };
 
-  // Determine if `op` is an elementwise vectorized OP_BERNOULLI_LPMF call
-  // (e.g. produced by pass_reroll_densities for Mb_model / Mt_model).
-  auto is_elementwise_bernoulli = [&](const Op& op) -> int64_t {
-    if (op.kind != OpKind::CallKernel ||
-        (KernelCall)op.sub != KernelCall::Forward ||
-        (op.flags & (kEffect | kKeepUnread)) != 0 || op.n_out != 1 ||
-        op.n_in != 1 || op.n_regions != 0)
-      return 0;
-    const Type& out_t = m.type(m.out(op, 0));
-    if (out_t.size_class != SizeClass::Static || out_t.rank != 1 ||
-        out_t.elem != Elem::F64 || out_t.size() <= 1)
-      return 0;
-    const KernelSite& site = m.site(op.site_id());
-    if (site.stateful || site.make_state != nullptr || site.dyn_lengths != 0 ||
-        site.dyn_extent_in >= 0 || site.opcode != OP_BERNOULLI_LPMF ||
-        !DensityMode::of(site.variant).elementwise)
-      return 0;
-    const int64_t N = out_t.size();
-    if (site.idata.size() != 1 && (int64_t)site.idata.size() != N) return 0;
-    const ValueId p_v = m.in(op, 0);
-    const Type& pt = m.type(p_v);
-    if (pt.size_class != SizeClass::Static || pt.elem != Elem::F64 ||
-        (pt.size() != 1 && pt.size() != N))
-      return 0;
-    if (is_active(p_v) && ((site.adjoint_mask & 1u) == 0)) return 0;
-    // Only inline elementwise OP_BERNOULLI_LPMF when every integer outcome
-    // y[i] is already verified in {0, 1} at compile/prep time (so y can never
-    // reject and lane-first validation reduces identically to checking p in
-    // lane order 0..N-1). Also leave mixed-y with broadcast scalar p on the
-    // kernel so per-lane weighted pullbacks cancel in reverse lane order, and
-    // require N >= 64 for mixed-y vector p to amortize the check loop.
-    bool all_zero = true, all_one = true;
-    for (int32_t yv : site.idata) {
-      if (yv != 0 && yv != 1) return 0;
-      if (yv != 0) all_zero = false;
-      if (yv != 1) all_one = false;
-    }
-    if (!all_zero && !all_one) {
-      if (pt.size() == 1 || N < 64) return 0;
-    }
-    return N;
-  };
-
   Builder b(m);
   int n_inlined = 0;
   // The ops from here on are the inlined densities' (cse_regroup_from).
@@ -670,103 +612,6 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
       if (op.n_regions > 0) {
         for (int k = 0; k < op.n_regions; ++k) rewrite(op.region_id(k));
         m.region(r).ops.push_back(oi);
-        continue;
-      }
-      const int64_t elem_bern_N = is_elementwise_bernoulli(op);
-      if (elem_bern_N > 1) {
-        const KernelSite site = m.site(op.site_id());
-        const ValueId p_v = m.in(op, 0);
-        const ValueId old_out = m.out(op, 0);
-        const DensityMode mode = DensityMode::of(site.variant);
-        const uint8_t full_active = (uint8_t)(mode.active << 1);
-        b.set_region(r);
-        // Every y[i] is pre-verified in {0, 1}, so lane-first validation
-        // reduces identically to checking p in lane order 0..N-1 with scalar
-        // diagnostic shape (idx = 0, matching the rerolled scalar kernel).
-        {
-          const bool p_is_vec = len(m, p_v) > 1;
-          const ValueId dummy_y = b.constant_i32(0);
-          auto p_elem_at = [&](Builder& bb, ValueId iv) -> ValueId {
-            if (!p_is_vec) return p_v;
-            Type et = Type::scalar(Elem::F64);
-            et.flags = (uint8_t)(m.type(p_v).flags & kStaticVar);
-            return bb.emit1(OpKind::Extract, 0, {p_v, iv}, et, 0, 0, 0u);
-          };
-          SpeculativeCheckedLoopSpec cspec;
-          cspec.lo = b.constant_i32(0);
-          cspec.hi = b.constant_i32((int32_t)(elem_bern_N - 1));
-          SpeculativeArgCheck pchk;
-          pchk.is_scalar = !p_is_vec;
-          pchk.is_data = stage.of(p_v).kind != Stage::Gradient;
-          pchk.is_bad = [&](Builder& bb, ValueId iv) -> ValueId {
-            const size_t start =
-                bb.module().region(bb.current_region()).ops.size();
-            emit_bernoulli_theta_check(bb, fn_idx, {dummy_y, p_elem_at(bb, iv)},
-                                       bb.constant_i32(0));
-            return extract_reject_pred_from_emitted(bb, start);
-          };
-          pchk.reject_at = [&](Builder& bb, ValueId iv) {
-            emit_bernoulli_theta_check(bb, fn_idx, {dummy_y, p_elem_at(bb, iv)},
-                                       bb.constant_i32(0));
-          };
-          pchk.emit_inline_check = [&](Builder& bb, ValueId iv) {
-            const size_t start =
-                bb.module().region(bb.current_region()).ops.size();
-            emit_bernoulli_theta_check(bb, fn_idx, {dummy_y, p_elem_at(bb, iv)},
-                                       bb.constant_i32(0));
-            simplify_emitted_inline_check(bb, start, /*vec_name=*/false);
-          };
-          cspec.checks.push_back(std::move(pchk));
-          emit_speculative_checked_block_loop(b, cspec);
-        }
-        const bool keep = !mode.propto || (full_active & 0x3u) != 0;
-        const uint8_t var_flag = (uint8_t)(m.type(p_v).flags & kStaticVar);
-        Type vec_f64 = Type::vec((int32_t)elem_bern_N, Elem::F64);
-        vec_f64.flags = var_flag;
-        ValueId res{};
-        if (!keep) {
-          res = b.emit1(OpKind::Broadcast, 0, {b.constant(0.0)},
-                        Type::vec((int32_t)elem_bern_N, Elem::F64));
-        } else {
-          bool all_zero = true;
-          bool all_one = true;
-          for (int32_t yv : site.idata) {
-            if (yv != 0) all_zero = false;
-            if (yv != 1) all_one = false;
-          }
-          const ValueId p_vec =
-              len(m, p_v) == 1 ? b.emit1(OpKind::Broadcast, 0, {p_v}, vec_f64)
-                               : p_v;
-          if (all_zero) {
-            res = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {p_vec},
-                          vec_f64);
-          } else if (all_one) {
-            res = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log, {p_vec},
-                          vec_f64);
-          } else {
-            const uint32_t at = (uint32_t)m.pool.size();
-            m.pool.reserve(m.pool.size() + (size_t)elem_bern_N);
-            for (int64_t k = 0; k < elem_bern_N; ++k) {
-              const int32_t yv = site.idata.size() == 1 ? site.idata[0]
-                                                        : site.idata[(size_t)k];
-              m.pool.push_back(yv == 1 ? 1.0 : 0.0);
-            }
-            Type mask_t = Type::vec((int32_t)elem_bern_N, Elem::I1);
-            mask_t.flags = kData;
-            const ValueId y_is_1 = b.emit1(OpKind::Const, 0, {}, mask_t, at);
-            const ValueId v1 = b.emit1(
-                OpKind::Select, 0, {y_is_1, p_vec, b.constant(1.0)}, vec_f64);
-            const ValueId v0 = b.emit1(
-                OpKind::Select, 0, {y_is_1, b.constant(0.0), p_vec}, vec_f64);
-            const ValueId l1 =
-                b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log, {v1}, vec_f64);
-            const ValueId l0 =
-                b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {v0}, vec_f64);
-            res = b.emit1(OpKind::Select, 0, {y_is_1, l1, l0}, vec_f64);
-          }
-        }
-        b.emit(OpKind::Copy, 0, {res}, {old_out});
-        ++n_inlined;
         continue;
       }
       const CallShape shape = classify(op);

@@ -14830,16 +14830,7 @@ void test_grad_densities_codex_r1() {
     }
   }
 
-  // 3. P2 #4: Stable binomial_coefficient_log_f64 avoids lgamma cancellation
-  //    at N = 996977, n = 1 (exact log(996977), error < 1e-12 vs 3.4e-9).
-  {
-    const double got = stanli::binomial_coefficient_log_f64(996977.0, 1.0);
-    const double exact = std::log(996977.0);
-    expect_true("codex r1 #4: lchoose(996977, 1) precision",
-                std::fabs(got - exact) < 1e-12);
-  }
-
-  // 4. Verify vectorized neg_binomial_2_log_lpmf clears kMayThrow on Lbeta so
+  // 3. Verify vectorized neg_binomial_2_log_lpmf clears kMayThrow on Lbeta so
   //    block_lbeta SIMD dispatch remains active.
   {
     Prog nb = build([&](Builder& b) {
