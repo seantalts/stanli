@@ -9559,3 +9559,53 @@ fn table_read_indices_into_a_base_with_a_dynamic_extent() {
         }
     }
 }
+
+/// A checked callout branches to a cold block of its own when it fails,
+/// never straight to the shared failure exit. That exit stores the tape
+/// cursors, so a branch to it would carry them as block arguments, and
+/// every checked call on the hot path would get a split edge with copies.
+/// In a loop with many checks, those copies raised register pressure on
+/// x86_64 until the tape pointers were spilled and reloaded on every push.
+#[test]
+fn failing_checks_pass_no_arguments_from_hot_code() {
+    let xs = [0.5, -1.25, 2.0, 3.5];
+    let mut b = Builder::new();
+    b.messages = vec![b"m".to_vec()];
+    let fwd = b.begin_function();
+    let x = b.arg(xs.len() as i32, 0);
+    let lo = b.konst(0.0);
+    let hi = b.konst((xs.len() - 1) as f64);
+    b.for_loop(lo, hi, &[], |b, iv, _| {
+        let xi = b.extract(x, iv);
+        b.push(xi);
+        b.emit(op::PRINT, 0, 0, &[xi], &[], 0, 0, 0);
+        b.push(xi);
+        vec![]
+    });
+    b.target_add(lo);
+    b.entries[0] = fwd;
+    let m = crate::slr1::decode(&b.serialize(&offsets())).unwrap();
+    let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+    let cold: std::collections::HashSet<&str> = clif
+        .lines()
+        .filter(|l| l.ends_with(" cold:"))
+        .filter_map(|l| l.split(['(', ' ']).next())
+        .collect();
+    assert!(!cold.is_empty(), "no cold block:\n{clif}");
+    for l in clif.lines().filter(|l| l.trim_start().starts_with("brif ")) {
+        for target in l.split(", ").skip(1) {
+            let (name, args) = target.split_once('(').unwrap_or((target, ")"));
+            assert!(
+                !cold.contains(name) || args.starts_with(')'),
+                "a branch passes arguments to cold block {name}: {l}\n{clif}"
+            );
+        }
+    }
+    let (rc, t) = run_once(&b, &xs, &|_| {});
+    assert_eq!(rc, 0);
+    let want: Vec<String> = xs
+        .iter()
+        .map(|x| format!("message kind=0 id=0 [{x:?}]"))
+        .collect();
+    assert_eq!(t.errors, want);
+}
