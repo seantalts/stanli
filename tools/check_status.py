@@ -55,6 +55,9 @@ import re
 class CheckStatus:
     compile: dict | None = None
     points: dict = dataclasses.field(default_factory=dict)
+    # A line of the file did not decode as a record: the run died while it
+    # wrote one. The records before it are kept.
+    torn: bool = False
 
     @property
     def interpreted(self):
@@ -73,21 +76,26 @@ class CheckStatus:
 
 
 def read(path):
-    """The records in `path`; empty when the run wrote none."""
+    """The records in `path`; empty when the run wrote none.
+
+    Each line is decoded on its own and split only at a newline byte, so a
+    U+2028 inside a message stays inside its record. A run that died while
+    writing a record leaves it torn, perhaps in the middle of a UTF-8
+    character. The first line that does not decode as a record sets `torn`
+    and ends the reading; the records before it are kept.
+    """
     status = CheckStatus()
     path = pathlib.Path(path)
     if not path.exists():
         return status
-    lines = path.read_text(encoding="utf-8").splitlines()
-    for i, line in enumerate(lines):
+    for line in path.read_bytes().split(b"\n"):
+        if not line.strip():
+            continue
         try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            # A run that died while writing a record leaves it torn. Only
-            # the last line can be torn; any other bad line is an error.
-            if i == len(lines) - 1:
-                break
-            raise
+            record = json.loads(line.decode("utf-8"))
+        except ValueError:  # UnicodeDecodeError and JSONDecodeError
+            status.torn = True
+            break
         if record["record"] == "compile":
             status.compile = record
         else:
@@ -131,6 +139,21 @@ def eval_point(i, variant):
 STATUS_KINDS = ("OK", "COMPILE_FAIL", "EVAL_FAIL", "DATA_FAIL")
 
 
+def lines(out, keepends=False):
+    """The lines of `out`, split only at "\n". str.splitlines also splits
+    at U+2028 and other Unicode line breaks, which a model's message can
+    hold and stanli_check prints as they are; a reader that split there
+    would take the rest of a message for a line of its own. Without
+    keepends a trailing "\r" is dropped."""
+    parts = out.split("\n")
+    if keepends:
+        return [part + "\n" for part in parts[:-1]] + (
+            [parts[-1]] if parts[-1] else [])
+    if not parts[-1]:
+        parts.pop()
+    return [part.removesuffix("\r") for part in parts]
+
+
 def point_header(line):
     """k when `line` reads as `POINT k`, else None. Surrounding spaces are
     allowed. split_points is stricter."""
@@ -154,7 +177,7 @@ def parse_status(out):
     stanli_check and ref_driver both print it after any Stan print output,
     and a user `print("OK ...")` must not shadow it, so read backwards.
     """
-    for line in reversed(out.splitlines()):
+    for line in reversed(lines(out)):
         fields = line.split()
         if fields and fields[0] in STATUS_KINDS:
             return fields
@@ -164,7 +187,7 @@ def parse_status(out):
 def parse_wa(out):
     """(names_csv, value_strings) from WANAMES/WAVALS lines, or None."""
     names, vals = None, None
-    for line in out.splitlines():
+    for line in lines(out):
         if line.startswith("WANAMES "):
             names = line[8:]
         elif line.startswith("WAVALS"):
@@ -214,7 +237,7 @@ def split_points(out):
     header.
     """
     blocks, current = {}, None
-    for line in out.splitlines(keepends=True):
+    for line in lines(out, keepends=True):
         m = _POINT_HEADER.fullmatch(line.rstrip("\r\n"))
         if m and (current is None or int(m.group(1)) not in blocks):
             current = int(m.group(1))
@@ -238,12 +261,12 @@ def strict_points(out, points):
     """
     headers = [int(m.group(1)) for m in
                (_POINT_HEADER.fullmatch(line.rstrip("\r\n"))
-                for line in out.splitlines()) if m]
+                for line in lines(out)) if m]
     if headers != list(points):
         return None
     blocks = split_points(out)
     for text in blocks.values():
-        last = text.splitlines()[-1:]
+        last = lines(text)[-1:]
         if not last or last[0].split()[:1] not in (["OK"], ["EVAL_FAIL"]):
             return None
     return blocks
@@ -253,10 +276,10 @@ def prelude(out):
     """What `--points` output prints before its first `POINT k` line: the
     model's transformed data print output, which a `--point k` run prints
     ahead of its result. split_points leaves it out of every block."""
-    lines = out.splitlines(keepends=True)
-    for i, line in enumerate(lines):
+    split = lines(out, keepends=True)
+    for i, line in enumerate(split):
         if _POINT_HEADER.fullmatch(line.rstrip("\r\n")):
-            return "".join(lines[:i])
+            return "".join(split[:i])
     return out
 
 
@@ -276,7 +299,7 @@ def parse_sections(text):
     sections = {"pre": {"status": None, "wa": None}}
     order, current = [], "pre"
     names = None
-    for line in text.splitlines():
+    for line in lines(text):
         head, _, tail = line.partition(" ")
         k = point_header(line)
         if k is not None:
@@ -313,7 +336,7 @@ def parse_points_strict(stdout, expected_points):
     exactly one expected point, a result needs no POINT line."""
     parsed = {}
     cur_pt = None
-    for raw in stdout.splitlines():
+    for raw in lines(stdout):
         line = raw.strip()
         if not line:
             continue

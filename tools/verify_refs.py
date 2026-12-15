@@ -745,8 +745,9 @@ def run_check(cmd, timeout=None):
     """
     fd, path = tempfile.mkstemp(prefix="stanli_status_", suffix=".jsonl")
     os.close(fd)
-    kwargs = {"capture_output": True, "text": True, "cwd": REPO,
-              "timeout": timeout}
+    # A crash can tear stdout in the middle of a UTF-8 character too.
+    kwargs = {"capture_output": True, "text": True, "encoding": "utf-8",
+              "errors": "replace", "cwd": REPO, "timeout": timeout}
     try:
         proc = subprocess.run([str(a) for a in cmd] + ["--status-json", path],
                               **kwargs)
@@ -782,7 +783,8 @@ def batch_points(stan, dj, check_bin, wanted, timeout, args=(), no_wa=False):
     is what keeps a failure's detail -- its exit status, signal and last
     line of stderr -- the same as before. A run that times out, exits
     nonzero, failed to compile, or left a status file it cannot read is
-    not trusted at all: every point runs alone. Neither is a run whose
+    not trusted at all: every point runs alone, and so is one whose status
+    file holds a torn record. Neither is a run whose
     framing is in doubt (check_status.strict_points: a model print that
     reads as `POINT k`, a block that does not end with its result), or
     one where a block's result line and the point's status record
@@ -803,7 +805,8 @@ def batch_points(stan, dj, check_bin, wanted, timeout, args=(), no_wa=False):
         # crash tore anywhere but at its last line.
         return {}
     blocks = check_status.strict_points(proc.stdout, points)
-    if (proc.returncode != 0 or not (status.compile or {}).get("ok")
+    if (proc.returncode != 0 or status.torn
+            or not (status.compile or {}).get("ok")
             or blocks is None or set(status.points) != set(points)):
         return {}
     kinds = {k: parse_status(text)[:1] for k, text in blocks.items()}
@@ -814,7 +817,8 @@ def batch_points(stan, dj, check_bin, wanted, timeout, args=(), no_wa=False):
     for k in points:
         text = blocks[k]
         if not want_wa[k]:
-            text = "".join(line for line in text.splitlines(keepends=True)
+            text = "".join(line for line in check_status.lines(
+                               text, keepends=True)
                            if not line.startswith(("WANAMES", "WAVALS")))
         single = subprocess.CompletedProcess(cmd, 0, head + text, "")
         if batch_settles(wanted[k], kinds[k]):
@@ -943,6 +947,22 @@ def fail_detail(proc, got):
     return detail
 
 
+def crash_detail(proc, status, record):
+    """How a stanli_check --point run crashed, or "" when it did not, read
+    from its exit status and status file alone. See check_point."""
+    if proc.returncode < 0:
+        detail = f"killed by signal {-proc.returncode}"
+    elif status.torn:
+        detail = f"exit {proc.returncode} with a torn status record"
+    elif (proc.returncode != 0 and record is None
+          and (status.compile or {}).get("ok") is not False):
+        detail = f"exit {proc.returncode} with no point record"
+    else:
+        return ""
+    err = proc.stderr.strip().splitlines()
+    return detail + (" | " + err[-1][:120] if err else "")
+
+
 def probe_point(model, stan, dj, check_bin, point, timeout, opts=None):
     """Evaluate a point with no recorded reference. (status, detail).
 
@@ -991,6 +1011,9 @@ def probe_point(model, stan, dj, check_bin, point, timeout, opts=None):
             **kwargs)
     except subprocess.TimeoutExpired:
         return ("POINT_TIMEOUT", "")
+    if proc.returncode < 0:
+        # Before stdout: a model's print can spell a result line.
+        return ("CRASH", fail_detail(proc, []))
     got = parse_status(proc.stdout)
     kind = got[0] if got else ""
     if kind == "EVAL_FAIL":
@@ -1145,12 +1168,22 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
             proc, status = run_check(cmd, timeout)
         except subprocess.TimeoutExpired:
             return ("TIMEOUT", 0.0, 0, 0, f"point {point}")
-    got = parse_status(proc.stdout)
     record = status.points.get(point)
-    if got[:1] == ["OK"] and record is not None and record.get("ok") is False:
+    # A crash first, decided without reading stdout: a model's print can
+    # spell any result line, and a run that died after printing one has no
+    # result at all. stanli_check exits 0 after an OK line, and writes the
+    # point record before it exits 1 after EVAL_FAIL, so a nonzero exit
+    # with no point record is a crash unless compilation failed.
+    crash = crash_detail(proc, status, record)
+    if crash:
+        return ("CRASH", 0.0, 0, 0, f"point {point}: {crash}")
+    got = parse_status(proc.stdout)
+    if (record is not None and record.get("ok") is False
+            and got[:1] != ["EVAL_FAIL"]):
         # Evaluation threw, whatever stdout seems to say: the status record
         # is structured, and a line of the message (or of an older
-        # stanli_check that printed it unjoined) could read as a result.
+        # stanli_check that printed it unjoined) could read as a result,
+        # OK or COMPILE_FAIL alike.
         got = ["EVAL_FAIL"] + check_status.one_line(
             record.get("message", "")).split()
     kind = got[0] if got else ""

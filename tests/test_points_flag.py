@@ -51,7 +51,8 @@ class PointsFlag(unittest.TestCase):
                  str(FIX / (model + ".json")),
                  "--mir", str(mir or FIX / (model + ".mir")), *flags,
                  "--status-json", str(status)],
-                capture_output=True, text=True, timeout=120)
+                capture_output=True, text=True, encoding="utf-8",
+                timeout=120)
             self.assertEqual(proc.returncode, returncode,
                              (model, flags, proc.stdout, proc.stderr))
             read = check_status.read(status)
@@ -112,23 +113,28 @@ class PointsFlag(unittest.TestCase):
         self.assertEqual(records[0]["error"], "domain_error")
         self.assertTrue(records[1]["ok"] and records[2]["ok"])
 
-    def test_a_multiline_error_is_one_line_alone_and_together(self):
-        # A rejection whose message has a line that reads as a result. No
-        # Stan string literal can hold a newline, so the message is patched
-        # into the fixture's MIR. Both --point and --points must print it
-        # on one line, so that no reader takes `OK 7 8` for the result.
-        model = "points_mixed_outcomes"
-        wire = (FIX / (model + ".mir")).read_text().strip()
+    def patched_mir(self, tmp, new):
+        """points_mixed_outcomes' MIR with its rejection message replaced
+        by `new`, of the same length. No Stan string literal can hold a
+        newline, so the message is patched into the MIR."""
+        wire = (FIX / "points_mixed_outcomes.mir").read_text().strip()
         magic, _, payload = wire.partition(":")
         old = b"x is above 0.05; found x = "
-        new = b"x is above\nOK 7 8\nfound x= "
         self.assertEqual(len(old), len(new))
         raw = base64.b64decode(payload)
         self.assertEqual(raw.count(old), 1)
+        mir = pathlib.Path(tmp) / "patched.mir"
+        mir.write_text(magic + ":" + base64.b64encode(
+            raw.replace(old, new)).decode())
+        return mir
+
+    def test_a_multiline_error_is_one_line_alone_and_together(self):
+        # A rejection whose message has a line that reads as a result.
+        # Both --point and --points must print it on one line, so that no
+        # reader takes `OK 7 8` for the result.
+        model = "points_mixed_outcomes"
         with tempfile.TemporaryDirectory() as tmp:
-            mir = pathlib.Path(tmp) / "multiline.mir"
-            mir.write_text(magic + ":" + base64.b64encode(
-                raw.replace(old, new)).decode())
+            mir = self.patched_mir(tmp, b"x is above\nOK 7 8\nfound x= ")
             alone, records = self.run_full(model, "--point", "0", mir=mir,
                                            returncode=1)
             self.assertEqual(alone, "transformed data runs once\n"
@@ -141,6 +147,28 @@ class PointsFlag(unittest.TestCase):
                                                    mir=mir)
                 self.assertEqual(
                     check_status.point_results(out)[0][0], "EVAL_FAIL")
+
+    def test_a_line_separator_in_an_error_is_not_a_line_break(self):
+        # U+2028 in a rejection message, before a word that reads as a
+        # result. stanli_check prints it as it is; the readers split lines
+        # only at "\n", so the result is still the rejection.
+        model = "points_mixed_outcomes"
+        with tempfile.TemporaryDirectory() as tmp:
+            mir = self.patched_mir(
+                tmp, "x is\u2028COMPILE_FAIL y; x = ".encode())
+            alone, records = self.run_full(model, "--point", "0", mir=mir,
+                                           returncode=1)
+            self.assertEqual(alone, "transformed data runs once\n"
+                             "EVAL_FAIL x is\u2028COMPILE_FAIL y; x = 0.1\n")
+            self.assertEqual(check_status.parse_status(alone)[0], "EVAL_FAIL")
+            self.assertEqual(records[0]["message"],
+                             "x is\u2028COMPILE_FAIL y; x = 0.1")
+            out, _ = self.assert_same_as_alone(model, [0, 2, 3], mir=mir)
+            self.assertEqual(
+                check_status.strict_points(out, [0, 2, 3]),
+                check_status.split_points(out))
+            self.assertEqual(
+                check_status.point_results(out)[0][0], "EVAL_FAIL")
 
     def test_points_record_what_each_point_records_alone(self):
         for model in ("gq_scalar_rng_complete", "alg_noparam", "ar1"):

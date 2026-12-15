@@ -71,7 +71,8 @@ def stub(tmp, body, wa=True, head=""):
 
     After `body` the stub adds a point record to the status file, with
     "ok" true unless the body set ok=false, as one that prints EVAL_FAIL
-    should. `--points 0,1,2` runs `body` once per point after a `POINT k`
+    should. A body that exits after EVAL_FAIL calls point_record first, as
+    stanli_check writes the record before it exits 1. `--points 0,1,2` runs `body` once per point after a `POINT k`
     line, as stanli_check does, and then adds the point records. A body
     that exits or kills itself ends the whole run, the way a crash at one
     point ends a real batch. Every run appends its arguments to the file
@@ -91,9 +92,9 @@ def stub(tmp, body, wa=True, head=""):
                     '  [ "$1" = --status-json ] && status=$2\n'
                     '  shift\n'
                     "done\n" + compiled() + head + "\n"
+                    f'point_record() {{ printf "{record}" >> "$status"; }}\n'
                     'if [ -z "$points" ]; then\nok=true\n' + row + body
-                    + "\n"
-                    f'printf "{record}" >> "$status"\n'
+                    + "\npoint_record\n"
                     "else\n"
                     'records=""\n'
                     'for point in $(echo "$points" | tr , " "); do\n'
@@ -136,6 +137,13 @@ class StatusLineTest(unittest.TestCase):
         want = ["OK", "-3.5", "1", "-2"]
         self.assertEqual(parse_status(out), want)
 
+    def test_a_unicode_line_break_does_not_end_a_line(self):
+        # A message may hold U+2028 or U+0085; only "\n" ends a line.
+        for sep in ("\u2028", "\x85", "\x0b"):
+            with self.subTest(sep=repr(sep)):
+                out = f"EVAL_FAIL bad x{sep}COMPILE_FAIL y\r\n"
+                self.assertEqual(parse_status(out)[0], "EVAL_FAIL")
+
 
 class MultiPointOutputTest(unittest.TestCase):
     """`--points` output is one POINT <k> block per point, on both sides."""
@@ -168,6 +176,52 @@ class MultiPointOutputTest(unittest.TestCase):
     def test_a_printed_point_prefix_is_not_a_header(self):
         out = "POINT 0\nPOINT lies\nOK 1 2\n"
         self.assertEqual(point_results(out), {0: ["OK", "1", "2"]})
+
+    def test_a_unicode_line_break_does_not_split_a_block(self):
+        out = "POINT 0\nEVAL_FAIL x\u2028POINT 1\u2028OK 1 2\nPOINT 1\nOK 3 4\n"
+        self.assertEqual(split_points(out), {
+            0: "EVAL_FAIL x\u2028POINT 1\u2028OK 1 2\n", 1: "OK 3 4\n"})
+        self.assertEqual(check_status.strict_points(out, [0, 1]),
+                         split_points(out))
+        self.assertEqual(point_results(out)[0][0], "EVAL_FAIL")
+
+
+class StatusFileTest(unittest.TestCase):
+    """check_status.read, on the files a crash can leave."""
+
+    def read(self, data):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "status.jsonl"
+            path.write_bytes(data)
+            return check_status.read(path)
+
+    COMPILE = b'{"record": "compile", "ok": true}\n'
+    POINT0 = b'{"record": "point", "point": 0, "ok": true}\n'
+
+    def test_a_torn_record_keeps_the_records_before_it(self):
+        # Torn in the middle of a two-byte UTF-8 character, and in the
+        # middle of the JSON.
+        for tail in (b'{"record": "point", "point": 1, "message": "\xc3',
+                     b'{"record": "point", "poi', b"{"):
+            with self.subTest(tail=tail):
+                status = self.read(self.COMPILE + self.POINT0 + tail)
+                self.assertTrue(status.torn)
+                self.assertTrue(status.compile["ok"])
+                self.assertEqual(list(status.points), [0])
+
+    def test_a_whole_file_is_not_torn(self):
+        status = self.read(self.COMPILE + self.POINT0)
+        self.assertFalse(status.torn)
+        self.assertEqual(list(status.points), [0])
+
+    def test_a_line_separator_in_a_message_stays_in_its_record(self):
+        record = {"record": "point", "point": 1, "ok": False,
+                  "error": "domain_error",
+                  "message": "bad x\u2028COMPILE_FAIL y\x85z"}
+        status = self.read(self.COMPILE + json.dumps(
+            record, ensure_ascii=False).encode() + b"\n")
+        self.assertFalse(status.torn)
+        self.assertEqual(status.points[1], record)
 
 
 class ComparePointsTest(unittest.TestCase):
@@ -219,6 +273,11 @@ class ProbePointTest(unittest.TestCase):
         status, detail = self.verdict("kill -SEGV $$")
         self.assertEqual(status, "CRASH")
         self.assertIn("signal 11", detail)
+
+    def test_a_printed_ok_does_not_hide_a_signal(self):
+        status, detail = self.verdict('echo "OK -3.5 1 -2"\nkill -SEGV $$')
+        self.assertEqual(status, "CRASH")
+        self.assertEqual(detail, "killed by signal 11")
 
     def test_silent_nonzero_exit_is_a_crash(self):
         status, detail = self.verdict("exit 3")
@@ -634,12 +693,87 @@ class BatchedPointsTest(unittest.TestCase):
         self.assertEqual(self.assert_lossless(body, timeout=1), result)
 
     def test_a_nonzero_exit_reruns_every_point_alone(self):
+        # Point 1 prints an OK line and then exits 3 without its point
+        # record. stanli_check exits 0 after every OK it prints, so the
+        # line is not a result, and the point crashed.
         body = ('if [ "$point" = 1 ]; then echo "OK -3.5 1 -2"; exit 3; fi\n'
                 'echo "OK -3.5 1 -2"')
         result, runs = self.replay(body)
+        self.assertEqual(result[1], "CRASH")
+        self.assertEqual(result[5], "point 1: exit 3 with no point record")
         self.assertEqual(self.kinds(runs),
-                         ["batch 0,1,2", "point 0", "point 1", "point 2"])
+                         ["batch 0,1,2", "point 0", "point 1"])
         self.assertEqual(self.assert_lossless(body), result)
+
+    def test_a_signal_after_a_printed_ok_is_a_crash(self):
+        # The model prints a result line and the run then dies of SIGSEGV
+        # before its point record. The printed `OK` must not hide the
+        # crash, in the batch or in the run of its own.
+        body = ('echo "OK -3.5 1 -2"\n'
+                'if [ "$point" = 1 ]; then kill -SEGV $$; fi')
+        result, runs = self.replay(body)
+        self.assertEqual(result[1], "CRASH")
+        self.assertEqual(result[5], "point 1: killed by signal 11")
+        self.assertEqual(self.kinds(runs),
+                         ["batch 0,1,2", "point 0", "point 1"])
+        self.assertEqual(self.assert_lossless(body), result)
+        # The same for a point whose reference is a rejection.
+        ref = {"primary": 0, "points": dict(REF["points"], **{"1": {}})}
+        self.assertEqual(self.assert_lossless(body, ref), result)
+
+    def test_a_printed_rejection_with_no_point_record_is_a_crash(self):
+        # The model prints `EVAL_FAIL`, and the run exits 3 without a point
+        # record. A real rejection writes its record before it exits, so
+        # this is a crash, not the rejection that the reference records.
+        ref = {"primary": 0, "points": dict(REF["points"], **{"1": {}})}
+        body = ('if [ "$point" = 1 ]; then echo "EVAL_FAIL x"; exit 3; fi\n'
+                'echo "OK -3.5 1 -2"')
+        result = self.assert_lossless(body, ref)
+        self.assertEqual(result[1], "CRASH")
+        self.assertEqual(result[5], "point 1: exit 3 with no point record")
+
+    def test_a_torn_utf8_status_record_is_a_crash(self):
+        # The run dies at point 2 in the middle of a two-byte UTF-8
+        # character of its status record. Reading the file must not raise:
+        # the batch falls back, and the run of its own reports a crash,
+        # with a signal or without one.
+        torn = ('printf \'{"record": "point", "point": 2, "message": "\\303\' '
+                '>> "$status"\n')
+        for death in ("kill -SEGV $$", "exit 0"):
+            with self.subTest(death=death):
+                body = ('echo "OK -3.5 1 -2"\n'
+                        'if [ "$point" = 2 ]; then ' + torn + death + "; fi")
+                result, runs = self.replay(body)
+                self.assertEqual(result[1], "CRASH")
+                self.assertTrue(result[5].startswith("point 2: "), result)
+                self.assertEqual(self.kinds(runs), ["batch 0,1,2", "point 0",
+                                                    "point 1", "point 2"])
+                self.assertEqual(self.assert_lossless(body), result)
+
+    def test_a_line_separator_in_a_rejection_is_not_a_line(self):
+        # A rejection message holds U+2028 and then `COMPILE_FAIL`.
+        # str.splitlines would split there and read COMPILE_FAIL as the
+        # result; the point is the rejection that the reference records,
+        # alone and in a batch.
+        ref = {"primary": 0, "points": dict(REF["points"], **{"1": {}})}
+        body = ('if [ "$point" = 1 ]; then ok=false\n'
+                '  printf "EVAL_FAIL bad x\\342\\200\\250COMPILE_FAIL y\\n"\n'
+                'else echo "OK -3.5 1 -2"; fi')
+        result, runs = self.replay(body, ref)
+        self.assertEqual(result[1], "OK")
+        self.assertEqual(self.kinds(runs), ["batch 0,1,2"])
+        self.assertEqual(self.assert_lossless(body, ref), result)
+
+    def test_a_failed_point_record_is_the_rejection(self):
+        # The point record says evaluation threw, and stdout ends with a
+        # COMPILE_FAIL line. The point is the rejection, not a compile
+        # failure. (test_a_block_that_disagrees_with_its_record covers a
+        # last line of OK.)
+        ref = {"primary": 0, "points": dict(REF["points"], **{"1": {}})}
+        body = ('if [ "$point" = 1 ]; then ok=false\n'
+                '  printf "EVAL_FAIL x\\nCOMPILE_FAIL y\\n"\n'
+                'else echo "OK -3.5 1 -2"; fi')
+        self.assertEqual(self.assert_lossless(body, ref)[1], "OK")
 
     def test_missing_point_records_rerun_every_point_alone(self):
         # Every block printed, but the run stopped before it wrote its point
@@ -687,7 +821,7 @@ class BatchedPointsTest(unittest.TestCase):
         ref = {"primary": 0, "points": {str(p): two for p in POINTS}}
         body = ('if [ "$point" = 0 ]; then ok=false\n'
                 '  echo "EVAL_FAIL x is above 0.05"\n'
-                '  if [ -z "$points" ]; then exit 1; fi\n'
+                '  if [ -z "$points" ]; then point_record; exit 1; fi\n'
                 'else echo "OK -3.5 1"; fi')
         result, runs = self.replay(body, ref, head=head)
         self.assertEqual(result[1], "RUN_FAIL")
@@ -737,7 +871,7 @@ class BatchedPointsTest(unittest.TestCase):
         # been, so that point runs alone and its detail is unchanged.
         body = ('if [ "$point" = 1 ]; then echo "warning at $point" >&2\n'
                 '  ok=false; echo "EVAL_FAIL x is above 0.05"\n'
-                '  if [ -z "$points" ]; then exit 1; fi\n'
+                '  if [ -z "$points" ]; then point_record; exit 1; fi\n'
                 'else echo "OK -3.5 1 -2"; fi')
         result, runs = self.replay(body)
         self.assertEqual(result[1], "RUN_FAIL")
