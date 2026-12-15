@@ -6,6 +6,7 @@
 // budget and measured gate of threads_per_chain on auto.
 #include "expect.hpp"
 
+#include <stanli/dense_blas.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/nuts.hpp>
 #include <stanli/optable.hpp>
@@ -26,6 +27,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -1554,6 +1557,50 @@ void check_auto_thread_budget() {
   else
     unset_env();
 
+  // The cgroup CPU quota that caps performance_cores on Linux.
+  expect_true("cpu.max: no limit", cgroup_v2_cpu_limit("max 100000\n") == 0);
+  expect_true("cpu.max: two CPUs", cgroup_v2_cpu_limit("200000 100000\n") == 2);
+  expect_true("cpu.max: 1.5 CPUs round up",
+              cgroup_v2_cpu_limit("150000 100000") == 2);
+  expect_true("cpu.max: a fraction of a CPU is one",
+              cgroup_v2_cpu_limit("10000 100000") == 1);
+  expect_true("cpu.max: garbage is no limit",
+              cgroup_v2_cpu_limit("") == 0 && cgroup_v2_cpu_limit("x y") == 0 &&
+                  cgroup_v2_cpu_limit("200000") == 0 &&
+                  cgroup_v2_cpu_limit(nullptr) == 0);
+  expect_true("cfs quota: -1 is no limit",
+              cgroup_v1_cpu_limit("-1\n", "100000\n") == 0);
+  expect_true("cfs quota: four CPUs",
+              cgroup_v1_cpu_limit("400000\n", "100000\n") == 4);
+  expect_true("cfs quota: zero period is no limit",
+              cgroup_v1_cpu_limit("400000", "0") == 0);
+#ifndef _WIN32
+  {
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() /
+        ("stanli_parfor_cpu_max_" + std::to_string(std::rand()));
+    {
+      std::ofstream out(path);
+      out << "300000 100000\n";
+    }
+    char buf[64];
+    const int n = read_small_file(path.string().c_str(), buf, sizeof buf);
+    expect_true("read_small_file reads the whole file",
+                n == 14 && std::string(buf) == "300000 100000\n");
+    expect_true("read_small_file feeds the cpu.max parser",
+                cgroup_v2_cpu_limit(buf) == 3);
+    char tiny[5];
+    expect_true(
+        "read_small_file stops at len - 1 and ends with NUL",
+        read_small_file(path.string().c_str(), tiny, sizeof tiny) == 4 &&
+            std::string(tiny) == "3000");
+    std::filesystem::remove(path);
+    expect_true("read_small_file: a missing file is -1",
+                read_small_file(path.string().c_str(), buf, sizeof buf) == -1);
+  }
+#endif
+  expect_true("performance_cores is positive", performance_cores() >= 1);
+
   // A ParForOnly context starts no threads for reduce_sum-style run():
   // it runs the indices in order on the calling thread.
   {
@@ -1642,8 +1689,14 @@ void check_auto_measured_gate() {
                 bits_equal(runner.forward_values(x.data(), nullptr), ref_lp));
   };
 
+  // A build without threads can never run a team: an auto context there
+  // changes nothing, and no site times its loop.
+  const bool threads = thread_safe_build();
+  const int probes = threads ? kParForAutoProbes : 0;
+
   // A short loop: two timed serial runs, then serial for good, and the
-  // team's threads never start.
+  // team's threads never start. The runs after the choice touch no
+  // counter.
   {
     ParForCostScope short_loop(1000.0);
     ReduceExecutionContext spare(4, ReduceExecutionContext::ParForOnly{});
@@ -1651,10 +1704,12 @@ void check_auto_measured_gate() {
     run(&spare, 6, "auto short loop");
     const ParForDispatchCounts after = parfor_dispatch_counts();
     expect_true("auto short loop: timed exactly kParForAutoProbes runs",
-                after.auto_probe - before.auto_probe == kParForAutoProbes);
-    expect_true("auto short loop: later gradients declined",
-                after.auto_declined - before.auto_declined ==
-                    6 - kParForAutoProbes + 1);
+                after.auto_probe - before.auto_probe == probes);
+    expect_true(
+        "auto short loop: one choice to stay serial",
+        after.auto_declined - before.auto_declined == (threads ? 1 : 0));
+    expect_true("auto short loop: declined runs count nowhere",
+                after.serial - before.serial == (threads ? probes : 6 + 1));
     expect_true("auto short loop: never dispatched to a team",
                 after.team == before.team);
     expect_true("auto short loop: team threads never started",
@@ -1669,16 +1724,84 @@ void check_auto_measured_gate() {
     const ParForDispatchCounts before = parfor_dispatch_counts();
     run(&spare, 6, "auto long loop");
     const ParForDispatchCounts after = parfor_dispatch_counts();
-    const bool can_thread = thread_safe_build() && row_threads(4) > 1;
+    const bool can_thread = threads && row_threads(4) > 1;
     expect_true("auto long loop: timed exactly kParForAutoProbes runs",
-                after.auto_probe - before.auto_probe == kParForAutoProbes);
-    expect_true("auto long loop: no declined runs",
+                after.auto_probe - before.auto_probe == probes);
+    expect_true("auto long loop: no choice to stay serial",
                 after.auto_declined == before.auto_declined);
     expect_true("auto long loop: team runs after the probes",
                 after.team - before.team ==
                     (can_thread ? 6 - kParForAutoProbes + 1 : 0));
     expect_true("auto long loop: team started only when it can thread",
                 spare.team_started() == can_thread);
+  }
+
+  // A site keeps its choice only for the context it chose under: a new
+  // context on the same runner (the next sampling call) chooses afresh,
+  // even at the address of the one before.
+  if (threads) {
+    StanLirRunner runner(prog);
+    const auto grad = [&](ReduceExecutionContext* ctx) {
+      std::vector<double> g(2, 0.0);
+      const double lp = runner.gradient(ctx, x.data(), nullptr, g.data());
+      expect_true("auto context reset: bits",
+                  bits_equal(lp, ref_lp) && bits_equal(g[0], ref_grad[0]) &&
+                      bits_equal(g[1], ref_grad[1]));
+    };
+    const ParForDispatchCounts before = parfor_dispatch_counts();
+    {
+      ParForCostScope long_loop(1e6);
+      auto first = std::make_unique<ReduceExecutionContext>(
+          4, ReduceExecutionContext::ParForOnly{});
+      for (int e = 0; e < 4; ++e) grad(first.get());
+    }
+    {
+      ParForCostScope short_loop(1000.0);
+      auto second = std::make_unique<ReduceExecutionContext>(
+          4, ReduceExecutionContext::ParForOnly{});
+      for (int e = 0; e < 4; ++e) grad(second.get());
+    }
+    const ParForDispatchCounts after = parfor_dispatch_counts();
+    expect_true("auto context reset: each context timed the loop",
+                after.auto_probe - before.auto_probe == 2 * kParForAutoProbes);
+    expect_true("auto context reset: the second context declined",
+                after.auto_declined - before.auto_declined == 1);
+  }
+
+  // A site that chose the team from interpreted runs alone times its loop
+  // again, once, when generated code arrives, and here finds it short.
+  if (threads) {
+    ReduceExecutionContext spare(4, ReduceExecutionContext::ParForOnly{});
+    StanLirRunner runner(prog);
+    const auto grad = [&] {
+      std::vector<double> g(2, 0.0);
+      const double lp = runner.gradient(&spare, x.data(), nullptr, g.data());
+      expect_true("auto native recheck: bits",
+                  bits_equal(lp, ref_lp) && bits_equal(g[0], ref_grad[0]) &&
+                      bits_equal(g[1], ref_grad[1]));
+    };
+    const bool can_thread = row_threads(4) > 1;
+    const ParForDispatchCounts before = parfor_dispatch_counts();
+    {
+      ParForCostScope interpreted_long(1e6, /*native=*/false);
+      for (int e = 0; e < kParForAutoMaxProbes + 2; ++e) grad();
+    }
+    const ParForDispatchCounts mid = parfor_dispatch_counts();
+    expect_true("auto native recheck: kParForAutoMaxProbes interpreted runs",
+                mid.auto_probe - before.auto_probe == kParForAutoMaxProbes);
+    expect_true("auto native recheck: then the team",
+                mid.team - before.team == (can_thread ? 2 : 0) &&
+                    mid.auto_declined == before.auto_declined);
+    {
+      ParForCostScope native_short(1000.0, /*native=*/true);
+      for (int e = 0; e < 5; ++e) grad();
+    }
+    const ParForDispatchCounts after = parfor_dispatch_counts();
+    expect_true("auto native recheck: generated code timed again",
+                after.auto_probe - mid.auto_probe == kParForAutoProbes);
+    expect_true(
+        "auto native recheck: the short loop then stays serial",
+        after.auto_declined - mid.auto_declined == 1 && after.team == mid.team);
   }
 
   // Without generated code a site waits for kParForAutoMaxProbes timed
@@ -1793,7 +1916,111 @@ void check_auto_multichain_draws() {
   expect_true("auto multichain: one thread per chain never probes",
               serial_delta.auto_probe == 0 && serial_delta.team == 0);
   expect_true("auto multichain: each chain timed its own loop",
-              auto_delta.auto_probe == 2 * kParForAutoProbes);
+              auto_delta.auto_probe ==
+                  (thread_safe_build() ? 2 * kParForAutoProbes : 0));
+  // Two chains at once leave each a team of 2 when there are at least 4
+  // cores.
+  if (thread_safe_build() && performance_cores() >= 4)
+    expect_true("auto multichain: the long loop ran on the teams",
+                auto_delta.team > 0);
+}
+
+// A loop whose chunks call Accelerate (a 32 x 32 matrix product per trip).
+// With parallel_blas on, a chunk runs under the BLAS policy of a team's
+// threads on the chain's thread too: Accelerate on the calling thread
+// alone. So the serial run, a team and an auto chain give the same bits,
+// and no chunk asks Accelerate for its own threads.
+std::shared_ptr<StanLirProgram> blas_loop_program() {
+  constexpr int32_t K = 32, N = 48;
+  auto m = std::make_shared<Module>();
+  m->data_pool.resize((size_t)K * K);
+  for (int32_t i = 0; i < K * K; ++i)
+    m->data_pool[(size_t)i] = std::cos(double(i) * 0.11) * 0.25;
+  Builder b(*m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId theta = b.param(Type::vec(K * K), true, true);
+  const ValueId a = b.data(Type::vec(K * K), 0);
+  KernelSite gemm;
+  expect_true("blas loop: GEMM site binds",
+              bind_kernel_site(OP_GEMM, 0, {K * K, K * K}, K * K, {K, K, K},
+                               nullptr, &gemm));
+  const uint32_t sid = b.add_site(std::move(gemm));
+  b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+             [&](ValueId iv, const std::vector<ValueId>&) {
+               const ValueId c =
+                   b.call_kernel(sid, {a, theta}, {Type::vec(K * K)})[0];
+               const ValueId ci = b.extract(c, {iv});
+               b.target_add(b.binary(BinaryOp::Mul, b.constant(-0.5),
+                                     b.unary(UnaryOp::Square, ci)));
+               return std::vector<ValueId>{};
+             });
+  b.set_results({});
+  ParForScope force(8);
+  expect_true("blas loop outlined", pass_outline_parfor_loops(*m, fn) == 1);
+  return compile_high_module(m, fn, {LiveIn{"theta", K * K, true, true}});
+}
+
+void check_blas_chunks_same_policy() {
+  auto prog = blas_loop_program();
+  ParForScope force(8);
+  std::vector<double> x(32 * 32);
+  for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(double(i) * 0.37);
+  const ParallelBlasScope parallel_blas(true);
+  std::vector<double> ref_grad(x.size(), 0.0);
+  double ref_lp = 0.0;
+  {
+    StanLirRunner runner(prog);
+    ref_lp = runner.gradient(nullptr, x.data(), nullptr, ref_grad.data());
+  }
+  const auto same = [&](double lp, const std::vector<double>& g) {
+    if (!bits_equal(lp, ref_lp)) return false;
+    for (size_t k = 0; k < g.size(); ++k)
+      if (!bits_equal(g[k], ref_grad[k])) return false;
+    return true;
+  };
+#ifdef STANLI_ACCELERATE
+  const uint64_t calls_before = blas::call_count();
+#endif
+  const uint64_t threaded_before = BlasCallThreads::threaded_count();
+  {
+    StanLirRunner runner(prog);
+    for (int rep = 0; rep < 3; ++rep) {
+      std::vector<double> g(x.size(), 0.0);
+      const double lp = runner.gradient(nullptr, x.data(), nullptr, g.data());
+      expect_true("blas loop serial: bit-identical", same(lp, g));
+    }
+  }
+#ifdef STANLI_ACCELERATE
+  if (accelerated_kernels_active())
+    expect_true("blas loop serial: chunks call Accelerate",
+                blas::call_count() > calls_before);
+#endif
+  expect_true("blas loop serial: no chunk asks for Accelerate's threads",
+              BlasCallThreads::threaded_count() == threaded_before);
+  if (!thread_safe_build()) return;
+  for (int tpc : {2, 4}) {
+    ReduceExecutionContext team(tpc);
+    StanLirRunner runner(prog);
+    for (int rep = 0; rep < 2; ++rep) {
+      std::vector<double> g(x.size(), 0.0);
+      const double lp = runner.gradient(&team, x.data(), nullptr, g.data());
+      expect_true("blas loop team tpc=" + std::to_string(tpc) +
+                      ": bit-identical to serial",
+                  same(lp, g));
+    }
+  }
+  {
+    ParForCostScope long_loop(1e6);
+    ReduceExecutionContext spare(4, ReduceExecutionContext::ParForOnly{});
+    StanLirRunner runner(prog);
+    for (int rep = 0; rep < kParForAutoProbes + 2; ++rep) {
+      std::vector<double> g(x.size(), 0.0);
+      const double lp = runner.gradient(&spare, x.data(), nullptr, g.data());
+      expect_true("blas loop auto: bit-identical to serial", same(lp, g));
+    }
+  }
+  expect_true("blas loop: no chunk anywhere asks for Accelerate's threads",
+              BlasCallThreads::threaded_count() == threaded_before);
 }
 
 }  // namespace
@@ -1816,5 +2043,6 @@ int main() {
   check_auto_measured_gate();
   check_tiny_loop_stays_serial();
   check_auto_multichain_draws();
+  check_blas_chunks_same_policy();
   return finish("test_parfor_loops");
 }

@@ -17,6 +17,7 @@
 #include <stanli/stanc_result.hpp>
 #include <stanli/reduce_sum.hpp>
 #include <stanli/rejection.hpp>
+#include <stanli/row_kernel.hpp>
 #include <stanli/walnuts.hpp>
 #include <stanli/rng_draw.hpp>
 #include <stanli/laplace.hpp>
@@ -2280,6 +2281,16 @@ int stanli_reduce_sum_count(const stanli_model* m) {
   return m == nullptr ? 0 : m->reduce_sum_count;
 }
 
+void stanli_parfor_dispatch_counts(int64_t* team, int64_t* serial,
+                                   int64_t* auto_probe,
+                                   int64_t* auto_declined) {
+  const stanli::ParForDispatchCounts c = stanli::parfor_dispatch_counts();
+  if (team != nullptr) *team = c.team;
+  if (serial != nullptr) *serial = c.serial;
+  if (auto_probe != nullptr) *auto_probe = c.auto_probe;
+  if (auto_declined != nullptr) *auto_declined = c.auto_declined;
+}
+
 int64_t stanli_n_reduce_sum_fallbacks(const stanli_model* m) {
   return m == nullptr ? 0 : (int64_t)m->reduce_sum_fallbacks.size();
 }
@@ -2468,20 +2479,28 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
     } restore_context{*m->ex, m->reduce_team.get()};
     if (m->threads_auto && m->parfor_count > 0 &&
         !stanli::stan_num_threads_pinned()) {
+      // The chains of other sampling calls that run now count too; each
+      // team also shares the cores with every chain that runs when it
+      // dispatches (row_threads).
       const int concurrent =
-          stanli::thread_safe_build()
-              ? std::min(n_chains, std::max(1, opts->num_threads))
-              : 1;
+          (stanli::thread_safe_build()
+               ? std::min(n_chains, std::max(1, opts->num_threads))
+               : 1) +
+          stanli::running_chains();
       const int spare = stanli::auto_threads_per_chain(
           concurrent, stanli::performance_cores());
       if (spare > 1) {
-        for (stanli::Executor* e : execs) {
+        // Every context exists before any executor borrows one, and the
+        // guard is armed before the first does, so an exception here never
+        // leaves chain 0's executor holding a freed context.
+        spare_teams.reserve(execs.size());
+        for (size_t c = 0; c < execs.size(); ++c)
           spare_teams.push_back(
               std::make_unique<stanli::ReduceExecutionContext>(
                   spare, stanli::ReduceExecutionContext::ParForOnly{}));
-          e->set_reduce_context(spare_teams.back().get());
-        }
         restore_context.active = true;
+        for (size_t c = 0; c < execs.size(); ++c)
+          execs[c]->set_reduce_context(spare_teams[c].get());
       }
     }
 

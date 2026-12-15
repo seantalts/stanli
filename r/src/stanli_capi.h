@@ -75,7 +75,9 @@ int stanli_has_embedded_stanc(void);
  * stanli_sample gives each chain spare threads only when all of these hold:
  * the build has threads, the model has a long log_prob loop that stanli
  * split into fixed chunks, STAN_NUM_THREADS is not set in the environment,
- * and the chains that run at once are fewer than the performance cores.
+ * and the chains that run at once (with those of other sampling calls in the
+ * process) are fewer than the performance cores, which on Linux also count
+ * the CPU mask and the cgroup CPU quota.
  * Each chain then gets at most performance cores / chains running at once
  * (and at most 8) threads, which only those loops use, and a loop uses them
  * only after its first timed runs on the chain's own thread take at least
@@ -332,6 +334,15 @@ int stanli_exact_lp(void);
 int stanli_reduce_sum_count(const stanli_model* m);
 int64_t stanli_n_reduce_sum_fallbacks(const stanli_model* m);
 const char* stanli_reduce_sum_fallback(const stanli_model* m, int64_t i);
+
+/* Runs of outlined parallel loops in this process since it started, for
+ * tests and diagnostics; any pointer may be null. team: runs on a team.
+ * serial: runs on the chain's own thread, except the runs of a loop that
+ * chose to stay serial on a chain with threads_per_chain on auto. auto_probe:
+ * of serial, the runs that such a chain timed before its loop chose.
+ * auto_declined: choices by a loop on such a chain to stay serial. */
+void stanli_parfor_dispatch_counts(int64_t* team, int64_t* serial,
+                                   int64_t* auto_probe, int64_t* auto_declined);
 
 void stanli_model_free(stanli_model* m);
 

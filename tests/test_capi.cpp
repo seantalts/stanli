@@ -2432,7 +2432,9 @@ void test_transformed_data_seed() {
 
 // threads_per_chain on auto (the default) may give chains spare cores for an
 // outlined loop; 1 and STAN_NUM_THREADS opt out. The chunks never depend on
-// the thread count, so all three give the same draws, bit for bit.
+// the thread count, so all three give the same draws, bit for bit. Auto
+// times the loop and, on a machine with cores to spare, runs it on a team;
+// the opt-outs never time it or start a team.
 void test_threads_per_chain_auto() {
   if (!stanli_has_embedded_stanc()) return;
   const char* code = R"(
@@ -2454,7 +2456,11 @@ void test_threads_per_chain_auto() {
       }
     }
   )";
-  constexpr int N = 3000, M = 7;
+  // Long enough that the loop takes well over kParForAutoMinNs (200 us) in
+  // generated code, so that auto picks the team on any machine with cores
+  // to spare: on an M-series Mac 6000 rows measure about 200 us, so 30000
+  // leave a margin of about five.
+  constexpr int N = 30000, M = 7;
   std::string data = "{\"N\":" + std::to_string(N) +
                      ",\"M\":" + std::to_string(M) + ",\"g\":[";
   for (int i = 0; i < N; ++i)
@@ -2471,8 +2477,18 @@ void test_threads_per_chain_auto() {
   const char* outer = std::getenv("STAN_NUM_THREADS");
   const std::string saved = outer != nullptr ? outer : "";
   const bool had = outer != nullptr;
+  struct Counts {
+    int64_t team = 0, serial = 0, auto_probe = 0, auto_declined = 0;
+  };
+  const auto counts = [] {
+    Counts c;
+    stanli_parfor_dispatch_counts(&c.team, &c.serial, &c.auto_probe,
+                                  &c.auto_declined);
+    return c;
+  };
   const auto sample = [&](int threads_per_chain, const char* stan_num_threads,
-                          std::vector<double>* draws) {
+                          std::vector<double>* draws, Counts* delta,
+                          int num_threads = 2) {
     if (stan_num_threads != nullptr)
       test_setenv("STAN_NUM_THREADS", stan_num_threads);
     else
@@ -2493,21 +2509,31 @@ void test_threads_per_chain_auto() {
     opts.chains = 2;
     opts.warmup = 25;
     opts.samples = 25;
-    opts.num_threads = 2;
+    opts.num_threads = num_threads;
     draws->assign((size_t)(opts.chains * stanli_n_stored_draws(&opts) *
                            stanli_n_unconstrained(m)),
                   0.0);
+    const Counts before = counts();
     const int rc = stanli_sample_multi_metric(
         m, &opts, nullptr, 0, draws->data(), nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, nullptr, err, sizeof err);
+    const Counts after = counts();
+    *delta = {after.team - before.team, after.serial - before.serial,
+              after.auto_probe - before.auto_probe,
+              after.auto_declined - before.auto_declined};
     expect_true(std::string("auto threads sample: ") + err, rc == 0);
     stanli_model_free(m);
   };
-  std::vector<double> auto_draws, one_draws, pinned_draws, default_draws;
-  sample(STANLI_THREADS_PER_CHAIN_AUTO, nullptr, &auto_draws);
-  sample(-1, nullptr, &default_draws);  // opts_init's default
-  sample(1, nullptr, &one_draws);
-  sample(STANLI_THREADS_PER_CHAIN_AUTO, "1", &pinned_draws);
+  std::vector<double> auto_draws, one_draws, pinned_draws, default_draws,
+      sequential_draws;
+  Counts auto_delta, default_delta, one_delta, pinned_delta, sequential_delta;
+  sample(STANLI_THREADS_PER_CHAIN_AUTO, nullptr, &auto_draws, &auto_delta);
+  sample(-1, nullptr, &default_draws, &default_delta);  // opts_init's default
+  sample(1, nullptr, &one_draws, &one_delta);
+  sample(STANLI_THREADS_PER_CHAIN_AUTO, "1", &pinned_draws, &pinned_delta);
+  // One chain at a time: each has the whole machine to itself.
+  sample(STANLI_THREADS_PER_CHAIN_AUTO, nullptr, &sequential_draws,
+         &sequential_delta, 1);
   if (had)
     test_setenv("STAN_NUM_THREADS", saved.c_str());
   else
@@ -2523,6 +2549,50 @@ void test_threads_per_chain_auto() {
               same(default_draws, auto_draws));
   expect_true("auto threads: STAN_NUM_THREADS=1 draws byte-identical",
               same(pinned_draws, one_draws));
+  expect_true("auto threads: sequential chains draws byte-identical",
+              same(sequential_draws, one_draws));
+  const auto quiet = [](const Counts& c) {
+    return c.team == 0 && c.auto_probe == 0 && c.auto_declined == 0 &&
+           c.serial > 0;
+  };
+  expect_true(
+      "auto threads: threads_per_chain 1 never times the loop or "
+      "starts a team",
+      quiet(one_delta));
+  expect_true(
+      "auto threads: STAN_NUM_THREADS=1 never times the loop or "
+      "starts a team",
+      quiet(pinned_delta));
+  if (stanli_thread_safe()) {
+    // A chain that gets spare cores times its loop: kParForAutoProbes (2)
+    // runs of generated code at least, and at most kParForAutoMaxProbes (16)
+    // per choice, which generated code that arrives late can make two.
+    // Whether it gets them depends on the cores: two chains at once need
+    // 4, a chain alone 2. The C API does not report the cores that the
+    // runtime counts, so this guesses them from the logical CPUs, assuming
+    // at most two per core; a CPU quota or mask below that would break it.
+    const unsigned cpus = std::thread::hardware_concurrency();
+    const auto timed = [](const Counts& c) {
+      return c.auto_probe >= 2 * 2 && c.auto_probe <= 2 * 2 * 16;
+    };
+    for (const Counts* c : {&auto_delta, &default_delta, &sequential_delta})
+      expect_true("auto threads: at most kParForAutoMaxProbes timed runs",
+                  c->auto_probe <= 2 * 2 * 16);
+    if (cpus >= 8)
+      expect_true("auto threads: two chains at once each time the loop",
+                  timed(auto_delta) && timed(default_delta));
+    if (cpus >= 4)
+      expect_true(
+          "auto threads: chains alone time the loop and run it on a "
+          "team (" +
+              std::to_string(sequential_delta.team) + " team, " +
+              std::to_string(sequential_delta.auto_declined) + " declined)",
+          timed(sequential_delta) && sequential_delta.team > 0 &&
+              sequential_delta.auto_declined == 0);
+  } else {
+    expect_true("auto threads: a build without threads never times the loop",
+                quiet(auto_delta) && quiet(sequential_delta));
+  }
 }
 
 void test_reduce_sum_threads() {

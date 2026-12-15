@@ -212,6 +212,10 @@ std::vector<std::vector<double>> run_nuts(Executor& ex, const NutsConfig& cfg,
                                           SamplingReport* report) {
   if (report) *report = SamplingReport{};
   validate_metric_config(cfg, ex.n_params());
+  // Every chain counts while it runs, whether a chain pool, a sequential
+  // run or another sampling call on another thread runs it, so that the
+  // teams of all the chains in this process share the cores (row_threads).
+  const ActiveChainScope running;
   using rng_t = stan::rng_t;
   switch (cfg.metric) {
     case Metric::Unit:
@@ -626,7 +630,6 @@ std::vector<ChainResult> run_nuts_chains(
               }
               progress_ready.notify_one();
             };
-          const ActiveChainScope running;
           run_one(c, one_progress, {});
         }
         {

@@ -70,9 +70,8 @@ ActiveChainScope::ActiveChainScope() {
 ActiveChainScope::~ActiveChainScope() {
   g_active_chains.fetch_sub(1, std::memory_order_relaxed);
 }
-int active_chains() {
-  return std::max(1, g_active_chains.load(std::memory_order_relaxed));
-}
+int active_chains() { return std::max(1, running_chains()); }
+int running_chains() { return g_active_chains.load(std::memory_order_relaxed); }
 
 int row_threads(int team_threads) {
   const int per_chain = std::max(1, performance_cores() / active_chains());

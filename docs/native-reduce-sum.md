@@ -124,18 +124,29 @@ sampling starts, each chain gets spare threads only if all of these hold:
 - the model has at least one outlined `OP_PAR_FOR` loop (so a model whose
   loops are all below 200 us of estimated work never builds a team);
 - `STAN_NUM_THREADS` is not set in the environment;
-- the chains that run at once are fewer than the performance cores.
+- the chains that run at once, counting the chains of other sampling calls in
+  the same process, are fewer than the performance cores.
+
+The performance cores are the physical cores of the fastest kind. On Linux
+they are also capped by the process's CPU mask and by its cgroup CPU quota
+(`cpu.max` in cgroup v2, `cpu.cfs_quota_us` / `cpu.cfs_period_us` in v1), so a
+container limited to 2 CPUs counts 2.
 
 Each chain may then use `performance cores / chains running at once` threads,
 at most 8, so the chains together never use more threads than there are
-cores. Only `OP_PAR_FOR` loops use these threads; `reduce_sum` and row kernels
-run their chunks in order on the chain's own thread. A loop uses the threads
-only after timing its first gradient evaluations on the chain's own thread: two
-runs of generated code (or 16 runs of any kind when no generated code arrives),
-and only if the fastest took at least 200 us. Otherwise the loop stays on the
-chain's thread for the rest of the run and the team's threads never start.
-The timing decides only which thread runs a chunk, never the chunks, so draws
-are the same bits as with `threads_per_chain = 1`.
+cores. Each time a loop dispatches, its team takes no more than the performance
+cores divided by the chains running at that moment in the whole process.
+Only `OP_PAR_FOR` loops use these threads; `reduce_sum` and row kernels run
+their chunks in order on the chain's own thread. A loop uses the threads only
+after timing its first gradient evaluations on the chain's own thread: two runs
+of generated code (or 16 runs of any kind when no generated code arrives), and
+only if the fastest took at least 200 us. Otherwise the loop stays on the
+chain's thread for the rest of the run, the team's threads never start, and
+the later evaluations cost what they cost with `threads_per_chain = 1`. A loop
+that chose the team from interpreted runs alone times itself once more when
+generated code arrives. Each sampling call chooses afresh. The timing decides
+only which thread runs a chunk, never the chunks, so draws are the same bits as
+with `threads_per_chain = 1`.
 
 Set `threads_per_chain = 1` (or `STAN_NUM_THREADS`) to keep every chain on one
 thread, for example when several sampling processes share the machine.
@@ -148,6 +159,8 @@ thread, for example when several sampling processes share the machine.
   in a fixed pairwise order, and chunk gradients accumulate in fixed chunk
   order `0..C-1`. In a thread-safe build, 1 thread per chain and 8 threads per
   chain produce identical bits for log density, gradients, and MCMC draws.
+  Every `OP_PAR_FOR` chunk calls Accelerate on its own thread alone, on a team
+  or on the chain's thread, so `parallel_blas` does not change this.
 - **Deterministic errors:** If one or more chunks throw, all in-flight chunks
   finish and stanli rethrows the error from the lowest failing chunk index. The
   executor remains reusable afterward.

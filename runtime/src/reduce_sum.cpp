@@ -4,13 +4,22 @@
 #include <stanli/stanlir_parfor.hpp>
 #include <stanli/stanlir_runner.hpp>
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <stdexcept>
 
 namespace stanli {
+namespace {
+std::atomic<uint64_t> g_next_context_id{1};
+}  // namespace
+
 // A chain's reduction team is a ParForTeam; the context keeps its public
 // name for the C, Python and R interfaces.
 struct ReduceExecutionContext::Impl {
-  Impl(int n, bool lazy) : threads(n), parfor_only(lazy) {
+  Impl(int n, bool lazy)
+      : threads(n),
+        parfor_only(lazy),
+        id(g_next_context_id.fetch_add(1, std::memory_order_relaxed)) {
     if (n < 1)
       throw std::invalid_argument(
           "parallel team thread count must be positive");
@@ -18,6 +27,7 @@ struct ReduceExecutionContext::Impl {
   }
   int threads;
   bool parfor_only;
+  uint64_t id;
   std::unique_ptr<ir::ParForTeam> team;
 };
 
@@ -28,6 +38,7 @@ ReduceExecutionContext::ReduceExecutionContext(int threads, ParForOnly)
 ReduceExecutionContext::~ReduceExecutionContext() = default;
 int ReduceExecutionContext::threads() const { return impl_->threads; }
 bool ReduceExecutionContext::parfor_only() const { return impl_->parfor_only; }
+uint64_t ReduceExecutionContext::id() const { return impl_->id; }
 bool ReduceExecutionContext::team_started() const {
   return impl_->team != nullptr;
 }

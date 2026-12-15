@@ -2,6 +2,7 @@
 #define STANLI_REDUCE_SUM_HPP
 
 #include <stanli/kernel_types.hpp>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -33,6 +34,10 @@ class ReduceExecutionContext {
   int threads() const;
   // Whether this is a ParForOnly context.
   bool parfor_only() const;
+  // A number that no other context of this process has had. A loop site
+  // keeps its auto choice (parfor_loop.hpp) only for the context that it
+  // made the choice under, and a new context may reuse a freed address.
+  uint64_t id() const;
   // Whether team() has started the threads of a ParForOnly context (always
   // true for the other kind). For tests.
   bool team_started() const;

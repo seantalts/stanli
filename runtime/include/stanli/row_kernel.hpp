@@ -83,9 +83,10 @@ class RowSplitScope {
 // calling thread: below it, waking workers costs more than they save.
 inline constexpr double kRowDispatchMinNs = 200'000;
 
-// While it lives, one more chain of this process is running. The chain
-// pool (nuts.cpp) holds one per running chain, so that chains that finish
-// early leave their cores to the rest.
+// While it lives, one more chain of this process is running. run_nuts
+// (nuts.cpp) holds one for each chain, so that chains that finish early
+// leave their cores to the rest, and chains of separate sampling calls
+// share them.
 class ActiveChainScope {
  public:
   ActiveChainScope();
@@ -95,6 +96,8 @@ class ActiveChainScope {
 };
 // The running chains, at least 1.
 int active_chains();
+// The running chains, possibly 0.
+int running_chains();
 // The threads a row kernel of a chain may use: its team's (threads_per_chain),
 // but no more than the performance cores (dense_blas.hpp) divided between
 // the running chains, and at least 1.

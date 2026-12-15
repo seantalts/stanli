@@ -55,7 +55,10 @@ inline constexpr double kParForAutoMinNs = 200'000.0;
 // runs of generated code, or kParForAutoMaxProbes runs of any engine when
 // no generated code arrives (a build or program without the JIT), since an
 // interpreted run would otherwise make the loop look slower than it
-// becomes.
+// becomes. A site that chose the team from interpreted runs alone times
+// its loop again, once, when generated code arrives. A site keeps its
+// choice only for the context that it chose under, so every sampling call
+// chooses afresh.
 inline constexpr int kParForAutoProbes = 2;
 inline constexpr int kParForAutoMaxProbes = 16;
 
@@ -138,19 +141,20 @@ class ParForScope {
 };
 
 // While it lives, every OP_PAR_FOR site on an auto chain takes `ns` as
-// the measured time of its loop instead of reading the clock, and counts
-// each timed run as a run of generated code. ns <= 0 restores the clock.
-// For tests, which must not depend on the speed of the machine; not for
-// concurrent use.
+// the measured time of its loop instead of reading the clock, and takes
+// `native` as whether the site runs generated code. ns <= 0 restores the
+// clock and the engine. For tests, which must not depend on the speed of
+// the machine or on when the JIT finishes; not for concurrent use.
 class ParForCostScope {
  public:
-  explicit ParForCostScope(double ns);
+  explicit ParForCostScope(double ns, bool native = true);
   ~ParForCostScope();
   ParForCostScope(const ParForCostScope&) = delete;
   ParForCostScope& operator=(const ParForCostScope&) = delete;
 
  private:
   double previous_;
+  bool previous_native_;
 };
 
 // threads_per_chain left on auto: the threads each sampling chain may use,
@@ -196,8 +200,11 @@ struct ParForDispatchCounts {
   int64_t team = 0;
   int64_t serial = 0;
   // Of `serial`: runs on an auto chain that timed the loop before the site
-  // chose (probe), and runs after the site chose to stay serial (declined).
+  // chose (probe).
   int64_t auto_probe = 0;
+  // Choices by a site on an auto chain to stay serial, one per choice. The
+  // runs after such a choice are counted nowhere, so that they cost no more
+  // than the loop itself.
   int64_t auto_declined = 0;
 };
 ParForDispatchCounts parfor_dispatch_counts();
