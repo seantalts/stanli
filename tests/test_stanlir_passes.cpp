@@ -16569,7 +16569,6 @@ void test_extrema_unknown_phase_folds_only_when_phases_agree() {
       {1.0, -0.0, 0.0, 2.0, -0.0, 0.0, 3.0, 4.0, 5.0},
       {1.0, 2.0, 3.0, 4.0, 5.0},
       {3.0, -1.0, 2.0, 7.0, 0.5, -4.0, 6.0}};
-  int declined = 0;
   for (size_t c = 0; c < cases.size(); ++c) {
     const std::vector<double>& values = cases[c];
     const int64_t len = static_cast<int64_t>(values.size());
@@ -16599,7 +16598,6 @@ void test_extrema_unknown_phase_folds_only_when_phases_agree() {
       if (got)
         expect_true(label + ": folds to the agreed value",
                     bits(*got) == bits(scalar));
-      declined += !got;
     }
   }
   // Values without a NaN or a signed-zero tie always fold.
@@ -16649,7 +16647,37 @@ void test_extrema_unknown_phase_folds_only_when_phases_agree() {
       }
     expect_true("some tie of 0.0 and -0.0 makes the packet phases disagree",
                 disagreeing > 0);
-    expect_true("some NaN case has no single phase-free value", declined > 1);
+    // The fixed NaN cases above can be shorter than one packet (AVX-512 has
+    // 8 lanes), so sweep one NaN over an array that is two elements longer
+    // than a packet. The Map oracle shows which placements disagree across
+    // phases; at least one must, and extrema_any_phase must decline each.
+    const int64_t nan_len = std::max<int64_t>(4, packet_size) + 2;
+    int nan_disagreeing = 0;
+    for (int64_t i = 0; i < nan_len; ++i)
+      for (const bool maximum : {false, true}) {
+        std::vector<double> values(nan_len);
+        for (int64_t k = 0; k < nan_len; ++k)
+          values[k] = static_cast<double>(k + 1);
+        values[i] = nan;
+        std::set<uint64_t> results;
+        for (int64_t shift = 0; shift < modulus; ++shift) {
+          alignas(64) double buffer[32];
+          std::copy(values.begin(), values.end(), buffer + shift);
+          const Eigen::Map<const Eigen::VectorXd> mapped(buffer + shift,
+                                                         nan_len);
+          results.insert(bits(maximum ? mapped.maxCoeff() : mapped.minCoeff()));
+        }
+        const bool disagree = results.size() > 1;
+        nan_disagreeing += disagree;
+        if (disagree)
+          expect_true(
+              std::string(maximum ? "max" : "min") + " of " +
+                  std::to_string(nan_len) + " with NaN at " +
+                  std::to_string(i) + ": declined where the phases disagree",
+              !stanli::extrema_any_phase(values.data(), nan_len, maximum));
+      }
+    expect_true("some NaN placement makes the packet phases disagree",
+                nan_disagreeing > 0);
   }
 }
 
