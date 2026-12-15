@@ -9,10 +9,13 @@
 // does so whenever skipping zeros could change the result: IEEE-754 gives
 // 0 * inf = NaN and 0 * NaN = NaN, so a non-finite entry of beta, of B or
 // of the output adjoint makes the kernel take the dense path. The pass never
-// compresses an X that holds a non-finite value. The kernel also takes the
-// dense path when the sparse sums overflow, when a zero sum meets a -0.0
-// adjoint, and when the runner has bound data other than the module's own
-// to an X that the pass read from the module's data.
+// compresses an X that holds a non-finite value. Sums in a different order
+// can overflow where the dense ones do not, or the other way around, so the
+// kernels run only on operands that keep every order finite
+// (kSparseMaxEntry, kSparseMaxOperand). The kernel also takes the dense path
+// when a zero sum meets a -0.0 adjoint, and when the runner has bound data
+// other than the module's own to an X that the pass read from the module's
+// data.
 #ifndef STANLI_SPARSE_DATA_PRODUCT_HPP
 #define STANLI_SPARSE_DATA_PRODUCT_HPP
 
@@ -23,6 +26,14 @@
 namespace stanli {
 
 struct KernelCtx;
+
+// The largest magnitude of an entry of a compressed X, and of a beta, B,
+// output adjoint or starting adjoint that the sparse kernels accept. A sum
+// has at most 2^31 terms (rows * cols fits an int32), so with these bounds
+// every partial sum, in any order, stays below about 2.2e299 and the sparse
+// and dense kernels both give finite results.
+constexpr double kSparseMaxEntry = 1e140;
+constexpr double kSparseMaxOperand = 1e150;
 
 // X in compressed sparse column form: the nonzeros of column j are at
 // positions [col_start[j], col_start[j + 1]) of `row` and `value`, in
@@ -64,8 +75,8 @@ SparseProductLimits sparse_product_limits(int64_t rows, int64_t cols,
                                           int64_t cb);
 
 // X (column-major, rows x cols) compressed, or null when X holds a
-// non-finite value, is too small or too dense for `limits`, or has more
-// entries than an int32 index can name.
+// non-finite value or one above kSparseMaxEntry in magnitude, is too small or
+// too dense for `limits`, or has more entries than an int32 index can name.
 std::shared_ptr<SparseDataMatrix> compress_sparse_data_matrix(
     const double* x, int64_t rows, int64_t cols,
     const SparseProductLimits& limits = {});

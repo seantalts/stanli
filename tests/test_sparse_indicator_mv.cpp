@@ -7,12 +7,16 @@
 // 2. IEEE-754: a NaN or an infinity in beta, B or the output adjoint makes
 //    0 * x a NaN in the dense product; the sparse kernels must give the dense
 //    kernel's bits there. A non-finite X is never compressed. Finite terms
-//    near DBL_MAX that overflow in the sparse order, and a zero sum that
-//    meets a -0.0 adjoint, also give the dense kernel's bits. Empty shapes.
+//    near DBL_MAX that overflow in one order and not the other, in either
+//    direction, and a zero sum that meets a -0.0 adjoint, also give the
+//    dense kernel's bits; operands above the bounds that rule out overflow
+//    go to the dense kernel. Empty shapes.
 // 3. The compression limits.
 // 4. The pass on a StanLIR program, on the interpreter and on native code,
 //    with the High and Core verifiers; data bound with set_data instead of
-//    the module's; and a Stan model compiled end to end.
+//    the module's; and a Stan model compiled end to end, with the IR
+//    verifier on at every stage of its pipeline.
+#include "env_helpers.hpp"
 #include "expect.hpp"
 
 #include <stanli/kernel_types.hpp>
@@ -343,9 +347,10 @@ void check_same_as_dense(const std::string& what, const Matrix& m, int64_t cb,
                           sparse.adj[i], dense.adj[i]);
 }
 
-// Finite terms near DBL_MAX. Adding them in the sparse order overflows,
-// where the dense kernel's blocked order gives a finite value; the sparse
-// kernels then give the dense kernel's bits.
+// Finite terms near DBL_MAX. Adding them in one order overflows where the
+// other order gives a finite value, in either direction between the sparse
+// and the dense kernel. The sparse kernels leave such operands to the dense
+// kernel and so give its bits.
 void test_overflow() {
   const double M = DBL_MAX;
   {
@@ -360,6 +365,14 @@ void test_overflow() {
     b[32] = -M;
     check_same_as_dense("DBL_MAX forward", x, 0, b, filled(8, 1.1),
                         filled(128, 2.0));
+    // Coefficients -M, M, M, -M at the same columns: the dense order
+    // overflows to +inf, where the ascending order gives 0.
+    b[0] = -M;
+    b[16] = M;
+    b[17] = M;
+    b[32] = -M;
+    check_same_as_dense("DBL_MAX forward, dense overflows", x, 0, b,
+                        filled(8, 1.1), filled(128, 2.0));
   }
   {
     // A 128 x 1 0/1 X with ones every 16 rows, under output adjoints
@@ -375,6 +388,84 @@ void test_overflow() {
     check_same_as_dense("DBL_MAX pullback", x, 0, {0.5}, dout, {0.0});
     check_same_as_dense("DBL_MAX pullback, adjoint 3", x, 0, {0.5}, dout,
                         {3.0});
+  }
+  {
+    // A 1024 x 1 0/1 X with ones every 16 rows, under output adjoints
+    // M/4, 0, 0, 2^970, 0, 0, -M/4, 0 and a starting adjoint of M: the dense
+    // kernel gives M, and adding the four partial sums to M gives +inf.
+    Matrix x{"overflow bwd adjoint", 1024, 1, std::vector<double>(1024), true};
+    std::vector<double> dout(1024, 0.0);
+    const double d[8] = {M / 4, 0, 0, std::ldexp(1.0, 970), 0, 0, -M / 4, 0};
+    for (int k = 0; k < 8; ++k) {
+      x.x[(size_t)(16 * k)] = 1.0;
+      dout[(size_t)(16 * k)] = d[k];
+    }
+    check_same_as_dense("DBL_MAX pullback into adjoint M", x, 0, {0.5}, dout,
+                        {M});
+    // Small output adjoints added to a starting adjoint of M, and of -M.
+    check_same_as_dense("small pullback into adjoint M", x, 0, {0.5},
+                        filled(1024, 1.1), {M});
+    check_same_as_dense("small pullback into adjoint -M", x, 0, {0.5},
+                        filled(1024, 1.1), {-M});
+  }
+}
+
+// The bounds that keep every order of adding finite: the sparse kernels run
+// up to kSparseMaxOperand and leave larger operands to the dense kernel,
+// and X compresses up to kSparseMaxEntry.
+void test_operand_bounds() {
+  const double above_operand = std::nextafter(kSparseMaxOperand, kInf);
+  const Matrix m = one_hot(40, 12);
+  const auto s =
+      compress_sparse_data_matrix(m.x.data(), m.rows, m.cols, any_size());
+  expect_true("bounds: compresses", s != nullptr);
+  if (!s) return;
+  for (const double big :
+       {kSparseMaxOperand, -kSparseMaxOperand, above_operand, -above_operand}) {
+    const bool ok = std::fabs(big) <= kSparseMaxOperand;
+    char at_buf[32];
+    std::snprintf(at_buf, sizeof at_buf, "%.17g", big);
+    const std::string at = at_buf;
+    {
+      Call c(m, 0, filled(m.cols, 0.3), filled(m.rows, 1.1));
+      c.b[5] = big;
+      c.ctx.udata = s.get();
+      expect_true("beta " + at + (ok ? " stays sparse" : " goes dense"),
+                  sparse_matvec_forward(c.ctx) == ok);
+    }
+    {
+      Call c(m, 0, filled(m.cols, 0.3), filled(m.rows, 1.1));
+      c.dout[7] = big;
+      c.ctx.udata = s.get();
+      expect_true(
+          "output adjoint " + at + (ok ? " stays sparse" : " goes dense"),
+          sparse_matvec_backward(c.ctx) == ok);
+    }
+    {
+      Call c(m, 0, filled(m.cols, 0.3), filled(m.rows, 1.1));
+      c.adj[3] = big;
+      const std::vector<double> before = c.adj;
+      c.ctx.udata = s.get();
+      expect_true("adjoint " + at + (ok ? " stays sparse" : " goes dense"),
+                  sparse_matvec_backward(c.ctx) == ok);
+      // A pullback that goes dense has written nothing.
+      if (!ok)
+        for (size_t i = 0; i < before.size(); ++i)
+          expect_true("adjoint " + at + " unchanged",
+                      same_bits(c.adj[i], before[i]));
+    }
+  }
+  for (const double e : {kSparseMaxEntry, -kSparseMaxEntry}) {
+    Matrix x = m;
+    x.x[17] = e;
+    expect_true(std::string("an X entry of ") + (e > 0 ? "+" : "-") +
+                    "kSparseMaxEntry compresses",
+                compress_sparse_data_matrix(x.x.data(), x.rows, x.cols,
+                                            any_size()) != nullptr);
+    x.x[17] = std::nextafter(e, e > 0 ? kInf : -kInf);
+    expect_true(
+        "an X entry above the bound stays dense",
+        !compress_sparse_data_matrix(x.x.data(), x.rows, x.cols, any_size()));
   }
 }
 
@@ -403,13 +494,15 @@ void test_signed_zero() {
 
 // Shapes with nothing to add: X with no rows or no columns is never
 // compressed; an X of zeros compresses with no entries and gives the dense
-// kernel's results; B with no columns writes nothing.
+// kernel's results; B with no columns writes nothing. Every pointer is
+// non-null, so the checks of shape are what decide, not the checks for a
+// missing buffer.
 void test_empty_shapes() {
-  const std::vector<double> none;
+  double dummy[1] = {0.0};
   expect_true("X with no rows stays dense",
-              !compress_sparse_data_matrix(none.data(), 0, 40, any_size()));
+              !compress_sparse_data_matrix(dummy, 0, 40, any_size()));
   expect_true("X with no columns stays dense",
-              !compress_sparse_data_matrix(none.data(), 40, 0, any_size()));
+              !compress_sparse_data_matrix(dummy, 40, 0, any_size()));
   Matrix zeros{"all-zero", 64, 32, std::vector<double>(64 * 32, 0.0), true};
   const auto s = compress_sparse_data_matrix(zeros.x.data(), 64, 32, {});
   expect_true("an X of zeros compresses with no entries",
@@ -418,19 +511,20 @@ void test_empty_shapes() {
   check_finite(zeros, 3);
   check_same_as_dense("all-zero matvec", zeros, 0, filled(32, 0.3),
                       filled(64, 1.1), filled(32, 2.0));
-  // B with no columns: OP_GEMM with idata {64, 32, 0}.
+  // B with no columns: OP_GEMM with idata {64, 32, 0}. Each empty buffer
+  // is a distinct non-null address, so the pullback reaches its loops.
   std::vector<int> idata = {64, 32, 0};
-  std::vector<double> b, out, adj, dout;
+  double b[1] = {0.0}, out[1] = {0.0}, adj[1] = {0.0}, dout[1] = {0.0};
   KernelCtx ctx;
   ctx.n_in = 2;
   ctx.idata = idata.data();
   ctx.n_idata = 3;
   ctx.in[0] = {zeros.x.data(), (int64_t)zeros.x.size()};
-  ctx.in[1] = {b.data(), 0};
-  ctx.out = {out.data(), 0};
+  ctx.in[1] = {b, 0};
+  ctx.out = {out, 0};
   ctx.in_adj[0] = {nullptr, (int64_t)zeros.x.size()};
-  ctx.in_adj[1] = {adj.data(), 0};
-  ctx.out_adj_vec = {dout.data(), 0};
+  ctx.in_adj[1] = {adj, 0};
+  ctx.out_adj_vec = {dout, 0};
   ctx.udata = s.get();
   expect_true("B with no columns: sparse forward", sparse_gemm_forward(ctx));
   expect_true("B with no columns: sparse pullback", sparse_gemm_backward(ctx));
@@ -447,6 +541,7 @@ void test_empty_shapes() {
 
 void test_kernels() {
   test_overflow();
+  test_operand_bounds();
   test_signed_zero();
   test_empty_shapes();
   check_aliased(one_hot(40, 40), 3);
@@ -760,10 +855,12 @@ void test_pass_declines() {
 
 #ifdef STANLI_EMBED_STANC
 // 5. A Stan model with a one-hot design matrix, through the embedded stanc3
-// and compile_model's whole pipeline (run under STANLI_VERIFY_IR=1 in CI,
-// which verifies every stage). The product's site must carry X, read from
-// the data; the prepared program must pass the Core verifier; and its lp
-// and gradient must match a direct computation.
+// and compile_model's whole pipeline. main() turns the IR verifier on, so
+// the pipeline checks the High IR right after the pass compresses X
+// (stage "sparse_data_products" in stanlir_pipeline.cpp) and again on entry
+// to reverse AD, and aborts on a violation. The product's site must carry
+// X, read from the data; the prepared program must pass the Core verifier
+// here; and its lp and gradient must match a direct computation.
 void test_compiled_model() {
   const char* code = R"(
 data {
@@ -798,6 +895,7 @@ model {
     json += buf;
   }
   json += "]}";
+  expect_true("sparse_design: the IR verifier is on", ir::verify_ir_enabled());
   const StancResult sr =
       embedded_stanc_compile(code, "sparse_design.stan", nullptr, 0, 0);
   expect_true("sparse_design: stanc: " + sr.error, sr.mir.has_value());
@@ -847,6 +945,10 @@ model {
 }  // namespace
 
 int main() {
+  // Before anything reads it: verify_ir_enabled() caches its answer. This
+  // turns on the checks of each stage in compile_model's pipeline, which
+  // test_compiled_model relies on, whatever the environment of the run.
+  test_setenv("STANLI_VERIFY_IR", "1");
   test_kernels();
   test_limits();
   test_program(one_hot(64, 20), 0);

@@ -9,8 +9,9 @@
 // (Module::data_pool) or constant pool that the product's first operand
 // copies. The site keeps that operand, so the kernels can fall back to the
 // dense product: they do so for a non-finite beta, B or output adjoint,
-// where 0 * inf or 0 * NaN would make the dense result differ, and for an
-// X from the module's data while the runner has other data bound.
+// where 0 * inf or 0 * NaN would make the dense result differ, for operands
+// large enough that the two orders of adding could overflow differently,
+// and for an X from the module's data while the runner has other data bound.
 #include <stanli/debug_switch.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
@@ -56,7 +57,8 @@ std::shared_ptr<SparseDataMatrix> compress_sparse_data_matrix(
   int64_t nnz = 0;
   bool indicator = true;
   for (int64_t i = 0; i < n; ++i) {
-    if (!std::isfinite(x[i])) return nullptr;
+    // False for a NaN and an infinity too.
+    if (!(std::fabs(x[i]) <= kSparseMaxEntry)) return nullptr;
     if (x[i] != 0.0) {
       ++nnz;
       indicator = indicator && x[i] == 1.0;

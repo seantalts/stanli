@@ -273,10 +273,13 @@ y ~ bernoulli(theta); // internally: y[n] == 1 ? log(theta[n]) : log1m(theta[n])
   where the dense product calls BLAS. *Guardrail:* IEEE-754 gives
   `0 * inf = NaN` and `0 * NaN = NaN`, so whenever `beta`, `B` or the
   incoming gradient holds a non-finite value, that call runs the dense
-  product and returns its exact bits. An `X` with a non-finite entry is never
-  compressed. The dense product also runs when the sparse sums overflow to an
-  infinity or a NaN, which a different order of adding can cause near the
-  largest double, when a zero sum meets an adjoint of `-0.0`, and when the
+  product and returns its exact bits. An `X` with a non-finite entry, or an
+  entry above 1e140 in magnitude, is never compressed. Near the largest double
+  a different order of adding can overflow where the dense order does not, or
+  the other way around, so the dense product also runs when `beta`, `B`, the
+  incoming gradient or the gradient it adds to holds a value above 1e150 in
+  magnitude. Below those bounds no order of adding can overflow. The dense
+  product also runs when a zero sum meets an adjoint of `-0.0`, and when the
   program runs on data other than the data it was prepared with.
 - **Common subexpression elimination, or CSE (`pass_cse`):** Reuses an identical
   calculation already computed in an enclosing or earlier scope. Specialized

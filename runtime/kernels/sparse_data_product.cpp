@@ -6,14 +6,16 @@
 // not wait on each other. Neither order is the dense kernel's in general,
 // so on finite inputs the results can differ from it by a few ULP.
 //
-// A different order can also overflow where the dense one does not: with
-// M = DBL_MAX, M + M - M - M is +inf in one order and 0 in another. So a
-// sparse result that is not finite is thrown away and the dense kernel runs
-// instead. The pullback first adds each column into a temporary, so that
-// the adjoint is still unchanged when it falls back. The opposite case, a
-// dense order that overflows where the sparse one does not, keeps the
-// finite sparse result.
-//
+// A different order can also overflow where the other does not: with
+// M = DBL_MAX, M + M - M - M is +inf in one order and 0 in another, in
+// either direction between the two kernels. So the sparse kernels run only
+// on operands that no order can overflow. The pass compresses only an X
+// whose entries are at most kSparseMaxEntry in magnitude, and the kernels
+// leave to the dense kernel any beta, B, output adjoint or starting adjoint
+// above kSparseMaxOperand, along with every NaN and infinity. A sum then has
+// at most rows * cols <= 2^31 terms of at most 1e290 each, and every partial
+// sum in any order stays below about 2.2e299, far from DBL_MAX.
+
 // The sign of a zero sum is the other place where the order shows. It
 // changes the adjoint only when that adjoint is -0.0, since -0.0 + +0.0 is
 // +0.0 and every other adjoint is unchanged by adding a zero of either
@@ -22,7 +24,6 @@
 #include <stanli/sparse_data_product.hpp>
 
 #include <algorithm>
-#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <type_traits>
@@ -31,11 +32,13 @@ namespace stanli {
 
 namespace {
 
-// Whether x[0, n) is free of infinities and NaNs. Written without an early
-// exit so that the compiler vectorizes it.
-bool all_finite(const double* x, int64_t n) {
+// Whether every element of x[0, n) is at most kSparseMaxOperand in
+// magnitude. The comparison is false for a NaN and for an infinity too.
+// Written without an early exit so that the compiler vectorizes it.
+bool all_bounded(const double* x, int64_t n) {
   uint32_t bad = 0;
-  for (int64_t i = 0; i < n; ++i) bad |= !(std::fabs(x[i]) <= DBL_MAX);
+  for (int64_t i = 0; i < n; ++i)
+    bad |= !(std::fabs(x[i]) <= kSparseMaxOperand);
   return bad == 0;
 }
 
@@ -165,12 +168,10 @@ bool sparse_forward(KernelCtx& ctx, int64_t nb) {
   const double* b = ctx.in[1].data;
   double* out = ctx.out.data;
   if (overlap(out, s->rows * nb, b, s->cols * nb) ||
-      !all_finite(b, s->cols * nb))
+      !all_bounded(b, s->cols * nb))
     return false;
   by_blocks<Times>(*s, nb, b, s->cols, out, s->rows);
-  // An overflow that the dense order may not have: the dense kernel
-  // overwrites `out`.
-  return all_finite(out, s->rows * nb);
+  return true;
 }
 
 // The pullback of X times nb columns into the adjoint of B.
@@ -181,17 +182,19 @@ bool sparse_backward(KernelCtx& ctx, int64_t nb) {
   double* adj = ctx.in_adj[1].data;
   if (adj == nullptr) return true;
   if (overlap(adj, s->cols * nb, d, s->rows * nb) ||
-      !all_finite(d, s->rows * nb))
+      !all_bounded(d, s->rows * nb))
     return false;
   const int64_t n = s->cols * nb;
   ScratchMark scratch(ctx_scratch(ctx));
   double* sum = scratch.alloc<double>((size_t)n);
   by_blocks<TransposeTimes>(*s, nb, d, s->rows, sum, s->cols);
-  // Left to the dense kernel, with adj unchanged: a sum that overflowed, and
-  // a zero sum meeting a -0.0 adjoint, whose sign then depends on the order.
+  // Left to the dense kernel, with adj unchanged: a starting adjoint above
+  // kSparseMaxOperand, to which adding the sum could overflow in one order
+  // and not the other, and a zero sum meeting a -0.0 adjoint, whose sign
+  // then depends on the order.
   uint32_t dense = 0;
   for (int64_t i = 0; i < n; ++i)
-    dense |= !(std::fabs(sum[i]) <= DBL_MAX) |
+    dense |= !(std::fabs(adj[i]) <= kSparseMaxOperand) |
              (sum[i] == 0.0 && adj[i] == 0.0 && std::signbit(adj[i]));
   if (dense != 0) return false;
   for (int64_t i = 0; i < n; ++i) adj[i] += sum[i];
