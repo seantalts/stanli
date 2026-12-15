@@ -5,11 +5,12 @@
 // as a dummy-coded or one-hot design matrix, keeps only the positions of its
 // ones, and its products add without multiplying.
 //
-// X is read here, while the program is prepared, from the data or constant
-// that the product's first operand copies. The site keeps that operand, so
-// the kernels can fall back to the dense product: they do so for a
-// non-finite beta, B or output adjoint, where 0 * inf or 0 * NaN would make
-// the dense result differ.
+// X is read here, while the program is prepared, from the module's data
+// (Module::data_pool) or constant pool that the product's first operand
+// copies. The site keeps that operand, so the kernels can fall back to the
+// dense product: they do so for a non-finite beta, B or output adjoint,
+// where 0 * inf or 0 * NaN would make the dense result differ, and for an
+// X from the module's data while the runner has other data bound.
 #include <stanli/debug_switch.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
@@ -43,7 +44,7 @@ SparseProductLimits sparse_product_limits(int64_t rows, int64_t cols,
   return limits;
 }
 
-std::shared_ptr<const SparseDataMatrix> compress_sparse_data_matrix(
+std::shared_ptr<SparseDataMatrix> compress_sparse_data_matrix(
     const double* x, int64_t rows, int64_t cols,
     const SparseProductLimits& limits) {
   if (x == nullptr || rows <= 0 || cols <= 0) return nullptr;
@@ -90,18 +91,21 @@ namespace {
 
 bool env_on(const char* v) { return v && v[0] != '\0' && v[0] != '0'; }
 
-// The values of the data or constant that `v` copies, or null. `v` must be
-// the whole output of an Arg (data) or a Const (pool) op of `len` values.
+// The values of the module data or constant that `v` copies, or null. `v`
+// must be the whole output of an Arg (data) or a Const (pool) op of `len`
+// values. *from_data tells which. Only the module's own data counts: it is
+// what the runner binds unless set_data binds other data, which the kernels
+// see (EvalState::data_rebound).
 const double* data_values(const Module& m, const pass_detail::FnInfo& info,
-                          ValueId v, int64_t len, const double* data,
-                          int64_t data_size) {
+                          ValueId v, int64_t len, bool* from_data) {
   const OpId d = info.def(v);
   if (!d.valid()) return nullptr;
   const Op def = m.op(d);
   if (def.n_out != 1 || m.out(def, 0) != v) return nullptr;
-  if (def.kind == OpKind::Arg && data != nullptr &&
-      (int64_t)def.aux + len <= data_size)
-    return data + def.aux;
+  *from_data = def.kind == OpKind::Arg;
+  if (def.kind == OpKind::Arg &&
+      (int64_t)def.aux + len <= (int64_t)m.data_pool.size())
+    return m.data_pool.data() + def.aux;
   if (def.kind == OpKind::Const &&
       (int64_t)def.aux + len <= (int64_t)m.pool.size())
     return m.pool.data() + def.aux;
@@ -110,16 +114,9 @@ const double* data_values(const Module& m, const pass_detail::FnInfo& info,
 
 }  // namespace
 
-int pass_sparse_data_products(Module& m, uint32_t fn_idx,
-                              const PassOptions& opt) {
+int pass_sparse_data_products(Module& m, uint32_t fn_idx) {
   if (env_on(debug_env("STANLI_DISABLE_SPARSE_PRODUCTS"))) return 0;
   const bool diag = env_on(debug_env("STANLI_SPARSE_PRODUCTS_DIAG"));
-  const double* data = opt.data_ptr;
-  int64_t data_size = opt.data_size;
-  if (data == nullptr && !m.data_pool.empty()) {
-    data = m.data_pool.data();
-    data_size = (int64_t)m.data_pool.size();
-  }
   const pass_detail::FnInfo info =
       pass_detail::analyze(m, fn_idx, /*activity=*/false);
   int changed = 0;
@@ -137,13 +134,15 @@ int pass_sparse_data_products(Module& m, uint32_t fn_idx,
       continue;
     const int64_t rows = site.idata[0], cols = site.idata[1];
     if (rows <= 0 || cols <= 0 || site.in_len[0] != rows * cols) continue;
+    bool from_data = false;
     const double* x =
-        data_values(m, info, m.in(op, 0), rows * cols, data, data_size);
+        data_values(m, info, m.in(op, 0), rows * cols, &from_data);
     if (x == nullptr) continue;
     const int64_t cb = matvec ? 1 : site.idata[2];
-    std::shared_ptr<const SparseDataMatrix> s = compress_sparse_data_matrix(
+    std::shared_ptr<SparseDataMatrix> s = compress_sparse_data_matrix(
         x, rows, cols, sparse_product_limits(rows, cols, cb));
     if (!s) continue;
+    s->from_data = from_data;
     if (diag)
       emit_diagnosticf(
           "[sparse_product] %s rows=%lld cols=%lld nnz=%lld indicator=%d",

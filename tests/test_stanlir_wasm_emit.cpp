@@ -650,6 +650,44 @@ void test_real_stan_models() {
       "rmsb_ormcon_logistic",
       read_file_str("tests/rmsb/rmsb_ormcon_logistic.stan"),
       read_file_str("tests/rmsb/rmsb_ormcon_logistic.json"));
+
+  // 5. A one-hot design matrix: X * beta and X * B call their kernels with
+  // a compressed X as the site's payload (pass_sparse_data_products).
+  std::ostringstream data;
+  data << "{\"N\": 240, \"K\": 12, \"X\": [";
+  for (int r = 0; r < 240; ++r) {
+    data << (r ? ",[" : "[");
+    for (int j = 0; j < 12; ++j)
+      data << (j ? "," : "") << (j == (r * 5) % 11 ? 1 : 0);
+    data << "]";
+  }
+  data << "], \"y\": [";
+  for (int r = 0; r < 240; ++r) data << (r ? "," : "") << std::sin(0.1 * r);
+  data << "], \"Y\": [";
+  for (int r = 0; r < 240; ++r) {
+    data << (r ? ",[" : "[");
+    for (int c = 0; c < 4; ++c) data << (c ? "," : "") << std::cos(0.3 * r + c);
+    data << "]";
+  }
+  data << "]}";
+  const auto sparse = check_compiled_stan_model("sparse_design_products",
+                                                R"(
+      data { int N; int K; matrix[N, K] X; vector[N] y; matrix[N, 4] Y; }
+      parameters { vector[K] beta; matrix[K, 4] B; }
+      model {
+        target += -0.5 * dot_self(y - X * beta);
+        target += -0.5 * sum(square(Y - X * B));
+      }
+      )",
+                                                data.str());
+  int payload_sites = 0;
+  if (sparse)
+    for (const KernelSite& site : sparse->module->sites)
+      payload_sites += (site.opcode == OP_MATVEC || site.opcode == OP_GEMM) &&
+                       site.udata != nullptr;
+  check(payload_sites == 2,
+        "sparse_design_products: both products carry a compressed X (" +
+            std::to_string(payload_sites) + ")");
 }
 #endif
 

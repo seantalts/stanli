@@ -531,12 +531,14 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
 // becomes a call of OP_GATHER.
 int pass_gather_kernels(Module& m, uint32_t fn_idx);
 
-// An OP_MATVEC (X * beta) or OP_GEMM (X * B) call whose X copies a data or
-// constant matrix with few nonzeros gets X in compressed form as its site's
-// udata, so its kernels skip the zeros (sparse_data_product.hpp,
-// stanlir_sparse_mv.cpp). Returns the number of calls changed.
-int pass_sparse_data_products(Module& m, uint32_t fn_idx,
-                              const PassOptions& opt = {});
+// An OP_MATVEC (X * beta) or OP_GEMM (X * B) call whose X copies a matrix
+// of the module's data (Module::data_pool) or constant pool with few
+// nonzeros gets X in compressed form as its site's udata, so its kernels
+// skip the zeros (sparse_data_product.hpp, stanlir_sparse_mv.cpp). It does
+// not read PassOptions::data_ptr: the runner binds the module's data unless
+// set_data binds other data, and the kernels can tell only that apart.
+// Returns the number of calls changed.
+int pass_sparse_data_products(Module& m, uint32_t fn_idx);
 
 struct ModelPasses;  // stanlir_lower_mir.hpp
 

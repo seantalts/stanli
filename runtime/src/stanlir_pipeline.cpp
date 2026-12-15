@@ -212,8 +212,7 @@ class ModelPipeline {
   }
 
   void sparse_data_products() {
-    if (pass_sparse_data_products(m_, fn_, opt_) > 0)
-      stage("sparse_data_products");
+    if (pass_sparse_data_products(m_, fn_) > 0) stage("sparse_data_products");
   }
 
   Module& m_;

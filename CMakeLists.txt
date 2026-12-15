@@ -1820,6 +1820,8 @@ endif()
 stanli_embed_stanc(test_stanlir_wasm_emit)
 # The end-to-end cases of pass_sink_target_add_twosum compile Stan source.
 stanli_embed_stanc(test_stanlir_passes)
+# test_compiled_model compiles a Stan model with a sparse design matrix.
+stanli_embed_stanc(test_sparse_indicator_mv)
 # runtime_range_dot_source compiles Stan source.
 stanli_embed_stanc(test_stanlir_lower)
 # Pure StanLIR IR unit test: links stanli_ir without heavy Stan Math kernels,

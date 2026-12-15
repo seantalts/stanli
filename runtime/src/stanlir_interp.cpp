@@ -7041,6 +7041,7 @@ SiteStorage::SiteStorage(const Module& m) {
 void SiteStorage::bind(const Module& m, IrFrame& frame, EvalState& eval) {
   eval.work = &scratch_;
   frame.data = m.data_pool.empty() ? nullptr : m.data_pool.data();
+  eval.data_rebound = false;
   frame.pool = m.pool.data();
   frame.ctxs = ctxs_.data();
   frame.n_ctxs = (int64_t)ctxs_.size();

@@ -9,7 +9,10 @@
 // does so whenever skipping zeros could change the result: IEEE-754 gives
 // 0 * inf = NaN and 0 * NaN = NaN, so a non-finite entry of beta, of B or
 // of the output adjoint makes the kernel take the dense path. The pass never
-// compresses an X that holds a non-finite value.
+// compresses an X that holds a non-finite value. The kernel also takes the
+// dense path when the sparse sums overflow, when a zero sum meets a -0.0
+// adjoint, and when the runner has bound data other than the module's own
+// to an X that the pass read from the module's data.
 #ifndef STANLI_SPARSE_DATA_PRODUCT_HPP
 #define STANLI_SPARSE_DATA_PRODUCT_HPP
 
@@ -29,6 +32,10 @@ struct SparseDataMatrix {
   int64_t rows = 0;
   int64_t cols = 0;
   bool indicator = false;
+  // X was read from the module's data (an Arg), not from its constant pool.
+  // The kernels use the compressed form only while that data is bound
+  // (EvalState::data_rebound).
+  bool from_data = false;
   std::vector<int32_t> col_start;
   std::vector<int32_t> row;
   std::vector<double> value;
@@ -59,13 +66,14 @@ SparseProductLimits sparse_product_limits(int64_t rows, int64_t cols,
 // X (column-major, rows x cols) compressed, or null when X holds a
 // non-finite value, is too small or too dense for `limits`, or has more
 // entries than an int32 index can name.
-std::shared_ptr<const SparseDataMatrix> compress_sparse_data_matrix(
+std::shared_ptr<SparseDataMatrix> compress_sparse_data_matrix(
     const double* x, int64_t rows, int64_t cols,
     const SparseProductLimits& limits = {});
 
 // The kernels' sparse paths for OP_MATVEC and OP_GEMM, given the site's
-// SparseDataMatrix as ctx.udata. Each returns false, having written
-// nothing, when the dense kernel must run instead.
+// SparseDataMatrix as ctx.udata. Each returns false when the dense kernel
+// must run instead. A pullback that returns false has written nothing; a
+// forward may have written its output, which the dense kernel overwrites.
 bool sparse_matvec_forward(KernelCtx& ctx);
 bool sparse_matvec_backward(KernelCtx& ctx);
 bool sparse_gemm_forward(KernelCtx& ctx);

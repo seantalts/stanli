@@ -4,9 +4,20 @@
 // the column of X, starting from +0.0. The pullback of a matrix-vector
 // product splits each column's sum over four partial sums, so its adds do
 // not wait on each other. Neither order is the dense kernel's in general,
-// so on finite inputs the results can differ from it by a few ULP. Every
-// sum starts from +0.0: a row of X that is all zeros gives +0.0, and a
-// column of X that is all zeros adds +0.0 to its adjoint.
+// so on finite inputs the results can differ from it by a few ULP.
+//
+// A different order can also overflow where the dense one does not: with
+// M = DBL_MAX, M + M - M - M is +inf in one order and 0 in another. So a
+// sparse result that is not finite is thrown away and the dense kernel runs
+// instead. The pullback first adds each column into a temporary, so that
+// the adjoint is still unchanged when it falls back. The opposite case, a
+// dense order that overflows where the sparse one does not, keeps the
+// finite sparse result.
+//
+// The sign of a zero sum is the other place where the order shows. It
+// changes the adjoint only when that adjoint is -0.0, since -0.0 + +0.0 is
+// +0.0 and every other adjoint is unchanged by adding a zero of either
+// sign. The pullback leaves that case to the dense kernel.
 #include <stanli/kernel_types.hpp>
 #include <stanli/sparse_data_product.hpp>
 
@@ -39,11 +50,16 @@ bool overlap(const double* a, int64_t na, const double* b, int64_t nb) {
          b0 < a0 + (std::uintptr_t)na * sizeof(double);
 }
 
+// The site's compressed X, or null when the dense kernel must run. An X that
+// was read from the module's data is stale once the runner binds other data
+// (InterpRunner::set_data), which the caller may also change in place.
 const SparseDataMatrix* sparse_of(const KernelCtx& ctx, int64_t rows,
                                   int64_t cols) {
   const auto* s = static_cast<const SparseDataMatrix*>(ctx.udata);
   if (s == nullptr || ctx.dyn_lengths != 0 || s->rows != rows ||
       s->cols != cols)
+    return nullptr;
+  if (s->from_data && ctx.eval_state != nullptr && ctx.eval_state->data_rebound)
     return nullptr;
   return s;
 }
@@ -73,11 +89,11 @@ void times_block(const SparseDataMatrix& s, const double* b, double* out) {
   }
 }
 
-// adj[:, c] += X' * d[:, c] for the W columns c of d and adj. With W == 1,
+// sum[:, c] = X' * d[:, c] for the W columns c of d and sum. With W == 1,
 // four partial sums keep the adds of one column from waiting on each other.
 template <int W, bool kIndicator>
 void transpose_times_block(const SparseDataMatrix& s, const double* d,
-                           double* adj) {
+                           double* sum) {
   const int32_t* start = s.col_start.data();
   const int32_t* row = s.row.data();
   const double* value = s.value.data();
@@ -86,7 +102,8 @@ void transpose_times_block(const SparseDataMatrix& s, const double* d,
     double acc[kLanes][W] = {};
     int32_t k = start[j];
     const int32_t end = start[j + 1];
-    for (; k + kLanes <= end; k += kLanes)
+    // Written as a difference: k + kLanes could overflow near INT32_MAX.
+    for (; end - k >= kLanes; k += kLanes)
       for (int l = 0; l < kLanes; ++l) {
         const double* dr = d + row[k + l];
         const double v = kIndicator ? 1.0 : value[k + l];
@@ -100,10 +117,10 @@ void transpose_times_block(const SparseDataMatrix& s, const double* d,
         acc[0][c] += kIndicator ? dr[c * s.rows] : v * dr[c * s.rows];
     }
     for (int c = 0; c < W; ++c) {
-      double sum = acc[0][c];
+      double total = acc[0][c];
       if constexpr (kLanes == 4)
-        sum = (acc[0][c] + acc[1][c]) + (acc[2][c] + acc[3][c]);
-      adj[c * s.cols + j] += sum;
+        total = (acc[0][c] + acc[1][c]) + (acc[2][c] + acc[3][c]);
+      sum[c * s.cols + j] = total;
     }
   }
 }
@@ -136,8 +153,8 @@ struct Times {
 };
 template <int W, bool kIndicator>
 struct TransposeTimes {
-  static void run(const SparseDataMatrix& s, const double* d, double* adj) {
-    transpose_times_block<W, kIndicator>(s, d, adj);
+  static void run(const SparseDataMatrix& s, const double* d, double* sum) {
+    transpose_times_block<W, kIndicator>(s, d, sum);
   }
 };
 
@@ -151,7 +168,9 @@ bool sparse_forward(KernelCtx& ctx, int64_t nb) {
       !all_finite(b, s->cols * nb))
     return false;
   by_blocks<Times>(*s, nb, b, s->cols, out, s->rows);
-  return true;
+  // An overflow that the dense order may not have: the dense kernel
+  // overwrites `out`.
+  return all_finite(out, s->rows * nb);
 }
 
 // The pullback of X times nb columns into the adjoint of B.
@@ -164,7 +183,18 @@ bool sparse_backward(KernelCtx& ctx, int64_t nb) {
   if (overlap(adj, s->cols * nb, d, s->rows * nb) ||
       !all_finite(d, s->rows * nb))
     return false;
-  by_blocks<TransposeTimes>(*s, nb, d, s->rows, adj, s->cols);
+  const int64_t n = s->cols * nb;
+  ScratchMark scratch(ctx_scratch(ctx));
+  double* sum = scratch.alloc<double>((size_t)n);
+  by_blocks<TransposeTimes>(*s, nb, d, s->rows, sum, s->cols);
+  // Left to the dense kernel, with adj unchanged: a sum that overflowed, and
+  // a zero sum meeting a -0.0 adjoint, whose sign then depends on the order.
+  uint32_t dense = 0;
+  for (int64_t i = 0; i < n; ++i)
+    dense |= !(std::fabs(sum[i]) <= DBL_MAX) |
+             (sum[i] == 0.0 && adj[i] == 0.0 && std::signbit(adj[i]));
+  if (dense != 0) return false;
+  for (int64_t i = 0; i < n; ++i) adj[i] += sum[i];
   return true;
 }
 

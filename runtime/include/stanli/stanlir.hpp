@@ -1088,6 +1088,8 @@ class InterpRunner {
   void set_data(const double* data) {
     if (data != frame_.data) frame_.ctx_bound = 0;
     frame_.data = data;
+    eval_.data_rebound =
+        data != (m_.data_pool.empty() ? nullptr : m_.data_pool.data());
   }
   void set_print_sink(std::string* sink) { frame_.print_sink = sink; }
 

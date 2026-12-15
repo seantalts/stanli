@@ -6,9 +6,13 @@
 //    all-zero rows and columns, -0.0 in beta).
 // 2. IEEE-754: a NaN or an infinity in beta, B or the output adjoint makes
 //    0 * x a NaN in the dense product; the sparse kernels must give the dense
-//    kernel's bits there. A non-finite X is never compressed.
+//    kernel's bits there. A non-finite X is never compressed. Finite terms
+//    near DBL_MAX that overflow in the sparse order, and a zero sum that
+//    meets a -0.0 adjoint, also give the dense kernel's bits. Empty shapes.
 // 3. The compression limits.
-// 4. The pass on a StanLIR program, on the interpreter and on native code.
+// 4. The pass on a StanLIR program, on the interpreter and on native code,
+//    with the High and Core verifiers; data bound with set_data instead of
+//    the module's; and a Stan model compiled end to end.
 #include "expect.hpp"
 
 #include <stanli/kernel_types.hpp>
@@ -18,7 +22,16 @@
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
+#include <stanli/stanlir_verify.hpp>
+#ifdef STANLI_EMBED_STANC
+#include <stanli/compile.hpp>
+#include <stanli/data.hpp>
+#include <stanli/stanc_result.hpp>
+#include <stanli/stanlir_model_runner.hpp>
+#include <stanli/stanlir_runner.hpp>
+#endif
 
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -306,7 +319,136 @@ void check_aliased(const Matrix& m, int64_t cb) {
                           sparse.adj[i], dense.adj[i]);
 }
 
+// Runs `m` (cb == 0: OP_MATVEC) with the given beta / B, output adjoint and
+// starting adjoint on the dense and the sparse kernel, and requires the
+// same bits from both.
+void check_same_as_dense(const std::string& what, const Matrix& m, int64_t cb,
+                         const std::vector<double>& b,
+                         const std::vector<double>& dout,
+                         const std::vector<double>& adj0) {
+  const auto s =
+      compress_sparse_data_matrix(m.x.data(), m.rows, m.cols, any_size());
+  expect_true(what + " compresses", s != nullptr);
+  if (!s) return;
+  Call dense(m, cb, b, dout), sparse(m, cb, b, dout);
+  dense.adj = adj0;
+  sparse.adj = adj0;
+  dense.run(nullptr);
+  sparse.run(s.get());
+  for (size_t i = 0; i < dense.out.size(); ++i)
+    expect_eq_or_both_nan(what + " out[" + std::to_string(i) + "]",
+                          sparse.out[i], dense.out[i]);
+  for (size_t i = 0; i < dense.adj.size(); ++i)
+    expect_eq_or_both_nan(what + " adj[" + std::to_string(i) + "]",
+                          sparse.adj[i], dense.adj[i]);
+}
+
+// Finite terms near DBL_MAX. Adding them in the sparse order overflows,
+// where the dense kernel's blocked order gives a finite value; the sparse
+// kernels then give the dense kernel's bits.
+void test_overflow() {
+  const double M = DBL_MAX;
+  {
+    // Row 0 of an 8 x 128 0/1 X has ones in columns 0, 16, 17 and 32, with
+    // coefficients M, M, -M, -M: M + M is +inf in ascending order.
+    Matrix x{"overflow fwd", 8, 128, std::vector<double>(8 * 128), true};
+    for (int64_t j : {0, 16, 17, 32}) x.x[(size_t)(j * 8)] = 1.0;
+    std::vector<double> b(128, 0.0);
+    b[0] = M;
+    b[16] = M;
+    b[17] = -M;
+    b[32] = -M;
+    check_same_as_dense("DBL_MAX forward", x, 0, b, filled(8, 1.1),
+                        filled(128, 2.0));
+  }
+  {
+    // A 128 x 1 0/1 X with ones every 16 rows, under output adjoints
+    // M, -M, 0, 0, M, -M, 0, 1: the four partial sums of the pullback are
+    // +inf, -inf, 0 and 1, which add to NaN.
+    Matrix x{"overflow bwd", 128, 1, std::vector<double>(128), true};
+    std::vector<double> dout(128, 0.0);
+    const double d[8] = {M, -M, 0, 0, M, -M, 0, 1};
+    for (int k = 0; k < 8; ++k) {
+      x.x[(size_t)(16 * k)] = 1.0;
+      dout[(size_t)(16 * k)] = d[k];
+    }
+    check_same_as_dense("DBL_MAX pullback", x, 0, {0.5}, dout, {0.0});
+    check_same_as_dense("DBL_MAX pullback, adjoint 3", x, 0, {0.5}, dout,
+                        {3.0});
+  }
+}
+
+// A column of X whose entries are all zeros of one sign, against output
+// adjoints of one sign and a starting adjoint of +0.0 or -0.0. Only a -0.0
+// adjoint can tell the sign of the zero sum, which depends on how the dense
+// kernel starts its sum; the sparse kernels leave that case to it. The case
+// of X all -0.0, output adjoints +1 and adjoint -0.0 is among these.
+void test_signed_zero() {
+  for (const double zero : {0.0, -0.0})
+    for (const double d : {1.0, -1.0})
+      for (const double a0 : {0.0, -0.0})
+        for (const int64_t cb : {0, 2}) {
+          const int64_t nb = cb > 0 ? cb : 1;
+          Matrix x{"zeros", 1024, 1, std::vector<double>(1024, zero), true};
+          const std::string what = std::string("signed zero: X ") +
+                                   (std::signbit(zero) ? "-0" : "+0") +
+                                   ", dout " + (d > 0 ? "+1" : "-1") +
+                                   ", adj " + (std::signbit(a0) ? "-0" : "+0") +
+                                   (cb > 0 ? " gemm" : " matvec");
+          check_same_as_dense(what, x, cb, filled(nb, 0.3),
+                              std::vector<double>((size_t)(1024 * nb), d),
+                              std::vector<double>((size_t)nb, a0));
+        }
+}
+
+// Shapes with nothing to add: X with no rows or no columns is never
+// compressed; an X of zeros compresses with no entries and gives the dense
+// kernel's results; B with no columns writes nothing.
+void test_empty_shapes() {
+  const std::vector<double> none;
+  expect_true("X with no rows stays dense",
+              !compress_sparse_data_matrix(none.data(), 0, 40, any_size()));
+  expect_true("X with no columns stays dense",
+              !compress_sparse_data_matrix(none.data(), 40, 0, any_size()));
+  Matrix zeros{"all-zero", 64, 32, std::vector<double>(64 * 32, 0.0), true};
+  const auto s = compress_sparse_data_matrix(zeros.x.data(), 64, 32, {});
+  expect_true("an X of zeros compresses with no entries",
+              s && s->nnz() == 0 && s->indicator);
+  check_finite(zeros, 0);
+  check_finite(zeros, 3);
+  check_same_as_dense("all-zero matvec", zeros, 0, filled(32, 0.3),
+                      filled(64, 1.1), filled(32, 2.0));
+  // B with no columns: OP_GEMM with idata {64, 32, 0}.
+  std::vector<int> idata = {64, 32, 0};
+  std::vector<double> b, out, adj, dout;
+  KernelCtx ctx;
+  ctx.n_in = 2;
+  ctx.idata = idata.data();
+  ctx.n_idata = 3;
+  ctx.in[0] = {zeros.x.data(), (int64_t)zeros.x.size()};
+  ctx.in[1] = {b.data(), 0};
+  ctx.out = {out.data(), 0};
+  ctx.in_adj[0] = {nullptr, (int64_t)zeros.x.size()};
+  ctx.in_adj[1] = {adj.data(), 0};
+  ctx.out_adj_vec = {dout.data(), 0};
+  ctx.udata = s.get();
+  expect_true("B with no columns: sparse forward", sparse_gemm_forward(ctx));
+  expect_true("B with no columns: sparse pullback", sparse_gemm_backward(ctx));
+  const Matrix g = general(40, 12);
+  const auto sg = compress_sparse_data_matrix(g.x.data(), 40, 12, any_size());
+  idata = {40, 12, 0};
+  ctx.in[0] = {const_cast<double*>(g.x.data()), (int64_t)g.x.size()};
+  ctx.udata = sg.get();
+  expect_true("B with no columns, general X: sparse forward",
+              sparse_gemm_forward(ctx));
+  expect_true("B with no columns, general X: sparse pullback",
+              sparse_gemm_backward(ctx));
+}
+
 void test_kernels() {
+  test_overflow();
+  test_signed_zero();
+  test_empty_shapes();
   check_aliased(one_hot(40, 40), 3);
   check_aliased(general(40, 40), 5);
   check_aliased(one_hot(40, 40), 0);
@@ -421,8 +563,13 @@ std::unique_ptr<Program> program(const Matrix& x, int64_t cb, bool sparse,
   for (int64_t i = 0; i < x.rows * nb; ++i)
     P->m.data_pool.push_back(val(i, 0.9));
   if (sparse) P->rewritten = pass_sparse_data_products(P->m, P->lp);
+  VerifyError err;
+  expect_true("High verifier after the pass: " + err.message,
+              verify_function(P->m, FuncId{P->lp}, IrStage::High, &err));
   P->ad = build_reverse_ad(P->m, P->lp);
   lower_to_core(P->m);
+  expect_true("Core verifier after lowering: " + err.message,
+              verify_module(P->m, IrStage::Core, &err));
   return P;
 }
 
@@ -460,9 +607,11 @@ void test_program(const Matrix& x, int64_t cb) {
   expect_true(what + ": the pass rewrites the call", sparse->rewritten == 1);
   bool attached = false;
   for (const ir::KernelSite& s : sparse->m.sites)
-    attached = attached || ((s.opcode == OP_MATVEC || s.opcode == OP_GEMM) &&
-                            s.udata != nullptr);
-  expect_true(what + ": the site carries X", attached);
+    attached =
+        attached ||
+        ((s.opcode == OP_MATVEC || s.opcode == OP_GEMM) && s.udata != nullptr &&
+         static_cast<const SparseDataMatrix*>(s.udata.get())->from_data);
+  expect_true(what + ": the site carries X, read from the data", attached);
   const std::vector<double> th = filled(x.cols * nb, 0.6);
   std::vector<double> bad = th;
   bad[2] = kNaN;
@@ -543,6 +692,64 @@ void test_program_loop(const Matrix& x, int64_t cb) {
   expect_true(what + ": native gradient has the interpreter's bits", same);
 }
 
+// The pass reads X from the module's data. A runner that set_data binds
+// to other data, and that data changed in place, must give the dense
+// program's bits on that data; binding the module's data again goes back to
+// the sparse path.
+void test_rebound_data(const Matrix& x, int64_t cb, bool native) {
+  const std::string what = std::string("rebound data ") + x.name +
+                           (cb > 0 ? " gemm" : " matvec") +
+                           (native ? " native" : " interp");
+  const int64_t nb = cb > 0 ? cb : 1;
+  const auto dense = program(x, cb, false);
+  const auto sparse = program(x, cb, true);
+  expect_true(what + ": the pass rewrites the call", sparse->rewritten == 1);
+  const std::vector<double> th = filled(x.cols * nb, 0.6);
+  auto make = [&](const Program& P) {
+    auto r = std::make_unique<ir::InterpRunner>(P.m, P.ad, P.lp);
+    if (native) {
+      ir::JitPolicy policy;
+      policy.mode = ir::JitMode::Force;
+      ir::JitEntries e;
+      e.fwd = P.ad.fwd_fn;
+      e.bwd = P.ad.bwd_fn;
+      auto code = ir::JitRunner::compile(P.m, e, policy, what);
+      expect_true(what + " compiles", code && code->compiled());
+      r->set_jit(code);
+    }
+    return r;
+  };
+  auto rs = make(*sparse);
+  auto rd = make(*dense);
+  auto eval = [&](ir::InterpRunner& r) {
+    Grad out;
+    out.lp = r.forward(th.data());
+    out.g.assign(th.size(), 0.0);
+    r.backward(out.g.data());
+    return out;
+  };
+  auto same = [&](const std::string& at, const Grad& got, const Grad& want) {
+    expect_eq(what + " " + at + " lp", got.lp, want.lp);
+    for (size_t k = 0; k < th.size(); ++k)
+      expect_eq(what + " " + at + " grad[" + std::to_string(k) + "]", got.g[k],
+                want.g[k]);
+  };
+  const Grad own = eval(*rs);
+  // Other data of the same layout: X all zeros, the same w.
+  std::vector<double> other = sparse->m.data_pool;
+  std::fill(other.begin(), other.begin() + x.rows * x.cols, 0.0);
+  rs->set_data(other.data());
+  rd->set_data(other.data());
+  const Grad zero_x = eval(*rd);
+  same("all-zero X", eval(*rs), zero_x);
+  expect_true(what + ": all-zero X changes lp", zero_x.lp != own.lp);
+  // The same buffer changed in place: X dense and nonzero.
+  for (int64_t i = 0; i < x.rows * x.cols; ++i) other[(size_t)i] = val(i, 1.7);
+  same("X changed in place", eval(*rs), eval(*rd));
+  rs->set_data(sparse->m.data_pool.data());
+  same("module data bound again", eval(*rs), own);
+}
+
 // A product whose data X holds a NaN keeps its dense site.
 void test_pass_declines() {
   Matrix x = one_hot(64, 20);
@@ -550,6 +757,92 @@ void test_pass_declines() {
   const auto P = program(x, 0, true);
   expect_true("non-finite data X is not rewritten", P->rewritten == 0);
 }
+
+#ifdef STANLI_EMBED_STANC
+// 5. A Stan model with a one-hot design matrix, through the embedded stanc3
+// and compile_model's whole pipeline (run under STANLI_VERIFY_IR=1 in CI,
+// which verifies every stage). The product's site must carry X, read from
+// the data; the prepared program must pass the Core verifier; and its lp
+// and gradient must match a direct computation.
+void test_compiled_model() {
+  const char* code = R"(
+data {
+  int<lower=1> N;
+  int<lower=1> K;
+  matrix[N, K] X;
+  vector[N] y;
+}
+parameters {
+  vector[K] beta;
+}
+model {
+  target += -0.5 * dot_self(y - X * beta);
+}
+)";
+  const Matrix x = one_hot(240, 12);
+  std::string json = "{\"N\": 240, \"K\": 12, \"X\": [";
+  char buf[64];
+  for (int64_t r = 0; r < x.rows; ++r) {
+    json += r ? ",[" : "[";
+    for (int64_t j = 0; j < x.cols; ++j) {
+      json += j ? "," : "";
+      json += x.x[(size_t)(j * x.rows + r)] != 0.0 ? "1" : "0";
+    }
+    json += "]";
+  }
+  json += "], \"y\": [";
+  std::vector<double> y;
+  for (int64_t r = 0; r < x.rows; ++r) {
+    y.push_back(val(r, 0.9));
+    std::snprintf(buf, sizeof buf, "%s%.17g", r ? "," : "", y.back());
+    json += buf;
+  }
+  json += "]}";
+  const StancResult sr =
+      embedded_stanc_compile(code, "sparse_design.stan", nullptr, 0, 0);
+  expect_true("sparse_design: stanc: " + sr.error, sr.mir.has_value());
+  if (!sr.mir) return;
+  CompiledModel cm = compile_model(*sr.mir, DataMap::from_json(json));
+  expect_true("sparse_design: compiled", cm.program.program != nullptr);
+  if (!cm.program.program) return;
+  const ir::Module& m = *cm.program.program->module;
+  int sparse_sites = 0;
+  for (const ir::KernelSite& site : m.sites)
+    if (site.opcode == OP_MATVEC && site.udata != nullptr) {
+      const auto* sx = static_cast<const SparseDataMatrix*>(site.udata.get());
+      expect_true("sparse_design: X read from the data", sx->from_data);
+      expect_true("sparse_design: X compressed as 0/1",
+                  sx->indicator && sx->nnz() == x.rows);
+      ++sparse_sites;
+    }
+  expect_true("sparse_design: the pass compressed X", sparse_sites >= 1);
+  ir::VerifyError err;
+  expect_true("sparse_design: Core verifier: " + err.message,
+              ir::verify_module(m, ir::IrStage::Core, &err));
+  Executor ex(std::move(cm.program));
+  const std::vector<double> beta = filled(x.cols, 0.6);
+  for (size_t k = 0; k < beta.size(); ++k) ex.params_data()[k] = beta[k];
+  std::vector<double> g(beta.size(), 0.0);
+  const double lp = ex.gradient(g.data());
+  // lp = -0.5 * sum_r (y_r - beta[col_r])^2; d lp / d beta_j sums the
+  // residuals of the rows whose one is in column j.
+  double want_lp = 0.0, scale = 0.0;
+  std::vector<double> want_g(beta.size(), 0.0), g_scale(beta.size(), 0.0);
+  for (int64_t r = 0; r < x.rows; ++r)
+    for (int64_t j = 0; j < x.cols; ++j)
+      if (x.x[(size_t)(j * x.rows + r)] != 0.0) {
+        const double e = y[(size_t)r] - beta[(size_t)j];
+        want_lp -= 0.5 * e * e;
+        scale += 0.5 * e * e;
+        want_g[(size_t)j] += e;
+        g_scale[(size_t)j] += std::fabs(e);
+      }
+  expect_ulp_of("sparse_design lp", lp, want_lp, scale, 8);
+  for (size_t j = 0; j < beta.size(); ++j)
+    expect_ulp_of("sparse_design grad[" + std::to_string(j) + "]", g[j],
+                  want_g[j], g_scale[j], 8);
+}
+#endif
 
 }  // namespace
 
@@ -564,5 +857,13 @@ int main() {
   test_program_loop(general(48, 48, 9), 0);
   test_program_loop(multi_hot(48, 48), 4);
   test_pass_declines();
+  for (const bool native : {false, true}) {
+    if (native && !ir::jit_available()) continue;
+    test_rebound_data(one_hot(64, 20), 0, native);
+    test_rebound_data(general(64, 20), 6, native);
+  }
+#ifdef STANLI_EMBED_STANC
+  test_compiled_model();
+#endif
   return finish("test_sparse_indicator_mv");
 }

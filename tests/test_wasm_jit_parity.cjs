@@ -72,6 +72,27 @@ if (typeof portableCompile !== "function")
 
 const INLINE = [
   {
+    // A one-hot design matrix: pass_sparse_data_products compresses X, so
+    // both products call their kernels with a site payload, which the
+    // WebAssembly JIT reaches through its general kernel callout.
+    name: "sparse_design_products",
+    code: `data { int N; int K; matrix[N, K] X; vector[N] y; matrix[N, 4] Y; }
+parameters { vector[K] beta; matrix[K, 4] B; }
+model {
+  target += -0.5 * dot_self(y - X * beta);
+  target += -0.5 * sum(square(Y - X * B));
+}`,
+    data: {
+      N: 240,
+      K: 12,
+      X: Array.from({ length: 240 }, (_, r) =>
+        Array.from({ length: 12 }, (_, j) => (j === (r * 5) % 11 ? 1 : 0))),
+      y: Array.from({ length: 240 }, (_, r) => Math.sin(0.9 + 0.731 * r)),
+      Y: Array.from({ length: 240 }, (_, r) =>
+        Array.from({ length: 4 }, (_, c) => Math.cos(0.3 * r + c))),
+    },
+  },
+  {
     name: "scalar_math",
     code: `parameters { real a; real b; }
 model {
