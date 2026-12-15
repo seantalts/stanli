@@ -132,6 +132,14 @@ def point_header(line):
     return None
 
 
+def one_line(s):
+    """`s` as one line, the way one_line in tools/check_protocol.hpp prints
+    an error under --points: trailing newlines and spaces dropped, and each
+    inner line break replaced by " | "."""
+    s = s.rstrip("\r\n ")
+    return re.sub(r"\r\n|\n|\r", " | ", s)
+
+
 def parse_status(out):
     """Fields of the final machine-readable result line, or [].
 
@@ -187,10 +195,11 @@ def split_points(out):
     """Split `--points` output of stanli_check or ref_driver per point.
 
     Returns {point: text} in the order the points ran, where text is
-    exactly what `--point k` would have printed. A failure that precedes
-    every point (COMPILE_FAIL, DATA_FAIL) leaves the result empty; read it
-    with parse_status on the whole output. Only an exact `POINT k` line
-    opens a block, and only for a point not seen yet. So a model print
+    exactly what `--point k` would have printed after the prelude (see
+    prelude). A failure that precedes every point (COMPILE_FAIL, DATA_FAIL)
+    leaves the result empty; read it with parse_status on the whole output.
+    Only an exact `POINT k` line opens a block, and only for a point not
+    seen yet. So a model print
     that repeats the header of a point already seen stays inside the
     current block. A print of `POINT k` for a point not seen yet still
     opens a new block; the parser cannot tell that line from a real
@@ -205,6 +214,17 @@ def split_points(out):
         elif current is not None:
             blocks[current] += line
     return blocks
+
+
+def prelude(out):
+    """What `--points` output prints before its first `POINT k` line: the
+    model's transformed data print output, which a `--point k` run prints
+    ahead of its result. split_points leaves it out of every block."""
+    lines = out.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        if _POINT_HEADER.fullmatch(line.rstrip("\r\n")):
+            return "".join(lines[:i])
+    return out
 
 
 def point_results(out):

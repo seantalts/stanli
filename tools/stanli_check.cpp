@@ -8,6 +8,16 @@
 // Used by tools/corpus.py to build the coverage scoreboard, and by the
 // reference harness to compare against CmdStan at the same point.
 //
+// --points N,N,... evaluates several points after one compile. What the
+// model prints in transformed data comes once, before the first point. Each
+// point's lines follow a `POINT k` line and are what `--point k` prints after
+// that, except that an error message is joined onto one line
+// (check_protocol.hpp one_line). Every point runs inside its own try/catch,
+// starts from the same parameter vector and write_array RNG seed as a
+// separate run, and gets its own status record, so a point that throws does
+// not hide the next one. The exit status is 0 once the model compiled; read
+// the per-point results.
+//
 // --status-json PATH writes what the run found out as JSON lines, one
 // record each, flushed as written: a "compile" record, then a "point"
 // record per evaluated point. tools/check_status.py documents the fields
@@ -53,6 +63,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -588,8 +599,12 @@ int main(int argc, char** argv) {
     return 0;
   }
 
+  // Under --points the executors are built once, at the first point, and
+  // reused. A build that threw is kept as the exception itself, so every
+  // later point rethrows the same type and message that a separate
+  // --point run would report, not a runtime_error copy of it.
   std::unique_ptr<stanli::Executor> ex_store, wex_store;
-  std::string ex_error, wex_error;
+  std::exception_ptr ex_error, wex_error;
   auto eval_at = [&](int variant, bool multi) -> int {
     const auto msg = [multi](const std::string& s) {
       return multi ? one_line(s) : s;
@@ -597,11 +612,11 @@ int main(int argc, char** argv) {
     Json record = {{"record", "point"}, {"point", variant}};
     try {
       if (!ex_store) {
-        if (!ex_error.empty()) throw std::runtime_error(ex_error);
+        if (ex_error) std::rethrow_exception(ex_error);
         try {
           ex_store = std::make_unique<stanli::Executor>(std::move(cm.program));
-        } catch (const std::exception& e) {
-          ex_error = e.what();
+        } catch (const std::exception&) {
+          ex_error = std::current_exception();
           ex_store.reset();
           throw;
         }
@@ -666,12 +681,12 @@ int main(int argc, char** argv) {
       } else {
         try {
           if (!wex_store) {
-            if (!wex_error.empty()) throw std::runtime_error(wex_error);
+            if (wex_error) std::rethrow_exception(wex_error);
             try {
               wex_store = std::make_unique<stanli::Executor>(
                   std::move(cm.write_array->program));
-            } catch (const std::exception& e) {
-              wex_error = e.what();
+            } catch (const std::exception&) {
+              wex_error = std::current_exception();
               wex_store.reset();
               throw;
             }

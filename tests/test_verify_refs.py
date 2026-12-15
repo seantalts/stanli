@@ -67,19 +67,43 @@ def stub(tmp, body, wa=True):
     demands one, so the stub emits a row too. Cases about the row itself
     pass wa=False and write their own. It writes a compile record with no
     interpreted parts to the --status-json file before `body` runs.
+
+    `--points 0,1,2` runs `body` once per point after a `POINT k` line, as
+    stanli_check does, and then adds a point record per point to the
+    status file. A body that exits or kills itself ends the whole run, the
+    way a crash at one point ends a real batch. Every run appends its
+    arguments to the file `calls` beside the stub (calls()).
     """
     path = pathlib.Path(tmp) / "stanli_check_stub.sh"
     row = ('if [ -n "$wa" ]; then echo "WANAMES a"; echo "WAVALS 1"; fi\n'
            if wa else "")
-    path.write_text("#!/bin/sh\npoint=0\nwa=\nstatus=/dev/null\n"
+    path.write_text("#!/bin/sh\npoint=0\npoints=\nwa=\nstatus=/dev/null\n"
+                    f'echo "$*" >> "{pathlib.Path(tmp) / "calls"}"\n'
                     'while [ $# -gt 0 ]; do\n'
                     '  [ "$1" = --point ] && point=$2\n'
+                    '  [ "$1" = --points ] && points=$2\n'
                     '  [ "$1" = --wa-values ] && wa=1\n'
                     '  [ "$1" = --status-json ] && status=$2\n'
                     '  shift\n'
-                    "done\n" + compiled() + row + body + "\n")
+                    "done\n" + compiled() +
+                    'if [ -z "$points" ]; then\n' + row + body + "\n"
+                    "else\n"
+                    'records=""\n'
+                    'for point in $(echo "$points" | tr , " "); do\n'
+                    '  echo "POINT $point"\n' + row + body + "\n"
+                    '  records="$records{\\"record\\": \\"point\\", '
+                    '\\"point\\": $point, \\"ok\\": true}\n"\n'
+                    "done\n"
+                    'printf "$records" >> "$status"\n'
+                    "fi\n")
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
     return path
+
+
+def calls(tmp):
+    """The argument lists the stub in `tmp` ran with, in order."""
+    log = pathlib.Path(tmp) / "calls"
+    return log.read_text().splitlines() if log.exists() else []
 
 
 class StatusLineTest(unittest.TestCase):
@@ -491,6 +515,182 @@ class CheckModelPointsTest(unittest.TestCase):
         for gap in KNOWN_GAPS.values():
             self.assertIn(gap.excuses, (verify_refs.WRITE_ARRAY,
                                         verify_refs.WHOLE_MODEL))
+
+
+class BatchedPointsTest(unittest.TestCase):
+    """replay_model evaluates all of a model's points in one
+    `stanli_check --points` run, and falls back to a run per point whenever
+    that run cannot answer for every point the way separate runs would."""
+
+    def replay(self, body, ref=REF, timeout=60, single=False):
+        """(check_model's result, the stub's argument lists)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {verify_refs.SINGLE_POINT_ENV: "1" if single else ""}
+            with unittest.mock.patch.dict(verify_refs.os.environ, env):
+                result = check_model(MODEL, ref, REPO / "nonexistent-pdb",
+                                     stub(tmp, body), pathlib.Path(tmp),
+                                     timeout, 1e-9)
+            return result, calls(tmp)
+
+    def assert_lossless(self, body, ref=REF, timeout=60):
+        """The batched replay returns exactly what the replay with a run
+        per point returns: status, deviations, detail and notes."""
+        batched, _ = self.replay(body, ref, timeout)
+        alone, runs = self.replay(body, ref, timeout, single=True)
+        self.assertEqual(batched, alone)
+        self.assertFalse(any("--points" in run for run in runs))
+        return batched
+
+    @staticmethod
+    def kinds(runs):
+        return [("batch " + run.split("--points ")[1].split()[0]
+                 if "--points" in run
+                 else "point " + run.split("--point ")[1].split()[0])
+                for run in runs]
+
+    def test_one_run_answers_every_point(self):
+        result, runs = self.replay('echo "OK -3.5 1 -2"')
+        self.assertEqual(result[1], "OK")
+        self.assertEqual(self.kinds(runs), ["batch 0,1,2"])
+        self.assertIn("--wa-values", runs[0])
+
+    def test_the_environment_switch_runs_each_point_alone(self):
+        result, runs = self.replay('echo "OK -3.5 1 -2"', single=True)
+        self.assertEqual(result[1], "OK")
+        self.assertEqual(self.kinds(runs), ["point 0", "point 1", "point 2"])
+
+    def test_values_a_rejection_and_a_nan_row_in_one_run(self):
+        # Point 0 has values, point 1 is a rejection that CmdStan records
+        # and stanli reports as EVAL_FAIL, point 2 is the all-nan spelling
+        # of a rejection. One run settles all three.
+        ref = {"primary": 0, "points": {"0": VALUES, "1": {}, "2": {}}}
+        body = ('case $point in 1) echo "EVAL_FAIL out of support";;\n'
+                '2) echo "OK nan nan nan";;\n*) echo "OK -3.5 1 -2";; esac')
+        result, runs = self.replay(body, ref)
+        self.assertEqual(result[1], "OK")
+        self.assertEqual(self.kinds(runs), ["batch 0,1,2"])
+        self.assertEqual(self.assert_lossless(body, ref), result)
+
+    def test_a_point_with_no_values_wanted_does_not_see_the_row(self):
+        # The run asks for the write_array row because point 0 wants it;
+        # points 1 and 2 would not have asked, so their blocks lose it.
+        # What transformed data printed leads every point's output, as it
+        # leads every separate run's; a row printed there stays.
+        out = ("WAVALS printed by the model\n"
+               "POINT 0\nWANAMES a\nWAVALS 1\nOK -3.5 1 -2\n"
+               "POINT 1\nWANAMES a\nWAVALS 1\nEVAL_FAIL no\n"
+               "POINT 2\nWANAMES a\nWAVALS 1\nEVAL_FAIL no\n")
+        proc = subprocess.CompletedProcess([], 0, out, "")
+        status = check_status.CheckStatus(
+            compile={"record": "compile", "ok": True},
+            points={k: {"record": "point", "point": k, "ok": True}
+                    for k in POINTS})
+        with unittest.mock.patch.object(
+                verify_refs, "run_check",
+                return_value=(proc, status)) as run:
+            ran = verify_refs.batch_points(
+                "m.stan", "d.json", "check", {0: VALUES, 1: {}, 2: {}}, 60)
+        self.assertEqual(run.call_args[0][0][3:],
+                         ["--points", "0,1,2", "--wa-values"])
+        head = "WAVALS printed by the model\n"
+        self.assertEqual(ran[0][0].stdout,
+                         head + "WANAMES a\nWAVALS 1\nOK -3.5 1 -2\n")
+        self.assertEqual(ran[1][0].stdout, head + "EVAL_FAIL no\n")
+        self.assertEqual(ran[2][1].points, {2: status.points[2]})
+        self.assertIs(ran[2][1].compile, status.compile)
+
+    def test_a_crash_in_the_batch_reruns_every_point_alone(self):
+        body = ('if [ "$point" = 2 ]; then kill -SEGV $$; fi\n'
+                'echo "OK -3.5 1 -2"')
+        result, runs = self.replay(body)
+        self.assertEqual(result[1], "CRASH")
+        self.assertIn("point 2", result[5])
+        self.assertIn("signal 11", result[5])
+        self.assertEqual(self.kinds(runs),
+                         ["batch 0,1,2", "point 0", "point 1", "point 2"])
+        self.assertEqual(self.assert_lossless(body), result)
+
+    def test_a_timeout_in_the_batch_reruns_every_point_alone(self):
+        # The batch gets the per-point timeout, so a point that times out
+        # alone cannot pass inside it, and the timeout is still attributed
+        # to its point.
+        body = ('if [ "$point" = 1 ]; then exec sleep 5; fi\n'
+                'echo "OK -3.5 1 -2"')
+        result, runs = self.replay(body, timeout=1)
+        self.assertEqual(result[1], "TIMEOUT")
+        self.assertEqual(result[5], "point 1")
+        self.assertEqual(self.kinds(runs),
+                         ["batch 0,1,2", "point 0", "point 1"])
+        self.assertEqual(self.assert_lossless(body, timeout=1), result)
+
+    def test_a_nonzero_exit_reruns_every_point_alone(self):
+        body = ('if [ "$point" = 1 ]; then echo "OK -3.5 1 -2"; exit 3; fi\n'
+                'echo "OK -3.5 1 -2"')
+        result, runs = self.replay(body)
+        self.assertEqual(self.kinds(runs),
+                         ["batch 0,1,2", "point 0", "point 1", "point 2"])
+        self.assertEqual(self.assert_lossless(body), result)
+
+    def test_missing_point_records_rerun_every_point_alone(self):
+        # Every block printed, but the run stopped before it wrote its point
+        # records: nothing says the values on stdout are the whole story.
+        body = ('echo "OK -3.5 1 -2"\n'
+                'if [ -n "$points" ] && [ "$point" = 2 ]; then exit 0; fi')
+        result, runs = self.replay(body)
+        self.assertEqual(result[1], "OK")
+        self.assertEqual(self.kinds(runs),
+                         ["batch 0,1,2", "point 0", "point 1", "point 2"])
+
+    def test_a_missing_block_reruns_every_point_alone(self):
+        stdout = "POINT 0\nOK -3.5 1 -2\nPOINT 2\nOK -3.5 1 -2\n"
+        proc = subprocess.CompletedProcess([], 0, stdout, "")
+        status = check_status.CheckStatus(
+            compile={"record": "compile", "ok": True},
+            points={k: {"record": "point", "point": k, "ok": True}
+                    for k in POINTS})
+        with unittest.mock.patch.object(verify_refs, "run_check",
+                                        return_value=(proc, status)):
+            self.assertEqual(verify_refs.batch_points(
+                "m.stan", "d.json", "check", {k: VALUES for k in POINTS},
+                60), {})
+
+    def test_a_compile_failure_reruns_every_point_alone(self):
+        body = 'echo "COMPILE_FAIL no MIR"'
+        result, runs = self.replay(body)
+        self.assertEqual(result[1], "RUN_FAIL")
+        self.assertEqual(self.kinds(runs), ["batch 0,1,2", "point 0"])
+        self.assertEqual(self.assert_lossless(body), result)
+
+    def test_an_unexpected_rejection_reruns_only_its_point(self):
+        # stanli refuses a point that CmdStan evaluated. The batch cannot
+        # say what the separate run's exit status and stderr would have
+        # been, so that point runs alone and its detail is unchanged.
+        body = ('if [ "$point" = 1 ]; then echo "warning at $point" >&2\n'
+                '  echo "EVAL_FAIL x is above 0.05"\n'
+                '  if [ -z "$points" ]; then exit 1; fi\n'
+                'else echo "OK -3.5 1 -2"; fi')
+        result, runs = self.replay(body)
+        self.assertEqual(result[1], "RUN_FAIL")
+        self.assertEqual(result[5], "point 1: EVAL_FAIL x is | warning at 1")
+        self.assertEqual(self.kinds(runs), ["batch 0,1,2", "point 1"])
+        self.assertEqual(self.assert_lossless(body), result)
+
+    def test_scored_failures_match_runs_alone(self):
+        for body in ('if [ "$point" = 1 ]; then echo "OK -3.5 1 -2.5"; '
+                     'else echo "OK -3.5 1 -2"; fi',
+                     'echo "mother = $point"\necho "OK -3.5 1 -2"',
+                     'echo "OK -3.5 1"',
+                     compiled(["generated quantities"])
+                     + 'echo "OK -3.5 1 -2"'):
+            with self.subTest(body=body):
+                self.assert_lossless(body)
+
+    def test_a_quarantined_point_still_runs_alone(self):
+        with unittest.mock.patch.dict(verify_refs.QUARANTINED,
+                                      {(MODEL, 1): "a test"}):
+            result, runs = self.replay('echo "OK -3.5 1 -2"')
+        self.assertEqual(result[1], "OK")
+        self.assertEqual(self.kinds(runs), ["batch 0,2", "point 1"])
 
 
 class PairDevTest(unittest.TestCase):

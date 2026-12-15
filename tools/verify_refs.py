@@ -19,7 +19,11 @@ recompute, dropped tape links) sits many orders of magnitude above it,
 and honest cross-libm drift sits well below.
 
 Every model is evaluated at all three deterministic points, and every
-point carries its own recorded reference; see POINTS below.
+point carries its own recorded reference; see POINTS below. One
+`stanli_check --points` run compiles the model once and evaluates them
+all; a point that run cannot answer for, or a run that crashed or timed
+out, is run again on its own (batch_points). STANLI_VERIFY_SINGLE_POINT=1
+runs every point on its own.
 
 Usage: tools/verify_refs.py PDB_DIR [--check BIN] [--max-rel X]
                             [--jobs N] [--timeout S] [model ...]
@@ -751,6 +755,73 @@ def run_check(cmd, timeout=None):
         pathlib.Path(path).unlink(missing_ok=True)
 
 
+# STANLI_VERIFY_SINGLE_POINT=1 runs every point in a stanli_check process
+# of its own, as the replay did before batch_points, to time or bisect it.
+SINGLE_POINT_ENV = "STANLI_VERIFY_SINGLE_POINT"
+
+
+def batch_points(stan, dj, check_bin, wanted, timeout, args=(), no_wa=False):
+    """{point: (process, CheckStatus)} from ONE `stanli_check --points` run.
+
+    wanted maps each point to the reference recorded there, and args and
+    no_wa are as in check_point. The model is compiled once instead of
+    once per point, which is most of the cost of a replay. Each result
+    reads exactly as a separate `--point k` run of the same command would:
+
+      * stdout is what the run printed before any point (the model's
+        transformed data prints, check_status.prelude), then point k's
+        block, without the WANAMES/WAVALS lines when that point would not
+        have asked for them (--wa-values goes on the run when any point
+        needs it, and only changes what is printed);
+      * the status holds the compile record and point k's record;
+      * stderr is empty and the exit status 0. Neither can be attributed
+        to one point, which is why only a point that check_point would
+        pass without reading them is answered here (batch_settles).
+
+    A point missing from the result runs alone through check_point, which
+    is what keeps a failure's detail -- its exit status, signal and last
+    line of stderr -- the same as before. A run that times out, exits
+    nonzero, failed to compile, or lacks a block or a status record for
+    any point is not trusted at all: every point runs alone. The run gets
+    the per-point timeout, since it does all that any one point's run does
+    and more, so a point that would time out alone cannot pass here.
+    """
+    want_wa = {k: "values" in pt and not no_wa for k, pt in wanted.items()}
+    points = list(wanted)
+    cmd = ([str(check_bin), str(stan), str(dj),
+            "--points", ",".join(str(k) for k in points)]
+           + [str(a) for a in args]
+           + (["--wa-values"] if any(want_wa.values()) else []))
+    try:
+        proc, status = run_check(cmd, timeout)
+    except subprocess.TimeoutExpired:
+        return {}
+    blocks = check_status.split_points(proc.stdout)
+    if (proc.returncode != 0 or not (status.compile or {}).get("ok")
+            or list(blocks) != points or set(status.points) != set(points)):
+        return {}
+    ran, head = {}, check_status.prelude(proc.stdout)
+    for k in points:
+        text = blocks[k]
+        if not want_wa[k]:
+            text = "".join(line for line in text.splitlines(keepends=True)
+                           if not line.startswith(("WANAMES", "WAVALS")))
+        single = subprocess.CompletedProcess(cmd, 0, head + text, "")
+        if batch_settles(wanted[k], single):
+            ran[k] = (single, check_status.CheckStatus(
+                compile=status.compile, points={k: status.points[k]}))
+    return ran
+
+
+def batch_settles(pt, proc):
+    """Can check_point score this point from its batch block alone? Yes
+    for an OK line, and for a rejection where the reference records one;
+    any other result fails the point, and its detail needs the process
+    of a run of its own."""
+    kind = parse_status(proc.stdout)[:1]
+    return kind == ["OK"] or (kind == ["EVAL_FAIL"] and "values" not in pt)
+
+
 def corpus_models(pdb, wanted=(), contains="", excluded=()):
     """Unique shared-corpus (model, data-name) pairs."""
     wanted, excluded = set(wanted), set(excluded)
@@ -1010,8 +1081,11 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
                 strict=False, opts=None, floored=None,
                 notes=None, wa_gap=False, truth=None, truth_measured=None,
                 failed=None, truth_platform=None, max_rel=WA_MAX_REL,
-                lp_info=None):
+                lp_info=None, ran=None):
     """Replay one recorded point. (status, worst, worst_ulp, n, detail).
+
+    ran, when given, is the (process, CheckStatus) of this point from
+    batch_points, scored instead of running stanli_check again.
 
     The values that fail the true-value gate, or an INDEPENDENT_VALUES
     check, do not stop the replay of the point. Each one is added to the
@@ -1054,10 +1128,13 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
     want_wa = "values" in pt and not no_wa
     if want_wa:
         cmd.append("--wa-values")
-    try:
-        proc, status = run_check(cmd, timeout)
-    except subprocess.TimeoutExpired:
-        return ("TIMEOUT", 0.0, 0, 0, f"point {point}")
+    if ran is not None:
+        proc, status = ran
+    else:
+        try:
+            proc, status = run_check(cmd, timeout)
+        except subprocess.TimeoutExpired:
+            return ("TIMEOUT", 0.0, 0, 0, f"point {point}")
     got = parse_status(proc.stdout)
     kind = got[0] if got else ""
     if "values" not in pt:
@@ -1339,6 +1416,16 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
             detail += "\n    " + gate_detail(failures)
         return (model, status, worst, worst_ulp, total, detail, notes)
 
+    # Every referenced point is evaluated by one stanli_check run, which
+    # compiles the model once (batch_points). A point that run cannot
+    # settle runs alone below, exactly as it did before batching.
+    referenced = {point: ref["points"][str(point)] for point in POINTS
+                  if str(point) in ref["points"]
+                  and (model, point) not in QUARANTINED}
+    batched = {}
+    if referenced and not os.environ.get(SINGLE_POINT_ENV, "").strip("0"):
+        batched = batch_points(stan, dj, check_bin, referenced, timeout,
+                               opts.args if opts else (), no_wa)
     done = {}
     if opts:
         # One dict per point: the workers would race on a shared one.
@@ -1346,15 +1433,14 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
         with concurrent.futures.ThreadPoolExecutor(len(POINTS)) as pool:
             done = {point: pool.submit(
                         check_point, model, stan, dj, check_bin, point,
-                        ref["points"][str(point)], timeout, no_wa, strict,
+                        pt, timeout, no_wa, strict,
                         opts, floored=floored[point], notes=notes,
                         wa_gap=wa_gap, truth=truth,
                         truth_measured=point_truth[point],
                         failed=point_failed[point],
                         truth_platform=truth_platform, max_rel=max_rel,
-                        lp_info=point_lp[point])
-                    for point in POINTS if str(point) in ref["points"]
-                    and (model, point) not in QUARANTINED}
+                        lp_info=point_lp[point], ran=batched.get(point))
+                    for point, pt in referenced.items()}
     for point in POINTS:
         pt = ref["points"].get(str(point))
         if (model, point) in QUARANTINED:
@@ -1388,7 +1474,8 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
                 opts, floored=floored[point], notes=notes,
                 wa_gap=wa_gap, truth=truth, truth_measured=truth_measured,
                 failed=point_failed[point], truth_platform=truth_platform,
-                max_rel=max_rel, lp_info=point_lp[point])
+                max_rel=max_rel, lp_info=point_lp[point],
+                ran=batched.get(point))
         total += n
         failures += point_failed[point]
         if status != "OK":
