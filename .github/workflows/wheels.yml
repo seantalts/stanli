@@ -2079,7 +2079,10 @@ jobs:
       # A pull request runs every test except the signature_refs models, plus
       # the 10 of them labeled signature_refs_smoke. The full set of 74
       # signature models still runs on pull requests in the manylinux build,
-      # and here after merge. Pushes and manual runs run every test.
+      # and here after merge. Pushes and manual runs run every test. ctest
+      # treats a label as a regular expression, so the anchors keep
+      # signature_refs from also matching signature_refs_smoke or any other
+      # label that contains it.
       - name: Tests
         env:
           SIGNATURE_SMOKE_ONLY: ${{ github.event_name == 'pull_request' }}
@@ -2094,9 +2097,9 @@ jobs:
             ctest --test-dir build-rel --timeout 600 -N "$@" | tr -d '\r' |
               sed -n 's/^Total Tests: //p'
           }
-          smoke=$(count -L signature_refs_smoke)
-          signatures=$(count -L signature_refs)
-          rest=$(count -LE signature_refs)
+          smoke=$(count -L '^signature_refs_smoke$')
+          signatures=$(count -L '^signature_refs$')
+          rest=$(count -LE '^signature_refs$')
           echo "Pull request: $rest tests outside signature_refs, and $smoke of the $signatures signature_refs models (label signature_refs_smoke)."
           echo "The other signature_refs models run in the manylinux build and on win_amd64 after merge."
           test "$smoke" = 10
@@ -2105,9 +2108,9 @@ jobs:
           # step reads, holds the larger run.
           status=0
           ctest --test-dir build-rel --timeout 600 --parallel 4 --output-on-failure \
-            --no-tests=error -L signature_refs_smoke || status=1
+            --no-tests=error -L '^signature_refs_smoke$' || status=1
           ctest --test-dir build-rel --timeout 600 --parallel 4 --output-on-failure \
-            --no-tests=error -LE signature_refs || status=1
+            --no-tests=error -LE '^signature_refs$' || status=1
           exit "$status"
 
       # ctest hides the output of a passing test. These lines give the distance

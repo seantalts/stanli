@@ -984,8 +984,11 @@ cover scalar and vectorized builtins, matrix functions (Cholesky, eigen, QR,
 `quad_form`), CDFs, LPDFs, LPMFs, GLMs and multivariate densities. The job
 logs the counts that it runs. `tests/test_ci_policy.py` checks the stems
 against the committed manifests and checks what they cover, and CMake fails
-at configure time when a listed stem has no model. To run the same subset
-locally, use `ctest -L signature_refs_smoke`.
+at configure time when a listed stem has no model. The test also checks that
+no other CMake test carries a `signature_refs` label, so the pull request run
+leaves out exactly the other 64 signature models. CTest reads a label as a
+regular expression, so the job anchors both filters. To run the same subset
+locally, use `ctest -L '^signature_refs_smoke$'`.
 
 CTest runs `container_flow`, `cmdstan_replay` and `oncobayes2` a second time
 with the O1 passes of the MIR fixtures. Those passes inline functions, as
@@ -1058,7 +1061,7 @@ To run the post-merge jobs on a branch, use
 | check | compares | against | when | cannot see |
 | --- | --- | --- | --- | --- |
 | [installed clients](#installed-clients) | the built wheel, R package and BridgeStan transport | API tests and R ecosystem consumers. A skip fails | PR: wheel on Linux x86-64 and Windows x64, R on Linux. Post-merge: wheel on macOS and Linux aarch64, R ecosystem subset on macOS arm64 and Windows x64 | the R suite with a runtime on macOS and Windows |
-| browser runtime | `tests/test_wasm.cjs`, `tests/test_wasm_smoke.cjs` and `tests/test_wasm_jit_parity.cjs` in the `wasm (browser build)` job: compile, evaluate and sample Eight Schools through the browser build. `tests/test_worker_diagnostics.cjs` in the Pages deploy: the same through its worker. `tests/test_worker_progress.cjs`: the worker reports live progress by elapsed time, with a clock that the test controls | expected values and API behavior | `wasm (browser build)`: PRs with a full build, and pushes to `main`. The worker tests and the Pages deploy: pushes to `main` only. `test_wasm.cjs` again on release tags | the worker on pull requests, and nightly runs |
+| browser runtime | in the `wasm (browser build)` job: `tests/test_wasm.cjs` compiles Eight Schools from source, evaluates a gradient and samples it; `tests/test_wasm_smoke.cjs` compiles, evaluates and samples a wider set of models; `tests/test_wasm_jit_parity.cjs` compares the interpreter with the JIT. In the Pages deploy: `tests/test_worker_diagnostics.cjs` compiles, samples and diagnoses a two-parameter normal model through the worker, and `tests/test_worker_progress.cjs` checks that the worker reports live progress by elapsed time, with a clock that the test controls | expected values and API behavior | `wasm (browser build)`: PRs with a full build, pushes to `main` and manual runs on any branch. The worker tests and the Pages deploy: pushes to `main` only. The packaged browser smoke (`test_wasm.cjs` on the npm package): `v*` and `npm-v*` tags | the worker on pull requests, and nightly runs |
 | demo page logic | `tests/test_web_table.cjs`: how the results table sorts and filters, with the functions taken from `web/index.html`. `tests/test_web_group_plots.cjs`: which summary plot a container gets (caterpillar or heatmap), with its quantiles, pages, layouts, color scales and hover text, from `web/group_plots.mjs`, including values near the largest finite double; and, on a stand-in DOM, how closing a parent or pressing Enter changes the selected group plot. `tests/test_worker_abort.cjs`: an `AbortSignal` stops a call and the worker pool recovers, with stand-in workers | expected orders, counts and rejections | every pull request (static checks) | the page in a real browser |
 | webR load | the WebAssembly side module | webR's loader and the C API symbols | post-merge | the R package flow |
 | downstream `stanr` | `stanr` built against this runtime, its backend tests | its own expectations | on demand only | other R consumers |

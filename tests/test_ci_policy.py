@@ -271,6 +271,53 @@ class CiPolicyTest(unittest.TestCase):
             with self.subTest(suffix=suffix):
                 self.assertTrue(any(name.endswith(suffix) for name in functions))
 
+    def test_only_signature_models_carry_a_signature_refs_label(self):
+        """The pull request win_amd64 run skips the tests labeled exactly
+        signature_refs and then runs the smoke subset, so it omits exactly
+        the 64 signature models outside that subset. That holds only if
+        nothing but the signature model loop names a signature_refs label."""
+        text = (ROOT / "CMakeLists.txt").read_text()
+        start = text.index("set(STANLI_SIGNATURE_SMOKE_MODELS")
+        loop = text.index("foreach(STANLI_SIGNATURE_STEM IN LISTS _stanli_signature_stems)")
+        end = text.index("endforeach()", loop) + len("endforeach()")
+        block = text[loop:end]
+        self.assertIn('add_test(NAME ${STANLI_SIGNATURE_TEST}', block)
+        self.assertIn('set(STANLI_SIGNATURE_TEST "signature_refs_${STANLI_SIGNATURE_STEM}")', block)
+        self.assertIn("set(STANLI_SIGNATURE_LABELS signature_refs)", block)
+        self.assertIn("list(APPEND STANLI_SIGNATURE_LABELS signature_refs_smoke)", block)
+        self.assertIn('set_tests_properties(${STANLI_SIGNATURE_TEST} PROPERTIES\n'
+                      '      LABELS "${STANLI_SIGNATURE_LABELS}")', block)
+
+        def code(source):
+            """The CMake source without comments or message() calls. Quoted
+            strings stay, because a LABELS list is often quoted."""
+            source = re.sub(r"#[^\n]*", "", source)
+            return re.sub(r'message\((?:[^()"]|"(?:[^"\\]|\\.)*")*\)', "", source)
+
+        files = subprocess.run(["git", "ls-files", "*CMakeLists.txt", "*.cmake"],
+                               cwd=ROOT, capture_output=True, text=True,
+                               check=True).stdout.split()
+        files = [f for f in files if not f.startswith("deps/")]
+        self.assertIn("CMakeLists.txt", files)
+        for name in files:
+            source = (ROOT / name).read_text()
+            if name == "CMakeLists.txt":
+                source = source[:start] + source[end:]
+            with self.subTest(file=name):
+                stray = [line.strip() for line in code(source).splitlines()
+                         if re.search(r"signature_refs|STANLI_SIGNATURE_(LABELS|TEST)\b",
+                                      line)]
+                self.assertEqual(stray, [])
+
+        # The loop adds one test for each committed signature model, and the
+        # smoke subset is 10 of them, so the omitted set is the other 64.
+        models = self.signature_manifests()
+        smoke = set(self.signature_smoke_models())
+        self.assertEqual(len(models), 74)
+        self.assertEqual(len(smoke), 10)
+        self.assertLessEqual(smoke, set(models))
+        self.assertEqual(len(set(models) - smoke), 64)
+
     def run_windows_tests(self, event, fail=""):
         """Run the win_amd64 Tests step with a fake ctest, which ends its
         lines with CRLF like the native one; return its status and the ctest
@@ -286,9 +333,9 @@ class CiPolicyTest(unittest.TestCase):
 case " $* " in
   *" -N "*)
     case " $* " in
-      *" -L signature_refs_smoke "*) n={smoke} ;;
-      *" -L signature_refs "*) n=74 ;;
-      *" -LE signature_refs "*) n=300 ;;
+      *" -L ^signature_refs_smoke$ "*) n={smoke} ;;
+      *" -L ^signature_refs$ "*) n=74 ;;
+      *" -LE ^signature_refs$ "*) n=300 ;;
       *) n=374 ;;
     esac
     printf 'Total Tests: %s\r\n' "$n"; exit 0 ;;
@@ -322,11 +369,14 @@ case " $* " in *" $FAIL "*) exit 8 ;; esac
         self.assertIn("300 tests outside signature_refs, and 10 of the 74 "
                       "signature_refs models", result.stdout)
         self.assertEqual(len(calls), 2)
-        self.assertRegex(calls[0], r"--no-tests=error -L signature_refs_smoke$")
-        self.assertRegex(calls[1], r"--no-tests=error -LE signature_refs$")
+        # ctest matches a label as a regular expression, so each filter is
+        # anchored: -LE signature_refs would also skip any test whose label
+        # only contains that text.
+        self.assertRegex(calls[0], r"--no-tests=error -L \^signature_refs_smoke\$$")
+        self.assertRegex(calls[1], r"--no-tests=error -LE \^signature_refs\$$")
         # A failure in the smoke subset still runs the rest, and either
         # failure fails the step.
-        for label in ("signature_refs_smoke", "signature_refs"):
+        for label in ("^signature_refs_smoke$", "^signature_refs$"):
             with self.subTest(fail=label):
                 result, calls = self.run_windows_tests("pull_request", fail=label)
                 self.assertNotEqual(result.returncode, 0)
