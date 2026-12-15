@@ -7476,7 +7476,8 @@ std::optional<Val> Lowerer::function_body(const mir::FunDef& f,
 // program's EXTREMA_RANGE does for var and int operands; its reverse rule
 // sends the adjoint to that element. A data container reduces with the
 // grouping of its source layout, and is refused when that is unknown. Known
-// values of an array literal whose phase depends on its allocation fold
+// values of a new std::vector (an array literal, or a call such as head
+// that returns a real array) whose phase depends on its allocation fold
 // only if every phase gives the same result.
 Val Lowerer::extrema(const mir::Expr& e, const mir::ExtremaCall& call) {
   const bool maximum = call.kind == mir::ExtremaKind::Max;
@@ -7516,9 +7517,9 @@ Val Lowerer::extrema(const mir::Expr& e, const mir::ExtremaCall& call) {
   const bool active = autodiff(e.args[0]);
   SumGrouping grouping = SumGrouping::InOrder;
   int64_t phase = 0;
-  const ExpressionLayout layout =
-      integer || active ? ExpressionLayout::scalar()
-                        : mir::source_expression_layout(e.args[0]);
+  const ExpressionLayout layout = integer || active
+                                      ? ExpressionLayout::scalar()
+                                      : mir::extrema_layout(e.args[0], a.len);
   if (layout.known()) {
     std::tie(grouping, phase) = sum_grouping(layout);
     phase %= extrema_phase_modulus();
@@ -7527,10 +7528,12 @@ Val Lowerer::extrema(const mir::Expr& e, const mir::ExtremaCall& call) {
     // Known values fold with the law that the Reduce op below would apply
     // at run time, so a NaN or a tie of +0 and -0 gives the same result as
     // when the values arrive in a loop. Integers, and other values without
-    // a known layout, fold in ascending order. An array literal whose
-    // packet phase depends on its allocation folds only when the ascending
-    // order and every packet phase agree, and is refused otherwise.
-    if (!integer && !active && mir::allocation_phased_literal(e.args[0])) {
+    // a known layout, fold in ascending order. A new std::vector (an array
+    // literal, or head, sort_asc and other calls that return a real array)
+    // whose packet phase depends on its allocation folds only when the
+    // ascending order and every packet phase agree, and is refused
+    // otherwise.
+    if (!integer && !active && mir::allocation_phased(e.args[0], a.len)) {
       if (const std::optional<double> r =
               extrema_any_phase(a.kv.data(), (int64_t)a.kv.size(), maximum))
         return known_scalar(*r, false);

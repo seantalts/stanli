@@ -41,6 +41,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <typeinfo>
@@ -16608,12 +16609,46 @@ void test_extrema_unknown_phase_folds_only_when_phases_agree() {
                   stanli::extrema_any_phase(cases[c].data(),
                                             (int64_t)cases[c].size(), maximum)
                       .has_value());
-  // With packets, the review's cases do disagree, so the test exercises the
-  // decline.
+  // With packets, some tie of 0.0 and -0.0 must make the phases disagree,
+  // so the test exercises the decline. The array has one packet or more at
+  // any packet width (2 lanes for NEON, 4 for AVX, 8 for AVX-512), and the
+  // Map oracle shows which placements disagree; extrema_any_phase must
+  // decline each of them.
   if (modulus > 1) {
-    const std::vector<double>& zeros = cases[0];
-    expect_true("1.0 / min({1, 0, -0, 1}) has no single phase-free value",
-                !stanli::extrema_any_phase(zeros.data(), 4, false));
+    constexpr int64_t packet_size =
+        Eigen::internal::packet_traits<double>::size;
+    const int64_t len = std::max<int64_t>(4, packet_size);
+    int disagreeing = 0;
+    for (int64_t i = 0; i < len; ++i)
+      for (int64_t j = 0; j < len; ++j) {
+        if (i == j) continue;
+        std::vector<double> zeros(len, 1.0);
+        zeros[i] = 0.0;
+        zeros[j] = -0.0;
+        for (const bool maximum : {false, true}) {
+          if (maximum)
+            for (double& x : zeros) x = -x;
+          std::set<uint64_t> results;
+          for (int64_t shift = 0; shift < modulus; ++shift) {
+            alignas(64) double buffer[32];
+            std::copy(zeros.begin(), zeros.end(), buffer + shift);
+            const Eigen::Map<const Eigen::VectorXd> mapped(buffer + shift, len);
+            results.insert(
+                bits(maximum ? mapped.maxCoeff() : mapped.minCoeff()));
+          }
+          const bool disagree = results.size() > 1;
+          disagreeing += disagree;
+          const std::string label = std::string(maximum ? "max" : "min") +
+                                    " of " + std::to_string(len) +
+                                    " with 0.0 at " + std::to_string(i) +
+                                    " and -0.0 at " + std::to_string(j);
+          if (disagree)
+            expect_true(label + ": declined where the phases disagree",
+                        !stanli::extrema_any_phase(zeros.data(), len, maximum));
+        }
+      }
+    expect_true("some tie of 0.0 and -0.0 makes the packet phases disagree",
+                disagreeing > 0);
     expect_true("some NaN case has no single phase-free value", declined > 1);
   }
 }
@@ -16634,25 +16669,87 @@ void test_literal_extrema_fold_matches_loop() {
   // Math's result depends on the allocation. stanli then folds the literal
   // only if every phase gives the same value, and refuses it otherwise;
   // test_extrema_unknown_phase_folds_only_when_phases_agree covers that.
-  // Other containers without a known layout still fold in ascending order
-  // on every target: a signed-zero tie in transformed data compiles.
+  //
+  // A Stan Math call that returns a real array (head, tail, segment,
+  // append_array, sort_asc) returns a new std::vector, so its max and min
+  // have the layout of an array literal of the same length. Under NEON,
+  // 1.0 / min(head({1.0, 0.0, -0.0, 1.0}, 4)) once folded in ascending
+  // order to +Inf, while the bare literal gave Stan Math's -Inf. Each case
+  // runs in the model block (the lowerer) and in transformed data (the MIR
+  // interpreter). Where a new std::vector of 4 has a known layout, both
+  // give Stan Math's value of the same call. Otherwise both fold only to a
+  // value that every packet phase gives, and are refused for the packet
+  // phase otherwise. segment of an array copies from element 2 into a new
+  // std::vector, so its packets start at the copy, not at offset 1 of the
+  // literal; under NEON these values give +Inf at offset 1 and -Inf at 0.
   {
-    const StancResult sr =
-        embedded_stanc_compile(R"(
-data { int N; vector[N] x; }
-transformed data { real v = 1.0 / min(sort_asc(x)); }
-parameters { real mu; }
-model { target += mu * (v > 0 ? 1 : -1); }
-)",
-                               "sorted_extrema.stan", nullptr, 0, 0);
-    if (!sr.mir) throw std::runtime_error("sorted_extrema: " + sr.error);
-    CompiledModel cm = compile_model(
-        *sr.mir, DataMap::from_json("{\"N\": 4, \"x\": [1, 0, -0.0, 1]}"), 1);
-    Executor ex(std::move(cm.program));
-    ex.params_data()[0] = 1.0;
-    double g = 0.0;
-    (void)ex.gradient(&g);
-    expect_true("min(sort_asc) with a signed-zero tie folds", std::abs(g) == 1);
+    const std::vector<double> four{1.0, 0.0, -0.0, 1.0};
+    const std::vector<double> five{1.0, 1.0, 0.0, -0.0, 1.0};
+    struct Case {
+      std::string expr;
+      std::vector<double> value;  // the std::vector that Stan Math reduces
+      bool data = false;          // reads x, whose values the model lacks
+    };
+    const std::vector<Case> cases = {
+        {"{1.0, 0.0, -0.0, 1.0}", four},
+        {"head({1.0, 0.0, -0.0, 1.0}, 4)", stan::math::head(four, 4)},
+        {"tail({1.0, 1.0, 0.0, -0.0, 1.0}, 4)", stan::math::tail(five, 4)},
+        {"segment({1.0, -0.0, 0.0, 1.0, 1.0}, 2, 4)",
+         stan::math::segment(std::vector<double>{1.0, -0.0, 0.0, 1.0, 1.0}, 2,
+                             4)},
+        {"append_array({1.0, 0.0}, {-0.0, 1.0})",
+         stan::math::append_array(std::vector<double>{1.0, 0.0},
+                                  std::vector<double>{-0.0, 1.0})},
+        {"sort_asc(x)", stan::math::sort_asc(four), true}};
+    const bool known = stanli::new_std_vector_layout(4).known();
+    for (const Case& c : cases) {
+      // Stan Math's value of the call: one value where the layout is known,
+      // and otherwise the value that every phase gives, if there is one.
+      std::optional<double> want;
+      if (known)
+        want = 1.0 / stan::math::min(std::vector<double>(c.value));
+      else if (const std::optional<double> m = stanli::extrema_any_phase(
+                   c.value.data(), (int64_t)c.value.size(), false))
+        want = 1.0 / *m;
+      for (const bool td : {false, true}) {
+        // In the model block, x has no known values, so without a known
+        // layout the lowerer refuses the reduction whatever the values are.
+        const bool unknown_grouping = !known && c.data && !td;
+        const std::string refusal = unknown_grouping
+                                        ? "expression grouping is not native"
+                                        : "packet phase";
+        const std::string label = "1.0 / min(" + c.expr + ") in " +
+                                  (td ? "transformed data" : "the model");
+        const std::string v = "real v = 1.0 / min(" + c.expr + ");\n";
+        const std::string source =
+            "data { array[4] real x; }\n" +
+            (td ? "transformed data { " + v + "}\n" : std::string()) +
+            "parameters { real mu; }\nmodel {\n" + (td ? "" : v) +
+            "target += mu * (is_inf(v) ? (v > 0 ? 1 : -1) : 0);\n}\n";
+        const StancResult sr = embedded_stanc_compile(
+            source.c_str(), "owning_extrema.stan", nullptr, 0, 0);
+        if (!sr.mir) throw std::runtime_error(label + ": " + sr.error);
+        try {
+          CompiledModel cm = compile_model(
+              *sr.mir, DataMap::from_json("{\"x\": [1, 0, -0.0, 1]}"), 1);
+          Executor ex(std::move(cm.program));
+          ex.params_data()[0] = 1.0;
+          double g = 0.0;
+          (void)ex.gradient(&g);
+          expect_true(label + ": folds only to a value Stan Math gives",
+                      want.has_value() && !unknown_grouping);
+          if (want)
+            expect_eq(label + ": the sign of Stan Math's infinity", g,
+                      *want > 0 ? 1.0 : -1.0);
+        } catch (const std::exception& e) {
+          expect_true(
+              label + ": refused only for '" + refusal + "', got '" + e.what() +
+                  "'",
+              (!want || unknown_grouping) &&
+                  std::string(e.what()).find(refusal) != std::string::npos);
+        }
+      }
+    }
   }
   const std::vector<double> literal{0.0, nan, 2.0, 3.0};
   if (!stanli::new_std_vector_layout(4).known()) {

@@ -3316,7 +3316,8 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
                    : double(-std::numeric_limits<double>::infinity())};
         return r;
       }
-      const ExpressionLayout layout = mir::source_expression_layout(e.args[0]);
+      const int64_t len = static_cast<int64_t>(a.r.size());
+      const ExpressionLayout layout = mir::extrema_layout(e.args[0], len);
       if (layout.kind == ExpressionLayout::Kind::Direct &&
           layout.element_offset != 0) {
         r.r = {extrema_phased(a.r.data(), static_cast<int64_t>(a.r.size()),
@@ -3324,9 +3325,9 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
                               native.kind == mir::ExtremaKind::Max)};
         return r;
       }
-      if (mir::allocation_phased_literal(e.args[0])) {
-        // Stan Math's result can depend on where the storage lands (an
-        // array literal under AVX). Give it only when the ascending order
+      if (mir::allocation_phased(e.args[0], len)) {
+        // Stan Math's result can depend on where the storage lands (a new
+        // std::vector under AVX). Give it only when the ascending order
         // and every packet phase agree, and otherwise decline, as the
         // graph lowering does.
         const std::optional<double> m =

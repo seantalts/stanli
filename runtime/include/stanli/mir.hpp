@@ -331,14 +331,19 @@ inline bool source_binary_elementwise(const std::string& name) {
          name == "elt_divide" || name == "plus";
 }
 
-// True for an array literal whose packet phase depends on where operator new
-// places its storage (new_std_vector_layout is unknown). Stan Math's max and
-// min of it can then differ from run to run when the values hold a NaN or a
-// tie of +0 and -0.
-inline bool allocation_phased_literal(const Expr& e) {
-  return e.kind == Expr::FunApp && e.fn_lib == Expr::Lib::Internal &&
-         e.name == "FnMakeArray" && reduction_container(e) &&
-         !new_std_vector_layout(static_cast<int64_t>(e.args.size())).known();
+// True for an expression whose value is a new std::vector<double> (or a new
+// std::vector<int>, for an array literal): an array literal, or a Stan Math
+// call that returns a real array, such as head, tail, segment, rep_array,
+// sort_asc, reverse, append_array or exp of an array. Stan Math returns each
+// of these by value, so only operator new places its storage, as for an
+// array literal. That holds even where the same call on a vector returns a
+// view (segment, head, reverse).
+inline bool new_std_vector(const Expr& e) {
+  if (e.kind != Expr::FunApp) return false;
+  if (e.fn_lib == Expr::Lib::Internal)
+    return e.name == "FnMakeArray" && reduction_container(e);
+  return e.fn_lib == Expr::Lib::StanLib && e.unsized.depth == 1 &&
+         e.unsized.leaf == UnsizedLeaf::Real;
 }
 
 // Conservative source-level counterpart of Lowering::Val::layout for the MIR
@@ -357,9 +362,12 @@ inline ExpressionLayout source_expression_layout(const Expr& e) {
   if (e.kind == Expr::FunApp && e.fn_lib == Expr::Lib::Internal &&
       e.name == "FnMakeRowVec" && reduction_container(e))
     return ExpressionLayout::direct();
-  if (e.kind == Expr::FunApp && e.fn_lib == Expr::Lib::Internal &&
-      e.name == "FnMakeArray" && reduction_container(e))
-    return new_std_vector_layout(static_cast<int64_t>(e.args.size()));
+  // A call that returns a new std::vector has a length that is not known
+  // here. Its layout is then known only if every start is packet aligned.
+  if (new_std_vector(e))
+    return new_std_vector_layout(e.name == "FnMakeArray"
+                                     ? static_cast<int64_t>(e.args.size())
+                                     : std::numeric_limits<int64_t>::max());
   if (is_matrix_row_value(e)) return ExpressionLayout::scalar();
   if (e.kind == Expr::Indexed && reduction_container(e) && !e.args.empty()) {
     const Expr& base = e.args[0];
@@ -445,6 +453,23 @@ inline ExpressionLayout source_expression_layout(const Expr& e) {
                                           all_packet_access);
   }
   return ExpressionLayout::unknown();
+}
+
+// The layout that Stan Math's max and min see for an argument of `n`
+// elements. The lowerer and the MIR interpreter both call this with the
+// length that they evaluated, so a new std::vector gets the same layout in
+// both.
+inline ExpressionLayout extrema_layout(const Expr& e, int64_t n) {
+  return new_std_vector(e) ? new_std_vector_layout(n)
+                           : source_expression_layout(e);
+}
+
+// True for a new std::vector of `n` elements whose packet phase depends on
+// where operator new places its storage (new_std_vector_layout is unknown).
+// Stan Math's max and min of it can then differ from run to run when the
+// values hold a NaN or a tie of +0 and -0.
+inline bool allocation_phased(const Expr& e, int64_t n) {
+  return new_std_vector(e) && !new_std_vector_layout(n).known();
 }
 
 // min/max is overloaded across scalars, arrays, matrices, and Eigen
