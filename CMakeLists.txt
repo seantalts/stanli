@@ -2299,10 +2299,34 @@ if(Python3_Interpreter_FOUND)
     # large stdlib-inlined density signature models under ASan -O1 -g1.
     set(STANLI_SIGNATURE_TIMEOUT_ARGS --timeout 580)
   endif()
+  # A fixed subset of the signature models also carries the label
+  # signature_refs_smoke. The win_amd64 job runs only this subset on pull
+  # requests and all of the models after merge. Between them, the ten
+  # models cover scalar and vectorized builtins, matrix functions (Cholesky,
+  # eigen, QR, quad_form), CDFs, LPDFs, LPMFs, GLMs and multivariate
+  # densities. tests/test_ci_policy.py checks these stems against the
+  # committed manifests.
+  set(STANLI_SIGNATURE_SMOKE_MODELS
+      builtin_signatures_01 builtin_signatures_05 builtin_signatures_06
+      builtin_signatures_19 builtin_signatures_30
+      density_signatures_01 density_signatures_04 density_signatures_14
+      density_signatures_16 density_signatures_38)
+  set(_stanli_signature_stems)
   foreach(STANLI_SIGNATURE_MODEL IN LISTS STANLI_BUILTIN_SIGNATURE_MODELS
           STANLI_DENSITY_SIGNATURE_MODELS)
     get_filename_component(STANLI_SIGNATURE_STEM
                            "${STANLI_SIGNATURE_MODEL}" NAME_WE)
+    list(APPEND _stanli_signature_stems ${STANLI_SIGNATURE_STEM})
+  endforeach()
+  foreach(_stanli_smoke_stem IN LISTS STANLI_SIGNATURE_SMOKE_MODELS)
+    if(NOT _stanli_smoke_stem IN_LIST _stanli_signature_stems)
+      message(FATAL_ERROR
+        "signature smoke model ${_stanli_smoke_stem} is not in the "
+        "committed signature manifests; update "
+        "STANLI_SIGNATURE_SMOKE_MODELS")
+    endif()
+  endforeach()
+  foreach(STANLI_SIGNATURE_STEM IN LISTS _stanli_signature_stems)
     set(STANLI_SIGNATURE_TEST "signature_refs_${STANLI_SIGNATURE_STEM}")
     add_test(NAME ${STANLI_SIGNATURE_TEST}
              COMMAND ${Python3_EXECUTABLE} tools/verify_refs.py
@@ -2310,8 +2334,12 @@ if(Python3_Interpreter_FOUND)
                      --model ${STANLI_SIGNATURE_STEM}
                      ${STANLI_SIGNATURE_TIMEOUT_ARGS}
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set(STANLI_SIGNATURE_LABELS signature_refs)
+    if(STANLI_SIGNATURE_STEM IN_LIST STANLI_SIGNATURE_SMOKE_MODELS)
+      list(APPEND STANLI_SIGNATURE_LABELS signature_refs_smoke)
+    endif()
     set_tests_properties(${STANLI_SIGNATURE_TEST} PROPERTIES
-      LABELS "signature_refs")
+      LABELS "${STANLI_SIGNATURE_LABELS}")
   endforeach()
   add_test(NAME test_cmdstan_replay
            COMMAND ${Python3_EXECUTABLE} tools/verify_refs.py --corpus cmdstan_replay

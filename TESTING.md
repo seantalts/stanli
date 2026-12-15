@@ -413,7 +413,9 @@ three points are the same parameter values on every platform. The replay in
 WebAssembly does not use the true values.
 
 Windows runs the `fixtures` corpus and the other local corpora in CTest. It
-does not run the main corpus.
+does not run the main corpus. On pull requests the Windows x64 job runs only
+the 10 signature models that carry the CTest label `signature_refs_smoke`
+([see below](#the-local-corpora)). It runs all 74 after merge.
 
 ### The limit of each kind of comparison
 
@@ -966,12 +968,24 @@ value is held to 1e-9 relative error against CmdStan.
 | corpus | models | CTest |
 | --- | --- | --- |
 | `functions` | [10 models that call 468 function names](tests/function_coverage/README.md), including data-only helpers, RNGs, solvers and five operators | `test_function_models` |
-| `signatures` | 74 generated models that cover 19,642 signatures, with one output for each case | `signature_refs_*` |
+| `signatures` | 74 generated models that cover 19,642 signatures, with one output for each case | `signature_refs_*` (label `signature_refs`; 10 also have `signature_refs_smoke`) |
 | `sized_functions` | 5 models that call library functions at real sizes | `test_sized_functions_reference` |
 | `container_flow` | 66 models that write each container shape in each block and read it back | `test_container_flow_reference` |
 | `fixtures` | 63 models from `tests/fixtures` | `*_reference` |
 | `cmdstan_replay` | 14 models for rewrites that only inlined `--O1` output reaches | `test_cmdstan_replay` |
 | `oncobayes2` | the 3 OncoBayes2 models | `test_oncobayes2_reference` |
+
+Each pull request with a full build runs all 74 signature models on Linux
+x86-64. The Windows x64 job runs all of them after merge. On a pull request
+it runs every other test and only the 10 models that
+`STANLI_SIGNATURE_SMOKE_MODELS` in `CMakeLists.txt` lists, with the label
+`signature_refs_smoke`: 5 builtin and 5 density models. Between them they
+cover scalar and vectorized builtins, matrix functions (Cholesky, eigen, QR,
+`quad_form`), CDFs, LPDFs, LPMFs, GLMs and multivariate densities. The job
+logs the counts that it runs. `tests/test_ci_policy.py` checks the stems
+against the committed manifests and checks what they cover, and CMake fails
+at configure time when a listed stem has no model. To run the same subset
+locally, use `ctest -L signature_refs_smoke`.
 
 CTest runs `container_flow`, `cmdstan_replay` and `oncobayes2` a second time
 with the O1 passes of the MIR fixtures. Those passes inline functions, as
@@ -1007,7 +1021,7 @@ To run the post-merge jobs on a branch, use
 | check | compares | against | when | cannot see |
 | --- | --- | --- | --- | --- |
 | [corpus replay](#every-model) | log density, gradient and `write_array` rows of <!--gen:testing_models-->418<!--/gen--> models at 3 points | recorded CmdStan values and stored true values, as [the replay](#the-rule) checks them | PR on Linux x86-64, and on macOS arm64 when the PR can change its values. Post-merge on macOS arm64 and x86-64, Linux aarch64 and Linux GCC | parameter values away from the 3 points, anything on Windows, and values without a true value beyond 1e-9 |
-| [local corpus replays](#the-local-corpora) | log density, gradient and outputs of the function, signature, fixture and other local models | recorded CmdStan values | PR (CTest) | signatures and sizes the generators exclude |
+| [local corpus replays](#the-local-corpora) | log density, gradient and outputs of the function, signature, fixture and other local models | recorded CmdStan values | PR (CTest). On Windows x64, PRs run 10 of the 74 signature models and post-merge runs all of them | signatures and sizes the generators exclude |
 | [stanc3 good models](#stan-language-coverage) | the 1,382 models in stanc3's `good` integration tests at up to 5 points | recorded CmdStan values and messages, within 1e-9, with a ledger of known differences | PR (CTest) | models whose generated data CmdStan rejects |
 | [stanc3 bad models](#stan-language-coverage) | compile errors of the 1,200 models in stanc3's `bad` integration tests | stanc3's expected output, with a ledger of known differences | PR (CTest) | |
 | [generated conformance sweep](#stan-language-coverage) | 24,322 generated signature and construct cases, and each case's status | BridgeStan built from the same pins, and the checked-in baseline | nightly | behavior that only operators use, and cases that the generator cannot build |
@@ -1044,7 +1058,7 @@ To run the post-merge jobs on a branch, use
 | check | compares | against | when | cannot see |
 | --- | --- | --- | --- | --- |
 | [installed clients](#installed-clients) | the built wheel, R package and BridgeStan transport | API tests and R ecosystem consumers. A skip fails | PR: wheel on Linux x86-64 and Windows x64, R on Linux. Post-merge: wheel on macOS and Linux aarch64, R ecosystem subset on macOS arm64 and Windows x64 | the R suite with a runtime on macOS and Windows |
-| browser runtime | `tests/test_wasm.cjs` and `tests/test_worker_diagnostics.cjs`: compile, evaluate and sample Eight Schools through the browser build and its worker. `tests/test_worker_progress.cjs`: the worker reports live progress by elapsed time, with a clock that the test controls | expected values and API behavior | pushes to `main`, and `test_wasm.cjs` again on release tags | pull requests and nightly runs |
+| browser runtime | `tests/test_wasm.cjs`, `tests/test_wasm_smoke.cjs` and `tests/test_wasm_jit_parity.cjs` in the `wasm (browser build)` job: compile, evaluate and sample Eight Schools through the browser build. `tests/test_worker_diagnostics.cjs` in the Pages deploy: the same through its worker. `tests/test_worker_progress.cjs`: the worker reports live progress by elapsed time, with a clock that the test controls | expected values and API behavior | `wasm (browser build)`: PRs with a full build, and pushes to `main`. The worker tests and the Pages deploy: pushes to `main` only. `test_wasm.cjs` again on release tags | the worker on pull requests, and nightly runs |
 | demo page logic | `tests/test_web_table.cjs`: how the results table sorts and filters, with the functions taken from `web/index.html`. `tests/test_web_group_plots.cjs`: which summary plot a container gets (caterpillar or heatmap), with its quantiles, pages, layouts, color scales and hover text, from `web/group_plots.mjs`, including values near the largest finite double; and, on a stand-in DOM, how closing a parent or pressing Enter changes the selected group plot. `tests/test_worker_abort.cjs`: an `AbortSignal` stops a call and the worker pool recovers, with stand-in workers | expected orders, counts and rejections | every pull request (static checks) | the page in a real browser |
 | webR load | the WebAssembly side module | webR's loader and the C API symbols | post-merge | the R package flow |
 | downstream `stanr` | `stanr` built against this runtime, its backend tests | its own expectations | on demand only | other R consumers |
@@ -1387,7 +1401,7 @@ values in it. The big table shows 0 in their outputs column.
 ### Other gaps
 
 - Windows never runs the main corpus. It runs CTest, which includes the local
-  corpora.
+  corpora. On pull requests it runs 10 of the 74 signature models.
 - One cross-path bug is open on Windows x86-64. See
   [Comparing stanli's execution paths](#comparing-stanlis-execution-paths).
 - CI builds the WebAssembly runtime and runs Eight Schools through it. We run
