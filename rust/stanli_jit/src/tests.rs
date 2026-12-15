@@ -2287,6 +2287,180 @@ fn loop_temporaries_stay_in_registers() {
     }
 }
 
+/// Reverse-pass For loops, lowered once each now that `foreign_consts` no
+/// longer copies them behind a check of the forward pass's constants. The
+/// reverse pass (entry 1) has three loops over `theta`:
+///   - one with constant bounds whose body reads a constant that the forward
+///     pass defines;
+///   - one whose upper bound is read from the data at run time;
+///   - a heavy one of 350 chained Negs and 700 pool constants per trip,
+///     too big to be light.
+///
+/// Before `foreign_consts` was removed, the old guard checked forward-pass
+/// constants at run time before each of these loops. The Planner counted
+/// each guarded loop twice, which pushed the reverse pass past the chunk
+/// budget. Counted once, it now fits in one function.
+///
+/// Both opt levels must leave the same frame, and the adjoints must hold
+/// exactly what the interpreter computes.
+#[test]
+fn reverse_pass_loops_match_the_interpreter() {
+    const N: usize = 6;
+    const HI_RT: usize = 3;
+    const N_NEG: usize = 350;
+    const N_CONST: usize = 700;
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let theta = b.vec(N as i32);
+    let zero = b.konst(0.0);
+    let nm1 = b.konst((N - 1) as f64);
+    let kc = b.konst(3.0);
+    let t0 = b.extract(theta, zero);
+    b.target_add(t0);
+
+    let bwd = b.begin_function();
+    // Constant bounds; the body reads the forward pass's constant `kc`.
+    b.for_loop(zero, nm1, &[], |b, i, _| {
+        let t = b.extract(theta, i);
+        let v = b.binary(B_MUL, t, kc);
+        b.adj(A_INDEX, &[theta, v, i]);
+        vec![]
+    });
+    // An upper bound that is known only at run time.
+    let d = b.arg(1, 0);
+    let bz = b.konst(0.0);
+    let hi_rt = b.extract(d, bz);
+    b.for_loop(zero, hi_rt, &[], |b, i, _| {
+        let t = b.extract(theta, i);
+        b.adj(A_INDEX, &[theta, t, i]);
+        vec![]
+    });
+    // A heavy body: an even number of Negs gives back `theta[i]`, which
+    // the first and last of its constants scale and shift.
+    let pool_at = b.pool.len();
+    let mut heavy_consts = Vec::new();
+    b.for_loop(zero, nm1, &[], |b, i, _| {
+        let mut y = b.extract(theta, i);
+        for k in 0..N_NEG {
+            y = b.unary(U_NEG, y);
+            heavy_consts.push(b.konst(0.25 * (2 * k) as f64 - 7.0));
+            heavy_consts.push(b.konst(0.25 * (2 * k + 1) as f64 - 7.0));
+        }
+        let scaled = b.binary(B_MUL, y, heavy_consts[0]);
+        let v = b.binary(B_ADD, scaled, heavy_consts[N_CONST - 1]);
+        b.adj(A_INDEX, &[theta, v, i]);
+        vec![]
+    });
+    assert_eq!(heavy_consts.len(), N_CONST);
+    assert_eq!(b.pool.len() - pool_at, N_CONST);
+    b.cells(bwd, &[theta]);
+    b.entries[0] = fwd;
+    b.entries[1] = bwd;
+    let n_adj = b.functions[bwd as usize].n_adj;
+
+    // The weighted size of the heavy body puts it past LIGHT_OPS.
+    let slr = b.serialize(&offsets());
+    let m = crate::slr1::decode(&slr).unwrap();
+    let heavy_body = m.regions[m.functions[bwd as usize].body as usize]
+        .ops
+        .iter()
+        .rev()
+        .map(|&oi| m.ops[oi as usize])
+        .find(|o| o.kind == op::FOR)
+        .map(|o| m.region_of(&o, 0))
+        .unwrap();
+    assert!(crate::lower::region_ops(&m)[heavy_body as usize] > 1024);
+
+    let thetas = noise(41, N);
+    let data = vec![HI_RT as f64];
+    let setup = |t: &mut TestFrame| t.vals[..N].copy_from_slice(&thetas);
+    let rcs = same_at_levels(&b, n_adj, &data, &setup, &[0, 1]);
+    assert_eq!(rcs, vec![0, 0]);
+
+    // What the interpreter computes: each loop adds to the cells in order.
+    let mut want = [0.0f64; N];
+    for (i, w) in want.iter_mut().enumerate() {
+        *w += thetas[i] * 3.0;
+    }
+    for (i, w) in want.iter_mut().enumerate().take(HI_RT + 1) {
+        *w += thetas[i];
+    }
+    let (scale, shift) = (b.pool[pool_at], b.pool[pool_at + N_CONST - 1]);
+    for (i, w) in want.iter_mut().enumerate() {
+        *w += thetas[i] * scale + shift;
+    }
+    let table = callouts();
+    for level in [0, 2] {
+        let j = jit(&slr, level);
+        let mut t = TestFrame::new(&b, n_adj, data.clone(), &table);
+        setup(&mut t);
+        assert_eq!(t.run(&j, 0), 0);
+        assert_eq!(t.run(&j, 1), 0);
+        let cell = b.functions[bwd as usize].cells[0] as usize;
+        for i in 0..N {
+            assert_eq!(
+                t.adj[cell + i].to_bits(),
+                want[i].to_bits(),
+                "level {level}: adj of theta[{i}]"
+            );
+        }
+    }
+}
+
+/// A region's size does not depend on the path that first reaches it.
+/// Regions 0..CHAIN form a chain that no function uses, and its last link
+/// nests the body of a light loop, so the old walk first reached that body
+/// `CHAIN` levels deep. With the If inside the body, that put the If's arms
+/// at `MAX_DEPTH` and made the body and the function look unboundedly
+/// large. The chain itself is too deep, but the body and function are not.
+#[test]
+fn region_sizes_ignore_unreferenced_deep_chains() {
+    const CHAIN: u32 = 199;
+    let build = |chain: bool| {
+        let mut b = Builder::new();
+        let links: Vec<u32> = if chain {
+            (0..CHAIN).map(|_| b.region(Vec::new())).collect()
+        } else {
+            Vec::new()
+        };
+        let fwd = b.begin_function();
+        let x = b.arg(4, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst(3.0);
+        let z = b.konst(0.0);
+        let mut body = 0;
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            body = *b.cur.last().unwrap();
+            let xi = b.extract(x, iv);
+            let pos = b.cmp(C_GT, xi, z);
+            let y = b.if_else(pos, 1, |_| vec![xi], |b| vec![b.unary(U_NEG, xi)])[0];
+            vec![b.binary(B_ADD, c[0], y)]
+        });
+        b.target_add(out[0]);
+        b.entries[0] = fwd;
+        // Each link nests the next; the last nests the loop's body.
+        for (k, &r) in links.iter().enumerate() {
+            let next = links.get(k + 1).copied().unwrap_or(body);
+            b.cur = vec![r];
+            b.emit(op::FOR, 0, 0, &[lo, hi], &[], next, 1, 0);
+        }
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let fbody = m.functions[fwd as usize].body;
+        let ops = crate::lower::region_ops(&m);
+        (ops, fbody, body, links)
+    };
+    let (plain, plain_fbody, plain_body, _) = build(false);
+    let (ops, fbody, body, links) = build(true);
+    assert!(plain[plain_body as usize] < usize::MAX);
+    assert_eq!(ops[body as usize], plain[plain_body as usize]);
+    assert_eq!(ops[fbody as usize], plain[plain_fbody as usize]);
+    // The chain's head nests the If's arms CHAIN + 1 levels down.
+    assert_eq!(ops[links[0] as usize], usize::MAX);
+    // Regions nested fewer than MAX_DEPTH levels deep keep their sizes.
+    assert!(ops[links[1] as usize] < usize::MAX);
+}
+
 /// TargetAdd adds each element to lp in order, as the interpreter does,
 /// not their sum.
 #[test]

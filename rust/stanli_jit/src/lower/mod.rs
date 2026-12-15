@@ -1003,6 +1003,11 @@ impl Planner<'_> {
                 }
             }
             op::FOR => {
+                // Each branch below counts a single copy of the loop. The
+                // outermost For of the reverse pass (`entries[1]`) at opt
+                // level > 0 used to cost twice as much, because the removed
+                // `foreign_consts` guard lowered a second, unoptimized copy
+                // of it; lowering now emits one copy.
                 let body_cost = child_costs[0];
                 let carry_once = assign_outs();
                 let push_trip = if o.law & LOOP_PUSH_TRIP != 0 { 22 } else { 0 };
@@ -1807,6 +1812,13 @@ pub(crate) fn sourced_values(m: &Module) -> Vec<u32> {
     sources(m).into_keys().collect()
 }
 
+/// The weighted op count of each region with its nested regions
+/// (`region_sizes`), for tests.
+#[cfg(test)]
+pub(crate) fn region_ops(m: &Module) -> Vec<usize> {
+    region_sizes(m)
+}
+
 fn slot_facts(m: &Module) -> SlotFacts {
     struct Walk<'a> {
         m: &'a Module,
@@ -2409,49 +2421,80 @@ fn op_weight(o: &Op) -> usize {
 }
 
 /// The weighted op count (`op_weight`) of every region of `m` with its
-/// nested regions, each region scanned once. A region that contains itself
-/// or nests deeper than `MAX_DEPTH` (which lowering rejects) counts as
-/// `usize::MAX`, so no loop or body around it is light.
+/// nested regions, each region scanned once. A region that contains itself,
+/// names a region that does not exist, or has regions nested `MAX_DEPTH` or
+/// more levels below it (which lowering rejects) counts as `usize::MAX`, so
+/// no loop or body around it is light.
+///
+/// The walk keeps its own stack, and a region's result depends only on the
+/// regions below it, never on the path that first reached it. So an
+/// unreferenced chain of regions cannot make a shallow region that it leads
+/// into look too deep.
 fn region_sizes(m: &Module) -> Vec<usize> {
-    fn size(
-        m: &Module,
-        r: usize,
-        out: &mut [Option<usize>],
-        on_stack: &mut [bool],
-        depth: u32,
-    ) -> usize {
-        if let Some(n) = out[r] {
-            return n;
-        }
-        if on_stack[r] || depth >= MAX_DEPTH {
-            return usize::MAX;
-        }
-        on_stack[r] = true;
-        let mut n = 0usize;
+    #[derive(Clone, Copy)]
+    enum State {
+        New,
+        Open,
+        /// Weighted ops and the number of levels nested below the region;
+        /// `u32::MAX` levels marks a cycle or a missing region.
+        Done(usize, u32),
+    }
+    let n = m.regions.len();
+    // Each region's own weight and the regions that its ops nest, in order.
+    let mut own = vec![0usize; n];
+    let mut kids: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for r in 0..n {
         for &oi in &m.regions[r].ops {
             let Some(o) = m.ops.get(oi as usize) else {
                 continue;
             };
-            n = n.saturating_add(op_weight(o));
+            own[r] = own[r].saturating_add(op_weight(o));
             for k in 0..o.n_regions as usize {
-                let c = m.region_of(o, k) as usize;
-                n = n.saturating_add(if c < m.regions.len() {
-                    size(m, c, out, on_stack, depth + 1)
-                } else {
-                    usize::MAX
-                });
+                kids[r].push(m.region_of(o, k));
             }
         }
-        on_stack[r] = false;
-        out[r] = Some(n);
-        n
     }
-    let mut out = vec![None; m.regions.len()];
-    let mut on_stack = vec![false; m.regions.len()];
-    for r in 0..m.regions.len() {
-        size(m, r, &mut out, &mut on_stack, 0);
+    let mut state = vec![State::New; n];
+    // Open regions, each with the index of its next child to visit.
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for root in 0..n {
+        if !matches!(state[root], State::New) {
+            continue;
+        }
+        state[root] = State::Open;
+        stack.push((root, 0));
+        while let Some(top) = stack.last_mut() {
+            let (r, next) = *top;
+            if let Some(&c) = kids[r].get(next) {
+                top.1 += 1;
+                if let Some(State::New) = state.get(c as usize) {
+                    state[c as usize] = State::Open;
+                    stack.push((c as usize, 0));
+                }
+                continue;
+            }
+            stack.pop();
+            let (mut size, mut height) = (own[r], 0u32);
+            for &c in &kids[r] {
+                let (cs, ch) = match state.get(c as usize) {
+                    Some(&State::Done(cs, ch)) => (cs, ch.saturating_add(1)),
+                    // An open child is still on the stack, so it contains
+                    // `r` (a cycle); a child past the end does not exist.
+                    _ => (usize::MAX, u32::MAX),
+                };
+                size = size.saturating_add(cs);
+                height = height.max(ch);
+            }
+            state[r] = State::Done(size, height);
+        }
     }
-    out.into_iter().map(|n| n.unwrap_or(usize::MAX)).collect()
+    state
+        .into_iter()
+        .map(|s| match s {
+            State::Done(size, height) if height < MAX_DEPTH => size,
+            _ => usize::MAX,
+        })
+        .collect()
 }
 
 // ---- lowering --------------------------------------------------------------
