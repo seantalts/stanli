@@ -14,7 +14,10 @@
 // kernel's pullback term for term. For the Cholesky factor and the
 // triangular solve it is the derivative of the arithmetic that the forward
 // pass ran, which agrees with Stan Math's closed forms wherever they are
-// finite.
+// finite. A Cholesky factor near the boundary of positive definiteness is
+// the kernel's, chosen by an If, with the kernel's pullback. The average
+// 0.5 * (C + C') of quad_form_sym is a CustomVjp, whose pullback passes the
+// result's adjoint to C unchanged, as Stan Math's does.
 #include <stanli/stanlir_small_matrix.hpp>
 
 #include <stanli/optable.hpp>
@@ -44,17 +47,25 @@ using std::vector;
 // Stan Math's CONSTRAINT_TOLERANCE: check_symmetric accepts |a - b| <= it.
 constexpr double kSymmetryTolerance = 1e-8;
 
-enum class Shape : uint8_t { Product, Cholesky, TriLow, QuadForm };
+// The scalar Cholesky factor stands for the kernel's only when each pivot
+// is above this fraction of its diagonal entry of A. Below it, rounding in
+// the order of the operations could put the pivot on the other side of
+// zero from Eigen's, so the kernel decides.
+constexpr double kPivotMargin = 1e-8;
+
+enum class Shape : uint8_t { Product, Cholesky, TriLow, QuadForm, Diag };
 
 // One eligible call. Product: A is rows x inner, B inner x cols. Cholesky:
 // A is rows x rows. TriLow: L is rows x rows, B rows x cols. QuadForm: A is
-// rows x rows, B rows x cols (cols 1 for a vector).
+// rows x rows, B rows x cols (cols 1 for a vector). Diag: M is rows x cols,
+// scaled by v(i) (pre) or v(j) (post).
 struct Call {
   Shape shape = Shape::Product;
   int64_t rows = 0, inner = 0, cols = 0;
   bool vector = false;     // quad form of a vector
   bool var_assoc = false;  // the reverse-mode vector overload: (b' A) . b
   bool symmetric = false;  // quad_form_sym
+  bool post = false;       // diag_post_multiply
   int64_t flops = 0;
 };
 
@@ -152,6 +163,21 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
                  c.vector ? 1 : c.cols * c.cols}))
         return std::nullopt;
       c.flops = c.rows * c.rows * c.cols + c.rows * c.cols * c.cols;
+      return c;
+    }
+    case OP_DIAG_MULTIPLY: {
+      // Variant 0: diag_pre_multiply(v, M); 1: diag_post_multiply(M, v).
+      if (op.n_in != 2 || id.size() != 2 || s.variant > 1) return std::nullopt;
+      c.shape = Shape::Diag;
+      c.post = s.variant == 1;
+      c.rows = id[0];
+      c.cols = id[1];
+      const int64_t nv = c.post ? c.cols : c.rows;
+      if (!small(c.rows) || !small(c.cols) ||
+          !(c.post ? lens({c.rows * c.cols, nv, c.rows * c.cols})
+                   : lens({nv, c.rows * c.cols, c.rows * c.cols})))
+        return std::nullopt;
+      c.flops = c.rows * c.cols;
       return c;
     }
     default:
@@ -345,8 +371,8 @@ class Inliner {
   }
 
   // Unless `ok`, the original kernel runs on the original inputs and raises
-  // Stan Math's error; the Reject after it holds for a kernel that does not
-  // (a pivot that rounding puts on the other side of zero).
+  // Stan Math's error. The test is Stan Math's own, so the Reject after the
+  // call is not reached.
   void otherwise_kernel(ValueId ok, const Op& op, const std::string& message) {
     if (!ok.valid()) return;
     KernelSite site = m_.site(op.site_id());
@@ -385,6 +411,9 @@ class Inliner {
       case Shape::QuadForm:
         out = quad_form(c, a, bv, op);
         break;
+      case Shape::Diag:
+        out = diag_multiply(c, a, bv);
+        break;
     }
     if (out.size() == 1 && len(m_, y) == 1) {
       b_.emit(OpKind::Copy, 0, {out[0]}, {y});
@@ -397,9 +426,19 @@ class Inliner {
   }
 
   // Eigen's unblocked LLT, which Stan Math's cholesky_decompose runs: for
-  // each column k, the pivot a(k,k) - |L(k,0:k)|^2, its square root, and
-  // L(i,k) = (a(i,k) - L(i,0:k) . L(k,0:k)) / L(k,k) below it. The strict
-  // upper triangle of the factor is zero.
+  // each column k, the pivot a(k,k) - s with s = |L(k,0:k)|^2 summed in
+  // order as Eigen's squaredNorm sums it (a product, then an add, for each
+  // term, which kNoContract keeps from contract_fma), its square root, and
+  // L(i,k) = (a(i,k) - L(i,0:k) . L(k,0:k)) / L(k,k) below it. The strict upper
+  // triangle of the factor is zero.
+  //
+  // The scalar factor is the result when A passes the symmetry test and
+  // every pivot is above kPivotMargin times its a(k,k) (which a NaN or an
+  // infinity fails). Otherwise the original kernel runs, with its own
+  // pullback: it raises Stan Math's error, or returns the factor that Stan
+  // Math returns. A pivot that does not pass is replaced by 1 in the scalar
+  // ops, so that their partials stay finite and the zero adjoint that they
+  // receive on the kernel's path adds nothing.
   Elems cholesky(int64_t n, ValueId a, const Op& op) {
     Elems l((size_t)(n * n));
     const auto L = [&](int64_t i, int64_t j) -> ValueId& {
@@ -407,57 +446,139 @@ class Inliner {
     };
     ValueId ok = symmetric(a, n, ValueId{});
     const ValueId zero = b_.constant(0.0);
+    const ValueId one = b_.constant(1.0);
+    const ValueId margin = b_.constant(kPivotMargin);
     for (int64_t k = 0; k < n; ++k) {
-      ValueId pivot = at(a, k + k * n);
-      if (k > 0)
-        pivot = sub(pivot, dot(
-                               k, [&](int64_t j) { return L(k, j); },
-                               [&](int64_t j) { return L(k, j); }));
-      // Eigen stops at a pivot that is not positive, and Stan Math refuses
-      // a diagonal that is not positive (a NaN pivot).
-      ok = conj(ok, b_.cmp(CmpOp::Gt, pivot, zero));
-      L(k, k) = b_.unary(UnaryOp::Sqrt, pivot);
+      const ValueId akk = at(a, k + k * n);
+      ValueId pivot = akk;
+      if (k > 0) {
+        ValueId s = mul(L(k, 0), L(k, 0));
+        for (int64_t j = 1; j < k; ++j)
+          s = b_.binary(BinaryOp::Add, s, mul(L(k, j), L(k, j)), kNoContract);
+        pivot = b_.binary(BinaryOp::Sub, akk, s, kNoContract);
+      }
+      const ValueId good = b_.cmp(CmpOp::Gt, pivot, mul(margin, akk));
+      ok = conj(ok, good);
+      L(k, k) = b_.unary(UnaryOp::Sqrt, b_.select(good, pivot, one));
       for (int64_t i = k + 1; i < n; ++i) {
         ValueId num = at(a, i + k * n);
         if (k > 0)
           num = sub(num, dot(
                              k, [&](int64_t j) { return L(i, j); },
                              [&](int64_t j) { return L(k, j); }));
-        L(i, k) = b_.binary(BinaryOp::Div, num, L(k, k));
+        L(i, k) = b_.binary(BinaryOp::Div, num, L(k, k), kDivSafeGrouping);
       }
       for (int64_t i = 0; i < k; ++i) L(i, k) = zero;
     }
-    otherwise_kernel(ok, op,
-                     "cholesky_decompose: Matrix m is not positive definite");
+    // The lower triangle, column by column: the scalars, or the kernel's.
+    Elems low;
+    for (int64_t j = 0; j < n; ++j)
+      for (int64_t i = j; i < n; ++i) low.push_back(L(i, j));
+    const uint32_t at_site = b_.add_site(m_.site(op.site_id()));
+    vector<ValueId> ins;
+    for (int k = 0; k < op.n_in; ++k) ins.push_back(m_.in(op, k));
+    const Type out = m_.type(m_.out(op, 0));
+    const Elems chosen = b_.if_else(
+        ok, [&] { return low; },
+        [&] {
+          const ValueId f = b_.call_kernel(at_site, ins, {out})[0];
+          Elems e;
+          for (int64_t j = 0; j < n; ++j)
+            for (int64_t i = j; i < n; ++i) e.push_back(element(f, i + j * n));
+          return e;
+        });
+    size_t p = 0;
+    for (int64_t j = 0; j < n; ++j)
+      for (int64_t i = j; i < n; ++i) L(i, j) = chosen[p++];
     return l;
   }
 
+  // Element k of x by an Extract at a constant index, which cannot throw.
+  ValueId element(ValueId x, int64_t k) {
+    Type t = Type::scalar();
+    t.flags = (uint8_t)(m_.type(x).flags & kStaticVar);
+    return b_.emit1(OpKind::Extract, 0, {x, b_.constant_i32((int32_t)k)}, t);
+  }
+
   // Eigen's triangular kernel for a lower L and a matrix right-hand side,
-  // column by column: x(i) = r(i) * (1 / L(i,i)), then r(s) -= x(i) * L(s,i)
-  // below it. It reads only the lower triangle of L.
+  // column by column: x(i) = r(i) / L(i,i), then r(s) = r(s) - x(i) * L(s,i)
+  // below it, a product and then a subtraction as Eigen rounds them (the
+  // Sub is kNoContract, so contract_fma does not fuse them). It
+  // reads only the lower triangle of L. Eigen multiplies by 1 / L(i,i)
+  // instead, which can differ in the last bit. Which entries are infinite
+  // or NaN is the same for a zero or non-finite L(i,i) (0 / 0 and 0 * inf
+  // are both NaN), but not for a subnormal one, whose reciprocal overflows
+  // to infinity in Eigen's kernel. The quotient's
+  // pullback, -(adj / L(i,i)) * x(i) (kDivSafeGrouping), does not underflow
+  // where adj * r(i) would.
   Elems tri_low(int64_t n, int64_t k, ValueId lv, ValueId bv) {
-    Elems inv((size_t)n), out((size_t)(n * k));
-    const ValueId one = b_.constant(1.0);
-    for (int64_t i = 0; i < n; ++i)
-      inv[(size_t)i] = b_.binary(BinaryOp::Div, one, at(lv, i + i * n));
+    Elems out((size_t)(n * k));
     for (int64_t j = 0; j < k; ++j) {
       Elems r((size_t)n);
       for (int64_t i = 0; i < n; ++i) r[(size_t)i] = at(bv, i + j * n);
       for (int64_t i = 0; i < n; ++i) {
-        const ValueId x = mul(r[(size_t)i], inv[(size_t)i]);
+        const ValueId x = b_.binary(BinaryOp::Div, r[(size_t)i],
+                                    at(lv, i + i * n), kDivSafeGrouping);
         out[(size_t)(i + j * n)] = x;
-        if (i + 1 == n) continue;
-        const ValueId nx = b_.unary(UnaryOp::Neg, x);
         for (int64_t s = i + 1; s < n; ++s)
-          r[(size_t)s] = b_.fma(nx, at(lv, s + i * n), r[(size_t)s]);
+          r[(size_t)s] = b_.binary(BinaryOp::Sub, r[(size_t)s],
+                                   mul(x, at(lv, s + i * n)), kNoContract);
       }
     }
     return out;
   }
 
+  // diag_pre_multiply(v, M), v(i) * M(i,j), or diag_post_multiply(M, v),
+  // v(j) * M(i,j), as the kernel computes them.
+  Elems diag_multiply(const Call& c, ValueId in0, ValueId in1) {
+    const ValueId v = c.post ? in1 : in0, mv = c.post ? in0 : in1;
+    Elems out((size_t)(c.rows * c.cols));
+    for (int64_t j = 0; j < c.cols; ++j)
+      for (int64_t i = 0; i < c.rows; ++i)
+        out[(size_t)(i + j * c.rows)] =
+            mul(at(v, c.post ? j : i), at(mv, i + j * c.rows));
+    return out;
+  }
+
+  // 0.5 * (C + C') of the m x m C, with Stan Math's pullback: quad_form_vari
+  // sends the result's adjoint to C itself, not through the average, so the
+  // partials of C(i,j) and C(j,i) follow the model's own weights. A
+  // CustomVjp carries the averaged values with the identity pullback. Of a
+  // 1 x 1 C the two agree, and the average is the op.
+  Elems symmetrize(const Elems& c, int64_t m) {
+    const ValueId half = b_.constant(0.5);
+    Elems sym(c.size());
+    for (int64_t j = 0; j < m; ++j)
+      for (int64_t i = 0; i < m; ++i)
+        sym[(size_t)(i + j * m)] =
+            mul(half, b_.binary(BinaryOp::Add, c[(size_t)(i + j * m)],
+                                c[(size_t)(j + i * m)]));
+    if (m == 1) return sym;
+    const RegionId here = b_.current_region();
+    const RegionId pr{(uint32_t)m_.regions.size()};
+    m_.regions.emplace_back();
+    Elems adj, outs;
+    for (size_t k = 0; k < c.size(); ++k) {
+      const ValueId d = b_.new_value(Type::scalar());
+      m_.region(pr).args.push_back(d);
+      adj.push_back(d);
+      Type t = Type::scalar();
+      t.flags = kStaticVar;
+      outs.push_back(b_.new_value(t));
+    }
+    b_.set_region(pr);
+    b_.emit(OpKind::Yield, 0, adj, {});
+    b_.set_region(here);
+    Elems ins = c;
+    ins.insert(ins.end(), sym.begin(), sym.end());
+    b_.emit(OpKind::CustomVjp, 0, ins, outs, (uint32_t)c.size(), 0, 0, 1, pr);
+    return outs;
+  }
+
   // B' A B, grouped (B' A) B as Eigen evaluates the expression; a vector's
   // b . (A b), or for the reverse-mode overload (b' A) . b. quad_form_sym
-  // then returns 0.5 * (C + C'), except for the double vector overload.
+  // then returns 0.5 * (C + C') (symmetrize), except for the double vector
+  // overload.
   Elems quad_form(const Call& c, ValueId a, ValueId bv, const Op& op) {
     const int64_t n = c.rows, m = c.cols;
     const auto A = [&](int64_t i, int64_t j) { return at(a, i + j * n); };
@@ -476,16 +597,7 @@ class Inliner {
       out = product(
           m, n, m, [&](int64_t i, int64_t l) { return t[(size_t)(i + l * m)]; },
           B);
-      if (c.symmetric) {
-        const ValueId half = b_.constant(0.5);
-        Elems sym(out.size());
-        for (int64_t j = 0; j < m; ++j)
-          for (int64_t i = 0; i < m; ++i)
-            sym[(size_t)(i + j * m)] =
-                mul(half, b_.binary(BinaryOp::Add, out[(size_t)(i + j * m)],
-                                    out[(size_t)(j + i * m)]));
-        out = std::move(sym);
-      }
+      if (c.symmetric) out = symmetrize(out, m);
     }
     otherwise_kernel(ok, op, "quad_form_sym: A is not symmetric");
     return out;
@@ -508,24 +620,6 @@ class Inliner {
 
 }  // namespace
 
-ValueId emit_quad_form_diag(Builder& b, ValueId mat, ValueId v, int64_t n) {
-  Module& m = b.module();
-  const auto at = [&](ValueId x, int64_t k) {
-    Type t = Type::scalar();
-    t.flags = (uint8_t)(m.type(x).flags & kStaticVar);
-    return b.emit1(OpKind::Extract, 0, {x, b.constant_i32((int32_t)k)}, t);
-  };
-  vector<ValueId> d((size_t)n), out((size_t)(n * n));
-  for (int64_t i = 0; i < n; ++i) d[(size_t)i] = at(v, i);
-  for (int64_t j = 0; j < n; ++j)
-    for (int64_t i = 0; i < n; ++i)
-      out[(size_t)(i + j * n)] =
-          b.binary(BinaryOp::Mul,
-                   b.binary(BinaryOp::Mul, d[(size_t)i], at(mat, i + j * n)),
-                   d[(size_t)j]);
-  return b.concat(out);
-}
-
 int pass_inline_small_matrix(Module& m, uint32_t fn_idx,
                              const PassOptions& opt) {
   const FunctionRole role = m.functions.at(fn_idx).role;
@@ -543,6 +637,7 @@ int pass_inline_small_matrix(Module& m, uint32_t fn_idx,
       case OP_MDIVIDE_LEFT_TRI_LOW:
       case OP_QUAD_FORM:
       case OP_QUAD_FORM_SYM:
+      case OP_DIAG_MULTIPLY:
         any = true;
         break;
       default:

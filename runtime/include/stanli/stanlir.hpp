@@ -975,11 +975,14 @@ void coalesce_versions(Module& m, uint32_t fn_idx);
 // that it is ignored.
 // Called wherever a program is finished.
 void note_strict_env_ignored();
-// Turns each multiply whose only use is an add or subtract in the same
-// region into a contracted Fma (kFmaContracted). Every pipeline runs it
-// once, after cleanup and before AD, version
-// coalescing and layout, so a values-only forward fuses the same pairs as
-// the gradient's.
+// The law of an Add or Sub that contract_fma leaves alone, so that its
+// multiply operand keeps its own rounding, as in Eigen's triangular solve.
+// The engines ignore the law of an Add or Sub.
+inline constexpr uint8_t kNoContract = 1;
+// Turns each multiply whose only use is an add or subtract (with law 0) in
+// the same region into a contracted Fma (kFmaContracted). Every pipeline runs
+// it once, after cleanup and before AD, version coalescing and layout, so a
+// values-only forward fuses the same pairs as the gradient's.
 void contract_fma(Module& m);
 // Lays out the values.
 void layout_values(Module& m);

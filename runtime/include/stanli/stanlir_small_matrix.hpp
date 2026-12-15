@@ -15,42 +15,44 @@
 //   quad_form (OP_QUAD_FORM)         B' (A B), or a vector's b . (A b) or
 //                                    (b' A) . b as the kernel's variant
 //                                    associates it.
-//   quad_form_sym (OP_QUAD_FORM_SYM) the same, then 0.5 * (C + C'); a call
+//   quad_form_sym (OP_QUAD_FORM_SYM) the same, then 0.5 * (C + C'), whose
+//                                    pullback sends the result's adjoint to
+//                                    C unchanged, as Stan Math's does. A call
 //                                    whose A fails Stan Math's symmetry test
 //                                    runs the kernel, which raises its error.
 //   cholesky_decompose (OP_CHOLESKY) Eigen's unblocked LLT, column by
-//                                    column. A matrix that fails the
-//                                    symmetry test or has a pivot that is not
-//                                    positive (NaN included) runs the kernel,
-//                                    which raises Stan Math's error.
+//                                    column. When A fails the symmetry test
+//                                    or a pivot is not above kPivotMargin
+//                                    times its diagonal entry (NaN and
+//                                    infinity included), the kernel runs
+//                                    instead: it raises Stan Math's error or
+//                                    returns Stan Math's factor, with its
+//                                    own pullback.
 //   mdivide_left_tri_low             the reverse-mode overload's solve:
-//     (OP_MDIVIDE_LEFT_TRI_LOW)      Eigen's triangular kernel, which
-//                                    multiplies by 1 / L(i,i) and skips no
-//                                    zero, so a zero or non-finite diagonal
-//                                    gives the same infinities and NaNs.
-//
-// quad_form_diag(M, v) of at most kSmallMatrixMaxDim rows does not reach
-// the pass: the lowering emits Stan Math's v.asDiagonal() * M *
-// v.asDiagonal() itself (emit_quad_form_diag), which multiplies no
-// structural zero.
+//     (OP_MDIVIDE_LEFT_TRI_LOW)      Eigen's triangular kernel, with each
+//                                    update a product and then a
+//                                    subtraction, and skipping no zero, so a
+//                                    zero or non-finite diagonal gives the
+//                                    same infinities and NaNs.
+//   diag_pre_multiply and            v(i) * M(i,j) or v(j) * M(i,j). The
+//   diag_post_multiply               lowering writes quad_form_diag(M, v) of
+//     (OP_DIAG_MULTIPLY)             at most kSmallMatrixMaxDim rows as the
+//                                    two, as Stan Math's v.asDiagonal() * M
+//                                    * v.asDiagonal() multiplies no
+//                                    structural zero.
 //
 // Where the result can differ from Stan Math's:
 //
+//  - Values and gradients can differ in the last bits, because the scalar
+//    ops sum in a fixed order and divide where Eigen multiplies by a
+//    reciprocal.
+//  - A triangular solve with a subnormal diagonal entry, |L(i,i)| below
+//    about 5.6e-309, gives a finite quotient where Eigen's reciprocal
+//    overflows and its product is infinite or NaN.
 //  - Gradients at a point whose log density is infinite or NaN can hold an
 //    infinity where Stan Math has a NaN, or the reverse, because the reverse
 //    AD orders the operations differently. The sampler rejects such a point
 //    without reading the gradient.
-//  - The adjoint of quad_form_sym reaches A as the gradient of
-//    0.5 * (C + C'), which is symmetric. Stan Math sends it to A as if the
-//    result were C, so the partials of A(i,j) and A(j,i) differ from Stan
-//    Math's, but their sum is the same. A model whose A(i,j) and A(j,i)
-//    come from one expression (any A that passes the symmetry test while
-//    the sampler moves it) sees the same gradient.
-//  - A Cholesky pivot that is positive in the scalar ops but not in
-//    Eigen's kernel, or the reverse, needs rounding to put it on the other
-//    side of zero. The first case runs the kernel, whose result is then
-//    discarded, and rejects with Stan Math's message. The second accepts a
-//    matrix that Stan Math rejects, with a pivot within a few ulp of zero.
 #ifndef STANLI_STANLIR_SMALL_MATRIX_HPP
 #define STANLI_STANLIR_SMALL_MATRIX_HPP
 
@@ -75,10 +77,6 @@ inline constexpr int64_t kSmallMatrixMaxDim = 6;
 // factor, about 330 multiply-adds), grows from 1610 to 3800 compiled ops
 // and from 14 to 27 ms of compile time. 1024 bounds the cost to about 40 ms.
 inline constexpr int64_t kSmallMatrixFlopBudget = 1024;
-
-// The n x n quad_form_diag(mat, v) as Stan Math evaluates it, element by
-// element: (v(i) * mat(i,j)) * v(j). Returns the column-major result.
-ValueId emit_quad_form_diag(Builder& b, ValueId mat, ValueId v, int64_t n);
 
 // Replaces each eligible call in function fn_idx (not a Fwd, Bwd, Jvp or
 // FwdBwd function) and then folds, merges and removes what the inlined ops

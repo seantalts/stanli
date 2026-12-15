@@ -2,8 +2,9 @@
 //
 // The oracle of each case is the same program with the kernel call: the
 // pass's program must throw what it throws, with the same message, and
-// otherwise give its log density and gradient within 1e-11 relative to
-// max(1, |value|), with NaN and infinity where the kernel has them. Each case
+// otherwise give its log density and gradient within 1e-11 of the kernel's
+// value relative to that value's magnitude (a zero must be zero), with NaN
+// and infinity where the kernel has them. Each case
 // runs the inlined program on the region interpreter against the kernel
 // program, then on generated code against the interpreter, where the two
 // engines must agree in every bit. The end-to-end cases compile Stan source
@@ -118,15 +119,16 @@ Outcome evaluate(Compiled& c, const Vec& x) {
   return o;
 }
 
-// Equal, or both NaN; with rtol > 0, within rtol of max(1, |want|). An
-// infinity matches only itself.
+// Equal, or both NaN; with rtol > 0, within rtol * |want|, so that a zero
+// or an infinity matches only itself (a zero of either sign). With rtol 0
+// the bits must agree, the sign of a zero included.
 bool matches(double got, double want, double rtol) {
   if (std::isnan(got) || std::isnan(want))
     return std::isnan(got) && std::isnan(want);
   if (got == want)
     return rtol > 0 || got != 0 || std::signbit(got) == std::signbit(want);
   if (rtol <= 0 || std::isinf(got) || std::isinf(want)) return false;
-  return std::fabs(got - want) <= rtol * std::max(1.0, std::fabs(want));
+  return std::fabs(got - want) <= rtol * std::fabs(want);
 }
 
 void expect_match(const std::string& what, double got, double want,
@@ -183,8 +185,7 @@ void check_parity(const std::string& name, const Prog& before,
 // One kernel call. Input k is a slice of the parameter vector when bit k of
 // `param` is set, else the data in `data[k]`. The log density is the sum of
 // the result's elements times distinct weights, or only its first element's
-// with `partial`. With `symmetric_weights` the weights of an m x m result
-// are symmetric: see test_quad_form_sym_split.
+// with `partial`.
 struct Call {
   uint16_t opcode = 0;
   uint8_t variant = 0;
@@ -194,7 +195,6 @@ struct Call {
   uint8_t param = 0;
   std::vector<Vec> data;
   bool partial = false;
-  bool symmetric_weights = false;
 };
 
 Prog program(const Call& c) {
@@ -237,13 +237,8 @@ Prog program(const Call& c) {
                           b.constant(0.75)));
   } else {
     Vec w((size_t)c.out_len);
-    const size_t m = (size_t)std::lround(std::sqrt((double)c.out_len));
-    for (size_t k = 0; k < w.size(); ++k) {
-      size_t at_k = k;
-      if (c.symmetric_weights)
-        at_k = std::min(k % m, k / m) + m * std::max(k % m, k / m);
-      w[k] = 0.25 + 0.375 * (double)at_k * (at_k % 2 ? -1.0 : 1.0);
-    }
+    for (size_t k = 0; k < w.size(); ++k)
+      w[k] = 0.25 + 0.375 * (double)k * (k % 2 ? -1.0 : 1.0);
     b.target_add(
         b.reduce(ReduceOp::Sum, b.binary(BinaryOp::Mul, y, b.constant_vec(w))));
   }
@@ -416,6 +411,60 @@ void test_cholesky() {
   }
 }
 
+// Two matrices whose last pivot, 0.0325 - (0.01^2 + 0.18^2) and
+// 0.0122 - (0.01^2 + 0.11^2), is zero in exact arithmetic. Rounding makes
+// Eigen's kernel reject the first and accept the second. The scalar ops
+// hand both to the kernel, which decides, and the second takes the kernel's
+// factor and gradient.
+void test_cholesky_boundary() {
+  Call c;
+  c.opcode = OP_CHOLESKY;
+  c.idata = {3};
+  c.in_len = {9};
+  c.out_len = 9;
+  c.param = 1;
+  const auto matrix = [](double a13, double a23, double a33) {
+    return Vec{1, 0, a13, 0, 1, a23, a13, a23, a33};
+  };
+  const Vec rejected = matrix(0.01, 0.18, 0.0325);
+  const Vec accepted = matrix(0.01, 0.11, 0.0122);
+  bool unused = false;
+  auto kernel = compile(program(c), false, &unused);
+  expect_true("cholesky boundary: the kernel rejects the first",
+              evaluate(*kernel, rejected).threw);
+  expect_true("cholesky boundary: the kernel accepts the second",
+              !evaluate(*kernel, accepted).threw);
+  check_call("cholesky boundary", c, {rejected, accepted}, true);
+
+  // A 4 x 4 L L' whose last pivot is `ratio` times its diagonal entry:
+  // just above kPivotMargin (the scalar factor) and just below it (the
+  // kernel's).
+  for (double ratio : {3e-8, 1e-6, 5e-9}) {
+    Stream r(77);
+    const int64_t n = 4;
+    Vec l((size_t)(n * n), 0.0);
+    for (int64_t j = 0; j < n; ++j)
+      for (int64_t i = j; i < n; ++i)
+        l[(size_t)(i + j * n)] = i == j ? 1.0 + 0.25 * r.next() : r.next();
+    double tail = 0;
+    for (int64_t j = 0; j + 1 < n; ++j)
+      tail += l[(size_t)(n - 1 + j * n)] * l[(size_t)(n - 1 + j * n)];
+    l[(size_t)(n * n - 1)] = std::sqrt(ratio * tail / (1 - ratio));
+    Vec a((size_t)(n * n), 0.0);
+    for (int64_t i = 0; i < n; ++i)
+      for (int64_t j = 0; j < n; ++j)
+        for (int64_t k = 0; k <= std::min(i, j); ++k)
+          a[(size_t)(i + j * n)] +=
+              l[(size_t)(i + k * n)] * l[(size_t)(j + k * n)];
+    Call c4 = c;
+    c4.idata = {(int32_t)n};
+    c4.in_len = {n * n};
+    c4.out_len = n * n;
+    check_call("cholesky near the margin " + std::to_string(ratio), c4, {a},
+               true);
+  }
+}
+
 void test_tri_low() {
   for (int64_t n = 1; n <= 6; ++n)
     for (int64_t k : {int64_t{1}, int64_t{2}, int64_t{6}})
@@ -482,6 +531,35 @@ void test_tri_low() {
       }
 }
 
+// L = [[1, 0], [0.1, 0]] and b = [0.1, 0.010000000000000002]: the residual
+// b(1) - x(0) * L(1,0) is zero when the product is rounded before the
+// subtraction, as in Eigen, so x(1) is 0 / 0 = NaN. A fused multiply-add
+// leaves a positive residual and gives +inf.
+void test_tri_low_zero_pivot() {
+  for (uint8_t param : {uint8_t{3}, uint8_t{1}, uint8_t{2}}) {
+    Call c;
+    c.opcode = OP_MDIVIDE_LEFT_TRI_LOW;
+    c.variant =
+        (uint8_t)(1u | 2u | (param & 1 ? 4u : 0u) | (param & 2 ? 8u : 0u));
+    c.idata = {2, 1};
+    c.in_len = {4, 2};
+    c.out_len = 2;
+    c.param = param;
+    const Vec l = {1, 0.1, 0, 0}, bb = {0.1, 0.010000000000000002};
+    c.data = {l, bb};
+    Vec x;
+    if (param & 1) x = cat(x, l);
+    if (param & 2) x = cat(x, bb);
+    bool unused = false;
+    auto kernel = compile(program(c), false, &unused);
+    const Outcome o = evaluate(*kernel, x);
+    expect_true("tri_low zero pivot: the kernel gives NaN",
+                !o.threw && std::isnan(o.lp));
+    check_call("tri_low zero pivot mask " + std::to_string(param), c, {x},
+               false);
+  }
+}
+
 void test_quad_forms() {
   for (bool sym : {false, true})
     for (int64_t n = 1; n <= 6; ++n)
@@ -500,7 +578,6 @@ void test_quad_forms() {
             c.out_len = vec ? 1 : m * m;
             c.param = param;
             c.data = {spd(n, r), r.take(n * m)};
-            c.symmetric_weights = sym;
             const auto point = [&](Vec av, Vec bv) {
               Vec x;
               if (param & 1) x = cat(x, av);
@@ -534,44 +611,45 @@ void test_quad_forms() {
         }
 }
 
-// The adjoint of quad_form_sym's result reaches A as the gradient of
-// 0.5 (C + C'), which is symmetric. Stan Math sends the result's adjoint
-// to A as if the result were C = B' A B, so with asymmetric weights it
-// splits the partials of A(i,j) and A(j,i) differently. Their sum, which is
-// all that a model whose A(i,j) and A(j,i) come from one expression sees,
-// is the same.
-void test_quad_form_sym_split() {
+// quad_form_sym with B = I and asymmetric weights on the result, at an A
+// that is exactly symmetric: Stan Math sends the adjoint of C(i,j) to A(i,j)
+// alone, so the partials of A(i,j) and A(j,i) are the weights of C(i,j) and
+// C(j,i), not their average.
+void test_quad_form_sym_identity() {
   for (int64_t n = 2; n <= 6; ++n) {
-    Stream r((uint64_t)(n + 500));
+    Vec eye((size_t)(n * n), 0.0);
+    for (int64_t i = 0; i < n; ++i) eye[(size_t)(i * (n + 1))] = 1.0;
     Call c;
     c.opcode = OP_QUAD_FORM_SYM;
     c.variant = 2;
-    c.idata = {(int32_t)n, 3};
-    c.in_len = {n * n, n * 3};
-    c.out_len = 9;
+    c.idata = {(int32_t)n, (int32_t)n};
+    c.in_len = {n * n, n * n};
+    c.out_len = n * n;
     c.param = 1;
-    c.data = {{}, r.take(n * 3)};
+    c.data = {{}, eye};
+    Stream r((uint64_t)(n + 500));
     const Prog before = program(c);
     const Prog after = inlined(before);
+    const std::string name = "quad_form_sym identity " + std::to_string(n);
+    int top = 0, cold = 0;
+    count_calls(after.m, after.m.functions[after.fn].body, OP_QUAD_FORM_SYM,
+                false, &top, &cold);
+    expect_true(name + ": the call is inlined", top == 0);
     bool unused = false;
     auto a = compile(before, false, &unused);
     auto b = compile(after, false, &unused);
     const Vec x = spd(n, r);
     const Outcome want = evaluate(*a, x), got = evaluate(*b, x);
-    const std::string name = "quad_form_sym split " + std::to_string(n);
     expect_true(name + " runs", !want.threw && !got.threw);
     if (want.threw || got.threw) continue;
-    expect_match(name + " lp", got.lp, want.lp, kRtol);
-    for (int64_t i = 0; i < n; ++i)
-      for (int64_t j = 0; j <= i; ++j) {
-        const size_t ij = (size_t)(i + j * n), ji = (size_t)(j + i * n);
-        expect_match(
-            name + " grad pair " + std::to_string(i) + "," + std::to_string(j),
-            got.grad[ij] + (i == j ? 0.0 : got.grad[ji]),
-            want.grad[ij] + (i == j ? 0.0 : want.grad[ji]), kRtol);
-        expect_match(name + " symmetric grad", got.grad[ij], got.grad[ji],
-                     kRtol);
-      }
+    for (size_t k = 0; k < x.size(); ++k) {
+      // The weight of C's element k (program()), which is A's partial.
+      const double w = 0.25 + 0.375 * (double)k * (k % 2 ? -1.0 : 1.0);
+      expect_match(name + " kernel grad[" + std::to_string(k) + "]",
+                   want.grad[k], w, 0.0);
+      expect_match(name + " grad[" + std::to_string(k) + "]", got.grad[k], w,
+                   0.0);
+    }
   }
 }
 
@@ -622,6 +700,38 @@ void test_quad_form_sym_asymmetric_data() {
         std::string("quad_form_sym asymmetric data") + (vec ? " vector" : ""),
         before, after, {x}, kRtol, true);
   }
+}
+
+// diag_pre_multiply(v, M) and diag_post_multiply(M, v), which the lowering
+// also calls for quad_form_diag.
+void test_diag_multiply() {
+  for (bool post : {false, true})
+    for (int64_t rows = 1; rows <= 6; ++rows)
+      for (int64_t cols : {int64_t{1}, int64_t{3}, int64_t{6}})
+        for (uint8_t param : {uint8_t{3}, uint8_t{1}, uint8_t{2}}) {
+          Stream r((uint64_t)(rows * 17 + cols + param + (post ? 50 : 0)));
+          const int64_t nv = post ? cols : rows;
+          Call c;
+          c.opcode = OP_DIAG_MULTIPLY;
+          c.variant = post ? 1 : 0;
+          c.idata = {(int32_t)rows, (int32_t)cols};
+          c.in_len = post ? std::vector<int64_t>{rows * cols, nv}
+                          : std::vector<int64_t>{nv, rows * cols};
+          c.out_len = rows * cols;
+          c.param = param;
+          c.data = {r.take(c.in_len[0]), r.take(c.in_len[1])};
+          int64_t np = 0;
+          for (int k = 0; k < 2; ++k)
+            if ((param >> k) & 1) np += c.in_len[(size_t)k];
+          Vec edge = r.take(np);
+          edge[0] = kInf;
+          if (np > 2) edge[(size_t)(np - 1)] = kNaN;
+          check_call(
+              std::string(post ? "diag_post_multiply " : "diag_pre_multiply ") +
+                  std::to_string(rows) + "x" + std::to_string(cols) + " mask " +
+                  std::to_string(param),
+              c, {r.take(np), r.take(np), edge}, false);
+        }
 }
 
 // A result that the model reads in part keeps its kernel call: Stan Math
@@ -678,6 +788,37 @@ void test_budget_and_chains() {
   for (double& v : a) v *= 0.5;
   check_parity("budget and chains", before, after, {a}, 1e-10, false);
   check_parity("budget and chains (native)", after, after, {a}, 0.0, true);
+}
+
+// The calls of diag_multiply, which quad_form_diag lowers to, count
+// against the same budget.
+void test_diag_multiply_budget() {
+  const int32_t n = 6;
+  const int64_t fit = kSmallMatrixFlopBudget / (n * n);
+  const int calls = (int)fit + 3;
+  KernelSite post;
+  if (!bind_kernel_site(OP_DIAG_MULTIPLY, 1, {n * n, n}, n * n, {n, n}, nullptr,
+                        &post))
+    throw std::logic_error("no OP_DIAG_MULTIPLY kernel");
+  post.adjoint_mask = 3;
+  Prog before;
+  Builder b(before.m);
+  before.fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId th = b.param(Type::vec(n * n + n));
+  ValueId x = b.gather_run(th, b.constant_i32(0), n * n);
+  const ValueId v = b.gather_run(th, b.constant_i32(n * n), n);
+  for (int k = 0; k < calls; ++k)
+    x = b.call_kernel(b.add_site(post), {x, v}, {Type::vec(n * n)})[0];
+  b.target_add(b.reduce(ReduceOp::Sum, x));
+  const Prog after = inlined(before);
+  int top = 0, cold = 0;
+  count_calls(after.m, after.m.functions[after.fn].body, OP_DIAG_MULTIPLY,
+              false, &top, &cold);
+  expect_true("diag budget: the calls past it stay", top == calls - (int)fit);
+  Stream r(8);
+  Vec a = r.take(n * n + n);
+  for (size_t k = (size_t)(n * n); k < a.size(); ++k) a[k] = 1.0 + 0.01 * a[k];
+  check_parity("diag budget", before, after, {a}, kRtol, false);
 }
 
 #ifdef STANLI_EMBED_STANC
@@ -775,11 +916,108 @@ data { matrix[2, 2] M; }
 parameters { vector[2] v; }
 model { target += sum(quad_form_diag(M, v)); }
 )";
-  const ModelRun got = run_model("quad_form_diag", code,
-                                 "{\"M\": [[Infinity, 1.0], [2.0, 3.0]]}",
-                                 {0.5, -1.5}, {OP_GEMM, OP_DIAG_MATRIX});
+  const ModelRun got = run_model(
+      "quad_form_diag", code, "{\"M\": [[Infinity, 1.0], [2.0, 3.0]]}",
+      {0.5, -1.5}, {OP_GEMM, OP_DIAG_MATRIX, OP_DIAG_MULTIPLY});
   expect_true("quad_form_diag of an infinite element: lp is +inf",
               std::isinf(got.lp) && got.lp > 0);
+}
+
+// A 1 x 1 solve x = b / L with L = (1 + t) * 1e-200, b = 1e-200 and the
+// weight 1e-150 on x. The partial of L, -(1e-150 / L) * x, is about
+// -8.26e-151 at t = 0.1; the product 1e-150 * b underflows to zero.
+void test_tri_low_underflow() {
+  const char* code = R"(
+parameters { real t; }
+model {
+  matrix[1, 1] L = [[(1 + t) * 1e-200]];
+  vector[1] b = [1e-200]';
+  target += 1e-150 * mdivide_left_tri_low(L, b)[1];
+}
+)";
+  const ModelRun got = run_model("tri_low underflow", code, "{}", {0.1},
+                                 {OP_MDIVIDE_LEFT_TRI_LOW});
+  using stan::math::var;
+  std::vector<var> xs = {var(0.1)};
+  Eigen::Matrix<var, -1, -1> L(1, 1);
+  L(0, 0) = (1 + xs[0]) * 1e-200;
+  const Eigen::VectorXd b = Eigen::VectorXd::Constant(1, 1e-200);
+  const var lp = 1e-150 * stan::math::mdivide_left_tri_low(L, b)(0);
+  expect_model("tri_low underflow", got, lp, xs);
+  expect_true("tri_low underflow: the gradient is not zero",
+              got.grad[0] < -8e-151 && got.grad[0] > -8.5e-151);
+}
+
+// The zero pivot of test_tri_low_zero_pivot and the Cholesky boundary
+// matrices of test_cholesky_boundary through the whole pipeline, whose
+// later passes and contract_fma must leave the products rounded on their
+// own.
+void test_boundaries_model() {
+  const char* solve = R"(
+data { vector[2] b; }
+parameters { real u; real t; }
+model { target += sum(mdivide_left_tri_low([[1, 0], [u, t]], b)); }
+)";
+  const ModelRun zero = run_model("tri_low zero pivot", solve,
+                                  "{\"b\": [0.1, 0.010000000000000002]}",
+                                  {0.1, 0.0}, {OP_MDIVIDE_LEFT_TRI_LOW});
+  expect_true("tri_low zero pivot model: lp is NaN", std::isnan(zero.lp));
+
+  const char* chol = R"(
+parameters { real a13; real a23; real a33; }
+model {
+  matrix[3, 3] A = [[1, 0, a13], [0, 1, a23], [a13, a23, a33]];
+  target += sum(cholesky_decompose(A));
+}
+)";
+  std::string error;
+  try {
+    run_model("cholesky boundary", chol, "{}", {0.01, 0.18, 0.0325}, {});
+  } catch (const std::exception& e) {
+    error = e.what();
+  }
+  expect_true("cholesky boundary model rejects: " + error,
+              error.find("is not positive definite") != std::string::npos);
+  const Vec q = {0.01, 0.11, 0.0122};
+  const ModelRun got = run_model("cholesky boundary", chol, "{}", q, {});
+  using stan::math::var;
+  std::vector<var> xs(q.begin(), q.end());
+  Eigen::Matrix<var, -1, -1> A(3, 3);
+  A << 1, 0, xs[0], 0, 1, xs[1], xs[0], xs[1], xs[2];
+  const var lp = stan::math::sum(stan::math::cholesky_decompose(A));
+  expect_model("cholesky boundary model", got, lp, xs);
+}
+
+// quad_form_sym(A, I) with A = [[2, t], [0.5, 2]] at t = 0.5, where A is
+// symmetric, and the weights 3e-9 on C[1, 2] and 1e-9 on C[2, 1] (and
+// others on the diagonal, so that the model reads every element and the
+// pass inlines the call; the guarded kernel call stays in an If arm).
+// Stan Math's partial of t is 3e-9, the weight of C[1, 2] alone.
+void test_quad_form_sym_model() {
+  const char* code = R"(
+data { matrix[2, 2] B; }
+parameters { real t; }
+model {
+  matrix[2, 2] A = [[2, t], [0.5, 2]];
+  matrix[2, 2] C = quad_form_sym(A, B);
+  target += 3e-9 * C[1, 2] + 1e-9 * C[2, 1] + 5e-9 * C[1, 1]
+            + 7e-9 * C[2, 2];
+}
+)";
+  const ModelRun got =
+      run_model("quad_form_sym weights", code,
+                "{\"B\": [[1.0, 0.0], [0.0, 1.0]]}", {0.5}, {});
+  using stan::math::var;
+  std::vector<var> xs = {var(0.5)};
+  Eigen::Matrix<var, -1, -1> A(2, 2);
+  A << 2, xs[0], 0.5, 2;
+  const Eigen::MatrixXd B = Eigen::MatrixXd::Identity(2, 2);
+  const Eigen::Matrix<var, -1, -1> C = stan::math::quad_form_sym(A, B);
+  const var lp =
+      3e-9 * C(0, 1) + 1e-9 * C(1, 0) + 5e-9 * C(0, 0) + 7e-9 * C(1, 1);
+  expect_model("quad_form_sym weights", got, lp, xs);
+  expect_match("quad_form_sym weights: the partial of t", got.grad[0], 3e-9,
+               0.0);
 }
 
 // A non-positive-definite matrix and an asymmetric one reject with Stan
@@ -812,16 +1050,23 @@ int main() {
   const std::vector<std::pair<const char*, void (*)()>> cases = {
       {"products", test_products},
       {"cholesky", test_cholesky},
+      {"cholesky_boundary", test_cholesky_boundary},
       {"tri_low", test_tri_low},
+      {"tri_low_zero_pivot", test_tri_low_zero_pivot},
       {"quad_forms", test_quad_forms},
       {"quad_form_double_vector", test_quad_form_double_vector},
-      {"quad_form_sym_split", test_quad_form_sym_split},
+      {"quad_form_sym_identity", test_quad_form_sym_identity},
       {"quad_form_sym_asymmetric_data", test_quad_form_sym_asymmetric_data},
       {"partial_read_keeps_kernel", test_partial_read_keeps_kernel},
+      {"diag_multiply", test_diag_multiply},
       {"budget_and_chains", test_budget_and_chains},
+      {"diag_multiply_budget", test_diag_multiply_budget},
 #ifdef STANLI_EMBED_STANC
       {"model_chain", test_model_chain},
       {"quad_form_diag_infinity", test_quad_form_diag_infinity},
+      {"tri_low_underflow", test_tri_low_underflow},
+      {"boundaries_model", test_boundaries_model},
+      {"quad_form_sym_model", test_quad_form_sym_model},
       {"model_rejects", test_model_rejects},
 #endif
   };
