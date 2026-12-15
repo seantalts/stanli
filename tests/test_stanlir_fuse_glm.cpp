@@ -1535,6 +1535,60 @@ void check_rating_scale_models() {
   }
 }
 
+// One call of the elementwise categorical_logit_glm kernel
+// (DensityMode::elementwise) on x (rows x cols), alpha (classes) and beta
+// (cols x classes), all column-major, with outcomes y (1-based) and one
+// incoming adjoint per row: the forward's row terms, then the backward's
+// adjoints of x, alpha and beta, accumulated into zeros.
+struct ClglmRows {
+  int rows = 0, cols = 1, classes = 0;
+  std::vector<double> x, alpha, beta, w;
+  std::vector<int> y;
+};
+struct ClglmRowsResult {
+  std::vector<double> out, dx, dalpha, dbeta;
+};
+
+ClglmRowsResult run_clglm_rows(const ClglmRows& c) {
+  const Kernel* kernel = find_kernel(OP_CATEGORICAL_LOGIT_GLM_LPMF);
+  const int64_t nx = (int64_t)c.rows * c.cols;
+  const int64_t nb = (int64_t)c.cols * c.classes;
+  std::vector<int> idata = c.y;
+  append_glm_layout(idata, c.rows, c.cols, 0);
+  ClglmRowsResult r;
+  r.out.assign((size_t)c.rows, 0.0);
+  r.dx.assign((size_t)nx, 0.0);
+  r.dalpha.assign((size_t)c.classes, 0.0);
+  r.dbeta.assign((size_t)nb, 0.0);
+  std::vector<double> x = c.x, alpha = c.alpha, beta = c.beta, w = c.w;
+  KernelCtx ctx{};
+  ctx.n_in = 3;
+  ctx.in[0] = Desc{x.data(), nx};
+  ctx.in[1] = Desc{alpha.data(), c.classes};
+  ctx.in[2] = Desc{beta.data(), nb};
+  ctx.out = Desc{r.out.data(), c.rows};
+  ctx.idata = idata.data();
+  ctx.n_idata = (int64_t)idata.size();
+  ctx.variant = DensityMode{7, true, false}.byte();
+  KernelShape shape{};
+  shape.variant = ctx.variant;
+  shape.n_in = 3;
+  shape.in_len[0] = nx;
+  shape.in_len[1] = c.classes;
+  shape.in_len[2] = nb;
+  shape.out_len = c.rows;
+  std::vector<double> scratch((size_t)kernel->scratch_size(shape),
+                              std::numeric_limits<double>::quiet_NaN());
+  ctx.scratch = scratch.data();
+  kernel->forward(ctx);
+  ctx.in_adj[0] = Desc{r.dx.data(), nx};
+  ctx.in_adj[1] = Desc{r.dalpha.data(), c.classes};
+  ctx.in_adj[2] = Desc{r.dbeta.data(), nb};
+  ctx.out_adj_vec = Desc{w.data(), c.rows};
+  kernel->backward(ctx);
+  return r;
+}
+
 // The elementwise categorical_logit_glm that pass_fuse_categorical_glm
 // makes for a rating scale model adds one term per row to the intercept's
 // and the weights' adjoints. In grsm_latent_reg_irt those sums run over
@@ -1544,45 +1598,17 @@ void check_rating_scale_models() {
 // sums in the thousands. The plain sum missed the exact sum of the same terms
 // by up to 26 ULP; the kernel's sums now stay within 4.
 void check_elementwise_categorical_glm_long_sums() {
-  const Kernel* kernel = find_kernel(OP_CATEGORICAL_LOGIT_GLM_LPMF);
-  const int rows = 4000, classes = 4;
-  std::vector<double> x(rows), w(rows);
-  std::vector<int> idata;
-  for (int i = 0; i < rows; ++i) {
-    x[(size_t)i] = 0.25 + ((i * 37) % 101) / 128.0;
-    w[(size_t)i] = 1.0 + ((i * 13) % 7) / 16.0;
-    idata.push_back(i % 5 == 4 ? 1 + (i / 5) % classes : 1);
+  ClglmRows c;
+  c.rows = 4000;
+  c.classes = 4;
+  for (int i = 0; i < c.rows; ++i) {
+    c.x.push_back(0.25 + ((i * 37) % 101) / 128.0);
+    c.w.push_back(1.0 + ((i * 13) % 7) / 16.0);
+    c.y.push_back(i % 5 == 4 ? 1 + (i / 5) % c.classes : 1);
   }
-  append_glm_layout(idata, rows, 1, 0);
-  const double alpha[classes] = {0, -0.375, -1.0, -1.875};
-  const double beta[classes] = {0, 1, 2, 3};
-  std::vector<double> out(rows), dx(rows, 0.0), dalpha(classes, 0.0),
-      dbeta(classes, 0.0);
-  KernelCtx ctx{};
-  ctx.n_in = 3;
-  ctx.in[0] = Desc{x.data(), rows};
-  ctx.in[1] = Desc{const_cast<double*>(alpha), classes};
-  ctx.in[2] = Desc{const_cast<double*>(beta), classes};
-  ctx.out = Desc{out.data(), rows};
-  ctx.idata = idata.data();
-  ctx.n_idata = (int64_t)idata.size();
-  ctx.variant = DensityMode{7, true, false}.byte();
-  KernelShape shape{};
-  shape.variant = ctx.variant;
-  shape.n_in = 3;
-  shape.in_len[0] = rows;
-  shape.in_len[1] = classes;
-  shape.in_len[2] = classes;
-  shape.out_len = rows;
-  std::vector<double> scratch((size_t)kernel->scratch_size(shape),
-                              std::numeric_limits<double>::quiet_NaN());
-  ctx.scratch = scratch.data();
-  kernel->forward(ctx);
-  ctx.in_adj[0] = Desc{dx.data(), rows};
-  ctx.in_adj[1] = Desc{dalpha.data(), classes};
-  ctx.in_adj[2] = Desc{dbeta.data(), classes};
-  ctx.out_adj_vec = Desc{w.data(), rows};
-  kernel->backward(ctx);
+  c.alpha = {0, -0.375, -1.0, -1.875};
+  c.beta = {0, 1, 2, 3};
+  const ClglmRowsResult r = run_clglm_rows(c);
 
   // Each term in double, added with Neumaier's sequential compensation:
   // the sum is exact to well under one ULP of these totals, and each term's
@@ -1596,25 +1622,253 @@ void check_elementwise_categorical_glm_long_sums() {
     }
     double value() const { return sum + err; }
   };
-  Exact want_alpha[classes], want_beta[classes];
-  for (int i = 0; i < rows; ++i) {
-    double e[classes], sum = 0;
-    for (int k = 0; k < classes; ++k)
-      sum += e[k] = std::exp(alpha[k] + x[(size_t)i] * beta[k]);
-    for (int k = 0; k < classes; ++k) {
+  std::vector<Exact> want_alpha((size_t)c.classes),
+      want_beta((size_t)c.classes);
+  for (int i = 0; i < c.rows; ++i) {
+    const double xi = c.x[(size_t)i], wi = c.w[(size_t)i];
+    std::vector<double> e((size_t)c.classes);
+    double sum = 0;
+    for (int k = 0; k < c.classes; ++k)
+      sum += e[(size_t)k] =
+          std::exp(c.alpha[(size_t)k] + xi * c.beta[(size_t)k]);
+    for (int k = 0; k < c.classes; ++k) {
       const double t =
-          w[(size_t)i] * ((k == idata[(size_t)i] - 1 ? 1.0 : 0.0) - e[k] / sum);
-      want_alpha[k].add(t);
-      want_beta[k].add(x[(size_t)i] * t);
+          wi * ((k == c.y[(size_t)i] - 1 ? 1.0 : 0.0) - e[(size_t)k] / sum);
+      want_alpha[(size_t)k].add(t);
+      want_beta[(size_t)k].add(xi * t);
     }
   }
+  for (int k = 0; k < c.classes; ++k) {
+    const std::string at = std::to_string(k);
+    expect_ulp("elementwise cat glm long sum dalpha " + at, r.dalpha[(size_t)k],
+               want_alpha[(size_t)k].value(), 4);
+    expect_ulp("elementwise cat glm long sum dbeta " + at, r.dbeta[(size_t)k],
+               want_beta[(size_t)k].value(), 4);
+  }
+}
+
+// A finite reference is within `budget` spacings of the double at `scale`;
+// an infinite or NaN one is matched exactly (any NaN matches any NaN).
+void expect_clglm(const std::string& what, double got, double want,
+                  double scale, int64_t budget) {
+  if (std::isfinite(want))
+    expect_ulp_of(what, got, want, scale, budget);
+  else
+    expect_eq_or_both_nan(what, got, want);
+}
+
+// Every row term and every adjoint of the elementwise kernel against a
+// reference that forms each row's softmax more carefully than the kernel
+// does. The cases choose x, alpha and beta so that the reference starts
+// from the kernel's own logits: every finite logit is exact in double, in
+// any order of the products and sums, except in the overflow case, which
+// has one column, so that the kernel and the reference round x * beta + alpha
+// the same way.
+//
+// Error budgets: the kernel forms a row's term as log(1 / s) + (l_y - max),
+// where l_y - max is exact and log(1 / s) is off by a few ULP of 1 when the
+// sum s is near 1, so a term is within 4 spacings of max(1, |term|). Each
+// e_{y} - p of the backward is off by about one ULP of 1, so an adjoint is
+// within 4 spacings of the sum of the magnitudes that scale those
+// differences: |w_i| sum_k |beta_ck| for x, sum_i |w_i| for alpha and
+// sum_i |x_ic w_i| for beta.
+// Measured on arm64 the distances reach 1 spacing for the terms, 0.6 for
+// x and 0.2 for the sums.
+//
+// A nonfinite logit takes the kernel's other path: with a +inf logit the
+// probabilities are the softmax's limit, split evenly between the +inf
+// logits, and a -inf logit has probability 0. A nonfinite incoming adjoint
+// gives the IEEE result of adding w_i (e_{y_i} - p_i) row by row: NaN where
+// it meets a NaN, a zero or an infinity of the other sign.
+void check_clglm_rows(const std::string& name, const ClglmRows& c) {
+  const ClglmRowsResult r = run_clglm_rows(c);
+  const int rows = c.rows, cols = c.cols, classes = c.classes;
+  const auto X = [&](int i, int col) {
+    return c.x[(size_t)i + (size_t)col * rows];
+  };
+  const auto B = [&](int col, int k) {
+    return c.beta[(size_t)col + (size_t)k * cols];
+  };
+  // g(i, k) = e_{y_i} - p(i, k), to about one ULP.
+  std::vector<double> g((size_t)rows * classes);
+  for (int i = 0; i < rows; ++i) {
+    const int yi = c.y[(size_t)i] - 1;
+    std::vector<double> l((size_t)classes), e((size_t)classes);
+    for (int k = 0; k < classes; ++k) {
+      double v = 0;
+      for (int col = 0; col < cols; ++col) v += X(i, col) * B(col, k);
+      l[(size_t)k] = v + c.alpha[(size_t)k];
+    }
+    const double m = *std::max_element(l.begin(), l.end());
+    const bool inf_max = std::isinf(m) && m > 0;
+    for (int k = 0; k < classes; ++k)
+      e[(size_t)k] = inf_max ? (l[(size_t)k] == m ? 1.0 : 0.0)
+                             : std::exp(l[(size_t)k] - m);
+    // s = sum_k e_k, rest = s - e_y (the e_k of the other classes), and
+    // above = s - 1 (all but the first maximum, whose e_k is 1).
+    ExactSum s, rest, above;
+    const int first_max =
+        (int)(std::max_element(l.begin(), l.end()) - l.begin());
+    for (int k = 0; k < classes; ++k) {
+      s.add(e[(size_t)k]);
+      if (k != yi) rest.add(e[(size_t)k]);
+      if (k != first_max) above.add(e[(size_t)k]);
+    }
+    const double ly = l[(size_t)yi];
+    double want_row;
+    if (inf_max)
+      want_row = ly == m ? -std::log(s.value())
+                         : -std::numeric_limits<double>::infinity();
+    else
+      want_row = (ly - m) - std::log1p(above.value());
+    expect_clglm(name + " row " + std::to_string(i), r.out[(size_t)i], want_row,
+                 std::max(1.0, std::fabs(want_row)), 4);
+    for (int k = 0; k < classes; ++k)
+      g[(size_t)i + (size_t)k * rows] =
+          k == yi ? rest.value() / s.value() : -(e[(size_t)k] / s.value());
+  }
+  const auto G = [&](int i, int k) { return g[(size_t)i + (size_t)k * rows]; };
+  // d x(i, c) = w_i sum_k g(i, k) beta(c, k).
+  for (int i = 0; i < rows; ++i) {
+    const double wi = c.w[(size_t)i];
+    for (int col = 0; col < cols; ++col) {
+      ExactSum sum;
+      double scale = 0;
+      for (int k = 0; k < classes; ++k) {
+        sum.add_product(G(i, k), B(col, k));
+        scale += std::fabs(B(col, k));
+      }
+      const double want = wi * sum.value();
+      expect_clglm(
+          name + " dx " + std::to_string(i) + "," + std::to_string(col),
+          r.dx[(size_t)i + (size_t)col * rows], want, std::fabs(wi) * scale, 4);
+    }
+  }
+  // An adjoint that adds `term(i)` over the rows: the exact sum when every
+  // term is finite, else the plain sum of the rounded terms, which is NaN or
+  // an infinity.
+  const auto row_sum = [&](const std::string& what, double got,
+                           const std::function<double(int)>& factor, int k) {
+    ExactSum sum;
+    double plain = 0, scale = 0;
+    for (int i = 0; i < rows; ++i) {
+      const double f = factor(i);
+      sum.add_product(f, G(i, k));
+      plain += f * G(i, k);
+      scale += std::fabs(f);
+    }
+    const double want = std::isfinite(plain) ? sum.value() : plain;
+    expect_clglm(what, got, want, scale, 4);
+  };
   for (int k = 0; k < classes; ++k) {
     const std::string at = std::to_string(k);
-    expect_ulp("elementwise cat glm long sum dalpha " + at, dalpha[(size_t)k],
-               want_alpha[k].value(), 4);
-    expect_ulp("elementwise cat glm long sum dbeta " + at, dbeta[(size_t)k],
-               want_beta[k].value(), 4);
+    row_sum(
+        name + " dalpha " + at, r.dalpha[(size_t)k],
+        [&](int i) { return c.w[(size_t)i]; }, k);
+    for (int col = 0; col < cols; ++col)
+      row_sum(
+          name + " dbeta " + std::to_string(col) + "," + at,
+          r.dbeta[(size_t)col + (size_t)k * cols],
+          [&](int i) { return X(i, col) * c.w[(size_t)i]; }, k);
   }
+}
+
+// Rows whose count leaves a remainder of 3 for the four lanes of the
+// adjoints' compensated sums; logits so negative that their probabilities
+// underflow; logits that overflow to +inf; +-inf intercepts; and NaN and
+// +-inf incoming adjoints.
+void check_elementwise_categorical_glm_rows() {
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  // Four classes and one column, 4003 rows; w takes both signs and 0.
+  ClglmRows base;
+  base.rows = 4003;
+  base.classes = 4;
+  for (int i = 0; i < base.rows; ++i) {
+    base.x.push_back(0.25 + ((i * 37) % 101) / 128.0);
+    base.w.push_back(((i * 13) % 7 - 3) / 4.0);
+    base.y.push_back(i % 3 == 0 ? 1 + (i / 3) % base.classes : 1);
+  }
+  base.alpha = {0, -0.375, -1.0, -1.875};
+  base.beta = {0, 1, 2, 3};
+  check_clglm_rows("cat glm rows 4003", base);
+
+  // Two columns, 19 rows: the logits come from a matrix product.
+  ClglmRows two;
+  two.rows = 19;
+  two.cols = 2;
+  two.classes = 4;
+  for (int i = 0; i < two.rows; ++i) two.x.push_back((i * 37) % 101 / 128.0);
+  for (int i = 0; i < two.rows; ++i)
+    two.x.push_back(((i * 11) % 17 - 8) / 32.0);
+  for (int i = 0; i < two.rows; ++i) {
+    two.w.push_back(0.5 + (i % 5) / 8.0);
+    two.y.push_back(1 + (i * 7) % two.classes);
+  }
+  two.alpha = {0.5, -0.25, 0, 1};
+  two.beta = {0, 1, 0.5, -0.25, -1, 0.75, 1.5, 0};
+  check_clglm_rows("cat glm rows 19x2", two);
+
+  // Very negative logits, 4001 rows: every exp(l) would underflow, and
+  // after the shift by the row's max e^-720 is subnormal and the other two
+  // classes are exactly 0, including for outcomes in those classes.
+  ClglmRows under = base;
+  under.rows = 4001;
+  under.x.resize((size_t)under.rows);
+  under.w.resize((size_t)under.rows);
+  under.y.clear();
+  for (int i = 0; i < under.rows; ++i) under.y.push_back(1 + (i * 7) % 4);
+  under.alpha = {-1000, -1720, -1800, -2100};
+  under.beta = {0, 0.5, -0.5, 1};
+  check_clglm_rows("cat glm rows underflow", under);
+
+  // A NaN, then a +inf and a -inf, incoming adjoint in the 4003 rows.
+  ClglmRows seeds = base;
+  seeds.w[7] = nan;
+  check_clglm_rows("cat glm rows nan seed", seeds);
+  seeds = base;
+  seeds.w[10] = inf;
+  check_clglm_rows("cat glm rows inf seed", seeds);
+  seeds.w[4001] = -inf;
+  check_clglm_rows("cat glm rows +-inf seeds", seeds);
+
+  // Overflow, 21 rows: x = +-1e300 times beta = 1e10 is +-inf for the last
+  // class, the other logits stay finite. With an outcome in the last class
+  // a +inf row's term is 0, else -inf; a -inf logit has probability 0.
+  ClglmRows over;
+  over.rows = 21;
+  over.classes = 4;
+  for (int i = 0; i < over.rows; ++i) {
+    over.x.push_back(i == 3 || i == 8 ? 1e300
+                     : i == 12        ? -1e300
+                                      : 0.25 + i / 64.0);
+    over.w.push_back(1.0 + (i % 3) / 4.0);
+    over.y.push_back(i == 3 ? 4 : 1 + (i * 5) % 4);
+  }
+  over.alpha = {0, -0.5, 0.25, -1};
+  over.beta = {0, 1, 2, 1e10};
+  check_clglm_rows("cat glm rows overflow", over);
+  // The same rows with infinite incoming adjoints: on a row whose
+  // probabilities are exactly 0 and 1, an infinity times e_y - p = 0 is NaN.
+  ClglmRows over_seeds = over;
+  over_seeds.w[3] = inf;
+  over_seeds.w[5] = -inf;
+  check_clglm_rows("cat glm rows overflow inf seeds", over_seeds);
+
+  // +-inf intercepts, 18 rows: two classes tie at +inf and share the
+  // probability, a third is -inf. Every outcome is a +inf class, so every
+  // term is log(1/2).
+  ClglmRows inf_alpha;
+  inf_alpha.rows = 18;
+  inf_alpha.classes = 4;
+  for (int i = 0; i < inf_alpha.rows; ++i) {
+    inf_alpha.x.push_back((i - 9) / 8.0);
+    inf_alpha.w.push_back(1.0 - (i % 4) / 8.0);
+    inf_alpha.y.push_back(3 + i % 2);
+  }
+  inf_alpha.alpha = {-inf, 0, inf, inf};
+  inf_alpha.beta = {1, -2, 0.5, 3};
+  check_clglm_rows("cat glm rows inf alpha", inf_alpha);
 }
 
 }  // namespace
@@ -1634,6 +1888,7 @@ int main() {
   irglm::check_vectorize_then_fuse();
   check_rating_scale_models();
   check_elementwise_categorical_glm_long_sums();
+  check_elementwise_categorical_glm_rows();
   std::printf("%d cases\n", cases_run);
   print_ulp_stats();
   return finish("test_stanlir_fuse_glm");
