@@ -9,6 +9,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/parfor_loop.hpp>
 #include <stanli/reduce_sum.hpp>
+#include <stanli/row_kernel.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_model_runner.hpp>
@@ -546,6 +547,192 @@ void check_row_windows() {
   for (const auto& bind : past->bindings) past_windows += bind.rows ? 1 : 0;
   expect_true("row windows: a window past the end stays whole",
               past_windows == 1);
+}
+
+// Row windows inside a packed capture, and the tiled adjoint merge. Seven
+// captures make the outliner pack the first two into one Concat input: r
+// (whole, 4 elements) and then a, a window that starts at row lo + kmin = 1.
+// So a's binding has offset 4 + 1 = 5 into the packed input. With L = 5000
+// rows, each input's touched range is longer than two 2048-row merge tiles,
+// so with two or more threads the merge runs on the team. Variants read
+// before the start or past the end of a vector; those captures stay whole,
+// and every thread count must throw the un-outlined loop's error.
+void check_packed_row_windows_and_index_errors() {
+  constexpr int32_t L = 5000;
+  constexpr int32_t kLo = 3;
+  constexpr int32_t kHi = L - 2;
+  enum class Variant { Ok, Negative, PastEnd };
+  auto build_module =
+      [&](Variant v) -> std::pair<std::shared_ptr<Module>, uint32_t> {
+    auto mod = std::make_shared<Module>();
+    Builder b(*mod);
+    const uint32_t fn_id = b.begin_function(FunctionRole::LogProb);
+    const ValueId rho = b.param(Type::vec(4), true, true);
+    const ValueId alpha = b.param(Type::vec(L), true, true);
+    std::vector<ValueId> betas;
+    for (int k = 0; k < 5; ++k)
+      betas.push_back(b.param(Type::vec(L), true, true));
+    // Runtime values, so the loop captures them instead of the parameters.
+    const ValueId r = b.unary(UnaryOp::Exp, rho);
+    const ValueId a = b.unary(UnaryOp::Exp, alpha);
+    std::vector<ValueId> bs;
+    for (ValueId beta : betas) bs.push_back(b.unary(UnaryOp::Tanh, beta));
+    const ValueId lo = b.constant_i32(kLo);
+    const ValueId hi = b.constant_i32(kHi);
+    b.for_loop(lo, hi, {}, [&](ValueId iv, const std::vector<ValueId>&) {
+      auto at = [&](ValueId vec, int32_t k) {
+        if (k == 0) return b.extract(vec, {iv});
+        const ValueId idx =
+            k > 0 ? b.binary(BinaryOp::IAdd, iv, b.constant_i32(k))
+                  : b.binary(BinaryOp::ISub, iv, b.constant_i32(-k));
+        return b.extract(vec, {idx});
+      };
+      // First uses fix the capture order: r, then a, then b0..b4.
+      const ValueId r1 = b.extract(r, {b.constant_i32(1)});
+      // Negative: a[iv - 4] is a[-1] on the first trip.
+      const ValueId am = at(a, v == Variant::Negative ? -(kLo + 1) : -2);
+      const ValueId a0 = at(a, 0);
+      const ValueId ap = at(a, 1);
+      // PastEnd: b0[iv + 3] is past the end on the last two trips.
+      const ValueId b0 = at(bs[0], v == Variant::PastEnd ? 3 : 0);
+      const ValueId b1 = at(bs[1], 0);
+      const ValueId b2 = at(bs[2], 0);
+      const ValueId b3 = at(bs[3], 0);
+      const ValueId b4 = at(bs[4], 0);
+      ValueId t = b.binary(BinaryOp::Mul, am, b0);
+      t = b.binary(BinaryOp::Sub, t, b.binary(BinaryOp::Mul, ap, b1));
+      t = b.binary(BinaryOp::Add, t, b.binary(BinaryOp::Mul, a0, r1));
+      t = b.binary(BinaryOp::Add, t, b.binary(BinaryOp::Mul, b2, b3));
+      t = b.binary(BinaryOp::Sub, t, b4);
+      b.target_add(b.unary(UnaryOp::Neg, b.unary(UnaryOp::Log1pExp, t)));
+      return std::vector<ValueId>{};
+    });
+    b.set_results({});
+    return {std::move(mod), fn_id};
+  };
+  std::vector<LiveIn> ins{LiveIn{"rho", 4, true, true},
+                          LiveIn{"alpha", L, true, true}};
+  for (int k = 0; k < 5; ++k)
+    ins.push_back(LiveIn{"beta" + std::to_string(k), L, true, true});
+  const int64_t width = 4 + 6 * (int64_t)L;
+  std::vector<double> x((size_t)width);
+  for (int64_t k = 0; k < width; ++k)
+    x[(size_t)k] = 0.4 * std::sin(0.37 * double(k)) - 0.1;
+  const std::vector<int> tpcs =
+      thread_safe_build() ? std::vector<int>{1, 2, 4, 8} : std::vector<int>{1};
+
+  auto compile_oracle = [&](Variant v) {
+    auto [om, ofn] = build_module(v);
+    ParForScope disable(-1);
+    expect_true("packed windows: oracle not outlined",
+                pass_outline_parfor_loops(*om, ofn) == 0);
+    return compile_high_module(om, ofn, ins);
+  };
+  auto compile_outlined = [&](Variant v) {
+    auto [om, ofn] = build_module(v);
+    ParForScope force(8);
+    expect_true("packed windows: outlined",
+                pass_outline_parfor_loops(*om, ofn) == 1);
+    const auto* spec =
+        static_cast<const ParForSpec*>(om->sites.back().udata.get());
+    return std::make_pair(*spec, compile_high_module(om, ofn, ins));
+  };
+
+  // The valid loop: windows, packing and the tiled merge.
+  {
+    StanLirRunner oracle_runner(compile_oracle(Variant::Ok));
+    std::vector<double> oracle_grad((size_t)width, 0.0);
+    const double oracle_lp =
+        oracle_runner.gradient(nullptr, x.data(), nullptr, oracle_grad.data());
+    auto [spec, prog] = compile_outlined(Variant::Ok);
+    bool packed_window = false;
+    int windows = 0;
+    for (const auto& bind : spec.bindings) {
+      windows += bind.rows ? 1 : 0;
+      if (bind.rows && bind.input == 0 && bind.offset == 5 && bind.span == 3)
+        packed_window = true;
+    }
+    expect_true("packed windows: a is a window at offset 5 in the packed input",
+                packed_window);
+    expect_true("packed windows: a and b0..b4 are windows", windows == 6);
+
+    std::vector<double> ref_grad;
+    double ref_lp = 0.0;
+    ParForScope force(8);
+    for (int tpc : tpcs) {
+      std::unique_ptr<ReduceExecutionContext> team;
+      if (tpc > 1) team = std::make_unique<ReduceExecutionContext>(tpc);
+      StanLirRunner runner(prog);
+      const int64_t team_before = parfor_dispatch_counts().team;
+      std::vector<double> grad((size_t)width, 0.0);
+      const double lp =
+          runner.gradient(team.get(), x.data(), nullptr, grad.data());
+      const std::string tag = "packed windows: tpc=" + std::to_string(tpc);
+      if (tpc > 1 && row_threads(tpc) > 1)
+        expect_true(tag + " ran on the team (tiled merge)",
+                    parfor_dispatch_counts().team > team_before);
+      expect_true(
+          tag + " lp matches the un-outlined loop",
+          std::fabs(lp - oracle_lp) <= 1e-12 * (1.0 + std::fabs(oracle_lp)));
+      int bad = 0;
+      for (int64_t k = 0; k < width; ++k)
+        bad += std::fabs(grad[(size_t)k] - oracle_grad[(size_t)k]) <=
+                       1e-12 * (1.0 + std::fabs(oracle_grad[(size_t)k]))
+                   ? 0
+                   : 1;
+      expect_true(tag + " grad matches the un-outlined loop", bad == 0);
+      if (ref_grad.empty()) {
+        ref_grad = grad;
+        ref_lp = lp;
+        continue;
+      }
+      int diff = 0;
+      for (int64_t k = 0; k < width; ++k)
+        diff += bits_equal(grad[(size_t)k], ref_grad[(size_t)k]) ? 0 : 1;
+      expect_true(tag + " lp and grad bit-identical",
+                  bits_equal(lp, ref_lp) && diff == 0);
+    }
+  }
+
+  // Reads before the start or past the end: the capture stays whole and
+  // the error is the un-outlined loop's.
+  for (const Variant v : {Variant::Negative, Variant::PastEnd}) {
+    const std::string name =
+        v == Variant::Negative ? "negative index" : "past-end index";
+    auto error_of = [&](const std::shared_ptr<StanLirProgram>& prog,
+                        ReduceExecutionContext* team) {
+      StanLirRunner runner(prog);
+      std::vector<double> grad((size_t)width, 0.0);
+      try {
+        (void)runner.gradient(team, x.data(), nullptr, grad.data());
+      } catch (const std::exception& e) {
+        return std::string(e.what());
+      }
+      return std::string();
+    };
+    const std::string expected = error_of(compile_oracle(v), nullptr);
+    expect_true("packed windows: " + name + " oracle throws",
+                !expected.empty());
+    auto [spec, prog] = compile_outlined(v);
+    int windows = 0;
+    for (const auto& bind : spec.bindings) windows += bind.rows ? 1 : 0;
+    expect_true("packed windows: " + name + " capture stays whole",
+                windows == 5);
+    ParForScope force(8);
+    for (int tpc : tpcs) {
+      std::unique_ptr<ReduceExecutionContext> team;
+      if (tpc > 1) team = std::make_unique<ReduceExecutionContext>(tpc);
+      const int64_t team_before = parfor_dispatch_counts().team;
+      const std::string got = error_of(prog, team.get());
+      const std::string tag =
+          "packed windows: " + name + " tpc=" + std::to_string(tpc);
+      if (tpc > 1 && row_threads(tpc) > 1)
+        expect_true(tag + " ran on the team",
+                    parfor_dispatch_counts().team > team_before);
+      expect_true(tag + " throws the un-outlined error (" + got + ")",
+                  got == expected);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1143,6 +1330,7 @@ int main() {
   check_bit_exact_parity(3);
   check_bit_exact_parity(8);  // exercises > 6 captured inputs Concat packing
   check_row_windows();
+  check_packed_row_windows_and_index_errors();
   check_deterministic_exceptions(false);
   check_deterministic_exceptions(true);
   check_mcmc_byte_identical_draws();

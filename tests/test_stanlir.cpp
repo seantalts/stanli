@@ -6126,12 +6126,23 @@ void test_m2_expanded_block_simd_parity() {
 // is inv_logit_lane, which the JIT's block path computes 64 lanes at a time
 // for vectors of 4 or more and element by element otherwise; erfc's slope is
 // computed inline by the JIT. Both must have the interpreter's bits,
-// including at the 700 cutoff, erfc's |x| = 2 switch and underflow, the
-// infinities and NaN.
+// including at the 700 cutoff, erfc's |x| = 2 switch and underflow, a
+// finite x whose square overflows (1e200), a nonzero subnormal slope (27),
+// the infinities and NaN, and nonfinite seeds. A NaN result must be NaN on
+// both paths; its sign and payload may differ. Every other value must have
+// the same bits.
 void test_jit_vector_log1p_exp_erfc() {
   const auto same_bits = [](double a, double b) {
+    if (std::isnan(a) || std::isnan(b)) return std::isnan(a) && std::isnan(b);
     return std::memcmp(&a, &b, sizeof(double)) == 0;
   };
+  {
+    // The x = 27 point is meant to give erfc a subnormal, nonzero slope.
+    const double slope =
+        1.1283791670955126 * std::exp(-27.0 * 27.0);  // 2/sqrt(pi)
+    expect_true("erfc slope at 27 is subnormal",
+                slope > 0.0 && slope < std::numeric_limits<double>::min());
+  }
   for (const UnaryOp u : {UnaryOp::Log1pExp, UnaryOp::Erfc})
     for (const int N : {70, 5, 3, 1})
       for (const bool joint : {false, true}) {
@@ -6178,9 +6189,9 @@ void test_jit_vector_log1p_exp_erfc() {
              {0.0,    -0.0,  2.0,   -2.0,   2.0000000000000004,
               -2.5,   6.0,   27.5,  30.0,   -36.0,
               699.9,  700.0, 700.5, -700.5, -744.0,
-              -746.0, 800.0, inf,   -inf,   qnan,
-              -qnan})
-          for (const double sv : {1.25, -0.0})
+              -746.0, 800.0, 27.0,  1e200,  -1e200,
+              inf,    -inf,  qnan,  -qnan})
+          for (const double sv : {1.25, -0.0, inf, -inf, qnan})
             for (const int lane : {0, N - 1}) {
               std::vector<double> pt = base;
               pt[lane] = ev;

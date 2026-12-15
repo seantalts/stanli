@@ -104,6 +104,11 @@ bool const_int_value(const ir::Module& m, const std::vector<ir::OpId>& def,
   return true;
 }
 
+bool fits_int32(int64_t v) {
+  return v >= std::numeric_limits<int32_t>::min() &&
+         v <= std::numeric_limits<int32_t>::max();
+}
+
 bool is_disallowed_kernel(uint16_t opcode) {
   switch (opcode) {
     case OP_REDUCE_SUM:
@@ -264,7 +269,8 @@ struct BodyCheck {
           int64_t lo = 0, hi = 0;
           int64_t trips = 8;
           if (const_int_value(m, def, m.in(op, 0), &lo) &&
-              const_int_value(m, def, m.in(op, 1), &hi)) {
+              const_int_value(m, def, m.in(op, 1), &hi) && fits_int32(lo) &&
+              fits_int32(hi)) {
             trips = hi >= lo ? (hi - lo + 1) : 0;
           }
           const double inner_ns = walk_region(m, def, op.region_id(0));
@@ -375,6 +381,12 @@ ParForAnalysis analyze_parfor_loop_impl(const Module& m,
     res.reason = "For bounds are not compile-time constants";
     return res;
   }
+  // Stan loop bounds are 32-bit ints. Holding to that range keeps the trip
+  // count, the chunk partition and the row-window proof free of overflow.
+  if (!fits_int32(lo) || !fits_int32(hi)) {
+    res.reason = "For bounds are outside the 32-bit int range";
+    return res;
+  }
   if (hi < lo) {
     res.reason = "For trip count is zero";
     return res;
@@ -435,11 +447,13 @@ std::optional<int64_t> iv_offset(const Module& m, const std::vector<OpId>& def,
   if (op.kind != OpKind::Binary || op.n_in != 2) return std::nullopt;
   const auto sub = (BinaryOp)op.sub;
   int64_t k = 0;
+  // k must be a 32-bit int, so that -k and iv + k cannot overflow.
   if (sub == BinaryOp::IAdd || sub == BinaryOp::ISub) {
-    if (m.in(op, 0) == iv && const_int_value(m, def, m.in(op, 1), &k))
+    if (m.in(op, 0) == iv && const_int_value(m, def, m.in(op, 1), &k) &&
+        fits_int32(k))
       return sub == BinaryOp::IAdd ? k : -k;
     if (sub == BinaryOp::IAdd && m.in(op, 1) == iv &&
-        const_int_value(m, def, m.in(op, 0), &k))
+        const_int_value(m, def, m.in(op, 0), &k) && fits_int32(k))
       return k;
   }
   return std::nullopt;
@@ -482,6 +496,9 @@ std::optional<std::pair<int64_t, int64_t>> row_window(
   };
   walk(for_.region_id(0));
   if (!ok || kmin > kmax) return std::nullopt;
+  // analyze_parfor_loop and iv_offset keep lo, hi and every k in the
+  // 32-bit range, so these sums cannot overflow int64_t.
+  if (!fits_int32(lo) || !fits_int32(hi)) return std::nullopt;
   // Every trip's element must be in range, so that no index changes from
   // valid to invalid.
   if (lo + kmin < 0 || hi + kmax >= t.size()) return std::nullopt;
@@ -534,12 +551,8 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
   // Per captured value: its row window [kmin, kmax], if it has one.
   std::vector<std::optional<std::pair<int64_t, int64_t>>> cap_rows;
   std::unordered_map<uint32_t, int64_t> rows_kmin;  // child param -> kmin
-  int64_t max_trips = 0;
-  for (int64_t c = 0; c < chunks; ++c) {
-    const int64_t total = info.hi - info.lo + 1;
-    max_trips =
-        std::max(max_trips, (total * (c + 1)) / chunks - (total * c) / chunks);
-  }
+  const int64_t max_trips =
+      ParForSpec::longest_chunk(info.hi - info.lo + 1, chunks);
 
   int64_t flat_at = 2;
   for (ValueId ov : outer_vals) {
@@ -1270,8 +1283,11 @@ struct ParForState : KernelState {
         spec.window(b, c, &first, &count);
         const int64_t lo = std::max(begin, first);
         const int64_t hi = std::min(end, first + count);
-        const double* src = cg + b.at - first;
-        for (int64_t j = lo; j < hi; ++j) dst[j] += src[j];
+        if (lo >= hi) continue;
+        // src[0] is row `first`; index by offset so the pointer never
+        // leaves the chunk's gradient buffer.
+        const double* src = cg + b.at;
+        for (int64_t j = lo; j < hi; ++j) dst[j] += src[j - first];
       }
     }
   }

@@ -64,12 +64,25 @@ struct ParForSpec {
   int64_t chunks = 1;
   double work_ns = 0.0;
 
+  // floor(total * c / chunks) for 0 <= c <= chunks, without forming
+  // total * c. With total = q * chunks + r, the result is
+  // q * c + floor(r * c / chunks), and r * c < chunks^2 fits in uint64_t
+  // because chunks <= total < 2^32 (loop bounds are 32-bit ints).
+  static int64_t partition_point(int64_t total, int64_t chunks, int64_t c) {
+    const int64_t q = total / chunks;
+    const uint64_t r = (uint64_t)(total % chunks);
+    return q * c + (int64_t)((r * (uint64_t)c) / (uint64_t)chunks);
+  }
+  // The trip count of the longest chunk: ceil(total / chunks).
+  static int64_t longest_chunk(int64_t total, int64_t chunks) {
+    return total / chunks + (total % chunks != 0 ? 1 : 0);
+  }
   // Chunk c's trips [*c_lo, *c_hi]. The partition depends only on lo, hi
   // and chunks, never on the thread count.
   void chunk_bounds(int64_t c, int64_t* c_lo, int64_t* c_hi) const {
     const int64_t total = hi - lo + 1;
-    *c_lo = lo + (total * c) / chunks;
-    *c_hi = lo + (total * (c + 1)) / chunks - 1;
+    *c_lo = lo + partition_point(total, chunks, c);
+    *c_hi = lo + partition_point(total, chunks, c + 1) - 1;
   }
   // Binding b's first parent element and element count in chunk c.
   void window(const Binding& b, int64_t c, int64_t* first,
