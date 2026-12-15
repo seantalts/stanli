@@ -270,6 +270,10 @@ struct EvalState {
   // the call site is marked unit_seed. Other forwards leave it false, so a
   // value-only caller of forward() pays nothing for that work.
   bool unit_reverse_follows = false;
+  // The runner has bound data other than the module's own
+  // (InterpRunner::set_data). A kernel must then not use anything that a
+  // pass read from the module's data while it prepared the program.
+  bool data_rebound = false;
 };
 
 // A view of one contiguous buffer. len == 1 means scalar.

@@ -3734,6 +3734,8 @@ FoldEvaluator::FoldEvaluator(Module& m, const double* data,
   sites_.bind(m, frame_, eval_);
   frame_.print_sink = &sink_;
   if (data) frame_.data = data;
+  eval_.data_rebound =
+      frame_.data != (m.data_pool.empty() ? nullptr : m.data_pool.data());
   // The values of Consts, and of Args when the module's own data is
   // bound, are there before any op runs, as InterpRunner's prefill made
   // them: a caller may run an op without running its Const operand.

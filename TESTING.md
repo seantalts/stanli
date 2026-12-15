@@ -1043,6 +1043,7 @@ To run the post-merge jobs on a branch, use
 | [posteriordb cross-path](#comparing-stanlis-execution-paths) | the posteriordb models under the same configurations | each other, within 1e-11 | by hand after pass changes | an error present in both cells |
 | [compiler producer parity](#stan-language-coverage) | compact MIR bytes from the native, JavaScript and Windows (`stanli-compile.exe`) compilers | each other, byte for byte | PR | numerical behavior |
 | [interpreter oracle](#the-interpreter-oracle) | every fixture, lit case and regression model at 5 points: log density, gradient at 2 of them, `write_array`, printed output and errors | the MIR interpreter on `--passes none` MIR, with a ledger | PR (CTest) | solver models below the solver's tolerance, gradients of models with more than 200 parameters, and a bug that the interpreter shares |
+| sparse data products ([`tests/test_sparse_indicator_mv.cpp`](tests/test_sparse_indicator_mv.cpp)) | `X * beta` and `X * B` whose data `X` the pass stores in sparse form: the sparse kernels, the pass on StanLIR programs in the interpreter and native code, data bound with `set_data`, and a Stan model compiled end to end and checked by the High and Core verifiers | the dense kernels, in every bit for infinity, operands near `DBL_MAX` that overflow in one order of adding but not the other (in both directions), signed zeros and rebound data, with any two NaNs counted as equal; otherwise within 2 spacings of the double at the sum of the terms' magnitudes from the exact sum | PR (CTest). The browser WebAssembly JIT runs the same products in `tests/test_wasm_jit_parity.cjs` post-merge | overflow orders other than the tested ones, which the operand bounds rule out by argument rather than by test |
 | Rethinking regeneration | the 62 Rethinking fixtures, regenerated from the book's code with pinned `rethinking` | the checked-in files, byte for byte | nightly, and pushes to `main` that touch them | |
 
 #### Samplers and algorithms
@@ -1166,6 +1167,40 @@ the Stan Math code that they replace.
 [`tests/test_density_fused.cpp`](tests/test_density_fused.cpp) compares the
 two over every activity mask, shape, edge value and rejection message. Normal
 and cauchy may differ by 2 ULP. The other five must match in every bit.
+
+When a data matrix has many repeated rows, stanli computes `X * beta` once
+for each distinct row. It can also add up a normal, bernoulli, binomial or
+poisson likelihood over those distinct rows with sufficient statistics.
+[`tests/test_stanlir_unique_row.cpp`](tests/test_stanlir_unique_row.cpp)
+runs each family as a plain density and as a GLM, normalized and with
+`propto`, with the rewrite on and off. lp and the gradient must agree to
+1e-13 relative, or both runs must give the same error or the same non-finite
+value. The test points include infinite and NaN coefficients and bad scales,
+and outcomes outside the support must keep the original rejection. It also
+checks the limits on the number of distinct rows, a data matrix with an
+infinite entry (left alone), and trials shared by every row. The interpreter
+and the JIT must give the same bits, a second gradient must repeat them, and
+each rewritten program must emit as WebAssembly.
+
+The compiler replaces small matrix products, quadratic forms, Cholesky
+factors, triangular solves and diagonal scalings of at most 6 x 6 with
+scalar operations.
+[`tests/test_stanlir_small_matrix.cpp`](tests/test_stanlir_small_matrix.cpp)
+runs each operation at sizes 1 to 6, for each activity mask, against the
+kernel call that it replaces. The two must throw the same error. Otherwise
+each value of the log density and the gradient must satisfy
+`|got - want| <= 1e-11 * |want|`. A zero must be zero, and NaN and infinity
+must be where the kernel has them. This is a relative bound, not an ULP
+bound. The test compares gradients only where the log density is finite.
+The edge points include matrices that are not positive definite or not
+symmetric, zero and non-finite diagonals, and infinite or NaN entries.
+Regression cases cover Cholesky pivots that are zero in exact arithmetic
+or just above the margin where the kernel takes over, triangular solves
+with a zero or subnormal diagonal entry, `quad_form_sym` with asymmetric
+weights, and a solve whose pullback would underflow. On generated code the
+inlined program must match the interpreter in every bit, except that any
+NaN matches any other NaN. Whole models compare the pipeline with Stan
+Math.
 
 When we add a regression test, we first check that it fails against the
 source from before the fix.

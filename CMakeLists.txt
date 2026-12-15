@@ -473,6 +473,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/kernel_registry.cpp
   runtime/src/stanlir_model_runner.cpp
   runtime/kernels/elementwise.cpp
+  runtime/kernels/sparse_data_product.cpp
   runtime/kernels/densities.cpp
   runtime/kernels/glm_kernels.cpp
   runtime/kernels/fused_glm_gather.cpp
@@ -549,13 +550,16 @@ set(STANLI_IR_SOURCES
   runtime/src/stanlir_pipeline.cpp
   runtime/src/stanlir_loop_tables.cpp
   runtime/src/stanlir_stdlib_inline.cpp
+  runtime/src/stanlir_small_matrix.cpp
   runtime/src/stanlir_lower_mir.cpp
   runtime/src/stdlib_mir.cpp
   runtime/src/stanlir_runner.cpp
   runtime/src/stanlir_jit_runner.cpp
   runtime/src/stanlir_fuse_glm.cpp
+  runtime/src/stanlir_sparse_mv.cpp
   runtime/src/stanlir_reroll.cpp
-  runtime/src/stanlir_profile.cpp)
+  runtime/src/stanlir_profile.cpp
+  runtime/src/stanlir_unique_row.cpp)
 if(EMSCRIPTEN)
   list(APPEND STANLI_IR_SOURCES runtime/src/stanlir_wasm_emit.cpp)
 endif()
@@ -584,6 +588,7 @@ if(EMSCRIPTEN)
     runtime/src/stanlir_passes.cpp
     runtime/src/stanlir_lower_mir.cpp
     runtime/src/stanlir_stdlib_inline.cpp
+    runtime/src/stanlir_small_matrix.cpp
     runtime/src/stanlir_block_plan.cpp
     runtime/src/stanlir_wasm_emit.cpp
     runtime/src/stanlir_verify.cpp
@@ -1431,6 +1436,10 @@ set_tests_properties(test_prep_profile PROPERTIES
 add_executable(bench_dense_blas EXCLUDE_FROM_ALL
   tools/bench_dense_blas.cpp tests/tbb_stub.cpp)
 target_link_libraries(bench_dense_blas PRIVATE stanli)
+# Crossover sweep behind the limits of the sparse data-matrix products.
+add_executable(bench_sparse_product EXCLUDE_FROM_ALL
+  tools/bench_sparse_product.cpp tests/tbb_stub.cpp)
+target_link_libraries(bench_sparse_product PRIVATE stanli)
 # Stress of Accelerate's BLAS and LAPACK routines with its own threads, each
 # call compared with the single-threaded result. Needs macOS 15 or later.
 if(APPLE)
@@ -1773,6 +1782,7 @@ set(STANLI_TESTS
   test_solve test_solve_forwards test_solve_reuse
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture
   test_stanlir test_stanlir_passes test_stanlir_verify test_stanlir_lower test_stanlir_fuse_glm
+  test_stanlir_small_matrix
   test_stanlir_fuzzer
   test_stanlir_background_jit
   test_stanlir_reroll test_stanlir_profile test_stanlir_wasm_emit
@@ -1784,7 +1794,8 @@ set(STANLI_TESTS
   test_structured_arrays test_pathfinder test_algorithms test_unconstrain
   test_init_interp test_constrain_structured test_csr_times_vector
   test_hmm_marginal
-  test_laplace)
+  test_laplace
+  test_sparse_indicator_mv)
 foreach(STANLI_TEST IN LISTS STANLI_TESTS)
   stanli_add_test(${STANLI_TEST})
 endforeach()
@@ -1813,8 +1824,12 @@ endif()
 stanli_embed_stanc(test_stanlir_wasm_emit)
 # The end-to-end cases of pass_sink_target_add_twosum compile Stan source.
 stanli_embed_stanc(test_stanlir_passes)
+# test_compiled_model compiles a Stan model with a sparse design matrix.
+stanli_embed_stanc(test_sparse_indicator_mv)
 # runtime_range_dot_source compiles Stan source.
 stanli_embed_stanc(test_stanlir_lower)
+# The end-to-end cases compare whole models with Stan Math.
+stanli_embed_stanc(test_stanlir_small_matrix)
 # Pure StanLIR IR unit test: links stanli_ir without heavy Stan Math kernels,
 # SUNDIALS, MIR fixtures or the Stan Math test PCH.
 add_executable(test_stanlir_stage tests/test_stanlir_stage.cpp)
@@ -1867,6 +1882,18 @@ if(STANLI_EMBED_OBJECT)
     set_tests_properties(test_stdlib_custom_vjp_jit PROPERTIES ENVIRONMENT
                          "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
   endif()
+  # pass_unique_rows: each collapsed likelihood and deduplicated product
+  # against the same model compiled without it, and the interpreter's bits
+  # on the JIT (the test picks the engine for each program itself).
+  stanli_add_test(test_stanlir_unique_row)
+  stanli_embed_stanc(test_stanlir_unique_row)
+  # The test checks that each rewritten program emits as WebAssembly.
+  if(NOT EMSCRIPTEN)
+    target_sources(test_stanlir_unique_row
+                   PRIVATE runtime/src/stanlir_wasm_emit.cpp)
+  endif()
+  set_tests_properties(test_stanlir_unique_row PROPERTIES ENVIRONMENT
+                       "STANLI_VERIFY_IR=1")
 endif()
 # The parts of these two that check the environment switches themselves,
 # which only a build that reads the switches can run.
@@ -2556,7 +2583,7 @@ endforeach()
 # without running the heavy Stan Math density-oracle shards or full corpus.
 set(STANLI_SAN_PR_TESTS
   test_stanlir test_stanlir_passes test_stanlir_stage test_stanlir_verify
-  test_stanlir_lower test_stanlir_fuse_glm test_stanlir_fuzzer
+  test_stanlir_lower test_stanlir_fuse_glm test_stanlir_small_matrix test_stanlir_fuzzer
   test_stanlir_background_jit test_stanlir_reroll test_stanlir_profile test_stanlir_wasm_emit
   test_stanli_jit test_row_kernel test_parfor_loops test_reduce_sum
   test_wa_parallel test_callback_runner_lifetime

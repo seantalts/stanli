@@ -9,11 +9,16 @@
 //   1. Normalize     the function as lowered ("lower").
 //   2. Prep-Data     loops over data become tables built at preparation.
 //   3. Scalar/Loop   rerolling, the fixed point of run_stanlir_passes, the
-//                    density sums and the GLM and dot fusions.
+//                    density sums, the repeated design rows
+//                    (stanlir_unique_row.hpp) and the GLM and dot fusions.
 //   4. Stdlib-Inline vectorized stdlib densities become StanLIR loops, and
 //                    the passes that the inlined loops expose run again.
+//   4b. Small-Matrix matrix kernels of at most 6 x 6 become scalar ops
+//                    (stanlir_small_matrix.hpp).
 //   5. Loop cleanup  elementwise fusion and the hoists that need the fused
 //                    loops; then whole-container gathers become kernels.
+//                    A product of a sparse data matrix carries the matrix
+//                    in compressed form.
 //   6. ParFor        a long log_prob loop becomes a parallel kernel call.
 //   7. AD and core   finish_program: build_reverse_ad, lower_to_core.
 //
@@ -28,6 +33,8 @@
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_passes.hpp>
+#include <stanli/stanlir_unique_row.hpp>
+#include <stanli/stanlir_small_matrix.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include "stanlir_passes_internal.hpp"
 
@@ -54,12 +61,15 @@ class ModelPipeline {
       stage("stanlir_passes");
       pass_inline_stdlib_densities(m_, fn_, opt_);
       stage("inline_stdlib_densities");
+      small_matrix();
       pass_fuse_run_dots(m_, fn_, false);
       stage("fuse_run_dots");
+      sparse_data_products();
       return;
     }
     scalar_and_loop();
     const int n_inlined = stdlib_inline();
+    small_matrix();
     loop_cleanup(n_inlined);
     if (outline_parfor) pass_outline_parfor_loops(m_, fn_);
   }
@@ -129,6 +139,12 @@ class ModelPipeline {
       pass_vectorize_for_interp(m_, fn_, nullptr);
       stage("vectorize_for_interp");
     }
+    // Before the GLM fusion, which would take the GLM calls that this
+    // collapses, and before stdlib inlining, which turns the densities into
+    // loops.
+    if (passes_.unique_rows &&
+        pass_unique_rows(m_, fn_, passes_.unique_row_stats) > 0)
+      stage("unique_rows");
     // The rows that pass_reroll_densities and the loop vectorizer batch from
     // the trips of a rating scale or partial credit model.
     const FuseGlmOptions glm = fuse_glm_options_from_env();
@@ -175,6 +191,13 @@ class ModelPipeline {
     return n_inlined;
   }
 
+  // 4b. Small-Matrix. After the fixed point, whose fusions match the kernel
+  // calls, and before the loop cleanup, which hoists the scalars.
+  void small_matrix() {
+    if (pass_inline_small_matrix(m_, fn_, opt_) > 0)
+      stage("inline_small_matrix");
+  }
+
   // 5. Loop cleanup.
   void loop_cleanup(int n_inlined) {
     const int n_fused = pass_fuse_elementwise_into_loops(m_, fn_, opt_);
@@ -205,6 +228,11 @@ class ModelPipeline {
     }
     pass_gather_kernels(m_, fn_);
     stage("gather_kernels");
+    sparse_data_products();
+  }
+
+  void sparse_data_products() {
+    if (pass_sparse_data_products(m_, fn_) > 0) stage("sparse_data_products");
   }
 
   Module& m_;

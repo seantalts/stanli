@@ -29,7 +29,7 @@ multiply-add) are permitted, while domain checks, rejection behavior, and
 | Phase | What gets faster | Key passes |
 | --- | --- | --- |
 | [1. Prep-time data work](#1-doing-data-only-work-once-before-sampling-starts) | Data-only math, lookup tables, `propto` constants, and sufficient statistics run once at model load. | `pass_loop_data_tables`, `pass_loop_data_hoist_and_spec`, `prune_additive_terms`, `pass_fold_loop_target_terms` |
-| [2. Loops to vectors & fused GLMs](#2-turning-scalar-stan-loops-into-vectorized--fused-operations) | Scalar likelihood loops and `brms`-style random-effect GLMs fuse into blocked kernels. | `pass_reroll_densities`, `pass_sum_density_runs`, `pass_vectorize_for_interp`, `pass_fuse_glm_gather`, `pass_fuse_categorical_glm`, `pass_fuse_run_dots` |
+| [2. Loops to vectors & fused GLMs](#2-turning-scalar-stan-loops-into-vectorized--fused-operations) | Scalar likelihood loops and `brms`-style random-effect GLMs fuse into blocked kernels. | `pass_reroll_densities`, `pass_sum_density_runs`, `pass_vectorize_for_interp`, `pass_unique_rows`, `pass_fuse_glm_gather`, `pass_fuse_categorical_glm`, `pass_fuse_run_dots` |
 | [3. Inlining & simplifying densities](#3-opening-up-the-stan-standard-library--simplifying-whats-inside) | Distribution bodies open up so divisions, integer powers, data branches, gathers, and redundant domain checks simplify away. | `pass_inline_stdlib_densities`, `pass_partition_data_select_loops`, `pass_hoist_loop_inv_div`, `pass_hoist_unary_past_gather`, `pass_lower_pow_int`, `pass_fuse_elementwise_into_loops`, `pass_gather_kernels`, `pass_cse`, `pass_dce_and_cleanup` |
 | [4. Smarter differentiation & smaller memory](#4-differentiating-smarter--keeping-memory-small) | Static joint forward/backward differentiation eliminates tape nodes and recomputes cheap arithmetic instead of storing it. | Joint `FwdBwd`, `run_post_ad_passes`, `pass_remat_tape`, `coalesce_versions`, `pass_optimize_adj_zeroing` |
 | [5. Parallelism & 64-element SIMD blocks](#5-parallelism--simd-vectorization) | Heavy independent loops are outlined before differentiation to split across CPU threads; tight loops run in 64-element SIMD blocks. | `pass_outline_parfor_loops` (`OP_PAR_FOR`), `BlockLoopPlan` (`kForBlock` + `BLOCK_*`) |
@@ -124,6 +124,32 @@ for (n in 1:N)
 - **Why it's still safe:** Pure-data validation loops still verify every
   observation once at prep time, and folding can deliberately retain a
   zero-weight term when needed to preserve `NaN` or `-inf` behavior.
+
+### Repeated rows in a data matrix
+
+```stan
+y ~ poisson_log_glm(X, alpha, beta); // X has N rows but only U distinct ones
+```
+
+- **Why naive autodiff is slow:** Designs built from factors and dummy codes
+  often repeat the same row many times. Each evaluation still multiplies all
+  `N` rows by `beta` and runs the density `N` times.
+- **What stanli does instead:** `pass_unique_rows`
+  ([`stanlir_unique_row.cpp`](../runtime/src/stanlir_unique_row.cpp)) groups
+  the rows of a finite data matrix by their exact bits when the data is bound.
+  When there are few groups, it computes `X_unique * beta` once for each group.
+  If a `normal`, `bernoulli_logit`, `binomial_logit` or `poisson_log` term (as
+  a density or as a GLM) uses that product, the pass rewrites the term as a sum
+  over the groups. Each group's term uses only its count, the sum of its
+  outcomes and, for `normal`, its compensated centered sum of squares. Other
+  uses of the product get the group values back through a gather.
+- **Why it's still safe:** The rewrite applies only when every outcome is in
+  the density's support. At run time a guard checks that every group's linear
+  predictor is finite and, for `normal`, that the scale is valid and the
+  quadratic term is finite. When the guard fails, the original density runs, so
+  it rejects the same inputs with the same message. The normalizing constants
+  are summed from the same data, and the sums of more than 32 terms use
+  compensated addition.
 
 ---
 
@@ -262,6 +288,25 @@ y ~ bernoulli(theta); // internally: y[n] == 1 ? log(theta[n]) : log1m(theta[n])
 - **Indexed gather kernels (`pass_gather_kernels`):** After loop cleanup, long
   indexed lookups (`alpha[group]`) with proven in-range constant indices lower
   to a single `OP_GATHER` kernel.
+- **Sparse and 0/1 data matrices (`pass_sparse_data_products`):** When `X` in
+  `X * beta` or `X * B` is a data matrix with mostly zero entries, `stanli`
+  stores its nonzeros in compressed sparse column form, and the product and
+  its gradient visit only those entries. A 0/1 design matrix (dummy-coded or
+  one-hot, as `model.matrix()`, brms and rstanarm build) keeps only the
+  positions of its ones, so its product adds without multiplying. The limits
+  on size and on the fraction of nonzeros come from
+  `tools/bench_sparse_product.cpp`; they are stricter for the large shapes
+  where the dense product calls BLAS. *Guardrail:* IEEE-754 gives
+  `0 * inf = NaN` and `0 * NaN = NaN`, so whenever `beta`, `B` or the
+  incoming gradient holds a non-finite value, that call runs the dense
+  product and returns its exact bits. An `X` with a non-finite entry, or an
+  entry above 1e140 in magnitude, is never compressed. Near the largest double
+  a different order of adding can overflow where the dense order does not, or
+  the other way around, so the dense product also runs when `beta`, `B`, the
+  incoming gradient or the gradient it adds to holds a value above 1e150 in
+  magnitude. Below those bounds no order of adding can overflow. The dense
+  product also runs when a zero sum meets an adjoint of `-0.0`, and when the
+  program runs on data other than the data it was prepared with.
 - **Common subexpression elimination, or CSE (`pass_cse`):** Reuses an identical
   calculation already computed in an enclosing or earlier scope. Specialized
   passes also share one matrix decomposition between `eigenvalues_sym(A)` and

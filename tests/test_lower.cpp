@@ -2496,8 +2496,10 @@ int main() {
 
   // Section A2's matrix functions share shapes but not implementations:
   // inverse_spd uses an LDLT, log_determinant a pivoted QR, and quad_form is
-  // deliberately not the symmetrising quad_form_sym operation. Pin all five
-  // as native opcodes and compare their composed reverse pass to Stan Math.
+  // deliberately not the symmetrising quad_form_sym operation. Pin four as
+  // native opcodes; quad_form of this 2 x 2 parameter matrix becomes scalar
+  // ops (stanlir_small_matrix.hpp). Compare the composed reverse pass to
+  // Stan Math.
   {
     DataMap d;
     CompiledModel matrix_functions =
@@ -2508,7 +2510,7 @@ int main() {
           "A2 inverse_spd opcode census");
     check(count_opcode(matrix_functions, OP_LOG_DETERMINANT) == 1,
           "A2 log determinant opcode census");
-    check(count_opcode(matrix_functions, OP_QUAD_FORM) == 1,
+    check(count_opcode(matrix_functions, OP_QUAD_FORM) == 0,
           "A2 quad form opcode census");
     check(count_opcode(matrix_functions, OP_ADD_DIAG) == 1,
           "A2 add diag opcode census");
@@ -9208,16 +9210,18 @@ int main() {
     reference += 1.7 * stan::math::quad_form_sym(dmat, dvec);
     reference += 0.3 * stan::math::quad_form_sym(dmat, v);
     reference.grad();
-    expect_eq("quad form sym lp", lp, reference.val());
+    // Small-matrix inlining reassociates the 3x3 and 3x2 dot products relative
+    // to Eigen's reduction order (observed up to 3 ULP).
+    expect_ulp("quad form sym lp", lp, reference.val(), 4);
     for (int i = 0; i < 9; ++i)
-      expect_eq("quad form sym da " + std::to_string(i), gradient[i],
-                a.data()[i].adj());
+      expect_ulp("quad form sym da " + std::to_string(i), gradient[i],
+                 a.data()[i].adj(), 4);
     for (int i = 0; i < 6; ++i)
-      expect_eq("quad form sym db " + std::to_string(i), gradient[9 + i],
-                b.data()[i].adj());
+      expect_ulp("quad form sym db " + std::to_string(i), gradient[9 + i],
+                 b.data()[i].adj(), 4);
     for (int i = 0; i < 3; ++i)
-      expect_eq("quad form sym dv " + std::to_string(i), gradient[15 + i],
-                v.data()[i].adj());
+      expect_ulp("quad form sym dv " + std::to_string(i), gradient[15 + i],
+                 v.data()[i].adj(), 4);
     stan::math::recover_memory();
   }
 

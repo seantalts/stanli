@@ -25,6 +25,10 @@
 
 namespace stanli {
 
+namespace ir {
+struct UniqueRowStats;
+}
+
 struct CompileError : std::runtime_error {
   explicit CompileError(const std::string& what) : std::runtime_error(what) {}
 };
@@ -367,6 +371,13 @@ struct CompileOptions {
   // include_jacobian). False lowers log_prob alone: write_array does not
   // depend on it, so the model's other compile provides that program.
   bool include_jacobian = true;
+  // Evaluate X * beta and the likelihood terms over it once per distinct
+  // row of a data design (stanlir_unique_row.hpp). False keeps every row,
+  // for tests that compare the two.
+  bool unique_rows = true;
+  // When set, counts the terms that the pass collapsed and the products
+  // that it deduplicated, for tests.
+  ir::UniqueRowStats* unique_row_stats = nullptr;
 };
 CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
                             unsigned seed = 1);
