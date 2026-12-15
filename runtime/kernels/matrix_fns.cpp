@@ -3445,19 +3445,22 @@ void clglm_rows_bwd(KernelCtx& ctx) {
     for (int64_t c = 0; c < cols; ++c)
       for (int64_t i = 0; i < rows; ++i)
         ctx.in_adj[0].data[i + c * rows] += w[i] * dx[i + c * rows];
+  // The intercept and weights add one term per row. Where the outcome's 1
+  // and the probabilities cancel, a plain sum of thousands of rows rounds at
+  // the scale of its partial sums, which sit far above the result.
   if ((active & 2u) && ctx.in_adj[1].data)
     for (int64_t k = 0; k < classes; ++k) {
-      double sum = 0;
-      for (int64_t i = 0; i < rows; ++i) sum += w[i] * g[i + k * rows];
-      ctx.in_adj[1].data[k] += sum;
+      CompensatedSum sum;
+      for (int64_t i = 0; i < rows; ++i) sum.add(w[i] * g[i + k * rows]);
+      ctx.in_adj[1].data[k] += sum.result();
     }
   if ((active & 4u) && ctx.in_adj[2].data)
     for (int64_t k = 0; k < classes; ++k)
       for (int64_t c = 0; c < cols; ++c) {
-        double sum = 0;
+        CompensatedSum sum;
         for (int64_t i = 0; i < rows; ++i)
-          sum += xs[i + c * rows] * w[i] * g[i + k * rows];
-        ctx.in_adj[2].data[c + k * cols] += sum;
+          sum.add(xs[i + c * rows] * w[i] * g[i + k * rows]);
+        ctx.in_adj[2].data[c + k * cols] += sum.result();
       }
 }
 
