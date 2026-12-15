@@ -2366,7 +2366,7 @@ fn reverse_pass_loops_match_the_interpreter() {
     b.entries[1] = bwd;
     let n_adj = b.functions[bwd as usize].n_adj;
 
-    // The weighted size of the heavy body puts it past LIGHT_OPS.
+    // The weighted size of the heavy body puts it past WHOLE_OPS.
     let slr = b.serialize(&offsets());
     let m = crate::slr1::decode(&slr).unwrap();
     let heavy_body = m.regions[m.functions[bwd as usize].body as usize]
@@ -2717,7 +2717,8 @@ fn bound_kernel_contexts_are_filled_once_per_frame() {
 
 /// An entry from `stanli_jit_exec_entry`, called directly, leaves the same
 /// frame as `stanli_jit_exec_run`; the function is straight-line, so its
-/// body is light (`SlotFacts::light_body`) and keeps its scalars in variables.
+/// body is never split (`SlotFacts::whole_body`) and keeps its scalars in
+/// variables.
 #[test]
 fn direct_entry_matches_exec_run() {
     let mut b = Builder::new();
@@ -4373,8 +4374,7 @@ fn broadcast_adjoint_is_summed_in_a_variable() {
             0,
             2 | 3 << 16,
         );
-        // A print of a longer value passes pointers to a callout, so the
-        // body is not light and promotes nothing (`light_body`).
+        // A print of a longer value passes pointers to a callout.
         b.emit(op::PRINT, 0, 0, &[z], &[], 0, 0, 0);
         b.entries[1] = bwd;
         let n_adj = b.functions[bwd as usize].n_adj;
@@ -4644,8 +4644,8 @@ fn arm_slots_are_stored_in_their_arm() {
 
 /// Reject does not pass frame.vals/frame.adj pointers (it aborts directly), so
 /// a For loop containing a Reject guard still promotes its carried scalar in
-/// light_body, places the Reject block cold, and spills promoted scalar
-/// operands accurately if Reject fires.
+/// a body that is never split, places the Reject block cold, and spills
+/// promoted scalar operands accurately if Reject fires.
 #[test]
 fn reject_keeps_light_body_and_spills_promoted_scalar() {
     let mut b = Builder::new();
@@ -4684,7 +4684,7 @@ fn reject_keeps_light_body_and_spills_promoted_scalar() {
         .any(|l| l.starts_with("block") && l.contains(": f64"));
     assert!(
         has_f64_param,
-        "expected light_body f64 SSA loop parameter despite Reject:\n{clif}"
+        "expected an f64 SSA loop parameter despite Reject:\n{clif}"
     );
 
     // Passing run: sums all 4 elements.
@@ -6930,10 +6930,10 @@ fn failing_callout_before_adj_accum_flushes_prior_trips() {
     );
 }
 
-/// Regression test for Codex R2 P1: an earlier light loop leaves a promoted
-/// `Adj` variable in `self.vars`. A subsequent non-light loop (containing a
+/// Regression test for Codex R2 P1: an earlier loop scope leaves a promoted
+/// `Adj` variable in `self.vars`. A subsequent large loop (containing a
 /// `CALL_KERNEL` that updates the same adjoint in memory before failing on
-/// trip 2) must NOT flush the stale SSA variable from the earlier light loop
+/// trip 2) must NOT flush the stale SSA variable from the earlier loop
 /// over the newer in-memory adjoint updates.
 #[test]
 fn non_light_loop_fail_does_not_clobber_adj_with_prior_light_loop_ssa() {
@@ -6948,14 +6948,14 @@ fn non_light_loop_fail_does_not_clobber_adj_with_prior_light_loop_ssa() {
     let hi_arg = b.arg(1, (2 * n + 1) as u32);
     let lo = b.konst(0.0);
     let hi = b.extract(hi_arg, lo);
-    // Loop 1 (light): promotes `dst`'s adjoint cell into `self.vars` and adds
+    // Loop 1 (small): promotes `dst`'s adjoint cell into `self.vars` and adds
     // 1.0 + 1.0 + 1.0 + 1.0 = 4.0, flushed on after_loop.
     b.for_loop(lo, hi, &[], |b, iv, _| {
         let v = b.extract(x1, iv);
         b.emit(op::ADJ_ACCUM, adj::WHOLE, 0, &[dst, v], &[], 0, 0, 0);
         vec![]
     });
-    // Loop 2 (non-light: >= LIGHT_OPS = 1024 ops in its body): updates `dst`'s
+    // Loop 2 (>= WHOLE_OPS = 1024 ops in its body): updates `dst`'s
     // adjoint directly in memory (+10.0 on trips 0 and 1 -> 24.0), then fails
     // on trip 2 via LOG1P_CHECKED(-2.0). Must keep 24.0, NOT clobber back to
     // 4.0 from Loop 1's stale SSA variable in `self.vars`!
@@ -8265,7 +8265,8 @@ fn planner_chunks_large_non_light_function_and_matches_o0_o2() {
     let x = b.arg(1, 0);
     let inc = b.konst(0.25);
     let mut acc = x;
-    // > LIGHT_OPS (1024) ops so the function is non-light and exceeds CHUNK_INSTS.
+    // > WHOLE_OPS (1024) ops so `Planner` may split the function, and it
+    // exceeds CHUNK_INSTS.
     for _ in 0..1100 {
         acc = b.binary(B_ADD, acc, inc);
     }
@@ -8302,6 +8303,201 @@ fn planner_chunks_large_non_light_function_and_matches_o0_o2() {
     assert_eq!(t2.run(&j2, 0), 0);
     assert_eq!(t0.f.lp.to_bits(), (1.5f64 + 1100.0 * 0.25).to_bits());
     assert_eq!(t2.f.lp.to_bits(), t0.f.lp.to_bits());
+}
+
+/// A loop too large to keep whole is split into chunks, and each chunk keeps
+/// its scalars in variables (see `Promo`). Values that one chunk defines and a
+/// later chunk reads, and the value carried around the backedge, cross the
+/// chunk boundaries through memory and keep their bits.
+#[test]
+fn split_loop_chunks_promote_and_carry_values_across_chunks() {
+    const ADDS: usize = 1100;
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let x = b.arg(1, 0);
+    let n = b.arg(1, 1);
+    let lo = b.konst(0.0);
+    let inc = b.konst(0.25);
+    let two = b.konst(2.0);
+    let out = b.for_loop(lo, n, &[x], |b, _, carried| {
+        // `first` is defined in the first chunk and read in the last.
+        let first = b.binary(B_MUL, carried[0], two);
+        let mut t = carried[0];
+        for _ in 0..ADDS {
+            t = b.binary(B_ADD, t, inc);
+        }
+        vec![b.binary(B_ADD, t, first)]
+    });
+    b.target_add(out[0]);
+    b.entries[0] = fwd;
+
+    let slr = b.serialize(&offsets());
+    let m = crate::slr1::decode(&slr).unwrap();
+    for level in [0, 2] {
+        let compiled = crate::lower::compile(
+            &m,
+            &crate::Options {
+                abi_version: crate::slr1::ABI_VERSION,
+                flags: crate::FLAG_VERIFY_IR,
+                opt_level: level,
+                reserved: 0,
+            },
+        )
+        .expect("compile split loop");
+        let chunks = compiled
+            .symbols
+            .iter()
+            .filter(|s| s.2.contains("_r"))
+            .count();
+        assert!(chunks >= 2, "level {level}: expected a split loop body");
+    }
+    // Each chunk reads the chain from variables: it loads only the values
+    // that an earlier chunk or trip left in memory, not one per add.
+    for clif in crate::lower::chunk_clifs(&m, fwd, 2).unwrap() {
+        let loads = clif.matches("load.f64").count();
+        assert!(loads <= 4, "{loads} f64 loads in a chunk:\n{clif}");
+    }
+    // For bounds are inclusive: trips 0, 1, 2 and 3.
+    let mut want = 1.5f64;
+    for _ in 0..=3 {
+        let first = want * 2.0;
+        let mut t = want;
+        for _ in 0..ADDS {
+            t += 0.25;
+        }
+        want = t + first;
+    }
+    let table = callouts();
+    for level in [0, 2] {
+        let j = jit(&slr, level);
+        let mut t = TestFrame::new(&b, 0, vec![1.5, 3.0], &table);
+        assert_eq!(t.run(&j, 0), 0);
+        assert_eq!(t.f.lp.to_bits(), want.to_bits(), "level {level}");
+    }
+}
+
+/// A Const scalar is read from the pool (`SlotFacts::sources`), but its
+/// adjoint cell lives in `IrFrame::adj` like any other. A scope that keeps
+/// the cell in a variable loads it before the first adjoint op, so an
+/// accumulation adds to the seeded value, whether the read that follows runs
+/// in the same function or in a later chunk.
+#[test]
+fn source_backed_scalar_keeps_its_live_adjoint() {
+    for split in [false, true] {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(1, 0);
+        let c = b.konst(2.0);
+        let one = b.konst(1.0);
+        let inc = b.konst(0.25);
+        b.cells(fwd, &[c]);
+        b.adj(A_WHOLE, &[c, one]);
+        let mut pad = x;
+        if split {
+            // > WHOLE_OPS (1024) ops, so `Planner` puts the read in a later
+            // chunk than the accumulation.
+            for _ in 0..1100 {
+                pad = b.binary(B_ADD, pad, inc);
+            }
+        }
+        let dc = b.emit1(op::ADJ_READ, 0, &[c], 1);
+        b.target_add(dc);
+        b.target_add(pad);
+        b.entries[0] = fwd;
+        let n_adj = b.functions[fwd as usize].n_adj;
+        assert_eq!(n_adj, 1);
+
+        let slr = b.serialize(&offsets());
+        if split {
+            let m = crate::slr1::decode(&slr).unwrap();
+            let chunks = crate::lower::chunk_clifs(&m, fwd, 2).unwrap();
+            assert!(chunks.len() >= 2, "expected a split body");
+        }
+        let pad_want = if split { 1.5 + 1100.0 * 0.25 } else { 1.5 };
+        let table = callouts();
+        for level in [0, 2] {
+            let j = jit(&slr, level);
+            let mut t = TestFrame::new(&b, n_adj, vec![1.5], &table);
+            t.adj[0] = 7.0;
+            assert_eq!(t.run(&j, 0), 0);
+            assert_eq!(t.adj[0], 8.0, "split {split} level {level}: adjoint");
+            assert_eq!(t.f.lp, 8.0 + pad_want, "split {split} level {level}: lp");
+        }
+    }
+}
+
+/// An `ADJ_ZERO_PREFIX` in one arm of an If defines a variable for each
+/// promoted cell below its count. A loop in the other arm that reads only
+/// primal values and then rejects must not spill that variable on its
+/// failure edge: on this path nothing defined it, and the store would
+/// overwrite the untouched adjoint with 0.0.
+#[test]
+fn reject_does_not_spill_an_adjoint_from_a_sibling_arm() {
+    use crate::slr1_gen::ADJ_ZERO_PREFIX;
+    let mut b = Builder::new();
+    b.messages = vec![b"bad".to_vec()];
+    let fwd = b.begin_function();
+    let x = b.arg(4, 0);
+    let flag = b.arg(1, 4);
+    let lo = b.konst(0.0);
+    let zero = b.konst(0.0);
+    // A trip count from data keeps the loop rolled (`counted_loop`).
+    let hi_arg = b.arg(1, 5);
+    let hi = b.extract(hi_arg, lo);
+    let s = b.extract(x, lo);
+    b.cells(fwd, &[s]);
+    let take_zero = b.cmp(cmp::GT, flag, zero);
+    b.if_else(
+        take_zero,
+        0,
+        |b| {
+            b.emit(op::ADJ_ZERO, 0, ADJ_ZERO_PREFIX, &[], &[], 0, 0, 1);
+            vec![]
+        },
+        |b| {
+            let out = b.for_loop(lo, hi, &[zero], |b, iv, c| {
+                let xi = b.extract(x, iv);
+                let neg = b.cmp(cmp::LT, xi, zero);
+                b.if_else(
+                    neg,
+                    0,
+                    |b| {
+                        b.emit(op::REJECT, 0, 0, &[xi], &[], 0, 0, 0);
+                        vec![]
+                    },
+                    |_| vec![],
+                );
+                let t = b.binary(B_ADD, c[0], s);
+                vec![b.binary(B_ADD, t, xi)]
+            });
+            b.target_add(out[0]);
+            vec![]
+        },
+    );
+    b.entries[0] = fwd;
+    let n_adj = b.functions[fwd as usize].n_adj;
+    assert_eq!(n_adj, 1);
+
+    let slr = b.serialize(&offsets());
+    let table = callouts();
+    for level in [0, 2] {
+        let j = jit(&slr, level);
+        // The loop arm rejects on trip 2 and leaves the adjoint alone.
+        let mut t = TestFrame::new(&b, n_adj, vec![1.0, 2.0, -3.0, 4.0, 0.0, 3.0], &table);
+        t.adj[0] = 7.0;
+        assert_eq!(t.run(&j, 0), 1, "level {level}");
+        assert_eq!(
+            t.errors,
+            vec!["message kind=1 id=0 [-3.0]"],
+            "level {level}"
+        );
+        assert_eq!(t.adj[0], 7.0, "level {level}: untouched adjoint");
+        // The zeroing arm clears it.
+        let mut t = TestFrame::new(&b, n_adj, vec![1.0, 2.0, -3.0, 4.0, 1.0, 3.0], &table);
+        t.adj[0] = 7.0;
+        assert_eq!(t.run(&j, 0), 0, "level {level}");
+        assert_eq!(t.adj[0], 0.0, "level {level}: zeroed adjoint");
+    }
 }
 
 /// Mixed vector + promoted-scalar `REJECT` inside a light loop flushes the
@@ -8373,7 +8569,7 @@ fn vector_reject_flushes_promoted_adjoint_prefix() {
 }
 
 /// 64-operand `TAPE_PUSH_F64` ops emit per-operand reserve/copy code; the
-/// weighted `light_body` gate and `Planner` estimator must chunk sequences of
+/// weighted `whole_body` gate and `Planner` estimator must chunk sequences of
 /// wide tape pushes rather than underestimating them into one giant function.
 #[test]
 fn planner_chunks_wide_tape_push_f64_accurately() {
@@ -8381,7 +8577,7 @@ fn planner_chunks_wide_tape_push_f64_accurately() {
     let fwd = b.begin_function();
     let x = b.arg(1, 0);
     let args = vec![x; 64];
-    // 60 ops * (1 + 4*64) > LIGHT_OPS, and each 64-operand push emits ~1800+
+    // 60 ops * (1 + 4*64) > WHOLE_OPS, and each 64-operand push emits ~1800+
     // Cranelift insts, so Planner must split into many chunks.
     for _ in 0..60 {
         b.emit(op::TAPE_PUSH_F64, 0, 0, &args, &[], 0, 0, 0);
@@ -8425,7 +8621,7 @@ fn planner_chunks_wide_tape_push_f64_accurately() {
 
 /// Repeated `PRINT` ops reuse a single `ExplicitSlot` per function (preventing
 /// O(N) stack-frame blowup), and functions with many wide `PRINT` ops are
-/// disqualified from `light_body` and chunked by `Planner`.
+/// disqualified from `whole_body` and chunked by `Planner`.
 #[test]
 fn wide_print_reuses_stack_slot_and_chunks_when_large() {
     // Part A: Light function with 20 PRINT ops x 16 operands allocates only 1 explicit_slot.
@@ -8452,8 +8648,8 @@ fn wide_print_reuses_stack_slot_and_chunks_when_large() {
         );
     }
 
-    // Part B: 120 PRINT ops x 64 operands (< LIGHT_OPS raw ops, > LIGHT_OPS weighted)
-    // must be chunked by Planner rather than compiled as one huge unchunked light body.
+    // Part B: 120 PRINT ops x 64 operands (< WHOLE_OPS raw ops, > WHOLE_OPS weighted)
+    // must be chunked by Planner rather than compiled as one huge body.
     {
         let mut b = Builder::new();
         b.messages = vec![b"m".to_vec()];

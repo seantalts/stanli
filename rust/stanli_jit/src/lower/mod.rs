@@ -144,11 +144,16 @@ const CHUNK_INSTS: usize = 2048;
 const CHUNK_OVERHEAD: usize = 32;
 /// Estimated Cranelift instructions emitted in a parent region per `call_chunk`.
 const CHUNK_CALL_INSTS: usize = 8;
-/// Light loops (see `Promo`) are smaller than this.
-const LIGHT_OPS: usize = 1024;
+/// A loop or a function body of fewer weighted ops than this is never split
+/// into chunks (`SlotFacts::whole_loop`, `whole_body`), so it calls no chunk
+/// on any trip and its scalars stay in variables throughout. Larger
+/// ones are split by Cranelift instruction count alone, and each chunk keeps
+/// its own scalars in variables (see `Promo`). On the corpus, splitting
+/// nothing gave 13 MB of code and a 3.7 s compile for one model.
+const WHOLE_OPS: usize = 1024;
 /// Joint `FwdBwd` functions hold both forward and reverse sweeps in one body,
 /// including inlined stdlib density block loops.
-const LIGHT_OPS_FWDBWD: usize = 3072;
+const WHOLE_OPS_FWDBWD: usize = 3072;
 /// Constants up to this many elements become immediates; longer ones are
 /// copied from `IrFrame::pool`.
 const CONST_IMMEDIATE: i64 = 16;
@@ -333,7 +338,23 @@ struct Chunk {
     end: usize,
     offset: u64,
 }
-type Chunks = HashMap<u32, Vec<Chunk>>;
+/// The chunks of the regions that `Planner` split (see `compile`).
+#[derive(Default)]
+struct Chunks {
+    /// Each split region's chunks, in op order.
+    at: HashMap<u32, Vec<Chunk>>,
+    /// Regions whose lowering calls a chunk: the split ones, and those that
+    /// nest one in a region that runs inline. Code that calls no chunk keeps
+    /// its promoted scalars in variables (see `Promo`).
+    calls: HashSet<u32>,
+}
+
+impl Chunks {
+    /// Whether lowering op `o` calls a chunk.
+    fn called_by(&self, m: &Module, o: &Op) -> bool {
+        (0..o.n_regions as usize).any(|k| self.calls.contains(&m.region_of(o, k)))
+    }
+}
 
 /// What a generated function runs: a whole Stan function, or ops
 /// `[start, end)` of a region.
@@ -352,10 +373,10 @@ enum FnBody {
 /// boundaries into chunks of at most that many where it can be, each
 /// compiled as a function `(frame, code_base) -> status` of its own,
 /// innermost regions first. The parent calls a chunk at `code_base +
-/// offset`, so the code still needs no relocation. Outside light loops
-/// (see `Promo`) every value lives in memory between ops, so a chunk starts
-/// and ends with memory as the interpreter leaves it; around a call the
-/// parent stores and reloads its tape variables and forgets its integer
+/// offset`, so the code still needs no relocation. Promoted scalars live in
+/// variables only in code that calls no chunk (see `Promo`), so a chunk
+/// starts and ends with memory as the interpreter leaves it; around a call
+/// the parent stores and reloads its tape variables and forgets its integer
 /// shadow facts. A single op larger than the budget becomes a chunk alone.
 pub fn compile(m: &Module, opt: &Options) -> Result<Compiled, Fail> {
     let target = make_isa(opt)?;
@@ -399,10 +420,10 @@ fn compile_with_target(m: &Module, target: Target) -> Result<Compiled, Fail> {
         let Some(f) = m.functions.get(fi as usize) else {
             return Err((ERR_BAD_IR, format!("entry {k} names function {fi}")));
         };
-        let plans = Plans::of(m, f, &vals, &facts);
-        plan_chunks(m, fi, &target, &mut code, &mut chunks, &facts, &plans).map_err(ctx)?;
+        let promo = std::rc::Rc::new(plan(m, f, vals.clone()));
+        plan_chunks(m, fi, &target, &mut code, &mut chunks, &facts, &promo).map_err(ctx)?;
         let bytes =
-            compile_fn(m, fi, &target, FnBody::Whole, &chunks, &facts, &plans).map_err(ctx)?;
+            compile_fn(m, fi, &target, FnBody::Whole, &chunks, &facts, &promo).map_err(ctx)?;
         entry_offset[k] = code.place(bytes, ENTRY_NAMES[k].into())?;
     }
     if let Some(zero) = &m.jacobian {
@@ -677,12 +698,12 @@ struct Planner<'p> {
     code: &'p mut Pieces,
     chunks: &'p mut Chunks,
     facts: &'p SlotFacts,
-    plans: &'p Plans,
+    promo: &'p std::rc::Rc<Promo>,
 }
 
 /// Splits the regions of function `fi` into chunks (see `compile`), placing
-/// each chunk's code in `code`. A light body (`SlotFacts::light_body`) runs
-/// inline whole, as a light loop does, and never calls a chunk.
+/// each chunk's code in `code`. A small body (`SlotFacts::whole_body`) runs
+/// inline whole, as a small loop does, and never calls a chunk.
 fn plan_chunks(
     m: &Module,
     fi: u32,
@@ -690,10 +711,10 @@ fn plan_chunks(
     code: &mut Pieces,
     chunks: &mut Chunks,
     facts: &SlotFacts,
-    plans: &Plans,
+    promo: &std::rc::Rc<Promo>,
 ) -> Result<(), Fail> {
     let f = &m.functions[fi as usize];
-    if facts.light_body(f) {
+    if facts.whole_body(f) {
         return Ok(());
     }
     let mut plan = Planner {
@@ -703,32 +724,11 @@ fn plan_chunks(
         code,
         chunks,
         facts,
-        plans,
+        promo,
     };
     let mut on_stack = vec![false; m.regions.len()];
     plan.region(f.body, &mut on_stack, 0, false)?;
     Ok(())
-}
-
-/// The promotion plans of one function (see `plan`): one for a range of a
-/// region and for a whole body that is not light, and one for a light
-/// whole body. Every `build` of the function (chunks and whole body) shares
-/// them so each chunk does not scan the whole function again.
-struct Plans {
-    range: std::rc::Rc<Promo>,
-    whole: std::rc::Rc<Promo>,
-}
-
-impl Plans {
-    fn of(m: &Module, f: &crate::slr1::Func, vals: &[(i64, i64)], facts: &SlotFacts) -> Plans {
-        let range = std::rc::Rc::new(plan(m, f, vals.to_vec(), false, facts));
-        let whole = if facts.light_body(f) {
-            std::rc::Rc::new(plan(m, f, vals.to_vec(), true, facts))
-        } else {
-            range.clone()
-        };
-        Plans { range, whole }
-    }
 }
 
 impl Planner<'_> {
@@ -736,10 +736,10 @@ impl Planner<'_> {
     /// Returns the estimated Cranelift instruction count that lowering `r`
     /// inside its parent will emit: the sum over its ops when it runs
     /// inline, or `n_chunks * CHUNK_CALL_INSTS` when it is split into
-    /// chunks. With `inline` (inside a light loop, whose scalars live in
-    /// variables, so `Lower::region` never calls a chunk there) it is only
-    /// estimated. Each region is visited once, without building Cranelift IR
-    /// to measure it.
+    /// chunks. With `inline` (inside a loop that is never split,
+    /// `SlotFacts::whole_loop`) it is only estimated. Records in
+    /// `Chunks::calls` whether lowering `r` calls a chunk. Each region is
+    /// visited once, without building Cranelift IR to measure it.
     fn region(
         &mut self,
         r: u32,
@@ -768,7 +768,7 @@ impl Planner<'_> {
                 cost.push(0);
                 continue;
             };
-            let child_inline = inline || self.facts.light_loop(m, &o);
+            let child_inline = inline || self.facts.whole_loop(m, &o);
             let mut child_costs = [0usize; 4];
             let mut child_sum = 0usize;
             for k in 0..o.n_regions as usize {
@@ -784,8 +784,16 @@ impl Planner<'_> {
 
         let total = cost.iter().copied().fold(0usize, usize::saturating_add);
         if inline || CHUNK_OVERHEAD.saturating_add(total) <= CHUNK_INSTS {
+            let nested = ops[..end]
+                .iter()
+                .filter_map(|&oi| m.ops.get(oi as usize))
+                .any(|o| self.chunks.called_by(m, o));
+            if nested {
+                self.chunks.calls.insert(r);
+            }
             return Ok(total);
         }
+        self.chunks.calls.insert(r);
         let budget = CHUNK_INSTS.saturating_sub(CHUNK_OVERHEAD);
         let mut cuts = Vec::new();
         let (mut start, mut sum) = (0, 0usize);
@@ -807,13 +815,13 @@ impl Planner<'_> {
                 FnBody::Range(r, a, b),
                 self.chunks,
                 self.facts,
-                self.plans,
+                self.promo,
             )?;
             let bytes = finish_fn(func, self.target)?;
             let role = (0..SLR1_ENTRY_COUNT).find(|&k| m.entries[k] == self.fi);
             let role = role.map_or("fn", |k| ENTRY_NAMES[k]);
             let offset = self.code.place(bytes, format!("{role}_r{r}_ops{a}_{b}"))?;
-            self.chunks.entry(r).or_default().push(Chunk {
+            self.chunks.at.entry(r).or_default().push(Chunk {
                 start: a,
                 end: b,
                 offset,
@@ -1159,9 +1167,9 @@ fn compile_fn(
     body: FnBody,
     chunks: &Chunks,
     facts: &SlotFacts,
-    plans: &Plans,
+    promo: &std::rc::Rc<Promo>,
 ) -> Result<Vec<u8>, Fail> {
-    finish_fn(build(m, fi, target, body, chunks, facts, plans)?, target)
+    finish_fn(build(m, fi, target, body, chunks, facts, promo)?, target)
 }
 
 /// The Cranelift function for `body` of function `fi`, not yet compiled.
@@ -1172,7 +1180,7 @@ fn build(
     body: FnBody,
     chunks: &Chunks,
     facts: &SlotFacts,
-    plans: &Plans,
+    promo: &std::rc::Rc<Promo>,
 ) -> Result<Function, Fail> {
     let isa = &*target.isa;
     let cc: CallConv = isa.default_call_conv();
@@ -1250,17 +1258,24 @@ fn build(
             o.tape_f64_cursor,
         ]
         .map(|off| (off, b.declare_var(I64)));
-        // A light body is lowered as a light loop's body is: its promoted
-        // scalars live in variables from the entry, which loads those that
-        // it touches, and every write outside a nested loop also stores at
+        // A body or chunk that calls no chunk keeps its promoted scalars in
+        // variables from the entry, which loads those that it touches (see
+        // `Promo`), and every write outside a nested loop also stores at
         // once, so memory holds the interpreter's values at the return.
-        let light = matches!(body, FnBody::Whole) && facts.light_body(f);
-        let promo = if light {
-            plans.whole.clone()
-        } else {
-            plans.range.clone()
+        let scoped = match body {
+            FnBody::Whole => !chunks.calls.contains(&f.body),
+            FnBody::Range(r, start, end) => m
+                .regions
+                .get(r as usize)
+                .and_then(|reg| reg.ops.get(start..end))
+                .is_some_and(|ops| {
+                    !ops.iter()
+                        .filter_map(|&oi| m.ops.get(oi as usize))
+                        .any(|o| chunks.called_by(m, o))
+                }),
         };
-        let body_local = if light {
+        let promo = promo.clone();
+        let body_local = if scoped && matches!(body, FnBody::Whole) {
             body_local_slots(m, f, &promo, facts)
         } else {
             HashSet::default()
@@ -1286,7 +1301,8 @@ fn build(
             folds: Vec::new(),
             promo,
             body_local,
-            deferred_adj: None,
+            pending: None,
+            memory_slots: Default::default(),
             vars: Default::default(),
             shadows: Default::default(),
             marks: Default::default(),
@@ -1299,10 +1315,10 @@ fn build(
             reserved_ahead: false,
             uses: None,
             lazy_plans: Default::default(),
-            light_depth: 0,
+            promo_depth: 0,
             held: Vec::new(),
             skip_adj_index: false,
-            light_base: 0,
+            promo_base: 0,
             chunks,
             facts,
             unchecked_gathers: Default::default(),
@@ -1311,9 +1327,9 @@ fn build(
             code_base,
         };
         l.b.switch_to_block(start);
-        let light = light && !l.promo.slots.is_empty();
-        if light {
-            l.enter_light_body();
+        let scoped = scoped && !l.promo.slots.is_empty();
+        if scoped {
+            l.enter_scope(body);
         }
         match body {
             FnBody::Whole => {
@@ -1321,8 +1337,8 @@ fn build(
             }
             FnBody::Range(r, start, end) => l.region_range(r, start, end)?,
         }
-        if light {
-            l.light_depth -= 1;
+        if scoped {
+            l.promo_depth -= 1;
         }
         debug_assert!(l.scopes.is_empty());
         if l.tape_used {
@@ -1520,7 +1536,8 @@ fn multi_vals(m: &Module) -> Vec<(i64, i64)> {
 /// Module facts that every function's lowering shares: which promoted
 /// slots a loop never needs to store (see `Lower::local_slots`), which
 /// values are read where they come from, and how many weighted ops each
-/// region holds, which decides the light loops and bodies (see `Promo`).
+/// region holds, which decides the loops and bodies that are never split
+/// into chunks (`whole_loop`, `whole_body`).
 #[derive(Default)]
 struct SlotFacts {
     /// Values that some function reads outside every scope where it
@@ -1562,34 +1579,32 @@ impl SlotFacts {
     }
 
     /// Whether regions `rs` hold fewer than `limit` weighted ops together.
-    fn light(&self, rs: impl Iterator<Item = u32>, limit: usize) -> bool {
+    fn small(&self, rs: impl Iterator<Item = u32>, limit: usize) -> bool {
         rs.fold(0usize, |n, r| n.saturating_add(self.ops(r))) < limit
     }
 
-    /// Whether `o` is a light loop (see `Promo`): a For or While whose
-    /// regions hold fewer than `LIGHT_OPS` weighted ops. Pointer-passing ops
-    /// (`passes_pointers`) pin their own scalar operands in `plan`, so they
-    /// do not disqualify the loop's other scalars.
-    fn light_loop(&self, m: &Module, o: &Op) -> bool {
+    /// Whether `o` is a loop that `Planner` never splits into chunks: a For
+    /// or While whose regions hold fewer than `WHOLE_OPS` weighted ops.
+    fn whole_loop(&self, m: &Module, o: &Op) -> bool {
         (o.kind == op::FOR || o.kind == op::WHILE)
-            && self.light(
+            && self.small(
                 (0..o.n_regions as usize).map(|k| m.region_of(o, k)),
-                LIGHT_OPS,
+                WHOLE_OPS,
             )
     }
 
-    /// Whether the whole body of function `f` is light, as a light loop's
-    /// regions are, with the larger `LIGHT_OPS_FWDBWD` for a joint `FwdBwd`
-    /// function. Such a body (a solver callback's right-hand side, or a
-    /// joint model) keeps its promoted scalars in variables from its entry
-    /// (see `Promo`).
-    fn light_body(&self, f: &crate::slr1::Func) -> bool {
+    /// Whether `Planner` never splits the body of function `f` into chunks,
+    /// as `whole_loop` decides for a loop, with the larger `WHOLE_OPS_FWDBWD`
+    /// for a joint `FwdBwd` function. Such a body (a solver callback's
+    /// right-hand side, or a joint model) keeps its promoted scalars in
+    /// variables throughout (see `Promo`).
+    fn whole_body(&self, f: &crate::slr1::Func) -> bool {
         let limit = if f.role == crate::slr1::ROLE_FWDBWD {
-            LIGHT_OPS_FWDBWD
+            WHOLE_OPS_FWDBWD
         } else {
-            LIGHT_OPS
+            WHOLE_OPS
         };
-        self.light(std::iter::once(f.body), limit)
+        self.small(std::iter::once(f.body), limit)
     }
 }
 
@@ -1687,12 +1702,39 @@ pub(crate) fn planned_function_clif(m: &Module, fi: u32, level: u32) -> Result<S
     })?;
     let f = &m.functions[fi as usize];
     let facts = slot_facts(m);
-    let plans = Plans::of(m, f, &multi_vals(m), &facts);
+    let promo = std::rc::Rc::new(plan(m, f, multi_vals(m)));
     let mut code = Pieces::default();
     let mut chunks = Chunks::default();
-    plan_chunks(m, fi, &target, &mut code, &mut chunks, &facts, &plans)?;
-    let func = build(m, fi, &target, FnBody::Whole, &chunks, &facts, &plans)?;
+    plan_chunks(m, fi, &target, &mut code, &mut chunks, &facts, &promo)?;
+    let func = build(m, fi, &target, FnBody::Whole, &chunks, &facts, &promo)?;
     Ok(func.display().to_string())
+}
+
+/// The chunks of function `fi` as `Planner` splits them, in Cranelift's
+/// text form, for tests of the chunks' code.
+#[cfg(test)]
+pub(crate) fn chunk_clifs(m: &Module, fi: u32, level: u32) -> Result<Vec<String>, Fail> {
+    let target = make_isa(&crate::Options {
+        abi_version: crate::slr1::ABI_VERSION,
+        flags: 0,
+        opt_level: level,
+        reserved: 0,
+    })?;
+    let f = &m.functions[fi as usize];
+    let facts = slot_facts(m);
+    let promo = std::rc::Rc::new(plan(m, f, multi_vals(m)));
+    let mut code = Pieces::default();
+    let mut chunks = Chunks::default();
+    plan_chunks(m, fi, &target, &mut code, &mut chunks, &facts, &promo)?;
+    let mut out = Vec::new();
+    for (&r, cs) in &chunks.at {
+        for c in cs {
+            let body = FnBody::Range(r, c.start, c.end);
+            let func = build(m, fi, &target, body, &chunks, &facts, &promo)?;
+            out.push(func.display().to_string());
+        }
+    }
+    Ok(out)
 }
 
 /// Function `fi` as built for a whole-function compile, in Cranelift's
@@ -1707,7 +1749,7 @@ pub(crate) fn function_clif(m: &Module, fi: u32, level: u32) -> Result<String, F
     })?;
     let f = &m.functions[fi as usize];
     let facts = slot_facts(m);
-    let plans = Plans::of(m, f, &multi_vals(m), &facts);
+    let promo = std::rc::Rc::new(plan(m, f, multi_vals(m)));
     let func = build(
         m,
         fi,
@@ -1715,7 +1757,7 @@ pub(crate) fn function_clif(m: &Module, fi: u32, level: u32) -> Result<String, F
         FnBody::Whole,
         &Chunks::default(),
         &facts,
-        &plans,
+        &promo,
     )?;
     Ok(func.display().to_string())
 }
@@ -2008,10 +2050,11 @@ pub(crate) fn straight_kernel_calls(m: &Module) -> usize {
     n
 }
 
-/// Promoted scalar slots of a light `ROLE_FWDBWD` function that never cross
-/// the function boundary (not parameters, results, escaping values, or aliased
-/// slots). They live purely in Cranelift SSA registers with zero loads/stores
-/// to `IrFrame::vals` or `IrFrame::adj`.
+/// Promoted scalar slots of a `ROLE_FWDBWD` function whose whole body is one
+/// scope (see `Promo`) that never cross the function boundary (not
+/// parameters, results, escaping values, or aliased slots). They live purely
+/// in Cranelift SSA registers with zero loads/stores to `IrFrame::vals` or
+/// `IrFrame::adj`.
 fn body_local_slots(
     m: &Module,
     f: &crate::slr1::Func,
@@ -2087,78 +2130,51 @@ fn body_local_slots(
     out
 }
 
-/// Whether op `o` or any nested region touches any adjoint cell (`Sp::Adj`).
-fn touches_adj(m: &Module, o: &Op, depth: u32) -> bool {
-    if depth >= MAX_DEPTH {
-        return true;
-    }
-    match o.kind {
-        op::ADJ_ZERO | op::ADJ_READ | op::ADJ_ACCUM => true,
-        op::CALL_KERNEL => o.sub != CALL_FORWARD && o.sub != CALL_FORWARD_SAVE_SCRATCH,
-        _ => (0..o.n_regions as usize).any(|k| {
-            let ri = m.region_of(o, k) as usize;
-            ri < m.regions.len()
-                && m.regions[ri]
-                    .ops
-                    .iter()
-                    .any(|&qi| touches_adj(m, &m.ops[qi as usize], depth + 1))
-        }),
-    }
-}
-
-/// Chooses the promoted slots of function `f` (see `Promo`). With
-/// `light`, the whole body is light (`SlotFacts::light_body`) and is
-/// lowered whole, so its scalars are promoted as a light loop's are.
-fn plan(
-    m: &Module,
-    f: &crate::slr1::Func,
-    multi_vals: Vec<(i64, i64)>,
-    light: bool,
-    facts: &SlotFacts,
-) -> Promo {
+/// Chooses the promoted slots of function `f` (see `Promo`): every scalar
+/// slot that it touches, except those that a value of two or more elements
+/// covers and those that an op passes to the runtime by pointer.
+fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>) -> Promo {
     struct Scan<'a> {
         m: &'a Module,
         f: &'a crate::slr1::Func,
-        facts: &'a SlotFacts,
-        loop_slots: HashSet<(Sp, i64)>,
+        touched: HashSet<(Sp, i64)>,
         pinned: HashSet<(Sp, i64)>,
         on_stack: Vec<bool>,
     }
     impl Scan<'_> {
-        fn touch(&mut self, v: u32, in_loop: bool, pin: bool) {
+        fn touch(&mut self, v: u32, pin: bool) {
             let t = self.m.ty(v);
-            let cell = cell_at(self.f, v);
             // Longer values' slots are never promoted.
-            if pin && t.len == 1 {
-                self.pinned.insert((Sp::Vals, t.off));
-                if let Some(at) = cell {
-                    self.pinned.insert((Sp::Adj, at));
-                }
+            if t.len != 1 {
+                return;
             }
-            if in_loop && t.len == 1 {
-                self.loop_slots.insert((Sp::Vals, t.off));
-                if let Some(at) = cell {
-                    self.loop_slots.insert((Sp::Adj, at));
-                }
+            let set = if pin {
+                &mut self.pinned
+            } else {
+                &mut self.touched
+            };
+            set.insert((Sp::Vals, t.off));
+            if let Some(at) = cell_at(self.f, v) {
+                set.insert((Sp::Adj, at));
             }
         }
-        fn region(&mut self, r: u32, in_loop: bool, depth: u32) {
+        fn region(&mut self, r: u32, depth: u32) {
             let ri = r as usize;
             if ri >= self.m.regions.len() || self.on_stack[ri] || depth >= MAX_DEPTH {
                 return;
             }
             self.on_stack[ri] = true;
             for &a in &self.m.regions[ri].args {
-                self.touch(a, in_loop, false);
+                self.touch(a, false);
             }
             for &oi in &self.m.regions[ri].ops {
                 let o = self.m.ops[oi as usize];
                 let pin = passes_pointers(&o);
                 for k in 0..o.n_in as usize {
-                    self.touch(self.m.input(&o, k), in_loop, pin);
+                    self.touch(self.m.input(&o, k), pin);
                 }
                 for k in 0..o.n_out as usize {
-                    self.touch(self.m.output(&o, k), in_loop, pin);
+                    self.touch(self.m.output(&o, k), pin);
                 }
                 // A scalar cell's compensation lives where the cell does.
                 // SITE_DIRECT_COMP passes a raw pointer to the compensation
@@ -2173,14 +2189,13 @@ fn plan(
                     if len == 1 {
                         if direct_comp {
                             self.pinned.insert((Sp::Adj, comp));
-                        } else if in_loop {
-                            self.loop_slots.insert((Sp::Adj, comp));
+                        } else {
+                            self.touched.insert((Sp::Adj, comp));
                         }
                     }
                 }
-                let looping = in_loop || self.facts.light_loop(self.m, &o);
                 for k in 0..o.n_regions as usize {
-                    self.region(self.m.region_of(&o, k), looping, depth + 1);
+                    self.region(self.m.region_of(&o, k), depth + 1);
                 }
             }
             self.on_stack[ri] = false;
@@ -2189,12 +2204,11 @@ fn plan(
     let mut s = Scan {
         m,
         f,
-        facts,
-        loop_slots: HashSet::default(),
+        touched: HashSet::default(),
         pinned: HashSet::default(),
         on_stack: vec![false; m.regions.len()],
     };
-    s.region(f.body, light, 0);
+    s.region(f.body, 0);
     let multi_adj = merge_ranges(
         (0..f.val_to_adj_cell.len() as u32)
             .filter(|&v| (v as usize) < m.types.len() && m.ty(v).len >= 2)
@@ -2202,7 +2216,7 @@ fn plan(
             .collect(),
     );
     let slots = s
-        .loop_slots
+        .touched
         .into_iter()
         .filter(|k| !s.pinned.contains(k))
         .filter(|&(sp, slot)| match sp {
@@ -2381,7 +2395,8 @@ fn max_msg_in_body(m: &Module, f: &crate::slr1::Func, body: FnBody, chunks: &Chu
         best: &mut i64,
     ) {
         let ri = r as usize;
-        if ri >= m.regions.len() || on_stack[ri] || depth >= MAX_DEPTH || chunks.contains_key(&r) {
+        if ri >= m.regions.len() || on_stack[ri] || depth >= MAX_DEPTH || chunks.at.contains_key(&r)
+        {
             return;
         }
         on_stack[ri] = true;
@@ -2424,7 +2439,7 @@ fn op_weight(o: &Op) -> usize {
 /// nested regions, each region scanned once. A region that contains itself,
 /// names a region that does not exist, or has regions nested `MAX_DEPTH` or
 /// more levels below it (which lowering rejects) counts as `usize::MAX`, so
-/// no loop or body around it is light.
+/// every loop and body around it may be split.
 ///
 /// The walk keeps its own stack, and a region's result depends only on the
 /// regions below it, never on the path that first reached it. So an
@@ -2563,26 +2578,36 @@ const EXACT_F64_INT: i64 = 1 << 53;
 
 /// Per-function facts that decide which slots live in variables.
 ///
-/// A slot is promoted when a light loop (`SlotFacts::light_loop`) of the function reads
-/// or writes it, no value of two or more elements covers it (so every access
-/// names it at a constant index), and no kernel gets a pointer to it. The
-/// variable stands for the slot only inside the outermost light loop around
-/// an access: that loop's preheader loads the variables of the promoted
-/// slots that it touches, and code outside every light loop reads and writes
-/// memory. Inside, a write outside every loop scope of that light loop also
-/// stores the slot at once (an enclosing loop that is not light does not
-/// count); a write inside a loop marks the slot dirty, and the loop stores
-/// its dirty slots once per iteration. So at every loop iteration boundary, at
-/// the exit of a light loop and at the return, memory holds what the
-/// interpreter would have written, except in slots that nothing after the
-/// light loop reads (`Lower::local_slots`): their values die with the loop
-/// body that defines them, and the loop never stores them. Failing paths
-/// leave promoted slots stale: a failed call's values are not used.
+/// A scalar slot is promoted when no value of two or more elements covers it
+/// (so every access names it at a constant index) and no kernel gets a
+/// pointer to it. Its variable stands for the slot only inside a promotion
+/// scope: code that one Cranelift function runs and that calls no chunk
+/// (`Chunks::calls`), so no variable is live across a chunk call and a chunk
+/// starts from memory as the interpreter leaves it. A function body or a
+/// chunk that calls no chunk is one scope (`Lower::enter_scope`); elsewhere
+/// each outermost loop that calls none is one (`Lower::lower_loop`), and the
+/// rest reads and writes memory. Size decides only where chunks end: a loop
+/// or body that `Planner` splits keeps its scalars in variables inside each
+/// chunk, and its values cross a chunk boundary through memory, as they would
+/// across the call anyway.
 ///
-/// A light loop may call kernels: a kernel reads and writes only its
-/// operands, which are pinned to memory, so the variables of the other
-/// slots stay valid across the call (register allocation spills the ones
-/// that a call clobbers).
+/// A loop scope's preheader loads the variables of the promoted slots that
+/// it touches. A body or chunk scope loads each one just before the first op
+/// of its own region that touches it, and leaves in memory the slots that a
+/// single op without regions touches alone. Inside a scope, a write outside
+/// every loop scope stores the slot at once; a write inside a loop marks the
+/// slot dirty, and the loop stores its dirty slots once per iteration. So
+/// at every loop iteration boundary, at the exit of a scope and at the
+/// return, memory holds what the interpreter would have written, except in
+/// slots that nothing after the loop reads (`Lower::local_slots`): their
+/// values die with the loop body that defines them, and the loop never
+/// stores them. Failing paths leave promoted slots stale: a failed call's
+/// values are not used.
+///
+/// A scope may call kernels: a kernel reads and writes only its operands,
+/// which are pinned to memory, so the variables of the other slots stay
+/// valid across the call (register allocation spills the ones that a call
+/// clobbers).
 #[derive(Default)]
 struct Promo {
     slots: HashSet<(Sp, i64)>,
@@ -2606,6 +2631,15 @@ fn merge_ranges(mut r: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
         }
     }
     out
+}
+
+/// The loads that a body or chunk scope (`Lower::enter_scope`) has yet to
+/// make: per op of its region from `start` on, the promoted slots to load
+/// just before it, so that no variable lives longer than it must.
+struct Pending {
+    region: u32,
+    start: usize,
+    loads: Vec<Vec<(Sp, i64)>>,
 }
 
 /// One level of region nesting during lowering.
@@ -2685,14 +2719,15 @@ struct Lower<'a, 'b> {
     /// have a compensation cell, as (start, length, compensation start).
     folds: Vec<(i64, i64, i64)>,
     promo: std::rc::Rc<Promo>,
-    /// Promoted scalar slots that never cross the function boundary (light
-    /// `ROLE_FWDBWD` functions): initialized to 0.0 in registers and never
-    /// loaded from or stored to `IrFrame::vals` / `IrFrame::adj`.
+    /// Promoted scalar slots that never cross the function boundary (a
+    /// `ROLE_FWDBWD` function whose whole body is one scope): initialized to
+    /// 0.0 in registers and never loaded from or stored to `IrFrame::vals` /
+    /// `IrFrame::adj`.
     body_local: HashSet<(Sp, i64)>,
-    /// Deferred `Sp::Adj` promoted slots for a light `ROLE_FWDBWD` body,
-    /// initialized at `(first_adj_op_index, keys)` in `f.body` so their live
-    /// ranges do not span preceding forward-only loops.
-    deferred_adj: Option<(usize, Vec<(Sp, i64)>)>,
+    /// The loads of a body or chunk scope (`enter_scope`).
+    pending: Option<Pending>,
+    /// Promoted slots that the scope of `enter_scope` leaves in memory.
+    memory_slots: HashSet<(Sp, i64)>,
     /// Variables of promoted slots.
     vars: HashMap<(Sp, i64), Variable>,
     /// Native i64 shadows of integer-valued `vals` slots. `marks[slot]`
@@ -2723,16 +2758,16 @@ struct Lower<'a, 'b> {
     /// in each slot, counted on first need.
     uses: Option<(Vec<u32>, HashMap<i64, u32>)>,
     lazy_plans: HashMap<u32, std::rc::Rc<LazyPlan>>,
-    /// Light loops around the current point (see `Promo`).
-    light_depth: u32,
+    /// Promotion scopes around the current point (see `Promo`).
+    promo_depth: u32,
     /// One-element cells that a loop of `each_holding` keeps in variables,
-    /// as a light loop keeps its promoted slots.
+    /// as a promotion scope keeps its promoted slots.
     held: Vec<(Sp, i64)>,
-    /// The length of `scopes` when the outermost light loop was entered.
-    /// Only the scopes above it defer the stores of promoted slots: code
-    /// after that loop reads its slots from memory, even when a loop that
-    /// is not light encloses it.
-    light_base: usize,
+    /// The length of `scopes` when the outermost promotion scope was
+    /// entered. Only the scopes above it defer the stores of promoted slots:
+    /// code after a loop scope reads its slots from memory, even when a loop
+    /// that calls a chunk encloses it.
+    promo_base: usize,
     /// The chunks of this function's regions (see `compile`).
     chunks: &'a Chunks,
     facts: &'a SlotFacts,
@@ -2930,7 +2965,7 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// A dynamic index into a one-element extent can only be 0: every
     /// dynamic index is checked against its extent before use.
     fn slot_of(&self, m: Mem, i: Ix) -> Option<(Sp, i64)> {
-        if !matches!(m.sp, Sp::Vals | Sp::Adj) || (self.light_depth == 0 && self.held.is_empty()) {
+        if !matches!(m.sp, Sp::Vals | Sp::Adj) || (self.promo_depth == 0 && self.held.is_empty()) {
             return None;
         }
         let slot = match i {
@@ -2939,7 +2974,9 @@ impl<'a, 'b> Lower<'a, 'b> {
             Ix::D(_) => return None,
         };
         let key = (m.sp, slot);
-        let promoted = self.light_depth > 0 && self.promo.slots.contains(&key);
+        let promoted = self.promo_depth > 0
+            && self.promo.slots.contains(&key)
+            && !self.memory_slots.contains(&key);
         (promoted || self.held.contains(&key)).then_some(key)
     }
     fn var_of(&mut self, key: (Sp, i64)) -> Variable {
@@ -2956,14 +2993,22 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         let lo = m.off;
         let hi = m.off + n;
-        if self.light_depth > 0
-            && self
-                .promo
-                .slots
-                .iter()
-                .any(|&(sp, s)| sp == m.sp && s >= lo && s < hi)
-        {
-            return true;
+        if self.promo_depth > 0 {
+            let here = |&(sp, s): &(Sp, i64)| {
+                sp == m.sp
+                    && s >= lo
+                    && s < hi
+                    && self.promo.slots.contains(&(sp, s))
+                    && !self.memory_slots.contains(&(sp, s))
+            };
+            let hit = if (n.max(0) as usize) < self.promo.slots.len() {
+                (lo..hi).map(|s| (m.sp, s)).any(|k| here(&k))
+            } else {
+                self.promo.slots.iter().any(here)
+            };
+            if hit {
+                return true;
+            }
         }
         self.held
             .iter()
@@ -3038,7 +3083,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             if self.ghost || self.held.contains(&key) || self.body_local.contains(&key) {
                 return;
             }
-            let base = self.light_base;
+            let base = self.promo_base;
             // Inside a loop, a write is stored when the innermost scope
             // around it ends: a trip, or an arm (`pop_scope`).
             let target = if self.scopes[base..].iter().any(|s| s.is_loop) {
@@ -3178,16 +3223,15 @@ impl<'a, 'b> Lower<'a, 'b> {
     fn unmark(&mut self, slot: i64) {
         self.marks.remove(&slot);
     }
-    /// The promoted `vals` slots that no code outside the outermost light
-    /// loop around this point reads, so its iterations need not store
-    /// them: every scalar value of the slot is defined inside a loop body
-    /// of that light loop (not as an argument of the body), and no read of
-    /// it escapes its scope (`SlotFacts`). Code inside the light loop reads
-    /// such a slot from its variable, and memory holds the value only for
-    /// readers after the loop, of which there are none. The body is the
-    /// outermost For body around this point inside the light loop.
+    /// The promoted `vals` slots that no code after the outermost For body
+    /// inside the promotion scope around this point reads, so its iterations
+    /// need not store them: every scalar value of the slot is defined inside
+    /// that body (not as an argument of the body), and no read of it escapes
+    /// its scope (`SlotFacts`). Code inside the body reads such a slot from
+    /// its variable, and memory holds the value only for readers after the
+    /// loop, of which there are none.
     fn local_slots(&mut self) -> std::rc::Rc<HashSet<i64>> {
-        let base = self.light_base.min(self.scopes.len());
+        let base = self.promo_base.min(self.scopes.len());
         let Some(body) = self.scopes[base..]
             .iter()
             .find(|s| s.is_loop && s.body != NONE)
@@ -3207,13 +3251,13 @@ impl<'a, 'b> Lower<'a, 'b> {
         local
     }
     /// Whether `key` is a `Sp::Vals` slot local (`local_slots`) to the body of
-    /// a loop that is being unrolled inside the outermost light loop: a write
+    /// a loop that is being unrolled inside the outermost promotion scope: a write
     /// there that no loop scope defers needs no store either.
     fn unrolled_local(&mut self, key: (Sp, i64)) -> bool {
         if key.0 != Sp::Vals {
             return false;
         }
-        let base = self.light_base;
+        let base = self.promo_base;
         let Some(&(body, _)) = self.unrolled.iter().find(|u| u.1 >= base) else {
             return false;
         };
@@ -3640,7 +3684,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             return false;
         }
         m.sp == Sp::Other
-            || self.light_depth == 0
+            || self.promo_depth == 0
             || (0..n).all(|c| self.slot_of(m, Ix::C(c)).is_none())
     }
     /// The two elements of unpromoted `m` at `i` and `i + 1`.
@@ -4036,24 +4080,18 @@ impl<'a, 'b> Lower<'a, 'b> {
             None
         };
         let mut y = None;
-        // Chunks run where no promoted variable is live (see `compile`).
+        // Chunks run where no promoted variable is live (see `Promo`): no
+        // promotion scope holds a region that calls one.
         let all: &'a Chunks = self.chunks;
+        debug_assert!(self.promo_depth == 0 || !all.calls.contains(&r));
         let chunks = match &lazy {
-            None if self.light_depth == 0 && !self.ghost => all.get(&r),
+            None if self.promo_depth == 0 && !self.ghost => all.at.get(&r),
             _ => None,
         };
         let ops = &self.m.regions[ri].ops;
         let (mut k, mut next) = (0, 0);
-        let is_body = r == self.f.body;
         while k < ops.len() {
-            if is_body {
-                if let Some((at, _)) = self.deferred_adj {
-                    if k == at {
-                        let (_, keys) = self.deferred_adj.take().unwrap();
-                        self.load_promoted(keys);
-                    }
-                }
-            }
+            self.load_pending(r, k);
             if let Some(c) = chunks.and_then(|cs| cs.get(next)) {
                 if c.start == k {
                     self.call_chunk(c.offset);
@@ -4093,13 +4131,29 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         self.on_stack[ri] = true;
         self.depth += 1;
-        for &oi in &self.m.regions[ri].ops[start..end] {
+        for (k, &oi) in self.m.regions[ri].ops[start..end].iter().enumerate() {
+            self.load_pending(r, start + k);
             let o = self.m.ops[oi as usize];
             self.op(oi, &o)?;
         }
         self.depth -= 1;
         self.on_stack[ri] = false;
         Ok(())
+    }
+
+    /// Loads the promoted slots that op `k` of region `r` touches first in
+    /// the scope of `enter_scope`.
+    fn load_pending(&mut self, r: u32, k: usize) {
+        let Some(p) = &mut self.pending else {
+            return;
+        };
+        if p.region != r || k < p.start {
+            return;
+        }
+        if let Some(keys) = p.loads.get_mut(k - p.start) {
+            let keys = std::mem::take(keys);
+            self.load_promoted(keys);
+        }
     }
 
     /// Runs the chunk at `offset` (see `compile`). It reads and writes the
@@ -4117,13 +4171,13 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.check(status);
     }
 
-    /// Lazy Selects apply in light-loop bodies: every deferred chain value
+    /// Lazy Selects apply in loop bodies inside a promotion scope: every deferred chain value
     /// does not escape its scope (`SlotFacts::escapes`) and has a single use
     /// inside the Select's arm, so skipping the untaken arm is unobservable.
     fn lazy_on(&self, r: u32) -> bool {
         self.opt
             && !self.ghost
-            && self.light_depth > 0
+            && self.promo_depth > 0
             && self
                 .scopes
                 .iter()

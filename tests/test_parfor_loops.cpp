@@ -1289,11 +1289,20 @@ void check_parfor_team_message_queue_propagation() {
         16, &st,
         [](void* raw, size_t) {
           auto* s = static_cast<NullState*>(raw);
-          std::this_thread::sleep_for(std::chrono::milliseconds(1));
           if (std::this_thread::get_id() != s->main_id) {
             s->helper_runs.fetch_add(1, std::memory_order_relaxed);
             if (current_thread_message_queue() != nullptr)
               s->helper_saw_nonnull.store(true, std::memory_order_relaxed);
+          } else {
+            // Wait briefly for a helper thread to pick up another item so a
+            // loaded runner cannot finish all 16 items on the main thread
+            // before the helper wakes.
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(500);
+            while (s->helper_runs.load(std::memory_order_relaxed) == 0 &&
+                   std::chrono::steady_clock::now() < deadline) {
+              std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
           }
         },
         2);
