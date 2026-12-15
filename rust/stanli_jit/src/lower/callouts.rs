@@ -748,11 +748,163 @@ impl<'a, 'b> Lower<'a, 'b> {
         Ok(())
     }
 
+    /// (begin, n) of the range lo..hi of 1-based f64 bounds, as
+    /// apply_dynamic_range finds it: (lo - 1, hi - lo + 1), or (0, 0) when
+    /// hi < lo.
+    fn range_window(&mut self, lo: Value, hi: Value) -> (Value, Value) {
+        let lo = self.b.ins().fcvt_to_sint_sat(I64, lo);
+        let hi = self.b.ins().fcvt_to_sint_sat(I64, hi);
+        let some = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, hi, lo);
+        let zero = self.iconst(0);
+        let lo1 = self.b.ins().iadd_imm_s(lo, -1);
+        let begin = self.b.ins().select(some, lo1, zero);
+        let span = self.b.ins().isub(hi, lo);
+        let span1 = self.b.ins().iadd_imm_s(span, 1);
+        let n = self.b.ins().select(some, span1, zero);
+        (begin, n)
+    }
+
+    /// A dot of two runtime ranges (SITE_RANGED_DOT, stanli_jit.h), with
+    /// the kernel's arithmetic and no context. The forward is dot_fwd's
+    /// dot_value over the two windows. The backward adds t * b[k] into a's
+    /// adjoint, and then t * a[k] into b's, as dot_bwd does. In a
+    /// kCompensated call each term folds into its cell (`st`): the
+    /// interpreter adds it to a buffer of -0.0, which gives the term itself,
+    /// and folds that. Returns false, so that the kernel is called, when both
+    /// sides add into one folded cell, which the interpreter sums in its
+    /// buffer before the fold.
+    fn ranged_dot(&mut self, oi: u32, o: &Op) -> Result<bool, Fail> {
+        let site = &self.m.sites[o.aux as usize];
+        let (variant, adjoint_mask) = (site.variant, site.adjoint_mask);
+        let backward = o.sub == CALL_BACKWARD_POP || o.sub == CALL_BACKWARD_READ;
+        // The forward's operands, or the backward's primal copies of them.
+        let (n, vals) = if backward {
+            let n = kernel_arity(oi, o)?.0;
+            (n, n)
+        } else {
+            (o.n_in as usize, 0)
+        };
+        if n != 6 || (!backward && o.n_out != 1) {
+            return bad(oi, o, "a ranged dot takes two vectors and four bounds");
+        }
+        let live = |l: &Self, k: usize| l.has_cell(l.m.input(o, k)) && (adjoint_mask >> k) & 1 != 0;
+        if backward && live(self, 0) && live(self, 1) {
+            let (c0, c1) = (
+                self.cell(oi, o, self.m.input(o, 0))?,
+                self.cell(oi, o, self.m.input(o, 1))?,
+            );
+            if c0.off == c1.off && self.fold_comp(c0).is_some() {
+                return Ok(false);
+            }
+        }
+        // (begin, n) of each side, as apply_dynamic_range finds them.
+        let mut windows = Vec::with_capacity(2);
+        for j in 0..2 {
+            let lo_m = self.vm(self.m.input(o, vals + 2 + 2 * j));
+            let hi_m = self.vm(self.m.input(o, vals + 3 + 2 * j));
+            let lo = self.ld(lo_m, Ix::C(0));
+            let hi = self.ld(hi_m, Ix::C(0));
+            windows.push(self.range_window(lo, hi));
+        }
+        if !backward {
+            let ap = self.run_ptr(self.m.input(o, 0), windows[0].0);
+            let bp = self.run_ptr(self.m.input(o, 1), windows[1].0);
+            let f = self.fn_ptr(fns::DOT_VALUE);
+            let var = self.b.ins().iconst(I32, variant as i64);
+            let c =
+                self.b
+                    .ins()
+                    .call_indirect(self.sigs.dot_value, f, &[ap, bp, windows[0].1, var]);
+            let r = self.b.inst_results(c)[0];
+            let ym = self.vm(self.m.output(o, 0));
+            self.st(ym, Ix::C(0), r);
+            return Ok(true);
+        }
+        // The interpreter passes 0 for an output without an adjoint.
+        let y = self.m.input(o, 2 * n);
+        let t = if self.has_cell(y) && self.len(y) > 0 {
+            let c = self.cell(oi, o, y)?;
+            self.ld(c, Ix::C(0))
+        } else {
+            self.fconst(0.0)
+        };
+        for k in 0..2 {
+            if !live(self, k) {
+                continue;
+            }
+            let orig = self.m.input(o, k);
+            let c = self.cell(oi, o, orig)?;
+            let folded = self.fold_comp(c).is_some();
+            let src = Mem::raw(
+                self.run_ptr(self.m.input(o, n + 1 - k), windows[1 - k].0),
+                0,
+            );
+            let (begin, len) = windows[k];
+            if !folded && self.len(orig) >= 2 {
+                // A cell of two or more elements is never promoted: lanes of
+                // two, then the last element of an odd window, each lane
+                // dot_bwd's c + t * x.
+                let cp = self.cell_ptr(oi, o, orig)?;
+                let sh = self.b.ins().ishl_imm_s(begin, 3);
+                let dst = Mem::raw(self.b.ins().iadd(cp, sh), 0);
+                let tv = self.b.ins().splat(F64X2, t);
+                let pairs = self.b.ins().ushr_imm_s(len, 1);
+                self.count_loop(pairs, &mut |l, i| {
+                    let Ix::D(p) = i else {
+                        unreachable!("count_loop indexes by value")
+                    };
+                    let at = Ix::D(l.b.ins().ishl_imm_s(p, 1));
+                    let x = l.ld2(src, at);
+                    let old = l.ld2(dst, at);
+                    let term = l.b.ins().fmul(tv, x);
+                    let sum = l.b.ins().fadd(old, term);
+                    l.st2(dst, at, sum);
+                    Ok(())
+                })?;
+                let odd = self.b.ins().band_imm_s(len, 1);
+                let tail = self.b.create_block();
+                let done = self.b.create_block();
+                self.b.ins().brif(odd, tail, &[], done, &[]);
+                self.b.switch_to_block(tail);
+                let last = Ix::D(self.b.ins().iadd_imm_s(len, -1));
+                let x = self.ld(src, last);
+                let old = self.ld(dst, last);
+                let term = self.b.ins().fmul(t, x);
+                let sum = self.b.ins().fadd(old, term);
+                self.st(dst, last, sum);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
+                continue;
+            }
+            self.count_loop(len, &mut |l, i| {
+                let Ix::D(iv) = i else {
+                    unreachable!("count_loop indexes by value")
+                };
+                let x = l.ld(src, i);
+                let term = l.b.ins().fmul(t, x);
+                let at = Ix::D(l.b.ins().iadd(begin, iv));
+                if folded {
+                    l.st(c, at, term);
+                } else {
+                    let old = l.ld(c, at);
+                    let sum = l.b.ins().fadd(old, term);
+                    l.st(c, at, sum);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(true)
+    }
+
     pub(super) fn kernel_call(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
         let site_ix = o.aux as usize;
         let Some(site) = self.m.sites.get(site_ix) else {
             return bad(oi, o, format!("kernel site {site_ix} does not exist"));
         };
+        if site.opcode == SITE_RANGED_DOT && self.ranged_dot(oi, o)? {
+            return Ok(());
+        }
+        let site = &self.m.sites[site_ix];
         let len = site.scratch_len;
         let (dyn_lengths, dyn_extent_in, dyn_capacity) =
             (site.dyn_lengths, site.dyn_extent_in, site.dyn_capacity);
@@ -893,29 +1045,23 @@ impl<'a, 'b> Lower<'a, 'b> {
             self.b.ins().load(PTR, fixed(), p, 0)
         };
         let frame = self.frame;
-        // A runtime range (KernelSite kDynamicRange): the ranged inputs and
-        // their adjoints become elements lo..hi, none when hi < lo, and the
-        // kernel is called directly. The lowering (Lowerer::runtime_range)
-        // checks a non-empty range against the vector before the call.
+        // Runtime ranges (KernelSite kDynamicRange): the j-th ranged input
+        // and its adjoint become elements lo..hi, none when hi < lo, with lo
+        // and hi at inputs e + 2j and e + 2j + 1, and the kernel is called
+        // directly. The lowering (Lowerer::runtime_range) checks a
+        // non-empty range against its vector before the call.
         let ranged = dyn_lengths & DYN_RANGE != 0;
         if ranged {
             let e = dyn_extent_in as usize;
-            if e + 1 >= ins.len() {
+            let flagged: Vec<usize> = (0..e).filter(|k| (dyn_lengths >> k) & 1 != 0).collect();
+            if e + 2 * flagged.len() > ins.len() {
                 return bad(oi, o, "a range needs its bounds");
             }
-            let lo_f = self.b.ins().load(F64, mem(), ins[e].0, 0);
-            let hi_f = self.b.ins().load(F64, mem(), ins[e + 1].0, 0);
-            let lo = self.b.ins().fcvt_to_sint_sat(I64, lo_f);
-            let hi = self.b.ins().fcvt_to_sint_sat(I64, hi_f);
-            let some = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, hi, lo);
-            let zero = self.iconst(0);
-            let lo1 = self.b.ins().iadd_imm_s(lo, -1);
-            let begin = self.b.ins().select(some, lo1, zero);
-            let span = self.b.ins().isub(hi, lo);
-            let span1 = self.b.ins().iadd_imm_s(span, 1);
-            let n = self.b.ins().select(some, span1, zero);
-            let shift = self.b.ins().ishl_imm_s(begin, 3);
-            for k in (0..e).filter(|k| (dyn_lengths >> k) & 1 != 0) {
+            for (j, &k) in flagged.iter().enumerate() {
+                let lo = self.b.ins().load(F64, mem(), ins[e + 2 * j].0, 0);
+                let hi = self.b.ins().load(F64, mem(), ins[e + 2 * j + 1].0, 0);
+                let (begin, n) = self.range_window(lo, hi);
+                let shift = self.b.ins().ishl_imm_s(begin, 3);
                 let at = (o_.ctx_in + 16 * k as u32) as i32;
                 let p = self.b.ins().iadd(ins[k].0, shift);
                 self.b.ins().store(mem(), p, ctx, at);

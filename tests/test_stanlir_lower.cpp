@@ -18,13 +18,21 @@
 #include <stanli/stanlir_runner.hpp>
 
 #include <stan/math/prim.hpp>
+#ifdef STANLI_EMBED_STANC
+#include <stanli/compile.hpp>
+#include <stanli/data.hpp>
+#include <stanli/stanc_result.hpp>
+#include <stanli/stanlir_model_runner.hpp>
+#endif
 
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <atomic>
 #include <string>
@@ -2625,6 +2633,324 @@ void test_runtime_range_kernels() {
               std::isinf(e.out[1]) && e.out[1] < 0);
 }
 
+// dot_product of ranges with runtime bounds: one OP_DOT over both ranges in
+// place (KernelSite kDynamicRange with two ranges), so a convolution's loop
+// stays rolled:
+//   for (s in 1:5)
+//     p = p + s * dot_product(x[max(1, s - 2):s], y[max(1, 4 - s):3])
+// Then r = dot_product(x[a:b], y[c:e]) with bounds as inputs: valid, empty,
+// mismatched and out-of-range bounds, for each activity of x and y, and
+// r = dot_product(x[a:b], w) of a range and a whole vector. Every case runs
+// on both engines with the same bits and the same exception.
+void test_runtime_range_dot() {
+  auto range = [](Expr lo, Expr hi) {
+    Expr ix;
+    ix.kind = Expr::IndexBetween;
+    ix.args = {std::move(lo), std::move(hi)};
+    return ix;
+  };
+  auto vec = [](int64_t n, bool active) {
+    OuterValue ov = vector_in(n);
+    ov.active = active;
+    ov.static_var = active;
+    return ov;
+  };
+  auto rolled = [](const Stmt& s, std::map<std::string, OuterValue> ext,
+                   std::map<std::string, std::vector<double>> values,
+                   std::vector<std::string> outs) {
+    MirIslandOptions o;
+    o.roll_loops = true;
+    o.bind_extern = [ext](const std::string& name, OuterValue* ov) {
+      auto it = ext.find(name);
+      if (it == ext.end()) return false;
+      *ov = it->second;
+      return true;
+    };
+    o.live_out_names = std::move(outs);
+    Island is;
+    is.res = lower_mir_island(&s, nullptr, o);
+    is.values = std::move(values);
+    return is;
+  };
+  auto ranged_dots = [](const Module& m) {
+    int n = 0;
+    for (const KernelSite& site : m.sites)
+      if (site.opcode == OP_DOT && (site.dyn_lengths & kDynamicRange)) {
+        ++n;
+        expect_eq("ranged dot flags both inputs", site.dyn_lengths & 0x3F, 0x3);
+        expect_eq("ranged dot bounds start at input 2", site.dyn_extent_in, 2);
+        expect_true("ranged dot reads its bounds",
+                    (site.primal_read_mask & 0x3Cu) == 0x3Cu);
+      }
+    return n;
+  };
+  const auto bits = [](double a, double b) {
+    return std::memcmp(&a, &b, sizeof a) == 0;
+  };
+  struct Eval {
+    std::vector<double> out, grad;
+    std::string error;
+  };
+  const char* force = std::getenv("STANLI_JIT_FORCE");
+  const std::string saved = force ? force : "";
+  // Runs `is` on the interpreter and then on generated code, which must
+  // agree to the bit (or throw the same exception); returns the
+  // interpreter's run.
+  const auto both = [&](const std::string& what, const Island& is) {
+    Eval by_engine[2];
+    for (int native = 0; native < 2; ++native) {
+      if (native && !jit_available()) return by_engine[0];
+      if (native) test_setenv("STANLI_JIT_FORCE", "1");
+      Eval& e = by_engine[native];
+      const std::vector<double> in = is.inputs();
+      try {
+        StanLirRunner r(is.res.program, native != 0);
+        e.out.assign((size_t)is.res.program->n_outputs(), 0.0);
+        r.forward(in.data(), e.out.data());
+        if (native)
+          expect_true(what + " runs generated code",
+                      r.engine() == Engine::Native);
+        const std::vector<double> seed(e.out.size(), 0.75);
+        e.grad.assign(in.size(), 0.0);
+        r.reverse(seed.data(), 0.0, e.grad.data());
+      } catch (const std::out_of_range& x) {
+        e.error = std::string("out_of_range: ") + x.what();
+      } catch (const std::invalid_argument& x) {
+        e.error = std::string("invalid_argument: ") + x.what();
+      } catch (const std::exception& x) {
+        e.error = std::string("other: ") + x.what();
+      }
+      if (force)
+        test_setenv("STANLI_JIT_FORCE", saved.c_str());
+      else
+        test_unsetenv("STANLI_JIT_FORCE");
+    }
+    const Eval &a = by_engine[0], &b = by_engine[1];
+    expect_true(what + " same error on both engines: '" + a.error + "' vs '" +
+                    b.error + "'",
+                a.error == b.error);
+    bool same = a.out.size() == b.out.size() && a.grad.size() == b.grad.size();
+    for (size_t k = 0; same && k < a.out.size(); ++k)
+      same = bits(a.out[k], b.out[k]);
+    for (size_t k = 0; same && k < a.grad.size(); ++k)
+      same = bits(a.grad[k], b.grad[k]);
+    expect_true(what + " same bits on both engines", same);
+    return by_engine[0];
+  };
+
+  const std::vector<double> x = {0.5, -1.2, 2.0, 0.7, 1.5};
+  const std::vector<double> y = {0.3, -0.4, 1.1, 0.9};
+  // The rolled convolution over 5 trips, and over nt = 300 trips that only
+  // the data knows, whose backward then folds its adjoints (kCompensated).
+  // `aliased` takes both ranges of x:
+  //   p = p + s * dot_product(x[max(1, s - 2):s], x[max(1, s - 2) + 1:s + 1])
+  struct Conv {
+    int trips;
+    bool aliased, runtime_trips;
+  };
+  for (const Conv& cv : {Conv{5, false, false}, Conv{300, false, true},
+                         Conv{6, true, false}, Conv{300, true, true}}) {
+    const Expr s = var("s", kInt);
+    const Expr lo_x = fun("max", {lit_int(1), sub(s, lit_int(2), kInt)}, kInt);
+    const Expr lo_y = fun("max", {lit_int(1), sub(lit_int(4), s, kInt)}, kInt);
+    const Expr second =
+        cv.aliased ? index(var("x", kVec),
+                           {range(add(lo_x, lit_int(1), kInt),
+                                  add(s, lit_int(1), kInt))},
+                           kVec)
+                   : index(var("y", kVec), {range(lo_y, lit_int(3))}, kVec);
+    const Stmt conv =
+        block({assign("p", lit_real(0)),
+               for_("s", lit_int(1),
+                    cv.runtime_trips ? var("nt", kInt) : lit_int(cv.trips),
+                    {assign("p", add(var("p"),
+                                     mul(s, fun("dot_product",
+                                                {index(var("x", kVec),
+                                                       {range(lo_x, s)}, kVec),
+                                                 second})),
+                                     kReal))})});
+    const int nx = cv.trips + (cv.aliased ? 1 : 0);
+    std::vector<double> xs((size_t)nx);
+    for (int k = 0; k < nx; ++k)
+      xs[(size_t)k] = std::sin(0.7 * k + 0.3) * (1.0 + 0.01 * k);
+    for (int y_active = 0; y_active < 2; ++y_active) {
+      if (cv.aliased && !y_active) continue;
+      const std::string what = "rolled convolution of " +
+                               std::to_string(cv.trips) +
+                               (cv.aliased ? ", aliased"
+                                : y_active ? ""
+                                           : ", y data");
+      Island is = rolled(
+          conv,
+          {{"x", vec(nx, true)},
+           {"y", vec(4, y_active != 0)},
+           {"nt", int_in()},
+           {"p", scalar_in()}},
+          {{"x", xs}, {"y", y}, {"nt", {(double)cv.trips}}, {"p", {0}}}, {"p"});
+      if (!lowered(what, is)) continue;
+      const Module& m = *is.res.program->module;
+      expect_eq(what + ": one ranged dot", ranged_dots(m), 1);
+      expect_true(what + ": the loop stays rolled",
+                  count_ops(m, OpKind::For) >= 1);
+      expect_eq(what + ": no slice copies", count_ops(m, OpKind::Gather), 0);
+      bool folded = false;
+      for (uint32_t oi = 0; oi < m.num_ops(); ++oi) {
+        const ir::Op op = m.op(OpId{oi});
+        folded |= op.kind == OpKind::CallKernel &&
+                  ir::is_backward_kernel_call(op.sub) &&
+                  m.sites[op.aux].opcode == OP_DOT &&
+                  (op.flags & ir::kCompensated) != 0;
+      }
+      expect_eq(what + ": the backward folds", folded, cv.runtime_trips);
+      // The value and Σ s * the other side's element, per element.
+      double want = 0;
+      std::vector<double> dx((size_t)nx, 0.0), dy(4, 0.0);
+      for (int si = 1; si <= cv.trips; ++si) {
+        const int lx = std::max(1, si - 2);
+        const int ly = cv.aliased ? lx + 1 : std::max(1, 4 - si);
+        const std::vector<double>& other = cv.aliased ? xs : y;
+        std::vector<double>& d_other = cv.aliased ? dx : dy;
+        double d = 0;
+        for (int k = 0; k <= si - lx; ++k) {
+          const size_t i = (size_t)(lx - 1 + k), j = (size_t)(ly - 1 + k);
+          d += xs[i] * other[j];
+          dx[i] += si * other[j];
+          d_other[j] += si * xs[i];
+        }
+        want += si * d;
+      }
+      const Eval e = both(what, is);
+      expect_true(what + " runs: " + e.error, e.error.empty());
+      if (!e.error.empty()) continue;
+      close(what + " value", e.out[0], want, 1e-11);
+      size_t at = 0;
+      for (const LiveIn& li : is.res.program->ins) {
+        const std::vector<double>* d = li.name == "x"   ? &dx
+                                       : li.name == "y" ? &dy
+                                                        : nullptr;
+        for (int64_t k = 0; d && k < li.len; ++k)
+          close(what + " d" + li.name + "[" + std::to_string(k) + "]",
+                e.grad[at + (size_t)k],
+                li.active ? 0.75 * (*d)[(size_t)k] : 0.0, 1e-12);
+        at += (size_t)li.len;
+      }
+    }
+  }
+
+  // One dot with its bounds as inputs.
+  const Stmt one = assign(
+      "r",
+      fun("dot_product",
+          {index(var("x", kVec), {range(var("a", kInt), var("b", kInt))}, kVec),
+           index(var("y", kVec), {range(var("c", kInt), var("e", kInt))},
+                 kVec)}));
+  struct Case {
+    const char* name;
+    double a, b, c, e;
+    const char* error;  // nullptr: runs
+  };
+  const Case cases[] = {
+      {"valid", 2, 4, 1, 3, nullptr},
+      {"whole", 1, 4, 1, 4, nullptr},
+      {"one element", 5, 5, 4, 4, nullptr},
+      {"both empty", 3, 2, 2, 1, nullptr},
+      // An empty range checks neither bound.
+      {"empty out of range", 9, 3, 0, -5, nullptr},
+      {"mismatch", 2, 4, 1, 2,
+       "invalid_argument: dot_product: size of v1 (3) and size of v2 (2) "
+       "must match in size"},
+      {"empty against one", 3, 2, 1, 1,
+       "invalid_argument: dot_product: size of v1 (0) and size of v2 (1) "
+       "must match in size"},
+      {"x min", 0, 2, 1, 3, "out_of_range"},
+      {"x max", 4, 6, 1, 3, "out_of_range"},
+      {"y max", 1, 3, 2, 5, "out_of_range"},
+      // x's range is checked before the sizes are compared.
+      {"x min before mismatch", 0, 2, 1, 1, "out_of_range"},
+      {"y before mismatch", 1, 1, 3, 5, "out_of_range"},
+  };
+  for (int act = 0; act < 4; ++act) {
+    const bool xa = act & 1, ya = act & 2;
+    const std::string tag = std::string(" (x ") + (xa ? "var" : "data") +
+                            ", y " + (ya ? "var" : "data") + ")";
+    Island is = lower(one,
+                      {{"x", vec(5, xa)},
+                       {"y", vec(4, ya)},
+                       {"a", int_in()},
+                       {"b", int_in()},
+                       {"c", int_in()},
+                       {"e", int_in()},
+                       {"r", scalar_in(xa || ya)}},
+                      {{"x", x}, {"y", y}, {"r", {0}}}, {"r"});
+    if (!lowered("ranged dot" + tag, is)) continue;
+    expect_eq("ranged dot" + tag + ": one ranged dot",
+              ranged_dots(*is.res.program->module), 1);
+    for (const Case& c : cases) {
+      const std::string what = std::string("ranged dot ") + c.name + tag;
+      Island at = is;
+      at.values["a"] = {c.a};
+      at.values["b"] = {c.b};
+      at.values["c"] = {c.c};
+      at.values["e"] = {c.e};
+      const Eval e = both(what, at);
+      if (c.error) {
+        expect_true(what + " throws '" + c.error + "', got '" + e.error + "'",
+                    e.error.rfind(c.error, 0) == 0);
+        continue;
+      }
+      expect_true(what + " runs: " + e.error, e.error.empty());
+      if (!e.error.empty()) continue;
+      double want = 0;
+      for (int k = 0; k <= (int)c.b - (int)c.a; ++k)
+        want += x[(size_t)(c.a - 1 + k)] * y[(size_t)(c.c - 1 + k)];
+      close(what + " value", e.out[0], want);
+      if (xa || ya) check_fd(what, at, at.inputs(), {0.75});
+    }
+  }
+
+  // A range against a whole vector, in either order.
+  for (int whole_first = 0; whole_first < 2; ++whole_first) {
+    const Expr ranged =
+        index(var("x", kVec), {range(var("a", kInt), var("b", kInt))}, kVec);
+    const Stmt mixed = assign(
+        "r", fun("dot_product",
+                 whole_first ? std::vector<Expr>{var("w", kVec), ranged}
+                             : std::vector<Expr>{ranged, var("w", kVec)}));
+    const std::string tag = whole_first ? " (whole first)" : "";
+    Island is = lower(mixed,
+                      {{"x", vec(5, true)},
+                       {"w", vec(3, true)},
+                       {"a", int_in()},
+                       {"b", int_in()},
+                       {"r", scalar_in()}},
+                      {{"x", x}, {"w", {0.2, -0.6, 1.3}}, {"r", {0}}}, {"r"});
+    if (!lowered("range and whole" + tag, is)) continue;
+    expect_eq("range and whole" + tag + ": one ranged dot",
+              ranged_dots(*is.res.program->module), 1);
+    Island ok = is;
+    ok.values["a"] = {3};
+    ok.values["b"] = {5};
+    const Eval e = both("range and whole" + tag, ok);
+    expect_true("range and whole" + tag + " runs: " + e.error, e.error.empty());
+    if (e.error.empty()) {
+      close("range and whole" + tag, e.out[0],
+            2.0 * 0.2 + 0.7 * -0.6 + 1.5 * 1.3);
+      check_fd("range and whole" + tag, ok, ok.inputs(), {0.75});
+    }
+    Island bad = is;
+    bad.values["a"] = {1};
+    bad.values["b"] = {2};
+    const Eval f = both("range and whole mismatch" + tag, bad);
+    const std::string want =
+        whole_first ? "invalid_argument: dot_product: size of v1 (3) and size "
+                      "of v2 (2) must match in size"
+                    : "invalid_argument: dot_product: size of v1 (2) and size "
+                      "of v2 (3) must match in size";
+    expect_true("range and whole mismatch" + tag + ": '" + f.error + "'",
+                f.error == want);
+  }
+}
+
 // l = log_sum_exp(v) for short and long v holding NaN or infinities, on both
 // engines. A NaN anywhere gives a NaN value and NaN partials. Stan Math's
 // own answer depends on where the NaN sits (Eigen's maxCoeff does not
@@ -2634,6 +2960,401 @@ void test_runtime_range_kernels() {
 // A whole v of up to kShortLogSumExp elements takes the short form that
 // stanlir.hpp states, on both engines with the bits of reduce_row_value and
 // reduce_row_pullback.
+#ifdef STANLI_EMBED_STANC
+// One gradient of a Stan model that the embedded stanc3 and the full
+// pipeline compile, at the unconstrained point q: on the interpreter, or
+// with the program on generated code. The JIT policy is read when a
+// program's first runner is built, so each run compiles its own model.
+struct SourceRun {
+  double lp = 0;
+  std::vector<double> grad;
+  std::string error;
+  bool native = false;
+  int ranged_dots = 0, loops = 0;
+};
+
+SourceRun run_source(const std::string& name, const std::string& code,
+                     const std::string& data, const std::vector<double>& q,
+                     bool native) {
+  const char* keys[] = {"STANLI_DISABLE_JIT", "STANLI_JIT_FORCE",
+                        "STANLI_JIT_SYNC"};
+  std::optional<std::string> saved[3];
+  for (int k = 0; k < 3; ++k)
+    if (const char* v = std::getenv(keys[k])) saved[k] = v;
+  if (native) {
+    test_unsetenv("STANLI_DISABLE_JIT");
+    test_setenv("STANLI_JIT_FORCE", "1");
+    test_setenv("STANLI_JIT_SYNC", "1");
+  } else {
+    test_setenv("STANLI_DISABLE_JIT", "1");
+  }
+  SourceRun r;
+  try {
+    const StancResult sr = embedded_stanc_compile(
+        code.c_str(), (name + ".stan").c_str(), nullptr, 0, 0);
+    if (!sr.mir) throw std::runtime_error(name + ": stanc3: " + sr.error);
+    CompiledModel cm = compile_model(*sr.mir, DataMap::from_json(data), 1);
+    const Module& m = *cm.program.program->module;
+    for (const KernelSite& site : m.sites)
+      r.ranged_dots +=
+          site.opcode == OP_DOT && (site.dyn_lengths & kDynamicRange) != 0;
+    for (uint32_t oi = 0; oi < m.num_ops(); ++oi)
+      r.loops += m.op(OpId{oi}).kind == OpKind::For;
+    Executor ex(std::move(cm.program));
+    if (ex.n_params() != (int64_t)q.size())
+      throw std::runtime_error(name + ": parameter count");
+    for (size_t k = 0; k < q.size(); ++k) ex.params_data()[k] = q[k];
+    r.grad.assign(q.size(), 0.0);
+    try {
+      r.lp = ex.gradient(r.grad.data());
+    } catch (const std::out_of_range& x) {
+      r.error = std::string("out_of_range: ") + x.what();
+    } catch (const std::invalid_argument& x) {
+      r.error = std::string("invalid_argument: ") + x.what();
+    } catch (const std::domain_error& x) {
+      r.error = std::string("domain_error: ") + x.what();
+    }
+    r.native = ex.runs_native();
+  } catch (...) {
+    for (int k = 0; k < 3; ++k)
+      if (saved[k])
+        test_setenv(keys[k], saved[k]->c_str());
+      else
+        test_unsetenv(keys[k]);
+    throw;
+  }
+  for (int k = 0; k < 3; ++k)
+    if (saved[k])
+      test_setenv(keys[k], saved[k]->c_str());
+    else
+      test_unsetenv(keys[k]);
+  return r;
+}
+
+// dot_product of ranges compiled from Stan source. Each argument and each
+// range bound is evaluated once, in source order: a bound that is an _lp
+// function adds to target once per call, and x's range is checked before
+// y's bound runs. Zero-length vectors and whole vectors take part as
+// ranges. Every case runs on the interpreter and on generated code, which
+// give the same bits or the same error.
+void test_runtime_range_dot_source() {
+  const auto bits = [](double a, double b) {
+    return std::memcmp(&a, &b, sizeof a) == 0;
+  };
+  struct Case {
+    const char* name;
+    std::string code, data;
+    std::vector<double> q;
+    // The error that the run throws (a prefix), or empty.
+    std::string error;
+    double lp = 0;  // when it runs
+    // The gradient when it runs (empty: not checked).
+    std::vector<double> grad;
+    // Whether the program must keep a ranged dot (a loop that stays rolled).
+    bool ranged = false;
+  };
+  const std::string bound_lp = R"(
+functions {
+  int bound_lp(int i, real step) {
+    target += step;
+    return i;
+  }
+}
+)";
+  const std::string reject_fn = R"(
+functions {
+  int rejected(int i) {
+    reject("right bound rejected");
+    return i;
+  }
+}
+)";
+  // Indices of a 40-element data vector, so the loop below stays rolled.
+  std::string w40 = "[";
+  for (int k = 0; k < 40; ++k)
+    w40 += (k ? ", " : "") + std::to_string(0.25 * (k % 7) - 0.5);
+  w40 += "]";
+  std::vector<double> x40(40), w40v(40);
+  for (int k = 0; k < 40; ++k) {
+    x40[(size_t)k] = 0.01 * (k + 1);
+    w40v[(size_t)k] = 0.25 * (k % 7) - 0.5;
+  }
+  // target += dot_product(x[max(1, i - 2):i], w[max(1, i - 2):i]) over 40
+  // trips, and the gradient: each x[j] meets w[j] once per window that holds j.
+  double conv_lp = 0;
+  std::vector<double> conv_grad(40, 0.0);
+  for (int i = 1; i <= 40; ++i)
+    for (int j = std::max(1, i - 2); j <= i; ++j) {
+      conv_lp += x40[(size_t)j - 1] * w40v[(size_t)j - 1];
+      conv_grad[(size_t)j - 1] += w40v[(size_t)j - 1];
+    }
+  const std::string data40 = "{\"T\": 40, \"w\": " + w40 + "}";
+  std::vector<Case> cases = {
+      // Two trips, which unroll: each bound_lp adds 10 once.
+      {"effectful bound, two trips",
+       bound_lp + R"(
+data { int T; }
+parameters { vector[T] x; }
+model {
+  for (i in 1:T)
+    target += dot_product(x[bound_lp(i, 10):i], x[i:i]);
+}
+)",
+       "{\"T\": 2}",
+       {0.0, 0.0},
+       "",
+       20.0,
+       {0.0, 0.0},
+       false},
+      // Forty trips of a rolled loop, the bound a runtime integer: each
+      // bound_lp adds 0.5 once, 20 in all.
+      {"effectful bound, rolled", bound_lp + R"(
+data { int T; vector[T] w; }
+parameters { vector[T] x; }
+model {
+  for (i in 1:T)
+    target += dot_product(x[bound_lp(max(1, i - 2), 0.5):i],
+                          w[max(1, i - 2):i]);
+}
+)",
+       data40, std::vector<double>(40, 0.0), "", 20.0, conv_grad, true},
+      {"rolled convolution",
+       R"(
+data { int T; vector[T] w; }
+parameters { vector[T] x; }
+model {
+  for (i in 1:T)
+    target += dot_product(x[max(1, i - 2):i], w[max(1, i - 2):i]);
+}
+)",
+       data40, x40, "", conv_lp, conv_grad, true},
+      // x[0:1] is out of range, and Stan checks it before it evaluates
+      // y's bound, which rejects.
+      {"left index before right reject",
+       reject_fn + R"(
+data { int T; }
+parameters { vector[T] x; vector[T] y; }
+model {
+  for (i in 1:T)
+    target += dot_product(x[i - 1:i], y[rejected(i):i]);
+}
+)",
+       "{\"T\": 40}",
+       std::vector<double>(80, 0.1),
+       "out_of_range: vector[min_max] min indexing",
+       0,
+       {},
+       true},
+      // The right bound rejects when the left range is valid.
+      {"right reject after valid left",
+       reject_fn + R"(
+data { int T; }
+parameters { vector[T] x; vector[T] y; }
+model {
+  for (i in 1:T)
+    target += dot_product(x[i:i], y[rejected(i):i]);
+}
+)",
+       "{\"T\": 40}",
+       std::vector<double>(80, 0.1),
+       "domain_error: right bound rejected",
+       0,
+       {},
+       true},
+      // ... and a right bound that divides by zero.
+      {"left index before right division by zero",
+       R"(
+data { int T; }
+parameters { vector[T] x; vector[T] y; }
+model {
+  for (i in 1:T)
+    target += dot_product(x[i - 1:i], y[i %/% (i - i):i]);
+}
+)",
+       "{\"T\": 40}",
+       std::vector<double>(80, 0.1),
+       "out_of_range: vector[min_max] min indexing",
+       0,
+       {},
+       true},
+      // A zero-length data vector: its empty range and the whole vector
+      // against an empty range of x give 0.
+      {"zero-length vector, empty ranges",
+       R"(
+data { int N; int T; vector[N] w; }
+parameters { vector[T] x; }
+model {
+  for (i in 1:T)
+    target += dot_product(w[i:i - 1], x[i:i - 1])
+              + dot_product(x[i + 1:i], w)
+              - 0.5 * x[i] ^ 2;
+}
+)",
+       "{\"N\": 0, \"T\": 40, \"w\": []}",
+       x40,
+       "",
+       0.0,
+       {},
+       false},
+      // A non-empty range of the zero-length vector is out of range.
+      {"zero-length vector, non-empty range",
+       R"(
+data { int N; int T; vector[N] w; }
+parameters { vector[T] x; }
+model {
+  for (i in 1:T)
+    target += dot_product(w[i:i], x[i:i]);
+}
+)",
+       "{\"N\": 0, \"T\": 40, \"w\": []}",
+       x40,
+       "out_of_range: vector[min_max] min indexing",
+       0,
+       {},
+       false},
+      // The whole zero-length vector against a range of one element.
+      {"zero-length whole vector, mismatch",
+       R"(
+data { int N; int T; vector[N] w; }
+parameters { vector[T] x; }
+model {
+  for (i in 1:T)
+    target += dot_product(w, x[i:i]);
+}
+)",
+       "{\"N\": 0, \"T\": 40, \"w\": []}",
+       x40,
+       "invalid_argument: dot_product: size of v1 (0) and size of v2 (1) "
+       "must match in size",
+       0,
+       {},
+       false},
+  };
+  // A range of an expression, which is evaluated once: 2 * x.
+  {
+    std::vector<double> grad(40);
+    for (int k = 0; k < 40; ++k) grad[(size_t)k] = 2 * conv_grad[(size_t)k];
+    cases.push_back({"range of an expression", R"(
+data { int T; vector[T] w; }
+parameters { vector[T] x; }
+model {
+  for (i in 1:T)
+    target += dot_product((2 * x)[max(1, i - 2):i], w[max(1, i - 2):i]);
+}
+)",
+                     data40, x40, "", 2 * conv_lp, grad, true});
+  }
+  // log_sum_exp of a range with an effectful bound: 0.5 per trip, once.
+  {
+    double lp = 20.0;
+    std::vector<double> grad(40, 0.0);
+    for (int i = 1; i <= 40; ++i) {
+      const int lo = std::max(1, i - 2);
+      double m = -std::numeric_limits<double>::infinity();
+      for (int j = lo; j <= i; ++j) m = std::max(m, x40[(size_t)j - 1]);
+      double sum = 0;
+      for (int j = lo; j <= i; ++j) sum += std::exp(x40[(size_t)j - 1] - m);
+      lp += m + std::log(sum);
+      for (int j = lo; j <= i; ++j)
+        grad[(size_t)j - 1] += std::exp(x40[(size_t)j - 1] - m) / sum;
+    }
+    cases.push_back({"log_sum_exp, effectful bound", bound_lp + R"(
+data { int T; }
+parameters { vector[T] x; }
+model {
+  for (i in 1:T)
+    target += log_sum_exp(x[bound_lp(max(1, i - 2), 0.5):i]);
+}
+)",
+                     "{\"T\": 40}", x40, "", lp, grad, false});
+  }
+  // prod and log_sum_exp of empty ranges of a zero-length parameter: 1 and
+  // -inf on every trip.
+  cases.push_back({"prod and log_sum_exp of a zero-length vector",
+                   R"(
+data { int T; }
+parameters { vector[0] z; real y; }
+model {
+  for (i in 1:T)
+    target += prod(z[i:i - 1]) + exp(log_sum_exp(z[i:i - 1])) - 0.5 * y ^ 2;
+}
+)",
+                   "{\"T\": 40}",
+                   {0.25},
+                   "",
+                   40.0 - 20.0 * 0.0625,
+                   {-10.0},
+                   false});
+
+  // A whole parameter vector against a sliding range of data, in either
+  // order: target += dot_product(z, w[i:i + 2]) for i in 1:38.
+  for (int whole_first = 0; whole_first < 2; ++whole_first) {
+    const std::vector<double> z = {0.3, -1.1, 0.7};
+    double lp = 0;
+    std::vector<double> grad(3, 0.0);
+    for (int i = 1; i <= 38; ++i)
+      for (int k = 0; k < 3; ++k) {
+        lp += z[(size_t)k] * w40v[(size_t)(i - 1 + k)];
+        grad[(size_t)k] += w40v[(size_t)(i - 1 + k)];
+      }
+    const std::string call = whole_first ? "dot_product(z, w[i:i + 2])"
+                                         : "dot_product(w[i:i + 2], z)";
+    cases.push_back({whole_first ? "whole vector first" : "whole vector second",
+                     R"(
+data { int T; vector[T] w; }
+parameters { vector[3] z; }
+model {
+  for (i in 1:T - 2)
+    target += )" + call + R"(;
+}
+)",
+                     data40, z, "", lp, grad, true});
+  }
+  for (const Case& c : cases) {
+    SourceRun by_engine[2];
+    for (int native = 0; native < 2; ++native) {
+      if (native && !jit_available()) break;
+      const std::string what =
+          std::string(c.name) + (native ? " (native)" : " (interp)");
+      SourceRun& r = by_engine[native];
+      r = run_source("range_dot", c.code, c.data, c.q, native != 0);
+      expect_eq(what + ": runs on the engine", r.native, native != 0);
+      if (c.ranged)
+        expect_true(what + ": keeps a ranged dot in a rolled loop",
+                    r.ranged_dots >= 1 && r.loops >= 1);
+      if (!c.error.empty()) {
+        expect_true(what + " throws '" + c.error + "', got '" + r.error + "'",
+                    r.error.rfind(c.error, 0) == 0);
+        continue;
+      }
+      expect_true(what + " runs: " + r.error, r.error.empty());
+      if (!r.error.empty()) continue;
+      if (c.lp == 0.0 && c.grad.empty()) {
+        // lp is -0.5 * sum(x^2), and the gradient -x.
+        double want = 0;
+        for (double v : c.q) want -= 0.5 * v * v;
+        close(what + " lp", r.lp, want, 1e-12);
+        for (size_t k = 0; k < c.q.size(); ++k)
+          close(what + " grad", r.grad[k], -c.q[k], 1e-12);
+        continue;
+      }
+      close(what + " lp", r.lp, c.lp, 1e-12);
+      for (size_t k = 0; k < c.grad.size(); ++k)
+        close(what + " grad[" + std::to_string(k) + "]", r.grad[k], c.grad[k],
+              1e-12);
+    }
+    if (!jit_available()) continue;
+    const SourceRun &a = by_engine[0], &b = by_engine[1];
+    expect_true(std::string(c.name) + ": same error on both engines",
+                a.error == b.error);
+    bool same = bits(a.lp, b.lp) && a.grad.size() == b.grad.size();
+    for (size_t k = 0; same && k < a.grad.size(); ++k)
+      same = bits(a.grad[k], b.grad[k]);
+    expect_true(std::string(c.name) + ": same bits on both engines", same);
+  }
+}
+#endif
+
 void test_log_sum_exp_nan() {
   const double inf = std::numeric_limits<double>::infinity();
   const double nan = std::numeric_limits<double>::quiet_NaN();
@@ -3545,6 +4266,10 @@ int main() {
       {"values_compile_lazily", test_values_compile_lazily},
       {"kernel_call", test_kernel_call},
       {"runtime_range_kernels", test_runtime_range_kernels},
+      {"runtime_range_dot", test_runtime_range_dot},
+#ifdef STANLI_EMBED_STANC
+      {"runtime_range_dot_source", test_runtime_range_dot_source},
+#endif
       {"log_sum_exp_nan", test_log_sum_exp_nan},
       {"slice_assign_in_place", test_slice_assign_in_place},
       {"shifted_column_slice_insert", test_shifted_column_slice_insert},

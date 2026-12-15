@@ -19,30 +19,135 @@ const MAX_WORKERS = Math.max(
     2, Math.min(8, ((typeof navigator !== "undefined" &&
                      navigator.hardwareConcurrency) || 4)));
 
-function acquire() {
-  let slot = pool.find((s) => !s.busy);
-  if (!slot && pool.length < MAX_WORKERS) {
-    slot = { worker: new Worker(new URL("./worker.js", import.meta.url)),
-             busy: false };
-    pool.push(slot);
-  }
+function spawn() {
+  const slot = { worker: new Worker(new URL("./worker.js", import.meta.url)),
+                 busy: true, dead: false };
+  pool.push(slot);
+  return slot;
+}
+
+// A signal that only the real abort of `signal` aborts. Another listener
+// on `signal` could stop the abort event from reaching ours, and anyone
+// can dispatch a synthetic "abort" event on it; neither reaches the
+// dependent signal. Where AbortSignal.any is missing, the listeners
+// below check `aborted` before they act.
+function privateSignal(signal) {
+  if (!signal) return null;
+  return typeof AbortSignal !== "undefined" &&
+      typeof AbortSignal.any === "function"
+      ? AbortSignal.any([signal]) : signal;
+}
+
+// A request that is still waiting for a worker leaves the queue as soon
+// as its signal aborts, so a stopped run gives up its place in line.
+// A waiter is handed a slot, or the error that kept it from getting one.
+function acquire(signal) {
+  const slot = pool.find((s) => !s.busy);
   if (slot) {
     slot.busy = true;
     return Promise.resolve(slot);
   }
-  return new Promise((res) => waiters.push(res));
+  if (pool.length < MAX_WORKERS) {
+    try {
+      return Promise.resolve(spawn());
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  }
+  return new Promise((resolve, reject) => {
+    const done = () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
+    const waiter = {
+      signal,
+      give: (s) => { done(); resolve(s); },
+      fail: (e) => { done(); reject(e); },
+    };
+    const onAbort = () => {
+      if (!signal.aborted) return;
+      done();
+      const k = waiters.indexOf(waiter);
+      if (k >= 0) waiters.splice(k, 1);
+      reject(signal.reason);
+    };
+    if (signal) signal.addEventListener("abort", onAbort);
+    waiters.push(waiter);
+  });
+}
+
+// The next request in the queue. Signals can abort in an order that puts
+// the abort of one request in the middle of another's, so a request whose
+// signal has aborted but whose listener has not run yet fails here.
+function nextWaiter() {
+  while (waiters.length) {
+    const w = waiters.shift();
+    if (!w.signal || !w.signal.aborted) return w;
+    w.fail(w.signal.reason);
+  }
+  return null;
 }
 
 function release(slot) {
-  const next = waiters.shift();
-  if (next) next(slot);  // handed over still busy
+  const next = nextWaiter();
+  if (next) next.give(slot);  // handed over still busy
   else slot.busy = false;
 }
 
+// Nothing can interrupt a worker in the middle of a run, so cancelling
+// terminates it and frees its place in the pool. The handlers come off
+// first, so a reply that the worker already queued is dropped.
+function discard(slot) {
+  slot.dead = true;
+  slot.worker.onmessage = null;
+  slot.worker.onerror = null;
+  slot.worker.terminate();
+  const k = pool.indexOf(slot);
+  if (k >= 0) pool.splice(k, 1);
+}
+
+// Fresh workers take the free places for the requests in the queue; each
+// loads the runtime again on first use. A request whose worker cannot be
+// created fails with that error instead of waiting for good.
+function refill() {
+  while (pool.length < MAX_WORKERS) {
+    const next = nextWaiter();
+    if (!next) return;
+    let slot;
+    try {
+      slot = spawn();
+    } catch (e) {
+      next.fail(e);
+      continue;
+    }
+    next.give(slot);
+  }
+}
+
+// `opts.signal` is an optional AbortSignal. Aborting it rejects the
+// request with the signal's reason (an AbortError unless the caller gave
+// another) and terminates the worker if the request already holds one.
+// Once the worker has answered, an abort changes nothing.
 function request(msg, opts) {
-  return acquire().then((slot) => {
+  const signal = privateSignal(opts.signal);
+  if (signal && signal.aborted) return Promise.reject(signal.reason);
+  return acquire(signal).then((slot) => {
+    if (signal && signal.aborted) {
+      release(slot);
+      throw signal.reason;
+    }
     const w = slot.worker;
+    let onAbort = null;
+    const detach = () => {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+      onAbort = null;
+      w.onmessage = null;
+      w.onerror = null;
+    };
     return new Promise((resolve, reject) => {
+      const settle = (f, x) => {
+        detach();
+        f(x);
+      };
       w.onmessage = (e) => {
         const m = e.data;
         if (m.status) {
@@ -53,18 +158,27 @@ function request(msg, opts) {
           if (opts.onLive) opts.onLive(m);
           return;
         }
-        if (m.error) reject(new Error(m.error));
-        else resolve(m.done);
+        if (m.error) settle(reject, new Error(m.error));
+        else settle(resolve, m.done);
       };
       w.onerror = (e) => {
-        reject(new Error("stanli worker: " + (e.message ||
-                                              "failed to load")));
+        settle(reject, new Error("stanli worker: " + (e.message ||
+                                                      "failed to load")));
       };
+      if (signal) {
+        onAbort = () => {
+          if (!signal.aborted) return;
+          detach();
+          discard(slot);
+          reject(signal.reason);
+          refill();
+        };
+        signal.addEventListener("abort", onAbort);
+      }
       w.postMessage(msg);
     }).finally(() => {
-      w.onmessage = null;
-      w.onerror = null;
-      release(slot);
+      detach();
+      if (!slot.dead) release(slot);
     });
   });
 }
@@ -77,6 +191,7 @@ function request(msg, opts) {
  * @param {object} [opts]
  * @param {number} [opts.chains=2] Workers to warm (first gets stanc3).
  * @param {function} [opts.onProgress]
+ * @param {AbortSignal} [opts.signal]
  */
 export function preload(opts) {
   const o = opts || {};
@@ -90,6 +205,8 @@ export function preload(opts) {
 /** Compile Stan source to portable MIR (one worker loads stanc3).
  * @param {Object} opts
  * @param {string} opts.code
+ * @param {AbortSignal} [opts.signal]  Aborting it stops the compile, as
+ *   in sample().
  * @returns {Promise<{mir: string, warnings: string[],
  *                    ms: {stanc: number}}>}
  *   `warnings` are the compiler's warnings. */
@@ -159,6 +276,11 @@ function pathfinderInitOptions(value) {
  *   rows (at least one row).
  *   Pathfinder streams {live: {phase: "path", iter, lp}} instead, one
  *   message per L-BFGS iterate.
+ * @param {AbortSignal} [opts.signal]  Aborting it stops the run: the
+ *   promise rejects with the signal's reason (an AbortError by default)
+ *   and the worker that runs the chain is terminated, so the pool
+ *   replaces it with a fresh one. A call still waiting for a worker
+ *   never starts.
  * @returns {Promise<{names: string[], samples: number, generatedStart: number,
  *                    columns: Object<string, Float64Array>,
  *                    exactLp: boolean,
@@ -224,15 +346,16 @@ export function sample(opts) {
  * configuration. Returns the native R/Python diagnostic report as text,
  * using only post-warmup draws. Inputs are copied, never transferred away.
  * WALNUTS and Pathfinder do not expose the required sampler statistics.
+ * `opts.signal` cancels it, as in sample().
  * @returns {Promise<string>} */
-export async function diagnose(fits) {
-  return (await diagnoseReport(fits)).text;
+export async function diagnose(fits, opts) {
+  return (await diagnoseReport(fits, opts)).text;
 }
 
 /** diagnose(), with the report's verdict as numbers: `failed` checks and
  * `unavailable` ones, which could not be computed.
  * @returns {Promise<{text: string, failed: number, unavailable: number}>} */
-export async function diagnoseReport(fits) {
+export async function diagnoseReport(fits, opts) {
   const chains = Array.isArray(fits) ? fits : [fits];
   const first = chains[0];
   if (!first || !Number.isInteger(first.samples) || first.samples < 1 ||
@@ -254,5 +377,6 @@ export async function diagnoseReport(fits) {
   return request({ cmd: "diagnose", names: first.names, samples: first.samples,
                    maxDepth: first.maxDepth,
                    chains: chains.map((fit) => fit.columns),
-                   stats: chains.map((fit) => fit.samplerStats) }, {});
+                   stats: chains.map((fit) => fit.samplerStats) },
+                 { signal: opts && opts.signal });
 }

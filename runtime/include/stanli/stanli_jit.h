@@ -25,7 +25,7 @@ extern "C" {
 #define STANLI_JIT_ABI_VERSION 9u
 /* "SLR1" read as a little-endian uint32_t. */
 #define STANLI_SLR1_MAGIC 0x31524C53u
-#define STANLI_SLR1_VERSION 5u
+#define STANLI_SLR1_VERSION 6u
 
 /* Reserved kernel site opcodes (the SLR1 site record's opcode). Generated
  * code may compute these runtime kernels inline and call the kernel only
@@ -42,11 +42,22 @@ extern "C" {
  *   DIRECT_COMP: like NOEXCEPT, and for a kCompensated backward call with a
  *     single active input whose cell has a compensation cell, generated code
  *     passes that compensation buffer directly in ctx.scratch instead of
- *     folding through a temporary buffer. */
+ *     folding through a temporary buffer.
+ *   RANGED_DOT: OP_DOT (variant 0 or kDotEigen, no scratch, no state, no
+ *     unit seed) of two runtime ranges: dyn_lengths 0x83 (kDynamicRange of
+ *     inputs 0 and 1), dyn_extent_in 2, so input 2 + 2j is range j's lo and
+ *     3 + 2j its hi. The lowering has checked both ranges and that their
+ *     lengths match. The forward is dot_value(a + lo_a - 1, b + lo_b - 1,
+ *     n, variant), n 0 for empty ranges. The backward adds out_adj * b[k]
+ *     to a's adjoint at lo_a - 1 + k for every k, and then out_adj * a[k]
+ *     to b's, each where the site's adjoint mask and a cell allow; a
+ *     kCompensated call adds each term to a cell of its own as one folded
+ *     term. Generated code may compute both inline. */
 #define STANLI_JIT_SITE_TABLE_READ 0xFFFFu
 #define STANLI_JIT_SITE_LOOP_BOUNDS 0xFFFEu
 #define STANLI_JIT_SITE_NOEXCEPT 0xFFFDu
 #define STANLI_JIT_SITE_DIRECT_COMP 0xFFFCu
+#define STANLI_JIT_SITE_RANGED_DOT 0xFFFBu
 
 /* stanli_jit_options.flags */
 #define STANLI_JIT_FLAG_VERIFY_IR (1u << 2)

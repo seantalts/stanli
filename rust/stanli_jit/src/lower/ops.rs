@@ -1486,9 +1486,9 @@ impl<'a, 'b> Lower<'a, 'b> {
         Ok(())
     }
 
-    /// Enters a light function body (`light_body`): loads the variables of
-    /// the promoted slots that the body touches, as a light loop's preheader
-    /// does, and lowers the body inside the light scope.
+    /// Enters a light function body (`SlotFacts::light_body`): loads the
+    /// variables of the promoted slots that the body touches, as a light
+    /// loop's preheader does, and lowers the body inside the light scope.
     pub(super) fn enter_light_body(&mut self) {
         let m = self.m;
         let body = self.f.body as usize;
@@ -1557,7 +1557,9 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// A For or While. The outermost light loop around a point loads the
     /// variables of the promoted slots that it touches (see `Promo`).
     pub(super) fn lower_loop(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
-        let enter = self.light_depth == 0 && !self.promo.slots.is_empty() && light_loop(self.m, o);
+        let enter = self.light_depth == 0
+            && !self.promo.slots.is_empty()
+            && self.facts.light_loop(self.m, o);
         if enter {
             let mut keys = Vec::new();
             let mut seen = HashSet::default();
@@ -1645,134 +1647,8 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
     }
 
-    /// Integer constants that this loop reads from slots that this function
-    /// never writes, where the module's only writer of the slot is a Const
-    /// op (usually of the forward pass, read here by the reverse pass).
-    pub(super) fn foreign_consts(&mut self, o: &Op) -> Vec<(u32, i64)> {
-        let m = self.m;
-        if self.foreign.is_none() {
-            let mut written = Vec::new();
-            let mut on_stack = vec![false; m.regions.len()];
-            written_scalars(m, self.f.body, &mut written, &mut on_stack, 0);
-            let written: HashSet<i64> = written.into_iter().collect();
-            // Slots whose only writer in the module is an integer Const.
-            let mut consts = HashMap::<i64, Option<i64>>::default();
-            for co in &m.ops {
-                for k in 0..co.n_out as usize {
-                    let t = m.ty(m.output(co, k));
-                    if t.len != 1 {
-                        continue;
-                    }
-                    let c = m.pool.get(co.aux as usize).copied();
-                    let val = match c {
-                        Some(c)
-                            if co.kind == op::CONST
-                                && c == c.trunc()
-                                && c.abs() <= EXACT_F64_INT as f64 =>
-                        {
-                            Some(c as i64)
-                        }
-                        _ => None,
-                    };
-                    consts.entry(t.off).and_modify(|e| *e = None).or_insert(val);
-                }
-            }
-            let known = consts
-                .into_iter()
-                .filter_map(|(slot, c)| Some((slot, c?)))
-                .filter(|(slot, _)| !written.contains(slot))
-                .collect();
-            self.foreign = Some(known);
-        }
-        let known = self.foreign.as_ref().unwrap();
-        let mut found: Vec<(u32, i64)> = Vec::new();
-        let mut seen = HashSet::default();
-        let mut visit = |v: u32, found: &mut Vec<(u32, i64)>| {
-            let t = m.ty(v);
-            if t.len == 1 && !covered(&self.promo.multi_vals, t.off) && seen.insert(t.off) {
-                if let Some(&c) = known.get(&t.off) {
-                    if !self.marks.contains_key(&t.off) {
-                        found.push((v, c));
-                    }
-                }
-            }
-        };
-        for k in 0..o.n_in as usize {
-            visit(m.input(o, k), &mut found);
-        }
-        let mut stack: Vec<(u32, u32)> = (0..o.n_regions as usize)
-            .map(|k| (m.region_of(o, k), 0))
-            .collect();
-        while let Some((r, depth)) = stack.pop() {
-            if r as usize >= m.regions.len() || depth >= MAX_DEPTH {
-                continue;
-            }
-            for &oi in &m.regions[r as usize].ops {
-                let io = m.ops[oi as usize];
-                for k in 0..io.n_in as usize {
-                    visit(m.input(&io, k), &mut found);
-                }
-                stack.extend((0..io.n_regions as usize).map(|k| (m.region_of(&io, k), depth + 1)));
-            }
-        }
-        found.truncate(MAX_GUARDS);
-        found
-    }
-
-    /// A For loop. When it reads integer constants that another function
-    /// wrote (see `foreign_consts`), a check of their slots chooses between
-    /// a copy that knows their values and a plain copy for any other frame.
+    /// A For loop.
     pub(super) fn lower_for(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
-        let facts = if self.opt && !self.guarded {
-            self.foreign_consts(o)
-        } else {
-            Vec::new()
-        };
-        if facts.is_empty() {
-            return self.lower_for_body(oi, o);
-        }
-        let mut ok: Option<Value> = None;
-        for &(v, c) in &facts {
-            let vm = self.vm(v);
-            let x = self.ld(vm, Ix::C(0));
-            let cf = self.fconst(c as f64);
-            let eq = self.b.ins().fcmp(FloatCC::Equal, x, cf);
-            ok = Some(match ok {
-                None => eq,
-                Some(a) => self.b.ins().band(a, eq),
-            });
-        }
-        let known = self.b.create_block();
-        let plain = self.b.create_block();
-        let merge = self.b.create_block();
-        self.b.ins().brif(ok.unwrap(), known, &[], plain, &[]);
-        self.guarded = true;
-        for (blk, specialize) in [(known, true), (plain, false)] {
-            self.b.switch_to_block(blk);
-            self.push_scope(false);
-            let opt = self.opt;
-            if specialize {
-                // The slot equals the constant, so its shadow is exact.
-                for &(v, c) in &facts {
-                    let slot = self.m.ty(v).off;
-                    self.marks.insert(slot, (c, c));
-                    self.scopes.last_mut().unwrap().marked.push(slot);
-                }
-            } else {
-                self.opt = false;
-            }
-            let r = self.lower_for_body(oi, o);
-            self.opt = opt;
-            self.pop_scope();
-            r?;
-            self.b.ins().jump(merge, &[]);
-        }
-        self.guarded = false;
-        self.b.switch_to_block(merge);
-        Ok(())
-    }
-
-    pub(super) fn lower_for_body(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
         if o.n_regions < 1 || o.n_in < 1 {
             return bad(oi, o, "needs a body and a trip count or bounds");
         }
@@ -1814,7 +1690,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let unroll = if lr.0 == lr.1 && hr.0 == hr.1 {
             let n = (hr.0 as i128 - lr.0 as i128 + 1).max(0);
             (n <= UNROLL_TRIPS
-                && n * (region_size(self.m, body, UNROLL_OPS, 0) as i128) < UNROLL_OPS as i128)
+                && n.saturating_mul(self.facts.ops(body) as i128) < UNROLL_OPS as i128)
                 .then_some(n as i64)
         } else {
             None
@@ -1836,7 +1712,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         } else if (o.law & FOR_BLOCK) != 0
             && (o.law & LOOP_PUSH_TRIP) == 0
             && carried.is_empty()
-            && (self.block_simd || (o.law & FOR_CHUNK_REDUCE) != 0)
+            && (self.opt || (o.law & FOR_CHUNK_REDUCE) != 0)
             && self.try_lower_for_block(oi, o, body, args[0], lo, trip, lr, hr, iv_range)?
         {
             // Lowered as SIMD F64X2 (register-fused or 64-lane SoA) + scalar epilogue.

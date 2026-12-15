@@ -121,6 +121,23 @@
   .plots canvas { border: 1px solid #8883; border-radius: 6px;
                   max-width: 100%; }
   .times { font-size: .8rem; opacity: .7; margin-top: .5rem; }
+  /* The summary plot of a whole container: a caterpillar plot or a
+     heatmap. A long caterpillar plot scrolls inside its own box. */
+  .gwrap { position: relative; flex: 1 1 100%; min-width: 0; }
+  .gscroll { max-height: 34rem; overflow-y: auto; max-width: 100%; }
+  .gscroll canvas { display: block; }
+  .gscroll canvas[hidden] { display: none; }
+  .gcap { font: .75rem system-ui, sans-serif; opacity: .7; margin-top: .3rem; }
+  .gpager { display: flex; gap: .5rem; align-items: center;
+            font: .75rem system-ui, sans-serif; margin-bottom: .3rem; }
+  .gpager[hidden] { display: none; }
+  .gtip {
+    position: absolute; z-index: 4; pointer-events: none; max-width: 24rem;
+    padding: .3rem .5rem; border: 1px solid #8886; border-radius: 4px;
+    background: Canvas; color: CanvasText; box-shadow: 0 3px 10px #0003;
+    font: .75rem/1.4 ui-monospace, monospace; white-space: pre;
+  }
+  tr.grp .tw { cursor: pointer; }
   /* The results tree: one row per declared variable, opened an index at
      a time. Rows past the first page of a long container load on demand. */
   td:first-child { white-space: nowrap; }
@@ -138,6 +155,20 @@
   .pfilter { font: inherit; font-size: .85rem; width: 15rem; margin-top: .7rem;
              background: transparent; color: inherit; padding: .2rem .4rem;
              border: 1px solid #8884; border-radius: 4px; }
+  /* The filter's count and Clear button sit on its line. */
+  .ftools { display: flex; align-items: baseline; gap: .5rem;
+            flex-wrap: wrap; }
+  .ftools button.mini { margin-right: 0; }
+  .fcount { font-size: .8rem; opacity: .7; }
+  /* A summary header is a button that sorts by its column. The arrow
+     shows the direction; the faint double arrow marks a column that the
+     table is not sorted by. */
+  th button.sort { all: unset; cursor: pointer; white-space: nowrap; }
+  th button.sort:focus-visible { outline: 2px solid #4a7;
+                                 outline-offset: 2px; border-radius: 2px; }
+  th .si { display: inline-block; min-width: 1em; margin-left: .15rem;
+           font-size: .75em; opacity: .35; text-align: center; }
+  th[aria-sort] .si { opacity: 1; }
   tr.plotrow td { white-space: normal; }
   .cnote { font: .85rem system-ui, sans-serif; opacity: .8; padding: .3rem 0; }
   .gq { margin-top: .8rem; }
@@ -228,7 +259,9 @@ graph and runs Stan Dynamic HMC,
 </div>
 
 <div class="bar">
-  <button id="run">Run</button><span class="hint" id="runhint"></span>
+  <button id="run">Run</button><button id="stop" class="plain" hidden
+    title="Stop the run; the page is ready for another">Stop</button><span
+    class="hint" id="runhint"></span>
   <label>sampler <select id="sampler">
     <option value="nuts">Stan-dard Dynamic HMC</option>
     <option value="walnuts">WALNUTS</option>
@@ -271,6 +304,12 @@ graph and runs Stan Dynamic HMC,
   <div class="plots" id="plots">
     <canvas id="trace" width="620" height="180" hidden></canvas>
     <canvas id="hist" width="420" height="180" hidden></canvas>
+    <div class="gwrap" id="gwrap" hidden><div class="gpager" id="gpager"
+      hidden><button type="button" class="plain mini" id="gprev">‹ Previous</button><span
+      id="gpage" role="status"></span><button type="button" class="plain mini"
+      id="gnext">Next ›</button></div><div class="gscroll"><canvas
+      id="gplot" width="620" height="180"></canvas></div><div class="gtip"
+      id="gtip" hidden></div><div class="gcap" id="gcap"></div></div>
     <div class="cnote" hidden></div>
   </div>
 </div>
@@ -279,6 +318,7 @@ graph and runs Stan Dynamic HMC,
 
 <script type="module">
 import { compile, diagnoseReport, preload, sample } from "./stanli.mjs";
+import * as GP from "./group_plots.mjs";
 const $ = (id) => document.getElementById(id);
 
 // ---- background warm-up ----------------------------------------------------
@@ -770,13 +810,17 @@ let cmpMode = null;
 // share cmpSelName across their columns.
 let singleMode = null;
 let singleSelName = null;
+// The id of the tree node whose summary plot shows, instead of a leaf's
+// trace and histogram. At most one of the two is set.
+let singleSelGroup = null;
 
-async function completedFit(results, sampler) {
+async function completedFit(results, sampler, signal) {
   let diagnostics = null;
   if (sampler === "nuts") {
     try {
-      diagnostics = await diagnoseReport(results);
+      diagnostics = await diagnoseReport(results, { signal });
     } catch (err) {
+      if (signal && signal.aborted) throw err;
       // A reporting failure must not discard successfully sampled draws.
       diagnostics = { text: "Sampling diagnostics unavailable: " + err.message,
                       failed: null };
@@ -841,7 +885,7 @@ async function runChains(sampler, opts, nChains, seed, onLive) {
   for (const r of results)
     for (const k of ["lower", "sample"]) ms[k] += r.ms[k];
   return {
-    fit: await completedFit(results, sampler),
+    fit: await completedFit(results, sampler, opts.signal),
     // Pathfinder only: which iterate of each path the ELBO chose.
     selected: results.map((r) => (r.pathfinder ? r.pathfinder.selectedIter
                                                : -1)),
@@ -938,12 +982,34 @@ function markCompileError(msg) {
   caretTo(code, errLine, +m[2]);
 }
 
+// The run in progress, as its AbortController; null when the page is idle.
+// Stop aborts it, which terminates the worker of every chain (see sample()
+// in stanli.mjs), and puts the controls back at once, so Run works again
+// without a reload. The stopped run then unwinds through its AbortError.
+// By then it is no longer the current run, so it leaves the controls and
+// the status line alone.
+let running = null;
+function endRun(status) {
+  running = null;
+  $("run").disabled = false;
+  $("run").textContent = "Run";
+  $("stop").hidden = true;
+  $("status").textContent = status;
+}
+$("stop").onclick = () => {
+  if (!running) return;
+  running.abort();
+  endRun("stopped");
+};
+
 $("run").onclick = async () => {
   $("err").textContent = "";
   clearErrLine();
   if (dataError()) return;
+  const ctl = (running = new AbortController());
   $("run").disabled = true;
   $("run").textContent = "Running\u2026";
+  $("stop").hidden = false;
   // Park the plots before the table they may be sitting in is wiped.
   $("plotshome").appendChild($("plots"));
   $("out").innerHTML = "";
@@ -958,6 +1024,7 @@ $("run").onclick = async () => {
   cmpMode = null;
   singleMode = null;
   singleSelName = null;
+  hideGroupPlot();
   cmpSelName = null;
   pfView = null;
   resetResults();
@@ -979,13 +1046,14 @@ $("run").onclick = async () => {
             initRadius: Number($("pfradius").value),
           }
         : null,
+    signal: ctl.signal,
   };
   try {
     // Compile once; every chain of every sampler then runs from the same
     // MIR, in its own worker, all simultaneously.
     $("status").textContent = "compiling (stanc3)";
     const tWall = performance.now();
-    const compiled = await compile({ code: opts.code });
+    const compiled = await compile({ code: opts.code, signal: ctl.signal });
     const runOpts = { ...opts, mir: compiled.mir };
     if (mode === "both") {
       await runCompare(runOpts, nChains, seed, compiled, tWall);
@@ -996,12 +1064,16 @@ $("run").onclick = async () => {
     }
     $("csv").hidden = false;
   } catch (e) {
-    $("err").textContent = String(e.message || e);
-    markCompileError($("err").textContent);
+    if (!ctl.signal.aborted) {
+      $("err").textContent = String(e.message || e);
+      markCompileError($("err").textContent);
+    }
+  } finally {
+    // When one chain fails, the others are still running. Aborting
+    // stops them, since Stop goes away with this run.
+    ctl.abort();
+    if (running === ctl) endRun("");
   }
-  $("run").disabled = false;
-  $("run").textContent = "Run";
-  $("status").textContent = "";
 };
 
 async function runSingle(mode, opts, nChains, seed, compiled, tWall) {
@@ -1117,7 +1189,7 @@ async function runCompare(opts, nChains, seed, compiled, tWall) {
     const ms = { lower: 0, sample: 0 };
     for (const r of rs)
       for (const k of ["lower", "sample"]) ms[k] += r.ms[k];
-    return { fit: await completedFit(rs, w), ms };
+    return { fit: await completedFit(rs, w, opts.signal), ms };
   };
   const [rn, rw] = await Promise.all([collect("nuts"), collect("walnuts")]);
   cmpFits = { nuts: rn.fit, walnuts: rw.fit };
@@ -1171,7 +1243,14 @@ document.addEventListener("keydown", (e) => {
   const names = TREE.order.filter((n) => TREE.show[TREE.leaf.get(n).top]);
   if (!names.length) return;
   const current = cmpFits ? cmpSelName : singleSelName;
-  const at = names.indexOf(current);
+  let at = names.indexOf(current);
+  // From a selected group, down goes to its first element and up to the
+  // element before it.
+  if (!cmpFits && singleSelGroup != null) {
+    const mine = new Set(leavesOf(TREE.nodes[singleSelGroup]));
+    const first = names.findIndex((n) => mine.has(n));
+    if (first >= 0) at = e.key === "ArrowDown" ? first - 1 : first;
+  }
   const next = at < 0
       ? (e.key === "ArrowDown" ? 0 : names.length - 1)
       : e.key === "ArrowDown"
@@ -1449,79 +1528,84 @@ async function runNutsPathfinder(opts, nChains, seed, compiled, tWall) {
     cols.nuts.querySelector(".times").textContent =
         `${msText(performance.now() - t0)} elapsed`;
   }, 200);
-
-  const pfHandler = liveHandler(pfLive, progress, redrawPath);
-  const nutsHandler = liveHandler(live, progress, redrawNuts);
-  const jobs = [];
-  // Pathfinder goes in first so it holds a pool slot from the start; it
-  // is one extra job beside the chains, and it gives the slot back in
-  // milliseconds.
-  jobs.push(sample({
-    ...opts, code: undefined, seed, sampler: "pathfinder",
-    onLive: (m) => pfHandler(0, m),
-  }).then((r) => ({ w: "pathfinder", r })));
-  for (let c = 0; c < nChains; ++c)
+  // The clock stops however the run ends: done, stopped, or failed.
+  // `over` keeps a Pathfinder result that lands after that from drawing.
+  let over = false;
+  try {
+    const pfHandler = liveHandler(pfLive, progress, redrawPath);
+    const nutsHandler = liveHandler(live, progress, redrawNuts);
+    const jobs = [];
+    // Pathfinder goes in first so it holds a pool slot from the start; it
+    // is one extra job beside the chains, and it gives the slot back in
+    // milliseconds.
     jobs.push(sample({
-      ...opts, code: undefined, seed: seed + c, sampler: "nuts",
-      onLive: (m) => nutsHandler(c, m),
-    }).then((r) => ({ w: "nuts", r })));
-  // The Pathfinder job is awaited on its own below, so a failure there
-  // would leave the chains' rejections unclaimed until the Promise.all
-  // that never runs. Claiming them here keeps the first error the one
-  // that gets reported.
-  for (const j of jobs) j.catch(() => {});
+      ...opts, code: undefined, seed, sampler: "pathfinder",
+      onLive: (m) => pfHandler(0, m),
+    }).then((r) => ({ w: "pathfinder", r })));
+    for (let c = 0; c < nChains; ++c)
+      jobs.push(sample({
+        ...opts, code: undefined, seed: seed + c, sampler: "nuts",
+        onLive: (m) => nutsHandler(c, m),
+      }).then((r) => ({ w: "nuts", r })));
+    // The Pathfinder half lands first and its panels settle immediately;
+    // the NUTS half keeps streaming into the same shared axes. Nothing
+    // waits on Pathfinder alone: a chain that fails while Pathfinder still
+    // runs ends the run at once, and the caller then stops every job.
+    const pfShown = jobs[0].then((pfJob) => {
+      if (over || opts.signal?.aborted) return;
+      v.pf = pfJob.r.pathfinder;
+      v.pfFit = { names: pfJob.r.names, samples: pfJob.r.samples,
+                  generatedStart: pfJob.r.generatedStart,
+                  chains: [pfJob.r.columns] };
+      TREE = buildTree(v.pfFit.names, resultSectionStart(v.pfFit));
+      const box = filterBox();
+      if (box) sum.before(box);
+      makeView(sum, v.pfFit, "pf");
+      if (!cmpSelName || !TREE.leaf.has(cmpSelName)) cmpSelName = TREE.order[0];
+      revealName(cmpSelName);
+      const k = v.pf.khat;
+      const elbo = v.pf.selectedElbo;
+      cols.pathfinder.querySelector(".times").innerHTML =
+          `${msText(v.pf.elapsedMs)} total · ` +
+          (Number.isFinite(k)
+              ? `<span class="khat ${khatClass(k)}">` +
+                `k&#770; ${k.toFixed(2)}</span>`
+              : `k&#770; n/a`) +
+          ` · ELBO ${Number.isFinite(elbo) ? elbo.toPrecision(4) : "n/a"} ` +
+          `at iterate ${v.pf.selectedIter}`;
+      cols.pathfinder.querySelector(".times").insertAdjacentHTML("afterend",
+          `<div class="cap">k&#770; &gt; 0.7: importance weights unreliable, ` +
+          `draws should not be trusted. A small k&#770; says the weights are ` +
+          `stable, never that the approximation covers the posterior.</div>`);
+      drawPath(cols.pathfinder.querySelector(".cpath"), pfLive.path,
+               [v.pf.selectedIter], cols.pathfinder.querySelector(".cpathcap"));
+      pfPaint();
+    });
+    const [done] = await Promise.all([Promise.all(jobs), pfShown]);
+    clearInterval(clock);
+    const rs = done.filter((d) => d.w === "nuts").map((d) => d.r);
+    const ms = { lower: 0, sample: 0 };
+    for (const r of rs)
+      for (const key of ["lower", "sample"]) ms[key] += r.ms[key];
+    v.nutsFit = await completedFit(rs, "nuts", opts.signal);
+    showDiagnostics(cols.nuts.querySelector(".ctable"), v.nutsFit);
+    cmpFits = { nuts: v.nutsFit, pathfinder: v.pfFit };
+    const wall = performance.now() - tWall;
 
-  // The Pathfinder half lands first and its panels settle immediately;
-  // the NUTS half keeps streaming into the same shared axes.
-  const pfJob = await jobs[0];
-  v.pf = pfJob.r.pathfinder;
-  v.pfFit = { names: pfJob.r.names, samples: pfJob.r.samples,
-              generatedStart: pfJob.r.generatedStart,
-              chains: [pfJob.r.columns] };
-  TREE = buildTree(v.pfFit.names, resultSectionStart(v.pfFit));
-  const box = filterBox();
-  if (box) sum.before(box);
-  makeView(sum, v.pfFit, "pf");
-  if (!cmpSelName || !TREE.leaf.has(cmpSelName)) cmpSelName = TREE.order[0];
-  revealName(cmpSelName);
-  const k = v.pf.khat;
-  const elbo = v.pf.selectedElbo;
-  cols.pathfinder.querySelector(".times").innerHTML =
-      `${msText(v.pf.elapsedMs)} total · ` +
-      (Number.isFinite(k)
-          ? `<span class="khat ${khatClass(k)}">k&#770; ${k.toFixed(2)}</span>`
-          : `k&#770; n/a`) +
-      ` · ELBO ${Number.isFinite(elbo) ? elbo.toPrecision(4) : "n/a"} ` +
-      `at iterate ${v.pf.selectedIter}`;
-  cols.pathfinder.querySelector(".times").insertAdjacentHTML("afterend",
-      `<div class="cap">k&#770; &gt; 0.7: importance weights unreliable, ` +
-      `draws should not be trusted. A small k&#770; says the weights are ` +
-      `stable, never that the approximation covers the posterior.</div>`);
-  drawPath(cols.pathfinder.querySelector(".cpath"), pfLive.path,
-           [v.pf.selectedIter], cols.pathfinder.querySelector(".cpathcap"));
-  pfPaint();
-
-  const done = await Promise.all(jobs);
-  clearInterval(clock);
-  const rs = done.filter((d) => d.w === "nuts").map((d) => d.r);
-  const ms = { lower: 0, sample: 0 };
-  for (const r of rs)
-    for (const key of ["lower", "sample"]) ms[key] += r.ms[key];
-  v.nutsFit = await completedFit(rs, "nuts");
-  showDiagnostics(cols.nuts.querySelector(".ctable"), v.nutsFit);
-  cmpFits = { nuts: v.nutsFit, pathfinder: v.pfFit };
-  const wall = performance.now() - tWall;
-
-  const perChain = ms.sample / nChains;
-  minEssLater(v.nutsFit, perChain, cols.nuts.querySelector(".times"),
-              `${msText(perChain)} sampling per chain · `);
-  $("times").textContent =
-      `${nChains} NUTS chains and one Pathfinder path, all in parallel: ` +
-      `${(wall / 1000).toFixed(1)} s wall ` +
-      `(stanc ${compiled.ms.stanc.toFixed(0)} ms, once); ` +
-      `Pathfinder's whole run was ${msText(v.pf.elapsedMs)}. ` +
-      `Click a row or use the arrow keys to compare that parameter`;
-  pfPaint();
+    const perChain = ms.sample / nChains;
+    minEssLater(v.nutsFit, perChain, cols.nuts.querySelector(".times"),
+                `${msText(perChain)} sampling per chain · `);
+    $("times").textContent =
+        `${nChains} NUTS chains and one Pathfinder path, all in parallel: ` +
+        `${(wall / 1000).toFixed(1)} s wall ` +
+        `(stanc ${compiled.ms.stanc.toFixed(0)} ms, once); ` +
+        `Pathfinder's whole run was ${msText(v.pf.elapsedMs)}. ` +
+        `Click a row or use the arrow keys to compare that parameter`;
+    pfPaint();
+  } finally {
+    over = true;
+    clearInterval(clock);
+  }
 }
 
 // ---- summaries -------------------------------------------------------------
@@ -1533,10 +1617,25 @@ function allDraws(f, name) {
 }
 // Indexed loops: for-of over a typed-array view goes through an iterator
 // and costs as much as the FFT below. The order of the sum is the same.
+// A sum of finite draws that overflows, as draws of 1e308 do, is done
+// again at half scale: each draw is halved and divided by the count.
+// That sum is at most about MAX_VALUE / 2, so doubling it stays finite,
+// and the result is clamped to the range of the draws, which rounding
+// could otherwise leave by an ulp.
 function meanOf(xs) {
   let s = 0;
   for (let i = 0; i < xs.length; ++i) s += xs[i];
-  return s / xs.length;
+  if (Number.isFinite(s) || !xs.length) return s / xs.length;
+  const n = xs.length;
+  let lo = xs[0], hi = xs[0];
+  s = 0;
+  for (let i = 0; i < n; ++i) {
+    const x = xs[i];
+    if (x < lo) lo = x;
+    if (x > hi) hi = x;
+    s += (x * 0.5) / n;
+  }
+  return Math.min(hi, Math.max(lo, 2 * s));
 }
 function varOf(xs, m) {
   let s = 0;
@@ -1683,14 +1782,15 @@ function colStats(f, name) {
   const xs = allDraws(f, name);
   const sorted = Float64Array.from(xs).sort();
   const mean = meanOf(xs);
-  const q = (p) => sorted[Math.min(xs.length - 1, Math.floor(p * xs.length))];
+  const q = (p) => GP.quantile(sorted, p);
   // One value in every draw: a fixed entry of a Cholesky factor, an
   // indicator that never moves. It has no spread to diagnose. A NaN or
   // an infinity among the draws is never constant.
   const constant = xs.length > 0 && Number.isFinite(sorted[0]) &&
                    sorted[0] === sorted[xs.length - 1];
   st = { mean, sd: constant ? 0 : Math.sqrt(varOf(xs, mean)),
-         q5: q(0.05), q50: q(0.5), q95: q(0.95), constant,
+         q5: q(0.05), q25: q(0.25), q50: q(0.5), q75: q(0.75), q95: q(0.95),
+         constant,
          ...(constant ? { rhat: NaN, ess: NaN } : rhatEss(f, name)) };
   m.set(name, st);
   return st;
@@ -1879,7 +1979,7 @@ function buildTree(names, start) {
       n.name = null;
       n.list.unshift(self);
     }
-    n.list.forEach((k, i) => { k.idx = i; walk(k); });
+    n.list.forEach((k, i) => { k.idx = k.ord = i; walk(k); });
     if (n.name != null) T.order.push(n.name);
     // Elements 1..d of every index, each present once: a dense
     // container whose shape can be shown as [d1 × d2]. Anything else
@@ -1912,6 +2012,8 @@ const PAGE = 50, PAGE_MAX = 100;
 let TREE = null, views = [], filterQ = "";
 const SUM_HEAD = ["parameter", "mean", "sd", "5%", "50%", "95%", "R&#770;",
                   "ESS"];
+// What each SUM_HEAD column sorts by: the name, or a statistic.
+const SUM_KEYS = ["name", "mean", "sd", "q5", "q50", "q95", "rhat", "ess"];
 const PF_HEAD = ["parameter", "NUTS mean", "NUTS sd", "PF mean", "PF sd",
                  "|&Delta;mean| / NUTS sd"];
 
@@ -1919,14 +2021,22 @@ function resetResults() {
   TREE = null;
   views = [];
   filterQ = "";
+  sortKey = sortFit = null;
+  sortDir = 1;
+  ++sortSeq;
   for (const q of [0, 1]) QUEUES[q].length = HEADS[q] = 0;
   setNote($("plotshome"), "");
 }
 
 function makeView(root, f, kind) {
   const head = kind === "pf" ? PF_HEAD : SUM_HEAD;
-  const table = "<table><thead><tr>" +
-      head.map((h) => `<th>${h}</th>`).join("") +
+  const th = kind === "pf" ? (h) => `<th>${h}</th>`
+      : (h, i) => `<th><button type="button" class="sort" ` +
+                  `data-k="${SUM_KEYS[i]}" title="Sort by this column. ` +
+                  `Click again to reverse, a third time for the model's ` +
+                  `order">${h}<span class="si" ` +
+                  `aria-hidden="true"></span></button></th>`;
+  const table = "<table><thead><tr>" + head.map(th).join("") +
       "</tr></thead><tbody></tbody></table>";
   const box = document.createElement("div");
   const gq = TREE.sec[1].n;
@@ -1950,6 +2060,7 @@ function makeView(root, f, kind) {
   box.addEventListener("click", (e) => onTableClick(v, e));
   box.addEventListener("keydown", (e) => onGroupKey(v, e));
   renderSection(v, 0);
+  paintSortHeaders();
   // Group rows summarize their elements once every element has stats.
   if (v.fillGroup && TREE.sec[0].list.some((k) => k.name == null))
     whenStats(f, f.names.slice(0, resultSectionStart(f)),
@@ -2066,15 +2177,18 @@ function showMore(node, to) {
 // Make a leaf's row exist in every view: open its section, every group
 // above it, and enough pages of each.
 function revealName(name) {
-  const leaf = TREE && TREE.leaf.get(name);
-  if (!leaf) return;
+  revealNode(TREE && TREE.leaf.get(name));
+}
+// The same for any node, a group's own row included.
+function revealNode(node) {
+  if (!node) return;
   for (const v of views)
-    if (leaf.sec === 1 && v.details) {
+    if (node.sec === 1 && v.details) {
       renderSection(v, 1);
       v.details.open = true;
     }
   const chain = [];
-  for (let p = leaf; p.parent; p = p.parent) chain.unshift(p);
+  for (let p = node; p.parent; p = p.parent) chain.unshift(p);
   for (let i = 0; i + 1 < chain.length; ++i) {
     const g = chain[i], c = chain[i + 1];
     if (!g.open) setOpen(g, true);
@@ -2096,11 +2210,22 @@ function restoreSelection() {
     }
     return;
   }
+  if (singleSelGroup != null) {
+    // A group whose row is gone (its parent was closed) loses the
+    // selection, so its plot does not stay behind above the table.
+    const g = groupRow($("out"), singleSelGroup);
+    if (!g) hideGroupPlot();
+    else if (!g.nextElementSibling?.classList.contains("plotrow"))
+      showGroupPlot(g, false);
+    return;
+  }
   const tr = singleSelName && leafRow($("out"), singleSelName);
   if (tr && !tr.nextElementSibling?.classList.contains("plotrow"))
     showPlots(tr, singleMode, false);
 }
 function onTableClick(v, e) {
+  const sort = e.target.closest("button.sort");
+  if (sort) return sortBy(v, sort.dataset.k);
   const btn = e.target.closest("button[data-more]");
   const tr = e.target.closest("tr");
   if (!tr || tr.classList.contains("plotrow") || tr.closest("thead")) return;
@@ -2109,6 +2234,13 @@ function onTableClick(v, e) {
     showMore(node, btn.dataset.more === "all" ? Infinity
                                               : node.shown + PAGE);
   } else if (tr.dataset.g) {
+    // In a single run, the arrow opens and closes a group and the rest of
+    // its row selects it for a summary plot. A comparison has no group
+    // plot, so there the whole row opens and closes it.
+    if (!cmpMode && v.fit === fit && !e.target.closest(".tw")) {
+      showGroupPlot(tr, true);
+      return;
+    }
     const node = TREE.nodes[+tr.dataset.g];
     setOpen(node, !node.open);
   } else if (tr.dataset.n != null) {
@@ -2120,11 +2252,18 @@ function onTableClick(v, e) {
   pump(10, true);
 }
 
-// A group row is a disclosure button: Enter or Space toggles it, the
-// right arrow opens it and the left arrow closes it.
+// A group row is a disclosure button: Space toggles it, the right arrow
+// opens it and the left arrow closes it. In a single run Enter selects
+// the group for its summary plot, or clears it, as a click on its name
+// does; a comparison has no group plot, so there Enter toggles it too.
 function onGroupKey(v, e) {
   const tr = e.target;
   if (!tr.dataset || !tr.dataset.g || TREE !== v.tree) return;
+  if (e.key === "Enter" && !cmpMode && v.fit === fit) {
+    e.preventDefault();
+    showGroupPlot(tr, true);
+    return;
+  }
   const node = TREE.nodes[+tr.dataset.g];
   const open = e.key === "Enter" || e.key === " " ? !node.open
       : e.key === "ArrowRight" ? true : e.key === "ArrowLeft" ? false : null;
@@ -2139,16 +2278,23 @@ function onGroupKey(v, e) {
 const escA = (s) => esc(s).replace(/"/g, "&quot;");
 const leafRow = (root, name) =>
     root.querySelector(`tr[data-n="${CSS.escape(name)}"]`);
+const groupRow = (root, id) => root.querySelector(`tr[data-g="${id}"]`);
 function markSelected(root, name) {
+  markRow(root, leafRow(root, name));
+}
+function markRow(root, row) {
   for (const tr of root.querySelectorAll("tr.selected"))
     tr.classList.remove("selected");
-  leafRow(root, name)?.classList.add("selected");
+  row?.classList.add("selected");
 }
+// The row that holds the plots, under `tr`. Under a group's row it counts
+// as one of the group's children, so closing or opening the group parks
+// the plots, and restoreSelection puts them back right under its row.
 function plotRow(tr, plots) {
   const row = document.createElement("tr");
   row.className = "plotrow";
   row.dataset.t = tr.dataset.t;
-  row.dataset.d = tr.dataset.d;
+  row.dataset.d = +tr.dataset.d + (tr.dataset.g ? 1 : 0);
   row.hidden = tr.hidden;
   const cell = document.createElement("td");
   cell.colSpan = tr.cells.length;
@@ -2157,25 +2303,183 @@ function plotRow(tr, plots) {
   return row;
 }
 
-// The filter keeps the variables whose name contains the text.
+// The filter keeps the variables whose name contains the text, ignoring
+// case, and updates on every keystroke. A count of the variables that
+// match shows while it is in use; Escape or Clear empties it.
 function filterBox() {
-  if (TREE.order.length <= 10) return null;
-  const box = document.createElement("input");
-  box.type = "search";
-  box.className = "pfilter";
-  box.placeholder = "Filter parameters…";
-  box.setAttribute("aria-label", "Filter parameters");
-  box.oninput = () => {
+  if (TREE.tops.length <= 1) return null;
+  const wrap = document.createElement("div");
+  wrap.className = "ftools";
+  wrap.innerHTML =
+      `<input type="search" class="pfilter" placeholder="Filter parameters…" ` +
+      `aria-label="Filter parameters">` +
+      `<button type="button" class="plain mini" hidden>Clear</button>` +
+      `<span class="fcount" role="status"></span>`;
+  const [box, clear, count] = wrap.children;
+  const update = () => {
     filterQ = box.value.trim().toLowerCase();
-    TREE.show = TREE.tops.map((t) => !filterQ ||
-                                     t.label.toLowerCase().includes(filterQ));
+    TREE.show = TREE.tops.map((t) => matchesFilter(t.label, filterQ));
+    clear.hidden = !filterQ;
+    count.textContent = filterQ
+        ? filterCount(TREE.show.filter(Boolean).length, TREE.tops.length) : "";
     views.forEach(applyFilter);
   };
-  return box;
+  box.oninput = update;
+  box.onkeydown = (e) => {
+    if (e.key !== "Escape" || !box.value) return;
+    e.preventDefault();
+    box.value = "";
+    update();
+  };
+  clear.onclick = () => {
+    box.value = "";
+    update();
+    box.focus();
+  };
+  return wrap;
 }
+// `q` is already trimmed and lower case.
+const matchesFilter = (label, q) => !q || label.toLowerCase().includes(q);
+const filterCount = (n, of) =>
+    n ? `${n} of ${of} variable${of === 1 ? "" : "s"}` : "no variable matches";
 function applyFilter(v) {
   for (const body of v.body)
     for (const tr of body.rows) tr.hidden = !TREE.show[+tr.dataset.t];
+}
+
+// ---- sorting ----------------------------------------------------------------
+// A click on a summary header orders the rows by that column, a second
+// click reverses the order, and a third puts back the order of the
+// model. Each level of the tree sorts on its own: variables among
+// variables, the elements of a container among themselves. The parameter
+// column sorts variable names alphabetically and keeps the elements of a
+// container in index order. A group row sorts by what it shows: its
+// worst R̂ and its smallest ESS. For the other columns, which it leaves
+// empty, it sorts by its first element in the new order. A missing value
+// (the R̂ and ESS of a constant column, or a statistic that cannot be
+// computed) sorts last in either direction.
+//
+// R̂ starts from high to low and every other column from low to high, so
+// the first click on either diagnostic puts the problems at the top. The
+// order follows the fit of the table that was clicked; in a comparison
+// both tables share one tree, so the other table follows it too.
+let sortKey = null, sortDir = 1, sortFit = null, sortSeq = 0;
+
+// NaN sorts last whichever way `dir` points.
+function sortCompare(a, b, dir) {
+  const an = Number.isNaN(a), bn = Number.isNaN(b);
+  if (an || bn) return an - bn;
+  return dir * (a - b);
+}
+// Sort every list in the tree T by `value(node)`, which runs on a node
+// after its own children are sorted. Ties keep the order of the model.
+// T.order, the order that the arrow keys step through, follows.
+function sortTree(T, value, dir) {
+  const visit = (n) => {
+    n.list.forEach(visit);
+    n.list.sort((a, b) => sortCompare(a.sv, b.sv, dir) || a.ord - b.ord);
+    n.list.forEach((k, i) => { k.idx = i; });
+    n.sv = value(n);
+  };
+  T.sec.forEach(visit);
+  T.order = [];
+  const walk = (n) => {
+    if (n.name != null) T.order.push(n.name);
+    n.list.forEach(walk);
+  };
+  T.sec.forEach(walk);
+}
+// The worst of a group's R̂ values (the largest) or ESS values (the
+// smallest), NaN when it has none. NaN values do not count; infinite
+// ones do. A group row shows this value, and sorts by it.
+function groupWorst(key, xs) {
+  let worst = NaN;
+  for (const x of xs)
+    if (!Number.isNaN(x) &&
+        (Number.isNaN(worst) || (key === "rhat" ? x > worst : x < worst)))
+      worst = x;
+  return worst;
+}
+// A leaf's statistic. A group's is the worst R̂ or the smallest ESS over
+// its elements, as its row shows it, or else its first child's value.
+// Either is missing (NaN) when it is not finite.
+function statValue(f, n, key) {
+  let x;
+  if (n.name != null) x = colStats(f, n.name)[key];
+  else if (key === "rhat" || key === "ess")
+    x = groupWorst(key, leavesOf(n).map((name) => colStats(f, name)[key]));
+  else return n.list.length ? n.list[0].sv : NaN;
+  return Number.isFinite(x) ? x : NaN;
+}
+// The value that `key` sorts the nodes of tree T by; null is the order
+// of the model.
+function sortValue(T, f, key) {
+  if (key === "name") {
+    const rank = new Map([...T.tops]
+        .sort((a, b) => a.label.localeCompare(b.label, "en",
+                                               { numeric: true }))
+        .map((t, i) => [t, i]));
+    return (n) => (rank.has(n) ? rank.get(n) : n.ord);
+  }
+  return key ? (n) => statValue(f, n, key) : (n) => n.ord;
+}
+function sortBy(v, key) {
+  if (TREE !== v.tree) return;
+  const first = key === "rhat" ? -1 : 1;
+  const same = sortKey === key && sortFit === v.fit;
+  if (same && sortDir !== first) {
+    sortKey = sortFit = null;
+    sortDir = 1;
+  } else {
+    sortDir = same ? -sortDir : first;
+    sortKey = key;
+    sortFit = v.fit;
+  }
+  const seq = ++sortSeq, tree = TREE, f = v.fit, dir = sortDir;
+  const by = sortKey;
+  const apply = () => {
+    // A later click, or a new run, has taken over.
+    if (seq !== sortSeq || TREE !== tree) return;
+    sortTree(tree, sortValue(tree, f, by), dir);
+    rerenderViews();
+    paintSortHeaders();
+  };
+  if (!by || by === "name") return apply();
+  // Sorting needs every column's statistics. They come from the
+  // background queue, in slices, so a wide model keeps the page
+  // responsive; the header shows an ellipsis until they are in.
+  paintSortHeaders(true);
+  whenStats(f, f.names, apply);
+}
+// Draw the rows of every view again in the order of the tree. The plots
+// are parked first; the selection is then revealed, so its row and its
+// plots come back even if the new order put them on a later page.
+function rerenderViews() {
+  for (const v of views) {
+    if (v.tree !== TREE) continue;
+    for (const row of v.root.querySelectorAll("tr.plotrow")) parkPlots(row);
+    const was = v.done;
+    v.done = [false, false];
+    was.forEach((done, s) => { if (done) renderSection(v, s); });
+  }
+  const sel = cmpFits ? cmpSelName : singleSelName;
+  if (sel) revealName(sel);
+  else if (!cmpFits && singleSelGroup != null)
+    revealNode(TREE.nodes[singleSelGroup]);
+  restoreSelection();
+  pump(10, true);
+}
+function paintSortHeaders(pending) {
+  for (const v of views)
+    for (const b of v.root.querySelectorAll("button.sort")) {
+      const on = v.fit === sortFit && b.dataset.k === sortKey;
+      const th = b.parentElement;
+      if (on) th.setAttribute("aria-sort", sortDir > 0 ? "ascending"
+                                                       : "descending");
+      else th.removeAttribute("aria-sort");
+      b.lastChild.textContent = !on ? "↕" : pending ? "…"
+          : sortDir > 0 ? "▲" : "▼";
+    }
 }
 
 // Constant values print exactly; everything else to four digits. A
@@ -2206,16 +2510,16 @@ function sumFillRow(v, tr, name) {
 // A group's worst R-hat and smallest ESS over its elements, once every
 // element has its stats; null before that.
 function groupStats(f, node) {
-  let rhat = -Infinity, ess = Infinity, varying = 0;
+  const rhats = [], esss = [];
   for (const name of leavesOf(node)) {
     const st = cachedStats(f, name);
     if (!st) return null;
     if (st.constant) continue;
-    ++varying;
-    if (st.rhat > rhat) rhat = st.rhat;
-    if (st.ess < ess) ess = st.ess;
+    rhats.push(st.rhat);
+    esss.push(st.ess);
   }
-  return { rhat, ess, varying };
+  return { rhat: groupWorst("rhat", rhats), ess: groupWorst("ess", esss),
+           varying: rhats.length };
 }
 function sumFillGroup(v, tr, node) {
   const gs = groupStats(v.fit, node), c = tr.cells;
@@ -2267,7 +2571,9 @@ function render(ms, nChains, mode) {
       (pathfinder ? "per path" : "sampling per chain") +
       ` (stanc ${ms.stanc.toFixed(0)} ms, once); ` +
       (pathfinder ? "click a row for a histogram"
-                  : "click a row for trace + histogram");
+                  : "click a row for trace + histogram") +
+      "; click a container's name, or press Enter on it, to plot all " +
+      "of its elements";
   pump(10, true);
 }
 
@@ -2286,6 +2592,9 @@ function showPlots(tr, mode, toggle) {
     singleSelName = null;
     return;
   }
+  // Before the old row goes: the plots leave the document with it, and
+  // $() finds nothing inside them until they are back.
+  hideGroupPlot();
   if (prev) prev.remove();
   markSelected($("out"), tr.dataset.n);
   tr.after(plotRow(tr, plots));
@@ -2307,6 +2616,206 @@ function showPlots(tr, mode, toggle) {
               `${shown}  trace, ${fit.chains.length} chains`);
   drawHist($("hist"), allDraws(fit, name), shown);
 }
+
+// ---- the summary plot of a container ----------------------------------------
+// In a single run, clicking a group's name plots all of its elements in
+// a row under it: a heatmap of the posterior means for a matrix, and a
+// caterpillar plot of each element's 50% and 90% intervals otherwise.
+// The statistics come through the background queue, so a large container
+// leaves the page responsive while they are computed. group_plots.mjs
+// holds the layouts and the drawing; this part handles the canvas, the
+// mouse and the selection. A caterpillar plot of a long group shows a
+// page of GP.CAT_PAGE elements at a time, with buttons for the others,
+// and only that page's statistics are computed.
+let groupSeq = 0, groupView = null;
+function showGroupPlot(tr, toggle) {
+  const id = +tr.dataset.g, plots = $("plots");
+  const prev = $("out").querySelector("tr.plotrow");
+  if (toggle && singleSelGroup === id) {
+    // Clicking the selected group again puts the plots back.
+    $("plotshome").appendChild(plots);
+    prev?.remove();
+    tr.classList.remove("selected");
+    hideGroupPlot();
+    return;
+  }
+  if (prev) prev.remove();
+  markRow($("out"), tr);
+  tr.after(plotRow(tr, plots));
+  singleSelName = null;
+  setNote(plots, "");
+  $("trace").hidden = $("hist").hidden = true;
+  // Moved back under its row after a sort or a toggle: already drawn,
+  // or about to be.
+  if (singleSelGroup === id && groupView && groupView.fit === fit &&
+      groupView.tree === TREE) return;
+  singleSelGroup = id;
+  drawGroup(TREE.nodes[id]);
+}
+function hideGroupPlot() {
+  singleSelGroup = null;
+  groupView = null;
+  ++groupSeq;
+  $("gwrap").hidden = true;
+  $("gtip").hidden = true;
+}
+function drawGroup(node) {
+  const entries = GP.groupEntries(node);
+  groupView = { fit, tree: TREE, node, entries,
+                shape: GP.groupShape(entries), page: 0, layout: null,
+                hover: null };
+  $("gwrap").hidden = false;
+  showGroupPage(0);
+}
+// Show page `p` of the group's plot, once its statistics are in.
+function showGroupPage(p) {
+  const gv = groupView, seq = ++groupSeq, f = gv.fit, tree = gv.tree;
+  const heat = gv.shape.kind === "heatmap";
+  const pr = GP.pageRange(gv.entries.length, heat ? 0 : p);
+  gv.page = pr.page;
+  gv.items = heat ? gv.entries : gv.entries.slice(pr.from, pr.to);
+  gv.layout = null;
+  gv.hover = null;
+  $("gtip").hidden = true;
+  $("gpager").hidden = heat || pr.pages < 2;
+  $("gpage").textContent = `Elements ${(pr.from + 1).toLocaleString("en-US")}` +
+      `–${pr.to.toLocaleString("en-US")} of ` +
+      `${gv.entries.length.toLocaleString("en-US")}`;
+  $("gprev").disabled = pr.page === 0;
+  $("gnext").disabled = pr.page === pr.pages - 1;
+  const names = gv.items.map((e) => e.name);
+  const paint = () => {
+    if (seq === groupSeq && fit === f && TREE === tree) paintGroup();
+  };
+  if (names.every((n) => cachedStats(f, n))) return paint();
+  $("gplot").hidden = true;
+  $("gcap").textContent = `Computing the statistics of ` +
+      `${names.length.toLocaleString("en-US")} elements…`;
+  whenStats(f, names, paint);
+}
+const MEASURE = document.createElement("canvas").getContext("2d");
+const measureIn = (font) => (s) => {
+  MEASURE.font = font;
+  return MEASURE.measureText(s).width;
+};
+function paintGroup() {
+  const gv = groupView, f = gv.fit, n = gv.entries.length;
+  const label = gv.node.label;
+  if (gv.shape.kind === "heatmap") {
+    const { rows, cols, cell } = gv.shape;
+    gv.values = gv.items.map((e) => colStats(f, e.name).mean);
+    gv.scale = GP.colorScale(gv.values);
+    gv.layout = GP.heatmapLayout(gv.shape, {
+      width: 620, measure: measureIn("10px system-ui"),
+      title: `${label}  posterior mean, ${rows.length} × ${cols.length}` });
+    const empty = cell.filter((k) => k < 0).length;
+    $("gcap").textContent =
+        (gv.scale.kind === "diverging"
+            ? "Posterior means: blue below zero, red above. "
+            : "Posterior means: darker is further from zero. ") +
+        (empty ? `${empty} hatched cell${empty > 1 ? "s have" : " has"} ` +
+                 "no element. " : "") +
+        "Hover a cell for its intervals and R̂.";
+  } else {
+    const rows = gv.items.map((e) => (
+        { name: e.name, label: e.label, st: colStats(f, e.name) }));
+    gv.layout = GP.caterpillarLayout(rows, {
+      width: 620, measure: measureIn("11px ui-monospace, monospace"),
+      title: `${label}  posterior intervals, ${n} element${n > 1 ? "s" : ""}` });
+    $("gcap").textContent =
+        "Dot: median. Thick bar: 50% interval. Thin line: 90% interval. " +
+        "A red name has R̂ above 1.01." +
+        (n > rows.length ? " Each page has its own horizontal scale." : "");
+  }
+  $("gplot").hidden = false;
+  repaintGroup();
+}
+// A canvas `w` × `h` CSS pixels, backed by device pixels so that lines
+// and text stay sharp on a HiDPI screen, within the size limits of iOS
+// (see GP.backingScale). Its border sits outside that.
+function sizeCanvas(c, w, h) {
+  const dpr = GP.backingScale(w, h, window.devicePixelRatio || 1);
+  const W = Math.round(w * dpr), H = Math.round(h * dpr);
+  if (c.width !== W || c.height !== H) {
+    c.width = W;
+    c.height = H;
+  }
+  c.style.width = `${w + 2}px`;
+  const g = c.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return g;
+}
+const DARK = matchMedia("(prefers-color-scheme: dark)");
+function groupTheme() {
+  const dark = DARK.matches;
+  return { dark, ink: getComputedStyle(document.body).color, grid: "#8886",
+           band: dark ? "#ffffff0d" : "#0000000a", hover: "#4a73",
+           accent: dark ? "#7eb3f2" : "#2f6fb3",
+           dot: dark ? "#1b1b1f" : "#fff", bad: dark ? "#ff7b72" : "#c33" };
+}
+function repaintGroup() {
+  const gv = groupView, L = gv && gv.layout;
+  if (!L) return;
+  const g = sizeCanvas($("gplot"), L.width, L.height);
+  if (L.kind === "heatmap")
+    GP.drawHeatmap(g, L, gv.scale, gv.values, groupTheme(), gv.hover);
+  else GP.drawCaterpillar(g, L, groupTheme(), gv.hover ?? -1);
+}
+DARK.addEventListener("change", repaintGroup);
+$("gprev").addEventListener("click", () => {
+  if (groupView) showGroupPage(groupView.page - 1);
+});
+$("gnext").addEventListener("click", () => {
+  if (groupView) showGroupPage(groupView.page + 1);
+});
+// The element under the mouse gets an outline and a tooltip. The canvas
+// may be drawn smaller than its layout (max-width: 100%), so the mouse
+// position scales by the size that it is drawn at.
+$("gplot").addEventListener("mousemove", (e) => {
+  const gv = groupView, L = gv && gv.layout;
+  if (!L) return;
+  const r = e.currentTarget.getBoundingClientRect();
+  const x = (e.clientX - r.left - 1) * L.width / Math.max(1, r.width - 2);
+  const y = (e.clientY - r.top - 1) * L.height / Math.max(1, r.height - 2);
+  let hover = null, lines = null;
+  if (L.kind === "heatmap") {
+    const h = GP.heatmapHit(L, x, y);
+    if (h) {
+      hover = { r: h.r, c: h.c };
+      const en = h.k >= 0 && gv.entries[h.k];
+      lines = en ? GP.entryLines(en.label, cachedStats(gv.fit, en.name))
+          : [`row ${L.shape.rows[h.r]}, column ${L.shape.cols[h.c]}: ` +
+             "no element"];
+    }
+  } else {
+    const i = GP.caterpillarHit(L, x, y);
+    if (i >= 0) {
+      hover = i;
+      lines = GP.entryLines(L.rows[i].label, L.rows[i].st);
+    }
+  }
+  if (JSON.stringify(hover) !== JSON.stringify(gv.hover)) {
+    gv.hover = hover;
+    repaintGroup();
+  }
+  const tip = $("gtip");
+  tip.hidden = !lines;
+  if (!lines) return;
+  tip.textContent = lines.join("\n");
+  const box = $("gwrap").getBoundingClientRect();
+  let left = e.clientX - box.left + 14;
+  if (left + tip.offsetWidth > box.width)
+    left = Math.max(0, e.clientX - box.left - tip.offsetWidth - 10);
+  tip.style.left = `${left}px`;
+  tip.style.top = `${e.clientY - box.top + 14}px`;
+});
+$("gplot").addEventListener("mouseleave", () => {
+  $("gtip").hidden = true;
+  if (groupView && groupView.hover != null) {
+    groupView.hover = null;
+    repaintGroup();
+  }
+});
 
 // ---- plots -----------------------------------------------------------------
 const CHAIN_COLORS = ["#4a7", "#47a", "#a47", "#a74", "#7a4", "#74a"];

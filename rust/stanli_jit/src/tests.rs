@@ -92,6 +92,10 @@ struct SiteRec {
     dyn_capacity: i64,
     variant: u8,
     scratch_len: i64,
+    /// The site's opcode; 0 writes 1.
+    opcode: u16,
+    /// The site's n_in; 0 writes 6.
+    n_in: u8,
 }
 
 impl Builder {
@@ -389,11 +393,11 @@ impl Builder {
         }
         u32_(&mut w, self.sites.len() as u32);
         for st in &self.sites {
-            u16_(&mut w, 1); // opcode
+            u16_(&mut w, if st.opcode == 0 { 1 } else { st.opcode });
             for x in [
                 st.variant,
                 0,
-                6,
+                if st.n_in == 0 { 6 } else { st.n_in },
                 1,
                 st.stateful as u8,
                 1,
@@ -2287,6 +2291,204 @@ fn loop_temporaries_stay_in_registers() {
     }
 }
 
+/// Reverse-pass For loops, lowered once each now that `foreign_consts` no
+/// longer copies them behind a check of the forward pass's constants. The
+/// reverse pass (entry 1) has three loops over `theta`:
+///   - one with constant bounds whose body reads a constant that the forward
+///     pass defines;
+///   - one whose upper bound is read from the data at run time;
+///   - a heavy one of 350 chained Negs and 700 pool constants per trip,
+///     too big to be light. Its bounds are the reverse pass's own `bz` and
+///     the run-time `hi_rt`, and its body reads no forward-pass constant,
+///     so the old `foreign_consts` found nothing to check for it.
+///
+/// Before `foreign_consts` was removed, the old guard checked forward-pass
+/// constants at run time before each of these loops. The Planner counted
+/// each guarded loop twice, which pushed the reverse pass past the chunk
+/// budget. Counted once, it now fits in one function: compiling places
+/// only the entries, with no region chunks.
+///
+/// Both opt levels must leave the same frame, and the adjoints must hold
+/// exactly what the interpreter computes.
+#[test]
+fn reverse_pass_loops_match_the_interpreter() {
+    const N: usize = 6;
+    const HI_RT: usize = 3;
+    const N_NEG: usize = 350;
+    const N_CONST: usize = 700;
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let theta = b.vec(N as i32);
+    let zero = b.konst(0.0);
+    let nm1 = b.konst((N - 1) as f64);
+    let kc = b.konst(3.0);
+    let t0 = b.extract(theta, zero);
+    b.target_add(t0);
+
+    let bwd = b.begin_function();
+    // Constant bounds; the body reads the forward pass's constant `kc`.
+    b.for_loop(zero, nm1, &[], |b, i, _| {
+        let t = b.extract(theta, i);
+        let v = b.binary(B_MUL, t, kc);
+        b.adj(A_INDEX, &[theta, v, i]);
+        vec![]
+    });
+    // An upper bound that is known only at run time.
+    let d = b.arg(1, 0);
+    let bz = b.konst(0.0);
+    let hi_rt = b.extract(d, bz);
+    b.for_loop(zero, hi_rt, &[], |b, i, _| {
+        let t = b.extract(theta, i);
+        b.adj(A_INDEX, &[theta, t, i]);
+        vec![]
+    });
+    // A heavy body: an even number of Negs gives back `theta[i]`, which
+    // the first and last of its constants scale and shift. Its bounds and
+    // body read only values that the reverse pass defines.
+    let pool_at = b.pool.len();
+    let mut heavy_consts = Vec::new();
+    b.for_loop(bz, hi_rt, &[], |b, i, _| {
+        let mut y = b.extract(theta, i);
+        for k in 0..N_NEG {
+            y = b.unary(U_NEG, y);
+            heavy_consts.push(b.konst(0.25 * (2 * k) as f64 - 7.0));
+            heavy_consts.push(b.konst(0.25 * (2 * k + 1) as f64 - 7.0));
+        }
+        let scaled = b.binary(B_MUL, y, heavy_consts[0]);
+        let v = b.binary(B_ADD, scaled, heavy_consts[N_CONST - 1]);
+        b.adj(A_INDEX, &[theta, v, i]);
+        vec![]
+    });
+    assert_eq!(heavy_consts.len(), N_CONST);
+    assert_eq!(b.pool.len() - pool_at, N_CONST);
+    b.cells(bwd, &[theta]);
+    b.entries[0] = fwd;
+    b.entries[1] = bwd;
+    let n_adj = b.functions[bwd as usize].n_adj;
+
+    // The weighted size of the heavy body puts it past LIGHT_OPS.
+    let slr = b.serialize(&offsets());
+    let m = crate::slr1::decode(&slr).unwrap();
+    let heavy_body = m.regions[m.functions[bwd as usize].body as usize]
+        .ops
+        .iter()
+        .rev()
+        .map(|&oi| m.ops[oi as usize])
+        .find(|o| o.kind == op::FOR)
+        .map(|o| m.region_of(&o, 0))
+        .unwrap();
+    assert!(crate::lower::region_ops(&m)[heavy_body as usize] > 1024);
+
+    // The Planner keeps the reverse pass whole: no region chunks.
+    for level in [0, 2] {
+        let compiled = crate::lower::compile(
+            &m,
+            &crate::Options {
+                abi_version: crate::slr1::ABI_VERSION,
+                flags: crate::FLAG_VERIFY_IR,
+                opt_level: level,
+                reserved: 0,
+            },
+        )
+        .unwrap();
+        let names: Vec<&str> = compiled.symbols.iter().map(|s| s.2.as_str()).collect();
+        assert_eq!(names.len(), 2, "level {level}: symbols {names:?}");
+        assert!(
+            !names.iter().any(|n| n.contains("_r")),
+            "level {level}: region chunks {names:?}"
+        );
+    }
+
+    let thetas = noise(41, N);
+    let data = vec![HI_RT as f64];
+    let setup = |t: &mut TestFrame| t.vals[..N].copy_from_slice(&thetas);
+    let rcs = same_at_levels(&b, n_adj, &data, &setup, &[0, 1]);
+    assert_eq!(rcs, vec![0, 0]);
+
+    // What the interpreter computes: each loop adds to the cells in order.
+    let mut want = [0.0f64; N];
+    for (i, w) in want.iter_mut().enumerate() {
+        *w += thetas[i] * 3.0;
+    }
+    for (i, w) in want.iter_mut().enumerate().take(HI_RT + 1) {
+        *w += thetas[i];
+    }
+    let (scale, shift) = (b.pool[pool_at], b.pool[pool_at + N_CONST - 1]);
+    for (i, w) in want.iter_mut().enumerate().take(HI_RT + 1) {
+        *w += thetas[i] * scale + shift;
+    }
+    let table = callouts();
+    for level in [0, 2] {
+        let j = jit(&slr, level);
+        let mut t = TestFrame::new(&b, n_adj, data.clone(), &table);
+        setup(&mut t);
+        assert_eq!(t.run(&j, 0), 0);
+        assert_eq!(t.run(&j, 1), 0);
+        let cell = b.functions[bwd as usize].cells[0] as usize;
+        for i in 0..N {
+            assert_eq!(
+                t.adj[cell + i].to_bits(),
+                want[i].to_bits(),
+                "level {level}: adj of theta[{i}]"
+            );
+        }
+    }
+}
+
+/// A region's size does not depend on the path that first reaches it.
+/// Regions 0..CHAIN form a chain that no function uses, and its last link
+/// nests the body of a light loop, so the old walk first reached that body
+/// `CHAIN` levels deep. With the If inside the body, that put the If's arms
+/// at `MAX_DEPTH` and made the body and the function look unboundedly
+/// large. The chain itself is too deep, but the body and function are not.
+#[test]
+fn region_sizes_ignore_unreferenced_deep_chains() {
+    const CHAIN: u32 = 199;
+    let build = |chain: bool| {
+        let mut b = Builder::new();
+        let links: Vec<u32> = if chain {
+            (0..CHAIN).map(|_| b.region(Vec::new())).collect()
+        } else {
+            Vec::new()
+        };
+        let fwd = b.begin_function();
+        let x = b.arg(4, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst(3.0);
+        let z = b.konst(0.0);
+        let mut body = 0;
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            body = *b.cur.last().unwrap();
+            let xi = b.extract(x, iv);
+            let pos = b.cmp(C_GT, xi, z);
+            let y = b.if_else(pos, 1, |_| vec![xi], |b| vec![b.unary(U_NEG, xi)])[0];
+            vec![b.binary(B_ADD, c[0], y)]
+        });
+        b.target_add(out[0]);
+        b.entries[0] = fwd;
+        // Each link nests the next; the last nests the loop's body.
+        for (k, &r) in links.iter().enumerate() {
+            let next = links.get(k + 1).copied().unwrap_or(body);
+            b.cur = vec![r];
+            b.emit(op::FOR, 0, 0, &[lo, hi], &[], next, 1, 0);
+        }
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let fbody = m.functions[fwd as usize].body;
+        let ops = crate::lower::region_ops(&m);
+        (ops, fbody, body, links)
+    };
+    let (plain, plain_fbody, plain_body, _) = build(false);
+    let (ops, fbody, body, links) = build(true);
+    assert!(plain[plain_body as usize] < usize::MAX);
+    assert_eq!(ops[body as usize], plain[plain_body as usize]);
+    assert_eq!(ops[fbody as usize], plain[plain_fbody as usize]);
+    // The chain's head nests the If's arms CHAIN + 1 levels down.
+    assert_eq!(ops[links[0] as usize], usize::MAX);
+    // Regions nested fewer than MAX_DEPTH levels deep keep their sizes.
+    assert!(ops[links[1] as usize] < usize::MAX);
+}
+
 /// TargetAdd adds each element to lp in order, as the interpreter does,
 /// not their sum.
 #[test]
@@ -2515,7 +2717,7 @@ fn bound_kernel_contexts_are_filled_once_per_frame() {
 
 /// An entry from `stanli_jit_exec_entry`, called directly, leaves the same
 /// frame as `stanli_jit_exec_run`; the function is straight-line, so its
-/// body is light (`lower::light_body`) and keeps its scalars in variables.
+/// body is light (`SlotFacts::light_body`) and keeps its scalars in variables.
 #[test]
 fn direct_entry_matches_exec_run() {
     let mut b = Builder::new();
@@ -3544,6 +3746,176 @@ fn jacobian_requests_are_checked() {
 }
 
 // ---- Core stage decode enforcement -----------------------------------------
+
+/// A buffer of the previous SLR1 version is refused at decode, before any
+/// of its sites are read: version 6 added the layout of several runtime
+/// ranges on one kernel site.
+#[test]
+fn previous_slr1_version_rejected_at_decode() {
+    let mut slr = kernel_calls(1, false).serialize(&offsets());
+    assert!(crate::slr1::decode(&slr).is_ok());
+    slr[4..8].copy_from_slice(&(SLR1_VERSION - 1).to_le_bytes());
+    let (code, msg) = crate::slr1::decode(&slr).expect_err("an old version must fail");
+    assert_eq!(code, crate::ERR_BAD_ABI);
+    assert!(
+        msg.contains(&format!("SLR1 version {}", SLR1_VERSION - 1)),
+        "got: {msg}"
+    );
+}
+
+/// How `ranged_site` breaks the layout of a kernel site of runtime ranges.
+#[derive(Clone, Copy, PartialEq)]
+enum RangeDefect {
+    None,
+    NoRange,
+    PastExtent,
+    DynamicOutput,
+    Arity,
+    SiteArity,
+    VectorBound,
+    OneElementBound,
+    VectorResult,
+    OneElementResult,
+    Variant,
+    BackwardArity,
+    BackwardEmptySavedBound,
+    BackwardOneElementSavedBound,
+    BackwardNoResultPair,
+    BackwardOneElementResult,
+}
+
+/// A kernel of two runtime ranges as the runtime serializes it: inputs a
+/// and b, then two bounds per range, and a backward call over the inputs
+/// and their primal copies. `dot` makes it a SITE_RANGED_DOT site.
+fn ranged_site(defect: RangeDefect, dot: bool) -> Builder {
+    use crate::slr1_gen::call;
+    let mut b = Builder::new();
+    b.sites = vec![SiteRec {
+        opcode: if dot { crate::slr1::SITE_RANGED_DOT } else { 0 },
+        adjoint_mask: 0x3,
+        dyn_lengths: match defect {
+            RangeDefect::NoRange => crate::slr1_gen::DYN_RANGE,
+            RangeDefect::DynamicOutput => 0x43 | crate::slr1_gen::DYN_RANGE,
+            _ => 0x3 | crate::slr1_gen::DYN_RANGE,
+        },
+        dyn_extent_in: if defect == RangeDefect::PastExtent {
+            1
+        } else {
+            2
+        },
+        dyn_capacity: 5,
+        variant: if defect == RangeDefect::Variant { 1 } else { 0 },
+        n_in: if defect == RangeDefect::SiteArity {
+            5
+        } else {
+            0
+        },
+        ..Default::default()
+    }];
+    let fwd = b.begin_function();
+    let x = b.arg(5, 0);
+    let y = b.arg(4, 1);
+    let mut ins = vec![x, y];
+    for k in 0..4 {
+        ins.push(b.konst(1.0 + (k % 2) as f64));
+    }
+    match defect {
+        RangeDefect::VectorBound => ins[5] = b.konst_vec(&[1.0, 2.0]),
+        RangeDefect::OneElementBound => ins[5] = b.konst_vec(&[1.0]),
+        _ => {}
+    }
+    if defect == RangeDefect::Arity {
+        ins.pop();
+    }
+    let out = match defect {
+        RangeDefect::VectorResult => b.vec(2),
+        RangeDefect::OneElementResult => b.vec(1),
+        _ => b.scalar(),
+    };
+    b.emit(op::CALL_KERNEL, call::FORWARD, 0, &ins, &[out], 0, 0, 0);
+    // The backward: the inputs, their primal copies, the output and its
+    // adjoint.
+    let mut saved = ins.clone();
+    match defect {
+        RangeDefect::BackwardEmptySavedBound => saved[4] = b.vec(0),
+        RangeDefect::BackwardOneElementSavedBound => saved[4] = b.konst_vec(&[1.0]),
+        _ => {}
+    }
+    let mut bwd = ins.clone();
+    bwd.extend_from_slice(&saved);
+    match defect {
+        RangeDefect::BackwardNoResultPair => {}
+        RangeDefect::BackwardOneElementResult => {
+            let one = b.vec(1);
+            bwd.extend_from_slice(&[out, one]);
+        }
+        _ => bwd.extend_from_slice(&[out, out]),
+    }
+    let law = if defect == RangeDefect::BackwardArity {
+        5
+    } else {
+        6
+    };
+    b.emit(
+        op::CALL_KERNEL,
+        call::BACKWARD_READ,
+        law,
+        &bwd,
+        &[],
+        0,
+        0,
+        0,
+    );
+    b.entries[0] = fwd;
+    b
+}
+
+/// The decoder checks every kernel call of a site of runtime ranges: its
+/// range mask, the site's serialized n_in and the call's arity of
+/// dyn_extent_in + 2 bounds per range, scalar bounds and result (a vector
+/// of one element is not a scalar), and a ranged dot's variant. A backward
+/// call must also have scalar primal copies of its bounds and the pair of
+/// its result and saved value. A malformed site is a clean ERR_BAD_IR,
+/// never a read past the operands.
+#[test]
+fn malformed_dynamic_range_sites_rejected_at_decode() {
+    for dot in [false, true] {
+        let slr = ranged_site(RangeDefect::None, dot).serialize(&offsets());
+        assert!(crate::slr1::decode(&slr).is_ok());
+    }
+    for (defect, want) in [
+        (RangeDefect::NoRange, "flags no range"),
+        (RangeDefect::PastExtent, "flags an input past dyn_extent_in"),
+        (RangeDefect::DynamicOutput, "has a dynamic output"),
+        (RangeDefect::Arity, "wrong number of inputs"),
+        (RangeDefect::SiteArity, "site arity that is not"),
+        (RangeDefect::VectorBound, "bound that is not a scalar"),
+        (RangeDefect::OneElementBound, "bound that is not a scalar"),
+        (RangeDefect::VectorResult, "result that is not a scalar"),
+        (RangeDefect::OneElementResult, "result that is not a scalar"),
+        (RangeDefect::Variant, "unsupported variant"),
+        (RangeDefect::BackwardArity, "wrong number of inputs"),
+        (
+            RangeDefect::BackwardEmptySavedBound,
+            "bound that is not a scalar",
+        ),
+        (
+            RangeDefect::BackwardOneElementSavedBound,
+            "bound that is not a scalar",
+        ),
+        (RangeDefect::BackwardNoResultPair, "wrong number of inputs"),
+        (
+            RangeDefect::BackwardOneElementResult,
+            "result that is not a scalar",
+        ),
+    ] {
+        let dot = defect == RangeDefect::Variant;
+        let slr = ranged_site(defect, dot).serialize(&offsets());
+        let (code, msg) = crate::slr1::decode(&slr).expect_err(want);
+        assert_eq!(code, crate::ERR_BAD_IR, "{want}: {msg}");
+        assert!(msg.contains(want), "{want}: got {msg}");
+    }
+}
 
 #[test]
 fn non_core_ops_rejected_at_decode() {

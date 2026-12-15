@@ -116,6 +116,8 @@ class Executor {
     reduce_context_ = context;
   }
   int64_t n_grad_evals() const { return n_grad_evals_; }
+  // Whether the last run ran generated code (StanLirRunner::engine).
+  bool runs_native() const;
 
  private:
   void bind_();

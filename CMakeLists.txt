@@ -1813,6 +1813,8 @@ endif()
 stanli_embed_stanc(test_stanlir_wasm_emit)
 # The end-to-end cases of pass_sink_target_add_twosum compile Stan source.
 stanli_embed_stanc(test_stanlir_passes)
+# runtime_range_dot_source compiles Stan source.
+stanli_embed_stanc(test_stanlir_lower)
 # Pure StanLIR IR unit test: links stanli_ir without heavy Stan Math kernels,
 # SUNDIALS, MIR fixtures or the Stan Math test PCH.
 add_executable(test_stanlir_stage tests/test_stanlir_stage.cpp)
@@ -2291,6 +2293,12 @@ if(Python3_Interpreter_FOUND)
   # committed artifact makes this run without a CmdStan checkout;
   # tools/verify_sample.py --corpus signatures refreshes it when coverage
   # moves.
+  set(STANLI_SIGNATURE_TIMEOUT_ARGS "")
+  if(STANLI_SANITIZE)
+    # Match the sanitizer job's ctest --timeout 600 ceiling with headroom for
+    # large stdlib-inlined density signature models under ASan -O1 -g1.
+    set(STANLI_SIGNATURE_TIMEOUT_ARGS --timeout 580)
+  endif()
   foreach(STANLI_SIGNATURE_MODEL IN LISTS STANLI_BUILTIN_SIGNATURE_MODELS
           STANLI_DENSITY_SIGNATURE_MODELS)
     get_filename_component(STANLI_SIGNATURE_STEM
@@ -2300,6 +2308,7 @@ if(Python3_Interpreter_FOUND)
              COMMAND ${Python3_EXECUTABLE} tools/verify_refs.py
                      --corpus signatures --check $<TARGET_FILE:stanli_check>
                      --model ${STANLI_SIGNATURE_STEM}
+                     ${STANLI_SIGNATURE_TIMEOUT_ARGS}
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(${STANLI_SIGNATURE_TEST} PROPERTIES
       LABELS "signature_refs")

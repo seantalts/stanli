@@ -161,6 +161,10 @@ double Executor::forward() {
   return lp_;
 }
 
+bool Executor::runs_native() const {
+  return runner_->engine() == ir::Engine::Native;
+}
+
 double Executor::gradient(double* grad_out) {
   if (model_->forward_only)
     throw std::logic_error("a forward-only program has no gradient");
