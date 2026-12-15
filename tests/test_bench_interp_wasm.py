@@ -159,7 +159,7 @@ class BenchInterpWasmTest(unittest.TestCase):
                      "import sys, time; sys.stderr.write('partial stderr\\n'); "
                      "sys.stderr.flush(); time.sleep(5)"],
                     context="my_model [timeout test]",
-                    timeout=0.1,
+                    timeout=0.5,
                 )
             msg3 = str(ctx3.exception)
             self.assertIn("my_model [timeout test]", msg3)
