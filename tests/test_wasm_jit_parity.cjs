@@ -512,10 +512,12 @@ async function checkTrapBoundary(model, mir, want, failures) {
   const inst = await newInstance("simd128");
   const trapExports = new REAL.Instance(new REAL.Module(trapModuleBytes()), {}).exports;
   let swapped = 0;
+  // A child module exports only the entry points of its program: a model
+  // body's gradient is one joint function, so its module exports
+  // run_fwd_bwd and none of run_forward, run_backward or run_plain.
   WebAssembly.Instance = function (mod, imports) {
     const real = new REAL.Instance(mod, imports);
-    if (typeof real.exports.run_forward !== "function" &&
-        typeof real.exports.run_plain !== "function")
+    if (!Object.keys(trapExports).some((k) => typeof real.exports[k] === "function"))
       return real;
     ++swapped;
     return { exports: trapExports };
