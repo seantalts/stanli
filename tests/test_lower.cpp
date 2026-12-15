@@ -9210,16 +9210,18 @@ int main() {
     reference += 1.7 * stan::math::quad_form_sym(dmat, dvec);
     reference += 0.3 * stan::math::quad_form_sym(dmat, v);
     reference.grad();
-    expect_eq("quad form sym lp", lp, reference.val());
+    // Small-matrix inlining reassociates the 3x3 and 3x2 dot products relative
+    // to Eigen's reduction order (observed up to 3 ULP).
+    expect_ulp("quad form sym lp", lp, reference.val(), 4);
     for (int i = 0; i < 9; ++i)
-      expect_eq("quad form sym da " + std::to_string(i), gradient[i],
-                a.data()[i].adj());
+      expect_ulp("quad form sym da " + std::to_string(i), gradient[i],
+                 a.data()[i].adj(), 4);
     for (int i = 0; i < 6; ++i)
-      expect_eq("quad form sym db " + std::to_string(i), gradient[9 + i],
-                b.data()[i].adj());
+      expect_ulp("quad form sym db " + std::to_string(i), gradient[9 + i],
+                 b.data()[i].adj(), 4);
     for (int i = 0; i < 3; ++i)
-      expect_eq("quad form sym dv " + std::to_string(i), gradient[15 + i],
-                v.data()[i].adj());
+      expect_ulp("quad form sym dv " + std::to_string(i), gradient[15 + i],
+                 v.data()[i].adj(), 4);
     stan::math::recover_memory();
   }
 
