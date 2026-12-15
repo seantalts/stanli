@@ -2092,18 +2092,51 @@ jobs:
             ctest --test-dir build-rel --timeout 600 --parallel 4 --output-on-failure
             exit
           fi
-          # The native ctest ends its lines with CRLF.
-          count() {
-            ctest --test-dir build-rel --timeout 600 -N "$@" | tr -d '\r' |
-              sed -n 's/^Total Tests: //p'
+          # Check the two label filters against the configured test list:
+          # -L selects exactly the 10 smoke signature models, and the two
+          # runs together leave out exactly the other 64 signature models
+          # and no other test.
+          show() {
+            ctest --test-dir build-rel --timeout 600 --show-only=json-v1 "$@"
           }
-          smoke=$(count -L '^signature_refs_smoke$')
-          signatures=$(count -L '^signature_refs$')
-          rest=$(count -LE '^signature_refs$')
-          echo "Pull request: $rest tests outside signature_refs, and $smoke of the $signatures signature_refs models (label signature_refs_smoke)."
+          show > build-rel/ctest-all.json
+          show -L '^signature_refs_smoke$' > build-rel/ctest-smoke.json
+          show -LE '^signature_refs$' > build-rel/ctest-rest.json
+          python3 -c '
+          import json, sys
+
+          def tests(path):
+              with open(path, encoding="utf-8") as f:
+                  inventory = json.load(f)["tests"]
+              return {t["name"]: next((p["value"] for p in t.get("properties", [])
+                                       if p["name"] == "LABELS"), [])
+                      for t in inventory}
+
+          every, smoke, rest = (tests(path) for path in sys.argv[1:])
+          signatures = {n for n in every if n.startswith("signature_refs_")}
+          expected = {n for n in signatures if "signature_refs_smoke" in every[n]}
+          omitted = set(every) - set(smoke) - set(rest)
+          problems = []
+          if len(expected) != 10:
+              problems.append(f"{len(expected)} signature models carry signature_refs_smoke, not 10")
+          if set(smoke) != expected:
+              problems.append("-L selects " + ", ".join(sorted(set(smoke) ^ expected))
+                              + " wrongly")
+          if set(smoke) & set(rest):
+              problems.append("both runs select " + ", ".join(sorted(set(smoke) & set(rest))))
+          if omitted != signatures - expected or len(omitted) != 64:
+              problems.append("the runs leave out " + ", ".join(sorted(omitted ^ (signatures - expected)))
+                              + f" wrongly ({len(omitted)} left out, not 64)")
+          if not rest:
+              problems.append("-LE selects no tests")
+          for problem in problems:
+              print("error:", problem, file=sys.stderr)
+          if problems:
+              sys.exit(1)
+          print(f"Pull request: {len(rest)} tests outside signature_refs, and {len(smoke)} of the "
+                f"{len(signatures)} signature_refs models (label signature_refs_smoke).")
+          ' build-rel/ctest-all.json build-rel/ctest-smoke.json build-rel/ctest-rest.json
           echo "The other signature_refs models run in the manylinux build and on win_amd64 after merge."
-          test "$smoke" = 10
-          test "$rest" -gt 0
           # The smoke subset runs first, so that LastTest.log, which the next
           # step reads, holds the larger run.
           status=0

@@ -318,39 +318,62 @@ class CiPolicyTest(unittest.TestCase):
         self.assertLessEqual(smoke, set(models))
         self.assertEqual(len(set(models) - smoke), 64)
 
-    def run_windows_tests(self, event, fail=""):
+    def run_windows_tests(self, event, fail="", labels=None):
         """Run the win_amd64 Tests step with a fake ctest, which ends its
         lines with CRLF like the native one; return its status and the ctest
-        calls that ran tests."""
+        calls that ran tests. The fake test list holds the 74 signature
+        models and 300 other tests. labels maps a test name to extra labels
+        for it."""
         step = self.step("windows", "Tests")
-        smoke = len(self.signature_smoke_models())
+        smoke = set(self.signature_smoke_models())
+        inventory = {f"signature_refs_{stem}":
+                     ["signature_refs"] + (["signature_refs_smoke"] if stem in smoke else [])
+                     for stem in self.signature_manifests()}
+        inventory["test_cmdstan_replay"] = ["cmdstan"]
+        inventory.update({f"test_other_{i}": [] for i in range(299)})
+        for name, extra in (labels or {}).items():
+            inventory[name] = inventory[name] + extra
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp) / "bin"
             bin_dir.mkdir()
+            (Path(tmp) / "build-rel").mkdir()
             log = Path(tmp) / "calls"
+            tests = Path(tmp) / "tests.json"
+            tests.write_text(json.dumps(inventory))
             (bin_dir / "cygpath").write_text("#!/bin/sh\necho /nonexistent\n")
-            (bin_dir / "ctest").write_text(f"""#!/bin/sh
-case " $* " in
-  *" -N "*)
-    case " $* " in
-      *" -L ^signature_refs_smoke$ "*) n={smoke} ;;
-      *" -L ^signature_refs$ "*) n=74 ;;
-      *" -LE ^signature_refs$ "*) n=300 ;;
-      *) n=374 ;;
-    esac
-    printf 'Total Tests: %s\r\n' "$n"; exit 0 ;;
-esac
-echo "$*" >> "{log}"
-case " $* " in *" $FAIL "*) exit 8 ;; esac
+            (bin_dir / "ctest").write_text(f"""#!{sys.executable}
+import json, re, sys
+args = sys.argv[1:]
+if "--show-only=json-v1" not in args:
+    with open({str(log)!r}, "a") as f:
+        f.write(" ".join(args) + "\\n")
+    sys.exit(8 if any(arg == {fail!r} for arg in args) else 0)
+with open({str(tests)!r}) as f:
+    inventory = json.load(f)
+selected = []
+for name, labels in inventory.items():
+    if "-L" in args and not any(re.search(args[args.index("-L") + 1], label)
+                                for label in labels):
+        continue
+    if "-LE" in args and any(re.search(args[args.index("-LE") + 1], label)
+                             for label in labels):
+        continue
+    test = {{"name": name, "command": ["run", name], "properties": []}}
+    if labels:
+        test["properties"].append({{"name": "LABELS", "value": labels}})
+    selected.append(test)
+out = json.dumps({{"kind": "ctestInfo", "version": {{"major": 1, "minor": 0}},
+                  "tests": selected}}, indent=2)
+sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
 """)
             for tool in ("ctest", "cygpath"):
                 (bin_dir / tool).chmod(0o755)
             env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
-                       USERPROFILE=tmp, FAIL=fail or "no-such-argument")
+                       USERPROFILE=tmp)
             env.update({name: "true" if expression(value, {"github.event_name": event})
                         else "false" for name, value in step["env"].items()})
             result = subprocess.run([self.bash, "-e", "-o", "pipefail", "-c", step["run"]],
-                                    env=env, capture_output=True, text=True)
+                                    env=env, capture_output=True, text=True, cwd=tmp)
             calls = log.read_text().splitlines() if log.exists() else []
         return result, calls
 
@@ -381,6 +404,28 @@ case " $* " in *" $FAIL "*) exit 8 ;; esac
                 result, calls = self.run_windows_tests("pull_request", fail=label)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(len(calls), 2)
+
+        # The step checks the configured test list before it runs anything.
+        # A signature_refs label on another test would drop that test from
+        # the pull request run, and a smoke label on it would add it to the
+        # smoke run. Labels that only contain the text are harmless.
+        smoke = sorted(self.signature_smoke_models())
+        for name, extra, ok in (
+                ("test_cmdstan_replay", ["signature_refs"], False),
+                ("test_cmdstan_replay", ["signature_refs_smoke"], False),
+                ("test_cmdstan_replay", ["signature_refs_extra"], True),
+                ("test_cmdstan_replay", ["not_signature_refs"], True),
+                (f"signature_refs_{smoke[0]}", ["signature_refs_smoke_slow"], True)):
+            with self.subTest(test=name, label=extra):
+                result, calls = self.run_windows_tests("pull_request",
+                                                       labels={name: extra})
+                if ok:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(len(calls), 2)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("test_cmdstan_replay", result.stderr)
+                    self.assertEqual(calls, [])
 
         # The manylinux build runs every signature model on pull requests too.
         run = self.step("build", "Tests")["run"]
