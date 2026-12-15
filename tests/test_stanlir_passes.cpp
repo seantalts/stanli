@@ -21,6 +21,7 @@
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include "../runtime/src/stanlir_passes_internal.hpp"
+#include <stan/math.hpp>
 #ifdef STANLI_EMBED_STANC
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
@@ -14418,6 +14419,206 @@ void test_inline_value_returning_vec_stdlib() {
   }
 }
 
+// Elementwise bernoulli_lpmf after pass_inline_stdlib_densities, held to
+// Stan Math instead of to the program before the pass. pass_reroll_densities
+// makes an elementwise call from a loop of scalar calls, so the reference is
+// one scalar Stan Math call per lane, summed in lane order: the value, the
+// gradient and the first error message must all match it.
+struct StanBernoulli {
+  bool threw = false;
+  std::string error;
+  double lp = 0;
+  std::vector<double> grad;
+};
+
+template <bool Propto>
+StanBernoulli stan_bernoulli_lanes(const std::vector<int32_t>& y,
+                                   const std::vector<double>& p) {
+  using stan::math::var;
+  StanBernoulli o;
+  o.grad.assign(p.size(), 0.0);
+  try {
+    std::vector<var> pv(p.begin(), p.end());
+    var total = 0.0;
+    for (size_t i = 0; i < y.size(); ++i)
+      total += stan::math::bernoulli_lpmf<Propto>((int)y[i],
+                                                  pv[p.size() == 1 ? 0 : i]);
+    total.grad();
+    o.lp = total.val();
+    for (size_t k = 0; k < p.size(); ++k) o.grad[k] = pv[k].adj();
+  } catch (const std::exception& e) {
+    o.threw = true;
+    o.error = e.what();
+  }
+  stan::math::recover_memory();
+  return o;
+}
+
+StanBernoulli stan_bernoulli_lanes(bool propto, const std::vector<int32_t>& y,
+                                   const std::vector<double>& p) {
+  return propto ? stan_bernoulli_lanes<true>(y, p)
+                : stan_bernoulli_lanes<false>(y, p);
+}
+
+// target += sum(bernoulli_lpmf elementwise(y | p)), with p a parameter of
+// length p_len (1 broadcasts p to every lane).
+Prog build_elementwise_bernoulli(const std::vector<int32_t>& y, int64_t p_len,
+                                 bool propto) {
+  const int64_t n = (int64_t)y.size();
+  return build([&](Builder& b) {
+    const ValueId p =
+        b.param(p_len == 1 ? Type::scalar() : Type::vec(p_len), true, true);
+    KernelSite site;
+    if (!bind_kernel_site(OP_BERNOULLI_LPMF,
+                          DensityMode{1, true, propto}.byte(), {p_len}, n, y,
+                          nullptr, &site))
+      throw std::logic_error("missing elementwise bernoulli_lpmf");
+    site.adjoint_mask = 1u;
+    const uint32_t sid = b.add_site(site);
+    const ValueId ev = b.call_kernel(sid, {p}, {Type::vec(n)})[0];
+    b.target_add(b.reduce(ReduceOp::Sum, ev));
+  });
+}
+
+// The inlined program, interpreted and native, against Stan Math at each
+// point.
+void check_bernoulli_against_stan(const std::string& name,
+                                  const std::vector<int32_t>& y, int64_t p_len,
+                                  bool propto,
+                                  const std::vector<std::vector<double>>& pts) {
+  const Prog before = build_elementwise_bernoulli(y, p_len, propto);
+  Prog after = before;
+  expect_count(name + " inlined",
+               pass_inline_stdlib_densities(after.m, after.fn, PassOptions{}),
+               1);
+  expect_count(name + " CallKernel removed", count(after, OpKind::CallKernel),
+               0);
+  for (bool jit : {false, true}) {
+    bool ran = false;
+    auto compiled = compile(after, jit, &ran);
+    if (jit && jit_available()) expect_true(name + " runs generated code", ran);
+    for (size_t k = 0; k < pts.size(); ++k) {
+      const std::string at =
+          name + (jit ? " jit" : " interp") + " point " + std::to_string(k);
+      const StanBernoulli want = stan_bernoulli_lanes(propto, y, pts[k]);
+      const Outcome got = evaluate(*compiled, pts[k]);
+      expect_true(at + " throws as Stan does", got.threw == want.threw);
+      expect_true(at + " double throws as Stan does",
+                  got.threw_double == want.threw);
+      if (want.threw) {
+        if (got.error.find(want.error) == std::string::npos ||
+            got.error_double.find(want.error) == std::string::npos) {
+          ++failures;
+          std::printf("FAIL %s error: '%s' / '%s', want '%s'\n", at.c_str(),
+                      got.error.c_str(), got.error_double.c_str(),
+                      want.error.c_str());
+        }
+        continue;
+      }
+      if (got.threw || got.threw_double) {
+        std::printf("note: %s: %s / %s\n", at.c_str(), got.error.c_str(),
+                    got.error_double.c_str());
+        continue;
+      }
+      expect_match(at + " lp", got.lp, want.lp, 1e-12);
+      expect_match(at + " lp_double", got.lp_double, want.lp, 1e-12);
+      if (std::isinf(want.lp))
+        expect_true(at + " lp is -inf",
+                    got.lp == -kInf && got.lp_double == -kInf);
+      for (size_t i = 0; i < want.grad.size(); ++i)
+        expect_match(at + " grad[" + std::to_string(i) + "]", got.grad[i],
+                     want.grad[i], 1e-12);
+    }
+  }
+}
+
+void test_inline_elementwise_bernoulli_stan_oracle() {
+  constexpr int N = 64;
+  // Mixed outcomes. Lanes 0-3 hold the endpoint cases: p[0] = 0 with y = 0
+  // and p[1] = 1 with y = 1 are finite; p[2] = 0 with y = 1 and p[3] = 1
+  // with y = 0 are -inf (point 1 only).
+  std::vector<int32_t> y(N);
+  for (int i = 0; i < N; ++i) y[(size_t)i] = (i % 3 == 0) ? 1 : 0;
+  y[0] = 0;
+  y[1] = 1;
+  y[2] = 1;
+  y[3] = 0;
+  std::vector<double> interior(N);
+  for (int i = 0; i < N; ++i)
+    interior[(size_t)i] = 0.05 + 0.9 * ((double)i / (N - 1));
+  std::vector<double> endpoints = interior;
+  endpoints[0] = 0.0;
+  endpoints[1] = 1.0;
+  std::vector<double> neg_inf = endpoints;
+  neg_inf[2] = 0.0;
+  neg_inf[3] = 1.0;
+
+  // The -inf points are -inf in Stan Math too, so the checks above pin them.
+  for (bool propto : {false, true}) {
+    expect_true("stan elem bernoulli oracle: vec p endpoints are -inf",
+                stan_bernoulli_lanes(propto, y, neg_inf).lp == -kInf);
+    expect_true("stan elem bernoulli oracle: scalar p = 0 is -inf",
+                stan_bernoulli_lanes(propto, y, {0.0}).lp == -kInf);
+    expect_true("stan elem bernoulli oracle: scalar p = 1 is -inf",
+                stan_bernoulli_lanes(propto, y, {1.0}).lp == -kInf);
+  }
+
+  const std::vector<int32_t> zeros(N, 0), ones(N, 1);
+  for (bool propto : {false, true}) {
+    const std::string pt = propto ? " propto" : "";
+    check_bernoulli_against_stan("stan elem bernoulli N=64 vec p" + pt, y, N,
+                                 propto, {interior, endpoints, neg_inf});
+    // Broadcast: one p for all 64 lanes, interior and at both endpoints
+    // (mixed y makes both endpoints -inf).
+    check_bernoulli_against_stan("stan elem bernoulli N=64 scalar p" + pt, y, 1,
+                                 propto, {{0.3}, {0.0}, {1.0}});
+    check_bernoulli_against_stan("stan elem bernoulli N=64 y=0 scalar p" + pt,
+                                 zeros, 1, propto, {{0.0}, {0.4}, {1.0}});
+    check_bernoulli_against_stan("stan elem bernoulli N=64 y=1 scalar p" + pt,
+                                 ones, 1, propto, {{1.0}, {0.4}, {0.0}});
+  }
+
+  // Both y and p invalid. Each lane checks y before p, and the lanes run in
+  // order, so the first lane with either error names it: y[10] = 2 wins
+  // over p[10] = 1.5 or NaN, and over a bad p in a later lane, but a bad p
+  // in an earlier lane wins over it.
+  std::vector<int32_t> y_bad = y;
+  y_bad[10] = 2;
+  std::vector<double> same_lane = interior, same_lane_nan = interior,
+                      p_later = interior, p_earlier = interior;
+  same_lane[10] = 1.5;
+  same_lane_nan[10] = kNaN;
+  p_later[20] = 1.5;
+  p_earlier[4] = 1.5;
+  for (bool propto : {false, true})
+    check_bernoulli_against_stan(
+        std::string("stan elem bernoulli reject") + (propto ? " propto" : ""),
+        y_bad, N, propto,
+        {interior, same_lane, same_lane_nan, p_later, p_earlier});
+  // Pin the messages themselves, so that a change to the oracle's order
+  // cannot hide a change to ours.
+  for (bool jit : {false, true}) {
+    Prog prog = build_elementwise_bernoulli(y_bad, N, false);
+    pass_inline_stdlib_densities(prog.m, prog.fn, PassOptions{});
+    auto compiled = compile(prog, jit);
+    const std::string tag =
+        std::string("stan elem bernoulli reject") + (jit ? " jit" : "");
+    for (const auto* pts : {&same_lane, &same_lane_nan, &p_later}) {
+      const Outcome o = evaluate(*compiled, *pts);
+      expect_true(
+          tag + " y wins: names n",
+          o.threw && o.error.find("n is 2") != std::string::npos &&
+              o.error.find("Probability parameter") == std::string::npos);
+    }
+    const Outcome o = evaluate(*compiled, p_earlier);
+    expect_true(
+        tag + " earlier p wins: names Probability parameter",
+        o.threw &&
+            o.error.find("Probability parameter is 1.5") != std::string::npos &&
+            o.error.find("n is") == std::string::npos);
+  }
+}
+
 void test_grad_densities_codex_r1() {
   // 1. P1 #1: pass_hoist_loop_inv_div must NOT rewrite x / d when the quotient
   //    feeds a comparison / rejection check (e.g. 49.0 / 49.0 == 1.0 vs
@@ -16348,6 +16549,8 @@ int main() {
       {"m5_fuse_elementwise_into_loops", test_m5_fuse_elementwise_into_loops},
       {"inline_value_returning_vec_stdlib",
        test_inline_value_returning_vec_stdlib},
+      {"inline_elementwise_bernoulli_stan_oracle",
+       test_inline_elementwise_bernoulli_stan_oracle},
       {"grad_densities_codex_r1", test_grad_densities_codex_r1},
       {"trackb_compiler_perf", test_trackb_compiler_perf},
       {"poisson_o1_fold", test_poisson_o1_fold},
