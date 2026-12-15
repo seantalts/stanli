@@ -83,8 +83,11 @@ namespace {
 // The threads that row_for would run `plan` on: more than one only with a
 // team, enough work and spare cores.
 int dispatch_threads(const KernelCtx& ctx, const RowPlan& plan) {
+  // A ParForOnly context (spare cores on auto) lends its team to outlined
+  // loops alone.
   if (plan.chunks <= 1 || plan.work_ns < kRowDispatchMinNs ||
-      ctx.eval_state == nullptr || ctx.eval_state->reduce == nullptr)
+      ctx.eval_state == nullptr || ctx.eval_state->reduce == nullptr ||
+      ctx.eval_state->reduce->parfor_only())
     return 1;
   return row_threads(ctx.eval_state->reduce->team().threads());
 }

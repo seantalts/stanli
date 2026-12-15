@@ -8,9 +8,12 @@ chain in two ways:
    top-level `kParallelSafe` `for` reduction loops into parallel chunked
    execution automatically.
 
-Both work from C++, C, Python, R, and `stanli_run`. By default each chain uses
-one thread (`threads_per_chain = 1`). The browser build always runs each chain
-on one thread.
+Both work from C++, C, Python, R, and `stanli_run`. In Python and R each chain
+uses one thread by default (`threads_per_chain = 1`). In C and `stanli_run` the
+default is auto (`STANLI_THREADS_PER_CHAIN_AUTO`, `--threads-per-chain 0`),
+which gives a sampling chain spare cores only for long outlined loops; see
+[Spare cores on auto](#spare-cores-on-auto). The browser build always runs each
+chain on one thread.
 
 ## Using it
 
@@ -35,7 +38,7 @@ fit$model$reduce_sum_fallbacks
 
 Each example runs at most 2 chains concurrently with 4 threads per chain (up to
 8 active threads). `threads_per_chain` includes the chain's own sampling thread
-and must be a positive integer.
+and must be a positive integer, or 0 for auto in C and `stanli_run`.
 
 In Python and R, set `threads_per_chain` when constructing `stanli.Model()` or
 `stanli_model()`; sampling, optimization, approximate methods, and direct
@@ -111,6 +114,31 @@ When `threads_per_chain > 1`, `OP_PAR_FOR` dispatches chunks across the chain's
 worker team (`ParForTeam`); when `threads_per_chain == 1`, it runs the same
 chunks serially in the same order. Idle workers spin briefly (up to 200 us)
 before sleeping so back-to-back gradient evaluations avoid OS wake latency.
+
+### Spare cores on auto
+
+With `threads_per_chain` on auto, the model is built exactly as with 1. When
+sampling starts, each chain gets spare threads only if all of these hold:
+
+- the build has threads (never in WebAssembly);
+- the model has at least one outlined `OP_PAR_FOR` loop (so a model whose
+  loops are all below 200 us of estimated work never builds a team);
+- `STAN_NUM_THREADS` is not set in the environment;
+- the chains that run at once are fewer than the performance cores.
+
+Each chain may then use `performance cores / chains running at once` threads,
+at most 8, so the chains together never use more threads than there are
+cores. Only `OP_PAR_FOR` loops use these threads; `reduce_sum` and row kernels
+run their chunks in order on the chain's own thread. A loop uses the threads
+only after timing its first gradient evaluations on the chain's own thread: two
+runs of generated code (or 16 runs of any kind when no generated code arrives),
+and only if the fastest took at least 200 us. Otherwise the loop stays on the
+chain's thread for the rest of the run and the team's threads never start.
+The timing decides only which thread runs a chunk, never the chunks, so draws
+are the same bits as with `threads_per_chain = 1`.
+
+Set `threads_per_chain = 1` (or `STAN_NUM_THREADS`) to keep every chain on one
+thread, for example when several sampling processes share the machine.
 
 ## Determinism and thread-scoped messages
 

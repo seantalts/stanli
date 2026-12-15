@@ -9,9 +9,11 @@
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_stage.hpp>
 #include <stanli/stanlir_verify.hpp>
+#include <stanli/threading.hpp>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -37,6 +39,10 @@ using ir::Op;
 std::atomic<int64_t> g_forced_parfor_chunks{0};
 std::atomic<int64_t> g_parfor_team_runs{0};
 std::atomic<int64_t> g_parfor_serial_runs{0};
+std::atomic<int64_t> g_parfor_auto_probe_runs{0};
+std::atomic<int64_t> g_parfor_auto_declined_runs{0};
+// ParForCostScope: > 0 replaces the measured loop time on auto chains.
+std::atomic<double> g_parfor_cost_override{0.0};
 
 int64_t env_parfor_chunks() {
   static const int64_t val = []() -> int64_t {
@@ -63,9 +69,45 @@ ParForScope::~ParForScope() {
   g_forced_parfor_chunks.store(previous_, std::memory_order_relaxed);
 }
 
+ParForCostScope::ParForCostScope(double ns)
+    : previous_(g_parfor_cost_override.load(std::memory_order_relaxed)) {
+  g_parfor_cost_override.store(ns, std::memory_order_relaxed);
+}
+
+ParForCostScope::~ParForCostScope() {
+  g_parfor_cost_override.store(previous_, std::memory_order_relaxed);
+}
+
 ParForDispatchCounts parfor_dispatch_counts() {
   return {g_parfor_team_runs.load(std::memory_order_relaxed),
-          g_parfor_serial_runs.load(std::memory_order_relaxed)};
+          g_parfor_serial_runs.load(std::memory_order_relaxed),
+          g_parfor_auto_probe_runs.load(std::memory_order_relaxed),
+          g_parfor_auto_declined_runs.load(std::memory_order_relaxed)};
+}
+
+int auto_threads_per_chain(int concurrent_chains, int performance_cores) {
+  // More threads than this add little: a loop has at most kParForMaxChunks
+  // chunks of about kParForChunkNs each, and every thread keeps its own
+  // runner.
+  constexpr int kMaxThreads = 8;
+#if defined(__EMSCRIPTEN__)
+  (void)concurrent_chains;
+  (void)performance_cores;
+  (void)kMaxThreads;
+  return 1;
+#else
+  if (!thread_safe_build() || concurrent_chains < 1 ||
+      concurrent_chains >= performance_cores)
+    return 1;
+  const int per_chain =
+      std::min(kMaxThreads, performance_cores / concurrent_chains);
+  return per_chain >= 2 ? per_chain : 1;
+#endif
+}
+
+bool stan_num_threads_pinned() {
+  const char* v = std::getenv("STAN_NUM_THREADS");
+  return v != nullptr && *v != '\0';
 }
 
 namespace {
@@ -1159,6 +1201,36 @@ struct ParForState : KernelState {
   bool values_only = false;
   bool ready = false;
 
+  // On an auto chain (a ParForOnly context): whether the site still times
+  // its serial runs, or has chosen the team or the chain's thread for good.
+  enum class AutoGate : uint8_t { Probing, Team, Serial };
+  AutoGate gate = AutoGate::Probing;
+  int probes_native = 0;
+  int probes_any = 0;
+  double best_native_ns = std::numeric_limits<double>::infinity();
+  double best_any_ns = std::numeric_limits<double>::infinity();
+
+  // Records one timed serial run of the whole loop and chooses once there
+  // are enough (kParForAutoProbes, kParForAutoMaxProbes).
+  void record_probe(double ns, bool native) {
+    if (native) {
+      best_native_ns = std::min(best_native_ns, ns);
+      ++probes_native;
+    } else {
+      best_any_ns = std::min(best_any_ns, ns);
+      ++probes_any;
+    }
+    double best = 0.0;
+    if (probes_native >= kParForAutoProbes) {
+      best = best_native_ns;
+    } else if (probes_native + probes_any >= kParForAutoMaxProbes) {
+      best = std::min(best_native_ns, best_any_ns);
+    } else {
+      return;
+    }
+    gate = best >= kParForAutoMinNs ? AutoGate::Team : AutoGate::Serial;
+  }
+
   ParForState(const ParForSpec& s, const KernelShape& shape) : spec(s) {
     if (!spec.program)
       throw std::logic_error("OP_PAR_FOR missing child program");
@@ -1324,11 +1396,38 @@ void parfor_forward(KernelCtx& c) {
   const int64_t forced = active_parfor_override();
   int threads = 1;
   ir::ParForTeam* team = nullptr;
-  if (state.spec.chunks > 1 && c.eval_state != nullptr &&
-      c.eval_state->reduce != nullptr &&
+  // Whether this run times the loop for an auto chain's choice.
+  bool probe = false;
+  ReduceExecutionContext* const context =
+      c.eval_state != nullptr ? c.eval_state->reduce : nullptr;
+  if (state.spec.chunks > 1 && context != nullptr &&
       (state.spec.work_ns >= kParForDispatchMinNs || forced > 0)) {
-    team = &c.eval_state->reduce->team();
-    threads = row_threads(team->threads());
+    using Gate = ParForState::AutoGate;
+    const bool on_auto = context->parfor_only();
+    if (on_auto && state.gate == Gate::Probing) {
+      // Only gradient runs are timed: a values-only run skips the reverse
+      // sweep and would make the loop look cheaper than a sampler sees it.
+      probe = !state.values_only;
+    } else if (on_auto && state.gate == Gate::Serial) {
+      g_parfor_auto_declined_runs.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      // The thread count comes first, so that an auto chain starts its
+      // team's threads only when it will use them.
+      threads = row_threads(context->threads());
+      if (threads > 1) {
+        if (on_auto && !context->team_started()) {
+          try {
+            team = &context->team();
+          } catch (const std::exception&) {
+            // Threads that cannot start leave the chain on its own thread.
+            state.gate = Gate::Serial;
+            threads = 1;
+          }
+        } else {
+          team = &context->team();
+        }
+      }
+    }
   }
 
   if (threads > 1 && team != nullptr) {
@@ -1356,6 +1455,9 @@ void parfor_forward(KernelCtx& c) {
   // Serial path (tpc == 1, no team, or saturated cores): exact same chunk
   // partition, pairwise value sum, and chunk-order gradient accumulation.
   g_parfor_serial_runs.fetch_add(1, std::memory_order_relaxed);
+  if (probe) g_parfor_auto_probe_runs.fetch_add(1, std::memory_order_relaxed);
+  using Clock = std::chrono::steady_clock;
+  const Clock::time_point started = probe ? Clock::now() : Clock::time_point{};
   ParForState::WorkerSlot& w = *state.workers[0];
   for (const auto& b : state.spec.bindings) {
     state.in_data[(size_t)b.input] = c.in[b.input].data;
@@ -1397,6 +1499,18 @@ void parfor_forward(KernelCtx& c) {
   }
   c.out.data[0] =
       ir::parfor_sum(state.chunk_values.data(), state.chunk_values.size());
+  if (probe) {
+    const double forced_ns =
+        g_parfor_cost_override.load(std::memory_order_relaxed);
+    if (forced_ns > 0.0) {
+      state.record_probe(forced_ns, true);
+    } else {
+      const double ns =
+          std::chrono::duration<double, std::nano>(Clock::now() - started)
+              .count();
+      state.record_probe(ns, w.runner->engine() == ir::Engine::Native);
+    }
+  }
   if (state.values_only) return;
   state.ready = true;
 }

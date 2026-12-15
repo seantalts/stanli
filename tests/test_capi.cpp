@@ -2430,16 +2430,113 @@ void test_transformed_data_seed() {
   stanli_model_free(gq_only);
 }
 
+// threads_per_chain on auto (the default) may give chains spare cores for an
+// outlined loop; 1 and STAN_NUM_THREADS opt out. The chunks never depend on
+// the thread count, so all three give the same draws, bit for bit.
+void test_threads_per_chain_auto() {
+  if (!stanli_has_embedded_stanc()) return;
+  const char* code = R"(
+    data {
+      int<lower=1> N;
+      int<lower=1> M;
+      array[N] int<lower=1, upper=M> g;
+      vector[N] y;
+    }
+    parameters { vector[M] a; real<lower=0> s; }
+    model {
+      a ~ normal(0, 1);
+      s ~ lognormal(0, 1);
+      for (n in 1:N) {
+        vector[3] lp;
+        for (k in 1:3) lp[k] = normal_lpdf(y[n] | a[g[n]] * k, s);
+        if (y[n] > 0) target += log_sum_exp(lp);
+        else target += lp[1];
+      }
+    }
+  )";
+  constexpr int N = 3000, M = 7;
+  std::string data = "{\"N\":" + std::to_string(N) +
+                     ",\"M\":" + std::to_string(M) + ",\"g\":[";
+  for (int i = 0; i < N; ++i)
+    data += (i ? "," : "") + std::to_string(1 + (i * 5) % M);
+  data += "],\"y\":[";
+  char buf[64];
+  for (int i = 0; i < N; ++i) {
+    std::snprintf(buf, sizeof buf, "%s%.17g", i ? "," : "",
+                  std::sin(0.37 * i) * 1.5);
+    data += buf;
+  }
+  data += "]}";
+
+  const char* outer = std::getenv("STAN_NUM_THREADS");
+  const std::string saved = outer != nullptr ? outer : "";
+  const bool had = outer != nullptr;
+  const auto sample = [&](int threads_per_chain, const char* stan_num_threads,
+                          std::vector<double>* draws) {
+    if (stan_num_threads != nullptr)
+      test_setenv("STAN_NUM_THREADS", stan_num_threads);
+    else
+      test_unsetenv("STAN_NUM_THREADS");
+    char err[8192]{};
+    stanli_model_opts mopts;
+    stanli_model_opts_init(&mopts);
+    if (threads_per_chain >= 0) mopts.threads_per_chain = threads_per_chain;
+    stanli_model* m = stanli_model_new_from_stan_with_opts(
+        code, data.c_str(), &mopts, err, sizeof err);
+    if (m == nullptr) {
+      expect_true(std::string("auto threads model compiles: ") + err, false);
+      return;
+    }
+    stanli_sample_opts opts;
+    stanli_sample_opts_init(&opts);
+    opts.seed = 4242;
+    opts.chains = 2;
+    opts.warmup = 25;
+    opts.samples = 25;
+    opts.num_threads = 2;
+    draws->assign((size_t)(opts.chains * stanli_n_stored_draws(&opts) *
+                           stanli_n_unconstrained(m)),
+                  0.0);
+    const int rc = stanli_sample_multi_metric(
+        m, &opts, nullptr, 0, draws->data(), nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, err, sizeof err);
+    expect_true(std::string("auto threads sample: ") + err, rc == 0);
+    stanli_model_free(m);
+  };
+  std::vector<double> auto_draws, one_draws, pinned_draws, default_draws;
+  sample(STANLI_THREADS_PER_CHAIN_AUTO, nullptr, &auto_draws);
+  sample(-1, nullptr, &default_draws);  // opts_init's default
+  sample(1, nullptr, &one_draws);
+  sample(STANLI_THREADS_PER_CHAIN_AUTO, "1", &pinned_draws);
+  if (had)
+    test_setenv("STAN_NUM_THREADS", saved.c_str());
+  else
+    test_unsetenv("STAN_NUM_THREADS");
+  const auto same = [](const std::vector<double>& a,
+                       const std::vector<double>& b) {
+    return !a.empty() && a.size() == b.size() &&
+           std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0;
+  };
+  expect_true("auto threads: draws byte-identical to threads_per_chain 1",
+              same(auto_draws, one_draws));
+  expect_true("auto threads: opts_init default is auto",
+              same(default_draws, auto_draws));
+  expect_true("auto threads: STAN_NUM_THREADS=1 draws byte-identical",
+              same(pinned_draws, one_draws));
+}
+
 void test_reduce_sum_threads() {
   // Validate counts before parsing, even without an embedded compiler.
   char err[8192]{};
   stanli_model_opts model_opts;
   stanli_model_opts_init(&model_opts);
-  model_opts.threads_per_chain = 0;
+  expect_true("model options default to auto threads per chain",
+              model_opts.threads_per_chain == STANLI_THREADS_PER_CHAIN_AUTO);
+  model_opts.threads_per_chain = -1;
   auto* invalid =
       stanli_model_new_with_opts("", "{}", &model_opts, err, sizeof err);
   expect_true(
-      "zero within-chain thread count rejected",
+      "negative within-chain thread count rejected",
       invalid == nullptr &&
           std::string(err).find("threads_per_chain") != std::string::npos);
   stanli_model_free(invalid);
@@ -6473,6 +6570,7 @@ int main() {
   test_parallel_blas_option();
   test_source_include_paths();
   test_reduce_sum_threads();
+  test_threads_per_chain_auto();
   test_row_split_threads();
   test_transformed_data_seed();
   expect_interpreter_policy("tests/fixtures/wanames.mir", nullptr);

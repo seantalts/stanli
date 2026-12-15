@@ -10,19 +10,40 @@ namespace stanli {
 // A chain's reduction team is a ParForTeam; the context keeps its public
 // name for the C, Python and R interfaces.
 struct ReduceExecutionContext::Impl {
-  explicit Impl(int threads) : team(threads) {}
-  ir::ParForTeam team;
+  Impl(int n, bool lazy) : threads(n), parfor_only(lazy) {
+    if (n < 1)
+      throw std::invalid_argument(
+          "parallel team thread count must be positive");
+    if (!lazy) team = std::make_unique<ir::ParForTeam>(n);
+  }
+  int threads;
+  bool parfor_only;
+  std::unique_ptr<ir::ParForTeam> team;
 };
 
 ReduceExecutionContext::ReduceExecutionContext(int threads)
-    : impl_(std::make_unique<Impl>(threads)) {}
+    : impl_(std::make_unique<Impl>(threads, false)) {}
+ReduceExecutionContext::ReduceExecutionContext(int threads, ParForOnly)
+    : impl_(std::make_unique<Impl>(threads, true)) {}
 ReduceExecutionContext::~ReduceExecutionContext() = default;
-int ReduceExecutionContext::threads() const { return impl_->team.threads(); }
+int ReduceExecutionContext::threads() const { return impl_->threads; }
+bool ReduceExecutionContext::parfor_only() const { return impl_->parfor_only; }
+bool ReduceExecutionContext::team_started() const {
+  return impl_->team != nullptr;
+}
 void ReduceExecutionContext::run(size_t count, void* state,
                                  void (*work)(void*, size_t)) {
-  impl_->team.run(count, state, work);
+  if (impl_->parfor_only) {
+    ir::parfor(nullptr, count, state, work);
+    return;
+  }
+  team().run(count, state, work);
 }
-ir::ParForTeam& ReduceExecutionContext::team() { return impl_->team; }
+ir::ParForTeam& ReduceExecutionContext::team() {
+  if (!impl_->team)
+    impl_->team = std::make_unique<ir::ParForTeam>(impl_->threads);
+  return *impl_->team;
+}
 
 namespace {
 struct ReductionState : KernelState {
@@ -140,8 +161,11 @@ struct ReductionState : KernelState {
     const int64_t begin = range.first + int64_t(t) * m.tile;
     m.self->merge(m.input, begin, std::min(begin + m.tile, range.second));
   }
+  // A ParForOnly context (spare cores on auto) lends its team to outlined
+  // loops alone: the chunks then run in order on this thread.
   ir::ParForTeam* team() const {
-    return context->eval_state && context->eval_state->reduce
+    return context->eval_state && context->eval_state->reduce &&
+                   !context->eval_state->reduce->parfor_only()
                ? &context->eval_state->reduce->team()
                : nullptr;
   }

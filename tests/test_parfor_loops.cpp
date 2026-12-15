@@ -1,7 +1,9 @@
 // Auto-parallelization of kParallelSafe StanLIR::For loops (issue #757 Part B):
 // static analysis acceptance/refusal, outlining, bit-exact lp/grad across
 // tpc = 1, 2, 4, 8, deterministic lowest-failing-iteration Reject/FatalError,
-// and byte-identical MCMC draws across tpc = 1, 2, 4.
+// and byte-identical MCMC draws across tpc = 1, 2, 4; loop bodies with
+// per-trip scratch, inner loops and branch targets; and the spare-core
+// budget and measured gate of threads_per_chain on auto.
 #include "expect.hpp"
 
 #include <stanli/message_sink.hpp>
@@ -22,6 +24,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -1332,6 +1335,467 @@ void check_parfor_team_message_queue_propagation() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 9. Loop bodies with local scratch, inner loops and TargetAdd in branches
+// ---------------------------------------------------------------------------
+// A trip that builds a scratch vector in an inner loop, sums an inner loop's
+// carried accumulator, and adds to the target in both arms of a branch has
+// no state that crosses trips: it is accepted, outlined, matches the
+// un-outlined loop, and gives the same bits on every thread count and on
+// an auto context. A scratch vector declared outside the loop and carried
+// from trip to trip is refused.
+std::pair<std::shared_ptr<Module>, uint32_t> build_scratch_branch_loop(
+    int64_t n, bool carried_scratch) {
+  auto m = std::make_shared<Module>();
+  m->data_pool.resize((size_t)n);
+  for (int64_t i = 0; i < n; ++i)
+    m->data_pool[(size_t)i] = std::cos(0.41 * double(i));
+  Builder b(*m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId theta = b.param(Type::vec(3), true, true);
+  const ValueId y = b.data(Type::vec((int32_t)n), 0);
+  const ValueId t0 = b.extract(theta, {b.constant_i32(0)});
+  const ValueId t1 = b.extract(theta, {b.constant_i32(1)});
+  const ValueId t2 = b.extract(theta, {b.constant_i32(2)});
+  const ValueId zeros = b.broadcast(b.constant(0.0), Type::vec(4));
+  std::vector<ValueId> outer_init;
+  if (carried_scratch) outer_init.push_back(zeros);
+  b.for_loop(
+      b.constant_i32(0), b.constant_i32((int32_t)(n - 1)), outer_init,
+      [&](ValueId iv, const std::vector<ValueId>& carried) {
+        const ValueId yi = b.extract(y, {iv});
+        // Local scratch: filled element by element in an inner loop.
+        const ValueId start = carried_scratch ? carried[0] : zeros;
+        const ValueId scratch = b.for_loop(
+            b.constant_i32(0), b.constant_i32(3), {start},
+            [&](ValueId k, const std::vector<ValueId>& acc) {
+              const ValueId kf = b.cast(CastOp::ToF64, k);
+              const ValueId v = b.unary(
+                  UnaryOp::Tanh,
+                  b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, kf, t1), yi));
+              return std::vector<ValueId>{b.insert(acc[0], {k}, v)};
+            })[0];
+        // Inner loop with a carried scalar accumulator over the scratch.
+        const ValueId sum = b.for_loop(
+            b.constant_i32(0), b.constant_i32(3), {b.constant(0.0)},
+            [&](ValueId k, const std::vector<ValueId>& acc) {
+              const ValueId e = b.extract(scratch, {k});
+              return std::vector<ValueId>{
+                  b.binary(BinaryOp::Add, acc[0], b.unary(UnaryOp::Square, e))};
+            })[0];
+        const ValueId total =
+            b.binary(BinaryOp::Add, sum, b.reduce(ReduceOp::Sum, scratch));
+        // TargetAdd in both arms of a data-dependent branch.
+        b.if_else(
+            b.cmp(CmpOp::Gt, yi, b.constant(0.0)),
+            [&]() {
+              const ValueId d = b.binary(BinaryOp::Sub, yi, t0);
+              b.target_add(
+                  b.unary(UnaryOp::Neg,
+                          b.binary(BinaryOp::Add, b.unary(UnaryOp::Square, d),
+                                   b.binary(BinaryOp::Mul, t2, total))));
+              return std::vector<ValueId>{};
+            },
+            [&]() {
+              b.target_add(b.unary(
+                  UnaryOp::Neg, b.unary(UnaryOp::Log1pExp,
+                                        b.binary(BinaryOp::Sub, total, t0))));
+              return std::vector<ValueId>{};
+            });
+        if (carried_scratch) return std::vector<ValueId>{scratch};
+        return std::vector<ValueId>{};
+      });
+  b.set_results({});
+  return {std::move(m), fn};
+}
+
+OpId first_top_for(const Module& m, uint32_t fn) {
+  for (OpId oi : m.region(m.functions[fn].body).ops)
+    if (m.op(oi).kind == OpKind::For) return oi;
+  return OpId{};
+}
+
+void check_scratch_inner_loops_and_branches() {
+  constexpr int64_t N = 150;
+  {
+    auto [m, fn] = build_scratch_branch_loop(N, true);
+    const ParForAnalysis a = analyze_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("scratch carried across trips refused", !a.safe);
+    expect_true("scratch carried across trips: reason names carried values",
+                a.reason.find("loop-carried") != std::string::npos);
+    ParForScope force(8);
+    expect_true("scratch carried across trips not outlined",
+                pass_outline_parfor_loops(*m, fn) == 0);
+  }
+
+  const std::vector<double> x = {0.2, -0.45, 0.3};
+  auto [oracle_m, oracle_fn] = build_scratch_branch_loop(N, false);
+  {
+    const ParForAnalysis a = analyze_parfor_loop(
+        *oracle_m, oracle_fn, first_top_for(*oracle_m, oracle_fn));
+    expect_true("per-trip scratch, inner loops and branch targets accepted: " +
+                    a.reason,
+                a.safe && a.trip_count == N);
+    ParForScope disable(-1);
+    expect_true("scratch oracle not outlined",
+                pass_outline_parfor_loops(*oracle_m, oracle_fn) == 0);
+  }
+  auto oracle_prog = compile_high_module(oracle_m, oracle_fn,
+                                         {LiveIn{"theta", 3, true, true}});
+  StanLirRunner oracle(oracle_prog);
+  std::vector<double> oracle_grad(3, 0.0);
+  const double oracle_lp =
+      oracle.gradient(nullptr, x.data(), nullptr, oracle_grad.data());
+
+  auto [m, fn] = build_scratch_branch_loop(N, false);
+  ParForScope force(8);
+  expect_true("per-trip scratch loop outlined",
+              pass_outline_parfor_loops(*m, fn) == 1);
+  auto prog = compile_high_module(m, fn, {LiveIn{"theta", 3, true, true}});
+
+  double ref_lp = 0.0;
+  std::vector<double> ref_grad;
+  const auto compare = [&](const std::string& label, double lp,
+                           const std::vector<double>& g) {
+    expect_true(
+        label + ": lp matches un-outlined loop",
+        std::fabs(lp - oracle_lp) <= 1e-12 * (1 + std::fabs(oracle_lp)));
+    for (size_t k = 0; k < g.size(); ++k)
+      expect_true(label + ": grad matches un-outlined loop",
+                  std::fabs(g[k] - oracle_grad[k]) <=
+                      1e-12 * (1 + std::fabs(oracle_grad[k])));
+    if (ref_grad.empty()) {
+      ref_lp = lp;
+      ref_grad = g;
+      return;
+    }
+    expect_true(label + ": lp bit-identical", bits_equal(lp, ref_lp));
+    for (size_t k = 0; k < g.size(); ++k)
+      expect_true(label + ": grad bit-identical",
+                  bits_equal(g[k], ref_grad[k]));
+  };
+  const std::vector<int> tpcs =
+      thread_safe_build() ? std::vector<int>{1, 2, 4} : std::vector<int>{1};
+  for (int tpc : tpcs) {
+    std::unique_ptr<ReduceExecutionContext> team;
+    if (tpc > 1) team = std::make_unique<ReduceExecutionContext>(tpc);
+    StanLirRunner runner(prog);
+    for (int rep = 0; rep < 3; ++rep) {
+      std::vector<double> g(3, 0.0);
+      const double lp =
+          runner.gradient(team.get(), x.data(), nullptr, g.data());
+      compare("scratch tpc=" + std::to_string(tpc), lp, g);
+    }
+  }
+  if (thread_safe_build()) {
+    ParForCostScope long_loop(1e6);
+    ReduceExecutionContext spare(4, ReduceExecutionContext::ParForOnly{});
+    StanLirRunner runner(prog);
+    for (int rep = 0; rep < 4; ++rep) {
+      std::vector<double> g(3, 0.0);
+      const double lp = runner.gradient(&spare, x.data(), nullptr, g.data());
+      compare("scratch auto", lp, g);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Spare cores on auto: the budget, the measured gate, and the opt-outs
+// ---------------------------------------------------------------------------
+void check_auto_thread_budget() {
+  const bool threads = thread_safe_build();
+#if defined(__EMSCRIPTEN__)
+  const bool native_threads = false;
+#else
+  const bool native_threads = threads;
+#endif
+  const auto expect_budget = [&](int chains, int cores, int want) {
+    const int got = auto_threads_per_chain(chains, cores);
+    expect_true("auto_threads_per_chain(" + std::to_string(chains) + ", " +
+                    std::to_string(cores) + ") = " + std::to_string(got),
+                got == (native_threads ? want : 1));
+  };
+  expect_budget(1, 8, 8);
+  expect_budget(1, 64, 8);  // at most 8 threads per chain
+  expect_budget(4, 16, 4);  // 16 cores over 4 chains
+  expect_budget(4, 10, 2);  // never more than cores in total: 4 * 2 <= 10
+  expect_budget(4, 8, 2);
+  expect_budget(5, 8, 1);   // 8 / 5 leaves no chain two threads
+  expect_budget(8, 8, 1);   // the chains fill the cores
+  expect_budget(12, 8, 1);  // more chains than cores
+  expect_budget(1, 1, 1);
+  expect_budget(0, 8, 1);
+  for (int cores = 1; cores <= 40; ++cores)
+    for (int chains = 1; chains <= 40; ++chains) {
+      const int t = auto_threads_per_chain(chains, cores);
+      if (t < 1 || (t > 1 && (chains * t > cores || chains >= cores)))
+        expect_true("auto budget never oversubscribes the cores", false);
+    }
+
+  // STAN_NUM_THREADS pins the thread count: set to anything non-empty.
+#ifdef _WIN32
+  const auto set_env = [](const char* v) { _putenv_s("STAN_NUM_THREADS", v); };
+  const auto unset_env = [] { _putenv_s("STAN_NUM_THREADS", ""); };
+#else
+  const auto set_env = [](const char* v) { setenv("STAN_NUM_THREADS", v, 1); };
+  const auto unset_env = [] { unsetenv("STAN_NUM_THREADS"); };
+#endif
+  const char* outer = std::getenv("STAN_NUM_THREADS");
+  const std::string saved = outer ? outer : "";
+  const bool had = outer != nullptr;
+  unset_env();
+  expect_true("STAN_NUM_THREADS unset: not pinned", !stan_num_threads_pinned());
+  set_env("1");
+  expect_true("STAN_NUM_THREADS=1 pins", stan_num_threads_pinned());
+  set_env("4");
+  expect_true("STAN_NUM_THREADS=4 pins", stan_num_threads_pinned());
+  if (had)
+    set_env(saved.c_str());
+  else
+    unset_env();
+
+  // A ParForOnly context starts no threads for reduce_sum-style run():
+  // it runs the indices in order on the calling thread.
+  {
+    ReduceExecutionContext spare(4, ReduceExecutionContext::ParForOnly{});
+    expect_true("ParForOnly context reports parfor_only", spare.parfor_only());
+    expect_true("ParForOnly context starts no team when built",
+                !spare.team_started());
+    struct Order {
+      std::vector<size_t> seen;
+      std::thread::id caller;
+      bool other_thread = false;
+    } order{{}, std::this_thread::get_id(), false};
+    spare.run(6, &order, [](void* s, size_t i) {
+      auto& o = *static_cast<Order*>(s);
+      o.seen.push_back(i);
+      if (std::this_thread::get_id() != o.caller) o.other_thread = true;
+    });
+    expect_true("ParForOnly run(): indices in order on the caller",
+                order.seen == std::vector<size_t>({0, 1, 2, 3, 4, 5}) &&
+                    !order.other_thread);
+    expect_true("ParForOnly run() starts no team", !spare.team_started());
+    ReduceExecutionContext plain(1);
+    expect_true("plain context is not parfor_only", !plain.parfor_only());
+  }
+}
+
+// Builds the MCMC-style loop of check_mcmc_byte_identical_draws, outlined
+// into 8 chunks.
+std::shared_ptr<StanLirProgram> gate_program() {
+  constexpr int64_t N = 120;
+  auto m = std::make_shared<Module>();
+  m->data_pool.resize((size_t)N);
+  for (int64_t i = 0; i < N; ++i)
+    m->data_pool[(size_t)i] = std::sin(double(i) * 0.37) * 1.5;
+  Builder b(*m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId theta = b.param(Type::vec(2), true, true);
+  const ValueId y = b.data(Type::vec((int32_t)N), 0);
+  const ValueId t0 = b.extract(theta, {b.constant_i32(0)});
+  const ValueId t1 = b.extract(theta, {b.constant_i32(1)});
+  b.target_add(b.binary(BinaryOp::Mul, b.constant(-0.5),
+                        b.binary(BinaryOp::Add, b.unary(UnaryOp::Square, t0),
+                                 b.unary(UnaryOp::Square, t1))));
+  b.for_loop(b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {},
+             [&](ValueId iv, const std::vector<ValueId>&) {
+               const ValueId yi = b.extract(y, {iv});
+               const ValueId z =
+                   b.binary(BinaryOp::Div, b.binary(BinaryOp::Sub, yi, t0),
+                            b.unary(UnaryOp::Exp, t1));
+               b.target_add(b.binary(BinaryOp::Sub,
+                                     b.binary(BinaryOp::Mul, b.constant(-0.5),
+                                              b.unary(UnaryOp::Square, z)),
+                                     t1));
+               return std::vector<ValueId>{};
+             });
+  b.set_results({});
+  ParForScope force(8);
+  expect_true("gate program outlined", pass_outline_parfor_loops(*m, fn) == 1);
+  return compile_high_module(m, fn, {LiveIn{"theta", 2, true, true}});
+}
+
+void check_auto_measured_gate() {
+  auto prog = gate_program();
+  const std::vector<double> x = {0.3, -0.2};
+  StanLirRunner ref_runner(prog);
+  std::vector<double> ref_grad(2, 0.0);
+  const double ref_lp =
+      ref_runner.gradient(nullptr, x.data(), nullptr, ref_grad.data());
+  // The dispatch rule reads ParForScope at run time too: keep it for the
+  // static work check, as a forced-outlining test needs.
+  ParForScope force(8);
+  const auto run = [&](ReduceExecutionContext* ctx, int evals,
+                       const std::string& label) {
+    StanLirRunner runner(prog);
+    for (int e = 0; e < evals; ++e) {
+      std::vector<double> g(2, 0.0);
+      const double lp = runner.gradient(ctx, x.data(), nullptr, g.data());
+      expect_true(label + ": lp bit-identical", bits_equal(lp, ref_lp));
+      expect_true(
+          label + ": grad bit-identical",
+          bits_equal(g[0], ref_grad[0]) && bits_equal(g[1], ref_grad[1]));
+    }
+    // A values-only run is never timed.
+    runner.set_reduce_context(ctx);
+    expect_true(label + ": values-only lp bit-identical",
+                bits_equal(runner.forward_values(x.data(), nullptr), ref_lp));
+  };
+
+  // A short loop: two timed serial runs, then serial for good, and the
+  // team's threads never start.
+  {
+    ParForCostScope short_loop(1000.0);
+    ReduceExecutionContext spare(4, ReduceExecutionContext::ParForOnly{});
+    const ParForDispatchCounts before = parfor_dispatch_counts();
+    run(&spare, 6, "auto short loop");
+    const ParForDispatchCounts after = parfor_dispatch_counts();
+    expect_true("auto short loop: timed exactly kParForAutoProbes runs",
+                after.auto_probe - before.auto_probe == kParForAutoProbes);
+    expect_true("auto short loop: later gradients declined",
+                after.auto_declined - before.auto_declined ==
+                    6 - kParForAutoProbes + 1);
+    expect_true("auto short loop: never dispatched to a team",
+                after.team == before.team);
+    expect_true("auto short loop: team threads never started",
+                !spare.team_started());
+  }
+
+  // A long loop: two timed serial runs, then the team (when the machine
+  // has cores to spare for this one chain).
+  {
+    ParForCostScope long_loop(1e6);
+    ReduceExecutionContext spare(4, ReduceExecutionContext::ParForOnly{});
+    const ParForDispatchCounts before = parfor_dispatch_counts();
+    run(&spare, 6, "auto long loop");
+    const ParForDispatchCounts after = parfor_dispatch_counts();
+    const bool can_thread = thread_safe_build() && row_threads(4) > 1;
+    expect_true("auto long loop: timed exactly kParForAutoProbes runs",
+                after.auto_probe - before.auto_probe == kParForAutoProbes);
+    expect_true("auto long loop: no declined runs",
+                after.auto_declined == before.auto_declined);
+    expect_true("auto long loop: team runs after the probes",
+                after.team - before.team ==
+                    (can_thread ? 6 - kParForAutoProbes + 1 : 0));
+    expect_true("auto long loop: team started only when it can thread",
+                spare.team_started() == can_thread);
+  }
+
+  // Without generated code a site waits for kParForAutoMaxProbes timed
+  // runs; with the clock (no cost override) it still gives the same bits.
+  {
+    ReduceExecutionContext spare(2, ReduceExecutionContext::ParForOnly{});
+    run(&spare, kParForAutoMaxProbes + 2, "auto measured by the clock");
+  }
+
+  // An explicit team (threads_per_chain > 1) is not gated: it dispatches
+  // from the first gradient, as before.
+  if (thread_safe_build() && row_threads(2) > 1) {
+    ParForCostScope short_loop(1000.0);
+    ReduceExecutionContext team(2);
+    const ParForDispatchCounts before = parfor_dispatch_counts();
+    run(&team, 3, "explicit team");
+    const ParForDispatchCounts after = parfor_dispatch_counts();
+    expect_true("explicit team: every gradient dispatched",
+                after.team - before.team == 3 + 1 &&
+                    after.auto_probe == before.auto_probe);
+  }
+}
+
+// A loop under kParForMinWorkNs is not outlined, so auto gives it nothing:
+// no OP_PAR_FOR runs at all.
+void check_tiny_loop_stays_serial() {
+  auto m = std::make_shared<Module>();
+  m->data_pool = {0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8};
+  Builder b(*m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId mu = b.param(Type::scalar(), true, true);
+  const ValueId y = b.data(Type::vec(8), 0);
+  b.for_loop(b.constant_i32(0), b.constant_i32(7), {},
+             [&](ValueId iv, const std::vector<ValueId>&) {
+               const ValueId d =
+                   b.binary(BinaryOp::Sub, b.extract(y, {iv}), mu);
+               b.target_add(b.unary(UnaryOp::Neg, b.unary(UnaryOp::Square, d)));
+               return std::vector<ValueId>{};
+             });
+  b.set_results({});
+  const ParForAnalysis a = analyze_parfor_loop(*m, fn, first_top_for(*m, fn));
+  expect_true("tiny loop: safe but far below kParForMinWorkNs",
+              a.safe && a.work_ns < kParForMinWorkNs);
+  ParForScope defaults(0);
+  expect_true("tiny loop not outlined by default",
+              pass_outline_parfor_loops(*m, fn) == 0);
+  auto prog = compile_high_module(m, fn, {LiveIn{"mu", 1, true, true}});
+  ReduceExecutionContext spare(4, ReduceExecutionContext::ParForOnly{});
+  StanLirRunner runner(prog);
+  const ParForDispatchCounts before = parfor_dispatch_counts();
+  const double x = 0.25;
+  double g = 0.0;
+  runner.gradient(&spare, &x, nullptr, &g);
+  const ParForDispatchCounts after = parfor_dispatch_counts();
+  expect_true("tiny loop: no OP_PAR_FOR ran",
+              after.team == before.team && after.serial == before.serial);
+  expect_true("tiny loop: no team started", !spare.team_started());
+}
+
+// Two chains sampled at once, each on its own clone and auto context:
+// bit-identical draws to one thread per chain, gated per chain.
+void check_auto_multichain_draws() {
+  auto prog = gate_program();
+  ModelProgram mp;
+  mp.program = prog;
+  mp.slot_lens = {2};
+  NutsConfig cfg;
+  cfg.seed = 777;
+  cfg.chain_id = 1;
+  cfg.warmup = 20;
+  cfg.samples = 20;
+  ParForScope force(8);
+  const auto sample = [&](bool spare_cores, ParForDispatchCounts* delta) {
+    Executor base(mp);
+    auto clones = clone_executors(base, 1);
+    std::vector<Executor*> execs{&base, clones[0].get()};
+    std::vector<std::unique_ptr<ReduceExecutionContext>> contexts;
+    if (spare_cores)
+      for (Executor* e : execs) {
+        contexts.push_back(std::make_unique<ReduceExecutionContext>(
+            2, ReduceExecutionContext::ParForOnly{}));
+        e->set_reduce_context(contexts.back().get());
+      }
+    const ParForDispatchCounts before = parfor_dispatch_counts();
+    auto res = run_nuts_chains(execs, cfg, 2);
+    const ParForDispatchCounts after = parfor_dispatch_counts();
+    *delta = {after.team - before.team, after.serial - before.serial,
+              after.auto_probe - before.auto_probe,
+              after.auto_declined - before.auto_declined};
+    for (Executor* e : execs) e->set_reduce_context(nullptr);
+    return res;
+  };
+  ParForDispatchCounts serial_delta, auto_delta;
+  const auto serial = sample(false, &serial_delta);
+  ParForCostScope long_loop(1e6);
+  const auto spare = sample(true, &auto_delta);
+  expect_true("auto multichain: both runs have 2 chains",
+              serial.size() == 2 && spare.size() == 2);
+  for (size_t c = 0; c < serial.size() && c < spare.size(); ++c) {
+    expect_true("auto multichain: chain ran",
+                serial[c].error.empty() && spare[c].error.empty());
+    bool same = serial[c].draws.size() == spare[c].draws.size();
+    for (size_t s = 0; same && s < serial[c].draws.size(); ++s) {
+      same = serial[c].draws[s].size() == spare[c].draws[s].size();
+      for (size_t j = 0; same && j < serial[c].draws[s].size(); ++j)
+        same = bits_equal(serial[c].draws[s][j], spare[c].draws[s][j]);
+    }
+    expect_true("auto multichain: chain " + std::to_string(c) +
+                    " draws byte-identical to one thread per chain",
+                same);
+  }
+  expect_true("auto multichain: one thread per chain never probes",
+              serial_delta.auto_probe == 0 && serial_delta.team == 0);
+  expect_true("auto multichain: each chain timed its own loop",
+              auto_delta.auto_probe == 2 * kParForAutoProbes);
+}
+
 }  // namespace
 
 int main() {
@@ -1347,5 +1811,10 @@ int main() {
   check_zero_and_mixed_packed_captures();
   check_concurrent_clones();
   check_parfor_team_message_queue_propagation();
+  check_scratch_inner_loops_and_branches();
+  check_auto_thread_budget();
+  check_auto_measured_gate();
+  check_tiny_loop_stays_serial();
+  check_auto_multichain_draws();
   return finish("test_parfor_loops");
 }
