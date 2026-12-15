@@ -1619,13 +1619,25 @@ class Recorder {
 // Adjoint alias classes across Copy and Insert (matching stanlir_ad.cpp's
 // copy_propagate and plan_cells). Every Copy(in0 -> out) and Insert(in0 -> out)
 // unites in0 and out into one class; leaf_uses counts all non-Copy operand uses
-// across the function (including nested regions) plus fn.results.
+// across the function (including nested regions) plus fn.results. The
+// operand uses of each class are stored flat, grouped by root and in op order:
+// the loop passes rebuild this after every rewrite, and one small vector per
+// class made each rebuild cost an allocation per value.
 struct AliasClasses {
+  using Use = std::pair<OpId, int>;
+  struct UseRange {
+    const Use* b;
+    const Use* e;
+    const Use* begin() const { return b; }
+    const Use* end() const { return e; }
+  };
   vector<uint32_t> parent;
   vector<int> leaf_uses;
   vector<uint8_t> in_results;
   vector<uint8_t> req_comp;
-  std::unordered_map<uint32_t, vector<std::pair<OpId, int>>> class_uses;
+  // The uses of root r are use_list[use_start[r] .. use_start[r + 1]).
+  vector<uint32_t> use_start;
+  vector<Use> use_list;
 
   uint32_t find(uint32_t v) const {
     while (parent[v] != v) v = parent[v];
@@ -1637,14 +1649,12 @@ struct AliasClasses {
   bool requires_compensated(ValueId v) const {
     return v.valid() && v.v < req_comp.size() && req_comp[find(v.v)] != 0;
   }
-  const vector<std::pair<OpId, int>>& uses_of_root(uint32_t root) const {
-    static const vector<std::pair<OpId, int>> kEmpty;
-    const auto it = class_uses.find(root);
-    return it != class_uses.end() ? it->second : kEmpty;
+  UseRange uses_of_root(uint32_t root) const {
+    if (root + 1 >= use_start.size()) return {nullptr, nullptr};
+    const Use* base = use_list.data();
+    return {base + use_start[root], base + use_start[root + 1]};
   }
-  const vector<std::pair<OpId, int>>& uses_of(ValueId v) const {
-    return uses_of_root(find(v.v));
-  }
+  UseRange uses_of(ValueId v) const { return uses_of_root(find(v.v)); }
 };
 
 AliasClasses build_alias_classes(const Module& m, uint32_t fn_idx,
@@ -1674,24 +1684,38 @@ AliasClasses build_alias_classes(const Module& m, uint32_t fn_idx,
     ++ac.leaf_uses[root];
     ac.in_results[root] = 1;
   }
-  for (OpId oi : I.ops) {
-    const Op op = m.op(oi);
-    if ((op.flags & kRequiresCompensatedAdjoint) != 0) {
-      for (int o = 0; o < op.n_out; ++o) {
-        const ValueId out_v = m.out(op, o);
-        if (out_v.valid() && out_v.v < nv) ac.req_comp[ac.parent[out_v.v]] = 1;
+  // Calls f(root, oi, k) for every operand use that counts, in op order.
+  const auto for_each_use = [&](auto&& f) {
+    for (OpId oi : I.ops) {
+      const Op op = m.op(oi);
+      for (int k = 0; k < op.n_in; ++k) {
+        if (op.kind == OpKind::Copy && op.n_in == 1 && op.n_out == 1 && k == 0)
+          continue;
+        const ValueId in_v = m.in(op, k);
+        if (!in_v.valid() || in_v.v >= nv) continue;
+        f(ac.parent[in_v.v], oi, k);
       }
     }
-    for (int k = 0; k < op.n_in; ++k) {
-      if (op.kind == OpKind::Copy && op.n_in == 1 && op.n_out == 1 && k == 0)
-        continue;
-      const ValueId in_v = m.in(op, k);
-      if (!in_v.valid() || in_v.v >= nv) continue;
-      const uint32_t root = ac.parent[in_v.v];
-      ++ac.leaf_uses[root];
-      ac.class_uses[root].push_back({oi, k});
+  };
+  for (OpId oi : I.ops) {
+    const Op op = m.op(oi);
+    if ((op.flags & kRequiresCompensatedAdjoint) == 0) continue;
+    for (int o = 0; o < op.n_out; ++o) {
+      const ValueId out_v = m.out(op, o);
+      if (out_v.valid() && out_v.v < nv) ac.req_comp[ac.parent[out_v.v]] = 1;
     }
   }
+  ac.use_start.assign(nv + 1, 0);
+  for_each_use([&](uint32_t root, OpId, int) { ++ac.use_start[root + 1]; });
+  for (size_t r = 0; r < nv; ++r) {
+    ac.leaf_uses[r] += (int)ac.use_start[r + 1];
+    ac.use_start[r + 1] += ac.use_start[r];
+  }
+  ac.use_list.resize(ac.use_start[nv]);
+  vector<uint32_t> fill(ac.use_start.begin(), ac.use_start.end() - 1);
+  for_each_use([&](uint32_t root, OpId oi, int k) {
+    ac.use_list[fill[root]++] = {oi, k};
+  });
   return ac;
 }
 
@@ -2187,7 +2211,8 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
 // Default mode) if any active source element feeds two outputs.
 int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
                      const PassOptions& opt, int64_t* rem_evals,
-                     int64_t* rem_doubles) {
+                     int64_t* rem_doubles,
+                     std::optional<AliasClasses>& alias_cache) {
   if (for_oi.v >= I.op_region.size() || !I.op_region[for_oi.v].valid())
     return 0;
   const Op fo = m.op(for_oi);
@@ -2325,7 +2350,6 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
     const double* p = ev.value(out);
     codes.assign(p, p + len(m, out));
   }
-  const AliasClasses alias = build_alias_classes(m, fn_idx, I);
   vector<int32_t> idx;
   idx.reserve(codes.size());
   vector<uint8_t> used(sources.size(), 0);
@@ -2336,8 +2360,10 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
     size_t s = sources.size() - 1;
     while (offset[s] > e) --s;
     if (I.act(sources[s])) {
+      if (!alias_cache) alias_cache = build_alias_classes(m, fn_idx, I);
       const int64_t elem_off = e - offset[s];
-      if (!seen_active_cells.insert({alias.find(sources[s]), elem_off}).second)
+      if (!seen_active_cells.insert({alias_cache->find(sources[s]), elem_off})
+               .second)
         return 0;
     }
     idx.push_back((int32_t)e);
@@ -2767,7 +2793,7 @@ int loop_data_tables_with_budget(Module& m, uint32_t fn_idx,
         slice_changes += h;
       }
       const int g = gather_copy_loop(m, fn_idx, *it, ensure_I(), opt,
-                                     &rem_evals, &rem_doubles);
+                                     &rem_evals, &rem_doubles, cached_alias);
       if (g) {
         cached_I.reset();
         cached_alias.reset();

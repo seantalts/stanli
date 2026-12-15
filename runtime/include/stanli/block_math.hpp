@@ -70,20 +70,29 @@ inline void run_unary_overlap(const double* in, double* out, int nb, Fn fn) {
 // WASM f64x2). Every unary helper is safe for in-place and shifted overlap.
 // ---------------------------------------------------------------------------
 
-// log and exp of a block's first nb lanes: Eigen's packet functions where
-// they are faster than libm's (NEON; AVX2 builds), branch-free SIMD128
-// polynomials on WASM (Eigen 5.0.1 has no WASM SIMD128 packet math, so its
-// Array::exp/log fall back to scalar musl libm), and libm's otherwise (the
-// SSE2 baseline of x86-64, where Eigen's packet log takes 4 ns an element
-// and glibc's log 2.9). The choice is the build's, so all engines take the
+// exp, log, log1p and log1m of a block's first nb lanes: Eigen's packet
+// functions on NEON and AVX2 builds, and the branch-free polynomials of
+// block_math_prim.hpp (STANLI_BLOCK_POLY) on WASM SIMD128, where Eigen 5.0.1
+// has no packet math and its Array::exp/log fall back to scalar musl libm,
+// and on the SSE2 baseline of x86-64. There, measured per element on an
+// i9-13900K with GCC 13 (64-lane blocks), the polynomials take 2.0 ns for
+// exp (Eigen's packet exp 3.0, glibc 3.2), 2.3 for log (glibc 3.9) and 3.8
+// for log1p of [0, 1] (glibc 5.6); log1m stays with glibc there (see
+// block_log1m_unchecked). The choice is the build's, so all engines take the
 // same one.
+#if defined(__wasm_simd128__) || (defined(__x86_64__) && !defined(__AVX2__))
+#define STANLI_BLOCK_POLY 1
+#else
+#define STANLI_BLOCK_POLY 0
+#endif
+
 STANLI_BLOCK_NOINLINE inline void block_log(const double* in, double* out,
                                             int nb) noexcept {
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_log);
     return;
   }
-#if defined(__wasm_simd128__)
+#if STANLI_BLOCK_POLY
   constexpr double kMinNorm = 2.2250738585072014e-308;
   constexpr double kMaxNorm = 1.7976931348623157e+308;
   int special = 0;
@@ -100,8 +109,6 @@ STANLI_BLOCK_NOINLINE inline void block_log(const double* in, double* out,
       if (!(x >= kMinNorm && x <= kMaxNorm)) out[i] = std::log(x);
     }
   }
-#elif defined(__x86_64__) && !defined(__AVX2__)
-  for (int i = 0; i < nb; ++i) out[i] = std::log(in[i]);
 #else
   if (nb == kB) {
     Eigen::Map<Eigen::Array<double, kB, 1> > y(out);
@@ -119,7 +126,7 @@ STANLI_BLOCK_NOINLINE inline void block_exp(const double* in, double* out,
     detail::run_unary_overlap(in, out, nb, block_exp);
     return;
   }
-#if defined(__wasm_simd128__)
+#if STANLI_BLOCK_POLY
   int special = 0;
   STANLI_LANES
   for (int i = 0; i < nb; ++i) {
@@ -153,24 +160,32 @@ STANLI_BLOCK_NOINLINE inline void block_log1p_unchecked(const double* in,
     detail::run_unary_overlap(in, out, nb, block_log1p_unchecked);
     return;
   }
-#if defined(__wasm_simd128__)
+#if STANLI_BLOCK_POLY
+  // log1p_unit covers [0, 1], the range of log1p(exp(-|z|)) in the logit
+  // densities. A block with a lane outside it computes each lane once, by
+  // log1p_unit or libm: running the vector polynomial over every lane and
+  // libm again over the others costs 7.0 ns an element on x86-64 where
+  // libm alone takes 5.3 (inputs e^U(-4, 4)).
   int special = 0;
-  STANLI_LANES
   for (int i = 0; i < nb; ++i) {
     const double u = in[i];
-    const bool ok = (u >= 0.0) & (u <= 1.0);
-    special |= ok ? 0 : 1;
-    const double r = log1p_unit(ok ? u : 0.0);
-    out[i] = (u == 0.0) ? u : r;
+    special |= ((u >= 0.0) & (u <= 1.0)) ? 0 : 1;
   }
   if (special) [[unlikely]] {
     for (int i = 0; i < nb; ++i) {
       const double u = in[i];
-      if (!(u >= 0.0 && u <= 1.0)) out[i] = std::log1p(u);
+      out[i] = !(u >= 0.0 && u <= 1.0) ? std::log1p(u)
+               : u == 0.0              ? u
+                                       : log1p_unit(u);
     }
+    return;
   }
-#elif defined(__x86_64__) && !defined(__AVX2__)
-  for (int i = 0; i < nb; ++i) out[i] = std::log1p(in[i]);
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double u = in[i];
+    const double r = log1p_unit(u);
+    out[i] = (u == 0.0) ? u : r;
+  }
 #else
   if (nb == kB) {
     Eigen::Map<Eigen::Array<double, kB, 1> > y(out);
@@ -229,7 +244,10 @@ STANLI_BLOCK_NOINLINE inline void block_log1m_unchecked(const double* in,
       if (!(x >= -1.0 && x < 1.0)) out[i] = std::log1p(-x);
     }
   }
-#elif defined(__x86_64__) && !defined(__AVX2__)
+#elif STANLI_BLOCK_POLY
+  // The polynomial evaluates both of its arms (log1p_unit and log_normal with
+  // a division) in every lane: on x86-64 that takes 6.8 ns an element where
+  // glibc's log1p takes 5.7 (x = inv_logit(U(-4, 4))).
   for (int i = 0; i < nb; ++i) out[i] = std::log1p(-in[i]);
 #else
   alignas(64) double neg[kB];
@@ -385,11 +403,8 @@ STANLI_BLOCK_NOINLINE inline void block_inv_logit(const double* in, double* out,
   STANLI_LANES
   for (int i = 0; i < nb; ++i) {
     const double x = in[i];
-    const double a = std::fabs(x);
-    const bool ok = a <= 700.0;
-    special |= ok ? 0 : 1;
-    const double u = exp_normal(ok ? -a : 0.0);
-    out[i] = (x >= 0.0 ? 1.0 : u) / (1.0 + u);
+    special |= std::fabs(x) <= 700.0 ? 0 : 1;
+    out[i] = inv_logit_lane(x);
   }
   if (special) [[unlikely]] {
     for (int i = 0; i < nb; ++i) {
@@ -425,7 +440,7 @@ STANLI_BLOCK_NOINLINE inline void block_erfc_pullback(const double* x,
   if (!any_large) {
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double slope = ex[i] == 0.0 ? -0.0 : -(kTwoOverSqrtPi * ex[i]);
+      const double slope = ex[i] == 0.0 ? -0.0 : -kTwoOverSqrtPi * ex[i];
       acc[i] += seed[i] * slope;
     }
     return;

@@ -16,6 +16,7 @@
 #include <stanli/compile.hpp>
 #include <stanli/execution_report.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/parfor_loop.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/stanlir_runner.hpp>
@@ -102,15 +103,8 @@ std::string json_string(const std::string& s) {
   return o + "\"";
 }
 
-std::string program_text(const char* name, const stanli::ModelProgram& mp) {
+void program_body(std::ostringstream& o, const stanli::ir::StanLirProgram& p) {
   using namespace stanli::ir;
-  std::ostringstream o;
-  o << "program " << name << " forward_only=" << mp.forward_only
-    << " parallel_blas=" << mp.parallel_blas << " slots";
-  for (int64_t n : mp.slot_lens) o << " " << n;
-  o << "\n";
-  if (!mp.program || !mp.program->module) return o.str() + "none\n";
-  const StanLirProgram& p = *mp.program;
   const Module& m = *p.module;
   o << "kind=" << (int)p.kind << " plain=" << p.plain_fn << " wa=" << p.wa_fn
     << " fwd=" << p.ad.fwd_fn << " bwd=" << p.ad.bwd_fn
@@ -153,6 +147,19 @@ std::string program_text(const char* name, const stanli::ModelProgram& mp) {
     o << " out " << site.out_len << " idata";
     for (int32_t v : site.idata) o << " " << v;
     o << "\n";
+    // An outlined loop's child program is part of what was prepared.
+    if (site.opcode == stanli::OP_PAR_FOR && site.udata != nullptr) {
+      const auto& spec =
+          *static_cast<const stanli::ParForSpec*>(site.udata.get());
+      o << "parfor " << k << " lo=" << spec.lo << " hi=" << spec.hi
+        << " chunks=" << spec.chunks;
+      for (const auto& b : spec.bindings)
+        o << " bind(" << b.input << "," << b.offset << "," << b.len << ","
+          << b.at << "," << b.active << "," << b.rows << "," << b.span << ")";
+      o << "\n";
+      if (spec.program && spec.program->module) program_body(o, *spec.program);
+      o << "end parfor " << k << "\n";
+    }
   }
   o << "pool";
   for (double v : m.pool) o << " " << bits(v);
@@ -193,6 +200,16 @@ std::string program_text(const char* name, const stanli::ModelProgram& mp) {
       o << " text=" << json_string(m.messages[k]) << "\n";
     }
   }
+}
+
+std::string program_text(const char* name, const stanli::ModelProgram& mp) {
+  std::ostringstream o;
+  o << "program " << name << " forward_only=" << mp.forward_only
+    << " parallel_blas=" << mp.parallel_blas << " slots";
+  for (int64_t n : mp.slot_lens) o << " " << n;
+  o << "\n";
+  if (!mp.program || !mp.program->module) return o.str() + "none\n";
+  program_body(o, *mp.program);
   return o.str();
 }
 

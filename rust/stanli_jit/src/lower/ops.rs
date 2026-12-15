@@ -193,11 +193,20 @@ impl<'a, 'b> Lower<'a, 'b> {
             op::EXTRACT => {
                 need(1, 1)?;
                 let x = self.m.input(o, 0);
+                let y = self.m.output(o, 0);
                 let at = self.flat_index(oi, o, 1, o.n_in as usize - 1, x)?;
                 let xm = self.vm(x);
                 let v = self.ld(xm, at);
-                let ym = self.vm(self.m.output(o, 0));
-                self.st(ym, Ix::C(0), v);
+                if let Some(&r) = self.facts.table_reads.get(&y) {
+                    // An element of a table of integers: its shadow lets an
+                    // index that it is in range for skip the checks
+                    // (`index_of`).
+                    let s = self.as_i64(v);
+                    self.st_int(y, s, v, r);
+                } else {
+                    let ym = self.vm(y);
+                    self.st(ym, Ix::C(0), v);
+                }
             }
             op::INSERT => self.insert(oi, o)?,
             op::GATHER => {

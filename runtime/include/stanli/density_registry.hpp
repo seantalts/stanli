@@ -237,10 +237,6 @@ struct RuntimeIntDensity {
   std::vector<Argument> arguments;
 };
 
-// Stable log binomial coefficient matching
-// stan::math::binomial_coefficient_log.
-double binomial_coefficient_log_f64(double n, double k);
-
 }  // namespace stanli
 
 #endif

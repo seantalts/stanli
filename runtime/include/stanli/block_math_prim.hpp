@@ -167,6 +167,35 @@ STANLI_BLOCK_ALWAYS_INLINE double madd(double a, double b, double c) noexcept {
 }
 #endif
 
+// Adding kRoundShift (1.5 * 2^52) to a double t with |t| < 2^51 rounds t to
+// the nearest integer k, ties to even, as std::rint does in the default
+// rounding mode. This assumes that default mode, IEEE 754 round to nearest
+// with ties to even, which C++ programs start in and WebAssembly always
+// uses. Under another mode (set with std::fesetround) the sum rounds t in
+// that mode, so |t - k| can exceed 1/2 and the error bounds of exp_normal
+// below do not hold. The sum's bits minus kRoundShift's bits are k as a
+// two's-complement integer, and subtracting kRoundShift gives k as a double
+// exactly. exp_normal and log_normal round and convert this way because SSE2
+// has no packed rint, and neither SSE2 nor AVX2 has a packed conversion
+// between int64 and double: with std::rint and casts, GCC leaves every lane
+// scalar. The results are the same bits as with std::rint and casts (checked
+// on 1.9e8 inputs, near-ties included, with -ffp-contract=off, which the
+// build sets; contracting x * kInvLn2 + kRoundShift into an FMA would pick
+// the other, equally accurate k at some ties).
+inline constexpr double kRoundShift = 6755399441055744.0;
+
+STANLI_BLOCK_ALWAYS_INLINE uint64_t double_bits(double x) noexcept {
+  uint64_t b;
+  std::memcpy(&b, &x, sizeof b);
+  return b;
+}
+
+STANLI_BLOCK_ALWAYS_INLINE double bits_double(uint64_t b) noexcept {
+  double x;
+  std::memcpy(&x, &b, sizeof x);
+  return x;
+}
+
 // exp(x) for |x| <= 700: range reduction by ln(2) + degree-13 Taylor
 // polynomial (truncation r^14 / 14! < 5e-18; <= 2 ULP total error with
 // Estrin evaluation on WASM SIMD128 and <= 1 ULP with Horner + FMA).
@@ -176,7 +205,8 @@ STANLI_BLOCK_ALWAYS_INLINE double exp_normal(double x) noexcept {
   // is exact for |k| < 2^20.
   constexpr double kLn2Hi = 6.93147180369123816490e-01;
   constexpr double kLn2Lo = 1.90821492927058770002e-10;
-  const double k = std::rint(x * kInvLn2);
+  const double shifted = x * kInvLn2 + kRoundShift;
+  const double k = shifted - kRoundShift;
   const double r = (x - k * kLn2Hi) - k * kLn2Lo;
   // Estrin evaluation with madd reduces serial dependency depth from 13 to 4
   // (<= 2 ULP for exp, <= 3 ULP composed with log1p_unit; within k=20).
@@ -194,10 +224,19 @@ STANLI_BLOCK_ALWAYS_INLINE double exp_normal(double x) noexcept {
   const double q47 = madd(r2, p67, p45);
   const double q811 = madd(r2, p1011, p89);
   const double p = madd(r8, madd(r4, p1213, q811), madd(r4, q47, q03));
-  const int64_t bits = (static_cast<int64_t>(k) + 1023) << 52;
-  double scale;
-  std::memcpy(&scale, &bits, sizeof scale);
-  return p * scale;
+  const uint64_t ki = double_bits(shifted) - double_bits(kRoundShift);
+  return p * bits_double((ki + 1023) << 52);
+}
+
+// inv_logit(x) for |x| <= 700 as one lane computes it: exp_normal and one
+// division, <= 4 ULP. Outside that range, and for NaN, the caller uses Stan
+// Math's inv_logit. block_inv_logit and the log1p_exp pullback both use
+// this function, so the interpreter's scalar rule, the JIT's callout and
+// its block path give the same bits.
+STANLI_BLOCK_ALWAYS_INLINE double inv_logit_lane(double x) noexcept {
+  const double a = std::fabs(x);
+  const double u = exp_normal(a <= 700.0 ? -a : 0.0);
+  return (x >= 0.0 ? 1.0 : u) / (1.0 + u);
 }
 
 // fdlibm e_log.c minimax polynomial for positive normal x (<= 1 ULP).
@@ -211,14 +250,11 @@ STANLI_BLOCK_ALWAYS_INLINE double log_normal(double x) noexcept {
   constexpr double Lg5 = 1.818357216161805012e-01;
   constexpr double Lg6 = 1.531383769920937332e-01;
   constexpr double Lg7 = 1.479819860511658591e-01;
-  uint64_t ix;
-  std::memcpy(&ix, &x, sizeof ix);
-  // Reduce m to [sqrt(2)/2, sqrt(2)] without branches.
-  const int64_t k =
-      static_cast<int64_t>((ix + 0x00095f619980c433ULL) >> 52) - 1023;
-  const uint64_t mbits = ix - (static_cast<uint64_t>(k) << 52);
-  double m;
-  std::memcpy(&m, &mbits, sizeof m);
+  const uint64_t ix = double_bits(x);
+  // Reduce m to [sqrt(2)/2, sqrt(2)] without branches. The exponent k is a
+  // two's-complement integer held in a uint64_t; kRoundShift converts it.
+  const uint64_t k = ((ix + 0x00095f619980c433ULL) >> 52) - 1023;
+  const double m = bits_double(ix - (k << 52));
   const double f = m - 1.0;
   const double s = f / (2.0 + f);
   const double z = s * s;
@@ -227,7 +263,7 @@ STANLI_BLOCK_ALWAYS_INLINE double log_normal(double x) noexcept {
   const double t2 = z * (Lg1 + w * (Lg3 + w * (Lg5 + w * Lg7)));
   const double R = t2 + t1;
   const double hfsq = 0.5 * f * f;
-  const double dk = static_cast<double>(k);
+  const double dk = bits_double(double_bits(kRoundShift) + k) - kRoundShift;
   return dk * kLn2Hi - ((hfsq - (s * (hfsq + R) + dk * kLn2Lo)) - f);
 }
 

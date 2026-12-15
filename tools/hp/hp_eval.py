@@ -65,7 +65,7 @@ import traceback
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import contract  # noqa: E402
 import metrics  # noqa: E402
-from common import REPO, compile_mir, load_case, v  # noqa: E402
+from common import REPO, compile_mir, load_case, pinned_stanc, v  # noqa: E402
 from mpmath import mp, mpf  # noqa: E402
 from mpinterp import Interp  # noqa: E402
 from mpvals import StanReject, Unsupported  # noqa: E402
@@ -413,6 +413,13 @@ def main():
     args = ap.parse_args()
     args.points = contract.profile_points(args.point_profile or args.points)
     args.grad_index = [int(x) for x in args.grad_index.split(",") if x]
+    # Check the compiler once, before any model runs, so that a stale stanc3
+    # stops the run with the command that rebuilds it instead of writing an
+    # error JSON for every model.
+    try:
+        pinned_stanc()
+    except RuntimeError as e:
+        sys.exit("hp_eval.py: %s" % e)
     refs, _ = v.replay_refs(v.native_platform(), "clang")
     signal.signal(signal.SIGALRM, alarm)
     tmp = tempfile.mkdtemp()

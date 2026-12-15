@@ -514,6 +514,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 val_slots.insert(v, alloc_tile(&mut self.b));
             }
         }
+        let unchecked_gathers = self.unchecked_table_gathers(body, &stages, &val_slots);
         let mut cell_slots: HashMap<i64, cranelift_codegen::ir::StackSlot> = HashMap::default();
         for &off in &plan.cell_tiles {
             cell_slots.insert(off, alloc_tile(&mut self.b));
@@ -696,7 +697,8 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
 
         // Lower each stage (fused register sub-loops and callout/guard barriers) over cur_bn lanes.
-        self.emit_block_simd_stages(
+        let outer_unchecked = std::mem::replace(&mut self.unchecked_gathers, unchecked_gathers);
+        let emitted = self.emit_block_simd_stages(
             &stages,
             plan,
             arm_ctx.as_ref(),
@@ -712,7 +714,9 @@ impl<'a, 'b> Lower<'a, 'b> {
             cold_replay,
             cur_bn,
             cur_bytes,
-        )?;
+        );
+        self.unchecked_gathers = outer_unchecked;
+        emitted?;
 
         // Flush TargetAdd terms and outer scalar shadow accumulations:
         // canonical 64-lane compensated chunk reduction when FOR_CHUNK_REDUCE
@@ -2472,6 +2476,83 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
     }
 
+    /// The indirect Extract barriers of a SIMD block over `body` whose index
+    /// needs no range or integrality check, given that the index range from
+    /// `SlotFacts::table_reads` fits the gathered base. The index must be a
+    /// tile of this block (in `val_slots`) that an Extract from a Const table
+    /// of integers wrote in an earlier stage that no arm guard skips, and no
+    /// other op or region argument in `body` may write it. Then every lane of
+    /// the tile holds an element of the table for the current trip: the
+    /// stages run over the same lanes, every lane is a real trip (the scalar
+    /// epilogue runs the rest), and a failed read of the table branches to
+    /// cold_replay before the gather runs. An index read from its frame slot
+    /// does not qualify: SLR1 lets the slots of different values overlap, so
+    /// a write through another value can change that slot.
+    fn unchecked_table_gathers(
+        &self,
+        body: u32,
+        stages: &[GuardedStage],
+        val_slots: &HashMap<u32, cranelift_codegen::ir::StackSlot>,
+    ) -> HashSet<u32> {
+        /// Counts the writers in region `r` of each value; false if it could
+        /// not see every region (too deep or out of range), so the counts
+        /// may miss a writer.
+        fn count_writers(m: &Module, r: u32, n: &mut HashMap<u32, u32>, depth: u32) -> bool {
+            if r as usize >= m.regions.len() || depth >= MAX_DEPTH {
+                return false;
+            }
+            for &a in &m.regions[r as usize].args {
+                *n.entry(a).or_insert(0) += 2;
+            }
+            for &oi in &m.regions[r as usize].ops {
+                let Some(o) = m.ops.get(oi as usize) else {
+                    return false;
+                };
+                for k in 0..o.n_out as usize {
+                    *n.entry(m.output(o, k)).or_insert(0) += 1;
+                }
+                for k in 0..o.n_regions as usize {
+                    if !count_writers(m, m.region_of(o, k), n, depth + 1) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        let mut writers: HashMap<u32, u32> = HashMap::default();
+        if !count_writers(self.m, body, &mut writers, 0) {
+            // Every gather keeps its checks.
+            return HashSet::default();
+        }
+        let mut ready: HashSet<u32> = HashSet::default();
+        let mut out: HashSet<u32> = HashSet::default();
+        for gs in stages {
+            let ops: &[u32] = match &gs.kind {
+                SimdStage::Run(run_ops) => run_ops,
+                SimdStage::Barrier(oi) => std::slice::from_ref(oi),
+            };
+            for &oi in ops {
+                let o = &self.m.ops[oi as usize];
+                if o.kind != op::EXTRACT || o.n_in != 2 || o.n_out != 1 {
+                    continue;
+                }
+                let (base, y) = (self.m.input(o, 0), self.m.output(o, 0));
+                if matches!(gs.kind, SimdStage::Barrier(_)) && ready.contains(&self.m.input(o, 1)) {
+                    out.insert(oi);
+                }
+                if gs.guard_mask == 0
+                    && self.facts.consts.contains_key(&base)
+                    && self.facts.table_reads.contains_key(&y)
+                    && writers.get(&y) == Some(&1)
+                    && val_slots.contains_key(&y)
+                {
+                    ready.insert(y);
+                }
+            }
+        }
+        out
+    }
+
     /// Partition body ops into fuseable register runs separated by barriers
     /// (`BLOCK_*` callouts, `CAST_TO_I32`, indirect `EXTRACT`, `CHECK_INDEX`,
     /// reject-only `IF`, `LGAMMA`/`LOG1P_EXP` pullbacks) and uniform-arm guard
@@ -3269,6 +3350,19 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let dst_ptr = self.b.ins().stack_addr(PTR, val_slots[&y], 0);
                 let bm = self.vm(base);
                 let blen = self.len(base);
+                // An index that this block read from a table of data indices
+                // that all lie in [0, blen) needs no check here
+                // (`unchecked_table_gathers`, `SlotFacts::table_reads`).
+                let checked = !(self.unchecked_gathers.contains(&oi)
+                    && self
+                        .facts
+                        .table_reads
+                        .get(&idx)
+                        .is_some_and(|&(lo, hi)| lo >= 0 && hi < blen));
+                #[cfg(test)]
+                if !checked {
+                    UNCHECKED_SIMD_GATHERS.with(|n| n.set(n.get() + 1));
+                }
                 let blen_f = self.fconst(blen as f64);
                 let zero_f = self.fconst(0.0);
                 let (base_p, base_d) = self.addr(bm, Ix::C(0));
@@ -3283,6 +3377,13 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let mut vals = [zero_f; 2];
                     for (k, bo) in [boff, boff1].into_iter().enumerate() {
                         let raw = l.block_simd_load_scalar(idx, bo, plan, val_slots);
+                        if !checked {
+                            let ii = l.b.ins().fcvt_to_sint_sat(I64, raw);
+                            let byte_i = l.b.ins().ishl_imm_s(ii, 3);
+                            let ep = l.b.ins().iadd(base_addr, byte_i);
+                            vals[k] = l.b.ins().load(F64, mem().with_aligned(false), ep, 0);
+                            continue;
+                        }
                         let ge0 = l.b.ins().fcmp(FloatCC::GreaterThanOrEqual, raw, zero_f);
                         let lt_n = l.b.ins().fcmp(FloatCC::LessThan, raw, blen_f);
                         let ok_rng = l.b.ins().band(ge0, lt_n);

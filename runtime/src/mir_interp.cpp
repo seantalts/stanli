@@ -183,6 +183,15 @@ void unchecked_unit_vector(const TransformCall& tr, double* reg) {
 
 }  // namespace
 
+ExpressionLayout new_std_vector_layout(int64_t n) {
+  using Packet = typename Eigen::internal::packet_traits<double>::type;
+  constexpr int64_t packet_size = Eigen::internal::packet_traits<double>::size;
+  if (alignof(Packet) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+    return ExpressionLayout::direct();
+  if (n < packet_size) return ExpressionLayout::scalar();
+  return ExpressionLayout::unknown();
+}
+
 MirInterp::MirInterp(const std::map<std::string, const mir::FunDef*>& funs,
                      std::string where, MirHooks hooks)
     : funs_(funs), where_(std::move(where)), hooks_(std::move(hooks)) {
@@ -3307,12 +3316,29 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
                    : double(-std::numeric_limits<double>::infinity())};
         return r;
       }
-      const ExpressionLayout layout = mir::source_expression_layout(e.args[0]);
+      const int64_t len = static_cast<int64_t>(a.r.size());
+      const ExpressionLayout layout = mir::extrema_layout(e.args[0], len);
       if (layout.kind == ExpressionLayout::Kind::Direct &&
           layout.element_offset != 0) {
         r.r = {extrema_phased(a.r.data(), static_cast<int64_t>(a.r.size()),
                               layout.element_offset,
                               native.kind == mir::ExtremaKind::Max)};
+        return r;
+      }
+      if (mir::allocation_phased(e.args[0], len)) {
+        // Stan Math's result can depend on where the storage lands (a new
+        // std::vector under AVX). Give it only when the ascending order
+        // and every packet phase agree, and otherwise decline, as the
+        // graph lowering does.
+        const std::optional<double> m =
+            extrema_any_phase(a.r.data(), static_cast<int64_t>(a.r.size()),
+                              native.kind == mir::ExtremaKind::Max);
+        if (!m)
+          fail(e.name +
+                   ": the result depends on a packet phase that "
+                   "compile-time evaluation does not know",
+               e.raw);
+        r.r = {*m};
         return r;
       }
       if (!layout.packet_access()) {

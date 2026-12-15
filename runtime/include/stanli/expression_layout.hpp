@@ -45,6 +45,17 @@ struct ExpressionLayout {
   }
 };
 
+// The layout of a new std::vector<double> of `n` elements, such as an
+// array literal or the result of head or sort_asc, as Stan Math reduces it:
+// through an unaligned Eigen Map, whose packets start at the first
+// packet-aligned address. operator new aligns the storage to
+// __STDCPP_DEFAULT_NEW_ALIGNMENT__ only, so that address is known when the
+// packet needs no more alignment than that (direct at offset zero), and does
+// not matter when every possible start leaves fewer than one packet (scalar, in
+// order). Otherwise it depends on where the allocation lands, and the layout is
+// unknown. Defined in mir_interp.cpp, where Eigen's packet type is visible.
+ExpressionLayout new_std_vector_layout(int64_t n);
+
 namespace expression_layout {
 
 // Layout composition is intentionally independent of MIR and graph slots so

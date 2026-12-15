@@ -583,7 +583,6 @@ class Report(unittest.TestCase):
         self.assertEqual(row["rej_parity"], 1)
 
 
-STANC = REPO / "deps" / "stanc3" / "stanc"
 INTERP_MODEL = """
 functions {
   real tri(int n) {
@@ -640,15 +639,9 @@ generated quantities {
 
 
 def interp(model, data):
-    import subprocess
-    import tempfile
+    from common import compile_code
     from mpinterp import Interp
-    from sexp import parse
-    with tempfile.TemporaryDirectory() as tmp:
-        (pathlib.Path(tmp) / "model.stan").write_text(model)
-        out = subprocess.run([str(STANC), "--O0", "--debug-optimized-mir", "model.stan"],
-                             cwd=tmp, capture_output=True, text=True, check=True).stdout
-    return Interp(parse(out), data)
+    return Interp(compile_code(model), data)
 
 
 @unittest.skipUnless(HAVE_MP, "needs mpmath")
@@ -702,7 +695,82 @@ class HpOracleFixes(unittest.TestCase):
     def test_common_paths_are_repo_relative(self):
         import common
         self.assertEqual(common.PDB, REPO / "deps" / "posteriordb" / "posterior_database")
-        self.assertEqual(common.STANC, REPO / "deps" / "stanc3" / "stanc")
+        exe = "stanc.exe" if os.name == "nt" else "stanc"
+        self.assertEqual(common.STANC, REPO / "deps" / "stanc3" / exe)
+        self.assertEqual(common.STANC_RECORD, REPO / "deps" / "stanc3" / "stanc.src")
+        self.assertEqual(common.PIN_KEY, "STANC3_SRC_SHA")
+
+    def test_a_stanc_that_the_pins_do_not_name_is_refused(self):
+        import tempfile
+        import common
+        with tempfile.TemporaryDirectory() as d:
+            stanc, record = pathlib.Path(d) / "stanc", pathlib.Path(d) / "stanc.src"
+            with self.assertRaisesRegex(RuntimeError, "missing"):
+                common.check_stanc(stanc, record, "abc")
+            stanc.write_text("")
+            with self.assertRaisesRegex(RuntimeError, "built from no record"):
+                common.check_stanc(stanc, record, "abc")
+            record.write_text("def\n")
+            with self.assertRaisesRegex(RuntimeError, "built from def, not STANC3_SRC_SHA=abc"):
+                common.check_stanc(stanc, record, "abc")
+            record.write_text("abc\n")
+            self.assertEqual(common.check_stanc(stanc, record, "abc"), stanc)
+
+    def test_the_host_executable_is_chosen_when_both_exist(self):
+        import tempfile
+        import common
+        import toolchain
+        self.addCleanup(common.pinned_stanc.cache_clear)
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            (root / "deps" / "stanc3").mkdir(parents=True)
+            for name in ("stanc", "stanc.exe"):
+                (root / "deps" / "stanc3" / name).write_text("")
+            (root / "deps" / "stanc3" / "stanc.src").write_text("abc\n")
+            for windows, name in ((True, "stanc.exe"), (False, "stanc")):
+                want = root / "deps" / "stanc3" / name
+                self.assertEqual(common.stanc_path(root, windows=windows), want)
+                common.pinned_stanc.cache_clear()
+                with mock.patch.object(common, "REPO", root), \
+                     mock.patch.object(common, "STANC_RECORD", root / "deps" / "stanc3" / "stanc.src"), \
+                     mock.patch.object(common, "_windows", return_value=windows), \
+                     mock.patch.object(toolchain, "pins", return_value={common.PIN_KEY: "abc"}):
+                    self.assertEqual(common.pinned_stanc(), want)
+
+    def test_a_failed_pin_check_stops_before_any_model(self):
+        import tempfile
+        import common
+        import hp_eval
+        import survey
+        import toolchain
+        self.addCleanup(common.pinned_stanc.cache_clear)
+        for mod, argv, worker in ((hp_eval, ["hp_eval.py", "m1", "m2", "--out"], "run_model"),
+                                  (survey, ["survey.py", "--out"], "one")):
+            with tempfile.TemporaryDirectory() as out:
+                common.pinned_stanc.cache_clear()
+                with mock.patch.object(toolchain, "pins",
+                                       return_value={common.PIN_KEY: "not-the-pin"}), \
+                     mock.patch.object(sys, "argv", argv + [out]), \
+                     mock.patch.object(common.v, "replay_refs") as replay, \
+                     mock.patch.object(mod, worker) as run:
+                    with self.assertRaises(SystemExit) as cm:
+                        mod.main()
+                self.assertNotIn(cm.exception.code, (0, None))
+                self.assertIn(common.STANC_FIX, str(cm.exception.code))
+                replay.assert_not_called()
+                run.assert_not_called()
+                self.assertEqual(list(pathlib.Path(out).rglob("*.json")), [])
+
+    def test_compiling_leaves_no_temporary_directory(self):
+        import tempfile
+        from unittest import mock
+        import common
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch.object(tempfile, "tempdir", root):
+                common.compile_code("parameters { real x; } model { x ~ normal(0, 1); }")
+                with self.assertRaisesRegex(RuntimeError, "stanc failed"):
+                    common.compile_code("parameters { real x; } model { x ~ ; }")
+            self.assertEqual(list(pathlib.Path(root).iterdir()), [])
 
     def test_trunc_round_and_log_diff_exp(self):
         mp.dps = 50

@@ -593,6 +593,43 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let d = self.b.ins().fsub(xv, xx);
                 self.b.ins().fdiv(t, d)
             }
+            un::ERFC => {
+                // seed * erfc_slope(x) (optable.hpp), operation for operation:
+                // (-2/sqrt(pi)) * exp(-x^2), with the rounding error e of x^2
+                // put back as exp(-x^2) * (1 - e) for |x| > 2, and -0.0 where
+                // exp(-x^2) underflows.
+                let xx = self.b.ins().fmul(xv, xv);
+                let nxx = self.b.ins().fneg(xx);
+                let ex = self.call_un(fns::EXP, nxx);
+                let k = self.fconst(-std::f64::consts::FRAC_2_SQRT_PI);
+                let near = self.b.ins().fmul(k, ex);
+                let split = self.fconst(134_217_729.0);
+                let c = self.b.ins().fmul(split, xv);
+                let cx = self.b.ins().fsub(c, xv);
+                let xh = self.b.ins().fsub(c, cx);
+                let xl = self.b.ins().fsub(xv, xh);
+                let hh = self.b.ins().fmul(xh, xh);
+                let d = self.b.ins().fsub(hh, xx);
+                let two = self.fconst(2.0);
+                let txh = self.b.ins().fmul(two, xh);
+                let hl = self.b.ins().fmul(txh, xl);
+                let d = self.b.ins().fadd(d, hl);
+                let ll = self.b.ins().fmul(xl, xl);
+                let e = self.b.ins().fadd(d, ll);
+                let one = self.fconst(1.0);
+                let ome = self.b.ins().fsub(one, e);
+                let exe = self.b.ins().fmul(ex, ome);
+                let far = self.b.ins().fmul(k, exe);
+                let ax = self.b.ins().fabs(xv);
+                let two_ = self.fconst(2.0);
+                let is_near = self.b.ins().fcmp(FloatCC::LessThanOrEqual, ax, two_);
+                let slope = self.b.ins().select(is_near, near, far);
+                let zero = self.fconst(0.0);
+                let under = self.b.ins().fcmp(FloatCC::Equal, ex, zero);
+                let nzero = self.fconst(-0.0);
+                let slope = self.b.ins().select(under, nzero, slope);
+                self.b.ins().fmul(t, slope)
+            }
             _ => return None,
         })
     }
@@ -635,11 +672,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         // callout on uncompensated `n >= 4` vectors: computes 64 slopes per C++
         // call into stack scratch and accumulates
         // `c[i] = (ow ? 0 : c[i]) + seed[i] * slope[i]` in `F64X2` pairs.
-        let block_slope_fid = if op_ == un::LOG1P_EXP {
-            None
-        } else {
-            block_callout::adj_unary_slope_fn_id(op_)
-        };
+        let block_slope_fid = block_callout::adj_unary_slope_fn_id(op_);
         if n >= 4
             && n <= i32::MAX as i64
             && self.fold_comp(c).is_none()
@@ -691,8 +724,12 @@ impl<'a, 'b> Lower<'a, 'b> {
                             let sv = l.b.ins().load(F64X2, mem().with_aligned(false), sp_i, 0);
                             let slv = l.b.ins().load(F64X2, mem().with_aligned(true), sl_i, 0);
                             let d = l.b.ins().fmul(sv, slv);
+                            // As in the scalar path: an overwritten cell
+                            // holds 0.0 + term, never -0.0.
                             let out = if ow {
-                                d
+                                let z = l.b.ins().f64const(0.0);
+                                let z = l.b.ins().splat(F64X2, z);
+                                l.b.ins().fadd(z, d)
                             } else {
                                 let cur = l.b.ins().load(F64X2, mem().with_aligned(false), cp_i, 0);
                                 l.b.ins().fadd(cur, d)
@@ -711,7 +748,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                                 .load(F64, mem().with_aligned(true), slope_ptr, last as i32);
                         let d = l.b.ins().fmul(sv, slv);
                         let out = if ow {
-                            d
+                            let z = l.fconst(0.0);
+                            l.b.ins().fadd(z, d)
                         } else {
                             let cur =
                                 l.b.ins()
@@ -769,7 +807,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                 | un::SINH
                 | un::COSH
                 | un::ATAN
-                | un::LOGIT => {
+                | un::LOGIT
+                | un::ERFC => {
                     let yv = if matches!(op_, un::EXP | un::TAN) {
                         l.ld(ym, i)
                     } else {

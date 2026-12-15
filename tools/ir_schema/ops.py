@@ -151,7 +151,7 @@ UNARY_OPS: Tuple[SubOp, ...] = (
     SubOp(16, "Acos", "ACOS", "a", pullback=True, pullback_via_runtime=True),
     SubOp(17, "Lgamma", "LGAMMA", "a", pullback=True, pullback_via_runtime=True),
     SubOp(18, "Erf", "ERF", "a", pullback=True, pullback_via_runtime=True),
-    SubOp(19, "Erfc", "ERFC", "a", pullback=True, pullback_via_runtime=True),
+    SubOp(19, "Erfc", "ERFC", "a", pullback=True),
     SubOp(20, "Floor", "FLOOR"),
     SubOp(21, "Ceil", "CEIL"),
     SubOp(22, "Trunc", "TRUNC"),

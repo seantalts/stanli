@@ -9,6 +9,9 @@
 #include <stanli/mir_interp.hpp>
 #include <stanli/stdlib_mir.hpp>
 
+#include <cstdio>
+#include <string_view>
+
 namespace stdlib_density_test {
 
 void test_weibull_overflow() {
@@ -613,6 +616,266 @@ bool ulp_near(double y, double t, double ulps) {
   if (std::isinf(t) || t == 0.0) return y == t;
   if (!std::isfinite(y) || std::signbit(y) != std::signbit(t)) return false;
   return ulps_from(y, t) <= ulps;
+}
+
+// x, hidden from the compiler so that it calls libm for a reference value
+// rather than folding the call.
+double opaque(double x) {
+  volatile double v = x;
+  return v;
+}
+
+// exp_normal and log_normal round and convert with kRoundShift so that SSE2
+// can run them on two lanes at once; they must give the bits of the
+// std::rint and integer-cast forms that they replaced, ties included. And
+// block_log1p_unchecked gives a lane in [0, 1] the same bits (log1p_unit's)
+// whether or not another lane of its block takes libm's log1p.
+void test_block_poly_bits() {
+  using namespace stanli::block_math;
+  const auto exp_rint = [](double x) {
+    constexpr double kInvLn2 = 1.44269504088896338700e+00;
+    constexpr double kLn2Hi = 6.93147180369123816490e-01;
+    constexpr double kLn2Lo = 1.90821492927058770002e-10;
+    const double k = std::rint(x * kInvLn2);
+    const double r = (x - k * kLn2Hi) - k * kLn2Lo;
+    const double r2 = r * r;
+    const double r4 = r2 * r2;
+    const double r8 = r4 * r4;
+    const double p01 = 1.0 + r;
+    const double p23 = madd(1.0 / 6.0, r, 0.5);
+    const double p45 = madd(1.0 / 120.0, r, 1.0 / 24.0);
+    const double p67 = madd(1.0 / 5040.0, r, 1.0 / 720.0);
+    const double p89 = madd(1.0 / 362880.0, r, 1.0 / 40320.0);
+    const double p1011 = madd(1.0 / 39916800.0, r, 1.0 / 3628800.0);
+    const double p1213 = madd(1.0 / 6227020800.0, r, 1.0 / 479001600.0);
+    const double q03 = madd(r2, p23, p01);
+    const double q47 = madd(r2, p67, p45);
+    const double q811 = madd(r2, p1011, p89);
+    const double p = madd(r8, madd(r4, p1213, q811), madd(r4, q47, q03));
+    const int64_t bits = (static_cast<int64_t>(k) + 1023) << 52;
+    double scale;
+    std::memcpy(&scale, &bits, sizeof scale);
+    return p * scale;
+  };
+  const auto log_cast = [](double x) {
+    constexpr double kLn2Hi = 6.93147180369123816490e-01;
+    constexpr double kLn2Lo = 1.90821492927058770002e-10;
+    constexpr double Lg1 = 6.666666666666735130e-01;
+    constexpr double Lg2 = 3.999999999940941908e-01;
+    constexpr double Lg3 = 2.857142874366239149e-01;
+    constexpr double Lg4 = 2.222219843214978396e-01;
+    constexpr double Lg5 = 1.818357216161805012e-01;
+    constexpr double Lg6 = 1.531383769920937332e-01;
+    constexpr double Lg7 = 1.479819860511658591e-01;
+    uint64_t ix;
+    std::memcpy(&ix, &x, sizeof ix);
+    const int64_t k =
+        static_cast<int64_t>((ix + 0x00095f619980c433ULL) >> 52) - 1023;
+    const uint64_t mbits = ix - (static_cast<uint64_t>(k) << 52);
+    double m;
+    std::memcpy(&m, &mbits, sizeof m);
+    const double f = m - 1.0;
+    const double s = f / (2.0 + f);
+    const double z = s * s;
+    const double w = z * z;
+    const double t1 = w * (Lg2 + w * (Lg4 + w * Lg6));
+    const double t2 = z * (Lg1 + w * (Lg3 + w * (Lg5 + w * Lg7)));
+    const double R = t2 + t1;
+    const double hfsq = 0.5 * f * f;
+    const double dk = static_cast<double>(k);
+    return dk * kLn2Hi - ((hfsq - (s * (hfsq + R) + dk * kLn2Lo)) - f);
+  };
+  const auto same = [](double a, double b) {
+    return std::memcmp(&a, &b, sizeof a) == 0;
+  };
+  // A fixed linear congruential sequence: the same inputs on every platform.
+  uint64_t state = 0x9e3779b97f4a7c15ULL;
+  const auto next = [&state]() {
+    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+    return static_cast<double>(state >> 11) * 0x1.0p-53;  // [0, 1)
+  };
+  int exp_bad = 0, log_bad = 0;
+  for (int t = 0; t < 200000; ++t) {
+    double x = (2.0 * next() - 1.0) * 700.0;
+    if (t % 4 == 0) {
+      // Near a tie of x / ln 2 at a half-integer.
+      const double h = std::floor(x * 1.4426950408889634) + 0.5;
+      x = h / 1.4426950408889634;
+      if (t % 8 == 0) x = std::nextafter(x, 0.0);
+    }
+    exp_bad += !same(exp_normal(x), exp_rint(x));
+    uint64_t b = (state >> 12) | (uint64_t(1 + (state % 2046)) << 52);
+    double y;
+    std::memcpy(&y, &b, sizeof y);  // a positive normal double
+    log_bad += !same(log_normal(y), log_cast(y));
+  }
+  check(exp_bad == 0, "exp_normal bits differ from std::rint's on " +
+                          std::to_string(exp_bad) + " inputs");
+  check(log_bad == 0, "log_normal bits differ from the cast's on " +
+                          std::to_string(log_bad) + " inputs");
+
+  alignas(64) double in[64], all[64], mixed[64];
+  for (int i = 0; i < 64; ++i) in[i] = next();
+  in[5] = -0.0;
+  in[9] = 0.0;
+  in[13] = 1.0;
+  block_log1p_unchecked(in, all, 64);
+  double out_of_range[64];
+  std::memcpy(out_of_range, in, sizeof in);
+  out_of_range[40] = 3.0;
+  block_log1p_unchecked(out_of_range, mixed, 64);
+  for (int i = 0; i < 64; ++i) {
+    const std::string at = " lane " + std::to_string(i);
+    check(ulp_near(all[i], std::log1p(in[i]), 1), "block_log1p_unchecked" + at);
+    if (i != 40)
+      check(same(all[i], mixed[i]), "block_log1p_unchecked mixed block" + at);
+  }
+#if STANLI_BLOCK_POLY
+  // The polynomial build sends a lane outside [0, 1] to libm; the Eigen
+  // build computes every lane with its packet log1p.
+  check(same(mixed[40], std::log1p(opaque(3.0))),
+        "block_log1p_unchecked libm lane");
+#endif
+  check(same(all[5], -0.0) && same(all[9], 0.0), "block_log1p_unchecked zeros");
+}
+
+// Direct tests of the block wrappers block_log, block_exp,
+// block_log1p_unchecked, block_inv_logit and block_log1p_exp on partial and
+// full blocks (nb = 1, 3, 7, 17, 64) whose lanes mix ordinary values, signed
+// zeros, subnormals, and the values on both sides of each libm fallback
+// boundary. Each lane must be within `ulps` ULP of the reference; the lanes
+// past nb must not change. Where a wrapper computes each lane on its own
+// (always for block_inv_logit and block_log1p_exp; with STANLI_BLOCK_POLY for
+// the others, which use Eigen's packet functions otherwise), a lane must
+// also give the same bits in a mixed block as in a block of its own, and a
+// lane past the fallback boundary must give the fallback's exact bits.
+void test_block_wrappers() {
+  using namespace stanli::block_math;
+  using Fn = void (*)(const double*, double*, int) noexcept;
+  constexpr double kDenorm = std::numeric_limits<double>::denorm_min();
+  constexpr double kMinNorm = std::numeric_limits<double>::min();
+  constexpr double kMax = std::numeric_limits<double>::max();
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  const auto same = [](double a, double b) {
+    return std::memcmp(&a, &b, sizeof a) == 0;
+  };
+  const double above700 = std::nextafter(700.0, kInf);
+  const double below700 = std::nextafter(-700.0, -kInf);
+  struct Case {
+    const char* name;
+    Fn fn;
+    double (*ref)(double);
+    double ulps;
+    // Whether each lane is computed on its own, and whether x takes the
+    // exact fallback `ref` (nullptr: never).
+    bool lane_exact;
+    bool (*fallback)(double);
+    std::vector<double> vals;
+  };
+  const std::vector<Case> cases = {
+      {"block_exp",
+       block_exp,
+       [](double x) { return std::exp(opaque(x)); },
+       2,
+       STANLI_BLOCK_POLY != 0,
+       [](double x) { return !(std::fabs(x) <= 700.0); },
+       {-0.0, 0.0, kDenorm, -kDenorm, 0.5 * kMinNorm, 1.0, -1.0, 0.5, 700.0,
+        -700.0, above700, below700, 709.0, 710.0, -740.0, -1000.0, kInf, -kInf,
+        kNaN}},
+      {"block_log",
+       block_log,
+       [](double x) { return std::log(opaque(x)); },
+       1,
+       STANLI_BLOCK_POLY != 0,
+       [](double x) { return !(x >= kMinNorm && x <= kMax); },
+       {-0.0, 0.0, kDenorm, 1e-310, kMinNorm, std::nextafter(kMinNorm, 0.0),
+        0.5, 1.0, 2.0, 1e300, kMax, kInf, -1.0, -kDenorm, -kInf, kNaN}},
+      {"block_log1p_unchecked",
+       block_log1p_unchecked,
+       [](double x) { return std::log1p(opaque(x)); },
+       2,
+       STANLI_BLOCK_POLY != 0,
+       [](double x) { return !(x >= 0.0 && x <= 1.0); },
+       {-0.0, 0.0, kDenorm, -kDenorm, 1e-310, 1e-300, 0.25, 0.5, 1.0,
+        std::nextafter(1.0, 2.0), -0.5, -1.0, -2.0, 3.0, 1e10, kInf, kNaN}},
+      {"block_inv_logit",
+       block_inv_logit,
+       [](double x) { return stan::math::inv_logit(opaque(x)); },
+       4,
+       true,
+       [](double x) { return !(std::fabs(x) <= 700.0); },
+       {-0.0, 0.0, kDenorm, -kDenorm, 1.0, -1.0, 36.0, -36.0, 700.0, -700.0,
+        above700, below700, 710.0, -710.0, -745.0, -800.0, kInf, -kInf, kNaN}},
+      {"block_log1p_exp",
+       block_log1p_exp,
+       [](double x) { return stan::math::log1p_exp(opaque(x)); },
+       4,
+       true,
+       [](double x) { return !(std::fabs(x) <= 700.0); },
+       {-0.0, 0.0, kDenorm, -kDenorm, 1.0, -1.0, 36.0, -36.0, 700.0, -700.0,
+        above700, below700, 710.0, -710.0, -745.0, -800.0, kInf, -kInf, kNaN}},
+  };
+  constexpr double kSentinel = 12345.0;
+  for (const Case& c : cases) {
+    const int nv = static_cast<int>(c.vals.size());
+    for (int nb : {1, 3, 7, 17, 64}) {
+      // Each offset puts every value in a lane of some block of this size.
+      for (int first = 0; first < nv; first += nb) {
+        alignas(64) double in[64], out[64];
+        for (int i = 0; i < 64; ++i) {
+          in[i] = c.vals[(first + i) % nv];
+          out[i] = kSentinel;
+        }
+        c.fn(in, out, nb);
+        for (int i = 0; i < 64; ++i) {
+          char msg[192];
+          const double x = in[i];
+          if (i >= nb) {
+            std::snprintf(msg, sizeof msg, "%s nb=%d lane %d past the block",
+                          c.name, nb, i);
+            check(same(out[i], kSentinel), msg);
+            continue;
+          }
+          const double want = c.ref(x);
+          std::snprintf(msg, sizeof msg,
+                        "%s(%.17g) nb=%d lane %d: %.17g want %.17g", c.name, x,
+                        nb, i, out[i], want);
+          check(ulp_near(out[i], want, c.ulps), msg);
+          if (!c.lane_exact) continue;
+          // Full 64-lane buffers, so that a packet load or store past
+          // nb = 1 stays inside them; the sentinels show none is written.
+          alignas(64) double alone_in[64], alone[64];
+          for (int j = 0; j < 64; ++j) {
+            alone_in[j] = x;
+            alone[j] = kSentinel;
+          }
+          c.fn(alone_in, alone, 1);
+          check(same(out[i], alone[0]),
+                std::string(msg) + ": not the bits of a block of its own");
+          for (int j = 1; j < 64; ++j)
+            check(same(alone[j], kSentinel),
+                  std::string(msg) + ": a block of one wrote past its lane");
+          if (c.fallback(x))
+            check(same(out[i], want),
+                  std::string(msg) + ": not the exact fallback bits");
+        }
+      }
+    }
+  }
+  // Signed zeros, bit for bit.
+  {
+    alignas(64) double in[2] = {-0.0, 0.0}, out[2];
+    block_log1p_unchecked(in, out, 2);
+    check(same(out[0], -0.0) && same(out[1], 0.0),
+          "block_log1p_unchecked keeps the sign of zero");
+    block_exp(in, out, 2);
+    check(out[0] == 1.0 && out[1] == 1.0, "block_exp(+-0) is 1");
+    block_log(in, out, 2);
+    check(out[0] == -kInf && out[1] == -kInf, "block_log(+-0) is -inf");
+    block_inv_logit(in, out, 2);
+    check(out[0] == 0.5 && out[1] == 0.5, "block_inv_logit(+-0) is 0.5");
+  }
 }
 
 void test_packet_edges() {
@@ -2713,166 +2976,187 @@ void test_every_family() {
   check(checked == ops.size(), "every stdlib family is checked");
 }
 
-int main() {
-  test_registered();
-  test_every_family();
-  test_accuracy<Weibull>();
-  test_accuracy<ExpModNormal>();
-  test_accuracy<SkewNormal>();
-  test_accuracy<SkewDoubleExponential>();
-  test_accuracy<ParetoType2>();
-  test_accuracy<InvGamma>();
-  test_accuracy<Exponential>();
-  test_accuracy<DoubleExponential>();
-  test_accuracy<Logistic>();
-  test_accuracy<Uniform>();
-  test_accuracy<ChiSquare>();
-  test_accuracy<InvChiSquare>();
-  test_accuracy<ScaledInvChiSquare>();
-  test_accuracy<Frechet>();
-  test_accuracy<Gumbel>();
-  test_accuracy<Loglogistic>();
-  test_accuracy<Pareto>();
-  test_accuracy<Rayleigh>();
-  test_accuracy<BetaProportion>();
-  test_weibull_overflow();
-  test_overflow_to_neg_inf();
-  test_subnormal_and_large_scale();
-  test_codex_regressions();
-  test_codex_r2_regressions();
-  test_packet_edges();
-  test_lpmfs();
-  test_cdfs();
-  test_codex_batch3_regressions();
-  test_ieee_edges<Weibull>();
-  test_ieee_edges<ExpModNormal>();
-  test_ieee_edges<SkewNormal>();
-  test_ieee_edges<SkewDoubleExponential>();
-  test_ieee_edges<ParetoType2>();
-  test_ieee_edges<InvGamma>();
-  test_ieee_edges<Exponential>();
-  test_ieee_edges<DoubleExponential>();
-  test_ieee_edges<Logistic>();
-  test_ieee_edges<Uniform>();
-  test_ieee_edges<ChiSquare>();
-  test_ieee_edges<InvChiSquare>();
-  test_ieee_edges<ScaledInvChiSquare>();
-  test_ieee_edges<Frechet>();
-  test_ieee_edges<Gumbel>();
-  test_ieee_edges<Loglogistic>();
-  test_ieee_edges<Pareto>();
-  test_ieee_edges<Rayleigh>();
-  test_ieee_edges<BetaProportion>();
-  test_ieee_edges<VonMises>();
-  test_family<Weibull>();
-  test_family<ExpModNormal>();
-  test_family<SkewNormal>();
-  test_family<SkewDoubleExponential>();
-  test_family<ParetoType2>();
-  test_family<InvGamma>();
-  test_family<Exponential>();
-  test_family<DoubleExponential>();
-  test_family<Logistic>();
-  test_family<Uniform>();
-  test_family<ChiSquare>();
-  test_family<InvChiSquare>();
-  test_family<ScaledInvChiSquare>();
-  test_family<Frechet>();
-  test_family<Gumbel>();
-  test_family<Loglogistic>();
-  test_family<Pareto>();
-  test_family<Rayleigh>();
-  test_family<BetaProportion>();
-  test_family<VonMises>();
-  // High-kappa von_mises precision & extreme-kappa stability checks:
-  // (a) at y = mu = 0, kappa = 1e6, d/dkappa = 1 - I_1(1e6)/I_0(1e6) =
-  //     5.000001250000125e-7; both scalar and vector kernels must agree to
-  //     < 1e-12 relative error.
-  // (b) at y = mu = {0, 0}, kappa = 1e308, shifted form returns finite
-  //     ~707.3577 rather than NaN or cancelling to 0.
-  {
-    const double exact_dk = 5.000001250000125e-7;
-    const Call s = run_kernel(OP_VON_MISES_LPDF, {{0.0}, {0.0}, {1e6}},
+// High-kappa von_mises precision & extreme-kappa stability checks:
+// (a) at y = mu = 0, kappa = 1e6, d/dkappa = 1 - I_1(1e6)/I_0(1e6) =
+//     5.000001250000125e-7; both scalar and vector kernels must agree to
+//     < 1e-12 relative error.
+// (b) at y = mu = {0, 0}, kappa = 1e308, shifted form returns finite
+//     ~707.3577 rather than NaN or cancelling to 0.
+void test_von_mises_extremes() {
+  const double exact_dk = 5.000001250000125e-7;
+  const Call s = run_kernel(OP_VON_MISES_LPDF, {{0.0}, {0.0}, {1e6}},
+                            DensityMode{7u, false, false});
+  const Call v = run_kernel(OP_VON_MISES_LPDF, {{0.0, 0.0}, {0.0, 0.0}, {1e6}},
+                            DensityMode{7u, false, false});
+  check(s.error.empty() && v.error.empty(), "von_mises kappa=1e6 runs cleanly");
+  check(std::fabs(s.grad[2][0] - exact_dk) / exact_dk < 1e-12,
+        "von_mises kappa=1e6 scalar d/dkappa matches exact to 1e-12");
+  check(std::fabs(v.grad[2][0] / 2.0 - exact_dk) / exact_dk < 1e-12,
+        "von_mises kappa=1e6 vector d/dkappa matches exact to 1e-12");
+  const Call big =
+      run_kernel(OP_VON_MISES_LPDF, {{0.0, 0.0}, {0.0, 0.0}, {1e308}},
+                 DensityMode{7u, false, false});
+  check(big.error.empty() && std::isfinite(big.lp) &&
+            std::fabs(big.lp - 707.35833157575678) < 1e-10,
+        "von_mises kappa=1e308 returns finite exact ~707.3583");
+  // (c) The angle gradient at kappa = 1e308: d/dmu = -kappa sin(mu - y).
+  //     The reverse sweep must apply the sine before scaling by kappa:
+  //     at mu = y = 0 it is 0, not (-2 kappa = -Inf) * 0 = NaN; at
+  //     mu = 0, y = 1e-308 it is about 1 (and d/dy about -1), not +Inf.
+  const Call at0 = run_kernel(OP_VON_MISES_LPDF, {{0.0}, {0.0}, {1e308}},
                               DensityMode{7u, false, false});
-    const Call v =
-        run_kernel(OP_VON_MISES_LPDF, {{0.0, 0.0}, {0.0, 0.0}, {1e6}},
-                   DensityMode{7u, false, false});
-    check(s.error.empty() && v.error.empty(),
-          "von_mises kappa=1e6 runs cleanly");
-    check(std::fabs(s.grad[2][0] - exact_dk) / exact_dk < 1e-12,
-          "von_mises kappa=1e6 scalar d/dkappa matches exact to 1e-12");
-    check(std::fabs(v.grad[2][0] / 2.0 - exact_dk) / exact_dk < 1e-12,
-          "von_mises kappa=1e6 vector d/dkappa matches exact to 1e-12");
-    const Call big =
-        run_kernel(OP_VON_MISES_LPDF, {{0.0, 0.0}, {0.0, 0.0}, {1e308}},
-                   DensityMode{7u, false, false});
-    check(big.error.empty() && std::isfinite(big.lp) &&
-              std::fabs(big.lp - 707.35833157575678) < 1e-10,
-          "von_mises kappa=1e308 returns finite exact ~707.3583");
-    // (c) The angle gradient at kappa = 1e308: d/dmu = -kappa sin(mu - y).
-    //     The reverse sweep must apply the sine before scaling by kappa:
-    //     at mu = y = 0 it is 0, not (-2 kappa = -Inf) * 0 = NaN; at
-    //     mu = 0, y = 1e-308 it is about 1 (and d/dy about -1), not +Inf.
-    const Call at0 = run_kernel(OP_VON_MISES_LPDF, {{0.0}, {0.0}, {1e308}},
-                                DensityMode{7u, false, false});
-    check(at0.error.empty() && at0.grad[1][0] == 0.0 && at0.grad[0][0] == 0.0,
-          "von_mises kappa=1e308 at mu = y = 0: d/dmu = d/dy = 0, got " +
-              show(at0));
-    const Call near = run_kernel(OP_VON_MISES_LPDF, {{1e-308}, {0.0}, {1e308}},
-                                 DensityMode{7u, false, false});
-    check(near.error.empty() && std::fabs(near.grad[1][0] - 1.0) < 1e-12 &&
-              std::fabs(near.grad[0][0] + 1.0) < 1e-12,
-          "von_mises kappa=1e308 at mu = 0, y = 1e-308: d/dmu ~ 1, d/dy ~ -1, "
-          "got " +
-              show(near));
-    // (d) At kappa = 1.5e308, mu - y = pi/2, the value (about -1.5e308) and
-    //     d/dmu = -kappa sin(mu - y) = -1.5e308 are finite. The reverse sweep
-    //     of -2 kappa sin^2((mu - y) / 2) would form 2 kappa sin(pi/4), about
-    //     2.1e308, and overflow. The vector call puts mu - y = 0 in its
-    //     second element so that no sum of gradients overflows.
-    const double half_pi = 1.5707963267948966;
-    const double kq = 1.5e308;
-    const double want_dmu = -kq * std::sin(half_pi);
-    const Call quarter = run_kernel(OP_VON_MISES_LPDF, {{0.0}, {half_pi}, {kq}},
-                                    DensityMode{7u, false, false});
-    check(quarter.error.empty() && std::isfinite(quarter.lp) &&
-              std::fabs(quarter.lp / -kq - 1.0) < 1e-12 &&
-              std::fabs(quarter.grad[1][0] / want_dmu - 1.0) < 1e-12 &&
-              std::fabs(quarter.grad[0][0] / -want_dmu - 1.0) < 1e-12 &&
-              std::isfinite(quarter.grad[2][0]),
-          "von_mises kappa=1.5e308 at mu - y = pi/2: finite lp, d/dmu ~ "
-          "-1.5e308, got " +
-              show(quarter));
-    const Call quarter_v = run_kernel(
-        OP_VON_MISES_LPDF, {{0.0, half_pi}, {half_pi, half_pi}, {kq}},
-        DensityMode{7u, false, false});
-    check(quarter_v.error.empty() && std::isfinite(quarter_v.lp) &&
-              std::fabs(quarter_v.grad[1][0] / want_dmu - 1.0) < 1e-12 &&
-              quarter_v.grad[1][1] == 0.0 &&
-              std::fabs(quarter_v.grad[0][0] / -want_dmu - 1.0) < 1e-12 &&
-              std::isfinite(quarter_v.grad[2][0]),
-          "von_mises vector kappa=1.5e308 at mu - y = {pi/2, 0}: finite lp "
-          "and d/dmu, got " +
-              show(quarter_v));
-    // (e) The edge of the arm that keeps -2 kappa sin^2((mu - y) / 2):
-    //     |sin((mu - y) / 2)| = 0.2499 at kappa = DBL_MAX stays finite.
-    const double kmax = std::numeric_limits<double>::max();
-    const double d_edge = 2.0 * std::asin(0.2499);
-    const Call edge = run_kernel(OP_VON_MISES_LPDF, {{0.0}, {d_edge}, {kmax}},
-                                 DensityMode{7u, false, false});
-    const double want_edge = -kmax * std::sin(d_edge);
-    check(edge.error.empty() && std::isfinite(edge.lp) &&
-              std::fabs(edge.grad[1][0] / want_edge - 1.0) < 1e-12 &&
-              std::fabs(edge.grad[0][0] / -want_edge - 1.0) < 1e-12 &&
-              std::isfinite(edge.grad[2][0]),
-          "von_mises kappa=DBL_MAX at |sin((mu - y) / 2)| = 0.2499: finite, "
-          "got " +
-              show(edge));
+  check(at0.error.empty() && at0.grad[1][0] == 0.0 && at0.grad[0][0] == 0.0,
+        "von_mises kappa=1e308 at mu = y = 0: d/dmu = d/dy = 0, got " +
+            show(at0));
+  const Call near = run_kernel(OP_VON_MISES_LPDF, {{1e-308}, {0.0}, {1e308}},
+                               DensityMode{7u, false, false});
+  check(near.error.empty() && std::fabs(near.grad[1][0] - 1.0) < 1e-12 &&
+            std::fabs(near.grad[0][0] + 1.0) < 1e-12,
+        "von_mises kappa=1e308 at mu = 0, y = 1e-308: d/dmu ~ 1, d/dy ~ -1, "
+        "got " +
+            show(near));
+  // (d) At kappa = 1.5e308, mu - y = pi/2, the value (about -1.5e308) and
+  //     d/dmu = -kappa sin(mu - y) = -1.5e308 are finite. The reverse sweep
+  //     of -2 kappa sin^2((mu - y) / 2) would form 2 kappa sin(pi/4), about
+  //     2.1e308, and overflow. The vector call puts mu - y = 0 in its
+  //     second element so that no sum of gradients overflows.
+  const double half_pi = 1.5707963267948966;
+  const double kq = 1.5e308;
+  const double want_dmu = -kq * std::sin(half_pi);
+  const Call quarter = run_kernel(OP_VON_MISES_LPDF, {{0.0}, {half_pi}, {kq}},
+                                  DensityMode{7u, false, false});
+  check(quarter.error.empty() && std::isfinite(quarter.lp) &&
+            std::fabs(quarter.lp / -kq - 1.0) < 1e-12 &&
+            std::fabs(quarter.grad[1][0] / want_dmu - 1.0) < 1e-12 &&
+            std::fabs(quarter.grad[0][0] / -want_dmu - 1.0) < 1e-12 &&
+            std::isfinite(quarter.grad[2][0]),
+        "von_mises kappa=1.5e308 at mu - y = pi/2: finite lp, d/dmu ~ "
+        "-1.5e308, got " +
+            show(quarter));
+  const Call quarter_v =
+      run_kernel(OP_VON_MISES_LPDF, {{0.0, half_pi}, {half_pi, half_pi}, {kq}},
+                 DensityMode{7u, false, false});
+  check(quarter_v.error.empty() && std::isfinite(quarter_v.lp) &&
+            std::fabs(quarter_v.grad[1][0] / want_dmu - 1.0) < 1e-12 &&
+            quarter_v.grad[1][1] == 0.0 &&
+            std::fabs(quarter_v.grad[0][0] / -want_dmu - 1.0) < 1e-12 &&
+            std::isfinite(quarter_v.grad[2][0]),
+        "von_mises vector kappa=1.5e308 at mu - y = {pi/2, 0}: finite lp "
+        "and d/dmu, got " +
+            show(quarter_v));
+  // (e) The edge of the arm that keeps -2 kappa sin^2((mu - y) / 2):
+  //     |sin((mu - y) / 2)| = 0.2499 at kappa = DBL_MAX stays finite.
+  const double kmax = std::numeric_limits<double>::max();
+  const double d_edge = 2.0 * std::asin(0.2499);
+  const Call edge = run_kernel(OP_VON_MISES_LPDF, {{0.0}, {d_edge}, {kmax}},
+                               DensityMode{7u, false, false});
+  const double want_edge = -kmax * std::sin(d_edge);
+  check(edge.error.empty() && std::isfinite(edge.lp) &&
+            std::fabs(edge.grad[1][0] / want_edge - 1.0) < 1e-12 &&
+            std::fabs(edge.grad[0][0] / -want_edge - 1.0) < 1e-12 &&
+            std::isfinite(edge.grad[2][0]),
+        "von_mises kappa=DBL_MAX at |sin((mu - y) / 2)| = 0.2499: finite, "
+        "got " +
+            show(edge));
+}
+
+int main(int argc, char** argv) {
+  // --shard i/n runs every n-th group of tests starting at group i, so that
+  // ctest can spread the groups over processes: under AddressSanitizer one
+  // process running every group takes several minutes. No argument runs all.
+  int shard_index = 0, shard_count = 1;
+  for (int i = 1; i < argc; ++i) {
+    char extra = 0;
+    if (std::string_view(argv[i]) != "--shard" || i + 1 == argc ||
+        std::sscanf(argv[++i], "%d/%d%c", &shard_index, &shard_count, &extra) !=
+            2 ||
+        shard_count <= 0 || shard_index < 0 || shard_index >= shard_count) {
+      std::fprintf(stderr, "usage: test_stdlib_density [--shard i/n]\n");
+      return 2;
+    }
   }
+  void (*const groups[])() = {
+      test_registered,
+      test_every_family,
+      test_accuracy<Weibull>,
+      test_accuracy<ExpModNormal>,
+      test_accuracy<SkewNormal>,
+      test_accuracy<SkewDoubleExponential>,
+      test_accuracy<ParetoType2>,
+      test_accuracy<InvGamma>,
+      test_accuracy<Exponential>,
+      test_accuracy<DoubleExponential>,
+      test_accuracy<Logistic>,
+      test_accuracy<Uniform>,
+      test_accuracy<ChiSquare>,
+      test_accuracy<InvChiSquare>,
+      test_accuracy<ScaledInvChiSquare>,
+      test_accuracy<Frechet>,
+      test_accuracy<Gumbel>,
+      test_accuracy<Loglogistic>,
+      test_accuracy<Pareto>,
+      test_accuracy<Rayleigh>,
+      test_accuracy<BetaProportion>,
+      test_weibull_overflow,
+      test_overflow_to_neg_inf,
+      test_subnormal_and_large_scale,
+      test_codex_regressions,
+      test_codex_r2_regressions,
+      test_packet_edges,
+      test_block_poly_bits,
+      test_block_wrappers,
+      test_lpmfs,
+      test_cdfs,
+      test_codex_batch3_regressions,
+      test_ieee_edges<Weibull>,
+      test_ieee_edges<ExpModNormal>,
+      test_ieee_edges<SkewNormal>,
+      test_ieee_edges<SkewDoubleExponential>,
+      test_ieee_edges<ParetoType2>,
+      test_ieee_edges<InvGamma>,
+      test_ieee_edges<Exponential>,
+      test_ieee_edges<DoubleExponential>,
+      test_ieee_edges<Logistic>,
+      test_ieee_edges<Uniform>,
+      test_ieee_edges<ChiSquare>,
+      test_ieee_edges<InvChiSquare>,
+      test_ieee_edges<ScaledInvChiSquare>,
+      test_ieee_edges<Frechet>,
+      test_ieee_edges<Gumbel>,
+      test_ieee_edges<Loglogistic>,
+      test_ieee_edges<Pareto>,
+      test_ieee_edges<Rayleigh>,
+      test_ieee_edges<BetaProportion>,
+      test_ieee_edges<VonMises>,
+      test_family<Weibull>,
+      test_family<ExpModNormal>,
+      test_family<SkewNormal>,
+      test_family<SkewDoubleExponential>,
+      test_family<ParetoType2>,
+      test_family<InvGamma>,
+      test_family<Exponential>,
+      test_family<DoubleExponential>,
+      test_family<Logistic>,
+      test_family<Uniform>,
+      test_family<ChiSquare>,
+      test_family<InvChiSquare>,
+      test_family<ScaledInvChiSquare>,
+      test_family<Frechet>,
+      test_family<Gumbel>,
+      test_family<Loglogistic>,
+      test_family<Pareto>,
+      test_family<Rayleigh>,
+      test_family<BetaProportion>,
+      test_family<VonMises>,
+      test_von_mises_extremes,
+  };
+  const int n_groups = (int)(sizeof(groups) / sizeof(groups[0]));
+  for (int g = shard_index; g < n_groups; g += shard_count) groups[g]();
   if (failures) {
     std::printf("test_stdlib_density: %d failures\n", failures);
     return 1;
   }
-  std::printf("test_stdlib_density OK\n");
+  std::printf("test_stdlib_density OK (shard %d/%d)\n", shard_index,
+              shard_count);
   return 0;
 }

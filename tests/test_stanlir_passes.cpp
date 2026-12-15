@@ -10,6 +10,8 @@
 #include "expect.hpp"
 
 #include <stanli/density_registry.hpp>
+#include <stanli/expression_layout.hpp>
+#include <stanli/extrema_grouping.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
@@ -21,11 +23,13 @@
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include "../runtime/src/stanlir_passes_internal.hpp"
+#include <stan/math.hpp>
 #ifdef STANLI_EMBED_STANC
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
 #include <stanli/stanc_result.hpp>
 #include <stanli/stanlir_model_runner.hpp>
+#include "stanlir_census.hpp"
 #endif
 
 #include <algorithm>
@@ -37,6 +41,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <typeinfo>
@@ -14418,6 +14423,206 @@ void test_inline_value_returning_vec_stdlib() {
   }
 }
 
+// Elementwise bernoulli_lpmf after pass_inline_stdlib_densities, held to
+// Stan Math instead of to the program before the pass. pass_reroll_densities
+// makes an elementwise call from a loop of scalar calls, so the reference is
+// one scalar Stan Math call per lane, summed in lane order: the value, the
+// gradient and the first error message must all match it.
+struct StanBernoulli {
+  bool threw = false;
+  std::string error;
+  double lp = 0;
+  std::vector<double> grad;
+};
+
+template <bool Propto>
+StanBernoulli stan_bernoulli_lanes(const std::vector<int32_t>& y,
+                                   const std::vector<double>& p) {
+  using stan::math::var;
+  StanBernoulli o;
+  o.grad.assign(p.size(), 0.0);
+  try {
+    std::vector<var> pv(p.begin(), p.end());
+    var total = 0.0;
+    for (size_t i = 0; i < y.size(); ++i)
+      total += stan::math::bernoulli_lpmf<Propto>((int)y[i],
+                                                  pv[p.size() == 1 ? 0 : i]);
+    total.grad();
+    o.lp = total.val();
+    for (size_t k = 0; k < p.size(); ++k) o.grad[k] = pv[k].adj();
+  } catch (const std::exception& e) {
+    o.threw = true;
+    o.error = e.what();
+  }
+  stan::math::recover_memory();
+  return o;
+}
+
+StanBernoulli stan_bernoulli_lanes(bool propto, const std::vector<int32_t>& y,
+                                   const std::vector<double>& p) {
+  return propto ? stan_bernoulli_lanes<true>(y, p)
+                : stan_bernoulli_lanes<false>(y, p);
+}
+
+// target += sum(bernoulli_lpmf elementwise(y | p)), with p a parameter of
+// length p_len (1 broadcasts p to every lane).
+Prog build_elementwise_bernoulli(const std::vector<int32_t>& y, int64_t p_len,
+                                 bool propto) {
+  const int64_t n = (int64_t)y.size();
+  return build([&](Builder& b) {
+    const ValueId p =
+        b.param(p_len == 1 ? Type::scalar() : Type::vec(p_len), true, true);
+    KernelSite site;
+    if (!bind_kernel_site(OP_BERNOULLI_LPMF,
+                          DensityMode{1, true, propto}.byte(), {p_len}, n, y,
+                          nullptr, &site))
+      throw std::logic_error("missing elementwise bernoulli_lpmf");
+    site.adjoint_mask = 1u;
+    const uint32_t sid = b.add_site(site);
+    const ValueId ev = b.call_kernel(sid, {p}, {Type::vec(n)})[0];
+    b.target_add(b.reduce(ReduceOp::Sum, ev));
+  });
+}
+
+// The inlined program, interpreted and native, against Stan Math at each
+// point.
+void check_bernoulli_against_stan(const std::string& name,
+                                  const std::vector<int32_t>& y, int64_t p_len,
+                                  bool propto,
+                                  const std::vector<std::vector<double>>& pts) {
+  const Prog before = build_elementwise_bernoulli(y, p_len, propto);
+  Prog after = before;
+  expect_count(name + " inlined",
+               pass_inline_stdlib_densities(after.m, after.fn, PassOptions{}),
+               1);
+  expect_count(name + " CallKernel removed", count(after, OpKind::CallKernel),
+               0);
+  for (bool jit : {false, true}) {
+    bool ran = false;
+    auto compiled = compile(after, jit, &ran);
+    if (jit && jit_available()) expect_true(name + " runs generated code", ran);
+    for (size_t k = 0; k < pts.size(); ++k) {
+      const std::string at =
+          name + (jit ? " jit" : " interp") + " point " + std::to_string(k);
+      const StanBernoulli want = stan_bernoulli_lanes(propto, y, pts[k]);
+      const Outcome got = evaluate(*compiled, pts[k]);
+      expect_true(at + " throws as Stan does", got.threw == want.threw);
+      expect_true(at + " double throws as Stan does",
+                  got.threw_double == want.threw);
+      if (want.threw) {
+        if (got.error.find(want.error) == std::string::npos ||
+            got.error_double.find(want.error) == std::string::npos) {
+          ++failures;
+          std::printf("FAIL %s error: '%s' / '%s', want '%s'\n", at.c_str(),
+                      got.error.c_str(), got.error_double.c_str(),
+                      want.error.c_str());
+        }
+        continue;
+      }
+      if (got.threw || got.threw_double) {
+        std::printf("note: %s: %s / %s\n", at.c_str(), got.error.c_str(),
+                    got.error_double.c_str());
+        continue;
+      }
+      expect_match(at + " lp", got.lp, want.lp, 1e-12);
+      expect_match(at + " lp_double", got.lp_double, want.lp, 1e-12);
+      if (std::isinf(want.lp))
+        expect_true(at + " lp is -inf",
+                    got.lp == -kInf && got.lp_double == -kInf);
+      for (size_t i = 0; i < want.grad.size(); ++i)
+        expect_match(at + " grad[" + std::to_string(i) + "]", got.grad[i],
+                     want.grad[i], 1e-12);
+    }
+  }
+}
+
+void test_inline_elementwise_bernoulli_stan_oracle() {
+  constexpr int N = 64;
+  // Mixed outcomes. Lanes 0-3 hold the endpoint cases: p[0] = 0 with y = 0
+  // and p[1] = 1 with y = 1 are finite; p[2] = 0 with y = 1 and p[3] = 1
+  // with y = 0 are -inf (point 1 only).
+  std::vector<int32_t> y(N);
+  for (int i = 0; i < N; ++i) y[(size_t)i] = (i % 3 == 0) ? 1 : 0;
+  y[0] = 0;
+  y[1] = 1;
+  y[2] = 1;
+  y[3] = 0;
+  std::vector<double> interior(N);
+  for (int i = 0; i < N; ++i)
+    interior[(size_t)i] = 0.05 + 0.9 * ((double)i / (N - 1));
+  std::vector<double> endpoints = interior;
+  endpoints[0] = 0.0;
+  endpoints[1] = 1.0;
+  std::vector<double> neg_inf = endpoints;
+  neg_inf[2] = 0.0;
+  neg_inf[3] = 1.0;
+
+  // The -inf points are -inf in Stan Math too, so the checks above pin them.
+  for (bool propto : {false, true}) {
+    expect_true("stan elem bernoulli oracle: vec p endpoints are -inf",
+                stan_bernoulli_lanes(propto, y, neg_inf).lp == -kInf);
+    expect_true("stan elem bernoulli oracle: scalar p = 0 is -inf",
+                stan_bernoulli_lanes(propto, y, {0.0}).lp == -kInf);
+    expect_true("stan elem bernoulli oracle: scalar p = 1 is -inf",
+                stan_bernoulli_lanes(propto, y, {1.0}).lp == -kInf);
+  }
+
+  const std::vector<int32_t> zeros(N, 0), ones(N, 1);
+  for (bool propto : {false, true}) {
+    const std::string pt = propto ? " propto" : "";
+    check_bernoulli_against_stan("stan elem bernoulli N=64 vec p" + pt, y, N,
+                                 propto, {interior, endpoints, neg_inf});
+    // Broadcast: one p for all 64 lanes, interior and at both endpoints
+    // (mixed y makes both endpoints -inf).
+    check_bernoulli_against_stan("stan elem bernoulli N=64 scalar p" + pt, y, 1,
+                                 propto, {{0.3}, {0.0}, {1.0}});
+    check_bernoulli_against_stan("stan elem bernoulli N=64 y=0 scalar p" + pt,
+                                 zeros, 1, propto, {{0.0}, {0.4}, {1.0}});
+    check_bernoulli_against_stan("stan elem bernoulli N=64 y=1 scalar p" + pt,
+                                 ones, 1, propto, {{1.0}, {0.4}, {0.0}});
+  }
+
+  // Both y and p invalid. Each lane checks y before p, and the lanes run in
+  // order, so the first lane with either error names it: y[10] = 2 wins
+  // over p[10] = 1.5 or NaN, and over a bad p in a later lane, but a bad p
+  // in an earlier lane wins over it.
+  std::vector<int32_t> y_bad = y;
+  y_bad[10] = 2;
+  std::vector<double> same_lane = interior, same_lane_nan = interior,
+                      p_later = interior, p_earlier = interior;
+  same_lane[10] = 1.5;
+  same_lane_nan[10] = kNaN;
+  p_later[20] = 1.5;
+  p_earlier[4] = 1.5;
+  for (bool propto : {false, true})
+    check_bernoulli_against_stan(
+        std::string("stan elem bernoulli reject") + (propto ? " propto" : ""),
+        y_bad, N, propto,
+        {interior, same_lane, same_lane_nan, p_later, p_earlier});
+  // Pin the messages themselves, so that a change to the oracle's order
+  // cannot hide a change to ours.
+  for (bool jit : {false, true}) {
+    Prog prog = build_elementwise_bernoulli(y_bad, N, false);
+    pass_inline_stdlib_densities(prog.m, prog.fn, PassOptions{});
+    auto compiled = compile(prog, jit);
+    const std::string tag =
+        std::string("stan elem bernoulli reject") + (jit ? " jit" : "");
+    for (const auto* pts : {&same_lane, &same_lane_nan, &p_later}) {
+      const Outcome o = evaluate(*compiled, *pts);
+      expect_true(
+          tag + " y wins: names n",
+          o.threw && o.error.find("n is 2") != std::string::npos &&
+              o.error.find("Probability parameter") == std::string::npos);
+    }
+    const Outcome o = evaluate(*compiled, p_earlier);
+    expect_true(
+        tag + " earlier p wins: names Probability parameter",
+        o.threw &&
+            o.error.find("Probability parameter is 1.5") != std::string::npos &&
+            o.error.find("n is") == std::string::npos);
+  }
+}
+
 void test_grad_densities_codex_r1() {
   // 1. P1 #1: pass_hoist_loop_inv_div must NOT rewrite x / d when the quotient
   //    feeds a comparison / rejection check (e.g. 49.0 / 49.0 == 1.0 vs
@@ -14830,16 +15035,7 @@ void test_grad_densities_codex_r1() {
     }
   }
 
-  // 3. P2 #4: Stable binomial_coefficient_log_f64 avoids lgamma cancellation
-  //    at N = 996977, n = 1 (exact log(996977), error < 1e-12 vs 3.4e-9).
-  {
-    const double got = stanli::binomial_coefficient_log_f64(996977.0, 1.0);
-    const double exact = std::log(996977.0);
-    expect_true("codex r1 #4: lchoose(996977, 1) precision",
-                std::fabs(got - exact) < 1e-12);
-  }
-
-  // 4. Verify vectorized neg_binomial_2_log_lpmf clears kMayThrow on Lbeta so
+  // 3. Verify vectorized neg_binomial_2_log_lpmf clears kMayThrow on Lbeta so
   //    block_lbeta SIMD dispatch remains active.
   {
     Prog nb = build([&](Builder& b) {
@@ -16124,6 +16320,568 @@ double model_lp(const std::string& name, const std::string& code,
   return ex.gradient(g.data());
 }
 
+// A reduction of an array or row vector literal that reads the loop variable
+// keeps a loop with known trips rolled: the literal is a new owning
+// container, whose grouping in Stan Math is that of a named one. The values
+// are Stan Math's, ties of +0 and -0 and a packet-grouped row sum included.
+void test_literal_reduction_keeps_loop_rolled() {
+  const std::vector<double> x = {1.0, -0.0, 0.0, 2.5,  0.3,  -1.2,
+                                 1.0, 3.75, 0.5, -0.0, 1e-3, 7.0};
+  std::string xs = "[";
+  for (size_t k = 0; k < x.size(); ++k) {
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%s%.17g", k ? "," : "", x[k]);
+    xs += buf;
+  }
+  xs += "]";
+  const std::string data =
+      "{\"N\": " + std::to_string(x.size()) + ", \"x\": " + xs + "}";
+  const StancResult sr =
+      embedded_stanc_compile(R"(
+data { int N; array[N] real x; }
+parameters { real mu; }
+model {
+  for (i in 1:N) {
+    real q = max({x[i] - 1.0, 0});
+    real r = min([x[i], 0.5]);
+    real s = sum([x[i], 0.1, 0.2, 0.3, 0.4]);
+    if (q > 0) target += normal_lpdf(q | mu, 1);
+    else target += -square(mu - r) * s;
+  }
+}
+)",
+                             "literal_reduction.stan", nullptr, 0, 0);
+  if (!sr.mir) throw std::runtime_error("literal_reduction: " + sr.error);
+  CompiledModel cm = compile_model(*sr.mir, DataMap::from_json(data), 1);
+  int loops = 0;
+  for (const ir::Op& op : testutil::direct_ops(cm.program))
+    loops += op.kind == ir::OpKind::For;
+  expect_true("literal reduction: the loop stays rolled", loops >= 1);
+  const double mu = 0.375;
+  double want = 0.0;
+  for (double xi : x) {
+    const double q = stan::math::max(std::vector<double>{xi - 1.0, 0.0});
+    Eigen::RowVectorXd rv(2);
+    rv << xi, 0.5;
+    const double r = stan::math::min(rv);
+    Eigen::RowVectorXd sv(5);
+    sv << xi, 0.1, 0.2, 0.3, 0.4;
+    const double sum = stan::math::sum(sv);
+    want += q > 0 ? stan::math::normal_lpdf(q, mu, 1.0)
+                  : -stan::math::square(mu - r) * sum;
+  }
+  Executor ex(std::move(cm.program));
+  ex.params_data()[0] = mu;
+  double g = 0.0;
+  expect_ulp("literal reduction: log density", ex.gradient(&g), want, 4);
+
+  // An active literal: a parameter repeated within one literal, and a local
+  // that each trip reads and then overwrites. The loop stays rolled and
+  // the gradient is Stan Math's reverse mode.
+  const std::string carried_code = R"(
+data { int N; array[N] real x; }
+parameters { real mu; real nu; }
+model {
+  real acc = 0;
+  for (i in 1:N) {
+    real t = mu * x[i];
+    real m = max({t, t, acc - nu});
+    real s = sum([t, t, nu, x[i]]);
+    real r = min([acc, t, acc]);
+    acc = 0.5 * acc + m - 0.25 * r;
+    target += -0.5 * square(s - m) + 0.1 * r;
+  }
+  target += -square(acc);
+}
+)";
+  const auto carried_ref = [](const std::vector<double>& xs, double mu_v,
+                              double nu_v, std::vector<double>* grad) {
+    using stan::math::var;
+    stan::math::nested_rev_autodiff nested;
+    var mu_a = mu_v, nu_a = nu_v, acc = 0.0, lp = 0.0;
+    for (double xi : xs) {
+      const var t = mu_a * xi;
+      const var m = stan::math::max(std::vector<var>{t, t, acc - nu_a});
+      Eigen::Matrix<var, 1, Eigen::Dynamic> sv(4);
+      sv << t, t, nu_a, xi;
+      const var sum = stan::math::sum(sv);
+      Eigen::Matrix<var, 1, Eigen::Dynamic> rv(3);
+      rv << acc, t, acc;
+      const var r = stan::math::min(rv);
+      acc = 0.5 * acc + m - 0.25 * r;
+      lp += -0.5 * stan::math::square(sum - m) + 0.1 * r;
+    }
+    lp += -stan::math::square(acc);
+    lp.grad();
+    *grad = {mu_a.adj(), nu_a.adj()};
+    return lp.val();
+  };
+  const auto run_carried = [&](const std::string& label,
+                               const std::vector<double>& xs, bool rolled) {
+    std::string xj = "[";
+    for (size_t k = 0; k < xs.size(); ++k) {
+      char buf[64];
+      std::snprintf(buf, sizeof buf, "%s%.17g", k ? "," : "", xs[k]);
+      xj += buf;
+    }
+    xj += "]";
+    const StancResult csr = embedded_stanc_compile(
+        carried_code.c_str(), "literal_carried.stan", nullptr, 0, 0);
+    if (!csr.mir) throw std::runtime_error(label + ": " + csr.error);
+    CompiledModel ccm = compile_model(
+        *csr.mir,
+        DataMap::from_json("{\"N\": " + std::to_string(xs.size()) +
+                           ", \"x\": " + xj + "}"),
+        1);
+    if (rolled) {
+      int for_ops = 0;
+      for (const ir::Op& op : testutil::direct_ops(ccm.program))
+        for_ops += op.kind == ir::OpKind::For;
+      expect_true(label + ": the loop stays rolled", for_ops >= 1);
+    }
+    const double mu_v = 0.375, nu_v = -0.625;
+    std::vector<double> want_g;
+    const double want_lp = carried_ref(xs, mu_v, nu_v, &want_g);
+    Executor cex(std::move(ccm.program));
+    cex.params_data()[0] = mu_v;
+    cex.params_data()[1] = nu_v;
+    std::vector<double> got_g(2, 0.0);
+    expect_ulp(label + ": log density", cex.gradient(got_g.data()), want_lp, 4);
+    expect_ulp(label + ": d/dmu", got_g[0], want_g[0], 4);
+    expect_ulp(label + ": d/dnu", got_g[1], want_g[1], 4);
+  };
+  run_carried("active literal, loop-carried", x, true);
+  // A loop with no trips: the literal is never evaluated.
+  run_carried("active literal, empty loop", {}, false);
+  {
+    const StancResult esr = embedded_stanc_compile(
+        R"(
+data { int N; array[N] real x; }
+parameters { real mu; }
+model {
+  for (i in 1:N) {
+    real q = max({x[i] - 1.0, 0});
+    target += normal_lpdf(q | mu, 1);
+  }
+}
+)",
+        "literal_empty.stan", nullptr, 0, 0);
+    if (!esr.mir) throw std::runtime_error("literal_empty: " + esr.error);
+    CompiledModel ecm =
+        compile_model(*esr.mir, DataMap::from_json("{\"N\": 0, \"x\": []}"), 1);
+    Executor eex(std::move(ecm.program));
+    eex.params_data()[0] = mu;
+    double eg = 1.0;
+    expect_eq("literal reduction, empty loop: log density", eex.gradient(&eg),
+              0.0);
+    expect_eq("literal reduction, empty loop: gradient", eg, 0.0);
+  }
+
+  // Rejection order: a trip's reject and a later trip's argument check
+  // (or the reverse) raise the first error in trip order, as Stan Math
+  // runs the loop.
+  const std::string reject_code = R"(
+data { int N; array[N] real x; array[N] real s; }
+parameters { real mu; }
+model {
+  for (i in 1:N) {
+    real q = max({x[i] - 1.0, 0});
+    if (q > 4) reject("q too large at ", i);
+    target += normal_lpdf(q | mu, s[i]);
+  }
+}
+)";
+  const auto first_error = [&](const std::string& label,
+                               const std::vector<double>& xs,
+                               const std::vector<double>& ss) {
+    const auto json = [](const std::vector<double>& v) {
+      std::string out = "[";
+      for (size_t k = 0; k < v.size(); ++k) {
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "%s%.17g", k ? "," : "", v[k]);
+        out += buf;
+      }
+      return out + "]";
+    };
+    const StancResult rsr = embedded_stanc_compile(
+        reject_code.c_str(), "literal_reject.stan", nullptr, 0, 0);
+    if (!rsr.mir) throw std::runtime_error(label + ": " + rsr.error);
+    CompiledModel rcm = compile_model(
+        *rsr.mir,
+        DataMap::from_json("{\"N\": " + std::to_string(xs.size()) +
+                           ", \"x\": " + json(xs) + ", \"s\": " + json(ss) +
+                           "}"),
+        1);
+    int for_ops = 0;
+    for (const ir::Op& op : testutil::direct_ops(rcm.program))
+      for_ops += op.kind == ir::OpKind::For;
+    expect_true(label + ": the loop stays rolled", for_ops >= 1);
+    Executor rex(std::move(rcm.program));
+    rex.params_data()[0] = mu;
+    double rg = 0.0;
+    try {
+      (void)rex.gradient(&rg);
+    } catch (const std::exception& e) {
+      return std::string(e.what());
+    }
+    return std::string();
+  };
+  std::vector<double> rx(x), rs(x.size(), 1.0);
+  rs[3] = -1.0;
+  rx[6] = 10.0;
+  const std::string scale_first = first_error("reject after a check", rx, rs);
+  expect_true(
+      "literal reduction: the scale check at trip 4 comes first, "
+      "got '" +
+          scale_first + "'",
+      scale_first.find("normal_lpdf") != std::string::npos &&
+          scale_first.find("Scale parameter is -1") != std::string::npos);
+  rx = x;
+  rs.assign(x.size(), 1.0);
+  rx[3] = 10.0;
+  rs[6] = -1.0;
+  const std::string reject_first = first_error("check after a reject", rx, rs);
+  expect_true("literal reduction: the reject at trip 4 comes first, got '" +
+                  reject_first + "'",
+              reject_first.find("q too large at 4") != std::string::npos);
+}
+
+// When the packet phase of a container is unknown (an array literal under
+// AVX), known values may fold only to the one value that Stan Math gives
+// wherever the storage starts. Each phase is controlled here by placing the
+// values at that offset in an aligned buffer, and Stan Math's reduction of
+// a Map there is the reference: Stan Math's max and min map a std::vector
+// in the same way. A NaN, or a tie of +0 and -0, can make the phases
+// disagree; 1.0 / min({1, 0, -0, 1}) is then -Inf at one phase and +Inf in
+// ascending order, and extrema_any_phase must decline.
+void test_extrema_unknown_phase_folds_only_when_phases_agree() {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const int64_t modulus = stanli::extrema_phase_modulus();
+  const auto bits = [](double x) {
+    uint64_t b;
+    std::memcpy(&b, &x, sizeof b);
+    return b;
+  };
+  const std::vector<std::vector<double>> cases = {
+      {1.0, 0.0, -0.0, 1.0},
+      {0.0, nan, 2.0, 3.0},
+      {nan, 1.0, 2.0, 3.0, 4.0},
+      {1.0, -0.0, 0.0, 2.0, -0.0, 0.0, 3.0, 4.0, 5.0},
+      {1.0, 2.0, 3.0, 4.0, 5.0},
+      {3.0, -1.0, 2.0, 7.0, 0.5, -4.0, 6.0}};
+  for (size_t c = 0; c < cases.size(); ++c) {
+    const std::vector<double>& values = cases[c];
+    const int64_t len = static_cast<int64_t>(values.size());
+    for (const bool maximum : {true, false}) {
+      const std::string label =
+          "extrema case " + std::to_string(c) + (maximum ? " max" : " min");
+      double scalar = values[0];
+      for (double x : values)
+        if (maximum ? scalar < x : x < scalar) scalar = x;
+      bool agree = true;
+      for (int64_t shift = 0; shift < modulus; ++shift) {
+        alignas(64) double buffer[32];
+        std::copy(values.begin(), values.end(), buffer + shift);
+        const Eigen::Map<const Eigen::VectorXd> mapped(buffer + shift, len);
+        const double stan = maximum ? mapped.maxCoeff() : mapped.minCoeff();
+        const double phased =
+            stanli::extrema_phased(values.data(), len, shift, maximum);
+        expect_true(label + ": phase " + std::to_string(shift) +
+                        " replays Stan Math's Map",
+                    bits(phased) == bits(stan));
+        agree = agree && bits(stan) == bits(scalar);
+      }
+      const std::optional<double> got =
+          stanli::extrema_any_phase(values.data(), len, maximum);
+      expect_true(label + ": folds exactly when every phase agrees",
+                  got.has_value() == agree);
+      if (got)
+        expect_true(label + ": folds to the agreed value",
+                    bits(*got) == bits(scalar));
+    }
+  }
+  // Values without a NaN or a signed-zero tie always fold.
+  for (size_t c = 4; c < cases.size(); ++c)
+    for (const bool maximum : {true, false})
+      expect_true("extrema case " + std::to_string(c) + ": folds",
+                  stanli::extrema_any_phase(cases[c].data(),
+                                            (int64_t)cases[c].size(), maximum)
+                      .has_value());
+  // With packets, some tie of 0.0 and -0.0 must make the phases disagree,
+  // so the test exercises the decline. The array has one packet or more at
+  // any packet width (2 lanes for NEON, 4 for AVX, 8 for AVX-512), and the
+  // Map oracle shows which placements disagree; extrema_any_phase must
+  // decline each of them.
+  if (modulus > 1) {
+    constexpr int64_t packet_size =
+        Eigen::internal::packet_traits<double>::size;
+    const int64_t len = std::max<int64_t>(4, packet_size);
+    int disagreeing = 0;
+    for (int64_t i = 0; i < len; ++i)
+      for (int64_t j = 0; j < len; ++j) {
+        if (i == j) continue;
+        std::vector<double> zeros(len, 1.0);
+        zeros[i] = 0.0;
+        zeros[j] = -0.0;
+        for (const bool maximum : {false, true}) {
+          if (maximum)
+            for (double& x : zeros) x = -x;
+          std::set<uint64_t> results;
+          for (int64_t shift = 0; shift < modulus; ++shift) {
+            alignas(64) double buffer[32];
+            std::copy(zeros.begin(), zeros.end(), buffer + shift);
+            const Eigen::Map<const Eigen::VectorXd> mapped(buffer + shift, len);
+            results.insert(
+                bits(maximum ? mapped.maxCoeff() : mapped.minCoeff()));
+          }
+          const bool disagree = results.size() > 1;
+          disagreeing += disagree;
+          const std::string label = std::string(maximum ? "max" : "min") +
+                                    " of " + std::to_string(len) +
+                                    " with 0.0 at " + std::to_string(i) +
+                                    " and -0.0 at " + std::to_string(j);
+          if (disagree)
+            expect_true(label + ": declined where the phases disagree",
+                        !stanli::extrema_any_phase(zeros.data(), len, maximum));
+        }
+      }
+    expect_true("some tie of 0.0 and -0.0 makes the packet phases disagree",
+                disagreeing > 0);
+    // The fixed NaN cases above can be shorter than one packet (AVX-512 has
+    // 8 lanes), so sweep one NaN over an array that is two elements longer
+    // than a packet. The Map oracle shows which placements disagree across
+    // phases; at least one must, and extrema_any_phase must decline each.
+    const int64_t nan_len = std::max<int64_t>(4, packet_size) + 2;
+    int nan_disagreeing = 0;
+    for (int64_t i = 0; i < nan_len; ++i)
+      for (const bool maximum : {false, true}) {
+        std::vector<double> values(nan_len);
+        for (int64_t k = 0; k < nan_len; ++k)
+          values[k] = static_cast<double>(k + 1);
+        values[i] = nan;
+        std::set<uint64_t> results;
+        for (int64_t shift = 0; shift < modulus; ++shift) {
+          alignas(64) double buffer[32];
+          std::copy(values.begin(), values.end(), buffer + shift);
+          const Eigen::Map<const Eigen::VectorXd> mapped(buffer + shift,
+                                                         nan_len);
+          results.insert(bits(maximum ? mapped.maxCoeff() : mapped.minCoeff()));
+        }
+        const bool disagree = results.size() > 1;
+        nan_disagreeing += disagree;
+        if (disagree)
+          expect_true(
+              std::string(maximum ? "max" : "min") + " of " +
+                  std::to_string(nan_len) + " with NaN at " +
+                  std::to_string(i) + ": declined where the phases disagree",
+              !stanli::extrema_any_phase(values.data(), nan_len, maximum));
+      }
+    expect_true("some NaN placement makes the packet phases disagree",
+                nan_disagreeing > 0);
+  }
+}
+
+// Known literal values fold with the law that a rolled loop applies to the
+// same values read from data: Stan Math's max of a new std::vector and min
+// of a new row vector, NaN and signed zero included. The packet law can
+// return NaN for max({0, NaN, 2, 3}) where an ascending fold returns 3, and
+// -0 for min([0, -0]) where it returns +0. The loop reads only data, so the
+// compiled program can be evaluated before it runs; whatever evaluates the
+// loop's Reduce ops (the passes or the executor) applies each op's own law
+// through reduce_row_value, not the lowering's fold.
+void test_literal_extrema_fold_matches_loop() {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  // Trip i reduces {0, NaN, 2 i, 3 i} and [0, -0]; trip 1 has the literal's
+  // values. The trips differ, so the loop is not folded to one trip. Where
+  // the packets of a new std::vector of 4 have no fixed phase (AVX), Stan
+  // Math's result depends on the allocation. stanli then folds the literal
+  // only if every phase gives the same value, and refuses it otherwise;
+  // test_extrema_unknown_phase_folds_only_when_phases_agree covers that.
+  //
+  // A Stan Math call that returns a real array (head, tail, segment,
+  // append_array, sort_asc) returns a new std::vector, so its max and min
+  // have the layout of an array literal of the same length. Under NEON,
+  // 1.0 / min(head({1.0, 0.0, -0.0, 1.0}, 4)) once folded in ascending
+  // order to +Inf, while the bare literal gave Stan Math's -Inf. Each case
+  // runs in the model block (the lowerer) and in transformed data (the MIR
+  // interpreter). Where a new std::vector of 4 has a known layout, both
+  // give Stan Math's value of the same call. Otherwise both fold only to a
+  // value that every packet phase gives, and are refused for the packet
+  // phase otherwise. segment of an array copies from element 2 into a new
+  // std::vector, so its packets start at the copy, not at offset 1 of the
+  // literal; under NEON these values give +Inf at offset 1 and -Inf at 0.
+  {
+    const std::vector<double> four{1.0, 0.0, -0.0, 1.0};
+    const std::vector<double> five{1.0, 1.0, 0.0, -0.0, 1.0};
+    struct Case {
+      std::string expr;
+      std::vector<double> value;  // the std::vector that Stan Math reduces
+      bool data = false;          // reads x, whose values the model lacks
+    };
+    const std::vector<Case> cases = {
+        {"{1.0, 0.0, -0.0, 1.0}", four},
+        {"head({1.0, 0.0, -0.0, 1.0}, 4)", stan::math::head(four, 4)},
+        {"tail({1.0, 1.0, 0.0, -0.0, 1.0}, 4)", stan::math::tail(five, 4)},
+        {"segment({1.0, -0.0, 0.0, 1.0, 1.0}, 2, 4)",
+         stan::math::segment(std::vector<double>{1.0, -0.0, 0.0, 1.0, 1.0}, 2,
+                             4)},
+        {"append_array({1.0, 0.0}, {-0.0, 1.0})",
+         stan::math::append_array(std::vector<double>{1.0, 0.0},
+                                  std::vector<double>{-0.0, 1.0})},
+        {"sort_asc(x)", stan::math::sort_asc(four), true}};
+    const bool known = stanli::new_std_vector_layout(4).known();
+    for (const Case& c : cases) {
+      // Stan Math's value of the call: one value where the layout is known,
+      // and otherwise the value that every phase gives, if there is one.
+      std::optional<double> want;
+      if (known)
+        want = 1.0 / stan::math::min(std::vector<double>(c.value));
+      else if (const std::optional<double> m = stanli::extrema_any_phase(
+                   c.value.data(), (int64_t)c.value.size(), false))
+        want = 1.0 / *m;
+      for (const bool td : {false, true}) {
+        // In the model block, x has no known values, so without a known
+        // layout the lowerer refuses the reduction whatever the values are.
+        const bool unknown_grouping = !known && c.data && !td;
+        const std::string refusal = unknown_grouping
+                                        ? "expression grouping is not native"
+                                        : "packet phase";
+        const std::string label = "1.0 / min(" + c.expr + ") in " +
+                                  (td ? "transformed data" : "the model");
+        const std::string v = "real v = 1.0 / min(" + c.expr + ");\n";
+        const std::string source =
+            "data { array[4] real x; }\n" +
+            (td ? "transformed data { " + v + "}\n" : std::string()) +
+            "parameters { real mu; }\nmodel {\n" + (td ? "" : v) +
+            "target += mu * (is_inf(v) ? (v > 0 ? 1 : -1) : 0);\n}\n";
+        const StancResult sr = embedded_stanc_compile(
+            source.c_str(), "owning_extrema.stan", nullptr, 0, 0);
+        if (!sr.mir) throw std::runtime_error(label + ": " + sr.error);
+        try {
+          CompiledModel cm = compile_model(
+              *sr.mir, DataMap::from_json("{\"x\": [1, 0, -0.0, 1]}"), 1);
+          Executor ex(std::move(cm.program));
+          ex.params_data()[0] = 1.0;
+          double g = 0.0;
+          (void)ex.gradient(&g);
+          expect_true(label + ": folds only to a value Stan Math gives",
+                      want.has_value() && !unknown_grouping);
+          if (want)
+            expect_eq(label + ": the sign of Stan Math's infinity", g,
+                      *want > 0 ? 1.0 : -1.0);
+        } catch (const std::exception& e) {
+          expect_true(
+              label + ": refused only for '" + refusal + "', got '" + e.what() +
+                  "'",
+              (!want || unknown_grouping) &&
+                  std::string(e.what()).find(refusal) != std::string::npos);
+        }
+      }
+    }
+  }
+  const std::vector<double> literal{0.0, nan, 2.0, 3.0};
+  if (!stanli::new_std_vector_layout(4).known()) {
+    const StancResult sr =
+        embedded_stanc_compile(R"(
+parameters { real mu; }
+model {
+  real m = max({0.0, not_a_number(), 2.0, 3.0});
+  target += mu * (is_nan(m) ? 10 : m);
+}
+)",
+                               "literal_extrema_avx.stan", nullptr, 0, 0);
+    if (!sr.mir) throw std::runtime_error("literal_extrema_avx: " + sr.error);
+    const std::optional<double> want =
+        stanli::extrema_any_phase(literal.data(), 4, true);
+    try {
+      CompiledModel cm = compile_model(*sr.mir, DataMap::from_json("{}"), 1);
+      Executor ex(std::move(cm.program));
+      ex.params_data()[0] = 1.0;
+      double g = 0.0;
+      (void)ex.gradient(&g);
+      expect_true("unknown phase literal: folds only when the phases agree",
+                  want.has_value());
+      if (want) expect_eq("unknown phase literal: d/dmu", g, *want);
+    } catch (const std::exception& e) {
+      expect_true(std::string("unknown phase literal: refused for the "
+                              "phase, got '") +
+                      e.what() + "'",
+                  !want && std::string(e.what()).find("packet phase") !=
+                               std::string::npos);
+    }
+    return;
+  }
+  const auto max_ref = [&](double scale) {
+    return stan::math::max(std::vector<double>{
+        literal[0], literal[1], literal[2] * scale, literal[3] * scale});
+  };
+  Eigen::RowVectorXd zeros(2);
+  zeros << 0.0, -0.0;
+  const double v_ref = 1.0 / stan::math::min(zeros);
+  const auto code_of = [](double m, double v) {
+    return (std::isnan(m) ? 10.0 : m) +
+           (std::isinf(v) ? (v > 0 ? 100.0 : -100.0) : 0.0);
+  };
+  const int n = 12;
+  const double mu = 0.375;
+  double loop_code = 0.0;
+  for (int i = 1; i <= n; ++i) loop_code += code_of(max_ref(i), v_ref);
+  const double literal_code = n * code_of(max_ref(1), v_ref);
+  const auto run = [&](const std::string& label, const char* source,
+                       const std::string& data, double code) {
+    const StancResult sr =
+        embedded_stanc_compile(source, "literal_extrema.stan", nullptr, 0, 0);
+    if (!sr.mir) throw std::runtime_error(label + ": " + sr.error);
+    CompiledModel cm = compile_model(*sr.mir, DataMap::from_json(data), 1);
+    Executor ex(std::move(cm.program));
+    ex.params_data()[0] = mu;
+    double g = 0.0;
+    const double lp = ex.gradient(&g);
+    expect_eq(label + ": d/dmu is Stan Math's code", g, code);
+    expect_ulp(label + ": log density", lp, mu * code, 4);
+  };
+  std::string a = "[", b = "[", c = "[", d = "[", nz = "[";
+  for (int i = 1; i <= n; ++i) {
+    const std::string sep = i > 1 ? "," : "";
+    a += sep + "0";
+    b += sep + "NaN";
+    c += sep + std::to_string(2 * i);
+    d += sep + std::to_string(3 * i);
+    nz += sep + "-0.0";
+  }
+  const std::string loop_data =
+      "{\"N\": " + std::to_string(n) + ", \"a\": " + a + "], \"b\": " + b +
+      "], \"c\": " + c + "], \"d\": " + d + "], \"nz\": " + nz + "]}";
+  run("loop-indexed extrema", R"(
+data {
+  int N;
+  array[N] real a; array[N] real b; array[N] real c; array[N] real d;
+  array[N] real nz;
+}
+parameters { real mu; }
+model {
+  for (i in 1:N) {
+    real m = max({a[i], b[i], c[i], d[i]});
+    real v = 1.0 / min([a[i], nz[i]]);
+    target += mu * ((is_nan(m) ? 10 : m)
+                    + (is_inf(v) ? (v > 0 ? 100 : -100) : 0));
+  }
+}
+)",
+      loop_data, loop_code);
+  run("literal extrema", R"(
+data { int N; }
+parameters { real mu; }
+model {
+  real m = max({0.0, not_a_number(), 2.0, 3.0});
+  real v = 1.0 / min([0.0, -0.0]);
+  target += N * mu * ((is_nan(m) ? 10 : m)
+                      + (is_inf(v) ? (v > 0 ? 100 : -100) : 0));
+}
+)",
+      "{\"N\": " + std::to_string(n) + "}", literal_code);
+}
+
 // pass_sink_target_add_twosum moves the terms of a user-defined *_lpdf
 // wrapper into the live target. A finite target must not become infinite
 // (or an infinite one finite) because of that move: the wrapper sums its
@@ -16357,6 +17115,8 @@ int main() {
       {"m5_fuse_elementwise_into_loops", test_m5_fuse_elementwise_into_loops},
       {"inline_value_returning_vec_stdlib",
        test_inline_value_returning_vec_stdlib},
+      {"inline_elementwise_bernoulli_stan_oracle",
+       test_inline_elementwise_bernoulli_stan_oracle},
       {"grad_densities_codex_r1", test_grad_densities_codex_r1},
       {"trackb_compiler_perf", test_trackb_compiler_perf},
       {"poisson_o1_fold", test_poisson_o1_fold},
@@ -16365,6 +17125,12 @@ int main() {
 #ifdef STANLI_EMBED_STANC
       {"sink_target_add_twosum_keeps_nonfinite_class",
        test_sink_target_add_twosum_keeps_nonfinite_class},
+      {"literal_reduction_keeps_loop_rolled",
+       test_literal_reduction_keeps_loop_rolled},
+      {"literal_extrema_fold_matches_loop",
+       test_literal_extrema_fold_matches_loop},
+      {"extrema_unknown_phase_folds_only_when_phases_agree",
+       test_extrema_unknown_phase_folds_only_when_phases_agree},
 #endif
   };
   for (const auto& c : cases) {

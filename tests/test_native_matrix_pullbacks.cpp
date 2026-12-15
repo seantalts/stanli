@@ -295,6 +295,254 @@ static void chol(int n) {
   k.backward(ctx);
 }
 
+// OP_CHOLESKY's forward factors in its output and its backward works in the
+// scratch arena. Both give Stan Math's bits, whatever the alignment of the
+// output, and its error message for a matrix that it rejects.
+static void chol_in_place(int n, int misalign) {
+  using namespace stanli;
+  Mat m(n, n);
+  for (int i = 0; i < n; ++i)
+    for (int j = 0; j < n; ++j) m(i, j) = std::sin(0.37 * (i + 3) * (j + 1));
+  Mat a = (m * m.transpose()).eval();
+  a.diagonal().array() += 0.5;
+  std::vector<double> out(n * n + 1), seed(n * n + 1), adj(n * n + 1, -0.0);
+  for (int k = 0; k < n * n; ++k) seed[k + misalign] = std::cos(0.11 * (k + 1));
+  KernelCtx ctx;
+  int dims[] = {n};
+  ctx.n_in = 1;
+  ctx.idata = dims;
+  ctx.n_idata = 1;
+  ctx.in[0] = {a.data(), n * n};
+  ctx.in_adj[0] = {adj.data() + misalign, n * n};
+  ctx.out = {out.data() + misalign, n * n};
+  ctx.out_adj_vec = {seed.data() + misalign, n * n};
+  const Kernel& k = *find_kernel(OP_CHOLESKY);
+  k.forward(ctx);
+  k.backward(ctx);
+  stan::math::nested_rev_autodiff scope;
+  stan::math::var_value<Mat> av(a);
+  auto factor = stan::math::cholesky_decompose(av);
+  Var objective = stan::math::sum(stan::math::elt_multiply(
+      factor, Eigen::Map<const Mat>(seed.data() + misalign, n, n)));
+  stan::math::grad(objective.vi_);
+#ifdef STANLI_ACCELERATE
+  const bool exact = !(stanli::blas::active() &&
+                       n >= stanli::blas::thresholds().cholesky_min_n);
+#else
+  const bool exact = true;
+#endif
+  for (int i = 0; i < n * n; ++i) {
+    check(out[i + misalign], factor.val().data()[i], "Cholesky in place value",
+          exact);
+    // The unblocked pullback (n <= 35) adds a whole matrix, zeros included,
+    // so even the sign of a zero adjoint is Stan Math's.
+    const double want = -0.0 + av.adj().data()[i];
+    if (n > 35) {
+      check(adj[i + misalign], want, "Cholesky blocked adjoint", exact);
+    } else if (exact &&
+               std::memcmp(&adj[i + misalign], &want, sizeof want) != 0 &&
+               ++failures < 12)
+      std::printf("FAIL Cholesky scratch adjoint n=%d [%d] %.17g != %.17g\n", n,
+                  i, adj[i + misalign], want);
+  }
+  // A NaN, an asymmetric and an indefinite matrix: Stan Math's messages.
+  for (int bad = 0; bad < 3 && n >= 2; ++bad) {
+    Mat b = a;
+    if (bad == 0) b(n - 1, 0) = b(0, n - 1) = std::nan("");
+    if (bad == 1) b(n - 1, 0) += 1.0;
+    if (bad == 2) b(n - 1, n - 1) = -1.0;
+    ctx.in[0] = {b.data(), n * n};
+    std::string got, want;
+    try {
+      k.forward(ctx);
+    } catch (const std::exception& e) {
+      got = e.what();
+    }
+    try {
+      stan::math::cholesky_decompose(b);
+    } catch (const std::exception& e) {
+      want = e.what();
+    }
+    if ((got != want || want.empty()) && ++failures < 12)
+      std::printf(
+          "FAIL Cholesky n=%d case %d message\n  got:  %s\n  want: %s\n", n,
+          bad, got.c_str(), want.c_str());
+  }
+}
+
+// OP_CHOLESKY against Stan Math's var cholesky_decompose on `a`: the same
+// bits for the factor and the adjoint of `a` under `seed`, or the same
+// error message when either rejects `a`. `ctx` carries the caller's
+// EvalState, so the backward takes its scratch from that arena.
+static void chol_vs_stan(stanli::KernelCtx& ctx, const Mat& a,
+                         const std::vector<double>& seed, const char* tag) {
+  using namespace stanli;
+  const int n = static_cast<int>(a.rows());
+  std::vector<double> out(n * n), adj(n * n, -0.0),
+      seed_copy(seed.begin(), seed.end());
+  int dims[] = {n};
+  ctx.n_in = 1;
+  ctx.idata = dims;
+  ctx.n_idata = 1;
+  ctx.in[0] = {const_cast<double*>(a.data()), n * n};
+  ctx.in_adj[0] = {adj.data(), n * n};
+  ctx.out = {out.data(), n * n};
+  ctx.out_adj_vec = {seed_copy.data(), n * n};
+  const Kernel& k = *find_kernel(OP_CHOLESKY);
+  std::string got_error, want_error;
+  try {
+    k.forward(ctx);
+    k.backward(ctx);
+  } catch (const std::exception& e) {
+    got_error = e.what();
+  }
+  // The forward checks its input as Stan Math's double overload does (the
+  // var overload names the argument A instead of m).
+  try {
+    (void)stan::math::cholesky_decompose(a);
+  } catch (const std::exception& e) {
+    want_error = e.what();
+  }
+  if (got_error != want_error) {
+    if (++failures < 12)
+      std::printf("FAIL Cholesky %s message\n  got:  %s\n  want: %s\n", tag,
+                  got_error.c_str(), want_error.c_str());
+    return;
+  }
+  if (!want_error.empty()) return;
+  stan::math::nested_rev_autodiff scope;
+  stan::math::var_value<Mat> av(a);
+  auto l = stan::math::cholesky_decompose(av);
+  Var objective = stan::math::sum(
+      stan::math::elt_multiply(l, Eigen::Map<const Mat>(seed.data(), n, n)));
+  stan::math::grad(objective.vi_);
+#ifdef STANLI_ACCELERATE
+  const bool exact = !(stanli::blas::active() &&
+                       n >= stanli::blas::thresholds().cholesky_min_n);
+#else
+  const bool exact = true;
+#endif
+  int mismatches = 0, first = -1;
+  for (int i = 0; i < n * n; ++i) {
+    const double want_l = l.val().data()[i];
+    const double want_a = -0.0 + av.adj().data()[i];
+    const auto same = [&](double got, double want) {
+      // The unblocked pullback (n <= 35) gives Stan Math's bits, signed
+      // zeros included; the blocked one is checked as chol_in_place does.
+      if (n > 35) {
+        const int before = failures;
+        check(got, want, tag, exact);
+        const bool ok = failures == before;
+        failures = before;
+        return ok;
+      }
+      return std::memcmp(&got, &want, sizeof(double)) == 0 ||
+             (std::isnan(got) && std::isnan(want));
+    };
+    if (!same(out[i], want_l) || !same(adj[i], want_a)) {
+      if (first < 0) first = i;
+      ++mismatches;
+    }
+  }
+  if (mismatches > 0 && ++failures < 12)
+    std::printf(
+        "FAIL Cholesky %s: %d mismatches, first [%d] factor "
+        "%.17g/%.17g adjoint %.17g/%.17g\n",
+        tag, mismatches, first, out[first], l.val().data()[first], adj[first],
+        -0.0 + av.adj().data()[first]);
+}
+
+// The unblocked backward (n <= 35) takes its two working matrices from the
+// evaluation's scratch arena. A warmed arena holds old values: the second
+// and later calls must neither read them nor grow the arena, and each call
+// leaves the arena's watermark where it found it. Infinite and nearly
+// singular input give Stan Math's values or Stan Math's message; the
+// blocked size (n = 40) runs unless `unblocked_only` is set (see main).
+static void chol_warmed_arena(bool unblocked_only) {
+  using namespace stanli;
+  const auto spd = [](int n, double ridge) {
+    Mat m(n, n);
+    for (int i = 0; i < n; ++i)
+      for (int j = 0; j < n; ++j) m(i, j) = std::sin(0.37 * (i + 3) * (j + 1));
+    Mat a = (m * m.transpose()).eval();
+    a.diagonal().array() += ridge;
+    return a;
+  };
+  const auto seed_of = [](int n) {
+    std::vector<double> seed(n * n);
+    for (int k = 0; k < n * n; ++k) seed[k] = std::cos(0.11 * (k + 1));
+    return seed;
+  };
+  ScratchArena arena;
+  EvalState state;
+  state.work = &arena;
+  KernelCtx ctx;
+  ctx.eval_state = &state;
+  // Fill the arena with NaN, so that a read of a slot that the backward did
+  // not write shows in its result.
+  const auto poison = [&](size_t doubles) {
+    const ScratchArena::Mark mark = arena.save();
+    double* p = arena.alloc<double>(doubles);
+    for (size_t k = 0; k < doubles; ++k)
+      p[k] = std::numeric_limits<double>::quiet_NaN();
+    arena.restore(mark);
+  };
+  poison(2 * 35 * 35);
+  const size_t blocks = arena.block_count();
+  const size_t capacity = arena.total_capacity_bytes();
+  for (int pass = 0; pass < 2; ++pass)
+    for (int n : {35, 17, 3, 35, 8}) {
+      const ScratchArena::Mark before = arena.save();
+      char tag[64];
+      std::snprintf(tag, sizeof tag, "warmed arena n=%d pass %d", n, pass);
+      chol_vs_stan(ctx, spd(n, 0.5), seed_of(n), tag);
+      const ScratchArena::Mark after = arena.save();
+      if ((after.block != before.block || after.off != before.off) &&
+          ++failures < 12)
+        std::printf("FAIL Cholesky %s: the arena watermark moved\n", tag);
+      poison(2 * 35 * 35);
+    }
+  if ((arena.block_count() != blocks ||
+       arena.total_capacity_bytes() != capacity) &&
+      ++failures < 12)
+    std::printf(
+        "FAIL Cholesky warmed arena grew: %zu blocks, %zu bytes "
+        "(was %zu, %zu)\n",
+        arena.block_count(), arena.total_capacity_bytes(), blocks, capacity);
+
+  const double inf = std::numeric_limits<double>::infinity();
+  for (int n : {3, 8, 40}) {
+    if (unblocked_only && n > 35) continue;
+    char tag[64];
+    Mat a = spd(n, 0.5);
+    a(0, 0) = inf;
+    std::snprintf(tag, sizeof tag, "n=%d infinite diagonal", n);
+    chol_vs_stan(ctx, a, seed_of(n), tag);
+    a = spd(n, 0.5);
+    a(n - 1, n - 1) = inf;
+    std::snprintf(tag, sizeof tag, "n=%d infinite last diagonal", n);
+    chol_vs_stan(ctx, a, seed_of(n), tag);
+    a = spd(n, 0.5);
+    a(n - 1, 0) = a(0, n - 1) = inf;
+    std::snprintf(tag, sizeof tag, "n=%d infinite off-diagonal pair", n);
+    chol_vs_stan(ctx, a, seed_of(n), tag);
+    a = spd(n, 0.5);
+    a(n - 1, 0) = a(0, n - 1) = -inf;
+    std::snprintf(tag, sizeof tag, "n=%d negative infinite pair", n);
+    chol_vs_stan(ctx, a, seed_of(n), tag);
+    // Nearly singular: a rank-one matrix plus a ridge at or just above the
+    // last pivots' rounding, so that some sizes factor and some do not.
+    for (double ridge : {1e-6, 1e-10, 1e-13, 1e-15, 0.0}) {
+      Vec v(n);
+      for (int i = 0; i < n; ++i) v[i] = 1.0 + 0.25 * std::sin(1.3 * i);
+      Mat b = (v * v.transpose()).eval();
+      b.diagonal().array() += ridge;
+      std::snprintf(tag, sizeof tag, "n=%d rank one + %g", n, ridge);
+      chol_vs_stan(ctx, b, seed_of(n), tag);
+    }
+  }
+}
+
 // A scaling-and-squaring matrix exponential coded independently of
 // stan-math, in long double, as a finite-difference oracle for matrix_exp's
 // block-identity backward. On this toolchain long double equals double, so
@@ -1570,6 +1818,10 @@ int main(int argc, char** argv) {
   gp(4, 2, 6, stanli::kGpExpQuad, false, 0.7, 1e150, 1e100);
   for (int n : {0, 1, 5, 35, 36, 80})
     if (!unblocked_only || n <= 35) chol(n);
+  for (int n : {1, 2, 3, 4, 7, 11, 16, 17, 31, 32, 33, 35, 36, 40, 64})
+    for (int misalign : {0, 1})
+      if (!unblocked_only || n <= 35) chol_in_place(n, misalign);
+  chol_warmed_arena(unblocked_only);
   for (int n : {0, 1, 2, 5, 10, 20})
     for (bool active : {false, true})
       for (unsigned seed_val = 1; seed_val <= 4; ++seed_val)

@@ -6108,18 +6108,111 @@ void test_m2_expanded_block_simd_parity() {
           std::vector<double> g_i = gradient(*r_i, pts[pi], &lp_i);
           if (r_j) {
             std::vector<double> g_j = gradient(*r_j, pts[pi], &lp_j);
+            const auto bits_or_nan = [&](double a, double b) {
+              return (std::isnan(a) && std::isnan(b)) || same_bits(a, b);
+            };
             expect_true(tag + " pt" + std::to_string(pi) + " lp bits",
-                        same_bits(lp_i, lp_j));
+                        bits_or_nan(lp_i, lp_j));
             for (int k = 0; k <= N; ++k) {
               expect_true(tag + " pt" + std::to_string(pi) + " g[" +
                               std::to_string(k) + "] bits",
-                          same_bits(g_i[k], g_j[k]));
+                          bits_or_nan(g_i[k], g_j[k]));
             }
           }
         }
       }
     }
   }
+}
+
+// The pullbacks of log1p_exp and erfc outside block loops. log1p_exp's slope
+// is inv_logit_lane, which the JIT's block path computes 64 lanes at a time
+// for vectors of 4 or more and element by element otherwise; erfc's slope is
+// computed inline by the JIT. Both must have the interpreter's bits,
+// including at the 700 cutoff, erfc's |x| = 2 switch and underflow, a
+// finite x whose square overflows (1e200), a nonzero subnormal slope (27),
+// the infinities and NaN, and nonfinite seeds. A NaN result must be NaN on
+// both paths; its sign and payload may differ. Every other value must have
+// the same bits.
+void test_jit_vector_log1p_exp_erfc() {
+  const auto same_bits = [](double a, double b) {
+    if (std::isnan(a) || std::isnan(b)) return std::isnan(a) && std::isnan(b);
+    return std::memcmp(&a, &b, sizeof(double)) == 0;
+  };
+  {
+    // The x = 27 point is meant to give erfc a subnormal, nonzero slope.
+    const double slope =
+        1.1283791670955126 * std::exp(-27.0 * 27.0);  // 2/sqrt(pi)
+    expect_true("erfc slope at 27 is subnormal",
+                slope > 0.0 && slope < std::numeric_limits<double>::min());
+  }
+  for (const UnaryOp u : {UnaryOp::Log1pExp, UnaryOp::Erfc})
+    for (const int N : {70, 5, 3, 1})
+      for (const bool joint : {false, true}) {
+        const std::string tag =
+            std::string("jit ") + (u == UnaryOp::Erfc ? "erfc" : "log1p_exp") +
+            " n" + std::to_string(N) + (joint ? " joint" : " split");
+        auto M = std::make_unique<Model>();
+        Builder b(M->m);
+        M->lp = b.begin_function(FunctionRole::LogProb);
+        const Type ty = N == 1 ? Type::scalar() : Type::vec(N);
+        const ValueId x = b.param(ty);
+        const ValueId s = b.param(ty);
+        const ValueId y = b.unary(u, x);
+        const ValueId ys = b.binary(BinaryOp::Mul, y, s);
+        b.target_add(N == 1 ? ys : b.reduce(ReduceOp::Sum, ys));
+        AdOptions aopt;
+        aopt.joint = joint;
+        M->ad = build_reverse_ad(M->m, M->lp, aopt);
+        lower_to_core(M->m);
+        auto r_i = runner(*M);
+        if (!jit_available()) continue;
+        JitPolicy pol;
+        pol.mode = JitMode::Force;
+        JitEntries e;
+        if (joint) {
+          e.fwd = M->ad.fwdbwd_fn;
+        } else {
+          e.fwd = M->ad.fwd_fn;
+          e.bwd = M->ad.bwd_fn;
+        }
+        auto code = JitRunner::compile(M->m, e, pol, tag.c_str());
+        expect_true(tag + " compiles", code && code->compiled());
+        auto r_j = runner(*M);
+        r_j->set_jit(code);
+        std::vector<double> base(2 * N);
+        for (int k = 0; k < N; ++k) {
+          base[k] = -3.0 + 6.0 * k / std::max(N - 1, 1);
+          base[N + k] = 0.75 - 0.01 * k;
+        }
+        const double inf = std::numeric_limits<double>::infinity();
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        std::vector<std::vector<double>> pts{base};
+        for (const double ev :
+             {0.0,    -0.0,  2.0,   -2.0,   2.0000000000000004,
+              -2.5,   6.0,   27.5,  30.0,   -36.0,
+              699.9,  700.0, 700.5, -700.5, -744.0,
+              -746.0, 800.0, 27.0,  1e200,  -1e200,
+              inf,    -inf,  qnan,  -qnan})
+          for (const double sv : {1.25, -0.0, inf, -inf, qnan})
+            for (const int lane : {0, N - 1}) {
+              std::vector<double> pt = base;
+              pt[lane] = ev;
+              pt[N + lane] = sv;
+              pts.push_back(std::move(pt));
+            }
+        for (size_t pi = 0; pi < pts.size(); ++pi) {
+          double lp_i = 0.0, lp_j = 0.0;
+          const std::vector<double> g_i = gradient(*r_i, pts[pi], &lp_i);
+          const std::vector<double> g_j = gradient(*r_j, pts[pi], &lp_j);
+          expect_true(tag + " pt" + std::to_string(pi) + " lp bits",
+                      same_bits(lp_i, lp_j));
+          for (size_t k = 0; k < g_i.size(); ++k)
+            expect_true(tag + " pt" + std::to_string(pi) + " g[" +
+                            std::to_string(k) + "] bits",
+                        same_bits(g_i[k], g_j[k]));
+        }
+      }
 }
 
 // log1m outside a loop: the JIT computes log1p(-x) itself and calls the
@@ -8227,6 +8320,7 @@ int main() {
       {"chunk_reduce_64", test_chunk_reduce_64},
       {"m2_expanded_block_simd_parity", test_m2_expanded_block_simd_parity},
       {"jit_vector_log1m", test_jit_vector_log1m},
+      {"jit_vector_log1p_exp_erfc", test_jit_vector_log1p_exp_erfc},
       {"m2_speculative_checked_block_loop",
        test_m2_speculative_checked_block_loop},
       {"m2_prove_no_throw_e2e", test_m2_prove_no_throw_e2e},

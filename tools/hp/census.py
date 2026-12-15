@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Vocabulary census of the corpus MIR: functions, densities, constraints.
 
-  tools/hp/census.py deps/posteriordb --stanc deps/stanc3/stanc --out census.json
+  tools/hp/census.py deps/posteriordb --out census.json
+
+The MIR comes from the pinned deps/stanc3/stanc (common.pinned_stanc());
+--stanc names another compiler, which is not checked against the pins.
 """
 import argparse
 import collections
@@ -9,13 +12,11 @@ import concurrent.futures
 import json
 import pathlib
 import re
-import shutil
-import subprocess
 import sys
-import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from corpus_inventory import corpus_cases  # noqa: E402
+from common import mir_text, pinned_stanc  # noqa: E402
 from sexp import field, parse, walk  # noqa: E402
 
 SECTIONS = ("prepare_data", "log_prob", "generate_quantities")
@@ -50,43 +51,35 @@ def scan(section):
     return funcs, cons, stmts
 
 
-def one(case, stanc, work):
-    d = pathlib.Path(tempfile.mkdtemp(dir=work))
+def one(case, stanc):
     try:
-        stan = d / "model.stan"
-        shutil.copyfile(case.source, stan)
-        r = subprocess.run([str(stanc), "--O0", "--debug-optimized-mir", stan.name],
-                           cwd=d, capture_output=True, text=True, timeout=300)
-        if r.returncode:
-            return case.name, None
-        tree = parse(r.stdout)
-        out = {}
-        for s in SECTIONS + ("functions_block",):
-            try:
-                out[s] = scan(field(tree, s))
-            except KeyError:
-                out[s] = (collections.Counter(),) * 3
-        return case.name, out
-    finally:
-        shutil.rmtree(d, ignore_errors=True)
+        tree = parse(mir_text(pathlib.Path(case.source).read_bytes(), stanc))
+    except RuntimeError:
+        return case.name, None
+    out = {}
+    for s in SECTIONS + ("functions_block",):
+        try:
+            out[s] = scan(field(tree, s))
+        except KeyError:
+            out[s] = (collections.Counter(),) * 3
+    return case.name, out
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("pdb", type=pathlib.Path)
-    ap.add_argument("--stanc", type=pathlib.Path, required=True)
+    ap.add_argument("--stanc", type=pathlib.Path)
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--out", type=pathlib.Path, required=True)
     a = ap.parse_args()
     cases = corpus_cases(a.pdb, "all", include_language=True)
-    work = tempfile.mkdtemp()
+    stanc = a.stanc.resolve() if a.stanc else pinned_stanc()
     rows = {}
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
-        futs = [pool.submit(one, c, a.stanc.resolve(), work) for c in cases.values()]
+        futs = [pool.submit(one, c, stanc) for c in cases.values()]
         for f in futs:
             name, out = f.result()
             rows[name] = out
-    shutil.rmtree(work, ignore_errors=True)
     dump = {}
     for name, out in rows.items():
         if out is None:

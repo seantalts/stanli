@@ -610,6 +610,13 @@ endif()
 add_library(stanli_ir_objects OBJECT ${STANLI_IR_SOURCES})
 target_include_directories(stanli_ir_objects PRIVATE runtime/include)
 target_link_libraries(stanli_ir_objects PRIVATE stanmath)
+# Let GCC evaluate both arms of floating-point selects in block_math.hpp
+# (block_inv_logit, block_log1p_exp) so the shipped SSE2 build auto-vectorizes
+# instead of leaving them scalar under -ftrapping-math. Scoped PRIVATE to the
+# stanli IR and runtime object libraries (not stanmath INTERFACE) so external
+# Stan Math/Services callers keep their default flags. Assumes the standard
+# masked-FP-exception environment; clang already defaults to -fno-trapping-math.
+target_compile_options(stanli_ir_objects PRIVATE -fno-trapping-math)
 if(STANLI_ENABLE_JIT)
   # stanlir_jit_runner.cpp and stanlir_runner.cpp call the crate under
   # STANLI_HAS_JIT and include stanli_jit_exec.h. Every library built from
@@ -639,6 +646,7 @@ endif()
 add_library(stanli_runtime_objects OBJECT ${STANLI_RUNTIME_SOURCES})
 target_include_directories(stanli_runtime_objects PRIVATE runtime/include)
 target_link_libraries(stanli_runtime_objects PRIVATE stanmath)
+target_compile_options(stanli_runtime_objects PRIVATE -fno-trapping-math)
 if(NOT EMSCRIPTEN)
   # Preserve Threads::Threads' compile requirements (notably -pthread on
   # Linux) now that these sources are compiled outside their final targets.
@@ -1816,10 +1824,20 @@ add_test(NAME test_stanlir_stage COMMAND test_stanlir_stage
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 stanli_add_test(test_cross_path DEBUG_SWITCHES_ONLY)
 stanli_add_test(test_rapidjson_ns SOURCES tests/test_rapidjson_ns_stock.cpp)
-stanli_add_test(test_stdlib_density SOURCES
+stanli_add_test(test_stdlib_density NO_REGISTER SOURCES
   tests/test_stdlib_density_part1.cpp tests/test_stdlib_density_part2.cpp
   tests/test_stdlib_density_part3.cpp tests/test_stdlib_density_part4.cpp
   tests/test_stdlib_density_part5.cpp)
+# Every density family in one process takes over four minutes under
+# AddressSanitizer, so ctest runs its test groups in shards.
+set(STANLI_STDLIB_DENSITY_SHARDS 8)
+math(EXPR _stdlib_density_last "${STANLI_STDLIB_DENSITY_SHARDS} - 1")
+foreach(_shard RANGE ${_stdlib_density_last})
+  add_test(NAME test_stdlib_density_${_shard}
+           COMMAND $<TARGET_FILE:test_stdlib_density>
+                   --shard ${_shard}/${STANLI_STDLIB_DENSITY_SHARDS}
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+endforeach()
 # @vjp functions, compiled from Stan source by the embedded stanc3: once on
 # the interpreter and once with every program on the JIT, both verifying the
 # IR after each pass.

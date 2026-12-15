@@ -7474,8 +7474,11 @@ std::optional<Val> Lowerer::function_body(const mir::FunDef& f,
 // min and max. An int pair selects; a container reduces in ascending order
 // with strict comparisons, keeping the first extremum, as the register
 // program's EXTREMA_RANGE does for var and int operands; its reverse rule
-// sends the adjoint to that element. A data container whose source layout
-// lets Eigen group its traversal is refused.
+// sends the adjoint to that element. A data container reduces with the
+// grouping of its source layout, and is refused when that is unknown. Known
+// values of a new std::vector (an array literal, or a call such as head
+// that returns a real array) whose phase depends on its allocation fold
+// only if every phase gives the same result.
 Val Lowerer::extrema(const mir::Expr& e, const mir::ExtremaCall& call) {
   const bool maximum = call.kind == mir::ExtremaKind::Max;
   if (call.surface == mir::ExtremaSurface::IntPair) {
@@ -7508,24 +7511,47 @@ Val Lowerer::extrema(const mir::Expr& e, const mir::ExtremaCall& call) {
                                 : std::numeric_limits<double>::infinity(),
                         false);
   }
-  if (a.known) {
-    double r = a.kv[0];
-    for (double x : a.kv)
-      if (maximum ? r < x : x < r) r = x;
-    return known_scalar(r, integer);
-  }
   // Matrix<var>, vector<var> and std::vector<var> reduce in ascending
   // order; a data container keeps the grouping of its source expression's
   // double evaluator (Lowering::reduction_grouping).
   const bool active = autodiff(e.args[0]);
   SumGrouping grouping = SumGrouping::InOrder;
   int64_t phase = 0;
-  if (!integer && !active) {
-    const ExpressionLayout layout = mir::source_expression_layout(e.args[0]);
-    if (!layout.known()) refuse(e.name + ": expression grouping is not native");
+  const ExpressionLayout layout = integer || active
+                                      ? ExpressionLayout::scalar()
+                                      : mir::extrema_layout(e.args[0], a.len);
+  if (layout.known()) {
     std::tie(grouping, phase) = sum_grouping(layout);
     phase %= extrema_phase_modulus();
   }
+  if (a.known) {
+    // Known values fold with the law that the Reduce op below would apply
+    // at run time, so a NaN or a tie of +0 and -0 gives the same result as
+    // when the values arrive in a loop. Integers, and other values without
+    // a known layout, fold in ascending order. A new std::vector (an array
+    // literal, or head, sort_asc and other calls that return a real array)
+    // whose packet phase depends on its allocation folds only when the
+    // ascending order and every packet phase agree, and is refused
+    // otherwise.
+    if (!integer && !active && mir::allocation_phased(e.args[0], a.len)) {
+      if (const std::optional<double> r =
+              extrema_any_phase(a.kv.data(), (int64_t)a.kv.size(), maximum))
+        return known_scalar(*r, false);
+      refuse(e.name + ": the result depends on an unknown packet phase");
+    }
+    if (integer || !layout.known()) {
+      double r = a.kv[0];
+      for (double x : a.kv)
+        if (maximum ? r < x : x < r) r = x;
+      return known_scalar(r, integer);
+    }
+    return known_scalar(
+        reduce_row_value(maximum ? ReduceOp::Max : ReduceOp::Min,
+                         (uint8_t)grouping, (uint32_t)phase, a.kv.data(),
+                         (int64_t)a.kv.size()),
+        false);
+  }
+  if (!layout.known()) refuse(e.name + ": expression grouping is not native");
   Val r;
   r.is_int = integer;
   r.v = b_.reduce(maximum ? ReduceOp::Max : ReduceOp::Min, materialize(a),

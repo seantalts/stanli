@@ -741,7 +741,19 @@ void chol_fwd(KernelCtx& ctx) {
   }
 #endif
   if (n == 2 && fixed_small_matrices()) return chol_fwd_t<2>(ctx);
-  chol_fwd_t<Eigen::Dynamic>(ctx);
+  // Stan Math's cholesky_decompose: the same checks and Eigen's LLT, which
+  // here factors the output in place instead of in a new matrix.
+  static constexpr const char* function = "cholesky_decompose";
+  CMapM a(ctx.in[0].data, n, n);
+  stan::math::check_symmetric(function, "m", a);
+  stan::math::check_not_nan(function, "m", a);
+  MapM l(ctx.out.data, n, n);
+  if (l.data() != a.data()) l = a;
+  Eigen::LLT<Eigen::Ref<MatD>> llt(l);
+  if (llt.info() != Eigen::Success || !(l.diagonal().array() > 0.0).all())
+    stan::math::throw_domain_error(function, "Matrix",
+                                   " is not positive definite", "m");
+  l.triangularView<Eigen::StrictlyUpper>().setZero();
 }
 // Minimal adjoint views let the pinned Stan Math pullbacks operate directly
 // on the saved factor and executor adjoints, with no vari or nested tape.
@@ -773,6 +785,36 @@ void chol_bwd_small(KernelCtx& ctx, int n) {
   }
   for (int i = 0; i < n * n; ++i) ctx.in_adj[0].data[i] += adjA[i];
 }
+// Stan Math's unblocked_cholesky_lambda step for step, with its two working
+// matrices in the scratch arena instead of on the heap.
+void chol_bwd_unblocked(KernelCtx& ctx, int64_t n) {
+  const double* __restrict L_A = ctx.out.data;  // column-major factor
+  const double* L_adj = ctx.out_adj_vec.data;
+  ScratchMark mark(ctx_scratch(ctx));
+  // adjL is row-major and adjA column-major, as in Stan Math.
+  double* __restrict adjL = mark.alloc<double>(static_cast<size_t>(n * n));
+  double* __restrict adjA = mark.alloc_zero<double>(static_cast<size_t>(n * n));
+  for (int64_t i = 0; i < n; ++i)
+    for (int64_t j = 0; j <= i; ++j) adjL[i * n + j] = L_adj[j * n + i];
+  for (int64_t i = n - 1; i >= 0; --i) {
+    for (int64_t j = i; j >= 0; --j) {
+      double a_ij;
+      if (i == j) {
+        a_ij = 0.5 * adjL[i * n + j] / L_A[j * n + i];
+      } else {
+        a_ij = adjL[i * n + j] / L_A[j * n + j];
+        adjL[j * n + j] -= adjL[i * n + j] * L_A[j * n + i] / L_A[j * n + j];
+      }
+      adjA[j * n + i] = a_ij;
+      for (int64_t k = j - 1; k >= 0; --k) {
+        adjL[i * n + k] -= a_ij * L_A[k * n + j];
+        adjL[j * n + k] -= a_ij * L_A[k * n + i];
+      }
+    }
+  }
+  double* adj = ctx.in_adj[0].data;
+  for (int64_t k = 0; k < n * n; ++k) adj[k] += adjA[k];
+}
 void chol_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
   const int64_t n = ctx.idata[0];
@@ -784,13 +826,11 @@ void chol_bwd(KernelCtx& ctx) {
 #endif
   if (n <= 2 && fixed_small_matrices())
     return chol_bwd_small(ctx, static_cast<int>(n));
+  if (n <= 35) return chol_bwd_unblocked(ctx, n);
   CMapM factor(ctx.out.data, n, n);
   MatrixAdjointView out{MapM(ctx.out_adj_vec.data, n, n)};
   MatrixAdjointView in{MapM(ctx.in_adj[0].data, n, n)};
-  if (n <= 35)
-    stan::math::internal::unblocked_cholesky_lambda(factor, out, in)();
-  else
-    stan::math::internal::cholesky_lambda(factor, out, in)();
+  stan::math::internal::cholesky_lambda(factor, out, in)();
 }
 
 // ---- matrix_exp(A) ---------------------------------------------------------

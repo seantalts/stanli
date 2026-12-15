@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from common import v  # noqa: E402
+from common import pinned_stanc, v  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -38,6 +38,12 @@ def main():
     ap.add_argument("--timeout", type=int, default=1500)
     ap.add_argument("extra", nargs="*")
     a = ap.parse_args()
+    # Each worker would fail the same check and write an error JSON that a
+    # rerun then skips, so check the compiler before launching any worker.
+    try:
+        pinned_stanc()
+    except RuntimeError as e:
+        sys.exit("survey.py: %s" % e)
     refs, _ = v.replay_refs(v.native_platform(), "clang")
     models = sorted(refs)
     if a.models_file:

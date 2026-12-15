@@ -9,6 +9,7 @@
 #include <stanli/mir.hpp>
 #include <stanli/mir_interp.hpp>
 #include <stanli/packet_unary.hpp>
+#include <stanli/stanlir.hpp>
 #include <stan/math.hpp>
 #include <stan/model/indexing.hpp>
 #include <algorithm>
@@ -234,6 +235,22 @@ static void test_expression_layout_policy() {
   between.args = {start, count};
   Expr inner_range = inner;
   inner_range.args = {array_vector, single, between};
+  // `{a, b}` builds a new std::vector and `[a, b]` a new row vector, so
+  // Stan Math reduces either one as it reduces a named container.
+  Expr real_value;
+  real_value.kind = Expr::Var;
+  real_value.unsized.leaf = UnsizedLeaf::Real;
+  Expr array_literal;
+  array_literal.kind = Expr::FunApp;
+  array_literal.fn_lib = Expr::Lib::Internal;
+  array_literal.name = "FnMakeArray";
+  array_literal.unsized.leaf = UnsizedLeaf::Real;
+  array_literal.unsized.depth = 1;
+  array_literal.args = {real_value, real_value};
+  Expr row_literal = array_literal;
+  row_literal.name = "FnMakeRowVec";
+  row_literal.unsized.leaf = UnsizedLeaf::RowVector;
+  row_literal.unsized.depth = 0;
   if (stanli::mir::source_expression_layout(exp_gather) !=
           ExpressionLayout::scalar() ||
       stanli::mir::source_expression_layout(segment_gather) !=
@@ -244,9 +261,59 @@ static void test_expression_layout_policy() {
       stanli::mir::source_expression_layout(inner) !=
           ExpressionLayout::direct() ||
       stanli::mir::source_expression_layout(inner_range) !=
-          ExpressionLayout::direct(1)) {
+          ExpressionLayout::direct(1) ||
+      stanli::mir::source_expression_layout(array_literal) !=
+          stanli::new_std_vector_layout(2) ||
+      stanli::mir::source_expression_layout(row_literal) !=
+          ExpressionLayout::direct()) {
     ++failures;
     std::printf("FAIL MIR source expression layout policy\n");
+  }
+
+  // An array literal is a new std::vector, which Stan Math maps without
+  // knowing its alignment. Wherever operator new may place its storage, a
+  // known layout must give Stan Math's max and min, NaN and signed zeros
+  // included; on a target whose packets need more alignment than operator
+  // new gives, it must not claim lane zero for a vector that can form one.
+  {
+    constexpr int64_t step =
+        __STDCPP_DEFAULT_NEW_ALIGNMENT__ / static_cast<int64_t>(sizeof(double));
+    const int64_t packet = Eigen::internal::packet_traits<double>::size;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const std::vector<std::vector<double>> cases = {
+        {0.0, nan, 2.0, 3.0},
+        {0.0, -0.0},
+        {-0.0, 0.0},
+        {nan, 1.0},
+        {1.0, nan, -0.0, 0.0, 2.0, nan, 5.0, -1.0, 0.0}};
+    bool layout_ok = true;
+    for (const std::vector<double>& values : cases) {
+      const int64_t len = static_cast<int64_t>(values.size());
+      const ExpressionLayout layout = stanli::new_std_vector_layout(len);
+      if (layout.direct_access() && layout.element_offset == 0 &&
+          len >= packet && stanli::extrema_phase_modulus() > step)
+        layout_ok = false;
+      if (!layout.known()) continue;
+      const auto [grouping, phase] = stanli::sum_grouping(layout);
+      alignas(64) double buffer[32];
+      for (int64_t shift = 0; shift + len <= 32; shift += step) {
+        std::copy(values.begin(), values.end(), buffer + shift);
+        // stan::math::max(std::vector) reduces this Map of its storage.
+        const Eigen::Map<const Eigen::VectorXd> mapped(buffer + shift, len);
+        for (const bool maximum : {true, false}) {
+          const double want = maximum ? mapped.maxCoeff() : mapped.minCoeff();
+          const double got = stanli::ir::reduce_row_value(
+              maximum ? stanli::ir::ReduceOp::Max : stanli::ir::ReduceOp::Min,
+              static_cast<uint8_t>(grouping), static_cast<uint32_t>(phase),
+              values.data(), len);
+          if (layout_bits(got) != layout_bits(want)) layout_ok = false;
+        }
+      }
+    }
+    if (!layout_ok) {
+      ++failures;
+      std::printf("FAIL MIR array literal layout matches Stan Math's Map\n");
+    }
   }
 
   // Pin the policy to two actual Stan Math reduction expressions. An owning
