@@ -8376,6 +8376,130 @@ fn split_loop_chunks_promote_and_carry_values_across_chunks() {
     }
 }
 
+/// A Const scalar is read from the pool (`SlotFacts::sources`), but its
+/// adjoint cell lives in `IrFrame::adj` like any other. A scope that keeps
+/// the cell in a variable loads it before the first adjoint op, so an
+/// accumulation adds to the seeded value, whether the read that follows runs
+/// in the same function or in a later chunk.
+#[test]
+fn source_backed_scalar_keeps_its_live_adjoint() {
+    for split in [false, true] {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(1, 0);
+        let c = b.konst(2.0);
+        let one = b.konst(1.0);
+        let inc = b.konst(0.25);
+        b.cells(fwd, &[c]);
+        b.adj(A_WHOLE, &[c, one]);
+        let mut pad = x;
+        if split {
+            // > WHOLE_OPS (1024) ops, so `Planner` puts the read in a later
+            // chunk than the accumulation.
+            for _ in 0..1100 {
+                pad = b.binary(B_ADD, pad, inc);
+            }
+        }
+        let dc = b.emit1(op::ADJ_READ, 0, &[c], 1);
+        b.target_add(dc);
+        b.target_add(pad);
+        b.entries[0] = fwd;
+        let n_adj = b.functions[fwd as usize].n_adj;
+        assert_eq!(n_adj, 1);
+
+        let slr = b.serialize(&offsets());
+        if split {
+            let m = crate::slr1::decode(&slr).unwrap();
+            let chunks = crate::lower::chunk_clifs(&m, fwd, 2).unwrap();
+            assert!(chunks.len() >= 2, "expected a split body");
+        }
+        let pad_want = if split { 1.5 + 1100.0 * 0.25 } else { 1.5 };
+        let table = callouts();
+        for level in [0, 2] {
+            let j = jit(&slr, level);
+            let mut t = TestFrame::new(&b, n_adj, vec![1.5], &table);
+            t.adj[0] = 7.0;
+            assert_eq!(t.run(&j, 0), 0);
+            assert_eq!(t.adj[0], 8.0, "split {split} level {level}: adjoint");
+            assert_eq!(t.f.lp, 8.0 + pad_want, "split {split} level {level}: lp");
+        }
+    }
+}
+
+/// An `ADJ_ZERO_PREFIX` in one arm of an If defines a variable for each
+/// promoted cell below its count. A loop in the other arm that reads only
+/// primal values and then rejects must not spill that variable on its
+/// failure edge: on this path nothing defined it, and the store would
+/// overwrite the untouched adjoint with 0.0.
+#[test]
+fn reject_does_not_spill_an_adjoint_from_a_sibling_arm() {
+    use crate::slr1_gen::ADJ_ZERO_PREFIX;
+    let mut b = Builder::new();
+    b.messages = vec![b"bad".to_vec()];
+    let fwd = b.begin_function();
+    let x = b.arg(4, 0);
+    let flag = b.arg(1, 4);
+    let lo = b.konst(0.0);
+    let zero = b.konst(0.0);
+    // A trip count from data keeps the loop rolled (`counted_loop`).
+    let hi_arg = b.arg(1, 5);
+    let hi = b.extract(hi_arg, lo);
+    let s = b.extract(x, lo);
+    b.cells(fwd, &[s]);
+    let take_zero = b.cmp(cmp::GT, flag, zero);
+    b.if_else(
+        take_zero,
+        0,
+        |b| {
+            b.emit(op::ADJ_ZERO, 0, ADJ_ZERO_PREFIX, &[], &[], 0, 0, 1);
+            vec![]
+        },
+        |b| {
+            let out = b.for_loop(lo, hi, &[zero], |b, iv, c| {
+                let xi = b.extract(x, iv);
+                let neg = b.cmp(cmp::LT, xi, zero);
+                b.if_else(
+                    neg,
+                    0,
+                    |b| {
+                        b.emit(op::REJECT, 0, 0, &[xi], &[], 0, 0, 0);
+                        vec![]
+                    },
+                    |_| vec![],
+                );
+                let t = b.binary(B_ADD, c[0], s);
+                vec![b.binary(B_ADD, t, xi)]
+            });
+            b.target_add(out[0]);
+            vec![]
+        },
+    );
+    b.entries[0] = fwd;
+    let n_adj = b.functions[fwd as usize].n_adj;
+    assert_eq!(n_adj, 1);
+
+    let slr = b.serialize(&offsets());
+    let table = callouts();
+    for level in [0, 2] {
+        let j = jit(&slr, level);
+        // The loop arm rejects on trip 2 and leaves the adjoint alone.
+        let mut t = TestFrame::new(&b, n_adj, vec![1.0, 2.0, -3.0, 4.0, 0.0, 3.0], &table);
+        t.adj[0] = 7.0;
+        assert_eq!(t.run(&j, 0), 1, "level {level}");
+        assert_eq!(
+            t.errors,
+            vec!["message kind=1 id=0 [-3.0]"],
+            "level {level}"
+        );
+        assert_eq!(t.adj[0], 7.0, "level {level}: untouched adjoint");
+        // The zeroing arm clears it.
+        let mut t = TestFrame::new(&b, n_adj, vec![1.0, 2.0, -3.0, 4.0, 1.0, 3.0], &table);
+        t.adj[0] = 7.0;
+        assert_eq!(t.run(&j, 0), 0, "level {level}");
+        assert_eq!(t.adj[0], 0.0, "level {level}: zeroed adjoint");
+    }
+}
+
 /// Mixed vector + promoted-scalar `REJECT` inside a light loop flushes the
 /// observable promoted adjoint prefix accumulated on prior trips before aborting.
 #[test]

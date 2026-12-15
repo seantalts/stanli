@@ -1441,27 +1441,29 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.switch_to_block(bodyb);
         self.push_scope(true);
         self.scopes.last_mut().unwrap().body = body_region;
-        // Pre-seed actively promoted `Adj` keys touched anywhere in the body
-        // so a cold failure edge positioned before an adjoint write in program
-        // order still flushes updates carried around the backedge from prior
-        // trips. Gated on active promotion (`promo_depth > 0` or `held`) so a
-        // later loop outside every scope never flushes a stale SSA variable
-        // left over in `self.vars` from an earlier loop scope.
+        // Pre-seed actively promoted `Adj` keys that the body's adjoint ops
+        // touch, so a cold failure edge positioned before an adjoint write in
+        // program order still flushes updates carried around the backedge
+        // from prior trips. Gated on active promotion (`promo_depth > 0` or
+        // `held`) so a later loop outside every scope never flushes a stale
+        // SSA variable left over in `self.vars` from an earlier loop scope.
+        //
+        // The keys come from `scope_loads`, the walk by which `enter_scope`
+        // places its loads, so each one was loaded ahead of the op that
+        // holds this loop and has a value on every path into it. A key that
+        // only adjoint-free ops touch may have a variable that only a
+        // sibling arm defined (an `ADJ_ZERO_PREFIX` there defines every
+        // promoted cell below its count); spilling it here would store 0.0.
         if (self.promo_depth > 0 || !self.held.is_empty())
             && body_region != NONE
             && (body_region as usize) < self.m.regions.len()
         {
             let mut keys = Vec::new();
-            let mut seen = HashSet::default();
+            let (mut seen, mut first) = (HashSet::default(), HashSet::default());
             let mut on_stack = vec![false; self.m.regions.len()];
             on_stack[body_region as usize] = true;
-            for &a in &self.m.regions[body_region as usize].args {
-                self.touched_value(a, &mut keys, &mut seen);
-            }
-            for &qi in &self.m.regions[body_region as usize].ops {
-                let q = self.m.ops[qi as usize];
-                self.touched(&q, &mut keys, &mut seen, &mut on_stack, 1);
-            }
+            let ops = &self.m.regions[body_region as usize].ops;
+            self.scope_loads(ops, &mut keys, &mut seen, &mut first, &mut on_stack, 2);
             let fail_adj: Vec<(Sp, i64)> = keys
                 .into_iter()
                 .filter(|k| {
@@ -1651,7 +1653,8 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     /// The promoted slots that ops `ops` touch, as `touched` finds them, with
     /// three exceptions that spare a scope dead loads. A value read from its
-    /// source (`SlotFacts::sources`) never touches its slot. An adjoint cell
+    /// source (`SlotFacts::sources`) never touches its value slot (its
+    /// adjoint cell counts as for any other value). An adjoint cell
     /// counts only for ops that touch adjoints (AdjZero, AdjRead, AdjAccum,
     /// backward kernel calls, or ops whose regions hold one); other ops
     /// neither read nor write one. And at `depth` 1 (the ops of the
@@ -1694,11 +1697,14 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
             any_adj |= adj;
             let touch = |v: u32, keys: &mut Vec<(Sp, i64)>, seen: &mut HashSet<_>| {
-                if m.ty(v).len != 1 || self.facts.sources.contains_key(&v) {
+                if m.ty(v).len != 1 {
                     return;
                 }
+                // A value read from its source leaves its slot untouched, but
+                // its adjoint cell still lives in `IrFrame::adj`.
+                let val = (!self.facts.sources.contains_key(&v)).then(|| (Sp::Vals, m.ty(v).off));
                 let cell = cell_at(self.f, v).filter(|_| adj).map(|at| (Sp::Adj, at));
-                for key in std::iter::once((Sp::Vals, m.ty(v).off)).chain(cell) {
+                for key in val.into_iter().chain(cell) {
                     if self.promo.slots.contains(&key) && seen.insert(key) {
                         keys.push(key);
                     }
