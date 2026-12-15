@@ -3337,8 +3337,146 @@ void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
   }
   s.value = logp;
 }
+// The elementwise form (DensityMode::elementwise): out[i] is row i's log
+// probability, which clglm_rows_compensated would sum. A TargetAdd then adds
+// the rows' terms one at a time, as the loop that pass_fuse_categorical_glm
+// fused did, so a large target before them overflows only where the loop's
+// does. Row i's term is formed exactly as clglm_rows_compensated forms it.
+// Scratch, column-major: d term_i / d x (rows x cols), e_{y_i} - softmax
+// (rows x classes) and a copy of x (rows x cols). The backward scales each
+// row by its own adjoint.
+int64_t clglm_scratch(const KernelShape& shape) {
+  if (density_mode(shape).elementwise)
+    return 2 * shape.in_len[0] + shape.out_len * shape.in_len[1];
+  return recorded_tail_scratch<3>(shape);
+}
+
+void clglm_rows_fwd(KernelCtx& ctx, const GlmLayout& layout) {
+  static constexpr const char* function = "categorical_logit_glm_lpmf";
+  const int64_t rows = layout.rows, cols = layout.cols;
+  const int64_t classes = ctx.in[1].len;
+  if (ctx.out.len != rows || ctx.in[0].len != rows * cols ||
+      ctx.in[2].len != cols * classes)
+    throw std::logic_error("malformed categorical_logit_glm rows op");
+  const bool scalar_y = layout.scalar_outcome(0);
+  const int* y = ctx.idata;
+  const int64_t n_y = scalar_y ? 1 : rows;
+  bool y_ok = true;
+  for (int64_t i = 0; i < n_y; ++i) y_ok = y_ok && y[i] >= 1 && y[i] <= classes;
+  if (__builtin_expect(!y_ok, 0)) {
+    Eigen::ArrayXi outcome(n_y);
+    for (int64_t i = 0; i < n_y; ++i) outcome(i) = y[i];
+    stan::math::check_bounded(function, "categorical outcome out of support",
+                              outcome, 1, static_cast<int>(classes));
+  }
+  const DensityMode mode = density_mode(ctx);
+  const unsigned active = mode.active & 0x7u;
+  if (mode.propto && active == 0) {
+    std::fill_n(ctx.out.data, rows, 0.0);
+    return;
+  }
+  const CMapM x(ctx.in[0].data, rows, cols);
+  const CMapV alpha(ctx.in[1].data, classes);
+  const CMapM beta(ctx.in[2].data, cols, classes);
+  ScratchMark scratch(ctx_scratch(ctx));
+  const size_t rc = static_cast<size_t>(rows) * static_cast<size_t>(classes);
+  Eigen::Map<MatD> lin(scratch.alloc<double>(rc), rows, classes);
+  Eigen::Map<MatD> exp_lin(scratch.alloc<double>(rc), rows, classes);
+  Eigen::Map<VecD> inv_sum(scratch.alloc<double>(static_cast<size_t>(rows)),
+                           rows);
+  lin.noalias() = x * beta;
+  lin.rowwise() += alpha.transpose();
+  bool finite = true;
+  for (int64_t i = 0; i < rows; ++i) {
+    const double m = lin.row(i).maxCoeff();
+    double sum = 0;
+    for (int64_t k = 0; k < classes; ++k) {
+      exp_lin(i, k) = std::isfinite(m) ? std::exp(lin(i, k) - m)
+                                       : (lin(i, k) == m ? 1.0 : 0.0);
+      sum += exp_lin(i, k);
+    }
+    inv_sum(i) = 1.0 / sum;
+    const double l = lin(i, (scalar_y ? y[0] : y[i]) - 1);
+    const double row =
+        std::log(inv_sum(i)) + ((std::isinf(m) && l == m) ? 0.0 : (l - m));
+    ctx.out.data[i] = row;
+    finite = finite && std::isfinite(row);
+  }
+  if (__builtin_expect(!finite, 0)) {
+    stan::math::check_finite(function, "Weight vector", beta);
+    stan::math::check_finite(function, "Intercept", alpha);
+    stan::math::check_finite(function, "Matrix of independent variables", x);
+  }
+  if (values_only(ctx) || ctx.scratch == nullptr) return;
+  double* dx = ctx.scratch;
+  double* g = dx + rows * cols;
+  double* xs = g + rows * classes;
+  for (int64_t i = 0; i < rows; ++i) {
+    const int yi = (scalar_y ? y[0] : y[i]) - 1;
+    for (int64_t k = 0; k < classes; ++k)
+      g[i + k * rows] = (k == yi ? 1.0 : 0.0) - exp_lin(i, k) * inv_sum(i);
+  }
+  if (active & 1u) {
+    const Eigen::Map<const MatD> gm(g, rows, classes);
+    Eigen::Map<MatD>(dx, rows, cols).noalias() = gm * beta.transpose();
+  }
+  if (active & 4u) std::copy_n(ctx.in[0].data, rows * cols, xs);
+}
+
+// clglm_rows_fwd's backward: d term_i / d x_i = (e_{y_i} - p_i) beta', and
+// the intercept and weights add each row's e_{y_i} - p_i, scaled by row i's
+// adjoint.
+void clglm_rows_bwd(KernelCtx& ctx) {
+  const GlmLayout layout = glm_layout(ctx.idata, ctx.n_idata);
+  const int64_t rows = layout.rows, cols = layout.cols;
+  const int64_t classes = ctx.in[1].len;
+  const DensityMode mode = density_mode(ctx);
+  const unsigned active = mode.active & 0x7u;
+  if ((ctx.unit_seed & kCtxAdjOverwrite) != 0)
+    for (int k = 0; k < 3; ++k)
+      if (ctx.in_adj[k].data)
+        std::fill_n(ctx.in_adj[k].data, ctx.in[k].len, 0.0);
+  const double* w = ctx.out_adj_vec.data;
+  if (w == nullptr || (mode.propto && active == 0)) return;
+  const double* dx = ctx.scratch;
+  const double* g = dx + rows * cols;
+  const double* xs = g + rows * classes;
+  if ((active & 1u) && ctx.in_adj[0].data)
+    for (int64_t c = 0; c < cols; ++c)
+      for (int64_t i = 0; i < rows; ++i)
+        ctx.in_adj[0].data[i + c * rows] += w[i] * dx[i + c * rows];
+  // The intercept and weights add one term per row. Where the outcome's 1
+  // and the probabilities cancel, a plain sum of thousands of rows rounds at
+  // the scale of its partial sums, which sit far above the result.
+  if ((active & 2u) && ctx.in_adj[1].data)
+    for (int64_t k = 0; k < classes; ++k) {
+      CompensatedSum sum;
+      for (int64_t i = 0; i < rows; ++i) sum.add(w[i] * g[i + k * rows]);
+      ctx.in_adj[1].data[k] += sum.result();
+    }
+  if ((active & 4u) && ctx.in_adj[2].data)
+    for (int64_t k = 0; k < classes; ++k)
+      for (int64_t c = 0; c < cols; ++c) {
+        CompensatedSum sum;
+        for (int64_t i = 0; i < rows; ++i)
+          sum.add(xs[i + c * rows] * w[i] * g[i + k * rows]);
+        ctx.in_adj[2].data[c + k * cols] += sum.result();
+      }
+}
+
+void clglm_bwd(KernelCtx& ctx) {
+  if (density_mode(ctx).elementwise)
+    clglm_rows_bwd(ctx);
+  else
+    recorded_tail_bwd<3>(ctx);
+}
+
 void clglm_fwd(KernelCtx& ctx) {
   const GlmLayout layout = glm_layout(ctx.idata, ctx.n_idata);
+  if (density_mode(ctx).elementwise) {
+    clglm_rows_fwd(ctx, layout);
+    return;
+  }
   const int64_t rows = layout.rows, cols = layout.cols;
   const bool scalar_y = layout.scalar_outcome(0);
   const unsigned raw_active = density_mode(ctx).active & 0x7u;
@@ -3712,10 +3850,9 @@ void register_matrix_kernels() {
       OP_BINOMIAL_LOGIT_GLM_LPMF,
       Kernel{blglm_fwd, tail_density_bwd<3>, tail_density_scratch<3>, nullptr,
              backward_reads_none});
-  register_kernel(
-      OP_CATEGORICAL_LOGIT_GLM_LPMF,
-      Kernel{clglm_fwd, recorded_tail_bwd<3>, recorded_tail_scratch<3>, nullptr,
-             backward_reads_none, adj_overwrite_first_n<3>});
+  register_kernel(OP_CATEGORICAL_LOGIT_GLM_LPMF,
+                  Kernel{clglm_fwd, clglm_bwd, clglm_scratch, nullptr,
+                         backward_reads_none, adj_overwrite_first_n<3>});
   register_kernel(OP_ORDERED_LOGISTIC_GLM_LPMF,
                   Kernel{olglm_fwd, olglm_bwd, recorded_tail_scratch<3>});
   register_kernel(OP_DIAG_MATRIX, Kernel{diag_fwd, diag_bwd, nullptr, nullptr,

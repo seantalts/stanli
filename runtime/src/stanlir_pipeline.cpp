@@ -149,6 +149,16 @@ class ModelPipeline {
     if (n_inlined == 0) return 0;
     if (hoist_and_spec()) stage("loop_data_hoist_and_spec_post_stdlib");
     pass_const_fold_and_licm(m_, fn_, opt_);
+    // The inlined loops select on conditions that LICM has just moved out
+    // of them, such as a range of a scalar parameter (von_mises_lpdf's
+    // kappa >= 7.75). run_stanlir_passes unswitched the loops that existed
+    // before inlining; these ones get the same treatment, so that each
+    // copy runs only the arm that its condition takes.
+    if (opt_.unswitch && pass_unswitch_loops(m_, fn_, opt_, nullptr) > 0) {
+      if (opt_.cse) pass_cse(m_, fn_, opt_);
+      pass_dce_and_cleanup(m_, fn_);
+      stage("unswitch_post_stdlib");
+    }
     if (opt_.target_sums && m_.functions[fn_].role == FunctionRole::LogProb &&
         pass_sink_target_add_twosum(m_, fn_) > 0) {
       pass_dce_and_cleanup(m_, fn_);

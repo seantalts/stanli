@@ -179,8 +179,10 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx);
 // grouped form over rows * w elements (idata [rows, w, 0]), which cannot
 // throw; the scalar-outcome OP_CATEGORICAL of a vector of w elements
 // becomes its kCategoricalRows form, which reads rows outcomes and rows * w
-// elements and adds the rows' terms in order.
-bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out);
+// elements and adds the rows' terms in order, or with `per_row` returns
+// the rows' terms, one per row.
+bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out,
+               bool per_row = false);
 
 // Emits the rows form of ops for `rows` trips (or unrolled lanes) of
 // w-element vectors laid end to end, trip-major: the one implementation

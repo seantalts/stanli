@@ -1535,6 +1535,88 @@ void check_rating_scale_models() {
   }
 }
 
+// The elementwise categorical_logit_glm that pass_fuse_categorical_glm
+// makes for a rating scale model adds one term per row to the intercept's
+// and the weights' adjoints. In grsm_latent_reg_irt those sums run over
+// all 2744 rows, which share their thresholds, to gradients near -600, and a
+// plain sum rounded at the scale of its partial sums: 61 ULP from the true
+// value. Here 4000 rows whose outcome is mostly the first class give partial
+// sums in the thousands. The plain sum missed the exact sum of the same terms
+// by up to 26 ULP; the kernel's sums now stay within 4.
+void check_elementwise_categorical_glm_long_sums() {
+  const Kernel* kernel = find_kernel(OP_CATEGORICAL_LOGIT_GLM_LPMF);
+  const int rows = 4000, classes = 4;
+  std::vector<double> x(rows), w(rows);
+  std::vector<int> idata;
+  for (int i = 0; i < rows; ++i) {
+    x[(size_t)i] = 0.25 + ((i * 37) % 101) / 128.0;
+    w[(size_t)i] = 1.0 + ((i * 13) % 7) / 16.0;
+    idata.push_back(i % 5 == 4 ? 1 + (i / 5) % classes : 1);
+  }
+  append_glm_layout(idata, rows, 1, 0);
+  const double alpha[classes] = {0, -0.375, -1.0, -1.875};
+  const double beta[classes] = {0, 1, 2, 3};
+  std::vector<double> out(rows), dx(rows, 0.0), dalpha(classes, 0.0),
+      dbeta(classes, 0.0);
+  KernelCtx ctx{};
+  ctx.n_in = 3;
+  ctx.in[0] = Desc{x.data(), rows};
+  ctx.in[1] = Desc{const_cast<double*>(alpha), classes};
+  ctx.in[2] = Desc{const_cast<double*>(beta), classes};
+  ctx.out = Desc{out.data(), rows};
+  ctx.idata = idata.data();
+  ctx.n_idata = (int64_t)idata.size();
+  ctx.variant = DensityMode{7, true, false}.byte();
+  KernelShape shape{};
+  shape.variant = ctx.variant;
+  shape.n_in = 3;
+  shape.in_len[0] = rows;
+  shape.in_len[1] = classes;
+  shape.in_len[2] = classes;
+  shape.out_len = rows;
+  std::vector<double> scratch((size_t)kernel->scratch_size(shape),
+                              std::numeric_limits<double>::quiet_NaN());
+  ctx.scratch = scratch.data();
+  kernel->forward(ctx);
+  ctx.in_adj[0] = Desc{dx.data(), rows};
+  ctx.in_adj[1] = Desc{dalpha.data(), classes};
+  ctx.in_adj[2] = Desc{dbeta.data(), classes};
+  ctx.out_adj_vec = Desc{w.data(), rows};
+  kernel->backward(ctx);
+
+  // Each term in double, added with Neumaier's sequential compensation:
+  // the sum is exact to well under one ULP of these totals, and each term's
+  // own rounding varies from row to row.
+  struct Exact {
+    double sum = 0, err = 0;
+    void add(double t) {
+      const double s = sum + t;
+      err += std::fabs(sum) >= std::fabs(t) ? (sum - s) + t : (t - s) + sum;
+      sum = s;
+    }
+    double value() const { return sum + err; }
+  };
+  Exact want_alpha[classes], want_beta[classes];
+  for (int i = 0; i < rows; ++i) {
+    double e[classes], sum = 0;
+    for (int k = 0; k < classes; ++k)
+      sum += e[k] = std::exp(alpha[k] + x[(size_t)i] * beta[k]);
+    for (int k = 0; k < classes; ++k) {
+      const double t =
+          w[(size_t)i] * ((k == idata[(size_t)i] - 1 ? 1.0 : 0.0) - e[k] / sum);
+      want_alpha[k].add(t);
+      want_beta[k].add(x[(size_t)i] * t);
+    }
+  }
+  for (int k = 0; k < classes; ++k) {
+    const std::string at = std::to_string(k);
+    expect_ulp("elementwise cat glm long sum dalpha " + at, dalpha[(size_t)k],
+               want_alpha[k].value(), 4);
+    expect_ulp("elementwise cat glm long sum dbeta " + at, dbeta[(size_t)k],
+               want_beta[k].value(), 4);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1551,6 +1633,7 @@ int main() {
   check_stanlir_pass();
   irglm::check_vectorize_then_fuse();
   check_rating_scale_models();
+  check_elementwise_categorical_glm_long_sums();
   std::printf("%d cases\n", cases_run);
   print_ulp_stats();
   return finish("test_stanlir_fuse_glm");

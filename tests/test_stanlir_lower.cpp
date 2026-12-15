@@ -7,6 +7,7 @@
 #include "env_helpers.hpp"
 #include "expect.hpp"
 
+#include <stanli/block_math.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
@@ -1409,8 +1410,9 @@ void test_special_functions() {
   Island is = lower(s, ext, vals, outs);
   if (!lowered("special_functions", is)) return;
   const Module& m = *is.res.program->module;
-  expect_true("lgamma is a table row",
-              count_ops(m, OpKind::Unary, (int)UnaryOp::Table) > 0);
+  // Its table row's value and pullback are the native op's, bit for bit.
+  expect_true("lgamma is native",
+              count_ops(m, OpKind::Unary, (int)UnaryOp::Lgamma) > 0);
   expect_true("log1m is native",
               count_ops(m, OpKind::Unary, (int)UnaryOp::Log1m) > 0);
   expect_true("log_sum_exp",
@@ -1430,6 +1432,117 @@ void test_special_functions() {
   close("log_mix", r.out[5],
         std::log(0.3 * std::exp(2.5) + 0.7 * std::exp(0.75)));
   check_fd("special_functions", is, is.inputs(), {1, -0.5, 1, 0.25, 1, 2});
+}
+
+// x's bits, or any NaN where `want` is NaN.
+bool same_value(double got, double want) {
+  if (std::isnan(want)) return std::isnan(got);
+  return std::memcmp(&got, &want, sizeof got) == 0;
+}
+
+void expect_values(const std::string& what, const std::vector<double>& xs,
+                   const std::vector<double>& got,
+                   const std::vector<double>& want) {
+  if (got.size() != want.size()) {
+    ++failures;
+    std::printf("FAIL %s: %zu values, want %zu\n", what.c_str(), got.size(),
+                want.size());
+    return;
+  }
+  for (size_t k = 0; k < got.size(); ++k)
+    if (!same_value(got[k], want[k])) {
+      ++failures;
+      std::printf("FAIL %s at x = %.17g: %.17g, want %.17g\n", what.c_str(),
+                  xs[k], got[k], want[k]);
+    }
+}
+
+// lgamma's native op gives stan::math::lgamma's bits, and its pullback
+// seed * stan::math::digamma's, in the interpreter and in generated code,
+// for scalars and for a vector. block_lgamma, the block loops' callout,
+// looks positive integers below 512 up in a table: it gives the same bits
+// for every element, in a block and alone.
+void test_lgamma_bits() {
+  const double den = std::numeric_limits<double>::denorm_min();
+  const double dmax = std::numeric_limits<double>::max();
+  const double inf = std::numeric_limits<double>::infinity();
+  const std::vector<double> xs{
+      // Positive integers, in the table and past it.
+      1, 2, 3, 4, 10, 100, 170, 171, 172, 510, 511, 512, 513, 1000,
+      4503599627370496.0,
+      // Positive non-integers.
+      0.5, 1.5, 2.5, 510.5, 511.5, 1e-10,
+      // Negative non-integers.
+      -0.5, -1.5, -2.5, -100.25, -511.5, -1e-10,
+      // Poles.
+      -1, -2, -3, -511, -512, -1e6,
+      // Signed zeros.
+      0.0, -0.0,
+      // Subnormals and the smallest normal.
+      den, -den, 1e-310, -1e-310, std::numeric_limits<double>::min(),
+      // Finite lgamma near overflow, and overflow.
+      2.5e305, 1e306, dmax, -dmax,
+      // NaN and infinities.
+      std::numeric_limits<double>::quiet_NaN(), inf, -inf};
+  const size_t n = xs.size();
+  std::vector<double> want(n), dwant(n);
+  for (size_t k = 0; k < n; ++k) {
+    want[k] = stan::math::lgamma(xs[k]);
+    dwant[k] = 1.0 * stan::math::digamma(xs[k]);
+  }
+  {
+    std::vector<double> got(n), one(n);
+    block_math::block_lgamma(xs.data(), got.data(), (int)n);
+    expect_values("block_lgamma", xs, got, want);
+    for (size_t k = 0; k < n; ++k) block_math::block_lgamma(&xs[k], &one[k], 1);
+    expect_values("block_lgamma alone", xs, one, want);
+  }
+  Stmt vs = block({assign("r", fun("lgamma", {var("v", kVec)}, kVec))});
+  Island vec =
+      lower(vs, {{"v", vector_in((int64_t)n)}, {"r", vector_in((int64_t)n)}},
+            {{"v", xs}, {"r", std::vector<double>(n, 0.0)}}, {"r"});
+  Stmt ss = block({assign("r", fun("lgamma", {var("x")}))});
+  Island sca = lower(ss, {{"x", scalar_in()}, {"r", scalar_in()}},
+                     {{"x", {0.0}}, {"r", {0.0}}}, {"r"});
+  if (!lowered("lgamma vector", vec) || !lowered("lgamma scalar", sca)) return;
+  expect_true("lgamma vector is native",
+              count_ops(*vec.res.program->module, OpKind::Unary,
+                        (int)UnaryOp::Lgamma) > 0);
+  const char* force = std::getenv("STANLI_JIT_FORCE");
+  const std::string saved = force ? force : "";
+  for (int native = 0; native < 2; ++native) {
+    if (native && !jit_available()) break;
+    if (native) test_setenv("STANLI_JIT_FORCE", "1");
+    const std::string tag = native ? " native" : " interp";
+    const auto eval = [&](const Island& is, const std::vector<double>& in,
+                          std::vector<double>* out, std::vector<double>* g) {
+      StanLirRunner r(is.res.program, native != 0);
+      out->assign((size_t)is.res.program->n_outputs(), 0.0);
+      r.forward(in.data(), out->data());
+      const std::vector<double> seed(out->size(), 1.0);
+      g->assign(in.size(), 0.0);
+      r.reverse(seed.data(), 0.0, g->data());
+      if (native)
+        expect_true("lgamma" + tag + " runs generated code",
+                    r.engine() == Engine::Native);
+    };
+    std::vector<double> out, g;
+    eval(vec, xs, &out, &g);
+    expect_values("lgamma vector" + tag, xs, out, want);
+    expect_values("lgamma vector" + tag + " grad", xs, g, dwant);
+    std::vector<double> so(n), sg(n);
+    for (size_t k = 0; k < n; ++k) {
+      eval(sca, {xs[k]}, &out, &g);
+      so[k] = out.at(0);
+      sg[k] = g.at(0);
+    }
+    expect_values("lgamma scalar" + tag, xs, so, want);
+    expect_values("lgamma scalar" + tag + " grad", xs, sg, dwant);
+  }
+  if (force)
+    test_setenv("STANLI_JIT_FORCE", saved.c_str());
+  else
+    test_unsetenv("STANLI_JIT_FORCE");
 }
 
 void test_densities() {
@@ -3045,6 +3158,155 @@ void test_post_stdlib_target_fold() {
   check_fd("post_stdlib_target_fold", is, is.inputs(), {});
 }
 
+// target += von_mises_lpdf(y | mu, kappa): the inlined density's loop
+// selects on kappa < 7.75, a loop-invariant condition once LICM has moved
+// it out, and unswitch_post_stdlib splits the loop into one copy per arm.
+// Each copy gives the values and gradients of the unoptimized program on
+// both sides of 7.75, at kappa 0 and at extreme finite kappa, and a bad
+// argument raises the same first error.
+void test_post_stdlib_unswitch_von_mises() {
+  constexpr int N = 8;
+  Expr call =
+      fun("von_mises_lpdf", {var("y", kVec, true), var("mu"), var("kappa")});
+  call.fn_suffix = mir::FnSuffix::Lpdf;
+  const std::vector<Stmt> body = {target(call)};
+  MirIslandOptions o;
+  o.bind_extern = [&](const std::string& name, OuterValue* ov) {
+    if (name == "y") {
+      *ov = vector_in(N);
+      ov->active = false;
+      ov->static_var = false;
+      return true;
+    }
+    if (name == "mu" || name == "kappa") {
+      *ov = scalar_in();
+      return true;
+    }
+    return false;
+  };
+  ModelPasses p_off;
+  p_off.enabled = false;
+  ModelPasses p_on;
+  p_on.enabled = true;
+  bool unswitched = false;
+  p_on.after_stage = [&](const char* name, const Module&, uint32_t) {
+    if (std::string(name) == "unswitch_post_stdlib") unswitched = true;
+  };
+  Island base, opt;
+  base.res = lower_mir_model(body, o, p_off);
+  opt.res = lower_mir_model(body, o, p_on);
+  if (!lowered("unswitch von_mises base", base) ||
+      !lowered("unswitch von_mises opt", opt))
+    return;
+  expect_true("von_mises fired unswitch_post_stdlib", unswitched);
+  std::vector<double> y;
+  for (int k = 0; k < N; ++k) y.push_back(-3.0 + 0.8 * k);
+  y[3] = 0.25;  // y == mu
+  const double dmax = std::numeric_limits<double>::max();
+  // Every y at mu keeps lp finite at extreme kappa.
+  const std::vector<double> y_mu(N, 0.25);
+  struct Point {
+    double mu, kappa;
+    bool at_mu;
+  };
+  const std::vector<Point> finite{{0.25, 0.0, false},
+                                  {0.25, 1e-300, false},
+                                  {-1.0, 0.5, false},
+                                  {0.25, 7.7, false},
+                                  {0.25, std::nextafter(7.75, 0.0), false},
+                                  {0.25, 7.75, false},
+                                  {2.0, 7.8, false},
+                                  {0.25, 30.0, false},
+                                  {-2.5, 1e6, false},
+                                  {0.25, 1e300, false},
+                                  {0.25, dmax, false},
+                                  {0.25, 0.0, true},
+                                  {0.25, 7.7, true},
+                                  {0.25, 7.8, true},
+                                  {0.25, 1e300, true},
+                                  {0.25, dmax, true}};
+  const auto eval = [&](Island& is, double mu, double kappa,
+                        const std::vector<double>& yv, std::string* error) {
+    is.values = {{"y", yv}, {"mu", {mu}}, {"kappa", {kappa}}};
+    try {
+      return run(is, is.inputs(), {});
+    } catch (const std::exception& e) {
+      *error = e.what();
+      return Run{};
+    }
+  };
+  for (const Point& pt : finite) {
+    char at[96];
+    std::snprintf(at, sizeof at, "von_mises mu %g kappa %.17g%s", pt.mu,
+                  pt.kappa, pt.at_mu ? " y at mu" : "");
+    const std::vector<double>& yv = pt.at_mu ? y_mu : y;
+    std::string eb, eo;
+    const Run rb = eval(base, pt.mu, pt.kappa, yv, &eb);
+    const Run ro = eval(opt, pt.mu, pt.kappa, yv, &eo);
+    if (!eb.empty() || !eo.empty()) {
+      ++failures;
+      std::printf("FAIL %s threw: '%s' / '%s'\n", at, eb.c_str(), eo.c_str());
+      continue;
+    }
+    // Equal, or both finite and within rtol. An infinite `want` needs `got`
+    // to be the same infinity: close() alone would accept any value, since
+    // |got - want| <= rtol * |want| holds.
+    const auto near = [](const std::string& what, double got, double want,
+                         double rtol) {
+      if (got == want) return;
+      if (std::isinf(want) || std::isinf(got))
+        report_mismatch(what, got, want, "infinities differ");
+      else
+        close(what, got, want, rtol);
+    };
+    // Stan Math's prim von_mises_lpdf loses extreme kappa (0 at 1e300,
+    // NaN at DBL_MAX), where the stdlib density stays finite
+    // (test_stdlib_density): it is the reference only below.
+    if (pt.kappa <= 1e6) {
+      const double want = stan::math::von_mises_lpdf<false>(
+          Eigen::Map<const Eigen::VectorXd>(yv.data(), N), pt.mu, pt.kappa);
+      near(std::string(at) + " lp (Stan Math)", ro.lp, want, 1e-13);
+    }
+    if (pt.at_mu)
+      expect_true(std::string(at) + " finite", std::isfinite(ro.lp));
+    near(std::string(at) + " lp", ro.lp, rb.lp, 1e-14);
+    if (ro.grad.size() != rb.grad.size()) {
+      ++failures;
+      std::printf("FAIL %s gradient sizes differ\n", at);
+      continue;
+    }
+    for (size_t k = 0; k < ro.grad.size(); ++k)
+      near(std::string(at) + " grad[" + std::to_string(k) + "]", ro.grad[k],
+           rb.grad[k], 1e-12);
+  }
+  // Bad arguments, one at a time and together: Stan Math checks y, then
+  // mu, then kappa.
+  std::vector<double> y_nan = y;
+  y_nan[5] = std::numeric_limits<double>::quiet_NaN();
+  struct Bad {
+    double mu, kappa;
+    bool nan_y;
+  };
+  const double inf = std::numeric_limits<double>::infinity();
+  for (const Bad& b :
+       {Bad{0.25, -1.0, false}, Bad{0.25, inf, false}, Bad{inf, 7.8, false},
+        Bad{0.25, 7.8, true}, Bad{inf, -1.0, false}, Bad{0.25, -1.0, true},
+        Bad{-inf, 2.0, true}}) {
+    char at[96];
+    std::snprintf(at, sizeof at, "von_mises mu %g kappa %g%s", b.mu, b.kappa,
+                  b.nan_y ? " y NaN" : "");
+    std::string eb, eo;
+    eval(base, b.mu, b.kappa, b.nan_y ? y_nan : y, &eb);
+    eval(opt, b.mu, b.kappa, b.nan_y ? y_nan : y, &eo);
+    expect_true(std::string(at) + " throws", !eb.empty() && !eo.empty());
+    if (eb != eo) {
+      ++failures;
+      std::printf("FAIL %s error: '%s' want '%s'\n", at, eo.c_str(),
+                  eb.c_str());
+    }
+  }
+}
+
 void test_m3_shipped_pipeline_parity() {
   // Exercise the shipped lower_mir_model pipeline for:
   //   1) Fast Rule C: safe Select(i <= 3, log(p), log1m(p)) folds and matches
@@ -3253,6 +3515,7 @@ int main() {
       {"if_else", test_if_else},
       {"reads_before_write", test_reads_before_write},
       {"special_functions", test_special_functions},
+      {"lgamma_bits", test_lgamma_bits},
       {"densities", test_densities},
       {"transforms_extrema", test_transforms_extrema},
       {"more_review", test_more_review},
@@ -3286,6 +3549,7 @@ int main() {
       {"slice_assign_in_place", test_slice_assign_in_place},
       {"shifted_column_slice_insert", test_shifted_column_slice_insert},
       {"post_stdlib_target_fold", test_post_stdlib_target_fold},
+      {"post_stdlib_unswitch_von_mises", test_post_stdlib_unswitch_von_mises},
       {"m3_shipped_pipeline_parity", test_m3_shipped_pipeline_parity},
   };
   for (const auto& c : cases) {

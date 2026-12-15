@@ -9592,10 +9592,16 @@ bool interleave_chains(const Module& m, const FnInfo& I, const Region& body,
 //   scalars or loop-invariant vectors of w elements (a lane repeats w
 //   times, an invariant vector once per trip, each through a Gather);
 // - a Concat of such pieces, as one Gather of their concatenation;
+// - a run of w elements that the trip reads at stride w from a
+//   loop-invariant container of static length (an array of vectors read
+//   row by row), as one run Gather of the trips' rows, or as the container
+//   itself when the trips read all of it and nothing else can have added
+//   to its adjoint before (see the Gather case below);
 // - a call that has a rows form (rows_site): cumsum and softmax of a row
 //   lane, as one grouped call, and a categorical density of a lane outcome
 //   and a row lane that only the TargetAdd reads, as one call of its rows
-//   form, which adds the rows' terms in trip order before the target does;
+//   form that returns each row's term, which the TargetAdd adds in trip
+//   order as the loop did (when that TargetAdd is the loop's only one);
 // - single-element Inserts at known positions that fill a loop-invariant
 //   vector (an unrolled inner loop), as the row of the stored lanes;
 // - a Reduce of a row lane (any ReduceOp, law and aux), as one call of
@@ -9644,6 +9650,9 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
       continue;
     const OpId yield_op = body_ops.back();
     const ValueId iv = body_args[0];
+    int body_target_adds = 0;
+    for (OpId oi : body_ops)
+      body_target_adds += m.op(oi).kind == OpKind::TargetAdd;
     // Lane values must not escape except through Inserts and the
     // TargetAdd; the index must feed indices only.
     bool escapes = false;
@@ -9976,9 +9985,8 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
         *out = materialized[v.v] = c.second;
         return true;
       };
-      // Row lanes (see above), by the per-trip vector, and the rows calls
-      // that only the TargetAdd reads, by the per-trip term.
-      std::unordered_map<uint32_t, ValueId> rows, summed;
+      // Row lanes (see above), by the per-trip vector.
+      std::unordered_map<uint32_t, ValueId> rows;
       std::map<std::pair<uint32_t, int64_t>, ValueId> spread_rows;
       auto row_type = [&](const Type& like, int64_t w) {
         Type t = Type::vec((int32_t)(tile_len * w), like.elem);
@@ -10130,21 +10138,79 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
           vec[out0.v] = r;
           return 1;
         }
+        if (op.kind == OpKind::Gather && (op.law & kGatherRun) &&
+            op.n_in == 2 && !tiled) {
+          // Trip k's w elements of a loop-invariant container at stride w
+          // (an array of vectors read row by row): the trips' rows lie end
+          // to end in it, so they are one contiguous run, which the bounds
+          // below keep inside the container.
+          const ValueId base = m.in(op, 0);
+          const int64_t w = len(m, out0);
+          Affine a;
+          if (!outside(base) || !f64(m, base) || w < 2 || ot.rank != 1 ||
+              !affine_of(m, I, m.in(op, 1), &a) || a.iv != iv.v || a.coef != w)
+            return -1;
+          // The run's start is an I32 constant and its row lane an I32-sized
+          // vector: a container of static length that fits in an int32_t
+          // bounds both once the run is inside it.
+          if (m.type(base).size_class != SizeClass::Static ||
+              len(m, base) > INT32_MAX)
+            return 0;
+          const int64_t start = w * (lo + static_off) + a.off;
+          if (start < 0 || start + tile_len * w > len(m, base)) return 0;
+          const Type rt = row_type(ot, w);
+          // The container itself, when the trips read all of it, gives the
+          // rows' pullbacks its adjoint to add into in place of a fresh one.
+          // That has the same bits only while nothing else has added to it
+          // yet: the container is data, or a function argument that only
+          // this Gather reads (a value that an op defines may share its
+          // adjoint cell with another value, stanlir_ad.cpp). Otherwise the
+          // Gather keeps the rows' adjoints apart, and its pullback adds
+          // each to the container's as the trips' Gathers did.
+          const OpId bd = I.def(base);
+          const bool own_adjoint =
+              !I.act(base) || (I.n_uses(base) == 1 &&
+                               (!bd.valid() || m.op(bd).kind == OpKind::Arg));
+          if (own_adjoint && start == 0 && len(m, base) == tile_len * w &&
+              same_shape(m.type(base), rt)) {
+            rows[out0.v] = base;
+            return 1;
+          }
+          const double start_d = (double)start;
+          const auto sc = new_const(m, Type::scalar(Elem::I32), &start_d);
+          emitted.push_back(sc.first);
+          const ValueId g = add_value(m, rt);
+          emitted.push_back(add_op(m, OpKind::Gather, 0, {base, sc.second}, {g},
+                                   0, kGatherRun));
+          rows[out0.v] = g;
+          return 1;
+        }
         KernelSite rs;
         if (op.kind == OpKind::CallKernel &&
             (KernelCall)op.sub == KernelCall::Forward &&
             !(op.flags & kEffect) &&
-            rows_site(m.sites[op.aux], tile_len, &rs)) {
+            rows_site(m.sites[op.aux], tile_len, &rs, true)) {
           const int64_t w = rs.in_len[(size_t)rs.n_in - 1] / tile_len;
           ValueId z, y;
           if (!row_operand(m.in(op, op.n_in - 1), w, &z) ||
               len(m, z) != tile_len * w)
             return 0;
           vector<ValueId> ins{z};
-          const bool density = rs.out_len == 1;
+          // A density's rows form returns each row's term, a lane that the
+          // TargetAdd adds in trip order as the loop did. A sum of the
+          // terms would add them before the target does, which rounds and
+          // overflows differently: with a target of 1e308, terms -1e308 and
+          // -1e308 sum to -inf, but the loop's target stays finite. That
+          // order holds only while the TargetAdd is the loop's only one: the
+          // vectorized body adds each TargetAdd's lane whole, so a trip's
+          // term would come before the earlier trips' terms of the other
+          // TargetAdds (terms -1e308 and then 1e308 on each of two trips
+          // keep the loop's target finite, but give -inf as two lanes).
+          const bool density = rs.opcode == OP_CATEGORICAL;
           if (density) {
             // The outcomes, one per trip; the term goes only to the TargetAdd.
-            if (I.n_uses(out0) != 1 || !operand(m.in(op, 0), &y, false))
+            if (body_target_adds != 1 || I.n_uses(out0) != 1 ||
+                !operand(m.in(op, 0), &y, false))
               return 0;
             const Type yt = Type::vec((int32_t)tile_len, m.type(y).elem);
             if (!same_shape(m.type(y), yt)) {
@@ -10157,8 +10223,10 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
             ins.insert(ins.begin(), y);
             if (rs.may_throw) throwers.push_back(0);
           }
-          (density ? summed : rows)[out0.v] = re.call(
-              op, std::move(rs), ins, density ? ot : row_type(m.type(z), w));
+          (density ? vec : rows)[out0.v] = re.call(
+              op, std::move(rs), ins,
+              density ? lane_type(Elem::F64, (uint8_t)(ot.flags & kStaticVar))
+                      : row_type(m.type(z), w));
           return 1;
         }
         const int64_t w = ot.rank == 1 && ot.size_class == SizeClass::Static &&
@@ -10742,13 +10810,6 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
             break;
           }
           case OpKind::TargetAdd: {
-            if (const auto st = summed.find(m.in(op, 0).v);
-                st != summed.end()) {
-              ++target_adds;
-              emitted.push_back(add_op(m, OpKind::TargetAdd, 0, {st->second},
-                                       {}, 0, 0, op.flags));
-              break;
-            }
             const auto it = vec.find(m.in(op, 0).v);
             if (it == vec.end()) {
               ok = false;
@@ -10974,35 +11035,65 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
       return ok;
     };
     // Strip-mine large TargetAdd-only vectorized loops into tiles of
-    // kStripMineTile lanes inside an outer For loop (plus a static tail if
+    // kStripMineTile lanes inside an outer For loop (plus static tails if
     // trip is not a multiple of kStripMineTile), keeping temporaries and
     // adjoints tile-sized so they fit in L2 cache and bound peak RSS.
     constexpr int64_t kStripMineTile = 4096;
+    static_assert(kStripMineTile >= 2 * kFoldMinTerms);
     bool done = false;
     if (loop.n_out == 0 && trip >= 2 * kStripMineTile) {
-      int64_t tile_n = kStripMineTile;
+      const int64_t tile_n = kStripMineTile;
       int64_t q = trip / tile_n;
-      int64_t r = trip % tile_n;
-      if (r == 1) {
+      const int64_t r = trip % tile_n;
+      // The static tails after the q full tiles, as (length, first trip).
+      // The loop's TargetAdds fold compensated (mark_target_folds), and so
+      // does each tile's of at least kFoldMinTerms terms. A remainder of
+      // fewer would fold uncompensated, so it joins the last full tile, and
+      // the two split as tile_n + r - kFoldMinTerms and kFoldMinTerms terms.
+      // That split is only for a loop with one TargetAdd. A tile adds all
+      // the terms of its first TargetAdd before any of the second, so a
+      // split that moves trips into another tile changes which terms come
+      // first. With a = -1e308 and b = 1e308 on trips 8191 and 8192, the
+      // loop gives 0, but a tail that holds both trips adds both a terms
+      // first and gives -inf. A loop with more TargetAdds keeps the tiles
+      // that it had before the split: tiles of tile_n trips and a tail of
+      // r, where a tail of one trip joins the last full tile.
+      vector<std::pair<int64_t, int64_t>> tails;
+      if (body_target_adds > 1) {
+        if (r == 1) {
+          --q;
+          tails.push_back({tile_n + 1, q * tile_n});
+        } else if (r > 0) {
+          tails.push_back({r, q * tile_n});
+        }
+      } else if (r > 0 && r < kFoldMinTerms) {
         --q;
-        r += tile_n;
+        const int64_t head = tile_n + r - kFoldMinTerms;
+        tails.push_back({head, q * tile_n});
+        tails.push_back({kFoldMinTerms, q * tile_n + head});
+      } else if (r > 0) {
+        tails.push_back({r, q * tile_n});
       }
       vector<OpId> pre_ops, loop_ops, tail_ops;
       vector<ValueId> dummy_slots;
       vector<Interleave> dummy_il;
       std::unordered_map<uint32_t, std::pair<ValueId, bool>> shared_uniform;
+      const auto emit_tails = [&] {
+        for (const auto& [n, off] : tails)
+          if (!emit_range(n, off, 0, ValueId{}, tail_ops, pre_ops, dummy_slots,
+                          dummy_il, shared_uniform))
+            return false;
+        return true;
+      };
       bool sm_ok = false;
       if (q == 1) {
         // Avoid emitting a trivial 1-trip For(0..0) loop (whose dynamic
         // Gather(kGatherRun, all_idx, 0) slice would otherwise be orphaned at
-        // top level after trivial loop unrolling). Emit two direct static
-        // ranges instead.
+        // top level after trivial loop unrolling). Emit the tile and the
+        // tails as direct static ranges instead.
         sm_ok = emit_range(tile_n, 0, 0, ValueId{}, pre_ops, pre_ops,
-                           dummy_slots, dummy_il, shared_uniform);
-        if (sm_ok && r > 0) {
-          sm_ok = emit_range(r, tile_n, 0, ValueId{}, tail_ops, pre_ops,
-                             dummy_slots, dummy_il, shared_uniform);
-        }
+                           dummy_slots, dummy_il, shared_uniform) &&
+                emit_tails();
         if (sm_ok) {
           pre_ops.insert(pre_ops.end(), tail_ops.begin(), tail_ops.end());
           replace[li.v] = std::move(pre_ops);
@@ -11020,11 +11111,8 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
         loop_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IMul,
                                   {tile_iv, c_step.second}, {tile_base}));
         sm_ok = emit_range(tile_n, 0, q * tile_n, tile_base, loop_ops, pre_ops,
-                           dummy_slots, dummy_il, shared_uniform);
-        if (sm_ok && r > 0) {
-          sm_ok = emit_range(r, q * tile_n, 0, ValueId{}, tail_ops, pre_ops,
-                             dummy_slots, dummy_il, shared_uniform);
-        }
+                           dummy_slots, dummy_il, shared_uniform) &&
+                emit_tails();
         if (sm_ok) {
           loop_ops.push_back(add_op(m, OpKind::Yield, 0, {}, {}));
           const RegionId body_r{(uint32_t)m.regions.size()};
@@ -11619,7 +11707,8 @@ ValueId RowEmitter::call(const Op& o, KernelSite site,
             o.law, (uint8_t)(throws ? o.flags : o.flags & ~kMayThrow));
 }
 
-bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out) {
+bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out,
+               bool per_row) {
   if (!s.idata.empty() || s.udata || s.stateful || s.dyn_lengths || rows < 1 ||
       s.n_in < 1)
     return false;
@@ -11642,14 +11731,17 @@ bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out) {
           !(s.variant & kCategoricalScalarOutcome) ||
           (s.variant & kCategoricalRows) ||
           !bind_kernel_site(OP_CATEGORICAL, s.variant | kCategoricalRows,
-                            {rows, rows * w}, 1, {}, nullptr, &r))
+                            {rows, rows * w}, per_row ? rows : 1, {}, nullptr,
+                            &r))
         return false;
       r.may_throw = s.may_throw;
       break;
     default:
       return false;
   }
-  r.unit_seed = s.unit_seed;
+  // unit_seed promises one seed of 1 for a scalar result; the rows of a
+  // per-row result each have their own.
+  r.unit_seed = per_row && s.opcode == OP_CATEGORICAL ? 0 : s.unit_seed;
   r.adjoint_mask = s.adjoint_mask;
   *out = std::move(r);
   return true;
