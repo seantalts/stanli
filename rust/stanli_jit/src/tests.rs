@@ -1835,6 +1835,63 @@ fn branchy(hi: f64, last_pos: bool) -> (Builder, Vec<f64>) {
     (b, data)
 }
 
+/// An If, an And and a Select in a comparison's block test the
+/// comparison's condition, not a second comparison of its 1.0/0.0 double
+/// with 0.0 (`bool_f64`); NaN, signed zeros and infinities take the same
+/// arms as in the interpreter.
+#[test]
+fn branches_test_comparisons_directly() {
+    let xs = [
+        f64::NAN,
+        -0.0,
+        0.0,
+        0.5,
+        1.0,
+        1.5,
+        -2.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let n = xs.len() as i32;
+    let x = b.arg(n, 0);
+    let lo = b.konst(0.0);
+    let hi = b.konst((xs.len() - 1) as f64);
+    let z = b.konst(0.0);
+    let one = b.konst(1.0);
+    let three = b.konst(3.0);
+    let four = b.konst(4.0);
+    let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+        let xi = b.extract(x, iv);
+        let pos = b.cmp(cmp::GT, xi, z);
+        let le1 = b.cmp(cmp::LE, xi, one);
+        let both = b.binary(bin::AND, pos, le1);
+        let other = b.select(pos, three, four);
+        let v = b.if_else(both, 1, |b| vec![b.binary(B_ADD, xi, xi)], |_| vec![other])[0];
+        vec![b.binary(B_ADD, c[0], v)]
+    });
+    b.target_add(out[0]);
+    b.entries[0] = fwd;
+    let m = crate::slr1::decode(&b.serialize(&offsets())).unwrap();
+    let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+    // The two comparisons, and no test of a comparison's double against 0.0.
+    assert_eq!(clif.matches("fcmp").count(), 2, "{clif}");
+    assert_eq!(clif.matches("fcmp ne").count(), 0, "{clif}");
+    let want: f64 = xs
+        .iter()
+        .map(|&x| match (x > 0.0, x <= 1.0) {
+            (true, true) => x + x,
+            (true, false) => 3.0,
+            _ => 4.0,
+        })
+        .sum();
+    same_at_levels(&b, 0, &xs, &|_| {}, &[0]);
+    let (rc, t) = run_once(&b, &xs, &|_| {});
+    assert_eq!(rc, 0);
+    assert_eq!(t.f.lp, want);
+}
+
 #[test]
 fn branches_and_lazy_selects_match_across_levels() {
     for hi in [-1.0, 0.0, 1.0, 2.0, 4.0, 7.0, 8.0] {

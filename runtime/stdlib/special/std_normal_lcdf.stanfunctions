@@ -105,17 +105,20 @@ real std_normal_lcdf_scaled_vjp(real s, real y, real dy) {
 
 @vjp(std_normal_lcdf_scaled_vjp)
 real std_normal_lcdf_scaled(real s) {
+  // One return at the end: a return inside a branch costs a "returned" flag
+  // and a test of it after the branch in the JIT's code.
+  real v;
   if (s > -4.0) {
     real e = erfc(abs(s));
     if (s > 0.0) {
-      real v = log1p(-0.5 * e);
-      return is_nan(v) ? 0.0 : v;
+      real p = log1p(-0.5 * e);
+      v = is_nan(p) ? 0.0 : p;
+    } else {
+      // -0.6931... is Stan Math's LOG_HALF.
+      v = log(e) + -0.693147180559945309417232121458176568;
     }
-    // -0.6931... is Stan Math's LOG_HALF.
-    return log(e) + -0.693147180559945309417232121458176568;
-  }
-  // 709.78... is log(DBL_MAX): past it s^10 overflows.
-  if (10.0 * log(abs(s)) < 709.782712893384) {
+  } else if (10.0 * log(abs(s)) < 709.782712893384) {
+    // 709.78... is log(DBL_MAX): past it s^10 overflows.
     real x2 = s * s;
     real x4 = pow(s, 4.0);
     real x6 = pow(s, 6.0);
@@ -130,9 +133,12 @@ real std_normal_lcdf_scaled(real s) {
                   - 0.527905102951428412248 / x4
                   - 1.87295284992346047209 / x6
                   - 2.56852019228982242072 / x8 - 1.0 / x10;
-    return -0.693147180559945309417232121458176568
-           + log(0.564189583547756286948079451560772586 + (temp_p / temp_q) / x2)
-           - log(-s) - x2;
+    v = -0.693147180559945309417232121458176568
+        + log(0.564189583547756286948079451560772586 + (temp_p / temp_q) / x2)
+        - log(-s) - x2;
+  } else {
+    // NaN too.
+    v = negative_infinity();
   }
-  return negative_infinity();
+  return v;
 }
