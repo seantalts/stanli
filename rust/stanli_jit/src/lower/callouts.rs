@@ -17,23 +17,19 @@ impl<'a, 'b> Lower<'a, 'b> {
         let c = self.b.ins().call_indirect(self.sigs.bin, p, &[x, y]);
         self.b.inst_results(c)[0]
     }
-    /// Returns 1 from the entry when the i32 status is nonzero.
+    /// Returns 1 from the entry when the i32 status is nonzero. The failing
+    /// branch goes to a cold block of its own, which flushes dirty slots and
+    /// jumps to `self.fail`. That block stores the tape cursors, so a branch
+    /// straight to it would pass them as block arguments, and the copies for
+    /// them would run on the hot path at every check.
     pub(super) fn check(&mut self, status: Value) {
-        let has_dirty = self
-            .scopes
-            .iter()
-            .any(|s| !s.fail_adj_keys.is_empty() || s.dirty.iter().any(|key| key.0 != Sp::Vals));
         let cont = self.b.create_block();
-        if !has_dirty {
-            self.b.ins().brif(status, self.fail, &[], cont, &[]);
-        } else {
-            let fail_flush = self.b.create_block();
-            self.b.set_cold_block(fail_flush);
-            self.b.ins().brif(status, fail_flush, &[], cont, &[]);
-            self.b.switch_to_block(fail_flush);
-            self.flush_dirty_for_fail();
-            self.b.ins().jump(self.fail, &[]);
-        }
+        let failed = self.b.create_block();
+        self.b.set_cold_block(failed);
+        self.b.ins().brif(status, failed, &[], cont, &[]);
+        self.b.switch_to_block(failed);
+        self.flush_dirty_for_fail();
+        self.b.ins().jump(self.fail, &[]);
         self.b.switch_to_block(cont);
     }
     /// Writes `text` into the message buffer; returns its address and length.
