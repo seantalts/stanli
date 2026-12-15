@@ -587,15 +587,21 @@ void test_normal_range() {
     double y;
     std::vector<double> q;
     bool glm_rejects;  // normal_id_glm's sum of squares overflows
+    bool alternate;    // the outcomes alternate between y and -y
   } cases[] = {
       // ((y - eta) / sigma)^2 = 1.6e307 per row: the sum overflows, which
       // the guard must see before it halves the sum.
-      {"y = 1e153, sigma = 0.25", 1e153, {0.0, 0.0, 0.25}, true},
+      {"y = 1e153, sigma = 0.25", 1e153, {0.0, 0.0, 0.25}, true, false},
       // y - X * beta = 0 exactly, and then the intercept: forming
       // X * beta + alpha first would round alpha away.
-      {"y = X * beta = 1e16, alpha = 1", 1e16, {1e16, 1.0, 1.0}, false},
+      {"y = X * beta = 1e16, alpha = 1", 1e16, {1e16, 1.0, 1.0}, false, false},
       // sigma^2 overflows, (y / sigma)^2 = 1e-4 does not.
-      {"y = 1e153, sigma = 1e155", 1e153, {0.0, 0.0, 1e155}, false},
+      {"y = 1e153, sigma = 1e155", 1e153, {0.0, 0.0, 1e155}, false, false},
+      // The spread within the group, sum((y - ybar)^2) = 1.6e311, overflows;
+      // its square root does not, and the guard sees the sum overflow.
+      {"y = +-1e155, sigma = 1", 1e155, {0.0, 0.0, 1.0}, true, true},
+      // That spread, 1.6e-399, underflows; its square root over sigma is 4.
+      {"y = +-1e-200, sigma = 1e-200", 1e-200, {0.0, 0.0, 1e-200}, false, true},
   };
   for (const auto& c : cases)
     for (bool glm : {false, true})
@@ -603,8 +609,9 @@ void test_normal_range() {
         const std::string what =
             std::string("normal") + (glm ? "_glm " : " ") + fn + " " + c.what;
         const std::string mir = stanc(model("normal", glm, fn));
-        const std::string data =
-            same_rows(16, 1, 1.0, json_reals(std::vector<double>(16, c.y)));
+        std::vector<double> y(16, c.y);
+        for (size_t n = 1; c.alternate && n < 16; n += 2) y[n] = -c.y;
+        const std::string data = same_rows(16, 1, 1.0, json_reals(y));
         Compiled off = compile(mir, data, false, JitEnv::Interp);
         Compiled on = compile(mir, data, true, JitEnv::Interp);
         Compiled on_j = compile(mir, data, true, JitEnv::Jit);
@@ -637,6 +644,16 @@ void test_normal_range() {
   expect_true("normal_glm sigma = 1e155: lp -0.0008 - 16 log(sigma)",
               f.error.empty() &&
                   std::fabs(f.lp - (-0.0008 - 16 * std::log(1e155))) <= 1e-9);
+  // Outcomes of +-1e-200 under sigma = 1e-200: -16 / 2 - 16 log(sigma).
+  std::vector<double> tiny(16, 1e-200);
+  for (size_t n = 1; n < 16; n += 2) tiny[n] = -1e-200;
+  Compiled small = compile(mir, same_rows(16, 1, 1.0, json_reals(tiny)), true,
+                           JitEnv::Interp);
+  const Eval h = eval(*small.ex, {0.0, 0.0, 1e-200});
+  const double want_h = -8.0 - 16 * std::log(1e-200);
+  expect_true(
+      "normal_glm y = +-1e-200, sigma = 1e-200: lp -8 - 16 log(sigma)",
+      h.error.empty() && std::fabs(h.lp - want_h) <= 1e-13 * std::fabs(want_h));
 }
 
 // poisson_log_glm with one outcome shared by every row subtracts
@@ -685,8 +702,8 @@ void test_poisson_scalar_outcome() {
 // The mirror: X * beta within a factor of the scale of DBL_MAX, where the
 // original product runs instead. And the other end: adjoints that the scale
 // pushes below the normal range, which may round by up to
-// N * s * max|x| * 2^-1075, and an X large enough that this bound would
-// pass 2^-1023, where the product is left alone.
+// (N * max|x| + U) * s * 2^-1075, and an X large enough that this bound
+// would pass N * 2^-1022, where the product is left alone.
 void test_product_range() {
   const std::string mir = stanc(
       "data { int N; int K; matrix[N, K] X; vector[N] w; }\n"
@@ -699,26 +716,45 @@ void test_product_range() {
     double grad;     // the original's last gradient entry, when it is set
     bool deduped;    // the pass rewrites the product
     double abs_tol;  // the bound on the change in the gradient, or 0
+    bool pairs;      // rows alternate in pairs between all x and all -x
   } cases[] = {
       {"broadcast, X = 1e-300, w = 1e308", 16, 1, 1, 1e-300, 1e308, 0.5, 1.6e9,
-       true, 0},
+       true, 0, false},
       {"gather, X = 1e-300, w = 1e308", 64, 4, 2, 1e-300, 1e308, 0.5, 6.4e9,
-       true, 0},
-      {"broadcast, X * beta = 1e307", 16, 1, 1, 1.0, 1e-10, 1e307, 0, true, 0},
-      {"gather, X * beta = 2e307", 64, 4, 2, 1.0, 1e-10, 5e306, 0, true, 0},
-      // 16 * 2^-1074 per coefficient, which the rewrite may round to 0.
+       true, 0, false},
+      // Each group's adjoints add to 3.2e308 and cancel between the groups:
+      // the original's sums over the rows stay below 2e307 and give zeros.
+      {"gather, X = +-1 in pairs, w = 1e307", 64, 4, 2, 1.0, 1e307, 0.5, 0,
+       true, 0, true},
+      {"broadcast, X * beta = 1e307", 16, 1, 1, 1.0, 1e-10, 1e307, 0, true, 0,
+       false},
+      {"gather, X * beta = 2e307", 64, 4, 2, 1.0, 1e-10, 5e306, 0, true, 0,
+       false},
+      // 16 * 2^-1074 per coefficient, which the rewrite may round to 0, by
+      // less than (N * max|x| + U) * s * 2^-1075: the adjoints divided by s
+      // round to zero. The bounds are written with 2^-1074 / 2, since
+      // 2^-1075 itself rounds to zero.
       {"broadcast, w = 5e-324", 16, 1, 1, 1.0, 5e-324, 0.5, 16 * 0x1p-1074,
-       true, 16 * 32 * 0x1p-1075},
+       true, 16 * 32 * 0x1p-1074 / 2, false},
       {"gather, w = 5e-324", 64, 4, 2, 1.0, 5e-324, 0.5, 64 * 0x1p-1074, true,
-       64 * 64 * 2 * 0x1p-1075},
-      {"broadcast, X = 1e300", 16, 1, 1, 1e300, 1e-320, 0.5, 0, false, 0},
+       64 * 64 * 2 * 0x1p-1074 / 2, false},
+      // The adjoints divided by s stay normal, but X_u^T times their sum,
+      // 2^-1075, rounds to zero before the multiply by s: the original's
+      // 16 * 2^-1074 becomes 0, within the bound's U * s * 2^-1075 term.
+      {"broadcast, X = 2^-600, w = 2^-474", 16, 1, 1, 0x1p-600, 0x1p-474, 0.5,
+       16 * 0x1p-1074, true, (16 * 0x1p-600 + 1) * 32 * 0x1p-1074 / 2, false},
+      {"broadcast, X = 1e300", 16, 1, 1, 1e300, 1e-320, 0.5, 0, false, 0,
+       false},
   };
   for (const auto& c : cases) {
     const std::string what = std::string("product ") + c.what;
     std::string X = "[";
     for (int n = 0; n < c.N; ++n) {
       std::vector<double> row((size_t)c.K, c.x);
-      row[0] *= 1 + n % c.groups;
+      if (c.pairs)
+        for (double& v : row) v *= n / 2 % 2 ? -1.0 : 1.0;
+      else
+        row[0] *= 1 + n % c.groups;
       X += (n ? "," : "") + json_reals(row);
     }
     const std::string data =
@@ -742,12 +778,18 @@ void test_product_range() {
       bool ok = got.error.empty() && want.error.empty() && got.lp == want.lp;
       for (size_t k = 0; k < want.grad.size(); ++k)
         ok = ok && std::fabs(got.grad[k] - want.grad[k]) <= c.abs_tol;
-      expect_true(what + ": within N * s * max|x| * 2^-1075", ok);
+      expect_true(what + ": within (N * max|x| + U) * s * 2^-1075", ok);
     }
     if (c.grad != 0)
       expect_true(what + ": the original's gradient",
                   std::fabs(want.grad.back() - c.grad) <= 1e-6 * c.grad &&
                       std::isfinite(got.grad.back()));
+    if (c.pairs) {
+      bool zeros = got.error.empty();
+      for (size_t k = 0; k < got.grad.size(); ++k)
+        zeros = zeros && got.grad[k] == 0.0 && want.grad[k] == 0.0;
+      expect_true(what + ": every gradient entry is 0", zeros);
+    }
     const Eval jit = eval(*on_j.ex, q);
     expect_true(what + ": the JIT ran",
                 !ir::jit_available() || on_j.ex->runs_native());

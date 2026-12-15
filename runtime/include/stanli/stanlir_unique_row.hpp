@@ -41,12 +41,14 @@
 //      multiply-adds. The gather's reverse pass adds each row's adjoint into
 //      its distinct row in descending row order, the same in every engine.
 //      So that this sum cannot overflow where the original's products of
-//      entries and adjoints stay finite, X_u holds X times a power of two s
-//      above the largest group, and the gathered rows are multiplied by
-//      1 / s. Where s * X_u * beta is not finite the original product runs
-//      in the other arm of an If. Dividing tiny adjoints by s can round
-//      them, so the rewrite needs s * max|x| <= 2^52, which bounds the
-//      change in the gradient by N * 2^-1023.
+//      entries and adjoints stay finite, the product is formed from beta
+//      times a power of two s above the largest group, and the gathered
+//      rows are multiplied by 1 / s. Where X_u * (s * beta) is not finite
+//      the original product runs in the other arm of an If. Dividing tiny
+//      adjoints by s, and rounding X_u^T times them before the gradient is
+//      multiplied by s, can move the gradient by subnormal amounts, so the
+//      rewrite needs s * max|x| <= 2^52, which bounds the change by
+//      N * 2^-1022.
 //
 // Every engine runs the result: the pass emits only ordinary StanLIR ops
 // (a matrix-vector call, elementwise ops, a Reduce, a Gather and an If).

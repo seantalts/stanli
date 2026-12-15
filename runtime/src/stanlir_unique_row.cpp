@@ -443,8 +443,9 @@ class UniqueRows {
     return r;
   }
 
-  // X_u * beta: the design's distinct rows (column-major), each entry
-  // times the power of two `scale`, times beta.
+  // X_u * (beta * scale): the design's distinct rows (column-major) times
+  // beta, which is first multiplied by the power of two `scale` unless that
+  // is 1.
   ValueId product_u(Builder& b, ValueId X, ValueId beta, int64_t N, int64_t P,
                     const RowGroups& g, double scale) {
     const double* x = values(X);
@@ -452,7 +453,8 @@ class UniqueRows {
     std::vector<double> xu((size_t)(U * P));
     for (int64_t k = 0; k < P; ++k)
       for (int64_t u = 0; u < U; ++u)
-        xu[(size_t)(k * U + u)] = scale * x[k * N + g.first[(size_t)u]];
+        xu[(size_t)(k * U + u)] = x[k * N + g.first[(size_t)u]];
+    if (scale != 1.0) beta = b.binary(BinaryOp::Mul, beta, b.constant(scale));
     const ValueId Xu = data_vec(b, xu);
     KernelSite site;
     if (!bind_kernel_site(OP_MATVEC, 0, {U * P, P}, U, {(int32_t)U, (int32_t)P},
@@ -507,8 +509,12 @@ class UniqueRows {
   // sums: the count n, the mean ybar, twice the residual d = sum(y - ybar)
   // of its rounding, and the square root of S = sum((y - ybar)^2). Then
   // sum((y - eta)^2) = S + r (2 d + n r) with r = ybar - eta, which does
-  // not cancel the way sum(y^2) - 2 eta sum(y) + n eta^2 does. Nothing when
-  // a statistic is not finite.
+  // not cancel the way sum(y^2) - 2 eta sum(y) + n eta^2 does. The square
+  // root is a scaled norm: each residual is divided by 2^k, the power of
+  // two at the group's largest one, before it is squared, so that S may
+  // overflow or underflow where its root does not (outcomes of +-1e155, or
+  // of +-1e-200 under sigma = 1e-200). Nothing when a statistic is not
+  // finite.
   struct NormalData {
     std::vector<double> n, ybar, twod, root_s;
   };
@@ -519,28 +525,55 @@ class UniqueRows {
     NormalData r{z.cnt, std::vector<double>((size_t)U),
                  std::vector<double>((size_t)U),
                  std::vector<double>((size_t)U)};
-    for (int64_t u = 0; u < U; ++u)
+    for (int64_t u = 0; u < U; ++u) {
       r.ybar[(size_t)u] = z.sy[(size_t)u] / z.cnt[(size_t)u];
+      if (!std::isfinite(r.ybar[(size_t)u])) return std::nullopt;
+    }
+    // Row n's residual y - ybar as the sum e + err of two doubles.
+    const auto resid = [&](int64_t n, double* e, double* err) {
+      const double a = t.y[(size_t)n],
+                   c = -r.ybar[(size_t)g.group_of[(size_t)n]];
+      *e = a + c;
+      const double bb = *e - a;
+      *err = (a - (*e - bb)) + (c - bb);
+    };
     std::vector<CompSum> ds((size_t)U), ss((size_t)U);
+    std::vector<double> top((size_t)U, 0.0);
     for (int64_t n = 0; n < t.N; ++n) {
       const size_t u = (size_t)g.group_of[(size_t)n];
-      const double a = t.y[(size_t)n], c = -r.ybar[u];
-      const double e = a + c, bb = e - a;
-      const double err = (a - (e - bb)) + (c - bb);
+      double e, err;
+      resid(n, &e, &err);
       ds[u].add(e);
       ds[u].add(err);
-      const double p = e * e;
+      // Written so that a NaN is kept.
+      if (!(std::fabs(e) <= top[u])) top[u] = std::fabs(e);
+    }
+    for (int64_t u = 0; u < U; ++u)
+      if (!std::isfinite(top[(size_t)u])) return std::nullopt;
+    for (int64_t n = 0; n < t.N; ++n) {
+      const size_t u = (size_t)g.group_of[(size_t)n];
+      if (top[u] == 0.0) continue;
+      double e, err;
+      resid(n, &e, &err);
+      // Exact, unless a residual far below the largest becomes subnormal.
+      const int k = std::ilogb(top[u]);
+      const double q = std::ldexp(e, -k), qe = std::ldexp(err, -k);
+      const double p = q * q;
       ss[u].add(p);
-      ss[u].add(std::fma(e, e, -p));
-      ss[u].add(2.0 * e * err);
-      ss[u].add(err * err);
+      ss[u].add(std::fma(q, q, -p));
+      ss[u].add(2.0 * q * qe);
+      ss[u].add(qe * qe);
     }
     for (int64_t u = 0; u < U; ++u) {
       r.twod[(size_t)u] = 2.0 * ds[(size_t)u].value();
-      r.root_s[(size_t)u] = std::sqrt(std::max(0.0, ss[(size_t)u].value()));
-      if (!std::isfinite(r.ybar[(size_t)u]) ||
-          !std::isfinite(r.twod[(size_t)u]) ||
-          !std::isfinite(r.root_s[(size_t)u]))
+      double root = 0.0;
+      if (top[(size_t)u] != 0.0) {
+        const double s = ss[(size_t)u].value();
+        if (!(s >= 0.0)) return std::nullopt;
+        root = std::ldexp(std::sqrt(s), std::ilogb(top[(size_t)u]));
+      }
+      r.root_s[(size_t)u] = root;
+      if (!std::isfinite(r.twod[(size_t)u]) || !std::isfinite(root))
         return std::nullopt;
     }
     return r;
@@ -782,16 +815,21 @@ class UniqueRows {
     // The reverse pass of the gather adds a group's row adjoints before it
     // multiplies by X_u, and that sum can overflow where every product of
     // an entry and an adjoint that the original adds is finite (entries of
-    // 1e-300 under row adjoints of 1e308). So X_u holds X times s, a power
-    // of two above the largest group's count, and the gathered product is
-    // multiplied by 1 / s: the reverse pass divides each row adjoint by s
-    // before the sum, and a sum of fewer than s of them stays finite.
-    // Scaling X_u and the forward values by a power of two is exact, and
-    // where s * X_u * beta is not finite the original product runs instead.
-    // Dividing an adjoint by s rounds it only when the quotient is
-    // subnormal, by at most 2^-1075, so the gradient moves by at most
-    // N * s * max|x| * 2^-1075; the rewrite needs s * max|x| <= 2^52,
-    // which keeps that under N * 2^-1023.
+    // 1e-300 under row adjoints of 1e308). So the product is formed from
+    // beta times s, a power of two above the largest group's count, and
+    // the gathered product is multiplied by 1 / s: the reverse pass divides
+    // each row adjoint by s before the sum, a sum of fewer than s of them
+    // stays finite, and X_u^T times those sums is finite where the
+    // original's sums over the rows are (rows of +-1 under adjoints of
+    // 1e307, which cancel). Only then is the gradient multiplied by s.
+    // Scaling beta and the forward values by a power of two is exact, and
+    // where X_u * (s * beta) is not finite the original product runs
+    // instead. Dividing an adjoint by s rounds it only when the quotient is
+    // subnormal, by at most 2^-1075; each of the U products in X_u^T times
+    // the sums rounds the same way, and the multiply by s comes after both.
+    // So the gradient moves by at most (N * max|x| + U) * s * 2^-1075. The
+    // rewrite needs s * max|x| <= 2^52, and s <= 2 N and U <= N, which keep
+    // that under N * 2^-1022.
     std::vector<int64_t> cnt((size_t)U, 0);
     for (int32_t u : g->group_of) ++cnt[(size_t)u];
     const int64_t most = *std::max_element(cnt.begin(), cnt.end());
