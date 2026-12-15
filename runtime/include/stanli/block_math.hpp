@@ -440,7 +440,7 @@ STANLI_BLOCK_NOINLINE inline void block_erfc_pullback(const double* x,
   if (!any_large) {
     STANLI_LANES
     for (int i = 0; i < nb; ++i) {
-      const double slope = ex[i] == 0.0 ? -0.0 : -(kTwoOverSqrtPi * ex[i]);
+      const double slope = ex[i] == 0.0 ? -0.0 : -kTwoOverSqrtPi * ex[i];
       acc[i] += seed[i] * slope;
     }
     return;
