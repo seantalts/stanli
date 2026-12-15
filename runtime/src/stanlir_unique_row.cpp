@@ -813,31 +813,31 @@ class UniqueRows {
     if (!g) return false;
     const int64_t U = g->count();
     // The reverse pass of the gather adds a group's row adjoints before it
-    // multiplies by X_u, and that sum can overflow where every product of
-    // an entry and an adjoint that the original adds is finite (entries of
-    // 1e-300 under row adjoints of 1e308). So the product is formed from
-    // beta times s, a power of two above the largest group's count, and
-    // the gathered product is multiplied by 1 / s: the reverse pass divides
-    // each row adjoint by s before the sum, a sum of fewer than s of them
-    // stays finite, and X_u^T times those sums is finite where the
-    // original's sums over the rows are (rows of +-1 under adjoints of
-    // 1e307, which cancel). Only then is the gradient multiplied by s.
-    // Scaling beta and the forward values by a power of two is exact, and
-    // where X_u * (s * beta) is not finite the original product runs
-    // instead. Dividing an adjoint by s rounds it only when the quotient is
-    // subnormal, by at most 2^-1075; each of the U products in X_u^T times
-    // the sums rounds the same way, and the multiply by s comes after both.
-    // So the gradient moves by at most (N * max|x| + U) * s * 2^-1075. The
-    // rewrite needs s * max|x| <= 2^52, and s <= 2 N and U <= N, which keep
-    // that under N * 2^-1022.
-    std::vector<int64_t> cnt((size_t)U, 0);
-    for (int32_t u : g->group_of) ++cnt[(size_t)u];
-    const int64_t most = *std::max_element(cnt.begin(), cnt.end());
-    double scale = 2.0;
-    while (scale <= (double)most) scale *= 2.0;
+    // multiplies by X_u, and X_u^T times those sums adds U terms. Either sum
+    // can overflow where every product of an entry and an adjoint that the
+    // original adds is finite: entries of 1e-300 under row adjoints of
+    // 1e308, or rows of +-1 under adjoints of 3 * 2^1022 that cancel in the
+    // original's order but not in the vector lanes of the grouped sum. So
+    // the product is formed from beta times s, a power of two of at least
+    // 2 N max(1, max|x|), and the gathered product is multiplied by 1 / s.
+    // The reverse pass divides each row adjoint by s before the sums, and
+    // then every partial sum of either is at most
+    // N max|x| max|adj| / s <= max|adj| / 2 in magnitude, plus rounding, so
+    // it stays finite for any finite adjoints. Only then is the gradient
+    // multiplied by s. Scaling beta and the forward values by a power of
+    // two is exact, and where X_u * (s * beta) is not finite the original
+    // product runs instead. Dividing an adjoint by s rounds it only when
+    // the quotient is subnormal, by at most 2^-1075; each of the U products
+    // in X_u^T times the sums rounds the same way, and the multiply by s
+    // comes after both. So the gradient moves by at most
+    // (N * max|x| + U) * s * 2^-1075. The rewrite needs s <= 2^52, and
+    // N max|x| <= s / 2 and U <= s / 2, which keep that under 2^-971.
     double xmax = 0.0;
     for (int64_t k = 0; k < N * P; ++k) xmax = std::max(xmax, std::fabs(X[k]));
-    if (xmax * scale > 0x1p52) return false;
+    const double need = 2.0 * (double)N * std::max(1.0, xmax);
+    if (need > 0x1p52) return false;
+    double scale = 2.0;
+    while (scale < need) scale *= 2.0;
     const RegionId tmp{(uint32_t)m_.regions.size()};
     m_.regions.emplace_back();
     Builder b(m_);

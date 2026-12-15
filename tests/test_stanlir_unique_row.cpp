@@ -702,8 +702,9 @@ void test_poisson_scalar_outcome() {
 // The mirror: X * beta within a factor of the scale of DBL_MAX, where the
 // original product runs instead. And the other end: adjoints that the scale
 // pushes below the normal range, which may round by up to
-// (N * max|x| + U) * s * 2^-1075, and an X large enough that this bound
-// would pass N * 2^-1022, where the product is left alone.
+// (N * max|x| + U) * s * 2^-1075, and an X large enough that s, a power of
+// two of at least 2 N max(1, max|x|), would pass 2^52, where the product is
+// left alone.
 void test_product_range() {
   const std::string mir = stanc(
       "data { int N; int K; matrix[N, K] X; vector[N] w; }\n"
@@ -736,8 +737,9 @@ void test_product_range() {
       // 2^-1075 itself rounds to zero.
       {"broadcast, w = 5e-324", 16, 1, 1, 1.0, 5e-324, 0.5, 16 * 0x1p-1074,
        true, 16 * 32 * 0x1p-1074 / 2, false},
+      // N = 64 and max|x| = 2: s = 256.
       {"gather, w = 5e-324", 64, 4, 2, 1.0, 5e-324, 0.5, 64 * 0x1p-1074, true,
-       64 * 64 * 2 * 0x1p-1074 / 2, false},
+       (64 * 2 + 2) * 256 * 0x1p-1074 / 2, false},
       // The adjoints divided by s stay normal, but X_u^T times their sum,
       // 2^-1075, rounds to zero before the multiply by s: the original's
       // 16 * 2^-1074 becomes 0, within the bound's U * s * 2^-1075 term.
@@ -798,6 +800,45 @@ void test_product_range() {
   }
 }
 
+// Eight distinct rows, row i = [(-1)^i, i * 2^-20, 0, 0], each once under
+// a zero adjoint and then seven times under adjoints of 3 * 2^1022, in the
+// order 0, 1, 3, 2, 5, 4, 6, 7. The original's sums over the rows cancel
+// and give a first gradient entry of exactly 0. Each group's adjoints add
+// to 21 * 2^1022 / s, and the grouped X_u^T times those sums adds eight
+// of them: with s at least N max|x|, no partial sum can overflow in any
+// order and the entry stays 0, not NaN.
+void test_product_cancellation() {
+  const std::string mir = stanc(
+      "data { int N; int K; matrix[N, K] X; vector[N] w; }\n"
+      "parameters { vector[K] beta; }\n"
+      "model { target += dot_product(w, X * beta); }\n");
+  const int order[8] = {0, 1, 3, 2, 5, 4, 6, 7};
+  std::vector<int> ids;
+  std::vector<double> w;
+  for (int i = 0; i < 8; ++i) ids.push_back(i), w.push_back(0.0);
+  for (int r = 0; r < 7; ++r)
+    for (int i : order) ids.push_back(i), w.push_back(3 * 0x1p1022);
+  std::string X = "[";
+  for (size_t n = 0; n < ids.size(); ++n)
+    X += (n ? "," : "") +
+         json_reals({ids[n] % 2 ? -1.0 : 1.0, ids[n] * 0x1p-20, 0.0, 0.0});
+  const std::string data =
+      "{\"N\":64,\"K\":4,\"X\":" + X + "],\"w\":" + json_reals(w) + "}";
+  const std::string what = "product, 8 rows of +-1 under w = 3 * 2^1022";
+  Compiled off = compile(mir, data, false, JitEnv::Interp);
+  Compiled on = compile(mir, data, true, JitEnv::Interp);
+  Compiled on_j = compile(mir, data, true, JitEnv::Jit);
+  expect_true(what + ": deduplicated",
+              on.matvec_rows == 8 && on.deduplicated == 1 && on.collapsed == 0);
+  const std::vector<double> q(4, 0.5);
+  const Eval want = eval(*off.ex, q), got = eval(*on.ex, q);
+  agree(what, got, want);
+  expect_true(what + ": the first gradient entry is 0",
+              got.error.empty() && want.grad[0] == 0.0 && got.grad[0] == 0.0);
+  expect_true(what + ": interpreter and JIT give the same bits",
+              same_bits(got, eval(*on_j.ex, q)));
+}
+
 }  // namespace
 
 int main() {
@@ -811,6 +852,7 @@ int main() {
   test_normal_range();
   test_poisson_scalar_outcome();
   test_product_range();
+  test_product_cancellation();
   std::printf("worst relative difference: lp %.3g, gradient %.3g\n", worst_lp,
               worst_grad);
   return finish("test_stanlir_unique_row");
