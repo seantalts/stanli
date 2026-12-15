@@ -124,8 +124,6 @@ const F64X2: Type = types::F64X2;
 const I64: Type = types::I64;
 const I32: Type = types::I32;
 
-/// Most constants that one loop's check compares (see `foreign_consts`).
-const MAX_GUARDS: usize = 16;
 /// Long copies move this many elements per loop iteration.
 const COPY_CHUNK: i64 = 8;
 /// Unpromoted moves of at least this many elements call the bulk callouts
@@ -247,7 +245,7 @@ struct Target {
     native_round: bool,
     /// The Fma op has a native, exactly rounded instruction.
     native_fma: bool,
-    /// Enable opt-level > 0 lowering optimizations (lazy Selects, foreign const guards, block SIMD).
+    /// Enable opt-level > 0 lowering optimizations (lazy Selects, block SIMD).
     opt: bool,
 }
 
@@ -401,23 +399,8 @@ fn compile_with_target(m: &Module, target: Target) -> Result<Compiled, Fail> {
         let Some(f) = m.functions.get(fi as usize) else {
             return Err((ERR_BAD_IR, format!("entry {k} names function {fi}")));
         };
-        let plans = Plans::of(m, f, &vals);
-        let mut on_stack = vec![false; m.regions.len()];
-        let mut plan = Planner {
-            m,
-            fi,
-            target: &target,
-            code: &mut code,
-            chunks: &mut chunks,
-            facts: &facts,
-            plans: &plans,
-            sizes: vec![None; m.regions.len()],
-        };
-        // A light body runs inline whole, as a light loop does, and never
-        // calls a chunk.
-        if !light_body(m, f) {
-            plan.region(f.body, &mut on_stack, 0, false).map_err(ctx)?;
-        }
+        let plans = Plans::of(m, f, &vals, &facts);
+        plan_chunks(m, fi, &target, &mut code, &mut chunks, &facts, &plans).map_err(ctx)?;
         let bytes =
             compile_fn(m, fi, &target, FnBody::Whole, &chunks, &facts, &plans).map_err(ctx)?;
         entry_offset[k] = code.place(bytes, ENTRY_NAMES[k].into())?;
@@ -695,9 +678,36 @@ struct Planner<'p> {
     chunks: &'p mut Chunks,
     facts: &'p SlotFacts,
     plans: &'p Plans,
-    /// Memoized weighted op count per region (capped at `LIGHT_OPS`) so
-    /// `light_loop` and `UNROLL_OPS` checks never rescan nested subtrees.
-    sizes: Vec<Option<usize>>,
+}
+
+/// Splits the regions of function `fi` into chunks (see `compile`), placing
+/// each chunk's code in `code`. A light body (`SlotFacts::light_body`) runs
+/// inline whole, as a light loop does, and never calls a chunk.
+fn plan_chunks(
+    m: &Module,
+    fi: u32,
+    target: &Target,
+    code: &mut Pieces,
+    chunks: &mut Chunks,
+    facts: &SlotFacts,
+    plans: &Plans,
+) -> Result<(), Fail> {
+    let f = &m.functions[fi as usize];
+    if facts.light_body(f) {
+        return Ok(());
+    }
+    let mut plan = Planner {
+        m,
+        fi,
+        target,
+        code,
+        chunks,
+        facts,
+        plans,
+    };
+    let mut on_stack = vec![false; m.regions.len()];
+    plan.region(f.body, &mut on_stack, 0, false)?;
+    Ok(())
 }
 
 /// The promotion plans of one function (see `plan`): one for a range of a
@@ -710,10 +720,10 @@ struct Plans {
 }
 
 impl Plans {
-    fn of(m: &Module, f: &crate::slr1::Func, vals: &[(i64, i64)]) -> Plans {
-        let range = std::rc::Rc::new(plan(m, f, vals.to_vec(), false));
-        let whole = if light_body(m, f) {
-            std::rc::Rc::new(plan(m, f, vals.to_vec(), true))
+    fn of(m: &Module, f: &crate::slr1::Func, vals: &[(i64, i64)], facts: &SlotFacts) -> Plans {
+        let range = std::rc::Rc::new(plan(m, f, vals.to_vec(), false, facts));
+        let whole = if facts.light_body(f) {
+            std::rc::Rc::new(plan(m, f, vals.to_vec(), true, facts))
         } else {
             range.clone()
         };
@@ -722,38 +732,20 @@ impl Plans {
 }
 
 impl Planner<'_> {
-    /// Weighted op count of region `r` (capped at `LIGHT_OPS`), memoized so
-    /// each region is scanned at most once.
-    fn region_ops(&mut self, r: u32, on_stack: &mut [bool], depth: u32) -> usize {
-        region_ops_memo(self.m, r, LIGHT_OPS, on_stack, &mut self.sizes, depth)
-    }
-
-    /// Whether loop op `o` is light using memoized `region_ops`.
-    fn is_light_loop(&mut self, o: &Op, on_stack: &mut [bool], depth: u32) -> bool {
-        if o.kind != op::FOR && o.kind != op::WHILE {
-            return false;
-        }
-        let mut n = 0usize;
-        for k in 0..o.n_regions as usize {
-            n = n.saturating_add(self.region_ops(self.m.region_of(o, k), on_stack, depth + 1));
-            if n >= LIGHT_OPS {
-                return false;
-            }
-        }
-        true
-    }
-
     /// Plans the regions nested in region `r`, innermost first, then `r`.
     /// Returns the estimated Cranelift instruction count that lowering `r`
-    /// inside its parent will emit (either the inline sum if unchunked, or
-    /// `n_chunks * CHUNK_CALL_INSTS` if split into chunks). Each region is
-    /// visited once in O(N) without throwaway Cranelift IR builds.
+    /// inside its parent will emit: the sum over its ops when it runs
+    /// inline, or `n_chunks * CHUNK_CALL_INSTS` when it is split into
+    /// chunks. With `inline` (inside a light loop, whose scalars live in
+    /// variables, so `Lower::region` never calls a chunk there) it is only
+    /// estimated. Each region is visited once, without building Cranelift IR
+    /// to measure it.
     fn region(
         &mut self,
         r: u32,
         on_stack: &mut Vec<bool>,
         depth: u32,
-        in_guarded: bool,
+        inline: bool,
     ) -> Result<usize, Fail> {
         let m = self.m;
         let ri = r as usize;
@@ -776,35 +768,22 @@ impl Planner<'_> {
                 cost.push(0);
                 continue;
             };
-            let is_light = self.is_light_loop(&o, on_stack, depth);
-            let child_guarded = in_guarded || o.kind == op::FOR;
+            let child_inline = inline || self.facts.light_loop(m, &o);
             let mut child_costs = [0usize; 4];
             let mut child_sum = 0usize;
             for k in 0..o.n_regions as usize {
-                let cr = m.region_of(&o, k);
-                let c = if is_light {
-                    // A light loop keeps its scalars in variables, so its body
-                    // runs inline and never calls a chunk (`Lower::region`).
-                    self.estimate_region(cr, on_stack, depth + 1, child_guarded)
-                } else {
-                    self.region(cr, on_stack, depth + 1, child_guarded)?
-                };
+                let c = self.region(m.region_of(&o, k), on_stack, depth + 1, child_inline)?;
                 if k < child_costs.len() {
                     child_costs[k] = c;
                 }
                 child_sum = child_sum.saturating_add(c);
             }
-            let body_ops = if o.kind == op::FOR && o.n_regions >= 1 {
-                self.region_ops(m.region_of(&o, 0), on_stack, depth + 1)
-            } else {
-                0
-            };
-            cost.push(self.estimate_op(&o, &child_costs, child_sum, body_ops, in_guarded));
+            cost.push(self.estimate_op(&o, &child_costs, child_sum));
         }
         on_stack[ri] = false;
 
         let total = cost.iter().copied().fold(0usize, usize::saturating_add);
-        if CHUNK_OVERHEAD.saturating_add(total) <= CHUNK_INSTS {
+        if inline || CHUNK_OVERHEAD.saturating_add(total) <= CHUNK_INSTS {
             return Ok(total);
         }
         let budget = CHUNK_INSTS.saturating_sub(CHUNK_OVERHEAD);
@@ -843,67 +822,9 @@ impl Planner<'_> {
         Ok(n_chunks * CHUNK_CALL_INSTS)
     }
 
-    /// Estimates the Cranelift instruction count of region `r` when lowered
-    /// inline without chunking (used inside light loops).
-    fn estimate_region(
-        &mut self,
-        r: u32,
-        on_stack: &mut Vec<bool>,
-        depth: u32,
-        in_guarded: bool,
-    ) -> usize {
-        let m = self.m;
-        let ri = r as usize;
-        if ri >= m.regions.len() || on_stack[ri] || depth >= MAX_DEPTH {
-            return 0;
-        }
-        on_stack[ri] = true;
-        let mut total = 0usize;
-        for &oi in &m.regions[ri].ops {
-            let Some(&o) = m.ops.get(oi as usize) else {
-                continue;
-            };
-            if o.kind == op::YIELD {
-                break;
-            }
-            let child_guarded = in_guarded || o.kind == op::FOR;
-            let mut child_costs = [0usize; 4];
-            let mut child_sum = 0usize;
-            for k in 0..o.n_regions as usize {
-                let c =
-                    self.estimate_region(m.region_of(&o, k), on_stack, depth + 1, child_guarded);
-                if k < child_costs.len() {
-                    child_costs[k] = c;
-                }
-                child_sum = child_sum.saturating_add(c);
-            }
-            let body_ops = if o.kind == op::FOR && o.n_regions >= 1 {
-                self.region_ops(m.region_of(&o, 0), on_stack, depth + 1)
-            } else {
-                0
-            };
-            total = total.saturating_add(self.estimate_op(
-                &o,
-                &child_costs,
-                child_sum,
-                body_ops,
-                in_guarded,
-            ));
-        }
-        on_stack[ri] = false;
-        total
-    }
-
     /// Estimates the Cranelift instructions emitted by `Lower::op` for `o`,
     /// given the already-estimated costs of its nested regions.
-    fn estimate_op(
-        &self,
-        o: &Op,
-        child_costs: &[usize; 4],
-        child_sum: usize,
-        body_ops: usize,
-        in_guarded: bool,
-    ) -> usize {
+    fn estimate_op(&self, o: &Op, child_costs: &[usize; 4], child_sum: usize) -> usize {
         let m = self.m;
         let vlen = |v: u32| -> i64 { m.types.get(v as usize).map_or(0, |t| t.len) };
         let out_len = || -> i64 {
@@ -1093,7 +1014,8 @@ impl Planner<'_> {
                     };
                     if let (Some(lo), Some(hi)) = (c_of(m.input(o, 0)), c_of(m.input(o, 1))) {
                         let n = (hi as i128 - lo as i128 + 1).max(0);
-                        (n <= UNROLL_TRIPS && n * (body_ops as i128) < UNROLL_OPS as i128)
+                        let body_ops = self.facts.ops(m.region_of(o, 0)) as i128;
+                        (n <= UNROLL_TRIPS && n.saturating_mul(body_ops) < UNROLL_OPS as i128)
                             .then_some(n as usize)
                     } else {
                         None
@@ -1101,7 +1023,7 @@ impl Planner<'_> {
                 } else {
                     None
                 };
-                let loop_cost = if let Some(n) = unroll_trips {
+                if let Some(n) = unroll_trips {
                     n.saturating_mul(body_cost.saturating_add(carry_once))
                         .saturating_add(carry_once)
                         .saturating_add(16)
@@ -1120,14 +1042,7 @@ impl Planner<'_> {
                         .saturating_add(carry_once.saturating_mul(3))
                         .saturating_add(push_trip)
                         .saturating_add(35)
-                };
-                // `lower_for` specializes `foreign_consts` at the outermost `For` only.
-                let dup = if !in_guarded && self.target.opt && self.fi == m.entries[1] {
-                    2
-                } else {
-                    1
-                };
-                loop_cost.saturating_mul(dup)
+                }
             }
             op::WHILE => {
                 let carry_once = assign_outs();
@@ -1334,7 +1249,7 @@ fn build(
         // scalars live in variables from the entry, which loads those that
         // it touches, and every write outside a nested loop also stores at
         // once, so memory holds the interpreter's values at the return.
-        let light = matches!(body, FnBody::Whole) && light_body(m, f);
+        let light = matches!(body, FnBody::Whole) && facts.light_body(f);
         let promo = if light {
             plans.whole.clone()
         } else {
@@ -1376,10 +1291,7 @@ fn build(
             tape_used: false,
             ghost: false,
             opt: target.opt,
-            block_simd: target.opt,
             reserved_ahead: false,
-            foreign: None,
-            guarded: false,
             uses: None,
             lazy_plans: Default::default(),
             light_depth: 0,
@@ -1600,8 +1512,10 @@ fn multi_vals(m: &Module) -> Vec<(i64, i64)> {
     )
 }
 
-/// Module facts that decide which promoted slots a loop never needs to
-/// store (see `Lower::local_slots`).
+/// Module facts that every function's lowering shares: which promoted
+/// slots a loop never needs to store (see `Lower::local_slots`), which
+/// values are read where they come from, and how many weighted ops each
+/// region holds, which decides the light loops and bodies (see `Promo`).
 #[derive(Default)]
 struct SlotFacts {
     /// Values that some function reads outside every scope where it
@@ -1628,6 +1542,50 @@ struct SlotFacts {
     /// order, as the runtime lays them out (`IrFrame::ctxs`).
     op_ctx: Vec<u32>,
     n_op_ctxs: u32,
+    /// Weighted op count of each region with its nested regions
+    /// (`region_sizes`).
+    region_ops: Vec<usize>,
+}
+
+impl SlotFacts {
+    /// Weighted ops of region `r` with its nested regions (`region_sizes`).
+    fn ops(&self, r: u32) -> usize {
+        self.region_ops
+            .get(r as usize)
+            .copied()
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Whether regions `rs` hold fewer than `limit` weighted ops together.
+    fn light(&self, rs: impl Iterator<Item = u32>, limit: usize) -> bool {
+        rs.fold(0usize, |n, r| n.saturating_add(self.ops(r))) < limit
+    }
+
+    /// Whether `o` is a light loop (see `Promo`): a For or While whose
+    /// regions hold fewer than `LIGHT_OPS` weighted ops. Pointer-passing ops
+    /// (`passes_pointers`) pin their own scalar operands in `plan`, so they
+    /// do not disqualify the loop's other scalars.
+    fn light_loop(&self, m: &Module, o: &Op) -> bool {
+        (o.kind == op::FOR || o.kind == op::WHILE)
+            && self.light(
+                (0..o.n_regions as usize).map(|k| m.region_of(o, k)),
+                LIGHT_OPS,
+            )
+    }
+
+    /// Whether the whole body of function `f` is light, as a light loop's
+    /// regions are, with the larger `LIGHT_OPS_FWDBWD` for a joint `FwdBwd`
+    /// function. Such a body (a solver callback's right-hand side, or a
+    /// joint model) keeps its promoted scalars in variables from its entry
+    /// (see `Promo`).
+    fn light_body(&self, f: &crate::slr1::Func) -> bool {
+        let limit = if f.role == crate::slr1::ROLE_FWDBWD {
+            LIGHT_OPS_FWDBWD
+        } else {
+            LIGHT_OPS
+        };
+        self.light(std::iter::once(f.body), limit)
+    }
 }
 
 /// The outputs of Const and Arg ops whose `vals` slots hold a copy of the
@@ -1723,24 +1681,11 @@ pub(crate) fn planned_function_clif(m: &Module, fi: u32, level: u32) -> Result<S
         reserved: 0,
     })?;
     let f = &m.functions[fi as usize];
-    let plans = Plans::of(m, f, &multi_vals(m));
     let facts = slot_facts(m);
+    let plans = Plans::of(m, f, &multi_vals(m), &facts);
     let mut code = Pieces::default();
     let mut chunks = Chunks::default();
-    if !light_body(m, f) {
-        let mut on_stack = vec![false; m.regions.len()];
-        let mut plan = Planner {
-            m,
-            fi,
-            target: &target,
-            code: &mut code,
-            chunks: &mut chunks,
-            facts: &facts,
-            plans: &plans,
-            sizes: vec![None; m.regions.len()],
-        };
-        plan.region(f.body, &mut on_stack, 0, false)?;
-    }
+    plan_chunks(m, fi, &target, &mut code, &mut chunks, &facts, &plans)?;
     let func = build(m, fi, &target, FnBody::Whole, &chunks, &facts, &plans)?;
     Ok(func.display().to_string())
 }
@@ -1756,8 +1701,8 @@ pub(crate) fn function_clif(m: &Module, fi: u32, level: u32) -> Result<String, F
         reserved: 0,
     })?;
     let f = &m.functions[fi as usize];
-    let plans = Plans::of(m, f, &multi_vals(m));
     let facts = slot_facts(m);
+    let plans = Plans::of(m, f, &multi_vals(m), &facts);
     let func = build(
         m,
         fi,
@@ -1946,6 +1891,7 @@ fn slot_facts(m: &Module) -> SlotFacts {
         table_reads,
         op_ctx,
         n_op_ctxs,
+        region_ops: region_sizes(m),
     }
 }
 
@@ -2050,44 +1996,6 @@ pub(crate) fn straight_kernel_calls(m: &Module) -> usize {
     n
 }
 
-/// Whether For or While `o` is a light loop (see `Promo`): its regions
-/// hold fewer than `LIGHT_OPS` ops (and are well-formed within `MAX_DEPTH`).
-/// Pointer-passing ops (`passes_pointers`) pin their own scalar operands in
-/// `plan`, so they do not disqualify surrounding scalar promotion.
-fn light_loop(m: &Module, o: &Op) -> bool {
-    light_regions(m, (0..o.n_regions as usize).map(|k| m.region_of(o, k)))
-}
-
-/// Whether the whole body of function `f` is light, as a light loop's
-/// regions are (`light_regions`).
-/// Such a body (a solver callback's right-hand side, or a joint `FwdBwd`
-/// model) keeps its promoted scalars in variables from its entry (see `Promo`).
-fn light_body(m: &Module, f: &crate::slr1::Func) -> bool {
-    let limit = if f.role == crate::slr1::ROLE_FWDBWD {
-        LIGHT_OPS_FWDBWD
-    } else {
-        LIGHT_OPS
-    };
-    light_regions_limit(m, std::iter::once(f.body), limit)
-}
-
-/// Whether regions `rs` hold fewer than `LIGHT_OPS` ops together (and are
-/// well-formed within `MAX_DEPTH`).
-fn light_regions(m: &Module, rs: impl Iterator<Item = u32>) -> bool {
-    light_regions_limit(m, rs, LIGHT_OPS)
-}
-
-fn light_regions_limit(m: &Module, rs: impl Iterator<Item = u32>, limit: usize) -> bool {
-    let mut n = 0;
-    for r in rs {
-        n += region_size(m, r, limit - n, 0);
-        if n >= limit {
-            return false;
-        }
-    }
-    true
-}
-
 /// Promoted scalar slots of a light `ROLE_FWDBWD` function that never cross
 /// the function boundary (not parameters, results, escaping values, or aliased
 /// slots). They live purely in Cranelift SSA registers with zero loads/stores
@@ -2187,38 +2095,24 @@ fn touches_adj(m: &Module, o: &Op, depth: u32) -> bool {
 }
 
 /// Chooses the promoted slots of function `f` (see `Promo`). With
-/// `light`, the whole body is light (`light_body`) and is lowered whole, so
-/// its scalars are promoted as a light loop's are.
-fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>, light: bool) -> Promo {
+/// `light`, the whole body is light (`SlotFacts::light_body`) and is
+/// lowered whole, so its scalars are promoted as a light loop's are.
+fn plan(
+    m: &Module,
+    f: &crate::slr1::Func,
+    multi_vals: Vec<(i64, i64)>,
+    light: bool,
+    facts: &SlotFacts,
+) -> Promo {
     struct Scan<'a> {
         m: &'a Module,
         f: &'a crate::slr1::Func,
+        facts: &'a SlotFacts,
         loop_slots: HashSet<(Sp, i64)>,
         pinned: HashSet<(Sp, i64)>,
         on_stack: Vec<bool>,
-        sizes: Vec<Option<usize>>,
     }
     impl Scan<'_> {
-        fn region_ops(&mut self, r: u32, depth: u32) -> usize {
-            region_ops_memo(
-                self.m,
-                r,
-                LIGHT_OPS,
-                &mut self.on_stack,
-                &mut self.sizes,
-                depth,
-            )
-        }
-        fn is_light_loop(&mut self, o: &Op, depth: u32) -> bool {
-            let mut n = 0usize;
-            for k in 0..o.n_regions as usize {
-                n = n.saturating_add(self.region_ops(self.m.region_of(o, k), depth + 1));
-                if n >= LIGHT_OPS {
-                    return false;
-                }
-            }
-            true
-        }
         fn touch(&mut self, v: u32, in_loop: bool, pin: bool) {
             let t = self.m.ty(v);
             let cell = cell_at(self.f, v);
@@ -2272,9 +2166,7 @@ fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>, light: b
                         }
                     }
                 }
-                let looping = in_loop
-                    || ((o.kind == op::FOR || o.kind == op::WHILE)
-                        && self.is_light_loop(&o, depth));
+                let looping = in_loop || self.facts.light_loop(self.m, &o);
                 for k in 0..o.n_regions as usize {
                     self.region(self.m.region_of(&o, k), looping, depth + 1);
                 }
@@ -2285,10 +2177,10 @@ fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>, light: b
     let mut s = Scan {
         m,
         f,
+        facts,
         loop_slots: HashSet::default(),
         pinned: HashSet::default(),
         on_stack: vec![false; m.regions.len()],
-        sizes: vec![None; m.regions.len()],
     };
     s.region(f.body, light, 0);
     let multi_adj = merge_ranges(
@@ -2502,7 +2394,7 @@ fn max_msg_in_body(m: &Module, f: &crate::slr1::Func, body: FnBody, chunks: &Chu
     best
 }
 
-/// Weighted op cost for `light_regions_limit` / `region_size`: wide variadic
+/// Weighted op cost for `region_sizes`: wide variadic
 /// ops (`PRINT`/`REJECT`/`FATAL_ERROR`, `TAPE_*_F64`, `CONCAT`, `CALL_KERNEL`,
 /// `RNG`) scale with their emitted instruction cost per operand so a function
 /// of many wide ops cannot bypass `Planner` chunking.
@@ -2516,76 +2408,50 @@ fn op_weight(o: &Op) -> usize {
     }
 }
 
-/// Memoized weighted op count of region `r` (capped at `cap`). Recursively
-/// populates `sizes` for every visited descendant region so each region is
-/// scanned at most once.
-fn region_ops_memo(
-    m: &Module,
-    r: u32,
-    cap: usize,
-    on_stack: &mut [bool],
-    sizes: &mut [Option<usize>],
-    depth: u32,
-) -> usize {
-    let ri = r as usize;
-    if ri >= m.regions.len() || depth >= MAX_DEPTH {
-        return cap;
-    }
-    if let Some(n) = sizes[ri] {
-        return n.min(cap);
-    }
-    if on_stack[ri] {
-        return cap;
-    }
-    on_stack[ri] = true;
-    let mut n = 0usize;
-    for &oi in &m.regions[ri].ops {
-        let Some(&o) = m.ops.get(oi as usize) else {
-            continue;
-        };
-        n = n.saturating_add(op_weight(&o));
-        if n >= cap {
-            n = cap;
-            break;
+/// The weighted op count (`op_weight`) of every region of `m` with its
+/// nested regions, each region scanned once. A region that contains itself
+/// or nests deeper than `MAX_DEPTH` (which lowering rejects) counts as
+/// `usize::MAX`, so no loop or body around it is light.
+fn region_sizes(m: &Module) -> Vec<usize> {
+    fn size(
+        m: &Module,
+        r: usize,
+        out: &mut [Option<usize>],
+        on_stack: &mut [bool],
+        depth: u32,
+    ) -> usize {
+        if let Some(n) = out[r] {
+            return n;
         }
-        for k in 0..o.n_regions as usize {
-            let c = region_ops_memo(m, m.region_of(&o, k), cap, on_stack, sizes, depth + 1);
-            n = n.saturating_add(c);
-            if n >= cap {
-                n = cap;
-                break;
+        if on_stack[r] || depth >= MAX_DEPTH {
+            return usize::MAX;
+        }
+        on_stack[r] = true;
+        let mut n = 0usize;
+        for &oi in &m.regions[r].ops {
+            let Some(o) = m.ops.get(oi as usize) else {
+                continue;
+            };
+            n = n.saturating_add(op_weight(o));
+            for k in 0..o.n_regions as usize {
+                let c = m.region_of(o, k) as usize;
+                n = n.saturating_add(if c < m.regions.len() {
+                    size(m, c, out, on_stack, depth + 1)
+                } else {
+                    usize::MAX
+                });
             }
         }
-        if n >= cap {
-            break;
-        }
+        on_stack[r] = false;
+        out[r] = Some(n);
+        n
     }
-    on_stack[ri] = false;
-    sizes[ri] = Some(n);
-    n
-}
-
-/// Weighted ops in region `r` and its nested regions, up to `cap`.
-fn region_size(m: &Module, r: u32, cap: usize, depth: u32) -> usize {
-    let ri = r as usize;
-    if ri >= m.regions.len() || depth >= MAX_DEPTH {
-        return cap;
+    let mut out = vec![None; m.regions.len()];
+    let mut on_stack = vec![false; m.regions.len()];
+    for r in 0..m.regions.len() {
+        size(m, r, &mut out, &mut on_stack, 0);
     }
-    let mut n = 0usize;
-    for &oi in &m.regions[ri].ops {
-        let o = m.ops[oi as usize];
-        n = n.saturating_add(op_weight(&o));
-        if n >= cap {
-            return cap;
-        }
-        for k in 0..o.n_regions as usize {
-            n = n.saturating_add(region_size(m, m.region_of(&o, k), cap - n, depth + 1));
-            if n >= cap {
-                return cap;
-            }
-        }
-    }
-    n.min(cap)
+    out.into_iter().map(|n| n.unwrap_or(usize::MAX)).collect()
 }
 
 // ---- lowering --------------------------------------------------------------
@@ -2654,7 +2520,7 @@ const EXACT_F64_INT: i64 = 1 << 53;
 
 /// Per-function facts that decide which slots live in variables.
 ///
-/// A slot is promoted when a light loop (`light_loop`) of the function reads
+/// A slot is promoted when a light loop (`SlotFacts::light_loop`) of the function reads
 /// or writes it, no value of two or more elements covers it (so every access
 /// names it at a constant index), and no kernel gets a pointer to it. The
 /// variable stands for the slot only inside the outermost light loop around
@@ -2801,20 +2667,12 @@ struct Lower<'a, 'b> {
     /// Writes of a deferred Select arm (see `lazy_select`): they define the
     /// variables only (deferred chain values do not escape their scope).
     ghost: bool,
-    /// Whether opt-level > 0 optimizations (lazy Selects, foreign const guards) are on.
+    /// Whether opt-level > 0 optimizations (lazy Selects, FOR_BLOCK loops
+    /// as SIMD blocks) are on.
     opt: bool,
-    /// Whether FOR_BLOCK loops may run as SIMD blocks (opt levels above 0).
-    /// Unlike `opt` it stays on inside a guarded loop copy, so the choice
-    /// matches the interpreter's on every path.
-    block_simd: bool,
     /// Skip `AdjAccum::Index` during reg-fused overflow scalar replay (the
     /// 64-lane vector loop already applied indexed writes).
     skip_adj_index: bool,
-    /// Integer constants in slots that this function never writes, found
-    /// on first need (see `foreign_consts`).
-    foreign: Option<HashMap<i64, i64>>,
-    /// Inside a loop copy chosen by a check of such constants.
-    guarded: bool,
     /// The f64 pushes of the current loop body have their room reserved at
     /// the start of the iteration (see `f64_pushes`).
     reserved_ahead: bool,

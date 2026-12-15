@@ -2515,7 +2515,7 @@ fn bound_kernel_contexts_are_filled_once_per_frame() {
 
 /// An entry from `stanli_jit_exec_entry`, called directly, leaves the same
 /// frame as `stanli_jit_exec_run`; the function is straight-line, so its
-/// body is light (`lower::light_body`) and keeps its scalars in variables.
+/// body is light (`SlotFacts::light_body`) and keeps its scalars in variables.
 #[test]
 fn direct_entry_matches_exec_run() {
     let mut b = Builder::new();
