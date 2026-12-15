@@ -332,6 +332,8 @@ struct MirIslandOptions {
 struct ModelPasses {
   bool enabled = true;
   bool vectorize_for_interp = false;
+  // pass_unique_rows (stanlir_unique_row.hpp).
+  bool unique_rows = true;
   // STANLI_DUMP_PASSES-style hook: called with each stage's name after it
   // runs (may be empty).
   std::function<void(const char*, const Module&, uint32_t)> after_stage;

@@ -367,6 +367,10 @@ struct CompileOptions {
   // include_jacobian). False lowers log_prob alone: write_array does not
   // depend on it, so the model's other compile provides that program.
   bool include_jacobian = true;
+  // Evaluate X * beta and the likelihood terms over it once per distinct
+  // row of a data design (stanlir_unique_row.hpp). False keeps every row,
+  // for tests that compare the two.
+  bool unique_rows = true;
 };
 CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
                             unsigned seed = 1);

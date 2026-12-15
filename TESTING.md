@@ -1168,6 +1168,20 @@ the Stan Math code that they replace.
 two over every activity mask, shape, edge value and rejection message. Normal
 and cauchy may differ by 2 ULP. The other five must match in every bit.
 
+When a data matrix has many repeated rows, stanli computes `X * beta` once
+for each distinct row. It can also add up a normal, bernoulli, binomial or
+poisson likelihood over those distinct rows with sufficient statistics.
+[`tests/test_stanlir_unique_row.cpp`](tests/test_stanlir_unique_row.cpp)
+runs each family as a plain density and as a GLM, normalized and with
+`propto`, with the rewrite on and off. lp and the gradient must agree to
+1e-13 relative, or both runs must give the same error or the same non-finite
+value. The test points include infinite and NaN coefficients and bad scales,
+and outcomes outside the support must keep the original rejection. It also
+checks the limits on the number of distinct rows, a data matrix with an
+infinite entry (left alone), and trials shared by every row. The interpreter
+and the JIT must give the same bits, a second gradient must repeat them, and
+each rewritten program must emit as WebAssembly.
+
 When we add a regression test, we first check that it fails against the
 source from before the fix.
 

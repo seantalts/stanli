@@ -557,7 +557,8 @@ set(STANLI_IR_SOURCES
   runtime/src/stanlir_fuse_glm.cpp
   runtime/src/stanlir_sparse_mv.cpp
   runtime/src/stanlir_reroll.cpp
-  runtime/src/stanlir_profile.cpp)
+  runtime/src/stanlir_profile.cpp
+  runtime/src/stanlir_unique_row.cpp)
 if(EMSCRIPTEN)
   list(APPEND STANLI_IR_SOURCES runtime/src/stanlir_wasm_emit.cpp)
 endif()
@@ -1876,6 +1877,18 @@ if(STANLI_EMBED_OBJECT)
     set_tests_properties(test_stdlib_custom_vjp_jit PROPERTIES ENVIRONMENT
                          "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
   endif()
+  # pass_unique_rows: each collapsed likelihood and deduplicated product
+  # against the same model compiled without it, and the interpreter's bits
+  # on the JIT (the test picks the engine for each program itself).
+  stanli_add_test(test_stanlir_unique_row)
+  stanli_embed_stanc(test_stanlir_unique_row)
+  # The test checks that each rewritten program emits as WebAssembly.
+  if(NOT EMSCRIPTEN)
+    target_sources(test_stanlir_unique_row
+                   PRIVATE runtime/src/stanlir_wasm_emit.cpp)
+  endif()
+  set_tests_properties(test_stanlir_unique_row PROPERTIES ENVIRONMENT
+                       "STANLI_VERIFY_IR=1")
 endif()
 # The parts of these two that check the environment switches themselves,
 # which only a build that reads the switches can run.

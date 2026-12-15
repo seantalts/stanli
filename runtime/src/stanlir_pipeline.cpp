@@ -9,7 +9,8 @@
 //   1. Normalize     the function as lowered ("lower").
 //   2. Prep-Data     loops over data become tables built at preparation.
 //   3. Scalar/Loop   rerolling, the fixed point of run_stanlir_passes, the
-//                    density sums and the GLM and dot fusions.
+//                    density sums, the repeated design rows
+//                    (stanlir_unique_row.hpp) and the GLM and dot fusions.
 //   4. Stdlib-Inline vectorized stdlib densities become StanLIR loops, and
 //                    the passes that the inlined loops expose run again.
 //   5. Loop cleanup  elementwise fusion and the hoists that need the fused
@@ -30,6 +31,7 @@
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_passes.hpp>
+#include <stanli/stanlir_unique_row.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include "stanlir_passes_internal.hpp"
 
@@ -132,6 +134,11 @@ class ModelPipeline {
       pass_vectorize_for_interp(m_, fn_, nullptr);
       stage("vectorize_for_interp");
     }
+    // Before the GLM fusion, which would take the GLM calls that this
+    // collapses, and before stdlib inlining, which turns the densities into
+    // loops.
+    if (passes_.unique_rows && pass_unique_rows(m_, fn_) > 0)
+      stage("unique_rows");
     // The rows that pass_reroll_densities and the loop vectorizer batch from
     // the trips of a rating scale or partial credit model.
     const FuseGlmOptions glm = fuse_glm_options_from_env();
