@@ -89,7 +89,7 @@ jobs:
           # Prints docs, r or full for one path.
           classify() {
             case "$1" in
-              AGENTS.md|README.md|TESTING.md|CHANGELOG.md|THIRD_PARTY_LICENSES.md|LICENSE|docs/*.md|docs/*.svg|notes/**|web/index.html)
+              AGENTS.md|README.md|TESTING.md|CHANGELOG.md|THIRD_PARTY_LICENSES.md|LICENSE|docs/*.md|docs/*.svg|notes/**|web/index.html|web/group_plots.mjs)
                 echo docs ;;
               # Published benchmark runs, and the publishing tools and Python
               # tests that the static checks run without a build.
@@ -284,9 +284,11 @@ jobs:
             web/index.html | sed '1d;$d' > "$inline"
           test -s "$inline"
           node --check "$inline"
-      - name: Check the demo table and cancelling a run
+          node --check web/group_plots.mjs
+      - name: Check the demo table, its group plots and cancelling a run
         run: |
           node tests/test_web_table.cjs
+          node tests/test_web_group_plots.cjs
           node tests/test_worker_abort.cjs
 
   # Extra build configuration for downstream embedding; run after merge.

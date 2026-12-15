@@ -121,6 +121,20 @@
   .plots canvas { border: 1px solid #8883; border-radius: 6px;
                   max-width: 100%; }
   .times { font-size: .8rem; opacity: .7; margin-top: .5rem; }
+  /* The summary plot of a whole container: a caterpillar plot or a
+     heatmap. A long caterpillar plot scrolls inside its own box. */
+  .gwrap { position: relative; flex: 1 1 100%; min-width: 0; }
+  .gscroll { max-height: 34rem; overflow-y: auto; max-width: 100%; }
+  .gscroll canvas { display: block; }
+  .gscroll canvas[hidden] { display: none; }
+  .gcap { font: .75rem system-ui, sans-serif; opacity: .7; margin-top: .3rem; }
+  .gtip {
+    position: absolute; z-index: 4; pointer-events: none; max-width: 24rem;
+    padding: .3rem .5rem; border: 1px solid #8886; border-radius: 4px;
+    background: Canvas; color: CanvasText; box-shadow: 0 3px 10px #0003;
+    font: .75rem/1.4 ui-monospace, monospace; white-space: pre;
+  }
+  tr.grp .tw { cursor: pointer; }
   /* The results tree: one row per declared variable, opened an index at
      a time. Rows past the first page of a long container load on demand. */
   td:first-child { white-space: nowrap; }
@@ -287,6 +301,9 @@ graph and runs Stan Dynamic HMC,
   <div class="plots" id="plots">
     <canvas id="trace" width="620" height="180" hidden></canvas>
     <canvas id="hist" width="420" height="180" hidden></canvas>
+    <div class="gwrap" id="gwrap" hidden><div class="gscroll"><canvas
+      id="gplot" width="620" height="180"></canvas></div><div class="gtip"
+      id="gtip" hidden></div><div class="gcap" id="gcap"></div></div>
     <div class="cnote" hidden></div>
   </div>
 </div>
@@ -295,6 +312,7 @@ graph and runs Stan Dynamic HMC,
 
 <script type="module">
 import { compile, diagnoseReport, preload, sample } from "./stanli.mjs";
+import * as GP from "./group_plots.mjs";
 const $ = (id) => document.getElementById(id);
 
 // ---- background warm-up ----------------------------------------------------
@@ -786,6 +804,9 @@ let cmpMode = null;
 // share cmpSelName across their columns.
 let singleMode = null;
 let singleSelName = null;
+// The id of the tree node whose summary plot shows, instead of a leaf's
+// trace and histogram. At most one of the two is set.
+let singleSelGroup = null;
 
 async function completedFit(results, sampler, signal) {
   let diagnostics = null;
@@ -997,6 +1018,7 @@ $("run").onclick = async () => {
   cmpMode = null;
   singleMode = null;
   singleSelName = null;
+  hideGroupPlot();
   cmpSelName = null;
   pfView = null;
   resetResults();
@@ -1215,7 +1237,14 @@ document.addEventListener("keydown", (e) => {
   const names = TREE.order.filter((n) => TREE.show[TREE.leaf.get(n).top]);
   if (!names.length) return;
   const current = cmpFits ? cmpSelName : singleSelName;
-  const at = names.indexOf(current);
+  let at = names.indexOf(current);
+  // From a selected group, down goes to its first element and up to the
+  // element before it.
+  if (!cmpFits && singleSelGroup != null) {
+    const mine = new Set(leavesOf(TREE.nodes[singleSelGroup]));
+    const first = names.findIndex((n) => mine.has(n));
+    if (first >= 0) at = e.key === "ArrowDown" ? first - 1 : first;
+  }
   const next = at < 0
       ? (e.key === "ArrowDown" ? 0 : names.length - 1)
       : e.key === "ArrowDown"
@@ -1732,14 +1761,15 @@ function colStats(f, name) {
   const xs = allDraws(f, name);
   const sorted = Float64Array.from(xs).sort();
   const mean = meanOf(xs);
-  const q = (p) => sorted[Math.min(xs.length - 1, Math.floor(p * xs.length))];
+  const q = (p) => GP.quantile(sorted, p);
   // One value in every draw: a fixed entry of a Cholesky factor, an
   // indicator that never moves. It has no spread to diagnose. A NaN or
   // an infinity among the draws is never constant.
   const constant = xs.length > 0 && Number.isFinite(sorted[0]) &&
                    sorted[0] === sorted[xs.length - 1];
   st = { mean, sd: constant ? 0 : Math.sqrt(varOf(xs, mean)),
-         q5: q(0.05), q50: q(0.5), q95: q(0.95), constant,
+         q5: q(0.05), q25: q(0.25), q50: q(0.5), q75: q(0.75), q95: q(0.95),
+         constant,
          ...(constant ? { rhat: NaN, ess: NaN } : rhatEss(f, name)) };
   m.set(name, st);
   return st;
@@ -2126,15 +2156,18 @@ function showMore(node, to) {
 // Make a leaf's row exist in every view: open its section, every group
 // above it, and enough pages of each.
 function revealName(name) {
-  const leaf = TREE && TREE.leaf.get(name);
-  if (!leaf) return;
+  revealNode(TREE && TREE.leaf.get(name));
+}
+// The same for any node, a group's own row included.
+function revealNode(node) {
+  if (!node) return;
   for (const v of views)
-    if (leaf.sec === 1 && v.details) {
+    if (node.sec === 1 && v.details) {
       renderSection(v, 1);
       v.details.open = true;
     }
   const chain = [];
-  for (let p = leaf; p.parent; p = p.parent) chain.unshift(p);
+  for (let p = node; p.parent; p = p.parent) chain.unshift(p);
   for (let i = 0; i + 1 < chain.length; ++i) {
     const g = chain[i], c = chain[i + 1];
     if (!g.open) setOpen(g, true);
@@ -2156,6 +2189,12 @@ function restoreSelection() {
     }
     return;
   }
+  if (singleSelGroup != null) {
+    const g = groupRow($("out"), singleSelGroup);
+    if (g && !g.nextElementSibling?.classList.contains("plotrow"))
+      showGroupPlot(g, false);
+    return;
+  }
   const tr = singleSelName && leafRow($("out"), singleSelName);
   if (tr && !tr.nextElementSibling?.classList.contains("plotrow"))
     showPlots(tr, singleMode, false);
@@ -2171,6 +2210,13 @@ function onTableClick(v, e) {
     showMore(node, btn.dataset.more === "all" ? Infinity
                                               : node.shown + PAGE);
   } else if (tr.dataset.g) {
+    // In a single run, the arrow opens and closes a group and the rest of
+    // its row selects it for a summary plot. A comparison has no group
+    // plot, so there the whole row opens and closes it.
+    if (!cmpMode && v.fit === fit && !e.target.closest(".tw")) {
+      showGroupPlot(tr, true);
+      return;
+    }
     const node = TREE.nodes[+tr.dataset.g];
     setOpen(node, !node.open);
   } else if (tr.dataset.n != null) {
@@ -2201,16 +2247,23 @@ function onGroupKey(v, e) {
 const escA = (s) => esc(s).replace(/"/g, "&quot;");
 const leafRow = (root, name) =>
     root.querySelector(`tr[data-n="${CSS.escape(name)}"]`);
+const groupRow = (root, id) => root.querySelector(`tr[data-g="${id}"]`);
 function markSelected(root, name) {
+  markRow(root, leafRow(root, name));
+}
+function markRow(root, row) {
   for (const tr of root.querySelectorAll("tr.selected"))
     tr.classList.remove("selected");
-  leafRow(root, name)?.classList.add("selected");
+  row?.classList.add("selected");
 }
+// The row that holds the plots, under `tr`. Under a group's row it counts
+// as one of the group's children, so closing or opening the group parks
+// the plots, and restoreSelection puts them back right under its row.
 function plotRow(tr, plots) {
   const row = document.createElement("tr");
   row.className = "plotrow";
   row.dataset.t = tr.dataset.t;
-  row.dataset.d = tr.dataset.d;
+  row.dataset.d = +tr.dataset.d + (tr.dataset.g ? 1 : 0);
   row.hidden = tr.hidden;
   const cell = document.createElement("td");
   cell.colSpan = tr.cells.length;
@@ -2380,6 +2433,8 @@ function rerenderViews() {
   }
   const sel = cmpFits ? cmpSelName : singleSelName;
   if (sel) revealName(sel);
+  else if (!cmpFits && singleSelGroup != null)
+    revealNode(TREE.nodes[singleSelGroup]);
   restoreSelection();
   pump(10, true);
 }
@@ -2485,7 +2540,8 @@ function render(ms, nChains, mode) {
       (pathfinder ? "per path" : "sampling per chain") +
       ` (stanc ${ms.stanc.toFixed(0)} ms, once); ` +
       (pathfinder ? "click a row for a histogram"
-                  : "click a row for trace + histogram");
+                  : "click a row for trace + histogram") +
+      "; click a container's name to plot all of its elements";
   pump(10, true);
 }
 
@@ -2504,6 +2560,9 @@ function showPlots(tr, mode, toggle) {
     singleSelName = null;
     return;
   }
+  // Before the old row goes: the plots leave the document with it, and
+  // $() finds nothing inside them until they are back.
+  hideGroupPlot();
   if (prev) prev.remove();
   markSelected($("out"), tr.dataset.n);
   tr.after(plotRow(tr, plots));
@@ -2525,6 +2584,186 @@ function showPlots(tr, mode, toggle) {
               `${shown}  trace, ${fit.chains.length} chains`);
   drawHist($("hist"), allDraws(fit, name), shown);
 }
+
+// ---- the summary plot of a container ----------------------------------------
+// In a single run, clicking a group's name plots all of its elements in
+// a row under it: a heatmap of the posterior means for a matrix, and a
+// caterpillar plot of each element's 50% and 90% intervals otherwise.
+// The statistics come through the background queue, so a large container
+// leaves the page responsive while they are computed. group_plots.mjs
+// holds the layouts and the drawing; this part handles the canvas, the
+// mouse and the selection.
+const CAT_MAX = 250;
+let groupSeq = 0, groupView = null;
+function showGroupPlot(tr, toggle) {
+  const id = +tr.dataset.g, plots = $("plots");
+  const prev = $("out").querySelector("tr.plotrow");
+  if (toggle && singleSelGroup === id) {
+    // Clicking the selected group again puts the plots back.
+    $("plotshome").appendChild(plots);
+    prev?.remove();
+    tr.classList.remove("selected");
+    hideGroupPlot();
+    return;
+  }
+  if (prev) prev.remove();
+  markRow($("out"), tr);
+  tr.after(plotRow(tr, plots));
+  singleSelName = null;
+  setNote(plots, "");
+  $("trace").hidden = $("hist").hidden = true;
+  // Moved back under its row after a sort or a toggle: already drawn,
+  // or about to be.
+  if (singleSelGroup === id && groupView && groupView.fit === fit &&
+      groupView.tree === TREE) return;
+  singleSelGroup = id;
+  drawGroup(TREE.nodes[id]);
+}
+function hideGroupPlot() {
+  singleSelGroup = null;
+  groupView = null;
+  ++groupSeq;
+  $("gwrap").hidden = true;
+  $("gtip").hidden = true;
+}
+function drawGroup(node) {
+  const seq = ++groupSeq, f = fit, tree = TREE;
+  const entries = GP.groupEntries(node);
+  const shape = GP.groupShape(entries);
+  const names = (shape.kind === "heatmap" ? entries
+                                          : entries.slice(0, CAT_MAX))
+      .map((e) => e.name);
+  groupView = { fit: f, tree, node, entries, shape, layout: null,
+                hover: null };
+  $("gwrap").hidden = false;
+  $("gtip").hidden = true;
+  const paint = () => {
+    if (seq === groupSeq && fit === f && TREE === tree) paintGroup();
+  };
+  if (names.every((n) => cachedStats(f, n))) return paint();
+  $("gplot").hidden = true;
+  $("gcap").textContent = `Computing the statistics of ` +
+      `${names.length.toLocaleString("en-US")} elements…`;
+  whenStats(f, names, paint);
+}
+const MEASURE = document.createElement("canvas").getContext("2d");
+const measureIn = (font) => (s) => {
+  MEASURE.font = font;
+  return MEASURE.measureText(s).width;
+};
+function paintGroup() {
+  const gv = groupView, f = gv.fit, n = gv.entries.length;
+  const label = gv.node.label;
+  if (gv.shape.kind === "heatmap") {
+    const { rows, cols, cell } = gv.shape;
+    gv.values = gv.entries.map((e) => colStats(f, e.name).mean);
+    gv.scale = GP.colorScale(gv.values);
+    gv.layout = GP.heatmapLayout(gv.shape, {
+      width: 620, measure: measureIn("10px system-ui"),
+      title: `${label}  posterior mean, ${rows.length} × ${cols.length}` });
+    const empty = cell.filter((k) => k < 0).length;
+    $("gcap").textContent =
+        (gv.scale.kind === "diverging"
+            ? "Posterior means: blue below zero, red above. "
+            : "Posterior means: darker is further from zero. ") +
+        (empty ? `${empty} hatched cell${empty > 1 ? "s have" : " has"} ` +
+                 "no element. " : "") +
+        "Hover a cell for its intervals and R̂.";
+  } else {
+    const rows = gv.entries.slice(0, CAT_MAX).map((e) => (
+        { name: e.name, label: e.label, st: colStats(f, e.name) }));
+    gv.layout = GP.caterpillarLayout(rows, {
+      width: 620, maxRows: CAT_MAX,
+      measure: measureIn("11px ui-monospace, monospace"),
+      title: `${label}  posterior intervals, ${n} element${n > 1 ? "s" : ""}` });
+    $("gcap").textContent =
+        "Dot: median. Thick bar: 50% interval. Thin line: 90% interval. " +
+        "A red name has R̂ above 1.01." +
+        (n > CAT_MAX ? ` Showing the first ${CAT_MAX} of ` +
+                       `${n.toLocaleString("en-US")} elements.` : "");
+  }
+  $("gplot").hidden = false;
+  repaintGroup();
+}
+// A canvas `w` × `h` CSS pixels, backed by device pixels so that lines
+// and text stay sharp on a HiDPI screen. Its border sits outside that.
+function sizeCanvas(c, w, h) {
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.round(w * dpr), H = Math.round(h * dpr);
+  if (c.width !== W || c.height !== H) {
+    c.width = W;
+    c.height = H;
+  }
+  c.style.width = `${w + 2}px`;
+  const g = c.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return g;
+}
+const DARK = matchMedia("(prefers-color-scheme: dark)");
+function groupTheme() {
+  const dark = DARK.matches;
+  return { dark, ink: getComputedStyle(document.body).color, grid: "#8886",
+           band: dark ? "#ffffff0d" : "#0000000a", hover: "#4a73",
+           accent: dark ? "#7eb3f2" : "#2f6fb3",
+           dot: dark ? "#1b1b1f" : "#fff", bad: dark ? "#ff7b72" : "#c33" };
+}
+function repaintGroup() {
+  const gv = groupView, L = gv && gv.layout;
+  if (!L) return;
+  const g = sizeCanvas($("gplot"), L.width, L.height);
+  if (L.kind === "heatmap")
+    GP.drawHeatmap(g, L, gv.scale, gv.values, groupTheme(), gv.hover);
+  else GP.drawCaterpillar(g, L, groupTheme(), gv.hover ?? -1);
+}
+DARK.addEventListener("change", repaintGroup);
+// The element under the mouse gets an outline and a tooltip. The canvas
+// may be drawn smaller than its layout (max-width: 100%), so the mouse
+// position scales by the size that it is drawn at.
+$("gplot").addEventListener("mousemove", (e) => {
+  const gv = groupView, L = gv && gv.layout;
+  if (!L) return;
+  const r = e.currentTarget.getBoundingClientRect();
+  const x = (e.clientX - r.left - 1) * L.width / Math.max(1, r.width - 2);
+  const y = (e.clientY - r.top - 1) * L.height / Math.max(1, r.height - 2);
+  let hover = null, lines = null;
+  if (L.kind === "heatmap") {
+    const h = GP.heatmapHit(L, x, y);
+    if (h) {
+      hover = { r: h.r, c: h.c };
+      const en = h.k >= 0 && gv.entries[h.k];
+      lines = en ? GP.entryLines(en.label, cachedStats(gv.fit, en.name))
+          : [`row ${L.shape.rows[h.r]}, column ${L.shape.cols[h.c]}: ` +
+             "no element"];
+    }
+  } else {
+    const i = GP.caterpillarHit(L, x, y);
+    if (i >= 0) {
+      hover = i;
+      lines = GP.entryLines(L.rows[i].label, L.rows[i].st);
+    }
+  }
+  if (JSON.stringify(hover) !== JSON.stringify(gv.hover)) {
+    gv.hover = hover;
+    repaintGroup();
+  }
+  const tip = $("gtip");
+  tip.hidden = !lines;
+  if (!lines) return;
+  tip.textContent = lines.join("\n");
+  const box = $("gwrap").getBoundingClientRect();
+  let left = e.clientX - box.left + 14;
+  if (left + tip.offsetWidth > box.width)
+    left = Math.max(0, e.clientX - box.left - tip.offsetWidth - 10);
+  tip.style.left = `${left}px`;
+  tip.style.top = `${e.clientY - box.top + 14}px`;
+});
+$("gplot").addEventListener("mouseleave", () => {
+  $("gtip").hidden = true;
+  if (groupView && groupView.hover != null) {
+    groupView.hover = null;
+    repaintGroup();
+  }
+});
 
 // ---- plots -----------------------------------------------------------------
 const CHAIN_COLORS = ["#4a7", "#47a", "#a47", "#a74", "#7a4", "#74a"];
