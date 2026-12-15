@@ -419,6 +419,135 @@ void check_bit_exact_parity(int n_captured) {
   }
 }
 
+// A captured vector read only as v[iv + k] goes to each chunk as a window of
+// its own rows; anything else stays whole. Uneven chunks (101 trips in 8),
+// a window with span 2, and the k + iv form; the result must match the
+// un-outlined loop and be bit-identical across tpc.
+void check_row_windows() {
+  constexpr int32_t N = 101;
+  auto build_module =
+      [&](bool past_end) -> std::pair<std::shared_ptr<Module>, uint32_t> {
+    auto mod = std::make_shared<Module>();
+    Builder b(*mod);
+    const uint32_t fn_id = b.begin_function(FunctionRole::LogProb);
+    const ValueId theta = b.param(Type::vec(N + 2), true, true);
+    const ValueId phi = b.param(Type::vec(N), true, true);
+    const ValueId rho = b.param(Type::vec(4), true, true);
+    // Runtime values, so the loop captures them instead of the parameters.
+    const ValueId a = b.unary(UnaryOp::Exp, theta);
+    const ValueId c = b.unary(UnaryOp::Exp, phi);
+    const ValueId r = b.unary(UnaryOp::Exp, rho);
+    const ValueId lo = b.constant_i32(0);
+    const ValueId hi = b.constant_i32(N - 1);
+    b.for_loop(lo, hi, {}, [&](ValueId iv, const std::vector<ValueId>&) {
+      const ValueId a0 = b.extract(a, {iv});
+      const ValueId a2 =
+          b.extract(a, {b.binary(BinaryOp::IAdd, iv, b.constant_i32(2))});
+      // k + iv, and past the end of c on the last trip when asked.
+      const ValueId ci = b.extract(
+          c, {b.binary(BinaryOp::IAdd, b.constant_i32(past_end ? 1 : 0), iv)});
+      // r is read at a constant index, so it stays whole.
+      const ValueId r1 = b.extract(r, {b.constant_i32(1)});
+      const ValueId d =
+          b.binary(BinaryOp::Sub, a0, b.binary(BinaryOp::Mul, a2, ci));
+      const ValueId t =
+          b.unary(UnaryOp::Log1pExp, b.binary(BinaryOp::Mul, d, r1));
+      b.target_add(b.unary(UnaryOp::Neg, t));
+      return std::vector<ValueId>{};
+    });
+    b.set_results({});
+    return {std::move(mod), fn_id};
+  };
+  const std::vector<LiveIn> ins{LiveIn{"theta", N + 2, true, true},
+                                LiveIn{"phi", N, true, true},
+                                LiveIn{"rho", 4, true, true}};
+  const int64_t width = (N + 2) + N + 4;
+  std::vector<double> x((size_t)width);
+  for (int64_t k = 0; k < width; ++k)
+    x[(size_t)k] = 0.4 * std::sin(0.37 * double(k)) - 0.1;
+
+  auto [oracle_m, oracle_fn] = build_module(false);
+  {
+    ParForScope disable(-1);
+    expect_true("row windows: oracle not outlined",
+                pass_outline_parfor_loops(*oracle_m, oracle_fn) == 0);
+  }
+  StanLirRunner oracle_runner(compile_high_module(oracle_m, oracle_fn, ins));
+  std::vector<double> oracle_grad((size_t)width, 0.0);
+  const double oracle_lp =
+      oracle_runner.gradient(nullptr, x.data(), nullptr, oracle_grad.data());
+
+  auto [m, fn] = build_module(false);
+  ParForScope force(8);
+  expect_true("row windows: outlined", pass_outline_parfor_loops(*m, fn) == 1);
+  const auto* spec =
+      static_cast<const ParForSpec*>(m->sites.back().udata.get());
+  int windows = 0, whole = 0;
+  for (const auto& bind : spec->bindings) {
+    if (!bind.rows) {
+      ++whole;
+      continue;
+    }
+    ++windows;
+    // 101 trips in 8 chunks: the longest has 13.
+    expect_true("row windows: slot is the longest chunk plus span",
+                bind.len == 13 + bind.span);
+    expect_true("row windows: spans 2 and 0",
+                (bind.span == 2 && bind.offset == 0) ||
+                    (bind.span == 0 && bind.offset == 0));
+  }
+  expect_true("row windows: two windows, one whole capture",
+              windows == 2 && whole == 1);
+  auto prog = compile_high_module(m, fn, ins);
+
+  std::vector<double> ref_grad;
+  double ref_lp = 0.0, ref_val_lp = 0.0;
+  const std::vector<int> tpcs =
+      thread_safe_build() ? std::vector<int>{1, 2, 4, 8} : std::vector<int>{1};
+  for (int tpc : tpcs) {
+    std::unique_ptr<ReduceExecutionContext> team;
+    if (tpc > 1) team = std::make_unique<ReduceExecutionContext>(tpc);
+    StanLirRunner runner(prog);
+    std::vector<double> grad((size_t)width, 0.0);
+    const double lp =
+        runner.gradient(team.get(), x.data(), nullptr, grad.data());
+    runner.set_reduce_context(team.get());
+    const double val_lp = runner.forward_values(x.data(), nullptr);
+    expect_true(
+        "row windows: lp matches the un-outlined loop",
+        std::fabs(lp - oracle_lp) <= 1e-12 * (1.0 + std::fabs(oracle_lp)));
+    for (int64_t k = 0; k < width; ++k)
+      expect_true("row windows: grad[" + std::to_string(k) +
+                      "] matches the un-outlined loop",
+                  std::fabs(grad[(size_t)k] - oracle_grad[(size_t)k]) <=
+                      1e-12 * (1.0 + std::fabs(oracle_grad[(size_t)k])));
+    if (ref_grad.empty()) {
+      ref_grad = grad;
+      ref_lp = lp;
+      ref_val_lp = val_lp;
+      continue;
+    }
+    expect_true("row windows: tpc=" + std::to_string(tpc) + " lp bit-identical",
+                bits_equal(lp, ref_lp) && bits_equal(val_lp, ref_val_lp));
+    for (int64_t k = 0; k < width; ++k)
+      expect_true("row windows: tpc=" + std::to_string(tpc) + " grad[" +
+                      std::to_string(k) + "] bit-identical",
+                  bits_equal(grad[(size_t)k], ref_grad[(size_t)k]));
+  }
+
+  // A window that would read past the end of its vector stays whole, so the
+  // out-of-range read fails as it did before.
+  auto [past_m, past_fn] = build_module(true);
+  expect_true("row windows: past-end loop outlined",
+              pass_outline_parfor_loops(*past_m, past_fn) == 1);
+  const auto* past =
+      static_cast<const ParForSpec*>(past_m->sites.back().udata.get());
+  int past_windows = 0;
+  for (const auto& bind : past->bindings) past_windows += bind.rows ? 1 : 0;
+  expect_true("row windows: a window past the end stays whole",
+              past_windows == 1);
+}
+
 // ---------------------------------------------------------------------------
 // 3. Deterministic lowest-failing-iteration Reject & FatalError across tpc
 // ---------------------------------------------------------------------------
@@ -1013,6 +1142,7 @@ int main() {
   check_analysis();
   check_bit_exact_parity(3);
   check_bit_exact_parity(8);  // exercises > 6 captured inputs Concat packing
+  check_row_windows();
   check_deterministic_exceptions(false);
   check_deterministic_exceptions(true);
   check_mcmc_byte_identical_draws();

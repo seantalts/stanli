@@ -228,6 +228,17 @@ STANLI_BLOCK_ALWAYS_INLINE double exp_normal(double x) noexcept {
   return p * bits_double((ki + 1023) << 52);
 }
 
+// inv_logit(x) for |x| <= 700 as one lane computes it: exp_normal and one
+// division, <= 4 ULP. Outside that range, and for NaN, the caller uses Stan
+// Math's inv_logit. block_inv_logit and the log1p_exp pullback both use
+// this function, so the interpreter's scalar rule, the JIT's callout and
+// its block path give the same bits.
+STANLI_BLOCK_ALWAYS_INLINE double inv_logit_lane(double x) noexcept {
+  const double a = std::fabs(x);
+  const double u = exp_normal(a <= 700.0 ? -a : 0.0);
+  return (x >= 0.0 ? 1.0 : u) / (1.0 + u);
+}
+
 // fdlibm e_log.c minimax polynomial for positive normal x (<= 1 ULP).
 STANLI_BLOCK_ALWAYS_INLINE double log_normal(double x) noexcept {
   constexpr double kLn2Hi = 6.93147180369123816490e-01;

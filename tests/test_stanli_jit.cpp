@@ -2877,9 +2877,23 @@ void unary_pullback_ref(uint16_t op, double x, double y, double t,
     case uErf:
       acc += t * k2 * std::exp(-(x * x));
       break;
-    case uErfc:
-      acc += t * -k2 * std::exp(-(x * x));
+    case uErfc: {
+      // erfc_slope (optable.hpp), which the JIT computes inline.
+      const double ex = std::exp(-(x * x));
+      double slope = -0.0;
+      if (ex != 0.0 && std::fabs(x) <= 2.0) {
+        slope = -k2 * ex;
+      } else if (ex != 0.0) {
+        const double x2 = x * x;
+        const double c = 134217729.0 * x;
+        const double xh = c - (c - x);
+        const double xl = x - xh;
+        const double e = ((xh * xh - x2) + 2.0 * xh * xl) + xl * xl;
+        slope = -k2 * (ex * (1.0 - e));
+      }
+      acc += t * slope;
       break;
+    }
     case uInv:
       acc += -t / (x * x);
       break;

@@ -403,11 +403,8 @@ STANLI_BLOCK_NOINLINE inline void block_inv_logit(const double* in, double* out,
   STANLI_LANES
   for (int i = 0; i < nb; ++i) {
     const double x = in[i];
-    const double a = std::fabs(x);
-    const bool ok = a <= 700.0;
-    special |= ok ? 0 : 1;
-    const double u = exp_normal(ok ? -a : 0.0);
-    out[i] = (x >= 0.0 ? 1.0 : u) / (1.0 + u);
+    special |= std::fabs(x) <= 700.0 ? 0 : 1;
+    out[i] = inv_logit_lane(x);
   }
   if (special) [[unlikely]] {
     for (int i = 0; i < nb; ++i) {

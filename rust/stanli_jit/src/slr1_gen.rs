@@ -203,7 +203,7 @@ pub mod un {
         [true, false, true],   // ACOS
         [true, false, true],   // LGAMMA
         [true, false, true],   // ERF
-        [true, false, true],   // ERFC
+        [true, false, false],  // ERFC
         [false, false, false], // FLOOR
         [false, false, false], // CEIL
         [false, false, false], // TRUNC

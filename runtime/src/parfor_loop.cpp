@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -423,6 +424,70 @@ void collect_outer_uses(const Module& m, RegionId root,
   walk(root);
 }
 
+// The constant k when `idx` is the For body's induction variable `iv` plus
+// k (iv, iv + k, k + iv or iv - k).
+std::optional<int64_t> iv_offset(const Module& m, const std::vector<OpId>& def,
+                                 ValueId iv, ValueId idx) {
+  if (idx == iv) return 0;
+  const OpId did = idx.v < def.size() ? def[idx.v] : OpId{};
+  if (!did.valid()) return std::nullopt;
+  const Op op = m.op(did);
+  if (op.kind != OpKind::Binary || op.n_in != 2) return std::nullopt;
+  const auto sub = (BinaryOp)op.sub;
+  int64_t k = 0;
+  if (sub == BinaryOp::IAdd || sub == BinaryOp::ISub) {
+    if (m.in(op, 0) == iv && const_int_value(m, def, m.in(op, 1), &k))
+      return sub == BinaryOp::IAdd ? k : -k;
+    if (sub == BinaryOp::IAdd && m.in(op, 1) == iv &&
+        const_int_value(m, def, m.in(op, 0), &k))
+      return k;
+  }
+  return std::nullopt;
+}
+
+// A captured vector that the loop body reads only as v[iv + k], with every
+// k a constant and every such element inside v on every trip, can go to
+// each chunk as a window of the rows it reads. Then a chunk's runner
+// zeroes, reads and returns adjoints for its own rows, and the chunks
+// together cost O(trips) where whole captures cost O(chunks * length).
+// Returns [kmin, kmax], or nothing when v must stay whole.
+std::optional<std::pair<int64_t, int64_t>> row_window(
+    const Module& m, const std::vector<OpId>& def, OpId for_op, ValueId v,
+    int64_t lo, int64_t hi) {
+  const Type t = m.type(v);
+  if (t.rank != 1 || t.size_class != SizeClass::Static) return std::nullopt;
+  const Op for_ = m.op(for_op);
+  const ValueId iv = m.region(for_, 0).args[0];
+  int64_t kmin = std::numeric_limits<int64_t>::max();
+  int64_t kmax = std::numeric_limits<int64_t>::min();
+  bool ok = true;
+  std::function<void(RegionId)> walk = [&](RegionId r) {
+    for (OpId oi : m.region(r).ops) {
+      if (!ok) return;
+      const Op op = m.op(oi);
+      for (int k = 0; k < op.n_in; ++k) {
+        if (m.in(op, k) != v) continue;
+        const auto off = op.kind == OpKind::Extract && op.n_in == 2 && k == 0
+                             ? iv_offset(m, def, iv, m.in(op, 1))
+                             : std::nullopt;
+        if (!off) {
+          ok = false;
+          return;
+        }
+        kmin = std::min(kmin, *off);
+        kmax = std::max(kmax, *off);
+      }
+      for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+    }
+  };
+  walk(for_.region_id(0));
+  if (!ok || kmin > kmax) return std::nullopt;
+  // Every trip's element must be in range, so that no index changes from
+  // valid to invalid.
+  if (lo + kmin < 0 || hi + kmax >= t.size()) return std::nullopt;
+  return std::make_pair(kmin, kmax);
+}
+
 // Clones a For loop from parent `m` into a standalone child StanLirProgram
 // taking (lo, hi, captured...) -> target delta (no explicit outputs,
 // has_target = true, joint FwdBwd).
@@ -466,6 +531,15 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
 
   std::unordered_map<uint32_t, ValueId> vmap;
   std::vector<int64_t> cap_at;
+  // Per captured value: its row window [kmin, kmax], if it has one.
+  std::vector<std::optional<std::pair<int64_t, int64_t>>> cap_rows;
+  std::unordered_map<uint32_t, int64_t> rows_kmin;  // child param -> kmin
+  int64_t max_trips = 0;
+  for (int64_t c = 0; c < chunks; ++c) {
+    const int64_t total = info.hi - info.lo + 1;
+    max_trips =
+        std::max(max_trips, (total * (c + 1)) / chunks - (total * c) / chunks);
+  }
 
   int64_t flat_at = 2;
   for (ValueId ov : outer_vals) {
@@ -519,15 +593,76 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
     const bool svar = t.has(kStaticVar);
     Type pt = t;
     pt.flags &= (uint8_t)~kNeedsAdjoint;
+    const auto rows = row_window(m, def, for_op, ov, info.lo, info.hi);
+    if (rows) pt.dims[0] = (int32_t)(max_trips + rows->second - rows->first);
     const ValueId pv = b.param(pt, /*static_var=*/svar, /*active=*/act);
     vmap[ov.v] = pv;
+    if (rows) rows_kmin[pv.v] = rows->first;
     out.captured_vals.push_back(ov);
     out.captured_active.push_back(act);
     cap_at.push_back(flat_at);
+    cap_rows.push_back(rows);
     ins.push_back(LiveIn{"cap_" + std::to_string(out.captured_vals.size() - 1),
-                         t.size(), act, svar});
-    flat_at += t.size();
+                         pt.size(), act, svar});
+    flat_at += pt.size();
   }
+
+  // The child's For body and induction variable, and a row window's slot
+  // index: element iv + k of the parent vector is element
+  // (iv - lo) + (k - kmin) of the chunk's window. These index ops go at
+  // the start of the body, ahead of every use.
+  const RegionId child_for_body{(uint32_t)cm->regions.size()};
+  cm->regions.emplace_back();
+  const ValueId orig_iv = m.region(orig_body).args[0];
+  ValueId new_iv;
+  {
+    Type iv_t = m.type(orig_iv);
+    iv_t.flags &= (uint8_t)~kNeedsAdjoint;
+    new_iv = add_val(iv_t);
+    vmap[orig_iv.v] = new_iv;
+    cm->regions[child_for_body.v].args.push_back(new_iv);
+  }
+  std::vector<OpId> index_ops;
+  std::unordered_map<int64_t, ValueId> slot_index;
+  auto int_binary = [&](BinaryOp sub, ValueId a, ValueId c) {
+    const ValueId y = add_val(Type::scalar(Elem::I32));
+    Op op;
+    op.kind = OpKind::Binary;
+    op.sub = (uint16_t)sub;
+    op.first_in = (uint32_t)cm->operands.size();
+    op.n_in = 2;
+    cm->operands.push_back(a);
+    cm->operands.push_back(c);
+    op.first_out = (uint32_t)cm->operands.size();
+    op.n_out = 1;
+    cm->operands.push_back(y);
+    index_ops.push_back(cm->add_op(op));
+    return y;
+  };
+  std::function<ValueId(int64_t)> slot_index_of = [&](int64_t d) -> ValueId {
+    const auto it = slot_index.find(d);
+    if (it != slot_index.end()) return it->second;
+    ValueId y;
+    if (d == 0) {
+      y = int_binary(BinaryOp::ISub, new_iv, p_lo);
+    } else {
+      const ValueId base = slot_index_of(0);
+      const ValueId k = add_val(Type::scalar(Elem::I32));
+      Op cop;
+      cop.kind = OpKind::Const;
+      cop.aux = (uint32_t)cm->pool.size();
+      cm->pool.push_back((double)d);
+      cop.first_in = (uint32_t)cm->operands.size();
+      cop.n_in = 0;
+      cop.first_out = (uint32_t)cm->operands.size();
+      cop.n_out = 1;
+      cm->operands.push_back(k);
+      index_ops.push_back(cm->add_op(cop));
+      y = int_binary(BinaryOp::IAdd, base, k);
+    }
+    slot_index[d] = y;
+    return y;
+  };
 
   // Remap messages lazily so Reject / FatalError / CheckIndex stay valid.
   std::unordered_map<uint32_t, uint32_t> msg_map;
@@ -558,11 +693,21 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
           const Op sop = m.op(oi);
           Op nop = sop;
 
-          // Map inputs.
+          // Map inputs; a row window's element is read at its slot index.
+          std::optional<ValueId> slot;
+          if (sop.kind == OpKind::Extract && sop.n_in == 2) {
+            const auto kmin = rows_kmin.find(map_val(m.in(sop, 0)).v);
+            if (kmin != rows_kmin.end()) {
+              const auto k = iv_offset(m, def, orig_iv, m.in(sop, 1));
+              if (!k) throw std::logic_error("parfor outline: row window");
+              slot = slot_index_of(*k - kmin->second);
+            }
+          }
           nop.first_in = (uint32_t)cm->operands.size();
           nop.n_in = sop.n_in;
           for (int k = 0; k < sop.n_in; ++k)
-            cm->operands.push_back(map_val(m.in(sop, k)));
+            cm->operands.push_back(k == 1 && slot ? *slot
+                                                  : map_val(m.in(sop, k)));
 
           // Allocate outputs.
           nop.first_out = (uint32_t)cm->operands.size();
@@ -638,17 +783,11 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
       };
 
   // Emit the For(p_lo, p_hi) loop in child_fn's body.
-  const RegionId child_for_body{(uint32_t)cm->regions.size()};
-  cm->regions.emplace_back();
-  {
-    const ValueId orig_iv = m.region(orig_body).args[0];
-    Type iv_t = m.type(orig_iv);
-    iv_t.flags &= (uint8_t)~kNeedsAdjoint;
-    const ValueId new_iv = add_val(iv_t);
-    vmap[orig_iv.v] = new_iv;
-    cm->regions[child_for_body.v].args.push_back(new_iv);
-  }
   clone_region_ops(orig_body, child_for_body);
+  {
+    auto& body_ops = cm->regions[child_for_body.v].ops;
+    body_ops.insert(body_ops.begin(), index_ops.begin(), index_ops.end());
+  }
 
   Op child_for;
   child_for.kind = OpKind::For;
@@ -697,9 +836,15 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
   out.spec->chunks = chunks;
   out.spec->work_ns = info.work_ns;
   for (size_t k = 0; k < out.captured_vals.size(); ++k) {
-    out.spec->bindings.push_back(
-        ParForSpec::Binding{(int)k, 0, m.type(out.captured_vals[k]).size(),
-                            cap_at[k], out.captured_active[k]});
+    ParForSpec::Binding bind{(int)k, 0, m.type(out.captured_vals[k]).size(),
+                             cap_at[k], out.captured_active[k]};
+    if (const auto& rows = cap_rows[k]) {
+      bind.rows = true;
+      bind.offset = info.lo + rows->first;
+      bind.span = rows->second - rows->first;
+      bind.len = max_trips + bind.span;
+    }
+    out.spec->bindings.push_back(bind);
   }
   return out;
 }
@@ -757,7 +902,8 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
                  info.work_ns >= kParForMinWorkNs) {
         // Estimate active captured doubles that each chunk must zero/copy/sum
         // in its runner's gradient buffer. Keep single-thread (tpc=1) chunking
-        // overhead <= ~2.5% of estimated loop work.
+        // overhead <= ~2.5% of estimated loop work. A row window costs each
+        // chunk only its own rows, which the loop work already counts.
         std::vector<ValueId> outer_vals;
         collect_outer_uses(m, op.region_id(0), &outer_vals);
         int64_t active_cap_len = 0;
@@ -767,7 +913,9 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
             const OpKind dk = m.op(did).kind;
             if (dk == OpKind::Const || dk == OpKind::Arg) continue;
           }
-          if (stage.active(ov)) active_cap_len += m.type(ov).size();
+          if (!stage.active(ov) || row_window(m, def, oi, ov, info.lo, info.hi))
+            continue;
+          active_cap_len += m.type(ov).size();
         }
         const double per_chunk_overhead_ns =
             400.0 + 1.5 * (double)active_cap_len;
@@ -982,7 +1130,9 @@ struct ParForState : KernelState {
   // Reusable per-worker runners (index 0 always exists; additional slots
   // created once when a multi-threaded team dispatches).
   std::vector<std::unique_ptr<WorkerSlot>> workers;
+  // Whole bindings' values; row windows are copied per chunk from `in_data`.
   std::vector<double> base_input;
+  std::vector<const double*> in_data;
   uint64_t eval_gen = 0;
 
   // Per-chunk values and (for parallel dispatch) per-chunk gradients.
@@ -1007,12 +1157,28 @@ struct ParForState : KernelState {
 
     partials.resize((size_t)shape.n_in);
     touched.assign((size_t)shape.n_in, {0, 0});
+    in_data.assign((size_t)shape.n_in, nullptr);
+    for (const auto& b : spec.bindings) {
+      for (int64_t c = 0; c < spec.chunks; ++c) {
+        int64_t first = 0, count = 0;
+        spec.window(b, c, &first, &count);
+        if (b.input < 0 || b.input >= shape.n_in || first < 0 || count < 0 ||
+            first > shape.in_len[b.input] ||
+            count > shape.in_len[b.input] - first || count > b.len ||
+            b.at < 2 || b.len > n_inputs - b.at)
+          throw std::logic_error("OP_PAR_FOR invalid binding window");
+      }
+    }
     for (int k = 0; k < shape.n_in; ++k) {
       int64_t lo = shape.in_len[k], hi = 0;
       for (const auto& b : spec.bindings) {
-        if (b.active && b.input == k && b.len > 0) {
-          lo = std::min(lo, b.offset);
-          hi = std::max(hi, b.offset + b.len);
+        if (!b.active || b.input != k || b.len <= 0) continue;
+        for (int64_t c = 0; c < spec.chunks; ++c) {
+          int64_t first = 0, count = 0;
+          spec.window(b, c, &first, &count);
+          if (count <= 0) continue;
+          lo = std::min(lo, first);
+          hi = std::max(hi, first + count);
         }
       }
       if (lo >= hi) continue;
@@ -1052,10 +1218,14 @@ struct ParForState : KernelState {
     }
   }
 
-  void chunk_bounds(int64_t c, int64_t* c_lo, int64_t* c_hi) const {
-    const int64_t total = spec.hi - spec.lo + 1;
-    *c_lo = spec.lo + (total * c) / spec.chunks;
-    *c_hi = spec.lo + (total * (c + 1)) / spec.chunks - 1;
+  // Copies chunk c's row windows into a worker's input.
+  void copy_rows(int64_t c, double* input) const {
+    for (const auto& b : spec.bindings) {
+      if (!b.rows) continue;
+      int64_t first = 0, count = 0;
+      spec.window(b, c, &first, &count);
+      std::copy_n(in_data[(size_t)b.input] + first, count, input + b.at);
+    }
   }
 
   static void parallel_chunk_job(void* state, size_t c_idx) {
@@ -1070,9 +1240,10 @@ struct ParForState : KernelState {
       w.eval_gen = self.eval_gen;
     }
     int64_t c_lo = 0, c_hi = 0;
-    self.chunk_bounds((int64_t)c_idx, &c_lo, &c_hi);
+    self.spec.chunk_bounds((int64_t)c_idx, &c_lo, &c_hi);
     w.input[0] = (double)c_lo;
     w.input[1] = (double)c_hi;
+    self.copy_rows((int64_t)c_idx, w.input.data());
     if (self.values_only || !self.has_active) {
       self.chunk_values[c_idx] =
           w.runner->forward_values(w.input.data(), nullptr);
@@ -1095,9 +1266,11 @@ struct ParForState : KernelState {
       const double* cg = chunk_grads[(size_t)c].data();
       for (const auto& b : spec.bindings) {
         if (!b.active || (size_t)b.input != k) continue;
-        const int64_t lo = std::max(begin, b.offset);
-        const int64_t hi = std::min(end, b.offset + b.len);
-        const double* src = cg + b.at - b.offset;
+        int64_t first = 0, count = 0;
+        spec.window(b, c, &first, &count);
+        const int64_t lo = std::max(begin, first);
+        const int64_t hi = std::min(end, first + count);
+        const double* src = cg + b.at - first;
         for (int64_t j = lo; j < hi; ++j) dst[j] += src[j];
       }
     }
@@ -1147,7 +1320,8 @@ void parfor_forward(KernelCtx& c) {
     state.ensure_workers((size_t)threads);
     if (!state.values_only && state.has_active) state.ensure_chunk_grads();
     for (const auto& b : state.spec.bindings) {
-      if (b.len > 0) {
+      state.in_data[(size_t)b.input] = c.in[b.input].data;
+      if (!b.rows && b.len > 0) {
         std::copy_n(c.in[b.input].data + b.offset, b.len,
                     state.base_input.data() + b.at);
       }
@@ -1168,7 +1342,8 @@ void parfor_forward(KernelCtx& c) {
   g_parfor_serial_runs.fetch_add(1, std::memory_order_relaxed);
   ParForState::WorkerSlot& w = *state.workers[0];
   for (const auto& b : state.spec.bindings) {
-    if (b.len > 0) {
+    state.in_data[(size_t)b.input] = c.in[b.input].data;
+    if (!b.rows && b.len > 0) {
       std::copy_n(c.in[b.input].data + b.offset, b.len, w.input.data() + b.at);
     }
   }
@@ -1184,9 +1359,10 @@ void parfor_forward(KernelCtx& c) {
   }
   for (int64_t ch = 0; ch < state.spec.chunks; ++ch) {
     int64_t c_lo = 0, c_hi = 0;
-    state.chunk_bounds(ch, &c_lo, &c_hi);
+    state.spec.chunk_bounds(ch, &c_lo, &c_hi);
     w.input[0] = (double)c_lo;
     w.input[1] = (double)c_hi;
+    state.copy_rows(ch, w.input.data());
     if (!need_grad) {
       state.chunk_values[(size_t)ch] =
           w.runner->forward_values(w.input.data(), nullptr);
@@ -1196,9 +1372,11 @@ void parfor_forward(KernelCtx& c) {
         w.runner->gradient(nullptr, w.input.data(), nullptr, w.grad.data());
     for (const auto& b : state.spec.bindings) {
       if (!b.active || b.len <= 0) continue;
-      double* dst = state.partials[(size_t)b.input].data() + b.offset;
+      int64_t first = 0, count = 0;
+      state.spec.window(b, ch, &first, &count);
+      double* dst = state.partials[(size_t)b.input].data() + first;
       const double* src = w.grad.data() + b.at;
-      for (int64_t j = 0; j < b.len; ++j) dst[j] += src[j];
+      for (int64_t j = 0; j < count; ++j) dst[j] += src[j];
     }
   }
   c.out.data[0] =

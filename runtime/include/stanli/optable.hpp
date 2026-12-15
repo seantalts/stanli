@@ -2,6 +2,7 @@
 #ifndef STANLI_OPTABLE_HPP
 #define STANLI_OPTABLE_HPP
 
+#include <stanli/block_math_prim.hpp>
 #include <stanli/row_kernel.hpp>
 #include <stanli/kernel_types.hpp>
 
@@ -611,15 +612,18 @@ inline double logistic_slope(double u, double y) {
 // exp(-(x^2 + e)) stays within ~1 ULP for |x| <= 27.
 inline constexpr double kTwoOverSqrtPi = 1.1283791670955125738961589031215452;
 
+// The constant is negated, not the product: the two agree on every number,
+// and multiplying by -2/sqrt(pi) keeps a NaN's sign the same under every
+// compiler, which the JIT's inline copy of this rule (ad.rs) relies on.
 inline double erfc_slope_from_exp(double x, double ex) {
   if (ex == 0.0) return -0.0;
-  if (std::fabs(x) <= 2.0) return -(kTwoOverSqrtPi * ex);
+  if (std::fabs(x) <= 2.0) return -kTwoOverSqrtPi * ex;
   const double x2 = x * x;
   const double c = 134217729.0 * x;
   const double xh = c - (c - x);
   const double xl = x - xh;
   const double e = ((xh * xh - x2) + 2.0 * xh * xl) + xl * xl;
-  return -(kTwoOverSqrtPi * (ex * (1.0 - e)));
+  return -kTwoOverSqrtPi * (ex * (1.0 - e));
 }
 
 inline double erfc_slope(double x) {
@@ -674,7 +678,9 @@ inline double erfc_slope(double x) {
   X(OP_LOG1M_EXP, log1m_exp, stan::math::log1m_exp(x),                         \
     -(seed / std::expm1(-x)), UnaryTopology::Chained)                          \
   X(OP_LOG1P_EXP, log1p_exp, stan::math::log1p_exp(x),                         \
-    seed* stan::math::inv_logit(x), UnaryTopology::Chained)                    \
+    seed*(std::fabs(x) <= 700.0 ? block_math::inv_logit_lane(x)                \
+                                : stan::math::inv_logit(x)),                   \
+    UnaryTopology::Chained)                                                    \
   X(OP_LOG_INV_LOGIT, log_inv_logit, stan::math::log_inv_logit(x),             \
     seed* stan::math::inv_logit(-x), UnaryTopology::Chained)                   \
   X(OP_LOG1M_INV_LOGIT, log1m_inv_logit, stan::math::log1m_inv_logit(x),       \
