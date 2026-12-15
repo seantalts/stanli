@@ -2294,12 +2294,15 @@ fn loop_temporaries_stay_in_registers() {
 ///     pass defines;
 ///   - one whose upper bound is read from the data at run time;
 ///   - a heavy one of 350 chained Negs and 700 pool constants per trip,
-///     too big to be light.
+///     too big to be light. Its bounds are the reverse pass's own `bz` and
+///     the run-time `hi_rt`, and its body reads no forward-pass constant,
+///     so the old `foreign_consts` found nothing to check for it.
 ///
 /// Before `foreign_consts` was removed, the old guard checked forward-pass
 /// constants at run time before each of these loops. The Planner counted
 /// each guarded loop twice, which pushed the reverse pass past the chunk
-/// budget. Counted once, it now fits in one function.
+/// budget. Counted once, it now fits in one function: compiling places
+/// only the entries, with no region chunks.
 ///
 /// Both opt levels must leave the same frame, and the adjoints must hold
 /// exactly what the interpreter computes.
@@ -2336,10 +2339,11 @@ fn reverse_pass_loops_match_the_interpreter() {
         vec![]
     });
     // A heavy body: an even number of Negs gives back `theta[i]`, which
-    // the first and last of its constants scale and shift.
+    // the first and last of its constants scale and shift. Its bounds and
+    // body read only values that the reverse pass defines.
     let pool_at = b.pool.len();
     let mut heavy_consts = Vec::new();
-    b.for_loop(zero, nm1, &[], |b, i, _| {
+    b.for_loop(bz, hi_rt, &[], |b, i, _| {
         let mut y = b.extract(theta, i);
         for k in 0..N_NEG {
             y = b.unary(U_NEG, y);
@@ -2371,6 +2375,26 @@ fn reverse_pass_loops_match_the_interpreter() {
         .unwrap();
     assert!(crate::lower::region_ops(&m)[heavy_body as usize] > 1024);
 
+    // The Planner keeps the reverse pass whole: no region chunks.
+    for level in [0, 2] {
+        let compiled = crate::lower::compile(
+            &m,
+            &crate::Options {
+                abi_version: crate::slr1::ABI_VERSION,
+                flags: crate::FLAG_VERIFY_IR,
+                opt_level: level,
+                reserved: 0,
+            },
+        )
+        .unwrap();
+        let names: Vec<&str> = compiled.symbols.iter().map(|s| s.2.as_str()).collect();
+        assert_eq!(names.len(), 2, "level {level}: symbols {names:?}");
+        assert!(
+            !names.iter().any(|n| n.contains("_r")),
+            "level {level}: region chunks {names:?}"
+        );
+    }
+
     let thetas = noise(41, N);
     let data = vec![HI_RT as f64];
     let setup = |t: &mut TestFrame| t.vals[..N].copy_from_slice(&thetas);
@@ -2386,7 +2410,7 @@ fn reverse_pass_loops_match_the_interpreter() {
         *w += thetas[i];
     }
     let (scale, shift) = (b.pool[pool_at], b.pool[pool_at + N_CONST - 1]);
-    for (i, w) in want.iter_mut().enumerate() {
+    for (i, w) in want.iter_mut().enumerate().take(HI_RT + 1) {
         *w += thetas[i] * scale + shift;
     }
     let table = callouts();
