@@ -116,7 +116,7 @@ class CiPolicyTest(unittest.TestCase):
                             for step in self.jobs["static_checks"]["steps"]))
 
         items = [self.jobs[name] for name in (
-            "no-stdio", "wasm", "wasm-webr", "r-platform-tests")]
+            "no-stdio", "wasm-webr", "r-platform-tests")]
         for item in items:
             for event in ("pull_request", "push", "workflow_dispatch"):
                 with self.subTest(item=item.get("name", item.get("uses")), event=event):
@@ -171,6 +171,266 @@ class CiPolicyTest(unittest.TestCase):
                         self.assertTrue(enabled(job, event, heavy))
                     for tag in ("refs/tags/v1.0.0", "refs/tags/npm-v1.0.0"):
                         self.assertFalse(enabled(job, "push", heavy, ref=tag))
+
+    def test_wasm_runs_on_full_pull_requests_and_pages_only_on_main(self):
+        wasm, build = self.jobs["wasm"], self.jobs["build"]
+        self.assertIn("changes", wasm["needs"])
+        self.assertIn("browser-compiler", wasm["needs"])
+        # The same routing as the manylinux build: every full pull request,
+        # never a docs-only or R-only one, every push and manual run, and no
+        # tag.
+        for event in ("pull_request", "push", "workflow_dispatch"):
+            for heavy in ("true", "false"):
+                with self.subTest(event=event, heavy=heavy):
+                    self.assertEqual(enabled(wasm, event, heavy),
+                                     enabled(build, event, heavy))
+                    self.assertEqual(enabled(wasm, event, heavy),
+                                     event != "pull_request" or heavy == "true")
+        for tag in ("refs/tags/v1.0.0", "refs/tags/npm-v1.0.0"):
+            self.assertFalse(enabled(wasm, "push", ref=tag))
+        for name in ("Build stanli for WebAssembly",
+                     "Smoke test the browser WASM runtime"):
+            self.assertTrue(enabled(self.step("wasm", name), "pull_request"))
+
+        # A pull request restores main's caches and saves none of them.
+        pr = CacheBudgetTest.Run({"github.event_name": "pull_request",
+                                  "github.ref": "refs/pull/1/merge"})
+        caches = [step for step in wasm["steps"]
+                  if step.get("uses", "").startswith("actions/cache")]
+        self.assertTrue(any(step.get("id") == "compiler-cache" for step in caches))
+        for step in caches:
+            with self.subTest(step=step.get("name")):
+                uses = step["uses"]
+                self.assertFalse(uses.startswith("actions/cache@"), uses)
+                if uses.startswith("actions/cache/save@"):
+                    self.assertIn("github.ref == 'refs/heads/main'", step["if"])
+                    self.assertFalse(expression(step["if"], pr))
+                else:
+                    self.assertTrue(uses.startswith("actions/cache/restore@"), uses)
+        # The cleanup of superseded entries follows a save, which a pull
+        # request skips.
+        saves = {step["id"]: step for step in caches
+                 if step["uses"].startswith("actions/cache/save@")}
+        for step in wasm["steps"]:
+            if step.get("uses") == CacheBudgetTest.DROP:
+                save = re.search(r"steps\.([\w-]+)\.outcome == 'success'", step["if"])[1]
+                self.assertIn(save, saves)
+                self.assertFalse(expression(step["if"], CacheBudgetTest.Run(
+                    pr, **{f"steps.{save}.outcome": "skipped"})))
+
+        # The browser demo deploys only from a push to main.
+        pages = self.jobs["pages"]
+        self.assertIn("wasm", pages["needs"])
+        self.assertTrue(enabled(pages, "push"))
+        for event, ref in (("pull_request", "refs/pull/1/merge"),
+                           ("pull_request", "refs/heads/main"),
+                           ("workflow_dispatch", "refs/heads/main"),
+                           ("push", "refs/heads/feature"),
+                           ("push", "refs/tags/v1.0.0")):
+            with self.subTest(pages=event, ref=ref):
+                self.assertFalse(enabled(pages, event, ref=ref))
+
+    def signature_smoke_models(self):
+        text = (ROOT / "CMakeLists.txt").read_text()
+        body = re.search(r"set\(STANLI_SIGNATURE_SMOKE_MODELS\s+([^)]*)\)", text)[1]
+        return body.split()
+
+    def signature_manifests(self):
+        """{stem: functions} for each committed signature model."""
+        models = {}
+        for kind in ("builtin", "density"):
+            path = ROOT / f"tests/function_coverage/{kind}_signatures_manifest.json"
+            for model in json.loads(path.read_text())["models"]:
+                models[Path(model["file"]).stem] = model["functions"]
+        return models
+
+    def test_signature_smoke_models_cover_each_kind_of_signature(self):
+        smoke = self.signature_smoke_models()
+        models = self.signature_manifests()
+        self.assertEqual(len(models), 74)
+        self.assertEqual(len(smoke), 10)
+        self.assertEqual(len(set(smoke)), len(smoke))
+        for stem in smoke:
+            with self.subTest(stem=stem):
+                self.assertIn(stem, models)
+        self.assertEqual(sum(stem.startswith("builtin_") for stem in smoke), 5)
+        self.assertEqual(sum(stem.startswith("density_") for stem in smoke), 5)
+        # The manifests assign functions to models in order, so a
+        # regenerated manifest can move them. Check what the subset covers.
+        functions = {name for stem in smoke for name in models[stem]}
+        for name in ("Phi", "abs", "add", "log", "log1m_exp",
+                     "cholesky_decompose", "determinant", "eigenvalues_sym",
+                     "dot_product", "qr_thin_Q", "quad_form",
+                     "bernoulli_lpmf", "binomial_logit_glm_lpmf",
+                     "normal_lpdf", "normal_lcdf", "lognormal_cdf",
+                     "multi_normal_cholesky_lpdf", "wishart_lpdf",
+                     "yule_simon_lpmf"):
+            with self.subTest(function=name):
+                self.assertIn(name, functions)
+        for suffix in ("_cdf", "_lcdf", "_lccdf", "_lpdf", "_lpmf"):
+            with self.subTest(suffix=suffix):
+                self.assertTrue(any(name.endswith(suffix) for name in functions))
+
+    def test_only_signature_models_carry_a_signature_refs_label(self):
+        """The pull request win_amd64 run skips the tests labeled exactly
+        signature_refs and then runs the smoke subset, so it omits exactly
+        the 64 signature models outside that subset. That holds only if
+        nothing but the signature model loop names a signature_refs label."""
+        text = (ROOT / "CMakeLists.txt").read_text()
+        start = text.index("set(STANLI_SIGNATURE_SMOKE_MODELS")
+        loop = text.index("foreach(STANLI_SIGNATURE_STEM IN LISTS _stanli_signature_stems)")
+        end = text.index("endforeach()", loop) + len("endforeach()")
+        block = text[loop:end]
+        self.assertIn('add_test(NAME ${STANLI_SIGNATURE_TEST}', block)
+        self.assertIn('set(STANLI_SIGNATURE_TEST "signature_refs_${STANLI_SIGNATURE_STEM}")', block)
+        self.assertIn("set(STANLI_SIGNATURE_LABELS signature_refs)", block)
+        self.assertIn("list(APPEND STANLI_SIGNATURE_LABELS signature_refs_smoke)", block)
+        self.assertIn('set_tests_properties(${STANLI_SIGNATURE_TEST} PROPERTIES\n'
+                      '      LABELS "${STANLI_SIGNATURE_LABELS}")', block)
+
+        def code(source):
+            """The CMake source without comments or message() calls. Quoted
+            strings stay, because a LABELS list is often quoted."""
+            source = re.sub(r"#[^\n]*", "", source)
+            return re.sub(r'message\((?:[^()"]|"(?:[^"\\]|\\.)*")*\)', "", source)
+
+        files = subprocess.run(["git", "ls-files", "*CMakeLists.txt", "*.cmake"],
+                               cwd=ROOT, capture_output=True, text=True,
+                               check=True).stdout.split()
+        files = [f for f in files if not f.startswith("deps/")]
+        self.assertIn("CMakeLists.txt", files)
+        for name in files:
+            source = (ROOT / name).read_text()
+            if name == "CMakeLists.txt":
+                source = source[:start] + source[end:]
+            with self.subTest(file=name):
+                stray = [line.strip() for line in code(source).splitlines()
+                         if re.search(r"signature_refs|STANLI_SIGNATURE_(LABELS|TEST)\b",
+                                      line)]
+                self.assertEqual(stray, [])
+
+        # The loop adds one test for each committed signature model, and the
+        # smoke subset is 10 of them, so the omitted set is the other 64.
+        models = self.signature_manifests()
+        smoke = set(self.signature_smoke_models())
+        self.assertEqual(len(models), 74)
+        self.assertEqual(len(smoke), 10)
+        self.assertLessEqual(smoke, set(models))
+        self.assertEqual(len(set(models) - smoke), 64)
+
+    def run_windows_tests(self, event, fail="", labels=None):
+        """Run the win_amd64 Tests step with a fake ctest, which ends its
+        lines with CRLF like the native one; return its status and the ctest
+        calls that ran tests. The fake test list holds the 74 signature
+        models and 300 other tests. labels maps a test name to extra labels
+        for it."""
+        step = self.step("windows", "Tests")
+        smoke = set(self.signature_smoke_models())
+        inventory = {f"signature_refs_{stem}":
+                     ["signature_refs"] + (["signature_refs_smoke"] if stem in smoke else [])
+                     for stem in self.signature_manifests()}
+        inventory["test_cmdstan_replay"] = ["cmdstan"]
+        inventory.update({f"test_other_{i}": [] for i in range(299)})
+        for name, extra in (labels or {}).items():
+            inventory[name] = inventory[name] + extra
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            (Path(tmp) / "build-rel").mkdir()
+            log = Path(tmp) / "calls"
+            tests = Path(tmp) / "tests.json"
+            tests.write_text(json.dumps(inventory))
+            (bin_dir / "cygpath").write_text("#!/bin/sh\necho /nonexistent\n")
+            (bin_dir / "ctest").write_text(f"""#!{sys.executable}
+import json, re, sys
+args = sys.argv[1:]
+if "--show-only=json-v1" not in args:
+    with open({str(log)!r}, "a") as f:
+        f.write(" ".join(args) + "\\n")
+    sys.exit(8 if any(arg == {fail!r} for arg in args) else 0)
+with open({str(tests)!r}) as f:
+    inventory = json.load(f)
+selected = []
+for name, labels in inventory.items():
+    if "-L" in args and not any(re.search(args[args.index("-L") + 1], label)
+                                for label in labels):
+        continue
+    if "-LE" in args and any(re.search(args[args.index("-LE") + 1], label)
+                             for label in labels):
+        continue
+    test = {{"name": name, "command": ["run", name], "properties": []}}
+    if labels:
+        test["properties"].append({{"name": "LABELS", "value": labels}})
+    selected.append(test)
+out = json.dumps({{"kind": "ctestInfo", "version": {{"major": 1, "minor": 0}},
+                  "tests": selected}}, indent=2)
+sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
+""")
+            for tool in ("ctest", "cygpath"):
+                (bin_dir / tool).chmod(0o755)
+            env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
+                       USERPROFILE=tmp)
+            env.update({name: "true" if expression(value, {"github.event_name": event})
+                        else "false" for name, value in step["env"].items()})
+            result = subprocess.run([self.bash, "-e", "-o", "pipefail", "-c", step["run"]],
+                                    env=env, capture_output=True, text=True, cwd=tmp)
+            calls = log.read_text().splitlines() if log.exists() else []
+        return result, calls
+
+    def test_windows_pull_requests_run_every_test_but_most_signature_models(self):
+        for event in ("push", "workflow_dispatch"):
+            with self.subTest(event=event):
+                result, calls = self.run_windows_tests(event)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                # The full suite, all 74 signature models included.
+                self.assertEqual(len(calls), 1)
+                self.assertNotRegex(calls[0], r"(^|\s)-L")
+                self.assertIn("--timeout 600", calls[0])
+
+        result, calls = self.run_windows_tests("pull_request")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("300 tests outside signature_refs, and 10 of the 74 "
+                      "signature_refs models", result.stdout)
+        self.assertEqual(len(calls), 2)
+        # ctest matches a label as a regular expression, so each filter is
+        # anchored: -LE signature_refs would also skip any test whose label
+        # only contains that text.
+        self.assertRegex(calls[0], r"--no-tests=error -L \^signature_refs_smoke\$$")
+        self.assertRegex(calls[1], r"--no-tests=error -LE \^signature_refs\$$")
+        # A failure in the smoke subset still runs the rest, and either
+        # failure fails the step.
+        for label in ("^signature_refs_smoke$", "^signature_refs$"):
+            with self.subTest(fail=label):
+                result, calls = self.run_windows_tests("pull_request", fail=label)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(len(calls), 2)
+
+        # The step checks the configured test list before it runs anything.
+        # A signature_refs label on another test would drop that test from
+        # the pull request run, and a smoke label on it would add it to the
+        # smoke run. Labels that only contain the text are harmless.
+        smoke = sorted(self.signature_smoke_models())
+        for name, extra, ok in (
+                ("test_cmdstan_replay", ["signature_refs"], False),
+                ("test_cmdstan_replay", ["signature_refs_smoke"], False),
+                ("test_cmdstan_replay", ["signature_refs_extra"], True),
+                ("test_cmdstan_replay", ["not_signature_refs"], True),
+                (f"signature_refs_{smoke[0]}", ["signature_refs_smoke_slow"], True)):
+            with self.subTest(test=name, label=extra):
+                result, calls = self.run_windows_tests("pull_request",
+                                                       labels={name: extra})
+                if ok:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(len(calls), 2)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("test_cmdstan_replay", result.stderr)
+                    self.assertEqual(calls, [])
+
+        # The manylinux build runs every signature model on pull requests too.
+        run = self.step("build", "Tests")["run"]
+        self.assertIn("ctest --test-dir build-rel", run)
+        self.assertNotRegex(run, r"\s-L")
 
     def test_windows_waits_for_the_compiler_only_when_it_is_not_cached(self):
         probe, embed, windows = (self.jobs[name] for name in (
@@ -800,6 +1060,7 @@ class CiPolicyTest(unittest.TestCase):
                         "san-pr-tsan": "skipped",
                         "windows": "success" if heavy == "true" else "skipped",
                         "browser-compiler": "success" if heavy == "true" else "skipped",
+                        "wasm": "success" if heavy == "true" else "skipped",
                         "r-tests": "success" if heavy == "true" else "skipped",
                         "stanc-embed-windows": "success" if heavy == "true" else "skipped",
                         "embed-probe": "success" if heavy == "true" else "skipped"}
@@ -818,7 +1079,8 @@ class CiPolicyTest(unittest.TestCase):
                  "build": "success", "oracle": "success",
                  "mac-replay": "skipped", "san-pr-asan": "skipped",
                  "san-pr-tsan": "skipped", "windows": "success",
-                 "browser-compiler": "success", "r-tests": "success",
+                 "browser-compiler": "success", "wasm": "success",
+                 "r-tests": "success",
                  "stanc-embed-windows": "skipped", "embed-probe": "success"}
         self.assertEqual(self.gate("true", heavy, probe_hit="true"), 0)
         for hit in ("false", ""):
@@ -840,7 +1102,8 @@ class CiPolicyTest(unittest.TestCase):
                  "mac-replay": "success", "san-pr-asan": "skipped",
                  "san-pr-tsan": "skipped",
                  "windows": "success",
-                 "browser-compiler": "success", "r-tests": "success",
+                 "browser-compiler": "success", "wasm": "success",
+                 "r-tests": "success",
                  "stanc-embed-windows": "success", "embed-probe": "success"}
         self.assertEqual(self.gate("true", heavy, mac_replay="true"), 0)
         for result in ("failure", "cancelled", "skipped", ""):
@@ -863,7 +1126,8 @@ class CiPolicyTest(unittest.TestCase):
                  "mac-replay": "skipped", "san-pr-asan": "success",
                  "san-pr-tsan": "success",
                  "windows": "success",
-                 "browser-compiler": "success", "r-tests": "success",
+                 "browser-compiler": "success", "wasm": "success",
+                 "r-tests": "success",
                  "stanc-embed-windows": "success", "embed-probe": "success"}
         self.assertEqual(self.gate("true", heavy, san_pr="true"), 0)
         for leg in ("san-pr-asan", "san-pr-tsan"):
@@ -1017,7 +1281,8 @@ class CiPolicyTest(unittest.TestCase):
                     "mac-replay": "skipped", "san-pr-asan": "skipped",
                     "san-pr-tsan": "skipped",
                     "windows": "skipped",
-                    "browser-compiler": "skipped", "r-tests": "success",
+                    "browser-compiler": "skipped", "wasm": "skipped",
+                    "r-tests": "success",
                     "stanc-embed-windows": "skipped", "embed-probe": "skipped"}
         self.assertEqual(self.gate("false", expected, "101"), 0)
         self.assertNotEqual(self.gate("true", expected, "101"), 0)

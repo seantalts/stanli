@@ -2,11 +2,23 @@
 // gradient at a deterministic unconstrained point. Machine-readable output:
 //   OK <lp> <g0> <g1> ...        on success
 //   COMPILE_FAIL <first line of error>
-//   EVAL_FAIL <what>       only when evaluation THREW; a nonfinite lp
-//                          or gradient is printed as a value, matching
-//                          ref_driver.cpp so the two can be compared
+//   EVAL_FAIL <what>       only when evaluation THREW, the message joined
+//                          onto one line; a nonfinite lp or gradient is
+//                          printed as a value, matching ref_driver.cpp so
+//                          the two can be compared
 // Used by tools/corpus.py to build the coverage scoreboard, and by the
 // reference harness to compare against CmdStan at the same point.
+//
+// --points N,N,... evaluates several points after one compile. What the
+// model prints in transformed data comes once, before the first point. Each
+// point's lines follow a `POINT k` line and are exactly what `--point k`
+// prints after that. Both join an EVAL_FAIL or WANAMES FAIL message onto one
+// line (check_protocol.hpp one_line), so that no line of a message can read
+// as a protocol line. Every point runs inside its own try/catch,
+// starts from the same parameter vector and write_array RNG seed as a
+// separate run, and gets its own status record, so a point that throws does
+// not hide the next one. The exit status is 0 once the model compiled; read
+// the per-point results.
 //
 // --status-json PATH writes what the run found out as JSON lines, one
 // record each, flushed as written: a "compile" record, then a "point"
@@ -53,6 +65,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -60,6 +73,7 @@
 #include <string>
 #include <vector>
 
+using stanli::check_protocol::build_once;
 using stanli::check_protocol::eval_point;
 using stanli::check_protocol::one_line;
 using stanli::check_protocol::parse_points;
@@ -466,10 +480,8 @@ int main(int argc, char** argv) {
                     {"has_propto", mir_has_propto(stanli::decode_program(mir))},
                     {"interpreter_fallbacks", Json::array()},
                     {"write_array", {{"section", "none"}}}});
-      const auto at = [&](int v, bool multi) -> int {
-        const auto msg = [multi](const std::string& s) {
-          return multi ? one_line(s) : s;
-        };
+      const auto at = [&](int v) -> int {
+        const auto msg = [](const std::string& s) { return one_line(s); };
         Json record = {{"record", "point"}, {"point", v}};
         const auto t1 = Clock::now();
         try {
@@ -508,10 +520,10 @@ int main(int argc, char** argv) {
         }
         return 0;
       };
-      if (points.empty()) return at(variant, false);
+      if (points.empty()) return at(variant);
       for (int k : points) {
         std::printf("POINT %d\n", k);
-        at(k, true);
+        at(k);
         std::fflush(stdout);
       }
       return 0;
@@ -588,25 +600,19 @@ int main(int argc, char** argv) {
     return 0;
   }
 
+  // Under --points the executors are built once, at the first point, and
+  // reused (check_protocol.hpp build_once: a build that threw rethrows the
+  // same exception at every later point). An error message is printed on
+  // one line under --point too, so a line of it cannot read as a result.
   std::unique_ptr<stanli::Executor> ex_store, wex_store;
-  std::string ex_error, wex_error;
-  auto eval_at = [&](int variant, bool multi) -> int {
-    const auto msg = [multi](const std::string& s) {
-      return multi ? one_line(s) : s;
-    };
+  std::exception_ptr ex_error, wex_error;
+  auto eval_at = [&](int variant) -> int {
+    const auto msg = [](const std::string& s) { return one_line(s); };
     Json record = {{"record", "point"}, {"point", variant}};
     try {
-      if (!ex_store) {
-        if (!ex_error.empty()) throw std::runtime_error(ex_error);
-        try {
-          ex_store = std::make_unique<stanli::Executor>(std::move(cm.program));
-        } catch (const std::exception& e) {
-          ex_error = e.what();
-          ex_store.reset();
-          throw;
-        }
-      }
-      stanli::Executor& ex = *ex_store;
+      stanli::Executor& ex = build_once(&ex_store, &ex_error, [&] {
+        return std::make_unique<stanli::Executor>(std::move(cm.program));
+      });
       const int64_t n = ex.n_params();
       for (int64_t i = 0; i < n; ++i)
         ex.params_data()[i] = eval_point(i, variant);
@@ -665,18 +671,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "write_array: no columns\n");
       } else {
         try {
-          if (!wex_store) {
-            if (!wex_error.empty()) throw std::runtime_error(wex_error);
-            try {
-              wex_store = std::make_unique<stanli::Executor>(
-                  std::move(cm.write_array->program));
-            } catch (const std::exception& e) {
-              wex_error = e.what();
-              wex_store.reset();
-              throw;
-            }
-          }
-          stanli::Executor& wex = *wex_store;
+          stanli::Executor& wex = build_once(&wex_store, &wex_error, [&] {
+            return std::make_unique<stanli::Executor>(
+                std::move(cm.write_array->program));
+          });
           for (int64_t i = 0; i < wex.n_params(); ++i)
             wex.params_data()[i] = eval_point(i, variant);
           stanli::WaRng rng(1234);
@@ -745,10 +743,10 @@ int main(int argc, char** argv) {
     return 0;
   };
 
-  if (points.empty()) return eval_at(variant, false);
+  if (points.empty()) return eval_at(variant);
   for (int k : points) {
     std::printf("POINT %d\n", k);
-    eval_at(k, true);
+    eval_at(k);
     std::fflush(stdout);
   }
   return 0;

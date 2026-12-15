@@ -2076,10 +2076,75 @@ jobs:
         with:
           key: ${{ steps.cargo-target.outputs.cache-primary-key }}
 
+      # A pull request runs every test except the signature_refs models, plus
+      # the 10 of them labeled signature_refs_smoke. The full set of 74
+      # signature models still runs on pull requests in the manylinux build,
+      # and here after merge. Pushes and manual runs run every test. ctest
+      # treats a label as a regular expression, so the anchors keep
+      # signature_refs from also matching signature_refs_smoke or any other
+      # label that contains it.
       - name: Tests
+        env:
+          SIGNATURE_SMOKE_ONLY: ${{ github.event_name == 'pull_request' }}
         run: |
           export PATH="$(cygpath -u "$USERPROFILE")/.cargo/bin:$PATH"
-          ctest --test-dir build-rel --timeout 600 --parallel 4 --output-on-failure
+          if [ "$SIGNATURE_SMOKE_ONLY" != true ]; then
+            ctest --test-dir build-rel --timeout 600 --parallel 4 --output-on-failure
+            exit
+          fi
+          # Check the two label filters against the configured test list:
+          # -L selects exactly the 10 smoke signature models, and the two
+          # runs together leave out exactly the other 64 signature models
+          # and no other test.
+          show() {
+            ctest --test-dir build-rel --timeout 600 --show-only=json-v1 "$@"
+          }
+          show > build-rel/ctest-all.json
+          show -L '^signature_refs_smoke$' > build-rel/ctest-smoke.json
+          show -LE '^signature_refs$' > build-rel/ctest-rest.json
+          python3 -c '
+          import json, sys
+
+          def tests(path):
+              with open(path, encoding="utf-8") as f:
+                  inventory = json.load(f)["tests"]
+              return {t["name"]: next((p["value"] for p in t.get("properties", [])
+                                       if p["name"] == "LABELS"), [])
+                      for t in inventory}
+
+          every, smoke, rest = (tests(path) for path in sys.argv[1:])
+          signatures = {n for n in every if n.startswith("signature_refs_")}
+          expected = {n for n in signatures if "signature_refs_smoke" in every[n]}
+          omitted = set(every) - set(smoke) - set(rest)
+          problems = []
+          if len(expected) != 10:
+              problems.append(f"{len(expected)} signature models carry signature_refs_smoke, not 10")
+          if set(smoke) != expected:
+              problems.append("-L selects " + ", ".join(sorted(set(smoke) ^ expected))
+                              + " wrongly")
+          if set(smoke) & set(rest):
+              problems.append("both runs select " + ", ".join(sorted(set(smoke) & set(rest))))
+          if omitted != signatures - expected or len(omitted) != 64:
+              problems.append("the runs leave out " + ", ".join(sorted(omitted ^ (signatures - expected)))
+                              + f" wrongly ({len(omitted)} left out, not 64)")
+          if not rest:
+              problems.append("-LE selects no tests")
+          for problem in problems:
+              print("error:", problem, file=sys.stderr)
+          if problems:
+              sys.exit(1)
+          print(f"Pull request: {len(rest)} tests outside signature_refs, and {len(smoke)} of the "
+                f"{len(signatures)} signature_refs models (label signature_refs_smoke).")
+          ' build-rel/ctest-all.json build-rel/ctest-smoke.json build-rel/ctest-rest.json
+          echo "The other signature_refs models run in the manylinux build and on win_amd64 after merge."
+          # The smoke subset runs first, so that LastTest.log, which the next
+          # step reads, holds the larger run.
+          status=0
+          ctest --test-dir build-rel --timeout 600 --parallel 4 --output-on-failure \
+            --no-tests=error -L '^signature_refs_smoke$' || status=1
+          ctest --test-dir build-rel --timeout 600 --parallel 4 --output-on-failure \
+            --no-tests=error -LE '^signature_refs$' || status=1
+          exit "$status"
 
       # ctest hides the output of a passing test. These lines give the distance
       # that each ULP bound measured on this platform.
@@ -3028,19 +3093,24 @@ jobs:
       - name: ctest
         run: ctest --test-dir build-jit-off --timeout 600 --parallel "$(nproc)" --output-on-failure
 
-  # Build and link the browser runtime after merge and on demand. Pages and
-  # release promotion jobs consume the artifact and run end-to-end source
-  # compilation and sampling with the matching browser compiler.
+  # Build and link the browser runtime after merge, on demand, and on pull
+  # requests that need a full build, where it runs in parallel with the
+  # manylinux and win_amd64 builds and pr-gate requires it. A pull request
+  # only restores main's compiler cache and saves nothing. Pages and release
+  # promotion jobs, which run only after merge, consume the artifact and run
+  # end-to-end source compilation and sampling with the matching browser
+  # compiler.
   wasm:
     name: wasm (browser build)
     permissions:
       contents: read
       packages: read
       actions: write
+    needs: [changes, browser-compiler]
     if: >-
-      github.event_name != 'pull_request' &&
-      !startsWith(github.ref, 'refs/tags/')
-    needs: browser-compiler
+      !startsWith(github.ref, 'refs/tags/') &&
+      (github.event_name != 'pull_request' ||
+       needs.changes.outputs.heavy == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -3371,7 +3441,7 @@ jobs:
     name: manylinux_2_28_x86_64
     if: always() && github.event_name == 'pull_request'
     needs: [changes, static_checks, build, oracle, mac-replay, san-pr-asan,
-            san-pr-tsan, windows, browser-compiler, r-tests,
+            san-pr-tsan, windows, browser-compiler, wasm, r-tests,
             embed-probe, stanc-embed-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -3391,6 +3461,7 @@ jobs:
           SAN_PR_TSAN_RESULT: ${{ needs.san-pr-tsan.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
           COMPILER_RESULT: ${{ needs.browser-compiler.result }}
+          WASM_RESULT: ${{ needs.wasm.result }}
           R_RESULT: ${{ needs.r-tests.result }}
           WINDOWS_EMBED_RESULT: ${{ needs.stanc-embed-windows.result }}
           EMBED_PROBE_RESULT: ${{ needs.embed-probe.result }}
@@ -3427,6 +3498,7 @@ jobs:
             test "$ORACLE_RESULT" = skipped
             test "$WINDOWS_RESULT" = skipped
             test "$COMPILER_RESULT" = skipped
+            test "$WASM_RESULT" = skipped
             test "$WINDOWS_EMBED_RESULT" = skipped
             test "$EMBED_PROBE_RESULT" = skipped
           elif [ "$HEAVY" = true ]; then
@@ -3434,6 +3506,7 @@ jobs:
             test "$ORACLE_RESULT" = success
             test "$WINDOWS_RESULT" = success
             test "$COMPILER_RESULT" = success
+            test "$WASM_RESULT" = success
             test "$R_RESULT" = success
             test "$EMBED_PROBE_RESULT" = success
             # A cached payload is the only reason to skip the compiler build.
@@ -3448,6 +3521,7 @@ jobs:
             test "$ORACLE_RESULT" = skipped
             test "$WINDOWS_RESULT" = skipped
             test "$COMPILER_RESULT" = skipped
+            test "$WASM_RESULT" = skipped
             test "$R_RESULT" = skipped
             test "$WINDOWS_EMBED_RESULT" = skipped
             test "$EMBED_PROBE_RESULT" = skipped
