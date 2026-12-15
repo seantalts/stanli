@@ -1618,15 +1618,24 @@ function allDraws(f, name) {
 // Indexed loops: for-of over a typed-array view goes through an iterator
 // and costs as much as the FFT below. The order of the sum is the same.
 // A sum of finite draws that overflows, as draws of 1e308 do, is done
-// again over each draw divided by the count, which stays finite.
+// again at half scale: each draw is halved and divided by the count.
+// That sum is at most about MAX_VALUE / 2, so doubling it stays finite,
+// and the result is clamped to the range of the draws, which rounding
+// could otherwise leave by an ulp.
 function meanOf(xs) {
   let s = 0;
   for (let i = 0; i < xs.length; ++i) s += xs[i];
   if (Number.isFinite(s) || !xs.length) return s / xs.length;
   const n = xs.length;
+  let lo = xs[0], hi = xs[0];
   s = 0;
-  for (let i = 0; i < n; ++i) s += xs[i] / n;
-  return s;
+  for (let i = 0; i < n; ++i) {
+    const x = xs[i];
+    if (x < lo) lo = x;
+    if (x > hi) hi = x;
+    s += (x * 0.5) / n;
+  }
+  return Math.min(hi, Math.max(lo, 2 * s));
 }
 function varOf(xs, m) {
   let s = 0;

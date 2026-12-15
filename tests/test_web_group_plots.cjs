@@ -433,6 +433,16 @@ this.api = { ${names.join(", ")}, view: () => groupView };`, ctx3);
     { h: Float64Array.from([1e308, 1e308, 1e308, 1e308]) },
     { h: Float64Array.from([-1e308, 1e308, -1e308, 1e308]) }] }, "h");
   assert.ok(Math.abs(pm.mean - 0.5e308) <= 1e308 * 1e-14, String(pm.mean));
+  // Summing each draw divided by the count can itself round up to
+  // Infinity; these are the cases that did so. The mean must be finite
+  // and within the range of the draws.
+  const M = Number.MAX_VALUE;
+  assert.equal(ctx.api.meanOf(Float64Array.from([M, M, M])), M);
+  const near = Float64Array.from({ length: 20 }, (_, i) => (
+    i === 7 ? M - 2 ** 971 : M));
+  const nm = ctx.api.meanOf(near);
+  assert.ok(Number.isFinite(nm) && nm >= M - 2 ** 971 && nm <= M, String(nm));
+  assert.equal(ctx.api.meanOf(Float64Array.from([-M, -M, -M])), -M);
 
   // ---- which plot a group gets ----------------------------------------------
   // A vector: one index per element, a caterpillar plot.
