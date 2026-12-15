@@ -183,6 +183,15 @@ void unchecked_unit_vector(const TransformCall& tr, double* reg) {
 
 }  // namespace
 
+ExpressionLayout new_std_vector_layout(int64_t n) {
+  using Packet = typename Eigen::internal::packet_traits<double>::type;
+  constexpr int64_t packet_size = Eigen::internal::packet_traits<double>::size;
+  if (alignof(Packet) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+    return ExpressionLayout::direct();
+  if (n < packet_size) return ExpressionLayout::scalar();
+  return ExpressionLayout::unknown();
+}
+
 MirInterp::MirInterp(const std::map<std::string, const mir::FunDef*>& funs,
                      std::string where, MirHooks hooks)
     : funs_(funs), where_(std::move(where)), hooks_(std::move(hooks)) {

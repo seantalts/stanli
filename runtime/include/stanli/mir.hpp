@@ -341,12 +341,15 @@ inline ExpressionLayout source_expression_layout(const Expr& e) {
   if (e.kind == Expr::FunApp && e.fn_lib == Expr::Lib::UserDefined &&
       reduction_container(e))
     return ExpressionLayout::direct();
-  // An array or row vector literal is a new owning container, which Stan
-  // Math reduces as it reduces a named one.
+  // A row vector literal is a new Eigen RowVectorXd, whose storage Eigen
+  // aligns for its packets, so Stan Math reduces it from lane zero. An array
+  // literal is a new std::vector, whose storage only operator new aligns.
   if (e.kind == Expr::FunApp && e.fn_lib == Expr::Lib::Internal &&
-      (e.name == "FnMakeArray" || e.name == "FnMakeRowVec") &&
-      reduction_container(e))
+      e.name == "FnMakeRowVec" && reduction_container(e))
     return ExpressionLayout::direct();
+  if (e.kind == Expr::FunApp && e.fn_lib == Expr::Lib::Internal &&
+      e.name == "FnMakeArray" && reduction_container(e))
+    return new_std_vector_layout(static_cast<int64_t>(e.args.size()));
   if (is_matrix_row_value(e)) return ExpressionLayout::scalar();
   if (e.kind == Expr::Indexed && reduction_container(e) && !e.args.empty()) {
     const Expr& base = e.args[0];

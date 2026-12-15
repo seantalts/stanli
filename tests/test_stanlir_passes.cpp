@@ -10,6 +10,7 @@
 #include "expect.hpp"
 
 #include <stanli/density_registry.hpp>
+#include <stanli/expression_layout.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
@@ -16371,6 +16372,267 @@ model {
   ex.params_data()[0] = mu;
   double g = 0.0;
   expect_ulp("literal reduction: log density", ex.gradient(&g), want, 4);
+
+  // An active literal: a parameter repeated within one literal, and a local
+  // that each trip reads and then overwrites. The loop stays rolled and
+  // the gradient is Stan Math's reverse mode.
+  const std::string carried_code = R"(
+data { int N; array[N] real x; }
+parameters { real mu; real nu; }
+model {
+  real acc = 0;
+  for (i in 1:N) {
+    real t = mu * x[i];
+    real m = max({t, t, acc - nu});
+    real s = sum([t, t, nu, x[i]]);
+    real r = min([acc, t, acc]);
+    acc = 0.5 * acc + m - 0.25 * r;
+    target += -0.5 * square(s - m) + 0.1 * r;
+  }
+  target += -square(acc);
+}
+)";
+  const auto carried_ref = [](const std::vector<double>& xs, double mu_v,
+                              double nu_v, std::vector<double>* grad) {
+    using stan::math::var;
+    stan::math::nested_rev_autodiff nested;
+    var mu_a = mu_v, nu_a = nu_v, acc = 0.0, lp = 0.0;
+    for (double xi : xs) {
+      const var t = mu_a * xi;
+      const var m = stan::math::max(std::vector<var>{t, t, acc - nu_a});
+      Eigen::Matrix<var, 1, Eigen::Dynamic> sv(4);
+      sv << t, t, nu_a, xi;
+      const var sum = stan::math::sum(sv);
+      Eigen::Matrix<var, 1, Eigen::Dynamic> rv(3);
+      rv << acc, t, acc;
+      const var r = stan::math::min(rv);
+      acc = 0.5 * acc + m - 0.25 * r;
+      lp += -0.5 * stan::math::square(sum - m) + 0.1 * r;
+    }
+    lp += -stan::math::square(acc);
+    lp.grad();
+    *grad = {mu_a.adj(), nu_a.adj()};
+    return lp.val();
+  };
+  const auto run_carried = [&](const std::string& label,
+                               const std::vector<double>& xs, bool rolled) {
+    std::string xj = "[";
+    for (size_t k = 0; k < xs.size(); ++k) {
+      char buf[64];
+      std::snprintf(buf, sizeof buf, "%s%.17g", k ? "," : "", xs[k]);
+      xj += buf;
+    }
+    xj += "]";
+    const StancResult csr = embedded_stanc_compile(
+        carried_code.c_str(), "literal_carried.stan", nullptr, 0, 0);
+    if (!csr.mir) throw std::runtime_error(label + ": " + csr.error);
+    CompiledModel ccm = compile_model(
+        *csr.mir,
+        DataMap::from_json("{\"N\": " + std::to_string(xs.size()) +
+                           ", \"x\": " + xj + "}"),
+        1);
+    if (rolled) {
+      int for_ops = 0;
+      for (const ir::Op& op : testutil::direct_ops(ccm.program))
+        for_ops += op.kind == ir::OpKind::For;
+      expect_true(label + ": the loop stays rolled", for_ops >= 1);
+    }
+    const double mu_v = 0.375, nu_v = -0.625;
+    std::vector<double> want_g;
+    const double want_lp = carried_ref(xs, mu_v, nu_v, &want_g);
+    Executor cex(std::move(ccm.program));
+    cex.params_data()[0] = mu_v;
+    cex.params_data()[1] = nu_v;
+    std::vector<double> got_g(2, 0.0);
+    expect_ulp(label + ": log density", cex.gradient(got_g.data()), want_lp, 4);
+    expect_ulp(label + ": d/dmu", got_g[0], want_g[0], 4);
+    expect_ulp(label + ": d/dnu", got_g[1], want_g[1], 4);
+  };
+  run_carried("active literal, loop-carried", x, true);
+  // A loop with no trips: the literal is never evaluated.
+  run_carried("active literal, empty loop", {}, false);
+  {
+    const StancResult esr = embedded_stanc_compile(
+        R"(
+data { int N; array[N] real x; }
+parameters { real mu; }
+model {
+  for (i in 1:N) {
+    real q = max({x[i] - 1.0, 0});
+    target += normal_lpdf(q | mu, 1);
+  }
+}
+)",
+        "literal_empty.stan", nullptr, 0, 0);
+    if (!esr.mir) throw std::runtime_error("literal_empty: " + esr.error);
+    CompiledModel ecm =
+        compile_model(*esr.mir, DataMap::from_json("{\"N\": 0, \"x\": []}"), 1);
+    Executor eex(std::move(ecm.program));
+    eex.params_data()[0] = mu;
+    double eg = 1.0;
+    expect_eq("literal reduction, empty loop: log density", eex.gradient(&eg),
+              0.0);
+    expect_eq("literal reduction, empty loop: gradient", eg, 0.0);
+  }
+
+  // Rejection order: a trip's reject and a later trip's argument check
+  // (or the reverse) raise the first error in trip order, as Stan Math
+  // runs the loop.
+  const std::string reject_code = R"(
+data { int N; array[N] real x; array[N] real s; }
+parameters { real mu; }
+model {
+  for (i in 1:N) {
+    real q = max({x[i] - 1.0, 0});
+    if (q > 4) reject("q too large at ", i);
+    target += normal_lpdf(q | mu, s[i]);
+  }
+}
+)";
+  const auto first_error = [&](const std::string& label,
+                               const std::vector<double>& xs,
+                               const std::vector<double>& ss) {
+    const auto json = [](const std::vector<double>& v) {
+      std::string out = "[";
+      for (size_t k = 0; k < v.size(); ++k) {
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "%s%.17g", k ? "," : "", v[k]);
+        out += buf;
+      }
+      return out + "]";
+    };
+    const StancResult rsr = embedded_stanc_compile(
+        reject_code.c_str(), "literal_reject.stan", nullptr, 0, 0);
+    if (!rsr.mir) throw std::runtime_error(label + ": " + rsr.error);
+    CompiledModel rcm = compile_model(
+        *rsr.mir,
+        DataMap::from_json("{\"N\": " + std::to_string(xs.size()) +
+                           ", \"x\": " + json(xs) + ", \"s\": " + json(ss) +
+                           "}"),
+        1);
+    int for_ops = 0;
+    for (const ir::Op& op : testutil::direct_ops(rcm.program))
+      for_ops += op.kind == ir::OpKind::For;
+    expect_true(label + ": the loop stays rolled", for_ops >= 1);
+    Executor rex(std::move(rcm.program));
+    rex.params_data()[0] = mu;
+    double rg = 0.0;
+    try {
+      (void)rex.gradient(&rg);
+    } catch (const std::exception& e) {
+      return std::string(e.what());
+    }
+    return std::string();
+  };
+  std::vector<double> rx(x), rs(x.size(), 1.0);
+  rs[3] = -1.0;
+  rx[6] = 10.0;
+  const std::string scale_first = first_error("reject after a check", rx, rs);
+  expect_true(
+      "literal reduction: the scale check at trip 4 comes first, "
+      "got '" +
+          scale_first + "'",
+      scale_first.find("normal_lpdf") != std::string::npos &&
+          scale_first.find("Scale parameter is -1") != std::string::npos);
+  rx = x;
+  rs.assign(x.size(), 1.0);
+  rx[3] = 10.0;
+  rs[6] = -1.0;
+  const std::string reject_first = first_error("check after a reject", rx, rs);
+  expect_true("literal reduction: the reject at trip 4 comes first, got '" +
+                  reject_first + "'",
+              reject_first.find("q too large at 4") != std::string::npos);
+}
+
+// Known literal values fold with the law that a rolled loop applies to the
+// same values read from data: Stan Math's max of a new std::vector and min
+// of a new row vector, NaN and signed zero included. The packet law can
+// return NaN for max({0, NaN, 2, 3}) where an ascending fold returns 3, and
+// -0 for min([0, -0]) where it returns +0. The loop reads only data, so the
+// compiled program can be evaluated before it runs; whatever evaluates the
+// loop's Reduce ops (the passes or the executor) applies each op's own law
+// through reduce_row_value, not the lowering's fold.
+void test_literal_extrema_fold_matches_loop() {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  // Trip i reduces {0, NaN, 2 i, 3 i} and [0, -0]; trip 1 has the literal's
+  // values. The trips differ, so the loop is not folded to one trip. Where
+  // the packets of a new std::vector of 4 have no fixed phase (AVX), Stan
+  // Math's result depends on the allocation; stanli then refuses the rolled
+  // reduction, and the unrolled loop folds in ascending order.
+  const bool array_phase_known = stanli::new_std_vector_layout(4).known();
+  const auto max_ref = [&](double scale) {
+    const std::vector<double> values{0.0, nan, 2.0 * scale, 3.0 * scale};
+    if (array_phase_known) return stan::math::max(values);
+    double r = values[0];
+    for (double x : values)
+      if (r < x) r = x;
+    return r;
+  };
+  Eigen::RowVectorXd zeros(2);
+  zeros << 0.0, -0.0;
+  const double v_ref = 1.0 / stan::math::min(zeros);
+  const auto code_of = [](double m, double v) {
+    return (std::isnan(m) ? 10.0 : m) +
+           (std::isinf(v) ? (v > 0 ? 100.0 : -100.0) : 0.0);
+  };
+  const int n = 12;
+  const double mu = 0.375;
+  double loop_code = 0.0;
+  for (int i = 1; i <= n; ++i) loop_code += code_of(max_ref(i), v_ref);
+  const double literal_code = n * code_of(max_ref(1), v_ref);
+  const auto run = [&](const std::string& label, const char* source,
+                       const std::string& data, double code) {
+    const StancResult sr =
+        embedded_stanc_compile(source, "literal_extrema.stan", nullptr, 0, 0);
+    if (!sr.mir) throw std::runtime_error(label + ": " + sr.error);
+    CompiledModel cm = compile_model(*sr.mir, DataMap::from_json(data), 1);
+    Executor ex(std::move(cm.program));
+    ex.params_data()[0] = mu;
+    double g = 0.0;
+    const double lp = ex.gradient(&g);
+    expect_eq(label + ": d/dmu is Stan Math's code", g, code);
+    expect_ulp(label + ": log density", lp, mu * code, 4);
+  };
+  std::string a = "[", b = "[", c = "[", d = "[", nz = "[";
+  for (int i = 1; i <= n; ++i) {
+    const std::string sep = i > 1 ? "," : "";
+    a += sep + "0";
+    b += sep + "NaN";
+    c += sep + std::to_string(2 * i);
+    d += sep + std::to_string(3 * i);
+    nz += sep + "-0.0";
+  }
+  const std::string loop_data =
+      "{\"N\": " + std::to_string(n) + ", \"a\": " + a + "], \"b\": " + b +
+      "], \"c\": " + c + "], \"d\": " + d + "], \"nz\": " + nz + "]}";
+  run("loop-indexed extrema", R"(
+data {
+  int N;
+  array[N] real a; array[N] real b; array[N] real c; array[N] real d;
+  array[N] real nz;
+}
+parameters { real mu; }
+model {
+  for (i in 1:N) {
+    real m = max({a[i], b[i], c[i], d[i]});
+    real v = 1.0 / min([a[i], nz[i]]);
+    target += mu * ((is_nan(m) ? 10 : m)
+                    + (is_inf(v) ? (v > 0 ? 100 : -100) : 0));
+  }
+}
+)",
+      loop_data, loop_code);
+  run("literal extrema", R"(
+data { int N; }
+parameters { real mu; }
+model {
+  real m = max({0.0, not_a_number(), 2.0, 3.0});
+  real v = 1.0 / min([0.0, -0.0]);
+  target += N * mu * ((is_nan(m) ? 10 : m)
+                      + (is_inf(v) ? (v > 0 ? 100 : -100) : 0));
+}
+)",
+      "{\"N\": " + std::to_string(n) + "}", literal_code);
 }
 
 // pass_sink_target_add_twosum moves the terms of a user-defined *_lpdf
@@ -16618,6 +16880,8 @@ int main() {
        test_sink_target_add_twosum_keeps_nonfinite_class},
       {"literal_reduction_keeps_loop_rolled",
        test_literal_reduction_keeps_loop_rolled},
+      {"literal_extrema_fold_matches_loop",
+       test_literal_extrema_fold_matches_loop},
 #endif
   };
   for (const auto& c : cases) {
