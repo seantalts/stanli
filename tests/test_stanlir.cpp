@@ -6108,7 +6108,7 @@ void test_m2_expanded_block_simd_parity() {
           std::vector<double> g_i = gradient(*r_i, pts[pi], &lp_i);
           if (r_j) {
             std::vector<double> g_j = gradient(*r_j, pts[pi], &lp_j);
-            const auto bits_or_nan = [](double a, double b) {
+            const auto bits_or_nan = [&](double a, double b) {
               return (std::isnan(a) && std::isnan(b)) || same_bits(a, b);
             };
             expect_true(tag + " pt" + std::to_string(pi) + " lp bits",
