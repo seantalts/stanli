@@ -20,7 +20,9 @@
 // tests those copies in the loop condition. The loop updates only `err` and
 // `result`, so an integral that misses its tolerance on the first rule
 // subdivides until it reaches max_eval. Here the loop tests the running
-// error and value.
+// error and value. It also replaces a split box by its halves, where upstream
+// keeps the box with its value and error set to 0 and can later split it
+// again (see the loop).
 #ifndef STANLI_KERNELS_WIENER_MATH_HPP
 #define STANLI_KERNELS_WIENER_MATH_HPP
 
@@ -49,8 +51,9 @@ struct CubatureStats {
 };
 
 // Stan Math's hcubature (see the top of this file) for double limits and
-// tolerances. Apart from the stopping test, the arithmetic is upstream's: a
-// call that converges on its first rule returns the same value.
+// tolerances. Apart from the stopping test and the split boxes, the
+// arithmetic is upstream's: a call that converges on its first rule returns
+// the same value.
 template <typename F, typename ParsTuple>
 double hcubature(const F& integrand, const ParsTuple& pars, const int dim,
                  const Eigen::VectorXd& a, const Eigen::VectorXd& b,
@@ -134,11 +137,14 @@ double hcubature(const F& integrand, const ParsTuple& pars, const int dim,
     box_t box2(box.a_, std::move(mb), result_2, kdivide_2);
     result += result_1 + result_2 - box.I_;
     err += err_1 + err_2 - err_vec[err_idx];
-    ms[err_idx].I_ = 0;
-    err_vec[err_idx] = 0;
-    ms.push_back(std::move(box1));
+    // Replace the split box by its halves. Upstream sets the box's value and
+    // error to 0 and keeps it. Once every error estimate is exactly 0 while
+    // rounding keeps `err` above a tolerance of 0, max_element then picks
+    // the zeroed box at index 0, the root, and its halves add its region a
+    // second time. `box` refers to ms[err_idx] and is not used after this.
+    ms[err_idx] = std::move(box1);
+    err_vec[err_idx] = err_1;
     ms.push_back(std::move(box2));
-    err_vec.push_back(err_1);
     err_vec.push_back(err_2);
     numevals += 2 * evals_per_box;
     boxes += 2;
