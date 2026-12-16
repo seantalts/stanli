@@ -190,6 +190,11 @@ class RegionCalls {
   // Whether an error that the region always throws first precedes the
   // call: the call never runs, so it needs only a stand-in value.
   virtual bool unreachable() const = 0;
+  // Whether no derivative leaves the call even when an argument is active:
+  // it is inside a @vjp primal or pullback, or a @grad function's vg, whose
+  // own derivative replaces it. A solver callback then runs a @vjp
+  // function's primal alone (compile_ode_callback's values_only).
+  virtual bool values_only() const = 0;
 };
 
 // The live-in that holds a whole-model program's unconstrained parameters

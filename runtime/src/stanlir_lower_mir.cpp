@@ -8163,6 +8163,7 @@ class LowererCalls final : public RegionCalls {
   }
   [[noreturn]] void refuse(const std::string& why) override { L_.refuse(why); }
   bool unreachable() const override { return L_.unreachable(); }
+  bool values_only() const override { return L_.pullback_depth_ > 0; }
 
  private:
   Lowerer& L_;

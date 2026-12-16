@@ -183,7 +183,8 @@ bool Lowering::region_variadic_algebra(const mir::Expr& e, ir::RegionCalls& c,
     c.refuse(e.name + ": initial guess must be a vector");
   const uint8_t active = in_write_array || parameter_count == 0 ? 0u : 0x1u;
   compile_callback_program(*spec, CallbackFamily::Algebra, *spec->system(),
-                           (int)x.view.len, spec->args, active == 0);
+                           (int)x.view.len, spec->args,
+                           active == 0 || c.values_only());
   if (!spec->prog)
     refuse_callback("the algebraic system " + spec->system_name,
                     spec->prog_why);
@@ -254,7 +255,7 @@ bool Lowering::region_quadrature(const mir::Expr& e, ir::RegionCalls& c,
                                  (c.autodiff(e.args[2]) ? 0x2u : 0u) |
                                  (spec->parameter_count != 0 ? 0x4u : 0u));
   compile_callback_program(*spec, CallbackFamily::Quadrature, *spec->callback(),
-                           1, spec->args, variant == 0);
+                           1, spec->args, variant == 0 || c.values_only());
   if (!spec->prog) {
     refuse_callback("the quadrature integrand " + spec->callback_name,
                     spec->prog_why);
@@ -397,7 +398,7 @@ bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
                 (!call->legacy && c.autodiff(e.args[2]) ? 0x4u : 0u) |
                 (!call->legacy && c.autodiff(e.args[3]) ? 0x8u : 0u));
   compile_callback_program(*spec, CallbackFamily::Ode, *spec->rhs(), (int)S,
-                           spec->args, activity == 0);
+                           spec->args, activity == 0 || c.values_only());
   if (!spec->prog)
     refuse_callback("the ODE right-hand side " + spec->rhs_name,
                     spec->prog_why);
@@ -510,7 +511,7 @@ bool Lowering::region_ode_adjoint(const mir::Expr& e, ir::RegionCalls& c,
                                  (c.autodiff(e.args[3]) ? 0x4u : 0u) |
                                  (parameter_count != 0 ? 0x8u : 0u));
   compile_callback_program(*spec, CallbackFamily::Ode, *spec->rhs(), (int)S,
-                           spec->args, activity == 0);
+                           spec->args, activity == 0 || c.values_only());
   if (!spec->prog)
     refuse_callback("the adjoint ODE right-hand side " + spec->rhs_name,
                     spec->prog_why);
@@ -575,7 +576,8 @@ bool Lowering::region_dae(const mir::Expr& e, ir::RegionCalls& c,
                                  (c.autodiff(e.args[2]) ? 0x2u : 0u) |
                                  (parameter_count != 0 ? 0x4u : 0u));
   compile_callback_program(*spec, CallbackFamily::Dae, *spec->residual(),
-                           (int)S, spec->args, activity == 0);
+                           (int)S, spec->args,
+                           activity == 0 || c.values_only());
   if (!spec->prog)
     refuse_callback("the DAE residual " + spec->residual_name, spec->prog_why);
 
@@ -654,7 +656,8 @@ bool Lowering::region_higher_order(const mir::Expr& e, ir::RegionCalls& c,
   args[2].ints = spec->x_i;
   const uint8_t active = in_write_array || !c.autodiff(e.args[2]) ? 0u : 0x1u;
   compile_callback_program(*spec, CallbackFamily::Algebra, *spec->system(),
-                           (int)x.view.len, args, active == 0);
+                           (int)x.view.len, args,
+                           active == 0 || c.values_only());
   if (!spec->prog)
     refuse_callback("the algebraic system " + spec->system_name,
                     spec->prog_why);

@@ -1093,6 +1093,28 @@ model {
   expect_true("@vjp right-hand side, data-only solve",
               std::fabs(data_solve.lp - 0.75 * std::exp(-0.5)) < 1e-6 &&
                   std::fabs(data_solve.grad.at(0) - std::exp(-0.5)) < 1e-6);
+
+  // A solve inside another @vjp function's primal needs no derivative
+  // either: whole's pullback, 11, replaces it.
+  const std::string enclosed = R"(
+functions {
+  tuple(real, vector, real) rhs_vjp(real t, vector y, real k, vector z,
+                                    vector dz) {
+    return (0, 3 * dz, 0);
+  }
+  @vjp(rhs_vjp)
+  vector rhs(real t, vector y, real k) { return -k * y; }
+  real whole_vjp(real k, real y, real dy) { return dy * 11; }
+  @vjp(whole_vjp)
+  real whole(real k) { return ode_rk45(rhs, [1.0]', 0, {1.0}, k)[1][1]; }
+}
+parameters { real k; }
+model { target += whole(k); }
+)";
+  const Run in_primal = run("ode_vjp_in_primal", enclosed, "{}", {0.5});
+  expect_true("@vjp right-hand side inside a @vjp primal",
+              std::fabs(in_primal.lp - std::exp(-0.5)) < 1e-6 &&
+                  in_primal.grad.size() == 1 && in_primal.grad[0] == 11);
 }
 
 // stanc3 checks @vjp's pullback and suffix itself, so these reach the
