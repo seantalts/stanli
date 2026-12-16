@@ -9,8 +9,9 @@
 // the message must be the same. The MIR interpreter (mir_interp.hpp), which
 // runs the same Stan functions, must give the same log density and errors.
 // stdlib_matrix_overloads_<density>.stan do the same for the other overloads
-// of the multivariate densities, and stdlib_runtime_counts.stan checks the
-// discrete densities on counts that are known only as the program runs.
+// of the multivariate densities, stdlib_matrix_ported.stan for categorical,
+// the ordered densities and dirichlet, and stdlib_runtime_counts.stan checks
+// the discrete densities on counts that are known only as the program runs.
 #include "expect.hpp"
 #include "../tools/interp_oracle.hpp"
 
@@ -264,6 +265,8 @@ int64_t offset(const std::vector<Arg>& args, int k) {
 const std::string& fixture_mir(int family) {
   static const std::string densities =
       slurp("tests/fixtures/stdlib_matrix_densities.mir");
+  static const std::string ported =
+      slurp("tests/fixtures/stdlib_matrix_ported.mir");
   static const std::string overloads[] = {
       slurp("tests/fixtures/stdlib_matrix_overloads_multi_student_t.mir"),
       slurp("tests/fixtures/"
@@ -272,7 +275,8 @@ const std::string& fixture_mir(int family) {
       slurp("tests/fixtures/stdlib_matrix_overloads_multi_normal.mir"),
       slurp("tests/fixtures/stdlib_matrix_overloads_multi_normal_cholesky.mir"),
   };
-  if (family < kFirstOverload) return densities;
+  if (family < kCategorical) return densities;
+  if (family < kFirstOverload) return ported;
   return overloads[(family - kFirstOverload) / kOverloadsPerFamily];
 }
 
