@@ -65,10 +65,14 @@ void cupper_bwd(KernelCtx& ctx) {
   bound::upper_backward(bound_args(ctx), bound_adjoints(ctx));
 }
 // A parameter read whose bounds are constant passes log(ub - lb) as a
-// fourth input (constant_lub_log_diff).
+// fourth input (constant_lub_log_diff), taken from the module's data. A
+// runner that binds other data (InterpRunner::set_data) ignores that input
+// and checks the bounds that it reads, as the three-input call does.
 bound::Args lu_args(KernelCtx& ctx) {
   bound::Args c = bound_args(ctx);
-  if (ctx.n_in > 3) {
+  const bool rebound =
+      ctx.eval_state != nullptr && ctx.eval_state->data_rebound;
+  if (ctx.n_in > 3 && !rebound) {
     c.log_diff = ctx.in[3].data;
     c.log_diff_len = ctx.in[3].len;
   }

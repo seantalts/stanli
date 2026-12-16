@@ -11,23 +11,30 @@
 // gradient of v, for lower, upper and lower-upper bounds, scalar and
 // vector, with one element and with more than kPairwiseBlock. P's bound
 // gradients match the analytic ones, and invalid bounds fail with the same
-// message in D and in P.
+// message in D and in P. A runner that binds other data ignores the
+// precomputed input and gives the checked call's bits and errors.
 //
 // ctest runs this file on the interpreter (test_constrain_constant_bounds)
 // and with every program on the JIT (test_constrain_constant_bounds_jit),
 // both with STANLI_VERIFY_IR=1.
 #include "expect.hpp"
 
+#include <stanli/callable_transform.hpp>
 #include <stanli/compile.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanc_result.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_core.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_runner.hpp>
+#include <stanli/stanlir_verify.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -36,6 +43,7 @@ using namespace stanli;
 namespace {
 
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+constexpr double kInf = std::numeric_limits<double>::infinity();
 
 std::string stanc(const std::string& name, const std::string& src) {
   const StancResult r = embedded_stanc_compile(
@@ -48,11 +56,14 @@ std::string stanc(const std::string& name, const std::string& src) {
 struct SiteCount {
   int n_in[7] = {};
 };
-SiteCount count_sites(const CompiledModel& cm, uint16_t opcode) {
+SiteCount count_sites_of(const ir::Module& m, uint16_t opcode) {
   SiteCount c;
-  for (const ir::KernelSite& s : cm.program.program->module->sites)
+  for (const ir::KernelSite& s : m.sites)
     if (s.opcode == opcode && s.n_in < 7) ++c.n_in[s.n_in];
   return c;
+}
+SiteCount count_sites(const CompiledModel& cm, uint16_t opcode) {
+  return count_sites_of(*cm.program.program->module, opcode);
 }
 
 struct Eval {
@@ -75,6 +86,7 @@ Eval gradient(Executor& ex, const std::vector<double>& q) {
 
 std::string json_number(double x) {
   if (std::isnan(x)) return "\"NaN\"";
+  if (std::isinf(x)) return x > 0 ? "Infinity" : "-Infinity";
   char buf[40];
   std::snprintf(buf, sizeof buf, "%.17g", x);
   return buf;
@@ -321,10 +333,158 @@ model { v ~ normal(0.3, 1); }
               !bad.error.empty() && bad.error == want.error);
 }
 
+// A prepared lower-upper site reads its bounds from the module's data and
+// takes log(ub - lb) from the values that the data held then. A runner
+// that binds other data (InterpRunner::set_data) makes that input stale,
+// so the kernel must ignore it and check the bounds that it reads, as the
+// three-input call does. compile_model folds data bounds into constants,
+// so the module here is built by hand: v = lub_constrain(x, lo, hi) with lo
+// and hi read from the data, and lp = -v.v / 2 + the log Jacobian. The
+// prepared runner (four inputs, log(ub - lb) of the module's data) and the
+// checked one (three inputs) are bound to the same data and must give the
+// same bits, or the same error, at every point.
+constexpr int kReboundN = 3;
+
+struct LuProgram {
+  ir::Module m;
+  ir::AdResult ad;
+  uint32_t lp = ir::kNone;
+};
+
+std::unique_ptr<LuProgram> lu_program(const std::vector<double>& data,
+                                      bool prepared) {
+  using namespace ir;
+  const int n = kReboundN;
+  auto P = std::make_unique<LuProgram>();
+  Builder b(P->m);
+  P->lp = b.begin_function(FunctionRole::LogProb);
+  const ValueId x = b.param(Type::vec(n));
+  std::vector<ValueId> ins = {x, b.data(Type::vec(n), 0),
+                              b.data(Type::vec(n), n)};
+  std::vector<int64_t> lens = {n, n, n};
+  if (prepared) {
+    std::vector<double> log_diff;
+    expect_true("rebound: the module's bounds are valid",
+                constant_lub_log_diff(data.data(), n, data.data() + n, n, n,
+                                      &log_diff));
+    ins.push_back(b.constant_vec(log_diff));
+    lens.push_back((int64_t)log_diff.size());
+  }
+  KernelSite site;
+  expect_true(
+      "rebound: bind the site",
+      bind_kernel_site(OP_CONSTRAIN_LU, 0, lens, n, {}, nullptr, &site));
+  const uint32_t at = b.add_site(std::move(site));
+  const std::vector<ValueId> ys =
+      b.call_kernel(at, ins, {Type::vec(n), Type::scalar()});
+  const ValueId sq =
+      b.reduce(ReduceOp::Sum, b.binary(BinaryOp::Mul, ys[0], ys[0]));
+  b.target_add(b.binary(BinaryOp::Sub, ys[1],
+                        b.binary(BinaryOp::Mul, b.constant(0.5), sq)));
+  P->m.data_pool = data;
+  VerifyError err;
+  expect_true("rebound: High verifier: " + err.message,
+              verify_function(P->m, FuncId{P->lp}, IrStage::High, &err));
+  P->ad = build_reverse_ad(P->m, P->lp);
+  lower_to_core(P->m);
+  expect_true("rebound: Core verifier: " + err.message,
+              verify_module(P->m, IrStage::Core, &err));
+  return P;
+}
+
+std::unique_ptr<ir::InterpRunner> lu_runner(const LuProgram& P,
+                                            const std::string& what) {
+  auto r = std::make_unique<ir::InterpRunner>(P.m, P.ad, P.lp);
+  if (std::getenv("STANLI_JIT_FORCE") && ir::jit_available()) {
+    ir::JitPolicy policy;
+    policy.mode = ir::JitMode::Force;
+    ir::JitEntries e;
+    e.fwd = P.ad.fwd_fn;
+    e.bwd = P.ad.bwd_fn;
+    auto code = ir::JitRunner::compile(P.m, e, policy, what);
+    expect_true(what + ": compiles", code && code->compiled());
+    r->set_jit(code);
+  }
+  return r;
+}
+
+Eval run(ir::InterpRunner& r, const std::vector<double>& x) {
+  Eval e;
+  e.grad.assign(x.size(), 0.0);
+  try {
+    e.lp = r.forward(x.data());
+    r.backward(e.grad.data());
+  } catch (const std::exception& err) {
+    e.error = err.what();
+  }
+  return e;
+}
+
+void expect_same(const std::string& at, const Eval& got, const Eval& want) {
+  expect_true(at + ": same error ('" + got.error + "' vs '" + want.error + "')",
+              got.error == want.error);
+  if (!want.error.empty()) return;
+  expect_eq_or_both_nan(at + ": lp", got.lp, want.lp);
+  for (size_t i = 0; i < want.grad.size(); ++i)
+    expect_eq_or_both_nan(at + ": gradient " + std::to_string(i), got.grad[i],
+                          want.grad[i]);
+}
+
+void rebound_data() {
+  const std::vector<double> own = {0.0, 0.0, 0.0, 1.0, 1.0, 1.0};
+  const auto prepared = lu_program(own, true);
+  const auto checked = lu_program(own, false);
+  const SiteCount pc = count_sites_of(prepared->m, OP_CONSTRAIN_LU);
+  const SiteCount cc = count_sites_of(checked->m, OP_CONSTRAIN_LU);
+  expect_true("rebound: four and three inputs",
+              pc.n_in[4] == 1 && cc.n_in[3] == 1);
+  auto rp = lu_runner(*prepared, "rebound prepared");
+  auto rc = lu_runner(*checked, "rebound checked");
+  const std::vector<std::vector<double>> xs = {
+      {-0.0, 0.375, -1.25}, {0.5, -2.0, 3.0}, {38.0, -38.0, 0.125}};
+  const auto same_at_every_point = [&](const std::string& what) {
+    for (size_t k = 0; k < xs.size(); ++k)
+      expect_same("rebound " + what + " point " + std::to_string(k),
+                  run(*rp, xs[k]), run(*rc, xs[k]));
+  };
+  same_at_every_point("module data");
+  const Eval before = run(*rp, xs[0]);
+  // Other data, changed in place between checks, as a caller may.
+  std::vector<double> other = own;
+  rp->set_data(other.data());
+  rc->set_data(other.data());
+  const auto check = [&](const std::vector<double>& lo,
+                         const std::vector<double>& hi) {
+    std::copy(lo.begin(), lo.end(), other.begin());
+    std::copy(hi.begin(), hi.end(), other.begin() + kReboundN);
+    same_at_every_point("lo " + json_vector(lo) + " hi " + json_vector(hi));
+  };
+  // (a) Changed finite bounds.
+  check({0.0, 0.0, 0.0}, {2.0, 2.0, 2.0});
+  check({-1.0, 0.0, 0.5}, {2.0, 3.0, 4.0});
+  expect_true("rebound: the bounds change lp", run(*rp, xs[0]).lp != before.lp);
+  // (b) Invalid bounds: reversed, equal and NaN.
+  check({0.0, 0.0, 0.0}, {1.0, -1.0, 1.0});
+  expect_true("rebound: reversed bounds fail", !run(*rp, xs[0]).error.empty());
+  check({0.0, 1.0, 0.0}, {1.0, 1.0, 1.0});
+  check({0.0, kNaN, 0.0}, {1.0, 1.0, 1.0});
+  check({0.0, 0.0, 0.0}, {1.0, 1.0, kNaN});
+  // (c) Infinite bounds.
+  check({0.0, 0.0, 0.0}, {1.0, kInf, 1.0});
+  check({-kInf, 0.0, 0.0}, {1.0, 1.0, 1.0});
+  check({-kInf, -kInf, 0.0}, {kInf, 1.0, kInf});
+  // The module's data again: the prepared call, with the bits it gave.
+  rp->set_data(prepared->m.data_pool.data());
+  rc->set_data(checked->m.data_pool.data());
+  same_at_every_point("module data again");
+  expect_same("rebound: module data as before", run(*rp, xs[0]), before);
+}
+
 }  // namespace
 
 int main() {
-  for (auto c : {lower_upper_pairs, one_sided_pairs, mixed_bounds}) {
+  for (auto c :
+       {lower_upper_pairs, one_sided_pairs, mixed_bounds, rebound_data}) {
     try {
       c();
     } catch (const std::exception& e) {
