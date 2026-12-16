@@ -2,7 +2,6 @@
 #include "matrix_solve_impl.hpp"
 
 namespace stanli {
-namespace STANLI_KERNEL_ISA {
 
 void register_matrix_solve_right_kernels() {
   register_kernel(OP_MDIVIDE_RIGHT,
@@ -10,5 +9,4 @@ void register_matrix_solve_right_kernels() {
                          solve_primal_reads<false>});
 }
 
-}  // namespace STANLI_KERNEL_ISA
 }  // namespace stanli

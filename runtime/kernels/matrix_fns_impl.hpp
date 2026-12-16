@@ -4,18 +4,10 @@
 // matrix_tail_cdf.cpp): the Eigen aliases, the var-tape binding and scatter
 // helpers of the tail densities, and the per-piece registration entry points.
 // The kernels were one translation unit; they are split so that no piece
-// needs more than about 3 GB to compile under GCC -g -O2.
-//
-// Everything here has internal linkage. Each piece is compiled twice on
-// x86-64 when STANLI_AVX2_KERNELS is on (CMakeLists.txt), once per Eigen
-// namespace, and a shared helper with external linkage would mangle the same
-// in both copies and let the linker keep one of them. The registration entry
-// points of the pieces are the exception, in STANLI_KERNEL_ISA
-// (kernel_isa.hpp), which names a different namespace for each copy.
+// needs more than about 3 GB to compile under GCC -g -O2. Everything here
+// except the registration entry points has internal linkage.
 #ifndef STANLI_KERNELS_MATRIX_FNS_IMPL_HPP
 #define STANLI_KERNELS_MATRIX_FNS_IMPL_HPP
-
-#include "kernel_isa.hpp"
 
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/dense_blas.hpp>
@@ -41,7 +33,6 @@
 
 namespace stanli {
 void register_solve_kernels();
-namespace STANLI_KERNEL_ISA {
 void register_matrix_product_kernels();
 void register_matrix_factor_kernels();
 void register_matrix_spectral_kernels();
@@ -51,7 +42,6 @@ void register_matrix_normal_glm_kernels();
 void register_matrix_ordered_kernels();
 void register_matrix_wiener_kernels();
 void register_matrix_tail_cdf_kernels();
-}  // namespace STANLI_KERNEL_ISA
 
 namespace {
 

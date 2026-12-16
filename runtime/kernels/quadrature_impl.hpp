@@ -2,9 +2,8 @@
 // the instantiations without an active theta) and quadrature_theta.cpp (those
 // with an active theta). The kernel was one translation unit; it is split so
 // that no piece needs more than about 3 GB to compile under GCC -g -O2 (the
-// CRAN flags). This family has no AVX2 copy (unlike matrix_fns_impl.hpp), so
-// the pieces share these types by name, in stanli::quad: a QuadratureState
-// made in one piece is used in the other.
+// CRAN flags). The pieces share these types by name, in stanli::quad: a
+// QuadratureState made in one piece is used in the other.
 #ifndef STANLI_KERNELS_QUADRATURE_IMPL_HPP
 #define STANLI_KERNELS_QUADRATURE_IMPL_HPP
 

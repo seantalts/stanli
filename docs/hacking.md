@@ -389,9 +389,9 @@ label `debug_switches` (`STANLI_DEBUG_SWITCH_TESTS` in `CMakeLists.txt`, or
 ctest --test-dir build -L debug_switches
 ```
 
-`STANLI_VERIFY_IR`, `STANLI_NO_INTERPRETER`, `STANLI_ISA`,
-`STANLI_NO_FUSED_DENSITY`, and the four `STANLI_*JIT*` variables are always
-compiled in and work in every build.
+`STANLI_VERIFY_IR`, `STANLI_NO_INTERPRETER`, `STANLI_NO_FUSED_DENSITY`, and
+the four `STANLI_*JIT*` variables are always compiled in and work in every
+build.
 
 ## Debugging, inspection, and profiling
 

@@ -1,9 +1,7 @@
 // exp and log1p over a span of any length, for C++ kernels that loop
-// over elements. They run the 64-lane helpers of block_math.hpp, which
-// these out-of-line entry points keep out of the kernel files: some kernel
-// files are compiled a second time for AVX2 (STANLI_AVX2_KERNELS), and an
-// inline block_math helper there would be a second, different definition
-// of the same function. This header includes no Eigen or Stan Math.
+// over elements. They run the 64-lane helpers of block_math.hpp out of
+// line, so the kernel files do not include block_math.hpp. This header
+// includes no Eigen or Stan Math.
 //
 // The bits of out[i] depend on in[i] alone, not on n or on where the
 // element sits in the span: every element takes the same vector path.

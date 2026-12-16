@@ -4,8 +4,8 @@
 CPUID-guarded rdrand/rdseed, tzcnt (which decodes as rep bsf on older CPUs)
 and the CET shadow-stack no-ops are allowed.
 
-A runtime built with -DSTANLI_AVX2_KERNELS=ON carries AVX2 copies of some
-kernels that are selected at run time. For that build pass the linker map
+A binary may carry AVX2 copies of some code that are selected at run time
+(no stanli build does today). For such a binary pass the linker map
 (--map) and the pattern naming the AVX2 objects (--allow-object): newer
 instructions are then allowed only inside input sections from those objects,
 and, because that code must never run unless the CPU has been checked, no

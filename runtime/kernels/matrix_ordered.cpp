@@ -1213,8 +1213,6 @@ bool adj_overwrite_first_n(uint8_t variant, int k, int64_t orig_len,
 
 }  // namespace
 
-namespace STANLI_KERNEL_ISA {
-
 void register_matrix_ordered_kernels() {
   register_kernel(OP_ORDERED_LOGISTIC_LPMF, Kernel{ologistic_fwd, ologistic_bwd,
                                                    recorded_tail_scratch<2>});
@@ -1230,7 +1228,5 @@ void register_matrix_ordered_kernels() {
   register_kernel(OP_ORDERED_LOGISTIC_GLM_LPMF,
                   Kernel{olglm_fwd, olglm_bwd, recorded_tail_scratch<3>});
 }
-
-}  // namespace STANLI_KERNEL_ISA
 
 }  // namespace stanli

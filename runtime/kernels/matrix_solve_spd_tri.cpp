@@ -3,7 +3,6 @@
 #include "matrix_solve_impl.hpp"
 
 namespace stanli {
-namespace STANLI_KERNEL_ISA {
 
 void register_matrix_solve_spd_tri_kernels() {
   register_kernel(
@@ -24,5 +23,4 @@ void register_matrix_solve_spd_tri_kernels() {
                          solve_primal_reads<false>});
 }
 
-}  // namespace STANLI_KERNEL_ISA
 }  // namespace stanli

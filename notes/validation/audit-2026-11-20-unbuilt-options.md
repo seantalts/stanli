@@ -32,6 +32,8 @@ not count.
   x86-64 leg that configures `-DSTANLI_AVX2_KERNELS=ON`, runs
   `tools/check_isa_baseline.py --map`, and replays the corpus with
   `STANLI_ISA=avx2`.
+- **Outcome (2026-12-16)**: the option and `isa_dispatch.cpp` were deleted.
+  The `--map` mode of the checker and its tests were kept.
 
 ## `STANLI_ISA`
 
@@ -45,6 +47,7 @@ not count.
 - **Recommendation**: delete it together with the AVX2 option. If the AVX2
   job above is added instead, put the `STANLI_ISA=avx2` corpus replay in that
   job.
+- **Outcome (2026-12-16)**: deleted with the AVX2 option.
 
 ## UBSan (`STANLI_SANITIZE=undefined`)
 

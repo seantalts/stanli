@@ -222,10 +222,9 @@ check must hold on whichever CPU a runner has.
 different instruction sets, operating systems or CPU models. It promises the
 default gate on each of them. On one machine, one build with one seed and the
 same data must give the same draws: a kernel may choose its order of
-summation by instruction set, but not by thread timing. Today no shipped
-kernel of stanli's own is chosen by instruction set at run time
-(`STANLI_AVX2_KERNELS` is off). The libraries that stanli calls can choose,
-though. glibc on x86-64 selects FMA builds of `exp`, `log`, `log2`, `pow`,
+summation by instruction set, but not by thread timing. No kernel of
+stanli's own is chosen by instruction set at run time. The libraries that
+stanli calls can choose, though. glibc on x86-64 selects FMA builds of `exp`, `log`, `log2`, `pow`,
 `atan`, `atan2`, `asin`, `atanh`, `sinh`, `expm1` and `log1p` at load time
 when the CPU has FMA and AVX2 (`sysdeps/x86_64/fpu/multiarch/ifunc-fma.h`),
 and the system BLAS and LAPACK (Accelerate on macOS) choose their own

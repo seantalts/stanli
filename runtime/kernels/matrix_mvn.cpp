@@ -348,8 +348,6 @@ void mnc_fwd(KernelCtx& ctx) {
 
 }  // namespace
 
-namespace STANLI_KERNEL_ISA {
-
 void register_matrix_mvn_kernels() {
   register_kernel(OP_MULTI_NORMAL_CHOL_LPDF,
                   Kernel{mnc_fwd, tail_density_bwd<3>, tail_density_scratch<3>,
@@ -358,7 +356,5 @@ void register_matrix_mvn_kernels() {
                   Kernel{mn_fwd, mn_bwd, tail_density_scratch<3>, nullptr,
                          backward_reads_none});
 }
-
-}  // namespace STANLI_KERNEL_ISA
 
 }  // namespace stanli

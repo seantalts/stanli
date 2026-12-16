@@ -352,8 +352,6 @@ BackwardPrimalReads quad_form_primal_reads(uint8_t variant, uint8_t in_active,
 
 }  // namespace
 
-namespace STANLI_KERNEL_ISA {
-
 void register_matrix_product_kernels() {
   register_kernel(OP_QUAD_FORM, Kernel{qf_fwd, qf_bwd, nullptr, nullptr,
                                        quad_form_primal_reads});
@@ -367,7 +365,5 @@ void register_matrix_product_kernels() {
                   Kernel{mlt_self_transpose_fwd, mlt_self_transpose_bwd,
                          nullptr, nullptr, backward_reads_in0_only});
 }
-
-}  // namespace STANLI_KERNEL_ISA
 
 }  // namespace stanli
