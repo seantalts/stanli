@@ -1,0 +1,14 @@
+{
+  "primary_run_id": "2073dc51e228761e",
+  "max_load": 6.0,
+  "reruns": [
+    "79c3b066fc2083c6"
+  ],
+  "models": {
+    "ecoensemble_hierarchical_withdrivers": "79c3b066fc2083c6",
+    "ecoensemble_hierarchical_withdrivers_conj": "79c3b066fc2083c6",
+    "eight_schools_centered": "79c3b066fc2083c6",
+    "eight_schools_noncentered": "79c3b066fc2083c6"
+  },
+  "still_loaded": []
+}
