@@ -1889,13 +1889,37 @@ jobs:
             unzip
             curl
 
+      # In mingw-w64 r777, libwinpthread's cond.o has an empty cold
+      # partition (do_sema_b_wait_intern.cold) that still has a .pdata
+      # record. The linker can sort that record after clock_getres64.cold at
+      # the same address, and then the unwinder's binary search skips
+      # clock_getres64.cold (tools/check_pe_unwind.py explains this).
+      # Unpin when a newer mingw-w64 build no longer has the empty record:
+      # remove this step on a branch and run wheels.yml there, and
+      # test_windows_unwind_tables reports any record that is still bad.
+      # pacman -U checks each package's signature as it does for a sync.
+      - name: Pin mingw-w64 crt, headers and winpthreads to r598
+        run: |
+          base=https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64
+          version=14.0.0.r598.ge3d18511f-1
+          tools/with_retry.sh pacman -U --noconfirm \
+            "$base-crt-$version-any.pkg.tar.zst" \
+            "$base-headers-$version-any.pkg.tar.zst" \
+            "$base-winpthreads-$version-any.pkg.tar.zst" \
+            "$base-libwinpthread-$version-any.pkg.tar.zst"
+          pacman -Q mingw-w64-ucrt-x86_64-{crt,headers,winpthreads,libwinpthread}
+
       - name: Check setup script contracts before the expensive build
         run: python tests/test_dev_setup.py
 
+      # The mingw-w64 versions are part of the fingerprint, so objects
+      # built against other headers or libraries do not come from the cache.
       - name: Fingerprint the C++ compiler
         id: toolchain
         run: |
-          fingerprint=$(c++ --version | sha256sum | cut -d' ' -f1)
+          fingerprint=$({ c++ --version
+                          pacman -Q mingw-w64-ucrt-x86_64-{crt,headers,winpthreads,libwinpthread}
+                        } | sha256sum | cut -d' ' -f1)
           echo "id=$fingerprint" >> "$GITHUB_OUTPUT"
 
       - name: Restore the compiler cache
