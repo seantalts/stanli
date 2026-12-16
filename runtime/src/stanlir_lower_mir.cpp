@@ -1054,9 +1054,19 @@ class Lowerer {
                                      const std::vector<Val>& args,
                                      const std::vector<bool>& vars,
                                      bool propto);
+  // A call of a function with `@grad(vg)`: vg's body, inline and once.
+  // Its first result is f's value. With an active argument outside
+  // write_array, a CustomVjp carries that value, and the pullback scales
+  // the incoming adjoint by the partials that vg computed; otherwise the
+  // value alone. The partials that nothing reads go to grad_values_.
+  Val grad_call(const mir::FunDef& f, const std::string& vg_name,
+                const std::vector<Val>& args, const std::vector<bool>& vars);
   // How many @vjp primals and pullbacks enclose the lowering: a @vjp call
   // inside one runs its primal alone.
   int pullback_depth_ = 0;
+  // The values and partials of the @grad calls lowered so far, for
+  // mark_unread_ops.
+  GradValues grad_values_;
   bool autodiff(const mir::Expr& e) const;
   // Whether any argument of the call is autodiff.
   bool any_autodiff(const mir::Expr& call) const;
@@ -7133,7 +7143,8 @@ std::optional<Val> Lowerer::stdlib_call(const mir::Expr& e,
   const bool any_var =
       std::any_of(vars.begin(), vars.end(), [](bool v) { return v; });
   std::optional<mir::FunDef> check_only;
-  if (propto && !any_var && !shape)
+  // A @grad function's checks are in vg, which its body only calls.
+  if (propto && !any_var && !shape && !f.grad_fn())
     check_only = mir::density_check_only_prefix(f);
   const mir::FunDef& target_f = check_only ? *check_only : f;
   std::optional<Val> out =
@@ -7292,7 +7303,7 @@ Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
   const bool any_var =
       std::any_of(vars.begin(), vars.end(), [](bool v) { return v; });
   std::optional<mir::FunDef> check_only;
-  if (stdlib_depth_ > 0 && propto && !any_var && !void_call)
+  if (stdlib_depth_ > 0 && propto && !any_var && !void_call && !f.grad_fn())
     check_only = mir::density_check_only_prefix(f);
   const mir::FunDef& target_f = check_only ? *check_only : f;
   std::optional<Val> out =
@@ -7315,10 +7326,129 @@ Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
   return *out;
 }
 
+Val Lowerer::grad_call(const mir::FunDef& f, const std::string& vg_name,
+                       const std::vector<Val>& args,
+                       const std::vector<bool>& vars) {
+  // stanc3's rule: the arguments that are neither data nor integers take a
+  // partial, and vg returns the value and then one partial per such
+  // argument, in order.
+  std::vector<size_t> diff;
+  bool any_var = false;
+  for (size_t k = 0; k < f.arg_views.size(); ++k) {
+    if (f.arg_data_only[k] || f.arg_views[k].leaf == mir::UnsizedLeaf::Int)
+      continue;
+    diff.push_back(k);
+    any_var = any_var || vars[k];
+  }
+  const mir::FunDef* vg = nullptr;
+  for (const auto& [key, def] : *funs_) {
+    if (def->name != vg_name || def->arg_views.size() != f.arg_views.size())
+      continue;
+    bool same = true;
+    for (size_t k = 0; same && k < f.arg_views.size(); ++k)
+      same = def->arg_views[k].depth == f.arg_views[k].depth &&
+             def->arg_views[k].leaf == f.arg_views[k].leaf;
+    if (same) vg = def;
+  }
+  if (vg == nullptr || vg->results.size() != 1 + diff.size())
+    refuse(f.name + ": no definition of its @grad function " + vg_name +
+           " takes these argument types");
+  // The derivative leaves through the CustomVjp. write_array, a call inside
+  // a @vjp primal or pullback (pullback_depth_), and a call with no active
+  // argument need only the value. So does a user function in a solver
+  // callback, whose reverse sweeps then differentiate vg's value, as
+  // CmdStan does (a user @vjp is refused there).
+  const bool pullback =
+      any_var && !opts.in_write_array && pullback_depth_ == 0 &&
+      !(m_.functions[fn_].role == FunctionRole::Callback && stdlib_depth_ == 0);
+  struct Depth {
+    int& d;
+    bool on;
+    Depth(int& depth, bool active) : d(depth), on(active) {
+      if (on) ++d;
+    }
+    ~Depth() {
+      if (on) --d;
+    }
+  };
+  // vg's formals may have other names than f's.
+  std::map<std::string, mir::Expr> formal_exprs;
+  for (size_t k = 0; k < f.arg_names.size(); ++k) {
+    auto it = pending_formal_exprs_.find(f.arg_names[k]);
+    if (it != pending_formal_exprs_.end())
+      formal_exprs.emplace(vg->arg_names[k], std::move(it->second));
+  }
+  pending_formal_exprs_ = std::move(formal_exprs);
+  {
+    const Depth depth(pullback_depth_, pullback);
+    function_body(*vg, args, vars, false);
+  }
+  std::vector<Val> out = results_;
+  if (out.size() != 1 + diff.size())
+    refuse(vg_name + ", the @grad function of " + f.name +
+           ", returned no tuple");
+  if (out[0].is_int) refuse(f.name + ": @grad of an integer result");
+  const auto lowered = [](const Val& v) { return !v.known && v.v.valid(); };
+  if (lowered(out[0])) grad_values_.values.push_back(out[0].v);
+  for (size_t j = 1; j < out.size(); ++j)
+    if (lowered(out[j])) grad_values_.partials.push_back(out[j].v);
+  if (!pullback) return out[0];
+
+  const ValueId z = materialize(out[0]);
+  std::vector<ValueId> ins;
+  for (size_t k : diff) {
+    ValueId x = materialize(args[k]);
+    if (m_.type(x).elem != Elem::F64) x = b_.cast(CastOp::ToF64, x);
+    ins.push_back(x);
+  }
+  // The partials of the active arguments, which the pullback captures.
+  std::vector<ValueId> partial(diff.size());
+  for (size_t j = 0; j < diff.size(); ++j)
+    if (vars[diff[j]]) partial[j] = materialize(out[1 + j]);
+  const RegionId parent = b_.current_region();
+  const RegionId pr{(uint32_t)m_.regions.size()};
+  m_.regions.emplace_back();
+  Type t = m_.type(z);
+  t.flags = 0;
+  const ValueId dy = b_.new_value(t);
+  m_.region(pr).args.push_back(dy);
+  b_.set_region(pr);
+  // An inactive argument's adjoint is 0, and its partial is never read. An
+  // active one's is dy * p, except that dy = 0 gives 0 whatever p is (no
+  // NaN from 0 * inf): the gradient does not depend on whether the passes
+  // removed a call whose value nothing reads.
+  std::vector<ValueId> dx;
+  for (size_t j = 0; j < diff.size(); ++j) {
+    Type xt = m_.type(ins[j]);
+    xt.flags = 0;
+    const ValueId zero = b_.constant(0.0);
+    if (!partial[j].valid()) {
+      dx.push_back(xt.rank == 0 ? zero : b_.broadcast(zero, xt));
+      continue;
+    }
+    const ValueId product = b_.binary(BinaryOp::Mul, dy, partial[j]);
+    const ValueId dy_zero = b_.cmp(CmpOp::Eq, dy, zero);
+    dx.push_back(b_.select(dy_zero, zero, product));
+  }
+  b_.emit(OpKind::Yield, 0, dx, {});
+  b_.set_region(parent);
+  ins.push_back(z);
+  t.flags = kStaticVar;
+  const ValueId y = b_.new_value(t);
+  b_.emit(OpKind::CustomVjp, 0, ins, {y}, (uint32_t)diff.size(), 0, 0, 1, pr);
+  Val v = out[0];
+  v.known = false;
+  v.kv.clear();
+  v.v = y;
+  return v;
+}
+
 std::optional<Val> Lowerer::custom_vjp_call(const mir::FunDef& f,
                                             const std::vector<Val>& args,
                                             const std::vector<bool>& vars,
                                             bool propto) {
+  if (const std::string* vg_name = f.grad_fn())
+    return grad_call(f, *vg_name, args, vars);
   const std::string* g_name = f.vjp_fn();
   // write_array and a pullback take no derivative, so the primal alone
   // serves; so does a primal that another primal calls, whose results no
@@ -10168,7 +10298,7 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
       if (has_op(*m, {OpKind::TargetAdd}))
         refuse("callback changes target/Jacobian state");
       L.builder().set_results({L.materialize(*out)});
-      mark_unread_ops(*m, L.fn_, false);
+      mark_unread_ops(*m, L.fn_, false, &L.grad_values_);
       run_model_pipeline(*m, L.fn_, chunk_passes, false, false);
       auto p = finish_program(m, L.fn_, true, false);
       p->kind = ProgramKind::Function;
@@ -10293,7 +10423,7 @@ LowerResult lower_model_once(
                      " ops");
     // Before any pass: the ops that nothing reads now are the model's own,
     // which Stan evaluates; a pass may later leave its own ops unread.
-    mark_unread_ops(*m, L.fn_, wa);
+    mark_unread_ops(*m, L.fn_, wa, &L.grad_values_);
     run_model_pipeline(*m, L.fn_, passes, wa, !wa);
     auto p = finish_program(m, L.fn_, !wa, false, true, !wa);
     if (wa) p->wa_fn = L.fn_;

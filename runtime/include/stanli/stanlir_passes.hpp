@@ -221,13 +221,24 @@ struct RowEmitter {
 void pass_dce_and_cleanup(Module& m, uint32_t fn_idx,
                           PassStats* stats = nullptr);
 
+// The results of the @grad(vg) calls in a lowered function: each call's
+// value, and the partial derivatives that vg computed for it.
+struct GradValues {
+  std::vector<ValueId> values, partials;
+};
+
 // Sets kKeepUnread and kMayThrow on each op whose value nothing reads and
 // that Stan would still evaluate to some effect: a Stan Math function that
 // may reject its arguments, or (outside forward-only programs) an op of
 // parameter-dependent values whose pullback may meet a non-finite partial.
+// An op that computes only @grad partials (`grad`) is not marked: a
+// partial that nothing reads is a derivative that nobody asked for, so it
+// is not evaluated, and dead_code and prune_carried may remove it. An op
+// that a @grad value also needs is marked as usual.
 // Call it once on a freshly lowered function, before any pass makes ops
 // dead by rewriting their readers. Returns the number of ops marked.
-int mark_unread_ops(Module& m, uint32_t fn_idx, bool forward_only);
+int mark_unread_ops(Module& m, uint32_t fn_idx, bool forward_only,
+                    const GradValues* grad = nullptr);
 
 // Drops the constants that no op of any function reads from Module::pool.
 // Passes append a new constant for every value they fold and never free the

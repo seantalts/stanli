@@ -1,0 +1,568 @@
+// @grad(vg) on a user function f: vg returns f's value and its partial
+// derivatives in one pass, and the gradient comes from those partials. Each
+// model compiles through the embedded stanc3. Most vg below return partials
+// that differ from the true derivative on purpose, so a gradient that
+// matches them shows that the partials were used and vg's value was not
+// differentiated.
+//
+// ctest runs this file with the interpreter (test_grad_annotation) and with
+// every program on the JIT (test_grad_annotation_jit), both with
+// STANLI_VERIFY_IR=1. engines_match compiles each model twice in one
+// process, once per engine, and compares the bits.
+
+#include "expect.hpp"
+#include "portable_mir_writer.hpp"
+#include "env_helpers.hpp"
+
+#include <stanli/compile.hpp>
+#include <stanli/mir_decode.hpp>
+#include <stanli/stanc_result.hpp>
+#include <stanli/stanlir.hpp>
+#include <stanli/stanlir_runner.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <optional>
+#include <string>
+#include <vector>
+
+using namespace stanli;
+
+namespace {
+
+std::string stanc(const std::string& name, const std::string& src) {
+  const StancResult r = embedded_stanc_compile(
+      src.c_str(), (name + ".stan").c_str(), nullptr, 0, 0);
+  if (!r.mir) {
+    std::fprintf(stderr, "%s: stanc3: %s\n", name.c_str(), r.error.c_str());
+    throw std::runtime_error(name + " did not compile");
+  }
+  expect_true(name + ": stanc3 gave no warning", r.warnings.empty());
+  return *r.mir;
+}
+
+CompiledModel compile_source(const std::string& name, const std::string& src,
+                             const std::string& data_json) {
+  return compile_model(stanc(name, src), DataMap::from_json(data_json));
+}
+
+template <class F>
+std::string error_of(F f) {
+  try {
+    f();
+  } catch (const std::exception& e) {
+    return e.what();
+  }
+  return {};
+}
+
+void expect_contains(const std::string& what, const std::string& got,
+                     const std::string& want) {
+  expect_true(what + ": expected '" + want + "', got '" + got + "'",
+              got.find(want) != std::string::npos);
+}
+
+// The ops of `kinds` in region r and the regions nested in it.
+int count_ops(const ir::Module& m, ir::RegionId r,
+              const std::function<bool(const ir::Op&)>& pred) {
+  int n = 0;
+  for (ir::OpId oi : m.region(r).ops) {
+    const ir::Op op = m.op(oi);
+    n += pred(op);
+    for (int k = 0; k < op.n_regions; ++k)
+      n += count_ops(m, op.region_id(k), pred);
+  }
+  return n;
+}
+
+std::function<bool(const ir::Op&)> unary(ir::UnaryOp u) {
+  return [u](const ir::Op& op) {
+    return op.kind == ir::OpKind::Unary && (ir::UnaryOp)op.sub == u;
+  };
+}
+
+std::function<bool(const ir::Op&)> kind(ir::OpKind k) {
+  return [k](const ir::Op& op) { return op.kind == k; };
+}
+
+struct Run {
+  double lp = 0;
+  std::vector<double> grad;
+};
+
+Run gradient(ModelProgram program, const std::vector<double>& q) {
+  Executor ex(std::move(program));
+  if (ex.n_params() != (int64_t)q.size())
+    throw std::runtime_error(std::to_string(ex.n_params()) + " parameters");
+  for (size_t k = 0; k < q.size(); ++k) ex.params_data()[k] = q[k];
+  Run r;
+  r.grad.assign(q.size(), 0.0);
+  r.lp = ex.gradient(r.grad.data());
+  return r;
+}
+
+Run run(const std::string& name, const std::string& src,
+        const std::string& data_json, const std::vector<double>& q) {
+  return gradient(compile_source(name, src, data_json).program, q);
+}
+
+void near(const std::string& what, double got, double want) {
+  const double tol = 1e-13 * std::max(1.0, std::fabs(want));
+  if (!(std::fabs(got - want) <= tol)) {
+    std::fprintf(stderr, "FAIL %s: got %.17g want %.17g\n", what.c_str(), got,
+                 want);
+    ++failures;
+  }
+}
+
+void check(const std::string& name, const Run& r, double lp,
+           const std::vector<double>& grad) {
+  near(name + ": log density", r.lp, lp);
+  expect_true(name + ": gradient size", r.grad.size() == grad.size());
+  for (size_t k = 0; k < grad.size() && k < r.grad.size(); ++k)
+    near(name + ": gradient " + std::to_string(k), r.grad[k], grad[k]);
+}
+
+// The write_array value of the column `column` at the unconstrained q.
+double write_array_value(CompiledModel& cm, const std::vector<double>& q,
+                         const std::string& column) {
+  cm.write_array->require();
+  const std::vector<std::string> names =
+      CompiledModel::csv_names(cm.write_array->columns);
+  Executor wa(cm.write_array->program);
+  for (size_t k = 0; k < q.size(); ++k) wa.params_data()[k] = q[k];
+  wa.run_forward_only();
+  for (size_t c = 0; c < names.size(); ++c)
+    if (names[c] == column)
+      return *wa.value_ptr(cm.write_array->columns[c].slot);
+  throw std::runtime_error("no column " + column);
+}
+
+// f(x) = x^2 with the partial 3x.
+const char* kSquare = R"(
+functions {
+  tuple(real, real) sq_vg(real x) { return (x * x, 3 * x); }
+  @grad(sq_vg)
+  real sq(real x);
+}
+)";
+
+// The gradient is the partial, and write_array gives vg's value.
+void scalar() {
+  const std::string model = std::string(kSquare) + R"(
+parameters { real theta; }
+model { target += sq(theta); }
+generated quantities { real ft = sq(theta); }
+)";
+  for (double t : {-1.25, 0.5, 2.0}) {
+    check("scalar", run("scalar", model, "{}", {t}), t * t, {3 * t});
+    CompiledModel cm = compile_source("scalar", model, "{}");
+    near("scalar: write_array ft", write_array_value(cm, {t}, "ft"), t * t);
+  }
+  // An int actual of the real formal, and a call with no active argument.
+  const std::string ints = std::string(kSquare) + R"(
+parameters { real theta; }
+model { target += sq(2) + sq(theta) * sq(3); }
+)";
+  check("int actuals", run("ints", ints, "{}", {0.5}), 4 + 0.25 * 9, {1.5 * 9});
+}
+
+// Several arguments: a data argument and an int take no partial, a vector
+// takes a vector of them, and an argument that is data at the call site
+// gets a zero adjoint.
+void arguments() {
+  const std::string model = R"(
+functions {
+  tuple(real, real, vector) lin_vg(data real c, int n, real a, vector v) {
+    return (c * a + n * sum(v), 2 * c, rep_vector(5, rows(v)));
+  }
+  @grad(lin_vg)
+  real lin(data real c, int n, real a, vector v);
+}
+data { real c; real w; }
+parameters { real a; vector[3] v; }
+model {
+  target += lin(c, 2, a, v);
+  target += lin(c, 1, w, v);   // a is data here
+  target += lin(c, 1, a, [w, w, w]');   // v is data here
+}
+)";
+  const double c = 1.5, w = 0.25, a = 0.75;
+  const std::vector<double> v = {0.1, -0.2, 0.3};
+  const double sv = v[0] + v[1] + v[2];
+  const double lp = (c * a + 2 * sv) + (c * w + sv) + (c * a + 3 * w);
+  check("arguments",
+        run("arguments", model, "{\"c\": 1.5, \"w\": 0.25}",
+            {a, v[0], v[1], v[2]}),
+        lp, {2 * c + 2 * c, 10, 10, 10});
+}
+
+// A density: `~` and target += both take vg's value and its partials.
+void density() {
+  const std::string model = R"(
+functions {
+  tuple(real, real, real) my_normal_vg(real y, real mu) {
+    return (-0.5 * square(y - mu), 2 * (mu - y), 2 * (y - mu));
+  }
+  @grad(my_normal_vg)
+  real my_normal_lpdf(real y, real mu);
+}
+data { real y; }
+parameters { real mu; }
+model { y ~ my_normal(mu); target += my_normal_lpdf(mu | 1); }
+)";
+  const double y = 0.3, mu = -0.4;
+  check("density", run("density", model, "{\"y\": 0.3}", {mu}),
+        -0.5 * (y - mu) * (y - mu) - 0.5 * (mu - 1) * (mu - 1),
+        {2 * (y - mu) + 2 * (1 - mu)});
+}
+
+// The README's example: a series that runs until its terms are small, with
+// the true partials. sum_k (x/y)^k / k = -log(1 - x/y).
+void readme_series() {
+  const std::string model = R"(
+functions {
+  tuple(real, real, real) log_series_vg(real x, real y) {
+    real v = 0;
+    real dx = 0;
+    real dy = 0;
+    int k = 0;
+    real term = 1;
+    while (k < 100 && abs(term) > 1e-16) {
+      k += 1;
+      term = (x / y)^k / k;
+      v += term;
+      dx += term * k / x;
+      dy -= term * k / y;
+    }
+    return (v, dx, dy);
+  }
+  @grad(log_series_vg)
+  real log_series(real x, real y);
+}
+parameters { real<lower=0, upper=1> x; real<lower=2, upper=3> y; }
+model { target += log_series(x, y); }
+generated quantities { real ls = log_series(x, y); }
+)";
+  CompiledModel cm = compile_source("readme_series", model, "{}");
+  // The unconstrained point (0, 0) is x = 0.5, y = 2.5, where the series
+  // converges to 1e-16 in 23 terms.
+  const double x = 0.5, y = 2.5;
+  const double v = -std::log1p(-x / y);
+  const Run r = gradient(cm.program, {0.0, 0.0});
+  // The Jacobians of the bounds: log(0.25) twice, at the midpoints.
+  const double tol = 1e-14;
+  const double lp = v + 2 * std::log(0.25);
+  expect_true("readme series: log density",
+              std::fabs(r.lp - lp) <= tol * std::fabs(lp));
+  // d/du of f at the midpoint: f_x * 0.25 for x in (0, 1), f_y * 0.25 for
+  // y in (2, 3); the Jacobian terms have zero derivative there.
+  const double fx = 1 / (y - x), fy = -x / (y * (y - x));
+  expect_true("readme series: d/dx",
+              std::fabs(r.grad[0] - 0.25 * fx) <= tol * std::fabs(fx));
+  expect_true("readme series: d/dy",
+              std::fabs(r.grad[1] - 0.25 * fy) <= tol * std::fabs(fy));
+  near("readme series: write_array", write_array_value(cm, {0.0, 0.0}, "ls"),
+       v);
+}
+
+// vg computes the value, so its checks run: a reject is the call's error.
+void rejects() {
+  const std::string model = R"(
+functions {
+  tuple(real, real) root_vg(real x) {
+    if (x < 0) reject("x must be non-negative, found ", x);
+    return (sqrt(x), 0.5 / sqrt(x));
+  }
+  @grad(root_vg)
+  real root(real x);
+}
+parameters { real theta; }
+model { target += root(theta); }
+)";
+  check("rejects: in domain", run("rejects", model, "{}", {4.0}), 2.0, {0.25});
+  const std::string error =
+      error_of([&] { (void)run("rejects", model, "{}", {-1.0}); });
+  expect_contains("rejects: out of domain", error, "x must be non-negative");
+}
+
+// A series in a while loop that carries the value and four partials. Each
+// partial runs its own checked function (digamma, lgamma, log1m of
+// inv_logit, log1p_exp). The loop condition reads the value only, so the
+// trip count is known only when the loop runs.
+const char* kSeries = R"(
+functions {
+  tuple(real, real, real, real, real) s_vg(real a, real b, real c, real d) {
+    real v = 0;
+    real da = 0;
+    real db = 0;
+    real dc = 0;
+    real dd = 0;
+    real term = 1;
+    int k = 0;
+    while (k < 40 && term > 1e-14 * (1 + abs(v))) {
+      k += 1;
+      term *= 0.5;
+      v += term * (a + b + c + d);
+      da += term * digamma(a + k);
+      db += term * lgamma(b + k);
+      dc += term * log1m(inv_logit(c) / (k + 1));
+      dd += term * log1p_exp(d + k);
+    }
+    return (v, da, db, dc, dd);
+  }
+  @grad(s_vg)
+  real s(real a, real b, real c, real d);
+}
+)";
+
+struct SeriesOps {
+  int digamma, lgamma, log1m, inv_logit, log1p_exp;
+};
+
+SeriesOps series_ops(const ir::Module& m, ir::RegionId body) {
+  using ir::UnaryOp;
+  return {count_ops(m, body, unary(UnaryOp::Digamma)),
+          count_ops(m, body, unary(UnaryOp::Lgamma)),
+          count_ops(m, body, unary(UnaryOp::Log1m)),
+          count_ops(m, body, unary(UnaryOp::InvLogit)),
+          count_ops(m, body, unary(UnaryOp::Log1pExp))};
+}
+
+// The value and db of s at (a, b, c, d), as the loop computes them.
+std::pair<double, double> series(double a, double b, double c, double d) {
+  double v = 0, db = 0, term = 1;
+  for (int k = 0; k < 40 && term > 1e-14 * (1 + std::fabs(v));) {
+    ++k;
+    term *= 0.5;
+    v += term * (a + b + c + d);
+    db += term * std::lgamma(b + k);
+  }
+  return {v, db};
+}
+
+// With b the only active argument, the gradient program keeps b's lgamma
+// and none of the other partials: prune_carried drops their accumulators
+// and dead_code their checked ops. write_array evaluates no partial at all.
+// With every argument active (the control), all four stay.
+void dead_accumulators() {
+  const std::string one = std::string(kSeries) + R"(
+data { real a; real c; real d; }
+parameters { real b; }
+model { target += s(a, b, c, d); }
+generated quantities { real sv = s(a, b, c, d); }
+)";
+  const std::string data = R"({"a": 0.5, "c": 0.25, "d": -0.75})";
+  CompiledModel cm = compile_source("series_one", one, data);
+  {
+    const ir::StanLirProgram& p = *cm.program.program;
+    const ir::RegionId body = p.module->functions[p.ad.fwdbwd_fn].body;
+    const SeriesOps ops = series_ops(*p.module, body);
+    expect_true("one active: b's lgamma stays", ops.lgamma >= 1);
+    expect_true("one active: no digamma", ops.digamma == 0);
+    expect_true("one active: no log1m", ops.log1m == 0);
+    expect_true("one active: no inv_logit", ops.inv_logit == 0);
+    expect_true("one active: no log1p_exp", ops.log1p_exp == 0);
+    expect_true("one active: a While loop",
+                count_ops(*p.module, body, kind(ir::OpKind::While)) >= 1);
+  }
+  {
+    cm.write_array->require();
+    const ir::StanLirProgram& p = *cm.write_array->program.program;
+    const ir::RegionId body = p.module->functions[p.wa_fn].body;
+    const SeriesOps ops = series_ops(*p.module, body);
+    expect_true(
+        "write_array: no partial is evaluated",
+        ops.digamma + ops.lgamma + ops.log1m + ops.inv_logit + ops.log1p_exp ==
+            0);
+  }
+  const double b = 1.25;
+  const auto [v, db] = series(0.5, b, 0.25, -0.75);
+  check("one active", gradient(cm.program, {b}), v, {db});
+  near("one active: write_array", write_array_value(cm, {b}, "sv"), v);
+
+  const std::string all = std::string(kSeries) + R"(
+parameters { real a; real b; real c; real d; }
+model { target += s(a, b, c, d); }
+)";
+  CompiledModel ca = compile_source("series_all", all, "{}");
+  const ir::StanLirProgram& p = *ca.program.program;
+  const SeriesOps ops =
+      series_ops(*p.module, p.module->functions[p.ad.fwdbwd_fn].body);
+  expect_true("all active: every partial stays",
+              ops.digamma >= 1 && ops.lgamma >= 1 && ops.log1m >= 1 &&
+                  ops.inv_logit >= 1 && ops.log1p_exp >= 1);
+  const Run r = gradient(ca.program, {0.5, b, 0.25, -0.75});
+  near("all active: value", r.lp, v);
+  near("all active: db", r.grad[1], db);
+}
+
+// dy = 0 gives a zero adjoint whatever the partial is: 0 * inf and 0 * NaN
+// are 0, not NaN. fmax(phi, 0) is 0 at phi = -1, which no pass can know, so
+// the CustomVjp's pullback runs with dy = 0. With dy != 0 the non-finite
+// partial reaches the gradient. Once as a scalar call and once in a loop of
+// 64 trips.
+void zero_adjoint() {
+  for (const char* partial : {"positive_infinity()", "not_a_number()"}) {
+    const std::string fns = std::string(R"(
+functions {
+  tuple(real, real) g_vg(real x) { return (x, )") +
+                            partial + R"(); }
+  @grad(g_vg)
+  real g(real x);
+}
+)";
+    const std::string scalar = fns + R"(
+parameters { real theta; real phi; }
+model { target += g(theta) * fmax(phi, 0); }
+)";
+    const std::string loop = fns + R"(
+data { int N; }
+parameters { real theta; real phi; }
+model {
+  for (i in 1:N) target += g(theta * i) * fmax(phi, 0);
+}
+)";
+    for (const auto& [name, src] :
+         {std::pair<std::string, std::string>{"scalar", scalar},
+          {"loop", loop}}) {
+      const std::string what = std::string(partial) + " " + name;
+      CompiledModel cm = compile_source("zero", src, R"({"N": 64})");
+      const ir::StanLirProgram& p = *cm.program.program;
+      expect_true(what + ": the pullback is in the gradient program",
+                  count_ops(*p.module, p.module->functions[p.ad.fwdbwd_fn].body,
+                            kind(ir::OpKind::Select)) >= 1);
+      const Run zero = gradient(cm.program, {0.5, -1.0});
+      expect_true(
+          what + ": dy = 0 gives 0, got " + std::to_string(zero.grad[0]),
+          zero.grad[0] == 0.0 && !std::signbit(zero.grad[0]));
+      const Run active = gradient(cm.program, {0.5, 1.0});
+      expect_true(
+          what + ": dy = 1 gives the partial",
+          std::string(partial) == "positive_infinity()"
+              ? active.grad[0] == std::numeric_limits<double>::infinity()
+              : std::isnan(active.grad[0]));
+    }
+  }
+}
+
+// The interpreter and the JIT give the same bits on each program.
+void engines_match() {
+  struct Case {
+    std::string name, src, data;
+    std::vector<double> q;
+  };
+  const std::vector<Case> cases = {
+      {"square",
+       std::string(kSquare) + R"(
+data { int N; vector[N] x; }
+parameters { real theta; }
+model { for (i in 1:N) target += sq(theta * x[i]); }
+)",
+       R"({"N": 5, "x": [0.5, -1, 1.5, 2, -0.25]})",
+       {0.7}},
+      {"series",
+       std::string(kSeries) + R"(
+data { real a; }
+parameters { real b; real c; real d; }
+model { target += s(a, b, c, d); }
+)",
+       R"({"a": 0.5})",
+       {1.25, 0.25, -0.75}}};
+  for (const Case& c : cases) {
+    Run r[2];
+    for (int jit = 0; jit < 2; ++jit) {
+      if (jit) {
+        test_unsetenv("STANLI_DISABLE_JIT");
+        test_setenv("STANLI_JIT_FORCE", "1");
+        test_setenv("STANLI_JIT_SYNC", "1");
+      } else {
+        test_unsetenv("STANLI_JIT_FORCE");
+        test_setenv("STANLI_DISABLE_JIT", "1");
+      }
+      r[jit] = run(c.name, c.src, c.data, c.q);
+    }
+    test_unsetenv("STANLI_DISABLE_JIT");
+    test_unsetenv("STANLI_JIT_FORCE");
+    test_unsetenv("STANLI_JIT_SYNC");
+    expect_true(c.name + ": engines give the same log density",
+                std::memcmp(&r[0].lp, &r[1].lp, sizeof(double)) == 0);
+    expect_true(c.name + ": engines give the same gradient",
+                r[0].grad.size() == r[1].grad.size() &&
+                    std::memcmp(r[0].grad.data(), r[1].grad.data(),
+                                r[0].grad.size() * sizeof(double)) == 0);
+  }
+}
+
+// A @grad function inside a @vjp primal takes no pullback of its own: the
+// @vjp pullback gives the derivative.
+void inside_vjp() {
+  const std::string model = std::string(kSquare) + R"(
+functions {
+  real h_vjp(real x, real y, real dy) { return dy * 7; }
+  @vjp(h_vjp)
+  real h(real x) { return sq(x) + 1; }
+}
+parameters { real theta; }
+model { target += h(theta); }
+)";
+  // Two functions blocks are not Stan: splice h into the first.
+  std::string src = model;
+  const size_t close = src.find("}\n\nfunctions {");
+  if (close != std::string::npos) src.erase(close, 15);
+  check("inside @vjp", run("inside_vjp", src, "{}", {0.5}), 1.25, {7});
+}
+
+// @vjp and @grad take one function name: any other form is refused when
+// the MIR is read, not ignored.
+void malformed_mir() {
+  const std::string mir = stanc("malformed", std::string(kSquare) + R"(
+parameters { real theta; }
+model { target += sq(theta); }
+)");
+  const auto edit = [&](const std::vector<std::string>& args,
+                        const std::string& name) {
+    mir::Program program = decode_program(mir);
+    for (mir::FunDef& g : program.fun_defs)
+      if (g.name == "sq") g.annotations = {{name, args}};
+    return portable_writer::write_v2(program);
+  };
+  for (const std::string name : {"vjp", "grad"}) {
+    for (const std::vector<std::string>& args :
+         {std::vector<std::string>{}, {"sq_vg", "sq_vg"}}) {
+      const std::string error =
+          error_of([&] { (void)compile_model(edit(args, name), DataMap{}); });
+      expect_contains(
+          "@" + name + " with " + std::to_string(args.size()) + " arguments",
+          error,
+          "@" + name + " takes exactly one function name, found " +
+              std::to_string(args.size()) + " arguments");
+    }
+  }
+  const std::string error = error_of(
+      [&] { (void)compile_model(edit({"absent"}, "grad"), DataMap{}); });
+  expect_contains("missing @grad function", error,
+                  "sq: no definition of its @grad function absent");
+}
+
+}  // namespace
+
+int main() {
+  const std::vector<void (*)()> cases = {
+      scalar,     arguments,         density,      readme_series,
+      rejects,    dead_accumulators, zero_adjoint, engines_match,
+      inside_vjp, malformed_mir};
+  for (auto c : cases) {
+    try {
+      c();
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "FAIL: %s\n", e.what());
+      ++failures;
+    }
+  }
+  return finish("test_grad_annotation");
+}

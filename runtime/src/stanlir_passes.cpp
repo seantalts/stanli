@@ -4525,6 +4525,10 @@ enum class ResultLiveness : uint8_t {
   // loop body updates them inside an If, and removes the If's dead results
   // before dead_code runs again.
   PerIfResult,
+  // As PerIfResult, and a For or While makes live only the Yield operands
+  // of the carried values that its live results or its body need. An
+  // analysis only (mark_unread_ops): no pass drops ops by it.
+  PerResult,
 };
 
 // Live values of the ops in `ops` (pre-order, with nested ops), given
@@ -4557,6 +4561,45 @@ void liveness(const Module& m, const vector<OpId>& ops,
         for (int k = 0; y && k < y->n_in && k < op.n_out; ++k)
           if (live_val[m.out(op, k).v]) mark(m.in(*y, k));
       }
+      return true;
+    }
+    if (results != ResultLiveness::PerResult ||
+        (op.law & (kForReverse | kLoopPushTrip)))
+      return false;
+    if (op.kind == OpKind::For && op.n_regions == 1) {
+      const Region& body = m.region(op, 0);
+      const std::optional<Op> y = yield_of(m, body);
+      const int n = op.n_out;
+      if (!y || y->n_in != n || (int)body.args.size() != n + 1 ||
+          op.n_in != n + 2)
+        return false;
+      mark(m.in(op, 0));
+      mark(m.in(op, 1));
+      for (int k = 0; k < n; ++k)
+        if (live_val[m.out(op, k).v] || live_val[body.args[(size_t)k + 1].v]) {
+          mark(m.in(*y, k));
+          mark(m.in(op, 2 + k));
+        }
+      return true;
+    }
+    if (op.kind == OpKind::While && op.n_regions == 2) {
+      const Region& before = m.region(op, 0);
+      const Region& after = m.region(op, 1);
+      const std::optional<Op> yb = yield_of(m, before);
+      const std::optional<Op> ya = yield_of(m, after);
+      const int nc = op.n_in, nf = op.n_out;
+      if (!yb || !ya || (int)before.args.size() != nc || ya->n_in != nc ||
+          (int)after.args.size() != nf || yb->n_in != nf + 1)
+        return false;
+      mark(m.in(*yb, 0));
+      for (int j = 0; j < nf; ++j)
+        if (live_val[m.out(op, j).v] || live_val[after.args[(size_t)j].v])
+          mark(m.in(*yb, j + 1));
+      for (int k = 0; k < nc; ++k)
+        if (live_val[before.args[(size_t)k].v]) {
+          mark(m.in(op, k));
+          mark(m.in(*ya, k));
+        }
       return true;
     }
     return false;
@@ -11981,16 +12024,46 @@ bool value_root(const Op& op) {
 
 }  // namespace
 
-int mark_unread_ops(Module& m, uint32_t fn_idx, bool forward_only) {
+int mark_unread_ops(Module& m, uint32_t fn_idx, bool forward_only,
+                    const GradValues* grad) {
   const FnInfo I = analyze(m, fn_idx);
   vector<uint8_t> live_op(m.num_ops(), 0), live_val(m.types.size(), 0);
   for (ValueId r : m.functions[fn_idx].results) live_val[r.v] = 1;
   liveness(m, I.ops, live_op, live_val, value_root);
+  // The ops that only @grad partials need: live from the partials, and not
+  // live from the roots and the @grad values, each loop-carried value and
+  // If result taken on its own (a partial accumulated in vg's loop is
+  // carried beside its value). Such an op is a derivative that nothing
+  // reads: it is not pinned, and its domain check does not pin it either,
+  // so the passes remove it.
+  vector<uint8_t> partial_only;
+  if (grad != nullptr && !grad->partials.empty()) {
+    vector<uint8_t> keep_op(m.num_ops(), 0), keep_val(m.types.size(), 0);
+    for (ValueId r : m.functions[fn_idx].results) keep_val[r.v] = 1;
+    for (ValueId v : grad->values) keep_val[v.v] = 1;
+    liveness(m, I.ops, keep_op, keep_val, value_root,
+             ResultLiveness::PerResult);
+    vector<uint8_t> partial_op(m.num_ops(), 0), partial_val(m.types.size(), 0);
+    for (ValueId v : grad->partials) partial_val[v.v] = 1;
+    liveness(
+        m, I.ops, partial_op, partial_val, [](const Op&) { return false; },
+        ResultLiveness::PerResult);
+    partial_only.assign(m.num_ops(), 0);
+    for (OpId oi : I.ops) {
+      const Op op = m.op(oi);
+      if (!partial_op[oi.v] || keep_op[oi.v] || is_control(op.kind) ||
+          op.kind == OpKind::Yield || (op.flags & kEffect))
+        continue;
+      partial_only[oi.v] = 1;
+      if (op.flags & kMayThrow) m.clear_op_flags(oi, kMayThrow);
+    }
+  }
   int marked = 0;
   for (OpId oi : I.ops) {
     const Op op = m.op(oi);
     if (live_op[oi.v] || op.kind == OpKind::Yield || is_control(op.kind))
       continue;
+    if (!partial_only.empty() && partial_only[oi.v]) continue;
     bool var = false;
     for (int k = 0; k < op.n_out; ++k)
       var = var || m.type(m.out(op, k)).has(kStaticVar);

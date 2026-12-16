@@ -92,8 +92,8 @@ guides for full language examples.
 - **A standard library written in Stan:** over 100 distributions and helpers
   live as 115 readable `.stanfunctions` files in
   [runtime/stdlib/](runtime/stdlib/README.md), and two [language extensions](#stan-language-extensions)
-  (`@vjp` custom derivatives and `@latent` annotations) are available to your
-  models too.
+  (`@vjp` and `@grad` custom derivatives and `@latent` annotations) are
+  available to your models too.
 - **Generated quantities & Stan functions:** Every CSV column CmdStan writes
   in CmdStan order, plus calling pure Stan functions directly from Python or
   C++.
@@ -108,7 +108,7 @@ guides for full language examples.
 ## Stan language extensions
 
 stanli compiles models with its own fork of `stanc3` (pinned in
-[deps/pins.env](deps/pins.env)). The fork adds two features that released
+[deps/pins.env](deps/pins.env)). The fork adds features that released
 Stan (stanc3 2.40) does not have. A model that uses them compiles only with
 stanli, not with CmdStan.
 
@@ -150,7 +150,48 @@ stanli, not with CmdStan.
   user `@vjp` function cannot be called inside an ODE or other solver
   callback.
 
-These two are changes to the Stan language. Laplace whitening itself is not:
+- **Value and gradient in one pass with `@grad(vg)`:** for a function `f`
+  that returns `real`, declare `f` without a body and write one function
+  `vg` that returns `f`'s value and its partial derivatives together, as a
+  tuple. `vg` takes the arguments of `f`. Its tuple holds the value first,
+  then the partial derivative with respect to each argument that is neither
+  data nor an integer, in order; a `vector` argument gets a `vector` of
+  partials. Use it when the value and the derivatives share most of their
+  work, such as a series or a loop that runs until it converges: `@vjp`
+  would run that loop once for the value and again in the reverse pass.
+
+  ```stan
+  tuple(real, real, real) log_series_vg(real x, real y) {
+    real v = 0;
+    real dx = 0;
+    real dy = 0;
+    int k = 0;
+    real term = 1;
+    while (k < 100 && abs(term) > 1e-16) {
+      k += 1;
+      term = (x / y)^k / k;
+      v += term;
+      dx += term * k / x;
+      dy -= term * k / y;
+    }
+    return (v, dx, dy);
+  }
+  @grad(log_series_vg)
+  real log_series(real x, real y);
+  ```
+
+  The value of `f` is the first element of `vg`'s tuple. stanli computes the
+  partials only for the arguments that are parameters at a call, and none in
+  generated quantities, so the work for the others is removed, loops
+  included. When the adjoint that reaches `f` is 0, every argument's adjoint
+  is 0, even if a partial is infinite or NaN. `vg` runs as the forward pass,
+  so it may reject its arguments. `f` can be a density (`_lpdf`, `_lpmf`),
+  but it cannot end in `_lp`, `_jacobian` or `_rng`, and its arguments must
+  be `int`, `real`, `vector`, `row_vector`, `matrix` or arrays of them.
+  Inside a solver callback, the gradient comes from differentiating the
+  value that `vg` computes, as the fork's C++ backend does everywhere.
+
+These are changes to the Stan language. Laplace whitening itself is not:
 it is an extra algorithm in the stanli runtime, like the samplers and
 optimizers listed above, and you can also give it the latent parameters by
 name (`latent=`) without any annotation.
