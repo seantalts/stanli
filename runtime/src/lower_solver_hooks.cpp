@@ -393,8 +393,6 @@ bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
   if (!spec->prog)
     refuse_callback("the ODE right-hand side " + spec->rhs_name,
                     spec->prog_why);
-  // The data arguments are the callback's constants now.
-  if (spec->prog->callback.n_xr == 0) spec->x_r.clear();
   // The generated derivative program, as emit_ode attaches it.
   if (spec->solver == OdeSpec::RK45 || spec->solver == OdeSpec::CKRK ||
       spec->solver == OdeSpec::BDF || spec->solver == OdeSpec::ADAMS) {

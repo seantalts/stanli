@@ -1879,6 +1879,19 @@ if(STANLI_EMBED_OBJECT)
     set_tests_properties(test_custom_vjp_jit PROPERTIES ENVIRONMENT
                          "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
   endif()
+  # The quadrature kernel: values, gradients and errors of integrate_1d and
+  # its variants, against Stan Math and closed forms, on the interpreter and
+  # the JIT.
+  stanli_add_test(test_quadrature)
+  stanli_embed_stanc(test_quadrature)
+  set_tests_properties(test_quadrature PROPERTIES ENVIRONMENT
+                       "STANLI_DISABLE_JIT=1")
+  if(STANLI_ENABLE_JIT)
+    add_test(NAME test_quadrature_jit COMMAND test_quadrature
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_quadrature_jit PROPERTIES ENVIRONMENT
+                         "STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
+  endif()
   # Lower-upper parameter bounds checked once at preparation, against the
   # same bounds checked on every gradient, on the interpreter and the JIT.
   stanli_add_test(test_constrain_constant_bounds)

@@ -2,6 +2,7 @@
 #ifndef STANLI_RHS_ARG_HPP
 #define STANLI_RHS_ARG_HPP
 
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -37,6 +38,17 @@ struct RhsArg {
   // they no longer travel in x_r.
   std::vector<double> reals;
 };
+
+// Whether the callback compiler binds a real data argument as constants.
+// It does when the call site knows every value and each is finite; a
+// non-finite datum keeps travelling in x_r, where the solver checks it as
+// Stan Math does.
+inline bool binds_as_constant(const RhsArg& a) {
+  if (a.is_param || a.is_int || a.reals.empty()) return false;
+  for (double x : a.reals)
+    if (!std::isfinite(x)) return false;
+  return true;
+}
 
 }  // namespace stanli
 
