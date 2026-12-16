@@ -855,9 +855,25 @@ struct FunDef {
   // their arguments: `@vjp(f_vjp)` is {"vjp", {"f_vjp"}}.
   std::vector<FunAnnotation> annotations;
   // The pullback that `@vjp(name)` names, or null without one.
-  const std::string* vjp_fn() const {
-    for (const FunAnnotation& a : annotations)
-      if (a.name == "vjp" && a.args.size() == 1) return &a.args[0];
+  const std::string* vjp_fn() const { return named_fn("vjp"); }
+  // The function that `@grad(name)` names, which returns f's value and its
+  // partial derivatives, or null without one.
+  const std::string* grad_fn() const { return named_fn("grad"); }
+
+ private:
+  // The one argument of the annotation `name`. Any other number of
+  // arguments is an error: stanc3 never writes one, and a form that the
+  // runtime does not know must not fall back to differentiating f's body.
+  const std::string* named_fn(std::string_view name) const {
+    for (const FunAnnotation& a : annotations) {
+      if (a.name != name) continue;
+      if (a.args.size() != 1)
+        throw std::runtime_error("function '" + this->name + "': @" +
+                                 std::string(name) +
+                                 " takes exactly one function name, found " +
+                                 std::to_string(a.args.size()) + " arguments");
+      return &a.args[0];
+    }
     return nullptr;
   }
 };

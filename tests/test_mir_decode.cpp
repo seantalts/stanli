@@ -1607,6 +1607,19 @@ void check_function_annotations() {
         "portable reader keeps function annotations and their arguments");
   check(f.vjp_fn() != nullptr && *f.vjp_fn() == "g_vjp",
         "vjp_fn names the @vjp pullback");
+  // @vjp and @grad name one function. Any other form is an error when the
+  // program is read, not an annotation that the runtime ignores.
+  for (const std::string name : {"vjp", "grad"})
+    for (const std::vector<std::string>& args :
+         {std::vector<std::string>{}, {"g_vjp", "g_vjp"}}) {
+      mir::Program bad = program;
+      bad.fun_defs[0].annotations = {{name, args}};
+      expect_error(
+          write_v2(bad),
+          "@" + name + " takes exactly one function name, found " +
+              std::to_string(args.size()) + " arguments",
+          "@" + name + " with " + std::to_string(args.size()) + " arguments");
+    }
   for (size_t i = 1; i < decoded.fun_defs.size(); ++i)
     check(decoded.fun_defs[i].annotations.empty(),
           "unannotated functions stay empty");

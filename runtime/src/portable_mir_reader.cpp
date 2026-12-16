@@ -641,6 +641,14 @@ FunDef read_fun(Reader& reader, WireVersion version) {
       annotation.args = read_strings(reader);
       return annotation;
     });
+  // @vjp and @grad take one function name; the accessors refuse any other
+  // form, here once for the whole program.
+  try {
+    (void)value.vjp_fn();
+    (void)value.grad_fn();
+  } catch (const std::runtime_error& e) {
+    reader.fail(e.what());
+  }
   return value;
 }
 
