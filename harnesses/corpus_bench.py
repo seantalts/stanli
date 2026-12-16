@@ -874,10 +874,7 @@ def spread_warning(name, record, max_spread=loaded_models.DEFAULT_MAX_SPREAD):
 def rerun_advice(output, events, records):
     """Which models to time again because of machine load or disagreeing rounds."""
     inputs = set(records)
-    try:
-        loads = loaded_models.measurement_loads(events, inputs)
-    except ValueError:  # no load average on this platform
-        loads = {}
+    loads = loaded_models.measurement_loads(events, inputs)
     loaded = loaded_models.above(loads, loaded_models.DEFAULT_MAX_LOAD)
     spread = {name for name, value in loaded_models.measurement_spreads(records.values(), inputs).items()
               if value > loaded_models.DEFAULT_MAX_SPREAD}

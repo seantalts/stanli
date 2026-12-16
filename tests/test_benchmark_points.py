@@ -283,6 +283,44 @@ class MergeTests(unittest.TestCase):
         del result["init_radius"]
         self.assertNotIn("init_radius", self.gen._entry(result))
 
+    def test_the_sampler_receives_the_init_radius_of_a_listed_model(self):
+        # The radius crosses a subprocess, so check each link: the worker's argv,
+        # the worker's parsing, and the options passed to the sampler.
+        import subprocess
+        calls = []
+
+        def run(argv, **_):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout='{"n_params": 1}\n', stderr="")
+
+        stan, data = self.files("probit")
+        with mock.patch.dict(self.gen.INIT_RADIUS, {"probit": 0.5}), \
+                mock.patch.object(self.gen.subprocess, "run", run):
+            self.gen._model_job("probit", stan, data, "lib", "probe", 7, 30, 40, 60, 10)
+            self.gen._model_job("other", stan, data, "lib", "probe", 7, 30, 40, 60, 10)
+        workers = [argv for argv in calls if "--worker" in argv]
+        self.assertEqual([argv[-1] for argv in workers], ["0.5", "2.0"])
+
+        received = []
+
+        class SamplingLib:
+            def __getattr__(self, name):
+                return lambda *args: 1 if name.startswith("stanli_n") or name == "stanli_wa_n_columns" else 0
+
+            def stanli_sample_multi_metric(self, handle, opts, *rest):
+                received.append(opts._obj.init_radius)
+                return 0
+
+        output = io.StringIO()
+        with mock.patch.object(self.gen, "_bind", lambda path: SamplingLib()), \
+                mock.patch.object(self.gen, "_model", lambda *args: None), \
+                mock.patch.object(sys, "argv", ["gen", *workers[0][2:]]), \
+                contextlib.redirect_stdout(output):
+            self.gen.main()
+        self.assertEqual(received, [0.5])
+        # The fake sampler takes no leapfrog steps, so the run stops before choosing points.
+        self.assertIn("did no work", json.loads(output.getvalue())["error"])
+
     def test_only_listed_models_change_the_init_radius(self):
         self.assertEqual(self.gen.DEFAULT_INIT_RADIUS, 2.0)
         self.assertTrue(all(0 <= radius < 2 for radius in self.gen.INIT_RADIUS.values()))

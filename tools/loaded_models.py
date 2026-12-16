@@ -9,14 +9,19 @@ for either of two reasons:
 - It was loaded: the 1-minute load average, recorded at the start of each of
   its measured commands (Stanli compile, gradient pairs and preparation), went
   above --max-load. Builds are left out: they run in parallel before any timing.
+  A command whose load average is null (the platform has none) gives no
+  evidence of load, so only the spread rule can list its model.
 - Its rounds disagree: for Stanli or for CmdStan, the slowest paired round took
   more than 1 + --max-spread times as long as the fastest. A round's time is
   the mean over the kept points, as in the summary. Both engines are checked so
-  that the choice of what to rerun does not favor either one.
+  that the choice of what to rerun does not favor either one. Any model whose
+  paired rounds all passed and were summarized is checked, even if a later step
+  such as the CmdStan build failed.
 """
 import argparse
 import copy
 import json
+import math
 from pathlib import Path
 import re
 import statistics
@@ -37,6 +42,8 @@ def measurement_loads(events, models):
         if not match or match["model"] not in models:
             continue
         load = event.get("load_average")
+        if load is None:  # the platform records no load average
+            continue
         if not isinstance(load, list) or not load or type(load[0]) not in (int, float):
             raise ValueError(f"No load average recorded for event {event.get('id')}")
         model = match["model"]
@@ -50,7 +57,14 @@ def above(loads, max_load):
 
 def _round_ns(result, kept):
     entries = {entry["point"]: entry for entry in result["points"]}
-    return statistics.fmean(entries[k]["elapsed_ns"] / entries[k]["iterations"] for k in kept)
+    times = []
+    for k in kept:
+        elapsed, iterations = entries[k].get("elapsed_ns"), entries[k].get("iterations")
+        if any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+               for value in (elapsed, iterations)):
+            raise ValueError(f"Invalid gradient timing at point {k}: {elapsed} ns, {iterations} iterations")
+        times.append(elapsed / iterations)
+    return statistics.fmean(times)
 
 
 def round_spreads(pairs):
@@ -65,10 +79,15 @@ def round_spreads(pairs):
 
 
 def record_spread(record):
-    """The larger of the two engines' round spreads, or None without two measured rounds."""
-    if record.get("status") != "ok":
+    """The larger of the two engines' round spreads, or None without two summarized rounds.
+
+    The harness writes paired_rounds into the row only after every round passed,
+    so a record whose later steps failed still has a spread.
+    """
+    pairs = record.get("gradients") or []
+    if (record.get("row") or {}).get("paired_rounds") != len(pairs):
         return None
-    spreads = round_spreads(record.get("gradients") or [])
+    spreads = round_spreads(pairs)
     return None if spreads is None else max(spreads.values())
 
 
@@ -142,12 +161,23 @@ def plan_substitutions(primary, primary_events, reruns, max_load, max_spread=Non
                              if suppliers[model] != primary["run_id"])
 
 
+def threshold(text):
+    """An argparse type for --max-load and --max-spread: a finite number above zero."""
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a finite number above zero: {text!r}")
+    return value
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("summary", type=Path)
-    parser.add_argument("--max-load", type=float, default=DEFAULT_MAX_LOAD)
-    parser.add_argument("--max-spread", type=float, default=DEFAULT_MAX_SPREAD)
+    parser.add_argument("--max-load", type=threshold, default=DEFAULT_MAX_LOAD)
+    parser.add_argument("--max-spread", type=threshold, default=DEFAULT_MAX_SPREAD)
     args = parser.parse_args(argv)
     run = Path(str(args.summary) + ".run")
     inputs = json.loads((run / "manifest.json").read_text())["identity"]["inputs"]
@@ -157,8 +187,9 @@ def main(argv=None):
     loaded = above(loads, args.max_load)
     spread = {model for model, value in spreads.items() if value > args.max_spread}
     print(",".join(sorted(loaded | spread)))
-    print(f"{len(loaded)} of {len(inputs)} models measured above load {args.max_load:g}; "
-          f"{len(spread)} with a round spread above {args.max_spread:.0%}"
+    report = (f"{len(loaded)} of {len(inputs)} models measured above load {args.max_load:g}; " if loads
+              else "No load average was recorded, so only the round spread counts; ")
+    print(report + f"{len(spread)} with a round spread above {args.max_spread:.0%}"
           + "".join(f"\n  {model}: rounds differ by {spreads[model]:.0%}" for model in sorted(spread)),
           file=sys.stderr)
 

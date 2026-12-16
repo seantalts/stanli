@@ -807,11 +807,15 @@ inputs, settings, toolchain and compiler hash again.
 A default run can also replace the models whose timings are not trustworthy.
 `tools/loaded_models.py` lists the models of a run for two reasons. The first
 is machine load: the 1-minute load average went above the threshold (default
-6) at the start of any Stanli compile, gradient or preparation command. The
+6) at the start of any Stanli compile, gradient or preparation command. On a
+platform without a load average, the harness records it as null. A null load
+is no evidence of load, so only the second rule can list such a model. The
 second is disagreeing rounds: for Stanli or for CmdStan, the slowest paired
 round took more than 1.25 times as long as the fastest (`--max-spread`,
 default 0.25). A round's time is its mean over the kept points, as in the
-summary. In the 0.37.0 run, the median spread was about 5% for both engines,
+summary. Every model whose paired rounds all passed is checked, even when a
+later step such as the CmdStan build failed. Both thresholds must be finite
+numbers above zero. In the 0.37.0 run, the median spread was about 5% for both engines,
 and nine of 404 models went above 25%. For example, `Rate_4_model`'s Stanli
 rounds took 137 to 190 ns, while a quiet repeat measured 105 ns. Both engines
 are checked, so the rule does not favor either one. `corpus_bench.py` prints
@@ -836,8 +840,10 @@ slower or failed. A model whose rerun was flagged again is noted in the
 report. A further `--rerun` may time only those models. `substitutions.json`
 records both thresholds and which run supplied each model, and each rerun is
 kept under `reruns/RUN_ID/`. `replaced-results.json.gz` keeps the first run's
-records of the replaced models. The renderer checks both rules again from the
-published events and records. A run published before the spread rule has no
+records of the replaced models. The renderer validates every record that it
+uses, including the replaced and rerun records: their run IDs, input hashes,
+timings and summaries. It then checks both rules again from the published
+events and records. A run published before the spread rule has no
 `max_spread` and is checked by load alone. Run each rerun once and publish
 what it measured.
 

@@ -15,7 +15,7 @@ import shutil
 import tempfile
 
 from corpus_table import render_catalog, render_gradient_catalog
-from loaded_models import DEFAULT_MAX_LOAD, DEFAULT_MAX_SPREAD, plan_substitutions
+from loaded_models import DEFAULT_MAX_LOAD, DEFAULT_MAX_SPREAD, plan_substitutions, threshold
 
 
 def _summary_lines(summary):
@@ -152,7 +152,7 @@ def publish_vectorized(output, stanli_run, cmdstan_runs):
     print(f"Published {len(combined['cmdstan_runs'])} vectorized comparisons to {output}")
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("summary", type=Path, nargs="?")
     parser.add_argument("output", type=Path, nargs="?")
@@ -163,11 +163,11 @@ def main():
     parser.add_argument("--cmdstan-run", type=Path, action="append", default=[])
     parser.add_argument("--rerun", type=Path, action="append", default=[],
                         help="a run of the primary run's flagged models (tools/loaded_models.py)")
-    parser.add_argument("--max-load", type=float,
+    parser.add_argument("--max-load", type=threshold,
                         help=f"load threshold for --rerun (default {DEFAULT_MAX_LOAD:g})")
-    parser.add_argument("--max-spread", type=float,
+    parser.add_argument("--max-spread", type=threshold,
                         help=f"round spread threshold for --rerun (default {DEFAULT_MAX_SPREAD:g})")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if (args.max_load is not None or args.max_spread is not None) and not args.rerun:
         parser.error("--max-load and --max-spread need --rerun")
     if args.vectorized:
