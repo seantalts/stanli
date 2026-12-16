@@ -3739,13 +3739,32 @@ void Lowerer::read_param(const mir::Stmt& s) {
   } else {
     std::vector<ValueId> ins{materialize(raw)};
     std::vector<int64_t> lens{pr.raw_len};
+    std::vector<Val> bounds;
     for (size_t k = 0; k < pr.args.size(); ++k) {
       const Val a = pr.args[k] ? to_real(expr(*pr.args[k]))
                                : known_scalar(pr.constants.at(k), false);
       ins.push_back(materialize(a));
       lens.push_back(a.scalar() ? 1 : a.len);
+      bounds.push_back(chunk_view(a));
     }
     const int64_t out_len = con.scalar() ? 1 : con.len;
+    // Data and literal bounds are the same on every gradient: check them
+    // and take log(ub - lb) once, here. chunk_view reads data vectors.
+    std::vector<double> log_diff;
+    if (pr.opcode == OP_CONSTRAIN_LU && bounds.size() == 2 && bounds[0].known &&
+        bounds[1].known &&
+        constant_lub_log_diff(bounds[0].kv.data(), (int64_t)bounds[0].kv.size(),
+                              bounds[1].kv.data(), (int64_t)bounds[1].kv.size(),
+                              out_len, &log_diff)) {
+      Val ld = known_scalar(log_diff[0], false);
+      if (log_diff.size() > 1) {
+        ld.kind = ViewKind::Vector;
+        ld.len = (int64_t)log_diff.size();
+        ld.kv = std::move(log_diff);
+      }
+      ins.push_back(materialize(ld));
+      lens.push_back(ld.scalar() ? 1 : ld.len);
+    }
     KernelSite site;
     if (!bind_kernel_site(pr.opcode, pr.variant, lens, out_len, pr.idata,
                           nullptr, &site))

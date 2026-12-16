@@ -6,6 +6,7 @@
 #include "oplist.hpp"
 #include <stanli/optable.hpp>
 #include <stanli/kernel_call.hpp>
+#include <stanli/pairwise_sum.hpp>
 
 #include <stan/math.hpp>
 #include <cfloat>
@@ -1865,6 +1866,213 @@ static void test_program_transform_paths() {
   for (const PathCase& c : cases) check_paths(c);
 }
 
+// Lower-upper bounds that are known when the model is prepared reach
+// OP_CONSTRAIN_LU as a fourth input, log(ub - lb) from constant_lub_log_diff,
+// and the kernel then skips the check and the log. The four-input call must
+// give the same bits as the three-input one: values, log Jacobian and every
+// adjoint, for one element and for more than kPairwiseBlock, with shared,
+// per-element and mixed bounds.
+struct ConstLuCall {
+  std::vector<double> out, x_adj, lb_adj, ub_adj;
+  double jac = 0.0;
+};
+
+static ConstLuCall call_const_lu(const std::vector<double>& x,
+                                 const std::vector<double>& lb,
+                                 const std::vector<double>& ub,
+                                 const std::vector<double>* log_diff) {
+  using namespace stanli;
+  const int64_t n = (int64_t)x.size();
+  const int64_t nl = (int64_t)lb.size(), nu = (int64_t)ub.size();
+  ConstLuCall r;
+  r.out.assign(n, 0.0);
+  r.x_adj.assign(n, 0.0);
+  r.lb_adj.assign(nl, 0.0);
+  r.ub_adj.assign(nu, 0.0);
+  std::vector<double> xv = x, lv = lb, uv = ub, scratch(n + 1, 0.0), dout(n);
+  std::vector<double> ld = log_diff ? *log_diff : std::vector<double>{};
+  for (int64_t i = 0; i < n; ++i) dout[i] = 0.75 + 0.125 * double(i % 5);
+  KernelCtx ctx;
+  ctx.n_in = log_diff ? 4 : 3;
+  ctx.in[0] = {xv.data(), n};
+  ctx.in[1] = {lv.data(), nl};
+  ctx.in[2] = {uv.data(), nu};
+  if (log_diff) ctx.in[3] = {ld.data(), (int64_t)ld.size()};
+  ctx.out = {r.out.data(), n};
+  ctx.out2 = {&r.jac, 1};
+  ctx.scratch = scratch.data();
+  const Kernel& k = *find_kernel(OP_CONSTRAIN_LU);
+  k.forward(ctx);
+  ctx.in_adj[0] = {r.x_adj.data(), n};
+  ctx.in_adj[1] = {r.lb_adj.data(), nl};
+  ctx.in_adj[2] = {r.ub_adj.data(), nu};
+  ctx.out_adj_vec = {dout.data(), n};
+  ctx.out2_adj = 1.0;
+  k.backward(ctx);
+  return r;
+}
+
+static void expect_same_vec(const std::string& what,
+                            const std::vector<double>& got,
+                            const std::vector<double>& want) {
+  expect_true(what + " size", got.size() == want.size());
+  for (size_t i = 0; i < got.size() && i < want.size(); ++i)
+    expect_eq(what + " " + std::to_string(i), got[i], want[i]);
+}
+
+static void const_lu_case(const std::string& name, const std::vector<double>& x,
+                          const std::vector<double>& lb,
+                          const std::vector<double>& ub) {
+  std::vector<double> log_diff;
+  const bool ok = stanli::constant_lub_log_diff(lb.data(), (int64_t)lb.size(),
+                                                ub.data(), (int64_t)ub.size(),
+                                                (int64_t)x.size(), &log_diff);
+  expect_true(name + ": bounds accepted", ok);
+  if (!ok) return;
+  const bool shared = lb.size() == 1 && ub.size() == 1;
+  expect_true(name + ": one log_diff per varying bound",
+              log_diff.size() == (shared ? 1 : x.size()));
+  const ConstLuCall want = call_const_lu(x, lb, ub, nullptr);
+  const ConstLuCall got = call_const_lu(x, lb, ub, &log_diff);
+  expect_same_vec(name + " value", got.out, want.out);
+  expect_eq(name + " jacobian", got.jac, want.jac);
+  expect_same_vec(name + " x adjoint", got.x_adj, want.x_adj);
+  expect_same_vec(name + " lb adjoint", got.lb_adj, want.lb_adj);
+  expect_same_vec(name + " ub adjoint", got.ub_adj, want.ub_adj);
+}
+
+// Both signs, zero of both signs, and both tails.
+static std::vector<double> bound_points(int64_t n) {
+  const double pool[] = {0.0,  -0.0, 0.7,   -0.7, 40.0,  -40.0, 3.5,
+                         -3.5, 1e-9, -1e-9, 12.0, -12.0, 0.25,  -0.25};
+  std::vector<double> x(n);
+  for (int64_t i = 0; i < n; ++i) x[i] = pool[i % 14];
+  return x;
+}
+
+static std::vector<double> ramp(int64_t n, double start, double step) {
+  std::vector<double> v(n);
+  for (int64_t i = 0; i < n; ++i) v[i] = start + step * double(i);
+  return v;
+}
+
+static void test_constant_lu_bounds() {
+  for (double x : {0.0, -0.0, 0.7, -0.7, 40.0, -40.0, 1e-9}) {
+    const std::string at =
+        " x=" + std::to_string(x) + (std::signbit(x) ? " (negative)" : "");
+    const_lu_case("const scalar (0, 1)" + at, {x}, {0.0}, {1.0});
+    const_lu_case("const scalar (-2.5, 2.5)" + at, {x}, {-2.5}, {2.5});
+    const_lu_case("const scalar (1e3, 1e3 + 1e-6)" + at, {x}, {1e3},
+                  {1e3 + 1e-6});
+    const_lu_case("const scalar (-1e308, 1e308)" + at, {x}, {-1e308}, {1e308});
+  }
+  for (int64_t n : {1, 3, 8, 9, 12, 40}) {
+    const std::string at = " n=" + std::to_string(n);
+    const auto x = bound_points(n);
+    const_lu_case("const shared" + at, x, {-1.5}, {2.0});
+    const_lu_case("const shared symmetric" + at, x, {-3.0}, {3.0});
+    const_lu_case("const per-element" + at, x, ramp(n, -2.0, 0.25),
+                  ramp(n, 1.0, 0.5));
+    const_lu_case("const shared lb, per-element ub" + at, x, {-1.0},
+                  ramp(n, 0.5, 0.125));
+    const_lu_case("const per-element lb, shared ub" + at, x,
+                  ramp(n, -4.0, 0.0625), {5.0});
+  }
+
+  // constant_lub_log_diff refuses every bound that the kernel would reject
+  // or send to its infinite-bound path.
+  constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  std::vector<double> out;
+  const auto accepts = [&](const std::vector<double>& lb,
+                           const std::vector<double>& ub, int64_t n) {
+    return stanli::constant_lub_log_diff(
+        lb.data(), (int64_t)lb.size(), ub.data(), (int64_t)ub.size(), n, &out);
+  };
+  expect_true("const lu accepts lb < ub", accepts({0.0}, {1.0}, 1));
+  expect_true("const lu refuses lb > ub", !accepts({1.0}, {0.0}, 1));
+  expect_true("const lu refuses lb == ub", !accepts({1.0}, {1.0}, 1));
+  expect_true("const lu refuses a NaN lb", !accepts({nan}, {1.0}, 1));
+  expect_true("const lu refuses a NaN ub", !accepts({0.0}, {nan}, 1));
+  expect_true("const lu refuses an infinite lb", !accepts({-inf}, {1.0}, 1));
+  expect_true("const lu refuses an infinite ub", !accepts({0.0}, {inf}, 1));
+  expect_true("const lu refuses no elements", !accepts({0.0}, {1.0}, 0));
+  expect_true("const lu refuses one bad element of three",
+              !accepts({0.0, 1.0, 2.0}, {1.0, 0.5, 3.0}, 3));
+  expect_true("const lu refuses one infinite element of three",
+              !accepts({0.0, -inf, 2.0}, {1.0, 0.5, 3.0}, 3));
+  expect_true("const lu refuses a bound of the wrong length",
+              !accepts({0.0, 1.0}, {2.0}, 3));
+  expect_true("const lu accepts per-element bounds",
+              accepts({0.0, 1.0, 2.0}, {1.0, 2.0, 3.0}, 3) && out.size() == 3);
+  expect_true("const lu accepts shared bounds over three elements",
+              accepts({0.0}, {1.0}, 3) && out.size() == 1);
+}
+
+// The one-sided and offset-multiplier transforms add a one-element sum
+// inline (bound::sum_terms). It must give pairwise_sum's bits, so 0.0 + x:
+// x = -0.0 gives a +0.0 log Jacobian.
+static void test_one_element_sums() {
+  using namespace stanli;
+  for (uint16_t opcode :
+       {OP_CONSTRAIN_LOWER, OP_CONSTRAIN_UPPER, OP_CONSTRAIN_OFFSET_MULT}) {
+    const bool om = opcode == OP_CONSTRAIN_OFFSET_MULT;
+    const std::string name = om                             ? "offset-mult"
+                             : opcode == OP_CONSTRAIN_LOWER ? "lower"
+                                                            : "upper";
+    for (int64_t n : {1, 3, 9, 40}) {
+      std::vector<double> x = bound_points(n), dout(n);
+      for (int64_t i = 0; i < n; ++i) dout[i] = 0.75 + 0.125 * double(i % 5);
+      // Offset 0.5 and multiplier 1.5, or one bound of 0.5.
+      std::vector<double> a = {0.5}, b = {1.5}, out(n), scratch(n + 1);
+      std::vector<double> x_adj(n, 0.0), a_adj(1, 0.0), b_adj(1, 0.0);
+      double jac = 0.0;
+      KernelCtx ctx;
+      ctx.n_in = om ? 3 : 2;
+      ctx.in[0] = {x.data(), n};
+      ctx.in[1] = {a.data(), 1};
+      ctx.in[2] = {b.data(), 1};
+      ctx.out = {out.data(), n};
+      ctx.out2 = {&jac, 1};
+      ctx.scratch = scratch.data();
+      const Kernel& k = *find_kernel(opcode);
+      k.forward(ctx);
+      ctx.in_adj[0] = {x_adj.data(), n};
+      ctx.in_adj[1] = {a_adj.data(), 1};
+      ctx.in_adj[2] = {b_adj.data(), 1};
+      ctx.out_adj_vec = {dout.data(), n};
+      ctx.out2_adj = 1.0;
+      k.backward(ctx);
+      const std::string at = name + " n=" + std::to_string(n);
+      if (!om) {
+        expect_eq(at + " jacobian", jac, pairwise_sum(x.data(), n));
+        // Both bounds take ret.adj straight through.
+        expect_eq(at + " shared bound adjoint", a_adj[0],
+                  pairwise_sum(dout.data(), n));
+      } else {
+        expect_eq(at + " shared offset adjoint", a_adj[0],
+                  pairwise_sum(dout.data(), n));
+        expect_eq(at + " shared multiplier adjoint", b_adj[0],
+                  pairwise_sum(0, n, [&](int64_t i) {
+                    return dout[i] * x[i];
+                  }) + 1.0 * (double)n / 1.5);
+      }
+    }
+  }
+  // n = 1 at x = -0.0: the sum is 0.0 + -0.0.
+  std::vector<double> x = {-0.0}, lb = {0.0}, out(1), scratch(2);
+  double jac = -1.0;
+  KernelCtx ctx;
+  ctx.n_in = 2;
+  ctx.in[0] = {x.data(), 1};
+  ctx.in[1] = {lb.data(), 1};
+  ctx.out = {out.data(), 1};
+  ctx.out2 = {&jac, 1};
+  ctx.scratch = scratch.data();
+  find_kernel(OP_CONSTRAIN_LOWER)->forward(ctx);
+  expect_eq("lower n=1 x=-0 jacobian is +0", jac, 0.0);
+}
+
 int main() {
   const double xs[3] = {0.3, -1.2, 2.0};
   const double x1[1] = {0.7};
@@ -2004,6 +2212,8 @@ int main() {
   test_program_transform_paths();
   test_structured_free_kernel();
   test_offset_multiplier_validation();
+  test_constant_lu_bounds();
+  test_one_element_sums();
   print_ulp_measure("test_transforms", "lu cases lp", lu_case_worst_lp,
                     kLuCaseLpUlp);
   print_ulp_measure("test_transforms", "lu cases gradient", lu_case_worst_grad,

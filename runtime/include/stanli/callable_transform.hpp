@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
+#include <vector>
 
 namespace stanli {
 
@@ -174,6 +175,18 @@ inline bool free_leaf_shape(CallableTransformKind kind, int64_t rows,
       return false;
   }
 }
+
+// The constant bounds of a lower-upper parameter read, checked once when the
+// model is prepared. When every bound is finite and lb < ub, *log_diff gets
+// log(ub - lb) as the transform computes it (once for shared bounds, else
+// per element) and the result is true; the read then passes *log_diff to
+// OP_CONSTRAIN_LU as a fourth input, and the kernel skips the check and the
+// log. Otherwise the result is false and the kernel checks the bounds on
+// every call, so invalid data fails with Stan's error at the same point.
+// Each bound has one value or n. Defined in runtime/kernels/constrain.cpp.
+bool constant_lub_log_diff(const double* lb, int64_t lb_len, const double* ub,
+                           int64_t ub_len, int64_t n,
+                           std::vector<double>* log_diff);
 
 }  // namespace stanli
 

@@ -57,6 +57,12 @@ struct Args {
   double* out = nullptr;
   double* jac = nullptr;
   double* scratch = nullptr;
+  // Lower-upper only. When set, the bounds are constant, finite and already
+  // checked (constant_lub_log_diff), and log_diff holds lu_log_diff of them:
+  // one value, or one per element. The transform then neither checks the
+  // bounds nor takes the log again.
+  const double* log_diff = nullptr;
+  int64_t log_diff_len = 0;
 };
 
 // The reverse pass of one call: the adjoints of the values and of the
@@ -94,6 +100,19 @@ inline bool has_inf(const Bound& b, int64_t n, double inf) {
   return false;
 }
 
+// pairwise_sum(0, n, term), with one element added inline: a scalar
+// parameter should not pay for the call. 0.0 + term(0) is what the sum
+// forms, so a -0.0 term still gives +0.0.
+template <typename Term>
+[[gnu::always_inline]] inline double sum_terms(int64_t n, const Term& term) {
+  if (n == 1) return 0.0 + term(0);
+  return pairwise_sum(0, n, term);
+}
+inline double sum_terms(const double* x, int64_t n) {
+  if (n == 1) return 0.0 + x[0];
+  return pairwise_sum(x, n);
+}
+
 // A bound's reverse lane. A per-element bound takes its own term; a shared
 // one collects the sum of all N.
 inline void add_bound_adj(double* adj, const Bound& b, const double* terms,
@@ -102,7 +121,7 @@ inline void add_bound_adj(double* adj, const Bound& b, const double* terms,
   if (b.varies())
     for (int64_t i = 0; i < n; ++i) adj[i] += terms[i];
   else
-    adj[0] += pairwise_sum(terms, n);
+    adj[0] += sum_terms(terms, n);
 }
 
 // A bound adjoint lands per element when the bound varies. A shared bound
@@ -176,7 +195,7 @@ inline void one_sided_forward(const Args& c) {
     exp_x[i] = std::exp(x[i]);
     c.out[i] = constrained(exp_x[i], b[i]);
   }
-  *c.jac = pairwise_sum(x, n);
+  *c.jac = sum_terms(x, n);
 }
 
 template <bool IsLower>
@@ -350,23 +369,28 @@ inline void lower_upper_forward(const Args& c) {
   const double* x = c.x;
   double* q = c.scratch;
   const Bound lb(c.a, c.a_len), ub(c.b, c.b_len);
-  check_lower_upper(lb, ub, n);
+  const bool checked = c.log_diff != nullptr;
+  if (!checked) check_lower_upper(lb, ub, n);
   if (n == 0) {
     *c.jac = 0.0;
     return;
   }
-  if (has_inf(lb, n, kNegInf) || has_inf(ub, n, kPosInf)) {
+  if (!checked && (has_inf(lb, n, kNegInf) || has_inf(ub, n, kPosInf))) {
     lower_upper_forward_inf(c, lb, ub);
     return;
   }
   // Shared bounds make log(diff) loop-invariant, and std::log is opaque
   // enough that only hoisting it by hand keeps a parameter block at one
-  // call rather than one per element.
+  // call rather than one per element. Constant bounds bring it precomputed.
   const bool varies = lb.varies() || ub.varies();
-  const double log_diff0 = varies ? 0.0 : lu_log_diff(lb[0], ub[0]);
+  double log_diff0 = 0.0;
+  const Bound pre(checked ? c.log_diff : &log_diff0,
+                  checked ? c.log_diff_len : 1);
+  if (!checked && !varies) log_diff0 = lu_log_diff(lb[0], ub[0]);
+  const bool per_element = !checked && varies;
   for (int64_t i = 0; i < n; ++i) q[i] = std::exp(-std::abs(x[i]));
-  *c.jac = pairwise_sum(0, n, [&](int64_t i) {
-    return lu_jacobian(varies ? lu_log_diff(lb[i], ub[i]) : log_diff0, x[i],
+  *c.jac = sum_terms(n, [&](int64_t i) {
+    return lu_jacobian(per_element ? lu_log_diff(lb[i], ub[i]) : pre[i], x[i],
                        q[i]);
   });
   for (int64_t i = 0; i < n; ++i) {
@@ -380,7 +404,8 @@ inline void lower_upper_backward(const Args& c, const Adjoints& d) {
   const double* q = c.scratch;
   const double* dout = d.dout;
   const Bound lb(c.a, c.a_len), ub(c.b, c.b_len);
-  if (has_inf(lb, n, kNegInf) || has_inf(ub, n, kPosInf)) {
+  if (c.log_diff == nullptr &&
+      (has_inf(lb, n, kNegInf) || has_inf(ub, n, kPosInf))) {
     lower_upper_backward_inf(c, d, lb, ub);
     return;
   }
@@ -411,18 +436,16 @@ inline void lower_upper_backward(const Args& c, const Adjoints& d) {
     const double nd = static_cast<double>(n);
     const double one_over_diff = finite_diff0 ? 1.0 / diff0 : 0.5 / half0;
     if (d.a)
-      d.a[0] +=
-          pairwise_sum(0, n,
-                       [&](int64_t i) {
-                         return dout[i] * lu_side(x[i], q[i]).one_minus_il;
-                       }) +
-          -one_over_diff * d.jac_adj * nd;
+      d.a[0] += sum_terms(n,
+                          [&](int64_t i) {
+                            return dout[i] * lu_side(x[i], q[i]).one_minus_il;
+                          }) +
+                -one_over_diff * d.jac_adj * nd;
     if (d.b)
-      d.b[0] += pairwise_sum(0, n,
-                             [&](int64_t i) {
-                               return dout[i] * lu_side(x[i], q[i]).il;
-                             }) +
-                one_over_diff * d.jac_adj * nd;
+      d.b[0] +=
+          sum_terms(
+              n, [&](int64_t i) { return dout[i] * lu_side(x[i], q[i]).il; }) +
+          one_over_diff * d.jac_adj * nd;
     return;
   }
   // A diff that varies denies that fold: the overloads that take at least
@@ -445,7 +468,7 @@ inline void lower_upper_backward(const Args& c, const Adjoints& d) {
     if ((is_lb ? lb : ub).varies())
       for (int64_t i = 0; i < n; ++i) adj[i] += term(i);
     else
-      adj[0] += pairwise_sum(0, n, term);
+      adj[0] += sum_terms(n, term);
   }
 }
 
@@ -485,7 +508,7 @@ inline void offset_multiplier_backward(const Args& c, const Adjoints& d) {
     if (mu_v)
       for (int64_t i = 0; i < n; ++i) d.a[i] += dout[i];
     else
-      d.a[0] += pairwise_sum(dout, n);
+      d.a[0] += sum_terms(dout, n);
   }
   if (d.b) {
     if (sg_v) {
@@ -498,7 +521,7 @@ inline void offset_multiplier_backward(const Args& c, const Adjoints& d) {
         d.b[i] += d.jac_adj / sg[i];
       }
     } else {
-      d.b[0] += pairwise_sum(0, n, [&](int64_t i) { return dout[i] * x[i]; }) +
+      d.b[0] += sum_terms(n, [&](int64_t i) { return dout[i] * x[i]; }) +
                 d.jac_adj * (double)n / sg[0];
     }
   }
