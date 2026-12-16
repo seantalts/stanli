@@ -1,81 +1,17 @@
+// Closed-form double kernels from Stan Math's library: determinant,
+// log_determinant_spd, chol2inv, the trace forms, norms, distance,
+// log_mix, the CSR products, hmm_hidden_state_prob and quantile.
+// register_library_kernels() registers these, gaussian_dlm_obs (dlm_obs.cpp),
+// hmm_marginal (hmm_marginal.cpp) and the library functions on a nested var
+// tape (library_special.cpp, library_matrix_exp.cpp, library_qr.cpp,
+// library_spectral.cpp, library_ginv.cpp).
 #include "dlm_obs.hpp"
 #include "hmm_marginal.hpp"
 
-#include <stanli/builtin_registry.hpp>
-#include <stanli/stanlir_model_runner.hpp>
-#include <stanli/legacy.hpp>
-#include <stanli/optable.hpp>
-#include <stanli/packet.hpp>
-
-#include <stan/math.hpp>
-
-#include <algorithm>
-#include <cmath>
-#include <limits>
-#include <tuple>
-#include <type_traits>
-#include <vector>
+#include "library_fns_impl.hpp"
 
 namespace stanli {
-void register_kernel(uint16_t opcode, Kernel k);
-
 namespace {
-
-using stan::math::var;
-
-template <typename S>
-using Vec = Eigen::Matrix<S, -1, 1>;
-template <typename S>
-using Mat = Eigen::Matrix<S, -1, -1>;
-template <typename S>
-using MapMat = Eigen::Map<Mat<S>>;
-using CMapVec = Eigen::Map<const Vec<double>>;
-using MapVec = Eigen::Map<Vec<double>>;
-using CMapMat = Eigen::Map<const Mat<double>>;
-
-template <typename S>
-std::vector<Vec<S>> load_inputs(const KernelCtx& ctx) {
-  std::vector<Vec<S>> xs(ctx.n_in);
-  for (int k = 0; k < ctx.n_in; ++k) {
-    xs[k].resize(ctx.in[k].len);
-    for (int64_t i = 0; i < ctx.in[k].len; ++i) xs[k](i) = ctx.in[k].data[i];
-  }
-  return xs;
-}
-
-template <typename R>
-void store_output(KernelCtx& ctx, const R& result) {
-  if constexpr (std::is_arithmetic_v<R> || std::is_same_v<R, var>) {
-    ctx.out.data[0] = stan::math::value_of(result);
-  } else {
-    const Eigen::MatrixXd v = stan::math::value_of(result);
-    for (Eigen::Index c = 0, k = 0; c < v.cols(); ++c)
-      for (Eigen::Index r = 0; r < v.rows(); ++r, ++k)
-        ctx.out.data[k] = v(r, c);
-  }
-}
-
-template <typename Op>
-void library_fwd(KernelCtx& ctx) {
-  auto xs = load_inputs<double>(ctx);
-  store_output(ctx, Op::template call<double>(ctx, xs));
-}
-
-template <typename Op>
-void library_bwd(KernelCtx& ctx) {
-  nary_bwd(ctx, [&ctx](auto& xs) { return Op::template call<var>(ctx, xs); });
-}
-
-template <typename Op>
-void register_library(uint16_t opcode) {
-  register_kernel(opcode, Kernel{library_fwd<Op>, library_bwd<Op>, nullptr});
-}
-
-template <typename S>
-MapMat<S> matrix_at(std::vector<Vec<S>>& xs, size_t k, int64_t rows,
-                    int64_t cols) {
-  return MapMat<S>(xs[k].data(), rows, cols);
-}
 
 // ---- pure-double matrix & vector kernels ----------------------------------
 
@@ -434,95 +370,6 @@ void csr_to_dense_bwd(KernelCtx& ctx) {
   }
 }
 
-// ---- remaining Stan Math library kernels ----------------------------------
-
-struct GeneralizedInverseOp {
-  template <typename S>
-  static auto call(const KernelCtx& ctx, std::vector<Vec<S>>& xs) {
-    return stan::math::generalized_inverse(
-        matrix_at(xs, 0, ctx.idata[0], ctx.idata[1]));
-  }
-};
-struct QrQOp {
-  template <typename S>
-  static Mat<S> call(const KernelCtx& ctx, std::vector<Vec<S>>& xs) {
-    return stan::math::qr_Q(matrix_at(xs, 0, ctx.idata[0], ctx.idata[1]));
-  }
-};
-struct QrROp {
-  template <typename S>
-  static Mat<S> call(const KernelCtx& ctx, std::vector<Vec<S>>& xs) {
-    return stan::math::qr_R(matrix_at(xs, 0, ctx.idata[0], ctx.idata[1]));
-  }
-};
-struct QrThinQOp {
-  template <typename S>
-  static Mat<S> call(const KernelCtx& ctx, std::vector<Vec<S>>& xs) {
-    return stan::math::qr_thin_Q(matrix_at(xs, 0, ctx.idata[0], ctx.idata[1]));
-  }
-};
-struct QrThinROp {
-  template <typename S>
-  static Mat<S> call(const KernelCtx& ctx, std::vector<Vec<S>>& xs) {
-    return stan::math::qr_thin_R(matrix_at(xs, 0, ctx.idata[0], ctx.idata[1]));
-  }
-};
-struct MatrixPowerOp {
-  template <typename S>
-  static auto call(const KernelCtx& ctx, std::vector<Vec<S>>& xs) {
-    const int64_t n = ctx.idata[0];
-    const int power = static_cast<int>(stan::math::value_of(xs[1](0)));
-    return stan::math::matrix_power(matrix_at(xs, 0, n, n), power);
-  }
-};
-struct MatrixExpMultiplyOp {
-  template <typename S>
-  static auto call(const KernelCtx& ctx, std::vector<Vec<S>>& xs) {
-    return stan::math::matrix_exp_multiply(
-        matrix_at(xs, 0, ctx.idata[0], ctx.idata[1]),
-        matrix_at(xs, 1, ctx.idata[2], ctx.idata[3]));
-  }
-};
-struct ScaleMatrixExpMultiplyOp {
-  template <typename S>
-  static Mat<S> call(const KernelCtx& ctx, std::vector<Vec<S>>& xs) {
-    return stan::math::scale_matrix_exp_multiply(
-        xs[0](0), matrix_at(xs, 1, ctx.idata[0], ctx.idata[1]),
-        matrix_at(xs, 2, ctx.idata[2], ctx.idata[3]));
-  }
-};
-struct IncBetaOp {
-  template <typename S>
-  static S call(const KernelCtx&, std::vector<Vec<S>>& xs) {
-    return stan::math::inc_beta(xs[0](0), xs[1](0), xs[2](0));
-  }
-};
-struct InvIncBetaOp {
-  template <typename S>
-  static S call(const KernelCtx&, std::vector<Vec<S>>& xs) {
-    return stan::math::inv_inc_beta(xs[0](0), xs[1](0), xs[2](0));
-  }
-};
-struct Hypergeometric2F1Op {
-  template <typename S>
-  static S call(const KernelCtx&, std::vector<Vec<S>>& xs) {
-    return stan::math::hypergeometric_2F1(xs[0](0), xs[1](0), xs[2](0),
-                                          xs[3](0));
-  }
-};
-struct Hypergeometric3F2Op {
-  template <typename S>
-  static S call(const KernelCtx&, std::vector<Vec<S>>& xs) {
-    return stan::math::hypergeometric_3F2(xs[0], xs[1], xs[2](0));
-  }
-};
-struct HypergeometricPFqOp {
-  template <typename S>
-  static S call(const KernelCtx&, std::vector<Vec<S>>& xs) {
-    return stan::math::hypergeometric_pFq(xs[0], xs[1], xs[2](0));
-  }
-};
-
 void quantile_fwd(KernelCtx& ctx) {
   const std::vector<double> samples(ctx.in[0].data,
                                     ctx.in[0].data + ctx.in[0].len);
@@ -537,79 +384,6 @@ void quantile_fwd(KernelCtx& ctx) {
   std::copy(result.begin(), result.end(), ctx.out.data);
 }
 void quantile_bwd(KernelCtx&) {}
-
-// A function returning a tuple of matrices and vectors writes each result
-// column-major after the one before it. Forward and backward call Stan
-// Math's tuple-returning function, so the results share one factorization
-// and its reverse pass, as they do in CmdStan.
-template <typename Tuple, typename F>
-void for_each_part(Tuple&& parts, F&& f) {
-  int64_t offset = 0;
-  std::apply(
-      [&](auto&&... part) { ((f(part, offset), offset += part.size()), ...); },
-      std::forward<Tuple>(parts));
-}
-
-template <typename Op>
-void packed_fwd(KernelCtx& ctx) {
-  const auto store = [&ctx](const auto& parts) {
-    for_each_part(parts, [&ctx](const auto& part, int64_t offset) {
-      const Eigen::MatrixXd v = stan::math::value_of(part);
-      std::copy(v.data(), v.data() + v.size(), ctx.out.data + offset);
-    });
-  };
-  auto xs = load_inputs<double>(ctx);
-  store(Op::template call<double>(ctx, xs));
-}
-
-template <typename Op>
-void packed_bwd(KernelCtx& ctx) {
-  if (ctx.in_adj[0].data == nullptr) return;
-  stan::math::nested_rev_autodiff nested;
-  auto xs = load_inputs<var>(ctx);
-  const auto parts = Op::template call<var>(ctx, xs);
-  var j = 0;
-  for_each_part(parts, [&](const auto& part, int64_t offset) {
-    const Eigen::Map<const Eigen::MatrixXd> seed(ctx.out_adj_vec.data + offset,
-                                                 part.rows(), part.cols());
-    j += stan::math::sum(stan::math::elt_multiply(part, seed));
-  });
-  stan::math::grad(j.vi_);
-  for (int64_t i = 0; i < ctx.in[0].len; ++i)
-    ctx.in_adj[0].data[i] += xs[0](i).adj();
-}
-
-template <typename Op>
-void register_packed(uint16_t opcode) {
-  register_kernel(opcode, Kernel{packed_fwd<Op>, packed_bwd<Op>, nullptr});
-}
-
-struct QrOp {
-  template <typename S>
-  static auto call(const KernelCtx& ctx, std::vector<Vec<S>>& xs) {
-    return stan::math::qr(matrix_at(xs, 0, ctx.idata[0], ctx.idata[1]));
-  }
-};
-struct QrThinOp {
-  template <typename S>
-  static auto call(const KernelCtx& ctx, std::vector<Vec<S>>& xs) {
-    return stan::math::qr_thin(matrix_at(xs, 0, ctx.idata[0], ctx.idata[1]));
-  }
-};
-struct EigendecomposeSymOp {
-  template <typename S>
-  static auto call(const KernelCtx& ctx, std::vector<Vec<S>>& xs) {
-    const Mat<S> m = matrix_at(xs, 0, ctx.idata[0], ctx.idata[1]);
-    return stan::math::eigendecompose_sym(m);
-  }
-};
-struct SvdOp {
-  template <typename S>
-  static auto call(const KernelCtx& ctx, std::vector<Vec<S>>& xs) {
-    const Mat<S> m = matrix_at(xs, 0, ctx.idata[0], ctx.idata[1]);
-    return stan::math::svd(m);
-  }
-};
 
 }  // namespace
 
@@ -631,33 +405,21 @@ void register_library_kernels() {
   register_kernel(OP_NORM1, Kernel{norm1_fwd, norm1_bwd, nullptr});
   register_kernel(OP_NORM2, Kernel{norm2_fwd, norm2_bwd, nullptr});
   register_kernel(OP_DISTANCE, Kernel{distance_fwd, distance_bwd, nullptr});
-  register_library<IncBetaOp>(OP_INC_BETA);
-  register_library<InvIncBetaOp>(OP_INV_INC_BETA);
-  register_library<Hypergeometric2F1Op>(OP_HYPERGEOMETRIC_2F1);
-  register_library<Hypergeometric3F2Op>(OP_HYPERGEOMETRIC_3F2);
-  register_library<HypergeometricPFqOp>(OP_HYPERGEOMETRIC_PFQ);
   register_kernel(OP_DETERMINANT,
                   Kernel{determinant_fwd, determinant_bwd, nullptr});
   register_kernel(OP_LOG_DETERMINANT_SPD,
                   Kernel{log_det_spd_fwd, log_det_spd_bwd, nullptr});
   register_kernel(OP_CHOL2INV, Kernel{chol2inv_fwd, chol2inv_bwd, nullptr});
-  register_library<GeneralizedInverseOp>(OP_GENERALIZED_INVERSE);
-  register_library<QrQOp>(OP_QR_Q);
-  register_library<QrROp>(OP_QR_R);
-  register_library<QrThinQOp>(OP_QR_THIN_Q);
-  register_library<QrThinROp>(OP_QR_THIN_R);
-  register_packed<QrOp>(OP_QR);
-  register_packed<QrThinOp>(OP_QR_THIN);
-  register_packed<EigendecomposeSymOp>(OP_EIGENDECOMPOSE_SYM);
-  register_packed<SvdOp>(OP_SVD);
-  register_library<MatrixPowerOp>(OP_MATRIX_POWER);
   register_kernel(OP_TRACE_QUAD_FORM,
                   Kernel{trace_quad_form_fwd, trace_quad_form_bwd, nullptr});
   register_kernel(
       OP_TRACE_GEN_QUAD_FORM,
       Kernel{trace_gen_quad_form_fwd, trace_gen_quad_form_bwd, nullptr});
-  register_library<MatrixExpMultiplyOp>(OP_MATRIX_EXP_MULTIPLY);
-  register_library<ScaleMatrixExpMultiplyOp>(OP_SCALE_MATRIX_EXP_MULTIPLY);
+  register_library_special_kernels();
+  register_library_matrix_exp_kernels();
+  register_library_qr_kernels();
+  register_library_spectral_kernels();
+  register_library_ginv_kernels();
 }
 
 }  // namespace stanli

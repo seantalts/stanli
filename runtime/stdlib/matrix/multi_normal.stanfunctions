@@ -19,7 +19,7 @@
 // finite form takes neither branch.
 //
 // A call with one y and one mu runs a C++ kernel instead
-// (runtime/kernels/matrix_fns.cpp), which ran faster than this form on the
+// (runtime/kernels/matrix_mvn.cpp), which ran faster than this form on the
 // benchmark models that make such calls.
 real multi_normal_lpdf(array[] vector y, vector mu, matrix Sigma) {
   if (!(rows(Sigma) > 0))

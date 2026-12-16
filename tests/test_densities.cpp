@@ -3033,7 +3033,7 @@ int main() {
   // neg_binomial_2_{lcdf,lccdf}. The recorder cannot evaluate these at all
   // -- they do arithmetic on the autodiff scalar rather than going through
   // stan-math's partials propagator -- so the kernel binds every argument
-  // as var on a nested tape (matrix_fns.cpp). The reference below binds
+  // as var on a nested tape (matrix_tail_cdf.cpp). The reference below binds
   // every argument as var too, so this is same-activity and bitwise: no
   // tolerance, and no evaluation-order divergence to bound.
   {

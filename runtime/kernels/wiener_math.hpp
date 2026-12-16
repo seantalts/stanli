@@ -22,8 +22,8 @@
 // subdivides until it reaches max_eval. Here the loop tests the running
 // error and value.
 //
-// Everything has internal linkage: matrix_fns.cpp is compiled twice on x86-64
-// Linux (baseline and AVX2), and the two copies must not be merged.
+// Everything has internal linkage: matrix_wiener.cpp is compiled twice on
+// x86-64 Linux (baseline and AVX2), and the two copies must not be merged.
 #ifndef STANLI_KERNELS_WIENER_MATH_HPP
 #define STANLI_KERNELS_WIENER_MATH_HPP
 

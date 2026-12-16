@@ -217,8 +217,10 @@ stanli draws a sharp boundary between **distributions (in Stan)** and
   stay as pure-double C++ kernels under [`runtime/kernels/`](../runtime/kernels/)—
   with canonical **Apple Accelerate BLAS/LAPACK** dispatch enabled by default
   on Apple silicon for selected dense kernels
-  ([`matrix_fns.cpp`](../runtime/kernels/matrix_fns.cpp),
-  [`matrix_solve.cpp`](../runtime/kernels/matrix_solve.cpp))—alongside fused
+  ([`matrix_product.cpp`](../runtime/kernels/matrix_product.cpp),
+  [`matrix_factor.cpp`](../runtime/kernels/matrix_factor.cpp),
+  [`matrix_mvn.cpp`](../runtime/kernels/matrix_mvn.cpp),
+  [`matrix_normal_glm.cpp`](../runtime/kernels/matrix_normal_glm.cpp))—alongside fused
   GLM kernels ([`fused_glm_gather.cpp`](../runtime/kernels/fused_glm_gather.cpp),
   [`glm_kernels.cpp`](../runtime/kernels/glm_kernels.cpp)), a recording-scalar
   path ([`recorder.hpp`](../runtime/include/stanli/recorder.hpp)), and a

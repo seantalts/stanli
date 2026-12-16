@@ -154,7 +154,7 @@ backward() -> gradient
 
 ### Dense BLAS, ODEs, and the sampler
 
-- **Apple Accelerate dispatch (`dense_blas.cpp`, `matrix_fns.cpp`).** On macOS
+- **Apple Accelerate dispatch (`dense_blas.cpp` and the `matrix_*.cpp` kernels).** On macOS
   with `STANLI_ACCELERATE=ON` (default on Apple silicon, macOS 15+ where
   `BLASSetThreading` is available), six canonical dense kernels (matrix
   product, data matrix-vector product, Cholesky factor,
@@ -194,7 +194,7 @@ backward() -> gradient
 | [`runtime/src/stanlir_model_runner.cpp`](../runtime/src/stanlir_model_runner.cpp), [`stanlir_runner.cpp`](../runtime/src/stanlir_runner.cpp), [`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp), [`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp), [`stanlir_wasm_emit.cpp`](../runtime/src/stanlir_wasm_emit.cpp) | `Executor`, `StanLirRunner`, flat `VmFunc` bytecode interpreter, Cranelift JIT bridge, browser WASM emitter. |
 | [`rust/stanli_jit/`](../rust/stanli_jit/README.md) | Cranelift native JIT crate (`slr1.rs`, `slr1_gen.rs`, `lib.rs`). |
 | [`runtime/stdlib/`](../runtime/stdlib/README.md) | Stan-authored stdlib functions (`.stanfunctions`), `@vjp` pullbacks, and generated MIR/kernel tables. |
-| [`runtime/kernels/`](../runtime/kernels/), [`runtime/src/dense_blas.cpp`](../runtime/src/dense_blas.cpp) | Precompiled C++ kernels (`densities.cpp`, `elementwise.cpp`, `constrain.cpp`, `matrix_fns.cpp`, `library_fns.cpp`, `probability_fns.cpp`, `ode.cpp`, etc.) and Accelerate BLAS/LAPACK dispatch. |
+| [`runtime/kernels/`](../runtime/kernels/), [`runtime/src/dense_blas.cpp`](../runtime/src/dense_blas.cpp) | Precompiled C++ kernels (`densities.cpp`, `elementwise.cpp`, `constrain.cpp`, `matrix_fns.cpp` and its `matrix_*.cpp` pieces, `library_fns.cpp` and its `library_*.cpp` pieces, `probability_fns.cpp`, `ode.cpp`, etc.) and Accelerate BLAS/LAPACK dispatch. |
 | [`runtime/src/reduce_sum.cpp`](../runtime/src/reduce_sum.cpp), [`stanlir_parfor.cpp`](../runtime/src/stanlir_parfor.cpp), [`row_kernel.cpp`](../runtime/src/row_kernel.cpp), [`whiten.cpp`](../runtime/src/whiten.cpp) | Deterministic within-chain parallelism (`reduce_sum`, `ParFor`, row-separable kernels) and Laplace whitening. |
 | [`runtime/src/nuts.cpp`](../runtime/src/nuts.cpp), [`algorithms.cpp`](../runtime/src/algorithms.cpp), [`rng_draw.cpp`](../runtime/src/rng_draw.cpp) | NUTS sampler, Laplace/ADVI/Pathfinder/fixed_param services, shared RNG draws. |
 | [`runtime/src/capi.cpp`](../runtime/src/capi.cpp), [`python/`](../python/), [`r/`](../r/), [`js/`](../js/), [`web/`](../web/) | Stable C ABI, Python ctypes package, R package (`r/src/stanli_capi.h` mirrors `capi.h`), npm package, and browser demo. |

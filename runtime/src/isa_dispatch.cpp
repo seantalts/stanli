@@ -1,14 +1,16 @@
 // Runtime choice between the baseline and AVX2 copies of the dense-matrix
-// kernels (matrix_fns.cpp, matrix_solve.cpp). Built only with
+// kernels (STANLI_MATRIX_KERNELS in CMakeLists.txt). Built only with
 // -DSTANLI_AVX2_KERNELS=ON, and compiled with the baseline flags: nothing in
 // this file may need more than x86-64.
 //
 // The kernels exist twice. The baseline copy is the normal translation unit
-// with its entry points renamed *_base. The AVX2 copy is the same source built
-// with -march=x86-64-v3 inside its own Eigen namespace (-DEigen=EigenAvx2),
-// because Eigen's templates have the same mangled names under both targets but
-// different packet sizes and blocking, and the linker would otherwise keep one
-// copy of each and silently mix them. See
+// with its entry points renamed *_base. The entry points that one kernel file
+// calls in another are in a namespace that each copy names differently
+// (STANLI_KERNEL_ISA, runtime/kernels/kernel_isa.hpp). The AVX2 copy is the
+// same source built with -march=x86-64-v3 inside its own Eigen namespace
+// (-DEigen=EigenAvx2), because Eigen's templates have the same mangled names
+// under both targets but different packet sizes and blocking, and the linker
+// would otherwise keep one copy of each and silently mix them. See
 // notes/performance/2026-10-05-avx2-kernel-dispatch.md.
 //
 // The default is the baseline copy, so results do not change. STANLI_ISA=avx2

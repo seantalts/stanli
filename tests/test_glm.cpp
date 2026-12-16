@@ -568,7 +568,7 @@ static void check_tail_glms() {
   check_tail_glm("ord glm propto", OP_ORDERED_LOGISTIC_GLM_LPMF, true, cat,
                  rows, cols, cols, cats - 1);
   // 40 observations, enough that the kernel takes its exps and log1ps from
-  // block_spans.hpp (kOrderedSpanMin in matrix_fns.cpp).
+  // block_spans.hpp (kOrderedSpanMin in matrix_ordered.cpp).
   const int long_rows = 40;
   std::vector<int> cat_long;
   for (int i = 0; i < long_rows; ++i) cat_long.push_back(1 + (i % cats));

@@ -4,7 +4,7 @@
 // `phi / (phi + mu)`; none of that goes through stan-math's partials
 // propagator, and `rvar` has no operators, so listing them beside the
 // generated cdfs is a compile error rather than a wrong answer. They get
-// the nested var tape instead, in matrix_fns.cpp.
+// the nested var tape instead, in matrix_tail_cdf.cpp.
 //
 // Both the vectorized and the scalar form of every one, because the
 // kernel binds a length-1 slot as a scalar rather than a one-element
