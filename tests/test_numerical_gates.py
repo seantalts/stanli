@@ -112,6 +112,7 @@ class NumericalGatesRegistryTest(unittest.TestCase):
                 "kronecker_gp": (1e-9, True),
                 "stanguide_ode_adjoint": (1e-9, True),
                 "examplemodels_gp_fit_multi_output": (3e-7, True),
+                "cm_ddm": (2.5e-7, True),
                 "nn_rbm1bJ100": (1e-8, False),
                 "epinow2_estimate_secondary": (2e-7, False),
             },
@@ -121,6 +122,7 @@ class NumericalGatesRegistryTest(unittest.TestCase):
             {
                 "kronecker_gp": ((1, 2), 4.0 * 8.2e-3),
                 "stanguide_ode_adjoint": ((1, 2, 5), 0.0),
+                "cm_ddm": ((0, 1, 2, 3, 4, 5, 6, 8), 0.0),
             },
         )
 

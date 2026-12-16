@@ -161,6 +161,36 @@ EXCEPTIONS: dict[str, ModelException] = {
             "2.4e-15 moves the arm64 log density by up to 1.1e-8 and the "
             "gradient by up to 6.2e-7."),
     ),
+    "cm_ddm": ModelException(
+        bench_gate=Gate(2.5e-7, lp_only=True, reason=(
+            "wiener_lpdf with sw and st0 at precision 1e-3 is an adaptive integral, which "
+            "stanli stops within its tolerance where CmdStan runs it to its evaluation cap "
+            "(see the mismatch). Over the benchmark points the log density agrees to 6.3e-8 "
+            "(scaled) on macOS arm64 and Linux x86-64 alike, and the limit is 4x that; "
+            "gradients through the partial of sw differ by order 1 wherever st0 > y - t0, "
+            "where CmdStan's is wrong")),
+        mismatch=Mismatch(
+            (0, 1, 2, 3, 4, 5, 6, 8),
+            "wiener_lpdf(..., 1e-3) with sw and st0 integrates numerically. The pinned Stan "
+            "Math's hcubature never tests its running error, so every integral that "
+            "subdivides runs to the 6000-evaluation cap; stanli's stops once within the "
+            "tolerance (runtime/kernels/wiener_math.hpp). At point 0 that moves lp and the "
+            "gradient by up to 2.2e-6 (scaled). At points 1 and 2, st0 is about 1 s, longer "
+            "than many decision times, and there Stan Math integrates the partial of sw over "
+            "the whole range of st0, past the end of the density's support, where it is 0. On one "
+            "observation it gets -1/sw = -2.06; stanli gets 30.77, as a finite difference "
+            "does. That moves the gradients of Intercept_bias and Intercept_sigmabias by up "
+            "to 157%. Point 0 measured 2.18e-6 on Linux x86-64 too, so the 4x rule needs "
+            "no floor",
+        ),
+        corpus_note=(
+            "wiener_lpdf with sw and st0 integrates numerically. stanli stops each integral "
+            "once it is within the requested precision (1e-3 here); the pinned Stan Math runs "
+            "every integral that subdivides to its 6000-evaluation cap. At points 1 and 2 st0 "
+            "is longer than many decision times, and there CmdStan's partial of sw is wrong: "
+            "it integrates past the end of the density's support. stanli's agrees with a "
+            "finite difference."),
+    ),
     "nn_rbm1bJ100": ModelException(
         bench_gate=Gate(1e-8, lp_only=False, reason=(
             "at the fixed points each gradient entry is a sum over 60,000 rows that cancel: after "

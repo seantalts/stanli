@@ -34,7 +34,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -151,6 +153,19 @@ double hcubature(const F& integrand, const ParsTuple& pars, const int dim,
 
 // ---- the classic four-parameter density ----------------------------------
 
+// std::cos in a call that the compiler cannot inline. When one function calls
+// both sin(x) and cos(x), Clang on Apple arm64 merges them into one call to
+// __sincos_stret, whose sine can differ from sin(x) by 1 or 2 ULP. The value
+// must use the same sin(x) as Stan Math, with or without the gradient.
+#if defined(_MSC_VER) && !defined(__clang__)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+double cos_apart_from_sin(double x) {
+  return std::cos(x);
+}
+
 // Partials are written in argument order: y, alpha, tau, beta, delta.
 // Returns the log density; the caller checks the arguments first, as Stan
 // Math does (y > tau > 0, alpha > 0, 0 <= beta <= 1, all finite).
@@ -196,8 +211,8 @@ double wiener4_lpdf(double y, double alpha, double tau, double beta,
   } else {
     ks = 2.0;
   }
-  // d tmp / dx and d tmp / d(1 - beta).
-  double tmp_x = 0, tmp_u = 0;
+  // d tmp / dx and d tmp / d(1 - beta), and the sum whose log is taken.
+  double tmp_x = 0, tmp_u = 0, series = 0;
   if (ks < kl) {
     // Small t: S = sum_k z_k exp(-z_k^2 / 2x), z_k = (1 - beta) + 2k, and
     // tmp = log S - log(sqrt(2 pi)) - 1.5 log x.
@@ -219,6 +234,7 @@ double wiener4_lpdf(double y, double alpha, double tau, double beta,
       tmp_u = s_u / tmp;
       tmp_x = s_x / (2.0 * x * x) / tmp - 1.5 / x;
     }
+    series = tmp;
     tmp = std::log(tmp) - LOG_TWO_OVER_TWO_PLUS_LOG_SQRT_PI - 1.5 * log_x;
   } else {
     // Large t: L = sum_k k exp(-k^2 pi^2 x / 2) sin(k pi (1 - beta)), and
@@ -228,16 +244,18 @@ double wiener4_lpdf(double y, double alpha, double tau, double beta,
     for (double k = 1; k <= K; ++k) {
       const double e = std::exp(-(k * k) * (SQUARE_PI_OVER_TWO * x));
       const double arg = k * pi() * one_minus_beta;
-      tmp += k * e * std::sin(arg);
+      const double sin_arg = std::sin(arg);
+      tmp += k * e * sin_arg;
       if constexpr (Grad) {
-        l_x += k * k * k * e * std::sin(arg);
-        l_u += k * k * e * std::cos(arg);
+        l_x += k * k * k * e * sin_arg;
+        l_u += k * k * e * cos_apart_from_sin(arg);
       }
     }
     if constexpr (Grad) {
       tmp_x = -SQUARE_PI_OVER_TWO * l_x / tmp;
       tmp_u = pi() * l_u / tmp;
     }
+    series = tmp;
     tmp = std::log(tmp) + TWO_TIMES_LOG_SQRT_PI;
   }
   const double lp = delta * alpha * one_minus_beta -
@@ -251,6 +269,13 @@ double wiener4_lpdf(double y, double alpha, double tau, double beta,
     grad[2] = -d_y;
     grad[3] = -delta * alpha - tmp_u;
     grad[4] = alpha * one_minus_beta - delta * (y - tau);
+    // Stan Math's tape divides the adjoint by the sum at log(). Where the sum
+    // is subnormal, that quotient can overflow, and the tape then gives NaN
+    // or infinite partials where these are finite. Return NaN, so that the
+    // caller takes the taped path and gets Stan Math's partials.
+    if (!(series >= std::numeric_limits<double>::min()))
+      for (int k = 0; k < 5; ++k)
+        grad[k] = std::numeric_limits<double>::quiet_NaN();
   }
   return lp;
 }
@@ -299,9 +324,19 @@ struct FixedCubature {
   }
 };
 
-// wiener7_integrate from wiener_full_lpdf.hpp, on `cubature`.
+// The integrand's weight in wiener7_integrate: 1, as in Stan Math.
+struct Unweighted {
+  template <typename X>
+  double operator()(const X&) const {
+    return 1.0;
+  }
+};
+
+// wiener7_integrate from wiener_full_lpdf.hpp, on `cubature`, with the
+// integrand multiplied by weight(x) at the point x of the unit box.
 template <GradientCalc GradSW, GradientCalc GradW7 = GradientCalc::OFF,
-          typename Cubature, typename Wiener7FunctorT, typename... TArgs>
+          typename Weight = Unweighted, typename Cubature,
+          typename Wiener7FunctorT, typename... TArgs>
 double wiener7_integrate(const Cubature& cubature, int site,
                          const Wiener7FunctorT& wiener7_functor,
                          double hcubature_err, TArgs&&... args) {
@@ -317,8 +352,14 @@ double wiener7_integrate(const Cubature& cubature, int site,
           const auto new_t0 = t0 + st0 * x_vec[(sw_val != 0) ? 1 : 0];
           if (y - new_t0 <= 0) return 0.0;
           const auto new_w = w + sw_val * (x_vec[0] - 0.5);
-          return double(stan::math::internal::conditionally_grad_sw<GradSW>(
-              wiener7_functor, y - new_t0, a, v, new_w, sv, sw, log_error));
+          const double value =
+              double(stan::math::internal::conditionally_grad_sw<GradSW>(
+                  wiener7_functor, y - new_t0, a, v, new_w, sv, sw, log_error));
+          if constexpr (std::is_same_v<Weight, Unweighted>) {
+            return value;
+          } else {
+            return Weight{}(x_vec, sw_val != 0) * value;
+          }
         },
         integration_args...);
   };
@@ -326,6 +367,43 @@ double wiener7_integrate(const Cubature& cubature, int site,
                                                        GradientCalc::ON>(
       functor, hcubature_err, args...);
 }
+
+// Weights for the partials of sw and st0 in the coordinates of the unit box
+// (x[0] for w when sw != 0, the last x for t0). The density is
+//   p = integral of p5(y - t0 - st0 x_t, w + sw (x_w - 1/2)) over the box,
+// so
+//   dp/dsw  = integral of (x_w - 1/2) dp5/dw,
+//   dp/dst0 = integral of -x_t dp5/dy.
+// (Where y < t0 + st0 the box is clipped at p5 = 0, so the moving edge adds
+// nothing.)
+struct SwWeight {
+  template <typename X>
+  double operator()(const X& x, bool) const {
+    return x[0] - 0.5;
+  }
+};
+struct St0Weight {
+  template <typename X>
+  double operator()(const X& x, bool has_sw) const {
+    return -x[has_sw ? 1 : 0];
+  }
+};
+
+// Below these values of sw and st0, their partials are integrated with the
+// weights above. From these values up, they take Stan Math's formulas, which
+// differentiate the limits of the integral. For st0 that is
+//   d log p / d st0 = -1 / st0 + p(t0 + st0) / (st0 p):
+// two terms of order 1 / st0 that cancel to the partial, so the error of
+// the two integrals is multiplied by 1 / st0 (by 1 / sw for sw). At
+// st0 = 1e-10 Stan Math gives 2.4392 for 2.4674, and at sw = 1e-10 it is
+// off by up to 0.03. Measured against a reference integrated to 1e-2 of the
+// tolerance on five lanes, with the other variability 0 or 0.1, Stan
+// Math's formulas are off by at most 2.3e-7 at 0.01 (2.3e-6 at 0.001,
+// precision 1e-4), and the weighted integrals by at most 5.7e-8 at any
+// value from 0.001 to 0.3. The conformance points (sw = 0.1, st0 = 0.05)
+// stay on Stan Math's formulas, and so give its result bitwise.
+constexpr double kSmallSw = 0.01;
+constexpr double kSmallSt0 = 0.01;
 
 // One observation of wiener_lpdf(y | a, t0, w, v, sv, sw, st0, precision)
 // with sw != 0 or st0 != 0 (the caller sends the others to the
@@ -413,7 +491,18 @@ double wiener7_lpdf_lane(const double* arg, double precision, unsigned active,
                     return smi::wiener5_grad_sv<GradientCalc::ON>(args...);
                   }) /
         density;
-  if (is_active(kSw) && sw_value != 0) {
+  if (is_active(kSw) && sw_value != 0 && sw_value < kSmallSw) {
+    grad[kSw] =
+        wiener7_integrate<GradientCalc::OFF, GradientCalc::ON, SwWeight>(
+            cubature, kSw,
+            [](auto&&... args) {
+              return smi::wiener5_grad_w<GradientCalc::ON>(args...);
+            },
+            hcubature_err, params, dim, xmin, xmax,
+            maximal_evaluations_hcubature, absolute_error_hcubature,
+            relative_error_hcubature / 2) /
+        density;
+  } else if (is_active(kSw) && sw_value != 0) {
     double derivative;
     if (st0_value == 0) {
       derivative = smi::estimate_with_err_check<6, 0, GradientCalc::OFF,
@@ -422,10 +511,15 @@ double wiener7_lpdf_lane(const double* arg, double precision, unsigned active,
           hcubature_err, y_value - t0_value, a_value, v_value, w_value,
           sv_value, sw_value, log_error_absolute - LOG_TWO);
     } else {
+      // One dimension, nondecision time. Stan Math integrates it over
+      // [0, 1], past the support when y < t0 + st0: then the integrand is
+      // zero at every node that lies above xmax[1].
+      const Eigen::VectorXd tmin = Eigen::VectorXd::Zero(1);
+      const Eigen::VectorXd tmax = Eigen::VectorXd::Constant(1, xmax[1]);
       derivative = wiener7_integrate<GradientCalc::ON, GradientCalc::OFF>(
           cubature, kSw,
           [](auto&&... args) { return smi::wiener7_grad_sw(args...); },
-          hcubature_err, params, 1, xmin, xmax, maximal_evaluations_hcubature,
+          hcubature_err, params, 1, tmin, tmax, maximal_evaluations_hcubature,
           absolute_error_hcubature, relative_error_hcubature / 2);
     }
     grad[kSw] = derivative / density - 1.0 / sw_value;
@@ -433,6 +527,17 @@ double wiener7_lpdf_lane(const double* arg, double precision, unsigned active,
   if (is_active(kSt0) && st0_value != 0) {
     if (y_value - (t0_value + st0_value) <= 0) {
       grad[kSt0] = -1 / st0_value;
+    } else if (st0_value < kSmallSt0) {
+      grad[kSt0] =
+          wiener7_integrate<GradientCalc::OFF, GradientCalc::OFF, St0Weight>(
+              cubature, kSt0,
+              [](auto&&... args) {
+                return smi::wiener5_grad_t<GradientCalc::ON>(args...);
+              },
+              hcubature_err, params, dim, xmin, xmax,
+              maximal_evaluations_hcubature, absolute_error_hcubature,
+              relative_error_hcubature / 2) /
+          density;
     } else {
       const double t0_st0 = t0_value + st0_value;
       double f;

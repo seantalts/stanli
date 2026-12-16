@@ -309,14 +309,18 @@ static void test_full_lane() {
     const Lane& l = kLanes[i];
     const std::string tag = "lane " + std::to_string(i);
     // With Stan Math's hcubature the lane is Stan Math's density.
+    // Except sw's partial when st0 reaches past y - t0: Stan Math integrates
+    // it over [0, 1] in time, past the support, and the lane stops at it.
     double up[8], tape[8];
     w::CubatureStats up_stats;
     const double up_lp = w::wiener7_lpdf_lane(l.data(), l[8], 0xffu, up,
                                               UpstreamCubature{&up_stats});
     expect_eq(tag + " upstream cubature: value", up_lp, full_tape(l, tape));
+    const bool clipped = l[6] != 0 && l[7] > l[0] - l[2];
     for (int k = 0; k < 8; ++k)
-      expect_eq(tag + " upstream cubature: partial " + std::to_string(k), up[k],
-                tape[k]);
+      if (!(clipped && k == w::kSw))
+        expect_eq(tag + " upstream cubature: partial " + std::to_string(k),
+                  up[k], tape[k]);
 
     // The fixed one: within `precision` of a converged reference, in log p
     // and in every partial (relative to the larger of the partial and 1).
@@ -375,6 +379,93 @@ static void test_full_lane() {
             w::wiener7_lpdf_lane(kConformance.data(), 1e-5, 0xffu, got), up_lp);
   for (int k = 0; k < 8; ++k)
     expect_eq("conformance lane partial " + std::to_string(k), got[k], up[k]);
+}
+
+// The partials of sw and st0 where Stan Math's formulas lose accuracy.
+static void test_full_lane_small_variability() {
+  const auto lane = [](const Lane& l, double* g, auto cubature) {
+    return w::wiener7_lpdf_lane(l.data(), l[8], 0xffu, g, cubature);
+  };
+  // st0 near 0. Stan Math subtracts two integrals of order 1 / st0; at
+  // st0 = 1e-10 with sw = 0.8 that gave 2.4392 for 2.4674. As st0 goes to
+  // 0, d log p / d st0 goes to -(1/2) d log p / dy.
+  for (const Lane& l :
+       {Lane{2.2, 1, 0.2, 0.5, 0, 0, 0.8, 1e-10, 1e-4},
+        Lane{2.2, 1, 0.2, 0.5, 0, 0, 0, 1e-10, 1e-4},
+        Lane{0.9, 1.6, 0.25, 0.4, -1.2, 0.6, 0.3, 1e-7, 1e-3}}) {
+    double g[8];
+    lane(l, g, w::FixedCubature{});
+    char tag[96];
+    std::snprintf(tag, sizeof tag, "small st0 %g (sw %g)", l[7], l[6]);
+    expect_true(std::string(tag) + ": partial of st0 near -(1/2) partial of y",
+                std::fabs(g[w::kSt0] + 0.5 * g[w::kY]) <= l[8]);
+    std::printf("%s: d/d st0 %.9g, -(1/2) d/dy %.9g\n", tag, g[w::kSt0],
+                -0.5 * g[w::kY]);
+  }
+  // The analytic value at the first lane (Codex's reference).
+  double g[8];
+  lane({2.2, 1, 0.2, 0.5, 0, 0, 0.8, 1e-10, 1e-4}, g, w::FixedCubature{});
+  expect_true("small st0: analytic value 2.4674011",
+              std::fabs(g[w::kSt0] - 2.4674011) <= 1e-6);
+
+  // sw near 0. The density is even in sw about 0, so its partial is
+  // c sw + d sw^3: at sw = 1e-10 far inside precision, and its ratio to sw
+  // is c. At sw = 0.01 (Stan Math's formula) the ratio is c + d 1e-4, which
+  // is up to 6e-5 from c on these lanes. Stan Math's formula left errors up
+  // to 0.03 at sw = 1e-10.
+  for (const Lane& l :
+       {Lane{2.2, 1, 0.2, 0.5, 0, 0, 1e-10, 0, 1e-4},
+        Lane{2.2, 1, 0.2, 0.5, 0, 0, 1e-10, 0.1, 1e-4},
+        Lane{0.9, 1.6, 0.25, 0.4, -1.2, 0.6, 1e-10, 0.1, 1e-3},
+        Lane{0.9, 1.6, 0.25, 0.4, -1.2, 0.6, 1e-6, 0.3, 1e-3}}) {
+    Lane wide = l;
+    wide[w::kSw] = 0.01;
+    double got[8], at_wide[8];
+    lane(l, got, w::FixedCubature{});
+    lane(wide, at_wide, w::FixedCubature{});
+    const double slope = got[w::kSw] / l[w::kSw];
+    const double wide_slope = at_wide[w::kSw] / wide[w::kSw];
+    char tag[96];
+    std::snprintf(tag, sizeof tag, "small sw %g (st0 %g)", l[6], l[7]);
+    expect_true(std::string(tag) + ": partial of sw / sw as at sw = 0.01",
+                std::fabs(slope - wide_slope) <= 2e-4);
+    std::printf("%s: d/d sw / sw %.9g, at sw = 0.01 %.9g\n", tag, slope,
+                wide_slope);
+  }
+
+  // On both sides of the switch between the two formulas, the partials
+  // agree to well within precision.
+  for (int k : {w::kSw, w::kSt0}) {
+    const double at = k == w::kSw ? w::kSmallSw : w::kSmallSt0;
+    Lane below{0.9, 1.6, 0.25, 0.4, -1.2, 0.6, 0.3, 0.2, 1e-5};
+    below[k] = at * (1 - 1e-12);
+    Lane above = below;
+    above[k] = at;
+    double gb[8], ga[8];
+    lane(below, gb, w::FixedCubature{});
+    lane(above, ga, w::FixedCubature{});
+    const std::string tag = std::string("switch at ") +
+                            (k == w::kSw ? "sw" : "st0") + ": partials agree";
+    expect_true(tag, std::fabs(gb[k] - ga[k]) <= 0.1 * below[8]);
+    std::printf("%s: %.12g and %.12g\n", tag.c_str(), gb[k], ga[k]);
+  }
+
+  // sw's partial when st0 reaches far past y - t0: the support in time
+  // ends at 0.001 of the box, below the first Gauss-Kronrod node on
+  // [0, 1] (0.00427), where Stan Math's integral is 0 and the partial -2.
+  {
+    const Lane l{1.2, 1, 0.2, 0.5, 0, 0, 0.5, 1000, 1e-4};
+    double got[8], tight[8], tape[8];
+    lane(l, got, w::FixedCubature{});
+    lane(l, tight, TightCubature{});
+    full_tape(l, tape);
+    expect_true("clipped st0: partial of sw within precision",
+                std::fabs(got[w::kSw] - tight[w::kSw]) <= l[8]);
+    expect_true("clipped st0: partial of sw near 0.003568",
+                std::fabs(got[w::kSw] - 0.003568) <= 1e-5);
+    std::printf("clipped st0: d/d sw %.9g (Stan Math %.9g)\n", got[w::kSw],
+                tape[w::kSw]);
+  }
 }
 
 // ---- the kernels ----------------------------------------------------------
@@ -451,6 +542,38 @@ static void test_classic_kernel() {
       }
     }
   }
+  // The kernel, built optimized, with every partial: Stan Math's value
+  // bitwise. This file builds at -O0, where Clang does not merge sin and cos
+  // into one call; the kernel builds at -O3, where Clang on Apple arm64 did,
+  // and the value then differed from Stan Math's by 1 or 2 ULP on these 9 of
+  // the 40,000 random points.
+  for (const Classic& c : std::vector<Classic>{
+           {1.3553868926117203, 1.0690000943283031, 0.12782699924530466,
+            0.79416378743526839, -3.3755780546111804},
+           {0.24385842305958583, 0.29685603413797362, 0.10911407182985852,
+            0.79809828740919964, -1.0090814909261292},
+           {0.51883388043544054, 0.30935772189491917, 0.3964785919849475,
+            0.76071412876261379, -1.0628989508842537},
+           {0.96790275142658366, 0.36598190104604333, 0.51114921402828717,
+            0.75891267423678066, 4.4560110478421748},
+           {1.4911582745656884, 1.0921344971356974, 0.10109751268100915,
+            0.85766126072507765, 0.75593233532337578},
+           {10.57033784467159, 2.9757672906864254, 0.52177479419767969,
+            0.75905341585853492, -0.32811886709655802},
+           {1.131604905189223, 0.8151267054859338, 0.36453705156895505,
+            0.76056822189080142, -0.40610109931872351},
+           {0.38958514052714222, 0.30170968435871803, 0.29014422061535394,
+            0.75352539301068477, 4.8385877836700004},
+           {0.86587798979873665, 0.65527472859146818, 0.28835637299035022,
+            0.80674618533373244, -0.32234589997120899}}) {
+    const auto r =
+        run_one_op(OP_WIENER_LPDF, {{c.y}, {c.a}, {c.t}, {c.b}, {c.d}},
+                   std::vector<bool>(5, true), {},
+                   stanli::DensityMode::all_active(5).byte());
+    double tape[5];
+    expect_eq("classic kernel value with partials, large-time series", r.value,
+              classic_tape(c, tape));
+  }
   // Data only under propto: no term, but the arguments are still checked.
   const auto data_only =
       run_one_op(OP_WIENER_LPDF, {{1.45}, {1.15}, {0.15}, {0.40}, {0.05}},
@@ -458,39 +581,83 @@ static void test_classic_kernel() {
                  stanli::DensityMode{0, false, true}.byte());
   expect_eq("classic kernel propto data only", data_only.value, 0.0);
 
-  // Stan Math's checks and messages, through the taped fallback.
+  // Stan Math's checks and messages, through the taped fallback. Where
+  // several elements are invalid, Stan Math checks one argument over every
+  // element before the next argument, so the message names the first
+  // argument in that order, not the first element. Data only under propto,
+  // the kernel still evaluates, and Stan Math still checks.
   const std::vector<std::vector<V>> invalid{
       {{0.1}, {1.15}, {0.15}, {0.40}, {0.05}},          // y <= tau
       {{1.45}, {-1.0}, {0.15}, {0.40}, {0.05}},         // alpha < 0
       {{1.45}, {1.15}, {0.15}, {1.5}, {0.05}},          // beta > 1
       {{1.45, 1.2}, {1.15}, {0.15}, {0.40}, {NAN}},     // drift NaN
       {{1.45, 1.2}, {1.15, -2.0}, {0.15}, {0.4}, {0}},  // alpha[2] < 0
+      // beta[1] > 1 and alpha[2] < 0: alpha is checked first.
+      {{1.45, 1.2}, {1.15, -2.0}, {0.15}, {1.5, 0.4}, {0}},
+      // drift[1] NaN, tau[2] < 0 and beta[2] < 0: tau is checked first.
+      {{1.45, 1.2}, {1.15}, {0.15, -0.1}, {0.4, -0.2}, {NAN, 0}},
   };
   for (size_t i = 0; i < invalid.size(); ++i) {
     const auto& vals = invalid[i];
-    const std::string got = error_of([&] {
-      run_one_op(OP_WIENER_LPDF, vals, std::vector<bool>(5, true), {},
-                 stanli::DensityMode::all_active(5).byte());
-    });
+    size_t n = 1;
+    for (const V& x : vals) n = std::max(n, x.size());
     std::vector<Eigen::VectorXd> e;
     for (const V& x : vals)
-      e.push_back(Eigen::Map<const Eigen::VectorXd>(x.data(), x.size()));
-    const std::string want = error_of([&] {
-      if (vals[0].size() == 1)
-        stan::math::wiener_lpdf<false>(vals[0][0], vals[1][0], vals[2][0],
-                                       vals[3][0], vals[4][0]);
-      else
-        stan::math::wiener_lpdf<false>(
-            e[0],
-            vals[1].size() == 1 ? Eigen::VectorXd::Constant(2, vals[1][0])
-                                : e[1],
-            Eigen::VectorXd::Constant(2, vals[2][0]),
-            Eigen::VectorXd::Constant(2, vals[3][0]),
-            Eigen::VectorXd::Constant(2, vals[4][0]));
-    });
-    expect_true("classic kernel error " + std::to_string(i) + ": '" + got +
-                    "' vs '" + want + "'",
-                !want.empty() && got.find(want) != std::string::npos);
+      e.push_back(x.size() == 1
+                      ? Eigen::VectorXd(
+                            Eigen::VectorXd::Constant((Eigen::Index)n, x[0]))
+                      : Eigen::VectorXd(Eigen::Map<const Eigen::VectorXd>(
+                            x.data(), (Eigen::Index)x.size())));
+    for (bool propto : {false, true}) {
+      const std::string got = error_of([&] {
+        run_one_op(OP_WIENER_LPDF, vals, std::vector<bool>(5, !propto), {},
+                   propto ? stanli::DensityMode{0, false, true}.byte()
+                          : stanli::DensityMode::all_active(5).byte());
+      });
+      const std::string want = error_of([&] {
+        if (n == 1 && propto)
+          stan::math::wiener_lpdf<true>(vals[0][0], vals[1][0], vals[2][0],
+                                        vals[3][0], vals[4][0]);
+        else if (n == 1)
+          stan::math::wiener_lpdf<false>(vals[0][0], vals[1][0], vals[2][0],
+                                         vals[3][0], vals[4][0]);
+        else if (propto)
+          stan::math::wiener_lpdf<true>(e[0], e[1], e[2], e[3], e[4]);
+        else
+          stan::math::wiener_lpdf<false>(e[0], e[1], e[2], e[3], e[4]);
+      });
+      expect_true("classic kernel error " + std::to_string(i) +
+                      (propto ? " propto data only" : "") + ": '" + got +
+                      "' vs '" + want + "'",
+                  !want.empty() && got.find(want) != std::string::npos);
+    }
+  }
+  // The series sum is subnormal (exp(-720) at y - tau = 1/5760): the value
+  // is finite, but the tape's log() divides by the sum and gives NaN for
+  // the partial of y. The kernel takes the taped path and agrees.
+  {
+    const Classic c{1 + 1.0 / 5760, 1, 1, 0.5, 0};
+    double g[5];
+    w::wiener4_lpdf<true>(c.y, c.a, c.t, c.b, c.d, g);
+    expect_true("classic subnormal sum: NaN partials send it to the tape",
+                std::isnan(g[0]));
+    for (unsigned active : {0x1fu, 0x01u}) {
+      std::vector<bool> params;
+      for (int k = 0; k < 5; ++k) params.push_back((active >> k) & 1u);
+      const auto r = run_one_op(
+          OP_WIENER_LPDF, {{c.y}, {c.a}, {c.t}, {c.b}, {c.d}}, params, {},
+          stanli::DensityMode{(uint8_t)active, false, false}.byte());
+      double tape[5];
+      const double want = classic_tape(c, tape);
+      expect_eq("classic subnormal sum value", r.value, want);
+      expect_true("classic subnormal sum: the tape's partial of y is NaN",
+                  std::isnan(tape[0]));
+      for (int k = 0, j = 0; k < 5; ++k)
+        if ((active >> k) & 1u)
+          expect_eq_or_both_nan(
+              "classic subnormal sum partial " + std::to_string(k), r.grad[j++],
+              tape[k]);
+    }
   }
   // Near the edges of the domain: beta within 1e-7 of 0 or 1, tiny and
   // large standardized times. Where the value or a partial is not finite the
@@ -575,19 +742,29 @@ static void test_full_kernel() {
                  {8, 2, 0, 1, (int)stanli::WienerKind::Lpdf}, 0);
   expect_eq("full kernel propto data only", dropped.value, 0.0);
 
-  // Stan Math's checks and messages.
+  // Stan Math's checks and messages. Bad entries in both lanes: Stan Math
+  // checks one argument over every lane before the next argument. Data only
+  // under propto the kernel still evaluates, and gives the same message.
   struct Bad {
-    int arg;
+    int arg, lane;
     double value;
   };
-  for (const Bad& bad :
-       {Bad{0, 0.1}, Bad{3, 0.04}, Bad{6, 1.2}, Bad{7, -1.0}, Bad{1, NAN}}) {
+  const std::vector<std::vector<Bad>> bads{
+      {{0, 0, 0.1}},
+      {{3, 0, 0.04}},
+      {{6, 0, 1.2}},
+      {{7, 0, -1.0}},
+      {{1, 0, NAN}},
+      // w in the first lane, a in the second: a is checked first.
+      {{3, 0, 0.04}, {1, 1, -1.0}},
+      // st0 in the first lane, t0 in the second: t0 is checked first.
+      {{7, 0, -1.0}, {2, 1, -0.5}},
+      // sw in the second lane, sv NaN in the first: sv is checked first.
+      {{6, 1, 1.2}, {5, 0, NAN}},
+  };
+  for (size_t b = 0; b < bads.size(); ++b) {
     std::vector<double> p = packed;
-    p[2 * bad.arg] = bad.value;  // the first lane, which has sw = 0.1
-    const std::string got = error_of([&] {
-      run_one_op(OP_WIENER_PACKED_LPDF, {p, {1e-5}}, {true, false},
-                 {8, 2, 0xff, 0, (int)stanli::WienerKind::Lpdf}, 1);
-    });
+    for (const Bad& bad : bads[b]) p[2 * bad.arg + bad.lane] = bad.value;
     std::vector<Eigen::VectorXd> e(8, Eigen::VectorXd(2));
     for (int k = 0; k < 8; ++k)
       for (int i = 0; i < 2; ++i) e[k](i) = p[2 * k + i];
@@ -595,9 +772,18 @@ static void test_full_kernel() {
       stan::math::wiener_lpdf<false>(e[0], e[1], e[2], e[3], e[4], e[5], e[6],
                                      e[7], 1e-5);
     });
-    expect_true("full kernel error for argument " + std::to_string(bad.arg) +
-                    ": '" + got + "' vs '" + want + "'",
-                !want.empty() && got.find(want) != std::string::npos);
+    for (bool propto : {false, true}) {
+      const std::string got = error_of([&] {
+        run_one_op(OP_WIENER_PACKED_LPDF, {p, {1e-5}}, {true, false},
+                   {8, 2, propto ? 0 : 0xff, propto ? 1 : 0,
+                    (int)stanli::WienerKind::Lpdf},
+                   propto ? 0 : 1);
+      });
+      expect_true("full kernel error " + std::to_string(b) +
+                      (propto ? " propto data only" : "") + ": '" + got +
+                      "' vs '" + want + "'",
+                  !want.empty() && got.find(want) != std::string::npos);
+    }
   }
 }
 
@@ -605,6 +791,7 @@ int main() {
   test_hcubature();
   test_classic_series();
   test_full_lane();
+  test_full_lane_small_variability();
   test_classic_kernel();
   test_full_kernel();
   if (failures) {
