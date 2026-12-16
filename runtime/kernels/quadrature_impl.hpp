@@ -7,6 +7,7 @@
 #ifndef STANLI_KERNELS_QUADRATURE_IMPL_HPP
 #define STANLI_KERNELS_QUADRATURE_IMPL_HPP
 
+#include "quadrature_vector.hpp"
 #include "solver_common.hpp"
 
 #include <stanli/stanlir_model_runner.hpp>
@@ -16,13 +17,8 @@
 #include <stan/math.hpp>
 
 #include <algorithm>
-#include <boost/math/quadrature/exp_sinh.hpp>
-#include <boost/math/quadrature/sinh_sinh.hpp>
-#include <boost/math/quadrature/tanh_sinh.hpp>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
-#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -30,214 +26,179 @@
 namespace stanli {
 namespace quad {
 
-struct QuadratureNodeEntry {
-  uint64_t x_bits = 0;
-  uint64_t xc_bits = 0;
-  double f_val = 0.0;
-  uint32_t gen = 0;
-};
-
 struct QuadratureWorkspace {
-  // The direct path's runner and one Jacobian row; the var path's runner.
+  // The direct path's runner and its sweep buffers; the var path's runner.
   CallbackRunner callback;
-  std::vector<double> row;
+  std::vector<double> seed, sweep;
   CallbackRunner fallback;
-  // Per-solve open-addressed cache of (x, xc) -> (f, df/dtheta[0..P-1]).
-  // Boost's quadrature rules visit the same deterministic node sequence for f
-  // and for each component integral df/dtheta[j], and one reverse pass produces
-  // all P partials simultaneously. Reusing them across passes is bitwise exact.
-  static constexpr size_t kNodeCacheSize = 2048;
-  static constexpr size_t kNodeCacheMask = kNodeCacheSize - 1;
-  static constexpr size_t kNodeCacheMaxProbe = 8;
-  static constexpr size_t kNodeCacheMaxParams = 256;
-  std::vector<QuadratureNodeEntry> node_cache;
-  std::vector<double> node_grads;
-  uint32_t node_cache_gen = 0;
-  // Boost's double-exponential integrators build their abscissa/weight tables
-  // in their constructors, whereas integrate(...) is const and stateless.
-  // Caching per Executor/Op avoids rebuilding those tables on every node pass
-  // and every gradient evaluation while producing bitwise-identical quadrature.
-  std::optional<boost::math::quadrature::tanh_sinh<double>> tanh_sinh_cache;
-  size_t tanh_sinh_mr = 0;
-  std::optional<boost::math::quadrature::exp_sinh<double>> exp_sinh_cache;
-  size_t exp_sinh_mr = 0;
-  std::optional<boost::math::quadrature::sinh_sinh<double>> sinh_sinh_cache;
-  size_t sinh_sinh_mr = 0;
-
-  void reset_node_cache(size_t n_params) {
-    if (node_cache.size() != kNodeCacheSize) {
-      node_cache.assign(kNodeCacheSize, QuadratureNodeEntry{});
-      node_cache_gen = 0;
-    }
-    if (node_grads.size() < kNodeCacheSize * n_params) {
-      node_grads.resize(kNodeCacheSize * n_params);
-    }
-    if (++node_cache_gen == 0) {
-      for (auto& e : node_cache) e.gen = 0;
-      node_cache_gen = 1;
-    }
-  }
-
-  static uint64_t double_bits(double v) {
-    uint64_t bits = 0;
-    std::memcpy(&bits, &v, sizeof(bits));
-    return bits;
-  }
-
-  static size_t hash_node(uint64_t xb, uint64_t xcb) {
-    uint64_t h = xb ^ (xcb * 0x9e3779b97f4a7c15ULL);
-    h ^= h >> 30;
-    h *= 0xbf58476d1ce4e5b9ULL;
-    h ^= h >> 27;
-    return static_cast<size_t>(h) & kNodeCacheMask;
-  }
-
-  const boost::math::quadrature::tanh_sinh<double>& tanh_sinh(size_t mr) {
-    if (!tanh_sinh_cache || tanh_sinh_mr != mr) {
-      tanh_sinh_cache.emplace(mr);
-      tanh_sinh_mr = mr;
-    }
-    return *tanh_sinh_cache;
-  }
-
-  const boost::math::quadrature::exp_sinh<double>& exp_sinh(size_t mr) {
-    if (!exp_sinh_cache || exp_sinh_mr != mr) {
-      exp_sinh_cache.emplace(mr);
-      exp_sinh_mr = mr;
-    }
-    return *exp_sinh_cache;
-  }
-
-  const boost::math::quadrature::sinh_sinh<double>& sinh_sinh(size_t mr) {
-    if (!sinh_sinh_cache || sinh_sinh_mr != mr) {
-      sinh_sinh_cache.emplace(mr);
-      sinh_sinh_mr = mr;
-    }
-    return *sinh_sinh_cache;
-  }
+  // The vector rules of the gradient (quadrature_vector.hpp): their node
+  // tables, scratch, and the results of up to two pieces.
+  vec::Tables tables;
+  vec::Scratch scratch;
+  vec::GaussKronrod gauss_kronrod;
+  vec::Result piece[2];
 };
 
-// Mirrors stan::math::integrate (Integrate1D) and stan::math::integrate_de
-// (DoubleExponential) using cached Boost double-exponential tables.
-template <bool MixedTol, typename F>
-double integrate_de_cached(QuadratureWorkspace& ws, const F& f, double a,
-                           double b, double relative_tolerance,
-                           double absolute_tolerance, size_t mr_tanh,
-                           size_t mr_exp_sinh) {
+// The convergence tests of stan::math::integrate (MixedTol false) and
+// stan::math::integrate_de (true): one interval, and an interval split at 0.
+template <bool MixedTol>
+void de_check_one(double e, double L, double relative_tolerance,
+                  double absolute_tolerance) {
   const char* function =
       MixedTol ? "integrate_1d_double_exponential" : "integrate";
-  double error1 = 0.0;
-  double error2 = 0.0;
-  double L1 = 0.0;
-  double L2 = 0.0;
-  size_t levels = 0;
+  const double threshold =
+      MixedTol ? std::max(relative_tolerance * L, absolute_tolerance)
+               : relative_tolerance * L;
+  if (e > threshold) {
+    if constexpr (MixedTol) {
+      stan::math::throw_domain_error(
+          function, "error estimate of integral", e, "",
+          " exceeds max(relative_tolerance * L1, absolute_tolerance)");
+    } else {
+      stan::math::throw_domain_error(
+          function, "error estimate of integral", e, "",
+          " exceeds the given relative tolerance times norm of integral");
+    }
+  }
+}
 
-  auto check_one = [&](double e, double L) {
-    const double threshold =
-        MixedTol ? std::max(relative_tolerance * L, absolute_tolerance)
-                 : relative_tolerance * L;
-    if (e > threshold) {
-      if constexpr (MixedTol) {
-        stan::math::throw_domain_error(
-            function, "error estimate of integral", e, "",
-            " exceeds max(relative_tolerance * L1, absolute_tolerance)");
+template <bool MixedTol>
+void de_check_two(double e1, double e2, double La, double Lb,
+                  double relative_tolerance, double absolute_tolerance) {
+  const char* function =
+      MixedTol ? "integrate_1d_double_exponential" : "integrate";
+  const double ta = MixedTol
+                        ? std::max(relative_tolerance * La, absolute_tolerance)
+                        : relative_tolerance * La;
+  const double tb = MixedTol
+                        ? std::max(relative_tolerance * Lb, absolute_tolerance)
+                        : relative_tolerance * Lb;
+  if (e1 > ta) {
+    if constexpr (MixedTol) {
+      stan::math::throw_domain_error(
+          function, "error estimate of integral below zero", e1, "",
+          " exceeds max(relative_tolerance * L1, absolute_tolerance) for "
+          "the lower piece of the split");
+    } else {
+      stan::math::throw_domain_error(
+          function, "error estimate of integral below zero", e1, "",
+          " exceeds the given relative tolerance times norm of "
+          "integral below zero");
+    }
+  }
+  if (e2 > tb) {
+    if constexpr (MixedTol) {
+      stan::math::throw_domain_error(
+          function, "error estimate of integral above zero", e2, "",
+          " exceeds max(relative_tolerance * L1, absolute_tolerance) for "
+          "the upper piece of the split");
+    } else {
+      stan::math::throw_domain_error(
+          function, "error estimate of integral above zero", e2, "",
+          " exceeds the given relative tolerance times norm of "
+          "integral above zero");
+    }
+  }
+}
+
+// The integrals of n functions, as Stan Math's integrate_1d family computes
+// each (the method's rule, tolerances and pieces: stan::math::integrate,
+// integrate_de and integrate_gk), from one pass of the method's vector rule
+// (quadrature_vector.hpp). g(x, xc, out) writes the n integrands at a node.
+// Component 0 is the integrand itself and components 1..P its partials
+// d f / d theta_j, which Stan Math integrates one by one
+// (integrate_1d_adjoint). A component's result is that of the scalar rule
+// run on it alone, so the value is the same with or without gradients.
+// checked_component() then applies Stan Math's tests to each.
+template <class G>
+bool integrate_vector(QuadratureWorkspace& ws, const G& g,
+                      mir::QuadratureMethod method, double a, double b,
+                      double relative, int steps, size_t n) {
+  vec::Tables& T = ws.tables;
+  vec::Scratch& S = ws.scratch;
+  vec::Result& r0 = ws.piece[0];
+  vec::Result& r1 = ws.piece[1];
+  bool two = false;
+  auto g_inf = [&](double x, double* o) { g(x, stan::math::NOT_A_NUMBER, o); };
+  // The cases of integrate_de_cached, piece by piece.
+  auto run_de = [&](size_t mr_tanh, size_t mr_exp) {
+    if (std::isinf(a) && std::isinf(b)) {
+      vec::sinh_sinh(T, S, g_inf, n, relative, mr_exp, r0);
+    } else if (std::isinf(a)) {
+      if (b <= 0.0) {
+        vec::exp_sinh_range(T, S, g_inf, a, b, n, relative, mr_exp, r0);
       } else {
-        stan::math::throw_domain_error(
-            function, "error estimate of integral", e, "",
-            " exceeds the given relative tolerance times norm of integral");
+        vec::exp_sinh_range(T, S, g_inf, a, 0.0, n, relative, mr_exp, r0);
+        vec::tanh_sinh_x(T, S, g_inf, 0.0, b, n, relative, mr_tanh, r1);
+        two = true;
       }
+    } else if (std::isinf(b)) {
+      if (a >= 0.0) {
+        vec::exp_sinh_range(T, S, g_inf, a, b, n, relative, mr_exp, r0);
+      } else {
+        vec::tanh_sinh_x(T, S, g_inf, a, 0.0, n, relative, mr_tanh, r0);
+        vec::exp_sinh(T, S, g_inf, n, relative, mr_exp, r1);
+        two = true;
+      }
+    } else if (a < 0.0 && b > 0.0) {
+      vec::tanh_sinh_xc(T, S, g, a, 0.0, n, relative, mr_tanh, r0);
+      vec::tanh_sinh_xc(T, S, g, 0.0, b, n, relative, mr_tanh, r1);
+      two = true;
+    } else {
+      vec::tanh_sinh_xc(T, S, g, a, b, n, relative, mr_tanh, r0);
     }
   };
-  auto check_two = [&](double e1, double e2, double La, double Lb) {
-    const double ta =
-        MixedTol ? std::max(relative_tolerance * La, absolute_tolerance)
-                 : relative_tolerance * La;
-    const double tb =
-        MixedTol ? std::max(relative_tolerance * Lb, absolute_tolerance)
-                 : relative_tolerance * Lb;
-    if (e1 > ta) {
-      if constexpr (MixedTol) {
-        stan::math::throw_domain_error(
-            function, "error estimate of integral below zero", e1, "",
-            " exceeds max(relative_tolerance * L1, absolute_tolerance) for "
-            "the lower piece of the split");
-      } else {
-        stan::math::throw_domain_error(
-            function, "error estimate of integral below zero", e1, "",
-            " exceeds the given relative tolerance times norm of "
-            "integral below zero");
-      }
+  switch (method) {
+    case mir::QuadratureMethod::Integrate1D:
+      run_de(15u, 9u);
+      break;
+    case mir::QuadratureMethod::DoubleExponential: {
+      const size_t mr = steps < 0 ? 0u : static_cast<size_t>(steps);
+      run_de(mr, mr);
+      break;
     }
-    if (e2 > tb) {
-      if constexpr (MixedTol) {
-        stan::math::throw_domain_error(
-            function, "error estimate of integral above zero", e2, "",
-            " exceeds max(relative_tolerance * L1, absolute_tolerance) for "
-            "the upper piece of the split");
-      } else {
-        stan::math::throw_domain_error(
-            function, "error estimate of integral above zero", e2, "",
-            " exceeds the given relative tolerance times norm of "
-            "integral above zero");
-      }
-    }
-  };
+    case mir::QuadratureMethod::GaussKronrod:
+      ws.gauss_kronrod.integrate(g_inf, a, b,
+                                 steps < 0 ? 0u : static_cast<unsigned>(steps),
+                                 relative, n, r0);
+      break;
+  }
+  return two;
+}
 
-  auto f_inf = [&f](double x) { return f(x, stan::math::NOT_A_NUMBER); };
-  if (std::isinf(a) && std::isinf(b)) {
-    const double Q =
-        ws.sinh_sinh(mr_exp_sinh)
-            .integrate(f_inf, relative_tolerance, &error1, &L1, &levels);
-    check_one(error1, L1);
-    return Q;
+// Component j of integrate_vector (`two` pieces), after Stan Math's tests in
+// its order: Boost's failures of each piece, then the convergence test.
+inline double checked_component(const QuadratureWorkspace& ws,
+                                mir::QuadratureMethod method, bool two,
+                                size_t j, double relative, double absolute) {
+  const vec::Result& r0 = ws.piece[0];
+  const vec::Result& r1 = ws.piece[1];
+  if (method == mir::QuadratureMethod::GaussKronrod) {
+    // stan::math::integrate_gk's test.
+    const double e = r0.err[j];
+    if (e > std::max(relative * r0.l1[j], absolute))
+      stan::math::throw_domain_error(
+          "integrate_1d_gauss_kronrod", "error estimate of integral", e, "",
+          " exceeds max(relative_tolerance * L1, absolute_tolerance)");
+    return r0.q[j];
   }
-  if (std::isinf(a)) {
-    const auto& integrator = ws.exp_sinh(mr_exp_sinh);
-    if (b <= 0.0) {
-      const double Q = integrator.integrate(f_inf, a, b, relative_tolerance,
-                                            &error1, &L1, &levels);
-      check_one(error1, L1);
-      return Q;
-    }
-    const auto& integrator_right = ws.tanh_sinh(mr_tanh);
-    const double Q =
-        integrator.integrate(f_inf, a, 0.0, relative_tolerance, &error1, &L1,
-                             &levels) +
-        integrator_right.integrate(f_inf, 0.0, b, relative_tolerance, &error2,
-                                   &L2, &levels);
-    check_two(error1, error2, L1, L2);
-    return Q;
+  if (r0.raise[j]) r0.raise[j].replay();
+  if (two && r1.raise[j]) r1.raise[j].replay();
+  const bool mixed = method == mir::QuadratureMethod::DoubleExponential;
+  if (!two) {
+    if (mixed)
+      de_check_one<true>(r0.err[j], r0.l1[j], relative, absolute);
+    else
+      de_check_one<false>(r0.err[j], r0.l1[j], relative, absolute);
+    return r0.q[j];
   }
-  if (std::isinf(b)) {
-    const auto& integrator = ws.exp_sinh(mr_exp_sinh);
-    if (a >= 0.0) {
-      const double Q = integrator.integrate(f_inf, a, b, relative_tolerance,
-                                            &error1, &L1, &levels);
-      check_one(error1, L1);
-      return Q;
-    }
-    const auto& integrator_left = ws.tanh_sinh(mr_tanh);
-    const double Q =
-        integrator_left.integrate(f_inf, a, 0.0, relative_tolerance, &error1,
-                                  &L1, &levels) +
-        integrator.integrate(f_inf, relative_tolerance, &error2, &L2, &levels);
-    check_two(error1, error2, L1, L2);
-    return Q;
-  }
-  auto f_fin = [&f](double x, double xc) { return f(x, xc); };
-  const auto& integrator = ws.tanh_sinh(mr_tanh);
-  if (a < 0.0 && b > 0.0) {
-    const double Q = integrator.integrate(f_fin, a, 0.0, relative_tolerance,
-                                          &error1, &L1, &levels) +
-                     integrator.integrate(f_fin, 0.0, b, relative_tolerance,
-                                          &error2, &L2, &levels);
-    check_two(error1, error2, L1, L2);
-    return Q;
-  }
-  const double Q = integrator.integrate(f_fin, a, b, relative_tolerance,
-                                        &error1, &L1, &levels);
-  check_one(error1, L1);
-  return Q;
+  if (mixed)
+    de_check_two<true>(r0.err[j], r1.err[j], r0.l1[j], r1.l1[j], relative,
+                       absolute);
+  else
+    de_check_two<false>(r0.err[j], r1.err[j], r0.l1[j], r1.l1[j], relative,
+                        absolute);
+  return r0.q[j] + r1.q[j];
 }
 
 struct QuadratureState : KernelState {
@@ -302,7 +263,7 @@ auto integrate(const QuadratureSpec& spec, const T_a& a, const T_b& b,
 }
 // Defined in quadrature.cpp.
 bool direct_quadrature_shape_ok(const KernelCtx& ctx,
-                                const QuadratureSpec& spec, bool need_adjoint);
+                                const QuadratureSpec& spec);
 
 template <bool ActiveA, bool ActiveB, bool ActiveTheta>
 void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
@@ -354,24 +315,6 @@ void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
       ctx.state ? static_cast<QuadratureState*>(ctx.state)->workspace
                 : local_workspace;
 
-  auto run_integrator = [&](const auto& integrand) -> double {
-    switch (spec.method) {
-      case mir::QuadratureMethod::Integrate1D:
-        return integrate_de_cached<false>(ws, integrand, a, b, relative, 0.0,
-                                          /*mr_tanh=*/15u,
-                                          /*mr_exp_sinh=*/9u);
-      case mir::QuadratureMethod::DoubleExponential: {
-        const size_t mr = steps < 0 ? 0u : static_cast<size_t>(steps);
-        return integrate_de_cached<true>(ws, integrand, a, b, relative,
-                                         absolute, mr, mr);
-      }
-      case mir::QuadratureMethod::GaussKronrod:
-        return stan::math::integrate_gk(integrand, a, b, relative, absolute,
-                                        steps);
-    }
-    throw std::logic_error("quadrature: unknown method");
-  };
-
   const size_t n_th = static_cast<size_t>(spec.parameter_count);
   const double* x_r = spec.x_r.data();
   CallbackRunner& cb = ws.callback;
@@ -395,119 +338,69 @@ void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
     }
   };
 
-  if constexpr (!ActiveTheta) {
-    ctx.out.data[0] = run_integrator(eval_f_plain);
-    if constexpr (ActiveA || ActiveB) write_endpoint_partials();
-    return;
-  } else {
-    // ws.row[j] holds parameter j's partial.
-    const bool use_cache = spec.parameter_count > 0 &&
-                           n_th <= QuadratureWorkspace::kNodeCacheMaxParams &&
-                           !spec.direct_adj->has_effect;
-    ws.row.resize(n_th);
-    // f at (x, xc), leaving d f / d theta in ws.row.
-    auto eval_gradient = [&](double x, double xc) -> double {
-      const double* inputs[4] = {&x, &xc, nullptr, nullptr};
-      size_t n_inputs = 2;
-      if (n_th) inputs[n_inputs++] = theta;
-      if (!spec.x_r.empty()) inputs[n_inputs++] = x_r;
-      double fx = 0.0;
-      double* cols[4] = {nullptr, nullptr, n_th ? ws.row.data() : nullptr,
-                         nullptr};
-      const int64_t stride[4] = {0, 0, static_cast<int64_t>(n_th), 0};
-      cb.jacobian(ir::JacobianIo{inputs, &fx, cols, stride});
-      return fx;
-    };
-    auto integrate_param_grads = [&](auto&& make_grad_fn) {
-      write_endpoint_partials();
-      for (size_t j = 0; j < n_th; ++j) {
-        const double adj_j = run_integrator(make_grad_fn(j));
-        if (stan::math::is_nan(adj_j)) {
-          stan::math::throw_domain_error("gradient_of_f", "The gradient of f",
-                                         j, "is nan for parameter ", "");
-        }
-        ctx.scratch[2 + static_cast<int64_t>(j)] = adj_j;
-      }
-    };
-
-    if (use_cache) {
-      ws.reset_node_cache(n_th);
-      const uint32_t gen = ws.node_cache_gen;
-      auto eval_node = [&](double x, double xc, double* out_f,
-                           const double** out_g) -> bool {
-        const uint64_t xb = QuadratureWorkspace::double_bits(x);
-        const uint64_t xcb = QuadratureWorkspace::double_bits(xc);
-        const size_t start = QuadratureWorkspace::hash_node(xb, xcb);
-        size_t empty_slot = QuadratureWorkspace::kNodeCacheSize;
-        for (size_t probe = 0; probe < QuadratureWorkspace::kNodeCacheMaxProbe;
-             ++probe) {
-          const size_t slot =
-              (start + probe) & QuadratureWorkspace::kNodeCacheMask;
-          const auto& entry = ws.node_cache[slot];
-          if (entry.gen != gen) {
-            empty_slot = slot;
-            break;
-          }
-          if (entry.x_bits == xb && entry.xc_bits == xcb) {
-            *out_f = entry.f_val;
-            *out_g = ws.node_grads.data() + slot * n_th;
-            return true;
-          }
-        }
-        const double fx = eval_gradient(x, xc);
-        *out_f = fx;
-        if (empty_slot < QuadratureWorkspace::kNodeCacheSize) {
-          auto& entry = ws.node_cache[empty_slot];
-          entry.x_bits = xb;
-          entry.xc_bits = xcb;
-          entry.f_val = fx;
-          entry.gen = gen;
-          double* gdst = ws.node_grads.data() + empty_slot * n_th;
-          for (size_t p = 0; p < n_th; ++p) {
-            double g = ws.row[p];
-            if (stan::math::is_nan(g) && fx == 0.0) g = 0.0;
-            gdst[p] = g;
-          }
-          *out_g = gdst;
-          return true;
-        }
-        return false;
-      };
-      ctx.out.data[0] = run_integrator([&](double x, double xc) -> double {
-        double fx = 0.0;
-        const double* g = nullptr;
-        eval_node(x, xc, &fx, &g);
-        return fx;
-      });
-      integrate_param_grads([&](size_t j) {
-        return [&, j](double x, double xc) -> double {
-          double fx = 0.0;
-          const double* g = nullptr;
-          if (eval_node(x, xc, &fx, &g)) return g[j];
-          double gj = ws.row[j];
-          if (stan::math::is_nan(gj) && fx == 0.0) gj = 0.0;
-          return gj;
-        };
-      });
-      return;
+  // Stan Math's order: the value, the endpoints' terms, then each theta
+  // partial; with an active theta all come from one vector pass.
+  auto finish = [&](bool two, size_t n) {
+    ctx.out.data[0] =
+        checked_component(ws, spec.method, two, 0, relative, absolute);
+    if constexpr (ActiveA || ActiveB || ActiveTheta) write_endpoint_partials();
+    for (size_t j = 1; j < n; ++j) {
+      const double v =
+          checked_component(ws, spec.method, two, j, relative, absolute);
+      if (stan::math::is_nan(v))
+        stan::math::throw_domain_error("gradient_of_f", "The gradient of f",
+                                       j - 1, "is nan for parameter ", "");
+      ctx.scratch[1 + j] = v;
     }
-
-    ctx.out.data[0] = run_integrator(eval_f_plain);
-    integrate_param_grads([&](size_t j) {
-      return [&, j](double x, double xc) -> double {
-        const double fx = eval_gradient(x, xc);
-        double g = ws.row[j];
-        if (stan::math::is_nan(g) && fx == 0.0) g = 0.0;
-        return g;
-      };
-    });
+  };
+  if constexpr (!ActiveTheta) {
+    auto value = [&](double x, double xc, double* out) {
+      *out = eval_f_plain(x, xc);
+    };
+    finish(integrate_vector(ws, value, spec.method, a, b, relative, steps, 1),
+           1);
+  } else {
+    // f and d f / d theta at a node, by the callback's Jacobian when it is
+    // exact (direct_adj), else by one forward and one reverse sweep. A NaN
+    // partial where f is 0 counts as 0, as in Stan Math.
+    const bool jacobian = spec.direct_adj_enabled && spec.direct_adj;
+    const ir::CallbackLayout& L = spec.prog->callback;
+    auto node = [&](double x, double xc, double* out) {
+      double* d = out + 1;
+      if (jacobian) {
+        const double* inputs[4] = {&x, &xc, theta, nullptr};
+        size_t n_inputs = 3;
+        if (!spec.x_r.empty()) inputs[n_inputs++] = x_r;
+        double* cols[4] = {nullptr, nullptr, d, nullptr};
+        const int64_t stride[4] = {0, 0, static_cast<int64_t>(n_th), 0};
+        cb.jacobian(ir::JacobianIo{inputs, out, cols, stride});
+      } else {
+        const size_t n_in = static_cast<size_t>(1 + L.n_y + L.n_theta + L.n_xr);
+        cb.in.resize(n_in);
+        cb.in[0] = x;
+        cb.in[1] = xc;
+        std::copy(theta, theta + n_th, cb.in.begin() + 2);
+        std::copy(x_r, x_r + L.n_xr, cb.in.begin() + 2 + n_th);
+        cb.forward(cb.in.data(), out);
+        ws.seed.assign(1, 1.0);
+        ws.sweep.resize(n_in);
+        cb.backward(ws.seed.data(), ws.sweep.data());
+        std::copy(ws.sweep.begin() + 2, ws.sweep.begin() + 2 + n_th, d);
+      }
+      if (*out == 0.0)
+        for (size_t j = 0; j < n_th; ++j)
+          if (stan::math::is_nan(d[j])) d[j] = 0.0;
+    };
+    finish(integrate_vector(ws, node, spec.method, a, b, relative, steps,
+                            1 + n_th),
+           1 + n_th);
   }
 }
 
 template <bool ActiveA, bool ActiveB, bool ActiveTheta>
 void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
   if constexpr (!ActiveA && !ActiveB && !ActiveTheta) {
-    if (direct_quadrature_shape_ok(ctx, spec, /*need_adjoint=*/false)) {
+    if (direct_quadrature_shape_ok(ctx, spec)) {
       quadrature_eval_direct<false, false, false>(ctx, spec);
       return;
     }
@@ -524,8 +417,7 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
         spec, a, b, theta, ctx.n_in == 4 ? ctx.in[3].data : nullptr, &runner);
     return;
   } else {
-    if (spec.direct_adj_enabled &&
-        direct_quadrature_shape_ok(ctx, spec, ActiveTheta)) {
+    if (direct_quadrature_shape_ok(ctx, spec)) {
       quadrature_eval_direct<ActiveA, ActiveB, ActiveTheta>(ctx, spec);
       return;
     }

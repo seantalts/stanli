@@ -8,14 +8,12 @@ namespace stanli {
 namespace quad {
 
 bool direct_quadrature_shape_ok(const KernelCtx& ctx,
-                                const QuadratureSpec& spec, bool need_adjoint) {
+                                const QuadratureSpec& spec) {
   if (!spec.prog || spec.parameter_count < 0 ||
       ctx.in[2].len < spec.parameter_count || spec.prog->callback.n_y != 1 ||
       spec.prog->callback.n_theta != spec.parameter_count ||
       static_cast<size_t>(spec.prog->callback.n_xr) != spec.x_r.size() ||
       spec.prog->n_outputs() != 1)
-    return false;
-  if (need_adjoint && (!spec.direct_adj_enabled || !spec.direct_adj))
     return false;
   return true;
 }
