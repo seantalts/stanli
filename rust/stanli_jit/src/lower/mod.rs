@@ -56,8 +56,8 @@ use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee64;
 use cranelift_codegen::ir::{
-    types, AbiParam, Block, Function, InstBuilder, InstructionData, MemFlagsData, Opcode, SigRef,
-    Signature, StackSlotData, StackSlotKind, Type, UserFuncName, Value, ValueDef,
+    types, AbiParam, Block, Function, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode,
+    SigRef, Signature, StackSlotData, StackSlotKind, Type, UserFuncName, Value, ValueDef,
 };
 use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
@@ -1815,14 +1815,28 @@ pub(crate) fn chunk_clifs(m: &Module, fi: u32, level: u32) -> Result<Vec<String>
 /// text form, for tests of the code's shape.
 #[cfg(test)]
 pub(crate) fn function_clif(m: &Module, fi: u32, level: u32) -> Result<String, Fail> {
+    // The Cranelift text of the F64X2 block code, on any host.
+    function_clif_with_avx(m, fi, level, false)
+}
+
+/// `function_clif`, with block code that calls AVX kernels when `avx` is
+/// set and the host has AVX2 and FMA.
+#[cfg(test)]
+pub(crate) fn function_clif_with_avx(
+    m: &Module,
+    fi: u32,
+    level: u32,
+    avx: bool,
+) -> Result<String, Fail> {
     let mut target = make_isa(&crate::Options {
         abi_version: crate::slr1::ABI_VERSION,
         flags: 0,
         opt_level: level,
         reserved: 0,
     })?;
-    // The Cranelift text of the F64X2 block code, on any host.
-    target.avx = None;
+    if !avx {
+        target.avx = None;
+    }
     let f = &m.functions[fi as usize];
     let facts = slot_facts(m);
     let promo = std::rc::Rc::new(plan(m, f, multi_vals(m)));
@@ -3276,9 +3290,20 @@ impl<'a, 'b> Lower<'a, 'b> {
         let nz = self.fconst(-0.0);
         self.b.ins().fadd(x, nz)
     }
+    /// Whether an instruction made since the function had `start`
+    /// instructions is a call in a block that is not cold. Cold blocks run
+    /// rarely, so a spill around their calls costs little.
+    fn calls_since(&self, start: usize) -> bool {
+        use cranelift_codegen::entity::EntityRef;
+        let f = &self.b.func;
+        (start..f.dfg.num_insts()).map(Inst::new).any(|i| {
+            f.dfg.insts[i].opcode().is_call()
+                && f.layout.inst_block(i).is_some_and(|b| !f.layout.is_cold(b))
+        })
+    }
     /// The scalar in cell `c`, for an accumulator that a loop carries in a
     /// variable of its own: a copy (`split_live_range`) when `split` is set
-    /// (the block loop makes calls) and a promoted variable holds the cell.
+    /// (the block stages make calls) and a promoted variable holds the cell.
     fn ld_split(&mut self, c: Mem, split: bool) -> Value {
         let x = self.ld(c, Ix::C(0));
         if split && self.slot_of(c, Ix::C(0)).is_some() {

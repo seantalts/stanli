@@ -10093,3 +10093,121 @@ fn avx_block_indexed_adjoint_nans_stay_nan() {
     }
     assert_some_kernels(kernels);
 }
+
+/// The `fadd` copies (`x + -0.0`, `Lower::split_live_range`) in `clif`.
+fn live_range_copies(clif: &str) -> usize {
+    fn code(l: &str) -> &str {
+        l.split("  ;").next().unwrap().trim()
+    }
+    let nz: std::collections::HashSet<&str> = clif
+        .lines()
+        .filter_map(|l| code(l).strip_suffix(" = f64const -0.0"))
+        .collect();
+    clif.lines()
+        .filter_map(|l| code(l).split_once(" = fadd.f64 "))
+        .filter(|(_, args)| args.split(", ").nth(1).is_some_and(|v| nz.contains(v)))
+        .count()
+}
+
+/// A block loop that adds into a promoted outer scalar's adjoint copies
+/// the cell for its lane-by-lane flush exactly when its stages make a
+/// call outside the cold blocks: a block math callout, or an AVX kernel
+/// next to a CheckIndex barrier. The same CheckIndex loop without AVX
+/// calls nothing and makes no copies. A register-fused chunk loop makes
+/// none either, even when it calls an AVX kernel, because its variables
+/// carry the sums across the call anyway. The staged loops sum like the
+/// scalar loop, and the chunk loop sums like itself without AVX.
+#[test]
+fn block_loop_copies_promoted_accumulators_only_around_calls() {
+    use crate::slr1_gen::{FOR_BLOCK, FOR_CHUNK_REDUCE};
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Body {
+        Log,
+        CheckIndex,
+        Plain,
+    }
+    let n = 64usize;
+    let build = |body: Body, block: bool| {
+        let mut b = Builder::default();
+        let fwd = b.begin_function();
+        let x = b.arg(n as i32, 0);
+        let a = b.arg(1, n as u32);
+        let lo0 = b.konst(0.0);
+        let hi0 = b.konst(2.0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let one = b.konst(1.0);
+        let from = b.ops.len();
+        b.for_loop(lo0, hi0, &[], |b, _, _| {
+            b.for_loop(lo, hi, &[], |b, iv, _| {
+                let xi = b.extract(x, iv);
+                let v = match body {
+                    Body::Log => b.unary(un::LOG, xi),
+                    Body::CheckIndex => {
+                        let i1 = b.binary(B_ADD, iv, one);
+                        let checked = b.scalar();
+                        b.emit(op::CHECK_INDEX, 0, 0, &[i1], &[checked], 0, 0, n as u32);
+                        b.binary(B_MUL, checked, xi)
+                    }
+                    Body::Plain => b.binary(B_MUL, xi, xi),
+                };
+                b.emit(op::ADJ_ACCUM, A_WHOLE, 0, &[a, v], &[], 0, 0, 0);
+                vec![]
+            });
+            vec![]
+        });
+        // Only the inner loop, which the builder emits first, runs in blocks.
+        if block {
+            let inner = (from..b.ops.len())
+                .find(|&oi| b.ops[oi].kind == op::FOR)
+                .unwrap();
+            b.ops[inner].law |= FOR_BLOCK;
+            if body == Body::Plain {
+                b.ops[inner].law |= FOR_CHUNK_REDUCE;
+            }
+        }
+        b.cells(fwd, &[a]);
+        b.entries[0] = fwd;
+        (b, fwd)
+    };
+    let table = callouts();
+    let data: Vec<f64> = (0..=n).map(|k| 0.5 + 0.03 * k as f64).collect();
+    let avx_host = crate::x86_simd::host_supports();
+    for (body, avx, want_copies) in [
+        (Body::Log, false, true),
+        (Body::CheckIndex, false, false),
+        (Body::CheckIndex, true, avx_host),
+        (Body::Plain, true, false),
+    ] {
+        let what = format!("{body:?} avx={avx}");
+        let (b, fwd) = build(body, true);
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif_with_avx(&m, fwd, 2, avx).unwrap();
+        // The staged loops keep their lanes in 512-byte tiles.
+        let staged = body != Body::Plain;
+        assert_eq!(
+            clif.contains("explicit_slot 512"),
+            staged,
+            "{what}:\n{clif}"
+        );
+        let copies = live_range_copies(&clif);
+        assert_eq!(copies > 0, want_copies, "{what}: {copies} copies:\n{clif}");
+
+        let (j2, kernels) = jit_avx(&slr, avx);
+        assert_eq!(kernels > 0, avx && avx_host, "{what}: AVX kernels");
+        let scalar = build(body, false).0;
+        let (b0, j0) = if staged {
+            (&scalar, jit(&scalar.serialize(&offsets()), 0))
+        } else {
+            (&b, jit_avx(&slr, false).0)
+        };
+        let n_adj = b.functions[fwd as usize].n_adj;
+        let mut t0 = TestFrame::new(b0, n_adj, data.clone(), &table);
+        let mut t2 = TestFrame::new(&b, n_adj, data.clone(), &table);
+        assert_eq!(t0.run(&j0, 0), 0, "{what}: reference");
+        assert_eq!(t2.run(&j2, 0), 0, "{what}: block");
+        assert_ne!(t2.adj[0], 0.0, "{what}");
+        assert_eq!(t0.adj[0].to_bits(), t2.adj[0].to_bits(), "{what}");
+    }
+}
