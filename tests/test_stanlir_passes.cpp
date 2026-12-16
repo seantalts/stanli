@@ -1957,6 +1957,60 @@ void test_gather_kernels() {
 // ---------------------------------------------------------------------------
 // DCE and control folding
 
+// A loop that updates its carried values inside an If: prune_carried drops
+// the ones that nothing reads, which needs If results taken one by one (a
+// live If makes live only the yields of its live results). The dead
+// accumulators' lgamma and digamma go with them; the read one's exp stays.
+void test_dce_dead_carried_through_if() {
+  const Prog before = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const auto body = [&](const std::vector<ValueId>& c, ValueId cond) {
+      return b.if_else(
+          cond,
+          [&] {
+            return std::vector<ValueId>{
+                add(b, c[0], b.unary(UnaryOp::Exp, th)),
+                add(b, c[1], b.unary(UnaryOp::Lgamma, th)),
+                add(b, c[2], b.unary(UnaryOp::Digamma, c[2]))};
+          },
+          [&] { return std::vector<ValueId>{c[0], c[1], c[2]}; });
+    };
+    const auto f =
+        b.for_loop(i32(b, 1), i32(b, 5),
+                   {b.constant(0.0), b.constant(0.0), b.constant(1.0)},
+                   [&](ValueId i, const std::vector<ValueId>& c) {
+                     return body(c, b.cmp(CmpOp::Lt, i, i32(b, 4)));
+                   });
+    const auto w = b.while_loop(
+        {i32(b, 0), b.constant(0.0), b.constant(0.0), b.constant(1.0)},
+        [&](const std::vector<ValueId>& c) {
+          return std::make_pair(b.cmp(CmpOp::Lt, c[1], th), c);
+        },
+        [&](const std::vector<ValueId>& c) {
+          std::vector<ValueId> next =
+              body({c[1], c[2], c[3]}, b.cmp(CmpOp::Lt, c[0], i32(b, 3)));
+          next.insert(next.begin(), b.binary(BinaryOp::IAdd, c[0], i32(b, 1)));
+          return next;
+        });
+    b.target_add(add(b, f[0], w[1]));
+  });
+  Prog p = before;
+  PassStats st;
+  pass_dce_and_cleanup(p.m, p.fn, &st);
+  const auto f = find_op(p, OpKind::For);
+  expect_true("for: dead carried values in the If pruned", f && f->n_out == 1);
+  const auto w = find_op(p, OpKind::While);
+  expect_true("while: dead carried values in the If pruned",
+              w && w->n_out == 2 && w->n_in == 2);
+  expect_count("dead If results pruned",
+               count(p, OpKind::Unary, UnaryOp::Lgamma) +
+                   count(p, OpKind::Unary, UnaryOp::Digamma),
+               0);
+  expect_count("read accumulator kept", count(p, OpKind::Unary, UnaryOp::Exp),
+               2);
+  check_parity("dce through if", before, p, {{0.5}, {2.0}, {-0.25}});
+}
+
 void test_dce_constant_if_zero_for_dead_carried() {
   const Prog before = build([](Builder& b) {
     const ValueId th = b.param(Type::scalar());
@@ -17216,6 +17270,7 @@ int main() {
       {"ranged_kernel_native", test_ranged_kernel_native},
       {"dce_constant_if_zero_for_dead_carried",
        test_dce_constant_if_zero_for_dead_carried},
+      {"dce_dead_carried_through_if", test_dce_dead_carried_through_if},
       {"vectorize_for_interp", test_vectorize_for_interp},
       {"vectorize_row_reductions", test_vectorize_row_reductions},
       {"vectorize_active_scalar_order", test_vectorize_active_scalar_order},

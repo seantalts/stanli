@@ -4514,12 +4514,27 @@ bool dce_root(const Op& op) {
   return (op_traits(op.kind).traits & (kTraitSideEffect | kTraitMayThrow)) != 0;
 }
 
+// How liveness treats a live control op's results.
+enum class ResultLiveness : uint8_t {
+  // Every operand of its Yields is live. dead_code needs this: dropping
+  // the ops that a live op's dead result yields would leave the Yield
+  // reading values that no op defines.
+  Whole,
+  // A live If makes live only the Yield operands of its live results.
+  // prune_carried takes this to find a loop's dead carried values when the
+  // loop body updates them inside an If, and removes the If's dead results
+  // before dead_code runs again.
+  PerIfResult,
+};
+
 // Live values of the ops in `ops` (pre-order, with nested ops), given
-// `live` on entry; marks live_op. A live control op makes every operand of
-// its Yields live. `root` says which ops are live whatever reads them.
+// `live` on entry; marks live_op. `root` says which ops are live whatever
+// reads them; `results` how a live control op's results make its Yield
+// operands live.
 void liveness(const Module& m, const vector<OpId>& ops,
               vector<uint8_t>& live_op, vector<uint8_t>& live_val,
-              bool (*root)(const Op&) = dce_root) {
+              bool (*root)(const Op&) = dce_root,
+              ResultLiveness results = ResultLiveness::Whole) {
   std::function<bool(const Op&)> nested_live = [&](const Op& op) {
     for (int k = 0; k < op.n_regions; ++k)
       for (OpId oi : m.region(op, k).ops)
@@ -4527,17 +4542,51 @@ void liveness(const Module& m, const vector<OpId>& ops,
     return false;
   };
   bool changed = true;
+  const auto mark = [&](ValueId v) {
+    if (live_val[v.v]) return;
+    live_val[v.v] = 1;
+    changed = true;
+  };
+  // The Yield operands of a live control op that results say are live.
+  // False when the op takes the Whole form.
+  const auto mark_per_result = [&](const Op& op) {
+    if (results == ResultLiveness::Whole) return false;
+    if (op.kind == OpKind::If) {
+      for (int r = 0; r < op.n_regions; ++r) {
+        const std::optional<Op> y = yield_of(m, m.region(op, r));
+        for (int k = 0; y && k < y->n_in && k < op.n_out; ++k)
+          if (live_val[m.out(op, k).v]) mark(m.in(*y, k));
+      }
+      return true;
+    }
+    return false;
+  };
   while (changed) {
     changed = false;
     for (size_t p = ops.size(); p-- > 0;) {
       const OpId oi = ops[p];
       const Op op = m.op(oi);
-      if (live_op[oi.v] || op.kind == OpKind::Yield) continue;
-      bool live = root(op);
+      if (op.kind == OpKind::Yield) continue;
+      // A control op taken per result is visited again on each sweep:
+      // another of its results may have become live.
+      const bool per_result =
+          results != ResultLiveness::Whole && is_control(op.kind);
+      if (live_op[oi.v] && !per_result) continue;
+      bool live = live_op[oi.v] || root(op);
       for (int k = 0; !live && k < op.n_out; ++k)
         live = live_val[m.out(op, k).v] != 0;
       if (!live && is_control(op.kind)) live = nested_live(op);
       if (!live) continue;
+      if (per_result && mark_per_result(op)) {
+        if (!live_op[oi.v]) {
+          live_op[oi.v] = 1;
+          changed = true;
+          if (op.kind == OpKind::If)
+            for (int k = 0; k < op.n_in; ++k) mark(m.in(op, k));
+        }
+        continue;
+      }
+      if (live_op[oi.v]) continue;
       live_op[oi.v] = 1;
       changed = true;
       for (int k = 0; k < op.n_in; ++k) live_val[m.in(op, k).v] = 1;
@@ -4701,7 +4750,8 @@ class RegionLive {
     if (live_val_.size() < m.types.size()) live_val_.resize(m.types.size(), 0);
     ops_ = subtree_ops(m, r);
     for (ValueId v : seeds) live_val_[v.v] = 1;
-    liveness(m, ops_, live_op_, live_val_);
+    liveness(m, ops_, live_op_, live_val_, dce_root,
+             ResultLiveness::PerIfResult);
     // liveness sets live_val only for the inputs of these ops (a Yield's
     // among them), so these and the seeds are what the next call zeroes.
     set_ = seeds;
