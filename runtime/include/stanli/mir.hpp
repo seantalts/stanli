@@ -878,6 +878,22 @@ struct FunDef {
   }
 };
 
+// A density (_lpdf or _lpmf) that `@vectorize` marks. A call of one with
+// propto (`~`, `_lupdf`, `_lupmf`) drops the top-level additive terms of
+// its result that read no autodiff argument, as Stan's own densities do;
+// its checks still run (Lowerer::user_call, MirInterp::udf_scope).
+inline bool propto_user_density(const FunDef& f) {
+  const auto ends_with = [&](std::string_view suffix) {
+    return f.name.size() >= suffix.size() &&
+           std::string_view(f.name).substr(f.name.size() - suffix.size()) ==
+               suffix;
+  };
+  if (!ends_with("_lpdf") && !ends_with("_lpmf")) return false;
+  for (const FunAnnotation& a : f.annotations)
+    if (a.name == "vectorize") return true;
+  return false;
+}
+
 // A variable write_array emits: a parameter, transformed parameter or
 // generated quantity, with its constrained type.
 struct OutputVar {

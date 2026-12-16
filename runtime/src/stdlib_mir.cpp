@@ -7,6 +7,7 @@
 #include <stanli/optable.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <map>
 #include <utility>
@@ -593,20 +594,80 @@ bool is_op(const mir::Expr& e, const char* name, size_t n) {
 
 }  // namespace
 
-const mir::FunDef& stdlib_density_propto_terms(const StdlibDensity& d,
-                                               uint32_t active) {
-  static std::mutex lock;
-  static std::map<std::pair<const StdlibDensity*, uint32_t>,
-                  std::unique_ptr<mir::FunDef>>
-      built;
-  const std::lock_guard<std::mutex> guard(lock);
-  auto& slot = built[{&d, active}];
-  if (slot) return *slot;
-  auto f = std::make_unique<mir::FunDef>(d.terms);
+namespace {
+
+// Operators and Stan functions that cannot throw for any double argument:
+// a user density's term that only these compute may be dropped without
+// losing a check that CmdStan runs.
+bool never_throws(const mir::Expr& e) {
+  switch (e.kind) {
+    case mir::Expr::Var:
+    case mir::Expr::LitInt:
+    case mir::Expr::LitReal:
+      break;
+    case mir::Expr::FunApp: {
+      if (e.fn_lib != mir::Expr::Lib::StanLib) return false;
+      // A non-finite constant stays: the term then decides the value.
+      if (const auto c = mir::nullary_constant(e)) return std::isfinite(*c);
+      static const std::set<std::string> total = {
+          "Plus__",  "Minus__", "Times__", "Divide__", "PMinus__", "PPlus__",
+          "log",     "exp",     "square",  "sqrt",     "lgamma",   "fabs",
+          "abs",     "inv",     "inv_square", "inv_sqrt", "log2",  "log10",
+          "expm1",   "pow",     "Pow__"};
+      if (!total.count(e.name)) return false;
+      break;
+    }
+    default:
+      return false;
+  }
+  for (const mir::Expr& a : e.args)
+    if (!never_throws(a)) return false;
+  return true;
+}
+
+bool returns_nonfinite_constant(const mir::Stmt& s) {
+  if (!s.has_init) return false;
+  const mir::Expr* e = &s.rhs;
+  if (is_op(*e, "PMinus__", 1)) e = &e->args[0];
+  if (e->kind == mir::Expr::LitReal) return !std::isfinite(e->lit);
+  const auto c = mir::nullary_constant(*e);
+  return c && !std::isfinite(*c);
+}
+
+// Whether `s`, with the statements inside it, returns only a non-finite
+// constant (a support guard's `return negative_infinity();`).
+bool returns_only_nonfinite(const mir::Stmt& s) {
+  if (s.kind == mir::Stmt::Return && !returns_nonfinite_constant(s))
+    return false;
+  for (const mir::Stmt& c : s.body)
+    if (!returns_only_nonfinite(c)) return false;
+  return true;
+}
+
+// The terms of `src` for a propto call whose autodiff arguments are
+// `active`: each additive term of the returned value that reads none of them
+// becomes 0, and so does each term of an accumulator that it sums. With
+// `user`, a user density's body: its checks and support guards come first,
+// so every return but the last must return a non-finite constant, and a term
+// is dropped only when it cannot throw (never_throws), since CmdStan
+// evaluates it. A body of another shape is returned whole.
+std::unique_ptr<mir::FunDef> propto_terms(const mir::FunDef& src,
+                                          uint32_t active, bool user) {
+  auto f = std::make_unique<mir::FunDef>(src);
+  std::vector<mir::Stmt>* body = &f->body;
+  while (body->size() == 1 && ((*body)[0].kind == mir::Stmt::Block ||
+                               (*body)[0].kind == mir::Stmt::SList))
+    body = &(*body)[0].body;
+  if (body->empty() || body->back().kind != mir::Stmt::Return ||
+      !body->back().has_init)
+    return f;
+  if (user)
+    for (size_t k = 0; k + 1 < body->size(); ++k)
+      if (!returns_only_nonfinite((*body)[k])) return f;
   std::map<std::string, uint32_t> deps;
   for (size_t k = 0; k < f->arg_names.size(); ++k)
     deps[f->arg_names[k]] = 1u << k;
-  for (const mir::Stmt& s : f->body) stmt_deps(s, &deps);
+  for (const mir::Stmt& s : *body) stmt_deps(s, &deps);
   // An accumulator is a top-level local whose definitions are all sums:
   // its declaration, `v = e` with e not reading v, and `v = v + e` /
   // `v = v - e` (self_sum).
@@ -615,7 +676,7 @@ const mir::FunDef& stdlib_density_propto_terms(const StdlibDensity& d,
            s.rhs.args[0].kind == mir::Expr::Var && s.rhs.args[0].name == s.lhs;
   };
   std::map<std::string, bool> accumulator;
-  for (const mir::Stmt& s : f->body) {
+  for (const mir::Stmt& s : *body) {
     if (s.kind == mir::Stmt::Decl) accumulator.emplace(s.decl_id, true);
     if (s.kind == mir::Stmt::Assignment) {
       const bool sum =
@@ -630,9 +691,10 @@ const mir::FunDef& stdlib_density_propto_terms(const StdlibDensity& d,
       nested(c);
     }
   };
-  for (const mir::Stmt& s : f->body) nested(s);
+  for (const mir::Stmt& s : *body) nested(s);
   // Replaces each additive term of `e` that reads no autodiff argument by
   // 0; an accumulator's own terms are pruned where it is defined.
+  std::vector<mir::Expr> checked;
   std::function<void(mir::Expr&)> prune = [&](mir::Expr& e) {
     if (is_op(e, "Plus__", 2) || is_op(e, "Minus__", 2)) {
       prune(e.args[0]);
@@ -648,6 +710,9 @@ const mir::FunDef& stdlib_density_propto_terms(const StdlibDensity& d,
       if (it != accumulator.end() && it->second) return;
     }
     if ((expr_deps(e, deps) & active) != 0) return;
+    // A term that can throw still runs, before its statement, for its
+    // checks; only its value is dropped.
+    if (user && !never_throws(e)) checked.push_back(e);
     mir::Expr zero;
     zero.kind = mir::Expr::LitReal;
     zero.lit = 0.0;
@@ -670,8 +735,8 @@ const mir::FunDef& stdlib_density_propto_terms(const StdlibDensity& d,
     for (const mir::Expr& x : s.fn_args) count_expr(x);
     for (const mir::Stmt& c : s.body) count_stmt(c);
   };
-  for (const mir::Stmt& s : f->body) count_stmt(s);
-  mir::Stmt& ret = f->body.back();
+  for (const mir::Stmt& s : *body) count_stmt(s);
+  const mir::Stmt& ret = body->back();
   // The accumulators that the result sums, through other accumulators. An
   // accumulator that is read anywhere else (as in square(z)) stays whole:
   // repeat until every summed accumulator is read only as a term of a sum.
@@ -690,7 +755,7 @@ const mir::FunDef& stdlib_density_propto_terms(const StdlibDensity& d,
         if (it == accumulator.end() || !it->second) return;
         ++term_reads[e.name];
         if (!summed.insert(e.name).second) return;
-        for (const mir::Stmt& s : f->body) {
+        for (const mir::Stmt& s : *body) {
           if (s.kind == mir::Stmt::Decl && s.decl_id == e.name && s.has_init)
             collect(s.init);
           if (s.kind == mir::Stmt::Assignment && s.lhs == e.name) {
@@ -710,15 +775,50 @@ const mir::FunDef& stdlib_density_propto_terms(const StdlibDensity& d,
     if (stable) break;
   }
   for (auto& [name, ok] : accumulator) ok = ok && summed.count(name) > 0;
-  for (mir::Stmt& s : f->body) {
+  // Each statement, with the checked terms that it dropped evaluated into
+  // fresh locals just before it.
+  std::vector<mir::Stmt> out;
+  for (size_t k = 0; k < body->size(); ++k) {
+    mir::Stmt s = std::move((*body)[k]);
+    if (k + 1 == body->size()) prune(s.rhs);
     if (s.kind == mir::Stmt::Decl && s.has_init && accumulator[s.decl_id])
       prune(s.init);
     if (s.kind == mir::Stmt::Assignment && accumulator[s.lhs])
       prune(self_sum(s) ? s.rhs.args[1] : s.rhs);
+    for (mir::Expr& e : checked) {
+      mir::Stmt d;
+      d.kind = mir::Stmt::Decl;
+      d.decl_id = "propto_check__" + std::to_string(out.size());
+      d.decl_type.base = e.unsized.leaf == mir::UnsizedLeaf::Int ? "SInt"
+                                                                  : "SReal";
+      d.has_init = true;
+      d.init = std::move(e);
+      out.push_back(std::move(d));
+    }
+    checked.clear();
+    out.push_back(std::move(s));
   }
-  prune(ret.rhs);
-  slot = std::move(f);
+  *body = std::move(out);
+  return f;
+}
+
+}  // namespace
+
+const mir::FunDef& stdlib_density_propto_terms(const StdlibDensity& d,
+                                               uint32_t active) {
+  static std::mutex lock;
+  static std::map<std::pair<const StdlibDensity*, uint32_t>,
+                  std::unique_ptr<mir::FunDef>>
+      built;
+  const std::lock_guard<std::mutex> guard(lock);
+  auto& slot = built[{&d, active}];
+  if (!slot) slot = propto_terms(d.terms, active, false);
   return *slot;
+}
+
+std::unique_ptr<mir::FunDef> user_density_propto_terms(const mir::FunDef& f,
+                                                       uint32_t active) {
+  return propto_terms(f, active, true);
 }
 
 Eigen::VectorXd stdlib_ldlt_d(const Eigen::MatrixXd& a) {
