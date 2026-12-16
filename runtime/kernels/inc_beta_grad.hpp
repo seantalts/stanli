@@ -32,7 +32,10 @@
 #ifndef STANLI_KERNELS_INC_BETA_GRAD_HPP
 #define STANLI_KERNELS_INC_BETA_GRAD_HPP
 
-#include <stan/math/prim.hpp>
+#include <stan/math/prim/fun/boost_policy.hpp>
+
+#include <boost/math/special_functions/beta.hpp>
+#include <boost/math/special_functions/log1p.hpp>
 
 #include <cfloat>
 #include <cmath>

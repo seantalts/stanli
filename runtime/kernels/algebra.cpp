@@ -14,7 +14,13 @@
 #include <stanli/packet.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 
-#include <stan/math.hpp>
+#include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/functor/algebra_solver_adapter.hpp>
+#include <stan/math/rev/core.hpp>
+#include <stan/math/rev/functor/jacobian.hpp>
+#include <stan/math/rev/functor/solve_newton.hpp>
+#include <stan/math/rev/functor/solve_powell.hpp>
+#include <stan/math/rev/meta.hpp>
 
 #include <algorithm>
 #include <stdexcept>

@@ -2,6 +2,11 @@
 // Split from library_fns.cpp; see library_fns_impl.hpp.
 #include "library_fns_impl.hpp"
 
+#include <stan/math/prim/fun/eigendecompose_sym.hpp>
+#include <stan/math/prim/fun/svd.hpp>
+#include <stan/math/rev/fun/eigendecompose_sym.hpp>
+#include <stan/math/rev/fun/svd.hpp>
+
 namespace stanli {
 namespace {
 

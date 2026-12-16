@@ -1,6 +1,13 @@
 // normal_id_glm_lpdf, split from matrix_fns.cpp; see matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
 
+#include <stan/math/prim/fun/constants.hpp>
+#include <stan/math/prim/fun/log.hpp>
+#include <stan/math/prim/fun/sum.hpp>
+#include <stan/math/prim/prob/normal_id_glm_lpdf.hpp>
+#include <stan/math/rev/fun/log.hpp>
+#include <stan/math/rev/fun/sum.hpp>
+
 namespace stanli {
 namespace {
 

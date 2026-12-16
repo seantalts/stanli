@@ -3,6 +3,21 @@
 // Split from library_fns.cpp; see library_fns_impl.hpp.
 #include "library_fns_impl.hpp"
 
+#include <stan/math/prim/fun/eigen_comparisons.hpp>
+#include <stan/math/prim/fun/fabs.hpp>
+#include <stan/math/prim/fun/hypergeometric_2F1.hpp>
+#include <stan/math/prim/fun/hypergeometric_3F2.hpp>
+#include <stan/math/prim/fun/hypergeometric_pFq.hpp>
+#include <stan/math/prim/fun/inc_beta.hpp>
+#include <stan/math/prim/fun/inv_inc_beta.hpp>
+#include <stan/math/prim/fun/log.hpp>
+#include <stan/math/rev/fun/fabs.hpp>
+#include <stan/math/rev/fun/hypergeometric_2F1.hpp>
+#include <stan/math/rev/fun/hypergeometric_pFq.hpp>
+#include <stan/math/rev/fun/inc_beta.hpp>
+#include <stan/math/rev/fun/inv_inc_beta.hpp>
+#include <stan/math/rev/fun/log.hpp>
+
 namespace stanli {
 namespace {
 

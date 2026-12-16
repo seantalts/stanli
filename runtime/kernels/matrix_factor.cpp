@@ -2,6 +2,18 @@
 // from matrix_fns.cpp; see matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
 
+#include <stan/math/prim/fun/abs.hpp>
+#include <stan/math/prim/fun/cholesky_decompose.hpp>
+#include <stan/math/prim/fun/inverse.hpp>
+#include <stan/math/prim/fun/inverse_spd.hpp>
+#include <stan/math/prim/fun/log_determinant.hpp>
+#include <stan/math/prim/fun/value_of.hpp>
+#include <stan/math/rev/fun/abs.hpp>
+#include <stan/math/rev/fun/cholesky_decompose.hpp>
+#include <stan/math/rev/fun/inverse.hpp>
+#include <stan/math/rev/fun/log_determinant.hpp>
+#include <stan/math/rev/fun/value_of.hpp>
+
 namespace stanli {
 namespace {
 

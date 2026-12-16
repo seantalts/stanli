@@ -14,7 +14,10 @@
 #include <stanli/row_kernel.hpp>
 #include <stanli/stanlir.hpp>
 
-#include <stan/math.hpp>
+#include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/fun/log1m.hpp>
+#include <stan/math/prim/fun/log_mix.hpp>
+#include <stan/math/prim/fun/log_sum_exp.hpp>
 
 #include <algorithm>
 #include <cassert>

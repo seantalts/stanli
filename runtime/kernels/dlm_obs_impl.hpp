@@ -12,7 +12,13 @@
 #include <stanli/builtin_registry.hpp>
 #include <stanli/legacy.hpp>
 
-#include <stan/math.hpp>
+#include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/err/check_finite.hpp>
+#include <stan/math/prim/err/check_nonnegative.hpp>
+#include <stan/math/prim/err/check_not_nan.hpp>
+#include <stan/math/prim/err/check_pos_semidefinite.hpp>
+#include <stan/math/prim/err/check_symmetric.hpp>
+#include <stan/math/prim/err/throw_domain_error.hpp>
 
 #include <algorithm>
 #include <cmath>

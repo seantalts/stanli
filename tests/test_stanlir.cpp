@@ -21,6 +21,8 @@
 #include <stanli/stanlir_semantics.hpp>
 #include <stanli/stanlir_verify.hpp>
 
+#include <stan/math.hpp>
+
 #include <algorithm>
 #include <climits>
 #include <cmath>

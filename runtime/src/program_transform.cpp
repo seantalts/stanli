@@ -1,7 +1,44 @@
 #include <stanli/bound_transform.hpp>
 #include <stanli/kernel_call.hpp>
 
-#include <stan/math.hpp>
+#include <stan/math/prim/fun/Eigen.hpp>
+// Some Stan Math headers below call these without including them.
+#include <stan/math/prim/fun/eval.hpp>
+
+#include <stan/math/prim/constraint/corr_constrain.hpp>
+#include <stan/math/prim/constraint/lb_free.hpp>
+#include <stan/math/prim/constraint/lub_free.hpp>
+#include <stan/math/prim/constraint/offset_multiplier_free.hpp>
+#include <stan/math/prim/constraint/ub_free.hpp>
+#include <stan/math/prim/fun/abs.hpp>
+#include <stan/math/prim/fun/atanh.hpp>
+#include <stan/math/prim/fun/constants.hpp>
+#include <stan/math/prim/fun/exp.hpp>
+#include <stan/math/prim/fun/fabs.hpp>
+#include <stan/math/prim/fun/log.hpp>
+#include <stan/math/prim/fun/log1m.hpp>
+#include <stan/math/prim/fun/logit.hpp>
+#include <stan/math/prim/fun/sqrt.hpp>
+#include <stan/math/prim/fun/sum.hpp>
+#include <stan/math/prim/fun/tanh.hpp>
+#include <stan/math/prim/fun/value_of.hpp>
+#include <stan/math/prim/fun/value_of_rec.hpp>
+#include <stan/math/prim/functor/apply_scalar_unary.hpp>
+#include <stan/math/rev/core.hpp>
+#include <stan/math/rev/fun/abs.hpp>
+#include <stan/math/rev/fun/atanh.hpp>
+#include <stan/math/rev/fun/exp.hpp>
+#include <stan/math/rev/fun/fabs.hpp>
+#include <stan/math/rev/fun/log.hpp>
+#include <stan/math/rev/fun/log1m.hpp>
+#include <stan/math/rev/fun/logit.hpp>
+#include <stan/math/rev/fun/sqrt.hpp>
+#include <stan/math/rev/fun/sum.hpp>
+#include <stan/math/rev/fun/tanh.hpp>
+#include <stan/math/rev/fun/value_of.hpp>
+#include <stan/math/rev/fun/value_of_rec.hpp>
+#include <stan/math/rev/functor/apply_scalar_unary.hpp>
+#include <stan/math/rev/meta.hpp>
 
 #include <algorithm>
 

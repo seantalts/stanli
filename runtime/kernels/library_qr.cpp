@@ -3,6 +3,21 @@
 // Split from library_fns.cpp; see library_fns_impl.hpp.
 #include "library_fns_impl.hpp"
 
+#include <stan/math/prim/fun/matrix_power.hpp>
+#include <stan/math/prim/fun/qr.hpp>
+#include <stan/math/prim/fun/qr_Q.hpp>
+#include <stan/math/prim/fun/qr_R.hpp>
+#include <stan/math/prim/fun/qr_thin.hpp>
+#include <stan/math/prim/fun/qr_thin_Q.hpp>
+#include <stan/math/prim/fun/qr_thin_R.hpp>
+#include <stan/math/prim/fun/sqrt.hpp>
+#include <stan/math/prim/fun/value_of.hpp>
+#include <stan/math/prim/fun/value_of_rec.hpp>
+#include <stan/math/rev/fun/matrix_power.hpp>
+#include <stan/math/rev/fun/sqrt.hpp>
+#include <stan/math/rev/fun/value_of.hpp>
+#include <stan/math/rev/fun/value_of_rec.hpp>
+
 namespace stanli {
 namespace {
 

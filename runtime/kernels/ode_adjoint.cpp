@@ -20,7 +20,15 @@
 #include <stanli/ode_adjoint.hpp>
 #include <stanli/optable.hpp>
 
-#include <stan/math.hpp>
+#include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/fun/to_ref.hpp>
+#include <stan/math/prim/fun/value_of_rec.hpp>
+#include <stan/math/rev/core.hpp>
+#include <stan/math/rev/fun/adjoint_of.hpp>
+#include <stan/math/rev/fun/value_of_rec.hpp>
+#include <stan/math/rev/functor/cvodes_utils.hpp>
+#include <stan/math/rev/functor/ode_adjoint.hpp>
+#include <stan/math/rev/meta.hpp>
 
 #include <cvodes/cvodes.h>
 #include <nvector/nvector_serial.h>

@@ -11,7 +11,23 @@
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet.hpp>
-#include <stan/math.hpp>
+#include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/fun/abs.hpp>
+#include <stan/math/prim/fun/mdivide_left.hpp>
+#include <stan/math/prim/fun/mdivide_left_spd.hpp>
+#include <stan/math/prim/fun/mdivide_left_tri.hpp>
+#include <stan/math/prim/fun/mdivide_left_tri_low.hpp>
+#include <stan/math/prim/fun/mdivide_right.hpp>
+#include <stan/math/prim/fun/mdivide_right_spd.hpp>
+#include <stan/math/prim/fun/mdivide_right_tri_low.hpp>
+#include <stan/math/prim/fun/value_of_rec.hpp>
+#include <stan/math/rev/core.hpp>
+#include <stan/math/rev/fun/abs.hpp>
+#include <stan/math/rev/fun/mdivide_left.hpp>
+#include <stan/math/rev/fun/mdivide_left_spd.hpp>
+#include <stan/math/rev/fun/mdivide_left_tri.hpp>
+#include <stan/math/rev/fun/value_of_rec.hpp>
+#include <stan/math/rev/meta.hpp>
 #include <type_traits>
 
 namespace stanli {

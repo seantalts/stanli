@@ -20,7 +20,9 @@
 #include <stanli/sparse_data_product.hpp>
 #include <stanli/stdlib_mir.hpp>
 
-#include <stan/math.hpp>
+#include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/rev/core.hpp>
+#include <stan/math/rev/meta.hpp>
 #include <stanli/adjoint_rules.hpp>
 
 #include <algorithm>
