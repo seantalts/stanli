@@ -198,7 +198,12 @@ static void check_glms() {
     }
 }
 
+// The largest distance of a categorical GLM partial from Stan Math's that
+// check_tail_glm measured, in u * S (TESTING.md's default tier allows 20).
+static double g_categorical_worst = 0.0;
+
 // Compare the compact GLM kernels with a weighted nested-tape reference.
+
 static void check_tail_glm(const std::string& tag, uint16_t opcode, bool propto,
                            const std::vector<int>& idata, int rows, int cols,
                            int alpha_len, int beta_len, double seed = -0.73,
@@ -340,6 +345,8 @@ static void check_tail_glm(const std::string& tag, uint16_t opcode, bool propto,
       }
       const double scale = std::max(cond[i], floor / abs_seed);
       const double bound = 20.0 * 0x1.0p-53 * scale;
+      g_categorical_worst = std::max(
+          g_categorical_worst, std::abs(got_i - want) / abs_seed / bound * 20);
       if (std::abs(got_i - want) / abs_seed > bound) {
         ++failures;
         std::printf("FAIL %s got %.17g want %.17g (%.3g of 20 u S, S %g)\n",
@@ -371,13 +378,16 @@ static void check_tail_glm(const std::string& tag, uint16_t opcode, bool propto,
   var scaled = ref * seed;
   stan::math::grad(scaled.vi_);
   // ordered_logistic_core computes d_loc = inv2 - inv1_pos directly without
-  // Stan Math's d1 - d2 subtraction cancellation, and takes its exps and
-  // log1ps from block_spans.hpp, each within 2 ULP of libm. A d_loc that
-  // cancels to near zero moves by many of its own ULP, so each value is held
-  // within 16 ULP of Stan Math's at the scale TESTING.md measures a gradient
-  // entry by: the larger of the entry and the gradient's largest entry.
+  // Stan Math's d1 - d2 subtraction cancellation (~15 ULP worst measured gap
+  // vs Stan Math on close cutpoints, while within 1 ULP of 50-digit truth).
+  // From 8 rows (kOrderedSpanMin) it also takes its exps and log1ps from
+  // block_spans.hpp, each within 2 ULP of libm, and a d_loc that cancels to
+  // near zero moves by many of its own ULP. There each value is held within
+  // 16 ULP of Stan Math's at the scale TESTING.md measures a gradient entry
+  // by: the larger of the entry and the gradient's largest entry.
+  const bool spans = rows >= 8;
   double floor = 0.0;
-  if (opcode == OP_ORDERED_LOGISTIC_GLM_LPMF) {
+  if (opcode == OP_ORDERED_LOGISTIC_GLM_LPMF && spans) {
     const auto widen = [&](double v) {
       if (std::isfinite(v)) floor = std::max(floor, std::abs(v));
     };
@@ -385,11 +395,18 @@ static void check_tail_glm(const std::string& tag, uint16_t opcode, bool propto,
     for (int i = 0; i < alpha_len; ++i) widen(av(i).adj());
     for (int i = 0; i < beta_len; ++i) widen(bv(i).adj());
   }
+  double worst = 0.0;
   const auto check_val = [&](const std::string& name, double a, double b) {
-    if (opcode == OP_ORDERED_LOGISTIC_GLM_LPMF && std::isfinite(b))
-      expect_ulp_of(name, a, b, std::max(std::abs(b), floor), 16);
-    else
+    if (opcode == OP_ORDERED_LOGISTIC_GLM_LPMF && std::isfinite(b) && spans) {
+      const double scale = std::max(std::abs(b), floor);
+      worst = std::max(
+          worst, std::abs(a - b) / (std::nextafter(scale, 1e308) - scale));
+      expect_ulp_of(name, a, b, scale, 16);
+    } else if (opcode == OP_ORDERED_LOGISTIC_GLM_LPMF && std::isfinite(b)) {
+      expect_ulp(name, a, b, 16);
+    } else {
       expect_eq_or_both_nan(name, a, b);
+    }
   };
   check_val(tag + " total", got, scaled.val());
   size_t at = 0;
@@ -399,6 +416,8 @@ static void check_tail_glm(const std::string& tag, uint16_t opcode, bool propto,
     check_val(tag + " da" + std::to_string(i), grad[at++], av(i).adj());
   for (int i = 0; i < beta_len; ++i)
     check_val(tag + " db" + std::to_string(i), grad[at++], bv(i).adj());
+  if (opcode == OP_ORDERED_LOGISTIC_GLM_LPMF && spans)
+    print_ulp_measure("test_glm", tag + " vs Stan Math, ULP of S", worst, 16);
 }
 
 static void check_tail_glms() {
@@ -465,6 +484,8 @@ static void check_tail_glms() {
   check_tail_glm("ord glm empty", OP_ORDERED_LOGISTIC_GLM_LPMF, false,
                  {0, cols, 0}, 0, cols, cols, cats - 1,
                  std::numeric_limits<double>::infinity());
+  print_ulp_measure("test_glm", "categorical partials vs Stan Math, u S",
+                    g_categorical_worst, 20);
 }
 
 // Reverse replay must accumulate into an adjoint already written by a
@@ -979,8 +1000,12 @@ static void test_categorical_glm_long_sum() {
     floor = std::max(floor, std::abs(Xv(n, 0).adj()));
   for (int j = 0; j < cats; ++j)
     floor = std::max({floor, std::abs(av(j).adj()), std::abs(bm(0, j).adj())});
+  double worst = 0.0;
   const auto near = [&](const char* name, double got_i, double want) {
-    expect_ulp_of(name, got_i, want, std::max(std::abs(want), floor), 10);
+    const double scale = std::max(std::abs(want), floor);
+    worst = std::max(
+        worst, std::abs(got_i - want) / (std::nextafter(scale, 1e308) - scale));
+    expect_ulp_of(name, got_i, want, scale, 10);
   };
   for (int n = 0; n < rows; ++n)
     near("categorical glm long sum dX", grad[(size_t)n], Xv(n, 0).adj());
@@ -989,6 +1014,8 @@ static void test_categorical_glm_long_sum() {
     near("categorical glm long sum db", grad[(size_t)(rows + cats + j)],
          bm(0, j).adj());
   }
+  print_ulp_measure("test_glm", "categorical glm long sum partials, ULP of S",
+                    worst, 10);
 }
 
 static void test_categorical_glm_alternating_shapes() {
