@@ -20,6 +20,7 @@
 #include <stanli/stdlib_mir.hpp>
 
 #include "std_normal_lcdf.hpp"
+#include "wiener_math.hpp"
 
 #include <stan/math.hpp>
 #include <stanli/adjoint_rules.hpp>
@@ -2538,7 +2539,77 @@ double wiener_run_as(KernelCtx& ctx, unsigned active, WienerPass pass) {
   }
   return value;
 }
+// The classic density and its partials in double (wiener_math.hpp), without
+// a tape. False when Stan Math would throw, when an argument is empty or on
+// the edge of its domain (beta = 0 or 1, y = inf), when the seed or the
+// value or a partial is not finite: wiener_run_as then gives Stan Math's own
+// message, value or NaN.
+bool wiener_run_double(KernelCtx& ctx, unsigned active, WienerPass pass,
+                       double* value) {
+  // A non-finite seed: the tape's products (0 * inf) decide which entries
+  // are NaN.
+  if (pass == WienerPass::Seeded && !std::isfinite(ctx.out_adj)) return false;
+  const int64_t n = wiener_extent(ctx);
+  for (int k = 0; k < 5; ++k)
+    if (ctx.in[k].len != 1 && ctx.in[k].len != n) return false;
+  if (n == 0) return false;
+  const auto at = [&](int k, int64_t i) {
+    return ctx.in[k].data[ctx.in[k].len == 1 ? 0 : i];
+  };
+  for (int64_t i = 0; i < n; ++i) {
+    const double y = at(0, i), a = at(1, i), t = at(2, i), b = at(3, i),
+                 d = at(4, i);
+    if (!(y > t && t > 0 && std::isfinite(y) && a > 0 && std::isfinite(a) &&
+          b > 0 && b < 1 && std::isfinite(d)))
+      return false;
+  }
+  double lp = 0.0;
+  if (pass == WienerPass::Value) {
+    for (int64_t i = 0; i < n; ++i)
+      lp += wiener::wiener4_lpdf<false>(at(0, i), at(1, i), at(2, i), at(3, i),
+                                        at(4, i), nullptr);
+    if (!std::isfinite(lp)) return false;
+    *value = lp;
+    return true;
+  }
+  // Per-element partials, argument-major; a length-1 argument gets the sum
+  // over elements, as its one shared var would.
+  int64_t total = 0;
+  for (int k = 0; k < 5; ++k) total += ctx.in[k].len;
+  // The partials pass stashes them in scratch for wiener_bwd; the seeded
+  // pass must leave that stash alone.
+  std::vector<double> seeded;
+  if (pass == WienerPass::Seeded) seeded.resize(total);
+  double* sums = pass == WienerPass::Seeded ? seeded.data() : ctx.scratch;
+  std::fill_n(sums, total, 0.0);
+  double* base[5];
+  for (int k = 0, off = 0; k < 5; off += (int)ctx.in[k].len, ++k)
+    base[k] = sums + off;
+  for (int64_t i = 0; i < n; ++i) {
+    double g[5];
+    lp += wiener::wiener4_lpdf<true>(at(0, i), at(1, i), at(2, i), at(3, i),
+                                     at(4, i), g);
+    for (int k = 0; k < 5; ++k) base[k][ctx.in[k].len == 1 ? 0 : i] += g[k];
+  }
+  bool finite = std::isfinite(lp);
+  for (int64_t j = 0; finite && j < total; ++j) finite = std::isfinite(sums[j]);
+  if (!finite) return false;
+  for (int k = 0; k < 5; ++k) {
+    const bool is_act = (active & (1u << k)) != 0;
+    const int64_t len = ctx.in[k].len;
+    if (pass == WienerPass::Partials) {
+      if (!is_act) std::fill_n(base[k], len, 0.0);
+    } else if (is_act && ctx.in_adj[k].data) {
+      for (int64_t i = 0; i < len; ++i)
+        ctx.in_adj[k].data[i] += ctx.out_adj * base[k][i];
+    }
+  }
+  *value = lp;
+  return true;
+}
 double wiener_run(KernelCtx& ctx, unsigned active, WienerPass pass) {
+  double value;
+  if (wiener_run_double(ctx, active, pass, &value)) return value;
   wiener_check_beside_empty(ctx);
   return wiener_extent(ctx) == 1 ? wiener_run_as<true>(ctx, active, pass)
                                  : wiener_run_as<false>(ctx, active, pass);
@@ -3078,6 +3149,58 @@ double wiener_packed_eval(const KernelCtx& ctx, double* partials) {
   }
   return out.val();
 }
+// The seven-parameter density in double, lane by lane (wiener_math.hpp):
+// no tape, the fixed hcubature, and no integral for the partial of an
+// inactive argument. A lane with sw = st0 = 0 takes the five-parameter
+// density, as in Stan Math, and sums apart from the others in the same order.
+// False, with nothing written, when Stan Math would throw: then
+// wiener_packed_eval throws its message.
+bool wiener7_packed_double(const KernelCtx& ctx, double* partials,
+                           double* value) {
+  using wiener::kSt0;
+  using wiener::kSw;
+  const int64_t lanes = ctx.idata[1];
+  const unsigned active = (unsigned)ctx.idata[2];
+  const double* in = ctx.in[0].data;
+  const double precision = ctx.in[1].data[0];
+  if (lanes < 1) return false;
+  double arg[8];
+  const auto load = [&](int64_t i) {
+    for (int k = 0; k < 8; ++k) arg[k] = in[k * lanes + i];
+  };
+  for (int64_t i = 0; i < lanes; ++i) {
+    load(i);
+    if (!wiener::wiener7_arguments_valid(arg)) return false;
+  }
+  double five = 0.0, seven = 0.0;
+  for (int64_t i = 0; i < lanes; ++i) {
+    load(i);
+    double g[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (arg[kSw] == 0 && arg[kSt0] == 0) {
+      if (!partials) {
+        five += stan::math::wiener_lpdf<false>(arg[0], arg[1], arg[2], arg[3],
+                                               arg[4], arg[5], precision);
+        continue;
+      }
+      using stan::math::var;
+      stan::math::nested_rev_autodiff nested;
+      var v[6];
+      for (int k = 0; k < 6; ++k) v[k] = arg[k];
+      var out = stan::math::wiener_lpdf<false>(v[0], v[1], v[2], v[3], v[4],
+                                               v[5], precision);
+      stan::math::grad(out.vi_);
+      for (int k = 0; k < 6; ++k) g[k] = (active >> k) & 1u ? v[k].adj() : 0.0;
+      five += out.val();
+    } else {
+      seven += wiener::wiener7_lpdf_lane(arg, precision, active,
+                                         partials ? g : nullptr);
+    }
+    if (partials)
+      for (int k = 0; k < 8; ++k) partials[k * lanes + i] = g[k];
+  }
+  *value = five + seven;
+  return true;
+}
 void wiener_packed_fwd(KernelCtx& ctx) {
   const int64_t lanes = ctx.idata[1];
   const unsigned active = (unsigned)ctx.idata[2];
@@ -3088,8 +3211,12 @@ void wiener_packed_fwd(KernelCtx& ctx) {
   // still evaluated so that Stan's argument checks run.
   const bool drop = propto && active == 0;
   if (drop) partials = nullptr;
-  const double value = lanes == 1 ? wiener_packed_eval<true>(ctx, partials)
-                                  : wiener_packed_eval<false>(ctx, partials);
+  double value;
+  const bool seven = ctx.idata[0] == 8 &&
+                     static_cast<WienerKind>(ctx.idata[4]) == WienerKind::Lpdf;
+  if (!seven || !wiener7_packed_double(ctx, partials, &value))
+    value = lanes == 1 ? wiener_packed_eval<true>(ctx, partials)
+                       : wiener_packed_eval<false>(ctx, partials);
   ctx.out.data[0] = drop ? 0.0 : value;
 }
 void wiener_packed_bwd(KernelCtx& ctx) {

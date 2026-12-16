@@ -100,7 +100,8 @@ def _note(model, ref):
     if model in ng.MISMATCH_OUTPUTS:
         indices = ng.MISMATCH_OUTPUTS[model].indices
         notes.append("known mismatch in "
-                     + ", ".join(f"grad[{i}]" for i in indices)
+                     + ", ".join("lp" if i == 0 else f"grad[{i}]"
+                                 for i in indices)
                      + ", which have their own relative limit")
     return ". ".join(notes)
 

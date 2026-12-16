@@ -175,8 +175,12 @@ class Floored:
     reason: str
     # The gate of index 0, the log density, where it differs from `gate`.
     lp_gate: float = None
+    # Fixed gates of single indices (Mismatch.limits), which take precedence.
+    limits: dict = dataclasses.field(default_factory=dict)
 
     def gate_of(self, index):
+        if index in self.limits:
+            return self.limits[index]
         return self.lp_gate if index == 0 and self.lp_gate else self.gate
 
 
@@ -192,7 +196,9 @@ def floored_outputs(model, pt, default):
     if pt.get("status") == "MISMATCH":
         mismatch = MISMATCH_OUTPUTS[model]
         return Floored(frozenset(mismatch.indices), gate_for(model, pt, default),
-                       mismatch.reason)
+                       mismatch.reason,
+                       limits={i: max(limit, default)
+                               for i, limit in mismatch.limits.items()})
     return None
 
 
@@ -1095,6 +1101,8 @@ def score_density_values(model, point, rv, gv, floor, opts, floored, notes,
         if fworst >= WA_MAX_REL and notes is not None:
             lp_gate = (f", lp {floored.lp_gate:.1e}" if floored.lp_gate
                        else "")
+            lp_gate += "".join(f", {density_label(i, opts)} {limit:.1e}"
+                               for i, limit in sorted(floored.limits.items()))
             notes.append(f"FLOORED {model} point {point}: {fworst:.2e} over "
                          f"{len(kept)} values allowed {floored.gate:.1e}"
                          f"{lp_gate} ({floored.reason})")
