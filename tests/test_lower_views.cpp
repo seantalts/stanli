@@ -2,9 +2,12 @@
 // matrix slices, and lexical UDF shadowing must not depend on a slot's length
 // or on global name tables.
 #include <stanli/compile.hpp>
+#include "env_helpers.hpp"
 #include "oplist.hpp"
 #include <stanli/mir.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 
 #include "stdout_capture.hpp"
 
@@ -501,6 +504,84 @@ void test_empty_destination_checks_outer_size() {
         "array[2] destination rejects three elements, got '" + thrown + "'");
 }
 
+// dims(), size(), num_elements(), rows() and cols() of parameters answer the
+// declared shape (tests/fixtures/dims_param.stan explains the expected
+// numbers). Each engine is pinned in turn: STANLI_DISABLE_JIT and
+// STANLI_JIT_FORCE are read in every build, not only with developer
+// switches. The log density at the origin is exactly the integer sum of the
+// model block's queries, and transformed parameters and generated
+// quantities write out each answer.
+void test_dims_of_parameters() {
+  using namespace stanli;
+  const DataMap base =
+      DataMap::from_json(slurp("tests/fixtures/dims_param.json"));
+  const std::map<std::string, double> want = {
+      {"d_t.1", 3},   {"d_t.2", 1},  {"d_v.1", 3},  {"d_v.2", 1},
+      {"d_r.1", 1},   {"d_r.2", 2},  {"d_m.1", 2},  {"d_m.2", 3},
+      {"d_av.1", 2},  {"d_av.2", 2}, {"d_av.3", 1}, {"d_ar.1", 2},
+      {"d_ar.2", 2},  {"d_L.1", 3},  {"d_L.2", 3},  {"n_a", 0},
+      {"counts", 42}, {"g_g.1", 2},  {"g_g.2", 3},  {"g_v.1", 3},
+      {"g_v.2", 1},   {"g_r.1", 1},  {"g_r.2", 2},  {"g_av.1", 2},
+      {"g_av.2", 2},  {"g_av.3", 1}, {"g_ar.1", 2}, {"g_ar.2", 2},
+      {"g_L.1", 3},   {"g_L.2", 3},  {"g_a", 0},    {"g_sum", 28}};
+  // a, v, r, m, av, ar and the 3 unconstrained values of L.
+  const int64_t n_params = 1 + 3 + 2 + 6 + 4 + 4 + 3;
+  std::vector<double> lp(2), q(n_params);
+  std::vector<std::vector<double>> grad(2);
+  for (int64_t i = 0; i < n_params; ++i) q[i] = 0.1 * (double)(i % 5) - 0.2;
+  for (int jit = 0; jit < 2; ++jit) {
+    const std::string engine = jit ? "jit" : "interpreter";
+    if (jit) {
+      test_unsetenv("STANLI_DISABLE_JIT");
+      test_setenv("STANLI_JIT_FORCE", "1");
+      test_setenv("STANLI_JIT_SYNC", "1");
+    } else {
+      test_setenv("STANLI_DISABLE_JIT", "1");
+    }
+    DataMap data = base;
+    CompiledModel model = compile_model(fixture("dims_param"), data);
+    check(model.n_unconstrained == n_params, engine + " parameter count");
+    check(model.write_array && !model.write_array->truncated,
+          engine + " write_array compiled");
+    Executor ex(model.program);
+    std::vector<double> g(n_params);
+    // At the origin every square and both Jacobian terms of L are zero.
+    for (int64_t i = 0; i < n_params; ++i) ex.params_data()[i] = 0;
+    eq(engine + " lp at the origin is the sum of the shapes",
+       ex.gradient(g.data()), 58);
+    for (int64_t i = 0; i < n_params; ++i) ex.params_data()[i] = q[i];
+    lp[jit] = ex.gradient(g.data());
+    grad[jit] = g;
+    check(std::isfinite(lp[jit]), engine + " lp is finite");
+    if (jit && stanli::ir::jit_available())
+      check(ex.runs_native(), "the jit gradient runs generated code");
+    if (model.write_array && !model.write_array->truncated) {
+      Executor wex(std::move(model.write_array->program));
+      for (int64_t i = 0; i < n_params; ++i) wex.params_data()[i] = q[i];
+      wex.run_forward_only();
+      std::map<std::string, double> got;
+      for (const auto& column : model.write_array->columns) {
+        std::vector<std::string> names;
+        column.append_names(names);
+        const double* stored = wex.value_ptr(column.slot);
+        for (int64_t i = 0; i < (int64_t)names.size(); ++i)
+          got[names[(size_t)i]] = stored[column.storage_index(i)];
+      }
+      for (const auto& [name, value] : want) {
+        check(got.count(name) == 1, engine + " write_array has " + name);
+        if (got.count(name))
+          eq(engine + " write_array " + name, got[name], value);
+      }
+    }
+    test_unsetenv("STANLI_DISABLE_JIT");
+    test_unsetenv("STANLI_JIT_FORCE");
+    test_unsetenv("STANLI_JIT_SYNC");
+  }
+  eq("engines agree on lp", lp[1], lp[0]);
+  for (int64_t i = 0; i < n_params; ++i)
+    eq("engines agree on grad " + std::to_string(i), grad[1][i], grad[0][i]);
+}
+
 }  // namespace
 
 int main() {
@@ -519,6 +600,7 @@ int main() {
            test_data_size_effect_prints_before_dimension_error);
   run_case("empty destination checks its outer size",
            test_empty_destination_checks_outer_size);
+  run_case("dims of parameters", test_dims_of_parameters);
   if (failures == 0) std::printf("test_lower_views OK\n");
   return failures == 0 ? 0 : 1;
 }
