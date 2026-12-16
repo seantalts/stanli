@@ -579,6 +579,44 @@ model {
         2 * y + 2.0, {6});
 }
 
+// Only vg's own ops that compute nothing but unread partials go unpinned.
+// An argument that only a partial reads is still evaluated before the
+// call, so its domain check runs (inv_Phi(2) rejects). A @grad call inside
+// another vg's unread partial is part of that partial, so its check does
+// not run.
+void unread_partial_scope() {
+  const std::string arg = R"(
+functions {
+  tuple(real, real, real) two_vg(real a, real b) { return (a, 1, b); }
+  @grad(two_vg)
+  real two(real a, real b);
+}
+data { real d; }
+parameters { real x; }
+model { target += two(x, inv_Phi(d)); }
+)";
+  check("argument read by a partial, d = 0.5",
+        run("arg", arg, R"({"d": 0.5})", {0.25}), 0.25, {1});
+  expect_contains("argument read by a partial, d = 2",
+                  error_of([&] { run("arg", arg, R"({"d": 2})", {0.25}); }),
+                  "inv_Phi");
+  const std::string nested = R"(
+functions {
+  tuple(real, real) g_vg(real z) { return (inv_Phi(z), 1); }
+  @grad(g_vg)
+  real g(real z);
+  tuple(real, real) f_vg(real z) { return (3, g(z)); }
+  @grad(f_vg)
+  real f(real z);
+}
+data { real d; }
+parameters { real x; }
+model { target += x + f(d); }
+)";
+  check("@grad call in an unread partial",
+        run("nested", nested, R"({"d": 2})", {0.25}), 3.25, {1});
+}
+
 // @vjp and @grad take one function name: any other form is refused when
 // the MIR is read, not ignored.
 void malformed_mir() {
@@ -625,7 +663,8 @@ int main() {
                                          inside_vjp,
                                          malformed_mir,
                                          reduce_sum_reducer,
-                                         loop_rollback};
+                                         loop_rollback,
+                                         unread_partial_scope};
   for (auto c : cases) {
     try {
       c();

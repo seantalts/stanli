@@ -12077,28 +12077,41 @@ int mark_unread_ops(Module& m, uint32_t fn_idx, bool forward_only,
   // reads: it is not pinned, and its domain check does not pin it either,
   // so the passes remove it.
   vector<uint8_t> partial_only;
-  if (grad != nullptr)
+  if (grad != nullptr) {
     for (const vector<ValueId>* vs : {&grad->values, &grad->partials})
       for (ValueId v : *vs)
         if (v.v >= m.types.size())
           throw std::logic_error(
               "mark_unread_ops: a @grad value is not in the module");
+    for (const auto& [first, end] : grad->bodies)
+      if (first > end || end > m.num_ops())
+        throw std::logic_error(
+            "mark_unread_ops: a @grad body is not in the module");
+  }
   if (grad != nullptr && !grad->partials.empty()) {
-    vector<uint8_t> keep_op(m.num_ops(), 0), keep_val(m.types.size(), 0);
-    for (ValueId r : m.functions[fn_idx].results) keep_val[r.v] = 1;
-    for (ValueId v : grad->values) keep_val[v.v] = 1;
-    liveness(m, I.ops, keep_op, keep_val, value_root,
-             ResultLiveness::PerResult);
     vector<uint8_t> partial_op(m.num_ops(), 0), partial_val(m.types.size(), 0);
     for (ValueId v : grad->partials) partial_val[v.v] = 1;
     liveness(
         m, I.ops, partial_op, partial_val, [](const Op&) { return false; },
         ResultLiveness::PerResult);
+    // A @grad value that no partial reads is needed even when nothing reads
+    // it, as a call's value is; one that a partial reads (a call inside
+    // another vg's partial) is needed only if the roots read it.
+    vector<uint8_t> keep_op(m.num_ops(), 0), keep_val(m.types.size(), 0);
+    for (ValueId r : m.functions[fn_idx].results) keep_val[r.v] = 1;
+    for (ValueId v : grad->values)
+      if (!partial_val[v.v]) keep_val[v.v] = 1;
+    liveness(m, I.ops, keep_op, keep_val, value_root,
+             ResultLiveness::PerResult);
+    vector<uint8_t> in_body(m.num_ops(), 0);
+    for (const auto& [first, end] : grad->bodies)
+      std::fill(in_body.begin() + first, in_body.begin() + end, 1);
     partial_only.assign(m.num_ops(), 0);
     for (OpId oi : I.ops) {
       const Op op = m.op(oi);
-      if (!partial_op[oi.v] || keep_op[oi.v] || is_control(op.kind) ||
-          op.kind == OpKind::Yield || (op.flags & kEffect))
+      if (!in_body[oi.v] || !partial_op[oi.v] || keep_op[oi.v] ||
+          is_control(op.kind) || op.kind == OpKind::Yield ||
+          (op.flags & kEffect))
         continue;
       partial_only[oi.v] = 1;
       if (op.flags & kMayThrow) m.clear_op_flags(oi, kMayThrow);

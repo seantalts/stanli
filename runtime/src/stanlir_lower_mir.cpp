@@ -1371,7 +1371,7 @@ class Lowerer {
     size_t rejects = 0, extent_versions = 0, value_set_log = 0;
     size_t reduce_sum_fallbacks = 0, reduce_sum_chunks = 0, param_vals = 0;
     size_t columns = 0, column_info = 0, ins = 0, rolled = 0;
-    size_t grad_values = 0, grad_partials = 0;
+    size_t grad_values = 0, grad_partials = 0, grad_bodies = 0;
     RegionId reject_region;
     bool track_target = false, compensate_next_loop = false;
     bool roll_next_loop = false, iter_terms = false, prebinding = false;
@@ -2385,6 +2385,7 @@ Lowerer::LoopSnapshot Lowerer::take_snapshot() {
   at.rolled = rolled_.size();
   at.grad_values = grad_values_.values.size();
   at.grad_partials = grad_values_.partials.size();
+  at.grad_bodies = grad_values_.bodies.size();
   at.reject_region = reject_region_;
   at.track_target = track_target_;
   at.compensate_next_loop = compensate_next_loop_;
@@ -2446,6 +2447,7 @@ void Lowerer::restore_snapshot(const LoopSnapshot& at) {
   int_loops_.resize(at.int_loops);
   grad_values_.values.resize(at.grad_values);
   grad_values_.partials.resize(at.grad_partials);
+  grad_values_.bodies.resize(at.grad_bodies);
   seen_stmts_.resize(at.seen_stmts);
   for (size_t k = origin_log_.size(); k-- > at.origin_log;)
     origin_.erase(origin_log_[k]);
@@ -7396,7 +7398,9 @@ Val Lowerer::grad_call(const mir::FunDef& f, const std::string& vg_name,
   pending_formal_exprs_ = std::move(formal_exprs);
   {
     const Depth depth(pullback_depth_, pullback);
+    const uint32_t first = (uint32_t)m_.num_ops();
     function_body(*vg, args, vars, false);
+    grad_values_.bodies.emplace_back(first, (uint32_t)m_.num_ops());
   }
   std::vector<Val> out = results_;
   if (out.size() != 1 + diff.size())
@@ -7409,17 +7413,19 @@ Val Lowerer::grad_call(const mir::FunDef& f, const std::string& vg_name,
     if (lowered(out[j])) grad_values_.partials.push_back(out[j].v);
   if (!pullback) return out[0];
 
+  // The CustomVjp takes only the active arguments, and its pullback
+  // captures only their partials. An inactive argument gets no adjoint, and
+  // the CustomVjp does not read it: an argument that nothing else reads is
+  // then unread, and its checks still run (mark_unread_ops).
   const ValueId z = materialize(out[0]);
-  std::vector<ValueId> ins;
-  for (size_t k : diff) {
-    ValueId x = materialize(args[k]);
+  std::vector<ValueId> ins, partial;
+  for (size_t j = 0; j < diff.size(); ++j) {
+    if (!vars[diff[j]]) continue;
+    ValueId x = materialize(args[diff[j]]);
     if (m_.type(x).elem != Elem::F64) x = b_.cast(CastOp::ToF64, x);
     ins.push_back(x);
+    partial.push_back(materialize(out[1 + j]));
   }
-  // The partials of the active arguments, which the pullback captures.
-  std::vector<ValueId> partial(diff.size());
-  for (size_t j = 0; j < diff.size(); ++j)
-    if (vars[diff[j]]) partial[j] = materialize(out[1 + j]);
   const RegionId parent = b_.current_region();
   const RegionId pr{(uint32_t)m_.regions.size()};
   m_.regions.emplace_back();
@@ -7428,29 +7434,23 @@ Val Lowerer::grad_call(const mir::FunDef& f, const std::string& vg_name,
   const ValueId dy = b_.new_value(t);
   m_.region(pr).args.push_back(dy);
   b_.set_region(pr);
-  // An inactive argument's adjoint is 0, and its partial is never read. An
-  // active one's is dy * p, except that dy = 0 gives 0 whatever p is (no
+  // Each adjoint is dy * p, except that dy = 0 gives 0 whatever p is (no
   // NaN from 0 * inf): the gradient does not depend on whether the passes
   // removed a call whose value nothing reads.
   std::vector<ValueId> dx;
-  for (size_t j = 0; j < diff.size(); ++j) {
-    Type xt = m_.type(ins[j]);
-    xt.flags = 0;
-    const ValueId zero = b_.constant(0.0);
-    if (!partial[j].valid()) {
-      dx.push_back(xt.rank == 0 ? zero : b_.broadcast(zero, xt));
-      continue;
-    }
-    const ValueId product = b_.binary(BinaryOp::Mul, dy, partial[j]);
+  const ValueId zero = b_.constant(0.0);
+  for (const ValueId p : partial) {
+    const ValueId product = b_.binary(BinaryOp::Mul, dy, p);
     const ValueId dy_zero = b_.cmp(CmpOp::Eq, dy, zero);
     dx.push_back(b_.select(dy_zero, zero, product));
   }
   b_.emit(OpKind::Yield, 0, dx, {});
   b_.set_region(parent);
+  const uint32_t n_active = (uint32_t)ins.size();
   ins.push_back(z);
   t.flags = kStaticVar;
   const ValueId y = b_.new_value(t);
-  b_.emit(OpKind::CustomVjp, 0, ins, {y}, (uint32_t)diff.size(), 0, 0, 1, pr);
+  b_.emit(OpKind::CustomVjp, 0, ins, {y}, n_active, 0, 0, 1, pr);
   Val v = out[0];
   v.known = false;
   v.kv.clear();
