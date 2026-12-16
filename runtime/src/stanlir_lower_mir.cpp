@@ -931,15 +931,22 @@ class Lowerer {
                                    const std::vector<Val>& args,
                                    const std::vector<bool>& arg_var,
                                    bool propto, const Val* result = nullptr);
-  // A reduce_sum partial sum function's body. A @grad function takes its
-  // partials from vg, as at any other call.
-  std::optional<Val> reducer_body(const mir::FunDef& f,
-                                  const std::vector<Val>& args,
-                                  const std::vector<bool>& arg_var,
-                                  bool propto) {
-    if (const std::string* vg_name = f.grad_fn())
-      return grad_call(f, *vg_name, args, arg_var);
-    return function_body(f, args, arg_var, propto);
+  // The body of a user function that a higher-order call names (reduce_sum's
+  // partial sum, map_rect's job, a solver's callback, a standalone call),
+  // lowered as a direct call of it would be: a @vjp function takes its
+  // pullback and a @grad function its partials from vg (custom_vjp_call),
+  // with the same refusals, such as a @vjp in a solver callback. Calling
+  // function_body here instead would differentiate f's body and ignore the
+  // annotation. `result` is function_body's, for a plain f.
+  std::optional<Val> callee_body(const mir::FunDef& f,
+                                 const std::vector<Val>& args,
+                                 const std::vector<bool>& arg_var, bool propto,
+                                 const Val* result = nullptr) {
+    // No caller's formal expressions reach f here.
+    pending_formal_exprs_.clear();
+    if (std::optional<Val> out = custom_vjp_call(f, args, arg_var, propto))
+      return out;
+    return function_body(f, args, arg_var, propto, result);
   }
   Binding* lookup(const std::string& name);
 
@@ -5146,7 +5153,7 @@ Val Lowerer::reduce_sum(const mir::Expr& e) {
   args[2] = known_scalar((double)n, true);
   check_inline_depth();
   const size_t first_op = m_.num_ops();
-  const std::optional<Val> out = reducer_body(f, args, vars, propto);
+  const std::optional<Val> out = callee_body(f, args, vars, propto);
   if (!out || !out->scalar() || out->is_int)
     refuse("reduce_sum: partial sum is not a real");
   // A serial compile of a call that has work enough for two chunks says
@@ -5444,7 +5451,7 @@ Val Lowerer::map_rect(const mir::Expr& e) {
                           ints.kv.begin() + (job + 1) * int_width);
     args.push_back(known_int_array(row, {int_width}));
     check_inline_depth();
-    const std::optional<Val> out = function_body(
+    const std::optional<Val> out = callee_body(
         f, args, {shared_var, jobs_var, false, false}, frame().propto);
     if (!out || out->kind != ViewKind::Vector)
       refuse("map_rect: callback result is not a vector");
@@ -10215,7 +10222,7 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
           f.results[0].leaf == mir::UnsizedLeaf::Real)))
       shape = callback_view(f.results[0], n_y, nullptr);
     const std::optional<Val> out =
-        L.function_body(f, vals, vars, false, shape ? &*shape : nullptr);
+        L.callee_body(f, vals, vars, false, shape ? &*shape : nullptr);
     if (!out) refuse(std::string(what) + " returns no value");
     const int64_t n_out = out->scalar() ? 1 : out->len;
     const int64_t want = quadrature ? 1 : n_y;
@@ -10326,7 +10333,7 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
                              v.scalar() ? 1 : v.len, (bool)vars[k],
                              (bool)vars[k]});
       }
-      const std::optional<Val> out = L.reducer_body(f, vals, vars, propto);
+      const std::optional<Val> out = L.callee_body(f, vals, vars, propto);
       if (!out || !out->scalar() || out->is_int)
         refuse("reduce_sum: partial sum is not a real");
       if (has_op(*m, {OpKind::TargetAdd}))
@@ -10632,7 +10639,7 @@ LowerResult compile_standalone_function(const mir::FunDef& f,
       }
       vals.push_back(v);
     }
-    const std::optional<Val> out = L.function_body(f, vals, vars, false);
+    const std::optional<Val> out = L.callee_body(f, vals, vars, false);
     if (!out) refuse("standalone function returns no value");
     b.set_results({L.as_real(*out)});
     auto p = finish_program(m, L.fn_, false, false);

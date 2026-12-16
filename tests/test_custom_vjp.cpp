@@ -10,13 +10,16 @@
 // function; reduce_sum's partial sums take the split Fwd and Bwd.
 
 #include "expect.hpp"
+#include "env_helpers.hpp"
 #include "portable_mir_writer.hpp"
 
 #include <stanli/compile.hpp>
 #include <stanli/mir_decode.hpp>
+#include <stanli/reduce_sum.hpp>
 #include <stanli/stanc_result.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_runner.hpp>
+#include <stanli/threading.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -96,7 +99,7 @@ void expect_refused(const std::string& what, const std::string& error,
 Run run(const std::string& name, const std::string& src,
         const std::string& data_json, const std::vector<double>& q,
         int flags = 0, const CompileOptions& options = {},
-        size_t reduce_sums = 0) {
+        size_t reduce_sums = 0, ReduceExecutionContext* team = nullptr) {
   CompiledModel cm = compile_source(name, src, data_json, flags, options);
   Run r;
   const ir::StanLirProgram& p = *cm.program.program;
@@ -113,8 +116,10 @@ Run run(const std::string& name, const std::string& src,
   if (ex.n_params() != (int64_t)q.size())
     throw std::runtime_error(name + ": " + std::to_string(ex.n_params()) +
                              " parameters");
+  ex.set_reduce_context(team);
   // A copy that takes only the gradient at another point.
   Executor fresh(ex);
+  fresh.set_reduce_context(team);
   for (size_t k = 0; k < q.size(); ++k) ex.params_data()[k] = q[k];
   r.grad.assign(q.size(), 0.0);
   r.lp = ex.gradient(r.grad.data());
@@ -620,6 +625,269 @@ model { target += reduce_sum(partial, x, 2, theta); }
         6 * t * t, {6 * 3 * t});
 }
 
+// A @vjp function that a higher-order call names takes its pullback there,
+// as at a direct call: reduce_sum's and reduce_sum_static's partial sum and
+// map_rect's job. Each pullback differs from the true derivative, and from
+// the pullbacks nested in it, so the gradient shows which one ran.
+//
+// part's pullback is 3 theta sum(k x_k) over the slice's global indices k;
+// the true derivative is 2 theta sum(k x_k).
+const char* kPart = R"(
+  real part_vjp(data array[] real xs, int s, int e, real theta, real y,
+                real dy) {
+    real g = 0;
+    for (i in 1:size(xs)) g += (s + i - 1) * xs[i];
+    return dy * 3 * theta * g;
+  }
+  @vjp(part_vjp)
+  real part(data array[] real xs, int s, int e, real theta) {
+    real v = 0;
+    for (i in 1:size(xs)) v += (s + i - 1) * xs[i];
+    return square(theta) * v;
+  }
+)";
+
+// N = 7 values of x, and sum(k x_k) over them.
+const char* kSevenData = R"({"N": 7, "x": [0.5, -1, 2, 0.25, 1.5, -0.75, 1]})";
+double seven_weighted() {
+  const double xs[] = {0.5, -1, 2, 0.25, 1.5, -0.75, 1};
+  double v = 0;
+  for (int k = 0; k < 7; ++k) v += (k + 1) * xs[k];
+  return v;
+}
+
+// The serial path (one call over the whole slice), and chunks of grainsize
+// 1 run on a team of four threads and on the calling thread alone, which
+// give the same bits.
+void higher_order_reduce_sum() {
+  const double v = seven_weighted(), t = 0.6;
+  CompileOptions chunks;
+  chunks.reduce_sum_threads = 4;
+  chunks.reduce_sum_min_chunk_ns = 0;
+  std::optional<ReduceExecutionContext> team;
+  if (thread_safe_build()) team.emplace(4);
+  for (const std::string call : {"reduce_sum", "reduce_sum_static"}) {
+    const std::string model = "functions {" + std::string(kPart) + "}\n" +
+                              R"(
+data { int N; array[N] real x; }
+parameters { real theta; }
+model { target += )" + call + R"((part, x, 1, theta); }
+)";
+    check(call + " serial", run(call, model, kSevenData, {t}), t * t * v,
+          {3 * t * v});
+    if (!thread_safe_build()) continue;
+    const Run threaded = run(call, model, kSevenData, {t}, 0, chunks, 1,
+                             team ? &*team : nullptr);
+    check(call + " grainsize 1, 4 threads", threaded, t * t * v, {3 * t * v});
+    const Run alone = run(call, model, kSevenData, {t}, 0, chunks, 1);
+    expect_true(call + ": a team and the calling thread give the same bits",
+                std::memcmp(&threaded.lp, &alone.lp, sizeof(double)) == 0 &&
+                    std::memcmp(threaded.grad.data(), alone.grad.data(),
+                                sizeof(double)) == 0);
+  }
+
+  // A sliced parameter: the pullback returns the adjoint of each element
+  // of the chunk's slice, 3 k z_k (the true one is 2 k z_k).
+  const std::string sliced = R"(
+functions {
+  array[] real sq_vjp(array[] real zs, int s, int e, real y, real dy) {
+    array[size(zs)] real g;
+    for (i in 1:size(zs)) g[i] = dy * 3 * (s + i - 1) * zs[i];
+    return g;
+  }
+  @vjp(sq_vjp)
+  real sq(array[] real zs, int s, int e) {
+    real v = 0;
+    for (i in 1:size(zs)) v += (s + i - 1) * square(zs[i]);
+    return v;
+  }
+}
+parameters { array[5] real z; }
+model { target += reduce_sum(sq, z, 1); }
+)";
+  const std::vector<double> z = {0.5, -1, 0.25, 2, -0.125};
+  double lp = 0;
+  std::vector<double> g;
+  for (size_t k = 0; k < z.size(); ++k) {
+    lp += double(k + 1) * z[k] * z[k];
+    g.push_back(3 * double(k + 1) * z[k]);
+  }
+  check("sliced parameter serial", run("sliced", sliced, "{}", z), lp, g);
+  if (thread_safe_build())
+    check("sliced parameter grainsize 1, 4 threads",
+          run("sliced", sliced, "{}", z, 0, chunks, 1, &*team), lp, g);
+}
+
+// Nested calls. The partial sum's pullback stands for its whole primal, so
+// a @vjp call inside the primal (f, pullback 3x) takes none of its own; a
+// reduce_sum inside another @vjp primal takes that primal's pullback; and a
+// plain function between the model and the reduce_sum changes nothing.
+void higher_order_nested() {
+  const double v = seven_weighted(), t = 0.6;
+  // f(theta) = theta^2, so outer_part's value is part's; its pullback is
+  // 5 theta sum(k x_k), where f's pullback would give 3 and f's body 2.
+  const std::string outer_part = with_f(R"(
+  real op_vjp(data array[] real xs, int s, int e, real theta, real y,
+              real dy) {
+    real g = 0;
+    for (i in 1:size(xs)) g += (s + i - 1) * xs[i];
+    return dy * 5 * theta * g;
+  }
+  @vjp(op_vjp)
+  real outer_part(data array[] real xs, int s, int e, real theta) {
+    real v = 0;
+    for (i in 1:size(xs)) v += (s + i - 1) * xs[i];
+    return f(theta) * v;
+  }
+)",
+                                        R"(
+data { int N; array[N] real x; }
+parameters { real theta; }
+model { target += reduce_sum(outer_part, x, 1, theta); }
+)");
+  CompileOptions chunks;
+  chunks.reduce_sum_threads = 4;
+  chunks.reduce_sum_min_chunk_ns = 0;
+  std::optional<ReduceExecutionContext> team;
+  if (thread_safe_build()) team.emplace(4);
+  ReduceExecutionContext* team_ptr = team ? &*team : nullptr;
+  const size_t sites = thread_safe_build() ? 1 : 0;
+  check("@vjp call inside a @vjp partial sum",
+        run("outer_part", outer_part, kSevenData, {t}, 0, chunks, sites,
+            team_ptr),
+        t * t * v, {5 * t * v});
+
+  // whole's pullback is 11 whatever its body computes.
+  const std::string inside = "functions {" + std::string(kPart) + R"(
+  real whole_vjp(data array[] real xs, real theta, real y, real dy) {
+    return dy * 11;
+  }
+  @vjp(whole_vjp)
+  real whole(data array[] real xs, real theta) {
+    return reduce_sum(part, xs, 1, theta);
+  }
+}
+data { int N; array[N] real x; }
+parameters { real theta; }
+model { target += whole(x, theta); }
+)";
+  const Run in_primal =
+      run("in_primal", inside, kSevenData, {t}, 0, chunks, sites, team_ptr);
+  check("reduce_sum inside a @vjp primal", in_primal, t * t * v, {11});
+
+  // A plain wrapper, and the call in a loop, where the serial path runs.
+  const std::string wrapped = "functions {" + std::string(kPart) + R"(
+  real wrap(data array[] real xs, real theta) {
+    return reduce_sum(part, xs, 1, theta);
+  }
+}
+data { int N; array[N] real x; }
+parameters { real theta; }
+model {
+  target += wrap(x, theta);
+  for (j in 1:2) target += reduce_sum_static(part, x, 1, j * theta);
+}
+)";
+  // j theta contributes (j theta)^2 v with the derivative 3 j^2 theta v.
+  check("reduce_sum in a plain function and in a loop",
+        run("wrapped", wrapped, kSevenData, {t}, 0, chunks, sites, team_ptr),
+        t * t * v * (1 + 1 + 4), {3 * t * v * (1 + 1 + 4)});
+}
+
+// map_rect inlines its job once per job: each takes the pullback, 5 xr for
+// phi and 7 theta xi for theta (the true ones are xr and 2 theta xi).
+const char* kMapRect = R"(
+functions {
+  tuple(vector, vector) job_vjp(vector phi, vector theta,
+                                data array[] real xr, data array[] int xi,
+                                vector y, vector dy) {
+    return ([5 * dy[1] * xr[1]]', [7 * dy[1] * theta[1] * xi[1]]');
+  }
+  @vjp(job_vjp)
+  vector job(vector phi, vector theta, data array[] real xr,
+             data array[] int xi) {
+    return [phi[1] * xr[1] + square(theta[1]) * xi[1]]';
+  }
+}
+data { array[3, 1] real xr; array[3, 1] int xi; }
+parameters { vector[1] phi; array[3] vector[1] theta; }
+model { target += sum(map_rect(job, phi, theta, xr, xi)); }
+)";
+const char* kMapRectData =
+    R"({"xr": [[0.5], [-1.5], [2]], "xi": [[1], [2], [3]]})";
+
+void higher_order_map_rect() {
+  const double xr[] = {0.5, -1.5, 2}, phi = 0.75;
+  const int xi[] = {1, 2, 3};
+  const std::vector<double> th = {0.25, -0.5, 1.25};
+  double lp = 0, dphi = 0;
+  std::vector<double> grad{0};
+  for (int j = 0; j < 3; ++j) {
+    lp += phi * xr[j] + th[j] * th[j] * xi[j];
+    dphi += 5 * xr[j];
+    grad.push_back(7 * th[j] * xi[j]);
+  }
+  grad[0] = dphi;
+  check("map_rect",
+        run("map_rect", kMapRect, kMapRectData, {phi, th[0], th[1], th[2]}), lp,
+        grad);
+}
+
+// The interpreter and the JIT give the same bits for a @vjp partial sum
+// and a @vjp job, run in one process.
+void higher_order_engines_match() {
+  struct Case {
+    std::string name, src, data;
+    std::vector<double> q;
+  };
+  const std::vector<Case> cases = {
+      {"reduce_sum",
+       "functions {" + std::string(kPart) + R"(}
+data { int N; array[N] real x; }
+parameters { real theta; }
+model { target += reduce_sum(part, x, 1, theta); }
+)",
+       kSevenData,
+       {0.6}},
+      {"map_rect", kMapRect, kMapRectData, {0.75, 0.25, -0.5, 1.25}}};
+  CompileOptions chunks;
+  chunks.reduce_sum_threads = 4;
+  chunks.reduce_sum_min_chunk_ns = 0;
+  std::optional<ReduceExecutionContext> team;
+  if (thread_safe_build()) team.emplace(4);
+  for (const Case& c : cases) {
+    for (bool threaded : {false, true}) {
+      if (threaded && (!thread_safe_build() || c.name != "reduce_sum"))
+        continue;
+      Run r[2];
+      for (int jit = 0; jit < 2; ++jit) {
+        if (jit) {
+          test_unsetenv("STANLI_DISABLE_JIT");
+          test_setenv("STANLI_JIT_FORCE", "1");
+          test_setenv("STANLI_JIT_SYNC", "1");
+        } else {
+          test_unsetenv("STANLI_JIT_FORCE");
+          test_setenv("STANLI_DISABLE_JIT", "1");
+        }
+        r[jit] = threaded
+                     ? run(c.name, c.src, c.data, c.q, 0, chunks, 1, &*team)
+                     : run(c.name, c.src, c.data, c.q);
+      }
+      const std::string what =
+          c.name + (threaded ? " on 4 threads" : " serial");
+      expect_true(what + ": engines give the same log density",
+                  std::memcmp(&r[0].lp, &r[1].lp, sizeof(double)) == 0);
+      expect_true(what + ": engines give the same gradient",
+                  r[0].grad.size() == r[1].grad.size() &&
+                      std::memcmp(r[0].grad.data(), r[1].grad.data(),
+                                  r[0].grad.size() * sizeof(double)) == 0);
+    }
+  }
+  test_unsetenv("STANLI_DISABLE_JIT");
+  test_unsetenv("STANLI_JIT_FORCE");
+  test_unsetenv("STANLI_JIT_SYNC");
+}
+
 // A forward declaration without the annotation and a definition with it:
 // the call takes the pullback.
 void forward_declaration() {
@@ -682,6 +950,28 @@ model {
                                         "{}");
                  }),
                  want);
+  // The right-hand side itself has the @vjp: the solver would
+  // differentiate its body and ignore the pullback.
+  const std::string direct = R"(
+functions {
+  tuple(real, vector, real) rhs_vjp(real t, vector y, real k, vector z,
+                                    vector dz) {
+    return (0, 3 * dz, 0);
+  }
+  @vjp(rhs_vjp)
+  vector rhs(real t, vector y, real k) { return -k * y; }
+}
+parameters { real<lower=0> k; }
+model {
+  array[1] vector[1] ys = ode_rk45(rhs, [1.0]', 0, {1.0}, k);
+  target += ys[1][1];
+}
+)";
+  expect_refused("@vjp right-hand side", error_of([&] {
+                   (void)compile_source("ode_direct_vjp", direct, "{}");
+                 }),
+                 "@vjp function 'rhs' is not supported inside solver "
+                 "callbacks");
 }
 
 // stanc3 checks @vjp's pullback and suffix itself, so these reach the
@@ -755,21 +1045,14 @@ model { target += f(theta); }
 }  // namespace
 
 int main() {
-  const std::vector<void (*)()> cases = {scalar,
-                                         nested,
-                                         int_actuals,
-                                         recurrence,
-                                         tuple_real_real,
-                                         tuple_real_vector,
-                                         mixed_data,
-                                         containers,
-                                         overloads_and_same_body,
-                                         density,
-                                         partial_sums,
-                                         printing_pullback,
-                                         forward_declaration,
-                                         solver_callbacks,
-                                         malformed_mir};
+  const std::vector<void (*)()> cases = {
+      scalar, nested, int_actuals, recurrence, tuple_real_real,
+      tuple_real_vector, mixed_data, containers, overloads_and_same_body,
+      density, partial_sums, higher_order_reduce_sum, higher_order_nested,
+      higher_order_map_rect, printing_pullback, forward_declaration,
+      solver_callbacks, malformed_mir,
+      // Last: it changes the engine.
+      higher_order_engines_match};
   for (auto c : cases) {
     try {
       c();

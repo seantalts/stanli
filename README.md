@@ -146,9 +146,10 @@ stanli, not with CmdStan.
   stanli's own stdlib uses `@vjp` for derivatives that must stay accurate (see
   [runtime/stdlib/README.md](runtime/stdlib/README.md#vjp-means-a-hand-written-derivative)).
   You can also use it on your own functions, with some limits. `f` cannot end
-  in `_lp`, `_jacobian` or `_rng`. `g` must not print or raise an error. A
-  user `@vjp` function cannot be called inside an ODE or other solver
-  callback.
+  in `_lp`, `_jacobian` or `_rng`. `g` must not print or raise an error.
+  `reduce_sum`, `reduce_sum_static` and `map_rect` use `g` when you pass
+  them `f`. A user `@vjp` function cannot be an ODE or other solver
+  callback, or be called inside one.
 
 - **Value and gradient in one pass with `@grad(vg)`:** for a function `f`
   that returns `real`, declare `f` without a body and write one function

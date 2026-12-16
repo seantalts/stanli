@@ -16,9 +16,11 @@
 
 #include <stanli/compile.hpp>
 #include <stanli/mir_decode.hpp>
+#include <stanli/reduce_sum.hpp>
 #include <stanli/stanc_result.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_runner.hpp>
+#include <stanli/threading.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -541,6 +543,56 @@ model { target += reduce_sum(part_lpdf, a, 1, x); }
     check("reduce_sum N=" + std::to_string(n), run("rs", src, data, {2.0}),
           4.0 * n, {6.0 * n});
   }
+  // Chunks of grainsize 1, on a team of four threads, for reduce_sum and
+  // reduce_sum_static.
+  if (!thread_safe_build()) return;
+  CompileOptions chunks;
+  chunks.reduce_sum_threads = 4;
+  chunks.reduce_sum_min_chunk_ns = 0;
+  ReduceExecutionContext team(4);
+  const std::string data = R"({"N": 7, "a": [0, 0, 0, 0, 0, 0, 0]})";
+  for (const std::string call : {"reduce_sum", "reduce_sum_static"}) {
+    std::string model = src;
+    model.replace(model.find("reduce_sum("), 10, call);
+    CompiledModel cm =
+        compile_model(stanc("rs1", model), DataMap::from_json(data), 1, chunks);
+    expect_true(call + " grainsize 1: chunked",
+                cm.reduce_sum_chunks.size() == 1);
+    Executor ex(std::move(cm.program));
+    ex.set_reduce_context(&team);
+    ex.params_data()[0] = 2.0;
+    Run r;
+    r.grad.assign(1, 0.0);
+    r.lp = ex.gradient(r.grad.data());
+    check(call + " grainsize 1, 4 threads", r, 4.0 * 7, {6.0 * 7});
+  }
+}
+
+// A @grad function that a solver calls directly: as for a @grad call inside
+// a solver callback, the solver differentiates vg's value. The partials
+// here are 0, so the gradient shows that they were not used. (stanc3 gives
+// f the body `return vg(...).1`; the callback now lowers f through
+// grad_call, as a direct call does, and must keep this result.)
+void solver_callback() {
+  const std::string src = R"(
+functions {
+  tuple(real, real, real, array[] real) ig_vg(real x, real xc,
+                                              array[] real theta,
+                                              data array[] real xr,
+                                              data array[] int xi) {
+    return (theta[1] * square(x), 0, 0, {0.0});
+  }
+  @grad(ig_vg)
+  real ig(real x, real xc, array[] real theta, data array[] real xr,
+          data array[] int xi);
+}
+parameters { real k; }
+model { target += integrate_1d(ig, 0, 1, {k}, {0.0}, {0}); }
+)";
+  const Run r = run("integrand", src, "{}", {1.5});
+  expect_true("@grad integrand: log density", std::fabs(r.lp - 0.5) < 1e-12);
+  expect_true("@grad integrand: gradient",
+              r.grad.size() == 1 && std::fabs(r.grad[0] - 1.0 / 3) < 1e-12);
 }
 
 // A rolled loop whose body refuses goes back to its state before the loop
@@ -663,6 +715,7 @@ int main() {
                                          inside_vjp,
                                          malformed_mir,
                                          reduce_sum_reducer,
+                                         solver_callback,
                                          loop_rollback,
                                          unread_partial_scope};
   for (auto c : cases) {
