@@ -237,11 +237,11 @@ impl<'a, 'b> Lower<'a, 'b> {
             .into_iter()
             .map(|(c, ec)| {
                 let sv = self.b.declare_var(F64);
-                let s0 = self.ld(c, Ix::C(0));
+                let s0 = self.ld_split(c);
                 self.b.def_var(sv, s0);
                 let ev = ec.map(|ecm| {
                     let v = self.b.declare_var(F64);
-                    let e0 = self.ld(ecm, Ix::C(0));
+                    let e0 = self.ld_split(ecm);
                     self.b.def_var(v, e0);
                     v
                 });
@@ -796,13 +796,15 @@ impl<'a, 'b> Lower<'a, 'b> {
                 if has_shadows {
                     let mut dst_vars: Vec<(Variable, Option<Variable>)> =
                         Vec::with_capacity(dst_cells.len());
+                    // A promoted cell's variable lives across the block math
+                    // calls of the whole loop: the lane loop works on copies.
                     for &(c, ec) in &dst_cells {
                         let sv = l.b.declare_var(F64);
-                        let s0 = l.ld(c, Ix::C(0));
+                        let s0 = l.ld_split(c);
                         l.b.def_var(sv, s0);
                         let ev = ec.map(|ecm| {
                             let v = l.b.declare_var(F64);
-                            let e0 = l.ld(ecm, Ix::C(0));
+                            let e0 = l.ld_split(ecm);
                             l.b.def_var(v, e0);
                             v
                         });
@@ -864,10 +866,10 @@ impl<'a, 'b> Lower<'a, 'b> {
                     for (di, &(c, ec)) in dst_cells.iter().enumerate() {
                         let (sv, ev) = dst_vars[di];
                         let sf = l.b.use_var(sv);
-                        l.st(c, Ix::C(0), sf);
+                        l.st_split(c, sf);
                         if let (Some(ecm), Some(ev)) = (ec, ev) {
                             let ef = l.b.use_var(ev);
-                            l.st(ecm, Ix::C(0), ef);
+                            l.st_split(ecm, ef);
                         }
                     }
                 }
@@ -3872,10 +3874,10 @@ impl OuterAccumVars {
         }
         for &(c, ec, sv, ev) in &self.shadows {
             let sf = l.b.use_var(sv);
-            l.st(c, Ix::C(0), sf);
+            l.st_split(c, sf);
             if let (Some(ecm), Some(ev)) = (ec, ev) {
                 let ef = l.b.use_var(ev);
-                l.st(ecm, Ix::C(0), ef);
+                l.st_split(ecm, ef);
             }
         }
     }
@@ -3890,10 +3892,10 @@ impl OuterAccumVars {
             l.b.def_var(v, r);
         }
         for &(c, ec, sv, ev) in &self.shadows {
-            let sr = l.ld(c, Ix::C(0));
+            let sr = l.ld_split(c);
             l.b.def_var(sv, sr);
             if let (Some(ecm), Some(ev)) = (ec, ev) {
-                let er = l.ld(ecm, Ix::C(0));
+                let er = l.ld_split(ecm);
                 l.b.def_var(ev, er);
             }
         }

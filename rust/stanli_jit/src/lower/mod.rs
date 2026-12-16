@@ -3261,6 +3261,40 @@ impl<'a, 'b> Lower<'a, 'b> {
         let e2 = self.b.ins().select(fin_s, e2, e);
         (sum, e2)
     }
+    /// `x` as a new SSA value: `x + -0.0`, which equals `x` bit for bit
+    /// (+0.0 stays +0.0 when rounding to nearest). A serial lane loop that
+    /// starts from a promoted cell's variable and writes its result back to
+    /// that variable shares one live range with it. When the variable is
+    /// live across a call, as in a block loop that calls a block math
+    /// function, that live range sits in a spill slot on x86-64, where no
+    /// float register survives a call, and every lane then loads and stores
+    /// the accumulator. Copying the value on the way into and out of the
+    /// lane loop gives the loop's own values a live range without the call,
+    /// and they stay in registers.
+    fn split_live_range(&mut self, x: Value) -> Value {
+        let nz = self.fconst(-0.0);
+        self.b.ins().fadd(x, nz)
+    }
+    /// The scalar in cell `c`, for an accumulator that a loop carries in a
+    /// variable of its own: a copy (`split_live_range`) when a promoted
+    /// variable holds the cell.
+    fn ld_split(&mut self, c: Mem) -> Value {
+        let x = self.ld(c, Ix::C(0));
+        if self.slot_of(c, Ix::C(0)).is_some() {
+            self.split_live_range(x)
+        } else {
+            x
+        }
+    }
+    /// Stores such an accumulator back into cell `c`, as `ld_split` read it.
+    fn st_split(&mut self, c: Mem, x: Value) {
+        let x = if self.slot_of(c, Ix::C(0)).is_some() {
+            self.split_live_range(x)
+        } else {
+            x
+        };
+        self.st(c, Ix::C(0), x);
+    }
     /// A buffer of `n` doubles of -0.0 above the f64 tape's top, for a
     /// callout that adds into a cell which a kCompensated op folds into (the
     /// interpreter's fold_begin). Nothing is pushed: the top stays.

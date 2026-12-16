@@ -188,6 +188,13 @@ class ModelPipeline {
       pass_dce_and_cleanup(m_, fn_);
       stage("cse_post_partition");
     }
+    // A density's argument check and its support test loop over the same
+    // trips and compute the same values: one loop computes them once.
+    if (pass_merge_check_loops(m_, fn_) > 0) {
+      if (opt_.cse) pass_cse(m_, fn_, opt_);
+      pass_dce_and_cleanup(m_, fn_);
+      stage("merge_check_loops");
+    }
     return n_inlined;
   }
 
