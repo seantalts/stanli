@@ -80,11 +80,11 @@ class PeUnwindTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid unwind-info version"):
             check(data)
 
-    def test_empty_range_names_function(self):
-        data = image([(0x1000, 0x1020, 0x2100), (0x1040, 0x1040, 0x2100),
+    def test_bad_record_names_function(self):
+        data = image([(0x1000, 0x1020, 0x2100), (0x1040, 0x1030, 0x2100),
                       (0x1040, 0x1080, 0x2100)],
                      symbols=[(b"first", 1, 0x0, 2),
-                              (b"_ZN5stanli4emptyEv", 1, 0x40, 2),
+                              (b"_ZN5stanli8reversedEv", 1, 0x40, 2),
                               (b"alias", 1, 0x40, 3),
                               (b"after", 1, 0x80, 2),
                               (b".text", 1, 0x0, 3)],
@@ -94,23 +94,69 @@ class PeUnwindTest(unittest.TestCase):
         message = str(caught.exception)
         self.assertIn("1 bad runtime-function record(s) of 3", message)
         self.assertIn("record 1: begin 0x1040 (.text$long_name+0x40)", message)
-        self.assertIn("empty (begin == end)", message)
-        self.assertIn("at or before: _ZN5stanli4emptyEv, alias at 0x1040 "
+        self.assertIn("reversed runtime-function range (end is 0x10 before "
+                      "begin)", message)
+        self.assertIn("at or before: _ZN5stanli8reversedEv, alias at 0x1040 "
                       "(begin is +0x0)", message)
         self.assertIn("next symbol: after at 0x1080", message)
         self.assertIn("previous record: 0x1000..0x1020; at or before: first",
                       message)
         self.assertNotIn(".text at", message)
 
-    def test_reversed_range(self):
-        with self.assertRaisesRegex(ValueError, "reversed \\(end is 0x10 "
-                                    "before begin\\)"):
-            check(image([(0x1040, 0x1030, 0x2100)],
-                        symbols=[(b"f", 1, 0x0, 2)]))
+    # MinGW GCC with winpthreads r777 emits a RUNTIME_FUNCTION for the empty
+    # cold partition do_sema_b_wait_intern.cold. The linker put it at the
+    # same address as clock_getres64.cold, before it in stanli_check.exe
+    # and after it in stanli_run.exe and stanli.dll.
+    TIE_EMPTY_FIRST = [(0x1000, 0x1020, 0x2100), (0x1030, 0x1036, 0x2100),
+                       (0x1040, 0x1040, 0x2100), (0x1040, 0x104a, 0x2100)]
+    TIE_EMPTY_SECOND = [(0x1040, 0x104a, 0x2100), (0x1040, 0x1040, 0x2100),
+                        (0x104a, 0x1050, 0x2100)]
+
+    def test_empty_record_before_its_tie_is_accepted(self):
+        self.assertEqual(check(image(self.TIE_EMPTY_FIRST)), 4)
+
+    def test_empty_record_after_its_tie_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "empty runtime-function record "
+                                    "sorts inside an earlier record"):
+            check(image(self.TIE_EMPTY_SECOND))
+
+    def test_empty_records_at_section_end_and_alone(self):
+        self.assertEqual(check(image([(0x1000, 0x1000, 0x2100),
+                                      (0x1000, 0x1010, 0x2100),
+                                      (0x1200, 0x1200, 0x2100)])), 3)
+
+    def test_rule_matches_the_binary_search(self):
+        """The checker accepts a table exactly when lookup finds every record.
+
+        lookup() is the search that Wine and ReactOS implement for
+        RtlLookupFunctionEntry. A miss makes the unwinder treat the code as
+        a leaf function.
+        """
+        def lookup(records, pc):
+            low, high = 0, len(records) - 1
+            while low <= high:
+                middle = (low + high) // 2
+                begin, end, _ = records[middle]
+                if pc < begin:
+                    high = middle - 1
+                elif pc >= end:
+                    low = middle + 1
+                else:
+                    return middle
+            return None
+
+        def every_address_found(records):
+            return all(lookup(records, pc) == index
+                       for index, (begin, end, _) in enumerate(records)
+                       for pc in range(begin, end))
+
+        self.assertTrue(every_address_found(self.TIE_EMPTY_FIRST))
+        self.assertFalse(every_address_found(self.TIE_EMPTY_SECOND))
+        self.assertIsNone(lookup(self.TIE_EMPTY_SECOND, 0x1040))
 
     def test_reports_every_bad_record(self):
         with self.assertRaises(ValueError) as caught:
-            check(image([(0x1000, 0x1000, 0x2100), (0x1010, 0x1020, 0x2100),
+            check(image([(0x1004, 0x1000, 0x2100), (0x1010, 0x1020, 0x2100),
                          (0x1030, 0x1028, 0x2100)]))
         message = str(caught.exception)
         self.assertIn("2 bad runtime-function record(s) of 3", message)
@@ -120,7 +166,7 @@ class PeUnwindTest(unittest.TestCase):
 
     def test_stripped_image_says_so(self):
         with self.assertRaisesRegex(ValueError, "no COFF symbol table"):
-            check(image([(0x1000, 0x1000, 0x2100)]))
+            check(image([(0x1004, 0x1000, 0x2100)]))
 
     def test_range_in_data_section(self):
         with self.assertRaisesRegex(ValueError, "0x2000 \\(.pdata\\+0x0\\)"):
@@ -128,7 +174,7 @@ class PeUnwindTest(unittest.TestCase):
 
     def test_demangler_applies_to_names(self):
         with self.assertRaisesRegex(ValueError, "at or before: <f>"):
-            check(image([(0x1000, 0x1000, 0x2100)],
+            check(image([(0x1004, 0x1000, 0x2100)],
                         symbols=[(b"f", 1, 0x0, 2)]),
                   demangle=lambda name: f"<{name}>")
 

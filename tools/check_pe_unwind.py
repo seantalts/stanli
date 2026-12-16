@@ -220,24 +220,39 @@ def check(data, demangle=lambda name: name):
                for index in range(count)]
 
     def executable(begin, end):
-        return any(s["rva"] <= begin < end <= s["rva"] + s["virtual_size"]
+        # An empty record may sit at the very end of a code section.
+        return any(s["rva"] <= begin and end <= s["rva"] + s["virtual_size"]
+                   and (begin < end or begin <= s["rva"] + s["virtual_size"])
                    and s["flags"] & IMAGE_SCN_MEM_EXECUTE
                    for s in image.sections)
 
+    # The lookup is a binary search over BeginAddress: it goes left when
+    # pc < BeginAddress, right when pc >= EndAddress, and otherwise returns
+    # the record. It finds every address of every non-empty record exactly
+    # when each record begins at or after the largest EndAddress before it.
+    # An empty record (begin == end) contains no address, so the search
+    # never returns it and passes over it in the right direction. MinGW
+    # GCC emits one for an empty .cold partition (winpthreads r777,
+    # do_sema_b_wait_intern.cold), so it is allowed. If an empty record
+    # sorts after a record with the same begin, a probe that lands on it
+    # goes right and skips that record, so the ordering rule still applies.
     bad = []
     previous_end = 0
     for index, (begin, end, unwind) in enumerate(records):
         faults = []
-        if begin == end:
-            faults.append("empty or reversed runtime-function range: empty "
-                          "(begin == end)")
-        elif begin > end:
-            faults.append("empty or reversed runtime-function range: "
-                          f"reversed (end is 0x{begin - end:x} before begin)")
+        if begin > end:
+            faults.append("reversed runtime-function range "
+                          f"(end is 0x{begin - end:x} before begin)")
         if begin < previous_end:
-            faults.append("overlapping or unsorted runtime-function range "
-                          f"(previous end 0x{previous_end:x})")
-        if begin < end and not executable(begin, end):
+            if begin == end:
+                faults.append(
+                    "empty runtime-function record sorts inside an earlier "
+                    f"record (previous end 0x{previous_end:x}); a binary "
+                    "search that probes it moves right and skips that record")
+            else:
+                faults.append("overlapping or unsorted runtime-function range "
+                              f"(previous end 0x{previous_end:x})")
+        if begin <= end and not executable(begin, end):
             faults.append(f"runtime-function range 0x{begin:x}..0x{end:x} is "
                           "not executable (out of section or in a "
                           "non-code section)")
