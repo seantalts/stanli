@@ -1048,11 +1048,69 @@ static void test_categorical_array_scaled() {
   stan::math::recover_memory();
 }
 
-// Stan Math adds the rows' log normalizers, maxima and selected logits as
-// three separate sums. With logits near 100 the second and third sums cancel
-// to the result's scale, and their rounding errors survive (7 ULP here, 25
-// ULP in grsm_latent_reg_irt). Every input and logit is exact in double, so
-// the 60-digit value below is the exact log density at these inputs.
+// One row through the kernel's elementwise form, with every operand active
+// and an output adjoint of w. Returns d lp / d x and sets *out to the value.
+static double clglm_one_row_dx(const double* alpha, const double* beta, int yv,
+                               double w, double* out) {
+  using namespace stanli;
+  const Kernel* kernel = find_kernel(OP_CATEGORICAL_LOGIT_GLM_LPMF);
+  std::vector<int> idata = {yv};
+  append_glm_layout(idata, 1, 1, 0);
+  double x = 0.0;
+  double x_adj = 0.0, alpha_adj[2] = {0.0, 0.0}, beta_adj[2] = {0.0, 0.0};
+  KernelCtx ctx{};
+  ctx.n_in = 3;
+  ctx.in[0] = Desc{&x, 1};
+  ctx.in[1] = Desc{const_cast<double*>(alpha), 2};
+  ctx.in[2] = Desc{const_cast<double*>(beta), 2};
+  ctx.in_adj[0] = Desc{&x_adj, 1};
+  ctx.in_adj[1] = Desc{alpha_adj, 2};
+  ctx.in_adj[2] = Desc{beta_adj, 2};
+  ctx.out = Desc{out, 1};
+  ctx.out_adj_vec = Desc{&w, 1};
+  ctx.idata = idata.data();
+  ctx.n_idata = (int64_t)idata.size();
+  ctx.variant = DensityMode{0x7, true, false}.byte();
+  KernelShape shape;
+  shape.opcode = OP_CATEGORICAL_LOGIT_GLM_LPMF;
+  shape.variant = ctx.variant;
+  shape.n_in = 3;
+  shape.in_len[0] = 1;
+  shape.in_len[1] = 2;
+  shape.in_len[2] = 2;
+  shape.out_len = 1;
+  std::vector<double> scratch((size_t)kernel->scratch_size(shape),
+                              std::numeric_limits<double>::quiet_NaN());
+  ctx.scratch = scratch.data();
+  kernel->forward(ctx);
+  kernel->backward(ctx);
+  return x_adj;
+}
+
+// The summed form through the runner, for more than 32 rows (rows of them),
+// all at x = 0. Row n has outcome 1 + n % 2. Returns the value, and grad gets
+// rows + 4 entries.
+static double clglm_summed_grad(const double* alpha, const double* beta,
+                                int rows, std::vector<double>& grad) {
+  using namespace stanli;
+  std::vector<int> idata;
+  for (int n = 0; n < rows; ++n) idata.push_back(1 + n % 2);
+  append_glm_layout(idata, rows, 1, 0);
+  OpList g;
+  const int Xs = g.add_slot(rows, true);
+  const int as = g.add_slot(2, true);
+  const int bs = g.add_slot(2, true);
+  const int lp = g.add_slot(1, false);
+  g.add_op(OP_CATEGORICAL_LOGIT_GLM_LPMF, {Xs, as, bs}, lp, idata);
+  g.result_slot = lp;
+  OpListRunner ex(std::move(g));
+  std::fill_n(ex.param_ptr(Xs), rows, 0.0);
+  std::copy(alpha, alpha + 2, ex.param_ptr(as));
+  std::copy(beta, beta + 2, ex.param_ptr(bs));
+  grad.assign((size_t)rows + 4, 0.0);
+  return ex.gradient(grad.data());
+}
+
 // When every class has the same weight on a column of X, a shift of that
 // column moves all the logits alike and leaves each log probability fixed:
 // d lp / d x is exactly 0. With a weight of 2^60, an exp that rounds one ULP
@@ -1073,36 +1131,8 @@ static void test_categorical_glm_common_shift() {
       const std::string tag =
           "categorical glm common shift y=" + std::to_string(yv) +
           " w=" + std::to_string(w);
-      std::vector<int> idata = {yv};
-      append_glm_layout(idata, 1, 1, 0);
-      double x = 0.0, out = 0.0;
-      double x_adj = 0.0, alpha_adj[2] = {0.0, 0.0}, beta_adj[2] = {0.0, 0.0};
-      KernelCtx ctx{};
-      ctx.n_in = 3;
-      ctx.in[0] = Desc{&x, 1};
-      ctx.in[1] = Desc{const_cast<double*>(alpha), 2};
-      ctx.in[2] = Desc{const_cast<double*>(beta), 2};
-      ctx.in_adj[0] = Desc{&x_adj, 1};
-      ctx.in_adj[1] = Desc{alpha_adj, 2};
-      ctx.in_adj[2] = Desc{beta_adj, 2};
-      ctx.out = Desc{&out, 1};
-      ctx.out_adj_vec = Desc{&w, 1};
-      ctx.idata = idata.data();
-      ctx.n_idata = (int64_t)idata.size();
-      ctx.variant = DensityMode{0x7, true, false}.byte();
-      KernelShape shape;
-      shape.opcode = OP_CATEGORICAL_LOGIT_GLM_LPMF;
-      shape.variant = ctx.variant;
-      shape.n_in = 3;
-      shape.in_len[0] = 1;
-      shape.in_len[1] = 2;
-      shape.in_len[2] = 2;
-      shape.out_len = 1;
-      std::vector<double> scratch((size_t)kernel->scratch_size(shape),
-                                  std::numeric_limits<double>::quiet_NaN());
-      ctx.scratch = scratch.data();
-      kernel->forward(ctx);
-      kernel->backward(ctx);
+      double out = 0.0;
+      const double x_adj = clglm_one_row_dx(alpha, beta, yv, w, &out);
       expect_true(tag + " finite value", std::isfinite(out));
       if (std::isinf(w))
         expect_true(tag + " dX is 0 * inf", std::isnan(x_adj));
@@ -1110,24 +1140,9 @@ static void test_categorical_glm_common_shift() {
         expect_true(tag + " dX is +0", x_adj == 0.0 && !std::signbit(x_adj));
     }
 
-  // The summed form over 40 rows, all at x = 0, through the runner.
   const int rows = 40;
-  std::vector<int> idata;
-  for (int n = 0; n < rows; ++n) idata.push_back(1 + n % 2);
-  append_glm_layout(idata, rows, 1, 0);
-  OpList g;
-  const int Xs = g.add_slot(rows, true);
-  const int as = g.add_slot(2, true);
-  const int bs = g.add_slot(2, true);
-  const int lp = g.add_slot(1, false);
-  g.add_op(OP_CATEGORICAL_LOGIT_GLM_LPMF, {Xs, as, bs}, lp, idata);
-  g.result_slot = lp;
-  OpListRunner ex(std::move(g));
-  std::fill_n(ex.param_ptr(Xs), rows, 0.0);
-  std::copy(alpha, alpha + 2, ex.param_ptr(as));
-  std::copy(beta, beta + 2, ex.param_ptr(bs));
-  std::vector<double> grad(rows + 4);
-  const double got = ex.gradient(grad.data());
+  std::vector<double> grad;
+  const double got = clglm_summed_grad(alpha, beta, rows, grad);
   expect_true("categorical glm common shift summed value", std::isfinite(got));
   int nonzero = 0;
   for (int n = 0; n < rows; ++n)
@@ -1135,6 +1150,37 @@ static void test_categorical_glm_common_shift() {
   expect_eq("categorical glm common shift summed dX all +0", nonzero, 0);
 }
 
+// With weights 2^1023 and -2^1023 and equal logits, d lp / d x is
+// beta(y) - (beta(1) + beta(2)) / 2 = beta(y), which is finite. The
+// difference beta(2) - beta(1) overflows to -inf, so the design partials
+// must not form it before scaling by the probability.
+static void test_categorical_glm_weight_overflow() {
+  const double alpha[2] = {0.0, 0.0};
+  const double beta[2] = {0x1p1023, -0x1p1023};
+  for (int yv : {1, 2}) {
+    const std::string tag =
+        "categorical glm weight overflow y=" + std::to_string(yv);
+    double out = 0.0;
+    const double x_adj = clglm_one_row_dx(alpha, beta, yv, 1.0, &out);
+    expect_eq(tag + " value", out, std::log(0.5));
+    expect_eq(tag + " dX", x_adj, beta[yv - 1]);
+  }
+
+  const int rows = 40;
+  std::vector<double> grad;
+  const double got = clglm_summed_grad(alpha, beta, rows, grad);
+  expect_true("categorical glm weight overflow summed value",
+              std::isfinite(got));
+  int wrong = 0;
+  for (int n = 0; n < rows; ++n) wrong += grad[(size_t)n] != beta[n % 2];
+  expect_eq("categorical glm weight overflow summed dX", wrong, 0);
+}
+
+// Stan Math adds the rows' log normalizers, maxima and selected logits as
+// three separate sums. With logits near 100 the second and third sums cancel
+// to the result's scale, and their rounding errors survive (7 ULP here, 25
+// ULP in grsm_latent_reg_irt). Every input and logit is exact in double, so
+// the 60-digit value below is the exact log density at these inputs.
 static void test_categorical_glm_long_sum() {
   using namespace stanli;
   using stan::math::var;
@@ -1748,6 +1794,7 @@ int main() {
   test_categorical_array_scaled();
   test_categorical_glm_long_sum();
   test_categorical_glm_common_shift();
+  test_categorical_glm_weight_overflow();
   test_categorical_glm_alternating_shapes();
   test_ordered_logistic_glm_data_x_edges();
   test_ordered_logistic_glm_close_cutpoints();

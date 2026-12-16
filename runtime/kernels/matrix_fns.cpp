@@ -3392,9 +3392,12 @@ void blglm_fwd(KernelCtx& ctx) { ctx.out.data[0] = blglm_eval(ctx); }
 // column is the same, a shift of x_i(c) moves all the logits alike, and the
 // exact partial is 0. Each difference is then an exact 0, so this form gives
 // 0 however the exps round. Stan Math's form leaves beta(c, y_i) times the
-// rounding error of sum_k p_ik, which a large beta magnifies. e holds the
-// exps (rows x classes) and inv_sum each row's 1 / sum_k e_ik. by is scratch
-// for one double per row.
+// rounding error of sum_k p_ik, which a large beta magnifies. A difference of
+// two finite weights can overflow (2^1023 - -2^1023) while the partial is
+// finite. That term is then formed as p_ik beta(c, k) - p_ik beta(c, y_i),
+// since p_ik <= 1 scales each weight down first. e holds the exps
+// (rows x classes) and inv_sum each row's 1 / sum_k e_ik. by is scratch for
+// one double per row.
 void clglm_design_partials(const double* e, const double* inv_sum,
                            const double* beta, int64_t rows, int64_t cols,
                            int64_t classes, const int* y, bool scalar_y,
@@ -3409,9 +3412,13 @@ void clglm_design_partials(const double* e, const double* inv_sum,
     for (int64_t k = 0; k < classes; ++k) {
       const double bk = beta[c + k * cols];
       const double* ek = e + k * rows;
-      for (int64_t i = 0; i < rows; ++i) d[i] += ek[i] * (bk - by[i]);
+      for (int64_t i = 0; i < rows; ++i) {
+        const double p = ek[i] * inv_sum[i];
+        const double diff = bk - by[i];
+        d[i] += std::isfinite(diff) ? p * diff : p * bk - p * by[i];
+      }
     }
-    for (int64_t i = 0; i < rows; ++i) d[i] = 0.0 - d[i] * inv_sum[i];
+    for (int64_t i = 0; i < rows; ++i) d[i] = 0.0 - d[i];
   }
 }
 
