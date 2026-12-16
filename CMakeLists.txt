@@ -2518,8 +2518,17 @@ if(Python3_Interpreter_FOUND)
     # Each slow model makes one shard take over a minute in CI, and which
     # shard that is changes as the corpus changes, so every shard gets the
     # same cost (see STANLI_LONG_TESTS).
+    #
+    # PROCESSORS matches --jobs 2. Without it, ctest -j4 on a 4-core runner
+    # starts four shards at once and runs eight model processes on four
+    # cores, which doubles how long each model takes. The models
+    # beta_neg_binomial_cdf, _lcdf and _lccdf run grad_F32 to its limit of
+    # 1e8 iterations at one point, as CmdStan does. Each takes about 45 s
+    # alone on x86_64 Linux, and when the macOS Intel runner was slow and
+    # overloaded they went past the 300 s per-model timeout
+    # (check_stanc3_good.py TIMEOUT).
     set_tests_properties(test_stanc3_good_${_shard_name} PROPERTIES
-                         TIMEOUT 600 COST 40)
+                         TIMEOUT 600 COST 40 PROCESSORS 2)
   endforeach()
   add_test(NAME test_stanc3_good_harness
            COMMAND ${Python3_EXECUTABLE} tests/test_stanc3_good.py
