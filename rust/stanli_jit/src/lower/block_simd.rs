@@ -216,7 +216,11 @@ impl<'a, 'b> Lower<'a, 'b> {
         Ok((off_to_idx, dst_cells))
     }
 
-    /// Loads register-held `lp`/`lp_comp` and unique outer shadow accumulators.
+    /// Loads register-held `lp`/`lp_comp` and unique outer shadow accumulators
+    /// for the register-fused loops. Their variables carry the sums across
+    /// the whole chunk loop, including an AVX kernel call when there is one,
+    /// so copying the cells (`Lower::split_live_range`) would not keep any
+    /// value out of a live range across a call.
     fn load_outer_accum_vars(&mut self, plan: &BlockSimdPlan) -> Result<OuterAccumVars, Fail> {
         let lp = (!plan.target_adds.is_empty()).then(|| {
             let at = self.o.lp as i32;
@@ -698,6 +702,7 @@ impl<'a, 'b> Lower<'a, 'b> {
 
         // Lower each stage (fused register sub-loops and callout/guard barriers) over cur_bn lanes.
         let outer_unchecked = std::mem::replace(&mut self.unchecked_gathers, unchecked_gathers);
+        let stages_start = self.b.func.dfg.num_insts();
         let emitted = self.emit_block_simd_stages(
             &stages,
             plan,
@@ -717,6 +722,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         );
         self.unchecked_gathers = outer_unchecked;
         emitted?;
+        // The stages run again for every block, so a promoted accumulator
+        // cell's variable is live across each call that they make: block
+        // math, an AVX kernel, a pullback.
+        let split = self.calls_since(stages_start);
 
         // Flush TargetAdd terms and outer scalar shadow accumulations:
         // canonical 64-lane compensated chunk reduction when FOR_CHUNK_REDUCE
@@ -796,13 +805,16 @@ impl<'a, 'b> Lower<'a, 'b> {
                 if has_shadows {
                     let mut dst_vars: Vec<(Variable, Option<Variable>)> =
                         Vec::with_capacity(dst_cells.len());
+                    // A promoted cell's variable lives across the calls of
+                    // stages that make them: the lane loop then works on
+                    // copies.
                     for &(c, ec) in &dst_cells {
                         let sv = l.b.declare_var(F64);
-                        let s0 = l.ld(c, Ix::C(0));
+                        let s0 = l.ld_split(c, split);
                         l.b.def_var(sv, s0);
                         let ev = ec.map(|ecm| {
                             let v = l.b.declare_var(F64);
-                            let e0 = l.ld(ecm, Ix::C(0));
+                            let e0 = l.ld_split(ecm, split);
                             l.b.def_var(v, e0);
                             v
                         });
@@ -864,10 +876,10 @@ impl<'a, 'b> Lower<'a, 'b> {
                     for (di, &(c, ec)) in dst_cells.iter().enumerate() {
                         let (sv, ev) = dst_vars[di];
                         let sf = l.b.use_var(sv);
-                        l.st(c, Ix::C(0), sf);
+                        l.st_split(c, sf, split);
                         if let (Some(ecm), Some(ev)) = (ec, ev) {
                             let ef = l.b.use_var(ev);
-                            l.st(ecm, Ix::C(0), ef);
+                            l.st_split(ecm, ef, split);
                         }
                     }
                 }

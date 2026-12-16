@@ -395,6 +395,23 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
                                  const PassOptions& opt,
                                  PassStats* stats = nullptr);
 
+// Merges two For loops over the same trips into one, as an inlined density
+// emits them: a loop that checks an argument (pure ops and Ifs that only
+// reject) and the loop after it that reduces the trips (a pure body whose
+// carried values add up or Or one term per trip, such as the test for an
+// argument outside the support). The merged trip runs the first loop's
+// trip, then the second's, so CSE can share the values that both compute.
+// At most one of the two loops may reject, and no op of the other may
+// throw or have an effect, so the first failing check and its message stay
+// as they were. Ops between the loops may not throw or read the first
+// loop's results. "May not throw" here means anywhere: an op that checks
+// its domain when it runs (log1m, lbeta) does not qualify, even when a
+// proof cleared its kMayThrow, because the proof may rest on the first
+// loop's checks, which no longer run before it. Loops of fewer than 48 trips
+// are left alone, as reverse mode gives a reduction its block form only
+// from 48. Returns the number of merges; the caller runs CSE and DCE.
+int pass_merge_check_loops(Module& m, uint32_t fn_idx);
+
 // Hoists pure elementwise unary ops (OpKind::Unary or pure 1-in/1-out unary
 // CallKernel) above a Gather with constant in-range indices when the number of
 // distinct gathered elements U is smaller than the output length ny:

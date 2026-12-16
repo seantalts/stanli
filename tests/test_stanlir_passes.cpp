@@ -17003,6 +17003,195 @@ model {
 }
 #endif
 
+// pass_merge_check_loops. logistic_lccdf(y | mu, sigma) over 64 parameters
+// emits a loop that checks y and a loop that tests y for +inf. Merged, they
+// must give the same value, gradient and first error as the two loops do,
+// on both engines: the first NaN of y still rejects, with its own index,
+// even when an earlier or a later trip is +inf.
+void test_merge_check_loops() {
+  constexpr int n = 64;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  for (const bool param_mu : {false, true}) {
+    const std::string name =
+        std::string("merge logistic_lccdf") + (param_mu ? " mu" : "");
+    const Prog before = build([&](Builder& b) {
+      const ValueId y = b.param(Type::vec(n), true, true);
+      const ValueId mu =
+          param_mu ? b.param(Type::scalar(), true, true) : b.constant(0.0);
+      b.target_add(b.constant(42.0));
+      KernelSite site;
+      if (!bind_kernel_site(OP_LOGISTIC_LCCDF,
+                            DensityMode{7, false, false}.byte(), {n, 1, 1}, 1,
+                            {}, nullptr, &site))
+        throw std::logic_error("missing logistic_lccdf");
+      site.adjoint_mask = param_mu ? 3u : 1u;
+      const uint32_t sid = b.add_site(site);
+      const ValueId lp =
+          b.call_kernel(sid, {y, mu, b.constant(1.0)}, {Type::scalar()})[0];
+      b.target_add(lp);
+    });
+    Prog inlined = before;
+    PassOptions opt;
+    expect_count(name + " inlined",
+                 pass_inline_stdlib_densities(inlined.m, inlined.fn, opt), 1);
+    Prog merged = inlined;
+    const int n_merged = pass_merge_check_loops(merged.m, merged.fn);
+    pass_cse(merged.m, merged.fn, opt);
+    pass_dce_and_cleanup(merged.m, merged.fn);
+    if (!param_mu) {
+      // mu = 0 folds its check away: nothing stands between the two loops.
+      expect_count(name + " merged", n_merged, 1);
+      expect_count(name + " loops", count(merged, OpKind::For),
+                   count(inlined, OpKind::For) - 1);
+    }
+
+    std::vector<double> valid((size_t)n + (param_mu ? 1 : 0));
+    for (int k = 0; k < n; ++k) valid[(size_t)k] = 0.1 * k - 3.0;
+    auto with = [&](std::initializer_list<std::pair<int, double>> at) {
+      std::vector<double> x = valid;
+      for (const auto& [k, v] : at) x[(size_t)k] = v;
+      return x;
+    };
+    std::vector<std::vector<double>> points = {
+        valid,
+        with({{2, inf}}),             // outside the support: -inf
+        with({{5, nan}, {2, inf}}),   // the check rejects before the test
+        with({{2, nan}, {50, inf}}),  // ... and after it
+        with({{3, nan}, {40, nan}}),  // the first NaN names its index
+        with({{63, nan}}),            // the last trip
+        with({{1, -inf}}),
+    };
+    if (param_mu) {
+      // y is checked before mu.
+      points.push_back(with({{7, nan}, {n, nan}}));
+      points.push_back(with({{n, inf}}));
+    }
+    check_parity(name, inlined, merged, points, 0.0, false);
+    check_parity(name + " jit", inlined, merged, points, 0.0, true);
+
+    auto compiled = compile(merged, true);
+    const Outcome o = evaluate(*compiled, points[2]);
+    expect_true(name + " rejects", o.threw);
+    expect_true(name + " names Random variable[6], got " + o.error,
+                o.error.find("Random variable[6]") != std::string::npos);
+  }
+
+  // normal_lpdf(y | mu, 1) with vectors y and mu checks y, then mu, in two
+  // loops. Those two may not merge: y[5] = NaN must still reject before
+  // mu[2] = inf, though trip 2 comes first.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId y = b.param(Type::vec(n), true, true);
+      const ValueId mu = b.param(Type::vec(n), true, true);
+      KernelSite site;
+      if (!bind_kernel_site(OP_NORMAL_LPDF, DensityMode{7, false, false}.byte(),
+                            {n, n, 1}, 1, {}, nullptr, &site))
+        throw std::logic_error("missing normal_lpdf");
+      site.adjoint_mask = 3u;
+      const uint32_t sid = b.add_site(site);
+      b.target_add(
+          b.call_kernel(sid, {y, mu, b.constant(1.0)}, {Type::scalar()})[0]);
+    });
+    Prog inlined = before;
+    PassOptions opt;
+    expect_count("merge normal inlined",
+                 pass_inline_stdlib_densities(inlined.m, inlined.fn, opt), 1);
+    Prog merged = inlined;
+    pass_merge_check_loops(merged.m, merged.fn);
+    pass_cse(merged.m, merged.fn, opt);
+    pass_dce_and_cleanup(merged.m, merged.fn);
+    std::vector<double> valid(2 * (size_t)n);
+    for (int k = 0; k < 2 * n; ++k) valid[(size_t)k] = 0.05 * k - 2.0;
+    std::vector<double> both = valid, mu_only = valid;
+    both[5] = nan;
+    both[(size_t)n + 2] = inf;
+    mu_only[(size_t)n + 9] = -inf;
+    const std::vector<std::vector<double>> points = {valid, both, mu_only};
+    check_parity("merge normal", inlined, merged, points, 0.0, false);
+    check_parity("merge normal jit", inlined, merged, points, 0.0, true);
+    auto compiled = compile(merged, true);
+    const Outcome o = evaluate(*compiled, both);
+    expect_true("merge normal names Random variable[6], got " + o.error,
+                o.error.find("Random variable[6]") != std::string::npos);
+  }
+}
+
+// pass_merge_check_loops with a checked op whose kMayThrow a proof cleared
+// using the first loop's checks (x <= 1, for log1m). Merging would run that
+// op before the checks of later trips, so x[63] = 2 would raise log1m's
+// domain error instead of the check's rejection. Two layouts: (a) log1m(x)
+// between the check loop and the loop that sums it, which the merge would
+// move above the check loop; (b) a loop that sums log1m(x[63 - i]), whose
+// trip 0 would read x[63] before the check loop reaches it. With exp in
+// place of log1m, which cannot throw, both pairs merge.
+void test_merge_check_loops_keeps_proved_domains() {
+  constexpr int n = 64;
+  for (const bool between : {true, false}) {
+    for (const UnaryOp u : {UnaryOp::Log1m, UnaryOp::Exp}) {
+      const std::string name = std::string("merge keeps domains ") +
+                               (between ? "(a)" : "(b)") +
+                               (u == UnaryOp::Log1m ? " log1m" : " exp");
+      Prog before = build([&](Builder& b) {
+        const ValueId x = b.param(Type::vec(n), true, true);
+        b.for_loop(i32(b, 0), i32(b, n - 1), {},
+                   [&](ValueId i, const std::vector<ValueId>&) {
+                     const ValueId xi = b.extract(x, {i});
+                     b.if_else(
+                         b.cmp(CmpOp::Gt, xi, b.constant(1.0)),
+                         [&] {
+                           b.reject("x too large: ", {xi});
+                           return std::vector<ValueId>{};
+                         },
+                         [&] { return std::vector<ValueId>{}; });
+                     return std::vector<ValueId>{};
+                   });
+        const ValueId lx = between ? b.unary(u, x) : ValueId{};
+        const auto s = b.for_loop(
+            i32(b, 0), i32(b, n - 1), {b.constant(0.0)},
+            [&](ValueId i, const std::vector<ValueId>& c) {
+              const ValueId t =
+                  between
+                      ? b.extract(lx, {i})
+                      : b.unary(u, b.extract(x, {b.binary(BinaryOp::ISub,
+                                                          i32(b, n - 1), i)}));
+              return std::vector<ValueId>{add(b, c[0], t)};
+            });
+        b.target_add(s[0]);
+      });
+      // The proof pass clears the Extracts' index checks (and may prove
+      // log1m's domain from the check loop); clear log1m's kMayThrow in any
+      // case, as such a proof would.
+      PassOptions only_prove;
+      only_prove.const_fold = false;
+      only_prove.licm = false;
+      pass_const_fold_and_licm(before.m, before.fn, only_prove);
+      for (uint32_t k = 0; k < before.m.num_ops(); ++k) {
+        const Op x = before.m.op(OpId{k});
+        if (x.kind == OpKind::Unary && (UnaryOp)x.sub == UnaryOp::Log1m)
+          before.m.clear_op_flags(OpId{k}, kMayThrow);
+      }
+      Prog merged = before;
+      const int n_merged = pass_merge_check_loops(merged.m, merged.fn);
+      expect_count(name + " merged", n_merged, u == UnaryOp::Exp ? 1 : 0);
+
+      std::vector<double> valid(n);
+      for (int k = 0; k < n; ++k) valid[(size_t)k] = 0.01 * k - 0.9;
+      std::vector<double> last = valid, first = valid;
+      last[n - 1] = 2.0;
+      first[0] = 2.0;
+      const std::vector<std::vector<double>> points = {valid, last, first};
+      check_parity(name, before, merged, points, 0.0, false);
+      check_parity(name + " jit", before, merged, points, 0.0, true);
+      auto compiled = compile(merged, true);
+      const Outcome o = evaluate(*compiled, last);
+      expect_true(name + " rejects", o.threw);
+      expect_true(name + " rejects with the check, got " + o.error,
+                  o.error.find("x too large") != std::string::npos);
+    }
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -17122,6 +17311,9 @@ int main() {
       {"poisson_o1_fold", test_poisson_o1_fold},
       {"custom_vjp_pullback_activity", test_custom_vjp_pullback_activity},
       {"unified_loop_data_eval", test_unified_loop_data_eval},
+      {"merge_check_loops", test_merge_check_loops},
+      {"merge_check_loops_keeps_proved_domains",
+       test_merge_check_loops_keeps_proved_domains},
 #ifdef STANLI_EMBED_STANC
       {"sink_target_add_twosum_keeps_nonfinite_class",
        test_sink_target_add_twosum_keeps_nonfinite_class},

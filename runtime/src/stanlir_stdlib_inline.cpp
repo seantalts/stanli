@@ -6,6 +6,7 @@
 #include <stanli/density_registry.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet_unary.hpp>
+#include <stanli/stanlir_block_plan.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_stage.hpp>
@@ -1037,6 +1038,236 @@ void emit_speculative_checked_block_loop(
           return {};
         });
   }
+}
+
+namespace {
+
+// An If that only rejects: no outputs, and arms of Rejects, Consts and
+// Yields alone, as the inlined argument checks emit.
+bool reject_only_if(const Module& m, const Op& op) {
+  if (op.kind != OpKind::If || op.n_out != 0) return false;
+  bool rejects = false;
+  for (int r = 0; r < op.n_regions; ++r)
+    for (OpId oi : m.region(op.region_id(r)).ops) {
+      const OpKind k = m.op(oi).kind;
+      if (k == OpKind::Reject)
+        rejects = true;
+      else if (k != OpKind::Const && k != OpKind::Yield)
+        return false;
+    }
+  return rejects;
+}
+
+// What one trip of a loop may do.
+enum class TripKind {
+  Pure,     // scalar ops that cannot throw where the loop stands
+  Rejects,  // such ops and reject-only Ifs
+  Other,
+};
+
+TripKind trip_kind(const Module& m, const pass_detail::FnInfo& I,
+                   OpId loop_oi) {
+  const Region& body = m.region(m.op(loop_oi), 0);
+  bool rejects = false;
+  for (size_t k = 0; k + 1 < body.ops.size(); ++k) {
+    const Op x = m.op(body.ops[k]);
+    if (reject_only_if(m, x)) {
+      rejects = true;
+      continue;
+    }
+    if (x.n_regions != 0 || !pass_detail::pure_kind(m, x) || op_is_pinned(x) ||
+        pass_detail::op_may_throw_at(m, I, x, loop_oi))
+      return TripKind::Other;
+    for (int j = 0; j < x.n_out; ++j)
+      if (len(m, m.out(x, j)) != 1) return TripKind::Other;
+  }
+  return rejects ? TripKind::Rejects : TripKind::Pure;
+}
+
+// Whether an op of a loop's trip may throw wherever it runs
+// (op_can_ever_throw), not only where the loop stands.
+bool body_can_ever_throw(const Module& m, OpId loop_oi) {
+  const Region& body = m.region(m.op(loop_oi), 0);
+  for (size_t k = 0; k + 1 < body.ops.size(); ++k)
+    if (pass_detail::op_can_ever_throw(m.op(body.ops[k]))) return true;
+  return false;
+}
+
+// A For over lo..hi that carries its values and nothing else.
+bool plain_for(const Module& m, const Op& op) {
+  if (op.kind != OpKind::For || op.n_regions != 1 ||
+      (op.law & (kForReverse | kLoopPushTrip)) != 0 || op.n_in != 2 + op.n_out)
+    return false;
+  const Region& body = m.region(op, 0);
+  if (body.args.size() != (size_t)op.n_out + 1 || body.ops.empty())
+    return false;
+  const Op y = m.op(body.ops.back());
+  return y.kind == OpKind::Yield && y.n_in == op.n_out;
+}
+
+bool same_bound(const Module& m, const pass_detail::FnInfo& I, ValueId a,
+                ValueId b) {
+  if (a == b) return true;
+  double x = 0.0, y = 0.0;
+  return pass_detail::const_scalar(m, I, a, &x) &&
+         pass_detail::const_scalar(m, I, b, &y) && x == y;
+}
+
+// Whether region r, with the regions inside it, reads a value of `vs`.
+bool reads_any(const Module& m, RegionId r,
+               const std::unordered_set<uint32_t>& vs) {
+  bool hit = false;
+  walk_region(m, r, [&](OpId oi, RegionId) {
+    const Op x = m.op(oi);
+    for (int k = 0; k < x.n_in && !hit; ++k) hit = vs.count(m.in(x, k).v) > 0;
+  });
+  return hit;
+}
+
+// Loops shorter than this keep their own blocks (the reverse-mode pass
+// gives a reduction its block form only from 48 trips: ReverseAd::
+// plan_reduce_loops).
+constexpr int64_t kMinMergeTrips = 48;
+
+// Merges loop ops[j] into loop ops[i] of region r when that is legal and
+// pays; see pass_merge_check_loops.
+bool try_merge_loops(Module& m, const pass_detail::FnInfo& I, RegionId r,
+                     size_t i, size_t j) {
+  const std::vector<OpId>& ops = m.region(r).ops;
+  const OpId a_oi = ops[i], b_oi = ops[j];
+  const Op a = m.op(a_oi), b = m.op(b_oi);
+  if (!plain_for(m, a) || !plain_for(m, b)) return false;
+  if (!same_bound(m, I, m.in(a, 0), m.in(b, 0)) ||
+      !same_bound(m, I, m.in(a, 1), m.in(b, 1)))
+    return false;
+  int64_t lo = 0, hi = -1;
+  if (pass_detail::for_bounds(m, I, a, &lo, &hi) &&
+      hi - lo + 1 < kMinMergeTrips)
+    return false;
+  // Only one of the two may reject. The other's trips then do nothing
+  // that a rejection could reveal: running trip t of one loop before
+  // trips t + 1.. of the other leaves the first failing check and its
+  // message as they were.
+  const TripKind ka = trip_kind(m, I, a_oi), kb = trip_kind(m, I, b_oi);
+  if (ka == TripKind::Other || kb == TripKind::Other ||
+      (ka == TripKind::Rejects && kb == TripKind::Rejects))
+    return false;
+  // The pure loop's ops then run before checks of the other loop that
+  // dominated them, so a proof of their domains no longer holds: they must
+  // not be able to throw anywhere.
+  if ((ka == TripKind::Pure && body_can_ever_throw(m, a_oi)) ||
+      (kb == TripKind::Pure && body_can_ever_throw(m, b_oi)))
+    return false;
+  // The merged For takes both loops' carried values as operands.
+  if (2 + (size_t)a.n_out + (size_t)b.n_out > UINT16_MAX) return false;
+  // A loop without carried values only checks; each carried value must be
+  // a reduction, which reverse mode then runs in blocks.
+  if (a.n_out == 0 && ka != TripKind::Rejects) return false;
+  if (b.n_out == 0 && kb != TripKind::Rejects) return false;
+  if (a.n_out == 0 && b.n_out == 0) return false;
+  for (const Op* x : {&a, &b})
+    if (x->n_out > 0 &&
+        !match_reduce_loop(m, x == &a ? a_oi : b_oi, nullptr, &I.def_op))
+      return false;
+  // The second loop reads nothing that the first one computes.
+  std::unordered_set<uint32_t> a_outs;
+  for (int k = 0; k < a.n_out; ++k) a_outs.insert(m.out(a, k).v);
+  for (int k = 0; k < b.n_in; ++k)
+    if (a_outs.count(m.in(b, k).v)) return false;
+  if (reads_any(m, b.region_id(0), a_outs)) return false;
+
+  // One body: a's trip, then b's, under a's induction variable.
+  const Region ra = m.region(a, 0), rb = m.region(b, 0);
+  const ValueId iv = ra.args[0], iv_b = rb.args[0];
+  walk_region(m, b.region_id(0), [&](OpId oi, RegionId) {
+    const Op x = m.op(oi);
+    for (int k = 0; k < x.n_in; ++k)
+      if (m.operands[x.first_in + (uint32_t)k] == iv_b)
+        m.operands[x.first_in + (uint32_t)k] = iv;
+  });
+  const Op ya = m.op(ra.ops.back()), yb = m.op(rb.ops.back());
+  std::vector<ValueId> yields = ins_of(m, ya), ins = {m.in(a, 0), m.in(a, 1)},
+                       outs, args = {iv};
+  for (ValueId v : ins_of(m, yb)) yields.push_back(v);
+  for (int k = 0; k < a.n_out; ++k) {
+    ins.push_back(m.in(a, 2 + k));
+    outs.push_back(m.out(a, k));
+    args.push_back(ra.args[1 + (size_t)k]);
+  }
+  for (int k = 0; k < b.n_out; ++k) {
+    ins.push_back(m.in(b, 2 + k));
+    outs.push_back(m.out(b, k));
+    args.push_back(rb.args[1 + (size_t)k]);
+  }
+  std::vector<OpId> body(ra.ops.begin(), ra.ops.end() - 1);
+  body.insert(body.end(), rb.ops.begin(), rb.ops.end() - 1);
+  body.push_back(pass_detail::add_op(m, OpKind::Yield, 0, yields, {}));
+  const RegionId nr{(uint32_t)m.regions.size()};
+  m.regions.push_back(Region{std::move(args), std::move(body)});
+  const OpId merged = pass_detail::add_op(m, OpKind::For, 0, ins, outs, 0,
+                                          (uint8_t)(a.law & b.law),
+                                          (uint8_t)(a.flags | b.flags));
+  m.set_op_region(merged, nr, 1);
+  for (RegionId old : {a.region_id(0), b.region_id(0)}) {
+    m.region(old).args.clear();
+    m.region(old).ops.clear();
+  }
+  // The ops between the two loops neither throw nor read a's outputs, so
+  // the merged loop takes b's place.
+  std::vector<OpId>& rops = m.region(r).ops;
+  rops[j] = merged;
+  rops.erase(rops.begin() + (ptrdiff_t)i);
+  return true;
+}
+
+}  // namespace
+
+int pass_merge_check_loops(Module& m, uint32_t fn_idx) {
+  int merged = 0;
+  // Each round merges at most one pair per region: a merge changes its own
+  // region and the regions inside it, so the analysis still holds for the
+  // others.
+  for (bool again = true; again;) {
+    again = false;
+    const pass_detail::FnInfo I = pass_detail::analyze(m, fn_idx, false);
+    std::vector<RegionId> changed;
+    for (RegionId r : I.regions) {
+      bool stale = false;
+      for (RegionId c : changed) stale = stale || I.within(r, c);
+      if (stale) continue;
+      const std::vector<OpId> ops = m.region(r).ops;
+      bool done = false;
+      for (size_t i = 0; i < ops.size() && !done; ++i) {
+        const Op a = m.op(ops[i]);
+        if (a.kind != OpKind::For) continue;
+        std::unordered_set<uint32_t> a_outs;
+        for (int k = 0; k < a.n_out; ++k) a_outs.insert(m.out(a, k).v);
+        // The next loop, past ops that cannot throw anywhere, have no
+        // effect and do not read the first loop's results.
+        size_t j = i + 1;
+        for (; j < ops.size(); ++j) {
+          const Op x = m.op(ops[j]);
+          if (x.kind == OpKind::For) break;
+          // The merge moves these ops above the first loop, out from under
+          // its checks, which a proof that cleared kMayThrow may rest on.
+          bool movable = x.n_regions == 0 && pass_detail::pure_kind(m, x) &&
+                         !pass_detail::op_can_ever_throw(x);
+          for (int k = 0; k < x.n_in && movable; ++k)
+            movable = a_outs.count(m.in(x, k).v) == 0;
+          if (!movable) {
+            j = ops.size();
+            break;
+          }
+        }
+        if (j < ops.size() && try_merge_loops(m, I, r, i, j)) {
+          again = done = true;
+          changed.push_back(r);
+          ++merged;
+        }
+      }
+    }
+  }
+  return merged;
 }
 
 }  // namespace ir

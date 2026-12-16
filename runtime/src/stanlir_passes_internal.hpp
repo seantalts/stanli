@@ -524,6 +524,9 @@ bool calls_checked_math(const Op& op);
 // once hoist_root moves in front of hoist_to.
 bool op_may_throw_at(const Module& m, const FnInfo& I, const Op& op, OpId at,
                      OpId hoist_root = {}, OpId hoist_to = {});
+// Whether op may throw wherever it runs: its flags say so, or it checks a
+// domain when it runs, even one that a proof showed to hold at its position.
+bool op_can_ever_throw(const Op& op);
 OpId clone_op(Module& m, OpId oi, std::unordered_map<uint32_t, ValueId>& vmap);
 bool is_hoistable_unary_kernel(const KernelSite& s, int64_t u_len);
 ValueId inline_const_i1(Builder& b, bool v);
