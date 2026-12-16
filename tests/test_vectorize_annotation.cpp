@@ -338,6 +338,10 @@ void propto_review_cases() {
       {"break",
        "real z = 0; for (i in 1:3) { if (mu > i - 2) break; z += y; } "
        "return -square(mu) + z;"},
+      // A local whose size reads a parameter.
+      {"size", "vector[mu > 0 ? 1 : 2] v; return -square(mu) + rows(v);"},
+      // Integer arithmetic on data, which cannot throw, is dropped.
+      {"int", "return -square(y - mu) + lgamma(y + 1);"},
       // An early finite return on data.
       {"early", "if (y == 7) return -mu; return -square(mu) - 5;"}};
   for (const Case& c : cases) {
@@ -362,6 +366,23 @@ void propto_review_cases() {
     }
     same(c.name + ": a constant difference", offset[0], offset[1]);
   }
+  // lgamma(k + 1) on an int k reads no parameter and cannot throw: `~`
+  // drops it.
+  const std::string pois = R"(
+functions {
+  @vectorize
+  real p_lpmf(int k, real mu) { return k * log(mu) - mu - lgamma(k + 1); }
+}
+data { array[2] int k; }
+parameters { real<lower=0> mu; }
+)";
+  const char* kdata = R"({"k": [3, 4]})";
+  near("lgamma(k + 1) is dropped",
+       run("pt", pois + "model { k ~ p(mu); }\n", kdata, {0.5}).lp -
+           run("pf", pois + "model { target += p_lpmf(k | mu); }\n", kdata,
+               {0.5})
+               .lp,
+       std::lgamma(4.0) + std::lgamma(5.0), 1e-13);
   // A guard that reads an accumulator keeps it; integer division by zero
   // still rejects.
   const std::string guard = R"(

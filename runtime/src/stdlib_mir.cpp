@@ -606,9 +606,14 @@ void user_stmt_deps(const mir::Stmt& s, uint32_t ctrl,
   };
   uint32_t inner = ctrl;
   switch (s.kind) {
-    case mir::Stmt::Decl:
-      add(s.decl_id, s.has_init ? expr_deps(s.init, *deps) : 0u);
+    case mir::Stmt::Decl: {
+      // A container's sizes decide what shape queries on it return.
+      uint32_t m = s.has_init ? expr_deps(s.init, *deps) : 0u;
+      mir::for_each_dim(s.decl_type,
+                        [&](const mir::Expr& d) { m |= expr_deps(d, *deps); });
+      add(s.decl_id, m);
       break;
+    }
     case mir::Stmt::Assignment: {
       uint32_t m = expr_deps(s.rhs, *deps);
       for (const mir::Expr& i : s.lhs_idx) m |= expr_deps(i, *deps);
@@ -670,7 +675,7 @@ bool never_throws(const mir::Expr& e) {
           "expm1",  "pow",     "Pow__"};
       if (!total.count(e.name)) return false;
       // Integer division throws on a zero denominator.
-      if (e.name == "Divide__" || e.unsized.leaf == mir::UnsizedLeaf::Int)
+      if (e.name == "Divide__")
         for (const mir::Expr& a : e.args)
           if (a.unsized.leaf == mir::UnsizedLeaf::Int) return false;
       break;
