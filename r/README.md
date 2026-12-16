@@ -31,6 +31,30 @@ remotes::install_github("seantalts/stanli", subdir = "r")
 stanli::stanli_install("dev")
 ```
 
+## Highlights
+
+- **No compile wait:** sampling starts at once on a bytecode VM, and chains
+  switch mid-run to native machine code once the JIT has compiled it, with
+  bit-identical finite results. In webR, a WebAssembly SIMD128 JIT does the
+  same job.
+- **Parallel loops without `reduce_sum`:** with `threads_per_chain > 1`,
+  heavy independent `for` loops run on several threads per chain, and the
+  draws match a one-thread run bit for bit
+  ([within-chain parallelism](#within-chain-parallelism)).
+- **Optimizations that adapt to your data:** sparse and 0/1 design matrices,
+  repeated rows, sufficient statistics, and constant terms under `~` are
+  handled automatically, with no edits to your `.stan` file
+  ([optimization passes](../docs/optimizations.md)).
+- **More than NUTS:** WALNUTS, L-BFGS, ADVI, Pathfinder, Laplace, chain
+  continuation with `sample_more()`, `nutpie`, and experimental
+  [Laplace whitening](#bridgestan-nutpie-and-laplace-whitening).
+- **Works with the R Stan ecosystem:** `posterior`, `bayesplot`, `loo`,
+  `tidybayes`, and adapters for `rstan`, `brms`, `rmsb`, and `cmdstanr` code
+  ([adapters](#fit-adapters)).
+- **A standard library written in Stan:** distributions live in readable
+  `.stanfunctions` files, and models can use the `@vjp` and `@latent`
+  [language extensions](../README.md#stan-language-extensions).
+
 ## Quick start
 
 ```r
@@ -97,8 +121,11 @@ fit <- sample_more(fit, samples = 1000)   # 2000 draws per chain
 
 Build the model with `stanli_model(..., threads_per_chain = 4)` (or pass
 `threads_per_chain = 4` to `sample_cstan()` / `cstan_model(code)$sample()`) to
-parallelize eligible `reduce_sum` calls. Check `fit$model$reduce_sum_count`
-and `fit$model$reduce_sum_fallbacks`; see
+parallelize eligible `reduce_sum` calls and heavy independent `for` loops (at
+least 200 us of estimated work), which stanli splits into chunks without a
+`reduce_sum` rewrite. Draws are bit-identical for every thread count. Check
+`fit$model$reduce_sum_count` and `fit$model$reduce_sum_fallbacks` for the
+`reduce_sum` calls; see
 [native reductions](../docs/native-reduce-sum.md).
 
 ## Ecosystem integration
@@ -246,7 +273,8 @@ Run `?sample_model` (or any function's help page) for full argument details.
 - **Platforms:** Prebuilt R-universe binaries and runtimes for macOS (arm64,
   x86_64), Windows x86_64, and Linux (x86_64, arm64; see
   [Teaching](../docs/teaching.md#linux-labs)), plus **webR** in the browser
-  (built with JIT disabled, running on the StanLIR bytecode interpreter). Native
+  (running the WebAssembly SIMD128 JIT, or the StanLIR bytecode interpreter
+  when the page's Content-Security-Policy blocks `eval()`). Native
   runtimes embed `stanc3` in-process; source builds without an embedded
   compiler can use an external [stanli-compile](../docs/stanli-compile.md) or
   V8 / QuickJSR.

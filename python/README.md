@@ -19,6 +19,26 @@ and bundles the embedded `stanc3` compiler, Stan Math, and the StanLIR runtime
 with async Cranelift native JIT compilation (plus Apple Accelerate BLAS on
 macOS). No C++ compiler, no `make`, and no CmdStan checkout required.
 
+## Highlights
+
+- **No compile wait:** sampling starts at once on a bytecode VM, and chains
+  switch mid-run to native machine code once the JIT has compiled it, with
+  bit-identical finite results.
+- **Parallel loops without `reduce_sum`:** with `threads_per_chain > 1`,
+  heavy independent `for` loops run on several threads per chain, and the
+  draws match a one-thread run bit for bit
+  ([within-chain parallelism](https://github.com/seantalts/stanli/blob/main/python/README.md#within-chain-parallelism)).
+- **Optimizations that adapt to your data:** sparse and 0/1 design matrices,
+  repeated rows, sufficient statistics, and constant terms under `~` are
+  handled automatically, with no edits to your `.stan` file
+  ([optimization passes](https://github.com/seantalts/stanli/blob/main/docs/optimizations.md)).
+- **More than NUTS:** L-BFGS, ADVI, Pathfinder, Laplace, chain continuation,
+  experimental [Laplace whitening](https://github.com/seantalts/stanli/blob/main/python/README.md#bridgestan-and-laplace-whitening), and a
+  BridgeStan interface for samplers such as `nutpie`.
+- **A standard library written in Stan:** distributions live in readable
+  `.stanfunctions` files, and models can use the `@vjp` and `@latent`
+  [language extensions](https://github.com/seantalts/stanli/blob/main/README.md#stan-language-extensions).
+
 ## Quick start
 
 ```python
@@ -92,8 +112,11 @@ fit = model.sample(continue_from=fit, samples=1000)   # 2000 draws per chain
 
 ### Within-chain parallelism
 
-For models using `reduce_sum` or `reduce_sum_static`, set `threads_per_chain`
-when constructing `Model`:
+Set `threads_per_chain` when constructing `Model` to give each chain several
+threads. They run explicit `reduce_sum` and `reduce_sum_static` calls, and
+also heavy independent `for` loops (at least 200 us of estimated work) that
+stanli splits into chunks on its own, so you don't need to rewrite the model.
+Draws are bit-identical for every thread count.
 
 ```python
 model = stanli.Model(stan_file="model.stan", data="data.json", threads_per_chain=4)
@@ -101,7 +124,7 @@ fit = model.sample(parallel_chains=2)
 ```
 
 `model.reduce_sum_count` and `model.reduce_sum_fallbacks` report which
-reductions were parallelized. See
+`reduce_sum` calls were parallelized. See
 [native reductions](https://github.com/seantalts/stanli/blob/main/docs/native-reduce-sum.md).
 
 ## Other algorithms
