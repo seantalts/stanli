@@ -8,9 +8,9 @@
 // rejects, the error class (std::domain_error or std::invalid_argument) and
 // the message must be the same. The MIR interpreter (mir_interp.hpp), which
 // runs the same Stan functions, must give the same log density and errors.
-// stdlib_matrix_overloads.stan does the same for the other overloads of the
-// multivariate densities, and stdlib_runtime_counts.stan checks the discrete
-// densities on counts that are known only as the program runs.
+// stdlib_matrix_overloads_<density>.stan do the same for the other overloads
+// of the multivariate densities, and stdlib_runtime_counts.stan checks the
+// discrete densities on counts that are known only as the program runs.
 #include "expect.hpp"
 #include "../tools/interp_oracle.hpp"
 
@@ -246,12 +246,21 @@ int64_t offset(const std::vector<Arg>& args, int k) {
   return at;
 }
 
+// One fixture per density for the overloads: each case lowers the whole
+// file, so a smaller file makes every case faster.
 const std::string& fixture_mir(int family) {
   static const std::string densities =
       slurp("tests/fixtures/stdlib_matrix_densities.mir");
-  static const std::string overloads =
-      slurp("tests/fixtures/stdlib_matrix_overloads.mir");
-  return family < kFirstOverload ? densities : overloads;
+  static const std::string overloads[] = {
+      slurp("tests/fixtures/stdlib_matrix_overloads_multi_student_t.mir"),
+      slurp("tests/fixtures/"
+            "stdlib_matrix_overloads_multi_student_t_cholesky.mir"),
+      slurp("tests/fixtures/stdlib_matrix_overloads_multi_normal_prec.mir"),
+      slurp("tests/fixtures/stdlib_matrix_overloads_multi_normal.mir"),
+      slurp("tests/fixtures/stdlib_matrix_overloads_multi_normal_cholesky.mir"),
+  };
+  if (family < kFirstOverload) return densities;
+  return overloads[(family - kFirstOverload) / kOverloadsPerFamily];
 }
 
 Outcome run_stanli(int family, const std::vector<Arg>& args, int mask,
@@ -1399,10 +1408,10 @@ void lkj_covs() {
 }
 
 // The other overloads of multi_student_t, multi_student_t_cholesky and
-// multi_normal_prec (stdlib_matrix_overloads.stan): y and mu as row vectors
-// and as arrays of vectors or of row vectors, against Stan Math. The empty
-// cases check Stan Math's order: multi_student_t checks nu and the sizes of
-// two arrays before it returns 0 for an empty one; the Cholesky form returns
+// multi_normal_prec (stdlib_matrix_overloads_<density>.stan): y and mu as row
+// vectors and as arrays of vectors or of row vectors, against Stan Math. The
+// empty cases check Stan Math's order: multi_student_t checks nu and the sizes
+// of two arrays before it returns 0 for an empty one; the Cholesky form returns
 // 0 for an empty array first, after the sizes; multi_normal_prec checks
 // the precision matrix's rows, then returns 0.
 void mv_overloads() {

@@ -1860,11 +1860,12 @@ set(STANLI_TESTS
 foreach(STANLI_TEST IN LISTS STANLI_TESTS)
   stanli_add_test(${STANLI_TEST})
 endforeach()
-# Matrix-argument stdlib densities (~2,766 cases across all masks/overloads):
-# shard across 4 parallel CTest entries so slower CI runners and ASan stay well
-# below CTest's per-test timeout.
+# Matrix-argument stdlib densities (~8,500 cases across all masks/overloads,
+# each of which lowers its fixture): shard across 8 parallel CTest entries so
+# that slower CI runners and ASan stay well below CTest's per-test timeout.
+# With 4 shards, an ASan shard would take about 330 s on Linux CI.
 stanli_add_test(test_stdlib_matrix NO_REGISTER)
-set(STANLI_STDLIB_MATRIX_SHARDS 4)
+set(STANLI_STDLIB_MATRIX_SHARDS 8)
 math(EXPR _stdlib_matrix_last "${STANLI_STDLIB_MATRIX_SHARDS} - 1")
 foreach(_shard RANGE ${_stdlib_matrix_last})
   add_test(NAME test_stdlib_matrix_${_shard}

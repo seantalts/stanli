@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Write tests/fixtures/stdlib_matrix_densities.stan, its default data, and
-tests/fixtures/stdlib_matrix_overloads.stan.
+tests/fixtures/stdlib_matrix_overloads_<density>.stan with theirs.
 
     python3 tests/gen_stdlib_matrix_fixture.py [--check]
 
@@ -11,14 +11,17 @@ Argument slot k comes in each type as data and as a parameter, sized by the
 data, so test_stdlib_matrix can put any value of any shape in any slot. The
 branches fold away when the model is lowered with the data.
 
-stdlib_matrix_overloads.stan takes the same data and calls the other
-overloads of multi_student_t, multi_student_t_cholesky, multi_normal_prec,
-multi_normal and multi_normal_cholesky (OVERLOADS), one family for each pair of types of y and mu other than
-(vector, vector), numbered after FAMILIES. An array argument comes from a
-matrix slot, one vector per column; a row vector comes from a vector slot.
-They have a file of their own so that the families above lower a small
-program. Its default data picks multi_normal_prec(vector | row_vector,
-matrix) with only y a parameter.
+stdlib_matrix_overloads_<density>.stan take the same data and call the
+other overloads of multi_student_t, multi_student_t_cholesky,
+multi_normal_prec, multi_normal and multi_normal_cholesky (OVERLOADS), one
+family for each pair of types of y and mu other than (vector, vector),
+numbered after FAMILIES. An array argument comes from a matrix slot, one
+vector per column; a row vector comes from a vector slot. Each density has
+a file of its own because test_stdlib_matrix lowers the whole file for
+every case, and the time that lowering takes grows with the number of
+branches: in one file for all five, the overload cases took four times as
+long as those of the densities above. The default data of each picks its
+(vector | row_vector) overload with only y a parameter.
 
 The default data (the .json beside it, which the interpreter oracle and
 the corpus tools read) picks multi_gp_cholesky with only y a parameter, so
@@ -31,8 +34,10 @@ import sys
 REPO = pathlib.Path(__file__).resolve().parents[1]
 OUT = REPO / "tests" / "fixtures" / "stdlib_matrix_densities.stan"
 DATA = OUT.with_suffix(".json")
-OVERLOADS_OUT = OUT.with_name("stdlib_matrix_overloads.stan")
-OVERLOADS_DATA = OVERLOADS_OUT.with_suffix(".json")
+
+
+def overloads_out(name):
+    return OUT.with_name(f"stdlib_matrix_overloads_{name}.stan")
 
 # name, argument types (M matrix, V vector, R real). test_stdlib_matrix.cpp
 # numbers the families in this order.
@@ -166,12 +171,20 @@ def data():
     return json.dumps(d, indent=1) + "\n"
 
 
-def overloads_data():
+def overloads_data(name):
+    """y a vector and mu a row vector, of size 2, with only y a parameter."""
+    types = dict(FAMILIES)[name]
+    at = types.index("V", 1)
     family = len(FAMILIES) + 1 + overload_families().index(
-        ("multi_normal_prec", "VWM"))
-    d = slot_data(family, {1: (0, 0, 2), 2: (0, 0, 2), 3: (2, 2, 0)})
-    d["v2_d"] = [0.3, -0.2]
-    d["m3_d"] = [[1.5, 0.4], [0.4, 0.9]]
+        (name, "V" + types[1:at] + "W" + types[at + 1:]))
+    shapes = {1: (0, 0, 2), at + 1: (0, 0, 2), len(types): (2, 2, 0)}
+    d = slot_data(family, shapes)
+    d[f"v{at + 1}_d"] = [0.3, -0.2]
+    cholesky = name.endswith("_cholesky")
+    d[f"m{len(types)}_d"] = ([[1.2, 0.0], [0.3, 0.9]] if cholesky
+                             else [[1.5, 0.4], [0.4, 0.9]])
+    if at == 2:  # multi_student_t: nu
+        d["r2_d"] = 4.5
     return json.dumps(d, indent=1) + "\n"
 
 
@@ -191,10 +204,14 @@ def slot_data(family, shapes):
 
 
 def main():
-    files = {OUT: text(FAMILIES, 1, []), DATA: data(),
-             OVERLOADS_OUT: text(overload_families(), len(FAMILIES) + 1,
-                                 FUNCTIONS),
-             OVERLOADS_DATA: overloads_data()}
+    files = {OUT: text(FAMILIES, 1, []), DATA: data()}
+    families = overload_families()
+    for name in OVERLOADS:
+        first = next(i for i, f in enumerate(families) if f[0] == name)
+        mine = [f for f in families if f[0] == name]
+        stan = overloads_out(name)
+        files[stan] = text(mine, len(FAMILIES) + 1 + first, FUNCTIONS)
+        files[stan.with_suffix(".json")] = overloads_data(name)
     if "--check" in sys.argv[1:]:
         return 0 if all(p.is_file() and p.read_text() == t
                         for p, t in files.items()) else 1
