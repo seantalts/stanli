@@ -106,13 +106,16 @@ def _log_scale(points, start, end):
 
 
 def _document(width, height, title, subtitle, body):
+    """An SVG page with a title and one subtitle line, or a tuple of them."""
+    lines = (subtitle,) if isinstance(subtitle, str) else subtitle
     return "\n".join([
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
         f'width="{width}" height="{height}" role="img" aria-label="{escape(title)}">',
         f"<style>{STYLE}</style>",
         f'<rect class="bg" width="{width}" height="{height}"/>',
         f'<text class="ink" x="16" y="26" font-size="15" font-weight="600">{escape(title)}</text>',
-        f'<text class="ink2" x="16" y="45" font-size="12">{escape(subtitle)}</text>',
+        *(f'<text class="ink2" x="16" y="{45 + 17 * i}" font-size="12">{escape(line)}</text>'
+          for i, line in enumerate(lines)),
         *body,
         "</svg>", ""])
 
@@ -236,13 +239,16 @@ def render_by_model(points):
                         f'y1="{y_top}" y2="{y_bot}"/>')
         vals = [v for v, _ in pairs]
         med = statistics.median(vals)
+        geo = statistics.geometric_mean(vals)
         xm = x_pos(med)
         body.append(f'<line class="medline" stroke-dasharray="4 3" x1="{xm:.1f}" x2="{xm:.1f}" '
                     f'y1="{y_top - 4}" y2="{y_bot}"/>')
-        anchor = "end" if xm > width - right - 150 else "start"
+        anchor = "end" if xm > width - right - 230 else "start"
         tx = xm - 6 if anchor == "end" else xm + 6
         body.append(f'<text class="ink" x="{tx:.1f}" y="{y_top + 11}" font-size="12" '
-                    f'font-weight="600" text-anchor="{anchor}">median {times(med)}</text>')
+                    f'font-weight="600" text-anchor="{anchor}">median {times(med)}'
+                    f'<tspan class="ink2" dx="5" font-size="11.5" font-weight="400">'
+                    f'· geomean {times(geo)}</tspan></text>')
         faster = sum(v >= 1 for v in vals)
         best_val, best_model = max(pairs)
         body.append(f'<rect class="{cls}" x="{left}" y="{y_top - 22}" width="10" height="10" rx="2"/>')
@@ -263,7 +269,8 @@ def render_by_model(points):
                 f'font-size="11" text-anchor="middle">Times faster than CmdStan (log scale)</text>')
     return _document(
         width, height, f"Distribution of speedup over CmdStan across {len(points)} models",
-        "Solid vertical line = 1x (same speed as CmdStan); dashed lines = medians.", body)
+        "Solid vertical line = 1x (same speed as CmdStan); dashed lines = medians, "
+        "with geometric means beside them.", body)
 
 
 def render_time_saved(rows):
@@ -449,10 +456,10 @@ def render_by_category(points):
     order = sorted(groups, key=lambda key: (
         -statistics.median(point.gradient for point in groups[key]), key))
     width, row = 880, 46
-    left, right, top = 250, 150, 96
+    left, right, top = 250, 150, 113
     height = top + row * len(order) + 40
     x, ticks = _log_scale(points, left, width - right)
-    body = _legend(68)
+    body = _legend(85)
     floor = top + row * len(order)
     for tick in ticks:
         body.append(f'<line class="grid" x1="{x(tick):.1f}" x2="{x(tick):.1f}" '
@@ -488,9 +495,18 @@ def render_by_category(points):
                         f'font-weight="600" text-anchor="end">{times(median)}</text>')
     body.append(f'<text class="muted" x="{(left + width - right) / 2:.0f}" y="{height - 6}" '
                 f'font-size="11" text-anchor="middle">times faster than CmdStan (log scale)</text>')
+    grads = [point.gradient for point in points]
+    totals = _totals(points)
+    overall = (f"All {len(points)} models: median gradient {times(statistics.median(grads))} "
+               f"(geomean {times(statistics.geometric_mean(grads))})")
+    if totals:
+        overall += (f", median total sampling {times(statistics.median(totals))} "
+                    f"(geomean {times(statistics.geometric_mean(totals))})")
     return _document(
         width, height, "Speed by kind of model, Stanli against CmdStan",
-        "Each dot is one model. The tall bars mark the medians, which are listed on the right.", body)
+        (overall + ".",
+         "Each dot is one model. The tall bars mark the medians, which are listed on the right."),
+        body)
 
 
 def render(rows, categories=None):

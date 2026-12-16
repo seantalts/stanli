@@ -85,15 +85,25 @@ def cmdstan_label(head, pin):
     return f"`{head}` (not the pinned {version})" if version else f"`{head}`"
 
 
+def paired_ratios(rows):
+    """Per-model gradient speedups over CmdStan, for every measured model."""
+    return [float(row["paired_speedup"]) for row in rows if row.get("paired_speedup")]
+
+
+def geomean(values):
+    """Geometric mean, or None when there are no values."""
+    return statistics.geometric_mean(values) if values else None
+
+
 def corpus_stats(rows):
     """Current per-model paired ratios; all source collections participate."""
-    ratios = [float(row["paired_speedup"]) for row in rows if row.get("paired_speedup")]
+    ratios = paired_ratios(rows)
     return (len(ratios), statistics.median(ratios) if ratios else None,
             sum(ratio >= 1.0 for ratio in ratios))
 
 
-def total_sampling_median(rows):
-    """Median CmdStan/Stanli ratio of setup plus each model's gradient count times its gradient time."""
+def total_sampling_ratios(rows):
+    """CmdStan/Stanli ratio of setup plus each model's gradient count times its gradient time."""
     def total(row, fields):
         values = [row.get(field) for field in fields]
         if not all(values):
@@ -106,6 +116,12 @@ def total_sampling_median(rows):
         cmdstan = total(row, ("cmdstan_stanc_s", "cmdstan_build_s", "cmdstan_ns_grad"))
         if row.get("paired_speedup") and stanli and cmdstan:
             ratios.append(cmdstan / stanli)
+    return ratios
+
+
+def total_sampling_median(rows):
+    """Median of total_sampling_ratios, or None when no model has both estimates."""
+    ratios = total_sampling_ratios(rows)
     return statistics.median(ratios) if ratios else None
 
 
@@ -135,6 +151,8 @@ def compute():
     hardware, host = host_description(manifest["identity"]["machine"])
     c_n, c_med, c_par = corpus_stats(benchmark_rows)
     t_med = total_sampling_median(benchmark_rows)
+    c_geo = geomean(paired_ratios(benchmark_rows))
+    t_geo = geomean(total_sampling_ratios(benchmark_rows))
     toolchains = manifest["identity"]["toolchains"]
 
     return {
@@ -164,9 +182,11 @@ def compute():
         "rethinking_n": str(len(rethinking)),
         "rethinking_verified": f"{rethinking_verified}/{len(rethinking)}",
         "corpus_median": f"{c_med:.2f}x" if c_med is not None else "unavailable",
+        "corpus_geomean": f"{c_geo:.2f}x" if c_geo is not None else "unavailable",
         "corpus_n_grad": str(c_n),
         "corpus_at_par": str(c_par),
         "corpus_total_median": f"{t_med:.0f}x" if t_med is not None else "unavailable",
+        "corpus_total_geomean": f"{t_geo:.0f}x" if t_geo is not None else "unavailable",
     }
 
 

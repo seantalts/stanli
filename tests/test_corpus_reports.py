@@ -49,6 +49,21 @@ class GenDocs(unittest.TestCase):
         failed = dict(row, paired_speedup='')
         missing = dict(row, cmdstan_build_s='')
         self.assertEqual(docs.total_sampling_median([row, fallback, failed, missing]), 4)
+        self.assertEqual(docs.total_sampling_ratios([row, fallback, failed, missing]), [4, 4])
+
+    def test_geomeans_cover_the_same_models_as_the_medians(self):
+        rows = [dict(paired_speedup='2'), dict(paired_speedup='8'), dict(paired_speedup='')]
+        self.assertEqual(docs.paired_ratios(rows), [2.0, 8.0])
+        self.assertAlmostEqual(docs.geomean(docs.paired_ratios(rows)), 4.0)
+        self.assertIsNone(docs.geomean([]))
+
+    def test_headline_geomeans_are_exposed_next_to_the_medians(self):
+        values = docs.compute()
+        rows = docs.current_benchmark()[1]
+        self.assertEqual(values['corpus_geomean'],
+                         f"{docs.geomean(docs.paired_ratios(rows)):.2f}x")
+        self.assertEqual(values['corpus_total_geomean'],
+                         f"{docs.geomean(docs.total_sampling_ratios(rows)):.0f}x")
 
 
 if __name__ == '__main__':

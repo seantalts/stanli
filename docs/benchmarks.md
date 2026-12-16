@@ -3,9 +3,11 @@
 ## TL;DR
 
 - For the median of <!--gen:benchmark_models-->404<!--/gen--> application models, Stanli computes
-  gradients **<!--gen:corpus_median-->3.05x<!--/gen--> faster** than CmdStan.
+  gradients **<!--gen:corpus_median-->3.05x<!--/gen--> faster** than CmdStan
+  (geometric mean <!--gen:corpus_geomean-->3.61x<!--/gen-->).
 - For the median model, [total sampling](#full-corpus) is
-  **<!--gen:corpus_total_median-->33x<!--/gen--> faster**, mostly because CmdStan builds C++ code
+  **<!--gen:corpus_total_median-->33x<!--/gen--> faster**
+  (geometric mean <!--gen:corpus_total_geomean-->29x<!--/gen-->), mostly because CmdStan builds C++ code
   for each model. Stanli prepares the structure that depends on the data
   once, then reuses that plan and its buffers
   ([how it works](how-it-works.md#from-stan-source-to-a-stanlir-program)).
@@ -15,7 +17,7 @@
   ([chart by kind of model](#by-kind)). Their observations are
   independent, so Stanli can batch them into vector operations
   ([loop recovery](how-it-works.md#recovering-vector-operations-from-scalar-loops),
-  [archived notes on the earlier engine's optimizations](internal/archive/graph-engine-optimizations.md)).
+  [how Stanli optimizes a model](optimizations.md)).
 - Models with dense linear algebra, ODE solvers or sequential recurrences
   spend much of their time in Stan Math in both engines, so they gain less.
   Most of them are still faster than CmdStan.
