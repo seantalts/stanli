@@ -580,6 +580,60 @@ void stmt_deps(const mir::Stmt& s, std::map<std::string, uint32_t>* deps) {
   for (const mir::Stmt& c : s.body) stmt_deps(c, deps);
 }
 
+bool has_break(const mir::Stmt& s) {
+  if (s.kind == mir::Stmt::Break || s.kind == mir::Stmt::Continue) return true;
+  for (const mir::Stmt& c : s.body)
+    if (has_break(c)) return true;
+  return false;
+}
+
+// The arguments that every condition inside `s` reads.
+uint32_t cond_deps(const mir::Stmt& s,
+                   const std::map<std::string, uint32_t>& deps) {
+  uint32_t m = expr_deps(s.cond, deps);
+  for (const mir::Stmt& c : s.body) m |= cond_deps(c, deps);
+  return m;
+}
+
+// stmt_deps with control dependence, for a user density's body: a value
+// assigned under a condition, in a loop whose bounds or condition read an
+// argument, or in a loop that a condition may leave early, depends on what
+// those read. Call until `deps` stops changing.
+void user_stmt_deps(const mir::Stmt& s, uint32_t ctrl,
+                    std::map<std::string, uint32_t>* deps) {
+  const auto add = [&](const std::string& name, uint32_t m) {
+    (*deps)[name] |= m | ctrl;
+  };
+  uint32_t inner = ctrl;
+  switch (s.kind) {
+    case mir::Stmt::Decl:
+      add(s.decl_id, s.has_init ? expr_deps(s.init, *deps) : 0u);
+      break;
+    case mir::Stmt::Assignment: {
+      uint32_t m = expr_deps(s.rhs, *deps);
+      for (const mir::Expr& i : s.lhs_idx) m |= expr_deps(i, *deps);
+      add(s.lhs, m);
+      break;
+    }
+    case mir::Stmt::MultiAssign:
+      for (const mir::Expr& t : s.fn_args)
+        if (t.kind == mir::Expr::Var) add(t.name, expr_deps(s.rhs, *deps));
+      break;
+    case mir::Stmt::IfElse:
+    case mir::Stmt::While:
+      inner |= expr_deps(s.cond, *deps);
+      break;
+    case mir::Stmt::For:
+      inner |= expr_deps(s.lower, *deps) | expr_deps(s.upper, *deps);
+      break;
+    default:
+      break;
+  }
+  if ((s.kind == mir::Stmt::For || s.kind == mir::Stmt::While) && has_break(s))
+    inner |= cond_deps(s, *deps);
+  for (const mir::Stmt& c : s.body) user_stmt_deps(c, inner, deps);
+}
+
 bool uses_var(const mir::Expr& e, const std::string& name) {
   if (e.kind == mir::Expr::Var && e.name == name) return true;
   for (const mir::Expr& a : e.args)
@@ -610,11 +664,15 @@ bool never_throws(const mir::Expr& e) {
       // A non-finite constant stays: the term then decides the value.
       if (const auto c = mir::nullary_constant(e)) return std::isfinite(*c);
       static const std::set<std::string> total = {
-          "Plus__",  "Minus__", "Times__", "Divide__", "PMinus__", "PPlus__",
-          "log",     "exp",     "square",  "sqrt",     "lgamma",   "fabs",
-          "abs",     "inv",     "inv_square", "inv_sqrt", "log2",  "log10",
-          "expm1",   "pow",     "Pow__"};
+          "Plus__", "Minus__", "Times__",    "Divide__", "PMinus__", "PPlus__",
+          "log",    "exp",     "square",     "sqrt",     "lgamma",   "fabs",
+          "abs",    "inv",     "inv_square", "inv_sqrt", "log2",     "log10",
+          "expm1",  "pow",     "Pow__"};
       if (!total.count(e.name)) return false;
+      // Integer division throws on a zero denominator.
+      if (e.name == "Divide__" || e.unsized.leaf == mir::UnsizedLeaf::Int)
+        for (const mir::Expr& a : e.args)
+          if (a.unsized.leaf == mir::UnsizedLeaf::Int) return false;
       break;
     }
     default:
@@ -647,10 +705,13 @@ bool returns_only_nonfinite(const mir::Stmt& s) {
 // The terms of `src` for a propto call whose autodiff arguments are
 // `active`: each additive term of the returned value that reads none of them
 // becomes 0, and so does each term of an accumulator that it sums. With
-// `user`, a user density's body: its checks and support guards come first,
-// so every return but the last must return a non-finite constant, and a term
-// is dropped only when it cannot throw (never_throws), since CmdStan
-// evaluates it. A body of another shape is returned whole.
+// `user`, a user density's body: every return but the last must return a
+// non-finite constant (a support guard), dependence follows conditions and
+// loops (user_stmt_deps), an accumulator read anywhere but the sum stays
+// whole, and a dropped term that may throw (not never_throws) is still
+// evaluated into a local before its statement, since CmdStan evaluates
+// it. A body of another shape, or with more than 32 arguments, is returned
+// whole.
 std::unique_ptr<mir::FunDef> propto_terms(const mir::FunDef& src,
                                           uint32_t active, bool user) {
   auto f = std::make_unique<mir::FunDef>(src);
@@ -661,13 +722,22 @@ std::unique_ptr<mir::FunDef> propto_terms(const mir::FunDef& src,
   if (body->empty() || body->back().kind != mir::Stmt::Return ||
       !body->back().has_init)
     return f;
-  if (user)
+  if (user) {
+    if (f->arg_names.size() > 32) return f;
     for (size_t k = 0; k + 1 < body->size(); ++k)
       if (!returns_only_nonfinite((*body)[k])) return f;
+  }
   std::map<std::string, uint32_t> deps;
   for (size_t k = 0; k < f->arg_names.size(); ++k)
     deps[f->arg_names[k]] = 1u << k;
-  for (const mir::Stmt& s : *body) stmt_deps(s, &deps);
+  if (user) {
+    for (std::map<std::string, uint32_t> before; before != deps;) {
+      before = deps;
+      for (const mir::Stmt& s : *body) user_stmt_deps(s, 0u, &deps);
+    }
+  } else {
+    for (const mir::Stmt& s : *body) stmt_deps(s, &deps);
+  }
   // An accumulator is a top-level local whose definitions are all sums:
   // its declaration, `v = e` with e not reading v, and `v = v + e` /
   // `v = v - e` (self_sum).
@@ -728,11 +798,17 @@ std::unique_ptr<mir::FunDef> propto_terms(const mir::FunDef& src,
     for (const mir::Expr& a : e.args) count_expr(a);
   };
   std::function<void(const mir::Stmt&)> count_stmt = [&](const mir::Stmt& s) {
-    count_expr(s.init);
-    count_expr(s.rhs);
-    count_expr(s.target);
-    for (const mir::Expr& x : s.lhs_idx) count_expr(x);
-    for (const mir::Expr& x : s.fn_args) count_expr(x);
+    if (user) {
+      // Every expression, conditions and loop bounds included: one that
+      // reads an accumulator anywhere but the sum keeps it whole.
+      mir::for_each_expr(s, [&](const mir::Expr& e) { count_expr(e); });
+    } else {
+      count_expr(s.init);
+      count_expr(s.rhs);
+      count_expr(s.target);
+      for (const mir::Expr& x : s.lhs_idx) count_expr(x);
+      for (const mir::Expr& x : s.fn_args) count_expr(x);
+    }
     for (const mir::Stmt& c : s.body) count_stmt(c);
   };
   for (const mir::Stmt& s : *body) count_stmt(s);
@@ -788,9 +864,9 @@ std::unique_ptr<mir::FunDef> propto_terms(const mir::FunDef& src,
     for (mir::Expr& e : checked) {
       mir::Stmt d;
       d.kind = mir::Stmt::Decl;
-      d.decl_id = "propto_check__" + std::to_string(out.size());
-      d.decl_type.base = e.unsized.leaf == mir::UnsizedLeaf::Int ? "SInt"
-                                                                  : "SReal";
+      d.decl_id = "propto_check_" + std::to_string(out.size()) + "__";
+      d.decl_type.base =
+          e.unsized.leaf == mir::UnsizedLeaf::Int ? "SInt" : "SReal";
       d.has_init = true;
       d.init = std::move(e);
       out.push_back(std::move(d));

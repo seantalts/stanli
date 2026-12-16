@@ -209,7 +209,8 @@ parameters { real mu; }
   const double mu = 0.25;
   const double lp_full = run("full", full, data, {mu}).lp;
   for (const auto& [name, src] :
-       {std::pair<std::string, std::string>{"tilde", tilde}, {"lupdf", lupdf}}) {
+       {std::pair<std::string, std::string>{"tilde", tilde},
+        {"lupdf", lupdf}}) {
     const Run r = run(name, src, data, {mu});
     same(name + ": drops exactly N * c", r.lp - lp_full, 4 * 0.75);
     same(name + ": MIR interpreter agrees", interp_lp(name, src, data, {mu}),
@@ -243,7 +244,8 @@ void propto_normal() {
 data { int N; vector[N] y; real s; }
 parameters { real mu; }
 )";
-  const std::string full = fns + "model { target += my_normal_lpdf(y | mu, s); }\n";
+  const std::string full =
+      fns + "model { target += my_normal_lpdf(y | mu, s); }\n";
   const std::string tilde = fns + "model { y ~ my_normal(mu, s); }\n";
   const double mu = -0.4, s = 1.5;
   double kept = 0;
@@ -260,10 +262,9 @@ parameters { real mu; }
   expect_contains("normal ~: the support check rejects",
                   error_of([&] { (void)run("tilde", tilde, bad, {mu}); }),
                   "sigma must be positive");
-  expect_contains(
-      "normal ~: MIR interpreter rejects",
-      error_of([&] { (void)interp_lp("tilde", tilde, bad, {mu}); }),
-      "sigma must be positive");
+  expect_contains("normal ~: MIR interpreter rejects",
+                  error_of([&] { (void)interp_lp("tilde", tilde, bad, {mu}); }),
+                  "sigma must be positive");
 }
 
 // A data term whose function can throw still runs under `~`, so its
@@ -290,9 +291,9 @@ model { y ~ r(mu, c); }
   expect_contains("log1m rejects",
                   error_of([&] { (void)run("keep", src, bad, {mu}); }),
                   "log1m");
-  expect_true("log1m rejects in the MIR interpreter",
-              !error_of([&] { (void)interp_lp("keep", src, bad, {mu}); })
-                   .empty());
+  expect_true(
+      "log1m rejects in the MIR interpreter",
+      !error_of([&] { (void)interp_lp("keep", src, bad, {mu}); }).empty());
 }
 
 // A density whose element calls return -inf for out-of-support data under
@@ -319,6 +320,122 @@ model { y ~ e(lambda); }
               out.lp == -std::numeric_limits<double>::infinity());
 }
 
+// Cases from review. For each density body: under propto, the log density
+// differs from the unnormalized one by the same constant at two parameter
+// values, and the MIR interpreter gives the lowering's value.
+void propto_review_cases() {
+  struct Case {
+    std::string name, body;
+  };
+  const std::vector<Case> cases = {
+      // A value assigned under a condition on a parameter.
+      {"control", "real z = 0; if (mu > 0) z = 5; return -square(y - mu) + z;"},
+      // A loop whose trip count reads a parameter.
+      {"trips",
+       "real z = 0; for (i in 1:(mu > 0 ? 1 : 2)) z += y; "
+       "return -square(mu) + z;"},
+      // A loop that a condition on a parameter leaves early.
+      {"break",
+       "real z = 0; for (i in 1:3) { if (mu > i - 2) break; z += y; } "
+       "return -square(mu) + z;"},
+      // An early finite return on data.
+      {"early", "if (y == 7) return -mu; return -square(mu) - 5;"}};
+  for (const Case& c : cases) {
+    const std::string fns =
+        "functions {\n  @vectorize\n  real d_lpdf(real y, real mu) { " +
+        c.body + " }\n}\ndata { real y; }\nparameters { real mu; }\n";
+    const std::string tilde = fns + "model { y ~ d(mu); }\n";
+    const std::string full = fns + "model { target += d_lpdf(y | mu); }\n";
+    const std::string nested =
+        fns + "model { target += mu * d_lupdf(y | mu); }\n";
+    const char* data = R"({"y": 5})";
+    double offset[2];
+    int i = 0;
+    for (double mu : {0.25, -0.75}) {
+      const std::string at = c.name + " at mu = " + std::to_string(mu);
+      const double t = run("tilde", tilde, data, {mu}).lp;
+      offset[i++] = t - run("full", full, data, {mu}).lp;
+      same(at + ": MIR interpreter", interp_lp("tilde", tilde, data, {mu}), t);
+      same(at + ": nested, MIR interpreter",
+           interp_lp("nested", nested, data, {mu}),
+           run("nested", nested, data, {mu}).lp);
+    }
+    same(c.name + ": a constant difference", offset[0], offset[1]);
+  }
+  // A guard that reads an accumulator keeps it; integer division by zero
+  // still rejects.
+  const std::string guard = R"(
+functions {
+  @vectorize
+  real d_lpdf(real y, real mu, real c) {
+    real z = c;
+    z += y;
+    if (z > 0) reject("z must not be positive");
+    return -square(y - mu) + z;
+  }
+}
+data { real c; vector[2] y; }
+parameters { real mu; }
+model { y ~ d(mu, c); }
+)";
+  const char* gdata = R"({"c": 5, "y": [1, 2]})";
+  expect_contains("guard on an accumulator",
+                  error_of([&] { (void)run("guard", guard, gdata, {0.1}); }),
+                  "z must not be positive");
+  expect_contains("guard on an accumulator: MIR interpreter", error_of([&] {
+                    (void)interp_lp("guard", guard, gdata, {0.1});
+                  }),
+                  "z must not be positive");
+  const std::string div = R"(
+functions {
+  @vectorize
+  real d_lpdf(real y, real mu, int n) { return -square(y - mu) + 1 / n; }
+}
+data { int n; }
+parameters { real mu; }
+model { 0 ~ d(mu, n); }
+)";
+  for (const bool interp : {false, true})
+    expect_true(std::string("integer division by zero rejects") +
+                    (interp ? ": MIR interpreter" : ""),
+                !error_of([&] {
+                   if (interp)
+                     (void)interp_lp("div", div, R"({"n": 0})", {0.1});
+                   else
+                     (void)run("div", div, R"({"n": 0})", {0.1});
+                 }).empty());
+  // A data variable named like a generated local.
+  const std::string clash = R"(
+functions {
+  @vectorize
+  real d_lpmf(int y, int k, real mu) { return -square(y - k - mu); }
+}
+data { array[2] int y; int n_0; int n__0; }
+parameters { real mu; }
+model { target += d_lpmf(y | n__0, mu) + 0 * n_0; }
+)";
+  const Run r =
+      run("clash", clash, R"({"y": [1, 2], "n_0": 3, "n__0": 10})", {0.1});
+  near("a data variable named n__0", r.lp,
+       -(1 - 10 - 0.1) * (1 - 10 - 0.1) - (2 - 10 - 0.1) * (2 - 10 - 0.1));
+  // More than 32 arguments: the 33rd reads the parameter.
+  std::string formals, actuals;
+  for (int k = 1; k <= 32; ++k) {
+    formals += ", real a" + std::to_string(k);
+    actuals += k < 32 ? "0, " : "mu";
+  }
+  const std::string many =
+      "functions { @vectorize real d_lpdf(real y" + formals +
+      ") { return -square(a32); } }\nparameters { real mu; }\n"
+      "model { target += d_lupdf(0 | " +
+      actuals + "); }\n";
+  const Run m = run("many", many, "{}", {0.1});
+  near("33 arguments", m.lp, -0.01);
+  near("33 arguments: gradient", m.grad[0], -0.2);
+  near("33 arguments: MIR interpreter", interp_lp("many", many, "{}", {0.1}),
+       -0.01);
+}
+
 // Matching sizes are checked on each engine with Stan's message.
 void size_mismatch() {
   const std::string src = std::string(kNormal) + R"(
@@ -333,9 +450,9 @@ model { target += my_normal_lpdf(y | mu, s); }
   expect_contains("density sizes",
                   error_of([&] { (void)run("sizes", src, data, {0.5}); }),
                   want);
-  expect_contains(
-      "density sizes in the MIR interpreter",
-      error_of([&] { (void)interp_lp("sizes", src, data, {0.5}); }), want);
+  expect_contains("density sizes in the MIR interpreter",
+                  error_of([&] { (void)interp_lp("sizes", src, data, {0.5}); }),
+                  want);
   const std::string bsrc = R"(
 functions {
   @vectorize
@@ -362,7 +479,8 @@ parameters { vector[J] mu; }
   const std::string vec =
       head + "model { target += my_normal_lpdf(y | mu[g], 2); }\n";
   const std::string loop = head +
-      "model { for (n in 1:N) target += my_normal_lpdf(y[n] | mu[g[n]], 2); }\n";
+                           "model { for (n in 1:N) target += "
+                           "my_normal_lpdf(y[n] | mu[g[n]], 2); }\n";
   const char* data = R"({"N": 4, "J": 2, "g": [1, 2, 2, 1],
     "y": [0.5, -1, 2, 0.25]})";
   const Run v = run("gathered", vec, data, {0.25, -0.5});
@@ -377,15 +495,15 @@ data { int N; int J; array[N - 1] int g; vector[N] y; }
 parameters { vector[J] mu; }
 model { target += my_normal_lpdf(y | mu[g], 2); }
 )";
-  expect_contains(
-      "gathered: sizes",
-      error_of([&] { (void)run("sized", sized, short_g, {0.25, -0.5}); }),
-      "my_normal_lpdf: y has size = 4, but mu has size 3");
+  expect_contains("gathered: sizes", error_of([&] {
+                    (void)run("sized", sized, short_g, {0.25, -0.5});
+                  }),
+                  "my_normal_lpdf: y has size = 4, but mu has size 3");
   const char* far = R"({"N": 4, "J": 2, "g": [1, 2, 3, 1],
     "y": [0.5, -1, 2, 0.25]})";
-  expect_true("gathered: an index out of range",
-              !error_of([&] { (void)run("far", vec, far, {0.25, -0.5}); })
-                   .empty());
+  expect_true(
+      "gathered: an index out of range",
+      !error_of([&] { (void)run("far", vec, far, {0.25, -0.5}); }).empty());
 }
 
 // Empty containers give a zero density and an empty broadcast.
@@ -590,16 +708,12 @@ model {
   double lp = 0.25;  // the Jacobian
   lp += -mu + (2 * std::log(mu) - mu) + (std::log(mu) - mu);
   for (double x : {0.5, -0.25, 1.0}) lp += std::expm1(x * mu);
+  // A body with an early finite return is kept whole under propto, so
+  // lgamma(k + 1) stays: lgamma(3) = log(2) for k = 2.
+  lp -= std::log(2.0);
   near("control flow", run("cf", src, data, {0.25}).lp, lp, 1e-12);
-  // The lowering knows each k when it drops terms, so it drops lgamma(k + 1)
-  // after the int branch; the MIR interpreter keeps a body with an early
-  // finite return whole. The two differ by a constant.
-  const double off0 = interp_lp("cf", src, data, {0.25}) - lp;
-  const double off1 = interp_lp("cf", src, data, {-0.5}) -
-                      run("cf", src, data, {-0.5}).lp;
-  near("control flow: the MIR interpreter differs by a constant", off1, off0,
+  near("control flow: MIR interpreter", interp_lp("cf", src, data, {0.25}), lp,
        1e-12);
-  near("control flow: the constant is lgamma(3)", off0, -std::log(2.0), 1e-12);
 }
 
 // A branch on a parameter keeps the data terms on both of its arms:
@@ -768,6 +882,7 @@ int main() {
                                          propto_keeps_checked_terms,
                                          propto_support_return,
                                          propto_parameter_branch,
+                                         propto_review_cases,
                                          size_mismatch,
                                          gathered_argument,
                                          empty,

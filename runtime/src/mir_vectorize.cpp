@@ -185,7 +185,8 @@ std::vector<std::pair<std::string, Expr>> extents(const Expr& x) {
   const UnsizedView v = x.unsized;
   if (v.depth > 0) return {{"size", int_call("size", {x})}};
   if (v.leaf == UnsizedLeaf::Matrix)
-    return {{"rows", int_call("rows", {x})}, {"columns", int_call("cols", {x})}};
+    return {{"rows", int_call("rows", {x})},
+            {"columns", int_call("cols", {x})}};
   if (v.leaf == UnsizedLeaf::RowVector)
     return {{"size", int_call("cols", {x})}};
   return {{"size", int_call("rows", {x})}};
@@ -278,16 +279,16 @@ class Expander {
         // x[idx] with x and idx variables: the loop reads x[idx[n]], as a
         // model's loop would, instead of copying x[idx] first.
         if (a.kind == Expr::Indexed && a.args.size() == 2 &&
-            a.args[0].kind == Expr::Var &&
-            a.args[1].kind == Expr::IndexMulti && a.args[1].args.size() == 1 &&
-            a.args[1].args[0].kind == Expr::Var) {
+            a.args[0].kind == Expr::Var && a.args[1].kind == Expr::IndexMulti &&
+            a.args[1].args.size() == 1 && a.args[1].args[0].kind == Expr::Var) {
           const Expr& idx = a.args[1].args[0];
           exts.back() = {{"size", int_call("size", {idx})}};
           gathered.push_back({k, a.args[0], idx});
           args.push_back(a);
           continue;
         }
-        const std::string name = "vectorize_arg__" + std::to_string(next_++);
+        const std::string name =
+            "vectorize_arg_" + std::to_string(next_++) + "__";
         Stmt decl;
         decl.kind = Stmt::Decl;
         decl.decl_id = name;
@@ -300,7 +301,7 @@ class Expander {
       }
       // The messages name f's arguments, as the overload's checks do.
       size_checks(f, exts, container, first, &block.body, true);
-      const Expr n = var("n__" + std::to_string(next_++),
+      const Expr n = var("n_" + std::to_string(next_++) + "__",
                          {0, UnsizedLeaf::Int}, true);
       for (const Gathered& g : gathered) {
         const Expr at = indexed(g.idx, {n}, {0, UnsizedLeaf::Int});
@@ -335,8 +336,10 @@ class Expander {
       // A container of ints or reals for a real, of ints for an int.
       const bool int_elements = views[k].leaf == UnsizedLeaf::Int;
       if (f.arg_views[k].leaf == UnsizedLeaf::Int && !int_elements)
-        throw MirError("mir: a call of " + f.name + " passes reals to its int "
-                       "argument " + f.arg_names[k]);
+        throw MirError("mir: a call of " + f.name +
+                       " passes reals to its int "
+                       "argument " +
+                       f.arg_names[k]);
     }
     if (!any_container) return;
     // The containers that stanc3's typechecker allows: 1-dimensional ones
@@ -425,7 +428,8 @@ class Expander {
     e.data_only = data;
     // An array of containers: the elements are containers again.
     bool scalar_result = true;
-    for (const UnsizedView& v : views) scalar_result = scalar_result && scalar_view(v);
+    for (const UnsizedView& v : views)
+      scalar_result = scalar_result && scalar_view(v);
     e.unsized = {0, UnsizedLeaf::Real};
     if (!scalar_result) {
       for (size_t k = 0; k < views.size(); ++k)
@@ -456,8 +460,8 @@ class Expander {
   void size_checks(
       const FunDef& f,
       const std::vector<std::vector<std::pair<std::string, Expr>>>& all,
-      const std::vector<bool>& container, size_t first,
-      std::vector<Stmt>* body, bool density) {
+      const std::vector<bool>& container, size_t first, std::vector<Stmt>* body,
+      bool density) {
     const auto& first_extents = all[first];
     for (size_t k = first + 1; k < all.size(); ++k) {
       if (!container[k]) continue;
@@ -468,8 +472,8 @@ class Expander {
         std::vector<Expr> parts;
         if (density) {
           parts = {lit_str(f.name + ": " + a + " has size = "),
-                   first_extents[d].second, lit_str(", but " + b + " has size "),
-                   ext[d].second,
+                   first_extents[d].second,
+                   lit_str(", but " + b + " has size "), ext[d].second,
                    lit_str("; and they must be the same size.")};
         } else {
           const std::string& what = first_extents[d].first;
@@ -509,8 +513,8 @@ class Expander {
                     real, false);
     std::vector<Stmt> loop;
     loop.push_back(assign("acc__", {}, std::move(sum)));
-    w.body.push_back(for_loop("n__", extents(formals[first])[0].second,
-                              std::move(loop)));
+    w.body.push_back(
+        for_loop("n__", extents(formals[first])[0].second, std::move(loop)));
     w.body.push_back(ret(var("acc__", real, false)));
   }
 

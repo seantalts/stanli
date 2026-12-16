@@ -439,16 +439,10 @@ enum class AdditivePruneMode : uint8_t {
 // - DropIfDisjoint: drops finite terms with (dep & mask) == 0.
 // - DropIfTouches: drops terms with (dep & mask) != 0.
 // Returns invalid ValueId{} if all additive terms were pruned (meaning 0.0).
-// With `user_density` (a @vectorize density, which CmdStan evaluates whole):
-// - every op that may throw stays, so a dropped term's checks still run;
-// - a branch (If or Select) whose condition reads `mask` is pruned too when
-//   its other arm is a non-finite constant, a support guard's
-//   `return negative_infinity();`: the result then differs by the dropped
-//   terms wherever it is finite.
 ValueId prune_additive_terms(
     Module& m, Builder& b, size_t start_op, ValueId result,
     const std::vector<std::pair<ValueId, uint32_t>>& seed_deps, uint32_t mask,
-    AdditivePruneMode mode, bool user_density = false);
+    AdditivePruneMode mode);
 
 }  // namespace ir
 }  // namespace stanli

@@ -2104,12 +2104,12 @@ MirInterp MirInterp::udf_scope(const mir::Expr& e, const mir::FunDef*& f) {
   std::vector<bool> types;
   for (const mir::Expr& arg : e.args) types.push_back(autodiff(arg));
   MirInterp sub = function_scope(propto_ctx_ && mir::inherits_propto(e));
-  // A @vectorize density with propto drops its terms that read no autodiff
-  // argument and cannot throw, as Lowerer::user_call drops them.
+  // A @vectorize density with propto runs the body that Lowerer::user_call
+  // runs: without its terms that read no autodiff argument.
   if (sub.propto_ctx_ && e.fn_propto && !stdlib_ &&
-      mir::propto_user_density(*f)) {
+      mir::propto_user_density(*f) && types.size() <= 32) {
     uint32_t active = 0;
-    for (size_t k = 0; k < types.size() && k < 32; ++k)
+    for (size_t k = 0; k < types.size(); ++k)
       if (types[k]) active |= 1u << k;
     sub.own_fn_ = user_density_propto_terms(*f, active);
     f = sub.own_fn_.get();

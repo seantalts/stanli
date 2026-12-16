@@ -1061,7 +1061,7 @@ class Lowerer {
   // whose ops start at `start_op` of the current region that read none of
   // the autodiff arguments (`vars`) (prune_additive_terms).
   void drop_data_terms(Val* out, size_t start_op, const std::vector<Val>& args,
-                       const std::vector<bool>& vars, bool user_density);
+                       const std::vector<bool>& vars);
   // A call of a function with `@vjp(g)`: the primal's values, and a
   // CustomVjp whose pullback is g's body. Null when f has no pullback here
   // (no differentiable argument is a var, or write_array).
@@ -1321,6 +1321,12 @@ class Lowerer {
   // Inside a runtime/stdlib function: fatal_error() there is Stan Math's
   // std::invalid_argument, and the stdlib intrinsics are defined.
   int stdlib_depth_ = 0;
+  // The propto bodies of @vectorize densities, by function and active
+  // arguments (user_density_propto_terms). Lowering keys loops on statement
+  // addresses, so each body lives as long as the Lowerer.
+  std::map<std::pair<const mir::FunDef*, uint32_t>,
+           std::unique_ptr<mir::FunDef>>
+      propto_user_bodies_;
   // Whether one more inlined call would recurse past kInlineDepthMax or
   // need more stack than this thread has (nesting_limit: each level holds
   // tens of kilobytes until its body is lowered).
@@ -6645,7 +6651,7 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
 ValueId prune_additive_terms(
     Module& m, Builder& b, size_t start_op, ValueId result,
     const std::vector<std::pair<ValueId, uint32_t>>& seed_deps, uint32_t mask,
-    AdditivePruneMode mode, bool user_density) {
+    AdditivePruneMode mode) {
   if (!result.valid()) return result;
   const RegionId root_r = b.current_region();
 
@@ -6853,20 +6859,6 @@ ValueId prune_additive_terms(
   auto cond_allows = [&](ValueId c) -> bool {
     return (dep_of(c) & mask) == 0u;
   };
-  // A support guard's arm: a non-finite constant, which stays non-finite
-  // whatever the other arm drops.
-  auto nonfinite_const = [&](ValueId v) -> bool {
-    const auto it = def_op.find(v.v);
-    if (it == def_op.end()) return false;
-    const Op op = m.op(it->second);
-    return op.kind == OpKind::Const && op.aux < m.pool.size() &&
-           !std::isfinite(m.pool[op.aux]);
-  };
-  auto branch_allows = [&](ValueId c, ValueId t, ValueId f) -> bool {
-    return cond_allows(c) ||
-           (user_density && (nonfinite_const(t) || nonfinite_const(f)));
-  };
-
   // Emit an op in `ins_r` directly before or directly after `anchor`.
   auto insert_op_at = [&](RegionId ins_r, OpId anchor, bool after,
                           auto&& emit_fn) -> ValueId {
@@ -6956,7 +6948,7 @@ ValueId prune_additive_terms(
     } else if (op.kind == OpKind::Select && m.type(v).size() == 1 &&
                m.type(v).elem == Elem::F64) {
       const ValueId cond = m.in(op, 0);
-      if (branch_allows(cond, m.in(op, 1), m.in(op, 2))) {
+      if (cond_allows(cond)) {
         handled = true;
         const ValueId tv = m.in(op, 1);
         const ValueId fv = m.in(op, 2);
@@ -6975,14 +6967,14 @@ ValueId prune_additive_terms(
     } else if (op.kind == OpKind::If && op.n_regions == 2 &&
                m.type(v).size() == 1 && m.type(v).elem == Elem::F64) {
       const ValueId cond = m.in(op, 0);
-      const int j = def_out[v.v];
-      const RegionId r0 = op.region_id(0);
-      const RegionId r1 = op.region_id(1);
-      const OpId y0_oi = m.region(r0).ops.back();
-      const OpId y1_oi = m.region(r1).ops.back();
-      const ValueId yt = m.in(m.op(y0_oi), j);
-      const ValueId yf = m.in(m.op(y1_oi), j);
-      if (branch_allows(cond, yt, yf)) {
+      if (cond_allows(cond)) {
+        const int j = def_out[v.v];
+        const RegionId r0 = op.region_id(0);
+        const RegionId r1 = op.region_id(1);
+        const OpId y0_oi = m.region(r0).ops.back();
+        const OpId y1_oi = m.region(r1).ops.back();
+        const ValueId yt = m.in(m.op(y0_oi), j);
+        const ValueId yf = m.in(m.op(y1_oi), j);
         const ValueId pt = prune(yt);
         const ValueId pf = prune(yf);
         if (!pt.valid() && !pf.valid()) {
@@ -7081,7 +7073,6 @@ ValueId prune_additive_terms(
     const Op op = m.op(oi);
     if ((op_traits(op.kind).traits & (kTraitSideEffect | kTraitMayThrow)) != 0)
       return true;
-    if (user_density && op_is_pinned(op)) return true;
     for (int k = 0; k < op.n_regions; ++k) {
       for (OpId sub : m.region(op.region_id(k)).ops) {
         if (has_side_effect(sub)) return true;
@@ -7199,7 +7190,7 @@ std::optional<Val> Lowerer::stdlib_call(const mir::Expr& e,
     out = function_body(target_f, args, vars, propto);
   }
   if (!out) refuse(f.name + " returned no value");
-  if (propto && !shape) drop_data_terms(&*out, start_op, args, vars, false);
+  if (propto && !shape) drop_data_terms(&*out, start_op, args, vars);
   if (!shape) return *out;
   Val r = *shape;
   r.v = out->v;
@@ -7294,8 +7285,7 @@ Val Lowerer::stdlib_intrinsic_call(const mir::Expr& e) {
 
 void Lowerer::drop_data_terms(Val* out, size_t start_op,
                               const std::vector<Val>& args,
-                              const std::vector<bool>& vars,
-                              bool user_density) {
+                              const std::vector<bool>& vars) {
   if (!out->scalar() || out->is_int) return;
   if (out->known) {
     if (!out->kv.empty() && std::isfinite(out->kv[0]))
@@ -7311,7 +7301,7 @@ void Lowerer::drop_data_terms(Val* out, size_t start_op,
   }
   const ValueId pruned =
       prune_additive_terms(m_, b_, start_op, out->v, seed_deps, active_mask,
-                           AdditivePruneMode::DropIfDisjoint, user_density);
+                           AdditivePruneMode::DropIfDisjoint);
   if (!pruned.valid())
     *out = known_scalar(0.0, false);
   else
@@ -7346,9 +7336,20 @@ Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
   std::optional<mir::FunDef> check_only;
   if (stdlib_depth_ > 0 && propto && !any_var && !void_call && !f.grad_fn())
     check_only = mir::density_check_only_prefix(f);
-  const mir::FunDef& target_f = check_only ? *check_only : f;
-  const RegionId region = b_.current_region();
-  const size_t start_op = m_.region(region).ops.size();
+  // A @vectorize density with propto runs its body without the terms that
+  // read no autodiff argument, the same MIR rewrite that the interpreter
+  // runs (user_density_propto_terms); its checks still run.
+  const mir::FunDef* body_f = &f;
+  if (!check_only && propto && e.fn_propto && stdlib_depth_ == 0 &&
+      mir::propto_user_density(f) && vars.size() <= 32) {
+    uint32_t active = 0;
+    for (size_t k = 0; k < vars.size(); ++k)
+      if (vars[k]) active |= 1u << k;
+    auto& slot = propto_user_bodies_[{&f, active}];
+    if (!slot) slot = user_density_propto_terms(f, active);
+    body_f = slot.get();
+  }
+  const mir::FunDef& target_f = check_only ? *check_only : *body_f;
   std::optional<Val> out =
       check_only ? std::nullopt : custom_vjp_call(f, args, vars, propto);
   if (!out) {
@@ -7366,11 +7367,6 @@ Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
   }
   if (void_call) return known_scalar(0, true);
   if (!out) refuse(f.name + " returned no value");
-  // A @vectorize density with propto drops its terms that read no autodiff
-  // argument, as Stan's own densities do; its checks still run.
-  if (propto && e.fn_propto && stdlib_depth_ == 0 &&
-      mir::propto_user_density(f) && b_.current_region() == region)
-    drop_data_terms(&*out, start_op, args, vars, true);
   return *out;
 }
 

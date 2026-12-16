@@ -227,14 +227,17 @@ stanli, not with CmdStan.
   you would write by hand, so it runs as fast as that loop. When you
   call an `_lpdf` or `_lpmf` function with `~` or as `_lupdf`/`_lupmf`,
   stanli drops the terms of its result that are constant, as Stan does for
-  its own densities. A term is dropped when it reads no parameter and
-  the function computes it after its checks and support guards (such as
-  `if (y < 0) return negative_infinity();`). A function call in a dropped
-  term still runs, so its error still rejects the draw; only its value is
-  dropped. Stan drops such a term even when its value is infinite or NaN;
-  stanli may keep it then, as it does for its own densities, so the log
-  density is infinite or NaN. Other user functions keep every term. CmdStan cannot compile a model that calls a function with
-  containers in this way: the fork's C++ backend reports an error instead.
+  its own densities. A term is dropped when it is added to the returned
+  value at the top level of the function, reads no parameter (directly or
+  through a condition or loop that decides its value), and comes after
+  the checks. The function may return early only by a support guard such
+  as `if (y < 0) return negative_infinity();`; with any other early
+  return, stanli keeps every term. A function call in a dropped term still
+  runs, so its error still rejects the draw; only its value is dropped,
+  even when that value is infinite or NaN, as in Stan. Other user
+  functions, and functions with `@vjp` or `@grad`, keep every term. CmdStan
+  cannot compile a model that calls a function with containers in this
+  way: the fork's C++ backend reports an error instead.
 
 These are changes to the Stan language. Laplace whitening itself is not:
 it is an extra algorithm in the stanli runtime, like the samplers and
