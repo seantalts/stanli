@@ -3,7 +3,16 @@
 // LDLT factorization and solves with it; here check_ldlt_factor gives the
 // same checks and messages, and a Cholesky factor of Sigma gives the log
 // determinant and the solves. Sigma is factored once and all the vectors
-// are solved as one matrix right-hand side.
+// are solved as one matrix right-hand side. symmetric_lower(Sigma)
+// (common/symmetric_lower.stanfunctions) reads Sigma as the LDLT does, from
+// its lower triangle, and gives both triangles Stan Math's partials.
+//
+// The quadratic form is the sum of squares of z = L^-1 (y - mu). When that
+// is infinite, which an infinite y allows, Stan Math's
+// dot(y - mu, Sigma^-1 (y - mu)) can be NaN instead: its terms can be
+// infinities of both signs. So in that case the form is recomputed in
+// Stan Math's form, dot(y - mu, L'^-1 z), which gives the log density the
+// same class (-inf or NaN). A finite form never takes that branch.
 //
 // A call with one y and one mu runs a C++ kernel instead
 // (runtime/kernels/matrix_fns.cpp), which ran faster than this form on the
@@ -34,13 +43,17 @@ real multi_normal_lpdf(array[] vector y, vector mu, matrix Sigma) {
   check_ldlt_factor("multi_normal_lpdf",
                     "LDLT_Factor of covariance parameter", Sigma);
   if (K == 0) return 0;
-  matrix[K, K] L = cholesky_decompose(symmetric_part(Sigma));
+  matrix[K, K] L = cholesky_decompose(symmetric_lower(Sigma));
   real lp = 0;
   lp += -0.91893853320467274178 * K * N;
   lp -= 0.5 * log_determinant_chol(L) * N;
   matrix[K, N] diff;
   for (i in 1:N) diff[, i] = y[i] - mu;
-  lp -= 0.5 * sum(columns_dot_self(mdivide_left_tri_low(L, diff)));
+  matrix[K, N] z = mdivide_left_tri_low(L, diff);
+  real q = sum(columns_dot_self(z));
+  if (is_inf(q))
+    q = sum(columns_dot_product(diff, mdivide_right_tri_low(z', L)'));
+  lp -= 0.5 * q;
   return lp;
 }
 
@@ -71,13 +84,17 @@ real multi_normal_lpdf(vector y, array[] vector mu, matrix Sigma) {
   check_ldlt_factor("multi_normal_lpdf",
                     "LDLT_Factor of covariance parameter", Sigma);
   if (K == 0) return 0;
-  matrix[K, K] L = cholesky_decompose(symmetric_part(Sigma));
+  matrix[K, K] L = cholesky_decompose(symmetric_lower(Sigma));
   real lp = 0;
   lp += -0.91893853320467274178 * K * N;
   lp -= 0.5 * log_determinant_chol(L) * N;
   matrix[K, N] diff;
   for (i in 1:N) diff[, i] = y - mu[i];
-  lp -= 0.5 * sum(columns_dot_self(mdivide_left_tri_low(L, diff)));
+  matrix[K, N] z = mdivide_left_tri_low(L, diff);
+  real q = sum(columns_dot_self(z));
+  if (is_inf(q))
+    q = sum(columns_dot_product(diff, mdivide_right_tri_low(z', L)'));
+  lp -= 0.5 * q;
   return lp;
 }
 
@@ -109,13 +126,17 @@ real multi_normal_lpdf(array[] vector y, array[] vector mu, matrix Sigma) {
   check_ldlt_factor("multi_normal_lpdf",
                     "LDLT_Factor of covariance parameter", Sigma);
   if (K == 0) return 0;
-  matrix[K, K] L = cholesky_decompose(symmetric_part(Sigma));
+  matrix[K, K] L = cholesky_decompose(symmetric_lower(Sigma));
   real lp = 0;
   lp += -0.91893853320467274178 * K * N;
   lp -= 0.5 * log_determinant_chol(L) * N;
   matrix[K, N] diff;
   for (i in 1:N) diff[, i] = y[i] - mu[i];
-  lp -= 0.5 * sum(columns_dot_self(mdivide_left_tri_low(L, diff)));
+  matrix[K, N] z = mdivide_left_tri_low(L, diff);
+  real q = sum(columns_dot_self(z));
+  if (is_inf(q))
+    q = sum(columns_dot_product(diff, mdivide_right_tri_low(z', L)'));
+  lp -= 0.5 * q;
   return lp;
 }
 

@@ -737,11 +737,14 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
       }
     }
   }
-  // multi_normal_cholesky with an array of vectors runs the stdlib, whose
-  // solves read only L's lower triangle: L's entries above the diagonal get
-  // a zero gradient there, where Stan Math's hand-written partials give
-  // them a nonzero one. A Cholesky factor has zeros there, so a model's
-  // gradient is the same.
+  // multi_normal_cholesky with an array of vectors runs the stdlib, which
+  // reads only L's lower triangle, so L's entries above the diagonal get a
+  // zero gradient. Stan Math's partials are the derivative with respect to
+  // all of L's entries and are nonzero there. check_cholesky_factor
+  // requires those entries to be exactly 0, so no accepted step moves one
+  // (runtime/stdlib/matrix/multi_normal_cholesky.stanfunctions explains
+  // this). Those entries must be exactly 0 here; every other entry must
+  // match Stan Math. upper_triangle_gradient checks the case at L = I.
   std::vector<bool> upper_of_l(want.grad.size(), false);
   if (base_family(family) == kMultiNormalChol && family >= kFirstOverload &&
       (args[0].type == 'Y' || args[0].type == 'Z' || args[1].type == 'Y' ||
@@ -1452,6 +1455,20 @@ void mv_overloads() {
             indef(2, 2) = -1.0;
             errors(tag + " indefinite", family,
                    args(rect(3, 2), 4.5, rect(3, 2), indef));
+            // Stan Math factors the lower triangle. Here the two triangles
+            // pass check_symmetric's 1e-8 tolerance, but their average is
+            // indefinite where the lower triangle is not; and at 1e308,
+            // Sigma + Sigma' would overflow.
+            MatD near_sym(2, 2);
+            near_sym << 1e-9, 9e-9, 0.0, 1e-9;
+            MatD small_y(2, 2), small_mu(2, 2);
+            small_y << 3e-5, -1e-5, 2e-5, 4e-5;
+            small_mu << -1e-5, 2e-5, 1e-5, -3e-5;
+            every_mask(tag + " triangles differ within tolerance", family,
+                       args(small_y, 4.5, small_mu, near_sym));
+            every_mask(tag + " Sigma 1e308", family,
+                       args(MatD::Zero(1, 2), 4.5, MatD::Zero(1, 2),
+                            MatD::Constant(1, 1, 1e308)));
           } else {
             MatD upper = chol(spd(3));
             upper(0, 1) = 0.5;
@@ -1492,6 +1509,107 @@ void mv_overloads() {
         bad_y(1, bad_y.cols() - 1) = kNaN;
         errors(tag + " y nan", family, args(bad_y, 4.5, rect(3, 2), scale(3)));
       }
+    }
+  }
+}
+
+// Infinite observations, which the argument checks allow. Stan Math
+// computes dot(y - mu, Sigma^-1 (y - mu)), whose terms can be infinities of
+// both signs, so the log density is -inf or NaN depending on the signs of
+// y, Sigma's off-diagonal entries and the 0 * inf of a zero entry. The
+// stdlib's sum of squares would always be +inf; when it is, the stdlib
+// computes Stan Math's form instead, and the log density must agree in
+// class. The gradients at these points are not compared: Stan Math's
+// hand-written partials give infinities where the stdlib's AD gives NaN,
+// and the draw is rejected either way.
+void infinite_observations() {
+  const int family = overload_family(kMultiNormal, 'Y', 'V');
+  MatD dense(2, 2), diag(2, 2), neg(2, 2), piv(2, 2);
+  dense << 2, 1, 1, 2;
+  diag << 2, 0, 0, 3;
+  neg << 2, -1, -1, 2;
+  piv << 1, 1, 1, 5;
+  const auto col = [](double a, double b) {
+    MatD m(2, 1);
+    m << a, b;
+    return m;
+  };
+  MatD two(2, 2);
+  two << kInf, 0.5, 1.0, -0.3;
+  const std::vector<std::pair<std::string, MatD>> ys = {
+      {"[inf, 1]", col(kInf, 1)},        {"[1, inf]", col(1, kInf)},
+      {"[-inf, 1]", col(-kInf, 1)},      {"[inf, inf]", col(kInf, kInf)},
+      {"[inf, -inf]", col(kInf, -kInf)}, {"two vectors", two}};
+  for (const auto& [sn, sigma] : {std::pair<std::string, MatD>{"dense", dense},
+                                  {"diagonal", diag},
+                                  {"negative", neg},
+                                  {"pivoting", piv}})
+    for (const auto& [yn, y] : ys)
+      for (int mask : {0, 1, 4, 7})
+        for (bool propto : {false, true}) {
+          const std::vector<Arg> args = {Y(y), V(VecD::Zero(2)), M(sigma)};
+          const std::string at = "multi_normal y " + yn + " Sigma " + sn +
+                                 " mask " + std::to_string(mask) +
+                                 (propto ? " propto" : "");
+          const Outcome want = run_stan_math(family, args, mask, propto);
+          ++compared;
+          for (const auto& [engine, o] :
+               {std::pair<const char*, Outcome>{
+                    "", run_stanli(family, args, mask, propto)},
+                {" interpreted", run_interp(family, args, mask, propto)}}) {
+            const bool same =
+                o.status == want.status &&
+                (o.lp == want.lp || (std::isnan(o.lp) && std::isnan(want.lp)));
+            if (!same) {
+              ++failures;
+              std::printf(
+                  "FAIL %s%s: got status %d lp %.17g, want status %d "
+                  "lp %.17g\n",
+                  at.c_str(), engine, o.status, o.lp, want.status, want.lp);
+            }
+          }
+        }
+}
+
+// multi_normal_cholesky over an array, with L a plain matrix parameter at
+// L = I, y = {[1, 1]} and mu = 0. Stan Math gives L[1, 2] the gradient 1;
+// the stdlib reads only the lower triangle and gives it 0 (see the comment
+// in compare()). Every other entry matches Stan Math.
+void upper_triangle_gradient() {
+  const std::vector<Arg> args = {Y(MatD::Ones(2, 1)), V(VecD::Zero(2)),
+                                 M(MatD::Identity(2, 2))};
+  const int family = overload_family(kMultiNormalChol, 'Y', 'V');
+  const size_t upper = (size_t)offset(args, 2) + 2;  // L[1, 2], column-major
+  for (int mask : {4, 7}) {
+    const std::string at =
+        "multi_normal_cholesky L = I mask " + std::to_string(mask);
+    const Outcome want = run_stan_math(family, args, mask, false);
+    const Outcome got = run_stanli(family, args, mask, false);
+    ++compared;
+    if (want.status != 0 || got.status != 0 ||
+        want.grad.size() != got.grad.size() || want.grad.size() <= upper) {
+      ++failures;
+      std::printf("FAIL %s: status %d and %d\n", at.c_str(), want.status,
+                  got.status);
+      continue;
+    }
+    if (want.grad[upper] != 1.0 || got.grad[upper] != 0.0) {
+      ++failures;
+      std::printf(
+          "FAIL %s: L[1, 2] gradient got %.17g want 0 (Stan Math "
+          "%.17g, want 1)\n",
+          at.c_str(), got.grad[upper], want.grad[upper]);
+    }
+    for (size_t i = 0; i < want.grad.size(); ++i)
+      if (i != upper && std::fabs(got.grad[i] - want.grad[i]) > kTol) {
+        ++failures;
+        std::printf("FAIL %s: gradient %zu got %.17g want %.17g\n", at.c_str(),
+                    i, got.grad[i], want.grad[i]);
+      }
+    if (std::fabs(got.lp - want.lp) > kTol * std::fabs(want.lp)) {
+      ++failures;
+      std::printf("FAIL %s: lp got %.17g want %.17g\n", at.c_str(), got.lp,
+                  want.lp);
     }
   }
 }
@@ -1665,6 +1783,8 @@ int main(int argc, char** argv) {
   multi_gps();
   if (g_shard_index == 0) user_fatal_error();
   mv_overloads();
+  if (g_shard_index == 0) infinite_observations();
+  if (g_shard_index == 0) upper_triangle_gradient();
   if (g_shard_index == 0) runtime_counts();
   if (propto_lp_diff_checked == 0) {
     ++failures;

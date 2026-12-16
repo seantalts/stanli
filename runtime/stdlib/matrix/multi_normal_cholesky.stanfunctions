@@ -1,9 +1,16 @@
 // multi_normal_cholesky_lpdf(y | mu, L) where y or mu is an array, after
 // Stan Math's prim/prob/multi_normal_cholesky_lpdf.hpp. All the vectors are
-// solved as one matrix right-hand side. The solves read only the lower
-// triangle of L, so entries above the diagonal get a zero gradient, where
-// Stan Math's hand-written partials give them a nonzero one; for a Cholesky
-// factor, whose entries there are zero, a model's gradient is the same.
+// solved as one matrix right-hand side.
+//
+// The density reads only the lower triangle of L, so the entries above the
+// diagonal get a zero gradient here. Stan Math's hand-written partials,
+// -N * inv(L)' plus the sum of scaled_diff * half, are the derivative of
+// multi_normal(y | mu, L * L') with respect to all K * K entries of L, so
+// they are nonzero above the diagonal too. The two gradients differ only
+// at those entries, and check_cholesky_factor requires each of them to be
+// exactly 0, so a step that moves one is rejected. A cholesky_factor_cov
+// parameter has no such entries. Matching Stan Math would need a
+// hand-written pullback with a triangular inverse, O(K^3) per call.
 //
 // A call with one y and one mu runs a C++ kernel instead
 // (runtime/kernels/matrix_fns.cpp), which ran faster than this form on the
