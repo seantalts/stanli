@@ -60,6 +60,40 @@ guides for full language examples.
   inverse metric, chain continuation), L-BFGS optimization, mean-field and
   full-rank ADVI, single-path Pathfinder, Laplace approximation, and
   fixed-parameter sampling.
+- **Extra samplers and geometry tools:** WALNUTS, a NUTS variant that adapts
+  its step size within each trajectory (R and JavaScript), and experimental
+  [Laplace whitening](docs/laplace-whitening.md) for hierarchical models with
+  correlated random effects (Python and R; it reads `@latent` annotations, or
+  you name the latent parameters).
+- **Sampling starts at once, then speeds up:** the first gradients run on a
+  bytecode VM with no compile wait. Meanwhile a JIT compiles the model to
+  machine code (on a spare core when one is free), and the chains switch to
+  it mid-run with bit-identical finite results. Native builds use Cranelift, plus hand-written AVX2/FMA code
+  for SIMD loops on x86-64 CPUs that support it. In browsers, Node.js, and
+  webR, a WebAssembly SIMD128 JIT does the same job (in webR, Eight Schools
+  gradients run 3.1x–3.9x faster than on the interpreter).
+- **Within-chain parallelism without rewriting your model:** stanli splits
+  heavy independent `for` loops (at least 200 us of estimated work) into
+  chunks that run on several threads, with no `reduce_sum` rewrite. Explicit
+  `reduce_sum` and `reduce_sum_static` work too. Draws are bit-identical for
+  every thread count. In Python and R, set `threads_per_chain` above 1 to turn
+  it on. In the C API and `stanli_run`, the default gives a chain spare cores
+  only when the loop is measured to be slow and fewer chains than cores are
+  running, capped on Linux by the CPU mask and cgroup quota; set
+  `threads_per_chain = 1` or `STAN_NUM_THREADS` to opt out
+  ([docs/native-reduce-sum.md](docs/native-reduce-sum.md)).
+- **Optimizations that adapt to your data:** with the data already bound,
+  stanli compresses sparse and 0/1 design matrices in `X * beta`, computes
+  repeated predictor rows once, collapses eligible likelihoods to sufficient
+  statistics, lowers small fixed-size matrix operations inline, turns scalar
+  loops into vector operations, and drops constant terms under `~`. You don't
+  edit your `.stan` file for any of it
+  ([docs/optimizations.md](docs/optimizations.md)).
+- **A standard library written in Stan:** over 100 distributions and helpers
+  live as 112 readable `.stanfunctions` files in
+  [runtime/stdlib/](runtime/stdlib/README.md), and two [language extensions](#stan-language-extensions)
+  (`@vjp` custom derivatives and `@latent` annotations) are available to your
+  models too.
 - **Generated quantities & Stan functions:** Every CSV column CmdStan writes
   in CmdStan order, plus calling pure Stan functions directly from Python or
   C++.
@@ -67,8 +101,6 @@ guides for full language examples.
   `nutpie`), ArviZ in Python, and automatic `posterior::as_draws*`,
   `bayesplot`, `loo`, `tidybayes`, `rstan`, `brms`, and `rmsb` compatibility
   in R.
-- **Within-chain parallelism:** Multi-threaded `reduce_sum` and
-  `reduce_sum_static` ([docs/native-reduce-sum.md](docs/native-reduce-sum.md)).
 - **Platforms:** Prebuilt binaries for macOS (arm64, x86_64), Linux
   (manylinux_2_28 x86_64, aarch64), and Windows x86_64, plus WebAssembly
   (browser npm package, standalone Emscripten module for Node.js, and webR).
@@ -193,5 +225,6 @@ Browse the full map in [docs/README.md](docs/README.md).
   [WASM & interpreter benchmarks](docs/interpreter-wasm-benchmarks.md),
   [`lp__` and dropped constants](docs/lp-constant.md)
 - **Architecture & contributing:** [How it works](docs/how-it-works.md),
+  [Optimization passes](docs/optimizations.md),
   [Lowering walkthrough](docs/lowering-walkthrough.md),
   [Hacking on stanli](docs/hacking.md), [Releasing](RELEASING.md)

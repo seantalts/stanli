@@ -14,6 +14,21 @@ npm install @seantalts/stanli
 
 The package runs in browsers that support module Web Workers.
 
+## Highlights
+
+- **No compile wait:** sampling starts at once on a bytecode interpreter,
+  while a WebAssembly SIMD128 JIT compiles the model. The chain then switches
+  to the compiled code with bit-identical finite results.
+- **The same model optimizations as native stanli:** sparse and 0/1 design
+  matrices, repeated rows, sufficient statistics, and constant terms under `~`
+  are handled automatically
+  ([optimization passes](https://github.com/seantalts/stanli/blob/main/docs/optimizations.md)).
+- **More than NUTS:** WALNUTS, Pathfinder, and NUTS initialized from
+  Pathfinder ([other algorithms](https://github.com/seantalts/stanli/blob/main/js/README.md#other-algorithms)).
+- **Small downloads:** the compiler loads only when you pass Stan source, so
+  an app that ships precompiled MIR downloads only the WASM runtime
+  ([platforms](https://github.com/seantalts/stanli/blob/main/js/README.md#platforms)).
+
 ## Quick start
 
 ```js

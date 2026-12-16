@@ -13,7 +13,7 @@ language: [Python](../python/README.md), [R](../r/README.md), or
 | [JavaScript / WASM guide](../js/README.md) | You want to run Stan in the browser, Node, or webR with WebAssembly. |
 | [Coming from cmdstanr](from-cmdstanr.md) | You have `cmdstanr` code and want the `stanli` equivalent of each call. |
 | [Teaching with stanli](teaching.md) | You are setting up a class or lab, including `brms` and Rethinking models. |
-| [Within-chain parallelism](native-reduce-sum.md) | Your model uses `reduce_sum` and you want multiple threads per chain. |
+| [Within-chain parallelism](native-reduce-sum.md) | You want several threads per chain, for `reduce_sum` or for heavy loops that stanli parallelizes on its own. |
 | [Laplace whitening](laplace-whitening.md) | You have a hierarchical model with correlated random effects and want to try an experimental preconditioner. |
 
 ## Reference & Benchmarks
@@ -23,6 +23,8 @@ language: [Python](../python/README.md), [R](../r/README.md), or
 | [Testing](../TESTING.md) | You want the verification contract, what is checked against CmdStan, and known limits. |
 | [Every model](../TESTING.md#every-model) | You want to check whether a specific corpus model runs and how closely it matches CmdStan. |
 | [Distribution coverage](coverage.md) | You want to see which densities, CDFs, and transforms are supported. |
+| [Stan language extensions](../README.md#stan-language-extensions) | You want to write custom derivatives with `@vjp` or mark parameters with `@latent`. |
+| [Standard library in Stan](../runtime/stdlib/README.md) | You want to read the Stan source of a distribution or helper that stanli uses. |
 | [`lp__` and dropped constants](lp-constant.md) | You want to know which constant terms `~` omits from `lp__`. |
 | [Benchmarks](benchmarks.md) | You want native speed numbers across the model corpus and how they are measured. |
 | [Interpreter & WASM benchmarks](interpreter-wasm-benchmarks.md) | You want WebAssembly and interpreter performance numbers. |
