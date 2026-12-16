@@ -202,7 +202,7 @@ name (`latent=`) without any annotation.
   WebAssembly sharing linear memory zero-copy, in the browser build and in
   the webR runtime alike.
 - **Stan-Math-in-Stan (`runtime/stdlib/` + `@vjp`):** over 100 distributions
-  and helpers (112 `.stanfunctions` files) are written in ordinary readable
+  and helpers (114 `.stanfunctions` files) are written in ordinary readable
   Stan (getting staging, automatic `propto` pruning, SIMD, and JIT compilation
   for free) on top of pure-double BLAS/LAPACK primitives (with Apple Accelerate
   enabled by default on Apple silicon for selected dense kernels).

@@ -21,6 +21,7 @@
 
 #include <stan/math.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -60,28 +61,31 @@ enum Family {
   kMultinomial,
   kMultinomialLogit,
   kDirichletMultinomial,
+  kMultiNormal,
+  kMultiNormalChol,
 };
 constexpr int kSlots = 4;
 
-// The other overloads of kMultiStudentT, kMultiStudentTChol and
-// kMultiNormalPrec, numbered after the families above in
-// gen_stdlib_matrix_fixture.py's order: for each family, y's type, then
-// mu's, over kMvTypes, skipping (V, V). V vector, W row vector, Y array of
-// vectors, Z array of row vectors.
-constexpr int kFirstOverload = kDirichletMultinomial + 1;
+// The other overloads of kMultiStudentT, kMultiStudentTChol,
+// kMultiNormalPrec, kMultiNormal and kMultiNormalChol, numbered after the
+// families above in gen_stdlib_matrix_fixture.py's order: for each family, y's
+// type, then mu's, over kMvTypes, skipping (V, V). V vector, W row vector, Y
+// array of vectors, Z array of row vectors.
+constexpr int kFirstOverload = kMultiNormalChol + 1;
 constexpr char kMvTypes[] = "VWYZ";
 constexpr int kOverloadsPerFamily = 15;
 
 int mv_type_index(char t) { return (int)(std::string_view(kMvTypes).find(t)); }
+constexpr int kBases[] = {kMultiStudentT, kMultiStudentTChol, kMultiNormalPrec,
+                          kMultiNormal, kMultiNormalChol};
 int overload_family(int base, char ty, char tmu) {
-  const int b = base == kMultiStudentT ? 0 : base == kMultiStudentTChol ? 1 : 2;
+  const int b = (int)(std::find(std::begin(kBases), std::end(kBases), base) -
+                      std::begin(kBases));
   return kFirstOverload + kOverloadsPerFamily * b + mv_type_index(ty) * 4 +
          mv_type_index(tmu) - 1;
 }
 int base_family(int family) {
   if (family < kFirstOverload) return family;
-  constexpr int kBases[] = {kMultiStudentT, kMultiStudentTChol,
-                            kMultiNormalPrec};
   return kBases[(family - kFirstOverload) / kOverloadsPerFamily];
 }
 
@@ -415,6 +419,9 @@ var call(int family, const T&... x) {
     if constexpr (kind<A>() == 'V' && kind<B>() == 'V' && kind<C>() == 'M') {
       if (family == kMultiNormalPrec)
         return sm::multi_normal_prec_lpdf<P>(a, b, c);
+      if (family == kMultiNormal) return sm::multi_normal_lpdf<P>(a, b, c);
+      if (family == kMultiNormalChol)
+        return sm::multi_normal_cholesky_lpdf<P>(a, b, c);
     }
     if constexpr (kind<A>() == 'M' && kind<B>() == 'M' && kind<C>() == 'V') {
       if (family == kMultiGp) return sm::multi_gp_lpdf<P>(a, b, c);
@@ -445,8 +452,17 @@ var call(int family, const T&... x) {
 
 // The overloads' Stan Math calls.
 template <bool P, typename T1, typename T2, typename T3>
-var mv_call(int, const T1& y, const T2& mu, const T3& sigma) {
+var mv_call(int base, const T1& y, const T2& mu, const T3& sigma) {
+  if (base == kMultiNormal)
+    return stan::math::multi_normal_lpdf<P>(y, mu, sigma);
+  if (base == kMultiNormalChol)
+    return stan::math::multi_normal_cholesky_lpdf<P>(y, mu, sigma);
   return stan::math::multi_normal_prec_lpdf<P>(y, mu, sigma);
+}
+// Families whose overloads take (y, mu, matrix), without nu.
+bool three_argument(int base) {
+  return base == kMultiNormalPrec || base == kMultiNormal ||
+         base == kMultiNormalChol;
 }
 template <bool P, typename T1, typename T2, typename T3, typename T4>
 var mv_call(int base, const T1& y, const T2& nu, const T3& mu,
@@ -477,7 +493,7 @@ Outcome run_stan_math(int family, const std::vector<Arg>& args, int mask,
       const auto mv = [&](const auto&... x) {
         lp = propto ? mv_call<true>(base, x...) : mv_call<false>(base, x...);
       };
-      if (base == kMultiNormalPrec) {
+      if (three_argument(base)) {
         bind_mv(a(0), on(0), &vars, [&](const auto& y) {
           bind_mv(a(1), on(1), &vars, [&](const auto& mu) {
             bind_matrix(a(2), on(2), &vars,
@@ -556,7 +572,9 @@ const char* kNames[] = {"",
                         "multi_normal_prec",
                         "multinomial",
                         "multinomial_logit",
-                        "dirichlet_multinomial"};
+                        "dirichlet_multinomial",
+                        "multi_normal",
+                        "multi_normal_cholesky"};
 
 int compared = 0;
 int propto_lp_diff_checked = 0;
@@ -691,7 +709,8 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
             a.m = c.llt().matrixL();
           } else if ((family == kWishart || family == kInvWishart ||
                       family == kLkjCov || family == kMultiGp ||
-                      family == kMultiStudentT || family == kMultiNormalPrec) &&
+                      family == kMultiStudentT || family == kMultiNormalPrec ||
+                      family == kMultiNormal) &&
                      a.m.rows() == a.m.cols() && a.m.rows() > 0) {
             a.m = 1.07 * a.m + 0.05 * MatD::Identity(a.m.rows(), a.m.cols());
           } else {
@@ -718,8 +737,24 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
       }
     }
   }
+  // multi_normal_cholesky with an array of vectors runs the stdlib, whose
+  // solves read only L's lower triangle: L's entries above the diagonal get
+  // a zero gradient there, where Stan Math's hand-written partials give
+  // them a nonzero one. A Cholesky factor has zeros there, so a model's
+  // gradient is the same.
+  std::vector<bool> upper_of_l(want.grad.size(), false);
+  if (base_family(family) == kMultiNormalChol && family >= kFirstOverload &&
+      (args[0].type == 'Y' || args[0].type == 'Z' || args[1].type == 'Y' ||
+       args[1].type == 'Z') &&
+      ((mask >> 2) & 1) != 0) {
+    const int64_t at = offset(args, 2);
+    const MatD& l = args[2].m;
+    for (Eigen::Index j = 0; j < l.cols(); ++j)
+      for (Eigen::Index i = 0; i < std::min(j, l.rows()); ++i)
+        upper_of_l[(size_t)(at + j * l.rows() + i)] = true;
+  }
   for (size_t i = 0; i < want.grad.size() && i < got.grad.size(); ++i)
-    if (!near(got.grad[i], want.grad[i])) {
+    if (upper_of_l[i] ? got.grad[i] != 0.0 : !near(got.grad[i], want.grad[i])) {
       ++failures;
       std::printf("FAIL %s: gradient %zu got %.17g want %.17g\n", at.c_str(), i,
                   got.grad[i], want.grad[i]);
@@ -1114,6 +1149,40 @@ void multi_normal_precs() {
          {V(VecD::Zero(3)), V(VecD::Zero(3)), M(indef)});
 }
 
+// multi_normal and multi_normal_cholesky with one y and one mu run their
+// C++ kernels (only the overloads with an array are in runtime/stdlib), so
+// their size checks are the density registry's, which differ from Stan
+// Math's in two ways that this test does not cover: the MIR interpreter
+// raises a mismatch as a compile error rather than std::invalid_argument,
+// and a non-square matrix is refused when the model is lowered. mv_overloads
+// checks the sizes of the overloads with an array.
+void multi_normals() {
+  for (int family : {kMultiNormal, kMultiNormalChol}) {
+    const auto scale = [&](int k) {
+      return family == kMultiNormalChol ? chol(spd(k)) : spd(k);
+    };
+    for (int k : {1, 2, 3, 4})
+      every_mask("K=" + std::to_string(k), family,
+                 {V(VecD::LinSpaced(k, -0.5, 0.8)),
+                  V(VecD::LinSpaced(k, 0.1, -0.4)), M(scale(k))});
+    errors("empty", family, {V(VecD(0)), V(VecD(0)), M(MatD(0, 0))});
+    VecD bad_mu = VecD::Zero(3);
+    bad_mu(1) = kInf;
+    errors("mu inf", family, {V(VecD::Zero(3)), V(bad_mu), M(scale(3))});
+    VecD bad_y = VecD::Zero(3);
+    bad_y(2) = kNaN;
+    errors("y nan", family, {V(bad_y), V(VecD::Zero(3)), M(scale(3))});
+  }
+  MatD asym = spd(3);
+  asym(0, 1) += 0.5;
+  errors("asymmetric", kMultiNormal,
+         {V(VecD::Zero(3)), V(VecD::Zero(3)), M(asym)});
+  MatD indef = spd(3);
+  indef(2, 2) = -1.0;
+  errors("indefinite", kMultiNormal,
+         {V(VecD::Zero(3)), V(VecD::Zero(3)), M(indef)});
+}
+
 void multinomials() {
   VecD simplex3(3);
   simplex3 << 0.2, 0.3, 0.5;
@@ -1341,17 +1410,17 @@ void mv_overloads() {
     return t == 'Y' ? Y(m) : Z(m);
   };
   const auto is_array = [](char t) { return t == 'Y' || t == 'Z'; };
-  for (int base : {kMultiStudentT, kMultiStudentTChol, kMultiNormalPrec}) {
-    const auto scale = [&](int k) {
-      return base == kMultiStudentTChol ? chol(spd(k)) : spd(k);
-    };
+  for (int base : kBases) {
+    const bool cholesky =
+        base == kMultiStudentTChol || base == kMultiNormalChol;
+    const auto scale = [&](int k) { return cholesky ? chol(spd(k)) : spd(k); };
     for (char ty : {'V', 'W', 'Y', 'Z'}) {
       for (char tmu : {'V', 'W', 'Y', 'Z'}) {
         if (ty == 'V' && tmu == 'V') continue;
         const int family = overload_family(base, ty, tmu);
         const auto args = [&](const MatD& y, double nu, const MatD& mu,
                               const MatD& sigma) {
-          if (base == kMultiNormalPrec)
+          if (three_argument(base))
             return std::vector<Arg>{arg(ty, y), arg(tmu, mu), M(sigma)};
           return std::vector<Arg>{arg(ty, y), R(nu), arg(tmu, mu), M(sigma)};
         };
@@ -1361,8 +1430,39 @@ void mv_overloads() {
                      args(rect(k, 3), 4.5, 0.5 * rect(k, 3), scale(k)));
         every_mask(tag + " K=0", family,
                    args(MatD(0, 3), 4.5, MatD(0, 3), MatD(0, 0)));
-        shape_errors(tag + " y/mu sizes", family,
-                     args(rect(2, 3), 4.5, rect(3, 3), scale(3)));
+        const bool kernel =
+            (base == kMultiNormal || base == kMultiNormalChol) &&
+            !is_array(ty) && !is_array(tmu);
+        if (!kernel)
+          shape_errors(tag + " y/mu sizes", family,
+                       args(rect(2, 3), 4.5, rect(3, 3), scale(3)));
+        if ((base == kMultiNormal || base == kMultiNormalChol) && !kernel) {
+          shape_errors(tag + " y/Sigma rows", family,
+                       args(rect(3, 2), 4.5, rect(3, 2), scale(2)));
+          shape_errors(tag + " y/Sigma cols", family,
+                       args(rect(3, 2), 4.5, rect(3, 2), rect(3, 2)));
+          if (base == kMultiNormal) {
+            errors(tag + " Sigma 0x0", family,
+                   args(MatD(0, 2), 4.5, MatD(0, 2), MatD(0, 0)));
+            MatD asym = spd(3);
+            asym(0, 1) += 0.5;
+            errors(tag + " asymmetric", family,
+                   args(rect(3, 2), 4.5, rect(3, 2), asym));
+            MatD indef = spd(3);
+            indef(2, 2) = -1.0;
+            errors(tag + " indefinite", family,
+                   args(rect(3, 2), 4.5, rect(3, 2), indef));
+          } else {
+            MatD upper = chol(spd(3));
+            upper(0, 1) = 0.5;
+            errors(tag + " upper", family,
+                   args(rect(3, 2), 4.5, rect(3, 2), upper));
+            MatD neg = chol(spd(3));
+            neg(1, 1) = -0.5;
+            errors(tag + " negative diagonal", family,
+                   args(rect(3, 2), 4.5, rect(3, 2), neg));
+          }
+        }
         if (is_array(ty) && is_array(tmu))
           shape_errors(tag + " 2 vs 3 vectors", family,
                        args(rect(3, 2), 4.5, rect(3, 3), scale(3)));
@@ -1374,7 +1474,7 @@ void mv_overloads() {
         if (is_array(ty) && !reads_empty) {
           errors(tag + " y empty", family,
                  args(MatD(3, 0), 4.5, rect(3, 2), scale(3)));
-          if (base != kMultiNormalPrec)
+          if (!three_argument(base))
             errors(tag + " y empty, nu<=0", family,
                    args(MatD(3, 0), -1.0, rect(3, 2), scale(3)));
         }
@@ -1559,6 +1659,7 @@ int main(int argc, char** argv) {
   lkj_covs();
   multi_student_ts();
   multi_normal_precs();
+  multi_normals();
   multinomials();
   lkjs();
   multi_gps();

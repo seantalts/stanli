@@ -1,0 +1,141 @@
+// multi_normal_cholesky_lpdf(y | mu, L) where y or mu is an array, after
+// Stan Math's prim/prob/multi_normal_cholesky_lpdf.hpp. All the vectors are
+// solved as one matrix right-hand side. The solves read only the lower
+// triangle of L, so entries above the diagonal get a zero gradient, where
+// Stan Math's hand-written partials give them a nonzero one; for a Cholesky
+// factor, whose entries there are zero, a model's gradient is the same.
+//
+// A call with one y and one mu runs a C++ kernel instead
+// (runtime/kernels/matrix_fns.cpp), which ran faster than this form on the
+// benchmark models that make such calls. As in Stan Math, that overload
+// does not check that L is a Cholesky factor, and these do.
+real multi_normal_cholesky_lpdf(array[] vector y, vector mu, matrix L) {
+  int N = size(y);
+  if (N == 0) return 0;
+  int K = rows(y[1]);
+  if (K != rows(mu))
+    fatal_error("multi_normal_cholesky_lpdf: Size of random variable (", K,
+                ") and size of location parameter (", rows(mu),
+                ") must match in size");
+  if (K != rows(L))
+    fatal_error("multi_normal_cholesky_lpdf: Size of random variable (", K,
+                ") and rows of covariance parameter (", rows(L),
+                ") must match in size");
+  if (K != cols(L))
+    fatal_error("multi_normal_cholesky_lpdf: Size of random variable (", K,
+                ") and columns of covariance parameter (", cols(L),
+                ") must match in size");
+  check_finite_vector("multi_normal_cholesky_lpdf", "Location parameter", mu);
+  for (i in 1:N)
+    check_not_nan_vector("multi_normal_cholesky_lpdf", "Random variable", y[i]);
+  check_cholesky_factor("multi_normal_cholesky_lpdf",
+                        "Cholesky decomposition of a variance matrix", L);
+  if (K == 0) return 0;
+  real lp = 0;
+  lp += -0.91893853320467274178 * K * N;
+  lp -= sum(log(diagonal(L))) * N;
+  matrix[K, N] diff;
+  for (i in 1:N) diff[, i] = y[i] - mu;
+  lp -= 0.5 * sum(columns_dot_self(mdivide_left_tri_low(L, diff)));
+  return lp;
+}
+
+real multi_normal_cholesky_lpdf(vector y, array[] vector mu, matrix L) {
+  int N = size(mu);
+  if (N == 0) return 0;
+  int K = rows(y);
+  if (K != rows(mu[1]))
+    fatal_error("multi_normal_cholesky_lpdf: Size of random variable (", K,
+                ") and size of location parameter (", rows(mu[1]),
+                ") must match in size");
+  if (K != rows(L))
+    fatal_error("multi_normal_cholesky_lpdf: Size of random variable (", K,
+                ") and rows of covariance parameter (", rows(L),
+                ") must match in size");
+  if (K != cols(L))
+    fatal_error("multi_normal_cholesky_lpdf: Size of random variable (", K,
+                ") and columns of covariance parameter (", cols(L),
+                ") must match in size");
+  for (i in 1:N) {
+    check_finite_vector("multi_normal_cholesky_lpdf",
+                        "Location parameter", mu[i]);
+    if (i == 1) check_not_nan_vector("multi_normal_cholesky_lpdf",
+                                     "Random variable", y);
+  }
+  check_cholesky_factor("multi_normal_cholesky_lpdf",
+                        "Cholesky decomposition of a variance matrix", L);
+  if (K == 0) return 0;
+  real lp = 0;
+  lp += -0.91893853320467274178 * K * N;
+  lp -= sum(log(diagonal(L))) * N;
+  matrix[K, N] diff;
+  for (i in 1:N) diff[, i] = y - mu[i];
+  lp -= 0.5 * sum(columns_dot_self(mdivide_left_tri_low(L, diff)));
+  return lp;
+}
+
+real multi_normal_cholesky_lpdf(array[] vector y, array[] vector mu, matrix L) {
+  int N = size(y);
+  check_consistent_sizes_mvt("multi_normal_cholesky_lpdf",
+                             "y", N, "mu", size(mu));
+  if (N == 0) return 0;
+  int K = rows(y[1]);
+  if (K != rows(mu[1]))
+    fatal_error("multi_normal_cholesky_lpdf: Size of random variable (", K,
+                ") and size of location parameter (", rows(mu[1]),
+                ") must match in size");
+  if (K != rows(L))
+    fatal_error("multi_normal_cholesky_lpdf: Size of random variable (", K,
+                ") and rows of covariance parameter (", rows(L),
+                ") must match in size");
+  if (K != cols(L))
+    fatal_error("multi_normal_cholesky_lpdf: Size of random variable (", K,
+                ") and columns of covariance parameter (", cols(L),
+                ") must match in size");
+  for (i in 1:N) {
+    check_finite_vector("multi_normal_cholesky_lpdf",
+                        "Location parameter", mu[i]);
+    check_not_nan_vector("multi_normal_cholesky_lpdf", "Random variable", y[i]);
+  }
+  check_cholesky_factor("multi_normal_cholesky_lpdf",
+                        "Cholesky decomposition of a variance matrix", L);
+  if (K == 0) return 0;
+  real lp = 0;
+  lp += -0.91893853320467274178 * K * N;
+  lp -= sum(log(diagonal(L))) * N;
+  matrix[K, N] diff;
+  for (i in 1:N) diff[, i] = y[i] - mu[i];
+  lp -= 0.5 * sum(columns_dot_self(mdivide_left_tri_low(L, diff)));
+  return lp;
+}
+
+real multi_normal_cholesky_lpdf(vector y, array[] row_vector mu, matrix L) {
+  return multi_normal_cholesky_lupdf(y | to_col_vectors(mu), L);
+}
+real multi_normal_cholesky_lpdf(row_vector y, array[] vector mu, matrix L) {
+  return multi_normal_cholesky_lupdf(y' | mu, L);
+}
+real multi_normal_cholesky_lpdf(row_vector y, array[] row_vector mu, matrix L) {
+  return multi_normal_cholesky_lupdf(y' | to_col_vectors(mu), L);
+}
+real multi_normal_cholesky_lpdf(array[] vector y, row_vector mu, matrix L) {
+  return multi_normal_cholesky_lupdf(y | mu', L);
+}
+real multi_normal_cholesky_lpdf(array[] vector y, array[] row_vector mu,
+                               matrix L) {
+  return multi_normal_cholesky_lupdf(y | to_col_vectors(mu), L);
+}
+real multi_normal_cholesky_lpdf(array[] row_vector y, vector mu, matrix L) {
+  return multi_normal_cholesky_lupdf(to_col_vectors(y) | mu, L);
+}
+real multi_normal_cholesky_lpdf(array[] row_vector y, row_vector mu, matrix L) {
+  return multi_normal_cholesky_lupdf(to_col_vectors(y) | mu', L);
+}
+real multi_normal_cholesky_lpdf(array[] row_vector y, array[] vector mu,
+                               matrix L) {
+  return multi_normal_cholesky_lupdf(to_col_vectors(y) | mu, L);
+}
+real multi_normal_cholesky_lpdf(array[] row_vector y, array[] row_vector mu,
+                               matrix L) {
+  return multi_normal_cholesky_lupdf(to_col_vectors(y) | to_col_vectors(mu), L);
+}

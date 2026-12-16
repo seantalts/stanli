@@ -12,8 +12,8 @@ data, so test_stdlib_matrix can put any value of any shape in any slot. The
 branches fold away when the model is lowered with the data.
 
 stdlib_matrix_overloads.stan takes the same data and calls the other
-overloads of multi_student_t, multi_student_t_cholesky and multi_normal_prec
-(OVERLOADS), one family for each pair of types of y and mu other than
+overloads of multi_student_t, multi_student_t_cholesky, multi_normal_prec,
+multi_normal and multi_normal_cholesky (OVERLOADS), one family for each pair of types of y and mu other than
 (vector, vector), numbered after FAMILIES. An array argument comes from a
 matrix slot, one vector per column; a row vector comes from a vector slot.
 They have a file of their own so that the families above lower a small
@@ -52,12 +52,15 @@ FAMILIES = [
     ("multinomial", "AV"),
     ("multinomial_logit", "AV"),
     ("dirichlet_multinomial", "AV"),
+    ("multi_normal", "VVM"),
+    ("multi_normal_cholesky", "VVM"),
 ]
 # The other overloads, in this order: for each family, y's type, then mu's,
 # over MV_TYPES, skipping (V, V). V vector, W row vector, Y array of
 # vectors, Z array of row vectors. test_stdlib_matrix.cpp's
 # overload_family() numbers them the same way.
-OVERLOADS = ["multi_student_t", "multi_student_t_cholesky", "multi_normal_prec"]
+OVERLOADS = ["multi_student_t", "multi_student_t_cholesky", "multi_normal_prec",
+             "multi_normal", "multi_normal_cholesky"]
 MV_TYPES = "VWYZ"
 
 

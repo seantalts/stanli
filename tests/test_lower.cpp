@@ -123,6 +123,22 @@ static void expect_true_lp(std::string what, double got, double want,
               name.c_str(), (long long)d, (long long)max_ulp);
   expect_ulp(what, got, want, max_ulp);
 }
+// |got - want| within `max_ulp` spacings of the double at |scale|: for a
+// value that cancels, the bound in terms of the size of what it sums
+// (tests/expect.hpp's expect_ulp_of).
+static void expect_ulp_of(const std::string& what, double got, double want,
+                          double scale, int64_t max_ulp) {
+  const double s = std::abs(scale);
+  const double spacing = std::max(std::nextafter(s, 1e308) - s,
+                                  std::numeric_limits<double>::denorm_min());
+  if (got == want || (std::isfinite(got) && std::isfinite(want) &&
+                      std::abs(got - want) <= (double)max_ulp * spacing))
+    return;
+  ++failures;
+  std::printf("FAIL %s got %.17g want %.17g (%.1f ulp of %g, budget %lld)\n",
+              what.c_str(), got, want, std::abs(got - want) / spacing, scale,
+              (long long)max_ulp);
+}
 static std::string slurp(const std::string& path) {
   std::ifstream f(path);
   std::ostringstream ss;
@@ -7451,6 +7467,18 @@ int main() {
     CompiledModel am = compile_model(slurp("tests/fixtures/mnarr.mir"), d);
     Executor aex(std::move(am.program));
     const double pts[2][2] = {{0.4, -0.7}, {-0.3, 0.9}};
+    // The gradient at each point to 60 digits (mpmath, from the closed
+    // form Sigma^-1 r with r = sum_n (y_n - mu)), rounded to double. The
+    // stdlib computes it with a Cholesky factor where Stan Math uses an
+    // LDLT, so the two need not agree bit for bit; both are compared with
+    // the truth. The first entry at the first point is 0.75 / 1.75, which
+    // cancels terms near 4.5, so each entry is held to a few spacings of
+    // its condition scale sum_j |Sigma^-1_ij| |r_j| rather than of itself.
+    const double true_grad[2][2] = {{0.42857142857142855, 13.885714285714286},
+                                    {3.0, 7.8}};
+    Eigen::MatrixXd sigma_inv(2, 2);
+    sigma_inv << 1.0, -0.5, -0.5, 2.0;
+    sigma_inv /= 1.75;
     for (int c = 0; c < 2; ++c) {
       aex.params_data()[0] = pts[c][0];
       aex.params_data()[1] = pts[c][1];
@@ -7458,8 +7486,6 @@ int main() {
       const double lp = aex.gradient(grad);
 
       using stan::math::var;
-      // y and Sigma are data, mu is a parameter: the same instantiation
-      // the kernel picks, so this is exact rather than merely close.
       std::vector<Eigen::VectorXd> ys(3, Eigen::VectorXd(2));
       ys[0] << 1, 2;
       ys[1] << 3, 4;
@@ -7472,11 +7498,18 @@ int main() {
       var acc = stan::math::multi_normal_lpdf<true>(ys, mu, Sd);
       acc.grad();
 
-      check(grad[0] == mu(0).adj() && grad[1] == mu(1).adj(),
-            "mnarr: gradients bitwise against the var path");
+      const Eigen::Vector2d r(9.0 - 3 * pts[c][0], 12.0 - 3 * pts[c][1]);
+      const Eigen::Vector2d scale = sigma_inv.cwiseAbs() * r.cwiseAbs();
+      for (int i = 0; i < 2; ++i) {
+        const std::string at = std::to_string(c) + std::to_string(i);
+        expect_ulp_of("mnarr g" + at, grad[i], true_grad[c][i], scale(i), 4);
+        expect_ulp_of("mnarr stan_math_g" + at, mu(i).adj(), true_grad[c][i],
+                      scale(i), 4);
+      }
       const double tol = 8 * 2.220446049250313e-16 * std::abs(acc.val());
       check(std::abs(lp - acc.val()) <= tol, "mnarr: lp matches the var path");
     }
+    stan::math::recover_memory();
   }
 
   // An array-valued location, which set_rescor(TRUE) multivariate brms
@@ -7518,8 +7551,32 @@ int main() {
               stan::math::multi_normal_cholesky_lpdf<false>(y1, mus, Ls) + jac;
     acc.grad();
     expect_ulp("mnarrmu lp", lp, acc.val());
-    for (int k = 0; k < 7; ++k)
-      expect_ulp("mnarrmu g" + std::to_string(k), grad[k], qv(k).adj());
+    // The gradient to 60 digits (mpmath, from the closed form), rounded to
+    // double. The gradient of Mu[n] is Sigma^-1 (y[n] - Mu[n]) + Sigma^-1
+    // (y1 - Mu[n]) with Sigma = Ls Ls'; each entry is held to a few spacings
+    // of its condition scale, the same sum with every term's magnitude
+    // (g3 cancels terms near 1 to -0.138). s's gradient does not cancel.
+    const double true_grad[7] = {-0.27182903101410955, 1.7930371601776358,
+                                 1.954525442873122,    -0.13792593539827983,
+                                 1.2160469970948327,   3.6136595074349276,
+                                 38.41211002928307};
+    const Eigen::MatrixXd ls = std::exp(q[6]) * Ld;
+    const Eigen::MatrixXd prec_abs = (ls * ls.transpose()).inverse().cwiseAbs();
+    for (int k = 0; k < 7; ++k) {
+      double scale = std::abs(true_grad[k]);
+      if (k < 6) {
+        const int n = k / 2;
+        Eigen::Vector2d d;
+        for (int i = 0; i < 2; ++i)
+          d(i) = std::abs(ys[(size_t)n](i) - q[2 * n + i]) +
+                 std::abs(y1(i) - q[2 * n + i]);
+        scale = (prec_abs * d)(k % 2);
+      }
+      expect_ulp_of("mnarrmu g" + std::to_string(k), grad[k], true_grad[k],
+                    scale, 4);
+      expect_ulp_of("mnarrmu stan_math_g" + std::to_string(k), qv(k).adj(),
+                    true_grad[k], scale, 4);
+    }
     stan::math::recover_memory();
   }
 

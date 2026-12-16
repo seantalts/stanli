@@ -1,8 +1,8 @@
 // multi_normal_cholesky's single-vector direct path transcribes the pinned
 // Stan Math overload for every activity mask and keeps its double partials
 // in scratch. Pin its exact value and gradient against Stan Math's tape,
-// reuse one Executor across value-only and gradient calls, and keep array
-// arguments on the generic nested-var implementation.
+// reuse one Executor across value-only and gradient calls. A call with an
+// array of vectors runs runtime/stdlib/matrix instead (test_stdlib_matrix).
 #include "density_ops.hpp"
 #include "expect.hpp"
 
@@ -137,29 +137,6 @@ Result reference_all_active(const Inputs& x, double seed) {
     r.dy[(size_t)i] = y(i).adj();
     r.dmu[(size_t)i] = mu(i).adj();
   }
-  for (int i = 0; i < x.n * x.n; ++i) r.dL[(size_t)i] = L.data()[i].adj();
-  return r;
-}
-
-template <bool Propto>
-Result reference_vectorized_l(const Inputs& x, double seed) {
-  stan::math::nested_rev_autodiff nested;
-  std::vector<VecD> y((size_t)x.m, VecD(x.n));
-  for (int k = 0; k < x.m; ++k)
-    for (int i = 0; i < x.n; ++i) y[(size_t)k](i) = x.y[(size_t)k * x.n + i];
-  Eigen::Map<const VecD> mu(x.mu.data(), x.n);
-  VarM L(x.n, x.n);
-  for (int i = 0; i < x.n * x.n; ++i) L.data()[i] = x.L[(size_t)i];
-  stan::math::var density =
-      stan::math::multi_normal_cholesky_lpdf<Propto>(y, mu, L);
-  stan::math::var total = density * seed;
-  stan::math::grad(total.vi_);
-  Result r;
-  r.density = density.val();
-  r.total = total.val();
-  r.dy.assign(x.y.size(), 0.0);
-  r.dmu.assign(x.mu.size(), 0.0);
-  r.dL.resize(x.L.size());
   for (int i = 0; i < x.n * x.n; ++i) r.dL[(size_t)i] = L.data()[i].adj();
   return r;
 }
@@ -337,25 +314,19 @@ std::string reference_error(const Inputs& x) {
   return thrown([&] { (void)reference_l_only<true>(x, 0.7); });
 }
 
-// OP_MULTI_NORMAL_LPDF is the only shape that reaches mn_eval's covariance
-// overload. Non-unit output adjoint: the kernel seeds its nested tape with
-// 1.0 and scales in the backward.
-void check_multi_normal(const std::string& tag, int n, int m, uint8_t variant,
-                        double seed, int scenario = 0, bool modern = false,
-                        stanli::Opcode opcode = stanli::OP_MULTI_NORMAL_LPDF,
-                        bool vectorized_mu = false) {
+// One y and one mu through an executor, against Stan Math's tape, with a
+// non-unit output adjoint.
+void check_multi_normal(const std::string& tag, int n, uint8_t variant,
+                        double seed, int scenario = 0,
+                        stanli::Opcode opcode = stanli::OP_MULTI_NORMAL_LPDF) {
   using namespace stanli;
+  const int m = 1;
   Inputs x = inputs(n, m, 0.21);
   if (scenario == 1) x.y = x.mu;
   if (scenario == 2)
     for (double& v : x.L) v *= 1e-6;
   if (scenario == 3) x.y[0] = std::numeric_limits<double>::infinity();
   if (scenario == 4) x.y[0] = 1e200;
-  if (vectorized_mu) {
-    x.mu.resize(n * m);
-    for (int k = 1; k < m; ++k)
-      for (int i = 0; i < n; ++i) x.mu[k * n + i] = x.mu[i] + 0.03 * k;
-  }
   Eigen::Map<const MatD> Lm(x.L.data(), n, n);
   const MatD Sm = opcode == OP_MULTI_NORMAL_CHOL_LPDF
                       ? MatD(Lm)
@@ -365,18 +336,14 @@ void check_multi_normal(const std::string& tag, int n, int m, uint8_t variant,
   const bool propto = (variant & 0x80u) != 0;
 
   OpList g;
-  const int y = g.add_slot(n * m, ay);
-  const int mu_size = vectorized_mu ? n * m : n;
-  const int mu = g.add_slot(mu_size, am);
+  const int y = g.add_slot(n, ay);
+  const int mu = g.add_slot(n, am);
   const int S = g.add_slot(n * n, aS);
   const int density = g.add_slot(1, false);
   const int seed_slot = g.add_slot(1, false);
   const int total = g.add_slot(1, false);
-  const int op =
-      g.add_op(opcode, {y, mu, S}, density,
-               testutil::vectorized_idata(
-                   {}, n, {m, vectorized_mu ? m : 1},
-                   (m != 1 ? 1 : 0) | (modern && vectorized_mu ? 2 : 0)));
+  const int op = g.add_op(opcode, {y, mu, S}, density,
+                          testutil::vectorized_idata({}, n, {m, 1}, 0));
   g.ops[(size_t)op].variant = variant;
   g.add_op(OP_MUL, {density, seed_slot}, total);
   g.result_slot = total;
@@ -386,12 +353,12 @@ void check_multi_normal(const std::string& tag, int n, int m, uint8_t variant,
     double* p = param ? ex.param_ptr(slot) : ex.value_ptr(slot);
     std::copy(src, src + len, p);
   };
-  fill(y, ay, x.y.data(), n * m);
-  fill(mu, am, x.mu.data(), mu_size);
+  fill(y, ay, x.y.data(), n);
+  fill(mu, am, x.mu.data(), n);
   fill(S, aS, Sm.data(), n * n);
   ex.value_ptr(seed_slot)[0] = seed;
   std::vector<double> grad(
-      (size_t)(ay ? n * m : 0) + (am ? mu_size : 0) + (aS ? n * n : 0), 0.0);
+      (size_t)(ay ? n : 0) + (am ? n : 0) + (aS ? n * n : 0), 0.0);
   const double got = ex.gradient(grad.data());
   ex.forward_value_only();
   const double value_only = ex.value_ptr(total)[0];
@@ -399,26 +366,14 @@ void check_multi_normal(const std::string& tag, int n, int m, uint8_t variant,
   const double again = ex.gradient(repeated.data());
 
   stan::math::nested_rev_autodiff nested;
-  std::vector<VarV> yv((size_t)m, VarV(n));
-  std::vector<VecD> yd((size_t)m, VecD(n));
-  for (int k = 0; k < m; ++k)
-    for (int i = 0; i < n; ++i) {
-      yv[(size_t)k](i) = x.y[(size_t)k * n + i];
-      yd[(size_t)k](i) = x.y[(size_t)k * n + i];
-    }
-  VarV muv(n);
-  std::vector<VarV> muvs((size_t)m, VarV(n));
-  std::vector<VecD> muds((size_t)m, VecD(n));
-  if (vectorized_mu)
-    for (int k = 0; k < m; ++k)
-      for (int i = 0; i < n; ++i) {
-        muvs[k](i) = x.mu[k * n + i];
-        muds[k](i) = x.mu[k * n + i];
-      }
+  VarV yv(n), muv(n);
+  for (int i = 0; i < n; ++i) {
+    yv(i) = x.y[(size_t)i];
+    muv(i) = x.mu[(size_t)i];
+  }
   VarM Sv(n, n);
-  for (int i = 0; i < n; ++i) muv(i) = x.mu[(size_t)i];
   for (int i = 0; i < n * n; ++i) Sv.data()[i] = Sm.data()[i];
-  Eigen::Map<const VecD> mud(x.mu.data(), n);
+  Eigen::Map<const VecD> yd(x.y.data(), n), mud(x.mu.data(), n);
   Eigen::Map<const MatD> Sd(Sm.data(), n, n);
   auto call = [&](auto&& a, auto&& b, auto&& c) {
     if (opcode == OP_MULTI_NORMAL_CHOL_LPDF)
@@ -428,17 +383,10 @@ void check_multi_normal(const std::string& tag, int n, int m, uint8_t variant,
                   : stan::math::multi_normal_lpdf<false>(a, b, c);
   };
   auto dispatch = [&](auto&& yy) {
-    if (vectorized_mu)
-      return aS ? (am ? call(yy, muvs, Sv) : call(yy, muds, Sv))
-                : (am ? call(yy, muvs, Sd) : call(yy, muds, Sd));
     return aS ? (am ? call(yy, muv, Sv) : call(yy, mud, Sv))
               : (am ? call(yy, muv, Sd) : call(yy, mud, Sd));
   };
-  stan::math::var ref;
-  if (m > 1)
-    ref = ay ? dispatch(yv) : dispatch(yd);
-  else
-    ref = ay ? dispatch(yv[0]) : dispatch(yd[0]);
+  stan::math::var ref = ay ? dispatch(yv) : dispatch(yd);
   stan::math::var scaled = ref * seed;
   stan::math::grad(scaled.vi_);
 
@@ -446,10 +394,9 @@ void check_multi_normal(const std::string& tag, int n, int m, uint8_t variant,
   // including signed zero and infinity, must agree bit for bit unless the
   // canonical propto L-only MNC kernel dispatched directly to Apple Accelerate.
 #ifdef STANLI_ACCELERATE
-  const bool accelerated = stanli::blas::active() && m == 1 &&
-                           opcode == OP_MULTI_NORMAL_CHOL_LPDF && propto &&
-                           !ay && !am && aS &&
-                           n >= stanli::blas::thresholds().tri_inverse_min_n;
+  const bool accelerated =
+      stanli::blas::active() && opcode == OP_MULTI_NORMAL_CHOL_LPDF && propto &&
+      !ay && !am && aS && n >= stanli::blas::thresholds().tri_inverse_min_n;
 #else
   const bool accelerated = false;
 #endif
@@ -473,14 +420,11 @@ void check_multi_normal(const std::string& tag, int n, int m, uint8_t variant,
     compare_exact(tag + " reused gradient", repeated[i], grad[i]);
   size_t at = 0;
   if (ay)
-    for (int k = 0; k < m; ++k)
-      for (int i = 0; i < n; ++i)
-        compare(tag + " dy" + std::to_string(k * n + i), grad[at++],
-                yv[(size_t)k](i).adj());
+    for (int i = 0; i < n; ++i)
+      compare(tag + " dy" + std::to_string(i), grad[at++], yv(i).adj());
   if (am)
-    for (int i = 0; i < mu_size; ++i)
-      compare(tag + " dmu" + std::to_string(i), grad[at++],
-              vectorized_mu ? muvs[i / n](i % n).adj() : muv(i).adj());
+    for (int i = 0; i < n; ++i)
+      compare(tag + " dmu" + std::to_string(i), grad[at++], muv(i).adj());
   if (aS)
     for (int i = 0; i < n * n; ++i)
       compare(tag + " dS" + std::to_string(i), grad[at++], Sv.data()[i].adj());
@@ -512,6 +456,43 @@ void check_multi_normal_errors() {
     check(!native.empty(), "mn invalid input rejected");
     check(native == ref, "mn invalid input message matches Stan");
   }
+}
+
+// A call whose lengths do not match leaves the fast paths and raises Stan
+// Math's error for the same arguments.
+void check_shape_errors() {
+  using namespace stanli;
+  for (auto opcode : {OP_MULTI_NORMAL_LPDF, OP_MULTI_NORMAL_CHOL_LPDF})
+    for (int scenario = 0; scenario < 2; ++scenario) {
+      Inputs x = inputs(3, 1, 0.1);
+      Eigen::Map<const MatD> L(x.L.data(), x.n, x.n);
+      if (opcode == OP_MULTI_NORMAL_LPDF) {
+        const MatD S = L * L.transpose();
+        x.L.assign(S.data(), S.data() + S.size());
+      }
+      if (scenario == 0) x.mu.pop_back();
+      if (scenario == 1) x.L.resize(6);
+      const auto native = thrown([&] {
+        (void)run_direct(x, 7u, 1.0, std::vector<double>(x.y.size()),
+                         std::vector<double>(x.mu.size()),
+                         std::vector<double>(x.L.size()), true, opcode);
+      });
+      const auto ref = thrown([&] {
+        Eigen::Map<const VecD> y(x.y.data(), x.n);
+        Eigen::Map<const VecD> mu(x.mu.data(), (int64_t)x.mu.size());
+        Eigen::Map<const MatD> sigma(x.L.data(), x.n,
+                                     (int64_t)x.L.size() / x.n);
+        if (opcode == OP_MULTI_NORMAL_LPDF)
+          (void)stan::math::multi_normal_lpdf(y, mu, sigma);
+        else
+          (void)stan::math::multi_normal_cholesky_lpdf(y, mu, sigma);
+      });
+      const std::string tag =
+          std::string(opcode == OP_MULTI_NORMAL_LPDF ? "mn" : "mnc") +
+          " shape case=" + std::to_string(scenario);
+      check(!native.empty(), tag + " rejected");
+      check(native == ref, tag + " message matches Stan Math: " + native);
+    }
 }
 
 // Stan Math's single-vector overload on a tape, binding each argument as a
@@ -764,16 +745,12 @@ int main() {
   stanli::set_fixed_small_matrices(true);
 
   // Functional oracles accompany the sizing sentinels: non-propto and the
-  // hier_2pl all-active contract on the direct path, and the vectorized-y
-  // overload on the generic path.
+  // hier_2pl all-active contract on the direct path.
   const Inputs three = inputs(3, 1, 0.35);
   compare_direct("direct non-propto", three, 0x04u, seed,
                  reference_l_only<false>(three, seed), false, false);
   compare_direct("direct hier activity", three, 0x07u, seed,
                  reference_all_active<false>(three, seed), true, true);
-  const Inputs vectorized = inputs(3, 2, -0.15);
-  compare_direct("generic vectorized", vectorized, 0x84u, seed,
-                 reference_vectorized_l<true>(vectorized, seed), false, false);
 
   // Preserve the exact observable checks of the pinned single-vector
   // overload on invalid data as well as its finite path.
@@ -790,24 +767,10 @@ int main() {
   check(!native_y.empty(), "native rejects NaN y");
   check(native_y == reference_y, "NaN y error matches Stan Math");
 
-  check_multi_normal("mn all active", 3, 1, 0x07u, seed);
-  check_multi_normal("mn sigma only propto", 3, 1, 0x84u, seed);
-  check_multi_normal("mn vectorized", 3, 2, 0x87u, seed);
+  check_multi_normal("mn all active", 3, 0x07u, seed);
+  check_multi_normal("mn sigma only propto", 3, 0x84u, seed);
   check_multi_normal_errors();
-  for (int n : {1, 3, 8})
-    for (int m : {2, 5})
-      for (unsigned mask = 0; mask < 8; ++mask)
-        for (bool propto : {false, true})
-          for (bool vectorized_mu : {false, true})
-            for (auto opcode :
-                 {OP_MULTI_NORMAL_LPDF, OP_MULTI_NORMAL_CHOL_LPDF})
-              for (double weight : {0.0, -0.0, -1.3, 1e308, 1e-308,
-                                    std::numeric_limits<double>::infinity()}) {
-                const uint8_t variant =
-                    mask | (propto ? 0x80u : (mask == 0 ? 0x40u : 0u));
-                check_multi_normal("vectorized bindings", n, m, variant, weight,
-                                   0, true, opcode, vectorized_mu);
-              }
+  check_shape_errors();
   for (int n : {1, 2, 3, 8})
     for (unsigned mask = 0; mask < 8; ++mask)
       for (bool propto : {false, true})
@@ -821,7 +784,7 @@ int main() {
             const std::string tag = "mn n=" + std::to_string(n) +
                                     " mask=" + std::to_string(variant) +
                                     " case=" + std::to_string(scenario);
-            check_multi_normal(tag, n, 1, variant, weight, scenario, true);
+            check_multi_normal(tag, n, variant, weight, scenario);
           }
 
   check_direct_paths();
@@ -843,7 +806,7 @@ int main() {
             const std::string tag = "mnc n=" + std::to_string(n) +
                                     " variant=" + std::to_string(variant) +
                                     " case=" + std::to_string(scenario);
-            check_multi_normal(tag, n, 1, variant, weight, scenario, true,
+            check_multi_normal(tag, n, variant, weight, scenario,
                                OP_MULTI_NORMAL_CHOL_LPDF);
           }
 
