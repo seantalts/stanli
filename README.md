@@ -192,6 +192,50 @@ stanli, not with CmdStan.
   Inside a solver callback, the gradient comes from differentiating the
   value that `vg` computes, as the fork's C++ backend does everywhere.
 
+- **Vectorized user functions with `@vectorize`:** put `@vectorize` above a
+  function that takes only `int` and `real` arguments and returns `real`, and
+  you can call it with containers, the way you call Stan's built-in
+  functions.
+
+  ```stan
+  @vectorize
+  real my_normal_lpdf(real y, real mu, real sigma) {
+    if (sigma <= 0) reject("sigma must be positive, found ", sigma);
+    return -0.5 * square((y - mu) / sigma) - log(sigma)
+           - 0.5 * log(2 * pi());
+  }
+  @vectorize
+  real softplus(real x) { return log1p_exp(x); }
+  ```
+
+  A density (a name that ends in `_lpdf`, `_lpmf`, `_lcdf` or `_lccdf`)
+  follows the rules of the built-in densities: each argument is a scalar
+  or a one-dimensional container (`vector`, `row_vector` or a
+  one-dimensional array), the containers must have the same size, and the
+  call returns the sum of the element calls. So `y ~ my_normal(mu, sigma)`
+  works with a `vector y`. Any other function follows the rules of `exp`
+  and `log`: every container argument must have the same type and size,
+  and the call returns a container of that shape with the function applied
+  to each element, so `softplus(x)` returns a `matrix` for a `matrix x`. A
+  size mismatch raises the error that Stan's built-ins raise. `@vectorize`
+  works with `@vjp` and `@grad`, which then give the derivative of each
+  element call.
+
+  stanli runs a vectorized call as one loop and does not unroll it, so a
+  model with a large `N` compiles as fast as one with a small `N`. A
+  statement `target += f_lpdf(...)` or `y ~ f(...)` becomes the loop that
+  you would write by hand, so it runs as fast as that loop. When you
+  call an `_lpdf` or `_lpmf` function with `~` or as `_lupdf`/`_lupmf`,
+  stanli drops the terms of its result that are constant, as Stan does for
+  its own densities. A term is dropped when it reads no parameter and
+  the function computes it after its checks and support guards (such as
+  `if (y < 0) return negative_infinity();`). A function call in a dropped
+  term still runs, so its error still rejects the draw; only its value is
+  dropped. Stan drops such a term even when its value is infinite or NaN;
+  stanli may keep it then, as it does for its own densities, so the log
+  density is infinite or NaN. Other user functions keep every term. CmdStan cannot compile a model that calls a function with
+  containers in this way: the fork's C++ backend reports an error instead.
+
 These are changes to the Stan language. Laplace whitening itself is not:
 it is an extra algorithm in the stanli runtime, like the samplers and
 optimizers listed above, and you can also give it the latent parameters by

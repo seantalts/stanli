@@ -1137,7 +1137,7 @@ set(STANLI_TESTS_WITHOUT_PCH
   test_algebra test_blas_backend test_bridgestan test_brmsmono
   test_callback_values test_constrain_constant_bounds test_cross_path
   test_custom_vjp test_dynamic_index
-  test_e2e test_grad_annotation test_execution_report test_executor test_fixed_nvector
+  test_e2e test_grad_annotation test_vectorize_annotation test_execution_report test_executor test_fixed_nvector
   test_function_shape test_init_interp test_json_writer test_lower_views
   test_multichain test_nuts test_parfor_loops test_pass_dump test_pool
   test_rapidjson_ns test_recorder test_reduce_sum test_rejectprint
@@ -1906,6 +1906,17 @@ if(STANLI_EMBED_OBJECT)
     set_tests_properties(test_grad_annotation_jit PROPERTIES ENVIRONMENT
                          "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
   endif()
+  # @vectorize functions and densities: the same two engines.
+  stanli_add_test(test_vectorize_annotation)
+  stanli_embed_stanc(test_vectorize_annotation)
+  set_tests_properties(test_vectorize_annotation PROPERTIES ENVIRONMENT
+                       "STANLI_VERIFY_IR=1;STANLI_DISABLE_JIT=1")
+  if(STANLI_ENABLE_JIT)
+    add_test(NAME test_vectorize_annotation_jit COMMAND test_vectorize_annotation
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_vectorize_annotation_jit PROPERTIES ENVIRONMENT
+                         "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
+  endif()
   # Lower-upper parameter bounds checked once at preparation, against the
   # same bounds checked on every gradient, on the interpreter and the JIT.
   stanli_add_test(test_constrain_constant_bounds)
@@ -2656,6 +2667,7 @@ set(STANLI_SAN_PR_TESTS
   # build with the embedded stanc3 runs them.
   test_custom_vjp test_custom_vjp_jit
   test_grad_annotation test_grad_annotation_jit
+  test_vectorize_annotation test_vectorize_annotation_jit
   test_stdlib_custom_vjp test_stdlib_custom_vjp_jit)
 foreach(_stanli_san_pr_test IN LISTS STANLI_SAN_PR_TESTS)
   if(TEST ${_stanli_san_pr_test})
