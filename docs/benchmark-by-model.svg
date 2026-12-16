@@ -13,14 +13,14 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
 <rect class="bg" width="880" height="486"/>
 <text class="ink" x="16" y="26" font-size="15" font-weight="600">Distribution of speedup over CmdStan across 404 models</text>
 <text class="ink2" x="16" y="45" font-size="12">Solid vertical line = 1x (same speed as CmdStan); dashed lines = medians.</text>
-<line class="ref" x1="80.2" x2="80.2" y1="84" y2="236"/>
-<line class="grid" x1="143.4" x2="143.4" y1="84" y2="236"/>
-<line class="grid" x1="226.8" x2="226.8" y1="84" y2="236"/>
-<line class="grid" x1="290.0" x2="290.0" y1="84" y2="236"/>
-<line class="grid" x1="373.5" x2="373.5" y1="84" y2="236"/>
-<line class="grid" x1="499.8" x2="499.8" y1="84" y2="236"/>
-<line class="grid" x1="646.4" x2="646.4" y1="84" y2="236"/>
-<line class="grid" x1="709.6" x2="709.6" y1="84" y2="236"/>
+<line class="ref" x1="82.2" x2="82.2" y1="84" y2="236"/>
+<line class="grid" x1="145.2" x2="145.2" y1="84" y2="236"/>
+<line class="grid" x1="228.5" x2="228.5" y1="84" y2="236"/>
+<line class="grid" x1="291.5" x2="291.5" y1="84" y2="236"/>
+<line class="grid" x1="374.8" x2="374.8" y1="84" y2="236"/>
+<line class="grid" x1="500.9" x2="500.9" y1="84" y2="236"/>
+<line class="grid" x1="647.2" x2="647.2" y1="84" y2="236"/>
+<line class="grid" x1="710.2" x2="710.2" y1="84" y2="236"/>
 <line class="axis" x1="54" x2="852" y1="236.0" y2="236.0"/>
 <text class="muted" x="46" y="240.0" font-size="11" text-anchor="end">0</text>
 <line class="grid" x1="54" x2="852" y1="214.3" y2="214.3"/>
@@ -37,100 +37,101 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
 <text class="muted" x="46" y="109.7" font-size="11" text-anchor="end">60</text>
 <line class="grid" x1="54" x2="852" y1="84.0" y2="84.0"/>
 <text class="muted" x="46" y="88.0" font-size="11" text-anchor="end">70</text>
-<rect class="grad" x="72.94" y="227.31" width="16.54" height="8.69" rx="1.2"/>
-<rect class="grad" x="91.07" y="194.74" width="16.54" height="41.26" rx="1.2"/>
-<rect class="grad" x="109.21" y="146.97" width="16.54" height="89.03" rx="1.2"/>
-<rect class="grad" x="127.35" y="127.43" width="16.54" height="108.57" rx="1.2"/>
-<rect class="grad" x="145.48" y="110.06" width="16.54" height="125.94" rx="1.2"/>
+<rect class="grad" x="54.80" y="233.83" width="16.54" height="2.17" rx="1.2"/>
+<rect class="grad" x="72.94" y="229.49" width="16.54" height="6.51" rx="1.2"/>
+<rect class="grad" x="91.07" y="220.80" width="16.54" height="15.20" rx="1.2"/>
+<rect class="grad" x="109.21" y="168.69" width="16.54" height="67.31" rx="1.2"/>
+<rect class="grad" x="127.35" y="129.60" width="16.54" height="106.40" rx="1.2"/>
+<rect class="grad" x="145.48" y="114.40" width="16.54" height="121.60" rx="1.2"/>
 <rect class="grad" x="163.62" y="127.43" width="16.54" height="108.57" rx="1.2"/>
-<rect class="grad" x="181.75" y="144.80" width="16.54" height="91.20" rx="1.2"/>
-<rect class="grad" x="199.89" y="166.51" width="16.54" height="69.49" rx="1.2"/>
-<rect class="grad" x="218.03" y="168.69" width="16.54" height="67.31" rx="1.2"/>
-<rect class="grad" x="236.16" y="201.26" width="16.54" height="34.74" rx="1.2"/>
-<rect class="grad" x="254.30" y="194.74" width="16.54" height="41.26" rx="1.2"/>
-<rect class="grad" x="272.44" y="225.14" width="16.54" height="10.86" rx="1.2"/>
-<rect class="grad" x="290.57" y="214.29" width="16.54" height="21.71" rx="1.2"/>
-<rect class="grad" x="308.71" y="222.97" width="16.54" height="13.03" rx="1.2"/>
-<rect class="grad" x="326.85" y="220.80" width="16.54" height="15.20" rx="1.2"/>
+<rect class="grad" x="181.75" y="133.94" width="16.54" height="102.06" rx="1.2"/>
+<rect class="grad" x="199.89" y="162.17" width="16.54" height="73.83" rx="1.2"/>
+<rect class="grad" x="218.03" y="146.97" width="16.54" height="89.03" rx="1.2"/>
+<rect class="grad" x="236.16" y="205.60" width="16.54" height="30.40" rx="1.2"/>
+<rect class="grad" x="254.30" y="192.57" width="16.54" height="43.43" rx="1.2"/>
+<rect class="grad" x="272.44" y="212.11" width="16.54" height="23.89" rx="1.2"/>
+<rect class="grad" x="290.57" y="218.63" width="16.54" height="17.37" rx="1.2"/>
+<rect class="grad" x="308.71" y="216.46" width="16.54" height="19.54" rx="1.2"/>
+<rect class="grad" x="326.85" y="218.63" width="16.54" height="17.37" rx="1.2"/>
 <rect class="grad" x="344.98" y="225.14" width="16.54" height="10.86" rx="1.2"/>
 <rect class="grad" x="363.12" y="233.83" width="16.54" height="2.17" rx="1.2"/>
 <rect class="grad" x="381.25" y="233.83" width="16.54" height="2.17" rx="1.2"/>
-<rect class="grad" x="399.39" y="233.83" width="16.54" height="2.17" rx="1.2"/>
-<rect class="grad" x="471.94" y="231.66" width="16.54" height="4.34" rx="1.2"/>
-<rect class="grad" x="490.07" y="231.66" width="16.54" height="4.34" rx="1.2"/>
-<rect class="grad" x="562.62" y="233.83" width="16.54" height="2.17" rx="1.2"/>
+<rect class="grad" x="417.53" y="233.83" width="16.54" height="2.17" rx="1.2"/>
+<rect class="grad" x="435.66" y="233.83" width="16.54" height="2.17" rx="1.2"/>
+<rect class="grad" x="471.94" y="233.83" width="16.54" height="2.17" rx="1.2"/>
+<rect class="grad" x="490.07" y="233.83" width="16.54" height="2.17" rx="1.2"/>
+<rect class="grad" x="526.35" y="231.66" width="16.54" height="4.34" rx="1.2"/>
+<rect class="grad" x="580.75" y="233.83" width="16.54" height="2.17" rx="1.2"/>
 <rect class="grad" x="834.66" y="233.83" width="16.54" height="2.17" rx="1.2"/>
-<line class="ref" x1="80.2" x2="80.2" y1="84" y2="236"/>
-<line class="medline" stroke-dasharray="4 3" x1="173.5" x2="173.5" y1="80" y2="236"/>
-<text class="ink" x="179.5" y="95" font-size="12" font-weight="600" text-anchor="start">median 2.79x</text>
+<line class="ref" x1="82.2" x2="82.2" y1="84" y2="236"/>
+<line class="medline" stroke-dasharray="4 3" x1="183.6" x2="183.6" y1="80" y2="236"/>
+<text class="ink" x="189.6" y="95" font-size="12" font-weight="600" text-anchor="start">median 3.05x</text>
 <rect class="grad" x="54" y="62" width="10" height="10" rx="2"/>
 <text class="ink" x="69" y="71" font-size="12.5" font-weight="600">Gradient evaluation speedup</text>
-<text class="ink2" x="852" y="71" font-size="11.5" text-anchor="end">403/404 faster · max ch12_m12_4 4,046x</text>
-<line class="ref" x1="80.2" x2="80.2" y1="282" y2="434"/>
-<line class="grid" x1="143.4" x2="143.4" y1="282" y2="434"/>
-<line class="grid" x1="226.8" x2="226.8" y1="282" y2="434"/>
-<line class="grid" x1="290.0" x2="290.0" y1="282" y2="434"/>
-<line class="grid" x1="373.5" x2="373.5" y1="282" y2="434"/>
-<line class="grid" x1="499.8" x2="499.8" y1="282" y2="434"/>
-<line class="grid" x1="646.4" x2="646.4" y1="282" y2="434"/>
-<line class="grid" x1="709.6" x2="709.6" y1="282" y2="434"/>
+<text class="ink2" x="852" y="71" font-size="11.5" text-anchor="end">402/404 faster · max ch12_m12_4 4,034x</text>
+<line class="ref" x1="82.2" x2="82.2" y1="282" y2="434"/>
+<line class="grid" x1="145.2" x2="145.2" y1="282" y2="434"/>
+<line class="grid" x1="228.5" x2="228.5" y1="282" y2="434"/>
+<line class="grid" x1="291.5" x2="291.5" y1="282" y2="434"/>
+<line class="grid" x1="374.8" x2="374.8" y1="282" y2="434"/>
+<line class="grid" x1="500.9" x2="500.9" y1="282" y2="434"/>
+<line class="grid" x1="647.2" x2="647.2" y1="282" y2="434"/>
+<line class="grid" x1="710.2" x2="710.2" y1="282" y2="434"/>
 <line class="axis" x1="54" x2="852" y1="434.0" y2="434.0"/>
 <text class="muted" x="46" y="438.0" font-size="11" text-anchor="end">0</text>
-<line class="grid" x1="54" x2="852" y1="403.6" y2="403.6"/>
-<text class="muted" x="46" y="407.6" font-size="11" text-anchor="end">10</text>
-<line class="grid" x1="54" x2="852" y1="373.2" y2="373.2"/>
-<text class="muted" x="46" y="377.2" font-size="11" text-anchor="end">20</text>
-<line class="grid" x1="54" x2="852" y1="342.8" y2="342.8"/>
-<text class="muted" x="46" y="346.8" font-size="11" text-anchor="end">30</text>
-<line class="grid" x1="54" x2="852" y1="312.4" y2="312.4"/>
-<text class="muted" x="46" y="316.4" font-size="11" text-anchor="end">40</text>
+<line class="grid" x1="54" x2="852" y1="396.0" y2="396.0"/>
+<text class="muted" x="46" y="400.0" font-size="11" text-anchor="end">10</text>
+<line class="grid" x1="54" x2="852" y1="358.0" y2="358.0"/>
+<text class="muted" x="46" y="362.0" font-size="11" text-anchor="end">20</text>
+<line class="grid" x1="54" x2="852" y1="320.0" y2="320.0"/>
+<text class="muted" x="46" y="324.0" font-size="11" text-anchor="end">30</text>
 <line class="grid" x1="54" x2="852" y1="282.0" y2="282.0"/>
-<text class="muted" x="46" y="286.0" font-size="11" text-anchor="end">50</text>
-<rect class="total" x="72.94" y="430.96" width="16.54" height="3.04" rx="1.2"/>
-<rect class="total" x="91.07" y="427.92" width="16.54" height="6.08" rx="1.2"/>
-<rect class="total" x="109.21" y="430.96" width="16.54" height="3.04" rx="1.2"/>
-<rect class="total" x="127.35" y="418.80" width="16.54" height="15.20" rx="1.2"/>
-<rect class="total" x="145.48" y="403.60" width="16.54" height="30.40" rx="1.2"/>
-<rect class="total" x="163.62" y="397.52" width="16.54" height="36.48" rx="1.2"/>
-<rect class="total" x="181.75" y="394.48" width="16.54" height="39.52" rx="1.2"/>
-<rect class="total" x="199.89" y="397.52" width="16.54" height="36.48" rx="1.2"/>
-<rect class="total" x="218.03" y="376.24" width="16.54" height="57.76" rx="1.2"/>
-<rect class="total" x="236.16" y="397.52" width="16.54" height="36.48" rx="1.2"/>
-<rect class="total" x="254.30" y="385.36" width="16.54" height="48.64" rx="1.2"/>
-<rect class="total" x="272.44" y="388.40" width="16.54" height="45.60" rx="1.2"/>
-<rect class="total" x="290.57" y="385.36" width="16.54" height="48.64" rx="1.2"/>
-<rect class="total" x="308.71" y="382.32" width="16.54" height="51.68" rx="1.2"/>
-<rect class="total" x="326.85" y="364.08" width="16.54" height="69.92" rx="1.2"/>
-<rect class="total" x="344.98" y="385.36" width="16.54" height="48.64" rx="1.2"/>
-<rect class="total" x="363.12" y="403.60" width="16.54" height="30.40" rx="1.2"/>
-<rect class="total" x="381.25" y="421.84" width="16.54" height="12.16" rx="1.2"/>
-<rect class="total" x="399.39" y="397.52" width="16.54" height="36.48" rx="1.2"/>
-<rect class="total" x="417.53" y="388.40" width="16.54" height="45.60" rx="1.2"/>
-<rect class="total" x="435.66" y="394.48" width="16.54" height="39.52" rx="1.2"/>
-<rect class="total" x="453.80" y="394.48" width="16.54" height="39.52" rx="1.2"/>
-<rect class="total" x="471.94" y="367.12" width="16.54" height="66.88" rx="1.2"/>
-<rect class="total" x="490.07" y="373.20" width="16.54" height="60.80" rx="1.2"/>
-<rect class="total" x="508.21" y="370.16" width="16.54" height="63.84" rx="1.2"/>
-<rect class="total" x="526.35" y="318.48" width="16.54" height="115.52" rx="1.2"/>
-<rect class="total" x="544.48" y="330.64" width="16.54" height="103.36" rx="1.2"/>
-<rect class="total" x="562.62" y="409.68" width="16.54" height="24.32" rx="1.2"/>
-<rect class="total" x="598.89" y="427.92" width="16.54" height="6.08" rx="1.2"/>
-<rect class="total" x="617.03" y="430.96" width="16.54" height="3.04" rx="1.2"/>
-<rect class="total" x="689.57" y="430.96" width="16.54" height="3.04" rx="1.2"/>
-<line class="ref" x1="80.2" x2="80.2" y1="282" y2="434"/>
-<line class="medline" stroke-dasharray="4 3" x1="388.7" x2="388.7" y1="278" y2="434"/>
-<text class="ink" x="394.7" y="293" font-size="12" font-weight="600" text-anchor="start">median 29.6x</text>
+<text class="muted" x="46" y="286.0" font-size="11" text-anchor="end">40</text>
+<rect class="total" x="72.94" y="430.20" width="16.54" height="3.80" rx="1.2"/>
+<rect class="total" x="109.21" y="430.20" width="16.54" height="3.80" rx="1.2"/>
+<rect class="total" x="127.35" y="422.60" width="16.54" height="11.40" rx="1.2"/>
+<rect class="total" x="145.48" y="415.00" width="16.54" height="19.00" rx="1.2"/>
+<rect class="total" x="163.62" y="377.00" width="16.54" height="57.00" rx="1.2"/>
+<rect class="total" x="181.75" y="377.00" width="16.54" height="57.00" rx="1.2"/>
+<rect class="total" x="199.89" y="399.80" width="16.54" height="34.20" rx="1.2"/>
+<rect class="total" x="218.03" y="369.40" width="16.54" height="64.60" rx="1.2"/>
+<rect class="total" x="236.16" y="373.20" width="16.54" height="60.80" rx="1.2"/>
+<rect class="total" x="254.30" y="392.20" width="16.54" height="41.80" rx="1.2"/>
+<rect class="total" x="272.44" y="365.60" width="16.54" height="68.40" rx="1.2"/>
+<rect class="total" x="290.57" y="377.00" width="16.54" height="57.00" rx="1.2"/>
+<rect class="total" x="308.71" y="350.40" width="16.54" height="83.60" rx="1.2"/>
+<rect class="total" x="326.85" y="350.40" width="16.54" height="83.60" rx="1.2"/>
+<rect class="total" x="344.98" y="384.60" width="16.54" height="49.40" rx="1.2"/>
+<rect class="total" x="363.12" y="399.80" width="16.54" height="34.20" rx="1.2"/>
+<rect class="total" x="381.25" y="396.00" width="16.54" height="38.00" rx="1.2"/>
+<rect class="total" x="399.39" y="403.60" width="16.54" height="30.40" rx="1.2"/>
+<rect class="total" x="417.53" y="373.20" width="16.54" height="60.80" rx="1.2"/>
+<rect class="total" x="435.66" y="380.80" width="16.54" height="53.20" rx="1.2"/>
+<rect class="total" x="453.80" y="388.40" width="16.54" height="45.60" rx="1.2"/>
+<rect class="total" x="471.94" y="373.20" width="16.54" height="60.80" rx="1.2"/>
+<rect class="total" x="490.07" y="339.00" width="16.54" height="95.00" rx="1.2"/>
+<rect class="total" x="508.21" y="327.60" width="16.54" height="106.40" rx="1.2"/>
+<rect class="total" x="526.35" y="304.80" width="16.54" height="129.20" rx="1.2"/>
+<rect class="total" x="544.48" y="316.20" width="16.54" height="117.80" rx="1.2"/>
+<rect class="total" x="562.62" y="384.60" width="16.54" height="49.40" rx="1.2"/>
+<rect class="total" x="580.75" y="430.20" width="16.54" height="3.80" rx="1.2"/>
+<rect class="total" x="598.89" y="426.40" width="16.54" height="7.60" rx="1.2"/>
+<rect class="total" x="617.03" y="430.20" width="16.54" height="3.80" rx="1.2"/>
+<rect class="total" x="689.57" y="430.20" width="16.54" height="3.80" rx="1.2"/>
+<line class="ref" x1="82.2" x2="82.2" y1="282" y2="434"/>
+<line class="medline" stroke-dasharray="4 3" x1="400.5" x2="400.5" y1="278" y2="434"/>
+<text class="ink" x="406.5" y="293" font-size="12" font-weight="600" text-anchor="start">median 33.1x</text>
 <rect class="total" x="54" y="260" width="10" height="10" rx="2"/>
 <text class="ink" x="69" y="269" font-size="12.5" font-weight="600">Total sampling speedup (setup + 1,000 warmup + 1,000 draws)</text>
-<text class="ink2" x="852" y="269" font-size="11.5" text-anchor="end">404/404 faster · max ch12_m12_4 832x</text>
-<text class="muted" x="80.2" y="451" font-size="11" text-anchor="middle">1x</text>
-<text class="muted" x="143.4" y="451" font-size="11" text-anchor="middle">2x</text>
-<text class="muted" x="226.8" y="451" font-size="11" text-anchor="middle">5x</text>
-<text class="muted" x="290.0" y="451" font-size="11" text-anchor="middle">10x</text>
-<text class="muted" x="373.5" y="451" font-size="11" text-anchor="middle">25x</text>
-<text class="muted" x="499.8" y="451" font-size="11" text-anchor="middle">100x</text>
-<text class="muted" x="646.4" y="451" font-size="11" text-anchor="middle">500x</text>
-<text class="muted" x="709.6" y="451" font-size="11" text-anchor="middle">1,000x</text>
+<text class="ink2" x="852" y="269" font-size="11.5" text-anchor="end">404/404 faster · max ch12_m12_4 807x</text>
+<text class="muted" x="82.2" y="451" font-size="11" text-anchor="middle">1x</text>
+<text class="muted" x="145.2" y="451" font-size="11" text-anchor="middle">2x</text>
+<text class="muted" x="228.5" y="451" font-size="11" text-anchor="middle">5x</text>
+<text class="muted" x="291.5" y="451" font-size="11" text-anchor="middle">10x</text>
+<text class="muted" x="374.8" y="451" font-size="11" text-anchor="middle">25x</text>
+<text class="muted" x="500.9" y="451" font-size="11" text-anchor="middle">100x</text>
+<text class="muted" x="647.2" y="451" font-size="11" text-anchor="middle">500x</text>
+<text class="muted" x="710.2" y="451" font-size="11" text-anchor="middle">1,000x</text>
 <text class="muted" x="14" y="259" font-size="11" text-anchor="middle" transform="rotate(-90 14 259)">Number of models</text>
 <text class="muted" x="453" y="474" font-size="11" text-anchor="middle">Times faster than CmdStan (log scale)</text>
 </svg>

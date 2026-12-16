@@ -22,7 +22,7 @@ the loaded data, differentiates the IR statically, and evaluates gradients over
 preallocated storage—with no C++ or OCaml toolchain installed, on macOS, Linux,
 Windows, and in the browser.
 
-| Stage | CmdStan (dynamic Stan Math reverse mode) | stanli (`0.36.0` StanLIR) |
+| Stage | CmdStan (dynamic Stan Math reverse mode) | stanli (`0.37.0` StanLIR) |
 | --- | --- | --- |
 | Model load | `stanc3` → C++ codegen → C++ compile & link. | Embedded `stanc3` → Portable MIR (`STANLI6:`) → StanLIR-High passes → static reverse-mode AD → StanLIR-Core. |
 | Before a call | Arena blocks and tape capacity may be reused. | Compiled programs, `IrFrame` slots, tape storage, `EvalState`, `ScratchArena`, and kernel contexts already exist. |

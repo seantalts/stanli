@@ -3,9 +3,9 @@
 Stanli is a Stan Language Interpreter. It runs upstream Stan (the `stanc3`
 compiler, Stan Math, and Stan's algorithms and services) with **no C++
 toolchain** on your machine. Across <!--gen:benchmark_models-->404<!--/gen-->
-real models, median gradients are **<!--gen:corpus_median-->2.79x<!--/gen-->**
+real models, median gradients are **<!--gen:corpus_median-->3.05x<!--/gen-->**
 faster than CmdStan's, with an estimated
-**<!--gen:corpus_total_median-->30x<!--/gen-->** speedup in total
+**<!--gen:corpus_total_median-->33x<!--/gen-->** speedup in total
 compile+sample time (model setup plus warm gradient time over a fixed
 gradient budget; see [docs/benchmarks.md](docs/benchmarks.md) for the
 measured revision and [methodology](docs/benchmarks.md#total-sampling-estimate)).
@@ -76,7 +76,7 @@ guides for full language examples.
 ## Verified correctness and speed
 
 - **Speed:** Across <!--gen:benchmark_models-->404<!--/gen--> models, the
-  median gradient is <!--gen:corpus_median-->2.79x<!--/gen--> faster than
+  median gradient is <!--gen:corpus_median-->3.05x<!--/gen--> faster than
   CmdStan's ([benchmarks](docs/benchmarks.md)).
 - **Model coverage:** We compare <!--gen:corpus_reference_models-->418<!--/gen-->
   models against CmdStan's recorded log densities and gradients at three
