@@ -120,6 +120,23 @@ bool integrate_vector(QuadratureWorkspace& ws, const G& g,
   vec::Result& r1 = ws.piece[1];
   bool two = false;
   auto g_inf = [&](double x, double* o) { g(x, stan::math::NOT_A_NUMBER, o); };
+  // The second piece of a split. Stan Math stops an integral at a raise in
+  // its first piece, so the second piece runs only for the components
+  // before the first one that raised; the rest keep an empty result, which
+  // checked_component never reads.
+  auto second = [&](const auto& run) {
+    size_t m = 0;
+    while (m < n && !r0.raise[m]) ++m;
+    if (m)
+      run(m);
+    else
+      r1.reset(n);
+    r1.q.resize(n, 0.0);
+    r1.err.resize(n, 0.0);
+    r1.l1.resize(n, 0.0);
+    r1.raise.resize(n);
+    two = true;
+  };
   // The cases of integrate_de_cached, piece by piece.
   auto run_de = [&](size_t mr_tanh, size_t mr_exp) {
     if (std::isinf(a) && std::isinf(b)) {
@@ -129,21 +146,24 @@ bool integrate_vector(QuadratureWorkspace& ws, const G& g,
         vec::exp_sinh_range(T, S, g_inf, a, b, n, relative, mr_exp, r0);
       } else {
         vec::exp_sinh_range(T, S, g_inf, a, 0.0, n, relative, mr_exp, r0);
-        vec::tanh_sinh_x(T, S, g_inf, 0.0, b, n, relative, mr_tanh, r1);
-        two = true;
+        second([&](size_t m) {
+          vec::tanh_sinh_x(T, S, g_inf, 0.0, b, m, relative, mr_tanh, r1);
+        });
       }
     } else if (std::isinf(b)) {
       if (a >= 0.0) {
         vec::exp_sinh_range(T, S, g_inf, a, b, n, relative, mr_exp, r0);
       } else {
         vec::tanh_sinh_x(T, S, g_inf, a, 0.0, n, relative, mr_tanh, r0);
-        vec::exp_sinh(T, S, g_inf, n, relative, mr_exp, r1);
-        two = true;
+        second([&](size_t m) {
+          vec::exp_sinh(T, S, g_inf, m, relative, mr_exp, r1);
+        });
       }
     } else if (a < 0.0 && b > 0.0) {
       vec::tanh_sinh_xc(T, S, g, a, 0.0, n, relative, mr_tanh, r0);
-      vec::tanh_sinh_xc(T, S, g, 0.0, b, n, relative, mr_tanh, r1);
-      two = true;
+      second([&](size_t m) {
+        vec::tanh_sinh_xc(T, S, g, 0.0, b, m, relative, mr_tanh, r1);
+      });
     } else {
       vec::tanh_sinh_xc(T, S, g, a, b, n, relative, mr_tanh, r0);
     }

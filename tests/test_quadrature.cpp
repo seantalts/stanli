@@ -696,6 +696,27 @@ void kernel_review_cases() {
     }
   }
   {
+    // The first piece of the split at 0 raises (NaN everywhere); Stan Math
+    // never reaches the second, where the integrand rejects.
+    const Range unit{"[-1,1]", "-1", "1", -1.0, 1.0, false, false};
+    const std::string mir =
+        stanc("split_raise",
+              integrand_source(
+                  unit,
+                  "    if (x > 0.5) reject(\"second piece\");\n"
+                  "    return x < 0 ? not_a_number() : th[1] + th[2];\n"));
+    for (int method = 0; method < 3; ++method) {
+      const Outcome want =
+          stan_math_reference(unit, method, 2, [](double x, const auto& t) {
+            if (x > 0.5) throw std::domain_error("second piece");
+            return x < 0 ? (t[0] + t[1]) * stan::math::NOT_A_NUMBER
+                         : t[0] + t[1];
+          });
+      check(std::string("raise in the first piece ") + kMethods[method],
+            stanli_run(mir, unit, method, 2), want);
+    }
+  }
+  {
     const Range unit{"[-1,1]", "-1", "1", -1.0, 1.0, false, false};
     const std::string mir =
         stanc("reject_two",
