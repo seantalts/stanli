@@ -462,6 +462,19 @@ endif()
 set_source_files_properties(runtime/src/build_id.cpp PROPERTIES
   COMPILE_DEFINITIONS STANLI_BUILD_SOURCE="${STANLI_BUILD_SOURCE}")
 
+# The dense-matrix kernels: matrix_fns.cpp registers them all, and the others
+# are its pieces (matrix_fns_impl.hpp, matrix_solve_impl.hpp). They are split
+# so that no translation unit needs more than about 3 GB to compile under GCC
+# -g -O2 (the CRAN flags). The optional AVX2 copies below include each one.
+set(STANLI_MATRIX_KERNELS
+  matrix_fns matrix_product matrix_factor matrix_spectral matrix_gp
+  matrix_mvn matrix_normal_glm matrix_ordered matrix_wiener matrix_tail_cdf
+  matrix_solve matrix_solve_left_bwd matrix_solve_right matrix_solve_spd_tri)
+set(STANLI_MATRIX_KERNEL_SOURCES "")
+foreach(_k ${STANLI_MATRIX_KERNELS})
+  list(APPEND STANLI_MATRIX_KERNEL_SOURCES runtime/kernels/${_k}.cpp)
+endforeach()
+
 # One runtime source inventory. The implementation is compiled once as a PIC
 # object library and reused by the shared library and the test/static library.
 # These targets intentionally keep separate link behavior; recompiling every
@@ -479,15 +492,22 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/fused_glm_gather.cpp
   runtime/kernels/densities_cdf_a.cpp
   runtime/kernels/probability_fns.cpp
-  runtime/kernels/matrix_fns.cpp
+  ${STANLI_MATRIX_KERNEL_SOURCES}
   runtime/kernels/dlm_obs.cpp
+  runtime/kernels/dlm_obs_mat.cpp
+  runtime/kernels/dlm_obs_vec.cpp
   runtime/kernels/library_fns.cpp
+  runtime/kernels/library_special.cpp
+  runtime/kernels/library_matrix_exp.cpp
+  runtime/kernels/library_qr.cpp
+  runtime/kernels/library_spectral.cpp
+  runtime/kernels/library_ginv.cpp
   runtime/kernels/hmm_marginal.cpp
-  runtime/kernels/matrix_solve.cpp
   runtime/kernels/scalar_binary.cpp
   runtime/kernels/scalar_unary_ad.cpp
   runtime/kernels/algebra.cpp
   runtime/kernels/quadrature.cpp
+  runtime/kernels/quadrature_theta.cpp
   runtime/kernels/ode.cpp
   runtime/kernels/fixed_nvector.cpp
   runtime/kernels/dae.cpp
@@ -551,8 +571,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
   include(CheckCXXCompilerFlag)
   check_cxx_compiler_flag(-falign-loops=32 STANLI_HAVE_ALIGN_LOOPS)
   if(STANLI_HAVE_ALIGN_LOOPS)
-    set_property(SOURCE runtime/kernels/elementwise.cpp
-                        runtime/kernels/matrix_fns.cpp
+    # The matrix_solve files were not part of matrix_fns.cpp and keep the
+    # default.
+    set(_aligned ${STANLI_MATRIX_KERNEL_SOURCES})
+    list(FILTER _aligned EXCLUDE REGEX "matrix_solve")
+    set_property(SOURCE runtime/kernels/elementwise.cpp ${_aligned}
                  APPEND PROPERTY COMPILE_OPTIONS -falign-loops=32)
   endif()
 endif()
@@ -715,7 +738,7 @@ if(STANLI_AVX2_KERNELS)
   endif()
   find_program(STANLI_OBJCOPY NAMES objcopy llvm-objcopy REQUIRED)
   target_sources(stanli_runtime_objects PRIVATE runtime/src/isa_dispatch.cpp)
-  foreach(_k matrix_fns matrix_solve)
+  foreach(_k ${STANLI_MATRIX_KERNELS})
     set_property(SOURCE runtime/kernels/${_k}.cpp APPEND PROPERTY COMPILE_DEFINITIONS
       register_matrix_kernels=register_matrix_kernels_base
       register_solve_kernels=register_solve_kernels_base)
@@ -736,6 +759,7 @@ if(STANLI_AVX2_KERNELS)
     endif()
     target_compile_definitions(stanli_avx2_${_k} PRIVATE
       Eigen=EigenAvx2
+      STANLI_KERNEL_ISA=isa_avx2
       register_matrix_kernels=register_matrix_kernels_avx2
       register_solve_kernels=register_solve_kernels_avx2)
     set(_out ${CMAKE_BINARY_DIR}/avx2/${_k}_avx2_init.o)
@@ -2494,8 +2518,17 @@ if(Python3_Interpreter_FOUND)
     # Each slow model makes one shard take over a minute in CI, and which
     # shard that is changes as the corpus changes, so every shard gets the
     # same cost (see STANLI_LONG_TESTS).
+    #
+    # PROCESSORS matches --jobs 2. Without it, ctest -j4 on a 4-core runner
+    # starts four shards at once and runs eight model processes on four
+    # cores, which doubles how long each model takes. The models
+    # beta_neg_binomial_cdf, _lcdf and _lccdf run grad_F32 to its limit of
+    # 1e8 iterations at one point, as CmdStan does. Each takes about 45 s
+    # alone on x86_64 Linux, and when the macOS Intel runner was slow and
+    # overloaded they went past the 300 s per-model timeout
+    # (check_stanc3_good.py TIMEOUT).
     set_tests_properties(test_stanc3_good_${_shard_name} PROPERTIES
-                         TIMEOUT 600 COST 40)
+                         TIMEOUT 600 COST 40 PROCESSORS 2)
   endforeach()
   add_test(NAME test_stanc3_good_harness
            COMMAND ${Python3_EXECUTABLE} tests/test_stanc3_good.py

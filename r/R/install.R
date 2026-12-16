@@ -83,7 +83,9 @@ stanli_available <- function() {
 #' Download the stanli runtime
 #'
 #' Fetches the prebuilt runtime for this platform into the user cache
-#' directory. This is a one-time step; the library is about 16 MB.
+#' directory. This is a one-time step for each release. The download is a
+#' compressed archive of about 10 to 20 MB, which unpacks to a library of
+#' about 25 to 50 MB, depending on the platform.
 #'
 #' @param version Release tag to fetch. Defaults to the release this
 #'   version of the package was built against, which is the pairing its
@@ -169,7 +171,8 @@ stanli_install <- function(version = stanli_runtime_release, quiet = FALSE,
          call. = FALSE)
   if (dev) writeLines(tag, tag_file)
   # Runtimes for other releases, and the unversioned file that packages
-  # before 0.9.3 wrote, are ~16 MB each of cache nothing looks for now.
+  # before 0.9.3 wrote, are tens of MB each of cache that nothing looks
+  # for now.
   # The pinned release's runtime goes too once dev is installed, since
   # stanli_runtime_path() would prefer it.
   root <- tools::R_user_dir("stanli", "cache")

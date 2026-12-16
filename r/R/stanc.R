@@ -106,7 +106,8 @@ stanc_js_path <- function() {
 }
 
 # The JavaScript engines that can run stanc.js, in the order they are tried.
-# QuickJSR is much smaller than V8 and needs no system library.
+# QuickJSR is much smaller than V8 and needs no system library, so it is in
+# Imports and this fallback is always installed; V8 stays optional.
 js_engines <- c("V8", "QuickJSR")
 
 default_js_engine <- function(
@@ -168,6 +169,58 @@ js_compiler_init <- function(engine, ctx) {
   compile
 }
 
+# QuickJS runs on R's own C stack and checks its depth against a limit that
+# it fixes once, when the context is created: stack_size bytes below the
+# stack pointer at that moment. With stack_size = 0 there is no check, so a
+# model that nests deeply enough, such as a long else-if chain, overflows the
+# C stack and kills the R session. The limit is set from the free stack that
+# R reports, less a reserve for the C code that runs between QuickJS's checks.
+# It then lies a fixed distance above the end of the stack, wherever R calls
+# the compiler from, and an overflow becomes a JavaScript error that R reports.
+# When R does not know its stack size, QuickJS keeps its own 1 MB default.
+quickjs_stack_reserve <- 1024 * 1024
+
+quickjs_stack_size <- function(info = Cstack_info(),
+                               reserve = quickjs_stack_reserve) {
+  size <- unname(info["size"])
+  used <- unname(info["current"])
+  if (is.na(size) || is.na(used)) return(NULL)
+  free <- size - used
+  # Never 0, which means no limit at all. QuickJSR takes a C int.
+  min(max(1, if (free > 2 * reserve) free - reserve else floor(free / 2)),
+      .Machine$integer.max)
+}
+
+# Running out of stack reaches R as one of these: stanc3's internal-error
+# report, the bare OCaml exception when it escapes that handler, or the
+# engine's own error when the JavaScript wrapper itself overflows. Each one
+# starts the message, after the wrapper's "stanli_compile: " prefix or the
+# "JavaScript Exception:" line that QuickJSR puts before an engine error, so
+# that an ordinary error that quotes such text from the model does not match.
+js_stack_overflow_patterns <- paste0(
+  "^(stanli_compile: |JavaScript Exception:\\s*)?", c(
+  "([0-9]+,)?Internal compiler error:\\s*Stack overflow",
+  "[0-9]+,Stack_overflow,-?[0-9]+",
+  paste0("(RangeError|InternalError): (Maximum call stack size exceeded|",
+         "too much recursion|stack overflow)")))
+
+is_js_stack_overflow <- function(message) {
+  any(vapply(js_stack_overflow_patterns, grepl, logical(1), x = message,
+             perl = TRUE))
+}
+
+js_stack_overflow_error <- function(engine) {
+  limit <- stanc_js_ctx$stack_size[[engine]]
+  paste0(
+    "the JavaScript Stan compiler (", engine, ") ran out of stack space ",
+    "while compiling this model",
+    if (!is.null(limit)) sprintf(" (limit %.1f MB)", limit / 2^20),
+    ". This happens when statements or expressions nest very deeply, such ",
+    "as a long chain of else-if branches. Compile it with a stanli runtime ",
+    "that embeds the compiler (see stanli_install()), or reduce the nesting, ",
+    "for example by splitting the chain into separate if statements.")
+}
+
 # One context per engine per session: loading 3.0 MB of JavaScript takes a
 # moment and the compiler is stateless afterwards.
 js_compiler <- function(engine = NULL) {
@@ -178,8 +231,12 @@ js_compiler <- function(engine = NULL) {
   if (!nzchar(js) || !file.exists(js))
     stop("the bundled stanc.js is missing from the installed package",
          call. = FALSE)
-  ctx <- if (identical(engine, "V8")) V8::v8() else
-    QuickJSR::JSContext$new(stack_size = 0)
+  ctx <- if (identical(engine, "V8")) V8::v8() else {
+    stack_size <- quickjs_stack_size()
+    if (is.null(stanc_js_ctx$stack_size)) stanc_js_ctx$stack_size <- list()
+    stanc_js_ctx$stack_size[[engine]] <- stack_size
+    QuickJSR::JSContext$new(stack_size = stack_size)
+  }
   ctx$source(js)
   js_compiler_init(engine, ctx)
 }
@@ -187,6 +244,7 @@ js_compiler <- function(engine = NULL) {
 # `engine` is for tests; by default the first installed engine is used.
 mir_from_js <- function(code, name = "stanli_model", include_paths = character(),
                         file = NULL, engine = NULL) {
+  if (is.null(engine)) engine <- default_js_engine()
   compile <- js_compiler(engine)
   includes <- stan_include_sources(code, include_paths)
   # An empty list would become a JSON array.
@@ -196,9 +254,24 @@ mir_from_js <- function(code, name = "stanli_model", include_paths = character()
          name = enc2utf8(name), includes = includes, named = !is.null(file),
          file = if (is.null(file)) "" else enc2utf8(file)),
     auto_unbox = TRUE)
-  out <- compile(as.character(request))
+  # An overflow, or any error that the engine itself raises, can leave the
+  # compiler's state half updated, so the next compilation then starts from
+  # a fresh context.
+  drop_compiler <- function() stanc_js_ctx$compilers[[engine]] <- NULL
+  out <- tryCatch(compile(as.character(request)), error = function(e) {
+    drop_compiler()
+    if (is_js_stack_overflow(conditionMessage(e)))
+      stop(js_stack_overflow_error(engine), call. = FALSE)
+    stop(e)
+  })
   parsed <- jsonlite::fromJSON(out, simplifyVector = TRUE)
-  if (!isTRUE(parsed$ok)) stop(parsed$error, call. = FALSE)
+  if (!isTRUE(parsed$ok)) {
+    if (is_js_stack_overflow(parsed$error)) {
+      drop_compiler()
+      stop(js_stack_overflow_error(engine), call. = FALSE)
+    }
+    stop(parsed$error, call. = FALSE)
+  }
   warn_compiler(parsed$warnings)
   parsed$result
 }
@@ -355,7 +428,9 @@ mir_from_webr <- function(eval_js, code, name = "stanli_model",
   # and returns whether compilation failed; the error and each warning are
   # then read as separate values, since eval_js converts only scalars. The
   # core travels with every script, so no earlier evaluation is assumed.
-  failed <- eval_js(sprintf("(function () {
+  # After an overflow, or an error that eval_js() raises, the compiler is
+  # loaded again before the next compilation.
+  failed <- tryCatch(eval_js(sprintf("(function () {
     %s
     var src = Module.FS.readFile(%s, {encoding: 'utf8'});
     var includes = Object.create(null);
@@ -375,10 +450,21 @@ mir_from_webr <- function(eval_js, code, name = "stanli_model",
   })()", js_compile_core, js_string_literal(src),
     paste(include_js, collapse = "\n"), js_string_literal(name),
     if (is.null(file)) "null" else js_string_literal(file),
-    js_string_literal(mirf)))
+    js_string_literal(mirf))), error = function(e) {
+      stanc_js_ctx$webr_loaded <- NULL
+      if (is_js_stack_overflow(conditionMessage(e)))
+        stop(js_stack_overflow_error("webR"), call. = FALSE)
+      stop(e)
+    })
   # V8 hands every value back as a string, webR as the R scalar.
-  if (isTRUE(as.logical(failed)))
-    stop(eval_js("globalThis.__stanli_webr.error"), call. = FALSE)
+  if (isTRUE(as.logical(failed))) {
+    error <- eval_js("globalThis.__stanli_webr.error")
+    if (is_js_stack_overflow(error)) {
+      stanc_js_ctx$webr_loaded <- NULL
+      stop(js_stack_overflow_error("webR"), call. = FALSE)
+    }
+    stop(error, call. = FALSE)
+  }
   n <- as.integer(eval_js("globalThis.__stanli_webr.warnings.length"))
   warn_compiler(vapply(seq_len(n) - 1L, function(i)
     eval_js(sprintf("globalThis.__stanli_webr.warnings[%d]", i)),

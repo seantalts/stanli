@@ -1,0 +1,471 @@
+// gaussian_dlm_obs_lpdf with a matrix V: the scalar fast path and the
+// general / fixed-size Eigen filter. Split from dlm_obs.cpp; see
+// dlm_obs_impl.hpp.
+#include "dlm_obs_impl.hpp"
+
+namespace stanli {
+namespace dlm {
+namespace {
+
+[[noreturn]] void throw_inverse_spd_not_pd_1x1(double q) {
+  if (q < 0.0) {
+    stan::math::throw_domain_error("invese_spd", "matrix not positive definite",
+                                   "", "");
+  }
+  const Eigen::Matrix<double, 1, 1> diag =
+      Eigen::Matrix<double, 1, 1>::Constant(q);
+  stan::math::check_positive("inverse_spd", "matrix not positive definite",
+                             diag);
+  stan::math::throw_domain_error("invese_spd", "matrix not positive definite",
+                                 "", "");
+  // Stan Math does not declare throw_domain_error [[noreturn]].
+  throw std::logic_error("throw_domain_error returned");
+}
+
+// ============================================================================
+// Matrix V overload: scalar fast path (n == 1, r == 1)
+// ============================================================================
+double forward_mat_1x1(int64_t T, bool include_const, bool need_stash,
+                       const double* y, double F, double G, double V, double W,
+                       double m0, double C0, double* stash) {
+  double lp = include_const
+                  ? -(stan::math::HALF_LOG_TWO_PI * static_cast<double>(T))
+                  : 0.0;
+  double m = m0;
+  double C = C0;
+
+  for (int64_t t = 0; t < T; ++t) {
+    const double m_prev = m;
+    const double C_prev = C;
+    const double a = G * m_prev;
+    const double R = (G * C_prev) * G + W;
+    const double f = F * a;
+    const double Q = (F * R) * F + V;
+    if (!(Q > 0.0)) throw_inverse_spd_not_pd_1x1(Q);
+    if (Q <= 1e-16) {
+      stan::math::throw_domain_error("log_determinant_spd", "matrix argument",
+                                     0.0, "matrix is negative definite");
+    }
+    const double Q_inv = 1.0 / Q;
+    const double e = y[t] - f;
+    const double A = (R * F) * Q_inv;
+    const double u = Q_inv * e;
+    if (need_stash) {
+      // Matches mat_per_step(1, 1) = 7 layout: m, C, a, u, R, Q_inv, A.
+      stash[0] = m_prev;
+      stash[1] = C_prev;
+      stash[2] = a;
+      stash[3] = u;
+      stash[4] = R;
+      stash[5] = Q_inv;
+      stash[6] = A;
+      stash += 7;
+    }
+    if (t + 1 < T) {
+      m = a + A * e;
+      C = R - (A * Q) * A;
+    }
+    lp -= 0.5 * (std::log(Q) + e * u);
+  }
+  return lp;
+}
+
+void backward_mat_1x1(int64_t T, double out_adj, double F, double G,
+                      const double* stash, double* y_adj, double* packed_adj) {
+  const bool need_y = y_adj != nullptr;
+  const bool need_packed = packed_adj != nullptr;
+  const double h = -0.5 * out_adj;
+
+  double bar_m = 0.0;
+  if (!need_packed) {
+    for (int64_t t = T - 1; t >= 0; --t) {
+      const double* s = stash + t * 7;
+      const double u = s[3];
+      const double A = s[6];
+      const double bar_e = A * bar_m - out_adj * u;
+      y_adj[t] += bar_e;
+      const double bar_a = bar_m - F * bar_e;
+      bar_m = G * bar_a;
+    }
+    return;
+  }
+
+  double bar_C = 0.0;
+  double bar_F = 0.0;
+  double bar_G = 0.0;
+  double bar_V = 0.0;
+  double bar_W = 0.0;
+
+  for (int64_t t = T - 1; t >= 0; --t) {
+    const double* s = stash + t * 7;
+    const double m_t = s[0];
+    const double C_t = s[1];
+    const double a_t = s[2];
+    const double u_t = s[3];
+    const double R_t = s[4];
+    const double Q_inv = s[5];
+    const double A_t = s[6];
+
+    const double v = A_t * bar_m;
+    const double bar_e = v - out_adj * u_t;
+    if (need_y) y_adj[t] += bar_e;
+
+    const double bar_P = bar_m * u_t - 2.0 * bar_C * A_t;
+    const double bar_Q = h * (Q_inv - u_t * u_t) - v * u_t + A_t * bar_C * A_t;
+    bar_V += bar_Q;
+
+    bar_F += R_t * (bar_P + 2.0 * F * bar_Q) - a_t * bar_e;
+    const double bar_a = bar_m - F * bar_e;
+
+    const double bar_R = bar_C + (bar_P + F * bar_Q) * F;
+    bar_W += bar_R;
+    bar_G += 2.0 * bar_R * (G * C_t) + bar_a * m_t;
+    bar_C = (G * bar_R) * G;
+    bar_m = G * bar_a;
+  }
+
+  // Packed order: F (1), G (1), V (1), W (1), m0 (1), C0 (1).
+  packed_adj[0] += bar_F;
+  packed_adj[1] += bar_G;
+  packed_adj[2] += bar_V;
+  packed_adj[3] += bar_W;
+  packed_adj[4] += bar_m;
+  packed_adj[5] += bar_C;
+}
+
+// ============================================================================
+// Matrix V overload: general / fixed-size Eigen path
+// ============================================================================
+template <int N, int R>
+double forward_mat(int64_t n, int64_t r, int64_t T, bool include_const,
+                   bool need_stash, const double* y_ptr, const double* F_ptr,
+                   const double* G_ptr, const double* V_ptr,
+                   const double* W_ptr, const double* m0_ptr,
+                   const double* C0_ptr, double* stash) {
+  using MatNN = Eigen::Matrix<double, N, N>;
+  using MatNR = Eigen::Matrix<double, N, R>;
+  using MatRN = Eigen::Matrix<double, R, N>;
+  using MatRR = Eigen::Matrix<double, R, R>;
+  using VecN = Eigen::Matrix<double, N, 1>;
+  using VecR = Eigen::Matrix<double, R, 1>;
+
+  const Eigen::Map<const Eigen::Matrix<double, R, Eigen::Dynamic>> y(y_ptr, r,
+                                                                     T);
+  const Eigen::Map<const MatNR> F(F_ptr, n, r);
+  const Eigen::Map<const MatNN> G(G_ptr, n, n);
+  const Eigen::Map<const MatRR> V(V_ptr, r, r);
+  const Eigen::Map<const MatNN> W(W_ptr, n, n);
+  const Eigen::Map<const VecN> m0(m0_ptr, n);
+  const Eigen::Map<const MatNN> C0(C0_ptr, n, n);
+
+  double lp = include_const ? -(stan::math::HALF_LOG_TWO_PI *
+                                static_cast<double>(r) * static_cast<double>(T))
+                            : 0.0;
+
+  VecN m = m0;
+  MatNN C = C0;
+  VecN a(n);
+  MatNN tmp_nn(n, n);
+  MatNN R_mat(n, n);
+  VecR f(r);
+  VecR e(r);
+  VecR u(r);
+  MatRN tmp_rn(r, n);
+  MatRR Q(r, r);
+  MatRR Q_sym(r, r);
+  MatRR Q_inv(r, r);
+  MatNR P(n, r);
+  MatNR A(n, r);
+  MatNR tmp_nr(n, r);
+  Eigen::LDLT<MatRR> ldlt(r);
+
+  const int64_t nn = n * n;
+  const int64_t rr = r * r;
+  const int64_t nr = n * r;
+
+  for (int64_t t = 0; t < T; ++t) {
+    if (need_stash) {
+      std::memcpy(stash, m.data(), static_cast<size_t>(n) * sizeof(double));
+      stash += n;
+      std::memcpy(stash, C.data(), static_cast<size_t>(nn) * sizeof(double));
+      stash += nn;
+    }
+
+    // Predict state: a_t = G * m_{t-1}, R_t = sym(G * C_{t-1} * G') + W
+    a.noalias() = G * m;
+    tmp_nn.noalias() = G * C;
+    R_mat.noalias() = tmp_nn * G.transpose();
+    symmetrize_inplace(R_mat);
+    R_mat += W;
+
+    // Predict observation: f_t = F' * a_t, Q_t = sym(F' * R_t * F) + V
+    f.noalias() = F.transpose() * a;
+    tmp_rn.noalias() = F.transpose() * R_mat;
+    Q.noalias() = tmp_rn * F;
+    symmetrize_inplace(Q);
+    Q += V;
+
+    // Invert Q_t and compute log|Q_t| from one LDLT factorization.
+    double log_det = 0.0;
+    if constexpr (R == 1) {
+      const double q = Q(0, 0);
+      if (!(q > 0.0)) throw_inverse_spd_not_pd_1x1(q);
+      if (q <= 1e-16) {
+        stan::math::throw_domain_error("log_determinant_spd", "matrix argument",
+                                       0.0, "matrix is negative definite");
+      }
+      Q_inv(0, 0) = 1.0 / q;
+      log_det = std::log(q);
+    } else {
+      Q_sym = Q;
+      symmetrize_inplace(Q_sym);
+      ldlt.compute(Q_sym);
+      if (ldlt.info() != Eigen::Success) {
+        stan::math::throw_domain_error("invese_spd", "LDLT factor failed", "",
+                                       "");
+      }
+      if (!ldlt.isPositive()) {
+        stan::math::throw_domain_error("invese_spd",
+                                       "matrix not positive definite", "", "");
+      }
+      const auto diag = ldlt.vectorD();
+      for (Eigen::Index k = 0; k < r; ++k) {
+        const double dk = diag[k];
+        if (!(dk > 0.0)) {
+          stan::math::check_positive("inverse_spd",
+                                     "matrix not positive definite", diag);
+        }
+        if (dk <= 1e-16) {
+          stan::math::throw_domain_error("log_determinant_spd",
+                                         "matrix argument", 0.0,
+                                         "matrix is negative definite");
+        }
+        log_det += std::log(dk);
+      }
+      Q_inv.setIdentity(r, r);
+      ldlt.solveInPlace(Q_inv);
+    }
+
+    // Filtered state: e_t = y_t - f_t, A_t = R_t * F * Q_t^{-1}
+    e.noalias() = y.col(t) - f;
+    P.noalias() = R_mat * F;
+    A.noalias() = P * Q_inv;
+    u.noalias() = Q_inv * e;
+
+    if (need_stash) {
+      std::memcpy(stash, a.data(), static_cast<size_t>(n) * sizeof(double));
+      stash += n;
+      std::memcpy(stash, u.data(), static_cast<size_t>(r) * sizeof(double));
+      stash += r;
+      std::memcpy(stash, R_mat.data(),
+                  static_cast<size_t>(nn) * sizeof(double));
+      stash += nn;
+      std::memcpy(stash, Q_inv.data(),
+                  static_cast<size_t>(rr) * sizeof(double));
+      stash += rr;
+      std::memcpy(stash, A.data(), static_cast<size_t>(nr) * sizeof(double));
+      stash += nr;
+    }
+
+    if (t + 1 < T) {
+      m.noalias() = a + A * e;
+      tmp_nr.noalias() = A * Q;
+      tmp_nn.noalias() = tmp_nr * A.transpose();
+      symmetrize_inplace(tmp_nn);
+      C.noalias() = R_mat - tmp_nn;
+    }
+
+    lp -= 0.5 * (log_det + e.dot(u));
+  }
+  return lp;
+}
+
+template <int N, int R>
+void backward_mat(int64_t n, int64_t r, int64_t T, double out_adj,
+                  const double* F_ptr, const double* G_ptr, const double* stash,
+                  double* y_adj_ptr, double* packed_adj_ptr) {
+  using MatNN = Eigen::Matrix<double, N, N>;
+  using MatNR = Eigen::Matrix<double, N, R>;
+  using MatRN = Eigen::Matrix<double, R, N>;
+  using MatRR = Eigen::Matrix<double, R, R>;
+  using VecN = Eigen::Matrix<double, N, 1>;
+  using VecR = Eigen::Matrix<double, R, 1>;
+
+  const bool need_y = y_adj_ptr != nullptr;
+  const bool need_packed = packed_adj_ptr != nullptr;
+
+  const Eigen::Map<const MatNR> F(F_ptr, n, r);
+  const Eigen::Map<const MatNN> G(G_ptr, n, n);
+
+  const int64_t nn = n * n;
+  const int64_t rr = r * r;
+  const int64_t per_step = mat_per_step(n, r);
+  const int64_t off_C = n;
+  const int64_t off_a = n + nn;
+  const int64_t off_u = 2 * n + nn;
+  const int64_t off_R = 2 * n + nn + r;
+  const int64_t off_Qinv = 2 * n + 2 * nn + r;
+  const int64_t off_A = 2 * n + 2 * nn + r + rr;
+
+  VecN bar_m = VecN::Zero(n);
+  VecR bar_e(r);
+  VecN bar_a(n);
+
+  if (!need_packed) {
+    Eigen::Map<Eigen::Matrix<double, R, Eigen::Dynamic>> y_adj(y_adj_ptr, r, T);
+    for (int64_t t = T - 1; t >= 0; --t) {
+      const double* s = stash + t * per_step;
+      const Eigen::Map<const VecR> u(s + off_u, r);
+      const Eigen::Map<const MatNR> A(s + off_A, n, r);
+      bar_e.noalias() = A.transpose() * bar_m;
+      bar_e.noalias() -= out_adj * u;
+      y_adj.col(t).noalias() += bar_e;
+      bar_a.noalias() = bar_m - F * bar_e;
+      bar_m.noalias() = G.transpose() * bar_a;
+    }
+    return;
+  }
+
+  const double h = -0.5 * out_adj;
+  MatNN bar_C = MatNN::Zero(n, n);
+  MatNR bar_F = MatNR::Zero(n, r);
+  MatNN bar_G = MatNN::Zero(n, n);
+  MatRR bar_V = MatRR::Zero(r, r);
+  MatNN bar_W = MatNN::Zero(n, n);
+
+  VecR v(r);
+  MatNN S_C(n, n);
+  MatNN bar_R(n, n);
+  MatNN tmp_nn(n, n);
+  MatNN tmp_nn2(n, n);
+  MatNR bar_P(n, r);
+  MatNR tmp_nr(n, r);
+  MatRN tmp_rn(r, n);
+  MatRR M(r, r);
+  MatRR bar_Q(r, r);
+  MatRR bar_Q_2sym(r, r);
+
+  double dummy = 0.0;
+  Eigen::Map<Eigen::Matrix<double, R, Eigen::Dynamic>> y_adj(
+      need_y ? y_adj_ptr : &dummy, r, need_y ? T : 0);
+
+  for (int64_t t = T - 1; t >= 0; --t) {
+    const double* s = stash + t * per_step;
+    const Eigen::Map<const VecN> m_t(s, n);
+    const Eigen::Map<const MatNN> C_t(s + off_C, n, n);
+    const Eigen::Map<const VecN> a_t(s + off_a, n);
+    const Eigen::Map<const VecR> u_t(s + off_u, r);
+    const Eigen::Map<const MatNN> R_t(s + off_R, n, n);
+    const Eigen::Map<const MatRR> Q_inv(s + off_Qinv, r, r);
+    const Eigen::Map<const MatNR> A_t(s + off_A, n, r);
+
+    v.noalias() = A_t.transpose() * bar_m;
+    bar_e.noalias() = v - out_adj * u_t;
+    if (need_y) y_adj.col(t).noalias() += bar_e;
+
+    S_C.noalias() = 0.5 * (bar_C + bar_C.transpose());
+    bar_P.noalias() = bar_m * u_t.transpose();
+    tmp_nr.noalias() = S_C * A_t;
+    bar_P.noalias() -= 2.0 * tmp_nr;
+
+    tmp_rn.noalias() = A_t.transpose() * bar_C;
+    M.noalias() = tmp_rn * A_t;
+    bar_Q.noalias() = h * Q_inv;
+    bar_Q.noalias() -= h * (u_t * u_t.transpose());
+    bar_Q.noalias() -= 0.5 * (v * u_t.transpose() + u_t * v.transpose());
+    bar_Q.noalias() += M.transpose();
+    bar_V.noalias() += bar_Q;
+
+    bar_Q_2sym.noalias() = bar_Q + bar_Q.transpose();
+    tmp_nr.noalias() = F * bar_Q_2sym;
+    tmp_nr.noalias() += bar_P;
+    bar_F.noalias() += R_t * tmp_nr;
+    bar_F.noalias() -= a_t * bar_e.transpose();
+
+    bar_a.noalias() = bar_m - F * bar_e;
+
+    tmp_nr.noalias() = F * bar_Q;
+    tmp_nr.noalias() += bar_P;
+    bar_R = bar_C;
+    bar_R.noalias() += tmp_nr * F.transpose();
+    bar_W.noalias() += bar_R;
+
+    tmp_nn.noalias() = bar_R + bar_R.transpose();
+    tmp_nn2.noalias() = G * C_t;
+    bar_G.noalias() += tmp_nn * tmp_nn2;
+    bar_G.noalias() += bar_a * m_t.transpose();
+
+    tmp_nn.noalias() = G.transpose() * bar_R;
+    bar_C.noalias() = tmp_nn * G;
+    bar_m.noalias() = G.transpose() * bar_a;
+  }
+
+  double* p = packed_adj_ptr;
+  Eigen::Map<MatNR>(p, n, r).noalias() += bar_F;
+  p += n * r;
+  Eigen::Map<MatNN>(p, n, n).noalias() += bar_G;
+  p += nn;
+  Eigen::Map<MatRR>(p, r, r).noalias() += bar_V;
+  p += rr;
+  Eigen::Map<MatNN>(p, n, n).noalias() += bar_W;
+  p += nn;
+  Eigen::Map<VecN>(p, n).noalias() += bar_m;
+  p += n;
+  Eigen::Map<MatNN>(p, n, n).noalias() += bar_C;
+}
+
+}  // namespace
+
+double mat_forward(KernelCtx& ctx, const DlmDims& d, bool need_stash,
+                   const double* y_ptr, const double* F_ptr,
+                   const double* G_ptr, const double* V_ptr,
+                   const double* W_ptr, const double* m0_ptr,
+                   const double* C0_ptr) {
+  double lp = 0.0;
+  if (d.n == 1 && d.r == 1) {
+    lp = forward_mat_1x1(d.T, d.include_const, need_stash, y_ptr, F_ptr[0],
+                         G_ptr[0], V_ptr[0], W_ptr[0], m0_ptr[0], C0_ptr[0],
+                         ctx.scratch);
+  } else if (d.n == 2 && d.r == 1) {
+    lp = forward_mat<2, 1>(d.n, d.r, d.T, d.include_const, need_stash, y_ptr,
+                           F_ptr, G_ptr, V_ptr, W_ptr, m0_ptr, C0_ptr,
+                           ctx.scratch);
+  } else if (d.n == 2 && d.r == 2) {
+    lp = forward_mat<2, 2>(d.n, d.r, d.T, d.include_const, need_stash, y_ptr,
+                           F_ptr, G_ptr, V_ptr, W_ptr, m0_ptr, C0_ptr,
+                           ctx.scratch);
+  } else if (d.n == 3 && d.r == 3) {
+    lp = forward_mat<3, 3>(d.n, d.r, d.T, d.include_const, need_stash, y_ptr,
+                           F_ptr, G_ptr, V_ptr, W_ptr, m0_ptr, C0_ptr,
+                           ctx.scratch);
+  } else {
+    lp = forward_mat<Eigen::Dynamic, Eigen::Dynamic>(
+        d.n, d.r, d.T, d.include_const, need_stash, y_ptr, F_ptr, G_ptr, V_ptr,
+        W_ptr, m0_ptr, C0_ptr, ctx.scratch);
+  }
+  return lp;
+}
+
+void mat_backward(KernelCtx& ctx, const DlmDims& d, const double* F_ptr,
+                  const double* G_ptr) {
+  if (d.n == 1 && d.r == 1) {
+    backward_mat_1x1(d.T, ctx.out_adj, F_ptr[0], G_ptr[0], ctx.scratch,
+                     ctx.in_adj[0].data, ctx.in_adj[1].data);
+  } else if (d.n == 2 && d.r == 1) {
+    backward_mat<2, 1>(d.n, d.r, d.T, ctx.out_adj, F_ptr, G_ptr, ctx.scratch,
+                       ctx.in_adj[0].data, ctx.in_adj[1].data);
+  } else if (d.n == 2 && d.r == 2) {
+    backward_mat<2, 2>(d.n, d.r, d.T, ctx.out_adj, F_ptr, G_ptr, ctx.scratch,
+                       ctx.in_adj[0].data, ctx.in_adj[1].data);
+  } else if (d.n == 3 && d.r == 3) {
+    backward_mat<3, 3>(d.n, d.r, d.T, ctx.out_adj, F_ptr, G_ptr, ctx.scratch,
+                       ctx.in_adj[0].data, ctx.in_adj[1].data);
+  } else {
+    backward_mat<Eigen::Dynamic, Eigen::Dynamic>(
+        d.n, d.r, d.T, ctx.out_adj, F_ptr, G_ptr, ctx.scratch,
+        ctx.in_adj[0].data, ctx.in_adj[1].data);
+  }
+}
+
+}  // namespace dlm
+}  // namespace stanli

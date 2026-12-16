@@ -490,7 +490,7 @@ namespace stanli {
 // lists above and 0 for these five.
 //
 // They get the nested var tape ordered_probit and wiener get, in
-// matrix_fns.cpp, which has no restriction on what a density does with
+// matrix_tail_cdf.cpp, which has no restriction on what a density does with
 // its scalar type and costs a tape per gradient call. Field 3 is the
 // count of REAL arguments; the int list carries one integer group on top
 // of that, exactly as STANLI_INT_CDF_LIST does.

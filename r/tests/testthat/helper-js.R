@@ -18,7 +18,7 @@ bare_js_context <- function(engine) {
     ctx <- V8::v8()
     return(list(ctx = ctx, eval = function(code) ctx$eval(code)))
   }
-  ctx <- QuickJSR::JSContext$new(stack_size = 0)
+  ctx <- QuickJSR::JSContext$new(stack_size = stanli:::quickjs_stack_size())
   list(ctx = ctx, eval = function(code) ctx$call("eval", code))
 }
 

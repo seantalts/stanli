@@ -19,9 +19,10 @@ upgrading `stanli`):
 stanli::stanli_install()
 ```
 
-This downloads the ~30 MB StanLIR runtime (with embedded `stanc3`, Stan Math,
-Cranelift native JIT, and Apple Accelerate BLAS on macOS) into
-`tools::R_user_dir("stanli", "cache")`. To use a locally built runtime, set
+This downloads the StanLIR runtime, with embedded `stanc3`, Stan Math, the
+Cranelift native JIT, and Apple Accelerate BLAS on macOS, into
+`tools::R_user_dir("stanli", "cache")`. The download is an archive of about
+10–20 MB that unpacks to a library of about 25–50 MB, depending on the platform. To use a locally built runtime, set
 `STANLI_RUNTIME`.
 
 To try unreleased changes from `main`:

@@ -1920,8 +1920,8 @@ void ReverseAd::plan_versions() {
 }
 
 // A kernel call whose scalar output's adjoint is the sweep's seed may take
-// its gradient in the forward (KernelSite::unit_seed, matrix_fns.cpp). That
-// holds for an output whose one use is a TargetAdd, or a plain scalar Add
+// its gradient in the forward (KernelSite::unit_seed, matrix_fns_impl.hpp).
+// That holds for an output whose one use is a TargetAdd, or a plain scalar Add
 // whose own output holds, in the region that defines it: a TargetAdd adds
 // the seed to the adjoint once, an Add passes it on unchanged, and a use in
 // another region could run more than once per definition. Each site gets

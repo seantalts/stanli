@@ -33,6 +33,7 @@ O1_PASSES = ("function_inlining,list_collapsing,constant_propagation,"
 # wrapper cannot generate different corpora.
 O0_FIXTURES = {
     "call_argument_cache",
+    "dims_param_udf_o0",
     "gq_udf_return_layout",
     "island_guard_chain_refusals",
     "kernel_udf_activity",

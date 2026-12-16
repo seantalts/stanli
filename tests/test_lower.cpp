@@ -6214,7 +6214,7 @@ int main() {
 
   // The five distribution functions the recorder cannot evaluate at all.
   // See tests/fixtures/tcdf.stan: these go to the nested var tape in
-  // matrix_fns.cpp, which is the tier ordered_probit and wiener already
+  // matrix_tail_cdf.cpp, which is the tier ordered_probit and wiener already
   // use, so what this checks past the value is the plumbing -- argument
   // counts, the one integer group, and a length-1 slot entering stan-math
   // as a scalar rather than a one-element vector.

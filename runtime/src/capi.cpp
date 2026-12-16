@@ -1267,8 +1267,9 @@ char* stanli_stan_to_mir_with_opts(const char* stan_code,
     put_err(err, err_len, "out of memory");
     return nullptr;
   }
-  for (const auto& msg : c->messages)
-    std::fprintf(stderr, "%s\n", msg.text.c_str());
+  // Compiler warnings go to the diagnostic channel: stderr by default, and
+  // nowhere in a STANLI_NO_STDIO build unless a sink is installed.
+  for (const auto& msg : c->messages) stanli::emit_diagnostic(msg.text);
   if (!c->mir) {
     put_err(err, err_len, c->error.c_str());
     return nullptr;

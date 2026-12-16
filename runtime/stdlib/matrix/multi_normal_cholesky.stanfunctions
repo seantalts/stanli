@@ -13,7 +13,7 @@
 // hand-written pullback with a triangular inverse, O(K^3) per call.
 //
 // A call with one y and one mu runs a C++ kernel instead
-// (runtime/kernels/matrix_fns.cpp), which ran faster than this form on the
+// (runtime/kernels/matrix_mvn.cpp), which ran faster than this form on the
 // benchmark models that make such calls. As in Stan Math, that overload
 // does not check that L is a Cholesky factor, and these do.
 real multi_normal_cholesky_lpdf(array[] vector y, vector mu, matrix L) {

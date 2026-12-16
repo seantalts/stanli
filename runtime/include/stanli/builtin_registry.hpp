@@ -112,9 +112,9 @@ enum class BuiltinOrdering : uint8_t {
 };
 
 // Which matrix kernel a MatrixOp descriptor drives. The kernels themselves
-// (matrix_fns.cpp) own the Stan Math calls, the overload-selection variant
-// semantics, and the value-dependent checks (symmetry, positive
-// definiteness); the resolver owns shapes alone.
+// (matrix_fns.cpp and its pieces) own the Stan Math calls, the
+// overload-selection variant semantics, and the value-dependent checks
+// (symmetry, positive definiteness); the resolver owns shapes alone.
 enum class BuiltinMatrixOp : uint8_t {
   None,
   CholeskyDecompose,

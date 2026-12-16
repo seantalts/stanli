@@ -1328,15 +1328,25 @@ let rec find_tuple_expr (e : expr) =
   if is_tuple e.meta.type_ then raise Found_tuple;
   Expr.Pattern.fold (fun () e -> find_tuple_expr e) () e.pattern
 
-let rec find_tuple_stmt (s : stmt) =
-  (match s.pattern with
-  | Decl {decl_type; _} when is_tuple (Type.to_unsized decl_type) ->
-      raise Found_tuple
-  | _ -> ());
-  Stmt.Pattern.fold
-    (fun () e -> find_tuple_expr e)
-    (fun () s -> find_tuple_stmt s)
-    () s.pattern
+(* Statements are searched from a worklist rather than by recursion, since an
+   else-if chain nests one statement per branch. The search only raises, so
+   the order in which it visits statements does not matter. *)
+let find_tuple_stmt (s : stmt) =
+  let rec search = function
+    | [] -> ()
+    | (s : stmt) :: rest ->
+        (match s.pattern with
+        | Decl {decl_type; _} when is_tuple (Type.to_unsized decl_type) ->
+            raise Found_tuple
+        | _ -> ());
+        search
+          (Stmt.Pattern.fold
+             (fun pending e ->
+               find_tuple_expr e;
+               pending)
+             (fun pending s -> s :: pending)
+             rest s.pattern) in
+  search [s]
 
 (* reverse_mode_log_prob is stanc3's second copy of log_prob, so it holds a
    tuple exactly when log_prob does. *)

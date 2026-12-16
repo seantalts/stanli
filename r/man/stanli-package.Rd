@@ -6,7 +6,7 @@
 \alias{stanli-package}
 \title{stanli: The Stan Language Interpreter}
 \description{
-Compile and sample Stan models without a C++ toolchain. Stan models are lowered to a graph of operations over precompiled 'stan-math' kernels rather than translated to C++ and compiled, so preparing a model takes milliseconds instead of minutes. Provides adaptive Hamiltonian Monte Carlo with the diagnostics a Bayesian workflow needs (rank-normalized split R-hat, bulk and tail effective sample size, E-BFMI), and L-BFGS optimization. The runtime library is downloaded on first use rather than bundled; see stanli_install().
+Compile and sample 'Stan' models without a C++ toolchain. The 'stanc3' compiler parses a model, and once data are bound the model is lowered to StanLIR, a typed intermediate language of loops and calls into precompiled 'Stan Math' functions. Sampling starts at once on a bytecode virtual machine; a just-in-time compiler built on 'Cranelift' turns the model into native machine code in the background, and chains switch to it mid-run with identical finite results. Preparing a model takes milliseconds rather than the minutes a C++ build needs. Provides the No-U-Turn sampler with 'CmdStan' adaptation and its diagnostics (rank-normalized split R-hat, bulk and tail effective sample size, E-BFMI), L-BFGS optimization, Laplace approximation, variational inference and 'Pathfinder'. The runtime library is downloaded on first use rather than bundled; see stanli_install().
 }
 \seealso{
 Useful links:

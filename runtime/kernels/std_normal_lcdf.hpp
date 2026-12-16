@@ -1,5 +1,5 @@
 // Pure-double std_normal_lcdf value and derivative, for ordered_probit
-// (matrix_fns.cpp). runtime/stdlib/special/std_normal_lcdf.stanfunctions
+// (matrix_ordered.cpp). runtime/stdlib/special/std_normal_lcdf.stanfunctions
 // defines the same function for every other caller.
 // Matches deps/math/stan/math/prim/prob/{std_normal,normal}_lcdf.hpp:
 // Cody (1969) far-tail value, piecewise degree-6 Taylor polynomials, and
