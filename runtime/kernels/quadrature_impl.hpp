@@ -37,6 +37,7 @@ struct QuadratureWorkspace {
   vec::Scratch scratch;
   vec::GaussKronrod gauss_kronrod;
   vec::Result piece[2];
+  std::vector<double> wide;  // one node of a split's narrowed second piece
 };
 
 // The convergence tests of stan::math::integrate (MixedTol false) and
@@ -121,16 +122,29 @@ bool integrate_vector(QuadratureWorkspace& ws, const G& g,
   bool two = false;
   auto g_inf = [&](double x, double* o) { g(x, stan::math::NOT_A_NUMBER, o); };
   // The second piece of a split. Stan Math stops an integral at a raise in
-  // its first piece, so the second piece runs only for the components
+  // its first piece, so the second piece runs only for the m components
   // before the first one that raised; the rest keep an empty result, which
-  // checked_component never reads.
+  // checked_component never reads. The callback still writes all n
+  // components, so with m < n a node goes through a buffer of width n.
   auto second = [&](const auto& run) {
     size_t m = 0;
     while (m < n && !r0.raise[m]) ++m;
-    if (m)
-      run(m);
-    else
+    if (m == n) {
+      run(n, g, g_inf);
+    } else if (m > 0) {
+      std::vector<double>& wide = ws.wide;
+      wide.resize(n);
+      auto g_m = [&](double x, double xc, double* o) {
+        g(x, xc, wide.data());
+        std::copy_n(wide.data(), m, o);
+      };
+      auto g_m_inf = [&](double x, double* o) {
+        g_m(x, stan::math::NOT_A_NUMBER, o);
+      };
+      run(m, g_m, g_m_inf);
+    } else {
       r1.reset(n);
+    }
     r1.q.resize(n, 0.0);
     r1.err.resize(n, 0.0);
     r1.l1.resize(n, 0.0);
@@ -146,8 +160,8 @@ bool integrate_vector(QuadratureWorkspace& ws, const G& g,
         vec::exp_sinh_range(T, S, g_inf, a, b, n, relative, mr_exp, r0);
       } else {
         vec::exp_sinh_range(T, S, g_inf, a, 0.0, n, relative, mr_exp, r0);
-        second([&](size_t m) {
-          vec::tanh_sinh_x(T, S, g_inf, 0.0, b, m, relative, mr_tanh, r1);
+        second([&](size_t m, const auto&, const auto& gm_inf) {
+          vec::tanh_sinh_x(T, S, gm_inf, 0.0, b, m, relative, mr_tanh, r1);
         });
       }
     } else if (std::isinf(b)) {
@@ -155,14 +169,14 @@ bool integrate_vector(QuadratureWorkspace& ws, const G& g,
         vec::exp_sinh_range(T, S, g_inf, a, b, n, relative, mr_exp, r0);
       } else {
         vec::tanh_sinh_x(T, S, g_inf, a, 0.0, n, relative, mr_tanh, r0);
-        second([&](size_t m) {
-          vec::exp_sinh(T, S, g_inf, m, relative, mr_exp, r1);
+        second([&](size_t m, const auto&, const auto& gm_inf) {
+          vec::exp_sinh(T, S, gm_inf, m, relative, mr_exp, r1);
         });
       }
     } else if (a < 0.0 && b > 0.0) {
       vec::tanh_sinh_xc(T, S, g, a, 0.0, n, relative, mr_tanh, r0);
-      second([&](size_t m) {
-        vec::tanh_sinh_xc(T, S, g, 0.0, b, m, relative, mr_tanh, r1);
+      second([&](size_t m, const auto& gm, const auto&) {
+        vec::tanh_sinh_xc(T, S, gm, 0.0, b, m, relative, mr_tanh, r1);
       });
     } else {
       vec::tanh_sinh_xc(T, S, g, a, b, n, relative, mr_tanh, r0);
@@ -411,9 +425,41 @@ void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
         for (size_t j = 0; j < n_th; ++j)
           if (stan::math::is_nan(d[j])) d[j] = 0.0;
     };
-    finish(integrate_vector(ws, node, spec.method, a, b, relative, steps,
-                            1 + n_th),
-           1 + n_th);
+    const size_t n = 1 + n_th;
+    bool two = false;
+    try {
+      two = integrate_vector(ws, node, spec.method, a, b, relative, steps, n);
+    } catch (...) {
+      // The integrand threw at a node. Stan Math calls it in a fixed order:
+      // the value's whole integral, the endpoints, then each partial's
+      // integral, and it reports the first error on that path. The vector
+      // pass interleaves those calls, so it can meet a later error first.
+      // Redo the integrals one component at a time in Stan Math's order;
+      // the error that this raises is Stan Math's. Only an integrand that
+      // throws pays for this.
+      std::vector<double> wide(n);
+      for (size_t j = 0; j < n; ++j) {
+        auto one = [&](double x, double xc, double* out) {
+          node(x, xc, wide.data());
+          *out = wide[j];
+        };
+        const bool split =
+            integrate_vector(ws, one, spec.method, a, b, relative, steps, 1);
+        const double v =
+            checked_component(ws, spec.method, split, 0, relative, absolute);
+        if (j == 0) {
+          ctx.out.data[0] = v;
+          write_endpoint_partials();
+          continue;
+        }
+        if (stan::math::is_nan(v))
+          stan::math::throw_domain_error("gradient_of_f", "The gradient of f",
+                                         j - 1, "is nan for parameter ", "");
+        ctx.scratch[1 + j] = v;
+      }
+      return;
+    }
+    finish(two, n);
   }
 }
 

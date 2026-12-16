@@ -696,6 +696,77 @@ void kernel_review_cases() {
     }
   }
   {
+    // The value raises in row 0 (NaN everywhere); the partial, which would
+    // reach a node that rejects, must stay stopped.
+    const Range unit{"[0,1]", "0", "1", 0.0, 1.0, false, false};
+    const std::string mir = stanc(
+        "late_node",
+        integrand_source(
+            unit,
+            "    if (0.548 < x && x < 0.550) reject(\"late node\");\n"
+            "    return not_a_number() + th[1] * exp(40 * x) + th[2];\n"));
+    for (int method = 0; method < 3; ++method) {
+      const Outcome want =
+          stan_math_reference(unit, method, 2, [](double x, const auto& t) {
+            using std::exp;
+            if (0.548 < x && x < 0.550) throw std::domain_error("late node");
+            return stan::math::NOT_A_NUMBER + t[0] * exp(40 * x) + t[1];
+          });
+      check(std::string("value raises in row 0 ") + kMethods[method],
+            stanli_run(mir, unit, method, 2), want);
+    }
+  }
+  {
+    // The value converges and the first partial raises below 0 (its
+    // integrand is infinite there), so the second piece runs for the value
+    // alone while the callback still writes every component.
+    const Range unit{"[-1,1]", "-1", "1", -1.0, 1.0, false, false};
+    const std::string mir = stanc(
+        "narrow_second",
+        integrand_source(
+            unit,
+            "    return exp(-square(x)) + (x < 0 ? cbrt(th[1] - 0.3) : th[1])\n"
+            "           + th[2];\n"));
+    for (int method = 0; method < 3; ++method) {
+      const Outcome want =
+          stan_math_reference(unit, method, 2, [](double x, const auto& t) {
+            using std::exp;
+            using std::cbrt;
+            using stan::math::cbrt;
+            if (x < 0) return exp(-x * x) + cbrt(t[0] - 0.3) + t[1];
+            return exp(-x * x) + t[0] + t[1];
+          });
+      check(
+          std::string("partial raises in the first piece ") + kMethods[method],
+          stanli_run(mir, unit, method, 2), want);
+    }
+  }
+  {
+    // f is 0 (th[1] = 0.3), so the value converges before it reaches the
+    // node that rejects; Stan Math then evaluates f(a) and rejects there,
+    // before any partial's integral reaches that node.
+    const Range lower{"[a,1]", "a", "1", 0.0, 1.0, true, false};
+    const std::string mir = stanc(
+        "endpoint_first",
+        integrand_source(
+            lower,
+            "    if (x == 0) reject(\"endpoint\");\n"
+            "    if (0.548 < x && x < 0.550) reject(\"late derivative\");\n"
+            "    return (th[1] - 0.3) * exp(40 * x) + 0 * th[2];\n"));
+    for (int method = 0; method < 5; ++method) {
+      const Outcome want =
+          stan_math_reference(lower, method, 2, [](double x, const auto& t) {
+            using std::exp;
+            if (x == 0) throw std::domain_error("endpoint");
+            if (0.548 < x && x < 0.550)
+              throw std::domain_error("late derivative");
+            return (t[0] - 0.3) * exp(40 * x) + 0 * t[1];
+          });
+      check(std::string("endpoint before a partial ") + kMethods[method],
+            stanli_run(mir, lower, method, 2), want);
+    }
+  }
+  {
     // The first piece of the split at 0 raises (NaN everywhere); Stan Math
     // never reaches the second, where the integrand rejects.
     const Range unit{"[-1,1]", "-1", "1", -1.0, 1.0, false, false};

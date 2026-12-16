@@ -305,8 +305,11 @@ void tanh_sinh(Tables& tab, Scratch& s, const G& g, size_t n,
   while (lpos0 > 1 && std::fabs(x0[lpos0]) < left_min_complement) --lpos0;
   while (rpos0 > 1 && std::fabs(x0[rpos0]) < right_min_complement) --rpos0;
   const double tail_tolerance = std::max(kEps, tolerance * tolerance);
+  // All components start live; a raise below stops its component and the
+  // ones after it, which this loop then skips.
+  for (size_t c = 0; c < n; ++c) s.live[c] = 1;
   for (size_t c = 0; c < n; ++c) {
-    s.live[c] = 1;
+    if (!s.live[c]) continue;
     size_t lp = lpos0, rp = rpos0;
     double yp = node(0, lp, kLeftEnd)[c];
     double ym = node(0, rp, kRightEnd)[c];
