@@ -8,18 +8,13 @@
 // it gives up, where Gauss-Kronrod bisects). A component that has stopped
 // takes no further part; a node is evaluated when some component that is
 // still running needs it. So each component's estimate, error and L1 norm
-// are those of the scalar rule run on that component, up to the rounding of
-// the node tables, and a component fails where the scalar rule raises.
+// are those of the scalar rule run on that component, and a component fails
+// where the scalar rule raises. The node tables are Boost's own
+// (make_boost_rows, in quadrature.cpp).
 //
-// The node tables follow Boost's double-precision tables row for row (the
-// same abscissae, the same row lengths); Boost ships its first eight rows
-// as correctly rounded literals and computes later ones from the formulas
-// used here. Computed from the formulas, a node can differ from the
-// literal by about 1e-13 relative where exp(pi/2 sinh t) is large, which
-// moves an integral by about one rounding.
-//
-// The header needs only Boost and the standard library, so a test can run
-// a rule beside Boost's scalar one.
+// One more rule keeps the errors that Stan Math reports: Stan Math
+// integrates the value and then each partial in turn and stops at the first
+// raise, so when component c raises, the components after c stop too.
 #ifndef STANLI_KERNELS_QUADRATURE_VECTOR_HPP
 #define STANLI_KERNELS_QUADRATURE_VECTOR_HPP
 
@@ -35,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -123,105 +119,36 @@ inline size_t effective_refinements(size_t mr) {
   return std::max(mr, kLiteralRows - 1);
 }
 
-// The rows of one double-exponential rule, built on first use.
-struct Rows {
-  std::vector<std::vector<double>> x, w;
-};
+// Boost's own node tables of the three double-exponential rules. Boost
+// keeps them private; quadrature.cpp reads them, so every node and weight
+// here is the double that the scalar rule uses. BoostRows holds one detail
+// object per rule, built for rows 0 to `rows - 1`.
+enum class DeRule { TanhSinh, ExpSinh, SinhSinh };
+class BoostRows;
+std::shared_ptr<BoostRows> make_boost_rows(size_t rows);
+const std::vector<double>& boost_row(const BoostRows& rows, DeRule rule,
+                                     size_t k, bool weights);
 
 struct Tables {
-  Rows tanh_sinh, exp_sinh, sinh_sinh;
-
-  // tanh-sinh: t in [0, 6], step 1 in row 0 and odd multiples of 2^-k in
-  // row k. An abscissa below 1/2 is stored as x, a larger one as -(1 - x).
-  static double ts_t_crossover() {
-    const double x = 0.5;
-    const double l = std::log(2 - x) - std::log(x);
-    const double pi = boost::math::constants::pi<double>();
-    return std::log((std::sqrt(l * l + pi * pi) + l) / pi);
+  std::shared_ptr<BoostRows> rows;
+  size_t capacity = 0;
+  // A rule calls this before it reads a row, with its effective refinement
+  // limit. The tables are rebuilt only here, so a row that a rule holds stays
+  // valid until the rule returns.
+  void reserve(size_t max_refinements) {
+    const size_t need = std::max<size_t>(max_refinements, 4) + 2;
+    if (rows && need <= capacity) return;
+    capacity = std::max(need, size_t{17});
+    rows = make_boost_rows(capacity);
   }
-  static double ts_abscissa(double t, double crossover) {
-    const double u = kHalfPi * std::sinh(t);
-    if (t < crossover) return std::tanh(u);
-    return -1 / (std::exp(u) * std::cosh(u));
+  const std::vector<double>& ts_row(size_t k, bool weights) const {
+    return boost_row(*rows, DeRule::TanhSinh, k, weights);
   }
-  static double ts_weight(double t) {
-    const double cs = std::cosh(kHalfPi * std::sinh(t));
-    return kHalfPi * std::cosh(t) / (cs * cs);
+  const std::vector<double>& es_row(size_t k, bool weights) const {
+    return boost_row(*rows, DeRule::ExpSinh, k, weights);
   }
-  const std::vector<double>& ts_row(size_t k, bool weights) {
-    Rows& r = tanh_sinh;
-    if (k < r.x.size()) return weights ? r.w[k] : r.x[k];
-    static constexpr double kTMax = 6.0;
-    static const double crossover = ts_t_crossover();
-    while (r.x.size() <= k) {
-      const size_t row = r.x.size();
-      std::vector<double> xs, ws;
-      if (row == 0) {
-        for (int i = 0; i <= 6; ++i) {
-          xs.push_back(ts_abscissa(i, crossover));
-          ws.push_back(ts_weight(i));
-        }
-      } else {
-        const double h = std::ldexp(1.0, -static_cast<int>(row));
-        for (double pos = h; pos < kTMax; pos += 2 * h) {
-          xs.push_back(ts_abscissa(pos, crossover));
-          ws.push_back(ts_weight(pos));
-        }
-      }
-      r.x.push_back(std::move(xs));
-      r.w.push_back(std::move(ws));
-    }
-    return weights ? r.w[k] : r.x[k];
-  }
-
-  // exp-sinh: x = exp(pi/2 sinh t) from t_min = -6.1640625; the literal
-  // rows end at Boost's t_max formula, later rows at t_min + 12.
-  const std::vector<double>& es_row(size_t k, bool weights) {
-    static constexpr double kTMin = -6.1640625;
-    static const double t_max_literal =
-        std::log(2 * boost::math::constants::two_div_pi<double>() *
-                 std::log(2 * boost::math::constants::two_div_pi<double>() *
-                          std::sqrt(kMax)));
-    Rows& r = exp_sinh;
-    if (k < r.x.size()) return weights ? r.w[k] : r.x[k];
-    while (r.x.size() <= k) {
-      const size_t row = r.x.size();
-      const double t_max = row < kLiteralRows ? t_max_literal : kTMin + 12;
-      const double h = std::ldexp(1.0, -static_cast<int>(row));
-      std::vector<double> xs, ws;
-      for (size_t j = 0;; ++j) {
-        const double t = row == 0 ? kTMin + static_cast<double>(j)
-                                  : kTMin + static_cast<double>(2 * j + 1) * h;
-        if (!(t < t_max)) break;
-        const double x = std::exp(kHalfPi * std::sinh(t));
-        xs.push_back(x);
-        ws.push_back(std::cosh(t) * kHalfPi * x);
-      }
-      r.x.push_back(std::move(xs));
-      r.w.push_back(std::move(ws));
-    }
-    return weights ? r.w[k] : r.x[k];
-  }
-
-  // sinh-sinh: x = sinh(pi/2 sinh t), t in (0, 6.114...): step 1 from 1 in
-  // row 0, odd multiples of 2^-k in row k. t = 0 is handled apart.
-  const std::vector<double>& ss_row(size_t k, bool weights) {
-    static constexpr double kTMax = 6.114056619798597593;
-    Rows& r = sinh_sinh;
-    if (k < r.x.size()) return weights ? r.w[k] : r.x[k];
-    while (r.x.size() <= k) {
-      const size_t row = r.x.size();
-      const double h = std::ldexp(1.0, -static_cast<int>(row));
-      std::vector<double> xs, ws;
-      for (double t = h; t < kTMax; t += row == 0 ? h : 2 * h) {
-        const double u = kHalfPi * std::sinh(t);
-        xs.push_back(std::sinh(u));
-        ws.push_back(std::cosh(t) * kHalfPi * std::cosh(u));
-      }
-      r.x.push_back(std::move(xs));
-      r.w.push_back(std::move(ws));
-    }
-    return weights ? r.w[k] : r.x[k];
+  const std::vector<double>& ss_row(size_t k, bool weights) const {
+    return boost_row(*rows, DeRule::SinhSinh, k, weights);
   }
 };
 
@@ -235,8 +162,8 @@ struct Scratch {
   std::vector<unsigned> thrash;
   std::vector<uint8_t> live, flag_l, flag_r, seen;
   void size(size_t n) {
-    for (auto* v : {&I0, &I1, &L0, &L1, &err, &sum, &absum, &endpoint, &yp,
-                    &ym})
+    for (auto* v :
+         {&I0, &I1, &L0, &L1, &err, &sum, &absum, &endpoint, &yp, &ym})
       v->assign(n, 0.0);
     for (auto* v : {&lpos, &rpos, &lidx, &ridx, &first, &lo, &hi})
       v->assign(n, 0);
@@ -245,11 +172,27 @@ struct Scratch {
   }
 };
 
+// Component c raises. Stan Math integrates the value and then each partial
+// in turn, and stops at the first raise, so the components after c can no
+// longer change what the caller reports. They stop too, and the rule calls
+// the integrand only for the nodes that Stan Math would still reach.
+inline void raise_component(Result& res, Scratch& s, size_t c, size_t n,
+                            const Raise& r) {
+  res.raise[c] = r;
+  for (size_t k = c; k < n; ++k) s.live[k] = 0;
+}
+
+inline bool any_live(const Scratch& s, size_t n) {
+  for (size_t c = 0; c < n; ++c)
+    if (s.live[c]) return true;
+  return false;
+}
+
 // sum += (a + b) w and absum += (|a| + |b|) w, for n components; the
 // arrays do not overlap.
 inline void accumulate2(double* __restrict sum, double* __restrict absum,
-                        const double* __restrict a,
-                        const double* __restrict b, double w, size_t n) {
+                        const double* __restrict a, const double* __restrict b,
+                        double w, size_t n) {
   for (size_t c = 0; c < n; ++c) {
     sum[c] += (a[c] + b[c]) * w;
     absum[c] += (std::abs(a[c]) + std::abs(b[c])) * w;
@@ -288,6 +231,7 @@ void tanh_sinh(Tables& tab, Scratch& s, const G& g, size_t n,
       "integral was found to be increasing at the new endpoint.  Please "
       "check your function, and consider providing a 2-argument functor.";
   const size_t mr = effective_refinements(max_refinements);
+  tab.reserve(effective_refinements(max_refinements));
   res.reset(n);
   s.size(n);
   s.a.resize(n);
@@ -383,8 +327,8 @@ void tanh_sinh(Tables& tab, Scratch& s, const G& g, size_t n,
       ym = node(0, rp, kRightEnd)[c];
     }
     if (lp == 0 || rp == 0) {
-      res.raise[c] = Raise{Raise::Evaluation, function, kNonFinite, ym};
-      s.live[c] = 0;
+      raise_component(res, s, c, n,
+                      Raise{Raise::Evaluation, function, kNonFinite, ym});
       continue;
     }
     s.I0[c] += yp * w0[lp] + ym * w0[rp];
@@ -453,8 +397,8 @@ void tanh_sinh(Tables& tab, Scratch& s, const G& g, size_t n,
         --li;
       } while (xr[li] < 0);
       if (raised) {
-        res.raise[c] = Raise{Raise::Evaluation, function, kNonFinite, ym};
-        s.live[c] = 0;
+        raise_component(res, s, c, n,
+                        Raise{Raise::Evaluation, function, kNonFinite, ym});
         continue;
       }
       s.flag_l[c] = std::abs(s.L1[c] * tail_tolerance) > std::abs(yp * wr[li]);
@@ -469,8 +413,8 @@ void tanh_sinh(Tables& tab, Scratch& s, const G& g, size_t n,
         rp -= 2;
       } while (xr[ri] < 0);
       if (raised) {
-        res.raise[c] = Raise{Raise::Evaluation, function, kNonFinite, ym};
-        s.live[c] = 0;
+        raise_component(res, s, c, n,
+                        Raise{Raise::Evaluation, function, kNonFinite, ym});
         continue;
       }
       s.flag_r[c] = std::abs(s.L1[c] * tail_tolerance) > std::abs(ym * wr[ri]);
@@ -519,8 +463,8 @@ void tanh_sinh(Tables& tab, Scratch& s, const G& g, size_t n,
       const double last_err = s.err[c];
       s.err[c] = std::abs(s.I0[c] - s.I1[c]);
       if (!std::isfinite(s.I1[c])) {
-        res.raise[c] = Raise{Raise::Evaluation, function, kSingular, s.I1[c]};
-        s.live[c] = 0;
+        raise_component(res, s, c, n,
+                        Raise{Raise::Evaluation, function, kSingular, s.I1[c]});
         continue;
       }
       if (s.err[c] * 1.5 > last_err && k > 4) {
@@ -548,9 +492,9 @@ void tanh_sinh(Tables& tab, Scratch& s, const G& g, size_t n,
           const double a = node(k - 1, li, kLeftEnd)[c] * wr[li];
           const double b = node(k - 1, li - 1, kLeftEnd)[c] * wr[li - 1];
           if (std::abs(a) > std::abs(b)) {
-            res.raise[c] =
-                Raise{Raise::Evaluation, function, kIncreasing, s.I1[c]};
-            s.live[c] = 0;
+            raise_component(
+                res, s, c, n,
+                Raise{Raise::Evaluation, function, kIncreasing, s.I1[c]});
             continue;
           }
         }
@@ -559,9 +503,9 @@ void tanh_sinh(Tables& tab, Scratch& s, const G& g, size_t n,
           const double a = node(k - 1, ri, kRightEnd)[c] * wr[ri];
           const double b = node(k - 1, ri - 1, kRightEnd)[c] * wr[ri - 1];
           if (std::abs(a) > std::abs(b)) {
-            res.raise[c] =
-                Raise{Raise::Evaluation, function, kIncreasing, s.I1[c]};
-            s.live[c] = 0;
+            raise_component(
+                res, s, c, n,
+                Raise{Raise::Evaluation, function, kIncreasing, s.I1[c]});
             continue;
           }
         }
@@ -589,6 +533,7 @@ void exp_sinh(Tables& tab, Scratch& s, const G& g, size_t n, double tolerance,
       "and returned %1%. Please ensure your function evaluates to a finite "
       "number over its entire domain.";
   const size_t rows = effective_refinements(max_refinements) + 1;
+  tab.reserve(effective_refinements(max_refinements));
   res.reset(n);
   s.size(n);
   std::vector<double>& minx = s.yp;
@@ -723,8 +668,8 @@ void exp_sinh(Tables& tab, Scratch& s, const G& g, size_t n, double tolerance,
       s.L1[c] += s.absum[c] * h;
       s.err[c] = std::abs(s.I0[c] - s.I1[c]);
       if (!std::isfinite(s.L1[c])) {
-        res.raise[c] = Raise{Raise::Evaluation, function, kSingular, s.I1[c]};
-        s.live[c] = 0;
+        raise_component(res, s, c, n,
+                        Raise{Raise::Evaluation, function, kSingular, s.I1[c]});
         continue;
       }
       if (s.err[c] <= tolerance * s.L1[c]) s.live[c] = 0;
@@ -757,30 +702,34 @@ void sinh_sinh(Tables& tab, Scratch& s, const G& g, size_t n, double tolerance,
       "singularities in the domain.\nIf you are sure your function has no "
       "singularities, please submit a bug against boost.math\n";
   const size_t mr = effective_refinements(max_refinements);
+  tab.reserve(effective_refinements(max_refinements));
   res.reset(n);
   s.size(n);
   s.a.resize(n);
   s.b.resize(n);
   s.c.resize(n);
+  // Boost checks +infinity before it calls the integrand at -infinity.
+  for (size_t c = 0; c < n; ++c) s.live[c] = 1;
   g(kMax, s.a.data());
+  for (size_t c = 0; c < n; ++c)
+    if (s.live[c] && std::abs(s.a[c]) > kEps)
+      raise_component(res, s, c, n,
+                      Raise{Raise::Domain, function, kPlusInf, s.a[c]});
+  if (!any_live(s, n)) return;
   g(-kMax, s.b.data());
-  for (size_t c = 0; c < n; ++c) {
-    s.live[c] = 1;
-    if (std::abs(s.a[c]) > kEps) {
-      res.raise[c] = Raise{Raise::Domain, function, kPlusInf, s.a[c]};
-      s.live[c] = 0;
-    } else if (std::abs(s.b[c]) > kEps) {
+  for (size_t c = 0; c < n; ++c)
+    if (s.live[c] && std::abs(s.b[c]) > kEps)
       // Boost reports the value at +infinity here too.
-      res.raise[c] = Raise{Raise::Domain, function, kMinusInf, s.a[c]};
-      s.live[c] = 0;
-    }
-  }
+      raise_component(res, s, c, n,
+                      Raise{Raise::Domain, function, kMinusInf, s.a[c]});
+  if (!any_live(s, n)) return;
   g(0, s.c.data());
   for (size_t c = 0; c < n; ++c) {
     s.I0[c] = s.c[c] * boost::math::constants::half_pi<double>();
     s.L0[c] = std::abs(s.I0[c]);
   }
-  auto row_sum = [&](size_t row, std::vector<double>& I, std::vector<double>& L) {
+  auto row_sum = [&](size_t row, std::vector<double>& I,
+                     std::vector<double>& L) {
     const std::vector<double>& x = tab.ss_row(row, false);
     const std::vector<double>& w = tab.ss_row(row, true);
     for (size_t i = 0; i < x.size(); ++i) {
@@ -819,9 +768,9 @@ void sinh_sinh(Tables& tab, Scratch& s, const G& g, size_t n, double tolerance,
       s.L1[c] = 0.5 * s.L0[c];
       s.sum[c] = 0;
       s.absum[c] = 0;
-      s.endpoint[c] = 1;              // abterm1
-      s.yp[c] = kEps * s.L1[c];       // eps
-      s.flag_l[c] = 1;                // still summing this row
+      s.endpoint[c] = 1;         // abterm1
+      s.yp[c] = kEps * s.L1[c];  // eps
+      s.flag_l[c] = 1;           // still summing this row
     }
     size_t summing = 0;
     for (size_t c = 0; c < n; ++c) summing += s.live[c] && s.flag_l[c];
@@ -846,8 +795,8 @@ void sinh_sinh(Tables& tab, Scratch& s, const G& g, size_t n, double tolerance,
       s.L1[c] += s.absum[c] * h;
       s.err[c] = std::abs(s.I0[c] - s.I1[c]);
       if (!std::isfinite(s.L1[c])) {
-        res.raise[c] = Raise{Raise::Evaluation, function, kSingular, s.I1[c]};
-        s.live[c] = 0;
+        raise_component(res, s, c, n,
+                        Raise{Raise::Evaluation, function, kSingular, s.I1[c]});
         continue;
       }
       if (s.err[c] <= tolerance * s.L1[c]) s.live[c] = 0;
@@ -888,12 +837,52 @@ void tanh_sinh_xc(Tables& tab, Scratch& s, const F& f, double a, double b,
   scale_result(res, n, diff);
 }
 
-// tanh_sinh<double>::integrate(f, a, b, ...) with a one-argument f(x, out),
-// a < b finite.
+// tanh_sinh<double>::integrate(f, a, b, ...) with a one-argument f(x, out)
+// and a < b. Boost maps a limit at or beyond the largest double to a half
+// line or the whole line, so -DBL_MAX and DBL_MAX count as infinite here.
 template <class F>
 void tanh_sinh_x(Tables& tab, Scratch& s, const F& f, double a, double b,
                  size_t n, double tolerance, size_t max_refinements,
                  Result& res) {
+  // z = 1 / (t + 1) on [-1, 1], from tc where t is near -1.
+  auto inverse = [](double t, double tc) {
+    return t > -0.5 ? 1 / (t + 1) : -1 / tc;
+  };
+  const double sqrt_min4 = std::sqrt(kMin) * 4;
+  if (a <= -kMax && b >= kMax) {
+    auto u = [&](double t, double tc, double* out) {
+      const double t_sq = t * t;
+      double inv;
+      if (t > 0.5)
+        inv = 1 / ((2 - tc) * tc);
+      else if (t < -0.5)
+        inv = 1 / ((2 + tc) * -tc);
+      else
+        inv = 1 / (1 - t_sq);
+      f(t * inv, out);
+      for (size_t c = 0; c < n; ++c) out[c] = out[c] * (1 + t_sq) * inv * inv;
+    };
+    return tanh_sinh(tab, s, u, n, sqrt_min4, sqrt_min4, tolerance,
+                     max_refinements, res);
+  }
+  if (std::isfinite(a) && b >= kMax) {
+    auto u = [&](double t, double tc, double* out) {
+      const double z = inverse(t, tc);
+      f(t < 0.5 ? 2 * z + a - 1 : a + tc / (2 - tc), out);
+      for (size_t c = 0; c < n; ++c) out[c] = out[c] * z * z;
+    };
+    tanh_sinh(tab, s, u, n, sqrt_min4, kMin, tolerance, max_refinements, res);
+    return scale_result(res, n, 2.0);
+  }
+  if (std::isfinite(b) && a <= -kMax) {
+    auto v = [&](double t, double tc, double* out) {
+      const double z = inverse(t, tc);
+      f(b - (t < 0.5 ? 2 * z - 1 : tc / (2 - tc)), out);
+      for (size_t c = 0; c < n; ++c) out[c] = out[c] * z * z;
+    };
+    tanh_sinh(tab, s, v, n, sqrt_min4, kMin, tolerance, max_refinements, res);
+    return scale_result(res, n, 2.0);
+  }
   const double avg = (a + b) * 0.5;
   const double diff = (b - a) * 0.5;
   const double m1 = a / diff;
@@ -965,11 +954,16 @@ struct GaussKronrod {
     const auto& wk = Rule::weights();
     const auto& wg = Gauss::weights();
     nodes.resize(21 * n);
+    // Boost's order: the center, the Gauss nodes (odd i), then the other
+    // Kronrod nodes (even i). It decides which error an integrand that
+    // rejects at two nodes reports.
     f(scale * 0.0 + mean, nodes.data());
-    for (size_t i = 1; i < x.size(); ++i) {
-      f(scale * static_cast<double>(x[i]) + mean, nodes.data() + (2 * i - 1) * n);
-      f(scale * static_cast<double>(-x[i]) + mean, nodes.data() + 2 * i * n);
-    }
+    for (size_t start : {size_t{1}, size_t{2}})
+      for (size_t i = start; i < x.size(); i += 2) {
+        f(scale * static_cast<double>(x[i]) + mean,
+          nodes.data() + (2 * i - 1) * n);
+        f(scale * static_cast<double>(-x[i]) + mean, nodes.data() + 2 * i * n);
+      }
     r1.resize(comps.size());
     e.resize(comps.size());
     l1.resize(comps.size());
@@ -1001,8 +995,8 @@ struct GaussKronrod {
   // recursive_adaptive_integrate for the components `comps` (each with its
   // own abs_tol); writes estimate, error and L1 into q, err and l1.
   template <class F>
-  void recurse(const F& f, double a, double b, unsigned max_levels,
-               double tol, size_t n, size_t depth, Result& res) {
+  void recurse(const F& f, double a, double b, unsigned max_levels, double tol,
+               size_t n, size_t depth, Result& res) {
     if (members.size() < depth + 2) {
       members.resize(depth + 2);
       abs_tol.resize(depth + 2);
@@ -1061,8 +1055,8 @@ struct GaussKronrod {
   // gauss_kronrod<double, 21>::integrate(f, a, b, max_depth, tol, ...) for
   // a <= b; f(x, out).
   template <class F>
-  void integrate(const F& f, double a, double b, unsigned max_depth,
-                 double tol, size_t n, Result& res) {
+  void integrate(const F& f, double a, double b, unsigned max_depth, double tol,
+                 size_t n, Result& res) {
     res.reset(n);
     members.assign(1, std::vector<size_t>(n));
     abs_tol.assign(1, std::vector<double>(n, 0.0));
