@@ -3385,13 +3385,44 @@ double blglm_eval(KernelCtx& ctx) {
 }
 
 void blglm_fwd(KernelCtx& ctx) { ctx.out.data[0] = blglm_eval(ctx); }
+// d term_i / d x_i(c) = beta(c, y_i) - sum_k p_ik beta(c, k), for every row
+// i and column c of the design matrix, into dx (rows x cols, column-major).
+// It is formed as -sum_k p_ik (beta(c, k) - beta(c, y_i)), which is equal in
+// exact arithmetic because the p_ik sum to 1. When every class's weight for a
+// column is the same, a shift of x_i(c) moves all the logits alike, and the
+// exact partial is 0. Each difference is then an exact 0, so this form gives
+// 0 however the exps round. Stan Math's form leaves beta(c, y_i) times the
+// rounding error of sum_k p_ik, which a large beta magnifies. e holds the
+// exps (rows x classes) and inv_sum each row's 1 / sum_k e_ik. by is scratch
+// for one double per row.
+void clglm_design_partials(const double* e, const double* inv_sum,
+                           const double* beta, int64_t rows, int64_t cols,
+                           int64_t classes, const int* y, bool scalar_y,
+                           double* by, double* dx) {
+  for (int64_t c = 0; c < cols; ++c) {
+    if (scalar_y)
+      std::fill_n(by, rows, beta[c + (y[0] - 1) * cols]);
+    else
+      for (int64_t i = 0; i < rows; ++i) by[i] = beta[c + (y[i] - 1) * cols];
+    double* d = dx + c * rows;
+    std::fill_n(d, rows, 0.0);
+    for (int64_t k = 0; k < classes; ++k) {
+      const double bk = beta[c + k * cols];
+      const double* ek = e + k * rows;
+      for (int64_t i = 0; i < rows; ++i) d[i] += ek[i] * (bk - by[i]);
+    }
+    for (int64_t i = 0; i < rows; ++i) d[i] = 0.0 - d[i] * inv_sum[i];
+  }
+}
+
 // Stan Math's categorical_logit_glm_lpmf with every operand active, except
 // for how the log density is summed. Stan Math adds sum(log normalizer),
 // -sum(row max) and sum(selected logit) one after another. When the logits
 // sit far from zero the last two cancel, and their rounding errors are left
 // at the scale of the result. Here each row's log probability is formed first
-// and the rows are added pairwise. The partials are Stan Math's
-// expressions.
+// and the rows are added pairwise. The partials for the intercept and the
+// weights are Stan Math's expressions. Those for the design matrix come from
+// clglm_design_partials, which keeps a shift of every class alike out of them.
 void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
                             bool scalar_y, int64_t rows, int64_t cols,
                             unsigned active_mask) {
@@ -3503,37 +3534,10 @@ void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
                              x_val);
   }
   if (!values_only(ctx) && ctx.scratch != nullptr) {
-    if (active_mask & 1u) {
-      Eigen::Map<Eigen::MatrixXd> x_prod(
-          scratch.alloc<double>(static_cast<size_t>(rows * cols)), rows, cols);
-      x_prod.noalias() = exp_lin.matrix() * beta_val.transpose();
-      if (cols == 1) {
-        double* dx = s.buf[0];
-        const double* xp = x_prod.data();
-        const double* inv = inv_sum_exp_lin.data();
-        const double* bptr = beta_val.data();
-        if (scalar_y) {
-          const double by = bptr[y_data[0] - 1];
-          for (int64_t i = 0; i < rows; ++i) dx[i] = by - xp[i] * inv[i];
-        } else {
-          for (int64_t i = 0; i < rows; ++i)
-            dx[i] = bptr[y_data[i] - 1] - xp[i] * inv[i];
-        }
-      } else {
-        Eigen::Map<Eigen::MatrixXd> x_partials(s.buf[0], rows, cols);
-        Eigen::Map<Array<double, Dynamic, Dynamic>> beta_y(
-            scratch.alloc<double>(static_cast<size_t>(rows * cols)), rows,
-            cols);
-        if (scalar_y) {
-          beta_y.rowwise() = beta_val.col(y_data[0] - 1).transpose().array();
-        } else {
-          for (int64_t i = 0; i < rows; ++i)
-            beta_y.row(i) = beta_val.col(y_data[i] - 1);
-        }
-        x_partials =
-            (beta_y - x_prod.array().colwise() * inv_sum_exp_lin).matrix();
-      }
-    }
+    if (active_mask & 1u)
+      clglm_design_partials(exp_lin.data(), inv_sum_exp_lin.data(),
+                            beta_val.data(), rows, cols, classes, y_data,
+                            scalar_y, scratch.alloc<double>(rsz), s.buf[0]);
     if (active_mask & 6u) {
       // Reuse exp_lin in place for neg_softmax_lin.
       exp_lin.colwise() *= -inv_sum_exp_lin;
@@ -3697,14 +3701,14 @@ void clglm_rows_fwd(KernelCtx& ctx, const GlmLayout& layout) {
     const int64_t yi = (scalar_y ? y[0] : y[i]) - 1;
     g[i + yi * rows] = 1.0 - exp_lin(i, yi) * inv_sum(i);
   }
-  if (active & 1u) {
-    const Eigen::Map<const MatD> gm(g, rows, classes);
-    Eigen::Map<MatD>(dx, rows, cols).noalias() = gm * beta.transpose();
-  }
+  if (active & 1u)
+    clglm_design_partials(exp_lin.data(), inv_sum.data(), beta.data(), rows,
+                          cols, classes, y, scalar_y,
+                          scratch.alloc<double>(static_cast<size_t>(rows)), dx);
   if (active & 4u) std::copy_n(ctx.in[0].data, rows * cols, xs);
 }
 
-// clglm_rows_fwd's backward: d term_i / d x_i = (e_{y_i} - p_i) beta', and
+// clglm_rows_fwd's backward: d term_i / d x_i (clglm_design_partials), and
 // the intercept and weights add each row's e_{y_i} - p_i, scaled by row i's
 // adjoint.
 void clglm_rows_bwd(KernelCtx& ctx) {

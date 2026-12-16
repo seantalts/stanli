@@ -8328,9 +8328,20 @@ void test_block_spans() {
       f.span(in, out, 5);
       for (int i = 0; i < 5; ++i) {
         const double want = f.libm(in[i]);
-        expect_true(std::string(f.name) + " tail " + std::to_string(in[i]),
-                    (std::isnan(want) && std::isnan(out[i])) ||
-                        ulp_distance(out[i], want) <= 2);
+        const std::string what =
+            std::string(f.name) + " tail " + std::to_string(in[i]);
+        // ulp_distance counts +0 and -0 as equal and steps from the largest
+        // finite value to inf or from the smallest subnormal to 0, so the
+        // class of each result and the sign of a zero are checked first.
+        expect_eq(what + " class", std::fpclassify(out[i]),
+                  std::fpclassify(want));
+        if (std::isnan(want)) continue;
+        expect_eq(what + " sign", (int)std::signbit(out[i]),
+                  (int)std::signbit(want));
+        if (std::isinf(want) || want == 0.0)
+          expect_true(what + " exact", out[i] == want);
+        else
+          expect_true(what + " within 2 ULP", ulp_distance(out[i], want) <= 2);
       }
     }
     // Finite arguments over each function's working range.
@@ -8343,8 +8354,14 @@ void test_block_spans() {
     }
     f.span(x.data(), y.data(), (int64_t)x.size());
     uint64_t worst = 0;
-    for (size_t i = 0; i < x.size(); ++i)
-      worst = std::max(worst, ulp_distance(y[i], f.libm(x[i])));
+    int reclassed = 0;
+    for (size_t i = 0; i < x.size(); ++i) {
+      const double want = f.libm(x[i]);
+      reclassed += std::fpclassify(y[i]) != std::fpclassify(want) ||
+                   std::signbit(y[i]) != std::signbit(want);
+      worst = std::max(worst, ulp_distance(y[i], want));
+    }
+    expect_eq(std::string(f.name) + " class and sign as libm's", reclassed, 0);
     expect_true(std::string(f.name) + " within 2 ULP of libm", worst <= 2);
     // Bits independent of length, position and aliasing.
     int moved = 0;
@@ -8357,8 +8374,8 @@ void test_block_spans() {
         for (int64_t i = 0; i < n; ++i) {
           one[0] = x[(size_t)(off + i)];
           f.span(one.data(), alone.data(), 1);
-          moved += ulp_distance(out[(size_t)i], alone[0]) != 0 ||
-                   ulp_distance(z[(size_t)i], alone[0]) != 0;
+          moved += std::memcmp(&out[(size_t)i], &alone[0], 8) != 0 ||
+                   std::memcmp(&z[(size_t)i], &alone[0], 8) != 0;
         }
       }
     }
