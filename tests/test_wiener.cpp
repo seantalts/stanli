@@ -153,14 +153,20 @@ static void test_hcubature_exact_boxes() {
     const Eigen::VectorXd a = Eigen::VectorXd::Zero(k.dim);
     const Eigen::VectorXd b = Eigen::VectorXd::Ones(k.dim);
     const double exact = k.lo * k.c + (1 - k.c);
+    w::CubatureStats stats;
     const double got = w::hcubature(Step{}, std::make_tuple(k.c, k.lo, 1.0),
-                                    k.dim, a, b, 6000, 0.0, k.rel);
+                                    k.dim, a, b, 6000, 0.0, k.rel, &stats);
     char name[96];
     std::snprintf(name, sizeof name, "hcubature step dim %d c %g rel %g", k.dim,
                   k.c, k.rel);
     expect_true(name, std::fabs(got - exact) <= 1e-12);
     if (std::fabs(got - exact) > 1e-12)
       std::printf("  %s: got %.17g, exact %.17g\n", name, got, exact);
+    // Once every estimate is 0 the loop stops, instead of splitting exact
+    // boxes until max_eval.
+    expect_true(std::string(name) + " stops early",
+                stats.capped == 0 && stats.evaluations < 1000);
+    std::printf("%s: %lld evaluations\n", name, (long long)stats.evaluations);
   }
 }
 

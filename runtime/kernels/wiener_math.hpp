@@ -22,7 +22,8 @@
 // subdivides until it reaches max_eval. Here the loop tests the running
 // error and value. It also replaces a split box by its halves, where upstream
 // keeps the box with its value and error set to 0 and can later split it
-// again (see the loop).
+// again, and it stops once every box's error estimate is exactly 0 (see the
+// loop).
 #ifndef STANLI_KERNELS_WIENER_MATH_HPP
 #define STANLI_KERNELS_WIENER_MATH_HPP
 
@@ -51,7 +52,7 @@ struct CubatureStats {
 };
 
 // Stan Math's hcubature (see the top of this file) for double limits and
-// tolerances. Apart from the stopping test and the split boxes, the
+// tolerances. Apart from the stopping tests and the split boxes, the
 // arithmetic is upstream's: a call that converges on its first rule returns
 // the same value.
 template <typename F, typename ParsTuple>
@@ -113,6 +114,14 @@ double hcubature(const F& integrand, const ParsTuple& pars, const int dim,
          std::fabs(result) < stan::math::INFTY) {
     const auto err_idx = std::distance(
         err_vec.begin(), std::max_element(err_vec.begin(), err_vec.end()));
+    // Every box's error estimate is 0, so the error is 0 and meets any
+    // tolerance; only rounding in the running `err` kept the loop going.
+    // Splitting further would spend the rest of max_eval on exact boxes.
+    // max_element can pass over a NaN estimate, so a largest estimate of 0
+    // alone does not show that every estimate is 0.
+    if (err_vec[err_idx] == 0 && std::all_of(err_vec.begin(), err_vec.end(),
+                                             [](double e) { return e == 0; }))
+      break;
     const box_t& box = ms[err_idx];
     const double w = (box.b_[box.kdiv_] - box.a_[box.kdiv_]) / 2;
     Eigen::VectorXd ma = box.a_;
