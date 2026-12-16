@@ -162,6 +162,10 @@ struct Scratch {
   std::vector<unsigned> thrash;
   std::vector<uint8_t> live, flag_l, flag_r, seen;
   void size(size_t n) {
+    // A component count comes from a parameter count. The bound also tells
+    // GCC that assign() below cannot overflow (-Wstringop-overflow).
+    if (n > (size_t{1} << 32))
+      throw std::length_error("quadrature: too many components");
     for (auto* v :
          {&I0, &I1, &L0, &L1, &err, &sum, &absum, &endpoint, &yp, &ym})
       v->assign(n, 0.0);
