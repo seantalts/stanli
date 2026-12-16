@@ -240,8 +240,8 @@
 <body>
 <h1>stanli: The Stan Language Interpreter (browser edition)</h1>
 <p class="sub">Run Stan right here in your browser, with no server and no C++ toolchain.
-stanc3 (OCaml&rarr;JS) compiles the model, then stanli.wasm lowers it to an op
-graph and runs Stan Dynamic HMC,
+stanc3 (OCaml&rarr;JS) compiles the model, then stanli.wasm optimizes it as
+StanLIR, JIT-compiles it to WebAssembly SIMD128 code and runs Stan Dynamic HMC,
 <a href="https://arxiv.org/abs/2506.18746">WALNUTS</a>, or
 <a href="https://arxiv.org/abs/2108.03782">Pathfinder</a>.</p>
 <p class="sub">The Python and R packages are
@@ -3290,14 +3290,16 @@ $("csv").onclick = () => {
 <h2>Surprised it was that quick?</h2>
 <p><b>Look ma, no compiles!</b> Other Stan interfaces turn your model into C++
 and then build it with a C++ compiler, which takes several seconds even for a small model.
-Stanli optimizes your model in tens of milliseconds and then interprets the result.
+Stanli optimizes your model in tens of milliseconds and then JIT-compiles its hot loops
+to machine code: native code in the Python and R packages, and WebAssembly SIMD128 here,
+which runs within about 2x of native speed in the browser.
 <a href="https://github.com/seantalts/stanli/blob/main/docs/how-it-works.md">How
 it works</a></p>
 <p><b>And it's fast!</b> For a typical model, the native Python and R packages compute gradients
 <a href="https://github.com/seantalts/stanli/blob/main/docs/benchmarks.md"><!--gen:corpus_median-->3.05x<!--/gen--> faster than CmdStan</a>.
 Stanli analyzes your model before it runs and lays out its gradient storage as one flat array.
 You can read about that and the other optimizations
-<a href="https://github.com/seantalts/stanli/blob/main/runtime/src/OPTIMIZATIONS.md">here</a>.</p>
+<a href="https://github.com/seantalts/stanli/blob/main/docs/optimizations.md">here</a>.</p>
 <p><b>This tab runs WebAssembly.</b> The speed numbers on this page come from those native packages.
 For bigger models, <code>pip install stanli</code> and run them at full speed.</p>
 <p><b>Checked against CmdStan.</b> We compare Stanli's log densities and gradients with CmdStan's on

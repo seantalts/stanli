@@ -12,7 +12,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
 }</style>
 <rect class="bg" width="880" height="486"/>
 <text class="ink" x="16" y="26" font-size="15" font-weight="600">Distribution of speedup over CmdStan across 404 models</text>
-<text class="ink2" x="16" y="45" font-size="12">Solid vertical line = 1x (same speed as CmdStan); dashed lines = medians.</text>
+<text class="ink2" x="16" y="45" font-size="12">Solid vertical line = 1x (same speed as CmdStan); dashed lines = medians, with geometric means beside them.</text>
 <line class="ref" x1="82.2" x2="82.2" y1="84" y2="236"/>
 <line class="grid" x1="145.2" x2="145.2" y1="84" y2="236"/>
 <line class="grid" x1="228.5" x2="228.5" y1="84" y2="236"/>
@@ -65,7 +65,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
 <rect class="grad" x="834.66" y="233.83" width="16.54" height="2.17" rx="1.2"/>
 <line class="ref" x1="82.2" x2="82.2" y1="84" y2="236"/>
 <line class="medline" stroke-dasharray="4 3" x1="183.6" x2="183.6" y1="80" y2="236"/>
-<text class="ink" x="189.6" y="95" font-size="12" font-weight="600" text-anchor="start">median 3.05x</text>
+<text class="ink" x="189.6" y="95" font-size="12" font-weight="600" text-anchor="start">median 3.05x<tspan class="ink2" dx="5" font-size="11.5" font-weight="400">· geomean 3.61x</tspan></text>
 <rect class="grad" x="54" y="62" width="10" height="10" rx="2"/>
 <text class="ink" x="69" y="71" font-size="12.5" font-weight="600">Gradient evaluation speedup</text>
 <text class="ink2" x="852" y="71" font-size="11.5" text-anchor="end">402/404 faster · max ch12_m12_4 4,034x</text>
@@ -120,7 +120,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
 <rect class="total" x="689.57" y="430.20" width="16.54" height="3.80" rx="1.2"/>
 <line class="ref" x1="82.2" x2="82.2" y1="282" y2="434"/>
 <line class="medline" stroke-dasharray="4 3" x1="400.5" x2="400.5" y1="278" y2="434"/>
-<text class="ink" x="406.5" y="293" font-size="12" font-weight="600" text-anchor="start">median 33.1x</text>
+<text class="ink" x="406.5" y="293" font-size="12" font-weight="600" text-anchor="start">median 33.1x<tspan class="ink2" dx="5" font-size="11.5" font-weight="400">· geomean 29.4x</tspan></text>
 <rect class="total" x="54" y="260" width="10" height="10" rx="2"/>
 <text class="ink" x="69" y="269" font-size="12.5" font-weight="600">Total sampling speedup (setup + 1,000 warmup + 1,000 draws)</text>
 <text class="ink2" x="852" y="269" font-size="11.5" text-anchor="end">404/404 faster · max ch12_m12_4 807x</text>

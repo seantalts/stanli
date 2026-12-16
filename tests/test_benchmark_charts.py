@@ -72,6 +72,8 @@ class RenderTests(unittest.TestCase):
         self.assertGreater(len(total_bars), 0)
         self.assertIn("median 1.45x", text)
         self.assertIn("median 22x", text)
+        self.assertIn("· geomean 1.6x</tspan>", text)
+        self.assertIn("· geomean 22x</tspan>", text)
         self.assertIn("5/10 faster", text)
         self.assertIn("5/5 faster", text)
         self.assertIn("glm_4 6x", text)
@@ -111,6 +113,11 @@ class RenderTests(unittest.TestCase):
         self.assertIn(">4x<", text)
         self.assertIn(">0.7x<", text)
         self.assertIn(">22x<", text)
+
+    def test_by_category_subtitle_pairs_overall_medians_with_geomeans(self):
+        text = self.out["benchmark-by-category.svg"]
+        self.assertIn("All 10 models: median gradient 1.45x (geomean 1.6x), "
+                      "median total sampling 22x (geomean 22x).", text)
 
 
 class CheckedInLabelTests(unittest.TestCase):
