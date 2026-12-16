@@ -538,6 +538,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/algorithms.cpp
   runtime/src/pathfinder_service.cpp
   runtime/src/mir_reader.cpp
+  runtime/src/mir_vectorize.cpp
   runtime/src/mir_decode.cpp
   runtime/src/large_stack.cpp
   runtime/src/portable_mir_reader.cpp
@@ -654,6 +655,7 @@ if(EMSCRIPTEN)
     runtime/src/lower.cpp
     runtime/src/lower_direct.cpp
     runtime/src/mir_reader.cpp
+    runtime/src/mir_vectorize.cpp
     runtime/src/mir_decode.cpp
     runtime/src/portable_mir_reader.cpp
     runtime/src/mir_interp.cpp

@@ -15,6 +15,29 @@ namespace detail {
 // records the overload each user-function call site selects.
 void finalize_program(Program& program);
 
+// Gives each call of a @vectorize function that passes containers where the
+// function takes scalars (stanc3's @vectorize) a generated overload of the
+// function, for its argument types, so that overload resolution points the
+// call at it. Its body is the loop that a model would write by hand, over
+// the elements in storage order (column by column for a matrix):
+//  - a density (_lpdf, _lpmf, _lcdf, _lccdf) returns the sum of the
+//    elements' values, `acc__ = acc__ + f(y[n__], mu, ...)`; an _lpdf or
+//    _lpmf element call is written `_lupdf`/`_lupmf`, so it has the caller's
+//    propto;
+//  - any other function returns the containers' shape with real elements,
+//    `r__[i__] = f(x[i__], a, ...)`, calling the overload for the elements'
+//    types when they are containers again (an array of vectors).
+// First, a fatal error (Stan Math's invalid_argument) when two containers
+// have different sizes. The interpreter and the lowering run the overload
+// like any other user function.
+// A density's call that is a whole `target +=` statement (or `~`) becomes
+// that loop in place instead, `target += f(y[n__], ...)`, after the
+// arguments are evaluated once into locals (a variable indexed by an int
+// array variable, `mu[g]`, is read as `mu[g[n__]]` instead).
+// vectorize_loops can turn such a loop into block kernels; a sum that a
+// function's loop carries stays a scalar loop.
+void expand_vectorized_calls(Program& program);
+
 // The SizedType of a declaration stanc3 left unsized. A scalar has a fixed
 // width and keeps the sized spelling; a container carries its view, and its
 // first whole-variable assignment supplies the shape.

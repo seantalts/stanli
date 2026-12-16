@@ -919,6 +919,7 @@ void validate_returns(const Stmt& s, const FunDef& f) {
 void detail::finalize_program(Program& prog) {
   strip_eval(prog);
   unmangle(prog);
+  expand_vectorized_calls(prog);
   resolve_overloads(prog);
   finish_multi_assigns(prog);
   record_tuple_reads(prog);
