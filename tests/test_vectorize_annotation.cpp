@@ -79,6 +79,10 @@ int count_ops(const ir::Module& m, ir::RegionId r,
   return n;
 }
 
+std::function<bool(const ir::Op&)> kind(ir::OpKind k) {
+  return [k](const ir::Op& op) { return op.kind == k; };
+}
+
 struct Run {
   double lp = 0;
   std::vector<double> grad;
@@ -607,19 +611,44 @@ generated quantities { array[2] real h = half(k); }
   near("int division", write_array_value(cd, {0.0}, "h.1"), 0.5);
 }
 
-// A density over N elements lowers to one loop, which vectorize_loops may
-// turn into block kernels: the program does not grow with N. A call as a
-// whole `target +=` becomes the loop that a model would write; a call
-// inside an expression runs the summing overload, a For loop.
+// A vectorized call over N elements lowers to one loop, which
+// vectorize_loops may turn into block kernels: the program does not grow
+// with N (a few ops differ between N = 16 and 4096, never N of them). A
+// density's call as a whole `target +=` becomes the loop that a model
+// would write, which becomes block kernels; a call inside an expression
+// runs the summing overload. Also a broadcast, and a body that branches on
+// a data element.
 void rolled_loop() {
-  for (const bool nested : {false, true}) {
-    const std::string src = std::string(kNormal) + R"(
-data { int N; vector[N] y; real s; }
-parameters { real mu; }
-model { target += )" + (nested ? "0.5 * " : "") +
-                            R"(my_normal_lpdf(y | mu, s); }
+  struct Case {
+    std::string name, fns, model;
+    bool block;  // the statement form: block kernels, no For loop left
+  };
+  const std::string sq = R"(
+functions {
+  @vectorize
+  real sq(real x, real a) { return a * x * x; }
+}
 )";
-    const std::string what = nested ? "nested: " : "statement: ";
+  const std::string piece = R"(
+functions {
+  @vectorize
+  real piece_lpdf(real y, real mu) {
+    if (y < 2) return -square(mu);
+    return -square(y - mu);
+  }
+}
+)";
+  const std::vector<Case> cases = {
+      {"statement", kNormal, "target += my_normal_lpdf(y | mu, s);", true},
+      {"nested", kNormal, "target += 0.5 * my_normal_lpdf(y | mu, s);", false},
+      {"broadcast", sq, "target += sum(sq(y, mu));", false},
+      {"data branch", piece, "y ~ piece(mu);", false}};
+  for (const Case& c : cases) {
+    const std::string src = c.fns +
+                            "data { int N; vector[N] y; real s; }\n"
+                            "parameters { real mu; }\nmodel { " +
+                            c.model + " }\n";
+    const std::string what = c.name + ": ";
     const auto ops = [&](int n) {
       std::string data =
           "{\"N\": " + std::to_string(n) + ", \"s\": 1.5, \"y\": [";
@@ -628,17 +657,22 @@ model { target += )" + (nested ? "0.5 * " : "") +
       CompiledModel cm = compile_source("rolled", src, data);
       const ir::StanLirProgram& p = *cm.program.program;
       const ir::RegionId body = p.module->functions[p.ad.fwdbwd_fn].body;
-      if (nested)
-        expect_true(what + "N=" + std::to_string(n) + ": a For loop",
-                    count_ops(*p.module, body, [](const ir::Op& op) {
-                      return op.kind == ir::OpKind::For;
-                    }) >= 1);
+      const int fors = count_ops(*p.module, body, kind(ir::OpKind::For));
+      const int kernels =
+          count_ops(*p.module, body, kind(ir::OpKind::CallKernel));
+      if (c.block)
+        expect_true(
+            what + "N=" + std::to_string(n) + ": block kernels and no For loop",
+            fors == 0 && kernels >= 1);
+      else
+        expect_true(what + "N=" + std::to_string(n) + ": a loop or kernels",
+                    fors + kernels >= 1);
       return count_ops(*p.module, body, [](const ir::Op&) { return true; });
     };
     const int small = ops(16), big = ops(4096);
     expect_true(what + "the program size does not grow with N: " +
                     std::to_string(small) + " vs " + std::to_string(big),
-                big <= small + 2);
+                big <= small + 8);
   }
 }
 

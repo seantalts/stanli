@@ -1057,11 +1057,6 @@ class Lowerer {
   Val indexed(const mir::Expr& e);
   Val call(const mir::Expr& e);
   Val user_call(const mir::Expr& e, const mir::FunDef& f, bool void_call);
-  // propto: drops the additive terms of the scalar result `out` of a call
-  // whose ops start at `start_op` of the current region that read none of
-  // the autodiff arguments (`vars`) (prune_additive_terms).
-  void drop_data_terms(Val* out, size_t start_op, const std::vector<Val>& args,
-                       const std::vector<bool>& vars);
   // A call of a function with `@vjp(g)`: the primal's values, and a
   // CustomVjp whose pullback is g's body. Null when f has no pullback here
   // (no differentiable argument is a var, or write_array).
@@ -6859,6 +6854,7 @@ ValueId prune_additive_terms(
   auto cond_allows = [&](ValueId c) -> bool {
     return (dep_of(c) & mask) == 0u;
   };
+
   // Emit an op in `ins_r` directly before or directly after `anchor`.
   auto insert_op_at = [&](RegionId ins_r, OpId anchor, bool after,
                           auto&& emit_fn) -> ValueId {
@@ -7190,7 +7186,28 @@ std::optional<Val> Lowerer::stdlib_call(const mir::Expr& e,
     out = function_body(target_f, args, vars, propto);
   }
   if (!out) refuse(f.name + " returned no value");
-  if (propto && !shape) drop_data_terms(&*out, start_op, args, vars);
+  if (propto && !shape && out->scalar() && !out->is_int) {
+    if (out->known) {
+      if (!out->kv.empty() && std::isfinite(out->kv[0])) {
+        *out = known_scalar(0.0, false);
+      }
+    } else if (out->v.valid()) {
+      std::vector<std::pair<ValueId, uint32_t>> seed_deps;
+      uint32_t active_mask = 0u;
+      for (size_t k = 0; k < args.size() && k < 32; ++k) {
+        if (args[k].v.valid()) seed_deps.push_back({args[k].v, 1u << k});
+        if (vars[k]) active_mask |= 1u << k;
+      }
+      const ValueId pruned =
+          prune_additive_terms(m_, b_, start_op, out->v, seed_deps, active_mask,
+                               AdditivePruneMode::DropIfDisjoint);
+      if (!pruned.valid()) {
+        *out = known_scalar(0.0, false);
+      } else {
+        out->v = pruned;
+      }
+    }
+  }
   if (!shape) return *out;
   Val r = *shape;
   r.v = out->v;
@@ -7281,31 +7298,6 @@ Val Lowerer::stdlib_intrinsic_call(const mir::Expr& e) {
   }
   refuse("stdlib intrinsic " + e.name + " with " +
          std::to_string(e.args.size()) + " arguments");
-}
-
-void Lowerer::drop_data_terms(Val* out, size_t start_op,
-                              const std::vector<Val>& args,
-                              const std::vector<bool>& vars) {
-  if (!out->scalar() || out->is_int) return;
-  if (out->known) {
-    if (!out->kv.empty() && std::isfinite(out->kv[0]))
-      *out = known_scalar(0.0, false);
-    return;
-  }
-  if (!out->v.valid()) return;
-  std::vector<std::pair<ValueId, uint32_t>> seed_deps;
-  uint32_t active_mask = 0u;
-  for (size_t k = 0; k < args.size() && k < 32; ++k) {
-    if (args[k].v.valid()) seed_deps.push_back({args[k].v, 1u << k});
-    if (vars[k]) active_mask |= 1u << k;
-  }
-  const ValueId pruned =
-      prune_additive_terms(m_, b_, start_op, out->v, seed_deps, active_mask,
-                           AdditivePruneMode::DropIfDisjoint);
-  if (!pruned.valid())
-    *out = known_scalar(0.0, false);
-  else
-    out->v = pruned;
 }
 
 Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
