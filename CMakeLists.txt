@@ -2580,6 +2580,10 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME test_verify_refs
              COMMAND ${Python3_EXECUTABLE} tests/test_verify_refs.py
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    # One case checks cm_ddm's gradients against finite differences that
+    # the real stanli_check computes in its MIR interpreter.
+    set_tests_properties(test_verify_refs PROPERTIES ENVIRONMENT
+      "STANLI_CHECK=$<TARGET_FILE:stanli_check>")
     add_test(NAME test_hp_reference
              COMMAND ${Python3_EXECUTABLE} tests/test_hp_reference.py
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

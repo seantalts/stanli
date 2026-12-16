@@ -13,7 +13,7 @@ Consumers derive their views from this registry:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
@@ -26,10 +26,20 @@ class Gate:
 @dataclass(frozen=True)
 class Mismatch:
     """The lp/gradient value indices of a MISMATCH model that disagree with
-    CmdStan, why, and the smallest gate they get (see verify_refs.gate_for)."""
+    CmdStan, why, and the smallest gate they get (see verify_refs.gate_for).
+
+    An index in `limits` is held to that fixed gate instead. Use it when only
+    some of the values carry the large deviation: 4x the point's largest
+    deviation would otherwise also be the gate of every other value in
+    `indices`, wide enough to pass a log density with the wrong sign."""
     indices: tuple[int, ...]
     reason: str
     floor: float = 0.0
+    limits: dict[int, float] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not set(self.limits) <= set(self.indices):
+            raise ValueError("Mismatch.limits names an index not in indices")
 
 
 @dataclass(frozen=True)
@@ -169,19 +179,28 @@ EXCEPTIONS: dict[str, ModelException] = {
             "(scaled) on macOS arm64 and Linux x86-64 alike, and the limit is 4x that; "
             "gradients through the partial of sw differ by order 1 wherever st0 > y - t0, "
             "where CmdStan's is wrong")),
+        # Measured against the arm64 recording (scaled): at point 0 the
+        # integrals' stopping moves lp by 3.6e-9 and the gradient by up to
+        # 2.2e-6 (grad[3]; Linux x86-64 measured the same); at points 1 and 2
+        # lp by 1e-11 and the other gradients by up to 5.5e-8 (grad[1]), and
+        # grad[7] by 9.9e-10. Only grad[4] and grad[6] carry the partial of
+        # sw and keep the 4x rule: up to 8.7e-6 at point 0, 4.14 at point 1
+        # and 6.27 at point 2. lp is held to the benchmark gate and the rest
+        # to 1e-5, about 4x the largest of these.
         mismatch=Mismatch(
-            (0, 1, 2, 3, 4, 5, 6, 8),
+            (0, 1, 2, 3, 4, 5, 6, 7, 8),
             "wiener_lpdf(..., 1e-3) with sw and st0 integrates numerically. The pinned Stan "
             "Math's hcubature never tests its running error, so every integral that "
             "subdivides runs to the 6000-evaluation cap; stanli's stops once within the "
-            "tolerance (runtime/kernels/wiener_math.hpp). At point 0 that moves lp and the "
-            "gradient by up to 2.2e-6 (scaled). At points 1 and 2, st0 is about 1 s, longer "
-            "than many decision times, and there Stan Math integrates the partial of sw over "
-            "the whole range of st0, past the end of the density's support, where it is 0. On one "
-            "observation it gets -1/sw = -2.06; stanli gets 30.77, as a finite difference "
-            "does. That moves the gradients of Intercept_bias and Intercept_sigmabias by up "
-            "to 157%. Point 0 measured 2.18e-6 on Linux x86-64 too, so the 4x rule needs "
-            "no floor",
+            "tolerance (runtime/kernels/wiener_math.hpp). At point 0 that moves lp by 3.6e-9 "
+            "and the gradient by up to 2.2e-6 (scaled). At points 1 and 2, st0 is about 1 s, "
+            "longer than many decision times, and there Stan Math integrates the partial of "
+            "sw over the whole range of st0, past the end of the density's support, where it "
+            "is 0. On one observation it gets -1/sw = -2.06; stanli gets 30.77, as a finite "
+            "difference does. That moves grad[4] and grad[6], the gradients of Intercept_bias "
+            "and Intercept_sigmabias, by up to 157%; only they get 4x that. Point 0 measured "
+            "2.18e-6 on Linux x86-64 too",
+            limits={0: 2.5e-7, **{i: 1e-5 for i in (1, 2, 3, 5, 7, 8)}},
         ),
         corpus_note=(
             "wiener_lpdf with sw and st0 integrates numerically. stanli stops each integral "

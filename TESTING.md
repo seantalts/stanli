@@ -861,7 +861,7 @@ table and those files disagree.
 | `cm_betagate` | cogmod | 5 | 10 | 1.37 | 1.08 | 1.41 | 0.65 | 0.09 | 0.09 | 1e-9 |  |
 | `cm_bisa` | cogmod | 5 | 10 | 3.27 | 3.27 | 7.19 | 5.79 | 0.07 | 0.07 | gradient 10 from the true value |  |
 | `cm_choco` | cogmod | 9 | 18 | 0.64 | 0.64 | 1.98 | 0.52 | 0.03 | 0.03 | gradient 10 from the true value |  |
-| `cm_ddm` | cogmod | 9 | 18 |  |  |  |  |  |  | 1e-9 | known mismatch in grad[0], grad[1], grad[2], grad[3], grad[4], grad[5], grad[6], grad[8], which have their own relative limit |
+| `cm_ddm` | cogmod | 9 | 18 |  |  |  |  |  |  | 1e-9 | known mismatch in lp, grad[1], grad[2], grad[3], grad[4], grad[5], grad[6], grad[7], grad[8], which have their own relative limit |
 | `cm_exgaussian` | cogmod | 4 | 8 | 1.46 | 1.46 | 1.20 | 0.87 | 0.08 | 0.08 | 1e-9 |  |
 | `cm_exwald` | cogmod | 6 | 12 | 2.54 | 2.54 | 2.07 | 0.14 | 0.05 | 0.05 | gradient 10 from the true value |  |
 | `cm_gamma` | cogmod | 5 | 10 | 2.02 | 2.02 | 2.13 | 0.95 | 0.05 | 0.05 | gradient 10 from the true value |  |

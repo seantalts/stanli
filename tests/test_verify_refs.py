@@ -19,6 +19,7 @@ import copy
 from decimal import Decimal
 import json
 import math
+import os
 import stat
 import subprocess
 import sys
@@ -519,6 +520,23 @@ class CheckModelPointsTest(unittest.TestCase):
             self.assertEqual(self.run_check('echo "OK -3.5 1.00001 -2"', ref)[1],
                              "OK")
 
+    def test_a_mismatch_limit_holds_its_value_below_the_recorded_rule(self):
+        # The point recorded a deviation of 0.5, so the 4x rule allows 2:
+        # wide enough for lp to change sign. lp's own limit keeps it tight
+        # while grad[1] keeps the rule.
+        pt = {"values": ["-3.5", "1", "-2"], "status": "MISMATCH",
+              "max_rel": 0.5, "max_ulp": 0}
+        ref = {"primary": 0, "points": {str(p): pt for p in POINTS}}
+        with unittest.mock.patch.dict(verify_refs.MISMATCH_OUTPUTS, {
+                MODEL: verify_refs.Mismatch((0, 1), "a test",
+                                            limits={0: 1e-6})}):
+            self.assertEqual(self.run_check('echo "OK -3.5 2 -2"', ref)[1], "OK")
+            self.assertEqual(self.run_check('echo "OK 3.5 1 -2"', ref)[1], "GATE")
+            self.assertEqual(self.run_check('echo "OK -3.50001 1 -2"', ref)[1],
+                             "GATE")
+        with self.assertRaises(ValueError):
+            verify_refs.Mismatch((1,), "a test", limits={0: 1e-6})
+
     def test_an_ill_conditioned_model_floors_only_its_gradient(self):
         # Which of these models' points come out clean is a property of
         # the machine that recorded them, so a clean point in one of them
@@ -621,6 +639,147 @@ class CheckModelPointsTest(unittest.TestCase):
         for gap in KNOWN_GAPS.values():
             self.assertIn(gap.excuses, (verify_refs.WRITE_ARRAY,
                                         verify_refs.WHOLE_MODEL))
+
+
+class CmDdmGateTest(unittest.TestCase):
+    """cm_ddm against its real recording and gates (numerical_gates.py).
+
+    Only grad[4] and grad[6] carry the partial of sw that CmdStan gets
+    wrong at points 1 and 2, where they take the 4x rule (up to 6.27).
+    lp and the other gradients keep tight limits, so a log density of the
+    wrong sign fails there.
+    """
+
+    MODEL = "cm_ddm"
+    BAD = (4, 6)
+    # What stanli computed when the gates were set (macOS arm64).
+    STANLI = {
+        0: "-569.72398317143734 0.55964100073202483 -0.79036244480404516 "
+           "-6.7196674896697903 -5.819608632226319 -0.070328850654202663 "
+           "-1.2242062450295785 -6.3995104899682964 -127.79089959802678 "
+           "99.636458578781628",
+        1: "-578.16318059868149 0.063153564019400268 0.037572788733096239 "
+           "-3.509271090694297 -6.4008263913704662 -0.036604755953024551 "
+           "0.071176299626241946 -3.2467774024162139 -1146.5907769296487 "
+           "93.713255929583838",
+        2: "-579.91699334363739 0.1000222537578182 0.0035335437941161479 "
+           "-5.343467243195124 -3.7038091527889336 0.0048808892256172829 "
+           "1.2622205714515853 -3.441588752907637 -1743.7999725606408 "
+           "94.558411247092366",
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        import gzip
+        path = REPO / "docs" / "internal" / "artifacts" / "corpus-refs.json.gz"
+        with gzip.open(path, "rt") as f:
+            cls.ref = json.load(f)["models"][cls.MODEL]
+        # write_array is not what these cases are about.
+        for pt in cls.ref["points"].values():
+            pt.pop("wa", None)
+
+    def replay(self, values):
+        body = "case $point in\n" + "".join(
+            f'{p}) echo "OK {v}";;\n' for p, v in values.items()) + "esac"
+        with tempfile.TemporaryDirectory() as tmp:
+            return check_model(self.MODEL, self.ref, REPO / "nonexistent-pdb",
+                               stub(tmp, body), pathlib.Path(tmp), 60, 1e-9)
+
+    def changed(self, point, index, change):
+        values = dict(self.STANLI)
+        row = values[point].split()
+        row[index] = repr(change(float(row[index])))
+        values[point] = " ".join(row)
+        return values
+
+    def test_stanlis_values_pass(self):
+        self.assertEqual(self.replay(self.STANLI)[1], "OK")
+
+    def test_only_the_sw_gradients_get_the_wide_gate(self):
+        for point in (0, 1, 2):
+            pt = self.ref["points"][str(point)]
+            floored = verify_refs.floored_outputs(self.MODEL, pt, 1e-9)
+            for i in range(len(pt["values"])):
+                gate = floored.gate_of(i) if i in floored.indices else 1e-9
+                limit = 1e-5 if i in self.BAD and point == 0 else (
+                    10.0 if i in self.BAD else 1e-5)
+                self.assertLessEqual(gate, limit, (point, i))
+        self.assertGreater(verify_refs.floored_outputs(
+            self.MODEL, self.ref["points"]["2"], 1e-9).gate_of(6), 6)
+
+    def test_a_flipped_lp_fails_at_points_1_and_2(self):
+        for point in (1, 2):
+            with self.subTest(point=point):
+                result = self.replay(self.changed(point, 0, lambda v: -v))
+                self.assertEqual(result[1], "GATE")
+                self.assertIn(f"point {point}: ", result[5])
+                self.assertIn(" at lp, allowed 2.5e-07", result[5])
+
+    def test_a_flipped_gradient_unaffected_by_sw_fails(self):
+        for point in (1, 2):
+            for index in (1, 2, 3, 5, 7, 8, 9):
+                with self.subTest(point=point, index=index):
+                    result = self.replay(self.changed(point, index,
+                                                      lambda v: -v))
+                    self.assertEqual(result[1], "GATE")
+
+    @unittest.skipUnless(os.environ.get("STANLI_CHECK"),
+                         "STANLI_CHECK names no stanli_check to run")
+    def test_the_sw_gradients_match_finite_differences(self):
+        # stanli_check --interp differentiates the log density by central
+        # differences in the MIR interpreter. Where it gives an error bound,
+        # stanli's gradient is within 1e-3 of it (relative to the larger of
+        # 1 and the difference; the bound is about 1e-7 on macOS arm64, but
+        # another libm may give a looser one) and CmdStan's is more than 2
+        # away.
+        check = os.environ["STANLI_CHECK"]
+        stan = REPO / "tests" / "cogmod" / "cm_ddm.stan"
+        data = REPO / "tests" / "cogmod" / "cm_ddm.json"
+
+        def run(model, point, *args):
+            out = subprocess.run([check, str(model), str(data), "--point",
+                                  str(point), *args], capture_output=True,
+                                 text=True, check=True).stdout.splitlines()
+            ok = next(line for line in out if line.startswith("OK "))
+            err = next((line for line in out if line.startswith("GRAD_ERR ")),
+                       None)
+            return ([float(v) for v in ok.split()[1:]],
+                    err and [float(v) for v in err.split()[1:]])
+
+        bounded = 0
+        for point in (1, 2):
+            got, _ = run(stan, point)
+            fd, err = run(stan, point, "--interp")
+            cmdstan = [float(v)
+                       for v in self.ref["points"][str(point)]["values"]]
+            for i in self.BAD:
+                if not math.isfinite(err[i - 1]):
+                    continue
+                bounded += 1
+                with self.subTest(point=point, index=i):
+                    tol = max(10 * err[i - 1], 1e-3 * max(1.0, abs(fd[i])))
+                    self.assertLessEqual(abs(got[i] - fd[i]), tol)
+                    self.assertGreater(abs(cmdstan[i] - fd[i]), 2)
+        self.assertEqual(bounded, 3)
+
+        # At point 2 bias is 0.5, the kink of sw = sigmabias * fmin(2 w,
+        # 2 (1 - w)), and the central difference of grad[4] has no bound.
+        # stanli's value is the derivative from below 0.5: a finite
+        # difference just below the kink is within 2e-4 of it, and the one
+        # just above is not.
+        with tempfile.TemporaryDirectory() as tmp:
+            sides = []
+            for shift in ("-1e-5", "1e-5"):
+                model = pathlib.Path(tmp) / f"shift{shift}.stan"
+                model.write_text(stan.read_text().replace(
+                    "bias += Intercept_bias;",
+                    f"bias += Intercept_bias + ({shift});"))
+                fd, err = run(model, 2, "--interp")
+                self.assertLess(err[3], 1e-4)
+                sides.append(fd[4])
+        got, _ = run(stan, 2)
+        self.assertLess(abs(got[4] - sides[0]), 2e-4)
+        self.assertGreater(abs(got[4] - sides[1]), 1)
 
 
 class BatchedPointsTest(unittest.TestCase):

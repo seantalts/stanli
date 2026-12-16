@@ -118,11 +118,14 @@ class NumericalGatesRegistryTest(unittest.TestCase):
             },
         )
         self.assertEqual(
-            {m: (mm.indices, mm.floor) for m, mm in ng.MISMATCH_OUTPUTS.items()},
+            {m: (mm.indices, mm.floor, mm.limits)
+             for m, mm in ng.MISMATCH_OUTPUTS.items()},
             {
-                "kronecker_gp": ((1, 2), 4.0 * 8.2e-3),
-                "stanguide_ode_adjoint": ((1, 2, 5), 0.0),
-                "cm_ddm": ((0, 1, 2, 3, 4, 5, 6, 8), 0.0),
+                "kronecker_gp": ((1, 2), 4.0 * 8.2e-3, {}),
+                "stanguide_ode_adjoint": ((1, 2, 5), 0.0, {}),
+                "cm_ddm": ((0, 1, 2, 3, 4, 5, 6, 7, 8), 0.0,
+                           {0: 2.5e-7, 1: 1e-5, 2: 1e-5, 3: 1e-5, 5: 1e-5,
+                            7: 1e-5, 8: 1e-5}),
             },
         )
 
