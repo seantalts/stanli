@@ -185,7 +185,8 @@ stanli, not with CmdStan.
   generated quantities, so the work for the others is removed, loops
   included. When the adjoint that reaches `f` is 0, every argument's adjoint
   is 0, even if a partial is infinite or NaN. `vg` runs as the forward pass,
-  so it may reject its arguments. `f` can be a density (`_lpdf`, `_lpmf`),
+  so it may reject its arguments, but a check in work that computes only
+  partials that are not needed is removed with that work. `f` can be a density (`_lpdf`, `_lpmf`),
   but it cannot end in `_lp`, `_jacobian` or `_rng`, and its arguments must
   be `int`, `real`, `vector`, `row_vector`, `matrix` or arrays of them.
   Inside a solver callback, the gradient comes from differentiating the
