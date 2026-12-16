@@ -2206,6 +2206,9 @@ bool op_may_throw_at(const Module& m, const FnInfo& I, const Op& op, OpId at,
   return checks_domain(op) &&
          !domain_proved_at(m, I, op, at, hoist_root, hoist_to);
 }
+bool op_can_ever_throw(const Op& op) {
+  return (op.flags & (kMayThrow | kKeepUnread)) != 0 || checks_domain(op);
+}
 }  // namespace pass_detail
 namespace {
 

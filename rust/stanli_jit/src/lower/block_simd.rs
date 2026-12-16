@@ -233,15 +233,16 @@ impl<'a, 'b> Lower<'a, 'b> {
             (at, v)
         });
         let (sh_off_idx, dst_cells) = self.collect_shadow_dsts(plan)?;
+        let split = plan.has_block_callout;
         let shadows = dst_cells
             .into_iter()
             .map(|(c, ec)| {
                 let sv = self.b.declare_var(F64);
-                let s0 = self.ld_split(c);
+                let s0 = self.ld_split(c, split);
                 self.b.def_var(sv, s0);
                 let ev = ec.map(|ecm| {
                     let v = self.b.declare_var(F64);
-                    let e0 = self.ld_split(ecm);
+                    let e0 = self.ld_split(ecm, split);
                     self.b.def_var(v, e0);
                     v
                 });
@@ -253,6 +254,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             lp_comp,
             sh_off_idx,
             shadows,
+            split,
         })
     }
 
@@ -724,6 +726,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         // non-finite), otherwise exact scalar trip order with per-lane masking.
         let has_targets = !plan.target_adds.is_empty();
         let has_shadows = !plan.shadow_writes.is_empty();
+        let split = plan.has_block_callout;
         if has_targets || has_shadows {
             let lp_at = self.o.lp as i32;
             let comp_at = self.o.lp_comp as i32;
@@ -796,15 +799,16 @@ impl<'a, 'b> Lower<'a, 'b> {
                 if has_shadows {
                     let mut dst_vars: Vec<(Variable, Option<Variable>)> =
                         Vec::with_capacity(dst_cells.len());
-                    // A promoted cell's variable lives across the block math
-                    // calls of the whole loop: the lane loop works on copies.
+                    // A promoted cell's variable lives across the calls of a
+                    // block loop that makes them: the lane loop then works on
+                    // copies.
                     for &(c, ec) in &dst_cells {
                         let sv = l.b.declare_var(F64);
-                        let s0 = l.ld_split(c);
+                        let s0 = l.ld_split(c, split);
                         l.b.def_var(sv, s0);
                         let ev = ec.map(|ecm| {
                             let v = l.b.declare_var(F64);
-                            let e0 = l.ld_split(ecm);
+                            let e0 = l.ld_split(ecm, split);
                             l.b.def_var(v, e0);
                             v
                         });
@@ -866,10 +870,10 @@ impl<'a, 'b> Lower<'a, 'b> {
                     for (di, &(c, ec)) in dst_cells.iter().enumerate() {
                         let (sv, ev) = dst_vars[di];
                         let sf = l.b.use_var(sv);
-                        l.st_split(c, sf);
+                        l.st_split(c, sf, split);
                         if let (Some(ecm), Some(ev)) = (ec, ev) {
                             let ef = l.b.use_var(ev);
-                            l.st_split(ecm, ef);
+                            l.st_split(ecm, ef, split);
                         }
                     }
                 }
@@ -3860,6 +3864,9 @@ struct OuterAccumVars {
     lp_comp: Option<(i32, Variable)>,
     sh_off_idx: HashMap<i64, usize>,
     shadows: Vec<(Mem, Option<Mem>, Variable, Option<Variable>)>,
+    /// Whether the block loop makes calls, so that the shadow variables
+    /// copy their cells (`Lower::split_live_range`).
+    split: bool,
 }
 
 impl OuterAccumVars {
@@ -3874,10 +3881,10 @@ impl OuterAccumVars {
         }
         for &(c, ec, sv, ev) in &self.shadows {
             let sf = l.b.use_var(sv);
-            l.st_split(c, sf);
+            l.st_split(c, sf, self.split);
             if let (Some(ecm), Some(ev)) = (ec, ev) {
                 let ef = l.b.use_var(ev);
-                l.st_split(ecm, ef);
+                l.st_split(ecm, ef, self.split);
             }
         }
     }
@@ -3892,10 +3899,10 @@ impl OuterAccumVars {
             l.b.def_var(v, r);
         }
         for &(c, ec, sv, ev) in &self.shadows {
-            let sr = l.ld_split(c);
+            let sr = l.ld_split(c, self.split);
             l.b.def_var(sv, sr);
             if let (Some(ecm), Some(ev)) = (ec, ev) {
-                let er = l.ld_split(ecm);
+                let er = l.ld_split(ecm, self.split);
                 l.b.def_var(ev, er);
             }
         }

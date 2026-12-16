@@ -1084,6 +1084,15 @@ TripKind trip_kind(const Module& m, const pass_detail::FnInfo& I,
   return rejects ? TripKind::Rejects : TripKind::Pure;
 }
 
+// Whether an op of a loop's trip may throw wherever it runs
+// (op_can_ever_throw), not only where the loop stands.
+bool body_can_ever_throw(const Module& m, OpId loop_oi) {
+  const Region& body = m.region(m.op(loop_oi), 0);
+  for (size_t k = 0; k + 1 < body.ops.size(); ++k)
+    if (pass_detail::op_can_ever_throw(m.op(body.ops[k]))) return true;
+  return false;
+}
+
 // A For over lo..hi that carries its values and nothing else.
 bool plain_for(const Module& m, const Op& op) {
   if (op.kind != OpKind::For || op.n_regions != 1 ||
@@ -1143,6 +1152,14 @@ bool try_merge_loops(Module& m, const pass_detail::FnInfo& I, RegionId r,
   if (ka == TripKind::Other || kb == TripKind::Other ||
       (ka == TripKind::Rejects && kb == TripKind::Rejects))
     return false;
+  // The pure loop's ops then run before checks of the other loop that
+  // dominated them, so a proof of their domains no longer holds: they must
+  // not be able to throw anywhere.
+  if ((ka == TripKind::Pure && body_can_ever_throw(m, a_oi)) ||
+      (kb == TripKind::Pure && body_can_ever_throw(m, b_oi)))
+    return false;
+  // The merged For takes both loops' carried values as operands.
+  if (2 + (size_t)a.n_out + (size_t)b.n_out > UINT16_MAX) return false;
   // A loop without carried values only checks; each carried value must be
   // a reduction, which reverse mode then runs in blocks.
   if (a.n_out == 0 && ka != TripKind::Rejects) return false;
@@ -1225,14 +1242,16 @@ int pass_merge_check_loops(Module& m, uint32_t fn_idx) {
         if (a.kind != OpKind::For) continue;
         std::unordered_set<uint32_t> a_outs;
         for (int k = 0; k < a.n_out; ++k) a_outs.insert(m.out(a, k).v);
-        // The next loop, past ops that neither throw nor have an effect
-        // nor read the first loop's results.
+        // The next loop, past ops that cannot throw anywhere, have no
+        // effect and do not read the first loop's results.
         size_t j = i + 1;
         for (; j < ops.size(); ++j) {
           const Op x = m.op(ops[j]);
           if (x.kind == OpKind::For) break;
+          // The merge moves these ops above the first loop, out from under
+          // its checks, which a proof that cleared kMayThrow may rest on.
           bool movable = x.n_regions == 0 && pass_detail::pure_kind(m, x) &&
-                         !pass_detail::op_may_throw_at(m, I, x, ops[j]);
+                         !pass_detail::op_can_ever_throw(x);
           for (int k = 0; k < x.n_in && movable; ++k)
             movable = a_outs.count(m.in(x, k).v) == 0;
           if (!movable) {

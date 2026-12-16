@@ -17117,6 +17117,81 @@ void test_merge_check_loops() {
   }
 }
 
+// pass_merge_check_loops with a checked op whose kMayThrow a proof cleared
+// using the first loop's checks (x <= 1, for log1m). Merging would run that
+// op before the checks of later trips, so x[63] = 2 would raise log1m's
+// domain error instead of the check's rejection. Two layouts: (a) log1m(x)
+// between the check loop and the loop that sums it, which the merge would
+// move above the check loop; (b) a loop that sums log1m(x[63 - i]), whose
+// trip 0 would read x[63] before the check loop reaches it. With exp in
+// place of log1m, which cannot throw, both pairs merge.
+void test_merge_check_loops_keeps_proved_domains() {
+  constexpr int n = 64;
+  for (const bool between : {true, false}) {
+    for (const UnaryOp u : {UnaryOp::Log1m, UnaryOp::Exp}) {
+      const std::string name = std::string("merge keeps domains ") +
+                               (between ? "(a)" : "(b)") +
+                               (u == UnaryOp::Log1m ? " log1m" : " exp");
+      Prog before = build([&](Builder& b) {
+        const ValueId x = b.param(Type::vec(n), true, true);
+        b.for_loop(i32(b, 0), i32(b, n - 1), {},
+                   [&](ValueId i, const std::vector<ValueId>&) {
+                     const ValueId xi = b.extract(x, {i});
+                     b.if_else(
+                         b.cmp(CmpOp::Gt, xi, b.constant(1.0)),
+                         [&] {
+                           b.reject("x too large: ", {xi});
+                           return std::vector<ValueId>{};
+                         },
+                         [&] { return std::vector<ValueId>{}; });
+                     return std::vector<ValueId>{};
+                   });
+        const ValueId lx = between ? b.unary(u, x) : ValueId{};
+        const auto s = b.for_loop(
+            i32(b, 0), i32(b, n - 1), {b.constant(0.0)},
+            [&](ValueId i, const std::vector<ValueId>& c) {
+              const ValueId t =
+                  between
+                      ? b.extract(lx, {i})
+                      : b.unary(u, b.extract(x, {b.binary(BinaryOp::ISub,
+                                                          i32(b, n - 1), i)}));
+              return std::vector<ValueId>{add(b, c[0], t)};
+            });
+        b.target_add(s[0]);
+      });
+      // The proof pass clears the Extracts' index checks (and may prove
+      // log1m's domain from the check loop); clear log1m's kMayThrow in any
+      // case, as such a proof would.
+      PassOptions only_prove;
+      only_prove.const_fold = false;
+      only_prove.licm = false;
+      pass_const_fold_and_licm(before.m, before.fn, only_prove);
+      for (uint32_t k = 0; k < before.m.num_ops(); ++k) {
+        const Op x = before.m.op(OpId{k});
+        if (x.kind == OpKind::Unary && (UnaryOp)x.sub == UnaryOp::Log1m)
+          before.m.clear_op_flags(OpId{k}, kMayThrow);
+      }
+      Prog merged = before;
+      const int n_merged = pass_merge_check_loops(merged.m, merged.fn);
+      expect_count(name + " merged", n_merged, u == UnaryOp::Exp ? 1 : 0);
+
+      std::vector<double> valid(n);
+      for (int k = 0; k < n; ++k) valid[(size_t)k] = 0.01 * k - 0.9;
+      std::vector<double> last = valid, first = valid;
+      last[n - 1] = 2.0;
+      first[0] = 2.0;
+      const std::vector<std::vector<double>> points = {valid, last, first};
+      check_parity(name, before, merged, points, 0.0, false);
+      check_parity(name + " jit", before, merged, points, 0.0, true);
+      auto compiled = compile(merged, true);
+      const Outcome o = evaluate(*compiled, last);
+      expect_true(name + " rejects", o.threw);
+      expect_true(name + " rejects with the check, got " + o.error,
+                  o.error.find("x too large") != std::string::npos);
+    }
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -17237,6 +17312,8 @@ int main() {
       {"custom_vjp_pullback_activity", test_custom_vjp_pullback_activity},
       {"unified_loop_data_eval", test_unified_loop_data_eval},
       {"merge_check_loops", test_merge_check_loops},
+      {"merge_check_loops_keeps_proved_domains",
+       test_merge_check_loops_keeps_proved_domains},
 #ifdef STANLI_EMBED_STANC
       {"sink_target_add_twosum_keeps_nonfinite_class",
        test_sink_target_add_twosum_keeps_nonfinite_class},

@@ -404,9 +404,12 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
 // At most one of the two loops may reject, and no op of the other may
 // throw or have an effect, so the first failing check and its message stay
 // as they were. Ops between the loops may not throw or read the first
-// loop's results. Loops of fewer than 48 trips are left alone, as reverse
-// mode gives a reduction its block form only from 48. Returns the number
-// of merges; the caller runs CSE and DCE.
+// loop's results. "May not throw" here means anywhere: an op that checks
+// its domain when it runs (log1m, lbeta) does not qualify, even when a
+// proof cleared its kMayThrow, because the proof may rest on the first
+// loop's checks, which no longer run before it. Loops of fewer than 48 trips
+// are left alone, as reverse mode gives a reduction its block form only
+// from 48. Returns the number of merges; the caller runs CSE and DCE.
 int pass_merge_check_loops(Module& m, uint32_t fn_idx);
 
 // Hoists pure elementwise unary ops (OpKind::Unary or pure 1-in/1-out unary
