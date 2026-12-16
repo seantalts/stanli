@@ -385,8 +385,6 @@ void bind_mv(const Arg& a, bool active, std::vector<var>* vars, F&& f) {
 template <typename F>
 void bind(const Arg& a, bool active, std::vector<var>* vars, F&& f) {
   if (a.type == 'A') return f(a.a);
-  if (a.type == 'W' || a.type == 'Y' || a.type == 'Z')
-    return bind_mv(a, active, vars, f);
   if (a.type == 'R') return bind_real(a, active, vars, f);
   if (a.type == 'V') return bind_vector(a.v, active, vars, f);
   bind_matrix(a, active, vars, f);
@@ -560,6 +558,27 @@ Outcome run_stan_math(int family, const std::vector<Arg>& args, int mask,
           });
         });
       }
+    } else if (is_dirichlet(family)) {
+      // The families below bind each argument by its own type. bind() would
+      // instantiate every lambda for every type that it can produce, and
+      // adding arrays of vectors to it doubled this file's object size.
+      bind_mv(a(0), on(0), &vars, [&](const auto& theta) {
+        bind_mv(a(1), on(1), &vars,
+                [&](const auto& alpha) { finish(theta, alpha); });
+      });
+    } else if (family == kCategorical || family == kCategoricalLogit) {
+      bind_vector(a(1).v, on(1), &vars,
+                  [&](const auto& beta) { finish(a(0).a, beta); });
+    } else if (family == kOrderedLogistic || family == kOrderedProbit ||
+               family == kOrderedProbitScalar) {
+      const auto with_cuts = [&](const auto& location) {
+        bind_mv(a(2), on(2), &vars,
+                [&](const auto& c) { finish(a(0).a, location, c); });
+      };
+      if (a(1).type == 'R')
+        bind_real(a(1), on(1), &vars, with_cuts);
+      else
+        bind_vector(a(1).v, on(1), &vars, with_cuts);
     } else if (args.size() == 2) {
       bind(a(0), on(0), &vars, [&](const auto& x0) {
         bind(a(1), on(1), &vars, [&](const auto& x1) { finish(x0, x1); });
