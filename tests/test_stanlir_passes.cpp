@@ -2011,6 +2011,77 @@ void test_dce_dead_carried_through_if() {
   check_parity("dce through if", before, p, {{0.5}, {2.0}, {-0.25}});
 }
 
+// A loop that updates a dead carried value in an If nested nine deep: one
+// cleanup drops the dead results of every If inside the loop when it drops
+// the loop's carried value, so no If yields the loop argument that is gone
+// (taking one If a round left such reads after the last round).
+void test_dce_dead_carried_deep_if() {
+  const Prog before = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    std::function<std::vector<ValueId>(ValueId, const std::vector<ValueId>&,
+                                       int)>
+        nest = [&](ValueId i, const std::vector<ValueId>& c, int depth) {
+          if (depth == 0)
+            return std::vector<ValueId>{
+                add(b, c[0], b.unary(UnaryOp::Exp, th)),
+                add(b, c[1], b.unary(UnaryOp::Lgamma, th))};
+          return b.if_else(
+              b.cmp(CmpOp::Lt, i, i32(b, 20 - depth)),
+              [&] { return nest(i, c, depth - 1); },
+              [&] { return std::vector<ValueId>{c[0], c[1]}; });
+        };
+    const auto f =
+        b.for_loop(i32(b, 1), i32(b, 15), {b.constant(0.0), b.constant(0.0)},
+                   [&](ValueId i, const std::vector<ValueId>& c) {
+                     return nest(i, c, 9);
+                   });
+    b.target_add(f[0]);
+  });
+  Prog p = before;
+  pass_dce_and_cleanup(p.m, p.fn);
+  VerifyError err;
+  const bool verified = verify_module(p.m, IrStage::High, &err, "deep if");
+  expect_true("deep if: IR verifies: " + err.message, verified);
+  const auto f = find_op(p, OpKind::For);
+  expect_true("deep if: dead carried value pruned", f && f->n_out == 1);
+  expect_count("deep if: dead lgamma removed",
+               count(p, OpKind::Unary, UnaryOp::Lgamma), 0);
+  check_parity("deep if", before, p, {{0.5}, {-1.25}});
+}
+
+// A checked op (lgamma) that only a dead carried value reads is unread, as
+// it would be in straight-line code: mark_unread_ops pins it, and
+// prune_carried then keeps the carried value, so the domain check runs.
+// Once with the update in an If and once without.
+void test_unread_checked_carried() {
+  for (bool in_if : {true, false}) {
+    Prog p = build([&](Builder& b) {
+      const ValueId th = b.param(Type::scalar());
+      const auto f = b.for_loop(
+          i32(b, 1), i32(b, 4), {b.constant(0.0), b.constant(1.0)},
+          [&](ValueId i, const std::vector<ValueId>& c) {
+            const auto update = [&] {
+              return std::vector<ValueId>{
+                  add(b, c[0], th),
+                  add(b, c[1], b.unary(UnaryOp::Lgamma, add(b, c[1], th)))};
+            };
+            if (!in_if) return update();
+            return b.if_else(b.cmp(CmpOp::Lt, i, i32(b, 3)), update,
+                             [&] { return std::vector<ValueId>{c[0], c[1]}; });
+          });
+      b.target_add(f[0]);
+    });
+    const std::string tag =
+        in_if ? "unread checked carried (if)" : "unread checked carried (loop)";
+    mark_unread_ops(p.m, p.fn, false);
+    pass_dce_and_cleanup(p.m, p.fn);
+    const auto f = find_op(p, OpKind::For);
+    expect_true(tag + ": carried value kept", f && f->n_out == 2);
+    expect_count(tag + ": lgamma kept",
+                 count(p, OpKind::Unary, UnaryOp::Lgamma), 1);
+  }
+}
+
 void test_dce_constant_if_zero_for_dead_carried() {
   const Prog before = build([](Builder& b) {
     const ValueId th = b.param(Type::scalar());
@@ -17271,6 +17342,8 @@ int main() {
       {"dce_constant_if_zero_for_dead_carried",
        test_dce_constant_if_zero_for_dead_carried},
       {"dce_dead_carried_through_if", test_dce_dead_carried_through_if},
+      {"dce_dead_carried_deep_if", test_dce_dead_carried_deep_if},
+      {"unread_checked_carried", test_unread_checked_carried},
       {"vectorize_for_interp", test_vectorize_for_interp},
       {"vectorize_row_reductions", test_vectorize_row_reductions},
       {"vectorize_active_scalar_order", test_vectorize_active_scalar_order},

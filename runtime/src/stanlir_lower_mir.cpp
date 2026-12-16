@@ -931,6 +931,16 @@ class Lowerer {
                                    const std::vector<Val>& args,
                                    const std::vector<bool>& arg_var,
                                    bool propto, const Val* result = nullptr);
+  // A reduce_sum partial sum function's body. A @grad function takes its
+  // partials from vg, as at any other call.
+  std::optional<Val> reducer_body(const mir::FunDef& f,
+                                  const std::vector<Val>& args,
+                                  const std::vector<bool>& arg_var,
+                                  bool propto) {
+    if (const std::string* vg_name = f.grad_fn())
+      return grad_call(f, *vg_name, args, arg_var);
+    return function_body(f, args, arg_var, propto);
+  }
   Binding* lookup(const std::string& name);
 
   // --- scopes and flags
@@ -1361,6 +1371,7 @@ class Lowerer {
     size_t rejects = 0, extent_versions = 0, value_set_log = 0;
     size_t reduce_sum_fallbacks = 0, reduce_sum_chunks = 0, param_vals = 0;
     size_t columns = 0, column_info = 0, ins = 0, rolled = 0;
+    size_t grad_values = 0, grad_partials = 0;
     RegionId reject_region;
     bool track_target = false, compensate_next_loop = false;
     bool roll_next_loop = false, iter_terms = false, prebinding = false;
@@ -2372,6 +2383,8 @@ Lowerer::LoopSnapshot Lowerer::take_snapshot() {
   at.column_info = column_info_.size();
   at.ins = ins_.size();
   at.rolled = rolled_.size();
+  at.grad_values = grad_values_.values.size();
+  at.grad_partials = grad_values_.partials.size();
   at.reject_region = reject_region_;
   at.track_target = track_target_;
   at.compensate_next_loop = compensate_next_loop_;
@@ -2431,6 +2444,8 @@ void Lowerer::restore_snapshot(const LoopSnapshot& at) {
   iter_terms_ = at.iter_terms;
   prebinding_ = at.prebinding;
   int_loops_.resize(at.int_loops);
+  grad_values_.values.resize(at.grad_values);
+  grad_values_.partials.resize(at.grad_partials);
   seen_stmts_.resize(at.seen_stmts);
   for (size_t k = origin_log_.size(); k-- > at.origin_log;)
     origin_.erase(origin_log_[k]);
@@ -5123,7 +5138,7 @@ Val Lowerer::reduce_sum(const mir::Expr& e) {
   args[2] = known_scalar((double)n, true);
   check_inline_depth();
   const size_t first_op = m_.num_ops();
-  const std::optional<Val> out = function_body(f, args, vars, propto);
+  const std::optional<Val> out = reducer_body(f, args, vars, propto);
   if (!out || !out->scalar() || out->is_int)
     refuse("reduce_sum: partial sum is not a real");
   // A serial compile of a call that has work enough for two chunks says
@@ -10292,7 +10307,7 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
                              v.scalar() ? 1 : v.len, (bool)vars[k],
                              (bool)vars[k]});
       }
-      const std::optional<Val> out = L.function_body(f, vals, vars, propto);
+      const std::optional<Val> out = L.reducer_body(f, vals, vars, propto);
       if (!out || !out->scalar() || out->is_int)
         refuse("reduce_sum: partial sum is not a real");
       if (has_op(*m, {OpKind::TargetAdd}))

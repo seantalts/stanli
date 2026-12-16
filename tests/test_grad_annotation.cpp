@@ -517,6 +517,68 @@ model { target += h(theta); }
   check("inside @vjp", run("inside_vjp", src, "{}", {0.5}), 1.25, {7});
 }
 
+// A @grad partial sum function in reduce_sum takes its partials from vg,
+// on the serial path and on the chunked one (a slice of 100000 splits into
+// chunks). Each slice of n elements gives n * x^2 with the partial 3 n x,
+// so the sum is N x^2 with the gradient 3 N x.
+void reduce_sum_reducer() {
+  const std::string src = R"(
+functions {
+  tuple(real, real) part_vg(data array[] real a, int s, int e, real x) {
+    return (size(a) * square(x), size(a) * 3 * x);
+  }
+  @grad(part_vg)
+  real part_lpdf(data array[] real a, int s, int e, real x);
+}
+data { int N; array[N] real a; }
+parameters { real x; }
+model { target += reduce_sum(part_lpdf, a, 1, x); }
+)";
+  for (int n : {4, 100000}) {
+    std::string data = "{\"N\": " + std::to_string(n) + ", \"a\": [";
+    for (int k = 0; k < n; ++k) data += k ? ",0" : "0";
+    data += "]}";
+    check("reduce_sum N=" + std::to_string(n), run("rs", src, data, {2.0}),
+          4.0 * n, {6.0 * n});
+  }
+}
+
+// A rolled loop whose body refuses goes back to its state before the loop
+// and unrolls; the @grad values that the refused lowering recorded go with
+// it. vector[i] needs the loop unrolled, and N = 0 then lowers nothing, so
+// a value id that the rollback kept would name no value.
+void loop_rollback() {
+  std::string body;
+  for (int k = 0; k < 32; ++k) body += "    y = sin(y);\n";
+  const std::string src = R"(
+functions {
+  tuple(real, real) s_vg(real x) {
+    real y = x;
+)" + body + R"(    return (y, 2 * x);
+  }
+  @grad(s_vg)
+  real s(real x);
+}
+data { int N; }
+parameters { real x; }
+model {
+  for (i in 1:N) {
+    target += s(x);
+    vector[i] v = rep_vector(x, i);
+    target += sum(v);
+  }
+  target += x;
+}
+)";
+  check("loop rollback N=0", run("rollback", src, R"({"N": 0})", {0.5}), 0.5,
+        {1});
+  // N = 2: 2 s(x) + x + 2x + x, and the gradient 2 * 2x + 4.
+  double y = 0.5;
+  for (int k = 0; k < 32; ++k) y = std::sin(y);
+  check("loop rollback N=2", run("rollback", src, R"({"N": 2})", {0.5}),
+        2 * y + 2.0, {6});
+}
+
 // @vjp and @grad take one function name: any other form is refused when
 // the MIR is read, not ignored.
 void malformed_mir() {
@@ -552,10 +614,18 @@ model { target += sq(theta); }
 }  // namespace
 
 int main() {
-  const std::vector<void (*)()> cases = {
-      scalar,     arguments,         density,      readme_series,
-      rejects,    dead_accumulators, zero_adjoint, engines_match,
-      inside_vjp, malformed_mir};
+  const std::vector<void (*)()> cases = {scalar,
+                                         arguments,
+                                         density,
+                                         readme_series,
+                                         rejects,
+                                         dead_accumulators,
+                                         zero_adjoint,
+                                         engines_match,
+                                         inside_vjp,
+                                         malformed_mir,
+                                         reduce_sum_reducer,
+                                         loop_rollback};
   for (auto c : cases) {
     try {
       c();
