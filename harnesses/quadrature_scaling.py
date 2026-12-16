@@ -12,7 +12,7 @@ Each case is one integrand and one pair of limits, run through each of
 the three integrators (integrate_1d, the double exponential rule and
 Gauss-Kronrod). The cases cover data limits, active limits with a < 0 < b
 (the endpoint terms and the split at zero), a half line, the whole line,
-and an integrand with sin(), which the direct Jacobian path does not take.
+and an integrand with atan(), which the direct Jacobian path does not take.
 
     harnesses/quadrature_scaling.py build-rel/bench_grad
     harnesses/quadrature_scaling.py base/bench_grad build-rel/bench_grad \\
@@ -50,10 +50,12 @@ GAUSS = """
     for (k in 1:num_elements(theta)) s += theta[k] * inv_logit(x - 0.1 * k);
     return exp(-0.5 * square(x) - 0.1 * s);
 """
-SINE = """
+# The same with atan(), which the direct Jacobian path does not take, so
+# each node runs one forward and one backward sweep of the callback.
+ATAN = """
     real s = 0;
-    for (k in 1:num_elements(theta)) s += theta[k] * sin(k * x);
-    return exp(-0.5 * square(x) - 0.01 * s);
+    for (k in 1:num_elements(theta)) s += theta[k] * atan(x - 0.1 * k);
+    return exp(-0.5 * square(x) - 0.1 * s);
 """
 
 # (name, integrand body, lower limit, upper limit)
@@ -62,7 +64,7 @@ CASES = [
     ("active a<0<b", GAUSS, "a", "b"),
     ("active [a,inf)", GAUSS, "a", "positive_infinity()"),
     ("(-inf,inf)", GAUSS, "negative_infinity()", "positive_infinity()"),
-    ("sine (-inf,inf)", SINE, "negative_infinity()", "positive_infinity()"),
+    ("atan (-inf,inf)", ATAN, "negative_infinity()", "positive_infinity()"),
 ]
 
 CALLS = {
@@ -96,13 +98,16 @@ model {{
 
 
 def time_one(binary, mir, data, measure_ms):
+    """Microseconds per gradient, or NaN when bench_grad finds no point."""
     out = subprocess.run(
         [str(binary), str(mir), str(data), "--timed", "--warmup-ms", "50",
          "--measure-ms", str(measure_ms), "--points", "1"],
         capture_output=True, text=True)
     lines = [line for line in out.stdout.splitlines() if line.startswith("{")]
     if out.returncode != 0 or not lines:
-        raise RuntimeError(f"{binary} {mir.name} {data.name}: {out.stderr[-400:]}")
+        print(f"# {binary} {mir.name} {data.name}: {out.stderr.strip()[-300:]}",
+              file=sys.stderr, flush=True)
+        return float("nan")
     point = json.loads(lines[-1])["points"][0]
     return point["elapsed_ns"] / point["iterations"] / 1e3
 
