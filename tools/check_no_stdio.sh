@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# Builds stanli_ir_objects and stanli_runtime_objects with STANLI_NO_STDIO
-# defined and fails if any of their object files (other than the ones stanr's
-# tools/upgrade_stanli.sh deletes before packaging) reference an entry point
-# R CMD check forbids in compiled code: the standard streams, abort/exit, or
-# the assert failure path.
+# Builds the runtime objects with STANLI_NO_STDIO defined and fails if any
+# of them references an entry point R CMD check forbids in compiled code:
+# the standard streams, abort/exit, the assert failure path, sprintf, or the
+# C rand family. The objects are stanli_ir_objects, stanli_runtime_objects
+# and the sources that only the shared library compiles (capi.cpp,
+# function.cpp, build_id.cpp); no file among them is exempt. Not covered:
+# stanc_embed_c.cpp (built only with the embedded compiler), the x86 AVX2
+# kernel copies, and symbols that the linker adds from toolchain archives,
+# which only a linked library shows.
 #
 #   tools/check_no_stdio.sh [build-dir]     (default build-dir: build-no-stdio)
 set -euo pipefail
@@ -11,22 +15,17 @@ cd "$(dirname "$0")/.."
 
 BUILD_DIR=${1:-build-no-stdio}
 
-# stanr deletes these source files before vendoring the runtime; their
-# object files are not part of what ships and may still reference the
-# symbols below.
-EXEMPT_STEMS=(
-  capi bridgestan_abi stanc_embed_c nuts estimate diagnose walnuts
-  pathfinder data
-)
-
-# The entry points R CMD check rejects in compiled code (tools/sotools.R):
-# the stdout/stderr objects and the functions that imply them, process
-# exit, the assert failure path, and the C rand family. Writes to a FILE*
-# the code opened itself are allowed.
+# The C entry points R CMD check rejects in compiled code, for Linux and
+# macOS (so_symbol_names_table in R's src/library/tools/R/sotools.R): the
+# stdout/stderr objects and the functions that imply them, sprintf and the
+# fortified forms, process exit, the assert failure path, and the C rand
+# family. Writes to a FILE* the code opened itself are allowed.
 FORBIDDEN=(
   stdout stderr __stdoutp __stderrp printf vprintf puts putchar
-  abort exit _exit _Exit __assert_fail __assert_rtn
-  rand srand random srandom
+  __printf_chk __vprintf_chk sprintf vsprintf __sprintf_chk __vsprintf_chk
+  abort exit _exit _Exit
+  __assert_fail __assert_fail_base __assert_rtn __assert __assert_c99
+  rand srand random srandom srandom_r rand_r srand48
 )
 
 EXTRA_FLAGS=()
@@ -39,19 +38,17 @@ if [ ! -x deps/stanc3/stanc ]; then
   EXTRA_FLAGS+=(-DSTANLI_STANC_EXECUTABLE=/usr/bin/true)
 fi
 
-cmake -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release \
+# Unix Makefiles provides a target per object file, which builds the shared
+# library's own sources without linking it (and so without the embedded
+# compiler).
+cmake -B "$BUILD_DIR" -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_FLAGS="-DSTANLI_NO_STDIO -DNDEBUG" \
   "${EXTRA_FLAGS[@]}"
+jobs=$(tools/build_jobs.sh)
 cmake --build "$BUILD_DIR" --target stanli_ir_objects stanli_runtime_objects \
-  --parallel "$(tools/build_jobs.sh)"
-
-is_exempt() {
-  local stem=$1 e
-  for e in "${EXEMPT_STEMS[@]}"; do
-    [ "$stem" = "$e" ] && return 0
-  done
-  return 1
-}
+  --parallel "$jobs"
+cmake --build "$BUILD_DIR" --target runtime/src/capi.cpp.o \
+  runtime/src/function.cpp.o runtime/src/build_id.cpp.o --parallel "$jobs"
 
 # A symbol is forbidden if either the raw nm name or that name with one
 # leading underscore stripped (the Mach-O C-symbol prefix; Linux ELF adds
@@ -73,9 +70,6 @@ is_forbidden_symbol() {
 
 found=0
 while IFS= read -r -d '' obj; do
-  stem=$(basename "$obj" .cpp.o)
-  is_exempt "$stem" && continue
-
   raw_file=$(mktemp)
   demangled_file=$(mktemp)
   nm -uP "$obj" 2>/dev/null | awk '{print $1}' > "$raw_file"
@@ -91,10 +85,11 @@ while IFS= read -r -d '' obj; do
   rm -f "$raw_file" "$demangled_file"
 done < <(find "$BUILD_DIR/CMakeFiles/stanli_ir_objects.dir" \
               "$BUILD_DIR/CMakeFiles/stanli_runtime_objects.dir" \
+              "$BUILD_DIR/CMakeFiles/stanli_shared.dir" \
               -name '*.o' -print0)
 
 if [ "$found" -ne 0 ]; then
   echo "check_no_stdio: forbidden symbols found under STANLI_NO_STDIO" >&2
   exit 1
 fi
-echo "check_no_stdio: stanli_ir_objects and stanli_runtime_objects have no forbidden symbols"
+echo "check_no_stdio: no runtime object references a forbidden symbol"

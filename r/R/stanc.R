@@ -106,7 +106,8 @@ stanc_js_path <- function() {
 }
 
 # The JavaScript engines that can run stanc.js, in the order they are tried.
-# QuickJSR is much smaller than V8 and needs no system library.
+# QuickJSR is much smaller than V8 and needs no system library, so it is in
+# Imports and this fallback is always installed; V8 stays optional.
 js_engines <- c("V8", "QuickJSR")
 
 default_js_engine <- function(
