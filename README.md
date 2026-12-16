@@ -149,7 +149,9 @@ stanli, not with CmdStan.
   in `_lp`, `_jacobian` or `_rng`. `g` must not print or raise an error.
   `reduce_sum`, `reduce_sum_static` and `map_rect` use `g` when you pass
   them `f`. A user `@vjp` function cannot be an ODE or other solver
-  callback, or be called inside one.
+  callback, or be called inside one, when the gradient needs the solve's
+  derivative. In generated quantities, or in a solve whose inputs are all
+  data, it is allowed, and the solver differentiates the body of `f`.
 
 - **Value and gradient in one pass with `@grad(vg)`:** for a function `f`
   that returns `real`, declare `f` without a body and write one function

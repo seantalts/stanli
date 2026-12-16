@@ -498,11 +498,14 @@ double program_work_ns(const StanLirProgram& p) {
 // partial sum. Arguments with `live` set are its live-ins, in order (their
 // Vals give only the shape); the others are known. Runs `passes` as the
 // whole-model program does.
+// `values_only`: no derivative leaves the call (it is inside a @vjp
+// primal or a @grad function's vg), so a @vjp function runs its primal
+// alone, as on the serial path.
 LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
                                const std::vector<Val>& args,
                                const std::vector<bool>& live,
                                const std::vector<bool>& vars, bool propto,
-                               const ModelPasses& passes);
+                               bool values_only, const ModelPasses& passes);
 
 // Does the expression print or draw random numbers, itself or in a function
 // it calls? A for loop's upper bound runs again before every iteration, as
@@ -1079,7 +1082,9 @@ class Lowerer {
   Val grad_call(const mir::FunDef& f, const std::string& vg_name,
                 const std::vector<Val>& args, const std::vector<bool>& vars);
   // How many @vjp primals and pullbacks enclose the lowering: a @vjp call
-  // inside one runs its primal alone.
+  // inside one runs its primal alone. A chunk program or a solver callback
+  // from which no derivative leaves starts at 1 (lower_reduce_chunk,
+  // lower_callback).
   int pullback_depth_ = 0;
   // The values and partials of the @grad calls lowered so far, for
   // mark_unread_ops.
@@ -5292,8 +5297,8 @@ std::optional<Val> Lowerer::parallel_reduce_sum(const mir::Expr& e,
           {operand_of[k], k == 0 ? first * elem : 0, len, at, (bool)vars[k]});
       at += len;
     }
-    out.r =
-        lower_reduce_chunk(funs_, f, chunk_args, live, vars, propto, *passes_);
+    out.r = lower_reduce_chunk(funs_, f, chunk_args, live, vars, propto,
+                               pullback_depth_ > 0, *passes_);
     if (!out.r.ok) {
       why = out.r.why;
       return std::nullopt;
@@ -10096,9 +10101,14 @@ Val callback_view(const mir::UnsizedView& view, int64_t len,
 
 enum class CallbackFamily { Ode, Dae, Algebra, Quadrature };
 
+// `values_only`: no derivative of the solve leaves it (write_array, data,
+// or no active input), so a @vjp callback, or a @vjp function that it
+// calls, runs its primal alone, and the solver differentiates that as the
+// C++ backend does. Otherwise custom_vjp_call refuses it: a solver
+// differentiates its callback itself and has no use for a pullback.
 LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
                            const std::vector<CallbackArg>& args,
-                           CallbackFamily family) {
+                           CallbackFamily family, bool values_only) {
   const bool dae = family == CallbackFamily::Dae;
   const bool quadrature = family == CallbackFamily::Quadrature;
   const char* what = dae                                 ? "DAE residual"
@@ -10118,6 +10128,7 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
                      " has an unsupported logical view");
   auto m = std::make_shared<Module>();
   Lowerer L(*m, &funs);
+  L.pullback_depth_ = values_only ? 1 : 0;
   try {
     L.begin(FunctionRole::Callback);
     int64_t n_th = 0, n_xr = 0;
@@ -10300,7 +10311,7 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
                                const std::vector<Val>& args,
                                const std::vector<bool>& live,
                                const std::vector<bool>& vars, bool propto,
-                               const ModelPasses& passes) {
+                               bool values_only, const ModelPasses& passes) {
   ModelPasses chunk_passes = passes;
   chunk_passes.after_stage = nullptr;
   // As lower_model: loops stay rolled, and a loop whose rolled body refuses
@@ -10318,6 +10329,7 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
     L.roll_first_ = true;
     L.unroll_loops_ = &unroll_loops;
     L.local_shapes = local_shapes;
+    L.pullback_depth_ = values_only ? 1 : 0;
     try {
       L.begin(FunctionRole::LogProb);
       L.frame().propto = propto;
@@ -10565,27 +10577,31 @@ LowerResult lower_mir_model(const std::vector<mir::Stmt>& body,
 }
 
 LowerResult compile_ode_callback(const mir::FunDef& f, const FunMap& funs,
-                                 int n_y,
-                                 const std::vector<CallbackArg>& args) {
-  return lower_callback(f, funs, n_y, args, CallbackFamily::Ode);
+                                 int n_y, const std::vector<CallbackArg>& args,
+                                 bool values_only) {
+  return lower_callback(f, funs, n_y, args, CallbackFamily::Ode, values_only);
 }
 
 LowerResult compile_dae_callback(const mir::FunDef& f, const FunMap& funs,
-                                 int n_y,
-                                 const std::vector<CallbackArg>& args) {
-  return lower_callback(f, funs, n_y, args, CallbackFamily::Dae);
+                                 int n_y, const std::vector<CallbackArg>& args,
+                                 bool values_only) {
+  return lower_callback(f, funs, n_y, args, CallbackFamily::Dae, values_only);
 }
 
 LowerResult compile_algebra_callback(const mir::FunDef& f_with_time,
                                      const FunMap& funs, int n_x,
-                                     const std::vector<CallbackArg>& args) {
-  return lower_callback(f_with_time, funs, n_x, args, CallbackFamily::Algebra);
+                                     const std::vector<CallbackArg>& args,
+                                     bool values_only) {
+  return lower_callback(f_with_time, funs, n_x, args, CallbackFamily::Algebra,
+                        values_only);
 }
 
 LowerResult compile_quadrature_callback(const mir::FunDef& f,
                                         const FunMap& funs,
-                                        const std::vector<CallbackArg>& args) {
-  return lower_callback(f, funs, 1, args, CallbackFamily::Quadrature);
+                                        const std::vector<CallbackArg>& args,
+                                        bool values_only) {
+  return lower_callback(f, funs, 1, args, CallbackFamily::Quadrature,
+                        values_only);
 }
 
 std::shared_ptr<StanLirProgram> make_program(std::shared_ptr<Module> m,

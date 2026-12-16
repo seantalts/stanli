@@ -15,21 +15,23 @@ namespace stanli {
 
 bool compile_callback_program(RetainedCallback& spec, CallbackFamily family,
                               const mir::FunDef& f, int n_y,
-                              const std::vector<RhsArg>& args) {
+                              const std::vector<RhsArg>& args,
+                              bool values_only) {
   const ir::FunMap& funs = *spec.funs();
   ir::LowerResult r;
   switch (family) {
     case CallbackFamily::Ode:
-      r = ir::compile_ode_callback(f, funs, n_y, args);
+      r = ir::compile_ode_callback(f, funs, n_y, args, values_only);
       break;
     case CallbackFamily::Dae:
-      r = ir::compile_dae_callback(f, funs, n_y, args);
+      r = ir::compile_dae_callback(f, funs, n_y, args, values_only);
       break;
     case CallbackFamily::Algebra:
-      r = ir::compile_algebra_callback(with_leading_time(f), funs, n_y, args);
+      r = ir::compile_algebra_callback(with_leading_time(f), funs, n_y, args,
+                                       values_only);
       break;
     case CallbackFamily::Quadrature:
-      r = ir::compile_quadrature_callback(f, funs, args);
+      r = ir::compile_quadrature_callback(f, funs, args, values_only);
       break;
   }
   if (r.ok) {

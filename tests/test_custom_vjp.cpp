@@ -18,6 +18,7 @@
 #include <stanli/reduce_sum.hpp>
 #include <stanli/stanc_result.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_runner.hpp>
 #include <stanli/threading.hpp>
 
@@ -40,6 +41,8 @@ struct Run {
   // In the joint gradient function: For loops, and tape pops and reads
   // (the reverse sweep of a loop reading the values that it saved).
   int loops = 0, pops = 0;
+  // Whether the first gradient ran generated code.
+  bool native = false;
 };
 
 int count_ops(const ir::Module& m, ir::RegionId r,
@@ -123,6 +126,7 @@ Run run(const std::string& name, const std::string& src,
   for (size_t k = 0; k < q.size(); ++k) ex.params_data()[k] = q[k];
   r.grad.assign(q.size(), 0.0);
   r.lp = ex.gradient(r.grad.data());
+  r.native = ex.runs_native();
   // Gradients at another point and then at q again, on the same executor,
   // give the same bits as a first gradient at each: nothing that one
   // gradient's pullback computed is reused by the next.
@@ -774,6 +778,36 @@ model { target += whole(x, theta); }
   const Run in_primal =
       run("in_primal", inside, kSevenData, {t}, 0, chunks, sites, team_ptr);
   check("reduce_sum inside a @vjp primal", in_primal, t * t * v, {11});
+  // No derivative leaves the inner reduce_sum, so its chunks run bad's
+  // primal alone, as the serial path does. bad's pullback would read
+  // xs[0] and fail if it ran.
+  const std::string unused = R"(
+functions {
+  real bad_vjp(data array[] real xs, int s, int e, real theta, real y,
+               real dy) {
+    return dy * xs[theta > 0 ? 0 : 1];
+  }
+  @vjp(bad_vjp)
+  real bad(data array[] real xs, int s, int e, real theta) {
+    return square(theta) * sum(xs);
+  }
+  real whole_vjp(data array[] real xs, real theta, real y, real dy) {
+    return dy * 11;
+  }
+  @vjp(whole_vjp)
+  real whole(data array[] real xs, real theta) {
+    return reduce_sum(bad, xs, 1, theta);
+  }
+}
+data { int N; array[N] real x; }
+parameters { real theta; }
+model { target += whole(x, theta); }
+)";
+  const double sum_x = 0.5 - 1 + 2 + 0.25 + 1.5 - 0.75 + 1;
+  check("an inner pullback that no derivative needs",
+        run("unused_pullback", unused, kSevenData, {t}, 0, chunks, sites,
+            team_ptr),
+        t * t * sum_x, {11});
 
   // A plain wrapper, and the call in a loop, where the serial path runs.
   const std::string wrapped = "functions {" + std::string(kPart) + R"(
@@ -792,6 +826,23 @@ model {
   check("reduce_sum in a plain function and in a loop",
         run("wrapped", wrapped, kSevenData, {t}, 0, chunks, sites, team_ptr),
         t * t * v * (1 + 1 + 4), {3 * t * v * (1 + 1 + 4)});
+
+  // A reduce_sum inside another reduce_sum's plain partial sum: the inner
+  // one is lowered in each chunk program of the outer one. Each of the 7
+  // outer elements adds part's value over all of y = x.
+  const std::string inner = "functions {" + std::string(kPart) + R"(
+  real per_x(data array[] real xs, int s, int e, real theta,
+             data array[] real y) {
+    return size(xs) * reduce_sum(part, y, 1, theta);
+  }
+}
+data { int N; array[N] real x; }
+parameters { real theta; }
+model { target += reduce_sum(per_x, x, 1, theta, x); }
+)";
+  check("reduce_sum inside a partial sum",
+        run("inner_rs", inner, kSevenData, {t}, 0, chunks, sites, team_ptr),
+        7 * t * t * v, {7 * 3 * t * v});
 }
 
 // map_rect inlines its job once per job: each takes the pullback, 5 xr for
@@ -834,7 +885,8 @@ void higher_order_map_rect() {
 }
 
 // The interpreter and the JIT give the same bits for a @vjp partial sum
-// and a @vjp job, run in one process.
+// and a @vjp job, run in one process. The reduce_sum chunk programs take
+// the engine from the same environment as the model's program.
 void higher_order_engines_match() {
   struct Case {
     std::string name, src, data;
@@ -855,6 +907,8 @@ model { target += reduce_sum(part, x, 1, theta); }
   chunks.reduce_sum_min_chunk_ns = 0;
   std::optional<ReduceExecutionContext> team;
   if (thread_safe_build()) team.emplace(4);
+  const SavedEnv saved(
+      {"STANLI_DISABLE_JIT", "STANLI_JIT_FORCE", "STANLI_JIT_SYNC"});
   for (const Case& c : cases) {
     for (bool threaded : {false, true}) {
       if (threaded && (!thread_safe_build() || c.name != "reduce_sum"))
@@ -875,6 +929,9 @@ model { target += reduce_sum(part, x, 1, theta); }
       }
       const std::string what =
           c.name + (threaded ? " on 4 threads" : " serial");
+      expect_true(what + ": the first arm ran the interpreter", !r[0].native);
+      expect_true(what + ": the second arm ran generated code",
+                  r[1].native || !ir::jit_compiled_in());
       expect_true(what + ": engines give the same log density",
                   std::memcmp(&r[0].lp, &r[1].lp, sizeof(double)) == 0);
       expect_true(what + ": engines give the same gradient",
@@ -883,9 +940,6 @@ model { target += reduce_sum(part, x, 1, theta); }
                                   r[0].grad.size() * sizeof(double)) == 0);
     }
   }
-  test_unsetenv("STANLI_DISABLE_JIT");
-  test_unsetenv("STANLI_JIT_FORCE");
-  test_unsetenv("STANLI_JIT_SYNC");
 }
 
 // A forward declaration without the annotation and a definition with it:
@@ -972,6 +1026,73 @@ model {
                  }),
                  "@vjp function 'rhs' is not supported inside solver "
                  "callbacks");
+  const std::string system = R"(
+functions {
+  tuple(vector, real) sys_vjp(vector x, real k, vector y, vector dy) {
+    return (3 * dy, 0);
+  }
+  @vjp(sys_vjp)
+  vector sys(vector x, real k) { return [x[1] - k]'; }
+}
+parameters { real<lower=0> k; }
+model {
+  vector[1] x = solve_newton(sys, [1.0]', k);
+  target += x[1];
+}
+)";
+  expect_refused("@vjp algebraic system", error_of([&] {
+                   (void)compile_source("algebra_direct_vjp", system, "{}");
+                 }),
+                 "@vjp function 'sys' is not supported inside solver "
+                 "callbacks");
+
+  // Where no derivative leaves the solve, the callback's primal serves and
+  // the model compiles: a solve in generated quantities, and one in the
+  // model block whose arguments are all data. The solver then
+  // differentiates rhs's body, as the C++ backend does everywhere.
+  const std::string rhs = R"(
+functions {
+  tuple(real, vector, real) rhs_vjp(real t, vector y, real k, vector z,
+                                    vector dz) {
+    return (0, 3 * dz, 0);
+  }
+  @vjp(rhs_vjp)
+  vector rhs(real t, vector y, real k) { return -k * y; }
+}
+data { real c; }
+parameters { real theta; }
+)";
+  CompiledModel gq = compile_source("ode_vjp_gq", rhs + R"(
+model { target += -0.5 * square(theta); }
+generated quantities {
+  real y1 = ode_rk45(rhs, [1.0]', 0, {1.0}, exp(theta))[1][1];
+}
+)",
+                                    R"({"c": 0.5})");
+  expect_true("@vjp right-hand side in generated quantities: write_array",
+              gq.write_array && !gq.write_array->truncated);
+  if (gq.write_array) {
+    gq.write_array->require();
+    const std::vector<std::string> names =
+        CompiledModel::csv_names(gq.write_array->columns);
+    Executor wa(gq.write_array->program);
+    wa.params_data()[0] = 0.25;
+    wa.run_forward_only();
+    for (size_t k = 0; k < names.size(); ++k)
+      if (names[k] == "y1")
+        expect_true("@vjp right-hand side in generated quantities: y1",
+                    std::fabs(*wa.value_ptr(gq.write_array->columns[k].slot) -
+                              std::exp(-std::exp(0.25))) < 1e-6);
+  }
+  const Run data_solve = run("ode_vjp_data", rhs + R"(
+model {
+  target += theta * ode_rk45(rhs, [1.0]', 0, {1.0}, c)[1][1];
+}
+)",
+                             R"({"c": 0.5})", {0.75});
+  expect_true("@vjp right-hand side, data-only solve",
+              std::fabs(data_solve.lp - 0.75 * std::exp(-0.5)) < 1e-6 &&
+                  std::fabs(data_solve.grad.at(0) - std::exp(-0.5)) < 1e-6);
 }
 
 // stanc3 checks @vjp's pullback and suffix itself, so these reach the
@@ -1045,14 +1166,25 @@ model { target += f(theta); }
 }  // namespace
 
 int main() {
-  const std::vector<void (*)()> cases = {
-      scalar, nested, int_actuals, recurrence, tuple_real_real,
-      tuple_real_vector, mixed_data, containers, overloads_and_same_body,
-      density, partial_sums, higher_order_reduce_sum, higher_order_nested,
-      higher_order_map_rect, printing_pullback, forward_declaration,
-      solver_callbacks, malformed_mir,
-      // Last: it changes the engine.
-      higher_order_engines_match};
+  const std::vector<void (*)()> cases = {scalar,
+                                         nested,
+                                         int_actuals,
+                                         recurrence,
+                                         tuple_real_real,
+                                         tuple_real_vector,
+                                         mixed_data,
+                                         containers,
+                                         overloads_and_same_body,
+                                         density,
+                                         partial_sums,
+                                         higher_order_reduce_sum,
+                                         higher_order_nested,
+                                         higher_order_map_rect,
+                                         printing_pullback,
+                                         forward_declaration,
+                                         solver_callbacks,
+                                         malformed_mir,
+                                         higher_order_engines_match};
   for (auto c : cases) {
     try {
       c();

@@ -364,24 +364,34 @@ LowerResult lower_mir_island(const mir::Stmt* s, const mir::Expr* e,
 // (data); integer arguments bind as compile-time constants unless is_param.
 using CallbackArg = RhsArg;
 
+// `values_only` says that no derivative of the solve leaves it
+// (write_array, data, or no active input). A @vjp callback, or a @vjp
+// function that the callback calls, then runs its primal alone, which the
+// solver differentiates as the C++ backend does; otherwise it is refused,
+// because a solver differentiates its callback itself.
+//
 // f(t, y, args...) -> vector[n_y]: inputs t, y, theta, x_r. The program is
 // multi-sweep: one forward, then a reverse sweep per output row.
 LowerResult compile_ode_callback(const mir::FunDef& f, const FunMap& funs,
-                                 int n_y, const std::vector<CallbackArg>& args);
+                                 int n_y, const std::vector<CallbackArg>& args,
+                                 bool values_only = false);
 // f(t, y, y', args...) -> vector[n_y]: inputs t, y, y', theta, x_r.
 LowerResult compile_dae_callback(const mir::FunDef& f, const FunMap& funs,
-                                 int n_y, const std::vector<CallbackArg>& args);
+                                 int n_y, const std::vector<CallbackArg>& args,
+                                 bool values_only = false);
 // f(x, args...) -> vector[n_x], called through the ODE convention on a
 // definition with a leading time formal (algebra.hpp's
 // with_leading_time). `f` must already have that formal.
 LowerResult compile_algebra_callback(const mir::FunDef& f_with_time,
                                      const FunMap& funs, int n_x,
-                                     const std::vector<CallbackArg>& args);
+                                     const std::vector<CallbackArg>& args,
+                                     bool values_only = false);
 // integrand(x, xc, args...) -> real: inputs x (as t), xc (as y, length 1),
 // theta, x_r.
 LowerResult compile_quadrature_callback(const mir::FunDef& f,
                                         const FunMap& funs,
-                                        const std::vector<CallbackArg>& args);
+                                        const std::vector<CallbackArg>& args,
+                                        bool values_only = false);
 
 // Wraps function `fn` of `m` as a program: runs reverse AD on it when
 // `gradient` is set, and otherwise only lays out its values. The caller

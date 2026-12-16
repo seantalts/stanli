@@ -19,6 +19,7 @@
 #include <stanli/reduce_sum.hpp>
 #include <stanli/stanc_result.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_runner.hpp>
 #include <stanli/threading.hpp>
 
@@ -94,6 +95,8 @@ std::function<bool(const ir::Op&)> kind(ir::OpKind k) {
 struct Run {
   double lp = 0;
   std::vector<double> grad;
+  // Whether the gradient ran generated code.
+  bool native = false;
 };
 
 Run gradient(ModelProgram program, const std::vector<double>& q) {
@@ -104,6 +107,7 @@ Run gradient(ModelProgram program, const std::vector<double>& q) {
   Run r;
   r.grad.assign(q.size(), 0.0);
   r.lp = ex.gradient(r.grad.data());
+  r.native = ex.runs_native();
   return r;
 }
 
@@ -475,6 +479,9 @@ model { target += s(a, b, c, d); }
 )",
        R"({"a": 0.5})",
        {1.25, 0.25, -0.75}}};
+  // The cases after this one run on the engine that ctest chose.
+  const SavedEnv saved(
+      {"STANLI_DISABLE_JIT", "STANLI_JIT_FORCE", "STANLI_JIT_SYNC"});
   for (const Case& c : cases) {
     Run r[2];
     for (int jit = 0; jit < 2; ++jit) {
@@ -488,9 +495,9 @@ model { target += s(a, b, c, d); }
       }
       r[jit] = run(c.name, c.src, c.data, c.q);
     }
-    test_unsetenv("STANLI_DISABLE_JIT");
-    test_unsetenv("STANLI_JIT_FORCE");
-    test_unsetenv("STANLI_JIT_SYNC");
+    expect_true(c.name + ": the first arm ran the interpreter", !r[0].native);
+    expect_true(c.name + ": the second arm ran generated code",
+                r[1].native || !ir::jit_compiled_in());
     expect_true(c.name + ": engines give the same log density",
                 std::memcmp(&r[0].lp, &r[1].lp, sizeof(double)) == 0);
     expect_true(c.name + ": engines give the same gradient",

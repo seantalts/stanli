@@ -100,10 +100,12 @@ enum class CallbackFamily { Ode, Dae, Algebra, Quadrature };
 // Compile `f` for `spec` into spec.prog, or leave it null and say why in
 // spec.prog_why. `args` are the callback's bound arguments after its
 // leading formals; an algebra system gets its synthetic leading time
-// formal here (with_leading_time). Returns whether it compiled.
+// formal here (with_leading_time). `values_only`: no derivative of the
+// solve leaves it (ir::compile_ode_callback). Returns whether it compiled.
 bool compile_callback_program(RetainedCallback& spec, CallbackFamily family,
                               const mir::FunDef& f, int n_y,
-                              const std::vector<RhsArg>& args);
+                              const std::vector<RhsArg>& args,
+                              bool values_only);
 
 // spec.prog again when the solvers may use its own double Jacobian instead
 // of a nested var evaluation (exact_direct_callback); null otherwise, with

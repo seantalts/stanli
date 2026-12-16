@@ -486,7 +486,7 @@ void test_ode_program() {
   spec->args[2].is_int = true;
   spec->args[2].ints = x_i;
   stanli::compile_callback_program(*spec, stanli::CallbackFamily::Ode, f, 1,
-                                   spec->args);
+                                   spec->args, false);
 
   const double want = 1.1 * std::exp(std::sin(0.2) * 0.4);
   if (!spec->prog) {

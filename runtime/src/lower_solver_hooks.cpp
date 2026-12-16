@@ -181,8 +181,9 @@ bool Lowering::region_variadic_algebra(const mir::Expr& e, ir::RegionCalls& c,
   const ir::RegionValue x = c.value(e.args[1]);
   if (x.view.kind != ViewKind::Vector)
     c.refuse(e.name + ": initial guess must be a vector");
+  const uint8_t active = in_write_array || parameter_count == 0 ? 0u : 0x1u;
   compile_callback_program(*spec, CallbackFamily::Algebra, *spec->system(),
-                           (int)x.view.len, spec->args);
+                           (int)x.view.len, spec->args, active == 0);
   if (!spec->prog)
     refuse_callback("the algebraic system " + spec->system_name,
                     spec->prog_why);
@@ -192,8 +193,7 @@ bool Lowering::region_variadic_algebra(const mir::Expr& e, ir::RegionCalls& c,
   result.len = x.view.len;
   std::vector<ir::RegionValue> inputs{x, theta};
   if (runtime_controls) inputs.push_back(controls);
-  *out = c.kernel(OP_ALGEBRA_SOLVER, inputs, result,
-                  in_write_array || parameter_count == 0 ? 0u : 0x1u,
+  *out = c.kernel(OP_ALGEBRA_SOLVER, inputs, result, active,
                   in_write_array ? 0u : 0x2u, {}, spec, e.name);
   return true;
 }
@@ -247,8 +247,14 @@ bool Lowering::region_quadrature(const mir::Expr& e, ir::RegionCalls& c,
   const ir::RegionValue theta =
       region_callback_theta(c, e, call->callback_args_begin, callback_end,
                             *spec, &spec->parameter_count);
+  const uint8_t variant =
+      in_write_array
+          ? 0u
+          : static_cast<uint8_t>((c.autodiff(e.args[1]) ? 0x1u : 0u) |
+                                 (c.autodiff(e.args[2]) ? 0x2u : 0u) |
+                                 (spec->parameter_count != 0 ? 0x4u : 0u));
   compile_callback_program(*spec, CallbackFamily::Quadrature, *spec->callback(),
-                           1, spec->args);
+                           1, spec->args, variant == 0);
   if (!spec->prog) {
     refuse_callback("the quadrature integrand " + spec->callback_name,
                     spec->prog_why);
@@ -262,12 +268,6 @@ bool Lowering::region_quadrature(const mir::Expr& e, ir::RegionCalls& c,
   const ir::RegionValue b = c.value(e.args[2]);
   if (!region_scalar(a) || !region_scalar(b))
     c.refuse(e.name + ": integration bounds must be scalar");
-  const uint8_t variant =
-      in_write_array
-          ? 0u
-          : static_cast<uint8_t>((c.autodiff(e.args[1]) ? 0x1u : 0u) |
-                                 (c.autodiff(e.args[2]) ? 0x2u : 0u) |
-                                 (spec->parameter_count != 0 ? 0x4u : 0u));
   ir::OuterValue result;
   std::vector<ir::RegionValue> inputs{a, b, theta};
   if (runtime_controls) inputs.push_back(controls);
@@ -388,8 +388,16 @@ bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
                                   e.args.size(), *spec, &parameter_count);
     theta_active = parameter_count != 0;
   }
+  const uint8_t activity =
+      in_write_array
+          ? 0u
+          : static_cast<uint8_t>(
+                (c.autodiff(e.args[1]) ? 0x1u : 0u) |
+                (theta_active ? 0x2u : 0u) |
+                (!call->legacy && c.autodiff(e.args[2]) ? 0x4u : 0u) |
+                (!call->legacy && c.autodiff(e.args[3]) ? 0x8u : 0u));
   compile_callback_program(*spec, CallbackFamily::Ode, *spec->rhs(), (int)S,
-                           spec->args);
+                           spec->args, activity == 0);
   if (!spec->prog)
     refuse_callback("the ODE right-hand side " + spec->rhs_name,
                     spec->prog_why);
@@ -406,14 +414,6 @@ bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
   result.len = N * S;
   result.dims = {N, S};
   result.leaf = call->legacy ? ViewKind::Flat : ViewKind::Vector;
-  const uint8_t activity =
-      in_write_array
-          ? 0u
-          : static_cast<uint8_t>(
-                (c.autodiff(e.args[1]) ? 0x1u : 0u) |
-                (theta_active ? 0x2u : 0u) |
-                (!call->legacy && c.autodiff(e.args[2]) ? 0x4u : 0u) |
-                (!call->legacy && c.autodiff(e.args[3]) ? 0x8u : 0u));
   std::vector<ir::RegionValue> inputs{z0, theta};
   if (!call->legacy) {
     inputs.push_back(t0);
@@ -502,8 +502,15 @@ bool Lowering::region_ode_adjoint(const mir::Expr& e, ir::RegionCalls& c,
   int parameter_count = 0;
   const ir::RegionValue theta = region_callback_theta(
       c, e, call->callback_args_begin, e.args.size(), *spec, &parameter_count);
+  const uint8_t activity =
+      in_write_array
+          ? 0u
+          : static_cast<uint8_t>((c.autodiff(e.args[1]) ? 0x1u : 0u) |
+                                 (c.autodiff(e.args[2]) ? 0x2u : 0u) |
+                                 (c.autodiff(e.args[3]) ? 0x4u : 0u) |
+                                 (parameter_count != 0 ? 0x8u : 0u));
   compile_callback_program(*spec, CallbackFamily::Ode, *spec->rhs(), (int)S,
-                           spec->args);
+                           spec->args, activity == 0);
   if (!spec->prog)
     refuse_callback("the adjoint ODE right-hand side " + spec->rhs_name,
                     spec->prog_why);
@@ -513,13 +520,6 @@ bool Lowering::region_ode_adjoint(const mir::Expr& e, ir::RegionCalls& c,
   result.len = N * S;
   result.dims = {N, S};
   result.leaf = ViewKind::Vector;
-  const uint8_t activity =
-      in_write_array
-          ? 0u
-          : static_cast<uint8_t>((c.autodiff(e.args[1]) ? 0x1u : 0u) |
-                                 (c.autodiff(e.args[2]) ? 0x2u : 0u) |
-                                 (c.autodiff(e.args[3]) ? 0x4u : 0u) |
-                                 (parameter_count != 0 ? 0x8u : 0u));
   std::vector<ir::RegionValue> inputs{y0, t0, ts, theta};
   if (in_write_array) inputs.push_back(controls);
   *out =
@@ -568,8 +568,14 @@ bool Lowering::region_dae(const mir::Expr& e, ir::RegionCalls& c,
   int parameter_count = 0;
   const ir::RegionValue theta = region_callback_theta(
       c, e, call->callback_args_begin, e.args.size(), *spec, &parameter_count);
+  const uint8_t activity =
+      in_write_array
+          ? 0u
+          : static_cast<uint8_t>((c.autodiff(e.args[1]) ? 0x1u : 0u) |
+                                 (c.autodiff(e.args[2]) ? 0x2u : 0u) |
+                                 (parameter_count != 0 ? 0x4u : 0u));
   compile_callback_program(*spec, CallbackFamily::Dae, *spec->residual(),
-                           (int)S, spec->args);
+                           (int)S, spec->args, activity == 0);
   if (!spec->prog)
     refuse_callback("the DAE residual " + spec->residual_name, spec->prog_why);
 
@@ -578,12 +584,6 @@ bool Lowering::region_dae(const mir::Expr& e, ir::RegionCalls& c,
   result.len = N * S;
   result.dims = {N, S};
   result.leaf = ViewKind::Vector;
-  const uint8_t activity =
-      in_write_array
-          ? 0u
-          : static_cast<uint8_t>((c.autodiff(e.args[1]) ? 0x1u : 0u) |
-                                 (c.autodiff(e.args[2]) ? 0x2u : 0u) |
-                                 (parameter_count != 0 ? 0x4u : 0u));
   std::vector<ir::RegionValue> inputs{y0, yp0, theta};
   if (runtime_controls) inputs.push_back(controls);
   *out = c.kernel(OP_DAE, inputs, result, SolverActivity{activity}.byte(),
@@ -652,8 +652,9 @@ bool Lowering::region_higher_order(const mir::Expr& e, ir::RegionCalls& c,
   args[1].len = (int)spec->x_r.size();
   args[2].is_int = true;
   args[2].ints = spec->x_i;
+  const uint8_t active = in_write_array || !c.autodiff(e.args[2]) ? 0u : 0x1u;
   compile_callback_program(*spec, CallbackFamily::Algebra, *spec->system(),
-                           (int)x.view.len, args);
+                           (int)x.view.len, args, active == 0);
   if (!spec->prog)
     refuse_callback("the algebraic system " + spec->system_name,
                     spec->prog_why);
@@ -661,7 +662,6 @@ bool Lowering::region_higher_order(const mir::Expr& e, ir::RegionCalls& c,
   ir::OuterValue result;
   result.kind = ViewKind::Vector;
   result.len = x.view.len;
-  const uint8_t active = in_write_array || !c.autodiff(e.args[2]) ? 0u : 0x1u;
   std::vector<ir::RegionValue> inputs{x, y};
   if (runtime_controls) inputs.push_back(controls);
   *out = c.kernel(OP_ALGEBRA_SOLVER, inputs, result, active,
