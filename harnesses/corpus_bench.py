@@ -864,10 +864,10 @@ def measure_model(name, stan, data, directory, manifest, runner, args, build=Non
 
 def spread_warning(name, record, max_spread=loaded_models.DEFAULT_MAX_SPREAD):
     """A line that flags a model whose paired rounds disagree too much to trust, or None."""
-    spread = loaded_models.record_spread(record)
-    if spread is None or spread <= max_spread:
+    ratio = loaded_models.record_ratio(record)
+    if ratio is None or not loaded_models.disagree(ratio, max_spread):
         return None
-    return (f"{name}: the slowest paired round took {1 + spread:.2f} times as long as the fastest "
+    return (f"{name}: the slowest paired round took {ratio:.2f} times as long as the fastest "
             f"(more than {1 + max_spread:g}); time it again")
 
 
@@ -876,8 +876,8 @@ def rerun_advice(output, events, records):
     inputs = set(records)
     loads = loaded_models.measurement_loads(events, inputs)
     loaded = loaded_models.above(loads, loaded_models.DEFAULT_MAX_LOAD)
-    spread = {name for name, value in loaded_models.measurement_spreads(records.values(), inputs).items()
-              if value > loaded_models.DEFAULT_MAX_SPREAD}
+    spread = {name for name, ratio in loaded_models.measurement_ratios(records.values(), inputs).items()
+              if loaded_models.disagree(ratio, loaded_models.DEFAULT_MAX_SPREAD)}
     if not loaded | spread:
         return None
     return (f"{len(loaded | spread)} models need a rerun ({len(loaded)} measured above load "

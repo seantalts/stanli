@@ -460,8 +460,8 @@ class SetupEstimateTests(SetupEstimateFixture):
         self.assertNotIn("cmdstan_estimated_s", record["row"])
         self.assertEqual(record["setup"]["cmdstan_build"]["status"], "failed")
         # Every paired round passed, so the rounds can still be compared.
-        from tools.loaded_models import record_spread
-        self.assertEqual(record_spread(record), 0.0)
+        from tools.loaded_models import record_ratio
+        self.assertEqual(record_ratio(record), 1.0)
 
     def test_timed_out_build_is_censored_without_an_estimate(self):
         self.failures["m/cmdstan-build"] = "timeout"
@@ -832,6 +832,14 @@ class BenchmarkCatalogTests(unittest.TestCase):
         self.records[0]["gradients"].pop()
         with self.assertRaisesRegex(ValueError, "Incomplete paired"):
             self.render()
+
+    def test_raw_paired_rounds_must_be_an_integer(self):
+        # The TSV holds text, so only the raw record shows that "6" is not the count 6.
+        for value in ("6", 6.0, True):
+            self.records[0]["row"]["paired_rounds"] = value
+            self.rows[0]["paired_rounds"] = str(value)
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "paired_rounds"):
+                self.render()
 
     def test_failed_ordinary_build_preserves_gradients_and_stanli_estimate(self):
         self.records[0]["status"] = "failed"
@@ -1453,19 +1461,19 @@ class LoadedModelTests(RerunFixture):
         self.assertEqual(output.getvalue(), "\n")
 
     def test_round_spread_takes_the_noisier_engine_and_skips_unmeasured_records(self):
-        from tools.loaded_models import record_spread, round_spreads
+        from tools.loaded_models import record_ratio, round_ratios
         # Rate_4_model's published Stanli rounds in the 0.37.0 corpus run.
         rate4 = set_rounds(copy.deepcopy(self.records[0]), [178, 190, 190, 176, 183, 137], [700] * 6)
-        self.assertAlmostEqual(record_spread(rate4), 190 / 137 - 1)
-        self.assertGreater(record_spread(rate4), 0.25)
+        self.assertAlmostEqual(record_ratio(rate4), 190 / 137)
+        self.assertGreater(record_ratio(rate4), 1.25)
         cmdstan = set_rounds(copy.deepcopy(self.records[0]), [350] * 6, [700] * 5 + [1050])
-        self.assertEqual(round_spreads(cmdstan["gradients"]), dict(stanli=0.0, cmdstan=0.5))
-        self.assertEqual(record_spread(cmdstan), 0.5)
-        self.assertEqual(record_spread(set_rounds(copy.deepcopy(self.records[0]), *QUIET)), 0.0)
-        self.assertIsNone(record_spread(self.records[1]))
+        self.assertEqual(round_ratios(cmdstan["gradients"]), dict(stanli=1.0, cmdstan=1.5))
+        self.assertEqual(record_ratio(cmdstan), 1.5)
+        self.assertEqual(record_ratio(set_rounds(copy.deepcopy(self.records[0]), *QUIET)), 1.0)
+        self.assertIsNone(record_ratio(self.records[1]))
         one_round = copy.deepcopy(self.records[0])
         one_round["gradients"] = one_round["gradients"][:1]
-        self.assertIsNone(record_spread(one_round))
+        self.assertIsNone(record_ratio(one_round))
 
     def test_a_null_load_is_no_evidence_but_a_malformed_load_is_an_error(self):
         from tools.loaded_models import measurement_loads
@@ -1473,7 +1481,7 @@ class LoadedModelTests(RerunFixture):
                   json.dumps(dict(id=1, phase="good/gradient/0/cmdstan", load_average=[7.0, 1.0, 1.0]))]
         self.assertEqual(measurement_loads(events[0], {"good"}), {})
         self.assertEqual(measurement_loads("\n".join(events), {"good"}), {"good": 7.0})
-        for load in ([], ["7"], "7", 7.0):
+        for load in ([], ["7"], "7", 7.0, [float("nan")], [float("inf")], [float("-inf")], [-0.5]):
             bad = json.dumps(dict(id=0, phase="good/gradient/0/stanli", load_average=load))
             with self.subTest(load=load), self.assertRaisesRegex(ValueError, "load"):
                 measurement_loads(bad, {"good"})
@@ -1495,17 +1503,22 @@ class LoadedModelTests(RerunFixture):
             self.publish(primary, [self.rerun("rerun2", ["failed"], {"failed": None})])
 
     def test_spread_counts_whenever_every_round_was_summarized(self):
-        from tools.loaded_models import record_spread
+        from tools.loaded_models import record_ratio
         noisy = set_rounds(copy.deepcopy(self.records[0]), *NOISY)
         failed_later = dict(copy.deepcopy(noisy), status="failed")
         failed_later["row"]["note"] = "cmdstan build failed"
-        self.assertAlmostEqual(record_spread(failed_later), 0.5 / 0.35 - 1)
+        self.assertAlmostEqual(record_ratio(failed_later), 0.5 / 0.35)
         unsummarized = copy.deepcopy(failed_later)
         del unsummarized["row"]["paired_rounds"]
-        self.assertIsNone(record_spread(unsummarized))
+        self.assertIsNone(record_ratio(unsummarized))
         partial = copy.deepcopy(failed_later)
         partial["gradients"] = partial["gradients"][:3]
-        self.assertIsNone(record_spread(partial))
+        self.assertIsNone(record_ratio(partial))
+        for value in ("6", 6.0, True):
+            invalid = copy.deepcopy(failed_later)
+            invalid["row"]["paired_rounds"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "paired_rounds"):
+                record_ratio(invalid)
         from tools.loaded_models import main
         self.records[0]["status"] = "failed"
         primary = self.primary({"good": 4.0, "failed": 4.0}, rounds={"good": NOISY})
@@ -1515,19 +1528,19 @@ class LoadedModelTests(RerunFixture):
         self.assertEqual(output.getvalue(), "good\n")
 
     def test_round_spread_rejects_zero_and_non_finite_timings(self):
-        from tools.loaded_models import record_spread
+        from tools.loaded_models import record_ratio
         for field, value in (("elapsed_ns", 0), ("elapsed_ns", float("nan")), ("iterations", 0),
                              ("elapsed_ns", float("inf")), ("elapsed_ns", -1)):
             record = set_rounds(copy.deepcopy(self.records[0]), *NOISY)
             record["gradients"][2]["cmdstan"]["points"][0][field] = value
             with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "timing"):
-                record_spread(record)
+                record_ratio(record)
 
     def test_a_spread_of_exactly_the_threshold_is_not_flagged(self):
         from harnesses.corpus_bench import spread_warning
-        from tools.loaded_models import main, record_spread
+        from tools.loaded_models import main, record_ratio
         boundary = ([400] * 5 + [500], [700] * 6)
-        self.assertEqual(record_spread(set_rounds(copy.deepcopy(self.records[0]), *boundary)), 0.25)
+        self.assertEqual(record_ratio(set_rounds(copy.deepcopy(self.records[0]), *boundary)), 1.25)
         self.assertIsNone(spread_warning("good", set_rounds(copy.deepcopy(self.records[0]), *boundary)))
         primary = self.primary({"good": 4.0, "failed": 4.0}, rounds={"good": boundary})
         output = io.StringIO()
@@ -1536,6 +1549,23 @@ class LoadedModelTests(RerunFixture):
         self.assertEqual(output.getvalue(), "\n")
         with self.assertRaisesRegex(ValueError, "round spread threshold 0.25"):
             self.publish(primary, [self.rerun("rerun1", ["good"], {})])
+
+    def test_a_ratio_equal_to_one_plus_the_threshold_is_not_flagged(self):
+        # 110 / 100 - 1 is slightly more than 0.1 in floating point, but 110 / 100 equals 1 + 0.1.
+        from harnesses.corpus_bench import spread_warning
+        from tools.loaded_models import disagree, main, record_ratio
+        boundary = ([100] * 5 + [110], [700] * 6)
+        self.assertGreater(110 / 100 - 1, 0.1)
+        self.assertEqual(record_ratio(set_rounds(copy.deepcopy(self.records[0]), *boundary)), 1.1)
+        self.assertFalse(disagree(1.1, 0.1))
+        self.assertTrue(disagree(1.1000000000000003, 0.1))
+        self.assertIsNone(spread_warning("good", set_rounds(copy.deepcopy(self.records[0]), *boundary),
+                                         max_spread=0.1))
+        primary = self.primary({"good": 4.0, "failed": 4.0}, rounds={"good": boundary})
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            main([str(primary), "--max-spread", "0.1"])
+        self.assertEqual(output.getvalue(), "\n")
 
     def test_both_clis_reject_a_threshold_that_is_not_a_positive_finite_number(self):
         from tools.loaded_models import main as select

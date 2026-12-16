@@ -152,6 +152,10 @@ def _trial_points(model, trial, config):
 def _catalog_pairs(model, record, row, config):
     """Validate the raw paired oracle and recompute every published statistic."""
     rounds = config["rounds"]
+    raw_rounds = record["row"].get("paired_rounds")
+    if raw_rounds is not None and type(raw_rounds) is not int:
+        # tools/loaded_models.py reads the raw count; a string there would hide the round spread.
+        raise ValueError(f"Invalid raw paired_rounds for {model}: {raw_rounds!r}")
     values = {key: _catalog_number(row, key) for key in GRADIENT_FIELDS}
     measured = any(value is not None for value in values.values())
     pairs = record["gradients"]

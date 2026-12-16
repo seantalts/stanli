@@ -44,8 +44,9 @@ def measurement_loads(events, models):
         load = event.get("load_average")
         if load is None:  # the platform records no load average
             continue
-        if not isinstance(load, list) or not load or type(load[0]) not in (int, float):
-            raise ValueError(f"No load average recorded for event {event.get('id')}")
+        if (not isinstance(load, list) or not load or type(load[0]) not in (int, float)
+                or not math.isfinite(load[0]) or load[0] < 0):
+            raise ValueError(f"Invalid load average recorded for event {event.get('id')}: {load!r}")
         model = match["model"]
         loads[model] = max(loads.get(model, load[0]), load[0])
     return loads
@@ -67,45 +68,59 @@ def _round_ns(result, kept):
     return statistics.fmean(times)
 
 
-def round_spreads(pairs):
-    """For each engine, the slowest round's time over the fastest round's, minus one."""
+def round_ratios(pairs):
+    """For each engine, the slowest round's time over the fastest round's."""
     if len(pairs) < 2 or not pairs[0]["kept_points"]:
         return None
-    spreads = {}
+    ratios = {}
     for engine in ENGINES:
         times = [_round_ns(pair[engine], pair["kept_points"]) for pair in pairs]
-        spreads[engine] = max(times) / min(times) - 1
-    return spreads
+        ratios[engine] = max(times) / min(times)
+    return ratios
 
 
-def record_spread(record):
-    """The larger of the two engines' round spreads, or None without two summarized rounds.
+def record_ratio(record):
+    """The larger of the two engines' round ratios, or None without two summarized rounds.
 
     The harness writes paired_rounds into the row only after every round passed,
-    so a record whose later steps failed still has a spread.
+    so a record whose later steps failed still has a ratio.
     """
     pairs = record.get("gradients") or []
-    if (record.get("row") or {}).get("paired_rounds") != len(pairs):
+    rounds = (record.get("row") or {}).get("paired_rounds")
+    if rounds is None:
         return None
-    spreads = round_spreads(pairs)
-    return None if spreads is None else max(spreads.values())
+    if type(rounds) is not int:
+        raise ValueError(f"Invalid paired_rounds for {record.get('model')}: {rounds!r}")
+    if rounds != len(pairs):
+        return None
+    ratios = round_ratios(pairs)
+    return None if ratios is None else max(ratios.values())
 
 
-def measurement_spreads(records, models):
-    """The round spread of each listed model that has one."""
-    spreads = {}
+def disagree(ratio, max_spread):
+    """Whether the slowest round took more than 1 + max_spread times as long as the fastest.
+
+    The ratio is compared directly: subtracting one from it would turn 110 / 100
+    into slightly more than 0.1 and flag a spread that equals the threshold.
+    """
+    return ratio > 1 + max_spread
+
+
+def measurement_ratios(records, models):
+    """The round ratio of each listed model that has one."""
+    ratios = {}
     for record in records:
-        spread = record_spread(record) if record["model"] in models else None
-        if spread is not None:
-            spreads[record["model"]] = spread
-    return spreads
+        ratio = record_ratio(record) if record["model"] in models else None
+        if ratio is not None:
+            ratios[record["model"]] = ratio
+    return ratios
 
 
-def flagged(loads, max_load, spreads=None, max_spread=None):
+def flagged(loads, max_load, ratios=None, max_spread=None):
     """Models above the load threshold, and above the spread threshold if one is given."""
     models = above(loads, max_load)
     if max_spread is not None:
-        models |= {model for model, spread in spreads.items() if spread > max_spread}
+        models |= {model for model, ratio in ratios.items() if disagree(ratio, max_spread)}
     return models
 
 
@@ -139,25 +154,25 @@ def plan_substitutions(primary, primary_events, reruns, max_load, max_spread=Non
     """
     inputs = primary["identity"]["inputs"]
     loads = measurement_loads(primary_events, inputs)
-    spreads = measurement_spreads(primary_records, inputs) if max_spread is not None else {}
+    ratios = measurement_ratios(primary_records, inputs) if max_spread is not None else {}
     suppliers = {model: primary["run_id"] for model in inputs}
     for index, (manifest, events, records) in enumerate(reruns):
         check_rerun_identity(primary, manifest)
-        wanted, current = set(manifest["identity"]["inputs"]), flagged(loads, max_load, spreads, max_spread)
+        wanted, current = set(manifest["identity"]["inputs"]), flagged(loads, max_load, ratios, max_spread)
         if (index == 0 and wanted != current) or not wanted <= current:
             raise ValueError(
                 f"Rerun {manifest['run_id']} must contain exactly the models "
                 f"{describe(max_load, max_spread)}"
                 + (" in the primary run" if index == 0 else " in the run that supplies them"))
         rerun_loads = measurement_loads(events, wanted)
-        rerun_spreads = measurement_spreads(records, wanted) if max_spread is not None else {}
+        rerun_ratios = measurement_ratios(records, wanted) if max_spread is not None else {}
         for model in wanted:
             suppliers[model] = manifest["run_id"]
             loads[model] = rerun_loads.get(model, 0.0)
-            spreads.pop(model, None)
-            if model in rerun_spreads:
-                spreads[model] = rerun_spreads[model]
-    return suppliers, sorted(model for model in flagged(loads, max_load, spreads, max_spread)
+            ratios.pop(model, None)
+            if model in rerun_ratios:
+                ratios[model] = rerun_ratios[model]
+    return suppliers, sorted(model for model in flagged(loads, max_load, ratios, max_spread)
                              if suppliers[model] != primary["run_id"])
 
 
@@ -183,14 +198,14 @@ def main(argv=None):
     inputs = json.loads((run / "manifest.json").read_text())["identity"]["inputs"]
     loads = measurement_loads((run / "events.jsonl").read_text(), inputs)
     records = [json.loads(path.read_text()) for path in sorted(run.glob("*.result.json"))]
-    spreads = measurement_spreads(records, inputs)
+    ratios = measurement_ratios(records, inputs)
     loaded = above(loads, args.max_load)
-    spread = {model for model, value in spreads.items() if value > args.max_spread}
+    spread = {model for model, ratio in ratios.items() if disagree(ratio, args.max_spread)}
     print(",".join(sorted(loaded | spread)))
     report = (f"{len(loaded)} of {len(inputs)} models measured above load {args.max_load:g}; " if loads
               else "No load average was recorded, so only the round spread counts; ")
     print(report + f"{len(spread)} with a round spread above {args.max_spread:.0%}"
-          + "".join(f"\n  {model}: rounds differ by {spreads[model]:.0%}" for model in sorted(spread)),
+          + "".join(f"\n  {model}: rounds differ by {ratios[model] - 1:.0%}" for model in sorted(spread)),
           file=sys.stderr)
 
 
