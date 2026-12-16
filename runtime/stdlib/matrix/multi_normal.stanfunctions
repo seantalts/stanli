@@ -7,12 +7,16 @@
 // (common/symmetric_lower.stanfunctions) reads Sigma as the LDLT does, from
 // its lower triangle, and gives both triangles Stan Math's partials.
 //
-// The quadratic form is the sum of squares of z = L^-1 (y - mu). When that
-// is infinite, which an infinite y allows, Stan Math's
-// dot(y - mu, Sigma^-1 (y - mu)) can be NaN instead: its terms can be
-// infinities of both signs. So in that case the form is recomputed in
-// Stan Math's form, dot(y - mu, L'^-1 z), which gives the log density the
-// same class (-inf or NaN). A finite form never takes that branch.
+// The quadratic form is the sum of squares of z = L^-1 (y - mu). An
+// infinite y can make it disagree in class with Stan Math's
+// dot(y - mu, Sigma^-1 (y - mu)), whose terms can be infinities of both
+// signs. When the sum of squares is +inf, Stan Math's result can be NaN,
+// so the form is recomputed as dot(y - mu, L'^-1 z). When the solve for z
+// meets inf - inf, the sum of squares is NaN and nothing computed from z
+// can do better, while Stan Math's result can be +inf. So the form is then
+// recomputed from y - mu, as dot(y - mu, chol2inv(L) (y - mu)). Either
+// way the log density gets the same class as Stan Math's (-inf or NaN). A
+// finite form takes neither branch.
 //
 // A call with one y and one mu runs a C++ kernel instead
 // (runtime/kernels/matrix_fns.cpp), which ran faster than this form on the
@@ -53,6 +57,8 @@ real multi_normal_lpdf(array[] vector y, vector mu, matrix Sigma) {
   real q = sum(columns_dot_self(z));
   if (is_inf(q))
     q = sum(columns_dot_product(diff, mdivide_right_tri_low(z', L)'));
+  else if (is_nan(q))
+    q = sum(columns_dot_product(diff, chol2inv(L) * diff));
   lp -= 0.5 * q;
   return lp;
 }
@@ -94,6 +100,8 @@ real multi_normal_lpdf(vector y, array[] vector mu, matrix Sigma) {
   real q = sum(columns_dot_self(z));
   if (is_inf(q))
     q = sum(columns_dot_product(diff, mdivide_right_tri_low(z', L)'));
+  else if (is_nan(q))
+    q = sum(columns_dot_product(diff, chol2inv(L) * diff));
   lp -= 0.5 * q;
   return lp;
 }
@@ -136,6 +144,8 @@ real multi_normal_lpdf(array[] vector y, array[] vector mu, matrix Sigma) {
   real q = sum(columns_dot_self(z));
   if (is_inf(q))
     q = sum(columns_dot_product(diff, mdivide_right_tri_low(z', L)'));
+  else if (is_nan(q))
+    q = sum(columns_dot_product(diff, chol2inv(L) * diff));
   lp -= 0.5 * q;
   return lp;
 }

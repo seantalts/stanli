@@ -7,8 +7,18 @@
 // would change the value: when the two triangles differ by less than
 // check_symmetric's tolerance, their average can be indefinite where the
 // lower triangle is not, and a + a' overflows for entries near 1e308.
+// The pullback keeps each diagonal adjoint as it is and halves the
+// off-diagonal adjoints before adding them, because dy + dy' can overflow
+// too: an adjoint near -1e308 on the diagonal would double to -inf.
 matrix symmetric_lower_vjp(matrix a, matrix y, matrix dy) {
-  return 0.5 * (dy + dy');
+  int K = rows(dy);
+  matrix[K, K] g = dy;
+  for (j in 2:K)
+    for (i in 1:(j - 1)) {
+      g[i, j] = 0.5 * dy[i, j] + 0.5 * dy[j, i];
+      g[j, i] = g[i, j];
+    }
+  return g;
 }
 
 @vjp(symmetric_lower_vjp)

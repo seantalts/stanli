@@ -1469,6 +1469,12 @@ void mv_overloads() {
             every_mask(tag + " Sigma 1e308", family,
                        args(MatD::Zero(1, 2), 4.5, MatD::Zero(1, 2),
                             MatD::Constant(1, 1, 1e308)));
+            // Six zero observations at Sigma = 3e-308 give Sigma an adjoint
+            // near -1e308, which dy + dy' in symmetric_lower's pullback
+            // would double to -inf.
+            every_mask(tag + " Sigma 3e-308", family,
+                       args(MatD::Zero(1, 6), 4.5, MatD::Zero(1, 6),
+                            MatD::Constant(1, 1, 3e-308)));
           } else {
             MatD upper = chol(spd(3));
             upper(0, 1) = 0.5;
@@ -1540,35 +1546,46 @@ void infinite_observations() {
       {"[inf, 1]", col(kInf, 1)},        {"[1, inf]", col(1, kInf)},
       {"[-inf, 1]", col(-kInf, 1)},      {"[inf, inf]", col(kInf, kInf)},
       {"[inf, -inf]", col(kInf, -kInf)}, {"two vectors", two}};
+  struct Case {
+    std::string yn, sn;
+    MatD y, sigma;
+  };
+  std::vector<Case> cases;
   for (const auto& [sn, sigma] : {std::pair<std::string, MatD>{"dense", dense},
                                   {"diagonal", diag},
                                   {"negative", neg},
                                   {"pivoting", piv}})
-    for (const auto& [yn, y] : ys)
-      for (int mask : {0, 1, 4, 7})
-        for (bool propto : {false, true}) {
-          const std::vector<Arg> args = {Y(y), V(VecD::Zero(2)), M(sigma)};
-          const std::string at = "multi_normal y " + yn + " Sigma " + sn +
-                                 " mask " + std::to_string(mask) +
-                                 (propto ? " propto" : "");
-          const Outcome want = run_stan_math(family, args, mask, propto);
-          ++compared;
-          for (const auto& [engine, o] :
-               {std::pair<const char*, Outcome>{
-                    "", run_stanli(family, args, mask, propto)},
-                {" interpreted", run_interp(family, args, mask, propto)}}) {
-            const bool same =
-                o.status == want.status &&
-                (o.lp == want.lp || (std::isnan(o.lp) && std::isnan(want.lp)));
-            if (!same) {
-              ++failures;
-              std::printf(
-                  "FAIL %s%s: got status %d lp %.17g, want status %d "
-                  "lp %.17g\n",
-                  at.c_str(), engine, o.status, o.lp, want.status, want.lp);
-            }
+    for (const auto& [yn, y] : ys) cases.push_back({yn, sn, y, sigma});
+  // Here the solve for z gives NaN, not +inf, and Stan Math gives -inf.
+  MatD sigma3(3, 3), y3(3, 1);
+  sigma3 << 11, -12, -9, -12, 19, 15, -9, 15, 18;
+  y3 << -kInf, -1, 1;
+  cases.push_back({"[-inf, -1, 1]", "3x3", y3, sigma3});
+  for (const auto& [yn, sn, y, sigma] : cases)
+    for (int mask : {0, 1, 4, 7})
+      for (bool propto : {false, true}) {
+        const std::vector<Arg> args = {Y(y), V(VecD::Zero(y.rows())), M(sigma)};
+        const std::string at = "multi_normal y " + yn + " Sigma " + sn +
+                               " mask " + std::to_string(mask) +
+                               (propto ? " propto" : "");
+        const Outcome want = run_stan_math(family, args, mask, propto);
+        ++compared;
+        for (const auto& [engine, o] :
+             {std::pair<const char*, Outcome>{
+                  "", run_stanli(family, args, mask, propto)},
+              {" interpreted", run_interp(family, args, mask, propto)}}) {
+          const bool same =
+              o.status == want.status &&
+              (o.lp == want.lp || (std::isnan(o.lp) && std::isnan(want.lp)));
+          if (!same) {
+            ++failures;
+            std::printf(
+                "FAIL %s%s: got status %d lp %.17g, want status %d "
+                "lp %.17g\n",
+                at.c_str(), engine, o.status, o.lp, want.status, want.lp);
           }
         }
+      }
 }
 
 // multi_normal_cholesky over an array, with L a plain matrix parameter at
