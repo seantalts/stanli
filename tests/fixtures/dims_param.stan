@@ -6,7 +6,9 @@
 // there), and transformed parameters and generated quantities write the
 // answers out. cholesky_factor_corr[3] has 3 unconstrained values but dims
 // {3, 3}; dims(vector[n]) is {n, 1} and dims(row_vector[n]) is {1, n}, as in
-// Stan Math.
+// Stan Math. N = 3 keeps every array extent apart from the others, so a
+// swapped axis changes an answer. dims_param_udf_o0 keeps a user function
+// as a call.
 functions {
   int shape_sum(vector x, matrix y, array[] vector z) {
     vector[3] unassigned;
@@ -56,14 +58,16 @@ model {
   array[2] int d_L2 = dims(L);
   int shapes = d_lm[1] + d_lm[2] + d_v2[1] + d_v2[2] + d_av2[1] + d_av2[2]
                + d_av2[3] + d_ar2[1] + d_ar2[2] + d_L2[1] + d_L2[2]
-               + size(dims(a)) + num_elements(lm) + shape_sum(v, m, av);
+               + size(dims(a)) + num_elements(lm) + shape_sum(v, m, av)
+               + dims(av[1])[1] * 10 + dims(m[1])[2] + size(dims(ar[1]))
+               + dims(ar[1])[1] + size(m[1]);
   lm = m;
   for (i in 1:dims(m)[1])
     for (j in 1:dims(m)[2])
       target += -0.5 * square(lm[i, j]);
   target += -0.5 * (square(a) + dot_self(v) + dot_self(r));
-  for (n in 1:size(av))
-    target += -0.5 * dot_self(av[n]);
+  for (x in av)
+    target += -0.5 * dot_self(x);
   target += -0.5 * dot_self(to_vector(to_array_1d(ar)));
   target += shapes;
 }
@@ -77,5 +81,8 @@ generated quantities {
   array[2] int g_L = dims(L);
   int g_a = size(dims(a));
   int g_sum = shape_sum(v, m, av);
+  array[2] int g_s1 = dims(av[2]);
+  array[2] int g_s2 = dims(m[:, 2]);
+  array[1] int g_s3 = dims(ar[2]);
   g = m;
 }
