@@ -69,6 +69,14 @@ void check_positive_finite_vector(string fn, string arg, vector x) {
   }
 }
 
+// Every element (check_positive of a vector).
+void check_positive_vector(string fn, string arg, vector x) {
+  for (i in 1:rows(x)) {
+    if (!(x[i] > 0))
+      reject(fn, ": ", arg, "[", i, "] is ", x[i], ", but must be positive!");
+  }
+}
+
 // check_cholesky_factor: no more columns than rows, at least one column,
 // lower triangular, and a positive diagonal.
 void check_cholesky_factor(string fn, string arg, matrix y) {

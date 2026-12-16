@@ -7,7 +7,6 @@ namespace stanli {
 using namespace dens;
 
 void register_fused_glm_gather_kernel();
-void register_dirichlet_kernel();
 
 namespace {
 
@@ -45,7 +44,6 @@ void register_stdlib_density_kernels() {
 void register_density_kernels() {
   register_fused_glm_gather_kernel();
   register_stdlib_density_kernels();
-  register_dirichlet_kernel();
   // Hand-written pure-double GLM kernels reusing density_bwd<N> so StanLIR AD
   // recognizes their saved-partials pullback by function pointer.
   Kernel bern_glm{bernoulli_logit_glm_fwd, density_bwd<3>, density_scratch<3>,

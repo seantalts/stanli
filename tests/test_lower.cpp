@@ -7664,8 +7664,21 @@ int main() {
       acc += stan::math::dirichlet_lpdf<true>(th, alpha);
       acc.grad();
 
-      check(grad[0] == u0.adj() && grad[1] == u1.adj(),
-            "dirvec: gradients bitwise against the var path");
+      // runtime/stdlib/matrix/dirichlet.stanfunctions adds the terms in
+      // another order than Stan Math. Each gradient must be no farther than
+      // Stan Math's from the 50-digit (mpmath) value, 1 + alpha_k (3
+      // (digamma(sum(alpha)) - digamma(alpha_k)) + sum_t log(p[t, k])).
+      // Both are 6.4 ULP from it in g0 at c = 0 and 9.5 ULP in g1 at c = 1,
+      // where the 1 cancels most of the rest; the other two are within 1.
+      const double truth[2][2] = {
+          {-1.808125884091319161609205, 3.773634201102800227200962},
+          {3.185194572997942127990145, 0.3799442769132138893547635}};
+      for (int k = 0; k < 2; ++k) {
+        const double want = k == 0 ? u0.adj() : u1.adj();
+        expect_ulp("dirvec: g" + std::to_string(k), grad[k], truth[c][k], 10);
+        check(std::abs(grad[k] - truth[c][k]) <= std::abs(want - truth[c][k]),
+              "dirvec: g" + std::to_string(k) + " as close as Stan Math");
+      }
       const double tol = 8 * 2.220446049250313e-16 * std::abs(acc.val());
       check(std::abs(lp - acc.val()) <= tol, "dirvec: lp matches the var path");
     }
@@ -7752,9 +7765,25 @@ int main() {
       // -0.2, same point as truncvec grad[1], 80-digit mpmath truth
       // -0.22941584808564290: Stanli err -8.5632414977e-7 vs Stan Math
       // -8.5632414988e-7) each land within 4 ULP of Stan Math.
-      for (int i = 0; i < 9; ++i)
+      // The Dirichlet gradients g7 and g8 run the stdlib, which adds the
+      // terms in another order than Stan Math. They are held to the
+      // 50-digit (mpmath) value, the dirvec formula above: each must be no
+      // farther from it than Stan Math's. Stanli is 3.9, 0.1, 0.2 and 0.5
+      // ULP from it at (c, g) = (0, 7), (0, 8), (1, 7), (1, 8); Stan Math
+      // is 5.9, 0.1, 4.2 and 2.5.
+      const double dir_truth[2][2] = {
+          {-0.9948998086436455712, 3.497374846041137407},
+          {1.799905447113240475, 1.866507873037246307}};
+      for (int i = 0; i < 7; ++i)
         expect_ulp("shapes g" + std::to_string(i), grad[i], want[i],
                    (i == 0 || i == 1) ? 4 : 2);
+      for (int k = 0; k < 2; ++k) {
+        const std::string g = "shapes g" + std::to_string(7 + k);
+        const double t = dir_truth[c][k];
+        expect_ulp(g, grad[7 + k], t, 6);
+        check(std::abs(grad[7 + k] - t) <= std::abs(want[7 + k] - t),
+              g + " as close as Stan Math");
+      }
       const double tol = 8 * 2.220446049250313e-16 * std::abs(acc.val());
       check(std::abs(lp - acc.val()) <= tol, "shapes: lp matches the var path");
     }

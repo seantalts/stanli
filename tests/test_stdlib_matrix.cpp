@@ -68,7 +68,15 @@ enum Family {
   kOrderedLogistic,
   kOrderedProbit,
   kOrderedProbitScalar,  // ordered_probit(array[] int | real, array[] vector)
+  kDirichlet,            // (vector | vector)
+  kDirichletArrays,      // (array[] vector | array[] vector)
+  kDirichletArrayTheta,  // (array[] vector | vector)
+  kDirichletArrayAlpha,  // (vector | array[] vector)
+  kDirichletRows,        // (array[] row_vector | row_vector)
 };
+bool is_dirichlet(int family) {
+  return family >= kDirichlet && family <= kDirichletRows;
+}
 constexpr int kSlots = 4;
 
 // The other overloads of kMultiStudentT, kMultiStudentTChol,
@@ -76,7 +84,7 @@ constexpr int kSlots = 4;
 // families above in gen_stdlib_matrix_fixture.py's order: for each family, y's
 // type, then mu's, over kMvTypes, skipping (V, V). V vector, W row vector, Y
 // array of vectors, Z array of row vectors.
-constexpr int kFirstOverload = kOrderedProbitScalar + 1;
+constexpr int kFirstOverload = kDirichletRows + 1;
 constexpr char kMvTypes[] = "VWYZ";
 constexpr int kOverloadsPerFamily = 15;
 
@@ -377,7 +385,8 @@ void bind_mv(const Arg& a, bool active, std::vector<var>* vars, F&& f) {
 template <typename F>
 void bind(const Arg& a, bool active, std::vector<var>* vars, F&& f) {
   if (a.type == 'A') return f(a.a);
-  if (a.type == 'Y') return bind_mv(a, active, vars, f);
+  if (a.type == 'W' || a.type == 'Y' || a.type == 'Z')
+    return bind_mv(a, active, vars, f);
   if (a.type == 'R') return bind_real(a, active, vars, f);
   if (a.type == 'V') return bind_vector(a.v, active, vars, f);
   bind_matrix(a, active, vars, f);
@@ -424,6 +433,12 @@ var call(int family, const T&... x) {
       if (family == kCategorical) return sm::categorical_lpmf<P>(a, b);
       if (family == kCategoricalLogit)
         return sm::categorical_logit_lpmf<P>(a, b);
+    }
+    // A row vector or an array of them binds as a column vector or an
+    // array of column vectors (bind_mv).
+    if constexpr ((kind<A>() == 'V' || kind<A>() == 'Y') &&
+                  (kind<B>() == 'V' || kind<B>() == 'Y')) {
+      if (is_dirichlet(family)) return sm::dirichlet_lpdf<P>(a, b);
     }
     if constexpr (kind<A>() == 'M' && kind<B>() == 'R') {
       if (family == kLkjCorr) return sm::lkj_corr_lpdf<P>(a, b);
@@ -614,7 +629,12 @@ const char* kNames[] = {"",
                         "categorical_logit",
                         "ordered_logistic",
                         "ordered_probit",
-                        "ordered_probit (real location)"};
+                        "ordered_probit (real location)",
+                        "dirichlet",
+                        "dirichlet (arrays)",
+                        "dirichlet (array theta)",
+                        "dirichlet (array alpha)",
+                        "dirichlet (row vectors)"};
 
 int compared = 0;
 int propto_lp_diff_checked = 0;
@@ -744,7 +764,8 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
         if (a.type == 'R') {
           a.r += 0.37;
         } else if (a.type == 'V' || a.type == 'W') {
-          if ((family == kMultinomial || family == kCategorical) &&
+          if ((family == kMultinomial || family == kCategorical ||
+               (is_dirichlet(family) && k == 0)) &&
               a.v.size() > 0) {
             a.v = 0.9 * a.v +
                   VecD::Constant(a.v.size(), 0.1 / double(a.v.size()));
@@ -768,6 +789,11 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
           } else {
             a.m = 1.07 * a.m;
           }
+        } else if ((a.type == 'Y' || a.type == 'Z') && is_dirichlet(family) &&
+                   k == 0 && a.m.rows() > 0) {
+          // Simplex columns stay simplexes.
+          a.m = 0.9 * a.m + MatD::Constant(a.m.rows(), a.m.cols(),
+                                           0.1 / double(a.m.rows()));
         } else if (a.type == 'Y' || a.type == 'Z') {
           a.m = 1.07 * a.m + MatD::Constant(a.m.rows(), a.m.cols(), 0.05);
         }
@@ -1452,6 +1478,96 @@ void ordered_one_cutpoint_vector() {
   }
 }
 
+// dirichlet over vectors, arrays of vectors and (one overload) row vectors.
+void dirichlets() {
+  VecD simplex3(3);
+  simplex3 << 0.2, 0.3, 0.5;
+  VecD alpha3(3);
+  alpha3 << 1.5, 0.7, 3.2;
+  MatD simplexes(3, 2);
+  simplexes << 0.2, 0.6, 0.3, 0.1, 0.5, 0.3;
+  MatD alphas(3, 2);
+  alphas << 1.5, 0.4, 0.7, 2.5, 3.2, 1.1;
+  every_mask("K=3", kDirichlet, {V(simplex3), V(alpha3)});
+  every_mask("K=1", kDirichlet, {V(VecD::Ones(1)), V(VecD::Constant(1, 2.5))});
+  every_mask("two pairs", kDirichletArrays, {Y(simplexes), Y(alphas)});
+  every_mask("one alpha", kDirichletArrayTheta, {Y(simplexes), V(alpha3)});
+  every_mask("one theta", kDirichletArrayAlpha, {V(simplex3), Y(alphas)});
+  every_mask("row vectors", kDirichletRows, {Z(simplexes), W(alpha3)});
+  // Every alpha below 0.1 takes the stdlib's other form of the alpha terms
+  // (dirichlet_log_normalizer): the largest element last, then tied.
+  VecD small3(3);
+  small3 << 0.04, 0.005, 0.09;
+  VecD tied3(3);
+  tied3 << 0.03, 0.03, 0.02;
+  MatD smalls(3, 2);
+  smalls << 0.04, 0.02, 0.005, 0.07, 0.09, 0.01;
+  every_mask("alpha below 0.1", kDirichlet, {V(simplex3), V(small3)});
+  every_mask("alpha below 0.1, tied", kDirichlet, {V(simplex3), V(tied3)});
+  every_mask("two pairs, alpha below 0.1", kDirichletArrays,
+             {Y(simplexes), Y(smalls)});
+  every_mask("one alpha below 0.1", kDirichletArrayTheta,
+             {Y(simplexes), V(small3)});
+  VecD zero_alpha = alpha3;
+  zero_alpha(1) = 0;
+  errors("alpha 0", kDirichlet, {V(simplex3), V(zero_alpha)});
+  VecD bad_sum(3);
+  bad_sum << 0.2, 0.3, 0.4;
+  errors("bad sum", kDirichlet, {V(bad_sum), V(alpha3)});
+  shape_errors("sizes", kDirichlet, {V(simplex3), V(alpha3.head(2))});
+  shape_errors("empty", kDirichlet, {V(VecD(0)), V(VecD(0))});
+  MatD bad_alphas = alphas;
+  bad_alphas(2, 1) = -1;
+  errors("second alpha negative", kDirichletArrays,
+         {Y(simplexes), Y(bad_alphas)});
+}
+
+// dirichlet with arrays of two and three vectors. Stan Math reads past the
+// end of the shorter array, so it cannot be the oracle; stanli rejects the
+// call with the message of the C++ kernel that the stdlib replaced.
+void dirichlet_array_sizes() {
+  MatD simplexes(3, 2);
+  simplexes << 0.2, 0.6, 0.3, 0.1, 0.5, 0.3;
+  const Outcome got = run_stanli(kDirichletArrays,
+                                 {Y(simplexes), Y(MatD::Ones(3, 3))}, 0, false);
+  ++compared;
+  const std::string want =
+      "dirichlet_lpdf: inconsistent sizes of probabilities and prior sample "
+      "sizes";
+  if (got.status != 2 || got.message != want) {
+    ++failures;
+    std::printf("FAIL dirichlet array sizes: got status %d \"%s\"\n",
+                got.status, got.message.c_str());
+  }
+}
+
+// One alpha tiny and the other much smaller still. Stan Math's gradient in
+// alpha[1], digamma(sum(alpha)) - digamma(alpha[1]) + log(theta[1]),
+// subtracts two numbers near -2.9e9 and is 1.4e-8 off in relative terms, so
+// it cannot be the oracle; the 50-digit (mpmath) values can.
+void dirichlet_extreme_alpha() {
+  VecD theta(2), alpha(2);
+  theta << 0.25, 0.75;
+  alpha << 3.5e-10, 3.2e-19;
+  const Outcome got =
+      run_stanli(kDirichlet, {V(theta), V(alpha)}, 3, false);
+  ++compared;
+  // point() puts each vector's values first, then one real: alpha's
+  // gradient is at 3 and 4.
+  const double truth[2] = {1.225950534450955013633428,
+                           3124999997142857316.577732};
+  for (int k = 0; k < 2; ++k) {
+    const double g = got.status == 0 ? got.grad[3 + k] : kNaN;
+    const double err = std::fabs(g - truth[k]) / std::fabs(truth[k]);
+    if (!(err <= 4 * 2.220446049250313e-16)) {
+      ++failures;
+      std::printf("FAIL dirichlet extreme alpha: d/d alpha[%d] got %.17g "
+                  "want %.17g\n",
+                  k + 1, g, truth[k]);
+    }
+  }
+}
+
 void multi_student_ts() {
   for (int family : {kMultiStudentT, kMultiStudentTChol}) {
     const auto sig = [&](int k) {
@@ -2005,6 +2121,7 @@ int main(int argc, char** argv) {
   multinomials();
   categoricals();
   ordereds();
+  dirichlets();
   lkjs();
   multi_gps();
   if (g_shard_index == 0) user_fatal_error();
@@ -2013,6 +2130,8 @@ int main(int argc, char** argv) {
   if (g_shard_index == 0) upper_triangle_gradient();
   if (g_shard_index == 0) categorical_zero_probability();
   if (g_shard_index == 0) ordered_one_cutpoint_vector();
+  if (g_shard_index == 0) dirichlet_array_sizes();
+  if (g_shard_index == 0) dirichlet_extreme_alpha();
   if (g_shard_index == 0) runtime_counts();
   if (propto_lp_diff_checked == 0) {
     ++failures;

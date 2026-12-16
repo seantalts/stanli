@@ -39,8 +39,8 @@ DATA = OUT.with_suffix(".json")
 def overloads_out(name):
     return OUT.with_name(f"stdlib_matrix_overloads_{name}.stan")
 
-# name, argument types (M matrix, V vector, R real, A int array, Y array of
-# vectors). test_stdlib_matrix.cpp numbers the families in this order.
+# name, argument types (M matrix, V vector, R real, A int array, W row
+# vector, Y array of vectors, Z array of row vectors). test_stdlib_matrix.cpp numbers the families in this order.
 FAMILIES = [
     ("wishart", "MRM"),
     ("inv_wishart", "MRM"),
@@ -64,6 +64,11 @@ FAMILIES = [
     ("ordered_logistic", "AVY"),
     ("ordered_probit", "AVY"),
     ("ordered_probit", "ARY"),
+    ("dirichlet", "VV"),
+    ("dirichlet", "YY"),
+    ("dirichlet", "YV"),
+    ("dirichlet", "VY"),
+    ("dirichlet", "ZW"),
 ]
 # The other overloads, in this order: for each family, y's type, then mu's,
 # over MV_TYPES, skipping (V, V). V vector, W row vector, Y array of

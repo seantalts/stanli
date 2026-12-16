@@ -658,4 +658,84 @@ model {
     target += ordered_probit_lpmf(a1_d | r2_p, cols_of(m3_p));
   else if (family == 22 && mask == 3 && propto == 1)
     target += ordered_probit_lupmf(a1_d | r2_p, cols_of(m3_p));
+  else if (family == 23 && mask == 0 && propto == 0)
+    target += dirichlet_lpdf(v1_d | v2_d);
+  else if (family == 23 && mask == 0 && propto == 1)
+    target += dirichlet_lupdf(v1_d | v2_d);
+  else if (family == 23 && mask == 1 && propto == 0)
+    target += dirichlet_lpdf(v1_p | v2_d);
+  else if (family == 23 && mask == 1 && propto == 1)
+    target += dirichlet_lupdf(v1_p | v2_d);
+  else if (family == 23 && mask == 2 && propto == 0)
+    target += dirichlet_lpdf(v1_d | v2_p);
+  else if (family == 23 && mask == 2 && propto == 1)
+    target += dirichlet_lupdf(v1_d | v2_p);
+  else if (family == 23 && mask == 3 && propto == 0)
+    target += dirichlet_lpdf(v1_p | v2_p);
+  else if (family == 23 && mask == 3 && propto == 1)
+    target += dirichlet_lupdf(v1_p | v2_p);
+  else if (family == 24 && mask == 0 && propto == 0)
+    target += dirichlet_lpdf(cols_of(m1_d) | cols_of(m2_d));
+  else if (family == 24 && mask == 0 && propto == 1)
+    target += dirichlet_lupdf(cols_of(m1_d) | cols_of(m2_d));
+  else if (family == 24 && mask == 1 && propto == 0)
+    target += dirichlet_lpdf(cols_of(m1_p) | cols_of(m2_d));
+  else if (family == 24 && mask == 1 && propto == 1)
+    target += dirichlet_lupdf(cols_of(m1_p) | cols_of(m2_d));
+  else if (family == 24 && mask == 2 && propto == 0)
+    target += dirichlet_lpdf(cols_of(m1_d) | cols_of(m2_p));
+  else if (family == 24 && mask == 2 && propto == 1)
+    target += dirichlet_lupdf(cols_of(m1_d) | cols_of(m2_p));
+  else if (family == 24 && mask == 3 && propto == 0)
+    target += dirichlet_lpdf(cols_of(m1_p) | cols_of(m2_p));
+  else if (family == 24 && mask == 3 && propto == 1)
+    target += dirichlet_lupdf(cols_of(m1_p) | cols_of(m2_p));
+  else if (family == 25 && mask == 0 && propto == 0)
+    target += dirichlet_lpdf(cols_of(m1_d) | v2_d);
+  else if (family == 25 && mask == 0 && propto == 1)
+    target += dirichlet_lupdf(cols_of(m1_d) | v2_d);
+  else if (family == 25 && mask == 1 && propto == 0)
+    target += dirichlet_lpdf(cols_of(m1_p) | v2_d);
+  else if (family == 25 && mask == 1 && propto == 1)
+    target += dirichlet_lupdf(cols_of(m1_p) | v2_d);
+  else if (family == 25 && mask == 2 && propto == 0)
+    target += dirichlet_lpdf(cols_of(m1_d) | v2_p);
+  else if (family == 25 && mask == 2 && propto == 1)
+    target += dirichlet_lupdf(cols_of(m1_d) | v2_p);
+  else if (family == 25 && mask == 3 && propto == 0)
+    target += dirichlet_lpdf(cols_of(m1_p) | v2_p);
+  else if (family == 25 && mask == 3 && propto == 1)
+    target += dirichlet_lupdf(cols_of(m1_p) | v2_p);
+  else if (family == 26 && mask == 0 && propto == 0)
+    target += dirichlet_lpdf(v1_d | cols_of(m2_d));
+  else if (family == 26 && mask == 0 && propto == 1)
+    target += dirichlet_lupdf(v1_d | cols_of(m2_d));
+  else if (family == 26 && mask == 1 && propto == 0)
+    target += dirichlet_lpdf(v1_p | cols_of(m2_d));
+  else if (family == 26 && mask == 1 && propto == 1)
+    target += dirichlet_lupdf(v1_p | cols_of(m2_d));
+  else if (family == 26 && mask == 2 && propto == 0)
+    target += dirichlet_lpdf(v1_d | cols_of(m2_p));
+  else if (family == 26 && mask == 2 && propto == 1)
+    target += dirichlet_lupdf(v1_d | cols_of(m2_p));
+  else if (family == 26 && mask == 3 && propto == 0)
+    target += dirichlet_lpdf(v1_p | cols_of(m2_p));
+  else if (family == 26 && mask == 3 && propto == 1)
+    target += dirichlet_lupdf(v1_p | cols_of(m2_p));
+  else if (family == 27 && mask == 0 && propto == 0)
+    target += dirichlet_lpdf(rows_of(m1_d) | v2_d');
+  else if (family == 27 && mask == 0 && propto == 1)
+    target += dirichlet_lupdf(rows_of(m1_d) | v2_d');
+  else if (family == 27 && mask == 1 && propto == 0)
+    target += dirichlet_lpdf(rows_of(m1_p) | v2_d');
+  else if (family == 27 && mask == 1 && propto == 1)
+    target += dirichlet_lupdf(rows_of(m1_p) | v2_d');
+  else if (family == 27 && mask == 2 && propto == 0)
+    target += dirichlet_lpdf(rows_of(m1_d) | v2_p');
+  else if (family == 27 && mask == 2 && propto == 1)
+    target += dirichlet_lupdf(rows_of(m1_d) | v2_p');
+  else if (family == 27 && mask == 3 && propto == 0)
+    target += dirichlet_lpdf(rows_of(m1_p) | v2_p');
+  else if (family == 27 && mask == 3 && propto == 1)
+    target += dirichlet_lupdf(rows_of(m1_p) | v2_p');
 }

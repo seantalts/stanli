@@ -58,340 +58,340 @@ parameters {
   real r4_p;
 }
 model {
-  if (family == 83 && mask == 0 && propto == 0)
+  if (family == 88 && mask == 0 && propto == 0)
     target += multi_normal_cholesky_lpdf(v1_d | v2_d', m3_d);
-  else if (family == 83 && mask == 0 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d | v2_d', m3_d);
-  else if (family == 83 && mask == 1 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_p | v2_d', m3_d);
-  else if (family == 83 && mask == 1 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_p | v2_d', m3_d);
-  else if (family == 83 && mask == 2 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d | v2_p', m3_d);
-  else if (family == 83 && mask == 2 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d | v2_p', m3_d);
-  else if (family == 83 && mask == 4 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d | v2_d', m3_p);
-  else if (family == 83 && mask == 4 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d | v2_d', m3_p);
-  else if (family == 83 && mask == 7 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_p | v2_p', m3_p);
-  else if (family == 83 && mask == 7 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_p | v2_p', m3_p);
-  else if (family == 84 && mask == 0 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d | cols_of(m2_d), m3_d);
-  else if (family == 84 && mask == 0 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d | cols_of(m2_d), m3_d);
-  else if (family == 84 && mask == 1 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_p | cols_of(m2_d), m3_d);
-  else if (family == 84 && mask == 1 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_p | cols_of(m2_d), m3_d);
-  else if (family == 84 && mask == 2 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d | cols_of(m2_p), m3_d);
-  else if (family == 84 && mask == 2 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d | cols_of(m2_p), m3_d);
-  else if (family == 84 && mask == 3 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_p | cols_of(m2_p), m3_d);
-  else if (family == 84 && mask == 3 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_p | cols_of(m2_p), m3_d);
-  else if (family == 84 && mask == 4 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d | cols_of(m2_d), m3_p);
-  else if (family == 84 && mask == 4 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d | cols_of(m2_d), m3_p);
-  else if (family == 84 && mask == 5 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_p | cols_of(m2_d), m3_p);
-  else if (family == 84 && mask == 5 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_p | cols_of(m2_d), m3_p);
-  else if (family == 84 && mask == 6 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d | cols_of(m2_p), m3_p);
-  else if (family == 84 && mask == 6 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d | cols_of(m2_p), m3_p);
-  else if (family == 84 && mask == 7 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_p | cols_of(m2_p), m3_p);
-  else if (family == 84 && mask == 7 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_p | cols_of(m2_p), m3_p);
-  else if (family == 85 && mask == 0 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d | rows_of(m2_d), m3_d);
-  else if (family == 85 && mask == 0 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d | rows_of(m2_d), m3_d);
-  else if (family == 85 && mask == 1 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_p | rows_of(m2_d), m3_d);
-  else if (family == 85 && mask == 1 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_p | rows_of(m2_d), m3_d);
-  else if (family == 85 && mask == 2 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d | rows_of(m2_p), m3_d);
-  else if (family == 85 && mask == 2 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d | rows_of(m2_p), m3_d);
-  else if (family == 85 && mask == 4 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d | rows_of(m2_d), m3_p);
-  else if (family == 85 && mask == 4 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d | rows_of(m2_d), m3_p);
-  else if (family == 85 && mask == 7 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_p | rows_of(m2_p), m3_p);
-  else if (family == 85 && mask == 7 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_p | rows_of(m2_p), m3_p);
-  else if (family == 86 && mask == 0 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d' | v2_d, m3_d);
-  else if (family == 86 && mask == 0 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d' | v2_d, m3_d);
-  else if (family == 86 && mask == 1 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_p' | v2_d, m3_d);
-  else if (family == 86 && mask == 1 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_p' | v2_d, m3_d);
-  else if (family == 86 && mask == 2 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d' | v2_p, m3_d);
-  else if (family == 86 && mask == 2 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d' | v2_p, m3_d);
-  else if (family == 86 && mask == 4 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d' | v2_d, m3_p);
-  else if (family == 86 && mask == 4 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d' | v2_d, m3_p);
-  else if (family == 86 && mask == 7 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_p' | v2_p, m3_p);
-  else if (family == 86 && mask == 7 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_p' | v2_p, m3_p);
-  else if (family == 87 && mask == 0 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d' | v2_d', m3_d);
-  else if (family == 87 && mask == 0 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d' | v2_d', m3_d);
-  else if (family == 87 && mask == 1 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_p' | v2_d', m3_d);
-  else if (family == 87 && mask == 1 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_p' | v2_d', m3_d);
-  else if (family == 87 && mask == 2 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d' | v2_p', m3_d);
-  else if (family == 87 && mask == 2 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d' | v2_p', m3_d);
-  else if (family == 87 && mask == 4 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d' | v2_d', m3_p);
-  else if (family == 87 && mask == 4 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d' | v2_d', m3_p);
-  else if (family == 87 && mask == 7 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_p' | v2_p', m3_p);
-  else if (family == 87 && mask == 7 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_p' | v2_p', m3_p);
-  else if (family == 88 && mask == 0 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d' | cols_of(m2_d), m3_d);
   else if (family == 88 && mask == 0 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d' | cols_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lupdf(v1_d | v2_d', m3_d);
   else if (family == 88 && mask == 1 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_p' | cols_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lpdf(v1_p | v2_d', m3_d);
   else if (family == 88 && mask == 1 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_p' | cols_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lupdf(v1_p | v2_d', m3_d);
   else if (family == 88 && mask == 2 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d' | cols_of(m2_p), m3_d);
+    target += multi_normal_cholesky_lpdf(v1_d | v2_p', m3_d);
   else if (family == 88 && mask == 2 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d' | cols_of(m2_p), m3_d);
+    target += multi_normal_cholesky_lupdf(v1_d | v2_p', m3_d);
   else if (family == 88 && mask == 4 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d' | cols_of(m2_d), m3_p);
+    target += multi_normal_cholesky_lpdf(v1_d | v2_d', m3_p);
   else if (family == 88 && mask == 4 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d' | cols_of(m2_d), m3_p);
+    target += multi_normal_cholesky_lupdf(v1_d | v2_d', m3_p);
   else if (family == 88 && mask == 7 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_p' | cols_of(m2_p), m3_p);
+    target += multi_normal_cholesky_lpdf(v1_p | v2_p', m3_p);
   else if (family == 88 && mask == 7 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_p' | cols_of(m2_p), m3_p);
+    target += multi_normal_cholesky_lupdf(v1_p | v2_p', m3_p);
   else if (family == 89 && mask == 0 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d' | rows_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lpdf(v1_d | cols_of(m2_d), m3_d);
   else if (family == 89 && mask == 0 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d' | rows_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lupdf(v1_d | cols_of(m2_d), m3_d);
   else if (family == 89 && mask == 1 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_p' | rows_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lpdf(v1_p | cols_of(m2_d), m3_d);
   else if (family == 89 && mask == 1 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_p' | rows_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lupdf(v1_p | cols_of(m2_d), m3_d);
   else if (family == 89 && mask == 2 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d' | rows_of(m2_p), m3_d);
+    target += multi_normal_cholesky_lpdf(v1_d | cols_of(m2_p), m3_d);
   else if (family == 89 && mask == 2 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d' | rows_of(m2_p), m3_d);
+    target += multi_normal_cholesky_lupdf(v1_d | cols_of(m2_p), m3_d);
+  else if (family == 89 && mask == 3 && propto == 0)
+    target += multi_normal_cholesky_lpdf(v1_p | cols_of(m2_p), m3_d);
+  else if (family == 89 && mask == 3 && propto == 1)
+    target += multi_normal_cholesky_lupdf(v1_p | cols_of(m2_p), m3_d);
   else if (family == 89 && mask == 4 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_d' | rows_of(m2_d), m3_p);
+    target += multi_normal_cholesky_lpdf(v1_d | cols_of(m2_d), m3_p);
   else if (family == 89 && mask == 4 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_d' | rows_of(m2_d), m3_p);
+    target += multi_normal_cholesky_lupdf(v1_d | cols_of(m2_d), m3_p);
+  else if (family == 89 && mask == 5 && propto == 0)
+    target += multi_normal_cholesky_lpdf(v1_p | cols_of(m2_d), m3_p);
+  else if (family == 89 && mask == 5 && propto == 1)
+    target += multi_normal_cholesky_lupdf(v1_p | cols_of(m2_d), m3_p);
+  else if (family == 89 && mask == 6 && propto == 0)
+    target += multi_normal_cholesky_lpdf(v1_d | cols_of(m2_p), m3_p);
+  else if (family == 89 && mask == 6 && propto == 1)
+    target += multi_normal_cholesky_lupdf(v1_d | cols_of(m2_p), m3_p);
   else if (family == 89 && mask == 7 && propto == 0)
-    target += multi_normal_cholesky_lpdf(v1_p' | rows_of(m2_p), m3_p);
+    target += multi_normal_cholesky_lpdf(v1_p | cols_of(m2_p), m3_p);
   else if (family == 89 && mask == 7 && propto == 1)
-    target += multi_normal_cholesky_lupdf(v1_p' | rows_of(m2_p), m3_p);
+    target += multi_normal_cholesky_lupdf(v1_p | cols_of(m2_p), m3_p);
   else if (family == 90 && mask == 0 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | v2_d, m3_d);
+    target += multi_normal_cholesky_lpdf(v1_d | rows_of(m2_d), m3_d);
   else if (family == 90 && mask == 0 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | v2_d, m3_d);
+    target += multi_normal_cholesky_lupdf(v1_d | rows_of(m2_d), m3_d);
   else if (family == 90 && mask == 1 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | v2_d, m3_d);
+    target += multi_normal_cholesky_lpdf(v1_p | rows_of(m2_d), m3_d);
   else if (family == 90 && mask == 1 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | v2_d, m3_d);
+    target += multi_normal_cholesky_lupdf(v1_p | rows_of(m2_d), m3_d);
   else if (family == 90 && mask == 2 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | v2_p, m3_d);
+    target += multi_normal_cholesky_lpdf(v1_d | rows_of(m2_p), m3_d);
   else if (family == 90 && mask == 2 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | v2_p, m3_d);
-  else if (family == 90 && mask == 3 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | v2_p, m3_d);
-  else if (family == 90 && mask == 3 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | v2_p, m3_d);
+    target += multi_normal_cholesky_lupdf(v1_d | rows_of(m2_p), m3_d);
   else if (family == 90 && mask == 4 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | v2_d, m3_p);
+    target += multi_normal_cholesky_lpdf(v1_d | rows_of(m2_d), m3_p);
   else if (family == 90 && mask == 4 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | v2_d, m3_p);
-  else if (family == 90 && mask == 5 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | v2_d, m3_p);
-  else if (family == 90 && mask == 5 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | v2_d, m3_p);
-  else if (family == 90 && mask == 6 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | v2_p, m3_p);
-  else if (family == 90 && mask == 6 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | v2_p, m3_p);
+    target += multi_normal_cholesky_lupdf(v1_d | rows_of(m2_d), m3_p);
   else if (family == 90 && mask == 7 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | v2_p, m3_p);
+    target += multi_normal_cholesky_lpdf(v1_p | rows_of(m2_p), m3_p);
   else if (family == 90 && mask == 7 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | v2_p, m3_p);
+    target += multi_normal_cholesky_lupdf(v1_p | rows_of(m2_p), m3_p);
   else if (family == 91 && mask == 0 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | v2_d', m3_d);
+    target += multi_normal_cholesky_lpdf(v1_d' | v2_d, m3_d);
   else if (family == 91 && mask == 0 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | v2_d', m3_d);
+    target += multi_normal_cholesky_lupdf(v1_d' | v2_d, m3_d);
   else if (family == 91 && mask == 1 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | v2_d', m3_d);
+    target += multi_normal_cholesky_lpdf(v1_p' | v2_d, m3_d);
   else if (family == 91 && mask == 1 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | v2_d', m3_d);
+    target += multi_normal_cholesky_lupdf(v1_p' | v2_d, m3_d);
   else if (family == 91 && mask == 2 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | v2_p', m3_d);
+    target += multi_normal_cholesky_lpdf(v1_d' | v2_p, m3_d);
   else if (family == 91 && mask == 2 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | v2_p', m3_d);
+    target += multi_normal_cholesky_lupdf(v1_d' | v2_p, m3_d);
   else if (family == 91 && mask == 4 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | v2_d', m3_p);
+    target += multi_normal_cholesky_lpdf(v1_d' | v2_d, m3_p);
   else if (family == 91 && mask == 4 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | v2_d', m3_p);
+    target += multi_normal_cholesky_lupdf(v1_d' | v2_d, m3_p);
   else if (family == 91 && mask == 7 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | v2_p', m3_p);
+    target += multi_normal_cholesky_lpdf(v1_p' | v2_p, m3_p);
   else if (family == 91 && mask == 7 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | v2_p', m3_p);
+    target += multi_normal_cholesky_lupdf(v1_p' | v2_p, m3_p);
   else if (family == 92 && mask == 0 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | cols_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lpdf(v1_d' | v2_d', m3_d);
   else if (family == 92 && mask == 0 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | cols_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lupdf(v1_d' | v2_d', m3_d);
   else if (family == 92 && mask == 1 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | cols_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lpdf(v1_p' | v2_d', m3_d);
   else if (family == 92 && mask == 1 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | cols_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lupdf(v1_p' | v2_d', m3_d);
   else if (family == 92 && mask == 2 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | cols_of(m2_p), m3_d);
+    target += multi_normal_cholesky_lpdf(v1_d' | v2_p', m3_d);
   else if (family == 92 && mask == 2 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | cols_of(m2_p), m3_d);
-  else if (family == 92 && mask == 3 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | cols_of(m2_p), m3_d);
-  else if (family == 92 && mask == 3 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | cols_of(m2_p), m3_d);
+    target += multi_normal_cholesky_lupdf(v1_d' | v2_p', m3_d);
   else if (family == 92 && mask == 4 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | cols_of(m2_d), m3_p);
+    target += multi_normal_cholesky_lpdf(v1_d' | v2_d', m3_p);
   else if (family == 92 && mask == 4 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | cols_of(m2_d), m3_p);
-  else if (family == 92 && mask == 5 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | cols_of(m2_d), m3_p);
-  else if (family == 92 && mask == 5 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | cols_of(m2_d), m3_p);
-  else if (family == 92 && mask == 6 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | cols_of(m2_p), m3_p);
-  else if (family == 92 && mask == 6 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | cols_of(m2_p), m3_p);
+    target += multi_normal_cholesky_lupdf(v1_d' | v2_d', m3_p);
   else if (family == 92 && mask == 7 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | cols_of(m2_p), m3_p);
+    target += multi_normal_cholesky_lpdf(v1_p' | v2_p', m3_p);
   else if (family == 92 && mask == 7 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | cols_of(m2_p), m3_p);
+    target += multi_normal_cholesky_lupdf(v1_p' | v2_p', m3_p);
   else if (family == 93 && mask == 0 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | rows_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lpdf(v1_d' | cols_of(m2_d), m3_d);
   else if (family == 93 && mask == 0 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | rows_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lupdf(v1_d' | cols_of(m2_d), m3_d);
   else if (family == 93 && mask == 1 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | rows_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lpdf(v1_p' | cols_of(m2_d), m3_d);
   else if (family == 93 && mask == 1 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | rows_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lupdf(v1_p' | cols_of(m2_d), m3_d);
   else if (family == 93 && mask == 2 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | rows_of(m2_p), m3_d);
+    target += multi_normal_cholesky_lpdf(v1_d' | cols_of(m2_p), m3_d);
   else if (family == 93 && mask == 2 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | rows_of(m2_p), m3_d);
+    target += multi_normal_cholesky_lupdf(v1_d' | cols_of(m2_p), m3_d);
   else if (family == 93 && mask == 4 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | rows_of(m2_d), m3_p);
+    target += multi_normal_cholesky_lpdf(v1_d' | cols_of(m2_d), m3_p);
   else if (family == 93 && mask == 4 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | rows_of(m2_d), m3_p);
+    target += multi_normal_cholesky_lupdf(v1_d' | cols_of(m2_d), m3_p);
   else if (family == 93 && mask == 7 && propto == 0)
-    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | rows_of(m2_p), m3_p);
+    target += multi_normal_cholesky_lpdf(v1_p' | cols_of(m2_p), m3_p);
   else if (family == 93 && mask == 7 && propto == 1)
-    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | rows_of(m2_p), m3_p);
+    target += multi_normal_cholesky_lupdf(v1_p' | cols_of(m2_p), m3_p);
   else if (family == 94 && mask == 0 && propto == 0)
-    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | v2_d, m3_d);
+    target += multi_normal_cholesky_lpdf(v1_d' | rows_of(m2_d), m3_d);
   else if (family == 94 && mask == 0 && propto == 1)
-    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | v2_d, m3_d);
+    target += multi_normal_cholesky_lupdf(v1_d' | rows_of(m2_d), m3_d);
   else if (family == 94 && mask == 1 && propto == 0)
-    target += multi_normal_cholesky_lpdf(rows_of(m1_p) | v2_d, m3_d);
+    target += multi_normal_cholesky_lpdf(v1_p' | rows_of(m2_d), m3_d);
   else if (family == 94 && mask == 1 && propto == 1)
-    target += multi_normal_cholesky_lupdf(rows_of(m1_p) | v2_d, m3_d);
+    target += multi_normal_cholesky_lupdf(v1_p' | rows_of(m2_d), m3_d);
   else if (family == 94 && mask == 2 && propto == 0)
-    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | v2_p, m3_d);
+    target += multi_normal_cholesky_lpdf(v1_d' | rows_of(m2_p), m3_d);
   else if (family == 94 && mask == 2 && propto == 1)
-    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | v2_p, m3_d);
+    target += multi_normal_cholesky_lupdf(v1_d' | rows_of(m2_p), m3_d);
   else if (family == 94 && mask == 4 && propto == 0)
-    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | v2_d, m3_p);
+    target += multi_normal_cholesky_lpdf(v1_d' | rows_of(m2_d), m3_p);
   else if (family == 94 && mask == 4 && propto == 1)
-    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | v2_d, m3_p);
+    target += multi_normal_cholesky_lupdf(v1_d' | rows_of(m2_d), m3_p);
   else if (family == 94 && mask == 7 && propto == 0)
-    target += multi_normal_cholesky_lpdf(rows_of(m1_p) | v2_p, m3_p);
+    target += multi_normal_cholesky_lpdf(v1_p' | rows_of(m2_p), m3_p);
   else if (family == 94 && mask == 7 && propto == 1)
-    target += multi_normal_cholesky_lupdf(rows_of(m1_p) | v2_p, m3_p);
+    target += multi_normal_cholesky_lupdf(v1_p' | rows_of(m2_p), m3_p);
   else if (family == 95 && mask == 0 && propto == 0)
-    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | v2_d', m3_d);
+    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | v2_d, m3_d);
   else if (family == 95 && mask == 0 && propto == 1)
-    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | v2_d', m3_d);
+    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | v2_d, m3_d);
   else if (family == 95 && mask == 1 && propto == 0)
-    target += multi_normal_cholesky_lpdf(rows_of(m1_p) | v2_d', m3_d);
+    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | v2_d, m3_d);
   else if (family == 95 && mask == 1 && propto == 1)
-    target += multi_normal_cholesky_lupdf(rows_of(m1_p) | v2_d', m3_d);
+    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | v2_d, m3_d);
   else if (family == 95 && mask == 2 && propto == 0)
-    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | v2_p', m3_d);
+    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | v2_p, m3_d);
   else if (family == 95 && mask == 2 && propto == 1)
-    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | v2_p', m3_d);
+    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | v2_p, m3_d);
+  else if (family == 95 && mask == 3 && propto == 0)
+    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | v2_p, m3_d);
+  else if (family == 95 && mask == 3 && propto == 1)
+    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | v2_p, m3_d);
   else if (family == 95 && mask == 4 && propto == 0)
-    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | v2_d', m3_p);
+    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | v2_d, m3_p);
   else if (family == 95 && mask == 4 && propto == 1)
-    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | v2_d', m3_p);
+    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | v2_d, m3_p);
+  else if (family == 95 && mask == 5 && propto == 0)
+    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | v2_d, m3_p);
+  else if (family == 95 && mask == 5 && propto == 1)
+    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | v2_d, m3_p);
+  else if (family == 95 && mask == 6 && propto == 0)
+    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | v2_p, m3_p);
+  else if (family == 95 && mask == 6 && propto == 1)
+    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | v2_p, m3_p);
   else if (family == 95 && mask == 7 && propto == 0)
-    target += multi_normal_cholesky_lpdf(rows_of(m1_p) | v2_p', m3_p);
+    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | v2_p, m3_p);
   else if (family == 95 && mask == 7 && propto == 1)
-    target += multi_normal_cholesky_lupdf(rows_of(m1_p) | v2_p', m3_p);
+    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | v2_p, m3_p);
   else if (family == 96 && mask == 0 && propto == 0)
-    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | cols_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | v2_d', m3_d);
   else if (family == 96 && mask == 0 && propto == 1)
-    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | cols_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | v2_d', m3_d);
   else if (family == 96 && mask == 1 && propto == 0)
-    target += multi_normal_cholesky_lpdf(rows_of(m1_p) | cols_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | v2_d', m3_d);
   else if (family == 96 && mask == 1 && propto == 1)
-    target += multi_normal_cholesky_lupdf(rows_of(m1_p) | cols_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | v2_d', m3_d);
   else if (family == 96 && mask == 2 && propto == 0)
-    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | cols_of(m2_p), m3_d);
+    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | v2_p', m3_d);
   else if (family == 96 && mask == 2 && propto == 1)
-    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | cols_of(m2_p), m3_d);
+    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | v2_p', m3_d);
   else if (family == 96 && mask == 4 && propto == 0)
-    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | cols_of(m2_d), m3_p);
+    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | v2_d', m3_p);
   else if (family == 96 && mask == 4 && propto == 1)
-    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | cols_of(m2_d), m3_p);
+    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | v2_d', m3_p);
   else if (family == 96 && mask == 7 && propto == 0)
-    target += multi_normal_cholesky_lpdf(rows_of(m1_p) | cols_of(m2_p), m3_p);
+    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | v2_p', m3_p);
   else if (family == 96 && mask == 7 && propto == 1)
-    target += multi_normal_cholesky_lupdf(rows_of(m1_p) | cols_of(m2_p), m3_p);
+    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | v2_p', m3_p);
   else if (family == 97 && mask == 0 && propto == 0)
-    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | rows_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | cols_of(m2_d), m3_d);
   else if (family == 97 && mask == 0 && propto == 1)
-    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | rows_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | cols_of(m2_d), m3_d);
   else if (family == 97 && mask == 1 && propto == 0)
-    target += multi_normal_cholesky_lpdf(rows_of(m1_p) | rows_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | cols_of(m2_d), m3_d);
   else if (family == 97 && mask == 1 && propto == 1)
-    target += multi_normal_cholesky_lupdf(rows_of(m1_p) | rows_of(m2_d), m3_d);
+    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | cols_of(m2_d), m3_d);
   else if (family == 97 && mask == 2 && propto == 0)
-    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | rows_of(m2_p), m3_d);
+    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | cols_of(m2_p), m3_d);
   else if (family == 97 && mask == 2 && propto == 1)
-    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | rows_of(m2_p), m3_d);
+    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | cols_of(m2_p), m3_d);
+  else if (family == 97 && mask == 3 && propto == 0)
+    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | cols_of(m2_p), m3_d);
+  else if (family == 97 && mask == 3 && propto == 1)
+    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | cols_of(m2_p), m3_d);
   else if (family == 97 && mask == 4 && propto == 0)
-    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | rows_of(m2_d), m3_p);
+    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | cols_of(m2_d), m3_p);
   else if (family == 97 && mask == 4 && propto == 1)
-    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | rows_of(m2_d), m3_p);
+    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | cols_of(m2_d), m3_p);
+  else if (family == 97 && mask == 5 && propto == 0)
+    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | cols_of(m2_d), m3_p);
+  else if (family == 97 && mask == 5 && propto == 1)
+    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | cols_of(m2_d), m3_p);
+  else if (family == 97 && mask == 6 && propto == 0)
+    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | cols_of(m2_p), m3_p);
+  else if (family == 97 && mask == 6 && propto == 1)
+    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | cols_of(m2_p), m3_p);
   else if (family == 97 && mask == 7 && propto == 0)
-    target += multi_normal_cholesky_lpdf(rows_of(m1_p) | rows_of(m2_p), m3_p);
+    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | cols_of(m2_p), m3_p);
   else if (family == 97 && mask == 7 && propto == 1)
+    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | cols_of(m2_p), m3_p);
+  else if (family == 98 && mask == 0 && propto == 0)
+    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | rows_of(m2_d), m3_d);
+  else if (family == 98 && mask == 0 && propto == 1)
+    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | rows_of(m2_d), m3_d);
+  else if (family == 98 && mask == 1 && propto == 0)
+    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | rows_of(m2_d), m3_d);
+  else if (family == 98 && mask == 1 && propto == 1)
+    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | rows_of(m2_d), m3_d);
+  else if (family == 98 && mask == 2 && propto == 0)
+    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | rows_of(m2_p), m3_d);
+  else if (family == 98 && mask == 2 && propto == 1)
+    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | rows_of(m2_p), m3_d);
+  else if (family == 98 && mask == 4 && propto == 0)
+    target += multi_normal_cholesky_lpdf(cols_of(m1_d) | rows_of(m2_d), m3_p);
+  else if (family == 98 && mask == 4 && propto == 1)
+    target += multi_normal_cholesky_lupdf(cols_of(m1_d) | rows_of(m2_d), m3_p);
+  else if (family == 98 && mask == 7 && propto == 0)
+    target += multi_normal_cholesky_lpdf(cols_of(m1_p) | rows_of(m2_p), m3_p);
+  else if (family == 98 && mask == 7 && propto == 1)
+    target += multi_normal_cholesky_lupdf(cols_of(m1_p) | rows_of(m2_p), m3_p);
+  else if (family == 99 && mask == 0 && propto == 0)
+    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | v2_d, m3_d);
+  else if (family == 99 && mask == 0 && propto == 1)
+    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | v2_d, m3_d);
+  else if (family == 99 && mask == 1 && propto == 0)
+    target += multi_normal_cholesky_lpdf(rows_of(m1_p) | v2_d, m3_d);
+  else if (family == 99 && mask == 1 && propto == 1)
+    target += multi_normal_cholesky_lupdf(rows_of(m1_p) | v2_d, m3_d);
+  else if (family == 99 && mask == 2 && propto == 0)
+    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | v2_p, m3_d);
+  else if (family == 99 && mask == 2 && propto == 1)
+    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | v2_p, m3_d);
+  else if (family == 99 && mask == 4 && propto == 0)
+    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | v2_d, m3_p);
+  else if (family == 99 && mask == 4 && propto == 1)
+    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | v2_d, m3_p);
+  else if (family == 99 && mask == 7 && propto == 0)
+    target += multi_normal_cholesky_lpdf(rows_of(m1_p) | v2_p, m3_p);
+  else if (family == 99 && mask == 7 && propto == 1)
+    target += multi_normal_cholesky_lupdf(rows_of(m1_p) | v2_p, m3_p);
+  else if (family == 100 && mask == 0 && propto == 0)
+    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | v2_d', m3_d);
+  else if (family == 100 && mask == 0 && propto == 1)
+    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | v2_d', m3_d);
+  else if (family == 100 && mask == 1 && propto == 0)
+    target += multi_normal_cholesky_lpdf(rows_of(m1_p) | v2_d', m3_d);
+  else if (family == 100 && mask == 1 && propto == 1)
+    target += multi_normal_cholesky_lupdf(rows_of(m1_p) | v2_d', m3_d);
+  else if (family == 100 && mask == 2 && propto == 0)
+    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | v2_p', m3_d);
+  else if (family == 100 && mask == 2 && propto == 1)
+    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | v2_p', m3_d);
+  else if (family == 100 && mask == 4 && propto == 0)
+    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | v2_d', m3_p);
+  else if (family == 100 && mask == 4 && propto == 1)
+    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | v2_d', m3_p);
+  else if (family == 100 && mask == 7 && propto == 0)
+    target += multi_normal_cholesky_lpdf(rows_of(m1_p) | v2_p', m3_p);
+  else if (family == 100 && mask == 7 && propto == 1)
+    target += multi_normal_cholesky_lupdf(rows_of(m1_p) | v2_p', m3_p);
+  else if (family == 101 && mask == 0 && propto == 0)
+    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | cols_of(m2_d), m3_d);
+  else if (family == 101 && mask == 0 && propto == 1)
+    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | cols_of(m2_d), m3_d);
+  else if (family == 101 && mask == 1 && propto == 0)
+    target += multi_normal_cholesky_lpdf(rows_of(m1_p) | cols_of(m2_d), m3_d);
+  else if (family == 101 && mask == 1 && propto == 1)
+    target += multi_normal_cholesky_lupdf(rows_of(m1_p) | cols_of(m2_d), m3_d);
+  else if (family == 101 && mask == 2 && propto == 0)
+    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | cols_of(m2_p), m3_d);
+  else if (family == 101 && mask == 2 && propto == 1)
+    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | cols_of(m2_p), m3_d);
+  else if (family == 101 && mask == 4 && propto == 0)
+    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | cols_of(m2_d), m3_p);
+  else if (family == 101 && mask == 4 && propto == 1)
+    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | cols_of(m2_d), m3_p);
+  else if (family == 101 && mask == 7 && propto == 0)
+    target += multi_normal_cholesky_lpdf(rows_of(m1_p) | cols_of(m2_p), m3_p);
+  else if (family == 101 && mask == 7 && propto == 1)
+    target += multi_normal_cholesky_lupdf(rows_of(m1_p) | cols_of(m2_p), m3_p);
+  else if (family == 102 && mask == 0 && propto == 0)
+    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | rows_of(m2_d), m3_d);
+  else if (family == 102 && mask == 0 && propto == 1)
+    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | rows_of(m2_d), m3_d);
+  else if (family == 102 && mask == 1 && propto == 0)
+    target += multi_normal_cholesky_lpdf(rows_of(m1_p) | rows_of(m2_d), m3_d);
+  else if (family == 102 && mask == 1 && propto == 1)
+    target += multi_normal_cholesky_lupdf(rows_of(m1_p) | rows_of(m2_d), m3_d);
+  else if (family == 102 && mask == 2 && propto == 0)
+    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | rows_of(m2_p), m3_d);
+  else if (family == 102 && mask == 2 && propto == 1)
+    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | rows_of(m2_p), m3_d);
+  else if (family == 102 && mask == 4 && propto == 0)
+    target += multi_normal_cholesky_lpdf(rows_of(m1_d) | rows_of(m2_d), m3_p);
+  else if (family == 102 && mask == 4 && propto == 1)
+    target += multi_normal_cholesky_lupdf(rows_of(m1_d) | rows_of(m2_d), m3_p);
+  else if (family == 102 && mask == 7 && propto == 0)
+    target += multi_normal_cholesky_lpdf(rows_of(m1_p) | rows_of(m2_p), m3_p);
+  else if (family == 102 && mask == 7 && propto == 1)
     target += multi_normal_cholesky_lupdf(rows_of(m1_p) | rows_of(m2_p), m3_p);
 }

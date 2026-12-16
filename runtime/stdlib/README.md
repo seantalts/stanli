@@ -29,12 +29,12 @@ and [Optimizations](../../docs/optimizations.md).
 
 ## Browsing the folders
 
-There are 119 `.stanfunctions` files in total.
+There are 120 `.stanfunctions` files in total.
 
 | Folder | Files | What is in it |
 | --- | --- | --- |
 | [`scalar/`](scalar/) | 88 | Univariate distributions, one function per file: 27 `_lpdf`, 12 `_lpmf`, 17 `_cdf`, 16 `_lcdf` and 16 `_lccdf`. Examples: `normal_lpdf`, `poisson_log_lpmf`, `weibull_lccdf`, `von_mises_lpdf`. |
-| [`matrix/`](matrix/) | 21 | Distributions over vectors and matrices: `wishart`, `inv_wishart`, `lkj_corr`, `multi_gp`, `multi_student_t` and `multi_normal`, each with its `_cholesky` form, plus `lkj_cov`, `multi_normal_prec`, `multinomial`, `multinomial_logit` and `dirichlet_multinomial`; and the array forms of `categorical`, `categorical_logit`, `ordered_logistic` and `ordered_probit`. `multi_normal` and `multi_normal_cholesky` hold only the overloads where `y` or `mu` is an array, `categorical` and `categorical_logit` only those with an array of outcomes, and `ordered_logistic` and `ordered_probit` only those with an array of cutpoint vectors. |
+| [`matrix/`](matrix/) | 22 | Distributions over vectors and matrices: `wishart`, `inv_wishart`, `lkj_corr`, `multi_gp`, `multi_student_t` and `multi_normal`, each with its `_cholesky` form, plus `lkj_cov`, `multi_normal_prec`, `multinomial`, `multinomial_logit`, `dirichlet_multinomial` and `dirichlet`; and the array forms of `categorical`, `categorical_logit`, `ordered_logistic` and `ordered_probit`. `multi_normal` and `multi_normal_cholesky` hold only the overloads where `y` or `mu` is an array, `categorical` and `categorical_logit` only those with an array of outcomes, and `ordered_logistic` and `ordered_probit` only those with an array of cutpoint vectors. |
 | [`special/`](special/) | 2 | Functions with a hand-written derivative (`@vjp`): `log_inv_logit_diff` and `std_normal_lcdf_scaled`. |
 | [`common/`](common/) | 8 | Shared helpers that the other files call. See below. |
 | [`gen/`](gen/) | 2 | Generated build output (`stdlib_mir.inc`, `stdlib_names.inc`). You can skip it when reading. Do not edit it. |
@@ -282,5 +282,5 @@ ctest --test-dir build -R test_stdlib
 | --- | --- |
 | `test_stdlib_mir_generated` | The committed `gen/` files match what the generator prints (`gen_stdlib_mir.py --check`). Needs the embedded stanc3; not run on Windows. |
 | `test_stdlib_density_0` to `_7` | Every scalar density, CDF and LPMF against Stan Math and against high-precision reference values from `tools/stdlib_emit/density_points.py` (`tests/stdlib_density_points.inc`), and the interpreter against the compiled code. Sources: `tests/test_stdlib_density.cpp` and `tests/test_stdlib_density_part1.cpp` to `_part5.cpp`. |
-| `test_stdlib_matrix_0` to `_7`, `test_stdlib_matrix_jit_0` to `_7` | All 21 matrix distributions and their other overloads against Stan Math: values, gradients, every check and its message, on the interpreter and (with the JIT enabled) on the JIT. Source: `tests/test_stdlib_matrix.cpp`. |
+| `test_stdlib_matrix_0` to `_7`, `test_stdlib_matrix_jit_0` to `_7` | All 22 matrix distributions and their other overloads against Stan Math: values, gradients, every check and its message, on the interpreter and (with the JIT enabled) on the JIT. Source: `tests/test_stdlib_matrix.cpp`. |
 | `test_stdlib_custom_vjp`, `test_stdlib_custom_vjp_jit` | The `@vjp` functions against Stan Math, closed forms and finite differences, on the interpreter and (with the JIT enabled) on the JIT. Needs the embedded stanc3. Source: `tests/test_stdlib_custom_vjp.cpp`. |
