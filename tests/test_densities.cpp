@@ -697,6 +697,13 @@ static stanli::OpListRunner wiener_executor(const WienerValues& vals,
   return ex;
 }
 
+// The classic wiener kernel differentiates Stan Math's truncated series in
+// double (runtime/kernels/wiener_math.hpp) instead of taping it. Values stay
+// bitwise; a gradient may differ from the tape's by rounding, measured at up to
+// 3.0 ULP of the largest partial on these points (x86-64 Linux, GCC). The
+// margin is for other platforms' libm.
+constexpr int64_t kWienerGradUlp = 8;
+
 template <typename Y, typename A, typename T, typename B, typename D>
 static void check_wiener_activity(const std::string& tag,
                                   const WienerValues& vals, unsigned active,
@@ -719,9 +726,10 @@ static void check_wiener_activity(const std::string& tag,
     for (size_t i = 0; i < grad.size(); ++i) {
       const std::string gi = what + " grad " + std::to_string(i);
       if (seed == 1.0) {
-        expect_eq(gi, grad[i], want.grad[i]);
+        expect_ulp_of(gi, grad[i], want.grad[i], largest, kWienerGradUlp);
       } else {
-        expect_eq(gi + " scaled", grad[i], seed * unit.grad[i]);
+        expect_ulp_of(gi + " scaled", grad[i], seed * unit.grad[i],
+                      seed * largest, kWienerGradUlp);
         expect_ulp_of(gi, grad[i], want.grad[i], largest, 10);
       }
     }
@@ -803,7 +811,7 @@ static void check_wiener_single_evaluation() {
                           (scalar ? " scalar " : " ") +
                           (seed == 1.0 ? "" : "weighted ") + std::to_string(i),
                       grad[i], want.grad[(size_t)i], largest,
-                      seed == 1.0 ? 0 : 10);
+                      seed == 1.0 ? kWienerGradUlp : 10);
     }
 }
 
@@ -2986,16 +2994,24 @@ int main() {
       auto r = stanli::testutil::run_op_sum(OP_WIENER_LPDF, 1, vals,
                                             std::vector<bool>(5, true), {},
                                             DensityMode::all_active(5).byte());
+      double largest = 0;
+      for (size_t k = 0; k < 5; ++k) {
+        if (vectors[k])
+          for (int i = 0; i < vectors[k]->size(); ++i)
+            largest = std::max(largest, std::abs((*vectors[k])(i).adj()));
+        else
+          largest = std::max(largest, std::abs(scalars[k]->adj()));
+      }
       size_t gi = 0;
       for (size_t k = 0; k < 5; ++k) {
         if (vectors[k]) {
           for (int i = 0; i < vectors[k]->size(); ++i)
-            expect_eq(tag + " g" + std::to_string(gi), r.grad[gi],
-                      (*vectors[k])(i).adj()),
+            expect_ulp_of(tag + " g" + std::to_string(gi), r.grad[gi],
+                          (*vectors[k])(i).adj(), largest, kWienerGradUlp),
                 ++gi;
         } else {
-          expect_eq(tag + " g" + std::to_string(gi), r.grad[gi],
-                    scalars[k]->adj()),
+          expect_ulp_of(tag + " g" + std::to_string(gi), r.grad[gi],
+                        scalars[k]->adj(), largest, kWienerGradUlp),
               ++gi;
         }
       }
