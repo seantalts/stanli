@@ -73,6 +73,56 @@ guides for full language examples.
   (manylinux_2_28 x86_64, aarch64), and Windows x86_64, plus WebAssembly
   (browser npm package, standalone Emscripten module for Node.js, and webR).
 
+## Stan language extensions
+
+stanli compiles models with its own fork of `stanc3` (pinned in
+[deps/pins.env](deps/pins.env)). The fork adds two features that released
+Stan (stanc3 2.40) does not have. A model that uses them compiles only with
+stanli, not with CmdStan.
+
+- **Declaration annotations** (from stan-dev/stanc3#1439): you can write
+  `@name` before a declaration. The compiler warns about an annotation that it
+  does not recognize, and it keeps annotations in the Portable MIR, so the
+  runtime can read them. Today the runtime uses one: `@latent` on a parameter
+  marks it as a random effect for the experimental
+  [Laplace whitening](docs/laplace-whitening.md) (`stanli.laplace_whiten` in
+  Python, `laplace_whiten()` in R). You must call it yourself, since the
+  default sampler ignores the annotation.
+
+  ```stan
+  parameters {
+    real<lower=0> sigma;
+    @latent vector[J] alpha;
+  }
+  ```
+
+- **Custom reverse-mode derivatives with `@vjp(g)`:** put `@vjp(g)` above a
+  function `f` to make stanli use your Stan function `g` as the derivative of
+  `f`, instead of differentiating the body of `f`. `g` takes the arguments of
+  `f`, then its result, then the incoming adjoint. It returns the adjoint of
+  each argument that is neither data nor an integer, as a tuple when there are
+  several.
+
+  ```stan
+  tuple(real, real) mul_vjp(real a, real b, real y, real dy) {
+    return (dy * b, dy * a);
+  }
+  @vjp(mul_vjp)
+  real mul(real a, real b) { return a * b; }
+  ```
+
+  stanli's own stdlib uses `@vjp` for derivatives that must stay accurate (see
+  [runtime/stdlib/README.md](runtime/stdlib/README.md#vjp-means-a-hand-written-derivative)).
+  You can also use it on your own functions, with some limits. `f` cannot end
+  in `_lp`, `_jacobian` or `_rng`. `g` must not print or raise an error. A
+  user `@vjp` function cannot be called inside an ODE or other solver
+  callback.
+
+These two are changes to the Stan language. Laplace whitening itself is not:
+it is an extra algorithm in the stanli runtime, like the samplers and
+optimizers listed above, and you can also give it the latent parameters by
+name (`latent=`) without any annotation.
+
 ## Verified correctness and speed
 
 - **Speed:** Across <!--gen:benchmark_models-->404<!--/gen--> models, the
@@ -120,7 +170,7 @@ guides for full language examples.
   WebAssembly sharing linear memory zero-copy, in the browser build and in
   the webR runtime alike.
 - **Stan-Math-in-Stan (`runtime/stdlib/` + `@vjp`):** over 100 distributions
-  and helpers (111 `.stanfunctions` files) are written in ordinary readable
+  and helpers (112 `.stanfunctions` files) are written in ordinary readable
   Stan (getting staging, automatic `propto` pruning, SIMD, and JIT compilation
   for free) on top of pure-double BLAS/LAPACK primitives (with Apple Accelerate
   enabled by default on Apple silicon for selected dense kernels).
