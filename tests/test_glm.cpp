@@ -8,6 +8,7 @@
 #include <stanli/pairwise_sum.hpp>
 
 #include <stan/math.hpp>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -197,11 +198,78 @@ static void check_glms() {
     }
 }
 
+// The largest distance of a categorical GLM partial from Stan Math's that
+// check_tail_glm measured, in u * S (TESTING.md's default tier allows 20).
+static double g_categorical_worst = 0.0;
+
+// ordered_logistic_glm_lpmf (not propto) times seed, then its gradient
+// (X, then beta, then the cutpoints), from formulas that keep cancellation
+// out. With z_k = eta - c_k, a middle outcome's probability
+// sigma(z_lo) - sigma(z_hi) is sigma(z_lo) sigma(-z_hi) (-expm1(c_lo - c_hi)),
+// where c_lo - c_hi is exact for close cutpoints, and its log's derivative in
+// eta is 1 - sigma(z_lo) - sigma(z_hi). Stan Math's ordered_logistic_glm_lpmf
+// and ordered_logistic_lpmf subtract the two probabilities. For cutpoints
+// 2^-20 apart their cutpoint partials land about 750 ULP from 60-digit values
+// (measured with mpmath), and the kernel's land within 1 ULP of them.
+static std::vector<double> ordered_glm_reference(
+    const std::vector<double>& X, const std::vector<double>& beta,
+    const std::vector<double>& cuts, const std::vector<int>& y, int rows,
+    int cols, double seed) {
+  const auto sigmoid = [](double z) {
+    return z >= 0 ? 1.0 / (1.0 + std::exp(-z))
+                  : std::exp(z) / (1.0 + std::exp(z));
+  };
+  const auto log_sigmoid = [](double z) {
+    return z >= 0 ? -std::log1p(std::exp(-z)) : z - std::log1p(std::exp(z));
+  };
+  const int n_cuts = (int)cuts.size();
+  std::vector<double> out(1 + X.size() + beta.size() + cuts.size(), 0.0);
+  double* dX = out.data() + 1;
+  double* dbeta = dX + X.size();
+  double* dcut = dbeta + beta.size();
+  std::vector<double> lps((size_t)rows);
+  for (int i = 0; i < rows; ++i) {
+    double eta = 0.0;
+    for (int j = 0; j < cols; ++j)
+      eta += X[(size_t)j * rows + i] * beta[(size_t)j];
+    const int k = y[(size_t)i];
+    double lp, deta;
+    if (k == 1) {
+      const double z = eta - cuts[0];
+      lp = log_sigmoid(-z);
+      deta = -sigmoid(z);
+      dcut[0] += seed * sigmoid(z);
+    } else if (k == n_cuts + 1) {
+      const double z = eta - cuts[(size_t)n_cuts - 1];
+      lp = log_sigmoid(z);
+      deta = sigmoid(-z);
+      dcut[n_cuts - 1] -= seed * sigmoid(-z);
+    } else {
+      const double lo = cuts[(size_t)k - 2], hi = cuts[(size_t)k - 1];
+      const double a = eta - lo, b = eta - hi;
+      const double gap = -std::expm1(lo - hi);
+      lp = log_sigmoid(a) + log_sigmoid(-b) + std::log(gap);
+      deta = sigmoid(-a) - sigmoid(b);
+      // d lp / d lo = -sigma'(a) / p and d lp / d hi = sigma'(b) / p.
+      dcut[k - 2] -= seed * sigmoid(-a) / (sigmoid(-b) * gap);
+      dcut[k - 1] += seed * sigmoid(b) / (sigmoid(a) * gap);
+    }
+    lps[(size_t)i] = lp;
+    for (int j = 0; j < cols; ++j) {
+      dX[(size_t)j * rows + i] = seed * deta * beta[(size_t)j];
+      dbeta[j] += seed * deta * X[(size_t)j * rows + i];
+    }
+  }
+  out[0] = seed * stanli::pairwise_sum(lps.data(), rows);
+  return out;
+}
+
 // Compare the compact GLM kernels with a weighted nested-tape reference.
+
 static void check_tail_glm(const std::string& tag, uint16_t opcode, bool propto,
                            const std::vector<int>& idata, int rows, int cols,
                            int alpha_len, int beta_len, double seed = -0.73,
-                           bool scalar_y = false) {
+                           bool scalar_y = false, bool tails = false) {
   using namespace stanli;
   using stan::math::var;
   std::vector<double> X((size_t)rows * cols), a((size_t)alpha_len),
@@ -211,6 +279,14 @@ static void check_tail_glm(const std::string& tag, uint16_t opcode, bool propto,
       X[(size_t)j * rows + i] = std::sin(0.31 * i + 0.7 * j);
   for (int i = 0; i < alpha_len; ++i) a[(size_t)i] = 0.15 - 0.08 * i;
   for (int i = 0; i < beta_len; ++i) b[(size_t)i] = 0.2 + 0.11 * i;
+  if (tails) {
+    // Every fourth row far out in a tail (its linear predictor reaches about
+    // +-45), and cutpoints 2^-20 apart, so that a middle outcome's
+    // probability is small and the cutpoints' partials are large.
+    for (int j = 0; j < cols; ++j)
+      for (int i = 0; i < rows; i += 4) X[(size_t)j * rows + i] *= 200.0;
+    for (int i = 0; i < beta_len; ++i) b[(size_t)i] = 0.2 + 0x1p-20 * i;
+  }
 
   OpList g;
   const int Xs = g.add_slot(rows * cols, true);
@@ -284,16 +360,79 @@ static void check_tail_glm(const std::string& tag, uint16_t opcode, bool propto,
       else
         expect_eq_or_both_nan(tag + " total", got, want);
     }
+    // The kernel takes its exps from exp_span (block_spans.hpp), within 2
+    // ULP of Stan Math's std::exp. The softmax sums, and the counts less
+    // them, cancel, so a partial can move by many of its own ULP. Each
+    // partial is held to the default tier of TESTING.md against Stan Math:
+    // |got - want| <= 20 * u * S, with S = max(A, F) per unit seed, A the
+    // sum of the magnitudes of the partial's terms (its absolute condition
+    // scale) and F the gradient's largest finite entry.
+    const int K = beta_len / cols;
+    const double abs_seed = std::abs(seed);
+    std::vector<double> cond(grad.size(), 0.0);
+    for (int n = 0; n < rows; ++n) {
+      std::vector<double> p((size_t)K);
+      double m = -std::numeric_limits<double>::infinity();
+      for (int k = 0; k < K; ++k) {
+        double v = 0.0;
+        for (int c = 0; c < cols; ++c)
+          v += X[(size_t)c * rows + n] * b[(size_t)k * cols + c];
+        p[(size_t)k] = v + a[(size_t)k];
+        m = std::max(m, p[(size_t)k]);
+      }
+      double sum = 0.0;
+      for (double& v : p) sum += (v = std::exp(v - m));
+      for (double& v : p) v /= sum;
+      const int yi = (scalar_y ? yy[0] : yy[(size_t)n]) - 1;
+      for (int c = 0; c < cols; ++c) {
+        double t = std::abs(b[(size_t)yi * cols + c]);
+        for (int k = 0; k < K; ++k)
+          t += p[(size_t)k] * std::abs(b[(size_t)k * cols + c]);
+        cond[(size_t)c * rows + n] += t;
+      }
+      for (int k = 0; k < K; ++k) {
+        const double w = p[(size_t)k] + (k == yi ? 1.0 : 0.0);
+        cond[X.size() + (size_t)k] += w;
+        for (int c = 0; c < cols; ++c)
+          cond[X.size() + (size_t)alpha_len + (size_t)k * cols + c] +=
+              std::abs(X[(size_t)c * rows + n]) * w;
+      }
+    }
+    // F over the finite entries, as TESTING.md takes it.
+    double floor = 0.0;
+    const auto widen = [&](double v) {
+      if (std::isfinite(v)) floor = std::max(floor, std::abs(v));
+    };
+    for (size_t i = 0; i < X.size(); ++i) widen(Xv.data()[i].adj());
+    for (int i = 0; i < alpha_len; ++i) widen(av(i).adj());
+    for (int i = 0; i < beta_len; ++i) widen(bm.data()[i].adj());
+    const auto check_partial = [&](const std::string& name, size_t i,
+                                   double got_i, double want) {
+      if (!std::isfinite(want) || !std::isfinite(got_i) || abs_seed == 0.0 ||
+          !std::isfinite(abs_seed)) {
+        expect_eq_or_both_nan(name, got_i, want);
+        return;
+      }
+      const double scale = std::max(cond[i], floor / abs_seed);
+      const double bound = 20.0 * 0x1.0p-53 * scale;
+      g_categorical_worst = std::max(
+          g_categorical_worst, std::abs(got_i - want) / abs_seed / bound * 20);
+      if (std::abs(got_i - want) / abs_seed > bound) {
+        ++failures;
+        std::printf("FAIL %s got %.17g want %.17g (%.3g of 20 u S, S %g)\n",
+                    name.c_str(), got_i, want,
+                    std::abs(got_i - want) / abs_seed / bound, scale);
+      }
+    };
     size_t at = 0;
-    for (size_t i = 0; i < X.size(); ++i)
-      expect_eq_or_both_nan(tag + " dX" + std::to_string(i), grad[at++],
-                            Xv.data()[i].adj());
-    for (int i = 0; i < alpha_len; ++i)
-      expect_eq_or_both_nan(tag + " da" + std::to_string(i), grad[at++],
-                            av(i).adj());
-    for (int i = 0; i < beta_len; ++i)
-      expect_eq_or_both_nan(tag + " db" + std::to_string(i), grad[at++],
-                            bm.data()[i].adj());
+    for (size_t i = 0; i < X.size(); ++i, ++at)
+      check_partial(tag + " dX" + std::to_string(i), at, grad[at],
+                    Xv.data()[i].adj());
+    for (int i = 0; i < alpha_len; ++i, ++at)
+      check_partial(tag + " da" + std::to_string(i), at, grad[at], av(i).adj());
+    for (int i = 0; i < beta_len; ++i, ++at)
+      check_partial(tag + " db" + std::to_string(i), at, grad[at],
+                    bm.data()[i].adj());
     expect_eq_or_both_nan(tag + " value-only", ex.forward_value_only(), got);
     std::vector<double> repeated(grad.size());
     expect_eq_or_both_nan(tag + " reused total", ex.gradient(repeated.data()),
@@ -308,23 +447,71 @@ static void check_tail_glm(const std::string& tag, uint16_t opcode, bool propto,
   }
   var scaled = ref * seed;
   stan::math::grad(scaled.vi_);
+  // The values to compare with: the total, then the partials in grad's order.
+  std::vector<double> want{scaled.val()};
+  for (size_t i = 0; i < X.size(); ++i) want.push_back(Xv.data()[i].adj());
+  for (int i = 0; i < alpha_len; ++i) want.push_back(av(i).adj());
+  for (int i = 0; i < beta_len; ++i) want.push_back(bv(i).adj());
+  // The tail inputs take their partials from ordered_glm_reference. Their
+  // total stays Stan Math's, which does not share the kernel's formulas.
+  if (tails && !propto) {
+    const double total = want[0];
+    want = ordered_glm_reference(
+        X, a, b, std::vector<int>(idata.begin(), idata.begin() + rows), rows,
+        cols, seed);
+    want[0] = total;
+  }
   // ordered_logistic_core computes d_loc = inv2 - inv1_pos directly without
   // Stan Math's d1 - d2 subtraction cancellation (~15 ULP worst measured gap
   // vs Stan Math on close cutpoints, while within 1 ULP of 50-digit truth).
+  // From 8 rows (kOrderedSpanMin) it also takes its exps and log1ps from
+  // block_spans.hpp, each within 2 ULP of libm, and a d_loc that cancels to
+  // near zero moves by many of its own ULP. There each partial is held within
+  // 16 ULP of the reference at the scale TESTING.md measures a gradient entry
+  // by: the larger of the entry and the gradient's largest entry. The tail
+  // inputs are held at that scale at every row count, and against
+  // ordered_glm_reference rather than Stan Math.
+  const bool spans = rows >= 8 || tails;
+  double floor = 0.0;
+  if (opcode == OP_ORDERED_LOGISTIC_GLM_LPMF && spans) {
+    const auto widen = [&](double v) {
+      if (std::isfinite(v)) floor = std::max(floor, std::abs(v));
+    };
+    for (size_t i = 1; i < want.size(); ++i) widen(want[i]);
+  }
+  double worst = 0.0;
   const auto check_val = [&](const std::string& name, double a, double b) {
-    if (opcode == OP_ORDERED_LOGISTIC_GLM_LPMF && std::isfinite(b))
+    if (opcode == OP_ORDERED_LOGISTIC_GLM_LPMF && std::isfinite(b) && spans) {
+      const double scale = std::max(std::abs(b), floor);
+      worst = std::max(
+          worst, std::abs(a - b) / (std::nextafter(scale, 1e308) - scale));
+      expect_ulp_of(name, a, b, scale, 16);
+    } else if (opcode == OP_ORDERED_LOGISTIC_GLM_LPMF && std::isfinite(b)) {
       expect_ulp(name, a, b, 16);
-    else
+    } else {
       expect_eq_or_both_nan(name, a, b);
+    }
   };
-  check_val(tag + " total", got, scaled.val());
+  // The total has its own bound. Each row's log probability is at most 0, so
+  // the sum does not cancel, and it is held within 16 ULP of Stan Math's
+  // total rather than at the scale of the largest partial.
+  if (opcode == OP_ORDERED_LOGISTIC_GLM_LPMF && std::isfinite(want[0])) {
+    expect_ulp(tag + " total", got, want[0], 16);
+    if (spans)
+      print_ulp_measure("test_glm", tag + " total, ULP",
+                        (double)ulp_distance(got, want[0]), 16);
+  } else {
+    check_val(tag + " total", got, want[0]);
+  }
   size_t at = 0;
-  for (size_t i = 0; i < X.size(); ++i)
-    check_val(tag + " dX" + std::to_string(i), grad[at++], Xv.data()[i].adj());
-  for (int i = 0; i < alpha_len; ++i)
-    check_val(tag + " da" + std::to_string(i), grad[at++], av(i).adj());
-  for (int i = 0; i < beta_len; ++i)
-    check_val(tag + " db" + std::to_string(i), grad[at++], bv(i).adj());
+  for (size_t i = 0; i < X.size(); ++i, ++at)
+    check_val(tag + " dX" + std::to_string(i), grad[at], want[at + 1]);
+  for (int i = 0; i < alpha_len; ++i, ++at)
+    check_val(tag + " da" + std::to_string(i), grad[at], want[at + 1]);
+  for (int i = 0; i < beta_len; ++i, ++at)
+    check_val(tag + " db" + std::to_string(i), grad[at], want[at + 1]);
+  if (opcode == OP_ORDERED_LOGISTIC_GLM_LPMF && spans)
+    print_ulp_measure("test_glm", tag + " partials, ULP of S", worst, 16);
 }
 
 static void check_tail_glms() {
@@ -380,9 +567,31 @@ static void check_tail_glms() {
                  cols, cols, cats - 1);
   check_tail_glm("ord glm propto", OP_ORDERED_LOGISTIC_GLM_LPMF, true, cat,
                  rows, cols, cols, cats - 1);
+  // 40 observations, enough that the kernel takes its exps and log1ps from
+  // block_spans.hpp (kOrderedSpanMin in matrix_fns.cpp).
+  const int long_rows = 40;
+  std::vector<int> cat_long;
+  for (int i = 0; i < long_rows; ++i) cat_long.push_back(1 + (i % cats));
+  append_glm_layout(cat_long, long_rows, cols, 0);
+  check_tail_glm("ord glm long", OP_ORDERED_LOGISTIC_GLM_LPMF, false, cat_long,
+                 long_rows, cols, cols, cats - 1);
+  // The kernel works through observations in chunks of 64 and takes its
+  // exps and log1ps from block_spans.hpp only for a chunk of at least 8
+  // (kOrderedSpanMin). 7 and 8 rows sit either side of that, and 71 and 72
+  // put a 7- or 8-row chunk after a full one.
+  for (int n : {7, 8, 71, 72}) {
+    std::vector<int> cat_n;
+    for (int i = 0; i < n; ++i) cat_n.push_back(1 + (i % cats));
+    append_glm_layout(cat_n, n, cols, 0);
+    check_tail_glm("ord glm tails " + std::to_string(n),
+                   OP_ORDERED_LOGISTIC_GLM_LPMF, false, cat_n, n, cols, cols,
+                   cats - 1, -0.73, false, true);
+  }
   check_tail_glm("ord glm empty", OP_ORDERED_LOGISTIC_GLM_LPMF, false,
                  {0, cols, 0}, 0, cols, cols, cats - 1,
                  std::numeric_limits<double>::infinity());
+  print_ulp_measure("test_glm", "categorical partials vs Stan Math, u S",
+                    g_categorical_worst, 20);
 }
 
 // Reverse replay must accumulate into an adjoint already written by a
@@ -839,6 +1048,134 @@ static void test_categorical_array_scaled() {
   stan::math::recover_memory();
 }
 
+// One row through the kernel's elementwise form, with every operand active
+// and an output adjoint of w. Returns d lp / d x and sets *out to the value.
+static double clglm_one_row_dx(const double* alpha, const double* beta, int yv,
+                               double w, double* out) {
+  using namespace stanli;
+  const Kernel* kernel = find_kernel(OP_CATEGORICAL_LOGIT_GLM_LPMF);
+  std::vector<int> idata = {yv};
+  append_glm_layout(idata, 1, 1, 0);
+  double x = 0.0;
+  double x_adj = 0.0, alpha_adj[2] = {0.0, 0.0}, beta_adj[2] = {0.0, 0.0};
+  KernelCtx ctx{};
+  ctx.n_in = 3;
+  ctx.in[0] = Desc{&x, 1};
+  ctx.in[1] = Desc{const_cast<double*>(alpha), 2};
+  ctx.in[2] = Desc{const_cast<double*>(beta), 2};
+  ctx.in_adj[0] = Desc{&x_adj, 1};
+  ctx.in_adj[1] = Desc{alpha_adj, 2};
+  ctx.in_adj[2] = Desc{beta_adj, 2};
+  ctx.out = Desc{out, 1};
+  ctx.out_adj_vec = Desc{&w, 1};
+  ctx.idata = idata.data();
+  ctx.n_idata = (int64_t)idata.size();
+  ctx.variant = DensityMode{0x7, true, false}.byte();
+  KernelShape shape;
+  shape.opcode = OP_CATEGORICAL_LOGIT_GLM_LPMF;
+  shape.variant = ctx.variant;
+  shape.n_in = 3;
+  shape.in_len[0] = 1;
+  shape.in_len[1] = 2;
+  shape.in_len[2] = 2;
+  shape.out_len = 1;
+  std::vector<double> scratch((size_t)kernel->scratch_size(shape),
+                              std::numeric_limits<double>::quiet_NaN());
+  ctx.scratch = scratch.data();
+  kernel->forward(ctx);
+  kernel->backward(ctx);
+  return x_adj;
+}
+
+// The summed form through the runner, for more than 32 rows (rows of them),
+// all at x = 0. Row n has outcome 1 + n % 2. Returns the value, and grad gets
+// rows + 4 entries.
+static double clglm_summed_grad(const double* alpha, const double* beta,
+                                int rows, std::vector<double>& grad) {
+  using namespace stanli;
+  std::vector<int> idata;
+  for (int n = 0; n < rows; ++n) idata.push_back(1 + n % 2);
+  append_glm_layout(idata, rows, 1, 0);
+  OpList g;
+  const int Xs = g.add_slot(rows, true);
+  const int as = g.add_slot(2, true);
+  const int bs = g.add_slot(2, true);
+  const int lp = g.add_slot(1, false);
+  g.add_op(OP_CATEGORICAL_LOGIT_GLM_LPMF, {Xs, as, bs}, lp, idata);
+  g.result_slot = lp;
+  OpListRunner ex(std::move(g));
+  std::fill_n(ex.param_ptr(Xs), rows, 0.0);
+  std::copy(alpha, alpha + 2, ex.param_ptr(as));
+  std::copy(beta, beta + 2, ex.param_ptr(bs));
+  grad.assign((size_t)rows + 4, 0.0);
+  return ex.gradient(grad.data());
+}
+
+// When every class has the same weight on a column of X, a shift of that
+// column moves all the logits alike and leaves each log probability fixed:
+// d lp / d x is exactly 0. With a weight of 2^60, an exp that rounds one ULP
+// differently used to leave a residue of 64 there, and an infinite adjoint
+// then gave +inf for what is 0 * inf = NaN. The elementwise form (one row,
+// as a fused loop gives it) and the summed form over more than 32 rows (which
+// takes clglm_rows_compensated) must both give the exact 0.
+static void test_categorical_glm_common_shift() {
+  using namespace stanli;
+  const Kernel* kernel = find_kernel(OP_CATEGORICAL_LOGIT_GLM_LPMF);
+  expect_true("categorical glm kernel registered", kernel != nullptr);
+  if (!kernel) return;
+  const double alpha[2] = {0.0, -0x1.0ac03fec5f678p-2};
+  const double beta[2] = {0x1p60, 0x1p60};
+  const double inf = std::numeric_limits<double>::infinity();
+  for (int yv : {1, 2})
+    for (double w : {1.0, inf}) {
+      const std::string tag =
+          "categorical glm common shift y=" + std::to_string(yv) +
+          " w=" + std::to_string(w);
+      double out = 0.0;
+      const double x_adj = clglm_one_row_dx(alpha, beta, yv, w, &out);
+      expect_true(tag + " finite value", std::isfinite(out));
+      if (std::isinf(w))
+        expect_true(tag + " dX is 0 * inf", std::isnan(x_adj));
+      else
+        expect_true(tag + " dX is +0", x_adj == 0.0 && !std::signbit(x_adj));
+    }
+
+  const int rows = 40;
+  std::vector<double> grad;
+  const double got = clglm_summed_grad(alpha, beta, rows, grad);
+  expect_true("categorical glm common shift summed value", std::isfinite(got));
+  int nonzero = 0;
+  for (int n = 0; n < rows; ++n)
+    nonzero += !(grad[(size_t)n] == 0.0 && !std::signbit(grad[(size_t)n]));
+  expect_eq("categorical glm common shift summed dX all +0", nonzero, 0);
+}
+
+// With weights 2^1023 and -2^1023 and equal logits, d lp / d x is
+// beta(y) - (beta(1) + beta(2)) / 2 = beta(y), which is finite. The
+// difference beta(2) - beta(1) overflows to -inf, so the design partials
+// must not form it before scaling by the probability.
+static void test_categorical_glm_weight_overflow() {
+  const double alpha[2] = {0.0, 0.0};
+  const double beta[2] = {0x1p1023, -0x1p1023};
+  for (int yv : {1, 2}) {
+    const std::string tag =
+        "categorical glm weight overflow y=" + std::to_string(yv);
+    double out = 0.0;
+    const double x_adj = clglm_one_row_dx(alpha, beta, yv, 1.0, &out);
+    expect_eq(tag + " value", out, std::log(0.5));
+    expect_eq(tag + " dX", x_adj, beta[yv - 1]);
+  }
+
+  const int rows = 40;
+  std::vector<double> grad;
+  const double got = clglm_summed_grad(alpha, beta, rows, grad);
+  expect_true("categorical glm weight overflow summed value",
+              std::isfinite(got));
+  int wrong = 0;
+  for (int n = 0; n < rows; ++n) wrong += grad[(size_t)n] != beta[n % 2];
+  expect_eq("categorical glm weight overflow summed dX", wrong, 0);
+}
+
 // Stan Math adds the rows' log normalizers, maxima and selected logits as
 // three separate sums. With logits near 100 the second and third sums cancel
 // to the result's scale, and their rounding errors survive (7 ULP here, 25
@@ -888,14 +1225,31 @@ static void test_categorical_glm_long_sum() {
   std::vector<int> y(idata.begin(), idata.begin() + rows);
   var ref = stan::math::categorical_logit_glm_lpmf<false>(y, Xv, av, bm);
   stan::math::grad(ref.vi_);
+  // The kernel's exps come from exp_span (block_spans.hpp), within 2 ULP of
+  // Stan Math's std::exp, so each partial is held within 10 ULP of Stan
+  // Math's at the scale TESTING.md measures a gradient entry by: the larger
+  // of the entry and the gradient's largest entry.
+  double floor = 0.0;
   for (int n = 0; n < rows; ++n)
-    expect_eq("categorical glm long sum dX", grad[(size_t)n], Xv(n, 0).adj());
+    floor = std::max(floor, std::abs(Xv(n, 0).adj()));
+  for (int j = 0; j < cats; ++j)
+    floor = std::max({floor, std::abs(av(j).adj()), std::abs(bm(0, j).adj())});
+  double worst = 0.0;
+  const auto near = [&](const char* name, double got_i, double want) {
+    const double scale = std::max(std::abs(want), floor);
+    worst = std::max(
+        worst, std::abs(got_i - want) / (std::nextafter(scale, 1e308) - scale));
+    expect_ulp_of(name, got_i, want, scale, 10);
+  };
+  for (int n = 0; n < rows; ++n)
+    near("categorical glm long sum dX", grad[(size_t)n], Xv(n, 0).adj());
   for (int j = 0; j < cats; ++j) {
-    expect_eq("categorical glm long sum da", grad[(size_t)(rows + j)],
-              av(j).adj());
-    expect_eq("categorical glm long sum db", grad[(size_t)(rows + cats + j)],
-              bm(0, j).adj());
+    near("categorical glm long sum da", grad[(size_t)(rows + j)], av(j).adj());
+    near("categorical glm long sum db", grad[(size_t)(rows + cats + j)],
+         bm(0, j).adj());
   }
+  print_ulp_measure("test_glm", "categorical glm long sum partials, ULP of S",
+                    worst, 10);
 }
 
 static void test_categorical_glm_alternating_shapes() {
@@ -1439,6 +1793,8 @@ int main() {
   test_categorical_logit_rows_bits();
   test_categorical_array_scaled();
   test_categorical_glm_long_sum();
+  test_categorical_glm_common_shift();
+  test_categorical_glm_weight_overflow();
   test_categorical_glm_alternating_shapes();
   test_ordered_logistic_glm_data_x_edges();
   test_ordered_logistic_glm_close_cutpoints();

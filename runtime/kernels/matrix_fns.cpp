@@ -9,6 +9,7 @@
 // Matrices live in slots column-major, matching Eigen and the rest of the
 // pipeline, so a flat slot maps straight onto Map<MatrixXd>.
 #include <stanli/stanlir_model_runner.hpp>
+#include <stanli/block_spans.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/recorder.hpp>
@@ -2633,6 +2634,86 @@ void zero_ordered(const OrderedOut& o) {
   }
 }
 
+// The fewest observations in a chunk of ordered_logistic_loop that take
+// their exps and log1ps from block_spans.hpp (ordered_chunk_spans); a
+// shorter chunk (N alone decides) keeps one libm call per element. On an
+// i9-13900K, with 7 classes in random order, a call of N observations took
+// per observation 151 ns with libm against 155 with spans at N = 2, 94
+// against 94 at 4, 62 against 58 at 8 and 34 against 25 at 64.
+constexpr int64_t kOrderedSpanMin = 8;
+
+// ordered_logistic_loop's chunk of observations [base, end), at most 64,
+// with its exps in one exp_span call and its log1ps in one log1p_span call
+// (block_spans.hpp). Returns the chunk's log probability. Whichever branch
+// the per-element loop takes, e1 = exp(-|cut1|) and e2 = exp(-|cut2|) (it
+// forms one of them as the other times ediff only to save a libm call), so
+// every observation's two exp arguments are gathered without a branch: an
+// end class reads the one cutpoint it has twice and uses one result. Only
+// the last loop branches on the class, as the per-element loop does once,
+// so outcomes in no predictable order cost no more mispredicted branches.
+// Every e1 and e2 lies in [0, 1], where log1p_span is fastest.
+template <bool NeedGrad, bool ScalarY>
+[[gnu::noinline]] double ordered_chunk_spans(
+    const double* __restrict loc, const int* __restrict y, int64_t base,
+    int64_t end, const double* __restrict cut, int64_t n_cuts,
+    const double* __restrict log1m_exp_diff,
+    const double* __restrict ediff_ratio, double* __restrict d_loc,
+    double* __restrict dst_cuts) {
+  const int n_classes = static_cast<int>(n_cuts) + 1;
+  const int64_t m = end - base;
+  // e1's argument at [0, m), e2's at [m, 2m).
+  alignas(64) double xs[128], es[128], ls[128];
+  for (int64_t j = 0; j < m; ++j) {
+    const int64_t c = ScalarY ? y[0] : y[base + j];
+    const double li = loc[base + j];
+    xs[j] = -std::fabs(li - cut[std::min<int64_t>(c - 1, n_cuts - 1)]);
+    xs[m + j] = -std::fabs(li - cut[std::max<int64_t>(c - 2, 0)]);
+  }
+  block_math::exp_span(xs, es, 2 * m);
+  block_math::log1p_span(es, ls, 2 * m);
+  double lp_blk = 0.0;
+  for (int64_t j = 0; j < m; ++j) {
+    const int64_t i = base + j;
+    const int c = ScalarY ? y[0] : y[i];
+    const double li = loc[i];
+    const double e1 = es[j], e2 = es[m + j];
+    if (c == 1) {
+      const double cut1 = li - cut[0];
+      lp_blk += (cut1 > 0.0 ? -cut1 : 0.0) - ls[j];
+      if constexpr (NeedGrad) {
+        const double d2 = (cut1 > 0.0 ? 1.0 : e1) / (1.0 + e1);
+        d_loc[i] = -d2;
+        dst_cuts[0] += d2;
+      }
+    } else if (c == n_classes) {
+      const double cut2 = li - cut[n_cuts - 1];
+      lp_blk += (cut2 <= 0.0 ? cut2 : 0.0) - ls[m + j];
+      if constexpr (NeedGrad) {
+        const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
+        d_loc[i] = inv2;
+        dst_cuts[n_cuts - 1] -= inv2;
+      }
+    } else {
+      const int64_t k = static_cast<int64_t>(c - 2);
+      const double cut1 = li - cut[c - 1];
+      const double cut2 = li - cut[c - 2];
+      const double m_lin = cut1 >= 0.0 ? -cut1 : (cut2 <= 0.0 ? cut2 : 0.0);
+      lp_blk += (m_lin - ls[m + j]) + log1m_exp_diff[k] - ls[j];
+      if constexpr (NeedGrad) {
+        const double inv1_pos = (cut1 > 0.0 ? 1.0 : e1) / (1.0 + e1);
+        const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
+        const double r = ediff_ratio[k];
+        const double d1 = inv2 + r;
+        const double d2 = inv1_pos + r;
+        d_loc[i] = inv2 - inv1_pos;
+        dst_cuts[c - 1] += d2;
+        dst_cuts[c - 2] -= d1;
+      }
+    }
+  }
+  return lp_blk;
+}
+
 template <bool NeedGrad, bool UseComp, bool ScalarY>
 double ordered_logistic_loop(
     const double* __restrict loc, const int* __restrict y, int64_t N,
@@ -2652,55 +2733,62 @@ double ordered_logistic_loop(
       std::fill_n(cut_chunk, static_cast<std::size_t>(n_cuts), 0.0);
     }
     double* __restrict dst_cuts = (NeedGrad && UseComp) ? cut_chunk : cut_sum;
-    for (int64_t i = base; i < end; ++i) {
-      const int c = ScalarY ? y[0] : y[i];
-      const double li = loc[i];
-      if (c == 1) {
-        const double cut1 = li - cut[0];
-        const double e1 = std::exp(-std::fabs(cut1));
-        lp_blk += (cut1 > 0.0 ? -cut1 : 0.0) - std::log1p(e1);
-        if constexpr (NeedGrad) {
-          const double d2 = (cut1 > 0.0 ? 1.0 : e1) / (1.0 + e1);
-          d_loc[i] = -d2;
-          dst_cuts[0] += d2;
-        }
-      } else if (c == n_classes) {
-        const double cut2 = li - cut[n_cuts - 1];
-        const double e2 = std::exp(-std::fabs(cut2));
-        lp_blk += (cut2 <= 0.0 ? cut2 : 0.0) - std::log1p(e2);
-        if constexpr (NeedGrad) {
-          const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
-          d_loc[i] = inv2;
-          dst_cuts[n_cuts - 1] -= inv2;
-        }
-      } else {
-        const int64_t k = static_cast<int64_t>(c - 2);
-        const double cut1 = li - cut[c - 1];
-        const double cut2 = li - cut[c - 2];
-        double e1, e2, m_lin;
-        if (cut1 >= 0.0) {
-          e1 = std::exp(-cut1);
-          e2 = e1 * ediff_tbl[k];
-          m_lin = -cut1;
-        } else if (cut2 <= 0.0) {
-          e2 = std::exp(cut2);
-          e1 = e2 * ediff_tbl[k];
-          m_lin = cut2;
+    if (end - base >= kOrderedSpanMin) {
+      lp_blk = ordered_chunk_spans<NeedGrad, ScalarY>(
+          loc, y, base, end, cut, n_cuts, log1m_exp_diff, ediff_ratio, d_loc,
+          dst_cuts);
+    } else {
+      for (int64_t i = base; i < end; ++i) {
+        const int c = ScalarY ? y[0] : y[i];
+        const double li = loc[i];
+        if (c == 1) {
+          const double cut1 = li - cut[0];
+          const double e1 = std::exp(-std::fabs(cut1));
+          lp_blk += (cut1 > 0.0 ? -cut1 : 0.0) - std::log1p(e1);
+          if constexpr (NeedGrad) {
+            const double d2 = (cut1 > 0.0 ? 1.0 : e1) / (1.0 + e1);
+            d_loc[i] = -d2;
+            dst_cuts[0] += d2;
+          }
+        } else if (c == n_classes) {
+          const double cut2 = li - cut[n_cuts - 1];
+          const double e2 = std::exp(-std::fabs(cut2));
+          lp_blk += (cut2 <= 0.0 ? cut2 : 0.0) - std::log1p(e2);
+          if constexpr (NeedGrad) {
+            const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
+            d_loc[i] = inv2;
+            dst_cuts[n_cuts - 1] -= inv2;
+          }
         } else {
-          e1 = std::exp(cut1);
-          e2 = std::exp(-cut2);
-          m_lin = 0.0;
-        }
-        lp_blk += (m_lin - std::log1p(e2)) + log1m_exp_diff[k] - std::log1p(e1);
-        if constexpr (NeedGrad) {
-          const double inv1_pos = (cut1 > 0.0 ? 1.0 : e1) / (1.0 + e1);
-          const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
-          const double r = ediff_ratio[k];
-          const double d1 = inv2 + r;
-          const double d2 = inv1_pos + r;
-          d_loc[i] = inv2 - inv1_pos;
-          dst_cuts[c - 1] += d2;
-          dst_cuts[c - 2] -= d1;
+          const int64_t k = static_cast<int64_t>(c - 2);
+          const double cut1 = li - cut[c - 1];
+          const double cut2 = li - cut[c - 2];
+          double e1, e2, m_lin;
+          if (cut1 >= 0.0) {
+            e1 = std::exp(-cut1);
+            e2 = e1 * ediff_tbl[k];
+            m_lin = -cut1;
+          } else if (cut2 <= 0.0) {
+            e2 = std::exp(cut2);
+            e1 = e2 * ediff_tbl[k];
+            m_lin = cut2;
+          } else {
+            e1 = std::exp(cut1);
+            e2 = std::exp(-cut2);
+            m_lin = 0.0;
+          }
+          lp_blk +=
+              (m_lin - std::log1p(e2)) + log1m_exp_diff[k] - std::log1p(e1);
+          if constexpr (NeedGrad) {
+            const double inv1_pos = (cut1 > 0.0 ? 1.0 : e1) / (1.0 + e1);
+            const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
+            const double r = ediff_ratio[k];
+            const double d1 = inv2 + r;
+            const double d2 = inv1_pos + r;
+            d_loc[i] = inv2 - inv1_pos;
+            dst_cuts[c - 1] += d2;
+            dst_cuts[c - 2] -= d1;
+          }
         }
       }
     }
@@ -2779,7 +2867,9 @@ double ordered_logistic_core_with_bufs(
 // (matching log1m_exp so close cutpoints avoid cancellation), reuses
 // exp(cut[k] - cut[k+1]) to halve exp calls on same-sign interior terms,
 // computes d_loc directly from inv_logit terms, and accumulates logp / d_cuts
-// with chunk-compensated summation for N > kPairwiseBlock.
+// with chunk-compensated summation for N > kPairwiseBlock. Each chunk of 64
+// observations (of at least kOrderedSpanMin) takes its exps in one exp_span
+// call and its log1ps in one log1p_span call (block_spans.hpp).
 double ordered_logistic_core(const double* loc, const int* y, int64_t N,
                              bool scalar_y, const double* cut, int64_t n_cuts,
                              double* d_loc, double* d_cuts,
@@ -3295,13 +3385,51 @@ double blglm_eval(KernelCtx& ctx) {
 }
 
 void blglm_fwd(KernelCtx& ctx) { ctx.out.data[0] = blglm_eval(ctx); }
+// d term_i / d x_i(c) = beta(c, y_i) - sum_k p_ik beta(c, k), for every row
+// i and column c of the design matrix, into dx (rows x cols, column-major).
+// It is formed as -sum_k p_ik (beta(c, k) - beta(c, y_i)), which is equal in
+// exact arithmetic because the p_ik sum to 1. When every class's weight for a
+// column is the same, a shift of x_i(c) moves all the logits alike, and the
+// exact partial is 0. Each difference is then an exact 0, so this form gives
+// 0 however the exps round. Stan Math's form leaves beta(c, y_i) times the
+// rounding error of sum_k p_ik, which a large beta magnifies. A difference of
+// two finite weights can overflow (2^1023 - -2^1023) while the partial is
+// finite. That term is then formed as p_ik beta(c, k) - p_ik beta(c, y_i),
+// since p_ik <= 1 scales each weight down first. e holds the exps
+// (rows x classes) and inv_sum each row's 1 / sum_k e_ik. by is scratch for
+// one double per row.
+void clglm_design_partials(const double* e, const double* inv_sum,
+                           const double* beta, int64_t rows, int64_t cols,
+                           int64_t classes, const int* y, bool scalar_y,
+                           double* by, double* dx) {
+  for (int64_t c = 0; c < cols; ++c) {
+    if (scalar_y)
+      std::fill_n(by, rows, beta[c + (y[0] - 1) * cols]);
+    else
+      for (int64_t i = 0; i < rows; ++i) by[i] = beta[c + (y[i] - 1) * cols];
+    double* d = dx + c * rows;
+    std::fill_n(d, rows, 0.0);
+    for (int64_t k = 0; k < classes; ++k) {
+      const double bk = beta[c + k * cols];
+      const double* ek = e + k * rows;
+      for (int64_t i = 0; i < rows; ++i) {
+        const double p = ek[i] * inv_sum[i];
+        const double diff = bk - by[i];
+        d[i] += std::isfinite(diff) ? p * diff : p * bk - p * by[i];
+      }
+    }
+    for (int64_t i = 0; i < rows; ++i) d[i] = 0.0 - d[i];
+  }
+}
+
 // Stan Math's categorical_logit_glm_lpmf with every operand active, except
 // for how the log density is summed. Stan Math adds sum(log normalizer),
 // -sum(row max) and sum(selected logit) one after another. When the logits
 // sit far from zero the last two cancel, and their rounding errors are left
 // at the scale of the result. Here each row's log probability is formed first
-// and the rows are added pairwise. The partials are Stan Math's
-// expressions.
+// and the rows are added pairwise. The partials for the intercept and the
+// weights are Stan Math's expressions. Those for the design matrix come from
+// clglm_design_partials, which keeps a shift of every class alike out of them.
 void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
                             bool scalar_y, int64_t rows, int64_t cols,
                             unsigned active_mask) {
@@ -3326,10 +3454,11 @@ void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
                               outcome, 1, static_cast<int>(classes));
   }
 
-  // Arena-backed scratch buffers preserve Stan Math's exact matrix expressions
-  // and 0-ULP bitwise parity on partials while vectorizing exp/max/sum along
-  // contiguous columns (NEON on arm64, pure baseline SSE2 on x86-64) and
-  // skipping inactive parameter derivatives.
+  // Arena-backed scratch buffers keep Stan Math's matrix expressions while
+  // vectorizing exp/max/sum along contiguous columns (NEON on arm64, pure
+  // baseline SSE2 on x86-64) and skipping inactive parameter derivatives.
+  // The exps go through exp_span (block_spans.hpp), as in clglm_rows_fwd,
+  // and so differ from Stan Math's std::exp in the last bits.
   if (rows < 0 || classes < 0 ||
       static_cast<uint64_t>(rows) > std::numeric_limits<size_t>::max() ||
       (classes > 0 &&
@@ -3362,7 +3491,9 @@ void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
   for (int64_t c = 1; c < classes; ++c) lin_max = lin_max.max(lin.col(c));
 
   if (__builtin_expect(lin_max.isFinite().all(), 1)) {
-    exp_lin = (lin.colwise() - lin_max).exp();
+    exp_lin = lin.colwise() - lin_max;
+    block_math::exp_span(exp_lin.data(), exp_lin.data(),
+                         static_cast<int64_t>(rc));
     sum_exp = exp_lin.col(0);
     for (int64_t c = 1; c < classes; ++c) sum_exp += exp_lin.col(c);
     inv_sum_exp_lin = 1.0 / sum_exp;
@@ -3380,9 +3511,13 @@ void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
     }
   } else {
     lin_max = lin.rowwise().maxCoeff();
+    double* row_exp = scratch.alloc<double>(static_cast<size_t>(classes));
     for (int64_t i = 0; i < rows; ++i) {
       if (std::isfinite(lin_max(i))) {
-        exp_lin.row(i) = (lin.row(i) - lin_max(i)).exp();
+        for (int64_t k = 0; k < classes; ++k)
+          row_exp[k] = lin(i, k) - lin_max(i);
+        block_math::exp_span(row_exp, row_exp, classes);
+        for (int64_t k = 0; k < classes; ++k) exp_lin(i, k) = row_exp[k];
       } else {
         for (int64_t k = 0; k < classes; ++k)
           exp_lin(i, k) = (lin(i, k) == lin_max(i)) ? 1.0 : 0.0;
@@ -3406,37 +3541,10 @@ void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
                              x_val);
   }
   if (!values_only(ctx) && ctx.scratch != nullptr) {
-    if (active_mask & 1u) {
-      Eigen::Map<Eigen::MatrixXd> x_prod(
-          scratch.alloc<double>(static_cast<size_t>(rows * cols)), rows, cols);
-      x_prod.noalias() = exp_lin.matrix() * beta_val.transpose();
-      if (cols == 1) {
-        double* dx = s.buf[0];
-        const double* xp = x_prod.data();
-        const double* inv = inv_sum_exp_lin.data();
-        const double* bptr = beta_val.data();
-        if (scalar_y) {
-          const double by = bptr[y_data[0] - 1];
-          for (int64_t i = 0; i < rows; ++i) dx[i] = by - xp[i] * inv[i];
-        } else {
-          for (int64_t i = 0; i < rows; ++i)
-            dx[i] = bptr[y_data[i] - 1] - xp[i] * inv[i];
-        }
-      } else {
-        Eigen::Map<Eigen::MatrixXd> x_partials(s.buf[0], rows, cols);
-        Eigen::Map<Array<double, Dynamic, Dynamic>> beta_y(
-            scratch.alloc<double>(static_cast<size_t>(rows * cols)), rows,
-            cols);
-        if (scalar_y) {
-          beta_y.rowwise() = beta_val.col(y_data[0] - 1).transpose().array();
-        } else {
-          for (int64_t i = 0; i < rows; ++i)
-            beta_y.row(i) = beta_val.col(y_data[i] - 1);
-        }
-        x_partials =
-            (beta_y - x_prod.array().colwise() * inv_sum_exp_lin).matrix();
-      }
-    }
+    if (active_mask & 1u)
+      clglm_design_partials(exp_lin.data(), inv_sum_exp_lin.data(),
+                            beta_val.data(), rows, cols, classes, y_data,
+                            scalar_y, scratch.alloc<double>(rsz), s.buf[0]);
     if (active_mask & 6u) {
       // Reuse exp_lin in place for neg_softmax_lin.
       exp_lin.colwise() *= -inv_sum_exp_lin;
@@ -3544,8 +3652,10 @@ void clglm_rows_fwd(KernelCtx& ctx, const GlmLayout& layout) {
     for (int64_t k = 0; k < classes; ++k) {
       const double* l = lin.col(k).data();
       double* e = exp_lin.col(k).data();
-      for (int64_t i = 0; i < rows; ++i) e[i] = std::exp(l[i] - lin_max(i));
+      for (int64_t i = 0; i < rows; ++i) e[i] = l[i] - lin_max(i);
     }
+    block_math::exp_span(exp_lin.data(), exp_lin.data(),
+                         static_cast<int64_t>(rc));
     inv_sum = exp_lin.col(0);
     for (int64_t k = 1; k < classes; ++k) inv_sum += exp_lin.col(k);
     inv_sum = inv_sum.cwiseInverse();
@@ -3556,12 +3666,19 @@ void clglm_rows_fwd(KernelCtx& ctx, const GlmLayout& layout) {
       finite = finite && std::isfinite(row);
     }
   } else {
+    double* row_exp = scratch.alloc<double>(static_cast<size_t>(classes));
     for (int64_t i = 0; i < rows; ++i) {
       const double m = lin.row(i).maxCoeff();
+      if (std::isfinite(m)) {
+        for (int64_t k = 0; k < classes; ++k) row_exp[k] = lin(i, k) - m;
+        block_math::exp_span(row_exp, row_exp, classes);
+      } else {
+        for (int64_t k = 0; k < classes; ++k)
+          row_exp[k] = lin(i, k) == m ? 1.0 : 0.0;
+      }
       double sum = 0;
       for (int64_t k = 0; k < classes; ++k) {
-        exp_lin(i, k) = std::isfinite(m) ? std::exp(lin(i, k) - m)
-                                         : (lin(i, k) == m ? 1.0 : 0.0);
+        exp_lin(i, k) = row_exp[k];
         sum += exp_lin(i, k);
       }
       inv_sum(i) = 1.0 / sum;
@@ -3591,14 +3708,14 @@ void clglm_rows_fwd(KernelCtx& ctx, const GlmLayout& layout) {
     const int64_t yi = (scalar_y ? y[0] : y[i]) - 1;
     g[i + yi * rows] = 1.0 - exp_lin(i, yi) * inv_sum(i);
   }
-  if (active & 1u) {
-    const Eigen::Map<const MatD> gm(g, rows, classes);
-    Eigen::Map<MatD>(dx, rows, cols).noalias() = gm * beta.transpose();
-  }
+  if (active & 1u)
+    clglm_design_partials(exp_lin.data(), inv_sum.data(), beta.data(), rows,
+                          cols, classes, y, scalar_y,
+                          scratch.alloc<double>(static_cast<size_t>(rows)), dx);
   if (active & 4u) std::copy_n(ctx.in[0].data, rows * cols, xs);
 }
 
-// clglm_rows_fwd's backward: d term_i / d x_i = (e_{y_i} - p_i) beta', and
+// clglm_rows_fwd's backward: d term_i / d x_i (clglm_design_partials), and
 // the intercept and weights add each row's e_{y_i} - p_i, scaled by row i's
 // adjoint.
 void clglm_rows_bwd(KernelCtx& ctx) {

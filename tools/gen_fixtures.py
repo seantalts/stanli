@@ -38,8 +38,13 @@ O0_FIXTURES = {
     "kernel_udf_activity",
     "kernel_udf_activity_data",
     "stdlib_matrix_fatal_error",
-    # O1 would inline cols_of/rows_of into each of its 648 calls (1.4 MB).
-    "stdlib_matrix_overloads",
+    # O1 would inline cols_of/rows_of into each of their calls (1.4 MB
+    # when the five were one file with 648 calls).
+    "stdlib_matrix_overloads_multi_normal",
+    "stdlib_matrix_overloads_multi_normal_cholesky",
+    "stdlib_matrix_overloads_multi_normal_prec",
+    "stdlib_matrix_overloads_multi_student_t",
+    "stdlib_matrix_overloads_multi_student_t_cholesky",
     "gq_rng_udf_effect",
     "gq_runtime_int_index",
     "gq_udf_branch_rng",
