@@ -22,3 +22,6 @@ notes/performance/data/2026-11-23-forward-loop-storage/*.tsv -text whitespace=-b
 notes/triage/data/*.log -text whitespace=-blank-at-eol
 # Fuzz inputs are bytes: a line-ending conversion would change them.
 tests/fuzz/corpus/** -text
+
+# Highlight Stan function libraries as Stan on GitHub.
+*.stanfunctions linguist-language=Stan
