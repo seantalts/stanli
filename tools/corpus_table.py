@@ -152,6 +152,10 @@ def _trial_points(model, trial, config):
 def _catalog_pairs(model, record, row, config):
     """Validate the raw paired oracle and recompute every published statistic."""
     rounds = config["rounds"]
+    raw_rounds = record["row"].get("paired_rounds")
+    if raw_rounds is not None and type(raw_rounds) is not int:
+        # tools/loaded_models.py reads the raw count; a string there would hide the round spread.
+        raise ValueError(f"Invalid raw paired_rounds for {model}: {raw_rounds!r}")
     values = {key: _catalog_number(row, key) for key in GRADIENT_FIELDS}
     measured = any(value is not None for value in values.values())
     pairs = record["gradients"]
@@ -253,52 +257,119 @@ def _catalog_setup(model, record, row, config, gradients, count):
     return values
 
 
-def _substitutions(directory, manifest):
-    """Published reruns of loaded models, rechecked against the recorded loads."""
+def _threshold(value):
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def _gzip_json(path):
+    return json.loads(gzip.decompress(Path(path).read_bytes()))
+
+
+def _substitution_document(directory, manifest):
+    """The published substitutions.json, checked for shape only, or None for a single run.
+
+    Runs published before the spread rule have no max_spread and are checked by load alone.
+    """
     path = directory / "substitutions.json"
     if not path.exists():
         return None
     document = json.loads(path.read_text())
-    threshold = document.get("max_load")
-    if (document.get("primary_run_id") != manifest["run_id"]
-            or type(threshold) not in (int, float) or not math.isfinite(threshold) or threshold <= 0
-            or not isinstance(document.get("reruns"), list) or not document["reruns"]):
+    threshold, spread = document.get("max_load"), document.get("max_spread")
+    reruns, models = document.get("reruns"), document.get("models")
+    if (document.get("primary_run_id") != manifest["run_id"] or not _threshold(threshold)
+            or ("max_spread" in document and not _threshold(spread))
+            or not isinstance(reruns, list) or not reruns
+            or not all(isinstance(run_id, str) and run_id for run_id in reruns)
+            or not isinstance(models, dict) or not set(models.values()) <= set(reruns)):
         raise ValueError("Invalid substitutions.json")
-    reruns = []
-    for run_id in document["reruns"]:
-        rerun = json.loads((directory / "reruns" / run_id / "benchmark-manifest.json").read_text())
-        if rerun["run_id"] != run_id:
-            raise ValueError(f"Rerun identity differs: {run_id}")
-        reruns.append((rerun, gzip.decompress(
-            (directory / "reruns" / run_id / "events.jsonl.gz").read_bytes()).decode()))
-    events = gzip.decompress((directory / "events.jsonl.gz").read_bytes()).decode()
-    suppliers, still_loaded = plan_substitutions(manifest, events, reruns, threshold)
-    if (document.get("models") != {m: r for m, r in suppliers.items() if r != manifest["run_id"]}
-            or document.get("still_loaded") != still_loaded):
-        raise ValueError("substitutions.json differs from the recorded load averages")
-    document["started_utc"] = {rerun["run_id"]: rerun["started_utc"] for rerun, _ in reruns}
     return document
 
 
+def _check_substitutions(directory, manifest, config, document, details):
+    """Recheck each substitution against validated records and the recorded loads and rounds."""
+    spread = document.get("max_spread")
+    reruns = []
+    for run_id in document["reruns"]:
+        rerun_directory = directory / "reruns" / run_id
+        # Each rerun is validated as a run of its own: run IDs, input hashes and timings.
+        _, rerun, rerun_details = _run_artifacts(rerun_directory, allow_filter=True)
+        if rerun["run_id"] != run_id:
+            raise ValueError(f"Rerun identity differs: {run_id}")
+        for model, source in document["models"].items():
+            if source == run_id and details[model] != rerun_details.get(model):
+                raise ValueError(f"Published record differs from its rerun: {model}")
+        reruns.append((rerun, gzip.decompress((rerun_directory / "events.jsonl.gz").read_bytes()).decode(),
+                       list(rerun_details.values()) if spread is not None else ()))
+    events = gzip.decompress((directory / "events.jsonl.gz").read_bytes()).decode()
+    primary_records = ()
+    if spread is not None:
+        # The published records hold each replaced model's rerun; put back the primary's own,
+        # after checking them as strictly as the published ones.
+        replaced = _gzip_json(directory / "replaced-results.json.gz")
+        if (not isinstance(replaced, list)
+                or sorted(record["model"] for record in replaced) != sorted(document["models"])):
+            raise ValueError("replaced-results.json.gz must hold exactly the replaced models")
+        records = dict(details)
+        for record in replaced:
+            row = {key: str(value) for key, value in record["row"].items()}
+            _check_record(record["model"], record, row, manifest, config, manifest["run_id"])
+            records[record["model"]] = record
+        primary_records = list(records.values())
+    suppliers, still_loaded = plan_substitutions(manifest, events, reruns, document["max_load"], spread,
+                                                 primary_records)
+    if (document["models"] != {m: r for m, r in suppliers.items() if r != manifest["run_id"]}
+            or document.get("still_loaded") != still_loaded):
+        raise ValueError("substitutions.json differs from the recorded load averages")
+
+
 def _substitution_note(manifest_path):
+    """Describe the substitutions; validated_catalog has already checked them."""
     directory = Path(manifest_path).parent
-    document = _substitutions(directory, json.loads(Path(manifest_path).read_text()))
+    document = _substitution_document(directory, json.loads(Path(manifest_path).read_text()))
     if document is None:
         return ""
+    started = {run_id: json.loads((directory / "reruns" / run_id / "benchmark-manifest.json").read_text())
+               ["started_utc"] for run_id in document["reruns"]}
     models = document["models"]
     plural = len(models) != 1
-    note = (f"{len(models)} model{'s were' if plural else ' was'} measured while the 1-minute load "
-            f"average was above {document['max_load']:g} and timed again.")
+    spread = document.get("max_spread")
+    if spread is None:
+        note = (f"{len(models)} model{'s were' if plural else ' was'} measured while the 1-minute load "
+                f"average was above {document['max_load']:g} and timed again.")
+    else:
+        note = (f"{len(models)} model{'s were' if plural else ' was'} timed again because the 1-minute "
+                f"load average was above {document['max_load']:g}, or because the slowest paired round "
+                f"took more than {1 + spread:g} times as long as the fastest.")
     for run_id in document["reruns"]:
         supplied = sorted(model for model, source in models.items() if source == run_id)
         if supplied:
             note += (" " + ", ".join(f"`{_catalog_cell(model)}`" for model in supplied)
                      + f" {'is' if len(supplied) == 1 else 'are'} from run `{_catalog_cell(run_id)}` "
-                     f"({_catalog_cell(document['started_utc'][run_id][:10])}).")
+                     f"({_catalog_cell(started[run_id][:10])}).")
     if document["still_loaded"]:
-        note += (f" The load was above {document['max_load']:g} again in the rerun of "
+        note += ((f" The load was above {document['max_load']:g} again in the rerun of "
+                  if spread is None else " The rerun was flagged again for ")
                  + ", ".join(f"`{_catalog_cell(model)}`" for model in document["still_loaded"]) + ".")
     return note
+
+
+def _check_record(model, record, row, manifest, config, run_id):
+    """Check one model's summary row and raw record against its run's manifest."""
+    inputs = manifest["identity"]["inputs"]
+    raw = record["row"]
+    if row.get("run_id") != run_id or raw.get("run_id") != run_id:
+        raise ValueError(f"Gradient run identity differs: {model}")
+    if model not in inputs or any(not inputs[model].get(key) or record["inputs"].get(key) != inputs[model][key]
+                                  for key in ("stan", "data")):
+        raise ValueError(f"Gradient input hashes differ: {model}")
+    if any(value != str(raw.get(key, "")) for key, value in row.items()):
+        raise ValueError(f"TSV/raw result row differs: {model}")
+    if (record.get("status") not in ("ok", "failed", "censored") or "sampling" in record
+            or any(key in row for key in ("stanli_sample_s", "cmdstan_sample_s"))):
+        raise ValueError(f"Invalid gradient/setup record: {model}")
+    count = _point_source(model, manifest["identity"]["protocol"], inputs[model], record, row)
+    gradients = _catalog_pairs(model, record, row, config)
+    _catalog_setup(model, record, row, config, gradients, count)
 
 
 def validated_catalog(summary_path, records_path, manifest_path, allow_filter=False):
@@ -306,7 +377,8 @@ def validated_catalog(summary_path, records_path, manifest_path, allow_filter=Fa
     rows = _catalog_rows(summary_path)
     manifest = json.loads(Path(manifest_path).read_text())
     config = _catalog_config(manifest, allow_filter)
-    substitutions = _substitutions(Path(manifest_path).parent, manifest)
+    directory = Path(manifest_path).parent
+    substitutions = _substitution_document(directory, manifest)
     suppliers = substitutions["models"] if substitutions else {}
     with gzip.open(records_path, "rt") as stream:
         records = json.load(stream)
@@ -315,26 +387,14 @@ def validated_catalog(summary_path, records_path, manifest_path, allow_filter=Fa
     details = {record["model"]: record for record in records}
     inputs = manifest["identity"]["inputs"]
     if (not inputs or len(details) != len(records) or set(details) != set(inputs)
-            or {row["model"] for row in rows} != set(inputs)):
+            or {row["model"] for row in rows} != set(inputs) or not set(suppliers) <= set(inputs)):
         raise ValueError("Summary/raw result inventory must match every manifest input")
     for row in rows:
         model = row["model"]
-        record = details[model]
-        raw = record["row"]
-        run_id = suppliers.get(model, manifest["run_id"])
-        if row.get("run_id") != run_id or raw.get("run_id") != run_id:
-            raise ValueError(f"Gradient run identity differs: {model}")
-        if any(not inputs[model].get(key) or record["inputs"].get(key) != inputs[model][key]
-               for key in ("stan", "data")):
-            raise ValueError(f"Gradient input hashes differ: {model}")
-        if any(value != str(raw.get(key, "")) for key, value in row.items()):
-            raise ValueError(f"TSV/raw result row differs: {model}")
-        if (record.get("status") not in ("ok", "failed", "censored") or "sampling" in record
-                or any(key in row for key in ("stanli_sample_s", "cmdstan_sample_s"))):
-            raise ValueError(f"Invalid gradient/setup record: {model}")
-        count = _point_source(model, manifest["identity"]["protocol"], inputs[model], record, row)
-        gradients = _catalog_pairs(model, record, row, config)
-        _catalog_setup(model, record, row, config, gradients, count)
+        _check_record(model, details[model], row, manifest, config,
+                      suppliers.get(model, manifest["run_id"]))
+    if substitutions:
+        _check_substitutions(directory, manifest, config, substitutions, details)
     return rows, manifest, details
 
 

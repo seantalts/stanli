@@ -4,6 +4,7 @@
 import csv
 import contextlib
 import copy
+import gzip
 import json
 import os
 import tempfile
@@ -18,6 +19,7 @@ from types import SimpleNamespace
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "tests"))
 
 from harnesses.corpus_bench import (COLS, PROTOCOL, row_line,
     upgrade_header, Runner, PhaseFailure, parse_timing, check_pair,
@@ -457,6 +459,9 @@ class SetupEstimateTests(SetupEstimateFixture):
         self.assertNotIn("cmdstan_build_s", record["row"])
         self.assertNotIn("cmdstan_estimated_s", record["row"])
         self.assertEqual(record["setup"]["cmdstan_build"]["status"], "failed")
+        # Every paired round passed, so the rounds can still be compared.
+        from tools.loaded_models import record_ratio
+        self.assertEqual(record_ratio(record), 1.0)
 
     def test_timed_out_build_is_censored_without_an_estimate(self):
         self.failures["m/cmdstan-build"] = "timeout"
@@ -827,6 +832,14 @@ class BenchmarkCatalogTests(unittest.TestCase):
         self.records[0]["gradients"].pop()
         with self.assertRaisesRegex(ValueError, "Incomplete paired"):
             self.render()
+
+    def test_raw_paired_rounds_must_be_an_integer(self):
+        # The TSV holds text, so only the raw record shows that "6" is not the count 6.
+        for value in ("6", 6.0, True):
+            self.records[0]["row"]["paired_rounds"] = value
+            self.rows[0]["paired_rounds"] = str(value)
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "paired_rounds"):
+                self.render()
 
     def test_failed_ordinary_build_preserves_gradients_and_stanli_estimate(self):
         self.records[0]["status"] = "failed"
@@ -1338,7 +1351,10 @@ class PublishVectorizedTests(VectorizedFixture):
 
 
 def write_run(summary, manifest, records, loads):
-    """A run directory whose measured commands record the given 1-minute load per model."""
+    """A run directory whose measured commands record the given 1-minute load per model.
+
+    A load of None records no load average, as on a platform without one.
+    """
     from benchmark_artifact_fixture import write_artifacts
     run = pathlib.Path(str(summary) + ".run")
     run.mkdir(parents=True)
@@ -1354,10 +1370,25 @@ def write_run(summary, manifest, records, loads):
                   f"{model}/gradient/0/cmdstan", f"{model}/prepare/0"]
         for phase in phases:
             events.append(dict(id=len(events), phase=phase, status="ok",
-                               load_average=[20.0 if "build" in phase else
-                                             load if phase.endswith("cmdstan") else 4.0, 4.0, 4.0]))
+                               load_average=None if load is None else
+                               [20.0 if "build" in phase else
+                                load if phase.endswith("cmdstan") else 4.0, 4.0, 4.0]))
     (run / "events.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events))
     return summary
+
+
+def set_rounds(record, stanli, cmdstan):
+    """Give each paired round these times and recompute the summary row from them."""
+    from benchmark_artifact_fixture import raw_trial
+    for pair, s, c in zip(record["gradients"], stanli, cmdstan):
+        pair["stanli"], pair["cmdstan"] = raw_trial(s), raw_trial(c)
+    record["row"].update(summarize_pairs(record["gradients"]))
+    return record
+
+
+# The fixture's medians (350 and 700 ns) with every round alike, or with one slow Stanli round.
+QUIET = ([350] * 6, [700] * 6)
+NOISY = ([350, 350, 350, 350, 350, 500], [700] * 6)
 
 
 class RerunFixture(unittest.TestCase):
@@ -1367,11 +1398,16 @@ class RerunFixture(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = pathlib.Path(self.temp.name)
         self.manifest, self.records, _ = artifact_fixture()
+        set_rounds(self.records[0], *QUIET)
 
-    def primary(self, loads):
-        return write_run(self.root / "primary.tsv", self.manifest, self.records, loads)
+    def primary(self, loads, rounds=None):
+        records = copy.deepcopy(self.records)
+        for record in records:
+            if record["model"] in (rounds or {}):
+                set_rounds(record, *rounds[record["model"]])
+        return write_run(self.root / "primary.tsv", self.manifest, records, loads)
 
-    def rerun(self, name, models, loads, **identity):
+    def rerun(self, name, models, loads, rounds=None, **identity):
         manifest = copy.deepcopy(self.manifest)
         manifest["run_id"] = name
         manifest["started_utc"] = "2026-09-22T00:00:00Z"
@@ -1381,14 +1417,21 @@ class RerunFixture(unittest.TestCase):
         records = [copy.deepcopy(r) for r in self.records if r["model"] in models]
         for record in records:
             record["row"]["run_id"] = name
+            if record["model"] in (rounds or {}):
+                set_rounds(record, *rounds[record["model"]])
         return write_run(self.root / f"{name}.tsv", manifest, records,
                          {m: loads.get(m, 4.0) for m in models})
 
-    def publish(self, primary, reruns, max_load=6.0):
+    def publish(self, primary, reruns, max_load=6.0, **options):
         from tools.publish_corpus_bench import publish
         with contextlib.redirect_stdout(io.StringIO()):
-            publish(primary, self.root / "published", reruns=reruns, max_load=max_load)
+            publish(primary, self.root / "published", reruns=reruns, max_load=max_load, **options)
         return self.root / "published"
+
+    def render(self, published):
+        from tools.corpus_table import render_catalog
+        return render_catalog(*[published / name for name in (
+            "benchmark-summary.tsv", "model-results.json.gz", "benchmark-manifest.json")])
 
 
 class LoadedModelTests(RerunFixture):
@@ -1404,11 +1447,145 @@ class LoadedModelTests(RerunFixture):
             main([str(primary), "--max-load", "4.5"])
         self.assertEqual(output.getvalue(), "failed,good\n")
 
-    def test_a_measured_command_without_a_load_record_is_an_error(self):
+    def test_lists_models_whose_rounds_disagree_even_on_a_quiet_machine(self):
+        from tools.loaded_models import main
+        primary = self.primary({"good": 4.0, "failed": 4.0}, rounds={"good": NOISY})
+        output, report = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(report):
+            main([str(primary)])
+        self.assertEqual(output.getvalue(), "good\n")
+        self.assertIn("good: rounds differ by 43%", report.getvalue())
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            main([str(primary), "--max-spread", "0.5"])
+        self.assertEqual(output.getvalue(), "\n")
+
+    def test_round_spread_takes_the_noisier_engine_and_skips_unmeasured_records(self):
+        from tools.loaded_models import record_ratio, round_ratios
+        # Rate_4_model's published Stanli rounds in the 0.37.0 corpus run.
+        rate4 = set_rounds(copy.deepcopy(self.records[0]), [178, 190, 190, 176, 183, 137], [700] * 6)
+        self.assertAlmostEqual(record_ratio(rate4), 190 / 137)
+        self.assertGreater(record_ratio(rate4), 1.25)
+        cmdstan = set_rounds(copy.deepcopy(self.records[0]), [350] * 6, [700] * 5 + [1050])
+        self.assertEqual(round_ratios(cmdstan["gradients"]), dict(stanli=1.0, cmdstan=1.5))
+        self.assertEqual(record_ratio(cmdstan), 1.5)
+        self.assertEqual(record_ratio(set_rounds(copy.deepcopy(self.records[0]), *QUIET)), 1.0)
+        self.assertIsNone(record_ratio(self.records[1]))
+        one_round = copy.deepcopy(self.records[0])
+        one_round["gradients"] = one_round["gradients"][:1]
+        self.assertIsNone(record_ratio(one_round))
+
+    def test_a_null_load_is_no_evidence_but_a_malformed_load_is_an_error(self):
         from tools.loaded_models import measurement_loads
-        events = json.dumps(dict(id=0, phase="good/gradient/0/stanli", load_average=None))
-        with self.assertRaisesRegex(ValueError, "load"):
-            measurement_loads(events, {"good"})
+        events = [json.dumps(dict(id=0, phase="good/gradient/0/stanli", load_average=None)),
+                  json.dumps(dict(id=1, phase="good/gradient/0/cmdstan", load_average=[7.0, 1.0, 1.0]))]
+        self.assertEqual(measurement_loads(events[0], {"good"}), {})
+        self.assertEqual(measurement_loads("\n".join(events), {"good"}), {"good": 7.0})
+        for load in ([], ["7"], "7", 7.0, [float("nan")], [float("inf")], [float("-inf")], [-0.5]):
+            bad = json.dumps(dict(id=0, phase="good/gradient/0/stanli", load_average=load))
+            with self.subTest(load=load), self.assertRaisesRegex(ValueError, "load"):
+                measurement_loads(bad, {"good"})
+
+    def test_without_load_averages_the_spread_rule_selects_and_publishes(self):
+        from tools.loaded_models import main
+        primary = self.primary({"good": None, "failed": None}, rounds={"good": NOISY})
+        output, report = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(report):
+            main([str(primary)])
+        self.assertEqual(output.getvalue(), "good\n")
+        self.assertIn("No load average was recorded", report.getvalue())
+        published = self.publish(primary, [self.rerun("rerun1", ["good"], {"good": None})])
+        substitutions = json.loads((published / "substitutions.json").read_text())
+        self.assertEqual((substitutions["models"], substitutions["still_loaded"]), ({"good": "rerun1"}, []))
+        self.assertIn("rerun1", self.render(published))
+        shutil.rmtree(published)
+        with self.assertRaisesRegex(ValueError, "above the load threshold"):
+            self.publish(primary, [self.rerun("rerun2", ["failed"], {"failed": None})])
+
+    def test_spread_counts_whenever_every_round_was_summarized(self):
+        from tools.loaded_models import record_ratio
+        noisy = set_rounds(copy.deepcopy(self.records[0]), *NOISY)
+        failed_later = dict(copy.deepcopy(noisy), status="failed")
+        failed_later["row"]["note"] = "cmdstan build failed"
+        self.assertAlmostEqual(record_ratio(failed_later), 0.5 / 0.35)
+        unsummarized = copy.deepcopy(failed_later)
+        del unsummarized["row"]["paired_rounds"]
+        self.assertIsNone(record_ratio(unsummarized))
+        partial = copy.deepcopy(failed_later)
+        partial["gradients"] = partial["gradients"][:3]
+        self.assertIsNone(record_ratio(partial))
+        for value in ("6", 6.0, True):
+            invalid = copy.deepcopy(failed_later)
+            invalid["row"]["paired_rounds"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "paired_rounds"):
+                record_ratio(invalid)
+        from tools.loaded_models import main
+        self.records[0]["status"] = "failed"
+        primary = self.primary({"good": 4.0, "failed": 4.0}, rounds={"good": NOISY})
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            main([str(primary)])
+        self.assertEqual(output.getvalue(), "good\n")
+
+    def test_round_spread_rejects_zero_and_non_finite_timings(self):
+        from tools.loaded_models import record_ratio
+        for field, value in (("elapsed_ns", 0), ("elapsed_ns", float("nan")), ("iterations", 0),
+                             ("elapsed_ns", float("inf")), ("elapsed_ns", -1)):
+            record = set_rounds(copy.deepcopy(self.records[0]), *NOISY)
+            record["gradients"][2]["cmdstan"]["points"][0][field] = value
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "timing"):
+                record_ratio(record)
+
+    def test_a_spread_of_exactly_the_threshold_is_not_flagged(self):
+        from harnesses.corpus_bench import spread_warning
+        from tools.loaded_models import main, record_ratio
+        boundary = ([400] * 5 + [500], [700] * 6)
+        self.assertEqual(record_ratio(set_rounds(copy.deepcopy(self.records[0]), *boundary)), 1.25)
+        self.assertIsNone(spread_warning("good", set_rounds(copy.deepcopy(self.records[0]), *boundary)))
+        primary = self.primary({"good": 4.0, "failed": 4.0}, rounds={"good": boundary})
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            main([str(primary)])
+        self.assertEqual(output.getvalue(), "\n")
+        with self.assertRaisesRegex(ValueError, "round spread threshold 0.25"):
+            self.publish(primary, [self.rerun("rerun1", ["good"], {})])
+
+    def test_a_ratio_equal_to_one_plus_the_threshold_is_not_flagged(self):
+        # 110 / 100 - 1 is slightly more than 0.1 in floating point, but 110 / 100 equals 1 + 0.1.
+        from harnesses.corpus_bench import spread_warning
+        from tools.loaded_models import disagree, main, record_ratio
+        boundary = ([100] * 5 + [110], [700] * 6)
+        self.assertGreater(110 / 100 - 1, 0.1)
+        self.assertEqual(record_ratio(set_rounds(copy.deepcopy(self.records[0]), *boundary)), 1.1)
+        self.assertFalse(disagree(1.1, 0.1))
+        self.assertTrue(disagree(1.1000000000000003, 0.1))
+        self.assertIsNone(spread_warning("good", set_rounds(copy.deepcopy(self.records[0]), *boundary),
+                                         max_spread=0.1))
+        primary = self.primary({"good": 4.0, "failed": 4.0}, rounds={"good": boundary})
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            main([str(primary), "--max-spread", "0.1"])
+        self.assertEqual(output.getvalue(), "\n")
+
+    def test_both_clis_reject_a_threshold_that_is_not_a_positive_finite_number(self):
+        from tools.loaded_models import main as select
+        from tools.publish_corpus_bench import main as publish
+        primary = self.primary({"good": 9.0, "failed": 5.0})
+        rerun = self.rerun("rerun1", ["good"], {})
+        for option in ("--max-spread", "--max-load"):
+            for value in ("nan", "inf", "-inf", "-0.25", "0", "abc"):
+                for name, argv in (
+                        ("select", [str(primary), f"{option}={value}"]),
+                        ("publish", [str(primary), str(self.root / "out"), "--rerun", str(rerun),
+                                     f"{option}={value}"])):
+                    stderr = io.StringIO()
+                    with self.subTest(cli=name, option=option, value=value), \
+                            contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr), \
+                            self.assertRaises(SystemExit) as raised:
+                        (select if name == "select" else publish)(argv)
+                    self.assertEqual(raised.exception.code, 2)
+                    self.assertIn("finite number above zero", stderr.getvalue())
+        self.assertFalse((self.root / "out").exists())
 
 
 class PublishRerunTests(RerunFixture):
@@ -1458,7 +1635,7 @@ class PublishRerunTests(RerunFixture):
         published = self.publish(primary, [first])
         substitutions = json.loads((published / "substitutions.json").read_text())
         self.assertEqual(substitutions["still_loaded"], ["good"])
-        self.assertIn("above 6 again", (published / "README.md").read_text())
+        self.assertIn("flagged again for `good`", (published / "README.md").read_text())
         shutil.rmtree(published)
         second = self.rerun("rerun2", ["good"], {})
         published = self.publish(primary, [first, second])
@@ -1488,10 +1665,143 @@ class PublishRerunTests(RerunFixture):
     def test_max_load_needs_a_rerun(self):
         from tools.publish_corpus_bench import main
         primary = self.primary({"good": 9.0, "failed": 5.0})
-        argv = ["publish_corpus_bench.py", str(primary), str(self.root / "out"), "--max-load", "6"]
-        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stderr(io.StringIO()), \
-                self.assertRaises(SystemExit):
-            main()
+        for option in (["--max-load", "6"], ["--max-spread", "0.25"]):
+            argv = ["publish_corpus_bench.py", str(primary), str(self.root / "out"), *option]
+            with self.subTest(option=option[0]), mock.patch.object(sys, "argv", argv), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                main()
+
+
+class PublishSpreadTests(RerunFixture):
+    def test_rerun_replaces_a_model_whose_rounds_disagree(self):
+        primary = self.primary({"good": 4.0, "failed": 4.0}, rounds={"good": NOISY})
+        published = self.publish(primary, [self.rerun("rerun1", ["good"], {})])
+        substitutions = json.loads((published / "substitutions.json").read_text())
+        self.assertEqual((substitutions["max_spread"], substitutions["models"], substitutions["still_loaded"]),
+                         (0.25, {"good": "rerun1"}, []))
+        with gzip.open(published / "replaced-results.json.gz") as stream:
+            replaced = json.load(stream)
+        self.assertEqual([(r["model"], r["row"]["stanli_ns_grad"]) for r in replaced], [("good", 350)])
+        self.assertEqual(replaced[0]["gradients"][5]["stanli"]["points"][0]["elapsed_ns"], 500 * 1000000)
+        self.assertIn("replaced-results.json.gz", (published / "SHA256SUMS").read_text())
+        readme = self.render(published)
+        self.assertIn("more than 1.25 times as long as the fastest", readme)
+        self.assertIn("rerun1", readme)
+
+    def test_rerun_must_cover_every_model_whose_rounds_disagree(self):
+        primary = self.primary({"good": 4.0, "failed": 4.0}, rounds={"good": NOISY})
+        with self.assertRaisesRegex(ValueError, "round spread threshold 0.25"):
+            self.publish(primary, [self.rerun("rerun1", ["failed"], {})])
+
+    def test_a_rerun_whose_rounds_disagree_again_is_noted(self):
+        primary = self.primary({"good": 4.0, "failed": 4.0}, rounds={"good": NOISY})
+        published = self.publish(primary, [self.rerun("rerun1", ["good"], {}, rounds={"good": NOISY})])
+        self.assertEqual(json.loads((published / "substitutions.json").read_text())["still_loaded"], ["good"])
+
+    def test_without_a_spread_threshold_only_the_load_counts(self):
+        primary = self.primary({"good": 4.0, "failed": 4.0}, rounds={"good": NOISY})
+        with self.assertRaisesRegex(ValueError, "above the load threshold 6 in the primary"):
+            self.publish(primary, [self.rerun("rerun1", ["good"], {})], max_spread=None)
+        for run in ("primary", "rerun1"):
+            shutil.rmtree(self.root / f"{run}.tsv.run")
+        primary = self.primary({"good": 9.0, "failed": 4.0}, rounds={"good": NOISY})
+        published = self.publish(primary, [self.rerun("rerun1", ["good"], {})], max_spread=None)
+        self.assertNotIn("max_spread", json.loads((published / "substitutions.json").read_text()))
+        self.assertFalse((published / "replaced-results.json.gz").exists())
+        self.assertIn("measured while the 1-minute load average was above 6", self.render(published))
+
+    def test_renderer_rechecks_the_spread_rule_from_the_replaced_records(self):
+        primary = self.primary({"good": 4.0, "failed": 4.0}, rounds={"good": NOISY})
+        published = self.publish(primary, [self.rerun("rerun1", ["good"], {})])
+        substitutions = json.loads((published / "substitutions.json").read_text())
+        substitutions["max_spread"] = 0.5
+        (published / "substitutions.json").write_text(json.dumps(substitutions))
+        with self.assertRaisesRegex(ValueError, "round spread threshold 0.5"):
+            self.render(published)
+        substitutions["max_spread"] = 0.25
+        (published / "substitutions.json").write_text(json.dumps(substitutions))
+        (published / "replaced-results.json.gz").write_bytes(gzip.compress(b"[]"))
+        with self.assertRaisesRegex(ValueError, "replaced models"):
+            self.render(published)
+
+    def test_renderer_validates_replaced_records_before_trusting_their_spread(self):
+        primary = self.primary({"good": 4.0, "failed": 4.0}, rounds={"good": NOISY})
+        published = self.publish(primary, [self.rerun("rerun1", ["good"], {})])
+        path = published / "replaced-results.json.gz"
+        original = _read_gzip_json(path)
+
+        def point(record):
+            return record["gradients"][0]["stanli"]["points"][0]
+
+        changes = {
+            "an unrelated run ID": ("run identity", lambda r: r["row"].update(run_id="other")),
+            "the wrong source hash": ("input hashes", lambda r: r["inputs"].update(stan="other-stan")),
+            "a zero timing": ("raw gradient trial", lambda r: point(r).update(elapsed_ns=0)),
+            "a NaN timing": ("raw gradient trial", lambda r: point(r).update(elapsed_ns=float("nan"))),
+            "a timing below the window": ("raw gradient trial", lambda r: point(r).update(
+                elapsed_ns=1000, iterations=1)),
+            "a summary that differs from its rounds": ("disagree", lambda r: r["row"].update(
+                stanli_ns_grad=1)),
+        }
+        for name, (message, change) in changes.items():
+            records = copy.deepcopy(original)
+            change(records[0])
+            path.write_bytes(gzip.compress(json.dumps(records).encode()))
+            with self.subTest(name), self.assertRaisesRegex(ValueError, message):
+                self.render(published)
+        path.write_bytes(gzip.compress(json.dumps(original).encode()))
+        self.assertIn("rerun1", self.render(published))
+
+    def test_renderer_validates_rerun_records_before_trusting_their_spread(self):
+        primary = self.primary({"good": 4.0, "failed": 4.0}, rounds={"good": NOISY})
+        published = self.publish(primary, [self.rerun("rerun1", ["good"], {})])
+        rerun_path = published / "reruns/rerun1/model-results.json.gz"
+        original = _read_gzip_json(rerun_path)
+        changes = {
+            "an unrelated run ID": ("run identity", lambda r: r["row"].update(run_id="other")),
+            "the wrong data hash": ("input hashes", lambda r: r["inputs"].update(data="other-data")),
+            "a zero timing": ("raw gradient trial",
+                              lambda r: r["gradients"][1]["cmdstan"]["points"][0].update(elapsed_ns=0)),
+        }
+        for name, (message, change) in changes.items():
+            records = copy.deepcopy(original)
+            change(records[0])
+            rerun_path.write_bytes(gzip.compress(json.dumps(records).encode()))
+            with self.subTest(name), self.assertRaisesRegex(ValueError, message):
+                self.render(published)
+        rerun_path.write_bytes(gzip.compress(json.dumps(original).encode()))
+        # The published record of a replaced model must be the rerun's own.
+        published_path = published / "model-results.json.gz"
+        records = _read_gzip_json(published_path)
+        next(r for r in records if r["model"] == "good")["build_cache"] = dict(hit=False)
+        published_path.write_bytes(gzip.compress(json.dumps(records).encode()))
+        with self.assertRaisesRegex(ValueError, "differs from its rerun"):
+            self.render(published)
+
+
+def _read_gzip_json(path):
+    return json.loads(gzip.decompress(pathlib.Path(path).read_bytes()))
+
+
+class SpreadFlagTests(RerunFixture):
+    def test_corpus_bench_flags_disagreeing_rounds_and_lists_every_model_to_rerun(self):
+        from harnesses.corpus_bench import rerun_advice, spread_warning
+        noisy = set_rounds(copy.deepcopy(self.records[0]), *NOISY)
+        self.assertIn("1.43 times as long as the fastest (more than 1.25)", spread_warning("good", noisy))
+        self.assertIsNone(spread_warning("good", self.records[0]))
+        self.assertIsNone(spread_warning("failed", self.records[1]))
+        events = "".join(json.dumps(dict(id=i, phase=phase, load_average=[load, 1.0, 1.0])) + "\n"
+                         for i, (phase, load) in enumerate((("good/gradient/0/stanli", 2.0),
+                                                            ("failed/stanli-mir", 7.0))))
+        advice = rerun_advice("run.tsv", events, {"good": noisy, "failed": self.records[1]})
+        self.assertIn("2 models need a rerun (1 measured above load 6, 1 with a round spread above 25%)"
+                      ": failed,good", advice)
+        self.assertIn('tools/loaded_models.py run.tsv', advice)
+        self.assertIsNone(rerun_advice("run.tsv", events.replace("7.0", "2.0"),
+                                       {"good": self.records[0], "failed": self.records[1]}))
+        no_load = json.dumps(dict(id=0, phase="good/gradient/0/stanli", load_average=None)) + "\n"
+        self.assertIn("0 measured above load 6, 1 with a round spread",
+                      rerun_advice("run.tsv", no_load, {"good": noisy, "failed": self.records[1]}))
 
 
 if __name__ == "__main__":

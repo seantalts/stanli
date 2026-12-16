@@ -177,6 +177,9 @@ class FileTests(unittest.TestCase):
             "empty build id": document({"m": with_(fixed(), stanli_build_id="")}),
             "no abi": document({"m": {k: v for k, v in fixed().items() if k != "stanli_abi_version"}}),
             "old schema": dict(document({"m": reference()}), schema=2),
+            "init radius text": document({"m": with_(reference(), init_radius="0.5")}),
+            "negative init radius": document({"m": with_(reference(), init_radius=-1.0)}),
+            "infinite init radius": document({"m": with_(fixed(), init_radius=float("inf"))}),
         }
         for label, doc in bad.items():
             with self.subTest(label=label):
@@ -184,6 +187,12 @@ class FileTests(unittest.TestCase):
                     stream.write(json.dumps(doc).encode())
                 with self.assertRaises(ValueError):
                     bp.load(self.path)
+
+    def test_an_entry_may_record_the_init_radius_of_its_reference_run(self):
+        self.write(document({"r": dict(reference(), init_radius=0.5), "f": dict(fixed(), init_radius=0)}))
+        models = bp.load(self.path)["models"]
+        self.assertEqual((models["r"]["init_radius"], models["f"]["init_radius"]), (0.5, 0))
+        self.assertEqual(bp.points_of(models["r"]), [[0.5, -1.0], [2.0, 3.0]])
 
     def test_the_committed_file_covers_every_corpus_model(self):
         # posteriordb is optional: CI's ctest runs before the job restores
@@ -264,6 +273,57 @@ class MergeTests(unittest.TestCase):
         cases = dict(self.cases, broken=self.files("broken"))
         entry = self.generate(cases)["models"]["broken"]
         self.assertEqual((entry["source"], entry["stanli_build_id"]), ("fixed", "new-build"))
+
+    def test_an_entry_keeps_the_init_radius_that_the_run_used(self):
+        result = dict(fixed(), n_params=1, iterations=[0], points=[[0.0]], init_radius=0.5,
+                      gradients=dict(warmup=1, sampling=1, total=2),
+                      divergences=dict(warmup=0, sampling=0), max_treedepth=dict(warmup=0, sampling=0))
+        self.assertEqual(self.gen._entry(result)["init_radius"], 0.5)
+        self.assertEqual(self.gen._entry(dict(result, error="timed out"))["init_radius"], 0.5)
+        del result["init_radius"]
+        self.assertNotIn("init_radius", self.gen._entry(result))
+
+    def test_the_sampler_receives_the_init_radius_of_a_listed_model(self):
+        # The radius crosses a subprocess, so check each link: the worker's argv,
+        # the worker's parsing, and the options passed to the sampler.
+        import subprocess
+        calls = []
+
+        def run(argv, **_):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout='{"n_params": 1}\n', stderr="")
+
+        stan, data = self.files("probit")
+        with mock.patch.dict(self.gen.INIT_RADIUS, {"probit": 0.5}), \
+                mock.patch.object(self.gen.subprocess, "run", run):
+            self.gen._model_job("probit", stan, data, "lib", "probe", 7, 30, 40, 60, 10)
+            self.gen._model_job("other", stan, data, "lib", "probe", 7, 30, 40, 60, 10)
+        workers = [argv for argv in calls if "--worker" in argv]
+        self.assertEqual([argv[-1] for argv in workers], ["0.5", "2.0"])
+
+        received = []
+
+        class SamplingLib:
+            def __getattr__(self, name):
+                return lambda *args: 1 if name.startswith("stanli_n") or name == "stanli_wa_n_columns" else 0
+
+            def stanli_sample_multi_metric(self, handle, opts, *rest):
+                received.append(opts._obj.init_radius)
+                return 0
+
+        output = io.StringIO()
+        with mock.patch.object(self.gen, "_bind", lambda path: SamplingLib()), \
+                mock.patch.object(self.gen, "_model", lambda *args: None), \
+                mock.patch.object(sys, "argv", ["gen", *workers[0][2:]]), \
+                contextlib.redirect_stdout(output):
+            self.gen.main()
+        self.assertEqual(received, [0.5])
+        # The fake sampler takes no leapfrog steps, so the run stops before choosing points.
+        self.assertIn("did no work", json.loads(output.getvalue())["error"])
+
+    def test_only_listed_models_change_the_init_radius(self):
+        self.assertEqual(self.gen.DEFAULT_INIT_RADIUS, 2.0)
+        self.assertTrue(all(0 <= radius < 2 for radius in self.gen.INIT_RADIUS.values()))
 
     def test_merge_keeps_unselected_entries(self):
         before = self.generate(build="old-build")
@@ -431,6 +491,14 @@ class GeneratorTests(unittest.TestCase):
         broken = doc["models"]["broken"]
         self.assertEqual(broken["source"], "fixed")
         self.assertRegex(broken["reason"], r"reference run|non-finite|failed")
+
+    def test_a_listed_model_starts_from_its_init_radius_and_records_it(self):
+        import gen_benchmark_points as gen
+        with mock.patch.dict(gen.INIT_RADIUS, {"good": 0.5}):
+            doc = self.generate(self.root / "points.json.gz")
+        self.assertEqual(doc["models"]["good"]["source"], "reference_run")
+        self.assertEqual(doc["models"]["good"]["init_radius"], 0.5)
+        self.assertNotIn("init_radius", doc["models"]["broken"])
 
     def test_a_timeout_falls_back_and_is_recorded(self):
         doc = self.generate(self.root / "points.json.gz", warmup=1000000, draws=1000000, timeout=2)

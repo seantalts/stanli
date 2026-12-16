@@ -5,7 +5,8 @@ benchmark data, with the Stanli build that ran it. A reference_run entry holds
 ten points taken from that run and the number of gradient evaluations the run
 took. A fixed entry says why the run could not supply points: the benchmark
 then uses the fixed points built into the timing drivers and the default
-gradient count.
+gradient count. An entry may record the init_radius that its reference run
+started from when the default of 2 could not initialize the model.
 """
 
 import gzip
@@ -95,6 +96,10 @@ def _validate(doc):
             _fail(f"{name}: stanli_build_id is required")
         if not _count(entry.get("stanli_abi_version")):
             _fail(f"{name}: stanli_abi_version is required")
+        radius = entry.get("init_radius")
+        if "init_radius" in entry and (type(radius) not in (int, float) or not math.isfinite(radius)
+                                       or radius < 0):
+            _fail(f"{name}: init_radius must be a finite number of at least 0")
         if entry["source"] == "fixed":
             if not isinstance(entry.get("reason"), str) or not entry["reason"]:
                 _fail(f"{name}: a fixed entry needs a reason")
