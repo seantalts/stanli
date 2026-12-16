@@ -1084,6 +1084,9 @@ let next_leaves plan =
       leaves
   | [] -> assert false
 
+let is_if_else (stmt : Stmt.Located.t) =
+  match stmt.pattern with Stmt.Pattern.IfElse _ -> true | _ -> false
+
 let rec write_stmts_into w plan env stmts =
   List.fold_left stmts ~init:(env, 0) ~f:(fun (env, count) stmt ->
       let env, emitted = write_stmt w plan env stmt in
@@ -1247,13 +1250,8 @@ and write_stmt w plan (env : env) (stmt : Stmt.Located.t) : env * int =
       write_single_stmt w plan (String.Map.remove loopvar env) body;
       add_empty_string w;
       (env, 1)
-  | IfElse (cond, if_true, if_false) ->
-      add_u8 w 6;
-      write_expr w env cond;
-      add_u32 w (if Option.is_some if_false then 2 else 1);
-      write_single_stmt w plan env if_true;
-      Option.iter if_false ~f:(write_single_stmt w plan env);
-      add_empty_string w;
+  | IfElse _ ->
+      write_if_chain w plan env stmt;
       (env, 1)
   | While (cond, body) ->
       add_u8 w 7;
@@ -1300,6 +1298,48 @@ and write_stmt w plan (env : env) (stmt : Stmt.Located.t) : env * int =
       write_expr w env expr;
       add_empty_string w;
       (env, 1)
+
+(* An else-if chain nests one IfElse inside the else branch of the one before
+   it, directly or as the only statement of a Block. Recursing down the chain
+   needs stack in proportion to its length, which a JavaScript engine such as
+   QuickJS runs out of after a few hundred branches. Walk the chain with a
+   loop instead, and close the open statements afterwards, innermost first.
+   The bytes are the same as from the recursive form. *)
+and write_if_chain w plan env (stmt : Stmt.Located.t) =
+  (* None closes an IfElse; Some pos closes a Block whose count is at pos. *)
+  let closers = ref [] in
+  let current = ref stmt in
+  let more = ref true in
+  while !more do
+    more := false;
+    let stmt = !current in
+    match stmt.pattern with
+    | IfElse (cond, if_true, if_false) -> (
+        add_u8 w 6;
+        write_expr w env cond;
+        add_u32 w (if Option.is_some if_false then 2 else 1);
+        write_single_stmt w plan env if_true;
+        closers := None :: !closers;
+        match if_false with
+        | None -> ()
+        | Some if_false -> (
+            match if_false.pattern with
+            | IfElse _ ->
+                current := if_false;
+                more := true
+            | Block [next] when is_if_else next ->
+                add_u8 w 3;
+                closers := Some (reserve_u32 w) :: !closers;
+                current := next;
+                more := true
+            | _ -> write_single_stmt w plan env if_false))
+    | _ -> ignore (write_stmt w plan env stmt)
+  done;
+  List.iter !closers ~f:(function
+    | None -> add_empty_string w
+    | Some count_pos ->
+        patch_u32 w count_pos 1;
+        add_empty_string w)
 
 let write_fun w (definition : Stmt.Located.t Program.fun_def) =
   let names = {taken= lazy (fun_identifiers definition)} in

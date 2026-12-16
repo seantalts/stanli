@@ -1,12 +1,12 @@
 format=stanli-portable-stancjs-v3
 stanc3_src_repo=https://github.com/seantalts/stanc3.git
-stanc3_src_sha=4d944dd3d06dfb0d788e276b06a40eb817f84c58
+stanc3_src_sha=4c00cc814a5508c6cf52c8d15c2511914fd0389b
 opam_switch=stanc3-552
 ocaml_version=5.5.2
 ocaml_target=aarch64-apple-darwin25.6.0
 dune_version=3.24.2
 js_of_ocaml_version=6.4.1
-producer_inputs_sha256=18885773ee7c8dce63938cfb134d5533279926865e631faf2e2272ff974bb300
+producer_inputs_sha256=baea8400456ea05582c31e3e9fcae77412e7322b974eb0d0688cbcbd0f23cae3
 dune_profile=release
 dune_subst=1
-artifact_sha256=6ffbe8e33a81c889a70da26153faa7ebb90c6b47f2c6f701e8543a89b301d714
+artifact_sha256=3d171f506ad2b0cf2cf56472ab6caa554360c99bae83058f15a24b05e9199af6

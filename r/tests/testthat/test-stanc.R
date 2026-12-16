@@ -523,3 +523,152 @@ test_that("runtime asset names match the five published targets", {
 
   expect_equal(actual, published)
 })
+
+# A model whose else-if chain has n branches. Every compiler pass walks the
+# chain, so deep chains test how the JavaScript compiler handles its stack.
+else_if_chain <- function(n) {
+  i <- seq_len(n)
+  paste0("data { int k; } parameters { real mu; } model {\n",
+         paste0(ifelse(i == 1L, "if", "else if"), " (k == ", i,
+                ") mu ~ normal(", i, ", 1);", collapse = "\n"),
+         "\n}\n")
+}
+
+test_that("QuickJS gets a finite stack limit inside R's C stack", {
+  size <- stanli:::quickjs_stack_size
+  reserve <- stanli:::quickjs_stack_reserve
+  expect_null(size(c(size = NA, current = NA, direction = 1, eval_depth = 1)))
+  expect_equal(size(c(size = 8e6, current = 1e6)), 7e6 - reserve)
+  # Less than twice the reserve free: half of what is left.
+  expect_equal(size(c(size = 2e6, current = 1e6)), 5e5)
+  # Never 0, which QuickJS takes as no limit at all.
+  expect_equal(size(c(size = 1e6, current = 1e6)), 1)
+  expect_equal(size(c(size = 1e11, current = 0)), .Machine$integer.max)
+  if (!is.null(size())) expect_gt(size(), 0)
+})
+
+test_that("a JavaScript stack overflow is recognized in each form that reaches R", {
+  overflow <- stanli:::is_js_stack_overflow
+  expect_true(overflow(paste0("stanli_compile: 0,Internal compiler error:\n",
+                              "Stack overflow\n\n\nThis should never happen.")))
+  expect_true(overflow("stanli_compile: 248,Stack_overflow,-9"))
+  expect_true(overflow("stanli_compile: RangeError: Maximum call stack size exceeded"))
+  expect_true(overflow("stanli_compile: InternalError: too much recursion"))
+  expect_true(overflow("stanli_compile: InternalError: stack overflow"))
+  expect_true(overflow("InternalError: stack overflow"))
+  expect_true(overflow(paste0("JavaScript Exception: \nInternalError: ",
+                              "stack overflow\n    at f (<input>:1:25)\n")))
+  expect_false(overflow(paste0("stanli_compile: 0,Semantic error: ",
+                               "Identifier 'Stack_overflow' not in scope.")))
+  # Errors that quote the model can contain the same words.
+  expect_false(overflow(paste0(
+    "stanli_compile: 0,Syntax error in 'string', line 1, column 0:\n",
+    "1: print(\"Internal compiler error: Stack overflow\");")))
+  expect_false(overflow(paste0(
+    "stanli_compile: 0,Semantic error in 'string', line 1:\n",
+    "1: reject(\"RangeError: Maximum call stack size exceeded\", 248,",
+    "Stack_overflow,-9);")))
+})
+
+test_that("an error from the JavaScript engine itself drops the context", {
+  state <- stanli:::stanc_js_ctx
+  old <- state$compilers
+  on.exit(state$compilers <- old, add = TRUE)
+  state$compilers <- list(fake = function(request)
+    stop("InternalError: stack overflow"))
+  err <- tryCatch(stanli:::mir_from_js("model {}", engine = "fake"),
+                  error = conditionMessage)
+  expect_match(err, "ran out of stack space", fixed = TRUE)
+  expect_null(state$compilers[["fake"]])
+
+  # QuickJSR's own error when JavaScript overflows outside the wrapper.
+  if (requireNamespace("QuickJSR", quietly = TRUE)) {
+    ctx <- QuickJSR::JSContext$new(stack_size = 64 * 1024)
+    ctx$source(code = "function deep(n) { return n ? deep(n - 1) + 1 : 0; }")
+    state$compilers <- list(fake = function(request) ctx$call("deep", 1e6))
+    err <- tryCatch(stanli:::mir_from_js("model {}", engine = "fake"),
+                    error = conditionMessage)
+    expect_match(err, "ran out of stack space", fixed = TRUE)
+    expect_null(state$compilers[["fake"]])
+  }
+
+  state$compilers <- list(fake = function(request) stop("engine failure"))
+  expect_error(stanli:::mir_from_js("model {}", engine = "fake"),
+               "engine failure", fixed = TRUE)
+  expect_null(state$compilers[["fake"]])
+})
+
+test_that("a stack overflow under webR is an R error and reloads the compiler", {
+  state <- stanli:::stanc_js_ctx
+  had_loaded <- exists("webr_loaded", envir = state, inherits = FALSE)
+  old_loaded <- state$webr_loaded
+  on.exit(if (had_loaded) state$webr_loaded <- old_loaded else
+            rm("webr_loaded", envir = state), add = TRUE)
+
+  ice <- paste0("stanli_compile: 0,Internal compiler error:\n",
+                "Stack overflow\n")
+  state$webr_loaded <- TRUE
+  eval_js <- function(script)
+    if (grepl("__stanli_webr.error", script, fixed = TRUE)) ice else TRUE
+  expect_error(stanli:::mir_from_webr(eval_js, "model {}"),
+               "ran out of stack space", fixed = TRUE)
+  expect_null(state$webr_loaded)
+
+  state$webr_loaded <- TRUE
+  eval_js <- function(script) stop("RangeError: Maximum call stack size exceeded")
+  expect_error(stanli:::mir_from_webr(eval_js, "model {}"),
+               "ran out of stack space", fixed = TRUE)
+  expect_null(state$webr_loaded)
+})
+
+test_that("a stack overflow in QuickJS is an R error and drops the context", {
+  skip_if_not_installed("QuickJSR")
+  skip_without_js_compiler()
+
+  # Loading the compiler needs about 120 KB of this, and the chain about
+  # 3.4 MB (on arm64 macOS).
+  ctx <- QuickJSR::JSContext$new(stack_size = 512 * 1024)
+  ctx$source(stanli:::stanc_js_path())
+  restore <- use_js_compiler("QuickJSR", ctx)
+  on.exit(restore(), add = TRUE)
+  err <- tryCatch(stanli:::mir_from_js(else_if_chain(1000), engine = "QuickJSR"),
+                  error = conditionMessage)
+  expect_match(err, "ran out of stack space", fixed = TRUE)
+  expect_match(err, "else-if", fixed = TRUE)
+  # The next compilation starts from a fresh context.
+  expect_null(stanli:::stanc_js_ctx$compilers[["QuickJSR"]])
+})
+
+test_that("QuickJS compiles a long else-if chain and stops a deeper one without a crash", {
+  skip_if_not_installed("QuickJSR")
+  skip_if_not_installed("callr")
+  skip_if_no_subprocess()
+  skip_without_js_compiler()
+
+  # In a separate R process, so that a crash fails this test rather than
+  # ending the test run. The compiler's own stack limit there is set from
+  # that process's C stack, as in a user's session, and the chain lengths
+  # are set from that limit: each branch needs about 3.4 KB of stack (on
+  # arm64 macOS), so "ok" stays far below the limit on any platform and
+  # "deep" needs several times more than the limit.
+  result <- callr::r(function(chain) {
+    limit <- stanli:::quickjs_stack_size()
+    if (is.null(limit) || limit > 128 * 2^20) return(list(limit = limit))
+    compile <- function(n) tryCatch({
+      stanli:::mir_from_js(chain(n), engine = "QuickJSR")
+      "compiled"
+    }, error = conditionMessage)
+    list(limit = limit,
+         ok = compile(200L),
+         deep = compile(as.integer(ceiling(4 * limit / 3000))),
+         after = compile(2L))
+  }, args = list(chain = `environment<-`(else_if_chain, baseenv())),
+  libpath = .libPaths())
+
+  if (is.null(result$ok))
+    skip(paste("the C stack size in a child R process is",
+               if (is.null(result$limit)) "unknown" else "very large"))
+  expect_identical(result$ok, "compiled")
+  expect_match(result$deep, "ran out of stack space", fixed = TRUE)
+  expect_identical(result$after, "compiled")
+})
