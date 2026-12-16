@@ -518,4 +518,68 @@ model {
     target += dirichlet_multinomial_lpmf(a1_d | v2_p);
   else if (family == 15 && mask == 1 && propto == 1)
     target += dirichlet_multinomial_lupmf(a1_d | v2_p);
+  else if (family == 16 && mask == 0 && propto == 0)
+    target += multi_normal_lpdf(v1_d | v2_d, m3_d);
+  else if (family == 16 && mask == 0 && propto == 1)
+    target += multi_normal_lupdf(v1_d | v2_d, m3_d);
+  else if (family == 16 && mask == 1 && propto == 0)
+    target += multi_normal_lpdf(v1_p | v2_d, m3_d);
+  else if (family == 16 && mask == 1 && propto == 1)
+    target += multi_normal_lupdf(v1_p | v2_d, m3_d);
+  else if (family == 16 && mask == 2 && propto == 0)
+    target += multi_normal_lpdf(v1_d | v2_p, m3_d);
+  else if (family == 16 && mask == 2 && propto == 1)
+    target += multi_normal_lupdf(v1_d | v2_p, m3_d);
+  else if (family == 16 && mask == 3 && propto == 0)
+    target += multi_normal_lpdf(v1_p | v2_p, m3_d);
+  else if (family == 16 && mask == 3 && propto == 1)
+    target += multi_normal_lupdf(v1_p | v2_p, m3_d);
+  else if (family == 16 && mask == 4 && propto == 0)
+    target += multi_normal_lpdf(v1_d | v2_d, m3_p);
+  else if (family == 16 && mask == 4 && propto == 1)
+    target += multi_normal_lupdf(v1_d | v2_d, m3_p);
+  else if (family == 16 && mask == 5 && propto == 0)
+    target += multi_normal_lpdf(v1_p | v2_d, m3_p);
+  else if (family == 16 && mask == 5 && propto == 1)
+    target += multi_normal_lupdf(v1_p | v2_d, m3_p);
+  else if (family == 16 && mask == 6 && propto == 0)
+    target += multi_normal_lpdf(v1_d | v2_p, m3_p);
+  else if (family == 16 && mask == 6 && propto == 1)
+    target += multi_normal_lupdf(v1_d | v2_p, m3_p);
+  else if (family == 16 && mask == 7 && propto == 0)
+    target += multi_normal_lpdf(v1_p | v2_p, m3_p);
+  else if (family == 16 && mask == 7 && propto == 1)
+    target += multi_normal_lupdf(v1_p | v2_p, m3_p);
+  else if (family == 17 && mask == 0 && propto == 0)
+    target += multi_normal_cholesky_lpdf(v1_d | v2_d, m3_d);
+  else if (family == 17 && mask == 0 && propto == 1)
+    target += multi_normal_cholesky_lupdf(v1_d | v2_d, m3_d);
+  else if (family == 17 && mask == 1 && propto == 0)
+    target += multi_normal_cholesky_lpdf(v1_p | v2_d, m3_d);
+  else if (family == 17 && mask == 1 && propto == 1)
+    target += multi_normal_cholesky_lupdf(v1_p | v2_d, m3_d);
+  else if (family == 17 && mask == 2 && propto == 0)
+    target += multi_normal_cholesky_lpdf(v1_d | v2_p, m3_d);
+  else if (family == 17 && mask == 2 && propto == 1)
+    target += multi_normal_cholesky_lupdf(v1_d | v2_p, m3_d);
+  else if (family == 17 && mask == 3 && propto == 0)
+    target += multi_normal_cholesky_lpdf(v1_p | v2_p, m3_d);
+  else if (family == 17 && mask == 3 && propto == 1)
+    target += multi_normal_cholesky_lupdf(v1_p | v2_p, m3_d);
+  else if (family == 17 && mask == 4 && propto == 0)
+    target += multi_normal_cholesky_lpdf(v1_d | v2_d, m3_p);
+  else if (family == 17 && mask == 4 && propto == 1)
+    target += multi_normal_cholesky_lupdf(v1_d | v2_d, m3_p);
+  else if (family == 17 && mask == 5 && propto == 0)
+    target += multi_normal_cholesky_lpdf(v1_p | v2_d, m3_p);
+  else if (family == 17 && mask == 5 && propto == 1)
+    target += multi_normal_cholesky_lupdf(v1_p | v2_d, m3_p);
+  else if (family == 17 && mask == 6 && propto == 0)
+    target += multi_normal_cholesky_lpdf(v1_d | v2_p, m3_p);
+  else if (family == 17 && mask == 6 && propto == 1)
+    target += multi_normal_cholesky_lupdf(v1_d | v2_p, m3_p);
+  else if (family == 17 && mask == 7 && propto == 0)
+    target += multi_normal_cholesky_lpdf(v1_p | v2_p, m3_p);
+  else if (family == 17 && mask == 7 && propto == 1)
+    target += multi_normal_cholesky_lupdf(v1_p | v2_p, m3_p);
 }

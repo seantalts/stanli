@@ -1377,11 +1377,15 @@ int64_t recorded_tail_scratch(const KernelShape& shape) {
 // the density convention: stan-math drops terms by argument type, so inactive
 // arguments must stay double.
 //
-// multi_normal_cholesky takes the same three arguments in the same shapes --
-// a Cholesky factor instead of a covariance -- so it is the same kernel with
-// one call swapped.
+// These kernels take one y and one mu. A call with an array of either runs
+// runtime/stdlib/matrix/multi_normal.stanfunctions or
+// multi_normal_cholesky.stanfunctions instead, which factor the matrix once
+// and solve every vector as one right-hand side.
 enum MnKind { kMnCov, kMnChol };
 
+// The vectors of a kernel argument, one per `width` values, and the call of
+// f with all of them (an array) or with the first. The ordered densities
+// read their cutpoints this way.
 template <typename Scalar, typename Input>
 std::vector<Eigen::Matrix<Scalar, Eigen::Dynamic, 1>> mvt_vectors(
     const Input& input, int64_t width, int64_t count) {
@@ -1398,71 +1402,25 @@ decltype(auto) with_mvt_argument(Vectors& values, bool array, F&& f) {
   return array ? std::forward<F>(f)(values) : std::forward<F>(f)(values[0]);
 }
 
-template <bool Grad, MnKind Kind = kMnCov>
-double mn_eval(KernelCtx& ctx) {
-  const VectorizedLayout layout = vectorized_layout(ctx.idata, ctx.n_idata, 2);
-  const int64_t n = layout.width;
-  const bool y_array = layout.is_array(0), mu_array = layout.is_array(1);
-  const bool propto = density_mode(ctx).propto;
-  const unsigned mask = density_mode(ctx).active;
-  const bool ay = mask & 1u, am = mask & 2u, aS = mask & 4u;
-  stan::math::nested_rev_autodiff nested;
-  using stan::math::var;
-  // Bind only the representation selected by activity. Inactive var copies
-  // and active double copies were never passed to Stan Math. Precision's
-  // replay retains its original inactive-var scatter contract.
-  std::vector<VarV> ys, mus;
-  std::vector<VecD> ysd, musd;
-  if (ay) ys = mvt_vectors<var>(ctx.in[0], n, layout.count[0]);
-  if (!ay) ysd = mvt_vectors<double>(ctx.in[0], n, layout.count[0]);
-  if (am) mus = mvt_vectors<var>(ctx.in[1], n, layout.count[1]);
-  if (!am) musd = mvt_vectors<double>(ctx.in[1], n, layout.count[1]);
-  VarM S;
-  if (aS) {
-    S.resize(n, n);
-    for (int64_t j = 0; j < n; ++j)
-      for (int64_t i = 0; i < n; ++i) S(i, j) = ctx.in[2].data[j * n + i];
-  }
-  CMapM Sd(ctx.in[2].data, n, n);
-  // 8 activity combinations x propto; bind each argument var-or-double.
-  auto call = [&](auto&& a, auto&& b, auto&& c) {
-    if constexpr (Kind == kMnChol) {
-      return propto ? stan::math::multi_normal_cholesky_lpdf<true>(a, b, c)
-                    : stan::math::multi_normal_cholesky_lpdf<false>(a, b, c);
-    } else {
-      return propto ? stan::math::multi_normal_lpdf<true>(a, b, c)
-                    : stan::math::multi_normal_lpdf<false>(a, b, c);
-    }
-  };
-  const auto dispatch_mu = [&](auto&& y) -> var {
-    const auto invoke = [&](auto&& mu) -> var {
-      return aS ? call(y, mu, S) : call(y, mu, Sd);
-    };
-    return am ? with_mvt_argument(mus, mu_array, invoke)
-              : with_mvt_argument(musd, mu_array, invoke);
-  };
-  var out = ay ? with_mvt_argument(ys, y_array, dispatch_mu)
-               : with_mvt_argument(ysd, y_array, dispatch_mu);
-
-  if (!values_only(ctx)) {
-    stan::math::grad(out.vi_);
-    double* partial = ctx.scratch;
-    const auto stash = [&](int k, bool active, const auto& operand) {
-      if (active)
-        tail_stash(partial, operand);
-      else
-        std::fill_n(partial, ctx.in[k].len, 0.0);
-      partial += ctx.in[k].len;
-    };
-    stash(0, ay, ys);
-    stash(1, am, mus);
-    stash(2, aS, S);
-  }
-  return out.val();
+// A call whose live lengths do not fit the shape that the fast paths need:
+// Stan Math's function on the values, in double, raises its error in its
+// order. Every such shape is one that Stan Math rejects. (A call with an
+// array runs the stdlib, so it never reaches these kernels.)
+template <MnKind Kind>
+[[noreturn]] void mn_shape_error(const KernelCtx& ctx) {
+  const int64_t n = vectorized_layout(ctx.idata, ctx.n_idata, 2).width;
+  const int64_t cols = n > 0 ? ctx.in[2].len / n : 0;
+  CMapV y(ctx.in[0].data, ctx.in[0].len), mu(ctx.in[1].data, ctx.in[1].len);
+  CMapM sigma(ctx.in[2].data, n, cols);
+  if constexpr (Kind == kMnChol)
+    stan::math::multi_normal_cholesky_lpdf<false>(y, mu, sigma);
+  else
+    stan::math::multi_normal_lpdf<false>(y, mu, sigma);
+  throw std::logic_error("multi_normal kernel: a shape that Stan Math accepts");
 }
+
 bool mn_single_shape(const KernelCtx& ctx) {
   if (ctx.n_in != 3 || ctx.out.len != 1) return false;
-  // Array operands keep the established path.
   const VectorizedLayout layout = vectorized_layout(ctx.idata, ctx.n_idata, 2);
   if (layout.is_array(0) || layout.is_array(1)) return false;
   const int64_t n = layout.width;
@@ -1567,8 +1525,8 @@ double mn_single_fwd(KernelCtx& ctx) {
 }
 
 void mn_fwd(KernelCtx& ctx) {
-  ctx.out.data[0] =
-      mn_single_shape(ctx) ? mn_single_fwd(ctx) : mn_eval<false>(ctx);
+  if (!mn_single_shape(ctx)) mn_shape_error<kMnCov>(ctx);
+  ctx.out.data[0] = mn_single_fwd(ctx);
 }
 void mn_bwd(KernelCtx& ctx) { tail_density_bwd<3>(ctx); }
 
@@ -1578,18 +1536,18 @@ void mn_bwd(KernelCtx& ctx) { tail_density_bwd<3>(ctx); }
 // output adjoint in once per operand. mnc_direct_fwd transcribes that
 // overload for every activity mask and stores the partials in scratch with
 // tail_density_fwd's layout, so tail_density_bwd gives the same bits as the
-// tape. Array arguments keep mn_eval's generic replay. kMncSmall keeps the
-// fixed-size N <= 2 copy, which must match the dynamic path bit for bit.
-enum MncPath { kMncGeneric, kMncDirect, kMncSmall };
+// tape. kMncSmall keeps the fixed-size N <= 2 copy, which must match the
+// dynamic path bit for bit. kMncShapeError is a shape that Stan Math rejects.
+enum MncPath { kMncShapeError, kMncDirect, kMncSmall };
 
 inline MncPath mnc_path(uint8_t variant, const int* idata, int64_t n_idata,
                         int64_t n_in, int64_t len_y, int64_t len_mu,
                         int64_t len_l, int64_t len_out) {
-  if (n_in != 3 || len_out != 1) return kMncGeneric;
+  if (n_in != 3 || len_out != 1) return kMncShapeError;
   const VectorizedLayout layout = vectorized_layout(idata, n_idata, 2);
-  if (layout.is_array(0) || layout.is_array(1)) return kMncGeneric;
+  if (layout.is_array(0) || layout.is_array(1)) return kMncShapeError;
   const int64_t n = layout.width;
-  if (len_y != n || len_mu != n || len_l != n * n) return kMncGeneric;
+  if (len_y != n || len_mu != n || len_l != n * n) return kMncShapeError;
   const unsigned mask = DensityMode::of(variant).active & 7u;
   if (n >= 1 && n <= 2 && mask != 0 && fixed_small_matrices()) return kMncSmall;
   return kMncDirect;
@@ -1770,7 +1728,7 @@ void mnc_fwd(KernelCtx& ctx) {
       ctx.out.data[0] = mnc_direct_fwd(ctx);
       return;
     default:
-      ctx.out.data[0] = mn_eval<false, kMnChol>(ctx);
+      mn_shape_error<kMnChol>(ctx);
   }
 }
 

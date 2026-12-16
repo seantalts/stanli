@@ -16,22 +16,24 @@ read is the code that runs.
 The math and error behavior follow Stan Math: each distribution file names
 the Stan Math source that it follows (for example `prim/prob/gamma_lpdf.hpp`), and its
 argument checks print Stan Math's error messages word for word. Functions that
-are not in this folder, such as `gamma_lcdf` or `multi_normal`, are
-implemented in C++ elsewhere in the runtime.
+are not in this folder, such as `gamma_lcdf`, are implemented in C++
+elsewhere in the runtime. `multi_normal` and `multi_normal_cholesky` are in
+both places: a call with an array of vectors runs the Stan code here, and a
+call with one vector runs a C++ kernel.
 
 For the bigger picture, see [How stanli works](../../docs/how-it-works.md)
 and [Optimizations](../../docs/optimizations.md).
 
 ## Browsing the folders
 
-There are 112 `.stanfunctions` files in total.
+There are 115 `.stanfunctions` files in total.
 
 | Folder | Files | What is in it |
 | --- | --- | --- |
 | [`scalar/`](scalar/) | 88 | Univariate distributions, one function per file: 27 `_lpdf`, 12 `_lpmf`, 17 `_cdf`, 16 `_lcdf` and 16 `_lccdf`. Examples: `normal_lpdf`, `poisson_log_lpmf`, `weibull_lccdf`, `von_mises_lpdf`. |
-| [`matrix/`](matrix/) | 15 | Distributions over vectors and matrices: `wishart`, `inv_wishart`, `lkj_corr`, `multi_gp` and `multi_student_t`, each with its `_cholesky` form, plus `lkj_cov`, `multi_normal_prec`, `multinomial`, `multinomial_logit` and `dirichlet_multinomial`. |
+| [`matrix/`](matrix/) | 17 | Distributions over vectors and matrices: `wishart`, `inv_wishart`, `lkj_corr`, `multi_gp`, `multi_student_t` and `multi_normal`, each with its `_cholesky` form, plus `lkj_cov`, `multi_normal_prec`, `multinomial`, `multinomial_logit` and `dirichlet_multinomial`. `multi_normal` and `multi_normal_cholesky` hold only the overloads where `y` or `mu` is an array. |
 | [`special/`](special/) | 2 | Functions with a hand-written derivative (`@vjp`): `log_inv_logit_diff` and `std_normal_lcdf_scaled`. |
-| [`common/`](common/) | 7 | Shared helpers that the other files call. See below. |
+| [`common/`](common/) | 8 | Shared helpers that the other files call. See below. |
 | [`gen/`](gen/) | 2 | Generated build output (`stdlib_mir.inc`, `stdlib_names.inc`). You can skip it when reading. Do not edit it. |
 
 The files in `common/`:
@@ -41,6 +43,7 @@ The files in `common/`:
 | `checks.stanfunctions` | Stan Math's checks of scalar arguments (`check_positive`, `check_finite`, `check_bounded`, `check_greater`, ...). |
 | `matrix_checks.stanfunctions` | Stan Math's checks of vector and matrix arguments (`check_square`, `check_symmetric`, `check_cholesky_factor`, `check_ldlt_factor`, `check_corr_matrix`, `check_simplex`, ...). |
 | `math.stanfunctions` | Math that several files share: `lkj_constant`, `symmetric_part`, `log_determinant_chol` and `to_col_vectors`. |
+| `symmetric_lower.stanfunctions` | `symmetric_lower`, for `multi_normal`: a covariance matrix read from its lower triangle, as Stan Math's LDLT factorization reads it, with a hand-written derivative (`@vjp`) that gives both triangles Stan Math's partials. |
 | `log_Phi_std.stanfunctions` | `log(Phi(z))`, for `lognormal_lcdf` and `lognormal_lccdf`. |
 | `log1m_exp_pos.stanfunctions` | `log(1 - exp(-u))`, for the `_lcdf` and `_lccdf` of the exponential, Frechet, Gumbel, Pareto, Rayleigh and Weibull families. |
 | `log_erfc_dx.stanfunctions` | `log(erfc(x + dx))`, for `skew_normal_lpdf`. |
@@ -144,7 +147,7 @@ adjoint `dy`. It returns the adjoint of each argument, as a tuple when there
 are several. In the reverse pass, stanli runs `g` and does not differentiate
 the body of `f`.
 
-The two files in `special/` use it for different reasons:
+Three files use it, for different reasons:
 
 - [`special/log_inv_logit_diff.stanfunctions`](special/log_inv_logit_diff.stanfunctions)
   needs a derivative that stays accurate. Stan Math's formula subtracts two
@@ -156,6 +159,11 @@ The two files in `special/` use it for different reasons:
   uses piecewise polynomial approximations for that derivative, not the
   derivative of the value's formula, and `normal_lcdf` and `std_normal_lcdf`
   match it this way.
+- [`common/symmetric_lower.stanfunctions`](common/symmetric_lower.stanfunctions)
+  reproduces Stan Math's derivative with respect to a covariance matrix.
+  Stan Math reads the matrix from its lower triangle but gives both
+  triangles the same partial, so the value and the derivative come from
+  different formulas.
 
 ### Conditional expressions clamp the inputs of both arms
 
@@ -185,7 +193,8 @@ Stan Math checks the positive definiteness of many matrix arguments with a
 pivoted LDLT factorization, and its error messages refer to that
 factorization ("LDLT_Factor of scale parameter ... is not positive definite").
 To give the same errors, `wishart`, `inv_wishart`, `multi_gp`,
-`multi_normal_prec` and `multi_student_t` first call `check_ldlt_factor`,
+`multi_normal`, `multi_normal_prec` and `multi_student_t` first call
+`check_ldlt_factor`,
 which reads `ldlt_d`. `lkj_corr` and `lkj_cov` do the same through
 `check_corr_matrix`, then call `cholesky_decompose`.
 
@@ -270,5 +279,5 @@ ctest --test-dir build -R test_stdlib
 | --- | --- |
 | `test_stdlib_mir_generated` | The committed `gen/` files match what the generator prints (`gen_stdlib_mir.py --check`). Needs the embedded stanc3; not run on Windows. |
 | `test_stdlib_density_0` to `_7` | Every scalar density, CDF and LPMF against Stan Math and against high-precision reference values from `tools/stdlib_emit/density_points.py` (`tests/stdlib_density_points.inc`), and the interpreter against the compiled code. Sources: `tests/test_stdlib_density.cpp` and `tests/test_stdlib_density_part1.cpp` to `_part5.cpp`. |
-| `test_stdlib_matrix_0` to `_3`, `test_stdlib_matrix_jit_0` to `_3` | All 15 matrix distributions and their other overloads against Stan Math: values, gradients, every check and its message, on the interpreter and (with the JIT enabled) on the JIT. Source: `tests/test_stdlib_matrix.cpp`. |
+| `test_stdlib_matrix_0` to `_3`, `test_stdlib_matrix_jit_0` to `_3` | All 17 matrix distributions and their other overloads against Stan Math: values, gradients, every check and its message, on the interpreter and (with the JIT enabled) on the JIT. Source: `tests/test_stdlib_matrix.cpp`. |
 | `test_stdlib_custom_vjp`, `test_stdlib_custom_vjp_jit` | The `@vjp` functions against Stan Math, closed forms and finite differences, on the interpreter and (with the JIT enabled) on the JIT. Needs the embedded stanc3. Source: `tests/test_stdlib_custom_vjp.cpp`. |

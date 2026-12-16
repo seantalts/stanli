@@ -1,0 +1,32 @@
+// symmetric_lower(a): a covariance matrix as Stan Math's multi_normal_lpdf
+// reads it. Its LDLT factorization reads only the lower triangle, mirrored,
+// yet its hand-written partials give entries (i, j) and (j, i) the same
+// partial, that of a function of a symmetric matrix. So the value here is
+// the lower triangle mirrored, and the pullback sends half of the result's
+// adjoint to each triangle, as symmetric_part's AD does. symmetric_part(a)
+// would change the value: when the two triangles differ by less than
+// check_symmetric's tolerance, their average can be indefinite where the
+// lower triangle is not, and a + a' overflows for entries near 1e308.
+// The pullback keeps each diagonal adjoint as it is and halves the
+// off-diagonal adjoints before adding them, because dy + dy' can overflow
+// too: an adjoint near -1e308 on the diagonal would double to -inf.
+matrix symmetric_lower_vjp(matrix a, matrix y, matrix dy) {
+  int K = rows(dy);
+  matrix[K, K] g = dy;
+  for (j in 2:K)
+    for (i in 1:(j - 1)) {
+      g[i, j] = 0.5 * dy[i, j] + 0.5 * dy[j, i];
+      g[j, i] = g[i, j];
+    }
+  return g;
+}
+
+@vjp(symmetric_lower_vjp)
+matrix symmetric_lower(matrix a) {
+  int K = rows(a);
+  matrix[K, K] s = a;
+  for (j in 2:K)
+    for (i in 1:(j - 1))
+      s[i, j] = a[j, i];
+  return s;
+}

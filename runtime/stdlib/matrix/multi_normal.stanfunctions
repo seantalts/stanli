@@ -1,0 +1,180 @@
+// multi_normal_lpdf(y | mu, Sigma) where y or mu is an array, after Stan
+// Math's prim/prob/multi_normal_lpdf.hpp. Stan Math checks Sigma with an
+// LDLT factorization and solves with it; here check_ldlt_factor gives the
+// same checks and messages, and a Cholesky factor of Sigma gives the log
+// determinant and the solves. Sigma is factored once and all the vectors
+// are solved as one matrix right-hand side. symmetric_lower(Sigma)
+// (common/symmetric_lower.stanfunctions) reads Sigma as the LDLT does, from
+// its lower triangle, and gives both triangles Stan Math's partials.
+//
+// The quadratic form is the sum of squares of z = L^-1 (y - mu). An
+// infinite y can make it disagree in class with Stan Math's
+// dot(y - mu, Sigma^-1 (y - mu)), whose terms can be infinities of both
+// signs. When the sum of squares is +inf, Stan Math's result can be NaN,
+// so the form is recomputed as dot(y - mu, L'^-1 z). When the solve for z
+// meets inf - inf, the sum of squares is NaN and nothing computed from z
+// can do better, while Stan Math's result can be +inf. So the form is then
+// recomputed from y - mu, as dot(y - mu, chol2inv(L) (y - mu)). Either
+// way the log density gets the same class as Stan Math's (-inf or NaN). A
+// finite form takes neither branch.
+//
+// A call with one y and one mu runs a C++ kernel instead
+// (runtime/kernels/matrix_fns.cpp), which ran faster than this form on the
+// benchmark models that make such calls.
+real multi_normal_lpdf(array[] vector y, vector mu, matrix Sigma) {
+  if (!(rows(Sigma) > 0))
+    reject("multi_normal_lpdf: Covariance matrix rows is ", rows(Sigma),
+           ", but must be positive!");
+  int N = size(y);
+  if (N == 0) return 0;
+  int K = rows(y[1]);
+  if (K != rows(mu))
+    fatal_error("multi_normal_lpdf: Size of random variable (", K,
+                ") and size of location parameter (", rows(mu),
+                ") must match in size");
+  if (K != rows(Sigma))
+    fatal_error("multi_normal_lpdf: Size of random variable (", K,
+                ") and rows of covariance parameter (", rows(Sigma),
+                ") must match in size");
+  if (K != cols(Sigma))
+    fatal_error("multi_normal_lpdf: Size of random variable (", K,
+                ") and columns of covariance parameter (", cols(Sigma),
+                ") must match in size");
+  check_finite_vector("multi_normal_lpdf", "Location parameter", mu);
+  for (i in 1:N)
+    check_not_nan_vector("multi_normal_lpdf", "Random variable", y[i]);
+  check_symmetric("multi_normal_lpdf", "Covariance matrix", Sigma);
+  check_ldlt_factor("multi_normal_lpdf",
+                    "LDLT_Factor of covariance parameter", Sigma);
+  if (K == 0) return 0;
+  matrix[K, K] L = cholesky_decompose(symmetric_lower(Sigma));
+  real lp = 0;
+  lp += -0.91893853320467274178 * K * N;
+  lp -= 0.5 * log_determinant_chol(L) * N;
+  matrix[K, N] diff;
+  for (i in 1:N) diff[, i] = y[i] - mu;
+  matrix[K, N] z = mdivide_left_tri_low(L, diff);
+  real q = sum(columns_dot_self(z));
+  if (is_inf(q))
+    q = sum(columns_dot_product(diff, mdivide_right_tri_low(z', L)'));
+  else if (is_nan(q))
+    q = sum(columns_dot_product(diff, chol2inv(L) * diff));
+  lp -= 0.5 * q;
+  return lp;
+}
+
+real multi_normal_lpdf(vector y, array[] vector mu, matrix Sigma) {
+  if (!(rows(Sigma) > 0))
+    reject("multi_normal_lpdf: Covariance matrix rows is ", rows(Sigma),
+           ", but must be positive!");
+  int N = size(mu);
+  if (N == 0) return 0;
+  int K = rows(y);
+  if (K != rows(mu[1]))
+    fatal_error("multi_normal_lpdf: Size of random variable (", K,
+                ") and size of location parameter (", rows(mu[1]),
+                ") must match in size");
+  if (K != rows(Sigma))
+    fatal_error("multi_normal_lpdf: Size of random variable (", K,
+                ") and rows of covariance parameter (", rows(Sigma),
+                ") must match in size");
+  if (K != cols(Sigma))
+    fatal_error("multi_normal_lpdf: Size of random variable (", K,
+                ") and columns of covariance parameter (", cols(Sigma),
+                ") must match in size");
+  for (i in 1:N) {
+    check_finite_vector("multi_normal_lpdf", "Location parameter", mu[i]);
+    if (i == 1) check_not_nan_vector("multi_normal_lpdf", "Random variable", y);
+  }
+  check_symmetric("multi_normal_lpdf", "Covariance matrix", Sigma);
+  check_ldlt_factor("multi_normal_lpdf",
+                    "LDLT_Factor of covariance parameter", Sigma);
+  if (K == 0) return 0;
+  matrix[K, K] L = cholesky_decompose(symmetric_lower(Sigma));
+  real lp = 0;
+  lp += -0.91893853320467274178 * K * N;
+  lp -= 0.5 * log_determinant_chol(L) * N;
+  matrix[K, N] diff;
+  for (i in 1:N) diff[, i] = y - mu[i];
+  matrix[K, N] z = mdivide_left_tri_low(L, diff);
+  real q = sum(columns_dot_self(z));
+  if (is_inf(q))
+    q = sum(columns_dot_product(diff, mdivide_right_tri_low(z', L)'));
+  else if (is_nan(q))
+    q = sum(columns_dot_product(diff, chol2inv(L) * diff));
+  lp -= 0.5 * q;
+  return lp;
+}
+
+real multi_normal_lpdf(array[] vector y, array[] vector mu, matrix Sigma) {
+  if (!(rows(Sigma) > 0))
+    reject("multi_normal_lpdf: Covariance matrix rows is ", rows(Sigma),
+           ", but must be positive!");
+  int N = size(y);
+  check_consistent_sizes_mvt("multi_normal_lpdf", "y", N, "mu", size(mu));
+  if (N == 0) return 0;
+  int K = rows(y[1]);
+  if (K != rows(mu[1]))
+    fatal_error("multi_normal_lpdf: Size of random variable (", K,
+                ") and size of location parameter (", rows(mu[1]),
+                ") must match in size");
+  if (K != rows(Sigma))
+    fatal_error("multi_normal_lpdf: Size of random variable (", K,
+                ") and rows of covariance parameter (", rows(Sigma),
+                ") must match in size");
+  if (K != cols(Sigma))
+    fatal_error("multi_normal_lpdf: Size of random variable (", K,
+                ") and columns of covariance parameter (", cols(Sigma),
+                ") must match in size");
+  for (i in 1:N) {
+    check_finite_vector("multi_normal_lpdf", "Location parameter", mu[i]);
+    check_not_nan_vector("multi_normal_lpdf", "Random variable", y[i]);
+  }
+  check_symmetric("multi_normal_lpdf", "Covariance matrix", Sigma);
+  check_ldlt_factor("multi_normal_lpdf",
+                    "LDLT_Factor of covariance parameter", Sigma);
+  if (K == 0) return 0;
+  matrix[K, K] L = cholesky_decompose(symmetric_lower(Sigma));
+  real lp = 0;
+  lp += -0.91893853320467274178 * K * N;
+  lp -= 0.5 * log_determinant_chol(L) * N;
+  matrix[K, N] diff;
+  for (i in 1:N) diff[, i] = y[i] - mu[i];
+  matrix[K, N] z = mdivide_left_tri_low(L, diff);
+  real q = sum(columns_dot_self(z));
+  if (is_inf(q))
+    q = sum(columns_dot_product(diff, mdivide_right_tri_low(z', L)'));
+  else if (is_nan(q))
+    q = sum(columns_dot_product(diff, chol2inv(L) * diff));
+  lp -= 0.5 * q;
+  return lp;
+}
+
+real multi_normal_lpdf(vector y, array[] row_vector mu, matrix Sigma) {
+  return multi_normal_lupdf(y | to_col_vectors(mu), Sigma);
+}
+real multi_normal_lpdf(row_vector y, array[] vector mu, matrix Sigma) {
+  return multi_normal_lupdf(y' | mu, Sigma);
+}
+real multi_normal_lpdf(row_vector y, array[] row_vector mu, matrix Sigma) {
+  return multi_normal_lupdf(y' | to_col_vectors(mu), Sigma);
+}
+real multi_normal_lpdf(array[] vector y, row_vector mu, matrix Sigma) {
+  return multi_normal_lupdf(y | mu', Sigma);
+}
+real multi_normal_lpdf(array[] vector y, array[] row_vector mu, matrix Sigma) {
+  return multi_normal_lupdf(y | to_col_vectors(mu), Sigma);
+}
+real multi_normal_lpdf(array[] row_vector y, vector mu, matrix Sigma) {
+  return multi_normal_lupdf(to_col_vectors(y) | mu, Sigma);
+}
+real multi_normal_lpdf(array[] row_vector y, row_vector mu, matrix Sigma) {
+  return multi_normal_lupdf(to_col_vectors(y) | mu', Sigma);
+}
+real multi_normal_lpdf(array[] row_vector y, array[] vector mu, matrix Sigma) {
+  return multi_normal_lupdf(to_col_vectors(y) | mu, Sigma);
+}
+real multi_normal_lpdf(array[] row_vector y, array[] row_vector mu,
+                      matrix Sigma) {
+  return multi_normal_lupdf(to_col_vectors(y) | to_col_vectors(mu), Sigma);
+}

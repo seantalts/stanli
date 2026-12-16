@@ -47,7 +47,7 @@ library):
 Key architectural drivers behind that layout:
 
 - **Unified Stan stdlib MIR:** Scalar and matrix densities live as plain Stan
-  code in [`runtime/stdlib/`](../runtime/stdlib/) (112 `.stanfunctions` files),
+  code in [`runtime/stdlib/`](../runtime/stdlib/) (115 `.stanfunctions` files),
   generated offline by
   [`tools/stdlib_emit/gen_stdlib_mir.py`](../tools/stdlib_emit/gen_stdlib_mir.py)
   into compact per-function Portable MIR programs (each bundled with its
