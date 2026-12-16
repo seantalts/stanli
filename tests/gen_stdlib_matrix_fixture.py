@@ -39,8 +39,8 @@ DATA = OUT.with_suffix(".json")
 def overloads_out(name):
     return OUT.with_name(f"stdlib_matrix_overloads_{name}.stan")
 
-# name, argument types (M matrix, V vector, R real). test_stdlib_matrix.cpp
-# numbers the families in this order.
+# name, argument types (M matrix, V vector, R real, A int array, Y array of
+# vectors). test_stdlib_matrix.cpp numbers the families in this order.
 FAMILIES = [
     ("wishart", "MRM"),
     ("inv_wishart", "MRM"),
@@ -59,6 +59,11 @@ FAMILIES = [
     ("dirichlet_multinomial", "AV"),
     ("multi_normal", "VVM"),
     ("multi_normal_cholesky", "VVM"),
+    ("categorical", "AV"),
+    ("categorical_logit", "AV"),
+    ("ordered_logistic", "AVY"),
+    ("ordered_probit", "AVY"),
+    ("ordered_probit", "ARY"),
 ]
 # The other overloads, in this order: for each family, y's type, then mu's,
 # over MV_TYPES, skipping (V, V). V vector, W row vector, Y array of
@@ -204,7 +209,7 @@ def slot_data(family, shapes):
 
 
 def main():
-    files = {OUT: text(FAMILIES, 1, []), DATA: data()}
+    files = {OUT: text(FAMILIES, 1, FUNCTIONS), DATA: data()}
     families = overload_families()
     for name in OVERLOADS:
         first = next(i for i, f in enumerate(families) if f[0] == name)

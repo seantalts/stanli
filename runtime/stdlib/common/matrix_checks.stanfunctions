@@ -172,6 +172,25 @@ void check_simplex(string fn, string arg, vector theta) {
   }
 }
 
+// check_bounded of an int array, with Stan Math's integer bounds.
+void check_bounded_int_array(string fn, string arg, array[] int ns, int low,
+                             int high) {
+  for (i in 1:size(ns)) {
+    if (!(ns[i] >= low && ns[i] <= high))
+      reject(fn, ": ", arg, "[", i, "] is ", ns[i],
+             ", but must be in the interval [", low, ", ", high, "]");
+  }
+}
+
+void check_ordered_vector(string fn, string arg, vector y) {
+  for (n in 2:rows(y)) {
+    if (!(y[n] > y[n - 1]))
+      reject(fn, ": ", arg, " is not a valid ordered vector. The element at ",
+             n, " is ", y[n], ", but should be greater than the previous ",
+             "element, ", y[n - 1]);
+  }
+}
+
 void check_nonnegative_int_array(string fn, string arg, array[] int ns) {
   for (i in 1:size(ns)) {
     if (!(ns[i] >= 0))

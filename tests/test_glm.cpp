@@ -1009,45 +1009,6 @@ static void test_categorical_logit_rows_bits() {
               failures == 0);
 }
 
-// Array outcomes add one callback contribution per observation. Preserve
-// that exact accumulation order under a non-unit upstream adjoint; replacing
-// it with count * adjoint changes the selected gradient's low bit. The zero
-// unselected probability also pins Stan Math's disconnected-log topology.
-static void test_categorical_array_scaled() {
-  using namespace stanli;
-  OpList g;
-  const int theta = g.add_slot(2, true);
-  const int outcomes = g.add_slot(6, false);
-  const int cat = g.add_slot(1, false);
-  const int cat_op = g.add_op(OP_CATEGORICAL, {outcomes, theta}, cat);
-  g.ops[(size_t)cat_op].variant = kCategoricalArgAutodiff;
-  const int scale = g.add_slot(1, false);
-  const int total = g.add_slot(1, false);
-  g.add_op(OP_MUL, {cat, scale}, total);
-  g.result_slot = total;
-
-  OpListRunner ex(std::move(g));
-  ex.params_data()[0] = 1.0;
-  ex.params_data()[1] = 0.0;
-  std::fill(ex.value_ptr(outcomes), ex.value_ptr(outcomes) + 6, 1.0);
-  ex.value_ptr(scale)[0] = 0.1;
-  double got_grad[2];
-  const double got = ex.gradient(got_grad);
-
-  Eigen::Matrix<stan::math::var, -1, 1> ref_theta(2);
-  ref_theta << 1.0, 0.0;
-  const std::vector<int> ref_outcomes(6, 1);
-  stan::math::var ref =
-      stan::math::categorical_lpmf<false>(ref_outcomes, ref_theta) * 0.1;
-  ref.grad();
-  expect_eq("categorical array scaled value", got, ref.val());
-  expect_eq("categorical array scaled selected", got_grad[0],
-            ref_theta(0).adj());
-  expect_true("categorical array scaled unselected topology",
-              std::isnan(got_grad[1]) && std::isnan(ref_theta(1).adj()));
-  stan::math::recover_memory();
-}
-
 // One row through the kernel's elementwise form, with every operand active
 // and an output adjoint of w. Returns d lp / d x and sets *out to the value.
 static double clglm_one_row_dx(const double* alpha, const double* beta, int yv,
@@ -1791,7 +1752,6 @@ int main() {
   test_categorical_logit_scalar_bits();
   test_categorical_rows();
   test_categorical_logit_rows_bits();
-  test_categorical_array_scaled();
   test_categorical_glm_long_sum();
   test_categorical_glm_common_shift();
   test_categorical_glm_weight_overflow();

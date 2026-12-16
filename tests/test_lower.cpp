@@ -4056,7 +4056,17 @@ int main() {
                           : categorical_density<false>(fn, 1, arg))
                 : (propto ? categorical_density<true>(fn, outcomes, arg)
                           : categorical_density<false>(fn, outcomes, arg));
-        expect_eq(tag + " runtime outcome value", got, want);
+        // Three outcomes of probability 1/3 (or logits 0) run the stdlib,
+        // which adds the terms in another order than Stan Math: compare
+        // both with the 60-digit value.
+        if (outcome_count == 3 && !propto) {
+          const double truth = fn == "categorical_lpmf"
+                                   ? -3.29583686600432924071918940454
+                                   : -3.29583686600432907418573571077;
+          expect_ulp(tag + " runtime outcome value", got, truth, 2);
+          expect_ulp(tag + " runtime outcome Stan Math value", want, truth, 2);
+        } else
+          expect_eq(tag + " runtime outcome value", got, want);
 
         // The outcome expression is evaluated exactly once. Compare the next
         // draw with a stream on which the same callbacks were invoked once.
@@ -8515,15 +8525,27 @@ int main() {
         return ex.forward();
       });
     };
+    // An array of outcomes runs the stdlib (categorical.stanfunctions),
+    // which may add the terms in another order than Stan Math. For a valid
+    // array whose terms do not all match, `truth` is the 60-digit (mpmath)
+    // value, and both results must be within 2 ULP of it.
+    const auto near_truth = [&](const std::string& label, double got,
+                                double want, double truth) {
+      expect_ulp(label + " value", got, truth, 2);
+      expect_ulp(label + " Stan Math value", want, truth, 2);
+    };
     auto same_as_stan = [&](const std::string& label, const std::string& fn,
                             bool scalar, std::vector<int> outcome,
-                            std::vector<double> arg, bool propto = true) {
+                            std::vector<double> arg, bool propto = true,
+                            double truth = std::nan("")) {
       const Outcome want = oracle(fn, scalar, outcome, arg, propto);
       const Outcome got = lowered(fn, scalar, outcome, arg, propto);
       check(got.kind == want.kind, label + " exception class");
       check(got.message == want.message, label + " exception message");
-      if (want.kind == "value")
+      if (want.kind == "value" && std::isnan(truth))
         expect_eq(label + " value", got.value, want.value);
+      else if (want.kind == "value")
+        near_truth(label, got.value, want.value, truth);
     };
     auto local_autodiff_oracle = [&](const std::string& fn, bool scalar,
                                      const std::vector<int>& outcome,
@@ -8571,13 +8593,16 @@ int main() {
     };
     auto same_local_autodiff_as_stan =
         [&](const std::string& label, const std::string& fn, bool scalar,
-            std::vector<int> outcome, std::vector<double> arg) {
+            std::vector<int> outcome, std::vector<double> arg,
+            double truth = std::nan("")) {
           const Outcome want = local_autodiff_oracle(fn, scalar, outcome, arg);
           const Outcome got = local_autodiff_lowered(fn, scalar, outcome, arg);
           check(got.kind == want.kind, label + " exception class");
           check(got.message == want.message, label + " exception message");
-          if (want.kind == "value")
+          if (want.kind == "value" && std::isnan(truth))
             expect_eq(label + " value", got.value, want.value);
+          else if (want.kind == "value")
+            near_truth(label, got.value, want.value, truth);
         };
 
     const double nan = std::numeric_limits<double>::quiet_NaN();
@@ -8629,8 +8654,10 @@ int main() {
                  false, {}, {});
     same_as_stan("categorical logit scalar empty vector",
                  "categorical_logit_lpmf", true, {1}, {});
+    // -2 log(e^-1 + 1 + e): stanli 1.22 ULP, Stan Math 0.78 ULP.
+    constexpr double kLogitTruth = -2.81521192888876060896583980909;
     same_as_stan("categorical logit normalized valid", "categorical_logit_lpmf",
-                 false, {1, 3}, {-1.0, 0.0, 1.0}, false);
+                 false, {1, 3}, {-1.0, 0.0, 1.0}, false, kLogitTruth);
     same_as_stan("categorical logit normalized infinite",
                  "categorical_logit_lpmf", true, {1}, {0.0, inf, 1.0}, false);
     same_as_stan("categorical logit normalized invalid outcome",
@@ -8667,7 +8694,7 @@ int main() {
                                 "categorical_lpmf", true, {4}, {0.2, 0.3, 0.5});
     same_local_autodiff_as_stan("categorical logit local autodiff valid",
                                 "categorical_logit_lpmf", false, {1, 3},
-                                {-1.0, 0.0, 1.0});
+                                {-1.0, 0.0, 1.0}, kLogitTruth);
     same_local_autodiff_as_stan("categorical logit local autodiff invalid",
                                 "categorical_logit_lpmf", false, {1, 4},
                                 {-1.0, 0.0, 1.0});
@@ -8715,7 +8742,7 @@ int main() {
     check_local_exact_program("categorical local autodiff", "categorical_lpmf",
                               true, {4}, {0.2, 0.3, 0.5});
     check_local_exact_program("categorical logit local autodiff",
-                              "categorical_logit_lpmf", false, {1, 4},
+                              "categorical_logit_lpmf", true, {4},
                               {-1.0, 0.0, 1.0});
 
     // The model must fail to compile, with `reason` in the error. Lowering

@@ -815,20 +815,19 @@ static void check_wiener_single_evaluation() {
     }
 }
 
-// Shared-cutpoint recorder versus the established nested Stan Math tape.
-// Per-observation cutpoints exercise the deliberately retained fallback.
-static void check_ordered_density(bool array_cuts, bool scalar_location,
-                                  bool propto, double weight, int width,
-                                  bool probit = false, double shift = 0,
-                                  int n_obs = 4) {
+// The shared-cutpoint kernels versus Stan Math's var path. A call with an
+// array of cutpoint vectors runs the stdlib, which test_stdlib_matrix
+// compares with Stan Math.
+static void check_ordered_density(bool scalar_location, bool propto,
+                                  double weight, int width, bool probit = false,
+                                  double shift = 0, int n_obs = 4) {
   using namespace stanli;
   using stan::math::var;
   const int n = scalar_location ? 1 : n_obs;
-  const int nc = array_cuts ? n : 1;
+  const int nc = 1;
   std::vector<int> y;
   for (int i = 0; i < n; ++i) y.push_back(1 + i % (width + 1));
-  const auto layout =
-      testutil::vectorized_idata(y, width, {nc}, array_cuts ? 1 : 0);
+  const auto layout = testutil::vectorized_idata(y, width, {nc}, 0);
   OpList g;
   const int ls = g.add_slot(n, true), cs = g.add_slot(width * nc, true);
   const int ws = g.add_slot(1, false), out = g.add_slot(1, false);
@@ -859,12 +858,8 @@ static void check_ordered_density(bool array_cuts, bool scalar_location,
     return propto ? stan::math::ordered_logistic_lpmf<true>(y, l, c)
                   : stan::math::ordered_logistic_lpmf<false>(y, l, c);
   };
-  var density;
-  if (array_cuts)
-    density = scalar_location ? call(location(0), cuts) : call(location, cuts);
-  else
-    density =
-        scalar_location ? call(location(0), cuts[0]) : call(location, cuts[0]);
+  const var density =
+      scalar_location ? call(location(0), cuts[0]) : call(location, cuts[0]);
   var ref = density * weight;
   stan::math::grad(ref.vi_);
   // ordered_logistic_core evaluates log1m_exp(cut[k] - cut[k+1]) directly
@@ -1547,7 +1542,8 @@ static void check_ordered_probit_edges() {
   for (uint16_t op : {OP_ORDERED_PROBIT_LPMF, OP_ORDERED_LOGISTIC_LPMF}) {
     const bool is_probit = op == OP_ORDERED_PROBIT_LPMF;
     const char* name = is_probit ? "oprobit" : "ologistic";
-    for (int array_mask : {0, 1}) {
+    // An array of cutpoint vectors runs the stdlib (test_stdlib_matrix).
+    for (int array_mask : {0}) {
       for (uint8_t variant : {uint8_t{0x03u}, uint8_t{0x80u}}) {
         const bool active = (variant & 0x03u) != 0;
         OpList g;
@@ -3194,26 +3190,23 @@ int main() {
   // lkj_corr and lkj_corr_cholesky are runtime/stdlib Stan functions, which
   // test_stdlib_matrix compares with Stan Math, eta's derivative included.
 
-  for (bool array_cuts : {false, true})
-    for (bool scalar_location : {false, true})
-      for (bool propto : {false, true})
-        for (double weight : {1.0, -2.75, 0.0})
-          for (int width : {0, 1, 3}) {
-            check_ordered_density(array_cuts, scalar_location, propto, weight,
-                                  width);
-            if (width)
-              for (double shift : {-30.0, 0.0, 30.0})
-                check_ordered_density(array_cuts, scalar_location, propto,
-                                      weight, width, true, shift);
-          }
+  for (bool scalar_location : {false, true})
+    for (bool propto : {false, true})
+      for (double weight : {1.0, -2.75, 0.0})
+        for (int width : {0, 1, 3}) {
+          check_ordered_density(scalar_location, propto, weight, width);
+          if (width)
+            for (double shift : {-30.0, 0.0, 30.0})
+              check_ordered_density(scalar_location, propto, weight, width,
+                                    true, shift);
+        }
   // Shared cutpoints with more observations than ordered_probit's chunk
   // of 64 and ordered_logistic's compensated threshold (kPairwiseBlock = 8),
   // so that chunks end on each outcome kind and compensated summation runs.
   for (bool probit : {false, true})
     for (bool propto : {false, true})
       for (int width : {1, 3})
-        check_ordered_density(false, false, propto, 1.0, width, probit, 0.0,
-                              150);
+        check_ordered_density(false, propto, 1.0, width, probit, 0.0, 150);
   check_dirichlet_recorder();
   // Pure-double GLM edge cases: scalar Poisson normalization, extreme NB2
   // (phi=1e300, eta=-100 and eta=1000), and scalar intercept NaN diagnostic.

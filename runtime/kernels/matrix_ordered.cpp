@@ -1,6 +1,6 @@
-// ordered_logistic, ordered_probit and the GLMs on the nested tape
-// (binomial_logit_glm, categorical_logit_glm, ordered_logistic_glm), split
-// from matrix_fns.cpp; see matrix_fns_impl.hpp.
+// ordered_logistic and ordered_probit with one cutpoint vector, and the GLMs
+// on the nested tape (binomial_logit_glm, categorical_logit_glm,
+// ordered_logistic_glm), split from matrix_fns.cpp; see matrix_fns_impl.hpp.
 #include <stanli/block_spans.hpp>
 
 #include "matrix_fns_impl.hpp"
@@ -9,69 +9,47 @@
 namespace stanli {
 namespace {
 
-// ---- tail densities: one nested var tape, no hand-written derivative ----
-// Everything below binds its arguments as var, calls the unmodified
-// stan-math template, grads, and scatters the adjoints back. Two
-// consequences worth stating.
-//
-// It has no restriction on what the density does with its scalar type.
-// The recorder computes in doubles and carries no tape, so a density that
-// does arithmetic on the scalar (ordered_probit's
-// `c_vec[i].coeff(0) - lambda_vec[i]`, wiener's `res *= 0.0`) cannot go
-// through it at all. stan::math::var has every operator, so those work
-// here. That is why this file, matrix_wiener.cpp and matrix_tail_cdf.cpp,
-// not densities.cpp, are where the tail goes.
-
-// ---- the two the recorder cannot take ----------------------------------
-// ordered_probit does `c_vec[i].coeff(0) - lambda_vec[i]` and wiener
-// `res *= 0.0` on the scalar type. var has those operators; rvar
-// deliberately does not (see recorder.hpp), so they live here (wiener in
-// matrix_wiener.cpp).
-// ordered_logistic/ordered_probit(y | lambda, c): the integer outcomes prefix
-// idata and the shared vector-layout payload describes whether c is one
-// cutpoint vector or an array containing one vector per observation.
+// ordered_logistic/ordered_probit(y | lambda, c) with one cutpoint vector:
+// the integer outcomes prefix idata, followed by the shared vector-layout
+// payload. A call with an array of cutpoint vectors runs
+// runtime/stdlib/matrix/ordered_logistic.stanfunctions or
+// ordered_probit.stanfunctions instead.
 enum OrderedKind { kOrderedLogistic, kOrderedProbit };
+
+VectorizedLayout ordered_layout(const KernelCtx& ctx) {
+  const VectorizedLayout layout = vectorized_layout(ctx.idata, ctx.n_idata, 1);
+  if (layout.is_array(0) || layout.width != ctx.in[1].len)
+    throw std::logic_error(
+        "an ordered density with an array of cutpoint vectors runs the "
+        "stdlib");
+  return layout;
+}
+
 // Validate cutpoints and scalar location when y is empty for ordered_probit:
 // Stan supports ordered_probit(array[] int | real, vector), whereas Stan Math's
 // ordered_probit_lpmf sets N = size(lambda) and would index y[0] out of bounds
 // for empty y with scalar lambda.
-void validate_oprobit_empty_y(const KernelCtx& ctx,
-                              const VectorizedLayout& layout) {
+void validate_oprobit_empty_y(const KernelCtx& ctx) {
   static constexpr const char* fn = "ordered_probit";
-  const int64_t width = layout.width;
-  const int64_t cuts_count = layout.count[0];
-  const bool cuts_array = layout.is_array(0);
-  auto data_cuts = mvt_vectors<double>(ctx.in[1], width, cuts_count);
-  with_mvt_argument(data_cuts, cuts_array, [&](const auto& cutpoints) {
-    stan::math::check_nonzero_size(fn, "Cut-points", cutpoints);
-    const int64_t c_l = stan::math::size_mvt(cutpoints);
-    if (c_l > 1)
-      stan::math::check_size_match(fn, "Length of location variables ", 1,
-                                   "Number of cutpoint vectors ", c_l);
-    stan::vector_seq_view<std::decay_t<decltype(cutpoints)>> c_vec(cutpoints);
-    const int64_t k_dim = c_vec[0].size() + 1;
-    stan::math::check_nonzero_size(fn, "First cutpoint set", c_vec[0]);
-    for (int64_t i = 0; i < c_l; ++i) {
-      stan::math::check_size_match(fn, "One cutpoint set", k_dim - 1,
-                                   "First cutpoint set", c_vec[i].size());
-      stan::math::check_ordered(fn, "Cut-points", c_vec[i]);
-      if (k_dim > 2)
-        stan::math::check_finite(fn, "Final cut point",
-                                 c_vec[i].coeff(k_dim - 2));
-      stan::math::check_finite(fn, "First cut point", c_vec[i].coeff(0));
-    }
-  });
+  const CMapV cutpoints(ctx.in[1].data, ctx.in[1].len);
+  stan::math::check_nonzero_size(fn, "Cut-points", cutpoints);
+  stan::math::check_nonzero_size(fn, "First cutpoint set", cutpoints);
+  stan::math::check_ordered(fn, "Cut-points", cutpoints);
+  if (cutpoints.size() > 1)
+    stan::math::check_finite(fn, "Final cut point",
+                             cutpoints(cutpoints.size() - 1));
+  stan::math::check_finite(fn, "First cut point", cutpoints(0));
   stan::math::check_finite(fn, "Location parameter", ctx.in[0].data[0]);
 }
 
-template <bool Grad, OrderedKind Kind>
-double ordered_eval(KernelCtx& ctx) {
-  const VectorizedLayout layout = vectorized_layout(ctx.idata, ctx.n_idata, 1);
+// Stan Math on doubles, for the calls that the closed forms below leave to
+// it: ordered_logistic with every argument data under propto, which gives 0
+// after the checks, and ordered_probit with no locations. Neither has a
+// derivative to propagate.
+template <OrderedKind Kind>
+double ordered_prim(const KernelCtx& ctx) {
+  const VectorizedLayout layout = ordered_layout(ctx);
   const int64_t N = layout.n_outcomes;
-  const int64_t K = layout.width;
-  const int64_t cuts_count = layout.count[0];
-  const bool cuts_array = layout.is_array(0);
-  const bool propto = density_mode(ctx).propto;
   if (N == 0 && ctx.in[0].len == 1) {
     if constexpr (Kind == kOrderedLogistic) {
       // Stan has no ordered_logistic(array[] int | real, ...) signature, so
@@ -79,59 +57,24 @@ double ordered_eval(KernelCtx& ctx) {
       // any cutpoint check or indexing of empty y.
       stan::math::check_size_match("ordered_logistic", "Integers", 0,
                                    "Locations", 1);
+    } else {
+      validate_oprobit_empty_y(ctx);
     }
-    if constexpr (Grad) return 0.0;
-    validate_oprobit_empty_y(ctx, layout);
     return 0.0;
   }
-  std::vector<int> y(ctx.idata, ctx.idata + N);
-  if constexpr (Kind == kOrderedLogistic) {
-    if (propto && (density_mode(ctx).active & 0x3u) == 0) {
-      if constexpr (Grad) return 0.0;
-      Eigen::VectorXd location =
-          Eigen::Map<const Eigen::VectorXd>(ctx.in[0].data, ctx.in[0].len);
-      auto data_cuts = mvt_vectors<double>(ctx.in[1], K, cuts_count);
-      double value = 0;
-      with_mvt_argument(data_cuts, cuts_array, [&](const auto& cutpoints) {
-        value = ctx.in[0].len == 1 ? stan::math::ordered_logistic_lpmf<true>(
-                                         y, location(0), cutpoints)
-                                   : stan::math::ordered_logistic_lpmf<true>(
-                                         y, location, cutpoints);
-      });
-      return value;
-    }
-  }
-  stan::math::nested_rev_autodiff nested;
-  using stan::math::var;
-  // ordered_probit does not condition its summands on propto or the scalar
-  // activity type. Its forward needs only values; retain the original var
-  // replay in backward so weighted adjoint arithmetic stays unchanged.
-  using Scalar =
-      std::conditional_t<!Grad && Kind == kOrderedProbit, double, var>;
-  Eigen::Matrix<Scalar, -1, 1> lambda(ctx.in[0].len);
-  for (int64_t i = 0; i < ctx.in[0].len; ++i) lambda(i) = ctx.in[0].data[i];
-  auto cuts = mvt_vectors<Scalar>(ctx.in[1], K, cuts_count);
-  Scalar out;
-  const auto call = [&](const auto& location, const auto& cutpoints) {
-    if constexpr (Kind == kOrderedLogistic)
-      return propto ? stan::math::ordered_logistic_lpmf<true>(y, location,
-                                                              cutpoints)
-                    : stan::math::ordered_logistic_lpmf<false>(y, location,
-                                                               cutpoints);
-    else
-      return propto
-                 ? stan::math::ordered_probit_lpmf<true>(y, location, cutpoints)
-                 : stan::math::ordered_probit_lpmf<false>(y, location,
-                                                          cutpoints);
-  };
-  with_mvt_argument(cuts, cuts_array, [&](const auto& cutpoints) {
-    out = ctx.in[0].len == 1 ? call(lambda(0), cutpoints)
-                             : call(lambda, cutpoints);
-  });
-  if constexpr (!Grad && Kind == kOrderedProbit)
-    return out;
+  const std::vector<int> y(ctx.idata, ctx.idata + N);
+  const VecD location = CMapV(ctx.in[0].data, ctx.in[0].len);
+  const VecD cutpoints = CMapV(ctx.in[1].data, ctx.in[1].len);
+  if constexpr (Kind == kOrderedLogistic)
+    return location.size() == 1 ? stan::math::ordered_logistic_lpmf<true>(
+                                      y, location(0), cutpoints)
+                                : stan::math::ordered_logistic_lpmf<true>(
+                                      y, location, cutpoints);
   else
-    return finish_tail_density<Grad>(ctx, out, lambda, cuts);
+    return location.size() == 1
+               ? stan::math::ordered_probit_lpmf<false>(y, location(0),
+                                                        cutpoints)
+               : stan::math::ordered_probit_lpmf<false>(y, location, cutpoints);
 }
 
 struct OrderedOut {
@@ -471,24 +414,16 @@ void ordered_logistic_lpmf_fused(KernelCtx& ctx,
 }
 
 void ologistic_fwd(KernelCtx& ctx) {
-  // Arrays of cutpoint vectors retain the general nested-tape path. For a
-  // shared cutpoint vector, the fused kernel writes its partials straight to
-  // scratch; no autodiff tape or second density evaluation is needed.
-  const VectorizedLayout layout = vectorized_layout(ctx.idata, ctx.n_idata, 1);
-  if (layout.is_array(0) ||
-      (density_mode(ctx).propto && (density_mode(ctx).active & 0x3u) == 0)) {
-    ctx.out.data[0] = ordered_eval<false, kOrderedLogistic>(ctx);
+  // The fused kernel writes its partials straight to scratch; no autodiff
+  // tape or second density evaluation is needed.
+  const VectorizedLayout layout = ordered_layout(ctx);
+  if (density_mode(ctx).propto && (density_mode(ctx).active & 0x3u) == 0) {
+    ctx.out.data[0] = ordered_prim<kOrderedLogistic>(ctx);
     return;
   }
   ordered_logistic_lpmf_fused(ctx, layout);
 }
-void ologistic_bwd(KernelCtx& ctx) {
-  if (vectorized_layout(ctx.idata, ctx.n_idata, 1).is_array(0)) {
-    ordered_eval<true, kOrderedLogistic>(ctx);
-    return;
-  }
-  recorded_tail_bwd<2>(ctx);
-}
+void ologistic_bwd(KernelCtx& ctx) { recorded_tail_bwd<2>(ctx); }
 // Shared-vector validation follows prim/prob/ordered_probit_lpmf.hpp.
 // Called only when the zero-alloc fast path rejects an input.
 [[gnu::noinline]] void oprobit_validate_slow(const KernelCtx& ctx,
@@ -519,20 +454,16 @@ void ologistic_bwd(KernelCtx& ctx) {
 // For shared cutpoints retain the primitive CDF partials and log-difference
 // denominators. The weighted reverse follows rev/fun/log_diff_exp.hpp before
 // multiplying the CDF partial, preserving its division/rounding order.
-bool oprobit_shared(const KernelCtx& ctx) {
-  const VectorizedLayout layout = vectorized_layout(ctx.idata, ctx.n_idata, 1);
-  return !layout.is_array(0) && ctx.in[0].len > 0 &&
-         layout.width == ctx.in[1].len;
-}
 void oprobit_fwd(KernelCtx& ctx) {
-  if (!oprobit_shared(ctx)) {
-    ctx.out.data[0] = ordered_eval<false, kOrderedProbit>(ctx);
+  const VectorizedLayout layout = ordered_layout(ctx);
+  // No locations: Stan Math's checks, and nothing to differentiate.
+  if (ctx.in[0].len == 0) {
+    ctx.out.data[0] = ordered_prim<kOrderedProbit>(ctx);
     return;
   }
   const int64_t n = ctx.in[0].len, width = ctx.in[1].len;
-  const VectorizedLayout layout = vectorized_layout(ctx.idata, ctx.n_idata, 1);
   if (layout.n_outcomes == 0 && n == 1) {
-    validate_oprobit_empty_y(ctx, layout);
+    validate_oprobit_empty_y(ctx);
     ctx.out.data[0] = 0.0;
     return;
   }
@@ -602,11 +533,8 @@ void oprobit_fwd(KernelCtx& ctx) {
   ctx.out.data[0] = value;
 }
 void oprobit_bwd(KernelCtx& ctx) {
-  if (!oprobit_shared(ctx)) {
-    ordered_eval<true, kOrderedProbit>(ctx);
-    return;
-  }
   const int64_t n = ctx.in[0].len, width = ctx.in[1].len;
+  if (n == 0) return;
   const VectorizedLayout layout = vectorized_layout(ctx.idata, ctx.n_idata, 1);
   if (layout.n_outcomes == 0) return;
   const bool scalar_y = layout.n_outcomes == 1;

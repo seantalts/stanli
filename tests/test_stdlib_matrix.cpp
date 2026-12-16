@@ -63,6 +63,11 @@ enum Family {
   kDirichletMultinomial,
   kMultiNormal,
   kMultiNormalChol,
+  kCategorical,
+  kCategoricalLogit,
+  kOrderedLogistic,
+  kOrderedProbit,
+  kOrderedProbitScalar,  // ordered_probit(array[] int | real, array[] vector)
 };
 constexpr int kSlots = 4;
 
@@ -71,7 +76,7 @@ constexpr int kSlots = 4;
 // families above in gen_stdlib_matrix_fixture.py's order: for each family, y's
 // type, then mu's, over kMvTypes, skipping (V, V). V vector, W row vector, Y
 // array of vectors, Z array of row vectors.
-constexpr int kFirstOverload = kMultiNormalChol + 1;
+constexpr int kFirstOverload = kOrderedProbitScalar + 1;
 constexpr char kMvTypes[] = "VWYZ";
 constexpr int kOverloadsPerFamily = 15;
 
@@ -372,17 +377,26 @@ void bind_mv(const Arg& a, bool active, std::vector<var>* vars, F&& f) {
 template <typename F>
 void bind(const Arg& a, bool active, std::vector<var>* vars, F&& f) {
   if (a.type == 'A') return f(a.a);
+  if (a.type == 'Y') return bind_mv(a, active, vars, f);
   if (a.type == 'R') return bind_real(a, active, vars, f);
   if (a.type == 'V') return bind_vector(a.v, active, vars, f);
   bind_matrix(a, active, vars, f);
 }
 
-// The argument types of a signature: M matrix, V vector, R real.
+template <typename T>
+struct is_std_vector : std::false_type {};
+template <typename T>
+struct is_std_vector<std::vector<T>> : std::true_type {};
+
+// The argument types of a signature: M matrix, V vector, R real, A int
+// array, Y array of vectors.
 template <typename T>
 constexpr char kind() {
   using U = std::decay_t<T>;
   if constexpr (std::is_same_v<U, std::vector<int>>)
     return 'A';
+  else if constexpr (is_std_vector<U>::value)
+    return 'Y';
   else if constexpr (std::is_arithmetic_v<U> || std::is_same_v<U, var>)
     return 'R';
   else if constexpr (U::ColsAtCompileTime == 1)
@@ -407,6 +421,9 @@ var call(int family, const T&... x) {
         return sm::multinomial_logit_lpmf<P>(a, b);
       if (family == kDirichletMultinomial)
         return sm::dirichlet_multinomial_lpmf<P>(a, b);
+      if (family == kCategorical) return sm::categorical_lpmf<P>(a, b);
+      if (family == kCategoricalLogit)
+        return sm::categorical_logit_lpmf<P>(a, b);
     }
     if constexpr (kind<A>() == 'M' && kind<B>() == 'R') {
       if (family == kLkjCorr) return sm::lkj_corr_lpdf<P>(a, b);
@@ -435,6 +452,15 @@ var call(int family, const T&... x) {
     if constexpr (kind<A>() == 'M' && kind<B>() == 'M' && kind<C>() == 'V') {
       if (family == kMultiGp) return sm::multi_gp_lpdf<P>(a, b, c);
       if (family == kMultiGpChol) return sm::multi_gp_cholesky_lpdf<P>(a, b, c);
+    }
+    if constexpr (kind<A>() == 'A' && kind<B>() == 'V' && kind<C>() == 'Y') {
+      if (family == kOrderedLogistic)
+        return sm::ordered_logistic_lpmf<P>(a, b, c);
+      if (family == kOrderedProbit) return sm::ordered_probit_lpmf<P>(a, b, c);
+    }
+    if constexpr (kind<A>() == 'A' && kind<B>() == 'R' && kind<C>() == 'Y') {
+      if (family == kOrderedProbitScalar)
+        return sm::ordered_probit_lpmf<P>(a, b, c);
     }
   }
   if constexpr (sizeof...(T) == 4) {
@@ -583,7 +609,12 @@ const char* kNames[] = {"",
                         "multinomial_logit",
                         "dirichlet_multinomial",
                         "multi_normal",
-                        "multi_normal_cholesky"};
+                        "multi_normal_cholesky",
+                        "categorical",
+                        "categorical_logit",
+                        "ordered_logistic",
+                        "ordered_probit",
+                        "ordered_probit (real location)"};
 
 int compared = 0;
 int propto_lp_diff_checked = 0;
@@ -688,7 +719,18 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
     } else {
       ++propto_nonfinite_data_skipped;
     }
-    if (mask == 0) {
+    // Stan Math's ordered_probit has no propto branch, so with every
+    // argument data its `~` keeps the whole density. stanli drops it, as
+    // for every stdlib density (ordered_probit.stanfunctions).
+    const bool probit_constant =
+        family == kOrderedProbit || family == kOrderedProbitScalar;
+    if (mask == 0 && probit_constant) {
+      if (got.lp != 0.0) {
+        ++failures;
+        std::printf("FAIL %s: propto mask=0 lp got %.17g want 0\n", at.c_str(),
+                    got.lp);
+      }
+    } else if (mask == 0) {
       if (!near(got.lp, want.lp)) {
         ++failures;
         std::printf("FAIL %s: propto mask=0 lp got %.17g want %.17g\n",
@@ -702,7 +744,8 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
         if (a.type == 'R') {
           a.r += 0.37;
         } else if (a.type == 'V' || a.type == 'W') {
-          if (family == kMultinomial && a.v.size() > 0) {
+          if ((family == kMultinomial || family == kCategorical) &&
+              a.v.size() > 0) {
             a.v = 0.9 * a.v +
                   VecD::Constant(a.v.size(), 0.1 / double(a.v.size()));
           } else {
@@ -1252,6 +1295,161 @@ void multinomials() {
   errors("alpha<=0", kDirichletMultinomial, {A({1, 2, 3}), V(bad_alpha)});
   bad_alpha(1) = kInf;
   errors("alpha inf", kDirichletMultinomial, {A({1, 2, 3}), V(bad_alpha)});
+}
+
+// categorical and categorical_logit with an array of outcomes. One outcome
+// runs a C++ kernel, which test_glm and test_lower check.
+void categoricals() {
+  VecD simplex3(3);
+  simplex3 << 0.2, 0.3, 0.5;
+  every_mask("K=3", kCategorical, {A({1, 3, 3, 2}), V(simplex3)});
+  every_mask("no outcomes", kCategorical, {A({}), V(simplex3)});
+  errors("outcome 0", kCategorical, {A({1, 0}), V(simplex3)});
+  errors("outcome 4", kCategorical, {A({4}), V(simplex3)});
+  VecD bad_sum(3);
+  bad_sum << 0.2, 0.3, 0.4;
+  errors("bad sum", kCategorical, {A({1}), V(bad_sum)});
+  VecD neg_prob(3);
+  neg_prob << -0.2, 0.6, 0.6;
+  errors("neg prob", kCategorical, {A({1}), V(neg_prob)});
+
+  VecD logits3(3);
+  logits3 << -1.2, 0.4, 2.1;
+  every_mask("K=3", kCategoricalLogit, {A({1, 3, 3, 2}), V(logits3)});
+  // Each term is its log-softmax entry, as in Stan Math; sum(beta[ns]) -
+  // N * log_sum_exp(beta) would cancel at this scale.
+  VecD big(3);
+  big << 1e8 + 0.3, 1e8 + 1.7, 1e8 - 2.2;
+  every_mask("logits near 1e8", kCategoricalLogit, {A({2, 1, 2}), V(big)});
+  errors("outcome 4", kCategoricalLogit, {A({1, 4}), V(logits3)});
+  VecD bad_logit = logits3;
+  bad_logit(1) = kInf;
+  errors("logit inf", kCategoricalLogit, {A({1, 2}), V(bad_logit)});
+}
+
+// ordered_logistic and ordered_probit with an array of cutpoint vectors,
+// one per location (the columns of Y). One cutpoint vector runs a C++
+// kernel, which test_densities checks.
+void ordereds() {
+  MatD cuts(3, 3);  // column j: the cutpoints of outcome j
+  cuts << -1.2, -0.9, -2.0, 0.3, 0.1, -0.5, 1.4, 2.2, 0.8;
+  VecD lambda(3);
+  lambda << 0.4, -0.7, 1.1;
+  for (int family : {kOrderedLogistic, kOrderedProbit})
+    every_mask("K=4", family, {A({1, 2, 4}), V(lambda), Y(cuts)});
+  // Far tails, where both probabilities of a middle outcome are near 1 or 0.
+  every_mask("far tail", kOrderedLogistic,
+             {A({2, 3, 3}), V(VecD::Constant(3, 30.0)), Y(cuts)});
+  every_mask("far tail", kOrderedProbit,
+             {A({2, 3, 3}), V(VecD::Constant(3, -9.0)), Y(cuts)});
+  every_mask("one outcome", kOrderedProbitScalar,
+             {A({3}), R(0.25), Y(cuts.leftCols(1))});
+  every_mask("only y[1] counts", kOrderedProbitScalar,
+             {A({2, 4}), R(-0.6), Y(cuts.leftCols(1))});
+  for (int family : {kOrderedLogistic, kOrderedProbit}) {
+    shape_errors("two vectors for three locations", family,
+                 {A({1, 2, 4}), V(lambda), Y(cuts.leftCols(2))});
+    shape_errors("y and lambda sizes", family, {A({1, 2}), V(lambda), Y(cuts)});
+    errors("y = 5", family, {A({1, 5, 4}), V(lambda), Y(cuts)});
+    MatD unordered = cuts;
+    unordered(2, 1) = unordered(1, 1);
+    errors("unordered cuts", family, {A({1, 2, 4}), V(lambda), Y(unordered)});
+    VecD bad_lambda = lambda;
+    bad_lambda(1) = kInf;
+    errors("lambda inf", family, {A({1, 2, 4}), V(bad_lambda), Y(cuts)});
+  }
+  shape_errors("two vectors", kOrderedProbitScalar,
+               {A({1}), R(0.25), Y(cuts.leftCols(2))});
+}
+
+// categorical over an array with a zero probability that no outcome
+// selects. Stan Math takes the log of the whole simplex, so that entry's
+// gradient is 0 / 0 = NaN; the stdlib takes the log of the selected entries
+// only and gives it 0. Every other value matches.
+void categorical_zero_probability() {
+  VecD theta(3);
+  theta << 0.4, 0.0, 0.6;
+  const std::vector<Arg> args = {A({1, 3, 1}), V(theta)};
+  const Outcome want = run_stan_math(kCategorical, args, 1, false);
+  const Outcome got = run_stanli(kCategorical, args, 1, false);
+  ++compared;
+  const size_t unselected = (size_t)offset(args, 1) + 1;
+  if (want.status != 0 || got.status != 0 ||
+      got.grad.size() != want.grad.size() || got.grad.size() <= unselected) {
+    ++failures;
+    std::printf("FAIL categorical zero probability: status %d and %d\n",
+                got.status, want.status);
+    return;
+  }
+  if (!std::isnan(want.grad[unselected]) || got.grad[unselected] != 0.0) {
+    ++failures;
+    std::printf(
+        "FAIL categorical zero probability: theta[2] gradient got %.17g "
+        "want 0 (Stan Math %.17g, want NaN)\n",
+        got.grad[unselected], want.grad[unselected]);
+  }
+  for (size_t i = 0; i < want.grad.size(); ++i)
+    if (i != unselected && std::fabs(got.grad[i] - want.grad[i]) > kTol) {
+      ++failures;
+      std::printf(
+          "FAIL categorical zero probability: gradient %zu got %.17g "
+          "want %.17g\n",
+          i, got.grad[i], want.grad[i]);
+    }
+  if (std::fabs(got.lp - want.lp) > kTol * std::fabs(want.lp)) {
+    ++failures;
+    std::printf("FAIL categorical zero probability: lp got %.17g want %.17g\n",
+                got.lp, want.lp);
+  }
+}
+
+// An array of one cutpoint vector with several locations. Stan Math checks
+// the number of vectors only when there are several, then reads past the
+// end of the array, so it cannot be the oracle here. The stdlib uses the one
+// vector for every location, which is Stan Math's call with that vector
+// repeated: the same log density, and the repeated vectors' gradients
+// summed.
+void ordered_one_cutpoint_vector() {
+  MatD cut(3, 1);
+  cut << -1.2, 0.3, 1.4;
+  VecD lambda(3);
+  lambda << 0.4, -0.7, 1.1;
+  const std::vector<int> y = {1, 2, 4};
+  for (int family : {kOrderedLogistic, kOrderedProbit}) {
+    const std::string at = std::string(kNames[family]) + " one cutpoint vector";
+    const Outcome got = run_stanli(family, {A(y), V(lambda), Y(cut)}, 3, false);
+    const Outcome want = run_stan_math(
+        family, {A(y), V(lambda), Y(cut.replicate(1, 3))}, 3, false);
+    ++compared;
+    if (got.status != 0 || want.status != 0) {
+      ++failures;
+      std::printf("FAIL %s: status %d and %d\n", at.c_str(), got.status,
+                  want.status);
+      continue;
+    }
+    // point(): slot 1's real, lambda (3) and slot 2's real, the cutpoints
+    // (3 here, 9 in want), then the reals of slots 3 and 4.
+    std::vector<double> summed(want.grad.begin(), want.grad.begin() + 5);
+    for (int k = 0; k < 3; ++k)
+      summed.push_back(want.grad[5 + k] + want.grad[8 + k] + want.grad[11 + k]);
+    summed.insert(summed.end(), want.grad.begin() + 14, want.grad.end());
+    if (summed.size() != got.grad.size()) {
+      ++failures;
+      std::printf("FAIL %s: %zu gradients, want %zu\n", at.c_str(),
+                  got.grad.size(), summed.size());
+      continue;
+    }
+    double scale = std::fabs(want.lp);
+    for (double x : summed) scale = std::max(scale, std::fabs(x));
+    bool ok = std::fabs(got.lp - want.lp) <= kTol * scale;
+    for (size_t i = 0; i < summed.size() && i < got.grad.size(); ++i)
+      ok = ok && std::fabs(got.grad[i] - summed[i]) <= kTol * scale;
+    if (!ok) {
+      ++failures;
+      std::printf("FAIL %s: lp got %.17g want %.17g\n", at.c_str(), got.lp,
+                  want.lp);
+    }
+  }
 }
 
 void multi_student_ts() {
@@ -1805,12 +2003,16 @@ int main(int argc, char** argv) {
   multi_normal_precs();
   multi_normals();
   multinomials();
+  categoricals();
+  ordereds();
   lkjs();
   multi_gps();
   if (g_shard_index == 0) user_fatal_error();
   mv_overloads();
   if (g_shard_index == 0) infinite_observations();
   if (g_shard_index == 0) upper_triangle_gradient();
+  if (g_shard_index == 0) categorical_zero_probability();
+  if (g_shard_index == 0) ordered_one_cutpoint_vector();
   if (g_shard_index == 0) runtime_counts();
   if (propto_lp_diff_checked == 0) {
     ++failures;

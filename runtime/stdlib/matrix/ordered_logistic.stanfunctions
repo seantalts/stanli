@@ -1,0 +1,57 @@
+// ordered_logistic_lpmf(y | lambda, c) with an array of cutpoint vectors,
+// after Stan Math's prim/prob/ordered_logistic_lpmf.hpp. A call with one
+// cutpoint vector runs a C++ kernel instead
+// (runtime/kernels/matrix_ordered.cpp), whose closed-form partials the
+// ordered_logistic_glm kernel shares.
+//
+// Outcome k of K has probability inv_logit(lambda - c[k - 1]) -
+// inv_logit(lambda - c[k]), with c[0] = -inf and c[K] = +inf. For a middle
+// outcome, the log of that difference is written as Stan Math writes it:
+// log_inv_logit(lambda - c[k - 1]) + log1m_exp(c[k - 1] - c[k]) +
+// log1m_inv_logit(lambda - c[k]). Its derivative is Stan Math's partials.
+// The middle term reads the cutpoints directly, where Stan Math subtracts
+// the two shifted cutpoints and loses digits when lambda is large. No
+// function here has a hand-written derivative, so a call inside a solver
+// callback runs this file too (stdlib_reaches_vjp).
+//
+// An array that holds one cutpoint vector serves every outcome. Stan Math
+// checks the number of vectors against N only when there are several, then
+// reads c[i] for every i, past the end of a one-vector array.
+real ordered_logistic_lpmf(array[] int y, vector lambda, array[] vector c) {
+  int N = rows(lambda);
+  int C = size(c);
+  check_consistent_sizes_mvt("ordered_logistic", "Integers", size(y),
+                             "Locations", N);
+  if (C > 1 && N != C)
+    fatal_error("ordered_logistic: Length of location variables  (", N,
+                ") and Number of cutpoint vectors  (", C,
+                ") must match in size");
+  check_finite_vector("ordered_logistic", "Location parameter", lambda);
+  if (C == 0 || N == 0) return 0;
+  int K = rows(c[1]) + 1;
+  check_bounded_int_array("ordered_logistic", "Random variable", y, 1, K);
+  for (i in 1:C) {
+    if (rows(c[i]) != K - 1)
+      fatal_error("ordered_logistic: One cutpoint set (", rows(c[i]),
+                  ") and First cutpoint set (", K - 1,
+                  ") must match in size");
+    check_ordered_vector("ordered_logistic", "Cut-points", c[i]);
+    if (K > 2)
+      check_finite("ordered_logistic", "Final cut-point", c[i][K - 1]);
+    if (K > 1) check_finite("ordered_logistic", "First cut-point", c[i][1]);
+  }
+  if (K == 1) return 0;
+  real lp = 0;
+  for (i in 1:N) {
+    int j = C == 1 ? 1 : i;
+    if (y[i] == 1)
+      lp += log1m_inv_logit(lambda[i] - c[j][1]);
+    else if (y[i] == K)
+      lp += log_inv_logit(lambda[i] - c[j][K - 1]);
+    else
+      lp += log_inv_logit(lambda[i] - c[j][y[i] - 1])
+            + log1m_exp(c[j][y[i] - 1] - c[j][y[i]])
+            + log1m_inv_logit(lambda[i] - c[j][y[i]]);
+  }
+  return lp;
+}

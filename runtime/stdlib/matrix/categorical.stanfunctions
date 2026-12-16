@@ -1,0 +1,14 @@
+// categorical_lpmf(ns | theta) for an array of outcomes, after Stan Math's
+// prim/prob/categorical_lpmf.hpp. A call with one outcome runs a C++ kernel
+// instead (runtime/kernels/message.cpp), which the passes fuse across rows.
+//
+// Each outcome takes the log of its own probability. A zero probability
+// that no outcome selects then has no effect on the gradient, where Stan
+// Math's log of the whole simplex gives that entry 0 / 0 = NaN.
+real categorical_lpmf(array[] int ns, vector theta) {
+  check_bounded_int_array("categorical_lpmf", "element of outcome array", ns,
+                          1, rows(theta));
+  check_simplex("categorical_lpmf", "Probabilities parameter", theta);
+  if (size(ns) == 0) return 0;
+  return sum(log(theta[ns]));
+}
