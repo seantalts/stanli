@@ -9,6 +9,7 @@
 // Matrices live in slots column-major, matching Eigen and the rest of the
 // pipeline, so a flat slot maps straight onto Map<MatrixXd>.
 #include <stanli/stanlir_model_runner.hpp>
+#include <stanli/block_spans.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/recorder.hpp>
@@ -2633,6 +2634,129 @@ void zero_ordered(const OrderedOut& o) {
   }
 }
 
+// The fewest observations in a chunk of ordered_logistic_loop that take
+// their exps and log1ps from block_spans.hpp (ordered_chunk_spans); a
+// shorter chunk (N alone decides) keeps one libm call per element. On an
+// i9-13900K a model whose calls hold one observation each ran 18% slower
+// with spans.
+constexpr int64_t kOrderedSpanMin = 16;
+
+// ordered_logistic_loop's chunk of observations [base, end), at most 64:
+// the same arithmetic as its per-element loop, with the chunk's exps in one
+// exp_span call and its log1ps in one log1p_span call (block_spans.hpp),
+// each packed in order of i into one buffer. Every e1 and e2 lies in
+// [0, 1], where log1p_span is fastest. Returns the chunk's log probability.
+template <bool NeedGrad, bool ScalarY>
+[[gnu::noinline]] double ordered_chunk_spans(
+    const double* __restrict loc, const int* __restrict y, int64_t base,
+    int64_t end, const double* __restrict cut, int64_t n_cuts,
+    const double* __restrict log1m_exp_diff, const double* __restrict ediff_tbl,
+    const double* __restrict ediff_ratio, double* __restrict d_loc,
+    double* __restrict dst_cuts) {
+  const int n_classes = static_cast<int>(n_cuts) + 1;
+  constexpr int64_t kChunk = 64;
+  alignas(64) double xs[2 * kChunk], es[2 * kChunk];
+  alignas(64) double e1s[kChunk], e2s[kChunk];
+  alignas(64) double us[2 * kChunk], ls[2 * kChunk];
+  int n_exp = 0;
+  for (int64_t i = base; i < end; ++i) {
+    const int c = ScalarY ? y[0] : y[i];
+    const double li = loc[i];
+    if (c == 1) {
+      xs[n_exp++] = -std::fabs(li - cut[0]);
+    } else if (c == n_classes) {
+      xs[n_exp++] = -std::fabs(li - cut[n_cuts - 1]);
+    } else {
+      const double cut1 = li - cut[c - 1];
+      const double cut2 = li - cut[c - 2];
+      if (cut1 >= 0.0) {
+        xs[n_exp++] = -cut1;
+      } else if (cut2 <= 0.0) {
+        xs[n_exp++] = cut2;
+      } else {
+        xs[n_exp++] = cut1;
+        xs[n_exp++] = -cut2;
+      }
+    }
+  }
+  block_math::exp_span(xs, es, n_exp);
+  int n_log = 0;
+  for (int64_t i = base, at = 0; i < end; ++i) {
+    const int64_t j = i - base;
+    const int c = ScalarY ? y[0] : y[i];
+    const double li = loc[i];
+    if (c == 1) {
+      e1s[j] = es[at++];
+      us[n_log++] = e1s[j];
+    } else if (c == n_classes) {
+      e2s[j] = es[at++];
+      us[n_log++] = e2s[j];
+    } else {
+      const int64_t k = static_cast<int64_t>(c - 2);
+      const double cut1 = li - cut[c - 1];
+      const double cut2 = li - cut[c - 2];
+      if (cut1 >= 0.0) {
+        e1s[j] = es[at++];
+        e2s[j] = e1s[j] * ediff_tbl[k];
+      } else if (cut2 <= 0.0) {
+        e2s[j] = es[at++];
+        e1s[j] = e2s[j] * ediff_tbl[k];
+      } else {
+        e1s[j] = es[at++];
+        e2s[j] = es[at++];
+      }
+      us[n_log++] = e2s[j];
+      us[n_log++] = e1s[j];
+    }
+  }
+  block_math::log1p_span(us, ls, n_log);
+  double lp_blk = 0.0;
+  for (int64_t i = base, at = 0; i < end; ++i) {
+    const int64_t j = i - base;
+    const int c = ScalarY ? y[0] : y[i];
+    const double li = loc[i];
+    if (c == 1) {
+      const double cut1 = li - cut[0];
+      const double e1 = e1s[j];
+      lp_blk += (cut1 > 0.0 ? -cut1 : 0.0) - ls[at++];
+      if constexpr (NeedGrad) {
+        const double d2 = (cut1 > 0.0 ? 1.0 : e1) / (1.0 + e1);
+        d_loc[i] = -d2;
+        dst_cuts[0] += d2;
+      }
+    } else if (c == n_classes) {
+      const double cut2 = li - cut[n_cuts - 1];
+      const double e2 = e2s[j];
+      lp_blk += (cut2 <= 0.0 ? cut2 : 0.0) - ls[at++];
+      if constexpr (NeedGrad) {
+        const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
+        d_loc[i] = inv2;
+        dst_cuts[n_cuts - 1] -= inv2;
+      }
+    } else {
+      const int64_t k = static_cast<int64_t>(c - 2);
+      const double cut1 = li - cut[c - 1];
+      const double cut2 = li - cut[c - 2];
+      const double e1 = e1s[j], e2 = e2s[j];
+      const double m_lin = cut1 >= 0.0 ? -cut1 : (cut2 <= 0.0 ? cut2 : 0.0);
+      const double log1p_e2 = ls[at++];
+      const double log1p_e1 = ls[at++];
+      lp_blk += (m_lin - log1p_e2) + log1m_exp_diff[k] - log1p_e1;
+      if constexpr (NeedGrad) {
+        const double inv1_pos = (cut1 > 0.0 ? 1.0 : e1) / (1.0 + e1);
+        const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
+        const double r = ediff_ratio[k];
+        const double d1 = inv2 + r;
+        const double d2 = inv1_pos + r;
+        d_loc[i] = inv2 - inv1_pos;
+        dst_cuts[c - 1] += d2;
+        dst_cuts[c - 2] -= d1;
+      }
+    }
+  }
+  return lp_blk;
+}
+
 template <bool NeedGrad, bool UseComp, bool ScalarY>
 double ordered_logistic_loop(
     const double* __restrict loc, const int* __restrict y, int64_t N,
@@ -2652,55 +2776,62 @@ double ordered_logistic_loop(
       std::fill_n(cut_chunk, static_cast<std::size_t>(n_cuts), 0.0);
     }
     double* __restrict dst_cuts = (NeedGrad && UseComp) ? cut_chunk : cut_sum;
-    for (int64_t i = base; i < end; ++i) {
-      const int c = ScalarY ? y[0] : y[i];
-      const double li = loc[i];
-      if (c == 1) {
-        const double cut1 = li - cut[0];
-        const double e1 = std::exp(-std::fabs(cut1));
-        lp_blk += (cut1 > 0.0 ? -cut1 : 0.0) - std::log1p(e1);
-        if constexpr (NeedGrad) {
-          const double d2 = (cut1 > 0.0 ? 1.0 : e1) / (1.0 + e1);
-          d_loc[i] = -d2;
-          dst_cuts[0] += d2;
-        }
-      } else if (c == n_classes) {
-        const double cut2 = li - cut[n_cuts - 1];
-        const double e2 = std::exp(-std::fabs(cut2));
-        lp_blk += (cut2 <= 0.0 ? cut2 : 0.0) - std::log1p(e2);
-        if constexpr (NeedGrad) {
-          const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
-          d_loc[i] = inv2;
-          dst_cuts[n_cuts - 1] -= inv2;
-        }
-      } else {
-        const int64_t k = static_cast<int64_t>(c - 2);
-        const double cut1 = li - cut[c - 1];
-        const double cut2 = li - cut[c - 2];
-        double e1, e2, m_lin;
-        if (cut1 >= 0.0) {
-          e1 = std::exp(-cut1);
-          e2 = e1 * ediff_tbl[k];
-          m_lin = -cut1;
-        } else if (cut2 <= 0.0) {
-          e2 = std::exp(cut2);
-          e1 = e2 * ediff_tbl[k];
-          m_lin = cut2;
+    if (end - base >= kOrderedSpanMin) {
+      lp_blk = ordered_chunk_spans<NeedGrad, ScalarY>(
+          loc, y, base, end, cut, n_cuts, log1m_exp_diff, ediff_tbl,
+          ediff_ratio, d_loc, dst_cuts);
+    } else {
+      for (int64_t i = base; i < end; ++i) {
+        const int c = ScalarY ? y[0] : y[i];
+        const double li = loc[i];
+        if (c == 1) {
+          const double cut1 = li - cut[0];
+          const double e1 = std::exp(-std::fabs(cut1));
+          lp_blk += (cut1 > 0.0 ? -cut1 : 0.0) - std::log1p(e1);
+          if constexpr (NeedGrad) {
+            const double d2 = (cut1 > 0.0 ? 1.0 : e1) / (1.0 + e1);
+            d_loc[i] = -d2;
+            dst_cuts[0] += d2;
+          }
+        } else if (c == n_classes) {
+          const double cut2 = li - cut[n_cuts - 1];
+          const double e2 = std::exp(-std::fabs(cut2));
+          lp_blk += (cut2 <= 0.0 ? cut2 : 0.0) - std::log1p(e2);
+          if constexpr (NeedGrad) {
+            const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
+            d_loc[i] = inv2;
+            dst_cuts[n_cuts - 1] -= inv2;
+          }
         } else {
-          e1 = std::exp(cut1);
-          e2 = std::exp(-cut2);
-          m_lin = 0.0;
-        }
-        lp_blk += (m_lin - std::log1p(e2)) + log1m_exp_diff[k] - std::log1p(e1);
-        if constexpr (NeedGrad) {
-          const double inv1_pos = (cut1 > 0.0 ? 1.0 : e1) / (1.0 + e1);
-          const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
-          const double r = ediff_ratio[k];
-          const double d1 = inv2 + r;
-          const double d2 = inv1_pos + r;
-          d_loc[i] = inv2 - inv1_pos;
-          dst_cuts[c - 1] += d2;
-          dst_cuts[c - 2] -= d1;
+          const int64_t k = static_cast<int64_t>(c - 2);
+          const double cut1 = li - cut[c - 1];
+          const double cut2 = li - cut[c - 2];
+          double e1, e2, m_lin;
+          if (cut1 >= 0.0) {
+            e1 = std::exp(-cut1);
+            e2 = e1 * ediff_tbl[k];
+            m_lin = -cut1;
+          } else if (cut2 <= 0.0) {
+            e2 = std::exp(cut2);
+            e1 = e2 * ediff_tbl[k];
+            m_lin = cut2;
+          } else {
+            e1 = std::exp(cut1);
+            e2 = std::exp(-cut2);
+            m_lin = 0.0;
+          }
+          lp_blk +=
+              (m_lin - std::log1p(e2)) + log1m_exp_diff[k] - std::log1p(e1);
+          if constexpr (NeedGrad) {
+            const double inv1_pos = (cut1 > 0.0 ? 1.0 : e1) / (1.0 + e1);
+            const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
+            const double r = ediff_ratio[k];
+            const double d1 = inv2 + r;
+            const double d2 = inv1_pos + r;
+            d_loc[i] = inv2 - inv1_pos;
+            dst_cuts[c - 1] += d2;
+            dst_cuts[c - 2] -= d1;
+          }
         }
       }
     }
@@ -2779,7 +2910,9 @@ double ordered_logistic_core_with_bufs(
 // (matching log1m_exp so close cutpoints avoid cancellation), reuses
 // exp(cut[k] - cut[k+1]) to halve exp calls on same-sign interior terms,
 // computes d_loc directly from inv_logit terms, and accumulates logp / d_cuts
-// with chunk-compensated summation for N > kPairwiseBlock.
+// with chunk-compensated summation for N > kPairwiseBlock. Each chunk of 64
+// observations (of at least kOrderedSpanMin) takes its exps in one exp_span
+// call and its log1ps in one log1p_span call (block_spans.hpp).
 double ordered_logistic_core(const double* loc, const int* y, int64_t N,
                              bool scalar_y, const double* cut, int64_t n_cuts,
                              double* d_loc, double* d_cuts,
@@ -3326,10 +3459,11 @@ void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
                               outcome, 1, static_cast<int>(classes));
   }
 
-  // Arena-backed scratch buffers preserve Stan Math's exact matrix expressions
-  // and 0-ULP bitwise parity on partials while vectorizing exp/max/sum along
-  // contiguous columns (NEON on arm64, pure baseline SSE2 on x86-64) and
-  // skipping inactive parameter derivatives.
+  // Arena-backed scratch buffers keep Stan Math's matrix expressions while
+  // vectorizing exp/max/sum along contiguous columns (NEON on arm64, pure
+  // baseline SSE2 on x86-64) and skipping inactive parameter derivatives.
+  // The exps go through exp_span (block_spans.hpp), as in clglm_rows_fwd,
+  // and so differ from Stan Math's std::exp in the last bits.
   if (rows < 0 || classes < 0 ||
       static_cast<uint64_t>(rows) > std::numeric_limits<size_t>::max() ||
       (classes > 0 &&
@@ -3362,7 +3496,9 @@ void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
   for (int64_t c = 1; c < classes; ++c) lin_max = lin_max.max(lin.col(c));
 
   if (__builtin_expect(lin_max.isFinite().all(), 1)) {
-    exp_lin = (lin.colwise() - lin_max).exp();
+    exp_lin = lin.colwise() - lin_max;
+    block_math::exp_span(exp_lin.data(), exp_lin.data(),
+                         static_cast<int64_t>(rc));
     sum_exp = exp_lin.col(0);
     for (int64_t c = 1; c < classes; ++c) sum_exp += exp_lin.col(c);
     inv_sum_exp_lin = 1.0 / sum_exp;
@@ -3380,9 +3516,13 @@ void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
     }
   } else {
     lin_max = lin.rowwise().maxCoeff();
+    double* row_exp = scratch.alloc<double>(static_cast<size_t>(classes));
     for (int64_t i = 0; i < rows; ++i) {
       if (std::isfinite(lin_max(i))) {
-        exp_lin.row(i) = (lin.row(i) - lin_max(i)).exp();
+        for (int64_t k = 0; k < classes; ++k)
+          row_exp[k] = lin(i, k) - lin_max(i);
+        block_math::exp_span(row_exp, row_exp, classes);
+        for (int64_t k = 0; k < classes; ++k) exp_lin(i, k) = row_exp[k];
       } else {
         for (int64_t k = 0; k < classes; ++k)
           exp_lin(i, k) = (lin(i, k) == lin_max(i)) ? 1.0 : 0.0;
@@ -3544,8 +3684,10 @@ void clglm_rows_fwd(KernelCtx& ctx, const GlmLayout& layout) {
     for (int64_t k = 0; k < classes; ++k) {
       const double* l = lin.col(k).data();
       double* e = exp_lin.col(k).data();
-      for (int64_t i = 0; i < rows; ++i) e[i] = std::exp(l[i] - lin_max(i));
+      for (int64_t i = 0; i < rows; ++i) e[i] = l[i] - lin_max(i);
     }
+    block_math::exp_span(exp_lin.data(), exp_lin.data(),
+                         static_cast<int64_t>(rc));
     inv_sum = exp_lin.col(0);
     for (int64_t k = 1; k < classes; ++k) inv_sum += exp_lin.col(k);
     inv_sum = inv_sum.cwiseInverse();
@@ -3556,12 +3698,19 @@ void clglm_rows_fwd(KernelCtx& ctx, const GlmLayout& layout) {
       finite = finite && std::isfinite(row);
     }
   } else {
+    double* row_exp = scratch.alloc<double>(static_cast<size_t>(classes));
     for (int64_t i = 0; i < rows; ++i) {
       const double m = lin.row(i).maxCoeff();
+      if (std::isfinite(m)) {
+        for (int64_t k = 0; k < classes; ++k) row_exp[k] = lin(i, k) - m;
+        block_math::exp_span(row_exp, row_exp, classes);
+      } else {
+        for (int64_t k = 0; k < classes; ++k)
+          row_exp[k] = lin(i, k) == m ? 1.0 : 0.0;
+      }
       double sum = 0;
       for (int64_t k = 0; k < classes; ++k) {
-        exp_lin(i, k) = std::isfinite(m) ? std::exp(lin(i, k) - m)
-                                         : (lin(i, k) == m ? 1.0 : 0.0);
+        exp_lin(i, k) = row_exp[k];
         sum += exp_lin(i, k);
       }
       inv_sum(i) = 1.0 / sum;

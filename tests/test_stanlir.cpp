@@ -5,6 +5,7 @@
 #include "env_helpers.hpp"
 #include "expect.hpp"
 
+#include <stanli/block_spans.hpp>
 #include <stanli/density_layout.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/message_sink.hpp>
@@ -8274,6 +8275,97 @@ void test_aliased_lbeta_log_mix_exec_vs_jit() {
   }
 }
 
+// block_spans.hpp: exp and log1p over spans. Each element's bits depend
+// on its input alone (not on the span's length, its position or in-place
+// use), the tails (NaN, +-inf, overflow, underflow, subnormals, the domain
+// edges) give libm's values, and the finite values stay within 2 ULP of libm.
+void test_block_spans() {
+  using Span = void (*)(const double*, double*, int64_t) noexcept;
+  struct Fn {
+    const char* name;
+    Span span;
+    double (*libm)(double);
+  };
+  const Fn fns[] = {
+      {"exp_span", stanli::block_math::exp_span,
+       [](double x) { return std::exp(x); }},
+      {"log1p_span", stanli::block_math::log1p_span,
+       [](double x) { return std::log1p(x); }},
+  };
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double tails[] = {nan,
+                          inf,
+                          -inf,
+                          0.0,
+                          -0.0,
+                          710.0,
+                          -746.0,
+                          709.78,
+                          -745.1,
+                          -708.5,
+                          700.5,
+                          -700.5,
+                          1e-300,
+                          4.9e-324,
+                          -1.0,
+                          -1.5,
+                          1e300,
+                          1.0,
+                          1e-17,
+                          -1e-17,
+                          2.2250738585072014e-308,
+                          1.7976931348623157e308};
+  uint64_t state = 99;
+  const auto uniform = [&] {
+    state = state * 6364136223846793005ull + 1442695040888963407ull;
+    return (double)(state >> 11) * 0x1.0p-53;
+  };
+  for (const Fn& f : fns) {
+    // The tails, alone and among ordinary lanes.
+    for (double t : tails) {
+      double in[5] = {0.5, t, 0.25, t, 0.75}, out[5];
+      f.span(in, out, 5);
+      for (int i = 0; i < 5; ++i) {
+        const double want = f.libm(in[i]);
+        expect_true(std::string(f.name) + " tail " + std::to_string(in[i]),
+                    (std::isnan(want) && std::isnan(out[i])) ||
+                        ulp_distance(out[i], want) <= 2);
+      }
+    }
+    // Finite arguments over each function's working range.
+    std::vector<double> x(4096), y(4096), one(1), alone(1);
+    for (double& v : x) {
+      const double u = uniform();
+      v = f.span == stanli::block_math::exp_span
+              ? 1400 * u - 700
+              : (u < 0.8 ? u : std::exp(40 * u - 20) - 0.5);
+    }
+    f.span(x.data(), y.data(), (int64_t)x.size());
+    uint64_t worst = 0;
+    for (size_t i = 0; i < x.size(); ++i)
+      worst = std::max(worst, ulp_distance(y[i], f.libm(x[i])));
+    expect_true(std::string(f.name) + " within 2 ULP of libm", worst <= 2);
+    // Bits independent of length, position and aliasing.
+    int moved = 0;
+    for (int64_t n : {1, 2, 3, 5, 8, 63, 64, 65, 130}) {
+      for (int64_t off = 0; off < 4; ++off) {
+        std::vector<double> z(x.begin() + off, x.begin() + off + n);
+        std::vector<double> out((size_t)n);
+        f.span(z.data(), out.data(), n);
+        f.span(z.data(), z.data(), n);
+        for (int64_t i = 0; i < n; ++i) {
+          one[0] = x[(size_t)(off + i)];
+          f.span(one.data(), alone.data(), 1);
+          moved += ulp_distance(out[(size_t)i], alone[0]) != 0 ||
+                   ulp_distance(z[(size_t)i], alone[0]) != 0;
+        }
+      }
+    }
+    expect_eq(std::string(f.name) + " position-independent bits", moved, 0);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -8330,6 +8422,7 @@ int main() {
        test_block_plan_parity_and_regressions},
       {"aliased_lbeta_log_mix_exec_vs_jit",
        test_aliased_lbeta_log_mix_exec_vs_jit},
+      {"block_spans", test_block_spans},
   };
   for (const auto& c : cases) {
     const int before = failures;

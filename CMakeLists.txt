@@ -560,6 +560,7 @@ endif()
 # live in their own object library so pure IR unit tests and StanLIR-only
 # rebuilds do not compile heavy Stan Math kernel translation units.
 set(STANLI_IR_SOURCES
+  runtime/src/block_spans.cpp
   runtime/src/stanlir_builder.cpp
   runtime/src/stanlir_stage.cpp
   runtime/src/stanlir_verify.cpp
