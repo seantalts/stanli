@@ -17,6 +17,7 @@
 #include <stan/math.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -63,9 +64,19 @@ void cupper_fwd(KernelCtx& ctx) { bound::upper_forward(bound_args(ctx)); }
 void cupper_bwd(KernelCtx& ctx) {
   bound::upper_backward(bound_args(ctx), bound_adjoints(ctx));
 }
-void clu_fwd(KernelCtx& ctx) { bound::lower_upper_forward(bound_args(ctx)); }
+// A parameter read whose bounds are constant passes log(ub - lb) as a
+// fourth input (constant_lub_log_diff).
+bound::Args lu_args(KernelCtx& ctx) {
+  bound::Args c = bound_args(ctx);
+  if (ctx.n_in > 3) {
+    c.log_diff = ctx.in[3].data;
+    c.log_diff_len = ctx.in[3].len;
+  }
+  return c;
+}
+void clu_fwd(KernelCtx& ctx) { bound::lower_upper_forward(lu_args(ctx)); }
 void clu_bwd(KernelCtx& ctx) {
-  bound::lower_upper_backward(bound_args(ctx), bound_adjoints(ctx));
+  bound::lower_upper_backward(lu_args(ctx), bound_adjoints(ctx));
 }
 
 int64_t constrain_scratch(const KernelShape& shape) { return shape.in_len[0]; }
@@ -591,6 +602,24 @@ void free_structured_bwd(KernelCtx& ctx) {
 }
 
 }  // namespace
+
+bool constant_lub_log_diff(const double* lb, int64_t lb_len, const double* ub,
+                           int64_t ub_len, int64_t n,
+                           std::vector<double>* log_diff) {
+  if (n < 1 || (lb_len != 1 && lb_len != n) || (ub_len != 1 && ub_len != n))
+    return false;
+  const bound::Bound l(lb, lb_len), u(ub, ub_len);
+  const bool varies = l.varies() || u.varies();
+  log_diff->clear();
+  for (int64_t i = 0; i < (varies ? n : 1); ++i) {
+    // Exactly the bounds that the kernel checks without an error and takes
+    // the finite path for; NaN fails the comparison.
+    if (!std::isfinite(l[i]) || !std::isfinite(u[i]) || !(l[i] < u[i]))
+      return false;
+    log_diff->push_back(bound::lu_log_diff(l[i], u[i]));
+  }
+  return true;
+}
 
 void register_constrain_kernels() {
   register_kernel(OP_FREE_STRUCTURED,

@@ -1184,7 +1184,8 @@ set(STANLI_TEST_PCH_OPTIONS "SHELL:-Xclang -fno-pch-timestamp")
 # test off this list costs compile time only.
 set(STANLI_TESTS_WITHOUT_PCH
   test_algebra test_blas_backend test_bridgestan test_brmsmono
-  test_callback_values test_cross_path test_custom_vjp test_dynamic_index
+  test_callback_values test_constrain_constant_bounds test_cross_path
+  test_custom_vjp test_dynamic_index
   test_e2e test_execution_report test_executor test_fixed_nvector
   test_function_shape test_init_interp test_json_writer test_lower_views
   test_multichain test_nuts test_parfor_loops test_pass_dump test_pool
@@ -1926,6 +1927,20 @@ if(STANLI_EMBED_OBJECT)
     add_test(NAME test_custom_vjp_jit COMMAND test_custom_vjp
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(test_custom_vjp_jit PROPERTIES ENVIRONMENT
+                         "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
+  endif()
+  # Lower-upper parameter bounds checked once at preparation, against the
+  # same bounds checked on every gradient, on the interpreter and the JIT.
+  stanli_add_test(test_constrain_constant_bounds)
+  stanli_embed_stanc(test_constrain_constant_bounds)
+  set_tests_properties(test_constrain_constant_bounds PROPERTIES ENVIRONMENT
+                       "STANLI_VERIFY_IR=1;STANLI_DISABLE_JIT=1")
+  if(STANLI_ENABLE_JIT)
+    add_test(NAME test_constrain_constant_bounds_jit
+             COMMAND test_constrain_constant_bounds
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_constrain_constant_bounds_jit PROPERTIES
+                         ENVIRONMENT
                          "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
   endif()
   # runtime/stdlib's @vjp functions (std_normal_lcdf, log_inv_logit_diff)
