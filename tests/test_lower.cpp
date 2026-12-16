@@ -134,22 +134,6 @@ static void expect_true_lp(std::string what, double got, double want,
               name.c_str(), (long long)d, (long long)max_ulp);
   expect_ulp(what, got, want, max_ulp);
 }
-// |got - want| within `max_ulp` spacings of the double at |scale|: for a
-// value that cancels, the bound in terms of the size of what it sums
-// (tests/expect.hpp's expect_ulp_of).
-static void expect_ulp_of(const std::string& what, double got, double want,
-                          double scale, int64_t max_ulp) {
-  const double s = std::abs(scale);
-  const double spacing = std::max(std::nextafter(s, 1e308) - s,
-                                  std::numeric_limits<double>::denorm_min());
-  if (got == want || (std::isfinite(got) && std::isfinite(want) &&
-                      std::abs(got - want) <= (double)max_ulp * spacing))
-    return;
-  ++failures;
-  std::printf("FAIL %s got %.17g want %.17g (%.1f ulp of %g, budget %lld)\n",
-              what.c_str(), got, want, std::abs(got - want) / spacing, scale,
-              (long long)max_ulp);
-}
 static std::string slurp(const std::string& path) {
   std::ifstream f(path);
   std::ostringstream ss;
