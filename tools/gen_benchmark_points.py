@@ -8,7 +8,8 @@ quantiles over the whole run, and their unconstrained draws become the model's
 evaluation points. The run's gradient count, divergences and max-treedepth hits
 are recorded with them. A model whose run fails, times out or yields a
 non-finite point is recorded with the reason and keeps the fixed points. Each
-model runs in its own process.
+model runs in its own process. A model listed in INIT_RADIUS starts from that
+radius instead of the default 2, and its entry records the radius.
 
 The selected models (all of them by default, or --models, --missing or
 --filter) are merged into the existing file; entries for models no longer in
@@ -40,6 +41,12 @@ MAX_DEPTH = 10
 DELTA = 0.8
 ERR_LEN = 4096
 MAX_VALUE_DOUBLES = 1 << 26
+DEFAULT_INIT_RADIUS = 2.0
+# Models that neither Stanli nor CmdStan can initialize from (-2, 2).
+# examplemodels_probit_multi_good: random inits push Phi to 0 or 1, so inv_Phi
+# returns an infinity and the next Phi gets NaN; CmdStan rejects 100 of 100
+# inits at radius 2 and starts at radius 0.5.
+INIT_RADIUS = {"examplemodels_probit_multi_good": 0.5}
 
 
 class _ModelOpts(ctypes.Structure):
@@ -153,11 +160,12 @@ def _model(lib, mir, data, seed):
     return handle
 
 
-def _sample(lib, handle, seed, warmup, draws):
+def _sample(lib, handle, seed, warmup, draws, init_radius=DEFAULT_INIT_RADIUS):
     n = lib.stanli_n_unconstrained(handle)
     opts = _SampleOpts()
     lib.stanli_sample_opts_init(ctypes.byref(opts))
     opts.seed, opts.chains, opts.chain_id, opts.num_threads = seed, 1, 1, 1
+    opts.init_radius = init_radius
     opts.warmup, opts.samples, opts.thin = warmup, draws, 1
     opts.delta, opts.max_depth, opts.save_warmup = DELTA, MAX_DEPTH, 1
     metric = _MetricOpts()
@@ -208,10 +216,11 @@ def _statistics(run, warmup):
                 max_treedepth=_phase_sums([int(d >= MAX_DEPTH) for d in run["treedepth"]], warmup))
 
 
-def reference_run(lib_path, mir_path, data_path, seed, warmup, draws, points=POINTS):
+def reference_run(lib_path, mir_path, data_path, seed, warmup, draws, points=POINTS,
+                  init_radius=DEFAULT_INIT_RADIUS):
     lib = _bind(lib_path)
     handle = _model(lib, mir_path, data_path, seed)
-    n, rows, chain, stats, _ = _sample(lib, handle, seed, warmup, draws)
+    n, rows, chain, stats, _ = _sample(lib, handle, seed, warmup, draws, init_radius)
     run = dict(n_leapfrog=[int(stats[i * SAMPLER_COLS + STAT_LEAPFROG]) for i in range(rows)],
                divergent=[int(stats[i * SAMPLER_COLS + STAT_DIVERGENT]) for i in range(rows)],
                treedepth=[int(stats[i * SAMPLER_COLS + STAT_TREEDEPTH]) for i in range(rows)])
@@ -236,6 +245,9 @@ def reference_run(lib_path, mir_path, data_path, seed, warmup, draws, points=POI
 
 def _model_job(name, stan, data, lib, probe, seed, warmup, draws, timeout, points):
     base = dict(stan_sha256=bp.sha256(stan), data_sha256=bp.sha256(data))
+    init_radius = INIT_RADIUS.get(name, DEFAULT_INIT_RADIUS)
+    if init_radius != DEFAULT_INIT_RADIUS:
+        base["init_radius"] = init_radius
     with tempfile.TemporaryDirectory(prefix="stanli-points-") as scratch:
         mir = pathlib.Path(scratch) / "model.sexp"
         try:
@@ -250,7 +262,7 @@ def _model_job(name, stan, data, lib, probe, seed, warmup, draws, timeout, point
         try:
             done = subprocess.run(
                 [sys.executable, __file__, "--worker", str(lib), str(mir), str(data),
-                 str(seed), str(warmup), str(draws), str(points)],
+                 str(seed), str(warmup), str(draws), str(points), str(init_radius)],
                 capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return name, dict(base, error=f"reference run timed out after {timeout} s")
@@ -261,10 +273,10 @@ def _model_job(name, stan, data, lib, probe, seed, warmup, draws, timeout, point
 
 
 def _entry(result):
-    keep = ("stan_sha256", "data_sha256", "gradients", "divergences", "max_treedepth")
+    keep = ("stan_sha256", "data_sha256", "init_radius", "gradients", "divergences", "max_treedepth")
     if "error" in result:
         return dict({k: result[k] for k in keep if k in result}, source="fixed", reason=result["error"])
-    return dict({k: result[k] for k in keep + ("n_params", "iterations", "points")},
+    return dict({k: result[k] for k in keep + ("n_params", "iterations", "points") if k in result},
                 source="reference_run")
 
 
@@ -342,8 +354,9 @@ def parse_args(argv=None):
 
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--worker":
-        lib, mir, data, seed, warmup, draws, points = sys.argv[2:9]
-        print(json.dumps(reference_run(lib, mir, data, int(seed), int(warmup), int(draws), int(points))))
+        lib, mir, data, seed, warmup, draws, points, init_radius = sys.argv[2:10]
+        print(json.dumps(reference_run(lib, mir, data, int(seed), int(warmup), int(draws), int(points),
+                                       float(init_radius))))
         return 0
     from corpus_inventory import corpus_cases, materialize_data
     parser, args = parse_args()

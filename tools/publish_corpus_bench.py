@@ -2,7 +2,7 @@
 """Publish a complete v5 or v6 corpus run without rerunning measurements.
 
 python3 tools/publish_corpus_bench.py RUN.tsv OUTPUT_DIRECTORY
-python3 tools/publish_corpus_bench.py RUN.tsv OUTPUT_DIRECTORY --rerun RERUN.tsv... [--max-load 6]
+python3 tools/publish_corpus_bench.py RUN.tsv OUTPUT_DIRECTORY --rerun RERUN.tsv... [--max-load 6] [--max-spread 0.25]
 python3 tools/publish_corpus_bench.py --vectorized OUTPUT_DIRECTORY \
     --stanli-run output/corpus-performance --cmdstan-run CMDSTAN_RUN_DIRECTORY...
 """
@@ -15,7 +15,7 @@ import shutil
 import tempfile
 
 from corpus_table import render_catalog, render_gradient_catalog
-from loaded_models import DEFAULT_MAX_LOAD, plan_substitutions
+from loaded_models import DEFAULT_MAX_LOAD, DEFAULT_MAX_SPREAD, plan_substitutions
 
 
 def _summary_lines(summary):
@@ -23,19 +23,25 @@ def _summary_lines(summary):
     return header, {line.split("\t", 1)[0]: line for line in lines}
 
 
-def _substituted(summary, records, manifest, reruns, max_load):
-    """The primary run's summary and records with each loaded model taken from its rerun."""
+def _run_records(run):
+    return [json.loads(path.read_text()) for path in sorted(Path(run).glob("*.result.json"))]
+
+
+def _substituted(summary, records, manifest, reruns, max_load, max_spread):
+    """The primary run's summary and records with each flagged model taken from its rerun."""
     run = Path(str(summary) + ".run")
     loaded = [(json.loads((Path(str(rerun) + ".run") / "manifest.json").read_text()),
-               (Path(str(rerun) + ".run") / "events.jsonl").read_text()) for rerun in reruns]
-    for rerun, (rerun_manifest, _) in zip(reruns, loaded):
-        if len(list(Path(str(rerun) + ".run").glob("*.result.json"))) != len(rerun_manifest["identity"]["inputs"]):
+               (Path(str(rerun) + ".run") / "events.jsonl").read_text(),
+               _run_records(Path(str(rerun) + ".run"))) for rerun in reruns]
+    for rerun, (rerun_manifest, _, rerun_records) in zip(reruns, loaded):
+        if len(rerun_records) != len(rerun_manifest["identity"]["inputs"]):
             raise ValueError(f"Cannot publish an incomplete rerun: {rerun}")
     suppliers, still_loaded = plan_substitutions(manifest, (run / "events.jsonl").read_text(),
-                                                 loaded, max_load)
+                                                 loaded, max_load, max_spread, records)
     header, lines = _summary_lines(summary)
     records = {record["model"]: record for record in records}
-    for rerun, (rerun_manifest, _) in zip(reruns, loaded):
+    replaced = [records[model] for model in sorted(records) if suppliers[model] != manifest["run_id"]]
+    for rerun, (rerun_manifest, _, _) in zip(reruns, loaded):
         rerun_header, rerun_lines = _summary_lines(rerun)
         if rerun_header != header:
             raise ValueError(f"Rerun summary columns differ: {rerun}")
@@ -45,26 +51,28 @@ def _substituted(summary, records, manifest, reruns, max_load):
                 records[model] = json.loads(
                     (Path(str(rerun) + ".run") / f"{model}.result.json").read_text())
     substitutions = dict(primary_run_id=manifest["run_id"], max_load=max_load,
-                         reruns=[rerun["run_id"] for rerun, _ in loaded],
+                         reruns=[rerun["run_id"] for rerun, _, _ in loaded],
                          models={m: r for m, r in suppliers.items() if r != manifest["run_id"]},
                          still_loaded=still_loaded)
+    if max_spread is not None:
+        substitutions["max_spread"] = max_spread
     return (header + "".join(lines[model] for model in sorted(lines)),
-            [records[model] for model in sorted(records)], substitutions)
+            [records[model] for model in sorted(records)], substitutions, replaced)
 
 
 def publish(summary, output, compiler_evidence=None, build_identity=None, reruns=(),
-            max_load=DEFAULT_MAX_LOAD):
+            max_load=DEFAULT_MAX_LOAD, max_spread=DEFAULT_MAX_SPREAD):
     run = Path(str(summary) + ".run")
     manifest = json.loads((run / "manifest.json").read_text())
-    records = [json.loads(path.read_text())
-               for path in sorted(run.glob("*.result.json"))]
+    records = _run_records(run)
     if len(records) != len(manifest["identity"]["inputs"]):
         raise ValueError("Cannot publish an incomplete corpus run")
     if output.exists():
         raise ValueError(f"Output already exists: {output}")
     substitutions = None
     if reruns:
-        text, records, substitutions = _substituted(summary, records, manifest, reruns, max_load)
+        text, records, substitutions, replaced = _substituted(summary, records, manifest, reruns,
+                                                              max_load, max_spread)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".corpus-publish-", dir=output.parent) as temporary:
         staging = Path(temporary) / "evidence"
@@ -72,7 +80,12 @@ def publish(summary, output, compiler_evidence=None, build_identity=None, reruns
         if substitutions:
             (staging / "benchmark-summary.tsv").write_text(text)
             (staging / "substitutions.json").write_text(json.dumps(substitutions, indent=2) + "\n")
-            # Each rerun keeps its own manifest and events so the load rule can be checked again.
+            if "max_spread" in substitutions:
+                # The primary run's records of replaced models let the renderer check
+                # the spread rule again.
+                (staging / "replaced-results.json.gz").write_bytes(
+                    gzip.compress(json.dumps(replaced, allow_nan=False).encode(), mtime=0))
+            # Each rerun keeps its own manifest, events and records so the rules can be checked again.
             for rerun, run_id in zip(reruns, substitutions["reruns"]):
                 publish(rerun, staging / "reruns" / run_id)
         else:
@@ -149,19 +162,22 @@ def main():
     parser.add_argument("--stanli-run", type=Path)
     parser.add_argument("--cmdstan-run", type=Path, action="append", default=[])
     parser.add_argument("--rerun", type=Path, action="append", default=[],
-                        help="a run of the primary run's loaded models (tools/loaded_models.py)")
+                        help="a run of the primary run's flagged models (tools/loaded_models.py)")
     parser.add_argument("--max-load", type=float,
                         help=f"load threshold for --rerun (default {DEFAULT_MAX_LOAD:g})")
+    parser.add_argument("--max-spread", type=float,
+                        help=f"round spread threshold for --rerun (default {DEFAULT_MAX_SPREAD:g})")
     args = parser.parse_args()
-    if args.max_load is not None and not args.rerun:
-        parser.error("--max-load needs --rerun")
+    if (args.max_load is not None or args.max_spread is not None) and not args.rerun:
+        parser.error("--max-load and --max-spread need --rerun")
     if args.vectorized:
         if args.summary or not args.stanli_run or not args.cmdstan_run:
             parser.error("--vectorized needs --stanli-run and --cmdstan-run and no positional arguments")
         publish_vectorized(args.vectorized, args.stanli_run, args.cmdstan_run)
     elif args.summary and args.output:
         publish(args.summary, args.output, args.compiler_evidence, args.build_identity,
-                args.rerun, DEFAULT_MAX_LOAD if args.max_load is None else args.max_load)
+                args.rerun, DEFAULT_MAX_LOAD if args.max_load is None else args.max_load,
+                DEFAULT_MAX_SPREAD if args.max_spread is None else args.max_spread)
     else:
         parser.error("RUN.tsv and OUTPUT_DIRECTORY are required")
 

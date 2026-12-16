@@ -523,6 +523,13 @@ the run where the sampler spends more gradients get more points. The sampler
 already reports unconstrained draws, and the points are those values
 unchanged.
 
+A few models cannot start from random inits in (-2, 2), with Stanli or with
+CmdStan. `tools/gen_benchmark_points.py` lists these models in `INIT_RADIUS`
+with a smaller radius, and the model's entry records the radius that its run
+used. `examplemodels_probit_multi_good` starts from (-0.5, 0.5): from wider
+inits, `Phi` rounds to 0 or 1, `inv_Phi` then returns an infinity, and CmdStan
+rejects 100 of 100 inits.
+
 A model uses fixed points instead if the reference run fails, runs past its
 time limit, or selects a point with a non-finite density or gradient. The
 default limit is 30 minutes. In point 0 of the fixed points, coordinate `i` is
@@ -538,6 +545,10 @@ Both engines read the same vectors. The tables mark fallback models with †.
 at the fixed points. There Stanli and CmdStan differ by 1.4e-9, and each
 engine's result changes by up to 3.0e-9 when the inputs change by 1 ULP. At
 its posterior points the two engines agree to 9e-12.
+
+`cm_ddm`, `ctsem_ctsm_400` and `ldaK5` were run with a 4-hour limit; their runs
+took about 1.7, 1.5 and 1.1 hours. `nn_rbm1bJ100` did not finish within
+4 hours, so it still uses the fixed points.
 
 Each entry also records the Stanli build id and C ABI version of the library
 that ran its reference run. These two values are provenance and nothing
@@ -793,13 +804,20 @@ models that it contains. `publish_corpus_bench.py --vectorized` records in
 `combined.json` which run supplied each model. The renderer checks the
 inputs, settings, toolchain and compiler hash again.
 
-A default run can also replace the models that were timed while the machine
-was busy. The recorded load alone decides which models are replaced.
-`tools/loaded_models.py` lists the models whose 1-minute load
-average went above the threshold (default 6) at the start of any Stanli
-compile, gradient or preparation command. Time exactly those models again
-from the same checkout, binaries and settings as the first run, then publish
-both runs:
+A default run can also replace the models whose timings are not trustworthy.
+`tools/loaded_models.py` lists the models of a run for two reasons. The first
+is machine load: the 1-minute load average went above the threshold (default
+6) at the start of any Stanli compile, gradient or preparation command. The
+second is disagreeing rounds: for Stanli or for CmdStan, the slowest paired
+round took more than 1.25 times as long as the fastest (`--max-spread`,
+default 0.25). A round's time is its mean over the kept points, as in the
+summary. In the 0.37.0 run, the median spread was about 5% for both engines,
+and nine of 404 models went above 25%. For example, `Rate_4_model`'s Stanli
+rounds took 137 to 190 ns, while a quiet repeat measured 105 ns. Both engines
+are checked, so the rule does not favor either one. `corpus_bench.py` prints
+a warning for each model whose rounds disagree and, at the end, lists every
+model to time again. Time exactly the listed models again from the same
+checkout, binaries and settings as the first run, then publish both runs:
 
 ```sh
 python3 harnesses/corpus_bench.py deps/cmdstan deps/posteriordb \
@@ -813,12 +831,15 @@ python3 tools/publish_corpus_bench.py build/corpus-current/default.tsv \
 
 The publisher rejects a rerun whose manifest identity differs from the first
 run's in anything other than its model list. The first rerun must contain
-exactly the loaded models, and its results are used even when they are
-slower or failed. A model whose rerun was loaded again is noted in the
+exactly the flagged models, and its results are used even when they are
+slower or failed. A model whose rerun was flagged again is noted in the
 report. A further `--rerun` may time only those models. `substitutions.json`
-records the threshold and which run supplied each model, and each rerun is
-kept under `reruns/RUN_ID/`. The renderer checks the load rule again from
-the published events. Run each rerun once and publish what it measured.
+records both thresholds and which run supplied each model, and each rerun is
+kept under `reruns/RUN_ID/`. `replaced-results.json.gz` keeps the first run's
+records of the replaced models. The renderer checks both rules again from the
+published events and records. A run published before the spread rule has no
+`max_spread` and is checked by load alone. Run each rerun once and publish
+what it measured.
 
 The [default evidence](../output/corpus-performance/README.md) and
 [loop-vectorization evidence](../output/corpus-performance-vectorized/README.md)

@@ -35,6 +35,7 @@ import threading
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 import benchmark_points
+import loaded_models
 import numerical_gates
 import toolchain
 from bench_build_cache import BuildCache, cache_key
@@ -861,6 +862,34 @@ def measure_model(name, stan, data, directory, manifest, runner, args, build=Non
     return record
 
 
+def spread_warning(name, record, max_spread=loaded_models.DEFAULT_MAX_SPREAD):
+    """A line that flags a model whose paired rounds disagree too much to trust, or None."""
+    spread = loaded_models.record_spread(record)
+    if spread is None or spread <= max_spread:
+        return None
+    return (f"{name}: the slowest paired round took {1 + spread:.2f} times as long as the fastest "
+            f"(more than {1 + max_spread:g}); time it again")
+
+
+def rerun_advice(output, events, records):
+    """Which models to time again because of machine load or disagreeing rounds."""
+    inputs = set(records)
+    try:
+        loads = loaded_models.measurement_loads(events, inputs)
+    except ValueError:  # no load average on this platform
+        loads = {}
+    loaded = loaded_models.above(loads, loaded_models.DEFAULT_MAX_LOAD)
+    spread = {name for name, value in loaded_models.measurement_spreads(records.values(), inputs).items()
+              if value > loaded_models.DEFAULT_MAX_SPREAD}
+    if not loaded | spread:
+        return None
+    return (f"{len(loaded | spread)} models need a rerun ({len(loaded)} measured above load "
+            f"{loaded_models.DEFAULT_MAX_LOAD:g}, {len(spread)} with a round spread above "
+            f"{loaded_models.DEFAULT_MAX_SPREAD:.0%}): {','.join(sorted(loaded | spread))}\n"
+            f"Time them again with --models \"$(python3 tools/loaded_models.py {output})\" "
+            "and publish both runs; see docs/benchmarks.md.")
+
+
 def write_summary(output, records):
     temporary = output.with_suffix(output.suffix + ".tmp")
     temporary.write_text("\t".join(COLS) + "\n" +
@@ -1055,6 +1084,13 @@ def main(argv=None):
                                               builds[name], references[name])
             write_summary(args.output, records)
             print(f"{name}: {records[name]['status']} {records[name]['row']['note']}", flush=True)
+            warning = spread_warning(name, records[name])
+            if warning:
+                print(warning, flush=True)
+        events = directory / "events.jsonl"
+        advice = rerun_advice(args.output, events.read_text() if events.exists() else "", records)
+        if advice:
+            print(advice, flush=True)
         return int(any(r["status"] != "ok" for r in records.values()))
 
 

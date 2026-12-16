@@ -253,30 +253,52 @@ def _catalog_setup(model, record, row, config, gradients, count):
     return values
 
 
+def _threshold(value):
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def _gzip_json(path):
+    return json.loads(gzip.decompress(Path(path).read_bytes()))
+
+
 def _substitutions(directory, manifest):
-    """Published reruns of loaded models, rechecked against the recorded loads."""
+    """Published reruns of flagged models, rechecked against the recorded loads and rounds.
+
+    Runs published before the spread rule have no max_spread and are checked by load alone.
+    """
     path = directory / "substitutions.json"
     if not path.exists():
         return None
     document = json.loads(path.read_text())
-    threshold = document.get("max_load")
-    if (document.get("primary_run_id") != manifest["run_id"]
-            or type(threshold) not in (int, float) or not math.isfinite(threshold) or threshold <= 0
+    threshold, spread = document.get("max_load"), document.get("max_spread")
+    if (document.get("primary_run_id") != manifest["run_id"] or not _threshold(threshold)
+            or ("max_spread" in document and not _threshold(spread))
             or not isinstance(document.get("reruns"), list) or not document["reruns"]):
         raise ValueError("Invalid substitutions.json")
     reruns = []
     for run_id in document["reruns"]:
-        rerun = json.loads((directory / "reruns" / run_id / "benchmark-manifest.json").read_text())
+        rerun_directory = directory / "reruns" / run_id
+        rerun = json.loads((rerun_directory / "benchmark-manifest.json").read_text())
         if rerun["run_id"] != run_id:
             raise ValueError(f"Rerun identity differs: {run_id}")
-        reruns.append((rerun, gzip.decompress(
-            (directory / "reruns" / run_id / "events.jsonl.gz").read_bytes()).decode()))
+        reruns.append((rerun, gzip.decompress((rerun_directory / "events.jsonl.gz").read_bytes()).decode(),
+                       _gzip_json(rerun_directory / "model-results.json.gz") if spread is not None else ()))
     events = gzip.decompress((directory / "events.jsonl.gz").read_bytes()).decode()
-    suppliers, still_loaded = plan_substitutions(manifest, events, reruns, threshold)
+    primary_records = ()
+    if spread is not None:
+        # The published records hold each replaced model's rerun; put back the primary's own.
+        records = {record["model"]: record for record in _gzip_json(directory / "model-results.json.gz")}
+        replaced = _gzip_json(directory / "replaced-results.json.gz")
+        if sorted(record["model"] for record in replaced) != sorted(document.get("models") or {}):
+            raise ValueError("replaced-results.json.gz must hold exactly the replaced models")
+        records.update({record["model"]: record for record in replaced})
+        primary_records = list(records.values())
+    suppliers, still_loaded = plan_substitutions(manifest, events, reruns, threshold, spread,
+                                                 primary_records)
     if (document.get("models") != {m: r for m, r in suppliers.items() if r != manifest["run_id"]}
             or document.get("still_loaded") != still_loaded):
         raise ValueError("substitutions.json differs from the recorded load averages")
-    document["started_utc"] = {rerun["run_id"]: rerun["started_utc"] for rerun, _ in reruns}
+    document["started_utc"] = {rerun["run_id"]: rerun["started_utc"] for rerun, _, _ in reruns}
     return document
 
 
@@ -287,8 +309,14 @@ def _substitution_note(manifest_path):
         return ""
     models = document["models"]
     plural = len(models) != 1
-    note = (f"{len(models)} model{'s were' if plural else ' was'} measured while the 1-minute load "
-            f"average was above {document['max_load']:g} and timed again.")
+    spread = document.get("max_spread")
+    if spread is None:
+        note = (f"{len(models)} model{'s were' if plural else ' was'} measured while the 1-minute load "
+                f"average was above {document['max_load']:g} and timed again.")
+    else:
+        note = (f"{len(models)} model{'s were' if plural else ' was'} timed again because the 1-minute "
+                f"load average was above {document['max_load']:g}, or because the slowest paired round "
+                f"took more than {1 + spread:g} times as long as the fastest.")
     for run_id in document["reruns"]:
         supplied = sorted(model for model, source in models.items() if source == run_id)
         if supplied:
@@ -296,7 +324,8 @@ def _substitution_note(manifest_path):
                      + f" {'is' if len(supplied) == 1 else 'are'} from run `{_catalog_cell(run_id)}` "
                      f"({_catalog_cell(document['started_utc'][run_id][:10])}).")
     if document["still_loaded"]:
-        note += (f" The load was above {document['max_load']:g} again in the rerun of "
+        note += ((f" The load was above {document['max_load']:g} again in the rerun of "
+                  if spread is None else " The rerun was flagged again for ")
                  + ", ".join(f"`{_catalog_cell(model)}`" for model in document["still_loaded"]) + ".")
     return note
 
