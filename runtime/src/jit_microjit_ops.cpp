@@ -1317,9 +1317,9 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
   }
   const KernelFn fn = backward ? site.backward : site.forward;
   if (site.dyn_lengths) {
-    const Value rc = b().call((const void*)&h_kernel_dyn,
-                              mj::sig_of(&h_kernel_dyn),
-                              {F_, ptr(ks.get()), ptr((const void*)fn)});
+    const Value rc =
+        b().call((const void*)&h_kernel_dyn, mj::sig_of(&h_kernel_dyn),
+                 {F_, ptr(ks.get()), ptr((const void*)fn)});
     code_.kernels.push_back(std::move(ks));
     after();
     check_rc(rc);
