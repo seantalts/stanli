@@ -26,8 +26,10 @@ add_library(microjit STATIC
   src/emit_a64.cpp
   src/emit_x64.cpp
   src/exec.cpp)
+find_package(Threads REQUIRED)
 target_include_directories(microjit PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_link_libraries(microjit PUBLIC Threads::Threads)
 target_compile_features(microjit PUBLIC cxx_std_17)
 set_target_properties(microjit PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # Bit-exact IEEE 754: never contract a * b + c into an FMA (GCC contracts
