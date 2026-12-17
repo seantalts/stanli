@@ -57,6 +57,9 @@ class Emitter {
 
   virtual int label() = 0;
   virtual void bind(int l) = 0;
+  // Pads with no-ops to a multiple of bytes (a power of two) from the
+  // start of the code, which exec.hpp places on a page boundary.
+  virtual void align(int bytes) = 0;
   virtual void jump(int l) = 0;
   // Branches to l when the i32 value v is nonzero (or zero).
   virtual void branch(uint32_t v, bool if_nonzero, int l) = 0;

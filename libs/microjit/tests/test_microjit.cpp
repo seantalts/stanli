@@ -1260,6 +1260,85 @@ void test_save_at_def() {
              std::to_string(code.call_cost) + ")");
 }
 
+// Hot loop headers start at a multiple of CompileOptions::loop_align
+// bytes: the code before the header is the same as without padding, then
+// come no-ops up to the boundary. Code without loops is unchanged.
+void test_loop_align() {
+  // `pre` stores before the loop move its header, so that some variant
+  // needs padding.
+  auto body = [](bool loop, int pre) {
+    return [loop, pre](Builder& b, bool) {
+      for (int i = 0; i < pre; ++i) st(b, ld(b, Type::F64, 2 + i), 1 + i);
+      Value s0 = ld(b, Type::F64, 1);
+      if (loop) {
+        Block head = b.block({Type::I64, Type::F64}), body = b.block(),
+              done = b.block();
+        b.br(head, {b.ci64(0), s0});
+        b.set_block(head);
+        Value k = b.param(head, 0), s = b.param(head, 1);
+        b.br_cond(b.cmp(Cond::Lt, k, b.ci64(7)), body, {}, done, {});
+        b.set_block(body);
+        b.br(head, {b.add(k, b.ci64(1)),
+                    b.add(s, b.load_idx(Type::F64, b.arg(0), k, 3))});
+        b.set_block(done);
+        s0 = s;
+      }
+      st(b, s0, 0);
+      b.ret();
+    };
+  };
+  check_ms("loop aligned", body(true, 1));
+  for (const Target& t :
+       {Target::a64_neon(Abi::AAPCS64), Target::x64_sse2(Abi::SysV),
+        Target::x64_avx2(Abi::Win64)}) {
+    size_t padded = 0;
+    for (int v = 0; v < 8; ++v) {
+      const bool loop = v > 0;
+      Function fn;
+      build_fn(fn, body(loop, v), Sig{Type::Void, {Type::I64, Type::I64}},
+               t.lanes, false);
+      Code c0, c64;
+      std::string err;
+      CompileOptions co;
+      co.loop_align = 0;
+      bool ok = compile(fn, t, c0, &err, co);
+      co.loop_align = 64;
+      ok = ok && compile(fn, t, c64, &err, co);
+      const std::vector<uint8_t>&a = c0.bytes, &p = c64.bytes;
+      size_t i = 0;
+      while (i < a.size() && i < p.size() && a[i] == p[i]) ++i;
+      const size_t pad = p.size() - a.size();
+      bool nops = ok && pad < 64 && (pad == 0 || (i + pad) % 64 == 0);
+      if (t.isa == Isa::A64) {
+        for (size_t j = i & ~(size_t)3; nops && j < (i & ~(size_t)3) + pad;
+             j += 4)
+          nops = p[j] == 0x1F && p[j + 1] == 0x20 && p[j + 2] == 0x03 &&
+                 p[j + 3] == 0xD5;
+      } else {
+        // Every multi-byte NOP is 0F 1F, after at most one 66 prefix.
+        for (size_t j = i; nops && j < i + pad;) {
+          if (p[j] == 0x90) {
+            ++j;
+            continue;
+          }
+          const size_t q = p[j] == 0x66 ? j + 1 : j;
+          nops = p[q] == 0x0F && p[q + 1] == 0x1F;
+          const uint8_t modrm = p[q + 2];
+          j = q + 3 + ((modrm & 7) == 4 ? 1 : 0) +
+              ((modrm >> 6) == 1   ? 1
+               : (modrm >> 6) == 2 ? 4
+                                   : 0);
+        }
+      }
+      padded += pad;
+      expect(nops && (loop ? pad > 0 || i == a.size() : pad == 0 && a == p),
+             std::string("loop header aligned to 64 bytes on ") + t.name() +
+                 (loop ? "" : " (no loop: no padding)"));
+    }
+    expect(padded > 0, std::string("loop headers padded on ") + t.name());
+  }
+}
+
 void test_wide_args() {
   Rng r(5);
   const std::vector<uint64_t> extra = wide_args(r);
@@ -2316,6 +2395,7 @@ int main() {
   test_pick_intervals();
   test_callee_saved_choice();
   test_save_at_def();
+  test_loop_align();
   test_far_branches();
   test_f64_constants();
   test_int_to_f64_live();

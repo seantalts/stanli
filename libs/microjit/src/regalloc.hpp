@@ -75,7 +75,9 @@ struct Loc {
 
 struct Allocation {
   std::vector<uint32_t> order;  // block layout (emission order)
-  std::vector<Loc> loc;         // per value
+  // Per block: the header of a natural loop, and not cold.
+  std::vector<uint8_t> loop_head;
+  std::vector<Loc> loc;  // per value
   std::vector<int32_t>
       save_slot;  // per value: sp offset when saved around calls, else -1
   std::vector<int32_t> alloca_off;  // per Alloca value: sp offset

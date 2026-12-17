@@ -201,6 +201,7 @@ inline int differential(const BuildFn& body, const Sig& sig, int lanes,
         co.regalloc_stress =
             mix64((uint64_t)o * 0x51ED + std::hash<std::string>()(what));
       co.far_branches = o == 3;
+      co.loop_align = o == 2 ? 64 : -1;
       Code code;
       if (!compile(f, t, code, &err, co)) {
         std::printf("%s [%s opt=%d]: compile failed: %s\n", what.c_str(),

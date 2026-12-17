@@ -99,6 +99,26 @@ class Asm {
   void d64(uint64_t x) {
     for (int i = 0; i < 8; ++i) b8((uint8_t)(x >> (8 * i)));
   }
+  // Pads with the recommended multi-byte NOPs (Intel SDM, NOP) to a
+  // multiple of n bytes (a power of two).
+  void align(int n) {
+    static const uint8_t nops[9][9] = {
+        {0x90},
+        {0x66, 0x90},
+        {0x0F, 0x1F, 0x00},
+        {0x0F, 0x1F, 0x40, 0x00},
+        {0x0F, 0x1F, 0x44, 0x00, 0x00},
+        {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00},
+        {0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00},
+        {0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00}};
+    size_t pad = (size_t)(-(int64_t)b.size()) & (size_t)(n - 1);
+    while (pad > 0) {
+      const size_t k = pad < 9 ? pad : 9;
+      b.insert(b.end(), nops[k - 1], nops[k - 1] + k);
+      pad -= k;
+    }
+  }
 
   // --- labels and literals -------------------------------------------------
   int label() {

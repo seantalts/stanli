@@ -336,6 +336,11 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
   double t2 = times ? now_us() : 0;
 
   const RegInfo ri = reg_info(t);
+  // Hot loop headers start at a multiple of loop_align bytes.
+  int loop_align = opt.loop_align >= 0 ? opt.loop_align
+                   : t.isa == Isa::X64 ? 32
+                                       : 0;
+  if (loop_align > 4096 || (loop_align & (loop_align - 1)) != 0) loop_align = 0;
   int32_t outgoing = 0;
   std::vector<ArgLoc> args;
   for (const BlockData& bd : fn.blocks)
@@ -452,6 +457,7 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
     for (size_t k = 0; k < al.order.size(); ++k) {
       const uint32_t b = al.order[k];
       const uint32_t next = k + 1 < al.order.size() ? al.order[k + 1] : kNone;
+      if (al.loop_head[b] && loop_align > 1) em->align(loop_align);
       em->bind(lab[b]);
       for (uint32_t p : fn.blocks[b].params) save_def(p);
       const std::vector<uint32_t>& binsts = fn.blocks[b].insts;

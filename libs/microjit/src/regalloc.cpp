@@ -224,6 +224,7 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     for (int k = 0; k < ns; ++k) preds[e[k].block].push_back(b);
   }
   std::vector<int> depth(nb, 0);
+  out.loop_head.assign(nb, 0);
   {
     const DomOrder dom = dom_order(idom, rpo_order);
     auto dominates = [&](uint32_t a, uint32_t b) {
@@ -241,6 +242,7 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
         ++loop_id;
         mark[h] = loop_id;
         ++depth[h];
+        out.loop_head[h] = !cold[h];
         stack.assign(1, u);
         while (!stack.empty()) {
           const uint32_t x = stack.back();

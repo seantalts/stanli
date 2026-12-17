@@ -42,6 +42,9 @@ struct CompileOptions {
   // Testing aid: emit every conditional branch in the long form that
   // functions over 1 MB of a64 code need.
   bool far_branches = false;
+  // Each hot loop header starts at a multiple of this many bytes (a power
+  // of two; 0 or 1: no padding; -1: the target's default).
+  int loop_align = -1;
 };
 
 struct CompileTimes {  // microseconds per phase (filled when non-null)
