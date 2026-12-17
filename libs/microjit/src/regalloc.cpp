@@ -669,10 +669,12 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
       // Spill the active interval of this class (or v) with the least
       // weight over length, outside the kept set if there is one. Kept
       // values meet here where registers are reserved for values that
-      // start later. A value in the callee-saved register reserved for it
-      // stays: it was chosen for what it saves across calls, and a base
-      // address used all along would otherwise give way to a brief value
-      // (by weight over length it is the cheapest).
+      // start later. Among values on the same side of the kept set, one in
+      // the callee-saved register reserved for it stays: it was chosen for
+      // what it saves across calls, and a base address used all along
+      // would otherwise give way to a brief value (by weight over length
+      // it is the cheapest). A reserved value outside the kept set still
+      // gives way to a kept one, as the kept set saves more in total.
       uint32_t victim = v;
       auto held = [&](uint32_t a) {
         return a != v && pre[a] >= 0 && out.loc[a].reg == pre[a];
