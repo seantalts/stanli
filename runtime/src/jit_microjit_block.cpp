@@ -274,7 +274,30 @@ struct BlockGen {
     mj::Block fail;
     std::vector<Value> fail_args;
     std::map<int32_t, Value> splats;  // invariants, splatted before the loop
+    // Tiles that hold the loop variable plus a constant, and the loop
+    // variable of lane 0 (i64): such an index needs no conversion.
+    std::map<int32_t, int64_t> aff;
+    Value iv_int;
   };
+  // A constant tile's value when it is an integer of at most 2^31.
+  bool int_const(int32_t t, int64_t* c) const {
+    for (const auto& k : p.consts)
+      if (k.tile == t && std::fabs(k.c) <= 2147483648.0 &&
+          k.c == (double)(int64_t)k.c) {
+        *c = (int64_t)k.c;
+        return true;
+      }
+    return false;
+  }
+  // The loop variable of the step's lanes: lo + s + i, as i64 and as the
+  // tile's vector.
+  void set_iv(Iter& it) {
+    if (p.iv < 0) return;
+    it.iv_int = b().add(b().add(lo_, it.s), it.i);
+    it.splats.erase(p.iv);
+    it.cur[p.iv] = b().add(b().splat(b().i64_to_f64(it.iv_int)), lane_iota);
+    it.aff[p.iv] = 0;
+  }
   Value get(Iter& it, int32_t t) {
     auto c = it.cur.find(t);
     if (c != it.cur.end()) return c->second;
@@ -349,6 +372,16 @@ struct BlockGen {
       case K::BinSV: {
         // An invariant operand's tile holds its value in every lane.
         const Value x = get(it, I.a), z = get(it, I.b);
+        {
+          int64_t c = 0;
+          const auto o = (BinaryOp)I.sub;
+          if ((o == BinaryOp::Add || o == BinaryOp::Sub) && it.aff.count(I.a) &&
+              int_const(I.b, &c))
+            it.aff[I.y] = it.aff[I.a] + (o == BinaryOp::Add ? c : -c);
+          else if (o == BinaryOp::Add && it.aff.count(I.b) &&
+                   int_const(I.a, &c))
+            it.aff[I.y] = it.aff[I.b] + c;
+        }
         Value y;
         switch ((BinaryOp)I.sub) {
           case BinaryOp::Add:
@@ -392,6 +425,7 @@ struct BlockGen {
                         get(it, I.a), get(it, I.b)));
         return;
       case K::Copy:
+        if (it.aff.count(I.a)) it.aff[I.y] = it.aff[I.a];
         set(it, I.y, get(it, I.a));
         return;
       case K::Bool:
@@ -425,8 +459,10 @@ struct BlockGen {
           // Consecutive elements from ix[0], the loop variable plus a
           // constant: the contig check at entry proved every trip's index
           // in bounds.
-          const Value first = b().extract(ix, 0);
-          const Value at = b().f64_to_i64(first);
+          const auto af = it.aff.find(I.a);
+          const Value at = af != it.aff.end() && it.iv_int.valid()
+                               ? b().add(it.iv_int, ci(af->second))
+                               : b().f64_to_i64(b().extract(ix, 0));
           set(it, I.y, b().load(Type::F64V, b().add(bp, b().shl(at, ci(3)))));
           return;
         }
@@ -610,12 +646,7 @@ struct BlockGen {
     } else if (!hoisted) {
       it.fail_args = {ci(0)};
     }
-    if (!hoisted && p.iv >= 0) {
-      // iv[l] = lo + s + l
-      const Value base = b().i64_to_f64(b().add(b().add(lo_, s), it.i));
-      it.splats.erase(p.iv);
-      it.cur[p.iv] = b().add(b().splat(base), lane_iota);
-    }
+    if (!hoisted) set_iv(it);  // iv[l] = lo + s + l
     for (size_t k = first; k < last; ++k) lane_instr(it, p.code[k]);
     for (int32_t t : it.wrote)
       if (hoisted || live_out(t, run)) b().store(it.cur[t], lane_addr(t, it.i));
@@ -1023,11 +1054,7 @@ struct BlockGen {
       it.cur[p.shadow0 + k] = vsplat(-0.0);
       if (p.shadow_partial[(size_t)k]) it.cur[mask0 + k] = vsplat(0.0);
     }
-    if (p.iv >= 0) {
-      const Value base = b().i64_to_f64(b().add(b().add(lo_, s), it.i));
-      it.splats.erase(p.iv);
-      it.cur[p.iv] = b().add(b().splat(base), lane_iota);
-    }
+    set_iv(it);
     for (size_t k = R.first; k < R.last; ++k) lane_instr(it, p.code[k]);
     for (int32_t t : it.wrote)
       if (live_out(t, 0)) b().store(it.cur[t], lane_addr(t, it.i));
@@ -1091,7 +1118,10 @@ struct BlockGen {
       const Value ix = get(it, I.b), v = get(it, I.a);
       if (I.flag) {
         // Consecutive elements: one add each.
-        const Value first = b().f64_to_i64(b().extract(ix, 0));
+        const auto af = it.aff.find(I.b);
+        const Value first = af != it.aff.end() && it.iv_int.valid()
+                                ? b().add(it.iv_int, ci(af->second))
+                                : b().f64_to_i64(b().extract(ix, 0));
         const Value pd = b().add(base, b().shl(first, ci(3)));
         b().store(b().add(b().load(Type::F64V, pd), v), pd);
         continue;
