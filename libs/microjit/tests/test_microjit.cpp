@@ -1922,6 +1922,48 @@ void test_forward_across_blocks() {
                          std::to_string(loads) + " f64 loads left, want 1");
 }
 
+// A vector load of words that were just stored one by one becomes a
+// splat and lane inserts of the stored values (the load would wait for
+// the stores to reach the cache). With one lane unknown it stays a load.
+void test_vector_from_words() {
+  for (int W : {2, 4, 8})
+    for (bool all : {true, false}) {
+      const auto body = [W, all](Builder& b) {
+        Value out = b.arg(1);
+        Value p = b.alloca_(8 * W);
+        for (int l = 0; l < W; ++l)
+          b.store(b.mul(ld(b, Type::F64, l), b.cf64(2.0 + l)), p, 8 * l);
+        // The words also go to out, which is then read back as a vector.
+        for (int l = 0; l < W; ++l) {
+          if (!all && l == W - 1) continue;
+          b.store(b.add(ld(b, Type::F64, l), b.cf64(1.0)), out, 8 * (100 + l));
+        }
+        // An i32 word: the lane's f64 is not known.
+        if (!all) b.store(b.ci32(7), out, 8 * (100 + W - 1));
+        st(b, b.load(Type::F64V, p, 0), 0);
+        st(b, b.add(b.load(Type::F64V, out, 8 * 100), b.splat(b.cf64(0.5))), 1);
+        b.ret();
+      };
+      const std::string what =
+          "vector load of stored words W=" + std::to_string(W) +
+          (all ? "" : ", one unknown");
+      check(what, body, Type::Void, W);
+      Function fn;
+      {
+        Builder b(fn, W, Sig{Type::Void, {Type::I64, Type::I64}});
+        body(b);
+      }
+      optimize(fn);
+      int vloads = 0;
+      for (const BlockData& bd : fn.blocks)
+        for (uint32_t id : bd.insts)
+          vloads +=
+              fn.insts[id].op == Op::Load && fn.insts[id].type == Type::F64V;
+      expect(vloads == (all ? 0 : 1),
+             what + ": " + std::to_string(vloads) + " vector loads left");
+    }
+}
+
 // Memory tags (MemTag, kCallNoMem): what the optimizer may assume, checked
 // in the optimized IR, and every program also run against the interpreter.
 // in is readonly (class 1); out's f64 words are class 2 and its integer
@@ -2376,6 +2418,7 @@ int main() {
   test_verify_dump();
   test_dead_params();
   test_forward_across_blocks();
+  test_vector_from_words();
   test_memory_tags();
   test_shared_exit();
   test_dominators_brute();
