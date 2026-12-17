@@ -16,6 +16,8 @@
 #include <cfenv>
 #include <functional>
 
+#include "../src/regalloc.hpp"
+#include "fuzz_gen.hpp"
 #include "wasm_node.hpp"
 
 using namespace mjt;
@@ -1103,6 +1105,161 @@ void test_hot_calls() {
         Type::Void, W);
 }
 
+// pick_intervals against brute force: random sets of up to 11 intervals
+// (touching ones and empty ones among them), k = 1..4.
+void test_pick_intervals() {
+  Rng r(11);
+  for (int it = 0; it < 3000; ++it) {
+    const int n = 1 + (int)r.below(11), k = 1 + (int)r.below(4);
+    std::vector<int32_t> s(n), e(n);
+    std::vector<double> w(n);
+    for (int i = 0; i < n; ++i) {
+      s[i] = (int32_t)r.below(12);
+      e[i] = s[i] + (int32_t)r.below(8) - (r.coin(10) ? 2 : 0);
+      w[i] = r.coin(10) ? 0.0 : (double)(1 + r.below(40)) / 4;
+    }
+    auto fits = [&](uint32_t mask) {
+      for (int32_t x = -2; x < 24; ++x) {  // overlap over (x, x + 1)
+        int c = 0;
+        for (int i = 0; i < n; ++i)
+          if ((mask >> i) & 1u) c += s[i] <= x && e[i] >= x + 1;
+        if (c > k) return false;
+      }
+      for (int i = 0; i < n; ++i)
+        if (((mask >> i) & 1u) && (s[i] >= e[i] || w[i] <= 0)) return false;
+      return true;
+    };
+    double best = 0;
+    for (uint32_t m = 0; m < (1u << n); ++m) {
+      if (!fits(m)) continue;
+      double t = 0;
+      for (int i = 0; i < n; ++i)
+        if ((m >> i) & 1u) t += w[i];
+      best = std::max(best, t);
+    }
+    const std::vector<uint8_t> p = pick_intervals(s, e, w, k);
+    uint32_t pm = 0;
+    double got = 0;
+    for (int i = 0; i < n; ++i)
+      if (p[(size_t)i]) {
+        pm |= 1u << i;
+        got += w[i];
+      }
+    if (!fits(pm) || got != best) {
+      expect(false, "pick_intervals is optimal (case " + std::to_string(it) +
+                        ": " + std::to_string(got) + " vs " +
+                        std::to_string(best) + ")");
+      return;
+    }
+  }
+  expect(true, "pick_intervals is optimal");
+}
+
+// Values that cross calls compete for the callee-saved registers. Four
+// long-lived values are each used three times per trip of a loop and live
+// through two more loops, each with a call per trip and as many values
+// across it as there are callee-saved registers. Giving the long values
+// registers saves 4 x 17 (a store and a reload around each loop's
+// calls), but costs 4 values of each later loop theirs (4 x 2 x 16), so
+// they must not get them. a64: 8 (d8-d15); Win64: 10 (xmm6-15).
+void test_callee_saved_choice() {
+  auto body = [](int nloc) {
+    return [nloc](Builder& b, bool ms) {
+      std::vector<Value> lng;
+      for (int i = 0; i < 4; ++i) lng.push_back(ld(b, Type::F64, 40 + i));
+      auto loop = [&](const std::function<void(Value)>& trip) {
+        Block head = b.block({Type::I64}), body = b.block(), done = b.block();
+        b.br(head, {b.ci64(0)});
+        b.set_block(head);
+        Value k = b.param(head, 0);
+        b.br_cond(b.cmp(Cond::Lt, k, b.ci64(3)), body, {}, done, {});
+        b.set_block(body);
+        trip(k);
+        b.br(head, {b.add(k, b.ci64(1))});
+        b.set_block(done);
+      };
+      loop([&](Value k) {
+        Value x = b.load_idx(Type::F64, b.arg(0), k, 3);
+        for (int i = 0; i < 4; ++i) {
+          Value y = b.mul(b.add(x, lng[(size_t)i]), lng[(size_t)i]);
+          b.store_idx(b.sub(y, lng[(size_t)i]), b.arg(1),
+                      b.add(k, b.ci64(8 * i)), 3);
+        }
+      });
+      for (int rep = 0; rep < 2; ++rep)
+        loop([&](Value k) {
+          std::vector<Value> loc;
+          for (int i = 0; i < nloc; ++i)
+            loc.push_back(
+                b.load_idx(Type::F64, b.arg(0), b.add(k, b.ci64(i + 1)), 3));
+          Value c = call_h(b, ms, 7, {b.load_idx(Type::F64, b.arg(0), k, 3)});
+          for (int i = 0; i < nloc; ++i) c = b.add(c, loc[(size_t)i]);
+          b.store_idx(c, b.arg(1), b.add(k, b.ci64(40 + 4 * rep)), 3);
+        });
+      Value t = lng[0];
+      for (int i = 1; i < 4; ++i) t = b.add(t, lng[(size_t)i]);
+      st(b, t, 60);
+      b.ret();
+    };
+  };
+  for (int nloc : {8, 10}) {
+    check_ms("callee-saved choice, " + std::to_string(nloc) + " per loop",
+             body(nloc));
+    const Target t = nloc == 8 ? Target::a64_neon(Abi::AAPCS64)
+                               : Target::x64_sse2(Abi::Win64);
+    Function fn;
+    build_fn(fn, body(nloc), Sig{Type::Void, {Type::I64, Type::I64}}, 2, false);
+    Code code;
+    std::string err;
+    CompileOptions co;
+    co.optimize = false;
+    const bool ok = compile(fn, t, code, &err, co);
+    // The long values pay 4 x 17 = 68. On Win64 only xmm0-2 are
+    // caller-saved, so two of them stay in their slots and pay 26 instead
+    // of 17. The greedy choice cost 128 on a64 and 232 on Win64.
+    const double best = nloc == 8 ? 68 : 86;
+    expect(ok && code.call_cost <= best + 0.5,
+           std::string("callee-saved registers go to the hot loops on ") +
+               t.name() + " (call cost " + std::to_string(code.call_cost) +
+               ")");
+  }
+}
+
+// A value defined once before a loop and read twice per trip after the
+// loop's call: its save slot is written once, where it is defined, and it
+// is reloaded after each call (8 + 1), not stored before each call too
+// (8 + 8). x86-64 SysV saves no vector register.
+void test_save_at_def() {
+  auto body = [](Builder& b, bool ms) {
+    Value v = ld(b, Type::F64, 5);
+    Block head = b.block({Type::I64}), body = b.block(), done = b.block();
+    b.br(head, {b.ci64(0)});
+    b.set_block(head);
+    Value k = b.param(head, 0);
+    b.br_cond(b.cmp(Cond::Lt, k, b.ci64(4)), body, {}, done, {});
+    b.set_block(body);
+    Value c = call_h(b, ms, 7, {b.load_idx(Type::F64, b.arg(0), k, 3)});
+    // Two calls in a row: v's reload after the first is not needed.
+    c = call_h(b, ms, 0, {c, b.load_idx(Type::F64, b.arg(0), k, 3)});
+    b.store_idx(b.mul(b.add(c, v), v), b.arg(1), k, 3);
+    b.br(head, {b.add(k, b.ci64(1))});
+    b.set_block(done);
+    st(b, v, 9);
+    b.ret();
+  };
+  check_ms("saved where defined, reloaded after calls", body);
+  Function fn;
+  build_fn(fn, body, Sig{Type::Void, {Type::I64, Type::I64}}, 2, false);
+  Code code;
+  std::string err;
+  CompileOptions co;
+  co.optimize = false;
+  const bool ok = compile(fn, Target::x64_sse2(Abi::SysV), code, &err, co);
+  expect(ok && code.call_cost <= 17.5,
+         "a value is saved once where it is defined (call cost " +
+             std::to_string(code.call_cost) + ")");
+}
+
 void test_wide_args() {
   Rng r(5);
   const std::vector<uint64_t> extra = wide_args(r);
@@ -2156,6 +2313,9 @@ int main() {
   test_pressure_loops();
   test_cold_blocks();
   test_hot_calls();
+  test_pick_intervals();
+  test_callee_saved_choice();
+  test_save_at_def();
   test_far_branches();
   test_f64_constants();
   test_int_to_f64_live();

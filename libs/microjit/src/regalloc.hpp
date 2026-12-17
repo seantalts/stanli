@@ -12,11 +12,16 @@
 // its result to the register of an operand that dies at it, so emitters
 // must allow the destination to alias any operand.
 //
-// Values live across a call take a callee-saved register when one is free
-// and wide enough for the type (AArch64 preserves only the low 64 bits of
-// v8-v15; Win64 only the low 128 bits of xmm6-15), else a caller-saved
-// register that the code generator stores before the call and reloads
-// after it (save_slot), else a stack slot. A constant that would be
+// Values live across a call compete for the callee-saved registers that
+// are wide enough for their type (AArch64 preserves only the low 64 bits
+// of v8-v15; Win64 only the low 128 bits of xmm6-15). The allocator gives
+// them to the set of such values that saves the most, weighted by how
+// often each call runs, with no more values at any point than there are
+// registers (pick_intervals). A value without one takes a caller-saved
+// register that the code generator saves to a slot (save_slot) and
+// reloads after each call, or a stack slot when that is cheaper. The save
+// is a store before each call, or one store where the value is defined
+// when that runs less often than the calls. A constant that would be
 // spilled, or saved around calls, is instead built again where it is used
 // (Loc::Imm), when that needs no register besides its destination.
 #ifndef MICROJIT_REGALLOC_HPP
@@ -74,11 +79,18 @@ struct Allocation {
   std::vector<int32_t>
       save_slot;  // per value: sp offset when saved around calls, else -1
   std::vector<int32_t> alloca_off;  // per Alloca value: sp offset
-  // Per call instruction id: values to store before and reload after.
+  // Per call instruction id: values to reload after it, and to store
+  // before it unless save_at_def.
   std::vector<std::vector<uint32_t>> call_saves;
+  // Per value: its save slot is written once, right after its definition
+  // (or, for a block parameter, at the start of its block).
+  std::vector<uint8_t> save_at_def;
   uint32_t used[2] = {0, 0};  // registers assigned, per class
   int32_t frame_bytes = 0;    // spill, save and alloca area, from base
   int nspilled = 0;
+  // What the values live across calls cost in memory accesses, weighted by
+  // how often their blocks run (see Code::call_cost).
+  double call_cost = 0;
 };
 
 // Whether an a64 fmov (immediate) encodes the f64 with these bits.
@@ -102,6 +114,15 @@ void for_each_reg_operand(const Function& fn, const Inst& in, const RegInfo& ri,
 
 // Bytes a value of type t occupies in a register or slot.
 int value_bytes(Type t, const RegInfo& ri);
+
+// From intervals (start[i], end[i]) with benefits w[i], picks a subset of
+// largest total benefit in which no more than k intervals overlap at any
+// point (intervals that only touch do not overlap). Intervals with
+// start >= end or w <= 0 are never picked. Exact: a min-cost flow over the
+// interval graph.
+std::vector<uint8_t> pick_intervals(const std::vector<int32_t>& start,
+                                    const std::vector<int32_t>& end,
+                                    const std::vector<double>& w, int k);
 
 // Allocates fn's values. Slots start at sp + base (the outgoing argument
 // area lies below). A nonzero stress seed randomizes the choices (tests).

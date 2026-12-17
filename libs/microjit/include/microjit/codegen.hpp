@@ -20,6 +20,10 @@ struct Code {
   // Statistics.
   int spills = 0;
   int frame_bytes = 0;
+  // The register allocator's estimate of the memory accesses that values
+  // live across calls cost (saves, reloads and stack slot accesses), each
+  // weighted by 8^(loop depth) of its block and 1/64 in cold blocks.
+  double call_cost = 0;
 };
 
 // Loop passes of the optimizer (on by default; off to measure them).

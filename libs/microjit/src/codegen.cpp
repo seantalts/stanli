@@ -423,12 +423,40 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
     };
     // TrapIf exits: one stub per exit code, after the last block.
     std::vector<std::pair<int32_t, int>> traps;
+    // Writes v's save slot where v is defined (Allocation::save_at_def).
+    auto save_def = [&](uint32_t v) {
+      if (al.save_at_def[v])
+        em->move(Loc::sp(al.save_slot[v]), al.loc[v],
+                 reg_class(fn.insts[v].type), bytes_of(v));
+    };
+    // Whether value v, saved around the call at index i of block b, must
+    // be reloaded after it. Not when its slot holds it for good
+    // (save_at_def) and the next instruction of the block that reads v or
+    // calls is a call: v's register is not read before then, and no other
+    // value lives in it. That call reloads v when v's interval reaches it;
+    // otherwise v is dead there (an interval covers the rest of the block
+    // when v is live out of it).
+    auto reload_after = [&](uint32_t b, size_t i, uint32_t v) {
+      if (!al.save_at_def[v]) return true;
+      const std::vector<uint32_t>& is = fn.blocks[b].insts;
+      for (size_t j = i + 1; j < is.size(); ++j) {
+        const Inst& n = fn.insts[is[j]];
+        bool reads = false;
+        for_each_operand(fn, n, [&](uint32_t u) { reads |= u == v; });
+        if (reads) return true;
+        if (n.op == Op::Call) return false;
+      }
+      return true;
+    };
 
     for (size_t k = 0; k < al.order.size(); ++k) {
       const uint32_t b = al.order[k];
       const uint32_t next = k + 1 < al.order.size() ? al.order[k + 1] : kNone;
       em->bind(lab[b]);
-      for (uint32_t id : fn.blocks[b].insts) {
+      for (uint32_t p : fn.blocks[b].params) save_def(p);
+      const std::vector<uint32_t>& binsts = fn.blocks[b].insts;
+      for (size_t ii = 0; ii < binsts.size(); ++ii) {
+        const uint32_t id = binsts[ii];
         const Inst& in = fn.insts[id];
         if (fused[id]) continue;
         // Built at each use, or only ever an immediate operand.
@@ -440,8 +468,9 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
             const Sig& sig = fn.sigs[in.c];
             abi_args(ri, sig.args, args);
             for (uint32_t v : al.call_saves[id])
-              em->move(Loc::sp(al.save_slot[v]), al.loc[v],
-                       reg_class(fn.insts[v].type), bytes_of(v));
+              if (!al.save_at_def[v])
+                em->move(Loc::sp(al.save_slot[v]), al.loc[v],
+                         reg_class(fn.insts[v].type), bytes_of(v));
             std::vector<Mv> mv;
             const uint32_t* ca = fn.call_args(in);
             for (uint32_t i = 0; i < in.b; ++i) {
@@ -458,8 +487,10 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
               em->move(al.loc[id], Loc::r(ri.ret[cls]), cls, 8);
             }
             for (uint32_t v : al.call_saves[id])
-              em->move(al.loc[v], Loc::sp(al.save_slot[v]),
-                       reg_class(fn.insts[v].type), bytes_of(v));
+              if (reload_after(b, ii, v))
+                em->move(al.loc[v], Loc::sp(al.save_slot[v]),
+                         reg_class(fn.insts[v].type), bytes_of(v));
+            save_def(id);
             break;
           }
           case Op::Br: {
@@ -520,6 +551,7 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
             break;
           default:
             em->inst(id);
+            save_def(id);
             break;
         }
       }
@@ -534,6 +566,7 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
     out = Code();
     out.target = t;
     out.spills = al.nspilled;
+    out.call_cost = al.call_cost;
     if (em->finish(out, err)) break;
     if (far || !em->needs_far_branches()) return false;
     if (err) err->clear();
