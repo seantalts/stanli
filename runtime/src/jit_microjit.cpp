@@ -82,6 +82,135 @@ mj::Target pick_target() {
     want = mj::Target::x64_avx2(t.abi);
   return mj::host_can_run(want) ? want : t;
 }
+
+// The Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN): Cranelift's
+// jacobian_driver (rust/stanli_jit/src/lower/mod.rs) step for step, so
+// that both give the same bits. (frame, base, io) -> status: load the
+// inputs, start from an empty tape with lp = lp_adj = 0 and mode 0, run
+// the forward at `fwd`, copy its results; then per result element zero
+// the cells that the backward can touch, rewind the tape, seed the
+// element's cell with 1, run the backward at `bwd` and write the row.
+bool build_jacobian(const JacPlan& plan, const mj::Target& target,
+                    const stanli_jit_frame_offsets& o, const void* fwd,
+                    const void* bwd, mj::Code& out, std::string* err) {
+  mj::Function fn;
+  mj::Builder b(fn, target.f64_lanes(),
+                Sig{Type::I32, {Type::I64, Type::I64, Type::I64}});
+  const Value frame = b.arg(0), base = b.arg(1), io = b.arg(2);
+  const mj::Block fail = b.block({Type::I32});
+  b.set_cold(fail);
+  // Runs the entry at `at`; a nonzero status returns it.
+  const auto call = [&](const void* at) {
+    const Value st = b.call(at, kEntrySig, {frame, base});
+    const mj::Block ok = b.block();
+    b.br_cond(b.cmp(mj::Cond::Ne, st, b.ci32(0)), fail, {st}, ok, {});
+    b.set_block(ok);
+  };
+  // dst[0, n) = src[0, n), or +0.0 without src. Up to 64 elements as
+  // stores (a callback's arrays are often a few dozen cells, where a call
+  // costs more), longer runs through the bulk helpers.
+  const auto fill = [&](Value dst, const Value* src, int64_t n) {
+    if (n <= 0) return;
+    if (n > 64) {
+      if (src)
+        b.call((const void*)&h_copy,
+               Sig{Type::Void, {Type::I64, Type::I64, Type::I64}},
+               {dst, *src, b.ci64(n)});
+      else
+        b.call((const void*)&h_zero, Sig{Type::Void, {Type::I64, Type::I64}},
+               {dst, b.ci64(n)});
+      return;
+    }
+    const Value z = b.cf64(0.0);
+    for (int32_t j = 0; j < (int32_t)n; ++j)
+      b.store(src ? b.load(Type::F64, *src, 8 * j) : z, dst, 8 * j);
+  };
+  const auto at = [&](Value p, int64_t bytes) {
+    return bytes == 0 ? p : b.add(p, b.ci64(bytes));
+  };
+  const Value vals = b.load(Type::I64, frame, (int32_t)o.vals);
+  const Value adj = b.load(Type::I64, frame, (int32_t)o.adj);
+  const Value inputs = b.load(Type::I64, io, 0);
+  for (size_t p = 0; p < plan.params.size(); ++p) {
+    const Value src = b.load(Type::I64, inputs, (int32_t)(8 * p));
+    fill(at(vals, 8 * plan.params[p].off), &src, plan.params[p].len);
+  }
+  for (uint32_t f : {o.tape_f64_top, o.tape_f64_cursor, o.tape_bit_top,
+                     o.tape_bit_cursor, o.tape_trip_top, o.tape_trip_cursor})
+    b.store(b.ci64(0), frame, (int32_t)f);
+  b.store(b.cf64(0.0), frame, (int32_t)o.lp);
+  b.store(b.cf64(0.0), frame, (int32_t)o.lp_adj);
+  b.store(b.ci32(0), frame, (int32_t)o.mode);
+  call(fwd);
+  // The forward's results.
+  const Value results = b.load(Type::I64, io, 8);
+  const mj::Block copy = b.block(), sweeps = b.block();
+  b.br_cond(b.cmp(mj::Cond::Ne, results, b.ci64(0)), copy, {}, sweeps, {});
+  b.set_block(copy);
+  int64_t res_at = 0;
+  for (const JacPlan::Io& r : plan.results) {
+    const Value src = at(vals, 8 * r.off);
+    fill(at(results, 8 * res_at), &src, r.len);
+    res_at += r.len;
+  }
+  b.br(sweeps);
+  b.set_block(sweeps);
+  // Each parameter's row 0 and row stride in bytes (null: skipped).
+  const Value cols = b.load(Type::I64, io, 16);
+  const Value strides = b.load(Type::I64, io, 24);
+  std::vector<std::pair<Value, Value>> sinks;
+  for (size_t p = 0; p < plan.params.size(); ++p) {
+    const Value dst = b.load(Type::I64, cols, (int32_t)(8 * p));
+    const Value stride = b.load(Type::I64, strides, (int32_t)(8 * p));
+    sinks.push_back({dst, b.shl(stride, b.ci64(3))});
+  }
+  int64_t row_base = 0;
+  for (const JacPlan::Io& r : plan.results) {
+    if (r.len == 0) continue;
+    const mj::Block head = b.block({Type::I64});
+    b.br(head, {b.ci64(0)});
+    b.set_block(head);
+    const Value k = b.param(head, 0);
+    // A sweep from zero in every cell that it can touch.
+    for (const AdjRange& z : plan.zero)
+      fill(at(adj, 8 * z.begin), nullptr, z.end - z.begin);
+    for (const auto& tc : {std::make_pair(o.tape_f64_top, o.tape_f64_cursor),
+                           std::make_pair(o.tape_bit_top, o.tape_bit_cursor),
+                           std::make_pair(o.tape_trip_top, o.tape_trip_cursor)})
+      b.store(b.load(Type::I64, frame, (int32_t)tc.first), frame,
+              (int32_t)tc.second);
+    if (r.cell >= 0)
+      b.store(b.cf64(1.0), b.add(adj, b.shl(k, b.ci64(3))),
+              (int32_t)(8 * r.cell));
+    call(bwd);
+    const Value row = b.add(k, b.ci64(row_base));
+    for (size_t p = 0; p < plan.params.size(); ++p) {
+      const mj::Block write = b.block(), next = b.block();
+      b.br_cond(b.cmp(mj::Cond::Ne, sinks[p].first, b.ci64(0)), write, {}, next,
+                {});
+      b.set_block(write);
+      const Value dst = b.add(sinks[p].first, b.mul(row, sinks[p].second));
+      const int64_t c = plan.params[p].cell;
+      if (c >= 0) {
+        const Value src = at(adj, 8 * c);
+        fill(dst, &src, plan.params[p].len);
+      } else {
+        fill(dst, nullptr, plan.params[p].len);
+      }
+      b.br(next);
+      b.set_block(next);
+    }
+    const Value k1 = b.add(k, b.ci64(1));
+    const mj::Block exit = b.block();
+    b.br_cond(b.cmp(mj::Cond::Lt, k1, b.ci64(r.len)), head, {k1}, exit, {});
+    b.set_block(exit);
+    row_base += r.len;
+  }
+  b.ret(b.ci32(0));
+  b.set_block(fail);
+  b.ret(b.param(fail, 0));
+  return mj::compile(fn, target, out, err);
+}
 }  // namespace
 
 Code::~Code() {
@@ -99,8 +228,10 @@ Code::~Code() {
                  (unsigned long long)c->n[1], (unsigned long long)c->n[2],
                  (unsigned long long)c->n[3]);
 #endif
-  for (auto& e : installs)
+  for (auto& e : installs) {
     for (auto& f : e->fn) mj::release(f);
+    mj::release(e->jac);
+  }
 }
 
 const ExecMem* Code::current() const noexcept {
@@ -120,6 +251,12 @@ const ExecMem* Code::current() const noexcept {
         return nullptr;
       }
     }
+    // Without a Jacobian entry the runner computes Jacobians itself.
+    mj::Code jc;
+    if (jac && fresh->fn[0].mem && fresh->fn[1].mem &&
+        build_jacobian(*jac, target, make_frame_offsets(), fresh->fn[0].mem,
+                       fresh->fn[1].mem, jc, &err))
+      mj::install(jc, fresh->jac, &err);
     installs.push_back(std::move(fresh));
     exec.store(installs.back().get(), std::memory_order_release);
     return installs.back().get();
@@ -128,8 +265,8 @@ const ExecMem* Code::current() const noexcept {
   }
 }
 
-Compiled compile(const Module& m,
-                 const uint32_t want[STANLI_SLR1_ENTRY_COUNT]) {
+Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
+                 const std::vector<AdjRange>* jacobian) {
   Compiled c;
   const auto t0 = std::chrono::steady_clock::now();
   if (!target_supported()) {
@@ -140,6 +277,25 @@ Compiled compile(const Module& m,
     auto code = std::make_shared<Code>();
     code->m = &m;
     const mj::Target target = pick_target();
+    code->target = target;
+    if (jacobian && want[0] != kNone && want[1] != kNone) {
+      auto plan = std::make_unique<JacPlan>();
+      const Function& fwd = m.functions[want[0]];
+      const Function& bwd = m.functions[want[1]];
+      const auto io = [&](ValueId v) {
+        JacPlan::Io x;
+        x.off = m.val_offset[v.v];
+        x.len = m.types[v.v].size();
+        if (v.v < bwd.val_to_adj_cell.size() &&
+            bwd.val_to_adj_cell[v.v] != kNone)
+          x.cell = bwd.adj_cell_offset[bwd.val_to_adj_cell[v.v]];
+        return x;
+      };
+      for (ValueId p : fwd.params) plan->params.push_back(io(p));
+      for (ValueId r : fwd.results) plan->results.push_back(io(r));
+      plan->zero = *jacobian;
+      code->jac = std::move(plan);
+    }
     // InterpRunner's prefill (stanlir_interp.cpp): the Const and Arg ops
     // whose slots the runner fills, and per value of two or more elements the
     // op whose pool or data kernels read in place.
@@ -219,6 +375,10 @@ EntryFn entry_fn(const Code& code, const ExecMem& e, int entry) noexcept {
       !e.fn[entry].mem)
     return nullptr;
   return mj::entry_as<EntryFn>(e.fn[entry]);
+}
+
+JacobianFn jacobian_fn(const ExecMem& e) noexcept {
+  return e.jac.mem ? mj::entry_as<JacobianFn>(e.jac) : nullptr;
 }
 
 EntryFn entry_fn(const Code& code, int entry) noexcept {

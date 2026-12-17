@@ -154,6 +154,20 @@ struct DeferInfo {
 // One installation of a module's entries, all from one fork epoch.
 struct ExecMem {
   microjit::ExecMem fn[STANLI_SLR1_ENTRY_COUNT];
+  // The Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN) of entries 0 and 1, when
+  // compiled: it calls them by address, so each installation builds its own.
+  microjit::ExecMem jac;
+};
+
+// What the Jacobian entry needs to know of the module: per parameter and
+// result of the forward, its value offset, length and adjoint cell (-1:
+// none), and the cells that the backward can touch.
+struct JacPlan {
+  struct Io {
+    int64_t off = 0, len = 0, cell = -1;
+  };
+  std::vector<Io> params, results;
+  std::vector<AdjRange> zero;
 };
 
 // The fork epoch of this process (microjit::fork_epoch): nonzero, and new
@@ -190,6 +204,9 @@ struct Code {
   std::vector<uint8_t> defer_shared;
   std::vector<std::unique_ptr<AdjRuleSlot>> adj_rules;
   std::vector<std::unique_ptr<VElemSlot>> velems;
+  // Set when the module asked for a Jacobian entry (compile's `jacobian`).
+  std::unique_ptr<JacPlan> jac;
+  microjit::Target target;
 
   // The installed copy for the current fork epoch.
   mutable std::mutex install_mu;
@@ -208,7 +225,14 @@ struct Compiled {
 };
 
 // Compiles functions want[0..3] (kNone: skipped); want[k] becomes entry k.
-Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT]);
+// With `jacobian` (the cells that want[1] can touch), each installation
+// also gets the Jacobian entry of entries 0 and 1.
+Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
+                 const std::vector<AdjRange>* jacobian = nullptr);
+// The Jacobian entry of installation `e`, or null.
+using JacobianFn = int32_t (*)(IrFrame* frame, const void* base,
+                               const JacobianIo* io);
+JacobianFn jacobian_fn(const ExecMem& e) noexcept;
 
 // The address of entry k in the current installation, or null.
 using EntryFn = int32_t (*)(IrFrame* frame, const void* base);
