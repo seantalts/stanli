@@ -65,6 +65,13 @@ SIZE_LIMIT = 4_000_000
 NAMESPACE_IMPORTS = ("importFrom(RcppParallel, RcppParallelLibs)\n"
                      "importFrom(StanHeaders, stanFunction)\n")
 
+# What R CMD check reports as a pragma that suppresses diagnostics (see
+# tools:::.check_pragmas). CRAN asks packages not to have them. Eigen's
+# DisableStupidWarnings.h does, so the staged copy turns those lines into
+# comments, as RcppEigen's copy does; its push and pop pragmas stay.
+SUPPRESSING_PRAGMA = re.compile(
+    r"^(\s*#pragma (GCC|clang) diagnostic ignored)", re.M)
+
 # Longest path that a ustar tarball stores without an extension. R CMD check
 # warns about longer ones.
 PATH_LIMIT = 100
@@ -583,6 +590,10 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
         out = pkg / "src" / dest
         out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, out)
+        text = out.read_text(errors="surrogateescape")
+        if SUPPRESSING_PRAGMA.search(text):
+            out.write_text(SUPPRESSING_PRAGMA.sub(r"// \1", text),
+                           errors="surrogateescape")
 
     values = {
         "STANLI_CPPFLAGS": " ".join(f"-I{d}" for d in STAGED_INCLUDES) +
@@ -738,6 +749,12 @@ def check_tarball(tarball: pathlib.Path, repo: pathlib.Path | None,
                         break
                 else:
                     problems.append(f"no source for object {obj}")
+            for path in sorted(src.rglob("*")):
+                if path.is_file() and SUPPRESSING_PRAGMA.search(
+                        path.read_text(errors="replace")):
+                    problems.append(f"{path.relative_to(src).as_posix()} "
+                                    "has a pragma that suppresses "
+                                    "diagnostics")
             for name, users in unstaged_includes(src).items():
                 if name not in KNOWN_UNSTAGED_INCLUDES and \
                         not name.endswith(KNOWN_UNSTAGED_SUFFIXES):

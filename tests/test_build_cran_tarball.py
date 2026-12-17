@@ -221,6 +221,20 @@ class MakevarsTest(unittest.TestCase):
         self.assertEqual(cran.lint_makevars(text), [])
 
 
+class PragmaTest(unittest.TestCase):
+    def test_comments_out_what_r_cmd_check_reports(self):
+        text = ('#pragma GCC diagnostic push\n'
+                '  #pragma GCC diagnostic ignored "-Wshadow"\n'
+                '#pragma clang diagnostic ignored "-Wc11-extensions"\n'
+                '#pragma warning(disable : 4100)\n')
+        self.assertEqual(
+            cran.SUPPRESSING_PRAGMA.sub(r"// \1", text),
+            '#pragma GCC diagnostic push\n'
+            '//   #pragma GCC diagnostic ignored "-Wshadow"\n'
+            '// #pragma clang diagnostic ignored "-Wc11-extensions"\n'
+            '#pragma warning(disable : 4100)\n')
+
+
 class UnstagedIncludesTest(unittest.TestCase):
     def test_reports_only_staged_trees_and_quoted_names(self):
         with tempfile.TemporaryDirectory() as tmp:
