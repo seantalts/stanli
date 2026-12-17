@@ -273,6 +273,17 @@ Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
     c.error = "unsupported target";
     return c;
   }
+  // Generated code addresses slots and adjoint cells with signed 32-bit
+  // displacements from the frame's arrays. A frame whose byte offsets could
+  // pass 2^31 (with room for a few vectors beyond a value's end) runs on the
+  // interpreter instead.
+  constexpr int64_t kMaxFrameElems = (INT32_MAX - 4096) / 8;
+  bool too_big = m.n_vals > kMaxFrameElems;
+  for (const Function& f : m.functions) too_big |= f.n_adj > kMaxFrameElems;
+  if (too_big) {
+    c.error = "frame too large for 32-bit displacements";
+    return c;
+  }
   try {
     auto code = std::make_shared<Code>();
     code->m = &m;
