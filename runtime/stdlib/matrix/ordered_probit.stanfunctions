@@ -1,0 +1,79 @@
+// ordered_probit_lpmf(y | lambda, c) with an array of cutpoint vectors,
+// after Stan Math's prim/prob/ordered_probit_lpmf.hpp. A call with one
+// cutpoint vector runs a C++ kernel instead
+// (runtime/kernels/matrix_ordered.cpp).
+//
+// Outcome k of K has probability Phi(c[k] - lambda) - Phi(c[k - 1] -
+// lambda), with c[0] = -inf and c[K] = +inf, computed from the two log CDFs
+// as Stan Math does.
+//
+// An array that holds one cutpoint vector serves every outcome. Stan Math
+// checks the number of vectors against N only when there are several, then
+// reads c[i] for every i, past the end of a one-vector array.
+//
+// Stan Math computes this density in full even under propto. Here, as for
+// every stdlib density, `~` drops the result when no argument is a
+// parameter, so with every argument data the two differ by a constant.
+
+// The log probability of outcome k of K = rows(c) + 1 at location x.
+real ordered_probit_term(int k, real x, vector c) {
+  int K = rows(c) + 1;
+  if (k == 1) return std_normal_lcdf(c[1] - x);
+  if (k == K) return std_normal_lcdf(x - c[K - 1]);
+  return log_diff_exp(std_normal_lcdf(c[k] - x), std_normal_lcdf(c[k - 1] - x));
+}
+
+// The checks of Stan Math's ordered_probit_lpmf after its size checks,
+// which differ between the two overloads.
+void ordered_probit_check_cuts(array[] int y, array[] vector c) {
+  int K = rows(c[1]) + 1;
+  check_bounded_int_array("ordered_probit", "Random variable", y, 1, K);
+  if (K == 1)
+    fatal_error("ordered_probit: First cutpoint set has size 0, but must ",
+                "have a non-zero size");
+  for (i in 1:size(c)) {
+    if (rows(c[i]) != K - 1)
+      fatal_error("ordered_probit: One cutpoint set (", K - 1,
+                  ") and First cutpoint set (", rows(c[i]),
+                  ") must match in size");
+    check_ordered_vector("ordered_probit", "Cut-points", c[i]);
+    if (K > 2) check_finite("ordered_probit", "Final cut point", c[i][K - 1]);
+    check_finite("ordered_probit", "First cut point", c[i][1]);
+  }
+}
+
+real ordered_probit_lpmf(array[] int y, vector lambda, array[] vector c) {
+  int N = rows(lambda);
+  int C = size(c);
+  if (C == 0)
+    fatal_error("ordered_probit: Cut-points has size 0, but must have a ",
+                "non-zero size");
+  check_consistent_sizes_mvt("ordered_probit", "Integers", size(y),
+                             "Locations", N);
+  if (C > 1 && N != C)
+    fatal_error("ordered_probit: Length of location variables  (", N,
+                ") and Number of cutpoint vectors  (", C,
+                ") must match in size");
+  ordered_probit_check_cuts(y, c);
+  check_finite_vector("ordered_probit", "Location parameter", lambda);
+  real lp = 0;
+  for (i in 1:N) lp += ordered_probit_term(y[i], lambda[i], c[C == 1 ? 1 : i]);
+  return lp;
+}
+
+// With one location, Stan Math's N is 1: the density is that of y[1] alone,
+// and C must be 1. An empty y has no y[1], so the call gives 0 after the
+// checks.
+real ordered_probit_lpmf(array[] int y, real lambda, array[] vector c) {
+  int C = size(c);
+  if (C == 0)
+    fatal_error("ordered_probit: Cut-points has size 0, but must have a ",
+                "non-zero size");
+  if (C > 1)
+    fatal_error("ordered_probit: Length of location variables  (1) and ",
+                "Number of cutpoint vectors  (", C, ") must match in size");
+  ordered_probit_check_cuts(y, c);
+  check_finite("ordered_probit", "Location parameter", lambda);
+  if (size(y) == 0) return 0;
+  return ordered_probit_term(y[1], lambda, c[1]);
+}

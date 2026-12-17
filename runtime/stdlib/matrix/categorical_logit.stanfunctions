@@ -1,0 +1,16 @@
+// categorical_logit_lpmf(ns | beta) for an array of outcomes, after Stan
+// Math's prim/prob/categorical_logit_lpmf.hpp. A call with one outcome runs
+// a C++ kernel instead (runtime/kernels/message.cpp), which the passes fuse
+// across rows and into categorical_logit_glm.
+//
+// Each outcome's term is its log-softmax entry beta[n] - log_sum_exp(beta),
+// as in Stan Math. Subtracting size(ns) * log_sum_exp(beta) from
+// sum(beta[ns]) instead cancels when the logits are large.
+real categorical_logit_lpmf(array[] int ns, vector beta) {
+  check_bounded_int_array("categorical_logit_lpmf",
+                          "categorical outcome out of support", ns, 1,
+                          rows(beta));
+  check_finite_vector("categorical_logit_lpmf", "log odds parameter", beta);
+  if (size(ns) == 0) return 0;
+  return sum(beta[ns] - log_sum_exp(beta));
+}

@@ -9950,18 +9950,11 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
   try {
     L.begin(FunctionRole::Callback);
     int64_t n_th = 0, n_xr = 0;
-    // Data with known, finite values binds as constants, so that what the
-    // callback computes from data alone folds when it is lowered. A
-    // non-finite datum keeps travelling in x_r, where the solver checks it
-    // as Stan Math does.
-    const auto constant_data = [](const CallbackArg& a) {
-      if (a.is_param || a.reals.empty()) return false;
-      for (double x : a.reals)
-        if (!std::isfinite(x)) return false;
-      return true;
-    };
+    // Data with known, finite values binds as constants
+    // (binds_as_constant), so that what the callback computes from data
+    // alone folds when it is lowered.
     for (const CallbackArg& a : args) {
-      if ((a.is_int && !a.is_param) || constant_data(a)) continue;
+      if ((a.is_int && !a.is_param) || binds_as_constant(a)) continue;
       (a.is_param ? n_th : n_xr) += a.len;
     }
     Builder& b = L.builder();
@@ -10018,7 +10011,7 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         vars.push_back(false);
         continue;
       }
-      if (constant_data(a)) {
+      if (binds_as_constant(a)) {
         Val v = callback_view(view, a.len, &a);
         if (v.scalar()) v = known_scalar(a.reals[0], false);
         v.known = true;

@@ -370,8 +370,6 @@ int64_t wiener_packed_scratch(const KernelShape& shape) {
 
 }  // namespace
 
-namespace STANLI_KERNEL_ISA {
-
 void register_matrix_wiener_kernels() {
   register_kernel(OP_WIENER_LPDF,
                   Kernel{wiener_fwd, wiener_bwd, wiener_scratch});
@@ -379,7 +377,5 @@ void register_matrix_wiener_kernels() {
       OP_WIENER_PACKED_LPDF,
       Kernel{wiener_packed_fwd, wiener_packed_bwd, wiener_packed_scratch});
 }
-
-}  // namespace STANLI_KERNEL_ISA
 
 }  // namespace stanli

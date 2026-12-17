@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Write tests/fixtures/stdlib_matrix_densities.stan, its default data, and
-tests/fixtures/stdlib_matrix_overloads_<density>.stan with theirs.
+tests/fixtures/stdlib_matrix_overloads_<density>.stan and
+stdlib_matrix_ported.stan with theirs.
 
     python3 tests/gen_stdlib_matrix_fixture.py [--check]
 
@@ -23,6 +24,12 @@ branches: in one file for all five, the overload cases took four times as
 long as those of the densities above. The default data of each picks its
 (vector | row_vector) overload with only y a parameter.
 
+stdlib_matrix_ported.stan does the same for PORTED_FAMILIES: categorical,
+the ordered densities and dirichlet, numbered after BASE_FAMILIES. They
+take arrays of vectors, and the cols_of calls that build those would
+double the size of the densities file, which every test case lowers. Its
+default data picks categorical_logit with only beta a parameter.
+
 The default data (the .json beside it, which the interpreter oracle and
 the corpus tools read) picks multi_gp_cholesky with only y a parameter, so
 that every parameter value is in the support.
@@ -34,14 +41,16 @@ import sys
 REPO = pathlib.Path(__file__).resolve().parents[1]
 OUT = REPO / "tests" / "fixtures" / "stdlib_matrix_densities.stan"
 DATA = OUT.with_suffix(".json")
+PORTED_OUT = OUT.with_name("stdlib_matrix_ported.stan")
+PORTED_DATA = PORTED_OUT.with_suffix(".json")
 
 
 def overloads_out(name):
     return OUT.with_name(f"stdlib_matrix_overloads_{name}.stan")
 
-# name, argument types (M matrix, V vector, R real). test_stdlib_matrix.cpp
-# numbers the families in this order.
-FAMILIES = [
+# name, argument types (M matrix, V vector, R real, A int array, W row
+# vector, Y array of vectors, Z array of row vectors). test_stdlib_matrix.cpp numbers the families in this order.
+BASE_FAMILIES = [
     ("wishart", "MRM"),
     ("inv_wishart", "MRM"),
     ("wishart_cholesky", "MRM"),
@@ -60,6 +69,21 @@ FAMILIES = [
     ("multi_normal", "VVM"),
     ("multi_normal_cholesky", "VVM"),
 ]
+# The densities that run as stdlib Stan only for some argument types, in
+# stdlib_matrix_ported.stan, numbered after BASE_FAMILIES.
+PORTED_FAMILIES = [
+    ("categorical", "AV"),
+    ("categorical_logit", "AV"),
+    ("ordered_logistic", "AVY"),
+    ("ordered_probit", "AVY"),
+    ("ordered_probit", "ARY"),
+    ("dirichlet", "VV"),
+    ("dirichlet", "YY"),
+    ("dirichlet", "YV"),
+    ("dirichlet", "VY"),
+    ("dirichlet", "ZW"),
+]
+FAMILIES = BASE_FAMILIES + PORTED_FAMILIES
 # The other overloads, in this order: for each family, y's type, then mu's,
 # over MV_TYPES, skipping (V, V). V vector, W row vector, Y array of
 # vectors, Z array of row vectors. test_stdlib_matrix.cpp's
@@ -171,6 +195,16 @@ def data():
     return json.dumps(d, indent=1) + "\n"
 
 
+def ported_data():
+    # categorical_logit with only beta a parameter: any beta is in support.
+    family = len(BASE_FAMILIES) + 1 + PORTED_FAMILIES.index(
+        ("categorical_logit", "AV"))
+    d = slot_data(family, {2: (0, 0, 3)})
+    d["A1"] = 2
+    d["a1_d"] = [1, 3]
+    return json.dumps(d, indent=1) + "\n"
+
+
 def overloads_data(name):
     """y a vector and mu a row vector, of size 2, with only y a parameter."""
     types = dict(FAMILIES)[name]
@@ -204,7 +238,10 @@ def slot_data(family, shapes):
 
 
 def main():
-    files = {OUT: text(FAMILIES, 1, []), DATA: data()}
+    files = {OUT: text(BASE_FAMILIES, 1, []), DATA: data(),
+             PORTED_OUT: text(PORTED_FAMILIES, len(BASE_FAMILIES) + 1,
+                              FUNCTIONS),
+             PORTED_DATA: ported_data()}
     families = overload_families()
     for name in OVERLOADS:
         first = next(i for i, f in enumerate(families) if f[0] == name)

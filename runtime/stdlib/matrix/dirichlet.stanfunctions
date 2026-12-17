@@ -1,0 +1,146 @@
+// dirichlet_lpdf(theta | alpha), after Stan Math's
+// prim/prob/dirichlet_lpdf.hpp. theta and alpha are each a vector, a row
+// vector, or an array of either. A row vector is read as a vector.
+//
+// The terms that read only alpha and those that read theta are added
+// separately, so that `~` with alpha data drops the first (Stan Math's
+// include_summand).
+
+// lgamma(sum(alpha)) - sum(lgamma(alpha)), the terms that read only alpha.
+// Written directly, its gradient psi(sum(alpha)) - psi(alpha[k]) subtracts
+// two numbers near -1 / alpha[k] when alpha[k] is small and the other
+// elements are much smaller still: at alpha = (3.5e-10, 3.2e-19) Stan
+// Math's gradient keeps only 8 digits. The cancellation is between the
+// largest element, top, and the sum, so when top < 0.1 that pair is
+// rewritten with lgamma(x) = lgamma(1 + x) - log(x):
+//   lgamma(top + q) - lgamma(top)
+//     = lgamma(1 + top + q) - lgamma(1 + top) - log1p(q / top),
+// where q is the sum of the other elements. Its derivative in top,
+// psi(1 + top + q) - psi(1 + top) + q / (top * (top + q)), no longer
+// subtracts the two pole terms. Each other element alpha[k] is at most
+// sum(alpha) / 2, which keeps psi(sum(alpha)) - psi(alpha[k]) within a bit
+// of its value. When q is much smaller than top, both forms still subtract
+// two close digamma values and lose digits in proportion to top / q. The
+// rewrite's error is then about top times the direct form's, which matters
+// while the pole dominates psi(top). From top = 0.1 up it would cut the
+// error by less than a factor of 10 and make the density about 30% slower,
+// so the direct form, which is Stan Math's, is used there.
+//
+// `rest` is 1 except at top, so q and the lgamma terms of the other
+// elements are dot products with it; top's own lgamma term is multiplied by
+// 0 and gives no gradient. Finding top with a loop and a mask is faster
+// than sorting alpha and gathering the other elements.
+real dirichlet_log_normalizer(vector alpha) {
+  if (max(alpha) >= 0.1) return lgamma(sum(alpha)) - sum(lgamma(alpha));
+  int K = rows(alpha);
+  int k = 1;
+  for (i in 2:K)
+    if (alpha[i] > alpha[k]) k = i;
+  vector[K] rest = rep_vector(1, K);
+  rest[k] = 0;
+  real top = alpha[k];
+  real q = dot_product(rest, alpha);
+  return lgamma(1 + (top + q)) - lgamma(1 + top) - log1p(q / top)
+         - dot_product(rest, lgamma(alpha));
+}
+
+real dirichlet_lpdf(vector theta, vector alpha) {
+  check_consistent_sizes_mvt("dirichlet_lpdf", "probabilities", rows(theta),
+                             "prior sample sizes", rows(alpha));
+  check_positive_vector("dirichlet_lpdf", "prior sample sizes", alpha);
+  check_simplex("dirichlet_lpdf", "probabilities", theta);
+  // The theta term comes first, so that the reverse pass adds the two
+  // digamma terms of the gradient, psi(sum(alpha)) - psi(alpha[k]), to each
+  // other before it adds log(theta[k]), as Stan Math does. In the other
+  // order a large alpha[k] keeps an extra rounding of psi(alpha[k]): at
+  // alpha = (2.4e7, 0.0022) the gradient in alpha[1] is 44 ULP from the
+  // exact value instead of 29.
+  real lp_theta = dot_product(alpha - 1, log(theta));
+  real lp_alpha = dirichlet_log_normalizer(alpha);
+  return lp_alpha + lp_theta;
+}
+
+// Arrays: one density per pair theta[t], alpha[t], where an array of one
+// vector serves every t. Stan Math reads past the end of an array that is
+// shorter than the other and has more than one vector, and reads the first
+// vector of an empty one; here the first case rejects the call, and a call
+// with an empty array is 0, as the C++ kernel that this replaces did.
+real dirichlet_lpdf(array[] vector theta, array[] vector alpha) {
+  int n_theta = size(theta);
+  int n_alpha = size(alpha);
+  if (n_theta != n_alpha && n_theta != 1 && n_alpha != 1)
+    fatal_error("dirichlet_lpdf: inconsistent sizes of probabilities and ",
+                "prior sample sizes");
+  if (n_theta == 0 || n_alpha == 0) return 0;
+  int T = max(n_theta, n_alpha);
+  check_consistent_sizes_mvt("dirichlet_lpdf", "probabilities",
+                             rows(theta[1]), "prior sample sizes",
+                             rows(alpha[1]));
+  for (t in 1:T) {
+    check_positive_vector("dirichlet_lpdf", "prior sample sizes",
+                          alpha[n_alpha == 1 ? 1 : t]);
+    check_simplex("dirichlet_lpdf", "probabilities",
+                  theta[n_theta == 1 ? 1 : t]);
+  }
+  // As in the single-vector form, the theta terms come first. With one
+  // alpha for every t, its log(theta) terms are summed before the dot
+  // product, so that alpha's gradient adds one sum after the digamma terms.
+  real lp_theta = 0;
+  if (n_alpha == 1) {
+    vector[rows(alpha[1])] log_theta = log(theta[1]);
+    for (t in 2:T)
+      log_theta += log(theta[t]);
+    lp_theta = dot_product(alpha[1] - 1, log_theta);
+  } else {
+    for (t in 1:T)
+      lp_theta += dot_product(alpha[t] - 1, log(theta[n_theta == 1 ? 1 : t]));
+  }
+  real lp_alpha = 0;
+  for (t in 1:n_alpha)
+    lp_alpha += dirichlet_log_normalizer(alpha[t]);
+  if (n_alpha == 1) lp_alpha *= T;
+  return lp_alpha + lp_theta;
+}
+
+real dirichlet_lpdf(vector theta, row_vector alpha) {
+  return dirichlet_lupdf(theta | alpha');
+}
+real dirichlet_lpdf(row_vector theta, vector alpha) {
+  return dirichlet_lupdf(theta' | alpha);
+}
+real dirichlet_lpdf(row_vector theta, row_vector alpha) {
+  return dirichlet_lupdf(theta' | alpha');
+}
+real dirichlet_lpdf(vector theta, array[] vector alpha) {
+  return dirichlet_lupdf({theta} | alpha);
+}
+real dirichlet_lpdf(row_vector theta, array[] vector alpha) {
+  return dirichlet_lupdf({theta'} | alpha);
+}
+real dirichlet_lpdf(vector theta, array[] row_vector alpha) {
+  return dirichlet_lupdf({theta} | to_col_vectors(alpha));
+}
+real dirichlet_lpdf(row_vector theta, array[] row_vector alpha) {
+  return dirichlet_lupdf({theta'} | to_col_vectors(alpha));
+}
+real dirichlet_lpdf(array[] vector theta, vector alpha) {
+  return dirichlet_lupdf(theta | {alpha});
+}
+real dirichlet_lpdf(array[] vector theta, row_vector alpha) {
+  return dirichlet_lupdf(theta | {alpha'});
+}
+real dirichlet_lpdf(array[] vector theta, array[] row_vector alpha) {
+  return dirichlet_lupdf(theta | to_col_vectors(alpha));
+}
+real dirichlet_lpdf(array[] row_vector theta, vector alpha) {
+  return dirichlet_lupdf(to_col_vectors(theta) | {alpha});
+}
+real dirichlet_lpdf(array[] row_vector theta, row_vector alpha) {
+  return dirichlet_lupdf(to_col_vectors(theta) | {alpha'});
+}
+real dirichlet_lpdf(array[] row_vector theta, array[] vector alpha) {
+  return dirichlet_lupdf(to_col_vectors(theta) | alpha);
+}
+real dirichlet_lpdf(array[] row_vector theta, array[] row_vector alpha) {
+  return dirichlet_lupdf(to_col_vectors(theta) | to_col_vectors(alpha));
+}

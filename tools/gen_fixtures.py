@@ -46,6 +46,7 @@ O0_FIXTURES = {
     "stdlib_matrix_overloads_multi_normal_prec",
     "stdlib_matrix_overloads_multi_student_t",
     "stdlib_matrix_overloads_multi_student_t_cholesky",
+    "stdlib_matrix_ported",
     "gq_rng_udf_effect",
     "gq_runtime_int_index",
     "gq_udf_branch_rng",

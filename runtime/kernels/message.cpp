@@ -38,7 +38,7 @@
 #include <stan/math/prim/err/check_unit_vector.hpp>
 #include <stan/math/prim/prob/categorical_logit_lpmf.hpp>
 #include <stan/math/prim/prob/categorical_lpmf.hpp>
-#include <stan/math/rev.hpp>
+#include <stan/math/prim/fun/log_sum_exp.hpp>
 
 #include <cmath>
 #include <limits>
@@ -502,48 +502,23 @@ int categorical_outcome(double value) {
   return static_cast<int>(value);
 }
 
-std::vector<int> categorical_outcomes(const KernelCtx& ctx) {
-  if ((ctx.variant & kCategoricalScalarOutcome) && ctx.in[0].len != 1)
-    throw std::logic_error("categorical scalar outcome has wrong width");
-  std::vector<int> outcomes;
-  outcomes.reserve((size_t)ctx.in[0].len);
-  for (int64_t i = 0; i < ctx.in[0].len; ++i)
-    outcomes.push_back(categorical_outcome(ctx.in[0].data[i]));
-  return outcomes;
-}
-
-template <typename Arg>
-auto categorical_eval(uint8_t variant, const std::vector<int>& outcomes,
-                      const Arg& arg) {
+// The value of one outcome on doubles, with Stan Math's checks.
+double categorical_eval(uint8_t variant, int outcome,
+                        const Eigen::Map<const Eigen::VectorXd>& arg) {
   const bool propto = (variant & kCategoricalPropto) != 0;
-  if (variant & kCategoricalScalarOutcome) {
-    if (variant & kCategoricalLogit)
-      return propto
-                 ? stan::math::categorical_logit_lpmf<true>(outcomes[0], arg)
-                 : stan::math::categorical_logit_lpmf<false>(outcomes[0], arg);
-    return propto ? stan::math::categorical_lpmf<true>(outcomes[0], arg)
-                  : stan::math::categorical_lpmf<false>(outcomes[0], arg);
-  }
   if (variant & kCategoricalLogit)
-    return propto ? stan::math::categorical_logit_lpmf<true>(outcomes, arg)
-                  : stan::math::categorical_logit_lpmf<false>(outcomes, arg);
-  return propto ? stan::math::categorical_lpmf<true>(outcomes, arg)
-                : stan::math::categorical_lpmf<false>(outcomes, arg);
+    return propto ? stan::math::categorical_logit_lpmf<true>(outcome, arg)
+                  : stan::math::categorical_logit_lpmf<false>(outcome, arg);
+  return propto ? stan::math::categorical_lpmf<true>(outcome, arg)
+                : stan::math::categorical_lpmf<false>(outcome, arg);
 }
 
-Eigen::Matrix<stan::math::var, -1, 1> categorical_vars(const Desc& input) {
-  Eigen::Matrix<stan::math::var, -1, 1> arg(input.len);
-  for (int64_t k = 0; k < input.len; ++k) arg(k) = input.data[k];
-  return arg;
-}
-
-// The scalar-outcome probability form is just log(theta[n - 1]), with one
-// selected reciprocal in reverse.  Its generic implementation used to build
-// and tear down a nested var tape in both sweeps.  Keep Stan Math's double
-// overload responsible for the value and every check, then write the exact
-// scalar rev rule directly below.  Array outcomes deliberately stay on the
-// replay: repeated selections share log nodes, and replacing that tape with
-// counts would regroup low bits (pinned in test_lower.cpp).
+// OP_CATEGORICAL takes one outcome. The probability form is just
+// log(theta[n - 1]), with one selected reciprocal in reverse. Stan Math's
+// double overload computes the value and every check, and the scalar rev
+// rule is written out directly below. A call with an array of outcomes runs
+// runtime/stdlib/matrix/categorical.stanfunctions or
+// categorical_logit.stanfunctions instead.
 //
 // kCategoricalRows runs that scalar-outcome rule once per row. Its output
 // is either the rows' lps summed in order (one element) or each row's lp
@@ -588,7 +563,7 @@ double categorical_row_value(const KernelCtx& ctx, int64_t r, int outcome,
     if (!values_only(ctx)) ctx.scratch[r] = normalizer;
     return arg.coeff(outcome - 1) - normalizer;
   }
-  return categorical_eval(ctx.variant, std::vector<int>{outcome}, arg);
+  return categorical_eval(ctx.variant, outcome, arg);
 }
 
 // The forward has already checked the outcome and logits of every row.
@@ -611,73 +586,43 @@ void categorical_row_adjoint(uint8_t variant, int outcome,
 }
 
 void categorical_fwd(KernelCtx& ctx) {
-  if (ctx.n_in != 2 || ctx.out.len < 1)
+  if (ctx.n_in != 2 || ctx.out.len < 1 ||
+      !(ctx.variant & kCategoricalScalarOutcome))
     throw std::logic_error("malformed categorical op");
-  if (ctx.variant & kCategoricalScalarOutcome) {
-    const CategoricalRows rows = categorical_rows(ctx);
-    // Each row's lp, or their sum left to right, as the chained ADD_N of
-    // per-row terms adds them.
-    double lp = 0.0;
-    for (int64_t r = 0; r < rows.rows; ++r) {
-      const Eigen::Map<const Eigen::VectorXd> arg(
-          ctx.in[1].data + r * rows.width, rows.width);
-      const double row = categorical_row_value(
-          ctx, r, categorical_outcome(ctx.in[0].data[r]), arg);
-      if (rows.per_row)
-        ctx.out.data[r] = row;
-      else
-        lp = r == 0 ? row : lp + row;
-    }
-    if (!rows.per_row) ctx.out.data[0] = lp;
-    return;
+  const CategoricalRows rows = categorical_rows(ctx);
+  // Each row's lp, or their sum left to right, as the chained ADD_N of
+  // per-row terms adds them.
+  double lp = 0.0;
+  for (int64_t r = 0; r < rows.rows; ++r) {
+    const Eigen::Map<const Eigen::VectorXd> arg(ctx.in[1].data + r * rows.width,
+                                                rows.width);
+    const double row = categorical_row_value(
+        ctx, r, categorical_outcome(ctx.in[0].data[r]), arg);
+    if (rows.per_row)
+      ctx.out.data[r] = row;
+    else
+      lp = r == 0 ? row : lp + row;
   }
-  if (ctx.out.len != 1) throw std::logic_error("malformed categorical op");
-  const std::vector<int> outcomes = categorical_outcomes(ctx);
-  if ((ctx.variant & kCategoricalArgAutodiff) && !values_only(ctx)) {
-    stan::math::nested_rev_autodiff nested;
-    const auto arg = categorical_vars(ctx.in[1]);
-    ctx.out.data[0] = categorical_eval(ctx.variant, outcomes, arg).val();
-  } else {
-    Eigen::Map<const Eigen::VectorXd> arg(ctx.in[1].data, ctx.in[1].len);
-    const uint8_t eval_variant =
-        (ctx.variant & kCategoricalArgAutodiff)
-            ? static_cast<uint8_t>(ctx.variant & ~kCategoricalPropto)
-            : ctx.variant;
-    ctx.out.data[0] = categorical_eval(eval_variant, outcomes, arg);
-  }
+  if (!rows.per_row) ctx.out.data[0] = lp;
 }
 
 void categorical_bwd(KernelCtx& ctx) {
-  if (!(ctx.variant & kCategoricalArgAutodiff) ||
-      ctx.in_adj[1].data == nullptr ||
-      (!(ctx.variant & kCategoricalScalarOutcome) && ctx.in[0].len == 0))
+  if (!(ctx.variant & kCategoricalArgAutodiff) || ctx.in_adj[1].data == nullptr)
     return;
-  if (ctx.variant & kCategoricalScalarOutcome) {
-    const CategoricalRows rows = categorical_rows(ctx);
-    for (int64_t r = 0; r < rows.rows; ++r) {
-      const Eigen::Map<const Eigen::VectorXd> arg(
-          ctx.in[1].data + r * rows.width, rows.width);
-      const double normalizer =
-          (ctx.variant & kCategoricalLogit) ? ctx.scratch[r] : 0.0;
-      // A per-row output seeds each row with its own adjoint.
-      double seed = ctx.out_adj;
-      if (rows.per_row)
-        seed = ctx.out_adj_vec.data ? ctx.out_adj_vec.data[r] : 0.0;
-      categorical_row_adjoint(
-          ctx.variant, categorical_outcome(ctx.in[0].data[r]), arg, normalizer,
-          ctx.in_adj[1].data + r * rows.width, seed);
-    }
-    return;
+  const CategoricalRows rows = categorical_rows(ctx);
+  for (int64_t r = 0; r < rows.rows; ++r) {
+    const Eigen::Map<const Eigen::VectorXd> arg(ctx.in[1].data + r * rows.width,
+                                                rows.width);
+    const double normalizer =
+        (ctx.variant & kCategoricalLogit) ? ctx.scratch[r] : 0.0;
+    // A per-row output seeds each row with its own adjoint.
+    double seed = ctx.out_adj;
+    if (rows.per_row)
+      seed = ctx.out_adj_vec.data ? ctx.out_adj_vec.data[r] : 0.0;
+    categorical_row_adjoint(ctx.variant, categorical_outcome(ctx.in[0].data[r]),
+                            arg, normalizer,
+                            ctx.in_adj[1].data + r * rows.width, seed);
   }
-  stan::math::nested_rev_autodiff nested;
-  auto arg = categorical_vars(ctx.in[1]);
-  for (int64_t k = 0; k < ctx.in[1].len; ++k)
-    arg(k).adj() = ctx.in_adj[1].data[k];
-  const auto outcomes = categorical_outcomes(ctx);
-  const stan::math::var lp = categorical_eval(ctx.variant, outcomes, arg);
-  stan::math::grad((lp * ctx.out_adj).vi_);
-  for (int64_t k = 0; k < ctx.in[1].len; ++k)
-    ctx.in_adj[1].data[k] = arg(k).adj();
 }
 
 void all_integer_density_fwd(KernelCtx& ctx) {

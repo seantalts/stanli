@@ -83,8 +83,6 @@ STANLI_TAIL_INT_CDF_LIST(STANLI_TAIL_INT_CDF_KERNEL)
 
 }  // namespace
 
-namespace STANLI_KERNEL_ISA {
-
 void register_matrix_tail_cdf_kernels() {
 #define STANLI_REGISTER_TAIL_CDF(code, fn, nreal) \
   register_kernel(code, Kernel{fn##_fwd, fn##_bwd, unit_seed_scratch<nreal>});
@@ -92,7 +90,5 @@ void register_matrix_tail_cdf_kernels() {
   STANLI_TAIL_INT_CDF_LIST(STANLI_REGISTER_TAIL_CDF)
 #undef STANLI_REGISTER_TAIL_CDF
 }
-
-}  // namespace STANLI_KERNEL_ISA
 
 }  // namespace stanli

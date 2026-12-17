@@ -58,340 +58,340 @@ parameters {
   real r4_p;
 }
 model {
-  if (family == 63 && mask == 0 && propto == 0)
+  if (family == 73 && mask == 0 && propto == 0)
     target += multi_normal_lpdf(v1_d | v2_d', m3_d);
-  else if (family == 63 && mask == 0 && propto == 1)
-    target += multi_normal_lupdf(v1_d | v2_d', m3_d);
-  else if (family == 63 && mask == 1 && propto == 0)
-    target += multi_normal_lpdf(v1_p | v2_d', m3_d);
-  else if (family == 63 && mask == 1 && propto == 1)
-    target += multi_normal_lupdf(v1_p | v2_d', m3_d);
-  else if (family == 63 && mask == 2 && propto == 0)
-    target += multi_normal_lpdf(v1_d | v2_p', m3_d);
-  else if (family == 63 && mask == 2 && propto == 1)
-    target += multi_normal_lupdf(v1_d | v2_p', m3_d);
-  else if (family == 63 && mask == 4 && propto == 0)
-    target += multi_normal_lpdf(v1_d | v2_d', m3_p);
-  else if (family == 63 && mask == 4 && propto == 1)
-    target += multi_normal_lupdf(v1_d | v2_d', m3_p);
-  else if (family == 63 && mask == 7 && propto == 0)
-    target += multi_normal_lpdf(v1_p | v2_p', m3_p);
-  else if (family == 63 && mask == 7 && propto == 1)
-    target += multi_normal_lupdf(v1_p | v2_p', m3_p);
-  else if (family == 64 && mask == 0 && propto == 0)
-    target += multi_normal_lpdf(v1_d | cols_of(m2_d), m3_d);
-  else if (family == 64 && mask == 0 && propto == 1)
-    target += multi_normal_lupdf(v1_d | cols_of(m2_d), m3_d);
-  else if (family == 64 && mask == 1 && propto == 0)
-    target += multi_normal_lpdf(v1_p | cols_of(m2_d), m3_d);
-  else if (family == 64 && mask == 1 && propto == 1)
-    target += multi_normal_lupdf(v1_p | cols_of(m2_d), m3_d);
-  else if (family == 64 && mask == 2 && propto == 0)
-    target += multi_normal_lpdf(v1_d | cols_of(m2_p), m3_d);
-  else if (family == 64 && mask == 2 && propto == 1)
-    target += multi_normal_lupdf(v1_d | cols_of(m2_p), m3_d);
-  else if (family == 64 && mask == 3 && propto == 0)
-    target += multi_normal_lpdf(v1_p | cols_of(m2_p), m3_d);
-  else if (family == 64 && mask == 3 && propto == 1)
-    target += multi_normal_lupdf(v1_p | cols_of(m2_p), m3_d);
-  else if (family == 64 && mask == 4 && propto == 0)
-    target += multi_normal_lpdf(v1_d | cols_of(m2_d), m3_p);
-  else if (family == 64 && mask == 4 && propto == 1)
-    target += multi_normal_lupdf(v1_d | cols_of(m2_d), m3_p);
-  else if (family == 64 && mask == 5 && propto == 0)
-    target += multi_normal_lpdf(v1_p | cols_of(m2_d), m3_p);
-  else if (family == 64 && mask == 5 && propto == 1)
-    target += multi_normal_lupdf(v1_p | cols_of(m2_d), m3_p);
-  else if (family == 64 && mask == 6 && propto == 0)
-    target += multi_normal_lpdf(v1_d | cols_of(m2_p), m3_p);
-  else if (family == 64 && mask == 6 && propto == 1)
-    target += multi_normal_lupdf(v1_d | cols_of(m2_p), m3_p);
-  else if (family == 64 && mask == 7 && propto == 0)
-    target += multi_normal_lpdf(v1_p | cols_of(m2_p), m3_p);
-  else if (family == 64 && mask == 7 && propto == 1)
-    target += multi_normal_lupdf(v1_p | cols_of(m2_p), m3_p);
-  else if (family == 65 && mask == 0 && propto == 0)
-    target += multi_normal_lpdf(v1_d | rows_of(m2_d), m3_d);
-  else if (family == 65 && mask == 0 && propto == 1)
-    target += multi_normal_lupdf(v1_d | rows_of(m2_d), m3_d);
-  else if (family == 65 && mask == 1 && propto == 0)
-    target += multi_normal_lpdf(v1_p | rows_of(m2_d), m3_d);
-  else if (family == 65 && mask == 1 && propto == 1)
-    target += multi_normal_lupdf(v1_p | rows_of(m2_d), m3_d);
-  else if (family == 65 && mask == 2 && propto == 0)
-    target += multi_normal_lpdf(v1_d | rows_of(m2_p), m3_d);
-  else if (family == 65 && mask == 2 && propto == 1)
-    target += multi_normal_lupdf(v1_d | rows_of(m2_p), m3_d);
-  else if (family == 65 && mask == 4 && propto == 0)
-    target += multi_normal_lpdf(v1_d | rows_of(m2_d), m3_p);
-  else if (family == 65 && mask == 4 && propto == 1)
-    target += multi_normal_lupdf(v1_d | rows_of(m2_d), m3_p);
-  else if (family == 65 && mask == 7 && propto == 0)
-    target += multi_normal_lpdf(v1_p | rows_of(m2_p), m3_p);
-  else if (family == 65 && mask == 7 && propto == 1)
-    target += multi_normal_lupdf(v1_p | rows_of(m2_p), m3_p);
-  else if (family == 66 && mask == 0 && propto == 0)
-    target += multi_normal_lpdf(v1_d' | v2_d, m3_d);
-  else if (family == 66 && mask == 0 && propto == 1)
-    target += multi_normal_lupdf(v1_d' | v2_d, m3_d);
-  else if (family == 66 && mask == 1 && propto == 0)
-    target += multi_normal_lpdf(v1_p' | v2_d, m3_d);
-  else if (family == 66 && mask == 1 && propto == 1)
-    target += multi_normal_lupdf(v1_p' | v2_d, m3_d);
-  else if (family == 66 && mask == 2 && propto == 0)
-    target += multi_normal_lpdf(v1_d' | v2_p, m3_d);
-  else if (family == 66 && mask == 2 && propto == 1)
-    target += multi_normal_lupdf(v1_d' | v2_p, m3_d);
-  else if (family == 66 && mask == 4 && propto == 0)
-    target += multi_normal_lpdf(v1_d' | v2_d, m3_p);
-  else if (family == 66 && mask == 4 && propto == 1)
-    target += multi_normal_lupdf(v1_d' | v2_d, m3_p);
-  else if (family == 66 && mask == 7 && propto == 0)
-    target += multi_normal_lpdf(v1_p' | v2_p, m3_p);
-  else if (family == 66 && mask == 7 && propto == 1)
-    target += multi_normal_lupdf(v1_p' | v2_p, m3_p);
-  else if (family == 67 && mask == 0 && propto == 0)
-    target += multi_normal_lpdf(v1_d' | v2_d', m3_d);
-  else if (family == 67 && mask == 0 && propto == 1)
-    target += multi_normal_lupdf(v1_d' | v2_d', m3_d);
-  else if (family == 67 && mask == 1 && propto == 0)
-    target += multi_normal_lpdf(v1_p' | v2_d', m3_d);
-  else if (family == 67 && mask == 1 && propto == 1)
-    target += multi_normal_lupdf(v1_p' | v2_d', m3_d);
-  else if (family == 67 && mask == 2 && propto == 0)
-    target += multi_normal_lpdf(v1_d' | v2_p', m3_d);
-  else if (family == 67 && mask == 2 && propto == 1)
-    target += multi_normal_lupdf(v1_d' | v2_p', m3_d);
-  else if (family == 67 && mask == 4 && propto == 0)
-    target += multi_normal_lpdf(v1_d' | v2_d', m3_p);
-  else if (family == 67 && mask == 4 && propto == 1)
-    target += multi_normal_lupdf(v1_d' | v2_d', m3_p);
-  else if (family == 67 && mask == 7 && propto == 0)
-    target += multi_normal_lpdf(v1_p' | v2_p', m3_p);
-  else if (family == 67 && mask == 7 && propto == 1)
-    target += multi_normal_lupdf(v1_p' | v2_p', m3_p);
-  else if (family == 68 && mask == 0 && propto == 0)
-    target += multi_normal_lpdf(v1_d' | cols_of(m2_d), m3_d);
-  else if (family == 68 && mask == 0 && propto == 1)
-    target += multi_normal_lupdf(v1_d' | cols_of(m2_d), m3_d);
-  else if (family == 68 && mask == 1 && propto == 0)
-    target += multi_normal_lpdf(v1_p' | cols_of(m2_d), m3_d);
-  else if (family == 68 && mask == 1 && propto == 1)
-    target += multi_normal_lupdf(v1_p' | cols_of(m2_d), m3_d);
-  else if (family == 68 && mask == 2 && propto == 0)
-    target += multi_normal_lpdf(v1_d' | cols_of(m2_p), m3_d);
-  else if (family == 68 && mask == 2 && propto == 1)
-    target += multi_normal_lupdf(v1_d' | cols_of(m2_p), m3_d);
-  else if (family == 68 && mask == 4 && propto == 0)
-    target += multi_normal_lpdf(v1_d' | cols_of(m2_d), m3_p);
-  else if (family == 68 && mask == 4 && propto == 1)
-    target += multi_normal_lupdf(v1_d' | cols_of(m2_d), m3_p);
-  else if (family == 68 && mask == 7 && propto == 0)
-    target += multi_normal_lpdf(v1_p' | cols_of(m2_p), m3_p);
-  else if (family == 68 && mask == 7 && propto == 1)
-    target += multi_normal_lupdf(v1_p' | cols_of(m2_p), m3_p);
-  else if (family == 69 && mask == 0 && propto == 0)
-    target += multi_normal_lpdf(v1_d' | rows_of(m2_d), m3_d);
-  else if (family == 69 && mask == 0 && propto == 1)
-    target += multi_normal_lupdf(v1_d' | rows_of(m2_d), m3_d);
-  else if (family == 69 && mask == 1 && propto == 0)
-    target += multi_normal_lpdf(v1_p' | rows_of(m2_d), m3_d);
-  else if (family == 69 && mask == 1 && propto == 1)
-    target += multi_normal_lupdf(v1_p' | rows_of(m2_d), m3_d);
-  else if (family == 69 && mask == 2 && propto == 0)
-    target += multi_normal_lpdf(v1_d' | rows_of(m2_p), m3_d);
-  else if (family == 69 && mask == 2 && propto == 1)
-    target += multi_normal_lupdf(v1_d' | rows_of(m2_p), m3_d);
-  else if (family == 69 && mask == 4 && propto == 0)
-    target += multi_normal_lpdf(v1_d' | rows_of(m2_d), m3_p);
-  else if (family == 69 && mask == 4 && propto == 1)
-    target += multi_normal_lupdf(v1_d' | rows_of(m2_d), m3_p);
-  else if (family == 69 && mask == 7 && propto == 0)
-    target += multi_normal_lpdf(v1_p' | rows_of(m2_p), m3_p);
-  else if (family == 69 && mask == 7 && propto == 1)
-    target += multi_normal_lupdf(v1_p' | rows_of(m2_p), m3_p);
-  else if (family == 70 && mask == 0 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_d) | v2_d, m3_d);
-  else if (family == 70 && mask == 0 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_d) | v2_d, m3_d);
-  else if (family == 70 && mask == 1 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_p) | v2_d, m3_d);
-  else if (family == 70 && mask == 1 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_p) | v2_d, m3_d);
-  else if (family == 70 && mask == 2 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_d) | v2_p, m3_d);
-  else if (family == 70 && mask == 2 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_d) | v2_p, m3_d);
-  else if (family == 70 && mask == 3 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_p) | v2_p, m3_d);
-  else if (family == 70 && mask == 3 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_p) | v2_p, m3_d);
-  else if (family == 70 && mask == 4 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_d) | v2_d, m3_p);
-  else if (family == 70 && mask == 4 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_d) | v2_d, m3_p);
-  else if (family == 70 && mask == 5 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_p) | v2_d, m3_p);
-  else if (family == 70 && mask == 5 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_p) | v2_d, m3_p);
-  else if (family == 70 && mask == 6 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_d) | v2_p, m3_p);
-  else if (family == 70 && mask == 6 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_d) | v2_p, m3_p);
-  else if (family == 70 && mask == 7 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_p) | v2_p, m3_p);
-  else if (family == 70 && mask == 7 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_p) | v2_p, m3_p);
-  else if (family == 71 && mask == 0 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_d) | v2_d', m3_d);
-  else if (family == 71 && mask == 0 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_d) | v2_d', m3_d);
-  else if (family == 71 && mask == 1 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_p) | v2_d', m3_d);
-  else if (family == 71 && mask == 1 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_p) | v2_d', m3_d);
-  else if (family == 71 && mask == 2 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_d) | v2_p', m3_d);
-  else if (family == 71 && mask == 2 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_d) | v2_p', m3_d);
-  else if (family == 71 && mask == 4 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_d) | v2_d', m3_p);
-  else if (family == 71 && mask == 4 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_d) | v2_d', m3_p);
-  else if (family == 71 && mask == 7 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_p) | v2_p', m3_p);
-  else if (family == 71 && mask == 7 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_p) | v2_p', m3_p);
-  else if (family == 72 && mask == 0 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_d) | cols_of(m2_d), m3_d);
-  else if (family == 72 && mask == 0 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_d) | cols_of(m2_d), m3_d);
-  else if (family == 72 && mask == 1 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_p) | cols_of(m2_d), m3_d);
-  else if (family == 72 && mask == 1 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_p) | cols_of(m2_d), m3_d);
-  else if (family == 72 && mask == 2 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_d) | cols_of(m2_p), m3_d);
-  else if (family == 72 && mask == 2 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_d) | cols_of(m2_p), m3_d);
-  else if (family == 72 && mask == 3 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_p) | cols_of(m2_p), m3_d);
-  else if (family == 72 && mask == 3 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_p) | cols_of(m2_p), m3_d);
-  else if (family == 72 && mask == 4 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_d) | cols_of(m2_d), m3_p);
-  else if (family == 72 && mask == 4 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_d) | cols_of(m2_d), m3_p);
-  else if (family == 72 && mask == 5 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_p) | cols_of(m2_d), m3_p);
-  else if (family == 72 && mask == 5 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_p) | cols_of(m2_d), m3_p);
-  else if (family == 72 && mask == 6 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_d) | cols_of(m2_p), m3_p);
-  else if (family == 72 && mask == 6 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_d) | cols_of(m2_p), m3_p);
-  else if (family == 72 && mask == 7 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_p) | cols_of(m2_p), m3_p);
-  else if (family == 72 && mask == 7 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_p) | cols_of(m2_p), m3_p);
-  else if (family == 73 && mask == 0 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_d) | rows_of(m2_d), m3_d);
   else if (family == 73 && mask == 0 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_d) | rows_of(m2_d), m3_d);
+    target += multi_normal_lupdf(v1_d | v2_d', m3_d);
   else if (family == 73 && mask == 1 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_p) | rows_of(m2_d), m3_d);
+    target += multi_normal_lpdf(v1_p | v2_d', m3_d);
   else if (family == 73 && mask == 1 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_p) | rows_of(m2_d), m3_d);
+    target += multi_normal_lupdf(v1_p | v2_d', m3_d);
   else if (family == 73 && mask == 2 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_d) | rows_of(m2_p), m3_d);
+    target += multi_normal_lpdf(v1_d | v2_p', m3_d);
   else if (family == 73 && mask == 2 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_d) | rows_of(m2_p), m3_d);
+    target += multi_normal_lupdf(v1_d | v2_p', m3_d);
   else if (family == 73 && mask == 4 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_d) | rows_of(m2_d), m3_p);
+    target += multi_normal_lpdf(v1_d | v2_d', m3_p);
   else if (family == 73 && mask == 4 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_d) | rows_of(m2_d), m3_p);
+    target += multi_normal_lupdf(v1_d | v2_d', m3_p);
   else if (family == 73 && mask == 7 && propto == 0)
-    target += multi_normal_lpdf(cols_of(m1_p) | rows_of(m2_p), m3_p);
+    target += multi_normal_lpdf(v1_p | v2_p', m3_p);
   else if (family == 73 && mask == 7 && propto == 1)
-    target += multi_normal_lupdf(cols_of(m1_p) | rows_of(m2_p), m3_p);
+    target += multi_normal_lupdf(v1_p | v2_p', m3_p);
   else if (family == 74 && mask == 0 && propto == 0)
-    target += multi_normal_lpdf(rows_of(m1_d) | v2_d, m3_d);
+    target += multi_normal_lpdf(v1_d | cols_of(m2_d), m3_d);
   else if (family == 74 && mask == 0 && propto == 1)
-    target += multi_normal_lupdf(rows_of(m1_d) | v2_d, m3_d);
+    target += multi_normal_lupdf(v1_d | cols_of(m2_d), m3_d);
   else if (family == 74 && mask == 1 && propto == 0)
-    target += multi_normal_lpdf(rows_of(m1_p) | v2_d, m3_d);
+    target += multi_normal_lpdf(v1_p | cols_of(m2_d), m3_d);
   else if (family == 74 && mask == 1 && propto == 1)
-    target += multi_normal_lupdf(rows_of(m1_p) | v2_d, m3_d);
+    target += multi_normal_lupdf(v1_p | cols_of(m2_d), m3_d);
   else if (family == 74 && mask == 2 && propto == 0)
-    target += multi_normal_lpdf(rows_of(m1_d) | v2_p, m3_d);
+    target += multi_normal_lpdf(v1_d | cols_of(m2_p), m3_d);
   else if (family == 74 && mask == 2 && propto == 1)
-    target += multi_normal_lupdf(rows_of(m1_d) | v2_p, m3_d);
+    target += multi_normal_lupdf(v1_d | cols_of(m2_p), m3_d);
+  else if (family == 74 && mask == 3 && propto == 0)
+    target += multi_normal_lpdf(v1_p | cols_of(m2_p), m3_d);
+  else if (family == 74 && mask == 3 && propto == 1)
+    target += multi_normal_lupdf(v1_p | cols_of(m2_p), m3_d);
   else if (family == 74 && mask == 4 && propto == 0)
-    target += multi_normal_lpdf(rows_of(m1_d) | v2_d, m3_p);
+    target += multi_normal_lpdf(v1_d | cols_of(m2_d), m3_p);
   else if (family == 74 && mask == 4 && propto == 1)
-    target += multi_normal_lupdf(rows_of(m1_d) | v2_d, m3_p);
+    target += multi_normal_lupdf(v1_d | cols_of(m2_d), m3_p);
+  else if (family == 74 && mask == 5 && propto == 0)
+    target += multi_normal_lpdf(v1_p | cols_of(m2_d), m3_p);
+  else if (family == 74 && mask == 5 && propto == 1)
+    target += multi_normal_lupdf(v1_p | cols_of(m2_d), m3_p);
+  else if (family == 74 && mask == 6 && propto == 0)
+    target += multi_normal_lpdf(v1_d | cols_of(m2_p), m3_p);
+  else if (family == 74 && mask == 6 && propto == 1)
+    target += multi_normal_lupdf(v1_d | cols_of(m2_p), m3_p);
   else if (family == 74 && mask == 7 && propto == 0)
-    target += multi_normal_lpdf(rows_of(m1_p) | v2_p, m3_p);
+    target += multi_normal_lpdf(v1_p | cols_of(m2_p), m3_p);
   else if (family == 74 && mask == 7 && propto == 1)
-    target += multi_normal_lupdf(rows_of(m1_p) | v2_p, m3_p);
+    target += multi_normal_lupdf(v1_p | cols_of(m2_p), m3_p);
   else if (family == 75 && mask == 0 && propto == 0)
-    target += multi_normal_lpdf(rows_of(m1_d) | v2_d', m3_d);
+    target += multi_normal_lpdf(v1_d | rows_of(m2_d), m3_d);
   else if (family == 75 && mask == 0 && propto == 1)
-    target += multi_normal_lupdf(rows_of(m1_d) | v2_d', m3_d);
+    target += multi_normal_lupdf(v1_d | rows_of(m2_d), m3_d);
   else if (family == 75 && mask == 1 && propto == 0)
-    target += multi_normal_lpdf(rows_of(m1_p) | v2_d', m3_d);
+    target += multi_normal_lpdf(v1_p | rows_of(m2_d), m3_d);
   else if (family == 75 && mask == 1 && propto == 1)
-    target += multi_normal_lupdf(rows_of(m1_p) | v2_d', m3_d);
+    target += multi_normal_lupdf(v1_p | rows_of(m2_d), m3_d);
   else if (family == 75 && mask == 2 && propto == 0)
-    target += multi_normal_lpdf(rows_of(m1_d) | v2_p', m3_d);
+    target += multi_normal_lpdf(v1_d | rows_of(m2_p), m3_d);
   else if (family == 75 && mask == 2 && propto == 1)
-    target += multi_normal_lupdf(rows_of(m1_d) | v2_p', m3_d);
+    target += multi_normal_lupdf(v1_d | rows_of(m2_p), m3_d);
   else if (family == 75 && mask == 4 && propto == 0)
-    target += multi_normal_lpdf(rows_of(m1_d) | v2_d', m3_p);
+    target += multi_normal_lpdf(v1_d | rows_of(m2_d), m3_p);
   else if (family == 75 && mask == 4 && propto == 1)
-    target += multi_normal_lupdf(rows_of(m1_d) | v2_d', m3_p);
+    target += multi_normal_lupdf(v1_d | rows_of(m2_d), m3_p);
   else if (family == 75 && mask == 7 && propto == 0)
-    target += multi_normal_lpdf(rows_of(m1_p) | v2_p', m3_p);
+    target += multi_normal_lpdf(v1_p | rows_of(m2_p), m3_p);
   else if (family == 75 && mask == 7 && propto == 1)
-    target += multi_normal_lupdf(rows_of(m1_p) | v2_p', m3_p);
+    target += multi_normal_lupdf(v1_p | rows_of(m2_p), m3_p);
   else if (family == 76 && mask == 0 && propto == 0)
-    target += multi_normal_lpdf(rows_of(m1_d) | cols_of(m2_d), m3_d);
+    target += multi_normal_lpdf(v1_d' | v2_d, m3_d);
   else if (family == 76 && mask == 0 && propto == 1)
-    target += multi_normal_lupdf(rows_of(m1_d) | cols_of(m2_d), m3_d);
+    target += multi_normal_lupdf(v1_d' | v2_d, m3_d);
   else if (family == 76 && mask == 1 && propto == 0)
-    target += multi_normal_lpdf(rows_of(m1_p) | cols_of(m2_d), m3_d);
+    target += multi_normal_lpdf(v1_p' | v2_d, m3_d);
   else if (family == 76 && mask == 1 && propto == 1)
-    target += multi_normal_lupdf(rows_of(m1_p) | cols_of(m2_d), m3_d);
+    target += multi_normal_lupdf(v1_p' | v2_d, m3_d);
   else if (family == 76 && mask == 2 && propto == 0)
-    target += multi_normal_lpdf(rows_of(m1_d) | cols_of(m2_p), m3_d);
+    target += multi_normal_lpdf(v1_d' | v2_p, m3_d);
   else if (family == 76 && mask == 2 && propto == 1)
-    target += multi_normal_lupdf(rows_of(m1_d) | cols_of(m2_p), m3_d);
+    target += multi_normal_lupdf(v1_d' | v2_p, m3_d);
   else if (family == 76 && mask == 4 && propto == 0)
-    target += multi_normal_lpdf(rows_of(m1_d) | cols_of(m2_d), m3_p);
+    target += multi_normal_lpdf(v1_d' | v2_d, m3_p);
   else if (family == 76 && mask == 4 && propto == 1)
-    target += multi_normal_lupdf(rows_of(m1_d) | cols_of(m2_d), m3_p);
+    target += multi_normal_lupdf(v1_d' | v2_d, m3_p);
   else if (family == 76 && mask == 7 && propto == 0)
-    target += multi_normal_lpdf(rows_of(m1_p) | cols_of(m2_p), m3_p);
+    target += multi_normal_lpdf(v1_p' | v2_p, m3_p);
   else if (family == 76 && mask == 7 && propto == 1)
-    target += multi_normal_lupdf(rows_of(m1_p) | cols_of(m2_p), m3_p);
+    target += multi_normal_lupdf(v1_p' | v2_p, m3_p);
   else if (family == 77 && mask == 0 && propto == 0)
-    target += multi_normal_lpdf(rows_of(m1_d) | rows_of(m2_d), m3_d);
+    target += multi_normal_lpdf(v1_d' | v2_d', m3_d);
   else if (family == 77 && mask == 0 && propto == 1)
-    target += multi_normal_lupdf(rows_of(m1_d) | rows_of(m2_d), m3_d);
+    target += multi_normal_lupdf(v1_d' | v2_d', m3_d);
   else if (family == 77 && mask == 1 && propto == 0)
-    target += multi_normal_lpdf(rows_of(m1_p) | rows_of(m2_d), m3_d);
+    target += multi_normal_lpdf(v1_p' | v2_d', m3_d);
   else if (family == 77 && mask == 1 && propto == 1)
-    target += multi_normal_lupdf(rows_of(m1_p) | rows_of(m2_d), m3_d);
+    target += multi_normal_lupdf(v1_p' | v2_d', m3_d);
   else if (family == 77 && mask == 2 && propto == 0)
-    target += multi_normal_lpdf(rows_of(m1_d) | rows_of(m2_p), m3_d);
+    target += multi_normal_lpdf(v1_d' | v2_p', m3_d);
   else if (family == 77 && mask == 2 && propto == 1)
-    target += multi_normal_lupdf(rows_of(m1_d) | rows_of(m2_p), m3_d);
+    target += multi_normal_lupdf(v1_d' | v2_p', m3_d);
   else if (family == 77 && mask == 4 && propto == 0)
-    target += multi_normal_lpdf(rows_of(m1_d) | rows_of(m2_d), m3_p);
+    target += multi_normal_lpdf(v1_d' | v2_d', m3_p);
   else if (family == 77 && mask == 4 && propto == 1)
-    target += multi_normal_lupdf(rows_of(m1_d) | rows_of(m2_d), m3_p);
+    target += multi_normal_lupdf(v1_d' | v2_d', m3_p);
   else if (family == 77 && mask == 7 && propto == 0)
-    target += multi_normal_lpdf(rows_of(m1_p) | rows_of(m2_p), m3_p);
+    target += multi_normal_lpdf(v1_p' | v2_p', m3_p);
   else if (family == 77 && mask == 7 && propto == 1)
+    target += multi_normal_lupdf(v1_p' | v2_p', m3_p);
+  else if (family == 78 && mask == 0 && propto == 0)
+    target += multi_normal_lpdf(v1_d' | cols_of(m2_d), m3_d);
+  else if (family == 78 && mask == 0 && propto == 1)
+    target += multi_normal_lupdf(v1_d' | cols_of(m2_d), m3_d);
+  else if (family == 78 && mask == 1 && propto == 0)
+    target += multi_normal_lpdf(v1_p' | cols_of(m2_d), m3_d);
+  else if (family == 78 && mask == 1 && propto == 1)
+    target += multi_normal_lupdf(v1_p' | cols_of(m2_d), m3_d);
+  else if (family == 78 && mask == 2 && propto == 0)
+    target += multi_normal_lpdf(v1_d' | cols_of(m2_p), m3_d);
+  else if (family == 78 && mask == 2 && propto == 1)
+    target += multi_normal_lupdf(v1_d' | cols_of(m2_p), m3_d);
+  else if (family == 78 && mask == 4 && propto == 0)
+    target += multi_normal_lpdf(v1_d' | cols_of(m2_d), m3_p);
+  else if (family == 78 && mask == 4 && propto == 1)
+    target += multi_normal_lupdf(v1_d' | cols_of(m2_d), m3_p);
+  else if (family == 78 && mask == 7 && propto == 0)
+    target += multi_normal_lpdf(v1_p' | cols_of(m2_p), m3_p);
+  else if (family == 78 && mask == 7 && propto == 1)
+    target += multi_normal_lupdf(v1_p' | cols_of(m2_p), m3_p);
+  else if (family == 79 && mask == 0 && propto == 0)
+    target += multi_normal_lpdf(v1_d' | rows_of(m2_d), m3_d);
+  else if (family == 79 && mask == 0 && propto == 1)
+    target += multi_normal_lupdf(v1_d' | rows_of(m2_d), m3_d);
+  else if (family == 79 && mask == 1 && propto == 0)
+    target += multi_normal_lpdf(v1_p' | rows_of(m2_d), m3_d);
+  else if (family == 79 && mask == 1 && propto == 1)
+    target += multi_normal_lupdf(v1_p' | rows_of(m2_d), m3_d);
+  else if (family == 79 && mask == 2 && propto == 0)
+    target += multi_normal_lpdf(v1_d' | rows_of(m2_p), m3_d);
+  else if (family == 79 && mask == 2 && propto == 1)
+    target += multi_normal_lupdf(v1_d' | rows_of(m2_p), m3_d);
+  else if (family == 79 && mask == 4 && propto == 0)
+    target += multi_normal_lpdf(v1_d' | rows_of(m2_d), m3_p);
+  else if (family == 79 && mask == 4 && propto == 1)
+    target += multi_normal_lupdf(v1_d' | rows_of(m2_d), m3_p);
+  else if (family == 79 && mask == 7 && propto == 0)
+    target += multi_normal_lpdf(v1_p' | rows_of(m2_p), m3_p);
+  else if (family == 79 && mask == 7 && propto == 1)
+    target += multi_normal_lupdf(v1_p' | rows_of(m2_p), m3_p);
+  else if (family == 80 && mask == 0 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_d) | v2_d, m3_d);
+  else if (family == 80 && mask == 0 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_d) | v2_d, m3_d);
+  else if (family == 80 && mask == 1 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_p) | v2_d, m3_d);
+  else if (family == 80 && mask == 1 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_p) | v2_d, m3_d);
+  else if (family == 80 && mask == 2 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_d) | v2_p, m3_d);
+  else if (family == 80 && mask == 2 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_d) | v2_p, m3_d);
+  else if (family == 80 && mask == 3 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_p) | v2_p, m3_d);
+  else if (family == 80 && mask == 3 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_p) | v2_p, m3_d);
+  else if (family == 80 && mask == 4 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_d) | v2_d, m3_p);
+  else if (family == 80 && mask == 4 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_d) | v2_d, m3_p);
+  else if (family == 80 && mask == 5 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_p) | v2_d, m3_p);
+  else if (family == 80 && mask == 5 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_p) | v2_d, m3_p);
+  else if (family == 80 && mask == 6 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_d) | v2_p, m3_p);
+  else if (family == 80 && mask == 6 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_d) | v2_p, m3_p);
+  else if (family == 80 && mask == 7 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_p) | v2_p, m3_p);
+  else if (family == 80 && mask == 7 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_p) | v2_p, m3_p);
+  else if (family == 81 && mask == 0 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_d) | v2_d', m3_d);
+  else if (family == 81 && mask == 0 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_d) | v2_d', m3_d);
+  else if (family == 81 && mask == 1 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_p) | v2_d', m3_d);
+  else if (family == 81 && mask == 1 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_p) | v2_d', m3_d);
+  else if (family == 81 && mask == 2 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_d) | v2_p', m3_d);
+  else if (family == 81 && mask == 2 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_d) | v2_p', m3_d);
+  else if (family == 81 && mask == 4 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_d) | v2_d', m3_p);
+  else if (family == 81 && mask == 4 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_d) | v2_d', m3_p);
+  else if (family == 81 && mask == 7 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_p) | v2_p', m3_p);
+  else if (family == 81 && mask == 7 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_p) | v2_p', m3_p);
+  else if (family == 82 && mask == 0 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_d) | cols_of(m2_d), m3_d);
+  else if (family == 82 && mask == 0 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_d) | cols_of(m2_d), m3_d);
+  else if (family == 82 && mask == 1 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_p) | cols_of(m2_d), m3_d);
+  else if (family == 82 && mask == 1 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_p) | cols_of(m2_d), m3_d);
+  else if (family == 82 && mask == 2 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_d) | cols_of(m2_p), m3_d);
+  else if (family == 82 && mask == 2 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_d) | cols_of(m2_p), m3_d);
+  else if (family == 82 && mask == 3 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_p) | cols_of(m2_p), m3_d);
+  else if (family == 82 && mask == 3 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_p) | cols_of(m2_p), m3_d);
+  else if (family == 82 && mask == 4 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_d) | cols_of(m2_d), m3_p);
+  else if (family == 82 && mask == 4 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_d) | cols_of(m2_d), m3_p);
+  else if (family == 82 && mask == 5 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_p) | cols_of(m2_d), m3_p);
+  else if (family == 82 && mask == 5 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_p) | cols_of(m2_d), m3_p);
+  else if (family == 82 && mask == 6 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_d) | cols_of(m2_p), m3_p);
+  else if (family == 82 && mask == 6 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_d) | cols_of(m2_p), m3_p);
+  else if (family == 82 && mask == 7 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_p) | cols_of(m2_p), m3_p);
+  else if (family == 82 && mask == 7 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_p) | cols_of(m2_p), m3_p);
+  else if (family == 83 && mask == 0 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_d) | rows_of(m2_d), m3_d);
+  else if (family == 83 && mask == 0 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_d) | rows_of(m2_d), m3_d);
+  else if (family == 83 && mask == 1 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_p) | rows_of(m2_d), m3_d);
+  else if (family == 83 && mask == 1 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_p) | rows_of(m2_d), m3_d);
+  else if (family == 83 && mask == 2 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_d) | rows_of(m2_p), m3_d);
+  else if (family == 83 && mask == 2 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_d) | rows_of(m2_p), m3_d);
+  else if (family == 83 && mask == 4 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_d) | rows_of(m2_d), m3_p);
+  else if (family == 83 && mask == 4 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_d) | rows_of(m2_d), m3_p);
+  else if (family == 83 && mask == 7 && propto == 0)
+    target += multi_normal_lpdf(cols_of(m1_p) | rows_of(m2_p), m3_p);
+  else if (family == 83 && mask == 7 && propto == 1)
+    target += multi_normal_lupdf(cols_of(m1_p) | rows_of(m2_p), m3_p);
+  else if (family == 84 && mask == 0 && propto == 0)
+    target += multi_normal_lpdf(rows_of(m1_d) | v2_d, m3_d);
+  else if (family == 84 && mask == 0 && propto == 1)
+    target += multi_normal_lupdf(rows_of(m1_d) | v2_d, m3_d);
+  else if (family == 84 && mask == 1 && propto == 0)
+    target += multi_normal_lpdf(rows_of(m1_p) | v2_d, m3_d);
+  else if (family == 84 && mask == 1 && propto == 1)
+    target += multi_normal_lupdf(rows_of(m1_p) | v2_d, m3_d);
+  else if (family == 84 && mask == 2 && propto == 0)
+    target += multi_normal_lpdf(rows_of(m1_d) | v2_p, m3_d);
+  else if (family == 84 && mask == 2 && propto == 1)
+    target += multi_normal_lupdf(rows_of(m1_d) | v2_p, m3_d);
+  else if (family == 84 && mask == 4 && propto == 0)
+    target += multi_normal_lpdf(rows_of(m1_d) | v2_d, m3_p);
+  else if (family == 84 && mask == 4 && propto == 1)
+    target += multi_normal_lupdf(rows_of(m1_d) | v2_d, m3_p);
+  else if (family == 84 && mask == 7 && propto == 0)
+    target += multi_normal_lpdf(rows_of(m1_p) | v2_p, m3_p);
+  else if (family == 84 && mask == 7 && propto == 1)
+    target += multi_normal_lupdf(rows_of(m1_p) | v2_p, m3_p);
+  else if (family == 85 && mask == 0 && propto == 0)
+    target += multi_normal_lpdf(rows_of(m1_d) | v2_d', m3_d);
+  else if (family == 85 && mask == 0 && propto == 1)
+    target += multi_normal_lupdf(rows_of(m1_d) | v2_d', m3_d);
+  else if (family == 85 && mask == 1 && propto == 0)
+    target += multi_normal_lpdf(rows_of(m1_p) | v2_d', m3_d);
+  else if (family == 85 && mask == 1 && propto == 1)
+    target += multi_normal_lupdf(rows_of(m1_p) | v2_d', m3_d);
+  else if (family == 85 && mask == 2 && propto == 0)
+    target += multi_normal_lpdf(rows_of(m1_d) | v2_p', m3_d);
+  else if (family == 85 && mask == 2 && propto == 1)
+    target += multi_normal_lupdf(rows_of(m1_d) | v2_p', m3_d);
+  else if (family == 85 && mask == 4 && propto == 0)
+    target += multi_normal_lpdf(rows_of(m1_d) | v2_d', m3_p);
+  else if (family == 85 && mask == 4 && propto == 1)
+    target += multi_normal_lupdf(rows_of(m1_d) | v2_d', m3_p);
+  else if (family == 85 && mask == 7 && propto == 0)
+    target += multi_normal_lpdf(rows_of(m1_p) | v2_p', m3_p);
+  else if (family == 85 && mask == 7 && propto == 1)
+    target += multi_normal_lupdf(rows_of(m1_p) | v2_p', m3_p);
+  else if (family == 86 && mask == 0 && propto == 0)
+    target += multi_normal_lpdf(rows_of(m1_d) | cols_of(m2_d), m3_d);
+  else if (family == 86 && mask == 0 && propto == 1)
+    target += multi_normal_lupdf(rows_of(m1_d) | cols_of(m2_d), m3_d);
+  else if (family == 86 && mask == 1 && propto == 0)
+    target += multi_normal_lpdf(rows_of(m1_p) | cols_of(m2_d), m3_d);
+  else if (family == 86 && mask == 1 && propto == 1)
+    target += multi_normal_lupdf(rows_of(m1_p) | cols_of(m2_d), m3_d);
+  else if (family == 86 && mask == 2 && propto == 0)
+    target += multi_normal_lpdf(rows_of(m1_d) | cols_of(m2_p), m3_d);
+  else if (family == 86 && mask == 2 && propto == 1)
+    target += multi_normal_lupdf(rows_of(m1_d) | cols_of(m2_p), m3_d);
+  else if (family == 86 && mask == 4 && propto == 0)
+    target += multi_normal_lpdf(rows_of(m1_d) | cols_of(m2_d), m3_p);
+  else if (family == 86 && mask == 4 && propto == 1)
+    target += multi_normal_lupdf(rows_of(m1_d) | cols_of(m2_d), m3_p);
+  else if (family == 86 && mask == 7 && propto == 0)
+    target += multi_normal_lpdf(rows_of(m1_p) | cols_of(m2_p), m3_p);
+  else if (family == 86 && mask == 7 && propto == 1)
+    target += multi_normal_lupdf(rows_of(m1_p) | cols_of(m2_p), m3_p);
+  else if (family == 87 && mask == 0 && propto == 0)
+    target += multi_normal_lpdf(rows_of(m1_d) | rows_of(m2_d), m3_d);
+  else if (family == 87 && mask == 0 && propto == 1)
+    target += multi_normal_lupdf(rows_of(m1_d) | rows_of(m2_d), m3_d);
+  else if (family == 87 && mask == 1 && propto == 0)
+    target += multi_normal_lpdf(rows_of(m1_p) | rows_of(m2_d), m3_d);
+  else if (family == 87 && mask == 1 && propto == 1)
+    target += multi_normal_lupdf(rows_of(m1_p) | rows_of(m2_d), m3_d);
+  else if (family == 87 && mask == 2 && propto == 0)
+    target += multi_normal_lpdf(rows_of(m1_d) | rows_of(m2_p), m3_d);
+  else if (family == 87 && mask == 2 && propto == 1)
+    target += multi_normal_lupdf(rows_of(m1_d) | rows_of(m2_p), m3_d);
+  else if (family == 87 && mask == 4 && propto == 0)
+    target += multi_normal_lpdf(rows_of(m1_d) | rows_of(m2_d), m3_p);
+  else if (family == 87 && mask == 4 && propto == 1)
+    target += multi_normal_lupdf(rows_of(m1_d) | rows_of(m2_d), m3_p);
+  else if (family == 87 && mask == 7 && propto == 0)
+    target += multi_normal_lpdf(rows_of(m1_p) | rows_of(m2_p), m3_p);
+  else if (family == 87 && mask == 7 && propto == 1)
     target += multi_normal_lupdf(rows_of(m1_p) | rows_of(m2_p), m3_p);
 }

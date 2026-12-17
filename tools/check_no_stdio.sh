@@ -5,9 +5,8 @@
 # C rand family. The objects are stanli_ir_objects, stanli_runtime_objects
 # and the sources that only the shared library compiles (capi.cpp,
 # function.cpp, build_id.cpp); no file among them is exempt. Not covered:
-# stanc_embed_c.cpp (built only with the embedded compiler), the x86 AVX2
-# kernel copies, and symbols that the linker adds from toolchain archives,
-# which only a linked library shows.
+# stanc_embed_c.cpp (built only with the embedded compiler) and symbols that
+# the linker adds from toolchain archives, which only a linked library shows.
 #
 #   tools/check_no_stdio.sh [build-dir]     (default build-dir: build-no-stdio)
 set -euo pipefail

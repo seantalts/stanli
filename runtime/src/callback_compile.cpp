@@ -8,6 +8,9 @@
 #include <stanli/quadrature.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 
+#include <stdexcept>
+#include <vector>
+
 namespace stanli {
 
 bool compile_callback_program(RetainedCallback& spec, CallbackFamily family,
@@ -32,6 +35,25 @@ bool compile_callback_program(RetainedCallback& spec, CallbackFamily family,
   if (r.ok) {
     spec.prog = std::move(r.program);
     spec.prog_why.clear();
+    // x_r keeps the data arguments that the program reads at run time, in
+    // order. The ones bound as constants (binds_as_constant) leave it.
+    std::vector<double> x_r;
+    size_t at = 0;
+    for (const RhsArg& a : args) {
+      if (a.is_param || a.is_int) continue;
+      const size_t len = static_cast<size_t>(a.len);
+      if (at + len > spec.x_r.size())
+        throw std::logic_error("callback data arguments overrun x_r");
+      if (!binds_as_constant(a))
+        x_r.insert(x_r.end(), spec.x_r.begin() + at,
+                   spec.x_r.begin() + at + len);
+      at += len;
+    }
+    if (at != spec.x_r.size())
+      throw std::logic_error("callback data arguments do not cover x_r");
+    if (x_r.size() != static_cast<size_t>(spec.prog->callback.n_xr))
+      throw std::logic_error("callback x_r does not match its program");
+    spec.x_r = std::move(x_r);
   } else {
     spec.prog.reset();
     spec.prog_why = std::move(r.why);

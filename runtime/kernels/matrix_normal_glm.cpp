@@ -290,15 +290,11 @@ void nid_glm_bwd(KernelCtx& ctx) {
 
 }  // namespace
 
-namespace STANLI_KERNEL_ISA {
-
 void register_matrix_normal_glm_kernels() {
   Kernel normal_glm{nid_glm_fwd, nid_glm_bwd, nid_glm_scratch, nullptr,
                     backward_reads_none};
   normal_glm.derivative_mechanism = "recorded_partials";
   register_kernel(OP_NORMAL_ID_GLM_LPDF, normal_glm);
 }
-
-}  // namespace STANLI_KERNEL_ISA
 
 }  // namespace stanli

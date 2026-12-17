@@ -4,18 +4,10 @@
 // matrix_tail_cdf.cpp): the Eigen aliases, the var-tape binding and scatter
 // helpers of the tail densities, and the per-piece registration entry points.
 // The kernels were one translation unit; they are split so that no piece
-// needs more than about 3 GB to compile under GCC -g -O2.
-//
-// Everything here has internal linkage. Each piece is compiled twice on
-// x86-64 when STANLI_AVX2_KERNELS is on (CMakeLists.txt), once per Eigen
-// namespace, and a shared helper with external linkage would mangle the same
-// in both copies and let the linker keep one of them. The registration entry
-// points of the pieces are the exception, in STANLI_KERNEL_ISA
-// (kernel_isa.hpp), which names a different namespace for each copy.
+// needs more than about 3 GB to compile under GCC -g -O2. Everything here
+// except the registration entry points has internal linkage.
 #ifndef STANLI_KERNELS_MATRIX_FNS_IMPL_HPP
 #define STANLI_KERNELS_MATRIX_FNS_IMPL_HPP
-
-#include "kernel_isa.hpp"
 
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/dense_blas.hpp>
@@ -41,7 +33,6 @@
 
 namespace stanli {
 void register_solve_kernels();
-namespace STANLI_KERNEL_ISA {
 void register_matrix_product_kernels();
 void register_matrix_factor_kernels();
 void register_matrix_spectral_kernels();
@@ -51,7 +42,6 @@ void register_matrix_normal_glm_kernels();
 void register_matrix_ordered_kernels();
 void register_matrix_wiener_kernels();
 void register_matrix_tail_cdf_kernels();
-}  // namespace STANLI_KERNEL_ISA
 
 namespace {
 
@@ -122,14 +112,6 @@ using TailArg = std::variant<stan::math::var, VarV>;
                                    const stan::math::var& x) {
   if (ctx.in_adj[k].data) ctx.in_adj[k].data[0] += x.adj();
 }
-[[maybe_unused]] void tail_scatter(KernelCtx& ctx, int k,
-                                   const std::vector<VarV>& xs) {
-  if (!ctx.in_adj[k].data) return;
-  int64_t at = 0;
-  for (const auto& x : xs)
-    for (int64_t i = 0; i < x.size(); ++i)
-      ctx.in_adj[k].data[at++] += x(i).adj();
-}
 
 // Complete a compact density and return all argument adjoints in slot order.
 template <bool Grad, typename... Args>
@@ -155,10 +137,6 @@ template <bool Grad, typename... Args>
 }
 [[maybe_unused]] double* tail_stash(double* s, const stan::math::var& x) {
   *s++ = x.adj();
-  return s;
-}
-[[maybe_unused]] double* tail_stash(double* s, const std::vector<VarV>& xs) {
-  for (const auto& x : xs) s = tail_stash(s, x);
   return s;
 }
 
@@ -199,11 +177,6 @@ inline void unit_seed_clear(KernelCtx& ctx) {
 [[maybe_unused]] int64_t tail_count(const VarM& M) { return M.size(); }
 [[maybe_unused]] int64_t tail_count(const VarV& v) { return v.size(); }
 [[maybe_unused]] int64_t tail_count(const stan::math::var&) { return 1; }
-[[maybe_unused]] int64_t tail_count(const std::vector<VarV>& xs) {
-  int64_t n = 0;
-  for (const auto& x : xs) n += x.size();
-  return n;
-}
 // Grads the forward tape with a seed of 1 and stashes the adjoints of the
 // arguments, which are in[0], in[1], ... in that order. Each argument must
 // cover its slot exactly, as tail_scatter assumes; otherwise nothing is kept
@@ -316,25 +289,6 @@ void recorded_tail_bwd(KernelCtx& ctx) {
 template <int NArgs>
 int64_t recorded_tail_scratch(const KernelShape& shape) {
   return tail_density_scratch<NArgs>(shape) + 1;
-}
-
-// The vectors of a kernel argument, one per `width` values, and the call of
-// f with all of them (an array) or with the first. The ordered densities
-// read their cutpoints this way.
-template <typename Scalar, typename Input>
-std::vector<Eigen::Matrix<Scalar, Eigen::Dynamic, 1>> mvt_vectors(
-    const Input& input, int64_t width, int64_t count) {
-  using Vector = Eigen::Matrix<Scalar, Eigen::Dynamic, 1>;
-  std::vector<Vector> result((size_t)count, Vector(width));
-  for (int64_t k = 0; k < count; ++k)
-    for (int64_t i = 0; i < width; ++i)
-      result[(size_t)k](i) = input.data[k * width + i];
-  return result;
-}
-
-template <typename Vectors, typename F>
-decltype(auto) with_mvt_argument(Vectors& values, bool array, F&& f) {
-  return array ? std::forward<F>(f)(values) : std::forward<F>(f)(values[0]);
 }
 
 }  // namespace

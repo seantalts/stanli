@@ -4056,7 +4056,17 @@ int main() {
                           : categorical_density<false>(fn, 1, arg))
                 : (propto ? categorical_density<true>(fn, outcomes, arg)
                           : categorical_density<false>(fn, outcomes, arg));
-        expect_eq(tag + " runtime outcome value", got, want);
+        // Three outcomes of probability 1/3 (or logits 0) run the stdlib,
+        // which adds the terms in another order than Stan Math: compare
+        // both with the 60-digit value.
+        if (outcome_count == 3 && !propto) {
+          const double truth = fn == "categorical_lpmf"
+                                   ? -3.29583686600432924071918940454
+                                   : -3.29583686600432907418573571077;
+          expect_ulp(tag + " runtime outcome value", got, truth, 2);
+          expect_ulp(tag + " runtime outcome Stan Math value", want, truth, 2);
+        } else
+          expect_eq(tag + " runtime outcome value", got, want);
 
         // The outcome expression is evaluated exactly once. Compare the next
         // draw with a stream on which the same callbacks were invoked once.
@@ -7654,8 +7664,21 @@ int main() {
       acc += stan::math::dirichlet_lpdf<true>(th, alpha);
       acc.grad();
 
-      check(grad[0] == u0.adj() && grad[1] == u1.adj(),
-            "dirvec: gradients bitwise against the var path");
+      // runtime/stdlib/matrix/dirichlet.stanfunctions adds the terms in
+      // another order than Stan Math. Each gradient must be no farther than
+      // Stan Math's from the 50-digit (mpmath) value, 1 + alpha_k (3
+      // (digamma(sum(alpha)) - digamma(alpha_k)) + sum_t log(p[t, k])).
+      // Both are 6.4 ULP from it in g0 at c = 0 and 9.5 ULP in g1 at c = 1,
+      // where the 1 cancels most of the rest; the other two are within 1.
+      const double truth[2][2] = {
+          {-1.808125884091319161609205, 3.773634201102800227200962},
+          {3.185194572997942127990145, 0.3799442769132138893547635}};
+      for (int k = 0; k < 2; ++k) {
+        const double want = k == 0 ? u0.adj() : u1.adj();
+        expect_ulp("dirvec: g" + std::to_string(k), grad[k], truth[c][k], 10);
+        check(std::abs(grad[k] - truth[c][k]) <= std::abs(want - truth[c][k]),
+              "dirvec: g" + std::to_string(k) + " as close as Stan Math");
+      }
       const double tol = 8 * 2.220446049250313e-16 * std::abs(acc.val());
       check(std::abs(lp - acc.val()) <= tol, "dirvec: lp matches the var path");
     }
@@ -7742,9 +7765,25 @@ int main() {
       // -0.2, same point as truncvec grad[1], 80-digit mpmath truth
       // -0.22941584808564290: Stanli err -8.5632414977e-7 vs Stan Math
       // -8.5632414988e-7) each land within 4 ULP of Stan Math.
-      for (int i = 0; i < 9; ++i)
+      // The Dirichlet gradients g7 and g8 run the stdlib, which adds the
+      // terms in another order than Stan Math. They are held to the
+      // 50-digit (mpmath) value, the dirvec formula above: each must be no
+      // farther from it than Stan Math's. Stanli is 3.9, 0.1, 0.2 and 0.5
+      // ULP from it at (c, g) = (0, 7), (0, 8), (1, 7), (1, 8); Stan Math
+      // is 5.9, 0.1, 4.2 and 2.5.
+      const double dir_truth[2][2] = {
+          {-0.9948998086436455712, 3.497374846041137407},
+          {1.799905447113240475, 1.866507873037246307}};
+      for (int i = 0; i < 7; ++i)
         expect_ulp("shapes g" + std::to_string(i), grad[i], want[i],
                    (i == 0 || i == 1) ? 4 : 2);
+      for (int k = 0; k < 2; ++k) {
+        const std::string g = "shapes g" + std::to_string(7 + k);
+        const double t = dir_truth[c][k];
+        expect_ulp(g, grad[7 + k], t, 6);
+        check(std::abs(grad[7 + k] - t) <= std::abs(want[7 + k] - t),
+              g + " as close as Stan Math");
+      }
       const double tol = 8 * 2.220446049250313e-16 * std::abs(acc.val());
       check(std::abs(lp - acc.val()) <= tol, "shapes: lp matches the var path");
     }
@@ -8515,15 +8554,27 @@ int main() {
         return ex.forward();
       });
     };
+    // An array of outcomes runs the stdlib (categorical.stanfunctions),
+    // which may add the terms in another order than Stan Math. For a valid
+    // array whose terms do not all match, `truth` is the 60-digit (mpmath)
+    // value, and both results must be within 2 ULP of it.
+    const auto near_truth = [&](const std::string& label, double got,
+                                double want, double truth) {
+      expect_ulp(label + " value", got, truth, 2);
+      expect_ulp(label + " Stan Math value", want, truth, 2);
+    };
     auto same_as_stan = [&](const std::string& label, const std::string& fn,
                             bool scalar, std::vector<int> outcome,
-                            std::vector<double> arg, bool propto = true) {
+                            std::vector<double> arg, bool propto = true,
+                            double truth = std::nan("")) {
       const Outcome want = oracle(fn, scalar, outcome, arg, propto);
       const Outcome got = lowered(fn, scalar, outcome, arg, propto);
       check(got.kind == want.kind, label + " exception class");
       check(got.message == want.message, label + " exception message");
-      if (want.kind == "value")
+      if (want.kind == "value" && std::isnan(truth))
         expect_eq(label + " value", got.value, want.value);
+      else if (want.kind == "value")
+        near_truth(label, got.value, want.value, truth);
     };
     auto local_autodiff_oracle = [&](const std::string& fn, bool scalar,
                                      const std::vector<int>& outcome,
@@ -8571,13 +8622,16 @@ int main() {
     };
     auto same_local_autodiff_as_stan =
         [&](const std::string& label, const std::string& fn, bool scalar,
-            std::vector<int> outcome, std::vector<double> arg) {
+            std::vector<int> outcome, std::vector<double> arg,
+            double truth = std::nan("")) {
           const Outcome want = local_autodiff_oracle(fn, scalar, outcome, arg);
           const Outcome got = local_autodiff_lowered(fn, scalar, outcome, arg);
           check(got.kind == want.kind, label + " exception class");
           check(got.message == want.message, label + " exception message");
-          if (want.kind == "value")
+          if (want.kind == "value" && std::isnan(truth))
             expect_eq(label + " value", got.value, want.value);
+          else if (want.kind == "value")
+            near_truth(label, got.value, want.value, truth);
         };
 
     const double nan = std::numeric_limits<double>::quiet_NaN();
@@ -8629,8 +8683,10 @@ int main() {
                  false, {}, {});
     same_as_stan("categorical logit scalar empty vector",
                  "categorical_logit_lpmf", true, {1}, {});
+    // -2 log(e^-1 + 1 + e): stanli 1.22 ULP, Stan Math 0.78 ULP.
+    constexpr double kLogitTruth = -2.81521192888876060896583980909;
     same_as_stan("categorical logit normalized valid", "categorical_logit_lpmf",
-                 false, {1, 3}, {-1.0, 0.0, 1.0}, false);
+                 false, {1, 3}, {-1.0, 0.0, 1.0}, false, kLogitTruth);
     same_as_stan("categorical logit normalized infinite",
                  "categorical_logit_lpmf", true, {1}, {0.0, inf, 1.0}, false);
     same_as_stan("categorical logit normalized invalid outcome",
@@ -8667,7 +8723,7 @@ int main() {
                                 "categorical_lpmf", true, {4}, {0.2, 0.3, 0.5});
     same_local_autodiff_as_stan("categorical logit local autodiff valid",
                                 "categorical_logit_lpmf", false, {1, 3},
-                                {-1.0, 0.0, 1.0});
+                                {-1.0, 0.0, 1.0}, kLogitTruth);
     same_local_autodiff_as_stan("categorical logit local autodiff invalid",
                                 "categorical_logit_lpmf", false, {1, 4},
                                 {-1.0, 0.0, 1.0});
@@ -8715,7 +8771,7 @@ int main() {
     check_local_exact_program("categorical local autodiff", "categorical_lpmf",
                               true, {4}, {0.2, 0.3, 0.5});
     check_local_exact_program("categorical logit local autodiff",
-                              "categorical_logit_lpmf", false, {1, 4},
+                              "categorical_logit_lpmf", true, {4},
                               {-1.0, 0.0, 1.0});
 
     // The model must fail to compile, with `reason` in the error. Lowering

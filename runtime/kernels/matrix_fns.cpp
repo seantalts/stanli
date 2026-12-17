@@ -207,7 +207,8 @@ void register_matrix_kernels() {
   register_kernel(OP_SOFTMAX, softmax);
   // The wishart, inv_wishart, lkj_corr, multi_gp, multi_student_t and
   // multi_student_t_cholesky densities, lkj_cov, multi_normal_prec,
-  // multinomial, multinomial_logit and dirichlet_multinomial have no kernel:
+  // multinomial, multinomial_logit, dirichlet_multinomial and dirichlet have
+  // no kernel:
   // the MIR lowering inlines them from runtime/stdlib (stdlib_mir.hpp) before
   // it would emit one, and so does the interpreter. OP_MULTINOMIAL_SOFTMAX_LPMF
   // has no producer left. The opcodes stay so that later ones keep their
@@ -223,15 +224,15 @@ void register_matrix_kernels() {
   register_kernel(OP_TRANSPOSE, Kernel{transpose_fwd, transpose_bwd, nullptr,
                                        nullptr, backward_reads_none});
   register_solve_kernels();
-  STANLI_KERNEL_ISA::register_matrix_product_kernels();
-  STANLI_KERNEL_ISA::register_matrix_factor_kernels();
-  STANLI_KERNEL_ISA::register_matrix_spectral_kernels();
-  STANLI_KERNEL_ISA::register_matrix_gp_kernels();
-  STANLI_KERNEL_ISA::register_matrix_mvn_kernels();
-  STANLI_KERNEL_ISA::register_matrix_normal_glm_kernels();
-  STANLI_KERNEL_ISA::register_matrix_ordered_kernels();
-  STANLI_KERNEL_ISA::register_matrix_wiener_kernels();
-  STANLI_KERNEL_ISA::register_matrix_tail_cdf_kernels();
+  register_matrix_product_kernels();
+  register_matrix_factor_kernels();
+  register_matrix_spectral_kernels();
+  register_matrix_gp_kernels();
+  register_matrix_mvn_kernels();
+  register_matrix_normal_glm_kernels();
+  register_matrix_ordered_kernels();
+  register_matrix_wiener_kernels();
+  register_matrix_tail_cdf_kernels();
 }
 
 }  // namespace stanli

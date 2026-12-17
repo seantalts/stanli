@@ -2,9 +2,8 @@
 // entry points and the non-finite fallback), dlm_obs_mat.cpp (the filter for a
 // matrix V) and dlm_obs_vec.cpp (the sequential filter for a vector V). The
 // kernel was one translation unit; it is split so that no piece needs more
-// than about 3 GB to compile under GCC -g -O2 (the CRAN flags). This family
-// has no AVX2 copy (unlike matrix_fns_impl.hpp), so the pieces share these
-// helpers and the DlmDims type by name, in stanli::dlm.
+// than about 3 GB to compile under GCC -g -O2 (the CRAN flags). The pieces
+// share these helpers and the DlmDims type by name, in stanli::dlm.
 #ifndef STANLI_KERNELS_DLM_OBS_IMPL_HPP
 #define STANLI_KERNELS_DLM_OBS_IMPL_HPP
 

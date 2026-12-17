@@ -129,8 +129,6 @@ void matrix_exp_bwd(KernelCtx& ctx) { matrix_exp_bwd_n(ctx, ctx.idata[0]); }
 
 }  // namespace
 
-namespace STANLI_KERNEL_ISA {
-
 void register_matrix_spectral_kernels() {
   register_kernel(OP_EIGENVALUES_SYM,
                   Kernel{eigvals_fwd, eigvals_bwd, eigvals_scratch});
@@ -139,7 +137,5 @@ void register_matrix_spectral_kernels() {
   register_kernel(OP_MATRIX_EXP, Kernel{matrix_exp_fwd, matrix_exp_bwd, nullptr,
                                         nullptr, backward_reads_in0_only});
 }
-
-}  // namespace STANLI_KERNEL_ISA
 
 }  // namespace stanli

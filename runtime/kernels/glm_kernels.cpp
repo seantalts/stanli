@@ -1,5 +1,4 @@
 // Pure-double forward + closed-form reverse-AD kernels for:
-//   - OP_DIRICHLET_LPDF
 //   - OP_BERNOULLI_LOGIT_GLM_LPMF
 //   - OP_POISSON_LOG_GLM_LPMF
 //   - OP_NEG_BINOMIAL_2_LOG_GLM_LPMF
@@ -16,9 +15,7 @@
 #include <stan/math/prim/err/check_consistent_size.hpp>
 #include <stan/math/prim/err/check_finite.hpp>
 #include <stan/math/prim/err/check_nonnegative.hpp>
-#include <stan/math/prim/err/check_positive.hpp>
 #include <stan/math/prim/err/check_positive_finite.hpp>
-#include <stan/math/prim/err/check_simplex.hpp>
 #include <stan/math/prim/fun/Eigen.hpp>
 #include <stan/math/prim/fun/digamma.hpp>
 #include <stan/math/prim/fun/lgamma.hpp>
@@ -58,110 +55,6 @@ inline bool all_positive_finite(const double* p, int64_t n) {
   for (int64_t i = 0; i < n; ++i)
     if (!(p[i] > 0.0 && std::isfinite(p[i]))) return false;
   return true;
-}
-
-// ============================================================================
-// OP_DIRICHLET_LPDF
-// ============================================================================
-
-void dirichlet_fwd(KernelCtx& ctx) {
-  static constexpr const char* kFn = "dirichlet_lpdf";
-  const VectorizedLayout layout = vectorized_layout(ctx.idata, ctx.n_idata, 2);
-  const int64_t width = layout.width;
-  const int64_t c0 = layout.count[0];
-  const int64_t c1 = layout.count[1];
-  if (c0 != c1 && c0 != 1 && c1 != 1)
-    throw std::invalid_argument(
-        "dirichlet_lpdf: inconsistent sizes of probabilities and prior sample "
-        "sizes");
-  const int64_t t_length = (c0 == 0 || c1 == 0) ? 0 : std::max(c0, c1);
-
-  const DensityMode mode = density_mode(ctx);
-  const bool propto = mode.propto;
-  const unsigned mask = mode.active & 3u;
-  const bool a0 = (mask & 1u) != 0;
-  const bool a1 = (mask & 2u) != 0;
-  const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
-
-  if (t_length == 0) {
-    ctx.out.data[0] = 0.0;
-    if (need_grad) std::fill_n(ctx.scratch, ctx.in[0].len + ctx.in[1].len, 0.0);
-    return;
-  }
-
-  for (int64_t t = 0; t < t_length; ++t) {
-    const double* a_t = ctx.in[1].data + (c1 == 1 ? 0 : t * width);
-    const double* th_t = ctx.in[0].data + (c0 == 1 ? 0 : t * width);
-    stan::math::check_positive(kFn, "prior sample sizes",
-                               Eigen::Map<const Eigen::VectorXd>(a_t, width));
-    stan::math::check_simplex(kFn, "probabilities",
-                              Eigen::Map<const Eigen::VectorXd>(th_t, width));
-  }
-
-  if (need_grad) std::fill_n(ctx.scratch, ctx.in[0].len + ctx.in[1].len, 0.0);
-
-  if (propto && mask == 0) {
-    ctx.out.data[0] = 0.0;
-    return;
-  }
-
-  const bool include_alpha_norm = !propto || a1;
-  const bool include_theta_term = !propto || a0 || a1;
-  double* s_theta = need_grad ? ctx.scratch : nullptr;
-  double* s_alpha = need_grad ? (ctx.scratch + ctx.in[0].len) : nullptr;
-
-  Eigen::ArrayXXd theta_dbl(width, t_length);
-  Eigen::ArrayXXd alpha_dbl(width, t_length);
-  for (int64_t t = 0; t < t_length; ++t) {
-    theta_dbl.col(t) = Eigen::Map<const Eigen::ArrayXd>(
-        ctx.in[0].data + (c0 == 1 ? 0 : t * width), width);
-    alpha_dbl.col(t) = Eigen::Map<const Eigen::ArrayXd>(
-        ctx.in[1].data + (c1 == 1 ? 0 : t * width), width);
-  }
-
-  double lp = 0.0;
-  if (include_alpha_norm) {
-    lp += (stan::math::lgamma(alpha_dbl.colwise().sum()) -
-           stan::math::lgamma(alpha_dbl).colwise().sum())
-              .sum();
-  }
-
-  const Eigen::ArrayXXd alpha_m_1 = alpha_dbl - 1.0;
-  const Eigen::ArrayXXd theta_log = theta_dbl.log();
-
-  if (include_theta_term) {
-    lp += (theta_log * alpha_m_1).sum();
-  }
-
-  if (need_grad) {
-    if (a0) {
-      for (int64_t t = 0; t < t_length; ++t) {
-        Eigen::Map<Eigen::ArrayXd>(s_theta + (c0 == 1 ? 0 : t * width),
-                                   width) +=
-            alpha_m_1.col(t) / theta_dbl.col(t);
-      }
-    }
-    if (a1) {
-      for (int64_t t = 0; t < t_length; ++t) {
-        Eigen::Map<Eigen::ArrayXd>(s_alpha + (c1 == 1 ? 0 : t * width),
-                                   width) +=
-            stan::math::digamma(alpha_dbl.col(t).sum()) -
-            stan::math::digamma(alpha_dbl.col(t)) + theta_log.col(t);
-      }
-    }
-  }
-  ctx.out.data[0] = lp;
-}
-
-void dirichlet_bwd(KernelCtx& ctx) {
-  const unsigned mask = density_mode(ctx).active & 3u;
-  const double* s = ctx.scratch;
-  for (int k = 0; k < 2; ++k) {
-    if (((mask >> k) & 1u) != 0 && ctx.in_adj[k].data != nullptr)
-      Eigen::Map<Eigen::ArrayXd>(ctx.in_adj[k].data, ctx.in[k].len) +=
-          ctx.out_adj * Eigen::Map<const Eigen::ArrayXd>(s, ctx.in[k].len);
-    s += ctx.in[k].len;
-  }
 }
 
 // ============================================================================
@@ -692,12 +585,5 @@ void neg_binomial_2_log_glm_fwd(KernelCtx& ctx) {
 }
 
 }  // namespace dens
-
-void register_dirichlet_kernel() {
-  Kernel dirichlet{dirichlet_fwd, dirichlet_bwd, sum_in_lens, nullptr,
-                   backward_reads_none};
-  dirichlet.derivative_mechanism = "closed form";
-  register_kernel(OP_DIRICHLET_LPDF, dirichlet);
-}
 
 }  // namespace stanli

@@ -5,6 +5,11 @@ Off by default (`-DSTANLI_AVX2_KERNELS=OFF`); the default build is unchanged.
 Linux x86-64 and ELF/GNU ld only so far. A candidate for the fast mode in
 [numerics-vs-speed](2026-10-05-numerics-vs-speed.md).
 
+Removed on 2026-12-16: no CI job built `-DSTANLI_AVX2_KERNELS=ON`, and with
+it on, 10 test executables no longer linked. The option, `isa_dispatch.cpp`,
+`STANLI_ISA` and the kernel namespace macro were deleted; the code is in Git
+history before that change. `tools/check_isa_baseline.py --map` was kept.
+
 ## What it is
 
 `matrix_fns.cpp` and `matrix_solve.cpp` (cholesky, GP covariance, multivariate

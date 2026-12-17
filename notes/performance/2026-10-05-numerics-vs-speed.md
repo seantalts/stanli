@@ -209,8 +209,10 @@ build's:
   models have such a term; 8.6x in geometric mean on them. See
   [the design and results](2026-10-06-sufficient-statistic-collapse.md) and
   `runtime/src/OPTIMIZATIONS.md`.
-- The AVX2 dense-matrix kernels are still chosen per process by
-  `STANLI_FAST_MATH=1`, in builds with `-DSTANLI_AVX2_KERNELS=ON` only.
+- The AVX2 dense-matrix kernels were chosen per process by
+  `STANLI_FAST_MATH=1`, in builds with `-DSTANLI_AVX2_KERNELS=ON` only. The
+  option was removed on 2026-12-16
+  ([AVX2 note](2026-10-05-avx2-kernel-dispatch.md)).
 - Accuracy against an 80-digit reference ([2026-10-09](2026-10-09-fast-mode-hp-accuracy.md)):
   fast mode differs from default on 156 of 344 scored corpus models, by at most
   1.6e-13 in the gate metric. Against the reference it is no less accurate than

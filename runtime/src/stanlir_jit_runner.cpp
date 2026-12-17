@@ -419,11 +419,11 @@ bool runs_loop(const Module& m) {
 
 }  // namespace
 
-// Read in every build, unlike the developer switches of debug_switch.hpp
-// (as STANLI_ISA is): generated code computes the interpreter's bits, so
-// the three switches change speed and output on stderr, not results. The
-// known exceptions are in rust/stanli_jit/README.md (the sign of a NaN, and
-// the exception type of an internal tape error).
+// Read in every build, unlike the developer switches of debug_switch.hpp:
+// generated code computes the interpreter's bits, so the three switches
+// change speed and output on stderr, not results. The known exceptions are
+// in rust/stanli_jit/README.md (the sign of a NaN, and the exception type of
+// an internal tape error).
 void JitPolicy::apply_env() {
   if (env_true(std::getenv("STANLI_DISABLE_JIT"))) mode = JitMode::Off;
   if (mode != JitMode::Off && env_true(std::getenv("STANLI_JIT_FORCE")))

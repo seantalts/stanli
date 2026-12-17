@@ -4,12 +4,9 @@
 // SPD and lower-triangular solves). The plain left solve alone needs about
 // 3.4 GB to compile under GCC -g -O2 (the CRAN flags), so its forward and
 // backward are in different files. Everything here has internal linkage
-// except the entry points in STANLI_KERNEL_ISA (kernel_isa.hpp): these files
-// are compiled twice when STANLI_AVX2_KERNELS is on.
+// except the entry points declared below.
 #ifndef STANLI_KERNELS_MATRIX_SOLVE_IMPL_HPP
 #define STANLI_KERNELS_MATRIX_SOLVE_IMPL_HPP
-
-#include "kernel_isa.hpp"
 
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
@@ -18,11 +15,9 @@
 #include <type_traits>
 
 namespace stanli {
-namespace STANLI_KERNEL_ISA {
 void mdivide_left_bwd(KernelCtx& ctx);
 void register_matrix_solve_right_kernels();
 void register_matrix_solve_spd_tri_kernels();
-}  // namespace STANLI_KERNEL_ISA
 
 namespace {
 using MatD = Eigen::MatrixXd;

@@ -999,21 +999,20 @@ DensityCallPlan density_call_plan(
     const FunctionArgumentShape& outcome = arguments[0].shape;
     const FunctionArgumentShape& probabilities = arguments[1].shape;
     const bool scalar = arguments[0].scalar;
+    // An array of outcomes runs runtime/stdlib/matrix/categorical and
+    // categorical_logit.stanfunctions, never this kernel.
     const bool valid_outcome =
-        outcome.value == FunctionArgumentKind::Integer &&
-        ((scalar && outcome.container == FunctionContainerKind::Scalar) ||
-         (!scalar && outcome.container == FunctionContainerKind::Array &&
-          function_leaf(outcome) == FunctionContainerKind::Scalar &&
-          outcome.array_depth == 1));
+        scalar && outcome.value == FunctionArgumentKind::Integer &&
+        outcome.container == FunctionContainerKind::Scalar;
     if (!valid_outcome || !arguments[0].data_only ||
         probabilities.container != FunctionContainerKind::Vector ||
         probabilities.array_depth != 0)
       throw std::invalid_argument(
-          "categorical expects data-only int or array[] int and vector");
+          "categorical expects a data-only int and a vector");
     plan.variant =
         (uint8_t)((spec.categorical_logit ? kCategoricalLogit : 0u) |
                   (arguments[1].active ? kCategoricalArgAutodiff : 0u) |
-                  (scalar ? kCategoricalScalarOutcome : 0u) |
+                  kCategoricalScalarOutcome |
                   (propto ? kCategoricalPropto : 0u));
   } else {
     // A nonnegative spec mask binds every differentiable argument as

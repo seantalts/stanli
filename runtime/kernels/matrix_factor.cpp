@@ -245,8 +245,6 @@ void ldlt_d_fwd(KernelCtx& ctx) {
 
 }  // namespace
 
-namespace STANLI_KERNEL_ISA {
-
 void register_matrix_factor_kernels() {
   register_kernel(OP_LDLT_D, Kernel{ldlt_d_fwd, nullptr, nullptr});
   register_kernel(OP_CHOLESKY, Kernel{chol_fwd, chol_bwd, nullptr, nullptr,
@@ -259,7 +257,5 @@ void register_matrix_factor_kernels() {
   register_kernel(OP_LOG_DETERMINANT, Kernel{log_det_fwd, log_det_bwd, nullptr,
                                              nullptr, backward_reads_in0_only});
 }
-
-}  // namespace STANLI_KERNEL_ISA
 
 }  // namespace stanli

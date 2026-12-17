@@ -586,13 +586,9 @@ void gp_cov_bwd(KernelCtx& ctx) {
 
 }  // namespace
 
-namespace STANLI_KERNEL_ISA {
-
 void register_matrix_gp_kernels() {
   register_kernel(OP_GP_COV,
                   Kernel{gp_cov_fwd, gp_cov_bwd, nullptr, make_gp_cov_state});
 }
-
-}  // namespace STANLI_KERNEL_ISA
 
 }  // namespace stanli
