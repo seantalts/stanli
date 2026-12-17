@@ -615,13 +615,15 @@ generated quantities { array[2] real h = half(k); }
 // vectorize_loops may turn into block kernels: the program does not grow
 // with N (a few ops differ between N = 16 and 4096, never N of them). A
 // density's call as a whole `target +=` becomes the loop that a model
-// would write, which becomes block kernels; a call inside an expression
-// runs the summing overload. Also a broadcast, and a body that branches on
-// a data element.
+// would write, which runs in blocks: either as block kernels, or as a loop
+// that the block engines run (kForBlock), which vectorize_loops keeps when
+// every op has a block form. No loop runs one trip at a time. A call inside
+// an expression runs the summing overload. Also a broadcast, and a body
+// that branches on a data element.
 void rolled_loop() {
   struct Case {
     std::string name, fns, model;
-    bool block;  // the statement form: block kernels, no For loop left
+    bool block;  // the statement form: runs in blocks, no scalar For left
   };
   const std::string sq = R"(
 functions {
@@ -658,12 +660,15 @@ functions {
       const ir::StanLirProgram& p = *cm.program.program;
       const ir::RegionId body = p.module->functions[p.ad.fwdbwd_fn].body;
       const int fors = count_ops(*p.module, body, kind(ir::OpKind::For));
+      const int block_fors = count_ops(*p.module, body, [](const ir::Op& op) {
+        return op.kind == ir::OpKind::For && (op.law & ir::kForBlock) != 0;
+      });
       const int kernels =
           count_ops(*p.module, body, kind(ir::OpKind::CallKernel));
       if (c.block)
-        expect_true(
-            what + "N=" + std::to_string(n) + ": block kernels and no For loop",
-            fors == 0 && kernels >= 1);
+        expect_true(what + "N=" + std::to_string(n) +
+                        ": runs in blocks, no scalar For loop",
+                    fors == block_fors && kernels + block_fors >= 1);
       else
         expect_true(what + "N=" + std::to_string(n) + ": a loop or kernels",
                     fors + kernels >= 1);
