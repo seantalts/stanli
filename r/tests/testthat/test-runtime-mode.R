@@ -99,3 +99,20 @@ test_that("the built-in runtime uses no file and no compiler beside one", {
     expect_true(stanli:::external_runtime_loaded())
   }
 })
+
+# The bridge, not the R namespace, remembers which file it loaded, so loading
+# the namespace again keeps the path.
+test_that("the runtime path survives loading the namespace again", {
+  skip_if_not_installed("callr")
+  skip_if_no_subprocess()
+  result <- callr::r(function() {
+    before <- stanli::stanli_runtime_info()[c("mode", "path")]
+    unloadNamespace("stanli")
+    after <- stanli::stanli_runtime_info()[c("mode", "path")]
+    list(before = before, after = after,
+         compiler = tryCatch({ stanli:::find_native_compiler(); "ok" },
+                             error = conditionMessage))
+  }, libpath = .libPaths())
+  expect_identical(result$after, result$before)
+  expect_identical(result$compiler, "ok")
+})

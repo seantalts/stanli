@@ -84,6 +84,9 @@ static const char* dl_error(void) {
   "and set STANLI_RUNTIME to it."
 
 static void* g_lib = NULL;
+/* The file g_lib was loaded from, as R passed it. It lives in C rather than
+ * in the R namespace, which can be loaded again while this library stays. */
+static char* g_lib_path = NULL;
 
 /* Which runtime the p_* pointers call. The CRAN package compiles the runtime
  * into this library (STANLI_BUILTIN_RUNTIME) and calls it directly; the
@@ -383,7 +386,11 @@ SEXP stanli_bridge_load(SEXP path) {
       return load_failed(msg);
     }
   }
-  STANLI_ENTRY_POINTS(BIND_REQUIRED, BIND_OPTIONAL)
+  STANLI_ENTRY_POINTS(BIND_REQUIRED, BIND_OPTIONAL) {
+    const char* p = CHAR(STRING_ELT(path, 0));
+    g_lib_path = malloc(strlen(p) + 1);
+    if (g_lib_path != NULL) memcpy(g_lib_path, p, strlen(p) + 1);
+  }
   g_mode = RUNTIME_EXTERNAL;
   p_capture_messages(1);
   return mkString("");
@@ -418,9 +425,10 @@ SEXP stanli_bridge_loaded(void) {
 }
 
 /* list(mode = "none", "builtin" or "external", builtin = whether this
- * library has a built-in runtime). */
+ * library has a built-in runtime, path = the file loaded in external mode,
+ * else NA). */
 SEXP stanli_bridge_info(void) {
-  const char* names[] = {"mode", "builtin", ""};
+  const char* names[] = {"mode", "builtin", "path", ""};
   SEXP out = PROTECT(mkNamed(VECSXP, names));
   SET_VECTOR_ELT(out, 0,
                  mkString(g_mode == RUNTIME_BUILTIN    ? "builtin"
@@ -431,6 +439,10 @@ SEXP stanli_bridge_info(void) {
 #else
   SET_VECTOR_ELT(out, 1, ScalarLogical(0));
 #endif
+  SET_VECTOR_ELT(out, 2,
+                 g_mode == RUNTIME_EXTERNAL && g_lib_path != NULL
+                     ? mkString(g_lib_path)
+                     : ScalarString(NA_STRING));
   UNPROTECT(1);
   return out;
 }

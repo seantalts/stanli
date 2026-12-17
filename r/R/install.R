@@ -118,10 +118,10 @@ builtin_runtime <- function() isTRUE(.Call("stanli_bridge_info")$builtin)
 stanli_runtime_info <- function() {
   failed <- tryCatch({ load_runtime(); NA_character_ },
                      error = function(e) conditionMessage(e))
-  mode <- .Call("stanli_bridge_info")$mode
+  bridge <- .Call("stanli_bridge_info")
+  mode <- bridge$mode
   list(mode = mode,
-       path = if (identical(mode, "external")) native_state$path
-              else NA_character_,
+       path = bridge$path,
        build_id = if (identical(mode, "none")) NA_character_
                   else .Call("stanli_r_build_id"),
        builtin_available = builtin_runtime(),
@@ -269,8 +269,9 @@ external_runtime_loaded <- function()
 # runtime is in use, so that nothing beside a file that was passed over, such
 # as its stanli-compile, is used either.
 runtime_file_in_use <- function() {
-  switch(.Call("stanli_bridge_info")$mode,
-         external = native_state$path,
+  bridge <- .Call("stanli_bridge_info")
+  switch(bridge$mode,
+         external = bridge$path,
          builtin = NA_character_,
          stanli_runtime_path())
 }
@@ -453,11 +454,8 @@ load_runtime <- function(path = stanli_runtime_path()) {
   if (.Call("stanli_bridge_loaded")) return(invisible(TRUE))
   builtin <- builtin_runtime()
   if (file.exists(path)) {
-    err <- .Call("stanli_bridge_load", path.expand(path))
-    if (!nzchar(err)) {
-      native_state$path <- normalizePath(path)
-      return(invisible(TRUE))
-    }
+    err <- .Call("stanli_bridge_load", normalizePath(path))
+    if (!nzchar(err)) return(invisible(TRUE))
     if (!builtin) stop("could not load the stanli runtime: ", err,
                        call. = FALSE)
     native_state$note <- paste0("could not load the stanli runtime at ", path,
