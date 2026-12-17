@@ -1227,13 +1227,18 @@ void check_parfor_team_message_queue_propagation() {
         16, &st,
         [](void* raw, size_t idx) {
           auto* s = static_cast<State*>(raw);
-          std::this_thread::sleep_for(std::chrono::milliseconds(1));
           if (std::this_thread::get_id() != s->main_id) {
             s->helper_runs.fetch_add(1, std::memory_order_relaxed);
             if (current_thread_message_queue() != s->expected_q)
               s->helper_saw_wrong_queue.store(true, std::memory_order_relaxed);
             emit_message("parfor_helper_q1_" + std::to_string(idx));
           } else {
+            // Give the helper thread up to 500 ms to wake on loaded CI runners
+            // without risking a deadlock if only one thread can run.
+            for (int w = 0;
+                 w < 500 && s->helper_runs.load(std::memory_order_relaxed) == 0;
+                 ++w)
+              std::this_thread::sleep_for(std::chrono::milliseconds(1));
             emit_message("parfor_main_q1_" + std::to_string(idx));
           }
         },
