@@ -411,7 +411,14 @@ std::vector<uint32_t> rpo(const Function& fn) {
     int ns = 0;
     if (!bd.insts.empty()) ns = fn.succs(fn.insts[bd.insts.back()], e);
     if (top.second < ns) {
-      const uint32_t s = e[top.second++].block;
+      // Of two successors, the one created later is visited first, so it
+      // comes later in the result: a loop body created before the loop's
+      // exit is laid out right after its header, and the values that the
+      // loop carries have short intervals.
+      const int k =
+          ns == 2 && e[0].block < e[1].block ? 1 - top.second : top.second;
+      ++top.second;
+      const uint32_t s = e[k].block;
       if (s < nb && !state[s]) {
         state[s] = 1;
         st.push_back({s, 0});
