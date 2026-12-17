@@ -90,6 +90,13 @@ Code::~Code() {
       std::fprintf(stderr, "cppjit-fbcount: %s op=%u calls=%llu\n",
                    s->label.c_str(), s->op,
                    (unsigned long long)s->calls.load());
+  for (const auto& c : block_counts)
+    std::fprintf(stderr,
+                 "cppjit-blockcount: op=%u entries=%llu check_fails=%llu "
+                 "blocks=%llu replays=%llu\n",
+                 c->op, (unsigned long long)c->n[0],
+                 (unsigned long long)c->n[1], (unsigned long long)c->n[2],
+                 (unsigned long long)c->n[3]);
 #endif
   for (auto& e : installs)
     for (auto& f : e->fn) mj::release(f);
@@ -178,6 +185,16 @@ Compiled compile(const Module& m,
       }
       code->has[e] = true;
       c.stats.code_bytes += code->fn[e].bytes.size();
+#ifndef STANLI_NO_STDIO
+      // The raw machine code, for llvm-objdump -D -b binary.
+      if (const char* path = debug_env("STANLI_CPP_JIT_DUMP_CODE")) {
+        const std::string name = std::string(path) + "." + std::to_string(e);
+        if (FILE* f = std::fopen(name.c_str(), "wb")) {
+          std::fwrite(code->fn[e].bytes.data(), 1, code->fn[e].bytes.size(), f);
+          std::fclose(f);
+        }
+      }
+#endif
       if (!kinds.empty()) kinds += ";";
       kinds += em.fallback_kinds();
     }

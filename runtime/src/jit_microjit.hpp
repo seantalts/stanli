@@ -175,6 +175,13 @@ struct Code {
   std::vector<uint8_t> skip;
   std::vector<int32_t> source;
   std::vector<std::unique_ptr<FallbackSlot>> slots;
+  // STANLI_CPP_JIT_COUNT (debug switch): per block loop, how often it was
+  // entered, failed its entry checks, ran a block, and replayed a block.
+  struct BlockCounts {
+    uint32_t op = 0;
+    uint64_t n[4] = {0, 0, 0, 0};
+  };
+  std::vector<std::unique_ptr<BlockCounts>> block_counts;
   std::vector<std::unique_ptr<BinRule>> bin_rules;
   std::vector<std::unique_ptr<KernelSlot>> kernels;
   std::vector<std::unique_ptr<CtxFill>> fills;

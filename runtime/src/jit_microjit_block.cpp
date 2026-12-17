@@ -150,11 +150,17 @@ struct BlockGen {
       case K::AccTernary:
       case K::AccIndex:
         return true;
-      case K::AccUnary:
       case K::AccBinary:
+        return inline_binary_pb((BinaryOp)I.sub);
+      case K::AccUnary:
         return false;
     }
     return false;
+  }
+  // The binary_pullback_of laws that lane_instr computes inline.
+  static bool inline_binary_pb(BinaryOp o) {
+    return o == BinaryOp::Add || o == BinaryOp::Sub || o == BinaryOp::Mul ||
+           o == BinaryOp::Div;
   }
   // Tiles that I reads (destinations it adds onto included).
   static void reads_of(const Instr& I, std::vector<int32_t>& r) {
@@ -409,14 +415,10 @@ struct BlockGen {
         const Value bp = b().add(e.V_, ci(e.voff(base) * 8));
         const Value ix = get(it, I.a);
         if (I.flag) {
-          // Consecutive elements from ix[0]: ix[i] >= 0, ix[i] + W <= blen
-          // on each step is the block's check.
+          // Consecutive elements from ix[0], the loop variable plus a
+          // constant: the contig check at entry proved every trip's index
+          // in bounds.
           const Value first = b().extract(ix, 0);
-          const Value bad = b().bor(
-              b().cmp(Cond::Ne, b().cmp(Cond::Ge, first, cf(0.0)), e.ci32(1)),
-              b().cmp(Cond::Gt, b().add(first, cf((double)W)),
-                      cf((double)blen)));
-          fail_if(it, bad);
           const Value at = b().f64_to_i64(first);
           set(it, I.y, b().load(Type::F64V, b().add(bp, b().shl(at, ci(3)))));
           return;
@@ -474,6 +476,45 @@ struct BlockGen {
         }
         return;
       }
+      case K::AccBinary: {
+        // binary_pullback_of: ca += pa, then cb += pb (or cb -= t for Sub).
+        const Value a = get(it, I.a), z = get(it, I.b), y = get(it, I.c),
+                    t = get(it, I.d);
+        Value pa = t, pb = t;
+        switch ((BinaryOp)I.sub) {
+          case BinaryOp::Mul:
+            pa = b().mul(t, z);
+            pb = b().mul(t, a);
+            break;
+          case BinaryOp::Div: {
+            pa = b().div(t, z);
+            if (I.law == kDivSafeGrouping) {
+              // div_partials: db = -out * (out == 0 ? u : u / b).
+              const Value sel =
+                  b().vselect(b().cmp(Cond::Eq, y, vsplat(0.0)), t, pa);
+              pb = b().mul(b().neg(y), sel);
+            } else {
+              // div_partials_replay.
+              const Value b2 = b().mul(z, z);
+              const Value squared = b().div(b().neg(b().mul(t, a)), b2);
+              const Value split = b().mul(b().neg(pa), b().div(a, z));
+              const Value ok =
+                  b().band(b().cmp(Cond::Lt, b().abs(b2), vsplat(kInf)),
+                           b().cmp(Cond::Ne, b2, vsplat(0.0)));
+              pb = b().vselect(ok, squared, split);
+            }
+            break;
+          }
+          default:
+            break;
+        }
+        if (I.da != p.sink) set(it, I.da, b().add(get(it, I.da), pa));
+        if (I.db != p.sink)
+          set(it, I.db,
+              (BinaryOp)I.sub == BinaryOp::Sub ? b().sub(get(it, I.db), pb)
+                                               : b().add(get(it, I.db), pb));
+        return;
+      }
       case K::AccTernary: {
         const bool neg_p = (I.flag & 1) != 0, neg_c = (I.flag & 2) != 0;
         const Value a = get(it, I.a), bb = get(it, I.b), t = get(it, I.c);
@@ -498,16 +539,10 @@ struct BlockGen {
         const int64_t dlen = e.L(dv);
         const Value ix = get(it, I.b);
         get(it, I.a);
-        if (I.flag) {
-          const Value first = b().extract(ix, 0);
-          const Value bad = b().bor(
-              b().cmp(Cond::Ne, b().cmp(Cond::Ge, first, cf(0.0)), e.ci32(1)),
-              b().cmp(Cond::Gt, b().add(first, cf((double)W)),
-                      cf((double)dlen)));
-          fail_if(it, bad);
-        } else {
+        // A consecutive index (the loop variable plus a constant) passed
+        // the contig check at entry.
+        if (!I.flag)
           for (int j = 0; j < W; ++j) lane_index(it, ix, j, dlen);
-        }
         return;
       }
       default:
@@ -891,6 +926,13 @@ struct BlockGen {
 
   // --- the loop -----------------------------------------------------------
   Value lo_;
+  Code::BlockCounts* counts = nullptr;
+  // Adds one to counter k of this loop (STANLI_CPP_JIT_COUNT).
+  void bump(int k) {
+    if (!counts) return;
+    const Value at = e.ptr(&counts->n[k]);
+    b().store(b().add(b().load(Type::I64, at), ci(1)), at);
+  }
 
   bool emit() {
     if (!p.ok || p.ntiles <= 0) return false;
@@ -949,6 +991,12 @@ struct BlockGen {
     mj::Block full_head, tail;
     std::vector<uint32_t> rem_pre;
 
+    if (e.count_fb_) {
+      e.code_.block_counts.push_back(std::make_unique<Code::BlockCounts>());
+      counts = e.code_.block_counts.back().get();
+      counts->op = oi.v;
+    }
+    bump(0);
     if (!blocked) {
       b().br(rep, {lo, b().add(lo, tripc), e.ci32(0)});
     } else {
@@ -981,6 +1029,7 @@ struct BlockGen {
       const mj::Block setup = e.block(), rep_pre = e.block();
       b().br_cond(ok, setup, {}, rep_pre, {});
       b().set_block(rep_pre);
+      bump(1);
       e.env_.clear();
       rem_pre = e.remaining_;
       e.plain_loop(op, depth, lo, b().add(lo, tripc));
@@ -1030,6 +1079,7 @@ struct BlockGen {
         const Value s = b().param(tiles, 0), n = b().param(tiles, 1),
                     then = b().param(tiles, 2);
         const mj::Block fail = e.block({}, true);
+        bump(2);
         emit_tiles(s, n, fail);
         if (!e.err_.empty()) return true;
         if (chunk) {
@@ -1055,6 +1105,7 @@ struct BlockGen {
         b().br(tail, {next});
         // A lane failed: the block's trips run as the plain loop.
         b().set_block(fail);
+        bump(3);
         b().br(rep, {b().add(lo, s), b().add(b().add(lo, s), n), then});
       }
       b().set_block(tail);
@@ -1116,8 +1167,24 @@ struct BlockGen {
       for (int j = 1; j < W; ++j) v = b().insert(v, cf((double)j), j);
       lane_iota = v;
     }
+    // Fused runs read an invariant as a scalar; its tile is filled only
+    // for a call, a hoisted instruction or the commit.
+    std::vector<uint8_t> in_mem((size_t)(p.ntiles + n_sh), 0);
+    std::vector<int32_t> r;
+    for (size_t k = 0; k < p.code.size(); ++k) {
+      if (runs[(size_t)run_of[k]].fused) continue;
+      reads_of(p.code[k], r);
+      for (int32_t t : r) in_mem[(size_t)t] = 1;
+    }
+    for (const Instr& I : p.hoisted) {
+      reads_of(I, r);
+      for (int32_t t : r) in_mem[(size_t)t] = 1;
+    }
+    for (size_t t = 0; t < in_mem.size(); ++t)
+      if (always_store[t]) in_mem[t] = 1;
     const auto fill = [&](int32_t t, Value x) {
       inv[t] = x;
+      if (!in_mem[(size_t)t]) return;
       const Value xv = b().splat(x);
       const Value base = tile_addr(t);
       for (int64_t l = 0; l < blk::kTile; l += W)
