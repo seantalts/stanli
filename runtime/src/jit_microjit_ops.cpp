@@ -1159,9 +1159,15 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
   };
   // The fast path calls the site's entry with the op's own context, which
   // h_fill_ctxs filled; only the output adjoints and the scratch change
-  // from call to call. A site with run-time lengths, or a compensated call,
-  // goes through h_kernel, which sets up the context on every call.
-  const bool fast = fill_ != nullptr && !site.dyn_lengths && k.n_fold == 0;
+  // from call to call. A site with run-time lengths, a compensated call, or
+  // scratch in a call other than a saving forward or a popping backward
+  // (the pairs that lowering emits for scratch), goes through h_kernel,
+  // which sets up the context on every call.
+  const bool scratch_ok = k.scratch_len == 0 ||
+                          op.sub == (uint16_t)KernelCall::ForwardSaveScratch ||
+                          op.sub == (uint16_t)KernelCall::BackwardPop;
+  const bool fast =
+      fill_ != nullptr && !site.dyn_lengths && k.n_fold == 0 && scratch_ok;
   if (!fast) {
     const Value rc =
         b().call((const void*)&h_kernel, kSigFrameSlot, {F_, ptr(ks.get())});
@@ -1196,12 +1202,10 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
   const int32_t scratch_at = (int32_t)offsetof(KernelCtx, scratch);
   const int64_t len = k.scratch_len;
   if (len > 0 && backward) {
-    // kernel_call's pop or read: the scratch block sits below the tape
-    // position, with its alignment pad as a double on top. Too short a
-    // tape takes h_kernel, which raises the interpreter's error.
-    const int64_t key = op.sub == (uint16_t)KernelCall::BackwardRead
-                            ? kKeyTapeCur
-                            : kKeyTapeTop;
+    // kernel_call's pop: the scratch block sits below the tape top, with
+    // its alignment pad as a double on top. Too short a tape takes
+    // h_kernel, which raises the interpreter's error.
+    const int64_t key = kKeyTapeTop;
     const Value pos = getk(key);
     const mj::Block slow = block({}, true), cont = block();
     b().br_cond(b().cmp(Cond::Lt, pos, ci(len + 1)), slow, {}, cont, {});

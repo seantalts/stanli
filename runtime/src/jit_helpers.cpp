@@ -741,7 +741,7 @@ int32_t kernel_call(IrFrame* f, const KernelSlot* s) noexcept {
 
 // Stores the fields of each fast-path kernel call's own context that stay
 // the same from call to call, as h_kernel stores them. The per-call code
-// stores the output adjoints; the scratch stays null.
+// stores the output adjoints and the scratch.
 int32_t h_fill_ctxs(IrFrame* f, const CtxFill* c) noexcept {
   if (f->n_ctxs < c->need) {
     try {
