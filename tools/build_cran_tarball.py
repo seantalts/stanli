@@ -86,13 +86,15 @@ KNOWN_UNSTAGED_INCLUDES = {
 LINKING_TO = ["BH", "RcppEigen", "RcppParallel", "StanHeaders"]
 # Minimum versions. RcppParallel 6.2.0 is the first release that ships oneTBB
 # on every platform (Windows included), which is what -DTBB_INTERFACE_NEW
-# assumes. StanHeaders 2.32.0 is the first with SUNDIALS 6.1.1, the version
-# that the pinned Stan Math is written against.
+# assumes. StanHeaders 2.32.5, the oldest 2.32 release on CRAN, has SUNDIALS
+# 6.1.1, the version that the pinned Stan Math is written against; 2.26.28,
+# the release before it, has SUNDIALS 5.6.1. The runtime builds against
+# RcppEigen 0.3.4 (Eigen 3.4) and 0.5 (Eigen 5).
 DEPENDENCY_VERSIONS = {
     "BH": ">= 1.87.0-1",
     "RcppEigen": ">= 0.3.4.0.0",
     "RcppParallel": ">= 6.2.0",
-    "StanHeaders": ">= 2.32.0",
+    "StanHeaders": ">= 2.32.5",
 }
 
 # Preprocessor flags for every source. They mirror the CMake build with
