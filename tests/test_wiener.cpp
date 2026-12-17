@@ -999,16 +999,27 @@ static std::vector<WienerCase> wiener_cases() {
   }
   cases.push_back(
       {WienerKind::Lpdf, {0.9, 1.6, 0.25, 0.4, -1.2, 0.6, 0, 0}, 1e-5});
+  // Seven-parameter densities that take the fixed cubature.
+  cases.push_back(
+      {WienerKind::Lpdf, {1.0, 1.2, 0.2, 0.45, 0.3, 0.7, 0.2, 0.1}, 1e-5});
+  cases.push_back(
+      {WienerKind::Lpdf, {0.62, 1.1, 0.3, 0.55, 2.1, 0, 0.3, 0.29}, 1e-4});
   return cases;
 }
 
 // Each lane against Stan Math on the tape, bitwise: the value and every
-// partial, and with one argument active, its partial alone.
+// partial, and with one argument active, its partial alone. The
+// seven-parameter density with sw or st0 takes the fixed cubature, not Stan
+// Math's; test_full_lane covers its accuracy and test_other_kernels the
+// kernel's use of it.
 static void test_other_lanes() {
   const auto cases = wiener_cases();
   for (size_t c = 0; c < cases.size(); ++c) {
     const WienerCase& wc = cases[c];
     const int nargs = (int)wc.x.size();
+    if (wc.kind == stanli::WienerKind::Lpdf && nargs == 8 &&
+        (wc.x[w::kSw] != 0 || wc.x[w::kSt0] != 0))
+      continue;
     const std::string tag = "lane case " + std::to_string(c);
     // The kernel starts each lane's partials at zero; the tape adds each
     // partial to a zero adjoint, so -0 comes back as +0.
@@ -1084,9 +1095,24 @@ static void test_other_kernels() {
                               " nargs " + std::to_string(call.nargs) +
                               " active " + std::to_string(active);
       // The seven-parameter lpdf takes the fixed cubature, not Stan
-      // Math's: test_full_lane covers its accuracy.
+      // Math's: test_full_lane covers its accuracy. Here the kernel must
+      // give each lane's result bitwise, with the reduced lanes summed
+      // apart from the others.
       if (call.kind == WienerKind::Lpdf && call.nargs == 8) {
-        expect_true(tag + " value", std::fabs(r.value - lp.val()) <= 1e-5);
+        expect_true(tag + " value near Stan Math",
+                    std::fabs(r.value - lp.val()) <= 1e-5);
+        double reduced = 0, rest = 0;
+        for (int i = 0; i < n; ++i) {
+          double g[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+          const double* x = lanes[i].data();
+          const double li = lane_of(call.kind, 8, x, precision, active, g);
+          (x[w::kSw] == 0 && x[w::kSt0] == 0 ? reduced : rest) += li;
+          for (int k = 0; k < 8; ++k)
+            expect_eq(tag + " lane partial " + std::to_string(k) + "." +
+                          std::to_string(i),
+                      r.grad[k * n + i] + 0.0, g[k] + 0.0);
+        }
+        expect_eq(tag + " value", r.value, reduced + rest);
         continue;
       }
       expect_eq(tag + " value", r.value, lp.val());
