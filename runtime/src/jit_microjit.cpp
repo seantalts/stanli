@@ -1103,6 +1103,21 @@ Value Emitter::truth(ValueId v) {
   return b().cmp(mj::Cond::Ne, get(v), cf(0.0));  // NaN is true
 }
 
+Value Emitter::truth01(ValueId v) {
+  Value i;
+  if (!get_exact_int(v, 0, &i))
+    return b().cmp(mj::Cond::Ne, get(v), cf(0.0));  // NaN is true
+  // A scalar compare, or And/Or of such, is already 0 or 1.
+  const mj::Function& f = b().fn();
+  const std::function<bool(uint32_t, int)> flag = [&](uint32_t id, int d) {
+    const mj::Inst& in = f.insts[id];
+    if (in.op == mj::Op::Cmp) return true;
+    return d > 0 && (in.op == mj::Op::And || in.op == mj::Op::Or) &&
+           flag(in.a, d - 1) && flag(in.b, d - 1);
+  };
+  return flag(i.id, 3) ? i : b().cmp(mj::Cond::Ne, i, ci32(0));
+}
+
 void Emitter::copy_values(const ValueId* src, const ValueId* dst, size_t n) {
   for (size_t k = 0; k < n; ++k) {
     const int64_t len = L(dst[k]);

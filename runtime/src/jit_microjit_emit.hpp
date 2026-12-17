@@ -394,6 +394,8 @@ class Emitter {
   bool region_has_loop(RegionId r) const;
   // The i32 truth of scalar v: a Cmp's own result when known, else v != 0.
   mj::Value truth(ValueId v);
+  // v != 0 as an i32 that is 0 or 1 (NaN is true).
+  mj::Value truth01(ValueId v);
   // a*b + c as the VM computes a contracted multiply-add (contracted_fma):
   // one rounding where the host fuses, two where it cannot.
   mj::Value contracted(mj::Value a, mj::Value b, mj::Value c);

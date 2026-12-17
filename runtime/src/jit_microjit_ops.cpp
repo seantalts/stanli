@@ -351,8 +351,8 @@ bool Emitter::lower_binary(const Op& op) {
     case BinaryOp::And:
     case BinaryOp::Or: {
       if (n != 1) return false;
-      const Value x = b().cmp(Cond::Ne, get(in(op, 0)), cf(0.0));
-      const Value z = b().cmp(Cond::Ne, get(in(op, 1)), cf(0.0));
+      // truth() reuses the i32 of an operand that is an exact 0 or 1 int.
+      const Value x = truth01(in(op, 0)), z = truth01(in(op, 1));
       const Value w = bop == BinaryOp::And ? b().band(x, z) : b().bor(x, z);
       put(out(op), 0, b().i32_to_f64(w), w, true);
       return true;
