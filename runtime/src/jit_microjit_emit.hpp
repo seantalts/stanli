@@ -348,9 +348,13 @@ class Emitter {
   mj::Block branch_cold(mj::Value bad);
   // Emits the fast path; a slow path runs the op through the interpreter,
   // which raises the op's error (or, should it succeed, writes the op's
-  // outputs, which the join then reads back).
+  // outputs, which the join then reads back). With `raises`, the fast path
+  // takes every input that the interpreter accepts (index_of is exactly
+  // checked_index), so the slow path always fails: it exits, and the fast
+  // path continues without a join. FORCE_SLOW keeps the join.
   void with_slow_path(OpId oi, const Op& op, int depth,
-                      const std::function<void(mj::Block slow)>& fast);
+                      const std::function<void(mj::Block slow)>& fast,
+                      bool raises = false);
 
   // Compensated addition (fold_add in stanlir_block_prog.hpp): returns the
   // new (c, e) for c + x.

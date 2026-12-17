@@ -449,9 +449,22 @@ Value Emitter::index_of(ValueId v, int64_t size, mj::Block slow) {
 }
 
 void Emitter::with_slow_path(OpId oi, const Op& op, int depth,
-                             const std::function<void(mj::Block)>& fast) {
+                             const std::function<void(mj::Block)>& fast,
+                             bool raises) {
   const mj::Block slow = block({}, true);
   Env before = env_;
+  if (raises && !force_slow_) {
+    fast(slow);
+    const mj::Block cont = b().current();
+    Env fast_env = std::move(env_);
+    b().set_block(slow);
+    env_ = std::move(before);
+    fallback(oi, op, depth, false, true);
+    fail_now();
+    b().set_block(cont);
+    env_ = std::move(fast_env);
+    return;
+  }
   if (force_slow_) {
     // A flag read at run time, so that the optimizer keeps the fast arm.
     static const int32_t kTrue = 1;
@@ -501,11 +514,14 @@ bool Emitter::lower_extract(OpId oi, const Op& op, int depth) {
     return true;
   }
   flush_range(voff(x), voff(x) + size);
-  with_slow_path(oi, op, depth, [&](mj::Block slow) {
-    const Value idx = index_of(in(op, 1), size, slow);
-    const Value base = b().add(V_, ci(voff(x) * 8));
-    put(out(op), 0, b().load_idx(Type::F64, base, idx, 3));
-  });
+  with_slow_path(
+      oi, op, depth,
+      [&](mj::Block slow) {
+        const Value idx = index_of(in(op, 1), size, slow);
+        const Value base = b().add(V_, ci(voff(x) * 8));
+        put(out(op), 0, b().load_idx(Type::F64, base, idx, 3));
+      },
+      true);
   return true;
 }
 
@@ -557,27 +573,31 @@ bool Emitter::lower_insert(OpId oi, const Op& op, int depth) {
   }
   flush_range(voff(x), voff(x) + size);
   flush_range(voff(y), voff(y) + size);
-  with_slow_path(oi, op, depth, [&](mj::Block slow) {
-    const Value at = index_of(idx, size, slow);
-    const Value rv = get(v);
-    if (voff(y) != voff(x)) {
-      if (size <= kMaxUnroll) {
-        for (int64_t k = 0; k < size; ++k) {
-          const Value e = b().load(Type::F64, V_, (int32_t)((voff(x) + k) * 8));
-          b().store(e, V_, (int32_t)((voff(y) + k) * 8));
+  with_slow_path(
+      oi, op, depth,
+      [&](mj::Block slow) {
+        const Value at = index_of(idx, size, slow);
+        const Value rv = get(v);
+        if (voff(y) != voff(x)) {
+          if (size <= kMaxUnroll) {
+            for (int64_t k = 0; k < size; ++k) {
+              const Value e =
+                  b().load(Type::F64, V_, (int32_t)((voff(x) + k) * 8));
+              b().store(e, V_, (int32_t)((voff(y) + k) * 8));
+            }
+          } else {
+            const Value d = b().add(V_, ci(voff(y) * 8));
+            const Value s = b().add(V_, ci(voff(x) * 8));
+            call_pure((const void*)&h_copy,
+                      Sig{Type::Void, {Type::I64, Type::I64, Type::I64}},
+                      {d, s, ci(size)});
+          }
         }
-      } else {
-        const Value d = b().add(V_, ci(voff(y) * 8));
-        const Value s = b().add(V_, ci(voff(x) * 8));
-        call_pure((const void*)&h_copy,
-                  Sig{Type::Void, {Type::I64, Type::I64, Type::I64}},
-                  {d, s, ci(size)});
-      }
-    }
-    forget_range(voff(y), voff(y) + size);
-    const Value base = b().add(V_, ci(voff(y) * 8));
-    b().store_idx(rv, base, at, 3);
-  });
+        forget_range(voff(y), voff(y) + size);
+        const Value base = b().add(V_, ci(voff(y) * 8));
+        b().store_idx(rv, base, at, 3);
+      },
+      true);
   return true;
 }
 
@@ -931,9 +951,10 @@ bool Emitter::lower_adj_indexed(OpId oi, const Op& op, int depth) {
       indexed(ctr);
       return true;
     }
-    with_slow_path(oi, op, depth, [&](mj::Block slow) {
-      indexed(index_of(in(op, 2), size, slow));
-    });
+    with_slow_path(
+        oi, op, depth,
+        [&](mj::Block slow) { indexed(index_of(in(op, 2), size, slow)); },
+        true);
     return true;
   }
   // cv[0] += cx[at]; cx[at] = 0 (flat_index with one scalar index)
@@ -952,15 +973,18 @@ bool Emitter::lower_adj_indexed(OpId oi, const Op& op, int depth) {
     last_adj_ = LastAdj{};
     return true;
   }
-  with_slow_path(oi, op, depth, [&](mj::Block slow) {
-    const Value at = index_of(in(op, 2), size, slow);
-    const Value base = adj_addr(coff(xp) * 8);
-    const Value cx = b().load_idx(Type::F64, base, at, 3);
-    const Value cv = b().add(load_adj(coff(d) * 8), cx);
-    store_adj(coff(d) * 8, cv);
-    b().store_idx(cf(0.0), base, at, 3);  // cx[at] = +0.0
-    last_adj_ = LastAdj{};
-  });
+  with_slow_path(
+      oi, op, depth,
+      [&](mj::Block slow) {
+        const Value at = index_of(in(op, 2), size, slow);
+        const Value base = adj_addr(coff(xp) * 8);
+        const Value cx = b().load_idx(Type::F64, base, at, 3);
+        const Value cv = b().add(load_adj(coff(d) * 8), cx);
+        store_adj(coff(d) * 8, cv);
+        b().store_idx(cf(0.0), base, at, 3);  // cx[at] = +0.0
+        last_adj_ = LastAdj{};
+      },
+      true);
   return true;
 }
 
