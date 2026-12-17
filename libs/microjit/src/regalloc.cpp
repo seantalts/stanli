@@ -55,9 +55,49 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   }
   const size_t nv = fn.insts.size(), nb = fn.blocks.size();
   out = Allocation();
-  out.order = rpo(fn);
-  const std::vector<uint32_t>& order = out.order;
-  const std::vector<uint32_t> idom = dominators(fn, order);
+  const std::vector<uint32_t> rpo_order = rpo(fn);
+  const std::vector<uint32_t> idom = dominators(fn, rpo_order);
+
+  // Cold blocks (BlockData::cold, and blocks that only cold blocks reach)
+  // are emitted after the hot ones. For allocation each sits right after
+  // its nearest hot dominator: a branch to it leaves every register as it
+  // was at that block's end, so intervals that run into it stay short.
+  std::vector<uint8_t> cold(nb, 0);
+  {
+    std::vector<std::vector<uint32_t>> pr(nb);
+    std::vector<uint8_t> seen(nb, 0);
+    for (uint32_t b : rpo_order) {
+      Function::Edge e[2];
+      const int ns = fn.succs(fn.insts[fn.blocks[b].insts.back()], e);
+      for (int k = 0; k < ns; ++k) pr[e[k].block].push_back(b);
+    }
+    for (uint32_t b : rpo_order) {
+      seen[b] = 1;
+      if (b == 0) continue;
+      bool all_cold = !pr[b].empty();
+      for (uint32_t p : pr[b]) all_cold &= seen[p] && cold[p];
+      cold[b] = fn.blocks[b].cold || all_cold;
+    }
+  }
+  std::vector<uint32_t> order;  // allocation positions
+  {
+    std::vector<std::vector<uint32_t>> owned(nb);
+    for (uint32_t b : rpo_order) {
+      if (!cold[b]) continue;
+      uint32_t h = idom[b];
+      while (h != kNone && cold[h] && idom[h] != h) h = idom[h];
+      owned[h == kNone ? 0 : h].push_back(b);
+    }
+    for (uint32_t b : rpo_order) {
+      if (cold[b]) continue;
+      order.push_back(b);
+      for (uint32_t c : owned[b]) order.push_back(c);
+    }
+    for (uint32_t b : rpo_order)  // emission: hot blocks, then cold ones
+      if (!cold[b]) out.order.push_back(b);
+    for (uint32_t b : order)
+      if (cold[b]) out.order.push_back(b);
+  }
 
   // Predecessors and loop depth (natural loops of back edges).
   std::vector<std::vector<uint32_t>> preds(nb);
@@ -157,7 +197,7 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   std::vector<int32_t> start(nv, -1), end(nv, -1);
   std::vector<double> weight(nv, 0.0);
   auto freq = [&](uint32_t b) {
-    double f = 1.0;
+    double f = cold[b] ? 1.0 / 64 : 1.0;
     for (int i = 0; i < depth[b] && i < 6; ++i) f *= 8.0;
     return f;
   };

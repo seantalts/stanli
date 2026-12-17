@@ -714,6 +714,62 @@ void test_pressure_loops() {
   });
 }
 
+// Cold blocks: slow paths that rejoin the hot code, inside a loop and with
+// many values live across them, a cold block that only cold blocks reach,
+// and a cold exit. They are laid out after the hot code, with their
+// allocation next to the block that branches to them.
+void test_cold_blocks() {
+  for (int W : {2, 4})
+    check_ms(
+        "cold slow paths W=" + std::to_string(W),
+        [](Builder& b, bool ms) {
+          std::vector<Value> live;
+          for (int i = 0; i < 20; ++i) live.push_back(ld(b, Type::F64, i));
+          Value vv = ld(b, Type::F64V, 1);
+          Block head = b.block({Type::I64, Type::F64}), body = b.block(),
+                slow = b.block(), slow2 = b.block(),
+                join = b.block({Type::F64}), done = b.block();
+          b.set_cold(slow);
+          b.br(head, {b.ci64(0), b.cf64(0)});
+          b.set_block(head);
+          Value k = b.param(head, 0), acc = b.param(head, 1);
+          b.br_cond(b.cmp(Cond::Lt, k, b.ci64(6)), body, {}, done, {});
+          b.set_block(body);
+          Value x = b.load_idx(Type::F64, b.arg(0), k, 3);
+          // Slow when x < 0: a helper call that clobbers every caller-saved
+          // register, then (only cold blocks reach slow2) one more.
+          b.br_cond(b.cmp(Cond::Lt, x, b.cf64(0)), slow, {}, join,
+                    {b.mul(x, live[(size_t)(0)])});
+          b.set_block(slow);
+          Value c = call_h(b, ms, 7, {x});
+          b.br(slow2);
+          b.set_block(slow2);
+          b.br(join, {b.add(c, call_h(b, ms, 0, {x, live[1]}))});
+          b.set_block(join);
+          Value t = b.add(acc, b.param(join, 0));
+          b.br(head, {b.add(k, b.ci64(1)), t});
+          b.set_block(done);
+          Value s = acc;
+          for (Value v : live) s = b.add(s, v);
+          st(b, s, 0);
+          st(b, b.add(vv, b.splat(acc)), 1);
+          b.ret();
+        },
+        Type::Void, W);
+  check("cold return", [](Builder& b) {
+    Block bad = b.block(), ok = b.block();
+    b.set_cold(bad);
+    Value x = ld(b, Type::F64, 3);
+    b.br_cond(b.cmp(Cond::Gt, x, b.cf64(0)), bad, {}, ok, {});
+    b.set_block(bad);
+    st(b, b.sqrt(x), 0);
+    b.ret();
+    b.set_block(ok);
+    st(b, b.neg(x), 0);
+    b.ret();
+  });
+}
+
 void test_wide_args() {
   Rng r(5);
   const std::vector<uint64_t> extra = wide_args(r);
@@ -1069,6 +1125,7 @@ int main() {
   test_memory();
   test_calls();
   test_pressure_loops();
+  test_cold_blocks();
   test_wide_args();
   test_large_frames();
   std::printf("microjit unit: %d cases, %d native runs on", g_cases, g_runs);

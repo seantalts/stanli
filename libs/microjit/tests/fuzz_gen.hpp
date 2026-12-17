@@ -633,6 +633,10 @@ class FuzzGen {
     const std::vector<Type> at =
         r_.coin(30) ? merge_types() : std::vector<Type>{};
     Block bt = b_.block(at), bf = b_.block(at), bm = b_.block(mt);
+    // Cold arms are laid out after the hot code (and so is the merge when
+    // both are cold).
+    if (r_.coin(25)) b_.set_cold(bt);
+    if (r_.coin(15)) b_.set_cold(bf);
     b_.br_cond(c, bt, picks(at), bf, picks(at));
     std::vector<Value> saved[kNumTypes];
     for (int i = 0; i < kNumTypes; ++i) saved[i] = pool_[i];
@@ -660,6 +664,8 @@ class FuzzGen {
     Block exit = b_.block(ct);
     if (top_tested) {
       Block head = b_.block(ht), body = b_.block();
+      if (r_.coin(10)) b_.set_cold(body);
+      if (r_.coin(10)) b_.set_cold(exit);
       b_.br(head, init);
       b_.set_block(head);
       Value i = b_.param(head, 0);

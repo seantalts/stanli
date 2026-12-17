@@ -1,7 +1,11 @@
 // Linear-scan register allocation shared by both backends (internal).
 //
-// Blocks are laid out in reverse post-order and every instruction gets an
-// even position. A value lives in one place for its whole life: a
+// Blocks are laid out in reverse post-order, except that cold blocks
+// (BlockData::cold, and blocks that only cold blocks reach) go after all
+// the others. Every instruction gets an even position, in reverse
+// post-order with each cold block placed right after its nearest hot
+// dominator, so that a slow path does not lengthen the intervals of the
+// hot code that it skips. A value lives in one place for its whole life: a
 // register, or a stack slot (spilled). Its interval is the hull of the
 // positions where it is live (block liveness, so a value used inside a
 // loop stays allocated around the whole loop). An instruction may write
@@ -55,7 +59,7 @@ struct Loc {
 };
 
 struct Allocation {
-  std::vector<uint32_t> order;  // block layout
+  std::vector<uint32_t> order;  // block layout (emission order)
   std::vector<Loc> loc;         // per value
   std::vector<int32_t>
       save_slot;  // per value: sp offset when saved around calls, else -1

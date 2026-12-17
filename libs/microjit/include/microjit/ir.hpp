@@ -48,20 +48,54 @@ inline bool is_int_scalar(Type t) { return t == Type::I32 || t == Type::I64; }
 inline int reg_class(Type t) { return is_int_scalar(t) ? 0 : 1; }
 const char* type_name(Type t);
 
-// clang-format off
-#define MICROJIT_OPS(X)                                                        \
-  X(Param)                                                                     \
-  X(ConstI32)                                                                  \
-  X(ConstI64)                                                                  \
-  X(ConstF64)                                                                  \
-  X(Add) X(Sub) X(Mul) X(Div) X(And) X(Or) X(Xor) X(Shl) X(Lshr) X(Ashr)       \
-      X(Neg) X(Abs) X(Sqrt) X(Floor) X(Ceil) X(Trunc) X(Round) X(RoundEven)    \
-          X(Fma) X(Cmp) X(Select) X(Bitcast) X(Sext) X(Zext) X(Narrow)         \
-              X(I32ToF64) X(I64ToF64) X(F64ToI32) X(F64ToI64) X(Load) X(Store) \
-                  X(Alloca) X(Call) X(Vsplat) X(Vextract) X(Vinsert)           \
-                      X(Vselect) X(Vhadd) X(Vany) X(Vall) X(Br) X(BrCond)      \
-                          X(Ret)
-// clang-format on
+#define MICROJIT_OPS(X) \
+  X(Param)              \
+  X(ConstI32)           \
+  X(ConstI64)           \
+  X(ConstF64)           \
+  X(Add)                \
+  X(Sub)                \
+  X(Mul)                \
+  X(Div)                \
+  X(And)                \
+  X(Or)                 \
+  X(Xor)                \
+  X(Shl)                \
+  X(Lshr)               \
+  X(Ashr)               \
+  X(Neg)                \
+  X(Abs)                \
+  X(Sqrt)               \
+  X(Floor)              \
+  X(Ceil)               \
+  X(Trunc)              \
+  X(Round)              \
+  X(RoundEven)          \
+  X(Fma)                \
+  X(Cmp)                \
+  X(Select)             \
+  X(Bitcast)            \
+  X(Sext)               \
+  X(Zext)               \
+  X(Narrow)             \
+  X(I32ToF64)           \
+  X(I64ToF64)           \
+  X(F64ToI32)           \
+  X(F64ToI64)           \
+  X(Load)               \
+  X(Store)              \
+  X(Alloca)             \
+  X(Call)               \
+  X(Vsplat)             \
+  X(Vextract)           \
+  X(Vinsert)            \
+  X(Vselect)            \
+  X(Vhadd)              \
+  X(Vany)               \
+  X(Vall)               \
+  X(Br)                 \
+  X(BrCond)             \
+  X(Ret)
 
 enum class Op : uint8_t {
 #define MICROJIT_ENUM(n) n,
@@ -141,6 +175,8 @@ struct Sig {
 struct BlockData {
   std::vector<uint32_t> params;  // value ids (Param insts)
   std::vector<uint32_t> insts;   // in order; the last is the terminator
+  // A rarely run block (a slow path): laid out after the other blocks.
+  bool cold = false;
 };
 
 struct Function {
@@ -289,6 +325,8 @@ class Builder {
     return Value{f_.blocks[b.id].params[(size_t)i]};
   }
   void set_block(Block b) { cur_ = b.id; }
+  // Marks b as rarely run (BlockData::cold).
+  void set_cold(Block b) { f_.blocks[b.id].cold = true; }
   Block current() const { return Block{cur_}; }
 
   Value ci32(int32_t v);
