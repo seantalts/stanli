@@ -24,7 +24,7 @@ const char* op_name(Op op) {
 const char* cond_name(Cond c) {
   static const char* const n[] = {"eq",  "ne",  "lt",  "le",  "gt",  "ge",
                                   "ult", "ule", "ugt", "uge", "ord", "uno"};
-  return n[(int)c];
+  return (int)c <= (int)Cond::Uno ? n[(int)c] : "?";
 }
 
 bool op_legal(Op op, Type t, Type src) {
