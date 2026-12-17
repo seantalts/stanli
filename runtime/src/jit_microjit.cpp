@@ -250,6 +250,12 @@ const ExecMem* Code::current() const noexcept {
         return nullptr;
       }
       fresh->epoch = fresh->fn[k].epoch;
+#ifndef STANLI_NO_STDIO
+      // Where the code of STANLI_CPP_JIT_DUMP_CODE runs (for perf samples).
+      if (debug_env("STANLI_CPP_JIT_DUMP_CODE"))
+        std::fprintf(stderr, "cpp_jit entry %d at %p, %zu bytes\n", k,
+                     fresh->fn[k].mem, fn[k].bytes.size());
+#endif
     }
     // Without a Jacobian entry the runner computes Jacobians itself.
     mj::Code jc;
