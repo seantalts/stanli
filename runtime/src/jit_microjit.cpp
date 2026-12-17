@@ -320,11 +320,17 @@ Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
     c.stats.target =
         std::string(target.name()) + "/W" + std::to_string(target.f64_lanes());
     const bool dump = debug_env("STANLI_CPP_JIT_DUMP_IR") != nullptr;
+    const bool print_times = debug_env("STANLI_CPP_JIT_TIMES") != nullptr;
     for (int e = 0; e < STANLI_SLR1_ENTRY_COUNT; ++e) {
       if (want[e] == kNone) continue;
+      const auto tb = std::chrono::steady_clock::now();
       Emitter em(m, want[e], *code, c.stats, skip, fo, target);
       mj::Function fn;
-      if (!em.build(fn)) {
+      const bool built = em.build(fn);
+      const double build_us = std::chrono::duration<double, std::micro>(
+                                  std::chrono::steady_clock::now() - tb)
+                                  .count();
+      if (!built) {
         c.error = "emit: " + em.error();
         return c;
       }
@@ -343,6 +349,12 @@ Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
       code->has[e] = true;
       c.stats.code_bytes += code->fn[e].bytes.size();
 #ifndef STANLI_NO_STDIO
+      if (print_times)
+        std::fprintf(stderr,
+                     "cpp_jit entry %d: %zu insts, %zu blocks; us: build %.0f "
+                     "verify %.0f opt %.0f regalloc %.0f emit %.0f\n",
+                     e, fn.insts.size(), fn.blocks.size(), build_us,
+                     times.verify, times.opt, times.regalloc, times.emit);
       // The raw machine code, for llvm-objdump -D -b binary.
       if (const char* path = debug_env("STANLI_CPP_JIT_DUMP_CODE")) {
         const std::string name = std::string(path) + "." + std::to_string(e);
