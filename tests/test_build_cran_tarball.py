@@ -126,6 +126,10 @@ class DescriptionTest(unittest.TestCase):
     def test_rewrite(self):
         fields = dict(cran.read_dcf(cran.cran_description(DESCRIPTION)))
         self.assertIn("RcppParallel (>= 6.2.0)", fields["Imports"])
+        # Imported for StanHeaders.dll, which holds SUNDIALS on Windows.
+        self.assertIn("StanHeaders (>= 2.32.5)", fields["Imports"])
+        for package in ("RcppParallel", "StanHeaders"):
+            self.assertIn(f"importFrom({package}, ", cran.NAMESPACE_IMPORTS)
         self.assertIn("QuickJSR (>= 1.8.1)", fields["Imports"])
         for package in cran.LINKING_TO:
             self.assertIn(package, fields["LinkingTo"])
@@ -133,6 +137,13 @@ class DescriptionTest(unittest.TestCase):
         self.assertTrue(fields["Authors@R"].startswith("c(person(\"Sean\""))
         self.assertIn('"Stan Development Team", role = "cph"',
                       fields["Authors@R"])
+        self.assertIn('person("Gael", "Guennebaud", role = "cph"',
+                      fields["Authors@R"])
+        self.assertIn('person("Benoit", "Jacob", role = "cph"',
+                      fields["Authors@R"])
+        self.assertNotIn("Eigen authors", fields["Authors@R"])
+        self.assertIn("inst/COPYRIGHTS", fields["Copyright"])
+        self.assertEqual(fields["License"], "BSD_3_clause + file LICENSE")
         self.assertEqual(fields["Version"], "0.37.0")
         description = fields["Description"]
         self.assertIn("compiled into the package", description)
@@ -217,6 +228,49 @@ class MakevarsTest(unittest.TestCase):
         self.assertEqual(cran.lint_makevars(text), [])
 
 
+class EigenCopyrightTest(unittest.TestCase):
+    def test_reads_the_holders_of_each_notice_form(self):
+        text = ("// Copyright (C) 2008-2014 Gael Guennebaud <g@x.org>\n"
+                "// Copyright (C) 2009 Mark Borgerding mark a borgerding net\n"
+                "/* Copyright 2017 The TensorFlow Authors. All Rights "
+                "Reserved.\n"
+                " * Copyright (c) 1994 by Xerox Corporation.  All rights "
+                "reserved.\n"
+                "// Copyright (C) 2015 Juraj Oršulić, University of Zagreb\n"
+                "// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS\n")
+        self.assertEqual(cran.eigen_copyright_holders(text), {
+            "Gael Guennebaud", "Mark Borgerding", "The TensorFlow Authors",
+            "Xerox Corporation", "Juraj Oršulić"})
+
+    def test_unlisted_ignores_case_accents_and_spacing(self):
+        copyrights = "Juraj Orsulic, NVIDIA Corporation, Gael Guennebaud"
+        self.assertEqual(
+            cran.unlisted_holders({"Juraj Oršulić", "NVIDIA CORPORATION",
+                                   "Gael  Guennebaud", "Benoit Jacob"},
+                                  copyrights),
+            ["Benoit Jacob"])
+
+    def test_the_template_names_its_bundled_holders(self):
+        copyrights = (cran.CRAN_TEMPLATES / "COPYRIGHTS").read_text()
+        for holder in ("Gael Guennebaud", "Benoit Jacob", "MPL 2.0",
+                       "Eigen/src/Core/Fill.h", "eigen-STAN_CHANGES.md"):
+            self.assertIn(holder, copyrights)
+
+
+class PragmaTest(unittest.TestCase):
+    def test_comments_out_what_r_cmd_check_reports(self):
+        text = ('#pragma GCC diagnostic push\n'
+                '  #pragma GCC diagnostic ignored "-Wshadow"\n'
+                '#pragma clang diagnostic ignored "-Wc11-extensions"\n'
+                '#pragma warning(disable : 4100)\n')
+        self.assertEqual(
+            cran.SUPPRESSING_PRAGMA.sub(r"// \1", text),
+            '#pragma GCC diagnostic push\n'
+            '//   #pragma GCC diagnostic ignored "-Wshadow"\n'
+            '// #pragma clang diagnostic ignored "-Wc11-extensions"\n'
+            '#pragma warning(disable : 4100)\n')
+
+
 class UnstagedIncludesTest(unittest.TestCase):
     def test_reports_only_staged_trees_and_quoted_names(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -225,20 +279,45 @@ class UnstagedIncludesTest(unittest.TestCase):
             (src / "include/stan/a.hpp").write_text(
                 '#include <stan/b.hpp>\n#include <vector>\n'
                 '#include <Eigen/Dense>\n#include "local.h"\n'
+                '#include <boost/math/tools/config.hpp>\n'
                 '#include "stan/a.hpp"\n')
             found = cran.unstaged_includes(src)
-        self.assertEqual(sorted(found), ["local.h", "stan/b.hpp"])
+        self.assertEqual(sorted(found), ["Eigen/Dense", "local.h",
+                                         "stan/b.hpp"])
+
+    def test_reads_eigen_headers_without_a_suffix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / "include/Eigen/src/Core/arch/SSE").mkdir(parents=True)
+            (src / "include/Eigen/src/Core/arch/SSE/PacketMath.h").touch()
+            (src / "include/Eigen/Core").write_text(
+                '#include "src/Core/arch/SSE/PacketMath.h"\n'
+                '#include "src/Core/arch/AltiVec/PacketMath.h"\n'
+                '#include "src/Core/Missing.h"\n')
+            found = cran.unstaged_includes(src)
+        # AltiVec is a CPU whose SIMD code the package does not ship.
+        self.assertEqual(found, {"src/Core/Missing.h": ["include/Eigen/Core"]})
 
 
 class ConfigureTest(unittest.TestCase):
-    def run_configure(self, machine: str) -> str:
+    def run_configure(self, machine: str, linker_option: str = "") -> str:
+        """linker_option is what the fake compiler does when asked to link
+        with -Wl,--no-keep-memory: "" rejects it, "ok" accepts it and
+        "warn" accepts it with a message."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
             (tmp / "bin").mkdir()
             cc = tmp / "cc"
-            cc.write_text(f"#!/bin/sh\necho {machine}\n")
+            link = {"": "exit 1", "ok": "exit 0",
+                    "warn": "echo 'ld: warning: ignored'; exit 0"}
+            cc.write_text(
+                "#!/bin/sh\n"
+                f'case "$*" in *-dumpmachine*) echo {machine}; exit 0 ;; esac\n'
+                f'case "$*" in *--no-keep-memory*) {link[linker_option]} ;; esac\n'
+                "exit 1\n")
             r = tmp / "bin/R"
-            r.write_text(f"#!/bin/sh\necho {cc}\n")
+            r.write_text(f'#!/bin/sh\ncase "$*" in *CPICFLAGS*) echo -fpic ;;'
+                         f' *) echo {cc} ;; esac\n')
             # Stands in for Rscript tools/ldflags.R: a quoted path with a
             # space, characters that sed treats specially, and "#" and "$",
             # which make does.
@@ -255,6 +334,7 @@ class ConfigureTest(unittest.TestCase):
             subprocess.run(["sh", str(cran.CRAN_TEMPLATES / "configure")],
                            cwd=pkg, check=True, capture_output=True,
                            env={**os.environ, "R_HOME": str(tmp)})
+            self.assertEqual(sorted(p.name for p in pkg.iterdir()), ["src"])
             return (pkg / "src/Makevars").read_text()
 
     LIBS = "PKG_LIBS = '/a b/x&y|z\\#w$$v.a' -ltbb\n"
@@ -268,6 +348,23 @@ class ConfigureTest(unittest.TestCase):
             self.run_configure("aarch64-unknown-linux-gnu"),
             "PKG_CPPFLAGS = -Iinclude "
             "-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false\n" + self.LIBS)
+
+    def test_cpus_without_shipped_simd_code_turn_eigen_simd_off(self):
+        self.assertEqual(
+            self.run_configure("powerpc64le-unknown-linux-gnu"),
+            "PKG_CPPFLAGS = -Iinclude "
+            "-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false "
+            "-DEIGEN_DONT_VECTORIZE\n" + self.LIBS)
+
+    def test_gnu_ld_links_without_keeping_memory(self):
+        self.assertEqual(
+            self.run_configure("x86_64-pc-linux-gnu", "ok"),
+            "PKG_CPPFLAGS = -Iinclude \n" +
+            self.LIBS.replace("-ltbb", "-ltbb -Wl,--no-keep-memory"))
+
+    def test_a_linker_that_warns_does_not_get_the_option(self):
+        self.assertEqual(self.run_configure("x86_64-pc-linux-gnu", "warn"),
+                         "PKG_CPPFLAGS = -Iinclude \n" + self.LIBS)
 
 
 if __name__ == "__main__":

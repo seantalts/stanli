@@ -1,29 +1,39 @@
-# Prints the libraries that stanli.so links: SUNDIALS from StanHeaders'
-# prebuilt static library, then RcppParallel's TBB. SUNDIALS comes from
-# StanHeaders rather than from objects compiled here so that its printing
-# (stderr, sprintf) is not among this package's symbols.
+# Prints the libraries that stanli.so links: SUNDIALS from StanHeaders, then
+# RcppParallel's TBB. SUNDIALS comes from StanHeaders rather than from objects
+# compiled here so that its printing (stderr, sprintf) is not among this
+# package's symbols.
 #
-# On Unix, configure substitutes the output into src/Makevars, so the path is
+# On Unix, StanHeaders installs SUNDIALS as the static lib/libStanHeaders.a.
+# On Windows it installs only libs/<arch>/StanHeaders.dll, which exports
+# SUNDIALS, and stanli.dll links to that DLL as rstan's models do (-L...
+# -lStanHeaders). NAMESPACE imports StanHeaders, so R loads StanHeaders.dll
+# before stanli.dll, and Windows resolves stanli.dll's imports from it.
+#
+# On Unix, configure substitutes the output into src/Makevars, so a path is
 # quoted and may contain spaces. On Windows, src/Makevars.win runs this in
-# backticks, where the shell would keep quotes literally, so the path is
+# backticks, where the shell would keep quotes literally, so a path is
 # printed unquoted in its short form, which has no spaces.
+windows <- .Platform[["OS.type"]] == "windows"
+arch <- .Platform[["r_arch"]]
+build_path <- function(path) {
+  if (windows) chartr("\\", "/", utils::shortPathName(path)) else shQuote(path)
+}
 lib <- ""
-if (nzchar(.Platform[["r_arch"]])) {
-  lib <- system.file("lib", .Platform[["r_arch"]], "libStanHeaders.a",
-                     package = "StanHeaders")
+if (nzchar(arch)) {
+  lib <- system.file("lib", arch, "libStanHeaders.a", package = "StanHeaders")
 }
 if (!nzchar(lib)) {
   lib <- system.file("lib", "libStanHeaders.a", package = "StanHeaders")
 }
-if (!nzchar(lib)) {
-  stop("StanHeaders does not provide lib/libStanHeaders.a", call. = FALSE)
-}
-if (.Platform[["OS.type"]] == "windows") {
-  lib <- utils::shortPathName(lib)
+if (nzchar(lib)) {
+  cat(build_path(lib), "")
+} else if (windows && nzchar(dll <- system.file("libs", arch, "StanHeaders.dll",
+                                                package = "StanHeaders"))) {
+  cat(paste0("-L", build_path(dirname(dll))), "-lStanHeaders ")
 } else {
-  lib <- shQuote(lib)
+  stop("StanHeaders provides neither lib/libStanHeaders.a nor, on Windows, ",
+       "libs/StanHeaders.dll", call. = FALSE)
 }
-cat(lib, "")
 # On Linux this prints nothing: RcppParallel's .onLoad loads its libtbb with
 # local = FALSE, and NAMESPACE imports RcppParallel, so TBB's symbols are
 # global before R loads stanli.so.

@@ -11,6 +11,58 @@ src/include/stan/ (except stan/math/) ... Stan library headers
     Copyright (c) Stan Developers and their Assignees. BSD 3-Clause.
     inst/licenses/stan-LICENSE.md
 
+src/include/Eigen/, src/include/unsupported/Eigen/ ... Eigen headers
+    The Eigen C++ template library for linear algebra, from the copy that
+    Stan Math pins rather than RcppEigen's.
+    Copyright (C) 2006-2025 Gael Guennebaud, Benoit Jacob and the other
+    Eigen contributors whose notices are at the top of each file:
+        Désiré Nuentsa-Wakam, Jitse Niesen, Charles Schlosser (also as
+        Charlie Schlosser), Thomas Capricelli, Benoit Steiner, Rasmus Munk
+        Larsen, Pedro Gonnet, Hauke Heibel, Chen-Pang He, Eugene Brevdo,
+        Julien Pommier, Konstantinos Margaritis, Vincent Lejeune, Gauthier
+        Brun, Nicolas Carre, Jean Ceccato, Pierre Zoppitelli, Claire Maurice,
+        Alexey Korepanov, Mark Borgerding, Ricard Marxer, Michael Olbrich,
+        Kenneth Riddile, Pavel Holoborodko, Antonio Sanchez, Daniel
+        Lowengrub, Keir Mierle, Timothy E. Holy, Juraj Oršulić, Mathieu
+        Gautier, Rohit Garg, Tobias Wood, Ludwig Striet, yoco, Intel
+        Corporation, Arm Limited and Contributors, NVIDIA Corporation,
+        Advanced Micro Devices, Inc., Willow Garage, Inc., Open Source
+        Robotics Foundation, The Eigen Authors, The Eigen Team.
+    License: MPL 2.0 (inst/licenses/eigen-COPYING.MPL2), except for the
+    third-party code below. The MPL 2.0 covers each of these files
+    individually; it does not extend to the rest of the package.
+    Third-party code in these files, under the terms that their headers
+    state:
+      * Eigen/src/Core/arch/Default/BFloat16.h: Copyright 2017 The
+        TensorFlow Authors. Apache 2.0 (inst/licenses/eigen-COPYING.APACHE).
+      * Eigen/src/Core/arch/Default/Half.h: conversion routines Copyright (c)
+        Fabian Giesen, 2016, under the permissive notice in the file.
+      * Eigen/src/Core/util/MKL_support.h: Copyright (c) 2011, Intel
+        Corporation. BSD 3-Clause (inst/licenses/eigen-COPYING.BSD).
+      * unsupported/Eigen/NonLinearOptimization,
+        unsupported/Eigen/src/NonLinearOptimization/: a port of MINPACK,
+        Copyright (1999) University of Chicago
+        (inst/licenses/eigen-COPYING.MINPACK).
+      * Eigen/src/SparseLU/: derived from SuperLU, with the notice
+        Copyright (c) 1994 by Xerox Corporation in each file.
+      * Eigen/src/OrderingMethods/Amd.h and
+        Eigen/src/SparseCholesky/SimplicialCholesky_impl.h: derived from
+        CSparse and LDL, Copyright (c) 2005-2006 Timothy A. Davis, who
+        licensed them to Google LLC for distribution under the MPL 2.0.
+      * Eigen/src/OrderingMethods/Eigen_Colamd.h: derived from COLAMD,
+        Copyright (c) 1998-2003 by the University of Florida.
+      * Eigen/src/IterativeLinearSolvers/IncompleteLUT.h: derived from
+        SPARSKIT, Copyright (C) 2005, the Regents of the University of
+        Minnesota, relicensed to the MPL 2.0 by its author, Yousef Saad.
+    Modified files. Stan Math's copy changes Eigen 5.0.1 in
+    Eigen/src/Core/Fill.h, Eigen/src/Core/arch/AVX/TypeCasting.h,
+    Eigen/src/Core/arch/AVX512/PacketMath.h and
+    Eigen/src/Core/arch/AVX512/TypeCasting.h
+    (inst/licenses/eigen-STAN_CHANGES.md describes the changes). This
+    package also turns the '#pragma GCC diagnostic ignored' and
+    '#pragma clang diagnostic ignored' lines of
+    Eigen/src/Core/util/DisableStupidWarnings.h into comments.
+
 src/include/rapidjson/ ... RapidJSON headers, used by Stan's JSON reader
     Copyright (C) 2015 THL A29 Limited, a Tencent company, and Milo Yip.
     MIT. The license text is at the top of each header.
