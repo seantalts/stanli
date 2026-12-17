@@ -1149,11 +1149,10 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
     ++st_.kernel_calls;
   };
   // The fast path calls the site's entry with the op's own context, which
-  // h_fill_ctxs filled; only the output adjoints (and the scratch) change
+  // h_fill_ctxs filled; only the output adjoints and the scratch change
   // from call to call. A site with run-time lengths, or a compensated call,
   // goes through h_kernel, which sets up the context on every call.
-  const bool fast = fill_ != nullptr && !site.dyn_lengths && k.n_fold == 0 &&
-                    k.scratch_len == 0;
+  const bool fast = fill_ != nullptr && !site.dyn_lengths && k.n_fold == 0;
   if (!fast) {
     const Value rc =
         b().call((const void*)&h_kernel, kSigFrameSlot, {F_, ptr(ks.get())});
@@ -1183,17 +1182,90 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
   const bool nothrow =
       fn != nullptr && (site.opcode == STANLI_JIT_SITE_NOEXCEPT ||
                         site.opcode == STANLI_JIT_SITE_DIRECT_COMP);
+  const KernelSlot* slot = ks.get();
   code_.kernels.push_back(std::move(ks));
-  if (nothrow) {
-    b().call((const void*)fn, Sig{Type::Void, {Type::I64}}, {ctx});
+  const int32_t scratch_at = (int32_t)offsetof(KernelCtx, scratch);
+  const int64_t len = k.scratch_len;
+  if (len > 0 && backward) {
+    // kernel_call's pop or read: the scratch block sits below the tape
+    // position, with its alignment pad as a double on top. Too short a
+    // tape takes h_kernel, which raises the interpreter's error.
+    const int64_t key = op.sub == (uint16_t)KernelCall::BackwardRead
+                            ? kKeyTapeCur
+                            : kKeyTapeTop;
+    const Value pos = getk(key);
+    const mj::Block slow = block({}, true), cont = block();
+    b().br_cond(b().cmp(Cond::Lt, pos, ci(len + 1)), slow, {}, cont, {});
+    const Env before = env_;
+    b().set_block(slow);
+    const Value src = b().call((const void*)&h_kernel, kSigFrameSlot,
+                               {F_, ptr((const void*)slot)});
+    forget_frame();
+    check_rc(src);
+    std::vector<Arm> arms;
+    arms.push_back(Arm{b().current(), env_});
+    env_ = before;
+    b().set_block(cont);
+    const Value end = b().add(getk(kKeyTapeBase), b().shl(pos, ci(3)));
+    const Value pad = b().f64_to_i64(b().load(Type::F64, end, -8));
+    b().store(b().add(end, ci(-8 * (len + 1))), ctx, scratch_at);
+    putk(key, b().sub(b().sub(pos, ci(len + 1)), pad));
+    Value rc;
+    if (nothrow)
+      b().call((const void*)fn, Sig{Type::Void, {Type::I64}}, {ctx});
+    else
+      rc = b().call((const void*)&stanli_ir_call,
+                    Sig{Type::I32, {Type::I64, Type::I64, Type::I64}},
+                    {ctx, ptr((const void*)fn), F_});
     after();
+    if (!nothrow) check_rc(rc);
+    arms.push_back(Arm{b().current(), env_});
+    join(std::move(arms));
     return true;
   }
-  const Value rc = b().call((const void*)&stanli_ir_call,
-                            Sig{Type::I32, {Type::I64, Type::I64, Type::I64}},
-                            {ctx, ptr((const void*)fn), F_});
+  Value start, s0;
+  if (len > 0) {
+    // kernel_call's forward: the scratch starts at the first multiple of
+    // kScratchAlignment at or above the tape top, with room for the pad.
+    start = getk(kKeyTapeTop);
+    const Value pad =
+        b().band(b().sub(ci(0), start), ci(kScratchAlignment - 1));
+    s0 = b().add(start, pad);
+    const Value need = b().add(s0, ci(len + 1));
+    const Value cap = b().load(Type::I64, F_, (int32_t)fo_.tape_f64_cap);
+    const mj::Block grow = block({}, true), cont = block();
+    b().br_cond(b().cmp(Cond::Gt, need, cap), grow, {}, cont, {});
+    std::vector<Arm> arms;
+    arms.push_back(Arm{cont, env_});
+    b().set_block(grow);
+    {
+      const Value rc =
+          call_helper((const void*)&h_tape_grow,
+                      Sig{Type::I32, {Type::I64, Type::I32, Type::I64}},
+                      {F_, ci32(0), need});
+      check_rc(rc);
+      arms.push_back(Arm{b().current(), env_});
+    }
+    join(std::move(arms));
+    b().store(b().add(getk(kKeyTapeBase), b().shl(s0, ci(3))), ctx, scratch_at);
+  }
+  Value rc;
+  if (nothrow)
+    b().call((const void*)fn, Sig{Type::Void, {Type::I64}}, {ctx});
+  else
+    rc = b().call((const void*)&stanli_ir_call,
+                  Sig{Type::I32, {Type::I64, Type::I64, Type::I64}},
+                  {ctx, ptr((const void*)fn), F_});
   after();
-  check_rc(rc);
+  if (!nothrow) check_rc(rc);
+  if (len > 0 && op.sub == (uint16_t)KernelCall::ForwardSaveScratch) {
+    // The pad goes on top of the scratch, and the top moves past both.
+    forget_frame();
+    const Value top = b().add(s0, ci(len));
+    b().store_idx(b().i64_to_f64(b().sub(s0, start)), getk(kKeyTapeBase), top,
+                  3);
+    putk(kKeyTapeTop, b().add(top, ci(1)));
+  }
   return true;
 }
 
