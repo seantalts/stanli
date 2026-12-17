@@ -28,6 +28,9 @@
 #define STANLI_KERNELS_WIENER_MATH_HPP
 
 #include <stan/math/prim/functor/hcubature.hpp>
+// Stan Math's wiener4 headers call these without including them.
+#include <stan/math/prim/prob/std_normal_lcdf.hpp>
+#include <stan/math/prim/prob/std_normal_lpdf.hpp>
 #include <stan/math/prim/prob/wiener4_lccdf_unnorm.hpp>
 #include <stan/math/prim/prob/wiener4_lcdf_unnorm.hpp>
 #include <stan/math/prim/prob/wiener5_lpdf.hpp>
