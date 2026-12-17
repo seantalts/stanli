@@ -255,6 +255,7 @@ launch_shinystan.stanli_fit <- function(object, ...) {
   shinystan::launch_shinystan(as_stanfit(object), ...)
 }
 
+#' @exportS3Method posterior::as_draws
 as_draws.stanli_fit <- function(x, include_sampler = FALSE,
                                 inc_warmup = FALSE, ...) {
   posterior::as_draws_array(
@@ -264,6 +265,7 @@ as_draws.stanli_fit <- function(x, include_sampler = FALSE,
   )
 }
 
+#' @exportS3Method posterior::as_draws_array
 as_draws_array.stanli_fit <- function(x, include_sampler = FALSE,
                                       inc_warmup = FALSE, ...) {
   posterior::as_draws_array(
@@ -273,6 +275,7 @@ as_draws_array.stanli_fit <- function(x, include_sampler = FALSE,
   )
 }
 
+#' @exportS3Method posterior::as_draws_df
 as_draws_df.stanli_fit <- function(x, include_sampler = FALSE,
                                    inc_warmup = FALSE, ...) {
   posterior::as_draws_df(
@@ -282,6 +285,7 @@ as_draws_df.stanli_fit <- function(x, include_sampler = FALSE,
   )
 }
 
+#' @exportS3Method posterior::as_draws_matrix
 as_draws_matrix.stanli_fit <- function(x, include_sampler = FALSE,
                                        inc_warmup = FALSE, ...) {
   posterior::as_draws_matrix(
@@ -291,6 +295,7 @@ as_draws_matrix.stanli_fit <- function(x, include_sampler = FALSE,
   )
 }
 
+#' @exportS3Method posterior::as_draws_list
 as_draws_list.stanli_fit <- function(x, include_sampler = FALSE,
                                      inc_warmup = FALSE, ...) {
   posterior::as_draws_list(
@@ -300,6 +305,7 @@ as_draws_list.stanli_fit <- function(x, include_sampler = FALSE,
   )
 }
 
+#' @exportS3Method posterior::as_draws_rvars
 as_draws_rvars.stanli_fit <- function(x, include_sampler = FALSE,
                                       inc_warmup = FALSE, ...) {
   posterior::as_draws_rvars(

@@ -66,9 +66,6 @@ are ignored, as in CmdStanR.}
 
 \item{refresh}{Progress interval; zero suppresses progress.}
 
-\item{show_messages}{`FALSE` drops the sampler's notices and the model's own
-output during sampling; see [sample_model()].}
-
 \item{init_radius}{Radius for random initialization on the unconstrained scale.}
 
 \item{pathfinder_init}{Optional Pathfinder settings passed to [sample_model()].}
@@ -85,6 +82,9 @@ to 1.}
 step size, whether adaptation is engaged and whether it adapts the metric,
 passed to [sample_model()], which describes them. `inv_metric` may be one
 vector or matrix, or a list with one per chain.}
+
+\item{show_messages}{`FALSE` drops the sampler's notices and the model's own
+output during sampling; see [sample_model()].}
 
 \item{...}{Reserved. Unsupported options produce an error.}
 }
