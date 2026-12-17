@@ -67,6 +67,9 @@ struct BlockGen {
 
   // --- the bank ---------------------------------------------------------
   Value bank;
+  // kAliasBlockBank for a stack bank, class 0 for a heap one (see
+  // kAliasFrame); set by emit_setup, before any access to the bank.
+  mj::MemTag bank_tag;
   int32_t n_sh = 0;
   int32_t mask0 = 0;  // first mask tile (one per shadow write)
   Value tile_addr(int32_t t) {
@@ -76,10 +79,18 @@ struct BlockGen {
   // pointer per lane serves all tiles: tile t is a constant offset from it.
   Value lane_ptr(Value i) { return b().add(bank, b().shl(i, ci(3))); }
   Value lane_ld(Type ty, int32_t t, Value i) {
-    return b().load(ty, lane_ptr(i), (int32_t)(t * kTileBytes));
+    return b().load(ty, lane_ptr(i), (int32_t)(t * kTileBytes), bank_tag);
   }
   void lane_st(Value v, int32_t t, Value i) {
-    b().store(v, lane_ptr(i), (int32_t)(t * kTileBytes));
+    b().store(v, lane_ptr(i), (int32_t)(t * kTileBytes), bank_tag);
+  }
+  // Tags of a block's accesses to vals and adj (see kAliasFrame): anywhere
+  // in v's slots, or in its adjoint cell's first L(v) elements.
+  mj::MemTag vals_tag(ValueId v) const { return e.vrun(e.voff(v), e.L(v)); }
+  mj::MemTag cell_tag(ValueId v) const { return e.arun(e.coff(v), e.L(v)); }
+  // The adj element at byte offset byte_off (a commit's carried cell).
+  mj::MemTag adj_word(int64_t byte_off) const {
+    return e.atag(byte_off / 8, byte_off / 8 + 1);
   }
 
   // Loop invariants: the scalar that fills each invariant tile.
@@ -525,19 +536,23 @@ struct BlockGen {
           if (off >= INT32_MIN && off <= INT32_MAX) {
             set(it, I.y,
                 b().load(Type::F64V, b().add(e.V_, b().shl(at, ci(3))),
-                         (int32_t)off));
+                         (int32_t)off, vals_tag(base)));
           } else {
             set(it, I.y,
                 b().load(Type::F64V,
-                         b().add(b().add(e.V_, ci(off)), b().shl(at, ci(3)))));
+                         b().add(b().add(e.V_, ci(off)), b().shl(at, ci(3))), 0,
+                         vals_tag(base)));
           }
           return;
         }
         std::vector<Value> idx;
         for (int j = 0; j < W; ++j) idx.push_back(lane_index(it, ix, j, blen));
-        Value y = b().splat(b().load_idx(Type::F64, bp, idx[0], 3));
+        Value y =
+            b().splat(b().load_idx(Type::F64, bp, idx[0], 3, vals_tag(base)));
         for (int j = 1; j < W; ++j)
-          y = b().insert(y, b().load_idx(Type::F64, bp, idx[(size_t)j], 3), j);
+          y = b().insert(
+              y, b().load_idx(Type::F64, bp, idx[(size_t)j], 3, vals_tag(base)),
+              j);
         set(it, I.y, y);
         return;
       }
@@ -889,21 +904,25 @@ struct BlockGen {
   std::vector<Value> commit_init() {
     std::vector<Value> init;
     if (!plan.target_adds.empty()) {
-      init.push_back(b().load(Type::F64, e.F_, (int32_t)e.fo_.lp));
+      init.push_back(
+          b().load(Type::F64, e.F_, (int32_t)e.fo_.lp, Emitter::kFrameTag));
       if (any_comp_target())
-        init.push_back(b().load(Type::F64, e.F_, (int32_t)e.fo_.lp_comp));
+        init.push_back(b().load(Type::F64, e.F_, (int32_t)e.fo_.lp_comp,
+                                Emitter::kFrameTag));
     }
     for (int64_t off : carried_offs)
-      init.push_back(b().load(Type::F64, e.A_, (int32_t)off));
+      init.push_back(b().load(Type::F64, e.A_, (int32_t)off, adj_word(off)));
     return init;
   }
   void commit_store(const std::vector<Value>& c) {
     size_t q = 0;
     if (!plan.target_adds.empty()) {
-      b().store(c[q++], e.F_, (int32_t)e.fo_.lp);
-      if (any_comp_target()) b().store(c[q++], e.F_, (int32_t)e.fo_.lp_comp);
+      b().store(c[q++], e.F_, (int32_t)e.fo_.lp, Emitter::kFrameTag);
+      if (any_comp_target())
+        b().store(c[q++], e.F_, (int32_t)e.fo_.lp_comp, Emitter::kFrameTag);
     }
-    for (int64_t off : carried_offs) b().store(c[q++], e.A_, (int32_t)off);
+    for (int64_t off : carried_offs)
+      b().store(c[q++], e.A_, (int32_t)off, adj_word(off));
   }
   // One lane of commit_lanes; lane(t) is the lane's value of tile t.
   template <class Lane>
@@ -969,12 +988,13 @@ struct BlockGen {
     for (int k = 0; k < 64; k += 8)
       for (int q = 0; q < nacc; ++q) {
         const int64_t lane = k + q * W;
-        Value v = b().load(Type::F64V, tile_addr(t), (int32_t)(lane * 8));
+        Value v =
+            b().load(Type::F64V, tile_addr(t), (int32_t)(lane * 8), bank_tag);
         if (mask >= 0) {
-          const Value m = b().cmp(
-              Cond::Ne,
-              b().load(Type::F64V, tile_addr(mask), (int32_t)(lane * 8)),
-              vsplat(0.0));
+          const Value m = b().cmp(Cond::Ne,
+                                  b().load(Type::F64V, tile_addr(mask),
+                                           (int32_t)(lane * 8), bank_tag),
+                                  vsplat(0.0));
           v = b().vselect(m, v, vsplat(-0.0));
           seen = seen.valid() ? b().bor(seen, m) : m;
         }
@@ -1022,8 +1042,8 @@ struct BlockGen {
   void commit_chunk(Value n, Red red, mj::Block lanes = mj::Block{}) {
     const int32_t lp_d = (int32_t)e.fo_.lp, lpc_d = (int32_t)e.fo_.lp_comp;
     Value ok = e.ci32(1);
-    Value tlp = b().load(Type::F64, e.F_, lp_d);
-    Value tlpc = b().load(Type::F64, e.F_, lpc_d);
+    Value tlp = b().load(Type::F64, e.F_, lp_d, Emitter::kFrameTag);
+    Value tlpc = b().load(Type::F64, e.F_, lpc_d, Emitter::kFrameTag);
     for (size_t k = 0; k < plan.target_adds.size(); ++k) {
       const Value cs = red(p.target_tiles[k], -1, nullptr);
       combine(tlp, plan.target_adds[k].compensated ? &tlpc : nullptr, cs, ok);
@@ -1044,9 +1064,10 @@ struct BlockGen {
       tent_of[(size_t)k] = (int)t;
     }
     for (auto& tc : tents) {
-      tc.s = b().load(Type::F64, e.A_, (int32_t)tc.cell);
-      tc.e =
-          tc.comp >= 0 ? b().load(Type::F64, e.A_, (int32_t)tc.comp) : cf(0.0);
+      tc.s = b().load(Type::F64, e.A_, (int32_t)tc.cell, adj_word(tc.cell));
+      tc.e = tc.comp >= 0 ? b().load(Type::F64, e.A_, (int32_t)tc.comp,
+                                     adj_word(tc.comp))
+                          : cf(0.0);
     }
     for (int32_t k = 0; k < n_sh; ++k) {
       Tent& tc = tents[(size_t)tent_of[(size_t)k]];
@@ -1071,12 +1092,13 @@ struct BlockGen {
     b().br_cond(ok, yes, {}, no, {});
     b().set_block(yes);
     if (!plan.target_adds.empty()) {
-      b().store(tlp, e.F_, lp_d);
-      b().store(tlpc, e.F_, lpc_d);
+      b().store(tlp, e.F_, lp_d, Emitter::kFrameTag);
+      b().store(tlpc, e.F_, lpc_d, Emitter::kFrameTag);
     }
     for (const auto& tc : tents) {
-      b().store(tc.s, e.A_, (int32_t)tc.cell);
-      if (tc.comp >= 0) b().store(tc.e, e.A_, (int32_t)tc.comp);
+      b().store(tc.s, e.A_, (int32_t)tc.cell, adj_word(tc.cell));
+      if (tc.comp >= 0)
+        b().store(tc.e, e.A_, (int32_t)tc.comp, adj_word(tc.comp));
     }
     b().br(done, {});
     b().set_block(no);
@@ -1218,6 +1240,7 @@ struct BlockGen {
     for (const Instr& I : p.code) {
       if (I.k != K::AccIndex) continue;
       const Value base = b().add(e.A_, ci(e.coff(ValueId{I.v}) * 8));
+      const mj::MemTag dt = cell_tag(ValueId{I.v});
       const Value ix = get(it, I.b), v = get(it, I.a);
       if (I.flag) {
         // Consecutive elements: one add each.
@@ -1226,13 +1249,14 @@ struct BlockGen {
                                 ? b().add(it.iv_int, ci(af->second))
                                 : b().f64_to_i64(b().extract(ix, 0));
         const Value pd = b().add(base, b().shl(first, ci(3)));
-        b().store(b().add(b().load(Type::F64V, pd), v), pd);
+        b().store(b().add(b().load(Type::F64V, pd, 0, dt), v), pd, 0, dt);
         continue;
       }
       for (int j = 0; j < W; ++j) {
         const Value at = b().f64_to_i64(b().extract(ix, j));
         const Value pd = b().add(base, b().shl(at, ci(3)));
-        b().store(b().add(b().load(Type::F64, pd), b().extract(v, j)), pd);
+        b().store(b().add(b().load(Type::F64, pd, 0, dt), b().extract(v, j)),
+                  pd, 0, dt);
       }
     }
   }
@@ -1270,9 +1294,10 @@ struct BlockGen {
         b().set_block(body);
         const Value off = b().shl(i, ci(3));
         const Value pd = b().add(d, off);
-        b().store(b().add(b().load(Type::F64V, pd),
-                          b().load(Type::F64V, b().add(v, off))),
-                  pd);
+        const mj::MemTag dt = cell_tag(ValueId{I->v});
+        b().store(b().add(b().load(Type::F64V, pd, 0, dt),
+                          b().load(Type::F64V, b().add(v, off), 0, bank_tag)),
+                  pd, 0, dt);
         b().br(head, {b().add(i, ci(W))});
         b().set_block(done);
       }
@@ -1288,8 +1313,10 @@ struct BlockGen {
     for (const Instr* I : acc) {
       const Value at = scatter_index(*I, s, l);
       const Value pd = b().add(cell_base(*I), b().shl(at, ci(3)));
-      b().store(b().add(b().load(Type::F64, pd), lane_ld(Type::F64, I->a, l)),
-                pd);
+      const mj::MemTag dt = cell_tag(ValueId{I->v});
+      b().store(
+          b().add(b().load(Type::F64, pd, 0, dt), lane_ld(Type::F64, I->a, l)),
+          pd, 0, dt);
     }
     b().br(head, {b().add(l, ci(1))});
     b().set_block(done);
@@ -1637,12 +1664,14 @@ struct BlockGen {
     const Value xv = b().splat(x);
     const Value base = tile_addr(t);
     for (int64_t l = 0; l < tile_lanes; l += W)
-      b().store(xv, base, (int32_t)(l * 8));
+      b().store(xv, base, (int32_t)(l * 8), bank_tag);
   }
   void emit_setup(int64_t bank_bytes) {
     if (bank_bytes <= kStackBankBytes) {
       bank = b().alloca_((uint32_t)bank_bytes, 16);
+      bank_tag = mj::MemTag{kAliasBlockBank, false, false};
     } else {
+      bank_tag = mj::MemTag{};
       bank = b().call((const void*)&h_block_bank, mj::sig_of(&h_block_bank),
                       {e.F_, ci(bank_bytes)});
       e.fail_if(b().cmp(Cond::Eq, bank, ci(0)));
@@ -1700,12 +1729,14 @@ struct BlockGen {
     in_mem_ = in_mem;
     for (const auto& s : p.splats)
       fill(s.tile,
-           b().load(Type::F64, e.V_, (int32_t)(e.voff(ValueId{s.v}) * 8)));
+           b().load(Type::F64, e.V_, (int32_t)(e.voff(ValueId{s.v}) * 8),
+                    e.key_tag(e.voff(ValueId{s.v}))));
     for (const auto& c : p.consts) fill(c.tile, cf(c.c));
     for (const auto& u : p.inv_unary) {
       // unary_value of the invariant, as the interpreter computes it.
-      const Value x =
-          inv.count(u.x) ? inv[u.x] : b().load(Type::F64, tile_addr(u.x));
+      const Value x = inv.count(u.x)
+                          ? inv[u.x]
+                          : b().load(Type::F64, tile_addr(u.x), 0, bank_tag);
       const PureUnary f = pure_unary((uint16_t)u.u, u.aux);
       Value y;
       if (f) {
@@ -1716,7 +1747,7 @@ struct BlockGen {
             (const void*)&h_unary, mj::sig_of(&h_unary),
             {e.F_, e.ci32((int32_t)u.u), e.ci32((int32_t)u.aux), x, dst});
         e.fail_if(rc);
-        y = b().load(Type::F64, dst);
+        y = b().load(Type::F64, dst, 0, bank_tag);
       }
       fill(u.tile, y);
     }
@@ -1732,8 +1763,9 @@ struct BlockGen {
         std::vector<int32_t> rd;
         reads_of(I, rd);
         for (int32_t t : rd)
-          it.cur[t] = inv.count(t) ? b().splat(inv[t])
-                                   : b().load(Type::F64V, tile_addr(t));
+          it.cur[t] = inv.count(t)
+                          ? b().splat(inv[t])
+                          : b().load(Type::F64V, tile_addr(t), 0, bank_tag);
         lane_instr(it, I);
         const mj::Block done = e.block();
         b().br(done, {});
@@ -1743,7 +1775,7 @@ struct BlockGen {
         for (int32_t t : it.wrote) fill(t, b().extract(it.cur[t], 0));
       } else {
         call_instr(I, ci(tile_lanes), false);
-        inv[I.y] = b().load(Type::F64, tile_addr(I.y));
+        inv[I.y] = b().load(Type::F64, tile_addr(I.y), 0, bank_tag);
       }
     }
   }
