@@ -92,6 +92,9 @@ struct BlockGen {
   std::vector<std::set<int>> reader_runs;
   std::vector<uint8_t> always_store;
   bool iv_in_memory = false;
+  // The whole body is one fused run that commits as it goes (no chunk
+  // tree, no deferred scatter).
+  bool fuse_commit = false;
 
   // --- classification ---------------------------------------------------
   static bool simple_unary(uint16_t sub) {
@@ -266,6 +269,7 @@ struct BlockGen {
     Value s;  // the block's first trip (i64, from 0)
     Value n;  // lanes in the block (i64)
     mj::Block fail;
+    std::vector<Value> fail_args;
     std::map<int32_t, Value> splats;  // invariants, splatted before the loop
   };
   Value get(Iter& it, int32_t t) {
@@ -283,7 +287,7 @@ struct BlockGen {
   }
   void fail_if(Iter& it, Value bad /* i32 */) {
     const mj::Block cont = e.block();
-    b().br_cond(bad, it.fail, {}, cont, {});
+    b().br_cond(bad, it.fail, it.fail_args, cont, {});
     b().set_block(cont);
   }
   // The interpreter's index_in_bounds for each lane of raw: an exact int in
@@ -568,13 +572,41 @@ struct BlockGen {
           it.splats[t] = b().splat(iv->second);
       }
     }
-    const mj::Block head = e.block({Type::I64}), body = e.block(),
-                    done = e.block();
-    b().br(head, {ci(0)});
+    // With the commit fused, lp, lp_comp and the shadows' cells ride in
+    // the loop: each step commits its W lanes in trip order, as
+    // commit_lanes does.
+    const bool commit = fuse_commit && !hoisted;
+    std::vector<Value> init;
+    if (commit) init = commit_init();
+    std::vector<Type> types{Type::I64};
+    for (size_t k = 0; k < init.size(); ++k) types.push_back(Type::F64);
+    const mj::Block head = e.block(types), body = e.block(),
+                    done = e.block(types);
+    std::vector<Value> args{ci(0)};
+    args.insert(args.end(), init.begin(), init.end());
+    b().br(head, args);
     b().set_block(head);
     it.i = b().param(head, 0);
-    b().br_cond(b().cmp(Cond::Lt, it.i, n), body, {}, done, {});
+    std::vector<Value> c, out{it.i};
+    for (size_t k = 0; k < init.size(); ++k)
+      c.push_back(b().param(head, (int)k + 1));
+    out.insert(out.end(), c.begin(), c.end());
+    b().br_cond(b().cmp(Cond::Lt, it.i, n), body, {}, done, out);
     b().set_block(body);
+    mj::Block lane_fail;
+    if (commit) {
+      // A failing step keeps what the steps before it committed and
+      // replays from its own first lane.
+      lane_fail = e.block(types, true);
+      it.fail = lane_fail;
+      it.fail_args = out;
+      for (int32_t k = 0; k < n_sh; ++k) {
+        it.cur[p.shadow0 + k] = vsplat(-0.0);
+        if (p.shadow_partial[(size_t)k]) it.cur[mask0 + k] = vsplat(0.0);
+      }
+    } else if (!hoisted) {
+      it.fail_args = {ci(0)};
+    }
     if (!hoisted && p.iv >= 0) {
       // iv[l] = lo + s + l
       const Value base = b().i64_to_f64(b().add(b().add(lo_, s), it.i));
@@ -584,8 +616,28 @@ struct BlockGen {
     for (size_t k = first; k < last; ++k) lane_instr(it, p.code[k]);
     for (int32_t t : it.wrote)
       if (hoisted || live_out(t, run)) b().store(it.cur[t], lane_addr(t, it.i));
-    b().br(head, {b().add(it.i, ci(W))});
+    std::vector<Value> back{b().add(it.i, ci(W))};
+    if (commit) {
+      for (int j = 0; j < W; ++j)
+        commit_lane(c, [&](int32_t t) { return b().extract(get(it, t), j); });
+      back.insert(back.end(), c.begin(), c.end());
+    }
+    b().br(head, back);
+    if (commit) {
+      b().set_block(lane_fail);
+      std::vector<Value> fc;
+      for (size_t k = 0; k < init.size(); ++k)
+        fc.push_back(b().param(lane_fail, (int)k + 1));
+      commit_store(fc);
+      b().br(fail, {b().param(lane_fail, 0)});
+    }
     b().set_block(done);
+    if (commit) {
+      std::vector<Value> dc;
+      for (size_t k = 0; k < init.size(); ++k)
+        dc.push_back(b().param(done, (int)k + 1));
+      commit_store(dc);
+    }
   }
 
   // A call of the program's lane loop or BLOCK_* callout for I.
@@ -693,17 +745,54 @@ struct BlockGen {
   }
 
   // Adds lane by lane, in trip order, what the scalar loop would add.
-  void commit_lanes(Value n) {
-    const bool comp_lp = any_comp_target();
-    const int32_t lp_d = (int32_t)e.fo_.lp, lpc_d = (int32_t)e.fo_.lp_comp;
+  // The commit's carried values: lp (and lp_comp) when the loop adds to the
+  // target, then each cell (and comp) that a shadow adds to.
+  std::vector<Value> commit_init() {
     std::vector<Value> init;
     if (!plan.target_adds.empty()) {
-      init.push_back(b().load(Type::F64, e.F_, lp_d));
-      if (comp_lp) init.push_back(b().load(Type::F64, e.F_, lpc_d));
+      init.push_back(b().load(Type::F64, e.F_, (int32_t)e.fo_.lp));
+      if (any_comp_target())
+        init.push_back(b().load(Type::F64, e.F_, (int32_t)e.fo_.lp_comp));
     }
-    const size_t c0 = init.size();
     for (int64_t off : carried_offs)
       init.push_back(b().load(Type::F64, e.A_, (int32_t)off));
+    return init;
+  }
+  void commit_store(const std::vector<Value>& c) {
+    size_t q = 0;
+    if (!plan.target_adds.empty()) {
+      b().store(c[q++], e.F_, (int32_t)e.fo_.lp);
+      if (any_comp_target()) b().store(c[q++], e.F_, (int32_t)e.fo_.lp_comp);
+    }
+    for (int64_t off : carried_offs) b().store(c[q++], e.A_, (int32_t)off);
+  }
+  // One lane of commit_lanes; lane(t) is the lane's value of tile t.
+  template <class Lane>
+  void commit_lane(std::vector<Value>& c, Lane lane) {
+    const size_t c0 =
+        plan.target_adds.empty() ? 0 : (any_comp_target() ? 2 : 1);
+    for (size_t k = 0; k < plan.target_adds.size(); ++k) {
+      const Value v = lane(p.target_tiles[k]);
+      if (plan.target_adds[k].compensated)
+        fold(c[0], &c[1], v, Value{});
+      else
+        c[0] = b().add(c[0], v);
+    }
+    for (int32_t k = 0; k < n_sh; ++k) {
+      Value take;
+      if (p.shadow_partial[(size_t)k])
+        take = b().cmp(Cond::Ne, lane(mask0 + k), cf(0.0));
+      const Value v = lane(p.shadow0 + k);
+      Value& cell = c[c0 + (size_t)carried_index(sh_cell[(size_t)k])];
+      if (sh_comp[(size_t)k] >= 0)
+        fold(cell, &c[c0 + (size_t)carried_index(sh_comp[(size_t)k])], v, take);
+      else
+        fold(cell, nullptr, v, take);
+    }
+  }
+
+  void commit_lanes(Value n) {
+    const std::vector<Value> init = commit_init();
     std::vector<Type> types{Type::I64};
     for (size_t k = 0; k < init.size(); ++k) types.push_back(Type::F64);
     const mj::Block head = e.block(types), body = e.block(),
@@ -720,36 +809,16 @@ struct BlockGen {
     out.insert(out.end(), c.begin(), c.end());
     b().br_cond(b().cmp(Cond::Lt, l, n), body, {}, done, out);
     b().set_block(body);
-    for (size_t k = 0; k < plan.target_adds.size(); ++k) {
-      const Value v = b().load(Type::F64, lane_addr(p.target_tiles[k], l));
-      if (plan.target_adds[k].compensated)
-        fold(c[0], &c[1], v, Value{});
-      else
-        c[0] = b().add(c[0], v);
-    }
-    for (int32_t k = 0; k < n_sh; ++k) {
-      Value take;
-      if (p.shadow_partial[(size_t)k])
-        take = b().cmp(Cond::Ne, b().load(Type::F64, lane_addr(mask0 + k, l)),
-                       cf(0.0));
-      const Value v = b().load(Type::F64, lane_addr(p.shadow0 + k, l));
-      Value& cell = c[c0 + (size_t)carried_index(sh_cell[(size_t)k])];
-      if (sh_comp[(size_t)k] >= 0)
-        fold(cell, &c[c0 + (size_t)carried_index(sh_comp[(size_t)k])], v, take);
-      else
-        fold(cell, nullptr, v, take);
-    }
+    commit_lane(
+        c, [&](int32_t t) { return b().load(Type::F64, lane_addr(t, l)); });
     std::vector<Value> back{b().add(l, ci(1))};
     back.insert(back.end(), c.begin(), c.end());
     b().br(head, back);
     b().set_block(done);
-    size_t q = 1;
-    if (!plan.target_adds.empty()) {
-      b().store(b().param(done, (int)q++), e.F_, lp_d);
-      if (comp_lp) b().store(b().param(done, (int)q++), e.F_, lpc_d);
-    }
-    for (int64_t off : carried_offs)
-      b().store(b().param(done, (int)q++), e.A_, (int32_t)off);
+    std::vector<Value> dc;
+    for (size_t k = 0; k < init.size(); ++k)
+      dc.push_back(b().param(done, (int)k + 1));
+    commit_store(dc);
   }
 
   // chunk_reduce_64_plain of 64 lanes at `base` (bytes), lanes where `mask`
@@ -980,6 +1049,15 @@ struct BlockGen {
       }
     }
     const bool chunk = B == 64 && (op.law & kForChunkReduce) != 0;
+    fuse_commit = !chunk && runs.size() == 1 && runs[0].fused;
+    for (const Instr& I : p.code) fuse_commit &= I.k != K::AccIndex;
+    if (fuse_commit) {
+      for (int32_t t : p.target_tiles) always_store[(size_t)t] = 0;
+      for (int32_t k = 0; k < n_sh; ++k) {
+        always_store[(size_t)(p.shadow0 + k)] = 0;
+        always_store[(size_t)(mask0 + k)] = 0;
+      }
+    }
 
     // The plain loop: (from, end, then) with then 0 exit, 1 the next full
     // block, 2 the tail.
@@ -1078,11 +1156,13 @@ struct BlockGen {
       {
         const Value s = b().param(tiles, 0), n = b().param(tiles, 1),
                     then = b().param(tiles, 2);
-        const mj::Block fail = e.block({}, true);
+        // A lane failed: the trips from s + k run as the plain loop.
+        const mj::Block fail = e.block({Type::I64}, true);
         bump(2);
         emit_tiles(s, n, fail);
         if (!e.err_.empty()) return true;
-        if (chunk) {
+        if (fuse_commit) {
+        } else if (chunk) {
           const mj::Block c64 = e.block(), clanes = e.block(),
                           committed = e.block();
           b().br_cond(b().cmp(Cond::Eq, n, ci(64)), c64, {}, clanes, {});
@@ -1103,10 +1183,10 @@ struct BlockGen {
                     to_tail, {});
         b().set_block(to_tail);
         b().br(tail, {next});
-        // A lane failed: the block's trips run as the plain loop.
         b().set_block(fail);
         bump(3);
-        b().br(rep, {b().add(lo, s), b().add(b().add(lo, s), n), then});
+        b().br(rep, {b().add(b().add(lo, s), b().param(fail, 0)),
+                     b().add(b().add(lo, s), n), then});
       }
       b().set_block(tail);
       {
@@ -1264,7 +1344,7 @@ struct BlockGen {
       b().br(head, {b().add(i, ci(W))});
       b().set_block(done);
     }
-    for (int32_t k = 0; k < n_sh; ++k) {
+    for (int32_t k = 0; k < n_sh && !fuse_commit; ++k) {
       if (p.shadow_fill[(size_t)k]) bcast_tile(p.shadow0 + k, -0.0, n);
       if (p.shadow_partial[(size_t)k]) bcast_tile(mask0 + k, 0.0, n);
     }
