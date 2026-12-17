@@ -27,6 +27,7 @@
 #include <microjit/ir.hpp>
 #include <microjit/target.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -59,7 +60,58 @@ struct Ent {
   bool dirty = false;    // memory does not hold v yet
   uint32_t val = kNone;  // the StanLIR value that put it (dead stores)
 };
-using Env = std::map<int64_t, Ent>;
+// Key -> Ent, sorted by key: a flat vector rather than a std::map, because
+// every branch copies the environment (hundreds of entries in big models)
+// and a copy is then one allocation. New keys come mostly in ascending
+// order, so most inserts append.
+class Env {
+ public:
+  using value_type = std::pair<int64_t, Ent>;
+  using iterator = std::vector<value_type>::iterator;
+  using const_iterator = std::vector<value_type>::const_iterator;
+  iterator begin() { return v_.begin(); }
+  iterator end() { return v_.end(); }
+  const_iterator begin() const { return v_.begin(); }
+  const_iterator end() const { return v_.end(); }
+  size_t size() const { return v_.size(); }
+  bool empty() const { return v_.empty(); }
+  void clear() { v_.clear(); }
+  iterator lower_bound(int64_t k) {
+    return std::lower_bound(
+        v_.begin(), v_.end(), k,
+        [](const value_type& e, int64_t key) { return e.first < key; });
+  }
+  iterator find(int64_t k) {
+    const iterator it = lower_bound(k);
+    return it != v_.end() && it->first == k ? it : v_.end();
+  }
+  const_iterator lower_bound(int64_t k) const {
+    return std::lower_bound(
+        v_.begin(), v_.end(), k,
+        [](const value_type& e, int64_t key) { return e.first < key; });
+  }
+  const_iterator find(int64_t k) const {
+    const const_iterator it = lower_bound(k);
+    return it != v_.end() && it->first == k ? it : v_.end();
+  }
+  size_t count(int64_t k) const { return find(k) != v_.end() ? 1 : 0; }
+  Ent& operator[](int64_t k) {
+    if (v_.empty() || v_.back().first < k) {
+      v_.emplace_back(k, Ent{});
+      return v_.back().second;
+    }
+    const iterator it = lower_bound(k);
+    if (it->first == k) return it->second;
+    return v_.insert(it, value_type(k, Ent{}))->second;
+  }
+  // Appends (k, e); k is above every key present.
+  void append(int64_t k, const Ent& e) { v_.emplace_back(k, e); }
+  iterator erase(iterator it) { return v_.erase(it); }
+  iterator erase(iterator a, iterator b) { return v_.erase(a, b); }
+
+ private:
+  std::vector<value_type> v_;
+};
 // The most keys the environment holds between ops (see emit_region).
 constexpr size_t kEnvCap = 4096;
 

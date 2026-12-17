@@ -891,9 +891,8 @@ void Emitter::join(std::vector<Arm> arms) {
         exact &= e.iexact;
       }
       if (same) {
-        merged.emplace_hint(merged.end(), key,
-                            Ent{e0.v, same_i ? e0.i : Value{}, same_i && exact,
-                                dirty, same_val ? e0.val : kNone});
+        merged.append(key, Ent{e0.v, same_i ? e0.i : Value{}, same_i && exact,
+                               dirty, same_val ? e0.val : kNone});
         continue;
       }
       if (dirty) {
