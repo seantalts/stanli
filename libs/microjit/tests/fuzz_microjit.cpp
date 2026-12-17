@@ -2,13 +2,14 @@
 // reference interpreter and natively on every target this machine can
 // execute, with the optimizer off and on; results must match bit for bit
 // (NaN payloads aside). Also checks that optimizing never changes the
-// interpreter's result, for W = 2, 4 and 8 on every machine.
+// interpreter's result, for W = 2, 4 and 8 on every machine. Programs with
+// W = 2 also run as WebAssembly under Node when it is found (wasm_node.hpp).
 //
 //   fuzz_microjit [--count N] [--seed S] [--lanes W]
 #include <cstdlib>
 #include <map>
 
-#include "fuzz_gen.hpp"
+#include "wasm_node.hpp"
 
 using namespace mjt;
 
@@ -25,6 +26,7 @@ int main(int argc, char** argv) {
     else if (a == "--lanes")
       only_lanes = std::atoi(argv[i + 1]);
   }
+  wasm_enable("fuzz");
   const InterpOptions io = helper_thunks();
   int fails = 0, runs = 0;
   std::map<int, int> programs;
@@ -64,6 +66,7 @@ int main(int argc, char** argv) {
       if (fails >= 10) break;
     }
   }
+  fails += wasm_report("microjit fuzz");
   std::printf("microjit fuzz: %d programs (", count);
   for (const auto& p : programs) std::printf(" W=%d:%d", p.first, p.second);
   std::printf(" ), %d native runs on", runs);

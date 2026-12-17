@@ -105,6 +105,17 @@ struct Buffers {
 // variants (a Win64 target on a non-Windows host).
 using BuildFn = std::function<void(Builder&, bool ms)>;
 
+// Called by differential() for each function with W = 2, with the
+// interpreter's result (wasm_node.hpp runs it as WebAssembly under Node).
+using WasmHook = std::function<void(
+    const Function& fn, const Buffers& buf, const std::vector<uint64_t>& extra,
+    uint64_t ref, const std::vector<uint64_t>& ref_out,
+    const std::string& what)>;
+inline WasmHook& wasm_hook() {
+  static WasmHook h;
+  return h;
+}
+
 inline bool build_fn(Function& fn, const BuildFn& body, const Sig& sig,
                      int lanes, bool ms) {
   Builder b(fn, lanes, sig);
@@ -142,6 +153,8 @@ inline int differential(const BuildFn& body, const Sig& sig, int lanes,
     std::printf("%s: interp failed: %s\n", what.c_str(), err.c_str());
     return 1;
   }
+  if (lanes == 2 && wasm_hook())
+    wasm_hook()(fn, buf, extra, ref, ref_out, what);
   // The optimizer must not change the interpreter's answer either.
   {
     Function f2 = fn;

@@ -80,6 +80,18 @@ Target Target::x64_avx2(Abi abi) {
   return t;
 }
 
+Target Target::wasm_simd128() {
+  Target t;
+  t.isa = Isa::Wasm;
+  t.abi = Abi::Wasm;
+  t.lanes = 2;
+  // f64.floor/ceil/trunc/nearest exist; Round (half away from zero) is
+  // built from them. Relaxed SIMD's madd may or may not fuse, so Fma is a
+  // call (legalize).
+  t.has_round = true;
+  return t;
+}
+
 Target Target::host() {
 #if defined(__aarch64__) || defined(_M_ARM64)
   return a64_neon(host_abi());
@@ -92,6 +104,7 @@ Target Target::host() {
 }
 
 bool host_can_run(const Target& t) {
+  if (t.isa == Isa::Wasm) return false;  // a WebAssembly engine runs it
   if (t.abi != Target::host_abi()) {
     // SysV code can run under Win64 hosts and vice versa only through a
     // compiler attribute (ms_abi / sysv_abi); the tests use that.
@@ -121,6 +134,7 @@ bool host_can_run(const Target& t) {
 
 const char* Target::name() const {
   if (isa == Isa::A64) return "a64-neon";
+  if (isa == Isa::Wasm) return "wasm-simd128";
   if (avx2) return abi == Abi::Win64 ? "x64-avx2-win64" : "x64-avx2";
   if (has_round) return abi == Abi::Win64 ? "x64-sse41-win64" : "x64-sse41";
   return abi == Abi::Win64 ? "x64-sse2-win64" : "x64-sse2";
