@@ -456,10 +456,19 @@ void Emitter::with_slow_path(OpId oi, const Op& op, int depth,
   std::vector<Arm> arms;
   arms.push_back(Arm{b().current(), env_});
   // The slow path: the interpreter raises the op's error. Should it succeed
-  // after all, its outputs are in memory and the join reads them back.
+  // after all, its outputs are in memory. The slow arm reads back those
+  // that the fast arm holds, so that the join passes them as parameters
+  // and the fast path need not store and reload them.
+  const Env fast_env = env_;
   b().set_block(slow);
   env_ = before;
   fallback(oi, op, depth, false);
+  if (op.n_regions == 0)
+    for (int k = 0; k < op.n_out; ++k) {
+      const ValueId y = out(op, k);
+      for (int64_t j = 0; j < L(y); ++j)
+        if (fast_env.count(voff(y) + j)) get(y, j);
+    }
   arms.push_back(Arm{b().current(), env_});
   join(std::move(arms));
 }
