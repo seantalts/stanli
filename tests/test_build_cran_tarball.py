@@ -229,9 +229,24 @@ class UnstagedIncludesTest(unittest.TestCase):
             (src / "include/stan/a.hpp").write_text(
                 '#include <stan/b.hpp>\n#include <vector>\n'
                 '#include <Eigen/Dense>\n#include "local.h"\n'
+                '#include <boost/math/tools/config.hpp>\n'
                 '#include "stan/a.hpp"\n')
             found = cran.unstaged_includes(src)
-        self.assertEqual(sorted(found), ["local.h", "stan/b.hpp"])
+        self.assertEqual(sorted(found), ["Eigen/Dense", "local.h",
+                                         "stan/b.hpp"])
+
+    def test_reads_eigen_headers_without_a_suffix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / "include/Eigen/src/Core/arch/SSE").mkdir(parents=True)
+            (src / "include/Eigen/src/Core/arch/SSE/PacketMath.h").touch()
+            (src / "include/Eigen/Core").write_text(
+                '#include "src/Core/arch/SSE/PacketMath.h"\n'
+                '#include "src/Core/arch/AltiVec/PacketMath.h"\n'
+                '#include "src/Core/Missing.h"\n')
+            found = cran.unstaged_includes(src)
+        # AltiVec is a CPU whose SIMD code the package does not ship.
+        self.assertEqual(found, {"src/Core/Missing.h": ["include/Eigen/Core"]})
 
 
 class ConfigureTest(unittest.TestCase):
@@ -283,6 +298,13 @@ class ConfigureTest(unittest.TestCase):
             self.run_configure("aarch64-unknown-linux-gnu"),
             "PKG_CPPFLAGS = -Iinclude "
             "-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false\n" + self.LIBS)
+
+    def test_cpus_without_shipped_simd_code_turn_eigen_simd_off(self):
+        self.assertEqual(
+            self.run_configure("powerpc64le-unknown-linux-gnu"),
+            "PKG_CPPFLAGS = -Iinclude "
+            "-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false "
+            "-DEIGEN_DONT_VECTORIZE\n" + self.LIBS)
 
     def test_gnu_ld_links_without_keeping_memory(self):
         self.assertEqual(

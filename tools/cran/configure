@@ -16,6 +16,12 @@ case "$machine" in
   x86_64* | amd64* | i?86*) arch_cppflags= ;;
   *) arch_cppflags=-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false ;;
 esac
+# The package ships Eigen's SIMD code only for x86 and arm64. Eigen on other
+# CPUs uses its portable scalar code.
+case "$machine" in
+  x86_64* | amd64* | i?86* | aarch64* | arm64*) ;;
+  *) arch_cppflags="$arch_cppflags -DEIGEN_DONT_VECTORIZE" ;;
+esac
 libs=`"${R_HOME}/bin/Rscript" tools/ldflags.R` || exit 1
 # GNU ld holds the symbol tables of every input file in memory while it
 # links. With the debug information from R's -g, that made the link the

@@ -6,18 +6,24 @@ instead compiles the runtime into stanli.so from source, without the JIT and
 without the embedded stanc3 (R compiles models with inst/js/stanc.js). This
 script stages that package and builds its tarball:
 
-  * r/ as tracked in git, with a DESCRIPTION that links to BH, RcppEigen,
-    RcppParallel and StanHeaders;
+  * r/ as tracked in git, with a DESCRIPTION that links to BH, RcppParallel
+    and StanHeaders;
   * src/runtime/: the runtime sources that CMakeLists.txt compiles into
     libstanli (STANLI_IR_SOURCES, STANLI_RUNTIME_SOURCES and stanli_shared's
     own sources), less the excluded ones below, and the headers they include;
-  * src/include/: only the pinned Stan Math, Stan and RapidJSON headers that
-    those sources include, found by running the compiler with -MM on every
-    source;
+  * src/include/: only the pinned Stan Math, Stan, Eigen and RapidJSON
+    headers that those sources include, found by running the compiler with
+    -MM on every source, plus Eigen's headers for every CPU's SIMD
+    instructions;
   * src/sundials/: SUNDIALS' nvector_serial.c, which the fixed-length vector
     sources compile again. The rest of SUNDIALS comes from StanHeaders'
-    libStanHeaders.a; Boost, Eigen and TBB come from BH, RcppEigen and
-    RcppParallel.
+    libStanHeaders.a; Boost and TBB come from BH and RcppParallel.
+
+The package does not use RcppEigen's Eigen. Stan Math sets
+NumTraits<var>::RequireInitialization to 0, and the Eigen 5.0.1 release then
+zero-fills var matrices with memset, which leaves their vari pointers null.
+Stan Math's pinned Eigen carries a patch to Fill.h for this (see its
+STAN_CHANGES.md); Eigen 3.4 does not use memset there.
 
   tools/build_cran_tarball.py [--out DIR] [--check] [--jobs N]
 
@@ -27,8 +33,8 @@ and the R packages on the include path, and fails if a header is missing or
 if a Stan header resolves to StanHeaders' older copy. It also checks the
 tarball size, path lengths, the Makevars files and the source inventory.
 
-The staging and tracing need R with BH, RcppEigen, RcppParallel and
-StanHeaders installed, because the trace uses their headers.
+The staging and tracing need R with BH, RcppParallel and StanHeaders
+installed, because the trace uses their headers.
 """
 from __future__ import annotations
 
@@ -91,18 +97,38 @@ KNOWN_UNSTAGED_INCLUDES = {
     "rapidjson/istreamwrapper.h", "stan/io/validate_zero_buf.hpp",
     # RapidJSON: MSVC before 2013 only, and an example in a comment.
     "msinttypes/stdint.h", "msinttypes/inttypes.h", "rapidjson/...",
+    # Eigen: EIGEN_USE_AOCL, EIGEN_USE_MKL, EIGEN_USE_BLAS, EIGEN_USE_LAPACKE,
+    # EIGEN_GEMM_THREADPOOL, HIP builds, and FFT back ends other than kissfft.
+    "amdlibm.h", "amdlibm_vec.h", "cblas.h", "blis.h", "../../misc/blas.h",
+    "Eigen/src/Core/arch/HIP/hcc/math_constants.h", "mkl_lapacke.h",
+    "ThreadPool", "src/Core/Assign_AOCL.h", "src/Core/Assign_MKL.h",
+    "src/misc/lapacke.h", "src/misc/lapacke_helpers.h",
+    "src/FFT/duccfft_impl.h", "src/FFT/fftw_impl.h", "src/FFT/imklfft_impl.h",
+    "src/FFT/pocketfft_impl.h",
 }
+# Eigen's back ends for an external BLAS or LAPACKE, which are also behind
+# EIGEN_USE_BLAS, EIGEN_USE_LAPACKE or EIGEN_USE_MKL_ALL.
+KNOWN_UNSTAGED_SUFFIXES = ("_BLAS.h", "_LAPACKE.h")
 
-LINKING_TO = ["BH", "RcppEigen", "RcppParallel", "StanHeaders"]
+# Eigen's SIMD code for each CPU is in Eigen/src/Core/arch/<CPU>/, and the
+# compiler flags pick which directory Eigen includes, so the trace finds only
+# the one for the machine that builds the tarball. The package stages these
+# directories whole: x86 up to AVX512 and arm64 with NEON or SVE, as -march
+# may select. Other CPUs build Eigen without SIMD (configure defines
+# EIGEN_DONT_VECTORIZE there), and the GPU directories and the generic clang
+# vectors are opt-in, so --check accepts includes of the rest.
+EIGEN_ARCH_STAGED = ["AVX", "AVX512", "Default", "NEON", "SSE", "SVE"]
+EIGEN_ARCH_UNSTAGED = ["AltiVec", "clang", "GPU", "HIP", "HVX", "LSX", "MSA",
+                       "RVV10", "SYCL", "ZVector"]
+
+LINKING_TO = ["BH", "RcppParallel", "StanHeaders"]
 # Minimum versions. RcppParallel 6.2.0 is the first release that ships oneTBB
 # on every platform (Windows included), which is what -DTBB_INTERFACE_NEW
 # assumes. StanHeaders 2.32.5, the oldest 2.32 release on CRAN, has SUNDIALS
 # 6.1.1, the version that the pinned Stan Math is written against; 2.26.28,
-# the release before it, has SUNDIALS 5.6.1. The runtime builds against
-# RcppEigen 0.3.4 (Eigen 3.4) and 0.5 (Eigen 5).
+# the release before it, has SUNDIALS 5.6.1.
 DEPENDENCY_VERSIONS = {
     "BH": ">= 1.87.0-1",
-    "RcppEigen": ">= 0.3.4.0.0",
     "RcppParallel": ">= 6.2.0",
     "StanHeaders": ">= 2.32.5",
 }
@@ -298,10 +324,13 @@ def stage_map(repo: pathlib.Path) -> list[tuple[pathlib.Path, str]]:
     """Repository directories and where their files go under src/."""
     rapidjson = pinned_dir(repo, "deps/stan/lib/rapidjson_*")
     sundials = pinned_dir(repo, "deps/math/lib/sundials_*")
+    eigen = pinned_dir(repo, "deps/math/lib/eigen_*")
     # Resolved, because the trace resolves symbolic links (deps/ may be one).
     return [(root.resolve(), dest) for root, dest in [
         (repo / "deps/math/stan", "include/stan"),
         (repo / "deps/stan/src/stan", "include/stan"),
+        (eigen / "Eigen", "include/Eigen"),
+        (eigen / "unsupported", "include/unsupported"),
         (rapidjson / "rapidjson", "include/rapidjson"),
         (sundials / "src/nvector", "sundials/nvector"),
         (repo / "runtime", "runtime"),
@@ -326,6 +355,7 @@ def repo_include_flags(repo: pathlib.Path) -> list[str]:
     return [
         "-I" + str(repo / "deps/math"),
         "-I" + str(repo / "deps/stan/src"),
+        "-I" + str(pinned_dir(repo, "deps/math/lib/eigen_*")),
         "-I" + str(pinned_dir(repo, "deps/stan/lib/rapidjson_*")),
         "-I" + str(repo / "runtime/include"),
         "-I" + str(repo / "runtime/ext"),
@@ -431,6 +461,7 @@ def _get_field(fields: list[list[str]], name: str) -> str | None:
 
 COPYRIGHT_HOLDERS = [
     ('"Stan Development Team"', "Stan Math and Stan headers, stanc3"),
+    ('"Eigen authors"', "Eigen headers"),
     ('"THL A29 Limited, a Tencent company"', "RapidJSON headers"),
     ('"Milo Yip"', "RapidJSON headers"),
     ('"Walnutpie Developers"', "walnutpie headers"),
@@ -528,6 +559,12 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
                     f"{source} includes {dep}, which is neither in a staged "
                     "directory nor in an R package it links to")
             staged[dest] = pathlib.Path(dep)
+    arch = pinned_dir(repo, "deps/math/lib/eigen_*") / "Eigen/src/Core/arch"
+    for cpu in EIGEN_ARCH_STAGED:
+        for path in sorted((arch / cpu).rglob("*")):
+            if path.is_file():
+                dest = staged_path(path.resolve(), mapping)
+                staged[dest] = path.resolve()
 
     # The R package as tracked in git.
     configure = None
@@ -577,6 +614,9 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
     shutil.copy2(repo / "deps/stan/LICENSE.md", licenses / "stan-LICENSE.md")
     shutil.copy2(pinned_dir(repo, "deps/math/lib/sundials_*") / "LICENSE",
                  licenses / "sundials-LICENSE")
+    for path in sorted(pinned_dir(repo, "deps/math/lib/eigen_*").glob(
+            "COPYING.*")):
+        shutil.copy2(path, licenses / f"eigen-{path.name}")
     shutil.copy2(CRAN_TEMPLATES / "COPYRIGHTS", pkg / "inst/COPYRIGHTS")
     walnutpie = repo / "runtime/ext/walnutpie/LICENSE"
     (pkg / "src/runtime/ext/walnutpie").mkdir(parents=True, exist_ok=True)
@@ -591,6 +631,9 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
         "stan_headers": sum(1 for d in staged
                             if d.startswith("include/stan/")
                             and not d.startswith("include/stan/math/")),
+        "eigen_headers": sum(1 for d in staged
+                             if d.startswith(("include/Eigen/",
+                                              "include/unsupported/"))),
         "rapidjson_headers": sum(1 for d in staged
                                  if d.startswith("include/rapidjson/")),
         "runtime_files": sum(1 for d in staged if d.startswith("runtime/")),
@@ -630,18 +673,27 @@ def unstaged_includes(src: pathlib.Path) -> dict[str, list[str]]:
     anything else the package can see, keyed by the header named.
 
     Headers from the system and the LinkingTo packages are also absent from
-    src/, so this only reports names under stan/, stanli/ and rapidjson/,
-    the trees that the package stages, and quoted includes.
+    src/, so this only reports names under the trees that the package
+    stages, and quoted includes. Eigen's top-level headers, such as
+    Eigen/Core, have no suffix.
     """
     roots = [src / d for d in STAGED_INCLUDES]
     found: dict[str, list[str]] = {}
     for path in sorted(src.rglob("*")):
-        if path.suffix not in (".hpp", ".h", ".cpp", ".c", ".inc"):
+        rel = path.relative_to(src).as_posix()
+        eigen_top = path.suffix == "" and path.is_file() and rel.startswith(
+            ("include/Eigen/", "include/unsupported/Eigen/"))
+        if path.suffix not in (".hpp", ".h", ".cpp", ".c", ".inc") and \
+                not eigen_top:
             continue
         for kind, name in INCLUDE_LINE.findall(
                 path.read_text(errors="replace")):
             if kind == "<" and not name.startswith(
-                    ("stan/", "stanli/", "rapidjson/")):
+                    ("stan/", "stanli/", "rapidjson/", "Eigen/",
+                     "unsupported/Eigen/")):
+                continue
+            if any(f"src/Core/arch/{cpu}/" in name
+                   for cpu in EIGEN_ARCH_UNSTAGED):
                 continue
             candidates = [r / name for r in roots]
             if kind == '"':
@@ -687,7 +739,8 @@ def check_tarball(tarball: pathlib.Path, repo: pathlib.Path | None,
                 else:
                     problems.append(f"no source for object {obj}")
             for name, users in unstaged_includes(src).items():
-                if name not in KNOWN_UNSTAGED_INCLUDES:
+                if name not in KNOWN_UNSTAGED_INCLUDES and \
+                        not name.endswith(KNOWN_UNSTAGED_SUFFIXES):
                     problems.append(f"{users[0]} includes {name}, which is "
                                     "not staged (a platform-specific "
                                     "include that the trace cannot see?)")

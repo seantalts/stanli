@@ -11,6 +11,13 @@ src/include/stan/ (except stan/math/) ... Stan library headers
     Copyright (c) Stan Developers and their Assignees. BSD 3-Clause.
     inst/licenses/stan-LICENSE.md
 
+src/include/Eigen/, src/include/unsupported/ ... Eigen headers, from the
+    copy that Stan Math pins, with Stan's patches (Stan Math's
+    lib/eigen_5.0.1/STAN_CHANGES.md lists them)
+    Copyright (c) the Eigen authors. Mostly MPL 2.0; a few files are under
+    BSD, MINPACK or Apache 2.0 terms, as their headers say.
+    inst/licenses/eigen-COPYING.*
+
 src/include/rapidjson/ ... RapidJSON headers, used by Stan's JSON reader
     Copyright (C) 2015 THL A29 Limited, a Tencent company, and Milo Yip.
     MIT. The license text is at the top of each header.
