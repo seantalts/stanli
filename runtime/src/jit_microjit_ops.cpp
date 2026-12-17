@@ -540,8 +540,11 @@ bool Emitter::lower_check_index(OpId oi, const Op& op, int depth) {
   return true;
 }
 
+// kInsertSaveOld: the old element goes onto the f64 tape after the index
+// check and before the write, as in exec_insert.
 bool Emitter::lower_insert(OpId oi, const Op& op, int depth) {
-  if (op.n_in != 3 || (op.law & (kInsertRun | kInsertSaveOld))) return false;
+  if (op.n_in != 3 || (op.law & kInsertRun)) return false;
+  const bool save_old = (op.law & kInsertSaveOld) != 0;
   const ValueId x = in(op, 0), idx = in(op, 1), v = in(op, 2), y = out(op);
   if (L(idx) != 1 || L(v) != 1) return false;
   const auto& t = m_.type(x);
@@ -550,6 +553,7 @@ bool Emitter::lower_insert(OpId oi, const Op& op, int depth) {
   if (L(y) != size) return false;
   if (const int64_t k = const_index(idx, size);
       k >= 0 && (voff(y) == voff(x) || size <= kMaxUnroll)) {
+    if (save_old) push_tape_f64(get(x, k));
     if (voff(y) != voff(x))
       for (int64_t j = 0; j < size; ++j)
         if (j != k) put(y, j, get(x, j));
@@ -563,6 +567,8 @@ bool Emitter::lower_insert(OpId oi, const Op& op, int depth) {
     flush_range(voff(y), voff(y) + size);
     forget_range(voff(y), voff(y) + size);
     const ElemAddr a = elem_addr(V_, voff(y), ctr);
+    if (save_old)
+      push_tape_f64(b().load_idx(Type::F64, a.base, a.idx, 3, vtag_idx(y)));
     b().store_idx(rv, a.base, a.idx, 3, vtag_idx(y));
     return true;
   }
@@ -573,6 +579,10 @@ bool Emitter::lower_insert(OpId oi, const Op& op, int depth) {
       [&](mj::Block slow) {
         const Value at = index_of(idx, size, slow);
         const Value rv = get(v);
+        if (save_old) {
+          const ElemAddr o = elem_addr(V_, voff(x), at);
+          push_tape_f64(b().load_idx(Type::F64, o.base, o.idx, 3, vtag_idx(x)));
+        }
         if (voff(y) != voff(x)) {
           if (size <= kMaxUnroll) {
             for (int64_t k = 0; k < size; ++k) {
@@ -662,32 +672,41 @@ void Emitter::acc_adj(int64_t byte_off, Value x, bool overwrite, bool neg) {
   store_adj(byte_off, r);
 }
 
-// kCompensated BinaryRule (fold_each): ta = -0.0 + rule, then a compensated
-// add into each active cell.
+// kCompensated BinaryRule (fold_each): for each element n of the seed, in
+// order, ta = -0.0 + rule and tb = -0.0 + rule, each folded into its active
+// cell (a scalar operand and its cell take every element's term).
 bool Emitter::lower_adj_fold_binary(const Op& op) {
   const ValueId da = in(op, 0), db = in(op, 1), va = in(op, 2), vb = in(op, 3),
                 s = in(op, 5);
   const bool act_a = (op.aux >> 16) & 1u, act_b = (op.aux >> 17) & 1u;
   if ((act_a && !has_cell(da)) || (act_b && !has_cell(db))) return false;
-  if (L(s) != 1 || L(va) != 1 || L(vb) != 1) return false;
-  if ((act_a && L(da) != 1) || (act_b && L(db) != 1)) return false;
+  const int64_t n = L(s), la = L(va), lb = L(vb);
+  if (n < 1 || n > kMaxUnroll || (la != 1 && la != n) || (lb != 1 && lb != n))
+    return false;
+  if ((act_a && L(da) != la) || (act_b && L(db) != lb)) return false;
   const BinaryOp bop = (BinaryOp)(op.aux & 0xFFFFu);
   if (bop != BinaryOp::Add && bop != BinaryOp::Sub && bop != BinaryOp::Mul)
     return false;
-  const auto fold = [&](ValueId cell, bool for_a) {
-    const Value t = get(s);
-    Value x = bop == BinaryOp::Mul ? b().mul(t, get(for_a ? vb : va)) : t;
-    x = bop == BinaryOp::Sub && !for_a ? b().sub(cf(-0.0), x)
-                                       : b().add(cf(-0.0), x);
-    fold_cell_x(cell, x);
-  };
-  if (act_a) fold(da, true);
-  if (act_b) fold(db, false);
+  for (int64_t k = 0; k < n; ++k) {
+    const int64_t ia = la == 1 ? 0 : k, ib = lb == 1 ? 0 : k;
+    const auto fold = [&](ValueId cell, int64_t i, bool for_a) {
+      const Value t = get(s, k);
+      Value x = bop == BinaryOp::Mul
+                    ? b().mul(t, for_a ? get(vb, ib) : get(va, ia))
+                    : t;
+      x = bop == BinaryOp::Sub && !for_a ? b().sub(cf(-0.0), x)
+                                         : b().add(cf(-0.0), x);
+      fold_cell_x(cell, x, i);
+    };
+    if (act_a) fold(da, ia, true);
+    if (act_b) fold(db, ib, false);
+  }
   return true;
 }
 
-void Emitter::fold_cell_x(ValueId cell, Value x) {
-  const int64_t co = coff(cell) * 8, eo = comp_off(cell);
+void Emitter::fold_cell_x(ValueId cell, Value x, int64_t i) {
+  const int64_t co = (coff(cell) + i) * 8,
+                eo = comp_off(cell) < 0 ? -1 : comp_off(cell) + 8 * i;
   Value c = load_adj(co);
   if (eo < 0) {
     store_adj(co, b().add(c, x));
@@ -1005,11 +1024,7 @@ bool Emitter::lower_adj_indexed(OpId oi, const Op& op, int depth) {
 // than to the environment, which would otherwise hold hundreds of them.
 constexpr int64_t kTapeInline = 64;
 
-bool Emitter::lower_push_f64(const Op& op) {
-  int64_t total = 0;
-  for (int k = 0; k < op.n_in; ++k) total += L(in(op, k));
-  if (total >= (1ll << 28)) return false;
-  const bool big = total > kTapeInline;
+Value Emitter::tape_room(int64_t total) {
   // top + total > cap: grow, in a cold block.
   const Value top = getk(kKeyTapeTop);
   const Value cap =
@@ -1028,9 +1043,22 @@ bool Emitter::lower_push_f64(const Op& op) {
     arms.push_back(Arm{b().current(), env_});
   }
   join(std::move(arms));
-  const Value base = getk(kKeyTapeBase);
-  const Value t = getk(kKeyTapeTop);
-  const Value at = b().add(base, b().shl(t, ci(3)));
+  return getk(kKeyTapeTop);
+}
+
+void Emitter::push_tape_f64(Value x) {
+  const Value t = tape_room(1);
+  b().store(x, b().add(getk(kKeyTapeBase), b().shl(t, ci(3))), 0, kTapeTag);
+  putk(kKeyTapeTop, b().add(t, ci(1)));
+}
+
+bool Emitter::lower_push_f64(const Op& op) {
+  int64_t total = 0;
+  for (int k = 0; k < op.n_in; ++k) total += L(in(op, k));
+  if (total >= (1ll << 28)) return false;
+  const bool big = total > kTapeInline;
+  const Value t = tape_room(total);
+  const Value at = b().add(getk(kKeyTapeBase), b().shl(t, ci(3)));
   int64_t pos = 0;
   for (int k = 0; k < op.n_in; ++k) {
     const ValueId v = in(op, k);

@@ -463,7 +463,13 @@ class Emitter {
   void store_adj(int64_t byte_off, mj::Value x);
   void acc_adj(int64_t byte_off, mj::Value x, bool overwrite, bool neg);
   // fold_add into the adjoint of `cell` and its compensation cell, if any.
-  void fold_cell_x(ValueId cell, mj::Value x);
+  // The f64 tape's top once it has room for total more elements (growing
+  // it in a cold block); the caller stores them there and moves the top.
+  mj::Value tape_room(int64_t total);
+  // Pushes one f64 onto the tape (TapePushF64 of a scalar).
+  void push_tape_f64(mj::Value x);
+  // fold_add of x into element i of cell (and its compensation, if any).
+  void fold_cell_x(ValueId cell, mj::Value x, int64_t i = 0);
   // The value that an adjoint op last stored to a cell (byte offset off),
   // so that a read of the cell by the next op takes it instead of loading.
   struct LastAdj {
