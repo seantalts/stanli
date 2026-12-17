@@ -770,6 +770,38 @@ void test_cold_blocks() {
   });
 }
 
+// Hot calls in a loop with many values live across them and used only
+// after the loop: the allocator may keep such values in their stack slots
+// rather than save them around every call.
+void test_hot_calls() {
+  for (int W : {2, 4})
+    check_ms(
+        "hot calls, long-lived values W=" + std::to_string(W),
+        [](Builder& b, bool ms) {
+          std::vector<Value> live;
+          for (int i = 0; i < 24; ++i) live.push_back(ld(b, Type::F64, i));
+          Value vv = ld(b, Type::F64V, 1);
+          Block head = b.block({Type::I64, Type::F64}), body = b.block(),
+                done = b.block();
+          b.br(head, {b.ci64(0), b.cf64(0)});
+          b.set_block(head);
+          Value k = b.param(head, 0), acc = b.param(head, 1);
+          b.br_cond(b.cmp(Cond::Lt, k, b.ci64(5)), body, {}, done, {});
+          b.set_block(body);
+          Value x = b.load_idx(Type::F64, b.arg(0), k, 3);
+          Value c = call_h(b, ms, 7, {x});
+          Value d = call_h(b, ms, 0, {c, live[2]});
+          b.br(head, {b.add(k, b.ci64(1)), b.add(acc, d)});
+          b.set_block(done);
+          Value s = acc;
+          for (Value v : live) s = b.add(s, v);
+          st(b, s, 0);
+          st(b, b.add(vv, b.splat(acc)), 1);
+          b.ret();
+        },
+        Type::Void, W);
+}
+
 void test_wide_args() {
   Rng r(5);
   const std::vector<uint64_t> extra = wide_args(r);
@@ -1126,6 +1158,7 @@ int main() {
   test_calls();
   test_pressure_loops();
   test_cold_blocks();
+  test_hot_calls();
   test_wide_args();
   test_large_frames();
   std::printf("microjit unit: %d cases, %d native runs on", g_cases, g_runs);

@@ -249,15 +249,29 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   // Calls.
   std::vector<int32_t> call_pos;
   std::vector<uint32_t> call_id;
+  // save_cost[k]: what saving a value around calls [0, k) costs (a store
+  // and a load per call, weighted by how often the call runs).
+  std::vector<double> save_cost{0.0};
   for (uint32_t b : order)
     for (uint32_t id : fn.blocks[b].insts)
       if (fn.insts[id].op == Op::Call) {
         call_pos.push_back(ipos[id]);
         call_id.push_back(id);
+        save_cost.push_back(save_cost.back() + 2 * freq(b));
       }
   auto crosses = [&](uint32_t v) {
     auto it = std::upper_bound(call_pos.begin(), call_pos.end(), start[v]);
     return it != call_pos.end() && *it < end[v];
+  };
+  // What saving v around the calls inside its interval costs.
+  auto saves_cost = [&](uint32_t v) {
+    const size_t a =
+        (size_t)(std::upper_bound(call_pos.begin(), call_pos.end(), start[v]) -
+                 call_pos.begin());
+    const size_t z =
+        (size_t)(std::lower_bound(call_pos.begin(), call_pos.end(), end[v]) -
+                 call_pos.begin());
+    return z > a ? save_cost[z] - save_cost[a] : 0.0;
   };
 
   // Hints.
@@ -410,6 +424,13 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
       if (allocatable(cls, hints[i])) try_reg(hints[i], false);
     for (int i = 0; i < ri.norder[cls] && pick < 0; ++i)
       try_reg(ri.order[cls][i], false);
+    if (pick >= 0 && cx && !preserves(cls, pick, v) &&
+        (stress ? rnd(2) == 0 : saves_cost(v) > weight[v])) {
+      // Saving v around each call costs more than keeping it in its stack
+      // slot, where each use loads it.
+      spilled[v] = 1;
+      continue;
+    }
     if (pick < 0) {
       // Spill the cheapest of the active intervals of this class and v.
       uint32_t victim = v;
