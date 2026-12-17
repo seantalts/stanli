@@ -8,7 +8,6 @@
 // namespace. A source with a namespace-scope using-directive goes last.
 
 #include "scalar_binary.cpp"        // NOLINT(bugprone-suspicious-include)
-#include "fused_glm_gather.cpp"     // NOLINT(bugprone-suspicious-include)
 #include "eltwise_expr.cpp"         // NOLINT(bugprone-suspicious-include)
 #include "message.cpp"              // NOLINT(bugprone-suspicious-include)
 #include "hmm_marginal.cpp"         // NOLINT(bugprone-suspicious-include)

@@ -9,4 +9,3 @@
 
 #include "matrix_gp.cpp"        // NOLINT(bugprone-suspicious-include)
 #include "matrix_tail_cdf.cpp"  // NOLINT(bugprone-suspicious-include)
-#include "elementwise.cpp"      // NOLINT(bugprone-suspicious-include)

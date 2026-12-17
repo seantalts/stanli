@@ -7,10 +7,9 @@
 // Sources in one bundle must not define the same name in an anonymous
 // namespace. A source with a namespace-scope using-directive goes last.
 
-#include "rng_draw.cpp"              // NOLINT(bugprone-suspicious-include)
-#include "builtin_registry.cpp"      // NOLINT(bugprone-suspicious-include)
-#include "density_registry.cpp"      // NOLINT(bugprone-suspicious-include)
-#include "function_registry.cpp"     // NOLINT(bugprone-suspicious-include)
-#include "kernel_registry.cpp"       // NOLINT(bugprone-suspicious-include)
-#include "execution_report.cpp"      // NOLINT(bugprone-suspicious-include)
-#include "stanlir_model_runner.cpp"  // NOLINT(bugprone-suspicious-include)
+#include "rng_draw.cpp"           // NOLINT(bugprone-suspicious-include)
+#include "builtin_registry.cpp"   // NOLINT(bugprone-suspicious-include)
+#include "density_registry.cpp"   // NOLINT(bugprone-suspicious-include)
+#include "function_registry.cpp"  // NOLINT(bugprone-suspicious-include)
+#include "kernel_registry.cpp"    // NOLINT(bugprone-suspicious-include)
+#include "execution_report.cpp"   // NOLINT(bugprone-suspicious-include)

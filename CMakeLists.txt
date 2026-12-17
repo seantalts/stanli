@@ -471,6 +471,7 @@ set(STANLI_MATRIX_KERNEL_SOURCES
   runtime/kernels/unity_matrix_factor.cpp
   runtime/kernels/unity_matrix_product.cpp
   runtime/kernels/unity_matrix_gp.cpp
+  runtime/kernels/elementwise.cpp
   runtime/kernels/unity_matrix_glm.cpp
   runtime/kernels/matrix_wiener.cpp
   runtime/kernels/unity_matrix_solve_a.cpp
@@ -494,13 +495,21 @@ set(STANLI_MATRIX_KERNEL_SOURCES
 # single, because GCC's -Wsubobject-linkage warns about their classes outside
 # the main source file. stanlir_lower_mir.cpp and stanlir_passes.cpp must not
 # share a bundle: overloads in the first would take calls in the second.
+# Some hot sources stay single because GCC inlines less inside a bundle, and
+# that made small models up to 9% slower on x86-64: stanlir_ad.cpp (Stan Math's
+# scalar functions in its derivative rules), stanlir_model_runner.cpp (the
+# Executor gradient path), fused_glm_gather.cpp and elementwise.cpp. Before
+# adding a hot kernel to a bundle, compare instructions per gradient on Linux
+# GCC with perf stat.
 set(STANLI_RUNTIME_SOURCES
   runtime/src/unity_registries.cpp
+  runtime/src/stanlir_model_runner.cpp
   runtime/src/unity_mir.cpp
   runtime/src/unity_runtime_misc.cpp
   runtime/src/unity_services.cpp
   runtime/kernels/unity_probability.cpp
   runtime/kernels/unity_kernels_misc.cpp
+  runtime/kernels/fused_glm_gather.cpp
   runtime/kernels/densities_cdf_a.cpp
   ${STANLI_MATRIX_KERNEL_SOURCES}
   runtime/kernels/unity_dlm_obs.cpp
@@ -533,7 +542,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
   check_cxx_compiler_flag(-falign-loops=32 STANLI_HAVE_ALIGN_LOOPS)
   if(STANLI_HAVE_ALIGN_LOOPS)
     # The matrix_solve files were not part of matrix_fns.cpp and keep the
-    # default. elementwise.cpp is in unity_matrix_gp.cpp.
+    # default.
     set(_aligned ${STANLI_MATRIX_KERNEL_SOURCES})
     list(FILTER _aligned EXCLUDE REGEX "matrix_solve")
     set_property(SOURCE ${_aligned}
@@ -546,8 +555,9 @@ endif()
 set(STANLI_IR_SOURCES
   runtime/src/unity_stanlir_build.cpp
   runtime/src/unity_stanlir_core.cpp
-  runtime/src/unity_stanlir_passes.cpp
   runtime/src/unity_stanlir_run.cpp
+  runtime/src/stanlir_ad.cpp
+  runtime/src/stanlir_passes.cpp
   runtime/src/stanlir_interp.cpp
   runtime/src/stanlir_runner.cpp
   runtime/src/stanlir_builder.cpp
@@ -592,7 +602,8 @@ if(EMSCRIPTEN)
   # model prep does not flood V8's background TurboFan tier-up queue ahead of
   # the JIT-emitted gradient module.
   set_property(SOURCE
-    runtime/src/unity_stanlir_passes.cpp
+    runtime/src/stanlir_ad.cpp
+    runtime/src/stanlir_passes.cpp
     runtime/src/jit_microjit.cpp
     runtime/src/jit_microjit_ops.cpp
     runtime/src/jit_microjit_vec.cpp
