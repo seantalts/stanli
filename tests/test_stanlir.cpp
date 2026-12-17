@@ -3580,17 +3580,23 @@ void test_block_chunk_in_registers() {
         std::string("chunk_regs guard=") + (guard ? "1" : "0");
     expect_true(tag + " is a chunk-reduce block loop", chunk);
 
-    // Point: theta, phi, psi, lim, then x. Pattern 0 is finite; pattern 1
-    // overflows the first accumulator of chunk 1 (lanes 64 and 72) and the
-    // second (65 and 73), while the lane order cancels to a finite sum.
+    // Point: theta, phi, psi, lim, then x. Pattern 0 is finite. Pattern 1
+    // puts +-big at lanes 64, 65, 72 and 73, so their terms are infinite.
+    // Pattern 2 keeps every other lane off the theta branch and gives those
+    // four lanes xi * theta = +-big: the first accumulator of chunk 1 (lanes
+    // 64 and 72) overflows to +inf and the second (65 and 73) to -inf, while
+    // the interpreter's lane order cancels them to a finite sum.
     const auto point = [&](int pattern, double limit) {
-      std::vector<double> pt{1.25, -0.5, 0.375, limit};
-      for (int k = 0; k < N; ++k) pt.push_back(0.3 + 0.25 * (k % 9));
-      if (pattern == 1) {
-        pt[4 + 64] = big;
-        pt[4 + 65] = -big;
-        pt[4 + 72] = big;
-        pt[4 + 73] = -big;
+      std::vector<double> pt{pattern == 2 ? big / 1.5 : 1.25, -0.5, 0.375,
+                             limit};
+      for (int k = 0; k < N; ++k)
+        pt.push_back((pattern == 2 ? 2.3 : 0.3) + 0.25 * (k % 9));
+      if (pattern != 0) {
+        const double v = pattern == 1 ? big : 1.5;
+        pt[4 + 64] = v;
+        pt[4 + 65] = -v;
+        pt[4 + 72] = v;
+        pt[4 + 73] = -v;
       }
       return pt;
     };
@@ -3600,29 +3606,42 @@ void test_block_chunk_in_registers() {
       bool fails;
     };
     std::vector<Case> cases{{"finite", point(0, 1e9), false},
-                            {"overflow", point(1, 1e9), false}};
+                            {"overflow", point(1, 1e9), false},
+                            {"cancel", point(2, 1e9), false}};
     if (guard)
       for (const double at : {63.5, 100.5, 200.5})
         cases.push_back(
             {"reject after " + std::to_string((int)at), point(0, at), true});
     for (const Case& c : cases) {
       const std::string ct = tag + " " + c.name;
-      const auto grad = [&](InterpRunner& r, double* lp) {
-        std::vector<double> g(c.pt.size());
-        *lp = r.gradient(c.pt.data(), 1.0, g.data());
+      // The gradient (what the runner wrote into g, even when it throws)
+      // and the error message, empty when it does not throw.
+      const auto grad = [&](InterpRunner& r, double* lp, std::string* err) {
+        std::vector<double> g(c.pt.size(), 0.0);
+        err->clear();
+        try {
+          *lp = r.gradient(c.pt.data(), 1.0, g.data());
+        } catch (const std::domain_error& ex) {
+          *err = ex.what();
+          *lp = r.frame().lp;
+        }
         return g;
+      };
+      const auto same_vec = [](const std::vector<double>& a,
+                               const std::vector<double>& b) {
+        bool same = a.size() == b.size();
+        for (size_t k = 0; same && k < a.size(); ++k)
+          same = same_bits(a[k], b[k]);
+        return same;
       };
       auto r_i = runner(*M);
       double lp_i = 0;
-      std::vector<double> g_i;
-      if (c.fails) {
-        expect_true(ct + " interp throws",
-                    throws<std::domain_error>([&] { grad(*r_i, &lp_i); },
-                                              "chunk reject"));
-        lp_i = r_i->frame().lp;
-      } else {
-        g_i = grad(*r_i, &lp_i);
-      }
+      std::string err_i;
+      const std::vector<double> g_i = grad(*r_i, &lp_i, &err_i);
+      expect_true(ct + " interp throws iff the case fails",
+                  (err_i.find("chunk reject") != std::string::npos) == c.fails);
+      if (c.name == "cancel")
+        expect_true(ct + " interp lp is finite", std::isfinite(lp_i));
       if (!jit_available()) continue;
       for (const bool cpp : {false, true}) {
         const std::string who = ct + (cpp ? " cpp_jit" : " jit");
@@ -3638,20 +3657,11 @@ void test_block_chunk_in_registers() {
         auto r_j = runner(*M);
         r_j->set_jit(code);
         double lp_j = 0;
-        if (c.fails) {
-          expect_true(who + " throws",
-                      throws<std::domain_error>([&] { grad(*r_j, &lp_j); },
-                                                "chunk reject"));
-          expect_true(who + " lp at the reject",
-                      same_bits(r_j->frame().lp, lp_i));
-          continue;
-        }
-        const std::vector<double> g_j = grad(*r_j, &lp_j);
+        std::string err_j;
+        const std::vector<double> g_j = grad(*r_j, &lp_j, &err_j);
+        expect_true(who + " error message", err_j == err_i);
         expect_true(who + " lp", same_bits(lp_j, lp_i));
-        bool same = g_j.size() == g_i.size();
-        for (size_t k = 0; same && k < g_i.size(); ++k)
-          same = same_bits(g_j[k], g_i[k]);
-        expect_true(who + " gradient", same);
+        expect_true(who + " gradient", same_vec(g_j, g_i));
       }
     }
   }
