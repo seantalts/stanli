@@ -291,7 +291,9 @@ bool Opt::simplify(uint32_t id) {
       const Inst& base = fn_.insts[in.a];
       if (base.op != Op::Add || base.type != Type::I64) return false;
       if (is_c(base.b)) {
-        const int64_t d = (int64_t)(int32_t)in.b + fn_.const_i(base.b);
+        // Wrapping sum (the IR's add wraps), then a range check.
+        const int64_t d = (int64_t)((uint64_t)(int64_t)(int32_t)in.b +
+                                    fn_.const_bits(base.b));
         if (d >= INT32_MIN && d <= INT32_MAX) {
           in.b = (uint32_t)(int32_t)d;
           in.a = base.a;

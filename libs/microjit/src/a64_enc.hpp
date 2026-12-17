@@ -126,7 +126,7 @@ class Asm {
   }
   void mov(int d, int n) {
     if (d != n) rrr(0xAA0003E0u, d, 0, n);
-  }                                                        // orr
+  }  // orr
   void mov_w(int d, int n) { rrr(0x2A0003E0u, d, 0, n); }  // zero-extends
   void add(bool x, int d, int n, int m) { rrr(sf(x) | 0x0B000000u, d, n, m); }
   void sub(bool x, int d, int n, int m) { rrr(sf(x) | 0x4B000000u, d, n, m); }

@@ -472,6 +472,46 @@ namespace {
 std::string vname(uint32_t v) { return "v" + std::to_string(v); }
 }  // namespace
 
+namespace {
+// Value operands in a, b, c for ops that for_each_operand's default case
+// covers (0 for the others).
+int op_arity(Op op) {
+  switch (op) {
+    case Op::Add:
+    case Op::Sub:
+    case Op::Mul:
+    case Op::Div:
+    case Op::And:
+    case Op::Or:
+    case Op::Xor:
+    case Op::Shl:
+    case Op::Lshr:
+    case Op::Ashr:
+    case Op::Cmp:
+    case Op::Vinsert:
+      return 2;
+    case Op::Fma:
+    case Op::Select:
+    case Op::Vselect:
+      return 3;
+    case Op::Param:
+    case Op::ConstI32:
+    case Op::ConstI64:
+    case Op::ConstF64:
+    case Op::Alloca:
+    case Op::Load:
+    case Op::Store:
+    case Op::Call:
+    case Op::Br:
+    case Op::BrCond:
+    case Op::Ret:
+      return 0;
+    default:
+      return 1;
+  }
+}
+}  // namespace
+
 bool verify(const Function& fn, std::string* err) {
   auto fail = [err](const std::string& m) {
     if (err) *err = m;
@@ -508,6 +548,46 @@ bool verify(const Function& fn, std::string* err) {
                     ": terminator must be last and only last");
     }
   }
+  // Structure first: op codes, branch targets, extra-pool ranges and
+  // operand ids, so that the passes below never index out of range.
+  const uint64_t ne = fn.extra.size();
+  for (uint32_t b = 0; b < nb; ++b)
+    for (uint32_t v : fn.blocks[b].insts) {
+      const Inst& in = fn.insts[v];
+      if ((unsigned)in.op >= (unsigned)Op::NumOps)
+        return fail(vname(v) + ": bad op");
+      bool ok = true;
+      switch (in.op) {
+        case Op::Call:
+          ok = in.c < fn.sigs.size() && (uint64_t)in.a + 2 + in.b <= ne;
+          break;
+        case Op::Br:
+          ok = in.a < nb && (in.c == 0 || (uint64_t)in.b + in.c <= ne);
+          break;
+        case Op::BrCond: {
+          const uint64_t p = in.b;
+          ok = p + 2 <= ne && fn.extra[p] < nb;
+          const uint64_t q = ok ? p + 2 + fn.extra[p + 1] : 0;
+          ok = ok && q + 2 <= ne && fn.extra[q] < nb &&
+               q + 2 + fn.extra[q + 1] <= ne;
+          break;
+        }
+        default: {
+          const int n = op_arity(in.op);
+          ok = (n < 1 || in.a != kNone) && (n < 2 || in.b != kNone) &&
+               (n < 3 || in.c != kNone);
+          if (in.op == Op::Load || in.op == Op::Store)
+            ok = in.a != kNone && (!(in.aux2 & 1) || in.b != kNone) &&
+                 (in.op == Op::Load || in.c != kNone);
+          break;
+        }
+      }
+      if (!ok) return fail(vname(v) + " (" + op_name(in.op) + "): malformed");
+      for_each_operand(fn, in, [&](uint32_t u) { ok = ok && u < ni; });
+      if (!ok)
+        return fail(vname(v) + " (" + op_name(in.op) +
+                    "): operand out of range");
+    }
   if (fn.blocks[0].params.size() != fn.sig.args.size())
     return fail("entry params do not match the signature");
   for (size_t i = 0; i < fn.sig.args.size(); ++i)
@@ -634,7 +714,8 @@ bool verify(const Function& fn, std::string* err) {
             return fail(at() + "stored type");
           break;
         case Op::Alloca:
-          if (in.a == 0 || in.b == 0 || (in.b & (in.b - 1)) || in.b > 16)
+          if (in.a == 0 || in.a > (1u << 30) || in.b == 0 ||
+              (in.b & (in.b - 1)) || in.b > 16)
             return fail(at() + "alloca size/alignment");
           break;
         case Op::Call: {

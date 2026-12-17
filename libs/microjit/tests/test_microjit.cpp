@@ -12,6 +12,7 @@
 #include <unistd.h>
 #endif
 
+#include <cfenv>
 #include <functional>
 
 #include "fuzz_gen.hpp"
@@ -781,7 +782,8 @@ bool check_unwind(const Code& c, std::string* why) {
     last = off;
     const uint8_t* p = &x[(size_t)off];
     if (op == 0) {  // PUSH_NONVOL
-      if (p[-1] != (0x50 | (info & 7)) || ((info >= 8) != (p[-2] == 0x41)))
+      const bool rex = info >= 8;
+      if (p[-1] != (0x50 | (info & 7)) || (rex && (off < 2 || p[-2] != 0x41)))
         return fail("push mismatch at " + std::to_string(off));
       ++pushes;
       i += 1;
@@ -939,6 +941,45 @@ void test_verify_dump() {
     st(b, b.alloca_(64, 32), 0);
     b.ret();
   });
+  rejects("an alloca of 2 GiB", [](Builder& b) {
+    st(b, b.alloca_(2u << 30, 16), 0);
+    b.ret();
+  });
+  // Malformed IR that the Builder cannot produce: verify must reject it
+  // without reading out of range.
+  auto rejects_raw = [](const std::string& what,
+                        const std::function<void(Function&)>& break_it) {
+    Function fn;
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    Block j = b.block();
+    Value x = ld(b, Type::I64, 0);
+    st(b, b.add(x, x), 0);
+    b.call(helpers()[6].sysv, helpers()[6].sig, {x});
+    b.br(j);
+    b.set_block(j);
+    b.ret();
+    std::string err;
+    expect(verify(fn, &err), "rejects_raw base case: " + err);
+    break_it(fn);
+    err.clear();
+    expect(!verify(fn, &err) && !err.empty(), "verify rejects " + what);
+  };
+  auto find = [](Function& fn, Op op) -> Inst& {
+    for (Inst& in : fn.insts)
+      if (in.op == op) return in;
+    return fn.insts[0];
+  };
+  rejects_raw("a branch to a missing block",
+              [&](Function& fn) { find(fn, Op::Br).a = 7; });
+  rejects_raw("call arguments past the extra pool",
+              [&](Function& fn) { find(fn, Op::Call).b = 1000; });
+  rejects_raw("a call with a bad signature index",
+              [&](Function& fn) { find(fn, Op::Call).c = 99; });
+  rejects_raw("a missing operand",
+              [&](Function& fn) { find(fn, Op::Add).b = kNone; });
+  rejects_raw("an operand id out of range",
+              [&](Function& fn) { find(fn, Op::Add).a = 1u << 20; });
+
   Function fn;
   Builder b(fn, 2, Sig{Type::F64, {Type::I64, Type::I64}});
   Value x = ld(b, Type::F64, 0);
@@ -958,9 +999,46 @@ void test_verify_dump() {
          "compile rejects lanes that do not match the target");
 }
 
+// RoundEven (the interpreter, the folder and the SSE2 helper) must not
+// depend on the current rounding mode; FRINTN and roundsd do not.
+void test_rounding_modes() {
+  std::vector<double> xs;
+  for (int k = -40; k <= 40; ++k)
+    for (double d : {0.0, 0.25, 0.5, 0.75, 0.4999999999999999})
+      xs.push_back(k * 0.5 + (k < 0 ? -d : d));
+  xs.push_back(4503599627370495.5);
+  xs.push_back(-4503599627370495.5);
+  std::vector<double> ref;
+  for (double x : xs) ref.push_back(sem::round_even(x));
+  for (int mode : {FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO}) {
+    std::fesetround(mode);
+    bool ok = true;
+    for (size_t i = 0; i < xs.size(); ++i)
+      ok &= sem::round_even(xs[i]) == ref[i];
+    std::fesetround(FE_TONEAREST);
+    expect(ok, "round_even is independent of rounding mode " +
+                   std::to_string(mode));
+  }
+  bool ok = true;
+  for (size_t i = 0; i < xs.size(); ++i) ok &= ref[i] == std::nearbyint(xs[i]);
+  expect(ok, "round_even matches nearbyint in the default mode");
+}
+
+// [p + c1] + c2 where c1 + c2 overflows int64 (the IR's add wraps).
+void test_wrapped_address() {
+  check("wrapped address sum", [](Builder& b) {
+    Value p =
+        b.add(b.add(b.arg(0), b.ci64(INT64_MIN)), b.ci64(INT64_MAX));  // in - 1
+    st(b, b.load(Type::F64, p, 9), 0);
+    b.ret();
+  });
+}
+
 }  // namespace
 
 int main() {
+  test_rounding_modes();
+  test_wrapped_address();
   test_verify_dump();
   test_win64_unwind();
   test_fork();

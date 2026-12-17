@@ -1,7 +1,13 @@
 // Executable memory under W^X for compiled Code.
 //
 // macOS arm64: mmap(MAP_JIT), written with pthread_jit_write_protect_np
-// off, then sys_icache_invalidate. Other POSIX: mmap read-write, copy,
+// off, then sys_icache_invalidate. A process under the hardened runtime
+// needs the com.apple.security.cs.allow-jit entitlement (else mmap fails
+// and install() returns false). A process with the
+// com.apple.security.cs.jit-write-allowlist entitlement cannot host
+// microjit: macOS terminates any caller of pthread_jit_write_protect_np
+// there, and no public API reports that entitlement beforehand.
+// Other POSIX: mmap read-write, copy,
 // mprotect read-execute, __builtin___clear_cache. Windows x64:
 // VirtualAlloc read-write, copy, VirtualProtect execute-read, and the
 // function's unwind data registered with RtlAddFunctionTable (code and
@@ -41,6 +47,9 @@ inline bool current(const ExecMem& m) noexcept {
   return m.mem != nullptr && m.epoch == fork_epoch();
 }
 
+// Clang's -fsanitize=function reads a type signature just before the
+// target of an indirect call. JIT code has none, so build the code that
+// calls entry points with -fno-sanitize=function.
 template <class F>
 F entry_as(const ExecMem& m) {
   return reinterpret_cast<F>(m.mem);

@@ -52,12 +52,14 @@ inline uint64_t f64_to_i32(uint64_t xb) {
   if (!(x > -2147483649.0 && x < 2147483648.0)) return i32(0x80000000u);
   return i32((uint32_t)(int32_t)x);
 }
-// Round half to even without depending on the rounding mode.
+// Round half to even, independent of the current rounding mode: trunc
+// and x - trunc(x) are exact, and so is adding 1 below 2^52.
 inline double round_even(double x) {
-  const double two52 = 4503599627370496.0;
   const double a = std::fabs(x);
-  if (!(a < two52)) return x;  // NaN, infinities, already integral
-  double r = (a + two52) - two52;
+  if (!(a < 4503599627370496.0)) return x;  // NaN, infinities, integral
+  double r = std::trunc(a);
+  const double f = a - r;
+  if (f > 0.5 || (f == 0.5 && std::fmod(r, 2.0) != 0.0)) r += 1.0;
   return std::copysign(r, x);
 }
 

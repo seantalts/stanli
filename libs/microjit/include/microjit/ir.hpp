@@ -48,15 +48,17 @@ inline bool is_int_scalar(Type t) { return t == Type::I32 || t == Type::I64; }
 inline int reg_class(Type t) { return is_int_scalar(t) ? 0 : 1; }
 const char* type_name(Type t);
 
-#define MICROJIT_OPS(X)                                                        \
-  X(Param)                                                                     \
-  X(ConstI32) X(ConstI64) X(ConstF64) X(Add) X(Sub) X(Mul) X(Div) X(And) X(Or) \
-      X(Xor) X(Shl) X(Lshr) X(Ashr) X(Neg) X(Abs) X(Sqrt) X(Floor) X(Ceil)     \
-          X(Trunc) X(Round) X(RoundEven) X(Fma) X(Cmp) X(Select) X(Bitcast)    \
-              X(Sext) X(Zext) X(Narrow) X(I32ToF64) X(I64ToF64) X(F64ToI32)    \
-                  X(F64ToI64) X(Load) X(Store) X(Alloca) X(Call) X(Vsplat)     \
-                      X(Vextract) X(Vinsert) X(Vselect) X(Vhadd) X(Vany)       \
-                          X(Vall) X(Br) X(BrCond) X(Ret)
+#define MICROJIT_OPS(X)                                                      \
+  X(Param)                                                                   \
+  X(ConstI32)                                                                \
+  X(ConstI64)                                                                \
+  X(ConstF64) X(Add) X(Sub) X(Mul) X(Div) X(And) X(Or) X(Xor) X(Shl) X(Lshr) \
+      X(Ashr) X(Neg) X(Abs) X(Sqrt) X(Floor) X(Ceil) X(Trunc) X(Round)       \
+          X(RoundEven) X(Fma) X(Cmp) X(Select) X(Bitcast) X(Sext) X(Zext)    \
+              X(Narrow) X(I32ToF64) X(I64ToF64) X(F64ToI32) X(F64ToI64)      \
+                  X(Load) X(Store) X(Alloca) X(Call) X(Vsplat) X(Vextract)   \
+                      X(Vinsert) X(Vselect) X(Vhadd) X(Vany) X(Vall) X(Br)   \
+                          X(BrCond) X(Ret)
 
 enum class Op : uint8_t {
 #define MICROJIT_ENUM(n) n,

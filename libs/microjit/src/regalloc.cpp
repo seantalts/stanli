@@ -5,6 +5,10 @@
 
 namespace microjit {
 
+// Frames stay far below 2^31 bytes, so that the emitters' sums of frame,
+// outgoing area and saves cannot overflow int32_t.
+constexpr int64_t kMaxFrame = int64_t(1) << 30;
+
 int value_bytes(Type t, const RegInfo& ri) {
   return is_vector(t) ? ri.vbytes : 8;
 }
@@ -30,7 +34,6 @@ inline void bclr(uint64_t* r, uint32_t v) { r[v >> 6] &= ~(1ull << (v & 63)); }
 
 bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
               Allocation& out, std::string* err, uint64_t stress) {
-  (void)err;
   // Stress mode (tests): a shuffled and often shortened register order,
   // and hints that are dropped or rotated, so that operands and results
   // alias in every combination and values spill often.
@@ -398,12 +401,13 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   }
 
   // Frame: spill slots, save slots, allocas.
-  int32_t off = base;
-  auto slot = [&](int bytes, int align) {
+  // 64-bit arithmetic: the total is checked against kMaxFrame below.
+  int64_t off = base;
+  auto slot = [&](int64_t bytes, int64_t align) {
     off = (off + align - 1) / align * align;
-    const int32_t o = off;
+    const int64_t o = off;
     off += bytes;
-    return o;
+    return (int32_t)(o < kMaxFrame ? o : 0);
   };
   for (uint32_t v = 0; v < nv; ++v) {
     if (spilled[v]) {
@@ -419,7 +423,11 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   for (uint32_t v = 0; v < nv; ++v)
     if (fn.insts[v].op == Op::Alloca && def_block[v] != kNone)
       out.alloca_off[v] = slot((int)fn.insts[v].a, (int)fn.insts[v].b);
-  out.frame_bytes = off - base;
+  if (off > kMaxFrame) {
+    if (err) *err = "stack frame larger than 1 GiB";
+    return false;
+  }
+  out.frame_bytes = (int32_t)(off - base);
 
   for (uint32_t v = 0; v < nv; ++v) {
     if (!needs_save[v]) continue;
