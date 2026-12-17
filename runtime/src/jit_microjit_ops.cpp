@@ -1249,15 +1249,17 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
   };
   // The fast path calls the site's entry with the op's own context, which
   // h_fill_ctxs filled; only the output adjoints and the scratch change
-  // from call to call. A site with run-time lengths, a compensated call, or
-  // scratch in a call other than a saving forward or a popping backward
-  // (the pairs that lowering emits for scratch), goes through h_kernel,
-  // which sets up the context on every call.
-  const bool scratch_ok = k.scratch_len == 0 ||
-                          op.sub == (uint16_t)KernelCall::ForwardSaveScratch ||
-                          op.sub == (uint16_t)KernelCall::BackwardPop;
-  const bool fast =
-      fill_ != nullptr && !site.dyn_lengths && k.n_fold == 0 && scratch_ok;
+  // from call to call (and, at a site with run-time lengths, the views,
+  // which h_kernel_dyn narrows). A compensated call, scratch in a call
+  // other than a saving forward or a popping backward (the pairs that
+  // lowering emits for scratch), or scratch at a site with run-time
+  // lengths goes through h_kernel, which sets up the context on every call.
+  const bool scratch_ok =
+      k.scratch_len == 0 ||
+      (!site.dyn_lengths &&
+       (op.sub == (uint16_t)KernelCall::ForwardSaveScratch ||
+        op.sub == (uint16_t)KernelCall::BackwardPop));
+  const bool fast = fill_ != nullptr && k.n_fold == 0 && scratch_ok;
   if (!fast) {
     const Value rc = b().call((const void*)&h_kernel, mj::sig_of(&h_kernel),
                               {F_, ptr(ks.get())});
@@ -1286,6 +1288,15 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
                 ctx, (int32_t)offsetof(KernelCtx, out2_adj), kCtxTag);
   }
   const KernelFn fn = backward ? site.backward : site.forward;
+  if (site.dyn_lengths) {
+    const Value rc = b().call((const void*)&h_kernel_dyn,
+                              Sig{Type::I32, {Type::I64, Type::I64, Type::I64}},
+                              {F_, ptr(ks.get()), ptr((const void*)fn)});
+    code_.kernels.push_back(std::move(ks));
+    after();
+    check_rc(rc);
+    return true;
+  }
   const bool nothrow =
       fn != nullptr && (site.opcode == STANLI_JIT_SITE_NOEXCEPT ||
                         site.opcode == STANLI_JIT_SITE_DIRECT_COMP);

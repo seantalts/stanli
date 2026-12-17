@@ -108,7 +108,7 @@ struct KernelSlot {
   uint32_t ctx = 0;
   uint8_t variant = 0;
   // A site whose inputs have run-time lengths (KernelSite::dyn_lengths):
-  // h_kernel narrows the views as the interpreter does.
+  // h_kernel and h_kernel_dyn narrow the views as the interpreter does.
   uint8_t dyn_lengths = 0;
   int8_t dyn_extent_in = -1;
   int64_t dyn_capacity = 0;
@@ -283,6 +283,8 @@ int32_t h_unary_pb(IrFrame* f, uint32_t aux, uint32_t ow, double x, double y,
                    double t, double* cell) noexcept;
 int32_t h_binary_pb(IrFrame* f, const BinRule* r) noexcept;
 int32_t h_kernel(IrFrame* f, const KernelSlot* s) noexcept;
+// A fast-path call of kernel fn at a site with run-time lengths.
+int32_t h_kernel_dyn(IrFrame* f, const KernelSlot* s, const void* fn) noexcept;
 int32_t h_fill_ctxs(IrFrame* f, const CtxFill* c) noexcept;
 void h_fold_lp(IrFrame* f, double x) noexcept;
 void h_fold_cell(double* c, double* e, double x) noexcept;
