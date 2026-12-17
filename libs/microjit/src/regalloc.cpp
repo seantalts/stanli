@@ -1,0 +1,404 @@
+// Linear-scan register allocation (see regalloc.hpp).
+#include "regalloc.hpp"
+
+#include <algorithm>
+
+namespace microjit {
+
+int value_bytes(Type t, const RegInfo& ri) {
+  return is_vector(t) ? ri.vbytes : 8;
+}
+
+namespace {
+
+struct Bits {
+  size_t words = 0;
+  std::vector<uint64_t> w;
+  void init(size_t n, size_t nbits) {
+    words = (nbits + 63) / 64;
+    w.assign(n * words, 0);
+  }
+  uint64_t* row(size_t i) { return &w[i * words]; }
+};
+inline void bset(uint64_t* r, uint32_t v) { r[v >> 6] |= 1ull << (v & 63); }
+inline void bclr(uint64_t* r, uint32_t v) { r[v >> 6] &= ~(1ull << (v & 63)); }
+
+// Arguments (and the return value) in ABI registers: the location of
+// argument i of a signature, as register (>= 0) or stack offset (< 0:
+// -1 - offset). Shared with the code generator through abi_arg_loc.
+}  // namespace
+
+bool allocate(const Function& fn, const RegInfo& ri, int32_t base,
+              Allocation& out, std::string* err) {
+  (void)err;
+  const size_t nv = fn.insts.size(), nb = fn.blocks.size();
+  out = Allocation();
+  out.order = rpo(fn);
+  const std::vector<uint32_t>& order = out.order;
+  const std::vector<uint32_t> idom = dominators(fn, order);
+
+  // Predecessors and loop depth (natural loops of back edges).
+  std::vector<std::vector<uint32_t>> preds(nb);
+  for (uint32_t b : order) {
+    Function::Edge e[2];
+    const int ns = fn.succs(fn.insts[fn.blocks[b].insts.back()], e);
+    for (int k = 0; k < ns; ++k) preds[e[k].block].push_back(b);
+  }
+  std::vector<int> depth(nb, 0);
+  {
+    auto dominates = [&](uint32_t a, uint32_t b) {
+      while (true) {
+        if (a == b) return true;
+        if (idom[b] == b || idom[b] == kNone) return false;
+        b = idom[b];
+      }
+    };
+    std::vector<uint32_t> stack;
+    std::vector<uint32_t> mark(nb, kNone);
+    uint32_t loop_id = 0;
+    for (uint32_t u : order) {
+      Function::Edge e[2];
+      const int ns = fn.succs(fn.insts[fn.blocks[u].insts.back()], e);
+      for (int k = 0; k < ns; ++k) {
+        const uint32_t h = e[k].block;
+        if (!dominates(h, u)) continue;
+        ++loop_id;
+        mark[h] = loop_id;
+        ++depth[h];
+        stack.assign(1, u);
+        while (!stack.empty()) {
+          const uint32_t x = stack.back();
+          stack.pop_back();
+          if (mark[x] == loop_id) continue;
+          mark[x] = loop_id;
+          ++depth[x];
+          for (uint32_t p : preds[x])
+            if (idom[p] != kNone) stack.push_back(p);
+        }
+      }
+    }
+  }
+
+  // Positions.
+  std::vector<int32_t> ipos(nv, -1), bstart(nb, -1), bend(nb, -1);
+  std::vector<uint32_t> def_block(nv, kNone);
+  int32_t pos = 0;
+  for (uint32_t b : order) {
+    bstart[b] = pos;
+    for (uint32_t p : fn.blocks[b].params) {
+      ipos[p] = pos;
+      def_block[p] = b;
+    }
+    pos += 2;
+    for (uint32_t id : fn.blocks[b].insts) {
+      ipos[id] = pos;
+      def_block[id] = b;
+      pos += 2;
+    }
+    bend[b] = pos - 2;
+  }
+
+  // Liveness (backward dataflow over the layout).
+  Bits live_in;
+  live_in.init(nb, nv);
+  const size_t W = live_in.words;
+  std::vector<uint64_t> cur(W);
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (size_t oi = order.size(); oi-- > 0;) {
+      const uint32_t b = order[oi];
+      const BlockData& bd = fn.blocks[b];
+      std::fill(cur.begin(), cur.end(), 0);
+      Function::Edge e[2];
+      const int ns = fn.succs(fn.insts[bd.insts.back()], e);
+      for (int k = 0; k < ns; ++k) {
+        const uint64_t* s = live_in.row(e[k].block);
+        for (size_t i = 0; i < W; ++i) cur[i] |= s[i];
+      }
+      for (size_t ii = bd.insts.size(); ii-- > 0;) {
+        const uint32_t id = bd.insts[ii];
+        bclr(cur.data(), id);
+        for_each_operand(fn, fn.insts[id], [&](uint32_t u) { bset(cur.data(), u); });
+      }
+      for (uint32_t p : bd.params) bclr(cur.data(), p);
+      uint64_t* li = live_in.row(b);
+      if (!std::equal(cur.begin(), cur.end(), li)) {
+        std::copy(cur.begin(), cur.end(), li);
+        changed = true;
+      }
+    }
+  }
+
+  // Intervals and spill weights.
+  std::vector<int32_t> start(nv, -1), end(nv, -1);
+  std::vector<double> weight(nv, 0.0);
+  auto freq = [&](uint32_t b) {
+    double f = 1.0;
+    for (int i = 0; i < depth[b] && i < 6; ++i) f *= 8.0;
+    return f;
+  };
+  for (uint32_t b : order) {
+    const BlockData& bd = fn.blocks[b];
+    const double f = freq(b);
+    for (uint32_t p : bd.params) {
+      start[p] = end[p] = ipos[p];
+      weight[p] += f;
+    }
+    for (uint32_t id : bd.insts) {
+      const Inst& in = fn.insts[id];
+      if (in.type != Type::Void && in.op != Op::Store) {
+        start[id] = end[id] = ipos[id];
+        weight[id] += f;
+      }
+      for_each_operand(fn, in, [&](uint32_t u) {
+        end[u] = std::max(end[u], ipos[id]);
+        weight[u] += f;
+      });
+    }
+  }
+  std::vector<uint8_t> used(nv, 0);
+  for (uint32_t b : order)
+    for (uint32_t id : fn.blocks[b].insts)
+      for_each_operand(fn, fn.insts[id], [&](uint32_t u) { used[u] = 1; });
+  for (uint32_t b : order) {
+    const uint64_t* li = live_in.row(b);
+    // live-out = union of successors' live-in
+    std::fill(cur.begin(), cur.end(), 0);
+    Function::Edge e[2];
+    const int ns = fn.succs(fn.insts[fn.blocks[b].insts.back()], e);
+    for (int k = 0; k < ns; ++k) {
+      const uint64_t* s = live_in.row(e[k].block);
+      for (size_t i = 0; i < W; ++i) cur[i] |= s[i];
+    }
+    for (size_t i = 0; i < W; ++i) {
+      for (uint64_t m = li[i]; m; m &= m - 1) {
+        const uint32_t v = (uint32_t)(i * 64 + __builtin_ctzll(m));
+        end[v] = std::max(end[v], bstart[b]);
+      }
+      for (uint64_t m = cur[i]; m; m &= m - 1) {
+        const uint32_t v = (uint32_t)(i * 64 + __builtin_ctzll(m));
+        end[v] = std::max(end[v], bend[b]);
+      }
+    }
+  }
+
+  // Calls.
+  std::vector<int32_t> call_pos;
+  std::vector<uint32_t> call_id;
+  for (uint32_t b : order)
+    for (uint32_t id : fn.blocks[b].insts)
+      if (fn.insts[id].op == Op::Call) {
+        call_pos.push_back(ipos[id]);
+        call_id.push_back(id);
+      }
+  auto crosses = [&](uint32_t v) {
+    auto it = std::upper_bound(call_pos.begin(), call_pos.end(), start[v]);
+    return it != call_pos.end() && *it < end[v];
+  };
+
+  // Hints.
+  std::vector<uint32_t> flows_to(nv, kNone);  // an edge arg -> its param
+  for (uint32_t b : order) {
+    Function::Edge e[2];
+    const int ns = fn.succs(fn.insts[fn.blocks[b].insts.back()], e);
+    for (int k = 0; k < ns; ++k)
+      for (uint32_t i = 0; i < e[k].n; ++i)
+        if (flows_to[e[k].args[i]] == kNone)
+          flows_to[e[k].args[i]] = fn.blocks[e[k].block].params[i];
+  }
+  std::vector<int8_t> abi_hint(nv, -1);
+  auto allocatable = [&](int cls, int r) {
+    for (int i = 0; i < ri.norder[cls]; ++i)
+      if (ri.order[cls][i] == r) return true;
+    return false;
+  };
+  {
+    // Entry params: their incoming registers.
+    int ni = 0, nf = 0;
+    const std::vector<uint32_t>& ep = fn.blocks[0].params;
+    for (size_t i = 0; i < ep.size(); ++i) {
+      const int cls = reg_class(fn.insts[ep[i]].type);
+      const int slot = ri.positional ? (int)i : (cls ? nf : ni);
+      if (slot < ri.nargs[cls] && allocatable(cls, ri.args[cls][slot]))
+        abi_hint[ep[i]] = ri.args[cls][slot];
+      (cls ? nf : ni)++;
+    }
+    for (uint32_t b : order)
+      for (uint32_t id : fn.blocks[b].insts) {
+        const Inst& in = fn.insts[id];
+        if (in.op == Op::Call) {
+          int ci = 0, cf = 0;
+          const uint32_t* a = fn.call_args(in);
+          for (uint32_t i = 0; i < in.b; ++i) {
+            const int cls = reg_class(fn.insts[a[i]].type);
+            const int slot = ri.positional ? (int)i : (cls ? cf : ci);
+            if (slot < ri.nargs[cls] && abi_hint[a[i]] < 0 &&
+                allocatable(cls, ri.args[cls][slot]))
+              abi_hint[a[i]] = ri.args[cls][slot];
+            (cls ? cf : ci)++;
+          }
+          if (in.type != Type::Void &&
+              allocatable(reg_class(in.type), ri.ret[reg_class(in.type)]))
+            abi_hint[id] = ri.ret[reg_class(in.type)];
+        } else if (in.op == Op::Ret && in.a != kNone) {
+          const int cls = reg_class(fn.insts[in.a].type);
+          if (abi_hint[in.a] < 0 && allocatable(cls, ri.ret[cls]))
+            abi_hint[in.a] = ri.ret[cls];
+        }
+      }
+  }
+
+  // Linear scan.
+  std::vector<uint32_t> ivs;
+  ivs.reserve(nv);
+  out.loc.assign(nv, Loc());
+  out.save_slot.assign(nv, -1);
+  out.alloca_off.assign(nv, -1);
+  out.call_saves.assign(nv, {});
+  for (uint32_t b : order) {
+    for (uint32_t p : fn.blocks[b].params)
+      if (used[p]) ivs.push_back(p);
+    for (uint32_t id : fn.blocks[b].insts)
+      if (start[id] >= 0 && used[id]) ivs.push_back(id);
+  }
+  std::stable_sort(ivs.begin(), ivs.end(), [&](uint32_t a, uint32_t b) {
+    return start[a] < start[b];
+  });
+
+  uint32_t owner[2][32];
+  for (auto& o : owner)
+    for (uint32_t& x : o) x = kNone;
+  std::vector<uint32_t> active;
+  std::vector<uint8_t> needs_save(nv, 0);
+  std::vector<uint8_t> spilled(nv, 0);
+  auto is_callee = [&](int cls, int r) { return (ri.callee_saved[cls] >> r) & 1u; };
+  auto preserves = [&](int cls, int r, uint32_t v) {
+    return is_callee(cls, r) &&
+           ri.callee_saved_bytes[cls] >= value_bytes(fn.insts[v].type, ri);
+  };
+  auto spill_weight = [&](uint32_t v) {
+    return weight[v] / (double)(end[v] - start[v] + 2);
+  };
+
+  for (uint32_t v : ivs) {
+    // Expire.
+    size_t w = 0;
+    for (uint32_t a : active) {
+      if (end[a] <= start[v]) {
+        const Loc& l = out.loc[a];
+        owner[reg_class(fn.insts[a].type)][l.reg] = kNone;
+      } else {
+        active[w++] = a;
+      }
+    }
+    active.resize(w);
+
+    const int cls = reg_class(fn.insts[v].type);
+    const bool cx = crosses(v);
+    // Hints in order of preference.
+    int hints[4];
+    int nh = 0;
+    {
+      const Inst& in = fn.insts[v];
+      if (in.op == Op::Param) {
+        for (uint32_t p : preds[in.a]) {
+          Function::Edge e[2];
+          const int ns = fn.succs(fn.insts[fn.blocks[p].insts.back()], e);
+          for (int k = 0; k < ns; ++k)
+            if (e[k].block == in.a) {
+              const Loc& l = out.loc[e[k].args[in.b]];
+              if (l.kind == Loc::Reg && nh < 4) hints[nh++] = l.reg;
+            }
+        }
+      } else if (in.op != Op::Call && in.op != Op::Load &&
+                 in.op != Op::Store && in.a != kNone && in.a < nv &&
+                 !(in.op == Op::Alloca || fn.is_const(v)) &&
+                 end[in.a] == start[v] && out.loc[in.a].kind == Loc::Reg &&
+                 reg_class(fn.insts[in.a].type) == cls) {
+        hints[nh++] = out.loc[in.a].reg;
+      }
+      if (flows_to[v] != kNone && out.loc[flows_to[v]].kind == Loc::Reg &&
+          nh < 4)
+        hints[nh++] = out.loc[flows_to[v]].reg;
+      if (abi_hint[v] >= 0 && nh < 4) hints[nh++] = abi_hint[v];
+    }
+    int pick = -1;
+    auto try_reg = [&](int r, bool want_preserved) {
+      if (owner[cls][r] != kNone) return false;
+      if (want_preserved && !preserves(cls, r, v)) return false;
+      pick = r;
+      return true;
+    };
+    if (cx) {
+      for (int i = 0; i < nh && pick < 0; ++i)
+        if (allocatable(cls, hints[i])) try_reg(hints[i], true);
+      for (int i = 0; i < ri.norder[cls] && pick < 0; ++i)
+        try_reg(ri.order[cls][i], true);
+    }
+    for (int i = 0; i < nh && pick < 0; ++i)
+      if (allocatable(cls, hints[i])) try_reg(hints[i], false);
+    for (int i = 0; i < ri.norder[cls] && pick < 0; ++i)
+      try_reg(ri.order[cls][i], false);
+    if (pick < 0) {
+      // Spill the cheapest of the active intervals of this class and v.
+      uint32_t victim = v;
+      double best = spill_weight(v);
+      for (uint32_t a : active) {
+        if (reg_class(fn.insts[a].type) != cls) continue;
+        const double sw = spill_weight(a);
+        if (sw < best) {
+          best = sw;
+          victim = a;
+        }
+      }
+      if (victim != v) {
+        pick = out.loc[victim].reg;
+        spilled[victim] = 1;
+        needs_save[victim] = 0;
+        out.loc[victim] = Loc();
+        active.erase(std::find(active.begin(), active.end(), victim));
+      } else {
+        spilled[v] = 1;
+        continue;
+      }
+    }
+    out.loc[v] = Loc::r(pick);
+    owner[cls][pick] = v;
+    out.used[cls] |= 1u << pick;
+    if (cx && !preserves(cls, pick, v)) needs_save[v] = 1;
+    active.push_back(v);
+  }
+
+  // Frame: spill slots, save slots, allocas.
+  int32_t off = base;
+  auto slot = [&](int bytes, int align) {
+    off = (off + align - 1) / align * align;
+    const int32_t o = off;
+    off += bytes;
+    return o;
+  };
+  for (uint32_t v = 0; v < nv; ++v) {
+    if (spilled[v]) {
+      const int bytes = value_bytes(fn.insts[v].type, ri);
+      out.loc[v] = Loc::sp(slot(bytes, bytes));
+      ++out.nspilled;
+    } else if (needs_save[v]) {
+      const int bytes = value_bytes(fn.insts[v].type, ri);
+      out.save_slot[v] = slot(bytes, bytes);
+    }
+    if (fn.insts[v].op == Op::Alloca && def_block[v] != kNone)
+      out.alloca_off[v] = slot((int)fn.insts[v].a, (int)fn.insts[v].b);
+  }
+  out.frame_bytes = off - base;
+
+  for (uint32_t v = 0; v < nv; ++v) {
+    if (!needs_save[v]) continue;
+    auto it = std::upper_bound(call_pos.begin(), call_pos.end(), start[v]);
+    for (; it != call_pos.end() && *it < end[v]; ++it)
+      out.call_saves[call_id[(size_t)(it - call_pos.begin())]].push_back(v);
+  }
+  return true;
+}
+
+}  // namespace microjit

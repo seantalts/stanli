@@ -1,0 +1,87 @@
+// The interface between the shared code generator (codegen.cpp) and an
+// instruction set's emitter (emit_a64.cpp, emit_x64.cpp). Internal.
+//
+// The driver walks the blocks in layout order. It handles block
+// parameters, branches, calls (argument marshalling, saving values in
+// caller-saved registers) and returns, through the emitter's primitive
+// methods; the emitter lowers every other instruction itself.
+#ifndef MICROJIT_BACKEND_HPP
+#define MICROJIT_BACKEND_HPP
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "microjit/codegen.hpp"
+#include "microjit/ir.hpp"
+#include "microjit/target.hpp"
+#include "regalloc.hpp"
+
+namespace microjit {
+
+// Where argument i of a call lives at the call: a register of its class,
+// or [sp + off] (outgoing area). For incoming arguments the stack offset
+// is relative to the first stack argument.
+struct ArgLoc {
+  bool in_reg = false;
+  int8_t reg = -1;
+  int32_t off = 0;
+  int bytes = 8;  // stack slot bytes (4 for i32 under Apple64)
+};
+// Fills out[i] for each argument type; returns the bytes of stack the
+// caller reserves (stack arguments and shadow space, 16-byte aligned).
+int32_t abi_args(const RegInfo& ri, const std::vector<Type>& types,
+                 std::vector<ArgLoc>& out);
+
+class Emitter {
+ public:
+  Emitter(const Target& t, const RegInfo& ri) : t_(t), ri_(ri) {}
+  virtual ~Emitter() = default;
+
+  void attach(const Function* fn, const Allocation* al) {
+    fn_ = fn;
+    al_ = al;
+  }
+  // Frame setup: callee-saved registers in al->used, sp lowered by
+  // outgoing + al->frame_bytes (+ saves), 16-byte aligned.
+  virtual void prologue(int32_t outgoing) = 0;
+  // Restores and returns (the result is already in the return register).
+  virtual void epilogue() = 0;
+  // fp-relative offset of the first incoming stack argument.
+  virtual int32_t incoming_base() const = 0;
+
+  virtual int label() = 0;
+  virtual void bind(int l) = 0;
+  virtual void jump(int l) = 0;
+  // Branches to l when the i32 value v is nonzero (or zero).
+  virtual void branch(uint32_t v, bool if_nonzero, int l) = 0;
+  // Copies bytes (4, 8, 16 or 32) between two locations of class cls.
+  // Register to register moves always copy the whole register.
+  virtual void move(Loc dst, Loc src, int cls, int bytes) = 0;
+  virtual void call(const void* fn) = 0;
+  // Lowers one instruction other than Param, Call and terminators.
+  virtual void inst(uint32_t id) = 0;
+  virtual bool finish(Code& out, std::string* err) = 0;
+
+  int scratch(int cls, int k) const { return ri_.scratch[cls][k]; }
+  const Target& target() const { return t_; }
+  const RegInfo& reg_info() const { return ri_; }
+
+ protected:
+  Target t_;
+  RegInfo ri_;
+  const Function* fn_ = nullptr;
+  const Allocation* al_ = nullptr;
+};
+
+std::unique_ptr<Emitter> make_a64_emitter(const Target& t, const RegInfo& ri);
+std::unique_ptr<Emitter> make_x64_emitter(const Target& t, const RegInfo& ri);
+
+// Rewrites ops that the target lacks (FMA without FMA3, rounding without
+// SSE4.1) into calls of exact C helpers. False when no helpers exist for
+// t's calling convention.
+bool legalize(Function& fn, const Target& t);
+
+}  // namespace microjit
+
+#endif

@@ -1,0 +1,45 @@
+// Compiling a Function to machine code for a Target.
+#ifndef MICROJIT_CODEGEN_HPP
+#define MICROJIT_CODEGEN_HPP
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "microjit/ir.hpp"
+#include "microjit/target.hpp"
+
+namespace microjit {
+
+struct Code {
+  Target target;
+  std::vector<uint8_t> bytes;  // the function starts at offset 0
+  // Win64: the UNWIND_INFO for the function (exec.hpp registers it with
+  // RtlAddFunctionTable); prologue_bytes is its SizeOfProlog.
+  std::vector<uint8_t> unwind;
+  // Statistics.
+  int spills = 0;
+  int frame_bytes = 0;
+};
+
+struct CompileOptions {
+  bool optimize = true;
+};
+
+struct CompileTimes {  // microseconds per phase (filled when non-null)
+  double verify = 0, opt = 0, regalloc = 0, emit = 0;
+};
+
+// Verifies, optimizes (a copy of) fn, allocates registers and emits code.
+// False with err when fn fails verify() or the target cannot encode it.
+bool compile(const Function& fn, const Target& t, Code& out, std::string* err,
+             const CompileOptions& opt = {}, CompileTimes* times = nullptr);
+
+// The optimizer alone (in place): constant folding, IEEE-exact algebraic
+// identities, dominator-scoped value numbering, local store-to-load
+// forwarding, dead code and unreachable block removal.
+void optimize(Function& fn);
+
+}  // namespace microjit
+
+#endif
