@@ -130,6 +130,10 @@ class X64Emitter final : public Emitter {
     const bool load = d.kind == Loc::Reg;
     const Mem m = M(load ? s : d);
     const int r = load ? d.reg : s.reg;
+    const Loc& slot = load ? s : d;
+    if (load && reuse_held(r, slot, cls, bytes)) return;
+    const bool kept =
+        load && held_live() && !(r == held_.reg && cls == held_.cls);
     if (cls == 0) {
       if (load)
         as_.load(bytes == 8, r, m);
@@ -146,6 +150,12 @@ class X64Emitter final : public Emitter {
       else
         as_.movupd_store(m, r, bytes == 32);
     }
+    if (!load)
+      held_ = {r, cls, bytes, slot.kind, slot.off, as_.pos()};
+    else if (kept)
+      held_.at = as_.pos();
+    else
+      held_.reg = -1;
   }
   bool finish(Code& out, std::string* err) override {
     if (!as_.finish()) {
@@ -168,6 +178,36 @@ class X64Emitter final : public Emitter {
     uint8_t at, op, info;
     std::vector<uint16_t> slots;
   };
+  // A slot that the last emitted code stored from a register that still
+  // holds the value. A load from the slot that follows at once copies the
+  // register instead, so the value does not wait for the store to
+  // forward. Only loads into other registers may come in between; any
+  // other code, or a label bound since the store, ends it.
+  struct Held {
+    int reg = -1, cls = 0, bytes = 0;
+    Loc::Kind kind = Loc::Sp;
+    int32_t off = 0;
+    size_t at = 0;
+  } held_;
+  // Whether held_ still describes the registers: nothing but loads into
+  // other registers since the store, and no label bound after it.
+  bool held_live() const {
+    return held_.reg >= 0 && held_.at == as_.pos() && as_.last_bind != held_.at;
+  }
+  bool reuse_held(int r, const Loc& slot, int cls, int bytes) {
+    const Held& h = held_;
+    if (!held_live() || h.cls != cls || h.bytes != bytes ||
+        h.kind != slot.kind || h.off != slot.off)
+      return false;
+    if (r != h.reg) {
+      if (cls)
+        as_.movapd(r, h.reg, wide_);
+      else
+        as_.mov_rr(bytes == 8, r, h.reg);  // a 32-bit mov zero-extends
+      held_.at = as_.pos();
+    }
+    return true;
+  }
   Asm as_;
   bool wide_ = false;
   std::vector<int> gsaves_;

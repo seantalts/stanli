@@ -125,7 +125,11 @@ class Asm {
     labels_.push_back(-1);
     return (int)labels_.size() - 1;
   }
-  void bind(int l) { labels_[(size_t)l] = (int64_t)b.size(); }
+  void bind(int l) {
+    labels_[(size_t)l] = (int64_t)b.size();
+    last_bind = b.size();
+  }
+  size_t last_bind = (size_t)-1;  // position of the last bound label
   // A 32-byte constant (deduplicated); use with Mem.lit.
   int literal(const uint64_t v[4]) {
     for (size_t i = 0; i < lits_.size(); ++i)

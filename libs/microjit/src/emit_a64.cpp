@@ -189,9 +189,17 @@ class A64Emitter final : public Emitter {
     const int sz = cls ? (bytes > 8 ? Asm::Q16 : Asm::D8)
                        : (bytes == 4 ? Asm::W4 : Asm::X8);
     if (d.kind == Loc::Reg) {
+      if (reuse_held(d.reg, s, cls, sz)) return;
+      const bool kept =
+          held_live() && !(d.reg == held_.reg && cls == held_.cls);
       mem(sz, true, d.reg, s.kind == Loc::Fp ? 29 : SP, s.off);
+      if (kept)
+        held_.at = as_.w.size();
+      else
+        held_.reg = -1;
     } else {
       mem(sz, false, s.reg, d.kind == Loc::Fp ? 29 : SP, d.off);
+      held_ = {s.reg, cls, sz, d.kind, d.off, as_.w.size()};
     }
   }
 
@@ -209,6 +217,39 @@ class A64Emitter final : public Emitter {
   void inst(uint32_t id) override;
 
  private:
+  // A slot that the last emitted code stored from a register that still
+  // holds the value. A load from the slot that follows at once copies the
+  // register instead, so the value does not wait for the store to
+  // forward. Only loads into other registers may come in between; any
+  // other code, or a label bound since the store, ends it.
+  struct Held {
+    int reg = -1, cls = 0, sz = 0;
+    Loc::Kind kind = Loc::Sp;
+    int32_t off = 0;
+    size_t at = 0;
+  } held_;
+  // Whether held_ still describes the registers: nothing but loads into
+  // other registers since the store, and no label bound after it.
+  bool held_live() const {
+    return held_.reg >= 0 && held_.at == as_.w.size() &&
+           as_.last_bind != held_.at;
+  }
+  bool reuse_held(int r, const Loc& slot, int cls, int sz) {
+    const Held& h = held_;
+    if (!held_live() || h.cls != cls || h.sz != sz || h.kind != slot.kind ||
+        h.off != slot.off)
+      return false;
+    if (r != h.reg) {
+      if (cls)
+        as_.vmov(r, h.reg);
+      else if (sz == Asm::W4)
+        as_.mov_w(r, h.reg);  // as the 32-bit load, zero-extends
+      else
+        as_.mov(r, h.reg);
+      held_.at = as_.w.size();
+    }
+    return true;
+  }
   struct Save {
     int cls, reg;
     int32_t off;
