@@ -175,14 +175,24 @@ jobs:
         run: |
           tarball=$(ls cran/stanli_*.tar.gz)
           Rscript -e 'rcmdcheck::rcmdcheck(commandArgs(TRUE)[1], args = c("--as-cran", "--no-manual"), error_on = "warning", check_dir = "check")' "$tarball"
-      - name: Print install log on failure
+      - name: Print install log and isolate crashing test file on failure
         if: failure()
         run: |
           if [ -f check/stanli.Rcheck/00install.out ]; then
             tail -n 120 check/stanli.Rcheck/00install.out
           fi
+          if [ -f check/stanli.Rcheck/tests/testthat.Rout.fail ]; then
+            tail -n 80 check/stanli.Rcheck/tests/testthat.Rout.fail
+            for f in stanli/tests/testthat/test-*.R; do
+              echo "=== ISOLATE $f ==="
+              R_LIBS="check/stanli.Rcheck${PATH_SEP:-:}$R_LIBS" Rscript -e 'library(stanli); testthat::test_file(commandArgs(TRUE)[1])' "$f" || echo "FAILED ($?): $f"
+            done
+          fi
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: cran-check-${{ matrix.os }}
-          path: check/stanli.Rcheck/00*
+          path: |
+            check/stanli.Rcheck/00*.log
+            check/stanli.Rcheck/00install.out
+            check/stanli.Rcheck/tests/testthat.Rout*
