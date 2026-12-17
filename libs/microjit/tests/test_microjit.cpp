@@ -2013,6 +2013,35 @@ void test_vector_from_words() {
       expect(vloads == (all ? 0 : 1),
              what + ": " + std::to_string(vloads) + " vector loads left");
     }
+  // Words that were only loaded stay one vector load: no store to wait for.
+  for (int W : {2, 4}) {
+    const auto body = [](Builder& b) {
+      Value in = b.arg(0);
+      Value s = b.load(Type::F64, in, 0);
+      for (int l = 1; l < b.lanes(); ++l)
+        s = b.add(s, b.load(Type::F64, in, 8 * l));
+      Value v = b.load(Type::F64V, in, 0);  // before any store to out
+      st(b, s, 0);
+      st(b, v, 1);
+      b.ret();
+    };
+    check("vector load of loaded words W=" + std::to_string(W), body,
+          Type::Void, W);
+    Function fn;
+    {
+      Builder b(fn, W, Sig{Type::Void, {Type::I64, Type::I64}});
+      body(b);
+    }
+    optimize(fn);
+    int vloads = 0;
+    for (const BlockData& bd : fn.blocks)
+      for (uint32_t id : bd.insts)
+        vloads +=
+            fn.insts[id].op == Op::Load && fn.insts[id].type == Type::F64V;
+    expect(vloads == 1, "vector load of loaded words W=" + std::to_string(W) +
+                            ": " + std::to_string(vloads) +
+                            " vector loads, want 1");
+  }
 }
 
 // Memory tags (MemTag, kCallNoMem): what the optimizer may assume, checked

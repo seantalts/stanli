@@ -73,6 +73,7 @@ class Opt {
     uint32_t value;
     uint8_t alias = 0;
     bool readonly = false;
+    bool stored = false;  // known from a store, not a load
   };
   // Per block: the known words at its end, while its dominator subtree is
   // being walked; and how many edges enter it.
@@ -409,8 +410,8 @@ bool Opt::may_alias(uint32_t base1, bool idx1, uint32_t key1, Type t1,
 }
 
 // For a vector load of f64 lanes at a fixed displacement whose every lane
-// mem holds as an f64 word: appends to fn_.insts a splat of lane 0 and an
-// insert of each other lane, and returns the last (the ids are
+// mem holds as an f64 word from a store: appends to fn_.insts a splat of lane 0
+// and an insert of each other lane, and returns the last (the ids are
 // consecutive). kNone otherwise.
 uint32_t Opt::vector_from_words(const std::vector<MemEntry>& mem,
                                 const MemEntry& load, uint32_t b) {
@@ -420,7 +421,7 @@ uint32_t Opt::vector_from_words(const std::vector<MemEntry>& mem,
     const int64_t at = (int64_t)(int32_t)load.key + 8 * (int64_t)l;
     lane[l] = kNone;
     for (const MemEntry& e : mem)
-      if (e.base == load.base && !e.idx && e.type == Type::F64 &&
+      if (e.base == load.base && !e.idx && e.type == Type::F64 && e.stored &&
           (int64_t)(int32_t)e.key == at)
         lane[l] = e.value;
     if (lane[l] == kNone) return kNone;
@@ -447,10 +448,10 @@ uint32_t Opt::vector_from_words(const std::vector<MemEntry>& mem,
 // immediate dominator) knew at its end.
 // - A load of a word that memory is known to hold becomes that value; a
 //   readonly word stays known across every store and call.
-// - A vector load whose lanes memory is known to hold as f64 words (say,
-//   just stored one by one) becomes a splat and lane inserts of them. A
-//   wide load from narrower stores cannot take its data from the store
-//   buffer and waits until they reach the cache.
+// - A vector load whose lanes were stored as f64 words becomes a splat and
+//   lane inserts of the stored values. A wide load from narrower stores
+//   cannot take its data from the store buffer and waits until they reach
+//   the cache. (Words known only from loads stay a vector load.)
 // - A store of the value that memory already holds is dropped.
 // - A store that a later store in b overwrites (same address and type),
 //   with nothing between them that may read the word (a load that may
@@ -538,6 +539,7 @@ void Opt::forward_block(uint32_t b, uint32_t idom) {
           if (e.readonly || !alias_e(e, probe)) mem[k++] = e;
         mem.resize(k);
         probe.value = in.c;
+        probe.stored = true;
         mem.push_back(probe);
         pending.push_back({probe, id});
       }
