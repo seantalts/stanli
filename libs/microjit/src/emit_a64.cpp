@@ -645,7 +645,7 @@ void A64Emitter::inst(uint32_t id) {
         r = D(id, cls);
       else
         r = cls ? F(in.c, 2) : G(in.c, 2);
-      if (in.aux2 & 1) {
+      if (in.aux2 & kMemIndexed) {
         const int idx = G(in.b, 1);
         const int lg = Asm::log2_bytes(sz);
         if (in.aux == 0 || in.aux == lg) {

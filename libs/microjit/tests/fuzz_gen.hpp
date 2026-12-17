@@ -8,6 +8,13 @@
 // typed by region so that NaN payloads (unspecified) never reach an
 // integer: in[0,64) and out[0,128) hold f64 bits, in[64,128) and
 // out[128,256) integers. An f64 -> i64 bitcast first maps NaN to 0.0.
+// Most accesses carry memory tags (ir.hpp), which the regions make true:
+// in is readonly (alias class kIn), out's f64 words are class kOutF and
+// its integer words kOutI, every address is in bounds (movable). The rest
+// carry no tag, so tagged and untagged accesses to one word meet. Programs
+// read out back, update fixed words in loops (promotion), reach out's f64
+// words through a second base and through h_bump, a call that writes
+// memory.
 #ifndef MICROJIT_TESTS_FUZZ_GEN_HPP
 #define MICROJIT_TESTS_FUZZ_GEN_HPP
 
@@ -48,6 +55,11 @@ inline void mjt_clobber_regs();
                      10u * (uint32_t)j);                                      \
   }                                                                           \
   ATTR void h_void##SUF(int64_t) {}                                           \
+  ATTR double h_bump##SUF(int64_t p, double x) {                              \
+    double* w = (double*)(uintptr_t)p;                                        \
+    *w = *w * 0.5 + x;                                                        \
+    return *w;                                                                \
+  }                                                                           \
   ATTR double h_clobber##SUF(double x) {                                      \
     mjt_clobber_regs();                                                       \
     return x * 0.5 + 1.0;                                                     \
@@ -121,6 +133,7 @@ struct Helper {
   const void* ms;
   Thunk thunk;
   Sig sig;
+  bool mem = false;  // reads or writes memory (never a nomem call)
 };
 
 inline const std::vector<Helper>& helpers() {
@@ -150,6 +163,10 @@ inline const std::vector<Helper>& helpers() {
            T::I32, T::I32});
     MJT_H(h_void, T::Void, {T::I64});
     MJT_H(h_clobber, T::F64, {T::F64});
+    // h_bump(p, x): *p = *p * 0.5 + x, for p an f64 word of out (gen_call
+    // makes it apart from the others).
+    MJT_H(h_bump, T::F64, {T::I64, T::F64});
+    v.back().mem = true;
 #undef MJT_H
     return v;
   }();
@@ -258,6 +275,9 @@ class FuzzGen {
     in_ = b_.arg(0);
     out_ = b_.arg(1);
     in_i_ = b_.add(in_, b_.ci64(64 * 8));
+    // A second pointer into out's f64 words (the same alias class).
+    out2_off_ = (int)r_.below(8);
+    out2_ = b_.add(out_, b_.ci64(8 * (int64_t)out2_off_));
     // Allocas, fully initialized (f64 words and integer words apart).
     af_ = b_.alloca_(64, 16);
     ai_ = b_.alloca_(64, 16);
@@ -280,7 +300,20 @@ class FuzzGen {
   Builder& b_;
   bool ms_;
   int W_;
-  Value in_, out_, in_i_, af_, ai_;
+  Value in_, out_, in_i_, af_, ai_, out2_;
+  int out2_off_ = 0;  // out2_ is out_ + 8 * out2_off_
+  static constexpr uint8_t kIn = 1, kOutF = 2, kOutI = 3;
+  // The tag of an access to region `cls`: usually the true one, sometimes
+  // none (class 0 may alias anything; movable alone).
+  MemTag tag(uint8_t cls) {
+    MemTag t;
+    if (r_.coin(85)) {
+      t.alias = cls;
+      t.readonly = cls == kIn;
+    }
+    t.movable = r_.coin(85);
+    return t;
+  }
   std::vector<Value> pool_[kNumTypes];
   int budget_ = 0;
   int fslot_ = 0, islot_ = 0;
@@ -288,13 +321,33 @@ class FuzzGen {
   std::vector<Value>& P(Type t) { return pool_[(int)t]; }
   void push(Value v) { P(b_.type(v)).push_back(v); }
 
-  Value ld_f() { return b_.load(Type::F64, in_, 8 * (int)r_.below(64)); }
-  Value ld_i() { return b_.load(Type::I64, in_i_, 8 * (int)r_.below(64)); }
+  // Random draws are sequenced (argument order is unspecified, and a seed
+  // must give one program on every compiler).
+  Value ld(Type t, Value base, int disp, uint8_t cls) {
+    const MemTag g = tag(cls);
+    return b_.load(t, base, disp, g);
+  }
+  Value ld_f() {
+    const int d = 8 * (int)r_.below(64);
+    return ld(Type::F64, in_, d, kIn);
+  }
+  Value ld_i() {
+    const int d = 8 * (int)r_.below(64);
+    return ld(Type::I64, in_i_, d, kIn);
+  }
+  void st(Value v, Value base, int disp, uint8_t cls) {
+    MemTag g = tag(cls);
+    g.readonly = false;
+    b_.store(v, base, disp, g);
+  }
   Value seed(Type t) {
     switch (t) {
       case Type::I32:
-        return r_.coin(50) ? b_.load(Type::I32, in_i_, 4 * (int)r_.below(128))
-                           : b_.ci32((int32_t)r_.next());
+        if (r_.coin(50)) {
+          const int d = 4 * (int)r_.below(128);
+          return ld(Type::I32, in_i_, d, kIn);
+        }
+        return b_.ci32((int32_t)r_.next());
       case Type::I64:
         return r_.coin(70) ? ld_i()
                            : b_.ci64((int64_t)(r_.next() >> r_.below(64)));
@@ -302,13 +355,17 @@ class FuzzGen {
         return r_.coin(70) ? ld_f()
                            : b_.cf64((double)(int)r_.below(9) * 0.75 - 3.0);
       case Type::F64V:
-        return r_.coin(70)
-                   ? b_.load(Type::F64V, in_, 8 * (int)r_.below(64 - W_ + 1))
-                   : b_.splat(pick(Type::F64));
+        if (r_.coin(70)) {
+          const int d = 8 * (int)r_.below(64 - W_ + 1);
+          return ld(Type::F64V, in_, d, kIn);
+        }
+        return b_.splat(pick(Type::F64));
       case Type::I64V:
-        return r_.coin(70)
-                   ? b_.load(Type::I64V, in_i_, 8 * (int)r_.below(64 - W_ + 1))
-                   : b_.splat(pick(Type::I64));
+        if (r_.coin(70)) {
+          const int d = 8 * (int)r_.below(64 - W_ + 1);
+          return ld(Type::I64V, in_i_, d, kIn);
+        }
+        return b_.splat(pick(Type::I64));
       default:
         return b_.cmp(fcond(), pick(Type::F64V), pick(Type::F64V));
     }
@@ -491,25 +548,72 @@ class FuzzGen {
   }
   // An index in [0, n) (n a power of two) computed from a live value.
   Value bounded(int n) { return b_.band(pick(Type::I64), b_.ci64(n - 1)); }
+  // An f64 word of out that loops keep coming back to: in [96, 128), which
+  // store_out leaves alone, so that a lost update shows in the result.
+  int hot_word() { return 96 + (int)r_.below(4) * 8 + (int)r_.below(2); }
+  // full: the true tag always (promo_loop), else as tag() draws it.
+  void rmw_hot(bool full = false) {
+    const int d = 8 * hot_word();
+    const MemTag g{kOutF, false, true};
+    const Value x =
+        full ? b_.load(Type::F64, out_, d, g) : ld(Type::F64, out_, d, kOutF);
+    const Value y = b_.add(x, pick(Type::F64));
+    if (full)
+      b_.store(y, out_, d, g);
+    else
+      st(y, out_, d, kOutF);
+  }
+  // if (a < b) h_bump(hot word) in a cold arm: a call in a loop that
+  // promotion must store around.
+  void cold_bump() {
+    // Operands first: pick() may make new values, which the arm would not
+    // let reach the join.
+    const Value a = pick(Type::I64);
+    const Value c = b_.cmp(Cond::Lt, a, pick(Type::I64));
+    const Value x = pick(Type::F64);
+    const int d = 8 * hot_word();
+    const Block arm = b_.block(), join = b_.block();
+    b_.set_cold(arm);
+    b_.br_cond(c, arm, {}, join, {});
+    b_.set_block(arm);
+    const Helper& h = helpers().back();
+    b_.call(ms_ ? h.ms : h.sysv, h.sig, {b_.add(out_, b_.ci64(d)), x});
+    b_.br(join, {});
+    b_.set_block(join);
+  }
   void memory() {
-    const uint32_t k = r_.below(10);
+    const uint32_t k = r_.below(20);
     switch (k) {
-      case 0:  // f64 / f64v, [base + idx << 3]
-        return push(b_.load_idx(r_.coin(50) ? Type::F64 : Type::F64V, in_,
-                                bounded(32), 3));
-      case 1:  // i32, [base + idx << 2]
-        return push(b_.load_idx(Type::I32, in_i_, bounded(64), 2));
-      case 2:  // i64 / i64v, [base + byte offset], scale 1
-        return push(b_.load_idx(r_.coin(50) ? Type::I64 : Type::I64V, in_i_,
-                                b_.shl(bounded(32), b_.ci64(3)), 0));
+      case 0: {  // f64 / f64v, [base + idx << 3]
+        const Type t = r_.coin(50) ? Type::F64 : Type::F64V;
+        const Value i = bounded(32);
+        const MemTag g = tag(kIn);
+        return push(b_.load_idx(t, in_, i, 3, g));
+      }
+      case 1: {  // i32, [base + idx << 2]
+        const Value i = bounded(64);
+        const MemTag g = tag(kIn);
+        return push(b_.load_idx(Type::I32, in_i_, i, 2, g));
+      }
+      case 2: {  // i64 / i64v, [base + byte offset], scale 1
+        const Type t = r_.coin(50) ? Type::I64 : Type::I64V;
+        const Value i = b_.shl(bounded(32), b_.ci64(3));
+        const MemTag g = tag(kIn);
+        return push(b_.load_idx(t, in_i_, i, 0, g));
+      }
       case 3: {  // stores to out by computed index
         const Type t = r_.coin(50) ? Type::F64 : Type::F64V;
-        b_.store_idx(pick(t), out_, bounded(64), 3);
+        const Value v = pick(t), i = bounded(64);
+        MemTag g = tag(kOutF);
+        b_.store_idx(v, out_, i, 3, g);
         return;
       }
       case 4: {
         const Type t = r_.coin(50) ? Type::I64 : Type::I32;
-        b_.store_idx(pick(t), b_.add(out_, b_.ci64(128 * 8)), bounded(64), 3);
+        const Value v = pick(t), i = bounded(64);
+        const Value base = b_.add(out_, b_.ci64(128 * 8));
+        MemTag g = tag(kOutI);
+        b_.store_idx(v, base, i, 3, g);
         return;
       }
       case 5: {  // alloca round trips
@@ -535,9 +639,71 @@ class FuzzGen {
             return push(b_.load(Type::I64V, ai_, 8 * slot));
         }
       }
-      case 7:  // a computed (non-constant) base
-        return push(b_.load(Type::F64,
-                            b_.add(in_, b_.shl(bounded(16), b_.ci64(3))), 8));
+      case 7: {  // a computed (non-constant) base
+        const Value base = b_.add(in_, b_.shl(bounded(16), b_.ci64(3)));
+        return push(ld(Type::F64, base, 8, kIn));
+      }
+      case 8: {  // out's f64 words read back
+        if (r_.coin(30)) {
+          const Value i = bounded(64);
+          const MemTag g = tag(kOutF);
+          return push(b_.load_idx(Type::F64, out_, i, 3, g));
+        }
+        const bool vec = r_.coin(30);
+        const int d = vec ? (int)r_.below(128 - W_ + 1) : hot_word();
+        return push(ld(vec ? Type::F64V : Type::F64, out_, 8 * d, kOutF));
+      }
+      case 9: {  // out's integer words read back
+        const Type t = r_.coin(50) ? Type::I64 : Type::I32;
+        const int d = 8 * (128 + (int)r_.below(128));
+        return push(ld(t, out_, d, kOutI));
+      }
+      case 10:
+      case 11:  // word += x: what promotion keeps in a register
+        return rmw_hot();
+      case 12: {  // the same words through a second base
+        const int d = 8 * (int)r_.below(120);
+        if (r_.coin(50)) return push(ld(Type::F64, out2_, d, kOutF));
+        st(pick(Type::F64), out2_, d, kOutF);
+        return;
+      }
+      case 13:
+      case 14:
+      case 15: {  // a call that writes an f64 word of out, often read after
+        const int d = 8 * hot_word();
+        const bool before = r_.coin(50);
+        if (before) push(ld(Type::F64, out_, d, kOutF));
+        const Value x = pick(Type::F64);
+        const Helper& h = helpers().back();
+        const Value w = b_.add(out_, b_.ci64(d));
+        push(b_.call(ms_ ? h.ms : h.sysv, h.sig, {w, x}));
+        if (r_.coin(60))
+          push(ld(Type::F64, r_.coin(70) ? out_ : out2_, r_.coin(70) ? d : 0,
+                  kOutF));
+        return;
+      }
+      case 16:
+      case 17: {  // load, a store that may hit the word, load again
+        const int w = out2_off_ + (int)r_.below(8);
+        push(ld(Type::F64, out_, 8 * w, kOutF));
+        const Value v = pick(Type::F64);
+        switch (r_.below(3)) {
+          case 0:
+            st(v, out2_, 8 * (w - out2_off_), kOutF);
+            break;
+          case 1: {
+            const Value i = b_.band(pick(Type::I64), b_.ci64(15));
+            const MemTag g = tag(kOutF);
+            b_.store_idx(v, out_, i, 3, g);
+            break;
+          }
+          default:
+            b_.store(v, out_, 8 * w);  // untagged
+            break;
+        }
+        push(ld(Type::F64, out_, 8 * w, kOutF));
+        return;
+      }
       default:
         store_out(pick(rand_type()));
         return;
@@ -570,26 +736,28 @@ class FuzzGen {
   }
   void call() {
     const std::vector<Helper>& hs = helpers();
-    const Helper& h = hs[r_.below((uint32_t)hs.size())];
+    // The helpers that touch no memory (h_bump is the last).
+    const Helper& h = hs[r_.below((uint32_t)hs.size() - 1)];
     std::vector<Value> args;
     for (Type t : h.sig.args) args.push_back(pick(t));
-    Value v = b_.call(ms_ ? h.ms : h.sysv, h.sig, args);
+    const bool nomem = !h.mem && r_.coin(50);
+    Value v = b_.call(ms_ ? h.ms : h.sysv, h.sig, args, nomem);
     if (h.sig.ret != Type::Void) push(v);
   }
   void store_out(Value v) {
     const Type t = b_.type(v);
     if (t == Type::F64) {
-      b_.store(v, out_, 8 * (fslot_++ % 128));
+      st(v, out_, 8 * (fslot_++ % 96), kOutF);
     } else if (t == Type::F64V) {
       fslot_ = (fslot_ + W_ - 1) / W_ * W_;
-      b_.store(v, out_, 8 * (fslot_ % 128));
+      st(v, out_, 8 * (fslot_ % 96), kOutF);
       fslot_ += W_;
     } else if (t == Type::I32 || t == Type::I64) {
-      b_.store(v, out_, 8 * (128 + islot_++ % 128));
+      st(v, out_, 8 * (128 + islot_++ % 128), kOutI);
     } else {
       if (t == Type::MV) v = b_.bitcast(v, Type::I64V);
       islot_ = (islot_ + W_ - 1) / W_ * W_;
-      b_.store(v, out_, 8 * (128 + islot_ % 128));
+      st(v, out_, 8 * (128 + islot_ % 128), kOutI);
       islot_ += W_;
     }
   }
@@ -597,8 +765,10 @@ class FuzzGen {
   void pressure() {
     const int n = 24 + (int)r_.below(30);
     for (int i = 0; i < n; ++i) push(r_.coin(50) ? ld_f() : ld_i());
-    for (int i = 0; i < 6; ++i)
-      push(b_.load(Type::F64V, in_, 8 * (int)r_.below(64 - W_ + 1)));
+    for (int i = 0; i < 6; ++i) {
+      const int d = 8 * (int)r_.below(64 - W_ + 1);
+      push(ld(Type::F64V, in_, d, kIn));
+    }
   }
 
   void region(int depth) {
@@ -609,6 +779,8 @@ class FuzzGen {
         diamond(depth);
       else if (depth < 3 && k < 15)
         loop(depth, r_.coin(50));
+      else if (depth < 3 && k < 17)
+        promo_loop(depth);
       else if (k < 19 && int_ret())
         trap();
       else
@@ -641,7 +813,13 @@ class FuzzGen {
     if (r_.coin(20)) push(c);
     const int32_t code =
         r_.coin(50) ? (int32_t)r_.below(4) : (int32_t)(uint32_t)r_.next();
+    // Sometimes a word stored before the exit and again after it: the
+    // first store is not dead, as the exit hands memory back.
+    const bool around = r_.coin(30);
+    const int d = 8 * hot_word();
+    if (around) st(pick(Type::F64), out_, d, kOutF);
     b_.trap_if(c, code);
+    if (around) st(pick(Type::F64), out_, d, kOutF);
   }
   std::vector<Type> merge_types() {
     std::vector<Type> ts;
@@ -705,6 +883,8 @@ class FuzzGen {
       b_.br_cond(b_.cmp(Cond::Lt, i, trip), body, {}, exit, cs);
       b_.set_block(body);
       for (Value v : cs) push(v);
+      if (r_.coin(50)) rmw_hot();
+      if (r_.coin(25)) cold_bump();
       region(depth + 1);
       std::vector<Value> next = {b_.add(i, b_.ci64(1))};
       for (Value v : picks(ct)) next.push_back(v);
@@ -716,6 +896,8 @@ class FuzzGen {
       b_.set_block(body);
       Value i = b_.param(body, 0);
       for (size_t k = 0; k < ct.size(); ++k) push(b_.param(body, (int)k + 1));
+      if (r_.coin(50)) rmw_hot();
+      if (r_.coin(25)) cold_bump();
       region(depth + 1);
       Value i2 = b_.add(i, b_.ci64(1));
       std::vector<Value> next = {i2};
@@ -726,6 +908,66 @@ class FuzzGen {
     for (int i = 0; i < kNumTypes; ++i) pool_[i] = saved[i];
     b_.set_block(exit);
     for (size_t k = 0; k < ct.size(); ++k) push(b_.param(exit, (int)k));
+  }
+  // A loop whose memory accesses all carry their true tags, so that
+  // promotion takes its words: updates of hot words (also in one arm of a
+  // diamond, which merges two values), traps, cold calls that write a hot
+  // word, nested loops of the same kind.
+  void promo_loop(int depth) {
+    --budget_;
+    const Value trip = r_.coin(50) ? b_.ci64((int64_t)r_.below(5))
+                                   : b_.band(pick(Type::I64), b_.ci64(3));
+    std::vector<Value> saved[kNumTypes];
+    for (int i = 0; i < kNumTypes; ++i) saved[i] = pool_[i];
+    const Block head = b_.block({Type::I64}), body = b_.block(),
+                exit = b_.block();
+    b_.br(head, {b_.ci64(0)});
+    b_.set_block(head);
+    const Value i = b_.param(head, 0);
+    b_.br_cond(b_.cmp(Cond::Lt, i, trip), body, {}, exit, {});
+    b_.set_block(body);
+    const int n = 1 + (int)r_.below(5);
+    for (int k = 0; k < n; ++k) {
+      switch (r_.below(8)) {
+        case 0:
+        case 1:
+          rmw_hot(true);
+          break;
+        case 2:
+          if (int_ret()) trap();
+          break;
+        case 3:
+          cold_bump();
+          break;
+        case 4: {  // the word updated in one arm only
+          const Value c = b_.cmp(Cond::Lt, pick(Type::I64), pick(Type::I64));
+          const Value x = pick(Type::F64);
+          const int d = 8 * hot_word();
+          const Block t = b_.block(), j = b_.block();
+          b_.br_cond(c, t, {}, j, {});
+          b_.set_block(t);
+          const Value w = b_.load(Type::F64, out_, d, {kOutF, false, true});
+          b_.store(b_.mul(w, x), out_, d, {kOutF, false, true});
+          b_.br(j, {});
+          b_.set_block(j);
+          break;
+        }
+        case 5:
+          if (depth < 3) promo_loop(depth + 1);
+          break;
+        case 6:
+          push(b_.load(Type::F64, in_, 8 * (int)r_.below(64),
+                       {kIn, true, true}));
+          break;
+        default:
+          push(b_.add(pick(Type::F64), pick(Type::F64)));
+          break;
+      }
+    }
+    b_.br(head, {b_.add(i, b_.ci64(1))});
+    for (int k = 0; k < kNumTypes; ++k) pool_[k] = saved[k];
+    b_.set_block(exit);
+    if (r_.coin(50)) push(ld(Type::F64, out_, 8 * hot_word(), kOutF));
   }
   void finish() {
     // Store a sample of everything live (all of it for small pools).

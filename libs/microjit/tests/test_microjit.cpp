@@ -12,6 +12,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <cfenv>
 #include <functional>
 
@@ -1685,6 +1686,276 @@ void test_forward_across_blocks() {
                          std::to_string(loads) + " f64 loads left, want 1");
 }
 
+// Memory tags (MemTag, kCallNoMem): what the optimizer may assume, checked
+// in the optimized IR, and every program also run against the interpreter.
+// in is readonly (class 1); out's f64 words are class 2 and its integer
+// words class 3, as in the fuzzer.
+constexpr uint8_t kIn = 1, kOutF = 2, kOutI = 3;
+const MemTag kInTag{kIn, true, true}, kOutFTag{kOutF, false, true},
+    kOutITag{kOutI, false, true};
+
+// Loads and stores of `t` at [base + disp] (any base when base is kNone),
+// in the given blocks (all when empty).
+int count_mem(const Function& fn, Op op, Type t, int32_t disp,
+              const std::vector<uint32_t>& blocks = {}) {
+  int n = 0;
+  for (uint32_t b = 0; b < fn.blocks.size(); ++b) {
+    if (!blocks.empty() &&
+        std::find(blocks.begin(), blocks.end(), b) == blocks.end())
+      continue;
+    for (uint32_t id : fn.blocks[b].insts) {
+      const Inst& in = fn.insts[id];
+      n += in.op == op && in.type == t && !is_indexed(in) &&
+           (int32_t)in.b == disp;
+    }
+  }
+  return n;
+}
+Function optimized(const std::function<void(Builder&, bool)>& body) {
+  Function fn;
+  {
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    body(b, false);
+  }
+  optimize(fn);
+  std::string err;
+  if (!verify(fn, &err)) expect(false, "optimized program verifies: " + err);
+  return fn;
+}
+
+void test_memory_tags() {
+  const Helper& hdd = helpers()[0];  // h_dd: no memory
+  const Helper& bump = helpers().back();
+  // x = out[0]; a store elsewhere; y = out[0]: the store's class decides
+  // whether y is x.
+  const auto reload = [&](int kind) {
+    return [&, kind](Builder& b, bool ms) {
+      Value out = b.arg(1);
+      Value x = b.load(Type::F64, out, 0, kOutFTag);
+      Value v = ld(b, Type::I64, 1);
+      Value i = b.band(ld(b, Type::I64, 2), b.ci64(15));
+      switch (kind) {
+        case 0:  // an integer word by index (class 3): y is x
+          b.store_idx(v, b.add(out, b.ci64(128 * 8)), i, 3, kOutITag);
+          break;
+        case 1:  // f64 words by index (class 2): reload
+          b.store_idx(ld(b, Type::F64, 4), out, i, 3, kOutFTag);
+          break;
+        case 2:  // an untagged store: reload
+          b.store_idx(v, b.add(out, b.ci64(128 * 8)), i, 3);
+          break;
+        case 3:  // a call that touches no memory: y is x
+          b.store(b.call(ms ? hdd.ms : hdd.sysv, hdd.sig,
+                         {x, ld(b, Type::F64, 5)}, true),
+                  out, 8);
+          break;
+        case 4:  // the same call, not marked: reload
+          b.store(
+              b.call(ms ? hdd.ms : hdd.sysv, hdd.sig, {x, ld(b, Type::F64, 5)}),
+              out, 8);
+          break;
+        default:  // a call that writes out[0]
+          b.call(ms ? bump.ms : bump.sysv, bump.sig, {out, x});
+          break;
+      }
+      Value y = b.load(Type::F64, out, 0, kOutFTag);
+      b.store(b.sub(y, x), out, 16, kOutFTag);
+      b.ret();
+    };
+  };
+  const char* names[] = {"class 3 store", "class 2 store", "untagged store",
+                         "nomem call",    "call",          "writing call"};
+  const int want[] = {1, 2, 2, 1, 2, 2};
+  for (int k = 0; k < 6; ++k) {
+    check_ms(std::string("tags: reload after a ") + names[k], reload(k));
+    const Function fn = optimized(reload(k));
+    const int n = count_mem(fn, Op::Load, Type::F64, 0);
+    expect(n == want[k], std::string("tags: loads of out[0] after a ") +
+                             names[k] + ": " + std::to_string(n));
+  }
+  // A readonly load is one value across stores and calls that may write
+  // memory, and across blocks (value numbering over the dominator tree).
+  const auto ro = [&](Builder& b, bool ms) {
+    Value in = b.arg(0), out = b.arg(1);
+    Value x = b.load(Type::F64, in, 24, kInTag);
+    b.call(ms ? bump.ms : bump.sysv, bump.sig, {out, x});
+    b.store(x, out, 8);  // untagged
+    Block t = b.block(), f = b.block();
+    b.br_cond(b.cmp(Cond::Lt, ld(b, Type::I64, 3), b.ci64(0)), t, {}, f, {});
+    b.set_block(t);
+    st(b, b.add(b.load(Type::F64, in, 24, kInTag), x), 3);
+    b.ret();
+    b.set_block(f);
+    st(b, b.mul(b.load(Type::F64, in, 24, kInTag), x), 4);
+    b.ret();
+  };
+  check_ms("tags: readonly loads", ro);
+  {
+    const Function fn = optimized(ro);
+    expect(count_mem(fn, Op::Load, Type::F64, 24) == 1,
+           "tags: one readonly load of in[3]");
+  }
+  // Dead stores: an overwritten store goes, unless a TrapIf exit (which
+  // hands memory back) or a load that may alias it comes between.
+  const auto dse = [&](int kind) {
+    return [kind](Builder& b, bool) {
+      // Readonly loads of in, which no store to out can feed.
+      Value in = b.arg(0), out = b.arg(1);
+      Value x = b.load(Type::F64, in, 8, kInTag),
+            y = b.load(Type::F64, in, 16, kInTag);
+      b.store(x, out, 40, kOutFTag);
+      if (kind == 1)
+        b.trap_if(
+            b.cmp(Cond::Lt, b.load(Type::I64, in, 8 * 67, kInTag), b.ci64(0)),
+            7);
+      if (kind == 2) {
+        Value i = b.band(b.load(Type::I64, in, 8 * 66, kInTag), b.ci64(15));
+        b.store(b.load_idx(Type::F64, out, i, 3, kOutFTag), out, 8 * 9,
+                kOutFTag);
+      }
+      b.store(y, out, 40, kOutFTag);
+      b.ret(b.ci32(0));
+    };
+  };
+  for (int k = 0; k < 3; ++k) {
+    const char* nm[] = {"", " across a TrapIf", " read between"};
+    Function fn;
+    {
+      Builder b(fn, 2, Sig{Type::I32, {Type::I64, Type::I64}});
+      dse(k)(b, false);
+    }
+    optimize(fn);
+    const int n = count_mem(fn, Op::Store, Type::F64, 40);
+    expect(n == (k == 0 ? 1 : 2),
+           std::string("tags: dead store") + nm[k] + ": " + std::to_string(n));
+    check_ms(std::string("tags: dead store") + nm[k], dse(k), Type::I32);
+  }
+  // Loops: for i < n (n = in[64 + 4] & 7 = 7): acc += in[2] (readonly, movable:
+  // hoisted), out[100] = out[100] * 0.5 + in[i] (promoted: no access in the
+  // loop), with a cold arm that calls h_bump on out[100] when in[i] < 0,
+  // and a TrapIf exit. `taint`: an untagged store in the loop (out's
+  // integer half) may alias out[100], so it stays in memory; the readonly
+  // load is still hoisted.
+  uint32_t head = 0, body_b = 0, arm_b = 0, join_b = 0;
+  const auto loop = [&](bool taint, bool movable, bool trap) {
+    return [&, taint, movable, trap](Builder& b, bool ms) {
+      Value in = b.arg(0), out = b.arg(1);
+      Value n = b.band(ld(b, Type::I64, 4), b.ci64(7));
+      // out starts as 0x5A5A... (about 1e127): small words show updates.
+      b.store(b.cf64(0.25), out, 800, kOutFTag);
+      b.store(b.cf64(-0.75), out, 808, kOutFTag);
+      const Block h = b.block({Type::I64, Type::F64}), body = b.block(),
+                  arm = b.block(), join = b.block(), done = b.block();
+      head = h.id;
+      body_b = body.id;
+      arm_b = arm.id;
+      join_b = join.id;
+      b.set_cold(arm);
+      b.br(h, {b.ci64(0), b.cf64(0)});
+      b.set_block(h);
+      Value i = b.param(h, 0), acc = b.param(h, 1);
+      b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+      b.set_block(body);
+      MemTag inv = kInTag;
+      inv.movable = movable;
+      Value k = b.load(Type::F64, in, 16, inv);
+      Value e = b.load_idx(Type::F64, in, i, 3, kInTag);
+      Value w = b.load(Type::F64, out, 800, kOutFTag);
+      b.store(b.fma(w, b.cf64(0.5), e), out, 800, kOutFTag);
+      if (taint)  // an untagged store by index: it may hit out[100]
+        b.store_idx(i, b.add(out, b.ci64(128 * 8)), b.band(i, b.ci64(3)), 3);
+      if (trap) b.trap_if(b.cmp(Cond::Gt, e, b.cf64(1e300)), 3);
+      b.br_cond(b.cmp(Cond::Lt, e, b.cf64(0)), arm, {}, join, {});
+      b.set_block(arm);
+      b.call(ms ? bump.ms : bump.sysv, bump.sig, {b.add(out, b.ci64(800)), k});
+      b.br(join, {});
+      b.set_block(join);
+      b.br(h, {b.add(i, b.ci64(1)), b.add(acc, k)});
+      b.set_block(done);
+      st(b, acc, 5);
+      b.ret(b.ci32(0));
+    };
+  };
+  for (int k = 0; k < 4; ++k) {
+    const bool taint = k == 1, movable = k != 2, trap = k != 3;
+    const std::string nm =
+        std::string("tags: loop") + (taint ? ", untagged store" : "") +
+        (movable ? "" : ", not movable") + (trap ? "" : ", no TrapIf");
+    check_ms(nm, loop(taint, movable, trap), Type::I32);
+    Function fn;
+    {
+      Builder b(fn, 2, Sig{Type::I32, {Type::I64, Type::I64}});
+      loop(taint, movable, trap)(b, false);
+    }
+    optimize(fn);
+    std::string err;
+    expect(verify(fn, &err), nm + " verifies: " + err);
+    const std::vector<uint32_t> hot = {head, body_b, join_b};
+    const int inv = count_mem(fn, Op::Load, Type::F64, 16, hot);
+    expect(inv == (movable ? 0 : 1),
+           nm + ": loads of in[2] in the loop: " + std::to_string(inv));
+    const int mem = count_mem(fn, Op::Load, Type::F64, 800, hot) +
+                    count_mem(fn, Op::Store, Type::F64, 800, hot);
+    // Promoted: memory is written back before the TrapIf (one store), and
+    // around the cold call only in the arm and at the exit.
+    expect(
+        mem == (taint  ? 2
+                : trap ? 1
+                       : 0),
+        nm + ": accesses of out[100] in the hot loop: " + std::to_string(mem));
+  }
+  // A movable load that a store in the loop may change stays in the loop:
+  // for i < n: k = out[101]; out[100 + (i & 1)] = k + in[i]; acc += k.
+  // And one that a call may change: the same with h_bump(out + 101).
+  for (int k = 0; k < 2; ++k) {
+    const bool call = k == 1;
+    check_ms(
+        call ? "tags: no hoist past a call" : "tags: no hoist past a store",
+        [&, call](Builder& b, bool ms) {
+          Value in = b.arg(0), out = b.arg(1);
+          Value n = b.band(ld(b, Type::I64, 4), b.ci64(7));
+          b.store(b.cf64(0.25), out, 800, kOutFTag);
+          b.store(b.cf64(-0.75), out, 808, kOutFTag);
+          const Block h = b.block({Type::I64, Type::F64}), body = b.block(),
+                      done = b.block();
+          b.br(h, {b.ci64(0), b.cf64(0)});
+          b.set_block(h);
+          Value i = b.param(h, 0), acc = b.param(h, 1);
+          b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+          b.set_block(body);
+          Value kv = b.load(Type::F64, out, 808, kOutFTag);
+          Value e = b.load_idx(Type::F64, in, i, 3, kInTag);
+          if (call)
+            b.call(ms ? bump.ms : bump.sysv, bump.sig,
+                   {b.add(out, b.ci64(808)), e});
+          else
+            b.store_idx(b.add(kv, e), b.add(out, b.ci64(800)),
+                        b.band(i, b.ci64(1)), 3, kOutFTag);
+          b.br(h, {b.add(i, b.ci64(1)), b.add(acc, kv)});
+          b.set_block(done);
+          st(b, acc, 5);
+          b.ret();
+        });
+  }
+  // The verifier and the dump.
+  {
+    Function fn;
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    Value x = b.load(Type::F64, b.arg(0), 8, kInTag);
+    b.store(x, b.arg(1), 0, kOutFTag);
+    b.call(hdd.sysv, hdd.sig, {x, x}, true);
+    b.ret();
+    const std::string d = dump(fn);
+    expect(d.find("alias1 readonly movable") != std::string::npos &&
+               d.find("alias2 movable") != std::string::npos &&
+               d.find("nomem") != std::string::npos,
+           "tags: dump shows them");
+    std::string err;
+    expect(verify(fn, &err), "tags: verify accepts them: " + err);
+    fn.insts[fn.blocks[0].insts[1]].aux2 |= kMemReadonly;  // the store
+    expect(!verify(fn, &err), "tags: verify rejects a readonly store");
+  }
+}
 }  // namespace
 
 int main() {
@@ -1693,6 +1964,7 @@ int main() {
   test_verify_dump();
   test_dead_params();
   test_forward_across_blocks();
+  test_memory_tags();
   test_shared_exit();
   test_dominators_brute();
   test_win64_unwind();
