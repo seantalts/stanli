@@ -180,8 +180,7 @@ bool build_jacobian(const JacPlan& plan, const mj::Target& target,
       b.store(b.load(Type::I64, frame, (int32_t)tc.first), frame,
               (int32_t)tc.second);
     if (r.cell >= 0)
-      b.store(b.cf64(1.0), b.add(adj, b.shl(k, b.ci64(3))),
-              (int32_t)(8 * r.cell));
+      b.store(b.cf64(1.0), at(b.add(adj, b.shl(k, b.ci64(3))), 8 * r.cell), 0);
     call(bwd);
     const Value row = b.add(k, b.ci64(row_base));
     for (size_t p = 0; p < plan.params.size(); ++p) {

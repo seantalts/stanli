@@ -1080,9 +1080,11 @@ bool Emitter::lower_pop_f64(OpId oi, const Op& op, int depth) {
         p += L(y);
         continue;
       }
+      // y's slots may lie past the 32-bit displacement: address from y.
+      const Value dst = b().add(V_, ci(voff(y) * 8));
       for (int64_t j = 0; j < L(y); ++j, ++p)
-        b().store(b().load(Type::F64, at, (int32_t)(p * 8)), V_,
-                  (int32_t)((voff(y) + j) * 8));
+        b().store(b().load(Type::F64, at, (int32_t)(p * 8)), dst,
+                  (int32_t)(j * 8));
     }
   });
   return true;
