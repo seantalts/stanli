@@ -250,6 +250,7 @@ const ExecMem* Code::current() const noexcept {
         for (auto& f : fresh->fn) mj::release(f);
         return nullptr;
       }
+      fresh->epoch = fresh->fn[k].epoch;
     }
     // Without a Jacobian entry the runner computes Jacobians itself.
     mj::Code jc;
@@ -396,16 +397,6 @@ JacobianFn jacobian_fn(const ExecMem& e) noexcept {
 EntryFn entry_fn(const Code& code, int entry) noexcept {
   const ExecMem* e = code.current();
   return e ? entry_fn(code, *e, entry) : nullptr;
-}
-
-bool is_current(const ExecMem& e) noexcept {
-  bool any = false;
-  for (const auto& f : e.fn) {
-    if (!f.mem) continue;
-    if (!mj::current(f)) return false;
-    any = true;
-  }
-  return any;
 }
 
 int32_t run(const Code& code, int entry, IrFrame& frame) noexcept {

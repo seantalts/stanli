@@ -154,6 +154,8 @@ struct DeferInfo {
 // One installation of a module's entries, all from one fork epoch.
 struct ExecMem {
   microjit::ExecMem fn[STANLI_SLR1_ENTRY_COUNT];
+  // That epoch, or 0 when no entry is installed (is_current compares it).
+  uint64_t epoch = 0;
   // The Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN) of entries 0 and 1, when
   // compiled: it calls them by address, so each installation builds its own.
   microjit::ExecMem jac;
@@ -243,7 +245,9 @@ EntryFn entry_fn(const Code& code, const ExecMem& e, int entry) noexcept;
 // keeps the installation that its entries point into: after a fork, another
 // caller may install a fresh copy, and that must not make the parent's
 // entries callable again.
-bool is_current(const ExecMem& e) noexcept;
+inline bool is_current(const ExecMem& e) noexcept {
+  return e.epoch != 0 && e.epoch == microjit::epoch_now();
+}
 
 // Runs entry k on the frame: 0 ok, 1 error stored in the frame, -1 not
 // runnable (no such entry, other data bound, no executable memory).

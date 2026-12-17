@@ -21,6 +21,7 @@
 #ifndef MICROJIT_EXEC_HPP
 #define MICROJIT_EXEC_HPP
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -41,10 +42,19 @@ struct ExecMem {
 // process refuses executable memory or the platform is unsupported.
 bool install(const Code& code, ExecMem& out, std::string* err);
 void release(ExecMem& m) noexcept;
-// The current fork epoch: a child process of fork() sees a new value.
+namespace detail {
+extern std::atomic<uint64_t> g_epoch;
+}
+// The current fork epoch: a child process of fork() sees a new value. The
+// first call registers the fork handler that changes it.
 uint64_t fork_epoch() noexcept;
+// fork_epoch() without the registration check, for the hot path: wherever
+// a mapping from install() exists, install() has registered the handler.
+inline uint64_t epoch_now() noexcept {
+  return detail::g_epoch.load(std::memory_order_relaxed);
+}
 inline bool current(const ExecMem& m) noexcept {
-  return m.mem != nullptr && m.epoch == fork_epoch();
+  return m.mem != nullptr && m.epoch == epoch_now();
 }
 
 // Clang's -fsanitize=function reads a type signature just before the

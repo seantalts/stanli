@@ -1257,6 +1257,8 @@ void test_fork() {
   ExecMem m;
   if (!install(code, m, &err)) return expect(false, "fork: install: " + err);
   expect(current(m) && entry_as<int64_t (*)()>(m)() == 42, "fork: parent runs");
+  expect(epoch_now() == fork_epoch() && m.epoch == epoch_now(),
+         "fork: epoch_now matches fork_epoch");
   const pid_t pid = fork();
   if (pid == 0) {
     if (current(m)) _exit(2);  // the parent's mapping is stale in the child
