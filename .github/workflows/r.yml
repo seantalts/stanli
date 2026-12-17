@@ -25,6 +25,11 @@ on:
       - 'tools/stanc_embed/**'
       - '.github/workflows/r.yml'
   workflow_dispatch:
+    inputs:
+      cran_tarball:
+        description: Also build the CRAN source package and check it on each platform
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -89,3 +94,89 @@ jobs:
           # One NOTE ("New submission") is expected; nothing else may appear.
           error-on: '"warning"'
           upload-snapshots: true
+
+  # The self-contained CRAN source package from tools/build_cran_tarball.py,
+  # which compiles the runtime into stanli.so. Only on demand: run this
+  # workflow by hand with cran_tarball set. Each platform compiles about
+  # 120 sources of Stan Math, which takes longer than the rows above.
+  cran-tarball:
+    name: CRAN source package
+    if: github.event_name == 'workflow_dispatch' && inputs.cran_tarball
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore the vendored dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps/math
+            deps/stan
+          key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
+      - run: ./deps/fetch.sh
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: always
+      # The packager traces includes against the LinkingTo packages.
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          packages: any::BH, any::RcppEigen, any::RcppParallel, any::StanHeaders
+      - run: python3 tools/build_cran_tarball.py --out cran --check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cran-tarball
+          path: cran/stanli_*.tar.gz
+
+  cran-check:
+    name: CRAN source package on ${{ matrix.os }}
+    needs: cran-tarball
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    env:
+      MAKEFLAGS: -j3
+      # The tests must reach the built-in runtime rather than skip.
+      STANLI_REQUIRE_RUNTIME: 1
+    steps:
+      # --as-cran runs checkbashisms on configure and cleanup, and warns
+      # when the script is missing.
+      - name: Install checkbashisms
+        run: |
+          case "$RUNNER_OS" in
+            Linux) sudo apt-get install -y devscripts ;;
+            macOS) brew install checkbashisms ;;
+          esac
+      - uses: actions/download-artifact@v4
+        with:
+          name: cran-tarball
+          path: cran
+      - name: Unpack the package for its DESCRIPTION
+        run: tar xzf cran/stanli_*.tar.gz
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: always
+          extra-repositories: |
+            https://stan-dev.r-universe.dev
+            https://andytimm.r-universe.dev
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          working-directory: stanli
+          extra-packages: any::rcmdcheck, nutpieR=?ignore
+          needs: check
+      - name: R CMD check --as-cran on the tarball
+        run: |
+          tarball=$(ls cran/stanli_*.tar.gz)
+          Rscript -e 'rcmdcheck::rcmdcheck(commandArgs(TRUE)[1],
+            args = c("--as-cran", "--no-manual"), error_on = "warning",
+            check_dir = "check")' "$tarball"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: cran-check-${{ matrix.os }}
+          path: check/stanli.Rcheck/00*.log
