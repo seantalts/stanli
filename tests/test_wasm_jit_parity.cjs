@@ -208,9 +208,11 @@ model {
   },
   {
     // Aliased v / v inside a fused 64-lane block loop (array[] real keeps
-    // stanc from vectorizing the loop away so StanLIR emits real FOR_BLOCKs).
+    // stanc from vectorizing the loop away so StanLIR emits a real FOR_BLOCK).
+    // Unit-seeded reduction-loop fusion folds the forward and reverse passes
+    // into one block loop.
     name: "block_loop_aliased_div",
-    minBlocks: 2,
+    minBlocks: 1,
     code: `data { int N; array[N] real x; }
 parameters { real a; real<lower=0.1> b; }
 model {
@@ -252,11 +254,11 @@ model {
   },
   {
     // Nested integrate_1d callback executing compiled WASM inside an outer
-    // compiled WASM model that also runs 64-lane block loops (tests depth-
-    // indexed scratch stack across same-thread re-entry).
+    // compiled WASM model that also runs a fused 64-lane block loop (tests
+    // depth-indexed scratch stack across same-thread re-entry).
     name: "nested_integrate_1d_block_loop",
     minCompiled: 2,
-    minBlocks: 2,
+    minBlocks: 1,
     code: `functions {
   real integrand(real u, real xc, array[] real theta, array[] real x_r,
                  array[] int x_i) {
