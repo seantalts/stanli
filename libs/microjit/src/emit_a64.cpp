@@ -270,14 +270,14 @@ void A64Emitter::inst(uint32_t id) {
       const int a = F(in.a, 0), d = D(id, 1);
       uint32_t op = 0;
       switch (in.op) {
-        case Op::Neg: op = v ? Asm::VFNEG : Asm::FNEG; break;
-        case Op::Abs: op = v ? Asm::VFABS : Asm::FABS; break;
-        case Op::Sqrt: op = v ? Asm::VFSQRT : Asm::FSQRT; break;
-        case Op::Floor: op = v ? Asm::VFRINTM : Asm::FRINTM; break;
-        case Op::Ceil: op = v ? Asm::VFRINTP : Asm::FRINTP; break;
-        case Op::Trunc: op = v ? Asm::VFRINTZ : Asm::FRINTZ; break;
-        case Op::Round: op = v ? Asm::VFRINTA : Asm::FRINTA; break;
-        default: op = v ? Asm::VFRINTN : Asm::FRINTN; break;
+        case Op::Neg: op = v ? +Asm::VFNEG : +Asm::FNEG; break;
+        case Op::Abs: op = v ? +Asm::VFABS : +Asm::FABS; break;
+        case Op::Sqrt: op = v ? +Asm::VFSQRT : +Asm::FSQRT; break;
+        case Op::Floor: op = v ? +Asm::VFRINTM : +Asm::FRINTM; break;
+        case Op::Ceil: op = v ? +Asm::VFRINTP : +Asm::FRINTP; break;
+        case Op::Trunc: op = v ? +Asm::VFRINTZ : +Asm::FRINTZ; break;
+        case Op::Round: op = v ? +Asm::VFRINTA : +Asm::FRINTA; break;
+        default: op = v ? +Asm::VFRINTN : +Asm::FRINTN; break;
       }
       as_.f1(op, d, a);
       return W(id, d);
