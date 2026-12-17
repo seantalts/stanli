@@ -65,11 +65,12 @@ bool built() noexcept { return target_supported(); }
 namespace {
 const Sig kEntrySig{Type::I32, {Type::I64, Type::I64}};
 
-// The target: the host's best tier, or the one that STANLI_CPP_JIT names
-// (sse2, sse41, avx2 on x86-64) when the host can run it.
+// The target: the host's best tier, or the one that the debug switch
+// STANLI_CPP_JIT_TARGET names (sse2, sse41, avx2 on x86-64) when the host
+// can run it.
 mj::Target pick_target() {
   mj::Target t = mj::Target::host();
-  const char* v = std::getenv("STANLI_CPP_JIT");
+  const char* v = debug_env("STANLI_CPP_JIT_TARGET");
   if (!v || t.isa != mj::Isa::X64) return t;
   const std::string s(v);
   mj::Target want = t;
