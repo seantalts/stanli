@@ -770,6 +770,51 @@ void test_cold_blocks() {
   });
 }
 
+// A compare that only a conditional branch reads becomes a compare and a
+// branch: every condition on f64 (NaN among the inputs) and integers,
+// branching on true and on false (the block layouts differ).
+void test_branch_on_compare() {
+  const Cond fconds[] = {Cond::Eq, Cond::Ne, Cond::Lt,  Cond::Le,
+                         Cond::Gt, Cond::Ge, Cond::Ord, Cond::Uno};
+  const Cond iconds[] = {Cond::Eq, Cond::Ne,  Cond::Lt,  Cond::Le,  Cond::Gt,
+                         Cond::Ge, Cond::Ult, Cond::Ule, Cond::Ugt, Cond::Uge};
+  for (Type t : {Type::F64, Type::I32, Type::I64}) {
+    const Cond* cs = t == Type::F64 ? fconds : iconds;
+    const int nc = t == Type::F64 ? 8 : 10;
+    for (int k = 0; k < nc; ++k)
+      for (bool yes_first : {true, false})
+        check(std::string("branch on ") + cond_name(cs[k]) + " " +
+                  type_name(t) + (yes_first ? " yes-first" : " no-first"),
+              [&, k, yes_first, t](Builder& b) {
+                // f64 slot 11 is NaN; pairs 4 and 5 compare a slot with
+                // itself.
+                const int xs[] = {1, 11, 8, 15, 22, 11};
+                const int ys[] = {2, 7, 11, 17, 22, 11};
+                for (int pair = 0; pair < 6; ++pair) {
+                  const Value x = ld(b, t, xs[pair]);
+                  const Value y = ld(b, t, ys[pair]);
+                  Block yes, no;
+                  if (yes_first) {
+                    yes = b.block();
+                    no = b.block();
+                  } else {
+                    no = b.block();
+                    yes = b.block();
+                  }
+                  const Block join = b.block({Type::F64});
+                  b.br_cond(b.cmp(cs[k], x, y), yes, {}, no, {});
+                  b.set_block(yes);
+                  b.br(join, {b.cf64(1.0)});
+                  b.set_block(no);
+                  b.br(join, {b.cf64(2.0)});
+                  b.set_block(join);
+                  st(b, b.param(join, 0), pair);
+                }
+                b.ret();
+              });
+  }
+}
+
 // Hot calls in a loop with many values live across them and used only
 // after the loop: the allocator may keep such values in their stack slots
 // rather than save them around every call.
@@ -1159,6 +1204,7 @@ int main() {
   test_pressure_loops();
   test_cold_blocks();
   test_hot_calls();
+  test_branch_on_compare();
   test_wide_args();
   test_large_frames();
   std::printf("microjit unit: %d cases, %d native runs on", g_cases, g_runs);

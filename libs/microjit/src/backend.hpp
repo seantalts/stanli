@@ -55,6 +55,19 @@ class Emitter {
   virtual void jump(int l) = 0;
   // Branches to l when the i32 value v is nonzero (or zero).
   virtual void branch(uint32_t v, bool if_nonzero, int l) = 0;
+  // Whether branch_cmp can lower scalar Cmp `cmp` as a compare and one
+  // conditional branch, without its i32 result.
+  virtual bool can_branch_cmp(uint32_t cmp) const {
+    (void)cmp;
+    return false;
+  }
+  // Compares as Cmp `cmp` does and branches to l when the result is
+  // if_true; only when can_branch_cmp(cmp).
+  virtual void branch_cmp(uint32_t cmp, bool if_true, int l) {
+    (void)cmp;
+    (void)if_true;
+    (void)l;
+  }
   // Copies bytes (4, 8, 16 or 32) between two locations of class cls.
   // Register to register moves always copy the whole register.
   virtual void move(Loc dst, Loc src, int cls, int bytes) = 0;

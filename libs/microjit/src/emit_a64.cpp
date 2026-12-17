@@ -127,6 +127,24 @@ class A64Emitter final : public Emitter {
     else
       as_.cbz(false, r, l);
   }
+  bool can_branch_cmp(uint32_t id) const override {
+    const Type st = I(I(id).a).type;
+    return st == Type::I32 || st == Type::I64 || st == Type::F64;
+  }
+  void branch_cmp(uint32_t id, bool t, int l) override {
+    const Inst& in = I(id);
+    const Type st = I(in.a).type;
+    a64::Cond cc;
+    if (st == Type::F64) {
+      as_.fcmp(F(in.a, 0), F(in.b, 1));
+      cc = fp_cond((Cond)in.aux);
+    } else {
+      as_.cmp(st == Type::I64, G(in.a, 0), G(in.b, 1));
+      cc = int_cond((Cond)in.aux);
+    }
+    // Inverting the low bit negates the condition, unordered included.
+    as_.bcond(t ? cc : (a64::Cond)(cc ^ 1u), l);
+  }
   void call(const void* f) override {
     as_.mov_imm(16, (uint64_t)(uintptr_t)f);
     as_.blr(16);

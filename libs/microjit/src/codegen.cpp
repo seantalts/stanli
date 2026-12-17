@@ -363,12 +363,38 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
     return mv;
   };
 
+  // A scalar Cmp that only the BrCond right after it reads becomes a
+  // compare and a conditional branch.
+  std::vector<uint32_t> uses(fn.insts.size(), 0);
+  for (uint32_t b : al.order)
+    for (uint32_t id : fn.blocks[b].insts)
+      for_each_operand(fn, fn.insts[id], [&](uint32_t u) { ++uses[u]; });
+  auto fused_cmp = [&](const BlockData& bd) -> uint32_t {
+    const size_t n = bd.insts.size();
+    if (n < 2) return kNone;
+    const Inst& br = fn.insts[bd.insts[n - 1]];
+    const uint32_t c = bd.insts[n - 2];
+    if (br.op != Op::BrCond || br.a != c || fn.insts[c].op != Op::Cmp ||
+        uses[c] != 1 || !em->can_branch_cmp(c))
+      return kNone;
+    return c;
+  };
+
   for (size_t k = 0; k < al.order.size(); ++k) {
     const uint32_t b = al.order[k];
     const uint32_t next = k + 1 < al.order.size() ? al.order[k + 1] : kNone;
     em->bind(lab[b]);
+    const uint32_t fcmp = fused_cmp(fn.blocks[b]);
+    // Branches on the BrCond's condition.
+    auto branch = [&](uint32_t v, bool t, int l) {
+      if (fcmp != kNone)
+        em->branch_cmp(fcmp, t, l);
+      else
+        em->branch(v, t, l);
+    };
     for (uint32_t id : fn.blocks[b].insts) {
       const Inst& in = fn.insts[id];
+      if (id == fcmp) continue;
       switch (in.op) {
         case Op::Call: {
           const Sig& sig = fn.sigs[in.c];
@@ -409,22 +435,22 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
           const std::vector<Mv> m0 = edge_moves(e[0]), m1 = edge_moves(e[1]);
           if (m0.empty() && m1.empty()) {
             if (e[0].block == next) {
-              em->branch(in.a, false, lab[e[1].block]);
+              branch(in.a, false, lab[e[1].block]);
             } else {
-              em->branch(in.a, true, lab[e[0].block]);
+              branch(in.a, true, lab[e[0].block]);
               if (e[1].block != next) em->jump(lab[e[1].block]);
             }
           } else if (m0.empty()) {
-            em->branch(in.a, true, lab[e[0].block]);
+            branch(in.a, true, lab[e[0].block]);
             pmove(*em, m1, false);
             if (e[1].block != next) em->jump(lab[e[1].block]);
           } else if (m1.empty()) {
-            em->branch(in.a, false, lab[e[1].block]);
+            branch(in.a, false, lab[e[1].block]);
             pmove(*em, m0, false);
             if (e[0].block != next) em->jump(lab[e[0].block]);
           } else {
             const int lf = em->label();
-            em->branch(in.a, false, lf);
+            branch(in.a, false, lf);
             pmove(*em, m0, false);
             em->jump(lab[e[0].block]);
             em->bind(lf);
