@@ -93,6 +93,10 @@ class DepfileTest(unittest.TestCase):
             "runtime/src/a.cpp", "/x/y z.hpp", "include/stan/math.hpp",
             "b.h", "c.c", "d.h"])
 
+    def test_hash_and_dollar_escapes(self):
+        self.assertEqual(cran.parse_depfile("a.o: /p/a\\#b/c$$d.h\n"),
+                         ["/p/a#b/c$d.h"])
+
     def test_phony_targets_are_skipped(self):
         self.assertEqual(cran.parse_depfile("a.o: a.c b.h\nb.h:\n"),
                          ["a.c", "b.h"])
@@ -162,6 +166,7 @@ class MakevarsTest(unittest.TestCase):
         filled = filled_templates()
         self.assertNotIn("@STANLI_CPPFLAGS@", filled["Makevars.in"])
         self.assertIn("@STANLI_ARCH_CPPFLAGS@", filled["Makevars.in"])
+        self.assertIn("PKG_LIBS = @STANLI_LIBS@", filled["Makevars.in"])
         self.assertNotIn("@", filled["Makevars.win.in"])
         for text in filled.values():
             self.assertIn("CXX_STD = CXX20", text)
@@ -214,26 +219,35 @@ class ConfigureTest(unittest.TestCase):
             cc.write_text(f"#!/bin/sh\necho {machine}\n")
             r = tmp / "bin/R"
             r.write_text(f"#!/bin/sh\necho {cc}\n")
-            for script in (cc, r):
+            # Stands in for Rscript tools/ldflags.R: a quoted path with a
+            # space, characters that sed treats specially, and "#" and "$",
+            # which make does.
+            rscript = tmp / "bin/Rscript"
+            rscript.write_text(
+                "#!/bin/sh\necho \"'/a b/x&y|z#w\\$v.a' -ltbb\"\n")
+            for script in (cc, r, rscript):
                 script.chmod(script.stat().st_mode | stat.S_IEXEC)
             pkg = tmp / "pkg"
             (pkg / "src").mkdir(parents=True)
             (pkg / "src/Makevars.in").write_text(
-                "PKG_CPPFLAGS = -Iinclude @STANLI_ARCH_CPPFLAGS@\n")
+                "PKG_CPPFLAGS = -Iinclude @STANLI_ARCH_CPPFLAGS@\n"
+                "PKG_LIBS = @STANLI_LIBS@\n")
             subprocess.run(["sh", str(cran.CRAN_TEMPLATES / "configure")],
                            cwd=pkg, check=True, capture_output=True,
                            env={**os.environ, "R_HOME": str(tmp)})
             return (pkg / "src/Makevars").read_text()
 
+    LIBS = "PKG_LIBS = '/a b/x&y|z\\#w$$v.a' -ltbb\n"
+
     def test_x86_keeps_boost_default(self):
         self.assertEqual(self.run_configure("x86_64-pc-linux-gnu"),
-                         "PKG_CPPFLAGS = -Iinclude \n")
+                         "PKG_CPPFLAGS = -Iinclude \n" + self.LIBS)
 
     def test_other_targets_turn_promotion_off(self):
         self.assertEqual(
             self.run_configure("aarch64-unknown-linux-gnu"),
             "PKG_CPPFLAGS = -Iinclude "
-            "-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false\n")
+            "-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false\n" + self.LIBS)
 
 
 if __name__ == "__main__":

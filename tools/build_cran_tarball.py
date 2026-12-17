@@ -232,8 +232,14 @@ def parse_depfile(text: str) -> list[str]:
         i = 0
         while i < len(rest):
             ch = rest[i]
-            if ch == "\\" and i + 1 < len(rest) and rest[i + 1] == " ":
-                token += " "
+            # Make escapes: "\ " and "\#" for a space and "#" in a path,
+            # "$$" for "$".
+            if ch == "\\" and i + 1 < len(rest) and rest[i + 1] in " #":
+                token += rest[i + 1]
+                i += 2
+                continue
+            if ch == "$" and i + 1 < len(rest) and rest[i + 1] == "$":
+                token += "$"
                 i += 2
                 continue
             if ch.isspace():

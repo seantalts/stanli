@@ -5,8 +5,9 @@
 # it is the same type as double on aarch64, so Boost's default policy for
 # promoting double needs no override on either.
 #
-# See Makevars.in for why the file stays portable make and which of stanli's
-# CMake flags the package does without.
+# The libraries come from tools/ldflags.R, run in backticks when the shell
+# runs the link command. See Makevars.in for why the file stays portable make
+# and which of stanli's CMake flags the package does without.
 
 CXX_STD = CXX20
 
