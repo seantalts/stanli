@@ -175,6 +175,7 @@ mock_loaded_session <- function(log, windows, env = parent.frame()) {
                         download_runtime = fake_download(log),
                         load_runtime = function(...) stop("loaded twice"),
                         runtime_loaded = function() TRUE,
+                        external_runtime_loaded = function() TRUE,
                         on_windows = function() windows,
                         commit_mismatch_note = function(...) "NOTE",
                         .package = "stanli", .env = env)

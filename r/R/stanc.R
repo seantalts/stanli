@@ -288,8 +288,8 @@ mir_from_js <- function(code, name = "stanli_model", include_paths = character()
 # Not under webR: there are no processes to run.
 find_native_compiler <- function(
     sysname = Sys.info()[["sysname"]],
-    runtime = stanli_runtime_path()) {
-  if (identical(sysname, "Emscripten")) return(NULL)
+    runtime = runtime_file_in_use()) {
+  if (identical(sysname, "Emscripten") || is.na(runtime)) return(NULL)
   suffix <- if (identical(sysname, "Windows")) ".exe" else ""
   portable <- file.path(dirname(runtime), paste0("stanli-compile", suffix))
   if (file.exists(portable) && !dir.exists(portable)) portable else NULL

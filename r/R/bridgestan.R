@@ -119,21 +119,23 @@ sample_nutpie <- function(model, chains = 4, seed = NULL, warmup = NULL,
          " itself; remove ", if (length(clash) > 1L) "them" else "it",
          " from the call", call. = FALSE)
   adaptation <- match.arg(adaptation)
+  # Before the seed is resolved, so that a refused call leaves .Random.seed
+  # as it was.
+  load_runtime()
+  if (!external_runtime_loaded())
+    stop("sample_nutpie() needs the stanli runtime as a library file, which ",
+         "nutpieR loads itself, and this session uses the runtime built into ",
+         "the package. Run stanli_install() once and restart R.",
+         call. = FALSE)
   seed <- resolve_run_seed(seed)
   chains <- check_integer(chains, "chains")
   samples <- check_integer(samples, "samples")
   if (!is.null(warmup)) warmup <- check_integer(warmup, "warmup")
   check_flag(save_warmup, "save_warmup")
   if (is.null(extra$progress)) extra$progress <- "none"
-  load_runtime()
-  if (!identical(.Call("stanli_bridge_info")$mode, "external"))
-    stop("sample_nutpie() needs the stanli runtime as a library file, which ",
-         "nutpieR loads itself, and this session uses the runtime built into ",
-         "the package. Run stanli_install() once and restart R.",
-         call. = FALSE)
   model <- with_run_seed(model, seed)
   raw <- do.call(nutpieR::nutpie_sample,
-                 c(list(stanli_runtime_path(), data = bridgestan_data(model),
+                 c(list(runtime_file_in_use(), data = bridgestan_data(model),
                         num_draws = samples, num_warmup = warmup,
                         num_chains = chains, seed = seed,
                         adaptation = adaptation, save_warmup = save_warmup,

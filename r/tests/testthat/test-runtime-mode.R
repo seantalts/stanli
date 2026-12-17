@@ -84,3 +84,18 @@ test_that("a missing STANLI_RUNTIME file is noted, not fatal, with a built-in ru
   expect_identical(result$mode, "builtin")
   expect_match(result$note, "does not exist", fixed = TRUE)
 })
+
+# A stanli-compile beside a runtime file that was passed over must not
+# compile models for the built-in runtime.
+test_that("the built-in runtime uses no file and no compiler beside one", {
+  expect_null(stanli:::find_native_compiler("Darwin", NA_character_))
+  info <- stanli_runtime_info()
+  if (identical(info$mode, "builtin")) {
+    expect_identical(stanli:::runtime_file_in_use(), NA_character_)
+    expect_false(stanli:::external_runtime_loaded())
+  } else if (identical(info$mode, "external")) {
+    expect_identical(stanli:::runtime_file_in_use(), info$path)
+    expect_identical(info$path, normalizePath(info$path))
+    expect_true(stanli:::external_runtime_loaded())
+  }
+})

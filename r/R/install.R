@@ -187,7 +187,7 @@ stanli_install <- function(version = stanli_runtime_release, quiet = FALSE,
   # Windows cannot delete or replace a DLL that this session has loaded,
   # and loading stanli loads the cached runtime, so clearing the cache has
   # to happen before stanli is loaded.
-  if (dev && on_windows() && runtime_loaded() &&
+  if (dev && on_windows() && external_runtime_loaded() &&
       !nzchar(Sys.getenv("STANLI_RUNTIME")) &&
       (file.exists(pinned) || file.exists(dest)))
     stop("this R session has loaded a stanli runtime, which Windows does ",
@@ -260,6 +260,20 @@ download_runtime <- function(url, dest, quiet) {
 
 # TRUE once this session has chosen a runtime, built-in or loaded from a file.
 runtime_loaded <- function() .Call("stanli_bridge_loaded")
+
+# TRUE when this session loaded a runtime file, which Windows then locks.
+external_runtime_loaded <- function()
+  identical(.Call("stanli_bridge_info")$mode, "external")
+
+# The runtime file this session uses or will load: NA once the built-in
+# runtime is in use, so that nothing beside a file that was passed over, such
+# as its stanli-compile, is used either.
+runtime_file_in_use <- function() {
+  switch(.Call("stanli_bridge_info")$mode,
+         external = native_state$path,
+         builtin = NA_character_,
+         stanli_runtime_path())
+}
 
 on_windows <- function() .Platform$OS.type == "windows"
 
@@ -441,7 +455,7 @@ load_runtime <- function(path = stanli_runtime_path()) {
   if (file.exists(path)) {
     err <- .Call("stanli_bridge_load", path.expand(path))
     if (!nzchar(err)) {
-      native_state$path <- path
+      native_state$path <- normalizePath(path)
       return(invisible(TRUE))
     }
     if (!builtin) stop("could not load the stanli runtime: ", err,
