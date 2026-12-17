@@ -58,6 +58,9 @@ class A64Emitter final : public Emitter {
  public:
   using Emitter::Emitter;
 
+  // Frame: x29/x30 pair, callee-saved registers just below it (small
+  // negative offsets from x29, whatever the frame size), then spill
+  // slots and allocas above the outgoing argument area at sp.
   void prologue(int32_t outgoing) override {
     if (t_.lanes != 2) as_.fail("a64: NEON vectors have 2 lanes");
     as_.stp_x_pre(29, 30, SP, -16);
@@ -65,22 +68,26 @@ class A64Emitter final : public Emitter {
     for (int cls = 0; cls < 2; ++cls)
       for (int r = 0; r < 32; ++r)
         if ((al_->used[cls] >> r & 1u) && (ri_.callee_saved[cls] >> r & 1u))
-          saves_.push_back({cls, r, 0});
-    int32_t off = outgoing + al_->frame_bytes;
-    off = (off + 7) / 8 * 8;
-    for (Save& s : saves_) {
-      s.off = off;
-      off += 8;
+          saves_.push_back({cls, r, -8 * (int32_t)(saves_.size() + 1)});
+    frame_ = (outgoing + al_->frame_bytes + 8 * (int32_t)saves_.size() + 15) / 16 * 16;
+    int32_t rest = frame_;
+    if (frame_ >= 4096) {
+      // Lower sp a page at a time and touch each page, so that a large
+      // frame cannot step over a guard page.
+      const int top = as_.label();
+      as_.mov_imm(17, (uint64_t)(frame_ / 4096));
+      as_.bind(top);
+      as_.sub_imm(true, SP, SP, 4096);
+      mem(Asm::X8, false, ZR, SP, 0);  // str xzr, [sp]
+      as_.subs_imm(true, 17, 17, 1);
+      as_.bcond(NE, top);
+      rest = frame_ % 4096;
     }
-    frame_ = (off + 15) / 16 * 16;
-    if (frame_ > 0 && !as_.sub_imm(true, SP, SP, (uint32_t)frame_)) {
-      as_.mov_imm(16, (uint64_t)frame_);
-      as_.sub_ext(SP, SP, 16);
-    }
-    for (const Save& s : saves_) mem(s.cls ? Asm::D8 : Asm::X8, false, s.reg, SP, s.off);
+    if (rest > 0) as_.sub_imm(true, SP, SP, (uint32_t)rest);
+    for (const Save& s : saves_) mem(s.cls ? Asm::D8 : Asm::X8, false, s.reg, 29, s.off);
   }
   void epilogue() override {
-    for (const Save& s : saves_) mem(s.cls ? Asm::D8 : Asm::X8, true, s.reg, SP, s.off);
+    for (const Save& s : saves_) mem(s.cls ? Asm::D8 : Asm::X8, true, s.reg, 29, s.off);
     as_.add_imm(true, SP, 29, 0);  // mov sp, x29
     as_.ldp_x_post(29, 30, SP, 16);
     as_.ret();

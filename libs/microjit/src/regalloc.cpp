@@ -409,9 +409,11 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
       const int bytes = value_bytes(fn.insts[v].type, ri);
       out.save_slot[v] = slot(bytes, bytes);
     }
+  }
+  // Allocas last, so that large ones leave spill offsets small.
+  for (uint32_t v = 0; v < nv; ++v)
     if (fn.insts[v].op == Op::Alloca && def_block[v] != kNone)
       out.alloca_off[v] = slot((int)fn.insts[v].a, (int)fn.insts[v].b);
-  }
   out.frame_bytes = off - base;
 
   for (uint32_t v = 0; v < nv; ++v) {

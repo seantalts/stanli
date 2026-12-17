@@ -150,6 +150,9 @@ class Asm {
   void asrv(bool x, int d, int n, int m) { rrr(sf(x) | 0x1AC02800u, d, n, m); }
   void neg(bool x, int d, int m) { rrr(sf(x) | 0x4B0003E0u, d, 0, m); }
   void cmp(bool x, int n, int m) { rrr(sf(x) | 0x6B00001Fu, 0, n, m); }
+  void subs_imm(bool x, int d, int n, uint32_t imm) {  // imm < 4096
+    put(sf(x) | 0x71000000u | imm << 10 | (uint32_t)n << 5 | (uint32_t)d);
+  }
   void cmp_imm(bool x, int n, uint32_t imm) {  // imm < 4096
     put(sf(x) | 0x7100001Fu | imm << 10 | (uint32_t)n << 5);
   }
