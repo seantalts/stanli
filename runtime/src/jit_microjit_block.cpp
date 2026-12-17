@@ -148,7 +148,7 @@ struct BlockGen {
   // Whether I runs inside a fused run (as lane arithmetic). Every block
   // that this lowering runs is a full one (full = true in run_tiles), so an
   // instruction with a callout calls it.
-  static bool inline_ok(const Instr& I) {
+  bool inline_ok(const Instr& I) const {
     switch (I.k) {
       case K::Unary:
         return !I.callout && simple_unary(I.sub);
@@ -174,7 +174,9 @@ struct BlockGen {
       case K::AccIndex:
         return true;
       case K::AccBinary:
-        return inline_binary_pb((BinaryOp)I.sub);
+        // MultiplyLog with an inactive a: db += t a / b, no log.
+        return inline_binary_pb((BinaryOp)I.sub) ||
+               ((BinaryOp)I.sub == BinaryOp::MultiplyLog && I.da == p.sink);
       case K::AccUnary:
         return !I.callout && inline_unary_pb((UnaryOp)I.sub);
     }
@@ -612,6 +614,9 @@ struct BlockGen {
             }
             break;
           }
+          case BinaryOp::MultiplyLog:  // lmultiply_rule's db (a inactive)
+            pb = b().div(b().mul(t, a), z);
+            break;
           default:
             break;
         }
