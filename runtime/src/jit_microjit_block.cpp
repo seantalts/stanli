@@ -1569,9 +1569,7 @@ struct BlockGen {
       bank = b().call((const void*)&h_block_bank,
                       Sig{Type::I64, {Type::I64, Type::I64}},
                       {e.F_, ci(bank_bytes)});
-      const mj::Block ok = e.block();
-      b().br_cond(b().cmp(Cond::Eq, bank, ci(0)), e.fail_blk_, {}, ok, {});
-      b().set_block(ok);
+      e.fail_if(b().cmp(Cond::Eq, bank, ci(0)));
     }
     lp_adj = b().load(Type::F64, e.F_, (int32_t)e.fo_.lp_adj);
     {
@@ -1642,9 +1640,7 @@ struct BlockGen {
             Sig{Type::I32,
                 {Type::I64, Type::I32, Type::I32, Type::F64, Type::I64}},
             {e.F_, e.ci32((int32_t)u.u), e.ci32((int32_t)u.aux), x, dst});
-        const mj::Block ok = e.block();
-        b().br_cond(rc, e.fail_blk_, {}, ok, {});
-        b().set_block(ok);
+        e.fail_if(rc);
         y = b().load(Type::F64, dst);
       }
       fill(u.tile, y);
@@ -1667,7 +1663,7 @@ struct BlockGen {
         const mj::Block done = e.block();
         b().br(done, {});
         b().set_block(it.fail);  // pure lane ops never fail
-        b().br(e.fail_blk_, {});
+        e.fail_now();
         b().set_block(done);
         for (int32_t t : it.wrote) fill(t, b().extract(it.cur[t], 0));
       } else {

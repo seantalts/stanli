@@ -6490,6 +6490,9 @@ void InterpRunner::set_values_jit(std::shared_ptr<const JitRunner> code) {
 
 void InterpRunner::throw_failure() {
   frame_.reverse_ready = false;
+  // A failed C++ JIT entry returns without touching lp_comp; leave it as a
+  // failed run_vm_function does.
+  frame_.lp_comp = 0.0;
   std::exception_ptr e = frame_.exception;
   frame_.exception = nullptr;
   if (!e) throw std::logic_error("StanLIR: failure without an exception");

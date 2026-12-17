@@ -415,7 +415,9 @@ int32_t run(const Code& code, int entry, IrFrame& frame) noexcept {
     return -1;  // other data bound: the interpreter copies the Arg ops
   const EntryFn fn = entry_fn(code, entry);
   if (!fn) return -1;
-  return fn(&frame, nullptr);
+  const int32_t rc = fn(&frame, nullptr);
+  if (rc != 0) frame.lp_comp = 0.0;  // as run_vm_function leaves it
+  return rc;
 }
 
 // ===========================================================================
@@ -581,10 +583,10 @@ bool Emitter::build(mj::Function& out) {
   F_ = b().arg(0);
   V_ = b().load(Type::I64, F_, (int32_t)fo_.vals);
   A_ = b().load(Type::I64, F_, (int32_t)fo_.adj);
-  // The failure exit: lp_comp gets zero (run_vm_function) and the call
-  // returns 1. What else the environment holds is not stored: a failed call
-  // leaves vals as the interpreter would not, and nothing reads them.
-  fail_blk_ = block({}, true);
+  // A failure returns 1 (fail_if, fail_now), and the caller zeroes
+  // lp_comp, as run_vm_function does. What else the environment holds is
+  // not stored: a failed call leaves vals as the interpreter would not, and
+  // nothing reads them.
   // The function's own target compensation (kCompensated TargetAdds) starts
   // at zero and is added to lp when it returns; lp_comp then gets back its
   // caller's value.
@@ -599,9 +601,6 @@ bool Emitter::build(mj::Function& out) {
   putk(kKeyLpComp, outer_comp_);
   flush();
   b().ret(ci32(0));
-  b().set_block(fail_blk_);
-  b().store(cf(0.0), F_, (int32_t)fo_.lp_comp);
-  b().ret(ci32(1));
   b_ = nullptr;
   return err_.empty();
 }
@@ -770,11 +769,12 @@ Value Emitter::call_pure(const void* fn, const Sig& sig,
   return b().call(fn, sig, args);
 }
 
-void Emitter::check_rc(Value rc) {
-  const mj::Block ok = block();
-  b().br_cond(rc, fail_blk_, {}, ok, {});
-  b().set_block(ok);
-}
+void Emitter::check_rc(Value rc) { fail_if(rc); }
+
+// A TrapIf: no failure block with an edge from every check.
+void Emitter::fail_if(Value cond) { b().trap_if(cond, 1); }
+
+void Emitter::fail_now() { b().ret(ci32(1)); }
 
 void Emitter::fallback(OpId oi, const Op& op, int depth, bool count,
                        bool narrow) {
@@ -1168,7 +1168,7 @@ bool Emitter::lower_cold_if(const Op& op, int depth) {
   OpId y;
   emit_region(then_fails ? r0 : r1, &y, depth);
   if (!err_.empty()) return true;
-  b().br(fail_blk_);
+  fail_now();
   b().set_block(cont);
   env_ = saved;
   return true;

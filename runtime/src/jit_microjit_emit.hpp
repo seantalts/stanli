@@ -171,8 +171,7 @@ class Emitter {
 
   // --- the builder ----------------------------------------------------------
   mj::Builder* b_ = nullptr;
-  mj::Value F_, V_, A_;  // IrFrame*, vals, adj
-  mj::Block fail_blk_;
+  mj::Value F_, V_, A_;   // IrFrame*, vals, adj
   mj::Value outer_comp_;  // the caller's lp_comp
   bool open_ = true;      // the current block has no terminator yet
   mj::Builder& b() { return *b_; }
@@ -245,6 +244,10 @@ class Emitter {
                       const std::vector<mj::Value>& args);
   // Branches to the failure exit when rc is nonzero.
   void check_rc(mj::Value rc);
+  // Fails (status 1) when the i32 cond is nonzero; fail_now() always does
+  // and ends the block.
+  void fail_if(mj::Value cond);
+  void fail_now();
   // The VM's helper for one op. `narrow` (a cold slow path): store only the
   // frame fields and the op's own inputs and outputs, which are all that
   // the helper of an op without regions reads or partly writes. When the
