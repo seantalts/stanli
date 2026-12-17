@@ -17,6 +17,21 @@ case "$machine" in
   *) arch_cppflags=-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false ;;
 esac
 libs=`"${R_HOME}/bin/Rscript" tools/ldflags.R` || exit 1
+# GNU ld holds the symbol tables of every input file in memory while it
+# links. With the debug information from R's -g, that made the link the
+# largest step of the install on Linux: 3.5 GiB with GCC 13.3 and Eigen 3.4,
+# where no compile took more than 3.1 GiB. --no-keep-memory brought it to
+# 2.9 GiB in the same time. Only a linker that accepts the option, silently,
+# gets it.
+cpicflags=`"${R_HOME}/bin/R" CMD config CPICFLAGS`
+mkdir conftest.dir || exit 1
+printf 'int stanli_conftest(void) { return 0; }\n' > conftest.dir/t.c
+if $CC $cpicflags -shared -o conftest.dir/t.so conftest.dir/t.c \
+    -Wl,--no-keep-memory > conftest.dir/log 2>&1 &&
+    test ! -s conftest.dir/log; then
+  libs="$libs -Wl,--no-keep-memory"
+fi
+rm -rf conftest.dir
 # The paths in libs are quoted and may hold spaces. Escape "$" and "#" for
 # make, then what sed treats specially in a replacement.
 libs=$(printf '%s\n' "$libs" | sed -e 's/\$/$$/g' -e 's/#/\\#/g' \
@@ -24,4 +39,7 @@ libs=$(printf '%s\n' "$libs" | sed -e 's/\$/$$/g' -e 's/#/\\#/g' \
 sed -e "s|@STANLI_ARCH_CPPFLAGS@|$arch_cppflags|" \
     -e "s|@STANLI_LIBS@|$libs|" src/Makevars.in > src/Makevars
 echo "stanli: target $machine${arch_cppflags:+, $arch_cppflags}"
+case "$libs" in
+  *--no-keep-memory*) echo "stanli: linking with -Wl,--no-keep-memory" ;;
+esac
 exit 0

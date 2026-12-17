@@ -235,14 +235,24 @@ class UnstagedIncludesTest(unittest.TestCase):
 
 
 class ConfigureTest(unittest.TestCase):
-    def run_configure(self, machine: str) -> str:
+    def run_configure(self, machine: str, linker_option: str = "") -> str:
+        """linker_option is what the fake compiler does when asked to link
+        with -Wl,--no-keep-memory: "" rejects it, "ok" accepts it and
+        "warn" accepts it with a message."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
             (tmp / "bin").mkdir()
             cc = tmp / "cc"
-            cc.write_text(f"#!/bin/sh\necho {machine}\n")
+            link = {"": "exit 1", "ok": "exit 0",
+                    "warn": "echo 'ld: warning: ignored'; exit 0"}
+            cc.write_text(
+                "#!/bin/sh\n"
+                f'case "$*" in *-dumpmachine*) echo {machine}; exit 0 ;; esac\n'
+                f'case "$*" in *--no-keep-memory*) {link[linker_option]} ;; esac\n'
+                "exit 1\n")
             r = tmp / "bin/R"
-            r.write_text(f"#!/bin/sh\necho {cc}\n")
+            r.write_text(f'#!/bin/sh\ncase "$*" in *CPICFLAGS*) echo -fpic ;;'
+                         f' *) echo {cc} ;; esac\n')
             # Stands in for Rscript tools/ldflags.R: a quoted path with a
             # space, characters that sed treats specially, and "#" and "$",
             # which make does.
@@ -259,6 +269,7 @@ class ConfigureTest(unittest.TestCase):
             subprocess.run(["sh", str(cran.CRAN_TEMPLATES / "configure")],
                            cwd=pkg, check=True, capture_output=True,
                            env={**os.environ, "R_HOME": str(tmp)})
+            self.assertEqual(sorted(p.name for p in pkg.iterdir()), ["src"])
             return (pkg / "src/Makevars").read_text()
 
     LIBS = "PKG_LIBS = '/a b/x&y|z\\#w$$v.a' -ltbb\n"
@@ -272,6 +283,16 @@ class ConfigureTest(unittest.TestCase):
             self.run_configure("aarch64-unknown-linux-gnu"),
             "PKG_CPPFLAGS = -Iinclude "
             "-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false\n" + self.LIBS)
+
+    def test_gnu_ld_links_without_keeping_memory(self):
+        self.assertEqual(
+            self.run_configure("x86_64-pc-linux-gnu", "ok"),
+            "PKG_CPPFLAGS = -Iinclude \n" +
+            self.LIBS.replace("-ltbb", "-ltbb -Wl,--no-keep-memory"))
+
+    def test_a_linker_that_warns_does_not_get_the_option(self):
+        self.assertEqual(self.run_configure("x86_64-pc-linux-gnu", "warn"),
+                         "PKG_CPPFLAGS = -Iinclude \n" + self.LIBS)
 
 
 if __name__ == "__main__":
