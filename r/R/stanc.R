@@ -221,24 +221,51 @@ js_stack_overflow_error <- function(engine) {
     "for example by splitting the chain into separate if statements.")
 }
 
+# The QuickJS limit stays where the context was created. If R later calls
+# the compiler from deeper in its stack than the limit less this margin (or
+# less half the limit, when the limit is small), the context is rebuilt
+# there. A call made past the limit fails at once, and QuickJSR 1.11 then
+# crashes R while it converts that error, because it copies the message
+# without checking for NULL. On Linux a few nested R closures already take
+# about 80 KB of C stack.
+quickjs_call_margin <- 512 * 1024
+
+# TRUE when the stack in use has passed stack_end, the deepest point from
+# which a QuickJS context's compiler may still be called.
+quickjs_past_limit <- function(stack_end, info = Cstack_info()) {
+  used <- unname(info["current"])
+  !is.null(stack_end) && !is.na(used) && used > stack_end
+}
+
 # One context per engine per session: loading 3.0 MB of JavaScript takes a
 # moment and the compiler is stateless afterwards.
 js_compiler <- function(engine = NULL) {
   if (is.null(engine)) engine <- default_js_engine()
   cached <- stanc_js_ctx$compilers[[engine]]
-  if (!is.null(cached)) return(cached)
+  if (!is.null(cached) && !quickjs_past_limit(attr(cached, "stack_end")))
+    return(cached)
   js <- stanc_js_path()
   if (!nzchar(js) || !file.exists(js))
     stop("the bundled stanc.js is missing from the installed package",
          call. = FALSE)
+  stack_end <- NULL
   ctx <- if (identical(engine, "V8")) V8::v8() else {
     stack_size <- quickjs_stack_size()
     if (is.null(stanc_js_ctx$stack_size)) stanc_js_ctx$stack_size <- list()
     stanc_js_ctx$stack_size[[engine]] <- stack_size
+    used <- unname(Cstack_info()["current"])
+    if (!is.null(stack_size) && !is.na(used))
+      stack_end <- used + stack_size -
+        min(quickjs_call_margin, stack_size / 2)
     QuickJSR::JSContext$new(stack_size = stack_size)
   }
   ctx$source(js)
-  js_compiler_init(engine, ctx)
+  compile <- js_compiler_init(engine, ctx)
+  if (!is.null(stack_end)) {
+    attr(compile, "stack_end") <- stack_end
+    stanc_js_ctx$compilers[[engine]] <- compile
+  }
+  compile
 }
 
 # `engine` is for tests; by default the first installed engine is used.

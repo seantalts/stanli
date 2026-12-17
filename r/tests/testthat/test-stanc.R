@@ -547,6 +547,34 @@ test_that("QuickJS gets a finite stack limit inside R's C stack", {
   if (!is.null(size())) expect_gt(size(), 0)
 })
 
+test_that("a QuickJS compiler called from past its stack limit is rebuilt", {
+  past <- stanli:::quickjs_past_limit
+  expect_false(past(NULL, c(size = 8e6, current = 7e6)))
+  expect_false(past(2e6, c(size = 8e6, current = 1e6)))
+  expect_true(past(2e6, c(size = 8e6, current = 3e6)))
+  expect_false(past(2e6, c(size = NA, current = NA)))
+
+  state <- stanli:::stanc_js_ctx
+  old <- state$compilers
+  on.exit(state$compilers <- old, add = TRUE)
+  kept <- structure(function(request) "kept", stack_end = Inf)
+  state$compilers <- list(QuickJSR = kept)
+  expect_identical(stanli:::js_compiler("QuickJSR"), kept)
+
+  skip_if_not_installed("QuickJSR")
+  skip_without_js_compiler()
+  # Without R's stack size and position there is no limit to check against.
+  skip_if(is.null(stanli:::quickjs_stack_size()),
+          "R does not report its C stack size here")
+  stale <- structure(function(request) "stale", stack_end = -1)
+  state$compilers <- list(QuickJSR = stale)
+  rebuilt <- stanli:::js_compiler("QuickJSR")
+  expect_false(identical(rebuilt, stale))
+  expect_gt(attr(rebuilt, "stack_end"), 0)
+  expect_identical(state$compilers$QuickJSR, rebuilt)
+  expect_type(stanli:::mir_from_js("model {}", engine = "QuickJSR"), "character")
+})
+
 test_that("a JavaScript stack overflow is recognized in each form that reaches R", {
   overflow <- stanli:::is_js_stack_overflow
   expect_true(overflow(paste0("stanli_compile: 0,Internal compiler error:\n",
@@ -581,9 +609,12 @@ test_that("an error from the JavaScript engine itself drops the context", {
   expect_match(err, "ran out of stack space", fixed = TRUE)
   expect_null(state$compilers[["fake"]])
 
-  # QuickJSR's own error when JavaScript overflows outside the wrapper.
+  # QuickJSR's own error when JavaScript overflows outside the wrapper. The
+  # limit has to leave room for the R frames between here and the call: on
+  # Linux they take about 80 KB, and QuickJSR 1.11 crashes R when a call
+  # starts past the limit.
   if (requireNamespace("QuickJSR", quietly = TRUE)) {
-    ctx <- QuickJSR::JSContext$new(stack_size = 64 * 1024)
+    ctx <- QuickJSR::JSContext$new(stack_size = 1024 * 1024)
     ctx$source(code = "function deep(n) { return n ? deep(n - 1) + 1 : 0; }")
     state$compilers <- list(fake = function(request) ctx$call("deep", 1e6))
     err <- tryCatch(stanli:::mir_from_js("model {}", engine = "fake"),
