@@ -68,6 +68,10 @@ nutpie_reserved <- c("model", "data", "num_draws", "num_warmup", "num_chains",
 #' suits a model better, for instance the low-rank mass matrix on a
 #' posterior with strong correlations.
 #'
+#' nutpieR loads the runtime library itself, so it needs the runtime that
+#' [stanli_install()] downloads; the runtime built into the CRAN package
+#' cannot be shared with it (see [stanli_runtime_info()]).
+#'
 #' nutpieR 1.9.0 or later is needed and is not installed with stanli. Install
 #' it with
 #' `install.packages("nutpieR", repos = c("https://andytimm.r-universe.dev",
@@ -122,6 +126,11 @@ sample_nutpie <- function(model, chains = 4, seed = NULL, warmup = NULL,
   check_flag(save_warmup, "save_warmup")
   if (is.null(extra$progress)) extra$progress <- "none"
   load_runtime()
+  if (!identical(.Call("stanli_bridge_info")$mode, "external"))
+    stop("sample_nutpie() needs the stanli runtime as a library file, which ",
+         "nutpieR loads itself, and this session uses the runtime built into ",
+         "the package. Run stanli_install() once and restart R.",
+         call. = FALSE)
   model <- with_run_seed(model, seed)
   raw <- do.call(nutpieR::nutpie_sample,
                  c(list(stanli_runtime_path(), data = bridgestan_data(model),

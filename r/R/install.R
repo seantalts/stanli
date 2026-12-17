@@ -5,9 +5,15 @@
 # rebuilds that C++ stack. The library is downloaded once into the user's cache
 # directory, the way torch fetches libtorch.
 #
+# The CRAN source package also compiles the runtime into the package itself,
+# without the JIT. That built-in runtime is used when no runtime file is
+# found, so the package works with nothing downloaded; stanli_install() then
+# fetches the native runtime as an optional upgrade, which the next session
+# loads instead.
+#
 # Nothing is downloaded without being asked. stanli_install() is
-# explicit, and everything else fails with a message telling the user to
-# run it.
+# explicit. In a build without a built-in runtime, everything else fails
+# with a message telling the user to run it.
 
 # The release this package was built against. NOT the package version:
 # a package-only fix can bump the package without cutting a runtime release,
@@ -74,10 +80,52 @@ stanli_runtime_path <- function() {
 }
 
 #' Is the stanli runtime available?
-#' @return `TRUE` when the runtime library is present and loadable.
+#' @return `TRUE` when the runtime library is present, or when this build of
+#'   the package has a built-in runtime.
 #' @export
 stanli_available <- function() {
-  file.exists(stanli_runtime_path())
+  builtin_runtime() || file.exists(stanli_runtime_path())
+}
+
+# Whether this build compiles the runtime into the package (the CRAN source
+# package does).
+builtin_runtime <- function() isTRUE(.Call("stanli_bridge_info")$builtin)
+
+#' Which stanli runtime this session uses
+#'
+#' The CRAN build of stanli compiles a runtime into the package, which runs
+#' models on stanli's portable interpreter and needs nothing downloaded.
+#' [stanli_install()] downloads the native runtime, whose JIT compiler turns
+#' models into machine code; when it is installed, or when `STANLI_RUNTIME`
+#' names a runtime file, a new R session loads that file instead. Other builds
+#' have no built-in runtime and always load a file.
+#'
+#' The runtime is chosen once per session, when the package loads or when a
+#' model first needs it, so this loads one if none is loaded yet.
+#'
+#' @return A list with
+#'   * `mode`: `"builtin"` for the runtime compiled into the package,
+#'     `"external"` for a runtime library loaded from `path`, or `"none"`
+#'     when no runtime could be loaded.
+#'   * `path`: the library that was loaded, or `NA` for the built-in runtime.
+#'   * `build_id`: the runtime's build id (see [stanli_build_id()]), or `NA`.
+#'   * `builtin_available`: whether this build of the package has a built-in
+#'     runtime.
+#'   * `note`: why a runtime file was not used, or `NA`.
+#' @export
+stanli_runtime_info <- function() {
+  failed <- tryCatch({ load_runtime(); NA_character_ },
+                     error = function(e) conditionMessage(e))
+  mode <- .Call("stanli_bridge_info")$mode
+  list(mode = mode,
+       path = if (identical(mode, "external")) native_state$path
+              else NA_character_,
+       build_id = if (identical(mode, "none")) NA_character_
+                  else .Call("stanli_r_build_id"),
+       builtin_available = builtin_runtime(),
+       note = if (!is.na(failed)) failed
+              else if (is.null(native_state$note)) NA_character_
+              else native_state$note)
 }
 
 #' Download the stanli runtime
@@ -86,6 +134,11 @@ stanli_available <- function() {
 #' directory. This is a one-time step for each release. The download is a
 #' compressed archive of about 10 to 20 MB, which unpacks to a library of
 #' about 25 to 50 MB, depending on the platform.
+#'
+#' The CRAN build of stanli has a runtime built in and works without this
+#' step; there the download is an optional upgrade to the native runtime,
+#' whose JIT compiler makes most models faster. R sessions started after the
+#' download use it. [stanli_runtime_info()] tells which runtime is in use.
 #'
 #' @param version Release tag to fetch. Defaults to the release this
 #'   version of the package was built against, which is the pairing its
@@ -182,7 +235,8 @@ stanli_install <- function(version = stanli_runtime_release, quiet = FALSE,
   unlink(stale, recursive = TRUE)
   if (!quiet) message("stanli runtime installed to ", dest)
   if (identical(dest, stanli_runtime_path())) {
-    # A runtime that is already loaded stays loaded until R restarts.
+    # A runtime that is already loaded, or the built-in one once a model
+    # has used it, stays in use until R restarts.
     if (runtime_loaded()) {
       if (!quiet) message("a stanli runtime is already loaded in this ",
                           "session; restart R to use the one just installed")
@@ -202,6 +256,7 @@ download_runtime <- function(url, dest, quiet) {
   utils::download.file(url, dest, mode = "wb", quiet = quiet)
 }
 
+# TRUE once this session has chosen a runtime, built-in or loaded from a file.
 runtime_loaded <- function() .Call("stanli_bridge_loaded")
 
 on_windows <- function() .Platform$OS.type == "windows"
@@ -372,26 +427,62 @@ check_native_routines <- function(registered = native_routines_registered()) {
 }
 
 # Bind the C ABI. Idempotent: the bridge returns immediately once loaded.
+# A runtime file at `path` comes first. Without one, or when it does not load,
+# a build with a built-in runtime uses that.
 load_runtime <- function(path = stanli_runtime_path()) {
   if (!isTRUE(native_state$checked)) {
     check_native_routines()
     native_state$checked <- TRUE
   }
   if (.Call("stanli_bridge_loaded")) return(invisible(TRUE))
-  if (!file.exists(path)) {
+  builtin <- builtin_runtime()
+  if (file.exists(path)) {
+    err <- .Call("stanli_bridge_load", path.expand(path))
+    if (!nzchar(err)) {
+      native_state$path <- path
+      return(invisible(TRUE))
+    }
+    if (!builtin) stop("could not load the stanli runtime: ", err,
+                       call. = FALSE)
+    native_state$note <- paste0("could not load the stanli runtime at ", path,
+                                ": ", err)
+    warning(native_state$note, "\nUsing the built-in runtime instead.",
+            call. = FALSE)
+  } else if (!builtin) {
     stop("the stanli runtime is not installed. Run stanli_install() once, ",
          "or set STANLI_RUNTIME to a locally built library.", call. = FALSE)
+  } else if (nzchar(Sys.getenv("STANLI_RUNTIME"))) {
+    native_state$note <- paste0("STANLI_RUNTIME names ", path,
+                                ", which does not exist")
   }
-  err <- .Call("stanli_bridge_load", path.expand(path))
+  err <- .Call("stanli_bridge_load_builtin")
   if (nzchar(err)) stop("could not load the stanli runtime: ", err,
                         call. = FALSE)
+  runtime_hint()
+  invisible(TRUE)
+}
+
+# Once per session, and only at an interactive prompt, so that scripts and
+# R CMD check never see it.
+runtime_hint <- function(interactive = base::interactive()) {
+  if (!interactive || isTRUE(native_state$hinted) ||
+      isTRUE(getOption("stanli.quiet_runtime_hint")))
+    return(invisible(FALSE))
+  native_state$hinted <- TRUE
+  message("stanli is using its built-in runtime, which runs models on an ",
+          "interpreter. stanli_install() downloads the native runtime, whose ",
+          "JIT compiler makes most models faster; it is used from the next ",
+          "session on. Set options(stanli.quiet_runtime_hint = TRUE) to hide ",
+          "this note.")
   invisible(TRUE)
 }
 
 .onLoad <- function(libname, pkgname) {
   register_ecosystem_methods()
   register_stanfit_hook()
-  # Load quietly when the runtime happens to be there; never download.
+  # Load quietly when a runtime file happens to be there; never download.
+  # Otherwise the built-in runtime, if any, is bound when a model needs it,
+  # so that stanli_install() can still switch this session to the file.
   p <- stanli_runtime_path()
   if (file.exists(p)) try(load_runtime(p), silent = TRUE)
 }

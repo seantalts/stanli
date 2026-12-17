@@ -43,6 +43,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 CRAN_TEMPLATES = REPO / "tools" / "cran"
@@ -110,11 +111,31 @@ DEFINES = [
     "-DBOOST_DISABLE_ASSERTS",
     "-DSTANLI_FUSED_ONLY=1",
     "-DSTANLI_NO_DEBUG_SWITCHES=1",
+    # r/src/bridge.c calls the runtime compiled into the package when no
+    # runtime file is found, instead of only loading one with dlopen.
+    "-DSTANLI_BUILTIN_RUNTIME",
 ]
 # Include directories inside the staged src/, in search order.
 STAGED_INCLUDES = ["include", "runtime/include", "runtime/ext", "sundials"]
 
 DESCRIPTION_PROVENANCE = "inst/js/stanc.js.src"
+
+# Sentences of r/DESCRIPTION's Description that describe the downloaded
+# runtime, and what the CRAN package, whose runtime is built in, says instead.
+# Whitespace is compared after collapsing runs to one space.
+DESCRIPTION_REWRITES = [
+    ("Sampling starts at once on a bytecode virtual machine; a just-in-time "
+     "compiler built on 'Cranelift' turns the model into native machine code "
+     "in the background, and chains switch to it mid-run with identical "
+     "finite results.",
+     "Sampling runs on a bytecode virtual machine that is compiled into the "
+     "package. The optional native runtime, which stanli_install() downloads, "
+     "adds a just-in-time compiler built on 'Cranelift' that turns the model "
+     "into native machine code in the background."),
+    ("The runtime library is downloaded on first use rather than bundled; see "
+     "stanli_install().",
+     "Nothing is downloaded unless the user asks; see stanli_runtime_info()."),
+]
 
 # Constructs that need GNU make. The package does not declare GNU make, so
 # its Makevars may use none of them.
@@ -417,6 +438,16 @@ def cran_description(text: str) -> str:
     if DESCRIPTION_PROVENANCE not in description:
         raise PackagingError("r/DESCRIPTION's Description must say how "
                              f"inst/js/stanc.js is built ({DESCRIPTION_PROVENANCE})")
+
+    text = " ".join(description.split())
+    for old, new in DESCRIPTION_REWRITES:
+        if old not in text:
+            raise PackagingError("r/DESCRIPTION's Description no longer says "
+                                 f"{old!r}; update DESCRIPTION_REWRITES")
+        text = text.replace(old, new)
+    _set_field(fields, "Description", "\n".join(textwrap.wrap(
+        text, width=80, initial_indent=" " * len("Description: "),
+        subsequent_indent="    ")).lstrip())
 
     authors = _get_field(fields, "Authors@R")
     if authors is None:

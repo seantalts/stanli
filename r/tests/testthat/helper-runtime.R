@@ -27,6 +27,8 @@ skip_without_nutpie <- function(
     skip("nutpieR cannot be loaded")
   }
   skip_without_runtime()
+  skip_if(identical(stanli_runtime_info()$mode, "builtin"),
+          "nutpieR needs a runtime library file, not the built-in runtime")
 }
 
 subprocess_available <- function(os = R.version$os, bin = R.home("bin")) {

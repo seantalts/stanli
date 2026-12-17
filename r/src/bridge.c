@@ -1,14 +1,19 @@
 /* R <-> stanli C ABI.
  *
- * The stanli runtime is a separately released shared library, so it is not
- * linked here -- it is dlopen'd at runtime from wherever stanli_install() put
- * it, and every entry point is resolved by name. That is the same split torch
+ * The package comes in two builds. The R package in r/ does not contain the
+ * runtime: it is dlopen'd at runtime from wherever stanli_install() put it,
+ * and every entry point is resolved by name. That is the same split torch
  * uses for libtorch, and it is why this file has no stan-math in it and
- * compiles in seconds.
+ * compiles in seconds. The CRAN source package compiles the runtime into this
+ * library as well, without the JIT, and defines STANLI_BUILTIN_RUNTIME; then
+ * the entry points can also be bound directly to it, so the package works with
+ * nothing downloaded. A runtime that stanli_install() downloaded, or one that
+ * STANLI_RUNTIME names, still takes precedence there; R/install.R decides.
  *
- * One consequence worth stating: nothing here is callable until
- * stanli_bridge_load() has succeeded, so every wrapper checks and errors
- * with a message naming the missing piece rather than dereferencing null.
+ * Nothing here is callable until stanli_bridge_load() or
+ * stanli_bridge_load_builtin() has succeeded, so every wrapper checks and
+ * errors with a message naming the missing piece rather than dereferencing
+ * null.
  */
 #include <limits.h>
 #include <math.h>
@@ -80,225 +85,222 @@ static const char* dl_error(void) {
 
 static void* g_lib = NULL;
 
-/* Every entry point the R side uses. */
-static __typeof__(stanli_abi_version)* p_abi_version;
-static __typeof__(stanli_reduce_sum_count)* p_reduce_sum_count;
-static __typeof__(stanli_n_reduce_sum_fallbacks)* p_n_reduce_sum_fallbacks;
-static __typeof__(stanli_reduce_sum_fallback)* p_reduce_sum_fallback;
-static __typeof__(stanli_n_field_layouts)* p_n_field_layouts;
-static __typeof__(stanli_field_layouts)* p_field_layouts;
-static __typeof__(stanli_model_new_with_opts)* p_model_new_with_opts;
-static __typeof__(stanli_compile_stan)* p_compile_stan;
-/* Optional: runtimes before stanli_compile_stan_for_model and the data
- * declarations fall back to stanli_compile_stan and to writing data
- * without its declarations. */
-static __typeof__(stanli_compile_stan_for_model)* p_compile_stan_for_model;
-static __typeof__(stanli_data_declarations_new)* p_data_declarations_new;
-static __typeof__(stanli_parameter_declarations_new)*
-    p_parameter_declarations_new;
-static __typeof__(stanli_data_declarations_free)* p_data_declarations_free;
-static __typeof__(stanli_data_declarations_n)* p_data_declarations_n;
-static __typeof__(stanli_data_declaration_name)* p_data_declaration_name;
-static __typeof__(stanli_data_declaration_type)* p_data_declaration_type;
-static __typeof__(stanli_type_kind_of)* p_type_kind_of;
-static __typeof__(stanli_type_n_dims)* p_type_n_dims;
-static __typeof__(stanli_type_dim)* p_type_dim;
-static __typeof__(stanli_type_n_parts)* p_type_n_parts;
-static __typeof__(stanli_type_part)* p_type_part;
-static __typeof__(stanli_compilation_mir)* p_compilation_mir;
-static __typeof__(stanli_compilation_error)* p_compilation_error;
-static __typeof__(stanli_compilation_n_messages)* p_compilation_n_messages;
-static __typeof__(stanli_compilation_message_kind)* p_compilation_message_kind;
-static __typeof__(stanli_compilation_message)* p_compilation_message;
-static __typeof__(stanli_compilation_free)* p_compilation_free;
-static __typeof__(stanli_n_variables)* p_n_variables;
-static __typeof__(stanli_variable_name)* p_variable_name;
-static __typeof__(stanli_variable_n_dims)* p_variable_n_dims;
-static __typeof__(stanli_variable_dim)* p_variable_dim;
-static __typeof__(stanli_n_sampler_columns)* p_n_sampler_columns;
-static __typeof__(stanli_n_summary_stats)* p_n_summary_stats;
-static __typeof__(stanli_summary_stat_name)* p_summary_stat_name;
-static __typeof__(stanli_model_free)* p_model_free;
-static __typeof__(stanli_has_embedded_stanc)* p_has_embedded_stanc;
-static __typeof__(stanli_string_free)* p_string_free;
-static __typeof__(stanli_capture_messages)* p_capture_messages;
-static __typeof__(stanli_take_messages)* p_take_messages;
-static __typeof__(stanli_exact_lp)* p_exact_lp;
-static __typeof__(stanli_thread_safe)* p_thread_safe;
-static __typeof__(stanli_resume_size)* p_resume_size;
-static __typeof__(stanli_build_id)* p_build_id;
-static __typeof__(stanli_bridgestan_data)* p_bridgestan_data;
-static __typeof__(stanli_model_bridgestan_data)* p_model_bridgestan_data;
-static __typeof__(stanli_n_unconstrained)* p_n_unconstrained;
-static __typeof__(stanli_grad_err)* p_grad_err;
-static __typeof__(stanli_hessian_with_poll)* p_hessian_with_poll;
+/* Which runtime the p_* pointers call. The CRAN package compiles the runtime
+ * into this library (STANLI_BUILTIN_RUNTIME) and calls it directly; the
+ * other builds, and a runtime that stanli_install() downloaded, go through
+ * dlopen. The choice is made once per session: a model made by one runtime
+ * must be freed by the same one. */
+enum { RUNTIME_NONE, RUNTIME_BUILTIN, RUNTIME_EXTERNAL };
+static int g_mode = RUNTIME_NONE;
 
-/* Experimental Laplace whitening. Bound when the runtime has them; a runtime
- * from before they existed still loads and these calls say so. */
-static __typeof__(stanli_model_whiten_lowrank)* p_model_whiten_lowrank;
-static __typeof__(stanli_laplace_whiten_opts_init)* p_laplace_whiten_opts_init;
-static __typeof__(stanli_laplace_whiten)* p_laplace_whiten;
-static __typeof__(stanli_whitening_get_report)* p_whitening_get_report;
-static __typeof__(stanli_whitening_get_spec)* p_whitening_get_spec;
-static __typeof__(stanli_whitening_get_theta)* p_whitening_get_theta;
-static __typeof__(stanli_whitening_outer_message)* p_whitening_outer_message;
-static __typeof__(stanli_whitening_n_warnings)* p_whitening_n_warnings;
-static __typeof__(stanli_whitening_warning)* p_whitening_warning;
-static __typeof__(stanli_whitening_free)* p_whitening_free;
-static __typeof__(stanli_n_param_blocks)* p_n_param_blocks;
-static __typeof__(stanli_param_block_name)* p_param_block_name;
-static __typeof__(stanli_param_block_size)* p_param_block_size;
-static __typeof__(stanli_variable_n_annotations)* p_variable_n_annotations;
-static __typeof__(stanli_variable_annotation)* p_variable_annotation;
-static __typeof__(stanli_unconstrain_inits)* p_unconstrain_inits;
-static __typeof__(stanli_unconstrain_inits_partial)*
-    p_unconstrain_inits_partial;
-static __typeof__(stanli_constrain)* p_constrain;
-static __typeof__(stanli_sample_opts_init)* p_sample_opts_init;
-static __typeof__(stanli_n_stored_draws)* p_n_stored_draws;
-static __typeof__(stanli_sample_opts_check)* p_sample_opts_check;
-static __typeof__(stanli_sample_multi_metric)* p_sample_multi_metric;
-static __typeof__(stanli_sample_walnuts_stats_init)*
-    p_sample_walnuts_stats_init;
-static __typeof__(stanli_pathfinder_inits_with_poll)*
-    p_pathfinder_inits_with_poll;
-static __typeof__(stanli_pathfinder_mean_with_poll)*
-    p_pathfinder_mean_with_poll;
-static __typeof__(stanli_sampler_column_name)* p_sampler_column_name;
-static __typeof__(stanli_summary_stats)* p_summary_stats;
-static __typeof__(stanli_diagnose_text)* p_diagnose_text;
-static __typeof__(stanli_sampling_warnings)* p_sampling_warnings;
-static __typeof__(stanli_wa_n_columns)* p_wa_n_columns;
-static __typeof__(stanli_n_output_columns)* p_n_output_columns;
-static __typeof__(stanli_wa_seed_chain)* p_wa_seed_chain;
-static __typeof__(stanli_wa_row)* p_wa_row;
-static __typeof__(stanli_warnings)* p_warnings;
-static __typeof__(stanli_transformed_data_rng)* p_transformed_data_rng;
-static __typeof__(stanli_optimize_opts_init)* p_optimize_opts_init;
-static __typeof__(stanli_optimize_with_poll)* p_optimize_with_poll;
+/* Every entry point the R side uses. A runtime must have the REQUIRED ones
+ * to load. Older runtimes lack the OPTIONAL ones, and the calls that need
+ * one say so: the data declarations (without them, data is written without
+ * its declarations), stanli_compile_stan_for_model (stanli_compile_stan
+ * instead), the experimental Laplace whitening and the WALNUTS statistics. */
+#define STANLI_ENTRY_POINTS(REQUIRED, OPTIONAL) \
+  REQUIRED(abi_version)                         \
+  REQUIRED(n_field_layouts)                     \
+  REQUIRED(field_layouts)                       \
+  REQUIRED(model_new_with_opts)                 \
+  REQUIRED(compile_stan)                        \
+  OPTIONAL(compile_stan_for_model)              \
+  OPTIONAL(data_declarations_new)               \
+  OPTIONAL(parameter_declarations_new)          \
+  OPTIONAL(data_declarations_free)              \
+  OPTIONAL(data_declarations_n)                 \
+  OPTIONAL(data_declaration_name)               \
+  OPTIONAL(data_declaration_type)               \
+  OPTIONAL(type_kind_of)                        \
+  OPTIONAL(type_n_dims)                         \
+  OPTIONAL(type_dim)                            \
+  OPTIONAL(type_n_parts)                        \
+  OPTIONAL(type_part)                           \
+  REQUIRED(compilation_mir)                     \
+  REQUIRED(compilation_error)                   \
+  REQUIRED(compilation_n_messages)              \
+  REQUIRED(compilation_message_kind)            \
+  REQUIRED(compilation_message)                 \
+  REQUIRED(compilation_free)                    \
+  REQUIRED(n_variables)                         \
+  REQUIRED(variable_name)                       \
+  REQUIRED(variable_n_dims)                     \
+  REQUIRED(variable_dim)                        \
+  REQUIRED(n_sampler_columns)                   \
+  REQUIRED(n_summary_stats)                     \
+  REQUIRED(summary_stat_name)                   \
+  REQUIRED(reduce_sum_count)                    \
+  REQUIRED(n_reduce_sum_fallbacks)              \
+  REQUIRED(reduce_sum_fallback)                 \
+  REQUIRED(model_free)                          \
+  REQUIRED(has_embedded_stanc)                  \
+  REQUIRED(string_free)                         \
+  REQUIRED(capture_messages)                    \
+  REQUIRED(take_messages)                       \
+  REQUIRED(exact_lp)                            \
+  REQUIRED(thread_safe)                         \
+  REQUIRED(resume_size)                         \
+  REQUIRED(build_id)                            \
+  REQUIRED(bridgestan_data)                     \
+  OPTIONAL(model_bridgestan_data)               \
+  REQUIRED(n_unconstrained)                     \
+  REQUIRED(grad_err)                            \
+  REQUIRED(hessian_with_poll)                   \
+  OPTIONAL(model_whiten_lowrank)                \
+  OPTIONAL(laplace_whiten_opts_init)            \
+  OPTIONAL(laplace_whiten)                      \
+  OPTIONAL(whitening_get_report)                \
+  OPTIONAL(whitening_get_spec)                  \
+  OPTIONAL(whitening_get_theta)                 \
+  OPTIONAL(whitening_outer_message)             \
+  OPTIONAL(whitening_n_warnings)                \
+  OPTIONAL(whitening_warning)                   \
+  OPTIONAL(whitening_free)                      \
+  OPTIONAL(n_param_blocks)                      \
+  OPTIONAL(param_block_name)                    \
+  OPTIONAL(param_block_size)                    \
+  OPTIONAL(variable_n_annotations)              \
+  OPTIONAL(variable_annotation)                 \
+  REQUIRED(unconstrain_inits)                   \
+  OPTIONAL(unconstrain_inits_partial)           \
+  REQUIRED(constrain)                           \
+  REQUIRED(sample_opts_init)                    \
+  REQUIRED(n_stored_draws)                      \
+  REQUIRED(sample_opts_check)                   \
+  REQUIRED(sample_multi_metric)                 \
+  OPTIONAL(sample_walnuts_stats_init)           \
+  REQUIRED(pathfinder_inits_with_poll)          \
+  OPTIONAL(pathfinder_mean_with_poll)           \
+  REQUIRED(sampler_column_name)                 \
+  REQUIRED(summary_stats)                       \
+  REQUIRED(diagnose_text)                       \
+  REQUIRED(sampling_warnings)                   \
+  REQUIRED(wa_n_columns)                        \
+  REQUIRED(n_output_columns)                    \
+  REQUIRED(wa_seed_chain)                       \
+  REQUIRED(wa_row)                              \
+  REQUIRED(warnings)                            \
+  REQUIRED(transformed_data_rng)                \
+  REQUIRED(optimize_opts_init)                  \
+  REQUIRED(optimize_with_poll)                  \
+  REQUIRED(fixed_param_opts_init)               \
+  REQUIRED(fixed_param_opts_check)              \
+  REQUIRED(fixed_param_n_draws)                 \
+  REQUIRED(fixed_param)                         \
+  REQUIRED(laplace_opts_init)                   \
+  REQUIRED(laplace_opts_check)                  \
+  REQUIRED(laplace_sample)                      \
+  REQUIRED(pathfinder_opts_init)                \
+  REQUIRED(pathfinder_opts_check)               \
+  REQUIRED(pathfinder_max_draws)                \
+  REQUIRED(pathfinder)                          \
+  REQUIRED(variational_opts_init)               \
+  REQUIRED(variational_opts_check)              \
+  REQUIRED(variational)
 
-static __typeof__(stanli_fixed_param_opts_init)* p_fixed_param_opts_init;
-static __typeof__(stanli_fixed_param_opts_check)* p_fixed_param_opts_check;
-static __typeof__(stanli_fixed_param_n_draws)* p_fixed_param_n_draws;
-static __typeof__(stanli_fixed_param)* p_fixed_param;
-static __typeof__(stanli_laplace_opts_init)* p_laplace_opts_init;
-static __typeof__(stanli_laplace_opts_check)* p_laplace_opts_check;
-static __typeof__(stanli_laplace_sample)* p_laplace_sample;
-static __typeof__(stanli_pathfinder_opts_init)* p_pathfinder_opts_init;
-static __typeof__(stanli_pathfinder_opts_check)* p_pathfinder_opts_check;
-static __typeof__(stanli_pathfinder_max_draws)* p_pathfinder_max_draws;
-static __typeof__(stanli_pathfinder)* p_pathfinder;
-static __typeof__(stanli_variational_opts_init)* p_variational_opts_init;
-static __typeof__(stanli_variational_opts_check)* p_variational_opts_check;
-static __typeof__(stanli_variational)* p_variational;
+#define DECLARE(name) static __typeof__(stanli_##name)* p_##name;
+STANLI_ENTRY_POINTS(DECLARE, DECLARE)
+#undef DECLARE
 
-#define BIND(fn, var)                                           \
-  do {                                                          \
-    *(void**)(&var) = dl_sym(g_lib, fn);                        \
-    if (var == NULL) {                                          \
-      dl_close(g_lib);                                          \
-      g_lib = NULL;                                             \
-      return mkString("missing symbol in stanli library: " fn); \
-    }                                                           \
-  } while (0)
-
-#define BIND_OPTIONAL(fn, var) *(void**)(&var) = dl_sym(g_lib, fn)
+#define CLEAR(name) p_##name = NULL;
+static void unbind_all(void){STANLI_ENTRY_POINTS(CLEAR, CLEAR)}
+#undef CLEAR
 
 /* The structs of stanli_capi.h against the runtime's own layout table.
  * Returns the name of the first struct that differs, or NULL. */
 #define LAYOUT(T, f) {#T, #f, offsetof(T, f), sizeof(((T*)0)->f), sizeof(T)}
 static const stanli_field_layout k_layouts[] = {
-    LAYOUT(stanli_sample_opts, seed),
-    LAYOUT(stanli_sample_opts, chains),
-    LAYOUT(stanli_sample_opts, chain_id),
-    LAYOUT(stanli_sample_opts, warmup),
-    LAYOUT(stanli_sample_opts, samples),
-    LAYOUT(stanli_sample_opts, thin),
-    LAYOUT(stanli_sample_opts, delta),
-    LAYOUT(stanli_sample_opts, max_depth),
-    LAYOUT(stanli_sample_opts, save_warmup),
-    LAYOUT(stanli_sample_opts, init_radius),
-    LAYOUT(stanli_sample_opts, inits),
-    LAYOUT(stanli_sample_opts, num_threads),
-    LAYOUT(stanli_sample_opts, resume_in),
-    LAYOUT(stanli_sample_opts, resume_in_len),
-    LAYOUT(stanli_sample_opts, resume_out),
-    LAYOUT(stanli_sample_report, warmup_seconds),
-    LAYOUT(stanli_sample_report, sampling_seconds),
-    LAYOUT(stanli_sample_report, n_divergent),
-    LAYOUT(stanli_sample_report, n_max_treedepth),
-    LAYOUT(stanli_metric_opts, metric),
-    LAYOUT(stanli_metric_opts, inv_metric),
-    LAYOUT(stanli_metric_opts, step_size),
-    LAYOUT(stanli_metric_opts, adapt_engaged),
-    LAYOUT(stanli_metric_opts, adapt_metric),
-    LAYOUT(stanli_metric_opts, adapted_step_size),
-    LAYOUT(stanli_metric_opts, adapted_inv_metric),
-    LAYOUT(stanli_optimize_opts, seed),
-    LAYOUT(stanli_optimize_opts, chain_id),
-    LAYOUT(stanli_optimize_opts, iter),
-    LAYOUT(stanli_optimize_opts, jacobian),
-    LAYOUT(stanli_optimize_opts, init_alpha),
-    LAYOUT(stanli_optimize_opts, tol_obj),
-    LAYOUT(stanli_optimize_opts, tol_rel_obj),
-    LAYOUT(stanli_optimize_opts, tol_grad),
-    LAYOUT(stanli_optimize_opts, tol_rel_grad),
-    LAYOUT(stanli_optimize_opts, tol_param),
-    LAYOUT(stanli_optimize_opts, history_size),
-    LAYOUT(stanli_optimize_opts, init_radius),
-    LAYOUT(stanli_optimize_opts, init),
-    LAYOUT(stanli_fixed_param_opts, seed),
-    LAYOUT(stanli_fixed_param_opts, chains),
-    LAYOUT(stanli_fixed_param_opts, chain_id),
-    LAYOUT(stanli_fixed_param_opts, samples),
-    LAYOUT(stanli_fixed_param_opts, thin),
-    LAYOUT(stanli_fixed_param_opts, init_radius),
-    LAYOUT(stanli_fixed_param_opts, inits),
-    LAYOUT(stanli_fixed_param_opts, refresh),
-    LAYOUT(stanli_laplace_opts, seed),
-    LAYOUT(stanli_laplace_opts, draws),
-    LAYOUT(stanli_laplace_opts, jacobian),
-    LAYOUT(stanli_laplace_opts, calculate_lp),
-    LAYOUT(stanli_laplace_opts, refresh),
-    LAYOUT(stanli_pathfinder_opts, seed),
-    LAYOUT(stanli_pathfinder_opts, chain_id),
-    LAYOUT(stanli_pathfinder_opts, num_paths),
-    LAYOUT(stanli_pathfinder_opts, num_draws),
-    LAYOUT(stanli_pathfinder_opts, num_psis_draws),
-    LAYOUT(stanli_pathfinder_opts, num_elbo_draws),
-    LAYOUT(stanli_pathfinder_opts, max_lbfgs_iters),
-    LAYOUT(stanli_pathfinder_opts, history_size),
-    LAYOUT(stanli_pathfinder_opts, init_alpha),
-    LAYOUT(stanli_pathfinder_opts, tol_obj),
-    LAYOUT(stanli_pathfinder_opts, tol_rel_obj),
-    LAYOUT(stanli_pathfinder_opts, tol_grad),
-    LAYOUT(stanli_pathfinder_opts, tol_rel_grad),
-    LAYOUT(stanli_pathfinder_opts, tol_param),
-    LAYOUT(stanli_pathfinder_opts, init_radius),
-    LAYOUT(stanli_pathfinder_opts, inits),
-    LAYOUT(stanli_pathfinder_opts, psis_resample),
-    LAYOUT(stanli_pathfinder_opts, calculate_lp),
-    LAYOUT(stanli_pathfinder_opts, refresh),
-    LAYOUT(stanli_variational_opts, seed),
-    LAYOUT(stanli_variational_opts, chain_id),
-    LAYOUT(stanli_variational_opts, algorithm),
-    LAYOUT(stanli_variational_opts, iter),
-    LAYOUT(stanli_variational_opts, grad_samples),
-    LAYOUT(stanli_variational_opts, elbo_samples),
-    LAYOUT(stanli_variational_opts, eta),
-    LAYOUT(stanli_variational_opts, adapt_engaged),
-    LAYOUT(stanli_variational_opts, adapt_iter),
-    LAYOUT(stanli_variational_opts, tol_rel_obj),
-    LAYOUT(stanli_variational_opts, eval_elbo),
-    LAYOUT(stanli_variational_opts, output_samples),
-    LAYOUT(stanli_variational_opts, init_radius),
-    LAYOUT(stanli_variational_opts, init),
-    LAYOUT(stanli_model_opts, seed),
-    LAYOUT(stanli_model_opts, threads_per_chain),
-    LAYOUT(stanli_model_opts, allow_interpreter),
-    LAYOUT(stanli_model_opts, execution_report),
-    LAYOUT(stanli_model_opts, parallel_write_array),
-    LAYOUT(stanli_model_opts, parallel_blas),
+  LAYOUT(stanli_sample_opts, seed),
+  LAYOUT(stanli_sample_opts, chains),
+  LAYOUT(stanli_sample_opts, chain_id),
+  LAYOUT(stanli_sample_opts, warmup),
+  LAYOUT(stanli_sample_opts, samples),
+  LAYOUT(stanli_sample_opts, thin),
+  LAYOUT(stanli_sample_opts, delta),
+  LAYOUT(stanli_sample_opts, max_depth),
+  LAYOUT(stanli_sample_opts, save_warmup),
+  LAYOUT(stanli_sample_opts, init_radius),
+  LAYOUT(stanli_sample_opts, inits),
+  LAYOUT(stanli_sample_opts, num_threads),
+  LAYOUT(stanli_sample_opts, resume_in),
+  LAYOUT(stanli_sample_opts, resume_in_len),
+  LAYOUT(stanli_sample_opts, resume_out),
+  LAYOUT(stanli_sample_report, warmup_seconds),
+  LAYOUT(stanli_sample_report, sampling_seconds),
+  LAYOUT(stanli_sample_report, n_divergent),
+  LAYOUT(stanli_sample_report, n_max_treedepth),
+  LAYOUT(stanli_metric_opts, metric),
+  LAYOUT(stanli_metric_opts, inv_metric),
+  LAYOUT(stanli_metric_opts, step_size),
+  LAYOUT(stanli_metric_opts, adapt_engaged),
+  LAYOUT(stanli_metric_opts, adapt_metric),
+  LAYOUT(stanli_metric_opts, adapted_step_size),
+  LAYOUT(stanli_metric_opts, adapted_inv_metric),
+  LAYOUT(stanli_optimize_opts, seed),
+  LAYOUT(stanli_optimize_opts, chain_id),
+  LAYOUT(stanli_optimize_opts, iter),
+  LAYOUT(stanli_optimize_opts, jacobian),
+  LAYOUT(stanli_optimize_opts, init_alpha),
+  LAYOUT(stanli_optimize_opts, tol_obj),
+  LAYOUT(stanli_optimize_opts, tol_rel_obj),
+  LAYOUT(stanli_optimize_opts, tol_grad),
+  LAYOUT(stanli_optimize_opts, tol_rel_grad),
+  LAYOUT(stanli_optimize_opts, tol_param),
+  LAYOUT(stanli_optimize_opts, history_size),
+  LAYOUT(stanli_optimize_opts, init_radius),
+  LAYOUT(stanli_optimize_opts, init),
+  LAYOUT(stanli_fixed_param_opts, seed),
+  LAYOUT(stanli_fixed_param_opts, chains),
+  LAYOUT(stanli_fixed_param_opts, chain_id),
+  LAYOUT(stanli_fixed_param_opts, samples),
+  LAYOUT(stanli_fixed_param_opts, thin),
+  LAYOUT(stanli_fixed_param_opts, init_radius),
+  LAYOUT(stanli_fixed_param_opts, inits),
+  LAYOUT(stanli_fixed_param_opts, refresh),
+  LAYOUT(stanli_laplace_opts, seed),
+  LAYOUT(stanli_laplace_opts, draws),
+  LAYOUT(stanli_laplace_opts, jacobian),
+  LAYOUT(stanli_laplace_opts, calculate_lp),
+  LAYOUT(stanli_laplace_opts, refresh),
+  LAYOUT(stanli_pathfinder_opts, seed),
+  LAYOUT(stanli_pathfinder_opts, chain_id),
+  LAYOUT(stanli_pathfinder_opts, num_paths),
+  LAYOUT(stanli_pathfinder_opts, num_draws),
+  LAYOUT(stanli_pathfinder_opts, num_psis_draws),
+  LAYOUT(stanli_pathfinder_opts, num_elbo_draws),
+  LAYOUT(stanli_pathfinder_opts, max_lbfgs_iters),
+  LAYOUT(stanli_pathfinder_opts, history_size),
+  LAYOUT(stanli_pathfinder_opts, init_alpha),
+  LAYOUT(stanli_pathfinder_opts, tol_obj),
+  LAYOUT(stanli_pathfinder_opts, tol_rel_obj),
+  LAYOUT(stanli_pathfinder_opts, tol_grad),
+  LAYOUT(stanli_pathfinder_opts, tol_rel_grad),
+  LAYOUT(stanli_pathfinder_opts, tol_param),
+  LAYOUT(stanli_pathfinder_opts, init_radius),
+  LAYOUT(stanli_pathfinder_opts, inits),
+  LAYOUT(stanli_pathfinder_opts, psis_resample),
+  LAYOUT(stanli_pathfinder_opts, calculate_lp),
+  LAYOUT(stanli_pathfinder_opts, refresh),
+  LAYOUT(stanli_variational_opts, seed),
+  LAYOUT(stanli_variational_opts, chain_id),
+  LAYOUT(stanli_variational_opts, algorithm),
+  LAYOUT(stanli_variational_opts, iter),
+  LAYOUT(stanli_variational_opts, grad_samples),
+  LAYOUT(stanli_variational_opts, elbo_samples),
+  LAYOUT(stanli_variational_opts, eta),
+  LAYOUT(stanli_variational_opts, adapt_engaged),
+  LAYOUT(stanli_variational_opts, adapt_iter),
+  LAYOUT(stanli_variational_opts, tol_rel_obj),
+  LAYOUT(stanli_variational_opts, eval_elbo),
+  LAYOUT(stanli_variational_opts, output_samples),
+  LAYOUT(stanli_variational_opts, init_radius),
+  LAYOUT(stanli_variational_opts, init),
+  LAYOUT(stanli_model_opts, seed),
+  LAYOUT(stanli_model_opts, threads_per_chain),
+  LAYOUT(stanli_model_opts, allow_interpreter),
+  LAYOUT(stanli_model_opts, execution_report),
+  LAYOUT(stanli_model_opts, parallel_write_array),
+  LAYOUT(stanli_model_opts, parallel_blas),
 };
 #undef LAYOUT
 
@@ -322,8 +324,33 @@ static const char* layout_mismatch(void) {
   return NULL;
 }
 
+/* Undoes a failed dlopen load completely, so that nothing points into the
+ * library and the built-in runtime can still be bound. */
+static SEXP load_failed(const char* msg) {
+  SEXP out = PROTECT(mkString(msg));
+  unbind_all();
+  dl_close(g_lib);
+  g_lib = NULL;
+  UNPROTECT(1);
+  return out;
+}
+
+#define BIND_REQUIRED(name)                              \
+  *(void**)(&p_##name) = dl_sym(g_lib, "stanli_" #name); \
+  if (p_##name == NULL)                                  \
+    return load_failed("missing symbol in stanli library: stanli_" #name);
+
+#define BIND_OPTIONAL(name) \
+  *(void**)(&p_##name) = dl_sym(g_lib, "stanli_" #name);
+
+/* Loads the runtime at `path` with dlopen. Returns "" on success, else the
+ * reason, with nothing bound. */
 SEXP stanli_bridge_load(SEXP path) {
-  if (g_lib != NULL) return mkString("");
+  if (g_mode == RUNTIME_EXTERNAL) return mkString("");
+  if (g_mode == RUNTIME_BUILTIN)
+    return mkString(
+        "this session already uses the built-in runtime; restart R to load "
+        "another");
   g_lib = dl_open(CHAR(STRING_ELT(path, 0)));
   if (g_lib == NULL) return mkString(dl_error());
 
@@ -331,7 +358,7 @@ SEXP stanli_bridge_load(SEXP path) {
    * separately, so the runtime's structs can differ from the ones in
    * stanli_capi.h. If a field moved, every call would still succeed and
    * read the wrong offsets. Refuse instead. */
-  BIND("stanli_abi_version", p_abi_version);
+  BIND_REQUIRED(abi_version)
   if (p_abi_version() != STANLI_ABI_VERSION) {
     char msg[768];
     snprintf(msg, sizeof msg,
@@ -342,13 +369,10 @@ SEXP stanli_bridge_load(SEXP path) {
                  ? OLDER_RUNTIME_ADVICE
                  : "The runtime is newer than the package; update the "
                    "stanli R package.");
-    dl_close(g_lib);
-    g_lib = NULL;
-    return mkString(msg);
+    return load_failed(msg);
   }
-  BIND("stanli_n_field_layouts", p_n_field_layouts);
-  BIND("stanli_field_layouts", p_field_layouts);
-  {
+  BIND_REQUIRED(n_field_layouts)
+  BIND_REQUIRED(field_layouts) {
     const char* bad = layout_mismatch();
     if (bad != NULL) {
       char msg[768];
@@ -356,119 +380,63 @@ SEXP stanli_bridge_load(SEXP path) {
                "this stanli runtime lays out %s differently from the R "
                "package's copy. " OLDER_RUNTIME_ADVICE,
                bad);
-      dl_close(g_lib);
-      g_lib = NULL;
-      return mkString(msg);
+      return load_failed(msg);
     }
   }
-
-  BIND("stanli_model_new_with_opts", p_model_new_with_opts);
-  BIND("stanli_compile_stan", p_compile_stan);
-  BIND_OPTIONAL("stanli_compile_stan_for_model", p_compile_stan_for_model);
-  BIND_OPTIONAL("stanli_data_declarations_new", p_data_declarations_new);
-  BIND_OPTIONAL("stanli_parameter_declarations_new",
-                p_parameter_declarations_new);
-  BIND_OPTIONAL("stanli_data_declarations_free", p_data_declarations_free);
-  BIND_OPTIONAL("stanli_data_declarations_n", p_data_declarations_n);
-  BIND_OPTIONAL("stanli_data_declaration_name", p_data_declaration_name);
-  BIND_OPTIONAL("stanli_data_declaration_type", p_data_declaration_type);
-  BIND_OPTIONAL("stanli_type_kind_of", p_type_kind_of);
-  BIND_OPTIONAL("stanli_type_n_dims", p_type_n_dims);
-  BIND_OPTIONAL("stanli_type_dim", p_type_dim);
-  BIND_OPTIONAL("stanli_type_n_parts", p_type_n_parts);
-  BIND_OPTIONAL("stanli_type_part", p_type_part);
-  BIND("stanli_compilation_mir", p_compilation_mir);
-  BIND("stanli_compilation_error", p_compilation_error);
-  BIND("stanli_compilation_n_messages", p_compilation_n_messages);
-  BIND("stanli_compilation_message_kind", p_compilation_message_kind);
-  BIND("stanli_compilation_message", p_compilation_message);
-  BIND("stanli_compilation_free", p_compilation_free);
-  BIND("stanli_n_variables", p_n_variables);
-  BIND("stanli_variable_name", p_variable_name);
-  BIND("stanli_variable_n_dims", p_variable_n_dims);
-  BIND("stanli_variable_dim", p_variable_dim);
-  BIND("stanli_n_sampler_columns", p_n_sampler_columns);
-  BIND("stanli_n_summary_stats", p_n_summary_stats);
-  BIND("stanli_summary_stat_name", p_summary_stat_name);
-  BIND("stanli_reduce_sum_count", p_reduce_sum_count);
-  BIND("stanli_n_reduce_sum_fallbacks", p_n_reduce_sum_fallbacks);
-  BIND("stanli_reduce_sum_fallback", p_reduce_sum_fallback);
-  BIND("stanli_model_free", p_model_free);
-  BIND("stanli_has_embedded_stanc", p_has_embedded_stanc);
-  BIND("stanli_string_free", p_string_free);
-  BIND("stanli_capture_messages", p_capture_messages);
-  BIND("stanli_take_messages", p_take_messages);
-  BIND("stanli_exact_lp", p_exact_lp);
-  BIND("stanli_thread_safe", p_thread_safe);
-  BIND("stanli_resume_size", p_resume_size);
-  BIND("stanli_build_id", p_build_id);
-  BIND("stanli_bridgestan_data", p_bridgestan_data);
-  BIND_OPTIONAL("stanli_model_bridgestan_data", p_model_bridgestan_data);
-  BIND("stanli_n_unconstrained", p_n_unconstrained);
-  BIND("stanli_grad_err", p_grad_err);
-  BIND("stanli_hessian_with_poll", p_hessian_with_poll);
-  BIND_OPTIONAL("stanli_model_whiten_lowrank", p_model_whiten_lowrank);
-  BIND_OPTIONAL("stanli_laplace_whiten_opts_init", p_laplace_whiten_opts_init);
-  BIND_OPTIONAL("stanli_laplace_whiten", p_laplace_whiten);
-  BIND_OPTIONAL("stanli_whitening_get_report", p_whitening_get_report);
-  BIND_OPTIONAL("stanli_whitening_get_spec", p_whitening_get_spec);
-  BIND_OPTIONAL("stanli_whitening_get_theta", p_whitening_get_theta);
-  BIND_OPTIONAL("stanli_whitening_outer_message", p_whitening_outer_message);
-  BIND_OPTIONAL("stanli_whitening_n_warnings", p_whitening_n_warnings);
-  BIND_OPTIONAL("stanli_whitening_warning", p_whitening_warning);
-  BIND_OPTIONAL("stanli_whitening_free", p_whitening_free);
-  BIND_OPTIONAL("stanli_n_param_blocks", p_n_param_blocks);
-  BIND_OPTIONAL("stanli_param_block_name", p_param_block_name);
-  BIND_OPTIONAL("stanli_param_block_size", p_param_block_size);
-  BIND_OPTIONAL("stanli_variable_n_annotations", p_variable_n_annotations);
-  BIND_OPTIONAL("stanli_variable_annotation", p_variable_annotation);
-  BIND("stanli_unconstrain_inits", p_unconstrain_inits);
-  BIND_OPTIONAL("stanli_unconstrain_inits_partial",
-                p_unconstrain_inits_partial);
-  BIND("stanli_constrain", p_constrain);
-  BIND("stanli_sample_opts_init", p_sample_opts_init);
-  BIND("stanli_n_stored_draws", p_n_stored_draws);
-  BIND("stanli_sample_opts_check", p_sample_opts_check);
-  BIND("stanli_sample_multi_metric", p_sample_multi_metric);
-  BIND_OPTIONAL("stanli_sample_walnuts_stats_init",
-                p_sample_walnuts_stats_init);
-  BIND("stanli_pathfinder_inits_with_poll", p_pathfinder_inits_with_poll);
-  BIND_OPTIONAL("stanli_pathfinder_mean_with_poll",
-                p_pathfinder_mean_with_poll);
-  BIND("stanli_sampler_column_name", p_sampler_column_name);
-  BIND("stanli_summary_stats", p_summary_stats);
-  BIND("stanli_diagnose_text", p_diagnose_text);
-  BIND("stanli_sampling_warnings", p_sampling_warnings);
-  BIND("stanli_wa_n_columns", p_wa_n_columns);
-  BIND("stanli_n_output_columns", p_n_output_columns);
-  BIND("stanli_wa_seed_chain", p_wa_seed_chain);
-  BIND("stanli_wa_row", p_wa_row);
-  BIND("stanli_warnings", p_warnings);
-  BIND("stanli_transformed_data_rng", p_transformed_data_rng);
-  BIND("stanli_optimize_opts_init", p_optimize_opts_init);
-  BIND("stanli_optimize_with_poll", p_optimize_with_poll);
-  BIND("stanli_fixed_param_opts_init", p_fixed_param_opts_init);
-  BIND("stanli_fixed_param_opts_check", p_fixed_param_opts_check);
-  BIND("stanli_fixed_param_n_draws", p_fixed_param_n_draws);
-  BIND("stanli_fixed_param", p_fixed_param);
-  BIND("stanli_laplace_opts_init", p_laplace_opts_init);
-  BIND("stanli_laplace_opts_check", p_laplace_opts_check);
-  BIND("stanli_laplace_sample", p_laplace_sample);
-  BIND("stanli_pathfinder_opts_init", p_pathfinder_opts_init);
-  BIND("stanli_pathfinder_opts_check", p_pathfinder_opts_check);
-  BIND("stanli_pathfinder_max_draws", p_pathfinder_max_draws);
-  BIND("stanli_pathfinder", p_pathfinder);
-  BIND("stanli_variational_opts_init", p_variational_opts_init);
-  BIND("stanli_variational_opts_check", p_variational_opts_check);
-  BIND("stanli_variational", p_variational);
+  STANLI_ENTRY_POINTS(BIND_REQUIRED, BIND_OPTIONAL)
+  g_mode = RUNTIME_EXTERNAL;
   p_capture_messages(1);
   return mkString("");
 }
 
-SEXP stanli_bridge_loaded(void) { return ScalarLogical(g_lib != NULL); }
+#undef BIND_REQUIRED
+#undef BIND_OPTIONAL
+
+/* Binds the runtime compiled into this library. Its C API has hidden
+ * visibility, so it is called directly rather than looked up by name. */
+SEXP stanli_bridge_load_builtin(void) {
+#ifdef STANLI_BUILTIN_RUNTIME
+  if (g_mode == RUNTIME_EXTERNAL)
+    return mkString(
+        "this session already uses a stanli runtime loaded from "
+        "a file");
+  if (g_mode == RUNTIME_NONE) {
+#define BIND_BUILTIN(name) p_##name = &stanli_##name;
+    STANLI_ENTRY_POINTS(BIND_BUILTIN, BIND_BUILTIN)
+#undef BIND_BUILTIN
+    g_mode = RUNTIME_BUILTIN;
+    p_capture_messages(1);
+  }
+  return mkString("");
+#else
+  return mkString("this build of the stanli package has no built-in runtime");
+#endif
+}
+
+SEXP stanli_bridge_loaded(void) {
+  return ScalarLogical(g_mode != RUNTIME_NONE);
+}
+
+/* list(mode = "none", "builtin" or "external", builtin = whether this
+ * library has a built-in runtime). */
+SEXP stanli_bridge_info(void) {
+  const char* names[] = {"mode", "builtin", ""};
+  SEXP out = PROTECT(mkNamed(VECSXP, names));
+  SET_VECTOR_ELT(out, 0,
+                 mkString(g_mode == RUNTIME_BUILTIN    ? "builtin"
+                          : g_mode == RUNTIME_EXTERNAL ? "external"
+                                                       : "none"));
+#ifdef STANLI_BUILTIN_RUNTIME
+  SET_VECTOR_ELT(out, 1, ScalarLogical(1));
+#else
+  SET_VECTOR_ELT(out, 1, ScalarLogical(0));
+#endif
+  UNPROTECT(1);
+  return out;
+}
 
 static void require_loaded(void) {
-  if (g_lib == NULL)
+  if (g_mode == RUNTIME_NONE)
     error(
         "the stanli runtime is not loaded; call stanli_install() once, "
         "then restart or call stanli:::load_runtime()");

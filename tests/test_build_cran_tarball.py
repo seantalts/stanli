@@ -46,8 +46,13 @@ Title: The Stan Language Interpreter
 Version: 0.37.0
 Authors@R: person("Sean", "Talts", email = "someone@example.com",
                   role = c("aut", "cre"))
-Description: Compile and sample. The bundled 'inst/js/stanc.js' is built
-    from source; inst/js/stanc.js.src records its revision.
+Description: Compile and sample. Sampling starts at once on a bytecode
+    virtual machine; a just-in-time compiler built on 'Cranelift' turns the
+    model into native machine code in the background, and chains switch to it
+    mid-run with identical finite results. The runtime library is downloaded
+    on first use rather than bundled; see stanli_install(). The bundled
+    'inst/js/stanc.js' is built from source; inst/js/stanc.js.src records its
+    revision.
 License: BSD_3_clause + file LICENSE
 Imports: utils, tools, jsonlite,
     QuickJSR (>= 1.8.1)
@@ -129,6 +134,21 @@ class DescriptionTest(unittest.TestCase):
         self.assertIn('"Stan Development Team", role = "cph"',
                       fields["Authors@R"])
         self.assertEqual(fields["Version"], "0.37.0")
+        description = fields["Description"]
+        self.assertIn("compiled into the package", description)
+        self.assertIn("stanli_runtime_info()", description)
+        self.assertNotIn("downloaded on first use", description)
+        self.assertIn("inst/js/stanc.js.src", description)
+        for line in description.split("\n")[1:]:
+            self.assertTrue(line.startswith("    "), line)
+
+    def test_description_sentences_are_required(self):
+        text = DESCRIPTION.replace("downloaded\n    on first use", "fetched")
+        with self.assertRaises(cran.PackagingError):
+            cran.cran_description(text)
+
+    def test_builtin_runtime_is_defined(self):
+        self.assertIn("-DSTANLI_BUILTIN_RUNTIME", cran.DEFINES)
 
     def test_existing_requirements_are_kept(self):
         text = DESCRIPTION + "SystemRequirements: pandoc\n"

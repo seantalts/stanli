@@ -47,6 +47,10 @@ suits a model better, for instance the low-rank mass matrix on a
 posterior with strong correlations.
 }
 \details{
+nutpieR loads the runtime library itself, so it needs the runtime that
+[stanli_install()] downloads; the runtime built into the CRAN package
+cannot be shared with it (see [stanli_runtime_info()]).
+
 nutpieR 1.9.0 or later is needed and is not installed with stanli. Install
 it with
 `install.packages("nutpieR", repos = c("https://andytimm.r-universe.dev",
