@@ -175,8 +175,14 @@ jobs:
         run: |
           tarball=$(ls cran/stanli_*.tar.gz)
           Rscript -e 'rcmdcheck::rcmdcheck(commandArgs(TRUE)[1], args = c("--as-cran", "--no-manual"), error_on = "warning", check_dir = "check")' "$tarball"
+      - name: Print install log on failure
+        if: failure()
+        run: |
+          if [ -f check/stanli.Rcheck/00install.out ]; then
+            tail -n 120 check/stanli.Rcheck/00install.out
+          fi
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: cran-check-${{ matrix.os }}
-          path: check/stanli.Rcheck/00*.log
+          path: check/stanli.Rcheck/00*

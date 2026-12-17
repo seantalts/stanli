@@ -2002,15 +2002,6 @@ bool carries_state(const mir::Stmt& s) {
   return carried;
 }
 
-bool reads_any(const mir::Expr& e, const std::vector<std::string>& names) {
-  if (e.kind == mir::Expr::Var &&
-      std::find(names.begin(), names.end(), e.name) != names.end())
-    return true;
-  for (const mir::Expr& a : e.args)
-    if (reads_any(a, names)) return true;
-  return false;
-}
-
 // A data-only integer condition that cannot throw or have an effect:
 // names, integer literals, comparisons and logical operators.
 bool plain_int_condition(const mir::Expr& e) {
