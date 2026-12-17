@@ -943,6 +943,28 @@ void test_f64_constants() {
   });
 }
 
+// Int to f64 conversions while many f64 values are live: x64 zeroes the
+// destination register before cvtsi2sd, which must not clobber a value that
+// is still needed, and the converted scalar must not depend on what the
+// register held before.
+void test_int_to_f64_live() {
+  for (int n : {4, 24})
+    check("int to f64 with live f64 x" + std::to_string(n), [n](Builder& b) {
+      std::vector<Value> xs;
+      for (int i = 0; i < n; ++i)
+        xs.push_back(b.mul(ld(b, Type::F64, i), ld(b, Type::F64, i + 1)));
+      Value acc = b.cf64(0.0);
+      for (int i = 0; i < n; ++i) {
+        const Value c32 = b.i32_to_f64(ld(b, Type::I32, 2 * i));
+        const Value c64 = b.i64_to_f64(ld(b, Type::I64, i + 3));
+        acc = b.add(acc, b.add(b.mul(xs[i], c32), c64));
+      }
+      for (int i = 0; i < n; ++i) acc = b.add(acc, xs[n - 1 - i]);
+      st(b, acc, 0);
+      b.ret();
+    });
+}
+
 // TrapIf: a conditional return of a constant, with no CFG edge. Stores
 // before a trap that fires stay visible; the first trap that fires sets
 // the result. Conditions from compares that the backends fuse into the
@@ -1688,6 +1710,7 @@ int main() {
   test_hot_calls();
   test_far_branches();
   test_f64_constants();
+  test_int_to_f64_live();
   test_trap_if();
   test_const_operands();
   test_branch_on_compare();
