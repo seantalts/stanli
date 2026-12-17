@@ -2,6 +2,7 @@
 #include <stanli/estimate.hpp>
 
 #include "initialize.hpp"
+#include "pathfinder_single.hpp"
 #include "service_model.hpp"
 
 #include <stan/callbacks/interrupt.hpp>
@@ -73,27 +74,15 @@ class DrawCollector : public stan::callbacks::writer {
 // "0" holds the same starting point as record 1. That also means the
 // optimizer's final point is never written: the path ends one iterate
 // short, which is why run_pathfinder clamps the selected index into it.
-class PathCollector : public stan::callbacks::structured_writer {
+class PathCollector : public detail::PathDiagnostics {
  public:
   PathCollector(Executor& ex, const PathObserver& observe)
       : ex_(&ex), observe_(observe) {}
 
-  // The service writes a dozen other keys through the base no-ops.
-  using stan::callbacks::structured_writer::begin_record;
-  using stan::callbacks::structured_writer::write;
-
-  // Stan 2.40 uses fixed-width writer overloads, while Pathfinder emits
-  // size_t/long too. On macOS those are distinct types: forward integrals
-  // explicitly so overload resolution remains unambiguous on every host.
-  template <typename T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
-  void write(const std::string& key, T value) {
-    if constexpr (std::is_signed_v<T>)
-      stan::callbacks::structured_writer::write(key,
-                                                static_cast<long long>(value));
-    else
-      stan::callbacks::structured_writer::write(key,
-                                                static_cast<uint64_t>(value));
-  }
+  // The service writes a dozen other keys through the base no-ops, and
+  // PathDiagnostics forwards the integers that it writes.
+  using detail::PathDiagnostics::begin_record;
+  using detail::PathDiagnostics::write;
 
   void begin_record(const std::string& key) override {
     record_ = std::atoi(key.c_str());
@@ -201,6 +190,29 @@ class PathfinderModel : public ExecutorModel {
 
 }  // namespace
 
+namespace detail {
+
+int pathfinder_single(
+    const PathfinderTarget& target, const stan::io::var_context& init,
+    unsigned int random_seed, unsigned int stride_id, double init_radius,
+    int max_history_size, double init_alpha, double tol_obj, double tol_rel_obj,
+    double tol_grad, double tol_rel_grad, double tol_param, int num_iterations,
+    int num_elbo_draws, int num_draws, bool save_iterations, int refresh,
+    stan::callbacks::interrupt& interrupt, stan::callbacks::logger& logger,
+    stan::callbacks::writer& init_writer,
+    stan::callbacks::writer& parameter_writer,
+    PathDiagnostics& diagnostic_writer, bool calculate_lp) {
+  PathfinderModelRef model(target);
+  return stan::services::pathfinder::pathfinder_lbfgs_single(
+      model, init, random_seed, stride_id, init_radius, max_history_size,
+      init_alpha, tol_obj, tol_rel_obj, tol_grad, tol_rel_grad, tol_param,
+      num_iterations, num_elbo_draws, num_draws, save_iterations, refresh,
+      interrupt, logger, init_writer, parameter_writer, diagnostic_writer,
+      calculate_lp);
+}
+
+}  // namespace detail
+
 PathfinderResult run_pathfinder(Executor& ex, const PathfinderConfig& cfg,
                                 const PathObserver& observe) {
   PathfinderResult out;
@@ -240,13 +252,14 @@ PathfinderResult run_pathfinder(Executor& ex, const PathfinderConfig& cfg,
 
   const auto start = std::chrono::steady_clock::now();
   try {
-    out.return_code = stan::services::pathfinder::pathfinder_lbfgs_single(
-        model, init, cfg.seed, (unsigned int)cfg.chain_id, cfg.init_radius,
+    const detail::PathfinderTargetFor<PathfinderModel> target(model);
+    out.return_code = detail::pathfinder_single(
+        target, init, cfg.seed, (unsigned int)cfg.chain_id, cfg.init_radius,
         cfg.history_size, cfg.init_alpha, cfg.tol_obj, cfg.tol_rel_obj,
         cfg.tol_grad, cfg.tol_rel_grad, cfg.tol_param, cfg.num_iterations,
         cfg.num_elbo_draws, std::max(cfg.num_draws, cfg.num_elbo_draws),
         /*save_iterations=*/true, /*refresh=*/0, interrupt, logger, init_writer,
-        draws, path);
+        draws, path, /*calculate_lp=*/true);
   } catch (const detail::Interrupted&) {
     if (stan::math::empty_nested()) stan::math::recover_memory();
     out.interrupted = true;

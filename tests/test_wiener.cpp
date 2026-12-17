@@ -840,6 +840,367 @@ static void test_full_kernel() {
   }
 }
 
+// One lane: the kernel evaluates a vector of one, and Stan Math's message
+// for a vector names the element ("Boundary separation[1]"). A one-lane call
+// that throws is checked again with double arguments, so it gives the scalar
+// call's message. Several cases have more than one invalid argument, which
+// pins the order of the checks.
+static void test_packed_one_lane_errors() {
+  using stanli::WienerKind;
+  using stanli::testutil::run_one_op;
+  namespace sm = stan::math;
+  struct Case {
+    WienerKind kind;
+    std::vector<double> args;  // y, a, t0, w, v[, sv][, sw, st0]
+  };
+  const std::vector<Case> cases{
+      {WienerKind::Lpdf, {1.0, -1.0, 0.2, 0.5, 0.3, 0.1}},
+      {WienerKind::Lpdf, {1.0, 1.2, 0.2, 1.5, 0.3, 0.1}},
+      {WienerKind::Lpdf, {1.0, -1.0, 0.2, 1.5, 0.3, 0.1}},
+      {WienerKind::Lpdf, {0.1, 1.2, 0.2, 0.45, 0.1, 0.1}},
+      {WienerKind::Lpdf, {1.5, 1.2, 0.2, 0.45, 0.1, 0.1, 1.2, 0.05}},
+      {WienerKind::Lpdf, {0.1, 1.2, 0.2, 0.45, 0.1, 0.1, 0.1, -0.05}},
+      {WienerKind::Lpdf, {1.5, 1.2, 0.2, 0.45, NAN, 0.1, 0.1, 0.05}},
+      {WienerKind::Lcdf, {1.0, -1.0, 0.2, 0.5, 0.3}},
+      {WienerKind::Lcdf, {1.0, 1.2, 0.2, -0.1, 0.3}},
+      {WienerKind::Lcdf, {1.0, 1.2, 0.2, 0.5, 0.3, 0.1, 0.1, -0.05}},
+      {WienerKind::Lccdf, {1.0, 1.2, -0.2, 0.5, 0.3}},
+      {WienerKind::Lccdf, {1.0, 1.2, -0.2, 1.5, 0.3}},
+      {WienerKind::Lccdf, {1.0, 1.2, 0.2, 0.5, 0.3, -1.0, 1.2, 0.05}},
+  };
+  const double precision = 1e-5;
+  for (size_t c = 0; c < cases.size(); ++c) {
+    const std::vector<double>& x = cases[c].args;
+    const WienerKind kind = cases[c].kind;
+    const int nargs = (int)x.size();
+    const std::string want = error_of([&] {
+      if (kind == WienerKind::Lpdf && nargs == 6)
+        sm::wiener_lpdf<false>(x[0], x[1], x[2], x[3], x[4], x[5], precision);
+      else if (kind == WienerKind::Lpdf)
+        sm::wiener_lpdf<false>(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7],
+                               precision);
+      else if (kind == WienerKind::Lcdf && nargs == 5)
+        sm::wiener_lcdf_unnorm<false>(x[0], x[1], x[2], x[3], x[4], precision);
+      else if (kind == WienerKind::Lcdf)
+        sm::wiener_lcdf_unnorm<false>(x[0], x[1], x[2], x[3], x[4], x[5], x[6],
+                                      x[7], precision);
+      else if (nargs == 5)
+        sm::wiener_lccdf_unnorm<false>(x[0], x[1], x[2], x[3], x[4], precision);
+      else
+        sm::wiener_lccdf_unnorm<false>(x[0], x[1], x[2], x[3], x[4], x[5], x[6],
+                                       x[7], precision);
+    });
+    for (bool propto : {false, true}) {
+      const std::string got = error_of([&] {
+        run_one_op(OP_WIENER_PACKED_LPDF, {x, {precision}}, {true, false},
+                   {nargs, 1, propto ? 0 : (1 << nargs) - 1, propto ? 1 : 0,
+                    (int)kind},
+                   propto ? 0 : 1);
+      });
+      expect_true("one-lane error " + std::to_string(c) +
+                      (propto ? " propto data only" : "") + ": '" + got +
+                      "' vs '" + want + "'",
+                  !want.empty() && want.find("[1]") == std::string::npos &&
+                      got.find(want) != std::string::npos);
+    }
+  }
+}
+
+// ---- the other packed functions --------------------------------------------
+
+// Stan Math's function of (kind, nargs) on arguments of type T (var, double,
+// or a vector of either): y, a, t0, w, v[, sv][, sw, st0].
+template <typename T>
+static auto stan_wiener(stanli::WienerKind kind, int nargs, const T* x,
+                        double precision) {
+  using stanli::WienerKind;
+  namespace sm = stan::math;
+  using R = decltype(sm::wiener_lcdf_unnorm<false>(x[0], x[1], x[2], x[3], x[4],
+                                                   precision));
+  if (kind == WienerKind::Lpdf && nargs == 6)
+    return R(
+        sm::wiener_lpdf<false>(x[0], x[1], x[2], x[3], x[4], x[5], precision));
+  if (kind == WienerKind::Lpdf)
+    return R(sm::wiener_lpdf<false>(x[0], x[1], x[2], x[3], x[4], x[5], x[6],
+                                    x[7], precision));
+  if (kind == WienerKind::Lcdf && nargs == 5)
+    return R(
+        sm::wiener_lcdf_unnorm<false>(x[0], x[1], x[2], x[3], x[4], precision));
+  if (kind == WienerKind::Lcdf)
+    return R(sm::wiener_lcdf_unnorm<false>(x[0], x[1], x[2], x[3], x[4], x[5],
+                                           x[6], x[7], precision));
+  if (nargs == 5)
+    return R(sm::wiener_lccdf_unnorm<false>(x[0], x[1], x[2], x[3], x[4],
+                                            precision));
+  return R(sm::wiener_lccdf_unnorm<false>(x[0], x[1], x[2], x[3], x[4], x[5],
+                                          x[6], x[7], precision));
+}
+
+// One lane on the tape: the value and every partial.
+static double stan_tape_lane(stanli::WienerKind kind, int nargs,
+                             const double* x, double precision, double* g) {
+  stan::math::nested_rev_autodiff nested;
+  var v[8];
+  for (int k = 0; k < nargs; ++k) v[k] = x[k];
+  var lp = stan_wiener(kind, nargs, v, precision);
+  stan::math::grad(lp.vi_);
+  for (int k = 0; k < nargs; ++k) g[k] = v[k].adj();
+  return lp.val();
+}
+
+// The lane of wiener_math.hpp that the kernel picks for one observation.
+static double lane_of(stanli::WienerKind kind, int nargs, const double* x,
+                      double precision, unsigned active, double* g) {
+  using stanli::WienerKind;
+  const bool reduced =
+      nargs < 8 || (x[w::kSw] == 0 && x[w::kSt0] == 0 &&
+                    (kind == WienerKind::Lpdf || x[w::kSv] == 0));
+  if (kind == WienerKind::Lpdf)
+    return reduced ? w::wiener5_lpdf_lane(x, precision, active, g)
+                   : w::wiener7_lpdf_lane(x, precision, active, g);
+  if (kind == WienerKind::Lcdf)
+    return reduced ? w::wiener4_cdf_lane<false>(x, precision, active, g)
+                   : w::wiener7_cdf_lane<false>(x, precision, active, g);
+  return reduced ? w::wiener4_cdf_lane<true>(x, precision, active, g)
+                 : w::wiener7_cdf_lane<true>(x, precision, active, g);
+}
+
+struct WienerCase {
+  stanli::WienerKind kind;
+  std::vector<double> x;  // y, a, t0, w, v[, sv][, sw, st0]
+  double precision;
+};
+
+// Lanes for every branch of the lanes: sv, sw and st0 apart and together,
+// the shortcuts for sw alone and st0 alone, st0 reaching past y - t0, and
+// small and large decision times.
+static std::vector<WienerCase> wiener_cases() {
+  using stanli::WienerKind;
+  std::vector<WienerCase> cases;
+  for (WienerKind kind : {WienerKind::Lcdf, WienerKind::Lccdf}) {
+    for (double p : {1e-4, 1e-6}) {
+      cases.push_back({kind, {1.0, 1.2, 0.2, 0.45, 0.3}, p});
+      cases.push_back({kind, {0.32, 0.8, 0.3, 0.6, -1.5}, p});
+      cases.push_back({kind, {3.5, 2.0, 0.1, 0.3, 2.0}, p});
+    }
+    cases.push_back({kind, {1.0, 1.2, 0.2, 0.45, 0.3, 0.7, 0, 0}, 1e-5});
+    cases.push_back({kind, {1.0, 1.2, 0.2, 0.45, 0.3, 0, 0.2, 0}, 1e-5});
+    cases.push_back({kind, {1.0, 1.2, 0.2, 0.45, 0.3, 0, 0, 0.1}, 1e-5});
+    cases.push_back({kind, {1.5, 1.2, 0.2, 0.45, 0.1, 0.1, 0.1, 0.05}, 1e-5});
+    cases.push_back({kind, {0.9, 1.6, 0.25, 0.4, -1.2, 0.6, 0.7, 0}, 1e-3});
+    cases.push_back({kind, {0.62, 1.1, 0.3, 0.55, 2.1, 0, 0.3, 0.29}, 1e-4});
+    cases.push_back({kind, {0.4, 1.1, 0.3, 0.55, 0.4, 0.2, 0, 0.29}, 1e-4});
+  }
+  for (double p : {1e-4, 1e-6}) {
+    cases.push_back({WienerKind::Lpdf, {1.0, 1.2, 0.2, 0.45, 0.3, 0.0}, p});
+    cases.push_back({WienerKind::Lpdf, {1.0, 1.2, 0.2, 0.45, 0.3, 0.7}, p});
+    cases.push_back({WienerKind::Lpdf, {0.35, 0.8, 0.3, 0.6, -1.5, 1.2}, p});
+    cases.push_back({WienerKind::Lpdf, {3.5, 2.0, 0.1, 0.3, 2.0, 0.5}, p});
+  }
+  cases.push_back(
+      {WienerKind::Lpdf, {0.9, 1.6, 0.25, 0.4, -1.2, 0.6, 0, 0}, 1e-5});
+  // Seven-parameter densities that take the fixed cubature.
+  cases.push_back(
+      {WienerKind::Lpdf, {1.0, 1.2, 0.2, 0.45, 0.3, 0.7, 0.2, 0.1}, 1e-5});
+  cases.push_back(
+      {WienerKind::Lpdf, {0.62, 1.1, 0.3, 0.55, 2.1, 0, 0.3, 0.29}, 1e-4});
+  return cases;
+}
+
+// Each lane against Stan Math on the tape, bitwise: the value and every
+// partial, and with one argument active, its partial alone. The
+// seven-parameter density with sw or st0 takes the fixed cubature, not Stan
+// Math's; test_full_lane covers its accuracy and test_other_kernels the
+// kernel's use of it.
+static void test_other_lanes() {
+  const auto cases = wiener_cases();
+  for (size_t c = 0; c < cases.size(); ++c) {
+    const WienerCase& wc = cases[c];
+    const int nargs = (int)wc.x.size();
+    if (wc.kind == stanli::WienerKind::Lpdf && nargs == 8 &&
+        (wc.x[w::kSw] != 0 || wc.x[w::kSt0] != 0))
+      continue;
+    const std::string tag = "lane case " + std::to_string(c);
+    // The kernel starts each lane's partials at zero; the tape adds each
+    // partial to a zero adjoint, so -0 comes back as +0.
+    double tape[8], got[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const double want =
+        stan_tape_lane(wc.kind, nargs, wc.x.data(), wc.precision, tape);
+    const double lp = lane_of(wc.kind, nargs, wc.x.data(), wc.precision,
+                              (1u << nargs) - 1, got);
+    expect_eq(tag + " value", lp, want);
+    for (int k = 0; k < nargs; ++k)
+      expect_eq(tag + " partial " + std::to_string(k), got[k] + 0.0, tape[k]);
+    expect_eq(tag + " value only",
+              lane_of(wc.kind, nargs, wc.x.data(), wc.precision, 0, nullptr),
+              want);
+    for (int k = 0; k < nargs; ++k) {
+      double one[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+      lane_of(wc.kind, nargs, wc.x.data(), wc.precision, 1u << k, one);
+      for (int j = 0; j < nargs; ++j)
+        expect_eq(tag + " mask " + std::to_string(k) + " partial " +
+                      std::to_string(j),
+                  one[j], j == k ? got[j] : 0.0);
+    }
+  }
+}
+
+// Several lanes through the kernel against Stan Math's vector call on the
+// tape: the value bitwise, the partials of the active arguments and zero for
+// the others. The seven-parameter calls mix lanes that Stan Math sends to
+// the four- or five-parameter function.
+static void test_other_kernels() {
+  using stanli::WienerKind;
+  using stanli::testutil::run_one_op;
+  const auto cases = wiener_cases();
+  struct Call {
+    WienerKind kind;
+    int nargs;
+  };
+  for (const Call call :
+       {Call{WienerKind::Lpdf, 6}, Call{WienerKind::Lcdf, 5},
+        Call{WienerKind::Lccdf, 5}, Call{WienerKind::Lcdf, 8},
+        Call{WienerKind::Lccdf, 8}, Call{WienerKind::Lpdf, 8}}) {
+    // The lanes of this function, at one precision; for eight arguments a
+    // reduced lane in the middle.
+    std::vector<std::vector<double>> lanes;
+    for (const WienerCase& wc : cases)
+      if (wc.kind == call.kind && (int)wc.x.size() == call.nargs &&
+          lanes.size() < 3)
+        lanes.push_back(wc.x);
+    if (call.nargs == 8) {
+      std::vector<double> reduced = lanes[0];
+      reduced[5] = call.kind == WienerKind::Lpdf ? 0.3 : 0.0;
+      reduced[6] = reduced[7] = 0.0;
+      lanes.insert(lanes.begin() + 1, reduced);
+    }
+    const int n = (int)lanes.size();
+    const double precision = 1e-5;
+    std::vector<double> packed;
+    for (int k = 0; k < call.nargs; ++k)
+      for (int i = 0; i < n; ++i) packed.push_back(lanes[i][k]);
+    const unsigned all = (1u << call.nargs) - 1;
+    for (unsigned active : {all, all & 0x96u, 0x1u}) {
+      const auto r = run_one_op(
+          OP_WIENER_PACKED_LPDF, {packed, {precision}}, {true, false},
+          {call.nargs, n, (int)active, 0, (int)call.kind}, 1);
+      stan::math::nested_rev_autodiff nested;
+      std::vector<Eigen::Matrix<var, -1, 1>> v(call.nargs,
+                                               Eigen::Matrix<var, -1, 1>(n));
+      for (int k = 0; k < call.nargs; ++k)
+        for (int i = 0; i < n; ++i) v[k](i) = packed[k * n + i];
+      var lp = stan_wiener(call.kind, call.nargs, v.data(), precision);
+      stan::math::grad(lp.vi_);
+      const std::string tag = "packed kind " + std::to_string((int)call.kind) +
+                              " nargs " + std::to_string(call.nargs) +
+                              " active " + std::to_string(active);
+      // The seven-parameter lpdf takes the fixed cubature, not Stan
+      // Math's: test_full_lane covers its accuracy. Here the kernel must
+      // give each lane's result bitwise, with the reduced lanes summed
+      // apart from the others.
+      if (call.kind == WienerKind::Lpdf && call.nargs == 8) {
+        expect_true(tag + " value near Stan Math",
+                    std::fabs(r.value - lp.val()) <= 1e-5);
+        double reduced = 0, rest = 0;
+        for (int i = 0; i < n; ++i) {
+          double g[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+          const double* x = lanes[i].data();
+          const double li = lane_of(call.kind, 8, x, precision, active, g);
+          (x[w::kSw] == 0 && x[w::kSt0] == 0 ? reduced : rest) += li;
+          for (int k = 0; k < 8; ++k)
+            expect_eq(tag + " lane partial " + std::to_string(k) + "." +
+                          std::to_string(i),
+                      r.grad[k * n + i] + 0.0, g[k] + 0.0);
+        }
+        expect_eq(tag + " value", r.value, reduced + rest);
+        continue;
+      }
+      expect_eq(tag + " value", r.value, lp.val());
+      for (int k = 0; k < call.nargs; ++k)
+        for (int i = 0; i < n; ++i)
+          expect_eq(
+              tag + " partial " + std::to_string(k) + "." + std::to_string(i),
+              r.grad[k * n + i], (active >> k) & 1u ? v[k](i).adj() : 0.0);
+    }
+  }
+}
+
+// Invalid arguments in calls of two lanes: Stan Math's vector message for
+// every function, the first failing check over all lanes, whatever the
+// activity.
+static void test_packed_vector_errors() {
+  using stanli::WienerKind;
+  using stanli::testutil::run_one_op;
+  struct Bad {
+    int arg, lane;
+    double value;
+  };
+  const std::vector<std::vector<Bad>> bads{
+      {{0, 1, 0.1}},                         // y below t0
+      {{0, 0, INFINITY}},                    // y
+      {{1, 1, -1.0}},                        // a
+      {{4, 0, NAN}},                         // v
+      {{3, 1, 1.0}},                         // w
+      {{3, 0, 0.0}},                         // w
+      {{2, 1, -0.1}},                        // t0
+      {{3, 0, 1.5}, {1, 1, -1.0}},           // a before w
+      {{2, 0, NAN}, {4, 1, NAN}},            // v before t0
+      {{5, 0, -0.5}},                        // sv
+      {{6, 1, 1.2}},                         // sw
+      {{6, 0, 0.95}},                        // sw past 2 w
+      {{6, 1, 0.98}},                        // sw past 2 (1 - w)
+      {{7, 0, -1.0}},                        // st0
+      {{7, 1, INFINITY}, {5, 0, INFINITY}},  // sv before st0
+  };
+  struct Call {
+    WienerKind kind;
+    int nargs;
+  };
+  const double precision = 1e-5;
+  for (const Call call :
+       {Call{WienerKind::Lpdf, 6}, Call{WienerKind::Lcdf, 5},
+        Call{WienerKind::Lccdf, 5}, Call{WienerKind::Lcdf, 8},
+        Call{WienerKind::Lccdf, 8}, Call{WienerKind::Lpdf, 8}}) {
+    const double lane0[8] = {1.5, 1.2, 0.2, 0.45, 0.1, 0.1, 0.1, 0.05};
+    const double lane1[8] = {1.0, 1.6, 0.25, 0.52, -1.2, 0.6, 0.3, 0.1};
+    for (size_t b = 0; b < bads.size(); ++b) {
+      std::vector<double> packed;
+      for (int k = 0; k < call.nargs; ++k) {
+        packed.push_back(lane0[k]);
+        packed.push_back(lane1[k]);
+      }
+      bool applies = true;
+      for (const Bad& bad : bads[b]) {
+        applies = applies && bad.arg < call.nargs;
+        if (bad.arg < call.nargs) packed[2 * bad.arg + bad.lane] = bad.value;
+      }
+      if (!applies) continue;
+      std::vector<Eigen::Matrix<var, -1, 1>> v(call.nargs,
+                                               Eigen::Matrix<var, -1, 1>(2));
+      stan::math::nested_rev_autodiff nested;
+      for (int k = 0; k < call.nargs; ++k)
+        for (int i = 0; i < 2; ++i) v[k](i) = packed[2 * k + i];
+      const std::string want = error_of(
+          [&] { stan_wiener(call.kind, call.nargs, v.data(), precision); });
+      const unsigned all = (1u << call.nargs) - 1;
+      for (bool propto : {false, true}) {
+        const std::string got = error_of([&] {
+          run_one_op(OP_WIENER_PACKED_LPDF, {packed, {precision}},
+                     {true, false},
+                     {call.nargs, 2, propto ? 0 : (int)all, propto ? 1 : 0,
+                      (int)call.kind},
+                     propto ? 0 : 1);
+        });
+        expect_true("vector error kind " + std::to_string((int)call.kind) +
+                        " nargs " + std::to_string(call.nargs) + " case " +
+                        std::to_string(b) + (propto ? " propto" : "") + ": '" +
+                        got + "' vs '" + want + "'",
+                    !want.empty() && got.find(want) != std::string::npos);
+      }
+    }
+  }
+}
+
 int main() {
   test_hcubature();
   test_hcubature_exact_boxes();
@@ -848,6 +1209,10 @@ int main() {
   test_full_lane_small_variability();
   test_classic_kernel();
   test_full_kernel();
+  test_packed_one_lane_errors();
+  test_other_lanes();
+  test_other_kernels();
+  test_packed_vector_errors();
   if (failures) {
     std::printf("test_wiener: %d failures\n", failures);
     return 1;

@@ -463,106 +463,66 @@ set_source_files_properties(runtime/src/build_id.cpp PROPERTIES
   COMPILE_DEFINITIONS STANLI_BUILD_SOURCE="${STANLI_BUILD_SOURCE}")
 
 # The dense-matrix kernels: matrix_fns.cpp registers them all, and the others
-# are its pieces (matrix_fns_impl.hpp, matrix_solve_impl.hpp). They are split
-# so that no translation unit needs more than about 3 GB to compile under GCC
-# -g -O2 (the CRAN flags).
+# are its pieces (matrix_fns_impl.hpp, matrix_solve_impl.hpp). Most of them
+# compile in unity bundles (see "Unity bundles" below). Each bundle and each
+# single source must need no more than about 3 GB to compile under GCC -g -O2
+# (the CRAN flags).
 set(STANLI_MATRIX_KERNEL_SOURCES
-  runtime/kernels/matrix_fns.cpp
-  runtime/kernels/matrix_product.cpp
-  runtime/kernels/matrix_factor.cpp
-  runtime/kernels/matrix_spectral.cpp
-  runtime/kernels/matrix_gp.cpp
-  runtime/kernels/matrix_mvn.cpp
-  runtime/kernels/matrix_normal_glm.cpp
-  runtime/kernels/matrix_ordered.cpp
+  runtime/kernels/unity_matrix_factor.cpp
+  runtime/kernels/unity_matrix_product.cpp
+  runtime/kernels/unity_matrix_gp.cpp
+  runtime/kernels/elementwise.cpp
+  runtime/kernels/unity_matrix_glm.cpp
   runtime/kernels/matrix_wiener.cpp
-  runtime/kernels/matrix_tail_cdf.cpp
-  runtime/kernels/matrix_solve.cpp
-  runtime/kernels/matrix_solve_left_bwd.cpp
-  runtime/kernels/matrix_solve_right.cpp
-  runtime/kernels/matrix_solve_spd_tri.cpp)
+  runtime/kernels/unity_matrix_solve_a.cpp
+  runtime/kernels/unity_matrix_solve_b.cpp)
 
 # One runtime source inventory. The implementation is compiled once as a PIC
 # object library and reused by the shared library and the test/static library.
 # These targets intentionally keep separate link behavior; recompiling every
 # stan-math-heavy translation unit merely to change the final archive kind
 # used to make a clean native build do the expensive half of its work twice.
+#
+# Unity bundles: a runtime/{kernels,src}/unity_*.cpp file #includes several
+# sources that share most of their headers and template instantiations, so the
+# compiler parses and generates that code once. This shortens the serial GCC
+# -g -O2 build of the CRAN package. A bundle only groups sources that take the
+# same per-source compile options below (-falign-loops, -Oz,
+# -Werror=switch-enum). Its members must not define the same name in an
+# anonymous namespace: one member's overload could then take a call that
+# another member meant for its own. A member with a namespace-scope
+# using-directive goes last. stanlir_interp.cpp and stanlir_runner.cpp stay
+# single, because GCC's -Wsubobject-linkage warns about their classes outside
+# the main source file. stanlir_lower_mir.cpp and stanlir_passes.cpp must not
+# share a bundle: overloads in the first would take calls in the second.
+# Some hot sources stay single because GCC inlines less inside a bundle, and
+# that made small models up to 9% slower on x86-64: stanlir_ad.cpp (Stan Math's
+# scalar functions in its derivative rules), stanlir_model_runner.cpp (the
+# Executor gradient path), fused_glm_gather.cpp and elementwise.cpp. Before
+# adding a hot kernel to a bundle, compare instructions per gradient on Linux
+# GCC with perf stat.
 set(STANLI_RUNTIME_SOURCES
-  runtime/src/execution_report.cpp
-  runtime/src/mir_interp.cpp
-  runtime/src/kernel_registry.cpp
+  runtime/src/unity_registries.cpp
   runtime/src/stanlir_model_runner.cpp
-  runtime/kernels/elementwise.cpp
-  runtime/kernels/sparse_data_product.cpp
-  runtime/kernels/densities.cpp
-  runtime/kernels/glm_kernels.cpp
+  runtime/src/unity_mir.cpp
+  runtime/src/unity_runtime_misc.cpp
+  runtime/src/unity_services.cpp
+  runtime/kernels/unity_probability.cpp
+  runtime/kernels/unity_kernels_misc.cpp
   runtime/kernels/fused_glm_gather.cpp
   runtime/kernels/densities_cdf_a.cpp
-  runtime/kernels/probability_fns.cpp
   ${STANLI_MATRIX_KERNEL_SOURCES}
-  runtime/kernels/dlm_obs.cpp
-  runtime/kernels/dlm_obs_mat.cpp
-  runtime/kernels/dlm_obs_vec.cpp
-  runtime/kernels/library_fns.cpp
-  runtime/kernels/library_special.cpp
-  runtime/kernels/library_matrix_exp.cpp
-  runtime/kernels/library_qr.cpp
-  runtime/kernels/library_spectral.cpp
-  runtime/kernels/library_ginv.cpp
-  runtime/kernels/hmm_marginal.cpp
-  runtime/kernels/scalar_binary.cpp
-  runtime/kernels/scalar_unary_ad.cpp
-  runtime/kernels/algebra.cpp
-  runtime/kernels/quadrature.cpp
-  runtime/kernels/quadrature_theta.cpp
-  runtime/kernels/ode.cpp
+  runtime/kernels/unity_dlm_obs.cpp
+  runtime/kernels/unity_algebra.cpp
+  runtime/kernels/unity_library_matrix_exp.cpp
+  runtime/kernels/unity_library_ginv.cpp
+  runtime/kernels/unity_solvers.cpp
   runtime/kernels/fixed_nvector.cpp
-  runtime/kernels/dae.cpp
-  runtime/kernels/ode_adjoint.cpp
-  runtime/src/higher_order_eval.cpp
-  runtime/src/callback_compile.cpp
-  runtime/src/program_transform.cpp
-  runtime/kernels/constrain.cpp
-  runtime/kernels/eltwise_expr.cpp
-  runtime/kernels/mixture.cpp
-  runtime/kernels/message.cpp
-  runtime/kernels/rng.cpp
-  runtime/src/builtin_registry.cpp
-  runtime/src/density_registry.cpp
-  runtime/src/function_registry.cpp
-  runtime/src/nuts.cpp
+  runtime/kernels/unity_constrain.cpp
+  runtime/src/unity_samplers.cpp
   runtime/src/walnuts.cpp
-  runtime/src/diagnose.cpp
-  runtime/src/estimate.cpp
   runtime/src/pathfinder.cpp
-  runtime/src/algorithms.cpp
-  runtime/src/pathfinder_service.cpp
-  runtime/src/mir_reader.cpp
-  runtime/src/mir_vectorize.cpp
-  runtime/src/mir_decode.cpp
-  runtime/src/large_stack.cpp
-  runtime/src/portable_mir_reader.cpp
-  runtime/src/mir_tuples.cpp
-  runtime/src/lower.cpp
-  runtime/src/lower_direct.cpp
-  runtime/src/lower_host.cpp
-  runtime/src/lower_solver_hooks.cpp
-  runtime/src/whiten.cpp
-  runtime/src/sparse_factor.cpp
-  runtime/src/laplace.cpp
-  runtime/src/reduce_sum.cpp
-  runtime/src/parfor_loop.cpp
-  runtime/src/stanlir_parfor.cpp
-  runtime/src/row_kernel.cpp
-  runtime/src/blas_threads.cpp
-  runtime/src/dense_blas.cpp
-  runtime/src/init_interp.cpp
-  runtime/src/unconstrain.cpp
-  runtime/src/rng_draw.cpp
-  runtime/src/message_sink.cpp
-  runtime/src/executor_pool.cpp
-  runtime/src/data.cpp
-  runtime/src/data_var_context.cpp)
+  runtime/src/laplace.cpp)
 # On Linux x86-64 GCC, align the loops of the elementwise and matrix kernels to
 # 32 bytes. Their hot loops are short (a copy, scale or add of 20 to 30 bytes in
 # add_diag and mul), and how fast they run depended on where the linker put
@@ -583,7 +543,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
     # default.
     set(_aligned ${STANLI_MATRIX_KERNEL_SOURCES})
     list(FILTER _aligned EXCLUDE REGEX "matrix_solve")
-    set_property(SOURCE runtime/kernels/elementwise.cpp ${_aligned}
+    set_property(SOURCE ${_aligned}
                  APPEND PROPERTY COMPILE_OPTIONS -falign-loops=32)
   endif()
 endif()
@@ -591,28 +551,17 @@ endif()
 # live in their own object library so pure IR unit tests and StanLIR-only
 # rebuilds do not compile heavy Stan Math kernel translation units.
 set(STANLI_IR_SOURCES
-  runtime/src/block_spans.cpp
+  runtime/src/unity_stanlir_build.cpp
+  runtime/src/unity_stanlir_core.cpp
+  runtime/src/unity_stanlir_run.cpp
+  runtime/src/stanlir_ad.cpp
+  runtime/src/stanlir_passes.cpp
+  runtime/src/stanlir_interp.cpp
+  runtime/src/stanlir_runner.cpp
   runtime/src/stanlir_builder.cpp
   runtime/src/stanlir_stage.cpp
-  runtime/src/stanlir_verify.cpp
-  runtime/src/stanlir_core.cpp
-  runtime/src/stanlir_ad.cpp
-  runtime/src/stanlir_block_plan.cpp
-  runtime/src/stanlir_interp.cpp
-  runtime/src/stanlir_passes.cpp
-  runtime/src/stanlir_pipeline.cpp
-  runtime/src/stanlir_loop_tables.cpp
-  runtime/src/stanlir_stdlib_inline.cpp
-  runtime/src/stanlir_small_matrix.cpp
-  runtime/src/stanlir_lower_mir.cpp
-  runtime/src/stdlib_mir.cpp
-  runtime/src/stanlir_runner.cpp
   runtime/src/stanlir_jit_runner.cpp
-  runtime/src/stanlir_fuse_glm.cpp
-  runtime/src/stanlir_sparse_mv.cpp
-  runtime/src/stanlir_reroll.cpp
-  runtime/src/stanlir_profile.cpp
-  runtime/src/stanlir_unique_row.cpp)
+  runtime/src/stanlir_profile.cpp)
 # The C++ JIT (runtime/src/jit_microjit.hpp): a StanLIR frontend in plain
 # C++17 over libs/microjit, which generates ARM64 or x86-64 code and needs
 # no Rust toolchain. JitRunner uses it instead of the Cranelift crate when
@@ -639,11 +588,9 @@ else()
   set_source_files_properties(${STANLI_IR_SOURCES}
     PROPERTIES COMPILE_OPTIONS "-Werror=switch")
   set_source_files_properties(
+    runtime/src/unity_stanlir_core.cpp
     runtime/src/stanlir_stage.cpp
-    runtime/src/stanlir_verify.cpp
-    runtime/src/stanlir_core.cpp
     runtime/src/stanlir_profile.cpp
-    runtime/src/stanlir_reroll.cpp
     PROPERTIES COMPILE_OPTIONS "-Werror=switch;-Werror=switch-enum")
 endif()
 if(EMSCRIPTEN)
@@ -655,30 +602,16 @@ if(EMSCRIPTEN)
   set_property(SOURCE
     runtime/src/stanlir_ad.cpp
     runtime/src/stanlir_passes.cpp
-    runtime/src/stanlir_lower_mir.cpp
-    runtime/src/stanlir_stdlib_inline.cpp
-    runtime/src/stanlir_small_matrix.cpp
-    runtime/src/stanlir_block_plan.cpp
     runtime/src/jit_microjit.cpp
     runtime/src/jit_microjit_ops.cpp
     runtime/src/jit_microjit_vec.cpp
     runtime/src/jit_microjit_block.cpp
-    runtime/src/stanlir_verify.cpp
-    runtime/src/stanlir_pipeline.cpp
-    runtime/src/stanlir_fuse_glm.cpp
-    runtime/src/stanlir_reroll.cpp
-    runtime/src/stanlir_stage.cpp
-    runtime/src/stanlir_core.cpp
-    runtime/src/stanlir_builder.cpp
     runtime/src/stanlir_interp.cpp
-    runtime/src/lower.cpp
-    runtime/src/lower_direct.cpp
-    runtime/src/mir_reader.cpp
-    runtime/src/mir_vectorize.cpp
-    runtime/src/mir_decode.cpp
-    runtime/src/portable_mir_reader.cpp
-    runtime/src/mir_interp.cpp
-    runtime/src/init_interp.cpp
+    runtime/src/unity_stanlir_build.cpp
+    runtime/src/unity_stanlir_core.cpp
+    runtime/src/unity_mir.cpp
+    runtime/src/stanlir_builder.cpp
+    runtime/src/stanlir_stage.cpp
     APPEND PROPERTY COMPILE_OPTIONS -Oz)
 endif()
 if(NOT EMSCRIPTEN)
@@ -1888,7 +1821,10 @@ stanli_embed_stanc(test_stanlir_lower)
 # The end-to-end cases compare whole models with Stan Math.
 stanli_embed_stanc(test_stanlir_small_matrix)
 # Pure StanLIR IR unit test: links stanli_ir without heavy Stan Math kernels,
-# SUNDIALS, MIR fixtures or the Stan Math test PCH.
+# SUNDIALS, MIR fixtures or the Stan Math test PCH. This is why
+# stanlir_stage.cpp and stanlir_builder.cpp, the two objects that it takes
+# from stanli_ir, are not in a unity bundle: the linker would take the whole
+# bundle, and the other sources in it need the rest of the runtime.
 add_executable(test_stanlir_stage tests/test_stanlir_stage.cpp)
 target_link_libraries(test_stanlir_stage PRIVATE stanli_ir)
 if(STANLI_FAST_TEST_TUS)

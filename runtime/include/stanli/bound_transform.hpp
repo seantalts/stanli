@@ -206,8 +206,13 @@ inline double masked_sum(const double* x, const double* bound, int64_t n,
 //   lp += x.val().sum() (here pairwise).
 // The matrix-bound overload differs only in reading the bound per element, and
 // in giving the bound its own adjoint lane instead of the sum of all of them.
+//
+// These and the lower_ and upper_ wrappers below are forced inline.
+// constrain.cpp and program_transform.cpp compile as one translation unit
+// (unity_constrain.cpp), and there GCC called them out of line. That made
+// models with a lower-bounded scalar up to 9% slower on x86-64.
 template <bool IsLower>
-inline void one_sided_forward(const Args& c) {
+[[gnu::always_inline]] inline void one_sided_forward(const Args& c) {
   constexpr double kInf = IsLower ? kNegInf : kPosInf;
   const int64_t n = c.n;
   if (n == 0) {  // what the loops and the sums below give for no elements
@@ -245,7 +250,8 @@ inline void one_sided_forward(const Args& c) {
 }
 
 template <bool IsLower>
-inline void one_sided_backward(const Args& c, const Adjoints& d) {
+[[gnu::always_inline]] inline void one_sided_backward(const Args& c,
+                                                      const Adjoints& d) {
   constexpr double kInf = IsLower ? kNegInf : kPosInf;
   const int64_t n = c.n;
   const double* exp_x = c.scratch;
@@ -283,12 +289,18 @@ inline void one_sided_backward(const Args& c, const Adjoints& d) {
   add_bound_adj(d.a, b, dout, n);
 }
 
-inline void lower_forward(const Args& c) { one_sided_forward<true>(c); }
-inline void lower_backward(const Args& c, const Adjoints& d) {
+[[gnu::always_inline]] inline void lower_forward(const Args& c) {
+  one_sided_forward<true>(c);
+}
+[[gnu::always_inline]] inline void lower_backward(const Args& c,
+                                                  const Adjoints& d) {
   one_sided_backward<true>(c, d);
 }
-inline void upper_forward(const Args& c) { one_sided_forward<false>(c); }
-inline void upper_backward(const Args& c, const Adjoints& d) {
+[[gnu::always_inline]] inline void upper_forward(const Args& c) {
+  one_sided_forward<false>(c);
+}
+[[gnu::always_inline]] inline void upper_backward(const Args& c,
+                                                  const Adjoints& d) {
   one_sided_backward<false>(c, d);
 }
 

@@ -5,6 +5,8 @@
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_unique_row.hpp>
 
+#include "stanlir_passes_internal.hpp"
+
 #include <stan/math/prim/fun/binomial_coefficient_log.hpp>
 #include <stan/math/prim/fun/lgamma.hpp>
 
@@ -20,12 +22,6 @@ namespace stanli {
 namespace ir {
 
 namespace {
-
-uint64_t bits_of(double x) {
-  uint64_t b;
-  std::memcpy(&b, &x, sizeof b);
-  return b;
-}
 
 uint64_t mix(uint64_t h) {
   h ^= h >> 30;
@@ -49,7 +45,7 @@ std::optional<RowGroups> group_rows(const std::vector<const double*>& cols,
   std::vector<int32_t> slot(cap, -1);
   for (int64_t n = 0; n < n_rows; ++n) {
     uint64_t h = 0x9e3779b97f4a7c15ULL;
-    for (const double* c : cols) h = mix(h ^ bits_of(c[n]));
+    for (const double* c : cols) h = mix(h ^ pass_detail::bits_of(c[n]));
     for (size_t at = h & (cap - 1);; at = (at + 1) & (cap - 1)) {
       const int32_t s = slot[at];
       if (s < 0) {
@@ -62,7 +58,8 @@ std::optional<RowGroups> group_rows(const std::vector<const double*>& cols,
       const int64_t r = g.first[(size_t)s];
       bool same = true;
       for (size_t k = 0; same && k < cols.size(); ++k)
-        same = bits_of(cols[k][n]) == bits_of(cols[k][r]);
+        same = pass_detail::bits_of(cols[k][n]) ==
+               pass_detail::bits_of(cols[k][r]);
       if (same) {
         g.group_of[(size_t)n] = s;
         break;
