@@ -1,0 +1,8 @@
+; Exports of stanli.dll on Windows. R's winshlib.mk links with this file when
+; it exists; otherwise it exports every global symbol that nm finds in the
+; objects. R finds the routines through R_init_stanli's registration, so that
+; is all the DLL exports. This matches Linux and macOS, where the runtime that
+; the CRAN package compiles in is built with hidden visibility.
+LIBRARY stanli.dll
+EXPORTS
+ R_init_stanli
