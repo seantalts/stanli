@@ -63,6 +63,7 @@ using Env = std::map<int64_t, Ent>;
 
 class Emitter {
   friend struct BlockGen;
+  friend struct VecGen;
 
  public:
   Emitter(const Module& m, uint32_t fn_idx, Code& code, Stats& st,
@@ -330,6 +331,7 @@ class Emitter {
   int64_t native_limit_ = -1, native_count_ = 0;
   bool no_block_ = false, list_ops_ = false, why_ = false;
   bool poison_bank_ = false;
+  bool count_fb_ = false;
 };
 
 }  // namespace cppjit

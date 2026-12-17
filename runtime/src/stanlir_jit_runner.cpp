@@ -794,7 +794,7 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
                        .count();
     if (policy.stats)
       emit_diagnostic(
-          "cppjit: " + label +
+          "cppjit: " + label + " target=" + c.stats.target +
           " native_ops=" + std::to_string(c.stats.ops_native) +
           " fallback_ops=" + std::to_string(c.stats.ops_fallback) +
           " kernel_calls=" + std::to_string(c.stats.kernel_calls) +

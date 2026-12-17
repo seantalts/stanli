@@ -74,6 +74,7 @@ struct Stats {
   uint64_t code_bytes = 0;
   double compile_us = 0;
   std::string fallback_kinds;  // "Kind.sub xN,..." of the fallback ops
+  std::string target;          // the microjit target and lanes: "x64-avx2/W4"
 };
 
 // One kernel call (CallKernel Forward/ForwardSaveScratch/BackwardPop/
@@ -126,6 +127,12 @@ struct FallbackSlot {
   const Module* m = nullptr;
   uint32_t fn = 0;
   uint32_t op = 0;
+  // STANLI_CPP_JIT_COUNT (debug switch): how often the slot ran, and its
+  // label ("Kind.sub" with "@loop" inside a loop); Code's destructor prints
+  // the counts.
+  bool count = false;
+  mutable std::atomic<uint64_t> calls{0};
+  std::string label;
   // The key of this slot's prepared op in each frame's FrameOpCache:
   // unique in the process, so that a later slot at the same address never
   // finds this one's op.

@@ -84,6 +84,13 @@ mj::Target pick_target() {
 }  // namespace
 
 Code::~Code() {
+#ifndef STANLI_NO_STDIO
+  for (const auto& s : slots)
+    if (s->count)
+      std::fprintf(stderr, "cppjit-fbcount: %s op=%u calls=%llu\n",
+                   s->label.c_str(), s->op,
+                   (unsigned long long)s->calls.load());
+#endif
   for (auto& e : installs)
     for (auto& f : e->fn) mj::release(f);
 }
@@ -146,6 +153,8 @@ Compiled compile(const Module& m,
     code->skip = skip;
     const stanli_jit_frame_offsets fo = make_frame_offsets();
     std::string kinds;
+    c.stats.target =
+        std::string(target.name()) + "/W" + std::to_string(target.f64_lanes());
     const bool dump = debug_env("STANLI_CPP_JIT_DUMP_IR") != nullptr;
     for (int e = 0; e < STANLI_SLR1_ENTRY_COUNT; ++e) {
       if (want[e] == kNone) continue;
@@ -242,6 +251,7 @@ Emitter::Emitter(const Module& m, uint32_t fn_idx, Code& code, Stats& st,
   poison_bank_ = debug_env("STANLI_CPP_JIT_POISON_BANK") != nullptr;
   list_ops_ = debug_env("STANLI_CPP_JIT_LIST") != nullptr;
   why_ = debug_env("STANLI_CPP_JIT_WHY") != nullptr;
+  count_fb_ = debug_env("STANLI_CPP_JIT_COUNT") != nullptr;
   fn_consts_ = collect_fn_consts(m, fn_);
 }
 
@@ -585,6 +595,11 @@ void Emitter::fallback(OpId oi, const Op& op, int depth, bool count) {
                            code_.source.size()};
   slot->fn = fn_idx_;
   slot->op = oi.v;
+  if (count_fb_) {
+    slot->count = true;
+    slot->label = std::string(kind_name(op.kind)) + "." +
+                  std::to_string(op.sub) + (depth > 0 ? "@loop" : "");
+  }
   const Value rc = call_helper((const void*)&h_fallback,
                                Sig{Type::I32, {Type::I64, Type::I64}},
                                {F_, ptr(slot.get())});

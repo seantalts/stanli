@@ -1,12 +1,1109 @@
 // The C++ JIT's lowering of ops on vectors of any length (see
-// jit_microjit_emit.hpp).
+// jit_microjit_emit.hpp): gathers, scatters, copies, casts, the tape's bit
+// and trip stacks, and the adjoint modes over vectors. Each op runs as
+// counted loops over vals or adj memory that do the interpreter's
+// operations in its order, so the bits match. Where elements are
+// independent (a copy, or c[n] += s[n] between arrays that do not
+// overlap), the loop moves W elements per step; each lane does the scalar
+// operation. An index out of range branches to the op's slow path, which
+// runs the op through the interpreter to raise the same error.
 #include "jit_microjit_emit.hpp"
+
+#include <climits>
+#include <cmath>
+#include <functional>
+#include <memory>
+#include <vector>
 
 namespace stanli {
 namespace ir {
 namespace cppjit {
 
-bool Emitter::lower_vec(OpId, const Op&, int) { return false; }
+using mj::Cond;
+using mj::Type;
+using mj::Value;
+using Sig = mj::Sig;
+
+namespace {
+const Sig kSigFrameSlot{Type::I32, {Type::I64, Type::I64}};
+bool overlap(int64_t a0, int64_t alen, int64_t b0, int64_t blen) {
+  return a0 < b0 + blen && b0 < a0 + alen;
+}
+}  // namespace
+
+struct VecGen {
+  Emitter& e;
+  mj::Builder& b() { return e.b(); }
+  Value ci(int64_t x) { return e.ci(x); }
+
+  Value vaddr(int64_t slot) { return b().add(e.V_, ci(slot * 8)); }
+  Value aaddr(int64_t cell) { return b().add(e.A_, ci(cell * 8)); }
+  // base + i * 8 (i an i64 element index).
+  Value at(Value base, Value i) { return b().add(base, b().shl(i, ci(3))); }
+
+  // Memory holds every element of v (vals) from here on (a scalar that
+  // only the environment holds is stored).
+  void in_mem(ValueId v) { e.flush_range(e.voff(v), e.voff(v) + e.L(v)); }
+  void wrote(ValueId y) { e.forget_value(y); }
+  void wrote_adj() { e.last_adj_ = Emitter::LastAdj{}; }
+
+  // body(k) for k = 0 .. n-1 (n - 1 .. 0 when reverse), with `carry`
+  // values passed from trip to trip; returns them after the last trip.
+  std::vector<Value> loop(
+      Value n, std::vector<Value> carry,
+      const std::function<void(Value k, std::vector<Value>& c)>& body,
+      bool reverse = false) {
+    std::vector<Type> types{Type::I64};
+    for (Value c : carry) types.push_back(b().type(c));
+    const mj::Block head = e.block(types), bb = e.block(),
+                    done = e.block(types);
+    std::vector<Value> args{reverse ? b().sub(n, ci(1)) : ci(0)};
+    args.insert(args.end(), carry.begin(), carry.end());
+    b().br(head, args);
+    b().set_block(head);
+    const Value k = b().param(head, 0);
+    std::vector<Value> cur;
+    for (size_t q = 0; q < carry.size(); ++q)
+      cur.push_back(b().param(head, (int)q + 1));
+    std::vector<Value> out_args{k};
+    out_args.insert(out_args.end(), cur.begin(), cur.end());
+    const Value go =
+        reverse ? b().cmp(Cond::Ge, k, ci(0)) : b().cmp(Cond::Lt, k, n);
+    b().br_cond(go, bb, {}, done, out_args);
+    b().set_block(bb);
+    std::vector<Value> c = cur;
+    body(k, c);
+    std::vector<Value> back{reverse ? b().sub(k, ci(1)) : b().add(k, ci(1))};
+    back.insert(back.end(), c.begin(), c.end());
+    b().br(head, back);
+    b().set_block(done);
+    std::vector<Value> res;
+    for (size_t q = 0; q < carry.size(); ++q)
+      res.push_back(b().param(done, (int)q + 1));
+    return res;
+  }
+  void loop(int64_t n, const std::function<void(Value k)>& body,
+            bool reverse = false) {
+    if (n <= 0) return;
+    loop(ci(n), {}, [&](Value k, std::vector<Value>&) { body(k); }, reverse);
+  }
+
+  // dst[k] = src[k] (copy) or dst[k] += src[k] for k < n, where dst and
+  // src do not overlap (or are the same for a copy, which then does
+  // nothing): W elements a step, then the rest one at a time.
+  void add_or_copy(Value dst, Value src, int64_t n, bool copy) {
+    const int W = e.W_;
+    const int64_t nv = n / W;
+    if (nv >= 2) {
+      loop(nv, [&](Value k) {
+        const Value off = b().shl(k, ci(3 + (W == 4 ? 2 : 1)));
+        const Value s = b().load(Type::F64V, b().add(src, off));
+        const Value d = b().add(dst, off);
+        b().store(copy ? s : b().add(b().load(Type::F64V, d), s), d);
+      });
+    } else if (nv == 1) {
+      const Value s = b().load(Type::F64V, src);
+      b().store(copy ? s : b().add(b().load(Type::F64V, dst), s), dst);
+    }
+    for (int64_t k = nv * W; k < n; ++k) {
+      const int32_t d = (int32_t)(k * 8);
+      const Value s = b().load(Type::F64, src, d);
+      b().store(copy ? s : b().add(b().load(Type::F64, dst, d), s), dst, d);
+    }
+  }
+  // dst[k] = x (fill) or dst[k] += x for k < n.
+  void bcast(Value dst, Value x, int64_t n, bool fill) {
+    const int W = e.W_;
+    const int64_t nv = n / W;
+    if (nv >= 1) {
+      const Value xv = b().splat(x);
+      loop(nv, [&](Value k) {
+        const Value d = b().add(dst, b().shl(k, ci(3 + (W == 4 ? 2 : 1))));
+        b().store(fill ? xv : b().add(b().load(Type::F64V, d), xv), d);
+      });
+    }
+    for (int64_t k = nv * W; k < n; ++k) {
+      const int32_t d = (int32_t)(k * 8);
+      b().store(fill ? x : b().add(b().load(Type::F64, dst, d), x), dst, d);
+    }
+  }
+
+  // The interpreter's checked_index of raw (f64) into `size` elements: the
+  // i64 index, after a branch to `slow` when it would throw.
+  Value checked(Value raw, int64_t size, mj::Block slow) {
+    const Value x = b().f64_to_i64(raw);
+    const Value bad = b().bor(b().cmp(Cond::Ne, b().i64_to_f64(x), raw),
+                              b().cmp(Cond::Uge, x, ci(size)));
+    const mj::Block cont = e.block();
+    b().br_cond(bad, slow, {}, cont, {});
+    b().set_block(cont);
+    return x;
+  }
+  // run_start: the start of a run of n elements of `size`, checked as the
+  // interpreter checks it (the start, then the end).
+  Value run_start(ValueId idx, int64_t size, int64_t n, mj::Block slow) {
+    const Value s = e.index_of(idx, size, slow);
+    const Value bad = b().cmp(Cond::Gt, ci(n), b().sub(ci(size), s));
+    const mj::Block cont = e.block();
+    b().br_cond(bad, slow, {}, cont, {});
+    b().set_block(cont);
+    return s;
+  }
+
+  // --- ops ------------------------------------------------------------------
+
+  bool gather(OpId oi, const Op& op, int depth) {
+    if (op.n_in != 2 || op.n_out != 1) return false;
+    const ValueId x = e.in(op, 0), idx = e.in(op, 1), y = e.out(op);
+    const int64_t size = e.L(x), len = e.L(y);
+    if (size >= (1ll << 31) || len < 1) return false;
+    const bool run = (op.law & kGatherRun) != 0;
+    if (run) {
+      if (e.L(idx) != 1) return false;
+      // memcpy: y and the run must not overlap (they never do in practice).
+      if (overlap(e.voff(y), len, e.voff(x), size) && e.voff(y) != e.voff(x))
+        return false;
+    } else if (e.L(idx) < len) {
+      return false;
+    }
+    in_mem(x);
+    in_mem(idx);
+    e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
+      if (run) {
+        const Value s = run_start(idx, size, len, slow);
+        if (len == 1) {
+          e.put(y, 0, b().load_idx(Type::F64, vaddr(e.voff(x)), s, 3));
+          return;
+        }
+        e.flush_range(e.voff(y), e.voff(y) + len);
+        add_or_copy(vaddr(e.voff(y)), at(vaddr(e.voff(x)), s), len, true);
+        wrote(y);
+        return;
+      }
+      if (len == 1) {
+        const Value raw = e.L(idx) == 1 ? e.get(idx)
+                                        : b().load(Type::F64, e.V_,
+                                                   (int32_t)(e.voff(idx) * 8));
+        const Value i = checked(raw, size, slow);
+        e.put(y, 0, b().load_idx(Type::F64, vaddr(e.voff(x)), i, 3));
+        return;
+      }
+      const Value xb = vaddr(e.voff(x)), ib = vaddr(e.voff(idx)),
+                  yb = vaddr(e.voff(y));
+      e.forget_value(y);
+      loop(len, [&](Value k) {
+        const Value i = checked(b().load_idx(Type::F64, ib, k, 3), size, slow);
+        b().store_idx(b().load_idx(Type::F64, xb, i, 3), yb, k, 3);
+      });
+      wrote(y);
+    });
+    return true;
+  }
+
+  // Insert of a run without a saved old value (exec_insert): y = x, then
+  // y[start .. start + lv) = v at a checked start.
+  bool insert_run(OpId oi, const Op& op, int depth) {
+    if (!(op.law & kInsertRun) || (op.law & kInsertSaveOld) || op.n_in != 3 ||
+        op.n_out != 1)
+      return false;
+    const ValueId x = e.in(op, 0), idx = e.in(op, 1), v = e.in(op, 2),
+                  y = e.out(op);
+    const int64_t size = e.L(x), lv = e.L(v);
+    if (size >= (1ll << 31) || e.L(y) != size || e.L(idx) != 1 || lv < 1)
+      return false;
+    // The interpreter's memmove: a forward copy is the same unless v
+    // overlaps y.
+    if (overlap(e.voff(y), size, e.voff(v), lv)) return false;
+    if (e.voff(y) != e.voff(x) && overlap(e.voff(y), size, e.voff(x), size))
+      return false;
+    in_mem(x);
+    in_mem(v);
+    e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
+      const Value s = run_start(idx, size, lv, slow);
+      e.flush_range(e.voff(y), e.voff(y) + size);
+      if (e.voff(y) != e.voff(x))
+        add_or_copy(vaddr(e.voff(y)), vaddr(e.voff(x)), size, true);
+      if (lv == 1)
+        b().store_idx(e.get(v), vaddr(e.voff(y)), s, 3);
+      else
+        add_or_copy(at(vaddr(e.voff(y)), s), vaddr(e.voff(v)), lv, true);
+      wrote(y);
+    });
+    return true;
+  }
+
+  bool concat(const Op& op) {
+    if (op.n_out != 1) return false;
+    const ValueId y = e.out(op);
+    int64_t total = 0;
+    for (int k = 0; k < op.n_in; ++k) {
+      const ValueId x = e.in(op, k);
+      if (overlap(e.voff(y), e.L(y), e.voff(x), e.L(x))) return false;
+      total += e.L(x);
+    }
+    if (total > e.L(y)) return false;
+    int64_t at_ = 0;
+    for (int k = 0; k < op.n_in; ++k) {
+      const ValueId x = e.in(op, k);
+      for (int64_t q = 0; q < e.L(x) && e.L(x) <= 4; ++q)
+        e.put(y, at_ + q, e.get(x, q));
+      if (e.L(x) > 4) {
+        in_mem(x);
+        e.flush_range(e.voff(y) + at_, e.voff(y) + at_ + e.L(x));
+        e.forget_range(e.voff(y) + at_, e.voff(y) + at_ + e.L(x));
+        add_or_copy(vaddr(e.voff(y) + at_), vaddr(e.voff(x)), e.L(x), true);
+      }
+      at_ += e.L(x);
+    }
+    return true;
+  }
+
+  bool copy_like(const Op& op) {  // Reshape and Broadcast
+    const ValueId x = e.in(op, 0), y = e.out(op);
+    const int64_t n = e.L(y);
+    if (op.kind == OpKind::Broadcast) {
+      const Value s = e.get(x);
+      if (n <= 4) {
+        for (int64_t k = 0; k < n; ++k) e.put(y, k, s);
+        return true;
+      }
+      e.forget_value(y);
+      bcast(vaddr(e.voff(y)), s, n, true);
+      return true;
+    }
+    if (e.L(x) != n) return false;
+    if (e.voff(x) == e.voff(y)) return true;
+    if (overlap(e.voff(y), n, e.voff(x), n)) return false;
+    if (n <= 4) {
+      for (int64_t k = 0; k < n; ++k) e.put(y, k, e.get(x, k));
+      return true;
+    }
+    in_mem(x);
+    e.forget_value(y);
+    add_or_copy(vaddr(e.voff(y)), vaddr(e.voff(x)), n, true);
+    return true;
+  }
+
+  // A vector constant: the interpreter's ConstV copies it from the pool.
+  bool constant(const Op& op) {
+    if (op.n_out != 1) return false;
+    const ValueId y = e.out(op);
+    const int64_t n = e.L(y);
+    if (n < 2 || (uint64_t)op.aux + (uint64_t)n > e.m_.pool.size())
+      return false;
+    if (n <= 4) {
+      for (int64_t k = 0; k < n; ++k)
+        e.put(y, k, e.cf(e.m_.pool[op.aux + (size_t)k]));
+      return true;
+    }
+    e.forget_value(y);
+    add_or_copy(vaddr(e.voff(y)), e.ptr(e.m_.pool.data() + op.aux), n, true);
+    return true;
+  }
+
+  // ToI32 checks the range and truncates; ToI1 gives x != 0; ToF64 copies.
+  bool cast(OpId oi, const Op& op, int depth) {
+    const ValueId x = e.in(op, 0), y = e.out(op);
+    const int64_t len = e.L(y);
+    if (e.L(x) < len || len < 1) return false;
+    const CastOp c = (CastOp)op.sub;
+    if (c != CastOp::ToF64 && c != CastOp::ToI32 && c != CastOp::ToI1)
+      return false;
+    if (c == CastOp::ToI32 && len == 1) {
+      e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
+        const Value v = e.get(x);
+        // !(v >= INT_MIN && v <= INT_MAX), NaN included.
+        const Value ok = b().band(b().cmp(Cond::Ge, v, e.cf((double)INT_MIN)),
+                                  b().cmp(Cond::Le, v, e.cf((double)INT_MAX)));
+        const mj::Block cont = e.block();
+        b().br_cond(ok, cont, {}, slow, {});
+        b().set_block(cont);
+        e.put(y, 0, b().trunc(v), b().f64_to_i32(v), true);
+      });
+      return true;
+    }
+    if (len == 1) return false;  // the scalar lowering takes the others
+    if (e.voff(x) != e.voff(y) && overlap(e.voff(y), len, e.voff(x), len))
+      return false;
+    in_mem(x);
+    e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
+      e.flush_range(e.voff(y), e.voff(y) + len);
+      e.forget_value(y);
+      const Value xb = vaddr(e.voff(x)), yb = vaddr(e.voff(y));
+      loop(len, [&](Value k) {
+        const Value v = b().load_idx(Type::F64, xb, k, 3);
+        Value r = v;
+        if (c == CastOp::ToI32) {
+          const Value ok =
+              b().band(b().cmp(Cond::Ge, v, e.cf((double)INT_MIN)),
+                       b().cmp(Cond::Le, v, e.cf((double)INT_MAX)));
+          const mj::Block cont = e.block();
+          b().br_cond(ok, cont, {}, slow, {});
+          b().set_block(cont);
+          r = b().trunc(v);
+        } else if (c == CastOp::ToI1) {
+          r = b().i32_to_f64(b().cmp(Cond::Ne, v, e.cf(0.0)));
+        }
+        b().store_idx(r, yb, k, 3);
+      });
+      wrote(y);
+    });
+    return true;
+  }
+
+  bool adj_read(OpId oi, const Op& op, int depth) {
+    const ValueId v = e.in(op, 0), y = e.out(op);
+    if (!e.has_cell(v)) return false;
+    if (op.n_in == 1) {
+      if (e.L(v) < e.L(y)) return false;
+      e.forget_value(y);
+      add_or_copy(vaddr(e.voff(y)), aaddr(e.coff(v)), e.L(y), true);
+      return true;
+    }
+    if (op.n_in != 2 || e.L(y) != 1) return false;
+    const ValueId idx = e.in(op, 1);
+    if (!(e.m_.type(v).rank == 1 || e.L(idx) == 1)) return false;
+    const int64_t size = e.L(v);
+    if (size >= (1ll << 31)) return false;
+    e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
+      const Value i = e.index_of(idx, size, slow);
+      e.put(y, 0, b().load_idx(Type::F64, aaddr(e.coff(v)), i, 3));
+    });
+    return true;
+  }
+
+  // Long Whole, Assign, Slice and Lp: the interpreter's AdjWholeV,
+  // AdjWholeSum, AdjWholeBcast and AdjLpV loops.
+  bool adj_whole(const Op& op) {
+    const AdjMode mode = (AdjMode)op.sub;
+    const ValueId d = e.in(op, 0);
+    if (!e.has_cell(d)) return false;
+    const bool ow = (op.flags & kAdjOverwrite) != 0;
+    const int64_t ld = e.L(d);
+    const Value cb = aaddr(e.coff(d));
+    if (mode == AdjMode::Lp) {
+      bcast(cb, b().load(Type::F64, e.F_, (int32_t)e.fo_.lp_adj), ld, ow);
+      wrote_adj();
+      return true;
+    }
+    const ValueId s = e.in(op, 1);
+    if (mode == AdjMode::Slice) {
+      if (e.L(s) < (int64_t)op.aux + ld) return false;
+      in_mem(s);
+      add_or_copy(cb, vaddr(e.voff(s) + op.aux), ld, ow);
+      wrote_adj();
+      return true;
+    }
+    const int64_t ls = e.L(s);
+    if (mode == AdjMode::Assign || ld == ls) {
+      if (ls < ld) return false;
+      in_mem(s);
+      add_or_copy(cb, vaddr(e.voff(s)), ld, ow || mode == AdjMode::Assign);
+    } else if (ld == 1) {  // AdjWholeSum
+      in_mem(s);
+      const Value sb = vaddr(e.voff(s));
+      const Value a0 = ow ? e.cf(0.0) : b().load(Type::F64, cb);
+      const Value r = loop(ci(ls), {a0}, [&](Value k, std::vector<Value>& c) {
+        c[0] = b().add(c[0], b().load_idx(Type::F64, sb, k, 3));
+      })[0];
+      b().store(r, cb);
+    } else if (ls == 1) {  // AdjWholeBcast
+      bcast(cb, e.get(s), ld, ow);
+    } else {
+      return false;
+    }
+    wrote_adj();
+    return true;
+  }
+
+  // exec_adj_accum_cold's Scatter. Its running sum over equal consecutive
+  // indices adds in the same order as one add per element.
+  bool adj_scatter(OpId oi, const Op& op, int depth) {
+    if (op.n_in != 3) return false;
+    const ValueId d = e.in(op, 0), s = e.in(op, 1), idx = e.in(op, 2);
+    if (!e.has_cell(d)) return false;
+    const int64_t size = e.L(d), ls = e.L(s), n_idx = e.L(idx);
+    if (size >= (1ll << 31)) return false;
+    const bool run = (op.law & kGatherRun) != 0;
+    if (run && e.L(idx) != 1) return false;
+    if (!run && ls != 1 && ls < n_idx) return false;
+    in_mem(s);
+    in_mem(idx);
+    e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
+      const Value cb = aaddr(e.coff(d));
+      if (run) {
+        const Value st = run_start(idx, size, ls, slow);
+        if (ls == 1) {
+          const Value p = at(cb, st);
+          b().store(b().add(b().load(Type::F64, p), e.get(s)), p);
+        } else {
+          add_or_copy(at(cb, st), vaddr(e.voff(s)), ls, false);
+        }
+        wrote_adj();
+        return;
+      }
+      const Value sb = vaddr(e.voff(s));
+      const Value s0 = ls == 1 ? e.get(s) : Value{};
+      if (n_idx == 1) {
+        const Value raw = e.get(idx);
+        const Value i = checked(raw, size, slow);
+        const Value p = at(cb, i);
+        b().store(b().add(b().load(Type::F64, p), ls == 1 ? s0 : e.get(s)), p);
+        wrote_adj();
+        return;
+      }
+      const Value ib = vaddr(e.voff(idx));
+      loop(
+          n_idx,
+          [&](Value k) {
+            const Value i =
+                checked(b().load_idx(Type::F64, ib, k, 3), size, slow);
+            const Value x = ls == 1 ? s0 : b().load_idx(Type::F64, sb, k, 3);
+            const Value p = at(cb, i);
+            b().store(b().add(b().load(Type::F64, p), x), p);
+          },
+          (op.law & kDescending) != 0);
+      wrote_adj();
+    });
+    return true;
+  }
+
+  bool adj_select_route(const Op& op) {
+    const ValueId d = e.in(op, 0), c = e.in(op, 1), seed = e.in(op, 2);
+    if (!e.has_cell(d)) return false;
+    const int64_t lc = e.L(c), ld = e.L(d), len = e.L(seed);
+    if ((lc != 1 && lc < len) || (ld != 1 && ld < len) || len < 1) return false;
+    const bool want = op.aux != 0;
+    in_mem(c);
+    in_mem(seed);
+    const Value cb = aaddr(e.coff(d)), ccb = vaddr(e.voff(c)),
+                sb = vaddr(e.voff(seed));
+    const Value c0 = lc == 1 ? e.get(c) : Value{};
+    // A lane takes the seed when (c != 0) == want (NaN counts as nonzero).
+    const auto take = [&](Value cv) {
+      return b().cmp(want ? Cond::Ne : Cond::Eq, cv, e.cf(0.0));
+    };
+    if (len == 1) {
+      const Value cv = lc == 1 ? c0 : b().load(Type::F64, ccb);
+      const Value old = b().load(Type::F64, cb);
+      b().store(b().select(take(cv), b().add(old, e.get(seed)), old), cb);
+      wrote_adj();
+      return true;
+    }
+    if (ld == 1) {
+      // The cell changes only when some lane matches; the sum starts from
+      // it.
+      const Value a0 = b().load(Type::F64, cb);
+      const std::vector<Value> r =
+          loop(ci(len), {a0}, [&](Value k, std::vector<Value>& cc) {
+            const Value cv = lc == 1 ? c0 : b().load_idx(Type::F64, ccb, k, 3);
+            const Value sum = b().add(cc[0], b().load_idx(Type::F64, sb, k, 3));
+            cc[0] = b().select(take(cv), sum, cc[0]);
+          });
+      b().store(r[0], cb);
+      wrote_adj();
+      return true;
+    }
+    loop(len, [&](Value k) {
+      const Value cv = lc == 1 ? c0 : b().load_idx(Type::F64, ccb, k, 3);
+      const Value p = at(cb, k);
+      const Value old = b().load(Type::F64, p);
+      const Value sum = b().add(old, b().load_idx(Type::F64, sb, k, 3));
+      b().store(b().select(take(cv), sum, old), p);
+    });
+    wrote_adj();
+    return true;
+  }
+
+  void call_rule(std::unique_ptr<AdjRuleSlot> r, const void* fn, bool checked) {
+    const Value rc = e.call_helper(
+        fn, checked ? kSigFrameSlot : Sig{Type::Void, {Type::I64, Type::I64}},
+        {e.F_, e.ptr(r.get())});
+    e.code_.adj_rules.push_back(std::move(r));
+    if (checked) e.check_rc(rc);
+  }
+  static std::unique_ptr<AdjRuleSlot> blank_rule() {
+    auto r = std::make_unique<AdjRuleSlot>();
+    *r = AdjRuleSlot{};
+    r->ca = r->cb = r->cc = r->ea = r->eb = r->ec = -1;
+    r->vc = 0;
+    return r;
+  }
+
+  // The interpreter's AdjUnaryV (vm_adj_unary_v), for len != 1.
+  bool adj_unary_rule(const Op& op) {
+    const ValueId d = e.in(op, 0), x = e.in(op, 1), y = e.in(op, 2),
+                  s = e.in(op, 3);
+    if (!e.has_cell(d) || e.L(s) == 1) return false;
+    auto r = blank_rule();
+    r->ca = e.coff(d);
+    r->va = e.voff(x);
+    r->vy = e.voff(y);
+    r->vseed = e.voff(s);
+    r->len = e.L(s);
+    r->op_aux = op.aux;
+    r->ow = (op.flags & kAdjOverwrite) ? 1 : 0;
+    call_rule(std::move(r), adj_unary_v_fn(op.aux), true);
+    return true;
+  }
+
+  // The interpreter's AdjBinGen (vm_adj_bin_gen): every BinaryRule but a
+  // scalar Add, Sub or Mul.
+  bool adj_binary_rule(const Op& op) {
+    const ValueId da = e.in(op, 0), db = e.in(op, 1), va = e.in(op, 2),
+                  vb = e.in(op, 3), y = e.in(op, 4), s = e.in(op, 5);
+    const bool act_a = (op.aux >> 16) & 1u, act_b = (op.aux >> 17) & 1u;
+    if ((act_a && !e.has_cell(da)) || (act_b && !e.has_cell(db))) return false;
+    const BinaryOp bo = (BinaryOp)(op.aux & 0xFFFFu);
+    if (e.L(s) == 1 &&
+        (bo == BinaryOp::Add || bo == BinaryOp::Sub || bo == BinaryOp::Mul))
+      return false;
+    auto r = blank_rule();
+    if (act_a) r->ca = e.coff(da);
+    if (act_b) r->cb = e.coff(db);
+    r->va = e.voff(va);
+    r->vb = e.voff(vb);
+    r->vy = e.voff(y);
+    r->vseed = e.voff(s);
+    r->len = e.L(s);
+    r->op_aux = (uint32_t)bo;
+    r->law = op.law;
+    r->sa = e.L(va) == 1 ? 0 : 1;
+    r->sb = e.L(vb) == 1 ? 0 : 1;
+    r->ow = (op.flags & kAdjOverwrite) ? 1 : 0;
+    call_rule(std::move(r), adj_bin_v_fn((uint32_t)bo), true);
+    return true;
+  }
+
+  // The interpreter's AdjFmaRule (vm_adj_fma_rule): a TernaryRule that is
+  // not LogMix.
+  bool adj_fma_rule(const Op& op) {
+    if ((TernaryOp)(op.aux & 0xFFFFu) == TernaryOp::LogMix) return false;
+    const ValueId da = e.in(op, 0), db = e.in(op, 1), dc = e.in(op, 2);
+    const ValueId va = e.in(op, 3), vb = e.in(op, 4), vc = e.in(op, 5),
+                  s = e.in(op, 7);
+    const bool act_a = (op.aux >> 16) & 1u, act_b = (op.aux >> 17) & 1u,
+               act_c = (op.aux >> 18) & 1u;
+    if ((act_a && !e.has_cell(da)) || (act_b && !e.has_cell(db)) ||
+        (act_c && !e.has_cell(dc)))
+      return false;
+    auto r = blank_rule();
+    if (act_a) r->ca = e.coff(da);
+    if (act_b) r->cb = e.coff(db);
+    if (act_c) r->cc = e.coff(dc);
+    r->va = e.voff(va);
+    r->vb = e.voff(vb);
+    r->vseed = e.voff(s);
+    r->len = e.L(s);
+    r->sa = e.L(va) == 1 ? 0 : 1;
+    r->sb = e.L(vb) == 1 ? 0 : 1;
+    r->sc = e.L(vc) == 1 ? 0 : 1;
+    r->ow = (op.flags & kAdjOverwrite) ? 1 : 0;
+    r->neg_p = (op.aux & kRuleNegProduct) ? 1 : 0;
+    r->neg_c = (op.aux & kRuleNegAddend) ? 1 : 0;
+    call_rule(std::move(r), (const void*)&h_adj_fma_v, false);
+    return true;
+  }
+
+  // A compensated TernaryRule that is not LogMix, on three distinct cells:
+  // the interpreter's AdjFmaFold (vm_adj_fma_fold).
+  bool adj_fma_fold(const Op& op) {
+    if ((AdjMode)op.sub != AdjMode::TernaryRule ||
+        (TernaryOp)(op.aux & 0xFFFFu) == TernaryOp::LogMix)
+      return false;
+    const ValueId da = e.in(op, 0), db = e.in(op, 1), dc = e.in(op, 2);
+    const ValueId va = e.in(op, 3), vb = e.in(op, 4), vc = e.in(op, 5),
+                  s = e.in(op, 7);
+    const bool act_a = (op.aux >> 16) & 1u, act_b = (op.aux >> 17) & 1u,
+               act_c = (op.aux >> 18) & 1u;
+    if ((act_a && !e.has_cell(da)) || (act_b && !e.has_cell(db)) ||
+        (act_c && !e.has_cell(dc)))
+      return false;
+    auto r = blank_rule();
+    const auto cell = [&](bool act, ValueId d, int64_t& c, int64_t& ce) {
+      if (!act) return;
+      c = e.coff(d);
+      const int64_t eb = e.comp_off(d);  // bytes, or -1
+      ce = eb < 0 ? -1 : eb / 8;
+    };
+    cell(act_a, da, r->ca, r->ea);
+    cell(act_b, db, r->cb, r->eb);
+    cell(act_c, dc, r->cc, r->ec);
+    const bool distinct = (r->ca < 0 || (r->ca != r->cb && r->ca != r->cc)) &&
+                          (r->cb < 0 || r->cb != r->cc);
+    if (!distinct) return false;
+    r->va = e.voff(va);
+    r->vb = e.voff(vb);
+    r->vseed = e.voff(s);
+    r->len = e.L(s);
+    r->sa = e.L(va) == 1 ? 0 : 1;
+    r->sb = e.L(vb) == 1 ? 0 : 1;
+    r->sc = e.L(vc) == 1 ? 0 : 1;
+    r->neg_p = (op.aux & kRuleNegProduct) ? 1 : 0;
+    r->neg_c = (op.aux & kRuleNegAddend) ? 1 : 0;
+    call_rule(std::move(r), (const void*)&h_adj_fma_fold, false);
+    return true;
+  }
+
+  // fold_add(cell[i], x, comp[i]) when the cell has a compensation cell,
+  // else cell[i] += x (cb, eb: the cell and compensation bases).
+  void fold_at(Value cb, Value eb, Value i, Value x) {
+    const Value p = at(cb, i);
+    if (!eb.valid()) {
+      b().store(b().add(b().load(Type::F64, p), x), p);
+      return;
+    }
+    const Value q = at(eb, i);
+    Value c = b().load(Type::F64, p), ee = b().load(Type::F64, q);
+    e.fold_add(c, ee, x);
+    b().store(c, p);
+    b().store(ee, q);
+  }
+
+  // A compensated InsertPull with one scalar index into a scalar cell:
+  // fold_add(c, cx[at], e), then cx[at] = 0 (the interpreter's fold_each).
+  bool adj_fold_pull(OpId oi, const Op& op, int depth) {
+    const ValueId d = e.in(op, 0), xp = e.in(op, 1);
+    if (!e.has_cell(d) || !e.has_cell(xp) || op.n_in != 3 ||
+        (op.law & kInsertRun) || e.L(d) != 1)
+      return false;
+    const ValueId idx = e.in(op, 2);
+    if (e.m_.type(idx).rank >= 1 || e.L(idx) != 1) return false;
+    const int64_t size = e.L(xp);
+    if (size >= (1ll << 31)) return false;
+    const int64_t eoff = e.comp_off(d);  // bytes, or -1
+    e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
+      const Value i = e.index_of(idx, size, slow);
+      const Value px = at(aaddr(e.coff(xp)), i);
+      const Value x = b().load(Type::F64, px);
+      fold_at(aaddr(e.coff(d)), eoff >= 0 ? b().add(e.A_, ci(eoff)) : Value{},
+              ci(0), x);
+      b().store(e.cf(0.0), px);
+      wrote_adj();
+    });
+    return true;
+  }
+
+  // A compensated UnaryRule: t = -0.0 + pullback, folded into its cell.
+  bool adj_fold_unary(const Op& op) {
+    const ValueId d = e.in(op, 0), x = e.in(op, 1), y = e.in(op, 2),
+                  s = e.in(op, 3);
+    if (!e.has_cell(d) || (op.flags & kAdjOverwrite)) return false;
+    const int64_t ld = e.L(d), ls = e.L(s);
+    if (ls < 1 || (ld != 1 && ld != ls) || e.L(x) != ls || e.L(y) != ls)
+      return false;
+    auto r = blank_rule();
+    r->ca = e.coff(d);
+    const int64_t eb = e.comp_off(d);
+    r->ea = eb < 0 ? -1 : eb / 8;
+    r->va = e.voff(x);
+    r->vy = e.voff(y);
+    r->vseed = e.voff(s);
+    r->len = ls;
+    r->sa = ld == 1 ? 0 : 1;
+    r->op_aux = op.aux;
+    call_rule(std::move(r), (const void*)&h_adj_unary_fold, true);
+    return true;
+  }
+
+  // Compensated Whole, Slice and 1-D Index: fold_each's fold_add per term
+  // (a plain add where the cell has no compensation cell).
+  bool adj_fold(OpId oi, const Op& op, int depth) {
+    const AdjMode mode = (AdjMode)op.sub;
+    if (mode == AdjMode::InsertPull) return adj_fold_pull(oi, op, depth);
+    if (mode == AdjMode::UnaryRule) return adj_fold_unary(op);
+    if (mode != AdjMode::Whole && mode != AdjMode::Slice &&
+        mode != AdjMode::Index)
+      return false;
+    const ValueId d = e.in(op, 0), s = e.in(op, 1);
+    if (!e.has_cell(d)) return false;
+    const int64_t eoff = e.comp_off(d);  // bytes, or -1
+    const int64_t ld = e.L(d), ls = e.L(s);
+    const auto ebase = [&]() {
+      return eoff >= 0 ? b().add(e.A_, ci(eoff)) : Value{};
+    };
+    if (mode == AdjMode::Index) {
+      if (op.n_in != 3 || ls != 1) return false;
+      const ValueId idx = e.in(op, 2);
+      if (!(e.m_.type(d).rank == 1 || e.L(idx) == 1)) return false;
+      if (ld >= (1ll << 31)) return false;
+      e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
+        const Value i = e.index_of(idx, ld, slow);
+        fold_at(aaddr(e.coff(d)), ebase(), i, e.get(s));
+        wrote_adj();
+      });
+      return true;
+    }
+    // Whole (ld == ls, ld == 1 or ls == 1) and Slice: one fold per term.
+    int64_t n = 0, s_off = e.voff(s);
+    bool c_steps = true, s_steps = true;
+    if (mode == AdjMode::Slice) {
+      if (ls < (int64_t)op.aux + ld) return false;
+      n = ld;
+      s_off += op.aux;
+    } else if (ld == ls) {
+      n = ld;
+    } else if (ld == 1) {
+      n = ls;
+      c_steps = false;
+    } else if (ls == 1) {
+      n = ld;
+      s_steps = false;
+    } else {
+      return false;
+    }
+    if (n < 1) return true;
+    const Value s0 = s_steps ? Value{} : e.get(s);
+    in_mem(s);
+    const Value cb = aaddr(e.coff(d)), eb = ebase(), sb = vaddr(s_off);
+    if (!c_steps) {
+      // One cell: carry c (and e) through the loop.
+      const Value p = cb;
+      std::vector<Value> init{b().load(Type::F64, p)};
+      if (eb.valid()) init.push_back(b().load(Type::F64, eb));
+      const std::vector<Value> r =
+          loop(ci(n), init, [&](Value k, std::vector<Value>& cc) {
+            const Value x = b().load_idx(Type::F64, sb, k, 3);
+            if (eb.valid()) {
+              e.fold_add(cc[0], cc[1], x);
+            } else {
+              cc[0] = b().add(cc[0], x);
+            }
+          });
+      b().store(r[0], p);
+      if (eb.valid()) b().store(r[1], eb);
+      wrote_adj();
+      return true;
+    }
+    loop(n, [&](Value k) {
+      const Value x = s_steps ? b().load_idx(Type::F64, sb, k, 3) : s0;
+      fold_at(cb, eb, k, x);
+    });
+    wrote_adj();
+    return true;
+  }
+
+  // AdjZero with an index: a run (kInsertRun), a vector of indices, or one
+  // 1-D index, as the interpreter zeroes them.
+  bool adj_zero_at(OpId oi, const Op& op, int depth) {
+    if (op.n_in != 2 || (op.law & kAdjZeroPrefix)) return false;
+    const ValueId v = e.in(op, 0), idx = e.in(op, 1);
+    if (!e.has_cell(v)) return false;
+    const int64_t size = e.L(v);
+    if (size >= (1ll << 31)) return false;
+    const bool run = (op.law & kInsertRun) != 0;
+    const bool vec = !run && e.m_.type(idx).rank >= 1;
+    if (!run && !vec && !(e.m_.type(v).rank == 1 || e.L(idx) == 1))
+      return false;
+    if (run && e.L(idx) != 1) return false;
+    in_mem(idx);
+    e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
+      const Value cb = aaddr(e.coff(v));
+      if (run) {
+        const Value st = run_start(idx, size, (int64_t)op.aux, slow);
+        bcast(at(cb, st), e.cf(0.0), (int64_t)op.aux, true);
+      } else if (vec) {
+        const Value ib = vaddr(e.voff(idx));
+        loop(e.L(idx), [&](Value k) {
+          const Value i =
+              checked(b().load_idx(Type::F64, ib, k, 3), size, slow);
+          b().store_idx(e.cf(0.0), cb, i, 3);
+        });
+      } else {
+        const Value i = e.index_of(idx, size, slow);
+        b().store_idx(e.cf(0.0), cb, i, 3);
+      }
+      wrote_adj();
+    });
+    return true;
+  }
+
+  // InsertPull: cv += cx[at]; cx[at] = 0, over a run, a vector of indices
+  // (last to first) or one 1-D index.
+  bool adj_insert_pull(OpId oi, const Op& op, int depth) {
+    const ValueId dst = e.in(op, 0), xp = e.in(op, 1);
+    if (!e.has_cell(dst) || !e.has_cell(xp) || op.n_in != 3) return false;
+    const ValueId idx = e.in(op, 2);
+    const int64_t lv = e.L(dst), size = e.L(xp);
+    if (size >= (1ll << 31)) return false;
+    const bool run = (op.law & kInsertRun) != 0;
+    const bool vec = !run && e.m_.type(idx).rank >= 1;
+    if (!run && !vec && !(e.m_.type(xp).rank == 1 || e.L(idx) == 1))
+      return false;
+    if (vec && lv != 1 && lv < e.L(idx)) return false;
+    if (run && e.L(idx) != 1) return false;
+    if (!run && !vec && lv != 1) return false;
+    // dst and xp are different cells (the interpreter would also read what
+    // it zeroes otherwise).
+    if (overlap(e.coff(dst), lv, e.coff(xp), size)) return false;
+    in_mem(idx);
+    e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
+      const Value cv = aaddr(e.coff(dst)), cx = aaddr(e.coff(xp));
+      if (run) {
+        const Value st = run_start(idx, size, lv, slow);
+        const Value xs = at(cx, st);
+        loop(lv, [&](Value k) {
+          const Value p = at(cv, k), q = at(xs, k);
+          b().store(b().add(b().load(Type::F64, p), b().load(Type::F64, q)), p);
+          b().store(e.cf(0.0), q);
+        });
+      } else if (vec) {
+        const Value ib = vaddr(e.voff(idx));
+        loop(
+            e.L(idx),
+            [&](Value k) {
+              const Value i =
+                  checked(b().load_idx(Type::F64, ib, k, 3), size, slow);
+              const Value p = lv == 1 ? cv : at(cv, k), q = at(cx, i);
+              b().store(b().add(b().load(Type::F64, p), b().load(Type::F64, q)),
+                        p);
+              b().store(e.cf(0.0), q);
+            },
+            true);
+      } else {
+        const Value i = e.index_of(idx, size, slow);
+        const Value q = at(cx, i);
+        b().store(b().add(b().load(Type::F64, cv), b().load(Type::F64, q)), cv);
+        b().store(e.cf(0.0), q);
+      }
+      wrote_adj();
+    });
+    return true;
+  }
+
+  // LogMix values and pullbacks through the interpreter's special functions.
+  bool log_mix(const Op& op) {
+    if (op.n_in != 3 || op.n_out != 1) return false;
+    const ValueId y = e.out(op);
+    auto r = blank_rule();
+    const auto st = [&](int k) { return e.L(e.in(op, k)) == 1 ? 0 : 1; };
+    r->va = e.voff(e.in(op, 0));
+    r->vb = e.voff(e.in(op, 1));
+    r->vc = e.voff(e.in(op, 2));
+    r->vy = e.voff(y);
+    r->len = e.L(y);
+    r->sa = (uint8_t)st(0);
+    r->sb = (uint8_t)st(1);
+    r->sc = (uint8_t)st(2);
+    call_rule(std::move(r), (const void*)&h_log_mix_v, true);
+    wrote(y);
+    return true;
+  }
+  bool adj_log_mix(const Op& op) {
+    const ValueId da = e.in(op, 0), db = e.in(op, 1), dc = e.in(op, 2);
+    const bool act_a = (op.aux >> 16) & 1u, act_b = (op.aux >> 17) & 1u,
+               act_c = (op.aux >> 18) & 1u;
+    if ((act_a && !e.has_cell(da)) || (act_b && !e.has_cell(db)) ||
+        (act_c && !e.has_cell(dc)))
+      return false;
+    auto r = blank_rule();
+    if (act_a) r->ca = e.coff(da);
+    if (act_b) r->cb = e.coff(db);
+    if (act_c) r->cc = e.coff(dc);
+    const auto st = [&](int k) { return e.L(e.in(op, k)) == 1 ? 0 : 1; };
+    r->va = e.voff(e.in(op, 3));
+    r->vb = e.voff(e.in(op, 4));
+    r->vc = e.voff(e.in(op, 5));
+    r->vy = e.voff(e.in(op, 6));
+    r->vseed = e.voff(e.in(op, 7));
+    r->len = e.L(e.in(op, 7));
+    r->sa = (uint8_t)st(3);
+    r->sb = (uint8_t)st(4);
+    r->sc = (uint8_t)st(5);
+    r->ow = (op.flags & kAdjOverwrite) ? 1 : 0;
+    call_rule(std::move(r), (const void*)&h_log_mix_pb, true);
+    return true;
+  }
+
+  bool adj_accum(OpId oi, const Op& op, int depth) {
+    if (op.flags & kCompensated)
+      return adj_fma_fold(op) || adj_fold(oi, op, depth);
+    if ((AdjMode)op.sub == AdjMode::TernaryRule &&
+        (TernaryOp)(op.aux & 0xFFFFu) == TernaryOp::LogMix)
+      return adj_log_mix(op);
+    switch ((AdjMode)op.sub) {
+      case AdjMode::InsertPull:
+        return adj_insert_pull(oi, op, depth);
+      case AdjMode::UnaryRule:
+        return adj_unary_rule(op);
+      case AdjMode::BinaryRule:
+        return adj_binary_rule(op);
+      case AdjMode::TernaryRule:
+        return adj_fma_rule(op);
+      case AdjMode::Whole:
+      case AdjMode::Assign:
+      case AdjMode::Slice:
+      case AdjMode::Lp:
+        return adj_whole(op);
+      case AdjMode::Scatter:
+        return adj_scatter(oi, op, depth);
+      case AdjMode::SelectRoute:
+        return adj_select_route(op);
+      default:
+        return false;
+    }
+  }
+
+  // Unary, Binary and FMA Ternary over a vector, as the interpreter's
+  // VUnary, VAdd/VSub/VMul/VDiv/VBinGen and VFma run them (h_velem).
+  bool elementwise(const Op& op) {
+    if (op.n_out != 1) return false;
+    const ValueId y = e.out(op);
+    const int64_t len = e.L(y);
+    if (len <= 1 || len >= (1ll << 31)) return false;
+    auto s = std::make_unique<VElemSlot>();
+    *s = VElemSlot{};
+    s->op = op.sub;
+    s->len = (uint32_t)len;
+    s->y = (uint32_t)e.voff(y);
+    const auto st = [&](int k) { return e.L(e.in(op, k)) == 1 ? 0u : 1u; };
+    const auto ov = [&](int k) {
+      return overlap(e.voff(y), len, e.voff(e.in(op, k)), e.L(e.in(op, k)));
+    };
+    if (op.kind == OpKind::Unary) {
+      if (op.n_in != 1) return false;
+      s->kind = 0;
+      s->aux = op.aux;
+      s->a = (uint32_t)e.voff(e.in(op, 0));
+      s->alias = ov(0) ? 1 : 0;
+    } else if (op.kind == OpKind::Binary) {
+      if (op.n_in != 2) return false;
+      s->kind = 1;
+      s->a = (uint32_t)e.voff(e.in(op, 0));
+      s->b = (uint32_t)e.voff(e.in(op, 1));
+      s->strides = (uint16_t)((st(0) << 1) | st(1));
+      s->alias = (ov(0) || ov(1)) ? 1 : 0;
+    } else {
+      if (op.n_in != 3 || (TernaryOp)op.sub == TernaryOp::LogMix) return false;
+      s->kind = 2;
+      s->aux = op.aux;
+      s->a = (uint32_t)e.voff(e.in(op, 0));
+      s->b = (uint32_t)e.voff(e.in(op, 1));
+      s->c = (uint32_t)e.voff(e.in(op, 2));
+      s->strides = (uint16_t)((st(0) << 2) | (st(1) << 1) | st(2));
+      s->alias = (ov(0) || ov(1) || ov(2)) ? 1 : 0;
+    }
+    const Value rc = e.call_helper((const void*)&h_velem, kSigFrameSlot,
+                                   {e.F_, e.ptr(s.get())});
+    e.code_.velems.push_back(std::move(s));
+    e.check_rc(rc);
+    wrote(y);
+    return true;
+  }
+
+  // TapePopBit / TapeReadBit: the bit below the top (or cursor), as 0 or 1.
+  // TapePopTrip / TapeReadTrip: the trip count below it, as a double.
+  bool tape_pop(OpId oi, const Op& op, int depth) {
+    if (op.n_out != 1 || e.L(e.out(op)) != 1) return false;
+    const ValueId y = e.out(op);
+    const bool bit =
+        op.kind == OpKind::TapePopBit || op.kind == OpKind::TapeReadBit;
+    const bool read =
+        op.kind == OpKind::TapeReadBit || op.kind == OpKind::TapeReadTrip;
+    const auto& fo = e.fo_;
+    const int32_t pos =
+        (int32_t)(bit ? (read ? fo.tape_bit_cursor : fo.tape_bit_top)
+                      : (read ? fo.tape_trip_cursor : fo.tape_trip_top));
+    e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
+      const Value p0 = b().load(Type::I64, e.F_, pos);
+      const mj::Block cont = e.block();
+      // Underflow: the interpreter raises it.
+      b().br_cond(b().cmp(Cond::Lt, p0, ci(1)), slow, {}, cont, {});
+      b().set_block(cont);
+      const Value p = b().sub(p0, ci(1));
+      b().store(p, e.F_, pos);
+      if (bit) {
+        const Value words = b().load(Type::I64, e.F_, (int32_t)fo.tape_bits);
+        const Value w = b().load_idx(Type::I64, words, b().lshr(p, ci(6)), 3);
+        const Value one = b().band(b().lshr(w, b().band(p, ci(63))), ci(1));
+        const Value i = b().narrow(one);
+        e.put(y, 0, b().i32_to_f64(i), i, true);
+      } else {
+        const Value trips = b().load(Type::I64, e.F_, (int32_t)fo.tape_trips);
+        const Value t = b().load_idx(Type::I64, trips, p, 3);
+        e.put(y, 0, b().i64_to_f64(t));
+      }
+    });
+    return true;
+  }
+
+  // TargetAdd of a vector: lp += x[n] in order (fold_add when compensated).
+  bool target_add(const Op& op) {
+    const ValueId x = e.in(op, 0);
+    const int64_t n = e.L(x);
+    if (n < 2) return false;
+    const bool comp = (op.flags & kCompensated) != 0;
+    if (n <= 4) {
+      for (int64_t k = 0; k < n; ++k) {
+        const Value v = e.get(x, k);
+        if (comp) {
+          Value c = e.getk(kKeyLp), ee = e.getk(kKeyLpComp);
+          e.fold_add(c, ee, v);
+          e.putk(kKeyLp, c);
+          e.putk(kKeyLpComp, ee);
+        } else {
+          e.putk(kKeyLp, b().add(e.getk(kKeyLp), v));
+        }
+      }
+      return true;
+    }
+    in_mem(x);
+    const Value xb = vaddr(e.voff(x));
+    std::vector<Value> init{e.getk(kKeyLp)};
+    if (comp) init.push_back(e.getk(kKeyLpComp));
+    const std::vector<Value> r =
+        loop(ci(n), init, [&](Value k, std::vector<Value>& c) {
+          const Value v = b().load_idx(Type::F64, xb, k, 3);
+          if (comp)
+            e.fold_add(c[0], c[1], v);
+          else
+            c[0] = b().add(c[0], v);
+        });
+    e.putk(kKeyLp, r[0]);
+    if (comp) e.putk(kKeyLpComp, r[1]);
+    return true;
+  }
+};
+
+bool Emitter::lower_vec(OpId oi, const Op& op, int depth) {
+  VecGen g{*this};
+  switch (op.kind) {
+    case OpKind::Gather:
+      return g.gather(oi, op, depth);
+    case OpKind::Concat:
+      return g.concat(op);
+    case OpKind::Insert:
+      return g.insert_run(oi, op, depth);
+    case OpKind::Const:
+      return g.constant(op);
+    case OpKind::Reshape:
+    case OpKind::Broadcast:
+      return g.copy_like(op);
+    case OpKind::Cast:
+      return g.cast(oi, op, depth);
+    case OpKind::AdjRead:
+      return g.adj_read(oi, op, depth);
+    case OpKind::AdjAccum:
+      return g.adj_accum(oi, op, depth);
+    case OpKind::Unary:
+    case OpKind::Binary:
+      return g.elementwise(op);
+    case OpKind::Ternary:
+      if ((TernaryOp)op.sub == TernaryOp::LogMix) return g.log_mix(op);
+      return g.elementwise(op);
+    case OpKind::TapePopBit:
+    case OpKind::TapeReadBit:
+    case OpKind::TapePopTrip:
+    case OpKind::TapeReadTrip:
+      return g.tape_pop(oi, op, depth);
+    case OpKind::AdjZero:
+      return g.adj_zero_at(oi, op, depth);
+    case OpKind::TargetAdd:
+      return g.target_add(op);
+    default:
+      return false;
+  }
+}
 
 }  // namespace cppjit
 }  // namespace ir

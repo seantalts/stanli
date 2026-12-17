@@ -349,6 +349,7 @@ uint64_t FallbackSlot::next_uid() noexcept {
 // has scratch of its own, so frames (and threads) never share one. A frame
 // is run by one thread at a time, so the cache needs no lock.
 int32_t h_fallback(IrFrame* f, const FallbackSlot* s) noexcept {
+  if (s->count) s->calls.fetch_add(1, std::memory_order_relaxed);
   auto* cache = static_cast<FrameOpCache*>(f->op_cache);
   if (!cache) return interpret_op(*s->m, s->fn, *f, OpId{s->op});
   void* p = nullptr;
