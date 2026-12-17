@@ -75,7 +75,10 @@ constexpr int64_t kKeyMin = -5;
 // touch: one element for a constant offset; the whole value or cell for an
 // index, which index_of / iv_in_range keep inside it (a value's elements
 // lie in its cell: the cell's length is the largest of its values'). A
-// range with elements of both kinds gets class 0. Rust's Promo
+// range with elements of both kinds gets class 0. So each class is a fixed
+// set of bytes for the whole entry (a separate allocation, or a fixed set
+// of slots or elements in one), whichever path runs: microjit's contract
+// holds on paths that a call does not take too. Rust's Promo
 // (rust/stanli_jit/src/lower/mod.rs) promotes slots by the same rule.
 //
 // Readonly. frame.vals, frame.adj and frame.ctxs are set when a runner
