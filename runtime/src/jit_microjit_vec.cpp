@@ -992,6 +992,14 @@ struct VecGen {
       const Value eb = comp && eoff >= 0
                            ? at(b().add(e.A_, ci(eoff)), side == 0 ? sa : sb)
                            : Value{};
+      if (!comp && n >= 8) {
+        // The interpreter's own loop, which the C++ compiler vectorizes.
+        e.call_pure(
+            (const void*)&dot_pullback,
+            Sig{Type::Void, {Type::I64, Type::I64, Type::I64, Type::F64}},
+            {cb, xb, ci(n), t});
+        continue;
+      }
       loop(n, [&](Value k) {
         const Value p = at(xb, k);
         Value x = b().add(e.cf(0.0), b().mul(t, b().load(Type::F64, p)));

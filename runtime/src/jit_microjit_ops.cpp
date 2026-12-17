@@ -951,10 +951,16 @@ bool Emitter::lower_adj_indexed(OpId oi, const Op& op, int depth) {
 // The f64 tape
 // ---------------------------------------------------------------------------
 
+// Past kTapeInline elements a push or pop goes through memory: a long
+// value is one h_copy, and a pop writes its scalars to their slots rather
+// than to the environment, which would otherwise hold hundreds of them.
+constexpr int64_t kTapeInline = 64;
+
 bool Emitter::lower_push_f64(const Op& op) {
   int64_t total = 0;
   for (int k = 0; k < op.n_in; ++k) total += L(in(op, k));
-  if (total > 64) return false;
+  if (total >= (1ll << 28)) return false;
+  const bool big = total > kTapeInline;
   // top + total > cap: grow, in a cold block.
   const Value top = getk(kKeyTapeTop);
   const Value cap = b().load(Type::I64, F_, (int32_t)fo_.tape_f64_cap);
@@ -977,8 +983,17 @@ bool Emitter::lower_push_f64(const Op& op) {
   const Value t = getk(kKeyTapeTop);
   const Value at = b().add(base, b().shl(t, ci(3)));
   int64_t pos = 0;
+  const Sig copy_sig{Type::Void, {Type::I64, Type::I64, Type::I64}};
   for (int k = 0; k < op.n_in; ++k) {
     const ValueId v = in(op, k);
+    if (big && L(v) > kMaxUnroll) {
+      flush_range(voff(v), voff(v) + L(v));
+      call_pure(
+          (const void*)&h_copy, copy_sig,
+          {b().add(at, ci(pos * 8)), b().add(V_, ci(voff(v) * 8)), ci(L(v))});
+      pos += L(v);
+      continue;
+    }
     for (int64_t j = 0; j < L(v); ++j, ++pos)
       b().store(get(v, j), at, (int32_t)(pos * 8));
   }
@@ -990,7 +1005,8 @@ bool Emitter::lower_pop_f64(OpId oi, const Op& op, int depth) {
   const bool read = op.kind == OpKind::TapeReadF64;
   int64_t total = 0;
   for (int k = 0; k < op.n_out; ++k) total += L(out(op, k));
-  if (total > 64 || total < 1) return false;
+  if (total >= (1ll << 28) || total < 1) return false;
+  const bool big = total > kTapeInline;
   const int64_t key = read ? kKeyTapeCur : kKeyTapeTop;
   with_slow_path(oi, op, depth, [&](mj::Block slow) {
     const Value pos = getk(key);
@@ -1003,8 +1019,23 @@ bool Emitter::lower_pop_f64(OpId oi, const Op& op, int depth) {
     int64_t p = 0;
     for (int k = 0; k < op.n_out; ++k) {
       const ValueId y = out(op, k);
+      if (!big) {
+        for (int64_t j = 0; j < L(y); ++j, ++p)
+          put(y, j, b().load(Type::F64, at, (int32_t)(p * 8)));
+        continue;
+      }
+      forget_value(y);  // overwritten in memory below
+      if (L(y) > kMaxUnroll) {
+        call_pure(
+            (const void*)&h_copy,
+            Sig{Type::Void, {Type::I64, Type::I64, Type::I64}},
+            {b().add(V_, ci(voff(y) * 8)), b().add(at, ci(p * 8)), ci(L(y))});
+        p += L(y);
+        continue;
+      }
       for (int64_t j = 0; j < L(y); ++j, ++p)
-        put(y, j, b().load(Type::F64, at, (int32_t)(p * 8)));
+        b().store(b().load(Type::F64, at, (int32_t)(p * 8)), V_,
+                  (int32_t)((voff(y) + j) * 8));
     }
   });
   return true;
