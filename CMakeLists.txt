@@ -522,8 +522,6 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/unity_samplers.cpp
   runtime/src/walnuts.cpp
   runtime/src/pathfinder.cpp
-  runtime/src/algorithms.cpp
-  runtime/src/pathfinder_service.cpp
   runtime/src/laplace.cpp)
 # On Linux x86-64 GCC, align the loops of the elementwise and matrix kernels to
 # 32 bytes. Their hot loops are short (a copy, scale or add of 20 to 30 bytes in
