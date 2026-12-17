@@ -19,6 +19,7 @@
 #include "microjit/exec.hpp"
 #include "microjit/interp.hpp"
 #include "microjit/ir.hpp"
+#include "abi_call.hpp"
 
 namespace mjt {
 
@@ -75,55 +76,15 @@ inline uint64_t canon(uint64_t b) {
              : b;
 }
 
-// Runs code compiled for t with (a0, a1); returns the result bits.
-inline bool run_code(const Code& code, Type ret, uint64_t a0, uint64_t a1,
-                     uint64_t* out, std::string* err) {
+// Runs code with arguments of signature sig through the ABI-checking
+// trampoline; returns the result bits.
+inline bool run_code(const Code& code, const Sig& sig, const std::vector<uint64_t>& args,
+                     uint64_t* out, std::string* err, uint64_t salt) {
   ExecMem m;
   if (!install(code, m, err)) return false;
-  const bool ms = code.target.abi == Abi::Win64 && Target::host_abi() != Abi::Win64;
-  uint64_t r = 0;
-#if defined(MJT_MS_ABI)
-  if (ms) {
-    switch (ret) {
-      case Type::F64: {
-        double d = entry_as<double(MJT_MSABI*)(int64_t, int64_t)>(m)((int64_t)a0, (int64_t)a1);
-        std::memcpy(&r, &d, 8);
-        break;
-      }
-      case Type::I32:
-        r = (uint64_t)(int64_t)entry_as<int32_t(MJT_MSABI*)(int64_t, int64_t)>(m)((int64_t)a0, (int64_t)a1);
-        break;
-      case Type::Void:
-        entry_as<void(MJT_MSABI*)(int64_t, int64_t)>(m)((int64_t)a0, (int64_t)a1);
-        break;
-      default:
-        r = (uint64_t)entry_as<int64_t(MJT_MSABI*)(int64_t, int64_t)>(m)((int64_t)a0, (int64_t)a1);
-    }
-    release(m);
-    *out = r;
-    return true;
-  }
-#else
-  (void)ms;
-#endif
-  switch (ret) {
-    case Type::F64: {
-      double d = entry_as<double (*)(int64_t, int64_t)>(m)((int64_t)a0, (int64_t)a1);
-      std::memcpy(&r, &d, 8);
-      break;
-    }
-    case Type::I32:
-      r = (uint64_t)(int64_t)entry_as<int32_t (*)(int64_t, int64_t)>(m)((int64_t)a0, (int64_t)a1);
-      break;
-    case Type::Void:
-      entry_as<void (*)(int64_t, int64_t)>(m)((int64_t)a0, (int64_t)a1);
-      break;
-    default:
-      r = (uint64_t)entry_as<int64_t (*)(int64_t, int64_t)>(m)((int64_t)a0, (int64_t)a1);
-  }
+  const bool ok = call_checked(code.target, m.mem, sig.args, args, sig.ret, out, err, salt);
   release(m);
-  *out = r;
-  return true;
+  return ok;
 }
 
 struct Buffers {
@@ -143,12 +104,15 @@ inline bool build_fn(Function& fn, const BuildFn& body, const Sig& sig,
   return true;
 }
 
-// Interpreter vs every runnable target (optimizer on and off). Returns
-// the number of mismatches; prints the first few.
+// Interpreter vs every runnable target: optimizer off, on, and on with
+// two register-allocation stress seeds. sig starts with (i64 in, i64
+// out); extra holds the values of any further arguments. Returns the
+// number of mismatches; prints the first few.
 inline int differential(const BuildFn& body, const Sig& sig, int lanes,
                         const Buffers& buf, const InterpOptions& iopt,
                         const std::string& what, int* runs = nullptr,
-                        std::vector<std::string>* names = nullptr) {
+                        std::vector<std::string>* names = nullptr,
+                        const std::vector<uint64_t>& extra = {}) {
   std::string err;
   Function fn;
   build_fn(fn, body, sig, lanes, false);
@@ -157,9 +121,14 @@ inline int differential(const BuildFn& body, const Sig& sig, int lanes,
     return 1;
   }
   std::vector<uint64_t> in = buf.in, ref_out = buf.out;
-  uint64_t args[2] = {(uint64_t)(uintptr_t)in.data(), (uint64_t)(uintptr_t)ref_out.data()};
+  auto argv = [&](std::vector<uint64_t>& i, std::vector<uint64_t>& o) {
+    std::vector<uint64_t> a = {(uint64_t)(uintptr_t)i.data(), (uint64_t)(uintptr_t)o.data()};
+    a.insert(a.end(), extra.begin(), extra.end());
+    return a;
+  };
+  std::vector<uint64_t> args = argv(in, ref_out);
   uint64_t ref = 0;
-  if (!interp(fn, fn.lanes, args, &ref, &err, iopt)) {
+  if (!interp(fn, fn.lanes, args.data(), &ref, &err, iopt)) {
     std::printf("%s: interp failed: %s\n", what.c_str(), err.c_str());
     return 1;
   }
@@ -173,9 +142,9 @@ inline int differential(const BuildFn& body, const Sig& sig, int lanes,
       return 1;
     }
     std::vector<uint64_t> in3 = buf.in, out3 = buf.out;
-    uint64_t a3[2] = {(uint64_t)(uintptr_t)in3.data(), (uint64_t)(uintptr_t)out3.data()};
+    std::vector<uint64_t> a3 = argv(in3, out3);
     uint64_t r3 = 0;
-    bool same = interp(f2, f2.lanes, a3, &r3, &err, iopt);
+    bool same = interp(f2, f2.lanes, a3.data(), &r3, &err, iopt);
     const Type rt0 = fn.sig.ret;
     same = same && (rt0 == Type::F64 ? canon(r3) == canon(ref)
                     : rt0 == Type::I32 ? (uint32_t)r3 == (uint32_t)ref
@@ -200,9 +169,10 @@ inline int differential(const BuildFn& body, const Sig& sig, int lanes,
       have_ms = true;
     }
     const Function& f = ms ? fn_ms : fn;
-    for (int o = 0; o < 2; ++o) {
+    for (int o = 0; o < 4; ++o) {
       CompileOptions co;
-      co.optimize = o == 1;
+      co.optimize = o >= 1;
+      if (o >= 2) co.regalloc_stress = mix64((uint64_t)o * 0x51ED + std::hash<std::string>()(what));
       Code code;
       if (!compile(f, t, code, &err, co)) {
         std::printf("%s [%s opt=%d]: compile failed: %s\n", what.c_str(), t.name(), o, err.c_str());
@@ -211,8 +181,8 @@ inline int differential(const BuildFn& body, const Sig& sig, int lanes,
       }
       std::vector<uint64_t> in2 = buf.in, out2 = buf.out;
       uint64_t r = 0;
-      if (!run_code(code, rt, (uint64_t)(uintptr_t)in2.data(), (uint64_t)(uintptr_t)out2.data(), &r, &err)) {
-        std::printf("%s [%s]: run failed: %s\n", what.c_str(), t.name(), err.c_str());
+      if (!run_code(code, sig, argv(in2, out2), &r, &err, (uint64_t)o + 7 * (uint64_t)bad)) {
+        std::printf("%s [%s opt=%d]: run failed: %s\n", what.c_str(), t.name(), o, err.c_str());
         ++bad;
         continue;
       }

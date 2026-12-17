@@ -184,6 +184,32 @@ inline Buffers fuzz_buffers(Rng& r) {
   return b;
 }
 
+// (i64 in, i64 out) followed by 16 scalars: 9 integers and 9 doubles in
+// all, so that i64, i32 (4-byte slots under Apple64) and f64 arguments
+// land on the stack under SysV, Win64 and AAPCS64.
+inline std::vector<Type> wide_sig() {
+  const Type F = Type::F64, I = Type::I32, L = Type::I64;
+  return {L, L, F, I, F, L, F, I, F, L, F, I, F, F, L, F, I, F};
+}
+// Values for wide_sig()'s extra arguments (i32 values zero-extended).
+inline std::vector<uint64_t> wide_args(Rng& r) {
+  static const double fs[] = {0.0, -0.0, 1.5, -2.25, 1e300, -1e-300, 3.0e9, 0.5};
+  std::vector<uint64_t> v;
+  const std::vector<Type> ts = wide_sig();
+  for (size_t i = 2; i < ts.size(); ++i) {
+    if (ts[i] == Type::F64) {
+      uint64_t b;
+      std::memcpy(&b, &fs[r.below(8)], 8);
+      v.push_back(b);
+    } else if (ts[i] == Type::I32) {
+      v.push_back(r.next() & 0xFFFFFFFFull);
+    } else {
+      v.push_back(r.coin(50) ? r.next() : r.below(100));
+    }
+  }
+  return v;
+}
+
 class FuzzGen {
  public:
   FuzzGen(uint64_t seed, Builder& b, bool ms) : r_(seed), b_(b), ms_(ms), W_(b.lanes()) {}
@@ -199,6 +225,9 @@ class FuzzGen {
       b_.store(b_.cf64(0.25 * k - 1.0), af_, 8 * k);
       b_.store(b_.ci64(k * 1000003 - 7), ai_, 8 * k);
     }
+    // Further arguments (wide_sig()) join the pools; several arrive on
+    // the stack under every calling convention.
+    for (int i = 2; i < (int)b_.fn().sig.args.size(); ++i) P(b_.type(b_.arg(i))).push_back(b_.arg(i));
     budget_ = 20 + (int)r_.below(r_.coin(10) ? 400 : 120);
     if (r_.coin(15)) pressure();
     region(0);
@@ -248,8 +277,17 @@ class FuzzGen {
     }
     // Prefer recent values, sometimes reach far back (long live ranges).
     const size_t n = p.size();
-    if (r_.coin(70)) return p[n - 1 - r_.below((uint32_t)std::min<size_t>(n, 6))];
-    return p[r_.below((uint32_t)n)];
+    const Value x = r_.coin(70) ? p[n - 1 - r_.below((uint32_t)std::min<size_t>(n, 6))]
+                                : p[r_.below((uint32_t)n)];
+    if (!r_.coin(25)) return x;
+    // A temporary used only here: it dies at its use, so the allocator
+    // may give the result its register (operand/result aliasing).
+    switch (t) {
+      case Type::F64:
+      case Type::F64V: return b_.neg(x);
+      case Type::MV: return b_.bxor(x, p[r_.below((uint32_t)n)]);
+      default: return b_.add(x, x);
+    }
   }
   Cond fcond() {
     static const Cond fc[] = {Cond::Eq, Cond::Ne, Cond::Lt, Cond::Le,

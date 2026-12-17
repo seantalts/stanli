@@ -24,6 +24,10 @@ struct Code {
 
 struct CompileOptions {
   bool optimize = true;
+  // Testing aid: when nonzero, register allocation shuffles and shrinks
+  // its register order and ignores hints at random (slower code that
+  // reaches every operand-aliasing and spill path).
+  uint64_t regalloc_stress = 0;
 };
 
 struct CompileTimes {  // microseconds per phase (filled when non-null)

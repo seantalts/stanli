@@ -70,9 +70,9 @@ struct Allocation {
 int value_bytes(Type t, const RegInfo& ri);
 
 // Allocates fn's values. Slots start at sp + base (the outgoing argument
-// area lies below).
+// area lies below). A nonzero stress seed randomizes the choices (tests).
 bool allocate(const Function& fn, const RegInfo& ri, int32_t base,
-              Allocation& out, std::string* err);
+              Allocation& out, std::string* err, uint64_t stress = 0);
 
 }  // namespace microjit
 

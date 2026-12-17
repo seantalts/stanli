@@ -308,6 +308,7 @@ class Builder {
   Value load_idx(Type t, Value base, Value idx, int log2_scale);
   void store(Value v, Value base, int32_t disp = 0);
   void store_idx(Value v, Value base, Value idx, int log2_scale);
+  // A private stack slot; align is a power of two up to 16.
   Value alloca_(uint32_t bytes, uint32_t align = 16);
 
   // Calls fn (a C function with signature sig).

@@ -39,13 +39,21 @@ int main(int argc, char** argv) {
     static const Type rts[] = {Type::Void, Type::I32, Type::I64, Type::F64};
     const Type rt = rts[r.below(4)];
     const Buffers buf = fuzz_buffers(r);
+    // One program in four takes 16 more arguments, many on the stack.
+    const bool wide = r.coin(25);
+    Sig sig{rt, {Type::I64, Type::I64}};
+    std::vector<uint64_t> extra;
+    if (wide) {
+      sig.args = wide_sig();
+      extra = wide_args(r);
+    }
     const std::string what = "seed " + std::to_string(seed) + " W=" + std::to_string(lanes);
     const int bad = differential(
         [seed](Builder& b, bool ms) {
           FuzzGen g(seed, b, ms);
           g.program();
         },
-        Sig{rt, {Type::I64, Type::I64}}, lanes, buf, io, what, &runs, &names);
+        sig, lanes, buf, io, what, &runs, &names, extra);
     ++programs[lanes];
     if (bad) {
       ++fails;

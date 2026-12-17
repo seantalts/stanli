@@ -306,7 +306,7 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
       if (fn.insts[id].op == Op::Call)
         outgoing = std::max(outgoing, abi_args(ri, fn.sigs[fn.insts[id].c].args, args));
   Allocation al;
-  if (!allocate(fn, ri, outgoing, al, err)) return false;
+  if (!allocate(fn, ri, outgoing, al, err, opt.regalloc_stress)) return false;
   double t3 = times ? now_us() : 0;
 
   std::unique_ptr<Emitter> em = t.isa == Isa::A64 ? make_a64_emitter(t, ri)

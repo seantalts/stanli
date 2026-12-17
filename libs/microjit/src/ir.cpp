@@ -633,7 +633,7 @@ bool verify(const Function& fn, std::string* err) {
             return fail(at + "stored type");
           break;
         case Op::Alloca:
-          if (in.a == 0 || in.b == 0 || (in.b & (in.b - 1)) || in.b > 64)
+          if (in.a == 0 || in.b == 0 || (in.b & (in.b - 1)) || in.b > 16)
             return fail(at + "alloca size/alignment");
           break;
         case Op::Call: {

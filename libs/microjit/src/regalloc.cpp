@@ -28,9 +28,27 @@ inline void bclr(uint64_t* r, uint32_t v) { r[v >> 6] &= ~(1ull << (v & 63)); }
 // -1 - offset). Shared with the code generator through abi_arg_loc.
 }  // namespace
 
-bool allocate(const Function& fn, const RegInfo& ri, int32_t base,
-              Allocation& out, std::string* err) {
+bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
+              Allocation& out, std::string* err, uint64_t stress) {
   (void)err;
+  // Stress mode (tests): a shuffled and often shortened register order,
+  // and hints that are dropped or rotated, so that operands and results
+  // alias in every combination and values spill often.
+  RegInfo ri = ri_in;
+  uint64_t rs = stress;
+  auto rnd = [&](uint32_t n) {
+    uint64_t z = (rs += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return (uint32_t)((z ^ (z >> 31)) % n);
+  };
+  if (stress) {
+    for (int cls = 0; cls < 2; ++cls) {
+      int8_t* o = ri.order[cls];
+      for (int i = ri.norder[cls] - 1; i > 0; --i) std::swap(o[i], o[rnd((uint32_t)i + 1)]);
+      if (rnd(2)) ri.norder[cls] = 1 + (int)rnd(3);
+    }
+  }
   const size_t nv = fn.insts.size(), nb = fn.blocks.size();
   out = Allocation();
   out.order = rpo(fn);
@@ -322,6 +340,10 @@ bool allocate(const Function& fn, const RegInfo& ri, int32_t base,
           nh < 4)
         hints[nh++] = out.loc[flows_to[v]].reg;
       if (abi_hint[v] >= 0 && nh < 4) hints[nh++] = abi_hint[v];
+      if (stress && nh > 0) {
+        if (rnd(3) == 0) nh = 0;
+        else std::rotate(hints, hints + rnd((uint32_t)nh), hints + nh);
+      }
     }
     int pick = -1;
     auto try_reg = [&](int r, bool want_preserved) {
