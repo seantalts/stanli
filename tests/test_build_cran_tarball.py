@@ -137,6 +137,13 @@ class DescriptionTest(unittest.TestCase):
         self.assertTrue(fields["Authors@R"].startswith("c(person(\"Sean\""))
         self.assertIn('"Stan Development Team", role = "cph"',
                       fields["Authors@R"])
+        self.assertIn('person("Gael", "Guennebaud", role = "cph"',
+                      fields["Authors@R"])
+        self.assertIn('person("Benoit", "Jacob", role = "cph"',
+                      fields["Authors@R"])
+        self.assertNotIn("Eigen authors", fields["Authors@R"])
+        self.assertIn("inst/COPYRIGHTS", fields["Copyright"])
+        self.assertEqual(fields["License"], "BSD_3_clause + file LICENSE")
         self.assertEqual(fields["Version"], "0.37.0")
         description = fields["Description"]
         self.assertIn("compiled into the package", description)
@@ -219,6 +226,35 @@ class MakevarsTest(unittest.TestCase):
         text = ("# $(shell nope) -O3\n"
                 "PKG_LIBS = `Rscript -e 'cat(\"-fopenmp\")'` -lm\n")
         self.assertEqual(cran.lint_makevars(text), [])
+
+
+class EigenCopyrightTest(unittest.TestCase):
+    def test_reads_the_holders_of_each_notice_form(self):
+        text = ("// Copyright (C) 2008-2014 Gael Guennebaud <g@x.org>\n"
+                "// Copyright (C) 2009 Mark Borgerding mark a borgerding net\n"
+                "/* Copyright 2017 The TensorFlow Authors. All Rights "
+                "Reserved.\n"
+                " * Copyright (c) 1994 by Xerox Corporation.  All rights "
+                "reserved.\n"
+                "// Copyright (C) 2015 Juraj Oršulić, University of Zagreb\n"
+                "// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS\n")
+        self.assertEqual(cran.eigen_copyright_holders(text), {
+            "Gael Guennebaud", "Mark Borgerding", "The TensorFlow Authors",
+            "Xerox Corporation", "Juraj Oršulić"})
+
+    def test_unlisted_ignores_case_accents_and_spacing(self):
+        copyrights = "Juraj Orsulic, NVIDIA Corporation, Gael Guennebaud"
+        self.assertEqual(
+            cran.unlisted_holders({"Juraj Oršulić", "NVIDIA CORPORATION",
+                                   "Gael  Guennebaud", "Benoit Jacob"},
+                                  copyrights),
+            ["Benoit Jacob"])
+
+    def test_the_template_names_its_bundled_holders(self):
+        copyrights = (cran.CRAN_TEMPLATES / "COPYRIGHTS").read_text()
+        for holder in ("Gael Guennebaud", "Benoit Jacob", "MPL 2.0",
+                       "Eigen/src/Core/Fill.h", "eigen-STAN_CHANGES.md"):
+            self.assertIn(holder, copyrights)
 
 
 class PragmaTest(unittest.TestCase):

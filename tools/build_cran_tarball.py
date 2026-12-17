@@ -50,6 +50,7 @@ import sys
 import tarfile
 import tempfile
 import textwrap
+import unicodedata
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 CRAN_TEMPLATES = REPO / "tools" / "cran"
@@ -468,13 +469,53 @@ def _get_field(fields: list[list[str]], name: str) -> str | None:
 
 COPYRIGHT_HOLDERS = [
     ('"Stan Development Team"', "Stan Math and Stan headers, stanc3"),
-    ('"Eigen authors"', "Eigen headers"),
+    ('"Gael", "Guennebaud"', "Eigen headers"),
+    ('"Benoit", "Jacob"', "Eigen headers"),
+    ('"Other Eigen contributors"',
+     "Eigen headers; inst/COPYRIGHTS names them"),
     ('"THL A29 Limited, a Tencent company"', "RapidJSON headers"),
     ('"Milo Yip"', "RapidJSON headers"),
     ('"Walnutpie Developers"', "walnutpie headers"),
     ('"Lawrence Livermore National Security"', "SUNDIALS N_Vector source"),
     ('"Southern Methodist University"', "SUNDIALS N_Vector source"),
 ]
+
+
+COPYRIGHT_FIELD = ("See the file inst/COPYRIGHTS for the copyright holders "
+                   "and licenses of the bundled Stan Math, Stan, Eigen, "
+                   "RapidJSON, SUNDIALS and walnutpie code.")
+
+# A copyright notice in an Eigen header: "Copyright (C) 2008 Name <email>",
+# "Copyright 2017 Name" or "Copyright (c) 1994 by Name.".
+EIGEN_NOTICE = re.compile(
+    r"Copyright\s*(?:\([Cc]\))?\s*\d{4}[\d ,\-]*,?\s*(?:by\s+)?([^<(\n]+)")
+
+
+def eigen_copyright_holders(text: str) -> set[str]:
+    """The holders named in the copyright notices of an Eigen header."""
+    holders = set()
+    for match in EIGEN_NOTICE.finditer(text):
+        name = re.split(r"[.,]?\s+All [Rr]ights [Rr]eserved", match.group(1))[0]
+        name = name.split(",")[0].strip().rstrip(".").strip()
+        # Drop an e-mail address that is spelled out in words.
+        words = name.split()
+        while len(words) > 1 and words[-1].islower():
+            words.pop()
+        if words:
+            holders.add(" ".join(words))
+    return holders
+
+
+def _letters(text: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", text).lower()
+                   if c.isalpha())
+
+
+def unlisted_holders(holders: set[str], copyrights: str) -> list[str]:
+    """Holders that inst/COPYRIGHTS does not name, ignoring case, accents,
+    spaces and punctuation."""
+    listed = _letters(copyrights)
+    return sorted(h for h in holders if _letters(h) not in listed)
 
 
 def cran_description(text: str) -> str:
@@ -505,6 +546,9 @@ def cran_description(text: str) -> str:
                       f'                    comment = "{what}")')
     _set_field(fields, "Authors@R",
                "c(" + ",\n             ".join(people) + ")")
+    # As RcppEigen does: the package's License covers its own code, and
+    # inst/COPYRIGHTS gives the holders and terms of the bundled code.
+    _set_field(fields, "Copyright", COPYRIGHT_FIELD)
 
     imports = [s.strip() for s in
                (_get_field(fields, "Imports") or "").replace("\n", " ")
@@ -625,9 +669,11 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
     shutil.copy2(repo / "deps/stan/LICENSE.md", licenses / "stan-LICENSE.md")
     shutil.copy2(pinned_dir(repo, "deps/math/lib/sundials_*") / "LICENSE",
                  licenses / "sundials-LICENSE")
-    for path in sorted(pinned_dir(repo, "deps/math/lib/eigen_*").glob(
-            "COPYING.*")):
+    eigen = pinned_dir(repo, "deps/math/lib/eigen_*")
+    for path in sorted(eigen.glob("COPYING.*")):
         shutil.copy2(path, licenses / f"eigen-{path.name}")
+    shutil.copy2(eigen / "STAN_CHANGES.md",
+                 licenses / "eigen-STAN_CHANGES.md")
     shutil.copy2(CRAN_TEMPLATES / "COPYRIGHTS", pkg / "inst/COPYRIGHTS")
     walnutpie = repo / "runtime/ext/walnutpie/LICENSE"
     (pkg / "src/runtime/ext/walnutpie").mkdir(parents=True, exist_ok=True)
@@ -755,6 +801,17 @@ def check_tarball(tarball: pathlib.Path, repo: pathlib.Path | None,
                     problems.append(f"{path.relative_to(src).as_posix()} "
                                     "has a pragma that suppresses "
                                     "diagnostics")
+            holders: set[str] = set()
+            for path in sorted((src / "include").rglob("*")):
+                rel = path.relative_to(src / "include").as_posix()
+                if path.is_file() and rel.startswith(
+                        ("Eigen/", "unsupported/Eigen/")):
+                    holders |= eigen_copyright_holders(
+                        path.read_text(errors="replace"))
+            copyrights = (work / "stanli/inst/COPYRIGHTS").read_text()
+            problems += [f"inst/COPYRIGHTS does not name {h}, who holds a "
+                         "copyright in a staged Eigen header"
+                         for h in unlisted_holders(holders, copyrights)]
             for name, users in unstaged_includes(src).items():
                 if name not in KNOWN_UNSTAGED_INCLUDES and \
                         not name.endswith(KNOWN_UNSTAGED_SUFFIXES):

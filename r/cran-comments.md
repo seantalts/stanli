@@ -52,7 +52,19 @@ macOS: 0 errors | 0 warnings | 1 note. Linux: 0 errors | 0 warnings | 5 notes.
   Eigen's `DisableStupidWarnings.h` has its diagnostic-suppressing pragmas
   commented out, as RcppEigen's has. As with RcppEigen, GCC prints
   `-Wignored-attributes` warnings from Eigen's SSE headers during the
-  install. `inst/COPYRIGHTS` lists the bundled code and its licenses.
+  install.
+* Licenses of bundled code. The package's own code is BSD 3-Clause, and
+  `License: BSD_3_clause + file LICENSE` covers it. As in RcppEigen, a
+  `Copyright` field points to `inst/COPYRIGHTS`. That file lists, for each
+  bundled library, its copyright holders, license and license text in
+  `inst/licenses/`. The Eigen headers are under the MPL 2.0, which applies to
+  each file and allows them in a larger work under other terms. A few of
+  them carry third-party code under Apache 2.0, BSD, MINPACK and other
+  permissive notices, and `inst/COPYRIGHTS` names each of these files. It
+  also names the Eigen files that Stan Math's copy and this package change.
+  `Authors@R` lists Eigen's two main authors, Gael Guennebaud and Benoit
+  Jacob, as copyright holders, and one entry for the other Eigen
+  contributors, whom `inst/COPYRIGHTS` names.
 * `inst/js/stanc.js` is JavaScript that js_of_ocaml generated from the OCaml
   source of stanc3, the Stan compiler, as StanHeaders' `stanc.js` is.
   `inst/js/stanc.js.src` records the stanc3 repository and revision, the
