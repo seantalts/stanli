@@ -93,6 +93,8 @@ struct Allocation {
   // What the values live across calls cost in memory accesses, weighted by
   // how often their blocks run (see Code::call_cost).
   double call_cost = 0;
+  // The weighted uses and definitions of spilled values (Code::spill_cost).
+  double spill_cost = 0;
 };
 
 // Whether an a64 fmov (immediate) encodes the f64 with these bits.

@@ -1260,6 +1260,57 @@ void test_save_at_def() {
              std::to_string(code.call_cost) + ")");
 }
 
+// A value used all along keeps its register through a burst of short
+// values that outnumber the registers. By weight over length it would be
+// the one to spill (it lives longest), and each of its later uses would
+// load it; spilling one short value more costs two accesses. Program A
+// reads one base value in every segment, program B loads a fresh one per
+// segment instead; A should cost about one short value more than B.
+void test_keep_long_values() {
+  auto body = [](bool shared) {
+    return [shared](Builder& b, bool) {
+      Value base = ld(b, Type::I64, 0);
+      std::vector<Value> t;  // the burst: 40 values live at once
+      for (int j = 0; j < 40; ++j) t.push_back(ld(b, Type::I64, 1 + j));
+      Value s = t[0];
+      for (int j = 1; j < 40; ++j) s = b.add(s, t[(size_t)j]);
+      st(b, s, 0);
+      for (int r = 0; r < 20; ++r) {
+        Value bv = shared ? base : ld(b, Type::I64, 0);
+        Value x = b.add(ld(b, Type::I64, 50 + r), bv);
+        x = b.mul(x, bv);
+        st(b, b.sub(x, bv), 1 + r);
+        // f64 work that lengthens the segment without using registers of
+        // the integer class.
+        Value f = ld(b, Type::F64, r);
+        for (int i = 0; i < 30; ++i) f = b.add(b.mul(f, f), b.cf64(0.5));
+        st(b, f, r);
+      }
+      b.ret();
+    };
+  };
+  check_ms("long value through a burst", body(true));
+  for (const Target& t :
+       {Target::x64_avx2(Abi::SysV), Target::a64_neon(Abi::AAPCS64)}) {
+    double cost[2];
+    for (int shared = 0; shared < 2; ++shared) {
+      Function fn;
+      build_fn(fn, body(shared != 0), Sig{Type::Void, {Type::I64, Type::I64}},
+               t.f64_lanes(), false);
+      Code code;
+      std::string err;
+      CompileOptions co;
+      co.optimize = false;
+      expect(compile(fn, t, code, &err, co), "compile: " + err);
+      cost[shared] = code.spill_cost;
+    }
+    expect(cost[1] <= cost[0] + 4.5,
+           std::string("a long-lived value keeps its register on ") + t.name() +
+               " (spill cost " + std::to_string(cost[1]) +
+               ", with fresh loads " + std::to_string(cost[0]) + ")");
+  }
+}
+
 // Hot loop headers start at a multiple of CompileOptions::loop_align
 // bytes: the code before the header is the same as without padding, then
 // come no-ops up to the boundary. Code without loops is unchanged.
@@ -2438,6 +2489,7 @@ int main() {
   test_pick_intervals();
   test_callee_saved_choice();
   test_save_at_def();
+  test_keep_long_values();
   test_loop_align();
   test_far_branches();
   test_f64_constants();

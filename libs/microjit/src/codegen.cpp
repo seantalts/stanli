@@ -573,6 +573,7 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
     out.target = t;
     out.spills = al.nspilled;
     out.call_cost = al.call_cost;
+    out.spill_cost = al.spill_cost;
     if (em->finish(out, err)) break;
     if (far || !em->needs_far_branches()) return false;
     if (err) err->clear();

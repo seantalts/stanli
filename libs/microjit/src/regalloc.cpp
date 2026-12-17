@@ -534,6 +534,63 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     }
   }
 
+  // Which values keep a register where more values are live than there
+  // are registers. Spilling by weight over length alone gives up a value
+  // that lives long and is used all along (a base address) to values that
+  // live briefly; with one location per value, each of its uses then
+  // loads it. The set of values that saves the most loads in total, with
+  // no more values over any point than there are registers, keeps them
+  // (pick_intervals); the scan spills values outside it first. A value
+  // that never overlaps a point where more values are live than there are
+  // registers competes with none: it is kept, and left out of that
+  // (slower) choice.
+  std::vector<uint8_t> keep(nv, 1);
+  for (int cls = 0; cls < 2; ++cls) {
+    const int k = ri.norder[cls];
+    std::vector<uint32_t> vs;
+    std::vector<std::pair<int32_t, int>> ev;
+    for (uint32_t v : ivs) {
+      if (reg_class(fn.insts[v].type) != cls || remat(v)) continue;
+      vs.push_back(v);
+      ev.push_back({start[v], 1});
+      ev.push_back({end[v], -1});
+    }
+    std::sort(ev.begin(), ev.end());  // at equal positions, ends first
+    // Positions from which more than k values are live, to the next event.
+    std::vector<int32_t> over;  // pairs: from, to
+    int live = 0;
+    for (size_t i = 0; i < ev.size(); ++i) {
+      live += ev[i].second;
+      if (live > k && i + 1 < ev.size() && ev[i + 1].first > ev[i].first) {
+        if (!over.empty() && over.back() == ev[i].first)
+          over.back() = ev[i + 1].first;
+        else {
+          over.push_back(ev[i].first);
+          over.push_back(ev[i + 1].first);
+        }
+      }
+    }
+    if (over.empty()) continue;
+    auto competes = [&](uint32_t v) {  // [start, end) meets a range of over
+      auto it = std::upper_bound(over.begin(), over.end(), start[v]);
+      const size_t i = (size_t)(it - over.begin());
+      if (i % 2) return true;  // start lies inside a range
+      return i < over.size() && over[i] < end[v];
+    };
+    std::vector<uint32_t> cand;
+    std::vector<int32_t> cs, ce;
+    std::vector<double> cw;
+    for (uint32_t v : vs)
+      if (competes(v)) {
+        cand.push_back(v);
+        cs.push_back(start[v]);
+        ce.push_back(end[v]);
+        cw.push_back(weight[v]);
+      }
+    const std::vector<uint8_t> pick = pick_intervals(cs, ce, cw, k);
+    for (size_t j = 0; j < cand.size(); ++j) keep[cand[j]] = pick[j];
+  }
+
   for (uint32_t v : ivs) {
     // Expire.
     size_t w = 0;
@@ -609,17 +666,24 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
       continue;
     }
     if (pick < 0) {
-      // Spill the cheapest of the active intervals of this class and v.
+      // Spill the active interval of this class (or v) with the least
+      // weight over length, outside the kept set if there is one. Kept
+      // values meet here where registers are reserved for values that
+      // start later. A value in the callee-saved register reserved for it
+      // stays: it was chosen for what it saves across calls, and a base
+      // address used all along would otherwise give way to a brief value
+      // (by weight over length it is the cheapest).
       uint32_t victim = v;
-      double best = spill_weight(v);
-      for (uint32_t a : active) {
-        if (reg_class(fn.insts[a].type) != cls) continue;
-        const double sw = spill_weight(a);
-        if (sw < best) {
-          best = sw;
-          victim = a;
-        }
-      }
+      auto held = [&](uint32_t a) {
+        return a != v && pre[a] >= 0 && out.loc[a].reg == pre[a];
+      };
+      auto better = [&](uint32_t a, uint32_t b) {
+        if (keep[a] != keep[b]) return keep[a] < keep[b];
+        if (held(a) != held(b)) return held(b);
+        return spill_weight(a) < spill_weight(b);
+      };
+      for (uint32_t a : active)
+        if (reg_class(fn.insts[a].type) == cls && better(a, victim)) victim = a;
       if (victim != v) {
         pick = out.loc[victim].reg;
         spilled[victim] = 1;
@@ -685,6 +749,7 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
       if (spilled[v]) {
         out.loc[v] = Loc::sp(at[v]);
         ++out.nspilled;
+        out.spill_cost += weight[v];
       } else {
         out.save_slot[v] = at[v];
       }

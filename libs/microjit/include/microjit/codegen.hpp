@@ -24,6 +24,9 @@ struct Code {
   // live across calls cost (saves, reloads and stack slot accesses), each
   // weighted by 8^(loop depth) of its block and 1/64 in cold blocks.
   double call_cost = 0;
+  // Its estimate of what spilled values cost: their uses and definitions,
+  // weighted the same way, each a stack access.
+  double spill_cost = 0;
 };
 
 // Loop passes of the optimizer (on by default; off to measure them).
