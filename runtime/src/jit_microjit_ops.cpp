@@ -568,22 +568,32 @@ bool Emitter::lower_insert(OpId oi, const Op& op, int depth) {
 // ---------------------------------------------------------------------------
 
 // fold_add(c, x, e) (stanlir_block_prog.hpp) with the same operations in
-// the same order; the branches become selects.
+// the same order. When s and two_sum_error are both finite, e += err;
+// anything else goes to a cold block that follows every branch of fold_add.
 void Emitter::fold_add(Value& c, Value& e, Value x) {
   const Value s = b().add(c, x);
-  const Value fin = b().cmp(Cond::Lt, b().abs(s), cf(kInf));
   // err = two_sum_error(c, x, s)
   const Value bp = b().sub(s, c);
   const Value err1 = b().add(b().sub(c, b().sub(s, bp)), b().sub(x, bp));
-  const Value fin1 = b().cmp(Cond::Lt, b().abs(err1), cf(kInf));
-  // err = 2 * two_sum_error(0.5 c, 0.5 x, 0.5 s)
-  const Value h = cf(0.5);
-  const Value a5 = b().mul(c, h), b6 = b().mul(x, h), s7 = b().mul(s, h);
-  const Value bp2 = b().sub(s7, a5);
-  const Value err2 = b().mul(
-      cf(2.0), b().add(b().sub(a5, b().sub(s7, bp2)), b().sub(b6, bp2)));
-  const Value err = b().select(fin1, err1, err2);
-  e = b().select(fin, b().add(e, err), e);
+  // z is 0 when s and err1 are finite and NaN otherwise.
+  const Value z = b().add(b().sub(s, s), b().sub(err1, err1));
+  const mj::Block slow = block({}, true), join = block({Type::F64});
+  b().br_cond(b().cmp(Cond::Ord, z, z), join, {b().add(e, err1)}, slow, {});
+  b().set_block(slow);
+  {
+    const Value fin = b().cmp(Cond::Lt, b().abs(s), cf(kInf));
+    const Value fin1 = b().cmp(Cond::Lt, b().abs(err1), cf(kInf));
+    // err = 2 * two_sum_error(0.5 c, 0.5 x, 0.5 s)
+    const Value h = cf(0.5);
+    const Value a5 = b().mul(c, h), b6 = b().mul(x, h), s7 = b().mul(s, h);
+    const Value bp2 = b().sub(s7, a5);
+    const Value err2 = b().mul(
+        cf(2.0), b().add(b().sub(a5, b().sub(s7, bp2)), b().sub(b6, bp2)));
+    const Value err = b().select(fin1, err1, err2);
+    b().br(join, {b().select(fin, b().add(e, err), e)});
+  }
+  b().set_block(join);
+  e = b().param(join, 0);
   c = s;
 }
 

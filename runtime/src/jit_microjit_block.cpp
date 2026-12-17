@@ -70,8 +70,14 @@ struct BlockGen {
   Value tile_addr(int32_t t) {
     return b().add(bank, ci((int64_t)t * kTileBytes));
   }
-  Value lane_addr(int32_t t, Value i) {
-    return b().add(tile_addr(t), b().shl(i, ci(3)));
+  // Lane i of every tile sits at the same offset from its tile, so one
+  // pointer per lane serves all tiles: tile t is a constant offset from it.
+  Value lane_ptr(Value i) { return b().add(bank, b().shl(i, ci(3))); }
+  Value lane_ld(Type ty, int32_t t, Value i) {
+    return b().load(ty, lane_ptr(i), (int32_t)(t * kTileBytes));
+  }
+  void lane_st(Value v, int32_t t, Value i) {
+    b().store(v, lane_ptr(i), (int32_t)(t * kTileBytes));
   }
 
   // Loop invariants: the scalar that fills each invariant tile.
@@ -303,7 +309,7 @@ struct BlockGen {
     if (c != it.cur.end()) return c->second;
     auto sp = it.splats.find(t);
     if (sp != it.splats.end()) return sp->second;
-    const Value v = b().load(Type::F64V, lane_addr(t, it.i));
+    const Value v = lane_ld(Type::F64V, t, it.i);
     it.cur[t] = v;
     return v;
   }
@@ -459,11 +465,26 @@ struct BlockGen {
           // Consecutive elements from ix[0], the loop variable plus a
           // constant: the contig check at entry proved every trip's index
           // in bounds.
+          // With the loop variable, every such read shares one pointer
+          // and takes its base and constant as the load's offset.
           const auto af = it.aff.find(I.a);
-          const Value at = af != it.aff.end() && it.iv_int.valid()
-                               ? b().add(it.iv_int, ci(af->second))
-                               : b().f64_to_i64(b().extract(ix, 0));
-          set(it, I.y, b().load(Type::F64V, b().add(bp, b().shl(at, ci(3)))));
+          int64_t off = e.voff(base) * 8;
+          Value at;
+          if (af != it.aff.end() && it.iv_int.valid()) {
+            at = it.iv_int;
+            off += af->second * 8;
+          } else {
+            at = b().f64_to_i64(b().extract(ix, 0));
+          }
+          if (off >= INT32_MIN && off <= INT32_MAX) {
+            set(it, I.y,
+                b().load(Type::F64V, b().add(e.V_, b().shl(at, ci(3))),
+                         (int32_t)off));
+          } else {
+            set(it, I.y,
+                b().load(Type::F64V,
+                         b().add(b().add(e.V_, ci(off)), b().shl(at, ci(3)))));
+          }
           return;
         }
         std::vector<Value> idx;
@@ -649,7 +670,7 @@ struct BlockGen {
     if (!hoisted) set_iv(it);  // iv[l] = lo + s + l
     for (size_t k = first; k < last; ++k) lane_instr(it, p.code[k]);
     for (int32_t t : it.wrote)
-      if (hoisted || live_out(t, run)) b().store(it.cur[t], lane_addr(t, it.i));
+      if (hoisted || live_out(t, run)) lane_st(it.cur[t], t, it.i);
     std::vector<Value> back{b().add(it.i, ci(W))};
     if (commit) {
       for (int j = 0; j < W; ++j)
@@ -716,10 +737,10 @@ struct BlockGen {
           const Value i = b().param(head, 0);
           b().br_cond(b().cmp(Cond::Lt, i, n), body, {}, done, {});
           b().set_block(body);
-          const Value pd = lane_addr(I.da, i);
-          const Value t = b().load(Type::F64V, lane_addr(I.c, i));
-          const Value sl = b().load(Type::F64V, lane_addr(p.scratch, i));
-          b().store(b().add(b().load(Type::F64V, pd), b().mul(t, sl)), pd);
+          const Value t = lane_ld(Type::F64V, I.c, i);
+          const Value sl = lane_ld(Type::F64V, p.scratch, i);
+          lane_st(b().add(lane_ld(Type::F64V, I.da, i), b().mul(t, sl)), I.da,
+                  i);
           b().br(head, {b().add(i, ci(W))});
           b().set_block(done);
         } else {
@@ -844,8 +865,7 @@ struct BlockGen {
     out.insert(out.end(), c.begin(), c.end());
     b().br_cond(b().cmp(Cond::Lt, l, n), body, {}, done, out);
     b().set_block(body);
-    commit_lane(
-        c, [&](int32_t t) { return b().load(Type::F64, lane_addr(t, l)); });
+    commit_lane(c, [&](int32_t t) { return lane_ld(Type::F64, t, l); });
     std::vector<Value> back{b().add(l, ci(1))};
     back.insert(back.end(), c.begin(), c.end());
     b().br(head, back);
@@ -1057,7 +1077,7 @@ struct BlockGen {
     set_iv(it);
     for (size_t k = R.first; k < R.last; ++k) lane_instr(it, p.code[k]);
     for (int32_t t : it.wrote)
-      if (live_out(t, 0)) b().store(it.cur[t], lane_addr(t, it.i));
+      if (live_out(t, 0)) lane_st(it.cur[t], t, it.i);
     std::vector<Value> back = c;
     back[0] = b().add(it.i, ci(W));
     for (const Sum& su : sums) {
@@ -1178,10 +1198,9 @@ struct BlockGen {
     b().br_cond(b().cmp(Cond::Lt, l, n), body, {}, done, {});
     b().set_block(body);
     for (const Instr* I : acc) {
-      const Value at = b().f64_to_i64(b().load(Type::F64, lane_addr(I->b, l)));
+      const Value at = b().f64_to_i64(lane_ld(Type::F64, I->b, l));
       const Value pd = b().add(cell_base(*I), b().shl(at, ci(3)));
-      b().store(b().add(b().load(Type::F64, pd),
-                        b().load(Type::F64, lane_addr(I->a, l))),
+      b().store(b().add(b().load(Type::F64, pd), lane_ld(Type::F64, I->a, l)),
                 pd);
     }
     b().br(head, {b().add(l, ci(1))});
@@ -1593,7 +1612,7 @@ struct BlockGen {
       b().set_block(body);
       const Value v =
           b().add(b().splat(b().add(base, b().i64_to_f64(i))), lane_iota);
-      b().store(v, lane_addr(p.iv, i));
+      lane_st(v, p.iv, i);
       b().br(head, {b().add(i, ci(W))});
       b().set_block(done);
     }
@@ -1621,7 +1640,7 @@ struct BlockGen {
     const Value i = b().param(head, 0);
     b().br_cond(b().cmp(Cond::Lt, i, n), body, {}, done, {});
     b().set_block(body);
-    b().store(xv, lane_addr(t, i));
+    lane_st(xv, t, i);
     b().br(head, {b().add(i, ci(W))});
     b().set_block(done);
   }
