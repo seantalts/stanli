@@ -1190,6 +1190,45 @@ void test_verify_dump() {
     st(b, x, 0);
     b.ret();
   });
+  rejects("a use in the sibling arm of its definition", [](Builder& b) {
+    Block t = b.block(), f = b.block(), j = b.block();
+    b.br_cond(ld(b, Type::I32, 0), t, {}, f, {});
+    b.set_block(t);
+    Value x = ld(b, Type::I64, 1);
+    b.br(j);
+    b.set_block(f);
+    st(b, x, 0);
+    b.br(j);
+    b.set_block(j);
+    b.ret();
+  });
+  // A long chain of diamonds: values from the entry and from each join
+  // dominate everything after them; an arm's value does not reach past its
+  // join.
+  const auto diamonds = [](Builder& b, bool leak) {
+    Value base = ld(b, Type::I64, 0), arm_val;
+    for (int k = 0; k < 2000; ++k) {
+      Block t = b.block(), f = b.block(), j = b.block();
+      b.br_cond(ld(b, Type::I32, 1), t, {}, f, {});
+      b.set_block(t);
+      if (k == 7) arm_val = ld(b, Type::I64, 1);
+      b.br(j);
+      b.set_block(f);
+      b.br(j);
+      b.set_block(j);
+    }
+    st(b, leak ? arm_val : base, 0);
+    b.ret();
+  };
+  rejects("a use of an arm's value 1993 joins later",
+          [&](Builder& b) { diamonds(b, true); });
+  {
+    Function fn;
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    diamonds(b, false);
+    std::string err;
+    expect(verify(fn, &err), "verify accepts 2000 diamonds: " + err);
+  }
   rejects("an over-aligned alloca", [](Builder& b) {
     st(b, b.alloca_(64, 32), 0);
     b.ret();

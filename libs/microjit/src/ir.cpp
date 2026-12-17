@@ -626,12 +626,35 @@ bool verify(const Function& fn, std::string* err) {
 
   const std::vector<uint32_t> order = rpo(fn);
   const std::vector<uint32_t> idom = dominators(fn, order);
-  auto dominates = [&](uint32_t a, uint32_t b) {
-    while (true) {
-      if (a == b) return true;
-      if (idom[b] == b || idom[b] == kNone) return false;
-      b = idom[b];
+  // Preorder and postorder numbers of the dominator tree make each
+  // dominance test O(1); walking the idom chain made verify quadratic on
+  // long chains of diamonds.
+  std::vector<uint32_t> pre(nb, kNone), post(nb, kNone);
+  {
+    std::vector<std::vector<uint32_t>> kids(nb);
+    for (uint32_t b : order)
+      if (idom[b] != kNone && idom[b] != b) kids[idom[b]].push_back(b);
+    uint32_t n_pre = 0, n_post = 0;
+    std::vector<std::pair<uint32_t, size_t>> st;
+    if (!order.empty()) {
+      st.push_back({order[0], 0});
+      pre[order[0]] = n_pre++;
     }
+    while (!st.empty()) {
+      auto& top = st.back();
+      if (top.second < kids[top.first].size()) {
+        const uint32_t c = kids[top.first][top.second++];
+        pre[c] = n_pre++;
+        st.push_back({c, 0});
+      } else {
+        post[top.first] = n_post++;
+        st.pop_back();
+      }
+    }
+  }
+  auto dominates = [&](uint32_t a, uint32_t b) {
+    return pre[a] != kNone && pre[b] != kNone && pre[a] <= pre[b] &&
+           post[b] <= post[a];
   };
   auto T = [&](uint32_t v) { return fn.insts[v].type; };
   for (uint32_t b : order) {
