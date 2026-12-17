@@ -1339,15 +1339,37 @@ struct BlockGen {
     // count rounded down to 4; no blocks below kMinBlockTrips.
     int64_t B = 64;
     bool static_trip = false;
-    int64_t strip = 0;
+    int64_t strip = 0, slo = 0;
+    // With constant bounds, vm_run_block_for's checks below have one
+    // answer, decided here: a loop that passes them needs no copy of the
+    // plain loop for the case that they fail, and one that fails them runs
+    // only the plain loop.
+    bool static_ok = false;
     if (cp.const_bounds) {
       const auto clo = e.fn_consts_.vals.find(e.in(op, 0).v);
       const auto chi = e.fn_consts_.vals.find(e.in(op, 1).v);
       if (clo != e.fn_consts_.vals.end() && chi != e.fn_consts_.vals.end()) {
         static_trip = true;
-        strip = (int64_t)chi->second - (int64_t)clo->second + 1;
+        slo = (int64_t)clo->second;
+        strip = (int64_t)chi->second - slo + 1;
         if (strip < 64) B = strip & ~int64_t{3};
         if (strip < kMinBlockTrips || strip < B) B = 0;
+        if (B > 0 && std::fabs(clo->second) < 1e15 &&
+            std::fabs(chi->second) < 1e15) {
+          static_ok = strip >= kMinTileTrips && strip >= kMinBlockTrips &&
+                      slo >= INT32_MIN && slo <= INT32_MAX &&
+                      strip <= (int64_t)INT32_MAX - slo + 1;
+          for (const auto& cc : plan.contig_checks) {
+            const int64_t size = e.m_.types[cc.base].size();
+            const int64_t first =
+                cc.wrapped ? (int64_t)(int32_t)((uint32_t)(int32_t)slo +
+                                                (uint32_t)cc.off)
+                           : slo + cc.off;
+            static_ok = static_ok && strip <= size && first >= 0 &&
+                        first <= size - strip;
+          }
+          if (!static_ok) B = 0;
+        }
       }
     }
     const bool chunk = B == 64 && (op.law & kForChunkReduce) != 0;
@@ -1398,41 +1420,46 @@ struct BlockGen {
       const mj::Block tiles = e.block({Type::I64, Type::I64, Type::I32});
       const mj::Block after_full = e.block({Type::I64});
       tail = e.block({Type::I64});
-      // vm_run_block_for's checks.
-      Value ok = b().cmp(Cond::Ge, trip, ci(kMinTileTrips));
-      ok = b().band(ok, b().cmp(Cond::Ge, trip, ci(kMinBlockTrips)));
-      ok = b().band(ok, b().cmp(Cond::Ge, lo, ci(INT32_MIN)));
-      ok = b().band(ok, b().cmp(Cond::Le, lo, ci(INT32_MAX)));
-      ok = b().band(ok, b().cmp(Cond::Le, trip,
-                                b().add(b().sub(ci(INT32_MAX), lo), ci(1))));
-      for (const auto& cc : plan.contig_checks) {
-        const int64_t size = e.m_.types[cc.base].size();
-        Value first;
-        if (cc.wrapped) {
-          const Value l32 = b().narrow(lo);
-          first = b().sext(b().add(l32, e.ci32(cc.off)));
-        } else {
-          first = b().add(lo, ci(cc.off));
+      const mj::Block setup = e.block();
+      if (static_ok) {
+        b().br(setup, {});
+      } else {
+        // vm_run_block_for's checks.
+        Value ok = b().cmp(Cond::Ge, trip, ci(kMinTileTrips));
+        ok = b().band(ok, b().cmp(Cond::Ge, trip, ci(kMinBlockTrips)));
+        ok = b().band(ok, b().cmp(Cond::Ge, lo, ci(INT32_MIN)));
+        ok = b().band(ok, b().cmp(Cond::Le, lo, ci(INT32_MAX)));
+        ok = b().band(ok, b().cmp(Cond::Le, trip,
+                                  b().add(b().sub(ci(INT32_MAX), lo), ci(1))));
+        for (const auto& cc : plan.contig_checks) {
+          const int64_t size = e.m_.types[cc.base].size();
+          Value first;
+          if (cc.wrapped) {
+            const Value l32 = b().narrow(lo);
+            first = b().sext(b().add(l32, e.ci32(cc.off)));
+          } else {
+            first = b().add(lo, ci(cc.off));
+          }
+          ok = b().band(ok, b().cmp(Cond::Le, trip, ci(size)));
+          ok = b().band(ok, b().cmp(Cond::Ge, first, ci(0)));
+          ok = b().band(ok, b().cmp(Cond::Le, first, b().sub(ci(size), trip)));
         }
-        ok = b().band(ok, b().cmp(Cond::Le, trip, ci(size)));
-        ok = b().band(ok, b().cmp(Cond::Ge, first, ci(0)));
-        ok = b().band(ok, b().cmp(Cond::Le, first, b().sub(ci(size), trip)));
+        // When a check fails, the whole loop runs as its own copy of the plain
+        // loop, so that setup's values dominate every block state below.
+        const mj::Block rep_pre = e.block();
+        b().br_cond(ok, setup, {}, rep_pre, {});
+        b().set_block(rep_pre);
+        bump(1);
+        e.env_.clear();
+        rem_pre = e.remaining_;
+        e.plain_loop(op, depth, lo, b().add(lo, tripc));
+        if (!e.err_.empty()) return true;
+        e.spill_all();
+        e.last_adj_ = Emitter::LastAdj{};
+        b().br(exit, {});
+        // The second copy reads the same values as the first.
+        e.remaining_ = rem_pre;
       }
-      // When a check fails, the whole loop runs as its own copy of the plain
-      // loop, so that setup's values dominate every block state below.
-      const mj::Block setup = e.block(), rep_pre = e.block();
-      b().br_cond(ok, setup, {}, rep_pre, {});
-      b().set_block(rep_pre);
-      bump(1);
-      e.env_.clear();
-      rem_pre = e.remaining_;
-      e.plain_loop(op, depth, lo, b().add(lo, tripc));
-      if (!e.err_.empty()) return true;
-      e.spill_all();
-      e.last_adj_ = Emitter::LastAdj{};
-      b().br(exit, {});
-      // The second copy reads the same values as the first.
-      e.remaining_ = rem_pre;
       b().set_block(setup);
       emit_setup(bank_bytes);
       if (!e.err_.empty()) return true;
@@ -1520,7 +1547,31 @@ struct BlockGen {
                      b().add(b().add(lo, s), n), then});
       }
       b().set_block(tail);
-      {
+      // With constant bounds every path reaches the tail at the same trip:
+      // after the full blocks and the partial block, or after the plain
+      // loop that replays a failed block up to its end.
+      int64_t tail0 = strip;
+      if (static_ok) {
+        if (B == 64) {
+          tail0 = strip / 64 * 64;
+          const int64_t rest = strip - tail0;
+          if (tail0 > 0 && rest >= 4) tail0 += rest & ~int64_t{3};
+        } else {
+          tail0 = B;
+        }
+      }
+      if (static_ok && (tail0 == strip || e.unroll_fits(op, strip - tail0))) {
+        // Its few trips, as copies of the body. They read the values that
+        // the plain loop below reads.
+        const std::vector<uint32_t> rem_tail = e.remaining_;
+        e.env_.clear();
+        e.unrolled_trips(op, depth, slo + tail0, strip - tail0);
+        if (!e.err_.empty()) return true;
+        e.spill_all();
+        e.last_adj_ = Emitter::LastAdj{};
+        b().br(exit, {});
+        e.remaining_ = rem_tail;
+      } else {
         const Value s = b().param(tail, 0);
         const mj::Block go = e.block();
         b().br_cond(b().cmp(Cond::Lt, s, trip), go, {}, exit, {});

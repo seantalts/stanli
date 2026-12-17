@@ -3346,6 +3346,177 @@ void test_block_for_fail_lane() {
   }
 }
 
+// Loops with constant bounds: the C++ JIT writes fewer than kMinBlockTrips
+// trips as copies of the body, decides a block loop's entry checks while it
+// compiles, and writes the trips after the last block as copies too. Each
+// engine must give the interpreter's bits: the log density, the gradient,
+// and where a Reject stops the loop (in a copy, in the block, in the tail).
+void test_const_trip_loops() {
+  // A joint model runs its gradient as one function (fwdbwd_fn), whose
+  // block loops have no tape; others run fwd_fn, then bwd_fn.
+  const auto grad = [](InterpRunner& r, const Model& M,
+                       const std::vector<double>& pt, double* lp) {
+    if (M.ad.fwdbwd_fn == kNone) return gradient(r, pt, lp);
+    std::vector<double> g(pt.size());
+    *lp = r.gradient(pt.data(), 1.0, g.data());
+    return g;
+  };
+  // Returns how many loops the C++ JIT wrote as copies (-1: no JIT).
+  const auto check = [&](const std::string& tag, const Model& M,
+                         const std::vector<double>& pt, bool fails) {
+    int unrolled = -1;
+    auto r_i = runner(M);
+    double lp_i = 0;
+    std::vector<double> g_i;
+    if (fails) {
+      expect_true(tag + " interp throws",
+                  throws<std::domain_error>([&] { grad(*r_i, M, pt, &lp_i); },
+                                            "const trip reject"));
+      lp_i = r_i->frame().lp;
+    } else {
+      g_i = grad(*r_i, M, pt, &lp_i);
+    }
+    if (!jit_available()) return unrolled;
+    for (const bool cpp : {false, true}) {
+      const std::string who = tag + (cpp ? " cpp_jit" : " jit");
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      pol.cpp_jit = cpp;
+      pol.stats = cpp;
+      JitEntries e;
+      if (M.ad.fwdbwd_fn != kNone) {
+        e.fwd = M.ad.fwdbwd_fn;
+      } else {
+        e.fwd = M.ad.fwd_fn;
+        e.bwd = M.ad.bwd_fn;
+      }
+      std::string diag;
+      set_diagnostic_sink(
+          [&](const char* text, std::size_t len) { diag.append(text, len); });
+      auto code = JitRunner::compile(M.m, e, pol, who);
+      set_diagnostic_sink(nullptr);
+      const size_t at = diag.find("unrolled_loops=");
+      if (cpp && at != std::string::npos)
+        unrolled = std::atoi(diag.c_str() + at + 15);
+      expect_true(who + " compiles", code && code->compiled());
+      if (!code || !code->compiled()) continue;
+      expect_true(who + " runs native", code->runs_native(e.fwd));
+      auto r_j = runner(M);
+      r_j->set_jit(code);
+      double lp_j = 0;
+      if (fails) {
+        expect_true(who + " throws",
+                    throws<std::domain_error>([&] { grad(*r_j, M, pt, &lp_j); },
+                                              "const trip reject"));
+        expect_true(who + " lp at the reject",
+                    same_bits(r_j->frame().lp, lp_i));
+        continue;
+      }
+      const std::vector<double> g_j = grad(*r_j, M, pt, &lp_j);
+      expect_true(who + " lp", same_bits(lp_j, lp_i));
+      bool same = g_j.size() == g_i.size();
+      for (size_t k = 0; same && k < g_i.size(); ++k)
+        same = same_bits(g_j[k], g_i[k]);
+      expect_true(who + " gradient", same);
+    }
+    return unrolled;
+  };
+  // x[k] cycles through values below and above 1, so both arms of the
+  // Select run in every loop.
+  const auto point = [](int n, int fail_at) {
+    std::vector<double> pt{0.7};
+    for (int k = 0; k < n; ++k) pt.push_back(0.3 + 0.25 * (k % 5));
+    if (fail_at >= 0) pt[(size_t)fail_at + 1] = -1.0;
+    return pt;
+  };
+
+  // 1. A FOR_BLOCK loop with a Select, a Reject, an indexed adjoint (x[i]),
+  //    a shadow write (mu) and a target term computed before the loop.
+  //    4..8 trips run as the plain loop (the body is too large to copy);
+  //    9, 40 and 42 run as one block, and 9 and 42 have a tail (1 and 2
+  //    trips) written as copies.
+  for (const int n : {4, 5, 6, 7, 8, 9, 40, 42}) {
+    auto M = std::make_unique<Model>();
+    Builder b(M->m);
+    M->lp = b.begin_function(FunctionRole::LogProb);
+    const ValueId mu = b.param(Type::scalar());
+    const ValueId x = b.param(Type::vec(n));
+    const ValueId mm = b.binary(BinaryOp::Mul, mu, mu);
+    b.for_loop(b.constant_i32(0), b.constant_i32(n - 1), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 b.target_add(mm);
+                 const ValueId xi = b.extract(x, {iv});
+                 const ValueId big = b.cmp(CmpOp::Gt, xi, b.constant(1.0));
+                 const ValueId s =
+                     b.select(big, b.binary(BinaryOp::Mul, xi, mu), mu);
+                 const ValueId bad = b.cmp(CmpOp::Lt, xi, b.constant(0.0));
+                 b.if_else(
+                     bad,
+                     [&] {
+                       b.reject("const trip reject", {xi});
+                       return std::vector<ValueId>{};
+                     },
+                     [&] { return std::vector<ValueId>{}; });
+                 b.target_add(b.unary(UnaryOp::Log, xi));
+                 b.target_add(b.binary(BinaryOp::Mul, s, mu));
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : M->m.region(M->m.functions[M->lp].body).ops)
+      if (M->m.op(oi).kind == OpKind::For) M->m.or_op_law(oi, kForBlock);
+    AdOptions jopt;
+    jopt.joint = true;
+    M->ad = build_reverse_ad(M->m, M->lp, jopt);
+    lower_to_core(M->m);
+    bool block = false;
+    for (OpId oi : M->m.region(M->m.functions[M->ad.fwdbwd_fn].body).ops)
+      block |=
+          M->m.op(oi).kind == OpKind::For && (M->m.op(oi).law & kForBlock) != 0;
+    const std::string tag = "const_trip block n=" + std::to_string(n);
+    expect_true(tag + " stays a block loop", block);
+    check(tag, *M, point(n, -1), false);
+    for (const int fail_at : {1, n / 2, n - 1})
+      check(tag + " reject at " + std::to_string(fail_at), *M,
+            point(n, fail_at), true);
+  }
+
+  // 2. Plain loops with a carried value, one nested in another: the copies
+  //    pass the carried value on, and the inner loop runs in each copy of
+  //    the outer one.
+  for (const int n : {1, 3, 8}) {
+    auto M = make([&](Builder& b) {
+      const ValueId mu = b.param(Type::scalar());
+      const ValueId x = b.param(Type::vec(n));
+      const auto acc = b.for_loop(
+          b.constant_i32(0), b.constant_i32(n - 1), {b.constant(0.0)},
+          [&](ValueId iv, const std::vector<ValueId>& c) {
+            const ValueId xi = b.extract(x, {iv});
+            const ValueId bad = b.cmp(CmpOp::Lt, xi, b.constant(0.0));
+            b.if_else(
+                bad,
+                [&] {
+                  b.reject("const trip reject", {xi});
+                  return std::vector<ValueId>{};
+                },
+                [&] { return std::vector<ValueId>{}; });
+            const auto in =
+                b.for_loop(b.constant_i32(1), b.constant_i32(2), {c[0]},
+                           [&](ValueId j, const std::vector<ValueId>& d) {
+                             const ValueId fj = b.cast(CastOp::ToF64, j);
+                             return std::vector<ValueId>{b.fma(
+                                 b.binary(BinaryOp::Mul, xi, fj), mu, d[0])};
+                           });
+            return std::vector<ValueId>{
+                b.binary(BinaryOp::Add, in[0], b.unary(UnaryOp::Log, xi))};
+          });
+      b.target_add(acc[0]);
+    });
+    const std::string tag = "const_trip carried n=" + std::to_string(n);
+    const int u = check(tag, *M, point(n, -1), false);
+    expect_true(tag + " some loops become copies", u < 0 || u >= 1);
+    check(tag + " reject", *M, point(n, n - 1), true);
+  }
+}
+
 // The second review of the FOR_BLOCK SIMD schedules: the interpreter and the
 // JIT must make the same block-math choice and keep the scalar loop's tape.
 void test_block_simd_parity() {
@@ -8457,6 +8628,7 @@ int main() {
        test_activity_primal_reads_and_inplace_linear_adj},
       {"deferred_adj_zero_and_overwrite", test_deferred_adj_zero_and_overwrite},
       {"block_for_fail_lane", test_block_for_fail_lane},
+      {"const_trip_loops", test_const_trip_loops},
       {"block_simd_parity", test_block_simd_parity},
       {"block_lane_call_unary", test_block_lane_call_unary},
       {"block_lane_call_binary", test_block_lane_call_binary},

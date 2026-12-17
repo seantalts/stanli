@@ -72,14 +72,15 @@ namespace cppjit {
 bool built() noexcept;
 
 struct Stats {
-  uint64_t ops_native = 0;     // static ops lowered to machine code
-  uint64_t ops_fallback = 0;   // static ops that call the interpreter
-  uint64_t kernel_calls = 0;   // CallKernel/Rng sites
-  uint64_t block_loops = 0;    // FOR_BLOCK loops run as NEON blocks
-  uint64_t guarded_loops = 0;  // FOR_BLOCK loops native below the threshold
-  uint64_t vm_loops = 0;       // ... that hand longer loops to the VM
-  uint64_t pinned_fp = 0;      // loop-carried values kept in registers
-  uint64_t env_spills = 0;     // times the environment grew past kEnvCap
+  uint64_t ops_native = 0;      // static ops lowered to machine code
+  uint64_t ops_fallback = 0;    // static ops that call the interpreter
+  uint64_t kernel_calls = 0;    // CallKernel/Rng sites
+  uint64_t block_loops = 0;     // FOR_BLOCK loops run as NEON blocks
+  uint64_t guarded_loops = 0;   // FOR_BLOCK loops native below the threshold
+  uint64_t vm_loops = 0;        // ... that hand longer loops to the VM
+  uint64_t unrolled_loops = 0;  // For loops emitted as copies of the body
+  uint64_t pinned_fp = 0;       // loop-carried values kept in registers
+  uint64_t env_spills = 0;      // times the environment grew past kEnvCap
   uint64_t code_bytes = 0;
   double compile_us = 0;
   std::string fallback_kinds;  // "Kind.sub xN,..." of the fallback ops

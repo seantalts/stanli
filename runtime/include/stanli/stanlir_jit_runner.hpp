@@ -78,7 +78,11 @@ struct JitPolicy {
   // model evaluated a handful of times (a test, a one-off log density)
   // never pays for it, while a sampler compiles during its first
   // iterations. Both paths give the same bits, so the count changes only
-  // speed.
+  // speed. The C++ JIT compiles much faster (0.8 to 11 ms for small
+  // posteriordb models), but compiling at run 1 instead of run 16 saves
+  // at most 15 interpreted runs (under 0.5 ms for those models), and 1, 2
+  // and 4 changed a 200 + 200 iteration sampling run by no more than the
+  // run-to-run spread.
   uint32_t min_runs = 16;
   // One diagnostic line per compile, and a summary at exit.
   bool stats = false;

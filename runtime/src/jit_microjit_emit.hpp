@@ -163,6 +163,14 @@ class Env {
 };
 // The most keys the environment holds between ops (see emit_region).
 constexpr size_t kEnvCap = 4096;
+// A For loop with constant bounds and fewer than kMinBlockTrips trips
+// (which every engine runs as the plain loop) becomes straight-line
+// copies of its body when the copies hold fewer than this many ops.
+// The trips after a block loop's last block follow the same rule. A
+// budget of 256 ran a few small models 3-5% faster on x86-64 and others
+// 2-3% slower, and it made the code 8.5% larger (geomean over the
+// corpus) against 3.4% for 64.
+constexpr int64_t kUnrollOps = 64;
 
 class Emitter {
   friend struct BlockGen;
@@ -422,6 +430,15 @@ class Emitter {
   bool lower_cold_if(const Op& op, int depth);
   bool lower_for(OpId oi, const Op& op, int depth);
   void plain_loop(const Op& op, int depth, mj::Value from, mj::Value end);
+  // A For with constant bounds and few trips (kUnrollOps), emitted as
+  // copies of its body; false, with nothing emitted, for any other loop.
+  bool lower_unrolled_for(const Op& op, int depth);
+  // Whether n copies of For `op`'s body hold fewer than kUnrollOps ops.
+  bool unroll_fits(const Op& op, int64_t n) const;
+  // Trips [first, first + n) of For `op` as copies of its body, with the
+  // loop variable a constant in each. The loop-carried values go from
+  // copy to copy; the caller sets them before and reads them after.
+  void unrolled_trips(const Op& op, int depth, int64_t first, int64_t n);
   bool lower_while(const Op& op, int depth);
 
   // Index checks. A checked index of scalar v into `size` elements: the

@@ -765,6 +765,7 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
           " block_loops=" + std::to_string(c.stats.block_loops) +
           " guarded_loops=" + std::to_string(c.stats.guarded_loops) +
           " vm_loops=" + std::to_string(c.stats.vm_loops) +
+          " unrolled_loops=" + std::to_string(c.stats.unrolled_loops) +
           " env_spills=" + std::to_string(c.stats.env_spills) +
           " code_bytes=" + std::to_string(c.stats.code_bytes) +
           (c.stats.fallback_kinds.empty()
