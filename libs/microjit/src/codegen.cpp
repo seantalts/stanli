@@ -319,163 +319,172 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
   if (!allocate(fn, ri, outgoing, al, err, opt.regalloc_stress)) return false;
   double t3 = times ? now_us() : 0;
 
-  std::unique_ptr<Emitter> em =
-      t.isa == Isa::A64 ? make_a64_emitter(t, ri) : make_x64_emitter(t, ri);
-  if (!em) {
-    if (err) *err = "no emitter for this target";
-    return false;
-  }
-  em->attach(&fn, &al);
-  em->prologue(outgoing);
-
-  auto bytes_of = [&](uint32_t v) { return value_bytes(fn.insts[v].type, ri); };
-  // Incoming arguments to the entry block's parameters.
-  {
-    abi_args(ri, fn.sig.args, args);
-    std::vector<Mv> mv;
-    const std::vector<uint32_t>& ps = fn.blocks[0].params;
-    for (size_t i = 0; i < ps.size(); ++i) {
-      const int cls = reg_class(fn.sig.args[i]);
-      const Loc src = args[i].in_reg
-                          ? Loc::r(args[i].reg)
-                          : Loc::fp(em->incoming_base() + args[i].off);
-      const int bytes =
-          args[i].in_reg ? 8 : (fn.sig.args[i] == Type::I32 ? 4 : 8);
-      mv.push_back({al.loc[ps[i]], src, cls, bytes});
+  // Code that a conditional branch cannot span (over 1 MB on a64) is
+  // emitted a second time with far branches.
+  for (const bool far : {false, true}) {
+    std::unique_ptr<Emitter> em =
+        t.isa == Isa::A64 ? make_a64_emitter(t, ri) : make_x64_emitter(t, ri);
+    if (!em) {
+      if (err) *err = "no emitter for this target";
+      return false;
     }
-    pmove(*em, mv, true);
-  }
+    em->attach(&fn, &al);
+    if (far || opt.far_branches) em->set_far_branches();
+    em->prologue(outgoing);
 
-  std::vector<int> lab(fn.blocks.size(), -1);
-  for (uint32_t b : al.order) lab[b] = em->label();
-  auto edge_moves = [&](const Function::Edge& e) {
-    std::vector<Mv> mv;
-    const BlockData& tb = fn.blocks[e.block];
-    for (uint32_t i = 0; i < e.n; ++i) {
-      const uint32_t p = tb.params[i];
-      mv.push_back({al.loc[p], al.loc[e.args[i]], reg_class(fn.insts[p].type),
-                    bytes_of(p)});
-    }
-    size_t w = 0;
-    for (const Mv& m : mv)
-      if (m.d.kind != Loc::None && !same(m.d, m.cls, m.s, m.cls)) mv[w++] = m;
-    mv.resize(w);
-    return mv;
-  };
-
-  // A scalar Cmp that only the BrCond right after it reads becomes a
-  // compare and a conditional branch.
-  std::vector<uint32_t> uses(fn.insts.size(), 0);
-  for (uint32_t b : al.order)
-    for (uint32_t id : fn.blocks[b].insts)
-      for_each_operand(fn, fn.insts[id], [&](uint32_t u) { ++uses[u]; });
-  auto fused_cmp = [&](const BlockData& bd) -> uint32_t {
-    const size_t n = bd.insts.size();
-    if (n < 2) return kNone;
-    const Inst& br = fn.insts[bd.insts[n - 1]];
-    const uint32_t c = bd.insts[n - 2];
-    if (br.op != Op::BrCond || br.a != c || fn.insts[c].op != Op::Cmp ||
-        uses[c] != 1 || !em->can_branch_cmp(c))
-      return kNone;
-    return c;
-  };
-
-  for (size_t k = 0; k < al.order.size(); ++k) {
-    const uint32_t b = al.order[k];
-    const uint32_t next = k + 1 < al.order.size() ? al.order[k + 1] : kNone;
-    em->bind(lab[b]);
-    const uint32_t fcmp = fused_cmp(fn.blocks[b]);
-    // Branches on the BrCond's condition.
-    auto branch = [&](uint32_t v, bool t, int l) {
-      if (fcmp != kNone)
-        em->branch_cmp(fcmp, t, l);
-      else
-        em->branch(v, t, l);
+    auto bytes_of = [&](uint32_t v) {
+      return value_bytes(fn.insts[v].type, ri);
     };
-    for (uint32_t id : fn.blocks[b].insts) {
-      const Inst& in = fn.insts[id];
-      if (id == fcmp) continue;
-      switch (in.op) {
-        case Op::Call: {
-          const Sig& sig = fn.sigs[in.c];
-          abi_args(ri, sig.args, args);
-          for (uint32_t v : al.call_saves[id])
-            em->move(Loc::sp(al.save_slot[v]), al.loc[v],
-                     reg_class(fn.insts[v].type), bytes_of(v));
-          std::vector<Mv> mv;
-          const uint32_t* ca = fn.call_args(in);
-          for (uint32_t i = 0; i < in.b; ++i) {
-            const int cls = reg_class(sig.args[i]);
-            const Loc d =
-                args[i].in_reg ? Loc::r(args[i].reg) : Loc::sp(args[i].off);
-            mv.push_back(
-                {d, al.loc[ca[i]], cls, args[i].in_reg ? 8 : args[i].bytes});
+    // Incoming arguments to the entry block's parameters.
+    {
+      abi_args(ri, fn.sig.args, args);
+      std::vector<Mv> mv;
+      const std::vector<uint32_t>& ps = fn.blocks[0].params;
+      for (size_t i = 0; i < ps.size(); ++i) {
+        const int cls = reg_class(fn.sig.args[i]);
+        const Loc src = args[i].in_reg
+                            ? Loc::r(args[i].reg)
+                            : Loc::fp(em->incoming_base() + args[i].off);
+        const int bytes =
+            args[i].in_reg ? 8 : (fn.sig.args[i] == Type::I32 ? 4 : 8);
+        mv.push_back({al.loc[ps[i]], src, cls, bytes});
+      }
+      pmove(*em, mv, true);
+    }
+
+    std::vector<int> lab(fn.blocks.size(), -1);
+    for (uint32_t b : al.order) lab[b] = em->label();
+    auto edge_moves = [&](const Function::Edge& e) {
+      std::vector<Mv> mv;
+      const BlockData& tb = fn.blocks[e.block];
+      for (uint32_t i = 0; i < e.n; ++i) {
+        const uint32_t p = tb.params[i];
+        mv.push_back({al.loc[p], al.loc[e.args[i]], reg_class(fn.insts[p].type),
+                      bytes_of(p)});
+      }
+      size_t w = 0;
+      for (const Mv& m : mv)
+        if (m.d.kind != Loc::None && !same(m.d, m.cls, m.s, m.cls)) mv[w++] = m;
+      mv.resize(w);
+      return mv;
+    };
+
+    // A scalar Cmp that only the BrCond right after it reads becomes a
+    // compare and a conditional branch.
+    std::vector<uint32_t> uses(fn.insts.size(), 0);
+    for (uint32_t b : al.order)
+      for (uint32_t id : fn.blocks[b].insts)
+        for_each_operand(fn, fn.insts[id], [&](uint32_t u) { ++uses[u]; });
+    auto fused_cmp = [&](const BlockData& bd) -> uint32_t {
+      const size_t n = bd.insts.size();
+      if (n < 2) return kNone;
+      const Inst& br = fn.insts[bd.insts[n - 1]];
+      const uint32_t c = bd.insts[n - 2];
+      if (br.op != Op::BrCond || br.a != c || fn.insts[c].op != Op::Cmp ||
+          uses[c] != 1 || !em->can_branch_cmp(c))
+        return kNone;
+      return c;
+    };
+
+    for (size_t k = 0; k < al.order.size(); ++k) {
+      const uint32_t b = al.order[k];
+      const uint32_t next = k + 1 < al.order.size() ? al.order[k + 1] : kNone;
+      em->bind(lab[b]);
+      const uint32_t fcmp = fused_cmp(fn.blocks[b]);
+      // Branches on the BrCond's condition.
+      auto branch = [&](uint32_t v, bool t, int l) {
+        if (fcmp != kNone)
+          em->branch_cmp(fcmp, t, l);
+        else
+          em->branch(v, t, l);
+      };
+      for (uint32_t id : fn.blocks[b].insts) {
+        const Inst& in = fn.insts[id];
+        if (id == fcmp) continue;
+        switch (in.op) {
+          case Op::Call: {
+            const Sig& sig = fn.sigs[in.c];
+            abi_args(ri, sig.args, args);
+            for (uint32_t v : al.call_saves[id])
+              em->move(Loc::sp(al.save_slot[v]), al.loc[v],
+                       reg_class(fn.insts[v].type), bytes_of(v));
+            std::vector<Mv> mv;
+            const uint32_t* ca = fn.call_args(in);
+            for (uint32_t i = 0; i < in.b; ++i) {
+              const int cls = reg_class(sig.args[i]);
+              const Loc d =
+                  args[i].in_reg ? Loc::r(args[i].reg) : Loc::sp(args[i].off);
+              mv.push_back(
+                  {d, al.loc[ca[i]], cls, args[i].in_reg ? 8 : args[i].bytes});
+            }
+            pmove(*em, mv, true);
+            em->call(fn.call_target(in));
+            if (in.type != Type::Void && al.loc[id].kind != Loc::None) {
+              const int cls = reg_class(in.type);
+              em->move(al.loc[id], Loc::r(ri.ret[cls]), cls, 8);
+            }
+            for (uint32_t v : al.call_saves[id])
+              em->move(al.loc[v], Loc::sp(al.save_slot[v]),
+                       reg_class(fn.insts[v].type), bytes_of(v));
+            break;
           }
-          pmove(*em, mv, true);
-          em->call(fn.call_target(in));
-          if (in.type != Type::Void && al.loc[id].kind != Loc::None) {
-            const int cls = reg_class(in.type);
-            em->move(al.loc[id], Loc::r(ri.ret[cls]), cls, 8);
+          case Op::Br: {
+            Function::Edge e[2];
+            fn.succs(in, e);
+            pmove(*em, edge_moves(e[0]), false);
+            if (e[0].block != next) em->jump(lab[e[0].block]);
+            break;
           }
-          for (uint32_t v : al.call_saves[id])
-            em->move(al.loc[v], Loc::sp(al.save_slot[v]),
-                     reg_class(fn.insts[v].type), bytes_of(v));
-          break;
-        }
-        case Op::Br: {
-          Function::Edge e[2];
-          fn.succs(in, e);
-          pmove(*em, edge_moves(e[0]), false);
-          if (e[0].block != next) em->jump(lab[e[0].block]);
-          break;
-        }
-        case Op::BrCond: {
-          Function::Edge e[2];
-          fn.succs(in, e);
-          const std::vector<Mv> m0 = edge_moves(e[0]), m1 = edge_moves(e[1]);
-          if (m0.empty() && m1.empty()) {
-            if (e[0].block == next) {
-              branch(in.a, false, lab[e[1].block]);
-            } else {
+          case Op::BrCond: {
+            Function::Edge e[2];
+            fn.succs(in, e);
+            const std::vector<Mv> m0 = edge_moves(e[0]), m1 = edge_moves(e[1]);
+            if (m0.empty() && m1.empty()) {
+              if (e[0].block == next) {
+                branch(in.a, false, lab[e[1].block]);
+              } else {
+                branch(in.a, true, lab[e[0].block]);
+                if (e[1].block != next) em->jump(lab[e[1].block]);
+              }
+            } else if (m0.empty()) {
               branch(in.a, true, lab[e[0].block]);
+              pmove(*em, m1, false);
+              if (e[1].block != next) em->jump(lab[e[1].block]);
+            } else if (m1.empty()) {
+              branch(in.a, false, lab[e[1].block]);
+              pmove(*em, m0, false);
+              if (e[0].block != next) em->jump(lab[e[0].block]);
+            } else {
+              const int lf = em->label();
+              branch(in.a, false, lf);
+              pmove(*em, m0, false);
+              em->jump(lab[e[0].block]);
+              em->bind(lf);
+              pmove(*em, m1, false);
               if (e[1].block != next) em->jump(lab[e[1].block]);
             }
-          } else if (m0.empty()) {
-            branch(in.a, true, lab[e[0].block]);
-            pmove(*em, m1, false);
-            if (e[1].block != next) em->jump(lab[e[1].block]);
-          } else if (m1.empty()) {
-            branch(in.a, false, lab[e[1].block]);
-            pmove(*em, m0, false);
-            if (e[0].block != next) em->jump(lab[e[0].block]);
-          } else {
-            const int lf = em->label();
-            branch(in.a, false, lf);
-            pmove(*em, m0, false);
-            em->jump(lab[e[0].block]);
-            em->bind(lf);
-            pmove(*em, m1, false);
-            if (e[1].block != next) em->jump(lab[e[1].block]);
+            break;
           }
-          break;
+          case Op::Ret:
+            if (in.a != kNone) {
+              const int cls = reg_class(fn.insts[in.a].type);
+              em->move(Loc::r(ri.ret[cls]), al.loc[in.a], cls, 8);
+            }
+            em->epilogue();
+            break;
+          default:
+            em->inst(id);
+            break;
         }
-        case Op::Ret:
-          if (in.a != kNone) {
-            const int cls = reg_class(fn.insts[in.a].type);
-            em->move(Loc::r(ri.ret[cls]), al.loc[in.a], cls, 8);
-          }
-          em->epilogue();
-          break;
-        default:
-          em->inst(id);
-          break;
       }
     }
+    out = Code();
+    out.target = t;
+    out.spills = al.nspilled;
+    if (em->finish(out, err)) break;
+    if (far || !em->needs_far_branches()) return false;
+    if (err) err->clear();
   }
-  out = Code();
-  out.target = t;
-  out.spills = al.nspilled;
-  if (!em->finish(out, err)) return false;
   if (times) {
     const double t4 = now_us();
     times->verify += t1 - t0;

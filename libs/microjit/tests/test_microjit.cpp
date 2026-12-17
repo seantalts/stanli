@@ -815,6 +815,34 @@ void test_branch_on_compare() {
   }
 }
 
+// A conditional branch over more than 1 MB of code: a64 emits the function
+// again with far branches. The second compare has two uses, so it is not
+// fused into its branch.
+void test_far_branches() {
+  for (bool fused : {true, false})
+    check(std::string("branch over 1 MB") + (fused ? " fused" : ""),
+          [fused](Builder& b) {
+            for (int pair = 0; pair < 2; ++pair) {
+              const Value c = b.cmp(Cond::Lt, ld(b, Type::F64, 1 + pair * 10),
+                                    ld(b, Type::F64, 2));
+              const Block no = b.block(), yes = b.block();
+              const Block join = b.block({Type::F64});
+              b.br_cond(c, yes, {}, no, {});
+              b.set_block(no);
+              Value acc = ld(b, Type::F64, 0);
+              for (int i = 0; i < 300000; ++i)
+                acc = b.add(acc, ld(b, Type::F64, i));
+              b.br(join, {acc});
+              b.set_block(yes);
+              const Value one = b.cf64(1.0);
+              b.br(join, {fused ? one : b.add(one, b.select(c, one, one))});
+              b.set_block(join);
+              st(b, b.param(join, 0), pair);
+            }
+            b.ret();
+          });
+}
+
 // Hot calls in a loop with many values live across them and used only
 // after the loop: the allocator may keep such values in their stack slots
 // rather than save them around every call.
@@ -887,6 +915,25 @@ void test_large_frames() {
       st(b, s, 0);
       b.ret();
     });
+  // About 48 KB of spill slots, live all at once: spill offsets pass the
+  // 32 KB reach of an a64 load or store immediate.
+  check("spill slots beyond 32 KB", [](Builder& b) {
+    std::vector<Value> f, n, v;
+    for (int i = 0; i < 3000; ++i)
+      f.push_back(b.mul(ld(b, Type::F64, i), ld(b, Type::F64, i + 7)));
+    for (int i = 0; i < 1500; ++i)
+      n.push_back(b.add(ld(b, Type::I64, i), ld(b, Type::I64, i + 3)));
+    for (int i = 0; i < 800; ++i)
+      v.push_back(b.mul(ld(b, Type::F64V, i), ld(b, Type::F64V, i + 5)));
+    Value s = f.back(), k = n.back(), w = v.back();
+    for (size_t i = f.size() - 1; i-- > 0;) s = b.add(s, f[i]);
+    for (size_t i = n.size() - 1; i-- > 0;) k = b.add(k, n[i]);
+    for (size_t i = v.size() - 1; i-- > 0;) w = b.add(w, v[i]);
+    st(b, s, 0);
+    st(b, k, 1);
+    st(b, w, 2);
+    b.ret();
+  });
 }
 
 // Decodes the Win64 UNWIND_INFO of c and checks each code against the
@@ -1204,6 +1251,7 @@ int main() {
   test_pressure_loops();
   test_cold_blocks();
   test_hot_calls();
+  test_far_branches();
   test_branch_on_compare();
   test_wide_args();
   test_large_frames();

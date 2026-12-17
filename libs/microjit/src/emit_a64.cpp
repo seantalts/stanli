@@ -91,6 +91,7 @@ class A64Emitter final : public Emitter {
           saves_.push_back({cls, r, -8 * (int32_t)(saves_.size() + 1)});
     frame_ = (outgoing + al_->frame_bytes + 8 * (int32_t)saves_.size() + 15) /
              16 * 16;
+    if (frame_ >= 1 << 24) as_.fail("frame too large");
     int32_t rest = frame_;
     if (frame_ >= 4096) {
       // Lower sp a page at a time and touch each page, so that a large
@@ -116,6 +117,9 @@ class A64Emitter final : public Emitter {
     as_.ret();
   }
   int32_t incoming_base() const override { return 16; }
+
+  void set_far_branches() override { as_.far = true; }
+  bool needs_far_branches() const override { return as_.far_needed; }
 
   int label() override { return as_.label(); }
   void bind(int l) override { as_.bind(l); }
@@ -193,8 +197,20 @@ class A64Emitter final : public Emitter {
   int vb(uint32_t v) const { return value_bytes(I(v).type, ri_); }
 
   void mem(int sz, bool load, int t, int n, int64_t off) {
-    if (!as_.mem_imm(sz, load, t, n, off))
+    if (as_.mem_imm(sz, load, t, n, off)) return;
+    // A slot beyond the immediate range of sp. Every scratch register may
+    // hold an operand here, so borrow x29: point it at the 4 KB page of
+    // the slot, access the slot, then set x29 back to sp + frame_.
+    if (n != SP || off < 0 || off >= (int64_t)1 << 24) {
       as_.fail("frame offset out of range (frame too large)");
+      return;
+    }
+    as_.add_imm(true, 29, SP, (uint32_t)(off & ~(int64_t)0xFFF));
+    as_.mem_imm(sz, load, t, 29, off & 0xFFF);
+    const uint32_t hi = (uint32_t)frame_ & ~0xFFFu,
+                   lo = (uint32_t)frame_ & 0xFFFu;
+    as_.add_imm(true, 29, SP, hi);
+    if (lo) as_.add_imm(true, 29, 29, lo);
   }
   // Operand v in a register: its own, or scratch k after a reload.
   int G(uint32_t v, int k) {

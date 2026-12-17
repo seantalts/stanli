@@ -50,6 +50,11 @@ class Emitter {
   // fp-relative offset of the first incoming stack argument.
   virtual int32_t incoming_base() const = 0;
 
+  // Asks for conditional branches that reach any label in the code, and
+  // tells whether finish() failed for want of them.
+  virtual void set_far_branches() {}
+  virtual bool needs_far_branches() const { return false; }
+
   virtual int label() = 0;
   virtual void bind(int l) = 0;
   virtual void jump(int l) = 0;

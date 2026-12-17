@@ -39,6 +39,9 @@ class Asm {
  public:
   std::vector<uint32_t> w;
   std::string err;
+  bool far = false;         // see bcond
+  bool far_needed = false;  // finish() found a conditional branch too far
+  static constexpr uint32_t kSkip = 2u << 5;  // imm19 of +8 bytes
 
   void fail(const char* why) {
     if (err.empty()) err = why;
@@ -67,8 +70,10 @@ class Asm {
           return fail("b out of range"), false;
         x |= (uint32_t)(d & 0x3FFFFFF);
       } else {
-        if (d < -(1 << 18) || d >= (1 << 18))
+        if (d < -(1 << 18) || d >= (1 << 18)) {
+          far_needed = true;
           return fail("conditional branch out of range (+-1 MB)"), false;
+        }
         x |= (uint32_t)(d & 0x7FFFF) << 5;
       }
     }
@@ -365,15 +370,21 @@ class Asm {
     fixes_.push_back({w.size(), l, 0});
     put(0x14000000u);
   }
+  // With `far` set, a conditional branch becomes the inverted branch over
+  // a b, which reaches +-128 MB instead of +-1 MB.
   void bcond(Cond c, int l) {
+    if (far && c == AL) return b(l);
+    if (far) return put(0x54000000u | kSkip | ((uint32_t)c ^ 1u)), b(l);
     fixes_.push_back({w.size(), l, 1});
     put(0x54000000u | (uint32_t)c);
   }
   void cbz(bool x, int t, int l) {
+    if (far) return put(sf(x) | 0x35000000u | kSkip | (uint32_t)t), b(l);
     fixes_.push_back({w.size(), l, 1});
     put(sf(x) | 0x34000000u | (uint32_t)t);
   }
   void cbnz(bool x, int t, int l) {
+    if (far) return put(sf(x) | 0x34000000u | kSkip | (uint32_t)t), b(l);
     fixes_.push_back({w.size(), l, 1});
     put(sf(x) | 0x35000000u | (uint32_t)t);
   }
