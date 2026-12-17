@@ -24,8 +24,19 @@ using mj::Type;
 using mj::Value;
 using Sig = mj::Sig;
 
+// The bulk moves of stanlir_interp.cpp, which Cranelift's code calls too.
+extern "C" void jit_bulk_copy(double* dst, const double* src,
+                              int64_t n) noexcept;
+extern "C" void jit_bulk_add_adj(double* __restrict dst,
+                                 const double* __restrict src,
+                                 int64_t n) noexcept;
+
 namespace {
 const Sig kSigFrameSlot{Type::I32, {Type::I64, Type::I64}};
+// Moves of at least this many elements between different arrays call the
+// bulk moves, whose compiled loops beat a generated one (as Cranelift's
+// BULK_MIN).
+constexpr int64_t kBulkMin = 16;
 bool overlap(int64_t a0, int64_t alen, int64_t b0, int64_t blen) {
   return a0 < b0 + blen && b0 < a0 + alen;
 }
@@ -90,8 +101,18 @@ struct VecGen {
 
   // dst[k] = src[k] (copy) or dst[k] += src[k] for k < n, where dst and
   // src do not overlap (or are the same for a copy, which then does
-  // nothing): W elements a step, then the rest one at a time.
-  void add_or_copy(Value dst, Value src, int64_t n, bool copy) {
+  // nothing): W elements a step, then the rest one at a time. When dst and
+  // src lie in different arrays (`distinct`), a long move calls the bulk
+  // move instead; each element gets the same bits.
+  void add_or_copy(Value dst, Value src, int64_t n, bool copy,
+                   bool distinct = false) {
+    if (distinct && n >= kBulkMin) {
+      b().call(
+          copy ? (const void*)&jit_bulk_copy : (const void*)&jit_bulk_add_adj,
+          Sig{Type::Void, {Type::I64, Type::I64, Type::I64}},
+          {dst, src, ci(n)});
+      return;
+    }
     const int W = e.W_;
     const int64_t nv = n / W;
     if (nv >= 2) {
@@ -297,7 +318,8 @@ struct VecGen {
       return true;
     }
     e.forget_value(y);
-    add_or_copy(vaddr(e.voff(y)), e.ptr(e.m_.pool.data() + op.aux), n, true);
+    add_or_copy(vaddr(e.voff(y)), e.ptr(e.m_.pool.data() + op.aux), n, true,
+                true);
     return true;
   }
 
@@ -357,7 +379,7 @@ struct VecGen {
     if (op.n_in == 1) {
       if (e.L(v) < e.L(y)) return false;
       e.forget_value(y);
-      add_or_copy(vaddr(e.voff(y)), aaddr(e.coff(v)), e.L(y), true);
+      add_or_copy(vaddr(e.voff(y)), aaddr(e.coff(v)), e.L(y), true, true);
       return true;
     }
     if (op.n_in != 2 || e.L(y) != 1) return false;
@@ -390,7 +412,7 @@ struct VecGen {
     if (mode == AdjMode::Slice) {
       if (e.L(s) < (int64_t)op.aux + ld) return false;
       in_mem(s);
-      add_or_copy(cb, vaddr(e.voff(s) + op.aux), ld, ow);
+      add_or_copy(cb, vaddr(e.voff(s) + op.aux), ld, ow, true);
       wrote_adj();
       return true;
     }
@@ -398,7 +420,8 @@ struct VecGen {
     if (mode == AdjMode::Assign || ld == ls) {
       if (ls < ld) return false;
       in_mem(s);
-      add_or_copy(cb, vaddr(e.voff(s)), ld, ow || mode == AdjMode::Assign);
+      add_or_copy(cb, vaddr(e.voff(s)), ld, ow || mode == AdjMode::Assign,
+                  true);
     } else if (ld == 1) {  // AdjWholeSum
       in_mem(s);
       const Value sb = vaddr(e.voff(s));
@@ -437,7 +460,7 @@ struct VecGen {
           const Value p = at(cb, st);
           b().store(b().add(b().load(Type::F64, p), e.get(s)), p);
         } else {
-          add_or_copy(at(cb, st), vaddr(e.voff(s)), ls, false);
+          add_or_copy(at(cb, st), vaddr(e.voff(s)), ls, false, true);
         }
         wrote_adj();
         return;
