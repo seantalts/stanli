@@ -1082,10 +1082,14 @@ class Lowerer {
   Val grad_call(const mir::FunDef& f, const std::string& vg_name,
                 const std::vector<Val>& args, const std::vector<bool>& vars);
   // How many @vjp primals and pullbacks enclose the lowering: a @vjp call
-  // inside one runs its primal alone. A chunk program or a solver callback
-  // from which no derivative leaves starts at 1 (lower_reduce_chunk,
-  // lower_callback).
+  // inside one runs its primal alone. A reduce_sum chunk program from which
+  // no derivative leaves starts at 1 (lower_reduce_chunk).
   int pullback_depth_ = 0;
+  // A solver callback whose solve needs no derivative (lower_callback's
+  // values_only): a user @vjp function runs its primal alone instead of
+  // being refused. Stdlib pullbacks stay, because the solver still
+  // differentiates the callback for its own Jacobians.
+  bool callback_values_only_ = false;
   // The values and partials of the @grad calls lowered so far, for
   // mark_unread_ops.
   GradValues grad_values_;
@@ -7529,6 +7533,7 @@ std::optional<Val> Lowerer::custom_vjp_call(const mir::FunDef& f,
   // other call, and the callback's reverse sweeps run its pullback, so it
   // keeps Stan Math's derivative (test_stdlib_custom_vjp's ODE case).
   if (m_.functions[fn_].role == FunctionRole::Callback && stdlib_depth_ == 0) {
+    if (callback_values_only_) return std::nullopt;
     refuse("@vjp function '" + f.name +
            "' is not supported inside solver callbacks");
   }
@@ -10103,10 +10108,11 @@ Val callback_view(const mir::UnsizedView& view, int64_t len,
 enum class CallbackFamily { Ode, Dae, Algebra, Quadrature };
 
 // `values_only`: no derivative of the solve leaves it (write_array, data,
-// or no active input), so a @vjp callback, or a @vjp function that it
-// calls, runs its primal alone, and the solver differentiates that as the
-// C++ backend does. Otherwise custom_vjp_call refuses it: a solver
-// differentiates its callback itself and has no use for a pullback.
+// no active input, or inside a @vjp primal), so a user @vjp callback, or a
+// user @vjp function that it calls, runs its primal alone, and the solver
+// differentiates that as the C++ backend does. Otherwise custom_vjp_call
+// refuses it: a solver differentiates its callback itself and has no use
+// for a pullback. Nothing else changes: stdlib pullbacks stay either way.
 LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
                            const std::vector<CallbackArg>& args,
                            CallbackFamily family, bool values_only) {
@@ -10129,7 +10135,7 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
                      " has an unsupported logical view");
   auto m = std::make_shared<Module>();
   Lowerer L(*m, &funs);
-  L.pullback_depth_ = values_only ? 1 : 0;
+  L.callback_values_only_ = values_only;
   try {
     L.begin(FunctionRole::Callback);
     int64_t n_th = 0, n_xr = 0;

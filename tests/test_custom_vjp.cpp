@@ -16,9 +16,11 @@
 #include <stanli/compile.hpp>
 #include <stanli/mir_decode.hpp>
 #include <stanli/reduce_sum.hpp>
+#include <stanli/rhs_arg.hpp>
 #include <stanli/stanc_result.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_runner.hpp>
 #include <stanli/threading.hpp>
 
@@ -1117,6 +1119,51 @@ model { target += whole(k); }
                   in_primal.grad.size() == 1 && in_primal.grad[0] == 11);
 }
 
+// A callback whose solve needs no derivative (values_only) is still
+// differentiated inside the solver (a stiff solver's Jacobian, Newton's
+// steps), so values_only must change nothing in a callback without a user
+// @vjp, here one that calls stdlib functions that have pullbacks.
+void values_only_keeps_stdlib_pullbacks() {
+  const std::string mir = stanc("values_only_stdlib", R"(
+functions {
+  vector rhs(real t, vector y, real k) {
+    return [std_normal_lcdf(k * y[1]) + normal_lcdf(y[1] | k, 2)]';
+  }
+}
+parameters { real k; }
+model { target += ode_bdf(rhs, [1.0]', 0, {1.0}, k)[1][1]; }
+)");
+  const mir::Program program = decode_program(mir);
+  std::map<std::string, const mir::FunDef*> funs;
+  for (const mir::FunDef& f : program.fun_defs) funs[mir::function_key(f)] = &f;
+  const mir::FunDef* rhs = nullptr;
+  for (const mir::FunDef& f : program.fun_defs)
+    if (f.name == "rhs") rhs = &f;
+  if (!rhs) throw std::runtime_error("no rhs");
+  std::vector<RhsArg> args(1);
+  args[0].is_param = true;
+  args[0].len = 1;
+  // Each program's ops, kind and sub-kind, in order.
+  std::vector<uint32_t> ops[2];
+  for (int values_only = 0; values_only < 2; ++values_only) {
+    const ir::LowerResult r =
+        ir::compile_ode_callback(*rhs, funs, 1, args, values_only == 1);
+    expect_true("callback compiles, values_only " +
+                    std::to_string(values_only) + ": " + r.why,
+                r.ok);
+    if (!r.ok) continue;
+    const ir::Module& m = *r.program->module;
+    for (size_t k = 0; k < m.num_ops(); ++k) {
+      const ir::Op op = m.op(ir::OpId{(uint32_t)k});
+      ops[values_only].push_back(((uint32_t)op.kind << 16) | op.sub);
+    }
+  }
+  expect_true("values_only gives the same callback program (" +
+                  std::to_string(ops[0].size()) + " and " +
+                  std::to_string(ops[1].size()) + " ops)",
+              !ops[0].empty() && ops[0] == ops[1]);
+}
+
 // stanc3 checks @vjp's pullback and suffix itself, so these reach the
 // runtime only in MIR that another producer wrote: the model's MIR with
 // the annotation changed.
@@ -1205,6 +1252,7 @@ int main() {
                                          printing_pullback,
                                          forward_declaration,
                                          solver_callbacks,
+                                         values_only_keeps_stdlib_pullbacks,
                                          malformed_mir,
                                          higher_order_engines_match};
   for (auto c : cases) {

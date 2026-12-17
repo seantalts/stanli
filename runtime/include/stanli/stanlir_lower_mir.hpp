@@ -370,10 +370,11 @@ LowerResult lower_mir_island(const mir::Stmt* s, const mir::Expr* e,
 using CallbackArg = RhsArg;
 
 // `values_only` says that no derivative of the solve leaves it
-// (write_array, data, or no active input). A @vjp callback, or a @vjp
-// function that the callback calls, then runs its primal alone, which the
-// solver differentiates as the C++ backend does; otherwise it is refused,
-// because a solver differentiates its callback itself.
+// (write_array, data, no active input, or inside a @vjp primal). A user
+// @vjp callback, or a user @vjp function that the callback calls, then
+// runs its primal alone, which the solver differentiates as the C++ backend
+// does; otherwise it is refused, because a solver differentiates its
+// callback itself. Stdlib pullbacks in the callback stay either way.
 //
 // f(t, y, args...) -> vector[n_y]: inputs t, y, theta, x_r. The program is
 // multi-sweep: one forward, then a reverse sweep per output row.
