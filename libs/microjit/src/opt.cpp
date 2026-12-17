@@ -762,6 +762,9 @@ void Opt::loop_licm(uint32_t li) {
     uint8_t bits;  // alias class and movable, for new accesses
     // movable_st: some store of the word is movable, which promises that
     // it is writable (a write-back may run where no store did).
+    // hot: a load of the word outside cold blocks. A word that the hot
+    // path only stores would cost a register around the loop to save a
+    // store.
     bool movable = false, movable_st = false, hot = false, stored = false,
          bad = false;
   };
@@ -791,7 +794,7 @@ void Opt::loop_licm(uint32_t li) {
       if (alias_class(in) != (c.bits >> kAliasShift)) c.bad = true;
       c.movable |= (in.aux2 & kMemMovable) != 0;
       c.movable_st |= in.op == Op::Store && (in.aux2 & kMemMovable) != 0;
-      c.hot |= !fn_.blocks[b].cold;
+      c.hot |= in.op == Op::Load && !fn_.blocks[b].cold;
       c.stored |= in.op == Op::Store;
       c.bad |= loop_of_[b] != li;
     }
