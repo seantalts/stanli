@@ -443,7 +443,10 @@ work in every build.
   `STANLI_CPP_JIT_COUNT=1` counts the calls of each fallback at run time and
   prints the counts when the code is freed; `STANLI_CPP_JIT_LIST=1` lists every
   op and marks the ones that it lowers natively; `STANLI_CPP_JIT_DUMP_IR=1`
-  prints the microjit IR, and `STANLI_CPP_JIT_DUMP_CODE=<path>` writes the
+  prints the microjit IR as the emitter builds it, `STANLI_CPP_JIT_DUMP_OPT=1`
+  prints it after microjit's optimizer (with the memory tags, hoisted loads
+  and the cells that loops keep in registers), and
+  `STANLI_CPP_JIT_DUMP_CODE=<path>` writes the
   machine code of entry n to `<path>.<n>` (for `llvm-objdump -D -b binary`);
   `STANLI_CPP_JIT_TIMES=1` prints each entry's IR size and the time that each
   compile phase takes;

@@ -52,6 +52,52 @@ constexpr int64_t kKeyTapeCur = -4;   // TapeArena f64 cursor (i64)
 constexpr int64_t kKeyTapeBase = -5;  // TapeArena f64 data (i64, read only)
 constexpr int64_t kKeyMin = -5;
 
+// Memory tags (microjit::MemTag) of what generated code reads and writes.
+// microjit may assume that accesses with different nonzero alias classes
+// never touch a common byte while one entry runs, that readonly words do
+// not change while it runs, and that movable addresses are valid anywhere
+// in it (ir.hpp). Why each promise holds:
+//
+// Allocations. The IrFrame struct (kAliasFrame: lp, lp_comp, lp_adj,
+// mode, ctx_bound, the TapeArena fields and the pointer fields), the vals
+// array (InterpRunner::vals_), the adj array (InterpRunner::adj_), the f64
+// tape's data (TapeArena::f64, its own allocation, which h_tape_grow may
+// move) and the KernelCtx array (frame.ctxs, InterpRunner::ctxs_) are
+// separate allocations: no address lies in two of them.
+//
+// vals and adj, split in two. A vals slot is in kAliasValsArray when some
+// value of the module with two or more elements covers it (val_offset,
+// size; all functions share vals), else in kAliasValsScalar. An adj
+// element is in kAliasAdjArray when some adjoint cell of this function
+// with two or more elements covers it (adj_cell_offset and
+// compute_adj_cell_lengths, compensation cells included), else in
+// kAliasAdjScalar. An access gets the class of the range that it can
+// touch: one element for a constant offset; the whole value or cell for an
+// index, which index_of / iv_in_range keep inside it (a value's elements
+// lie in its cell: the cell's length is the largest of its values'). A
+// range with elements of both kinds gets class 0. Rust's Promo
+// (rust/stanli_jit/src/lower/mod.rs) promotes slots by the same rule.
+//
+// Readonly. frame.vals, frame.adj and frame.ctxs are set when a runner
+// binds the frame and frame.lp_adj before it calls an entry (the Jacobian
+// entry sets it between its calls of the forward and the backward); no
+// generated code and no helper writes them while an entry runs. The tape
+// pointers and the frame's scalars change (h_tape_grow, helpers that
+// update lp), so they are not readonly.
+//
+// Movable. Every IrFrame field; vals slots below m.n_vals; adj elements
+// below fn.n_adj (the runner sizes adj by the AD function's n_adj). Tape
+// data and kernel contexts are reached through pointers that a grow can
+// move or that are bound per frame, so their accesses are not movable.
+constexpr uint8_t kAliasFrame = 1;
+constexpr uint8_t kAliasValsScalar = 2;
+constexpr uint8_t kAliasValsArray = 3;
+constexpr uint8_t kAliasAdjScalar = 4;
+constexpr uint8_t kAliasAdjArray = 5;
+constexpr uint8_t kAliasTape = 6;
+constexpr uint8_t kAliasCtx = 7;
+constexpr uint8_t kAliasConst = 8;  // static constants (readonly)
+
 // What the environment knows about one key.
 struct Ent {
   mj::Value v;           // the value (f64 for slots, lp; i64 for the tape)
@@ -146,6 +192,31 @@ class Emitter {
   BlockPlanCache block_plans_;
   std::string err_;
 
+  // --- memory tags (see kAliasFrame) ---------------------------------------
+  // Sorted, disjoint [begin, end) runs of the vals slots that values of
+  // two or more elements cover, and of the adj elements that this
+  // function's cells of two or more elements cover.
+  std::vector<std::pair<int64_t, int64_t>> vals_multi_, adj_multi_;
+  void build_alias_ranges();
+  mj::MemTag vtag(int64_t lo, int64_t hi) const;  // vals slots [lo, hi)
+  mj::MemTag atag(int64_t lo, int64_t hi) const;  // adj elements [lo, hi)
+  // An access at a run-time index into v's slots or cell: never movable,
+  // since the index is checked after it is defined.
+  mj::MemTag vtag_idx(ValueId v) const {
+    mj::MemTag t = vtag(voff(v), voff(v) + L(v));
+    t.movable = false;
+    return t;
+  }
+  mj::MemTag atag_idx(ValueId v) const {
+    mj::MemTag t = atag(coff(v), coff(v) + L(v));
+    t.movable = false;
+    return t;
+  }
+  static constexpr mj::MemTag kFrameTag{kAliasFrame, false, true};
+  static constexpr mj::MemTag kFramePtrTag{kAliasFrame, true, true};
+  static constexpr mj::MemTag kTapeTag{kAliasTape, false, false};
+  static constexpr mj::MemTag kCtxTag{kAliasCtx, false, false};
+
   int64_t voff(ValueId v) const { return m_.val_offset[v.v]; }
   int64_t L(ValueId v) const { return m_.types[v.v].size(); }
   ValueId in(const Op& op, int k) const { return m_.in(op, k); }
@@ -210,6 +281,7 @@ class Emitter {
   // The address and displacement of a key in memory.
   mj::Value key_base(int64_t key) { return key >= 0 ? V_ : F_; }
   int32_t key_disp(int64_t key) const;
+  mj::MemTag key_tag(int64_t key) const;
   mj::Value load_key(int64_t key);
   void store_key(int64_t key, mj::Value v);
 
