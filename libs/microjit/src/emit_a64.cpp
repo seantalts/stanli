@@ -154,6 +154,15 @@ class A64Emitter final : public Emitter {
     as_.blr(16);
   }
   void move(Loc d, Loc s, int cls, int bytes) override {
+    if (s.kind == Loc::Imm) {  // regalloc: only into a register
+      const uint64_t bits = fn_->const_bits((uint32_t)s.off);
+      if (d.kind != Loc::Reg) return as_.fail("constant moved to memory");
+      if (cls)
+        fconst(d.reg, bits);
+      else
+        as_.mov_imm(d.reg, bits);
+      return;
+    }
     if (d.kind == Loc::Reg && s.kind == Loc::Reg) {
       if (cls)
         as_.vmov(d.reg, s.reg);

@@ -106,6 +106,18 @@ class X64Emitter final : public Emitter {
     as_.call_r(RAX);
   }
   void move(Loc d, Loc s, int cls, int bytes) override {
+    if (s.kind == Loc::Imm) {  // regalloc: only into a register
+      const uint32_t v = (uint32_t)s.off;
+      const uint64_t bits = fn_->const_bits(v);
+      if (d.kind != Loc::Reg) return as_.fail("constant moved to memory");
+      if (cls == 0)  // mov, not xor: flags may be live here
+        as_.mov_ri(d.reg, I(v).type == Type::I32 ? (uint32_t)bits : bits);
+      else if (bits == 0)
+        as_.sse(P_66, M_0F, 0x57, d.reg, d.reg, d.reg, nullptr);  // xorpd
+      else
+        as_.movsd_load(d.reg, as_.lit(as_.splat_literal(bits)));
+      return;
+    }
     if (d.kind == Loc::Reg && s.kind == Loc::Reg) {
       if (cls)
         as_.movapd(d.reg, s.reg, wide_);

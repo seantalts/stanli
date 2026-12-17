@@ -401,6 +401,7 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
       for (uint32_t id : fn.blocks[b].insts) {
         const Inst& in = fn.insts[id];
         if (id == fcmp) continue;
+        if (al.loc[id].kind == Loc::Imm) continue;  // built at each use
         switch (in.op) {
           case Op::Call: {
             const Sig& sig = fn.sigs[in.c];

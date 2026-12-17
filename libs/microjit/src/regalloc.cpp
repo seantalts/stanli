@@ -16,6 +16,16 @@ int value_bytes(Type t, const RegInfo& ri) {
   return is_vector(t) ? ri.vbytes : 8;
 }
 
+bool fmov_imm8(uint64_t bits) {
+  for (uint64_t imm8 = 0; imm8 < 256; ++imm8) {
+    const uint64_t sign = imm8 >> 7, b = (imm8 >> 6) & 1u,
+                   cd = (imm8 >> 4) & 3u, mant = imm8 & 15u;
+    const uint64_t exp = (b ^ 1u) << 10 | (b ? 0xFFu : 0u) << 2 | cd;
+    if ((sign << 63 | exp << 52 | mant << 48) == bits) return true;
+  }
+  return false;
+}
+
 namespace {
 
 struct Bits {
@@ -361,6 +371,57 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   auto spill_weight = [&](uint32_t v) {
     return weight[v] / (double)(end[v] - start[v] + 2);
   };
+  // Constants that a move can build in its destination register alone.
+  auto remat = [&](uint32_t v) {
+    if (!fn.is_const(v)) return false;
+    if (fn.insts[v].op != Op::ConstF64 || ri.any_f64_imm) return true;
+    const uint64_t bits = fn.const_bits(v);
+    return bits == 0 || fmov_imm8(bits);
+  };
+
+  // Callee-saved registers go first to the values that cross calls, in
+  // order of what they save: without one, a value costs the cheaper of
+  // saving it around each call and keeping it in its stack slot. Taken in
+  // start order, they would go to whichever values start first, so that a
+  // value crossing one cold call could take the register that a hot
+  // loop's values need. A reservation is a preference: the scan below
+  // keeps other values off a reserved register while its interval runs.
+  struct Resv {
+    int32_t end;
+    uint32_t v;
+  };
+  std::vector<std::map<int32_t, Resv>> resv(64);  // [cls * 32 + reg]
+  std::vector<int8_t> pre(nv, -1);
+  // Whether a reservation of (cls, r) other than v's overlaps v.
+  auto reserved = [&](int cls, int r, uint32_t v) {
+    const std::map<int32_t, Resv>& m = resv[(size_t)(cls * 32 + r)];
+    auto it = m.lower_bound(end[v]);
+    if (it == m.begin()) return false;
+    --it;
+    return it->second.v != v && it->second.end > start[v];
+  };
+  if (!call_pos.empty()) {
+    std::vector<std::pair<double, uint32_t>> cand;
+    for (uint32_t v : ivs)
+      if (crosses(v) && !remat(v))
+        cand.push_back({-std::min(saves_cost(v), weight[v]), v});
+    std::stable_sort(
+        cand.begin(), cand.end(),
+        [](const std::pair<double, uint32_t>& a,
+           const std::pair<double, uint32_t>& b) { return a.first < b.first; });
+    for (const auto& c : cand) {
+      const uint32_t v = c.second;
+      if (stress && rnd(2) == 0) continue;
+      const int cls = reg_class(fn.insts[v].type);
+      for (int i = 0; i < ri.norder[cls]; ++i) {
+        const int r = ri.order[cls][i];
+        if (!preserves(cls, r, v) || reserved(cls, r, v)) continue;
+        resv[(size_t)(cls * 32 + r)][start[v]] = Resv{end[v], v};
+        pre[v] = (int8_t)r;
+        break;
+      }
+    }
+  }
 
   for (uint32_t v : ivs) {
     // Expire.
@@ -412,11 +473,12 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     }
     int pick = -1;
     auto try_reg = [&](int r, bool want_preserved) {
-      if (owner[cls][r] != kNone) return false;
+      if (owner[cls][r] != kNone || reserved(cls, r, v)) return false;
       if (want_preserved && !preserves(cls, r, v)) return false;
       pick = r;
       return true;
     };
+    if (pre[v] >= 0) try_reg(pre[v], true);
     if (cx) {
       for (int i = 0; i < nh && pick < 0; ++i)
         if (allocatable(cls, hints[i])) try_reg(hints[i], true);
@@ -428,9 +490,10 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     for (int i = 0; i < ri.norder[cls] && pick < 0; ++i)
       try_reg(ri.order[cls][i], false);
     if (pick >= 0 && cx && !preserves(cls, pick, v) &&
-        (stress ? rnd(2) == 0 : saves_cost(v) > weight[v])) {
+        (stress ? rnd(2) == 0 : remat(v) || saves_cost(v) > weight[v])) {
       // Saving v around each call costs more than keeping it in its stack
-      // slot, where each use loads it.
+      // slot, where each use loads it (or than building the constant at
+      // each use).
       spilled[v] = 1;
       continue;
     }
@@ -463,6 +526,12 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     if (cx && !preserves(cls, pick, v)) needs_save[v] = 1;
     active.push_back(v);
   }
+
+  for (uint32_t v = 0; v < nv; ++v)
+    if (spilled[v] && remat(v)) {
+      spilled[v] = 0;
+      out.loc[v] = Loc::imm(v);
+    }
 
   // Frame: spill slots, save slots, allocas.
   // 64-bit arithmetic: the total is checked against kMaxFrame below.

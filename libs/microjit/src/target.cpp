@@ -176,6 +176,7 @@ RegInfo reg_info(const Target& t) {
   r.ret[1] = 0;
   r.callee_saved_bytes[0] = 8;
   r.vbytes = t.lanes * 8;
+  r.any_f64_imm = true;
   if (t.abi == Abi::Win64) {
     set(r.order[0], &r.norder[0], {10, 11, 8, 9, 3, 6, 7, 12, 13, 14, 15});
     set(r.order[1], &r.norder[1],

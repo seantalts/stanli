@@ -16,7 +16,9 @@
 // and wide enough for the type (AArch64 preserves only the low 64 bits of
 // v8-v15; Win64 only the low 128 bits of xmm6-15), else a caller-saved
 // register that the code generator stores before the call and reloads
-// after it (save_slot), else a stack slot.
+// after it (save_slot), else a stack slot. A constant that would be
+// spilled, or saved around calls, is instead built again where it is used
+// (Loc::Imm), when that needs no register besides its destination.
 #ifndef MICROJIT_REGALLOC_HPP
 #define MICROJIT_REGALLOC_HPP
 
@@ -30,7 +32,9 @@
 namespace microjit {
 
 struct Loc {
-  enum Kind : uint8_t { None, Reg, Sp, Fp };  // Sp/Fp: [sp/fp + off]
+  // Sp/Fp: [sp/fp + off]. Imm: the constant that instruction `off`
+  // defines, built in place (only ever a move's source).
+  enum Kind : uint8_t { None, Reg, Sp, Fp, Imm };
   Kind kind = None;
   int8_t reg = -1;
   int32_t off = 0;
@@ -44,6 +48,12 @@ struct Loc {
     Loc l;
     l.kind = Sp;
     l.off = o;
+    return l;
+  }
+  static Loc imm(uint32_t v) {
+    Loc l;
+    l.kind = Imm;
+    l.off = (int32_t)v;
     return l;
   }
   static Loc fp(int32_t o) {
@@ -70,6 +80,9 @@ struct Allocation {
   int32_t frame_bytes = 0;    // spill, save and alloca area, from base
   int nspilled = 0;
 };
+
+// Whether an a64 fmov (immediate) encodes the f64 with these bits.
+bool fmov_imm8(uint64_t bits);
 
 // Bytes a value of type t occupies in a register or slot.
 int value_bytes(Type t, const RegInfo& ri);

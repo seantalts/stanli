@@ -53,6 +53,9 @@ struct RegInfo {
   int shadow = 0;            // home space the caller reserves (Win64: 32)
   bool apple_stack = false;  // stack arguments packed by natural size
   int vbytes = 16;           // bytes of a vector register as used (16, 32)
+  // Whether any f64 constant loads into a register without another
+  // register (x86-64: from a literal); else only fmov_imm8 ones do.
+  bool any_f64_imm = false;
 };
 RegInfo reg_info(const Target& t);
 
