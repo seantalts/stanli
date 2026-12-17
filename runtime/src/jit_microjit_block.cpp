@@ -24,6 +24,7 @@
 
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <map>
 #include <set>
@@ -620,6 +621,7 @@ struct BlockGen {
     if (commit) {
       for (int j = 0; j < W; ++j)
         commit_lane(c, [&](int32_t t) { return b().extract(get(it, t), j); });
+      scatter_step(it);
       back.insert(back.end(), c.begin(), c.end());
     }
     b().br(head, back);
@@ -939,6 +941,43 @@ struct BlockGen {
   }
 
   // The deferred AccIndex scatters, in the interpreter's order.
+  // Whether the deferred scatters can run lane by lane with the commit:
+  // each adds to its own array, which no shadow's cell is in, so that
+  // commit_deferred's order (scatter by scatter when every one is
+  // consecutive) gives the same sums.
+  bool scatters_commute() const {
+    std::vector<std::pair<int64_t, int64_t>> spans;
+    for (int64_t off : carried_offs) spans.push_back({off, off + 8});
+    for (const Instr& I : p.code) {
+      if (I.k != K::AccIndex) continue;
+      const int64_t a = e.coff(ValueId{I.v}) * 8, z = a + e.L(ValueId{I.v}) * 8;
+      for (const auto& sp : spans)
+        if (a < sp.second && sp.first < z) return false;
+      spans.push_back({a, z});
+    }
+    return true;
+  }
+  // The scatters of one fused step: W lanes, in lane order.
+  void scatter_step(Iter& it) {
+    for (const Instr& I : p.code) {
+      if (I.k != K::AccIndex) continue;
+      const Value base = b().add(e.A_, ci(e.coff(ValueId{I.v}) * 8));
+      const Value ix = get(it, I.b), v = get(it, I.a);
+      if (I.flag) {
+        // Consecutive elements: one add each.
+        const Value first = b().f64_to_i64(b().extract(ix, 0));
+        const Value pd = b().add(base, b().shl(first, ci(3)));
+        b().store(b().add(b().load(Type::F64V, pd), v), pd);
+        continue;
+      }
+      for (int j = 0; j < W; ++j) {
+        const Value at = b().f64_to_i64(b().extract(ix, j));
+        const Value pd = b().add(base, b().shl(at, ci(3)));
+        b().store(b().add(b().load(Type::F64, pd), b().extract(v, j)), pd);
+      }
+    }
+  }
+
   void commit_deferred(Value n) {
     std::vector<const Instr*> acc;
     bool consecutive = true;
@@ -1049,14 +1088,21 @@ struct BlockGen {
       }
     }
     const bool chunk = B == 64 && (op.law & kForChunkReduce) != 0;
-    fuse_commit = !chunk && runs.size() == 1 && runs[0].fused;
-    for (const Instr& I : p.code) fuse_commit &= I.k != K::AccIndex;
+    if (B > 0 && B < blk::kTile) tile_lanes = B;
+    fuse_commit =
+        !chunk && runs.size() == 1 && runs[0].fused && scatters_commute();
     if (fuse_commit) {
       for (int32_t t : p.target_tiles) always_store[(size_t)t] = 0;
       for (int32_t k = 0; k < n_sh; ++k) {
         always_store[(size_t)(p.shadow0 + k)] = 0;
         always_store[(size_t)(mask0 + k)] = 0;
       }
+      for (const Instr& I : p.code)
+        if (I.k == K::AccIndex) {
+          always_store[(size_t)I.a] = 0;
+          always_store[(size_t)I.b] = 0;
+        }
+      if (p.iv >= 0) iv_in_memory = always_store[(size_t)p.iv] != 0;
     }
 
     // The plain loop: (from, end, then) with then 0 exit, 1 the next full
@@ -1176,7 +1222,7 @@ struct BlockGen {
         } else {
           commit_lanes(n);
         }
-        commit_deferred(n);
+        if (!fuse_commit) commit_deferred(n);
         const Value next = b().add(s, n);
         const mj::Block to_tail = e.block();
         b().br_cond(b().cmp(Cond::Eq, then, e.ci32(1)), full_head, {next},
@@ -1230,6 +1276,18 @@ struct BlockGen {
 
   // Once per loop: the bank, the invariant tiles and the hoisted
   // instructions.
+  // Invariant tile t holds x: the scalar for fused runs, and the tile's
+  // lanes when memory needs them.
+  std::vector<uint8_t> in_mem_;
+  int64_t tile_lanes = blk::kTile;  // lanes that a block reads
+  void fill(int32_t t, Value x) {
+    inv[t] = x;
+    if (!in_mem_[(size_t)t]) return;
+    const Value xv = b().splat(x);
+    const Value base = tile_addr(t);
+    for (int64_t l = 0; l < tile_lanes; l += W)
+      b().store(xv, base, (int32_t)(l * 8));
+  }
   void emit_setup(int64_t bank_bytes) {
     if (bank_bytes <= kStackBankBytes) {
       bank = b().alloca_((uint32_t)bank_bytes, 16);
@@ -1257,19 +1315,35 @@ struct BlockGen {
       for (int32_t t : r) in_mem[(size_t)t] = 1;
     }
     for (const Instr& I : p.hoisted) {
+      if (inline_ok(I)) continue;
       reads_of(I, r);
       for (int32_t t : r) in_mem[(size_t)t] = 1;
+      in_mem[(size_t)I.y] = 1;
     }
     for (size_t t = 0; t < in_mem.size(); ++t)
       if (always_store[t]) in_mem[t] = 1;
-    const auto fill = [&](int32_t t, Value x) {
-      inv[t] = x;
-      if (!in_mem[(size_t)t]) return;
-      const Value xv = b().splat(x);
-      const Value base = tile_addr(t);
-      for (int64_t l = 0; l < blk::kTile; l += W)
-        b().store(xv, base, (int32_t)(l * 8));
-    };
+#ifndef STANLI_NO_STDIO
+    if (e.why_) {
+      // STANLI_CPP_JIT_WHY: the program, its runs, and the tiles that
+      // memory holds.
+      std::fprintf(stderr, "cppjit-block: op=%u fuse_commit=%d hoisted=%zu\n",
+                   oi.v, (int)fuse_commit, p.hoisted.size());
+      for (size_t k = 0; k < p.code.size(); ++k) {
+        const Instr& I = p.code[k];
+        std::fprintf(stderr,
+                     "  [%zu] run %d%s k=%d sub=%d y=%d a=%d b=%d c=%d d=%d "
+                     "da=%d db=%d\n",
+                     k, run_of[k], runs[(size_t)run_of[k]].fused ? "" : " call",
+                     (int)I.k, (int)I.sub, I.y, I.a, I.b, I.c, I.d, I.da, I.db);
+      }
+      std::fprintf(stderr, "  in memory:");
+      for (size_t t = 0; t < in_mem.size(); ++t)
+        if (in_mem[t])
+          std::fprintf(stderr, " %zu%s", t, inv.count((int32_t)t) ? "i" : "");
+      std::fprintf(stderr, "\n");
+    }
+#endif
+    in_mem_ = in_mem;
     for (const auto& s : p.splats)
       fill(s.tile,
            b().load(Type::F64, e.V_, (int32_t)(e.voff(ValueId{s.v}) * 8)));
@@ -1297,33 +1371,31 @@ struct BlockGen {
       fill(u.tile, y);
     }
     for (int32_t t : p.lp_tiles) fill(t, b().add(cf(0.0), lp_adj));
-    // Hoisted instructions: once over the whole tile.
-    for (size_t k = 0; k < p.hoisted.size(); ++k) {
-      const Instr& I = p.hoisted[k];
-      if (inline_ok(I))
-        fused_hoisted(I);
-      else
-        call_instr(I, ci(blk::kTile), false);
+    // Hoisted instructions: pure lane ops of invariants, so every lane
+    // holds the same value. An inline one runs once on the scalars; a call
+    // runs over the tile.
+    for (const Instr& I : p.hoisted) {
+      if (inline_ok(I)) {
+        Iter it;
+        it.fail = e.block({}, true);
+        it.i = ci(0);
+        std::vector<int32_t> rd;
+        reads_of(I, rd);
+        for (int32_t t : rd)
+          it.cur[t] = inv.count(t) ? b().splat(inv[t])
+                                   : b().load(Type::F64V, tile_addr(t));
+        lane_instr(it, I);
+        const mj::Block done = e.block();
+        b().br(done, {});
+        b().set_block(it.fail);  // pure lane ops never fail
+        b().br(e.fail_blk_, {});
+        b().set_block(done);
+        for (int32_t t : it.wrote) fill(t, b().extract(it.cur[t], 0));
+      } else {
+        call_instr(I, ci(tile_lanes), false);
+        inv[I.y] = b().load(Type::F64, tile_addr(I.y));
+      }
     }
-  }
-  void fused_hoisted(const Instr& I) {
-    // Runs I alone over 64 lanes; it never fails.
-    const mj::Block fail = e.block({}, true);
-    Iter it;
-    it.fail = fail;
-    const mj::Block head = e.block({Type::I64}), body = e.block(),
-                    done = e.block();
-    b().br(head, {ci(0)});
-    b().set_block(head);
-    it.i = b().param(head, 0);
-    b().br_cond(b().cmp(Cond::Lt, it.i, ci(blk::kTile)), body, {}, done, {});
-    b().set_block(body);
-    lane_instr(it, I);
-    for (int32_t t : it.wrote) b().store(it.cur[t], lane_addr(t, it.i));
-    b().br(head, {b().add(it.i, ci(W))});
-    b().set_block(fail);
-    b().br(e.fail_blk_, {});
-    b().set_block(done);
   }
 
   // run_tiles(s, n, true): the shadows' start, then each run.
