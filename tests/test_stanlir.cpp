@@ -3614,8 +3614,10 @@ void test_block_chunk_in_registers() {
             {"reject after " + std::to_string((int)at), point(0, at), true});
     for (const Case& c : cases) {
       const std::string ct = tag + " " + c.name;
-      // The gradient (what the runner wrote into g, even when it throws)
-      // and the error message, empty when it does not throw.
+      // The gradient and the error message (empty when it does not throw).
+      // gradient() copies nothing out when it throws, so after a reject the
+      // gradient is the function's adjoint cells as the reject left them.
+      const int64_t n_adj = M->m.functions[M->ad.fwdbwd_fn].n_adj;
       const auto grad = [&](InterpRunner& r, double* lp, std::string* err) {
         std::vector<double> g(c.pt.size(), 0.0);
         err->clear();
@@ -3624,6 +3626,7 @@ void test_block_chunk_in_registers() {
         } catch (const std::domain_error& ex) {
           *err = ex.what();
           *lp = r.frame().lp;
+          g.assign(r.frame().adj, r.frame().adj + n_adj);
         }
         return g;
       };
@@ -3664,6 +3667,60 @@ void test_block_chunk_in_registers() {
         expect_true(who + " gradient", same_vec(g_j, g_i));
       }
     }
+  }
+}
+
+// A chunk-reduce block loop whose target adds an invariant that no lane
+// instruction reads (target += 1.25 every iteration) next to an indexed
+// adjoint. The fused paths must read the invariant's value, not its bank
+// tile, which setup does not fill when nothing else reads it.
+void test_block_chunk_invariant_target() {
+  constexpr int N = 256;
+  auto M = make(
+      [&](Builder& b) {
+        const ValueId x = b.param(Type::vec(N));
+        b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+                   [&](ValueId iv, const std::vector<ValueId>&) {
+                     const ValueId xi = b.extract(x, {iv});
+                     b.target_add(b.constant(1.25));
+                     b.target_add(b.binary(BinaryOp::Mul, xi, xi));
+                     return std::vector<ValueId>{};
+                   });
+        Module& m = b.module();
+        for (OpId oi : m.region(m.functions.back().body).ops)
+          if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+      },
+      [] {
+        AdOptions o;
+        o.joint = true;
+        return o;
+      }());
+  std::vector<double> pt(N);
+  for (int k = 0; k < N; ++k) pt[(size_t)k] = 0.5 + 0.125 * (k % 5);
+  auto r_i = runner(*M);
+  std::vector<double> g_i(N);
+  const double lp_i = r_i->gradient(pt.data(), 1.0, g_i.data());
+  if (!jit_available()) return;
+  for (const bool cpp : {false, true}) {
+    const std::string who =
+        std::string("chunk invariant target") + (cpp ? " cpp_jit" : " jit");
+    JitPolicy pol;
+    pol.mode = JitMode::Force;
+    pol.cpp_jit = cpp;
+    JitEntries e;
+    e.fwd = M->ad.fwdbwd_fn;
+    auto code = JitRunner::compile(M->m, e, pol, who);
+    expect_true(who + " compiles", code && code->compiled());
+    if (!code || !code->compiled()) continue;
+    auto r_j = runner(*M);
+    r_j->set_jit(code);
+    std::vector<double> g_j(N);
+    const double lp_j = r_j->gradient(pt.data(), 1.0, g_j.data());
+    expect_true(who + " lp", same_bits(lp_j, lp_i));
+    bool same = true;
+    for (int k = 0; same && k < N; ++k)
+      same = same_bits(g_j[(size_t)k], g_i[(size_t)k]);
+    expect_true(who + " gradient", same);
   }
 }
 
@@ -8780,6 +8837,7 @@ int main() {
       {"block_for_fail_lane", test_block_for_fail_lane},
       {"const_trip_loops", test_const_trip_loops},
       {"block_chunk_in_registers", test_block_chunk_in_registers},
+      {"block_chunk_invariant_target", test_block_chunk_invariant_target},
       {"block_simd_parity", test_block_simd_parity},
       {"block_lane_call_unary", test_block_lane_call_unary},
       {"block_lane_call_binary", test_block_lane_call_binary},

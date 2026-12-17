@@ -425,6 +425,11 @@ struct BlockGen {
     if (c != it.cur.end()) return c->second;
     auto sp = it.splats.find(t);
     if (sp != it.splats.end()) return sp->second;
+    // An invariant that no instruction of the run reads (a target that adds
+    // it as it is): setup fills its bank tile only when something reads the
+    // tile there.
+    const auto iv = inv.find(t);
+    if (iv != inv.end()) return it.splats[t] = b().splat(iv->second);
     const Value v = it.bank_i0.valid() ? b().load(Type::F64V, it.bank_i0,
                                                   step_disp(it, t), bank_tag)
                                        : lane_ld(Type::F64V, t, it.i);
