@@ -372,7 +372,10 @@ and run `tools/check_r_capi_copy.sh`.
 Diagnostic and override environment variables (`STANLI_NO_DATA_PRELOAD`,
 `STANLI_NO_ODE_DIRECT_RK`, `STANLI_DISABLE_FUSED_GLM`, `STANLI_NO_ACCELERATE`,
 `STANLI_PARALLEL_WA`, `STANLI_DUMP_PASSES`, `STANLI_EXECUTION_REPORT`,
-`STANLI_PROFILE`) are read through `debug_env()` in
+`STANLI_PROFILE`, and `STANLI_NO_VECTORIZE_LOOPS` and `STANLI_NO_BLOCK_LOOPS`,
+which keep every loop a loop or run every loop one trip at a time, to compare
+schedules over the corpus with `harnesses/ab_bench_corpus.py --arm-env`) are
+read through `debug_env()` in
 [`debug_switch.hpp`](../runtime/include/stanli/debug_switch.hpp). They are
 compiled out when `STANLI_DEBUG_SWITCHES=OFF` (the release default) and enabled
 when `ON` (set by `dev_setup.sh`).

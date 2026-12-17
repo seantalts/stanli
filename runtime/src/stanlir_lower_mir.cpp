@@ -24,6 +24,7 @@
 #include <stanli/callable_transform.hpp>
 #include <stanli/callback.hpp>
 #include <stanli/stanlir_model_runner.hpp>
+#include <stanli/debug_switch.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/extrema_grouping.hpp>
 #include <tuple>
@@ -9803,6 +9804,15 @@ std::shared_ptr<StanLirProgram> finish_program(std::shared_ptr<Module> m,
     layout_values(*m);
     mark_chunk_reduce_loops(*m, fn);
   }
+  // Developer switch: run every loop one trip at a time, to compare the
+  // block engines with the scalar loop on the same program.
+  if (debug_env("STANLI_NO_BLOCK_LOOPS"))
+    for (uint32_t i = 0; i < m->num_ops(); ++i) {
+      const OpId oi{i};
+      if (m->op(oi).kind == OpKind::For)
+        m->set_op_law(
+            oi, (uint8_t)(m->op(oi).law & ~(kForBlock | kForChunkReduce)));
+    }
   lower_to_core(*m);
   compact_pool(*m);
   assert_module_valid(*m, IrStage::Core, "finish_program");

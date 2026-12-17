@@ -977,10 +977,13 @@ void test_licm_active_values() {
 
   // The hoisted values leave nothing in the body that has no lane, so the
   // loop vectorizes.
+  // (The block engines would run this loop as a loop; the vectorizer is
+  // asked to take it.)
   Prog v = before;
   run_stanlir_passes(v.m, v.fn, [] {
     PassOptions o = PassOptions{};
     o.vectorize_for_interp = true;
+    o.block_loops = false;
     return o;
   }());
   expect_count("active invariants: loop vectorized", count(v, OpKind::For), 0);
@@ -2370,17 +2373,125 @@ void test_vectorize_for_interp() {
           return std::vector<ValueId>{};
         });
   });
-  Prog p = before;
-  PassStats st;
-  const PassOptions o = PassOptions{};
-  pass_const_fold_and_licm(p.m, p.fn, o);
-  pass_vectorize_for_interp(p.m, p.fn, &st);
-  pass_dce_and_cleanup(p.m, p.fn);
-  expect_count("loops vectorized", st.loops_vectorized, 2);
-  expect_count("no loops left", count(p, OpKind::For), 0);
-  expect_count("no element reads", count(p, OpKind::Extract), 0);
-  check_parity("vectorize", before, p,
-               {{0.1, -0.5, 2.0, 0.0}, {kNaN, 1.0, -kInf, 3.0}});
+  // The second loop only adds elementwise terms with SIMD block forms to
+  // the target: it stays a loop for the block engines (block_loops), or
+  // vectorizes when the vectorizer is asked to take every loop.
+  for (const bool block_loops : {true, false}) {
+    const std::string tag = block_loops ? "" : "all loops: ";
+    Prog p = before;
+    PassStats st;
+    const PassOptions o = PassOptions{};
+    pass_const_fold_and_licm(p.m, p.fn, o);
+    pass_vectorize_for_interp(p.m, p.fn, &st, block_loops);
+    pass_dce_and_cleanup(p.m, p.fn);
+    expect_count(tag + "loops vectorized", st.loops_vectorized,
+                 block_loops ? 1 : 2);
+    expect_count(tag + "loops left", count(p, OpKind::For), block_loops);
+    if (block_loops) {
+      const auto f = nth_loop(p, OpKind::For, 0);
+      expect_true("block loop marked", f && (f->law & kForBlock) != 0);
+    } else {
+      expect_count(tag + "no element reads", count(p, OpKind::Extract), 0);
+    }
+    check_parity(tag + "vectorize", before, p,
+                 {{0.1, -0.5, 2.0, 0.0}, {kNaN, 1.0, -kInf, 3.0}});
+  }
+}
+
+// A hand-written Student-t loop, target += c * log1p(square((y[i] - mu) /
+// sigma) / nu): every op has a SIMD block form, so the loop stays a loop for
+// the block engines, which fuse its forward and backward trips. A body with
+// pow, which a block calls once per lane, vectorizes as before, and so does
+// a loop in an If arm that reads a real value defined in the arm, which AD
+// would tape. The rule also refuses a body that reads a parameter vector at
+// two data indices, whose adjoint writes no block can take (the vectorizer
+// does not take that body either).
+void test_vectorize_block_loops() {
+  const int n = 100;
+  std::vector<double> data;
+  for (int k = 0; k < n; ++k) data.push_back(0.37 * k - 11.0 + (k % 3));
+  for (int k = 0; k < n; ++k) data.push_back(k % 4);        // g
+  for (int k = 0; k < n; ++k) data.push_back((k + 1) % 4);  // h
+  enum Shape { kStudentT, kPow, kTwoIndices, kInIfArm };
+  const auto program = [&](Shape shape) {
+    return build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(4));
+          const ValueId x0 = b.extract(th, {i32(b, 0)});
+          const ValueId sigma = b.extract(th, {i32(b, 1)});
+          const ValueId yv = b.data(Type::vec(n), 0);
+          const ValueId g = b.data(Type::vec(n, Elem::I32), n);
+          const ValueId h = b.data(Type::vec(n, Elem::I32), 2 * n);
+          const auto loop = [&](ValueId mu) {
+            b.for_loop(
+                i32(b, 0), i32(b, n - 1), {},
+                [&](ValueId i, const std::vector<ValueId>&) {
+                  ValueId d = b.binary(BinaryOp::Sub, b.extract(yv, {i}), mu);
+                  if (shape == kTwoIndices)
+                    d = b.binary(BinaryOp::Sub,
+                                 b.binary(BinaryOp::Sub,
+                                          b.extract(th, {b.extract(g, {i})}),
+                                          b.extract(th, {b.extract(h, {i})})),
+                                 b.extract(yv, {i}));
+                  const ValueId z = b.binary(BinaryOp::Div, d, sigma);
+                  ValueId u =
+                      b.binary(BinaryOp::Div, b.unary(UnaryOp::Square, z),
+                               b.constant(4.0));
+                  if (shape == kPow)
+                    u = b.binary(BinaryOp::Pow, u, b.constant(1.5));
+                  b.target_add(
+                      mul(b, b.constant(-2.5), b.unary(UnaryOp::Log1p, u)));
+                  return std::vector<ValueId>{};
+                });
+          };
+          if (shape != kInIfArm) {
+            loop(x0);
+            return;
+          }
+          b.if_else(
+              b.cmp(CmpOp::Gt, x0, b.constant(0.0)),
+              [&] {
+                loop(b.unary(UnaryOp::Square, x0));
+                return std::vector<ValueId>{};
+              },
+              [&] { return std::vector<ValueId>{}; });
+        },
+        data);
+  };
+  const std::vector<std::vector<double>> pts = {{0.3, 1.7, -0.2, 0.9},
+                                                {-2.0, 0.4, 1.1, 0.5}};
+  const char* names[] = {
+      "student-t body: ", "pow body: ", "two indices: ", "in an If arm: "};
+  for (const Shape shape : {kStudentT, kPow, kTwoIndices, kInIfArm}) {
+    const std::string tag = names[shape];
+    const Prog before = program(shape);
+    int in_blocks = 0, loops = 0;
+    pass_detail::walk_region(
+        before.m, before.m.functions[before.fn].body, [&](OpId oi, RegionId) {
+          if (before.m.op(oi).kind != OpKind::For) return;
+          ++loops;
+          in_blocks +=
+              pass_detail::loop_runs_better_in_blocks(before.m, before.fn, oi);
+        });
+    expect_count(tag + "loops", loops, 1);
+    expect_count(tag + "rule keeps the loop", in_blocks, shape == kStudentT);
+    for (const bool block_loops : {true, false}) {
+      Prog p = before;
+      PassStats st;
+      pass_vectorize_for_interp(p.m, p.fn, &st, block_loops);
+      pass_dce_and_cleanup(p.m, p.fn);
+      const bool kept =
+          shape == kTwoIndices || (block_loops && shape == kStudentT);
+      const std::string t = tag + (block_loops ? "" : "all loops: ");
+      expect_count(t + "loops vectorized", st.loops_vectorized, !kept);
+      expect_count(t + "loops left", count(p, OpKind::For), kept);
+      if (kept && shape == kStudentT) {
+        const auto f = nth_loop(p, OpKind::For, 0);
+        expect_true(t + "block loop", f && (f->law & kForBlock) != 0);
+      }
+      check_parity(t + "parity", before, p, pts, 1e-12, true);
+    }
+  }
 }
 
 // A loop that divides data by an active scalar. Division has no
@@ -6716,7 +6827,8 @@ void test_loop_record_top_level() {
   check_bits("top level", before, p, {x});
 }
 
-// A loop that the vectorizer takes stays for it.
+// A loop that the vectorizer takes, or leaves for the block engines, stays
+// for them.
 void test_loop_record_vector_loop() {
   std::vector<double> y{1.5, 2.0, 2.25, 4.0, 3.0, 0.5};
   const Prog before = build(
@@ -11564,6 +11676,9 @@ void test_lower_pow_int() {
 
 void test_vectorize_strip_mine() {
   constexpr int64_t kTile = 4096;
+  // These loops check the vectorizer's tiles; the block engines would run
+  // most of them as loops, so each case asks the vectorizer to take every
+  // loop it can (PassOptions::block_loops).
 
   auto build_gather_log_loop = [](int64_t N, int64_t M) {
     return build([&](Builder& b) {
@@ -11634,6 +11749,7 @@ void test_vectorize_strip_mine() {
       Prog opt = base;
       PassOptions po = PassOptions{};
       po.vectorize_for_interp = true;
+      po.block_loops = false;
       run_stanlir_passes(opt.m, opt.fn, po);
       pass_hoist_unary_past_gather(opt.m, opt.fn);
       pass_gather_kernels(opt.m, opt.fn);
@@ -11704,6 +11820,7 @@ void test_vectorize_strip_mine() {
     Prog opt = base;
     PassOptions po = PassOptions{};
     po.vectorize_for_interp = true;
+    po.block_loops = false;
     expect_count("strip_mine short tail vectorized",
                  run_stanlir_passes(opt.m, opt.fn, po).loops_vectorized, 1);
     assert_module_valid(opt.m, IrStage::High, "strip_mine_short_tail");
@@ -11758,6 +11875,7 @@ void test_vectorize_strip_mine() {
     Prog opt = base;
     PassOptions po = PassOptions{};
     po.vectorize_for_interp = true;
+    po.block_loops = false;
     expect_count(tag + " vectorized",
                  run_stanlir_passes(opt.m, opt.fn, po).loops_vectorized, 1);
     assert_module_valid(opt.m, IrStage::High, tag.c_str());
@@ -11849,6 +11967,7 @@ void test_vectorize_strip_mine() {
     Prog opt = base;
     PassOptions po = PassOptions{};
     po.vectorize_for_interp = true;
+    po.block_loops = false;
     run_stanlir_passes(opt.m, opt.fn, po);
     assert_module_valid(opt.m, IrStage::High, "strip_mine_throw");
     const std::string tag = "strip_mine throw " + tc.name;
@@ -11913,6 +12032,7 @@ void test_vectorize_strip_mine() {
     Prog opt_ext = build_weighted_gather_loop(N, M, idx_v, w_ext);
     PassOptions po = PassOptions{};
     po.vectorize_for_interp = true;
+    po.block_loops = false;
     run_stanlir_passes(opt_ext.m, opt_ext.fn, po);
     pass_hoist_unary_past_gather(opt_ext.m, opt_ext.fn);
     pass_gather_kernels(opt_ext.m, opt_ext.fn);
@@ -12156,6 +12276,7 @@ void test_vectorize_strip_mine() {
       Prog p = prog;
       PassOptions po = PassOptions{};
       po.vectorize_for_interp = true;
+      po.block_loops = false;
       run_stanlir_passes(p.m, p.fn, po);
       pass_gather_kernels(p.m, p.fn);
       bool saw_v5 = false;
@@ -12216,6 +12337,7 @@ void test_vectorize_strip_mine() {
     Prog opt = prog;
     PassOptions po = PassOptions{};
     po.vectorize_for_interp = true;
+    po.block_loops = false;
     run_stanlir_passes(opt.m, opt.fn, po);
     pass_hoist_unary_past_gather(opt.m, opt.fn);
     pass_gather_kernels(opt.m, opt.fn);
@@ -12264,6 +12386,7 @@ void test_vectorize_strip_mine() {
     Prog opt = prog;
     PassOptions po = PassOptions{};
     po.vectorize_for_interp = true;
+    po.block_loops = false;
     run_stanlir_passes(opt.m, opt.fn, po);
     pass_hoist_unary_past_gather(opt.m, opt.fn);
     pass_gather_kernels(opt.m, opt.fn);
@@ -12301,6 +12424,7 @@ void test_vectorize_strip_mine() {
     Prog opt = prog;
     PassOptions po = PassOptions{};
     po.vectorize_for_interp = true;
+    po.block_loops = false;
     run_stanlir_passes(opt.m, opt.fn, po);
     pass_hoist_unary_past_gather(opt.m, opt.fn);
     pass_gather_kernels(opt.m, opt.fn);
@@ -12328,6 +12452,7 @@ void test_vectorize_strip_mine() {
       Prog opt = build_weighted_gather_loop(N, S, idx_v, w_v);
       PassOptions po = PassOptions{};
       po.vectorize_for_interp = true;
+      po.block_loops = false;
       run_stanlir_passes(opt.m, opt.fn, po);
       pass_gather_kernels(opt.m, opt.fn);
       for (bool native : {false, true}) {
@@ -12351,6 +12476,7 @@ void test_vectorize_strip_mine() {
       Prog opt = build_weighted_gather_loop(N, S, idx_v, w_v);
       PassOptions po = PassOptions{};
       po.vectorize_for_interp = true;
+      po.block_loops = false;
       run_stanlir_passes(opt.m, opt.fn, po);
       pass_gather_kernels(opt.m, opt.fn);
       for (bool native : {false, true}) {
@@ -12423,6 +12549,7 @@ void test_vectorize_strip_mine() {
         Prog opt = build_weighted_gather_loop(N, n_slots, idx_v, w_v);
         PassOptions po = PassOptions{};
         po.vectorize_for_interp = true;
+        po.block_loops = false;
         run_stanlir_passes(opt.m, opt.fn, po);
         pass_gather_kernels(opt.m, opt.fn);
         for (bool native : {false, true}) {
@@ -12454,6 +12581,7 @@ void test_vectorize_strip_mine() {
       Prog opt = build_weighted_gather_loop(N, S, idx_v, w_v);
       PassOptions po = PassOptions{};
       po.vectorize_for_interp = true;
+      po.block_loops = false;
       run_stanlir_passes(opt.m, opt.fn, po);
       pass_gather_kernels(opt.m, opt.fn);
       for (bool native : {false, true}) {
@@ -14819,6 +14947,35 @@ void test_grad_densities_codex_r1() {
                 !out.threw && std::isinf(out.lp) && out.lp < 0.0);
   }
   {
+    // exp overflows near 710: y / d and y * (1 / d) differ by one ULP at
+    // this point, and only the quotient keeps 1e-308 * exp(.) finite.
+    Prog exp_cliff = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(2), true, true);
+      const ValueId d = b.param(Type::scalar(), true, true);
+      b.for_loop(b.constant_i32(0), b.constant_i32(1), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId xi =
+                       b.emit1(OpKind::Extract, 0, {x, iv}, et, 0u, 0u, 0u);
+                   const ValueId e =
+                       b.unary(UnaryOp::Exp, b.binary(BinaryOp::Div, xi, d));
+                   b.target_add(b.binary(BinaryOp::Mul, b.constant(1e-308), e));
+                   return std::vector<ValueId>{};
+                 });
+      const OpId loop_oi = b.module().region(b.current_region()).ops.back();
+      b.module().or_op_law(loop_oi, kForBlock);
+    });
+    Prog after = exp_cliff;
+    const int n = pass_hoist_loop_inv_div(after.m, after.fn);
+    expect_count("exp(x/d) NOT hoisted", n, 0);
+    auto comp = compile(after, true);
+    const Outcome out =
+        evaluate(*comp, {1.0, 408.42642439962145, 0.575424586962251});
+    expect_true("exp(x/d) at the overflow edge stays finite",
+                !out.threw && std::isfinite(out.lp));
+  }
+  {
     Prog smooth_prog = build([&](Builder& b) {
       const ValueId y = b.param(Type::vec(4), true, true);
       const ValueId mu = b.param(Type::scalar(), true, true);
@@ -14843,6 +15000,65 @@ void test_grad_densities_codex_r1() {
     expect_count("codex r1 #1: smooth TargetAdd div hoisted", n, 1);
     check_parity("codex r1 #1: smooth div parity", smooth_prog, after,
                  {{1.0, 2.0, 3.0, 4.0, 1.5, 2.5}}, 1e-12, true);
+  }
+
+  // 1c. A loop inside an If arm (the shape that unswitching leaves): the
+  //     guard and the reciprocal go before the If, in the function's body,
+  //     where ReverseAd lets the loop read them in a fused FwdBwd loop, so
+  //     the joint gradient pushes nothing on the tape.
+  {
+    std::vector<double> y;
+    for (int k = 0; k < 96; ++k) y.push_back(0.25 * k - 7.0);
+    const Prog arm_prog = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(2));
+          const ValueId mu = b.extract(th, {i32(b, 0)});
+          const ValueId sigma = b.extract(th, {i32(b, 1)});
+          const ValueId yv = b.data(Type::vec(96), 0);
+          b.if_else(
+              b.cmp(CmpOp::Gt, sigma, b.constant(0.0)),
+              [&]() -> std::vector<ValueId> {
+                b.for_loop(
+                    i32(b, 0), i32(b, 95), {},
+                    [&](ValueId iv, const std::vector<ValueId>&) {
+                      const ValueId z = b.binary(
+                          BinaryOp::Div,
+                          b.binary(BinaryOp::Sub, b.extract(yv, {iv}), mu),
+                          sigma);
+                      b.target_add(b.binary(BinaryOp::Mul, b.constant(-0.5),
+                                            b.unary(UnaryOp::Square, z)));
+                      return std::vector<ValueId>{};
+                    });
+                const OpId loop_oi =
+                    b.module().region(b.current_region()).ops.back();
+                b.module().or_op_law(loop_oi, kForBlock);
+                return {};
+              },
+              [&]() -> std::vector<ValueId> { return {}; });
+        },
+        y);
+    Prog after = arm_prog;
+    const int n = pass_hoist_loop_inv_div(after.m, after.fn);
+    expect_count("hoist in an If arm: hoisted", n, 1);
+    const RegionId body = after.m.functions[after.fn].body;
+    expect_count(
+        "hoist in an If arm: reciprocal in the body",
+        count_in(after.m, body, OpKind::Binary, (int)BinaryOp::Div, false), 1);
+    expect_count(
+        "hoist in an If arm: guard in the body",
+        count_in(after.m, body, OpKind::Unary, (int)UnaryOp::Fabs, false), 1);
+    check_parity("hoist in an If arm: parity", arm_prog, after,
+                 {{0.3, 1.7}, {-1.0, 3.0}, {0.5, -1.0}}, 1e-12, true);
+    Module joint = after.m;
+    AdOptions jopt;
+    jopt.joint = true;
+    const AdResult ad = build_reverse_ad(joint, after.fn, jopt);
+    expect_true("hoist in an If arm: joint gradient", ad.fwdbwd_fn != kNone);
+    if (ad.fwdbwd_fn != kNone)
+      expect_count("hoist in an If arm: fused loop tapes nothing",
+                   count_in(joint, joint.functions[ad.fwdbwd_fn].body,
+                            OpKind::TapePushF64, -1, true),
+                   0);
   }
 
   // 2. P1 #2: BinaryOp::Lbeta with kMayThrow inside a potentially empty loop
@@ -17345,6 +17561,7 @@ int main() {
       {"dce_dead_carried_deep_if", test_dce_dead_carried_deep_if},
       {"unread_checked_carried", test_unread_checked_carried},
       {"vectorize_for_interp", test_vectorize_for_interp},
+      {"vectorize_block_loops", test_vectorize_block_loops},
       {"vectorize_row_reductions", test_vectorize_row_reductions},
       {"vectorize_active_scalar_order", test_vectorize_active_scalar_order},
       {"vectorize_scalar_kernels", test_vectorize_scalar_kernels},

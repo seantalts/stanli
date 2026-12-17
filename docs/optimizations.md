@@ -171,7 +171,15 @@ for (n in 1:N)
   long `target +=` runs are grouped into a pairwise sum
   (`pass_sum_density_runs`). Simple elementwise `for` loops over containers can
   also be lifted into whole-container operations (`pass_vectorize_for_interp`)
-  so later fusion passes match them just like vectorized Stan.
+  so later fusion passes match them just like vectorized Stan. A loop that
+  only adds elementwise terms to `target`, with no kernel call and a SIMD
+  block form for every op and its derivative, stays a loop: the 64-element
+  block engines run its forward and reverse passes together, where the
+  whole-container form writes and reads a container per op. A hand-written
+  Student-t likelihood of 5000 terms runs 3x faster that way. Such a loop
+  must not read a real value defined in an `if` branch or one real
+  container at two indices; reverse mode would run either one trip at a
+  time.
 - **Why it's still safe:** Recurrences where iteration `n` depends on iteration
   `n - 1` (HMMs, AR, GARCH) have increasing dependency depth and stay in exact
   sequential order.

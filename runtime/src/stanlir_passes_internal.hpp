@@ -515,7 +515,11 @@ bool match_twosum_carried_loop(const Module& m, const FnInfo& I, const Op& loop,
                                RegionId body_r, ValueId* sum_arg,
                                ValueId* comp_arg, ValueId* term_out,
                                ValueId* y_sum_out, ValueId* y_comp_out);
-int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats);
+int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
+                    bool block_loops = true);
+// Whether the block engines run the For `li` of a log density faster than
+// the whole-container form that vectorize_loops would give it.
+bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li);
 bool calls_checked_math(const Op& op);
 // Whether op may throw when it runs at `at` instead of where it is: its
 // flags say so, or it checks a domain (Lbeta, Log1m, checked Log1p) that the

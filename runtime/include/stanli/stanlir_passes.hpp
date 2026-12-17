@@ -49,6 +49,11 @@ struct PassOptions {
   // in place; the IR is not changed (see pass_forward_stores_and_inplace).
   bool inplace_coalesce = true;
   bool vectorize_for_interp = false;
+  // With vectorize_for_interp: leave a log density's loop for the block
+  // engines when they run it faster than its whole-container form
+  // (loop_runs_better_in_blocks). Tests of the vectorizer's own mechanics
+  // turn it off so that it takes every loop it can.
+  bool block_loops = true;
   bool dce = true;
   // Data for folding values that depend only on constants and data (Arg).
   // Without it, Module::data_pool is used when it is not empty; without
@@ -162,11 +167,12 @@ void pass_forward_stores_and_inplace(Module& m, uint32_t fn_idx,
 
 // A For loop with constant bounds whose body maps elements of loop-invariant
 // containers to the elements of a carried container (or to one TargetAdd)
-// becomes the same elementwise ops on whole containers. For runs without
-// generated code; the adjoint sums of a value read twice per trip may be
-// grouped differently.
+// becomes the same elementwise ops on whole containers, unless the block
+// engines run it faster (`block_loops`, PassOptions::block_loops). The
+// adjoint sums of a value read twice per trip may be grouped differently.
 void pass_vectorize_for_interp(Module& m, uint32_t fn_idx,
-                               PassStats* stats = nullptr);
+                               PassStats* stats = nullptr,
+                               bool block_loops = true);
 
 // Sinks TargetAdd of scalar addition / 1-output If trees whose leaves are
 // compensated TwoSum For-reduction loops (the shape of stdlib densities
