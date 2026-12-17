@@ -300,7 +300,7 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
   if (!verify(fn_in, err)) return false;
   double t1 = times ? now_us() : 0;
   Function fn = fn_in;
-  if (opt.optimize) optimize(fn);
+  if (opt.optimize) optimize(fn, opt.passes);
   if (!legalize(fn, t)) {
     if (err) *err = "no helper functions for this calling convention";
     return false;

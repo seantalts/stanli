@@ -51,11 +51,12 @@ bool commutative(Op op, Type t) {
 
 class Opt {
  public:
-  explicit Opt(Function& f) : fn_(f) {}
+  Opt(Function& f, const OptOptions& o) : fn_(f), oo_(o) {}
   void run();
 
  private:
   Function& fn_;
+  OptOptions oo_;
   std::vector<uint32_t> repl_;
   std::vector<uint32_t> new_consts_;
   std::unordered_map<Key, uint32_t, KeyHash> table_;
@@ -722,7 +723,7 @@ void Opt::loop_licm(uint32_t li) {
                      is_indexed(y), y.b, y.type, alias_class(y));
   };
   // 1. Hoisting, a few rounds so that chains of loads move together.
-  for (int round = 0, moved = 1; round < 3 && moved; ++round) {
+  for (int round = 0, moved = oo_.hoist; round < 3 && moved; ++round) {
     moved = 0;
     for (uint32_t b : ls[li].blocks) {
       std::vector<uint32_t>& insts = fn_.blocks[b].insts;
@@ -754,7 +755,7 @@ void Opt::loop_licm(uint32_t li) {
     }
   }
   // 2. Promotion.
-  if (hot_call || inner_call) return;
+  if (!oo_.promote || hot_call || inner_call) return;
   struct Cand {
     uint32_t base, disp;
     Type type;
@@ -1281,8 +1282,8 @@ void Opt::run() {
 
 }  // namespace
 
-void optimize(Function& fn) {
-  Opt o(fn);
+void optimize(Function& fn, const OptOptions& opt) {
+  Opt o(fn, opt);
   o.run();
 }
 
