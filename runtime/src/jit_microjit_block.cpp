@@ -133,10 +133,17 @@ struct BlockGen {
       case BinaryOp::Sub:
       case BinaryOp::Mul:
       case BinaryOp::Div:
+      case BinaryOp::And:
+      case BinaryOp::Or:
         return true;
       default:
         return false;
     }
+  }
+  // The unary_pullback_of laws that lane_instr computes inline.
+  static bool inline_unary_pb(UnaryOp u) {
+    return u == UnaryOp::Neg || u == UnaryOp::Exp || u == UnaryOp::Log ||
+           u == UnaryOp::Square || u == UnaryOp::Log1m;
   }
   // Whether I runs inside a fused run (as lane arithmetic). Every block
   // that this lowering runs is a full one (full = true in run_tiles), so an
@@ -169,7 +176,7 @@ struct BlockGen {
       case K::AccBinary:
         return inline_binary_pb((BinaryOp)I.sub);
       case K::AccUnary:
-        return false;
+        return !I.callout && inline_unary_pb((UnaryOp)I.sub);
     }
     return false;
   }
@@ -427,6 +434,14 @@ struct BlockGen {
           case BinaryOp::Mul:
             y = b().mul(x, z);
             break;
+          case BinaryOp::And:
+            y = as01(b().band(b().cmp(Cond::Ne, x, vsplat(0.0)),
+                              b().cmp(Cond::Ne, z, vsplat(0.0))));
+            break;
+          case BinaryOp::Or:
+            y = as01(b().bor(b().cmp(Cond::Ne, x, vsplat(0.0)),
+                             b().cmp(Cond::Ne, z, vsplat(0.0))));
+            break;
           default:
             y = b().div(x, z);
             break;
@@ -605,6 +620,31 @@ struct BlockGen {
           set(it, I.db,
               (BinaryOp)I.sub == BinaryOp::Sub ? b().sub(get(it, I.db), pb)
                                                : b().add(get(it, I.db), pb));
+        return;
+      }
+      case K::AccUnary: {
+        // unary_pullback_of: acc += (or -=) the rule's term.
+        if (I.da == p.sink) return;
+        const Value x = get(it, I.a), t = get(it, I.c), acc = get(it, I.da);
+        Value y;
+        switch ((UnaryOp)I.sub) {
+          case UnaryOp::Neg:
+            y = b().sub(acc, t);
+            break;
+          case UnaryOp::Exp:
+            y = b().add(acc, b().mul(t, get(it, I.b)));
+            break;
+          case UnaryOp::Log:
+            y = b().add(acc, b().div(t, x));
+            break;
+          case UnaryOp::Square:
+            y = b().add(acc, b().mul(b().mul(t, vsplat(2.0)), x));
+            break;
+          default:  // Log1m
+            y = b().add(acc, b().div(t, b().sub(x, vsplat(1.0))));
+            break;
+        }
+        set(it, I.da, y);
         return;
       }
       case K::AccTernary: {
