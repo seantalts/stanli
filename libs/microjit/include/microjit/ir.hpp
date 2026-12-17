@@ -31,9 +31,14 @@
 //   a program that breaks one is undefined. With no tags, every access may
 //   alias every other one, and a call may read and write any memory except
 //   private allocas. The tags:
-//   * alias class (1..kMaxAliasClass; 0 is "any"): two accesses with
-//     different nonzero classes never touch a common byte during one call
-//     of the function.
+//   * alias class (1..kMaxAliasClass; 0 is "any"): for the whole call of
+//     the function, each nonzero class names a region of memory, and the
+//     regions of different classes share no byte. Every access of class c
+//     touches only c's region, including accesses on paths that the call
+//     does not take: the optimizer may move a load of class c, or write a
+//     word of class c back, across accesses of other classes on any path.
+//     (Two arms that use different classes for the same address in one
+//     call break this, even if only one arm runs.)
 //   * readonly (loads): no store and no call writes the bytes that the
 //     load reads while the function runs, so the load gives the same value
 //     wherever it runs.
