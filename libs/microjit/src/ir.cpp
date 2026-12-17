@@ -268,39 +268,43 @@ Value Builder::select(Value cond, Value a, Value b) {
   return emit(in);
 }
 Value Builder::bitcast(Value a, Type to) { return conv(Op::Bitcast, a, to); }
-Value Builder::load(Type t, Value base, int32_t disp) {
+Value Builder::load(Type t, Value base, int32_t disp, MemTag tag) {
   Inst in;
   in.op = Op::Load;
   in.type = t;
+  in.aux2 = mem_tag_bits(tag);
   in.a = base.id;
   in.b = (uint32_t)disp;
   return emit(in);
 }
-Value Builder::load_idx(Type t, Value base, Value idx, int log2_scale) {
+Value Builder::load_idx(Type t, Value base, Value idx, int log2_scale,
+                        MemTag tag) {
   Inst in;
   in.op = Op::Load;
   in.type = t;
   in.aux = (uint8_t)log2_scale;
-  in.aux2 = 1;
+  in.aux2 = (uint8_t)(kMemIndexed | mem_tag_bits(tag));
   in.a = base.id;
   in.b = idx.id;
   return emit(in);
 }
-void Builder::store(Value v, Value base, int32_t disp) {
+void Builder::store(Value v, Value base, int32_t disp, MemTag tag) {
   Inst in;
   in.op = Op::Store;
   in.type = type(v);
+  in.aux2 = mem_tag_bits(tag);
   in.a = base.id;
   in.b = (uint32_t)disp;
   in.c = v.id;
   emit(in);
 }
-void Builder::store_idx(Value v, Value base, Value idx, int log2_scale) {
+void Builder::store_idx(Value v, Value base, Value idx, int log2_scale,
+                        MemTag tag) {
   Inst in;
   in.op = Op::Store;
   in.type = type(v);
   in.aux = (uint8_t)log2_scale;
-  in.aux2 = 1;
+  in.aux2 = (uint8_t)(kMemIndexed | mem_tag_bits(tag));
   in.a = base.id;
   in.b = idx.id;
   in.c = v.id;
@@ -315,7 +319,7 @@ Value Builder::alloca_(uint32_t bytes, uint32_t align) {
   return emit(in);
 }
 Value Builder::call(const void* fn, const Sig& sig,
-                    const std::vector<Value>& args) {
+                    const std::vector<Value>& args, bool nomem) {
   uint32_t si = 0;
   while (si < f_.sigs.size() && !(f_.sigs[si] == sig)) ++si;
   if (si == f_.sigs.size()) f_.sigs.push_back(sig);
@@ -325,6 +329,7 @@ Value Builder::call(const void* fn, const Sig& sig,
   in.a = (uint32_t)f_.extra.size();
   in.b = (uint32_t)args.size();
   in.c = si;
+  in.aux2 = nomem ? kCallNoMem : 0;
   const uint64_t p = (uint64_t)(uintptr_t)fn;
   f_.extra.push_back((uint32_t)p);
   f_.extra.push_back((uint32_t)(p >> 32));
@@ -647,7 +652,7 @@ bool verify(const Function& fn, std::string* err) {
           ok = (n < 1 || in.a != kNone) && (n < 2 || in.b != kNone) &&
                (n < 3 || in.c != kNone);
           if (in.op == Op::Load || in.op == Op::Store)
-            ok = in.a != kNone && (!(in.aux2 & 1) || in.b != kNone) &&
+            ok = in.a != kNone && (!(in.aux2 & kMemIndexed) || in.b != kNone) &&
                  (in.op == Op::Load || in.c != kNone);
           break;
         }
@@ -775,8 +780,12 @@ bool verify(const Function& fn, std::string* err) {
         case Op::Load:
         case Op::Store:
           if (T(in.a) != Type::I64) return fail(at() + "base must be i64");
-          if ((in.aux2 & 1) && (T(in.b) != Type::I64 || in.aux > 3))
+          if ((in.aux2 & kMemIndexed) && (T(in.b) != Type::I64 || in.aux > 3))
             return fail(at() + "index must be i64, scale 1/2/4/8");
+          if (!(in.aux2 & kMemIndexed) && in.aux != 0)
+            return fail(at() + "scale without an index");
+          if (in.op == Op::Store && (in.aux2 & kMemReadonly))
+            return fail(at() + "readonly store");
           if (in.op == Op::Store && T(in.c) != in.type)
             return fail(at() + "stored type");
           break;
@@ -785,6 +794,7 @@ bool verify(const Function& fn, std::string* err) {
           const Sig& s = fn.sigs[in.c];
           if (s.ret != in.type || s.args.size() != in.b)
             return fail(at() + "call does not match its signature");
+          if (in.aux2 & ~kCallNoMem) return fail(at() + "unknown call flags");
           const uint32_t* a = fn.call_args(in);
           for (uint32_t k = 0; k < in.b; ++k)
             if (T(a[k]) != s.args[k] || is_vector(s.args[k]) ||
@@ -896,7 +906,7 @@ std::string dump(const Function& fn) {
           }
           s += "[";
           val(in.a);
-          if (in.aux2 & 1) {
+          if (in.aux2 & kMemIndexed) {
             s += " + ";
             val(in.b);
             s += " << " + std::to_string(in.aux);
@@ -904,6 +914,9 @@ std::string dump(const Function& fn) {
             s += " + " + std::to_string((int32_t)in.b);
           }
           s += "]";
+          if (alias_class(in)) s += " alias" + std::to_string(alias_class(in));
+          if (in.aux2 & kMemReadonly) s += " readonly";
+          if (in.aux2 & kMemMovable) s += " movable";
           break;
         case Op::Alloca:
           s += " " + std::to_string(in.a) + ", align " + std::to_string(in.b);
@@ -913,6 +926,7 @@ std::string dump(const Function& fn) {
                         in.c);
           s += buf;
           vlist(fn.call_args(in), in.b);
+          if (in.aux2 & kCallNoMem) s += " nomem";
           break;
         case Op::Br:
         case Op::BrCond: {

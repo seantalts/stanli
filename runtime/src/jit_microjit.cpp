@@ -250,6 +250,12 @@ const ExecMem* Code::current() const noexcept {
         return nullptr;
       }
       fresh->epoch = fresh->fn[k].epoch;
+#ifndef STANLI_NO_STDIO
+      // Where the code of STANLI_CPP_JIT_DUMP_CODE runs (for perf samples).
+      if (debug_env("STANLI_CPP_JIT_DUMP_CODE"))
+        std::fprintf(stderr, "cpp_jit entry %d at %p, %zu bytes\n", k,
+                     fresh->fn[k].mem, fn[k].bytes.size());
+#endif
     }
     // Without a Jacobian entry the runner computes Jacobians itself.
     mj::Code jc;
@@ -331,6 +337,17 @@ Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
     c.stats.target =
         std::string(target.name()) + "/W" + std::to_string(target.f64_lanes());
     const bool dump = debug_env("STANLI_CPP_JIT_DUMP_IR") != nullptr;
+    // The IR after microjit's optimizer, as the register allocator gets it.
+    const bool dump_opt = debug_env("STANLI_CPP_JIT_DUMP_OPT") != nullptr;
+    // Developer switches that turn microjit's loop passes off.
+    mj::CompileOptions copts;
+    copts.passes.hoist = debug_env("STANLI_CPP_JIT_NO_HOIST") == nullptr;
+    // Promotion keeps words in registers around loops. On x86-64, with 16
+    // vector registers and none saved across calls, the extra live values
+    // cost more than the loads and stores they save (measured over the
+    // corpus), so it runs on AArch64 only.
+    copts.passes.promote = target.isa != mj::Isa::X64 &&
+                           debug_env("STANLI_CPP_JIT_NO_PROMOTE") == nullptr;
     const bool print_times = debug_env("STANLI_CPP_JIT_TIMES") != nullptr;
     for (int e = 0; e < STANLI_SLR1_ENTRY_COUNT; ++e) {
       if (want[e] == kNone) continue;
@@ -347,13 +364,18 @@ Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
       }
 #ifndef STANLI_NO_STDIO
       if (dump) std::fprintf(stderr, "%s\n", mj::dump(fn).c_str());
+      if (dump_opt) {
+        mj::Function o = fn;
+        mj::optimize(o, copts.passes);
+        std::fprintf(stderr, "%s\n", mj::dump(o).c_str());
+      }
 #else
       (void)dump;
+      (void)dump_opt;
 #endif
       std::string err;
       mj::CompileTimes times;
-      if (!mj::compile(fn, target, code->fn[e], &err, mj::CompileOptions{},
-                       &times)) {
+      if (!mj::compile(fn, target, code->fn[e], &err, copts, &times)) {
         c.error = "microjit: " + err;
         return c;
       }
@@ -446,6 +468,72 @@ Emitter::Emitter(const Module& m, uint32_t fn_idx, Code& code, Stats& st,
   count_fb_ = debug_env("STANLI_CPP_JIT_COUNT") != nullptr;
   force_slow_ = debug_env("STANLI_CPP_JIT_FORCE_SLOW") != nullptr;
   fn_consts_ = collect_fn_consts(m, fn_);
+  build_alias_ranges();
+}
+
+namespace {
+// Sorts [begin, end) runs and merges the ones that overlap or touch.
+std::vector<std::pair<int64_t, int64_t>> merge_runs(
+    std::vector<std::pair<int64_t, int64_t>> r) {
+  std::sort(r.begin(), r.end());
+  std::vector<std::pair<int64_t, int64_t>> out;
+  for (const auto& x : r) {
+    if (!out.empty() && x.first <= out.back().second)
+      out.back().second = std::max(out.back().second, x.second);
+    else
+      out.push_back(x);
+  }
+  return out;
+}
+
+// Whether [lo, hi) lies inside one run (1), outside every run (0), or
+// partly in both (-1).
+int covered(const std::vector<std::pair<int64_t, int64_t>>& runs, int64_t lo,
+            int64_t hi) {
+  // The first run that ends after lo.
+  auto it =
+      std::upper_bound(runs.begin(), runs.end(), lo,
+                       [](int64_t x, const std::pair<int64_t, int64_t>& r) {
+                         return x < r.second;
+                       });
+  if (it == runs.end() || it->first >= hi) return 0;
+  return it->first <= lo && hi <= it->second ? 1 : -1;
+}
+}  // namespace
+
+// See kAliasFrame (jit_microjit_emit.hpp) for why these classes are
+// disjoint.
+void Emitter::build_alias_ranges() {
+  std::vector<std::pair<int64_t, int64_t>> r;
+  for (size_t v = 0; v < m_.types.size() && v < m_.val_offset.size(); ++v) {
+    const int64_t n = m_.types[v].size();
+    if (n >= 2) r.push_back({m_.val_offset[v], m_.val_offset[v] + n});
+  }
+  vals_multi_ = merge_runs(std::move(r));
+  r.clear();
+  const std::vector<int64_t> len = compute_adj_cell_lengths(m_, fn_);
+  for (size_t c = 0; c < len.size() && c < fn_.adj_cell_offset.size(); ++c)
+    if (len[c] >= 2)
+      r.push_back({fn_.adj_cell_offset[c], fn_.adj_cell_offset[c] + len[c]});
+  adj_multi_ = merge_runs(std::move(r));
+}
+
+mj::MemTag Emitter::vtag(int64_t lo, int64_t hi) const {
+  mj::MemTag t;
+  if (lo < 0 || hi <= lo) return t;
+  const int c = covered(vals_multi_, lo, hi);
+  t.alias = c == 1 ? kAliasValsArray : c == 0 ? kAliasValsScalar : 0;
+  t.movable = hi <= m_.n_vals;
+  return t;
+}
+
+mj::MemTag Emitter::atag(int64_t lo, int64_t hi) const {
+  mj::MemTag t;
+  if (lo < 0 || hi <= lo) return t;
+  const int c = covered(adj_multi_, lo, hi);
+  t.alias = c == 1 ? kAliasAdjArray : c == 0 ? kAliasAdjScalar : 0;
+  t.movable = hi <= fn_.n_adj;
+  return t;
 }
 
 // The regions of function `f` (body first), with each region's parent.
@@ -582,8 +670,8 @@ bool Emitter::build(mj::Function& out) {
   build_defer();
   remaining_ = defer_.readers;
   F_ = b().arg(0);
-  V_ = b().load(Type::I64, F_, (int32_t)fo_.vals);
-  A_ = b().load(Type::I64, F_, (int32_t)fo_.adj);
+  V_ = b().load(Type::I64, F_, (int32_t)fo_.vals, kFramePtrTag);
+  A_ = b().load(Type::I64, F_, (int32_t)fo_.adj, kFramePtrTag);
   // A failure returns 1 (fail_if, fail_now), and the caller zeroes
   // lp_comp, as run_vm_function does. What else the environment holds is
   // not stored: a failed call leaves vals as the interpreter would not, and
@@ -591,7 +679,7 @@ bool Emitter::build(mj::Function& out) {
   // The function's own target compensation (kCompensated TargetAdds) starts
   // at zero and is added to lp when it returns; lp_comp then gets back its
   // caller's value.
-  outer_comp_ = b().load(Type::F64, F_, (int32_t)fo_.lp_comp);
+  outer_comp_ = b().load(Type::F64, F_, (int32_t)fo_.lp_comp, kFrameTag);
   putk(kKeyLpComp, cf(0.0));
   emit_fill_ctxs();
   OpId y;
@@ -632,7 +720,11 @@ Value Emitter::load_key(int64_t key) {
     fail("vals offset out of range");
     return cf(0.0);
   }
-  return b().load(key_type(key), key_base(key), key_disp(key));
+  return b().load(key_type(key), key_base(key), key_disp(key), key_tag(key));
+}
+
+mj::MemTag Emitter::key_tag(int64_t key) const {
+  return key >= 0 ? vtag(key, key + 1) : kFrameTag;
 }
 
 void Emitter::store_key(int64_t key, Value v) {
@@ -641,7 +733,7 @@ void Emitter::store_key(int64_t key, Value v) {
     fail("vals offset out of range");
     return;
   }
-  b().store(v, key_base(key), key_disp(key));
+  b().store(v, key_base(key), key_disp(key), key_tag(key));
 }
 
 Value Emitter::get(ValueId v, int64_t k) {

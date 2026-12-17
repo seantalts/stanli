@@ -51,17 +51,19 @@ bool commutative(Op op, Type t) {
 
 class Opt {
  public:
-  explicit Opt(Function& f) : fn_(f) {}
+  Opt(Function& f, const OptOptions& o) : fn_(f), oo_(o) {}
   void run();
 
  private:
   Function& fn_;
+  OptOptions oo_;
   std::vector<uint32_t> repl_;
   std::vector<uint32_t> new_consts_;
   std::unordered_map<Key, uint32_t, KeyHash> table_;
   std::vector<Key> undo_;
   std::vector<uint8_t> escapes_;
   // A known memory word: what a load at (base, idx, key, scale, type) gives.
+  // alias: the access's alias class; readonly: no store or call changes it.
   struct MemEntry {
     uint32_t base;
     bool idx;
@@ -69,6 +71,8 @@ class Opt {
     uint8_t scale;
     Type type;
     uint32_t value;
+    uint8_t alias = 0;
+    bool readonly = false;
   };
   // Per block: the known words at its end, while its dominator subtree is
   // being walked; and how many edges enter it.
@@ -108,6 +112,35 @@ class Opt {
   void params();
   void forward_block(uint32_t b, uint32_t idom);
   void dce();
+  // Loop-invariant loads and scalar promotion (LICM); see loops().
+  struct Loop {
+    uint32_t head;
+    uint32_t parent = kNone;       // the enclosing loop
+    std::vector<uint32_t> blocks;  // all of them, inner loops' included
+  };
+  void loops();
+  void loop_licm(uint32_t li);
+  bool private_alloca(uint32_t v) const {
+    return fn_.insts[v].op == Op::Alloca && !escapes_[v];
+  }
+  // Whether two accesses may touch a common byte: (base, idx, key, type,
+  // alias) each; the rule that forwarding, dead stores and LICM share.
+  bool may_alias(uint32_t base1, bool idx1, uint32_t key1, Type t1,
+                 uint8_t alias1, uint32_t base2, bool idx2, uint32_t key2,
+                 Type t2, uint8_t alias2) const;
+  int mem_size(Type t) const {
+    return t == Type::I32 ? 4 : is_vector(t) ? 8 * fn_.lanes : 8;
+  }
+  uint32_t new_inst(const Inst& in, uint32_t block);
+  void append_edge_args(uint32_t term, uint32_t target,
+                        const std::vector<uint32_t>& add);
+  uint32_t split_edge(uint32_t from, int which);
+  bool in_loop(uint32_t b, uint32_t loop) const;
+  // loops(): per block its innermost loop and incoming edges; per value
+  // the block that defines it.
+  std::vector<Loop>* loops_ = nullptr;
+  std::vector<uint32_t> loop_of_, def_blk_;
+  std::vector<std::vector<std::pair<uint32_t, int>>> in_edges_;
 };
 
 // Block parameters whose incoming arguments are all one value v (or the
@@ -301,7 +334,7 @@ bool Opt::simplify(uint32_t id) {
     case Op::Store: {
       // [p + c1] + c2 -> [p + (c1 + c2)];  [p + q] -> [p + q << 0];
       // [p + (i << s)] -> [p + i << s].
-      if (in.aux2 & 1) return false;
+      if (in.aux2 & kMemIndexed) return false;
       const Inst& base = fn_.insts[in.a];
       if (base.op != Op::Add || base.type != Type::I64) return false;
       if (is_c(base.b)) {
@@ -322,7 +355,7 @@ bool Opt::simplify(uint32_t id) {
         idx = q.a;
         s = (int)(cb(q.b) & 63);
       }
-      in.aux2 = 1;
+      in.aux2 |= kMemIndexed;  // the tag stays
       in.aux = (uint8_t)s;
       in.b = idx;
       in.a = base.a;
@@ -358,75 +391,675 @@ bool Opt::simplify(uint32_t id) {
   }
 }
 
-// Store-to-load forwarding and load reuse within one block.
-// Store-to-load forwarding within b. A block with one incoming edge starts
-// from what its predecessor (then its immediate dominator) knew at its end.
+bool Opt::may_alias(uint32_t base1, bool idx1, uint32_t key1, Type t1,
+                    uint8_t alias1, uint32_t base2, bool idx2, uint32_t key2,
+                    Type t2, uint8_t alias2) const {
+  // Different nonzero alias classes never overlap (the builder's promise).
+  if (alias1 != 0 && alias2 != 0 && alias1 != alias2) return false;
+  if (base1 != base2) {
+    // A pointer that is not a private alloca cannot point into one.
+    return !(private_alloca(base1) || private_alloca(base2));
+  }
+  if (idx1 || idx2) return true;
+  const int64_t a0 = (int32_t)key1, a1 = a0 + mem_size(t1);
+  const int64_t b0 = (int32_t)key2, b1 = b0 + mem_size(t2);
+  return a0 < b1 && b0 < a1;
+}
+
+// Store-to-load forwarding, load reuse and dead stores within b. A block
+// with one incoming edge starts from what its predecessor (then its
+// immediate dominator) knew at its end.
+// - A load of a word that memory is known to hold becomes that value; a
+//   readonly word stays known across every store and call.
+// - A store of the value that memory already holds is dropped.
+// - A store that a later store in b overwrites (same address and type),
+//   with nothing between them that may read the word (a load that may
+//   alias it, a call that may read memory, a TrapIf exit), is dropped.
 void Opt::forward_block(uint32_t b, uint32_t idom) {
   using Entry = MemEntry;
   std::vector<Entry> mem;
   if (b != 0 && n_in_[b] == 1 && idom != kNone) mem = mem_out_[idom];
-  const int W = fn_.lanes;
-  auto size = [W](Type t) {
-    return t == Type::I32 ? 4 : is_vector(t) ? 8 * W : 8;
+  const auto alias_e = [&](const Entry& e, const Entry& p) {
+    return may_alias(e.base, e.idx, e.key, e.type, e.alias, p.base, p.idx,
+                     p.key, p.type, p.alias);
   };
-  auto private_alloca = [&](uint32_t v) {
-    return fn_.insts[v].op == Op::Alloca && !escapes_[v];
+  const auto same_word = [](const Entry& e, const Entry& p) {
+    return e.base == p.base && e.idx == p.idx && e.key == p.key &&
+           e.scale == p.scale && e.type == p.type;
   };
-  auto may_alias = [&](const Entry& e, uint32_t base, bool idx, uint32_t key,
-                       Type t) {
-    if (e.base != base) {
-      // A pointer that is not a private alloca cannot point into one.
-      return !(private_alloca(e.base) || private_alloca(base));
-    }
-    if (e.idx || idx) return true;
-    const int64_t a0 = (int32_t)e.key, a1 = a0 + size(e.type);
-    const int64_t b0 = (int32_t)key, b1 = b0 + size(t);
-    return a0 < b1 && b0 < a1;
+  // Stores that nothing has read since: (entry, inst id).
+  std::vector<std::pair<Entry, uint32_t>> pending;
+  std::vector<uint32_t> dead;
+  const auto keep_private = [&](auto& v, auto base_of) {
+    size_t k = 0;
+    for (auto& e : v)
+      if (private_alloca(base_of(e))) v[k++] = e;
+    v.resize(k);
   };
   std::vector<uint32_t>& insts = fn_.blocks[b].insts;
   size_t w = 0;
   for (uint32_t id : insts) {
     Inst& in = fn_.insts[id];
     if (in.op == Op::Call) {
-      size_t k = 0;
-      for (const Entry& e : mem)
-        if (private_alloca(e.base)) mem[k++] = e;
-      mem.resize(k);
+      if (!(in.aux2 & kCallNoMem)) {
+        size_t k = 0;
+        for (const Entry& e : mem)
+          if (e.readonly || private_alloca(e.base)) mem[k++] = e;
+        mem.resize(k);
+        keep_private(pending, [](const auto& pe) { return pe.first.base; });
+      }
+    } else if (in.op == Op::TrapIf) {
+      // The exit may hand memory to the caller: every store so far counts.
+      keep_private(pending, [](const auto& pe) { return pe.first.base; });
     } else if (in.op == Op::Load || in.op == Op::Store) {
-      const bool idx = in.aux2 & 1;
-      const Entry probe{in.a, idx, in.b, in.aux, in.type, kNone};
+      const MemTag tag = mem_tag(in);
+      Entry probe{in.a,    is_indexed(in), in.b,      in.aux,
+                  in.type, kNone,          tag.alias, tag.readonly};
       if (in.op == Op::Load) {
         bool hit = false;
         for (const Entry& e : mem)
-          if (e.base == probe.base && e.idx == probe.idx &&
-              e.key == probe.key && e.scale == probe.scale &&
-              e.type == probe.type) {
+          if (same_word(e, probe)) {
             replace(id, e.value);
             hit = true;
             break;
           }
         if (hit) continue;  // removed
-        Entry e = probe;
-        e.value = id;
-        mem.push_back(e);
+        // A readonly word is not one that any store writes.
+        if (!tag.readonly) {
+          size_t k = 0;
+          for (auto& pe : pending)
+            if (!alias_e(pe.first, probe)) pending[k++] = pe;
+          pending.resize(k);
+        }
+        probe.value = id;
+        mem.push_back(probe);
       } else {
+        bool same = false;
+        for (const Entry& e : mem)
+          if (same_word(e, probe) && e.value == in.c) same = true;
+        if (same) continue;  // memory holds the value already
+        for (size_t k = 0; k < pending.size(); ++k)
+          if (same_word(pending[k].first, probe)) {
+            dead.push_back(pending[k].second);
+            pending.erase(pending.begin() + (ptrdiff_t)k);
+            break;
+          }
         size_t k = 0;
         for (const Entry& e : mem)
-          if (!may_alias(e, in.a, idx, in.b, in.type)) mem[k++] = e;
+          if (e.readonly || !alias_e(e, probe)) mem[k++] = e;
         mem.resize(k);
-        Entry e = probe;
-        e.value = in.c;
-        mem.push_back(e);
+        probe.value = in.c;
+        mem.push_back(probe);
+        pending.push_back({probe, id});
       }
     }
     insts[w++] = id;
   }
   insts.resize(w);
+  if (!dead.empty()) {
+    std::sort(dead.begin(), dead.end());
+    size_t k = 0;
+    for (uint32_t id : insts)
+      if (!std::binary_search(dead.begin(), dead.end(), id)) insts[k++] = id;
+    insts.resize(k);
+  }
   // Bound the work that a long chain of blocks carries along.
   constexpr size_t kMaxCarried = 64;
   if (mem.size() > kMaxCarried)
     mem.erase(mem.begin(), mem.end() - (ptrdiff_t)kMaxCarried);
   mem_out_[b] = std::move(mem);
+}
+
+// ---------------------------------------------------------------------------
+// Loops: loop-invariant loads and scalar promotion
+// ---------------------------------------------------------------------------
+
+uint32_t Opt::new_inst(const Inst& in, uint32_t block) {
+  const uint32_t id = (uint32_t)fn_.insts.size();
+  fn_.insts.push_back(in);
+  repl_.push_back(kNone);
+  escapes_.push_back(0);
+  def_blk_.push_back(block);
+  return id;
+}
+
+// Appends `add` to the arguments of every edge of terminator `term` that
+// goes to `target`. The record is rewritten at the end of extra.
+void Opt::append_edge_args(uint32_t term, uint32_t target,
+                           const std::vector<uint32_t>& add) {
+  Function::Edge e[2];
+  const int ns = fn_.succs(fn_.insts[term], e);
+  std::vector<uint32_t> rec;
+  for (int k = 0; k < ns; ++k) {
+    std::vector<uint32_t> args(e[k].args, e[k].args + e[k].n);
+    if (e[k].block == target) args.insert(args.end(), add.begin(), add.end());
+    if (fn_.insts[term].op == Op::BrCond) {
+      rec.push_back(e[k].block);
+      rec.push_back((uint32_t)args.size());
+    }
+    rec.insert(rec.end(), args.begin(), args.end());
+  }
+  Inst& t = fn_.insts[term];
+  t.b = (uint32_t)fn_.extra.size();
+  if (t.op == Op::Br) t.c = (uint32_t)rec.size();
+  fn_.extra.insert(fn_.extra.end(), rec.begin(), rec.end());
+}
+
+// Puts a new block s on edge `which` of from's terminator: the edge goes to
+// s with no arguments, and s branches on with the edge's old arguments.
+uint32_t Opt::split_edge(uint32_t from, int which) {
+  const uint32_t term = fn_.blocks[from].insts.back();
+  Function::Edge e[2];
+  const int ns = fn_.succs(fn_.insts[term], e);
+  const uint32_t t = e[which].block;
+  // Copies: the edges' arguments point into extra, which grows below.
+  std::vector<uint32_t> eargs[2];
+  for (int k = 0; k < ns; ++k) eargs[k].assign(e[k].args, e[k].args + e[k].n);
+  const std::vector<uint32_t>& args = eargs[which];
+  const uint32_t s = (uint32_t)fn_.blocks.size();
+  fn_.blocks.emplace_back();
+  fn_.blocks[s].cold = fn_.blocks[t].cold;
+  Inst br;
+  br.op = Op::Br;
+  br.a = t;
+  br.b = (uint32_t)fn_.extra.size();
+  br.c = (uint32_t)args.size();
+  fn_.extra.insert(fn_.extra.end(), args.begin(), args.end());
+  fn_.blocks[s].insts.push_back(new_inst(br, s));
+  // Rewrite from's terminator with edge `which` going to s.
+  std::vector<uint32_t> rec;
+  for (int k = 0; k < ns; ++k) {
+    const bool here = k == which;
+    if (fn_.insts[term].op == Op::BrCond) {
+      rec.push_back(here ? s : e[k].block);
+      rec.push_back(here ? 0 : e[k].n);
+    } else if (here) {
+      continue;
+    }
+    if (!here) rec.insert(rec.end(), eargs[k].begin(), eargs[k].end());
+  }
+  Inst& ti = fn_.insts[term];
+  if (ti.op == Op::Br) {
+    ti.a = s;
+    ti.b = (uint32_t)fn_.extra.size();
+    ti.c = 0;
+  } else {
+    ti.b = (uint32_t)fn_.extra.size();
+    fn_.extra.insert(fn_.extra.end(), rec.begin(), rec.end());
+  }
+  for (auto& pe : in_edges_[t])
+    if (pe.first == from && pe.second == which) pe = {s, 0};
+  in_edges_.push_back({{from, which}});
+  return s;
+}
+
+bool Opt::in_loop(uint32_t b, uint32_t loop) const {
+  uint32_t l = b < loop_of_.size() ? loop_of_[b] : kNone;
+  while (l != kNone && l != loop) l = (*loops_)[l].parent;
+  return l == loop;
+}
+
+// Finds the natural loops (inner ones first) and runs loop_licm on each.
+// Only loops whose header has a single entry edge, an unconditional branch
+// from a preheader, are changed; the frontend's and the fuzzer's are.
+void Opt::loops() {
+  const std::vector<uint32_t> order = rpo(fn_);
+  const size_t nb = fn_.blocks.size();
+  const std::vector<uint32_t> idom = dominators(fn_, order);
+  const DomOrder dom = dom_order(idom, order);
+  in_edges_.assign(nb, {});
+  bool any_back = false;
+  for (uint32_t b : order) {
+    Function::Edge e[2];
+    const int ns = fn_.succs(fn_.insts[fn_.blocks[b].insts.back()], e);
+    for (int k = 0; k < ns; ++k) {
+      in_edges_[e[k].block].push_back({b, k});
+      any_back |= dom.dominates(e[k].block, b);
+    }
+  }
+  if (!any_back) return;
+  def_blk_.assign(fn_.insts.size(), kNone);
+  for (uint32_t b : order) {
+    for (uint32_t p : fn_.blocks[b].params) def_blk_[p] = b;
+    for (uint32_t id : fn_.blocks[b].insts) def_blk_[id] = b;
+  }
+  std::vector<Loop> ls;
+  loops_ = &ls;
+  loop_of_.assign(nb, kNone);
+  // Headers from the last in reverse post-order: inner loops come first.
+  for (size_t i = order.size(); i-- > 0;) {
+    const uint32_t h = order[i];
+    std::vector<uint32_t> work;
+    for (const auto& pe : in_edges_[h])
+      if (dom.dominates(h, pe.first)) work.push_back(pe.first);
+    if (work.empty()) continue;
+    const uint32_t li = (uint32_t)ls.size();
+    ls.push_back(Loop{h, kNone, {h}});
+    loop_of_[h] = li;
+    while (!work.empty()) {
+      const uint32_t u = work.back();
+      work.pop_back();
+      if (loop_of_[u] == kNone) {
+        loop_of_[u] = li;
+        ls[li].blocks.push_back(u);
+        for (const auto& pe : in_edges_[u]) work.push_back(pe.first);
+        continue;
+      }
+      uint32_t l = loop_of_[u];
+      while (ls[l].parent != kNone) l = ls[l].parent;
+      if (l == li) continue;
+      // An inner loop: all of it is in this one; go on from its entries.
+      ls[l].parent = li;
+      ls[li].blocks.insert(ls[li].blocks.end(), ls[l].blocks.begin(),
+                           ls[l].blocks.end());
+      for (const auto& pe : in_edges_[ls[l].head])
+        if (!dom.dominates(ls[l].head, pe.first)) work.push_back(pe.first);
+    }
+  }
+  for (uint32_t li = 0; li < (uint32_t)ls.size(); ++li) loop_licm(li);
+  loops_ = nullptr;
+}
+
+// One loop L with preheader P (its header's only entry, a Br):
+// 1. Loads that are movable, whose operands are defined outside L and
+//    whose memory nothing in L can change (a readonly load; else no call
+//    that may write memory and no store that may alias it) move to P.
+// 2. Scalar promotion: a word X = [base + disp] of one type, with base
+//    defined outside L, at least one movable access (so that P may load it
+//    and an exit may store it) and one in a hot block, and with every other
+//    access in L that may alias it readonly, lives in a header parameter:
+//    P loads it, L's loads of it become the value, its stores update the
+//    value, and the value is stored back at each exit of L, before each
+//    TrapIf and around each call (calls must be in cold blocks), where
+//    memory may not hold it yet. Accesses and calls in inner loops of L
+//    rule the word out (inner loops, done first, have their own).
+void Opt::loop_licm(uint32_t li) {
+  std::vector<Loop>& ls = *loops_;
+  const uint32_t h = ls[li].head;
+  uint32_t P = kNone;
+  int n_out = 0;
+  for (const auto& pe : in_edges_[h])
+    if (!in_loop(pe.first, li)) {
+      ++n_out;
+      P = pe.first;
+    }
+  if (n_out != 1 || fn_.insts[fn_.blocks[P].insts.back()].op != Op::Br) return;
+  // Bound the work on huge loops.
+  constexpr size_t kMaxBlocks = 4096, kMaxMem = 8192;
+  if (ls[li].blocks.size() > kMaxBlocks) return;
+  bool any_call = false, hot_call = false, inner_call = false;
+  std::vector<uint32_t> stores, mems;
+  bool store_any_class = false;
+  uint32_t store_classes = 0;  // bit c: a store of alias class c
+  for (uint32_t b : ls[li].blocks)
+    for (uint32_t id : fn_.blocks[b].insts) {
+      const Inst& in = fn_.insts[id];
+      if (in.op == Op::Call && !(in.aux2 & kCallNoMem)) {
+        any_call = true;
+        hot_call |= !fn_.blocks[b].cold;
+        inner_call |= loop_of_[b] != li;
+      } else if (in.op == Op::Store) {
+        stores.push_back(id);
+        const uint8_t c = alias_class(in);
+        if (c == 0)
+          store_any_class = true;
+        else
+          store_classes |= 1u << c;
+      }
+      if ((in.op == Op::Load && !(in.aux2 & kMemReadonly)) ||
+          in.op == Op::Store)
+        mems.push_back(id);
+    }
+  if (mems.size() > kMaxMem) return;
+  // Operands as an inner loop's promotion left them.
+  for (uint32_t b : ls[li].blocks)
+    for (uint32_t id : fn_.blocks[b].insts)
+      for_each_operand_mut(fn_, fn_.insts[id], [&](uint32_t& u) { u = R(u); });
+  const auto invariant = [&](uint32_t v) {
+    return def_blk_[v] != kNone && !in_loop(def_blk_[v], li);
+  };
+  const auto ins_alias = [&](const Inst& x, const Inst& y) {
+    return may_alias(x.a, is_indexed(x), x.b, x.type, alias_class(x), y.a,
+                     is_indexed(y), y.b, y.type, alias_class(y));
+  };
+  // 1. Hoisting, a few rounds so that chains of loads move together.
+  for (int round = 0, moved = oo_.hoist; round < 3 && moved; ++round) {
+    moved = 0;
+    for (uint32_t b : ls[li].blocks) {
+      std::vector<uint32_t>& insts = fn_.blocks[b].insts;
+      size_t w = 0;
+      for (uint32_t id : insts) {
+        const Inst& in = fn_.insts[id];
+        bool hoist = in.op == Op::Load && (in.aux2 & kMemMovable) &&
+                     invariant(in.a) && (!is_indexed(in) || invariant(in.b));
+        if (hoist && !(in.aux2 & kMemReadonly)) {
+          const uint8_t c = alias_class(in);
+          if (any_call)
+            hoist = false;
+          else if (store_any_class || c == 0 || (store_classes >> c) & 1)
+            for (uint32_t st : stores)
+              if (ins_alias(fn_.insts[st], in)) {
+                hoist = false;
+                break;
+              }
+        }
+        if (!hoist) {
+          insts[w++] = id;
+          continue;
+        }
+        fn_.blocks[P].insts.insert(fn_.blocks[P].insts.end() - 1, id);
+        def_blk_[id] = P;
+        moved = 1;
+      }
+      insts.resize(w);
+    }
+  }
+  // 2. Promotion.
+  if (!oo_.promote || hot_call || inner_call) return;
+  struct Cand {
+    uint32_t base, disp;
+    Type type;
+    uint8_t bits;  // alias class and movable, for new accesses
+    // movable_st: some store of the word is movable, which promises that
+    // it is writable (a write-back may run where no store did).
+    // hot: a load of the word outside cold blocks. A word that the hot
+    // path only stores would cost a register around the loop to save a
+    // store.
+    bool movable = false, movable_st = false, hot = false, stored = false,
+         bad = false;
+  };
+  std::vector<Cand> cs;
+  constexpr size_t kMaxPromoted = 12;
+  const auto exact = [](const Inst& in, const Cand& c) {
+    return (in.op == Op::Load ? !(in.aux2 & kMemReadonly)
+                              : in.op == Op::Store) &&
+           !is_indexed(in) && in.a == c.base && in.b == c.disp &&
+           in.type == c.type;
+  };
+  for (uint32_t b : ls[li].blocks)
+    for (uint32_t id : fn_.blocks[b].insts) {
+      const Inst& in = fn_.insts[id];
+      if (!((in.op == Op::Load && !(in.aux2 & kMemReadonly)) ||
+            in.op == Op::Store) ||
+          is_indexed(in) || !invariant(in.a))
+        continue;
+      size_t k = 0;
+      while (k < cs.size() && !exact(in, cs[k])) ++k;
+      if (k == cs.size()) {
+        if (cs.size() >= 64) continue;
+        cs.push_back(Cand{in.a, in.b, in.type,
+                          (uint8_t)(alias_class(in) << kAliasShift)});
+      }
+      Cand& c = cs[k];
+      if (alias_class(in) != (c.bits >> kAliasShift)) c.bad = true;
+      c.movable |= (in.aux2 & kMemMovable) != 0;
+      c.movable_st |= in.op == Op::Store && (in.aux2 & kMemMovable) != 0;
+      c.hot |= in.op == Op::Load && !fn_.blocks[b].cold;
+      c.stored |= in.op == Op::Store;
+      c.bad |= loop_of_[b] != li;
+    }
+  std::vector<Cand> xs;
+  for (Cand& c : cs) {
+    if (c.bad || !c.movable || (c.stored && !c.movable_st) || !c.hot ||
+        !(c.stored || any_call))
+      continue;
+    Inst probe;
+    probe.op = Op::Load;
+    probe.type = c.type;
+    probe.a = c.base;
+    probe.b = c.disp;
+    probe.aux2 = c.bits;
+    bool ok = true;
+    for (uint32_t m : mems) {
+      const Inst& in = fn_.insts[m];
+      if (!exact(in, c) && ins_alias(in, probe)) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) xs.push_back(c);
+    if (xs.size() >= kMaxPromoted) break;
+  }
+  if (xs.empty()) return;
+  const size_t nx = xs.size();
+  // Blocks of L in an order where each block follows the predecessors that
+  // reach it without a back edge (a DFS from the header).
+  std::vector<uint32_t> topo;
+  std::vector<std::pair<uint32_t, uint32_t>> back;  // (from, to) in L
+  {
+    std::unordered_map<uint32_t, uint8_t> state;  // 1 on the stack, 2 done
+    std::vector<std::pair<uint32_t, int>> st{{h, 0}};
+    state[h] = 1;
+    while (!st.empty()) {
+      auto& top = st.back();
+      Function::Edge e[2];
+      const int ns =
+          fn_.succs(fn_.insts[fn_.blocks[top.first].insts.back()], e);
+      if (top.second < ns) {
+        const uint32_t t = e[top.second++].block;
+        if (!in_loop(t, li)) continue;
+        const uint8_t s = state[t];
+        if (s == 1)
+          back.push_back({top.first, t});
+        else if (s == 0) {
+          state[t] = 1;
+          st.push_back({t, 0});
+        }
+        continue;
+      }
+      state[top.first] = 2;
+      topo.push_back(top.first);
+      st.pop_back();
+    }
+    std::reverse(topo.begin(), topo.end());
+  }
+  const auto is_back = [&](uint32_t from, uint32_t to) {
+    for (const auto& be : back)
+      if (be.first == from && be.second == to) return true;
+    return false;
+  };
+  // Every block of L must be reached, and each non-header block entered
+  // only from L (a natural loop is).
+  if (topo.size() != ls[li].blocks.size()) return;
+  // A cycle inside L must be an inner natural loop (which no candidate is
+  // accessed in): the walk below carries a word around inner back edges
+  // unchanged. A back edge of the DFS into a block that is not the header
+  // of an inner loop around its source is irreducible control flow.
+  for (const auto& be : back) {
+    if (be.second == h) continue;
+    bool natural = false;
+    for (uint32_t l = loop_of_[be.first]; l != kNone && l != li;
+         l = ls[l].parent)
+      natural |= ls[l].head == be.second;
+    if (!natural) return;
+  }
+  for (uint32_t b : topo)
+    if (b != h)
+      for (const auto& pe : in_edges_[b])
+        if (!in_loop(pe.first, li)) return;
+  // The header parameters and the preheader's loads.
+  std::vector<uint32_t> hp(nx), init(nx);
+  for (size_t x = 0; x < nx; ++x) {
+    Inst pi;
+    pi.op = Op::Param;
+    pi.type = xs[x].type;
+    pi.a = h;
+    pi.b = (uint32_t)fn_.blocks[h].params.size();
+    hp[x] = new_inst(pi, h);
+    fn_.blocks[h].params.push_back(hp[x]);
+    Inst ld;
+    ld.op = Op::Load;
+    ld.type = xs[x].type;
+    ld.aux2 = (uint8_t)(xs[x].bits | kMemMovable);
+    ld.a = xs[x].base;
+    ld.b = xs[x].disp;
+    init[x] = new_inst(ld, P);
+    fn_.blocks[P].insts.insert(fn_.blocks[P].insts.end() - 1, init[x]);
+  }
+  append_edge_args(fn_.blocks[P].insts.back(), h, init);
+  const auto mk_store = [&](size_t x, uint32_t v, uint32_t blk) {
+    Inst st;
+    st.op = Op::Store;
+    st.type = xs[x].type;
+    st.aux2 = xs[x].bits;
+    st.a = xs[x].base;
+    st.b = xs[x].disp;
+    st.c = v;
+    return new_inst(st, blk);
+  };
+  const auto mk_load = [&](size_t x, uint32_t blk) {
+    Inst ld;
+    ld.op = Op::Load;
+    ld.type = xs[x].type;
+    ld.aux2 = (uint8_t)(xs[x].bits | kMemMovable);
+    ld.a = xs[x].base;
+    ld.b = xs[x].disp;
+    return new_inst(ld, blk);
+  };
+  struct State {
+    std::vector<uint32_t> v;
+    std::vector<uint8_t> synced;  // memory holds v
+  };
+  std::unordered_map<uint32_t, State> out;
+  for (uint32_t b : topo) {
+    State cur;
+    cur.v.resize(nx);
+    cur.synced.resize(nx);
+    if (b == h) {
+      for (size_t x = 0; x < nx; ++x) {
+        cur.v[x] = hp[x];
+        cur.synced[x] = !xs[x].stored;
+      }
+    } else {
+      std::vector<std::pair<uint32_t, int>> fwd;
+      std::vector<uint32_t> back_from;
+      for (const auto& pe : in_edges_[b]) {
+        if (is_back(pe.first, b))
+          back_from.push_back(pe.first);
+        else
+          fwd.push_back(pe);
+      }
+      std::vector<uint32_t> np;  // new parameters of b, per x or kNone
+      std::vector<uint32_t> added;
+      for (size_t x = 0; x < nx; ++x) {
+        const State& s0 = out.at(fwd[0].first);
+        uint32_t v = s0.v[x];
+        uint8_t sy = s0.synced[x];
+        bool same = true;
+        for (const auto& pe : fwd) {
+          const State& s = out.at(pe.first);
+          same &= s.v[x] == v;
+          sy &= s.synced[x];
+        }
+        if (!same) {
+          Inst pi;
+          pi.op = Op::Param;
+          pi.type = xs[x].type;
+          pi.a = b;
+          pi.b = (uint32_t)fn_.blocks[b].params.size();
+          v = new_inst(pi, b);
+          fn_.blocks[b].params.push_back(v);
+          added.push_back((uint32_t)x);
+        }
+        cur.v[x] = v;
+        cur.synced[x] = sy;
+      }
+      if (!added.empty()) {
+        // One terminator may have both edges here: add once per block.
+        std::vector<uint32_t> done;
+        for (const auto& pe : fwd) {
+          if (std::find(done.begin(), done.end(), pe.first) != done.end())
+            continue;
+          done.push_back(pe.first);
+          std::vector<uint32_t> a;
+          for (uint32_t x : added) a.push_back(out.at(pe.first).v[x]);
+          append_edge_args(fn_.blocks[pe.first].insts.back(), b, a);
+        }
+        // Back edges of an inner loop: X does not change in it.
+        for (uint32_t u : back_from) {
+          if (std::find(done.begin(), done.end(), u) != done.end()) continue;
+          done.push_back(u);
+          std::vector<uint32_t> a;
+          for (uint32_t x : added) a.push_back(cur.v[x]);
+          append_edge_args(fn_.blocks[u].insts.back(), b, a);
+        }
+      }
+    }
+    // The block's own accesses.
+    std::vector<uint32_t> nw;
+    const auto sync_all = [&]() {
+      for (size_t x = 0; x < nx; ++x)
+        if (!cur.synced[x]) {
+          nw.push_back(mk_store(x, cur.v[x], b));
+          cur.synced[x] = 1;
+        }
+    };
+    for (uint32_t id : fn_.blocks[b].insts) {
+      const Inst in = fn_.insts[id];
+      size_t x = nx;
+      if (in.op == Op::Load || in.op == Op::Store)
+        for (x = 0; x < nx && !exact(in, xs[x]); ++x) {
+        }
+      if (x < nx) {
+        if (in.op == Op::Load) {
+          replace(id, cur.v[x]);
+        } else {
+          cur.v[x] = R(in.c);
+          cur.synced[x] = 0;
+        }
+        continue;
+      }
+      if (in.op == Op::TrapIf) sync_all();
+      if (in.op == Op::Call && !(in.aux2 & kCallNoMem)) {
+        sync_all();
+        nw.push_back(id);
+        for (size_t y = 0; y < nx; ++y) {
+          cur.v[y] = mk_load(y, b);
+          nw.push_back(cur.v[y]);
+        }
+        continue;
+      }
+      nw.push_back(id);
+    }
+    fn_.blocks[b].insts = std::move(nw);
+    // Exits: store what memory does not hold yet.
+    Function::Edge e[2];
+    const int ns = fn_.succs(fn_.insts[fn_.blocks[b].insts.back()], e);
+    uint32_t targets[2] = {kNone, kNone};
+    for (int k = 0; k < ns; ++k) targets[k] = e[k].block;
+    for (int k = 0; k < ns; ++k) {
+      const uint32_t t = targets[k];
+      if (in_loop(t, li)) continue;
+      std::vector<uint32_t> sts;
+      bool need = false;
+      for (size_t x = 0; x < nx; ++x) need |= !cur.synced[x];
+      if (!need) continue;
+      uint32_t at = t;
+      if (in_edges_[t].size() != 1) {
+        at = split_edge(b, k);
+        // s is in every loop that contains both b and t.
+        uint32_t l = loop_of_[t];
+        while (l != kNone && !in_loop(b, l)) l = ls[l].parent;
+        loop_of_.push_back(l);
+        for (; l != kNone; l = ls[l].parent) ls[l].blocks.push_back(at);
+      }
+      for (size_t x = 0; x < nx; ++x)
+        if (!cur.synced[x]) sts.push_back(mk_store(x, cur.v[x], at));
+      std::vector<uint32_t>& ti = fn_.blocks[at].insts;
+      ti.insert(ti.begin(), sts.begin(), sts.end());
+    }
+    out[b] = std::move(cur);
+  }
+  // Back edges to the header carry the values.
+  for (const auto& pe : in_edges_[h]) {
+    if (pe.first == P) continue;
+    // Both edges of one terminator: add once.
+    bool seen = false;
+    for (const auto& q : in_edges_[h])
+      if (&q < &pe && q.first == pe.first) seen = true;
+    if (seen) continue;
+    append_edge_args(fn_.blocks[pe.first].insts.back(), h, out.at(pe.first).v);
+  }
 }
 
 void Opt::dce() {
@@ -555,7 +1188,8 @@ void Opt::run() {
       for_each_operand(fn_, in, [&](uint32_t u) {
         if (fn_.insts[u].op != Op::Alloca) return;
         const bool as_base = (in.op == Op::Load || in.op == Op::Store) &&
-                             in.a == u && !((in.aux2 & 1) && in.b == u) &&
+                             in.a == u &&
+                             !((in.aux2 & kMemIndexed) && in.b == u) &&
                              !(in.op == Op::Store && in.c == u);
         if (!as_base) escapes_[u] = 1;
       });
@@ -594,7 +1228,9 @@ void Opt::run() {
                              [&](uint32_t& u) { u = R(u); });
         if (simplify(id)) continue;
         const Inst& in = fn_.insts[id];  // simplify may grow fn_.insts
-        if (is_pure(in.op)) {
+        // A readonly load gives the same value wherever it runs: the
+        // dominating one serves (it has run, so this adds no fault).
+        if (is_pure(in.op) || (in.op == Op::Load && (in.aux2 & kMemReadonly))) {
           Key k{(uint8_t)in.op,
                 (uint8_t)in.type,
                 in.aux,
@@ -640,13 +1276,17 @@ void Opt::run() {
   for (uint32_t b : rpo(fn_))
     for (uint32_t id : fn_.blocks[b].insts)
       for_each_operand_mut(fn_, fn_.insts[id], [&](uint32_t& u) { u = R(u); });
+  loops();
+  for (uint32_t b : rpo(fn_))
+    for (uint32_t id : fn_.blocks[b].insts)
+      for_each_operand_mut(fn_, fn_.insts[id], [&](uint32_t& u) { u = R(u); });
   dce();
 }
 
 }  // namespace
 
-void optimize(Function& fn) {
-  Opt o(fn);
+void optimize(Function& fn, const OptOptions& opt) {
+  Opt o(fn, opt);
   o.run();
 }
 

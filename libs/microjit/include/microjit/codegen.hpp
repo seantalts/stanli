@@ -22,8 +22,15 @@ struct Code {
   int frame_bytes = 0;
 };
 
+// Loop passes of the optimizer (on by default; off to measure them).
+struct OptOptions {
+  bool hoist = true;    // loop-invariant loads move to the preheader
+  bool promote = true;  // memory words live in registers across a loop
+};
+
 struct CompileOptions {
   bool optimize = true;
+  OptOptions passes;
   // Testing aid: when nonzero, register allocation shuffles and shrinks
   // its register order and ignores hints at random (slower code that
   // reaches every operand-aliasing and spill path).
@@ -45,7 +52,7 @@ bool compile(const Function& fn, const Target& t, Code& out, std::string* err,
 // The optimizer alone (in place): constant folding, IEEE-exact algebraic
 // identities, dominator-scoped value numbering, local store-to-load
 // forwarding, dead code and unreachable block removal.
-void optimize(Function& fn);
+void optimize(Function& fn, const OptOptions& opt = {});
 
 }  // namespace microjit
 

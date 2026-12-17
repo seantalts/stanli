@@ -27,6 +27,28 @@
 //   left (W=2: l0+l1; W=4: (l0+l2)+(l1+l3)).
 // - Allocas are private stack slots of at most 16-byte alignment, valid
 //   until the function returns.
+// - Memory tags (MemTag) are promises that the builder makes about memory;
+//   a program that breaks one is undefined. With no tags, every access may
+//   alias every other one, and a call may read and write any memory except
+//   private allocas. The tags:
+//   * alias class (1..kMaxAliasClass; 0 is "any"): for the whole call of
+//     the function, each nonzero class names a region of memory, and the
+//     regions of different classes share no byte. Every access of class c
+//     touches only c's region, including accesses on paths that the call
+//     does not take: the optimizer may move a load of class c, or write a
+//     word of class c back, across accesses of other classes on any path.
+//     (Two arms that use different classes for the same address in one
+//     call break this, even if only one arm runs.)
+//   * readonly (loads): no store and no call writes the bytes that the
+//     load reads while the function runs, so the load gives the same value
+//     wherever it runs.
+//   * movable: the address is readable (and, for a store, writable)
+//     wherever the access's operands are defined, and nothing else (no
+//     other thread) uses it while the function runs. A load may then run
+//     earlier than written, or on a path that did not run it, and a word
+//     may be written back with the value that it holds.
+//   * nomem (calls): the callee reads and writes no memory that the
+//     function can see (a function of its arguments, such as log).
 #ifndef MICROJIT_IR_HPP
 #define MICROJIT_IR_HPP
 
@@ -148,12 +170,16 @@ struct Block {
 //   Cmp        a, b (aux = Cond)        Select   a = cond (i32), b, c
 //   Vselect    a = mask, b, c           Vextract a (aux = lane)
 //   Vinsert    a = vector, b = scalar (aux = lane)
-//   Load       a = base; aux2 & 1: b = index (scaled by 1 << aux), else
-//              b = int32 displacement
-//   Store      as Load, c = the stored value (type is that value's type)
+//   Load       a = base; aux2 & kMemIndexed: b = index (scaled by
+//              1 << aux), else b = int32 displacement. The rest of aux2
+//              holds the MemTag: kMemReadonly, kMemMovable and the alias
+//              class in bits 3-7 (mem_tag/set_mem_tag).
+//   Store      as Load, c = the stored value (type is that value's type);
+//              never kMemReadonly
 //   Alloca     a = bytes, b = alignment (result i64: a frame address)
 //   Call       a = offset in extra of {fn low, fn high, args...},
-//              b = argument count, c = signature index
+//              b = argument count, c = signature index; aux2 = kCallNoMem
+//              or 0
 //   Br         a = target block, b = extra offset of args, c = count
 //   BrCond     a = cond (i32), b = extra offset of
 //              {true block, n, args..., false block, n, args...}
@@ -171,6 +197,35 @@ struct Inst {
   uint32_t a = kNone, b = kNone, c = kNone;
 };
 static_assert(sizeof(Inst) == 16, "Inst is 16 bytes");
+
+// Load/Store aux2 bits. Bit 0 is the addressing mode; bits 1-7 the MemTag.
+constexpr uint8_t kMemIndexed = 1;
+constexpr uint8_t kMemReadonly = 2;  // loads only
+constexpr uint8_t kMemMovable = 4;
+constexpr int kAliasShift = 3;
+constexpr uint8_t kMaxAliasClass = 31;
+// Call aux2: the callee touches no memory that the function can see.
+constexpr uint8_t kCallNoMem = 1;
+
+// What the builder promises about one memory access (see the top of this
+// file). The default promises nothing.
+struct MemTag {
+  uint8_t alias = 0;  // 0: may alias anything; else 1..kMaxAliasClass
+  bool readonly = false;
+  bool movable = false;
+};
+inline MemTag mem_tag(const Inst& in) {
+  return MemTag{(uint8_t)(in.aux2 >> kAliasShift),
+                (in.aux2 & kMemReadonly) != 0, (in.aux2 & kMemMovable) != 0};
+}
+inline uint8_t mem_tag_bits(const MemTag& t) {
+  return (uint8_t)((t.alias << kAliasShift) | (t.readonly ? kMemReadonly : 0) |
+                   (t.movable ? kMemMovable : 0));
+}
+inline uint8_t alias_class(const Inst& in) {
+  return (uint8_t)(in.aux2 >> kAliasShift);
+}
+inline bool is_indexed(const Inst& in) { return (in.aux2 & kMemIndexed) != 0; }
 
 struct Sig {
   Type ret = Type::Void;
@@ -227,11 +282,11 @@ void for_each_operand(const Function& fn, const Inst& in, F&& f) {
       return;
     case Op::Load:
       f(in.a);
-      if (in.aux2 & 1) f(in.b);
+      if (in.aux2 & kMemIndexed) f(in.b);
       return;
     case Op::Store:
       f(in.a);
-      if (in.aux2 & 1) f(in.b);
+      if (in.aux2 & kMemIndexed) f(in.b);
       f(in.c);
       return;
     case Op::Call: {
@@ -273,11 +328,11 @@ void for_each_operand_mut(Function& fn, Inst& in, F&& f) {
       return;
     case Op::Load:
       f(in.a);
-      if (in.aux2 & 1) f(in.b);
+      if (in.aux2 & kMemIndexed) f(in.b);
       return;
     case Op::Store:
       f(in.a);
-      if (in.aux2 & 1) f(in.b);
+      if (in.aux2 & kMemIndexed) f(in.b);
       f(in.c);
       return;
     case Op::Call:
@@ -377,16 +432,21 @@ class Builder {
   Value f64_to_i32(Value a) { return conv(Op::F64ToI32, a, Type::I32); }
   Value f64_to_i64(Value a) { return conv(Op::F64ToI64, a, Type::I64); }
 
-  // [base + disp] and [base + (idx << log2_scale)].
-  Value load(Type t, Value base, int32_t disp = 0);
-  Value load_idx(Type t, Value base, Value idx, int log2_scale);
-  void store(Value v, Value base, int32_t disp = 0);
-  void store_idx(Value v, Value base, Value idx, int log2_scale);
+  // [base + disp] and [base + (idx << log2_scale)], with what the builder
+  // promises about the memory (MemTag; a store is never readonly).
+  Value load(Type t, Value base, int32_t disp = 0, MemTag tag = {});
+  Value load_idx(Type t, Value base, Value idx, int log2_scale,
+                 MemTag tag = {});
+  void store(Value v, Value base, int32_t disp = 0, MemTag tag = {});
+  void store_idx(Value v, Value base, Value idx, int log2_scale,
+                 MemTag tag = {});
   // A private stack slot; align is a power of two up to 16.
   Value alloca_(uint32_t bytes, uint32_t align = 16);
 
-  // Calls fn (a C function with signature sig).
-  Value call(const void* fn, const Sig& sig, const std::vector<Value>& args);
+  // Calls fn (a C function with signature sig). nomem: fn reads and writes
+  // no memory that the function can see (kCallNoMem).
+  Value call(const void* fn, const Sig& sig, const std::vector<Value>& args,
+             bool nomem = false);
 
   Value splat(Value s);
   Value extract(Value v, int lane);

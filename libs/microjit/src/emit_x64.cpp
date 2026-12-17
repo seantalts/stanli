@@ -808,8 +808,8 @@ void X64Emitter::inst(uint32_t id) {
     case Op::Store: {
       const bool load = in.op == Op::Load;
       const int base = G(in.a, 0);
-      Mem m = (in.aux2 & 1) ? mem_idx(base, G(in.b, 1), in.aux)
-                            : mem(base, (int32_t)in.b);
+      Mem m = (in.aux2 & kMemIndexed) ? mem_idx(base, G(in.b, 1), in.aux)
+                                      : mem(base, (int32_t)in.b);
       const int cls = reg_class(t);
       const int r = load ? D(id, cls) : cls ? F(in.c, 2) : G(in.c, 2);
       switch (t) {

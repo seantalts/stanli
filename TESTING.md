@@ -82,7 +82,8 @@ measured against CmdStan, on MIR that `deps/stanc3/stanc` compiled from stanc3
 `1083383`. `deps/pins.env` pins `6909f36`. No stanli arm was built or scored
 for that calibration: that needs a build against the pinned `6909f36`. The
 replay checks the shipped build against the default gate only on the values
-that the ledger stores true values for.
+that the ledger stores true values for, and with `A = 0` (see
+[CI](#default-tier-platforms)).
 
 Why `kappa_max = 2^19`: `k * u * kappa_max` is 1.16e-9, close to the 1e-9
 that the corpus benchmark ([`tools/numerical_gates.py`](tools/numerical_gates.py))
@@ -203,17 +204,23 @@ proportionally more memory in total. It did not finish within 1,800 s before.
 The true values do not depend on the platform, so the default gate is the
 same formula on every platform. One libm can differ from another by an ULP
 or so in a transcendental function. At condition number 1 the bound leaves at
-least 10 ULP for that, and an amplified difference grows with `A`. FMA is
-allowed. Where a platform's libm still moves a value past its bound, the
-ledger gives that value a bound for that platform (`platform_bounds`, see
-[true values](#true-values)).
+least 10 ULP for that. FMA is allowed. Where a platform's libm moves a value
+past its bound, the ledger gives that value a bound for that platform
+(`platform_bounds`, see [true values](#true-values)).
 
 **CI.** The replay checks the shipped build on Linux x86-64 in each pull
 request, and on macOS arm64 after a merge and for a pull request that can
 move a value of the replay. It holds every value that the ledger stores a
 true value for to the default gate, and every value to 1e-9 against
-CmdStan. A value without a stored true value is held only to 1e-9 (see
-[Known limits](#most-values-have-no-true-value)). Windows does not replay
+CmdStan. The replay scores the default gate with `A = 0`, so
+`S = max(|t|, F)`, because the ledger stores no condition scale. The second
+clause still passes a value within 10 ULP of CmdStan. A value that the gate
+fails still passes within its entry's measured bound, which is
+`max(bound, 10)` ULP, or the platform's own `platform_bounds` entry where it
+has one. Only [`tools/hp/hp_eval.py`](tools/hp/hp_eval.py) scores the full
+condition scale `A`, with the condition number `A / B` capped at
+`kappa_max = 2^19`. A value without a stored true value is held only to
+1e-9 (see [Known limits](#most-values-have-no-true-value)). Windows does not replay
 the main corpus; it runs CTest, which includes the local corpora. The CI
 runners' CPUs vary, and hosted runners do not guarantee AVX-512, so the
 check must hold on whichever CPU a runner has.
@@ -312,9 +319,9 @@ This applies to every model in every corpus. Some details:
 
 **The ledger stores the true value of some values at each point, from an
 80-digit evaluation of the model ([`tools/hp`](tools/hp/README.md)). The run
-checks each of those values with the default gate. A value that fails the
-gate still passes if it is within the bound of its ledger entry, which is
-at least 10 ULP of the true value.**
+checks each of those values with the default gate, with `A = 0`. A value
+that fails the gate still passes if it is within the bound of its ledger
+entry, which is at least 10 ULP of the true value.**
 
 - The bound of an entry is the largest distance of stanli from its true
   values over the three points, as `tools/hp/ledger_accuracy.py
@@ -1064,7 +1071,6 @@ To run the post-merge jobs on a branch, use
 | browser runtime | in the `wasm (browser build)` job: `tests/test_wasm.cjs` compiles Eight Schools from source, evaluates a gradient and samples it; `tests/test_wasm_smoke.cjs` compiles, evaluates and samples a wider set of models; `tests/test_wasm_jit_parity.cjs` compares the interpreter with the JIT. In the Pages deploy: `tests/test_worker_diagnostics.cjs` compiles, samples and diagnoses a two-parameter normal model through the worker, and `tests/test_worker_progress.cjs` checks that the worker reports live progress by elapsed time, with a clock that the test controls | expected values and API behavior | `wasm (browser build)`: PRs with a full build, pushes to `main` and manual runs on any branch. The worker tests and the Pages deploy: pushes to `main` only. The packaged browser smoke (`test_wasm.cjs` on the npm package): `v*` and `npm-v*` tags | the worker on pull requests, and nightly runs |
 | demo page logic | `tests/test_web_table.cjs`: how the results table sorts and filters, with the functions taken from `web/index.html`. `tests/test_web_group_plots.cjs`: which summary plot a container gets (caterpillar or heatmap), with its quantiles, pages, layouts, color scales and hover text, from `web/group_plots.mjs`, including values near the largest finite double; and, on a stand-in DOM, how closing a parent or pressing Enter changes the selected group plot. `tests/test_worker_abort.cjs`: an `AbortSignal` stops a call and the worker pool recovers, with stand-in workers | expected orders, counts and rejections | every pull request (static checks) | the page in a real browser |
 | webR load | the WebAssembly side module | webR's loader and the C API symbols | post-merge | the R package flow |
-| downstream `stanr` | `stanr` built against this runtime, its backend tests | its own expectations | on demand only | other R consumers |
 | no-stdio build | undefined symbols of every runtime object, including the C API's (via [`tools/check_no_stdio.sh`](tools/check_no_stdio.sh)) | the stdout/stderr, `printf`, `sprintf`, `abort`, `exit`, `assert` and `rand` symbols `R CMD check` rejects | post-merge | |
 | Windows dev setup | [`tools/dev_setup.sh`](tools/dev_setup.sh) on Windows, then CTest | the full suite on ARM64 (through `stanli-compile`), and six tests on x64 with the embedded compiler | pushes to `main`, on demand | the rest of the suite with the embedded compiler on x64 |
 | AddressSanitizer | the CTest suite, compiling through `stanli-compile`, with UBSan's signed-integer-overflow check as well | no diagnostics | post-merge except release tags | a stale `vari` that points into reused arena memory, and undefined behavior other than signed overflow |

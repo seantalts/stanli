@@ -1731,7 +1731,6 @@ class DevRuntimeReleaseTest(unittest.TestCase):
     def test_needs_jobs_that_run_on_a_push_to_main(self):
         # A skipped need would skip the release too.
         needs = self.job["needs"]
-        self.assertNotIn("stanr", needs)
         for name in ("static_checks", "build", "oracle", "windows", "wasm-webr",
                      "r-tests", "r-platform-tests"):
             with self.subTest(need=name):

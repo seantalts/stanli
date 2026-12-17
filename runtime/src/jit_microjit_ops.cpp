@@ -510,7 +510,7 @@ bool Emitter::lower_extract(OpId oi, const Op& op, int depth) {
     // A deferred value stored inside x would be read stale.
     flush_range(voff(x), voff(x) + size);
     const ElemAddr a = elem_addr(V_, voff(x), ctr);
-    put(out(op), 0, b().load_idx(Type::F64, a.base, a.idx, 3));
+    put(out(op), 0, b().load_idx(Type::F64, a.base, a.idx, 3, vtag_idx(x)));
     return true;
   }
   flush_range(voff(x), voff(x) + size);
@@ -519,7 +519,7 @@ bool Emitter::lower_extract(OpId oi, const Op& op, int depth) {
       [&](mj::Block slow) {
         const Value idx = index_of(in(op, 1), size, slow);
         const ElemAddr a = elem_addr(V_, voff(x), idx);
-        put(out(op), 0, b().load_idx(Type::F64, a.base, a.idx, 3));
+        put(out(op), 0, b().load_idx(Type::F64, a.base, a.idx, 3, vtag_idx(x)));
       },
       true);
   return true;
@@ -568,7 +568,7 @@ bool Emitter::lower_insert(OpId oi, const Op& op, int depth) {
     flush_range(voff(y), voff(y) + size);
     forget_range(voff(y), voff(y) + size);
     const ElemAddr a = elem_addr(V_, voff(y), ctr);
-    b().store_idx(rv, a.base, a.idx, 3);
+    b().store_idx(rv, a.base, a.idx, 3, vtag_idx(y));
     return true;
   }
   flush_range(voff(x), voff(x) + size);
@@ -582,8 +582,10 @@ bool Emitter::lower_insert(OpId oi, const Op& op, int depth) {
           if (size <= kMaxUnroll) {
             for (int64_t k = 0; k < size; ++k) {
               const Value e =
-                  b().load(Type::F64, V_, (int32_t)((voff(x) + k) * 8));
-              b().store(e, V_, (int32_t)((voff(y) + k) * 8));
+                  b().load(Type::F64, V_, (int32_t)((voff(x) + k) * 8),
+                           vtag(voff(x) + k, voff(x) + k + 1));
+              b().store(e, V_, (int32_t)((voff(y) + k) * 8),
+                        vtag(voff(y) + k, voff(y) + k + 1));
             }
           } else {
             const Value d = b().add(V_, ci(voff(y) * 8));
@@ -595,7 +597,7 @@ bool Emitter::lower_insert(OpId oi, const Op& op, int depth) {
         }
         forget_range(voff(y), voff(y) + size);
         const ElemAddr a = elem_addr(V_, voff(y), at);
-        b().store_idx(rv, a.base, a.idx, 3);
+        b().store_idx(rv, a.base, a.idx, 3, vtag_idx(y));
       },
       true);
   return true;
@@ -647,11 +649,12 @@ Value Emitter::load_adj(int64_t byte_off) {
   if (last_adj_.off == byte_off && last_adj_.seq + 1 >= op_seq_ &&
       last_adj_.blk == b().current().id)
     return last_adj_.v;
-  return b().load(Type::F64, A_, (int32_t)byte_off);
+  return b().load(Type::F64, A_, (int32_t)byte_off,
+                  atag(byte_off / 8, byte_off / 8 + 1));
 }
 
 void Emitter::store_adj(int64_t byte_off, Value x) {
-  b().store(x, A_, (int32_t)byte_off);
+  b().store(x, A_, (int32_t)byte_off, atag(byte_off / 8, byte_off / 8 + 1));
   last_adj_ = LastAdj{byte_off, x, op_seq_, b().current().id};
 }
 
@@ -696,9 +699,10 @@ void Emitter::fold_cell_x(ValueId cell, Value x) {
     store_adj(co, b().add(c, x));
     return;
   }
-  Value e = b().load(Type::F64, A_, (int32_t)eo);
+  const mj::MemTag et = atag(eo / 8, eo / 8 + 1);
+  Value e = b().load(Type::F64, A_, (int32_t)eo, et);
   fold_add(c, e, x);
-  b().store(e, A_, (int32_t)eo);
+  b().store(e, A_, (int32_t)eo, et);
   store_adj(co, c);
 }
 
@@ -776,7 +780,8 @@ bool Emitter::lower_adj_accum(const Op& op) {
     case AdjMode::Lp: {
       const ValueId d = in(op, 0);
       if (!has_cell(d) || L(d) != 1) return false;
-      const Value lpa = b().load(Type::F64, F_, (int32_t)fo_.lp_adj);
+      const Value lpa =
+          b().load(Type::F64, F_, (int32_t)fo_.lp_adj, kFramePtrTag);
       acc_adj(coff(d) * 8, lpa, ow, false);
       return true;
     }
@@ -949,8 +954,9 @@ bool Emitter::lower_adj_indexed(OpId oi, const Op& op, int depth) {
     const auto indexed = [&](Value idx) {
       const Value x = get(in(op, 1));
       const ElemAddr a = elem_addr(A_, coff(d), idx);
-      const Value old = b().load_idx(Type::F64, a.base, a.idx, 3);
-      b().store_idx(b().add(old, x), a.base, a.idx, 3);
+      const mj::MemTag t = atag_idx(d);
+      const Value old = b().load_idx(Type::F64, a.base, a.idx, 3, t);
+      b().store_idx(b().add(old, x), a.base, a.idx, 3, t);
       last_adj_ = LastAdj{};
     };
     if (const Value ctr = iv_in_range(in(op, 2), size); ctr.valid()) {
@@ -984,10 +990,11 @@ bool Emitter::lower_adj_indexed(OpId oi, const Op& op, int depth) {
       [&](mj::Block slow) {
         const Value at = index_of(in(op, 2), size, slow);
         const ElemAddr a = elem_addr(A_, coff(xp), at);
-        const Value cx = b().load_idx(Type::F64, a.base, a.idx, 3);
+        const mj::MemTag t = atag_idx(xp);
+        const Value cx = b().load_idx(Type::F64, a.base, a.idx, 3, t);
         const Value cv = b().add(load_adj(coff(d) * 8), cx);
         store_adj(coff(d) * 8, cv);
-        b().store_idx(cf(0.0), a.base, a.idx, 3);  // cx[at] = +0.0
+        b().store_idx(cf(0.0), a.base, a.idx, 3, t);  // cx[at] = +0.0
         last_adj_ = LastAdj{};
       },
       true);
@@ -1010,7 +1017,8 @@ bool Emitter::lower_push_f64(const Op& op) {
   const bool big = total > kTapeInline;
   // top + total > cap: grow, in a cold block.
   const Value top = getk(kKeyTapeTop);
-  const Value cap = b().load(Type::I64, F_, (int32_t)fo_.tape_f64_cap);
+  const Value cap =
+      b().load(Type::I64, F_, (int32_t)fo_.tape_f64_cap, kFrameTag);
   const Value need = b().add(top, ci(total));
   const mj::Block grow = block({}, true);
   const mj::Block cont = block();
@@ -1042,7 +1050,7 @@ bool Emitter::lower_push_f64(const Op& op) {
       continue;
     }
     for (int64_t j = 0; j < L(v); ++j, ++pos)
-      b().store(get(v, j), at, (int32_t)(pos * 8));
+      b().store(get(v, j), at, (int32_t)(pos * 8), kTapeTag);
   }
   putk(kKeyTapeTop, b().add(t, ci(total)));
   return true;
@@ -1068,7 +1076,7 @@ bool Emitter::lower_pop_f64(OpId oi, const Op& op, int depth) {
       const ValueId y = out(op, k);
       if (!big) {
         for (int64_t j = 0; j < L(y); ++j, ++p)
-          put(y, j, b().load(Type::F64, at, (int32_t)(p * 8)));
+          put(y, j, b().load(Type::F64, at, (int32_t)(p * 8), kTapeTag));
         continue;
       }
       forget_value(y);  // overwritten in memory below
@@ -1083,8 +1091,8 @@ bool Emitter::lower_pop_f64(OpId oi, const Op& op, int depth) {
       // y's slots may lie past the 32-bit displacement: address from y.
       const Value dst = b().add(V_, ci(voff(y) * 8));
       for (int64_t j = 0; j < L(y); ++j, ++p)
-        b().store(b().load(Type::F64, at, (int32_t)(p * 8)), dst,
-                  (int32_t)(j * 8));
+        b().store(b().load(Type::F64, at, (int32_t)(p * 8), kTapeTag), dst,
+                  (int32_t)(j * 8), vtag(voff(y) + j, voff(y) + j + 1));
     }
   });
   return true;
@@ -1106,7 +1114,8 @@ void Emitter::emit_fill_ctxs() {
   code_.fills.push_back(std::move(c));
   const mj::Block fill = block({}, true), cont = block();
   if (fn_idx_ < 64) {
-    const Value bound = b().load(Type::I64, F_, (int32_t)fo_.ctx_bound);
+    const Value bound =
+        b().load(Type::I64, F_, (int32_t)fo_.ctx_bound, kFrameTag);
     const Value bit = b().band(bound, ci((int64_t)(1ull << fn_idx_)));
     b().br_cond(b().cmp(Cond::Eq, bit, ci(0)), fill, {}, cont, {});
   } else {
@@ -1272,15 +1281,17 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
   bool listed = false;
   for (const KernelSlot* p : fill_->ops) listed |= p->ctx == k.ctx;
   if (!listed) fill_->ops.push_back(ks.get());
-  const Value ctxs = b().load(Type::I64, F_, (int32_t)fo_.ctxs);
+  const Value ctxs = b().load(Type::I64, F_, (int32_t)fo_.ctxs, kFramePtrTag);
   const Value ctx = b().add(ctxs, ci((int64_t)(k.ctx * sizeof(KernelCtx))));
   if (backward) {
     if (k.out_adj >= 0 && k.out_adj_len > 0)
-      b().store(b().load(Type::F64, A_, (int32_t)(k.out_adj * 8)), ctx,
-                (int32_t)offsetof(KernelCtx, out_adj));
+      b().store(b().load(Type::F64, A_, (int32_t)(k.out_adj * 8),
+                         atag(k.out_adj, k.out_adj + 1)),
+                ctx, (int32_t)offsetof(KernelCtx, out_adj), kCtxTag);
     if (k.out2_adj >= 0)
-      b().store(b().load(Type::F64, A_, (int32_t)(k.out2_adj * 8)), ctx,
-                (int32_t)offsetof(KernelCtx, out2_adj));
+      b().store(b().load(Type::F64, A_, (int32_t)(k.out2_adj * 8),
+                         atag(k.out2_adj, k.out2_adj + 1)),
+                ctx, (int32_t)offsetof(KernelCtx, out2_adj), kCtxTag);
   }
   const KernelFn fn = backward ? site.backward : site.forward;
   const bool nothrow =
@@ -1309,8 +1320,8 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
     env_ = before;
     b().set_block(cont);
     const Value end = b().add(getk(kKeyTapeBase), b().shl(pos, ci(3)));
-    const Value pad = b().f64_to_i64(b().load(Type::F64, end, -8));
-    b().store(b().add(end, ci(-8 * (len + 1))), ctx, scratch_at);
+    const Value pad = b().f64_to_i64(b().load(Type::F64, end, -8, kTapeTag));
+    b().store(b().add(end, ci(-8 * (len + 1))), ctx, scratch_at, kCtxTag);
     putk(key, b().sub(b().sub(pos, ci(len + 1)), pad));
     Value rc;
     if (nothrow)
@@ -1334,7 +1345,8 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
         b().band(b().sub(ci(0), start), ci(kScratchAlignment - 1));
     s0 = b().add(start, pad);
     const Value need = b().add(s0, ci(len + 1));
-    const Value cap = b().load(Type::I64, F_, (int32_t)fo_.tape_f64_cap);
+    const Value cap =
+        b().load(Type::I64, F_, (int32_t)fo_.tape_f64_cap, kFrameTag);
     const mj::Block grow = block({}, true), cont = block();
     b().br_cond(b().cmp(Cond::Gt, need, cap), grow, {}, cont, {});
     std::vector<Arm> arms;
@@ -1349,7 +1361,8 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
       arms.push_back(Arm{b().current(), env_});
     }
     join(std::move(arms));
-    b().store(b().add(getk(kKeyTapeBase), b().shl(s0, ci(3))), ctx, scratch_at);
+    b().store(b().add(getk(kKeyTapeBase), b().shl(s0, ci(3))), ctx, scratch_at,
+              kCtxTag);
   }
   Value rc;
   if (nothrow)
@@ -1365,7 +1378,7 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
     forget_frame();
     const Value top = b().add(s0, ci(len));
     b().store_idx(b().i64_to_f64(b().sub(s0, start)), getk(kKeyTapeBase), top,
-                  3);
+                  3, kTapeTag);
     putk(kKeyTapeTop, b().add(top, ci(1)));
   }
   return true;

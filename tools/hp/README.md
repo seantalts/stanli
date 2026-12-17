@@ -254,7 +254,9 @@ only, a point that CmdStan rejects, stanli farther from a true value than
 the old bound, or stanli more than 5 ULP farther from it than CmdStan.
 `--only` limits the run to some models. A refreshed entry keeps its
 `platform_bounds`, which `tools/verify_refs.py --truth-bounds-from` writes
-from replay logs of other platforms. The tool adds no entries.
+from replay logs of other platforms. The tool adds no entries. The ledger
+stores no condition scale: the replay scores the default gate with `A = 0`,
+and only `hp_eval.py` scores the full `A`.
 
 ## Where the MIR comes from
 
