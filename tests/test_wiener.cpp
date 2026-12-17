@@ -840,6 +840,72 @@ static void test_full_kernel() {
   }
 }
 
+// One lane: the kernel evaluates a vector of one, and Stan Math's message
+// for a vector names the element ("Boundary separation[1]"). A one-lane call
+// that throws is checked again with double arguments, so it gives the scalar
+// call's message. Several cases have more than one invalid argument, which
+// pins the order of the checks.
+static void test_packed_one_lane_errors() {
+  using stanli::WienerKind;
+  using stanli::testutil::run_one_op;
+  namespace sm = stan::math;
+  struct Case {
+    WienerKind kind;
+    std::vector<double> args;  // y, a, t0, w, v[, sv][, sw, st0]
+  };
+  const std::vector<Case> cases{
+      {WienerKind::Lpdf, {1.0, -1.0, 0.2, 0.5, 0.3, 0.1}},
+      {WienerKind::Lpdf, {1.0, 1.2, 0.2, 1.5, 0.3, 0.1}},
+      {WienerKind::Lpdf, {1.0, -1.0, 0.2, 1.5, 0.3, 0.1}},
+      {WienerKind::Lpdf, {0.1, 1.2, 0.2, 0.45, 0.1, 0.1}},
+      {WienerKind::Lpdf, {1.5, 1.2, 0.2, 0.45, 0.1, 0.1, 1.2, 0.05}},
+      {WienerKind::Lpdf, {0.1, 1.2, 0.2, 0.45, 0.1, 0.1, 0.1, -0.05}},
+      {WienerKind::Lpdf, {1.5, 1.2, 0.2, 0.45, NAN, 0.1, 0.1, 0.05}},
+      {WienerKind::Lcdf, {1.0, -1.0, 0.2, 0.5, 0.3}},
+      {WienerKind::Lcdf, {1.0, 1.2, 0.2, -0.1, 0.3}},
+      {WienerKind::Lcdf, {1.0, 1.2, 0.2, 0.5, 0.3, 0.1, 0.1, -0.05}},
+      {WienerKind::Lccdf, {1.0, 1.2, -0.2, 0.5, 0.3}},
+      {WienerKind::Lccdf, {1.0, 1.2, -0.2, 1.5, 0.3}},
+      {WienerKind::Lccdf, {1.0, 1.2, 0.2, 0.5, 0.3, -1.0, 1.2, 0.05}},
+  };
+  const double precision = 1e-5;
+  for (size_t c = 0; c < cases.size(); ++c) {
+    const std::vector<double>& x = cases[c].args;
+    const WienerKind kind = cases[c].kind;
+    const int nargs = (int)x.size();
+    const std::string want = error_of([&] {
+      if (kind == WienerKind::Lpdf && nargs == 6)
+        sm::wiener_lpdf<false>(x[0], x[1], x[2], x[3], x[4], x[5], precision);
+      else if (kind == WienerKind::Lpdf)
+        sm::wiener_lpdf<false>(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7],
+                               precision);
+      else if (kind == WienerKind::Lcdf && nargs == 5)
+        sm::wiener_lcdf_unnorm<false>(x[0], x[1], x[2], x[3], x[4], precision);
+      else if (kind == WienerKind::Lcdf)
+        sm::wiener_lcdf_unnorm<false>(x[0], x[1], x[2], x[3], x[4], x[5], x[6],
+                                      x[7], precision);
+      else if (nargs == 5)
+        sm::wiener_lccdf_unnorm<false>(x[0], x[1], x[2], x[3], x[4], precision);
+      else
+        sm::wiener_lccdf_unnorm<false>(x[0], x[1], x[2], x[3], x[4], x[5], x[6],
+                                       x[7], precision);
+    });
+    for (bool propto : {false, true}) {
+      const std::string got = error_of([&] {
+        run_one_op(OP_WIENER_PACKED_LPDF, {x, {precision}}, {true, false},
+                   {nargs, 1, propto ? 0 : (1 << nargs) - 1, propto ? 1 : 0,
+                    (int)kind},
+                   propto ? 0 : 1);
+      });
+      expect_true("one-lane error " + std::to_string(c) +
+                      (propto ? " propto data only" : "") + ": '" + got +
+                      "' vs '" + want + "'",
+                  !want.empty() && want.find("[1]") == std::string::npos &&
+                      got.find(want) != std::string::npos);
+    }
+  }
+}
+
 int main() {
   test_hcubature();
   test_hcubature_exact_boxes();
@@ -848,6 +914,7 @@ int main() {
   test_full_lane_small_variability();
   test_classic_kernel();
   test_full_kernel();
+  test_packed_one_lane_errors();
   if (failures) {
     std::printf("test_wiener: %d failures\n", failures);
     return 1;
