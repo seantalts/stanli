@@ -28,7 +28,11 @@
 #define STANLI_KERNELS_WIENER_MATH_HPP
 
 #include <stan/math/prim/functor/hcubature.hpp>
+#include <stan/math/prim/prob/wiener4_lccdf_unnorm.hpp>
+#include <stan/math/prim/prob/wiener4_lcdf_unnorm.hpp>
 #include <stan/math/prim/prob/wiener5_lpdf.hpp>
+#include <stan/math/prim/prob/wiener_full_lccdf_unnorm.hpp>
+#include <stan/math/prim/prob/wiener_full_lcdf_unnorm.hpp>
 #include <stan/math/prim/prob/wiener_full_lpdf.hpp>
 
 #include <algorithm>
@@ -336,70 +340,244 @@ struct FixedCubature {
   }
 };
 
-// The integrand's weight in wiener7_integrate: 1, as in Stan Math.
-struct Unweighted {
+// ---- one integrand type for every seven-parameter integral --------------
+//
+// Stan Math passes each integrand to hcubature as its own lambda, so every
+// integral instantiates the cubature drivers (hcubature, integrate_GenzMalik
+// and gauss_kronrod) again: about 60 copies and 1 MB of code in this
+// file's kernel, and about 16 s of GCC time. Here every integrand has the
+// type Integrand7, a function pointer and the spec of one integral, so each
+// driver is compiled once. The arithmetic of each integrand is Stan Math's,
+// in the same order, so a call gives the same bits.
+
+// The integrand's arguments after the point x, as Stan Math packs them:
+// y, a, v, w, t0, sv, sw, st0, log_error.
+using Pars7 = std::tuple<double, double, double, double, double, double, double,
+                         double, double>;
+
+struct Integrand7 {
+  double (*fn)(const void* spec, const double* x, const double* pars);
+  const void* spec;
+  // x is a double (gauss_kronrod) or an Eigen expression of at most three
+  // coordinates (integrate_GenzMalik). Both are read into an array.
   template <typename X>
-  double operator()(const X&) const {
-    return 1.0;
+  double operator()(const X& x, double y, double a, double v, double w,
+                    double t0, double sv, double sw, double st0,
+                    double log_error) const {
+    double xs[3] = {0.0, 0.0, 0.0};
+    if constexpr (std::is_arithmetic_v<X>) {
+      xs[0] = x;
+    } else {
+      for (Eigen::Index i = 0; i < x.size() && i < 3; ++i) xs[i] = x(i);
+    }
+    const double pars[9] = {y, a, v, w, t0, sv, sw, st0, log_error};
+    return fn(spec, xs, pars);
   }
 };
 
+// The Stan Math functions under the integrals.
+enum class Fn7 {
+  W5Density,    // wiener5_density<ON>
+  W5GradT,      // wiener5_grad_t<ON>
+  W5GradA,      // wiener5_grad_a<ON>
+  W5GradW,      // wiener5_grad_w<ON>
+  W5GradV,      // wiener5_grad_v<ON>
+  W5GradSv,     // wiener5_grad_sv<ON>
+  W7GradSw,     // wiener7_grad_sw
+  W4Dist,       // wiener4_distribution<ON>
+  W4CdfGradA,   // wiener4_cdf_grad_a
+  W4CdfGradW,   // wiener4_cdf_grad_w
+  W4CdfGradV,   // wiener4_cdf_grad_v
+  W4Ccdf,       // wiener4_ccdf
+  W4CcdfGradA,  // wiener4_ccdf_grad_a
+  W4CcdfGradW,  // wiener4_ccdf_grad_w
+  W4CcdfGradV,  // wiener4_ccdf_grad_v
+};
+
+// fn(y, a, v, w, s, log_error), where s is sv for the wiener5 functions and
+// the four-parameter cdf for the cdf partials.
+inline double call6(Fn7 fn, double y, double a, double v, double w, double s,
+                    double log_error) {
+  namespace smi = stan::math::internal;
+  constexpr GradientCalc ON = GradientCalc::ON;
+  switch (fn) {
+    case Fn7::W5Density:
+      return smi::wiener5_density<ON>(y, a, v, w, s, log_error);
+    case Fn7::W5GradT:
+      return smi::wiener5_grad_t<ON>(y, a, v, w, s, log_error);
+    case Fn7::W5GradA:
+      return smi::wiener5_grad_a<ON>(y, a, v, w, s, log_error);
+    case Fn7::W5GradW:
+      return smi::wiener5_grad_w<ON>(y, a, v, w, s, log_error);
+    case Fn7::W5GradV:
+      return smi::wiener5_grad_v<ON>(y, a, v, w, s, log_error);
+    case Fn7::W5GradSv:
+      return smi::wiener5_grad_sv<ON>(y, a, v, w, s, log_error);
+    case Fn7::W4CdfGradA:
+      return smi::wiener4_cdf_grad_a(y, a, v, w, s, log_error);
+    case Fn7::W4CdfGradW:
+      return smi::wiener4_cdf_grad_w(y, a, v, w, s, log_error);
+    case Fn7::W4CdfGradV:
+      return smi::wiener4_cdf_grad_v(y, a, v, w, s, log_error);
+    case Fn7::W4CcdfGradA:
+      return smi::wiener4_ccdf_grad_a(y, a, v, w, s, log_error);
+    case Fn7::W4CcdfGradW:
+      return smi::wiener4_ccdf_grad_w(y, a, v, w, s, log_error);
+    case Fn7::W4CcdfGradV:
+      return smi::wiener4_ccdf_grad_v(y, a, v, w, s, log_error);
+    default:
+      return std::numeric_limits<double>::quiet_NaN();
+  }
+}
+// fn(y, a, v, w, log_error): the four-parameter distribution and ccdf.
+inline double call5(Fn7 fn, double y, double a, double v, double w,
+                    double log_error) {
+  namespace smi = stan::math::internal;
+  if (fn == Fn7::W4Ccdf) return smi::wiener4_ccdf(y, a, v, w, log_error);
+  return smi::wiener4_distribution<GradientCalc::ON>(y, a, v, w, log_error);
+}
+
+// The integrand of wiener7_integrate (wiener_full_lpdf.hpp), multiplied by a
+// weight at the point x of the unit box (see SwWeight below).
+enum class Weight7 { None, Sw, St0 };
+struct LpdfSpec {
+  Fn7 fn;
+  bool grad_sw;  // GradSW: wiener7_grad_sw, which takes sw as well
+  Weight7 weight;
+};
+inline double lpdf_integrand(const void* spec, const double* x,
+                             const double* p) {
+  const LpdfSpec& s = *static_cast<const LpdfSpec*>(spec);
+  const double y = p[0], a = p[1], v = p[2], w = p[3], t0 = p[4], sv = p[5],
+               sw = p[6], st0 = p[7], log_error = p[8];
+  const double sw_val = s.grad_sw ? 0 : sw;
+  const double new_t0 = t0 + st0 * x[(sw_val != 0) ? 1 : 0];
+  if (y - new_t0 <= 0) return 0.0;
+  const double new_w = w + sw_val * (x[0] - 0.5);
+  const double value =
+      s.grad_sw ? stan::math::internal::wiener7_grad_sw(y - new_t0, a, v, new_w,
+                                                        sv, sw, log_error)
+                : call6(s.fn, y - new_t0, a, v, new_w, sv, log_error);
+  switch (s.weight) {
+    case Weight7::Sw:
+      return (x[0] - 0.5) * value;
+    case Weight7::St0:
+      return -x[sw_val != 0 ? 1 : 0] * value;
+    default:
+      return value;
+  }
+}
+
+// The integrand of wiener7_integrate_cdf (wiener_full_lcdf_unnorm.hpp), its
+// template flags as fields.
+struct CdfSpec {
+  Fn7 fn;
+  bool distribution = false;  // Distribution: the cdf itself
+  bool grad_sv = false;       // GradSV
+  bool grad_sw = false;       // GradSW
+  bool grad_t = false;        // GradT
+  bool cond_cdf = true;       // Conditionally_cdf: fn takes the cdf
+};
+inline double cdf_integrand(const void* spec, const double* x,
+                            const double* p) {
+  using stan::math::LOG_SQRT_PI;
+  using stan::math::LOG_TWO;
+  const CdfSpec& s = *static_cast<const CdfSpec*>(spec);
+  const double y = p[0], a = p[1], v = p[2], w = p[3], t0 = p[4], sv = p[5],
+               sw = p[6], st0 = p[7], lerr = p[8];
+  const double temp = (sv == 0) ? 0 : stan::math::square(x[0]);
+  const double factor = (sv == 0) ? 0 : x[0] / (1 - temp);
+  const double new_v = (sv == 0) ? v : v + sv * factor;
+  const double new_w = (sw == 0) ? w : w + sw * (x[sv == 0 ? 0 : 1] - 0.5);
+  const int idx = (sv == 0 && sw == 0) ? 0 : (sv != 0 && sw != 0) ? 2 : 1;
+  const double new_t0 = (st0 == 0) ? t0 : t0 + st0 * x[idx];
+  if (y - new_t0 <= 0) return 0.0;
+  // Stan Math evaluates the distribution unless GradT is set; it is read
+  // only for the cdf itself and by the partials that take the cdf.
+  const double dist =
+      !s.grad_t && (s.distribution || s.cond_cdf)
+          ? stan::math::internal::wiener4_distribution<GradientCalc::ON>(
+                y - new_t0, a, new_v, new_w, lerr)
+          : 0.0;
+  const double temp2 = (sv == 0)
+                           ? 0
+                           : -0.5 * stan::math::square(factor) - LOG_SQRT_PI -
+                                 0.5 * LOG_TWO + stan::math::log1p(temp) -
+                                 2.0 * stan::math::log1m(temp);
+  const double factor_sv = s.grad_sv ? factor : 1;
+  const double factor_sw =
+      s.grad_sw ? ((sv == 0) ? (x[0] - 0.5) : (x[1] - 0.5)) : 1;
+  double integrand;
+  if (s.distribution) {
+    integrand = dist;
+  } else if (s.grad_t) {
+    integrand = s.cond_cdf ? call6(s.fn, y - new_t0, a, v, new_w, sv, lerr)
+                           : call5(s.fn, y - new_t0, a, v, new_w, lerr);
+  } else {
+    integrand =
+        factor_sv * factor_sw *
+        (s.cond_cdf ? call6(s.fn, y - new_t0, a, new_v, new_w, dist, lerr)
+                    : call5(s.fn, y - new_t0, a, new_v, new_w, lerr));
+  }
+  return integrand * stan::math::exp(temp2);
+}
+
+// Calls cubature(site, integrand, pars, dim, a, b, max_eval, abs, rel), as
+// the lambda that Stan Math hands to estimate_with_err_check does. One type
+// for every integral.
+template <typename Cubature>
+struct CubatureCall {
+  const Cubature* cubature;
+  int site;
+  Integrand7 integrand;
+  double operator()(const Pars7& pars, int dim, const Eigen::VectorXd& a,
+                    const Eigen::VectorXd& b, int max_eval, double abs_err,
+                    double rel_err) const {
+    return (*cubature)(site, integrand, pars, dim, a, b, max_eval, abs_err,
+                       rel_err);
+  }
+};
+
+// estimate_with_err_check<0, 8, GradW7, ON> around one integral: it
+// integrates again with a tighter log error (the last parameter) when the
+// result is smaller than the requested error.
+template <typename Cubature>
+double integrate7(const Cubature& cubature, int site, Integrand7 integrand,
+                  bool grad_w7, double hcubature_err, const Pars7& pars,
+                  int dim, const Eigen::VectorXd& a, const Eigen::VectorXd& b,
+                  int max_eval, double abs_err, double rel_err) {
+  namespace smi = stan::math::internal;
+  const CubatureCall<Cubature> call{&cubature, site, integrand};
+  if (grad_w7)
+    return smi::estimate_with_err_check<0, 8, GradientCalc::ON,
+                                        GradientCalc::ON>(
+        call, hcubature_err, pars, dim, a, b, max_eval, abs_err, rel_err);
+  return smi::estimate_with_err_check<0, 8, GradientCalc::OFF,
+                                      GradientCalc::ON>(
+      call, hcubature_err, pars, dim, a, b, max_eval, abs_err, rel_err);
+}
+
 // wiener7_integrate from wiener_full_lpdf.hpp, on `cubature`, with the
-// integrand multiplied by weight(x) at the point x of the unit box.
-template <GradientCalc GradSW, GradientCalc GradW7 = GradientCalc::OFF,
-          typename Weight = Unweighted, typename Cubature,
-          typename Wiener7FunctorT, typename... TArgs>
+// integrand multiplied by a weight at the point x of the unit box.
+template <typename Cubature>
 double wiener7_integrate(const Cubature& cubature, int site,
-                         const Wiener7FunctorT& wiener7_functor,
-                         double hcubature_err, TArgs&&... args) {
-  const auto functor = [&wiener7_functor, &cubature,
-                        site](auto&&... integration_args) {
-    return cubature(
-        site,
-        [&wiener7_functor](auto&& x, auto&& y, auto&& a, auto&& v, auto&& w,
-                           auto&& t0, auto&& sv, auto&& sw, auto&& st0,
-                           auto&& log_error) {
-          stan::scalar_seq_view<decltype(x)> x_vec(x);
-          const auto sw_val = GradSW ? 0 : sw;
-          const auto new_t0 = t0 + st0 * x_vec[(sw_val != 0) ? 1 : 0];
-          if (y - new_t0 <= 0) return 0.0;
-          const auto new_w = w + sw_val * (x_vec[0] - 0.5);
-          const double value =
-              double(stan::math::internal::conditionally_grad_sw<GradSW>(
-                  wiener7_functor, y - new_t0, a, v, new_w, sv, sw, log_error));
-          if constexpr (std::is_same_v<Weight, Unweighted>) {
-            return value;
-          } else {
-            return Weight{}(x_vec, sw_val != 0) * value;
-          }
-        },
-        integration_args...);
-  };
-  return stan::math::internal::estimate_with_err_check<0, 8, GradW7,
-                                                       GradientCalc::ON>(
-      functor, hcubature_err, args...);
+                         const LpdfSpec& spec, bool grad_w7,
+                         double hcubature_err, const Pars7& pars, int dim,
+                         const Eigen::VectorXd& a, const Eigen::VectorXd& b,
+                         int max_eval, double abs_err, double rel_err) {
+  return integrate7(cubature, site, Integrand7{lpdf_integrand, &spec}, grad_w7,
+                    hcubature_err, pars, dim, a, b, max_eval, abs_err, rel_err);
 }
 
 // Weights for the partials of sw and st0 in the coordinates of the unit box
-// (x[0] for w when sw != 0, the last x for t0). The density is
+// (x[0] for w when sw != 0, the last x for t0): Weight7::Sw and
+// Weight7::St0. The density is
 //   p = integral of p5(y - t0 - st0 x_t, w + sw (x_w - 1/2)) over the box,
 // so
 //   dp/dsw  = integral of (x_w - 1/2) dp5/dw,
 //   dp/dst0 = integral of -x_t dp5/dy.
 // (Where y < t0 + st0 the box is clipped at p5 = 0, so the moving edge adds
 // nothing.)
-struct SwWeight {
-  template <typename X>
-  double operator()(const X& x, bool) const {
-    return x[0] - 0.5;
-  }
-};
-struct St0Weight {
-  template <typename X>
-  double operator()(const X& x, bool has_sw) const {
-    return -x[has_sw ? 1 : 0];
-  }
-};
 
 // Below these values of sw and st0, their partials are integrated with the
 // weights above. From these values up, they take Stan Math's formulas, which
@@ -444,18 +622,18 @@ double wiener7_lpdf_lane(const double* arg, double precision, unsigned active,
   if (st0_value != 0)
     xmax[dim - 1] = std::fmin(1.0, (y_value - t0_value) / st0_value);
   double hcubature_err = log_error_absolute - log_error_density + LOG_TWO + 1;
-  const auto params =
-      std::make_tuple(y_value, a_value, v_value, w_value, t0_value, sv_value,
-                      sw_value, st0_value, log_error_absolute - LOG_TWO);
-  auto integrate = [&](int site, auto&& f) {
-    return wiener7_integrate<GradientCalc::OFF, GradientCalc::OFF>(
-        cubature, site, f, hcubature_err, params, dim, xmin, xmax,
+  const Pars7 params{y_value,  a_value,   v_value,
+                     w_value,  t0_value,  sv_value,
+                     sw_value, st0_value, log_error_absolute - LOG_TWO};
+  const auto integrate = [&](int site, Fn7 fn, bool grad_w7 = false,
+                             Weight7 weight = Weight7::None) {
+    const LpdfSpec spec{fn, false, weight};
+    return wiener7_integrate(
+        cubature, site, spec, grad_w7, hcubature_err, params, dim, xmin, xmax,
         maximal_evaluations_hcubature, absolute_error_hcubature,
         relative_error_hcubature / 2);
   };
-  const double density = integrate(kDensity, [](auto&&... args) {
-    return smi::wiener5_density<GradientCalc::ON>(args...);
-  });
+  const double density = integrate(kDensity, Fn7::W5Density);
   const double log_density = std::log(density);
   if (!grad) return log_density;
   for (int k = 0; k < 8; ++k) grad[k] = 0.0;
@@ -463,57 +641,16 @@ double wiener7_lpdf_lane(const double* arg, double precision, unsigned active,
                   std::log(std::fabs(density)) + LOG_TWO + 1;
   const auto is_active = [&](int k) { return (active >> k) & 1u; };
   if (is_active(kY) || is_active(kT0)) {
-    const double deriv_t_7 =
-        integrate(kY,
-                  [](auto&&... args) {
-                    return smi::wiener5_grad_t<GradientCalc::ON>(args...);
-                  }) /
-        density;
+    const double deriv_t_7 = integrate(kY, Fn7::W5GradT) / density;
     if (is_active(kY)) grad[kY] = deriv_t_7;
     if (is_active(kT0)) grad[kT0] = -deriv_t_7;
   }
-  if (is_active(kA))
-    grad[kA] =
-        integrate(kA,
-                  [](auto&&... args) {
-                    return smi::wiener5_grad_a<GradientCalc::ON>(args...);
-                  }) /
-        density;
-  if (is_active(kW))
-    grad[kW] = wiener7_integrate<GradientCalc::OFF, GradientCalc::ON>(
-                   cubature, kW,
-                   [](auto&&... args) {
-                     return smi::wiener5_grad_w<GradientCalc::ON>(args...);
-                   },
-                   hcubature_err, params, dim, xmin, xmax,
-                   maximal_evaluations_hcubature, absolute_error_hcubature,
-                   relative_error_hcubature / 2) /
-               density;
-  if (is_active(kV))
-    grad[kV] =
-        integrate(kV,
-                  [](auto&&... args) {
-                    return smi::wiener5_grad_v<GradientCalc::ON>(args...);
-                  }) /
-        density;
-  if (is_active(kSv))
-    grad[kSv] =
-        integrate(kSv,
-                  [](auto&&... args) {
-                    return smi::wiener5_grad_sv<GradientCalc::ON>(args...);
-                  }) /
-        density;
+  if (is_active(kA)) grad[kA] = integrate(kA, Fn7::W5GradA) / density;
+  if (is_active(kW)) grad[kW] = integrate(kW, Fn7::W5GradW, true) / density;
+  if (is_active(kV)) grad[kV] = integrate(kV, Fn7::W5GradV) / density;
+  if (is_active(kSv)) grad[kSv] = integrate(kSv, Fn7::W5GradSv) / density;
   if (is_active(kSw) && sw_value != 0 && sw_value < kSmallSw) {
-    grad[kSw] =
-        wiener7_integrate<GradientCalc::OFF, GradientCalc::ON, SwWeight>(
-            cubature, kSw,
-            [](auto&&... args) {
-              return smi::wiener5_grad_w<GradientCalc::ON>(args...);
-            },
-            hcubature_err, params, dim, xmin, xmax,
-            maximal_evaluations_hcubature, absolute_error_hcubature,
-            relative_error_hcubature / 2) /
-        density;
+    grad[kSw] = integrate(kSw, Fn7::W5GradW, true, Weight7::Sw) / density;
   } else if (is_active(kSw) && sw_value != 0) {
     double derivative;
     if (st0_value == 0) {
@@ -528,11 +665,11 @@ double wiener7_lpdf_lane(const double* arg, double precision, unsigned active,
       // zero at every node that lies above xmax[1].
       const Eigen::VectorXd tmin = Eigen::VectorXd::Zero(1);
       const Eigen::VectorXd tmax = Eigen::VectorXd::Constant(1, xmax[1]);
-      derivative = wiener7_integrate<GradientCalc::ON, GradientCalc::OFF>(
-          cubature, kSw,
-          [](auto&&... args) { return smi::wiener7_grad_sw(args...); },
-          hcubature_err, params, 1, tmin, tmax, maximal_evaluations_hcubature,
-          absolute_error_hcubature, relative_error_hcubature / 2);
+      const LpdfSpec spec{Fn7::W7GradSw, true, Weight7::None};
+      derivative = wiener7_integrate(
+          cubature, kSw, spec, false, hcubature_err, params, 1, tmin, tmax,
+          maximal_evaluations_hcubature, absolute_error_hcubature,
+          relative_error_hcubature / 2);
     }
     grad[kSw] = derivative / density - 1.0 / sw_value;
   }
@@ -540,16 +677,7 @@ double wiener7_lpdf_lane(const double* arg, double precision, unsigned active,
     if (y_value - (t0_value + st0_value) <= 0) {
       grad[kSt0] = -1 / st0_value;
     } else if (st0_value < kSmallSt0) {
-      grad[kSt0] =
-          wiener7_integrate<GradientCalc::OFF, GradientCalc::OFF, St0Weight>(
-              cubature, kSt0,
-              [](auto&&... args) {
-                return smi::wiener5_grad_t<GradientCalc::ON>(args...);
-              },
-              hcubature_err, params, dim, xmin, xmax,
-              maximal_evaluations_hcubature, absolute_error_hcubature,
-              relative_error_hcubature / 2) /
-          density;
+      grad[kSt0] = integrate(kSt0, Fn7::W5GradT, false, Weight7::St0) / density;
     } else {
       const double t0_st0 = t0_value + st0_value;
       double f;
@@ -563,16 +691,12 @@ double wiener7_lpdf_lane(const double* arg, double precision, unsigned active,
             a_value, v_value, w_value, sv_value, log_error_absolute - LOG_TWO);
       } else {
         const double new_error = log_error_absolute - LOG_TWO;
-        auto params_st =
-            std::make_tuple(y_value, a_value, v_value, w_value, t0_st0,
-                            sv_value, sw_value, 0.0, new_error);
-        f = wiener7_integrate<GradientCalc::OFF, GradientCalc::OFF>(
-            cubature, kSt0,
-            [](auto&&... args) {
-              return smi::wiener5_density<GradientCalc::ON>(args...);
-            },
-            hcubature_err, params_st, 1, xmin, xmax,
-            maximal_evaluations_hcubature, absolute_error_hcubature,
+        const Pars7 params_st{y_value,  a_value,  v_value, w_value,  t0_st0,
+                              sv_value, sw_value, 0.0,     new_error};
+        const LpdfSpec spec{Fn7::W5Density, false, Weight7::None};
+        f = wiener7_integrate(
+            cubature, kSt0, spec, false, hcubature_err, params_st, 1, xmin,
+            xmax, maximal_evaluations_hcubature, absolute_error_hcubature,
             relative_error_hcubature / 2.0);
       }
       grad[kSt0] = -1 / st0_value + f / st0_value / density;
@@ -591,6 +715,338 @@ inline bool wiener7_arguments_valid(const double* arg) {
          w > 0 && t0 >= 0 && finite(t0) && sv >= 0 && finite(sv) && sw >= 0 &&
          sw <= 1 && st0 >= 0 && finite(st0) && y > t0 && w - .5 * sw > 0 &&
          w + .5 * sw < 1;
+}
+
+// The argument checks of wiener5_lpdf.hpp (y, a, t0, w, v, sv) and, without
+// sv, of wiener4_lcdf_unnorm.hpp and wiener4_lccdf_unnorm.hpp, as one
+// predicate. False when Stan Math would throw.
+inline bool wiener5_arguments_valid(const double* arg, bool has_sv) {
+  const double y = arg[kY], a = arg[kA], t0 = arg[kT0], w = arg[kW],
+               v = arg[kV];
+  const auto finite = [](double x) { return std::isfinite(x); };
+  const bool sv_ok = !has_sv || (arg[kSv] >= 0 && finite(arg[kSv]));
+  return y > 0 && finite(y) && a > 0 && finite(a) && finite(v) && w < 1 &&
+         w > 0 && t0 >= 0 && finite(t0) && sv_ok && y > t0;
+}
+
+// ---- the other packed functions, one observation at a time ---------------
+//
+// The loop bodies of Stan Math's wiener_lpdf(y | a, t0, w, v, sv)
+// (wiener5_lpdf.hpp), of the four-parameter lcdf and lccdf
+// (wiener4_lcdf_unnorm.hpp, wiener4_lccdf_unnorm.hpp) and of the
+// seven-parameter lcdf and lccdf (wiener_full_lcdf_unnorm.hpp,
+// wiener_full_lccdf_unnorm.hpp), in double. Stan Math computes these
+// partials in double too; on the tape it only stores them. Each function
+// returns the log value and, when `grad` is set, writes the partial of every
+// argument whose bit is set in `active` (argument order y, a, t0, w, v[, sv,
+// sw, st0]) and zero for the others. The arithmetic and the order of
+// operations are Stan Math's, so value and partials are its bits. The
+// caller has checked the arguments.
+
+inline double wiener5_lpdf_lane(const double* arg, double precision,
+                                unsigned active, double* grad) {
+  namespace smi = stan::math::internal;
+  using stan::math::LOG_TWO;
+  const double y_value = arg[kY], a_value = arg[kA], t0_value = arg[kT0],
+               w_value = arg[kW], v_value = arg[kV], sv_value = arg[kSv];
+  const double log_error_density = std::log(1e-6);
+  const double log_error_derivative = std::log(precision);
+  const double log_error_absolute = std::log(1e-12);
+  const double LOG_FOUR = std::log(4.0);
+  const double l_density =
+      smi::estimate_with_err_check<5, 0, GradientCalc::OFF, GradientCalc::OFF>(
+          [](auto&&... args) {
+            return smi::wiener5_density<GradientCalc::OFF>(args...);
+          },
+          log_error_density - LOG_TWO, y_value - t0_value, a_value, v_value,
+          w_value, sv_value, log_error_absolute);
+  if (!grad) return l_density;
+  for (int k = 0; k < 6; ++k) grad[k] = 0.0;
+  const auto is_active = [&](int k) { return (active >> k) & 1u; };
+  const double new_est_err = l_density + log_error_derivative - LOG_FOUR;
+  const auto partial = [&](auto f) {
+    return smi::estimate_with_err_check<5, 0, GradientCalc::OFF,
+                                        GradientCalc::ON>(
+        f, new_est_err, y_value - t0_value, a_value, v_value, w_value, sv_value,
+        log_error_absolute);
+  };
+  if (is_active(kY) || is_active(kT0)) {
+    const double deriv_y = partial([](auto&&... args) {
+      return smi::wiener5_grad_t<GradientCalc::OFF>(args...);
+    });
+    if (is_active(kY)) grad[kY] = deriv_y;
+    if (is_active(kT0)) grad[kT0] = -deriv_y;
+  }
+  if (is_active(kA))
+    grad[kA] = partial([](auto&&... args) {
+      return smi::wiener5_grad_a<GradientCalc::OFF>(args...);
+    });
+  if (is_active(kW))
+    grad[kW] = partial([](auto&&... args) {
+      return smi::wiener5_grad_w<GradientCalc::OFF>(args...);
+    });
+  if (is_active(kV))
+    grad[kV] = smi::wiener5_grad_v<GradientCalc::OFF>(
+        y_value - t0_value, a_value, v_value, w_value, sv_value,
+        log_error_absolute);
+  if (is_active(kSv))
+    grad[kSv] = smi::wiener5_grad_sv<GradientCalc::OFF>(
+        y_value - t0_value, a_value, v_value, w_value, sv_value,
+        log_error_absolute);
+  return l_density;
+}
+
+// The four-parameter lcdf (Ccdf false) or lccdf (Ccdf true).
+template <bool Ccdf>
+double wiener4_cdf_lane(const double* arg, double precision, unsigned active,
+                        double* grad) {
+  namespace smi = stan::math::internal;
+  using stan::math::LOG_TWO;
+  const double y_value = arg[kY], a_value = arg[kA], t0_value = arg[kT0],
+               w_value = arg[kW], v_value = arg[kV];
+  const double log_error_cdf = std::log(1e-6);
+  const double log_error_derivative = std::log(precision);
+  const double log_error_absolute = std::log(1e-12);
+  const double LOG_FOUR = std::log(4.0);
+  const auto is_active = [&](int k) { return (active >> k) & 1u; };
+  if constexpr (!Ccdf) {
+    const double log_cdf = smi::estimate_with_err_check<4, 0, GradientCalc::OFF,
+                                                        GradientCalc::OFF>(
+        [](auto&&... args) {
+          return smi::wiener4_distribution<GradientCalc::OFF>(args...);
+        },
+        log_error_cdf - LOG_TWO, y_value - t0_value, a_value, v_value, w_value,
+        log_error_absolute);
+    if (!grad) return log_cdf;
+    for (int k = 0; k < 5; ++k) grad[k] = 0.0;
+    const double cdf = std::exp(log_cdf);
+    const double new_est_err = log_cdf + log_error_derivative - LOG_FOUR;
+    if (is_active(kY) || is_active(kT0)) {
+      const double deriv_y =
+          smi::estimate_with_err_check<5, 0, GradientCalc::OFF,
+                                       GradientCalc::ON>(
+              [](auto&&... args) {
+                return smi::wiener5_density<GradientCalc::ON>(args...);
+              },
+              new_est_err, y_value - t0_value, a_value, v_value, w_value, 0,
+              log_error_absolute);
+      if (is_active(kY)) grad[kY] = deriv_y / cdf;
+      if (is_active(kT0)) grad[kT0] = -deriv_y / cdf;
+    }
+    const auto partial = [&](auto f) {
+      return smi::estimate_with_err_check<5, 0, GradientCalc::OFF,
+                                          GradientCalc::ON>(
+          f, new_est_err, y_value - t0_value, a_value, v_value, w_value, cdf,
+          log_error_absolute);
+    };
+    if (is_active(kA))
+      grad[kA] = partial([](auto&&... args) {
+                   return smi::wiener4_cdf_grad_a(args...);
+                 }) /
+                 cdf;
+    if (is_active(kW))
+      grad[kW] = partial([](auto&&... args) {
+                   return smi::wiener4_cdf_grad_w(args...);
+                 }) /
+                 cdf;
+    if (is_active(kV))
+      grad[kV] = smi::wiener4_cdf_grad_v(y_value - t0_value, a_value, v_value,
+                                         w_value, cdf, log_error_absolute) /
+                 cdf;
+    return log_cdf;
+  } else {
+    const double cdf = smi::estimate_with_err_check<4, 0, GradientCalc::OFF,
+                                                    GradientCalc::OFF>(
+        [](auto&&... args) {
+          return smi::wiener4_distribution<GradientCalc::ON>(args...);
+        },
+        log_error_cdf - LOG_TWO, y_value - t0_value, a_value, v_value, w_value,
+        log_error_absolute);
+    const double prob_hit_upper =
+        std::exp(smi::log_wiener_prob_hit_upper(a_value, v_value, w_value));
+    const double ccdf = prob_hit_upper - cdf;
+    const double log_ccdf = std::log(ccdf);
+    if (!grad) return log_ccdf;
+    for (int k = 0; k < 5; ++k) grad[k] = 0.0;
+    const double new_est_err = log_ccdf + log_error_derivative - LOG_FOUR;
+    if (is_active(kY) || is_active(kT0)) {
+      const double deriv_y = smi::estimate_with_err_check<5, 0>(
+          [](auto&&... args) {
+            return smi::wiener5_density<GradientCalc::ON>(args...);
+          },
+          new_est_err, y_value - t0_value, a_value, v_value, w_value, 0.0,
+          log_error_absolute);
+      if (is_active(kY)) grad[kY] = -deriv_y / ccdf;
+      if (is_active(kT0)) grad[kT0] = deriv_y / ccdf;
+    }
+    const auto partial = [&](auto f) {
+      return smi::estimate_with_err_check<5, 0>(
+          f, new_est_err, y_value - t0_value, a_value, v_value, w_value, cdf,
+          log_error_absolute);
+    };
+    if (is_active(kA))
+      grad[kA] = partial([](auto&&... args) {
+                   return smi::wiener4_ccdf_grad_a(args...);
+                 }) /
+                 ccdf;
+    if (is_active(kW))
+      grad[kW] = partial([](auto&&... args) {
+                   return smi::wiener4_ccdf_grad_w(args...);
+                 }) /
+                 ccdf;
+    if (is_active(kV))
+      grad[kV] = smi::wiener4_ccdf_grad_v(y_value - t0_value, a_value, v_value,
+                                          w_value, cdf, log_error_absolute) /
+                 ccdf;
+    return log_ccdf;
+  }
+}
+
+// Stan Math's hcubature, for the seven-parameter cdf integrals: they keep
+// Stan Math's results.
+struct StanCubature {
+  double operator()(int, const Integrand7& integrand, const Pars7& pars,
+                    int dim, const Eigen::VectorXd& a, const Eigen::VectorXd& b,
+                    int max_eval, double abs_err, double rel_err) const {
+    return stan::math::hcubature(integrand, pars, dim, a, b, max_eval, abs_err,
+                                 rel_err);
+  }
+};
+
+// The seven-parameter lcdf (Ccdf false) or lccdf (Ccdf true) of one
+// observation with sv, sw or st0 nonzero (the caller sends the others to
+// wiener4_cdf_lane, as Stan Math does).
+template <bool Ccdf, typename Cubature = StanCubature>
+double wiener7_cdf_lane(const double* arg, double precision, unsigned active,
+                        double* grad, const Cubature& cubature = {}) {
+  namespace smi = stan::math::internal;
+  using stan::math::LOG_TWO;
+  const double y_value = arg[kY], a_value = arg[kA], t0_value = arg[kT0],
+               w_value = arg[kW], v_value = arg[kV], sv_value = arg[kSv],
+               sw_value = arg[kSw], st0_value = arg[kSt0];
+  const double log_error_cdf = std::log(1e-6);
+  const double error_bound = precision;
+  const double lerror_bound = std::log(error_bound);
+  const double absolute_error_hcubature = 0.0;
+  const double relative_error_hcubature = .9 * error_bound;
+  const double log_error_absolute = std::log(1e-12);
+  const int maximal_evaluations_hcubature = 6000;
+  const int dim = (sv_value != 0) + (sw_value != 0) + (st0_value != 0);
+  Eigen::VectorXd xmin = Eigen::VectorXd::Zero(dim);
+  Eigen::VectorXd xmax = Eigen::VectorXd::Ones(dim);
+  if (sv_value != 0) {
+    xmin[0] = -1;
+    xmax[0] = 1;
+  }
+  if (st0_value != 0)
+    xmax[dim - 1] = std::fmin(1.0, (y_value - t0_value) / st0_value);
+  double hcubature_err = log_error_absolute - log_error_cdf + LOG_TWO + 1;
+  const Pars7 params{y_value,  a_value,   v_value,
+                     w_value,  t0_value,  sv_value,
+                     sw_value, st0_value, log_error_absolute - LOG_TWO};
+  const auto integrate = [&](int site, const CdfSpec& spec,
+                             bool grad_w7 = false) {
+    return integrate7(cubature, site, Integrand7{cdf_integrand, &spec}, grad_w7,
+                      hcubature_err, params, dim, xmin, xmax,
+                      maximal_evaluations_hcubature, absolute_error_hcubature,
+                      relative_error_hcubature / 2);
+  };
+  // The cdf (Distribution) or the ccdf (wiener4_ccdf, Conditionally_cdf
+  // off).
+  CdfSpec value_spec{Fn7::W4Dist};
+  if (Ccdf) {
+    value_spec.fn = Fn7::W4Ccdf;
+    value_spec.cond_cdf = false;
+  } else {
+    value_spec.distribution = true;
+    value_spec.cond_cdf = false;
+  }
+  const double cdf = integrate(kDensity, value_spec);
+  const double log_value = std::log(cdf);
+  if (!grad) return log_value;
+  for (int k = 0; k < 8; ++k) grad[k] = 0.0;
+  hcubature_err = log_error_absolute - lerror_bound + std::log(std::fabs(cdf)) +
+                  LOG_TWO + 1;
+  const auto is_active = [&](int k) { return (active >> k) & 1u; };
+  if (is_active(kY) || is_active(kT0)) {
+    CdfSpec spec{Fn7::W5Density};
+    spec.grad_t = true;
+    const double integral = integrate(kY, spec);
+    const double deriv_t_7 = Ccdf ? -integral / cdf : integral / cdf;
+    if (is_active(kY)) grad[kY] = deriv_t_7;
+    if (is_active(kT0)) grad[kT0] = -deriv_t_7;
+  }
+  const Fn7 grad_a = Ccdf ? Fn7::W4CcdfGradA : Fn7::W4CdfGradA;
+  const Fn7 grad_w = Ccdf ? Fn7::W4CcdfGradW : Fn7::W4CdfGradW;
+  const Fn7 grad_v = Ccdf ? Fn7::W4CcdfGradV : Fn7::W4CdfGradV;
+  if (is_active(kA)) grad[kA] = integrate(kA, CdfSpec{grad_a}) / cdf;
+  if (is_active(kW)) grad[kW] = integrate(kW, CdfSpec{grad_w}, true) / cdf;
+  if (is_active(kV)) grad[kV] = integrate(kV, CdfSpec{grad_v}) / cdf;
+  if (is_active(kSv) && sv_value != 0) {
+    CdfSpec spec{grad_v};
+    spec.grad_sv = true;
+    grad[kSv] = integrate(kSv, spec) / cdf;
+  }
+  if (is_active(kSw) && sw_value != 0) {
+    double deriv;
+    if (st0_value == 0 && sv_value == 0) {
+      const auto sw_partial = [&](auto f) {
+        return smi::estimate_with_err_check<5, 0, GradientCalc::OFF,
+                                            GradientCalc::ON>(
+            f, hcubature_err, y_value - t0_value, a_value, v_value, w_value,
+            sw_value, log_error_absolute - LOG_TWO);
+      };
+      if constexpr (Ccdf)
+        deriv = sw_partial(
+            [](auto&&... args) { return smi::wiener7_ccdf_grad_sw(args...); });
+      else
+        deriv = sw_partial(
+            [](auto&&... args) { return smi::wiener7_cdf_grad_sw(args...); });
+      deriv = deriv / cdf - 1 / sw_value;
+    } else {
+      CdfSpec spec{grad_w};
+      spec.grad_sw = true;
+      deriv = integrate(kSw, spec) / cdf;
+    }
+    grad[kSw] = deriv;
+  }
+  if (is_active(kSt0) && st0_value != 0) {
+    if (y_value - (t0_value + st0_value) <= 0) {
+      grad[kSt0] = -1 / st0_value;
+    } else {
+      const double t0_st0 = t0_value + st0_value;
+      double deriv;
+      if (sw_value == 0 && sv_value == 0) {
+        if constexpr (Ccdf)
+          deriv = smi::estimate_with_err_check<4, 0>(
+              [](auto&&... args) { return smi::wiener4_ccdf(args...); },
+              lerror_bound + std::log(st0_value), y_value - t0_st0, a_value,
+              v_value, w_value, log_error_absolute - LOG_TWO);
+        else
+          deriv = smi::estimate_with_err_check<4, 0, GradientCalc::OFF,
+                                               GradientCalc::ON>(
+              [](auto&&... args) {
+                return smi::wiener4_distribution<GradientCalc::ON>(args...);
+              },
+              lerror_bound + std::log(st0_value), y_value - t0_st0, a_value,
+              v_value, w_value, log_error_absolute - LOG_TWO);
+      } else {
+        const int dim_st = (sv_value != 0) + (sw_value != 0);
+        const double new_error = log_error_absolute - LOG_TWO;
+        const Pars7 params_st{y_value,  a_value,  v_value, w_value,  t0_st0,
+                              sv_value, sw_value, 0.0,     new_error};
+        CdfSpec spec{Ccdf ? Fn7::W4Ccdf : Fn7::W4Dist};
+        spec.cond_cdf = false;
+        deriv =
+            integrate7(cubature, kSt0, Integrand7{cdf_integrand, &spec}, false,
+                       hcubature_err, params_st, dim_st, xmin, xmax,
+                       maximal_evaluations_hcubature, absolute_error_hcubature,
+                       relative_error_hcubature / 2);
+      }
+      grad[kSt0] = deriv / st0_value / cdf - 1 / st0_value;
+    }
+  }
+  return log_value;
 }
 
 }  // namespace

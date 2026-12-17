@@ -13,12 +13,6 @@
 #include <stan/math/prim/fun/square.hpp>
 #include <stan/math/prim/functor/operands_and_partials.hpp>
 #include <stan/math/prim/functor/partials_propagator.hpp>
-#include <stan/math/prim/prob/wiener4_lccdf_unnorm.hpp>
-#include <stan/math/prim/prob/wiener4_lcdf_unnorm.hpp>
-#include <stan/math/prim/prob/wiener5_lpdf.hpp>
-#include <stan/math/prim/prob/wiener_full_lccdf_unnorm.hpp>
-#include <stan/math/prim/prob/wiener_full_lcdf_unnorm.hpp>
-#include <stan/math/prim/prob/wiener_full_lpdf.hpp>
 #include <stan/math/prim/prob/wiener_lpdf.hpp>
 #include <stan/math/rev/fun/ceil.hpp>
 #include <stan/math/rev/fun/floor.hpp>
@@ -249,131 +243,157 @@ int64_t wiener_scratch(const KernelShape& shape) {
 // one entry per lane; input 1 is the derivative precision. idata: argument
 // count, lane count, active-argument mask, propto, WienerKind. Scratch keeps
 // the partials.
-// Every argument is a vector of var, whatever the lane count and the
-// activity mask, so each function has one instantiation on the tape. One
-// vectorized call keeps Stan Math's argument checks in its order over all
-// lanes, and its indexed error messages. A one-lane call that throws is
-// checked again with double arguments (wiener_packed_eval), for the scalar
-// message.
-template <typename A>
-auto wiener_packed_call(WienerKind kind, int nargs, const A& y, const A* p,
-                        double precision) {
+//
+// Every function runs lane by lane in double (wiener_math.hpp), with Stan
+// Math's arithmetic: no tape and no integral for the partial of an inactive
+// argument. Invalid arguments get Stan Math's message from
+// wiener_packed_checks.
+
+// Stan Math's argument checks for one packed call, in its order and with
+// its messages, without instantiating the function itself (each
+// seven-parameter function costs GCC several seconds). T is double for one
+// lane, where Stan Math names a scalar argument without an index, and
+// Eigen::VectorXd for more; x holds y, a, t0, w, v[, sv][, sw, st0].
+template <typename T>
+void wiener_packed_checks(WienerKind kind, int nargs, const T* x) {
   namespace sm = stan::math;
-  if (kind == WienerKind::Lcdf)
-    return nargs == 5
-               ? sm::wiener_lcdf_unnorm<false>(y, p[0], p[1], p[2], p[3],
-                                               precision)
-               : sm::wiener_lcdf_unnorm<false>(y, p[0], p[1], p[2], p[3], p[4],
-                                               p[5], p[6], precision);
-  if (kind == WienerKind::Lccdf)
-    return nargs == 5
-               ? sm::wiener_lccdf_unnorm<false>(y, p[0], p[1], p[2], p[3],
-                                                precision)
-               : sm::wiener_lccdf_unnorm<false>(y, p[0], p[1], p[2], p[3], p[4],
-                                                p[5], p[6], precision);
-  if (nargs == 6)
-    return sm::wiener_lpdf<false>(y, p[0], p[1], p[2], p[3], p[4], precision);
-  return sm::wiener_lpdf<false>(y, p[0], p[1], p[2], p[3], p[4], p[5], p[6],
-                                precision);
+  const bool full = nargs == 8;
+  const bool has_sv = nargs >= 6;
+  const char* fn = full ? (kind == WienerKind::Lpdf   ? "wiener_lpdf"
+                           : kind == WienerKind::Lcdf ? "wiener_lcdf_unnorm"
+                                                      : "wiener_lccdf_unnorm")
+                   : has_sv                   ? "wiener5_lpdf"
+                   : kind == WienerKind::Lcdf ? "wiener4_lcdf"
+                                              : "wiener4_lccdf";
+  const auto val = [](const T& v) {
+    return sm::to_ref(sm::as_value_column_array_or_scalar(v));
+  };
+  sm::check_positive_finite(fn, "Random variable", val(x[0]));
+  sm::check_positive_finite(fn, "Boundary separation", val(x[1]));
+  sm::check_finite(fn, "Drift rate", val(x[4]));
+  sm::check_less(fn, "A-priori bias", val(x[3]), 1);
+  sm::check_greater(fn, "A-priori bias", val(x[3]), 0);
+  sm::check_nonnegative(fn, "Nondecision time", val(x[2]));
+  sm::check_finite(fn, "Nondecision time", val(x[2]));
+  if (has_sv) {
+    sm::check_nonnegative(fn, "Inter-trial variability in drift rate",
+                          val(x[5]));
+    sm::check_finite(fn, "Inter-trial variability in drift rate", val(x[5]));
+  }
+  if (full) {
+    sm::check_bounded(fn, "Inter-trial variability in A-priori bias", val(x[6]),
+                      0, 1);
+    sm::check_nonnegative(fn, "Inter-trial variability in Nondecision time",
+                          val(x[7]));
+    sm::check_finite(fn, "Inter-trial variability in Nondecision time",
+                     val(x[7]));
+  }
+  const stan::scalar_seq_view<T> y(x[0]), t0(x[2]), w(x[3]);
+  const size_t n = stan::math::size(x[0]);
+  for (size_t i = 0; i < n; ++i) {
+    if (y[i] <= t0[i]) {
+      std::stringstream msg;
+      msg << ", but must be greater than nondecision time = " << t0[i];
+      std::string msg_str(msg.str());
+      sm::throw_domain_error(fn, "Random variable", y[i], " = ",
+                             msg_str.c_str());
+    }
+  }
+  if (!full) return;
+  const stan::scalar_seq_view<T> sw(x[6]);
+  for (size_t i = 0; i < n; ++i) {
+    if (w[i] - .5 * sw[i] <= 0) {
+      std::stringstream msg;
+      msg << ", but must be smaller than 2*(A-priori bias) = " << 2.0 * w[i];
+      std::string msg_str(msg.str());
+      sm::throw_domain_error(fn, "Inter-trial variability in A-priori bias",
+                             sw[i], " = ", msg_str.c_str());
+    }
+    if (w[i] + .5 * sw[i] >= 1) {
+      std::stringstream msg;
+      msg << ", but must be smaller than 2*(1-A-priori bias) = "
+          << 2.0 * (1.0 - w[i]);
+      std::string msg_str(msg.str());
+      sm::throw_domain_error(fn, "Inter-trial variability in A-priori bias",
+                             sw[i], " = ", msg_str.c_str());
+    }
+  }
 }
-// Writes the value and, when `partials` is set, the partial of every packed
-// entry (zero for an inactive y, whose var is only there to share the
-// instantiation).
-double wiener_packed_eval_vector(const KernelCtx& ctx, double* partials) {
-  using stan::math::var;
+void wiener_packed_throw(const KernelCtx& ctx) {
   const int nargs = ctx.idata[0];
   const int64_t lanes = ctx.idata[1];
-  const bool y_active = (ctx.idata[2] & 1) != 0;
   const WienerKind kind = static_cast<WienerKind>(ctx.idata[4]);
   const double* in = ctx.in[0].data;
-  stan::math::nested_rev_autodiff nested;
-  auto load = [&](int k) {
-    VarV v(lanes);
-    for (int64_t i = 0; i < lanes; ++i) v(i) = in[k * lanes + i];
-    return v;
-  };
-  VarV y = load(0);
-  VarV p[7];
-  for (int k = 1; k < nargs; ++k) p[k - 1] = load(k);
-  var out = wiener_packed_call(kind, nargs, y, p, ctx.in[1].data[0]);
-  if (!partials) return out.val();
-  stan::math::grad(out.vi_);
-  for (int64_t i = 0; i < lanes; ++i) {
-    if (y_active) partials[i] = y(i).adj();
-    for (int k = 1; k < nargs; ++k) partials[k * lanes + i] = p[k - 1](i).adj();
+  if (lanes == 1) {
+    double x[8];
+    for (int k = 0; k < nargs; ++k) x[k] = in[k];
+    wiener_packed_checks(kind, nargs, x);
+    return;
   }
-  return out.val();
+  Eigen::VectorXd x[8];
+  for (int k = 0; k < nargs; ++k)
+    x[k] = Eigen::Map<const Eigen::VectorXd>(in + k * lanes, lanes);
+  wiener_packed_checks(kind, nargs, x);
 }
-// Stan Math names a vector argument's element in its messages ("Boundary
-// separation[1] is ...") and a scalar argument without an index. When a
-// one-lane call throws, its arguments go through the same function as
-// doubles, which throws the message that a scalar call would give. A
-// second instantiation on the tape for one lane would cost GCC about 10 s
-// to compile.
+
+// The value of the packed call; with `partials` set, the partial of every
+// entry of input 0, zero where the argument is inactive. As in Stan Math, a
+// seven-parameter lane with sw = st0 = 0 (lpdf) or sv = sw = st0 = 0 (lcdf,
+// lccdf) takes the five- or four-parameter function, and those lanes sum
+// apart from the others.
 double wiener_packed_eval(const KernelCtx& ctx, double* partials) {
-  try {
-    return wiener_packed_eval_vector(ctx, partials);
-  } catch (const std::exception&) {
-    if (ctx.idata[1] != 1) throw;
-    const double* in = ctx.in[0].data;
-    double p[7];
-    for (int k = 1; k < ctx.idata[0]; ++k) p[k - 1] = in[k];
-    (void)wiener_packed_call(static_cast<WienerKind>(ctx.idata[4]),
-                             ctx.idata[0], in[0], p, ctx.in[1].data[0]);
-    throw;
-  }
-}
-// The seven-parameter density in double, lane by lane (wiener_math.hpp):
-// no tape, the fixed hcubature, and no integral for the partial of an
-// inactive argument. A lane with sw = st0 = 0 takes the five-parameter
-// density, as in Stan Math, and sums apart from the others in the same order.
-// False, with nothing written, when Stan Math would throw: then
-// wiener_packed_eval throws its message.
-bool wiener7_packed_double(const KernelCtx& ctx, double* partials,
-                           double* value) {
-  using wiener::kSt0;
-  using wiener::kSw;
+  using namespace wiener;
+  const int nargs = ctx.idata[0];
   const int64_t lanes = ctx.idata[1];
   const unsigned active = (unsigned)ctx.idata[2];
+  const WienerKind kind = static_cast<WienerKind>(ctx.idata[4]);
   const double* in = ctx.in[0].data;
   const double precision = ctx.in[1].data[0];
-  if (lanes < 1) return false;
+  if (lanes < 1) return 0.0;
   double arg[8];
   const auto load = [&](int64_t i) {
-    for (int k = 0; k < 8; ++k) arg[k] = in[k * lanes + i];
+    for (int k = 0; k < nargs; ++k) arg[k] = in[k * lanes + i];
   };
   for (int64_t i = 0; i < lanes; ++i) {
     load(i);
-    if (!wiener::wiener7_arguments_valid(arg)) return false;
+    const bool valid = nargs == 8 ? wiener7_arguments_valid(arg)
+                                  : wiener5_arguments_valid(arg, nargs == 6);
+    if (!valid) {
+      // Throws Stan Math's message. The predicates are at least as strict
+      // as Stan Math's checks, so on return the lanes go on as Stan Math
+      // would.
+      wiener_packed_throw(ctx);
+      break;
+    }
   }
-  double five = 0.0, seven = 0.0;
+  double reduced = 0.0, rest = 0.0;
   for (int64_t i = 0; i < lanes; ++i) {
     load(i);
     double g[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    if (arg[kSw] == 0 && arg[kSt0] == 0) {
-      if (!partials) {
-        five += stan::math::wiener_lpdf<false>(arg[0], arg[1], arg[2], arg[3],
-                                               arg[4], arg[5], precision);
-        continue;
+    double* gp = partials ? g : nullptr;
+    if (nargs == 8) {
+      const bool lpdf = kind == WienerKind::Lpdf;
+      if (arg[kSw] == 0 && arg[kSt0] == 0 && (lpdf || arg[kSv] == 0)) {
+        reduced += lpdf ? wiener5_lpdf_lane(arg, precision, active, gp)
+                   : kind == WienerKind::Lcdf
+                       ? wiener4_cdf_lane<false>(arg, precision, active, gp)
+                       : wiener4_cdf_lane<true>(arg, precision, active, gp);
+      } else {
+        rest += lpdf ? wiener7_lpdf_lane(arg, precision, active, gp)
+                : kind == WienerKind::Lcdf
+                    ? wiener7_cdf_lane<false>(arg, precision, active, gp)
+                    : wiener7_cdf_lane<true>(arg, precision, active, gp);
       }
-      using stan::math::var;
-      stan::math::nested_rev_autodiff nested;
-      var v[6];
-      for (int k = 0; k < 6; ++k) v[k] = arg[k];
-      var out = stan::math::wiener_lpdf<false>(v[0], v[1], v[2], v[3], v[4],
-                                               v[5], precision);
-      stan::math::grad(out.vi_);
-      for (int k = 0; k < 6; ++k) g[k] = (active >> k) & 1u ? v[k].adj() : 0.0;
-      five += out.val();
     } else {
-      seven += wiener::wiener7_lpdf_lane(arg, precision, active,
-                                         partials ? g : nullptr);
+      rest += nargs == 6 ? wiener5_lpdf_lane(arg, precision, active, gp)
+              : kind == WienerKind::Lcdf
+                  ? wiener4_cdf_lane<false>(arg, precision, active, gp)
+                  : wiener4_cdf_lane<true>(arg, precision, active, gp);
     }
     if (partials)
-      for (int k = 0; k < 8; ++k) partials[k * lanes + i] = g[k];
+      for (int k = 0; k < nargs; ++k) partials[k * lanes + i] = g[k];
   }
-  *value = five + seven;
-  return true;
+  return nargs == 8 ? reduced + rest : rest;
 }
 void wiener_packed_fwd(KernelCtx& ctx) {
   const int64_t lanes = ctx.idata[1];
@@ -385,11 +405,7 @@ void wiener_packed_fwd(KernelCtx& ctx) {
   // still evaluated so that Stan's argument checks run.
   const bool drop = propto && active == 0;
   if (drop) partials = nullptr;
-  double value;
-  const bool seven = ctx.idata[0] == 8 &&
-                     static_cast<WienerKind>(ctx.idata[4]) == WienerKind::Lpdf;
-  if (!seven || !wiener7_packed_double(ctx, partials, &value))
-    value = wiener_packed_eval(ctx, partials);
+  const double value = wiener_packed_eval(ctx, partials);
   ctx.out.data[0] = drop ? 0.0 : value;
 }
 void wiener_packed_bwd(KernelCtx& ctx) {
