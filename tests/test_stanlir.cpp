@@ -3517,6 +3517,146 @@ void test_const_trip_loops() {
   }
 }
 
+// Chunk-reduce block loops whose sums run in registers (the C++ JIT's
+// chunk_run): an indexed adjoint into a parameter vector (scattered in the
+// loop when no lane can fail, after the chunk commit otherwise), up to
+// three scalar shadows next to the target (16 accumulators at W = 2), a
+// Select,
+// and a Reject that fires inside a block. A chunk whose combine overflows
+// commits lane by lane and must not scatter twice; a failing lane replays
+// its block from the first lane. Each JIT must give the interpreter's bits.
+void test_block_chunk_in_registers() {
+  constexpr int N = 256;
+  const double big = 0.75 * std::numeric_limits<double>::max();
+  for (const bool guard : {false, true}) {
+    auto M = make(
+        [&](Builder& b) {
+          const ValueId theta = b.param(Type::scalar());
+          const ValueId phi = b.param(Type::scalar());
+          const ValueId psi = b.param(Type::scalar());
+          const ValueId lim = b.param(Type::scalar());
+          const ValueId x = b.param(Type::vec(N));
+          b.for_loop(
+              b.constant_i32(0), b.constant_i32(N - 1), {},
+              [&](ValueId iv, const std::vector<ValueId>&) {
+                const ValueId xi = b.extract(x, {iv});
+                if (guard) {
+                  const ValueId i1 =
+                      b.binary(BinaryOp::Add, b.cast(CastOp::ToF64, iv),
+                               b.constant(1.0));
+                  b.if_else(
+                      b.cmp(CmpOp::Gt, i1, lim),
+                      [&] {
+                        b.reject("chunk reject", {xi});
+                        return std::vector<ValueId>{};
+                      },
+                      [&] { return std::vector<ValueId>{}; });
+                }
+                const ValueId low = b.cmp(CmpOp::Lt, xi, b.constant(2.0));
+                // With the guard, its invariants leave room for one shadow
+                // fewer (12 accumulators).
+                const ValueId d =
+                    b.binary(BinaryOp::Sub, xi, guard ? b.constant(0.5) : psi);
+                b.target_add(b.binary(
+                    BinaryOp::Add,
+                    b.select(low, b.binary(BinaryOp::Mul, xi, theta), phi),
+                    b.binary(BinaryOp::Mul, d, d)));
+                return std::vector<ValueId>{};
+              });
+          Module& m = b.module();
+          for (OpId oi : m.region(m.functions.back().body).ops)
+            if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+        },
+        [] {
+          AdOptions o;
+          o.joint = true;
+          return o;
+        }());
+    bool chunk = false;
+    for (OpId oi : M->m.region(M->m.functions[M->ad.fwdbwd_fn].body).ops)
+      chunk |= M->m.op(oi).kind == OpKind::For &&
+               (M->m.op(oi).law & kForChunkReduce) != 0;
+    const std::string tag =
+        std::string("chunk_regs guard=") + (guard ? "1" : "0");
+    expect_true(tag + " is a chunk-reduce block loop", chunk);
+
+    // Point: theta, phi, psi, lim, then x. Pattern 0 is finite; pattern 1
+    // overflows the first accumulator of chunk 1 (lanes 64 and 72) and the
+    // second (65 and 73), while the lane order cancels to a finite sum.
+    const auto point = [&](int pattern, double limit) {
+      std::vector<double> pt{1.25, -0.5, 0.375, limit};
+      for (int k = 0; k < N; ++k) pt.push_back(0.3 + 0.25 * (k % 9));
+      if (pattern == 1) {
+        pt[4 + 64] = big;
+        pt[4 + 65] = -big;
+        pt[4 + 72] = big;
+        pt[4 + 73] = -big;
+      }
+      return pt;
+    };
+    struct Case {
+      std::string name;
+      std::vector<double> pt;
+      bool fails;
+    };
+    std::vector<Case> cases{{"finite", point(0, 1e9), false},
+                            {"overflow", point(1, 1e9), false}};
+    if (guard)
+      for (const double at : {63.5, 100.5, 200.5})
+        cases.push_back(
+            {"reject after " + std::to_string((int)at), point(0, at), true});
+    for (const Case& c : cases) {
+      const std::string ct = tag + " " + c.name;
+      const auto grad = [&](InterpRunner& r, double* lp) {
+        std::vector<double> g(c.pt.size());
+        *lp = r.gradient(c.pt.data(), 1.0, g.data());
+        return g;
+      };
+      auto r_i = runner(*M);
+      double lp_i = 0;
+      std::vector<double> g_i;
+      if (c.fails) {
+        expect_true(ct + " interp throws",
+                    throws<std::domain_error>([&] { grad(*r_i, &lp_i); },
+                                              "chunk reject"));
+        lp_i = r_i->frame().lp;
+      } else {
+        g_i = grad(*r_i, &lp_i);
+      }
+      if (!jit_available()) continue;
+      for (const bool cpp : {false, true}) {
+        const std::string who = ct + (cpp ? " cpp_jit" : " jit");
+        JitPolicy pol;
+        pol.mode = JitMode::Force;
+        pol.cpp_jit = cpp;
+        JitEntries e;
+        e.fwd = M->ad.fwdbwd_fn;
+        auto code = JitRunner::compile(M->m, e, pol, who);
+        expect_true(who + " compiles", code && code->compiled());
+        if (!code || !code->compiled()) continue;
+        expect_true(who + " runs native", code->runs_native(e.fwd));
+        auto r_j = runner(*M);
+        r_j->set_jit(code);
+        double lp_j = 0;
+        if (c.fails) {
+          expect_true(who + " throws",
+                      throws<std::domain_error>([&] { grad(*r_j, &lp_j); },
+                                                "chunk reject"));
+          expect_true(who + " lp at the reject",
+                      same_bits(r_j->frame().lp, lp_i));
+          continue;
+        }
+        const std::vector<double> g_j = grad(*r_j, &lp_j);
+        expect_true(who + " lp", same_bits(lp_j, lp_i));
+        bool same = g_j.size() == g_i.size();
+        for (size_t k = 0; same && k < g_i.size(); ++k)
+          same = same_bits(g_j[k], g_i[k]);
+        expect_true(who + " gradient", same);
+      }
+    }
+  }
+}
+
 // The second review of the FOR_BLOCK SIMD schedules: the interpreter and the
 // JIT must make the same block-math choice and keep the scalar loop's tape.
 void test_block_simd_parity() {
@@ -8629,6 +8769,7 @@ int main() {
       {"deferred_adj_zero_and_overwrite", test_deferred_adj_zero_and_overwrite},
       {"block_for_fail_lane", test_block_for_fail_lane},
       {"const_trip_loops", test_const_trip_loops},
+      {"block_chunk_in_registers", test_block_chunk_in_registers},
       {"block_simd_parity", test_block_simd_parity},
       {"block_lane_call_unary", test_block_lane_call_unary},
       {"block_lane_call_binary", test_block_lane_call_binary},
