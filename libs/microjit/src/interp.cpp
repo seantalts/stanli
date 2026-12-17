@@ -213,6 +213,12 @@ bool interp(const Function& fn, int W, const uint64_t* args, uint64_t* ret,
         case Op::Ret:
           if (ret) *ret = in.a != kNone ? v[in.a].l[0] : 0;
           return true;
+        case Op::TrapIf:
+          if ((uint32_t)v[in.a].l[0] == 0) break;
+          if (ret)
+            *ret = fn.sig.ret == Type::I32 ? sem::i32(in.b)
+                                           : (uint64_t)(int64_t)(int32_t)in.b;
+          return true;
         case Op::Param:
         case Op::NumOps:
           return fail("bad instruction");

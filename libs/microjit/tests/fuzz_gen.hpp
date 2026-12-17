@@ -609,9 +609,39 @@ class FuzzGen {
         diamond(depth);
       else if (depth < 3 && k < 15)
         loop(depth, r_.coin(50));
+      else if (k < 19 && int_ret())
+        trap();
       else
         op();
     }
+  }
+  bool int_ret() const {
+    const Type t = b_.fn().sig.ret;
+    return t == Type::I32 || t == Type::I64;
+  }
+  // A cold exit, often on a compare that only it reads (which the backends
+  // fuse into the branch), sometimes on one that later ops read as well.
+  void trap() {
+    --budget_;
+    Value c;
+    switch (r_.below(4)) {
+      case 0:
+        c = b_.cmp((Cond)r_.below(10), pick(Type::I64), pick(Type::I64));
+        break;
+      case 1:
+        c = b_.cmp(fcond(), pick(Type::F64), pick(Type::F64));
+        break;
+      case 2:
+        c = b_.cmp((Cond)r_.below(10), pick(Type::I32), pick(Type::I32));
+        break;
+      default:
+        c = pick(Type::I32);
+        break;
+    }
+    if (r_.coin(20)) push(c);
+    const int32_t code =
+        r_.coin(50) ? (int32_t)r_.below(4) : (int32_t)(uint32_t)r_.next();
+    b_.trap_if(c, code);
   }
   std::vector<Type> merge_types() {
     std::vector<Type> ts;

@@ -63,6 +63,7 @@ class X64Emitter final : public Emitter {
   void epilogue() override;
   int32_t incoming_base() const override { return 16; }
 
+  void load_imm(int r, uint64_t v) override { as_.mov_ri(r, v); }
   int label() override { return as_.label(); }
   void bind(int l) override { as_.bind(l); }
   void jump(int l) override { as_.jmp(l); }
@@ -787,8 +788,10 @@ void X64Emitter::inst(uint32_t id) {
     case Op::I32ToF64:
     case Op::I64ToF64: {
       const int a = G(in.a, 0), d = D(id, 1);
-      if (!t_.vex)
-        as_.sse(P_66, M_0F, 0x57, d, -1, d, nullptr);  // break the dependency
+      // cvtsi2sd merges into d's upper lane, so it waits for d's last
+      // writer. Zeroing d first (an idiom with no latency) breaks that
+      // dependency, which a loop otherwise carries from one trip to the next.
+      as_.sse(P_66, M_0F, 0x57, d, d, d, nullptr);  // xorpd d, d
       as_.sse(P_F2, M_0F, 0x2A, d, d, a, nullptr, false, in.op == Op::I64ToF64);
       return W(id, d);
     }

@@ -460,6 +460,11 @@ void Opt::dce() {
     for (uint32_t id : fn_.blocks[b].insts) {
       const Op op = fn_.insts[id].op;
       if (op == Op::Store || op == Op::Call || is_terminator(op)) mark(id);
+      // A TrapIf whose condition is the constant 0 never exits.
+      if (op == Op::TrapIf) {
+        const uint32_t c = fn_.insts[id].a;
+        if (!(fn_.insts[c].op == Op::ConstI32 && fn_.insts[c].a == 0)) mark(id);
+      }
     }
   while (!work.empty()) {
     const uint32_t id = work.back();

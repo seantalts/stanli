@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace microjit {
@@ -40,7 +41,7 @@ class Asm {
   std::vector<uint32_t> w;
   std::string err;
   bool far = false;         // see bcond
-  bool far_needed = false;  // finish() found a conditional branch too far
+  bool far_needed = false;  // finish() found a branch or literal too far
   static constexpr uint32_t kSkip = 2u << 5;  // imm19 of +8 bytes
 
   void fail(const char* why) {
@@ -75,6 +76,25 @@ class Asm {
           return fail("conditional branch out of range (+-1 MB)"), false;
         }
         x |= (uint32_t)(d & 0x7FFFF) << 5;
+      }
+    }
+    // The literal pool: each distinct constant once, 8-byte aligned.
+    if (!lits_.empty()) {
+      if (w.size() & 1) put(0);  // never executed: code ends in ret or b
+      std::unordered_map<uint64_t, size_t> pool;
+      for (const auto& l : lits_) {
+        auto ins = pool.emplace(l.second, w.size());
+        if (ins.second) {
+          put((uint32_t)l.second);
+          put((uint32_t)(l.second >> 32));
+        }
+        const size_t at = ins.first->second;
+        const int64_t d = (int64_t)at - (int64_t)l.first;
+        if (d >= (1 << 18)) {
+          far_needed = true;
+          return fail("literal pool out of range (+-1 MB)"), false;
+        }
+        w[l.first] |= (uint32_t)(d & 0x7FFFF) << 5;
       }
     }
     return err.empty();
@@ -281,6 +301,29 @@ class Asm {
     put(0xA8C00000u | (uint32_t)((off / 8) & 0x7F) << 15 | (uint32_t)b << 10 |
         (uint32_t)n << 5 | (uint32_t)a);
   }
+  // stp/ldp of two x (fp: d) registers at [n + off]: a at off, b at off + 8
+  // (off a multiple of 8 in [-512, 504]).
+  void pair(bool fp, bool load, int a, int b, int n, int off) {
+    put((fp ? 0x6D000000u : 0xA9000000u) | (load ? 0x400000u : 0u) |
+        (uint32_t)((off / 8) & 0x7F) << 15 | (uint32_t)b << 10 |
+        (uint32_t)n << 5 | (uint32_t)a);
+  }
+  // d = the double with these bits, loaded pc-relative from a pool that
+  // finish() appends after the code (one instruction, no other register).
+  // With `far` (the pool may be out of ldr's +-1 MB reach), the constant
+  // sits inline, branched over.
+  void ldr_lit_d(int t, uint64_t bits) {
+    if (far) {
+      if (w.size() & 1) put(0xD503201Fu);        // nop: the literal 8-aligned
+      put(0x5C000000u | 2u << 5 | (uint32_t)t);  // ldr dT, [pc + 8]
+      put(0x14000003u);                          // b over the literal
+      put((uint32_t)bits);
+      put((uint32_t)(bits >> 32));
+      return;
+    }
+    lits_.push_back({w.size(), bits});
+    put(0x5C000000u | (uint32_t)t);
+  }
 
   // --- scalar FP (double) -------------------------------------------------
   void fadd(int d, int n, int m) { rrr(0x1E602800u, d, n, m); }
@@ -414,6 +457,7 @@ class Asm {
   };
   std::vector<int64_t> labels_;
   std::vector<Fix> fixes_;
+  std::vector<std::pair<size_t, uint64_t>> lits_;  // ldr_lit_d: (at, bits)
 };
 
 }  // namespace a64

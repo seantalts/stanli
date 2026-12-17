@@ -117,6 +117,8 @@ bool op_legal(Op op, Type t, Type src) {
     case Op::BrCond:
     case Op::Ret:
       return t == T::Void;
+    case Op::TrapIf:
+      return t == T::Void && src == T::I32;
     default:
       return false;
   }
@@ -391,6 +393,13 @@ void Builder::ret(Value v) {
   in.a = v.id;
   emit(in);
 }
+void Builder::trap_if(Value cond, int32_t code) {
+  Inst in;
+  in.op = Op::TrapIf;
+  in.a = cond.id;
+  in.b = (uint32_t)code;
+  emit(in);
+}
 
 // --- CFG --------------------------------------------------------------------
 
@@ -451,7 +460,11 @@ std::vector<uint32_t> dominators(const Function& fn,
     for (size_t i = 1; i < order.size(); ++i) {
       const uint32_t b = order[i];
       uint32_t nd = kNone;
-      for (uint32_t p : preds[b]) {
+      // Deepest predecessor first (preds is in rpo order): the running
+      // intersection then only climbs, so a block with thousands of
+      // predecessors along a chain costs linear time, not quadratic.
+      for (auto it = preds[b].rbegin(); it != preds[b].rend(); ++it) {
+        const uint32_t p = *it;
         if (idom[p] == kNone) continue;
         if (nd == kNone) {
           nd = p;
@@ -471,6 +484,35 @@ std::vector<uint32_t> dominators(const Function& fn,
     }
   }
   return idom;
+}
+
+DomOrder dom_order(const std::vector<uint32_t>& idom,
+                   const std::vector<uint32_t>& order) {
+  const size_t nb = idom.size();
+  DomOrder d;
+  d.pre.assign(nb, kNone);
+  d.post.assign(nb, kNone);
+  std::vector<std::vector<uint32_t>> kids(nb);
+  for (uint32_t b : order)
+    if (idom[b] != kNone && idom[b] != b) kids[idom[b]].push_back(b);
+  uint32_t n_pre = 0, n_post = 0;
+  std::vector<std::pair<uint32_t, size_t>> st;
+  if (!order.empty()) {
+    st.push_back({order[0], 0});
+    d.pre[order[0]] = n_pre++;
+  }
+  while (!st.empty()) {
+    auto& top = st.back();
+    if (top.second < kids[top.first].size()) {
+      const uint32_t c = kids[top.first][top.second++];
+      d.pre[c] = n_pre++;
+      st.push_back({c, 0});
+    } else {
+      d.post[top.first] = n_post++;
+      st.pop_back();
+    }
+  }
+  return d;
 }
 
 // --- verify -----------------------------------------------------------------
@@ -626,36 +668,10 @@ bool verify(const Function& fn, std::string* err) {
 
   const std::vector<uint32_t> order = rpo(fn);
   const std::vector<uint32_t> idom = dominators(fn, order);
-  // Preorder and postorder numbers of the dominator tree make each
-  // dominance test O(1); walking the idom chain made verify quadratic on
-  // long chains of diamonds.
-  std::vector<uint32_t> pre(nb, kNone), post(nb, kNone);
-  {
-    std::vector<std::vector<uint32_t>> kids(nb);
-    for (uint32_t b : order)
-      if (idom[b] != kNone && idom[b] != b) kids[idom[b]].push_back(b);
-    uint32_t n_pre = 0, n_post = 0;
-    std::vector<std::pair<uint32_t, size_t>> st;
-    if (!order.empty()) {
-      st.push_back({order[0], 0});
-      pre[order[0]] = n_pre++;
-    }
-    while (!st.empty()) {
-      auto& top = st.back();
-      if (top.second < kids[top.first].size()) {
-        const uint32_t c = kids[top.first][top.second++];
-        pre[c] = n_pre++;
-        st.push_back({c, 0});
-      } else {
-        post[top.first] = n_post++;
-        st.pop_back();
-      }
-    }
-  }
-  auto dominates = [&](uint32_t a, uint32_t b) {
-    return pre[a] != kNone && pre[b] != kNone && pre[a] <= pre[b] &&
-           post[b] <= post[a];
-  };
+  // Dominance tests in O(1); walking the idom chain made verify quadratic
+  // on long chains of diamonds.
+  const DomOrder dom = dom_order(idom, order);
+  auto dominates = [&](uint32_t a, uint32_t b) { return dom.dominates(a, b); };
   auto T = [&](uint32_t v) { return fn.insts[v].type; };
   for (uint32_t b : order) {
     const BlockData& bd = fn.blocks[b];
@@ -796,6 +812,12 @@ bool verify(const Function& fn, std::string* err) {
           }
           break;
         }
+        case Op::TrapIf:
+          if (T(in.a) != Type::I32) return fail(at() + "condition must be i32");
+          if (fn.sig.ret != Type::I32 && fn.sig.ret != Type::I64)
+            return fail(at() + "the function must return i32 or i64");
+          src = Type::I32;
+          break;
         case Op::Ret:
           if ((in.a == kNone) != (fn.sig.ret == Type::Void) ||
               (in.a != kNone && T(in.a) != fn.sig.ret))
@@ -908,6 +930,11 @@ std::string dump(const Function& fn) {
           }
           break;
         }
+        case Op::TrapIf:
+          s += " ";
+          val(in.a);
+          s += ", " + std::to_string((int32_t)in.b);
+          break;
         default: {
           if (in.op == Op::Cmp) {
             s += ".";

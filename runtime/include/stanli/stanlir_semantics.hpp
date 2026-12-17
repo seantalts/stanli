@@ -24,6 +24,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 namespace stanli {
@@ -443,6 +444,12 @@ STANLI_FOLD_OP inline double binary_value_of(double a, double b) {
   } else if constexpr (op == BinaryOp::LogDiffExp) {
     return stan::math::log_diff_exp(a, b);
   } else if constexpr (op == BinaryOp::MultiplyLog) {
+    // multiply_log(a, b) is a * log(b) (0 when both are 0). With a = +-0
+    // and 0 < b < inf, log(b) is finite, so the product is a signed zero:
+    // -a below 1 and a from 1 up. This gives the same bits without calling
+    // log.
+    if (a == 0.0 && b >= 0.0 && b < std::numeric_limits<double>::infinity())
+      return b == 0.0 ? 0.0 : (b < 1.0 ? -a : a);
     return stan::math::multiply_log(a, b);
   } else if constexpr (op == BinaryOp::Lbeta) {
     return stan::math::lbeta(a, b);

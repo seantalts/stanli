@@ -1,5 +1,6 @@
 // Compile-time microbenchmark: Stan-like log-density functions of about
-// 100, 500 and 2000 instructions, timed per phase (IR build, verify,
+// 100, 500 and 2000 instructions, and a chain of 5000 guards sharing one
+// failure block (5000 predecessors), timed per phase (IR build, verify,
 // optimize, register allocation, emission) for every target. Encoding
 // needs no particular host, so every target is measured everywhere.
 //
@@ -96,6 +97,27 @@ void stanlike(Function& fn, int lanes, int size) {
   b.ret(lp);
 }
 
+// lp(theta, data, n, grad): `size` guarded accumulation steps; every guard
+// branches to one shared failure block, as a log density's reject path.
+void guards(Function& fn, int lanes, int size) {
+  const Sig sig{Type::F64, {Type::I64, Type::I64, Type::I64, Type::I64}};
+  Builder b(fn, lanes, sig);
+  Value theta = b.arg(0);
+  Block fail = b.block({Type::F64, Type::I64});
+  b.set_cold(fail);
+  Value lp = b.cf64(0.0);
+  for (int i = 0; i < size; ++i) {
+    Value x = b.load(Type::F64, theta, 8 * (i % 32));
+    lp = b.fma(x, x, lp);
+    Block next = b.block();
+    b.br_cond(b.cmp(Cond::Ord, lp, lp), next, {}, fail, {lp, b.ci64(i)});
+    b.set_block(next);
+  }
+  b.ret(lp);
+  b.set_block(fail);
+  b.ret(b.add(b.param(fail, 0), b.i64_to_f64(b.param(fail, 1))));
+}
+
 size_t count_insts(const Function& fn) {
   size_t c = 0;
   for (const BlockData& bd : fn.blocks) c += bd.insts.size() + bd.params.size();
@@ -109,8 +131,12 @@ int main(int argc, char** argv) {
   struct Size {
     const char* name;
     int size;
+    void (*gen)(Function&, int, int);
   };
-  const Size sizes[] = {{"~100", 60}, {"~500", 330}, {"~2000", 1350}};
+  const Size sizes[] = {{"~100", 60, stanlike},
+                        {"~500", 330, stanlike},
+                        {"~2000", 1350, stanlike},
+                        {"5000 guards", 5000, guards}};
   // Tiers without FMA or rounding instructions call host C helpers for
   // those ops, so they compile only for the host's own instruction set.
   std::vector<Target> targets = {Target::a64_neon(Abi::AAPCS64),
@@ -126,6 +152,7 @@ int main(int argc, char** argv) {
   for (const Target& t : targets)
     for (const Size& s : sizes) {
       const int reps = quick           ? 3
+                       : s.size > 2000 ? 20
                        : s.size > 1000 ? 60
                        : s.size > 300  ? 200
                                        : 1000;
@@ -134,7 +161,7 @@ int main(int argc, char** argv) {
       for (int r = 0; r < reps; ++r) {
         const double t0 = now_us();
         Function fn;
-        stanlike(fn, t.lanes, s.size);
+        s.gen(fn, t.lanes, s.size);
         const double t1 = now_us();
         insts = count_insts(fn);
         Code code;

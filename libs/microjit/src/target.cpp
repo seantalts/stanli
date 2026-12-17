@@ -154,6 +154,7 @@ RegInfo reg_info(const Target& t) {
     r.callee_saved[1] = mask({8, 9, 10, 11, 12, 13, 14, 15});
     r.callee_saved_bytes[0] = 8;
     r.callee_saved_bytes[1] = 8;  // only d8-d15, never the full q register
+    r.any_f64_imm = true;         // a pc-relative load from the literal pool
     r.scratch[0][0] = 16;
     r.scratch[0][1] = 17;
     r.scratch[0][2] = 15;

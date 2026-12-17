@@ -793,13 +793,26 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
       return r;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    cppjit::Compiled c = cppjit::compile(m, want);
+    std::vector<AdjRange> zero;
+    if (jacobian) {
+      try {
+        const Function& fwd = m.functions[entries.fwd];
+        std::vector<ValueId> io = fwd.params;
+        io.insert(io.end(), fwd.results.begin(), fwd.results.end());
+        zero = touched_adjoint_ranges(m, entries.bwd, io);
+      } catch (const std::exception& e) {
+        finish(std::string("cppjit: error: ") + e.what());
+        return r;
+      }
+    }
+    cppjit::Compiled c = cppjit::compile(m, want, jacobian ? &zero : nullptr);
     if (!c.error.empty()) {
       finish("cppjit: " + c.error);
       return r;
     }
     for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k) I.entry_fn[k] = want[k];
     I.cpp = std::move(c.code);
+    I.jacobian = jacobian;
     I.code_bytes = c.stats.code_bytes;
     I.compile_ms = std::chrono::duration<double, std::milli>(
                        std::chrono::steady_clock::now() - t0)
@@ -1162,6 +1175,10 @@ JitDirect JitRunner::direct(uint32_t fwd, uint32_t bwd) const noexcept {
     d.cpp = true;
     d.fwd = f;
     d.bwd = b;
+    // The Jacobian entry belongs to the pair in entries FWD and BWD.
+    if (bwd != kNone && I.jacobian && fwd_entry == STANLI_JIT_ENTRY_FWD &&
+        bwd_entry == STANLI_JIT_ENTRY_BWD)
+      d.jac = cppjit::jacobian_fn(*e);
     return d;
   }
 #endif

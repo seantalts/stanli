@@ -27,6 +27,7 @@
 #include <microjit/ir.hpp>
 #include <microjit/target.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -59,7 +60,58 @@ struct Ent {
   bool dirty = false;    // memory does not hold v yet
   uint32_t val = kNone;  // the StanLIR value that put it (dead stores)
 };
-using Env = std::map<int64_t, Ent>;
+// Key -> Ent, sorted by key: a flat vector rather than a std::map, because
+// every branch copies the environment (hundreds of entries in big models)
+// and a copy is then one allocation. New keys come mostly in ascending
+// order, so most inserts append.
+class Env {
+ public:
+  using value_type = std::pair<int64_t, Ent>;
+  using iterator = std::vector<value_type>::iterator;
+  using const_iterator = std::vector<value_type>::const_iterator;
+  iterator begin() { return v_.begin(); }
+  iterator end() { return v_.end(); }
+  const_iterator begin() const { return v_.begin(); }
+  const_iterator end() const { return v_.end(); }
+  size_t size() const { return v_.size(); }
+  bool empty() const { return v_.empty(); }
+  void clear() { v_.clear(); }
+  iterator lower_bound(int64_t k) {
+    return std::lower_bound(
+        v_.begin(), v_.end(), k,
+        [](const value_type& e, int64_t key) { return e.first < key; });
+  }
+  iterator find(int64_t k) {
+    const iterator it = lower_bound(k);
+    return it != v_.end() && it->first == k ? it : v_.end();
+  }
+  const_iterator lower_bound(int64_t k) const {
+    return std::lower_bound(
+        v_.begin(), v_.end(), k,
+        [](const value_type& e, int64_t key) { return e.first < key; });
+  }
+  const_iterator find(int64_t k) const {
+    const const_iterator it = lower_bound(k);
+    return it != v_.end() && it->first == k ? it : v_.end();
+  }
+  size_t count(int64_t k) const { return find(k) != v_.end() ? 1 : 0; }
+  Ent& operator[](int64_t k) {
+    if (v_.empty() || v_.back().first < k) {
+      v_.emplace_back(k, Ent{});
+      return v_.back().second;
+    }
+    const iterator it = lower_bound(k);
+    if (it->first == k) return it->second;
+    return v_.insert(it, value_type(k, Ent{}))->second;
+  }
+  // Appends (k, e); k is above every key present.
+  void append(int64_t k, const Ent& e) { v_.emplace_back(k, e); }
+  iterator erase(iterator it) { return v_.erase(it); }
+  iterator erase(iterator a, iterator b) { return v_.erase(a, b); }
+
+ private:
+  std::vector<value_type> v_;
+};
 // The most keys the environment holds between ops (see emit_region).
 constexpr size_t kEnvCap = 4096;
 
@@ -119,8 +171,7 @@ class Emitter {
 
   // --- the builder ----------------------------------------------------------
   mj::Builder* b_ = nullptr;
-  mj::Value F_, V_, A_;  // IrFrame*, vals, adj
-  mj::Block fail_blk_;
+  mj::Value F_, V_, A_;   // IrFrame*, vals, adj
   mj::Value outer_comp_;  // the caller's lp_comp
   bool open_ = true;      // the current block has no terminator yet
   mj::Builder& b() { return *b_; }
@@ -193,7 +244,17 @@ class Emitter {
                       const std::vector<mj::Value>& args);
   // Branches to the failure exit when rc is nonzero.
   void check_rc(mj::Value rc);
-  void fallback(OpId oi, const Op& op, int depth, bool count = true);
+  // Fails (status 1) when the i32 cond is nonzero; fail_now() always does
+  // and ends the block.
+  void fail_if(mj::Value cond);
+  void fail_now();
+  // The VM's helper for one op. `narrow` (a cold slow path): store only the
+  // frame fields and the op's own inputs and outputs, which are all that
+  // the helper of an op without regions reads or partly writes. When the
+  // helper fails, nothing reads vals again (see build()); when it succeeds,
+  // the values that stay cached are still right.
+  void fallback(OpId oi, const Op& op, int depth, bool count = true,
+                bool narrow = false);
   std::map<std::string, int> fb_kinds_;
 
   // --- control flow ---------------------------------------------------------
@@ -287,15 +348,27 @@ class Emitter {
   mj::Block branch_cold(mj::Value bad);
   // Emits the fast path; a slow path runs the op through the interpreter,
   // which raises the op's error (or, should it succeed, writes the op's
-  // outputs, which the join then reads back).
+  // outputs, which the join then reads back). With `raises`, the fast path
+  // takes every input that the interpreter accepts (index_of is exactly
+  // checked_index), so the slow path always fails: it exits, and the fast
+  // path continues without a join. FORCE_SLOW keeps the join.
   void with_slow_path(OpId oi, const Op& op, int depth,
-                      const std::function<void(mj::Block slow)>& fast);
+                      const std::function<void(mj::Block slow)>& fast,
+                      bool raises = false);
 
   // Compensated addition (fold_add in stanlir_block_prog.hpp): returns the
   // new (c, e) for c + x.
   void fold_add(mj::Value& c, mj::Value& e, mj::Value x);
   // Adjoint cells (memory only; the adjoint array is not in the env).
   mj::Value adj_addr(int64_t byte_off);
+  // Element idx + elem of the f64 array at root (V_ or A_), as the base and
+  // index of a load_idx/store_idx with scale 3. On x86-64 the offset goes
+  // into the index: a pointer root + 8 * elem would be one value for the
+  // whole function after GVN, and with 16 general registers it spills.
+  struct ElemAddr {
+    mj::Value base, idx;
+  };
+  ElemAddr elem_addr(mj::Value root, int64_t elem, mj::Value idx);
   mj::Value load_adj(int64_t byte_off);
   void store_adj(int64_t byte_off, mj::Value x);
   void acc_adj(int64_t byte_off, mj::Value x, bool overwrite, bool neg);
@@ -329,6 +402,8 @@ class Emitter {
   bool region_has_loop(RegionId r) const;
   // The i32 truth of scalar v: a Cmp's own result when known, else v != 0.
   mj::Value truth(ValueId v);
+  // v != 0 as an i32 that is 0 or 1 (NaN is true).
+  mj::Value truth01(ValueId v);
   // a*b + c as the VM computes a contracted multiply-add (contracted_fma):
   // one rounding where the host fuses, two where it cannot.
   mj::Value contracted(mj::Value a, mj::Value b, mj::Value c);
@@ -337,6 +412,7 @@ class Emitter {
   int64_t native_limit_ = -1, native_count_ = 0;
   bool no_block_ = false, list_ops_ = false, why_ = false;
   bool count_fb_ = false;
+  bool force_slow_ = false;  // every with_slow_path takes its slow arm
 };
 
 }  // namespace cppjit

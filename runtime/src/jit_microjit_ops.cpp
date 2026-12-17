@@ -351,8 +351,8 @@ bool Emitter::lower_binary(const Op& op) {
     case BinaryOp::And:
     case BinaryOp::Or: {
       if (n != 1) return false;
-      const Value x = b().cmp(Cond::Ne, get(in(op, 0)), cf(0.0));
-      const Value z = b().cmp(Cond::Ne, get(in(op, 1)), cf(0.0));
+      // truth() reuses the i32 of an operand that is an exact 0 or 1 int.
+      const Value x = truth01(in(op, 0)), z = truth01(in(op, 1));
       const Value w = bop == BinaryOp::And ? b().band(x, z) : b().bor(x, z);
       put(out(op), 0, b().i32_to_f64(w), w, true);
       return true;
@@ -449,27 +449,49 @@ Value Emitter::index_of(ValueId v, int64_t size, mj::Block slow) {
 }
 
 void Emitter::with_slow_path(OpId oi, const Op& op, int depth,
-                             const std::function<void(mj::Block)>& fast) {
+                             const std::function<void(mj::Block)>& fast,
+                             bool raises) {
   const mj::Block slow = block({}, true);
-  const Env before = env_;
+  Env before = env_;
+  if (raises && !force_slow_) {
+    fast(slow);
+    const mj::Block cont = b().current();
+    Env fast_env = std::move(env_);
+    b().set_block(slow);
+    env_ = std::move(before);
+    fallback(oi, op, depth, false, true);
+    fail_now();
+    b().set_block(cont);
+    env_ = std::move(fast_env);
+    return;
+  }
+  if (force_slow_) {
+    // A flag read at run time, so that the optimizer keeps the fast arm.
+    static const int32_t kTrue = 1;
+    const Value f = b().load(Type::I32, ptr(&kTrue), 0);
+    const mj::Block cont = block();
+    b().br_cond(b().cmp(Cond::Ne, f, ci32(0)), slow, {}, cont, {});
+    b().set_block(cont);
+  }
   fast(slow);
   std::vector<Arm> arms;
-  arms.push_back(Arm{b().current(), env_});
+  arms.reserve(2);  // fast_env below refers into arms[0]
+  arms.push_back(Arm{b().current(), std::move(env_)});
   // The slow path: the interpreter raises the op's error. Should it succeed
   // after all, its outputs are in memory. The slow arm reads back those
   // that the fast arm holds, so that the join passes them as parameters
   // and the fast path need not store and reload them.
-  const Env fast_env = env_;
+  const Env& fast_env = arms[0].env;
   b().set_block(slow);
-  env_ = before;
-  fallback(oi, op, depth, false);
+  env_ = std::move(before);
+  fallback(oi, op, depth, false, true);
   if (op.n_regions == 0)
     for (int k = 0; k < op.n_out; ++k) {
       const ValueId y = out(op, k);
       for (int64_t j = 0; j < L(y); ++j)
         if (fast_env.count(voff(y) + j)) get(y, j);
     }
-  arms.push_back(Arm{b().current(), env_});
+  arms.push_back(Arm{b().current(), std::move(env_)});
   join(std::move(arms));
 }
 
@@ -487,16 +509,19 @@ bool Emitter::lower_extract(OpId oi, const Op& op, int depth) {
   if (const Value ctr = iv_in_range(in(op, 1), size); ctr.valid()) {
     // A deferred value stored inside x would be read stale.
     flush_range(voff(x), voff(x) + size);
-    const Value base = b().add(V_, ci(voff(x) * 8));
-    put(out(op), 0, b().load_idx(Type::F64, base, ctr, 3));
+    const ElemAddr a = elem_addr(V_, voff(x), ctr);
+    put(out(op), 0, b().load_idx(Type::F64, a.base, a.idx, 3));
     return true;
   }
   flush_range(voff(x), voff(x) + size);
-  with_slow_path(oi, op, depth, [&](mj::Block slow) {
-    const Value idx = index_of(in(op, 1), size, slow);
-    const Value base = b().add(V_, ci(voff(x) * 8));
-    put(out(op), 0, b().load_idx(Type::F64, base, idx, 3));
-  });
+  with_slow_path(
+      oi, op, depth,
+      [&](mj::Block slow) {
+        const Value idx = index_of(in(op, 1), size, slow);
+        const ElemAddr a = elem_addr(V_, voff(x), idx);
+        put(out(op), 0, b().load_idx(Type::F64, a.base, a.idx, 3));
+      },
+      true);
   return true;
 }
 
@@ -542,33 +567,37 @@ bool Emitter::lower_insert(OpId oi, const Op& op, int depth) {
     const Value rv = get(v);
     flush_range(voff(y), voff(y) + size);
     forget_range(voff(y), voff(y) + size);
-    const Value base = b().add(V_, ci(voff(y) * 8));
-    b().store_idx(rv, base, ctr, 3);
+    const ElemAddr a = elem_addr(V_, voff(y), ctr);
+    b().store_idx(rv, a.base, a.idx, 3);
     return true;
   }
   flush_range(voff(x), voff(x) + size);
   flush_range(voff(y), voff(y) + size);
-  with_slow_path(oi, op, depth, [&](mj::Block slow) {
-    const Value at = index_of(idx, size, slow);
-    const Value rv = get(v);
-    if (voff(y) != voff(x)) {
-      if (size <= kMaxUnroll) {
-        for (int64_t k = 0; k < size; ++k) {
-          const Value e = b().load(Type::F64, V_, (int32_t)((voff(x) + k) * 8));
-          b().store(e, V_, (int32_t)((voff(y) + k) * 8));
+  with_slow_path(
+      oi, op, depth,
+      [&](mj::Block slow) {
+        const Value at = index_of(idx, size, slow);
+        const Value rv = get(v);
+        if (voff(y) != voff(x)) {
+          if (size <= kMaxUnroll) {
+            for (int64_t k = 0; k < size; ++k) {
+              const Value e =
+                  b().load(Type::F64, V_, (int32_t)((voff(x) + k) * 8));
+              b().store(e, V_, (int32_t)((voff(y) + k) * 8));
+            }
+          } else {
+            const Value d = b().add(V_, ci(voff(y) * 8));
+            const Value s = b().add(V_, ci(voff(x) * 8));
+            call_pure((const void*)&h_copy,
+                      Sig{Type::Void, {Type::I64, Type::I64, Type::I64}},
+                      {d, s, ci(size)});
+          }
         }
-      } else {
-        const Value d = b().add(V_, ci(voff(y) * 8));
-        const Value s = b().add(V_, ci(voff(x) * 8));
-        call_pure((const void*)&h_copy,
-                  Sig{Type::Void, {Type::I64, Type::I64, Type::I64}},
-                  {d, s, ci(size)});
-      }
-    }
-    forget_range(voff(y), voff(y) + size);
-    const Value base = b().add(V_, ci(voff(y) * 8));
-    b().store_idx(rv, base, at, 3);
-  });
+        forget_range(voff(y), voff(y) + size);
+        const ElemAddr a = elem_addr(V_, voff(y), at);
+        b().store_idx(rv, a.base, a.idx, 3);
+      },
+      true);
   return true;
 }
 
@@ -607,6 +636,12 @@ void Emitter::fold_add(Value& c, Value& e, Value x) {
 }
 
 Value Emitter::adj_addr(int64_t byte_off) { return b().add(A_, ci(byte_off)); }
+
+Emitter::ElemAddr Emitter::elem_addr(Value root, int64_t elem, Value idx) {
+  if (elem == 0) return {root, idx};
+  if (target_.isa == mj::Isa::X64) return {root, b().add(idx, ci(elem))};
+  return {b().add(root, ci(elem * 8)), idx};
+}
 
 Value Emitter::load_adj(int64_t byte_off) {
   if (last_adj_.off == byte_off && last_adj_.seq + 1 >= op_seq_ &&
@@ -836,6 +871,23 @@ bool Emitter::lower_adj_accum(const Op& op) {
         if (cb >= 0) acc_adj(cb, pb, ow, bop == BinaryOp::Sub);
         return true;
       }
+      if (bop == BinaryOp::MultiplyLog) {
+        // lmultiply_rule: da = t log(b), db = t a / b. The rule adds each to
+        // -0.0, which changes nothing; an overwritten cell starts at 0.0.
+        const Value t = get(s), rb = get(vb);
+        const auto into = [&](int64_t c, Value x) {
+          if (ow)
+            store_adj(c, b().add(cf(0.0), x));
+          else
+            acc_adj(c, x, false, false);
+        };
+        if (ca >= 0)
+          into(ca, b().mul(t, call_pure((const void*)pure_unary(
+                                            (uint16_t)UnaryOp::Log, 0),
+                                        kSigUnary, {rb})));
+        if (cb >= 0) into(cb, b().div(b().mul(t, get(va)), rb));
+        return true;
+      }
       auto rule = std::make_unique<BinRule>();
       *rule = BinRule{ca >= 0 ? ca / 8 : -1,
                       cb >= 0 ? cb / 8 : -1,
@@ -896,18 +948,19 @@ bool Emitter::lower_adj_indexed(OpId oi, const Op& op, int depth) {
     }
     const auto indexed = [&](Value idx) {
       const Value x = get(in(op, 1));
-      const Value base = adj_addr(coff(d) * 8);
-      const Value old = b().load_idx(Type::F64, base, idx, 3);
-      b().store_idx(b().add(old, x), base, idx, 3);
+      const ElemAddr a = elem_addr(A_, coff(d), idx);
+      const Value old = b().load_idx(Type::F64, a.base, a.idx, 3);
+      b().store_idx(b().add(old, x), a.base, a.idx, 3);
       last_adj_ = LastAdj{};
     };
     if (const Value ctr = iv_in_range(in(op, 2), size); ctr.valid()) {
       indexed(ctr);
       return true;
     }
-    with_slow_path(oi, op, depth, [&](mj::Block slow) {
-      indexed(index_of(in(op, 2), size, slow));
-    });
+    with_slow_path(
+        oi, op, depth,
+        [&](mj::Block slow) { indexed(index_of(in(op, 2), size, slow)); },
+        true);
     return true;
   }
   // cv[0] += cx[at]; cx[at] = 0 (flat_index with one scalar index)
@@ -926,15 +979,18 @@ bool Emitter::lower_adj_indexed(OpId oi, const Op& op, int depth) {
     last_adj_ = LastAdj{};
     return true;
   }
-  with_slow_path(oi, op, depth, [&](mj::Block slow) {
-    const Value at = index_of(in(op, 2), size, slow);
-    const Value base = adj_addr(coff(xp) * 8);
-    const Value cx = b().load_idx(Type::F64, base, at, 3);
-    const Value cv = b().add(load_adj(coff(d) * 8), cx);
-    store_adj(coff(d) * 8, cv);
-    b().store_idx(cf(0.0), base, at, 3);  // cx[at] = +0.0
-    last_adj_ = LastAdj{};
-  });
+  with_slow_path(
+      oi, op, depth,
+      [&](mj::Block slow) {
+        const Value at = index_of(in(op, 2), size, slow);
+        const ElemAddr a = elem_addr(A_, coff(xp), at);
+        const Value cx = b().load_idx(Type::F64, a.base, a.idx, 3);
+        const Value cv = b().add(load_adj(coff(d) * 8), cx);
+        store_adj(coff(d) * 8, cv);
+        b().store_idx(cf(0.0), a.base, a.idx, 3);  // cx[at] = +0.0
+        last_adj_ = LastAdj{};
+      },
+      true);
   return true;
 }
 
@@ -942,10 +998,16 @@ bool Emitter::lower_adj_indexed(OpId oi, const Op& op, int depth) {
 // The f64 tape
 // ---------------------------------------------------------------------------
 
+// Past kTapeInline elements a push or pop goes through memory: a long
+// value is one h_copy, and a pop writes its scalars to their slots rather
+// than to the environment, which would otherwise hold hundreds of them.
+constexpr int64_t kTapeInline = 64;
+
 bool Emitter::lower_push_f64(const Op& op) {
   int64_t total = 0;
   for (int k = 0; k < op.n_in; ++k) total += L(in(op, k));
-  if (total > 64) return false;
+  if (total >= (1ll << 28)) return false;
+  const bool big = total > kTapeInline;
   // top + total > cap: grow, in a cold block.
   const Value top = getk(kKeyTapeTop);
   const Value cap = b().load(Type::I64, F_, (int32_t)fo_.tape_f64_cap);
@@ -968,8 +1030,17 @@ bool Emitter::lower_push_f64(const Op& op) {
   const Value t = getk(kKeyTapeTop);
   const Value at = b().add(base, b().shl(t, ci(3)));
   int64_t pos = 0;
+  const Sig copy_sig{Type::Void, {Type::I64, Type::I64, Type::I64}};
   for (int k = 0; k < op.n_in; ++k) {
     const ValueId v = in(op, k);
+    if (big && L(v) > kMaxUnroll) {
+      flush_range(voff(v), voff(v) + L(v));
+      call_pure(
+          (const void*)&h_copy, copy_sig,
+          {b().add(at, ci(pos * 8)), b().add(V_, ci(voff(v) * 8)), ci(L(v))});
+      pos += L(v);
+      continue;
+    }
     for (int64_t j = 0; j < L(v); ++j, ++pos)
       b().store(get(v, j), at, (int32_t)(pos * 8));
   }
@@ -981,7 +1052,8 @@ bool Emitter::lower_pop_f64(OpId oi, const Op& op, int depth) {
   const bool read = op.kind == OpKind::TapeReadF64;
   int64_t total = 0;
   for (int k = 0; k < op.n_out; ++k) total += L(out(op, k));
-  if (total > 64 || total < 1) return false;
+  if (total >= (1ll << 28) || total < 1) return false;
+  const bool big = total > kTapeInline;
   const int64_t key = read ? kKeyTapeCur : kKeyTapeTop;
   with_slow_path(oi, op, depth, [&](mj::Block slow) {
     const Value pos = getk(key);
@@ -994,8 +1066,25 @@ bool Emitter::lower_pop_f64(OpId oi, const Op& op, int depth) {
     int64_t p = 0;
     for (int k = 0; k < op.n_out; ++k) {
       const ValueId y = out(op, k);
+      if (!big) {
+        for (int64_t j = 0; j < L(y); ++j, ++p)
+          put(y, j, b().load(Type::F64, at, (int32_t)(p * 8)));
+        continue;
+      }
+      forget_value(y);  // overwritten in memory below
+      if (L(y) > kMaxUnroll) {
+        call_pure(
+            (const void*)&h_copy,
+            Sig{Type::Void, {Type::I64, Type::I64, Type::I64}},
+            {b().add(V_, ci(voff(y) * 8)), b().add(at, ci(p * 8)), ci(L(y))});
+        p += L(y);
+        continue;
+      }
+      // y's slots may lie past the 32-bit displacement: address from y.
+      const Value dst = b().add(V_, ci(voff(y) * 8));
       for (int64_t j = 0; j < L(y); ++j, ++p)
-        put(y, j, b().load(Type::F64, at, (int32_t)(p * 8)));
+        b().store(b().load(Type::F64, at, (int32_t)(p * 8)), dst,
+                  (int32_t)(j * 8));
     }
   });
   return true;

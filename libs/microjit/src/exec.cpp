@@ -24,10 +24,12 @@
 
 namespace microjit {
 
-namespace {
+namespace detail {
 std::atomic<uint64_t> g_epoch{1};
+}
+namespace {
 #ifdef MICROJIT_POSIX
-void bump_epoch() { g_epoch.fetch_add(1, std::memory_order_relaxed); }
+void bump_epoch() { detail::g_epoch.fetch_add(1, std::memory_order_relaxed); }
 #endif
 }  // namespace
 
@@ -38,7 +40,7 @@ uint64_t fork_epoch() noexcept {
   // a mapping that it inherited.
   std::call_once(once, [] { pthread_atfork(nullptr, nullptr, &bump_epoch); });
 #endif
-  return g_epoch.load(std::memory_order_relaxed);
+  return epoch_now();
 }
 
 bool install(const Code& code, ExecMem& out, std::string* err) {

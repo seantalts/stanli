@@ -916,6 +916,160 @@ void test_far_branches() {
           });
 }
 
+// f64 constants that no fmov/xor builds: many distinct ones and repeats,
+// all live at once (more than the registers, so the allocator must
+// rematerialize them), and one whose a64 literal pool lands more than
+// 1 MB away, so the function is emitted again with the constant inline.
+void test_f64_constants() {
+  for (int n : {3, 40})
+    check("f64 constants live x" + std::to_string(n), [n](Builder& b) {
+      std::vector<Value> ks, xs;
+      for (int i = 0; i < n; ++i) ks.push_back(b.cf64(0.1 * (i % 17) + 1e-3));
+      for (int i = 0; i < n; ++i)
+        xs.push_back(b.mul(ld(b, Type::F64, i), ks[i]));
+      Value acc = b.cf64(-2.5e-300);
+      for (int i = 0; i < n; ++i) acc = b.add(acc, b.mul(xs[i], ks[n - 1 - i]));
+      st(b, acc, 0);
+      b.ret();
+    });
+  check("f64 constant before 1 MB", [](Builder& b) {
+    const Value k = b.cf64(0.3);
+    st(b, b.mul(ld(b, Type::F64, 1), k), 1);
+    Value acc = ld(b, Type::F64, 0);
+    for (int i = 0; i < 300000; ++i)
+      acc = b.add(acc, ld(b, Type::F64, i % 100));
+    st(b, b.add(acc, b.cf64(0.7)), 0);
+    b.ret();
+  });
+}
+
+// Int to f64 conversions while many f64 values are live: x64 zeroes the
+// destination register before cvtsi2sd, which must not clobber a value that
+// is still needed, and the converted scalar must not depend on what the
+// register held before.
+void test_int_to_f64_live() {
+  for (int n : {4, 24})
+    check("int to f64 with live f64 x" + std::to_string(n), [n](Builder& b) {
+      std::vector<Value> xs;
+      for (int i = 0; i < n; ++i)
+        xs.push_back(b.mul(ld(b, Type::F64, i), ld(b, Type::F64, i + 1)));
+      Value acc = b.cf64(0.0);
+      for (int i = 0; i < n; ++i) {
+        const Value c32 = b.i32_to_f64(ld(b, Type::I32, 2 * i));
+        const Value c64 = b.i64_to_f64(ld(b, Type::I64, i + 3));
+        acc = b.add(acc, b.add(b.mul(xs[i], c32), c64));
+      }
+      for (int i = 0; i < n; ++i) acc = b.add(acc, xs[n - 1 - i]);
+      st(b, acc, 0);
+      b.ret();
+    });
+}
+
+// TrapIf: a conditional return of a constant, with no CFG edge. Stores
+// before a trap that fires stay visible; the first trap that fires sets
+// the result. Conditions from compares that the backends fuse into the
+// branch, compares read again later, and plain i32 values.
+void test_trap_if() {
+  for (Type rt : {Type::I32, Type::I64}) {
+    const std::string tn = type_name(rt);
+    for (int fuse = 0; fuse < 2; ++fuse)
+      check(
+          "trap_if " + tn + (fuse ? " fused" : " unfused"),
+          [&](Builder& b) {
+            const Cond fc[] = {Cond::Eq, Cond::Lt,  Cond::Ge,
+                               Cond::Ne, Cond::Uno, Cond::Ord};
+            const Cond ic[] = {Cond::Eq, Cond::Ne, Cond::Lt, Cond::Ugt};
+            int o = 0;
+            for (int i = 0; i < 40; ++i) {
+              Value c;
+              if (i % 2 == 0)
+                c = b.cmp(fc[i % 6], ld(b, Type::F64, i), ld(b, Type::F64, 3));
+              else
+                c = b.cmp(ic[i % 4], ld(b, Type::I64, i), ld(b, Type::I64, 5));
+              st(b, ld(b, Type::F64, i), o++);
+              b.trap_if(c, i % 3 == 0 ? -(i + 1) : i + 100);
+              if (!fuse) st(b, c, 64 + o);
+            }
+            b.ret(rt == Type::I32 ? b.ci32(7) : b.ci64(7));
+          },
+          rt);
+  }
+  check(
+      "trap_if never taken, then a plain i32 condition",
+      [](Builder& b) {
+        Value acc = b.cf64(0.0);
+        for (int i = 0; i < 20; ++i) {
+          acc = b.add(acc, ld(b, Type::F64, i));
+          b.trap_if(b.cmp(Cond::Ne, ld(b, Type::I64, 0), ld(b, Type::I64, 0)),
+                    i);
+        }
+        st(b, acc, 0);
+        b.trap_if(ld(b, Type::I32, 9), 5);
+        b.ret(b.ci32(0));
+      },
+      Type::I32);
+  // A trap stub more than 1 MB from the trap (a64 far branches).
+  check(
+      "trap_if over 1 MB",
+      [](Builder& b) {
+        b.trap_if(b.cmp(Cond::Lt, ld(b, Type::F64, 1), ld(b, Type::F64, 2)), 3);
+        Value acc = ld(b, Type::F64, 0);
+        for (int i = 0; i < 300000; ++i)
+          acc = b.add(acc, ld(b, Type::F64, i % 64));
+        st(b, acc, 0);
+        b.ret(b.ci32(0));
+      },
+      Type::I32);
+  // 5000 guards in one block: no failure block, no CFG edges.
+  const auto guards = [](Builder& b) {
+    Value acc = b.cf64(0.0);
+    for (int i = 0; i < 5000; ++i) {
+      acc = b.add(acc, b.mul(ld(b, Type::F64, i), ld(b, Type::F64, i + 7)));
+      b.trap_if(b.cmp(Cond::Uno, acc, acc), 1);
+    }
+    st(b, acc, 0);
+    b.ret(b.ci32(0));
+  };
+  check("5000 trap_if guards", guards, Type::I32);
+  {
+    Function fn;
+    Builder b(fn, 2, Sig{Type::I32, {Type::I64, Type::I64}});
+    guards(b);
+    expect(fn.blocks.size() == 1, "5000 trap_if guards stay in one block");
+    std::string err;
+    expect(verify(fn, &err), "5000 trap_if guards verify: " + err);
+    const std::string d = dump(fn);
+    expect(d.find("TrapIf v") != std::string::npos && d.find(", 1\n"),
+           "dump shows TrapIf");
+  }
+  // verify: the function must return an integer; the condition is i32.
+  for (int k = 0; k < 2; ++k) {
+    Function fn;
+    Builder b(fn, 2, Sig{k ? Type::I32 : Type::Void, {Type::I64, Type::I64}});
+    b.trap_if(k ? ld(b, Type::I64, 0) : ld(b, Type::I32, 0), 1);
+    if (k)
+      b.ret(b.ci32(0));
+    else
+      b.ret();
+    std::string err;
+    expect(!verify(fn, &err) && !err.empty(),
+           k ? "verify rejects an i64 TrapIf condition"
+             : "verify rejects TrapIf in a void function");
+  }
+  // The optimizer drops a trap on the constant 0 and keeps the others.
+  {
+    Function fn;
+    Builder b(fn, 2, Sig{Type::I32, {Type::I64, Type::I64}});
+    b.trap_if(b.ci32(0), 1);
+    b.trap_if(b.ci32(1), 2);
+    b.ret(b.ci32(0));
+    optimize(fn);
+    int n = 0;
+    for (uint32_t id : fn.blocks[0].insts) n += fn.insts[id].op == Op::TrapIf;
+    expect(n == 1, "opt drops only the never-taken TrapIf");
+  }
+}
+
 // Hot calls in a loop with many values live across them and used only
 // after the loop: the allocator may keep such values in their stack slots
 // rather than save them around every call.
@@ -1125,6 +1279,8 @@ void test_fork() {
   ExecMem m;
   if (!install(code, m, &err)) return expect(false, "fork: install: " + err);
   expect(current(m) && entry_as<int64_t (*)()>(m)() == 42, "fork: parent runs");
+  expect(epoch_now() == fork_epoch() && m.epoch == epoch_now(),
+         "fork: epoch_now matches fork_epoch");
   const pid_t pid = fork();
   if (pid == 0) {
     if (current(m)) _exit(2);  // the parent's mapping is stale in the child
@@ -1386,6 +1542,99 @@ void test_dead_params() {
                           " parameters left, want 2");
 }
 
+// A chain of guards that all branch to one shared, cold failure block
+// (thousands of predecessors, as a log density's reject path has), run
+// natively. The dominator computation and liveness used to be quadratic
+// in such a function; bench_microjit times it.
+void test_shared_exit() {
+  const auto body = [](Builder& b) {
+    const int n = 5000;
+    Block fail = b.block({Type::F64, Type::I64});
+    b.set_cold(fail);
+    Value acc = b.cf64(0.0);
+    for (int i = 0; i < n; ++i) {
+      acc = b.add(acc, b.mul(ld(b, Type::F64, i), ld(b, Type::F64, i + 7)));
+      Block next = b.block();
+      b.br_cond(b.cmp(Cond::Ord, acc, acc), next, {}, fail, {acc, b.ci64(i)});
+      b.set_block(next);
+    }
+    st(b, acc, 0);
+    b.ret();
+    b.set_block(fail);
+    st(b, b.param(fail, 0), 1);
+    st(b, b.param(fail, 1), 2);
+    b.ret();
+  };
+  check("shared failure block with 5000 predecessors", body);
+  Function fn;
+  {
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    body(b);
+  }
+  const std::vector<uint32_t> order = rpo(fn);
+  const std::vector<uint32_t> idom = dominators(fn, order);
+  // The first guard sits in the entry block, so it dominates the failure
+  // block (block 1); each guard dominates the next.
+  bool ok = idom[1] == 0;
+  for (size_t k = 3; k < fn.blocks.size(); ++k) ok &= idom[k] == k - 1;
+  expect(ok, "shared failure block: immediate dominators");
+}
+
+// dominators() and dom_order() against dominance by definition (a
+// dominates b when b cannot be reached from the entry without a), on the
+// control flow of fuzz programs.
+void test_dominators_brute() {
+  int checked = 0;
+  for (uint64_t seed = 1; seed <= 300; ++seed) {
+    Function fn;
+    Builder b(fn, 2, Sig{Type::F64, {Type::I64, Type::I64}});
+    FuzzGen g(seed, b, false);
+    g.program();
+    const size_t nb = fn.blocks.size();
+    const std::vector<uint32_t> order = rpo(fn);
+    const std::vector<uint32_t> idom = dominators(fn, order);
+    const DomOrder dom = dom_order(idom, order);
+    auto reach = [&](uint32_t skip) {
+      std::vector<uint8_t> seen(nb, 0);
+      std::vector<uint32_t> st;
+      if (skip != 0) {
+        seen[0] = 1;
+        st.push_back(0);
+      }
+      while (!st.empty()) {
+        const uint32_t x = st.back();
+        st.pop_back();
+        Function::Edge e[2];
+        const int ns = fn.succs(fn.insts[fn.blocks[x].insts.back()], e);
+        for (int k = 0; k < ns; ++k)
+          if (e[k].block != skip && !seen[e[k].block]) {
+            seen[e[k].block] = 1;
+            st.push_back(e[k].block);
+          }
+      }
+      return seen;
+    };
+    const std::vector<uint8_t> all = reach(kNone);
+    for (uint32_t a = 0; a < nb; ++a) {
+      if (!all[a]) continue;
+      const std::vector<uint8_t> r = reach(a);
+      for (uint32_t c = 0; c < nb; ++c) {
+        if (!all[c]) continue;
+        const bool want = a == c || !r[c];
+        if (dom.dominates(a, c) != want) {
+          expect(false, "dominance of block " + std::to_string(c) + " by " +
+                            std::to_string(a) + ", seed " +
+                            std::to_string(seed));
+          return;
+        }
+        ++checked;
+      }
+    }
+  }
+  expect(checked > 10000,
+         "dominators: only " + std::to_string(checked) + " pairs checked");
+}
+
 // Store-to-load forwarding across blocks: a block with one incoming edge
 // reads what its predecessor stored, and a loop header (two edges) does
 // not take the value stored before the loop, since the back edge stores
@@ -1444,6 +1693,8 @@ int main() {
   test_verify_dump();
   test_dead_params();
   test_forward_across_blocks();
+  test_shared_exit();
+  test_dominators_brute();
   test_win64_unwind();
   test_fork();
   test_arith();
@@ -1458,6 +1709,9 @@ int main() {
   test_cold_blocks();
   test_hot_calls();
   test_far_branches();
+  test_f64_constants();
+  test_int_to_f64_live();
+  test_trap_if();
   test_const_operands();
   test_branch_on_compare();
   test_wide_args();

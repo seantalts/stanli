@@ -95,7 +95,8 @@ const char* type_name(Type t);
   X(Vall)               \
   X(Br)                 \
   X(BrCond)             \
-  X(Ret)
+  X(Ret)                \
+  X(TrapIf)
 
 enum class Op : uint8_t {
 #define MICROJIT_ENUM(n) n,
@@ -157,6 +158,11 @@ struct Block {
 //   BrCond     a = cond (i32), b = extra offset of
 //              {true block, n, args..., false block, n, args...}
 //   Ret        a = value or kNone
+//   TrapIf     a = cond (i32), b = an int32 exit code (not a value): when
+//              cond is nonzero the function returns the code (sign-extended
+//              to an i64 return type); otherwise execution goes on in the
+//              same block. A cold exit with no CFG edge, so that many
+//              checks need no shared failure block.
 struct Inst {
   Op op = Op::Param;
   Type type = Type::Void;  // result type (Store: the stored type)
@@ -245,6 +251,9 @@ void for_each_operand(const Function& fn, const Inst& in, F&& f) {
     case Op::Ret:
       if (in.a != kNone) f(in.a);
       return;
+    case Op::TrapIf:
+      f(in.a);
+      return;
     default:
       if (in.a != kNone) f(in.a);
       if (in.b != kNone) f(in.b);
@@ -288,6 +297,9 @@ void for_each_operand_mut(Function& fn, Inst& in, F&& f) {
     case Op::Ret:
       if (in.a != kNone) f(in.a);
       return;
+    case Op::TrapIf:
+      f(in.a);
+      return;
     default:
       if (in.a != kNone) f(in.a);
       if (in.b != kNone) f(in.b);
@@ -302,7 +314,8 @@ inline bool is_terminator(Op op) {
 // Ops without side effects, which GVN may merge and DCE may delete.
 inline bool is_pure(Op op) {
   return !(op == Op::Store || op == Op::Call || op == Op::Load ||
-           op == Op::Alloca || op == Op::Param || is_terminator(op));
+           op == Op::Alloca || op == Op::Param || op == Op::TrapIf ||
+           is_terminator(op));
 }
 
 // Whether `op` with result type `t` (and, where it differs, operand type
@@ -387,6 +400,9 @@ class Builder {
   void br_cond(Value cond, Block t, const std::vector<Value>& targs, Block f,
                const std::vector<Value>& fargs);
   void ret(Value v = Value{});
+  // Returns `code` when cond (i32) is nonzero; the function returns an
+  // i32 or i64. Not a terminator: the block goes on.
+  void trap_if(Value cond, int32_t code);
 
   Type type(Value v) const { return f_.insts[v.id].type; }
 
@@ -412,6 +428,17 @@ std::vector<uint32_t> rpo(const Function& fn);
 // Immediate dominators (idom[entry] = entry; unreachable: kNone), given rpo.
 std::vector<uint32_t> dominators(const Function& fn,
                                  const std::vector<uint32_t>& order);
+// Preorder and postorder numbers of the dominator tree: dominance in O(1).
+struct DomOrder {
+  std::vector<uint32_t> pre, post;
+  // Whether a dominates b (both reachable; a block dominates itself).
+  bool dominates(uint32_t a, uint32_t b) const {
+    return pre[a] != kNone && pre[b] != kNone && pre[a] <= pre[b] &&
+           post[b] <= post[a];
+  }
+};
+DomOrder dom_order(const std::vector<uint32_t>& idom,
+                   const std::vector<uint32_t>& order);
 
 }  // namespace microjit
 

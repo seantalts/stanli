@@ -369,38 +369,40 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
       return mv;
     };
 
-    // A scalar Cmp that only the BrCond right after it reads becomes a
-    // compare and a conditional branch.
+    // A scalar Cmp that only the BrCond or TrapIf right after it reads
+    // becomes a compare and a conditional branch.
     std::vector<uint32_t> uses(fn.insts.size(), 0);
     for (uint32_t b : al.order)
       for (uint32_t id : fn.blocks[b].insts)
         for_each_operand(fn, fn.insts[id], [&](uint32_t u) { ++uses[u]; });
-    auto fused_cmp = [&](const BlockData& bd) -> uint32_t {
-      const size_t n = bd.insts.size();
-      if (n < 2) return kNone;
-      const Inst& br = fn.insts[bd.insts[n - 1]];
-      const uint32_t c = bd.insts[n - 2];
-      if (br.op != Op::BrCond || br.a != c || fn.insts[c].op != Op::Cmp ||
-          uses[c] != 1 || !em->can_branch_cmp(c))
-        return kNone;
-      return c;
+    std::vector<uint8_t> fused(fn.insts.size(), 0);
+    for (uint32_t b : al.order) {
+      const std::vector<uint32_t>& is = fn.blocks[b].insts;
+      for (size_t i = 1; i < is.size(); ++i) {
+        const Inst& br = fn.insts[is[i]];
+        const uint32_t c = is[i - 1];
+        if ((br.op == Op::BrCond || br.op == Op::TrapIf) && br.a == c &&
+            fn.insts[c].op == Op::Cmp && uses[c] == 1 && em->can_branch_cmp(c))
+          fused[c] = 1;
+      }
+    }
+    // Branches to l when the i32 value v is nonzero (if_true) or zero.
+    auto branch = [&](uint32_t v, bool t, int l) {
+      if (fused[v])
+        em->branch_cmp(v, t, l);
+      else
+        em->branch(v, t, l);
     };
+    // TrapIf exits: one stub per exit code, after the last block.
+    std::vector<std::pair<int32_t, int>> traps;
 
     for (size_t k = 0; k < al.order.size(); ++k) {
       const uint32_t b = al.order[k];
       const uint32_t next = k + 1 < al.order.size() ? al.order[k + 1] : kNone;
       em->bind(lab[b]);
-      const uint32_t fcmp = fused_cmp(fn.blocks[b]);
-      // Branches on the BrCond's condition.
-      auto branch = [&](uint32_t v, bool t, int l) {
-        if (fcmp != kNone)
-          em->branch_cmp(fcmp, t, l);
-        else
-          em->branch(v, t, l);
-      };
       for (uint32_t id : fn.blocks[b].insts) {
         const Inst& in = fn.insts[id];
-        if (id == fcmp) continue;
+        if (fused[id]) continue;
         // Built at each use, or only ever an immediate operand.
         if (al.loc[id].kind == Loc::Imm ||
             (fn.is_const(id) && al.loc[id].kind == Loc::None))
@@ -469,6 +471,18 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
             }
             break;
           }
+          case Op::TrapIf: {
+            const int32_t code = (int32_t)in.b;
+            int l = -1;
+            for (const auto& t : traps)
+              if (t.first == code) l = t.second;
+            if (l < 0) {
+              l = em->label();
+              traps.push_back({code, l});
+            }
+            branch(in.a, true, l);
+            break;
+          }
           case Op::Ret:
             if (in.a != kNone) {
               const int cls = reg_class(fn.insts[in.a].type);
@@ -481,6 +495,13 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
             break;
         }
       }
+    }
+    for (const auto& tr : traps) {
+      em->bind(tr.second);
+      em->load_imm(ri.ret[0], fn.sig.ret == Type::I32
+                                  ? (uint64_t)(uint32_t)tr.first
+                                  : (uint64_t)(int64_t)tr.first);
+      em->epilogue();
     }
     out = Code();
     out.target = t;

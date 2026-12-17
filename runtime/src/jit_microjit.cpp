@@ -82,6 +82,134 @@ mj::Target pick_target() {
     want = mj::Target::x64_avx2(t.abi);
   return mj::host_can_run(want) ? want : t;
 }
+
+// The Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN): Cranelift's
+// jacobian_driver (rust/stanli_jit/src/lower/mod.rs) step for step, so
+// that both give the same bits. (frame, base, io) -> status: load the
+// inputs, start from an empty tape with lp = lp_adj = 0 and mode 0, run
+// the forward at `fwd`, copy its results; then per result element zero
+// the cells that the backward can touch, rewind the tape, seed the
+// element's cell with 1, run the backward at `bwd` and write the row.
+bool build_jacobian(const JacPlan& plan, const mj::Target& target,
+                    const stanli_jit_frame_offsets& o, const void* fwd,
+                    const void* bwd, mj::Code& out, std::string* err) {
+  mj::Function fn;
+  mj::Builder b(fn, target.f64_lanes(),
+                Sig{Type::I32, {Type::I64, Type::I64, Type::I64}});
+  const Value frame = b.arg(0), base = b.arg(1), io = b.arg(2);
+  const mj::Block fail = b.block({Type::I32});
+  b.set_cold(fail);
+  // Runs the entry at `at`; a nonzero status returns it.
+  const auto call = [&](const void* at) {
+    const Value st = b.call(at, kEntrySig, {frame, base});
+    const mj::Block ok = b.block();
+    b.br_cond(b.cmp(mj::Cond::Ne, st, b.ci32(0)), fail, {st}, ok, {});
+    b.set_block(ok);
+  };
+  // dst[0, n) = src[0, n), or +0.0 without src. Up to 64 elements as
+  // stores (a callback's arrays are often a few dozen cells, where a call
+  // costs more), longer runs through the bulk helpers.
+  const auto fill = [&](Value dst, const Value* src, int64_t n) {
+    if (n <= 0) return;
+    if (n > 64) {
+      if (src)
+        b.call((const void*)&h_copy,
+               Sig{Type::Void, {Type::I64, Type::I64, Type::I64}},
+               {dst, *src, b.ci64(n)});
+      else
+        b.call((const void*)&h_zero, Sig{Type::Void, {Type::I64, Type::I64}},
+               {dst, b.ci64(n)});
+      return;
+    }
+    const Value z = b.cf64(0.0);
+    for (int32_t j = 0; j < (int32_t)n; ++j)
+      b.store(src ? b.load(Type::F64, *src, 8 * j) : z, dst, 8 * j);
+  };
+  const auto at = [&](Value p, int64_t bytes) {
+    return bytes == 0 ? p : b.add(p, b.ci64(bytes));
+  };
+  const Value vals = b.load(Type::I64, frame, (int32_t)o.vals);
+  const Value adj = b.load(Type::I64, frame, (int32_t)o.adj);
+  const Value inputs = b.load(Type::I64, io, 0);
+  for (size_t p = 0; p < plan.params.size(); ++p) {
+    const Value src = b.load(Type::I64, inputs, (int32_t)(8 * p));
+    fill(at(vals, 8 * plan.params[p].off), &src, plan.params[p].len);
+  }
+  for (uint32_t f : {o.tape_f64_top, o.tape_f64_cursor, o.tape_bit_top,
+                     o.tape_bit_cursor, o.tape_trip_top, o.tape_trip_cursor})
+    b.store(b.ci64(0), frame, (int32_t)f);
+  b.store(b.cf64(0.0), frame, (int32_t)o.lp);
+  b.store(b.cf64(0.0), frame, (int32_t)o.lp_adj);
+  b.store(b.ci32(0), frame, (int32_t)o.mode);
+  call(fwd);
+  // The forward's results.
+  const Value results = b.load(Type::I64, io, 8);
+  const mj::Block copy = b.block(), sweeps = b.block();
+  b.br_cond(b.cmp(mj::Cond::Ne, results, b.ci64(0)), copy, {}, sweeps, {});
+  b.set_block(copy);
+  int64_t res_at = 0;
+  for (const JacPlan::Io& r : plan.results) {
+    const Value src = at(vals, 8 * r.off);
+    fill(at(results, 8 * res_at), &src, r.len);
+    res_at += r.len;
+  }
+  b.br(sweeps);
+  b.set_block(sweeps);
+  // Each parameter's row 0 and row stride in bytes (null: skipped).
+  const Value cols = b.load(Type::I64, io, 16);
+  const Value strides = b.load(Type::I64, io, 24);
+  std::vector<std::pair<Value, Value>> sinks;
+  for (size_t p = 0; p < plan.params.size(); ++p) {
+    const Value dst = b.load(Type::I64, cols, (int32_t)(8 * p));
+    const Value stride = b.load(Type::I64, strides, (int32_t)(8 * p));
+    sinks.push_back({dst, b.shl(stride, b.ci64(3))});
+  }
+  int64_t row_base = 0;
+  for (const JacPlan::Io& r : plan.results) {
+    if (r.len == 0) continue;
+    const mj::Block head = b.block({Type::I64});
+    b.br(head, {b.ci64(0)});
+    b.set_block(head);
+    const Value k = b.param(head, 0);
+    // A sweep from zero in every cell that it can touch.
+    for (const AdjRange& z : plan.zero)
+      fill(at(adj, 8 * z.begin), nullptr, z.end - z.begin);
+    for (const auto& tc : {std::make_pair(o.tape_f64_top, o.tape_f64_cursor),
+                           std::make_pair(o.tape_bit_top, o.tape_bit_cursor),
+                           std::make_pair(o.tape_trip_top, o.tape_trip_cursor)})
+      b.store(b.load(Type::I64, frame, (int32_t)tc.first), frame,
+              (int32_t)tc.second);
+    if (r.cell >= 0)
+      b.store(b.cf64(1.0), at(b.add(adj, b.shl(k, b.ci64(3))), 8 * r.cell), 0);
+    call(bwd);
+    const Value row = b.add(k, b.ci64(row_base));
+    for (size_t p = 0; p < plan.params.size(); ++p) {
+      const mj::Block write = b.block(), next = b.block();
+      b.br_cond(b.cmp(mj::Cond::Ne, sinks[p].first, b.ci64(0)), write, {}, next,
+                {});
+      b.set_block(write);
+      const Value dst = b.add(sinks[p].first, b.mul(row, sinks[p].second));
+      const int64_t c = plan.params[p].cell;
+      if (c >= 0) {
+        const Value src = at(adj, 8 * c);
+        fill(dst, &src, plan.params[p].len);
+      } else {
+        fill(dst, nullptr, plan.params[p].len);
+      }
+      b.br(next);
+      b.set_block(next);
+    }
+    const Value k1 = b.add(k, b.ci64(1));
+    const mj::Block exit = b.block();
+    b.br_cond(b.cmp(mj::Cond::Lt, k1, b.ci64(r.len)), head, {k1}, exit, {});
+    b.set_block(exit);
+    row_base += r.len;
+  }
+  b.ret(b.ci32(0));
+  b.set_block(fail);
+  b.ret(b.param(fail, 0));
+  return mj::compile(fn, target, out, err);
+}
 }  // namespace
 
 Code::~Code() {
@@ -99,8 +227,10 @@ Code::~Code() {
                  (unsigned long long)c->n[1], (unsigned long long)c->n[2],
                  (unsigned long long)c->n[3]);
 #endif
-  for (auto& e : installs)
+  for (auto& e : installs) {
     for (auto& f : e->fn) mj::release(f);
+    mj::release(e->jac);
+  }
 }
 
 const ExecMem* Code::current() const noexcept {
@@ -119,7 +249,14 @@ const ExecMem* Code::current() const noexcept {
         for (auto& f : fresh->fn) mj::release(f);
         return nullptr;
       }
+      fresh->epoch = fresh->fn[k].epoch;
     }
+    // Without a Jacobian entry the runner computes Jacobians itself.
+    mj::Code jc;
+    if (jac && fresh->fn[0].mem && fresh->fn[1].mem &&
+        build_jacobian(*jac, target, make_frame_offsets(), fresh->fn[0].mem,
+                       fresh->fn[1].mem, jc, &err))
+      mj::install(jc, fresh->jac, &err);
     installs.push_back(std::move(fresh));
     exec.store(installs.back().get(), std::memory_order_release);
     return installs.back().get();
@@ -128,18 +265,48 @@ const ExecMem* Code::current() const noexcept {
   }
 }
 
-Compiled compile(const Module& m,
-                 const uint32_t want[STANLI_SLR1_ENTRY_COUNT]) {
+Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
+                 const std::vector<AdjRange>* jacobian) {
   Compiled c;
   const auto t0 = std::chrono::steady_clock::now();
   if (!target_supported()) {
     c.error = "unsupported target";
     return c;
   }
+  // Generated code addresses slots and adjoint cells with signed 32-bit
+  // displacements from the frame's arrays. A frame whose byte offsets could
+  // pass 2^31 (with room for a few vectors beyond a value's end) runs on the
+  // interpreter instead.
+  constexpr int64_t kMaxFrameElems = (INT32_MAX - 4096) / 8;
+  bool too_big = m.n_vals > kMaxFrameElems;
+  for (const Function& f : m.functions) too_big |= f.n_adj > kMaxFrameElems;
+  if (too_big) {
+    c.error = "frame too large for 32-bit displacements";
+    return c;
+  }
   try {
     auto code = std::make_shared<Code>();
     code->m = &m;
     const mj::Target target = pick_target();
+    code->target = target;
+    if (jacobian && want[0] != kNone && want[1] != kNone) {
+      auto plan = std::make_unique<JacPlan>();
+      const Function& fwd = m.functions[want[0]];
+      const Function& bwd = m.functions[want[1]];
+      const auto io = [&](ValueId v) {
+        JacPlan::Io x;
+        x.off = m.val_offset[v.v];
+        x.len = m.types[v.v].size();
+        if (v.v < bwd.val_to_adj_cell.size() &&
+            bwd.val_to_adj_cell[v.v] != kNone)
+          x.cell = bwd.adj_cell_offset[bwd.val_to_adj_cell[v.v]];
+        return x;
+      };
+      for (ValueId p : fwd.params) plan->params.push_back(io(p));
+      for (ValueId r : fwd.results) plan->results.push_back(io(r));
+      plan->zero = *jacobian;
+      code->jac = std::move(plan);
+    }
     // InterpRunner's prefill (stanlir_interp.cpp): the Const and Arg ops
     // whose slots the runner fills, and per value of two or more elements the
     // op whose pool or data kernels read in place.
@@ -164,11 +331,17 @@ Compiled compile(const Module& m,
     c.stats.target =
         std::string(target.name()) + "/W" + std::to_string(target.f64_lanes());
     const bool dump = debug_env("STANLI_CPP_JIT_DUMP_IR") != nullptr;
+    const bool print_times = debug_env("STANLI_CPP_JIT_TIMES") != nullptr;
     for (int e = 0; e < STANLI_SLR1_ENTRY_COUNT; ++e) {
       if (want[e] == kNone) continue;
+      const auto tb = std::chrono::steady_clock::now();
       Emitter em(m, want[e], *code, c.stats, skip, fo, target);
       mj::Function fn;
-      if (!em.build(fn)) {
+      const bool built = em.build(fn);
+      const double build_us = std::chrono::duration<double, std::micro>(
+                                  std::chrono::steady_clock::now() - tb)
+                                  .count();
+      if (!built) {
         c.error = "emit: " + em.error();
         return c;
       }
@@ -187,6 +360,12 @@ Compiled compile(const Module& m,
       code->has[e] = true;
       c.stats.code_bytes += code->fn[e].bytes.size();
 #ifndef STANLI_NO_STDIO
+      if (print_times)
+        std::fprintf(stderr,
+                     "cpp_jit entry %d: %zu insts, %zu blocks; us: build %.0f "
+                     "verify %.0f opt %.0f regalloc %.0f emit %.0f\n",
+                     e, fn.insts.size(), fn.blocks.size(), build_us,
+                     times.verify, times.opt, times.regalloc, times.emit);
       // The raw machine code, for llvm-objdump -D -b binary.
       if (const char* path = debug_env("STANLI_CPP_JIT_DUMP_CODE")) {
         const std::string name = std::string(path) + "." + std::to_string(e);
@@ -221,19 +400,13 @@ EntryFn entry_fn(const Code& code, const ExecMem& e, int entry) noexcept {
   return mj::entry_as<EntryFn>(e.fn[entry]);
 }
 
+JacobianFn jacobian_fn(const ExecMem& e) noexcept {
+  return e.jac.mem ? mj::entry_as<JacobianFn>(e.jac) : nullptr;
+}
+
 EntryFn entry_fn(const Code& code, int entry) noexcept {
   const ExecMem* e = code.current();
   return e ? entry_fn(code, *e, entry) : nullptr;
-}
-
-bool is_current(const ExecMem& e) noexcept {
-  bool any = false;
-  for (const auto& f : e.fn) {
-    if (!f.mem) continue;
-    if (!mj::current(f)) return false;
-    any = true;
-  }
-  return any;
 }
 
 int32_t run(const Code& code, int entry, IrFrame& frame) noexcept {
@@ -243,7 +416,9 @@ int32_t run(const Code& code, int entry, IrFrame& frame) noexcept {
     return -1;  // other data bound: the interpreter copies the Arg ops
   const EntryFn fn = entry_fn(code, entry);
   if (!fn) return -1;
-  return fn(&frame, nullptr);
+  const int32_t rc = fn(&frame, nullptr);
+  if (rc != 0) frame.lp_comp = 0.0;  // as run_vm_function leaves it
+  return rc;
 }
 
 // ===========================================================================
@@ -269,6 +444,7 @@ Emitter::Emitter(const Module& m, uint32_t fn_idx, Code& code, Stats& st,
   list_ops_ = debug_env("STANLI_CPP_JIT_LIST") != nullptr;
   why_ = debug_env("STANLI_CPP_JIT_WHY") != nullptr;
   count_fb_ = debug_env("STANLI_CPP_JIT_COUNT") != nullptr;
+  force_slow_ = debug_env("STANLI_CPP_JIT_FORCE_SLOW") != nullptr;
   fn_consts_ = collect_fn_consts(m, fn_);
 }
 
@@ -408,10 +584,10 @@ bool Emitter::build(mj::Function& out) {
   F_ = b().arg(0);
   V_ = b().load(Type::I64, F_, (int32_t)fo_.vals);
   A_ = b().load(Type::I64, F_, (int32_t)fo_.adj);
-  // The failure exit: lp_comp gets zero (run_vm_function) and the call
-  // returns 1. What else the environment holds is not stored: a failed call
-  // leaves vals as the interpreter would not, and nothing reads them.
-  fail_blk_ = block({}, true);
+  // A failure returns 1 (fail_if, fail_now), and the caller zeroes
+  // lp_comp, as run_vm_function does. What else the environment holds is
+  // not stored: a failed call leaves vals as the interpreter would not, and
+  // nothing reads them.
   // The function's own target compensation (kCompensated TargetAdds) starts
   // at zero and is added to lp when it returns; lp_comp then gets back its
   // caller's value.
@@ -426,9 +602,6 @@ bool Emitter::build(mj::Function& out) {
   putk(kKeyLpComp, outer_comp_);
   flush();
   b().ret(ci32(0));
-  b().set_block(fail_blk_);
-  b().store(cf(0.0), F_, (int32_t)fo_.lp_comp);
-  b().ret(ci32(1));
   b_ = nullptr;
   return err_.empty();
 }
@@ -597,13 +770,15 @@ Value Emitter::call_pure(const void* fn, const Sig& sig,
   return b().call(fn, sig, args);
 }
 
-void Emitter::check_rc(Value rc) {
-  const mj::Block ok = block();
-  b().br_cond(rc, fail_blk_, {}, ok, {});
-  b().set_block(ok);
-}
+void Emitter::check_rc(Value rc) { fail_if(rc); }
 
-void Emitter::fallback(OpId oi, const Op& op, int depth, bool count) {
+// A TrapIf: no failure block with an edge from every check.
+void Emitter::fail_if(Value cond) { b().trap_if(cond, 1); }
+
+void Emitter::fail_now() { b().ret(ci32(1)); }
+
+void Emitter::fallback(OpId oi, const Op& op, int depth, bool count,
+                       bool narrow) {
   auto slot = std::make_unique<FallbackSlot>();
   slot->m = &m_;
   slot->sk = FallbackSkips{code_.skip.data(), code_.skip.size(),
@@ -617,9 +792,20 @@ void Emitter::fallback(OpId oi, const Op& op, int depth, bool count) {
     slot->label = std::string(kind_name(op.kind)) + "." +
                   std::to_string(op.sub) + (depth > 0 ? "@loop" : "");
   }
-  const Value rc = call_helper((const void*)&h_fallback,
-                               Sig{Type::I32, {Type::I64, Type::I64}},
-                               {F_, ptr(slot.get())});
+  const Sig sig{Type::I32, {Type::I64, Type::I64}};
+  Value rc;
+  if (narrow && op.n_regions == 0) {
+    flush_range(kKeyMin, 0);
+    for (int k = 0; k < op.n_in; ++k)
+      flush_range(voff(in(op, k)), voff(in(op, k)) + L(in(op, k)));
+    for (int k = 0; k < op.n_out; ++k)
+      flush_range(voff(out(op, k)), voff(out(op, k)) + L(out(op, k)));
+    forget_frame();
+    last_adj_ = LastAdj{};
+    rc = b().call((const void*)&h_fallback, sig, {F_, ptr(slot.get())});
+  } else {
+    rc = call_helper((const void*)&h_fallback, sig, {F_, ptr(slot.get())});
+  }
   code_.slots.push_back(std::move(slot));
   check_rc(rc);
   // The op wrote its outputs (and, with regions, whatever they write).
@@ -706,9 +892,8 @@ void Emitter::join(std::vector<Arm> arms) {
         exact &= e.iexact;
       }
       if (same) {
-        merged.emplace_hint(merged.end(), key,
-                            Ent{e0.v, same_i ? e0.i : Value{}, same_i && exact,
-                                dirty, same_val ? e0.val : kNone});
+        merged.append(key, Ent{e0.v, same_i ? e0.i : Value{}, same_i && exact,
+                               dirty, same_val ? e0.val : kNone});
         continue;
       }
       if (dirty) {
@@ -928,6 +1113,21 @@ Value Emitter::truth(ValueId v) {
   return b().cmp(mj::Cond::Ne, get(v), cf(0.0));  // NaN is true
 }
 
+Value Emitter::truth01(ValueId v) {
+  Value i;
+  if (!get_exact_int(v, 0, &i))
+    return b().cmp(mj::Cond::Ne, get(v), cf(0.0));  // NaN is true
+  // A scalar compare, or And/Or of such, is already 0 or 1.
+  const mj::Function& f = b().fn();
+  const std::function<bool(uint32_t, int)> flag = [&](uint32_t id, int d) {
+    const mj::Inst& in = f.insts[id];
+    if (in.op == mj::Op::Cmp) return true;
+    return d > 0 && (in.op == mj::Op::And || in.op == mj::Op::Or) &&
+           flag(in.a, d - 1) && flag(in.b, d - 1);
+  };
+  return flag(i.id, 3) ? i : b().cmp(mj::Cond::Ne, i, ci32(0));
+}
+
 void Emitter::copy_values(const ValueId* src, const ValueId* dst, size_t n) {
   for (size_t k = 0; k < n; ++k) {
     const int64_t len = L(dst[k]);
@@ -984,7 +1184,7 @@ bool Emitter::lower_cold_if(const Op& op, int depth) {
   OpId y;
   emit_region(then_fails ? r0 : r1, &y, depth);
   if (!err_.empty()) return true;
-  b().br(fail_blk_);
+  fail_now();
   b().set_block(cont);
   env_ = saved;
   return true;

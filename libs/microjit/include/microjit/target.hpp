@@ -54,7 +54,8 @@ struct RegInfo {
   bool apple_stack = false;  // stack arguments packed by natural size
   int vbytes = 16;           // bytes of a vector register as used (16, 32)
   // Whether any f64 constant loads into a register without another
-  // register (x86-64: from a literal); else only fmov_imm8 ones do.
+  // register (x86-64: from an immediate; AArch64: from a pc-relative
+  // literal pool). Regalloc then rematerializes constants, never spills.
   bool any_f64_imm = false;
   bool a64 = false;  // AArch64 (immediate ranges differ from x86-64)
 };
