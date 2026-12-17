@@ -662,22 +662,43 @@ void Emitter::fallback(OpId oi, const Op& op, int depth, bool count) {
 void Emitter::join(std::vector<Arm> arms) {
   // Keys that every arm has: the same value stays; differing values that
   // memory may not hold become parameters. A key that only some arms have
-  // is stored in those arms (when memory needs it) and forgotten.
+  // is stored in those arms (when memory needs it) and forgotten. The arms'
+  // environments are sorted, so one merge walk visits each key once, in
+  // ascending order.
+  const size_t n = arms.size();
   Env merged;
   std::vector<int64_t> params;
   std::vector<Type> types;
-  std::vector<std::vector<int64_t>> stores(arms.size());
-  std::map<int64_t, int> count;
-  for (const Arm& a : arms)
-    for (const auto& kv : a.env) ++count[kv.first];
-  for (const auto& kc : count) {
-    const int64_t key = kc.first;
-    if (kc.second == (int)arms.size()) {
-      const Ent& e0 = arms[0].env.at(key);
+  std::vector<std::vector<Value>> pargs(n);  // per arm, the params' values
+  std::vector<uint32_t> pval;                // the params' StanLIR values
+  std::vector<std::vector<std::pair<int64_t, Value>>> stores(n);
+  std::vector<Env::const_iterator> it(n);
+  for (size_t q = 0; q < n; ++q) it[q] = arms[q].env.begin();
+  std::vector<const Ent*> es(n);
+  while (true) {
+    bool any = false;
+    int64_t key = 0;
+    for (size_t q = 0; q < n; ++q)
+      if (it[q] != arms[q].env.end() && (!any || it[q]->first < key)) {
+        key = it[q]->first;
+        any = true;
+      }
+    if (!any) break;
+    size_t have = 0;
+    for (size_t q = 0; q < n; ++q) {
+      es[q] = nullptr;
+      if (it[q] != arms[q].env.end() && it[q]->first == key) {
+        es[q] = &it[q]->second;
+        ++it[q];
+        ++have;
+      }
+    }
+    if (have == n) {
+      const Ent& e0 = *es[0];
       bool same = true, dirty = false, same_val = true, same_i = true;
       bool exact = e0.iexact;
-      for (const Arm& a : arms) {
-        const Ent& e = a.env.at(key);
+      for (size_t q = 0; q < n; ++q) {
+        const Ent& e = *es[q];
         same &= e.v == e0.v;
         dirty |= e.dirty;
         same_val &= e.val == e0.val;
@@ -685,39 +706,33 @@ void Emitter::join(std::vector<Arm> arms) {
         exact &= e.iexact;
       }
       if (same) {
-        merged[key] = Ent{e0.v, same_i ? e0.i : Value{}, same_i && exact, dirty,
-                          same_val ? e0.val : kNone};
+        merged.emplace_hint(merged.end(), key,
+                            Ent{e0.v, same_i ? e0.i : Value{}, same_i && exact,
+                                dirty, same_val ? e0.val : kNone});
         continue;
       }
       if (dirty) {
         params.push_back(key);
         types.push_back(key_type(key));
-        continue;
+        for (size_t q = 0; q < n; ++q) pargs[q].push_back(es[q]->v);
+        pval.push_back(same_val ? e0.val : kNone);
       }
       continue;  // clean everywhere: memory has it
     }
-    for (size_t q = 0; q < arms.size(); ++q) {
-      const auto it = arms[q].env.find(key);
-      if (it != arms[q].env.end() && it->second.dirty && needed(it->second))
-        stores[q].push_back(key);
-    }
+    for (size_t q = 0; q < n; ++q)
+      if (es[q] && es[q]->dirty && needed(*es[q]))
+        stores[q].push_back({key, es[q]->v});
   }
   const mj::Block j = block(types);
-  for (size_t q = 0; q < arms.size(); ++q) {
+  for (size_t q = 0; q < n; ++q) {
     b().set_block(arms[q].blk);
-    for (int64_t key : stores[q]) store_key(key, arms[q].env.at(key).v);
-    std::vector<Value> args;
-    for (int64_t key : params) args.push_back(arms[q].env.at(key).v);
-    b().br(j, args);
+    for (const auto& kv : stores[q]) store_key(kv.first, kv.second);
+    b().br(j, pargs[q]);
   }
   b().set_block(j);
-  for (size_t p = 0; p < params.size(); ++p) {
-    // The value of the parameter's StanLIR value when every arm agrees.
-    uint32_t val = arms[0].env.at(params[p]).val;
-    for (const Arm& a : arms)
-      if (a.env.at(params[p]).val != val) val = kNone;
-    merged[params[p]] = Ent{b().param(j, (int)p), Value{}, false, true, val};
-  }
+  for (size_t p = 0; p < params.size(); ++p)
+    merged[params[p]] =
+        Ent{b().param(j, (int)p), Value{}, false, true, pval[p]};
   env_ = std::move(merged);
 }
 
@@ -1274,6 +1289,14 @@ void Emitter::emit_region(RegionId r, OpId* yield, int depth) {
     if (op.kind == OpKind::Yield) {
       *yield = oi;
       return;
+    }
+    // Every join and every slow path copies or merges the environment, so
+    // an environment that grows with the function makes compile time
+    // quadratic (a 125k-op function took 35 s). Past the cap, store what
+    // memory lacks and start over; later reads load from memory.
+    if (env_.size() > kEnvCap) {
+      spill_all();
+      ++st_.env_spills;
     }
     emit_op(oi, op, depth);
   }

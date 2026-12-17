@@ -60,6 +60,8 @@ struct Ent {
   uint32_t val = kNone;  // the StanLIR value that put it (dead stores)
 };
 using Env = std::map<int64_t, Ent>;
+// The most keys the environment holds between ops (see emit_region).
+constexpr size_t kEnvCap = 4096;
 
 class Emitter {
   friend struct BlockGen;

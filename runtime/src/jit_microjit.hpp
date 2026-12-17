@@ -71,6 +71,7 @@ struct Stats {
   uint64_t guarded_loops = 0;  // FOR_BLOCK loops native below the threshold
   uint64_t vm_loops = 0;       // ... that hand longer loops to the VM
   uint64_t pinned_fp = 0;      // loop-carried values kept in registers
+  uint64_t env_spills = 0;     // times the environment grew past kEnvCap
   uint64_t code_bytes = 0;
   double compile_us = 0;
   std::string fallback_kinds;  // "Kind.sub xN,..." of the fallback ops

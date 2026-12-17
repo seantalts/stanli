@@ -771,6 +771,14 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
     finish("disabled");
     return r;
   }
+  // SLR1 spends 28 bytes on each op and 4 on each operand, so a module
+  // that cannot fit is refused before it is serialized. The C++ JIT takes
+  // the same limit: its compile time and memory grow with the module, and
+  // a module that Cranelift refuses would take it seconds and gigabytes.
+  [[maybe_unused]] const auto too_large = [&]() {
+    return 28 * (uint64_t)m.num_ops() + 4 * (uint64_t)m.operands.size() >
+           policy.max_ir_bytes;
+  };
 #ifdef STANLI_HAS_CPP_JIT
   if (policy.cpp_jit) {
     if (policy.mode != JitMode::Force) {
@@ -779,6 +787,10 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
         finish("below_threshold");
         return r;
       }
+    }
+    if (too_large()) {
+      finish("too_large");
+      return r;
     }
     const auto t0 = std::chrono::steady_clock::now();
     cppjit::Compiled c = cppjit::compile(m, want);
@@ -801,6 +813,7 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
           " block_loops=" + std::to_string(c.stats.block_loops) +
           " guarded_loops=" + std::to_string(c.stats.guarded_loops) +
           " vm_loops=" + std::to_string(c.stats.vm_loops) +
+          " env_spills=" + std::to_string(c.stats.env_spills) +
           " code_bytes=" + std::to_string(c.stats.code_bytes) +
           (c.stats.fallback_kinds.empty()
                ? ""
@@ -897,10 +910,7 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
       return r;
     }
   }
-  // SLR1 spends 28 bytes on each op and 4 on each operand, so a module
-  // that cannot fit is refused before it is serialized.
-  if (28 * (uint64_t)m.num_ops() + 4 * (uint64_t)m.operands.size() >
-      policy.max_ir_bytes) {
+  if (too_large()) {
     finish("too_large");
     return r;
   }
