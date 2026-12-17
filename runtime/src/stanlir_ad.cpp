@@ -3109,6 +3109,10 @@ void ReverseAd::plan_reduce_loops() {
     // the trip back as it goes, as a fused loop does (plan_fused_loops).
     // That needs a loop that runs at most once per sweep, whose terms are
     // its own, and whose outer reads may take adjoints in the forward.
+    // An outer cell then gets the trips' contributions before those of
+    // the ops after the loop, as with any fused loop: in that order, an
+    // adjoint whose sum is finite (-1e308 - 1e308 + 1e308) can overflow,
+    // as `for (i in 1:N) target += mu * y[i]` already does.
     {
       bool fuse = !info_.region_repeated[info_.op_region[oi.v].v];
       bool seeded = false;
