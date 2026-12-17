@@ -342,7 +342,12 @@ Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
     // Developer switches that turn microjit's loop passes off.
     mj::CompileOptions copts;
     copts.passes.hoist = debug_env("STANLI_CPP_JIT_NO_HOIST") == nullptr;
-    copts.passes.promote = debug_env("STANLI_CPP_JIT_NO_PROMOTE") == nullptr;
+    // Promotion keeps words in registers around loops. On x86-64, with 16
+    // vector registers and none saved across calls, the extra live values
+    // cost more than the loads and stores they save (measured over the
+    // corpus), so it runs on AArch64 only.
+    copts.passes.promote = target.isa != mj::Isa::X64 &&
+                           debug_env("STANLI_CPP_JIT_NO_PROMOTE") == nullptr;
     const bool print_times = debug_env("STANLI_CPP_JIT_TIMES") != nullptr;
     for (int e = 0; e < STANLI_SLR1_ENTRY_COUNT; ++e) {
       if (want[e] == kNone) continue;

@@ -447,7 +447,12 @@ work in every build.
   prints it after microjit's optimizer (with the memory tags, hoisted loads
   and the cells that loops keep in registers), and
   `STANLI_CPP_JIT_DUMP_CODE=<path>` writes the
-  machine code of entry n to `<path>.<n>` (for `llvm-objdump -D -b binary`);
+  machine code of entry n to `<path>.<n>` (for `llvm-objdump -D -b binary`)
+  and prints the address where each entry runs, to place `perf` samples;
+  `STANLI_CPP_JIT_NO_HOIST=1` and `STANLI_CPP_JIT_NO_PROMOTE=1` turn off
+  microjit's loop-invariant load hoisting and its promotion of memory words
+  to registers across loops (to measure what each one does; promotion runs
+  on AArch64 only);
   `STANLI_CPP_JIT_TIMES=1` prints each entry's IR size and the time that each
   compile phase takes;
   `STANLI_CPP_JIT_NO_BLOCK=1` keeps block-eligible loops as ordinary loops;
