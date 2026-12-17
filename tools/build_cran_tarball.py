@@ -50,6 +50,15 @@ CRAN_TEMPLATES = REPO / "tools" / "cran"
 
 # Bytes. CRAN asks for small packages; this is the budget for this one.
 SIZE_LIMIT = 4_000_000
+
+# Appended to the staged NAMESPACE. Loading these namespaces loads their
+# libraries before R loads stanli.so: RcppParallel's TBB, which Linux links
+# through the global symbols that RcppParallel's .onLoad makes, and on
+# Windows StanHeaders.dll, whose SUNDIALS stanli.dll imports. Windows binds
+# an import to a DLL of that name that the process has already loaded.
+NAMESPACE_IMPORTS = ("importFrom(RcppParallel, RcppParallelLibs)\n"
+                     "importFrom(StanHeaders, stanFunction)\n")
+
 # Longest path that a ustar tarball stores without an extension. R CMD check
 # warns about longer ones.
 PATH_LIMIT = 100
@@ -462,8 +471,12 @@ def cran_description(text: str) -> str:
     imports = [s.strip() for s in
                (_get_field(fields, "Imports") or "").replace("\n", " ")
                .split(",") if s.strip()]
-    if not any(re.match(r"RcppParallel\b", s) for s in imports):
-        imports.append(f"RcppParallel ({DEPENDENCY_VERSIONS['RcppParallel']})")
+    # Both are imported so that their libraries are loaded before stanli's:
+    # RcppParallel's TBB everywhere, and on Windows StanHeaders.dll, which
+    # holds SUNDIALS there (see tools/cran/ldflags.R).
+    for package in ("RcppParallel", "StanHeaders"):
+        if not any(re.match(package + r"\b", s) for s in imports):
+            imports.append(f"{package} ({DEPENDENCY_VERSIONS[package]})")
     _set_field(fields, "Imports", ",\n    ".join(imports))
     _set_field(fields, "LinkingTo", ",\n    ".join(
         f"{p} ({DEPENDENCY_VERSIONS[p]})" for p in LINKING_TO))
@@ -552,7 +565,7 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
     (pkg / "DESCRIPTION").write_text(
         cran_description((repo / "r/DESCRIPTION").read_text()))
     namespace = (pkg / "NAMESPACE").read_text()
-    namespace += "importFrom(RcppParallel, RcppParallelLibs)\n"
+    namespace += NAMESPACE_IMPORTS
     (pkg / "NAMESPACE").write_text(namespace)
     with open(pkg / ".Rbuildignore", "a") as f:
         f.write("^src/Makevars$\n^config\\.(log|status)$\n")

@@ -126,6 +126,10 @@ class DescriptionTest(unittest.TestCase):
     def test_rewrite(self):
         fields = dict(cran.read_dcf(cran.cran_description(DESCRIPTION)))
         self.assertIn("RcppParallel (>= 6.2.0)", fields["Imports"])
+        # Imported for StanHeaders.dll, which holds SUNDIALS on Windows.
+        self.assertIn("StanHeaders (>= 2.32.5)", fields["Imports"])
+        for package in ("RcppParallel", "StanHeaders"):
+            self.assertIn(f"importFrom({package}, ", cran.NAMESPACE_IMPORTS)
         self.assertIn("QuickJSR (>= 1.8.1)", fields["Imports"])
         for package in cran.LINKING_TO:
             self.assertIn(package, fields["LinkingTo"])
