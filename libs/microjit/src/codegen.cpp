@@ -10,7 +10,8 @@
 
 namespace microjit {
 
-// --- ABI ----------------------------------------------------------------------
+// --- ABI
+// ----------------------------------------------------------------------
 
 int32_t abi_args(const RegInfo& ri, const std::vector<Type>& types,
                  std::vector<ArgLoc>& out) {
@@ -40,7 +41,8 @@ int32_t abi_args(const RegInfo& ri, const std::vector<Type>& types,
   return (off + 15) / 16 * 16;
 }
 
-// --- parallel moves -----------------------------------------------------------
+// --- parallel moves
+// -----------------------------------------------------------
 
 namespace {
 
@@ -104,17 +106,20 @@ void pmove(Emitter& em, std::vector<Mv> mv, bool at_call) {
   }
 }
 
-// --- legalization -------------------------------------------------------------
+// --- legalization
+// -------------------------------------------------------------
 
 // Exact helpers for ops the target lacks. When a test runs code for the
 // other x86-64 calling convention (Win64 code on Linux through ms_abi),
 // the helpers must follow that convention too.
-#define MICROJIT_HELPERS(ATTR, SUF)                                            \
-  ATTR double h_fma##SUF(double a, double b, double c) { return std::fma(a, b, c); } \
-  ATTR double h_floor##SUF(double a) { return std::floor(a); }                 \
-  ATTR double h_ceil##SUF(double a) { return std::ceil(a); }                   \
-  ATTR double h_trunc##SUF(double a) { return std::trunc(a); }                 \
-  ATTR double h_round##SUF(double a) { return std::round(a); }                 \
+#define MICROJIT_HELPERS(ATTR, SUF)                            \
+  ATTR double h_fma##SUF(double a, double b, double c) {       \
+    return std::fma(a, b, c);                                  \
+  }                                                            \
+  ATTR double h_floor##SUF(double a) { return std::floor(a); } \
+  ATTR double h_ceil##SUF(double a) { return std::ceil(a); }   \
+  ATTR double h_trunc##SUF(double a) { return std::trunc(a); } \
+  ATTR double h_round##SUF(double a) { return std::round(a); } \
   ATTR double h_round_even##SUF(double a) { return sem::round_even(a); }
 MICROJIT_HELPERS(, )
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -133,14 +138,15 @@ struct Helpers {
 bool helpers_for(const Target& t, Helpers* h) {
   if (t.abi == Target::host_abi() ||
       (t.isa == Isa::A64 && Target::host_abi() != Abi::Win64)) {
-    *h = {(const void*)&h_fma, (const void*)&h_floor, (const void*)&h_ceil,
-          (const void*)&h_trunc, (const void*)&h_round, (const void*)&h_round_even};
+    *h = {(const void*)&h_fma,   (const void*)&h_floor,
+          (const void*)&h_ceil,  (const void*)&h_trunc,
+          (const void*)&h_round, (const void*)&h_round_even};
     return true;
   }
 #ifdef MICROJIT_ALT_ABI
-  *h = {(const void*)&h_fma_alt, (const void*)&h_floor_alt, (const void*)&h_ceil_alt,
-        (const void*)&h_trunc_alt, (const void*)&h_round_alt,
-        (const void*)&h_round_even_alt};
+  *h = {(const void*)&h_fma_alt,   (const void*)&h_floor_alt,
+        (const void*)&h_ceil_alt,  (const void*)&h_trunc_alt,
+        (const void*)&h_round_alt, (const void*)&h_round_even_alt};
   return true;
 #else
   return false;
@@ -176,7 +182,8 @@ bool legalize(Function& fn, const Target& t) {
     while (v < repl.size() && repl[v] != kNone) v = repl[v];
     return v;
   };
-  Sig s1{Type::F64, {Type::F64}}, s3{Type::F64, {Type::F64, Type::F64, Type::F64}};
+  Sig s1{Type::F64, {Type::F64}},
+      s3{Type::F64, {Type::F64, Type::F64, Type::F64}};
   auto sig_index = [&](const Sig& s) {
     for (uint32_t i = 0; i < fn.sigs.size(); ++i)
       if (fn.sigs[i] == s) return i;
@@ -209,7 +216,8 @@ bool legalize(Function& fn, const Target& t) {
         in.aux = aux;
         return add(in);
       };
-      auto call = [&](const void* f, uint32_t si, std::initializer_list<uint32_t> args) {
+      auto call = [&](const void* f, uint32_t si,
+                      std::initializer_list<uint32_t> args) {
         Inst in;
         in.op = Op::Call;
         in.type = Type::F64;
@@ -247,7 +255,8 @@ bool legalize(Function& fn, const Target& t) {
       } else {
         r = a;
         for (int lane = 0; lane < fn.lanes; ++lane) {
-          const uint32_t ea = mk(Op::Vextract, Type::F64, a, kNone, (uint8_t)lane);
+          const uint32_t ea =
+              mk(Op::Vextract, Type::F64, a, kNone, (uint8_t)lane);
           uint32_t eb = kNone, ec = kNone;
           if (in0.op == Op::Fma) {
             eb = mk(Op::Vextract, Type::F64, b, kNone, (uint8_t)lane);
@@ -269,7 +278,8 @@ bool legalize(Function& fn, const Target& t) {
   return true;
 }
 
-// --- the driver ---------------------------------------------------------------
+// --- the driver
+// ---------------------------------------------------------------
 
 namespace {
 double now_us() {
@@ -281,8 +291,7 @@ double now_us() {
 }  // namespace
 
 bool compile(const Function& fn_in, const Target& t, Code& out,
-             std::string* err, const CompileOptions& opt,
-             CompileTimes* times) {
+             std::string* err, const CompileOptions& opt, CompileTimes* times) {
   double t0 = times ? now_us() : 0;
   if (fn_in.lanes != t.lanes) {
     if (err) *err = "function lanes do not match the target";
@@ -304,13 +313,14 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
   for (const BlockData& bd : fn.blocks)
     for (uint32_t id : bd.insts)
       if (fn.insts[id].op == Op::Call)
-        outgoing = std::max(outgoing, abi_args(ri, fn.sigs[fn.insts[id].c].args, args));
+        outgoing = std::max(outgoing,
+                            abi_args(ri, fn.sigs[fn.insts[id].c].args, args));
   Allocation al;
   if (!allocate(fn, ri, outgoing, al, err, opt.regalloc_stress)) return false;
   double t3 = times ? now_us() : 0;
 
-  std::unique_ptr<Emitter> em = t.isa == Isa::A64 ? make_a64_emitter(t, ri)
-                                                  : make_x64_emitter(t, ri);
+  std::unique_ptr<Emitter> em =
+      t.isa == Isa::A64 ? make_a64_emitter(t, ri) : make_x64_emitter(t, ri);
   if (!em) {
     if (err) *err = "no emitter for this target";
     return false;
@@ -329,7 +339,8 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
       const Loc src = args[i].in_reg
                           ? Loc::r(args[i].reg)
                           : Loc::fp(em->incoming_base() + args[i].off);
-      const int bytes = args[i].in_reg ? 8 : (fn.sig.args[i] == Type::I32 ? 4 : 8);
+      const int bytes =
+          args[i].in_reg ? 8 : (fn.sig.args[i] == Type::I32 ? 4 : 8);
       mv.push_back({al.loc[ps[i]], src, cls, bytes});
     }
     pmove(*em, mv, true);
@@ -369,8 +380,10 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
           const uint32_t* ca = fn.call_args(in);
           for (uint32_t i = 0; i < in.b; ++i) {
             const int cls = reg_class(sig.args[i]);
-            const Loc d = args[i].in_reg ? Loc::r(args[i].reg) : Loc::sp(args[i].off);
-            mv.push_back({d, al.loc[ca[i]], cls, args[i].in_reg ? 8 : args[i].bytes});
+            const Loc d =
+                args[i].in_reg ? Loc::r(args[i].reg) : Loc::sp(args[i].off);
+            mv.push_back(
+                {d, al.loc[ca[i]], cls, args[i].in_reg ? 8 : args[i].bytes});
           }
           pmove(*em, mv, true);
           em->call(fn.call_target(in));

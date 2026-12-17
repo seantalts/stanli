@@ -25,7 +25,8 @@ namespace mjt {
 
 using namespace microjit;
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(_WIN32)
 #define MJT_MS_ABI 1
 #define MJT_MSABI __attribute__((ms_abi))
 #else
@@ -46,9 +47,14 @@ struct Rng {
   bool coin(uint32_t pct) { return below(100) < pct; }
 };
 
-// The targets this machine runs, for functions with `lanes` lanes.
+// The targets this machine runs, for functions with `lanes` lanes (none
+// without the checking trampoline: only the interpreter runs then).
 inline std::vector<Target> runnable_targets(int lanes) {
   std::vector<Target> all;
+#ifndef MJT_HAVE_CALL_CHECKED
+  (void)lanes;
+  return all;
+#endif
 #if defined(__aarch64__)
   all.push_back(Target::a64_neon(Target::host_abi()));
 #elif defined(__x86_64__)
@@ -78,11 +84,13 @@ inline uint64_t canon(uint64_t b) {
 
 // Runs code with arguments of signature sig through the ABI-checking
 // trampoline; returns the result bits.
-inline bool run_code(const Code& code, const Sig& sig, const std::vector<uint64_t>& args,
-                     uint64_t* out, std::string* err, uint64_t salt) {
+inline bool run_code(const Code& code, const Sig& sig,
+                     const std::vector<uint64_t>& args, uint64_t* out,
+                     std::string* err, uint64_t salt) {
   ExecMem m;
   if (!install(code, m, err)) return false;
-  const bool ok = call_checked(code.target, m.mem, sig.args, args, sig.ret, out, err, salt);
+  const bool ok =
+      call_checked(code.target, m.mem, sig.args, args, sig.ret, out, err, salt);
   release(m);
   return ok;
 }
@@ -117,12 +125,14 @@ inline int differential(const BuildFn& body, const Sig& sig, int lanes,
   Function fn;
   build_fn(fn, body, sig, lanes, false);
   if (!verify(fn, &err)) {
-    std::printf("%s: verify failed: %s\n%s", what.c_str(), err.c_str(), dump(fn).c_str());
+    std::printf("%s: verify failed: %s\n%s", what.c_str(), err.c_str(),
+                dump(fn).c_str());
     return 1;
   }
   std::vector<uint64_t> in = buf.in, ref_out = buf.out;
   auto argv = [&](std::vector<uint64_t>& i, std::vector<uint64_t>& o) {
-    std::vector<uint64_t> a = {(uint64_t)(uintptr_t)i.data(), (uint64_t)(uintptr_t)o.data()};
+    std::vector<uint64_t> a = {(uint64_t)(uintptr_t)i.data(),
+                               (uint64_t)(uintptr_t)o.data()};
     a.insert(a.end(), extra.begin(), extra.end());
     return a;
   };
@@ -137,8 +147,8 @@ inline int differential(const BuildFn& body, const Sig& sig, int lanes,
     Function f2 = fn;
     optimize(f2);
     if (!verify(f2, &err)) {
-      std::printf("%s: optimized IR fails verify: %s\n%s", what.c_str(), err.c_str(),
-                  dump(f2).c_str());
+      std::printf("%s: optimized IR fails verify: %s\n%s", what.c_str(),
+                  err.c_str(), dump(f2).c_str());
       return 1;
     }
     std::vector<uint64_t> in3 = buf.in, out3 = buf.out;
@@ -146,15 +156,17 @@ inline int differential(const BuildFn& body, const Sig& sig, int lanes,
     uint64_t r3 = 0;
     bool same = interp(f2, f2.lanes, a3.data(), &r3, &err, iopt);
     const Type rt0 = fn.sig.ret;
-    same = same && (rt0 == Type::F64 ? canon(r3) == canon(ref)
+    same = same && (rt0 == Type::F64   ? canon(r3) == canon(ref)
                     : rt0 == Type::I32 ? (uint32_t)r3 == (uint32_t)ref
-                    : rt0 == Type::I64 ? r3 == ref : true);
+                    : rt0 == Type::I64 ? r3 == ref
+                                       : true);
     for (size_t i = 0; same && i < out3.size(); ++i) {
       const bool fl = i < buf.out_is_f64.size() && buf.out_is_f64[i];
       same = fl ? canon(out3[i]) == canon(ref_out[i]) : out3[i] == ref_out[i];
     }
     if (!same) {
-      std::printf("%s: the optimizer changed the interpreter's result\n", what.c_str());
+      std::printf("%s: the optimizer changed the interpreter's result\n",
+                  what.c_str());
       return 1;
     }
   }
@@ -172,17 +184,22 @@ inline int differential(const BuildFn& body, const Sig& sig, int lanes,
     for (int o = 0; o < 4; ++o) {
       CompileOptions co;
       co.optimize = o >= 1;
-      if (o >= 2) co.regalloc_stress = mix64((uint64_t)o * 0x51ED + std::hash<std::string>()(what));
+      if (o >= 2)
+        co.regalloc_stress =
+            mix64((uint64_t)o * 0x51ED + std::hash<std::string>()(what));
       Code code;
       if (!compile(f, t, code, &err, co)) {
-        std::printf("%s [%s opt=%d]: compile failed: %s\n", what.c_str(), t.name(), o, err.c_str());
+        std::printf("%s [%s opt=%d]: compile failed: %s\n", what.c_str(),
+                    t.name(), o, err.c_str());
         ++bad;
         continue;
       }
       std::vector<uint64_t> in2 = buf.in, out2 = buf.out;
       uint64_t r = 0;
-      if (!run_code(code, sig, argv(in2, out2), &r, &err, (uint64_t)o + 7 * (uint64_t)bad)) {
-        std::printf("%s [%s opt=%d]: run failed: %s\n", what.c_str(), t.name(), o, err.c_str());
+      if (!run_code(code, sig, argv(in2, out2), &r, &err,
+                    (uint64_t)o + 7 * (uint64_t)bad)) {
+        std::printf("%s [%s opt=%d]: run failed: %s\n", what.c_str(), t.name(),
+                    o, err.c_str());
         ++bad;
         continue;
       }
@@ -193,24 +210,30 @@ inline int differential(const BuildFn& body, const Sig& sig, int lanes,
         if (!seen) names->push_back(t.name());
       }
       bool ok = true;
-      if (rt == Type::F64) ok &= canon(r) == canon(ref);
-      else if (rt == Type::I32) ok &= (uint32_t)r == (uint32_t)ref;
-      else if (rt == Type::I64) ok &= r == ref;
+      if (rt == Type::F64)
+        ok &= canon(r) == canon(ref);
+      else if (rt == Type::I32)
+        ok &= (uint32_t)r == (uint32_t)ref;
+      else if (rt == Type::I64)
+        ok &= r == ref;
       int first_bad = -1;
       for (size_t i = 0; i < out2.size(); ++i) {
         const bool fl = i < buf.out_is_f64.size() && buf.out_is_f64[i];
-        const bool eq = fl ? canon(out2[i]) == canon(ref_out[i]) : out2[i] == ref_out[i];
+        const bool eq =
+            fl ? canon(out2[i]) == canon(ref_out[i]) : out2[i] == ref_out[i];
         if (!eq && first_bad < 0) first_bad = (int)i;
         ok &= eq;
       }
       ok &= in2 == in;  // inputs are read-only by convention
       if (!ok) {
         if (bad < 3) {
-          std::printf("%s [%s opt=%d]: MISMATCH ret native=%016" PRIx64 " interp=%016" PRIx64,
+          std::printf("%s [%s opt=%d]: MISMATCH ret native=%016" PRIx64
+                      " interp=%016" PRIx64,
                       what.c_str(), t.name(), o, r, ref);
           if (first_bad >= 0)
-            std::printf(" out[%d] native=%016" PRIx64 " interp=%016" PRIx64, first_bad,
-                        out2[(size_t)first_bad], ref_out[(size_t)first_bad]);
+            std::printf(" out[%d] native=%016" PRIx64 " interp=%016" PRIx64,
+                        first_bad, out2[(size_t)first_bad],
+                        ref_out[(size_t)first_bad]);
           std::printf("\n");
         }
         ++bad;

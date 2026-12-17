@@ -6,51 +6,71 @@
 namespace microjit {
 namespace {
 
-using a64::Asm;
-using a64::SP;
-using a64::ZR;
-using a64::EQ;
-using a64::NE;
-using a64::HS;
-using a64::LO;
-using a64::MI;
-using a64::VS;
-using a64::VC;
-using a64::HI;
-using a64::LS;
-using a64::GE;
-using a64::LT;
-using a64::GT;
-using a64::LE;
 using a64::AL;
+using a64::Asm;
+using a64::EQ;
+using a64::GE;
+using a64::GT;
+using a64::HI;
+using a64::HS;
+using a64::LE;
+using a64::LO;
+using a64::LS;
+using a64::LT;
+using a64::MI;
+using a64::NE;
+using a64::SP;
+using a64::VC;
+using a64::VS;
+using a64::ZR;
 
 a64::Cond int_cond(Cond c) {
   switch (c) {
-    case Cond::Eq: return EQ;
-    case Cond::Ne: return NE;
-    case Cond::Lt: return LT;
-    case Cond::Le: return LE;
-    case Cond::Gt: return GT;
-    case Cond::Ge: return GE;
-    case Cond::Ult: return LO;
-    case Cond::Ule: return LS;
-    case Cond::Ugt: return HI;
-    case Cond::Uge: return HS;
-    default: return AL;
+    case Cond::Eq:
+      return EQ;
+    case Cond::Ne:
+      return NE;
+    case Cond::Lt:
+      return LT;
+    case Cond::Le:
+      return LE;
+    case Cond::Gt:
+      return GT;
+    case Cond::Ge:
+      return GE;
+    case Cond::Ult:
+      return LO;
+    case Cond::Ule:
+      return LS;
+    case Cond::Ugt:
+      return HI;
+    case Cond::Uge:
+      return HS;
+    default:
+      return AL;
   }
 }
 // After fcmp: unordered sets C and V.
 a64::Cond fp_cond(Cond c) {
   switch (c) {
-    case Cond::Eq: return EQ;
-    case Cond::Ne: return NE;
-    case Cond::Lt: return MI;
-    case Cond::Le: return LS;
-    case Cond::Gt: return GT;
-    case Cond::Ge: return GE;
-    case Cond::Ord: return VC;
-    case Cond::Uno: return VS;
-    default: return AL;
+    case Cond::Eq:
+      return EQ;
+    case Cond::Ne:
+      return NE;
+    case Cond::Lt:
+      return MI;
+    case Cond::Le:
+      return LS;
+    case Cond::Gt:
+      return GT;
+    case Cond::Ge:
+      return GE;
+    case Cond::Ord:
+      return VC;
+    case Cond::Uno:
+      return VS;
+    default:
+      return AL;
   }
 }
 
@@ -69,7 +89,8 @@ class A64Emitter final : public Emitter {
       for (int r = 0; r < 32; ++r)
         if ((al_->used[cls] >> r & 1u) && (ri_.callee_saved[cls] >> r & 1u))
           saves_.push_back({cls, r, -8 * (int32_t)(saves_.size() + 1)});
-    frame_ = (outgoing + al_->frame_bytes + 8 * (int32_t)saves_.size() + 15) / 16 * 16;
+    frame_ = (outgoing + al_->frame_bytes + 8 * (int32_t)saves_.size() + 15) /
+             16 * 16;
     int32_t rest = frame_;
     if (frame_ >= 4096) {
       // Lower sp a page at a time and touch each page, so that a large
@@ -84,10 +105,12 @@ class A64Emitter final : public Emitter {
       rest = frame_ % 4096;
     }
     if (rest > 0) as_.sub_imm(true, SP, SP, (uint32_t)rest);
-    for (const Save& s : saves_) mem(s.cls ? Asm::D8 : Asm::X8, false, s.reg, 29, s.off);
+    for (const Save& s : saves_)
+      mem(s.cls ? Asm::D8 : Asm::X8, false, s.reg, 29, s.off);
   }
   void epilogue() override {
-    for (const Save& s : saves_) mem(s.cls ? Asm::D8 : Asm::X8, true, s.reg, 29, s.off);
+    for (const Save& s : saves_)
+      mem(s.cls ? Asm::D8 : Asm::X8, true, s.reg, 29, s.off);
     as_.add_imm(true, SP, 29, 0);  // mov sp, x29
     as_.ldp_x_post(29, 30, SP, 16);
     as_.ret();
@@ -99,8 +122,10 @@ class A64Emitter final : public Emitter {
   void jump(int l) override { as_.b(l); }
   void branch(uint32_t v, bool nz, int l) override {
     const int r = G(v, 0);
-    if (nz) as_.cbnz(false, r, l);
-    else as_.cbz(false, r, l);
+    if (nz)
+      as_.cbnz(false, r, l);
+    else
+      as_.cbz(false, r, l);
   }
   void call(const void* f) override {
     as_.mov_imm(16, (uint64_t)(uintptr_t)f);
@@ -108,11 +133,14 @@ class A64Emitter final : public Emitter {
   }
   void move(Loc d, Loc s, int cls, int bytes) override {
     if (d.kind == Loc::Reg && s.kind == Loc::Reg) {
-      if (cls) as_.vmov(d.reg, s.reg);
-      else as_.mov(d.reg, s.reg);
+      if (cls)
+        as_.vmov(d.reg, s.reg);
+      else
+        as_.mov(d.reg, s.reg);
       return;
     }
-    const int sz = cls ? (bytes > 8 ? Asm::Q16 : Asm::D8) : (bytes == 4 ? Asm::W4 : Asm::X8);
+    const int sz = cls ? (bytes > 8 ? Asm::Q16 : Asm::D8)
+                       : (bytes == 4 ? Asm::W4 : Asm::X8);
     if (d.kind == Loc::Reg) {
       mem(sz, true, d.reg, s.kind == Loc::Fp ? 29 : SP, s.off);
     } else {
@@ -147,7 +175,8 @@ class A64Emitter final : public Emitter {
   int vb(uint32_t v) const { return value_bytes(I(v).type, ri_); }
 
   void mem(int sz, bool load, int t, int n, int64_t off) {
-    if (!as_.mem_imm(sz, load, t, n, off)) as_.fail("frame offset out of range (frame too large)");
+    if (!as_.mem_imm(sz, load, t, n, off))
+      as_.fail("frame offset out of range (frame too large)");
   }
   // Operand v in a register: its own, or scratch k after a reload.
   int G(uint32_t v, int k) {
@@ -167,7 +196,8 @@ class A64Emitter final : public Emitter {
     return L(v).kind == Loc::Reg ? L(v).reg : scratch(cls, 0);
   }
   void W(uint32_t v, int r) {
-    if (L(v).kind == Loc::Sp) move(L(v), Loc::r(r), reg_class(I(v).type), vb(v));
+    if (L(v).kind == Loc::Sp)
+      move(L(v), Loc::r(r), reg_class(I(v).type), vb(v));
   }
   void fconst(int d, uint64_t bits);
 };
@@ -175,8 +205,8 @@ class A64Emitter final : public Emitter {
 void A64Emitter::fconst(int d, uint64_t bits) {
   if (bits == 0) return as_.f1(Asm::FMOV_DX, d, ZR);
   for (uint32_t imm8 = 0; imm8 < 256; ++imm8) {
-    const uint64_t sign = imm8 >> 7, b = (imm8 >> 6) & 1u, cd = (imm8 >> 4) & 3u,
-                   mant = imm8 & 15u;
+    const uint64_t sign = imm8 >> 7, b = (imm8 >> 6) & 1u,
+                   cd = (imm8 >> 4) & 3u, mant = imm8 & 15u;
     const uint64_t exp = (b ^ 1u) << 10 | (b ? 0xFFu : 0u) << 2 | cd;
     if ((sign << 63 | exp << 52 | mant << 48) == bits)
       return as_.put(0x1E601000u | imm8 << 13 | (uint32_t)d);
@@ -214,47 +244,92 @@ void A64Emitter::inst(uint32_t id) {
       if (t == Type::I32 || t == Type::I64) {
         const int a = G(in.a, 0), b = G(in.b, 1), d = D(id, 0);
         switch (in.op) {
-          case Op::Add: as_.add(x, d, a, b); break;
-          case Op::Sub: as_.sub(x, d, a, b); break;
-          case Op::Mul: as_.mul(x, d, a, b); break;
-          case Op::Div: as_.sdiv(x, d, a, b); break;
-          case Op::And: as_.and_(x, d, a, b); break;
-          case Op::Or: as_.orr(x, d, a, b); break;
-          case Op::Xor: as_.eor(x, d, a, b); break;
-          case Op::Shl: as_.lslv(x, d, a, b); break;
-          case Op::Lshr: as_.lsrv(x, d, a, b); break;
-          default: as_.asrv(x, d, a, b); break;
+          case Op::Add:
+            as_.add(x, d, a, b);
+            break;
+          case Op::Sub:
+            as_.sub(x, d, a, b);
+            break;
+          case Op::Mul:
+            as_.mul(x, d, a, b);
+            break;
+          case Op::Div:
+            as_.sdiv(x, d, a, b);
+            break;
+          case Op::And:
+            as_.and_(x, d, a, b);
+            break;
+          case Op::Or:
+            as_.orr(x, d, a, b);
+            break;
+          case Op::Xor:
+            as_.eor(x, d, a, b);
+            break;
+          case Op::Shl:
+            as_.lslv(x, d, a, b);
+            break;
+          case Op::Lshr:
+            as_.lsrv(x, d, a, b);
+            break;
+          default:
+            as_.asrv(x, d, a, b);
+            break;
         }
         return W(id, d);
       }
       if (t == Type::F64) {
         const int a = F(in.a, 0), b = F(in.b, 1), d = D(id, 1);
         switch (in.op) {
-          case Op::Add: as_.fadd(d, a, b); break;
-          case Op::Sub: as_.fsub(d, a, b); break;
-          case Op::Mul: as_.fmul(d, a, b); break;
-          default: as_.fdiv(d, a, b); break;
+          case Op::Add:
+            as_.fadd(d, a, b);
+            break;
+          case Op::Sub:
+            as_.fsub(d, a, b);
+            break;
+          case Op::Mul:
+            as_.fmul(d, a, b);
+            break;
+          default:
+            as_.fdiv(d, a, b);
+            break;
         }
         return W(id, d);
       }
       const int a = F(in.a, 0), d = D(id, 1);
       if ((in.op == Op::Shl || in.op == Op::Lshr)) {
         const int s = (int)(fn_->const_bits(in.b) & 63);
-        if (s == 0) as_.vmov(d, a);
-        else if (in.op == Op::Shl) as_.shl_2d(d, a, s);
-        else as_.ushr_2d(d, a, s);
+        if (s == 0)
+          as_.vmov(d, a);
+        else if (in.op == Op::Shl)
+          as_.shl_2d(d, a, s);
+        else
+          as_.ushr_2d(d, a, s);
         return W(id, d);
       }
       const int b = F(in.b, 1);
       uint32_t op = 0;
       switch (in.op) {
-        case Op::Add: op = t == Type::F64V ? Asm::VFADD : Asm::VADD; break;
-        case Op::Sub: op = t == Type::F64V ? Asm::VFSUB : Asm::VSUB; break;
-        case Op::Mul: op = Asm::VFMUL; break;
-        case Op::Div: op = Asm::VFDIV; break;
-        case Op::And: op = Asm::VAND; break;
-        case Op::Or: op = Asm::VORR; break;
-        default: op = Asm::VEOR; break;
+        case Op::Add:
+          op = t == Type::F64V ? Asm::VFADD : Asm::VADD;
+          break;
+        case Op::Sub:
+          op = t == Type::F64V ? Asm::VFSUB : Asm::VSUB;
+          break;
+        case Op::Mul:
+          op = Asm::VFMUL;
+          break;
+        case Op::Div:
+          op = Asm::VFDIV;
+          break;
+        case Op::And:
+          op = Asm::VAND;
+          break;
+        case Op::Or:
+          op = Asm::VORR;
+          break;
+        default:
+          op = Asm::VEOR;
+          break;
       }
       as_.rrr(op, d, a, b);
       return W(id, d);
@@ -277,14 +352,30 @@ void A64Emitter::inst(uint32_t id) {
       const int a = F(in.a, 0), d = D(id, 1);
       uint32_t op = 0;
       switch (in.op) {
-        case Op::Neg: op = v ? +Asm::VFNEG : +Asm::FNEG; break;
-        case Op::Abs: op = v ? +Asm::VFABS : +Asm::FABS; break;
-        case Op::Sqrt: op = v ? +Asm::VFSQRT : +Asm::FSQRT; break;
-        case Op::Floor: op = v ? +Asm::VFRINTM : +Asm::FRINTM; break;
-        case Op::Ceil: op = v ? +Asm::VFRINTP : +Asm::FRINTP; break;
-        case Op::Trunc: op = v ? +Asm::VFRINTZ : +Asm::FRINTZ; break;
-        case Op::Round: op = v ? +Asm::VFRINTA : +Asm::FRINTA; break;
-        default: op = v ? +Asm::VFRINTN : +Asm::FRINTN; break;
+        case Op::Neg:
+          op = v ? +Asm::VFNEG : +Asm::FNEG;
+          break;
+        case Op::Abs:
+          op = v ? +Asm::VFABS : +Asm::FABS;
+          break;
+        case Op::Sqrt:
+          op = v ? +Asm::VFSQRT : +Asm::FSQRT;
+          break;
+        case Op::Floor:
+          op = v ? +Asm::VFRINTM : +Asm::FRINTM;
+          break;
+        case Op::Ceil:
+          op = v ? +Asm::VFRINTP : +Asm::FRINTP;
+          break;
+        case Op::Trunc:
+          op = v ? +Asm::VFRINTZ : +Asm::FRINTZ;
+          break;
+        case Op::Round:
+          op = v ? +Asm::VFRINTA : +Asm::FRINTA;
+          break;
+        default:
+          op = v ? +Asm::VFRINTN : +Asm::FRINTN;
+          break;
       }
       as_.f1(op, d, a);
       return W(id, d);
@@ -307,8 +398,10 @@ void A64Emitter::inst(uint32_t id) {
       // a*b - c = (-c) + a*b and -(a*b) - c = (-c) - a*b. Negating c is
       // exact; negating the fused result is not (signed zeros).
       const bool negc = k == FmaKind::MulSub || k == FmaKind::NegMulSub;
-      if (negc) as_.f1(Asm::VFNEG, d, c);
-      else as_.vmov(d, c);
+      if (negc)
+        as_.f1(Asm::VFNEG, d, c);
+      else
+        as_.vmov(d, c);
       const bool sub = k == FmaKind::NegMulAdd || k == FmaKind::NegMulSub;
       as_.rrr(sub ? Asm::VFMLS : Asm::VFMLA, d, a, b);
       as_.vmov(dd, d);
@@ -331,15 +424,25 @@ void A64Emitter::inst(uint32_t id) {
       }
       const int a = F(in.a, 0), b = F(in.b, 1), d = D(id, 1);
       switch (c) {
-        case Cond::Eq: as_.rrr(Asm::VFCMEQ, d, a, b); break;
+        case Cond::Eq:
+          as_.rrr(Asm::VFCMEQ, d, a, b);
+          break;
         case Cond::Ne:
           as_.rrr(Asm::VFCMEQ, d, a, b);
           as_.f1(Asm::VNOT, d, d);
           break;
-        case Cond::Lt: as_.rrr(Asm::VFCMGT, d, b, a); break;
-        case Cond::Le: as_.rrr(Asm::VFCMGE, d, b, a); break;
-        case Cond::Gt: as_.rrr(Asm::VFCMGT, d, a, b); break;
-        case Cond::Ge: as_.rrr(Asm::VFCMGE, d, a, b); break;
+        case Cond::Lt:
+          as_.rrr(Asm::VFCMGT, d, b, a);
+          break;
+        case Cond::Le:
+          as_.rrr(Asm::VFCMGE, d, b, a);
+          break;
+        case Cond::Gt:
+          as_.rrr(Asm::VFCMGT, d, a, b);
+          break;
+        case Cond::Ge:
+          as_.rrr(Asm::VFCMGE, d, a, b);
+          break;
         default: {  // Ord / Uno
           const int t2 = scratch(1, 2);
           as_.rrr(Asm::VFCMEQ, t2, a, a);
@@ -373,9 +476,12 @@ void A64Emitter::inst(uint32_t id) {
     }
     case Op::Vselect: {
       const int m = F(in.a, 0), a = F(in.b, 1), b = F(in.c, 2), d = D(id, 1);
-      if (d == m) as_.rrr(Asm::VBSL, d, a, b);
-      else if (d == a) as_.rrr(Asm::VBIF, d, b, m);
-      else if (d == b) as_.rrr(Asm::VBIT, d, a, m);
+      if (d == m)
+        as_.rrr(Asm::VBSL, d, a, b);
+      else if (d == a)
+        as_.rrr(Asm::VBIF, d, b, m);
+      else if (d == b)
+        as_.rrr(Asm::VBIT, d, a, m);
       else {
         as_.vmov(d, m);
         as_.rrr(Asm::VBSL, d, a, b);
@@ -403,8 +509,10 @@ void A64Emitter::inst(uint32_t id) {
     case Op::Zext:
     case Op::Narrow: {
       const int a = G(in.a, 0), d = D(id, 0);
-      if (in.op == Op::Sext) as_.sxtw(d, a);
-      else as_.mov_w(d, a);
+      if (in.op == Op::Sext)
+        as_.sxtw(d, a);
+      else
+        as_.mov_w(d, a);
       return W(id, d);
     }
     case Op::I32ToF64:
@@ -435,7 +543,7 @@ void A64Emitter::inst(uint32_t id) {
     case Op::Load:
     case Op::Store: {
       const Type vt = in.type;
-      const int sz = vt == Type::I32 ? Asm::W4
+      const int sz = vt == Type::I32   ? Asm::W4
                      : vt == Type::I64 ? Asm::X8
                      : vt == Type::F64 ? Asm::D8
                                        : Asm::Q16;
@@ -443,8 +551,10 @@ void A64Emitter::inst(uint32_t id) {
       const int base = G(in.a, 0);
       const int cls = reg_class(vt);
       int r;
-      if (load) r = D(id, cls);
-      else r = cls ? F(in.c, 2) : G(in.c, 2);
+      if (load)
+        r = D(id, cls);
+      else
+        r = cls ? F(in.c, 2) : G(in.c, 2);
       if (in.aux2 & 1) {
         const int idx = G(in.b, 1);
         const int lg = Asm::log2_bytes(sz);
@@ -475,16 +585,20 @@ void A64Emitter::inst(uint32_t id) {
     }
     case Op::Vsplat: {
       const int d = D(id, 1);
-      if (t == Type::F64V) as_.dup_elem0(d, F(in.a, 0));
-      else as_.dup_x(d, G(in.a, 0));
+      if (t == Type::F64V)
+        as_.dup_elem0(d, F(in.a, 0));
+      else
+        as_.dup_x(d, G(in.a, 0));
       return W(id, d);
     }
     case Op::Vextract: {
       const int a = F(in.a, 0);
       if (t == Type::F64) {
         const int d = D(id, 1);
-        if (in.aux == 0) as_.vmov(d, a);
-        else as_.dup_d1(d, a);
+        if (in.aux == 0)
+          as_.vmov(d, a);
+        else
+          as_.dup_d1(d, a);
         return W(id, d);
       }
       const int d = D(id, 0);

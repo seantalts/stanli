@@ -144,11 +144,11 @@ RegInfo reg_info(const Target& t) {
   if (t.isa == Isa::A64) {
     // x15-x17 scratch (x16/x17 are IP0/IP1), x18 platform, x29 fp, x30 lr.
     set(r.order[0], &r.norder[0],
-        {9, 10, 11, 12, 13, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 19, 20, 21, 22, 23,
-         24, 25, 26, 27, 28});
+        {9, 10, 11, 12, 13, 14, 0,  1,  2,  3,  4,  5, 6,
+         7, 8,  19, 20, 21, 22, 23, 24, 25, 26, 27, 28});
     set(r.order[1], &r.norder[1],
-        {16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 0, 1, 2, 3, 4,
-         5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15});
+        {16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 0, 1,
+         2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15});
     r.callee_saved[0] = mask({19, 20, 21, 22, 23, 24, 25, 26, 27, 28});
     r.callee_saved[1] = mask({8, 9, 10, 11, 12, 13, 14, 15});
     r.callee_saved_bytes[0] = 8;
@@ -178,7 +178,8 @@ RegInfo reg_info(const Target& t) {
   r.vbytes = t.lanes * 8;
   if (t.abi == Abi::Win64) {
     set(r.order[0], &r.norder[0], {10, 11, 8, 9, 3, 6, 7, 12, 13, 14, 15});
-    set(r.order[1], &r.norder[1], {0, 1, 2, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15});
+    set(r.order[1], &r.norder[1],
+        {0, 1, 2, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15});
     r.callee_saved[0] = mask({3, 6, 7, 12, 13, 14, 15});
     r.callee_saved[1] = mask({6, 7, 8, 9, 10, 11, 12, 13, 14, 15});
     r.callee_saved_bytes[1] = 16;  // xmm6-15; ymm upper halves are volatile

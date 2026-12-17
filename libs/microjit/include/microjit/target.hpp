@@ -15,11 +15,12 @@ enum class Abi : uint8_t { AAPCS64, Apple64, SysV, Win64 };
 struct Target {
   Isa isa = Isa::A64;
   Abi abi = Abi::AAPCS64;
-  int lanes = 2;          // f64 lanes per vector register (W)
-  bool has_fma = false;   // fused multiply-add instructions
-  bool has_round = false; // floor/ceil/trunc/nearest instructions (frint*, roundsd)
-  bool vex = false;       // x86: VEX (AVX) encodings, three-operand SSE ops
-  bool avx2 = false;      // x86: 256-bit integer ops
+  int lanes = 2;         // f64 lanes per vector register (W)
+  bool has_fma = false;  // fused multiply-add instructions
+  bool has_round =
+      false;          // floor/ceil/trunc/nearest instructions (frint*, roundsd)
+  bool vex = false;   // x86: VEX (AVX) encodings, three-operand SSE ops
+  bool avx2 = false;  // x86: 256-bit integer ops
 
   int f64_lanes() const { return lanes; }
   const char* name() const;
@@ -42,16 +43,16 @@ bool host_can_run(const Target& t);
 struct RegInfo {
   int8_t order[2][32];  // allocatable registers in preference order
   int norder[2];
-  uint32_t callee_saved[2];     // bit per register
-  int callee_saved_bytes[2];    // how many low bytes a call preserves
-  int8_t scratch[2][3];         // never allocated; free in every instruction
-  int8_t args[2][8];            // argument registers
+  uint32_t callee_saved[2];   // bit per register
+  int callee_saved_bytes[2];  // how many low bytes a call preserves
+  int8_t scratch[2][3];       // never allocated; free in every instruction
+  int8_t args[2][8];          // argument registers
   int nargs[2];
-  bool positional = false;      // Win64: argument i uses slot i of either class
+  bool positional = false;  // Win64: argument i uses slot i of either class
   int8_t ret[2];
-  int shadow = 0;               // home space the caller reserves (Win64: 32)
-  bool apple_stack = false;     // stack arguments packed by natural size
-  int vbytes = 16;              // bytes of a vector register as used (16, 32)
+  int shadow = 0;            // home space the caller reserves (Win64: 32)
+  bool apple_stack = false;  // stack arguments packed by natural size
+  int vbytes = 16;           // bytes of a vector register as used (16, 32)
 };
 RegInfo reg_info(const Target& t);
 

@@ -16,8 +16,21 @@ namespace microjit {
 namespace a64 {
 
 enum Cond : uint32_t {
-  EQ = 0, NE = 1, HS = 2, LO = 3, MI = 4, PL = 5, VS = 6, VC = 7,
-  HI = 8, LS = 9, GE = 10, LT = 11, GT = 12, LE = 13, AL = 14
+  EQ = 0,
+  NE = 1,
+  HS = 2,
+  LO = 3,
+  MI = 4,
+  PL = 5,
+  VS = 6,
+  VC = 7,
+  HI = 8,
+  LS = 9,
+  GE = 10,
+  LT = 11,
+  GT = 12,
+  LE = 13,
+  AL = 14
 };
 inline Cond invert(Cond c) { return (Cond)((uint32_t)c ^ 1u); }
 constexpr int ZR = 31, SP = 31;
@@ -50,7 +63,8 @@ class Asm {
       const int64_t d = to - (int64_t)f.at;
       uint32_t& x = w[f.at];
       if (f.kind == 0) {
-        if (d < -(1 << 25) || d >= (1 << 25)) return fail("b out of range"), false;
+        if (d < -(1 << 25) || d >= (1 << 25))
+          return fail("b out of range"), false;
         x |= (uint32_t)(d & 0x3FFFFFF);
       } else {
         if (d < -(1 << 18) || d >= (1 << 18))
@@ -102,13 +116,17 @@ class Asm {
     for (int hw = 0; hw < 4; ++hw) {
       const uint32_t p = (uint32_t)(v >> (16 * hw)) & 0xFFFF;
       if (p == 0) continue;
-      if (!done) movz(true, d, p, hw);
-      else movk(true, d, p, hw);
+      if (!done)
+        movz(true, d, p, hw);
+      else
+        movk(true, d, p, hw);
       done = true;
     }
     if (!done) movz(true, d, 0, 0);
   }
-  void mov(int d, int n) { if (d != n) rrr(0xAA0003E0u, d, 0, n); }  // orr
+  void mov(int d, int n) {
+    if (d != n) rrr(0xAA0003E0u, d, 0, n);
+  }                                                        // orr
   void mov_w(int d, int n) { rrr(0x2A0003E0u, d, 0, n); }  // zero-extends
   void add(bool x, int d, int n, int m) { rrr(sf(x) | 0x0B000000u, d, n, m); }
   void sub(bool x, int d, int n, int m) { rrr(sf(x) | 0x4B000000u, d, n, m); }
@@ -178,26 +196,38 @@ class Asm {
   enum Size { W4 = 4, X8 = 8, D8 = 108, Q16 = 116 };
   static uint32_t uimm_op(int sz, bool load) {
     switch (sz) {
-      case W4: return load ? 0xB9400000u : 0xB9000000u;
-      case X8: return load ? 0xF9400000u : 0xF9000000u;
-      case D8: return load ? 0xFD400000u : 0xFD000000u;
-      default: return load ? 0x3DC00000u : 0x3D800000u;
+      case W4:
+        return load ? 0xB9400000u : 0xB9000000u;
+      case X8:
+        return load ? 0xF9400000u : 0xF9000000u;
+      case D8:
+        return load ? 0xFD400000u : 0xFD000000u;
+      default:
+        return load ? 0x3DC00000u : 0x3D800000u;
     }
   }
   static uint32_t unscaled_op(int sz, bool load) {
     switch (sz) {
-      case W4: return load ? 0xB8400000u : 0xB8000000u;
-      case X8: return load ? 0xF8400000u : 0xF8000000u;
-      case D8: return load ? 0xFC400000u : 0xFC000000u;
-      default: return load ? 0x3CC00000u : 0x3C800000u;
+      case W4:
+        return load ? 0xB8400000u : 0xB8000000u;
+      case X8:
+        return load ? 0xF8400000u : 0xF8000000u;
+      case D8:
+        return load ? 0xFC400000u : 0xFC000000u;
+      default:
+        return load ? 0x3CC00000u : 0x3C800000u;
     }
   }
   static uint32_t regoff_op(int sz, bool load) {  // [n, m] option lsl, S=0
     switch (sz) {
-      case W4: return load ? 0xB8606800u : 0xB8206800u;
-      case X8: return load ? 0xF8606800u : 0xF8206800u;
-      case D8: return load ? 0xFC606800u : 0xFC206800u;
-      default: return load ? 0x3CE06800u : 0x3CA06800u;
+      case W4:
+        return load ? 0xB8606800u : 0xB8206800u;
+      case X8:
+        return load ? 0xF8606800u : 0xF8206800u;
+      case D8:
+        return load ? 0xFC606800u : 0xFC206800u;
+      default:
+        return load ? 0x3CE06800u : 0x3CA06800u;
     }
   }
   static int log2_bytes(int sz) {
@@ -243,17 +273,31 @@ class Asm {
     put(op | (uint32_t)m << 16 | (uint32_t)a << 10 | (uint32_t)n << 5 |
         (uint32_t)d);
   }
-  void f1(uint32_t op, int d, int n) { put(op | (uint32_t)n << 5 | (uint32_t)d); }
+  void f1(uint32_t op, int d, int n) {
+    put(op | (uint32_t)n << 5 | (uint32_t)d);
+  }
   enum : uint32_t {
-    FSQRT = 0x1E61C000u, FNEG = 0x1E614000u, FABS = 0x1E60C000u,
-    FRINTM = 0x1E654000u, FRINTP = 0x1E64C000u, FRINTZ = 0x1E65C000u,
-    FRINTA = 0x1E664000u, FRINTN = 0x1E644000u,
-    SCVTF_X = 0x9E620000u, SCVTF_W = 0x1E620000u,
-    FCVTZS_X = 0x9E780000u, FCVTZS_W = 0x1E780000u,
-    FMOV_DX = 0x9E670000u, FMOV_XD = 0x9E660000u
+    FSQRT = 0x1E61C000u,
+    FNEG = 0x1E614000u,
+    FABS = 0x1E60C000u,
+    FRINTM = 0x1E654000u,
+    FRINTP = 0x1E64C000u,
+    FRINTZ = 0x1E65C000u,
+    FRINTA = 0x1E664000u,
+    FRINTN = 0x1E644000u,
+    SCVTF_X = 0x9E620000u,
+    SCVTF_W = 0x1E620000u,
+    FCVTZS_X = 0x9E780000u,
+    FCVTZS_W = 0x1E780000u,
+    FMOV_DX = 0x9E670000u,
+    FMOV_XD = 0x9E660000u
   };
-  void fmov(int d, int n) { if (d != n) f1(0x1E604000u, d, n); }
-  void fcmp(int n, int m) { put(0x1E602000u | (uint32_t)m << 16 | (uint32_t)n << 5); }
+  void fmov(int d, int n) {
+    if (d != n) f1(0x1E604000u, d, n);
+  }
+  void fcmp(int n, int m) {
+    put(0x1E602000u | (uint32_t)m << 16 | (uint32_t)n << 5);
+  }
   void fcsel(int d, int n, int m, Cond c) {
     put(0x1E600C00u | (uint32_t)m << 16 | (uint32_t)c << 12 | (uint32_t)n << 5 |
         (uint32_t)d);
@@ -263,29 +307,54 @@ class Asm {
 
   // --- NEON (2d) ----------------------------------------------------------
   enum : uint32_t {
-    VFADD = 0x4E60D400u, VFSUB = 0x4EE0D400u, VFMUL = 0x6E60DC00u,
-    VFDIV = 0x6E60FC00u, VFMLA = 0x4E60CC00u, VFMLS = 0x4EE0CC00u,
-    VADD = 0x4EE08400u, VSUB = 0x6EE08400u, VAND = 0x4E201C00u,
-    VORR = 0x4EA01C00u, VEOR = 0x6E201C00u, VBSL = 0x6E601C00u,
-    VBIT = 0x6EA01C00u, VBIF = 0x6EE01C00u, VFCMEQ = 0x4E60E400u,
-    VFCMGE = 0x6E60E400u, VFCMGT = 0x6EE0E400u,
-    VFSQRT = 0x6EE1F800u, VFNEG = 0x6EE0F800u, VFABS = 0x4EE0F800u,
-    VFRINTM = 0x4E619800u, VFRINTP = 0x4EE18800u, VFRINTZ = 0x4EE19800u,
-    VFRINTA = 0x6E618800u, VFRINTN = 0x4E618800u, VNOT = 0x6E205800u,
-    ADDP_D = 0x5EF1B800u, FADDP_D = 0x7E70D800u
+    VFADD = 0x4E60D400u,
+    VFSUB = 0x4EE0D400u,
+    VFMUL = 0x6E60DC00u,
+    VFDIV = 0x6E60FC00u,
+    VFMLA = 0x4E60CC00u,
+    VFMLS = 0x4EE0CC00u,
+    VADD = 0x4EE08400u,
+    VSUB = 0x6EE08400u,
+    VAND = 0x4E201C00u,
+    VORR = 0x4EA01C00u,
+    VEOR = 0x6E201C00u,
+    VBSL = 0x6E601C00u,
+    VBIT = 0x6EA01C00u,
+    VBIF = 0x6EE01C00u,
+    VFCMEQ = 0x4E60E400u,
+    VFCMGE = 0x6E60E400u,
+    VFCMGT = 0x6EE0E400u,
+    VFSQRT = 0x6EE1F800u,
+    VFNEG = 0x6EE0F800u,
+    VFABS = 0x4EE0F800u,
+    VFRINTM = 0x4E619800u,
+    VFRINTP = 0x4EE18800u,
+    VFRINTZ = 0x4EE19800u,
+    VFRINTA = 0x6E618800u,
+    VFRINTN = 0x4E618800u,
+    VNOT = 0x6E205800u,
+    ADDP_D = 0x5EF1B800u,
+    FADDP_D = 0x7E70D800u
   };
-  void vmov(int d, int n) { if (d != n) rrr(VORR, d, n, n); }
-  void dup_x(int d, int n) { f1(0x4E080C00u, d, n); }       // vd.2d = xn
-  void dup_elem0(int d, int n) { f1(0x4E080400u, d, n); }   // vd.2d = vn.d[0]
-  void ins_x(int d, int lane, int n) {                        // vd.d[lane] = xn
+  void vmov(int d, int n) {
+    if (d != n) rrr(VORR, d, n, n);
+  }
+  void dup_x(int d, int n) { f1(0x4E080C00u, d, n); }      // vd.2d = xn
+  void dup_elem0(int d, int n) { f1(0x4E080400u, d, n); }  // vd.2d = vn.d[0]
+  void ins_x(int d, int lane, int n) {                     // vd.d[lane] = xn
     f1(lane ? 0x4E181C00u : 0x4E081C00u, d, n);
   }
-  void ins_elem(int d, int lane, int n, int src_lane) {      // vd.d[lane] = vn.d[src]
+  void ins_elem(int d, int lane, int n,
+                int src_lane) {  // vd.d[lane] = vn.d[src]
     put(0x6E000400u | (uint32_t)((lane << 4) | 8) << 16 |
         (uint32_t)(src_lane << 3) << 11 | (uint32_t)n << 5 | (uint32_t)d);
   }
-  void umov(int d, int n, int lane) { f1(lane ? 0x4E183C00u : 0x4E083C00u, d, n); }
-  void shl_2d(int d, int n, int s) { f1(0x4F405400u | (uint32_t)s << 16, d, n); }
+  void umov(int d, int n, int lane) {
+    f1(lane ? 0x4E183C00u : 0x4E083C00u, d, n);
+  }
+  void shl_2d(int d, int n, int s) {
+    f1(0x4F405400u | (uint32_t)s << 16, d, n);
+  }
   void ushr_2d(int d, int n, int s) {  // 1 <= s <= 64
     f1(0x6F000400u | (uint32_t)(128 - s) << 16, d, n);
   }

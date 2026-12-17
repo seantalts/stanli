@@ -25,8 +25,8 @@ struct Key {
 };
 struct KeyHash {
   size_t operator()(const Key& k) const {
-    uint64_t h = (uint64_t)k.op | (uint64_t)k.type << 8 | (uint64_t)k.aux << 16 |
-                 (uint64_t)k.aux2 << 24;
+    uint64_t h = (uint64_t)k.op | (uint64_t)k.type << 8 |
+                 (uint64_t)k.aux << 16 | (uint64_t)k.aux2 << 24;
     h = h * 0x9E3779B97F4A7C15ull ^ k.a;
     h = h * 0x9E3779B97F4A7C15ull ^ k.b;
     h = h * 0x9E3779B97F4A7C15ull ^ k.c;
@@ -69,7 +69,9 @@ class Opt {
   uint64_t cb(uint32_t v) const { return fn_.const_bits(v); }
   void replace(uint32_t id, uint32_t with) { repl_[id] = with; }
   void make_const(Inst& in, Type t, uint64_t bits) {
-    in.op = t == Type::I32 ? Op::ConstI32 : t == Type::I64 ? Op::ConstI64 : Op::ConstF64;
+    in.op = t == Type::I32   ? Op::ConstI32
+            : t == Type::I64 ? Op::ConstI64
+                             : Op::ConstF64;
     in.type = t;
     in.aux = in.aux2 = 0;
     in.a = (uint32_t)bits;
@@ -98,7 +100,8 @@ class Opt {
 // parameter itself) become v.
 void Opt::params() {
   const std::vector<uint32_t> order = rpo(fn_);
-  std::vector<std::vector<std::pair<uint32_t, int>>> in_edges(fn_.blocks.size());
+  std::vector<std::vector<std::pair<uint32_t, int>>> in_edges(
+      fn_.blocks.size());
   bool changed = true;
   while (changed) {
     changed = false;
@@ -113,8 +116,10 @@ void Opt::params() {
           if (repl_[p] != kNone) continue;
           const uint32_t a = R(e[k].args[i]);
           if (a == p) continue;
-          if (seen[p] == kNone) seen[p] = a;
-          else if (seen[p] != a) seen[p] = kNone - 1;  // several values
+          if (seen[p] == kNone)
+            seen[p] = a;
+          else if (seen[p] != a)
+            seen[p] = kNone - 1;  // several values
         }
       }
     }
@@ -153,7 +158,8 @@ bool Opt::simplify(uint32_t id) {
       }
       if (t == Type::I32 || t == Type::I64) {
         if (is_c(in.b)) {
-          const uint64_t k = t == Type::I32 ? (uint64_t)(uint32_t)cb(in.b) : cb(in.b);
+          const uint64_t k =
+              t == Type::I32 ? (uint64_t)(uint32_t)cb(in.b) : cb(in.b);
           const uint64_t ones = t == Type::I32 ? 0xFFFFFFFFull : ~0ull;
           switch (in.op) {
             case Op::Add:
@@ -165,7 +171,8 @@ bool Opt::simplify(uint32_t id) {
             case Op::Shl:
             case Op::Lshr:
             case Op::Ashr:
-              if ((k & (t == Type::I32 ? 31 : 63)) == 0) return replace(id, in.a), true;
+              if ((k & (t == Type::I32 ? 31 : 63)) == 0)
+                return replace(id, in.a), true;
               break;
             case Op::Mul:
               if (k == 1) return replace(id, in.a), true;
@@ -193,16 +200,20 @@ bool Opt::simplify(uint32_t id) {
           }
         }
         if (in.a == in.b) {
-          if (in.op == Op::Sub || in.op == Op::Xor) return make_const(in, t, 0), false;
-          if (in.op == Op::And || in.op == Op::Or) return replace(id, in.a), true;
+          if (in.op == Op::Sub || in.op == Op::Xor)
+            return make_const(in, t, 0), false;
+          if (in.op == Op::And || in.op == Op::Or)
+            return replace(id, in.a), true;
         }
       }
       if (t == Type::F64 && is_c(in.b)) {
         const uint64_t k = cb(in.b);
-        const uint64_t one = 0x3FF0000000000000ull, pzero = 0, nzero = 1ull << 63;
+        const uint64_t one = 0x3FF0000000000000ull, pzero = 0,
+                       nzero = 1ull << 63;
         if ((in.op == Op::Mul || in.op == Op::Div) && k == one)
           return replace(id, in.a), true;  // x * 1, x / 1
-        if ((in.op == Op::Sub && k == pzero) || (in.op == Op::Add && k == nzero))
+        if ((in.op == Op::Sub && k == pzero) ||
+            (in.op == Op::Add && k == nzero))
           return replace(id, in.a), true;  // x - (+0), x + (-0)
         if (in.op == Op::Mul && k == 0x4000000000000000ull) {  // x * 2 -> x + x
           in.op = Op::Add;
@@ -219,7 +230,8 @@ bool Opt::simplify(uint32_t id) {
     case Op::Trunc:
     case Op::Round:
     case Op::RoundEven:
-      if (scalar && is_c(in.a)) return make_const(in, t, sem::unop(in.op, t, cb(in.a))), false;
+      if (scalar && is_c(in.a))
+        return make_const(in, t, sem::unop(in.op, t, cb(in.a))), false;
       if (in.op == Op::Neg && fn_.insts[in.a].op == Op::Neg)
         return replace(id, fn_.insts[in.a].a), true;
       if ((in.op == Op::Floor || in.op == Op::Ceil || in.op == Op::Trunc ||
@@ -229,12 +241,17 @@ bool Opt::simplify(uint32_t id) {
       return false;
     case Op::Fma:
       if (t == Type::F64 && is_c(in.a) && is_c(in.b) && is_c(in.c))
-        return make_const(in, t, sem::fma((FmaKind)in.aux, cb(in.a), cb(in.b), cb(in.c))), false;
+        return make_const(
+                   in, t,
+                   sem::fma((FmaKind)in.aux, cb(in.a), cb(in.b), cb(in.c))),
+               false;
       return false;
     case Op::Cmp: {
       const Type st = fn_.insts[in.a].type;
       if (st != Type::F64V && is_c(in.a) && is_c(in.b))
-        return make_const(in, Type::I32, sem::cmp((Cond)in.aux, st, cb(in.a), cb(in.b))), false;
+        return make_const(in, Type::I32,
+                          sem::cmp((Cond)in.aux, st, cb(in.a), cb(in.b))),
+               false;
       if (in.a == in.b && (st == Type::I32 || st == Type::I64)) {
         const Cond c = (Cond)in.aux;
         const bool r = c == Cond::Eq || c == Cond::Le || c == Cond::Ge ||
@@ -244,7 +261,8 @@ bool Opt::simplify(uint32_t id) {
       return false;
     }
     case Op::Select:
-      if (is_c(in.a)) return replace(id, (uint32_t)cb(in.a) ? in.b : in.c), true;
+      if (is_c(in.a))
+        return replace(id, (uint32_t)cb(in.a) ? in.b : in.c), true;
       if (in.b == in.c) return replace(id, in.b), true;
       return false;
     case Op::Bitcast:
@@ -255,9 +273,11 @@ bool Opt::simplify(uint32_t id) {
     case Op::I64ToF64:
     case Op::F64ToI32:
     case Op::F64ToI64: {
-      if (scalar && is_c(in.a)) return make_const(in, t, sem::convert(in.op, cb(in.a))), false;
+      if (scalar && is_c(in.a))
+        return make_const(in, t, sem::convert(in.op, cb(in.a))), false;
       const Inst& src = fn_.insts[in.a];
-      if (in.op == Op::Bitcast && src.op == Op::Bitcast && fn_.insts[src.a].type == t)
+      if (in.op == Op::Bitcast && src.op == Op::Bitcast &&
+          fn_.insts[src.a].type == t)
         return replace(id, src.a), true;
       if (in.op == Op::Narrow && (src.op == Op::Sext || src.op == Op::Zext))
         return replace(id, src.a), true;
@@ -296,7 +316,8 @@ bool Opt::simplify(uint32_t id) {
       Function::Edge e[2];
       fn_.succs(in, e);
       int take = -1;
-      if (is_c(in.a)) take = (uint32_t)cb(in.a) ? 0 : 1;
+      if (is_c(in.a))
+        take = (uint32_t)cb(in.a) ? 0 : 1;
       else if (e[0].block == e[1].block && e[0].n == e[1].n &&
                std::equal(e[0].args, e[0].args + e[0].n, e[1].args))
         take = 0;
@@ -333,11 +354,14 @@ void Opt::forward_block(uint32_t b) {
   };
   std::vector<Entry> mem;
   const int W = fn_.lanes;
-  auto size = [W](Type t) { return t == Type::I32 ? 4 : is_vector(t) ? 8 * W : 8; };
+  auto size = [W](Type t) {
+    return t == Type::I32 ? 4 : is_vector(t) ? 8 * W : 8;
+  };
   auto private_alloca = [&](uint32_t v) {
     return fn_.insts[v].op == Op::Alloca && !escapes_[v];
   };
-  auto may_alias = [&](const Entry& e, uint32_t base, bool idx, uint32_t key, Type t) {
+  auto may_alias = [&](const Entry& e, uint32_t base, bool idx, uint32_t key,
+                       Type t) {
     if (e.base != base) {
       // A pointer that is not a private alloca cannot point into one.
       return !(private_alloca(e.base) || private_alloca(base));
@@ -362,8 +386,9 @@ void Opt::forward_block(uint32_t b) {
       if (in.op == Op::Load) {
         bool hit = false;
         for (const Entry& e : mem)
-          if (e.base == probe.base && e.idx == probe.idx && e.key == probe.key &&
-              e.scale == probe.scale && e.type == probe.type) {
+          if (e.base == probe.base && e.idx == probe.idx &&
+              e.key == probe.key && e.scale == probe.scale &&
+              e.type == probe.type) {
             replace(id, e.value);
             hit = true;
             break;
@@ -428,8 +453,9 @@ void Opt::run() {
       const Inst& in = fn_.insts[id];
       for_each_operand(fn_, in, [&](uint32_t u) {
         if (fn_.insts[u].op != Op::Alloca) return;
-        const bool as_base = (in.op == Op::Load || in.op == Op::Store) && in.a == u &&
-                             !((in.aux2 & 1) && in.b == u) && !(in.op == Op::Store && in.c == u);
+        const bool as_base = (in.op == Op::Load || in.op == Op::Store) &&
+                             in.a == u && !((in.aux2 & 1) && in.b == u) &&
+                             !(in.op == Op::Store && in.c == u);
         if (!as_base) escapes_[u] = 1;
       });
     }
@@ -456,11 +482,18 @@ void Opt::run() {
       std::vector<uint32_t>& insts = fn_.blocks[f.b].insts;
       size_t w = 0;
       for (uint32_t id : insts) {
-        for_each_operand_mut(fn_, fn_.insts[id], [&](uint32_t& u) { u = R(u); });
+        for_each_operand_mut(fn_, fn_.insts[id],
+                             [&](uint32_t& u) { u = R(u); });
         if (simplify(id)) continue;
         const Inst& in = fn_.insts[id];  // simplify may grow fn_.insts
         if (is_pure(in.op)) {
-          Key k{(uint8_t)in.op, (uint8_t)in.type, in.aux, in.aux2, in.a, in.b, in.c};
+          Key k{(uint8_t)in.op,
+                (uint8_t)in.type,
+                in.aux,
+                in.aux2,
+                in.a,
+                in.b,
+                in.c};
           if (commutative(in.op, in.type) && k.a > k.b) std::swap(k.a, k.b);
           auto it = table_.find(k);
           if (it != table_.end()) {

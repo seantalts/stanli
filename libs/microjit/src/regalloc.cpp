@@ -45,7 +45,8 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   if (stress) {
     for (int cls = 0; cls < 2; ++cls) {
       int8_t* o = ri.order[cls];
-      for (int i = ri.norder[cls] - 1; i > 0; --i) std::swap(o[i], o[rnd((uint32_t)i + 1)]);
+      for (int i = ri.norder[cls] - 1; i > 0; --i)
+        std::swap(o[i], o[rnd((uint32_t)i + 1)]);
       if (rnd(2)) ri.norder[cls] = 1 + (int)rnd(3);
     }
   }
@@ -137,7 +138,8 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
       for (size_t ii = bd.insts.size(); ii-- > 0;) {
         const uint32_t id = bd.insts[ii];
         bclr(cur.data(), id);
-        for_each_operand(fn, fn.insts[id], [&](uint32_t u) { bset(cur.data(), u); });
+        for_each_operand(fn, fn.insts[id],
+                         [&](uint32_t u) { bset(cur.data(), u); });
       }
       for (uint32_t p : bd.params) bclr(cur.data(), p);
       uint64_t* li = live_in.row(b);
@@ -280,9 +282,8 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     for (uint32_t id : fn.blocks[b].insts)
       if (start[id] >= 0 && used[id]) ivs.push_back(id);
   }
-  std::stable_sort(ivs.begin(), ivs.end(), [&](uint32_t a, uint32_t b) {
-    return start[a] < start[b];
-  });
+  std::stable_sort(ivs.begin(), ivs.end(),
+                   [&](uint32_t a, uint32_t b) { return start[a] < start[b]; });
 
   uint32_t owner[2][32];
   for (auto& o : owner)
@@ -290,7 +291,9 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   std::vector<uint32_t> active;
   std::vector<uint8_t> needs_save(nv, 0);
   std::vector<uint8_t> spilled(nv, 0);
-  auto is_callee = [&](int cls, int r) { return (ri.callee_saved[cls] >> r) & 1u; };
+  auto is_callee = [&](int cls, int r) {
+    return (ri.callee_saved[cls] >> r) & 1u;
+  };
   auto preserves = [&](int cls, int r, uint32_t v) {
     return is_callee(cls, r) &&
            ri.callee_saved_bytes[cls] >= value_bytes(fn.insts[v].type, ri);
@@ -329,8 +332,8 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
               if (l.kind == Loc::Reg && nh < 4) hints[nh++] = l.reg;
             }
         }
-      } else if (in.op != Op::Call && in.op != Op::Load &&
-                 in.op != Op::Store && in.a != kNone && in.a < nv &&
+      } else if (in.op != Op::Call && in.op != Op::Load && in.op != Op::Store &&
+                 in.a != kNone && in.a < nv &&
                  !(in.op == Op::Alloca || fn.is_const(v)) &&
                  end[in.a] == start[v] && out.loc[in.a].kind == Loc::Reg &&
                  reg_class(fn.insts[in.a].type) == cls) {
@@ -341,8 +344,10 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
         hints[nh++] = out.loc[flows_to[v]].reg;
       if (abi_hint[v] >= 0 && nh < 4) hints[nh++] = abi_hint[v];
       if (stress && nh > 0) {
-        if (rnd(3) == 0) nh = 0;
-        else std::rotate(hints, hints + rnd((uint32_t)nh), hints + nh);
+        if (rnd(3) == 0)
+          nh = 0;
+        else
+          std::rotate(hints, hints + rnd((uint32_t)nh), hints + nh);
       }
     }
     int pick = -1;

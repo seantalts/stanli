@@ -4,7 +4,8 @@
 # the standard streams, abort/exit, the assert failure path, sprintf, or the
 # C rand family. The objects are stanli_ir_objects, stanli_runtime_objects
 # and the sources that only the shared library compiles (capi.cpp,
-# function.cpp, build_id.cpp); no file among them is exempt. Not covered:
+# function.cpp, build_id.cpp), plus the microjit library (libs/microjit);
+# no file among them is exempt. Not covered:
 # stanc_embed_c.cpp (built only with the embedded compiler) and symbols that
 # the linker adds from toolchain archives, which only a linked library shows.
 #
@@ -45,7 +46,7 @@ cmake -B "$BUILD_DIR" -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release \
   "${EXTRA_FLAGS[@]}"
 jobs=$(tools/build_jobs.sh)
 cmake --build "$BUILD_DIR" --target stanli_ir_objects stanli_runtime_objects \
-  --parallel "$jobs"
+  microjit --parallel "$jobs"
 cmake --build "$BUILD_DIR" --target runtime/src/capi.cpp.o \
   runtime/src/function.cpp.o runtime/src/build_id.cpp.o --parallel "$jobs"
 
@@ -85,6 +86,7 @@ while IFS= read -r -d '' obj; do
 done < <(find "$BUILD_DIR/CMakeFiles/stanli_ir_objects.dir" \
               "$BUILD_DIR/CMakeFiles/stanli_runtime_objects.dir" \
               "$BUILD_DIR/CMakeFiles/stanli_shared.dir" \
+              "$BUILD_DIR/libs/microjit/CMakeFiles/microjit.dir" \
               -name '*.o' -print0)
 
 if [ "$found" -ne 0 ]; then

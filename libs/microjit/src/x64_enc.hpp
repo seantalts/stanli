@@ -17,14 +17,41 @@ namespace microjit {
 namespace x64 {
 
 enum Gpr : int {
-  RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7,
-  R8 = 8, R9 = 9, R10 = 10, R11 = 11, R12 = 12, R13 = 13, R14 = 14, R15 = 15
+  RAX = 0,
+  RCX = 1,
+  RDX = 2,
+  RBX = 3,
+  RSP = 4,
+  RBP = 5,
+  RSI = 6,
+  RDI = 7,
+  R8 = 8,
+  R9 = 9,
+  R10 = 10,
+  R11 = 11,
+  R12 = 12,
+  R13 = 13,
+  R14 = 14,
+  R15 = 15
 };
 // Condition codes (low nibble of jcc / setcc / cmovcc).
 enum CC : uint8_t {
-  CC_O = 0, CC_NO = 1, CC_B = 2, CC_AE = 3, CC_E = 4, CC_NE = 5, CC_BE = 6,
-  CC_A = 7, CC_S = 8, CC_NS = 9, CC_P = 10, CC_NP = 11, CC_L = 12, CC_GE = 13,
-  CC_LE = 14, CC_G = 15
+  CC_O = 0,
+  CC_NO = 1,
+  CC_B = 2,
+  CC_AE = 3,
+  CC_E = 4,
+  CC_NE = 5,
+  CC_BE = 6,
+  CC_A = 7,
+  CC_S = 8,
+  CC_NS = 9,
+  CC_P = 10,
+  CC_NP = 11,
+  CC_L = 12,
+  CC_GE = 13,
+  CC_LE = 14,
+  CC_G = 15
 };
 // ALU ops: the /digit of 81 /n and the base opcode of `op r/m, r`.
 enum Alu : uint8_t { ADD = 0, OR = 1, AND = 4, SUB = 5, XOR = 6, CMP = 7 };
@@ -114,8 +141,10 @@ class Asm {
         return false;
       }
       const int64_t d = to - (int64_t)(f.at + 4 + (size_t)f.tail);
-      if (d < INT32_MIN || d > INT32_MAX) return fail("rel32 out of range"), false;
-      for (int i = 0; i < 4; ++i) b[f.at + (size_t)i] = (uint8_t)((uint32_t)d >> (8 * i));
+      if (d < INT32_MIN || d > INT32_MAX)
+        return fail("rel32 out of range"), false;
+      for (int i = 0; i < 4; ++i)
+        b[f.at + (size_t)i] = (uint8_t)((uint32_t)d >> (8 * i));
     }
     return err.empty();
   }
@@ -129,7 +158,9 @@ class Asm {
   void rex_m(bool w, int r, const Mem& m, bool force = false) {
     rex(w, r, m.index < 0 ? 0 : m.index, m.base < 0 ? 0 : m.base, force);
   }
-  void modrm_r(int reg, int rm) { b8((uint8_t)(0xC0 | (reg & 7) << 3 | (rm & 7))); }
+  void modrm_r(int reg, int rm) {
+    b8((uint8_t)(0xC0 | (reg & 7) << 3 | (rm & 7)));
+  }
   // ModRM, SIB and displacement; `tail` counts the immediate bytes that
   // follow (RIP-relative displacements are relative to the next insn).
   void modrm_m(int reg, const Mem& m, int tail) {
@@ -141,7 +172,9 @@ class Asm {
       return;
     }
     const int bb = m.base & 7;
-    const int md = (m.disp == 0 && bb != 5) ? 0 : (m.disp >= -128 && m.disp <= 127) ? 1 : 2;
+    const int md = (m.disp == 0 && bb != 5)            ? 0
+                   : (m.disp >= -128 && m.disp <= 127) ? 1
+                                                       : 2;
     if (m.index >= 0) {
       b8((uint8_t)(md << 6 | r | 4));
       b8((uint8_t)(m.scale << 6 | (m.index & 7) << 3 | bb));
@@ -155,21 +188,25 @@ class Asm {
     if (md == 2) d32((uint32_t)m.disp);
   }
   // [pre] [REX] [0F [38|3A]] op ModRM; rm is a register when m is null.
-  void legacy(uint8_t pre, int map, bool w, uint8_t op, int reg, int rm, const Mem* m,
-              int tail, bool force_rex = false) {
+  void legacy(uint8_t pre, int map, bool w, uint8_t op, int reg, int rm,
+              const Mem* m, int tail, bool force_rex = false) {
     if (pre) b8(pre);
-    if (m) rex_m(w, reg, *m, force_rex);
-    else rex(w, reg, 0, rm, force_rex);
+    if (m)
+      rex_m(w, reg, *m, force_rex);
+    else
+      rex(w, reg, 0, rm, force_rex);
     if (map >= 1) b8(0x0F);
     if (map == 2) b8(0x38);
     if (map == 3) b8(0x3A);
     b8(op);
-    if (m) modrm_m(reg, *m, tail);
-    else modrm_r(reg, rm);
+    if (m)
+      modrm_m(reg, *m, tail);
+    else
+      modrm_r(reg, rm);
   }
   // VEX: pp, map, W, L (256-bit), vvvv (the extra source, 0 when none).
-  void vexop(int pp, int map, bool w, bool l256, uint8_t op, int reg, int vvvv, int rm,
-             const Mem* m, int tail) {
+  void vexop(int pp, int map, bool w, bool l256, uint8_t op, int reg, int vvvv,
+             int rm, const Mem* m, int tail) {
     const int x = m && m->index >= 0 ? m->index : 0;
     const int bb = m ? (m->base >= 0 ? m->base : 0) : rm;
     const bool R = (reg & 8) != 0, X = (x & 8) != 0, B = (bb & 8) != 0;
@@ -183,8 +220,10 @@ class Asm {
       b8((uint8_t)((w ? 0x80 : 0) | last));
     }
     b8(op);
-    if (m) modrm_m(reg, *m, tail);
-    else modrm_r(reg, rm);
+    if (m)
+      modrm_m(reg, *m, tail);
+    else
+      modrm_r(reg, rm);
   }
   // An SSE-family op `reg = reg op rm` (legacy) or `reg = src1 op rm`
   // (VEX, src1 = vvvv; -1 means none). imm < 0: no immediate.
@@ -200,7 +239,8 @@ class Asm {
     if (imm >= 0) b8((uint8_t)imm);
   }
 
-  // --- integer ----------------------------------------------------------------
+  // --- integer
+  // ----------------------------------------------------------------
   void mov_rr(bool w, int d, int s) {
     if (d == s && w) return;
     legacy(0, 0, w, 0x89, s, d, nullptr, 0);
@@ -222,7 +262,9 @@ class Asm {
     }
   }
   void load(bool w, int r, const Mem& m) { legacy(0, 0, w, 0x8B, r, 0, &m, 0); }
-  void store(bool w, const Mem& m, int r) { legacy(0, 0, w, 0x89, r, 0, &m, 0); }
+  void store(bool w, const Mem& m, int r) {
+    legacy(0, 0, w, 0x89, r, 0, &m, 0);
+  }
   void lea(int r, const Mem& m) { legacy(0, 0, true, 0x8D, r, 0, &m, 0); }
   void lea32(int r, const Mem& m) { legacy(0, 0, false, 0x8D, r, 0, &m, 0); }
   void alu_rr(Alu op, bool w, int d, int s) {
@@ -245,11 +287,19 @@ class Asm {
     b8(0x99);
   }
   // ext: 4 shl, 5 shr, 7 sar.
-  void shift_cl(int ext, bool w, int d) { legacy(0, 0, w, 0xD3, ext, d, nullptr, 0); }
-  void test_rr(bool w, int a, int s) { legacy(0, 0, w, 0x85, s, a, nullptr, 0); }
+  void shift_cl(int ext, bool w, int d) {
+    legacy(0, 0, w, 0xD3, ext, d, nullptr, 0);
+  }
+  void test_rr(bool w, int a, int s) {
+    legacy(0, 0, w, 0x85, s, a, nullptr, 0);
+  }
   void test_m32(const Mem& m, int r) { legacy(0, 0, false, 0x85, r, 0, &m, 0); }
-  void setcc(CC cc, int r) { legacy(0, 1, false, (uint8_t)(0x90 | cc), 0, r, nullptr, 0, r >= 4); }
-  void movzx8(int d, int s) { legacy(0, 1, false, 0xB6, d, s, nullptr, 0, s >= 4); }
+  void setcc(CC cc, int r) {
+    legacy(0, 1, false, (uint8_t)(0x90 | cc), 0, r, nullptr, 0, r >= 4);
+  }
+  void movzx8(int d, int s) {
+    legacy(0, 1, false, 0xB6, d, s, nullptr, 0, s >= 4);
+  }
   void cmov(CC cc, bool w, int d, int s) {
     legacy(0, 1, w, (uint8_t)(0x40 | cc), d, s, nullptr, 0);
   }
@@ -281,24 +331,35 @@ class Asm {
     b8(0x77);
   }
 
-  // --- SSE moves --------------------------------------------------------------
+  // --- SSE moves
+  // --------------------------------------------------------------
   // Whole-register copy (xmm, or ymm when l256).
   void movapd(int d, int s, bool l256 = false) {
     if (d != s) sse(P_66, M_0F, 0x28, d, -1, s, nullptr, l256);
   }
   void movsd_load(int x, const Mem& m) { sse(P_F2, M_0F, 0x10, x, -1, 0, &m); }
   void movsd_store(const Mem& m, int x) { sse(P_F2, M_0F, 0x11, x, -1, 0, &m); }
-  void movupd_load(int x, const Mem& m, bool l256) { sse(P_66, M_0F, 0x10, x, -1, 0, &m, l256); }
-  void movupd_store(const Mem& m, int x, bool l256) { sse(P_66, M_0F, 0x11, x, -1, 0, &m, l256); }
+  void movupd_load(int x, const Mem& m, bool l256) {
+    sse(P_66, M_0F, 0x10, x, -1, 0, &m, l256);
+  }
+  void movupd_store(const Mem& m, int x, bool l256) {
+    sse(P_66, M_0F, 0x11, x, -1, 0, &m, l256);
+  }
   void movq_xr(int x, int r) {  // xmm = r64 (upper lanes zero)
-    if (vex) vexop(P_66, M_0F, true, false, 0x6E, x, 0, r, nullptr, 0);
-    else legacy(0x66, 1, true, 0x6E, x, r, nullptr, 0);
+    if (vex)
+      vexop(P_66, M_0F, true, false, 0x6E, x, 0, r, nullptr, 0);
+    else
+      legacy(0x66, 1, true, 0x6E, x, r, nullptr, 0);
   }
   void movq_rx(int r, int x) {
-    if (vex) vexop(P_66, M_0F, true, false, 0x7E, x, 0, r, nullptr, 0);
-    else legacy(0x66, 1, true, 0x7E, x, r, nullptr, 0);
+    if (vex)
+      vexop(P_66, M_0F, true, false, 0x7E, x, 0, r, nullptr, 0);
+    else
+      legacy(0x66, 1, true, 0x7E, x, r, nullptr, 0);
   }
-  void movmskpd(int r, int x, bool l256) { sse(P_66, M_0F, 0x50, r, -1, x, nullptr, l256); }
+  void movmskpd(int r, int x, bool l256) {
+    sse(P_66, M_0F, 0x50, r, -1, x, nullptr, l256);
+  }
 
  private:
   struct Fix {

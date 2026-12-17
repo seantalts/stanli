@@ -47,4 +47,6 @@ if(MICROJIT_TESTS)
   add_test(NAME microjit_unit COMMAND test_microjit)
   add_test(NAME microjit_fuzz COMMAND fuzz_microjit --count 5000)
   add_test(NAME microjit_bench_smoke COMMAND bench_microjit --quick)
+  set_tests_properties(microjit_unit microjit_fuzz microjit_bench_smoke
+                       PROPERTIES LABELS microjit TIMEOUT 600)
 endif()

@@ -20,8 +20,13 @@
 // - An i32 in a register has unspecified upper bits; every i32 op ignores
 //   them.
 // - Vector ops are lane-wise. A mask (mv) lane is all ones (true) or all
-//   zeros. Vhadd sums lanes by halving: v = lo + hi lane-wise until one
-//   lane is left (W=2: l0+l1; W=4: (l0+l2)+(l1+l3)).
+//   zeros. Compares and mask logic always produce such masks; a mask made
+//   by Bitcast from i64v must be one too, or Vselect, Vany and Vall are
+//   undefined (backends test the sign bit, a single bit or the whole lane).
+//   Vhadd sums lanes by halving: v = lo + hi lane-wise until one lane is
+//   left (W=2: l0+l1; W=4: (l0+l2)+(l1+l3)).
+// - Allocas are private stack slots of at most 16-byte alignment, valid
+//   until the function returns.
 #ifndef MICROJIT_IR_HPP
 #define MICROJIT_IR_HPP
 
@@ -43,15 +48,15 @@ inline bool is_int_scalar(Type t) { return t == Type::I32 || t == Type::I64; }
 inline int reg_class(Type t) { return is_int_scalar(t) ? 0 : 1; }
 const char* type_name(Type t);
 
-#define MICROJIT_OPS(X)                                                    \
-  X(Param) X(ConstI32) X(ConstI64) X(ConstF64)                              \
-  X(Add) X(Sub) X(Mul) X(Div) X(And) X(Or) X(Xor) X(Shl) X(Lshr) X(Ashr)    \
-  X(Neg) X(Abs) X(Sqrt) X(Floor) X(Ceil) X(Trunc) X(Round) X(RoundEven)     \
-  X(Fma) X(Cmp) X(Select) X(Bitcast) X(Sext) X(Zext) X(Narrow)              \
-  X(I32ToF64) X(I64ToF64) X(F64ToI32) X(F64ToI64)                           \
-  X(Load) X(Store) X(Alloca) X(Call)                                        \
-  X(Vsplat) X(Vextract) X(Vinsert) X(Vselect) X(Vhadd) X(Vany) X(Vall)      \
-  X(Br) X(BrCond) X(Ret)
+#define MICROJIT_OPS(X)                                                        \
+  X(Param)                                                                     \
+  X(ConstI32) X(ConstI64) X(ConstF64) X(Add) X(Sub) X(Mul) X(Div) X(And) X(Or) \
+      X(Xor) X(Shl) X(Lshr) X(Ashr) X(Neg) X(Abs) X(Sqrt) X(Floor) X(Ceil)     \
+          X(Trunc) X(Round) X(RoundEven) X(Fma) X(Cmp) X(Select) X(Bitcast)    \
+              X(Sext) X(Zext) X(Narrow) X(I32ToF64) X(I64ToF64) X(F64ToI32)    \
+                  X(F64ToI64) X(Load) X(Store) X(Alloca) X(Call) X(Vsplat)     \
+                      X(Vextract) X(Vinsert) X(Vselect) X(Vhadd) X(Vany)       \
+                          X(Vall) X(Br) X(BrCond) X(Ret)
 
 enum class Op : uint8_t {
 #define MICROJIT_ENUM(n) n,
@@ -64,7 +69,20 @@ const char* op_name(Op op);
 // Compare conditions. For integers Lt..Ge are signed and Ult..Uge
 // unsigned. For f64: Eq, Lt, Le, Gt, Ge are false when either side is
 // NaN; Ne is true then (C's !=); Ord/Uno test for NaN.
-enum class Cond : uint8_t { Eq, Ne, Lt, Le, Gt, Ge, Ult, Ule, Ugt, Uge, Ord, Uno };
+enum class Cond : uint8_t {
+  Eq,
+  Ne,
+  Lt,
+  Le,
+  Gt,
+  Ge,
+  Ult,
+  Ule,
+  Ugt,
+  Uge,
+  Ord,
+  Uno
+};
 const char* cond_name(Cond c);
 
 // Fma variants (aux): MulAdd a*b+c, MulSub a*b-c, NegMulAdd -(a*b)+c,

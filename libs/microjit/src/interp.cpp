@@ -36,7 +36,8 @@ bool interp(const Function& fn, int W, const uint64_t* args, uint64_t* ret,
   const BlockData& entry = fn.blocks[0];
   for (size_t i = 0; i < entry.params.size(); ++i) {
     v[entry.params[i]].l[0] = args[i];
-    if (fn.sig.args[i] == Type::I32) v[entry.params[i]].l[0] = sem::i32((uint32_t)args[i]);
+    if (fn.sig.args[i] == Type::I32)
+      v[entry.params[i]].l[0] = sem::i32((uint32_t)args[i]);
   }
   uint32_t b = 0;
   uint64_t steps = 0;
@@ -79,7 +80,8 @@ bool interp(const Function& fn, int W, const uint64_t* args, uint64_t* ret,
         case Op::Trunc:
         case Op::Round:
         case Op::RoundEven:
-          for (int k = 0; k < n; ++k) r.l[k] = sem::unop(in.op, lt, v[in.a].l[k]);
+          for (int k = 0; k < n; ++k)
+            r.l[k] = sem::unop(in.op, lt, v[in.a].l[k]);
           break;
         case Op::Fma:
           for (int k = 0; k < n; ++k)
@@ -90,10 +92,10 @@ bool interp(const Function& fn, int W, const uint64_t* args, uint64_t* ret,
           const Type st = fn.insts[in.a].type;
           if (st == Type::F64V) {
             for (int k = 0; k < W; ++k)
-              r.l[k] = sem::cmp((Cond)in.aux, Type::F64, v[in.a].l[k],
-                                v[in.b].l[k])
-                           ? ~0ull
-                           : 0;
+              r.l[k] =
+                  sem::cmp((Cond)in.aux, Type::F64, v[in.a].l[k], v[in.b].l[k])
+                      ? ~0ull
+                      : 0;
           } else {
             r.l[0] = sem::cmp((Cond)in.aux, st, v[in.a].l[0], v[in.b].l[0]);
           }
@@ -104,8 +106,8 @@ bool interp(const Function& fn, int W, const uint64_t* args, uint64_t* ret,
           break;
         case Op::Vselect:
           for (int k = 0; k < W; ++k)
-            r.l[k] = (v[in.a].l[k] & v[in.b].l[k]) |
-                     (~v[in.a].l[k] & v[in.c].l[k]);
+            r.l[k] =
+                (v[in.a].l[k] & v[in.b].l[k]) | (~v[in.a].l[k] & v[in.c].l[k]);
           break;
         case Op::Bitcast:
           r = v[in.a];
@@ -122,9 +124,8 @@ bool interp(const Function& fn, int W, const uint64_t* args, uint64_t* ret,
         case Op::Load:
         case Op::Store: {
           const uint8_t* base = (const uint8_t*)(uintptr_t)v[in.a].l[0];
-          int64_t off = (in.aux2 & 1)
-                            ? (int64_t)(v[in.b].l[0] << in.aux)
-                            : (int64_t)(int32_t)in.b;
+          int64_t off = (in.aux2 & 1) ? (int64_t)(v[in.b].l[0] << in.aux)
+                                      : (int64_t)(int32_t)in.b;
           uint8_t* p = const_cast<uint8_t*>(base) + off;
           const Type lane = sem::lane_type(in.type);
           const int sz = lane == Type::I32 ? 4 : 8;

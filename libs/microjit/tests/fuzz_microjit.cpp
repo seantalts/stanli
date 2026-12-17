@@ -18,9 +18,12 @@ int main(int argc, char** argv) {
   int only_lanes = 0;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string a = argv[i];
-    if (a == "--count") count = std::atoi(argv[i + 1]);
-    else if (a == "--seed") seed0 = std::strtoull(argv[i + 1], nullptr, 0);
-    else if (a == "--lanes") only_lanes = std::atoi(argv[i + 1]);
+    if (a == "--count")
+      count = std::atoi(argv[i + 1]);
+    else if (a == "--seed")
+      seed0 = std::strtoull(argv[i + 1], nullptr, 0);
+    else if (a == "--lanes")
+      only_lanes = std::atoi(argv[i + 1]);
   }
   const InterpOptions io = helper_thunks();
   int fails = 0, runs = 0;
@@ -47,7 +50,8 @@ int main(int argc, char** argv) {
       sig.args = wide_sig();
       extra = wide_args(r);
     }
-    const std::string what = "seed " + std::to_string(seed) + " W=" + std::to_string(lanes);
+    const std::string what =
+        "seed " + std::to_string(seed) + " W=" + std::to_string(lanes);
     const int bad = differential(
         [seed](Builder& b, bool ms) {
           FuzzGen g(seed, b, ms);

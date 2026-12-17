@@ -55,14 +55,15 @@ struct Loc {
 };
 
 struct Allocation {
-  std::vector<uint32_t> order;   // block layout
-  std::vector<Loc> loc;          // per value
-  std::vector<int32_t> save_slot;  // per value: sp offset when saved around calls, else -1
-  std::vector<int32_t> alloca_off; // per Alloca value: sp offset
+  std::vector<uint32_t> order;  // block layout
+  std::vector<Loc> loc;         // per value
+  std::vector<int32_t>
+      save_slot;  // per value: sp offset when saved around calls, else -1
+  std::vector<int32_t> alloca_off;  // per Alloca value: sp offset
   // Per call instruction id: values to store before and reload after.
   std::vector<std::vector<uint32_t>> call_saves;
-  uint32_t used[2] = {0, 0};     // registers assigned, per class
-  int32_t frame_bytes = 0;       // spill, save and alloca area, from base
+  uint32_t used[2] = {0, 0};  // registers assigned, per class
+  int32_t frame_bytes = 0;    // spill, save and alloca area, from base
   int nspilled = 0;
 };
 

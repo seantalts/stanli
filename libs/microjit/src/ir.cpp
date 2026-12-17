@@ -9,7 +9,7 @@
 namespace microjit {
 
 const char* type_name(Type t) {
-  static const char* const n[] = {"void", "i32", "i64", "f64",
+  static const char* const n[] = {"void", "i32",  "i64", "f64",
                                   "f64v", "i64v", "mv"};
   return n[(int)t];
 }
@@ -70,7 +70,8 @@ bool op_legal(Op op, Type t, Type src) {
     case Op::Fma:
       return in({T::F64, T::F64V});
     case Op::Cmp:
-      return (t == T::I32 && (src == T::I32 || src == T::I64 || src == T::F64)) ||
+      return (t == T::I32 &&
+              (src == T::I32 || src == T::I64 || src == T::F64)) ||
              (t == T::MV && src == T::F64V);
     case Op::Select:
       return t != T::Void;
@@ -530,7 +531,8 @@ bool verify(const Function& fn, std::string* err) {
     for (size_t i = 0; i < bd.insts.size(); ++i) {
       const uint32_t v = bd.insts[i];
       const Inst& in = fn.insts[v];
-      const std::string at = vname(v) + " (" + op_name(in.op) + "): ";
+      // The message prefix, built only on failure.
+      auto at = [&]() { return vname(v) + " (" + op_name(in.op) + "): "; };
       bool bad = false;
       for_each_operand(fn, in, [&](uint32_t u) {
         if (bad) return;
@@ -544,11 +546,11 @@ bool verify(const Function& fn, std::string* err) {
           bad = true;
         if (fn.insts[u].type == Type::Void) bad = true;
       });
-      if (bad) return fail(at + "operand does not dominate its use");
+      if (bad) return fail(at() + "operand does not dominate its use");
       Type src = Type::Void;
       switch (in.op) {
         case Op::Param:
-          return fail(at + "param inside a block body");
+          return fail(at() + "param inside a block body");
         case Op::Add:
         case Op::Sub:
         case Op::Mul:
@@ -558,15 +560,15 @@ bool verify(const Function& fn, std::string* err) {
         case Op::Xor:
         case Op::Ashr:
           if (T(in.a) != in.type || T(in.b) != in.type)
-            return fail(at + "operand types");
+            return fail(at() + "operand types");
           break;
         case Op::Shl:
         case Op::Lshr:
           if (in.type == Type::I64V) {
             if (T(in.a) != in.type || fn.insts[in.b].op != Op::ConstI64)
-              return fail(at + "i64v shifts take a constant i64 count");
+              return fail(at() + "i64v shifts take a constant i64 count");
           } else if (T(in.a) != in.type || T(in.b) != in.type) {
-            return fail(at + "operand types");
+            return fail(at() + "operand types");
           }
           break;
         case Op::Neg:
@@ -577,30 +579,29 @@ bool verify(const Function& fn, std::string* err) {
         case Op::Trunc:
         case Op::Round:
         case Op::RoundEven:
-          if (T(in.a) != in.type) return fail(at + "operand type");
+          if (T(in.a) != in.type) return fail(at() + "operand type");
           break;
         case Op::Fma:
           if (T(in.a) != in.type || T(in.b) != in.type || T(in.c) != in.type ||
               in.aux > 3)
-            return fail(at + "operand types");
+            return fail(at() + "operand types");
           break;
         case Op::Cmp:
           src = T(in.a);
           if (T(in.b) != src || in.aux > (uint8_t)Cond::Uno)
-            return fail(at + "operand types");
+            return fail(at() + "operand types");
           if (is_float(src) ? (in.aux >= (uint8_t)Cond::Ult &&
                                in.aux <= (uint8_t)Cond::Uge)
                             : in.aux >= (uint8_t)Cond::Ord)
-            return fail(at + "condition does not apply to this type");
+            return fail(at() + "condition does not apply to this type");
           break;
         case Op::Select:
-          if (T(in.a) != Type::I32 || T(in.b) != in.type ||
-              T(in.c) != in.type)
-            return fail(at + "operand types");
+          if (T(in.a) != Type::I32 || T(in.b) != in.type || T(in.c) != in.type)
+            return fail(at() + "operand types");
           break;
         case Op::Vselect:
           if (T(in.a) != Type::MV || T(in.b) != in.type || T(in.c) != in.type)
-            return fail(at + "operand types");
+            return fail(at() + "operand types");
           break;
         case Op::Bitcast:
         case Op::Sext:
@@ -617,53 +618,53 @@ bool verify(const Function& fn, std::string* err) {
         case Op::Vall:
           src = T(in.a);
           if (in.op == Op::Vextract && in.aux >= fn.lanes)
-            return fail(at + "lane out of range");
+            return fail(at() + "lane out of range");
           break;
         case Op::Vinsert:
           if (T(in.a) != in.type || T(in.b) != sem::lane_type(in.type) ||
               in.aux >= fn.lanes)
-            return fail(at + "operand types or lane");
+            return fail(at() + "operand types or lane");
           break;
         case Op::Load:
         case Op::Store:
-          if (T(in.a) != Type::I64) return fail(at + "base must be i64");
+          if (T(in.a) != Type::I64) return fail(at() + "base must be i64");
           if ((in.aux2 & 1) && (T(in.b) != Type::I64 || in.aux > 3))
-            return fail(at + "index must be i64, scale 1/2/4/8");
+            return fail(at() + "index must be i64, scale 1/2/4/8");
           if (in.op == Op::Store && T(in.c) != in.type)
-            return fail(at + "stored type");
+            return fail(at() + "stored type");
           break;
         case Op::Alloca:
           if (in.a == 0 || in.b == 0 || (in.b & (in.b - 1)) || in.b > 16)
-            return fail(at + "alloca size/alignment");
+            return fail(at() + "alloca size/alignment");
           break;
         case Op::Call: {
-          if (in.c >= fn.sigs.size()) return fail(at + "bad signature");
+          if (in.c >= fn.sigs.size()) return fail(at() + "bad signature");
           const Sig& s = fn.sigs[in.c];
           if (s.ret != in.type || s.args.size() != in.b)
-            return fail(at + "call does not match its signature");
+            return fail(at() + "call does not match its signature");
           const uint32_t* a = fn.call_args(in);
           for (uint32_t k = 0; k < in.b; ++k)
             if (T(a[k]) != s.args[k] || is_vector(s.args[k]) ||
                 s.args[k] == Type::Void)
-              return fail(at + "argument " + std::to_string(k) + " type");
+              return fail(at() + "argument " + std::to_string(k) + " type");
           break;
         }
         case Op::Br:
         case Op::BrCond: {
           if (in.op == Op::BrCond && T(in.a) != Type::I32)
-            return fail(at + "condition must be i32");
+            return fail(at() + "condition must be i32");
           Function::Edge e[2];
           const int ns = fn.succs(in, e);
           for (int k = 0; k < ns; ++k) {
             if (e[k].block >= nb || e[k].block == 0)
-              return fail(at + "bad target block");
+              return fail(at() + "bad target block");
             const BlockData& tb = fn.blocks[e[k].block];
             if (tb.params.size() != e[k].n)
-              return fail(at + "argument count for block " +
+              return fail(at() + "argument count for block " +
                           std::to_string(e[k].block));
             for (uint32_t j = 0; j < e[k].n; ++j)
               if (T(e[k].args[j]) != T(tb.params[j]))
-                return fail(at + "argument type for block " +
+                return fail(at() + "argument type for block " +
                             std::to_string(e[k].block));
           }
           break;
@@ -671,13 +672,13 @@ bool verify(const Function& fn, std::string* err) {
         case Op::Ret:
           if ((in.a == kNone) != (fn.sig.ret == Type::Void) ||
               (in.a != kNone && T(in.a) != fn.sig.ret))
-            return fail(at + "return type");
+            return fail(at() + "return type");
           break;
         default:
           break;
       }
       if (!op_legal(in.op, in.type, src))
-        return fail(at + "illegal type " + type_name(in.type) +
+        return fail(at() + "illegal type " + type_name(in.type) +
                     (src != Type::Void ? std::string(" from ") + type_name(src)
                                        : std::string()));
     }
