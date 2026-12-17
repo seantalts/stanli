@@ -919,16 +919,19 @@ class FuzzGen {
                                    : b_.band(pick(Type::I64), b_.ci64(3));
     std::vector<Value> saved[kNumTypes];
     for (int i = 0; i < kNumTypes; ++i) saved[i] = pool_[i];
+    // exit(x): reached from the header and from early exits in the body,
+    // each edge with an argument.
     const Block head = b_.block({Type::I64}), body = b_.block(),
-                exit = b_.block();
+                exit = b_.block({Type::F64});
+    const Value x0 = pick(Type::F64);
     b_.br(head, {b_.ci64(0)});
     b_.set_block(head);
     const Value i = b_.param(head, 0);
-    b_.br_cond(b_.cmp(Cond::Lt, i, trip), body, {}, exit, {});
+    b_.br_cond(b_.cmp(Cond::Lt, i, trip), body, {}, exit, {x0});
     b_.set_block(body);
     const int n = 1 + (int)r_.below(5);
     for (int k = 0; k < n; ++k) {
-      switch (r_.below(8)) {
+      switch (r_.below(10)) {
         case 0:
         case 1:
           rmw_hot(true);
@@ -959,6 +962,34 @@ class FuzzGen {
           push(b_.load(Type::F64, in_, 8 * (int)r_.below(64),
                        {kIn, true, true}));
           break;
+        case 7: {  // an irreducible cycle: A and B both entered from here
+          const Value c = b_.cmp(Cond::Lt, pick(Type::I64), pick(Type::I64));
+          const Value x = pick(Type::F64);
+          const int d = 8 * hot_word();
+          // The store is not always movable: then the word may not be
+          // written back where no store ran.
+          const MemTag st_tag{kOutF, false, r_.coin(70)};
+          const Block a = b_.block({Type::I64}), bb = b_.block({Type::I64}),
+                      j = b_.block();
+          b_.br_cond(c, a, {b_.ci64(0)}, bb, {b_.ci64(0)});
+          b_.set_block(a);
+          const Value ja = b_.param(a, 0);
+          const Value w = b_.load(Type::F64, out_, d, {kOutF, false, true});
+          b_.store(b_.fma(w, b_.cf64(0.5), x), out_, d, st_tag);
+          b_.br(bb, {b_.add(ja, b_.ci64(1))});
+          b_.set_block(bb);
+          const Value jb = b_.param(bb, 0);
+          b_.br_cond(b_.cmp(Cond::Lt, jb, b_.ci64(2)), a, {jb}, j, {});
+          b_.set_block(j);
+          break;
+        }
+        case 8: {  // an early exit with an argument
+          const Value c = b_.cmp(Cond::Lt, pick(Type::I64), pick(Type::I64));
+          const Block cont = b_.block();
+          b_.br_cond(c, exit, {pick(Type::F64)}, cont, {});
+          b_.set_block(cont);
+          break;
+        }
         default:
           push(b_.add(pick(Type::F64), pick(Type::F64)));
           break;
@@ -967,6 +998,7 @@ class FuzzGen {
     b_.br(head, {b_.add(i, b_.ci64(1))});
     for (int k = 0; k < kNumTypes; ++k) pool_[k] = saved[k];
     b_.set_block(exit);
+    push(b_.param(exit, 0));
     if (r_.coin(50)) push(ld(Type::F64, out_, 8 * hot_word(), kOutF));
   }
   void finish() {

@@ -551,7 +551,10 @@ uint32_t Opt::split_edge(uint32_t from, int which) {
   Function::Edge e[2];
   const int ns = fn_.succs(fn_.insts[term], e);
   const uint32_t t = e[which].block;
-  const std::vector<uint32_t> args(e[which].args, e[which].args + e[which].n);
+  // Copies: the edges' arguments point into extra, which grows below.
+  std::vector<uint32_t> eargs[2];
+  for (int k = 0; k < ns; ++k) eargs[k].assign(e[k].args, e[k].args + e[k].n);
+  const std::vector<uint32_t>& args = eargs[which];
   const uint32_t s = (uint32_t)fn_.blocks.size();
   fn_.blocks.emplace_back();
   fn_.blocks[s].cold = fn_.blocks[t].cold;
@@ -572,7 +575,7 @@ uint32_t Opt::split_edge(uint32_t from, int which) {
     } else if (here) {
       continue;
     }
-    if (!here) rec.insert(rec.end(), e[k].args, e[k].args + e[k].n);
+    if (!here) rec.insert(rec.end(), eargs[k].begin(), eargs[k].end());
   }
   Inst& ti = fn_.insts[term];
   if (ti.op == Op::Br) {
@@ -756,7 +759,10 @@ void Opt::loop_licm(uint32_t li) {
     uint32_t base, disp;
     Type type;
     uint8_t bits;  // alias class and movable, for new accesses
-    bool movable = false, hot = false, stored = false, bad = false;
+    // movable_st: some store of the word is movable, which promises that
+    // it is writable (a write-back may run where no store did).
+    bool movable = false, movable_st = false, hot = false, stored = false,
+         bad = false;
   };
   std::vector<Cand> cs;
   constexpr size_t kMaxPromoted = 12;
@@ -783,13 +789,16 @@ void Opt::loop_licm(uint32_t li) {
       Cand& c = cs[k];
       if (alias_class(in) != (c.bits >> kAliasShift)) c.bad = true;
       c.movable |= (in.aux2 & kMemMovable) != 0;
+      c.movable_st |= in.op == Op::Store && (in.aux2 & kMemMovable) != 0;
       c.hot |= !fn_.blocks[b].cold;
       c.stored |= in.op == Op::Store;
       c.bad |= loop_of_[b] != li;
     }
   std::vector<Cand> xs;
   for (Cand& c : cs) {
-    if (c.bad || !c.movable || !c.hot || !(c.stored || any_call)) continue;
+    if (c.bad || !c.movable || (c.stored && !c.movable_st) || !c.hot ||
+        !(c.stored || any_call))
+      continue;
     Inst probe;
     probe.op = Op::Load;
     probe.type = c.type;
@@ -848,6 +857,18 @@ void Opt::loop_licm(uint32_t li) {
   // Every block of L must be reached, and each non-header block entered
   // only from L (a natural loop is).
   if (topo.size() != ls[li].blocks.size()) return;
+  // A cycle inside L must be an inner natural loop (which no candidate is
+  // accessed in): the walk below carries a word around inner back edges
+  // unchanged. A back edge of the DFS into a block that is not the header
+  // of an inner loop around its source is irreducible control flow.
+  for (const auto& be : back) {
+    if (be.second == h) continue;
+    bool natural = false;
+    for (uint32_t l = loop_of_[be.first]; l != kNone && l != li;
+         l = ls[l].parent)
+      natural |= ls[l].head == be.second;
+    if (!natural) return;
+  }
   for (uint32_t b : topo)
     if (b != h)
       for (const auto& pe : in_edges_[b])

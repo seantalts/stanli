@@ -1937,6 +1937,103 @@ void test_memory_tags() {
           b.ret();
         });
   }
+  // A loop around an irreducible cycle: X enters A or B, A updates
+  // out[100] and goes to B, B goes back to A twice in all. Neither A nor B
+  // heads a natural loop, so out[100] must not be carried around A-B as if
+  // it did not change there.
+  {
+    const auto irr = [&](Builder& b, bool) {
+      Value in = b.arg(0), out = b.arg(1);
+      Value n = b.band(ld(b, Type::I64, 4), b.ci64(7));
+      b.store(b.cf64(0.25), out, 800, kOutFTag);
+      const Block h = b.block({Type::I64}), x = b.block(),
+                  a = b.block({Type::I64}), bl = b.block({Type::I64}),
+                  latch = b.block(), done = b.block();
+      b.br(h, {b.ci64(0)});
+      b.set_block(h);
+      Value i = b.param(h, 0);
+      b.br_cond(b.cmp(Cond::Lt, i, n), x, {}, done, {});
+      b.set_block(x);
+      b.br_cond(b.cmp(Cond::Eq, b.band(i, b.ci64(1)), b.ci64(0)), a,
+                {b.ci64(0)}, bl, {b.ci64(0)});
+      b.set_block(a);
+      Value j = b.param(a, 0);
+      Value e = b.load_idx(Type::F64, in, i, 3, kInTag);
+      Value w = b.load(Type::F64, out, 800, kOutFTag);
+      b.store(b.fma(w, b.cf64(0.5), e), out, 800, kOutFTag);
+      b.br(bl, {b.add(j, b.ci64(1))});
+      b.set_block(bl);
+      Value jb = b.param(bl, 0);
+      b.br_cond(b.cmp(Cond::Lt, jb, b.ci64(2)), a, {jb}, latch, {});
+      b.set_block(latch);
+      b.br(h, {b.add(i, b.ci64(1))});
+      b.set_block(done);
+      b.ret();
+    };
+    check_ms("tags: loop around an irreducible cycle", irr);
+  }
+  // A word that a movable load reads and a store that is not movable
+  // writes: promotion would write it back where no store ran, which only
+  // a movable store allows. It stays in memory.
+  {
+    const auto ldst = [&](Builder& b, bool) {
+      Value in = b.arg(0), out = b.arg(1);
+      Value n = b.band(ld(b, Type::I64, 4), b.ci64(7));
+      b.store(b.cf64(0.25), out, 800, kOutFTag);
+      const Block h = b.block({Type::I64}), body = b.block(), done = b.block();
+      head = h.id;
+      body_b = body.id;
+      b.br(h, {b.ci64(0)});
+      b.set_block(h);
+      Value i = b.param(h, 0);
+      b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+      b.set_block(body);
+      Value e = b.load_idx(Type::F64, in, i, 3, kInTag);
+      Value w = b.load(Type::F64, out, 800, kOutFTag);
+      MemTag fixed = kOutFTag;
+      fixed.movable = false;
+      b.store(b.fma(w, b.cf64(0.5), e), out, 800, fixed);
+      b.br(h, {b.add(i, b.ci64(1))});
+      b.set_block(done);
+      b.ret();
+    };
+    check_ms("tags: loop, store not movable", ldst);
+    const Function fn = optimized(ldst);
+    const int mem = count_mem(fn, Op::Load, Type::F64, 800, {head, body_b}) +
+                    count_mem(fn, Op::Store, Type::F64, 800, {head, body_b});
+    expect(mem == 2,
+           "tags: loop, store not movable: accesses of out[100] in "
+           "the loop: " +
+               std::to_string(mem));
+  }
+  // Exits that carry arguments into one block: done(acc) is reached from
+  // the header and from the body, so promotion splits both edges to write
+  // out[100] back.
+  {
+    const auto exits = [&](Builder& b, bool) {
+      Value in = b.arg(0), out = b.arg(1);
+      Value n = b.band(ld(b, Type::I64, 4), b.ci64(7));
+      b.store(b.cf64(0.25), out, 800, kOutFTag);
+      const Block h = b.block({Type::I64, Type::F64}), body = b.block(),
+                  done = b.block({Type::F64});
+      b.br(h, {b.ci64(0), b.cf64(1)});
+      b.set_block(h);
+      Value i = b.param(h, 0), acc = b.param(h, 1);
+      b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {acc});
+      b.set_block(body);
+      Value e = b.load_idx(Type::F64, in, i, 3, kInTag);
+      Value w = b.load(Type::F64, out, 800, kOutFTag);
+      Value nw = b.fma(w, b.cf64(0.5), e);
+      b.store(nw, out, 800, kOutFTag);
+      Value acc2 = b.add(acc, nw);
+      b.br_cond(b.cmp(Cond::Gt, nw, b.cf64(1e300)), done, {acc2}, h,
+                {b.add(i, b.ci64(1)), acc2});
+      b.set_block(done);
+      st(b, b.param(done, 0), 5);
+      b.ret();
+    };
+    check_ms("tags: loop exits with arguments", exits);
+  }
   // The verifier and the dump.
   {
     Function fn;
