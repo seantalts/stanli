@@ -96,6 +96,8 @@ struct BlockGen {
   // The whole body is one fused run that commits as it goes (no chunk
   // tree, no deferred scatter).
   bool fuse_commit = false;
+  // ... and a full block of a chunk-reduce loop sums in registers.
+  bool fuse_chunk = false;
 
   // --- classification ---------------------------------------------------
   static bool simple_unary(uint16_t sub) {
@@ -845,6 +847,11 @@ struct BlockGen {
         acc[(size_t)q] = b().add(acc[(size_t)q], v);
       }
     if (any) *any = b().any(seen);
+    return chunk_tree(acc);
+  }
+  // chunk_reduce_64_plain's tree over its eight partial sums, which the
+  // 8 / W accumulators hold in lane order.
+  Value chunk_tree(const std::vector<Value>& acc) {
     Value s[8];
     for (int j = 0; j < 8; ++j) s[j] = b().extract(acc[(size_t)(j / W)], j % W);
     const Value s02 = b().add(s[0], s[2]);
@@ -874,13 +881,17 @@ struct BlockGen {
 
   // A full 64-lane block of a kForChunkReduce loop: the chunk tree when
   // every combine stays finite, else the lane commit.
-  void commit_chunk(Value n) {
+  // red(t, mask, any) gives the chunk sum of tile t (chunk_reduce of the
+  // tiles by default). When the combine is not finite, the lanes commit
+  // one by one: commit_lanes, or a branch to `lanes` when it is valid.
+  template <class Red>
+  void commit_chunk(Value n, Red red, mj::Block lanes = mj::Block{}) {
     const int32_t lp_d = (int32_t)e.fo_.lp, lpc_d = (int32_t)e.fo_.lp_comp;
     Value ok = e.ci32(1);
     Value tlp = b().load(Type::F64, e.F_, lp_d);
     Value tlpc = b().load(Type::F64, e.F_, lpc_d);
     for (size_t k = 0; k < plan.target_adds.size(); ++k) {
-      const Value cs = chunk_reduce(p.target_tiles[k], -1, nullptr);
+      const Value cs = red(p.target_tiles[k], -1, nullptr);
       combine(tlp, plan.target_adds[k].compensated ? &tlpc : nullptr, cs, ok);
     }
     // One tentative sum per distinct cell.
@@ -907,8 +918,8 @@ struct BlockGen {
       Tent& tc = tents[(size_t)tent_of[(size_t)k]];
       const bool partial = p.shadow_partial[(size_t)k] != 0;
       Value any;
-      const Value cs = chunk_reduce(p.shadow0 + k, partial ? mask0 + k : -1,
-                                    partial ? &any : nullptr);
+      const Value cs = red(p.shadow0 + k, partial ? mask0 + k : -1,
+                           partial ? &any : nullptr);
       Value s2 = tc.s, e2 = tc.e, ok2 = ok;
       combine(s2, sh_comp[(size_t)k] >= 0 ? &e2 : nullptr, cs, ok2);
       if (partial) {
@@ -935,9 +946,124 @@ struct BlockGen {
     }
     b().br(done, {});
     b().set_block(no);
-    commit_lanes(n);
-    b().br(done, {});
+    if (lanes.id != mj::kNone) {
+      b().br(lanes, {});
+    } else {
+      commit_lanes(n);
+      b().br(done, {});
+    }
     b().set_block(done);
+  }
+  void commit_chunk(Value n) {
+    commit_chunk(n, [&](int32_t t, int32_t mask, Value* any) {
+      return chunk_reduce(t, mask, any);
+    });
+  }
+
+  // A full 64-lane block of a fused chunk-reduce loop: each target and
+  // shadow sums into 8 / W vector accumulators that rotate through the
+  // loop's parameters, so that after 64 / W steps accumulator q holds lanes
+  // q*W .. q*W + W-1 of every 8, as chunk_reduce adds them. Then the chunk
+  // commit; when its combine is not finite, the block runs again at
+  // `lanes`, which commits lane by lane.
+  void chunk_run(Value s, mj::Block fail, mj::Block lanes) {
+    const Run& R = runs[0];
+    const int nacc = 8 / W;
+    Iter it;
+    it.s = s;
+    it.n = ci(blk::kTile);
+    it.fail = fail;
+    std::vector<int32_t> r;
+    for (size_t k = R.first; k < R.last; ++k) {
+      reads_of(p.code[k], r);
+      for (int32_t t : r) {
+        const auto iv = inv.find(t);
+        if (iv != inv.end() && !it.splats.count(t))
+          it.splats[t] = b().splat(iv->second);
+      }
+    }
+    // Per sum: its tile, its mask (or -1), and where its accumulators and
+    // its any-lane flag sit in the loop's parameters.
+    struct Sum {
+      int32_t t, mask;
+      int first, any;
+    };
+    std::vector<Sum> sums;
+    std::vector<Type> types{Type::I64};
+    std::vector<Value> args{ci(0)};
+    const auto add_sum = [&](int32_t t, int32_t mask) {
+      Sum su{t, mask, (int)types.size(), -1};
+      for (int q = 0; q < nacc; ++q) {
+        types.push_back(Type::F64V);
+        args.push_back(vsplat(-0.0));
+      }
+      if (mask >= 0) {
+        su.any = (int)types.size();
+        types.push_back(Type::I32);
+        args.push_back(e.ci32(0));
+      }
+      sums.push_back(su);
+    };
+    for (int32_t t : p.target_tiles) add_sum(t, -1);
+    for (int32_t k = 0; k < n_sh; ++k)
+      add_sum(p.shadow0 + k, p.shadow_partial[(size_t)k] ? mask0 + k : -1);
+    const mj::Block head = e.block(types), body = e.block(),
+                    done = e.block(types);
+    b().br(head, args);
+    b().set_block(head);
+    it.i = b().param(head, 0);
+    std::vector<Value> c{it.i};
+    for (size_t k = 1; k < types.size(); ++k)
+      c.push_back(b().param(head, (int)k));
+    b().br_cond(b().cmp(Cond::Lt, it.i, ci(blk::kTile)), body, {}, done, c);
+    b().set_block(body);
+    // Nothing is committed yet: a failing lane replays the whole block.
+    it.fail_args = {ci(0)};
+    for (int32_t k = 0; k < n_sh; ++k) {
+      it.cur[p.shadow0 + k] = vsplat(-0.0);
+      if (p.shadow_partial[(size_t)k]) it.cur[mask0 + k] = vsplat(0.0);
+    }
+    if (p.iv >= 0) {
+      const Value base = b().i64_to_f64(b().add(b().add(lo_, s), it.i));
+      it.splats.erase(p.iv);
+      it.cur[p.iv] = b().add(b().splat(base), lane_iota);
+    }
+    for (size_t k = R.first; k < R.last; ++k) lane_instr(it, p.code[k]);
+    for (int32_t t : it.wrote)
+      if (live_out(t, 0)) b().store(it.cur[t], lane_addr(t, it.i));
+    std::vector<Value> back = c;
+    back[0] = b().add(it.i, ci(W));
+    for (const Sum& su : sums) {
+      Value v = get(it, su.t);
+      if (su.mask >= 0) {
+        const Value m = b().cmp(Cond::Ne, get(it, su.mask), vsplat(0.0));
+        v = b().vselect(m, v, vsplat(-0.0));
+        back[(size_t)su.any] = b().bor(c[(size_t)su.any], b().any(m));
+      }
+      // acc[0] takes this step's lanes, then the accumulators rotate.
+      const Value added = b().add(c[(size_t)su.first], v);
+      for (int q = 0; q + 1 < nacc; ++q)
+        back[(size_t)(su.first + q)] = c[(size_t)(su.first + q + 1)];
+      back[(size_t)(su.first + nacc - 1)] = added;
+    }
+    b().br(head, back);
+    b().set_block(done);
+    std::map<int32_t, std::pair<Value, Value>> sum_of;
+    for (const Sum& su : sums) {
+      std::vector<Value> acc;
+      for (int q = 0; q < nacc; ++q)
+        acc.push_back(b().param(done, su.first + q));
+      sum_of[su.t] = {chunk_tree(acc),
+                      su.mask >= 0 ? b().param(done, su.any) : Value{}};
+    }
+    commit_chunk(
+        ci(blk::kTile),
+        [&](int32_t t, int32_t, Value* any) {
+          const auto& sv = sum_of.at(t);
+          if (any) *any = sv.second;
+          return sv.first;
+        },
+        lanes);
   }
 
   // The deferred AccIndex scatters, in the interpreter's order.
@@ -1089,8 +1215,15 @@ struct BlockGen {
     }
     const bool chunk = B == 64 && (op.law & kForChunkReduce) != 0;
     if (B > 0 && B < blk::kTile) tile_lanes = B;
-    fuse_commit =
-        !chunk && runs.size() == 1 && runs[0].fused && scatters_commute();
+    bool has_scatter = false;
+    for (const Instr& I : p.code) has_scatter |= I.k == K::AccIndex;
+    fuse_commit = runs.size() == 1 && runs[0].fused && scatters_commute() &&
+                  !(chunk && has_scatter);
+    // The rotating accumulators must stay in registers: a pass-through one
+    // that the allocator spills costs a load and a store every step.
+    fuse_chunk = fuse_commit && chunk &&
+                 (p.target_tiles.size() + (size_t)n_sh) * (size_t)(8 / W) <= 8;
+    if (chunk && !fuse_chunk) fuse_commit = false;
     if (fuse_commit) {
       for (int32_t t : p.target_tiles) always_store[(size_t)t] = 0;
       for (int32_t k = 0; k < n_sh; ++k) {
@@ -1205,7 +1338,22 @@ struct BlockGen {
         // A lane failed: the trips from s + k run as the plain loop.
         const mj::Block fail = e.block({Type::I64}, true);
         bump(2);
-        emit_tiles(s, n, fail);
+        if (fuse_chunk) {
+          const mj::Block c64 = e.block(), clanes = e.block(),
+                          committed = e.block();
+          b().br_cond(b().cmp(Cond::Eq, n, ci(64)), c64, {}, clanes, {});
+          b().set_block(c64);
+          chunk_run(s, fail, clanes);
+          if (!e.err_.empty()) return true;
+          b().br(committed, {});
+          b().set_block(clanes);
+          emit_tiles(s, n, fail);
+          if (!e.err_.empty()) return true;
+          b().br(committed, {});
+          b().set_block(committed);
+        } else {
+          emit_tiles(s, n, fail);
+        }
         if (!e.err_.empty()) return true;
         if (fuse_commit) {
         } else if (chunk) {
@@ -1326,8 +1474,11 @@ struct BlockGen {
     if (e.why_) {
       // STANLI_CPP_JIT_WHY: the program, its runs, and the tiles that
       // memory holds.
-      std::fprintf(stderr, "cppjit-block: op=%u fuse_commit=%d hoisted=%zu\n",
-                   oi.v, (int)fuse_commit, p.hoisted.size());
+      std::fprintf(stderr,
+                   "cppjit-block: op=%u fuse_commit=%d fuse_chunk=%d "
+                   "targets=%zu shadows=%d hoisted=%zu\n",
+                   oi.v, (int)fuse_commit, (int)fuse_chunk,
+                   p.target_tiles.size(), n_sh, p.hoisted.size());
       for (size_t k = 0; k < p.code.size(); ++k) {
         const Instr& I = p.code[k];
         std::fprintf(stderr,
