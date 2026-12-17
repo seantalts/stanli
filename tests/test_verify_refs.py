@@ -2479,7 +2479,7 @@ class TierContractTest(unittest.TestCase):
         self.assertEqual(len(bad_fail), 1)
         self.assertEqual(bad_fail[0].status, "TRUTH_GATE")
 
-    def test_default_truth_gate_enforces_k20_and_kappa_cap(self):
+    def test_default_truth_gate_enforces_k20_with_zero_condition_scale(self):
         t = 100.0
         u = 2.0 ** -53
         truth = {
@@ -2510,17 +2510,15 @@ class TierContractTest(unittest.TestCase):
         missing = verify_refs.default_truth_gate(truth, 0, {})
         self.assertEqual(len(missing), 1)
         self.assertEqual(missing[0].status, "TRUTH_GATE")
-        # Condition scale A widens up to KAPPA_CAP = 2^19, then caps.
-        truth["lp"]["points"]["0"]["lp"]["A"] = 1e10  # kappa = 1e8 > 2^19
-        capped_s = verify_refs.hp_contract.KAPPA_CAP * t
-        self.assertEqual(
-            verify_refs.default_truth_gate(
-                truth, 0, {"lp": t + 19 * u * capped_s}, cmdstan_values={"lp": t}),
-            [])
-        over_cap = verify_refs.default_truth_gate(
-            truth, 0, {"lp": t + 25 * u * capped_s}, cmdstan_values={"lp": t})
-        self.assertEqual(len(over_cap), 1)
-        self.assertEqual(over_cap[0].status, "TRUTH_GATE")
+        # The replay scores with A = 0. The ledger schema has no "A", and a
+        # stray one neither widens the bound nor passes the schema check.
+        truth["lp"]["points"]["0"]["lp"]["A"] = 1e10
+        self.assertFalse(verify_refs.truth_value_ok(
+            truth["lp"]["points"]["0"]["lp"]))
+        stray = verify_refs.default_truth_gate(
+            truth, 0, {"lp": t + 25 * u * t}, cmdstan_values={"lp": t})
+        self.assertEqual(len(stray), 1)
+        self.assertEqual(stray[0].status, "TRUTH_GATE")
 
     def test_default_truth_gate_uses_gradient_floor_and_10_ulp_of_cmdstan(self):
         # Gradient entry near 0 uses stored["scale"] as floor F.

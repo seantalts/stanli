@@ -12,8 +12,10 @@ The primary references were generated on macOS arm64 with Apple's libm.
 Other platforms' libm implementations round transcendentals differently,
 so the cross-platform gate is deliberately looser than the 1e-10 the
 generating rig holds itself to: 1e-9 relative. A value whose 80-digit
-true value tests/ulp_ledger.json stores is also held to that (TESTING.md,
-"The default tier"). Every bug class that has actually reached the
+true value tests/ulp_ledger.json stores must also pass the default gate
+against it with A = 0, or stay within its ledger bound for the platform
+(TESTING.md, "The default tier"). Only tools/hp/hp_eval.py scores the
+full condition scale A. Every bug class that has actually reached the
 corpus (silent in-place corruption at 1.7e+05 relative, quadratic
 recompute, dropped tape links) sits many orders of magnitude above it,
 and honest cross-libm drift sits well below.
@@ -501,9 +503,11 @@ def gate_detail(failures):
 # finite-difference gradient) and "direct" for lp and outputs.
 #
 # A value with a true value is held to the default contract
-# (tools/hp/contract.py), or to within max(bound, DEFAULT_ULP_BOUND) scaled
-# ULP of it on every platform (default_truth_gate). It keeps the 1e-9 check
-# against CmdStan unless truth_excused excuses it.
+# (tools/hp/contract.py) with A = 0, or to within max(bound,
+# DEFAULT_ULP_BOUND) scaled ULP of it on every platform (default_truth_gate).
+# The ledger stores no condition scale, so a value that only a large A would
+# pass needs a measured bound instead. It keeps the 1e-9 check against
+# CmdStan unless truth_excused excuses it.
 # tools/hp/ledger_accuracy.py --write-true-values writes the entries.
 #
 # An entry may also have "platform_bounds": {platform: bound}, for a
@@ -542,13 +546,15 @@ def default_truth_gate(truth, point, got, measured=None, platform=None,
     value than its entry allows on `platform`, or that stanli gave no value
     for.
 
-    Scores every value with an 80-digit truth entry under tools/hp/contract.py:
+    Scores every value with an 80-digit truth entry under tools/hp/contract.py
+    with the condition scale A = 0:
         |y - t| <= max(K * U * S, |c - t|)   or   |y - c| <= 10 * ulp(c)
-        S = max(|t|, min(A, KAPPA_CAP * B), F),   B = max(|t|, F)
-    with K = 20, U = 2^-53, KAPPA_CAP = 2^19, floor F = stored['scale'] for
-    gradient entries and 0 for lp/outputs. A value that fails the contract
-    still passes within truth_bound(entry, platform), the ledger's measured
-    bound (method error, or a platform's libm).
+        S = max(|t|, F)
+    with K = 20, U = 2^-53, floor F = stored['scale'] for gradient entries
+    and 0 for lp/outputs. The ledger stores no A; tools/hp/hp_eval.py scores
+    the full S = max(|t|, min(A, KAPPA_CAP * B), F). A value that fails the
+    contract still passes within truth_bound(entry, platform), the ledger's
+    measured bound (method error, or a platform's libm).
 
     got maps value labels to stanli's values, and cmdstan_values to
     CmdStan's. measured, when given, keeps for each entry label the largest
@@ -568,9 +574,8 @@ def default_truth_gate(truth, point, got, measured=None, platform=None,
             x = got[name]
             ulps = truth_ulps(x, stored["value"], stored["scale"])
             floor = float(stored["scale"]) if output_kind(name) == "grad" else 0.0
-            A = float(stored.get("A", 0.0))
             c = cmdstan_values.get(name) if cmdstan_values is not None else None
-            res = hp_contract.check(x, stored["value"], A=A, floor=floor,
+            res = hp_contract.check(x, stored["value"], A=0.0, floor=floor,
                                     cmdstan=c)
             if res["verdict"] in ("pass", "cmdstan"):
                 continue
@@ -599,9 +604,9 @@ def truth_excused(truth, point, got, platform=None, cmdstan_values=None):
     A value may when its own entry (not a kind entry) stores its true value
     and either the entry's bound on `platform` is at most DEFAULT_ULP_BOUND
     and stanli is within that bound of the true value here, or the value
-    passes the default contract against the true value: within k=20 * U * S
-    of it, or no farther from it than CmdStan is. A value that the contract
-    passes only because it is within 10 ULP of CmdStan is not excused.
+    passes the default contract (with A = 0) against the true value: within
+    k=20 * U * max(|t|, F) of it, or no farther from it than CmdStan is. A
+    value that the contract passes only because it is within 10 ULP of CmdStan is not excused.
     """
     out = {}
     for label, entry in (truth or {}).items():
@@ -615,9 +620,8 @@ def truth_excused(truth, point, got, platform=None, cmdstan_values=None):
             continue
         floor = (float(stored["scale"]) if output_kind(label) == "grad"
                  else 0.0)
-        A = float(stored.get("A", 0.0))
         c = cmdstan_values.get(label) if cmdstan_values is not None else None
-        res = hp_contract.check(got[label], stored["value"], A=A,
+        res = hp_contract.check(got[label], stored["value"], A=0.0,
                                 floor=floor, cmdstan=c)
         if res["verdict"] == "pass" or (
                 res["verdict"] == "cmdstan"

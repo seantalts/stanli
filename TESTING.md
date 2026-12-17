@@ -82,7 +82,8 @@ measured against CmdStan, on MIR that `deps/stanc3/stanc` compiled from stanc3
 `1083383`. `deps/pins.env` pins `6909f36`. No stanli arm was built or scored
 for that calibration: that needs a build against the pinned `6909f36`. The
 replay checks the shipped build against the default gate only on the values
-that the ledger stores true values for.
+that the ledger stores true values for, and with `A = 0` (see
+[CI](#default-tier-platforms)).
 
 Why `kappa_max = 2^19`: `k * u * kappa_max` is 1.16e-9, close to the 1e-9
 that the corpus benchmark ([`tools/numerical_gates.py`](tools/numerical_gates.py))
@@ -203,17 +204,23 @@ proportionally more memory in total. It did not finish within 1,800 s before.
 The true values do not depend on the platform, so the default gate is the
 same formula on every platform. One libm can differ from another by an ULP
 or so in a transcendental function. At condition number 1 the bound leaves at
-least 10 ULP for that, and an amplified difference grows with `A`. FMA is
-allowed. Where a platform's libm still moves a value past its bound, the
-ledger gives that value a bound for that platform (`platform_bounds`, see
-[true values](#true-values)).
+least 10 ULP for that. FMA is allowed. Where a platform's libm moves a value
+past its bound, the ledger gives that value a bound for that platform
+(`platform_bounds`, see [true values](#true-values)).
 
 **CI.** The replay checks the shipped build on Linux x86-64 in each pull
 request, and on macOS arm64 after a merge and for a pull request that can
 move a value of the replay. It holds every value that the ledger stores a
 true value for to the default gate, and every value to 1e-9 against
-CmdStan. A value without a stored true value is held only to 1e-9 (see
-[Known limits](#most-values-have-no-true-value)). Windows does not replay
+CmdStan. The replay scores the default gate with `A = 0`, so
+`S = max(|t|, F)`, because the ledger stores no condition scale. The second
+clause still passes a value within 10 ULP of CmdStan. A value that the gate
+fails still passes within its entry's measured bound, which is
+`max(bound, 10)` ULP, or the platform's own `platform_bounds` entry where it
+has one. Only [`tools/hp/hp_eval.py`](tools/hp/hp_eval.py) scores the full
+condition scale `A`, with the condition number `A / B` capped at
+`kappa_max = 2^19`. A value without a stored true value is held only to
+1e-9 (see [Known limits](#most-values-have-no-true-value)). Windows does not replay
 the main corpus; it runs CTest, which includes the local corpora. The CI
 runners' CPUs vary, and hosted runners do not guarantee AVX-512, so the
 check must hold on whichever CPU a runner has.
@@ -312,9 +319,9 @@ This applies to every model in every corpus. Some details:
 
 **The ledger stores the true value of some values at each point, from an
 80-digit evaluation of the model ([`tools/hp`](tools/hp/README.md)). The run
-checks each of those values with the default gate. A value that fails the
-gate still passes if it is within the bound of its ledger entry, which is
-at least 10 ULP of the true value.**
+checks each of those values with the default gate, with `A = 0`. A value
+that fails the gate still passes if it is within the bound of its ledger
+entry, which is at least 10 ULP of the true value.**
 
 - The bound of an entry is the largest distance of stanli from its true
   values over the three points, as `tools/hp/ledger_accuracy.py

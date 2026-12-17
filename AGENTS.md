@@ -49,9 +49,11 @@ changes against all of these priorities:
   80-digit value from `tools/hp`, where `S` scales the value by its
   condition (`tools/hp/contract.py`), or within 10 ULP of CmdStan, wherever
   the ledger stores that value; and within 1e-9 relative error of CmdStan
-  for every value. It allows FMA, vectorized reductions and reassociation,
-  and CI enforces it on the shipped build. The strict and fast tiers are gone,
-  and `STANLI_STRICT` is ignored. Use CmdStan as the independent oracle for
+  for every value. It allows FMA, vectorized reductions and reassociation.
+  CI enforces it on the shipped build with `A = 0` (`S = max(|t|, F)`) and
+  the ledger's measured bounds (`platform_bounds`);
+  `tools/hp/hp_eval.py` scores the full condition scale. The strict and
+  fast tiers are gone, and `STANLI_STRICT` is ignored. Use CmdStan as the independent oracle for
   semantics in every tier: preserve rejection behavior, shapes, names, and
   non-finite classifications. Order of operations, the form of a
   partial derivative and the association of a sum are free wherever the
