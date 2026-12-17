@@ -11,7 +11,7 @@ namespace microjit {
 const char* type_name(Type t) {
   static const char* const n[] = {"void", "i32",  "i64", "f64",
                                   "f64v", "i64v", "mv"};
-  return n[(int)t];
+  return (int)t < kNumTypes ? n[(int)t] : "?";
 }
 const char* op_name(Op op) {
   static const char* const n[] = {
@@ -528,7 +528,9 @@ bool verify(const Function& fn, std::string* err) {
     const BlockData& bd = fn.blocks[b];
     for (size_t i = 0; i < bd.params.size(); ++i) {
       const uint32_t v = bd.params[i];
-      if (v >= ni || fn.insts[v].op != Op::Param)
+      if (v >= ni || fn.insts[v].op != Op::Param || fn.insts[v].a != b ||
+          fn.insts[v].b != i || fn.insts[v].type == Type::Void ||
+          (unsigned)fn.insts[v].type >= (unsigned)kNumTypes)
         return fail("block " + std::to_string(b) + ": bad param");
       if (def_block[v] != kNone) return fail(vname(v) + " defined twice");
       def_block[v] = b;
@@ -548,14 +550,33 @@ bool verify(const Function& fn, std::string* err) {
                     ": terminator must be last and only last");
     }
   }
-  // Structure first: op codes, branch targets, extra-pool ranges and
-  // operand ids, so that the passes below never index out of range.
+  // Structure first: types, op codes, branch targets, extra-pool ranges
+  // and operand ids, so that the passes below never index out of range.
+  auto bad_type = [](Type t) { return (unsigned)t >= (unsigned)kNumTypes; };
+  auto bad_sig = [&](const Sig& s) {
+    if (bad_type(s.ret)) return true;
+    for (Type t : s.args)
+      if (bad_type(t) || t == Type::Void) return true;
+    return false;
+  };
+  if (bad_sig(fn.sig)) return fail("bad type in the signature");
+  for (const Sig& s : fn.sigs)
+    if (bad_sig(s)) return fail("bad type in a call signature");
+  // Every Alloca, placed or not: the interpreter and the allocator lay out
+  // frames from the whole instruction list.
+  for (uint32_t v = 0; v < ni; ++v) {
+    const Inst& in = fn.insts[v];
+    if (in.op == Op::Alloca && (in.a == 0 || in.a > (1u << 30) || in.b == 0 ||
+                                (in.b & (in.b - 1)) || in.b > 16))
+      return fail(vname(v) + " (Alloca): alloca size/alignment");
+  }
   const uint64_t ne = fn.extra.size();
   for (uint32_t b = 0; b < nb; ++b)
     for (uint32_t v : fn.blocks[b].insts) {
       const Inst& in = fn.insts[v];
       if ((unsigned)in.op >= (unsigned)Op::NumOps)
         return fail(vname(v) + ": bad op");
+      if (bad_type(in.type)) return fail(vname(v) + ": bad type");
       bool ok = true;
       switch (in.op) {
         case Op::Call:
@@ -712,11 +733,6 @@ bool verify(const Function& fn, std::string* err) {
             return fail(at() + "index must be i64, scale 1/2/4/8");
           if (in.op == Op::Store && T(in.c) != in.type)
             return fail(at() + "stored type");
-          break;
-        case Op::Alloca:
-          if (in.a == 0 || in.a > (1u << 30) || in.b == 0 ||
-              (in.b & (in.b - 1)) || in.b > 16)
-            return fail(at() + "alloca size/alignment");
           break;
         case Op::Call: {
           if (in.c >= fn.sigs.size()) return fail(at() + "bad signature");

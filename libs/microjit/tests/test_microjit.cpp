@@ -979,6 +979,24 @@ void test_verify_dump() {
               [&](Function& fn) { find(fn, Op::Add).b = kNone; });
   rejects_raw("an operand id out of range",
               [&](Function& fn) { find(fn, Op::Add).a = 1u << 20; });
+  rejects_raw("an instruction type out of range", [&](Function& fn) {
+    find(fn, Op::Ret).type = static_cast<Type>(255);
+  });
+  rejects_raw("a call signature type out of range", [&](Function& fn) {
+    fn.sigs[0].args[0] = static_cast<Type>(200);
+  });
+  rejects_raw("a param that names another block",
+              [&](Function& fn) { fn.insts[0].a = 123456; });
+  rejects_raw("a param with the wrong index",
+              [&](Function& fn) { fn.insts[1].b = 0; });
+  rejects_raw("an unplaced alloca with alignment 0", [&](Function& fn) {
+    Inst in;
+    in.op = Op::Alloca;
+    in.type = Type::I64;
+    in.a = 8;
+    in.b = 0;
+    fn.insts.push_back(in);
+  });
 
   Function fn;
   Builder b(fn, 2, Sig{Type::F64, {Type::I64, Type::I64}});
