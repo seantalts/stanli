@@ -4182,6 +4182,378 @@ fn compensated_folds_match_the_interpreter() {
     assert_ne!(c + e, data.iter().sum::<f64>(), "the data should round");
 }
 
+/// A kCompensated Binary or Ternary rule whose active operand is a scalar
+/// broadcast over a long seed (the adjoint of `b * x[n]` for a scalar
+/// parameter `b`) adds one term per element to the same cell. The cell and
+/// its compensation then stay in registers for the whole loop, as the
+/// interpreter's vm_adj_fma_fold keeps them: the loop stores nothing, and
+/// the result has the interpreter's bits (fold_add of each term in element
+/// order, from the values that the cell and compensation had on entry).
+#[test]
+fn folded_broadcast_scalar_rules_keep_the_cell_in_registers() {
+    use crate::slr1_gen::{ternary, K_COMPENSATED, RULE_NEG_PRODUCT};
+    const N: usize = 40;
+    // Terms of mixed size that a plain sum rounds, and one that makes the
+    // running sum infinite in the last case.
+    let xs: Vec<f64> = noise(11, N).iter().map(|v| 0.75 + v).collect();
+    let seed: Vec<f64> = noise(12, N).iter().map(|v| 1.0 + 0.5 * v).collect();
+    let cv: Vec<f64> = noise(13, N).to_vec();
+    #[derive(Clone, Copy, Default)]
+    struct Case {
+        name: &'static str,
+        ternary: bool,
+        neg: bool,
+        // The scalar is both product operands (a * a + c).
+        square: bool,
+        // The addend's vector cell is active too, without compensation.
+        with_c: bool,
+        cell0: f64,
+        comp0: f64,
+        huge: bool,
+    }
+    let fma = Case {
+        name: "fma",
+        ternary: true,
+        cell0: 1e16,
+        ..Default::default()
+    };
+    let cases = [
+        fma,
+        Case {
+            name: "fma neg",
+            neg: true,
+            cell0: 3.5,
+            comp0: 0.125,
+            ..fma
+        },
+        Case {
+            name: "fma square",
+            square: true,
+            cell0: -2.0,
+            comp0: 1e-3,
+            ..fma
+        },
+        Case {
+            name: "fma with c",
+            with_c: true,
+            cell0: 7.0,
+            comp0: -0.5,
+            ..fma
+        },
+        Case {
+            name: "mul",
+            ternary: false,
+            comp0: 0.25,
+            ..fma
+        },
+        Case {
+            name: "mul overflow",
+            ternary: false,
+            cell0: f64::MAX,
+            comp0: 0.5,
+            huge: true,
+            ..fma
+        },
+    ];
+    for c in &cases {
+        let mut data = xs.clone();
+        if c.huge {
+            data[N / 2] = f64::MAX;
+        }
+        let av = 1.25;
+        data.extend_from_slice(&seed);
+        data.extend_from_slice(&cv);
+        data.push(av);
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(N as i32, 0);
+        let s = b.arg(N as i32, N as u32);
+        let cc = b.arg(N as i32, 2 * N as u32);
+        let a = b.arg(1, 3 * N as u32);
+        let y = b.arg(N as i32, 0);
+        let comp_slot = b.scalar();
+        if c.ternary {
+            let bv = if c.square { a } else { x };
+            let mut aux = (ternary::FMA as u32) | (1 << 16);
+            if c.square {
+                aux |= 1 << 17;
+            }
+            if c.with_c {
+                aux |= 1 << 18;
+            }
+            if c.neg {
+                aux |= RULE_NEG_PRODUCT;
+            }
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::TERNARY_RULE,
+                0,
+                &[a, bv, cc, a, bv, cc, y, s],
+                &[],
+                0,
+                0,
+                aux,
+            );
+        } else {
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::BINARY_RULE,
+                0,
+                &[a, x, a, x, y, s],
+                &[],
+                0,
+                0,
+                (bin::MUL as u32) | (1 << 16),
+            );
+        }
+        b.ops.last_mut().unwrap().flags |= K_COMPENSATED;
+        if c.with_c {
+            b.cells(fwd, &[a, comp_slot, cc]);
+            b.functions[0].comp = vec![1, NONE, NONE];
+        } else {
+            b.cells(fwd, &[a, comp_slot]);
+            b.functions[0].comp = vec![1, NONE];
+        }
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+
+        // The interpreter's order: for each element, the terms of the
+        // active cells in operand order.
+        let (mut cell, mut comp) = (c.cell0, c.comp0);
+        let mut cvec = vec![0.0; N];
+        for n in 0..N {
+            let t = data[N + n];
+            let other = if c.square { av } else { data[n] };
+            let p = t * other;
+            let term = if c.neg { -0.0 - p } else { -0.0 + p };
+            fold_add(&mut cell, term, &mut comp);
+            if c.square {
+                let p = t * av;
+                let term = if c.neg { -0.0 - p } else { -0.0 + p };
+                fold_add(&mut cell, term, &mut comp);
+            }
+            if c.with_c {
+                cvec[n] += t;
+            }
+        }
+        if c.huge {
+            assert!(cell.is_infinite(), "{}: the sum should overflow", c.name);
+        }
+        for level in 0..=2 {
+            let j = jit(&slr, level);
+            let table = callouts();
+            let mut t = TestFrame::new(&b, b.functions[0].n_adj, data.clone(), &table);
+            t.adj[0] = c.cell0;
+            t.adj[1] = c.comp0;
+            assert_eq!(t.run(&j, 0), 0);
+            assert_eq!(
+                t.adj[0].to_bits(),
+                cell.to_bits(),
+                "{} cell O{level}",
+                c.name
+            );
+            assert_eq!(
+                t.adj[1].to_bits(),
+                comp.to_bits(),
+                "{} comp O{level}",
+                c.name
+            );
+            if c.with_c {
+                for n in 0..N {
+                    assert_eq!(
+                        t.adj[2 + n].to_bits(),
+                        cvec[n].to_bits(),
+                        "{} c[{n}]",
+                        c.name
+                    );
+                }
+            }
+        }
+        if c.with_c {
+            continue; // the addend's vector cell takes a store per element
+        }
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+        let blocks = clif_block_lines(&clif);
+        let at = blocks
+            .iter()
+            .position(|(_, ls)| ls.iter().any(|l| l.contains("fmul")))
+            .expect("a block with the product");
+        let body = clif_natural_loop_blocks(&blocks, at);
+        let stores: Vec<&str> = body
+            .iter()
+            .flat_map(|&k| blocks[k].1.iter().copied())
+            .filter(|l| l.contains("store"))
+            .collect();
+        assert!(
+            stores.is_empty(),
+            "{}: stores in the fold loop: {stores:?}\n{clif}",
+            c.name
+        );
+    }
+
+    // SelectRoute into a scalar folded cell: the seed's elements whose
+    // condition is set, folded in element order.
+    let cnd: Vec<f64> = (0..N).map(|n| (n % 3 != 1) as u8 as f64).collect();
+    let mut data = cnd.clone();
+    data.extend_from_slice(&seed);
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let cv = b.arg(N as i32, 0);
+    let s = b.arg(N as i32, N as u32);
+    let a = b.scalar();
+    let comp_slot = b.scalar();
+    b.emit(
+        op::ADJ_ACCUM,
+        adj::SELECT_ROUTE,
+        0,
+        &[a, cv, s],
+        &[],
+        0,
+        0,
+        1,
+    );
+    b.ops.last_mut().unwrap().flags |= K_COMPENSATED;
+    b.cells(fwd, &[a, comp_slot]);
+    b.functions[0].comp = vec![1, NONE];
+    b.entries[0] = fwd;
+    let slr = b.serialize(&offsets());
+    let (mut cell, mut comp) = (1e16, 0.375);
+    for n in (0..N).filter(|&n| cnd[n] != 0.0) {
+        fold_add(&mut cell, -0.0 + seed[n], &mut comp);
+    }
+    for level in 0..=2 {
+        let j = jit(&slr, level);
+        let table = callouts();
+        let mut t = TestFrame::new(&b, b.functions[0].n_adj, data.clone(), &table);
+        t.adj[0] = 1e16;
+        t.adj[1] = 0.375;
+        assert_eq!(t.run(&j, 0), 0);
+        assert_eq!(t.adj[0].to_bits(), cell.to_bits(), "select cell O{level}");
+        assert_eq!(t.adj[1].to_bits(), comp.to_bits(), "select comp O{level}");
+    }
+}
+
+/// The same folds inside an outer loop, which promotes the scalar's cell,
+/// its compensation and its value, with a call (log) after the fold loop,
+/// as at the top level of a gradient between kernel calls. A promoted
+/// slot's variable lives across that call, in a spill slot when float
+/// registers run short, so a fold loop that used it directly would reload
+/// and store the sum from that slot on every trip. The loop instead takes
+/// its own variables for the slots, stores nothing, and stores the cell
+/// and compensation once after it, ahead of the call. The
+/// forward loop and the fold loop, which only read the scalar, each take
+/// their own copy of it.
+#[test]
+fn folded_rules_copy_promoted_slots_around_the_loop() {
+    use crate::slr1_gen::{ternary, K_COMPENSATED};
+    const N: usize = 40;
+    const TRIPS: usize = 3;
+    let xs: Vec<f64> = noise(21, N).iter().map(|v| 0.75 + v).collect();
+    let seed: Vec<f64> = noise(22, N).iter().map(|v| 1.0 + 0.5 * v).collect();
+    for binary in [false, true] {
+        let mut data = xs.clone();
+        data.extend_from_slice(&seed);
+        data.push(1.25);
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(N as i32, 0);
+        let s = b.arg(N as i32, N as u32);
+        let a = b.arg(1, 2 * N as u32);
+        let comp_slot = b.scalar();
+        let lo = b.konst(0.0);
+        let hi = b.konst((TRIPS - 1) as f64);
+        b.for_loop(lo, hi, &[], |b, _, _| {
+            // A forward loop that reads the scalar: y = a * x + x.
+            let y = b.emit1(op::TERNARY, ternary::FMA, &[a, x, x], N as i32);
+            if binary {
+                b.emit(
+                    op::ADJ_ACCUM,
+                    adj::BINARY_RULE,
+                    0,
+                    &[a, x, a, x, y, s],
+                    &[],
+                    0,
+                    0,
+                    (bin::MUL as u32) | (1 << 16),
+                );
+            } else {
+                b.emit(
+                    op::ADJ_ACCUM,
+                    adj::TERNARY_RULE,
+                    0,
+                    &[a, x, x, a, x, x, y, s],
+                    &[],
+                    0,
+                    0,
+                    (ternary::FMA as u32) | (1 << 16),
+                );
+            }
+            b.ops.last_mut().unwrap().flags |= K_COMPENSATED;
+            let lg = b.unary(un::LOG, a);
+            b.target_add(lg);
+            vec![]
+        });
+        b.cells(fwd, &[a, comp_slot]);
+        b.functions[0].comp = vec![1, NONE];
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let what = if binary { "mul" } else { "fma" };
+
+        let (mut cell, mut comp) = (1e16, 0.125);
+        for _ in 0..TRIPS {
+            for n in 0..N {
+                fold_add(&mut cell, -0.0 + seed[n] * xs[n], &mut comp);
+            }
+        }
+        for level in 0..=2 {
+            let j = jit(&slr, level);
+            let table = callouts();
+            let mut t = TestFrame::new(&b, b.functions[0].n_adj, data.clone(), &table);
+            t.adj[0] = 1e16;
+            t.adj[1] = 0.125;
+            assert_eq!(t.run(&j, 0), 0);
+            assert_eq!(t.adj[0].to_bits(), cell.to_bits(), "{what} cell O{level}");
+            assert_eq!(t.adj[1].to_bits(), comp.to_bits(), "{what} comp O{level}");
+        }
+
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+        let blocks = clif_block_lines(&clif);
+        let loop_of = |pat: &str| {
+            let at = blocks
+                .iter()
+                .position(|(_, ls)| ls.iter().any(|l| l.contains(pat)))
+                .unwrap_or_else(|| panic!("{what}: no {pat}:\n{clif}"));
+            clif_natural_loop_blocks(&blocks, at)
+        };
+        let lines = |body: &[usize]| -> Vec<&str> {
+            body.iter()
+                .flat_map(|&k| blocks[k].1.iter().copied())
+                .collect()
+        };
+        // The fold loop: its two-sum tests the error for a non-finite value.
+        let fold = loop_of("fcmp ne");
+        let stores: Vec<&str> = lines(&fold)
+            .into_iter()
+            .filter(|l| l.contains("store"))
+            .collect();
+        assert!(
+            stores.is_empty(),
+            "{what}: stores in the fold loop: {stores:?}\n{clif}"
+        );
+        let fma = loop_of(" fma ");
+        assert_ne!(fma, fold, "{what}");
+        // The forward loop and the fold loop each read their own copy of
+        // the scalar (`opaque_copy`), on every trip of the outer loop.
+        let copies = clif.matches("load.f64 notrap volatile").count();
+        assert!(
+            copies >= 2 * TRIPS,
+            "{what}: {copies} opaque copies:\n{clif}"
+        );
+    }
+}
+
 /// Parses perf map lines `START SIZE name` (hex START and SIZE).
 fn perf_map_lines(text: &str) -> Vec<(u64, u64, String)> {
     text.lines()

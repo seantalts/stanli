@@ -85,7 +85,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.bcast(oi, o, &[a, b, c], n)?;
                 let (la, lb, lc) = (self.len(a), self.len(b), self.len(c));
                 let (am, bm, cm, ym) = (self.vm(a), self.vm(b), self.vm(c), self.vm(y));
-                self.each(n, &mut |l, i| {
+                let reads = Self::bcast_reads(&[(am, la), (bm, lb), (cm, lc)], (ym, n));
+                self.each_held(n, &[], &reads, &mut |l, i| {
                     let mut x = l.ld(am, bix(la, i));
                     let z = l.ld(bm, bix(lb, i));
                     let mut w = l.ld(cm, bix(lc, i));
@@ -1031,7 +1032,8 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         let (la, lb) = (self.len(a), self.len(b));
         let (am, bm, ym) = (self.vm(a), self.vm(b), self.vm(y));
-        self.each(n, &mut |l, i| {
+        let reads = Self::bcast_reads(&[(am, la), (bm, lb)], (ym, n));
+        self.each_held(n, &[], &reads, &mut |l, i| {
             let x = l.ld(am, bix(la, i));
             let z = l.ld(bm, bix(lb, i));
             if via_runtime {

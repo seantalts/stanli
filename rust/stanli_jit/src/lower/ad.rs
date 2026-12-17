@@ -357,7 +357,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let cd = self.cell(oi, o, dst)?;
                 let (cm, sm) = (self.vm(cnd), self.vm(seed));
                 let want = o.aux != 0;
-                if ld == 1 && self.fold_comp(cd).is_none() {
+                if ld == 1 {
                     self.each_holding(n, &[cd], &mut |l, i| {
                         let cv = l.ld(cm, bix(lc, i));
                         let nz = l.nonzero(cv);
@@ -414,7 +414,30 @@ impl<'a, 'b> Lower<'a, 'b> {
                 }
                 let (am, bm, sm) = (self.vm(a), self.vm(b), self.vm(seed));
                 let (cm, ym) = (self.vm(c), self.vm(self.m.input(o, 6)));
-                self.each(n, &mut |l, i| {
+                // A broadcast operand's cell takes an addition on every trip
+                // (as in `binary_rule`): hold it when no other active cell
+                // overlaps it.
+                let ext: Vec<i64> = (0..3).map(|k| self.len(self.m.input(o, k))).collect();
+                let held: Vec<Mem> = if ow {
+                    Vec::new()
+                } else {
+                    (0..3)
+                        .filter_map(|k| {
+                            let c = cells[k].filter(|_| [la, lb, lc][k] == 1)?;
+                            (0..3)
+                                .all(|j| {
+                                    j == k
+                                        || cells[j].is_none_or(|d| {
+                                            (d.sp, d.off) == (c.sp, c.off)
+                                                || Self::apart(c, 1, d, ext[j])
+                                        })
+                                })
+                                .then_some(c)
+                        })
+                        .collect()
+                };
+                let reads = Self::bcast_reads(&[(am, la), (bm, lb), (cm, lc)], (ym, 0));
+                self.each_held(n, &held, &reads, &mut |l, i| {
                     let t = l.ld(sm, i);
                     let (ia, ib) = (bix(la, i), bix(lb, i));
                     if top == TERNARY_LOG_MIX {
@@ -940,7 +963,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                 .filter_map(|&(c, l, d, ld)| c.filter(|&c| l == 1 && clear(c, d, ld)))
                 .collect()
         };
-        self.each_holding(n, &held, &mut |l, i| {
+        // The cells are adjoints and the operands values: apart.
+        let reads = Self::bcast_reads(&[(am, la), (bm, lb)], (ym, 0));
+        self.each_held(n, &held, &reads, &mut |l, i| {
             let (ia, ib) = (bix(la, i), bix(lb, i));
             let av = l.ld(am, ia);
             let bv = l.ld(bm, ib);
