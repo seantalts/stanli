@@ -451,25 +451,34 @@ Value Emitter::index_of(ValueId v, int64_t size, mj::Block slow) {
 void Emitter::with_slow_path(OpId oi, const Op& op, int depth,
                              const std::function<void(mj::Block)>& fast) {
   const mj::Block slow = block({}, true);
-  const Env before = env_;
+  Env before = env_;
+  if (force_slow_) {
+    // A flag read at run time, so that the optimizer keeps the fast arm.
+    static const int32_t kTrue = 1;
+    const Value f = b().load(Type::I32, ptr(&kTrue), 0);
+    const mj::Block cont = block();
+    b().br_cond(b().cmp(Cond::Ne, f, ci32(0)), slow, {}, cont, {});
+    b().set_block(cont);
+  }
   fast(slow);
   std::vector<Arm> arms;
-  arms.push_back(Arm{b().current(), env_});
+  arms.reserve(2);  // fast_env below refers into arms[0]
+  arms.push_back(Arm{b().current(), std::move(env_)});
   // The slow path: the interpreter raises the op's error. Should it succeed
   // after all, its outputs are in memory. The slow arm reads back those
   // that the fast arm holds, so that the join passes them as parameters
   // and the fast path need not store and reload them.
-  const Env fast_env = env_;
+  const Env& fast_env = arms[0].env;
   b().set_block(slow);
-  env_ = before;
-  fallback(oi, op, depth, false);
+  env_ = std::move(before);
+  fallback(oi, op, depth, false, true);
   if (op.n_regions == 0)
     for (int k = 0; k < op.n_out; ++k) {
       const ValueId y = out(op, k);
       for (int64_t j = 0; j < L(y); ++j)
         if (fast_env.count(voff(y) + j)) get(y, j);
     }
-  arms.push_back(Arm{b().current(), env_});
+  arms.push_back(Arm{b().current(), std::move(env_)});
   join(std::move(arms));
 }
 

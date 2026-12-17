@@ -446,6 +446,9 @@ work in every build.
   prints the microjit IR, and `STANLI_CPP_JIT_DUMP_CODE=<path>` writes the
   machine code of entry n to `<path>.<n>` (for `llvm-objdump -D -b binary`);
   `STANLI_CPP_JIT_NO_BLOCK=1` keeps block-eligible loops as ordinary loops;
+  `STANLI_CPP_JIT_FORCE_SLOW=1` sends every op that has a fast path and a
+  slow path (an index check, a kernel's scratch) down its slow path, the
+  interpreter's helper, which must give the same results;
   and `STANLI_CPP_JIT_NATIVE_LIMIT=<n>` lowers only the first n ops natively
   and leaves the rest to the interpreter, for bisecting a mismatch.
 

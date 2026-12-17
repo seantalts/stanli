@@ -269,6 +269,7 @@ Emitter::Emitter(const Module& m, uint32_t fn_idx, Code& code, Stats& st,
   list_ops_ = debug_env("STANLI_CPP_JIT_LIST") != nullptr;
   why_ = debug_env("STANLI_CPP_JIT_WHY") != nullptr;
   count_fb_ = debug_env("STANLI_CPP_JIT_COUNT") != nullptr;
+  force_slow_ = debug_env("STANLI_CPP_JIT_FORCE_SLOW") != nullptr;
   fn_consts_ = collect_fn_consts(m, fn_);
 }
 
@@ -603,7 +604,8 @@ void Emitter::check_rc(Value rc) {
   b().set_block(ok);
 }
 
-void Emitter::fallback(OpId oi, const Op& op, int depth, bool count) {
+void Emitter::fallback(OpId oi, const Op& op, int depth, bool count,
+                       bool narrow) {
   auto slot = std::make_unique<FallbackSlot>();
   slot->m = &m_;
   slot->sk = FallbackSkips{code_.skip.data(), code_.skip.size(),
@@ -617,9 +619,20 @@ void Emitter::fallback(OpId oi, const Op& op, int depth, bool count) {
     slot->label = std::string(kind_name(op.kind)) + "." +
                   std::to_string(op.sub) + (depth > 0 ? "@loop" : "");
   }
-  const Value rc = call_helper((const void*)&h_fallback,
-                               Sig{Type::I32, {Type::I64, Type::I64}},
-                               {F_, ptr(slot.get())});
+  const Sig sig{Type::I32, {Type::I64, Type::I64}};
+  Value rc;
+  if (narrow && op.n_regions == 0) {
+    flush_range(kKeyMin, 0);
+    for (int k = 0; k < op.n_in; ++k)
+      flush_range(voff(in(op, k)), voff(in(op, k)) + L(in(op, k)));
+    for (int k = 0; k < op.n_out; ++k)
+      flush_range(voff(out(op, k)), voff(out(op, k)) + L(out(op, k)));
+    forget_frame();
+    last_adj_ = LastAdj{};
+    rc = b().call((const void*)&h_fallback, sig, {F_, ptr(slot.get())});
+  } else {
+    rc = call_helper((const void*)&h_fallback, sig, {F_, ptr(slot.get())});
+  }
   code_.slots.push_back(std::move(slot));
   check_rc(rc);
   // The op wrote its outputs (and, with regions, whatever they write).

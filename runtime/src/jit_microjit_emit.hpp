@@ -193,7 +193,13 @@ class Emitter {
                       const std::vector<mj::Value>& args);
   // Branches to the failure exit when rc is nonzero.
   void check_rc(mj::Value rc);
-  void fallback(OpId oi, const Op& op, int depth, bool count = true);
+  // The VM's helper for one op. `narrow` (a cold slow path): store only the
+  // frame fields and the op's own inputs and outputs, which are all that
+  // the helper of an op without regions reads or partly writes. When the
+  // helper fails, nothing reads vals again (see build()); when it succeeds,
+  // the values that stay cached are still right.
+  void fallback(OpId oi, const Op& op, int depth, bool count = true,
+                bool narrow = false);
   std::map<std::string, int> fb_kinds_;
 
   // --- control flow ---------------------------------------------------------
@@ -337,6 +343,7 @@ class Emitter {
   int64_t native_limit_ = -1, native_count_ = 0;
   bool no_block_ = false, list_ops_ = false, why_ = false;
   bool count_fb_ = false;
+  bool force_slow_ = false;  // every with_slow_path takes its slow arm
 };
 
 }  // namespace cppjit
