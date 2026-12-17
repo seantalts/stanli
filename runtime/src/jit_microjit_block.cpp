@@ -43,7 +43,7 @@ using Sig = mj::Sig;
 namespace {
 constexpr int64_t kTileBytes = blk::kTile * 8;
 // Banks up to this size live on the machine stack; larger ones in a
-// thread-local heap buffer (h_block_bank).
+// per-frame heap buffer (h_block_bank).
 constexpr int64_t kStackBankBytes = 32 * 1024;
 constexpr double kInf = std::numeric_limits<double>::infinity();
 }  // namespace

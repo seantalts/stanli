@@ -1280,7 +1280,58 @@ namespace {
 
 std::atomic<uint64_t> g_block_runs{0};
 
-struct VmScratch;
+struct VmLoopFrame {
+  int64_t cur;
+  int64_t end;
+  int64_t trip;
+};
+
+struct VmProfFrame {
+  uint32_t oi;
+  uint64_t t0;
+  uint64_t kid_ticks;
+  int64_t at[4];
+  int64_t kid[4];
+};
+
+// Per-runner scratch for exec_block_plan_for (owned by VmScratch rather than
+// thread_local: MinGW-w64 static-posix DLLs crash in __cxa_thread_atexit when
+// a worker thread with a non-trivial thread_local destructor exits).
+struct BlockScratch {
+  std::unique_ptr<double[]> raw;
+  double* bank = nullptr;
+  size_t cap = 0;
+  std::vector<uint8_t> smask;
+  struct DeferredIdx {
+    double* dst;
+    int64_t first;  // the first index of consecutive ones, or -1
+    const double* val;
+    const double* idx;
+  };
+  std::vector<DeferredIdx> deferred;
+  struct TentCell {
+    double* cell;
+    double* comp;
+    double s;
+    double e;
+  };
+  std::vector<TentCell> tent_cells;
+  struct ShadowRt {
+    double* cell;
+    double* comp;
+    uint32_t tent;
+  };
+  std::vector<ShadowRt> shadows;
+  std::vector<double*> ptr;
+};
+
+struct VmScratch {
+  std::vector<VmLoopFrame> loop_overflow;
+  std::vector<double> par_buf;
+  std::vector<VmProfFrame> prof_stack;
+  BlockScratch block;
+};
+
 void vm_prof_enter(VmScratch& sc, OpProfile* prof, uint32_t oi,
                    const TapeArena& t);
 void vm_prof_leave(VmScratch& sc, OpProfile* prof, const TapeArena& t);
@@ -2669,34 +2720,7 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
   using blk::kTile;
   const BlockLoopPlan& plan = cp.plan;
   const blk::Prog& p = cp.prog;
-  struct Scratch {
-    std::unique_ptr<double[]> raw;
-    double* bank = nullptr;
-    size_t cap = 0;
-    std::vector<uint8_t> smask;
-    struct DeferredIdx {
-      double* dst;
-      int64_t first;  // the first index of consecutive ones, or -1
-      const double* val;
-      const double* idx;
-    };
-    std::vector<DeferredIdx> deferred;
-    struct TentCell {
-      double* cell;
-      double* comp;
-      double s;
-      double e;
-    };
-    std::vector<TentCell> tent_cells;
-    struct ShadowRt {
-      double* cell;
-      double* comp;
-      uint32_t tent;
-    };
-    std::vector<ShadowRt> shadows;
-    std::vector<double*> ptr;
-  };
-  static thread_local Scratch sc;
+  BlockScratch& sc = vm_sc_.block;
   const size_t need = (size_t)p.ntiles * kTile;
   if (sc.cap < need) {
     // Zeroed: a Select reads the operand of an arm that was skipped and
@@ -4913,26 +4937,6 @@ class VmCompiler {
   bool profile_ = false;
   size_t reserve_hint_ = 0;
   VmFunc* vm_ = nullptr;
-};
-
-struct VmLoopFrame {
-  int64_t cur;
-  int64_t end;
-  int64_t trip;
-};
-
-struct VmProfFrame {
-  uint32_t oi;
-  uint64_t t0;
-  uint64_t kid_ticks;
-  int64_t at[4];
-  int64_t kid[4];
-};
-
-struct VmScratch {
-  std::vector<VmLoopFrame> loop_overflow;
-  std::vector<double> par_buf;
-  std::vector<VmProfFrame> prof_stack;
 };
 
 [[gnu::noinline]] void vm_prof_enter(VmScratch& sc, OpProfile* prof,

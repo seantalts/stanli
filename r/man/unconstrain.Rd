@@ -22,7 +22,8 @@ string in CmdStan's data format.}
 \item{partial}{`TRUE` allows `values` to leave parameters out. Each one
 left out starts where Stan would start it: at the constrained image of a
 point drawn uniformly in `(-init_radius, init_radius)` on the
-unconstrained scale. Only for a list, not a JSON string.}
+unconstrained scale. Only for a list, not a JSON string. A tuple parameter
+is either omitted as a whole or supplied with all of its elements.}
 
 \item{init_radius}{Radius of that draw.}
 

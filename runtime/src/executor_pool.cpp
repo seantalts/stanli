@@ -3,6 +3,7 @@
 #include "lent_stack.hpp"
 
 #include <atomic>
+#include <type_traits>
 
 namespace stanli {
 
@@ -39,6 +40,9 @@ struct ExecutorPool::Tls {
 };
 
 ExecutorPool::Tls& ExecutorPool::tls() {
+  static_assert(
+      std::is_trivially_destructible_v<Tls>,
+      "MinGW/Windows DLL thread_local state must be trivially destructible");
   static thread_local Tls t;
   return t;
 }

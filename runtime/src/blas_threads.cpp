@@ -1,5 +1,5 @@
-// No Eigen here, and none of Accelerate's BLAS headers: thread_api.h
-// declares only the threading controls.
+// No Eigen here, and none of Accelerate's headers: the two threading
+// controls are declared below.
 #include <stanli/debug_switch.hpp>
 #include <stanli/dense_blas.hpp>
 
@@ -34,11 +34,25 @@
 #include <windows.h>
 #endif
 
-// The functions are weak imports below a macOS 15 deployment target, so the
-// library still loads on older systems.
+// Accelerate's per-thread threading controls from vecLib/thread_api.h,
+// which macOS 15 added. They are declared here as weak imports, so the
+// library still loads on older systems and the functions are null there.
+// The header marks them API_AVAILABLE(macos(15.0)), which below a macOS 15
+// deployment target requires a __builtin_available check. That check links
+// compiler-rt's version test, which calls __assert_rtn, an entry point that
+// R CMD check rejects in compiled code; tools/check_no_stdio.sh links the
+// library to catch it. BLAS_THREADING is an enum with the fixed underlying
+// type unsigned int; an opaque declaration of it keeps the functions'
+// types the same as the header's. An SDK without the header has no
+// definitions to link against, so the library then has no thread control.
 #if defined(STANLI_ACCELERATE) && defined(__APPLE__) && \
     __has_include(<vecLib/thread_api.h>)
-#include <vecLib/thread_api.h>
+extern "C" {
+enum BLAS_THREADING : unsigned int;
+int BLASSetThreading(const enum BLAS_THREADING threading)
+    __attribute__((weak_import));
+enum BLAS_THREADING BLASGetThreading() __attribute__((weak_import));
+}
 #define STANLI_VECLIB_THREADING 1
 #endif
 
@@ -52,11 +66,20 @@ const char* blas_provider() {
 #endif
 }
 
+namespace {
+#ifdef STANLI_VECLIB_THREADING
+// The values of enum BLAS_THREADING.
+constexpr BLAS_THREADING kBlasMultiThreaded = static_cast<BLAS_THREADING>(0);
+constexpr BLAS_THREADING kBlasSingleThreaded = static_cast<BLAS_THREADING>(1);
+#endif
+}  // namespace
+
 bool blas_thread_control_available() {
 #ifdef STANLI_VECLIB_THREADING
-  if (__builtin_available(macOS 15.0, *)) return true;
-#endif
+  return BLASSetThreading != nullptr && BLASGetThreading != nullptr;
+#else
   return false;
+#endif
 }
 
 bool blas_may_thread(bool parallel_blas, int parallel_chains,
@@ -400,13 +423,13 @@ ParallelChainsScope::~ParallelChainsScope() { t_parallel_chains = previous_; }
 
 BlasCallThreads::BlasCallThreads() {
 #ifdef STANLI_VECLIB_THREADING
-  if (__builtin_available(macOS 15.0, *)) {
+  if (blas_thread_control_available()) {
     const BLAS_THREADING want =
         t_parallel_blas &&
                 blas_may_thread(true, t_parallel_chains, performance_cores())
-            ? BLAS_THREADING_MULTI_THREADED
-            : BLAS_THREADING_SINGLE_THREADED;
-    if (want == BLAS_THREADING_MULTI_THREADED)
+            ? kBlasMultiThreaded
+            : kBlasSingleThreaded;
+    if (want == kBlasMultiThreaded)
       g_threaded_calls.fetch_add(1, std::memory_order_relaxed);
     saved_ = static_cast<unsigned>(BLASGetThreading());
     if (saved_ != static_cast<unsigned>(want))
@@ -421,9 +444,7 @@ uint64_t BlasCallThreads::threaded_count() {
 
 BlasCallThreads::~BlasCallThreads() {
 #ifdef STANLI_VECLIB_THREADING
-  if (__builtin_available(macOS 15.0, *)) {
-    if (restore_) BLASSetThreading(static_cast<BLAS_THREADING>(saved_));
-  }
+  if (restore_) BLASSetThreading(static_cast<BLAS_THREADING>(saved_));
 #endif
 }
 

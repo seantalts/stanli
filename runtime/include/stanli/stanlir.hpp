@@ -1060,6 +1060,12 @@ struct FrameOpCache {
   FrameOpCache& operator=(const FrameOpCache&) = delete;
   ~FrameOpCache();
   std::unordered_map<uint64_t, void*> ops;
+  // 64-byte-aligned tile scratch for C++ JIT FOR_BLOCK loops (h_block_bank).
+  // Owned per frame rather than thread_local to avoid non-trivial TLS
+  // destructors in Windows MinGW-w64 static-posix DLLs.
+  std::unique_ptr<double[]> block_bank_raw;
+  double* block_bank = nullptr;
+  int64_t block_bank_cap = 0;
 };
 
 class SiteStorage {
