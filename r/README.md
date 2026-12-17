@@ -291,3 +291,12 @@ Run `?sample_model` (or any function's help page) for full argument details.
 See [docs/how-it-works.md](../docs/how-it-works.md),
 [TESTING.md](../TESTING.md), and [docs/benchmarks.md](../docs/benchmarks.md)
 for architecture, verification, and speed numbers.
+
+## Bundled compiler
+
+`inst/js/stanc.js` is the `stanc3` Stan compiler, built from its OCaml source
+with `js_of_ocaml` (the browser-compiler CI job, using this repository's
+`compiler/js` wrapper). `inst/js/stanc.js.src` records the `stanc3` source
+repository and revision, the OCaml, dune and `js_of_ocaml` versions that
+built it, and the SHA-256 of the file, which
+`tools/check_bundled_stanc_js.sh` checks.

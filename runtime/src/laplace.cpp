@@ -832,7 +832,12 @@ Eigenpairs bad_eigenpairs(const Sparse& q, double floor, int64_t n_negative) {
     for (int i = 0; i < n; ++i)
       if (w[i] < lo) bad.push_back(i);
     out.values = w(bad);
+#if EIGEN_VERSION_AT_LEAST(5, 0, 0)
     out.vectors = eig.eigenvectors()(Eigen::placeholders::all, bad);
+#else
+    // Eigen 3.4 (the CRAN build's RcppEigen) deprecates placeholders::all.
+    out.vectors = eig.eigenvectors()(Eigen::all, bad);
+#endif
     out.min = w[0];
     out.max = w[n - 1];
     return out;

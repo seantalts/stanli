@@ -1,0 +1,21 @@
+#!/bin/sh
+# configure of the CRAN source package: writes src/Makevars from
+# src/Makevars.in.
+#
+# Boost's default policy evaluates double in long double. On x86 that is the
+# hardware 80-bit type, which CmdStan's reference results use. Elsewhere long
+# double is either double itself or software binary128, which makes Boost's
+# hypergeometric series slow, so stanli turns the promotion off there, as its
+# CMake build does.
+CC=`"${R_HOME}/bin/R" CMD config CC`
+machine=`$CC -dumpmachine 2>/dev/null`
+if [ -z "$machine" ]; then
+  machine=`uname -m`
+fi
+case "$machine" in
+  x86_64* | amd64* | i?86*) arch_cppflags= ;;
+  *) arch_cppflags=-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false ;;
+esac
+sed "s|@STANLI_ARCH_CPPFLAGS@|$arch_cppflags|" src/Makevars.in > src/Makevars
+echo "stanli: target $machine${arch_cppflags:+, $arch_cppflags}"
+exit 0

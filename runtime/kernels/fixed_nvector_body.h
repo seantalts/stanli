@@ -8,8 +8,19 @@
  * cases and expressions, so the results are its bits. Only the loop bounds
  * become constants, which lets the compiler drop the loops' setup for a
  * vector of a few elements. Included by fixed_nvector_n<N>.c. */
+#include <stan_sundials_printf_override.hpp>
 #include <sundials/sundials_nvector.h>
+#include <stdio.h>
 #include <string.h>
+
+/* The override above compiles SUNDIALS' printing out, but N_VPrint_Serial
+ * still names stdout, and R's check of compiled code rejects that symbol.
+ * Under STANLI_NO_STDIO it gets a null stream, which the no-op print never
+ * reads. */
+#ifdef STANLI_NO_STDIO
+#undef stdout
+#define stdout ((FILE*)0)
+#endif
 
 #undef SUNDIALS_EXPORT
 #define SUNDIALS_EXPORT static

@@ -197,8 +197,7 @@ void prod_vec_fwd(KernelCtx& ctx) {
   } else {
     using Vec = Eigen::Matrix<double, Eigen::Dynamic, 1>;
     const Eigen::Map<const Vec> input(ctx.in[0].data, ctx.in[0].len);
-    ctx.out.data[0] = stan::math::prod(
-        input.unaryExpr(Eigen::internal::core_cast_op<double, double>()));
+    ctx.out.data[0] = stan::math::prod(input.unaryExpr(LaneZeroPacketOp()));
   }
 }
 void prod_vec_bwd_fallback(KernelCtx& ctx) {
@@ -393,8 +392,7 @@ void extrema_vec_fwd(KernelCtx& ctx) {
   }
   using Vec = Eigen::Matrix<double, Eigen::Dynamic, 1>;
   const Eigen::Map<const Vec> input(ctx.in[0].data, ctx.in[0].len);
-  const auto owning_grouping =
-      input.unaryExpr(Eigen::internal::core_cast_op<double, double>());
+  const auto owning_grouping = input.unaryExpr(LaneZeroPacketOp());
   Eigen::Index selected = 0;
   // Keep Stan Math's exact value path. Eigen's index-returning overload can
   // select a different packet evaluator for NaNs and signed-zero ties, so it

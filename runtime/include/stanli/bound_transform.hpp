@@ -44,6 +44,7 @@
 #include <stan/math/prim/err/check_nonzero_size.hpp>
 #include <stan/math/prim/err/check_positive_finite.hpp>
 #include <stan/math/prim/fun/constants.hpp>
+#include <stan/math/prim/fun/divide.hpp>  // for var::operator/= under Eigen 3.4
 #include <stan/math/prim/fun/dot_self.hpp>
 #include <stan/math/prim/fun/eigen_comparisons.hpp>
 #include <stan/math/prim/fun/value_of.hpp>

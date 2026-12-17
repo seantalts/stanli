@@ -18,6 +18,11 @@
 #include <stan/math/prim/fun/Eigen.hpp>
 #include <stan/math/prim/fun/elt_multiply.hpp>
 #include <stan/math/prim/fun/sum.hpp>
+// var::operator/= calls the scalar divide(var, var), which Stan Math's
+// rev/core/operator_divide_equal.hpp does not include. Eigen 3.4 (the
+// CRAN build's RcppEigen) instantiates it for var matrices, so make it
+// visible here.
+#include <stan/math/prim/fun/divide.hpp>
 #include <stan/math/rev/core.hpp>
 #include <stan/math/rev/fun/elt_multiply.hpp>
 #include <stan/math/rev/fun/sum.hpp>

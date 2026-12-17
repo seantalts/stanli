@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""tools/build_cran_tarball.py without a compiler, R or deps/: the CMake
+source inventory, the -MM output parser, the DESCRIPTION rewrite, the
+Makevars templates and lint, and configure's choice of flags."""
+import os
+import pathlib
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "tools"))
+import build_cran_tarball as cran
+
+CMAKE = """
+set(STANLI_MATRIX_KERNEL_SOURCES
+  runtime/kernels/matrix_a.cpp
+  runtime/kernels/matrix_b.cpp)
+set(STANLI_RUNTIME_SOURCES
+  runtime/src/one.cpp
+  ${STANLI_MATRIX_KERNEL_SOURCES}
+  # a comment
+  runtime/src/two.cpp)
+set(STANLI_IR_SOURCES
+  runtime/src/ir.cpp
+  runtime/src/one.cpp)
+if(EMSCRIPTEN)
+  list(APPEND STANLI_IR_SOURCES runtime/src/stanlir_wasm_emit.cpp)
+endif()
+list(APPEND SUNDIALS_SRC
+  runtime/kernels/fixed_n1.c ${_sundials}/src/other.c)
+if(NOT EMSCRIPTEN)
+  list(APPEND STANLI_RUNTIME_SOURCES runtime/src/bridgestan_abi.cpp)
+endif()
+add_library(stanli_shared SHARED
+  runtime/src/capi.cpp
+  runtime/src/stanc_embed_c.cpp
+  $<TARGET_OBJECTS:stanli_ir_objects>)
+"""
+
+DESCRIPTION = """Package: stanli
+Type: Package
+Title: The Stan Language Interpreter
+Version: 0.37.0
+Authors@R: person("Sean", "Talts", email = "someone@example.com",
+                  role = c("aut", "cre"))
+Description: Compile and sample. The bundled 'inst/js/stanc.js' is built
+    from source; inst/js/stanc.js.src records its revision.
+License: BSD_3_clause + file LICENSE
+Imports: utils, tools, jsonlite,
+    QuickJSR (>= 1.8.1)
+NeedsCompilation: yes
+"""
+
+
+class InventoryTest(unittest.TestCase):
+    def test_lists_appends_shared_and_c_sources(self):
+        cxx, c = cran.runtime_sources(CMAKE)
+        self.assertEqual(cxx, [
+            "runtime/src/one.cpp", "runtime/kernels/matrix_a.cpp",
+            "runtime/kernels/matrix_b.cpp", "runtime/src/two.cpp",
+            "runtime/src/ir.cpp", "runtime/src/bridgestan_abi.cpp",
+            "runtime/src/capi.cpp"])
+        self.assertEqual(c, ["runtime/kernels/fixed_n1.c"])
+
+    def test_unknown_variable_is_an_error(self):
+        text = CMAKE.replace("${STANLI_MATRIX_KERNEL_SOURCES}", "${NOPE}")
+        with self.assertRaises(cran.PackagingError):
+            cran.runtime_sources(text)
+
+    def test_repository_sources_are_all_accounted_for(self):
+        cxx, c = cran.runtime_sources((REPO / "CMakeLists.txt").read_text())
+        self.assertIn("runtime/src/capi.cpp", cxx)
+        self.assertIn("runtime/src/walnuts.cpp", cxx)
+        self.assertGreaterEqual(len(c), 1)
+        for path in cxx + c:
+            self.assertTrue((REPO / path).is_file(), path)
+            self.assertNotIn(path, cran.EXCLUDED_SOURCES)
+        self.assertEqual(cran.unaccounted_sources(REPO, cxx + c), [])
+        for path in cran.EXCLUDED_SOURCES:
+            self.assertTrue((REPO / path).is_file(), path)
+
+
+class DepfileTest(unittest.TestCase):
+    def test_continuations_escapes_and_rules(self):
+        text = ("runtime/src/a.o: runtime/src/a.cpp \\\n"
+                "  /x/y\\ z.hpp include/stan/math.hpp \\\n"
+                "  b.h\n"
+                "c.o: c.c d.h\n")
+        self.assertEqual(cran.parse_depfile(text), [
+            "runtime/src/a.cpp", "/x/y z.hpp", "include/stan/math.hpp",
+            "b.h", "c.c", "d.h"])
+
+    def test_phony_targets_are_skipped(self):
+        self.assertEqual(cran.parse_depfile("a.o: a.c b.h\nb.h:\n"),
+                         ["a.c", "b.h"])
+
+
+class StagedPathTest(unittest.TestCase):
+    def test_mapping(self):
+        root = pathlib.Path("/r")
+        mapping = [(root / "deps/math/stan", "include/stan"),
+                   (root / "runtime", "runtime")]
+        self.assertEqual(
+            cran.staged_path(root / "deps/math/stan/math/rev.hpp", mapping),
+            "include/stan/math/rev.hpp")
+        self.assertEqual(
+            cran.staged_path(root / "runtime/src/a.cpp", mapping),
+            "runtime/src/a.cpp")
+        self.assertIsNone(
+            cran.staged_path(root / "deps/math/lib/eigen/Core", mapping))
+
+
+class DescriptionTest(unittest.TestCase):
+    def test_rewrite(self):
+        fields = dict(cran.read_dcf(cran.cran_description(DESCRIPTION)))
+        self.assertIn("RcppParallel (>= 6.2.0)", fields["Imports"])
+        self.assertIn("QuickJSR (>= 1.8.1)", fields["Imports"])
+        for package in cran.LINKING_TO:
+            self.assertIn(package, fields["LinkingTo"])
+        self.assertEqual(fields["SystemRequirements"], "C++20")
+        self.assertTrue(fields["Authors@R"].startswith("c(person(\"Sean\""))
+        self.assertIn('"Stan Development Team", role = "cph"',
+                      fields["Authors@R"])
+        self.assertEqual(fields["Version"], "0.37.0")
+
+    def test_existing_requirements_are_kept(self):
+        text = DESCRIPTION + "SystemRequirements: pandoc\n"
+        fields = dict(cran.read_dcf(cran.cran_description(text)))
+        self.assertEqual(fields["SystemRequirements"], "pandoc, C++20")
+
+    def test_provenance_sentence_is_required(self):
+        text = DESCRIPTION.replace("inst/js/stanc.js.src", "elsewhere")
+        with self.assertRaises(cran.PackagingError):
+            cran.cran_description(text)
+
+    def test_repository_description(self):
+        text = (REPO / "r/DESCRIPTION").read_text()
+        fields = dict(cran.read_dcf(cran.cran_description(text)))
+        self.assertIn("LinkingTo", fields)
+
+
+def filled_templates() -> dict[str, str]:
+    values = {
+        "STANLI_CPPFLAGS": "-Iinclude \\\n  " + " ".join(cran.DEFINES),
+        "STANLI_OBJECTS": cran.objects_value(
+            ["runtime/src/a.cpp", "runtime/kernels/b.cpp"],
+            ["runtime/kernels/c.c"]),
+    }
+    return {name: cran.fill((cran.CRAN_TEMPLATES / name).read_text(), values)
+            for name in ("Makevars.in", "Makevars.win.in")}
+
+
+class MakevarsTest(unittest.TestCase):
+    def test_templates_are_portable(self):
+        for name, text in filled_templates().items():
+            self.assertEqual(cran.lint_makevars(text), [], name)
+
+    def test_templates_are_filled(self):
+        filled = filled_templates()
+        self.assertNotIn("@STANLI_CPPFLAGS@", filled["Makevars.in"])
+        self.assertIn("@STANLI_ARCH_CPPFLAGS@", filled["Makevars.in"])
+        self.assertNotIn("@", filled["Makevars.win.in"])
+        for text in filled.values():
+            self.assertIn("CXX_STD = CXX20", text)
+            self.assertIn("runtime/kernels/b.o \\\n  runtime/kernels/c.o",
+                          text)
+            self.assertIn("bridge.o", text)
+
+    def test_lint_finds_gnu_make_and_bad_flags(self):
+        bad = ("SRC = $(wildcard *.cpp)\n"
+               "X := 1\n"
+               "PKG_LIBS += -lfoo\n"
+               "ifeq ($(OS),Windows_NT)\n"
+               "endif\n"
+               "%.o: %.cpp\n"
+               "PKG_CXXFLAGS = -O3 -march=native \\\n"
+               "  -ffp-contract=off -DOK=1\n")
+        problems = cran.lint_makevars(bad)
+        for expected in ("GNU make function", "GNU make assignment",
+                         "GNU make directive", "pattern rule", "-O3",
+                         "-march=native", "-ffp-contract=off"):
+            self.assertTrue(any(expected in p for p in problems),
+                            (expected, problems))
+        self.assertFalse(any("-DOK" in p for p in problems))
+
+    def test_lint_ignores_backticks_and_comments(self):
+        text = ("# $(shell nope) -O3\n"
+                "PKG_LIBS = `Rscript -e 'cat(\"-fopenmp\")'` -lm\n")
+        self.assertEqual(cran.lint_makevars(text), [])
+
+
+class UnstagedIncludesTest(unittest.TestCase):
+    def test_reports_only_staged_trees_and_quoted_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / "include/stan").mkdir(parents=True)
+            (src / "include/stan/a.hpp").write_text(
+                '#include <stan/b.hpp>\n#include <vector>\n'
+                '#include <Eigen/Dense>\n#include "local.h"\n'
+                '#include "stan/a.hpp"\n')
+            found = cran.unstaged_includes(src)
+        self.assertEqual(sorted(found), ["local.h", "stan/b.hpp"])
+
+
+class ConfigureTest(unittest.TestCase):
+    def run_configure(self, machine: str) -> str:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            (tmp / "bin").mkdir()
+            cc = tmp / "cc"
+            cc.write_text(f"#!/bin/sh\necho {machine}\n")
+            r = tmp / "bin/R"
+            r.write_text(f"#!/bin/sh\necho {cc}\n")
+            for script in (cc, r):
+                script.chmod(script.stat().st_mode | stat.S_IEXEC)
+            pkg = tmp / "pkg"
+            (pkg / "src").mkdir(parents=True)
+            (pkg / "src/Makevars.in").write_text(
+                "PKG_CPPFLAGS = -Iinclude @STANLI_ARCH_CPPFLAGS@\n")
+            subprocess.run(["sh", str(cran.CRAN_TEMPLATES / "configure")],
+                           cwd=pkg, check=True, capture_output=True,
+                           env={**os.environ, "R_HOME": str(tmp)})
+            return (pkg / "src/Makevars").read_text()
+
+    def test_x86_keeps_boost_default(self):
+        self.assertEqual(self.run_configure("x86_64-pc-linux-gnu"),
+                         "PKG_CPPFLAGS = -Iinclude \n")
+
+    def test_other_targets_turn_promotion_off(self):
+        self.assertEqual(
+            self.run_configure("aarch64-unknown-linux-gnu"),
+            "PKG_CPPFLAGS = -Iinclude "
+            "-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
