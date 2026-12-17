@@ -21,8 +21,10 @@ namespace ir {
 // rounded sum and e the exact rounding error, which a loop's fold adds to c
 // after its last trip. A sum that is no longer finite keeps e as it is, so
 // that the fold gives what a plain sum gives (an infinite c stays infinite
-// instead of picking up the NaN of inf - inf).
-inline void fold_add(double& c, double x, double& e) {
+// instead of picking up the NaN of inf - inf). Always inlined: GCC left
+// it out of line in the C++ JIT's copy of vm_adj_fma_fold, one call per
+// element, which made that loop 50% slower than the interpreter's copy.
+[[gnu::always_inline]] inline void fold_add(double& c, double x, double& e) {
   const double s = c + x;
   if (std::isfinite(s)) {
     double err = two_sum_error(c, x, s);
