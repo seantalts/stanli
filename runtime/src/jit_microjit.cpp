@@ -770,6 +770,7 @@ void Emitter::scan_region(RegionId r, RegionInfo& ri,
       case OpKind::AdjRead:
       case OpKind::AdjZero:
       case OpKind::AdjAccum:
+      case OpKind::DotRun:
       case OpKind::Insert:
       case OpKind::Yield:
       case OpKind::For:

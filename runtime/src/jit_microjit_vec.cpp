@@ -915,7 +915,77 @@ struct VecGen {
     return true;
   }
 
+  // DotRun: dot_value over a run of a and one of b, which start where the
+  // interpreter's run_start puts them (a failed check takes the slow path,
+  // whose fallback throws).
+  bool dot_run(OpId oi, const Op& op, int depth) {
+    if (op.n_in != 4 || op.n_out != 1) return false;
+    const ValueId a = e.in(op, 0), ia = e.in(op, 1), bv = e.in(op, 2),
+                  ib = e.in(op, 3), y = e.out(op);
+    const int64_t n = (int64_t)op.aux;
+    if (e.L(ia) != 1 || e.L(ib) != 1 || e.L(y) != 1 || e.L(a) >= (1ll << 31) ||
+        e.L(bv) >= (1ll << 31))
+      return false;
+    in_mem(a);
+    in_mem(bv);
+    e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
+      const Value sa = run_start(ia, e.L(a), n, slow);
+      const Value sb = run_start(ib, e.L(bv), n, slow);
+      const Value r = e.call_pure(
+          (const void*)&dot_value,
+          Sig{Type::F64, {Type::I64, Type::I64, Type::I64, Type::I32}},
+          {at(vaddr(e.voff(a)), sa), at(vaddr(e.voff(bv)), sb), ci(n),
+           e.ci32((int32_t)op.sub)});
+      e.put(y, 0, r);
+    });
+    return true;
+  }
+
+  // AdjAccum.DotRule: per active side, dot_pullback of the seed t and the
+  // other operand's run into the side's cells, as exec_adj_accum_cold runs
+  // it (c[k] += 0.0 + t * x[k]); compensated, as fold_each runs it: each
+  // -0.0 + (0.0 + t * x[k]) folded into its cell.
+  bool adj_dot(const Op& op) {
+    if (op.n_in != 7) return false;
+    const int64_t n = (int64_t)op.aux;
+    const ValueId a = e.in(op, 2), bv = e.in(op, 4);
+    if (e.L(e.in(op, 3)) != 1 || e.L(e.in(op, 5)) != 1 || e.L(e.in(op, 6)) != 1)
+      return false;
+    for (int side = 0; side < 2; ++side)
+      if (((op.law >> side) & 1u) && !e.has_cell(e.in(op, side))) return false;
+    const bool comp = (op.flags & kCompensated) != 0;
+    const Value t = e.get(e.in(op, 6));
+    const Value sa = b().f64_to_i64(e.get(e.in(op, 3)));
+    const Value sb = b().f64_to_i64(e.get(e.in(op, 5)));
+    in_mem(a);
+    in_mem(bv);
+    for (int side = 0; side < 2; ++side) {
+      if (!((op.law >> side) & 1u)) continue;
+      const ValueId d = e.in(op, side);
+      const Value cb = at(aaddr(e.coff(d)), side == 0 ? sa : sb);
+      const Value xb =
+          at(vaddr(e.voff(side == 0 ? bv : a)), side == 0 ? sb : sa);
+      const int64_t eoff = e.comp_off(d);
+      const Value eb = comp && eoff >= 0
+                           ? at(b().add(e.A_, ci(eoff)), side == 0 ? sa : sb)
+                           : Value{};
+      loop(n, [&](Value k) {
+        const Value p = at(xb, k);
+        Value x = b().add(e.cf(0.0), b().mul(t, b().load(Type::F64, p)));
+        if (comp) {
+          fold_at(cb, eb, k, b().add(e.cf(-0.0), x));
+        } else {
+          const Value q = at(cb, k);
+          b().store(b().add(b().load(Type::F64, q), x), q);
+        }
+      });
+    }
+    wrote_adj();
+    return true;
+  }
+
   bool adj_accum(OpId oi, const Op& op, int depth) {
+    if ((AdjMode)op.sub == AdjMode::DotRule) return adj_dot(op);
     if (op.flags & kCompensated)
       return adj_fma_fold(op) || adj_fold(oi, op, depth);
     if ((AdjMode)op.sub == AdjMode::TernaryRule &&
@@ -1085,6 +1155,8 @@ bool Emitter::lower_vec(OpId oi, const Op& op, int depth) {
       return g.adj_read(oi, op, depth);
     case OpKind::AdjAccum:
       return g.adj_accum(oi, op, depth);
+    case OpKind::DotRun:
+      return g.dot_run(oi, op, depth);
     case OpKind::Unary:
     case OpKind::Binary:
       return g.elementwise(op);
