@@ -514,7 +514,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/scalar_unary_ad.cpp
   runtime/kernels/algebra.cpp
   runtime/kernels/quadrature.cpp
-  runtime/kernels/quadrature_theta.cpp
+  runtime/kernels/quadrature_vector.cpp
   runtime/kernels/ode.cpp
   runtime/kernels/fixed_nvector.cpp
   runtime/kernels/dae.cpp
