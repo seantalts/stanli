@@ -244,18 +244,26 @@ struct Sig {
 };
 
 namespace detail {
+// sizeof(T) for an integral T, else 0 (never sizeof(void)).
+template <class T, bool = std::is_integral<T>::value>
+struct int_size {
+  static constexpr size_t value = 0;
+};
+template <class T>
+struct int_size<T, true> {
+  static constexpr size_t value = sizeof(T);
+};
 template <class T>
 constexpr Type c_type() {
-  static_assert(
-      std::is_pointer<T>::value || std::is_same<T, double>::value ||
-          std::is_void<T>::value ||
-          (std::is_integral<T>::value && (sizeof(T) == 4 || sizeof(T) == 8)),
-      "sig_of: a C function of pointers, doubles and 32- or "
-      "64-bit integers");
+  static_assert(std::is_pointer<T>::value || std::is_same<T, double>::value ||
+                    std::is_void<T>::value || int_size<T>::value == 4 ||
+                    int_size<T>::value == 8,
+                "sig_of: a C function of pointers, doubles and 32- or "
+                "64-bit integers");
   return std::is_void<T>::value           ? Type::Void
          : std::is_pointer<T>::value      ? Type::I64
          : std::is_same<T, double>::value ? Type::F64
-         : sizeof(T) == 8                 ? Type::I64
+         : int_size<T>::value == 8        ? Type::I64
                                           : Type::I32;
 }
 }  // namespace detail

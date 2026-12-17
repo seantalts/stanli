@@ -2078,6 +2078,14 @@ void test_pointer_sigs() {
              s.ptr_args == 1,
          "sig_of marks pointer arguments and results");
   {
+    void (*copy)(double*, const double*, int64_t, uint32_t) = nullptr;
+    const Sig c = sig_of(copy);
+    expect(c.ret == Type::Void && !c.ptr_ret && c.ptr_args == 3 &&
+               c.args == std::vector<Type>{Type::I64, Type::I64, Type::I64,
+                                           Type::I32},
+           "sig_of of a void function");
+  }
+  {
     Function fn;
     Builder b(fn, 2, Sig{Type::Void, {Type::I32}, 1, false});
     b.ret();
