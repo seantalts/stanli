@@ -333,6 +333,10 @@ Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
     const bool dump = debug_env("STANLI_CPP_JIT_DUMP_IR") != nullptr;
     // The IR after microjit's optimizer, as the register allocator gets it.
     const bool dump_opt = debug_env("STANLI_CPP_JIT_DUMP_OPT") != nullptr;
+    // Developer switches that turn microjit's loop passes off.
+    mj::CompileOptions copts;
+    copts.passes.hoist = debug_env("STANLI_CPP_JIT_NO_HOIST") == nullptr;
+    copts.passes.promote = debug_env("STANLI_CPP_JIT_NO_PROMOTE") == nullptr;
     const bool print_times = debug_env("STANLI_CPP_JIT_TIMES") != nullptr;
     for (int e = 0; e < STANLI_SLR1_ENTRY_COUNT; ++e) {
       if (want[e] == kNone) continue;
@@ -351,7 +355,7 @@ Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
       if (dump) std::fprintf(stderr, "%s\n", mj::dump(fn).c_str());
       if (dump_opt) {
         mj::Function o = fn;
-        mj::optimize(o);
+        mj::optimize(o, copts.passes);
         std::fprintf(stderr, "%s\n", mj::dump(o).c_str());
       }
 #else
@@ -360,8 +364,7 @@ Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
 #endif
       std::string err;
       mj::CompileTimes times;
-      if (!mj::compile(fn, target, code->fn[e], &err, mj::CompileOptions{},
-                       &times)) {
+      if (!mj::compile(fn, target, code->fn[e], &err, copts, &times)) {
         c.error = "microjit: " + err;
         return c;
       }
