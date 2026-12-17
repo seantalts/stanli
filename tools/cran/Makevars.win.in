@@ -1,0 +1,18 @@
+# src/Makevars.win of the CRAN source package. tools/build_cran_tarball.py
+# fills in @STANLI_CPPFLAGS@ and @STANLI_OBJECTS@ when it stages the package.
+# Windows does not run ./configure, so nothing is left to fill in at install
+# time: long double is the x87 80-bit type on x86_64, as on Linux x86_64, and
+# it is the same type as double on aarch64, so Boost's default policy for
+# promoting double needs no override on either.
+#
+# The libraries come from tools/ldflags.R, run in backticks when the shell
+# runs the link command. See Makevars.in for why the file stays portable make
+# and which of stanli's CMake flags the package does without.
+
+CXX_STD = CXX20
+
+PKG_CPPFLAGS = @STANLI_CPPFLAGS@
+PKG_CXXFLAGS = $(CXX_VISIBILITY)
+PKG_LIBS = `"$(R_HOME)/bin$(R_ARCH_BIN)/Rscript.exe" ../tools/ldflags.R`
+
+OBJECTS = @STANLI_OBJECTS@

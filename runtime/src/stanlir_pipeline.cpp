@@ -136,7 +136,7 @@ class ModelPipeline {
     // vectorized loop (mu[n] += r[J[n]] * Z[n]) as it sees those that the
     // compiler vectorized.
     if (passes_.vectorize_for_interp) {
-      pass_vectorize_for_interp(m_, fn_, nullptr);
+      pass_vectorize_for_interp(m_, fn_, nullptr, opt_.block_loops);
       stage("vectorize_for_interp");
     }
     // Before the GLM fusion, which would take the GLM calls that this

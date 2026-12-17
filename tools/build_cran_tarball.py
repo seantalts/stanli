@@ -1,0 +1,801 @@
+#!/usr/bin/env python3
+"""Assemble the self-contained CRAN source package of stanli.
+
+The R package in r/ loads a separately downloaded runtime. The CRAN package
+instead compiles the runtime into stanli.so from source, without the JIT and
+without the embedded stanc3 (R compiles models with inst/js/stanc.js). This
+script stages that package and builds its tarball:
+
+  * r/ as tracked in git, with a DESCRIPTION that links to BH, RcppEigen,
+    RcppParallel and StanHeaders;
+  * src/runtime/: the runtime sources that CMakeLists.txt compiles into
+    libstanli (STANLI_IR_SOURCES, STANLI_RUNTIME_SOURCES and stanli_shared's
+    own sources), less the excluded ones below, and the headers they include;
+  * src/include/: only the pinned Stan Math, Stan and RapidJSON headers that
+    those sources include, found by running the compiler with -MM on every
+    source;
+  * src/sundials/: SUNDIALS' nvector_serial.c, which the fixed-length vector
+    sources compile again. The rest of SUNDIALS comes from StanHeaders'
+    libStanHeaders.a; Boost, Eigen and TBB come from BH, RcppEigen and
+    RcppParallel.
+
+  tools/build_cran_tarball.py [--out DIR] [--check] [--jobs N]
+
+--check also verifies the result. It extracts the tarball outside the
+repository, runs -MM over every source again with only the extracted package
+and the R packages on the include path, and fails if a header is missing or
+if a Stan header resolves to StanHeaders' older copy. It also checks the
+tarball size, path lengths, the Makevars files and the source inventory.
+
+The staging and tracing need R with BH, RcppEigen, RcppParallel and
+StanHeaders installed, because the trace uses their headers.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import os
+import pathlib
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import textwrap
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+CRAN_TEMPLATES = REPO / "tools" / "cran"
+
+# Bytes. CRAN asks for small packages; this is the budget for this one.
+SIZE_LIMIT = 4_000_000
+# Longest path that a ustar tarball stores without an extension. R CMD check
+# warns about longer ones.
+PATH_LIMIT = 100
+
+# Runtime sources that the shared library compiles but the CRAN package does
+# not, with the reason. Every runtime/**/*.cpp and *.c is either compiled or
+# listed here; --check enforces that.
+EXCLUDED_SOURCES = {
+    "runtime/src/stanc_embed_c.cpp":
+        "the embedded stanc3 compiler; R compiles models with inst/js/stanc.js",
+    "runtime/src/stanlir_wasm_emit.cpp":
+        "the WebAssembly JIT, which only Emscripten builds compile",
+}
+
+# Includes in staged files that name a header the package does not stage.
+# The trace cannot see these because the preprocessor skips them; each is
+# guarded by a macro the package never defines. --check fails on any other,
+# such as a header that only Windows includes.
+KNOWN_UNSTAGED_INCLUDES = {
+    # STAN_OPENCL and STAN_MPI.
+    "stan/math/opencl/plain_type.hpp", "stan/math/opencl/prim.hpp",
+    "stan/math/opencl/prim_constraint.hpp", "stan/math/opencl/rev.hpp",
+    "stan/math/opencl/rev/vari.hpp", "stan/math/opencl/rev_constraint.hpp",
+    "stan/math/opencl/value_type.hpp",
+    "stan/math/prim/functor/map_rect_mpi.hpp",
+    # __EMSCRIPTEN__.
+    "stanli/stanlir_wasm_emit.hpp",
+    # runtime/src/data.cpp defines rapidjson_parser.hpp's include guard
+    # before Stan's json_data_handler.hpp includes it.
+    "rapidjson/istreamwrapper.h", "stan/io/validate_zero_buf.hpp",
+    # RapidJSON: MSVC before 2013 only, and an example in a comment.
+    "msinttypes/stdint.h", "msinttypes/inttypes.h", "rapidjson/...",
+}
+
+LINKING_TO = ["BH", "RcppEigen", "RcppParallel", "StanHeaders"]
+# Minimum versions. RcppParallel 6.2.0 is the first release that ships oneTBB
+# on every platform (Windows included), which is what -DTBB_INTERFACE_NEW
+# assumes. StanHeaders 2.32.5, the oldest 2.32 release on CRAN, has SUNDIALS
+# 6.1.1, the version that the pinned Stan Math is written against; 2.26.28,
+# the release before it, has SUNDIALS 5.6.1. The runtime builds against
+# RcppEigen 0.3.4 (Eigen 3.4) and 0.5 (Eigen 5).
+DEPENDENCY_VERSIONS = {
+    "BH": ">= 1.87.0-1",
+    "RcppEigen": ">= 0.3.4.0.0",
+    "RcppParallel": ">= 6.2.0",
+    "StanHeaders": ">= 2.32.5",
+}
+
+# Preprocessor flags for every source. They mirror the CMake build with
+# -DSTANLI_STAN_DENSITY_ORACLE=OFF and STANLI_DEBUG_SWITCHES OFF, as release
+# packaging builds configure it, and STANLI_NO_STDIO, which removes the
+# runtime's references to the standard streams, abort and exit.
+DEFINES = [
+    "-DSTANLI_NO_STDIO",
+    "-DNDEBUG",
+    "-D_REENTRANT",
+    "-DSTAN_THREADS",
+    "-DTBB_INTERFACE_NEW",
+    "-DBOOST_DISABLE_ASSERTS",
+    "-DSTANLI_FUSED_ONLY=1",
+    "-DSTANLI_NO_DEBUG_SWITCHES=1",
+    # r/src/bridge.c calls the runtime compiled into the package when no
+    # runtime file is found, instead of only loading one with dlopen.
+    "-DSTANLI_BUILTIN_RUNTIME",
+]
+# Include directories inside the staged src/, in search order.
+STAGED_INCLUDES = ["include", "runtime/include", "runtime/ext", "sundials"]
+
+DESCRIPTION_PROVENANCE = "inst/js/stanc.js.src"
+
+# Sentences of r/DESCRIPTION's Description that describe the downloaded
+# runtime, and what the CRAN package, whose runtime is built in, says instead.
+# Whitespace is compared after collapsing runs to one space.
+DESCRIPTION_REWRITES = [
+    ("Sampling starts at once on a bytecode virtual machine; a just-in-time "
+     "compiler built on 'Cranelift' turns the model into native machine code "
+     "in the background, and chains switch to it mid-run with identical "
+     "finite results.",
+     "Sampling runs on a bytecode virtual machine that is compiled into the "
+     "package. The optional native runtime, which stanli_install() downloads, "
+     "adds a just-in-time compiler built on 'Cranelift' that turns the model "
+     "into native machine code in the background."),
+    ("The runtime library is downloaded on first use rather than bundled; see "
+     "stanli_install().",
+     "Nothing is downloaded unless the user asks; see stanli_runtime_info()."),
+]
+
+# Constructs that need GNU make. The package does not declare GNU make, so
+# its Makevars may use none of them.
+GNU_MAKE_PATTERNS = [
+    (re.compile(r"\$\((shell|wildcard|patsubst|subst|filter|filter-out|"
+                r"foreach|if|or|and|call|eval|dir|notdir|basename|"
+                r"addprefix|addsuffix|sort|word|words|strip|findstring|"
+                r"abspath|realpath)\s"), "GNU make function"),
+    (re.compile(r"^\s*(ifeq|ifneq|ifdef|ifndef|else|endif|include|"
+                r"-include|export|override|define|endef)\b"),
+     "GNU make directive"),
+    (re.compile(r"^\s*[\w.]+\s*(::=|:=|\+=|\?=|!=)"), "GNU make assignment"),
+    (re.compile(r"^[^#\t=]*%[^=]*:"), "pattern rule"),
+]
+# Flags that R CMD check rejects in PKG_*FLAGS (tools:::.check_make_vars).
+BAD_FLAG = re.compile(
+    r"^-(O.*|W|w|W[^l].*|ansi|pedantic|traditional|f.*|m.*|std.*|isystem|"
+    r"x|pipe|cpp|g|q)$")
+
+
+class PackagingError(RuntimeError):
+    pass
+
+
+# ---------------------------------------------------------------- inventory
+
+def _set_block(text: str, name: str) -> list[str]:
+    match = re.search(r"^set\(%s\s*\n(.*?)\)" % re.escape(name), text,
+                      re.M | re.S)
+    if not match:
+        raise PackagingError(f"CMakeLists.txt has no set({name} ...) block")
+    return _tokens(match.group(1))
+
+
+def _tokens(body: str) -> list[str]:
+    return [t for t in re.sub(r"#[^\n]*", "", body).split() if t]
+
+
+def runtime_sources(cmake: str) -> tuple[list[str], list[str]]:
+    """Returns the (C++, C) runtime sources that libstanli compiles.
+
+    These are STANLI_IR_SOURCES and STANLI_RUNTIME_SOURCES, with whatever
+    list(APPEND) adds to them, the runtime sources of the stanli_shared
+    target, and the runtime C files appended to SUNDIALS_SRC. Sources in
+    EXCLUDED_SOURCES are left out.
+    """
+    variables = {"STANLI_MATRIX_KERNEL_SOURCES":
+                 _set_block(cmake, "STANLI_MATRIX_KERNEL_SOURCES")}
+
+    def expand(tokens: list[str]) -> list[str]:
+        out = []
+        for token in tokens:
+            ref = re.fullmatch(r"\$\{(\w+)\}", token)
+            if ref:
+                if ref.group(1) not in variables:
+                    raise PackagingError(f"unknown CMake variable {token}")
+                out.extend(variables[ref.group(1)])
+            else:
+                out.append(token)
+        return out
+
+    cxx = (expand(_set_block(cmake, "STANLI_RUNTIME_SOURCES")) +
+           expand(_set_block(cmake, "STANLI_IR_SOURCES")))
+    for match in re.finditer(
+            r"list\(APPEND\s+STANLI_(?:IR|RUNTIME)_SOURCES\s+([^)]*)\)", cmake):
+        cxx.extend(expand(_tokens(match.group(1))))
+    shared = re.search(r"add_library\(stanli_shared\s+SHARED\s+([^)]*)\)",
+                       cmake)
+    if not shared:
+        raise PackagingError("CMakeLists.txt has no stanli_shared target")
+    cxx.extend(t for t in _tokens(shared.group(1))
+               if t.startswith("runtime/"))
+
+    c = []
+    for match in re.finditer(r"list\(APPEND\s+SUNDIALS_SRC\s+([^)]*)\)",
+                             cmake):
+        c.extend(t for t in _tokens(match.group(1))
+                 if t.startswith("runtime/"))
+
+    def keep(paths: list[str]) -> list[str]:
+        seen, out = set(), []
+        for path in paths:
+            if path in EXCLUDED_SOURCES or path in seen:
+                continue
+            seen.add(path)
+            out.append(path)
+        return out
+
+    return keep(cxx), keep(c)
+
+
+def unaccounted_sources(repo: pathlib.Path, compiled: list[str]) -> list[str]:
+    """Runtime .cpp and .c files that are neither compiled nor excluded."""
+    on_disk = sorted(
+        p.relative_to(repo).as_posix()
+        for pattern in ("runtime/**/*.cpp", "runtime/**/*.c")
+        for p in repo.glob(pattern))
+    known = set(compiled) | set(EXCLUDED_SOURCES)
+    # The fixed-length vector sources include SUNDIALS' own .c file, and
+    # runtime/ext holds header-only libraries.
+    return [p for p in on_disk if p not in known]
+
+
+# ------------------------------------------------------------ dependencies
+
+def parse_depfile(text: str) -> list[str]:
+    """The prerequisites in make-format dependency output from -MM."""
+    text = text.replace("\\\r\n", " ").replace("\\\n", " ")
+    deps = []
+    for rule in re.split(r"\n(?=\S)", text.strip()):
+        _, sep, rest = rule.partition(": ")
+        if not sep:
+            if rule.rstrip().endswith(":"):
+                continue
+            raise PackagingError(f"unparseable dependency line: {rule!r}")
+        token = ""
+        i = 0
+        while i < len(rest):
+            ch = rest[i]
+            # Make escapes: "\ " and "\#" for a space and "#" in a path,
+            # "$$" for "$".
+            if ch == "\\" and i + 1 < len(rest) and rest[i + 1] in " #":
+                token += rest[i + 1]
+                i += 2
+                continue
+            if ch == "$" and i + 1 < len(rest) and rest[i + 1] == "$":
+                token += "$"
+                i += 2
+                continue
+            if ch.isspace():
+                if token:
+                    deps.append(token)
+                token = ""
+            else:
+                token += ch
+            i += 1
+        if token:
+            deps.append(token)
+    return deps
+
+
+def pinned_dir(repo: pathlib.Path, pattern: str) -> pathlib.Path:
+    found = sorted(repo.glob(pattern))
+    if len(found) != 1:
+        raise PackagingError(f"expected one {pattern}, found {len(found)}; "
+                             "run deps/fetch.sh")
+    return found[0]
+
+
+def stage_map(repo: pathlib.Path) -> list[tuple[pathlib.Path, str]]:
+    """Repository directories and where their files go under src/."""
+    rapidjson = pinned_dir(repo, "deps/stan/lib/rapidjson_*")
+    sundials = pinned_dir(repo, "deps/math/lib/sundials_*")
+    # Resolved, because the trace resolves symbolic links (deps/ may be one).
+    return [(root.resolve(), dest) for root, dest in [
+        (repo / "deps/math/stan", "include/stan"),
+        (repo / "deps/stan/src/stan", "include/stan"),
+        (rapidjson / "rapidjson", "include/rapidjson"),
+        (sundials / "src/nvector", "sundials/nvector"),
+        (repo / "runtime", "runtime"),
+    ]]
+
+
+def staged_path(path: pathlib.Path,
+                mapping: list[tuple[pathlib.Path, str]]) -> str | None:
+    """Where a repository file goes under src/, or None if not staged."""
+    for root, dest in mapping:
+        try:
+            rel = path.relative_to(root)
+        except ValueError:
+            continue
+        return f"{dest}/{rel.as_posix()}"
+    return None
+
+
+def repo_include_flags(repo: pathlib.Path) -> list[str]:
+    """Include flags that find, in the repository, what STAGED_INCLUDES
+    finds in the staged package."""
+    return [
+        "-I" + str(repo / "deps/math"),
+        "-I" + str(repo / "deps/stan/src"),
+        "-I" + str(pinned_dir(repo, "deps/stan/lib/rapidjson_*")),
+        "-I" + str(repo / "runtime/include"),
+        "-I" + str(repo / "runtime/ext"),
+        "-I" + str(pinned_dir(repo, "deps/math/lib/sundials_*") / "src"),
+    ]
+
+
+class RToolchain:
+    """The compilers and include directories that R CMD INSTALL uses."""
+
+    def __init__(self) -> None:
+        self.cxx = shlex.split(self._config("CXX20") + " " +
+                               self._config("CXX20STD"))
+        self.cc = shlex.split(self._config("CC"))
+        code = ("cat(R.home('include'), sep = '\\n');"
+                "for (p in c(%s)) cat(system.file('include', package = p), "
+                "'\\n', sep = '')" % ", ".join(f"'{p}'" for p in LINKING_TO))
+        out = subprocess.run(["Rscript", "--vanilla", "-e", code],
+                             check=True, capture_output=True,
+                             text=True).stdout.splitlines()
+        self.r_include = pathlib.Path(out[0])
+        self.linking_to = {}
+        for name, path in zip(LINKING_TO, out[1:]):
+            if not path.strip():
+                raise PackagingError(f"R package {name} is not installed")
+            self.linking_to[name] = pathlib.Path(path.strip()).resolve()
+        if not self.cxx:
+            raise PackagingError("R CMD config CXX20 names no compiler")
+
+    @staticmethod
+    def _config(var: str) -> str:
+        return subprocess.run(["R", "CMD", "config", var], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def include_flags(self) -> list[str]:
+        # The order R uses: PKG_CPPFLAGS first, then R's headers, then the
+        # LinkingTo packages in DESCRIPTION order.
+        return (["-I" + str(self.r_include)] +
+                ["-I" + str(self.linking_to[p]) for p in LINKING_TO])
+
+
+def trace(sources: list[str], cwd: pathlib.Path, include_flags: list[str],
+          toolchain: RToolchain, jobs: int) -> dict[str, list[str]]:
+    """Runs -MM on each source and returns its dependencies (absolute)."""
+    def one(source: str) -> tuple[str, list[str]]:
+        compiler = toolchain.cc if source.endswith(".c") else toolchain.cxx
+        cmd = compiler + include_flags + toolchain.include_flags() + \
+            DEFINES + ["-MM", source]
+        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise PackagingError(f"-MM failed for {source}:\n{proc.stderr}")
+        deps = [str((cwd / d).resolve()) for d in parse_depfile(proc.stdout)]
+        return source, deps
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        return dict(pool.map(one, sources))
+
+
+def classify(dep: str, package_roots: dict[str, pathlib.Path],
+             r_include: pathlib.Path) -> str | None:
+    """The R package (or 'R') that provides dep, else None."""
+    path = pathlib.Path(dep)
+    for name, root in package_roots.items():
+        if path.is_relative_to(root):
+            return name
+    if path.is_relative_to(r_include.resolve()):
+        return "R"
+    return None
+
+
+# --------------------------------------------------------------- packaging
+
+def read_dcf(text: str) -> list[list[str]]:
+    """DESCRIPTION as [field, value] pairs, keeping continuation lines."""
+    fields: list[list[str]] = []
+    for line in text.splitlines():
+        if line[:1].isspace() and fields:
+            fields[-1][1] += "\n" + line
+        elif line.strip():
+            name, _, value = line.partition(":")
+            fields.append([name, value.strip()])
+    return fields
+
+
+def write_dcf(fields: list[list[str]]) -> str:
+    return "".join(f"{name}: {value}\n" for name, value in fields)
+
+
+def _set_field(fields: list[list[str]], name: str, value: str) -> None:
+    for field in fields:
+        if field[0] == name:
+            field[1] = value
+            return
+    fields.append([name, value])
+
+
+def _get_field(fields: list[list[str]], name: str) -> str | None:
+    for field_name, value in fields:
+        if field_name == name:
+            return value
+    return None
+
+
+COPYRIGHT_HOLDERS = [
+    ('"Stan Development Team"', "Stan Math and Stan headers, stanc3"),
+    ('"THL A29 Limited, a Tencent company"', "RapidJSON headers"),
+    ('"Milo Yip"', "RapidJSON headers"),
+    ('"Walnutpie Developers"', "walnutpie headers"),
+    ('"Lawrence Livermore National Security"', "SUNDIALS N_Vector source"),
+    ('"Southern Methodist University"', "SUNDIALS N_Vector source"),
+]
+
+
+def cran_description(text: str) -> str:
+    """The staged DESCRIPTION: r/DESCRIPTION plus what compiling the runtime
+    from source needs."""
+    fields = read_dcf(text)
+    description = _get_field(fields, "Description") or ""
+    if DESCRIPTION_PROVENANCE not in description:
+        raise PackagingError("r/DESCRIPTION's Description must say how "
+                             f"inst/js/stanc.js is built ({DESCRIPTION_PROVENANCE})")
+
+    text = " ".join(description.split())
+    for old, new in DESCRIPTION_REWRITES:
+        if old not in text:
+            raise PackagingError("r/DESCRIPTION's Description no longer says "
+                                 f"{old!r}; update DESCRIPTION_REWRITES")
+        text = text.replace(old, new)
+    _set_field(fields, "Description", "\n".join(textwrap.wrap(
+        text, width=80, initial_indent=" " * len("Description: "),
+        subsequent_indent="    ")).lstrip())
+
+    authors = _get_field(fields, "Authors@R")
+    if authors is None:
+        raise PackagingError("r/DESCRIPTION has no Authors@R")
+    people = [authors.strip()]
+    for holder, what in COPYRIGHT_HOLDERS:
+        people.append(f'person({holder}, role = "cph",\n'
+                      f'                    comment = "{what}")')
+    _set_field(fields, "Authors@R",
+               "c(" + ",\n             ".join(people) + ")")
+
+    imports = [s.strip() for s in
+               (_get_field(fields, "Imports") or "").replace("\n", " ")
+               .split(",") if s.strip()]
+    if not any(re.match(r"RcppParallel\b", s) for s in imports):
+        imports.append(f"RcppParallel ({DEPENDENCY_VERSIONS['RcppParallel']})")
+    _set_field(fields, "Imports", ",\n    ".join(imports))
+    _set_field(fields, "LinkingTo", ",\n    ".join(
+        f"{p} ({DEPENDENCY_VERSIONS[p]})" for p in LINKING_TO))
+
+    requirements = _get_field(fields, "SystemRequirements")
+    _set_field(fields, "SystemRequirements",
+               "C++20" if not requirements else requirements + ", C++20")
+    return write_dcf(fields)
+
+
+def git_files(repo: pathlib.Path, path: str) -> list[str]:
+    out = subprocess.run(
+        ["git", "-C", str(repo), "ls-files", "--cached", "--others",
+         "--exclude-standard", "-z", path],
+        check=True, capture_output=True).stdout.decode()
+    return [p for p in out.split("\0") if p and (repo / p).is_file()]
+
+
+def fill(template: str, values: dict[str, str]) -> str:
+    for key, value in values.items():
+        template = template.replace(f"@{key}@", value)
+    return template
+
+
+def objects_value(cxx: list[str], c: list[str]) -> str:
+    objects = ["bridge.o", "init.o"] + [
+        re.sub(r"\.(cpp|c)$", ".o", s) for s in cxx + c]
+    return " \\\n  ".join(objects)
+
+
+def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
+          jobs: int) -> dict:
+    cmake = (repo / "CMakeLists.txt").read_text()
+    cxx, c = runtime_sources(cmake)
+    missing = [s for s in cxx + c if not (repo / s).is_file()]
+    if missing:
+        raise PackagingError(f"CMakeLists.txt names missing sources: {missing}")
+
+    mapping = stage_map(repo)
+    deps = trace(cxx + c, repo, repo_include_flags(repo), toolchain, jobs)
+    staged: dict[str, pathlib.Path] = {}
+    for source, paths in deps.items():
+        for dep in [str((repo / source).resolve())] + paths:
+            if classify(dep, toolchain.linking_to, toolchain.r_include):
+                continue
+            dest = staged_path(pathlib.Path(dep), mapping)
+            if dest is None:
+                raise PackagingError(
+                    f"{source} includes {dep}, which is neither in a staged "
+                    "directory nor in an R package it links to")
+            staged[dest] = pathlib.Path(dep)
+
+    # The R package as tracked in git.
+    configure = None
+    for rel in git_files(repo, "r"):
+        sub = rel[len("r/"):]
+        if sub == "configure":
+            configure = sub
+            continue
+        dest = pkg / sub
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(repo / rel, dest)
+    if configure is None:
+        raise PackagingError("r/configure is missing")
+
+    for dest, src in sorted(staged.items()):
+        out = pkg / "src" / dest
+        out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, out)
+
+    values = {
+        "STANLI_CPPFLAGS": " ".join(f"-I{d}" for d in STAGED_INCLUDES) +
+        " \\\n  " + " ".join(DEFINES),
+        "STANLI_OBJECTS": objects_value(cxx, c),
+    }
+    (pkg / "src/Makevars.in").write_text(
+        fill((CRAN_TEMPLATES / "Makevars.in").read_text(), values))
+    (pkg / "src/Makevars.win").write_text(
+        fill((CRAN_TEMPLATES / "Makevars.win.in").read_text(), values))
+    for script in ("configure", "cleanup"):
+        shutil.copy2(CRAN_TEMPLATES / script, pkg / script)
+        os.chmod(pkg / script, 0o755)
+    (pkg / "tools").mkdir(exist_ok=True)
+    shutil.copy2(CRAN_TEMPLATES / "ldflags.R", pkg / "tools/ldflags.R")
+
+    (pkg / "DESCRIPTION").write_text(
+        cran_description((repo / "r/DESCRIPTION").read_text()))
+    namespace = (pkg / "NAMESPACE").read_text()
+    namespace += "importFrom(RcppParallel, RcppParallelLibs)\n"
+    (pkg / "NAMESPACE").write_text(namespace)
+    with open(pkg / ".Rbuildignore", "a") as f:
+        f.write("^src/Makevars$\n^config\\.(log|status)$\n")
+
+    licenses = pkg / "inst/licenses"
+    licenses.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(repo / "deps/math/LICENSE.md",
+                 licenses / "stan-math-LICENSE.md")
+    shutil.copy2(repo / "deps/stan/LICENSE.md", licenses / "stan-LICENSE.md")
+    shutil.copy2(pinned_dir(repo, "deps/math/lib/sundials_*") / "LICENSE",
+                 licenses / "sundials-LICENSE")
+    shutil.copy2(CRAN_TEMPLATES / "COPYRIGHTS", pkg / "inst/COPYRIGHTS")
+    walnutpie = repo / "runtime/ext/walnutpie/LICENSE"
+    (pkg / "src/runtime/ext/walnutpie").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(walnutpie, pkg / "src/runtime/ext/walnutpie/LICENSE")
+
+    return {
+        "cxx_sources": len(cxx),
+        "c_sources": len(c),
+        "staged_files": len(staged),
+        "stan_math_headers": sum(1 for d in staged
+                                 if d.startswith("include/stan/math/")),
+        "stan_headers": sum(1 for d in staged
+                            if d.startswith("include/stan/")
+                            and not d.startswith("include/stan/math/")),
+        "rapidjson_headers": sum(1 for d in staged
+                                 if d.startswith("include/rapidjson/")),
+        "runtime_files": sum(1 for d in staged if d.startswith("runtime/")),
+        "unaccounted": unaccounted_sources(repo, cxx + c),
+    }
+
+
+# ------------------------------------------------------------------ checks
+
+def lint_makevars(text: str) -> list[str]:
+    """GNU make constructs and R-rejected flags in a Makevars file."""
+    problems = []
+    logical = text.replace("\\\n", " ").splitlines()
+    for line in logical:
+        stripped = line.split("#", 1)[0]
+        if not stripped.strip():
+            continue
+        for pattern, what in GNU_MAKE_PATTERNS:
+            if pattern.search(stripped):
+                problems.append(f"{what}: {line.strip()}")
+        match = re.match(r"\s*PKG_\w*FLAGS\s*=(.*)", stripped)
+        if match:
+            # Backticks run at build time; R's check does not see inside
+            # them and neither does this one.
+            visible = re.sub(r"`[^`]*`", " ", match.group(1))
+            for flag in visible.split():
+                if BAD_FLAG.match(flag):
+                    problems.append(f"flag R CMD check rejects: {flag}")
+    return problems
+
+
+INCLUDE_LINE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]', re.M)
+
+
+def unstaged_includes(src: pathlib.Path) -> dict[str, list[str]]:
+    """Includes in the staged files that resolve to neither a staged file nor
+    anything else the package can see, keyed by the header named.
+
+    Headers from the system and the LinkingTo packages are also absent from
+    src/, so this only reports names under stan/, stanli/ and rapidjson/,
+    the trees that the package stages, and quoted includes.
+    """
+    roots = [src / d for d in STAGED_INCLUDES]
+    found: dict[str, list[str]] = {}
+    for path in sorted(src.rglob("*")):
+        if path.suffix not in (".hpp", ".h", ".cpp", ".c", ".inc"):
+            continue
+        for kind, name in INCLUDE_LINE.findall(
+                path.read_text(errors="replace")):
+            if kind == "<" and not name.startswith(
+                    ("stan/", "stanli/", "rapidjson/")):
+                continue
+            candidates = [r / name for r in roots]
+            if kind == '"':
+                candidates.append(path.parent / name)
+            if not any(c.is_file() for c in candidates):
+                found.setdefault(name, []).append(
+                    path.relative_to(src).as_posix())
+    return found
+
+
+def check_tarball(tarball: pathlib.Path, repo: pathlib.Path | None,
+                  toolchain: RToolchain, jobs: int) -> dict:
+    problems: list[str] = []
+    size = tarball.stat().st_size
+    if size > SIZE_LIMIT:
+        problems.append(f"tarball is {size} bytes, over {SIZE_LIMIT}")
+
+    with tarfile.open(tarball) as tar:
+        names = tar.getnames()
+        long_paths = [n for n in names if len(n) > PATH_LIMIT]
+        problems += [f"path over {PATH_LIMIT} characters: {n}"
+                     for n in long_paths]
+        work = pathlib.Path(tempfile.mkdtemp(prefix="stanli-cran-check-"))
+        try:
+            if hasattr(tarfile, "data_filter"):
+                tar.extractall(work, filter="data")
+            else:
+                tar.extractall(work)
+            src = work / "stanli" / "src"
+            for name in ("Makevars.in", "Makevars.win"):
+                problems += [f"src/{name}: {p}" for p in
+                             lint_makevars((src / name).read_text())]
+            objects = re.search(r"^OBJECTS\s*=(.*?)(?:\n\s*\n|\Z)",
+                                (src / "Makevars.in").read_text(),
+                                re.M | re.S).group(1)
+            sources = []
+            for obj in objects.replace("\\\n", " ").split():
+                stem = obj[:-2]
+                for ext in (".cpp", ".c"):
+                    if (src / (stem + ext)).is_file():
+                        sources.append(stem + ext)
+                        break
+                else:
+                    problems.append(f"no source for object {obj}")
+            for name, users in unstaged_includes(src).items():
+                if name not in KNOWN_UNSTAGED_INCLUDES:
+                    problems.append(f"{users[0]} includes {name}, which is "
+                                    "not staged (a platform-specific "
+                                    "include that the trace cannot see?)")
+            include_flags = [f"-I{d}" for d in STAGED_INCLUDES]
+            try:
+                deps = trace(sources, src, include_flags, toolchain, jobs)
+            except PackagingError as e:
+                problems.append(str(e))
+                deps = {}
+            used: set[str] = set()
+            src_resolved = src.resolve()
+            for source, paths in deps.items():
+                for dep in paths:
+                    path = pathlib.Path(dep)
+                    if path.is_relative_to(src_resolved):
+                        used.add(path.relative_to(src_resolved).as_posix())
+                        continue
+                    owner = classify(dep, toolchain.linking_to,
+                                     toolchain.r_include)
+                    if owner is None:
+                        problems.append(f"{source} includes {dep}, outside "
+                                        "the package and its LinkingTo")
+                    elif owner == "StanHeaders" and path.relative_to(
+                            toolchain.linking_to["StanHeaders"]).parts[0] \
+                            in ("stan", "src"):
+                        problems.append(f"{source} includes StanHeaders' "
+                                        f"copy of {dep}")
+                    if repo and any(path.is_relative_to(root) for root in
+                                    (repo.resolve(),
+                                     (repo / "deps").resolve())):
+                        problems.append(f"{source} includes {dep} from the "
+                                        "repository")
+            counts = {
+                "tarball_bytes": size,
+                "tarball_files": sum(1 for m in tar.getmembers()
+                                     if m.isfile()),
+                "longest_path": max(len(n) for n in names),
+                "traced_sources": len(deps),
+                "headers_used": len(used),
+                "stan_math_headers_used": sum(
+                    1 for u in used if u.startswith("include/stan/math/")),
+            }
+            r_check = subprocess.run(
+                ["Rscript", "--vanilla", "-e",
+                 "b <- tools:::.check_make_vars(commandArgs(TRUE)); "
+                 "if (length(b$pflags) || length(b$uflags) || "
+                 "length(b$p2flags)) { print(b); quit(status = 1) }",
+                 str(src)], capture_output=True, text=True)
+            if r_check.returncode != 0:
+                problems.append("tools:::.check_make_vars: " +
+                                r_check.stdout + r_check.stderr)
+        finally:
+            shutil.rmtree(work)
+    counts["problems"] = problems
+    return counts
+
+
+# -------------------------------------------------------------------- main
+
+def build(out: pathlib.Path, jobs: int) -> tuple[pathlib.Path, dict]:
+    toolchain = RToolchain()
+    marker = out / ".stanli-cran-stage"
+    if out.exists() and any(out.iterdir()) and not marker.exists():
+        raise PackagingError(f"{out} exists and was not made by this script")
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    marker.touch()
+    pkg = out / "stanli"
+    stats = stage(REPO, pkg, toolchain, jobs)
+    if stats["unaccounted"]:
+        raise PackagingError(
+            "runtime sources neither compiled nor excluded: " +
+            ", ".join(stats["unaccounted"]) +
+            "; add them to CMakeLists.txt or to EXCLUDED_SOURCES")
+    subprocess.run(["R", "CMD", "build", "--no-build-vignettes", "stanli"],
+                   cwd=out, check=True)
+    tarballs = sorted(out.glob("stanli_*.tar.gz"))
+    if len(tarballs) != 1:
+        raise PackagingError(f"R CMD build made {len(tarballs)} tarballs")
+    return tarballs[0], stats
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--out", type=pathlib.Path,
+                        default=pathlib.Path(tempfile.gettempdir()) /
+                        "stanli-cran",
+                        help="staging directory (replaced on each run)")
+    parser.add_argument("--check", action="store_true",
+                        help="verify the tarball as well as building it")
+    parser.add_argument("--check-tarball", type=pathlib.Path,
+                        help="only verify this tarball (built elsewhere)")
+    parser.add_argument("--jobs", type=int,
+                        default=min(8, os.cpu_count() or 1))
+    args = parser.parse_args(argv)
+    try:
+        if args.check_tarball:
+            tarball, repo = args.check_tarball.resolve(), None
+        else:
+            tarball, stats = build(args.out.resolve(), args.jobs)
+            repo = REPO
+            print(f"built {tarball}")
+            for key, value in stats.items():
+                if key != "unaccounted":
+                    print(f"  {key}: {value}")
+        if args.check or args.check_tarball:
+            result = check_tarball(tarball, repo, RToolchain(), args.jobs)
+            for key, value in result.items():
+                if key != "problems":
+                    print(f"  {key}: {value}")
+            if result["problems"]:
+                for problem in result["problems"]:
+                    print(f"check: {problem}", file=sys.stderr)
+                return 1
+            print("check: passed")
+    except (PackagingError, subprocess.CalledProcessError) as e:
+        print(f"build_cran_tarball: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

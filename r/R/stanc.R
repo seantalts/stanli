@@ -245,7 +245,10 @@ js_compiler <- function(engine = NULL) {
 mir_from_js <- function(code, name = "stanli_model", include_paths = character(),
                         file = NULL, engine = NULL) {
   if (is.null(engine)) engine <- default_js_engine()
-  compile <- js_compiler(engine)
+  # V8::v8() draws from R's random number generator to name the context.
+  # Compiling a model must leave .Random.seed as it was, which
+  # stanli_model(seed = NULL) checks, so both steps restore it.
+  compile <- preserve_random_seed(js_compiler(engine))
   includes <- stan_include_sources(code, include_paths)
   # An empty list would become a JSON array.
   if (!length(includes)) includes <- structure(list(), names = character())
@@ -258,12 +261,13 @@ mir_from_js <- function(code, name = "stanli_model", include_paths = character()
   # compiler's state half updated, so the next compilation then starts from
   # a fresh context.
   drop_compiler <- function() stanc_js_ctx$compilers[[engine]] <- NULL
-  out <- tryCatch(compile(as.character(request)), error = function(e) {
+  out <- preserve_random_seed(tryCatch(compile(as.character(request)),
+                                       error = function(e) {
     drop_compiler()
     if (is_js_stack_overflow(conditionMessage(e)))
       stop(js_stack_overflow_error(engine), call. = FALSE)
     stop(e)
-  })
+  }))
   parsed <- jsonlite::fromJSON(out, simplifyVector = TRUE)
   if (!isTRUE(parsed$ok)) {
     if (is_js_stack_overflow(parsed$error)) {
@@ -284,8 +288,8 @@ mir_from_js <- function(code, name = "stanli_model", include_paths = character()
 # Not under webR: there are no processes to run.
 find_native_compiler <- function(
     sysname = Sys.info()[["sysname"]],
-    runtime = stanli_runtime_path()) {
-  if (identical(sysname, "Emscripten")) return(NULL)
+    runtime = runtime_file_in_use()) {
+  if (identical(sysname, "Emscripten") || is.na(runtime)) return(NULL)
   suffix <- if (identical(sysname, "Windows")) ".exe" else ""
   portable <- file.path(dirname(runtime), paste0("stanli-compile", suffix))
   if (file.exists(portable) && !dir.exists(portable)) portable else NULL

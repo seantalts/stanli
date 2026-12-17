@@ -21,6 +21,11 @@
 #include <stan/math/prim/fun/mdivide_right_spd.hpp>
 #include <stan/math/prim/fun/mdivide_right_tri_low.hpp>
 #include <stan/math/prim/fun/value_of_rec.hpp>
+// var::operator/= calls the scalar divide(var, var), which Stan Math's
+// rev/core/operator_divide_equal.hpp does not include. Eigen 3.4 (the
+// CRAN build's RcppEigen) instantiates it for var matrices, so make it
+// visible here.
+#include <stan/math/prim/fun/divide.hpp>
 #include <stan/math/rev/core.hpp>
 #include <stan/math/rev/fun/abs.hpp>
 #include <stan/math/rev/fun/mdivide_left.hpp>

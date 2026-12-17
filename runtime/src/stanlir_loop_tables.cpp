@@ -449,9 +449,10 @@ class Recorder {
     }
     return reads_[(size_t)at];
   }
-  // The loops that vectorize_loops takes from the function as it is now:
-  // the recorder leaves them whole, since a table loop or an unrolled copy
-  // of one runs slower than its vector ops.
+  // The loops that vectorize_loops takes from the function as it is now,
+  // or leaves for the block engines: the recorder leaves them whole, since a
+  // table loop or an unrolled copy of one runs slower than its vector ops or
+  // its blocks.
   bool vector_loop(OpId oi) {
     if (!vec_done_) {
       vec_done_ = true;
@@ -468,7 +469,7 @@ class Recorder {
         });
       }
     }
-    return vec_.count(oi.v) != 0;
+    return vec_.count(oi.v) != 0 || loop_runs_better_in_blocks(m_, fn_, oi);
   }
 
   // ---- one loop ----

@@ -51,6 +51,12 @@ bool adj_unary_slope_has_block_callout(UnaryOp u) {
   return info != nullptr && info->adj_slope_fn_id >= 0;
 }
 
+bool unary_block_inline(UnaryOp u) {
+  return u == UnaryOp::Neg || u == UnaryOp::Fabs || u == UnaryOp::Sqrt ||
+         u == UnaryOp::Square || u == UnaryOp::Inv || u == UnaryOp::INeg ||
+         u == UnaryOp::Not;
+}
+
 // Runtime check matching Cranelift's `Target::native_round` in
 // rust/stanli_jit/src/lower/mod.rs: SSE4.1 on x86-64, always true elsewhere.
 bool cpu_has_native_round() noexcept {
@@ -357,12 +363,8 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
             !lens(x, 0, 1))
           return false;
         const auto u = (UnaryOp)x.sub;
-        const bool is_inline =
-            (u == UnaryOp::Neg || u == UnaryOp::Fabs || u == UnaryOp::Sqrt ||
-             u == UnaryOp::Square || u == UnaryOp::Inv || u == UnaryOp::INeg ||
-             u == UnaryOp::Not);
-        const bool lane_call = !is_inline && !unary_for_block_ok(u, x.aux) &&
-                               unary_lane_call_ok(u) && x.aux == 0;
+        const bool is_inline = unary_block_inline(u);
+        const bool lane_call = block_lane_call(x);
         if (!is_inline && !lane_call && !unary_for_block_ok(u, x.aux))
           return false;
         if (unary_has_block_callout(u) || lane_call)
@@ -382,7 +384,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         const ValueId a = m.in(x, 0), b = m.in(x, 1), y = m.out(x, 0);
         const auto bop = (BinaryOp)x.sub;
         const bool is_callout =
-            binary_has_block_callout(bop) || binary_lane_call_ok(bop);
+            binary_has_block_callout(bop) || block_lane_call(x);
         if (!is_callout && bop != BinaryOp::Add && bop != BinaryOp::Sub &&
             bop != BinaryOp::Mul && bop != BinaryOp::Div &&
             bop != BinaryOp::IAdd && bop != BinaryOp::ISub &&
@@ -1404,6 +1406,24 @@ void plan_arm_skips(const Module& m, const Function& fn, uint32_t body_reg,
                    [&](const auto& a, const auto& b) {
                      return pos[a.op_idx] < pos[b.op_idx];
                    });
+}
+
+bool block_lane_call(const Op& op) {
+  if (op.kind == OpKind::Unary) {
+    const auto u = (UnaryOp)op.sub;
+    return !unary_block_inline(u) && !unary_for_block_ok(u, op.aux) &&
+           unary_lane_call_ok(u) && op.aux == 0;
+  }
+  return op.kind == OpKind::Binary &&
+         !binary_has_block_callout((BinaryOp)op.sub) &&
+         binary_lane_call_ok((BinaryOp)op.sub);
+}
+
+bool block_pullback_lane_call(const Op& op) {
+  if (op.kind == OpKind::Unary)
+    return unary_lane_call_ok((UnaryOp)op.sub) &&
+           !adj_unary_slope_has_block_callout((UnaryOp)op.sub);
+  return op.kind == OpKind::Binary && binary_lane_call_ok((BinaryOp)op.sub);
 }
 
 std::vector<BlockLoopPlanEntry> plan_module_block_loops(const Module& m) {

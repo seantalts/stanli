@@ -3284,8 +3284,7 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
     // when this vector's allocation is shifted under AVX.
     using Vec = Eigen::Matrix<double, Eigen::Dynamic, 1>;
     const Eigen::Map<const Vec> input(a.r.data(), a.r.size());
-    r.r = {stan::math::prod(
-        input.unaryExpr(Eigen::internal::core_cast_op<double, double>()))};
+    r.r = {stan::math::prod(input.unaryExpr(LaneZeroPacketOp()))};
     return r;
   }
   if ((e.name == "diag_pre_multiply" || e.name == "diag_post_multiply") &&
@@ -3424,8 +3423,7 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
       // vector and the graph kernel.
       using Vec = Eigen::Matrix<double, Eigen::Dynamic, 1>;
       const Eigen::Map<const Vec> input(a.r.data(), a.r.size());
-      const auto owning_grouping =
-          input.unaryExpr(Eigen::internal::core_cast_op<double, double>());
+      const auto owning_grouping = input.unaryExpr(LaneZeroPacketOp());
       r.r = {native.kind == mir::ExtremaKind::Min
                  ? stan::math::min(owning_grouping)
                  : stan::math::max(owning_grouping)};

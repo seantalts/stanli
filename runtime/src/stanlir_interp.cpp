@@ -483,8 +483,7 @@ double reduce_value(ReduceOp op, uint8_t law, uint32_t aux, const double* xv,
       if (n > 0 && grouping == SumGrouping::Packet) {
         // Stan Math reduces a data container with Eigen's packets.
         const Eigen::Map<const Eigen::VectorXd> input(xv, (Eigen::Index)n);
-        const auto owning =
-            input.unaryExpr(Eigen::internal::core_cast_op<double, double>());
+        const auto owning = input.unaryExpr(LaneZeroPacketOp());
         return mx ? stan::math::max(owning) : stan::math::min(owning);
       }
       double r = mx ? -std::numeric_limits<double>::infinity()

@@ -24,6 +24,7 @@
 // the adjoint of a loop-invariant scalar that a vectorized loop reads on
 // every trip, or of an element that it gathers on two trips
 // (pass_vectorize_for_interp).
+#include <stanli/debug_switch.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet_unary.hpp>
@@ -9750,7 +9751,88 @@ bool interleave_chains(const Module& m, const FnInfo& I, const Region& body,
 // error that a failing call raises then stays the same.
 }  // namespace
 namespace pass_detail {
-int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
+// Whether the block engines run a log density's loop faster than its
+// whole-container form: the loop carries nothing and stores nothing, so its
+// lanes leave only through TargetAdd; it calls no kernel, so the vector form
+// would gain no density, rows or reduce call; and every trip runs in 64-lane
+// blocks (plan_block_loop) with no value or pullback called once per lane
+// (block_lane_call, block_pullback_lane_call).
+// Such a loop stays a loop and AD fuses its forward and backward trips, where
+// the vector form writes and reads a container per op in each sweep. A
+// hand-written Student-t loop of 5000 trips: 78 -> 26 us (JIT), 80 -> 42 us
+// (interpreter); at 16 to 1024 trips the loop wins too. A body with pow takes
+// a scalar pullback call per lane and loses to the vector form (25% at 40
+// trips), as does one with a density call (2.6x for a two-normal mixture).
+// Two later refusals leave a kept loop running one trip at a time, which
+// the interpreter does far slower than the vector form, so the rule checks
+// for them here, before AD has marked what is active, by taking every real
+// value as active. AD tapes a loop instead of fusing it when the loop reads
+// an active value defined in an If arm (plan_fused_loops), so every real
+// value that the body reads from outside must be defined in the function's
+// top region (the loop itself may sit in an If arm, such as the one that
+// unswitching makes for an argument check). The block planner refuses two
+// indexed adjoint writes into one container at different offsets, so no real
+// container may be read at two different indices. Kept loops of these shapes,
+// 5000 trips, interpreter: a real value defined in an If arm, 54 -> 246 us;
+// mu[g[n]] - mu[h[n]], 81 -> 392 us (the JIT gained 9% and 24% on them).
+bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
+  const Function& fn = m.functions[fn_idx];
+  const Op loop = m.op(li);
+  if (fn.role != FunctionRole::LogProb || loop.n_out != 0 ||
+      loop.n_regions != 1 || (loop.law & kForReverse) ||
+      m.region(loop, 0).args.size() != 1)
+    return false;
+  bool ok = true, target = false;
+  walk_region(m, loop.region_id(0), [&](OpId oi, RegionId) {
+    const Op op = m.op(oi);
+    target = target || op.kind == OpKind::TargetAdd;
+    if (op.kind == OpKind::Insert || op.kind == OpKind::CallKernel ||
+        block_lane_call(op) || block_pullback_lane_call(op))
+      ok = false;
+  });
+  if (!ok || !target) return false;
+  std::unordered_set<uint32_t> body_vals;
+  for (ValueId a : m.region(loop, 0).args) body_vals.insert(a.v);
+  walk_region(m, loop.region_id(0), [&](OpId oi, RegionId) {
+    const Op op = m.op(oi);
+    for (int k = 0; k < op.n_out; ++k) body_vals.insert(m.out(op, k).v);
+    for (int k = 0; k < op.n_regions; ++k)
+      for (ValueId a : m.region(op, k).args) body_vals.insert(a.v);
+  });
+  // The real values that the body reads from outside, and the index at
+  // which it reads each real container.
+  std::unordered_set<uint32_t> outer;
+  std::unordered_map<uint32_t, uint32_t> index_of;
+  walk_region(m, loop.region_id(0), [&](OpId oi, RegionId) {
+    const Op op = m.op(oi);
+    for (int k = 0; k < op.n_in; ++k) {
+      const ValueId v = m.in(op, k);
+      if (f64(m, v) && !body_vals.count(v.v)) outer.insert(v.v);
+    }
+    if (op.kind == OpKind::Extract && op.n_in == 2 && f64(m, m.in(op, 0)) &&
+        !body_vals.count(m.in(op, 0).v)) {
+      const auto ins = index_of.emplace(m.in(op, 0).v, m.in(op, 1).v);
+      if (!ins.second && ins.first->second != m.in(op, 1).v) ok = false;
+    }
+  });
+  if (!ok) return false;
+  if (!outer.empty()) {
+    const Region& top = m.region(fn.body);
+    for (ValueId p : fn.params) outer.erase(p.v);
+    for (ValueId a : top.args) outer.erase(a.v);
+    for (OpId oi : top.ops) {
+      const Op op = m.op(oi);
+      for (int k = 0; k < op.n_out && !outer.empty(); ++k)
+        outer.erase(m.out(op, k).v);
+      if (outer.empty()) break;
+    }
+    if (!outer.empty()) return false;
+  }
+  return plan_block_loop(m, fn, loop.first_region);
+}
+
+int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
+                    bool block_loops) {
   const bool kernels = m.functions[fn_idx].role != FunctionRole::Callback;
   const FnInfo I = analyze(m, fn_idx);
   std::unordered_map<uint32_t, vector<OpId>> replace;
@@ -9800,7 +9882,8 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
     }
     for (const auto& u : I.users[iv.v])
       if (I.op_region[u.first.v] != loop.region_id(0)) escapes = true;
-    if (escapes) continue;
+    if (escapes || (block_loops && loop_runs_better_in_blocks(m, fn_idx, li)))
+      continue;
     auto outside = [&](ValueId v) {
       const RegionId r = I.region_of(v);
       return r.valid() && !I.within(r, loop.region_id(0));
@@ -11753,18 +11836,23 @@ int mark_block_loops(Module& m, uint32_t fn_idx) {
   return n;
 }
 
-void vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats) {
+void vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats,
+                          bool block_loops) {
   int rerolled = 0;
   if (m.functions[fn_idx].role != FunctionRole::Callback &&
       (rerolled = reroll_add_chains(m, fn_idx)) != 0)
     pass_dce_and_cleanup(m, fn_idx, stats);
-  int vectorized = -1;
-  std::set<uint32_t> owners = inner_unroll_owners(m, fn_idx);
+  // Developer switch: keep every loop a loop, to compare the whole-container
+  // form with the block engine's schedule of the same loop.
+  const bool no_vectorize = debug_env("STANLI_NO_VECTORIZE_LOOPS") != nullptr;
+  int vectorized = no_vectorize ? 0 : -1;
+  std::set<uint32_t> owners;
+  if (!no_vectorize) owners = inner_unroll_owners(m, fn_idx);
   while (!owners.empty()) {
     Module trial = m;
     PassStats ts = stats ? *stats : PassStats{};
     unroll_inner_loops(trial, fn_idx, owners, &ts);
-    const int n = vectorize_loops(trial, fn_idx, &ts);
+    const int n = vectorize_loops(trial, fn_idx, &ts, block_loops);
     // A vectorized loop is no longer in the function; op indices are
     // stable, since the passes only append ops.
     const FnInfo T = analyze(trial, fn_idx);
@@ -11780,7 +11868,8 @@ void vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats) {
     // been the reason that some of them did not.
     owners = std::move(kept);
   }
-  if (vectorized < 0) vectorized = vectorize_loops(m, fn_idx, stats);
+  if (vectorized < 0)
+    vectorized = vectorize_loops(m, fn_idx, stats, block_loops);
   if (vectorized || rerolled) {
     // The vectorized loops' Gathers, constants and elementwise ops have not
     // seen the passes that ran before: fold what depends only on data,
@@ -11882,8 +11971,9 @@ bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out,
   return true;
 }
 
-void pass_vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats) {
-  vectorize_for_interp(m, fn_idx, stats);
+void pass_vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats,
+                               bool block_loops) {
+  vectorize_for_interp(m, fn_idx, stats, block_loops);
 }
 
 void pass_dce_and_cleanup(Module& m, uint32_t fn_idx, PassStats* stats) {
@@ -13030,7 +13120,7 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
     check("eigen_share");
   }
   if (opt.vectorize_for_interp) {
-    vectorize_for_interp(m, fn_idx, &st);
+    vectorize_for_interp(m, fn_idx, &st, opt.block_loops);
     check("vectorize_for_interp");
   }
   if (opt.dce) {
@@ -14856,8 +14946,6 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
               case UnaryOp::Neg:
               case UnaryOp::Fabs:
               case UnaryOp::Square:
-              case UnaryOp::Exp:
-              case UnaryOp::Expm1:
               case UnaryOp::Log1pExp:
               case UnaryOp::InvLogit:
               case UnaryOp::Erf:
@@ -14865,10 +14953,12 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
               case UnaryOp::Tanh:
               case UnaryOp::Sin:
               case UnaryOp::Cos:
-              case UnaryOp::Cosh:
-              case UnaryOp::Sinh:
                 ok = true;
                 break;
+              // exp, expm1, cosh and sinh overflow near 710, so one ULP can
+              // turn a finite term into inf: 1e-308 * exp(y / s) at
+              // y = 408.42642439962145, s = 0.575424586962251 is finite,
+              // and inf with y * (1 / s).
               case UnaryOp::Log1p:
                 // Exclude poles near -1.0 (e.g. -49.0 / 49.0 = -1.0).
                 ok = prove_bound_at(m, I, uoi, m.in(uop, 0), /*is_lower=*/true,
@@ -15033,6 +15123,29 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
           inv_map[kv.first] = b.constant(kv.second);
         emit_mul_loop(inv_map);
       } else {
+        // The guard and the reciprocals are pure and cannot throw, so they
+        // go in the outermost region where every denominator is defined,
+        // before the op there that holds the loop: computed once, and owned
+        // by a region that ReverseAd lets a fused FwdBwd loop read from. An
+        // If arm (an unswitched check, say) would keep the loop unfused.
+        RegionId home = r;
+        OpId holder = oi;
+        auto defined_above = [&](RegionId at) {
+          for (ValueId d : runtime_denoms) {
+            const RegionId dr = I.region_of(d);
+            if (dr.valid() && !I.within(at, dr)) return false;
+            if (dr == at) return false;
+          }
+          return true;
+        };
+        while (defined_above(home)) {
+          const OpId owner = I.region_owner[home.v];
+          if (!owner.valid() || m.op(owner).kind != OpKind::If) break;
+          holder = owner;
+          home = I.op_region[owner.v];
+        }
+        const size_t guard_from = m.region(home).ops.size();
+        b.set_region(home);
         const ValueId c_lo = b.constant(1e-150);
         const ValueId c_hi = b.constant(1e150);
         ValueId all_ok{};
@@ -15043,10 +15156,8 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
           const ValueId ok = b.binary(BinaryOp::And, gt, lt);
           all_ok = all_ok.valid() ? b.binary(BinaryOp::And, all_ok, ok) : ok;
         }
-        // Compute inv_d in the enclosing region (not inside the then-arm) via
-        // Select(all_ok, d, 1.0) so ReverseAd sees inv_d owned by the outer
-        // region and keeps the cloned For loop eligible for joint FwdBwd
-        // fusion, while never dividing by 0/subnormal/inf when all_ok is false.
+        // Compute inv_d outside the then-arm via Select(all_ok, d, 1.0), which
+        // never divides by 0, a subnormal or inf when all_ok is false.
         std::unordered_map<uint32_t, ValueId> inv_map;
         for (const auto& kv : const_inv)
           inv_map[kv.first] = b.constant(kv.second);
@@ -15054,6 +15165,16 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
         for (ValueId d : runtime_denoms) {
           const ValueId d_safe = b.select(all_ok, d, c_one);
           inv_map[d.v] = b.binary(BinaryOp::Div, c_one, d_safe);
+        }
+        if (home != r) {
+          // Move the new ops in front of the If that holds the loop.
+          auto& hops = m.region(home).ops;
+          const vector<OpId> guard(hops.begin() + (ptrdiff_t)guard_from,
+                                   hops.end());
+          hops.resize(guard_from);
+          const auto at = std::find(hops.begin(), hops.end(), holder);
+          hops.insert(at, guard.begin(), guard.end());
+          b.set_region(r);
         }
         b.if_else(
             all_ok,

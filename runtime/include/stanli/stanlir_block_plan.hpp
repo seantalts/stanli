@@ -198,6 +198,15 @@ struct FnConsts {
 };
 FnConsts collect_fn_consts(const Module& m, const Function& fn);
 
+// Whether a block runs the Unary or Binary `op` as one scalar call per lane
+// (unary_lane_call_ok, binary_lane_call_ok) rather than inline SIMD or a
+// BLOCK_* callout: its value (block_lane_call), as plan_block_loop asks, or
+// its pullback (block_pullback_lane_call; pow's value has a BLOCK_* callout,
+// its pullback does not). The loop vectorizer's choice of schedule
+// (vectorize_loops) asks both.
+bool block_lane_call(const Op& op);
+bool block_pullback_lane_call(const Op& op);
+
 // Analyze a single forward kForBlock body region. Returns true (and populates
 // *out if non-null) iff the body is eligible for 64-lane SIMD execution.
 // `consts`, if given, must be collect_fn_consts(m, fn); without it a plan

@@ -1,0 +1,24 @@
+# src/Makevars.in of the CRAN source package. tools/build_cran_tarball.py
+# fills in @STANLI_CPPFLAGS@ and @STANLI_OBJECTS@ when it stages the package,
+# and ./configure writes src/Makevars from this file at install time, filling
+# in @STANLI_ARCH_CPPFLAGS@ and @STANLI_LIBS@ (the output of
+# tools/ldflags.R).
+#
+# This file must stay portable make: no $(shell), $(wildcard), ifeq, :=, +=
+# or pattern rules, because the package does not declare GNU make. R's own
+# suffix rules compile the objects listed below, including those in
+# subdirectories.
+#
+# The runtime is compiled without stanli's CMake-only flags (-ffp-contract=off,
+# -fno-trapping-math, -falign-loops=32, -mtls-dialect=gnu2, -fmath-errno),
+# because R CMD check rejects -f and -m flags in PKG_*FLAGS. Without
+# -ffp-contract=off, Clang may fuse a multiply and an add, so results on
+# arm64 can differ from the released runtime in the last bit or two.
+
+CXX_STD = CXX20
+
+PKG_CPPFLAGS = @STANLI_CPPFLAGS@ @STANLI_ARCH_CPPFLAGS@
+PKG_CXXFLAGS = $(CXX_VISIBILITY)
+PKG_LIBS = @STANLI_LIBS@
+
+OBJECTS = @STANLI_OBJECTS@

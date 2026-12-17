@@ -18,6 +18,41 @@
 
 namespace stanli {
 
+// The identity on doubles as an Eigen functor that has packet access. A
+// unaryExpr with it keeps PacketAccessBit and clears DirectAccessBit, so a
+// reduction over a Map starts its packets at lane zero instead of at the
+// first aligned address, as it does for CmdStan's owning vector. Eigen 5
+// spells this core_cast_op<double, double>. Eigen 3.4, which the CRAN source
+// package builds against (RcppEigen), has no vectorized same-type cast, so
+// it gets this functor; Eigen gives both the same evaluator flags and
+// alignment.
+#if EIGEN_VERSION_AT_LEAST(5, 0, 0)
+using LaneZeroPacketOp = Eigen::internal::core_cast_op<double, double>;
+#else
+struct LaneZeroPacketOp {
+  double operator()(double a) const { return a; }
+  template <typename Packet>
+  Packet packetOp(const Packet& p) const {
+    return p;
+  }
+};
+#endif
+
+}  // namespace stanli
+
+#if !EIGEN_VERSION_AT_LEAST(5, 0, 0)
+namespace Eigen {
+namespace internal {
+template <>
+struct functor_traits<stanli::LaneZeroPacketOp> {
+  enum { Cost = 0, PacketAccess = true };
+};
+}  // namespace internal
+}  // namespace Eigen
+#endif
+
+namespace stanli {
+
 // Number of doubles by which a contiguous view's offset changes the first
 // aligned packet. One means every offset is already lane zero.
 inline constexpr int64_t extrema_phase_modulus() {
@@ -142,8 +177,7 @@ inline double sum_grouped(const double* data, int64_t len, SumGrouping grouping,
       // The same-type cast has no DirectAccessBit, so Eigen starts its
       // packets at lane zero instead of at the first aligned address.
       const Eigen::Map<const Eigen::VectorXd> input(data, len);
-      return input.unaryExpr(Eigen::internal::core_cast_op<double, double>())
-          .sum();
+      return input.unaryExpr(LaneZeroPacketOp()).sum();
     }
     case SumGrouping::Pairwise:
       return pairwise_sum(data, len);
