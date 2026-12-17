@@ -1305,12 +1305,106 @@ void test_wrapped_address() {
   });
 }
 
+// A value that only flows around a loop into block parameters that nothing
+// reads is dead, with its parameters: the optimizer drops them, and the
+// loop keeps its result. Both edges of a BrCond into one block and a
+// parameter fed by another dead parameter are covered.
+void test_dead_params() {
+  const auto body = [](Builder& b) {
+    // for i in 0..5: acc += in[i]; dead = dead * 3.0 + i; dead2 = dead
+    Block loop = b.block({Type::I64, Type::F64, Type::F64, Type::F64}),
+          step = b.block({Type::F64, Type::F64}), done = b.block();
+    b.br(loop, {b.ci64(0), b.cf64(0), ld(b, Type::F64, 7), b.cf64(0)});
+    b.set_block(loop);
+    Value i = b.param(loop, 0), acc = b.param(loop, 1), dead = b.param(loop, 2);
+    Value acc2 = b.add(acc, b.load_idx(Type::F64, b.arg(0), i, 3));
+    Value dead2 = b.add(b.mul(dead, b.cf64(3.0)), b.i64_to_f64(i));
+    Value odd = b.cmp(Cond::Ne, b.band(i, b.ci64(1)), b.ci64(0));
+    b.br_cond(odd, step, {acc2, dead2}, step, {acc2, dead});
+    b.set_block(step);
+    Value i2 = b.add(i, b.ci64(1));
+    b.br_cond(b.cmp(Cond::Lt, i2, b.ci64(5)), loop,
+              {i2, b.param(step, 0), b.param(step, 1), b.param(step, 1)}, done,
+              {});
+    b.set_block(done);
+    st(b, acc2, 0);
+    b.ret();
+  };
+  check("dead loop parameters", body);
+  Function fn;
+  {
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    body(b);
+  }
+  optimize(fn);
+  std::string err;
+  expect(verify(fn, &err), "dead loop parameters verify: " + err);
+  size_t params = 0;
+  for (size_t k = 1; k < fn.blocks.size(); ++k)
+    params += fn.blocks[k].params.size();
+  // i and acc; step's first parameter is acc2 on both edges.
+  expect(params == 2, "dead loop parameters: " + std::to_string(params) +
+                          " parameters left, want 2");
+}
+
+// Store-to-load forwarding across blocks: a block with one incoming edge
+// reads what its predecessor stored, and a loop header (two edges) does
+// not take the value stored before the loop, since the back edge stores
+// another.
+void test_forward_across_blocks() {
+  const auto one_edge = [](Builder& b) {
+    Value p = b.alloca_(16);
+    b.store(ld(b, Type::F64, 3), p, 0);
+    Block next = b.block(), other = b.block();
+    b.br_cond(b.cmp(Cond::Lt, ld(b, Type::I64, 0), b.ci64(0)), next, {}, other,
+              {});
+    b.set_block(next);
+    st(b, b.load(Type::F64, p, 0), 0);
+    b.ret();
+    b.set_block(other);
+    st(b, b.load(Type::F64, p, 0), 1);
+    b.ret();
+  };
+  check("forward a store into a block with one edge", one_edge);
+  check("forward around a loop", [](Builder& b) {
+    // p[0] = in[3]; for i in 0..4: out[i] = p[0]; p[0] = p[0] * 2 + i
+    Value p = b.alloca_(16);
+    b.store(ld(b, Type::F64, 3), p, 0);
+    Block loop = b.block({Type::I64}), done = b.block();
+    b.br(loop, {b.ci64(0)});
+    b.set_block(loop);
+    Value i = b.param(loop, 0);
+    Value x = b.load(Type::F64, p, 0);
+    b.store(x, b.add(b.arg(1), b.shl(i, b.ci64(3))));
+    b.store(b.add(b.mul(x, b.cf64(2.0)), b.i64_to_f64(i)), p, 0);
+    Value i2 = b.add(i, b.ci64(1));
+    b.br_cond(b.cmp(Cond::Lt, i2, b.ci64(4)), loop, {i2}, done, {});
+    b.set_block(done);
+    b.ret();
+  });
+  Function fn;
+  {
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    one_edge(b);
+  }
+  optimize(fn);
+  int loads = 0;
+  for (const BlockData& bd : fn.blocks)
+    for (uint32_t id : bd.insts)
+      loads += fn.insts[id].op == Op::Load && fn.insts[id].type == Type::F64;
+  // in[3] only: both branch blocks read the stored value directly.
+  expect(loads == 1, "forward a store into a block with one edge: " +
+                         std::to_string(loads) + " f64 loads left, want 1");
+}
+
 }  // namespace
 
 int main() {
   test_rounding_modes();
   test_wrapped_address();
   test_verify_dump();
+  test_dead_params();
+  test_forward_across_blocks();
   test_win64_unwind();
   test_fork();
   test_arith();
