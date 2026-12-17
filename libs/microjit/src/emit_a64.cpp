@@ -106,12 +106,24 @@ class A64Emitter final : public Emitter {
       rest = frame_ % 4096;
     }
     if (rest > 0) as_.sub_imm(true, SP, SP, (uint32_t)rest);
-    for (const Save& s : saves_)
-      mem(s.cls ? Asm::D8 : Asm::X8, false, s.reg, 29, s.off);
+    save_regs(false);
+  }
+  // Callee-saved registers in stp/ldp pairs where two of one class are
+  // next to each other.
+  void save_regs(bool load) {
+    for (size_t i = 0; i < saves_.size(); ++i) {
+      const Save& s = saves_[i];
+      if (i + 1 < saves_.size() && saves_[i + 1].cls == s.cls) {
+        const Save& t = saves_[i + 1];  // t.off == s.off - 8
+        as_.pair(s.cls != 0, load, t.reg, s.reg, 29, t.off);
+        ++i;
+        continue;
+      }
+      mem(s.cls ? Asm::D8 : Asm::X8, load, s.reg, 29, s.off);
+    }
   }
   void epilogue() override {
-    for (const Save& s : saves_)
-      mem(s.cls ? Asm::D8 : Asm::X8, true, s.reg, 29, s.off);
+    save_regs(true);
     as_.add_imm(true, SP, 29, 0);  // mov sp, x29
     as_.ldp_x_post(29, 30, SP, 16);
     as_.ret();
@@ -264,8 +276,7 @@ void A64Emitter::fconst(int d, uint64_t bits) {
     if ((sign << 63 | exp << 52 | mant << 48) == bits)
       return as_.put(0x1E601000u | imm8 << 13 | (uint32_t)d);
   }
-  as_.mov_imm(16, bits);
-  as_.f1(Asm::FMOV_DX, d, 16);
+  as_.ldr_lit_d(d, bits);
 }
 
 void A64Emitter::inst(uint32_t id) {

@@ -916,6 +916,33 @@ void test_far_branches() {
           });
 }
 
+// f64 constants that no fmov/xor builds: many distinct ones and repeats,
+// all live at once (more than the registers, so the allocator must
+// rematerialize them), and one whose a64 literal pool lands more than
+// 1 MB away, so the function is emitted again with the constant inline.
+void test_f64_constants() {
+  for (int n : {3, 40})
+    check("f64 constants live x" + std::to_string(n), [n](Builder& b) {
+      std::vector<Value> ks, xs;
+      for (int i = 0; i < n; ++i) ks.push_back(b.cf64(0.1 * (i % 17) + 1e-3));
+      for (int i = 0; i < n; ++i)
+        xs.push_back(b.mul(ld(b, Type::F64, i), ks[i]));
+      Value acc = b.cf64(-2.5e-300);
+      for (int i = 0; i < n; ++i) acc = b.add(acc, b.mul(xs[i], ks[n - 1 - i]));
+      st(b, acc, 0);
+      b.ret();
+    });
+  check("f64 constant before 1 MB", [](Builder& b) {
+    const Value k = b.cf64(0.3);
+    st(b, b.mul(ld(b, Type::F64, 1), k), 1);
+    Value acc = ld(b, Type::F64, 0);
+    for (int i = 0; i < 300000; ++i)
+      acc = b.add(acc, ld(b, Type::F64, i % 100));
+    st(b, b.add(acc, b.cf64(0.7)), 0);
+    b.ret();
+  });
+}
+
 // Hot calls in a loop with many values live across them and used only
 // after the loop: the allocator may keep such values in their stack slots
 // rather than save them around every call.
@@ -1553,6 +1580,7 @@ int main() {
   test_cold_blocks();
   test_hot_calls();
   test_far_branches();
+  test_f64_constants();
   test_const_operands();
   test_branch_on_compare();
   test_wide_args();
