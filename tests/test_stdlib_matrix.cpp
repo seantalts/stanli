@@ -1572,8 +1572,7 @@ void dirichlet_extreme_alpha() {
   VecD theta(2), alpha(2);
   theta << 0.25, 0.75;
   alpha << 3.5e-10, 3.2e-19;
-  const Outcome got =
-      run_stanli(kDirichlet, {V(theta), V(alpha)}, 3, false);
+  const Outcome got = run_stanli(kDirichlet, {V(theta), V(alpha)}, 3, false);
   ++compared;
   // point() puts each vector's values first, then one real: alpha's
   // gradient is at 3 and 4.
@@ -1584,9 +1583,10 @@ void dirichlet_extreme_alpha() {
     const double err = std::fabs(g - truth[k]) / std::fabs(truth[k]);
     if (!(err <= 4 * 2.220446049250313e-16)) {
       ++failures;
-      std::printf("FAIL dirichlet extreme alpha: d/d alpha[%d] got %.17g "
-                  "want %.17g\n",
-                  k + 1, g, truth[k]);
+      std::printf(
+          "FAIL dirichlet extreme alpha: d/d alpha[%d] got %.17g "
+          "want %.17g\n",
+          k + 1, g, truth[k]);
     }
   }
 }
