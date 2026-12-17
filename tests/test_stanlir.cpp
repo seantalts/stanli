@@ -8385,9 +8385,40 @@ void test_block_spans() {
   }
 }
 
+// binary_value_of<MultiplyLog> returns a signed zero without calling log
+// when a is +-0 and 0 <= b < inf. That shortcut must give the same bits as
+// stan::math::multiply_log for every b, including the boundary cases.
+void test_multiply_log_zero_factor() {
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double bs[] = {0.0,
+                       -0.0,
+                       std::numeric_limits<double>::denorm_min(),
+                       0.5,
+                       std::nextafter(1.0, 0.0),
+                       1.0,
+                       std::nextafter(1.0, 2.0),
+                       2.0,
+                       std::numeric_limits<double>::max(),
+                       inf,
+                       nan,
+                       -1.0,
+                       -inf};
+  for (double a : {0.0, -0.0})
+    for (double b : bs) {
+      const double want = stan::math::multiply_log(a, b);
+      const double got = binary_value_of<BinaryOp::MultiplyLog>(a, b);
+      expect_true(
+          "multiply_log(" + std::to_string(a) + ", " + std::to_string(b) +
+              ") bits",
+          same_bits(want, got) || (std::isnan(want) && std::isnan(got)));
+    }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
+      {"multiply_log_zero_factor", test_multiply_log_zero_factor},
       {"multi_sweep_callback", test_multi_sweep_callback},
       {"touched_adjoint_ranges", test_touched_adjoint_ranges},
       {"adjoints_as_values", test_adjoints_as_values},
