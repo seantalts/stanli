@@ -995,7 +995,8 @@ void FnEmitter::inst(uint32_t id) {
       get(in.a);
       out_.u8(0x04);
       out_.u8(0x40);
-      if (f_.sig.ret == Type::I64)
+      // The function's WebAssembly result: a pointer result is an i32.
+      if (f_.sig.ret == Type::I64 && !f_.sig.ptr_ret)
         out_.i64c((int64_t)(int32_t)in.b);
       else
         out_.i32c((int32_t)in.b);

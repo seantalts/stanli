@@ -2115,6 +2115,21 @@ void test_pointer_sigs() {
       entry, 2, make_buffers(), io, "pointer arguments and results", &g_runs,
       &g_targets);
   if (bad) ++g_fail;
+  // A TrapIf in a function whose result is a pointer returns its code as
+  // that result (an i32 in WebAssembly). The trap always fires here, so
+  // that every target returns the same value.
+  Sig pret{Type::I64, {Type::I64, Type::I64}};
+  pret.ptr_args = 3;
+  pret.ptr_ret = true;
+  ++g_cases;
+  if (differential(
+          [&](Builder& b, bool) {
+            b.trap_if(b.cmp(Cond::Ne, b.arg(0), b.ci64(0)), 7);
+            b.ret(b.add(b.arg(1), b.ci64(8)));
+          },
+          pret, 2, make_buffers(), io, "TrapIf with a pointer result", &g_runs,
+          &g_targets))
+    ++g_fail;
 }
 
 int main() {
