@@ -249,13 +249,15 @@ int64_t wiener_scratch(const KernelShape& shape) {
 // one entry per lane; input 1 is the derivative precision. idata: argument
 // count, lane count, active-argument mask, propto, WienerKind. Scratch keeps
 // the partials.
-// Every argument is a var (one lane) or a vector of var (any other lane
-// count), so each function has two instantiations whatever the activity
-// mask. One vectorized call keeps Stan Math's argument checks in its order
-// over all lanes, and its indexed error messages.
+// Every argument is a vector of var, whatever the lane count and the
+// activity mask, so each function has one instantiation on the tape. One
+// vectorized call keeps Stan Math's argument checks in its order over all
+// lanes, and its indexed error messages. A one-lane call that throws is
+// checked again with double arguments (wiener_packed_eval), for the scalar
+// message.
 template <typename A>
-stan::math::var wiener_packed_call(WienerKind kind, int nargs, const A& y,
-                                   const A* p, double precision) {
+auto wiener_packed_call(WienerKind kind, int nargs, const A& y, const A* p,
+                        double precision) {
   namespace sm = stan::math;
   if (kind == WienerKind::Lcdf)
     return nargs == 5
@@ -277,44 +279,49 @@ stan::math::var wiener_packed_call(WienerKind kind, int nargs, const A& y,
 // Writes the value and, when `partials` is set, the partial of every packed
 // entry (zero for an inactive y, whose var is only there to share the
 // instantiation).
-template <bool Scalar>
-double wiener_packed_eval(const KernelCtx& ctx, double* partials) {
+double wiener_packed_eval_vector(const KernelCtx& ctx, double* partials) {
   using stan::math::var;
-  using A = std::conditional_t<Scalar, var, VarV>;
   const int nargs = ctx.idata[0];
   const int64_t lanes = ctx.idata[1];
   const bool y_active = (ctx.idata[2] & 1) != 0;
   const WienerKind kind = static_cast<WienerKind>(ctx.idata[4]);
   const double* in = ctx.in[0].data;
   stan::math::nested_rev_autodiff nested;
-  auto load = [&](int k) -> A {
-    if constexpr (Scalar) {
-      return var(in[k]);
-    } else {
-      VarV v(lanes);
-      for (int64_t i = 0; i < lanes; ++i) v(i) = in[k * lanes + i];
-      return v;
-    }
+  auto load = [&](int k) {
+    VarV v(lanes);
+    for (int64_t i = 0; i < lanes; ++i) v(i) = in[k * lanes + i];
+    return v;
   };
-  A y = load(0);
-  A p[7];
+  VarV y = load(0);
+  VarV p[7];
   for (int k = 1; k < nargs; ++k) p[k - 1] = load(k);
   var out = wiener_packed_call(kind, nargs, y, p, ctx.in[1].data[0]);
   if (!partials) return out.val();
   stan::math::grad(out.vi_);
-  auto adj = [&](const A& a, int64_t i) -> double {
-    if constexpr (Scalar) {
-      (void)i;
-      return a.adj();
-    } else {
-      return a(i).adj();
-    }
-  };
   for (int64_t i = 0; i < lanes; ++i) {
-    if (y_active) partials[i] = adj(y, i);
-    for (int k = 1; k < nargs; ++k) partials[k * lanes + i] = adj(p[k - 1], i);
+    if (y_active) partials[i] = y(i).adj();
+    for (int k = 1; k < nargs; ++k) partials[k * lanes + i] = p[k - 1](i).adj();
   }
   return out.val();
+}
+// Stan Math names a vector argument's element in its messages ("Boundary
+// separation[1] is ...") and a scalar argument without an index. When a
+// one-lane call throws, its arguments go through the same function as
+// doubles, which throws the message that a scalar call would give. A
+// second instantiation on the tape for one lane would cost GCC about 10 s
+// to compile.
+double wiener_packed_eval(const KernelCtx& ctx, double* partials) {
+  try {
+    return wiener_packed_eval_vector(ctx, partials);
+  } catch (const std::exception&) {
+    if (ctx.idata[1] != 1) throw;
+    const double* in = ctx.in[0].data;
+    double p[7];
+    for (int k = 1; k < ctx.idata[0]; ++k) p[k - 1] = in[k];
+    (void)wiener_packed_call(static_cast<WienerKind>(ctx.idata[4]),
+                             ctx.idata[0], in[0], p, ctx.in[1].data[0]);
+    throw;
+  }
 }
 // The seven-parameter density in double, lane by lane (wiener_math.hpp):
 // no tape, the fixed hcubature, and no integral for the partial of an
@@ -382,8 +389,7 @@ void wiener_packed_fwd(KernelCtx& ctx) {
   const bool seven = ctx.idata[0] == 8 &&
                      static_cast<WienerKind>(ctx.idata[4]) == WienerKind::Lpdf;
   if (!seven || !wiener7_packed_double(ctx, partials, &value))
-    value = lanes == 1 ? wiener_packed_eval<true>(ctx, partials)
-                       : wiener_packed_eval<false>(ctx, partials);
+    value = wiener_packed_eval(ctx, partials);
   ctx.out.data[0] = drop ? 0.0 : value;
 }
 void wiener_packed_bwd(KernelCtx& ctx) {
