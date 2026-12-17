@@ -6,6 +6,7 @@
 // IR leaves unspecified). In particular x + 0.0 is not x (-0.0 + 0.0 is
 // +0.0) and x * 0.0 is not 0.0 (NaN, infinities, signed zeros).
 #include <algorithm>
+#include <cstddef>
 #include <initializer_list>
 #include <unordered_map>
 
@@ -60,6 +61,19 @@ class Opt {
   std::unordered_map<Key, uint32_t, KeyHash> table_;
   std::vector<Key> undo_;
   std::vector<uint8_t> escapes_;
+  // A known memory word: what a load at (base, idx, key, scale, type) gives.
+  struct MemEntry {
+    uint32_t base;
+    bool idx;
+    uint32_t key;  // displacement or index value
+    uint8_t scale;
+    Type type;
+    uint32_t value;
+  };
+  // Per block: the known words at its end, while its dominator subtree is
+  // being walked; and how many edges enter it.
+  std::vector<std::vector<MemEntry>> mem_out_;
+  std::vector<uint32_t> n_in_;
 
   uint32_t R(uint32_t v) {
     while (v < repl_.size() && repl_[v] != kNone) v = repl_[v];
@@ -92,7 +106,7 @@ class Opt {
   // Returns true when the instruction was removed (replaced).
   bool simplify(uint32_t id);
   void params();
-  void forward_block(uint32_t b);
+  void forward_block(uint32_t b, uint32_t idom);
   void dce();
 };
 
@@ -345,16 +359,12 @@ bool Opt::simplify(uint32_t id) {
 }
 
 // Store-to-load forwarding and load reuse within one block.
-void Opt::forward_block(uint32_t b) {
-  struct Entry {
-    uint32_t base;
-    bool idx;
-    uint32_t key;  // displacement or index value
-    uint8_t scale;
-    Type type;
-    uint32_t value;
-  };
+// Store-to-load forwarding within b. A block with one incoming edge starts
+// from what its predecessor (then its immediate dominator) knew at its end.
+void Opt::forward_block(uint32_t b, uint32_t idom) {
+  using Entry = MemEntry;
   std::vector<Entry> mem;
+  if (b != 0 && n_in_[b] == 1 && idom != kNone) mem = mem_out_[idom];
   const int W = fn_.lanes;
   auto size = [W](Type t) {
     return t == Type::I32 ? 4 : is_vector(t) ? 8 * W : 8;
@@ -412,29 +422,65 @@ void Opt::forward_block(uint32_t b) {
     insts[w++] = id;
   }
   insts.resize(w);
+  // Bound the work that a long chain of blocks carries along.
+  constexpr size_t kMaxCarried = 64;
+  if (mem.size() > kMaxCarried)
+    mem.erase(mem.begin(), mem.end() - (ptrdiff_t)kMaxCarried);
+  mem_out_[b] = std::move(mem);
 }
 
 void Opt::dce() {
+  // A branch argument is live only when its block parameter is: a value
+  // that only flows around a loop into parameters nothing reads is dead,
+  // and so are those parameters. Entry parameters are the signature.
   const std::vector<uint32_t> order = rpo(fn_);
+  const size_t nb = fn_.blocks.size();
   std::vector<uint8_t> live(fn_.insts.size(), 0);
+  // Per parameter: its block and index; per block: the edges into it.
+  std::vector<std::pair<uint32_t, uint32_t>> param_at(fn_.insts.size(),
+                                                      {kNone, 0});
+  for (uint32_t b = 1; b < nb; ++b)
+    for (uint32_t i = 0; i < fn_.blocks[b].params.size(); ++i)
+      param_at[fn_.blocks[b].params[i]] = {b, i};
+  std::vector<std::vector<std::pair<uint32_t, int>>> in_edges(nb);
+  for (uint32_t b : order) {
+    const uint32_t t = fn_.blocks[b].insts.back();
+    Function::Edge e[2];
+    const int ns = fn_.succs(fn_.insts[t], e);
+    for (int k = 0; k < ns; ++k) in_edges[e[k].block].push_back({t, k});
+  }
   std::vector<uint32_t> work;
+  const auto mark = [&](uint32_t u) {
+    if (!live[u]) {
+      live[u] = 1;
+      work.push_back(u);
+    }
+  };
   for (uint32_t b : order)
     for (uint32_t id : fn_.blocks[b].insts) {
       const Op op = fn_.insts[id].op;
-      if (op == Op::Store || op == Op::Call || is_terminator(op)) {
-        live[id] = 1;
-        work.push_back(id);
-      }
+      if (op == Op::Store || op == Op::Call || is_terminator(op)) mark(id);
     }
   while (!work.empty()) {
     const uint32_t id = work.back();
     work.pop_back();
-    for_each_operand(fn_, fn_.insts[id], [&](uint32_t u) {
-      if (!live[u]) {
-        live[u] = 1;
-        work.push_back(u);
+    const Inst& in = fn_.insts[id];
+    if (in.op == Op::Br || in.op == Op::BrCond) {
+      if (in.op == Op::BrCond) mark(in.a);
+      continue;
+    }
+    if (in.op == Op::Param) {
+      const auto pa = param_at[id];
+      if (pa.first == kNone) continue;  // an entry parameter
+      for (const auto& te : in_edges[pa.first]) {
+        uint32_t n = 0;
+        const uint32_t* a =
+            fn_.edge_args_mut(fn_.insts[te.first], te.second, &n);
+        mark(a[pa.second]);
       }
-    });
+      continue;
+    }
+    for_each_operand(fn_, in, mark);
   }
   for (uint32_t b : order) {
     std::vector<uint32_t>& insts = fn_.blocks[b].insts;
@@ -442,6 +488,54 @@ void Opt::dce() {
     for (uint32_t id : insts)
       if (live[id]) insts[w++] = id;
     insts.resize(w);
+  }
+  // Drop the dead parameters and their arguments. The argument lists only
+  // shrink, so each one is compacted where it lies.
+  std::vector<std::vector<uint8_t>> keep(nb);
+  bool any = false;
+  for (uint32_t b = 1; b < nb; ++b) {
+    const std::vector<uint32_t>& ps = fn_.blocks[b].params;
+    keep[b].resize(ps.size());
+    for (size_t i = 0; i < ps.size(); ++i) {
+      keep[b][i] = live[ps[i]];
+      any |= !live[ps[i]];
+    }
+  }
+  if (!any) return;
+  for (uint32_t b = 0; b < nb; ++b) {
+    if (fn_.blocks[b].insts.empty()) continue;
+    Inst& t = fn_.insts[fn_.blocks[b].insts.back()];
+    if (t.op == Op::Br) {
+      if (t.a == 0) continue;
+      uint32_t w = 0;
+      for (uint32_t i = 0; i < t.c; ++i)
+        if (keep[t.a][i]) fn_.extra[t.b + w++] = fn_.extra[t.b + i];
+      t.c = w;
+    } else if (t.op == Op::BrCond) {
+      uint32_t r = t.b, w = t.b;
+      for (int k = 0; k < 2; ++k) {
+        const uint32_t tb = fn_.extra[r], n = fn_.extra[r + 1];
+        const uint32_t at = w;
+        fn_.extra[w] = tb;
+        w += 2;
+        uint32_t m = 0;
+        for (uint32_t i = 0; i < n; ++i)
+          if (tb == 0 || keep[tb][i]) fn_.extra[w + m++] = fn_.extra[r + 2 + i];
+        fn_.extra[at + 1] = m;
+        w += m;
+        r += 2 + n;
+      }
+    }
+  }
+  for (uint32_t b = 1; b < nb; ++b) {
+    std::vector<uint32_t>& ps = fn_.blocks[b].params;
+    size_t w = 0;
+    for (size_t i = 0; i < ps.size(); ++i)
+      if (keep[b][i]) {
+        fn_.insts[ps[i]].b = (uint32_t)w;  // a Param records its index
+        ps[w++] = ps[i];
+      }
+    ps.resize(w);
   }
 }
 
@@ -469,6 +563,13 @@ void Opt::run() {
   std::vector<std::vector<uint32_t>> kids(fn_.blocks.size());
   for (uint32_t b : order)
     if (b != 0 && idom[b] != kNone) kids[idom[b]].push_back(b);
+  mem_out_.assign(fn_.blocks.size(), {});
+  n_in_.assign(fn_.blocks.size(), 0);
+  for (uint32_t b : order) {
+    Function::Edge e[2];
+    const int ns = fn_.succs(fn_.insts[fn_.blocks[b].insts.back()], e);
+    for (int k = 0; k < ns; ++k) ++n_in_[e[k].block];
+  }
   struct Frame {
     uint32_t b;
     size_t undo_mark;
@@ -508,7 +609,7 @@ void Opt::run() {
         insts[w++] = id;
       }
       insts.resize(w);
-      forward_block(f.b);
+      forward_block(f.b, f.b == 0 ? kNone : idom[f.b]);
       entered = true;
     }
     if (f.next_kid < kids[f.b].size()) {
@@ -521,6 +622,8 @@ void Opt::run() {
       table_.erase(undo_.back());
       undo_.pop_back();
     }
+    mem_out_[f.b].clear();
+    mem_out_[f.b].shrink_to_fit();
     st.pop_back();
   }
   // New constants go at the top of the entry block.

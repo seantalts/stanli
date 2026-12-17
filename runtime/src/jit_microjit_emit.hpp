@@ -1,0 +1,346 @@
+// The C++ JIT's emitter (see jit_microjit.hpp): it walks one StanLIR
+// function and builds microjit IR for it. Its member functions are split
+// over jit_microjit.cpp (walker, environment, scalar ops, control flow,
+// adjoints, tape, kernels), jit_microjit_vec.cpp (ops on vectors of any
+// length) and jit_microjit_block.cpp (FOR_BLOCK loops).
+//
+// Values live in IrFrame::vals at their val_offset, as in the interpreter.
+// The emitter keeps an environment that maps a vals slot (or a frame field
+// such as lp) to the microjit SSA value that it holds now, with a flag for
+// a value that memory does not hold yet. Scalars therefore stay in
+// registers between ops and through loops (as block parameters), and are
+// stored only where a helper, a fallback op or the caller reads memory. A
+// value whose readers have all been emitted, and that only its own
+// region's ops read, is never stored. Nothing here depends on the target's
+// instruction set: vector code takes its width from Target::f64_lanes().
+// Internal to the C++ JIT.
+#ifndef STANLI_JIT_MICROJIT_EMIT_HPP
+#define STANLI_JIT_MICROJIT_EMIT_HPP
+
+#include "jit_microjit.hpp"
+
+#include "stanlir_block_prog.hpp"
+
+#include <stanli/debug_switch.hpp>
+#include <stanli/stanlir_block_plan.hpp>
+
+#include <microjit/ir.hpp>
+#include <microjit/target.hpp>
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace stanli {
+namespace ir {
+namespace cppjit {
+
+namespace mj = ::microjit;
+
+const char* kind_name(OpKind k);
+
+// Environment keys below zero name frame fields instead of vals slots.
+constexpr int64_t kKeyLp = -1;        // IrFrame::lp (f64)
+constexpr int64_t kKeyLpComp = -2;    // IrFrame::lp_comp (f64)
+constexpr int64_t kKeyTapeTop = -3;   // TapeArena f64 top (i64)
+constexpr int64_t kKeyTapeCur = -4;   // TapeArena f64 cursor (i64)
+constexpr int64_t kKeyTapeBase = -5;  // TapeArena f64 data (i64, read only)
+constexpr int64_t kKeyMin = -5;
+
+// What the environment knows about one key.
+struct Ent {
+  mj::Value v;           // the value (f64 for slots, lp; i64 for the tape)
+  mj::Value i;           // slots: the i32 that to_int gives for it, if known
+  bool iexact = false;   // ... and the double is exactly that int
+  bool dirty = false;    // memory does not hold v yet
+  uint32_t val = kNone;  // the StanLIR value that put it (dead stores)
+};
+using Env = std::map<int64_t, Ent>;
+// The most keys the environment holds between ops (see emit_region).
+constexpr size_t kEnvCap = 4096;
+
+class Emitter {
+  friend struct BlockGen;
+  friend struct VecGen;
+
+ public:
+  Emitter(const Module& m, uint32_t fn_idx, Code& code, Stats& st,
+          const std::vector<uint8_t>& skip, const stanli_jit_frame_offsets& fo,
+          const mj::Target& target);
+
+  // Builds the function into `out`; false with err_ set when the module
+  // has something that the emitter cannot express (the caller then keeps
+  // the interpreter for the whole module).
+  bool build(mj::Function& out);
+  const std::string& error() const { return err_; }
+  std::string fallback_kinds() const;
+
+ private:
+  // --- the module -----------------------------------------------------------
+  const Module& m_;
+  const Function& fn_;
+  uint32_t fn_idx_;
+  Code& code_;
+  Stats& st_;
+  const std::vector<uint8_t>& skip_;
+  stanli_jit_frame_offsets fo_;
+  mj::Target target_;
+  int W_;  // f64 lanes per vector
+  FnConsts fn_consts_;
+  BlockPlanCache block_plans_;
+  std::string err_;
+
+  int64_t voff(ValueId v) const { return m_.val_offset[v.v]; }
+  int64_t L(ValueId v) const { return m_.types[v.v].size(); }
+  ValueId in(const Op& op, int k) const { return m_.in(op, k); }
+  ValueId out(const Op& op, int k = 0) const { return m_.out(op, k); }
+  bool has_cell(ValueId v) const {
+    return v.v < fn_.val_to_adj_cell.size() &&
+           fn_.val_to_adj_cell[v.v] != kNone;
+  }
+  int64_t coff(ValueId v) const {
+    return fn_.adj_cell_offset[fn_.val_to_adj_cell[v.v]];
+  }
+  // Byte offset of the compensation cell of v's cell, or -1.
+  int64_t comp_off(ValueId v) const {
+    if (fn_.comp_cell.empty() || !has_cell(v)) return -1;
+    const uint32_t cell = fn_.val_to_adj_cell[v.v];
+    if (cell >= fn_.comp_cell.size() || fn_.comp_cell[cell] == kNone) return -1;
+    return fn_.adj_cell_offset[fn_.comp_cell[cell]] * 8;
+  }
+  bool fail(const std::string& why) {
+    if (err_.empty()) err_ = why;
+    return false;
+  }
+
+  // --- the builder ----------------------------------------------------------
+  mj::Builder* b_ = nullptr;
+  mj::Value F_, V_, A_;  // IrFrame*, vals, adj
+  mj::Block fail_blk_;
+  mj::Value outer_comp_;  // the caller's lp_comp
+  bool open_ = true;      // the current block has no terminator yet
+  mj::Builder& b() { return *b_; }
+  mj::Value cf(double x) { return b().cf64(x); }
+  mj::Value ci(int64_t x) { return b().ci64(x); }
+  mj::Value ci32(int32_t x) { return b().ci32(x); }
+  mj::Value ptr(const void* p) { return b().ci64((int64_t)(uintptr_t)p); }
+  // A fresh block, cold when it is a slow path (laid out after the hot code).
+  mj::Block block(const std::vector<mj::Type>& params = {}, bool cold = false);
+
+  // --- the environment ------------------------------------------------------
+  Env env_;
+  DeferInfo defer_;
+  std::vector<uint32_t> remaining_;  // per value: readers not yet emitted
+  bool deferrable(uint32_t v) const {
+    return v < defer_.ok.size() && defer_.ok[v];
+  }
+  bool needed(const Ent& e) const {
+    return !(e.val != kNone && deferrable(e.val) && remaining_[e.val] == 0);
+  }
+  void build_defer();
+  void walk_regions(const Function& f, std::vector<uint32_t>& order,
+                    std::vector<int64_t>& parent) const;
+  void defs_and_reads(const Function& f, const std::vector<uint32_t>& order,
+                      std::vector<int64_t>& def,
+                      std::vector<std::pair<uint32_t, uint32_t>>& reads) const;
+  bool within(const std::vector<int64_t>& parent, int64_t r,
+              int64_t outer) const;
+  void read_by(const Op& op);
+
+  mj::Type key_type(int64_t key) const {
+    return key == kKeyTapeTop || key == kKeyTapeCur || key == kKeyTapeBase
+               ? mj::Type::I64
+               : mj::Type::F64;
+  }
+  // The address and displacement of a key in memory.
+  mj::Value key_base(int64_t key) { return key >= 0 ? V_ : F_; }
+  int32_t key_disp(int64_t key) const;
+  mj::Value load_key(int64_t key);
+  void store_key(int64_t key, mj::Value v);
+
+  // Element k of v, from the environment or memory (a constant when v is
+  // a function constant).
+  mj::Value get(ValueId v, int64_t k = 0);
+  // The i32 that the interpreter's to_int gives for element k of v.
+  mj::Value geti(ValueId v, int64_t k = 0);
+  // Whether element k of v is known to be exactly an int (and which).
+  bool get_exact_int(ValueId v, int64_t k, mj::Value* i);
+  void put(ValueId v, int64_t k, mj::Value x, mj::Value iv = mj::Value{},
+           bool exact = false);
+  mj::Value getk(int64_t key);  // a frame field
+  void putk(int64_t key, mj::Value x);
+  // Stores what memory must hold before code that reads vals or the frame.
+  void flush();
+  void flush_range(int64_t lo, int64_t hi);
+  // Forgets keys whose memory code outside the environment changed.
+  void forget_range(int64_t lo, int64_t hi);
+  void forget_frame();  // lp, lp_comp and the tape fields
+  void forget_value(ValueId v) { forget_range(voff(v), voff(v) + L(v)); }
+  // Flushes and forgets everything (before code that may change any of it).
+  void spill_all();
+
+  // --- calls ----------------------------------------------------------------
+  // A helper that may read vals and the frame and write the frame: flushes
+  // first and forgets the frame fields after.
+  mj::Value call_helper(const void* fn, const mj::Sig& sig,
+                        const std::vector<mj::Value>& args);
+  // A function of doubles that never sees the frame.
+  mj::Value call_pure(const void* fn, const mj::Sig& sig,
+                      const std::vector<mj::Value>& args);
+  // Branches to the failure exit when rc is nonzero.
+  void check_rc(mj::Value rc);
+  void fallback(OpId oi, const Op& op, int depth, bool count = true);
+  std::map<std::string, int> fb_kinds_;
+
+  // --- control flow ---------------------------------------------------------
+  // Ends the current block with a branch to a new block that takes the
+  // environment's merge with `others` (each a block left open with its
+  // environment); the new block becomes current.
+  struct Arm {
+    mj::Block blk;
+    Env env;
+  };
+  void join(std::vector<Arm> arms);
+  // Slots and frame keys that a region writes (recursively), and the slots
+  // that it reads of values defined outside it.
+  struct RegionInfo {
+    std::unordered_set<int64_t> writes;
+    std::unordered_set<int64_t> reads_outside;
+    bool helper = false;  // it has ops that may call a helper
+  };
+  const RegionInfo& region_info(RegionId r);
+  std::unordered_map<uint32_t, RegionInfo> rinfo_;
+  void scan_region(RegionId r, RegionInfo& ri,
+                   std::unordered_set<uint32_t>& defined);
+  // A loop: the keys that become header parameters.
+  struct LoopState {
+    std::vector<int64_t> keys;
+    mj::Block head;
+  };
+  std::vector<int64_t> loop_keys(const std::vector<RegionId>& body,
+                                 const std::vector<int64_t>& must);
+  // Opens the header with params (extra first, then one per key, taking
+  // their entry values); the environment then maps keys to the params.
+  mj::Block loop_head(const std::vector<int64_t>& keys,
+                      const std::vector<mj::Type>& extra_t,
+                      const std::vector<mj::Value>& extra_v);
+  // The back edge's arguments for `keys` (dirty values from the
+  // environment; the rest from memory), after storing what dies here.
+  std::vector<mj::Value> back_args(const std::vector<int64_t>& keys);
+
+  // Each enclosing plain For loop variable: its value, its counter (i64)
+  // and, with constant bounds, the range [lo, hi] that the counter takes.
+  struct LoopIv {
+    uint32_t v;
+    mj::Value ctr;
+    bool known;
+    int64_t lo, hi;
+  };
+  std::vector<LoopIv> loop_ivs_;
+  int depth_ = 0;
+
+  // --- the walker -----------------------------------------------------------
+  void emit_region(RegionId r, OpId* yield, int depth);
+  void emit_op(OpId oi, const Op& op, int depth);
+  bool lower(OpId oi, const Op& op, int depth);
+  bool lower_vec(OpId oi, const Op& op, int depth);        // _vec.cpp
+  bool lower_block_for(OpId oi, const Op& op, int depth);  // _block.cpp
+
+  static constexpr int64_t kMaxUnroll = 16;
+  int64_t elementwise_len(const Op& op) const;
+  bool all_scalar(const Op& op) const;
+  mj::Value el(ValueId v, int64_t k) { return get(v, L(v) == 1 ? 0 : k); }
+
+  bool lower_unary(const Op& op);
+  bool lower_binary(const Op& op);
+  bool lower_extract(OpId oi, const Op& op, int depth);
+  bool lower_check_index(OpId oi, const Op& op, int depth);
+  bool lower_insert(OpId oi, const Op& op, int depth);
+  bool lower_adj_accum(const Op& op);
+  bool lower_adj_fold_binary(const Op& op);
+  bool lower_adj_fold_fma(const Op& op);
+  bool lower_adj_indexed(OpId oi, const Op& op, int depth);
+  bool lower_push_f64(const Op& op);
+  bool lower_pop_f64(OpId oi, const Op& op, int depth);
+  bool lower_kernel(OpId oi, const Op& op);
+  bool lower_if(const Op& op, int depth);
+  bool lower_cold_if(const Op& op, int depth);
+  bool lower_for(OpId oi, const Op& op, int depth);
+  void plain_loop(const Op& op, int depth, mj::Value from, mj::Value end);
+  bool lower_while(const Op& op, int depth);
+
+  // Index checks. A checked index of scalar v into `size` elements: the
+  // i64 index, after a branch to `slow` when the interpreter's
+  // checked_index would throw.
+  mj::Value index_of(ValueId v, int64_t size, mj::Block slow);
+  // The counter of loop variable v when every value it takes indexes
+  // `size` elements; else an invalid value.
+  mj::Value iv_in_range(ValueId v, int64_t size) const;
+  int64_t const_index(ValueId v, int64_t size) const;
+  bool small_iconst(ValueId v, int64_t* c) const;
+  // Branches to a new cold block when `bad` (i32) is nonzero; returns it.
+  // The hot path continues in a new current block.
+  mj::Block branch_cold(mj::Value bad);
+  // Emits the fast path; a slow path runs the op through the interpreter,
+  // which raises the op's error (or, should it succeed, writes the op's
+  // outputs, which the join then reads back).
+  void with_slow_path(OpId oi, const Op& op, int depth,
+                      const std::function<void(mj::Block slow)>& fast);
+
+  // Compensated addition (fold_add in stanlir_block_prog.hpp): returns the
+  // new (c, e) for c + x.
+  void fold_add(mj::Value& c, mj::Value& e, mj::Value x);
+  // Adjoint cells (memory only; the adjoint array is not in the env).
+  mj::Value adj_addr(int64_t byte_off);
+  mj::Value load_adj(int64_t byte_off);
+  void store_adj(int64_t byte_off, mj::Value x);
+  void acc_adj(int64_t byte_off, mj::Value x, bool overwrite, bool neg);
+  // fold_add into the adjoint of `cell` and its compensation cell, if any.
+  void fold_cell_x(ValueId cell, mj::Value x);
+  // The value that an adjoint op last stored to a cell (byte offset off),
+  // so that a read of the cell by the next op takes it instead of loading.
+  struct LastAdj {
+    int64_t off = -1;
+    mj::Value v;
+    uint64_t seq = 0;
+    uint32_t blk = kNone;
+  } last_adj_;
+  uint64_t op_seq_ = 0;
+
+  // Kernel contexts.
+  void emit_fill_ctxs();
+  uint32_t op_ctx(OpId oi);
+  uint32_t kernel_ops_total();
+  void set_src(KernelSlot& k, int q, ValueId v);
+  std::vector<uint32_t> op_ctx_;
+  uint32_t n_op_ctxs_ = 0;
+  CtxFill* fill_ = nullptr;
+
+  // Copies values src -> dst (memcpy order), skipping identical slots.
+  void copy_values(const ValueId* src, const ValueId* dst, size_t n);
+  bool sequential_ok(const ValueId* src, const ValueId* dst, size_t n) const;
+  bool arm_fails(RegionId r) const;
+  bool arm_empty(RegionId r) const;
+  bool cold_if_shape(const Op& op) const;
+  bool region_has_loop(RegionId r) const;
+  // The i32 truth of scalar v: a Cmp's own result when known, else v != 0.
+  mj::Value truth(ValueId v);
+  // a*b + c as the VM computes a contracted multiply-add (contracted_fma):
+  // one rounding where the host fuses, two where it cannot.
+  mj::Value contracted(mj::Value a, mj::Value b, mj::Value c);
+
+  // Developer switches (debug_env).
+  int64_t native_limit_ = -1, native_count_ = 0;
+  bool no_block_ = false, list_ops_ = false, why_ = false;
+  bool count_fb_ = false;
+};
+
+}  // namespace cppjit
+}  // namespace ir
+}  // namespace stanli
+
+#endif  // STANLI_JIT_MICROJIT_EMIT_HPP

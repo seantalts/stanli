@@ -28,6 +28,9 @@ struct CompileOptions {
   // its register order and ignores hints at random (slower code that
   // reaches every operand-aliasing and spill path).
   uint64_t regalloc_stress = 0;
+  // Testing aid: emit every conditional branch in the long form that
+  // functions over 1 MB of a64 code need.
+  bool far_branches = false;
 };
 
 struct CompileTimes {  // microseconds per phase (filled when non-null)

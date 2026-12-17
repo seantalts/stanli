@@ -393,8 +393,9 @@ ctest --test-dir build -L debug_switches
 ```
 
 `STANLI_VERIFY_IR`, `STANLI_NO_INTERPRETER`, `STANLI_NO_FUSED_DENSITY`, and
-the four `STANLI_*JIT*` variables are always compiled in and work in every
-build.
+the `STANLI_JIT_FORCE`, `STANLI_JIT_SYNC`, `STANLI_JIT_STATS`,
+`STANLI_DISABLE_JIT` and `STANLI_CPP_JIT` variables are always compiled in and
+work in every build.
 
 ## Debugging, inspection, and profiling
 
@@ -431,6 +432,22 @@ build.
   ```
 - **MIR dumps (`STANLI_DUMP_PASSES=<dir>|-`)**: writes the input portable MIR
   (`mir.txt`, or to stdout with `-`).
+- **The C++ JIT frontend (`STANLI_CPP_JIT=1`)**: lowers StanLIR through
+  [`libs/microjit`](../libs/microjit) instead of Cranelift, from
+  `runtime/src/jit_microjit*.cpp`. It must give the VM's results bit for bit,
+  so check it with `STANLI_CPP_JIT=1` on `test_jit_bits` (ctest
+  `test_jit_bits_cpp_jit`) and `verify_refs.py`. With developer switches on:
+  `STANLI_CPP_JIT_TARGET=avx2|sse41|sse2` picks the x86-64 tier (default: the
+  best that the CPU has); `STANLI_CPP_JIT_WHY=1` prints each op that falls
+  back to the interpreter and the plan of each block program;
+  `STANLI_CPP_JIT_COUNT=1` counts the calls of each fallback at run time and
+  prints the counts when the code is freed; `STANLI_CPP_JIT_LIST=1` lists every
+  op and marks the ones that it lowers natively; `STANLI_CPP_JIT_DUMP_IR=1`
+  prints the microjit IR, and `STANLI_CPP_JIT_DUMP_CODE=<path>` writes the
+  machine code of entry n to `<path>.<n>` (for `llvm-objdump -D -b binary`);
+  `STANLI_CPP_JIT_NO_BLOCK=1` keeps block-eligible loops as ordinary loops;
+  and `STANLI_CPP_JIT_NATIVE_LIMIT=<n>` lowers only the first n ops natively
+  and leaves the rest to the interpreter, for bisecting a mismatch.
 
 ## Testing and verification
 

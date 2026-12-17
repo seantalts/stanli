@@ -91,6 +91,7 @@ class A64Emitter final : public Emitter {
           saves_.push_back({cls, r, -8 * (int32_t)(saves_.size() + 1)});
     frame_ = (outgoing + al_->frame_bytes + 8 * (int32_t)saves_.size() + 15) /
              16 * 16;
+    if (frame_ >= 1 << 24) as_.fail("frame too large");
     int32_t rest = frame_;
     if (frame_ >= 4096) {
       // Lower sp a page at a time and touch each page, so that a large
@@ -117,6 +118,9 @@ class A64Emitter final : public Emitter {
   }
   int32_t incoming_base() const override { return 16; }
 
+  void set_far_branches() override { as_.far = true; }
+  bool needs_far_branches() const override { return as_.far_needed; }
+
   int label() override { return as_.label(); }
   void bind(int l) override { as_.bind(l); }
   void jump(int l) override { as_.b(l); }
@@ -127,11 +131,38 @@ class A64Emitter final : public Emitter {
     else
       as_.cbz(false, r, l);
   }
+  bool can_branch_cmp(uint32_t id) const override {
+    const Type st = I(I(id).a).type;
+    return st == Type::I32 || st == Type::I64 || st == Type::F64;
+  }
+  void branch_cmp(uint32_t id, bool t, int l) override {
+    const Inst& in = I(id);
+    const Type st = I(in.a).type;
+    a64::Cond cc;
+    if (st == Type::F64) {
+      as_.fcmp(F(in.a, 0), F(in.b, 1));
+      cc = fp_cond((Cond)in.aux);
+    } else {
+      int_cmp(in);
+      cc = int_cond((Cond)in.aux);
+    }
+    // Inverting the low bit negates the condition, unordered included.
+    as_.bcond(t ? cc : (a64::Cond)(cc ^ 1u), l);
+  }
   void call(const void* f) override {
     as_.mov_imm(16, (uint64_t)(uintptr_t)f);
     as_.blr(16);
   }
   void move(Loc d, Loc s, int cls, int bytes) override {
+    if (s.kind == Loc::Imm) {  // regalloc: only into a register
+      const uint64_t bits = fn_->const_bits((uint32_t)s.off);
+      if (d.kind != Loc::Reg) return as_.fail("constant moved to memory");
+      if (cls)
+        fconst(d.reg, bits);
+      else
+        as_.mov_imm(d.reg, bits);
+      return;
+    }
     if (d.kind == Loc::Reg && s.kind == Loc::Reg) {
       if (cls)
         as_.vmov(d.reg, s.reg);
@@ -175,8 +206,20 @@ class A64Emitter final : public Emitter {
   int vb(uint32_t v) const { return value_bytes(I(v).type, ri_); }
 
   void mem(int sz, bool load, int t, int n, int64_t off) {
-    if (!as_.mem_imm(sz, load, t, n, off))
+    if (as_.mem_imm(sz, load, t, n, off)) return;
+    // A slot beyond the immediate range of sp. Every scratch register may
+    // hold an operand here, so borrow x29: point it at the 4 KB page of
+    // the slot, access the slot, then set x29 back to sp + frame_.
+    if (n != SP || off < 0 || off >= (int64_t)1 << 24) {
       as_.fail("frame offset out of range (frame too large)");
+      return;
+    }
+    as_.add_imm(true, 29, SP, (uint32_t)(off & ~(int64_t)0xFFF));
+    as_.mem_imm(sz, load, t, 29, off & 0xFFF);
+    const uint32_t hi = (uint32_t)frame_ & ~0xFFFu,
+                   lo = (uint32_t)frame_ & 0xFFFu;
+    as_.add_imm(true, 29, SP, hi);
+    if (lo) as_.add_imm(true, 29, 29, lo);
   }
   // Operand v in a register: its own, or scratch k after a reload.
   int G(uint32_t v, int k) {
@@ -200,6 +243,16 @@ class A64Emitter final : public Emitter {
       move(L(v), Loc::r(r), reg_class(I(v).type), vb(v));
   }
   void fconst(int d, uint64_t bits);
+  // Sets the flags as cmp of the integer operands a and b.
+  void int_cmp(const Inst& in) {
+    const bool x = I(in.a).type == Type::I64;
+    int64_t k;
+    if (!imm_b(*fn_, in, ri_, &k)) return as_.cmp(x, G(in.a, 0), G(in.b, 1));
+    if (k >= 0)
+      as_.cmp_imm(x, G(in.a, 0), (uint32_t)k);
+    else
+      as_.cmn_imm(x, G(in.a, 0), (uint32_t)-k);
+  }
 };
 
 void A64Emitter::fconst(int d, uint64_t bits) {
@@ -241,6 +294,31 @@ void A64Emitter::inst(uint32_t id) {
     case Op::Shl:
     case Op::Lshr:
     case Op::Ashr: {
+      int64_t k;
+      if ((t == Type::I32 || t == Type::I64) && imm_b(*fn_, in, ri_, &k)) {
+        const int a = G(in.a, 0), d = D(id, 0);
+        const uint32_t u = (uint32_t)(k < 0 ? -k : k);
+        switch (in.op) {
+          case Op::Add:
+            k < 0 ? (void)as_.sub_imm(x, d, a, u)
+                  : (void)as_.add_imm(x, d, a, u);
+            break;
+          case Op::Sub:
+            k < 0 ? (void)as_.add_imm(x, d, a, u)
+                  : (void)as_.sub_imm(x, d, a, u);
+            break;
+          case Op::Shl:
+            as_.lsl_imm(x, d, a, u);
+            break;
+          case Op::Lshr:
+            as_.lsr_imm(x, d, a, u);
+            break;
+          default:
+            as_.asr_imm(x, d, a, u);
+            break;
+        }
+        return W(id, d);
+      }
       if (t == Type::I32 || t == Type::I64) {
         const int a = G(in.a, 0), b = G(in.b, 1), d = D(id, 0);
         switch (in.op) {
@@ -411,8 +489,8 @@ void A64Emitter::inst(uint32_t id) {
       const Type st = I(in.a).type;
       const Cond c = (Cond)in.aux;
       if (st == Type::I32 || st == Type::I64) {
-        const int a = G(in.a, 0), b = G(in.b, 1), d = D(id, 0);
-        as_.cmp(st == Type::I64, a, b);
+        int_cmp(in);
+        const int d = D(id, 0);
         as_.cset(d, int_cond(c));
         return W(id, d);
       }

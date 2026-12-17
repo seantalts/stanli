@@ -287,6 +287,10 @@ class Asm {
     b8(0x99);
   }
   // ext: 4 shl, 5 shr, 7 sar.
+  void shift_ri(int ext, bool w, int d, uint8_t s) {
+    legacy(0, 0, w, 0xC1, ext, d, nullptr, 0);
+    b8(s);
+  }
   void shift_cl(int ext, bool w, int d) {
     legacy(0, 0, w, 0xD3, ext, d, nullptr, 0);
   }

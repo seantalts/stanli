@@ -71,6 +71,34 @@ class X64Emitter final : public Emitter {
     as_.test_rr(false, r, r);
     as_.jcc(nz ? CC_NE : CC_E, l);
   }
+  // F64 Eq and Ne read two flags (ZF and PF), so they keep setcc.
+  bool can_branch_cmp(uint32_t id) const override {
+    const Type st = I(I(id).a).type;
+    if (st == Type::I32 || st == Type::I64) return true;
+    const Cond c = (Cond)I(id).aux;
+    return st == Type::F64 && c != Cond::Eq && c != Cond::Ne;
+  }
+  void branch_cmp(uint32_t id, bool t, int l) override {
+    const Inst& in = I(id);
+    const Type st = I(in.a).type;
+    const Cond c = (Cond)in.aux;
+    CC cc;
+    if (st == Type::F64) {
+      // As the Cmp lowering: ucomisd, with a < b as b > a.
+      const int a = F(in.a, 0), b = F(in.b, 1);
+      const bool swap = c == Cond::Lt || c == Cond::Le;
+      as_.sse(P_66, M_0F, 0x2E, swap ? b : a, -1, swap ? a : b, nullptr);
+      cc = c == Cond::Lt || c == Cond::Gt   ? CC_A
+           : c == Cond::Le || c == Cond::Ge ? CC_AE
+           : c == Cond::Ord                 ? CC_NP
+                                            : CC_P;
+    } else {
+      int_cmp(in);
+      cc = int_cc(c);
+    }
+    // Inverting the low bit negates the condition code.
+    as_.jcc(t ? cc : (CC)(cc ^ 1u), l);
+  }
   void call(const void* f) override {
     // The callee may use legacy SSE encodings: clear the upper halves.
     if (t_.vex) as_.vzeroupper();
@@ -78,6 +106,18 @@ class X64Emitter final : public Emitter {
     as_.call_r(RAX);
   }
   void move(Loc d, Loc s, int cls, int bytes) override {
+    if (s.kind == Loc::Imm) {  // regalloc: only into a register
+      const uint32_t v = (uint32_t)s.off;
+      const uint64_t bits = fn_->const_bits(v);
+      if (d.kind != Loc::Reg) return as_.fail("constant moved to memory");
+      if (cls == 0)  // mov, not xor: flags may be live here
+        as_.mov_ri(d.reg, I(v).type == Type::I32 ? (uint32_t)bits : bits);
+      else if (bits == 0)
+        as_.sse(P_66, M_0F, 0x57, d.reg, d.reg, d.reg, nullptr);  // xorpd
+      else
+        as_.movsd_load(d.reg, as_.lit(as_.splat_literal(bits)));
+      return;
+    }
     if (d.kind == Loc::Reg && s.kind == Loc::Reg) {
       if (cls)
         as_.movapd(d.reg, s.reg, wide_);
@@ -168,6 +208,15 @@ class X64Emitter final : public Emitter {
   void W(uint32_t v, int r) {
     if (L(v).kind == Loc::Sp)
       move(L(v), Loc::r(r), reg_class(I(v).type), vb(v));
+  }
+  // Sets the flags as cmp of the integer operands a and b.
+  void int_cmp(const Inst& in) {
+    const bool w = I(in.a).type == Type::I64;
+    int64_t k;
+    if (imm_b(*fn_, in, ri_, &k))
+      as_.alu_ri(CMP, w, G(in.a, 0), (int32_t)k);
+    else
+      as_.alu_rr(CMP, w, G(in.a, 0), G(in.b, 1));
   }
   void setcc(CC cc, int d) {
     as_.setcc(cc, d);
@@ -366,14 +415,29 @@ void X64Emitter::int_binop(uint32_t id, const Inst& in) {
     case Op::Shl:
     case Op::Lshr:
     case Op::Ashr: {
+      const int ext = in.op == Op::Shl ? 4 : in.op == Op::Lshr ? 5 : 7;
+      int64_t k;
+      if (imm_b(*fn_, in, ri_, &k)) {
+        const int d = D(id, 0);
+        gload(d, in.a);
+        as_.shift_ri(ext, w, d, (uint8_t)k);
+        return W(id, d);
+      }
       gload(RCX, in.b);  // first: d may alias b
       const int d = D(id, 0);
       gload(d, in.a);
-      as_.shift_cl(in.op == Op::Shl ? 4 : in.op == Op::Lshr ? 5 : 7, w, d);
+      as_.shift_cl(ext, w, d);
       return W(id, d);
     }
     default:
       break;
+  }
+  int64_t k;
+  if ((in.op == Op::Add || in.op == Op::Sub) && imm_b(*fn_, in, ri_, &k)) {
+    const int d = D(id, 0);
+    gload(d, in.a);
+    as_.alu_ri(in.op == Op::Add ? ADD : SUB, w, d, (int32_t)k);
+    return W(id, d);
   }
   const int b = G(in.b, 1), d = D(id, 0);
   const int ra = L(in.a).kind == Loc::Reg ? L(in.a).reg : -1;
@@ -559,8 +623,8 @@ void X64Emitter::inst(uint32_t id) {
       const Type st = I(in.a).type;
       const Cond c = (Cond)in.aux;
       if (st == Type::I32 || st == Type::I64) {
-        const int a = G(in.a, 0), b = G(in.b, 1), d = D(id, 0);
-        as_.alu_rr(CMP, st == Type::I64, a, b);
+        int_cmp(in);
+        const int d = D(id, 0);
         setcc(int_cc(c), d);
         return W(id, d);
       }

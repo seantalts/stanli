@@ -714,6 +714,240 @@ void test_pressure_loops() {
   });
 }
 
+// Cold blocks: slow paths that rejoin the hot code, inside a loop and with
+// many values live across them, a cold block that only cold blocks reach,
+// and a cold exit. They are laid out after the hot code, with their
+// allocation next to the block that branches to them.
+void test_cold_blocks() {
+  for (int W : {2, 4})
+    check_ms(
+        "cold slow paths W=" + std::to_string(W),
+        [](Builder& b, bool ms) {
+          std::vector<Value> live;
+          for (int i = 0; i < 20; ++i) live.push_back(ld(b, Type::F64, i));
+          Value vv = ld(b, Type::F64V, 1);
+          Block head = b.block({Type::I64, Type::F64}), body = b.block(),
+                slow = b.block(), slow2 = b.block(),
+                join = b.block({Type::F64}), done = b.block();
+          b.set_cold(slow);
+          b.br(head, {b.ci64(0), b.cf64(0)});
+          b.set_block(head);
+          Value k = b.param(head, 0), acc = b.param(head, 1);
+          b.br_cond(b.cmp(Cond::Lt, k, b.ci64(6)), body, {}, done, {});
+          b.set_block(body);
+          Value x = b.load_idx(Type::F64, b.arg(0), k, 3);
+          // Slow when x < 0: a helper call that clobbers every caller-saved
+          // register, then (only cold blocks reach slow2) one more.
+          b.br_cond(b.cmp(Cond::Lt, x, b.cf64(0)), slow, {}, join,
+                    {b.mul(x, live[(size_t)(0)])});
+          b.set_block(slow);
+          Value c = call_h(b, ms, 7, {x});
+          b.br(slow2);
+          b.set_block(slow2);
+          b.br(join, {b.add(c, call_h(b, ms, 0, {x, live[1]}))});
+          b.set_block(join);
+          Value t = b.add(acc, b.param(join, 0));
+          b.br(head, {b.add(k, b.ci64(1)), t});
+          b.set_block(done);
+          Value s = acc;
+          for (Value v : live) s = b.add(s, v);
+          st(b, s, 0);
+          st(b, b.add(vv, b.splat(acc)), 1);
+          b.ret();
+        },
+        Type::Void, W);
+  check("cold return", [](Builder& b) {
+    Block bad = b.block(), ok = b.block();
+    b.set_cold(bad);
+    Value x = ld(b, Type::F64, 3);
+    b.br_cond(b.cmp(Cond::Gt, x, b.cf64(0)), bad, {}, ok, {});
+    b.set_block(bad);
+    st(b, b.sqrt(x), 0);
+    b.ret();
+    b.set_block(ok);
+    st(b, b.neg(x), 0);
+    b.ret();
+  });
+}
+
+// A compare that only a conditional branch reads becomes a compare and a
+// branch: every condition on f64 (NaN among the inputs) and integers,
+// branching on true and on false (the block layouts differ).
+void test_branch_on_compare() {
+  const Cond fconds[] = {Cond::Eq, Cond::Ne, Cond::Lt,  Cond::Le,
+                         Cond::Gt, Cond::Ge, Cond::Ord, Cond::Uno};
+  const Cond iconds[] = {Cond::Eq, Cond::Ne,  Cond::Lt,  Cond::Le,  Cond::Gt,
+                         Cond::Ge, Cond::Ult, Cond::Ule, Cond::Ugt, Cond::Uge};
+  for (Type t : {Type::F64, Type::I32, Type::I64}) {
+    const Cond* cs = t == Type::F64 ? fconds : iconds;
+    const int nc = t == Type::F64 ? 8 : 10;
+    for (int k = 0; k < nc; ++k)
+      for (bool yes_first : {true, false})
+        check(std::string("branch on ") + cond_name(cs[k]) + " " +
+                  type_name(t) + (yes_first ? " yes-first" : " no-first"),
+              [&, k, yes_first, t](Builder& b) {
+                // f64 slot 11 is NaN; pairs 4 and 5 compare a slot with
+                // itself.
+                const int xs[] = {1, 11, 8, 15, 22, 11};
+                const int ys[] = {2, 7, 11, 17, 22, 11};
+                for (int pair = 0; pair < 6; ++pair) {
+                  const Value x = ld(b, t, xs[pair]);
+                  const Value y = ld(b, t, ys[pair]);
+                  Block yes, no;
+                  if (yes_first) {
+                    yes = b.block();
+                    no = b.block();
+                  } else {
+                    no = b.block();
+                    yes = b.block();
+                  }
+                  const Block join = b.block({Type::F64});
+                  b.br_cond(b.cmp(cs[k], x, y), yes, {}, no, {});
+                  b.set_block(yes);
+                  b.br(join, {b.cf64(1.0)});
+                  b.set_block(no);
+                  b.br(join, {b.cf64(2.0)});
+                  b.set_block(join);
+                  st(b, b.param(join, 0), pair);
+                }
+                b.ret();
+              });
+  }
+}
+
+// Integer operands that the emitters encode as immediates, at the edges
+// of each form's range, next to values just past them.
+void test_const_operands() {
+  const int64_t ks[] = {0,
+                        1,
+                        -1,
+                        7,
+                        4095,
+                        -4095,
+                        4096,
+                        -4096,
+                        65536,
+                        INT32_MAX,
+                        INT32_MIN,
+                        (int64_t)1 << 40,
+                        -((int64_t)1 << 40)};
+  for (Type t : {Type::I32, Type::I64}) {
+    const int w = t == Type::I64 ? 64 : 32;
+    auto c = [&](Builder& b, int64_t k) {
+      return t == Type::I64 ? b.ci64(k) : b.ci32((int32_t)k);
+    };
+    check(std::string("add/sub const ") + type_name(t), [&](Builder& b) {
+      int o = 0;
+      for (int64_t k : ks) {
+        st(b, b.add(ld(b, t, o), c(b, k)), o);
+        st(b, b.sub(ld(b, t, o + 1), c(b, k)), o + 1);
+        o += 2;
+      }
+      b.ret();
+    });
+    check(std::string("shift const ") + type_name(t), [&](Builder& b) {
+      int o = 0;
+      for (int k : {0, 1, 5, 31, w - 1}) {
+        st(b, b.shl(ld(b, t, o), c(b, k)), o);
+        st(b, b.lshr(ld(b, t, o + 1), c(b, k)), o + 1);
+        st(b, b.ashr(ld(b, t, o + 2), c(b, k)), o + 2);
+        o += 3;
+      }
+      b.ret();
+    });
+    // Inputs (kSpecialI slots) equal to, or next to, the constants below.
+    const int xs[] = {0, 1, 2, 4, 10, 11, 12, 15, 16, 19, 20};
+    const int64_t kc[] = {0, 1, -1, 7, 4095, -4095, INT32_MAX, INT32_MIN};
+    const Cond cs[] = {Cond::Eq, Cond::Ne,  Cond::Lt,  Cond::Le,  Cond::Gt,
+                       Cond::Ge, Cond::Ult, Cond::Ule, Cond::Ugt, Cond::Uge};
+    for (Cond cc : cs)
+      for (bool branch : {false, true})
+        check(std::string("cmp const ") + cond_name(cc) + " " + type_name(t) +
+                  (branch ? " branch" : ""),
+              [&](Builder& b) {
+                int o = 0;
+                for (int64_t k : kc)
+                  for (int i : xs) {
+                    const Value x = ld(b, t, i);
+                    if (!branch) {
+                      st(b, b.cmp(cc, x, c(b, k)), o++);
+                      continue;
+                    }
+                    const Block yes = b.block(), no = b.block();
+                    const Block join = b.block({Type::I32});
+                    b.br_cond(b.cmp(cc, x, c(b, k)), yes, {}, no, {});
+                    b.set_block(yes);
+                    b.br(join, {b.ci32(1)});
+                    b.set_block(no);
+                    b.br(join, {b.ci32(2)});
+                    b.set_block(join);
+                    st(b, b.param(join, 0), o++);
+                  }
+                b.ret();
+              });
+  }
+}
+
+// A conditional branch over more than 1 MB of code: a64 emits the function
+// again with far branches. The second compare has two uses, so it is not
+// fused into its branch.
+void test_far_branches() {
+  for (bool fused : {true, false})
+    check(std::string("branch over 1 MB") + (fused ? " fused" : ""),
+          [fused](Builder& b) {
+            for (int pair = 0; pair < 2; ++pair) {
+              const Value c = b.cmp(Cond::Lt, ld(b, Type::F64, 1 + pair * 10),
+                                    ld(b, Type::F64, 2));
+              const Block no = b.block(), yes = b.block();
+              const Block join = b.block({Type::F64});
+              b.br_cond(c, yes, {}, no, {});
+              b.set_block(no);
+              Value acc = ld(b, Type::F64, 0);
+              for (int i = 0; i < 300000; ++i)
+                acc = b.add(acc, ld(b, Type::F64, i));
+              b.br(join, {acc});
+              b.set_block(yes);
+              const Value one = b.cf64(1.0);
+              b.br(join, {fused ? one : b.add(one, b.select(c, one, one))});
+              b.set_block(join);
+              st(b, b.param(join, 0), pair);
+            }
+            b.ret();
+          });
+}
+
+// Hot calls in a loop with many values live across them and used only
+// after the loop: the allocator may keep such values in their stack slots
+// rather than save them around every call.
+void test_hot_calls() {
+  for (int W : {2, 4})
+    check_ms(
+        "hot calls, long-lived values W=" + std::to_string(W),
+        [](Builder& b, bool ms) {
+          std::vector<Value> live;
+          for (int i = 0; i < 24; ++i) live.push_back(ld(b, Type::F64, i));
+          Value vv = ld(b, Type::F64V, 1);
+          Block head = b.block({Type::I64, Type::F64}), body = b.block(),
+                done = b.block();
+          b.br(head, {b.ci64(0), b.cf64(0)});
+          b.set_block(head);
+          Value k = b.param(head, 0), acc = b.param(head, 1);
+          b.br_cond(b.cmp(Cond::Lt, k, b.ci64(5)), body, {}, done, {});
+          b.set_block(body);
+          Value x = b.load_idx(Type::F64, b.arg(0), k, 3);
+          Value c = call_h(b, ms, 7, {x});
+          Value d = call_h(b, ms, 0, {c, live[2]});
+          b.br(head, {b.add(k, b.ci64(1)), b.add(acc, d)});
+          b.set_block(done);
+          Value s = acc;
+          for (Value v : live) s = b.add(s, v);
+          st(b, s, 0);
+          st(b, b.add(vv, b.splat(acc)), 1);
+          b.ret();
+        },
+        Type::Void, W);
+}
+
 void test_wide_args() {
   Rng r(5);
   const std::vector<uint64_t> extra = wide_args(r);
@@ -754,6 +988,25 @@ void test_large_frames() {
       st(b, s, 0);
       b.ret();
     });
+  // About 48 KB of spill slots, live all at once: spill offsets pass the
+  // 32 KB reach of an a64 load or store immediate.
+  check("spill slots beyond 32 KB", [](Builder& b) {
+    std::vector<Value> f, n, v;
+    for (int i = 0; i < 3000; ++i)
+      f.push_back(b.mul(ld(b, Type::F64, i), ld(b, Type::F64, i + 7)));
+    for (int i = 0; i < 1500; ++i)
+      n.push_back(b.add(ld(b, Type::I64, i), ld(b, Type::I64, i + 3)));
+    for (int i = 0; i < 800; ++i)
+      v.push_back(b.mul(ld(b, Type::F64V, i), ld(b, Type::F64V, i + 5)));
+    Value s = f.back(), k = n.back(), w = v.back();
+    for (size_t i = f.size() - 1; i-- > 0;) s = b.add(s, f[i]);
+    for (size_t i = n.size() - 1; i-- > 0;) k = b.add(k, n[i]);
+    for (size_t i = v.size() - 1; i-- > 0;) w = b.add(w, v[i]);
+    st(b, s, 0);
+    st(b, k, 1);
+    st(b, w, 2);
+    b.ret();
+  });
 }
 
 // Decodes the Win64 UNWIND_INFO of c and checks each code against the
@@ -937,6 +1190,45 @@ void test_verify_dump() {
     st(b, x, 0);
     b.ret();
   });
+  rejects("a use in the sibling arm of its definition", [](Builder& b) {
+    Block t = b.block(), f = b.block(), j = b.block();
+    b.br_cond(ld(b, Type::I32, 0), t, {}, f, {});
+    b.set_block(t);
+    Value x = ld(b, Type::I64, 1);
+    b.br(j);
+    b.set_block(f);
+    st(b, x, 0);
+    b.br(j);
+    b.set_block(j);
+    b.ret();
+  });
+  // A long chain of diamonds: values from the entry and from each join
+  // dominate everything after them; an arm's value does not reach past its
+  // join.
+  const auto diamonds = [](Builder& b, bool leak) {
+    Value base = ld(b, Type::I64, 0), arm_val;
+    for (int k = 0; k < 2000; ++k) {
+      Block t = b.block(), f = b.block(), j = b.block();
+      b.br_cond(ld(b, Type::I32, 1), t, {}, f, {});
+      b.set_block(t);
+      if (k == 7) arm_val = ld(b, Type::I64, 1);
+      b.br(j);
+      b.set_block(f);
+      b.br(j);
+      b.set_block(j);
+    }
+    st(b, leak ? arm_val : base, 0);
+    b.ret();
+  };
+  rejects("a use of an arm's value 1993 joins later",
+          [&](Builder& b) { diamonds(b, true); });
+  {
+    Function fn;
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    diamonds(b, false);
+    std::string err;
+    expect(verify(fn, &err), "verify accepts 2000 diamonds: " + err);
+  }
   rejects("an over-aligned alloca", [](Builder& b) {
     st(b, b.alloca_(64, 32), 0);
     b.ret();
@@ -1052,12 +1344,106 @@ void test_wrapped_address() {
   });
 }
 
+// A value that only flows around a loop into block parameters that nothing
+// reads is dead, with its parameters: the optimizer drops them, and the
+// loop keeps its result. Both edges of a BrCond into one block and a
+// parameter fed by another dead parameter are covered.
+void test_dead_params() {
+  const auto body = [](Builder& b) {
+    // for i in 0..5: acc += in[i]; dead = dead * 3.0 + i; dead2 = dead
+    Block loop = b.block({Type::I64, Type::F64, Type::F64, Type::F64}),
+          step = b.block({Type::F64, Type::F64}), done = b.block();
+    b.br(loop, {b.ci64(0), b.cf64(0), ld(b, Type::F64, 7), b.cf64(0)});
+    b.set_block(loop);
+    Value i = b.param(loop, 0), acc = b.param(loop, 1), dead = b.param(loop, 2);
+    Value acc2 = b.add(acc, b.load_idx(Type::F64, b.arg(0), i, 3));
+    Value dead2 = b.add(b.mul(dead, b.cf64(3.0)), b.i64_to_f64(i));
+    Value odd = b.cmp(Cond::Ne, b.band(i, b.ci64(1)), b.ci64(0));
+    b.br_cond(odd, step, {acc2, dead2}, step, {acc2, dead});
+    b.set_block(step);
+    Value i2 = b.add(i, b.ci64(1));
+    b.br_cond(b.cmp(Cond::Lt, i2, b.ci64(5)), loop,
+              {i2, b.param(step, 0), b.param(step, 1), b.param(step, 1)}, done,
+              {});
+    b.set_block(done);
+    st(b, acc2, 0);
+    b.ret();
+  };
+  check("dead loop parameters", body);
+  Function fn;
+  {
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    body(b);
+  }
+  optimize(fn);
+  std::string err;
+  expect(verify(fn, &err), "dead loop parameters verify: " + err);
+  size_t params = 0;
+  for (size_t k = 1; k < fn.blocks.size(); ++k)
+    params += fn.blocks[k].params.size();
+  // i and acc; step's first parameter is acc2 on both edges.
+  expect(params == 2, "dead loop parameters: " + std::to_string(params) +
+                          " parameters left, want 2");
+}
+
+// Store-to-load forwarding across blocks: a block with one incoming edge
+// reads what its predecessor stored, and a loop header (two edges) does
+// not take the value stored before the loop, since the back edge stores
+// another.
+void test_forward_across_blocks() {
+  const auto one_edge = [](Builder& b) {
+    Value p = b.alloca_(16);
+    b.store(ld(b, Type::F64, 3), p, 0);
+    Block next = b.block(), other = b.block();
+    b.br_cond(b.cmp(Cond::Lt, ld(b, Type::I64, 0), b.ci64(0)), next, {}, other,
+              {});
+    b.set_block(next);
+    st(b, b.load(Type::F64, p, 0), 0);
+    b.ret();
+    b.set_block(other);
+    st(b, b.load(Type::F64, p, 0), 1);
+    b.ret();
+  };
+  check("forward a store into a block with one edge", one_edge);
+  check("forward around a loop", [](Builder& b) {
+    // p[0] = in[3]; for i in 0..4: out[i] = p[0]; p[0] = p[0] * 2 + i
+    Value p = b.alloca_(16);
+    b.store(ld(b, Type::F64, 3), p, 0);
+    Block loop = b.block({Type::I64}), done = b.block();
+    b.br(loop, {b.ci64(0)});
+    b.set_block(loop);
+    Value i = b.param(loop, 0);
+    Value x = b.load(Type::F64, p, 0);
+    b.store(x, b.add(b.arg(1), b.shl(i, b.ci64(3))));
+    b.store(b.add(b.mul(x, b.cf64(2.0)), b.i64_to_f64(i)), p, 0);
+    Value i2 = b.add(i, b.ci64(1));
+    b.br_cond(b.cmp(Cond::Lt, i2, b.ci64(4)), loop, {i2}, done, {});
+    b.set_block(done);
+    b.ret();
+  });
+  Function fn;
+  {
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    one_edge(b);
+  }
+  optimize(fn);
+  int loads = 0;
+  for (const BlockData& bd : fn.blocks)
+    for (uint32_t id : bd.insts)
+      loads += fn.insts[id].op == Op::Load && fn.insts[id].type == Type::F64;
+  // in[3] only: both branch blocks read the stored value directly.
+  expect(loads == 1, "forward a store into a block with one edge: " +
+                         std::to_string(loads) + " f64 loads left, want 1");
+}
+
 }  // namespace
 
 int main() {
   test_rounding_modes();
   test_wrapped_address();
   test_verify_dump();
+  test_dead_params();
+  test_forward_across_blocks();
   test_win64_unwind();
   test_fork();
   test_arith();
@@ -1069,6 +1455,11 @@ int main() {
   test_memory();
   test_calls();
   test_pressure_loops();
+  test_cold_blocks();
+  test_hot_calls();
+  test_far_branches();
+  test_const_operands();
+  test_branch_on_compare();
   test_wide_args();
   test_large_frames();
   std::printf("microjit unit: %d cases, %d native runs on", g_cases, g_runs);

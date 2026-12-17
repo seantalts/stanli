@@ -39,6 +39,9 @@ class Asm {
  public:
   std::vector<uint32_t> w;
   std::string err;
+  bool far = false;         // see bcond
+  bool far_needed = false;  // finish() found a conditional branch too far
+  static constexpr uint32_t kSkip = 2u << 5;  // imm19 of +8 bytes
 
   void fail(const char* why) {
     if (err.empty()) err = why;
@@ -67,8 +70,10 @@ class Asm {
           return fail("b out of range"), false;
         x |= (uint32_t)(d & 0x3FFFFFF);
       } else {
-        if (d < -(1 << 18) || d >= (1 << 18))
+        if (d < -(1 << 18) || d >= (1 << 18)) {
+          far_needed = true;
           return fail("conditional branch out of range (+-1 MB)"), false;
+        }
         x |= (uint32_t)(d & 0x7FFFF) << 5;
       }
     }
@@ -166,6 +171,21 @@ class Asm {
   void lslv(bool x, int d, int n, int m) { rrr(sf(x) | 0x1AC02000u, d, n, m); }
   void lsrv(bool x, int d, int n, int m) { rrr(sf(x) | 0x1AC02400u, d, n, m); }
   void asrv(bool x, int d, int n, int m) { rrr(sf(x) | 0x1AC02800u, d, n, m); }
+  // Shifts by a constant 0 <= s < width (UBFM / SBFM aliases).
+  void bfm(uint32_t op, bool x, int d, int n, uint32_t immr, uint32_t imms) {
+    put(op | (x ? 0x80400000u : 0u) | immr << 16 | imms << 10 |
+        (uint32_t)n << 5 | (uint32_t)d);
+  }
+  void lsl_imm(bool x, int d, int n, uint32_t s) {
+    const uint32_t w = x ? 64 : 32;
+    bfm(0x53000000u, x, d, n, (w - s) % w, w - 1 - s);
+  }
+  void lsr_imm(bool x, int d, int n, uint32_t s) {
+    bfm(0x53000000u, x, d, n, s, x ? 63 : 31);
+  }
+  void asr_imm(bool x, int d, int n, uint32_t s) {
+    bfm(0x13000000u, x, d, n, s, x ? 63 : 31);
+  }
   void neg(bool x, int d, int m) { rrr(sf(x) | 0x4B0003E0u, d, 0, m); }
   void cmp(bool x, int n, int m) { rrr(sf(x) | 0x6B00001Fu, 0, n, m); }
   void subs_imm(bool x, int d, int n, uint32_t imm) {  // imm < 4096
@@ -365,15 +385,21 @@ class Asm {
     fixes_.push_back({w.size(), l, 0});
     put(0x14000000u);
   }
+  // With `far` set, a conditional branch becomes the inverted branch over
+  // a b, which reaches +-128 MB instead of +-1 MB.
   void bcond(Cond c, int l) {
+    if (far && c == AL) return b(l);
+    if (far) return put(0x54000000u | kSkip | ((uint32_t)c ^ 1u)), b(l);
     fixes_.push_back({w.size(), l, 1});
     put(0x54000000u | (uint32_t)c);
   }
   void cbz(bool x, int t, int l) {
+    if (far) return put(sf(x) | 0x35000000u | kSkip | (uint32_t)t), b(l);
     fixes_.push_back({w.size(), l, 1});
     put(sf(x) | 0x34000000u | (uint32_t)t);
   }
   void cbnz(bool x, int t, int l) {
+    if (far) return put(sf(x) | 0x34000000u | kSkip | (uint32_t)t), b(l);
     fixes_.push_back({w.size(), l, 1});
     put(sf(x) | 0x35000000u | (uint32_t)t);
   }
