@@ -276,13 +276,32 @@ def runtime_sources(cmake: str) -> tuple[list[str], list[str]]:
     return keep(cxx), keep(c)
 
 
+def bundled_sources(repo: pathlib.Path, compiled: list[str]) -> list[str]:
+    """The .cpp files that the compiled unity bundles #include.
+
+    A bundle (runtime/*/unity_*.cpp) compiles several sources as one
+    translation unit, so CMake lists the bundle and not its members.
+    """
+    out = []
+    for path in compiled:
+        source = repo / path
+        if not source.name.startswith("unity_"):
+            continue
+        for member in re.findall(r'^#include "([^"]+\.cpp)"',
+                                 source.read_text(), re.MULTILINE):
+            resolved = (source.parent / member).resolve()
+            out.append(resolved.relative_to(repo.resolve()).as_posix())
+    return out
+
+
 def unaccounted_sources(repo: pathlib.Path, compiled: list[str]) -> list[str]:
     """Runtime .cpp and .c files that are neither compiled nor excluded."""
     on_disk = sorted(
         p.relative_to(repo).as_posix()
         for pattern in ("runtime/**/*.cpp", "runtime/**/*.c")
         for p in repo.glob(pattern))
-    known = set(compiled) | set(EXCLUDED_SOURCES)
+    known = (set(compiled) | set(bundled_sources(repo, compiled)) |
+             set(EXCLUDED_SOURCES))
     # The fixed-length vector sources include SUNDIALS' own .c file, and
     # runtime/ext holds header-only libraries.
     return [p for p in on_disk if p not in known]

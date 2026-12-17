@@ -86,6 +86,28 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(cran.unaccounted_sources(REPO, cxx + c), [])
         for path in cran.EXCLUDED_SOURCES:
             self.assertTrue((REPO / path).is_file(), path)
+        # A source that is both listed and in a bundle would be compiled
+        # twice and define its symbols twice.
+        bundled = cran.bundled_sources(REPO, cxx)
+        self.assertIn("runtime/src/program_transform.cpp", bundled)
+        self.assertEqual(sorted(set(bundled) & set(cxx)), [])
+        self.assertEqual(len(bundled), len(set(bundled)))
+
+    def test_bundle_members_are_accounted_for(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "runtime/kernels").mkdir(parents=True)
+            (root / "runtime/src").mkdir()
+            for name in ("kernels/a.cpp", "src/b.cpp", "src/c.cpp"):
+                (root / "runtime" / name).write_text("")
+            (root / "runtime/kernels/unity_x.cpp").write_text(
+                '// #include "c.cpp"\n#include "a.cpp"\n'
+                '#include "../src/b.cpp"  // NOLINT\n')
+            compiled = ["runtime/kernels/unity_x.cpp"]
+            self.assertEqual(cran.bundled_sources(root, compiled),
+                             ["runtime/kernels/a.cpp", "runtime/src/b.cpp"])
+            self.assertEqual(cran.unaccounted_sources(root, compiled),
+                             ["runtime/src/c.cpp"])
 
 
 class DepfileTest(unittest.TestCase):
