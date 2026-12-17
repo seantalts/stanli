@@ -996,6 +996,8 @@ PureBinary pure_binary(uint16_t op) noexcept {
       return &pure_b<BinaryOp::Hypot>;
     case BinaryOp::LogSumExp:
       return &pure_b<BinaryOp::LogSumExp>;
+    case BinaryOp::MultiplyLog:  // stan::math::multiply_log does not throw
+      return &pure_b<BinaryOp::MultiplyLog>;
     default:
       return nullptr;
   }

@@ -845,6 +845,23 @@ bool Emitter::lower_adj_accum(const Op& op) {
         if (cb >= 0) acc_adj(cb, pb, ow, bop == BinaryOp::Sub);
         return true;
       }
+      if (bop == BinaryOp::MultiplyLog) {
+        // lmultiply_rule: da = t log(b), db = t a / b. The rule adds each to
+        // -0.0, which changes nothing; an overwritten cell starts at 0.0.
+        const Value t = get(s), rb = get(vb);
+        const auto into = [&](int64_t c, Value x) {
+          if (ow)
+            store_adj(c, b().add(cf(0.0), x));
+          else
+            acc_adj(c, x, false, false);
+        };
+        if (ca >= 0)
+          into(ca, b().mul(t, call_pure((const void*)pure_unary(
+                                            (uint16_t)UnaryOp::Log, 0),
+                                        kSigUnary, {rb})));
+        if (cb >= 0) into(cb, b().div(b().mul(t, get(va)), rb));
+        return true;
+      }
       auto rule = std::make_unique<BinRule>();
       *rule = BinRule{ca >= 0 ? ca / 8 : -1,
                       cb >= 0 ? cb / 8 : -1,

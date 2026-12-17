@@ -132,6 +132,57 @@ struct VecGen {
       b().store(copy ? s : b().add(b().load(Type::F64, dst, d), s), dst, d);
     }
   }
+  // An element of v at k as type t (F64, or F64V for W elements from k).
+  // A scalar v is the same at every k: r, which the caller got before the
+  // loop (a value got inside it would not dominate the code after it).
+  Value elem(ValueId v, Value r, Value k, Type t) {
+    if (e.L(v) == 1) return t == Type::F64 ? r : b().splat(r);
+    return b().load(t, at(vaddr(e.voff(v)), k));
+  }
+  Value scalar_of(ValueId v) { return e.L(v) == 1 ? e.get(v) : Value{}; }
+  // body(k, t) over k < n: W elements a step as F64V, then the rest one
+  // at a time as F64.
+  void lanes(int64_t n, const std::function<void(Value k, Type t)>& body) {
+    const int W = e.W_;
+    const int64_t nv = n / W;
+    if (nv >= 1)
+      loop(nv, [&](Value kv) {
+        body(b().shl(kv, ci(W == 4 ? 2 : 1)), Type::F64V);
+      });
+    for (int64_t k = nv * W; k < n; ++k) body(ci(k), Type::F64);
+  }
+  // cell[k * st] (+)= x(k) for k < n, in the order of the interpreter's
+  // loop: with st = 0 every k adds into one cell, one after another, and
+  // an overwrite leaves the last x there. neg: -x for an overwrite, cell -
+  // x otherwise.
+  void acc_cells(Value cell, int st, int64_t n, bool ow, bool neg,
+                 const std::function<Value(Value k, Type t)>& x) {
+    if (st == 1) {
+      lanes(n, [&](Value k, Type t) {
+        const Value a = at(cell, k), v = x(k, t);
+        Value r;
+        if (ow)
+          r = neg ? b().neg(v) : v;
+        else
+          r = neg ? b().sub(b().load(t, a), v) : b().add(b().load(t, a), v);
+        b().store(r, a);
+      });
+      return;
+    }
+    if (ow) {
+      const Value v = x(ci(n - 1), Type::F64);
+      b().store(neg ? b().neg(v) : v, cell);
+      return;
+    }
+    const std::vector<Value> c =
+        loop(ci(n), {b().load(Type::F64, cell)},
+             [&](Value k, std::vector<Value>& cur) {
+               const Value v = x(k, Type::F64);
+               cur[0] = neg ? b().sub(cur[0], v) : b().add(cur[0], v);
+             });
+    b().store(c[0], cell);
+  }
+
   // dst[k] = x (fill) or dst[k] += x for k < n.
   void bcast(Value dst, Value x, int64_t n, bool fill) {
     const int W = e.W_;
@@ -558,6 +609,30 @@ struct VecGen {
     const ValueId d = e.in(op, 0), x = e.in(op, 1), y = e.in(op, 2),
                   s = e.in(op, 3);
     if (!e.has_cell(d) || e.L(s) == 1) return false;
+    const UnaryOp u = (UnaryOp)(op.aux & 0xFFFFu);
+    const int64_t n = e.L(s);
+    if ((u == UnaryOp::Exp || u == UnaryOp::Log) && e.L(x) == n &&
+        e.L(y) == n) {
+      // unary_pullback_of: acc += t y (Exp) or t / x (Log); an overwritten
+      // cell starts from 0.0.
+      const bool ow = (op.flags & kAdjOverwrite) != 0;
+      in_mem(x);
+      in_mem(y);
+      in_mem(s);
+      const Value cb = aaddr(e.coff(d));
+      lanes(n, [&](Value k, Type t) {
+        const Value sk = elem(s, Value{}, k, t);
+        const Value v = u == UnaryOp::Exp ? b().mul(sk, elem(y, Value{}, k, t))
+                                          : b().div(sk, elem(x, Value{}, k, t));
+        const Value a = at(cb, k);
+        const Value base =
+            ow ? (t == Type::F64 ? e.cf(0.0) : b().splat(e.cf(0.0)))
+               : b().load(t, a);
+        b().store(b().add(base, v), a);
+      });
+      wrote_adj();
+      return true;
+    }
     auto r = blank_rule();
     r->ca = e.coff(d);
     r->va = e.voff(x);
@@ -578,9 +653,36 @@ struct VecGen {
     const bool act_a = (op.aux >> 16) & 1u, act_b = (op.aux >> 17) & 1u;
     if ((act_a && !e.has_cell(da)) || (act_b && !e.has_cell(db))) return false;
     const BinaryOp bo = (BinaryOp)(op.aux & 0xFFFFu);
-    if (e.L(s) == 1 &&
-        (bo == BinaryOp::Add || bo == BinaryOp::Sub || bo == BinaryOp::Mul))
-      return false;
+    const bool simple =
+        bo == BinaryOp::Add || bo == BinaryOp::Sub || bo == BinaryOp::Mul;
+    if (e.L(s) == 1 && simple) return false;
+    const int64_t n = e.L(s);
+    const int sa = e.L(va) == 1 ? 0 : 1, sb = e.L(vb) == 1 ? 0 : 1;
+    // Cells that do not overlap: then the a side and the b side may run as
+    // two loops rather than interleaved.
+    const bool apart = !(act_a && act_b) ||
+                       !overlap(e.coff(da), sa ? n : 1, e.coff(db), sb ? n : 1);
+    if (simple && apart && (sa == 0 || e.L(va) == n) &&
+        (sb == 0 || e.L(vb) == n)) {
+      const bool ow = (op.flags & kAdjOverwrite) != 0;
+      in_mem(s);
+      in_mem(va);
+      in_mem(vb);
+      const Value ra = scalar_of(va), rb = scalar_of(vb);
+      const auto term = [&](ValueId other, Value r) {
+        return [&, other, r](Value k, Type t) {
+          const Value sk = elem(s, Value{}, k, t);
+          if (bo != BinaryOp::Mul) return sk;
+          return b().mul(sk, elem(other, r, k, t));
+        };
+      };
+      if (act_a) acc_cells(aaddr(e.coff(da)), sa, n, ow, false, term(vb, rb));
+      if (act_b)
+        acc_cells(aaddr(e.coff(db)), sb, n, ow, bo == BinaryOp::Sub,
+                  term(va, ra));
+      wrote_adj();
+      return true;
+    }
     auto r = blank_rule();
     if (act_a) r->ca = e.coff(da);
     if (act_b) r->cb = e.coff(db);
@@ -605,15 +707,54 @@ struct VecGen {
     const ValueId da = e.in(op, 0), db = e.in(op, 1), dc = e.in(op, 2);
     const ValueId va = e.in(op, 3), vb = e.in(op, 4), vc = e.in(op, 5),
                   s = e.in(op, 7);
-    const bool act_a = (op.aux >> 16) & 1u, act_b = (op.aux >> 17) & 1u,
-               act_c = (op.aux >> 18) & 1u;
-    if ((act_a && !e.has_cell(da)) || (act_b && !e.has_cell(db)) ||
-        (act_c && !e.has_cell(dc)))
+    const bool act[3] = {((op.aux >> 16) & 1u) != 0, ((op.aux >> 17) & 1u) != 0,
+                         ((op.aux >> 18) & 1u) != 0};
+    if ((act[0] && !e.has_cell(da)) || (act[1] && !e.has_cell(db)) ||
+        (act[2] && !e.has_cell(dc)))
       return false;
+    {
+      // vm_adj_fma_rule inline, one loop per active side, when the sides'
+      // cells do not overlap (so the order across sides does not matter).
+      const int64_t n = e.L(s);
+      const int st[3] = {e.L(va) == 1 ? 0 : 1, e.L(vb) == 1 ? 0 : 1,
+                         e.L(vc) == 1 ? 0 : 1};
+      const ValueId cell[3] = {da, db, dc};
+      bool ok = e.L(s) > 1 && (st[0] == 0 || e.L(va) == n) &&
+                (st[1] == 0 || e.L(vb) == n) && (st[2] == 0 || e.L(vc) == n);
+      for (int i = 0; ok && i < 3; ++i)
+        for (int j = i + 1; ok && j < 3; ++j)
+          if (act[i] && act[j] &&
+              overlap(e.coff(cell[i]), st[i] ? n : 1, e.coff(cell[j]),
+                      st[j] ? n : 1))
+            ok = false;
+      if (ok) {
+        const bool ow = (op.flags & kAdjOverwrite) != 0;
+        const bool neg_p = (op.aux & kRuleNegProduct) != 0;
+        const bool neg_c = (op.aux & kRuleNegAddend) != 0;
+        in_mem(s);
+        in_mem(va);
+        in_mem(vb);
+        const Value ra = scalar_of(va), rb = scalar_of(vb);
+        const auto prod = [&](ValueId other, Value r) {
+          return [&, other, r](Value k, Type t) {
+            return b().mul(elem(s, Value{}, k, t), elem(other, r, k, t));
+          };
+        };
+        if (act[0])
+          acc_cells(aaddr(e.coff(da)), st[0], n, ow, neg_p, prod(vb, rb));
+        if (act[1])
+          acc_cells(aaddr(e.coff(db)), st[1], n, ow, neg_p, prod(va, ra));
+        if (act[2])
+          acc_cells(aaddr(e.coff(dc)), st[2], n, ow, neg_c,
+                    [&](Value k, Type t) { return elem(s, Value{}, k, t); });
+        wrote_adj();
+        return true;
+      }
+    }
     auto r = blank_rule();
-    if (act_a) r->ca = e.coff(da);
-    if (act_b) r->cb = e.coff(db);
-    if (act_c) r->cc = e.coff(dc);
+    if (act[0]) r->ca = e.coff(da);
+    if (act[1]) r->cb = e.coff(db);
+    if (act[2]) r->cc = e.coff(dc);
     r->va = e.voff(va);
     r->vb = e.voff(vb);
     r->vseed = e.voff(s);
@@ -1052,6 +1193,10 @@ struct VecGen {
     const ValueId y = e.out(op);
     const int64_t len = e.L(y);
     if (len <= 1 || len >= (1ll << 31)) return false;
+    if (op.kind == OpKind::Binary && op.n_in == 2 && inline_binary(op))
+      return true;
+    if (op.kind == OpKind::Unary && op.n_in == 1 && inline_unary(op))
+      return true;
     auto s = std::make_unique<VElemSlot>();
     *s = VElemSlot{};
     s->op = op.sub;
@@ -1089,6 +1234,113 @@ struct VecGen {
     e.code_.velems.push_back(std::move(s));
     e.check_rc(rc);
     wrote(y);
+    return true;
+  }
+
+  // Add, Sub, Mul and Div over a vector, as one inline loop: each element
+  // is the one IEEE operation that the interpreter's loops do. An operand
+  // may be y itself (the same run) but not overlap it otherwise.
+  bool inline_binary(const Op& op) {
+    const BinaryOp bo = (BinaryOp)op.sub;
+    if (bo != BinaryOp::Add && bo != BinaryOp::Sub && bo != BinaryOp::Mul &&
+        bo != BinaryOp::Div)
+      return false;
+    const ValueId y = e.out(op), a = e.in(op, 0), c = e.in(op, 1);
+    const int64_t n = e.L(y);
+    for (ValueId v : {a, c}) {
+      if (e.L(v) != 1 && e.L(v) != n) return false;
+      if (overlap(e.voff(y), n, e.voff(v), e.L(v)) &&
+          !(e.voff(v) == e.voff(y) && e.L(v) == n))
+        return false;
+    }
+    in_mem(a);
+    in_mem(c);
+    // Scalar operands come from the environment, before y's entries go.
+    const Value ra = e.L(a) == 1 ? e.get(a) : Value{};
+    const Value rc = e.L(c) == 1 ? e.get(c) : Value{};
+    wrote(y);
+    const Value yb = vaddr(e.voff(y));
+    lanes(n, [&](Value k, Type t) {
+      const Value x = elem(a, ra, k, t), z = elem(c, rc, k, t);
+      Value r;
+      if (bo == BinaryOp::Add)
+        r = b().add(x, z);
+      else if (bo == BinaryOp::Sub)
+        r = b().sub(x, z);
+      else if (bo == BinaryOp::Mul)
+        r = b().mul(x, z);
+      else
+        r = b().div(x, z);
+      b().store(r, at(yb, k));
+    });
+    return true;
+  }
+
+  // Neg, Fabs, Square, Exp and Log over a vector, inline: the
+  // interpreter's loops do the one lane operation, or call std::exp /
+  // std::log once per element (outside wasm).
+  bool inline_unary(const Op& op) {
+    const UnaryOp u = (UnaryOp)op.sub;
+    const bool lane_op =
+        u == UnaryOp::Neg || u == UnaryOp::Fabs || u == UnaryOp::Square;
+    if (!lane_op && u != UnaryOp::Exp && u != UnaryOp::Log) return false;
+    const ValueId y = e.out(op), x = e.in(op, 0);
+    const int64_t n = e.L(y);
+    if (e.L(x) != n) return false;
+    if (overlap(e.voff(y), n, e.voff(x), n) && e.voff(x) != e.voff(y))
+      return false;
+    const PureUnary f = lane_op ? nullptr : pure_unary(op.sub, op.aux);
+    if (!lane_op && !f) return false;
+    in_mem(x);
+    wrote(y);
+    const Value xb = vaddr(e.voff(x)), yb = vaddr(e.voff(y));
+    if (lane_op) {
+      // -x, fabs (the sign bit cleared) and x * x, as the interpreter.
+      lanes(n, [&](Value k, Type t) {
+        const Value v = b().load(t, at(xb, k));
+        const Value r = u == UnaryOp::Neg    ? b().neg(v)
+                        : u == UnaryOp::Fabs ? b().abs(v)
+                                             : b().mul(v, v);
+        b().store(r, at(yb, k));
+      });
+      return true;
+    }
+    loop(n, [&](Value k) {
+      b().store(e.call_pure((const void*)f, Sig{Type::F64, {Type::F64}},
+                            {b().load(Type::F64, at(xb, k))}),
+                at(yb, k));
+    });
+    return true;
+  }
+
+  // Cmp over a vector: 1.0 where the IEEE comparison holds, else 0.0.
+  bool compare(const Op& op) {
+    static const Cond conds[] = {Cond::Lt, Cond::Le, Cond::Gt,
+                                 Cond::Ge, Cond::Eq, Cond::Ne};
+    if (op.n_out != 1 || op.n_in != 2 || op.sub >= 6) return false;
+    const ValueId y = e.out(op), a = e.in(op, 0), c = e.in(op, 1);
+    const int64_t n = e.L(y);
+    if (n <= 1 || n >= (1ll << 31)) return false;
+    for (ValueId v : {a, c}) {
+      if (e.L(v) != 1 && e.L(v) != n) return false;
+      if (overlap(e.voff(y), n, e.voff(v), e.L(v)) &&
+          !(e.voff(v) == e.voff(y) && e.L(v) == n))
+        return false;
+    }
+    in_mem(a);
+    in_mem(c);
+    const Value ra = scalar_of(a), rc = scalar_of(c);
+    wrote(y);
+    const Value yb = vaddr(e.voff(y));
+    const Value one = e.cf(1.0), zero = e.cf(0.0);
+    const Value one_v = b().splat(one), zero_v = b().splat(zero);
+    lanes(n, [&](Value k, Type t) {
+      const Value m =
+          b().cmp(conds[op.sub], elem(a, ra, k, t), elem(c, rc, k, t));
+      b().store(
+          t == Type::F64 ? b().i32_to_f64(m) : b().vselect(m, one_v, zero_v),
+          at(yb, k));
+    });
     return true;
   }
 
@@ -1191,6 +1443,8 @@ bool Emitter::lower_vec(OpId oi, const Op& op, int depth) {
     case OpKind::Unary:
     case OpKind::Binary:
       return g.elementwise(op);
+    case OpKind::Cmp:
+      return g.compare(op);
     case OpKind::Ternary:
       if ((TernaryOp)op.sub == TernaryOp::LogMix) return g.log_mix(op);
       return g.elementwise(op);
