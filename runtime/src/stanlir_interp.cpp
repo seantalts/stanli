@@ -13,6 +13,9 @@
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_profile.hpp>
 #include <stanli/block_math.hpp>
+#include "jit_microjit.hpp"
+#include "stanlir_block_prog.hpp"
+#include "stanlir_vm_vec.hpp"
 
 #include <stan/math/prim/fun/log_mix.hpp>
 #include <stan/math/prim/fun/max.hpp>
@@ -562,97 +565,9 @@ struct Skips {
   size_t n_source = 0;
 };
 
-// A compensated addition of a kCompensated op (Knuth's two-sum): c gets the
-// rounded sum and e the exact rounding error, which a loop's fold adds to c
-// after its last trip. A sum that is no longer finite keeps e as it is, so
-// that the fold gives what a plain sum gives (an infinite c stays infinite
-// instead of picking up the NaN of inf - inf).
-inline void fold_add(double& c, double x, double& e) {
-  const double s = c + x;
-  if (std::isfinite(s)) {
-    double err = two_sum_error(c, x, s);
-    if (!std::isfinite(err)) {
-      err = 2.0 * two_sum_error(0.5 * c, 0.5 * x, 0.5 * s);
-    }
-    e += err;
-  }
-  c = s;
-}
+}  // namespace
 
-// Canonical 64-lane 4xF64X2 plain fadd tree reduction, matching
-// `chunk_reduce_64_plain_src` / `combine_plain_4x2` in
-// rust/stanli_jit/src/lower/block_simd.rs bit-for-bit.
-inline double chunk_reduce_64_plain(const double* buf) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-  double s[8] = {-0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0};
-  for (int k = 0; k < 64; k += 8) {
-    for (int j = 0; j < 8; ++j) s[j] += buf[k + j];
-  }
-  const double s02 = s[0] + s[2];
-  const double s13 = s[1] + s[3];
-  const double s46 = s[4] + s[6];
-  const double s57 = s[5] + s[7];
-  const double sl0 = s02 + s46;
-  const double sl1 = s13 + s57;
-  return sl0 + sl1;
-}
-
-inline bool try_combine_chunk_comp(double dst, double dst_comp, double cs,
-                                   double& out_dst, double& out_comp) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-  const double ns = dst + cs;
-  const double ne = dst_comp + two_sum_error(dst, cs, ns);
-  if (!std::isfinite(ns) || !std::isfinite(ne)) return false;
-  out_dst = ns;
-  out_comp = ne;
-  return true;
-}
-
-inline bool try_combine_chunk_plain(double dst, double cs, double& out_dst) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-  const double ns = dst + cs;
-  if (!std::isfinite(ns)) return false;
-  out_dst = ns;
-  return true;
-}
-
-inline bool index_in_bounds(double raw, int64_t size) {
-  if (!(raw >= -9.0e15 && raw <= 9.0e15) || raw != std::trunc(raw))
-    return false;
-  const int64_t i = (int64_t)raw;
-  return i >= 0 && i < size;
-}
-// ---- Compiled block programs ----------------------------------------------
-//
-// The interpreter runs an eligible kForBlock body over 64-lane tiles. A body
-// is compiled once (compile_block_prog) into BlockInstr records whose operands
-// are tile numbers, so the per-block loop does no lookups: loop-invariant
-// operands, constants and unary ops of invariants are splatted into their
-// tiles once per loop, and each op runs one of the lane loops below, which
-// apply the scalar functions of stanlir_semantics.hpp with the op's switch
-// outside the loop. A full 64-lane block may call a BLOCK_* callout, as
-// Cranelift and the WASM emitter do; a partial block (the tail, or a loop
-// too short for a block) uses only the scalar functions and commits each lane
-// in order, so it gives the bits of the scalar loop.
 namespace blk {
-
-constexpr int64_t kTile = kBlockLanes;
-
-using UnaryLoop = void (*)(const double* __restrict, double* __restrict,
-                           int64_t, uint32_t);
-using BinaryLoop = void (*)(const double* __restrict, const double* __restrict,
-                            double* __restrict, int64_t);
-using UnaryPbLoop = void (*)(const double*, const double*, const double*,
-                             double*, int64_t, uint32_t);
-using BinaryPbLoop = void (*)(const double*, const double*, const double*,
-                              const double*, double*, double*, int64_t,
-                              uint8_t);
 
 template <UnaryOp U>
 void unary_loop(const double* __restrict x, double* __restrict y, int64_t n,
@@ -724,114 +639,7 @@ constexpr auto kBinaryLoops =
 constexpr auto kBinaryPbLoops =
     binary_pb_loops(std::make_index_sequence<(size_t)BinaryOp::Count_>{});
 
-enum class K : uint8_t {
-  Unary,
-  Binary,
-  Fma,
-  Cmp,
-  Select,
-  Copy,
-  Bool,
-  CastI32,
-  Extract,
-  CheckIndex,
-  Reject,
-  AdjZero,
-  AccAdd,           // dst += a (Whole on a local cell)
-  AccLp,            // dst += lp_adj
-  AccSelect,        // dst += a where (c != 0) == flag
-  AccIndex,         // deferred scatter of a into the outer array at index b
-  AccUnary,         // unary pullback
-  AccBinary,        // binary pullback
-  AccTernary,       // fma pullback
-  BinVS,            // a (op) scalar b: Add, Sub, Mul, Div
-  BinSV,            // scalar a (op) b
-  RejectNonFinite,  // fail when a lane of a is NaN, or (flag) infinite
-};
-
-// Tile numbers are offsets into one bank in units of kTile doubles.
-struct Instr {
-  K k;
-  uint8_t flag = 0;  // Cmp op / Reject on true / AccSelect want / FMA negs
-  uint16_t sub = 0;
-  uint32_t aux = 0;
-  int32_t y = -1, a = -1, b = -1, c = -1, d = -1;
-  int32_t da = -1, db = -1, dc = -1;  // destination tiles (sink if inactive)
-  uint8_t law = 0;
-  uint8_t asg = 0;      // destinations (1 da, 2 db, 4 dc) that a shadow assigns
-  uint16_t guards = 0;  // skipped while any of these Prog::guards holds
-  uint32_t v = 0;       // Extract: the base value; AccIndex: the destination
-  void (*lane)() = nullptr;       // scalar-semantics lane loop
-  const void* callout = nullptr;  // BLOCK_* callout, full blocks only
-};
-static_assert(sizeof(Instr) <= 64, "one Instr per cache line");
-
-struct Prog {
-  std::vector<Instr> code;
-  int32_t ntiles = 0;
-  int32_t sink = -1, scratch = -1;
-  int32_t iv = -1;
-  struct Splat {
-    uint32_t v;
-    int32_t tile;
-  };
-  std::vector<Splat> splats;  // tile = V(v)[0]
-  struct ConstTile {
-    int32_t tile;
-    double c;
-  };
-  std::vector<ConstTile> consts;
-  struct InvUnary {
-    int32_t x, tile;
-    UnaryOp u;
-    uint32_t aux;
-  };
-  std::vector<InvUnary> inv_unary;  // tile = unary(x[0]), after splats
-  int32_t shadow0 = -1;             // first of n_sh shadow tiles
-  std::vector<uint8_t> shadow_partial;
-  std::vector<uint8_t> shadow_fill;   // the slot accumulates onto -0.0
-  std::vector<int32_t> lp_tiles;      // tile = 0.0 + lp_adj
-  std::vector<Instr> hoisted;         // run once per loop, after the above
-  std::vector<int32_t> target_tiles;  // parallel to plan.target_adds
-  // BlockLoopPlan::arm_guards, by tile.
-  struct Guard {
-    int32_t cond;
-    uint32_t same = 0;       // the guards on this condition, this one too
-    uint32_t same_true = 0;  // those of them that want it true
-  };
-  std::vector<Guard> guards;
-  // What a skipped write leaves in a shadow tile, by guard.
-  struct Fill {
-    int32_t tile;
-    uint32_t guard;
-    double v;
-  };
-  std::vector<Fill> fills;
-  bool has_index = false;
-  bool ok = false;
-};
-
 }  // namespace blk
-
-struct CachedBlockPlan {
-  bool checked = false;
-  bool const_bounds = false;
-  bool eligible = false;
-  BlockLoopPlan plan;
-  blk::Prog prog;
-};
-void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
-                        const BlockLoopPlan& plan, blk::Prog& p);
-
-// The plans of one function's block loops, by For op, and the function's
-// constants, which every plan reads. A plan is allocated only for a For op
-// that runs, so the index costs one pointer per op of the module, not one
-// plan per op.
-struct BlockPlanCache {
-  std::vector<std::unique_ptr<CachedBlockPlan>> plans;
-  const Function* consts_fn = nullptr;
-  FnConsts consts;
-};
 
 // Plans block loop `oi` into its slot of `cache`, the first time it runs.
 [[gnu::noinline]] const CachedBlockPlan& plan_block_loop_into(
@@ -1135,6 +943,7 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
           case AdjMode::UnaryRule: {
             const auto u = (UnaryOp)(x.aux & 0xFFFFu);
             I.k = K::AccUnary;
+            I.sub = (uint16_t)u;
             I.a = operand(in(1));
             I.b = operand(in(2));
             I.c = operand(in(3));
@@ -1150,6 +959,7 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
           }
           case AdjMode::BinaryRule: {
             I.k = K::AccBinary;
+            I.sub = (uint16_t)(x.aux & 0xFFFFu);  // the BinaryOp
             I.a = operand(in(2));
             I.b = operand(in(3));
             I.c = operand(in(4));
@@ -1466,12 +1276,8 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
   p.ok = true;
 }
 
-// Minimum trip count for SIMD block execution with constant bounds (matches
-// Cranelift's `static_trip > UNROLL_TRIPS` = 8 in block_simd.rs).
-constexpr int64_t kMinBlockTrips = 9;
-// Minimum trip count for running a loop as tiles at all (a partial block
-// has the scalar loop's semantics, so this is only a cost threshold).
-constexpr int64_t kMinTileTrips = 4;
+namespace {
+
 std::atomic<uint64_t> g_block_runs{0};
 
 struct VmScratch;
@@ -3611,7 +3417,6 @@ struct InterpRunner::Prefill {
   const double* data = nullptr;
 };
 
-namespace {
 // Per op of `m`: 1 for a Const and 2 for an Arg whose output the rule above
 // lets a runner fill once; 0 otherwise. Empty when there is none.
 std::vector<uint8_t> fill_once_ops(const Module& m) {
@@ -3665,7 +3470,6 @@ std::vector<uint8_t> fill_once_ops(const Module& m) {
   }
   return skip;
 }
-}  // namespace
 
 void InterpRunner::fill_args() {
   Prefill& p = *prefill_;
@@ -3848,54 +3652,7 @@ struct VmCopyPair {
   uint32_t len;
 };
 
-struct VmBinRule {
-  uint32_t ca;  // adj offset or kNone
-  uint32_t cb;  // adj offset or kNone
-  uint32_t va;
-  uint32_t vb;
-  uint32_t vy;
-  uint32_t vseed;
-  uint32_t len;
-  uint8_t bop;
-  uint8_t law;
-  uint8_t sa;  // 0 or 1
-  uint8_t sb;  // 0 or 1
-  uint8_t ow;
-};
-
-struct VmFmaRule {
-  uint32_t ca;
-  uint32_t cb;
-  uint32_t cc;
-  uint32_t va;
-  uint32_t vb;
-  uint32_t vseed;
-  uint32_t len;
-  uint8_t sa;
-  uint8_t sb;
-  uint8_t sc;
-  uint8_t flags;  // bit 0: ow, bit 1: neg_p, bit 2: neg_c
-};
-
-struct VmFmaFoldRule {
-  uint32_t ca, ea;  // cell & comp offset (kNone if inactive / no comp)
-  uint32_t cb, eb;
-  uint32_t cc, ec;
-  uint32_t va, vb, vseed;
-  uint32_t len;
-  uint8_t sa, sb, sc;
-  uint8_t flags;  // bit 0: neg_p, bit 1: neg_c
-};
-
-struct VmUnaryVRule {
-  uint32_t c_dst;
-  uint32_t vx;
-  uint32_t vy;
-  uint32_t vseed;
-  uint32_t len;
-  uint32_t op_aux;
-  uint8_t ow;
-};
+using namespace vmvec;
 
 struct VmDensityArg {
   uint32_t adj_off;
@@ -5255,576 +5012,6 @@ struct VmScratch {
   }
 }
 
-[[gnu::noinline]] void vm_vunary_disjoint(double* __restrict yv,
-                                          const double* __restrict xv,
-                                          uint32_t len, UnaryOp uop,
-                                          uint32_t uaux) {
-  switch (uop) {
-    case UnaryOp::Neg:
-      for (uint32_t n = 0; n < len; ++n) yv[n] = -xv[n];
-      break;
-    case UnaryOp::Exp:
-#if defined(__wasm_simd128__)
-      if (len >= 4) {
-        stanli::block_math::block_exp(xv, yv, (int)len);
-        break;
-      }
-#endif
-      for (uint32_t n = 0; n < len; ++n) yv[n] = std::exp(xv[n]);
-      break;
-    case UnaryOp::Log:
-#if defined(__wasm_simd128__)
-      if (len >= 4) {
-        stanli::block_math::block_log(xv, yv, (int)len);
-        break;
-      }
-#endif
-      for (uint32_t n = 0; n < len; ++n) yv[n] = std::log(xv[n]);
-      break;
-    case UnaryOp::InvLogit:
-      if (len >= 4) {
-        stanli::block_math::block_inv_logit(xv, yv, (int)len);
-        break;
-      }
-      for (uint32_t n = 0; n < len; ++n) yv[n] = stan::math::inv_logit(xv[n]);
-      break;
-    case UnaryOp::Log1pExp:
-      if (len >= 4) {
-        stanli::block_math::block_log1p_exp(xv, yv, (int)len);
-        break;
-      }
-      for (uint32_t n = 0; n < len; ++n) yv[n] = stan::math::log1p_exp(xv[n]);
-      break;
-    case UnaryOp::Sqrt:
-      for (uint32_t n = 0; n < len; ++n) yv[n] = std::sqrt(xv[n]);
-      break;
-    case UnaryOp::Square:
-      for (uint32_t n = 0; n < len; ++n) yv[n] = xv[n] * xv[n];
-      break;
-    case UnaryOp::Inv:
-      for (uint32_t n = 0; n < len; ++n) yv[n] = 1.0 / xv[n];
-      break;
-    default:
-      for (uint32_t n = 0; n < len; ++n) yv[n] = unary_value(uop, uaux, xv[n]);
-      break;
-  }
-}
-
-[[gnu::noinline]] void vm_vunary_alias(double* yv, const double* xv,
-                                       uint32_t len, UnaryOp uop,
-                                       uint32_t uaux) {
-  for (uint32_t n = 0; n < len; ++n) yv[n] = unary_value(uop, uaux, xv[n]);
-}
-
-[[gnu::noinline]] void vm_vadd_disjoint(double* __restrict yv,
-                                        const double* __restrict av,
-                                        const double* __restrict bv,
-                                        uint32_t len, uint8_t flags) {
-  if (flags == 3) {
-    for (uint32_t n = 0; n < len; ++n) yv[n] = av[n] + bv[n];
-  } else if (flags == 2) {
-    const double b0 = bv[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = av[n] + b0;
-  } else if (flags == 1) {
-    const double a0 = av[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = a0 + bv[n];
-  } else {
-    const double r = av[0] + bv[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = r;
-  }
-}
-
-[[gnu::noinline]] void vm_vadd_alias(double* yv, const double* av,
-                                     const double* bv, uint32_t len,
-                                     uint8_t flags) {
-  const uint32_t sa = (flags >> 1) & 1u, sb = flags & 1u;
-  for (uint32_t n = 0; n < len; ++n) yv[n] = av[n * sa] + bv[n * sb];
-}
-
-[[gnu::noinline]] void vm_vsub_disjoint(double* __restrict yv,
-                                        const double* __restrict av,
-                                        const double* __restrict bv,
-                                        uint32_t len, uint8_t flags) {
-  if (flags == 3) {
-    for (uint32_t n = 0; n < len; ++n) yv[n] = av[n] - bv[n];
-  } else if (flags == 2) {
-    const double b0 = bv[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = av[n] - b0;
-  } else if (flags == 1) {
-    const double a0 = av[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = a0 - bv[n];
-  } else {
-    const double r = av[0] - bv[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = r;
-  }
-}
-
-[[gnu::noinline]] void vm_vsub_alias(double* yv, const double* av,
-                                     const double* bv, uint32_t len,
-                                     uint8_t flags) {
-  const uint32_t sa = (flags >> 1) & 1u, sb = flags & 1u;
-  for (uint32_t n = 0; n < len; ++n) yv[n] = av[n * sa] - bv[n * sb];
-}
-
-[[gnu::noinline]] void vm_vmul_disjoint(double* __restrict yv,
-                                        const double* __restrict av,
-                                        const double* __restrict bv,
-                                        uint32_t len, uint8_t flags) {
-  if (flags == 3) {
-    for (uint32_t n = 0; n < len; ++n) yv[n] = av[n] * bv[n];
-  } else if (flags == 2) {
-    const double b0 = bv[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = av[n] * b0;
-  } else if (flags == 1) {
-    const double a0 = av[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = a0 * bv[n];
-  } else {
-    const double r = av[0] * bv[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = r;
-  }
-}
-
-[[gnu::noinline]] void vm_vmul_alias(double* yv, const double* av,
-                                     const double* bv, uint32_t len,
-                                     uint8_t flags) {
-  const uint32_t sa = (flags >> 1) & 1u, sb = flags & 1u;
-  for (uint32_t n = 0; n < len; ++n) yv[n] = av[n * sa] * bv[n * sb];
-}
-
-[[gnu::noinline]] void vm_vdiv_disjoint(double* __restrict yv,
-                                        const double* __restrict av,
-                                        const double* __restrict bv,
-                                        uint32_t len, uint8_t flags) {
-  if (flags == 3) {
-    for (uint32_t n = 0; n < len; ++n) yv[n] = av[n] / bv[n];
-  } else if (flags == 2) {
-    const double b0 = bv[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = av[n] / b0;
-  } else if (flags == 1) {
-    const double a0 = av[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = a0 / bv[n];
-  } else {
-    const double r = av[0] / bv[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = r;
-  }
-}
-
-[[gnu::noinline]] void vm_vdiv_alias(double* yv, const double* av,
-                                     const double* bv, uint32_t len,
-                                     uint8_t flags) {
-  const uint32_t sa = (flags >> 1) & 1u, sb = flags & 1u;
-  for (uint32_t n = 0; n < len; ++n) yv[n] = av[n * sa] / bv[n * sb];
-}
-
-[[gnu::noinline]] void vm_vfma_disjoint(double* __restrict yv,
-                                        const double* __restrict ap,
-                                        const double* __restrict bp,
-                                        const double* __restrict cp,
-                                        uint32_t len, uint8_t flags,
-                                        uint16_t strides) {
-  const bool contracted = (flags & kFmaContracted) != 0;
-  const bool neg_p = contracted && (flags & kFmaNegProduct);
-  const bool neg_c = contracted && (flags & kFmaNegAddend);
-  if (contracted && !neg_p && !neg_c) {
-    switch (strides) {
-      case 0b011: {
-        const double a0 = ap[0];
-        for (uint32_t n = 0; n < len; ++n)
-          yv[n] = contracted_fma(a0, bp[n], cp[n]);
-        return;
-      }
-      case 0b010: {
-        const double a0 = ap[0], c0 = cp[0];
-        for (uint32_t n = 0; n < len; ++n)
-          yv[n] = contracted_fma(a0, bp[n], c0);
-        return;
-      }
-      case 0b101: {
-        const double b0 = bp[0];
-        for (uint32_t n = 0; n < len; ++n)
-          yv[n] = contracted_fma(ap[n], b0, cp[n]);
-        return;
-      }
-      case 0b100: {
-        const double b0 = bp[0], c0 = cp[0];
-        for (uint32_t n = 0; n < len; ++n)
-          yv[n] = contracted_fma(ap[n], b0, c0);
-        return;
-      }
-      case 0b111: {
-        for (uint32_t n = 0; n < len; ++n)
-          yv[n] = contracted_fma(ap[n], bp[n], cp[n]);
-        return;
-      }
-      case 0b110: {
-        const double c0 = cp[0];
-        for (uint32_t n = 0; n < len; ++n)
-          yv[n] = contracted_fma(ap[n], bp[n], c0);
-        return;
-      }
-      default:
-        break;
-    }
-  }
-  const uint32_t sa = (strides >> 2) & 1u, sb = (strides >> 1) & 1u,
-                 sc = strides & 1u;
-  for (uint32_t n = 0; n < len; ++n) {
-    double av = ap[n * sa], bv = bp[n * sb], cv = cp[n * sc];
-    if (neg_p) av = -av;
-    if (neg_c) cv = -cv;
-    yv[n] = contracted ? contracted_fma(av, bv, cv) : std::fma(av, bv, cv);
-  }
-}
-
-[[gnu::noinline]] void vm_vfma_alias(double* yv, const double* ap,
-                                     const double* bp, const double* cp,
-                                     uint32_t len, uint8_t flags,
-                                     uint16_t strides) {
-  const bool contracted = (flags & kFmaContracted) != 0;
-  const bool neg_p = contracted && (flags & kFmaNegProduct);
-  const bool neg_c = contracted && (flags & kFmaNegAddend);
-  const uint32_t sa = (strides >> 2) & 1u, sb = (strides >> 1) & 1u,
-                 sc = strides & 1u;
-  for (uint32_t n = 0; n < len; ++n) {
-    double av = ap[n * sa], bv = bp[n * sb], cv = cp[n * sc];
-    if (neg_p) av = -av;
-    if (neg_c) cv = -cv;
-    yv[n] = contracted ? contracted_fma(av, bv, cv) : std::fma(av, bv, cv);
-  }
-}
-
-[[gnu::noinline]] void vm_adj_fma_fold(const VmFmaFoldRule& r,
-                                       const double* __restrict vals,
-                                       double* __restrict adj) {
-  const double* const sv = vals + r.vseed;
-  const uint32_t len = r.len;
-  const bool neg_p = (r.flags & 1u) != 0;
-  const bool neg_c = (r.flags & 2u) != 0;
-
-  if (r.ca != kNone) {
-    const double* const bv = vals + r.vb;
-    double* const c = adj + r.ca;
-    double* const e = r.ea != kNone ? (adj + r.ea) : nullptr;
-    if (r.sa == 0) {
-      double c0 = c[0];
-      if (e) {
-        double e0 = e[0];
-        if (r.sb) {
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n)
-              fold_add(c0, -0.0 + sv[n] * bv[n], e0);
-          } else {
-            for (uint32_t n = 0; n < len; ++n)
-              fold_add(c0, -0.0 - sv[n] * bv[n], e0);
-          }
-        } else {
-          const double b0 = bv[0];
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n)
-              fold_add(c0, -0.0 + sv[n] * b0, e0);
-          } else {
-            for (uint32_t n = 0; n < len; ++n)
-              fold_add(c0, -0.0 - sv[n] * b0, e0);
-          }
-        }
-        e[0] = e0;
-      } else {
-        if (r.sb) {
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n) c0 += -0.0 + sv[n] * bv[n];
-          } else {
-            for (uint32_t n = 0; n < len; ++n) c0 += -0.0 - sv[n] * bv[n];
-          }
-        } else {
-          const double b0 = bv[0];
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n) c0 += -0.0 + sv[n] * b0;
-          } else {
-            for (uint32_t n = 0; n < len; ++n) c0 += -0.0 - sv[n] * b0;
-          }
-        }
-      }
-      c[0] = c0;
-    } else {
-      if (e) {
-        if (r.sb) {
-          for (uint32_t n = 0; n < len; ++n) {
-            const double p = sv[n] * bv[n];
-            fold_add(c[n], neg_p ? -0.0 - p : -0.0 + p, e[n]);
-          }
-        } else {
-          const double b0 = bv[0];
-          for (uint32_t n = 0; n < len; ++n) {
-            const double p = sv[n] * b0;
-            fold_add(c[n], neg_p ? -0.0 - p : -0.0 + p, e[n]);
-          }
-        }
-      } else {
-        if (r.sb) {
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n) c[n] += -0.0 + sv[n] * bv[n];
-          } else {
-            for (uint32_t n = 0; n < len; ++n) c[n] += -0.0 - sv[n] * bv[n];
-          }
-        } else {
-          const double b0 = bv[0];
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n) c[n] += -0.0 + sv[n] * b0;
-          } else {
-            for (uint32_t n = 0; n < len; ++n) c[n] += -0.0 - sv[n] * b0;
-          }
-        }
-      }
-    }
-  }
-
-  if (r.cb != kNone) {
-    const double* const av = vals + r.va;
-    double* const c = adj + r.cb;
-    double* const e = r.eb != kNone ? (adj + r.eb) : nullptr;
-    if (r.sb == 0) {
-      double c0 = c[0];
-      if (e) {
-        double e0 = e[0];
-        if (r.sa) {
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n)
-              fold_add(c0, -0.0 + sv[n] * av[n], e0);
-          } else {
-            for (uint32_t n = 0; n < len; ++n)
-              fold_add(c0, -0.0 - sv[n] * av[n], e0);
-          }
-        } else {
-          const double a0 = av[0];
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n)
-              fold_add(c0, -0.0 + sv[n] * a0, e0);
-          } else {
-            for (uint32_t n = 0; n < len; ++n)
-              fold_add(c0, -0.0 - sv[n] * a0, e0);
-          }
-        }
-        e[0] = e0;
-      } else {
-        if (r.sa) {
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n) c0 += -0.0 + sv[n] * av[n];
-          } else {
-            for (uint32_t n = 0; n < len; ++n) c0 += -0.0 - sv[n] * av[n];
-          }
-        } else {
-          const double a0 = av[0];
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n) c0 += -0.0 + sv[n] * a0;
-          } else {
-            for (uint32_t n = 0; n < len; ++n) c0 += -0.0 - sv[n] * a0;
-          }
-        }
-      }
-      c[0] = c0;
-    } else {
-      if (e) {
-        if (r.sa) {
-          for (uint32_t n = 0; n < len; ++n) {
-            const double p = sv[n] * av[n];
-            fold_add(c[n], neg_p ? -0.0 - p : -0.0 + p, e[n]);
-          }
-        } else {
-          const double a0 = av[0];
-          for (uint32_t n = 0; n < len; ++n) {
-            const double p = sv[n] * a0;
-            fold_add(c[n], neg_p ? -0.0 - p : -0.0 + p, e[n]);
-          }
-        }
-      } else {
-        if (r.sa) {
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n) c[n] += -0.0 + sv[n] * av[n];
-          } else {
-            for (uint32_t n = 0; n < len; ++n) c[n] += -0.0 - sv[n] * av[n];
-          }
-        } else {
-          const double a0 = av[0];
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n) c[n] += -0.0 + sv[n] * a0;
-          } else {
-            for (uint32_t n = 0; n < len; ++n) c[n] += -0.0 - sv[n] * a0;
-          }
-        }
-      }
-    }
-  }
-
-  if (r.cc != kNone) {
-    double* const c = adj + r.cc;
-    double* const e = r.ec != kNone ? (adj + r.ec) : nullptr;
-    if (r.sc == 0) {
-      double c0 = c[0];
-      if (e) {
-        double e0 = e[0];
-        if (!neg_c) {
-          for (uint32_t n = 0; n < len; ++n) fold_add(c0, -0.0 + sv[n], e0);
-        } else {
-          for (uint32_t n = 0; n < len; ++n) fold_add(c0, -0.0 - sv[n], e0);
-        }
-        e[0] = e0;
-      } else {
-        if (!neg_c) {
-          for (uint32_t n = 0; n < len; ++n) c0 += -0.0 + sv[n];
-        } else {
-          for (uint32_t n = 0; n < len; ++n) c0 += -0.0 - sv[n];
-        }
-      }
-      c[0] = c0;
-    } else {
-      if (e) {
-        if (!neg_c) {
-          for (uint32_t n = 0; n < len; ++n) fold_add(c[n], -0.0 + sv[n], e[n]);
-        } else {
-          for (uint32_t n = 0; n < len; ++n) fold_add(c[n], -0.0 - sv[n], e[n]);
-        }
-      } else {
-        if (!neg_c) {
-          for (uint32_t n = 0; n < len; ++n) c[n] += -0.0 + sv[n];
-        } else {
-          for (uint32_t n = 0; n < len; ++n) c[n] += -0.0 - sv[n];
-        }
-      }
-    }
-  }
-}
-
-[[gnu::noinline]] void vm_adj_bin_gen(const VmBinRule& r,
-                                      const double* __restrict vals,
-                                      double* __restrict adj) {
-  double* const ca = r.ca != kNone ? (adj + r.ca) : nullptr;
-  double* const cb = r.cb != kNone ? (adj + r.cb) : nullptr;
-  const double* const av = vals + r.va;
-  const double* const bv = vals + r.vb;
-  const double* const yv = vals + r.vy;
-  const double* const sv = vals + r.vseed;
-  const BinaryOp bop = (BinaryOp)r.bop;
-  if (r.ow) {
-    for (uint32_t n = 0; n < r.len; ++n) {
-      const uint32_t ia = n * r.sa, ib = n * r.sb;
-      double ra = 0.0, rb = 0.0;
-      switch (bop) {
-        case BinaryOp::Add:
-          ra = sv[n];
-          rb = sv[n];
-          break;
-        case BinaryOp::Sub:
-          ra = sv[n];
-          rb = -sv[n];
-          break;
-        case BinaryOp::Mul:
-          ra = sv[n] * bv[ib];
-          rb = sv[n] * av[ia];
-          break;
-        default:
-          binary_pullback(bop, r.law, av[ia], bv[ib], yv[n], sv[n], ra, rb);
-          break;
-      }
-      if (ca) ca[ia] = ra;
-      if (cb) cb[ib] = rb;
-    }
-  } else {
-    double sink_a = 0.0, sink_b = 0.0;
-    switch (bop) {
-      case BinaryOp::Add:
-        for (uint32_t n = 0; n < r.len; ++n) {
-          if (ca) ca[n * r.sa] += sv[n];
-          if (cb) cb[n * r.sb] += sv[n];
-        }
-        break;
-      case BinaryOp::Sub:
-        for (uint32_t n = 0; n < r.len; ++n) {
-          if (ca) ca[n * r.sa] += sv[n];
-          if (cb) cb[n * r.sb] -= sv[n];
-        }
-        break;
-      case BinaryOp::Mul:
-        for (uint32_t n = 0; n < r.len; ++n) {
-          const uint32_t ia = n * r.sa, ib = n * r.sb;
-          if (ca) ca[ia] += sv[n] * bv[ib];
-          if (cb) cb[ib] += sv[n] * av[ia];
-        }
-        break;
-      default:
-        for (uint32_t n = 0; n < r.len; ++n) {
-          const uint32_t ia = n * r.sa, ib = n * r.sb;
-          double& ra = ca ? ca[ia] : sink_a;
-          double& rb = cb ? cb[ib] : sink_b;
-          binary_pullback(bop, r.law, av[ia], bv[ib], yv[n], sv[n], ra, rb);
-        }
-        break;
-    }
-  }
-}
-
-[[gnu::noinline]] void vm_adj_fma_rule(const VmFmaRule& r,
-                                       const double* __restrict vals,
-                                       double* __restrict adj) {
-  double* const ca = r.ca != kNone ? (adj + r.ca) : nullptr;
-  double* const cb = r.cb != kNone ? (adj + r.cb) : nullptr;
-  double* const cc = r.cc != kNone ? (adj + r.cc) : nullptr;
-  const double* const av = vals + r.va;
-  const double* const bv = vals + r.vb;
-  const double* const sv = vals + r.vseed;
-  const bool ow = (r.flags & 1u) != 0;
-  const bool neg_p = (r.flags & 2u) != 0;
-  const bool neg_c = (r.flags & 4u) != 0;
-  for (uint32_t n = 0; n < r.len; ++n) {
-    const double t = sv[n];
-    const uint32_t ia = n * r.sa, ib = n * r.sb, ic = n * r.sc;
-    if (ow) {
-      if (neg_p) {
-        if (ca) ca[ia] = -(t * bv[ib]);
-        if (cb) cb[ib] = -(t * av[ia]);
-      } else {
-        if (ca) ca[ia] = t * bv[ib];
-        if (cb) cb[ib] = t * av[ia];
-      }
-      if (cc) cc[ic] = neg_c ? -t : t;
-    } else {
-      if (neg_p) {
-        if (ca) ca[ia] -= t * bv[ib];
-        if (cb) cb[ib] -= t * av[ia];
-      } else {
-        if (ca) ca[ia] += t * bv[ib];
-        if (cb) cb[ib] += t * av[ia];
-      }
-      if (cc) {
-        if (neg_c)
-          cc[ic] -= t;
-        else
-          cc[ic] += t;
-      }
-    }
-  }
-}
-
-[[gnu::noinline]] void vm_adj_unary_v(const VmUnaryVRule& r,
-                                      const double* __restrict vals,
-                                      double* __restrict adj) {
-  double* const c = adj + r.c_dst;
-  const double* const xv = vals + r.vx;
-  const double* const yv = vals + r.vy;
-  const double* const sv = vals + r.vseed;
-  const UnaryOp uop = (UnaryOp)(r.op_aux & 0xFFFFu);
-  const uint32_t uaux = r.op_aux >> 16;
-  if (r.ow) {
-    for (uint32_t n = 0; n < r.len; ++n) {
-      double acc = 0.0;
-      unary_pullback(uop, uaux, xv[n], yv[n], sv[n], acc);
-      c[n] = acc;
-    }
-  } else {
-    for (uint32_t n = 0; n < r.len; ++n)
-      unary_pullback(uop, uaux, xv[n], yv[n], sv[n], c[n]);
-  }
-}
-
 [[gnu::noinline]] void vm_density_bwd(const VmDensityBwd& d,
                                       const VmDensityArg* args, TapeArena& tape,
                                       double* __restrict adj) {
@@ -7014,6 +6201,58 @@ int32_t interpret_op(const Module& m, uint32_t fn_idx, IrFrame& frame,
   }
 }
 
+// The C++ JIT's per-op fallback (jit_cpp.hpp): interpret_op with the op's
+// VM code compiled once and kept, and a block-plan cache of its own, so
+// that an op that the JIT does not lower costs what it costs in the VM.
+struct CachedOpVm {
+  VmFunc vm;
+  BlockPlanCache plans;
+  VmScratch sc;
+  const double* data = nullptr;
+  bool kernel = false;
+  Skips skips;
+};
+
+void* interpret_op_prepare(const Module& m, uint32_t fn_idx, IrFrame& frame,
+                           OpId oi, const FallbackSkips& sk) noexcept {
+  try {
+    auto c = std::make_unique<CachedOpVm>();
+    const Op op = m.op(oi);
+    c->kernel = op.kind == OpKind::CallKernel || op.kind == OpKind::Rng;
+    c->data = frame.data;
+    c->skips = Skips{sk.skip, sk.n, sk.data, sk.source, sk.n_source};
+    if (!c->kernel) {
+      VmCompiler compiler(m, m.functions[fn_idx], frame, c->skips, &c->plans,
+                          false);
+      compiler.compile_single_op_into(oi, c->vm);
+    }
+    return c.release();
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+void interpret_op_release(void* p) noexcept {
+  delete static_cast<CachedOpVm*>(p);
+}
+
+int32_t interpret_op_cached(void* p, const Module& m, uint32_t fn_idx,
+                            IrFrame& frame, OpId oi) noexcept {
+  auto* c = static_cast<CachedOpVm*>(p);
+  if (!c || (!c->kernel && c->data != frame.data))
+    return interpret_op(m, fn_idx, frame, oi);
+  try {
+    if (c->kernel)
+      return ColdCtx{m, m.functions[fn_idx], fn_idx, frame, c->skips}
+          .exec_fallback_op(oi);
+    return exec_vm(c->vm, m, fn_idx, frame, c->skips, c->sc, nullptr,
+                   &c->plans);
+  } catch (...) {
+    frame.exception = std::current_exception();
+    return 1;
+  }
+}
+
 struct InterpRunner::VmCache {
   struct Slot {
     std::unique_ptr<VmFunc> func;
@@ -7053,6 +6292,11 @@ void SiteStorage::bind(const Module& m, IrFrame& frame, EvalState& eval) {
   frame.eval_state = &eval;
   frame.states = state_ptrs_.data();
   frame.module = &m;
+  frame.op_cache = &op_cache_;
+}
+
+FrameOpCache::~FrameOpCache() {
+  for (auto& kv : ops) interpret_op_release(kv.second);
 }
 
 namespace {

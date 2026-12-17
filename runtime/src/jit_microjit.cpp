@@ -1,0 +1,1289 @@
+// The C++ JIT's driver, environment, control flow and scalar lowering (see
+// jit_microjit.hpp and jit_microjit_emit.hpp).
+//
+// Each function of the module becomes one microjit function,
+// int32_t (IrFrame*, const void* base), that returns 0, or 1 with the
+// exception stored in the frame.
+#include "jit_microjit_emit.hpp"
+
+#include <microjit/codegen.hpp>
+#include <microjit/exec.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <climits>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace stanli {
+namespace ir {
+namespace cppjit {
+
+using mj::Type;
+using mj::Value;
+using Sig = mj::Sig;
+
+const char* kind_name(OpKind k) {
+  static const char* names[] = {
+      "Const",       "Arg",         "Unary",        "Binary",
+      "Ternary",     "Cmp",         "Select",       "Cast",
+      "Extract",     "Insert",      "Gather",       "ScatterAdd",
+      "Broadcast",   "Reshape",     "Concat",       "Reduce",
+      "CallKernel",  "For",         "While",        "If",
+      "Yield",       "TargetAdd",   "Reject",       "FatalError",
+      "Print",       "Rng",         "TapePushF64",  "TapePopF64",
+      "TapePushBit", "TapePopBit",  "TapePushTrip", "TapePopTrip",
+      "TapeReadF64", "TapeReadBit", "TapeReadTrip", "AdjAccum",
+      "AdjZero",     "AdjRead",     "Copy",         "CheckIndex",
+      "DotRun",      "CustomVjp"};
+  return (size_t)k < sizeof names / sizeof *names ? names[(size_t)k] : "?";
+}
+
+// ===========================================================================
+// Driver
+// ===========================================================================
+
+uint64_t fork_epoch() noexcept { return mj::fork_epoch(); }
+
+bool target_supported() noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || \
+    defined(_M_X64)
+  return mj::host_can_run(mj::Target::host());
+#else
+  return false;
+#endif
+}
+
+bool built() noexcept { return target_supported(); }
+
+namespace {
+const Sig kEntrySig{Type::I32, {Type::I64, Type::I64}};
+
+// The target: the host's best tier, or the one that STANLI_CPP_JIT names
+// (sse2, sse41, avx2 on x86-64) when the host can run it.
+mj::Target pick_target() {
+  mj::Target t = mj::Target::host();
+  const char* v = std::getenv("STANLI_CPP_JIT");
+  if (!v || t.isa != mj::Isa::X64) return t;
+  const std::string s(v);
+  mj::Target want = t;
+  if (s == "sse2")
+    want = mj::Target::x64_sse2(t.abi);
+  else if (s == "sse41")
+    want = mj::Target::x64_sse41(t.abi);
+  else if (s == "avx2")
+    want = mj::Target::x64_avx2(t.abi);
+  return mj::host_can_run(want) ? want : t;
+}
+}  // namespace
+
+Code::~Code() {
+  for (auto& e : installs)
+    for (auto& f : e->fn) mj::release(f);
+}
+
+const ExecMem* Code::current() const noexcept {
+  const ExecMem* e = exec.load(std::memory_order_acquire);
+  if (e && is_current(*e)) return e;
+  // First run after a fork (or a refused install): install the code again.
+  std::lock_guard<std::mutex> lock(install_mu);
+  e = exec.load(std::memory_order_relaxed);
+  if (e && is_current(*e)) return e;
+  try {
+    auto fresh = std::make_unique<ExecMem>();
+    std::string err;
+    for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k) {
+      if (!has[k]) continue;
+      if (!mj::install(fn[k], fresh->fn[k], &err)) {
+        for (auto& f : fresh->fn) mj::release(f);
+        return nullptr;
+      }
+    }
+    installs.push_back(std::move(fresh));
+    exec.store(installs.back().get(), std::memory_order_release);
+    return installs.back().get();
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+Compiled compile(const Module& m,
+                 const uint32_t want[STANLI_SLR1_ENTRY_COUNT]) {
+  Compiled c;
+  const auto t0 = std::chrono::steady_clock::now();
+  if (!target_supported()) {
+    c.error = "unsupported target";
+    return c;
+  }
+  try {
+    auto code = std::make_shared<Code>();
+    code->m = &m;
+    const mj::Target target = pick_target();
+    // InterpRunner's prefill (stanlir_interp.cpp): the Const and Arg ops
+    // whose slots the runner fills, and per value of two or more elements the
+    // op whose pool or data kernels read in place.
+    std::vector<uint8_t> skip = fill_once_ops(m);
+    if (skip.empty()) skip.assign(m.num_ops(), 0);
+    for (uint32_t oi = 0; oi < (uint32_t)skip.size(); ++oi) {
+      if (skip[oi] != 2) continue;
+      const Op op = m.op(OpId{oi});
+      const int64_t len = m.types[m.out(op, 0).v].size();
+      if ((size_t)op.aux + (size_t)len > m.data_pool.size()) skip[oi] = 0;
+    }
+    for (uint32_t oi = 0; oi < (uint32_t)skip.size(); ++oi) {
+      if (!skip[oi]) continue;
+      const ValueId y = m.out(m.op(OpId{oi}), 0);
+      if (m.types[y.v].size() < 2) continue;
+      if (code->source.empty()) code->source.assign(m.types.size(), -1);
+      code->source[y.v] = (int32_t)oi;
+    }
+    code->skip = skip;
+    const stanli_jit_frame_offsets fo = make_frame_offsets();
+    std::string kinds;
+    const bool dump = debug_env("STANLI_CPP_JIT_DUMP_IR") != nullptr;
+    for (int e = 0; e < STANLI_SLR1_ENTRY_COUNT; ++e) {
+      if (want[e] == kNone) continue;
+      Emitter em(m, want[e], *code, c.stats, skip, fo, target);
+      mj::Function fn;
+      if (!em.build(fn)) {
+        c.error = "emit: " + em.error();
+        return c;
+      }
+#ifndef STANLI_NO_STDIO
+      if (dump) std::fprintf(stderr, "%s\n", mj::dump(fn).c_str());
+#else
+      (void)dump;
+#endif
+      std::string err;
+      mj::CompileTimes times;
+      if (!mj::compile(fn, target, code->fn[e], &err, mj::CompileOptions{},
+                       &times)) {
+        c.error = "microjit: " + err;
+        return c;
+      }
+      code->has[e] = true;
+      c.stats.code_bytes += code->fn[e].bytes.size();
+      if (!kinds.empty()) kinds += ";";
+      kinds += em.fallback_kinds();
+    }
+    if (!code->current()) {
+      c.error = "no executable memory";
+      return c;
+    }
+    c.stats.fallback_kinds = kinds;
+    c.code = std::move(code);
+  } catch (const std::exception& e) {
+    c.error = std::string("exception: ") + e.what();
+  }
+  c.stats.compile_us = std::chrono::duration<double, std::micro>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+  return c;
+}
+
+EntryFn entry_fn(const Code& code, const ExecMem& e, int entry) noexcept {
+  if (entry < 0 || entry >= STANLI_SLR1_ENTRY_COUNT || !code.has[entry] ||
+      !e.fn[entry].mem)
+    return nullptr;
+  return mj::entry_as<EntryFn>(e.fn[entry]);
+}
+
+EntryFn entry_fn(const Code& code, int entry) noexcept {
+  const ExecMem* e = code.current();
+  return e ? entry_fn(code, *e, entry) : nullptr;
+}
+
+bool is_current(const ExecMem& e) noexcept {
+  bool any = false;
+  for (const auto& f : e.fn) {
+    if (!f.mem) continue;
+    if (!mj::current(f)) return false;
+    any = true;
+  }
+  return any;
+}
+
+int32_t run(const Code& code, int entry, IrFrame& frame) noexcept {
+  if (code.needs_own_data && code.m &&
+      frame.data !=
+          (code.m->data_pool.empty() ? nullptr : code.m->data_pool.data()))
+    return -1;  // other data bound: the interpreter copies the Arg ops
+  const EntryFn fn = entry_fn(code, entry);
+  if (!fn) return -1;
+  return fn(&frame, nullptr);
+}
+
+// ===========================================================================
+// Emitter: setup and the deferral analysis
+// ===========================================================================
+
+Emitter::Emitter(const Module& m, uint32_t fn_idx, Code& code, Stats& st,
+                 const std::vector<uint8_t>& skip,
+                 const stanli_jit_frame_offsets& fo, const mj::Target& target)
+    : m_(m),
+      fn_(m.functions[fn_idx]),
+      fn_idx_(fn_idx),
+      code_(code),
+      st_(st),
+      skip_(skip),
+      fo_(fo),
+      target_(target),
+      W_(target.f64_lanes()) {
+  // Developer switches (STANLI_DEBUG_SWITCHES builds only).
+  const char* lim = debug_env("STANLI_CPP_JIT_NATIVE_LIMIT");
+  native_limit_ = lim ? std::atoll(lim) : -1;
+  no_block_ = debug_env("STANLI_CPP_JIT_NO_BLOCK") != nullptr;
+  poison_bank_ = debug_env("STANLI_CPP_JIT_POISON_BANK") != nullptr;
+  list_ops_ = debug_env("STANLI_CPP_JIT_LIST") != nullptr;
+  why_ = debug_env("STANLI_CPP_JIT_WHY") != nullptr;
+  fn_consts_ = collect_fn_consts(m, fn_);
+}
+
+// The regions of function `f` (body first), with each region's parent.
+void Emitter::walk_regions(const Function& f, std::vector<uint32_t>& order,
+                           std::vector<int64_t>& parent) const {
+  std::vector<uint32_t> todo{f.body.v};
+  std::vector<uint8_t> walked(m_.regions.size(), 0);
+  while (!todo.empty()) {
+    const uint32_t r = todo.back();
+    todo.pop_back();
+    if (r >= walked.size() || walked[r]) continue;
+    walked[r] = 1;
+    order.push_back(r);
+    for (OpId oi : m_.region(RegionId{r}).ops) {
+      const Op op = m_.op(oi);
+      for (int k = 0; k < op.n_regions; ++k) {
+        const uint32_t sub = op.region_id(k).v;
+        if (sub < parent.size() && parent[sub] < 0) parent[sub] = r;
+        todo.push_back(sub);
+      }
+    }
+  }
+}
+
+// Per function: def[v] = the region that defines v (by an op or as a region
+// argument; -2 when it is defined twice); reads = (value, region) of every
+// distinct operand.
+void Emitter::defs_and_reads(
+    const Function& f, const std::vector<uint32_t>& order,
+    std::vector<int64_t>& def,
+    std::vector<std::pair<uint32_t, uint32_t>>& reads) const {
+  const size_t nv = def.size();
+  const auto define = [&](uint32_t v, uint32_t r) {
+    if (v < nv) def[v] = def[v] == -1 ? (int64_t)r : -2;
+  };
+  for (uint32_t r : order) {
+    if (r != f.body.v)
+      for (ValueId a : m_.region(RegionId{r}).args) define(a.v, r);
+    for (OpId oi : m_.region(RegionId{r}).ops) {
+      const Op op = m_.op(oi);
+      for (int k = 0; k < op.n_out; ++k) define(out(op, k).v, r);
+      for (int k = 0; k < op.n_in; ++k) {
+        const uint32_t v = in(op, k).v;
+        if (v >= nv) continue;
+        bool seen = false;
+        for (int q = 0; q < k; ++q) seen |= in(op, q).v == v;
+        if (!seen) reads.push_back({v, r});
+      }
+    }
+  }
+}
+
+bool Emitter::within(const std::vector<int64_t>& parent, int64_t r,
+                     int64_t outer) const {
+  for (int guard = 0; r >= 0 && guard < 256; ++guard, r = parent[(size_t)r])
+    if (r == outer) return true;
+  return false;
+}
+
+// Per value of this function: whether its store may be skipped once its
+// readers have all been emitted, and how many of the function's ops read
+// it. Functions share value ids (the joint gradient repeats the log
+// density's ops), so the analysis is per function; a value that some
+// function reads without defining it (Code::defer_shared) or that is a
+// parameter or result of any function is always stored. Readers in
+// regions nested in the value's own region are fine: they are emitted
+// while the value's register is still live. Yields count as readers that
+// are never emitted, so a yielded value is always stored.
+void Emitter::build_defer() {
+  const size_t nv = m_.types.size();
+  if (code_.defer_shared.empty()) {
+    std::vector<uint8_t> shared(nv, 0);
+    for (const Function& g : m_.functions) {
+      for (ValueId v : g.results)
+        if (v.v < nv) shared[v.v] = 1;
+      for (ValueId v : g.params)
+        if (v.v < nv) shared[v.v] = 1;
+      std::vector<uint32_t> order;
+      std::vector<int64_t> gparent(m_.regions.size(), -1), def(nv, -1);
+      std::vector<std::pair<uint32_t, uint32_t>> reads;
+      walk_regions(g, order, gparent);
+      defs_and_reads(g, order, def, reads);
+      for (const auto& vr : reads)
+        if (def[vr.first] < 0 || !within(gparent, vr.second, def[vr.first]))
+          shared[vr.first] = 1;
+    }
+    code_.defer_shared = std::move(shared);
+  }
+  std::vector<uint32_t> order;
+  std::vector<int64_t> parent(m_.regions.size(), -1), def(nv, -1);
+  std::vector<std::pair<uint32_t, uint32_t>> reads;
+  walk_regions(fn_, order, parent);
+  defs_and_reads(fn_, order, def, reads);
+  defer_.readers.assign(nv, 0);
+  for (const auto& vr : reads) ++defer_.readers[vr.first];
+  defer_.ok.assign(nv, 0);
+  for (size_t v = 0; v < nv; ++v)
+    defer_.ok[v] = !code_.defer_shared[v] && def[v] >= 0 &&
+                   defer_.readers[v] > 0 && m_.types[v].size() == 1;
+}
+
+void Emitter::read_by(const Op& op) {
+  for (int k = 0; k < op.n_in; ++k) {
+    const ValueId v = in(op, k);
+    if (v.v >= remaining_.size()) continue;
+    bool seen = false;
+    for (int q = 0; q < k; ++q) seen |= in(op, q).v == v.v;
+    if (!seen && remaining_[v.v] > 0) --remaining_[v.v];
+  }
+}
+
+std::string Emitter::fallback_kinds() const {
+  std::string s;
+  for (auto& kv : fb_kinds_) {
+    if (!s.empty()) s += ",";
+    s += kv.first + "x" + std::to_string(kv.second);
+  }
+  return s;
+}
+
+// ===========================================================================
+// The function
+// ===========================================================================
+
+mj::Block Emitter::block(const std::vector<Type>& params, bool cold) {
+  const mj::Block blk = b().block(params);
+  if (cold) b().set_cold(blk);
+  return blk;
+}
+
+bool Emitter::build(mj::Function& out) {
+  mj::Builder builder(out, W_, kEntrySig);
+  b_ = &builder;
+  build_defer();
+  remaining_ = defer_.readers;
+  F_ = b().arg(0);
+  V_ = b().load(Type::I64, F_, (int32_t)fo_.vals);
+  A_ = b().load(Type::I64, F_, (int32_t)fo_.adj);
+  // The failure exit: lp_comp gets zero (run_vm_function) and the call
+  // returns 1. What else the environment holds is not stored: a failed call
+  // leaves vals as the interpreter would not, and nothing reads them.
+  fail_blk_ = block({}, true);
+  // The function's own target compensation (kCompensated TargetAdds) starts
+  // at zero and is added to lp when it returns; lp_comp then gets back its
+  // caller's value.
+  outer_comp_ = b().load(Type::F64, F_, (int32_t)fo_.lp_comp);
+  putk(kKeyLpComp, cf(0.0));
+  emit_fill_ctxs();
+  OpId y;
+  emit_region(fn_.body, &y, 0);
+  if (!err_.empty()) return false;
+  const Value lp = b().add(getk(kKeyLp), getk(kKeyLpComp));
+  putk(kKeyLp, lp);
+  putk(kKeyLpComp, outer_comp_);
+  flush();
+  b().ret(ci32(0));
+  b().set_block(fail_blk_);
+  b().store(cf(0.0), F_, (int32_t)fo_.lp_comp);
+  b().ret(ci32(1));
+  b_ = nullptr;
+  return err_.empty();
+}
+
+// ===========================================================================
+// The environment
+// ===========================================================================
+
+int32_t Emitter::key_disp(int64_t key) const {
+  switch (key) {
+    case kKeyLp:
+      return (int32_t)fo_.lp;
+    case kKeyLpComp:
+      return (int32_t)fo_.lp_comp;
+    case kKeyTapeTop:
+      return (int32_t)fo_.tape_f64_top;
+    case kKeyTapeCur:
+      return (int32_t)fo_.tape_f64_cursor;
+    case kKeyTapeBase:
+      return (int32_t)fo_.tape_f64;
+    default:
+      return (int32_t)(key * 8);
+  }
+}
+
+Value Emitter::load_key(int64_t key) {
+  if (key >= 0 && key * 8 > INT32_MAX) {
+    fail("vals offset out of range");
+    return cf(0.0);
+  }
+  return b().load(key_type(key), key_base(key), key_disp(key));
+}
+
+void Emitter::store_key(int64_t key, Value v) {
+  if (key == kKeyTapeBase) return;  // never written by generated code
+  if (key >= 0 && key * 8 > INT32_MAX) {
+    fail("vals offset out of range");
+    return;
+  }
+  b().store(v, key_base(key), key_disp(key));
+}
+
+Value Emitter::get(ValueId v, int64_t k) {
+  if (L(v) == 1) {
+    const auto c = fn_consts_.vals.find(v.v);
+    if (c != fn_consts_.vals.end()) return cf(c->second);
+  }
+  const int64_t slot = voff(v) + k;
+  const auto it = env_.find(slot);
+  if (it != env_.end()) return it->second.v;
+  const Value x = load_key(slot);
+  env_[slot] = Ent{x, Value{}, false, false, kNone};
+  return x;
+}
+
+bool Emitter::get_exact_int(ValueId v, int64_t k, Value* i) {
+  if (L(v) == 1) {
+    for (const LoopIv& iv : loop_ivs_)
+      if (iv.v == v.v && iv.known && iv.lo >= INT32_MIN && iv.hi <= INT32_MAX) {
+        *i = b().narrow(iv.ctr);
+        return true;
+      }
+    const auto c = fn_consts_.vals.find(v.v);
+    if (c != fn_consts_.vals.end()) {
+      const double x = c->second;
+      if (x >= INT32_MIN && x <= INT32_MAX && x == std::trunc(x)) {
+        *i = ci32((int32_t)x);
+        return true;
+      }
+      return false;
+    }
+  }
+  const auto it = env_.find(voff(v) + k);
+  if (it != env_.end() && it->second.i.valid() && it->second.iexact) {
+    *i = it->second.i;
+    return true;
+  }
+  return false;
+}
+
+Value Emitter::geti(ValueId v, int64_t k) {
+  Value i;
+  if (get_exact_int(v, k, &i)) return i;
+  const Value x = get(v, k);
+  if (L(v) == 1 && fn_consts_.vals.count(v.v)) {
+    // static_cast<int> of a constant that is not an exact int.
+    return b().f64_to_i32(x);
+  }
+  auto& e = env_[voff(v) + k];
+  if (e.i.valid()) return e.i;
+  // to_int is static_cast<int>, which truncates. Stan's ints are always in
+  // range; out of range, the host's conversion and microjit's may differ.
+  e.i = b().f64_to_i32(x);
+  e.iexact = false;
+  return e.i;
+}
+
+void Emitter::put(ValueId v, int64_t k, Value x, Value iv, bool exact) {
+  const int64_t slot = voff(v) + k;
+  env_[slot] = Ent{x, iv, iv.valid() && exact, true, L(v) == 1 ? v.v : kNone};
+}
+
+Value Emitter::getk(int64_t key) {
+  const auto it = env_.find(key);
+  if (it != env_.end()) return it->second.v;
+  const Value x = load_key(key);
+  env_[key] = Ent{x, Value{}, false, false, kNone};
+  return x;
+}
+
+void Emitter::putk(int64_t key, Value x) {
+  env_[key] = Ent{x, Value{}, false, true, kNone};
+}
+
+void Emitter::flush() {
+  for (auto it = env_.begin(); it != env_.end();) {
+    Ent& e = it->second;
+    if (e.dirty) {
+      if (!needed(e)) {
+        it = env_.erase(it);
+        continue;
+      }
+      store_key(it->first, e.v);
+      e.dirty = false;
+    }
+    ++it;
+  }
+}
+
+void Emitter::flush_range(int64_t lo, int64_t hi) {
+  for (auto it = env_.lower_bound(lo); it != env_.end() && it->first < hi;
+       ++it) {
+    Ent& e = it->second;
+    if (e.dirty && needed(e)) {
+      store_key(it->first, e.v);
+      e.dirty = false;
+    }
+  }
+}
+
+void Emitter::forget_range(int64_t lo, int64_t hi) {
+  env_.erase(env_.lower_bound(lo), env_.lower_bound(hi));
+}
+
+void Emitter::forget_frame() { env_.erase(env_.begin(), env_.lower_bound(0)); }
+
+void Emitter::spill_all() {
+  flush();
+  env_.clear();
+}
+
+// ===========================================================================
+// Calls
+// ===========================================================================
+
+Value Emitter::call_helper(const void* fn, const Sig& sig,
+                           const std::vector<Value>& args) {
+  flush();
+  forget_frame();  // the callee may read or change lp and the tape
+  last_adj_ = LastAdj{};
+  return b().call(fn, sig, args);
+}
+
+Value Emitter::call_pure(const void* fn, const Sig& sig,
+                         const std::vector<Value>& args) {
+  return b().call(fn, sig, args);
+}
+
+void Emitter::check_rc(Value rc) {
+  const mj::Block ok = block();
+  b().br_cond(rc, fail_blk_, {}, ok, {});
+  b().set_block(ok);
+}
+
+void Emitter::fallback(OpId oi, const Op& op, int depth, bool count) {
+  auto slot = std::make_unique<FallbackSlot>();
+  slot->m = &m_;
+  slot->sk = FallbackSkips{code_.skip.data(), code_.skip.size(),
+                           m_.data_pool.empty() ? nullptr : m_.data_pool.data(),
+                           code_.source.empty() ? nullptr : code_.source.data(),
+                           code_.source.size()};
+  slot->fn = fn_idx_;
+  slot->op = oi.v;
+  const Value rc = call_helper((const void*)&h_fallback,
+                               Sig{Type::I32, {Type::I64, Type::I64}},
+                               {F_, ptr(slot.get())});
+  code_.slots.push_back(std::move(slot));
+  check_rc(rc);
+  // The op wrote its outputs (and, with regions, whatever they write).
+  if (op.n_regions > 0) {
+    env_.clear();
+  } else {
+    for (int k = 0; k < op.n_out; ++k) forget_value(out(op, k));
+  }
+  if (!count) return;
+#ifndef STANLI_NO_STDIO  // no stderr to print to
+  if (why_) {
+    std::string ins, outs;
+    for (int k = 0; k < op.n_in; ++k) {
+      const ValueId v = in(op, k);
+      ins += std::to_string(L(v)) + (has_cell(v) ? "c" : "") + " ";
+    }
+    for (int k = 0; k < op.n_out; ++k)
+      outs += std::to_string(L(out(op, k))) + " ";
+    std::fprintf(stderr,
+                 "cppjit-why: d%d %s.%u law=%u fl=%u aux=%u in=[%s] out=[%s]\n",
+                 depth, kind_name(op.kind), op.sub, op.law, op.flags, op.aux,
+                 ins.c_str(), outs.c_str());
+  }
+#else
+  (void)depth;
+#endif
+  ++st_.ops_fallback;
+  if (op.kind == OpKind::CallKernel || op.kind == OpKind::Rng)
+    ++st_.kernel_calls;
+  char key[48];
+  std::snprintf(key, sizeof key, "%s.%u%s", kind_name(op.kind), op.sub,
+                depth > 0 ? "@loop" : "");
+  ++fb_kinds_[key];
+}
+
+// ===========================================================================
+// Control flow
+// ===========================================================================
+
+void Emitter::join(std::vector<Arm> arms) {
+  // Keys that every arm has: the same value stays; differing values that
+  // memory may not hold become parameters. A key that only some arms have
+  // is stored in those arms (when memory needs it) and forgotten.
+  Env merged;
+  std::vector<int64_t> params;
+  std::vector<Type> types;
+  std::vector<std::vector<int64_t>> stores(arms.size());
+  std::map<int64_t, int> count;
+  for (const Arm& a : arms)
+    for (const auto& kv : a.env) ++count[kv.first];
+  for (const auto& kc : count) {
+    const int64_t key = kc.first;
+    if (kc.second == (int)arms.size()) {
+      const Ent& e0 = arms[0].env.at(key);
+      bool same = true, dirty = false, same_val = true, same_i = true;
+      bool exact = e0.iexact;
+      for (const Arm& a : arms) {
+        const Ent& e = a.env.at(key);
+        same &= e.v == e0.v;
+        dirty |= e.dirty;
+        same_val &= e.val == e0.val;
+        same_i &= e.i == e0.i;
+        exact &= e.iexact;
+      }
+      if (same) {
+        merged[key] = Ent{e0.v, same_i ? e0.i : Value{}, same_i && exact, dirty,
+                          same_val ? e0.val : kNone};
+        continue;
+      }
+      if (dirty) {
+        params.push_back(key);
+        types.push_back(key_type(key));
+        continue;
+      }
+      continue;  // clean everywhere: memory has it
+    }
+    for (size_t q = 0; q < arms.size(); ++q) {
+      const auto it = arms[q].env.find(key);
+      if (it != arms[q].env.end() && it->second.dirty && needed(it->second))
+        stores[q].push_back(key);
+    }
+  }
+  const mj::Block j = block(types);
+  for (size_t q = 0; q < arms.size(); ++q) {
+    b().set_block(arms[q].blk);
+    for (int64_t key : stores[q]) store_key(key, arms[q].env.at(key).v);
+    std::vector<Value> args;
+    for (int64_t key : params) args.push_back(arms[q].env.at(key).v);
+    b().br(j, args);
+  }
+  b().set_block(j);
+  for (size_t p = 0; p < params.size(); ++p) {
+    // The value of the parameter's StanLIR value when every arm agrees.
+    uint32_t val = arms[0].env.at(params[p]).val;
+    for (const Arm& a : arms)
+      if (a.env.at(params[p]).val != val) val = kNone;
+    merged[params[p]] = Ent{b().param(j, (int)p), Value{}, false, true, val};
+  }
+  env_ = std::move(merged);
+}
+
+void Emitter::scan_region(RegionId r, RegionInfo& ri,
+                          std::unordered_set<uint32_t>& defined) {
+  const Region& reg = m_.region(r);
+  const auto write_val = [&](ValueId v) {
+    for (int64_t k = 0; k < L(v); ++k) ri.writes.insert(voff(v) + k);
+  };
+  for (ValueId a : reg.args) {
+    defined.insert(a.v);
+    write_val(a);
+  }
+  for (OpId oi : reg.ops) {
+    const Op op = m_.op(oi);
+    for (int k = 0; k < op.n_in; ++k) {
+      const ValueId v = in(op, k);
+      if (defined.count(v.v) || fn_consts_.vals.count(v.v)) continue;
+      for (int64_t j = 0; j < L(v); ++j) ri.reads_outside.insert(voff(v) + j);
+    }
+    for (int k = 0; k < op.n_out; ++k) {
+      defined.insert(out(op, k).v);
+      write_val(out(op, k));
+    }
+    switch (op.kind) {
+      case OpKind::TargetAdd:
+        ri.writes.insert(kKeyLp);
+        ri.writes.insert(kKeyLpComp);
+        break;
+      case OpKind::TapePushF64:
+        ri.writes.insert(kKeyTapeTop);
+        ri.writes.insert(kKeyTapeBase);
+        break;
+      case OpKind::TapePopF64:
+        ri.writes.insert(kKeyTapeTop);
+        break;
+      case OpKind::TapeReadF64:
+        ri.writes.insert(kKeyTapeCur);
+        break;
+      case OpKind::Const:
+      case OpKind::Unary:
+      case OpKind::Binary:
+      case OpKind::Ternary:
+      case OpKind::Cmp:
+      case OpKind::Select:
+      case OpKind::Cast:
+      case OpKind::Extract:
+      case OpKind::CheckIndex:
+      case OpKind::AdjRead:
+      case OpKind::AdjZero:
+      case OpKind::AdjAccum:
+      case OpKind::Insert:
+      case OpKind::Yield:
+      case OpKind::For:
+      case OpKind::While:
+      case OpKind::If:
+        break;
+      default:
+        ri.helper = true;
+        break;
+    }
+    for (int k = 0; k < op.n_regions; ++k)
+      scan_region(op.region_id(k), ri, defined);
+  }
+}
+
+const Emitter::RegionInfo& Emitter::region_info(RegionId r) {
+  auto it = rinfo_.find(r.v);
+  if (it != rinfo_.end()) return it->second;
+  RegionInfo ri;
+  std::unordered_set<uint32_t> defined;
+  scan_region(r, ri, defined);
+  if (ri.helper) {
+    // A helper may change lp and the tape (a fallback op, a kernel).
+    for (int64_t k = kKeyMin; k < 0; ++k) ri.writes.insert(k);
+  }
+  return rinfo_.emplace(r.v, std::move(ri)).first->second;
+}
+
+// The keys that a loop over regions `body` carries in header parameters:
+// `must` (its loop-carried slots), and each key of the environment that
+// the loop writes and that the body reads from outside, or that is a frame
+// field. Other environment keys that the loop writes are stored (when
+// memory needs them) and forgotten here.
+std::vector<int64_t> Emitter::loop_keys(const std::vector<RegionId>& body,
+                                        const std::vector<int64_t>& must) {
+  std::unordered_set<int64_t> writes, reads;
+  bool helper = false;
+  for (RegionId r : body) {
+    const RegionInfo& ri = region_info(r);
+    writes.insert(ri.writes.begin(), ri.writes.end());
+    reads.insert(ri.reads_outside.begin(), ri.reads_outside.end());
+    helper |= ri.helper;
+  }
+  // A body that calls helpers would store the dirty values on every trip.
+  if (helper) flush();
+  std::vector<int64_t> keys;
+  std::unordered_set<int64_t> in_keys;
+  for (int64_t k : must)
+    if (in_keys.insert(k).second) keys.push_back(k);
+  for (auto it = env_.begin(); it != env_.end();) {
+    const int64_t key = it->first;
+    if (!writes.count(key) || in_keys.count(key)) {
+      ++it;
+      continue;
+    }
+    if (key < 0 || reads.count(key)) {
+      keys.push_back(key);
+      in_keys.insert(key);
+      ++it;
+      continue;
+    }
+    if (it->second.dirty && needed(it->second)) store_key(key, it->second.v);
+    it = env_.erase(it);
+  }
+  // lp: a body that adds to the target keeps it in a register.
+  if (writes.count(kKeyLp) && !helper && !in_keys.count(kKeyLp)) {
+    keys.push_back(kKeyLp);
+    keys.push_back(kKeyLpComp);
+  }
+  std::sort(keys.begin(), keys.end());
+  keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  return keys;
+}
+
+mj::Block Emitter::loop_head(const std::vector<int64_t>& keys,
+                             const std::vector<Type>& extra_t,
+                             const std::vector<Value>& extra_v) {
+  std::vector<Type> types = extra_t;
+  std::vector<Value> args = extra_v;
+  for (int64_t key : keys) {
+    types.push_back(key_type(key));
+    args.push_back(key < 0 ? getk(key)
+                           : (env_.count(key) ? env_[key].v : getk(key)));
+  }
+  const mj::Block head = block(types);
+  b().br(head, args);
+  b().set_block(head);
+  for (size_t q = 0; q < keys.size(); ++q)
+    env_[keys[q]] = Ent{b().param(head, (int)(extra_t.size() + q)), Value{},
+                        false, true, kNone};
+  return head;
+}
+
+std::vector<Value> Emitter::back_args(const std::vector<int64_t>& keys) {
+  std::vector<Value> args;
+  for (int64_t key : keys) {
+    const auto it = env_.find(key);
+    args.push_back(it != env_.end() ? it->second.v : load_key(key));
+  }
+  return args;
+}
+
+bool Emitter::arm_fails(RegionId r) const {
+  for (OpId oi : m_.region(r).ops) {
+    const OpKind k = m_.op(oi).kind;
+    if (k == OpKind::Reject || k == OpKind::FatalError) return true;
+    if (k == OpKind::Yield) return false;
+  }
+  return false;
+}
+
+bool Emitter::arm_empty(RegionId r) const {
+  for (OpId oi : m_.region(r).ops) {
+    const Op o = m_.op(oi);
+    if (o.kind != OpKind::Yield || o.n_in != 0) return false;
+  }
+  return true;
+}
+
+bool Emitter::cold_if_shape(const Op& op) const {
+  if (op.kind != OpKind::If || op.n_out != 0 || (op.law & kIfPushBit) ||
+      L(in(op, 0)) != 1)
+    return false;
+  const RegionId r0 = op.region_id(0), r1 = op.region_id(1);
+  return (arm_fails(r0) && arm_empty(r1)) || (arm_fails(r1) && arm_empty(r0));
+}
+
+bool Emitter::region_has_loop(RegionId r) const {
+  for (OpId oi : m_.region(r).ops) {
+    const Op op = m_.op(oi);
+    if (op.kind == OpKind::For || op.kind == OpKind::While) return true;
+    for (int k = 0; k < op.n_regions; ++k)
+      if (region_has_loop(op.region_id(k))) return true;
+  }
+  return false;
+}
+
+Value Emitter::truth(ValueId v) {
+  Value i;
+  if (get_exact_int(v, 0, &i)) return i;
+  return b().cmp(mj::Cond::Ne, get(v), cf(0.0));  // NaN is true
+}
+
+void Emitter::copy_values(const ValueId* src, const ValueId* dst, size_t n) {
+  for (size_t k = 0; k < n; ++k) {
+    const int64_t len = L(dst[k]);
+    if (voff(src[k]) == voff(dst[k])) continue;
+    if (len <= kMaxUnroll) {
+      for (int64_t j = 0; j < len; ++j) {
+        const auto it = env_.find(voff(src[k]) + j);
+        Value iv;
+        bool exact = false;
+        if (it != env_.end()) {
+          iv = it->second.i;
+          exact = it->second.iexact;
+        }
+        put(dst[k], j, get(src[k], j), iv, exact);
+      }
+    } else {
+      flush_range(voff(src[k]), voff(src[k]) + len);
+      forget_value(dst[k]);
+      const Value d = b().add(V_, ci(voff(dst[k]) * 8));
+      const Value s = b().add(V_, ci(voff(src[k]) * 8));
+      call_pure((const void*)&h_copy,
+                Sig{Type::Void, {Type::I64, Type::I64, Type::I64}},
+                {d, s, ci(len)});
+    }
+  }
+}
+
+bool Emitter::sequential_ok(const ValueId* src, const ValueId* dst,
+                            size_t n) const {
+  for (size_t i = 0; i < n; ++i) {
+    const int64_t d0 = voff(dst[i]), d1 = d0 + L(dst[i]);
+    for (size_t j = 0; j < n; ++j) {
+      if (j == i) continue;
+      const int64_t s0 = voff(src[j]), s1 = s0 + L(src[j]);
+      if (d0 < s1 && s0 < d1) return false;
+    }
+  }
+  return true;
+}
+
+// An If whose one arm fails and whose other arm is empty: a test and a
+// branch to a cold block, which stores what memory needs, runs the arm
+// (which raises the error) and fails.
+bool Emitter::lower_cold_if(const Op& op, int depth) {
+  if (!cold_if_shape(op)) return false;
+  const RegionId r0 = op.region_id(0), r1 = op.region_id(1);
+  const bool then_fails = arm_fails(r0) && arm_empty(r1);
+  Value c = truth(in(op, 0));
+  if (!then_fails) c = b().cmp(mj::Cond::Eq, c, ci32(0));
+  const mj::Block cold = block({}, true), cont = block();
+  b().br_cond(c, cold, {}, cont, {});
+  const Env saved = env_;
+  b().set_block(cold);
+  OpId y;
+  emit_region(then_fails ? r0 : r1, &y, depth);
+  if (!err_.empty()) return true;
+  b().br(fail_blk_);
+  b().set_block(cont);
+  env_ = saved;
+  return true;
+}
+
+bool Emitter::lower_if(const Op& op, int depth) {
+  if (lower_cold_if(op, depth)) return true;
+  if (L(in(op, 0)) != 1) return false;
+  const Value c = truth(in(op, 0));
+  const mj::Block t = block(), f = block();
+  b().br_cond(c, t, {}, f, {});
+  const Env before = env_;
+  std::vector<Arm> arms;
+  for (int q = 0; q < 2; ++q) {
+    b().set_block(q == 0 ? t : f);
+    env_ = before;
+    OpId y;
+    emit_region(op.region_id(q), &y, depth);
+    if (!err_.empty()) return true;
+    if (op.n_out > 0) {
+      if (!y.valid()) return fail("if without yield"), true;
+      copy_values(&m_.operands[m_.op(y).first_in], &m_.operands[op.first_out],
+                  op.n_out);
+    }
+    arms.push_back(Arm{b().current(), env_});
+  }
+  join(std::move(arms));
+  if (op.law & kIfPushBit) {
+    const Value cd = get(in(op, 0));
+    const Value rc =
+        call_helper((const void*)&h_push_bit,
+                    Sig{Type::I32, {Type::I64, Type::F64}}, {F_, cd});
+    check_rc(rc);
+  }
+  return true;
+}
+
+// exec_while_64: before.args = inputs; loop { run before; exit with
+// outputs = its yield[1..] when yield[0] == 0; after.args = yield[1..];
+// run after; before.args = its yield }, then the trip count onto the tape
+// when the loop pushes it.
+bool Emitter::lower_while(const Op& op, int depth) {
+  if (op.n_regions != 2) return false;
+  const bool push = (op.law & kLoopPushTrip) != 0;
+  const Region& before = m_.region(op.region_id(0));
+  const Region& after = m_.region(op.region_id(1));
+  const size_t nb = before.args.size(), na = after.args.size();
+  if ((size_t)op.n_in != nb) return false;
+  const ValueId* init = &m_.operands[op.first_in];
+  const ValueId* outs = &m_.operands[op.first_out];
+  if (nb > 0 && !sequential_ok(init, before.args.data(), nb)) return false;
+  OpId yb{}, ya{};
+  for (OpId oi : before.ops)
+    if (m_.op(oi).kind == OpKind::Yield) yb = oi;
+  for (OpId oi : after.ops)
+    if (m_.op(oi).kind == OpKind::Yield) ya = oi;
+  if (!yb.valid() || !ya.valid()) return false;
+  const Op yob = m_.op(yb), yoa = m_.op(ya);
+  if (yob.n_in < 1 || L(in(yob, 0)) != 1 ||
+      (size_t)yob.n_in - 1 < std::max(na, (size_t)op.n_out) ||
+      (size_t)yoa.n_in < nb)
+    return false;
+  const ValueId* yb_vals = &m_.operands[yob.first_in + 1];
+  const ValueId* ya_vals = &m_.operands[yoa.first_in];
+  if ((na > 0 && !sequential_ok(yb_vals, after.args.data(), na)) ||
+      (op.n_out > 0 && !sequential_ok(yb_vals, outs, op.n_out)) ||
+      (nb > 0 && !sequential_ok(ya_vals, before.args.data(), nb)))
+    return false;
+  if (nb > 0) copy_values(init, before.args.data(), nb);
+  std::vector<int64_t> must;
+  for (size_t k = 0; k < nb; ++k)
+    if (L(before.args[k]) == 1) must.push_back(voff(before.args[k]));
+  const std::vector<int64_t> keys =
+      loop_keys({op.region_id(0), op.region_id(1)}, must);
+  const mj::Block head = loop_head(keys, {Type::I64}, {ci(0)});
+  const Value n = b().param(head, 0);
+  OpId y;
+  emit_region(op.region_id(0), &y, depth + 1);
+  if (!err_.empty()) return true;
+  if (y.v != yb.v) return fail("while without a condition"), true;
+  const Value c = truth(in(yob, 0));
+  const mj::Block body = block(), exit = block();
+  const Env at_cond = env_;
+  b().br_cond(c, body, {}, exit, {});
+  b().set_block(body);
+  if (na > 0) copy_values(yb_vals, after.args.data(), na);
+  emit_region(op.region_id(1), &y, depth + 1);
+  if (!err_.empty()) return true;
+  if (y.v != ya.v) return fail("while without a yield"), true;
+  if (nb > 0) copy_values(ya_vals, before.args.data(), nb);
+  {
+    // What the body defines and memory needs is stored on the back edge.
+    std::unordered_set<int64_t> kk(keys.begin(), keys.end());
+    for (auto& kv : env_)
+      if (!kk.count(kv.first) && kv.second.dirty && needed(kv.second)) {
+        const auto h = at_cond.find(kv.first);
+        if (h == at_cond.end() || !(h->second.v == kv.second.v))
+          store_key(kv.first, kv.second.v);
+      }
+  }
+  std::vector<Value> args{b().add(n, ci(1))};
+  const std::vector<Value> ba = back_args(keys);
+  args.insert(args.end(), ba.begin(), ba.end());
+  b().br(head, args);
+  b().set_block(exit);
+  env_ = at_cond;
+  if (op.n_out > 0) copy_values(yb_vals, outs, op.n_out);
+  if (push) {
+    const Value rc =
+        call_helper((const void*)&h_push_trip,
+                    Sig{Type::I32, {Type::I64, Type::I64}}, {F_, n});
+    check_rc(rc);
+  }
+  return true;
+}
+
+bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
+  if (op.n_regions != 1) return false;
+  const Region& body = m_.region(op.region_id(0));
+  if (op.law & kForReverse) {
+    if (L(in(op, 0)) != 1) return false;
+    const Value trip = b().f64_to_i64(get(in(op, 0)));
+    const std::vector<int64_t> keys = loop_keys({op.region_id(0)}, {});
+    const mj::Block head = loop_head(keys, {Type::I64}, {trip});
+    const Value t = b().param(head, 0);
+    const mj::Block bb = block(), exit = block();
+    const Env at_head = env_;
+    b().br_cond(b().cmp(mj::Cond::Gt, t, ci(0)), bb, {}, exit, {});
+    b().set_block(bb);
+    const Value t1 = b().sub(t, ci(1));
+    OpId y;
+    emit_region(op.region_id(0), &y, depth + 1);
+    if (!err_.empty()) return true;
+    std::unordered_set<int64_t> kk(keys.begin(), keys.end());
+    for (auto& kv : env_)
+      if (!kk.count(kv.first) && kv.second.dirty && needed(kv.second)) {
+        const auto h = at_head.find(kv.first);
+        if (h == at_head.end() || !(h->second.v == kv.second.v))
+          store_key(kv.first, kv.second.v);
+      }
+    std::vector<Value> args{t1};
+    const std::vector<Value> ba = back_args(keys);
+    args.insert(args.end(), ba.begin(), ba.end());
+    b().br(head, args);
+    b().set_block(exit);
+    env_ = at_head;
+    return true;
+  }
+  if (L(in(op, 0)) != 1 || L(in(op, 1)) != 1) return false;
+  // FOR_BLOCK and chunk-reduce loops: the VM changes the summation order
+  // (64-lane blocks, chunk trees), so they run there unless the block
+  // lowering takes them. A kForBlock loop that the planner rejects runs as
+  // a plain loop in the VM too, unless it is also a chunk-reduce loop.
+  const bool plain_shape =
+      !(op.law & kLoopPushTrip) && op.n_out == 0 && op.n_regions == 1;
+  const bool block_ok =
+      plain_shape && (op.law & kForBlock) &&
+      find_or_plan_block_loop(m_, fn_, oi, op, block_plans_).eligible;
+  const bool capture = plain_shape && (op.law & kForChunkReduce) &&
+                       !region_has_loop(op.region_id(0));
+  const bool chunky = block_ok || capture;
+  if (block_ok && !no_block_ && lower_block_for(oi, op, depth)) return true;
+  if (chunky && (op.n_out != 0 || body.args.size() != 1)) return false;
+  const size_t n_carried = body.args.size() - 1;
+  const ValueId* carried = body.args.data() + 1;
+  const ValueId* init = &m_.operands[op.first_in + 2u];
+  if (n_carried > 0 && !sequential_ok(init, carried, n_carried)) return false;
+  // lo, hi -> trip = max(0, hi - lo + 1), as exec_for_64 computes them.
+  const Value lo = b().f64_to_i64(get(in(op, 0)));
+  const Value hi = b().f64_to_i64(get(in(op, 1)));
+  const Value t0 = b().add(b().sub(hi, lo), ci(1));
+  const Value trip = b().select(b().cmp(mj::Cond::Gt, t0, ci(0)), t0, ci(0));
+  const Value end = b().add(lo, trip);
+  mj::Block vm_path;
+  Env env_vm;
+  // The VM arm reads what the body reads; the plain arm, emitted first,
+  // counts those reads as done, so the VM arm gets the counts from before.
+  std::vector<uint32_t> rem_vm;
+  if (chunky) {
+    // The VM runs trips of 64 and more in 64-lane blocks or chunk trees; a
+    // shorter loop gives the bits of the plain loop, which runs here.
+    vm_path = block({}, true);
+    const mj::Block plain = block();
+    b().br_cond(b().cmp(mj::Cond::Ge, trip, ci(block_ok ? kMinTileTrips : 64)),
+                vm_path, {}, plain, {});
+    env_vm = env_;
+    rem_vm = remaining_;
+    b().set_block(plain);
+    ++st_.guarded_loops;
+  }
+  if (n_carried > 0) copy_values(init, carried, n_carried);
+  std::vector<int64_t> must;
+  for (size_t k = 0; k < n_carried; ++k)
+    if (L(carried[k]) == 1) must.push_back(voff(carried[k]));
+  // The loop variable is set at the top of each trip; its old value is dead.
+  {
+    const int64_t s = voff(body.args[0]);
+    const auto it = env_.find(s);
+    if (it != env_.end()) {
+      if (it->second.dirty && needed(it->second)) store_key(s, it->second.v);
+      env_.erase(it);
+    }
+  }
+  std::vector<int64_t> keys = loop_keys({op.region_id(0)}, must);
+  keys.erase(std::remove(keys.begin(), keys.end(), voff(body.args[0])),
+             keys.end());
+  const mj::Block head = loop_head(keys, {Type::I64}, {lo});
+  const Value ctr = b().param(head, 0);
+  const mj::Block bb = block(), exit = block();
+  const Env at_head = env_;
+  b().br_cond(b().cmp(mj::Cond::Lt, ctr, end), bb, {}, exit, {});
+  b().set_block(bb);
+  LoopIv iv{body.args[0].v, ctr, false, 0, 0};
+  {
+    const auto clo = fn_consts_.vals.find(in(op, 0).v);
+    const auto chi = fn_consts_.vals.find(in(op, 1).v);
+    if (clo != fn_consts_.vals.end() && chi != fn_consts_.vals.end() &&
+        std::fabs(clo->second) < 1e15 && std::fabs(chi->second) < 1e15) {
+      // The counter runs from (int64)lo while it is below
+      // lo + max(0, hi - lo + 1).
+      iv.lo = (int64_t)clo->second;
+      iv.hi = (int64_t)chi->second;
+      iv.known = iv.hi >= iv.lo;
+    }
+  }
+  {
+    const Value d = b().i64_to_f64(ctr);
+    const bool fits = iv.known && iv.lo >= INT32_MIN && iv.hi <= INT32_MAX;
+    put(body.args[0], 0, d, fits ? b().narrow(ctr) : Value{}, fits);
+  }
+  loop_ivs_.push_back(iv);
+  OpId y;
+  emit_region(op.region_id(0), &y, depth + 1);
+  loop_ivs_.pop_back();
+  if (!err_.empty()) return true;
+  if (n_carried > 0) {
+    if (!y.valid()) return fail("for without yield"), true;
+    const ValueId* ys = &m_.operands[m_.op(y).first_in];
+    if (!sequential_ok(ys, carried, n_carried))
+      return fail("parallel yield"), true;
+    copy_values(ys, carried, n_carried);
+  }
+  {
+    std::unordered_set<int64_t> kk(keys.begin(), keys.end());
+    for (auto& kv : env_)
+      if (!kk.count(kv.first) && kv.second.dirty && needed(kv.second)) {
+        const auto h = at_head.find(kv.first);
+        if (h == at_head.end() || !(h->second.v == kv.second.v))
+          store_key(kv.first, kv.second.v);
+      }
+  }
+  std::vector<Value> args{b().add(ctr, ci(1))};
+  const std::vector<Value> ba = back_args(keys);
+  args.insert(args.end(), ba.begin(), ba.end());
+  b().br(head, args);
+  b().set_block(exit);
+  env_ = at_head;
+  if (chunky) {
+    std::vector<Arm> arms;
+    arms.push_back(Arm{b().current(), env_});
+    b().set_block(vm_path);
+    env_ = env_vm;
+    std::swap(remaining_, rem_vm);
+    fallback(oi, op, depth, false);
+    std::swap(remaining_, rem_vm);
+    ++st_.vm_loops;
+    arms.push_back(Arm{b().current(), env_});
+    join(std::move(arms));
+  }
+  if (n_carried > 0)
+    copy_values(carried, &m_.operands[op.first_out], n_carried);
+  if (op.law & kLoopPushTrip) {
+    const Value rc =
+        call_helper((const void*)&h_push_trip,
+                    Sig{Type::I32, {Type::I64, Type::I64}}, {F_, trip});
+    check_rc(rc);
+  }
+  return true;
+}
+
+// ===========================================================================
+// The walker
+// ===========================================================================
+
+void Emitter::emit_region(RegionId r, OpId* yield, int depth) {
+  *yield = OpId{};
+  for (OpId oi : m_.region(r).ops) {
+    if (!err_.empty()) return;
+    const Op op = m_.op(oi);
+    if (op.kind == OpKind::Yield) {
+      *yield = oi;
+      return;
+    }
+    emit_op(oi, op, depth);
+  }
+}
+
+void Emitter::emit_op(OpId oi, const Op& op, int depth) {
+  struct DepthScope {
+    int& d;
+    int old;
+    ~DepthScope() { d = old; }
+  } depth_scope{depth_, depth_};
+  depth_ = depth;
+  if ((op.kind == OpKind::Const && skip_[oi.v] == 1) ||
+      (op.kind == OpKind::Arg && skip_[oi.v] == 2)) {
+    if (op.kind == OpKind::Arg) code_.needs_own_data = true;
+    return;  // InterpRunner filled it
+  }
+#ifndef STANLI_NO_STDIO  // no stderr to print to
+  if (list_ops_) {
+    std::string ins, outs;
+    for (int k = 0; k < op.n_in; ++k)
+      ins += std::to_string(in(op, k).v) + ":" + std::to_string(L(in(op, k))) +
+             " ";
+    for (int k = 0; k < op.n_out; ++k)
+      outs += std::to_string(out(op, k).v) + ":" +
+              std::to_string(L(out(op, k))) + " ";
+    std::fprintf(
+        stderr,
+        "cppjit-op: %u d%d %s.%u law=%u fl=%u aux=%u in=[%s] out=[%s]\n", oi.v,
+        depth, kind_name(op.kind), op.sub, op.law, op.flags, op.aux,
+        ins.c_str(), outs.c_str());
+  }
+#endif
+  ++op_seq_;
+  bool native = native_limit_ < 0 || native_count_ < native_limit_;
+  if (native) {
+    native = lower(oi, op, depth);
+    if (!native && err_.empty()) native = lower_vec(oi, op, depth);
+  }
+  if (!err_.empty()) return;
+  if (native) {
+    read_by(op);
+#ifndef STANLI_NO_STDIO
+    if (list_ops_)
+      std::fprintf(stderr, "cppjit-native: %u #%lld\n", oi.v,
+                   (long long)native_count_);
+#endif
+    ++native_count_;
+    ++st_.ops_native;
+  } else {
+    fallback(oi, op, depth);
+    read_by(op);
+  }
+}
+
+}  // namespace cppjit
+}  // namespace ir
+}  // namespace stanli

@@ -86,6 +86,9 @@ struct JitPolicy {
   // on with `stats`.
   bool count_runs = false;
   JitCompile compile = JitCompile::Background;
+  // Compile with the C++ JIT (jit_cpp.hpp) instead of the Cranelift crate,
+  // in builds with -DSTANLI_CPP_JIT=ON. Set by STANLI_CPP_JIT=1.
+  bool cpp_jit = false;
 
   // Applies the environment, in every build: STANLI_DISABLE_JIT turns the
   // JIT off, STANLI_JIT_FORCE compiles every module, STANLI_JIT_SYNC
@@ -140,13 +143,15 @@ inline constexpr uint64_t kJitEagerWork = 500;
 // and JitMode::Off give 1 (Off then records why it interprets).
 uint32_t jit_compile_after(const WorkEstimate& w, const JitPolicy& policy);
 
-// True when the runtime was built with the crate (STANLI_HAS_JIT).
+// True when the runtime was built with a JIT: the crate (STANLI_HAS_JIT),
+// the C++ JIT (STANLI_HAS_CPP_JIT) or the wasm backend.
 bool jit_compiled_in() noexcept;
 // True when it was, and this process can map executable memory.
 bool jit_available() noexcept;
 // A value that differs between this process and any process forked from
-// it (the crate's fork epoch, and the pid where that is not tracked).
-// Constant in a build without the crate.
+// it (the crate's fork epoch, and the pid where that is not tracked; the
+// C++ JIT's fork epoch in a build with only that JIT). Constant in a build
+// without a native JIT.
 uint64_t jit_process_token() noexcept;
 // Registers the STANLI_JIT_STATS summary that prints at exit, if it is not
 // registered yet.

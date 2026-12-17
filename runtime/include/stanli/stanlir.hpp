@@ -786,6 +786,10 @@ struct IrFrame {
   // a loop, or of several terms): added to lp when the function that made
   // them returns.
   double lp_comp = 0.0;
+  // The C++ JIT's fallback ops as prepared for this frame (FrameOpCache),
+  // owned by the SiteStorage that bound the frame; null for a frame that
+  // has none, whose fallback ops run uncached.
+  void* op_cache = nullptr;
 };
 
 static_assert(std::is_standard_layout<TapeArena>::value,
@@ -1035,6 +1039,9 @@ struct JitDirect {
   // The pair's Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN), when compiled.
   JacobianFn jac = nullptr;
   const void* base = nullptr;
+  // `exec` is a stanli_jit_exec (false) or the C++ JIT installation
+  // (cppjit::ExecMem) that fwd and bwd point into (true).
+  bool cpp = false;
   explicit operator bool() const { return fwd != nullptr; }
 };
 
@@ -1045,6 +1052,16 @@ class OpProfile;
 // The kernel contexts and states of a module's sites, which every frame
 // that runs the module's functions needs. InterpRunner owns one, and so
 // does the passes' evaluator, which runs single ops of High-stage IR.
+// Ops that a C++ JIT fallback has prepared for one frame (each holds
+// pointers into the frame's memory), by the fallback slot's unique id.
+struct FrameOpCache {
+  FrameOpCache() = default;
+  FrameOpCache(const FrameOpCache&) = delete;
+  FrameOpCache& operator=(const FrameOpCache&) = delete;
+  ~FrameOpCache();
+  std::unordered_map<uint64_t, void*> ops;
+};
+
 class SiteStorage {
  public:
   explicit SiteStorage(const Module& m);
@@ -1060,6 +1077,7 @@ class SiteStorage {
   std::vector<KernelState*> state_ptrs_;
   std::vector<const void*> site_fns_;
   ScratchArena scratch_;
+  FrameOpCache op_cache_;
 };
 
 // Zeroes dst[0, n). Small models' adjoint arrays hold a few doubles, and
