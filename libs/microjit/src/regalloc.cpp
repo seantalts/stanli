@@ -60,18 +60,6 @@ bool fmov_imm8(uint64_t bits) {
 
 namespace {
 
-struct Bits {
-  size_t words = 0;
-  std::vector<uint64_t> w;
-  void init(size_t n, size_t nbits) {
-    words = (nbits + 63) / 64;
-    w.assign(n * words, 0);
-  }
-  uint64_t* row(size_t i) { return &w[i * words]; }
-};
-inline void bset(uint64_t* r, uint32_t v) { r[v >> 6] |= 1ull << (v & 63); }
-inline void bclr(uint64_t* r, uint32_t v) { r[v >> 6] &= ~(1ull << (v & 63)); }
-
 // Arguments (and the return value) in ABI registers: the location of
 // argument i of a signature, as register (>= 0) or stack offset (< 0:
 // -1 - offset). Shared with the code generator through abi_arg_loc.
@@ -153,12 +141,9 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   }
   std::vector<int> depth(nb, 0);
   {
+    const DomOrder dom = dom_order(idom, rpo_order);
     auto dominates = [&](uint32_t a, uint32_t b) {
-      while (true) {
-        if (a == b) return true;
-        if (idom[b] == b || idom[b] == kNone) return false;
-        b = idom[b];
-      }
+      return dom.dominates(a, b);
     };
     std::vector<uint32_t> stack;
     std::vector<uint32_t> mark(nb, kNone);
@@ -205,39 +190,6 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     bend[b] = pos - 2;
   }
 
-  // Liveness (backward dataflow over the layout).
-  Bits live_in;
-  live_in.init(nb, nv);
-  const size_t W = live_in.words;
-  std::vector<uint64_t> cur(W);
-  bool changed = true;
-  while (changed) {
-    changed = false;
-    for (size_t oi = order.size(); oi-- > 0;) {
-      const uint32_t b = order[oi];
-      const BlockData& bd = fn.blocks[b];
-      std::fill(cur.begin(), cur.end(), 0);
-      Function::Edge e[2];
-      const int ns = fn.succs(fn.insts[bd.insts.back()], e);
-      for (int k = 0; k < ns; ++k) {
-        const uint64_t* s = live_in.row(e[k].block);
-        for (size_t i = 0; i < W; ++i) cur[i] |= s[i];
-      }
-      for (size_t ii = bd.insts.size(); ii-- > 0;) {
-        const uint32_t id = bd.insts[ii];
-        bclr(cur.data(), id);
-        for_each_reg_operand(fn, fn.insts[id], ri,
-                             [&](uint32_t u) { bset(cur.data(), u); });
-      }
-      for (uint32_t p : bd.params) bclr(cur.data(), p);
-      uint64_t* li = live_in.row(b);
-      if (!std::equal(cur.begin(), cur.end(), li)) {
-        std::copy(cur.begin(), cur.end(), li);
-        changed = true;
-      }
-    }
-  }
-
   // Intervals and spill weights.
   std::vector<int32_t> start(nv, -1), end(nv, -1);
   std::vector<double> weight(nv, 0.0);
@@ -270,24 +222,40 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     for (uint32_t id : fn.blocks[b].insts)
       for_each_reg_operand(fn, fn.insts[id], ri,
                            [&](uint32_t u) { used[u] = 1; });
-  for (uint32_t b : order) {
-    const uint64_t* li = live_in.row(b);
-    // live-out = union of successors' live-in
-    std::fill(cur.begin(), cur.end(), 0);
-    Function::Edge e[2];
-    const int ns = fn.succs(fn.insts[fn.blocks[b].insts.back()], e);
-    for (int k = 0; k < ns; ++k) {
-      const uint64_t* s = live_in.row(e[k].block);
-      for (size_t i = 0; i < W; ++i) cur[i] |= s[i];
-    }
-    for (size_t i = 0; i < W; ++i) {
-      for (uint64_t m = li[i]; m; m &= m - 1) {
-        const uint32_t v = (uint32_t)(i * 64 + __builtin_ctzll(m));
+  // Liveness, one value at a time: from each use outside the defining
+  // block, walk predecessors back to the definition. v is live into every
+  // block it reaches and live out of each such block's predecessors. The
+  // cost is the size of the live ranges, where a bit matrix of blocks by
+  // values (iterated to a fixed point) is quadratic in the function size.
+  {
+    std::vector<uint32_t> ustart(nv + 1, 0), ublock;
+    for (uint32_t b : order)
+      for (uint32_t id : fn.blocks[b].insts)
+        for_each_reg_operand(fn, fn.insts[id], ri, [&](uint32_t u) {
+          if (def_block[u] != b) ++ustart[u + 1];
+        });
+    for (size_t v = 0; v < nv; ++v) ustart[v + 1] += ustart[v];
+    ublock.resize(ustart[nv]);
+    std::vector<uint32_t> fill(ustart.begin(), ustart.end() - 1);
+    for (uint32_t b : order)
+      for (uint32_t id : fn.blocks[b].insts)
+        for_each_reg_operand(fn, fn.insts[id], ri, [&](uint32_t u) {
+          if (def_block[u] != b) ublock[fill[u]++] = b;
+        });
+    std::vector<uint32_t> seen(nb, kNone), work;
+    for (uint32_t v = 0; v < nv; ++v) {
+      if (ustart[v] == ustart[v + 1]) continue;
+      work.assign(ublock.begin() + ustart[v], ublock.begin() + ustart[v + 1]);
+      while (!work.empty()) {
+        const uint32_t b = work.back();
+        work.pop_back();
+        if (seen[b] == v) continue;
+        seen[b] = v;
         end[v] = std::max(end[v], bstart[b]);
-      }
-      for (uint64_t m = cur[i]; m; m &= m - 1) {
-        const uint32_t v = (uint32_t)(i * 64 + __builtin_ctzll(m));
-        end[v] = std::max(end[v], bend[b]);
+        for (uint32_t p : preds[b]) {
+          end[v] = std::max(end[v], bend[p]);
+          if (def_block[v] != p && seen[p] != v) work.push_back(p);
+        }
       }
     }
   }

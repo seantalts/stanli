@@ -1386,6 +1386,99 @@ void test_dead_params() {
                           " parameters left, want 2");
 }
 
+// A chain of guards that all branch to one shared, cold failure block
+// (thousands of predecessors, as a log density's reject path has), run
+// natively. The dominator computation and liveness used to be quadratic
+// in such a function; bench_microjit times it.
+void test_shared_exit() {
+  const auto body = [](Builder& b) {
+    const int n = 5000;
+    Block fail = b.block({Type::F64, Type::I64});
+    b.set_cold(fail);
+    Value acc = b.cf64(0.0);
+    for (int i = 0; i < n; ++i) {
+      acc = b.add(acc, b.mul(ld(b, Type::F64, i), ld(b, Type::F64, i + 7)));
+      Block next = b.block();
+      b.br_cond(b.cmp(Cond::Ord, acc, acc), next, {}, fail, {acc, b.ci64(i)});
+      b.set_block(next);
+    }
+    st(b, acc, 0);
+    b.ret();
+    b.set_block(fail);
+    st(b, b.param(fail, 0), 1);
+    st(b, b.param(fail, 1), 2);
+    b.ret();
+  };
+  check("shared failure block with 5000 predecessors", body);
+  Function fn;
+  {
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    body(b);
+  }
+  const std::vector<uint32_t> order = rpo(fn);
+  const std::vector<uint32_t> idom = dominators(fn, order);
+  // The first guard sits in the entry block, so it dominates the failure
+  // block (block 1); each guard dominates the next.
+  bool ok = idom[1] == 0;
+  for (size_t k = 3; k < fn.blocks.size(); ++k) ok &= idom[k] == k - 1;
+  expect(ok, "shared failure block: immediate dominators");
+}
+
+// dominators() and dom_order() against dominance by definition (a
+// dominates b when b cannot be reached from the entry without a), on the
+// control flow of fuzz programs.
+void test_dominators_brute() {
+  int checked = 0;
+  for (uint64_t seed = 1; seed <= 300; ++seed) {
+    Function fn;
+    Builder b(fn, 2, Sig{Type::F64, {Type::I64, Type::I64}});
+    FuzzGen g(seed, b, false);
+    g.program();
+    const size_t nb = fn.blocks.size();
+    const std::vector<uint32_t> order = rpo(fn);
+    const std::vector<uint32_t> idom = dominators(fn, order);
+    const DomOrder dom = dom_order(idom, order);
+    auto reach = [&](uint32_t skip) {
+      std::vector<uint8_t> seen(nb, 0);
+      std::vector<uint32_t> st;
+      if (skip != 0) {
+        seen[0] = 1;
+        st.push_back(0);
+      }
+      while (!st.empty()) {
+        const uint32_t x = st.back();
+        st.pop_back();
+        Function::Edge e[2];
+        const int ns = fn.succs(fn.insts[fn.blocks[x].insts.back()], e);
+        for (int k = 0; k < ns; ++k)
+          if (e[k].block != skip && !seen[e[k].block]) {
+            seen[e[k].block] = 1;
+            st.push_back(e[k].block);
+          }
+      }
+      return seen;
+    };
+    const std::vector<uint8_t> all = reach(kNone);
+    for (uint32_t a = 0; a < nb; ++a) {
+      if (!all[a]) continue;
+      const std::vector<uint8_t> r = reach(a);
+      for (uint32_t c = 0; c < nb; ++c) {
+        if (!all[c]) continue;
+        const bool want = a == c || !r[c];
+        if (dom.dominates(a, c) != want) {
+          expect(false, "dominance of block " + std::to_string(c) + " by " +
+                            std::to_string(a) + ", seed " +
+                            std::to_string(seed));
+          return;
+        }
+        ++checked;
+      }
+    }
+  }
+  expect(checked > 10000,
+         "dominators: only " + std::to_string(checked) + " pairs checked");
+}
+
 // Store-to-load forwarding across blocks: a block with one incoming edge
 // reads what its predecessor stored, and a loop header (two edges) does
 // not take the value stored before the loop, since the back edge stores
@@ -1444,6 +1537,8 @@ int main() {
   test_verify_dump();
   test_dead_params();
   test_forward_across_blocks();
+  test_shared_exit();
+  test_dominators_brute();
   test_win64_unwind();
   test_fork();
   test_arith();

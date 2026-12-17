@@ -412,6 +412,17 @@ std::vector<uint32_t> rpo(const Function& fn);
 // Immediate dominators (idom[entry] = entry; unreachable: kNone), given rpo.
 std::vector<uint32_t> dominators(const Function& fn,
                                  const std::vector<uint32_t>& order);
+// Preorder and postorder numbers of the dominator tree: dominance in O(1).
+struct DomOrder {
+  std::vector<uint32_t> pre, post;
+  // Whether a dominates b (both reachable; a block dominates itself).
+  bool dominates(uint32_t a, uint32_t b) const {
+    return pre[a] != kNone && pre[b] != kNone && pre[a] <= pre[b] &&
+           post[b] <= post[a];
+  }
+};
+DomOrder dom_order(const std::vector<uint32_t>& idom,
+                   const std::vector<uint32_t>& order);
 
 }  // namespace microjit
 
