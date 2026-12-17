@@ -2,6 +2,9 @@
 #include "regalloc.hpp"
 
 #include <algorithm>
+#include <functional>
+#include <map>
+#include <queue>
 
 namespace microjit {
 
@@ -470,14 +473,41 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     off += bytes;
     return (int32_t)(o < kMaxFrame ? o : 0);
   };
-  for (uint32_t v = 0; v < nv; ++v) {
-    if (spilled[v]) {
+  // A spilled or saved value needs its slot only within its interval (the
+  // same intervals that let two values share a register), so slots are
+  // reused once their value is dead: a large function keeps a small frame.
+  {
+    std::vector<uint32_t> want;
+    for (uint32_t v = 0; v < nv; ++v)
+      if (spilled[v] || needs_save[v]) want.push_back(v);
+    std::stable_sort(want.begin(), want.end(), [&](uint32_t a, uint32_t b) {
+      return start[a] < start[b];
+    });
+    using Busy = std::pair<int32_t, uint32_t>;  // (end, value)
+    std::priority_queue<Busy, std::vector<Busy>, std::greater<Busy>> busy;
+    std::map<int, std::vector<int32_t>> free_slots;  // by size
+    std::vector<int32_t> at(nv, 0);
+    for (uint32_t v : want) {
       const int bytes = value_bytes(fn.insts[v].type, ri);
-      out.loc[v] = Loc::sp(slot(bytes, bytes));
-      ++out.nspilled;
-    } else if (needs_save[v]) {
-      const int bytes = value_bytes(fn.insts[v].type, ri);
-      out.save_slot[v] = slot(bytes, bytes);
+      while (!busy.empty() && busy.top().first < start[v]) {
+        const uint32_t u = busy.top().second;
+        free_slots[value_bytes(fn.insts[u].type, ri)].push_back(at[u]);
+        busy.pop();
+      }
+      std::vector<int32_t>& fs = free_slots[bytes];
+      if (!fs.empty() && (!stress || rnd(2) == 0)) {
+        at[v] = fs.back();
+        fs.pop_back();
+      } else {
+        at[v] = slot(bytes, bytes);
+      }
+      busy.push({end[v], v});
+      if (spilled[v]) {
+        out.loc[v] = Loc::sp(at[v]);
+        ++out.nspilled;
+      } else {
+        out.save_slot[v] = at[v];
+      }
     }
   }
   // Allocas last, so that large ones leave spill offsets small.
