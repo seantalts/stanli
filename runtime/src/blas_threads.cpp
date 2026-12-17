@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #ifdef __APPLE__
@@ -309,6 +310,21 @@ int linux_performance_cores() {
 #endif
 
 #ifdef STANLI_WIN_CORES
+template <typename T, typename = void>
+struct has_efficiency_class : std::false_type {};
+template <typename T>
+struct has_efficiency_class<
+    T, std::void_t<decltype(std::declval<const T&>().EfficiencyClass)>>
+    : std::true_type {};
+
+template <typename T>
+int processor_efficiency_class(const T& proc) {
+  if constexpr (has_efficiency_class<T>::value)
+    return static_cast<int>(proc.EfficiencyClass);
+  else
+    return 0;
+}
+
 // Physical cores of the highest efficiency class (performance cores on a
 // hybrid CPU, every core otherwise).
 int windows_performance_cores() {
@@ -325,7 +341,7 @@ int windows_performance_cores() {
     auto* p = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(
         buf.data() + at);
     if (p->Relationship == RelationProcessorCore) {
-      const int cls = p->Processor.EfficiencyClass;
+      const int cls = processor_efficiency_class(p->Processor);
       if (cls > best) {
         best = cls;
         count = 0;
