@@ -8,6 +8,7 @@
 
 #include <microjit/codegen.hpp>
 #include <microjit/exec.hpp>
+#include <microjit/wasm.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -52,7 +53,9 @@ const char* kind_name(OpKind k) {
 uint64_t fork_epoch() noexcept { return mj::fork_epoch(); }
 
 bool target_supported() noexcept {
-#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || \
+#if defined(__wasm__)
+  return true;
+#elif defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || \
     defined(_M_X64)
   return mj::host_can_run(mj::Target::host());
 #else
@@ -63,12 +66,30 @@ bool target_supported() noexcept {
 bool built() noexcept { return target_supported(); }
 
 namespace {
-const Sig kEntrySig{Type::I32, {Type::I64, Type::I64}};
+// microjit::compile, for ARM64 and x86-64. An Emscripten build emits only
+// WebAssembly (compile_wasm); leaving the native code generator unreferenced
+// there lets the linker drop it and both native backends from stanli.wasm.
+bool native_compile(const mj::Function& fn, const mj::Target& t, mj::Code& out,
+                    std::string* err, const mj::CompileOptions& opt = {},
+                    mj::CompileTimes* times = nullptr) {
+#if defined(__wasm__)
+  (void)fn, (void)t, (void)out, (void)opt, (void)times;
+  if (err) *err = "this build emits WebAssembly only";
+  return false;
+#else
+  return mj::compile(fn, t, out, err, opt, times);
+#endif
+}
+
+const Sig kEntrySig{Type::I32, {Type::I64, Type::I64}, 0b11};
 
 // The target: the host's best tier, or the one that the debug switch
 // STANLI_CPP_JIT_TARGET names (sse2, sse41, avx2 on x86-64) when the host
-// can run it.
+// can run it. An Emscripten build emits WebAssembly with SIMD128.
 mj::Target pick_target() {
+#if defined(__wasm__)
+  return mj::Target::wasm_simd128();
+#else
   mj::Target t = mj::Target::host();
   const char* v = debug_env("STANLI_CPP_JIT_TARGET");
   if (!v || t.isa != mj::Isa::X64) return t;
@@ -81,6 +102,7 @@ mj::Target pick_target() {
   else if (s == "avx2")
     want = mj::Target::x64_avx2(t.abi);
   return mj::host_can_run(want) ? want : t;
+#endif
 }
 
 // The Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN): Cranelift's
@@ -95,7 +117,7 @@ bool build_jacobian(const JacPlan& plan, const mj::Target& target,
                     const void* bwd, mj::Code& out, std::string* err) {
   mj::Function fn;
   mj::Builder b(fn, target.f64_lanes(),
-                Sig{Type::I32, {Type::I64, Type::I64, Type::I64}});
+                Sig{Type::I32, {Type::I64, Type::I64, Type::I64}, 0b111});
   const Value frame = b.arg(0), base = b.arg(1), io = b.arg(2);
   const mj::Block fail = b.block({Type::I32});
   b.set_cold(fail);
@@ -113,12 +135,10 @@ bool build_jacobian(const JacPlan& plan, const mj::Target& target,
     if (n <= 0) return;
     if (n > 64) {
       if (src)
-        b.call((const void*)&h_copy,
-               Sig{Type::Void, {Type::I64, Type::I64, Type::I64}},
+        b.call((const void*)&h_copy, mj::sig_of(&h_copy),
                {dst, *src, b.ci64(n)});
       else
-        b.call((const void*)&h_zero, Sig{Type::Void, {Type::I64, Type::I64}},
-               {dst, b.ci64(n)});
+        b.call((const void*)&h_zero, mj::sig_of(&h_zero), {dst, b.ci64(n)});
       return;
     }
     const Value z = b.cf64(0.0);
@@ -208,7 +228,7 @@ bool build_jacobian(const JacPlan& plan, const mj::Target& target,
   b.ret(b.ci32(0));
   b.set_block(fail);
   b.ret(b.param(fail, 0));
-  return mj::compile(fn, target, out, err);
+  return native_compile(fn, target, out, err);
 }
 }  // namespace
 
@@ -234,6 +254,7 @@ Code::~Code() {
 }
 
 const ExecMem* Code::current() const noexcept {
+  if (target.isa == mj::Isa::Wasm) return nullptr;  // JavaScript runs it
   const ExecMem* e = exec.load(std::memory_order_acquire);
   if (e && is_current(*e)) return e;
   // First run after a fork (or a refused install): install the code again.
@@ -349,6 +370,10 @@ Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
     copts.passes.promote = target.isa != mj::Isa::X64 &&
                            debug_env("STANLI_CPP_JIT_NO_PROMOTE") == nullptr;
     const bool print_times = debug_env("STANLI_CPP_JIT_TIMES") != nullptr;
+    // A WebAssembly target compiles every entry into one module below.
+    const bool wasm = target.isa == mj::Isa::Wasm;
+    std::vector<mj::Function> wasm_fns;
+    std::vector<int> wasm_entries;
     for (int e = 0; e < STANLI_SLR1_ENTRY_COUNT; ++e) {
       if (want[e] == kNone) continue;
       const auto tb = std::chrono::steady_clock::now();
@@ -373,9 +398,16 @@ Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
       (void)dump;
       (void)dump_opt;
 #endif
+      if (!kinds.empty()) kinds += ";";
+      kinds += em.fallback_kinds();
+      if (wasm) {
+        wasm_fns.push_back(std::move(fn));
+        wasm_entries.push_back(e);
+        continue;
+      }
       std::string err;
       mj::CompileTimes times;
-      if (!mj::compile(fn, target, code->fn[e], &err, copts, &times)) {
+      if (!native_compile(fn, target, code->fn[e], &err, copts, &times)) {
         c.error = "microjit: " + err;
         return c;
       }
@@ -397,10 +429,29 @@ Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
         }
       }
 #endif
-      if (!kinds.empty()) kinds += ";";
-      kinds += em.fallback_kinds();
     }
-    if (!code->current()) {
+    if (wasm) {
+      std::vector<mj::WasmFunc> funcs;
+      for (size_t i = 0; i < wasm_fns.size(); ++i)
+        funcs.push_back(
+            mj::WasmFunc{&wasm_fns[i], "e" + std::to_string(wasm_entries[i])});
+      mj::WasmOptions wopts;
+      wopts.passes = copts.passes;
+      mj::WasmModule mod;
+      std::string err;
+      if (!mj::compile_wasm(funcs, wopts, mod, &err)) {
+        c.error = "microjit: " + err;
+        return c;
+      }
+      for (size_t i = 0; i < wasm_entries.size(); ++i) {
+        code->has[wasm_entries[i]] = true;
+        code->wasm_frame[wasm_entries[i]] = mod.frame_bytes[i];
+      }
+      code->wasm = std::move(mod.bytes);
+      c.stats.code_bytes = code->wasm.size();
+      c.stats.wasm_locals = mod.locals;
+      c.stats.wasm_dispatched = mod.dispatched;
+    } else if (!code->current()) {
       c.error = "no executable memory";
       return c;
     }
@@ -670,8 +721,8 @@ bool Emitter::build(mj::Function& out) {
   build_defer();
   remaining_ = defer_.readers;
   F_ = b().arg(0);
-  V_ = b().load(Type::I64, F_, (int32_t)fo_.vals, kFramePtrTag);
-  A_ = b().load(Type::I64, F_, (int32_t)fo_.adj, kFramePtrTag);
+  V_ = load_ptr(F_, (int32_t)fo_.vals, kFramePtrTag);
+  A_ = load_ptr(F_, (int32_t)fo_.adj, kFramePtrTag);
   // A failure returns 1 (fail_if, fail_now), and the caller zeroes
   // lp_comp, as run_vm_function does. What else the environment holds is
   // not stored: a failed call leaves vals as the interpreter would not, and
@@ -720,6 +771,8 @@ Value Emitter::load_key(int64_t key) {
     fail("vals offset out of range");
     return cf(0.0);
   }
+  if (key == kKeyTapeBase)
+    return load_ptr(key_base(key), key_disp(key), key_tag(key));
   return b().load(key_type(key), key_base(key), key_disp(key), key_tag(key));
 }
 
@@ -884,7 +937,6 @@ void Emitter::fallback(OpId oi, const Op& op, int depth, bool count,
     slot->label = std::string(kind_name(op.kind)) + "." +
                   std::to_string(op.sub) + (depth > 0 ? "@loop" : "");
   }
-  const Sig sig{Type::I32, {Type::I64, Type::I64}};
   Value rc;
   if (narrow && op.n_regions == 0) {
     flush_range(kKeyMin, 0);
@@ -894,9 +946,11 @@ void Emitter::fallback(OpId oi, const Op& op, int depth, bool count,
       flush_range(voff(out(op, k)), voff(out(op, k)) + L(out(op, k)));
     forget_frame();
     last_adj_ = LastAdj{};
-    rc = b().call((const void*)&h_fallback, sig, {F_, ptr(slot.get())});
+    rc = b().call((const void*)&h_fallback, mj::sig_of(&h_fallback),
+                  {F_, ptr(slot.get())});
   } else {
-    rc = call_helper((const void*)&h_fallback, sig, {F_, ptr(slot.get())});
+    rc = call_helper((const void*)&h_fallback, mj::sig_of(&h_fallback),
+                     {F_, ptr(slot.get())});
   }
   code_.slots.push_back(std::move(slot));
   check_rc(rc);
@@ -1240,9 +1294,7 @@ void Emitter::copy_values(const ValueId* src, const ValueId* dst, size_t n) {
       forget_value(dst[k]);
       const Value d = b().add(V_, ci(voff(dst[k]) * 8));
       const Value s = b().add(V_, ci(voff(src[k]) * 8));
-      call_pure((const void*)&h_copy,
-                Sig{Type::Void, {Type::I64, Type::I64, Type::I64}},
-                {d, s, ci(len)});
+      call_pure((const void*)&h_copy, mj::sig_of(&h_copy), {d, s, ci(len)});
     }
   }
 }
@@ -1306,9 +1358,8 @@ bool Emitter::lower_if(const Op& op, int depth) {
   join(std::move(arms));
   if (op.law & kIfPushBit) {
     const Value cd = get(in(op, 0));
-    const Value rc =
-        call_helper((const void*)&h_push_bit,
-                    Sig{Type::I32, {Type::I64, Type::F64}}, {F_, cd});
+    const Value rc = call_helper((const void*)&h_push_bit,
+                                 mj::sig_of(&h_push_bit), {F_, cd});
     check_rc(rc);
   }
   return true;
@@ -1385,9 +1436,8 @@ bool Emitter::lower_while(const Op& op, int depth) {
   env_ = at_cond;
   if (op.n_out > 0) copy_values(yb_vals, outs, op.n_out);
   if (push) {
-    const Value rc =
-        call_helper((const void*)&h_push_trip,
-                    Sig{Type::I32, {Type::I64, Type::I64}}, {F_, n});
+    const Value rc = call_helper((const void*)&h_push_trip,
+                                 mj::sig_of(&h_push_trip), {F_, n});
     check_rc(rc);
   }
   return true;
@@ -1561,9 +1611,8 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
   if (n_carried > 0)
     copy_values(carried, &m_.operands[op.first_out], n_carried);
   if (op.law & kLoopPushTrip) {
-    const Value rc =
-        call_helper((const void*)&h_push_trip,
-                    Sig{Type::I32, {Type::I64, Type::I64}}, {F_, trip});
+    const Value rc = call_helper((const void*)&h_push_trip,
+                                 mj::sig_of(&h_push_trip), {F_, trip});
     check_rc(rc);
   }
   return true;

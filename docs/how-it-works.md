@@ -77,10 +77,10 @@ Everything in stanli obeys three design principles from
          v                             v                             v
   +------------------+      +---------------------+      +-------------------+
   | Native Cranelift |      |  WASM SIMD128 JIT   |      | Flat Pre-Decoded  |
-  | JIT (SLR1+PLN1)  |      | (stanlir_wasm_emit) |      | Bytecode VM       |
-  | Async background |      | Zero-copy shared    |      | (VmFunc)          |
-  | compile, 64-lane |      | WebAssembly.Memory, |      | Instant startup,  |
-  | SIMD, W^X safe   |      | f64x2 + scalar f64  |      | fallback & oracle |
+  | JIT (SLR1+PLN1)  |      | (jit_microjit +     |      | Bytecode VM       |
+  | Async background |      |  compile_wasm)      |      | (VmFunc)          |
+  | compile, 64-lane |      | Zero-copy shared    |      | Instant startup,  |
+  | SIMD, W^X safe   |      | memory, f64x2       |      | fallback & oracle |
   +------------------+      +---------------------+      +-------------------+
          \                             |                             /
           +----------------------------+----------------------------+
@@ -308,23 +308,29 @@ compiles hot programs to native x86-64 or AArch64 machine code:
   Windows) and tracks a `pthread_atfork` epoch, falling back cleanly to
   `VmFunc` if the OS denies executable mappings.
 
-### 2. WASM SIMD128 JIT (`stanlir_wasm_emit.cpp`)
+### 2. WASM SIMD128 JIT (`jit_microjit.hpp` + `microjit::compile_wasm`)
 
-For browser and Node.js WebAssembly builds,
-[`stanlir_wasm_emit.cpp`](../runtime/src/stanlir_wasm_emit.cpp) is a
-zero-dependency C++ emitter that compiles StanLIR-Core directly into a compact
-WebAssembly binary module:
+For browser and Node.js WebAssembly builds, the C++ JIT's frontend
+([`jit_microjit.hpp`](../runtime/src/jit_microjit.hpp)) lowers
+StanLIR-Core to [microjit](../libs/microjit/README.md)'s SSA IR, as it does
+for ARM64 and x86-64, and `microjit::compile_wasm` encodes it as one
+WebAssembly module per program (export `e<k>` is entry k):
 
 - **Zero-copy shared linear memory:** generated modules import `env.memory`
   directly from `stanli.wasm`, reading and writing the `IrFrame`, tape, and
-  kernel contexts in place with no marshaling copies.
-- **WASM SIMD128 (`f64x2`) with scalar & VM modes:** shipped `stanli.wasm` is
-  compiled with `-msimd128` (requiring a SIMD128-capable browser or engine).
-  Inside generated JIT modules, `kForBlock` loops and vector ops emit `v128` /
-  `f64x2` instructions by default, with a scalar `f64` codegen fallback mode
-  and `VmFunc` bytecode fallback when the JIT is disabled or cannot run. The
-  webR runtime, a side module, runs the same JIT: generated modules import
-  webR's memory and reach stanli's helpers through the shared function table.
+  kernel contexts in place with no marshaling copies. Pointers in the frame
+  are 4 bytes there, and the frontend loads and stores them at that width.
+- **Helpers through the function table:** generated code calls the same C
+  helpers (interpreter fallback, kernels, block lane loops) as native code,
+  with `call_indirect` through the imported `env.table` at their function
+  pointers, which are table indices.
+- **WASM SIMD128 (`f64x2`):** shipped `stanli.wasm` is compiled with
+  `-msimd128` (requiring a SIMD128-capable browser or engine). Generated
+  modules run vector code as `v128` / `f64x2`. An engine without SIMD128
+  falls back to the `VmFunc` bytecode interpreter, as does a program that
+  the JIT is disabled for or cannot run. The webR runtime, a side module,
+  runs the same JIT: generated modules import webR's memory and reach
+  stanli's helpers through the shared function table.
 - **Content-Security-Policy:** compiling a generated module needs
   `'wasm-unsafe-eval'` (or `'unsafe-eval'`), which stanli.wasm and webR
   need anyway. The browser build compiles its JavaScript hooks in at link

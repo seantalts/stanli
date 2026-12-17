@@ -4,8 +4,10 @@
 //
 //   interp   STANLI_DISABLE_JIT=1: InterpRunner only, the reference.
 //   simd128  STANLI_JIT_FORCE=1: every program compiles on its first run to
-//            a child module with f64x2 SIMD128 code (emit_simd128 = true).
-//   scalar   the same with SIMD128 reported missing (emit_simd128 = false).
+//            a child module with f64x2 SIMD128 code (the C++ JIT's frontend
+//            over microjit::compile_wasm).
+//   scalar   the same with SIMD128 reported missing: every program must
+//            fall back (no_simd128) to InterpRunner.
 //   csp      WebAssembly.Module, .compile and .instantiate throw, as under a
 //            Content-Security-Policy without 'wasm-unsafe-eval': every
 //            program must fall back to InterpRunner.
@@ -508,22 +510,21 @@ function jitSummary(diag) {
 
 // ---- Trap boundary ------------------------------------------------------
 
-// A module whose functions have the signatures of a JIT child module's
-// exports and execute `unreachable`: run_forward, run_fwd_bwd and run_plain
-// (i32) -> f64, run_backward (i32, f64) -> (), run_write_array (i32) -> i32.
+// A module whose functions have the signature of a JIT child module's
+// exports and execute `unreachable`: entry k is export "e<k>", (frame,
+// base, alloca area) -> status, all i32.
 function trapModuleBytes() {
   const u = (n) => { const o = []; do { let b = n & 0x7f; n >>>= 7; if (n) b |= 0x80; o.push(b); } while (n); return o; };
   const section = (id, body) => [id, ...u(body.length), ...body];
   const name = (s) => [...u(s.length), ...Buffer.from(s, "utf8")];
-  const I32 = 0x7f, F64 = 0x7c;
-  const types = [3, 0x60, 1, I32, 1, F64, 0x60, 2, I32, F64, 0, 0x60, 1, I32, 1, I32];
-  const funcs = [3, 0, 1, 2];
-  const exps = [["run_forward", 0], ["run_fwd_bwd", 0], ["run_plain", 0],
-                ["run_backward", 1], ["run_write_array", 2]];
+  const I32 = 0x7f;
+  const types = [1, 0x60, 3, I32, I32, I32, 1, I32];
+  const funcs = [4, 0, 0, 0, 0];
+  const exps = [["e0", 0], ["e1", 1], ["e2", 2], ["e3", 3]];
   const exportBody = [exps.length];
   for (const [n, f] of exps) exportBody.push(...name(n), 0, f);
   const body = [3, 0, 0x00, 0x0b];  // no locals; unreachable; end
-  const code = [3, ...body, ...body, ...body];
+  const code = [4, ...body, ...body, ...body, ...body];
   return new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
                          ...section(1, types), ...section(3, funcs),
                          ...section(7, exportBody), ...section(10, code)]);
@@ -533,9 +534,8 @@ async function checkTrapBoundary(model, mir, want, failures) {
   const inst = await newInstance("simd128");
   const trapExports = new REAL.Instance(new REAL.Module(trapModuleBytes()), {}).exports;
   let swapped = 0;
-  // A child module exports only the entry points of its program: a model
-  // body's gradient is one joint function, so its module exports
-  // run_fwd_bwd and none of run_forward, run_backward or run_plain.
+  // A child module exports only the entry points of its program (e0 to
+  // e3); any module that exports one of them is a JIT child.
   WebAssembly.Instance = function (mod, imports) {
     const real = new REAL.Instance(mod, imports);
     if (!Object.keys(trapExports).some((k) => typeof real.exports[k] === "function"))
@@ -633,10 +633,11 @@ async function checkTrapBoundary(model, mir, want, failures) {
                           describe(want.results[p], got.results[p]));
         if (js.trapped.length)
           failures.push(model.name + " [" + mode + "] trapped: " + js.trapped.join("; "));
-        if (mode === "csp") {
-          if (js.compiled !== 0 ||
-              !js.fallback.some((l) => /wasm_compile_disabled/.test(l)))
-            failures.push(model.name + " [csp] expected fallback=wasm_compile_disabled, got " +
+        if (mode === "csp" || mode === "scalar") {
+          const why = mode === "csp" ? "wasm_compile_disabled" : "no_simd128";
+          if (js.compiled !== 0 || js.ran !== 0 ||
+              !js.fallback.some((l) => l.includes("fallback=" + why)))
+            failures.push(model.name + " [" + mode + "] expected fallback=" + why + ", got " +
                           js.compiled + " compiled; " + js.fallback.join("; "));
         } else {
           if (js.compiled < (model.minCompiled || 1))
@@ -647,8 +648,6 @@ async function checkTrapBoundary(model, mir, want, failures) {
                           model.minBlocks + " block loop(s), got " + js.blocks);
           if (js.ran === 0)
             failures.push(model.name + " [" + mode + "] compiled code never ran");
-          if (mode === "scalar" && js.simd !== 0)
-            failures.push(model.name + " [scalar] ran SIMD128 code");
           if (mode === "simd128" && js.scalar !== 0)
             failures.push(model.name + " [simd128] ran scalar code");
           if (js.fallback.length)

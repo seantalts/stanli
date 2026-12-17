@@ -32,7 +32,7 @@ extern "C" void jit_bulk_add_adj(double* __restrict dst,
                                  int64_t n) noexcept;
 
 namespace {
-const Sig kSigFrameSlot{Type::I32, {Type::I64, Type::I64}};
+const Sig kSigFrameSlot{Type::I32, {Type::I64, Type::I64}, 0b11};
 // Moves of at least this many elements between different arrays call the
 // bulk moves, whose compiled loops beat a generated one (as Cranelift's
 // BULK_MIN).
@@ -109,8 +109,7 @@ struct VecGen {
     if (distinct && n >= kBulkMin) {
       b().call(
           copy ? (const void*)&jit_bulk_copy : (const void*)&jit_bulk_add_adj,
-          Sig{Type::Void, {Type::I64, Type::I64, Type::I64}},
-          {dst, src, ci(n)});
+          mj::sig_of(&jit_bulk_add_adj), {dst, src, ci(n)});
       return;
     }
     const int W = e.W_;
@@ -591,7 +590,8 @@ struct VecGen {
 
   void call_rule(std::unique_ptr<AdjRuleSlot> r, const void* fn, bool checked) {
     const Value rc = e.call_helper(
-        fn, checked ? kSigFrameSlot : Sig{Type::Void, {Type::I64, Type::I64}},
+        fn,
+        checked ? kSigFrameSlot : Sig{Type::Void, {Type::I64, Type::I64}, 0b11},
         {e.F_, e.ptr(r.get())});
     e.code_.adj_rules.push_back(std::move(r));
     if (checked) e.check_rc(rc);
@@ -1095,11 +1095,10 @@ struct VecGen {
     e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
       const Value sa = run_start(ia, e.L(a), n, slow);
       const Value sb = run_start(ib, e.L(bv), n, slow);
-      const Value r = e.call_pure(
-          (const void*)&dot_value,
-          Sig{Type::F64, {Type::I64, Type::I64, Type::I64, Type::I32}},
-          {at(vaddr(e.voff(a)), sa), at(vaddr(e.voff(bv)), sb), ci(n),
-           e.ci32((int32_t)op.sub)});
+      const Value r =
+          e.call_pure((const void*)&dot_value, mj::sig_of(&dot_value),
+                      {at(vaddr(e.voff(a)), sa), at(vaddr(e.voff(bv)), sb),
+                       ci(n), e.ci32((int32_t)op.sub)});
       e.put(y, 0, r);
     });
     return true;
@@ -1135,10 +1134,8 @@ struct VecGen {
                            : Value{};
       if (!comp && n >= 8) {
         // The interpreter's own loop, which the C++ compiler vectorizes.
-        e.call_pure(
-            (const void*)&dot_pullback,
-            Sig{Type::Void, {Type::I64, Type::I64, Type::I64, Type::F64}},
-            {cb, xb, ci(n), t});
+        e.call_pure((const void*)&dot_pullback, mj::sig_of(&dot_pullback),
+                    {cb, xb, ci(n), t});
         continue;
       }
       loop(n, [&](Value k) {
@@ -1229,7 +1226,7 @@ struct VecGen {
       s->strides = (uint16_t)((st(0) << 2) | (st(1) << 1) | st(2));
       s->alias = (ov(0) || ov(1) || ov(2)) ? 1 : 0;
     }
-    const Value rc = e.call_helper((const void*)&h_velem, kSigFrameSlot,
+    const Value rc = e.call_helper((const void*)&h_velem, mj::sig_of(&h_velem),
                                    {e.F_, e.ptr(s.get())});
     e.code_.velems.push_back(std::move(s));
     e.check_rc(rc);
@@ -1366,13 +1363,13 @@ struct VecGen {
       const Value p = b().sub(p0, ci(1));
       b().store(p, e.F_, pos);
       if (bit) {
-        const Value words = b().load(Type::I64, e.F_, (int32_t)fo.tape_bits);
+        const Value words = e.load_ptr(e.F_, (int32_t)fo.tape_bits);
         const Value w = b().load_idx(Type::I64, words, b().lshr(p, ci(6)), 3);
         const Value one = b().band(b().lshr(w, b().band(p, ci(63))), ci(1));
         const Value i = b().narrow(one);
         e.put(y, 0, b().i32_to_f64(i), i, true);
       } else {
-        const Value trips = b().load(Type::I64, e.F_, (int32_t)fo.tape_trips);
+        const Value trips = e.load_ptr(e.F_, (int32_t)fo.tape_trips);
         const Value t = b().load_idx(Type::I64, trips, p, 3);
         e.put(y, 0, b().i64_to_f64(t));
       }

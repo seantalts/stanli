@@ -104,7 +104,14 @@ function checkFiniteGrad(M, n, lpPtr, gradPtr, stem) {
   }
 }
 
-createStanli().then((M) => {
+// The module reads its own environment, not Node's: pass the STANLI_*
+// variables through (STANLI_JIT_FORCE=1 times the JIT from the first
+// gradient on; STANLI_JIT_STATS=1 says which programs ran compiled).
+const passEnv = (M) => {
+  for (const [k, v] of Object.entries(process.env))
+    if (k.startsWith("STANLI_")) M.ENV[k] = v;
+};
+createStanli({ preRun: [passEnv] }).then((M) => {
   const rows = [];
   const work = adhocMir
       ? [[jsonOut ? path.basename(adhocMir, path.extname(adhocMir))

@@ -83,18 +83,16 @@ PATH_LIMIT = 100
 EXCLUDED_SOURCES = {
     "runtime/src/stanc_embed_c.cpp":
         "the embedded stanc3 compiler; R compiles models with inst/js/stanc.js",
-    "runtime/src/stanlir_wasm_emit.cpp":
-        "the WebAssembly JIT, which only Emscripten builds compile",
     "runtime/src/jit_microjit.cpp":
-        "the opt-in C++ JIT (STANLI_CPP_JIT); CRAN package builds VM-only",
+        "the C++ JIT (STANLI_CPP_JIT, Emscripten); CRAN builds are VM-only",
     "runtime/src/jit_microjit_ops.cpp":
-        "the opt-in C++ JIT (STANLI_CPP_JIT); CRAN package builds VM-only",
+        "the C++ JIT (STANLI_CPP_JIT, Emscripten); CRAN builds are VM-only",
     "runtime/src/jit_microjit_vec.cpp":
-        "the opt-in C++ JIT (STANLI_CPP_JIT); CRAN package builds VM-only",
+        "the C++ JIT (STANLI_CPP_JIT, Emscripten); CRAN builds are VM-only",
     "runtime/src/jit_microjit_block.cpp":
-        "the opt-in C++ JIT (STANLI_CPP_JIT); CRAN package builds VM-only",
+        "the C++ JIT (STANLI_CPP_JIT, Emscripten); CRAN builds are VM-only",
     "runtime/src/jit_helpers.cpp":
-        "the opt-in C++ JIT (STANLI_CPP_JIT); CRAN package builds VM-only",
+        "the C++ JIT (STANLI_CPP_JIT, Emscripten); CRAN builds are VM-only",
 }
 
 # Includes in staged files that name a header the package does not stage.
@@ -108,8 +106,6 @@ KNOWN_UNSTAGED_INCLUDES = {
     "stan/math/opencl/rev/vari.hpp", "stan/math/opencl/rev_constraint.hpp",
     "stan/math/opencl/value_type.hpp",
     "stan/math/prim/functor/map_rect_mpi.hpp",
-    # __EMSCRIPTEN__.
-    "stanli/stanlir_wasm_emit.hpp",
     # runtime/src/data.cpp defines rapidjson_parser.hpp's include guard
     # before Stan's json_data_handler.hpp includes it.
     "rapidjson/istreamwrapper.h", "stan/io/validate_zero_buf.hpp",
