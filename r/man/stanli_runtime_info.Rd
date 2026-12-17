@@ -26,6 +26,8 @@ names a runtime file, a new R session loads that file instead. Other builds
 have no built-in runtime and always load a file.
 }
 \details{
-The runtime is chosen once per session, when the package loads or when a
-model first needs it, so this loads one if none is loaded yet.
+The runtime is chosen once per session, when the package loads. When the
+built-in runtime is in use, attaching the package at an interactive prompt
+prints a note about [stanli_install()] once per session;
+`options(stanli.quiet_runtime_hint = TRUE)` hides it.
 }

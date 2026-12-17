@@ -100,8 +100,10 @@ builtin_runtime <- function() isTRUE(.Call("stanli_bridge_info")$builtin)
 #' names a runtime file, a new R session loads that file instead. Other builds
 #' have no built-in runtime and always load a file.
 #'
-#' The runtime is chosen once per session, when the package loads or when a
-#' model first needs it, so this loads one if none is loaded yet.
+#' The runtime is chosen once per session, when the package loads. When the
+#' built-in runtime is in use, attaching the package at an interactive prompt
+#' prints a note about [stanli_install()] once per session;
+#' `options(stanli.quiet_runtime_hint = TRUE)` hides it.
 #'
 #' @return A list with
 #'   * `mode`: `"builtin"` for the runtime compiled into the package,
@@ -458,33 +460,38 @@ load_runtime <- function(path = stanli_runtime_path()) {
   err <- .Call("stanli_bridge_load_builtin")
   if (nzchar(err)) stop("could not load the stanli runtime: ", err,
                         call. = FALSE)
-  runtime_hint()
   invisible(TRUE)
 }
 
-# Once per session, and only at an interactive prompt, so that scripts and
-# R CMD check never see it.
-runtime_hint <- function(interactive = base::interactive()) {
-  if (!interactive || isTRUE(native_state$hinted) ||
+# When the package is attached at an interactive prompt and uses the built-in
+# runtime, once per session, so that scripts and R CMD check never see it.
+runtime_hint <- function(interactive = base::interactive(),
+                         mode = .Call("stanli_bridge_info")$mode) {
+  if (!interactive || !identical(mode, "builtin") ||
+      isTRUE(native_state$hinted) ||
       isTRUE(getOption("stanli.quiet_runtime_hint")))
     return(invisible(FALSE))
   native_state$hinted <- TRUE
-  message("stanli is using its built-in runtime, which runs models on an ",
-          "interpreter. stanli_install() downloads the native runtime, whose ",
-          "JIT compiler makes most models faster; it is used from the next ",
-          "session on. Set options(stanli.quiet_runtime_hint = TRUE) to hide ",
-          "this note.")
+  packageStartupMessage(
+    "stanli is using its built-in runtime, which runs models on an ",
+    "interpreter. stanli_install() downloads the native runtime, whose JIT ",
+    "compiler makes most models faster; it is used from the next session ",
+    "on. Set options(stanli.quiet_runtime_hint = TRUE) to hide this note.")
   invisible(TRUE)
 }
 
 .onLoad <- function(libname, pkgname) {
   register_ecosystem_methods()
   register_stanfit_hook()
-  # Load quietly when a runtime file happens to be there; never download.
-  # Otherwise the built-in runtime, if any, is bound when a model needs it,
-  # so that stanli_install() can still switch this session to the file.
+  # Load the runtime now, quietly, when a runtime file happens to be there or
+  # one is built in; never download. Code that reads a fit, such as summary(),
+  # calls into the runtime without loading it first.
   p <- stanli_runtime_path()
-  if (file.exists(p)) try(load_runtime(p), silent = TRUE)
+  if (file.exists(p) || builtin_runtime()) try(load_runtime(p), silent = TRUE)
+}
+
+.onAttach <- function(libname, pkgname) {
+  runtime_hint()
 }
 
 #' Does this build report CmdStan's `lp__` exactly?

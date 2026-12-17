@@ -32,13 +32,16 @@ test_that("the runtime hint shows once, only at an interactive prompt", {
   old <- state$hinted
   on.exit(state$hinted <- old, add = TRUE)
   state$hinted <- NULL
-  expect_false(stanli:::runtime_hint(interactive = FALSE))
+  hint <- function(interactive = TRUE, mode = "builtin")
+    stanli:::runtime_hint(interactive = interactive, mode = mode)
+  expect_false(hint(interactive = FALSE))
+  expect_false(hint(mode = "external"))
   old_options <- options(stanli.quiet_runtime_hint = TRUE)
-  expect_false(stanli:::runtime_hint(interactive = TRUE))
+  expect_false(hint())
   options(old_options)
-  expect_message(expect_true(stanli:::runtime_hint(interactive = TRUE)),
-                 "stanli_install\\(\\)")
-  expect_false(stanli:::runtime_hint(interactive = TRUE))
+  expect_message(expect_true(hint()), "stanli_install\\(\\)",
+                 class = "packageStartupMessage")
+  expect_false(hint())
 })
 
 # A runtime file that does not load falls back to the built-in runtime with a
