@@ -143,6 +143,8 @@ jobs:
       MAKEFLAGS: -j3
       # The tests must reach the built-in runtime rather than skip.
       STANLI_REQUIRE_RUNTIME: 1
+      # nutpieR is ignored above when unavailable from Additional_repositories.
+      _R_CHECK_FORCE_SUGGESTS_: false
     steps:
       # --as-cran runs checkbashisms on configure and cleanup, and warns
       # when the script is missing.
@@ -172,9 +174,7 @@ jobs:
       - name: R CMD check --as-cran on the tarball
         run: |
           tarball=$(ls cran/stanli_*.tar.gz)
-          Rscript -e 'rcmdcheck::rcmdcheck(commandArgs(TRUE)[1],
-            args = c("--as-cran", "--no-manual"), error_on = "warning",
-            check_dir = "check")' "$tarball"
+          Rscript -e 'rcmdcheck::rcmdcheck(commandArgs(TRUE)[1], args = c("--as-cran", "--no-manual"), error_on = "warning", check_dir = "check")' "$tarball"
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
