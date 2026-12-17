@@ -2544,6 +2544,13 @@ if(Python3_Interpreter_FOUND)
                      --check $<TARGET_FILE:stanli_check> --jobs 4
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(test_jit_bits PROPERTIES PROCESSORS 4 TIMEOUT 600)
+    # The same cases on the C++ JIT frontend (microjit) instead of Cranelift.
+    add_test(NAME test_jit_bits_cpp_jit
+             COMMAND ${Python3_EXECUTABLE} tools/check_jit_bits.py
+                     --check $<TARGET_FILE:stanli_check> --jobs 4
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_jit_bits_cpp_jit PROPERTIES PROCESSORS 4
+                         TIMEOUT 600 ENVIRONMENT "STANLI_CPP_JIT=1")
     # The matrix-argument densities again with every program on the JIT,
     # whose small programs the default policy may leave to the interpreter.
     foreach(_shard RANGE ${_stdlib_matrix_last})

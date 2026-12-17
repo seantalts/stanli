@@ -334,7 +334,6 @@ class Emitter {
   // Developer switches (debug_env).
   int64_t native_limit_ = -1, native_count_ = 0;
   bool no_block_ = false, list_ops_ = false, why_ = false;
-  bool poison_bank_ = false;
   bool count_fb_ = false;
 };
 

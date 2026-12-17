@@ -266,7 +266,6 @@ Emitter::Emitter(const Module& m, uint32_t fn_idx, Code& code, Stats& st,
   const char* lim = debug_env("STANLI_CPP_JIT_NATIVE_LIMIT");
   native_limit_ = lim ? std::atoll(lim) : -1;
   no_block_ = debug_env("STANLI_CPP_JIT_NO_BLOCK") != nullptr;
-  poison_bank_ = debug_env("STANLI_CPP_JIT_POISON_BANK") != nullptr;
   list_ops_ = debug_env("STANLI_CPP_JIT_LIST") != nullptr;
   why_ = debug_env("STANLI_CPP_JIT_WHY") != nullptr;
   count_fb_ = debug_env("STANLI_CPP_JIT_COUNT") != nullptr;
