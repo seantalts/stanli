@@ -85,6 +85,16 @@ EXCLUDED_SOURCES = {
         "the embedded stanc3 compiler; R compiles models with inst/js/stanc.js",
     "runtime/src/stanlir_wasm_emit.cpp":
         "the WebAssembly JIT, which only Emscripten builds compile",
+    "runtime/src/jit_microjit.cpp":
+        "the opt-in C++ JIT (STANLI_CPP_JIT); CRAN package builds VM-only",
+    "runtime/src/jit_microjit_ops.cpp":
+        "the opt-in C++ JIT (STANLI_CPP_JIT); CRAN package builds VM-only",
+    "runtime/src/jit_microjit_vec.cpp":
+        "the opt-in C++ JIT (STANLI_CPP_JIT); CRAN package builds VM-only",
+    "runtime/src/jit_microjit_block.cpp":
+        "the opt-in C++ JIT (STANLI_CPP_JIT); CRAN package builds VM-only",
+    "runtime/src/jit_helpers.cpp":
+        "the opt-in C++ JIT (STANLI_CPP_JIT); CRAN package builds VM-only",
 }
 
 # Includes in staged files that name a header the package does not stage.
