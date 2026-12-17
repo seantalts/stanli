@@ -1652,8 +1652,8 @@ bool Emitter::lower_unrolled_for(const Op& op, int depth) {
   }
   if (op.law & kLoopPushTrip) {
     const Value rc =
-        call_helper((const void*)&h_push_trip,
-                    Sig{Type::I32, {Type::I64, Type::I64}}, {F_, ci(n)});
+        call_helper((const void*)&h_push_trip, mj::sig_of(&h_push_trip),
+                    {F_, ci(n)});
     check_rc(rc);
   }
   ++st_.unrolled_loops;
