@@ -185,7 +185,7 @@ jobs:
             tail -n 80 check/stanli.Rcheck/tests/testthat.Rout.fail
             for f in stanli/tests/testthat/test-*.R; do
               echo "=== ISOLATE $f ==="
-              R_LIBS="check/stanli.Rcheck${PATH_SEP:-:}$R_LIBS" Rscript -e 'library(stanli); testthat::test_file(commandArgs(TRUE)[1])' "$f" || echo "FAILED ($?): $f"
+              Rscript -e '.libPaths(c("check/stanli.Rcheck", .libPaths())); library(stanli); testthat::test_file(commandArgs(TRUE)[1])' "$f" || echo "FAILED ($?): $f"
             done
           fi
       - uses: actions/upload-artifact@v4
