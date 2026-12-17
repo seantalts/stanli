@@ -163,8 +163,11 @@ struct Scratch {
   std::vector<uint8_t> live, flag_l, flag_r, seen;
   void size(size_t n) {
     // A component count comes from a parameter count. The bound also tells
-    // GCC that assign() below cannot overflow (-Wstringop-overflow).
-    if (n > (size_t{1} << 32))
+    // GCC that assign() below cannot overflow (-Wstringop-overflow). It is
+    // written without a shift: size_t is 32 bits on wasm32, where
+    // size_t{1} << 32 is undefined and clang compiles this function, and
+    // every rule that calls it, to a trap.
+    if (n > std::numeric_limits<uint32_t>::max())
       throw std::length_error("quadrature: too many components");
     for (auto* v :
          {&I0, &I1, &L0, &L1, &err, &sum, &absum, &endpoint, &yp, &ym})
@@ -619,7 +622,7 @@ void exp_sinh(Tables& tab, Scratch& s, const G& g, size_t n, double tolerance,
     bool any = false;
     for (size_t c = 0; c < n; ++c) any = any || s.live[c];
     if (!any) break;
-    const double h = 1.0 / static_cast<double>(size_t{1} << i);
+    const double h = std::ldexp(1.0, -static_cast<int>(i));
     const std::vector<double>& x = tab.es_row(i, false);
     const std::vector<double>& w = tab.es_row(i, true);
     size_t jlo = x.size(), jhi = 0;
@@ -764,7 +767,7 @@ void sinh_sinh(Tables& tab, Scratch& s, const G& g, size_t n, double tolerance,
     bool any = false;
     for (size_t c = 0; c < n; ++c) any = any || s.live[c];
     if (!any) break;
-    const double h = 1.0 / static_cast<double>(size_t{1} << i);
+    const double h = std::ldexp(1.0, -static_cast<int>(i));
     const std::vector<double>& x = tab.ss_row(i, false);
     const std::vector<double>& w = tab.ss_row(i, true);
     for (size_t c = 0; c < n; ++c) {
