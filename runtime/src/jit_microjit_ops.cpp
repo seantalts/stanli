@@ -509,8 +509,8 @@ bool Emitter::lower_extract(OpId oi, const Op& op, int depth) {
   if (const Value ctr = iv_in_range(in(op, 1), size); ctr.valid()) {
     // A deferred value stored inside x would be read stale.
     flush_range(voff(x), voff(x) + size);
-    const Value base = b().add(V_, ci(voff(x) * 8));
-    put(out(op), 0, b().load_idx(Type::F64, base, ctr, 3));
+    const ElemAddr a = elem_addr(V_, voff(x), ctr);
+    put(out(op), 0, b().load_idx(Type::F64, a.base, a.idx, 3));
     return true;
   }
   flush_range(voff(x), voff(x) + size);
@@ -518,8 +518,8 @@ bool Emitter::lower_extract(OpId oi, const Op& op, int depth) {
       oi, op, depth,
       [&](mj::Block slow) {
         const Value idx = index_of(in(op, 1), size, slow);
-        const Value base = b().add(V_, ci(voff(x) * 8));
-        put(out(op), 0, b().load_idx(Type::F64, base, idx, 3));
+        const ElemAddr a = elem_addr(V_, voff(x), idx);
+        put(out(op), 0, b().load_idx(Type::F64, a.base, a.idx, 3));
       },
       true);
   return true;
@@ -567,8 +567,8 @@ bool Emitter::lower_insert(OpId oi, const Op& op, int depth) {
     const Value rv = get(v);
     flush_range(voff(y), voff(y) + size);
     forget_range(voff(y), voff(y) + size);
-    const Value base = b().add(V_, ci(voff(y) * 8));
-    b().store_idx(rv, base, ctr, 3);
+    const ElemAddr a = elem_addr(V_, voff(y), ctr);
+    b().store_idx(rv, a.base, a.idx, 3);
     return true;
   }
   flush_range(voff(x), voff(x) + size);
@@ -594,8 +594,8 @@ bool Emitter::lower_insert(OpId oi, const Op& op, int depth) {
           }
         }
         forget_range(voff(y), voff(y) + size);
-        const Value base = b().add(V_, ci(voff(y) * 8));
-        b().store_idx(rv, base, at, 3);
+        const ElemAddr a = elem_addr(V_, voff(y), at);
+        b().store_idx(rv, a.base, a.idx, 3);
       },
       true);
   return true;
@@ -636,6 +636,12 @@ void Emitter::fold_add(Value& c, Value& e, Value x) {
 }
 
 Value Emitter::adj_addr(int64_t byte_off) { return b().add(A_, ci(byte_off)); }
+
+Emitter::ElemAddr Emitter::elem_addr(Value root, int64_t elem, Value idx) {
+  if (elem == 0) return {root, idx};
+  if (target_.isa == mj::Isa::X64) return {root, b().add(idx, ci(elem))};
+  return {b().add(root, ci(elem * 8)), idx};
+}
 
 Value Emitter::load_adj(int64_t byte_off) {
   if (last_adj_.off == byte_off && last_adj_.seq + 1 >= op_seq_ &&
@@ -942,9 +948,9 @@ bool Emitter::lower_adj_indexed(OpId oi, const Op& op, int depth) {
     }
     const auto indexed = [&](Value idx) {
       const Value x = get(in(op, 1));
-      const Value base = adj_addr(coff(d) * 8);
-      const Value old = b().load_idx(Type::F64, base, idx, 3);
-      b().store_idx(b().add(old, x), base, idx, 3);
+      const ElemAddr a = elem_addr(A_, coff(d), idx);
+      const Value old = b().load_idx(Type::F64, a.base, a.idx, 3);
+      b().store_idx(b().add(old, x), a.base, a.idx, 3);
       last_adj_ = LastAdj{};
     };
     if (const Value ctr = iv_in_range(in(op, 2), size); ctr.valid()) {
@@ -977,11 +983,11 @@ bool Emitter::lower_adj_indexed(OpId oi, const Op& op, int depth) {
       oi, op, depth,
       [&](mj::Block slow) {
         const Value at = index_of(in(op, 2), size, slow);
-        const Value base = adj_addr(coff(xp) * 8);
-        const Value cx = b().load_idx(Type::F64, base, at, 3);
+        const ElemAddr a = elem_addr(A_, coff(xp), at);
+        const Value cx = b().load_idx(Type::F64, a.base, a.idx, 3);
         const Value cv = b().add(load_adj(coff(d) * 8), cx);
         store_adj(coff(d) * 8, cv);
-        b().store_idx(cf(0.0), base, at, 3);  // cx[at] = +0.0
+        b().store_idx(cf(0.0), a.base, a.idx, 3);  // cx[at] = +0.0
         last_adj_ = LastAdj{};
       },
       true);

@@ -361,6 +361,14 @@ class Emitter {
   void fold_add(mj::Value& c, mj::Value& e, mj::Value x);
   // Adjoint cells (memory only; the adjoint array is not in the env).
   mj::Value adj_addr(int64_t byte_off);
+  // Element idx + elem of the f64 array at root (V_ or A_), as the base and
+  // index of a load_idx/store_idx with scale 3. On x86-64 the offset goes
+  // into the index: a pointer root + 8 * elem would be one value for the
+  // whole function after GVN, and with 16 general registers it spills.
+  struct ElemAddr {
+    mj::Value base, idx;
+  };
+  ElemAddr elem_addr(mj::Value root, int64_t elem, mj::Value idx);
   mj::Value load_adj(int64_t byte_off);
   void store_adj(int64_t byte_off, mj::Value x);
   void acc_adj(int64_t byte_off, mj::Value x, bool overwrite, bool neg);
