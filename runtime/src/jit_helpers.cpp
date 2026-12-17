@@ -881,22 +881,27 @@ void h_zero(double* dst, int64_t n) noexcept {
 }
 
 double* h_block_bank(IrFrame* f, int64_t bytes) noexcept {
-  struct Bank {
-    std::unique_ptr<double[]> raw;
-    double* base = nullptr;
-    int64_t cap = 0;
-  };
-  static thread_local Bank bank;
-  if (bank.cap >= bytes) return bank.base;
+  auto* cache = f ? static_cast<FrameOpCache*>(f->op_cache) : nullptr;
+  if (!cache) {
+    try {
+      throw std::logic_error("StanLIR: h_block_bank requires bound op_cache");
+    } catch (...) {
+      if (f) store_exception(f);
+      return nullptr;
+    }
+  }
+  if (cache->block_bank_cap >= bytes) return cache->block_bank;
   try {
     const int64_t n = bytes / 8 + 16;
-    bank.raw.reset(new double[(size_t)n]());
-    bank.base = reinterpret_cast<double*>(
-        (reinterpret_cast<uintptr_t>(bank.raw.get()) + 63) & ~uintptr_t{63});
-    bank.cap = bytes;
-    return bank.base;
+    cache->block_bank_raw.reset(new double[(size_t)n]());
+    cache->block_bank = reinterpret_cast<double*>(
+        (reinterpret_cast<uintptr_t>(cache->block_bank_raw.get()) + 63) &
+        ~uintptr_t{63});
+    cache->block_bank_cap = bytes;
+    return cache->block_bank;
   } catch (...) {
-    bank.cap = 0;
+    cache->block_bank_cap = 0;
+    cache->block_bank = nullptr;
     store_exception(f);
     return nullptr;
   }

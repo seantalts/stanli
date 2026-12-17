@@ -1003,6 +1003,17 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
       for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k) {
         if (I.entry_fn[k] != fn) continue;
         if (!frame.module) frame.module = &m;
+        // Provide temporary per-call scratch for callers that pass a bare
+        // IrFrame without SiteStorage::bind (so h_block_bank still works).
+        std::optional<FrameOpCache> local_cache;
+        struct ResetCache {
+          IrFrame& frame;
+          bool clear;
+          ~ResetCache() {
+            if (clear) frame.op_cache = nullptr;
+          }
+        } reset_cache{frame, frame.op_cache == nullptr};
+        if (reset_cache.clear) frame.op_cache = &local_cache.emplace();
         const int32_t rc = cppjit::run(*I.cpp, k, frame);
         if (rc >= 0) {
           if (I.count) {
