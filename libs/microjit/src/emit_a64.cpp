@@ -143,6 +143,7 @@ class A64Emitter final : public Emitter {
     else
       as_.cbz(false, r, l);
   }
+  void load_imm(int r, uint64_t v) override { as_.mov_imm(r, v); }
   bool can_branch_cmp(uint32_t id) const override {
     const Type st = I(I(id).a).type;
     return st == Type::I32 || st == Type::I64 || st == Type::F64;

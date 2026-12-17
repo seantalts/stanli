@@ -943,6 +943,111 @@ void test_f64_constants() {
   });
 }
 
+// TrapIf: a conditional return of a constant, with no CFG edge. Stores
+// before a trap that fires stay visible; the first trap that fires sets
+// the result. Conditions from compares that the backends fuse into the
+// branch, compares read again later, and plain i32 values.
+void test_trap_if() {
+  for (Type rt : {Type::I32, Type::I64}) {
+    const std::string tn = type_name(rt);
+    for (int fuse = 0; fuse < 2; ++fuse)
+      check(
+          "trap_if " + tn + (fuse ? " fused" : " unfused"),
+          [&](Builder& b) {
+            const Cond fc[] = {Cond::Eq, Cond::Lt,  Cond::Ge,
+                               Cond::Ne, Cond::Uno, Cond::Ord};
+            const Cond ic[] = {Cond::Eq, Cond::Ne, Cond::Lt, Cond::Ugt};
+            int o = 0;
+            for (int i = 0; i < 40; ++i) {
+              Value c;
+              if (i % 2 == 0)
+                c = b.cmp(fc[i % 6], ld(b, Type::F64, i), ld(b, Type::F64, 3));
+              else
+                c = b.cmp(ic[i % 4], ld(b, Type::I64, i), ld(b, Type::I64, 5));
+              st(b, ld(b, Type::F64, i), o++);
+              b.trap_if(c, i % 3 == 0 ? -(i + 1) : i + 100);
+              if (!fuse) st(b, c, 64 + o);
+            }
+            b.ret(rt == Type::I32 ? b.ci32(7) : b.ci64(7));
+          },
+          rt);
+  }
+  check(
+      "trap_if never taken, then a plain i32 condition",
+      [](Builder& b) {
+        Value acc = b.cf64(0.0);
+        for (int i = 0; i < 20; ++i) {
+          acc = b.add(acc, ld(b, Type::F64, i));
+          b.trap_if(b.cmp(Cond::Ne, ld(b, Type::I64, 0), ld(b, Type::I64, 0)),
+                    i);
+        }
+        st(b, acc, 0);
+        b.trap_if(ld(b, Type::I32, 9), 5);
+        b.ret(b.ci32(0));
+      },
+      Type::I32);
+  // A trap stub more than 1 MB from the trap (a64 far branches).
+  check(
+      "trap_if over 1 MB",
+      [](Builder& b) {
+        b.trap_if(b.cmp(Cond::Lt, ld(b, Type::F64, 1), ld(b, Type::F64, 2)), 3);
+        Value acc = ld(b, Type::F64, 0);
+        for (int i = 0; i < 300000; ++i)
+          acc = b.add(acc, ld(b, Type::F64, i % 64));
+        st(b, acc, 0);
+        b.ret(b.ci32(0));
+      },
+      Type::I32);
+  // 5000 guards in one block: no failure block, no CFG edges.
+  const auto guards = [](Builder& b) {
+    Value acc = b.cf64(0.0);
+    for (int i = 0; i < 5000; ++i) {
+      acc = b.add(acc, b.mul(ld(b, Type::F64, i), ld(b, Type::F64, i + 7)));
+      b.trap_if(b.cmp(Cond::Uno, acc, acc), 1);
+    }
+    st(b, acc, 0);
+    b.ret(b.ci32(0));
+  };
+  check("5000 trap_if guards", guards, Type::I32);
+  {
+    Function fn;
+    Builder b(fn, 2, Sig{Type::I32, {Type::I64, Type::I64}});
+    guards(b);
+    expect(fn.blocks.size() == 1, "5000 trap_if guards stay in one block");
+    std::string err;
+    expect(verify(fn, &err), "5000 trap_if guards verify: " + err);
+    const std::string d = dump(fn);
+    expect(d.find("TrapIf v") != std::string::npos && d.find(", 1\n"),
+           "dump shows TrapIf");
+  }
+  // verify: the function must return an integer; the condition is i32.
+  for (int k = 0; k < 2; ++k) {
+    Function fn;
+    Builder b(fn, 2, Sig{k ? Type::I32 : Type::Void, {Type::I64, Type::I64}});
+    b.trap_if(k ? ld(b, Type::I64, 0) : ld(b, Type::I32, 0), 1);
+    if (k)
+      b.ret(b.ci32(0));
+    else
+      b.ret();
+    std::string err;
+    expect(!verify(fn, &err) && !err.empty(),
+           k ? "verify rejects an i64 TrapIf condition"
+             : "verify rejects TrapIf in a void function");
+  }
+  // The optimizer drops a trap on the constant 0 and keeps the others.
+  {
+    Function fn;
+    Builder b(fn, 2, Sig{Type::I32, {Type::I64, Type::I64}});
+    b.trap_if(b.ci32(0), 1);
+    b.trap_if(b.ci32(1), 2);
+    b.ret(b.ci32(0));
+    optimize(fn);
+    int n = 0;
+    for (uint32_t id : fn.blocks[0].insts) n += fn.insts[id].op == Op::TrapIf;
+    expect(n == 1, "opt drops only the never-taken TrapIf");
+  }
+}
+
 // Hot calls in a loop with many values live across them and used only
 // after the loop: the allocator may keep such values in their stack slots
 // rather than save them around every call.
@@ -1581,6 +1686,7 @@ int main() {
   test_hot_calls();
   test_far_branches();
   test_f64_constants();
+  test_trap_if();
   test_const_operands();
   test_branch_on_compare();
   test_wide_args();

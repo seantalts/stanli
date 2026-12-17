@@ -117,6 +117,8 @@ bool op_legal(Op op, Type t, Type src) {
     case Op::BrCond:
     case Op::Ret:
       return t == T::Void;
+    case Op::TrapIf:
+      return t == T::Void && src == T::I32;
     default:
       return false;
   }
@@ -389,6 +391,13 @@ void Builder::ret(Value v) {
   Inst in;
   in.op = Op::Ret;
   in.a = v.id;
+  emit(in);
+}
+void Builder::trap_if(Value cond, int32_t code) {
+  Inst in;
+  in.op = Op::TrapIf;
+  in.a = cond.id;
+  in.b = (uint32_t)code;
   emit(in);
 }
 
@@ -803,6 +812,12 @@ bool verify(const Function& fn, std::string* err) {
           }
           break;
         }
+        case Op::TrapIf:
+          if (T(in.a) != Type::I32) return fail(at() + "condition must be i32");
+          if (fn.sig.ret != Type::I32 && fn.sig.ret != Type::I64)
+            return fail(at() + "the function must return i32 or i64");
+          src = Type::I32;
+          break;
         case Op::Ret:
           if ((in.a == kNone) != (fn.sig.ret == Type::Void) ||
               (in.a != kNone && T(in.a) != fn.sig.ret))
@@ -915,6 +930,11 @@ std::string dump(const Function& fn) {
           }
           break;
         }
+        case Op::TrapIf:
+          s += " ";
+          val(in.a);
+          s += ", " + std::to_string((int32_t)in.b);
+          break;
         default: {
           if (in.op == Op::Cmp) {
             s += ".";

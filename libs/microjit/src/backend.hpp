@@ -77,6 +77,8 @@ class Emitter {
   // Register to register moves always copy the whole register.
   virtual void move(Loc dst, Loc src, int cls, int bytes) = 0;
   virtual void call(const void* fn) = 0;
+  // Puts v in general register r.
+  virtual void load_imm(int r, uint64_t v) = 0;
   // Lowers one instruction other than Param, Call and terminators.
   virtual void inst(uint32_t id) = 0;
   virtual bool finish(Code& out, std::string* err) = 0;

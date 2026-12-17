@@ -63,6 +63,7 @@ class X64Emitter final : public Emitter {
   void epilogue() override;
   int32_t incoming_base() const override { return 16; }
 
+  void load_imm(int r, uint64_t v) override { as_.mov_ri(r, v); }
   int label() override { return as_.label(); }
   void bind(int l) override { as_.bind(l); }
   void jump(int l) override { as_.jmp(l); }
