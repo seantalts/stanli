@@ -471,8 +471,7 @@ set(STANLI_MATRIX_KERNEL_SOURCES
   runtime/kernels/unity_matrix_factor.cpp
   runtime/kernels/unity_matrix_product.cpp
   runtime/kernels/unity_matrix_gp.cpp
-  runtime/kernels/matrix_normal_glm.cpp
-  runtime/kernels/matrix_ordered.cpp
+  runtime/kernels/unity_matrix_glm.cpp
   runtime/kernels/matrix_wiener.cpp
   runtime/kernels/unity_matrix_solve_a.cpp
   runtime/kernels/unity_matrix_solve_b.cpp)
@@ -493,7 +492,8 @@ set(STANLI_MATRIX_KERNEL_SOURCES
 # another member meant for its own. A member with a namespace-scope
 # using-directive goes last. stanlir_interp.cpp and stanlir_runner.cpp stay
 # single, because GCC's -Wsubobject-linkage warns about their classes outside
-# the main source file.
+# the main source file. stanlir_lower_mir.cpp and stanlir_passes.cpp must not
+# share a bundle: overloads in the first would take calls in the second.
 set(STANLI_RUNTIME_SOURCES
   runtime/src/unity_registries.cpp
   runtime/src/unity_mir.cpp
@@ -510,9 +510,8 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/unity_solvers.cpp
   runtime/kernels/fixed_nvector.cpp
   runtime/kernels/unity_constrain.cpp
-  runtime/src/nuts.cpp
+  runtime/src/unity_samplers.cpp
   runtime/src/walnuts.cpp
-  runtime/src/diagnose.cpp
   runtime/src/pathfinder.cpp
   runtime/src/algorithms.cpp
   runtime/src/pathfinder_service.cpp
@@ -549,7 +548,6 @@ set(STANLI_IR_SOURCES
   runtime/src/unity_stanlir_core.cpp
   runtime/src/unity_stanlir_passes.cpp
   runtime/src/unity_stanlir_run.cpp
-  runtime/src/stanlir_lower_mir.cpp
   runtime/src/stanlir_interp.cpp
   runtime/src/stanlir_runner.cpp
   runtime/src/stanlir_builder.cpp
@@ -595,7 +593,6 @@ if(EMSCRIPTEN)
   # the JIT-emitted gradient module.
   set_property(SOURCE
     runtime/src/unity_stanlir_passes.cpp
-    runtime/src/stanlir_lower_mir.cpp
     runtime/src/jit_microjit.cpp
     runtime/src/jit_microjit_ops.cpp
     runtime/src/jit_microjit_vec.cpp

@@ -7,8 +7,9 @@
 // Sources in one bundle must not define the same name in an anonymous
 // namespace. A source with a namespace-scope using-directive goes last.
 
-#include "stanlir_block_plan.cpp"  // NOLINT(bugprone-suspicious-include)
+#include "stanlir_lower_mir.cpp"      // NOLINT(bugprone-suspicious-include)
+#include "stanlir_block_plan.cpp"     // NOLINT(bugprone-suspicious-include)
 #include "stanlir_stdlib_inline.cpp"  // NOLINT(bugprone-suspicious-include)
-#include "stanlir_small_matrix.cpp"  // NOLINT(bugprone-suspicious-include)
-#include "stanlir_pipeline.cpp"  // NOLINT(bugprone-suspicious-include)
-#include "stanlir_fuse_glm.cpp"  // NOLINT(bugprone-suspicious-include)
+#include "stanlir_small_matrix.cpp"   // NOLINT(bugprone-suspicious-include)
+#include "stanlir_pipeline.cpp"       // NOLINT(bugprone-suspicious-include)
+#include "stanlir_fuse_glm.cpp"       // NOLINT(bugprone-suspicious-include)
