@@ -7,10 +7,13 @@
 
 namespace microjit {
 
-enum class Isa : uint8_t { A64, X64 };
+// Wasm: WebAssembly with SIMD128 and 32-bit linear memory (wasm32). Its
+// code is a module that a WebAssembly engine compiles (wasm.hpp), not
+// machine code: compile() and install() refuse it.
+enum class Isa : uint8_t { A64, X64, Wasm };
 // AAPCS64 (Linux), Apple64 (AAPCS64 with Apple's packed stack arguments),
-// SysV (x86-64 Linux/macOS), Win64.
-enum class Abi : uint8_t { AAPCS64, Apple64, SysV, Win64 };
+// SysV (x86-64 Linux/macOS), Win64, Wasm (WebAssembly's own calls).
+enum class Abi : uint8_t { AAPCS64, Apple64, SysV, Win64, Wasm };
 
 struct Target {
   Isa isa = Isa::A64;
@@ -23,6 +26,9 @@ struct Target {
   bool avx2 = false;  // x86: 256-bit integer ops
 
   int f64_lanes() const { return lanes; }
+  // Bytes of a pointer. An address is an I64 value on every target; a
+  // target with 4-byte pointers uses its low 32 bits.
+  int ptr_bytes() const { return isa == Isa::Wasm ? 4 : 8; }
   const char* name() const;
 
   // The best tier of the host CPU (CPUID on x86-64).
@@ -31,6 +37,7 @@ struct Target {
   static Target x64_sse2(Abi abi);
   static Target x64_sse41(Abi abi);
   static Target x64_avx2(Abi abi);  // W = 4, FMA
+  static Target wasm_simd128();     // W = 2 (f64x2), no FMA
   static Abi host_abi();
 };
 

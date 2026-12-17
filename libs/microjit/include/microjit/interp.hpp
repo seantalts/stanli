@@ -33,7 +33,9 @@ bool interp(const Function& fn, int W, const uint64_t* args, uint64_t* ret,
 namespace detail {
 template <class T>
 T from_bits(uint64_t b) {
-  if constexpr (sizeof(T) == 8 && !std::is_integral<T>::value) {
+  if constexpr (std::is_pointer<T>::value) {
+    return (T)(uintptr_t)b;
+  } else if constexpr (sizeof(T) == 8 && !std::is_integral<T>::value) {
     return sem::f64(b);
   } else {
     return (T)b;
@@ -41,7 +43,9 @@ T from_bits(uint64_t b) {
 }
 template <class T>
 uint64_t to_bits(T v) {
-  if constexpr (std::is_same<T, double>::value) {
+  if constexpr (std::is_pointer<T>::value) {
+    return (uint64_t)(uintptr_t)v;
+  } else if constexpr (std::is_same<T, double>::value) {
     return sem::bits(v);
   } else if constexpr (sizeof(T) == 4) {
     return sem::i32((uint32_t)v);
@@ -65,7 +69,8 @@ uint64_t thunk_impl(const uint64_t* a, R (*f)(A...)) {
 }
 }  // namespace detail
 
-// A thunk for a C function of int32_t / int64_t / double arguments:
+// A thunk for a C function of int32_t / int64_t / double / pointer
+// arguments:
 // opt.thunks.push_back({(const void*)&f, thunk_for<&f>});
 template <auto F>
 uint64_t thunk_for(const uint64_t* a) {

@@ -1,7 +1,7 @@
 // JitRunner: StanLIR modules compiled by rust/stanli_jit, with the
 // interpreter as the fallback. See stanlir_jit_runner.hpp.
 #include <stanli/stanlir_jit_runner.hpp>
-#ifdef STANLI_HAS_CPP_JIT
+#if defined(STANLI_HAS_CPP_JIT) || defined(STANLI_HAS_WASM_JIT)
 #include "jit_microjit.hpp"
 #endif
 
@@ -17,6 +17,8 @@
 #include <deque>
 #include <exception>
 #include <mutex>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -25,7 +27,6 @@
 #include <stanli_jit_exec.h>
 #elif defined(__EMSCRIPTEN__)
 #include <emscripten/em_js.h>
-#include <stanli/stanlir_wasm_emit.hpp>
 #endif
 
 #if defined(__EMSCRIPTEN__)
@@ -34,9 +35,12 @@
 // webR's main module loads with dlopen. The JavaScript below must work in
 // both. The loader evaluates a side module's EM_JS bodies inside the main
 // module's JavaScript, so they can name only what every main module defines
-// (Module, wasmMemory, wasmTable). The C helpers that the emitted module
-// imports are hidden in the side module, so they reach JavaScript as
-// function pointers, that is, as indices into the shared function table.
+// (Module, wasmMemory, wasmTable). The JIT's frontend (jit_microjit.hpp)
+// emits each module with microjit::compile_wasm: it imports the memory and
+// the function table, and calls the C helpers through the table at their
+// function pointers, which are table indices. That holds in the side
+// module too, whose helpers are hidden but whose function pointers index
+// the table that it shares with the main module.
 //
 // The two builds install the JavaScript differently. The browser build
 // declares each hook with EM_JS, which Emscripten compiles into stanli.js at
@@ -108,28 +112,15 @@ STANLI_JIT_JS(int32_t, stanli_wasm_jit_has_simd128, "i", (), {
   return Module._stanliWasmSimd128;
 });
 
-STANLI_JIT_JS(int32_t, stanli_wasm_jit_instantiate, "iiii",
-      (const uint8_t* ptr, int32_t len, const uint32_t* helpers), {
+STANLI_JIT_JS(int32_t, stanli_wasm_jit_instantiate, "iii",
+      (const uint8_t* ptr, int32_t len), {
   try {
+    ptr >>>= 0;
     var bytes = new Uint8Array(wasmMemory.buffer).slice(ptr, ptr + len);
     // A test or a developer can see each generated module (wasm-dis it).
     if (typeof Module.onStanliJitModule === "function")
       Module.onStanliJitModule(bytes);
-    // The order of wasm_jit_helpers() below.
-    var names = [
-      "math_unary", "math_ternary", "table_value", "table_pullback",
-      "binary_value", "binary_pullback", "ternary_pullback", "call_kernel",
-      "block_unary", "block_binary", "tape_grow", "message", "check_index",
-      "dot_value", "dot_pullback", "cast_i32_fail", "tape_underflow"
-    ];
-    var env = { memory: wasmMemory };
-    var fns = new Uint32Array(wasmMemory.buffer, helpers, names.length);
-    for (var i = 0; i < names.length; ++i) {
-      var fn = wasmTable.get(fns[i]);
-      if (typeof fn !== "function") return -1;
-      env[names[i]] = fn;
-    }
-    var imports = { env: env };
+    var imports = { env: { memory: wasmMemory, table: wasmTable } };
     if (!Module._stanliJitSlots) Module._stanliJitSlots = [];
     var slots = Module._stanliJitSlots;
     var handle = slots.indexOf(null);
@@ -171,36 +162,19 @@ STANLI_JIT_JS(int32_t, stanli_wasm_jit_state, "ii", (int32_t handle), {
   return slots[handle].ready;
 });
 
-// All child WASM invocations catch JS/WASM traps and return -1 so C++ can
-// mark wasm_broken and fall back cleanly to InterpRunner without terminating
-// across noexcept.
-STANLI_JIT_JS(int32_t, stanli_wasm_jit_run_f64, "iiii",
-      (int32_t handle, int32_t which, int32_t ctx), {
+// Runs entry `entry` (export "e<entry>") on the frame, with `scratch` as
+// its alloca area: its status (0, or 1 with the exception stored in the
+// frame), or -1 when it trapped. The try/catch turns a trap into -1, so
+// that C++ can fail the run and stop using the module without a trap
+// unwinding through noexcept frames.
+STANLI_JIT_JS(int32_t, stanli_wasm_jit_run, "iiiii",
+      (int32_t handle, int32_t entry, void* frame, void* scratch), {
   try {
     var ex = Module._stanliJitSlots[handle].exports;
-    if (which === 0) ex.run_forward(ctx);
-    else if (which === 2) ex.run_fwd_bwd(ctx);
-    else ex.run_plain(ctx);
-    return 0;
+    return ex["e" + entry](frame, 0, scratch) | 0;
   } catch (e) {
-    return -1;
-  }
-});
-
-STANLI_JIT_JS(int32_t, stanli_wasm_jit_run_bwd, "iiid",
-      (int32_t handle, int32_t ctx, double seed), {
-  try {
-    Module._stanliJitSlots[handle].exports.run_backward(ctx, seed);
-    return 0;
-  } catch (e) {
-    return -1;
-  }
-});
-
-STANLI_JIT_JS(int32_t, stanli_wasm_jit_run_wa, "iii", (int32_t handle, int32_t ctx), {
-  try {
-    return Module._stanliJitSlots[handle].exports.run_write_array(ctx);
-  } catch (e) {
+    // A test or a developer can see what trapped.
+    if (typeof Module.onStanliJitTrap === "function") Module.onStanliJitTrap(e);
     return -1;
   }
 });
@@ -257,9 +231,7 @@ static bool install_wasm_jit_hooks() {
       STANLI_JIT_HOOK(stanli_wasm_jit_has_simd128),
       STANLI_JIT_HOOK(stanli_wasm_jit_instantiate),
       STANLI_JIT_HOOK(stanli_wasm_jit_state),
-      STANLI_JIT_HOOK(stanli_wasm_jit_run_f64),
-      STANLI_JIT_HOOK(stanli_wasm_jit_run_bwd),
-      STANLI_JIT_HOOK(stanli_wasm_jit_run_wa),
+      STANLI_JIT_HOOK(stanli_wasm_jit_run),
       STANLI_JIT_HOOK(stanli_wasm_jit_free),
   };
 #undef STANLI_JIT_HOOK
@@ -371,35 +343,6 @@ bool has_loop(const Module& m) {
 #endif
 
 #if defined(__EMSCRIPTEN__)
-// The C helpers that an emitted module imports, as function pointers, in the
-// order of the names in stanli_wasm_jit_instantiate. A function pointer is
-// an index into the function table, which in webR is shared by the main
-// module and every side module.
-const uint32_t* wasm_jit_helpers() {
-  static const uint32_t helpers[] = {
-      (uint32_t)(uintptr_t)&stanli_wasm_math_unary,
-      (uint32_t)(uintptr_t)&stanli_wasm_math_ternary,
-      (uint32_t)(uintptr_t)&stanli_wasm_table_value,
-      (uint32_t)(uintptr_t)&stanli_wasm_table_pullback,
-      (uint32_t)(uintptr_t)&stanli_wasm_binary_value,
-      (uint32_t)(uintptr_t)&stanli_wasm_binary_pullback,
-      (uint32_t)(uintptr_t)&stanli_wasm_ternary_pullback,
-      (uint32_t)(uintptr_t)&stanli_wasm_call_kernel,
-      (uint32_t)(uintptr_t)&stanli_wasm_block_unary,
-      (uint32_t)(uintptr_t)&stanli_wasm_block_binary,
-      (uint32_t)(uintptr_t)&stanli_wasm_tape_grow,
-      (uint32_t)(uintptr_t)&stanli_wasm_message,
-      (uint32_t)(uintptr_t)&stanli_wasm_check_index,
-      (uint32_t)(uintptr_t)&stanli_wasm_dot_value,
-      (uint32_t)(uintptr_t)&stanli_wasm_dot_pullback,
-      (uint32_t)(uintptr_t)&stanli_wasm_cast_i32_fail,
-      (uint32_t)(uintptr_t)&stanli_wasm_tape_underflow,
-  };
-  static_assert(sizeof helpers / sizeof helpers[0] == 17,
-                "keep in step with the names in stanli_wasm_jit_instantiate");
-  return helpers;
-}
-
 // Whether a function body runs a loop. Unlike has_loop, this walks only the
 // ops that the functions reach: the arena keeps the loops that passes
 // replaced (arK's scalar loops, after vectorization), and those never run.
@@ -652,17 +595,13 @@ struct JitRunner::Impl {
     exec.store(fresh, std::memory_order_release);
     return fresh;
   }
-#elif defined(__EMSCRIPTEN__)
+#elif defined(STANLI_HAS_WASM_JIT)
+  // The frontend's code: the module's bytes and the slots that it points
+  // into, which must live as long as the module.
+  std::shared_ptr<const cppjit::Code> wasm;
   int32_t wasm_handle = -1;
-  int64_t wasm_scratch_doubles = 64;
-  uint32_t wasm_fwd_fn = kNone;
-  uint32_t wasm_bwd_fn = kNone;
-  uint32_t wasm_fwdbwd_fn = kNone;
-  uint32_t wasm_wa_fn = kNone;
-  uint32_t wasm_plain_fn = kNone;
-  bool wasm_simd128 = false;
-  // The child module's state once it is known (1 ready, -1 failed), so
-  // that a run after the first does not ask JavaScript again.
+  // The module's state once it is known (1 ready, -1 failed), so that a
+  // run after the first does not ask JavaScript again.
   mutable std::atomic<int32_t> wasm_ready{0};
   mutable std::atomic<bool> wasm_broken{false};
 
@@ -841,14 +780,15 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
   finish("not_built");
   return r;
 #elif defined(__EMSCRIPTEN__)
-  (void)want;
+  // The Jacobian entry calls the forward and backward entries by address,
+  // which a WebAssembly module cannot; the runner computes Jacobians.
   (void)jacobian;
   if (!jit_available()) {
     finish("exec_unavailable");
     return r;
   }
   // A module without a loop runs each op once, and most of its work is in
-  // kernels, which compiled code reaches through an import and the
+  // kernels, which compiled code reaches through an indirect call and the
   // interpreter calls directly; compiled, it ran slower. Measured under Node
   // (tools/bench_interp_wasm.py, 13 models): the 11 models whose functions
   // run no loop were slower compiled (radon_pooled 22.7 -> 31.3 us, arK
@@ -864,48 +804,43 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
       return r;
     }
   }
-  const auto t0 = std::chrono::steady_clock::now();
-  WasmEmitOptions wopt;
-  wopt.emit_simd128 = stanli_wasm_jit_has_simd128() != 0;
-  if (entries.fwd != kNone &&
-      m.functions[entries.fwd].role == FunctionRole::FwdBwd) {
-    wopt.fwdbwd_fn = entries.fwd;
-  } else if (entries.fwd != kNone &&
-             m.functions[entries.fwd].role == FunctionRole::LogProbDouble) {
-    wopt.plain_fn = entries.fwd;
-  } else {
-    wopt.fwd_fn = entries.fwd;
+  if (too_large()) {
+    finish("too_large");
+    return r;
   }
-  wopt.bwd_fn = entries.bwd;
-  wopt.wa_fn = entries.write_array;
-  const WasmEmitResult emitted = emit_stanlir_wasm(m, wopt);
-  if (!emitted.ok) {
-    finish("unsupported: " + emitted.reason);
+  // The frontend's vector code is SIMD128 (Chrome 91, Firefox 89, Safari
+  // 16.4); an engine without it interprets.
+  if (stanli_wasm_jit_has_simd128() == 0) {
+    finish("no_simd128");
+    return r;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  cppjit::Compiled c = cppjit::compile(m, want, nullptr);
+  if (!c.error.empty()) {
+    finish("cppjit: " + c.error);
     return r;
   }
   if (policy.stats)
-    emit_diagnostic(
-        "stanli_jit: " + label + " wasm " +
-        (wopt.emit_simd128 ? "simd128" : "scalar") +
-        " block_loops=" + std::to_string(emitted.stats.block_loops) +
-        " slots_in_locals=" + std::to_string(emitted.stats.slots_in_locals) +
-        " chunk_loops=" + std::to_string(emitted.stats.chunk_loops));
+    emit_diagnostic("stanli_jit: " + label +
+                    " wasm simd128 target=" + c.stats.target +
+                    " native_ops=" + std::to_string(c.stats.ops_native) +
+                    " fallback_ops=" + std::to_string(c.stats.ops_fallback) +
+                    " block_loops=" + std::to_string(c.stats.block_loops) +
+                    " locals=" + std::to_string(c.stats.wasm_locals) +
+                    " dispatched=" + std::to_string(c.stats.wasm_dispatched) +
+                    (c.stats.fallback_kinds.empty()
+                         ? ""
+                         : " fallback_kinds=" + c.stats.fallback_kinds));
   const int32_t handle = stanli_wasm_jit_instantiate(
-      emitted.wasm_bytes.data(),
-      static_cast<int32_t>(emitted.wasm_bytes.size()), wasm_jit_helpers());
+      c.code->wasm.data(), static_cast<int32_t>(c.code->wasm.size()));
   if (handle < 0) {
     finish("wasm_compile_disabled");
     return r;
   }
+  for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k) I.entry_fn[k] = want[k];
+  I.wasm = std::move(c.code);
   I.wasm_handle = handle;
-  I.wasm_scratch_doubles = emitted.scratch_doubles;
-  I.wasm_fwd_fn = wopt.fwd_fn;
-  I.wasm_bwd_fn = wopt.bwd_fn;
-  I.wasm_fwdbwd_fn = wopt.fwdbwd_fn;
-  I.wasm_wa_fn = wopt.wa_fn;
-  I.wasm_plain_fn = wopt.plain_fn;
-  I.wasm_simd128 = wopt.emit_simd128;
-  I.code_bytes = emitted.wasm_bytes.size();
+  I.code_bytes = c.stats.code_bytes;
   I.compile_ms = std::chrono::duration<double, std::milli>(
                      std::chrono::steady_clock::now() - t0)
                      .count();
@@ -1061,7 +996,7 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
       }
     }
   }
-#elif defined(__EMSCRIPTEN__)
+#elif defined(STANLI_HAS_WASM_JIT)
   if (I.fallback.empty() && I.wasm_handle >= 0 &&
       !I.wasm_broken.load(std::memory_order_acquire)) {
     int32_t st = I.wasm_ready.load(std::memory_order_acquire);
@@ -1073,86 +1008,79 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
         I.wasm_ready.store(-1, std::memory_order_release);
       }
     }
+    int entry = -1;
+    for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k)
+      if (I.entry_fn[k] == fn) {
+        entry = k;
+        break;
+      }
+    const cppjit::Code& code = *I.wasm;
+    // The interpreter fallback reads Arg slots that InterpRunner fills from
+    // the module's own data (cppjit::run declines the same way).
+    if (entry >= 0 && code.needs_own_data &&
+        frame.data != (m.data_pool.empty() ? nullptr : m.data_pool.data()))
+      entry = -1;
     if (st < 0) {
       if (!I.wasm_broken.exchange(true, std::memory_order_acq_rel) && I.stats)
         emit_diagnostic("stanli_jit: " + I.label +
                         " async compile failed, interpreting");
-    } else if (st > 0) {
-      int which = -1;
-      if (fn == I.wasm_fwd_fn)
-        which = 0;
-      else if (fn == I.wasm_bwd_fn)
-        which = 1;
-      else if (fn == I.wasm_fwdbwd_fn)
-        which = 2;
-      else if (fn == I.wasm_wa_fn)
-        which = 3;
-      else if (fn == I.wasm_plain_fn)
-        which = 4;
-      if (which >= 0) {
-        if (!frame.module) frame.module = &m;
-        // Depth-indexed scratch stack (std::deque keeps element references
-        // stable across nested growth) so nested WASM runs (e.g. reduce_sum or
-        // solver callbacks) never reallocate an outer frame's scratch buffer.
-        thread_local std::deque<std::vector<double> > scratch_stack;
-        thread_local size_t scratch_depth = 0;
-        struct ScratchDepthGuard {
-          size_t& depth;
-          explicit ScratchDepthGuard(size_t& d) : depth(d) { ++depth; }
-          ~ScratchDepthGuard() { --depth; }
-        };
-        const size_t depth = scratch_depth;
-        ScratchDepthGuard depth_guard(scratch_depth);
-        if (scratch_stack.size() <= depth) scratch_stack.resize(depth + 1);
-        std::vector<double>& scratch = scratch_stack[depth];
-        if (static_cast<int64_t>(scratch.size()) < I.wasm_scratch_doubles) {
-          scratch.resize(static_cast<size_t>(I.wasm_scratch_doubles), 0.0);
+    } else if (st > 0 && entry >= 0) {
+      if (!frame.module) frame.module = &m;
+      // Per-call scratch for callers that pass a bare IrFrame without
+      // SiteStorage::bind (so that h_block_bank still works).
+      std::optional<FrameOpCache> local_cache;
+      struct ResetCache {
+        IrFrame& frame;
+        bool clear;
+        ~ResetCache() {
+          if (clear) frame.op_cache = nullptr;
         }
-        WasmExecCtx ctx{};
-        sync_frame_to_wasm_ctx(frame, scratch.data(), &ctx);
-        const int32_t ctx_ptr =
-            static_cast<int32_t>(reinterpret_cast<uintptr_t>(&ctx));
-        // Every call into the child module goes through JavaScript, whose
-        // try/catch turns a WebAssembly trap into rc = -1. A direct call
-        // through the function table would let the trap unwind through the
-        // C++ frames above (WebAssembly code cannot catch a trap).
-        int32_t rc = 0;
-        if (which == 0 || which == 2 || which == 4) {
-          rc = stanli_wasm_jit_run_f64(I.wasm_handle, which, ctx_ptr);
-        } else if (which == 1) {
-          rc = stanli_wasm_jit_run_bwd(I.wasm_handle, ctx_ptr, frame.lp_adj);
-        } else {
-          rc = stanli_wasm_jit_run_wa(I.wasm_handle, ctx_ptr);
-        }
-        if (rc < 0) {
-          // A trap may have partially mutated vals/adj/tape/lp, so re-running
-          // the interpreter on this frame is unsafe. Fail this run and disable
-          // WASM execution for subsequent runs on this runner.
-          if (!I.wasm_broken.exchange(true, std::memory_order_acq_rel) &&
-              I.stats)
-            emit_diagnostic("stanli_jit: " + I.label +
-                            " wasm trap, failing run");
-          if (!frame.exception)
-            frame.exception = std::make_exception_ptr(std::runtime_error(
-                "StanLIR: WebAssembly trap during execution"));
-          return 1;
-        } else {
-          sync_wasm_ctx_to_frame(ctx, &frame);
-          if (ctx.status != 0 || frame.exception) rc = 1;
-          if (I.count) {
-            // The first run in WebAssembly says so, as a compile does: an
-            // Emscripten build never reaches the summary at exit.
-            if (I.jit_runs.fetch_add(1, std::memory_order_relaxed) == 0 &&
-                I.stats)
-              emit_diagnostic("stanli_jit: " + I.label +
-                              " ran wasm fn=" + std::to_string(fn) +
-                              (I.wasm_simd128 ? " simd128" : " scalar"));
-            if (I.stats)
-              totals().jit_runs.fetch_add(1, std::memory_order_relaxed);
-          }
-          return rc;
-        }
+      } reset_cache{frame, frame.op_cache == nullptr};
+      if (reset_cache.clear) frame.op_cache = &local_cache.emplace();
+      // The entry's alloca area, 16-byte aligned, one per nesting depth
+      // (std::deque keeps the outer areas in place when it grows), since
+      // a helper may run another module (reduce_sum, solver callbacks).
+      thread_local std::deque<std::vector<double> > areas;
+      thread_local size_t depth = 0;
+      struct DepthGuard {
+        size_t& d;
+        explicit DepthGuard(size_t& x) : d(x) { ++d; }
+        ~DepthGuard() { --d; }
+      };
+      const size_t at = depth;
+      DepthGuard depth_guard(depth);
+      if (areas.size() <= at) areas.resize(at + 1);
+      std::vector<double>& area = areas[at];
+      const size_t need = code.wasm_frame[entry] / 8 + 2;
+      if (area.size() < need) area.resize(need);
+      void* scratch = reinterpret_cast<void*>(
+          (reinterpret_cast<uintptr_t>(area.data()) + 15) & ~uintptr_t{15});
+      // Every call into the module goes through JavaScript, whose
+      // try/catch turns a WebAssembly trap into rc = -1. A direct call
+      // through the function table would let the trap unwind through the
+      // C++ frames above (WebAssembly code cannot catch a trap).
+      int32_t rc = stanli_wasm_jit_run(I.wasm_handle, entry, &frame, scratch);
+      if (rc < 0) {
+        // A trap may have partly written vals, adj, the tape or lp, so the
+        // interpreter cannot run this frame again. Fail this run and stop
+        // running the module.
+        if (!I.wasm_broken.exchange(true, std::memory_order_acq_rel) && I.stats)
+          emit_diagnostic("stanli_jit: " + I.label + " wasm trap, failing run");
+        if (!frame.exception)
+          frame.exception = std::make_exception_ptr(
+              std::runtime_error("StanLIR: WebAssembly trap during execution"));
+        return 1;
       }
+      if (rc != 0) frame.lp_comp = 0.0;  // as run_vm_function leaves it
+      if (I.count) {
+        // The first run in WebAssembly says so, as a compile does: an
+        // Emscripten build never reaches the summary at exit.
+        if (I.jit_runs.fetch_add(1, std::memory_order_relaxed) == 0 && I.stats)
+          emit_diagnostic("stanli_jit: " + I.label +
+                          " ran wasm fn=" + std::to_string(fn) + " simd128");
+        if (I.stats) totals().jit_runs.fetch_add(1, std::memory_order_relaxed);
+      }
+      return rc;
     }
   }
 #endif

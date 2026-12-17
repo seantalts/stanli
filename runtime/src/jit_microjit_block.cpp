@@ -16,7 +16,8 @@
 // trip order. The tail, and a block in which a lane fails, run as the plain
 // loop, which gives the bits that the interpreter's partial block and
 // scalar replay give. The plain loop is emitted once; each of its entries
-// says where to go on.
+// says where to go on. On WebAssembly, which needs reducible control flow,
+// the tail runs its own copy.
 //
 // The environment is empty at every edge between these parts: memory holds
 // every value, so each part reads what it needs from vals and adj.
@@ -781,30 +782,33 @@ struct BlockGen {
       case K::Unary:
         if (full && I.callout)
           b().call(I.callout,
-                   Sig{Type::Void, {Type::I64, Type::I64, Type::I32}},
+                   Sig{Type::Void, {Type::I64, Type::I64, Type::I32}, 0b11},
                    {T(I.a), T(I.y), n32});
         else
-          b().call(
-              (const void*)I.lane,
-              Sig{Type::Void, {Type::I64, Type::I64, Type::I64, Type::I32}},
-              {T(I.a), T(I.y), n, e.ci32((int32_t)I.aux)});
+          b().call((const void*)I.lane,
+                   Sig{Type::Void,
+                       {Type::I64, Type::I64, Type::I64, Type::I32},
+                       0b11},
+                   {T(I.a), T(I.y), n, e.ci32((int32_t)I.aux)});
         return;
       case K::Binary:
         if (full && I.callout)
-          b().call(
-              I.callout,
-              Sig{Type::Void, {Type::I64, Type::I64, Type::I64, Type::I32}},
-              {T(I.a), T(I.b), T(I.y), n32});
+          b().call(I.callout,
+                   Sig{Type::Void,
+                       {Type::I64, Type::I64, Type::I64, Type::I32},
+                       0b111},
+                   {T(I.a), T(I.b), T(I.y), n32});
         else
-          b().call(
-              (const void*)I.lane,
-              Sig{Type::Void, {Type::I64, Type::I64, Type::I64, Type::I64}},
-              {T(I.a), T(I.b), T(I.y), n});
+          b().call((const void*)I.lane,
+                   Sig{Type::Void,
+                       {Type::I64, Type::I64, Type::I64, Type::I64},
+                       0b111},
+                   {T(I.a), T(I.b), T(I.y), n});
         return;
       case K::AccUnary:
         if (full && I.callout) {
           b().call(I.callout,
-                   Sig{Type::Void, {Type::I64, Type::I64, Type::I32}},
+                   Sig{Type::Void, {Type::I64, Type::I64, Type::I32}, 0b11},
                    {T(I.a), T(p.scratch), n32});
           // d[l] += t[l] * slope[l]
           const mj::Block head = e.block({Type::I64}), body = e.block(),
@@ -825,7 +829,8 @@ struct BlockGen {
               (const void*)I.lane,
               Sig{Type::Void,
                   {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64,
-                   Type::I32}},
+                   Type::I32},
+                  0b1111},
               {T(I.a), T(I.b), T(I.c), T(I.da), n, e.ci32((int32_t)I.aux)});
         }
         return;
@@ -833,7 +838,8 @@ struct BlockGen {
         b().call((const void*)I.lane,
                  Sig{Type::Void,
                      {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64,
-                      Type::I64, Type::I64, Type::I32}},
+                      Type::I64, Type::I64, Type::I32},
+                     0b111111},
                  {T(I.a), T(I.b), T(I.c), T(I.d), T(I.da), T(I.db), n,
                   e.ci32((int32_t)I.law)});
         return;
@@ -1519,7 +1525,22 @@ struct BlockGen {
         const mj::Block go = e.block();
         b().br_cond(b().cmp(Cond::Lt, s, trip), go, {}, exit, {});
         b().set_block(go);
-        b().br(rep, {b().add(lo, s), b().add(lo, trip), e.ci32(0)});
+        if (e.target_.isa == mj::Isa::Wasm) {
+          // WebAssembly has structured control flow only, and the shared
+          // plain loop makes the loop irreducible: the block loop and the
+          // tail both enter it. The tail runs its own copy instead, so
+          // that a lane failure is the plain loop's only entry.
+          const std::vector<uint32_t> rem = e.remaining_;
+          e.env_.clear();
+          e.plain_loop(op, depth, b().add(lo, s), b().add(lo, trip));
+          if (!e.err_.empty()) return true;
+          e.spill_all();
+          e.last_adj_ = Emitter::LastAdj{};
+          b().br(exit, {});
+          e.remaining_ = rem;
+        } else {
+          b().br(rep, {b().add(lo, s), b().add(lo, trip), e.ci32(0)});
+        }
       }
     }
 
@@ -1571,8 +1592,7 @@ struct BlockGen {
     if (bank_bytes <= kStackBankBytes) {
       bank = b().alloca_((uint32_t)bank_bytes, 16);
     } else {
-      bank = b().call((const void*)&h_block_bank,
-                      Sig{Type::I64, {Type::I64, Type::I64}},
+      bank = b().call((const void*)&h_block_bank, mj::sig_of(&h_block_bank),
                       {e.F_, ci(bank_bytes)});
       e.fail_if(b().cmp(Cond::Eq, bank, ci(0)));
     }
@@ -1642,9 +1662,7 @@ struct BlockGen {
       } else {
         const Value dst = tile_addr(u.tile);
         const Value rc = b().call(
-            (const void*)&h_unary,
-            Sig{Type::I32,
-                {Type::I64, Type::I32, Type::I32, Type::F64, Type::I64}},
+            (const void*)&h_unary, mj::sig_of(&h_unary),
             {e.F_, e.ci32((int32_t)u.u), e.ci32((int32_t)u.aux), x, dst});
         e.fail_if(rc);
         y = b().load(Type::F64, dst);

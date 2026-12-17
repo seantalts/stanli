@@ -136,7 +136,10 @@ struct Helpers {
 };
 // The helpers for t's calling convention (null when unavailable).
 bool helpers_for(const Target& t, Helpers* h) {
-  if (t.abi == Target::host_abi() ||
+  // WebAssembly calls the helpers through its function table: when this
+  // code runs as WebAssembly, their addresses are table indices (a host
+  // that compiles for WebAssembly natively maps them, WasmOptions).
+  if (t.abi == Target::host_abi() || t.isa == Isa::Wasm ||
       (t.isa == Isa::A64 && Target::host_abi() != Abi::Win64)) {
     *h = {(const void*)&h_fma,   (const void*)&h_floor,
           (const void*)&h_ceil,  (const void*)&h_trunc,
@@ -154,6 +157,27 @@ bool helpers_for(const Target& t, Helpers* h) {
 }
 
 }  // namespace
+
+const void* legalize_helper(Op op, const Target& t) {
+  Helpers h;
+  if (!helpers_for(t, &h)) return nullptr;
+  switch (op) {
+    case Op::Fma:
+      return h.fma;
+    case Op::Floor:
+      return h.floor;
+    case Op::Ceil:
+      return h.ceil;
+    case Op::Trunc:
+      return h.trunc;
+    case Op::Round:
+      return h.round;
+    case Op::RoundEven:
+      return h.round_even;
+    default:
+      return nullptr;
+  }
+}
 
 bool legalize(Function& fn, const Target& t) {
   auto needs = [&](const Inst& in) {
@@ -293,6 +317,10 @@ double now_us() {
 bool compile(const Function& fn_in, const Target& t, Code& out,
              std::string* err, const CompileOptions& opt, CompileTimes* times) {
   double t0 = times ? now_us() : 0;
+  if (t.isa == Isa::Wasm) {
+    if (err) *err = "WebAssembly targets compile through compile_wasm";
+    return false;
+  }
   if (fn_in.lanes != t.lanes) {
     if (err) *err = "function lanes do not match the target";
     return false;

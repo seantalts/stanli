@@ -4073,7 +4073,9 @@ void test_block_lane_call_binary() {
 
 // A loop that only sums or Ors one term per trip becomes a block loop that
 // adds into a scalar cell, and its reverse a block loop that recomputes the
-// terms (ReverseAd::plan_reduce_loops). Committed lane by lane in trip
+// terms (ReverseAd::plan_reduce_loops), or the forward loop itself when the
+// sums' adjoint is the seed (`lp` reaches the target only through Adds;
+// `lp * 1.0` does not). Committed lane by lane in trip
 // order, the forward gives the scalar loop's bits: the compensated TwoSum
 // pair, the plain sum and the Or, for trip counts around the 64-lane block
 // and a non-finite term. The interpreter and the JIT agree bit for bit.
@@ -4081,10 +4083,12 @@ void test_reduce_loop_block() {
   const double inf = std::numeric_limits<double>::infinity();
   constexpr int kMax = 130;
   for (const int n : {0, 1, 8, 9, 64, 65, 128, 130}) {
-    for (const bool nonfinite : {false, true}) {
+    for (const int variant : {0, 1, 2}) {
+      const bool nonfinite = variant == 1, fused = variant != 2;
       if (nonfinite && n < 9) continue;
-      const std::string tag =
-          "reduce_loop n=" + std::to_string(n) + (nonfinite ? " inf" : "");
+      const std::string tag = "reduce_loop n=" + std::to_string(n) +
+                              (nonfinite ? " inf" : "") +
+                              (fused ? "" : " unfused");
       std::vector<double> pt(kMax + 1);
       pt[0] = 1.7;  // mu
       for (int k = 0; k < kMax; ++k)
@@ -4136,7 +4140,7 @@ void test_reduce_loop_block() {
                    b.binary(BinaryOp::Add,
                             b.binary(BinaryOp::Add, out[0], out[1]), out[2]),
                    b.select(out[3], mu, b.unary(UnaryOp::Neg, mu)));
-      b.target_add(lp);
+      b.target_add(fused ? lp : b.binary(BinaryOp::Mul, lp, b.constant(1.0)));
       AdOptions aopt;
       aopt.joint = true;
       M->ad = build_reverse_ad(M->m, M->lp, aopt);
@@ -4153,15 +4157,16 @@ void test_reduce_loop_block() {
         }
       };
       scan(M->m.functions[M->ad.fwdbwd_fn].body);
-      // Every engine runs both loops in blocks; a loop shorter than one
-      // block stays a scalar loop (plan_reduce_loops).
+      // Every engine runs the loops in blocks: one when the forward pulls
+      // back each trip itself, else the forward and the reverse. A loop
+      // shorter than one block stays a scalar loop (plan_reduce_loops).
       size_t planned = 0;
       for (const BlockLoopPlanEntry& e : plan_module_block_loops(M->m))
         planned += e.fn_idx == M->ad.fwdbwd_fn;
       if (n >= 64) {
         expect_true(tag + " block loop", block);
         expect_true(tag + " no tape", !tape);
-        expect_true(tag + " both loops planned", planned == 2);
+        expect_true(tag + " loops planned", planned == (fused ? 1u : 2u));
       }
 
       // The scalar loop's value.

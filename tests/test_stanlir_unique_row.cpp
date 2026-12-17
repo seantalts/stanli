@@ -23,7 +23,6 @@
 #include <stanli/stanc_result.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_runner.hpp>
-#include <stanli/stanlir_wasm_emit.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/stanlir_unique_row.hpp>
 
@@ -139,7 +138,6 @@ struct Compiled {
   // The terms that pass_unique_rows collapsed and the products that it
   // deduplicated.
   int collapsed = 0, deduplicated = 0;
-  std::string wasm_error;  // why the WebAssembly emitter declined
 };
 
 Compiled compile(const std::string& mir, const std::string& data,
@@ -157,9 +155,6 @@ Compiled compile(const std::string& mir, const std::string& data,
       c.matvec_rows = s.out_len;
   c.collapsed = stats.terms_collapsed;
   c.deduplicated = stats.products_deduplicated;
-  const ir::WasmEmitResult w = ir::emit_stanlir_wasm(*cm.program.program);
-  if (!w.ok || w.wasm_bytes.empty())
-    c.wasm_error = w.reason.empty() ? "no bytes" : w.reason;
   c.ex.emplace(std::move(cm.program));
   return c;
 }
@@ -391,9 +386,6 @@ void check_family(const std::string& family, bool glm, const std::string& fn,
   Compiled off = compile(mir, data, false, JitEnv::Interp);
   Compiled on_i = compile(mir, data, true, JitEnv::Interp);
   Compiled on_j = compile(mir, data, true, JitEnv::Jit);
-  expect_true(
-      what + ": the collapsed program emits as WebAssembly: " + on_i.wasm_error,
-      on_i.wasm_error.empty());
   expect_true(what + ": the term is collapsed",
               on_i.matvec_rows > 0 && on_i.matvec_rows * 4 <= N &&
                   on_i.collapsed == 1 && on_i.deduplicated == 0);
@@ -548,8 +540,6 @@ void test_products() {
     Compiled off = compile(mir, data, false, JitEnv::Interp);
     Compiled on = compile(mir, data, true, JitEnv::Interp);
     Compiled on_j = compile(mir, data, true, JitEnv::Jit);
-    expect_true(what + ": the program emits as WebAssembly: " + on.wasm_error,
-                on.wasm_error.empty());
     expect_true(
         what + ": the product has " + std::to_string(c.matvec_rows) + " rows",
         on.matvec_rows == c.matvec_rows);
@@ -773,8 +763,6 @@ void test_product_range() {
     Compiled off = compile(mir, data, false, JitEnv::Interp);
     Compiled on = compile(mir, data, true, JitEnv::Interp);
     Compiled on_j = compile(mir, data, true, JitEnv::Jit);
-    expect_true(what + ": the program emits as WebAssembly: " + on.wasm_error,
-                on.wasm_error.empty());
     expect_true(what + (c.deduped ? ": deduplicated" : ": not deduplicated"),
                 c.deduped ? on.matvec_rows == c.groups &&
                                 on.deduplicated == 1 && on.collapsed == 0

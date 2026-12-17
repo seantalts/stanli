@@ -26,8 +26,8 @@ set(STANLI_RUNTIME_SOURCES
 set(STANLI_IR_SOURCES
   runtime/src/ir.cpp
   runtime/src/one.cpp)
-if(EMSCRIPTEN)
-  list(APPEND STANLI_IR_SOURCES runtime/src/stanlir_wasm_emit.cpp)
+if(STANLI_CPP_JIT OR EMSCRIPTEN)
+  list(APPEND STANLI_IR_SOURCES runtime/src/jit_helpers.cpp)
 endif()
 list(APPEND SUNDIALS_SRC
   runtime/kernels/fixed_n1.c ${_sundials}/src/other.c)

@@ -60,7 +60,16 @@ const data = fs.readFileSync(dataFile, "utf8");
 const createStanli = require(process.env.STANLI_WASM_MODULE
     ? path.resolve(process.env.STANLI_WASM_MODULE)
     : path.join(repo, "build-wasm", "stanli.js"));
-createStanli().then((M) => {
+// The module reads its own environment, not Node's: pass the STANLI_*
+// variables through, so that STANLI_JIT_FORCE=1 STANLI_JIT_SYNC=1 replays
+// the corpus on the WebAssembly JIT.
+const passEnv = (M) => {
+  for (const [k, v] of Object.entries(process.env))
+    if (k.startsWith("STANLI_") && k !== "STANLI_CHECK" &&
+        k !== "STANLI_WASM_MODULE")
+      M.ENV[k] = v;
+};
+createStanli({ preRun: [passEnv] }).then((M) => {
   const mirPtr = M.stringToNewUTF8(mir);
   const dataPtr = M.stringToNewUTF8(data);
   const errLen = 8192;

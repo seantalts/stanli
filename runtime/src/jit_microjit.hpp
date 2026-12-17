@@ -1,12 +1,16 @@
 // The C++ JIT: a code generator for post-AD StanLIR-Core modules that reads
 // ir::Module directly (no SLR1, no Rust). It lowers each function to the
 // SSA IR of libs/microjit, which compiles it for the host: ARM64 (NEON) or
-// x86-64 (SSE2, SSE4.1 or AVX2+FMA) under AAPCS64, Apple64, SysV or Win64.
-// The frontend has no code for any one instruction set; vector loops take
-// their width from the target (Target::f64_lanes). It is built with
-// -DSTANLI_CPP_JIT=ON, and JitRunner uses it instead of the Cranelift crate
-// when the environment sets STANLI_CPP_JIT=1 (JitPolicy::apply_env).
-// Cranelift stays the reference.
+// x86-64 (SSE2, SSE4.1 or AVX2+FMA) under AAPCS64, Apple64, SysV or Win64,
+// or in an Emscripten build, a WebAssembly module with SIMD128 that the
+// browser compiles (microjit::compile_wasm). The frontend has no code for
+// any one instruction set; vector loops take their width from the target
+// (Target::f64_lanes). Natively it is built with -DSTANLI_CPP_JIT=ON, and
+// JitRunner uses it instead of the Cranelift crate when the environment
+// sets STANLI_CPP_JIT=1 (JitPolicy::apply_env); Cranelift stays the
+// reference there. The Emscripten builds always have it
+// (STANLI_HAS_WASM_JIT), and JitRunner runs its modules through
+// JavaScript.
 //
 // Layout:
 //   jit_microjit_emit.hpp   the emitter: IR walker, SSA environment, op
@@ -25,7 +29,11 @@
 #include <stanli/stanli_jit.h>
 #include <stanli/stanlir.hpp>
 
-#ifdef STANLI_HAS_CPP_JIT
+#if defined(STANLI_HAS_CPP_JIT) || defined(STANLI_HAS_WASM_JIT)
+#define STANLI_CPPJIT_FRONTEND 1
+#endif
+
+#ifdef STANLI_CPPJIT_FRONTEND
 #include <microjit/codegen.hpp>
 #include <microjit/exec.hpp>
 #endif
@@ -57,7 +65,7 @@ int32_t interpret_op_cached(void* prepared, const Module& m, uint32_t fn_idx,
                             IrFrame& frame, OpId oi) noexcept;
 void interpret_op_release(void* prepared) noexcept;
 
-#ifdef STANLI_HAS_CPP_JIT  // the JIT itself (STANLI_CPP_JIT=ON builds)
+#ifdef STANLI_CPPJIT_FRONTEND  // the JIT itself
 namespace cppjit {
 
 // Whether this build and target have the C++ JIT.
@@ -76,6 +84,10 @@ struct Stats {
   double compile_us = 0;
   std::string fallback_kinds;  // "Kind.sub xN,..." of the fallback ops
   std::string target;          // the microjit target and lanes: "x64-avx2/W4"
+  // A WebAssembly target: locals after reuse, and functions that run as a
+  // dispatch loop (irreducible control flow).
+  int wasm_locals = 0;
+  int wasm_dispatched = 0;
 };
 
 // One kernel call (CallKernel Forward/ForwardSaveScratch/BackwardPop/
@@ -175,7 +187,9 @@ struct JacPlan {
 // The fork epoch of this process (microjit::fork_epoch): nonzero, and new
 // in each child of fork().
 uint64_t fork_epoch() noexcept;
-// Whether the host can run generated code (an ARM64 or x86-64 host).
+// Whether the host can run generated code (an ARM64 or x86-64 host), or,
+// in an Emscripten build, whether the frontend can emit a module (always;
+// whether the engine can compile it is JavaScript's question).
 bool target_supported() noexcept;
 
 // The compiled code of one module: immutable after compile(), so any number
@@ -209,6 +223,11 @@ struct Code {
   // Set when the module asked for a Jacobian entry (compile's `jacobian`).
   std::unique_ptr<JacPlan> jac;
   microjit::Target target;
+  // A WebAssembly target: one module (microjit::compile_wasm) in which
+  // export "e<k>" is entry k, and per entry the bytes of the alloca area
+  // that each call passes as its last argument. fn[] stays empty.
+  std::vector<uint8_t> wasm;
+  uint32_t wasm_frame[STANLI_SLR1_ENTRY_COUNT] = {0, 0, 0, 0};
 
   // The installed copy for the current fork epoch.
   mutable std::mutex install_mu;
@@ -341,7 +360,7 @@ PureUnary pure_unary(uint16_t op, uint32_t aux) noexcept;
 PureBinary pure_binary(uint16_t op) noexcept;
 
 }  // namespace cppjit
-#endif  // STANLI_HAS_CPP_JIT
+#endif  // STANLI_CPPJIT_FRONTEND
 }  // namespace ir
 }  // namespace stanli
 

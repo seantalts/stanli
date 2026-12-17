@@ -28,7 +28,7 @@ using Sig = mj::Sig;
 namespace {
 const Sig kSigUnary{Type::F64, {Type::F64}};
 const Sig kSigBinary{Type::F64, {Type::F64, Type::F64}};
-const Sig kSigFrameSlot{Type::I32, {Type::I64, Type::I64}};
+const Sig kSigFrameSlot{Type::I32, {Type::I64, Type::I64}, 0b11};
 constexpr double kInf = std::numeric_limits<double>::infinity();
 }  // namespace
 
@@ -179,8 +179,7 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
         if (n <= 64) {
           for (int64_t k = 0; k < n; ++k) store_adj(k * 8, cf(0.0));
         } else if (n > 0) {
-          call_pure((const void*)&h_zero,
-                    Sig{Type::Void, {Type::I64, Type::I64}}, {A_, ci(n)});
+          call_pure((const void*)&h_zero, mj::sig_of(&h_zero), {A_, ci(n)});
           last_adj_ = LastAdj{};
         }
         return true;
@@ -190,7 +189,7 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
       if (n <= 16) {
         for (int64_t k = 0; k < n; ++k) store_adj((c + k) * 8, cf(0.0));
       } else {
-        call_pure((const void*)&h_zero, Sig{Type::Void, {Type::I64, Type::I64}},
+        call_pure((const void*)&h_zero, mj::sig_of(&h_zero),
                   {adj_addr(c * 8), ci(n)});
         last_adj_ = LastAdj{};
       }
@@ -296,9 +295,7 @@ bool Emitter::lower_unary(const Op& op) {
       forget_value(out(op));
       const Value dst = b().add(V_, ci(voff(out(op)) * 8));
       const Value rc = call_helper(
-          (const void*)&h_unary,
-          Sig{Type::I32,
-              {Type::I64, Type::I32, Type::I32, Type::F64, Type::I64}},
+          (const void*)&h_unary, mj::sig_of(&h_unary),
           {F_, ci32((int32_t)op.sub), ci32((int32_t)op.aux), x, dst});
       check_rc(rc);
       return true;
@@ -369,11 +366,9 @@ bool Emitter::lower_binary(const Op& op) {
       const Value x = get(in(op, 0)), z = get(in(op, 1));
       forget_value(out(op));
       const Value dst = b().add(V_, ci(voff(out(op)) * 8));
-      const Value rc = call_helper(
-          (const void*)&h_binary,
-          Sig{Type::I32,
-              {Type::I64, Type::I32, Type::F64, Type::F64, Type::I64}},
-          {F_, ci32((int32_t)op.sub), x, z, dst});
+      const Value rc =
+          call_helper((const void*)&h_binary, mj::sig_of(&h_binary),
+                      {F_, ci32((int32_t)op.sub), x, z, dst});
       check_rc(rc);
       return true;
     }
@@ -590,8 +585,7 @@ bool Emitter::lower_insert(OpId oi, const Op& op, int depth) {
           } else {
             const Value d = b().add(V_, ci(voff(y) * 8));
             const Value s = b().add(V_, ci(voff(x) * 8));
-            call_pure((const void*)&h_copy,
-                      Sig{Type::Void, {Type::I64, Type::I64, Type::I64}},
+            call_pure((const void*)&h_copy, mj::sig_of(&h_copy),
                       {d, s, ci(size)});
           }
         }
@@ -826,7 +820,8 @@ bool Emitter::lower_adj_accum(const Op& op) {
               call_helper(unary_pb_fn(op.aux),
                           Sig{Type::I32,
                               {Type::I64, Type::I32, Type::I32, Type::F64,
-                               Type::F64, Type::F64, Type::I64}},
+                               Type::F64, Type::F64, Type::I64},
+                              0b1000001},
                           {F_, ci32((int32_t)op.aux), ci32(ow ? 1 : 0), rx, ry,
                            rs, adj_addr(c)});
           check_rc(rc);
@@ -1027,9 +1022,8 @@ bool Emitter::lower_push_f64(const Op& op) {
   arms.push_back(Arm{cont, env_});
   b().set_block(grow);
   {
-    const Value rc = call_helper(
-        (const void*)&h_tape_grow,
-        Sig{Type::I32, {Type::I64, Type::I32, Type::I64}}, {F_, ci32(0), need});
+    const Value rc = call_helper((const void*)&h_tape_grow,
+                                 mj::sig_of(&h_tape_grow), {F_, ci32(0), need});
     check_rc(rc);
     arms.push_back(Arm{b().current(), env_});
   }
@@ -1038,13 +1032,12 @@ bool Emitter::lower_push_f64(const Op& op) {
   const Value t = getk(kKeyTapeTop);
   const Value at = b().add(base, b().shl(t, ci(3)));
   int64_t pos = 0;
-  const Sig copy_sig{Type::Void, {Type::I64, Type::I64, Type::I64}};
   for (int k = 0; k < op.n_in; ++k) {
     const ValueId v = in(op, k);
     if (big && L(v) > kMaxUnroll) {
       flush_range(voff(v), voff(v) + L(v));
       call_pure(
-          (const void*)&h_copy, copy_sig,
+          (const void*)&h_copy, mj::sig_of(&h_copy),
           {b().add(at, ci(pos * 8)), b().add(V_, ci(voff(v) * 8)), ci(L(v))});
       pos += L(v);
       continue;
@@ -1082,8 +1075,7 @@ bool Emitter::lower_pop_f64(OpId oi, const Op& op, int depth) {
       forget_value(y);  // overwritten in memory below
       if (L(y) > kMaxUnroll) {
         call_pure(
-            (const void*)&h_copy,
-            Sig{Type::Void, {Type::I64, Type::I64, Type::I64}},
+            (const void*)&h_copy, mj::sig_of(&h_copy),
             {b().add(V_, ci(voff(y) * 8)), b().add(at, ci(p * 8)), ci(L(y))});
         p += L(y);
         continue;
@@ -1122,8 +1114,8 @@ void Emitter::emit_fill_ctxs() {
     b().br(fill);
   }
   b().set_block(fill);
-  const Value rc =
-      b().call((const void*)&h_fill_ctxs, kSigFrameSlot, {F_, ptr(fill_)});
+  const Value rc = b().call((const void*)&h_fill_ctxs, mj::sig_of(&h_fill_ctxs),
+                            {F_, ptr(fill_)});
   check_rc(rc);
   b().br(cont);
   b().set_block(cont);
@@ -1267,8 +1259,8 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
   const bool fast =
       fill_ != nullptr && !site.dyn_lengths && k.n_fold == 0 && scratch_ok;
   if (!fast) {
-    const Value rc =
-        b().call((const void*)&h_kernel, kSigFrameSlot, {F_, ptr(ks.get())});
+    const Value rc = b().call((const void*)&h_kernel, mj::sig_of(&h_kernel),
+                              {F_, ptr(ks.get())});
     code_.kernels.push_back(std::move(ks));
     after();
     check_rc(rc);
@@ -1281,7 +1273,7 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
   bool listed = false;
   for (const KernelSlot* p : fill_->ops) listed |= p->ctx == k.ctx;
   if (!listed) fill_->ops.push_back(ks.get());
-  const Value ctxs = b().load(Type::I64, F_, (int32_t)fo_.ctxs, kFramePtrTag);
+  const Value ctxs = load_ptr(F_, (int32_t)fo_.ctxs, kFramePtrTag);
   const Value ctx = b().add(ctxs, ci((int64_t)(k.ctx * sizeof(KernelCtx))));
   if (backward) {
     if (k.out_adj >= 0 && k.out_adj_len > 0)
@@ -1311,7 +1303,7 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
     b().br_cond(b().cmp(Cond::Lt, pos, ci(len + 1)), slow, {}, cont, {});
     const Env before = env_;
     b().set_block(slow);
-    const Value src = b().call((const void*)&h_kernel, kSigFrameSlot,
+    const Value src = b().call((const void*)&h_kernel, mj::sig_of(&h_kernel),
                                {F_, ptr((const void*)slot)});
     forget_frame();
     check_rc(src);
@@ -1321,14 +1313,13 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
     b().set_block(cont);
     const Value end = b().add(getk(kKeyTapeBase), b().shl(pos, ci(3)));
     const Value pad = b().f64_to_i64(b().load(Type::F64, end, -8, kTapeTag));
-    b().store(b().add(end, ci(-8 * (len + 1))), ctx, scratch_at, kCtxTag);
+    store_ptr(b().add(end, ci(-8 * (len + 1))), ctx, scratch_at, kCtxTag);
     putk(key, b().sub(b().sub(pos, ci(len + 1)), pad));
     Value rc;
     if (nothrow)
-      b().call((const void*)fn, Sig{Type::Void, {Type::I64}}, {ctx});
+      b().call((const void*)fn, Sig{Type::Void, {Type::I64}, 0b1}, {ctx});
     else
-      rc = b().call((const void*)&stanli_ir_call,
-                    Sig{Type::I32, {Type::I64, Type::I64, Type::I64}},
+      rc = b().call((const void*)&stanli_ir_call, mj::sig_of(&stanli_ir_call),
                     {ctx, ptr((const void*)fn), F_});
     after();
     if (!nothrow) check_rc(rc);
@@ -1354,22 +1345,20 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
     b().set_block(grow);
     {
       const Value rc =
-          call_helper((const void*)&h_tape_grow,
-                      Sig{Type::I32, {Type::I64, Type::I32, Type::I64}},
+          call_helper((const void*)&h_tape_grow, mj::sig_of(&h_tape_grow),
                       {F_, ci32(0), need});
       check_rc(rc);
       arms.push_back(Arm{b().current(), env_});
     }
     join(std::move(arms));
-    b().store(b().add(getk(kKeyTapeBase), b().shl(s0, ci(3))), ctx, scratch_at,
+    store_ptr(b().add(getk(kKeyTapeBase), b().shl(s0, ci(3))), ctx, scratch_at,
               kCtxTag);
   }
   Value rc;
   if (nothrow)
-    b().call((const void*)fn, Sig{Type::Void, {Type::I64}}, {ctx});
+    b().call((const void*)fn, Sig{Type::Void, {Type::I64}, 0b1}, {ctx});
   else
-    rc = b().call((const void*)&stanli_ir_call,
-                  Sig{Type::I32, {Type::I64, Type::I64, Type::I64}},
+    rc = b().call((const void*)&stanli_ir_call, mj::sig_of(&stanli_ir_call),
                   {ctx, ptr((const void*)fn), F_});
   after();
   if (!nothrow) check_rc(rc);

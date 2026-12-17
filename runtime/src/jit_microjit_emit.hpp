@@ -253,6 +253,21 @@ class Emitter {
   mj::Value ci(int64_t x) { return b().ci64(x); }
   mj::Value ci32(int32_t x) { return b().ci32(x); }
   mj::Value ptr(const void* p) { return b().ci64((int64_t)(uintptr_t)p); }
+  // A pointer field in memory. Addresses are I64 values in the IR, but a
+  // pointer takes 4 bytes on wasm32 (Target::ptr_bytes), where the field
+  // is loaded as an I32 and zero-extended, and stored narrowed.
+  mj::Value load_ptr(mj::Value base, int32_t disp, mj::MemTag tag = {}) {
+    if (target_.ptr_bytes() == 4)
+      return b().zext(b().load(mj::Type::I32, base, disp, tag));
+    return b().load(mj::Type::I64, base, disp, tag);
+  }
+  void store_ptr(mj::Value p, mj::Value base, int32_t disp,
+                 mj::MemTag tag = {}) {
+    if (target_.ptr_bytes() == 4)
+      b().store(b().narrow(p), base, disp, tag);
+    else
+      b().store(p, base, disp, tag);
+  }
   // A fresh block, cold when it is a slow path (laid out after the hot code).
   mj::Block block(const std::vector<mj::Type>& params = {}, bool cold = false);
 

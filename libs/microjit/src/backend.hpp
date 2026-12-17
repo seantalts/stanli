@@ -101,6 +101,9 @@ std::unique_ptr<Emitter> make_x64_emitter(const Target& t, const RegInfo& ri);
 // SSE4.1) into calls of exact C helpers. False when no helpers exist for
 // t's calling convention.
 bool legalize(Function& fn, const Target& t);
+// The helper that legalize() calls for op (Fma, Floor, Ceil, Trunc, Round,
+// RoundEven) on t, or null.
+const void* legalize_helper(Op op, const Target& t);
 
 }  // namespace microjit
 

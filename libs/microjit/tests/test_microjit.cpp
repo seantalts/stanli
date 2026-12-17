@@ -16,7 +16,7 @@
 #include <cfenv>
 #include <functional>
 
-#include "fuzz_gen.hpp"
+#include "wasm_node.hpp"
 
 using namespace mjt;
 
@@ -2055,7 +2055,86 @@ void test_memory_tags() {
 }
 }  // namespace
 
+// A C function of pointers (sig_of marks them): *p = *p * 0.5 + x, and
+// the next word.
+double* h_ptr_step(double* p, double x) {
+  *p = *p * 0.5 + x;
+  return p + 1;
+}
+#if defined(MJT_MS_ABI)
+MJT_MSABI double* h_ptr_step_ms(double* p, double x) {
+  *p = *p * 0.5 + x;
+  return p + 1;
+}
+#endif
+
+// Pointer arguments and results (Sig::ptr_args and ptr_ret, as sig_of
+// marks them): 64-bit targets pass them as i64, WebAssembly as i32, in the
+// entry's own signature and in calls.
+void test_pointer_sigs() {
+  const Sig s = sig_of(&h_ptr_step);
+  expect(s.ret == Type::I64 && s.ptr_ret && s.args.size() == 2 &&
+             s.args[0] == Type::I64 && s.args[1] == Type::F64 &&
+             s.ptr_args == 1,
+         "sig_of marks pointer arguments and results");
+  {
+    void (*copy)(double*, const double*, int64_t, uint32_t) = nullptr;
+    const Sig c = sig_of(copy);
+    expect(c.ret == Type::Void && !c.ptr_ret && c.ptr_args == 3 &&
+               c.args == std::vector<Type>{Type::I64, Type::I64, Type::I64,
+                                           Type::I32},
+           "sig_of of a void function");
+  }
+  {
+    Function fn;
+    Builder b(fn, 2, Sig{Type::Void, {Type::I32}, 1, false});
+    b.ret();
+    std::string e;
+    expect(!verify(fn, &e), "verify rejects a pointer mark on an i32");
+  }
+  wasm_extras().push_back({(const void*)&h_ptr_step, "h_ptr_step", s});
+  InterpOptions io = helper_thunks();
+  io.thunks.push_back({(const void*)&h_ptr_step, thunk_for<&h_ptr_step>});
+  const void* ms_fn = (const void*)&h_ptr_step;
+#if defined(MJT_MS_ABI)
+  ms_fn = (const void*)&h_ptr_step_ms;
+  io.thunks.push_back({ms_fn, thunk_for<&h_ptr_step>});
+#endif
+  Sig entry{Type::F64, {Type::I64, Type::I64}};
+  entry.ptr_args = 3;
+  ++g_cases;
+  const int bad = differential(
+      [&](Builder& b, bool ms) {
+        Value p = b.add(b.arg(1), b.ci64(8));
+        for (int k = 0; k < 5; ++k)
+          p = b.call(ms ? ms_fn : (const void*)&h_ptr_step, s,
+                     {p, ld(b, Type::F64, k + 2)});
+        b.store(b.load(Type::F64, b.arg(0), 16), p, 0);
+        b.ret(b.load(Type::F64, b.arg(1), 8));
+      },
+      entry, 2, make_buffers(), io, "pointer arguments and results", &g_runs,
+      &g_targets);
+  if (bad) ++g_fail;
+  // A TrapIf in a function whose result is a pointer returns its code as
+  // that result (an i32 in WebAssembly). The trap always fires here, so
+  // that every target returns the same value.
+  Sig pret{Type::I64, {Type::I64, Type::I64}};
+  pret.ptr_args = 3;
+  pret.ptr_ret = true;
+  ++g_cases;
+  if (differential(
+          [&](Builder& b, bool) {
+            b.trap_if(b.cmp(Cond::Ne, b.arg(0), b.ci64(0)), 7);
+            b.ret(b.add(b.arg(1), b.ci64(8)));
+          },
+          pret, 2, make_buffers(), io, "TrapIf with a pointer result", &g_runs,
+          &g_targets))
+    ++g_fail;
+}
+
 int main() {
+  wasm_enable("unit");
+  test_pointer_sigs();
   test_rounding_modes();
   test_wrapped_address();
   test_verify_dump();
@@ -2085,6 +2164,7 @@ int main() {
   test_branch_on_compare();
   test_wide_args();
   test_large_frames();
+  g_fail += wasm_report("microjit unit");
   std::printf("microjit unit: %d cases, %d native runs on", g_cases, g_runs);
   for (const std::string& n : g_targets) std::printf(" %s", n.c_str());
   std::printf("; %d failed\n", g_fail);

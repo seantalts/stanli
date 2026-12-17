@@ -25,11 +25,17 @@ add_library(microjit STATIC
   src/codegen.cpp
   src/emit_a64.cpp
   src/emit_x64.cpp
+  src/emit_wasm.cpp
   src/exec.cpp)
-find_package(Threads REQUIRED)
 target_include_directories(microjit PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-target_link_libraries(microjit PUBLIC Threads::Threads)
+# An Emscripten build runs microjit as WebAssembly, where it only emits
+# modules (compile_wasm); linking threads there would make the memory
+# shared.
+if(NOT EMSCRIPTEN)
+  find_package(Threads REQUIRED)
+  target_link_libraries(microjit PUBLIC Threads::Threads)
+endif()
 target_compile_features(microjit PUBLIC cxx_std_17)
 set_target_properties(microjit PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # Bit-exact IEEE 754: never contract a * b + c into an FMA (GCC contracts
@@ -46,9 +52,28 @@ if(MICROJIT_TESTS)
       target_compile_options(${t} PRIVATE -Wall -Wextra -ffp-contract=off)
     endif()
   endforeach()
+  # The WebAssembly backend runs its modules under Node (tests/wasm_node.hpp):
+  # test_microjit and fuzz_microjit run every W = 2 case there too when
+  # Node is found, and microjit_wasm_fuzz runs W = 2 programs only.
+  find_program(MICROJIT_NODE NAMES node nodejs)
+  if(MICROJIT_NODE)
+    foreach(t test_microjit fuzz_microjit)
+      target_compile_definitions(${t} PRIVATE
+        MICROJIT_NODE_DEFAULT="${MICROJIT_NODE}"
+        MICROJIT_WASM_RUNNER="${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm_run.cjs")
+    endforeach()
+  else()
+    message(STATUS "microjit: node not found; the WebAssembly tests do not run")
+  endif()
   add_test(NAME microjit_unit COMMAND test_microjit)
   add_test(NAME microjit_fuzz COMMAND fuzz_microjit --count 5000)
   add_test(NAME microjit_bench_smoke COMMAND bench_microjit --quick)
   set_tests_properties(microjit_unit microjit_fuzz microjit_bench_smoke
                        PROPERTIES LABELS microjit TIMEOUT 600)
+  if(MICROJIT_NODE)
+    add_test(NAME microjit_wasm_fuzz
+             COMMAND fuzz_microjit --count 6000 --lanes 2 --seed 100001)
+    set_tests_properties(microjit_wasm_fuzz PROPERTIES LABELS microjit
+                         TIMEOUT 600)
+  endif()
 endif()

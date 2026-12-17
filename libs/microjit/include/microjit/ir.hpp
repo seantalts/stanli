@@ -55,6 +55,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace microjit {
@@ -230,8 +231,54 @@ inline bool is_indexed(const Inst& in) { return (in.aux2 & kMemIndexed) != 0; }
 struct Sig {
   Type ret = Type::Void;
   std::vector<Type> args;  // each I32, I64 or F64
-  bool operator==(const Sig& o) const { return ret == o.ret && args == o.args; }
+  // Bit i: argument i (an I64) is a pointer, which a target with 32-bit
+  // pointers (WebAssembly) passes as its low 32 bits. ptr_ret: the I64
+  // result is a pointer, which such a target zero-extends. 64-bit targets
+  // ignore both. Arguments past 31 are never pointers.
+  uint32_t ptr_args = 0;
+  bool ptr_ret = false;
+  bool operator==(const Sig& o) const {
+    return ret == o.ret && args == o.args && ptr_args == o.ptr_args &&
+           ptr_ret == o.ptr_ret;
+  }
 };
+
+namespace detail {
+// sizeof(T) for an integral T, else 0 (never sizeof(void)).
+template <class T, bool = std::is_integral<T>::value>
+struct int_size {
+  static constexpr size_t value = 0;
+};
+template <class T>
+struct int_size<T, true> {
+  static constexpr size_t value = sizeof(T);
+};
+template <class T>
+constexpr Type c_type() {
+  static_assert(std::is_pointer<T>::value || std::is_same<T, double>::value ||
+                    std::is_void<T>::value || int_size<T>::value == 4 ||
+                    int_size<T>::value == 8,
+                "sig_of: a C function of pointers, doubles and 32- or "
+                "64-bit integers");
+  return std::is_void<T>::value           ? Type::Void
+         : std::is_pointer<T>::value      ? Type::I64
+         : std::is_same<T, double>::value ? Type::F64
+         : int_size<T>::value == 8        ? Type::I64
+                                          : Type::I32;
+}
+}  // namespace detail
+
+// The Sig of a C function, with its pointer arguments and result marked:
+// b.call((const void*)&f, sig_of(&f), args).
+template <class R, class... A>
+Sig sig_of(R (*)(A...)) {
+  Sig s{detail::c_type<R>(), {detail::c_type<A>()...}};
+  const bool ptr[] = {std::is_pointer<A>::value..., false};
+  for (size_t i = 0; i + 1 < sizeof ptr && i < 32; ++i)
+    if (ptr[i]) s.ptr_args |= 1u << i;
+  s.ptr_ret = std::is_pointer<R>::value;
+  return s;
+}
 
 struct BlockData {
   std::vector<uint32_t> params;  // value ids (Param insts)

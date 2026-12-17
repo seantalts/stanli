@@ -198,10 +198,11 @@ forms and canonicalizing `Copy` and `Reduce` ops) and verifies every invariant.
   `f64x2` SIMD loops with compensated outer reductions, and each runner swaps
   to native machine code at the start of the next evaluation with bit-identical
   results.
-- **WASM SIMD128 JIT:** in browser, Node, and webR builds,
-  [`runtime/src/stanlir_wasm_emit.cpp`](../runtime/src/stanlir_wasm_emit.cpp)
-  emits a compact WebAssembly binary module sharing `env.memory` zero-copy with
-  `stanli.wasm`, using `f64x2` (`v128`) SIMD128 or scalar `f64` fallback.
+- **WASM SIMD128 JIT:** in browser, Node, and webR builds, the C++ JIT's
+  frontend ([`runtime/src/jit_microjit.hpp`](../runtime/src/jit_microjit.hpp))
+  lowers StanLIR-Core to microjit's IR, and `microjit::compile_wasm` emits a
+  WebAssembly module that shares `env.memory` zero-copy with `stanli.wasm`
+  and runs vector code as `f64x2` (`v128`) SIMD128.
 
 ### Where `MirInterp` runs
 

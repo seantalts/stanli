@@ -71,7 +71,7 @@ build_reverse_ad + lower_to_core (stanlir_ad.cpp, stanlir_core.cpp)
 Executor (stanlir_model_runner.hpp) -> ir::StanLirRunner
   |  flat VmFunc bytecode VM (stanlir_interp.cpp),
   |  native Cranelift JIT (rust/stanli_jit), or
-  |  browser WASM SIMD128 emitter (stanlir_wasm_emit.cpp)
+  |  browser WASM SIMD128 JIT (jit_microjit*.cpp over microjit::compile_wasm)
   v
 forward()  -> log density
 backward() -> gradient
@@ -147,10 +147,12 @@ backward() -> gradient
      on a background worker thread (or synchronously when all cores are busy
      with chains). Always-on control variables: `STANLI_DISABLE_JIT=1`,
      `STANLI_JIT_FORCE=1`, `STANLI_JIT_SYNC=1`, `STANLI_JIT_STATS=1`.
-   - **WASM JIT** ([`stanlir_wasm_emit.cpp`](../runtime/src/stanlir_wasm_emit.cpp)):
-     zero-dependency C++ emitter compiling StanLIR-Core directly to WebAssembly
-     binaries with optional `f64x2` SIMD128 in browser/Node builds, falling
-     back cleanly to the bytecode interpreter under strict CSP.
+   - **WASM JIT** ([`jit_microjit.hpp`](../runtime/src/jit_microjit.hpp),
+     [`libs/microjit`](../libs/microjit/README.md)): in browser, Node and
+     webR builds, the C++ JIT's frontend lowers StanLIR-Core to microjit's
+     IR, and `microjit::compile_wasm` turns it into a WebAssembly module with
+     `f64x2` SIMD128. An engine without SIMD128, or a page whose
+     Content-Security-Policy blocks compiling, runs the bytecode interpreter.
 
 ### Dense BLAS, ODEs, and the sampler
 
@@ -191,7 +193,7 @@ backward() -> gradient
 | [`runtime/src/stanlir_lower_mir.cpp`](../runtime/src/stanlir_lower_mir.cpp), [`callback_compile.cpp`](../runtime/src/callback_compile.cpp) | MIR-to-StanLIR lowering for models, solver callbacks, and standalone functions. |
 | [`runtime/src/stanlir_pipeline.cpp`](../runtime/src/stanlir_pipeline.cpp), [`stanlir_passes.cpp`](../runtime/src/stanlir_passes.cpp), [`stanlir_fuse_glm.cpp`](../runtime/src/stanlir_fuse_glm.cpp), [`stanlir_stdlib_inline.cpp`](../runtime/src/stanlir_stdlib_inline.cpp) | Canonical pass schedule, scalar/loop optimizations, GLM fusion, stdlib density inlining. |
 | [`runtime/src/stanlir_ad.cpp`](../runtime/src/stanlir_ad.cpp), [`stanlir_core.cpp`](../runtime/src/stanlir_core.cpp), [`stanlir_block_plan.cpp`](../runtime/src/stanlir_block_plan.cpp), [`stanlir_verify.cpp`](../runtime/src/stanlir_verify.cpp) | Reverse-mode AD, SLR1 serialization, StanLIR-Core lowering, 64-lane SIMD block planner, IR verifier. |
-| [`runtime/src/stanlir_model_runner.cpp`](../runtime/src/stanlir_model_runner.cpp), [`stanlir_runner.cpp`](../runtime/src/stanlir_runner.cpp), [`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp), [`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp), [`stanlir_wasm_emit.cpp`](../runtime/src/stanlir_wasm_emit.cpp) | `Executor`, `StanLirRunner`, flat `VmFunc` bytecode interpreter, Cranelift JIT bridge, browser WASM emitter. |
+| [`runtime/src/stanlir_model_runner.cpp`](../runtime/src/stanlir_model_runner.cpp), [`stanlir_runner.cpp`](../runtime/src/stanlir_runner.cpp), [`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp), [`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp) | `Executor`, `StanLirRunner`, flat `VmFunc` bytecode interpreter, JIT bridge (Cranelift, the C++ JIT, and the browser's WebAssembly JIT). |
 | [`rust/stanli_jit/`](../rust/stanli_jit/README.md) | Cranelift native JIT crate (`slr1.rs`, `slr1_gen.rs`, `lib.rs`). |
 | [`runtime/stdlib/`](../runtime/stdlib/README.md) | Stan-authored stdlib functions (`.stanfunctions`), `@vjp` pullbacks, and generated MIR/kernel tables. |
 | [`runtime/kernels/`](../runtime/kernels/), [`runtime/src/dense_blas.cpp`](../runtime/src/dense_blas.cpp) | Precompiled C++ kernels (`densities.cpp`, `elementwise.cpp`, `constrain.cpp`, `matrix_fns.cpp` and its `matrix_*.cpp` pieces, `library_fns.cpp` and its `library_*.cpp` pieces, `probability_fns.cpp`, `ode.cpp`, etc.) and Accelerate BLAS/LAPACK dispatch. |

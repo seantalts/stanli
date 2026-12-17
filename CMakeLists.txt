@@ -613,14 +613,12 @@ set(STANLI_IR_SOURCES
   runtime/src/stanlir_reroll.cpp
   runtime/src/stanlir_profile.cpp
   runtime/src/stanlir_unique_row.cpp)
-if(EMSCRIPTEN)
-  list(APPEND STANLI_IR_SOURCES runtime/src/stanlir_wasm_emit.cpp)
-endif()
 # The C++ JIT (runtime/src/jit_microjit.hpp): a StanLIR frontend in plain
 # C++17 over libs/microjit, which generates ARM64 or x86-64 code and needs
 # no Rust toolchain. JitRunner uses it instead of the Cranelift crate when
 # the environment sets STANLI_CPP_JIT=1; builds without this option are
-# unchanged.
+# unchanged. The Emscripten builds always have the same frontend: there
+# microjit emits a WebAssembly module (SIMD128) that the browser compiles.
 option(STANLI_CPP_JIT
        "Build the C++ JIT (selected at run time by STANLI_CPP_JIT=1)" OFF)
 if(STANLI_CPP_JIT)
@@ -628,6 +626,8 @@ if(STANLI_CPP_JIT)
                       "^(arm64|aarch64|ARM64|x86_64|AMD64|amd64)$")
     message(FATAL_ERROR "STANLI_CPP_JIT supports ARM64 and x86-64 hosts only")
   endif()
+endif()
+if(STANLI_CPP_JIT OR EMSCRIPTEN)
   list(APPEND STANLI_IR_SOURCES runtime/src/jit_microjit.cpp
        runtime/src/jit_microjit_ops.cpp runtime/src/jit_microjit_vec.cpp runtime/src/jit_microjit_block.cpp
        runtime/src/jit_helpers.cpp)
@@ -659,7 +659,10 @@ if(EMSCRIPTEN)
     runtime/src/stanlir_stdlib_inline.cpp
     runtime/src/stanlir_small_matrix.cpp
     runtime/src/stanlir_block_plan.cpp
-    runtime/src/stanlir_wasm_emit.cpp
+    runtime/src/jit_microjit.cpp
+    runtime/src/jit_microjit_ops.cpp
+    runtime/src/jit_microjit_vec.cpp
+    runtime/src/jit_microjit_block.cpp
     runtime/src/stanlir_verify.cpp
     runtime/src/stanlir_pipeline.cpp
     runtime/src/stanlir_fuse_glm.cpp
@@ -697,6 +700,9 @@ if(STANLI_CPP_JIT)
   # from these objects links it as well.
   target_link_libraries(stanli_ir_objects PRIVATE microjit)
   target_compile_definitions(stanli_ir_objects PRIVATE STANLI_HAS_CPP_JIT=1)
+elseif(EMSCRIPTEN)
+  target_link_libraries(stanli_ir_objects PRIVATE microjit)
+  target_compile_definitions(stanli_ir_objects PRIVATE STANLI_HAS_WASM_JIT=1)
 endif()
 if(STANLI_ENABLE_JIT)
   # stanlir_jit_runner.cpp and stanlir_runner.cpp call the crate under
@@ -720,7 +726,7 @@ target_link_libraries(stanli_ir PUBLIC stanmath)
 if(STANLI_ENABLE_JIT)
   target_link_libraries(stanli_ir PRIVATE stanli_jit)
 endif()
-if(STANLI_CPP_JIT)
+if(STANLI_CPP_JIT OR EMSCRIPTEN)
   target_link_libraries(stanli_ir PRIVATE microjit)
 endif()
 if(NOT EMSCRIPTEN)
@@ -933,6 +939,8 @@ endif()
 if(STANLI_CPP_JIT)
   target_link_libraries(stanli PRIVATE microjit)
   target_compile_definitions(stanli PRIVATE STANLI_HAS_JIT=1)
+elseif(EMSCRIPTEN)
+  target_link_libraries(stanli PRIVATE microjit)
 endif()
 if(NOT EMSCRIPTEN)
   # ${CMAKE_DL_LIBS}: the embedded OCaml runtime uses dlopen. Not under
@@ -989,6 +997,17 @@ endif()
 # entry point (no embedded stanc; stanc.js supplies the MIR in JS). One
 # .js + .wasm pair, MODULARIZE'd so web pages and Node both load it.
 if(EMSCRIPTEN)
+  # microjit, library only: the JIT's frontend emits WebAssembly modules
+  # with it (microjit::compile_wasm). Its tests run in the native build.
+  set(MICROJIT_TESTS OFF CACHE BOOL "" FORCE)
+  add_subdirectory(libs/microjit)
+  # -Oz, as the JIT's frontend above: it runs once per program, not in the
+  # gradient loop (the helpers in jit_helpers.cpp do).
+  target_compile_options(microjit PRIVATE -fwasm-exceptions -Oz)
+  # Relocatable only in the webR side module, like the rest of the tree.
+  if(NOT STANLI_WASM_SIDE)
+    set_target_properties(microjit PROPERTIES POSITION_INDEPENDENT_CODE OFF)
+  endif()
   # The C API surface the wasm artifacts export: without an explicit list
   # wasm-ld garbage-collects the capi functions, which nothing inside the
   # module references (SIDE_MODULE=1 does not root them either). The list
@@ -1181,7 +1200,7 @@ set(STANLI_TESTS_WITHOUT_PCH
   test_rapidjson_ns test_recorder test_reduce_sum test_rejectprint
   test_row_kernel test_sampling test_solve_reuse test_stanlir_background_jit
   test_stanlir_fuse_glm test_stanlir_fuzzer test_stanlir_profile
-  test_stanlir_reroll test_stanlir_verify test_stanlir_wasm_emit
+  test_stanlir_reroll test_stanlir_verify
   test_structured_arrays test_tile_calls test_udf_activity test_wa_parallel
   test_walnuts)
 
@@ -1199,7 +1218,6 @@ endfunction()
 # Runtime sources that some test targets compile again. They do not include
 # Stan Math, so the test PCH would only slow them down.
 set_property(SOURCE runtime/src/stanc_embed_c.cpp
-                    runtime/src/stanlir_wasm_emit.cpp
              PROPERTY SKIP_PRECOMPILE_HEADERS ON)
 
 # The owner exists only to produce the shared PCH. Do not use tbb_stub.cpp as
@@ -1834,7 +1852,7 @@ set(STANLI_TESTS
   test_stanlir_small_matrix
   test_stanlir_fuzzer
   test_stanlir_background_jit
-  test_stanlir_reroll test_stanlir_profile test_stanlir_wasm_emit
+  test_stanlir_reroll test_stanlir_profile
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
   test_odevariadic test_callback_values test_algebra
   test_callback_runner_lifetime test_brmsmono
@@ -1861,17 +1879,6 @@ foreach(_shard RANGE ${_stdlib_matrix_last})
                    --shard ${_shard}/${STANLI_STDLIB_MATRIX_SHARDS}
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
-if(NOT EMSCRIPTEN)
-  target_sources(test_stanlir_wasm_emit PRIVATE runtime/src/stanlir_wasm_emit.cpp)
-  if(MSVC)
-    set_source_files_properties(runtime/src/stanlir_wasm_emit.cpp
-      PROPERTIES COMPILE_OPTIONS "/we4062")
-  else()
-    set_source_files_properties(runtime/src/stanlir_wasm_emit.cpp
-      PROPERTIES COMPILE_OPTIONS "-Werror=switch")
-  endif()
-endif()
-stanli_embed_stanc(test_stanlir_wasm_emit)
 # The end-to-end cases of pass_sink_target_add_twosum compile Stan source.
 stanli_embed_stanc(test_stanlir_passes)
 # test_compiled_model compiles a Stan model with a sparse design matrix.
@@ -1987,11 +1994,6 @@ if(STANLI_EMBED_OBJECT)
   # on the JIT (the test picks the engine for each program itself).
   stanli_add_test(test_stanlir_unique_row)
   stanli_embed_stanc(test_stanlir_unique_row)
-  # The test checks that each rewritten program emits as WebAssembly.
-  if(NOT EMSCRIPTEN)
-    target_sources(test_stanlir_unique_row
-                   PRIVATE runtime/src/stanlir_wasm_emit.cpp)
-  endif()
   set_tests_properties(test_stanlir_unique_row PROPERTIES ENVIRONMENT
                        "STANLI_VERIFY_IR=1")
 endif()
@@ -2704,7 +2706,7 @@ endforeach()
 set(STANLI_SAN_PR_TESTS
   test_stanlir test_stanlir_passes test_stanlir_stage test_stanlir_verify
   test_stanlir_lower test_stanlir_fuse_glm test_stanlir_small_matrix test_stanlir_fuzzer
-  test_stanlir_background_jit test_stanlir_reroll test_stanlir_profile test_stanlir_wasm_emit
+  test_stanlir_background_jit test_stanlir_reroll test_stanlir_profile
   test_stanli_jit test_row_kernel test_parfor_loops test_reduce_sum
   test_wa_parallel test_callback_runner_lifetime
   # These exist only with STANLI_EMBED_STANC (the _jit ones also need the

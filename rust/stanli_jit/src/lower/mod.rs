@@ -1378,6 +1378,7 @@ fn build(
             lazy_plans: Default::default(),
             promo_depth: 0,
             held: Vec::new(),
+            fixed: HashMap::default(),
             skip_adj_index: false,
             promo_base: 0,
             chunks,
@@ -2859,9 +2860,12 @@ struct Lower<'a, 'b> {
     lazy_plans: HashMap<u32, std::rc::Rc<LazyPlan>>,
     /// Promotion scopes around the current point (see `Promo`).
     promo_depth: u32,
-    /// One-element cells that a loop of `each_holding` keeps in variables,
+    /// One-element cells that a loop of `each_held` keeps in variables,
     /// as a promotion scope keeps its promoted slots.
     held: Vec<(Sp, i64)>,
+    /// One-element values that a loop of `each_held` only reads, by slot:
+    /// read once before the loop, so that `ld_raw` gives this value.
+    fixed: HashMap<(Sp, i64), Value>,
     /// The length of `scopes` when the outermost promotion scope was
     /// entered. Only the scopes above it defer the stores of promoted slots:
     /// code after a loop scope reads its slots from memory, even when a loop
@@ -3145,6 +3149,16 @@ impl<'a, 'b> Lower<'a, 'b> {
                 return self.fconst(x);
             }
         }
+        if !self.fixed.is_empty() {
+            let slot = match i {
+                Ix::C(c) => Some(m.off + c),
+                Ix::D(_) if m.len == 1 => Some(m.off),
+                Ix::D(_) => None,
+            };
+            if let Some(&x) = slot.and_then(|s| self.fixed.get(&(m.sp, s))) {
+                return x;
+            }
+        }
         if let Some(key) = self.slot_of(m, i) {
             let v = self.var_of(key);
             return self.b.use_var(v);
@@ -3165,6 +3179,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         debug_assert!(
             !matches!(m.sp, Sp::Pool | Sp::Data),
             "a store to a value read from its source"
+        );
+        debug_assert!(
+            !matches!(i, Ix::C(c) if self.fixed.contains_key(&(m.sp, m.off + c))),
+            "a store to a value that `each_held` reads once"
         );
         if m.sp == Sp::Vals && !self.marks.is_empty() {
             match i {
@@ -3289,6 +3307,19 @@ impl<'a, 'b> Lower<'a, 'b> {
     fn split_live_range(&mut self, x: Value) -> Value {
         let nz = self.fconst(-0.0);
         self.b.ins().fadd(x, nz)
+    }
+    /// `x` as a new value that the optimizer can neither merge with another
+    /// value nor move: a volatile store to the scratch slot and a volatile
+    /// load back, which alias analysis never forwards or removes. Unlike
+    /// `split_live_range`, two copies of one value stay two values.
+    fn opaque_copy(&mut self, x: Value) -> Value {
+        let slot = self.tmp_slot();
+        let p = self.b.ins().stack_addr(PTR, slot, 0);
+        let mut flags = MemFlagsData::new();
+        flags.set_notrap();
+        flags.set_volatile(true);
+        self.b.ins().store(flags, x, p, 0);
+        self.b.ins().load(F64, flags, p, 0)
     }
     /// Whether an instruction made since the function had `start`
     /// instructions is a call in a block that is not cold. Cold blocks run
@@ -3785,43 +3816,148 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.count_loop(n, body)
     }
 
-    /// `each`, with the one-element cells of `cells` in variables for the
-    /// loop: a cell that every trip adds into otherwise carries each sum
-    /// through memory to the next trip (a store, then a load of it). The
-    /// additions keep their order, so the sum is the same bit for bit. A
-    /// cell must not be reached through another `Mem` of a different
-    /// length in the loop; promoted and folded cells stay as they are.
+    /// `each_held` for a loop that adds only into the one-element `cells`,
+    /// without values that are only read.
     fn each_holding(
         &mut self,
         len: i64,
         cells: &[Mem],
         body: &mut Body<'_, 'a, 'b>,
     ) -> Result<(), Fail> {
-        let mut held = Vec::new();
+        let cells: Vec<(Option<Mem>, i64)> = cells.iter().map(|&c| (Some(c), 1)).collect();
+        let held = self.holdable(&cells);
+        self.each_held(len, &held, &[], body)
+    }
+
+    /// The cells that a loop which adds into `cells` (`(cell, length of its
+    /// operand)`) may hold: each cell of a one-element operand, with the
+    /// compensation that a kCompensated op folds into, when no other memory
+    /// that the loop writes overlaps either. The loop writes each cell and
+    /// its compensation over the operand's length; a write of another
+    /// one-element operand to the same slot goes through the same variable.
+    fn holdable(&self, cells: &[(Option<Mem>, i64)]) -> Vec<Mem> {
+        let with_comp = |c: Mem| [Some(c), self.fold_comp(c)].into_iter().flatten();
+        let writes: Vec<(Mem, i64)> = cells
+            .iter()
+            .filter_map(|&(c, l)| c.map(|c| (c, l)))
+            .flat_map(|(c, l)| with_comp(c).map(move |m| (m, l)))
+            .collect();
+        let clear = |h: Mem| {
+            writes.iter().all(|&(w, l)| {
+                (l == 1 && (w.sp, w.off) == (h.sp, h.off)) || Self::apart(h, 1, w, l)
+            })
+        };
+        cells
+            .iter()
+            .filter_map(|&(c, l)| c.filter(|_| l == 1))
+            .filter(|&c| with_comp(c).all(clear))
+            .flat_map(with_comp)
+            .collect()
+    }
+
+    /// `each`, with the one-element `cells` (read and written on every
+    /// trip) and `reads` (only read) held for the loop.
+    ///
+    /// A cell that every trip adds into otherwise carries each sum through
+    /// memory to the next trip: a store and a load of it, or of the spill
+    /// slot of a promoted slot's variable, which lives across the calls
+    /// around the loop (`split_live_range`). A loop of a few instructions
+    /// then spends most of its time on that round trip. A held cell lives
+    /// in a variable of the loop's own instead, defined from the slot's
+    /// value before the loop and copied back after it. The copy back of a
+    /// promoted slot is made by `split_live_range` and also stored to the
+    /// slot's memory, which is then current or, for a body-local slot, never
+    /// read. The store keeps the copy where the loop ends: a copy that
+    /// nothing uses before the next call may move past that call, and the
+    /// loop's variable would then cross the call again. The additions keep
+    /// their order, so the result is the same bit for bit. `holdable` picks
+    /// the cells, with the compensation of a cell that a kCompensated op
+    /// folds into (`fold_add` goes through `ld_raw`/`st_raw`, which use the
+    /// variables of held slots).
+    ///
+    /// A read is a value made before the loop (`fixed`), not a variable,
+    /// which would become an argument of the loop's header block. For a
+    /// promoted slot it is an `opaque_copy`: the slot's variable lives
+    /// across calls, and the register allocator reloads it and stores it
+    /// back to its spill slot on every trip of a loop that reads it. A
+    /// `split_live_range` copy does not help, because two loops that read
+    /// one slot that nothing writes between them would share it.
+    ///
+    /// No other `Mem` may reach a held slot inside the loop, and the body
+    /// must not write `reads`.
+    fn each_held(
+        &mut self,
+        len: i64,
+        cells: &[Mem],
+        reads: &[Mem],
+        body: &mut Body<'_, 'a, 'b>,
+    ) -> Result<(), Fail> {
+        struct Held {
+            m: Mem,
+            key: (Sp, i64),
+            // The promoted slot's own variable, restored after the loop.
+            promoted: Option<Variable>,
+        }
+        let mut held: Vec<Held> = Vec::new();
+        let mut fixed = Vec::new();
         if len > UNROLL {
-            for &c in cells {
-                let key = (c.sp, c.off);
-                let ok = c.len == 1 && matches!(c.sp, Sp::Vals | Sp::Adj);
-                if ok
-                    && !held.iter().any(|h: &(Mem, (Sp, i64))| h.1 == key)
-                    && self.slot_of(c, Ix::C(0)).is_none()
-                    && self.fold_comp(c).is_none()
+            let wanted = cells.iter().map(|&m| (m, true));
+            let wanted = wanted.chain(reads.iter().map(|&m| (m, false)));
+            for (m, write) in wanted.collect::<Vec<_>>() {
+                let key = (m.sp, m.off);
+                if m.len != 1
+                    || !matches!(m.sp, Sp::Vals | Sp::Adj)
+                    || self.held.contains(&key)
+                    || self.fixed.contains_key(&key)
+                    || held.iter().any(|h| h.key == key)
                 {
-                    let x = self.ld(c, Ix::C(0));
-                    self.held.push(key);
-                    let v = self.var_of(key);
-                    self.b.def_var(v, x);
-                    held.push((c, key));
+                    continue;
                 }
+                let promoted = self.slot_of(m, Ix::C(0)).map(|_| self.var_of(key));
+                let x = self.ld_raw(m, Ix::C(0));
+                if !write {
+                    let x = if promoted.is_some() {
+                        self.opaque_copy(x)
+                    } else {
+                        x
+                    };
+                    self.fixed.insert(key, x);
+                    fixed.push(key);
+                    continue;
+                }
+                if promoted.is_some() {
+                    let v = self.b.declare_var(F64);
+                    self.vars.insert(key, v);
+                }
+                self.held.push(key);
+                let v = self.var_of(key);
+                self.b.def_var(v, x);
+                held.push(Held { m, key, promoted });
             }
         }
         let r = self.each(len, body);
-        for (c, key) in held {
-            let v = self.var_of(key);
-            let x = self.b.use_var(v);
-            self.held.retain(|&h| h != key);
-            self.vars.remove(&key);
-            self.st(c, Ix::C(0), x);
+        for key in fixed {
+            self.fixed.remove(&key);
+        }
+        let mut out = Vec::with_capacity(held.len());
+        for h in &held {
+            let v = self.var_of(h.key);
+            out.push(self.b.use_var(v));
+            self.held.retain(|&k| k != h.key);
+            match h.promoted {
+                Some(old) => self.vars.insert(h.key, old),
+                None => self.vars.remove(&h.key),
+            };
+        }
+        for (h, x) in held.into_iter().zip(out) {
+            if h.promoted.is_some() {
+                let x = self.split_live_range(x);
+                let (p, at) = self.slot_addr(h.key);
+                self.b.ins().store(mem(), x, p, at);
+                self.st_raw(h.m, Ix::C(0), x);
+            } else {
+                self.st_raw(h.m, Ix::C(0), x);
+            }
         }
         r
     }
@@ -3964,6 +4100,17 @@ impl<'a, 'b> Lower<'a, 'b> {
                     .call_indirect(self.sigs.bulk_fill, f, &[d, x, k]);
             }
         }
+    }
+
+    /// The broadcast operands among `ops` (`(memory, length)`) of an
+    /// elementwise loop that writes `out` (`(memory, length)`): one element
+    /// that every trip reads, apart from what the loop writes, so that
+    /// `each_held` may read it once.
+    fn bcast_reads(ops: &[(Mem, i64)], out: (Mem, i64)) -> Vec<Mem> {
+        ops.iter()
+            .filter(|&&(m, l)| l == 1 && Self::apart(m, 1, out.0, out.1))
+            .map(|&(m, _)| m)
+            .collect()
     }
 
     /// Whether `a[0, an)` and `b[0, bn)` are distinct memory.

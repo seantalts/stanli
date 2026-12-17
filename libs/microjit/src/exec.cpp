@@ -48,9 +48,11 @@ bool install(const Code& code, ExecMem& out, std::string* err) {
     if (err) *err = m;
     return false;
   };
+  out = ExecMem();
+  if (code.target.isa == Isa::Wasm)
+    return fail("WebAssembly is not machine code");
   const size_t bytes = code.bytes.size();
   const uint64_t epoch = fork_epoch();
-  out = ExecMem();
 #if defined(MICROJIT_POSIX)
   const long ps = sysconf(_SC_PAGESIZE);
   const size_t page = ps > 0 ? (size_t)ps : 16384;

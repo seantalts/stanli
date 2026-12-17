@@ -608,10 +608,13 @@ bool verify(const Function& fn, std::string* err) {
   // and operand ids, so that the passes below never index out of range.
   auto bad_type = [](Type t) { return (unsigned)t >= (unsigned)kNumTypes; };
   auto bad_sig = [&](const Sig& s) {
-    if (bad_type(s.ret)) return true;
-    for (Type t : s.args)
+    if (bad_type(s.ret) || (s.ptr_ret && s.ret != Type::I64)) return true;
+    for (size_t i = 0; i < s.args.size(); ++i) {
+      const Type t = s.args[i];
       if (bad_type(t) || t == Type::Void) return true;
-    return false;
+      if (i < 32 && (s.ptr_args >> i & 1) && t != Type::I64) return true;
+    }
+    return s.args.size() < 32 && (s.ptr_args >> s.args.size()) != 0;
   };
   if (bad_sig(fn.sig)) return fail("bad type in the signature");
   for (const Sig& s : fn.sigs)
