@@ -369,6 +369,9 @@ Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
     // corpus), so it runs on AArch64 only.
     copts.passes.promote = target.isa != mj::Isa::X64 &&
                            debug_env("STANLI_CPP_JIT_NO_PROMOTE") == nullptr;
+    // Bytes to align hot loop headers to (default: microjit's choice).
+    if (const char* la = debug_env("STANLI_CPP_JIT_LOOP_ALIGN"))
+      copts.loop_align = std::atoi(la);
     const bool print_times = debug_env("STANLI_CPP_JIT_TIMES") != nullptr;
     // A WebAssembly target compiles every entry into one module below.
     const bool wasm = target.isa == mj::Isa::Wasm;
