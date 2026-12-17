@@ -454,7 +454,7 @@ work in every build.
   `STANLI_CPP_JIT_NO_HOIST=1` and `STANLI_CPP_JIT_NO_PROMOTE=1` turn off
   microjit's loop-invariant load hoisting and its promotion of memory words
   to registers across loops (to measure what each one does; promotion runs
-  on AArch64 only);
+  on AArch64 only, and `STANLI_CPP_JIT_PROMOTE=1` turns it on for x86-64);
   `STANLI_CPP_JIT_LOOP_ALIGN=<n>` starts each hot loop header at a multiple
   of n bytes (0: no padding; default: microjit's choice for the target);
   `STANLI_CPP_JIT_TIMES=1` prints each entry's IR size and the time that each

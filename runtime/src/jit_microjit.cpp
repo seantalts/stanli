@@ -366,8 +366,10 @@ Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
     // Promotion keeps words in registers around loops. On x86-64, with 16
     // vector registers and none saved across calls, the extra live values
     // cost more than the loads and stores they save (measured over the
-    // corpus), so it runs on AArch64 only.
-    copts.passes.promote = target.isa != mj::Isa::X64 &&
+    // corpus), so it runs on AArch64 only (STANLI_CPP_JIT_PROMOTE=1 turns it
+    // on everywhere, to measure it).
+    copts.passes.promote = (target.isa != mj::Isa::X64 ||
+                            debug_env("STANLI_CPP_JIT_PROMOTE") != nullptr) &&
                            debug_env("STANLI_CPP_JIT_NO_PROMOTE") == nullptr;
     // Bytes to align hot loop headers to (default: microjit's choice).
     if (const char* la = debug_env("STANLI_CPP_JIT_LOOP_ALIGN"))
