@@ -56,6 +56,7 @@ struct RegInfo {
   // Whether any f64 constant loads into a register without another
   // register (x86-64: from a literal); else only fmov_imm8 ones do.
   bool any_f64_imm = false;
+  bool a64 = false;  // AArch64 (immediate ranges differ from x86-64)
 };
 RegInfo reg_info(const Target& t);
 

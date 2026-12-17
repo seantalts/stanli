@@ -142,6 +142,7 @@ RegInfo reg_info(const Target& t) {
   RegInfo r{};
   int n = 0;
   if (t.isa == Isa::A64) {
+    r.a64 = true;
     // x15-x17 scratch (x16/x17 are IP0/IP1), x18 platform, x29 fp, x30 lr.
     set(r.order[0], &r.norder[0],
         {9, 10, 11, 12, 13, 14, 0,  1,  2,  3,  4,  5, 6,

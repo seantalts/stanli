@@ -143,7 +143,7 @@ class A64Emitter final : public Emitter {
       as_.fcmp(F(in.a, 0), F(in.b, 1));
       cc = fp_cond((Cond)in.aux);
     } else {
-      as_.cmp(st == Type::I64, G(in.a, 0), G(in.b, 1));
+      int_cmp(in);
       cc = int_cond((Cond)in.aux);
     }
     // Inverting the low bit negates the condition, unordered included.
@@ -243,6 +243,16 @@ class A64Emitter final : public Emitter {
       move(L(v), Loc::r(r), reg_class(I(v).type), vb(v));
   }
   void fconst(int d, uint64_t bits);
+  // Sets the flags as cmp of the integer operands a and b.
+  void int_cmp(const Inst& in) {
+    const bool x = I(in.a).type == Type::I64;
+    int64_t k;
+    if (!imm_b(*fn_, in, ri_, &k)) return as_.cmp(x, G(in.a, 0), G(in.b, 1));
+    if (k >= 0)
+      as_.cmp_imm(x, G(in.a, 0), (uint32_t)k);
+    else
+      as_.cmn_imm(x, G(in.a, 0), (uint32_t)-k);
+  }
 };
 
 void A64Emitter::fconst(int d, uint64_t bits) {
@@ -284,6 +294,31 @@ void A64Emitter::inst(uint32_t id) {
     case Op::Shl:
     case Op::Lshr:
     case Op::Ashr: {
+      int64_t k;
+      if ((t == Type::I32 || t == Type::I64) && imm_b(*fn_, in, ri_, &k)) {
+        const int a = G(in.a, 0), d = D(id, 0);
+        const uint32_t u = (uint32_t)(k < 0 ? -k : k);
+        switch (in.op) {
+          case Op::Add:
+            k < 0 ? (void)as_.sub_imm(x, d, a, u)
+                  : (void)as_.add_imm(x, d, a, u);
+            break;
+          case Op::Sub:
+            k < 0 ? (void)as_.add_imm(x, d, a, u)
+                  : (void)as_.sub_imm(x, d, a, u);
+            break;
+          case Op::Shl:
+            as_.lsl_imm(x, d, a, u);
+            break;
+          case Op::Lshr:
+            as_.lsr_imm(x, d, a, u);
+            break;
+          default:
+            as_.asr_imm(x, d, a, u);
+            break;
+        }
+        return W(id, d);
+      }
       if (t == Type::I32 || t == Type::I64) {
         const int a = G(in.a, 0), b = G(in.b, 1), d = D(id, 0);
         switch (in.op) {
@@ -454,8 +489,8 @@ void A64Emitter::inst(uint32_t id) {
       const Type st = I(in.a).type;
       const Cond c = (Cond)in.aux;
       if (st == Type::I32 || st == Type::I64) {
-        const int a = G(in.a, 0), b = G(in.b, 1), d = D(id, 0);
-        as_.cmp(st == Type::I64, a, b);
+        int_cmp(in);
+        const int d = D(id, 0);
         as_.cset(d, int_cond(c));
         return W(id, d);
       }

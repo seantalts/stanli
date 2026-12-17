@@ -171,6 +171,21 @@ class Asm {
   void lslv(bool x, int d, int n, int m) { rrr(sf(x) | 0x1AC02000u, d, n, m); }
   void lsrv(bool x, int d, int n, int m) { rrr(sf(x) | 0x1AC02400u, d, n, m); }
   void asrv(bool x, int d, int n, int m) { rrr(sf(x) | 0x1AC02800u, d, n, m); }
+  // Shifts by a constant 0 <= s < width (UBFM / SBFM aliases).
+  void bfm(uint32_t op, bool x, int d, int n, uint32_t immr, uint32_t imms) {
+    put(op | (x ? 0x80400000u : 0u) | immr << 16 | imms << 10 |
+        (uint32_t)n << 5 | (uint32_t)d);
+  }
+  void lsl_imm(bool x, int d, int n, uint32_t s) {
+    const uint32_t w = x ? 64 : 32;
+    bfm(0x53000000u, x, d, n, (w - s) % w, w - 1 - s);
+  }
+  void lsr_imm(bool x, int d, int n, uint32_t s) {
+    bfm(0x53000000u, x, d, n, s, x ? 63 : 31);
+  }
+  void asr_imm(bool x, int d, int n, uint32_t s) {
+    bfm(0x13000000u, x, d, n, s, x ? 63 : 31);
+  }
   void neg(bool x, int d, int m) { rrr(sf(x) | 0x4B0003E0u, d, 0, m); }
   void cmp(bool x, int n, int m) { rrr(sf(x) | 0x6B00001Fu, 0, n, m); }
   void subs_imm(bool x, int d, int n, uint32_t imm) {  // imm < 4096

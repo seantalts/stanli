@@ -2,6 +2,7 @@
 #include "regalloc.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <functional>
 #include <map>
 #include <queue>
@@ -14,6 +15,37 @@ constexpr int64_t kMaxFrame = int64_t(1) << 30;
 
 int value_bytes(Type t, const RegInfo& ri) {
   return is_vector(t) ? ri.vbytes : 8;
+}
+
+bool imm_b(const Function& fn, const Inst& in, const RegInfo& ri, int64_t* v) {
+  switch (in.op) {
+    case Op::Add:
+    case Op::Sub:
+    case Op::Cmp:
+    case Op::Shl:
+    case Op::Lshr:
+    case Op::Ashr:
+      break;
+    default:
+      return false;
+  }
+  if (in.a == kNone || in.b == kNone || in.b >= fn.insts.size()) return false;
+  const Op cop = fn.insts[in.b].op;
+  if (cop != Op::ConstI32 && cop != Op::ConstI64) return false;
+  const Type t = in.op == Op::Cmp ? fn.insts[in.a].type : in.type;
+  if (t != Type::I32 && t != Type::I64) return false;
+  const uint64_t bits = fn.const_bits(in.b);
+  const int64_t x =
+      t == Type::I32 ? (int64_t)(int32_t)(uint32_t)bits : (int64_t)bits;
+  bool ok;
+  if (in.op == Op::Shl || in.op == Op::Lshr || in.op == Op::Ashr)
+    ok = x >= 0 && x < (t == Type::I64 ? 64 : 32);
+  else if (ri.a64)
+    ok = x > -4096 && x < 4096;
+  else
+    ok = x >= INT32_MIN && x <= INT32_MAX;
+  if (ok && v) *v = x;
+  return ok;
 }
 
 bool fmov_imm8(uint64_t bits) {
@@ -194,8 +226,8 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
       for (size_t ii = bd.insts.size(); ii-- > 0;) {
         const uint32_t id = bd.insts[ii];
         bclr(cur.data(), id);
-        for_each_operand(fn, fn.insts[id],
-                         [&](uint32_t u) { bset(cur.data(), u); });
+        for_each_reg_operand(fn, fn.insts[id], ri,
+                             [&](uint32_t u) { bset(cur.data(), u); });
       }
       for (uint32_t p : bd.params) bclr(cur.data(), p);
       uint64_t* li = live_in.row(b);
@@ -227,7 +259,7 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
         start[id] = end[id] = ipos[id];
         weight[id] += f;
       }
-      for_each_operand(fn, in, [&](uint32_t u) {
+      for_each_reg_operand(fn, in, ri, [&](uint32_t u) {
         end[u] = std::max(end[u], ipos[id]);
         weight[u] += f;
       });
@@ -236,7 +268,8 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   std::vector<uint8_t> used(nv, 0);
   for (uint32_t b : order)
     for (uint32_t id : fn.blocks[b].insts)
-      for_each_operand(fn, fn.insts[id], [&](uint32_t u) { used[u] = 1; });
+      for_each_reg_operand(fn, fn.insts[id], ri,
+                           [&](uint32_t u) { used[u] = 1; });
   for (uint32_t b : order) {
     const uint64_t* li = live_in.row(b);
     // live-out = union of successors' live-in

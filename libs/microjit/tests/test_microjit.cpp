@@ -815,6 +815,79 @@ void test_branch_on_compare() {
   }
 }
 
+// Integer operands that the emitters encode as immediates, at the edges
+// of each form's range, next to values just past them.
+void test_const_operands() {
+  const int64_t ks[] = {0,
+                        1,
+                        -1,
+                        7,
+                        4095,
+                        -4095,
+                        4096,
+                        -4096,
+                        65536,
+                        INT32_MAX,
+                        INT32_MIN,
+                        (int64_t)1 << 40,
+                        -((int64_t)1 << 40)};
+  for (Type t : {Type::I32, Type::I64}) {
+    const int w = t == Type::I64 ? 64 : 32;
+    auto c = [&](Builder& b, int64_t k) {
+      return t == Type::I64 ? b.ci64(k) : b.ci32((int32_t)k);
+    };
+    check(std::string("add/sub const ") + type_name(t), [&](Builder& b) {
+      int o = 0;
+      for (int64_t k : ks) {
+        st(b, b.add(ld(b, t, o), c(b, k)), o);
+        st(b, b.sub(ld(b, t, o + 1), c(b, k)), o + 1);
+        o += 2;
+      }
+      b.ret();
+    });
+    check(std::string("shift const ") + type_name(t), [&](Builder& b) {
+      int o = 0;
+      for (int k : {0, 1, 5, 31, w - 1}) {
+        st(b, b.shl(ld(b, t, o), c(b, k)), o);
+        st(b, b.lshr(ld(b, t, o + 1), c(b, k)), o + 1);
+        st(b, b.ashr(ld(b, t, o + 2), c(b, k)), o + 2);
+        o += 3;
+      }
+      b.ret();
+    });
+    // Inputs (kSpecialI slots) equal to, or next to, the constants below.
+    const int xs[] = {0, 1, 2, 4, 10, 11, 12, 15, 16, 19, 20};
+    const int64_t kc[] = {0, 1, -1, 7, 4095, -4095, INT32_MAX, INT32_MIN};
+    const Cond cs[] = {Cond::Eq, Cond::Ne,  Cond::Lt,  Cond::Le,  Cond::Gt,
+                       Cond::Ge, Cond::Ult, Cond::Ule, Cond::Ugt, Cond::Uge};
+    for (Cond cc : cs)
+      for (bool branch : {false, true})
+        check(std::string("cmp const ") + cond_name(cc) + " " + type_name(t) +
+                  (branch ? " branch" : ""),
+              [&](Builder& b) {
+                int o = 0;
+                for (int64_t k : kc)
+                  for (int i : xs) {
+                    const Value x = ld(b, t, i);
+                    if (!branch) {
+                      st(b, b.cmp(cc, x, c(b, k)), o++);
+                      continue;
+                    }
+                    const Block yes = b.block(), no = b.block();
+                    const Block join = b.block({Type::I32});
+                    b.br_cond(b.cmp(cc, x, c(b, k)), yes, {}, no, {});
+                    b.set_block(yes);
+                    b.br(join, {b.ci32(1)});
+                    b.set_block(no);
+                    b.br(join, {b.ci32(2)});
+                    b.set_block(join);
+                    st(b, b.param(join, 0), o++);
+                  }
+                b.ret();
+              });
+  }
+}
+
 // A conditional branch over more than 1 MB of code: a64 emits the function
 // again with far branches. The second compare has two uses, so it is not
 // fused into its branch.
@@ -1252,6 +1325,7 @@ int main() {
   test_cold_blocks();
   test_hot_calls();
   test_far_branches();
+  test_const_operands();
   test_branch_on_compare();
   test_wide_args();
   test_large_frames();

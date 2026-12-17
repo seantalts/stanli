@@ -84,6 +84,22 @@ struct Allocation {
 // Whether an a64 fmov (immediate) encodes the f64 with these bits.
 bool fmov_imm8(uint64_t bits);
 
+// Whether the emitters encode operand b of `in` in the instruction: an
+// integer constant b of an Add, Sub, Cmp or shift that fits the immediate
+// form (a64: |b| < 4096, x86-64: 32 bits; shifts: 0 <= b < width). Such
+// an operand needs no register. *v gets its value.
+bool imm_b(const Function& fn, const Inst& in, const RegInfo& ri,
+           int64_t* v = nullptr);
+
+// for_each_operand without an operand that imm_b encodes.
+template <class F>
+void for_each_reg_operand(const Function& fn, const Inst& in, const RegInfo& ri,
+                          F&& f) {
+  if (!imm_b(fn, in, ri)) return for_each_operand(fn, in, f);
+  if (in.a != kNone) f(in.a);
+  if (in.c != kNone) f(in.c);
+}
+
 // Bytes a value of type t occupies in a register or slot.
 int value_bytes(Type t, const RegInfo& ri);
 
