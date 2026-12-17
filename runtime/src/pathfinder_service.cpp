@@ -13,33 +13,13 @@
 // than one path instead.
 #include <stanli/algorithms.hpp>
 
+#include "pathfinder_single.hpp"
 #include "service_model.hpp"
-
-#include <stan/callbacks/structured_writer.hpp>
-#include <stan/services/pathfinder/single.hpp>
 
 #include <memory>
 #include <string>
-#include <type_traits>
 
 namespace stanli {
-
-namespace {
-
-// A diagnostic writer that records nothing, as the base class does, and can
-// be called with any integer. The service writes std::size_t values, and
-// structured_writer's integer overloads are fixed-width: where std::size_t
-// is `unsigned long` and uint64_t is `unsigned long long` (macOS, wasm) no
-// overload matches exactly and the call is ambiguous. pathfinder.cpp's
-// PathCollector answers the same way.
-class QuietDiagnostics : public stan::callbacks::structured_writer {
- public:
-  using stan::callbacks::structured_writer::write;
-  template <typename T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
-  void write(const std::string&, T) {}
-};
-
-}  // namespace
 
 int64_t pathfinder_max_draws(const PathfinderRunConfig& cfg) {
   return cfg.num_paths == 1 && cfg.num_draws >= 1 ? (int64_t)cfg.num_draws : 0;
@@ -70,11 +50,12 @@ AlgorithmResult run_pathfinder_paths(Executor& ex, const AlgorithmHost& host,
 
   const auto init = detail::init_context(model, cfg.inits);
   stan::callbacks::writer init_writer;
-  QuietDiagnostics diagnostics;
+  detail::PathDiagnostics diagnostics;  // records nothing
+  const detail::PathfinderTargetFor<detail::ServiceModel> target(model);
 
   detail::run_service(out, logger, "pathfinder", [&] {
-    return stan::services::pathfinder::pathfinder_lbfgs_single(
-        model, *init, cfg.seed, (unsigned int)cfg.chain_id, cfg.init_radius,
+    return detail::pathfinder_single(
+        target, *init, cfg.seed, (unsigned int)cfg.chain_id, cfg.init_radius,
         cfg.history_size, cfg.init_alpha, cfg.tol_obj, cfg.tol_rel_obj,
         cfg.tol_grad, cfg.tol_rel_grad, cfg.tol_param, cfg.max_lbfgs_iters,
         cfg.num_elbo_draws, cfg.num_draws, /*save_iterations=*/false,
