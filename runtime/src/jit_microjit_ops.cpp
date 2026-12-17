@@ -6,6 +6,7 @@
 #include "jit_microjit_emit.hpp"
 
 #include <stanli/kernel_call.hpp>
+#include <stanli/stanlir_semantics.hpp>
 
 #include <algorithm>
 #include <climits>
@@ -52,6 +53,25 @@ bool Emitter::all_scalar(const Op& op) const {
 // Dispatch
 // ---------------------------------------------------------------------------
 
+namespace {
+// Whether the VM's contracted_fma rounds once on this host.
+bool vm_contracts() {
+#if defined(__aarch64__) || defined(__FMA__)
+  return true;
+#elif defined(STANLI_INTERP_RUNTIME_FMA)
+  static const bool has_fma = cpu_has_fma();
+  return has_fma;
+#else
+  return false;
+#endif
+}
+}  // namespace
+
+Value Emitter::contracted(Value a, Value x, Value c) {
+  if (vm_contracts()) return b().fma(a, x, c);
+  return b().add(b().mul(a, x), c);
+}
+
 bool Emitter::lower(OpId oi, const Op& op, int depth) {
   switch (op.kind) {
     case OpKind::Const: {
@@ -71,7 +91,8 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
         Value a = el(in(op, 0), k), bb = el(in(op, 1), k), c = el(in(op, 2), k);
         if (contracted && (op.aux & kFmaNegProduct)) a = b().neg(a);
         if (contracted && (op.aux & kFmaNegAddend)) c = b().neg(c);
-        put(out(op), k, b().fma(a, bb, c));
+        put(out(op), k,
+            contracted ? this->contracted(a, bb, c) : b().fma(a, bb, c));
       }
       return true;
     }

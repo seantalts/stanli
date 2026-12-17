@@ -1068,6 +1068,82 @@ bool Emitter::lower_while(const Op& op, int depth) {
   return true;
 }
 
+// The trips of plain For loop `op` whose counters run from `from` while
+// they are below `end` (i64; the counter is the loop variable's value),
+// with the loop-carried values as block parameters. The environment then
+// holds what the loop's exit holds.
+void Emitter::plain_loop(const Op& op, int depth, Value from, Value end) {
+  const Region& body = m_.region(op.region_id(0));
+  const size_t n_carried = body.args.size() - 1;
+  const ValueId* carried = body.args.data() + 1;
+  std::vector<int64_t> must;
+  for (size_t k = 0; k < n_carried; ++k)
+    if (L(carried[k]) == 1) must.push_back(voff(carried[k]));
+  // The loop variable is set at the top of each trip; its old value is dead.
+  {
+    const int64_t s = voff(body.args[0]);
+    const auto it = env_.find(s);
+    if (it != env_.end()) {
+      if (it->second.dirty && needed(it->second)) store_key(s, it->second.v);
+      env_.erase(it);
+    }
+  }
+  std::vector<int64_t> keys = loop_keys({op.region_id(0)}, must);
+  keys.erase(std::remove(keys.begin(), keys.end(), voff(body.args[0])),
+             keys.end());
+  const mj::Block head = loop_head(keys, {Type::I64}, {from});
+  const Value ctr = b().param(head, 0);
+  const mj::Block bb = block(), exit = block();
+  const Env at_head = env_;
+  b().br_cond(b().cmp(mj::Cond::Lt, ctr, end), bb, {}, exit, {});
+  b().set_block(bb);
+  LoopIv iv{body.args[0].v, ctr, false, 0, 0};
+  {
+    const auto clo = fn_consts_.vals.find(in(op, 0).v);
+    const auto chi = fn_consts_.vals.find(in(op, 1).v);
+    if (clo != fn_consts_.vals.end() && chi != fn_consts_.vals.end() &&
+        std::fabs(clo->second) < 1e15 && std::fabs(chi->second) < 1e15) {
+      // The counter runs from (int64)lo while it is below
+      // lo + max(0, hi - lo + 1).
+      iv.lo = (int64_t)clo->second;
+      iv.hi = (int64_t)chi->second;
+      iv.known = iv.hi >= iv.lo;
+    }
+  }
+  {
+    const Value d = b().i64_to_f64(ctr);
+    const bool fits = iv.known && iv.lo >= INT32_MIN && iv.hi <= INT32_MAX;
+    put(body.args[0], 0, d, fits ? b().narrow(ctr) : Value{}, fits);
+  }
+  loop_ivs_.push_back(iv);
+  OpId y;
+  emit_region(op.region_id(0), &y, depth + 1);
+  loop_ivs_.pop_back();
+  if (!err_.empty()) return;
+  if (n_carried > 0) {
+    if (!y.valid()) return (void)fail("for without yield");
+    const ValueId* ys = &m_.operands[m_.op(y).first_in];
+    if (!sequential_ok(ys, carried, n_carried))
+      return (void)fail("parallel yield");
+    copy_values(ys, carried, n_carried);
+  }
+  {
+    std::unordered_set<int64_t> kk(keys.begin(), keys.end());
+    for (auto& kv : env_)
+      if (!kk.count(kv.first) && kv.second.dirty && needed(kv.second)) {
+        const auto h = at_head.find(kv.first);
+        if (h == at_head.end() || !(h->second.v == kv.second.v))
+          store_key(kv.first, kv.second.v);
+      }
+  }
+  std::vector<Value> args{b().add(ctr, ci(1))};
+  const std::vector<Value> ba = back_args(keys);
+  args.insert(args.end(), ba.begin(), ba.end());
+  b().br(head, args);
+  b().set_block(exit);
+  env_ = at_head;
+}
+
 bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
   if (op.n_regions != 1) return false;
   const Region& body = m_.region(op.region_id(0));
@@ -1143,72 +1219,8 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
     ++st_.guarded_loops;
   }
   if (n_carried > 0) copy_values(init, carried, n_carried);
-  std::vector<int64_t> must;
-  for (size_t k = 0; k < n_carried; ++k)
-    if (L(carried[k]) == 1) must.push_back(voff(carried[k]));
-  // The loop variable is set at the top of each trip; its old value is dead.
-  {
-    const int64_t s = voff(body.args[0]);
-    const auto it = env_.find(s);
-    if (it != env_.end()) {
-      if (it->second.dirty && needed(it->second)) store_key(s, it->second.v);
-      env_.erase(it);
-    }
-  }
-  std::vector<int64_t> keys = loop_keys({op.region_id(0)}, must);
-  keys.erase(std::remove(keys.begin(), keys.end(), voff(body.args[0])),
-             keys.end());
-  const mj::Block head = loop_head(keys, {Type::I64}, {lo});
-  const Value ctr = b().param(head, 0);
-  const mj::Block bb = block(), exit = block();
-  const Env at_head = env_;
-  b().br_cond(b().cmp(mj::Cond::Lt, ctr, end), bb, {}, exit, {});
-  b().set_block(bb);
-  LoopIv iv{body.args[0].v, ctr, false, 0, 0};
-  {
-    const auto clo = fn_consts_.vals.find(in(op, 0).v);
-    const auto chi = fn_consts_.vals.find(in(op, 1).v);
-    if (clo != fn_consts_.vals.end() && chi != fn_consts_.vals.end() &&
-        std::fabs(clo->second) < 1e15 && std::fabs(chi->second) < 1e15) {
-      // The counter runs from (int64)lo while it is below
-      // lo + max(0, hi - lo + 1).
-      iv.lo = (int64_t)clo->second;
-      iv.hi = (int64_t)chi->second;
-      iv.known = iv.hi >= iv.lo;
-    }
-  }
-  {
-    const Value d = b().i64_to_f64(ctr);
-    const bool fits = iv.known && iv.lo >= INT32_MIN && iv.hi <= INT32_MAX;
-    put(body.args[0], 0, d, fits ? b().narrow(ctr) : Value{}, fits);
-  }
-  loop_ivs_.push_back(iv);
-  OpId y;
-  emit_region(op.region_id(0), &y, depth + 1);
-  loop_ivs_.pop_back();
+  plain_loop(op, depth, lo, end);
   if (!err_.empty()) return true;
-  if (n_carried > 0) {
-    if (!y.valid()) return fail("for without yield"), true;
-    const ValueId* ys = &m_.operands[m_.op(y).first_in];
-    if (!sequential_ok(ys, carried, n_carried))
-      return fail("parallel yield"), true;
-    copy_values(ys, carried, n_carried);
-  }
-  {
-    std::unordered_set<int64_t> kk(keys.begin(), keys.end());
-    for (auto& kv : env_)
-      if (!kk.count(kv.first) && kv.second.dirty && needed(kv.second)) {
-        const auto h = at_head.find(kv.first);
-        if (h == at_head.end() || !(h->second.v == kv.second.v))
-          store_key(kv.first, kv.second.v);
-      }
-  }
-  std::vector<Value> args{b().add(ctr, ci(1))};
-  const std::vector<Value> ba = back_args(keys);
-  args.insert(args.end(), ba.begin(), ba.end());
-  b().br(head, args);
-  b().set_block(exit);
-  env_ = at_head;
   if (chunky) {
     std::vector<Arm> arms;
     arms.push_back(Arm{b().current(), env_});

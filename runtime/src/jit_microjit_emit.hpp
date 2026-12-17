@@ -268,6 +268,7 @@ class Emitter {
   bool lower_if(const Op& op, int depth);
   bool lower_cold_if(const Op& op, int depth);
   bool lower_for(OpId oi, const Op& op, int depth);
+  void plain_loop(const Op& op, int depth, mj::Value from, mj::Value end);
   bool lower_while(const Op& op, int depth);
 
   // Index checks. A checked index of scalar v into `size` elements: the
@@ -326,6 +327,9 @@ class Emitter {
   bool region_has_loop(RegionId r) const;
   // The i32 truth of scalar v: a Cmp's own result when known, else v != 0.
   mj::Value truth(ValueId v);
+  // a*b + c as the VM computes a contracted multiply-add (contracted_fma):
+  // one rounding where the host fuses, two where it cannot.
+  mj::Value contracted(mj::Value a, mj::Value b, mj::Value c);
 
   // Developer switches (debug_env).
   int64_t native_limit_ = -1, native_count_ = 0;

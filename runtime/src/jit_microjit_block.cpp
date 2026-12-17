@@ -1,11 +1,1241 @@
-// The C++ JIT's FOR_BLOCK loops (see jit_microjit_emit.hpp).
+// The C++ JIT's FOR_BLOCK loops (see jit_microjit_emit.hpp), run as the
+// interpreter's block engine (exec_block_plan_for in stanlir_interp.cpp)
+// runs them, from the same compiled block program (blk::Prog in
+// stanlir_block_prog.hpp).
+//
+// The loop first checks what vm_run_block_for checks (the trip count, the
+// range of the loop variable, the contiguous reads); a loop that fails a
+// check runs as the plain loop. Otherwise its trips run in blocks of B lanes
+// (64, or with constant bounds the trip count rounded down to 4), then one
+// partial block of a multiple of 4 lanes, then the tail. A block runs the
+// program's instructions over 64-lane tiles in a bank: runs of simple
+// instructions as one loop of W lanes per step (W = the target's f64
+// lanes), with the values in registers, and the others through the
+// program's lane loops and BLOCK_* callouts. A full block may combine its
+// sums as a chunk tree (kForChunkReduce); otherwise each lane commits in
+// trip order. The tail, and a block in which a lane fails, run as the plain
+// loop, which gives the bits that the interpreter's partial block and
+// scalar replay give. The plain loop is emitted once; each of its entries
+// says where to go on.
+//
+// The environment is empty at every edge between these parts: memory holds
+// every value, so each part reads what it needs from vals and adj.
 #include "jit_microjit_emit.hpp"
+
+#include <climits>
+#include <cmath>
+#include <limits>
+#include <map>
+#include <set>
+#include <vector>
 
 namespace stanli {
 namespace ir {
 namespace cppjit {
 
-bool Emitter::lower_block_for(OpId, const Op&, int) { return false; }
+using mj::Cond;
+using mj::Type;
+using mj::Value;
+using Sig = mj::Sig;
+
+namespace {
+constexpr int64_t kTileBytes = blk::kTile * 8;
+// Banks up to this size live on the machine stack; larger ones in a
+// thread-local heap buffer (h_block_bank).
+constexpr int64_t kStackBankBytes = 32 * 1024;
+constexpr double kInf = std::numeric_limits<double>::infinity();
+}  // namespace
+
+struct BlockGen {
+  using K = blk::K;
+  using Instr = blk::Instr;
+  Emitter& e;
+  const Op& op;
+  OpId oi;
+  int depth;
+  const CachedBlockPlan& cp;
+  const blk::Prog& p;
+  const BlockLoopPlan& plan;
+  const int W;
+
+  mj::Builder& b() { return e.b(); }
+  Value ci(int64_t x) { return e.ci(x); }
+  Value cf(double x) { return e.cf(x); }
+
+  // --- the bank ---------------------------------------------------------
+  Value bank;
+  int32_t n_sh = 0;
+  int32_t mask0 = 0;  // first mask tile (one per shadow write)
+  Value tile_addr(int32_t t) {
+    return b().add(bank, ci((int64_t)t * kTileBytes));
+  }
+  Value lane_addr(int32_t t, Value i) {
+    return b().add(tile_addr(t), b().shl(i, ci(3)));
+  }
+
+  // Loop invariants: the scalar that fills each invariant tile.
+  std::map<int32_t, Value> inv;
+  Value lp_adj;
+
+  // Lane offsets 0, 1, ..., W - 1 as a vector.
+  Value lane_iota;
+
+  // The tile programs' runs: [first, last) instruction ranges, fused when
+  // every instruction in it is simple.
+  struct Run {
+    size_t first, last;
+    bool fused;
+  };
+  std::vector<Run> runs;
+  std::vector<int> run_of;  // per instruction
+  // Per tile: whether code outside a run (or the commit) reads it.
+  std::vector<std::set<int>> reader_runs;
+  std::vector<uint8_t> always_store;
+  bool iv_in_memory = false;
+
+  // --- classification ---------------------------------------------------
+  static bool simple_unary(uint16_t sub) {
+    switch ((UnaryOp)sub) {
+      case UnaryOp::Neg:
+      case UnaryOp::Sqrt:
+      case UnaryOp::Square:
+      case UnaryOp::Fabs:
+      case UnaryOp::Inv:
+      case UnaryOp::Not:
+      case UnaryOp::Floor:
+      case UnaryOp::Ceil:
+      case UnaryOp::Trunc:
+      case UnaryOp::Round:
+        return true;
+      default:
+        return false;
+    }
+  }
+  static bool simple_binary(uint16_t sub) {
+    switch ((BinaryOp)sub) {
+      case BinaryOp::Add:
+      case BinaryOp::Sub:
+      case BinaryOp::Mul:
+      case BinaryOp::Div:
+        return true;
+      default:
+        return false;
+    }
+  }
+  // Whether I runs inside a fused run (as lane arithmetic). Every block
+  // that this lowering runs is a full one (full = true in run_tiles), so an
+  // instruction with a callout calls it.
+  static bool inline_ok(const Instr& I) {
+    switch (I.k) {
+      case K::Unary:
+        return !I.callout && simple_unary(I.sub);
+      case K::Binary:
+        return !I.callout && simple_binary(I.sub);
+      case K::BinVS:
+      case K::BinSV:
+      case K::Fma:
+      case K::Cmp:
+      case K::Select:
+      case K::Copy:
+      case K::Bool:
+      case K::CastI32:
+      case K::Extract:
+      case K::CheckIndex:
+      case K::Reject:
+      case K::RejectNonFinite:
+      case K::AdjZero:
+      case K::AccAdd:
+      case K::AccLp:
+      case K::AccSelect:
+      case K::AccTernary:
+      case K::AccIndex:
+        return true;
+      case K::AccUnary:
+      case K::AccBinary:
+        return false;
+    }
+    return false;
+  }
+  // Tiles that I reads (destinations it adds onto included).
+  static void reads_of(const Instr& I, std::vector<int32_t>& r) {
+    r.clear();
+    for (int32_t t : {I.a, I.b, I.c, I.d})
+      if (t >= 0) r.push_back(t);
+    if (I.k == K::AccSelect && I.d >= 0) r.pop_back();  // d is a mask index
+    switch (I.k) {
+      case K::AccAdd:
+      case K::AccLp:
+      case K::AccSelect:
+        if (!I.asg) r.push_back(I.da);
+        break;
+      case K::AccTernary:
+        if ((I.flag & 4) && !(I.asg & 1)) r.push_back(I.da);
+        if ((I.flag & 8) && !(I.asg & 2)) r.push_back(I.db);
+        if ((I.flag & 16) && !(I.asg & 4)) r.push_back(I.dc);
+        break;
+      case K::AccUnary:
+        r.push_back(I.da);
+        break;
+      case K::AccBinary:
+        r.push_back(I.da);
+        r.push_back(I.db);
+        break;
+      default:
+        break;
+    }
+  }
+  bool is_shadow(int32_t t) const {
+    return t >= p.shadow0 && t < p.shadow0 + n_sh;
+  }
+
+  BlockGen(Emitter& em, const Op& o, OpId oi_, int d, const CachedBlockPlan& c)
+      : e(em),
+        op(o),
+        oi(oi_),
+        depth(d),
+        cp(c),
+        p(c.prog),
+        plan(c.plan),
+        W(em.W_) {
+    n_sh = (int32_t)plan.shadow_writes.size();
+    mask0 = p.ntiles;
+  }
+
+  void plan_runs() {
+    const size_t n = p.code.size();
+    run_of.assign(n, -1);
+    for (size_t i = 0; i < n;) {
+      const bool f = inline_ok(p.code[i]);
+      size_t j = i + 1;
+      if (f)
+        while (j < n && inline_ok(p.code[j])) ++j;
+      runs.push_back(Run{i, j, f});
+      for (size_t k = i; k < j; ++k) run_of[k] = (int)runs.size() - 1;
+      i = j;
+    }
+    const int32_t nt = p.ntiles + n_sh;
+    reader_runs.assign((size_t)nt, {});
+    always_store.assign((size_t)nt, 0);
+    std::vector<int32_t> r;
+    for (size_t i = 0; i < n; ++i) {
+      reads_of(p.code[i], r);
+      for (int32_t t : r) reader_runs[(size_t)t].insert(run_of[i]);
+      const Instr& I = p.code[i];
+      if (I.k == K::AccIndex) {  // the commit reads them
+        always_store[(size_t)I.a] = 1;
+        always_store[(size_t)I.b] = 1;
+      }
+    }
+    for (int32_t t : p.target_tiles) always_store[(size_t)t] = 1;
+    // The loop variable's tile: in memory when a call or the commit reads
+    // it; fused runs compute it.
+    if (p.iv >= 0) {
+      iv_in_memory = always_store[(size_t)p.iv] != 0;
+      for (int r : reader_runs[(size_t)p.iv])
+        if (!runs[(size_t)r].fused) iv_in_memory = true;
+    }
+    for (int32_t k = 0; k < n_sh; ++k) {
+      always_store[(size_t)(p.shadow0 + k)] = 1;
+      always_store[(size_t)(mask0 + k)] = 1;
+    }
+    const int32_t cell0 = p.shadow0 - (int32_t)plan.cell_tiles.size();
+    for (int32_t t = cell0; t < p.shadow0; ++t) always_store[(size_t)t] = 1;
+  }
+  bool live_out(int32_t t, int run) const {
+    if (always_store[(size_t)t]) return true;
+    for (int r : reader_runs[(size_t)t])
+      if (r != run) return true;
+    return false;
+  }
+
+  // --- lane arithmetic ----------------------------------------------------
+  Value vsplat(double x) { return b().splat(cf(x)); }
+  Value as01(Value mask) { return b().vselect(mask, vsplat(1.0), vsplat(0.0)); }
+
+  // One fused iteration: the vector of each tile that the run has, by tile.
+  struct Iter {
+    std::map<int32_t, Value> cur;
+    std::set<int32_t> wrote;
+    Value i;  // lane offset (i64)
+    Value s;  // the block's first trip (i64, from 0)
+    Value n;  // lanes in the block (i64)
+    mj::Block fail;
+    std::map<int32_t, Value> splats;  // invariants, splatted before the loop
+  };
+  Value get(Iter& it, int32_t t) {
+    auto c = it.cur.find(t);
+    if (c != it.cur.end()) return c->second;
+    auto sp = it.splats.find(t);
+    if (sp != it.splats.end()) return sp->second;
+    const Value v = b().load(Type::F64V, lane_addr(t, it.i));
+    it.cur[t] = v;
+    return v;
+  }
+  void set(Iter& it, int32_t t, Value v) {
+    it.cur[t] = v;
+    it.wrote.insert(t);
+  }
+  void fail_if(Iter& it, Value bad /* i32 */) {
+    const mj::Block cont = e.block();
+    b().br_cond(bad, it.fail, {}, cont, {});
+    b().set_block(cont);
+  }
+  // The interpreter's index_in_bounds for each lane of raw: an exact int in
+  // [0, size); the i64 index of lane j.
+  Value lane_index(Iter& it, Value raw_v, int j, int64_t size) {
+    const Value raw = b().extract(raw_v, j);
+    const Value x = b().f64_to_i64(raw);
+    const Value bad = b().bor(b().cmp(Cond::Ne, b().i64_to_f64(x), raw),
+                              b().cmp(Cond::Uge, x, ci(size)));
+    fail_if(it, bad);
+    return x;
+  }
+
+  void lane_instr(Iter& it, const Instr& I) {
+    switch (I.k) {
+      case K::Unary: {
+        const Value x = get(it, I.a);
+        Value y;
+        switch ((UnaryOp)I.sub) {
+          case UnaryOp::Neg:
+            y = b().neg(x);
+            break;
+          case UnaryOp::Sqrt:
+            y = b().sqrt(x);
+            break;
+          case UnaryOp::Square:
+            y = b().mul(x, x);
+            break;
+          case UnaryOp::Fabs:
+            y = b().abs(x);
+            break;
+          case UnaryOp::Inv:
+            y = b().div(vsplat(1.0), x);
+            break;
+          case UnaryOp::Not:
+            y = as01(b().cmp(Cond::Eq, x, vsplat(0.0)));
+            break;
+          case UnaryOp::Floor:
+            y = b().floor(x);
+            break;
+          case UnaryOp::Ceil:
+            y = b().ceil(x);
+            break;
+          case UnaryOp::Trunc:
+            y = b().trunc(x);
+            break;
+          default:
+            y = b().round(x);
+            break;
+        }
+        set(it, I.y, y);
+        return;
+      }
+      case K::Binary:
+      case K::BinVS:
+      case K::BinSV: {
+        // An invariant operand's tile holds its value in every lane.
+        const Value x = get(it, I.a), z = get(it, I.b);
+        Value y;
+        switch ((BinaryOp)I.sub) {
+          case BinaryOp::Add:
+            y = b().add(x, z);
+            break;
+          case BinaryOp::Sub:
+            y = b().sub(x, z);
+            break;
+          case BinaryOp::Mul:
+            y = b().mul(x, z);
+            break;
+          default:
+            y = b().div(x, z);
+            break;
+        }
+        set(it, I.y, y);
+        return;
+      }
+      case K::Fma: {
+        Value x = get(it, I.a), z = get(it, I.b), c = get(it, I.c);
+        if (I.flag == 4) {
+          set(it, I.y, b().fma(x, z, c));
+          return;
+        }
+        if (I.flag & 1) x = b().neg(x);
+        if (I.flag & 2) c = b().neg(c);
+        set(it, I.y, e.contracted(x, z, c));
+        return;
+      }
+      case K::Cmp: {
+        static const Cond conds[] = {Cond::Lt, Cond::Le, Cond::Gt,
+                                     Cond::Ge, Cond::Eq, Cond::Ne};
+        set(it, I.y,
+            as01(b().cmp(conds[I.flag < 6 ? I.flag : 5], get(it, I.a),
+                         get(it, I.b))));
+        return;
+      }
+      case K::Select:
+        set(it, I.y,
+            b().vselect(b().cmp(Cond::Ne, get(it, I.c), vsplat(0.0)),
+                        get(it, I.a), get(it, I.b)));
+        return;
+      case K::Copy:
+        set(it, I.y, get(it, I.a));
+        return;
+      case K::Bool:
+        set(it, I.y, as01(b().cmp(Cond::Ne, get(it, I.a), vsplat(0.0))));
+        return;
+      case K::CastI32: {
+        const Value v = get(it, I.a);
+        const Value ok =
+            b().band(b().cmp(Cond::Ge, v, vsplat((double)INT_MIN)),
+                     b().cmp(Cond::Le, v, vsplat((double)INT_MAX)));
+        fail_if(it, b().cmp(Cond::Eq, b().all(ok), e.ci32(0)));
+        set(it, I.y, b().trunc(v));
+        return;
+      }
+      case K::CheckIndex: {
+        const Value v = get(it, I.a);
+        const Value ok =
+            b().band(b().band(b().cmp(Cond::Ge, v, vsplat(1.0)),
+                              b().cmp(Cond::Le, v, vsplat((double)I.aux))),
+                     b().cmp(Cond::Eq, v, b().trunc(v)));
+        fail_if(it, b().cmp(Cond::Eq, b().all(ok), e.ci32(0)));
+        set(it, I.y, v);
+        return;
+      }
+      case K::Extract: {
+        const ValueId base{I.v};
+        const int64_t blen = e.L(base);
+        const Value bp = b().add(e.V_, ci(e.voff(base) * 8));
+        const Value ix = get(it, I.a);
+        if (I.flag) {
+          // Consecutive elements from ix[0]: ix[i] >= 0, ix[i] + W <= blen
+          // on each step is the block's check.
+          const Value first = b().extract(ix, 0);
+          const Value bad = b().bor(
+              b().cmp(Cond::Ne, b().cmp(Cond::Ge, first, cf(0.0)), e.ci32(1)),
+              b().cmp(Cond::Gt, b().add(first, cf((double)W)),
+                      cf((double)blen)));
+          fail_if(it, bad);
+          const Value at = b().f64_to_i64(first);
+          set(it, I.y, b().load(Type::F64V, b().add(bp, b().shl(at, ci(3)))));
+          return;
+        }
+        std::vector<Value> idx;
+        for (int j = 0; j < W; ++j) idx.push_back(lane_index(it, ix, j, blen));
+        Value y = b().splat(b().load_idx(Type::F64, bp, idx[0], 3));
+        for (int j = 1; j < W; ++j)
+          y = b().insert(y, b().load_idx(Type::F64, bp, idx[(size_t)j], 3), j);
+        set(it, I.y, y);
+        return;
+      }
+      case K::Reject: {
+        const Value c = get(it, I.a);
+        const Value hit = b().cmp(I.flag ? Cond::Ne : Cond::Eq, c, vsplat(0.0));
+        fail_if(it, b().any(hit));
+        return;
+      }
+      case K::RejectNonFinite: {
+        const Value a = get(it, I.a);
+        if (I.flag) {
+          const Value ok = b().cmp(Cond::Lt, b().abs(a), vsplat(kInf));
+          fail_if(it, b().cmp(Cond::Eq, b().all(ok), e.ci32(0)));
+        } else {
+          fail_if(it, b().any(b().cmp(Cond::Ne, a, a)));
+        }
+        return;
+      }
+      case K::AdjZero:
+        set(it, I.da, vsplat(0.0));
+        return;
+      case K::AccAdd: {
+        const Value a = get(it, I.a);
+        set(it, I.da, I.asg ? a : b().add(get(it, I.da), a));
+        return;
+      }
+      case K::AccLp: {
+        const Value l = b().splat(lp_adj);
+        set(it, I.da, I.asg ? l : b().add(get(it, I.da), l));
+        return;
+      }
+      case K::AccSelect: {
+        const Value taken =
+            b().cmp(I.flag ? Cond::Ne : Cond::Eq, get(it, I.c), vsplat(0.0));
+        const Value a = get(it, I.a);
+        if (I.asg) {
+          set(it, I.da, b().vselect(taken, a, vsplat(-0.0)));
+        } else {
+          const Value d = get(it, I.da);
+          set(it, I.da, b().vselect(taken, b().add(d, a), d));
+        }
+        if (I.d >= 0) {
+          const int32_t mt = mask0 + I.d;
+          set(it, mt, b().vselect(taken, vsplat(1.0), get(it, mt)));
+        }
+        return;
+      }
+      case K::AccTernary: {
+        const bool neg_p = (I.flag & 1) != 0, neg_c = (I.flag & 2) != 0;
+        const Value a = get(it, I.a), bb = get(it, I.b), t = get(it, I.c);
+        if (I.flag & 4) {
+          Value v = b().mul(t, bb);
+          if (neg_p) v = b().neg(v);
+          set(it, I.da, (I.asg & 1) ? v : b().add(get(it, I.da), v));
+        }
+        if (I.flag & 8) {
+          Value v = b().mul(t, a);
+          if (neg_p) v = b().neg(v);
+          set(it, I.db, (I.asg & 2) ? v : b().add(get(it, I.db), v));
+        }
+        if (I.flag & 16) {
+          const Value v = neg_c ? b().neg(t) : t;
+          set(it, I.dc, (I.asg & 4) ? v : b().add(get(it, I.dc), v));
+        }
+        return;
+      }
+      case K::AccIndex: {
+        const ValueId dv{I.v};
+        const int64_t dlen = e.L(dv);
+        const Value ix = get(it, I.b);
+        get(it, I.a);
+        if (I.flag) {
+          const Value first = b().extract(ix, 0);
+          const Value bad = b().bor(
+              b().cmp(Cond::Ne, b().cmp(Cond::Ge, first, cf(0.0)), e.ci32(1)),
+              b().cmp(Cond::Gt, b().add(first, cf((double)W)),
+                      cf((double)dlen)));
+          fail_if(it, bad);
+        } else {
+          for (int j = 0; j < W; ++j) lane_index(it, ix, j, dlen);
+        }
+        return;
+      }
+      default:
+        e.fail("block: unexpected instruction");
+        return;
+    }
+  }
+
+  // Runs instructions [first, last) over n lanes, W a step.
+  void fused_run(size_t first, size_t last, int run, Value s, Value n,
+                 mj::Block fail, bool hoisted) {
+    Iter it;
+    it.s = s;
+    it.n = n;
+    it.fail = fail;
+    // Invariants that the run reads, splatted once.
+    std::vector<int32_t> r;
+    for (size_t k = first; k < last; ++k) {
+      reads_of(p.code[k], r);
+      for (int32_t t : r) {
+        const auto iv = inv.find(t);
+        if (iv != inv.end() && !it.splats.count(t))
+          it.splats[t] = b().splat(iv->second);
+      }
+    }
+    const mj::Block head = e.block({Type::I64}), body = e.block(),
+                    done = e.block();
+    b().br(head, {ci(0)});
+    b().set_block(head);
+    it.i = b().param(head, 0);
+    b().br_cond(b().cmp(Cond::Lt, it.i, n), body, {}, done, {});
+    b().set_block(body);
+    if (!hoisted && p.iv >= 0) {
+      // iv[l] = lo + s + l
+      const Value base = b().i64_to_f64(b().add(b().add(lo_, s), it.i));
+      it.splats.erase(p.iv);
+      it.cur[p.iv] = b().add(b().splat(base), lane_iota);
+    }
+    for (size_t k = first; k < last; ++k) lane_instr(it, p.code[k]);
+    for (int32_t t : it.wrote)
+      if (hoisted || live_out(t, run)) b().store(it.cur[t], lane_addr(t, it.i));
+    b().br(head, {b().add(it.i, ci(W))});
+    b().set_block(done);
+  }
+
+  // A call of the program's lane loop or BLOCK_* callout for I.
+  void call_instr(const Instr& I, Value n, bool full) {
+    const auto T = [&](int32_t t) { return tile_addr(t); };
+    const Value n32 = b().narrow(n);
+    switch (I.k) {
+      case K::Unary:
+        if (full && I.callout)
+          b().call(I.callout,
+                   Sig{Type::Void, {Type::I64, Type::I64, Type::I32}},
+                   {T(I.a), T(I.y), n32});
+        else
+          b().call(
+              (const void*)I.lane,
+              Sig{Type::Void, {Type::I64, Type::I64, Type::I64, Type::I32}},
+              {T(I.a), T(I.y), n, e.ci32((int32_t)I.aux)});
+        return;
+      case K::Binary:
+        if (full && I.callout)
+          b().call(
+              I.callout,
+              Sig{Type::Void, {Type::I64, Type::I64, Type::I64, Type::I32}},
+              {T(I.a), T(I.b), T(I.y), n32});
+        else
+          b().call(
+              (const void*)I.lane,
+              Sig{Type::Void, {Type::I64, Type::I64, Type::I64, Type::I64}},
+              {T(I.a), T(I.b), T(I.y), n});
+        return;
+      case K::AccUnary:
+        if (full && I.callout) {
+          b().call(I.callout,
+                   Sig{Type::Void, {Type::I64, Type::I64, Type::I32}},
+                   {T(I.a), T(p.scratch), n32});
+          // d[l] += t[l] * slope[l]
+          const mj::Block head = e.block({Type::I64}), body = e.block(),
+                          done = e.block();
+          b().br(head, {ci(0)});
+          b().set_block(head);
+          const Value i = b().param(head, 0);
+          b().br_cond(b().cmp(Cond::Lt, i, n), body, {}, done, {});
+          b().set_block(body);
+          const Value pd = lane_addr(I.da, i);
+          const Value t = b().load(Type::F64V, lane_addr(I.c, i));
+          const Value sl = b().load(Type::F64V, lane_addr(p.scratch, i));
+          b().store(b().add(b().load(Type::F64V, pd), b().mul(t, sl)), pd);
+          b().br(head, {b().add(i, ci(W))});
+          b().set_block(done);
+        } else {
+          b().call(
+              (const void*)I.lane,
+              Sig{Type::Void,
+                  {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64,
+                   Type::I32}},
+              {T(I.a), T(I.b), T(I.c), T(I.da), n, e.ci32((int32_t)I.aux)});
+        }
+        return;
+      case K::AccBinary:
+        b().call((const void*)I.lane,
+                 Sig{Type::Void,
+                     {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64,
+                      Type::I64, Type::I64, Type::I32}},
+                 {T(I.a), T(I.b), T(I.c), T(I.d), T(I.da), T(I.db), n,
+                  e.ci32((int32_t)I.law)});
+        return;
+      default:
+        e.fail("block: unexpected call instruction");
+        return;
+    }
+  }
+
+  // --- commits ------------------------------------------------------------
+
+  // Distinct adj byte offsets that the lane commit carries: shadow cells and
+  // their compensation cells.
+  std::vector<int64_t> carried_offs;
+  std::vector<int64_t> sh_cell, sh_comp;  // per shadow (bytes; -1: none)
+  int carried_index(int64_t off) const {
+    for (size_t k = 0; k < carried_offs.size(); ++k)
+      if (carried_offs[k] == off) return (int)k;
+    return -1;
+  }
+  bool any_comp_target() const {
+    for (const auto& ta : plan.target_adds)
+      if (ta.compensated) return true;
+    return false;
+  }
+
+  // fold_add(c, x, e) when comp, else c += x; when `take` (i32) is false,
+  // c and e keep their values.
+  void fold(Value& c, Value* ee, Value x, Value take) {
+    Value nc = c, ne = ee ? *ee : Value{};
+    if (ee) {
+      e.fold_add(nc, ne, x);
+    } else {
+      nc = b().add(c, x);
+    }
+    if (take.valid()) {
+      nc = b().select(take, nc, c);
+      if (ee) ne = b().select(take, ne, *ee);
+    }
+    c = nc;
+    if (ee) *ee = ne;
+  }
+
+  // Adds lane by lane, in trip order, what the scalar loop would add.
+  void commit_lanes(Value n) {
+    const bool comp_lp = any_comp_target();
+    const int32_t lp_d = (int32_t)e.fo_.lp, lpc_d = (int32_t)e.fo_.lp_comp;
+    std::vector<Value> init;
+    if (!plan.target_adds.empty()) {
+      init.push_back(b().load(Type::F64, e.F_, lp_d));
+      if (comp_lp) init.push_back(b().load(Type::F64, e.F_, lpc_d));
+    }
+    const size_t c0 = init.size();
+    for (int64_t off : carried_offs)
+      init.push_back(b().load(Type::F64, e.A_, (int32_t)off));
+    std::vector<Type> types{Type::I64};
+    for (size_t k = 0; k < init.size(); ++k) types.push_back(Type::F64);
+    const mj::Block head = e.block(types), body = e.block(),
+                    done = e.block(types);
+    std::vector<Value> args{ci(0)};
+    args.insert(args.end(), init.begin(), init.end());
+    b().br(head, args);
+    b().set_block(head);
+    const Value l = b().param(head, 0);
+    std::vector<Value> c;
+    for (size_t k = 0; k < init.size(); ++k)
+      c.push_back(b().param(head, (int)k + 1));
+    std::vector<Value> out{l};
+    out.insert(out.end(), c.begin(), c.end());
+    b().br_cond(b().cmp(Cond::Lt, l, n), body, {}, done, out);
+    b().set_block(body);
+    for (size_t k = 0; k < plan.target_adds.size(); ++k) {
+      const Value v = b().load(Type::F64, lane_addr(p.target_tiles[k], l));
+      if (plan.target_adds[k].compensated)
+        fold(c[0], &c[1], v, Value{});
+      else
+        c[0] = b().add(c[0], v);
+    }
+    for (int32_t k = 0; k < n_sh; ++k) {
+      Value take;
+      if (p.shadow_partial[(size_t)k])
+        take = b().cmp(Cond::Ne, b().load(Type::F64, lane_addr(mask0 + k, l)),
+                       cf(0.0));
+      const Value v = b().load(Type::F64, lane_addr(p.shadow0 + k, l));
+      Value& cell = c[c0 + (size_t)carried_index(sh_cell[(size_t)k])];
+      if (sh_comp[(size_t)k] >= 0)
+        fold(cell, &c[c0 + (size_t)carried_index(sh_comp[(size_t)k])], v, take);
+      else
+        fold(cell, nullptr, v, take);
+    }
+    std::vector<Value> back{b().add(l, ci(1))};
+    back.insert(back.end(), c.begin(), c.end());
+    b().br(head, back);
+    b().set_block(done);
+    size_t q = 1;
+    if (!plan.target_adds.empty()) {
+      b().store(b().param(done, (int)q++), e.F_, lp_d);
+      if (comp_lp) b().store(b().param(done, (int)q++), e.F_, lpc_d);
+    }
+    for (int64_t off : carried_offs)
+      b().store(b().param(done, (int)q++), e.A_, (int32_t)off);
+  }
+
+  // chunk_reduce_64_plain of 64 lanes at `base` (bytes), lanes where `mask`
+  // (a mask tile, or -1) is zero counting as -0.0; `any` gets whether some
+  // mask lane is set (i32).
+  Value chunk_reduce(int32_t t, int32_t mask, Value* any) {
+    const int nacc = 8 / W;
+    std::vector<Value> acc((size_t)nacc, vsplat(-0.0));
+    Value seen;
+    for (int k = 0; k < 64; k += 8)
+      for (int q = 0; q < nacc; ++q) {
+        const int64_t lane = k + q * W;
+        Value v = b().load(Type::F64V, tile_addr(t), (int32_t)(lane * 8));
+        if (mask >= 0) {
+          const Value m = b().cmp(
+              Cond::Ne,
+              b().load(Type::F64V, tile_addr(mask), (int32_t)(lane * 8)),
+              vsplat(0.0));
+          v = b().vselect(m, v, vsplat(-0.0));
+          seen = seen.valid() ? b().bor(seen, m) : m;
+        }
+        acc[(size_t)q] = b().add(acc[(size_t)q], v);
+      }
+    if (any) *any = b().any(seen);
+    Value s[8];
+    for (int j = 0; j < 8; ++j) s[j] = b().extract(acc[(size_t)(j / W)], j % W);
+    const Value s02 = b().add(s[0], s[2]);
+    const Value s13 = b().add(s[1], s[3]);
+    const Value s46 = b().add(s[4], s[6]);
+    const Value s57 = b().add(s[5], s[7]);
+    return b().add(b().add(s02, s46), b().add(s13, s57));
+  }
+
+  Value finite(Value x) {  // i32: |x| < inf
+    return b().cmp(Cond::Lt, b().abs(x), cf(kInf));
+  }
+  // try_combine_chunk_comp / _plain: updates (d, dc) and ANDs ok.
+  void combine(Value& d, Value* dc, Value cs, Value& ok) {
+    const Value ns = b().add(d, cs);
+    if (dc) {
+      const Value bp = b().sub(ns, d);
+      const Value err = b().add(b().sub(d, b().sub(ns, bp)), b().sub(cs, bp));
+      const Value ne = b().add(*dc, err);
+      ok = b().band(ok, b().band(finite(ns), finite(ne)));
+      *dc = ne;
+    } else {
+      ok = b().band(ok, finite(ns));
+    }
+    d = ns;
+  }
+
+  // A full 64-lane block of a kForChunkReduce loop: the chunk tree when
+  // every combine stays finite, else the lane commit.
+  void commit_chunk(Value n) {
+    const int32_t lp_d = (int32_t)e.fo_.lp, lpc_d = (int32_t)e.fo_.lp_comp;
+    Value ok = e.ci32(1);
+    Value tlp = b().load(Type::F64, e.F_, lp_d);
+    Value tlpc = b().load(Type::F64, e.F_, lpc_d);
+    for (size_t k = 0; k < plan.target_adds.size(); ++k) {
+      const Value cs = chunk_reduce(p.target_tiles[k], -1, nullptr);
+      combine(tlp, plan.target_adds[k].compensated ? &tlpc : nullptr, cs, ok);
+    }
+    // One tentative sum per distinct cell.
+    struct Tent {
+      int64_t cell, comp;
+      Value s, e;
+    };
+    std::vector<Tent> tents;
+    std::vector<int> tent_of((size_t)n_sh);
+    for (int32_t k = 0; k < n_sh; ++k) {
+      size_t t = 0;
+      while (t < tents.size() && tents[t].cell != sh_cell[(size_t)k]) ++t;
+      if (t == tents.size()) tents.push_back({sh_cell[(size_t)k], -1, {}, {}});
+      if (sh_comp[(size_t)k] >= 0 && tents[t].comp < 0)
+        tents[t].comp = sh_comp[(size_t)k];
+      tent_of[(size_t)k] = (int)t;
+    }
+    for (auto& tc : tents) {
+      tc.s = b().load(Type::F64, e.A_, (int32_t)tc.cell);
+      tc.e =
+          tc.comp >= 0 ? b().load(Type::F64, e.A_, (int32_t)tc.comp) : cf(0.0);
+    }
+    for (int32_t k = 0; k < n_sh; ++k) {
+      Tent& tc = tents[(size_t)tent_of[(size_t)k]];
+      const bool partial = p.shadow_partial[(size_t)k] != 0;
+      Value any;
+      const Value cs = chunk_reduce(p.shadow0 + k, partial ? mask0 + k : -1,
+                                    partial ? &any : nullptr);
+      Value s2 = tc.s, e2 = tc.e, ok2 = ok;
+      combine(s2, sh_comp[(size_t)k] >= 0 ? &e2 : nullptr, cs, ok2);
+      if (partial) {
+        // A shadow that no lane wrote is skipped.
+        tc.s = b().select(any, s2, tc.s);
+        tc.e = b().select(any, e2, tc.e);
+        ok = b().select(any, ok2, ok);
+      } else {
+        tc.s = s2;
+        tc.e = e2;
+        ok = ok2;
+      }
+    }
+    const mj::Block yes = e.block(), no = e.block(), done = e.block();
+    b().br_cond(ok, yes, {}, no, {});
+    b().set_block(yes);
+    if (!plan.target_adds.empty()) {
+      b().store(tlp, e.F_, lp_d);
+      b().store(tlpc, e.F_, lpc_d);
+    }
+    for (const auto& tc : tents) {
+      b().store(tc.s, e.A_, (int32_t)tc.cell);
+      if (tc.comp >= 0) b().store(tc.e, e.A_, (int32_t)tc.comp);
+    }
+    b().br(done, {});
+    b().set_block(no);
+    commit_lanes(n);
+    b().br(done, {});
+    b().set_block(done);
+  }
+
+  // The deferred AccIndex scatters, in the interpreter's order.
+  void commit_deferred(Value n) {
+    std::vector<const Instr*> acc;
+    bool consecutive = true;
+    for (const Instr& I : p.code)
+      if (I.k == K::AccIndex) {
+        acc.push_back(&I);
+        consecutive = consecutive && I.flag;
+      }
+    if (acc.empty()) return;
+    const auto cell_base = [&](const Instr& I) {
+      return b().add(e.A_, ci(e.coff(ValueId{I.v}) * 8));
+    };
+    if (consecutive) {
+      for (const Instr* I : acc) {
+        const Value first =
+            b().f64_to_i64(b().load(Type::F64, tile_addr(I->b)));
+        const Value d = b().add(cell_base(*I), b().shl(first, ci(3)));
+        const Value v = tile_addr(I->a);
+        // d[l] += v[l]: one add per element, W a step.
+        const mj::Block head = e.block({Type::I64}), body = e.block(),
+                        done = e.block();
+        b().br(head, {ci(0)});
+        b().set_block(head);
+        const Value i = b().param(head, 0);
+        b().br_cond(b().cmp(Cond::Lt, i, n), body, {}, done, {});
+        b().set_block(body);
+        const Value off = b().shl(i, ci(3));
+        const Value pd = b().add(d, off);
+        b().store(b().add(b().load(Type::F64V, pd),
+                          b().load(Type::F64V, b().add(v, off))),
+                  pd);
+        b().br(head, {b().add(i, ci(W))});
+        b().set_block(done);
+      }
+      return;
+    }
+    const mj::Block head = e.block({Type::I64}), body = e.block(),
+                    done = e.block();
+    b().br(head, {ci(0)});
+    b().set_block(head);
+    const Value l = b().param(head, 0);
+    b().br_cond(b().cmp(Cond::Lt, l, n), body, {}, done, {});
+    b().set_block(body);
+    for (const Instr* I : acc) {
+      const Value at = b().f64_to_i64(b().load(Type::F64, lane_addr(I->b, l)));
+      const Value pd = b().add(cell_base(*I), b().shl(at, ci(3)));
+      b().store(b().add(b().load(Type::F64, pd),
+                        b().load(Type::F64, lane_addr(I->a, l))),
+                pd);
+    }
+    b().br(head, {b().add(l, ci(1))});
+    b().set_block(done);
+  }
+
+  // --- the loop -----------------------------------------------------------
+  Value lo_;
+
+  bool emit() {
+    if (!p.ok || p.ntiles <= 0) return false;
+    if (W != 2 && W != 4) return false;
+    const int64_t bank_bytes = (int64_t)(p.ntiles + n_sh) * kTileBytes;
+    for (const Instr& I : p.code) {
+      if ((I.k == K::Extract || I.k == K::AccIndex) &&
+          e.L(ValueId{I.v}) >= (1ll << 31))
+        return false;
+      if (I.k == K::AccIndex && !e.has_cell(ValueId{I.v})) return false;
+    }
+    for (const auto& sw : plan.shadow_writes) {
+      sh_cell.push_back(sw.adj_off * 8);
+      const int64_t c = sw.compensated ? e.comp_off(ValueId{sw.dst}) : -1;
+      sh_comp.push_back(c);
+      if (carried_index(sw.adj_off * 8) < 0)
+        carried_offs.push_back(sw.adj_off * 8);
+      if (c >= 0 && carried_index(c) < 0) carried_offs.push_back(c);
+    }
+    plan_runs();
+
+    // lo, hi -> trip as ForBlockCheck and exec_for_64 compute them.
+    const Value lo = b().f64_to_i64(e.get(e.in(op, 0)));
+    const Value hi = b().f64_to_i64(e.get(e.in(op, 1)));
+    lo_ = lo;
+    const Value trip = b().add(b().sub(hi, lo), ci(1));
+    const Value tripc = b().select(b().cmp(Cond::Gt, trip, ci(0)), trip, ci(0));
+    // Every part reads memory: store what the environment holds.
+    e.spill_all();
+    e.last_adj_ = Emitter::LastAdj{};
+
+    // B: 64, or with constant bounds and fewer than 64 trips, the trip
+    // count rounded down to 4; no blocks below kMinBlockTrips.
+    int64_t B = 64;
+    bool static_trip = false;
+    int64_t strip = 0;
+    if (cp.const_bounds) {
+      const auto clo = e.fn_consts_.vals.find(e.in(op, 0).v);
+      const auto chi = e.fn_consts_.vals.find(e.in(op, 1).v);
+      if (clo != e.fn_consts_.vals.end() && chi != e.fn_consts_.vals.end()) {
+        static_trip = true;
+        strip = (int64_t)chi->second - (int64_t)clo->second + 1;
+        if (strip < 64) B = strip & ~int64_t{3};
+        if (strip < kMinBlockTrips || strip < B) B = 0;
+      }
+    }
+    const bool chunk = B == 64 && (op.law & kForChunkReduce) != 0;
+
+    // The plain loop: (from, end, then) with then 0 exit, 1 the next full
+    // block, 2 the tail.
+    const mj::Block rep = e.block({Type::I64, Type::I64, Type::I32});
+    const mj::Block exit = e.block();
+    // Without blocks (B == 0 with a constant trip count), the plain loop
+    // runs every trip and the block states below are never made.
+    const bool blocked = !(B == 0 && static_trip);
+    mj::Block full_head, tail;
+    std::vector<uint32_t> rem_pre;
+
+    if (!blocked) {
+      b().br(rep, {lo, b().add(lo, tripc), e.ci32(0)});
+    } else {
+      full_head = e.block({Type::I64});
+      const mj::Block tiles = e.block({Type::I64, Type::I64, Type::I32});
+      const mj::Block after_full = e.block({Type::I64});
+      tail = e.block({Type::I64});
+      // vm_run_block_for's checks.
+      Value ok = b().cmp(Cond::Ge, trip, ci(kMinTileTrips));
+      ok = b().band(ok, b().cmp(Cond::Ge, trip, ci(kMinBlockTrips)));
+      ok = b().band(ok, b().cmp(Cond::Ge, lo, ci(INT32_MIN)));
+      ok = b().band(ok, b().cmp(Cond::Le, lo, ci(INT32_MAX)));
+      ok = b().band(ok, b().cmp(Cond::Le, trip,
+                                b().add(b().sub(ci(INT32_MAX), lo), ci(1))));
+      for (const auto& cc : plan.contig_checks) {
+        const int64_t size = e.m_.types[cc.base].size();
+        Value first;
+        if (cc.wrapped) {
+          const Value l32 = b().narrow(lo);
+          first = b().sext(b().add(l32, e.ci32(cc.off)));
+        } else {
+          first = b().add(lo, ci(cc.off));
+        }
+        ok = b().band(ok, b().cmp(Cond::Le, trip, ci(size)));
+        ok = b().band(ok, b().cmp(Cond::Ge, first, ci(0)));
+        ok = b().band(ok, b().cmp(Cond::Le, first, b().sub(ci(size), trip)));
+      }
+      // When a check fails, the whole loop runs as its own copy of the plain
+      // loop, so that setup's values dominate every block state below.
+      const mj::Block setup = e.block(), rep_pre = e.block();
+      b().br_cond(ok, setup, {}, rep_pre, {});
+      b().set_block(rep_pre);
+      e.env_.clear();
+      rem_pre = e.remaining_;
+      e.plain_loop(op, depth, lo, b().add(lo, tripc));
+      if (!e.err_.empty()) return true;
+      e.spill_all();
+      e.last_adj_ = Emitter::LastAdj{};
+      b().br(exit, {});
+      // The second copy reads the same values as the first.
+      e.remaining_ = rem_pre;
+      b().set_block(setup);
+      emit_setup(bank_bytes);
+      if (!e.err_.empty()) return true;
+      b().br(full_head, {ci(0)});
+
+      // Full blocks.
+      b().set_block(full_head);
+      {
+        const Value s = b().param(full_head, 0);
+        const mj::Block go = e.block();
+        b().br_cond(b().cmp(Cond::Le, b().add(s, ci(B)), trip), go, {},
+                    after_full, {s});
+        b().set_block(go);
+        b().br(tiles, {s, ci(B), e.ci32(1)});
+      }
+      // The partial block (a multiple of 4 lanes) after full 64-lane
+      // blocks.
+      b().set_block(after_full);
+      {
+        const Value s = b().param(after_full, 0);
+        if (B == 64) {
+          const Value rest = b().sub(trip, s);
+          const Value want = b().band(
+              b().band(b().cmp(Cond::Gt, s, ci(0)), b().cmp(Cond::Lt, s, trip)),
+              b().cmp(Cond::Ge, rest, ci(4)));
+          const mj::Block go = e.block();
+          b().br_cond(want, go, {}, tail, {s});
+          b().set_block(go);
+          b().br(tiles, {s, b().band(rest, ci(~int64_t{3})), e.ci32(2)});
+        } else {
+          b().br(tail, {s});
+        }
+      }
+      // One block of n lanes from trip s; then the next full block (1) or
+      // the tail (2).
+      b().set_block(tiles);
+      {
+        const Value s = b().param(tiles, 0), n = b().param(tiles, 1),
+                    then = b().param(tiles, 2);
+        const mj::Block fail = e.block({}, true);
+        emit_tiles(s, n, fail);
+        if (!e.err_.empty()) return true;
+        if (chunk) {
+          const mj::Block c64 = e.block(), clanes = e.block(),
+                          committed = e.block();
+          b().br_cond(b().cmp(Cond::Eq, n, ci(64)), c64, {}, clanes, {});
+          b().set_block(c64);
+          commit_chunk(n);
+          b().br(committed, {});
+          b().set_block(clanes);
+          commit_lanes(n);
+          b().br(committed, {});
+          b().set_block(committed);
+        } else {
+          commit_lanes(n);
+        }
+        commit_deferred(n);
+        const Value next = b().add(s, n);
+        const mj::Block to_tail = e.block();
+        b().br_cond(b().cmp(Cond::Eq, then, e.ci32(1)), full_head, {next},
+                    to_tail, {});
+        b().set_block(to_tail);
+        b().br(tail, {next});
+        // A lane failed: the block's trips run as the plain loop.
+        b().set_block(fail);
+        b().br(rep, {b().add(lo, s), b().add(b().add(lo, s), n), then});
+      }
+      b().set_block(tail);
+      {
+        const Value s = b().param(tail, 0);
+        const mj::Block go = e.block();
+        b().br_cond(b().cmp(Cond::Lt, s, trip), go, {}, exit, {});
+        b().set_block(go);
+        b().br(rep, {b().add(lo, s), b().add(lo, trip), e.ci32(0)});
+      }
+    }
+
+    // The plain loop over [from, end).
+    b().set_block(rep);
+    {
+      const Value from = b().param(rep, 0), end = b().param(rep, 1),
+                  then = b().param(rep, 2);
+      e.env_.clear();
+      e.plain_loop(op, depth, from, end);
+      if (!e.err_.empty()) return true;
+      e.spill_all();
+      e.last_adj_ = Emitter::LastAdj{};
+      if (!blocked) {
+        b().br(exit, {});
+      } else {
+        const Value s = b().sub(end, lo);
+        const mj::Block more = e.block(), to_tail = e.block();
+        b().br_cond(b().cmp(Cond::Eq, then, e.ci32(0)), exit, {}, more, {});
+        b().set_block(more);
+        b().br_cond(b().cmp(Cond::Eq, then, e.ci32(1)), full_head, {s}, to_tail,
+                    {});
+        b().set_block(to_tail);
+        b().br(tail, {s});
+      }
+    }
+    b().set_block(exit);
+    e.env_.clear();
+    e.last_adj_ = Emitter::LastAdj{};
+    ++e.st_.block_loops;
+    return true;
+  }
+
+  // Once per loop: the bank, the invariant tiles and the hoisted
+  // instructions.
+  void emit_setup(int64_t bank_bytes) {
+    if (bank_bytes <= kStackBankBytes) {
+      bank = b().alloca_((uint32_t)bank_bytes, 16);
+    } else {
+      bank = b().call((const void*)&h_block_bank,
+                      Sig{Type::I64, {Type::I64, Type::I64}},
+                      {e.F_, ci(bank_bytes)});
+      const mj::Block ok = e.block();
+      b().br_cond(b().cmp(Cond::Eq, bank, ci(0)), e.fail_blk_, {}, ok, {});
+      b().set_block(ok);
+    }
+    lp_adj = b().load(Type::F64, e.F_, (int32_t)e.fo_.lp_adj);
+    {
+      Value v = vsplat(0.0);
+      for (int j = 1; j < W; ++j) v = b().insert(v, cf((double)j), j);
+      lane_iota = v;
+    }
+    const auto fill = [&](int32_t t, Value x) {
+      inv[t] = x;
+      const Value xv = b().splat(x);
+      const Value base = tile_addr(t);
+      for (int64_t l = 0; l < blk::kTile; l += W)
+        b().store(xv, base, (int32_t)(l * 8));
+    };
+    for (const auto& s : p.splats)
+      fill(s.tile,
+           b().load(Type::F64, e.V_, (int32_t)(e.voff(ValueId{s.v}) * 8)));
+    for (const auto& c : p.consts) fill(c.tile, cf(c.c));
+    for (const auto& u : p.inv_unary) {
+      // unary_value of the invariant, as the interpreter computes it.
+      const Value x =
+          inv.count(u.x) ? inv[u.x] : b().load(Type::F64, tile_addr(u.x));
+      const PureUnary f = pure_unary((uint16_t)u.u, u.aux);
+      Value y;
+      if (f) {
+        y = b().call((const void*)f, Sig{Type::F64, {Type::F64}}, {x});
+      } else {
+        const Value dst = tile_addr(u.tile);
+        const Value rc = b().call(
+            (const void*)&h_unary,
+            Sig{Type::I32,
+                {Type::I64, Type::I32, Type::I32, Type::F64, Type::I64}},
+            {e.F_, e.ci32((int32_t)u.u), e.ci32((int32_t)u.aux), x, dst});
+        const mj::Block ok = e.block();
+        b().br_cond(rc, e.fail_blk_, {}, ok, {});
+        b().set_block(ok);
+        y = b().load(Type::F64, dst);
+      }
+      fill(u.tile, y);
+    }
+    for (int32_t t : p.lp_tiles) fill(t, b().add(cf(0.0), lp_adj));
+    // Hoisted instructions: once over the whole tile.
+    for (size_t k = 0; k < p.hoisted.size(); ++k) {
+      const Instr& I = p.hoisted[k];
+      if (inline_ok(I))
+        fused_hoisted(I);
+      else
+        call_instr(I, ci(blk::kTile), false);
+    }
+  }
+  void fused_hoisted(const Instr& I) {
+    // Runs I alone over 64 lanes; it never fails.
+    const mj::Block fail = e.block({}, true);
+    Iter it;
+    it.fail = fail;
+    const mj::Block head = e.block({Type::I64}), body = e.block(),
+                    done = e.block();
+    b().br(head, {ci(0)});
+    b().set_block(head);
+    it.i = b().param(head, 0);
+    b().br_cond(b().cmp(Cond::Lt, it.i, ci(blk::kTile)), body, {}, done, {});
+    b().set_block(body);
+    lane_instr(it, I);
+    for (int32_t t : it.wrote) b().store(it.cur[t], lane_addr(t, it.i));
+    b().br(head, {b().add(it.i, ci(W))});
+    b().set_block(fail);
+    b().br(e.fail_blk_, {});
+    b().set_block(done);
+  }
+
+  // run_tiles(s, n, true): the shadows' start, then each run.
+  void emit_tiles(Value s, Value n, mj::Block fail) {
+    if (iv_in_memory) {
+      // iv[l] = lo + s + l, for the calls that read it.
+      const Value base = b().i64_to_f64(b().add(lo_, s));
+      const mj::Block head = e.block({Type::I64}), body = e.block(),
+                      done = e.block();
+      b().br(head, {ci(0)});
+      b().set_block(head);
+      const Value i = b().param(head, 0);
+      b().br_cond(b().cmp(Cond::Lt, i, n), body, {}, done, {});
+      b().set_block(body);
+      const Value v =
+          b().add(b().splat(b().add(base, b().i64_to_f64(i))), lane_iota);
+      b().store(v, lane_addr(p.iv, i));
+      b().br(head, {b().add(i, ci(W))});
+      b().set_block(done);
+    }
+    for (int32_t k = 0; k < n_sh; ++k) {
+      if (p.shadow_fill[(size_t)k]) bcast_tile(p.shadow0 + k, -0.0, n);
+      if (p.shadow_partial[(size_t)k]) bcast_tile(mask0 + k, 0.0, n);
+    }
+    for (size_t r = 0; r < runs.size(); ++r) {
+      const Run& R = runs[r];
+      if (R.fused) {
+        fused_run(R.first, R.last, (int)r, s, n, fail, false);
+      } else {
+        for (size_t k = R.first; k < R.last; ++k)
+          call_instr(p.code[k], n, true);
+      }
+      if (!e.err_.empty()) return;
+    }
+  }
+  void bcast_tile(int32_t t, double x, Value n) {
+    const Value xv = vsplat(x);
+    const mj::Block head = e.block({Type::I64}), body = e.block(),
+                    done = e.block();
+    b().br(head, {ci(0)});
+    b().set_block(head);
+    const Value i = b().param(head, 0);
+    b().br_cond(b().cmp(Cond::Lt, i, n), body, {}, done, {});
+    b().set_block(body);
+    b().store(xv, lane_addr(t, i));
+    b().br(head, {b().add(i, ci(W))});
+    b().set_block(done);
+  }
+};
+
+bool Emitter::lower_block_for(OpId oi, const Op& op, int depth) {
+  const CachedBlockPlan& cp =
+      find_or_plan_block_loop(m_, fn_, oi, op, block_plans_);
+  if (!cp.eligible || !cp.prog.ok) return false;
+  if (op.n_out != 0 || m_.region(op.region_id(0)).args.size() != 1)
+    return false;
+  BlockGen g(*this, op, oi, depth, cp);
+  return g.emit();
+}
 
 }  // namespace cppjit
 }  // namespace ir
