@@ -1120,6 +1120,15 @@ class ReverseAd {
   bool plan_remat();
   bool has_reverse(OpId oi) const;
   void plan_fused_loops();
+  // Whether a loop's forward may add to the cell of v, an active value
+  // from outside the loop's body (see plan_fused_loops).
+  bool outer_cell_ok(ValueId v, OpId loop) const;
+  // Per value: its adjoint is the sweep's seed (plan_unit_seeds).
+  std::vector<uint8_t> unit_;
+  // plan_fused_loops' pre-order numbering of ops, and per cell class the
+  // region that holds all its values and the latest definition among them.
+  std::vector<uint32_t> enter_ord_, class_max_ord_;
+  std::vector<RegionId> class_owner_;
   void plan_saves();
   bool plan_rev(OpId oi);
   // Adjoints as values: a scalar that one straight-line region defines and
@@ -1172,6 +1181,9 @@ class ReverseAd {
     ReduceLoopShape shape;
     std::vector<ValueId> acc;  // per carry: its cell's value (comp: the pair's)
     RegionId tmpl;             // the forward block body
+    // The sums' adjoints are the seed: the forward pulls back each trip
+    // (plan_reduce_loops), and there is no reverse loop.
+    bool fused = false;
   };
   void plan_reduce_loops();
   void make_reduce_cells();
@@ -1919,42 +1931,62 @@ void ReverseAd::plan_versions() {
   });
 }
 
-// A kernel call whose scalar output's adjoint is the sweep's seed may take
-// its gradient in the forward (KernelSite::unit_seed, matrix_fns_impl.hpp).
-// That holds for an output whose one use is a TargetAdd, or a plain scalar Add
-// whose own output holds, in the region that defines it: a TargetAdd adds
-// the seed to the adjoint once, an Add passes it on unchanged, and a use in
-// another region could run more than once per definition. Each site gets
-// the mark only when every call of it qualifies. The kernel checks the
-// adjoint again and replays its tape when it is not exactly 1, so the mark
-// changes only where the gradient is computed, never its value.
+// A value whose adjoint is the sweep's seed (unit_): a scalar whose one use
+// is a TargetAdd, or a plain scalar Add or an If arm's Yield whose output
+// holds, in the region that defines it. A TargetAdd adds the seed to the
+// adjoint once, an Add passes it on unchanged, an If's output passes it to
+// the arm that ran, and a use in another region could run more than once
+// per definition. A kernel call whose output holds may take its gradient
+// in the forward (KernelSite::unit_seed, matrix_fns_impl.hpp); each site
+// gets the mark only when every call of it qualifies. The kernel checks
+// the adjoint again and replays its tape when it is not exactly 1, so the
+// mark changes only where the gradient is computed, never its value. A
+// reduction loop whose sums hold pulls back its trips in the forward
+// (plan_reduce_loops).
 void ReverseAd::plan_unit_seeds() {
   const Function& fn = m_.functions[fn_idx_];
-  if (opt_.multi_sweep || fn.role != FunctionRole::LogProb) return;
   const size_t nv = m_.types.size();
-  std::vector<uint8_t> result(nv, 0), unit(nv, 0);
+  unit_.assign(nv, 0);
+  if (opt_.multi_sweep || fn.role != FunctionRole::LogProb) return;
+  std::vector<uint8_t> result(nv, 0);
+  std::vector<uint8_t>& unit = unit_;
   for (ValueId r : fn.results) result[r.v] = 1;
   const auto scalar = [&](ValueId v) {
     return m_.type(v).elem == Elem::F64 && m_.type(v).size() == 1;
   };
   // Uses follow definitions in the pre-order, so walking it backwards
-  // settles an Add's output before the values that it adds.
-  for (size_t p = info_.ops.size(); p-- > 0;) {
-    const Op op = m_.op(info_.ops[p]);
-    if (op.n_out != 1) continue;
-    const ValueId y = m_.out(op);
-    if (!active(m_, y) || !scalar(y) || result[y.v] ||
-        info_.users[y.v].size() != 1)
-      continue;
-    const OpId user = info_.users[y.v][0].first;
-    if (info_.op_region[user.v] != info_.def_region[y.v]) continue;
-    const Op u = m_.op(user);
-    if (u.kind == OpKind::TargetAdd) {
-      unit[y.v] = u.n_in == 1;
-    } else if (u.kind == OpKind::Binary && (BinaryOp)u.sub == BinaryOp::Add &&
-               u.law == 0 && u.n_in == 2 && u.n_out == 1) {
-      const ValueId a = m_.in(u, 0), b = m_.in(u, 1);
-      unit[y.v] = a != b && scalar(a) && scalar(b) && unit[m_.out(u).v];
+  // settles an Add's output before the values that it adds. An If's
+  // outputs come before its arms, so the walk repeats until none changes.
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (size_t p = info_.ops.size(); p-- > 0;) {
+      const Op op = m_.op(info_.ops[p]);
+      for (int j = 0; j < op.n_out; ++j) {
+        const ValueId y = m_.out(op, j);
+        if (unit[y.v] || !active(m_, y) || !scalar(y) || result[y.v] ||
+            info_.users[y.v].size() != 1)
+          continue;
+        const OpId user = info_.users[y.v][0].first;
+        const RegionId ur = info_.op_region[user.v];
+        if (ur != info_.def_region[y.v]) continue;
+        const Op u = m_.op(user);
+        bool holds = false;
+        if (u.kind == OpKind::TargetAdd) {
+          holds = u.n_in == 1;
+        } else if (u.kind == OpKind::Binary &&
+                   (BinaryOp)u.sub == BinaryOp::Add && u.law == 0 &&
+                   u.n_in == 2 && u.n_out == 1) {
+          const ValueId a = m_.in(u, 0), b = m_.in(u, 1);
+          holds = a != b && scalar(a) && scalar(b) && unit[m_.out(u).v];
+        } else if (u.kind == OpKind::Yield) {
+          const OpId owner = info_.region_owner[ur.v];
+          const int k = info_.users[y.v][0].second;
+          if (owner.valid() && m_.op(owner).kind == OpKind::If &&
+              k < m_.op(owner).n_out)
+            holds = unit[m_.out(m_.op(owner), k).v];
+        }
+        if (holds) unit[y.v] = 1, changed = true;
+      }
     }
   }
   std::vector<uint32_t> calls(m_.sites.size(), 0), marked(m_.sites.size(), 0);
@@ -2577,8 +2609,9 @@ void ReverseAd::plan_fused_loops() {
   if (!opt_.joint || opt_.multi_sweep || fn.role != FunctionRole::LogProb)
     return;
 
-  std::vector<uint32_t> enter_ord(no, 0), exit_ord(no, 0);
-  std::vector<uint32_t> val_ord(nv, 0);
+  std::vector<uint32_t>& enter_ord = enter_ord_;
+  enter_ord.assign(no, 0);
+  std::vector<uint32_t> exit_ord(no, 0), val_ord(nv, 0);
   uint32_t tick = 1;
   std::function<void(RegionId)> number = [&](RegionId r) {
     for (ValueId a : m_.region(r).args) val_ord[a.v] = tick;
@@ -2606,8 +2639,10 @@ void ReverseAd::plan_fused_loops() {
     }
     return a;
   };
-  std::vector<RegionId> class_owner(nv);
-  std::vector<uint32_t> class_max_ord(nv, 0);
+  std::vector<RegionId>& class_owner = class_owner_;
+  std::vector<uint32_t>& class_max_ord = class_max_ord_;
+  class_owner.assign(nv, RegionId{});
+  class_max_ord.assign(nv, 0);
   for (size_t v = 0; v < nv; ++v) {
     if (!info_.def_region[v].valid() || !active(m_, ValueId{(uint32_t)v}) ||
         va_[v])
@@ -2653,15 +2688,7 @@ void ReverseAd::plan_fused_loops() {
               const ValueId v = m_.in(bop, k);
               if (!active(m_, v) || inside(info_.def_region[v.v], body))
                 continue;
-              if (va_[v.v]) {
-                ok = false;
-                return;
-              }
-              const uint32_t root = cell_class(v);
-              const RegionId owner = class_owner[root];
-              if (!owner.valid() ||
-                  (owner != fn.body && !fused_body_[owner.v]) ||
-                  class_max_ord[root] >= enter_ord[oi.v]) {
+              if (!outer_cell_ok(v, oi)) {
                 ok = false;
                 return;
               }
@@ -2700,6 +2727,23 @@ void ReverseAd::plan_fused_loops() {
     }
   };
   mark_rep(fn.body, false);
+}
+
+// The forward of a fused loop adds to the cells of the active values that
+// its body reads from outside. Such a cell must be the value's own (not an
+// adjoint as a value, va_), must not be zeroed again before the reverse
+// sweep reaches the value's definition (every value of its class sits in
+// the function's body, which zeroes nothing, or in a fused loop's body,
+// which zeroes its cells before each trip's forward), and no value of the
+// class may be defined at or after the loop (a later version would take
+// over the cell first).
+bool ReverseAd::outer_cell_ok(ValueId v, OpId loop) const {
+  if (va_[v.v]) return false;
+  const uint32_t root = cell_class(v);
+  const RegionId owner = class_owner_[root];
+  return owner.valid() &&
+         (owner == m_.functions[fn_idx_].body || fused_body_[owner.v]) &&
+         class_max_ord_[root] < enter_ord_[loop.v];
 }
 
 // Which values each looping region saves, and which in-place Inserts save
@@ -3060,6 +3104,47 @@ void ReverseAd::plan_reduce_loops() {
       continue;
     }
 
+    // When each sum's adjoint is the seed (unit_), each trip's term has
+    // the seed as its adjoint before the loop ends, and the forward pulls
+    // the trip back as it goes, as a fused loop does (plan_fused_loops).
+    // That needs a loop that runs at most once per sweep, whose terms are
+    // its own, and whose outer reads may take adjoints in the forward.
+    {
+      bool fuse = !info_.region_repeated[info_.op_region[oi.v].v];
+      bool seeded = false;
+      for (int k = 0; k < nc && fuse; ++k) {
+        const ReduceCarry& c = shape.carries[(size_t)k];
+        const ValueId o = m_.out(op, k);
+        if (c.kind == ReduceCarry::kMap) fuse = false;
+        if (c.kind == ReduceCarry::kOr || !active(m_, o)) continue;
+        fuse = fuse && unit_[o.v];
+        if (c.kind != ReduceCarry::kTwoSumComp && active(m_, c.term)) {
+          seeded = true;
+          fuse = fuse && inside(info_.def_region[c.term.v], body);
+        }
+      }
+      std::vector<ValueId> outer;
+      for (OpId boi : br.ops) {
+        if (!fuse || !seeded) break;
+        if (red[boi.v]) continue;
+        const Op x = m_.op(boi);
+        for (int k = 0; k < x.n_in && fuse; ++k) {
+          const ValueId v = m_.in(x, k);
+          if (!active(m_, v) || inside(info_.def_region[v.v], body)) continue;
+          fuse = outer_cell_ok(v, oi);
+          outer.push_back(v);
+        }
+      }
+      if (fuse && seeded) {
+        rl.fused = true;
+        for (ValueId v : outer) fused_outer_[v.v] = 1;
+        // AdjMode::Lp adds the seed to a cell.
+        for (const ReduceCarry& c : shape.carries)
+          if (c.kind != ReduceCarry::kOr && c.kind != ReduceCarry::kTwoSumComp)
+            va_[c.term.v] = 0;
+      }
+    }
+
     // Nothing in the body goes on the tape; the reverse reads what the
     // body reads from outside it, and the bounds.
     std::function<void(RegionId)> untape = [&](RegionId r) {
@@ -3149,10 +3234,65 @@ void ReverseAd::emit_reduce_forward(const ReduceLoop& rl, RegionId dst) {
   }
   const RegionId rr{(uint32_t)m_.regions.size()};
   m_.regions.emplace_back();
-  clone_into(rl.tmpl, rr);
-  b_.set_region(dst);
-  b_.emit(OpKind::For, 0, {m_.in(op, 0), m_.in(op, 1)}, {}, 0, kForBlock, 0, 1,
-          rr);
+  if (!rl.fused) {
+    clone_into(rl.tmpl, rr);
+    b_.set_region(dst);
+    b_.emit(OpKind::For, 0, {m_.in(op, 0), m_.in(op, 1)}, {}, 0, kForBlock, 0,
+            1, rr);
+  } else {
+    // Each trip adds its term to the sums, then pulls the term back with
+    // the seed, as gen_reduce_for's reverse loop would with the sums'
+    // adjoints.
+    const RegionId body = op.region_id(0);
+    clone_into(rl.tmpl, rr, /*emit_yield=*/false);
+    b_.set_region(rr);
+    std::vector<uint8_t> red(m_.num_ops(), 0);
+    for (OpId r : rl.shape.reduction_ops) red[r.v] = 1;
+    std::set<uint32_t> skip_cells;
+    for (OpId r : rl.shape.reduction_ops) {
+      const Op x = m_.op(r);
+      for (int k = 0; k < x.n_out; ++k)
+        if (active(m_, m_.out(x, k)))
+          skip_cells.insert(cell_class(m_.out(x, k)));
+    }
+    for (size_t k = 1; k < m_.region(body).args.size(); ++k)
+      if (active(m_, m_.region(body).args[k]))
+        skip_cells.insert(cell_class(m_.region(body).args[k]));
+    const std::vector<OpId> ops = m_.region(body).ops;
+    for (OpId boi : ops) {
+      const Op x = m_.op(boi);
+      for (int k = 0; k < x.n_out; ++k) adjv_.erase(m_.out(x, k).v);
+    }
+    loops_.push_back({body, static_trips(m_, info_.def_op, op), {}});
+    for (ValueId v : owned_[body.v])
+      if (!skip_cells.count(cell_class(v)))
+        b_.emit(OpKind::AdjZero, 0, {v}, {}, 0, 0, kEffect);
+    for (size_t k = 0; k < cs.size(); ++k)
+      if ((cs[k].kind == ReduceCarry::kTwoSumSum ||
+           cs[k].kind == ReduceCarry::kSum) &&
+          active(m_, m_.out(op, (int)k)) && active(m_, cs[k].term))
+        accum(AdjMode::Lp, {cs[k].term});
+    ValueMap none;
+    for (size_t k = ops.size(); k-- > 0;) {
+      if (red[ops[k].v]) continue;
+      if (rev_[ops[k].v]) gen_op(ops[k], none);
+      release_defs(ops[k]);
+    }
+    flush_all_recips();
+    settle_all();
+    b_.emit(OpKind::Yield, 0, {}, {});
+    const OpenLoop folds = loops_.back();
+    loops_.pop_back();
+    b_.set_region(dst);
+    b_.emit(OpKind::For, 0, {m_.in(op, 0), m_.in(op, 1)}, {}, 0,
+            block_safe_fused_body(m_, rr) ? kForBlock : 0, 0, 1, rr);
+    for (uint32_t c : folds.flush) {
+      const ValueId cell_v{members_[c].front()}, comp = comp_value_[c];
+      b_.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole,
+              {cell_v, adj_read(comp)}, {}, 0, 0, kEffect);
+      b_.emit(OpKind::AdjZero, 0, {comp}, {}, 0, 0, kEffect);
+    }
+  }
   for (size_t k = 0; k < cs.size(); ++k) {
     const ValueId out = m_.out(op, (int)k), acc = rl.acc[k];
     Type rt = m_.type(acc);
@@ -3191,6 +3331,12 @@ void ReverseAd::gen_reduce_for(const ReduceLoop& rl, ValueMap& map) {
   const Op op = m_.op(rl.oi);
   const RegionId body = op.region_id(0);
   const auto& cs = rl.shape.carries;
+  if (rl.fused) {
+    // The forward pulled back the trips; the sums' adjoints are the seed.
+    for (size_t k = 0; k < cs.size(); ++k)
+      if (active(m_, m_.out(op, (int)k))) release(m_.out(op, (int)k));
+    return;
+  }
   settle_all();
   // Each term's adjoint is its sum's, or its element's of a map.
   struct Seed {

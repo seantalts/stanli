@@ -17341,6 +17341,34 @@ model {
             std::to_string(lp),
         lp == 1e308);
   }
+  // 5. Case 3 with the logistic CDFs, whose terms have no bound and whose
+  //    TwoSum loops sit in the branches of their support tests: their
+  //    gradient moves into the forward loops (plan_reduce_loops), but each
+  //    sum still reaches the target whole. Two terms near -0.6e308 in each
+  //    give a wrapper of -Inf, so the target is -Inf, not 1e308 - 2.4e308.
+  {
+    std::string yl = "[";
+    for (int k = 0; k < 64; ++k)
+      yl += (k ? "," : "") + std::string(k < 2 ? "6e307" : "0.25");
+    yl += "]";
+    const double lp = model_lp("sink_twosum_logistic", R"(
+functions {
+  real wrap_lpdf(vector y, real mu) {
+    return logistic_lccdf(y | mu, 1) + logistic_lcdf(-y | mu, 1);
+  }
+}
+data { int N; vector[N] y; }
+parameters { real mu; real c; }
+model {
+  target += c;
+  target += wrap_lpdf(y | mu);
+}
+)",
+                               "{\"N\": 64, \"y\": " + yl + "}", {0.0, 1e308});
+    expect_true("sink twosum: logistic wrapper overflows to -Inf, got " +
+                    std::to_string(lp),
+                lp == -kInf);
+  }
 }
 #endif
 
@@ -17456,6 +17484,217 @@ void test_merge_check_loops() {
     expect_true("merge normal names Random variable[6], got " + o.error,
                 o.error.find("Random variable[6]") != std::string::npos);
   }
+}
+
+// A user-defined *_lpdf wrapper that returns the sum of two vectorized
+// stdlib densities, added to the target: each density inlines to a TwoSum
+// reduction loop inside the branch of its support test, and the adjoint of
+// that sum is the sweep's seed. Reverse mode then pulls each trip back in
+// the forward reduction loop, as it does for a loop with a TargetAdd,
+// rather than in a second loop that computes the trip again. The value,
+// the first error and the -inf outside the support stay those of the split
+// sweep; the gradient matches it, and the JIT matches the interpreter.
+// The near misses keep the second loop where the sum's adjoint is not the
+// seed: a scaled sum, a density that the target also adds alone, and
+// densities inside an outer loop that carries their sum.
+enum class FuseShape { kFused, kScaled, kTwice, kOuterLoop, kOuterRead };
+
+void check_reduce_loops_fuse_unit_seed(FuseShape shape, const char* name,
+                                       int want_fused) {
+  constexpr int n = 64;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  const std::string tag = std::string("fuse unit seed ") + name;
+  Prog p = build([&](Builder& b) {
+    const ValueId y0 = b.param(Type::vec(n), true, true);
+    const ValueId y1 = b.param(Type::vec(n), true, true);
+    const ValueId mu = b.param(Type::scalar(), true, true);
+    b.target_add(b.constant(42.0));
+    const ValueId loc = shape == FuseShape::kOuterRead
+                            ? b.binary(BinaryOp::Mul, mu, b.constant(1.5))
+                            : mu;
+    const auto density = [&](uint16_t opcode, ValueId y) {
+      KernelSite site;
+      if (!bind_kernel_site(opcode, DensityMode{7, false, false}.byte(),
+                            {n, 1, 1}, 1, {}, nullptr, &site))
+        throw std::logic_error("missing logistic density");
+      site.adjoint_mask = 3u;
+      const uint32_t sid = b.add_site(site);
+      return b.call_kernel(sid, {y, loc, b.constant(1.0)}, {Type::scalar()})[0];
+    };
+    if (shape == FuseShape::kOuterLoop) {
+      const auto out =
+          b.for_loop(b.constant_i32(0), b.constant_i32(1), {b.constant(0.0)},
+                     [&](ValueId, const std::vector<ValueId>& c) {
+                       const ValueId v = add(b, density(OP_LOGISTIC_LCCDF, y0),
+                                             density(OP_LOGISTIC_LCDF, y1));
+                       return std::vector<ValueId>{add(b, c[0], v)};
+                     });
+      b.target_add(out[0]);
+      return;
+    }
+    const ValueId lccdf = density(OP_LOGISTIC_LCCDF, y0);
+    const ValueId lcdf = density(OP_LOGISTIC_LCDF, y1);
+    const ValueId sum = add(b, lccdf, lcdf);
+    b.target_add(shape == FuseShape::kScaled
+                     ? b.binary(BinaryOp::Mul, sum, b.constant(2.0))
+                     : sum);
+    if (shape == FuseShape::kTwice) b.target_add(lccdf);
+  });
+  PassOptions opt;
+  expect_count(tag + " inlined", pass_inline_stdlib_densities(p.m, p.fn, opt),
+               2);
+  pass_merge_check_loops(p.m, p.fn);
+  pass_cse(p.m, p.fn, opt);
+  pass_dce_and_cleanup(p.m, p.fn);
+  int sums = 0;
+  std::function<void(RegionId)> count_sums = [&](RegionId r) {
+    for (OpId oi : p.m.region(r).ops) {
+      const ir::Op op = p.m.op(oi);
+      sums += op.kind == OpKind::For && op.n_out == 2;
+      for (int k = 0; k < op.n_regions; ++k) count_sums(op.region_id(k));
+    }
+  };
+  count_sums(p.m.functions[p.fn].body);
+  expect_count(tag + ": two TwoSum loops", sums, 2);
+
+  Module ms = p.m;
+  const AdResult ads = build_reverse_ad(ms, p.fn);
+  lower_to_core(ms);
+  Module mj = p.m;
+  AdOptions jo;
+  jo.joint = true;
+  const AdResult adj = build_reverse_ad(mj, p.fn, jo);
+  // A fused sum loop is a block loop that pulls back its trips (an
+  // AdjAccum of the seed), and it has no reverse loop. Outside the outer
+  // loop, each density keeps its check loop and its sum loop.
+  const RegionId fb = mj.functions[adj.fwdbwd_fn].body;
+  if (shape != FuseShape::kOuterLoop)
+    expect_count(tag + ": joint loops", count_in(mj, fb, OpKind::For, -1, true),
+                 count(p, OpKind::For) + 2 - want_fused);
+  lower_to_core(mj);
+  VerifyError err;
+  if (!verify_module(mj, IrStage::Core, &err, tag.c_str())) {
+    ++failures;
+    std::printf("FAIL %s verify: %s\n", tag.c_str(), err.message.c_str());
+    return;
+  }
+  // Each fused loop is one that every engine runs in blocks.
+  int lp_block_loops = 0;
+  std::function<void(RegionId)> find_lp = [&](RegionId r) {
+    for (OpId oi : mj.region(r).ops) {
+      const ir::Op op = mj.op(oi);
+      if (op.kind == OpKind::For && op.n_out == 0 &&
+          count_in(mj, op.region_id(0), OpKind::AdjAccum, (int)AdjMode::Lp,
+                   false) > 0)
+        lp_block_loops += (op.law & kForBlock) &&
+                          block_simd_eligible(mj, mj.functions[adj.fwdbwd_fn],
+                                              op.first_region);
+      for (int k = 0; k < op.n_regions; ++k) find_lp(op.region_id(k));
+    }
+  };
+  find_lp(fb);
+  expect_count(tag + ": block loops that pull back", lp_block_loops,
+               want_fused);
+
+  std::vector<double> valid(2 * (size_t)n + 1);
+  for (int k = 0; k < 2 * n; ++k) valid[(size_t)k] = 0.1 * (k % n) - 3.0;
+  valid[2 * (size_t)n] = 0.25;
+  auto with = [&](std::initializer_list<std::pair<int, double>> at) {
+    std::vector<double> x = valid;
+    for (const auto& [k, v] : at) x[(size_t)k] = v;
+    return x;
+  };
+  const std::vector<std::vector<double>> points = {
+      valid,
+      with({{2, inf}}),                 // lccdf outside its support: -inf
+      with({{n + 9, -inf}}),            // lcdf outside its support: -inf
+      with({{1, -inf}, {n + 4, inf}}),  // inside both supports
+      with({{5, nan}, {2, inf}}),       // the check rejects first
+      with({{2, inf}, {n + 3, nan}}),   // the second density rejects
+      with({{2 * n, inf}}),             // mu is checked after y
+  };
+  InterpRunner rs(ms, ads, p.fn);
+  InterpRunner rj(mj, adj, p.fn);
+  std::shared_ptr<const JitRunner> code;
+  if (jit_available()) {
+    JitPolicy pol;
+    pol.mode = JitMode::Force;
+    JitEntries e;
+    e.fwd = adj.fwdbwd_fn;
+    code = JitRunner::compile(mj, e, pol, tag.c_str());
+    expect_true(tag + ": JIT compiles", code && code->compiled());
+  }
+  InterpRunner rjit(mj, adj, p.fn);
+  if (code && code->compiled()) rjit.set_jit(code);
+  for (size_t i = 0; i < points.size(); ++i) {
+    const std::vector<double>& x = points[i];
+    const std::string at = tag + " point " + std::to_string(i);
+    struct Run {
+      bool threw = false;
+      std::string error;
+      double lp = 0.0;
+      std::vector<double> g;
+    };
+    const auto run = [&](const std::function<double(double*)>& f) {
+      Run r;
+      r.g.assign(x.size(), 0.0);
+      try {
+        r.lp = f(r.g.data());
+      } catch (const std::exception& e) {
+        r.threw = true;
+        r.error = e.what();
+      }
+      return r;
+    };
+    const Run split = run([&](double* g) {
+      const double lp = rs.forward(x.data());
+      rs.backward(g);
+      return lp;
+    });
+    const Run joint =
+        run([&](double* g) { return rj.gradient(x.data(), 1.0, g); });
+    const Run native =
+        run([&](double* g) { return rjit.gradient(x.data(), 1.0, g); });
+    expect_true(at + " throws alike",
+                joint.threw == split.threw && native.threw == split.threw);
+    expect_true(at + " error '" + joint.error + "' want '" + split.error + "'",
+                joint.error == split.error && native.error == split.error);
+    if (split.threw || joint.threw) continue;
+    expect_match(at + " lp", joint.lp, split.lp, 0.0);
+    expect_match(at + " jit lp", native.lp, joint.lp, 0.0);
+    for (size_t k = 0; k < x.size(); ++k) {
+      // mu's adjoint sums both densities' 128 trips in another order than
+      // the split sweep. Its terms have both signs, with sum |t| / |sum t|
+      // < 70 here, so two orders may differ by up to about
+      // 128 * 2^-53 * 70 < 1e-12 relative. Against a 50-digit reference
+      // (fused, points 0 and 3) the split sweep is 10 and 23 ulp off, the
+      // fused sweep 2 and 29, and the joint sweep with a reverse loop 13
+      // and 9.
+      expect_match(at + " grad[" + std::to_string(k) + "]", joint.g[k],
+                   split.g[k], k == 2 * (size_t)n ? 1e-12 : 0.0);
+      expect_match(at + " jit grad[" + std::to_string(k) + "]", native.g[k],
+                   joint.g[k], 0.0);
+    }
+  }
+  const std::vector<double> bad_y = points[4];
+  try {
+    std::vector<double> g(bad_y.size());
+    rj.gradient(bad_y.data(), 1.0, g.data());
+    expect_true(tag + " rejects", false);
+  } catch (const std::exception& e) {
+    expect_true(
+        tag + " names Random variable[6], got " + e.what(),
+        std::string(e.what()).find("Random variable[6]") != std::string::npos);
+  }
+}
+
+void test_reduce_loops_fuse_unit_seed() {
+  check_reduce_loops_fuse_unit_seed(FuseShape::kFused, "fused", 2);
+  check_reduce_loops_fuse_unit_seed(FuseShape::kOuterRead, "outer read", 2);
+  check_reduce_loops_fuse_unit_seed(FuseShape::kTwice, "twice", 1);
+  check_reduce_loops_fuse_unit_seed(FuseShape::kScaled, "scaled", 0);
+  check_reduce_loops_fuse_unit_seed(FuseShape::kOuterLoop, "outer loop", 0);
 }
 
 // pass_merge_check_loops with a checked op whose kMayThrow a proof cleared
@@ -17659,6 +17898,7 @@ int main() {
       {"merge_check_loops", test_merge_check_loops},
       {"merge_check_loops_keeps_proved_domains",
        test_merge_check_loops_keeps_proved_domains},
+      {"reduce_loops_fuse_unit_seed", test_reduce_loops_fuse_unit_seed},
 #ifdef STANLI_EMBED_STANC
       {"sink_target_add_twosum_keeps_nonfinite_class",
        test_sink_target_add_twosum_keeps_nonfinite_class},

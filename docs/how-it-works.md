@@ -398,6 +398,11 @@ as ODEs):
   directly with pullbacks with no tape traffic.
 - **Register-fused 64-lane `kForBlock` tiles** run primal and pullback together
   while values stay hot in registers and L1.
+- **Reduction loops** (a loop that adds one term per iteration into a sum, as
+  an inlined density does) also run primal and pullback in one loop when the
+  sum reaches `target` only through additions and branch results, so its
+  derivative is the log density's seed. Otherwise the reverse is a second
+  block loop that recomputes each iteration's term, with nothing on the tape.
 - **Automatic within-chain parallelism (`OP_PAR_FOR`):** `pass_outline_parfor_loops`
   ([`parfor_loop.cpp`](../runtime/src/parfor_loop.cpp)) outlines heavy
   independent `log_prob` loops at High-IR into `OP_PAR_FOR` chunks executed by
