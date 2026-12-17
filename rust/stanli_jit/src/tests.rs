@@ -4434,6 +4434,91 @@ fn folded_broadcast_scalar_rules_keep_the_cell_in_registers() {
     }
 }
 
+/// A broadcast scalar's cell is held in a register only when nothing else
+/// that the loop writes overlaps it or its compensation. Two layouts that
+/// share memory between a scalar cell and a vector cell must keep every
+/// addition: a vector cell that starts at the scalar's cell, and a vector
+/// cell that covers the scalar's compensation.
+#[test]
+fn held_cells_keep_the_additions_of_overlapping_cells() {
+    use crate::slr1_gen::{ternary, K_COMPENSATED};
+    const N: usize = 6;
+    let (av, bv) = (2.0, 3.0);
+    for compensated in [false, true] {
+        let mut data = vec![bv; N];
+        data.extend_from_slice(&[1.0; N]);
+        data.push(av);
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(N as i32, 0);
+        let s = b.arg(N as i32, N as u32);
+        let a = b.arg(1, 2 * N as u32);
+        let y = b.arg(N as i32, 0);
+        // The scalar's cell is adj[0] and the vector's adj[0..N) for the
+        // Ternary rule; for the folded Binary rule the scalar's compensation
+        // is adj[1] and the vector's cell adj[1..N+1).
+        let vec_at;
+        if compensated {
+            let comp_slot = b.scalar();
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::BINARY_RULE,
+                0,
+                &[a, x, a, x, y, s],
+                &[],
+                0,
+                0,
+                (bin::MUL as u32) | (1 << 16) | (1 << 17),
+            );
+            b.ops.last_mut().unwrap().flags |= K_COMPENSATED;
+            b.cells(fwd, &[a, comp_slot, x]);
+            b.functions[0].comp = vec![1, NONE, NONE];
+            vec_at = 1;
+            b.functions[0].cells[2] = vec_at as i64;
+            b.functions[0].n_adj = (N + 1) as i64;
+        } else {
+            let cc = b.arg(N as i32, 0);
+            b.emit(
+                op::ADJ_ACCUM,
+                adj::TERNARY_RULE,
+                0,
+                &[a, x, cc, a, x, cc, y, s],
+                &[],
+                0,
+                0,
+                (ternary::FMA as u32) | (1 << 16) | (1 << 17),
+            );
+            b.cells(fwd, &[a, x]);
+            vec_at = 0;
+            b.functions[0].cells[1] = vec_at as i64;
+            b.functions[0].n_adj = N as i64;
+        }
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        // Element by element, the scalar's term and then the vector's.
+        let mut want = vec![0.0; b.functions[0].n_adj as usize];
+        for _ in 0..N {
+            if compensated {
+                let (mut c, mut e) = (want[0], want[1]);
+                fold_add(&mut c, bv, &mut e);
+                (want[0], want[1]) = (c, e);
+            } else {
+                want[0] += bv;
+            }
+        }
+        for n in 0..N {
+            want[vec_at + n] += av;
+        }
+        for level in 0..=2 {
+            let j = jit(&slr, level);
+            let table = callouts();
+            let mut t = TestFrame::new(&b, b.functions[0].n_adj, data.clone(), &table);
+            assert_eq!(t.run(&j, 0), 0);
+            assert_eq!(t.adj, want, "compensated {compensated}, level {level}");
+        }
+    }
+}
+
 /// The same folds inside an outer loop, which promotes the scalar's cell,
 /// its compensation and its value, with a call (log) after the fold loop,
 /// as at the top level of a gradient between kernel calls. A promoted

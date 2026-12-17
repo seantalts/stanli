@@ -415,26 +415,15 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let (am, bm, sm) = (self.vm(a), self.vm(b), self.vm(seed));
                 let (cm, ym) = (self.vm(c), self.vm(self.m.input(o, 6)));
                 // A broadcast operand's cell takes an addition on every trip
-                // (as in `binary_rule`): hold it when no other active cell
-                // overlaps it.
-                let ext: Vec<i64> = (0..3).map(|k| self.len(self.m.input(o, k))).collect();
-                let held: Vec<Mem> = if ow {
+                // (as in `binary_rule`).
+                let held = if ow {
                     Vec::new()
                 } else {
-                    (0..3)
-                        .filter_map(|k| {
-                            let c = cells[k].filter(|_| [la, lb, lc][k] == 1)?;
-                            (0..3)
-                                .all(|j| {
-                                    j == k
-                                        || cells[j].is_none_or(|d| {
-                                            (d.sp, d.off) == (c.sp, c.off)
-                                                || Self::apart(c, 1, d, ext[j])
-                                        })
-                                })
-                                .then_some(c)
-                        })
-                        .collect()
+                    let lens = [la, lb, lc];
+                    let ext: Vec<(Option<Mem>, i64)> = (0..3)
+                        .map(|k| (cells[k], lens[k].max(self.len(self.m.input(o, k)))))
+                        .collect();
+                    self.holdable(&ext)
                 };
                 let reads = Self::bcast_reads(&[(am, la), (bm, lb), (cm, lc)], (ym, 0));
                 self.each_held(n, &held, &reads, &mut |l, i| {
@@ -952,16 +941,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         let ow = (o.flags & OP_FLAG_ADJ_OVERWRITE) != 0;
         let (am, bm, ym, sm) = (self.vm(a), self.vm(b), self.vm(y), self.vm(seed));
         // A broadcast operand's cell takes an addition on every trip.
-        let clear = |c: Mem, other: Option<Mem>, lo: i64| {
-            other.is_none_or(|d| (d.sp, d.off) == (c.sp, c.off) || Self::apart(c, 1, d, lo))
-        };
-        let held: Vec<Mem> = if ow {
+        let held = if ow {
             Vec::new()
         } else {
-            [(ca, la, cb, lb), (cb, lb, ca, la)]
-                .iter()
-                .filter_map(|&(c, l, d, ld)| c.filter(|&c| l == 1 && clear(c, d, ld)))
-                .collect()
+            self.holdable(&[(ca, la), (cb, lb)])
         };
         // The cells are adjoints and the operands values: apart.
         let reads = Self::bcast_reads(&[(am, la), (bm, lb)], (ym, 0));

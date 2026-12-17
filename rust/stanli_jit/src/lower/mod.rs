@@ -3816,14 +3816,43 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.count_loop(n, body)
     }
 
-    /// `each_held` without values that are only read.
+    /// `each_held` for a loop that adds only into the one-element `cells`,
+    /// without values that are only read.
     fn each_holding(
         &mut self,
         len: i64,
         cells: &[Mem],
         body: &mut Body<'_, 'a, 'b>,
     ) -> Result<(), Fail> {
-        self.each_held(len, cells, &[], body)
+        let cells: Vec<(Option<Mem>, i64)> = cells.iter().map(|&c| (Some(c), 1)).collect();
+        let held = self.holdable(&cells);
+        self.each_held(len, &held, &[], body)
+    }
+
+    /// The cells that a loop which adds into `cells` (`(cell, length of its
+    /// operand)`) may hold: each cell of a one-element operand, with the
+    /// compensation that a kCompensated op folds into, when no other memory
+    /// that the loop writes overlaps either. The loop writes each cell and
+    /// its compensation over the operand's length; a write of another
+    /// one-element operand to the same slot goes through the same variable.
+    fn holdable(&self, cells: &[(Option<Mem>, i64)]) -> Vec<Mem> {
+        let with_comp = |c: Mem| [Some(c), self.fold_comp(c)].into_iter().flatten();
+        let writes: Vec<(Mem, i64)> = cells
+            .iter()
+            .filter_map(|&(c, l)| c.map(|c| (c, l)))
+            .flat_map(|(c, l)| with_comp(c).map(move |m| (m, l)))
+            .collect();
+        let clear = |h: Mem| {
+            writes.iter().all(|&(w, l)| {
+                (l == 1 && (w.sp, w.off) == (h.sp, h.off)) || Self::apart(h, 1, w, l)
+            })
+        };
+        cells
+            .iter()
+            .filter_map(|&(c, l)| c.filter(|_| l == 1))
+            .filter(|&c| with_comp(c).all(clear))
+            .flat_map(with_comp)
+            .collect()
     }
 
     /// `each`, with the one-element `cells` (read and written on every
@@ -3841,10 +3870,10 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// read. The store keeps the copy where the loop ends: a copy that
     /// nothing uses before the next call may move past that call, and the
     /// loop's variable would then cross the call again. The additions keep
-    /// their order, so the result is the same bit for bit. A cell that a
-    /// kCompensated op folds into is held with its compensation (`fold_add`
-    /// goes through `ld_raw`/`st_raw`, which use the variables of held
-    /// slots).
+    /// their order, so the result is the same bit for bit. `holdable` picks
+    /// the cells, with the compensation of a cell that a kCompensated op
+    /// folds into (`fold_add` goes through `ld_raw`/`st_raw`, which use the
+    /// variables of held slots).
     ///
     /// A read is a value made before the loop (`fixed`), not a variable,
     /// which would become an argument of the loop's header block. For a
@@ -3872,11 +3901,6 @@ impl<'a, 'b> Lower<'a, 'b> {
         let mut held: Vec<Held> = Vec::new();
         let mut fixed = Vec::new();
         if len > UNROLL {
-            let cells: Vec<Mem> = cells
-                .iter()
-                .flat_map(|&c| [Some(c), self.fold_comp(c)])
-                .flatten()
-                .collect();
             let wanted = cells.iter().map(|&m| (m, true));
             let wanted = wanted.chain(reads.iter().map(|&m| (m, false)));
             for (m, write) in wanted.collect::<Vec<_>>() {
