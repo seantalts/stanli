@@ -14,7 +14,26 @@
 #include <stanli/optable.hpp>
 #include <stanli/quadrature.hpp>
 
-#include <stan/math.hpp>
+#include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/err/throw_domain_error.hpp>
+#include <stan/math/prim/fun/constants.hpp>
+#include <stan/math/prim/fun/is_inf.hpp>
+#include <stan/math/prim/fun/is_nan.hpp>
+#include <stan/math/prim/fun/value_of.hpp>
+#include <stan/math/prim/fun/value_of_rec.hpp>
+#include <stan/math/prim/functor/integrate_1d.hpp>
+#include <stan/math/prim/functor/integrate_1d_double_exponential.hpp>
+#include <stan/math/prim/functor/integrate_1d_gauss_kronrod.hpp>
+#include <stan/math/prim/functor/iter_tuple_nested.hpp>
+#include <stan/math/rev/core.hpp>
+#include <stan/math/rev/fun/is_inf.hpp>
+#include <stan/math/rev/fun/is_nan.hpp>
+#include <stan/math/rev/fun/value_of.hpp>
+#include <stan/math/rev/fun/value_of_rec.hpp>
+#include <stan/math/rev/functor/integrate_1d.hpp>
+#include <stan/math/rev/functor/integrate_1d_double_exponential.hpp>
+#include <stan/math/rev/functor/integrate_1d_gauss_kronrod.hpp>
+#include <stan/math/rev/meta.hpp>
 
 #include <algorithm>
 #include <cmath>

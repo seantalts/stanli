@@ -3,6 +3,9 @@
 // Split from library_fns.cpp; see library_fns_impl.hpp.
 #include "library_fns_impl.hpp"
 
+#include <stan/math/prim/fun/generalized_inverse.hpp>
+#include <stan/math/rev/fun/generalized_inverse.hpp>
+
 namespace stanli {
 namespace {
 

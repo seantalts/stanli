@@ -20,7 +20,10 @@
 // tests those copies in the loop condition. The loop updates only `err` and
 // `result`, so an integral that misses its tolerance on the first rule
 // subdivides until it reaches max_eval. Here the loop tests the running
-// error and value.
+// error and value. It also replaces a split box by its halves, where upstream
+// keeps the box with its value and error set to 0 and can later split it
+// again, and it stops once every box's error estimate is exactly 0 (see the
+// loop).
 #ifndef STANLI_KERNELS_WIENER_MATH_HPP
 #define STANLI_KERNELS_WIENER_MATH_HPP
 
@@ -49,8 +52,9 @@ struct CubatureStats {
 };
 
 // Stan Math's hcubature (see the top of this file) for double limits and
-// tolerances. Apart from the stopping test, the arithmetic is upstream's: a
-// call that converges on its first rule returns the same value.
+// tolerances. Apart from the stopping tests and the split boxes, the
+// arithmetic is upstream's: a call that converges on its first rule returns
+// the same value.
 template <typename F, typename ParsTuple>
 double hcubature(const F& integrand, const ParsTuple& pars, const int dim,
                  const Eigen::VectorXd& a, const Eigen::VectorXd& b,
@@ -110,6 +114,14 @@ double hcubature(const F& integrand, const ParsTuple& pars, const int dim,
          std::fabs(result) < stan::math::INFTY) {
     const auto err_idx = std::distance(
         err_vec.begin(), std::max_element(err_vec.begin(), err_vec.end()));
+    // Every box's error estimate is 0, so the error is 0 and meets any
+    // tolerance; only rounding in the running `err` kept the loop going.
+    // Splitting further would spend the rest of max_eval on exact boxes.
+    // max_element can pass over a NaN estimate, so a largest estimate of 0
+    // alone does not show that every estimate is 0.
+    if (err_vec[err_idx] == 0 && std::all_of(err_vec.begin(), err_vec.end(),
+                                             [](double e) { return e == 0; }))
+      break;
     const box_t& box = ms[err_idx];
     const double w = (box.b_[box.kdiv_] - box.a_[box.kdiv_]) / 2;
     Eigen::VectorXd ma = box.a_;
@@ -134,11 +146,14 @@ double hcubature(const F& integrand, const ParsTuple& pars, const int dim,
     box_t box2(box.a_, std::move(mb), result_2, kdivide_2);
     result += result_1 + result_2 - box.I_;
     err += err_1 + err_2 - err_vec[err_idx];
-    ms[err_idx].I_ = 0;
-    err_vec[err_idx] = 0;
-    ms.push_back(std::move(box1));
+    // Replace the split box by its halves. Upstream sets the box's value and
+    // error to 0 and keeps it. Once every error estimate is exactly 0 while
+    // rounding keeps `err` above a tolerance of 0, max_element then picks
+    // the zeroed box at index 0, the root, and its halves add its region a
+    // second time. `box` refers to ms[err_idx] and is not used after this.
+    ms[err_idx] = std::move(box1);
+    err_vec[err_idx] = err_1;
     ms.push_back(std::move(box2));
-    err_vec.push_back(err_1);
     err_vec.push_back(err_2);
     numevals += 2 * evals_per_box;
     boxes += 2;

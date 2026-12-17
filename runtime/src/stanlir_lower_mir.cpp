@@ -498,11 +498,14 @@ double program_work_ns(const StanLirProgram& p) {
 // partial sum. Arguments with `live` set are its live-ins, in order (their
 // Vals give only the shape); the others are known. Runs `passes` as the
 // whole-model program does.
+// `values_only`: no derivative leaves the call (it is inside a @vjp
+// primal or a @grad function's vg), so a @vjp function runs its primal
+// alone, as on the serial path.
 LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
                                const std::vector<Val>& args,
                                const std::vector<bool>& live,
                                const std::vector<bool>& vars, bool propto,
-                               const ModelPasses& passes);
+                               bool values_only, const ModelPasses& passes);
 
 // Does the expression print or draw random numbers, itself or in a function
 // it calls? A for loop's upper bound runs again before every iteration, as
@@ -931,6 +934,23 @@ class Lowerer {
                                    const std::vector<Val>& args,
                                    const std::vector<bool>& arg_var,
                                    bool propto, const Val* result = nullptr);
+  // The body of a user function that a higher-order call names (reduce_sum's
+  // partial sum, map_rect's job, a solver's callback, a standalone call),
+  // lowered as a direct call of it would be: a @vjp function takes its
+  // pullback and a @grad function its partials from vg (custom_vjp_call),
+  // with the same refusals, such as a @vjp in a solver callback. Calling
+  // function_body here instead would differentiate f's body and ignore the
+  // annotation. `result` is function_body's, for a plain f.
+  std::optional<Val> callee_body(const mir::FunDef& f,
+                                 const std::vector<Val>& args,
+                                 const std::vector<bool>& arg_var, bool propto,
+                                 const Val* result = nullptr) {
+    // No caller's formal expressions reach f here.
+    pending_formal_exprs_.clear();
+    if (std::optional<Val> out = custom_vjp_call(f, args, arg_var, propto))
+      return out;
+    return function_body(f, args, arg_var, propto, result);
+  }
   Binding* lookup(const std::string& name);
 
   // --- scopes and flags
@@ -1054,9 +1074,25 @@ class Lowerer {
                                      const std::vector<Val>& args,
                                      const std::vector<bool>& vars,
                                      bool propto);
+  // A call of a function with `@grad(vg)`: vg's body, inline and once.
+  // Its first result is f's value. With an active argument outside
+  // write_array, a CustomVjp carries that value, and the pullback scales
+  // the incoming adjoint by the partials that vg computed; otherwise the
+  // value alone. The partials that nothing reads go to grad_values_.
+  Val grad_call(const mir::FunDef& f, const std::string& vg_name,
+                const std::vector<Val>& args, const std::vector<bool>& vars);
   // How many @vjp primals and pullbacks enclose the lowering: a @vjp call
-  // inside one runs its primal alone.
+  // inside one runs its primal alone. A reduce_sum chunk program from which
+  // no derivative leaves starts at 1 (lower_reduce_chunk).
   int pullback_depth_ = 0;
+  // A solver callback whose solve needs no derivative (lower_callback's
+  // values_only): a user @vjp function runs its primal alone instead of
+  // being refused. Stdlib pullbacks stay, because the solver still
+  // differentiates the callback for its own Jacobians.
+  bool callback_values_only_ = false;
+  // The values and partials of the @grad calls lowered so far, for
+  // mark_unread_ops.
+  GradValues grad_values_;
   bool autodiff(const mir::Expr& e) const;
   // Whether any argument of the call is autodiff.
   bool any_autodiff(const mir::Expr& call) const;
@@ -1296,6 +1332,12 @@ class Lowerer {
   // Inside a runtime/stdlib function: fatal_error() there is Stan Math's
   // std::invalid_argument, and the stdlib intrinsics are defined.
   int stdlib_depth_ = 0;
+  // The propto bodies of @vectorize densities, by function and active
+  // arguments (user_density_propto_terms). Lowering keys loops on statement
+  // addresses, so each body lives as long as the Lowerer.
+  std::map<std::pair<const mir::FunDef*, uint32_t>,
+           std::unique_ptr<mir::FunDef>>
+      propto_user_bodies_;
   // Whether one more inlined call would recurse past kInlineDepthMax or
   // need more stack than this thread has (nesting_limit: each level holds
   // tens of kilobytes until its body is lowered).
@@ -1351,6 +1393,7 @@ class Lowerer {
     size_t rejects = 0, extent_versions = 0, value_set_log = 0;
     size_t reduce_sum_fallbacks = 0, reduce_sum_chunks = 0, param_vals = 0;
     size_t columns = 0, column_info = 0, ins = 0, rolled = 0;
+    size_t grad_values = 0, grad_partials = 0, grad_bodies = 0;
     RegionId reject_region;
     bool track_target = false, compensate_next_loop = false;
     bool roll_next_loop = false, iter_terms = false, prebinding = false;
@@ -2362,6 +2405,9 @@ Lowerer::LoopSnapshot Lowerer::take_snapshot() {
   at.column_info = column_info_.size();
   at.ins = ins_.size();
   at.rolled = rolled_.size();
+  at.grad_values = grad_values_.values.size();
+  at.grad_partials = grad_values_.partials.size();
+  at.grad_bodies = grad_values_.bodies.size();
   at.reject_region = reject_region_;
   at.track_target = track_target_;
   at.compensate_next_loop = compensate_next_loop_;
@@ -2421,6 +2467,9 @@ void Lowerer::restore_snapshot(const LoopSnapshot& at) {
   iter_terms_ = at.iter_terms;
   prebinding_ = at.prebinding;
   int_loops_.resize(at.int_loops);
+  grad_values_.values.resize(at.grad_values);
+  grad_values_.partials.resize(at.grad_partials);
+  grad_values_.bodies.resize(at.grad_bodies);
   seen_stmts_.resize(at.seen_stmts);
   for (size_t k = origin_log_.size(); k-- > at.origin_log;)
     origin_.erase(origin_log_[k]);
@@ -5113,7 +5162,7 @@ Val Lowerer::reduce_sum(const mir::Expr& e) {
   args[2] = known_scalar((double)n, true);
   check_inline_depth();
   const size_t first_op = m_.num_ops();
-  const std::optional<Val> out = function_body(f, args, vars, propto);
+  const std::optional<Val> out = callee_body(f, args, vars, propto);
   if (!out || !out->scalar() || out->is_int)
     refuse("reduce_sum: partial sum is not a real");
   // A serial compile of a call that has work enough for two chunks says
@@ -5252,8 +5301,8 @@ std::optional<Val> Lowerer::parallel_reduce_sum(const mir::Expr& e,
           {operand_of[k], k == 0 ? first * elem : 0, len, at, (bool)vars[k]});
       at += len;
     }
-    out.r =
-        lower_reduce_chunk(funs_, f, chunk_args, live, vars, propto, *passes_);
+    out.r = lower_reduce_chunk(funs_, f, chunk_args, live, vars, propto,
+                               pullback_depth_ > 0, *passes_);
     if (!out.r.ok) {
       why = out.r.why;
       return std::nullopt;
@@ -5411,7 +5460,7 @@ Val Lowerer::map_rect(const mir::Expr& e) {
                           ints.kv.begin() + (job + 1) * int_width);
     args.push_back(known_int_array(row, {int_width}));
     check_inline_depth();
-    const std::optional<Val> out = function_body(
+    const std::optional<Val> out = callee_body(
         f, args, {shared_var, jobs_var, false, false}, frame().propto);
     if (!out || out->kind != ViewKind::Vector)
       refuse("map_rect: callback result is not a vector");
@@ -7133,7 +7182,8 @@ std::optional<Val> Lowerer::stdlib_call(const mir::Expr& e,
   const bool any_var =
       std::any_of(vars.begin(), vars.end(), [](bool v) { return v; });
   std::optional<mir::FunDef> check_only;
-  if (propto && !any_var && !shape)
+  // A @grad function's checks are in vg, which its body only calls.
+  if (propto && !any_var && !shape && !f.grad_fn())
     check_only = mir::density_check_only_prefix(f);
   const mir::FunDef& target_f = check_only ? *check_only : f;
   std::optional<Val> out =
@@ -7292,9 +7342,22 @@ Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
   const bool any_var =
       std::any_of(vars.begin(), vars.end(), [](bool v) { return v; });
   std::optional<mir::FunDef> check_only;
-  if (stdlib_depth_ > 0 && propto && !any_var && !void_call)
+  if (stdlib_depth_ > 0 && propto && !any_var && !void_call && !f.grad_fn())
     check_only = mir::density_check_only_prefix(f);
-  const mir::FunDef& target_f = check_only ? *check_only : f;
+  // A @vectorize density with propto runs its body without the terms that
+  // read no autodiff argument, the same MIR rewrite that the interpreter
+  // runs (user_density_propto_terms); its checks still run.
+  const mir::FunDef* body_f = &f;
+  if (!check_only && propto && e.fn_propto && stdlib_depth_ == 0 &&
+      mir::propto_user_density(f) && vars.size() <= 32) {
+    uint32_t active = 0;
+    for (size_t k = 0; k < vars.size(); ++k)
+      if (vars[k]) active |= 1u << k;
+    auto& slot = propto_user_bodies_[{&f, active}];
+    if (!slot) slot = user_density_propto_terms(f, active);
+    body_f = slot.get();
+  }
+  const mir::FunDef& target_f = check_only ? *check_only : *body_f;
   std::optional<Val> out =
       check_only ? std::nullopt : custom_vjp_call(f, args, vars, propto);
   if (!out) {
@@ -7315,10 +7378,127 @@ Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
   return *out;
 }
 
+Val Lowerer::grad_call(const mir::FunDef& f, const std::string& vg_name,
+                       const std::vector<Val>& args,
+                       const std::vector<bool>& vars) {
+  // stanc3's rule: the arguments that are neither data nor integers take a
+  // partial, and vg returns the value and then one partial per such
+  // argument, in order.
+  std::vector<size_t> diff;
+  bool any_var = false;
+  for (size_t k = 0; k < f.arg_views.size(); ++k) {
+    if (f.arg_data_only[k] || f.arg_views[k].leaf == mir::UnsizedLeaf::Int)
+      continue;
+    diff.push_back(k);
+    any_var = any_var || vars[k];
+  }
+  const mir::FunDef* vg = nullptr;
+  for (const auto& [key, def] : *funs_) {
+    if (def->name != vg_name || def->arg_views.size() != f.arg_views.size())
+      continue;
+    bool same = true;
+    for (size_t k = 0; same && k < f.arg_views.size(); ++k)
+      same = def->arg_views[k].depth == f.arg_views[k].depth &&
+             def->arg_views[k].leaf == f.arg_views[k].leaf;
+    if (same) vg = def;
+  }
+  if (vg == nullptr || vg->results.size() != 1 + diff.size())
+    refuse(f.name + ": no definition of its @grad function " + vg_name +
+           " takes these argument types");
+  // The derivative leaves through the CustomVjp. write_array, a call inside
+  // a @vjp primal or pullback (pullback_depth_), and a call with no active
+  // argument need only the value. So does a user function in a solver
+  // callback, whose reverse sweeps then differentiate vg's value, as
+  // CmdStan does (a user @vjp is refused there).
+  const bool pullback =
+      any_var && !opts.in_write_array && pullback_depth_ == 0 &&
+      !(m_.functions[fn_].role == FunctionRole::Callback && stdlib_depth_ == 0);
+  struct Depth {
+    int& d;
+    bool on;
+    Depth(int& depth, bool active) : d(depth), on(active) {
+      if (on) ++d;
+    }
+    ~Depth() {
+      if (on) --d;
+    }
+  };
+  // vg's formals may have other names than f's.
+  std::map<std::string, mir::Expr> formal_exprs;
+  for (size_t k = 0; k < f.arg_names.size(); ++k) {
+    auto it = pending_formal_exprs_.find(f.arg_names[k]);
+    if (it != pending_formal_exprs_.end())
+      formal_exprs.emplace(vg->arg_names[k], std::move(it->second));
+  }
+  pending_formal_exprs_ = std::move(formal_exprs);
+  {
+    const Depth depth(pullback_depth_, pullback);
+    const uint32_t first = (uint32_t)m_.num_ops();
+    function_body(*vg, args, vars, false);
+    grad_values_.bodies.emplace_back(first, (uint32_t)m_.num_ops());
+  }
+  std::vector<Val> out = results_;
+  if (out.size() != 1 + diff.size())
+    refuse(vg_name + ", the @grad function of " + f.name +
+           ", returned no tuple");
+  if (out[0].is_int) refuse(f.name + ": @grad of an integer result");
+  const auto lowered = [](const Val& v) { return !v.known && v.v.valid(); };
+  if (lowered(out[0])) grad_values_.values.push_back(out[0].v);
+  for (size_t j = 1; j < out.size(); ++j)
+    if (lowered(out[j])) grad_values_.partials.push_back(out[j].v);
+  if (!pullback) return out[0];
+
+  // The CustomVjp takes only the active arguments, and its pullback
+  // captures only their partials. An inactive argument gets no adjoint, and
+  // the CustomVjp does not read it: an argument that nothing else reads is
+  // then unread, and its checks still run (mark_unread_ops).
+  const ValueId z = materialize(out[0]);
+  std::vector<ValueId> ins, partial;
+  for (size_t j = 0; j < diff.size(); ++j) {
+    if (!vars[diff[j]]) continue;
+    ValueId x = materialize(args[diff[j]]);
+    if (m_.type(x).elem != Elem::F64) x = b_.cast(CastOp::ToF64, x);
+    ins.push_back(x);
+    partial.push_back(materialize(out[1 + j]));
+  }
+  const RegionId parent = b_.current_region();
+  const RegionId pr{(uint32_t)m_.regions.size()};
+  m_.regions.emplace_back();
+  Type t = m_.type(z);
+  t.flags = 0;
+  const ValueId dy = b_.new_value(t);
+  m_.region(pr).args.push_back(dy);
+  b_.set_region(pr);
+  // Each adjoint is dy * p, except that dy = 0 gives 0 whatever p is (no
+  // NaN from 0 * inf): the gradient does not depend on whether the passes
+  // removed a call whose value nothing reads.
+  std::vector<ValueId> dx;
+  const ValueId zero = b_.constant(0.0);
+  for (const ValueId p : partial) {
+    const ValueId product = b_.binary(BinaryOp::Mul, dy, p);
+    const ValueId dy_zero = b_.cmp(CmpOp::Eq, dy, zero);
+    dx.push_back(b_.select(dy_zero, zero, product));
+  }
+  b_.emit(OpKind::Yield, 0, dx, {});
+  b_.set_region(parent);
+  const uint32_t n_active = (uint32_t)ins.size();
+  ins.push_back(z);
+  t.flags = kStaticVar;
+  const ValueId y = b_.new_value(t);
+  b_.emit(OpKind::CustomVjp, 0, ins, {y}, n_active, 0, 0, 1, pr);
+  Val v = out[0];
+  v.known = false;
+  v.kv.clear();
+  v.v = y;
+  return v;
+}
+
 std::optional<Val> Lowerer::custom_vjp_call(const mir::FunDef& f,
                                             const std::vector<Val>& args,
                                             const std::vector<bool>& vars,
                                             bool propto) {
+  if (const std::string* vg_name = f.grad_fn())
+    return grad_call(f, *vg_name, args, vars);
   const std::string* g_name = f.vjp_fn();
   // write_array and a pullback take no derivative, so the primal alone
   // serves; so does a primal that another primal calls, whose results no
@@ -7353,6 +7533,7 @@ std::optional<Val> Lowerer::custom_vjp_call(const mir::FunDef& f,
   // other call, and the callback's reverse sweeps run its pullback, so it
   // keeps Stan Math's derivative (test_stdlib_custom_vjp's ODE case).
   if (m_.functions[fn_].role == FunctionRole::Callback && stdlib_depth_ == 0) {
+    if (callback_values_only_) return std::nullopt;
     refuse("@vjp function '" + f.name +
            "' is not supported inside solver callbacks");
   }
@@ -7987,6 +8168,7 @@ class LowererCalls final : public RegionCalls {
   }
   [[noreturn]] void refuse(const std::string& why) override { L_.refuse(why); }
   bool unreachable() const override { return L_.unreachable(); }
+  bool values_only() const override { return L_.pullback_depth_ > 0; }
 
  private:
   Lowerer& L_;
@@ -9925,9 +10107,15 @@ Val callback_view(const mir::UnsizedView& view, int64_t len,
 
 enum class CallbackFamily { Ode, Dae, Algebra, Quadrature };
 
+// `values_only`: no derivative of the solve leaves it (write_array, data,
+// no active input, or inside a @vjp primal), so a user @vjp callback, or a
+// user @vjp function that it calls, runs its primal alone, and the solver
+// differentiates that as the C++ backend does. Otherwise custom_vjp_call
+// refuses it: a solver differentiates its callback itself and has no use
+// for a pullback. Nothing else changes: stdlib pullbacks stay either way.
 LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
                            const std::vector<CallbackArg>& args,
-                           CallbackFamily family) {
+                           CallbackFamily family, bool values_only) {
   const bool dae = family == CallbackFamily::Dae;
   const bool quadrature = family == CallbackFamily::Quadrature;
   const char* what = dae                                 ? "DAE residual"
@@ -9947,6 +10135,7 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
                      " has an unsupported logical view");
   auto m = std::make_shared<Module>();
   Lowerer L(*m, &funs);
+  L.callback_values_only_ = values_only;
   try {
     L.begin(FunctionRole::Callback);
     int64_t n_th = 0, n_xr = 0;
@@ -10051,7 +10240,7 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
           f.results[0].leaf == mir::UnsizedLeaf::Real)))
       shape = callback_view(f.results[0], n_y, nullptr);
     const std::optional<Val> out =
-        L.function_body(f, vals, vars, false, shape ? &*shape : nullptr);
+        L.callee_body(f, vals, vars, false, shape ? &*shape : nullptr);
     if (!out) refuse(std::string(what) + " returns no value");
     const int64_t n_out = out->scalar() ? 1 : out->len;
     const int64_t want = quadrature ? 1 : n_y;
@@ -10129,7 +10318,7 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
                                const std::vector<Val>& args,
                                const std::vector<bool>& live,
                                const std::vector<bool>& vars, bool propto,
-                               const ModelPasses& passes) {
+                               bool values_only, const ModelPasses& passes) {
   ModelPasses chunk_passes = passes;
   chunk_passes.after_stage = nullptr;
   // As lower_model: loops stay rolled, and a loop whose rolled body refuses
@@ -10147,6 +10336,7 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
     L.roll_first_ = true;
     L.unroll_loops_ = &unroll_loops;
     L.local_shapes = local_shapes;
+    L.pullback_depth_ = values_only ? 1 : 0;
     try {
       L.begin(FunctionRole::LogProb);
       L.frame().propto = propto;
@@ -10162,13 +10352,13 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
                              v.scalar() ? 1 : v.len, (bool)vars[k],
                              (bool)vars[k]});
       }
-      const std::optional<Val> out = L.function_body(f, vals, vars, propto);
+      const std::optional<Val> out = L.callee_body(f, vals, vars, propto);
       if (!out || !out->scalar() || out->is_int)
         refuse("reduce_sum: partial sum is not a real");
       if (has_op(*m, {OpKind::TargetAdd}))
         refuse("callback changes target/Jacobian state");
       L.builder().set_results({L.materialize(*out)});
-      mark_unread_ops(*m, L.fn_, false);
+      mark_unread_ops(*m, L.fn_, false, &L.grad_values_);
       run_model_pipeline(*m, L.fn_, chunk_passes, false, false);
       auto p = finish_program(m, L.fn_, true, false);
       p->kind = ProgramKind::Function;
@@ -10293,7 +10483,7 @@ LowerResult lower_model_once(
                      " ops");
     // Before any pass: the ops that nothing reads now are the model's own,
     // which Stan evaluates; a pass may later leave its own ops unread.
-    mark_unread_ops(*m, L.fn_, wa);
+    mark_unread_ops(*m, L.fn_, wa, &L.grad_values_);
     run_model_pipeline(*m, L.fn_, passes, wa, !wa);
     auto p = finish_program(m, L.fn_, !wa, false, true, !wa);
     if (wa) p->wa_fn = L.fn_;
@@ -10394,27 +10584,31 @@ LowerResult lower_mir_model(const std::vector<mir::Stmt>& body,
 }
 
 LowerResult compile_ode_callback(const mir::FunDef& f, const FunMap& funs,
-                                 int n_y,
-                                 const std::vector<CallbackArg>& args) {
-  return lower_callback(f, funs, n_y, args, CallbackFamily::Ode);
+                                 int n_y, const std::vector<CallbackArg>& args,
+                                 bool values_only) {
+  return lower_callback(f, funs, n_y, args, CallbackFamily::Ode, values_only);
 }
 
 LowerResult compile_dae_callback(const mir::FunDef& f, const FunMap& funs,
-                                 int n_y,
-                                 const std::vector<CallbackArg>& args) {
-  return lower_callback(f, funs, n_y, args, CallbackFamily::Dae);
+                                 int n_y, const std::vector<CallbackArg>& args,
+                                 bool values_only) {
+  return lower_callback(f, funs, n_y, args, CallbackFamily::Dae, values_only);
 }
 
 LowerResult compile_algebra_callback(const mir::FunDef& f_with_time,
                                      const FunMap& funs, int n_x,
-                                     const std::vector<CallbackArg>& args) {
-  return lower_callback(f_with_time, funs, n_x, args, CallbackFamily::Algebra);
+                                     const std::vector<CallbackArg>& args,
+                                     bool values_only) {
+  return lower_callback(f_with_time, funs, n_x, args, CallbackFamily::Algebra,
+                        values_only);
 }
 
 LowerResult compile_quadrature_callback(const mir::FunDef& f,
                                         const FunMap& funs,
-                                        const std::vector<CallbackArg>& args) {
-  return lower_callback(f, funs, 1, args, CallbackFamily::Quadrature);
+                                        const std::vector<CallbackArg>& args,
+                                        bool values_only) {
+  return lower_callback(f, funs, 1, args, CallbackFamily::Quadrature,
+                        values_only);
 }
 
 std::shared_ptr<StanLirProgram> make_program(std::shared_ptr<Module> m,
@@ -10468,7 +10662,7 @@ LowerResult compile_standalone_function(const mir::FunDef& f,
       }
       vals.push_back(v);
     }
-    const std::optional<Val> out = L.function_body(f, vals, vars, false);
+    const std::optional<Val> out = L.callee_body(f, vals, vars, false);
     if (!out) refuse("standalone function returns no value");
     b.set_results({L.as_real(*out)});
     auto p = finish_program(m, L.fn_, false, false);

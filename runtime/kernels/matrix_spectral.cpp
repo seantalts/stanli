@@ -2,6 +2,10 @@
 // see matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
 
+#include <stan/math/prim/fun/eigenvalues_sym.hpp>
+#include <stan/math/prim/fun/matrix_exp.hpp>
+#include <stan/math/rev/fun/eigenvalues_sym.hpp>
+
 namespace stanli {
 namespace {
 

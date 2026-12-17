@@ -11,7 +11,15 @@
 #include <stanli/packet_unary.hpp>
 #include <stanli/pairwise_sum.hpp>
 
-#include <stan/math/prim.hpp>
+#include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/fun/inv_logit.hpp>
+#include <stan/math/prim/fun/log1m.hpp>
+#include <stan/math/prim/fun/logit.hpp>
+#include <stan/math/rev/core.hpp>
+#include <stan/math/rev/fun/inv_logit.hpp>
+#include <stan/math/rev/fun/log1m.hpp>
+#include <stan/math/rev/fun/logit.hpp>
+#include <stan/math/rev/meta.hpp>
 
 #include <algorithm>
 #include <cmath>

@@ -5,10 +5,15 @@
 
 #include "checked_size.hpp"
 
-// prim only: no direction here needs a derivative, and the per-header
-// constraint includes do not pull in enough of the library to compile on
-// their own.
-#include <stan/math/prim.hpp>
+// prim only: no direction here needs a derivative.
+#include <stan/math/prim/fun/Eigen.hpp>
+// Some Stan Math headers below call these without including them.
+#include <stan/math/prim/fun/eval.hpp>
+
+#include <stan/math/prim/constraint/lb_free.hpp>
+#include <stan/math/prim/constraint/lub_free.hpp>
+#include <stan/math/prim/constraint/offset_multiplier_free.hpp>
+#include <stan/math/prim/constraint/ub_free.hpp>
 
 #include <Eigen/Dense>
 

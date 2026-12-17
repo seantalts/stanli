@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -134,6 +135,15 @@ const StdlibDensity* stdlib_density(std::string_view name);
 // with DropIfDisjoint). Built on first use for each mask.
 const mir::FunDef& stdlib_density_propto_terms(const StdlibDensity& d,
                                                uint32_t active);
+// The same for a @vectorize user density `f` (mir::propto_user_density):
+// the body that both the lowering and the MIR interpreter run for a propto
+// call of it. Only a body whose early returns all return a non-finite
+// constant (support guards) loses terms; a term's dependence on the
+// arguments includes the conditions and loops that decide it. A dropped
+// term that may throw is still evaluated, into a local, before its
+// statement. Otherwise `f` whole.
+std::unique_ptr<mir::FunDef> user_density_propto_terms(const mir::FunDef& f,
+                                                       uint32_t active);
 // Every scalar density that runtime/stdlib defines, in opcode order.
 std::vector<const StdlibDensity*> stdlib_densities();
 

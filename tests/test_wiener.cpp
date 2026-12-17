@@ -54,6 +54,20 @@ struct Bilinear {
   }
 };
 
+// lo for x_0 <= c, hi above. With c = k / 64 every box ends exact after a few
+// splits, so every error estimate is exactly 0.
+struct Step {
+  template <typename X>
+  double operator()(const X& x, double c, double lo, double hi) const {
+    double x0;
+    if constexpr (std::is_arithmetic_v<std::decay_t<X>>)
+      x0 = x;
+    else
+      x0 = x[0];
+    return x0 > c ? hi : lo;
+  }
+};
+
 template <typename F>
 static double upstream_hcubature(const F& f, int dim, double rel,
                                  int64_t* evals, int max_eval = 6000) {
@@ -114,6 +128,45 @@ static void test_hcubature() {
                  &capped);
     expect_true("hcubature honours max_eval" + d,
                 capped.capped == 1 && capped.evaluations <= 600 + 2 * per_box);
+  }
+}
+
+// Steps whose boxes all end with an error estimate of exactly 0, while
+// rounding leaves the running error a little above a tolerance of 0. The loop
+// then splits a box with error 0 again. A copy that zeroed split boxes and
+// kept them in the list picked the zeroed root box (index 0) and added its
+// region a second time: the 2-D step at c = 0.109375 gave 26.70.
+static void test_hcubature_exact_boxes() {
+  struct Case {
+    int dim;
+    double c, lo, rel;
+  };
+  const Case cases[] = {
+      {2, 0.109375, 0.0, 0.0},  // abs = rel = 0
+      {2, 0.46875, 0.0, 0.0},
+      {2, 0.265625, -(1 - 0.265625) / 0.265625, 1e-6},  // integral 0
+      // Which signed steps go wrong depends on rounding. The tests build with
+      // -ffp-contract=off, and there this one did (0.140625 did with FMA).
+      {1, 0.796875, -(1 - 0.796875) / 0.796875, 1e-6},
+  };
+  for (const Case& k : cases) {
+    const Eigen::VectorXd a = Eigen::VectorXd::Zero(k.dim);
+    const Eigen::VectorXd b = Eigen::VectorXd::Ones(k.dim);
+    const double exact = k.lo * k.c + (1 - k.c);
+    w::CubatureStats stats;
+    const double got = w::hcubature(Step{}, std::make_tuple(k.c, k.lo, 1.0),
+                                    k.dim, a, b, 6000, 0.0, k.rel, &stats);
+    char name[96];
+    std::snprintf(name, sizeof name, "hcubature step dim %d c %g rel %g", k.dim,
+                  k.c, k.rel);
+    expect_true(name, std::fabs(got - exact) <= 1e-12);
+    if (std::fabs(got - exact) > 1e-12)
+      std::printf("  %s: got %.17g, exact %.17g\n", name, got, exact);
+    // Once every estimate is 0 the loop stops, instead of splitting exact
+    // boxes until max_eval.
+    expect_true(std::string(name) + " stops early",
+                stats.capped == 0 && stats.evaluations < 1000);
+    std::printf("%s: %lld evaluations\n", name, (long long)stats.evaluations);
   }
 }
 
@@ -789,6 +842,7 @@ static void test_full_kernel() {
 
 int main() {
   test_hcubature();
+  test_hcubature_exact_boxes();
   test_classic_series();
   test_full_lane();
   test_full_lane_small_variability();

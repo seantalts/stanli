@@ -19,7 +19,74 @@
 
 // Included after <stanli/recorder.hpp> so rvar overloads (e.g. value_of_rec)
 // are visible to two-phase lookup inside Stan Math headers.
-#include <stan/math/prim.hpp>
+#include <stan/math/prim/fun/Eigen.hpp>
+// Some Stan Math headers below call these without including them.
+#include <stan/math/prim/fun/as_value_column_array_or_scalar.hpp>
+#include <stan/math/prim/fun/log1m_exp.hpp>
+#include <stan/math/prim/fun/prod.hpp>
+
+#include <stan/math/prim/err.hpp>
+#include <stan/math/prim/fun/beta.hpp>
+#include <stan/math/prim/fun/constants.hpp>
+#include <stan/math/prim/fun/digamma.hpp>
+#include <stan/math/prim/fun/gamma_q.hpp>
+#include <stan/math/prim/fun/grad_reg_inc_beta.hpp>
+#include <stan/math/prim/fun/inc_beta.hpp>
+#include <stan/math/prim/fun/inv.hpp>
+#include <stan/math/prim/fun/lgamma.hpp>
+#include <stan/math/prim/fun/log.hpp>
+#include <stan/math/prim/fun/max_size.hpp>
+#include <stan/math/prim/fun/pow.hpp>
+#include <stan/math/prim/fun/size_zero.hpp>
+#include <stan/math/prim/fun/value_of.hpp>
+#include <stan/math/prim/functor/partials_propagator.hpp>
+#include <stan/math/prim/meta.hpp>
+#include <stan/math/prim/prob/bernoulli_cdf.hpp>
+#include <stan/math/prim/prob/bernoulli_lccdf.hpp>
+#include <stan/math/prim/prob/bernoulli_lcdf.hpp>
+#include <stan/math/prim/prob/beta_binomial_cdf.hpp>
+#include <stan/math/prim/prob/beta_binomial_lccdf.hpp>
+#include <stan/math/prim/prob/beta_binomial_lcdf.hpp>
+#include <stan/math/prim/prob/beta_cdf.hpp>
+#include <stan/math/prim/prob/beta_neg_binomial_cdf.hpp>
+#include <stan/math/prim/prob/beta_neg_binomial_lccdf.hpp>
+#include <stan/math/prim/prob/beta_neg_binomial_lcdf.hpp>
+#include <stan/math/prim/prob/beta_proportion_lccdf.hpp>
+#include <stan/math/prim/prob/beta_proportion_lcdf.hpp>
+#include <stan/math/prim/prob/binomial_cdf.hpp>
+#include <stan/math/prim/prob/binomial_lccdf.hpp>
+#include <stan/math/prim/prob/binomial_lcdf.hpp>
+#include <stan/math/prim/prob/chi_square_cdf.hpp>
+#include <stan/math/prim/prob/chi_square_lccdf.hpp>
+#include <stan/math/prim/prob/chi_square_lcdf.hpp>
+#include <stan/math/prim/prob/gamma_cdf.hpp>
+#include <stan/math/prim/prob/gamma_lccdf.hpp>
+#include <stan/math/prim/prob/gamma_lcdf.hpp>
+#include <stan/math/prim/prob/inv_chi_square_cdf.hpp>
+#include <stan/math/prim/prob/inv_chi_square_lccdf.hpp>
+#include <stan/math/prim/prob/inv_chi_square_lcdf.hpp>
+#include <stan/math/prim/prob/inv_gamma_cdf.hpp>
+#include <stan/math/prim/prob/inv_gamma_lccdf.hpp>
+#include <stan/math/prim/prob/inv_gamma_lcdf.hpp>
+#include <stan/math/prim/prob/neg_binomial_2_cdf.hpp>
+#include <stan/math/prim/prob/neg_binomial_cdf.hpp>
+#include <stan/math/prim/prob/neg_binomial_lccdf.hpp>
+#include <stan/math/prim/prob/neg_binomial_lcdf.hpp>
+#include <stan/math/prim/prob/poisson_cdf.hpp>
+#include <stan/math/prim/prob/poisson_lccdf.hpp>
+#include <stan/math/prim/prob/poisson_lcdf.hpp>
+#include <stan/math/prim/prob/scaled_inv_chi_square_cdf.hpp>
+#include <stan/math/prim/prob/scaled_inv_chi_square_lccdf.hpp>
+#include <stan/math/prim/prob/scaled_inv_chi_square_lcdf.hpp>
+#include <stan/math/prim/prob/skew_normal_cdf.hpp>
+#include <stan/math/prim/prob/skew_normal_lccdf.hpp>
+#include <stan/math/prim/prob/skew_normal_lcdf.hpp>
+#include <stan/math/prim/prob/student_t_cdf.hpp>
+#include <stan/math/prim/prob/student_t_lccdf.hpp>
+#include <stan/math/prim/prob/student_t_lcdf.hpp>
+#include <stan/math/prim/prob/yule_simon_cdf.hpp>
+#include <stan/math/prim/prob/yule_simon_lccdf.hpp>
+#include <stan/math/prim/prob/yule_simon_lcdf.hpp>
 
 #include "inc_beta_grad.hpp"
 

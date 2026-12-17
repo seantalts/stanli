@@ -3,6 +3,34 @@
 // matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
 
+#include <stan/math/prim/fun/cos.hpp>
+#include <stan/math/prim/fun/exp.hpp>
+#include <stan/math/prim/fun/floor.hpp>
+#include <stan/math/prim/fun/log.hpp>
+#include <stan/math/prim/fun/log1m.hpp>
+#include <stan/math/prim/fun/modified_bessel_first_kind.hpp>
+#include <stan/math/prim/fun/sin.hpp>
+#include <stan/math/prim/fun/value_of_rec.hpp>
+#include <stan/math/prim/functor/operands_and_partials.hpp>
+#include <stan/math/prim/functor/partials_propagator.hpp>
+#include <stan/math/prim/prob/neg_binomial_2_lccdf.hpp>
+#include <stan/math/prim/prob/neg_binomial_2_lcdf.hpp>
+#include <stan/math/prim/prob/neg_binomial_lccdf.hpp>
+#include <stan/math/prim/prob/normal_cdf.hpp>
+#include <stan/math/prim/prob/von_mises_cdf.hpp>
+#include <stan/math/prim/prob/von_mises_lccdf.hpp>
+#include <stan/math/prim/prob/von_mises_lcdf.hpp>
+#include <stan/math/rev/fun/cos.hpp>
+#include <stan/math/rev/fun/exp.hpp>
+#include <stan/math/rev/fun/floor.hpp>
+#include <stan/math/rev/fun/log.hpp>
+#include <stan/math/rev/fun/log1m.hpp>
+#include <stan/math/rev/fun/modified_bessel_first_kind.hpp>
+#include <stan/math/rev/fun/sin.hpp>
+#include <stan/math/rev/fun/value_of_rec.hpp>
+#include <stan/math/rev/functor/operands_and_partials.hpp>
+#include <stan/math/rev/functor/partials_propagator.hpp>
+
 namespace stanli {
 namespace {
 

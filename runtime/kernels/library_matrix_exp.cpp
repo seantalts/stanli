@@ -5,6 +5,24 @@
 // Split from library_fns.cpp; see library_fns_impl.hpp.
 #include "library_fns_impl.hpp"
 
+#include <stan/math/prim/fun/cosh.hpp>
+#include <stan/math/prim/fun/exp.hpp>
+#include <stan/math/prim/fun/ldexp.hpp>
+#include <stan/math/prim/fun/matrix_exp_multiply.hpp>
+#include <stan/math/prim/fun/scale_matrix_exp_multiply.hpp>
+#include <stan/math/prim/fun/sinh.hpp>
+#include <stan/math/prim/fun/sqrt.hpp>
+#include <stan/math/prim/fun/square.hpp>
+#include <stan/math/prim/fun/value_of_rec.hpp>
+#include <stan/math/rev/fun/cosh.hpp>
+#include <stan/math/rev/fun/exp.hpp>
+#include <stan/math/rev/fun/ldexp.hpp>
+#include <stan/math/rev/fun/matrix_exp_multiply.hpp>
+#include <stan/math/rev/fun/sinh.hpp>
+#include <stan/math/rev/fun/sqrt.hpp>
+#include <stan/math/rev/fun/square.hpp>
+#include <stan/math/rev/fun/value_of_rec.hpp>
+
 namespace stanli {
 namespace {
 

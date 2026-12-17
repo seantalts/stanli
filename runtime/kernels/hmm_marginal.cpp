@@ -3,7 +3,17 @@
 #include <stanli/legacy.hpp>
 #include <stanli/optable.hpp>
 
-#include <stan/math.hpp>
+#include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/err/check_consistent_size.hpp>
+#include <stan/math/prim/err/check_nonzero_size.hpp>
+#include <stan/math/prim/err/hmm_check.hpp>
+#include <stan/math/prim/functor/operands_and_partials.hpp>
+#include <stan/math/prim/functor/partials_propagator.hpp>
+#include <stan/math/prim/prob/hmm_marginal.hpp>
+#include <stan/math/rev/core.hpp>
+#include <stan/math/rev/functor/operands_and_partials.hpp>
+#include <stan/math/rev/functor/partials_propagator.hpp>
+#include <stan/math/rev/meta.hpp>
 
 #include <algorithm>
 #include <cmath>

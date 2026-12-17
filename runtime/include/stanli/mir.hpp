@@ -855,12 +855,49 @@ struct FunDef {
   // their arguments: `@vjp(f_vjp)` is {"vjp", {"f_vjp"}}.
   std::vector<FunAnnotation> annotations;
   // The pullback that `@vjp(name)` names, or null without one.
-  const std::string* vjp_fn() const {
-    for (const FunAnnotation& a : annotations)
-      if (a.name == "vjp" && a.args.size() == 1) return &a.args[0];
+  const std::string* vjp_fn() const { return named_fn("vjp"); }
+  // The function that `@grad(name)` names, which returns f's value and its
+  // partial derivatives, or null without one.
+  const std::string* grad_fn() const { return named_fn("grad"); }
+
+ private:
+  // The one argument of the annotation `name`. Any other number of
+  // arguments is an error: stanc3 never writes one, and a form that the
+  // runtime does not know must not fall back to differentiating f's body.
+  const std::string* named_fn(std::string_view name) const {
+    for (const FunAnnotation& a : annotations) {
+      if (a.name != name) continue;
+      if (a.args.size() != 1)
+        throw std::runtime_error("function '" + this->name + "': @" +
+                                 std::string(name) +
+                                 " takes exactly one function name, found " +
+                                 std::to_string(a.args.size()) + " arguments");
+      return &a.args[0];
+    }
     return nullptr;
   }
 };
+
+// A density (_lpdf or _lpmf) that `@vectorize` marks, without @vjp or
+// @grad. A call of one with propto (`~`, `_lupdf`, `_lupmf`) runs its body
+// without the top-level additive terms of its result that read no autodiff
+// argument, as Stan's own densities drop them; its checks still run. Both
+// engines run the same rewritten body (user_density_propto_terms in
+// Lowerer::user_call and MirInterp::udf_scope).
+inline bool propto_user_density(const FunDef& f) {
+  const auto ends_with = [&](std::string_view suffix) {
+    return f.name.size() >= suffix.size() &&
+           std::string_view(f.name).substr(f.name.size() - suffix.size()) ==
+               suffix;
+  };
+  if (!ends_with("_lpdf") && !ends_with("_lpmf")) return false;
+  bool vectorized = false;
+  for (const FunAnnotation& a : f.annotations) {
+    if (a.name == "vjp" || a.name == "grad") return false;
+    vectorized = vectorized || a.name == "vectorize";
+  }
+  return vectorized;
+}
 
 // A variable write_array emits: a parameter, transformed parameter or
 // generated quantity, with its constrained type.

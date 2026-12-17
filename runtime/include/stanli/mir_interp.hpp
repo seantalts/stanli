@@ -23,6 +23,7 @@
 #include <exception>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -218,6 +219,8 @@ class MirInterp {
   std::optional<CallTypes> call_types_;
   bool probe_ = false;
   mutable bool probe_failed_ = false;
+  // The pruned copy of a @vectorize density that this scope runs under propto.
+  std::shared_ptr<const mir::FunDef> own_fn_;
 };
 
 }  // namespace stanli

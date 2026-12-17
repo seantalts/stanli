@@ -18,6 +18,10 @@
 namespace stanli {
 namespace {
 
+// These solves run on data, when the model is prepared: no derivative
+// leaves them (lower_callback's values_only).
+constexpr bool kValuesOnly = true;
+
 using Entry = DataMap::Entry;
 using Eval = std::function<Entry(const mir::Expr&)>;
 
@@ -225,7 +229,7 @@ std::shared_ptr<OdeSpec> ode_spec(
     spec->args[2].is_int = true;
     spec->args[2].ints = spec->x_i;
     compile_callback_program(*spec, CallbackFamily::Ode, *spec->rhs(),
-                             (int)*states, spec->args);
+                             (int)*states, spec->args, kValuesOnly);
   } else {
     if (meta->with_tolerance) {
       spec->rtol = scalar_real(eval(e.args[4]), "ODE relative tolerance");
@@ -236,7 +240,7 @@ std::shared_ptr<OdeSpec> ode_spec(
     pack_data_callback(*spec, e.args, meta->callback_args_begin, e.args.size(),
                        eval);
     compile_callback_program(*spec, CallbackFamily::Ode, *spec->rhs(),
-                             (int)*states, spec->args);
+                             (int)*states, spec->args, kValuesOnly);
     in.push_back({spec->t0});
     in.push_back(spec->ts);
   }
@@ -285,7 +289,7 @@ bool evaluate_retained_higher_order(
       pack_data_callback(*spec, e.args, meta->callback_args_begin,
                          e.args.size(), eval);
       compile_callback_program(*spec, CallbackFamily::Ode, *spec->rhs(),
-                               (int)in[0].size(), spec->args);
+                               (int)in[0].size(), spec->args, kValuesOnly);
       const int64_t states = (int64_t)in[0].size();
       const int64_t times = (int64_t)in[2].size();
       *out = solution_invoke(OP_ODE_ADJOINT, SolverActivity{}.byte(),
@@ -323,7 +327,7 @@ bool evaluate_retained_higher_order(
                        eval);
     spec->parameter_count = 0;
     compile_callback_program(*spec, CallbackFamily::Quadrature,
-                             *spec->callback(), 1, spec->args);
+                             *spec->callback(), 1, spec->args, kValuesOnly);
     std::vector<std::vector<double>> in{
         {scalar_real(eval(e.args[1]), "quadrature lower bound")},
         {scalar_real(eval(e.args[2]), "quadrature upper bound")},
@@ -352,7 +356,7 @@ bool evaluate_retained_higher_order(
     pack_data_callback(*spec, e.args, meta->callback_args_begin, e.args.size(),
                        eval);
     compile_callback_program(*spec, CallbackFamily::Dae, *spec->residual(),
-                             (int)in[0].size(), spec->args);
+                             (int)in[0].size(), spec->args, kValuesOnly);
     const int64_t states = (int64_t)in[0].size();
     const int64_t times = (int64_t)spec->ts.size();
     *out = solution_invoke(OP_DAE, SolverActivity{}.byte(), std::move(in),
@@ -387,7 +391,7 @@ bool evaluate_retained_higher_order(
       args[2].is_int = true;
       args[2].ints = spec->x_i;
       compile_callback_program(*spec, CallbackFamily::Algebra, *spec->system(),
-                               (int)in[0].size(), args);
+                               (int)in[0].size(), args, kValuesOnly);
     } else {
       if (meta->with_tolerance) {
         spec->relative_tolerance =
@@ -401,7 +405,7 @@ bool evaluate_retained_higher_order(
       pack_data_callback(*spec, e.args, meta->callback_args_begin,
                          e.args.size(), eval);
       compile_callback_program(*spec, CallbackFamily::Algebra, *spec->system(),
-                               (int)in[0].size(), spec->args);
+                               (int)in[0].size(), spec->args, kValuesOnly);
     }
     const int64_t size = (int64_t)in[0].size();
     *out = invoke(OP_ALGEBRA_SOLVER, 0, std::move(in), size, {size}, spec);

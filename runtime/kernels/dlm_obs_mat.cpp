@@ -3,6 +3,8 @@
 // dlm_obs_impl.hpp.
 #include "dlm_obs_impl.hpp"
 
+#include <stan/math/prim/fun/constants.hpp>
+
 namespace stanli {
 namespace dlm {
 namespace {

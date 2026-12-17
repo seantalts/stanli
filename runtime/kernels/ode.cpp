@@ -30,7 +30,24 @@
 #include <stanli/ode.hpp>
 #include <stanli/optable.hpp>
 
-#include <stan/math.hpp>
+#include <stan/math/prim/fun/Eigen.hpp>
+// Some Stan Math headers below call these without including them.
+#include <stan/math/prim/fun/eval.hpp>
+
+#include <stan/math/prim/err/check_flag_sundials.hpp>
+#include <stan/math/prim/err/throw_domain_error.hpp>
+#include <stan/math/prim/fun/value_of_rec.hpp>
+#include <stan/math/prim/functor/ode_ckrk.hpp>
+#include <stan/math/prim/functor/ode_rk45.hpp>
+#include <stan/math/prim/functor/ode_store_sensitivities.hpp>
+#include <stan/math/rev/core.hpp>
+#include <stan/math/rev/fun/value_of_rec.hpp>
+#include <stan/math/rev/functor/cvodes_utils.hpp>
+#include <stan/math/rev/functor/jacobian.hpp>
+#include <stan/math/rev/functor/ode_adams.hpp>
+#include <stan/math/rev/functor/ode_bdf.hpp>
+#include <stan/math/rev/functor/ode_store_sensitivities.hpp>
+#include <stan/math/rev/meta.hpp>
 
 #include <algorithm>
 #include <boost/numeric/odeint.hpp>

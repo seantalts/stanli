@@ -18,7 +18,11 @@
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
 
-#include <stan/math.hpp>
+#include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/fun/trigamma.hpp>
+#include <stan/math/rev/core.hpp>
+#include <stan/math/rev/fun/trigamma.hpp>
+#include <stan/math/rev/meta.hpp>
 
 #include <vector>
 

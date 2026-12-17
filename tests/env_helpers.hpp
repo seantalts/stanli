@@ -6,6 +6,9 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
+#include <string>
+#include <vector>
 
 #ifdef _WIN32
 inline int test_setenv(const char* k, const char* v, int = 1) {
@@ -18,6 +21,37 @@ inline int test_setenv(const char* k, const char* v, int overwrite = 1) {
 }
 inline int test_unsetenv(const char* k) { return unsetenv(k); }
 #endif
+
+// Puts the variables that it names back as they were when it was made, so
+// that a case which switches the engine leaves the later cases on the
+// engine that ctest chose.
+class SavedEnv {
+ public:
+  explicit SavedEnv(std::initializer_list<const char*> names) {
+    for (const char* name : names) {
+      const char* value = std::getenv(name);
+      saved_.push_back({name, value != nullptr, value ? value : ""});
+    }
+  }
+  ~SavedEnv() {
+    for (const Saved& s : saved_) {
+      if (s.set)
+        test_setenv(s.name, s.value.c_str());
+      else
+        test_unsetenv(s.name);
+    }
+  }
+  SavedEnv(const SavedEnv&) = delete;
+  SavedEnv& operator=(const SavedEnv&) = delete;
+
+ private:
+  struct Saved {
+    const char* name;
+    bool set;
+    std::string value;
+  };
+  std::vector<Saved> saved_;
+};
 
 // A build with STANLI_DEBUG_SWITCHES=OFF ignores every STANLI_* switch, so a
 // case that sets one to force a path or read a diagnostic has nothing to

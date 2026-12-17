@@ -2,7 +2,27 @@
 #include <stanli/density_registry.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
-#include <stan/math.hpp>
+#include <stan/math/prim/fun/Eigen.hpp>
+// Some Stan Math headers below call these without including them.
+#include <stan/math/prim/fun/size_mvt.hpp>
+
+#include <stan/math/prim/fun/log1m.hpp>
+#include <stan/math/prim/fun/log1m_exp.hpp>
+#include <stan/math/prim/fun/log_mix.hpp>
+#include <stan/math/prim/fun/log_sum_exp.hpp>
+#include <stan/math/prim/fun/poisson_binomial_log_probs.hpp>
+#include <stan/math/prim/prob/poisson_binomial_cdf.hpp>
+#include <stan/math/prim/prob/poisson_binomial_lccdf.hpp>
+#include <stan/math/prim/prob/poisson_binomial_lcdf.hpp>
+#include <stan/math/prim/prob/poisson_binomial_lpmf.hpp>
+#include <stan/math/prim/prob/student_t_qf.hpp>
+#include <stan/math/rev/core.hpp>
+#include <stan/math/rev/fun/log1m.hpp>
+#include <stan/math/rev/fun/log1m_exp.hpp>
+#include <stan/math/rev/fun/log_mix.hpp>
+#include <stan/math/rev/fun/log_sum_exp.hpp>
+#include <stan/math/rev/meta.hpp>
+#include <stan/math/rev/prob/student_t_qf.hpp>
 
 #include <vector>
 

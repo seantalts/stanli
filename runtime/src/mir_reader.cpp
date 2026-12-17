@@ -809,9 +809,10 @@ void unmangle(Program& prog) {
     unmangle(f.name);
     for (std::string& arg : f.arg_names) unmangle(arg);
     for (Stmt& s : f.body) unmangle(s);
-    // @vjp(g) names a function, which keeps the name its definition has.
+    // @vjp(g) and @grad(vg) name a function, which keeps the name its
+    // definition has.
     for (FunAnnotation& a : f.annotations)
-      if (a.name == "vjp")
+      if (a.name == "vjp" || a.name == "grad")
         for (std::string& arg : a.args) unmangle(arg);
   }
   for (OutputVar& var : prog.output_vars) {
@@ -918,6 +919,7 @@ void validate_returns(const Stmt& s, const FunDef& f) {
 void detail::finalize_program(Program& prog) {
   strip_eval(prog);
   unmangle(prog);
+  expand_vectorized_calls(prog);
   resolve_overloads(prog);
   finish_multi_assigns(prog);
   record_tuple_reads(prog);

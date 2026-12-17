@@ -2,6 +2,22 @@
 // matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
 
+#include <stan/math/prim/fun/elt_multiply.hpp>
+#include <stan/math/prim/fun/gp_exp_quad_cov.hpp>
+#include <stan/math/prim/fun/gp_exponential_cov.hpp>
+#include <stan/math/prim/fun/gp_matern32_cov.hpp>
+#include <stan/math/prim/fun/gp_matern52_cov.hpp>
+#include <stan/math/prim/fun/gp_periodic_cov.hpp>
+#include <stan/math/prim/fun/inv_square.hpp>
+#include <stan/math/prim/fun/sqrt.hpp>
+#include <stan/math/prim/fun/sum.hpp>
+#include <stan/math/rev/fun/elt_multiply.hpp>
+#include <stan/math/rev/fun/gp_exp_quad_cov.hpp>
+#include <stan/math/rev/fun/gp_periodic_cov.hpp>
+#include <stan/math/rev/fun/inv_square.hpp>
+#include <stan/math/rev/fun/sqrt.hpp>
+#include <stan/math/rev/fun/sum.hpp>
+
 namespace stanli {
 namespace {
 

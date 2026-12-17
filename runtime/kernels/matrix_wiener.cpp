@@ -1,6 +1,33 @@
 // wiener densities and CDFs on the nested tape, split from matrix_fns.cpp;
 // see matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
+
+// Some Stan Math headers below call these without including them.
+#include <stan/math/prim/prob/std_normal_lcdf.hpp>
+
+#include <stan/math/prim/fun/ceil.hpp>
+#include <stan/math/prim/fun/floor.hpp>
+#include <stan/math/prim/fun/log.hpp>
+#include <stan/math/prim/fun/sin.hpp>
+#include <stan/math/prim/fun/sqrt.hpp>
+#include <stan/math/prim/fun/square.hpp>
+#include <stan/math/prim/functor/operands_and_partials.hpp>
+#include <stan/math/prim/functor/partials_propagator.hpp>
+#include <stan/math/prim/prob/wiener4_lccdf_unnorm.hpp>
+#include <stan/math/prim/prob/wiener4_lcdf_unnorm.hpp>
+#include <stan/math/prim/prob/wiener5_lpdf.hpp>
+#include <stan/math/prim/prob/wiener_full_lccdf_unnorm.hpp>
+#include <stan/math/prim/prob/wiener_full_lcdf_unnorm.hpp>
+#include <stan/math/prim/prob/wiener_full_lpdf.hpp>
+#include <stan/math/prim/prob/wiener_lpdf.hpp>
+#include <stan/math/rev/fun/ceil.hpp>
+#include <stan/math/rev/fun/floor.hpp>
+#include <stan/math/rev/fun/log.hpp>
+#include <stan/math/rev/fun/sin.hpp>
+#include <stan/math/rev/fun/sqrt.hpp>
+#include <stan/math/rev/fun/square.hpp>
+#include <stan/math/rev/functor/operands_and_partials.hpp>
+#include <stan/math/rev/functor/partials_propagator.hpp>
 #include "wiener_math.hpp"
 
 namespace stanli {

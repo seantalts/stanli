@@ -7,7 +7,8 @@
 #include <stanli/kernel_types.hpp>
 #include <stanli/pairwise_sum.hpp>
 
-#include <stan/math/prim.hpp>
+#include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/fun/log_sum_exp.hpp>
 
 #include <cmath>
 #include <cstdint>

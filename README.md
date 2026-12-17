@@ -92,8 +92,8 @@ guides for full language examples.
 - **A standard library written in Stan:** over 100 distributions and helpers
   live as 115 readable `.stanfunctions` files in
   [runtime/stdlib/](runtime/stdlib/README.md), and two [language extensions](#stan-language-extensions)
-  (`@vjp` custom derivatives and `@latent` annotations) are available to your
-  models too.
+  (`@vjp` and `@grad` custom derivatives and `@latent` annotations) are
+  available to your models too.
 - **Generated quantities & Stan functions:** Every CSV column CmdStan writes
   in CmdStan order, plus calling pure Stan functions directly from Python or
   C++.
@@ -108,7 +108,7 @@ guides for full language examples.
 ## Stan language extensions
 
 stanli compiles models with its own fork of `stanc3` (pinned in
-[deps/pins.env](deps/pins.env)). The fork adds two features that released
+[deps/pins.env](deps/pins.env)). The fork adds features that released
 Stan (stanc3 2.40) does not have. A model that uses them compiles only with
 stanli, not with CmdStan.
 
@@ -146,11 +146,103 @@ stanli, not with CmdStan.
   stanli's own stdlib uses `@vjp` for derivatives that must stay accurate (see
   [runtime/stdlib/README.md](runtime/stdlib/README.md#vjp-means-a-hand-written-derivative)).
   You can also use it on your own functions, with some limits. `f` cannot end
-  in `_lp`, `_jacobian` or `_rng`. `g` must not print or raise an error. A
-  user `@vjp` function cannot be called inside an ODE or other solver
-  callback.
+  in `_lp`, `_jacobian` or `_rng`. `g` must not print or raise an error.
+  `reduce_sum`, `reduce_sum_static` and `map_rect` use `g` when you pass
+  them `f`. A user `@vjp` function cannot be an ODE or other solver
+  callback, or be called inside one, when the gradient needs the solve's
+  derivative. In generated quantities, or in a solve whose inputs are all
+  data, it is allowed, and the solver differentiates the body of `f`.
 
-These two are changes to the Stan language. Laplace whitening itself is not:
+- **Value and gradient in one pass with `@grad(vg)`:** for a function `f`
+  that returns `real`, declare `f` without a body and write one function
+  `vg` that returns `f`'s value and its partial derivatives together, as a
+  tuple. `vg` takes the arguments of `f`. Its tuple holds the value first,
+  then the partial derivative with respect to each argument that is neither
+  data nor an integer, in order; a `vector` argument gets a `vector` of
+  partials. Use it when the value and the derivatives share most of their
+  work, such as a series or a loop that runs until it converges: `@vjp`
+  would run that loop once for the value and again in the reverse pass.
+
+  ```stan
+  tuple(real, real, real) log_series_vg(real x, real y) {
+    real v = 0;
+    real dx = 0;
+    real dy = 0;
+    int k = 0;
+    real term = 1;
+    while (k < 100 && abs(term) > 1e-16) {
+      k += 1;
+      term = (x / y)^k / k;
+      v += term;
+      dx += term * k / x;
+      dy -= term * k / y;
+    }
+    return (v, dx, dy);
+  }
+  @grad(log_series_vg)
+  real log_series(real x, real y);
+  ```
+
+  The value of `f` is the first element of `vg`'s tuple. stanli computes the
+  partials only for the arguments that are parameters at a call, and none in
+  generated quantities, so the work for the others is removed, loops
+  included. When the adjoint that reaches `f` is 0, every argument's adjoint
+  is 0, even if a partial is infinite or NaN. `vg` runs as the forward pass,
+  so it may reject its arguments, but a check in work that computes only
+  partials that are not needed is removed with that work. `f` can be a density (`_lpdf`, `_lpmf`),
+  but it cannot end in `_lp`, `_jacobian` or `_rng`, and its arguments must
+  be `int`, `real`, `vector`, `row_vector`, `matrix` or arrays of them.
+  Inside a solver callback, the gradient comes from differentiating the
+  value that `vg` computes, as the fork's C++ backend does everywhere.
+
+- **Vectorized user functions with `@vectorize`:** put `@vectorize` above a
+  function that takes only `int` and `real` arguments and returns `real`, and
+  you can call it with containers, the way you call Stan's built-in
+  functions.
+
+  ```stan
+  @vectorize
+  real my_normal_lpdf(real y, real mu, real sigma) {
+    if (sigma <= 0) reject("sigma must be positive, found ", sigma);
+    return -0.5 * square((y - mu) / sigma) - log(sigma)
+           - 0.5 * log(2 * pi());
+  }
+  @vectorize
+  real softplus(real x) { return log1p_exp(x); }
+  ```
+
+  A density (a name that ends in `_lpdf`, `_lpmf`, `_lcdf` or `_lccdf`)
+  follows the rules of the built-in densities: each argument is a scalar
+  or a one-dimensional container (`vector`, `row_vector` or a
+  one-dimensional array), the containers must have the same size, and the
+  call returns the sum of the element calls. So `y ~ my_normal(mu, sigma)`
+  works with a `vector y`. Any other function follows the rules of `exp`
+  and `log`: every container argument must have the same type and size,
+  and the call returns a container of that shape with the function applied
+  to each element, so `softplus(x)` returns a `matrix` for a `matrix x`. A
+  size mismatch raises the error that Stan's built-ins raise. `@vectorize`
+  works with `@vjp` and `@grad`, which then give the derivative of each
+  element call.
+
+  stanli runs a vectorized call as one loop and does not unroll it, so a
+  model with a large `N` compiles as fast as one with a small `N`. A
+  statement `target += f_lpdf(...)` or `y ~ f(...)` becomes the loop that
+  you would write by hand, so it runs as fast as that loop. When you
+  call an `_lpdf` or `_lpmf` function with `~` or as `_lupdf`/`_lupmf`,
+  stanli drops the terms of its result that are constant, as Stan does for
+  its own densities. A term is dropped when it is added to the returned
+  value at the top level of the function, reads no parameter (directly or
+  through a condition or loop that decides its value), and comes after
+  the checks. The function may return early only by a support guard such
+  as `if (y < 0) return negative_infinity();`; with any other early
+  return, stanli keeps every term. A function call in a dropped term still
+  runs, so its error still rejects the draw; only its value is dropped,
+  even when that value is infinite or NaN, as in Stan. Other user
+  functions, and functions with `@vjp` or `@grad`, keep every term. CmdStan
+  cannot compile a model that calls a function with containers in this
+  way: the fork's C++ backend reports an error instead.
+
+These are changes to the Stan language. Laplace whitening itself is not:
 it is an extra algorithm in the stanli runtime, like the samplers and
 optimizers listed above, and you can also give it the latent parameters by
 name (`latent=`) without any annotation.

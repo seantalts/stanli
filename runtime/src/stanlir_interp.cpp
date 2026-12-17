@@ -14,6 +14,10 @@
 #include <stanli/stanlir_profile.hpp>
 #include <stanli/block_math.hpp>
 
+#include <stan/math/prim/fun/log_mix.hpp>
+#include <stan/math/prim/fun/max.hpp>
+#include <stan/math/prim/fun/min.hpp>
+
 #include <algorithm>
 #include <array>
 #include <atomic>

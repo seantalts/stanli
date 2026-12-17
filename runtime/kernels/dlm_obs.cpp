@@ -1,5 +1,24 @@
 #include "dlm_obs_impl.hpp"
 
+#include <stan/math/prim/err/check_pos_semidefinite.hpp>
+#include <stan/math/prim/fun/abs.hpp>
+#include <stan/math/prim/fun/dot_product.hpp>
+#include <stan/math/prim/fun/log.hpp>
+#include <stan/math/prim/fun/log_determinant_spd.hpp>
+#include <stan/math/prim/fun/quad_form_sym.hpp>
+#include <stan/math/prim/fun/square.hpp>
+#include <stan/math/prim/fun/trace_quad_form.hpp>
+#include <stan/math/prim/fun/value_of_rec.hpp>
+#include <stan/math/prim/prob/gaussian_dlm_obs_lpdf.hpp>
+#include <stan/math/rev/fun/abs.hpp>
+#include <stan/math/rev/fun/dot_product.hpp>
+#include <stan/math/rev/fun/log.hpp>
+#include <stan/math/rev/fun/log_determinant_spd.hpp>
+#include <stan/math/rev/fun/quad_form_sym.hpp>
+#include <stan/math/rev/fun/square.hpp>
+#include <stan/math/rev/fun/trace_quad_form.hpp>
+#include <stan/math/rev/fun/value_of_rec.hpp>
+
 namespace stanli {
 namespace dlm {
 namespace {

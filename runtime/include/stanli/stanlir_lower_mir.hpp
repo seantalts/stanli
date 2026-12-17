@@ -190,6 +190,11 @@ class RegionCalls {
   // Whether an error that the region always throws first precedes the
   // call: the call never runs, so it needs only a stand-in value.
   virtual bool unreachable() const = 0;
+  // Whether no derivative leaves the call even when an argument is active:
+  // it is inside a @vjp primal or pullback, or a @grad function's vg, whose
+  // own derivative replaces it. A solver callback then runs a @vjp
+  // function's primal alone (compile_ode_callback's values_only).
+  virtual bool values_only() const = 0;
 };
 
 // The live-in that holds a whole-model program's unconstrained parameters
@@ -364,24 +369,35 @@ LowerResult lower_mir_island(const mir::Stmt* s, const mir::Expr* e,
 // (data); integer arguments bind as compile-time constants unless is_param.
 using CallbackArg = RhsArg;
 
+// `values_only` says that no derivative of the solve leaves it
+// (write_array, data, no active input, or inside a @vjp primal). A user
+// @vjp callback, or a user @vjp function that the callback calls, then
+// runs its primal alone, which the solver differentiates as the C++ backend
+// does; otherwise it is refused, because a solver differentiates its
+// callback itself. Stdlib pullbacks in the callback stay either way.
+//
 // f(t, y, args...) -> vector[n_y]: inputs t, y, theta, x_r. The program is
 // multi-sweep: one forward, then a reverse sweep per output row.
 LowerResult compile_ode_callback(const mir::FunDef& f, const FunMap& funs,
-                                 int n_y, const std::vector<CallbackArg>& args);
+                                 int n_y, const std::vector<CallbackArg>& args,
+                                 bool values_only = false);
 // f(t, y, y', args...) -> vector[n_y]: inputs t, y, y', theta, x_r.
 LowerResult compile_dae_callback(const mir::FunDef& f, const FunMap& funs,
-                                 int n_y, const std::vector<CallbackArg>& args);
+                                 int n_y, const std::vector<CallbackArg>& args,
+                                 bool values_only = false);
 // f(x, args...) -> vector[n_x], called through the ODE convention on a
 // definition with a leading time formal (algebra.hpp's
 // with_leading_time). `f` must already have that formal.
 LowerResult compile_algebra_callback(const mir::FunDef& f_with_time,
                                      const FunMap& funs, int n_x,
-                                     const std::vector<CallbackArg>& args);
+                                     const std::vector<CallbackArg>& args,
+                                     bool values_only = false);
 // integrand(x, xc, args...) -> real: inputs x (as t), xc (as y, length 1),
 // theta, x_r.
 LowerResult compile_quadrature_callback(const mir::FunDef& f,
                                         const FunMap& funs,
-                                        const std::vector<CallbackArg>& args);
+                                        const std::vector<CallbackArg>& args,
+                                        bool values_only = false);
 
 // Wraps function `fn` of `m` as a program: runs reverse AD on it when
 // `gradient` is set, and otherwise only lays out its values. The caller

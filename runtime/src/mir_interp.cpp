@@ -14,7 +14,58 @@
 #include <stanli/stdlib_mir.hpp>
 #include <stanli/structured_check.hpp>
 
-#include <stan/math.hpp>
+#include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/err/check_greater_or_equal.hpp>
+#include <stan/math/prim/err/check_nonzero_size.hpp>
+#include <stan/math/prim/err/check_not_nan.hpp>
+#include <stan/math/prim/err/check_positive.hpp>
+#include <stan/math/prim/err/check_positive_finite.hpp>
+#include <stan/math/prim/err/validate_non_negative_index.hpp>
+#include <stan/math/prim/err/validate_positive_index.hpp>
+#include <stan/math/prim/err/validate_unit_vector_index.hpp>
+#include <stan/math/prim/fun/Phi.hpp>
+#include <stan/math/prim/fun/acosh.hpp>
+#include <stan/math/prim/fun/atanh.hpp>
+#include <stan/math/prim/fun/choose.hpp>
+#include <stan/math/prim/fun/csr_extract.hpp>
+#include <stan/math/prim/fun/csr_extract_u.hpp>
+#include <stan/math/prim/fun/csr_extract_v.hpp>
+#include <stan/math/prim/fun/csr_extract_w.hpp>
+#include <stan/math/prim/fun/digamma.hpp>
+#include <stan/math/prim/fun/dot_self.hpp>
+#include <stan/math/prim/fun/exp.hpp>
+#include <stan/math/prim/fun/expm1.hpp>
+#include <stan/math/prim/fun/fma.hpp>
+#include <stan/math/prim/fun/gp_exp_quad_cov.hpp>
+#include <stan/math/prim/fun/gp_exponential_cov.hpp>
+#include <stan/math/prim/fun/gp_matern32_cov.hpp>
+#include <stan/math/prim/fun/gp_matern52_cov.hpp>
+#include <stan/math/prim/fun/gp_periodic_cov.hpp>
+#include <stan/math/prim/fun/inv_Phi.hpp>
+#include <stan/math/prim/fun/inv_erfc.hpp>
+#include <stan/math/prim/fun/inv_logit.hpp>
+#include <stan/math/prim/fun/inv_sqrt.hpp>
+#include <stan/math/prim/fun/lambert_w.hpp>
+#include <stan/math/prim/fun/lgamma.hpp>
+#include <stan/math/prim/fun/log1m_exp.hpp>
+#include <stan/math/prim/fun/log1m_inv_logit.hpp>
+#include <stan/math/prim/fun/log2.hpp>
+#include <stan/math/prim/fun/log_inv_logit.hpp>
+#include <stan/math/prim/fun/log_mix.hpp>
+#include <stan/math/prim/fun/max.hpp>
+#include <stan/math/prim/fun/mdivide_left.hpp>
+#include <stan/math/prim/fun/mdivide_left_spd.hpp>
+#include <stan/math/prim/fun/mdivide_left_tri_low.hpp>
+#include <stan/math/prim/fun/mdivide_right.hpp>
+#include <stan/math/prim/fun/mdivide_right_spd.hpp>
+#include <stan/math/prim/fun/mdivide_right_tri_low.hpp>
+#include <stan/math/prim/fun/min.hpp>
+#include <stan/math/prim/fun/prod.hpp>
+#include <stan/math/prim/fun/size.hpp>
+#include <stan/math/prim/fun/sqrt.hpp>
+#include <stan/math/prim/fun/tgamma.hpp>
+#include <stan/math/prim/meta.hpp>
+#include <stan/math/prim/prob/std_normal_log_qf.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -2104,6 +2155,16 @@ MirInterp MirInterp::udf_scope(const mir::Expr& e, const mir::FunDef*& f) {
   std::vector<bool> types;
   for (const mir::Expr& arg : e.args) types.push_back(autodiff(arg));
   MirInterp sub = function_scope(propto_ctx_ && mir::inherits_propto(e));
+  // A @vectorize density with propto runs the body that Lowerer::user_call
+  // runs: without its terms that read no autodiff argument.
+  if (sub.propto_ctx_ && e.fn_propto && !stdlib_ &&
+      mir::propto_user_density(*f) && types.size() <= 32) {
+    uint32_t active = 0;
+    for (size_t k = 0; k < types.size(); ++k)
+      if (types[k]) active |= 1u << k;
+    sub.own_fn_ = user_density_propto_terms(*f, active);
+    f = sub.own_fn_.get();
+  }
   sub.bind_argument_types(*f, &types);
   for (size_t i = 0; i < e.args.size(); ++i)
     sub.env_[f->arg_names[i]] = eval(e.args[i]);

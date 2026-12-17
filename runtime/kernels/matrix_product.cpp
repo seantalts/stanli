@@ -3,6 +3,19 @@
 // matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
 
+#include <stan/math/prim/err/check_multiplicable.hpp>
+#include <stan/math/prim/err/check_square.hpp>
+#include <stan/math/prim/err/check_symmetric.hpp>
+#include <stan/math/prim/fun/crossprod.hpp>
+#include <stan/math/prim/fun/multiply_lower_tri_self_transpose.hpp>
+#include <stan/math/prim/fun/quad_form.hpp>
+#include <stan/math/prim/fun/quad_form_sym.hpp>
+#include <stan/math/prim/fun/tcrossprod.hpp>
+#include <stan/math/rev/fun/multiply_lower_tri_self_transpose.hpp>
+#include <stan/math/rev/fun/quad_form.hpp>
+#include <stan/math/rev/fun/quad_form_sym.hpp>
+#include <stan/math/rev/fun/tcrossprod.hpp>
+
 namespace stanli {
 namespace {
 

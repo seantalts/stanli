@@ -4514,12 +4514,31 @@ bool dce_root(const Op& op) {
   return (op_traits(op.kind).traits & (kTraitSideEffect | kTraitMayThrow)) != 0;
 }
 
+// How liveness treats a live control op's results.
+enum class ResultLiveness : uint8_t {
+  // Every operand of its Yields is live. dead_code needs this: dropping
+  // the ops that a live op's dead result yields would leave the Yield
+  // reading values that no op defines.
+  Whole,
+  // A live If makes live only the Yield operands of its live results.
+  // prune_carried takes this to find a loop's dead carried values when the
+  // loop body updates them inside an If, and removes the If's dead results
+  // before dead_code runs again.
+  PerIfResult,
+  // As PerIfResult, and a For or While makes live only the Yield operands
+  // of the carried values that its live results or its body need. An
+  // analysis only (mark_unread_ops): no pass drops ops by it.
+  PerResult,
+};
+
 // Live values of the ops in `ops` (pre-order, with nested ops), given
-// `live` on entry; marks live_op. A live control op makes every operand of
-// its Yields live. `root` says which ops are live whatever reads them.
+// `live` on entry; marks live_op. `root` says which ops are live whatever
+// reads them; `results` how a live control op's results make its Yield
+// operands live.
 void liveness(const Module& m, const vector<OpId>& ops,
               vector<uint8_t>& live_op, vector<uint8_t>& live_val,
-              bool (*root)(const Op&) = dce_root) {
+              bool (*root)(const Op&) = dce_root,
+              ResultLiveness results = ResultLiveness::Whole) {
   std::function<bool(const Op&)> nested_live = [&](const Op& op) {
     for (int k = 0; k < op.n_regions; ++k)
       for (OpId oi : m.region(op, k).ops)
@@ -4527,17 +4546,90 @@ void liveness(const Module& m, const vector<OpId>& ops,
     return false;
   };
   bool changed = true;
+  const auto mark = [&](ValueId v) {
+    if (live_val[v.v]) return;
+    live_val[v.v] = 1;
+    changed = true;
+  };
+  // The Yield operands of a live control op that results say are live.
+  // False when the op takes the Whole form.
+  const auto mark_per_result = [&](const Op& op) {
+    if (results == ResultLiveness::Whole) return false;
+    if (op.kind == OpKind::If) {
+      for (int r = 0; r < op.n_regions; ++r) {
+        const std::optional<Op> y = yield_of(m, m.region(op, r));
+        for (int k = 0; y && k < y->n_in && k < op.n_out; ++k)
+          if (live_val[m.out(op, k).v]) mark(m.in(*y, k));
+      }
+      return true;
+    }
+    if (results != ResultLiveness::PerResult ||
+        (op.law & (kForReverse | kLoopPushTrip)))
+      return false;
+    if (op.kind == OpKind::For && op.n_regions == 1) {
+      const Region& body = m.region(op, 0);
+      const std::optional<Op> y = yield_of(m, body);
+      const int n = op.n_out;
+      if (!y || y->n_in != n || (int)body.args.size() != n + 1 ||
+          op.n_in != n + 2)
+        return false;
+      mark(m.in(op, 0));
+      mark(m.in(op, 1));
+      for (int k = 0; k < n; ++k)
+        if (live_val[m.out(op, k).v] || live_val[body.args[(size_t)k + 1].v]) {
+          mark(m.in(*y, k));
+          mark(m.in(op, 2 + k));
+        }
+      return true;
+    }
+    if (op.kind == OpKind::While && op.n_regions == 2) {
+      const Region& before = m.region(op, 0);
+      const Region& after = m.region(op, 1);
+      const std::optional<Op> yb = yield_of(m, before);
+      const std::optional<Op> ya = yield_of(m, after);
+      const int nc = op.n_in, nf = op.n_out;
+      if (!yb || !ya || (int)before.args.size() != nc || ya->n_in != nc ||
+          (int)after.args.size() != nf || yb->n_in != nf + 1)
+        return false;
+      mark(m.in(*yb, 0));
+      for (int j = 0; j < nf; ++j)
+        if (live_val[m.out(op, j).v] || live_val[after.args[(size_t)j].v])
+          mark(m.in(*yb, j + 1));
+      for (int k = 0; k < nc; ++k)
+        if (live_val[before.args[(size_t)k].v]) {
+          mark(m.in(op, k));
+          mark(m.in(*ya, k));
+        }
+      return true;
+    }
+    return false;
+  };
   while (changed) {
     changed = false;
     for (size_t p = ops.size(); p-- > 0;) {
       const OpId oi = ops[p];
       const Op op = m.op(oi);
-      if (live_op[oi.v] || op.kind == OpKind::Yield) continue;
-      bool live = root(op);
+      if (op.kind == OpKind::Yield) continue;
+      // A control op taken per result is visited again on each sweep:
+      // another of its results may have become live.
+      const bool per_result =
+          results != ResultLiveness::Whole && is_control(op.kind);
+      if (live_op[oi.v] && !per_result) continue;
+      bool live = live_op[oi.v] || root(op);
       for (int k = 0; !live && k < op.n_out; ++k)
         live = live_val[m.out(op, k).v] != 0;
       if (!live && is_control(op.kind)) live = nested_live(op);
       if (!live) continue;
+      if (per_result && mark_per_result(op)) {
+        if (!live_op[oi.v]) {
+          live_op[oi.v] = 1;
+          changed = true;
+          if (op.kind == OpKind::If)
+            for (int k = 0; k < op.n_in; ++k) mark(m.in(op, k));
+        }
+        continue;
+      }
+      if (live_op[oi.v]) continue;
       live_op[oi.v] = 1;
       changed = true;
       for (int k = 0; k < op.n_in; ++k) live_val[m.in(op, k).v] = 1;
@@ -4701,7 +4793,8 @@ class RegionLive {
     if (live_val_.size() < m.types.size()) live_val_.resize(m.types.size(), 0);
     ops_ = subtree_ops(m, r);
     for (ValueId v : seeds) live_val_[v.v] = 1;
-    liveness(m, ops_, live_op_, live_val_);
+    liveness(m, ops_, live_op_, live_val_, dce_root,
+             ResultLiveness::PerIfResult);
     // liveness sets live_val only for the inputs of these ops (a Yield's
     // among them), so these and the seeds are what the next call zeroes.
     set_ = seeds;
@@ -4727,6 +4820,37 @@ vector<T> keep_mask(const vector<T>& v, const vector<uint8_t>& keep,
   return out;
 }
 
+// Drops the results of the Ifs in `ops` (a loop body's subtree) that `live`
+// says nothing live reads. A dropped carried value may still be a Yield
+// operand of such an If, at any depth; this removes those reads at once,
+// so no If yields a region argument that the loop no longer has. Ops that
+// read a dropped result are dead, and dead_code removes them next.
+int drop_dead_if_results(Module& m, const vector<OpId>& ops,
+                         const vector<uint8_t>& live) {
+  int dropped = 0;
+  for (OpId oi : ops) {
+    const Op op = m.op(oi);
+    if (op.kind != OpKind::If || op.n_regions != 2 || op.n_out == 0) continue;
+    const RegionId rt = op.region_id(0), re = op.region_id(1);
+    if (m.region(rt).ops.empty() || m.region(re).ops.empty()) continue;
+    const OpId yt = m.region(rt).ops.back(), ye = m.region(re).ops.back();
+    const Op ytop = m.op(yt), yeop = m.op(ye);
+    const size_t n = op.n_out;
+    if (ytop.kind != OpKind::Yield || yeop.kind != OpKind::Yield ||
+        ytop.n_in != n || yeop.n_in != n)
+      continue;
+    vector<uint8_t> need(n, 0);
+    for (size_t k = 0; k < n; ++k) need[k] = live[m.out(op, (int)k).v];
+    const int dead = (int)std::count(need.begin(), need.end(), 0);
+    if (dead == 0) continue;
+    set_outs(m, oi, keep_mask(outs_of(m, op), need));
+    set_ins(m, yt, keep_mask(ins_of(m, ytop), need));
+    set_ins(m, ye, keep_mask(ins_of(m, yeop), need));
+    dropped += dead;
+  }
+  return dropped;
+}
+
 int prune_carried(Module& m, uint32_t fn_idx, AnalysisCache& C) {
   const FnInfo& I = C.info(false);
   int pruned = 0;
@@ -4742,15 +4866,16 @@ int prune_carried(Module& m, uint32_t fn_idx, AnalysisCache& C) {
       if (m.region(rb).args.size() != n + 1 || m.op(yi).n_in != n) continue;
       vector<uint8_t> need(n, 0);
       for (size_t k = 0; k < n; ++k) need[k] = I.n_uses(m.out(op, (int)k)) > 0;
+      const vector<uint8_t>* live = nullptr;
       for (bool changed = true; changed;) {
         changed = false;
         vector<ValueId> seeds;
         const Op yop = m.op(yi);
         for (size_t k = 0; k < n; ++k)
           if (need[k]) seeds.push_back(m.in(yop, (int)k));
-        const vector<uint8_t>& live = region_live(m, rb, seeds);
+        live = &region_live(m, rb, seeds);
         for (size_t k = 0; k < n; ++k)
-          if (!need[k] && live[m.region(rb).args[k + 1].v]) {
+          if (!need[k] && (*live)[m.region(rb).args[k + 1].v]) {
             need[k] = 1;
             changed = true;
           }
@@ -4761,7 +4886,7 @@ int prune_carried(Module& m, uint32_t fn_idx, AnalysisCache& C) {
       set_outs(m, oi, keep_mask(outs_of(m, op), need));
       m.region(rb).args = keep_mask(m.region(rb).args, need, 1);
       set_ins(m, yi, keep_mask(ins_of(m, m.op(yi)), need));
-      pruned += dead;
+      pruned += dead + drop_dead_if_results(m, subtree_ops(m, rb), *live);
     } else if (op.kind == OpKind::While && op.n_regions == 2) {
       const RegionId rb = op.region_id(0), ra = op.region_id(1);
       if (m.region(rb).ops.empty() || m.region(ra).ops.empty()) continue;
@@ -4775,6 +4900,7 @@ int prune_carried(Module& m, uint32_t fn_idx, AnalysisCache& C) {
       vector<uint8_t> need_c(nc, 0), need_f(nf, 0);
       for (size_t j = 0; j < nf; ++j)
         need_f[j] = I.n_uses(m.out(op, (int)j)) > 0;
+      const vector<uint8_t>*lb_last = nullptr, *la_last = nullptr;
       for (bool changed = true; changed;) {
         changed = false;
         vector<ValueId> sb{m.in(ybop, 0)}, sa;
@@ -4782,8 +4908,10 @@ int prune_carried(Module& m, uint32_t fn_idx, AnalysisCache& C) {
           if (need_f[j]) sb.push_back(m.in(ybop, (int)j + 1));
         for (size_t k = 0; k < nc; ++k)
           if (need_c[k]) sa.push_back(m.in(yaop, (int)k));
-        const vector<uint8_t>& lb = region_live_b(m, rb, sb);
-        const vector<uint8_t>& la = region_live(m, ra, sa);
+        lb_last = &region_live_b(m, rb, sb);
+        la_last = &region_live(m, ra, sa);
+        const vector<uint8_t>& lb = *lb_last;
+        const vector<uint8_t>& la = *la_last;
         for (size_t j = 0; j < nf; ++j)
           if (!need_f[j] && la[m.region(ra).args[j].v]) {
             need_f[j] = 1;
@@ -4805,6 +4933,8 @@ int prune_carried(Module& m, uint32_t fn_idx, AnalysisCache& C) {
       set_ins(m, yb, keep_mask(ins_of(m, ybop), need_f, 1));
       set_ins(m, ya, keep_mask(ins_of(m, yaop), need_c));
       pruned += dead;
+      pruned += drop_dead_if_results(m, subtree_ops(m, rb), *lb_last);
+      pruned += drop_dead_if_results(m, subtree_ops(m, ra), *la_last);
     } else if (op.kind == OpKind::If && op.n_regions == 2 && op.n_out > 0) {
       const RegionId rt = op.region_id(0), re = op.region_id(1);
       if (m.region(rt).ops.empty() || m.region(re).ops.empty()) continue;
@@ -11931,16 +12061,68 @@ bool value_root(const Op& op) {
 
 }  // namespace
 
-int mark_unread_ops(Module& m, uint32_t fn_idx, bool forward_only) {
+int mark_unread_ops(Module& m, uint32_t fn_idx, bool forward_only,
+                    const GradValues* grad) {
   const FnInfo I = analyze(m, fn_idx);
   vector<uint8_t> live_op(m.num_ops(), 0), live_val(m.types.size(), 0);
   for (ValueId r : m.functions[fn_idx].results) live_val[r.v] = 1;
-  liveness(m, I.ops, live_op, live_val, value_root);
+  // Per result, as prune_carried finds a loop's dead carried values: a
+  // checked op that only a dead carried value or If result reads is unread,
+  // and its pin keeps prune_carried from removing it.
+  liveness(m, I.ops, live_op, live_val, value_root, ResultLiveness::PerResult);
+  // The ops that only @grad partials need: live from the partials, and not
+  // live from the roots and the @grad values, each loop-carried value and
+  // If result taken on its own (a partial accumulated in vg's loop is
+  // carried beside its value). Such an op is a derivative that nothing
+  // reads: it is not pinned, and its domain check does not pin it either,
+  // so the passes remove it.
+  vector<uint8_t> partial_only;
+  if (grad != nullptr) {
+    for (const vector<ValueId>* vs : {&grad->values, &grad->partials})
+      for (ValueId v : *vs)
+        if (v.v >= m.types.size())
+          throw std::logic_error(
+              "mark_unread_ops: a @grad value is not in the module");
+    for (const auto& [first, end] : grad->bodies)
+      if (first > end || end > m.num_ops())
+        throw std::logic_error(
+            "mark_unread_ops: a @grad body is not in the module");
+  }
+  if (grad != nullptr && !grad->partials.empty()) {
+    vector<uint8_t> partial_op(m.num_ops(), 0), partial_val(m.types.size(), 0);
+    for (ValueId v : grad->partials) partial_val[v.v] = 1;
+    liveness(
+        m, I.ops, partial_op, partial_val, [](const Op&) { return false; },
+        ResultLiveness::PerResult);
+    // A @grad value that no partial reads is needed even when nothing reads
+    // it, as a call's value is; one that a partial reads (a call inside
+    // another vg's partial) is needed only if the roots read it.
+    vector<uint8_t> keep_op(m.num_ops(), 0), keep_val(m.types.size(), 0);
+    for (ValueId r : m.functions[fn_idx].results) keep_val[r.v] = 1;
+    for (ValueId v : grad->values)
+      if (!partial_val[v.v]) keep_val[v.v] = 1;
+    liveness(m, I.ops, keep_op, keep_val, value_root,
+             ResultLiveness::PerResult);
+    vector<uint8_t> in_body(m.num_ops(), 0);
+    for (const auto& [first, end] : grad->bodies)
+      std::fill(in_body.begin() + first, in_body.begin() + end, 1);
+    partial_only.assign(m.num_ops(), 0);
+    for (OpId oi : I.ops) {
+      const Op op = m.op(oi);
+      if (!in_body[oi.v] || !partial_op[oi.v] || keep_op[oi.v] ||
+          is_control(op.kind) || op.kind == OpKind::Yield ||
+          (op.flags & kEffect))
+        continue;
+      partial_only[oi.v] = 1;
+      if (op.flags & kMayThrow) m.clear_op_flags(oi, kMayThrow);
+    }
+  }
   int marked = 0;
   for (OpId oi : I.ops) {
     const Op op = m.op(oi);
     if (live_op[oi.v] || op.kind == OpKind::Yield || is_control(op.kind))
       continue;
+    if (!partial_only.empty() && partial_only[oi.v]) continue;
     bool var = false;
     for (int k = 0; k < op.n_out; ++k)
       var = var || m.type(m.out(op, k)).has(kStaticVar);

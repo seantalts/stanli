@@ -4,6 +4,26 @@
 #include <stanli/block_spans.hpp>
 
 #include "matrix_fns_impl.hpp"
+
+// Some Stan Math headers below call these without including them.
+#include <stan/math/prim/fun/binomial_coefficient_log.hpp>
+
+#include <stan/math/prim/err/check_ordered.hpp>
+#include <stan/math/prim/fun/log_diff_exp.hpp>
+#include <stan/math/prim/fun/size_mvt.hpp>
+#include <stan/math/prim/fun/value_of_rec.hpp>
+#include <stan/math/prim/functor/operands_and_partials.hpp>
+#include <stan/math/prim/functor/partials_propagator.hpp>
+#include <stan/math/prim/prob/binomial_logit_glm_lpmf.hpp>
+#include <stan/math/prim/prob/categorical_logit_glm_lpmf.hpp>
+#include <stan/math/prim/prob/ordered_logistic_glm_lpmf.hpp>
+#include <stan/math/prim/prob/ordered_logistic_lpmf.hpp>
+#include <stan/math/prim/prob/ordered_probit_lpmf.hpp>
+#include <stan/math/prim/prob/std_normal_lcdf.hpp>
+#include <stan/math/rev/fun/log_diff_exp.hpp>
+#include <stan/math/rev/fun/value_of_rec.hpp>
+#include <stan/math/rev/functor/operands_and_partials.hpp>
+#include <stan/math/rev/functor/partials_propagator.hpp>
 #include "std_normal_lcdf.hpp"
 
 namespace stanli {
