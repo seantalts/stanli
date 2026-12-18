@@ -1366,6 +1366,9 @@ add_test(NAME test_check_protocol
   COMMAND ${Python3_EXECUTABLE} tests/test_check_protocol.py
           $<TARGET_FILE:check_protocol_points>
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_check_jit_bits
+  COMMAND ${Python3_EXECUTABLE} tests/test_check_jit_bits.py
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 if(STANLI_ENABLE_JIT)
   # The JIT through JitRunner on hand-built modules: fork, threads, large
   # frames and the pullback bits that test_adjoint checks.
