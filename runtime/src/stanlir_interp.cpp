@@ -6333,7 +6333,6 @@ inline void InterpRunner::prepare_eval(int32_t mode, bool values_only) {
   if (frame_.exception) frame_.exception = nullptr;
   eval_.values_only = values_only;
   eval_.no_reverse = values_only;
-  eval_.unit_reverse_follows = mode == 0;
   eval_.wa_rng = nullptr;
 }
 
@@ -6505,7 +6504,6 @@ double InterpRunner::gradient(const double* params, double lp_adj,
     return lp;
   }
   prepare(0, false);
-  eval_.unit_reverse_follows = (lp_adj == 1.0);
   for (const CellAt& p : param_vals_) {
     copy_values(vals_.data() + p.off, params, p.len);
     params += p.len;

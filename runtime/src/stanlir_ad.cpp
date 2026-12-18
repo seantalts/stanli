@@ -62,10 +62,10 @@ namespace ir {
 
 namespace {
 
-// The kernel's scratch_size for a call with the site's sizes. With
-// `unit_seed`, the call carries the unit-seed mark. -1: the kernel refuses.
-int64_t site_scratch_len(const Kernel& k, const KernelSite& s, bool unit_seed) {
-  return k.scratch_size ? k.scratch_size(kernel_shape(s, unit_seed)) : 0;
+// The kernel's scratch_size for a call with the site's sizes. -1: the
+// kernel refuses.
+int64_t site_scratch_len(const Kernel& k, const KernelSite& s) {
+  return k.scratch_size ? k.scratch_size(kernel_shape(s, false)) : 0;
 }
 
 }  // namespace
@@ -94,7 +94,7 @@ bool bind_kernel_site(uint16_t opcode, uint8_t variant,
   s.out_len = out_len;
   s.make_state = k->make_state;
   s.stateful = k->make_state != nullptr;
-  s.scratch_len = site_scratch_len(*k, s, false);
+  s.scratch_len = site_scratch_len(*k, s);
   if (s.scratch_len < 0) return false;
   *site = std::move(s);
   return true;
@@ -1936,13 +1936,8 @@ void ReverseAd::plan_versions() {
 // holds, in the region that defines it. A TargetAdd adds the seed to the
 // adjoint once, an Add passes it on unchanged, an If's output passes it to
 // the arm that ran, and a use in another region could run more than once
-// per definition. A kernel call whose output holds may take its gradient
-// in the forward (KernelSite::unit_seed, matrix_fns_impl.hpp); each site
-// gets the mark only when every call of it qualifies. The kernel checks
-// the adjoint again and replays its tape when it is not exactly 1, so the
-// mark changes only where the gradient is computed, never its value. A
-// reduction loop whose sums hold pulls back its trips in the forward
-// (plan_reduce_loops).
+// per definition. A reduction loop whose sums hold pulls back its trips in
+// the forward (plan_reduce_loops).
 void ReverseAd::plan_unit_seeds() {
   const Function& fn = m_.functions[fn_idx_];
   const size_t nv = m_.types.size();
@@ -1988,32 +1983,6 @@ void ReverseAd::plan_unit_seeds() {
         if (holds) unit[y.v] = 1, changed = true;
       }
     }
-  }
-  std::vector<uint32_t> calls(m_.sites.size(), 0), marked(m_.sites.size(), 0);
-  for (size_t oi = 0; oi < m_.num_ops(); ++oi) {
-    const Op op = m_.op(OpId{(uint32_t)oi});
-    if (op.kind == OpKind::CallKernel && op.aux < calls.size()) ++calls[op.aux];
-  }
-  for (OpId oi : info_.ops) {
-    const Op op = m_.op(oi);
-    if (op.kind == OpKind::CallKernel &&
-        op.sub == (uint16_t)KernelCall::Forward && op.n_out == 1 &&
-        unit[m_.out(op).v])
-      ++marked[op.aux];
-  }
-  for (size_t si = 0; si < m_.sites.size(); ++si) {
-    if (marked[si] == 0 || marked[si] != calls[si]) continue;
-    KernelSite& s = m_.sites[si];
-    if (s.unit_seed || s.dyn_lengths != 0 || s.udata || s.rematerializable ||
-        s.stateful || s.n_in > 6)
-      continue;
-    const Kernel* k = find_kernel(s.opcode);
-    if (k == nullptr || k->forward != s.forward) continue;
-    // A kernel without the fast path asks for no more scratch.
-    const int64_t len = site_scratch_len(*k, s, true);
-    if (len <= s.scratch_len) continue;
-    s.unit_seed = true;
-    s.scratch_len = len;
   }
 }
 

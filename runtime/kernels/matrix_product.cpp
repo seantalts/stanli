@@ -3,48 +3,26 @@
 // matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
 
-#include <stan/math/prim/err/check_multiplicable.hpp>
-#include <stan/math/prim/err/check_square.hpp>
-#include <stan/math/prim/err/check_symmetric.hpp>
 #include <stan/math/prim/fun/crossprod.hpp>
-#include <stan/math/prim/fun/multiply_lower_tri_self_transpose.hpp>
 #include <stan/math/prim/fun/quad_form.hpp>
 #include <stan/math/prim/fun/quad_form_sym.hpp>
 #include <stan/math/prim/fun/tcrossprod.hpp>
-#include <stan/math/rev/fun/multiply_lower_tri_self_transpose.hpp>
-#include <stan/math/rev/fun/quad_form.hpp>
-#include <stan/math/rev/fun/quad_form_sym.hpp>
 #include <stan/math/rev/fun/tcrossprod.hpp>
 
 namespace stanli {
 namespace {
 
 // ---- quad_form(A, B) ------------------------------------------------------
-// in = {A (n x n), B (n x m)}; idata = {n, m}. Variant bits match the
-// quad_form_sym convention: bit 0 marks vector B and bit 1 marks an active
-// expression. The active vector overload associates B' * A * B, whereas the
-// primitive overload uses B.dot(A * B).
-template <bool Vec>
-void qf_fwd_t(KernelCtx& ctx) {
+// in = {A (n x n), B (n x m)}; idata = {n, m}. Variant bit 0 marks a vector
+// B, whose result is a scalar.
+void qf_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0], m = ctx.idata[1];
   const CMapM a(ctx.in[0].data, n, n);
-  if constexpr (!Vec) {
+  if (ctx.variant & 1u)
+    ctx.out.data[0] = stan::math::quad_form(a, VecD(CMapV(ctx.in[1].data, n)));
+  else
     MapM(ctx.out.data, m, m) =
         stan::math::quad_form(a, CMapM(ctx.in[1].data, n, m));
-  } else {
-    const VecD b = CMapV(ctx.in[1].data, n);
-    if (!(ctx.variant & 2u)) {
-      ctx.out.data[0] = stan::math::quad_form(a, b);
-      return;
-    }
-    stan::math::check_square("quad_form", "A", a);
-    stan::math::check_multiplicable("quad_form", "A", a, "B", b);
-    const MatD c = b.transpose() * a * b;
-    ctx.out.data[0] = c(0, 0);
-  }
-}
-void qf_fwd(KernelCtx& ctx) {
-  (ctx.variant & 1u) ? qf_fwd_t<true>(ctx) : qf_fwd_t<false>(ctx);
 }
 void qf_bwd_impl(KernelCtx& ctx, bool vec) {
   if (!ctx.in_adj[0].data && !ctx.in_adj[1].data) return;
@@ -67,42 +45,18 @@ void qf_bwd(KernelCtx& ctx) { qf_bwd_impl(ctx, ctx.variant & 1u); }
 
 // ---- quad_form_sym(A, B) --------------------------------------------------
 // in = {A (n x n), B (n x m)}; idata = {n, m}. The output is the m x m
-// matrix 0.5 * (C + C') with C = B' A B, or the single scalar extracted from
-// that 1 x 1 symmetrised matrix when B is a reverse-mode vector. The latter
-// still performs the add and multiply: although algebraically redundant,
-// those operations affect IEEE overflow and must match CmdStan exactly.
-// stan-math checks A for symmetry and throws what CmdStan would when it is
-// not.
-//
-// Variant bit 0 says the second operand is a vector; bit 1 says CmdStan
-// would have typed this expression `var`. Only the vector overload needs
-// that second bit, because stan-math associates it two ways: prim computes
-// B.dot(A * B), a gemv and then a dot, while the rev path builds a
-// quad_form_vari over a column vector and evaluates B' * A * B, grouping
-// from the other end. The matrix overload has one association in both.
-template <bool Vec>
-void qfs_fwd_t(KernelCtx& ctx) {
+// matrix 0.5 * (C + C') with C = B' A B, or a scalar when B is a vector
+// (variant bit 0). stan-math checks A for symmetry and throws what CmdStan
+// would when it is not.
+void qfs_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0], m = ctx.idata[1];
   const CMapM a(ctx.in[0].data, n, n);
-  if constexpr (!Vec) {
+  if (ctx.variant & 1u)
+    ctx.out.data[0] =
+        stan::math::quad_form_sym(a, VecD(CMapV(ctx.in[1].data, n)));
+  else
     MapM(ctx.out.data, m, m) =
         stan::math::quad_form_sym(a, CMapM(ctx.in[1].data, n, m));
-  } else {
-    const VecD b = CMapV(ctx.in[1].data, n);
-    if (!(ctx.variant & 2u)) {
-      ctx.out.data[0] = stan::math::quad_form_sym(a, b);
-      return;
-    }
-    stan::math::check_multiplicable("quad_form_sym", "A", a, "B", b);
-    stan::math::check_symmetric("quad_form_sym", "A", a);
-    MatD c = b.transpose() * a * b;
-    const MatD sym = 0.5 * (c + c.transpose());
-    c = sym;
-    ctx.out.data[0] = c(0, 0);
-  }
-}
-void qfs_fwd(KernelCtx& ctx) {
-  (ctx.variant & 1u) ? qfs_fwd_t<true>(ctx) : qfs_fwd_t<false>(ctx);
 }
 void qfs_bwd(KernelCtx& ctx) { qf_bwd_impl(ctx, ctx.variant & 1u); }
 
@@ -174,21 +128,10 @@ void gemm_bwd_dynamic(KernelCtx& ctx) {
   CMapM A(ctx.in[0].data, ra, ca);
   CMapM B(ctx.in[1].data, ca, cb);
   CMapM dO(ctx.out_adj_vec.data, ra, cb);
-  const auto scalar_adjoint = dO.unaryExpr([](double value) { return value; });
-  // The mixed Stan Math overloads consume Matrix<var>::adj_op() directly;
-  // only the two-active-input overload evaluates that view into doubles.
-  if (ctx.in_adj[0].data) {
-    if (ctx.in_adj[1].data)
-      MapM(ctx.in_adj[0].data, ra, ca) += dO * B.transpose();
-    else
-      MapM(ctx.in_adj[0].data, ra, ca) += scalar_adjoint * B.transpose();
-  }
-  if (ctx.in_adj[1].data) {
-    if (ctx.in_adj[0].data)
-      MapM(ctx.in_adj[1].data, ca, cb) += A.transpose() * dO;
-    else
-      MapM(ctx.in_adj[1].data, ca, cb) += A.transpose() * scalar_adjoint;
-  }
+  if (ctx.in_adj[0].data)
+    MapM(ctx.in_adj[0].data, ra, ca) += dO * B.transpose();
+  if (ctx.in_adj[1].data)
+    MapM(ctx.in_adj[1].data, ca, cb) += A.transpose() * dO;
 }
 void gemm_fwd(KernelCtx& ctx) {
   // A data X that pass_sparse_data_products compressed.
@@ -201,18 +144,12 @@ void gemm_bwd(KernelCtx& ctx) {
 }
 
 // ---- crossprod(A): out = A' * A ------------------------------------------
-// idata = {rows, cols}; variant bit 0 records an autodiff result. Stan Math's
-// double overload uses a symmetric rank update, while its reverse-mode
-// overload computes the value as a general matrix product. Both groupings are
-// observable, so forward-only evaluation takes the former and a gradient
-// evaluation takes the latter, matching the overload CmdStan instantiates.
+// idata = {rows, cols}. A general matrix product, as Stan Math's var
+// overload computes the value.
 void crossprod_fwd(KernelCtx& ctx) {
   const int64_t rows = ctx.idata[0], cols = ctx.idata[1];
   const CMapM a(ctx.in[0].data, rows, cols);
-  if ((ctx.variant & 1u) && !values_only(ctx))
-    MapM(ctx.out.data, cols, cols) = a.transpose() * a;
-  else
-    MapM(ctx.out.data, cols, cols) = stan::math::crossprod(a);
+  MapM(ctx.out.data, cols, cols) = a.transpose() * a;
 }
 void crossprod_bwd(KernelCtx& ctx) {
   const int64_t rows = ctx.idata[0], cols = ctx.idata[1];
@@ -223,25 +160,18 @@ void crossprod_bwd(KernelCtx& ctx) {
 }
 
 // ---- multiply_lower_tri_self_transpose(L): out = tril(L) * tril(L)' -------
-// idata = {rows, cols}; variant bit 0 records an autodiff result. The upper
-// triangle is dropped, not read: a plain L * L' agrees only when L already
-// has zeros above the diagonal, which a cholesky_factor_* parameter does and
-// an ordinary matrix does not. As with crossprod the two stan-math overloads
-// group the arithmetic differently -- the double one accumulates each entry
-// as a dot product over the shared head of two columns, the reverse-mode one
-// masks first and forms a triangular-times-dense product -- so a forward-only
-// evaluation takes the former and a gradient evaluation the latter.
+// idata = {rows, cols}. The upper triangle is dropped, not read: a plain
+// L * L' agrees only when L already has zeros above the diagonal, which a
+// cholesky_factor_* parameter does and an ordinary matrix does not. The
+// product is triangular times dense, as Stan Math's var overload computes
+// the value; an eigendecomposition downstream can amplify any other
+// rounding of it far beyond the accuracy contract.
 void mlt_self_transpose_fwd(KernelCtx& ctx) {
   const int64_t rows = ctx.idata[0], cols = ctx.idata[1];
-  const CMapM a(ctx.in[0].data, rows, cols);
-  if ((ctx.variant & 1u) && !values_only(ctx)) {
-    const MatD masked = a.triangularView<Eigen::Lower>();
-    MapM(ctx.out.data, rows, rows) =
-        masked.triangularView<Eigen::Lower>() * masked.transpose();
-  } else {
-    MapM(ctx.out.data, rows, rows) =
-        stan::math::multiply_lower_tri_self_transpose(a);
-  }
+  const MatD masked =
+      CMapM(ctx.in[0].data, rows, cols).triangularView<Eigen::Lower>();
+  MapM(ctx.out.data, rows, rows) =
+      masked.triangularView<Eigen::Lower>() * masked.transpose();
 }
 void mlt_self_transpose_bwd(KernelCtx& ctx) {
   const int64_t rows = ctx.idata[0], cols = ctx.idata[1];

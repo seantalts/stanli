@@ -110,87 +110,10 @@ using TailArg = std::variant<stan::math::var, VarV>;
   return s;
 }
 
-// ---- one tape per gradient under a unit seed ------------------------------
-// The densities that reduce through var arithmetic evaluate on a nested var
-// tape in the forward, drop it, and build it again in the backward to grad
-// `density * out_adj`. When preparation proved that
-// the output's adjoint is the sweep's seed (KernelSite::unit_seed), the forward
-// also grads its own tape with a seed of 1 and keeps every argument's adjoint.
-// The backward adds those adjoints only when out_adj is exactly 1, and
-// otherwise replays as before. With out_adj == 1 the replay runs the same
-// tape from the same seed, so it computes the same adjoints, and the
-// backward adds them in tail_scatter's order: argument by argument, element
-// by element, zeros included. The result is the same bits.
-//
-// The forward grads only when Executor::gradient() runs it
-// (EvalState::unit_reverse_follows), so forward() alone, a values-only
-// forward and forward() followed by reverse(seed) cost what they did.
-//
-// Scratch: [ready, adjoints of in[0], ..., adjoints of in[NArgs - 1]]. A
-// forward clears `ready` before it evaluates, so a forward that throws or
-// does not grad leaves nothing for a backward to use. An op without
-// the mark gets no scratch, does no extra work, and replays as before; that
-// covers every call that does not carry the mark, such as a call in a nested
-// program.
-template <int NArgs>
-int64_t unit_seed_scratch(const KernelShape& shape) {
-  if (!shape.unit_seed || shape.n_in < NArgs) return 0;
-  int64_t t = 1;
-  for (int k = 0; k < NArgs; ++k) {
-    t += shape.in_len[k];
-  }
-  return t;
-}
-inline void unit_seed_clear(KernelCtx& ctx) {
-  if (ctx.unit_seed & kCtxUnitSeed) ctx.scratch[0] = 0.0;
-}
-[[maybe_unused]] int64_t tail_count(const VarM& M) { return M.size(); }
-[[maybe_unused]] int64_t tail_count(const VarV& v) { return v.size(); }
-[[maybe_unused]] int64_t tail_count(const stan::math::var&) { return 1; }
-// Grads the forward tape with a seed of 1 and stashes the adjoints of the
-// arguments, which are in[0], in[1], ... in that order. Each argument must
-// cover its slot exactly, as tail_scatter assumes; otherwise nothing is kept
-// and the backward replays.
-template <typename... Args>
-void unit_seed_stash(KernelCtx& ctx, const stan::math::var& density,
-                     const Args&... args) {
-  // Only a forward that a unit-seed reverse sweep follows (the executor's
-  // gradient()) uses the adjoints; any other forward would waste the grad.
-  if (!(ctx.unit_seed & kCtxUnitSeed) || !ctx.eval_state ||
-      !ctx.eval_state->unit_reverse_follows || ctx.eval_state->values_only ||
-      ctx.eval_state->no_reverse)
-    return;
-  int k = 0;
-  bool covers = true;
-  ((covers = covers && tail_count(args) == ctx.in[k++].len), ...);
-  if (!covers) return;
-  stan::math::grad(density.vi_);
-  double* s = ctx.scratch + 1;
-  ((s = tail_stash(s, args)), ...);
-  ctx.scratch[0] = 1.0;
-}
-// The backward's fast path: true when it added the stashed adjoints.
-template <int NArgs>
-bool unit_seed_bwd(KernelCtx& ctx) {
-  if (!(ctx.unit_seed & kCtxUnitSeed) || ctx.scratch[0] != 1.0 ||
-      ctx.out_adj != 1.0)
-    return false;
-  const double* s = ctx.scratch + 1;
-  for (int k = 0; k < NArgs; ++k) {
-    if (double* adj = ctx.in_adj[k].data)
-      for (int64_t i = 0; i < ctx.in[k].len; ++i) adj[i] += s[i];
-    s += ctx.in[k].len;
-  }
-  return true;
-}
-
 // A compact density split across the sweeps: one tape per gradient, gradded
-// in the FORWARD with a seed of 1, contracted in the backward. That is only
-// bitwise for a density whose reverse sweep multiplies the output adjoint in
-// once per operand -- the partials_propagator family. Densities that reduce
-// through var arithmetic (wiener, the tail cdfs) round the two orders
-// differently and stay on the two-tape form above, except for a seed of
-// exactly 1, which needs no scaling (unit_seed_stash).
+// in the forward with a seed of 1 and scaled by out_adj in the backward.
+// Scratch holds one partial per element of each argument, in slot order;
+// each argument must cover its slot exactly, as tail_scatter assumes.
 template <typename... Args>
 [[gnu::always_inline]] inline double tail_density_fwd(
     KernelCtx& ctx, const stan::math::var& density, const Args&... args) {

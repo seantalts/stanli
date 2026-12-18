@@ -7,12 +7,10 @@
 #include <stan/math/prim/fun/inverse.hpp>
 #include <stan/math/prim/fun/inverse_spd.hpp>
 #include <stan/math/prim/fun/log_determinant.hpp>
-#include <stan/math/prim/fun/value_of.hpp>
 #include <stan/math/rev/fun/abs.hpp>
 #include <stan/math/rev/fun/cholesky_decompose.hpp>
 #include <stan/math/rev/fun/inverse.hpp>
 #include <stan/math/rev/fun/log_determinant.hpp>
-#include <stan/math/rev/fun/value_of.hpp>
 
 namespace stanli {
 namespace {
@@ -186,15 +184,8 @@ void inverse_bwd(KernelCtx& ctx) {
 
 void inverse_spd_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
-  if (ctx.variant == 0) {
-    MapM(ctx.out.data, n, n) =
-        stan::math::inverse_spd(CMapM(ctx.in[0].data, n, n));
-    return;
-  }
-  stan::math::nested_rev_autodiff nested;
-  VarM a(n, n);
-  for (int64_t i = 0; i < n * n; ++i) a.data()[i] = ctx.in[0].data[i];
-  MapM(ctx.out.data, n, n) = stan::math::value_of(stan::math::inverse_spd(a));
+  MapM(ctx.out.data, n, n) =
+      stan::math::inverse_spd(CMapM(ctx.in[0].data, n, n));
 }
 void inverse_spd_bwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];

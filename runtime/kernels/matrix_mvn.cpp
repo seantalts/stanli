@@ -64,11 +64,10 @@ bool mn_single_shape(const KernelCtx& ctx) {
 
 // The single-vector overload in Stan Math's prim/prob/multi_normal_lpdf.hpp
 // computes double partials before constructing its autodiff edges. Keep its
-// validation and activity-specific arithmetic, depositing those partials in
-// scratch instead of allocating three var operands and traversing their tape.
-// In particular, active covariance uses an explicit inverse for the value;
-// inactive covariance uses the solve. Substituting one for the other changes
-// rounding. The shape gate proves the overload's three size comparisons.
+// validation, depositing those partials in scratch instead of allocating
+// three var operands and traversing their tape. The value always solves
+// with the LDLT factor; an active covariance also needs the inverse for its
+// partial. The shape gate proves the overload's three size comparisons.
 double mn_single_fwd(KernelCtx& ctx) {
   static constexpr const char* function = "multi_normal_lpdf";
   const int64_t n = vectorized_layout(ctx.idata, ctx.n_idata, 2).width;
@@ -138,19 +137,20 @@ double mn_single_fwd(KernelCtx& ctx) {
   double logp = 0.0;
   if (!propto) logp += stan::math::NEG_LOG_SQRT_TWO_PI * n;
   if (mask != 0 || !propto) {
-    VecD half(n);
-    VecD difference = (y - mu).eval();
-    if (!(mask & 4u)) {
-      half = stan::math::mdivide_left_ldlt(factor, difference);
-      if (!propto) logp += -0.5 * stan::math::log_determinant_ldlt(factor);
-    } else {
-      MatD inverse =
-          stan::math::mdivide_left_ldlt(factor, MatD::Identity(n, n));
-      half.noalias() = inverse * difference;
+    const VecD difference = (y - mu).eval();
+    VecD half = stan::math::mdivide_left_ldlt(factor, difference);
+    if (!propto || (mask & 4u))
       logp += -0.5 * stan::math::log_determinant_ldlt(factor);
-      if (record)
-        MapM(ctx.scratch + 2 * n, n, n) +=
-            0.5 * (half * half.transpose() - inverse);
+    if (record && (mask & 4u)) {
+      const MatD inverse =
+          stan::math::mdivide_left_ldlt(factor, MatD::Identity(n, n));
+      // An inverse or solution that is not finite: take Stan Math's product
+      // with the inverse, so that the value and partials are infinite or NaN
+      // where CmdStan's are (a solve turns an infinite y into NaN).
+      if (!inverse.allFinite() || !half.allFinite()) [[unlikely]]
+        half.noalias() = inverse * difference;
+      MapM(ctx.scratch + 2 * n, n, n) +=
+          0.5 * (half * half.transpose() - inverse);
     }
     logp += -0.5 * stan::math::dot_product(difference, half);
     if (record && (mask & 1u)) Eigen::Map<VecD>(ctx.scratch, n) += -half;

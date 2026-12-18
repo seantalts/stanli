@@ -65,11 +65,7 @@ void matvec_bwd(KernelCtx& ctx) {
     Eigen::Map<const Eigen::MatrixXd> Xm(ctx.in[0].data, rows, cols);
     Eigen::Map<const Eigen::VectorXd> doutm(ctx.out_adj_vec.data, rows);
     Eigen::Map<Eigen::VectorXd> adjm(ctx.in_adj[1].data, cols);
-    // CmdStan's Matrix<var> exposes a scalar adjoint expression to Eigen.
-    // A plain double Map selects a different, packetized reduction; severe
-    // cancellation can turn that reassociation into thousands of ULP.
-    adjm +=
-        Xm.transpose() * doutm.unaryExpr([](double value) { return value; });
+    adjm += Xm.transpose() * doutm;
   }
 }
 

@@ -1,9 +1,15 @@
-// Exact forward oracle: preserve the pinned Stan overload's scalar types,
-// Eigen vector/matrix shape, validation order, and nonfinite behavior.
+// Forward oracle against the pinned Stan overload for each operand scalar
+// type and Eigen vector/matrix shape: the same validation errors, in the
+// same order, the same non-finite values, and finite values within the
+// accuracy contract (10 ULP, or 1e-9 of the reference's magnitude). On an
+// ill-conditioned divisor any change of rounding moves the solution by more
+// than that, so there a solution passes when it is backward stable: its
+// normwise backward error is at most 20 n U.
 #include "expect.hpp"
 
 #include <stanli/optable.hpp>
 #include <stan/math.hpp>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -16,6 +22,7 @@ using Mat = Eigen::MatrixXd;
 using Var = stan::math::var;
 enum class Kind { Plain, Spd, Tri };
 static int cases = 0;
+static double worst_relative = 0.0;
 
 template <bool Left, bool Vector, typename T>
 using Dividend = std::conditional_t<
@@ -49,6 +56,17 @@ Outcome evaluate(F&& f) {
   } catch (const std::invalid_argument& e) {
     return {{}, std::string("invalid: ") + e.what()};
   }
+}
+
+// The normwise backward error |A x - b| / (|A| |x| + |b|) of x as A \ b,
+// or of x as b / A, with the triangle that the solve reads.
+template <bool Left>
+double backward_error(Kind kind, const Mat& a, const Mat& b, const Mat& x) {
+  const Mat used =
+      kind == Kind::Tri ? Mat(a.triangularView<Eigen::Lower>()) : a;
+  const Mat residual = Left ? Mat(used * x - b) : Mat(x * used - b);
+  const double scale = used.norm() * x.norm() + b.norm();
+  return scale > 0 ? residual.norm() / scale : residual.norm();
 }
 
 template <bool Left, bool Vector, int Activity>
@@ -97,12 +115,21 @@ void compare(Kind kind, Mat a, Mat b, int fixture) {
   if (ok && got.error.empty()) {
     ok = got.value.rows() == want.value.rows() &&
          got.value.cols() == want.value.cols();
+    const bool stable = ok && got.value.allFinite() &&
+                        backward_error<Left>(kind, a, b, got.value) <=
+                            20.0 * std::max(n, 1) * 0x1p-53;
     for (int i = 0; ok && i < got.value.size(); ++i) {
       const double x = got.value.data()[i], y = want.value.data()[i];
-      // NaN payloads are not a numerical contract. Finite values, infinities
-      // and signed zero are compared by representation, with no ULP budget.
-      ok = (std::isnan(x) && std::isnan(y)) ||
-           std::memcmp(&x, &y, sizeof(double)) == 0;
+      // NaN payloads are not a numerical contract, and infinities must
+      // match by sign.
+      if (!std::isfinite(x) || !std::isfinite(y)) {
+        ok = (std::isnan(x) && std::isnan(y)) ||
+             std::memcmp(&x, &y, sizeof(double)) == 0;
+      } else {
+        const double relative = std::abs(x - y) / std::max(1.0, std::abs(y));
+        worst_relative = std::max(worst_relative, relative);
+        ok = ulp_distance(x, y) <= 10 || relative <= 1e-9 || stable;
+      }
       if (!ok && failures < 12)
         std::printf("  value[%d] %.17g != %.17g\n", i, x, y);
     }
@@ -168,6 +195,7 @@ int main() {
         if (fixture == 8) a.setZero();  // singular / division by zero
         both_sides(kind, a, b, 10 + fixture);
       }
-  std::printf("%d cases\n", cases);
+  std::printf("%d cases, worst relative difference %.3g\n", cases,
+              worst_relative);
   return finish("test_solve_forwards");
 }

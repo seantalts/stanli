@@ -54,9 +54,11 @@ static void run_case(const std::string& name, int R, int C,
   stan::math::recover_memory();
 }
 
-// Nonuniform seeds and cancellation distinguish Stan's scalar adjoint view
-// from a contiguous-double matrix product. Exercise both native product
-// opcodes with the same upstream multiply expression.
+// Nonuniform seeds whose products cancel, through both native product
+// opcodes. A gradient entry sums rows * outputs products; its grouping may
+// differ from Stan Math's, so it is held to the accuracy contract: within
+// k * U * S of Stan Math's, with k = 20, U the unit roundoff and S the sum of
+// the absolute products (tools/hp/contract.py).
 static void cancellation_case(int rows, int cols, int outputs) {
   using namespace stanli;
   using stan::math::var;
@@ -97,10 +99,19 @@ static void cancellation_case(int rows, int cols, int outputs) {
   k->forward(c);
   k->backward(c);
   for (int j = 0; j < outputs; ++j)
-    for (int i = 0; i < cols; ++i)
-      expect_ulp("cancelling matrix gradient " + std::to_string(rows) + "x" +
-                     std::to_string(cols) + "x" + std::to_string(outputs),
-                 grad(i, j), b(i, j).adj(), 0);
+    for (int i = 0; i < cols; ++i) {
+      const double scale =
+          (x.col(i).cwiseAbs().transpose() * seeds.col(j).cwiseAbs()).value();
+      const double bound = 20.0 * 0x1p-53 * scale;
+      const double error = std::abs(grad(i, j) - b(i, j).adj());
+      if (!(error <= bound)) {
+        ++failures;
+        std::printf(
+            "FAIL cancelling matrix gradient %dx%dx%d [%d,%d]: error "
+            "%.3g over bound %.3g\n",
+            rows, cols, outputs, i, j, error, bound);
+      }
+    }
   stan::math::recover_memory();
 }
 

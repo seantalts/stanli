@@ -265,11 +265,6 @@ struct EvalState {
   // No later reverse sweep can consume history. Unlike values_only, this
   // preserves the chosen active forward arithmetic (for example QR vs LU).
   bool no_reverse = false;
-  // Executor::gradient(): a reverse sweep seeded with 1 follows this
-  // forward. A kernel may then take an op's gradient in the forward when
-  // the call site is marked unit_seed. Other forwards leave it false, so a
-  // value-only caller of forward() pays nothing for that work.
-  bool unit_reverse_follows = false;
   // The runner has bound data other than the module's own
   // (InterpRunner::set_data). A kernel must then not use anything that a
   // pass read from the module's data while it prepared the program.

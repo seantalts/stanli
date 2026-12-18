@@ -137,10 +137,8 @@ int64_t structured_output_width(const KernelCtx& ctx) {
     return ctx.idata[2];
 }
 
-// The prim vector overload uses Eigen's packet tanh, whereas Matrix<var>
-// calls scalar std::tanh. Follow the pinned cholesky_corr_constrain algorithm
-// with scalar transcendentals so the forward values agree with the tape that
-// structured_bwd replays. Value-only evaluation retains the prim overload.
+// The pinned cholesky_corr_constrain algorithm with scalar tanh, keeping
+// each step's values in `retained` for cholesky_corr_bwd_batch.
 Eigen::MatrixXd cholesky_corr_rev_values(
     const Eigen::Map<const Eigen::VectorXd>& y, int K, double& lp,
     double* retained, bool& eligible) {
@@ -183,10 +181,8 @@ Eigen::MatrixXd cholesky_corr_rev_values(
   return x;
 }
 
-// The var overload of multiply_lower_tri_self_transpose forms L * L' with an
-// Eigen triangular product, which rounds differently from the prim loop of
-// dot products. Use the same product so the forward values agree with the
-// tape structured_bwd replays and with CmdStan's log density.
+// cov_matrix_constrain: L * L' of the lower triangular L that y fills, with
+// an Eigen triangular product.
 Eigen::MatrixXd cov_matrix_rev_values(
     const Eigen::Map<const Eigen::VectorXd>& y, Eigen::Index K, double& lp) {
   stan::math::check_size_match("cov_matrix_constrain", "x.size()", y.size(),
@@ -210,7 +206,7 @@ void structured_fwd(KernelCtx& ctx) {
   const int64_t inner_con = structured_output_width<K, IsMatrix>(ctx);
   double lp = 0.0;
   if constexpr (K == CallableTransformKind::CholeskyFactorCorr)
-    ctx.scratch[0] = values_only(ctx) ? 0.0 : 1.0;
+    ctx.scratch[0] = 1.0;
   for (int64_t b = 0; b < nb; ++b) {
     if constexpr (structured::kMatrixRaw<K, IsMatrix>) {
       const int64_t raw_rows =
@@ -228,23 +224,18 @@ void structured_fwd(KernelCtx& ctx) {
       const Eigen::Map<const Eigen::VectorXd> y(ctx.in[0].data + b * inner_raw,
                                                 inner_raw);
       if constexpr (K == CallableTransformKind::CholeskyFactorCorr) {
-        if (!values_only(ctx)) {
-          bool eligible = ctx.scratch[0] != 0.0;
-          double* retained =
-              ctx.scratch + 1 + b * (3 * inner_raw + ctx.idata[2]);
-          const auto x =
-              cholesky_corr_rev_values(y, ctx.idata[2], lp, retained, eligible);
-          ctx.scratch[0] = eligible ? 1.0 : 0.0;
-          std::copy_n(x.data(), inner_con, ctx.out.data + b * inner_con);
-          continue;
-        }
+        bool eligible = ctx.scratch[0] != 0.0;
+        double* retained = ctx.scratch + 1 + b * (3 * inner_raw + ctx.idata[2]);
+        const auto x =
+            cholesky_corr_rev_values(y, ctx.idata[2], lp, retained, eligible);
+        ctx.scratch[0] = eligible ? 1.0 : 0.0;
+        std::copy_n(x.data(), inner_con, ctx.out.data + b * inner_con);
+        continue;
       }
       if constexpr (K == CallableTransformKind::CovMatrix) {
-        if (!values_only(ctx)) {
-          const auto x = cov_matrix_rev_values(y, ctx.idata[2], lp);
-          std::copy_n(x.data(), inner_con, ctx.out.data + b * inner_con);
-          continue;
-        }
+        const auto x = cov_matrix_rev_values(y, ctx.idata[2], lp);
+        std::copy_n(x.data(), inner_con, ctx.out.data + b * inner_con);
+        continue;
       }
       const auto x = apply_structured<K>(y, lp, ctx);
       for (int64_t i = 0; i < inner_con; ++i)
