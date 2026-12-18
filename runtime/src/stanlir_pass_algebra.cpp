@@ -2051,6 +2051,7 @@ class Cse {
                       (uint64_t)s.may_throw << 40 |
                       (uint64_t)s.primal_read_mask << 48 |
                       (uint64_t)s.adjoint_mask << 56);
+        key.push_back((uint64_t)s.noexcept_call);
         key.push_back((uint64_t)(uintptr_t)s.forward);
         key.push_back((uint64_t)(uintptr_t)s.backward);
         key.push_back((uint64_t)(uintptr_t)s.primal_reads);

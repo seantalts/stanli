@@ -561,6 +561,14 @@ struct Verifier {
             return fail("invalid KernelCall sub " + std::to_string(op.sub),
                         fn_id, r, oi);
           }
+          if (m.sites[op.aux].noexcept_call &&
+              !calls_directly(m.sites[op.aux])) {
+            pop_scope();
+            return fail("CallKernel site " + std::to_string(op.aux) +
+                            " is noexcept_call but may throw or needs a "
+                            "context field that a direct call leaves unset",
+                        fn_id, r, oi);
+          }
           const KernelCall call = static_cast<KernelCall>(op.sub);
           if (stage == IrStage::High && call != KernelCall::Forward) {
             pop_scope();

@@ -428,24 +428,13 @@ struct WorkWalker {
       }
     }
   }
-  // A scalar Const's value, also through the checked bounds of a For
-  // (STANLI_JIT_SITE_LOOP_BOUNDS returns its operands unchanged).
+  // A scalar Const's value.
   bool constant(ValueId v, double* x) const {
-    for (int hops = 0; hops < 4; ++hops) {
-      if (v.v >= def.size() || !def[v.v].valid()) return false;
-      const Op d = m.op(def[v.v]);
-      if (d.kind == OpKind::Const) {
-        if (d.aux >= m.pool.size()) return false;
-        *x = m.pool[d.aux];
-        return true;
-      }
-      if (d.kind != OpKind::CallKernel || d.aux >= m.sites.size() ||
-          m.sites[d.aux].opcode != STANLI_JIT_SITE_LOOP_BOUNDS || d.n_in != 2 ||
-          d.n_out != 2)
-        return false;
-      v = m.in(d, m.out(d, 0) == v ? 0 : 1);
-    }
-    return false;
+    if (v.v >= def.size() || !def[v.v].valid()) return false;
+    const Op d = m.op(def[v.v]);
+    if (d.kind != OpKind::Const || d.aux >= m.pool.size()) return false;
+    *x = m.pool[d.aux];
+    return true;
   }
   uint64_t region(RegionId r) {
     uint64_t w = 0;

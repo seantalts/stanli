@@ -44,38 +44,6 @@
 extern "C" {
 #endif
 
-/* Reserved kernel site opcodes (KernelSite::opcode). Generated
- * code may compute these runtime kernels inline and call the kernel only
- * when the inline checks fail; a generator that does not know them calls
- * the kernel.
- *   TABLE_READ: forward (cursor) -> out[len]. KernelCtx::udata points to
- *     { const double* data; int64_t size; }. When cursor >= 0 and
- *     (int64_t)cursor <= size - len, out = data[cursor, cursor + len).
- *   LOOP_BOUNDS: forward (lo, hi) -> (lo, hi). When both are integers in
- *     int32_t's range, the outputs are the inputs. */
-/*   NOEXCEPT: forward and backward are noexcept (never throw, no scratch,
- *     no dynamic lengths, no state). Generated code calls
- *     site_fns[2 * site + backward](ctx) directly without jit_call_kernel.
- *   DIRECT_COMP: like NOEXCEPT, and for a kCompensated backward call with a
- *     single active input whose cell has a compensation cell, generated code
- *     passes that compensation buffer directly in ctx.scratch instead of
- *     folding through a temporary buffer.
- *   RANGED_DOT: OP_DOT (variant 0 or kDotEigen, no scratch, no state, no
- *     unit seed) of two runtime ranges: dyn_lengths 0x83 (kDynamicRange of
- *     inputs 0 and 1), dyn_extent_in 2, so input 2 + 2j is range j's lo and
- *     3 + 2j its hi. The lowering has checked both ranges and that their
- *     lengths match. The forward is dot_value(a + lo_a - 1, b + lo_b - 1,
- *     n, variant), n 0 for empty ranges. The backward adds out_adj * b[k]
- *     to a's adjoint at lo_a - 1 + k for every k, and then out_adj * a[k]
- *     to b's, each where the site's adjoint mask and a cell allow; a
- *     kCompensated call adds each term to a cell of its own as one folded
- *     term. Generated code may compute both inline. */
-#define STANLI_JIT_SITE_TABLE_READ 0xFFFFu
-#define STANLI_JIT_SITE_LOOP_BOUNDS 0xFFFEu
-#define STANLI_JIT_SITE_NOEXCEPT 0xFFFDu
-#define STANLI_JIT_SITE_DIRECT_COMP 0xFFFCu
-#define STANLI_JIT_SITE_RANGED_DOT 0xFFFBu
-
 /* The entry points of one compiled module. */
 #define STANLI_JIT_ENTRY_FWD 0
 #define STANLI_JIT_ENTRY_BWD 1

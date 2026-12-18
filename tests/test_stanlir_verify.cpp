@@ -2487,6 +2487,49 @@ void test_dynamic_range_site_layout() {
   }
 }
 
+// A site whose kernels the engines call without the trampoline must not
+// throw and must not need the context fields that a direct call leaves
+// unset (calls_directly).
+void test_noexcept_call_sites() {
+  for (const bool throws : {false, true}) {
+    Module m;
+    Builder b(m);
+    b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    KernelSite site;
+    site.n_in = 1;
+    site.may_throw = throws;
+    site.noexcept_call = true;
+    const uint32_t sid = (uint32_t)m.sites.size();
+    m.sites.push_back(site);
+    b.emit(OpKind::CallKernel, (uint16_t)KernelCall::Forward, {x}, {}, sid);
+    expect(calls_directly(m.sites[sid]) == !throws,
+           "calls_directly follows may_throw");
+    if (throws)
+      expect_invalid(m, IrStage::High, "noexcept_call site that may throw",
+                     "is noexcept_call but may throw");
+    else
+      expect_valid(m, IrStage::High, "noexcept_call site");
+  }
+  // lower_to_core's reduction sites are such sites, with no opcode.
+  Module m;
+  Builder b(m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId x = b.param(Type::vec(40));
+  b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Exp, x)));
+  build_reverse_ad(m, fn);
+  lower_to_core(m);
+  int direct = 0;
+  for (const KernelSite& s : m.sites)
+    if (s.noexcept_call) {
+      ++direct;
+      expect(s.opcode == 0 && calls_directly(s),
+             "reduction site is called directly and keeps no opcode");
+    }
+  expect(direct > 0, "lower_to_core makes direct-call reduction sites");
+  expect_valid(m, IrStage::Core, "reduction sites after lower_to_core");
+}
+
 int main() {
   test_structural_bounds();
   test_stage_and_arity();
@@ -2508,6 +2551,7 @@ int main() {
   test_for_block_and_keep_unread_invariants();
   test_custom_vjp_rules();
   test_dynamic_range_site_layout();
+  test_noexcept_call_sites();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;

@@ -148,7 +148,7 @@ void lower_to_core(Module& m) {
     if (it != fwd_sites.end()) return it->second;
     const uint32_t id = static_cast<uint32_t>(m.sites.size());
     KernelSite site;
-    site.opcode = STANLI_JIT_SITE_NOEXCEPT;
+    site.noexcept_call = true;
     site.n_in = 1;
     site.forward = fn;
     site.backward = nullptr;
@@ -175,7 +175,7 @@ void lower_to_core(Module& m) {
     if (it != bwd_sites.end()) return it->second;
     const uint32_t id = static_cast<uint32_t>(m.sites.size());
     KernelSite site;
-    site.opcode = STANLI_JIT_SITE_NOEXCEPT;
+    site.noexcept_call = true;
     site.n_in = 2;
     site.forward = nullptr;
     site.backward = fn;

@@ -4649,7 +4649,7 @@ class VmCompiler {
     }
     const uint32_t idx = (uint32_t)vm_->kernels.size();
     vm_->kernels.push_back(kc);
-    if (site.opcode == STANLI_JIT_SITE_NOEXCEPT) {
+    if (calls_directly(site)) {
       emit(backward ? VmOp::CallKernelNoexceptBwd : VmOp::CallKernelNoexceptFwd,
            0, 0, idx);
     } else {

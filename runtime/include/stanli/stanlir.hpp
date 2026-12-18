@@ -405,7 +405,22 @@ struct KernelSite {
   // immutable table). The Bwd may run it again from the same operands
   // instead of saving its result on the tape.
   bool rematerializable = false;
+  // The engines may call forward and backward directly, without the
+  // stanli_ir_call trampoline that catches exceptions: both are noexcept
+  // and allocate nothing, and they read only the context's inputs, output,
+  // idata and input adjoints. C++ exceptions must never unwind through
+  // generated code, so a site sets this only when its kernels are proved
+  // never to throw, not merely when may_throw is false (which a kernel
+  // that can raise std::bad_alloc also has). See calls_directly.
+  bool noexcept_call = false;
 };
+
+// Whether the engines call `s`'s kernels directly (KernelSite::noexcept_call
+// and none of the context fields that a direct call leaves unset).
+inline bool calls_directly(const KernelSite& s) {
+  return s.noexcept_call && !s.may_throw && s.dyn_lengths == 0 &&
+         !s.stateful && !s.make_state && s.scratch_len == 0 && !s.udata;
+}
 
 // The shape that Kernel::scratch_size and make_state size a site's call
 // from, with `unit_seed` in place of KernelSite::unit_seed: a pass may size

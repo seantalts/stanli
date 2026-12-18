@@ -1573,9 +1573,7 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
     check_rc(rc);
     return true;
   }
-  const bool nothrow =
-      fn != nullptr && (site.opcode == STANLI_JIT_SITE_NOEXCEPT ||
-                        site.opcode == STANLI_JIT_SITE_DIRECT_COMP);
+  const bool nothrow = fn != nullptr && calls_directly(site);
   const KernelSlot* slot = ks.get();
   code_.kernels.push_back(std::move(ks));
   const int32_t scratch_at = (int32_t)offsetof(KernelCtx, scratch);
