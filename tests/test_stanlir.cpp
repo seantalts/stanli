@@ -4282,14 +4282,16 @@ void test_tape_push_bits_trips() {
       const char* name;
       bool cpp, force_slow;
     };
-    std::vector<Engine> engines{{"jit", false, false},
-                                {"cpp_jit", true, false}};
+    std::vector<Engine> engines{{"jit", false, false}};
+    if (cpp_jit_compiled_in()) {
+      engines.push_back({"cpp_jit", true, false});
 #ifndef STANLI_NO_DEBUG_SWITCHES
-    engines.push_back({"cpp_jit force_slow", true, true});
+      engines.push_back({"cpp_jit force_slow", true, true});
 #else
-    std::printf("  %s: cpp_jit force_slow needs STANLI_DEBUG_SWITCHES=ON\n",
-                tag.c_str());
+      std::printf("  %s: cpp_jit force_slow needs STANLI_DEBUG_SWITCHES=ON\n",
+                  tag.c_str());
 #endif
+    }
     for (const Engine& en : engines) {
       const std::string who = tag + " " + en.name;
       JitPolicy pol;
