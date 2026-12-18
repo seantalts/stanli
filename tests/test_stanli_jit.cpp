@@ -293,6 +293,64 @@ void test_tape_growth() {
   }
 }
 
+// A For loop whose yield swaps its two carried vectors of width w, so that
+// each trip must read both before it writes either. With constant bounds
+// and 3 trips the JIT unrolls the loop; with 1001 trips, or bounds from
+// the data, it emits a loop. A vector longer than the JIT holds in
+// registers makes the compile fail, and the runner interprets.
+// lp = 3 * sum(a) + sum(b) after the trips, from a = theta * (1..w) and
+// b = 2 * a.
+std::unique_ptr<Model> swap_loop(int w, int trips, bool from_data) {
+  return make([&](Builder& b) {
+    if (from_data) b.module().data_pool = {(double)trips - 1};
+    const ValueId th = b.param(Type::scalar());
+    std::vector<double> ramp((size_t)w);
+    for (int k = 0; k < w; ++k) ramp[(size_t)k] = k + 1.0;
+    const ValueId a0 = b.binary(BinaryOp::Mul, b.broadcast(th, Type::vec(w)),
+                                b.constant_vec(ramp));
+    const ValueId b0 = b.binary(BinaryOp::Mul, a0, b.constant(2.0));
+    const ValueId hi = from_data
+                           ? b.cast(CastOp::ToI32, b.data(Type::scalar(), 0))
+                           : b.constant_i32(trips - 1);
+    const auto out = b.for_loop(b.constant_i32(0), hi, {a0, b0},
+                                [&](ValueId, const std::vector<ValueId>& c) {
+                                  return std::vector<ValueId>{c[1], c[0]};
+                                });
+    b.target_add(b.binary(BinaryOp::Mul, b.reduce(ReduceOp::Sum, out[0]),
+                          b.constant(3.0)));
+    b.target_add(b.reduce(ReduceOp::Sum, out[1]));
+  });
+}
+
+void test_permuted_yields() {
+  for (const int w : {1, 2, 40})
+    for (const int trips : {3, 1001})
+      for (const bool from_data : {false, true}) {
+        const std::string what = "swap w=" + std::to_string(w) +
+                                 " trips=" + std::to_string(trips) +
+                                 (from_data ? " data" : "");
+        auto M = swap_loop(w, trips, from_data);
+        const std::vector<double> x = {0.75};
+        // An odd trip count swaps the two: lp = 3 * 2s + s = 7s, where
+        // s = theta * w (w + 1) / 2.
+        const Grad want = gradient(*runner(*M), x);
+        const double s = 0.75 * w * (w + 1) / 2.0;
+        expect_true(what + " interpreter lp", same_bits(want.lp, 7.0 * s));
+        if (w <= 2) {
+          same_on_jit(what, *M, x);
+          continue;
+        }
+        const auto code = compile(*M, what);
+        expect_true(
+            what + " refuses: " + code->fallback(),
+            !code->compiled() &&
+                code->fallback().find("parallel yield") != std::string::npos);
+        auto rj = runner(*M);
+        rj->set_jit(code);
+        expect_true(what + " interpreted", same_grad(gradient(*rj, x), want));
+      }
+}
+
 // pow's pullback at the edges of its range: underflow, subnormal bases,
 // overflowing powers and seeds. lp = sum_k t[k] * pow(a[k], b[k]), so the
 // pullback of lane k gets the seed t[k].
@@ -361,6 +419,7 @@ int main() {
       {"large_function", test_large_function},
       {"many_carried_values", test_many_carried_values},
       {"tape_growth", test_tape_growth},
+      {"permuted_yields", test_permuted_yields},
       {"pow_pullback_edges", test_pow_pullback_edges},
   };
   for (const auto& c : cases) {
