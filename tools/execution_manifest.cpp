@@ -11,12 +11,24 @@
 // nested inside this one. --program prints the prepared log_prob and
 // write_array programs as text instead: every op of every function with its
 // operands and value types, every kernel site with its immediates, and the
-// constants. Two builds that prepare the same programs print the same text,
-// which is what tools/bench_select.py compares.
+// constants, and the child programs that kernel sites carry: outlined loops,
+// reduce_sum partial sums, solver callbacks (with the direct derivative
+// paths they enable) and the density kernel inside OP_RUNTIME_INT_DENSITY.
+// Two builds that prepare the same programs print the same text, which is
+// what tools/bench_select.py compares.
+#include <stanli/algebra.hpp>
+#include <stanli/callback.hpp>
 #include <stanli/compile.hpp>
+#include <stanli/dae.hpp>
+#include <stanli/density_layout.hpp>
+#include <stanli/density_registry.hpp>
 #include <stanli/execution_report.hpp>
+#include <stanli/ode.hpp>
+#include <stanli/ode_adjoint.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/parfor_loop.hpp>
+#include <stanli/quadrature.hpp>
+#include <stanli/reduce_sum.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/stanlir_runner.hpp>
@@ -57,6 +69,20 @@ std::string type_text(const stanli::ir::Type& t) {
   return o.str();
 }
 
+// The density kernel inside an OP_RUNTIME_INT_DENSITY site, or 0. Two
+// payloads share the opcode, told apart by the forward function as
+// stanlir_stdlib_inline.cpp tells them apart: log_prob's RuntimeOutcomeCall
+// and write_array's RuntimeIntDensity.
+uint16_t wrapped_density(const stanli::ir::KernelSite& site) {
+  if (site.opcode != stanli::OP_RUNTIME_INT_DENSITY || !site.udata) return 0;
+  if (site.forward == &stanli::ir::runtime_outcome_fwd)
+    return static_cast<const stanli::RuntimeOutcomeCall*>(site.udata.get())
+        ->opcode;
+  const auto* call =
+      static_cast<const stanli::RuntimeIntDensity*>(site.udata.get());
+  return call->spec ? call->spec->opcode : 0;
+}
+
 void print_region(std::ostringstream& o, const stanli::ir::Module& m,
                   stanli::ir::RegionId region, int depth) {
   using namespace stanli::ir;
@@ -75,8 +101,15 @@ void print_region(std::ostringstream& o, const stanli::ir::Module& m,
     o << " = " << stanli::ir::op_kind_name(op.kind) << "." << op.sub
       << " law=" << (int)op.law << " flags=" << (int)op.flags
       << " aux=" << op.aux;
-    if (op.kind == OpKind::CallKernel || op.kind == OpKind::Rng)
-      o << " (" << stanli::opcode_name(m.sites[op.aux].opcode) << ")";
+    if (op.kind == OpKind::CallKernel || op.kind == OpKind::Rng) {
+      const KernelSite& site = m.sites[op.aux];
+      o << " (" << stanli::opcode_name(site.opcode) << ")";
+      // The kernel that the call runs inside, so that a search for one
+      // opcode also finds the calls that wrap it. Only a live call gets
+      // this mark: inlining can leave a site that no op calls.
+      if (const uint16_t inner = wrapped_density(site))
+        o << " (" << stanli::opcode_name(inner) << ")";
+    }
     for (uint16_t k = 0; k < op.n_in; ++k) o << " %" << m.in(op, k).v;
     o << "\n";
     for (uint16_t k = 0; k < op.n_regions; ++k)
@@ -103,7 +136,114 @@ std::string json_string(const std::string& s) {
   return o + "\"";
 }
 
-void program_body(std::ostringstream& o, const stanli::ir::StanLirProgram& p) {
+void program_body(std::ostringstream& o, const stanli::ir::StanLirProgram& p,
+                  int depth);
+
+// The user function that a solver site calls back, by the name that each
+// solver's payload keeps it under (as execution_report.cpp reads them).
+std::string callback_name(uint16_t opcode, const void* data) {
+  switch (opcode) {
+    case stanli::OP_ODE:
+      return static_cast<const stanli::OdeSpec*>(data)->rhs_name;
+    case stanli::OP_ODE_ADJOINT:
+      return static_cast<const stanli::OdeAdjointSpec*>(data)->rhs_name;
+    case stanli::OP_DAE:
+      return static_cast<const stanli::DaeSpec*>(data)->residual_name;
+    case stanli::OP_ALGEBRA_SOLVER:
+      return static_cast<const stanli::AlgebraSpec*>(data)->system_name;
+    default:
+      return static_cast<const stanli::QuadratureSpec*>(data)->callback_name;
+  }
+}
+
+// The child programs and settings that kernel site `k` carries in its
+// payload, each as a nested program_body between a header line and an
+// "end" line. They are part of what was prepared: a change to a reduce_sum
+// partial sum or a solver's callback changes them and nothing else.
+void site_children(std::ostringstream& o, const stanli::ir::KernelSite& site,
+                   size_t k, int depth) {
+  if (site.udata == nullptr) return;
+  // As execution_report.cpp: a guard against a payload that leads back to
+  // a program already being printed.
+  if (depth > 64) {
+    o << "children " << k << " depth_limit\n";
+    return;
+  }
+  const void* data = site.udata.get();
+  const auto window = [&o](const stanli::ChildWindow& b) {
+    o << " bind(" << b.input << "," << b.offset << "," << b.len << "," << b.at
+      << "," << b.active << "," << b.rows << "," << b.span << ")";
+  };
+  if (site.opcode == stanli::OP_PAR_FOR) {
+    // An outlined loop's child program.
+    const auto& spec = *static_cast<const stanli::ParForSpec*>(data);
+    o << "parfor " << k << " lo=" << spec.lo << " hi=" << spec.hi
+      << " chunks=" << spec.chunks;
+    for (const auto& b : spec.bindings) window(b);
+    o << "\n";
+    if (spec.program && spec.program->module)
+      program_body(o, *spec.program, depth + 1);
+    o << "end parfor " << k << "\n";
+  } else if (site.opcode == stanli::OP_REDUCE_SUM) {
+    // One child program per partial sum, with the windows it reads.
+    const auto& spec = *static_cast<const stanli::ReduceSumSpec*>(data);
+    for (size_t i = 0; i < spec.children.size(); ++i) {
+      const auto& child = spec.children[i];
+      o << "reduce_sum " << k << " child " << i;
+      for (const auto& b : child.windows) window(b);
+      o << "\n";
+      if (child.program && child.program->module)
+        program_body(o, *child.program, depth + 1);
+      o << "end reduce_sum " << k << " child " << i << "\n";
+    }
+  } else if (site.opcode == stanli::OP_RUNTIME_INT_DENSITY) {
+    // The density kernel that the op runs on integers read at run time
+    // (see wrapped_density), and how it reads them.
+    const uint16_t inner = wrapped_density(site);
+    o << "runtime_int_density " << k
+      << " inner=" << (inner ? stanli::opcode_name(inner) : "none");
+    if (site.forward == &stanli::ir::runtime_outcome_fwd) {
+      const auto& call = *static_cast<const stanli::RuntimeOutcomeCall*>(data);
+      o << " variant=" << (int)call.variant << " n_int=" << call.n_int
+        << " idata";
+      for (int v : call.idata) o << " " << v;
+      o << " slots";
+      for (const auto& [at, arg] : call.slots) o << " " << at << ":" << arg;
+    } else {
+      const auto& call = *static_cast<const stanli::RuntimeIntDensity*>(data);
+      o << " name=" << call.name << " propto=" << call.propto << " args";
+      for (const auto& a : call.arguments)
+        o << " " << (a.integer ? "int" : "real") << "(" << a.scalar << ","
+          << a.data_only << "," << a.offset << "," << a.len << ")";
+    }
+    o << "\n";
+  } else if (const stanli::RetainedCallback* cb =
+                 stanli::solver_callback(site.opcode, data)) {
+    // A solver's callback: its compiled program, or why the MIR interpreter
+    // serves it instead, and which direct derivative paths are on.
+    o << "callback " << k
+      << " name=" << json_string(callback_name(site.opcode, data))
+      << " compiled=" << (cb->prog != nullptr)
+      << " why=" << json_string(cb->prog_why);
+    if (site.opcode == stanli::OP_ODE) {
+      const auto& ode = *static_cast<const stanli::OdeSpec*>(data);
+      o << " direct_rk=" << (ode.direct_rk != nullptr)
+        << " direct_rk_enabled=" << ode.direct_rk_enabled
+        << " direct_rk_why=" << json_string(ode.direct_rk_why);
+    } else if (site.opcode == stanli::OP_QUADRATURE) {
+      const auto& quad = *static_cast<const stanli::QuadratureSpec*>(data);
+      o << " direct_adj=" << (quad.direct_adj != nullptr)
+        << " direct_adj_enabled=" << quad.direct_adj_enabled
+        << " direct_adj_why=" << json_string(quad.direct_adj_why);
+    }
+    o << "\n";
+    if (cb->prog && cb->prog->module) program_body(o, *cb->prog, depth + 1);
+    o << "end callback " << k << "\n";
+  }
+}
+
+void program_body(std::ostringstream& o, const stanli::ir::StanLirProgram& p,
+                  int depth) {
   using namespace stanli::ir;
   const Module& m = *p.module;
   o << "kind=" << (int)p.kind << " plain=" << p.plain_fn << " wa=" << p.wa_fn
@@ -147,19 +287,7 @@ void program_body(std::ostringstream& o, const stanli::ir::StanLirProgram& p) {
     o << " out " << site.out_len << " idata";
     for (int32_t v : site.idata) o << " " << v;
     o << "\n";
-    // An outlined loop's child program is part of what was prepared.
-    if (site.opcode == stanli::OP_PAR_FOR && site.udata != nullptr) {
-      const auto& spec =
-          *static_cast<const stanli::ParForSpec*>(site.udata.get());
-      o << "parfor " << k << " lo=" << spec.lo << " hi=" << spec.hi
-        << " chunks=" << spec.chunks;
-      for (const auto& b : spec.bindings)
-        o << " bind(" << b.input << "," << b.offset << "," << b.len << ","
-          << b.at << "," << b.active << "," << b.rows << "," << b.span << ")";
-      o << "\n";
-      if (spec.program && spec.program->module) program_body(o, *spec.program);
-      o << "end parfor " << k << "\n";
-    }
+    site_children(o, site, k, depth);
   }
   o << "pool";
   for (double v : m.pool) o << " " << bits(v);
@@ -209,7 +337,7 @@ std::string program_text(const char* name, const stanli::ModelProgram& mp) {
   for (int64_t n : mp.slot_lens) o << " " << n;
   o << "\n";
   if (!mp.program || !mp.program->module) return o.str() + "none\n";
-  program_body(o, *mp.program);
+  program_body(o, *mp.program, 0);
   return o.str();
 }
 

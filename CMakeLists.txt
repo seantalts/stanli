@@ -1536,6 +1536,17 @@ if(NOT EMSCRIPTEN)
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_callback_geometry.py
             $<TARGET_FILE:stanli_check> $<TARGET_FILE:execution_manifest>
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  # A reduce_sum keeps its own site only in a build with STAN_THREADS.
+  if(STANLI_THREADS AND NOT EMSCRIPTEN)
+    set(_manifest_threads ON)
+  else()
+    set(_manifest_threads OFF)
+  endif()
+  add_test(NAME execution_manifest_program
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_execution_manifest_program.py
+            $<TARGET_FILE:stanli_check> $<TARGET_FILE:execution_manifest>
+            ${_manifest_threads}
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   # Native hosts initialize the sanitizer runtime before the C ABI library;
   # an ordinary Python interpreter cannot load that library with ctypes.
   add_executable(capi_execution_report tests/capi_execution_report.cpp)
