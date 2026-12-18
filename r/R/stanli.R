@@ -132,9 +132,24 @@ nested_cells <- function(var, rank, name) {
   }
   walk(var, 1L, integer())
   if (!length(values)) return(list(values = list(), dims = dims))
-  serial <- vapply(index, function(at)
-    sum((at - 1L) * cumprod(c(1, utils::head(dims, -1L)))), numeric(1))
+  strides <- col_major_strides(dims)
+  serial <- vapply(index, function(at) sum((at - 1L) * strides), numeric(1))
   list(values = values[order(serial)], dims = dims)
+}
+
+# The step between neighbours along each axis of an array stored with its
+# first index fastest, as Stan stores arrays.
+col_major_strides <- function(dims) cumprod(c(1, utils::head(dims, -1L)))
+
+# Array-index steps such as "[1,2]" as an integer matrix, one row per key:
+# the dims that the keys span, and the order that puts the keys first index
+# fastest.
+parse_bracket_indices <- function(keys) {
+  index <- do.call(rbind, lapply(strsplit(gsub("\\[|\\]", "", keys), ",",
+                                          fixed = TRUE), as.integer))
+  dims <- as.integer(apply(index, 2L, max))
+  list(dims = dims,
+       order = order(as.vector((index - 1L) %*% col_major_strides(dims))))
 }
 
 # An array of tuples nested as the JSON reader expects it. The reader, like
@@ -236,10 +251,6 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
                          seed = NULL, threads_per_chain = 1, include_paths = NULL,
                          allow_interpreter = TRUE,
                          parallel_blas = FALSE) {
-  # Consume any one-shot compile cache hook before compile_stan_mir() so a
-  # warning handler that builds another model cannot steal the outer hook.
-  on_compiled <- .cstan_mir_cache$on_compiled
-  .cstan_mir_cache$on_compiled <- NULL
   seed_omitted <- is.null(seed)
   if (!seed_omitted) check_integer(seed, "seed", min = 0L)
   check_integer(threads_per_chain, "threads_per_chain", min = 1L)
@@ -259,7 +270,6 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
     # bundled JavaScript compiler.
     mir <- compile_stan_mir(code, include_paths, file = source_file,
                             model_only = TRUE)
-    if (is.function(on_compiled)) on_compiled(mir)
   }
   data_json <- if (is.null(data)) {
     "{}"
@@ -501,9 +511,7 @@ variable_groups <- function(variables) {
     if (identical(slots, base)) return(variables[[base]])
     first <- vapply(slots, function(s) tuple_steps(s)[1L], "")
     if (!startsWith(first[1L], "[")) return(integer(0))
-    index <- do.call(rbind, lapply(strsplit(gsub("\\[|\\]", "", first), ","),
-                                   as.integer))
-    as.integer(apply(index, 2L, max))
+    parse_bracket_indices(first)$dims
   })
   stats::setNames(groups, unique(bases))
 }
@@ -511,20 +519,28 @@ variable_groups <- function(variables) {
 # A tuple's slots as nested lists keyed "1", "2", ..., CmdStan's JSON shape.
 # An array of tuples puts its dims after the leading dim of each slot's
 # values, before the slot's own dims.
-nest_tuple_slots <- function(slots) {
+nest_tuple_slots <- function(slots) fold_tuple_slots(slots, stack_tuple_elements)
+
+# A tuple's slots, named as the runtime names them (`g.2:1.3`), folded into
+# one tree: a tuple is a list keyed "1", "2", ... in slot order, and an array
+# of tuples is `combine_array(elements, dims)`, with the elements first index
+# fastest whatever order the slots came in.
+fold_tuple_slots <- function(slots, combine_array) {
   steps <- lapply(names(slots), tuple_steps)
-  build <- function(entries) {
-    if (length(entries) == 1L && !length(steps[[entries]])) return(slots[[entries]])
-    keys <- vapply(entries, function(i) steps[[i]][1L], "")
-    for (i in entries) steps[[i]] <<- steps[[i]][-1L]
-    groups <- lapply(unique(keys), function(k) build(entries[keys == k]))
-    if (!startsWith(keys[1L], "["))
-      return(stats::setNames(groups, unique(keys))[order(as.integer(unique(keys)))])
-    index <- do.call(rbind, lapply(strsplit(gsub("\\[|\\]", "", unique(keys)), ","),
-                                   as.integer))
-    stack_tuple_elements(groups, as.integer(apply(index, 2L, max)))
+  build <- function(entries, depth) {
+    if (length(entries) == 1L && length(steps[[entries]]) < depth)
+      return(slots[[entries]])
+    keys <- vapply(entries, function(i) steps[[i]][depth], "")
+    unique_keys <- unique(keys)
+    child <- function(k) build(entries[keys == k], depth + 1L)
+    if (!startsWith(unique_keys[1L], "[")) {
+      unique_keys <- unique_keys[order(as.integer(unique_keys))]
+      return(stats::setNames(lapply(unique_keys, child), unique_keys))
+    }
+    index <- parse_bracket_indices(unique_keys)
+    combine_array(lapply(unique_keys[index$order], child), index$dims)
   }
-  build(seq_along(slots))
+  build(seq_along(slots), 1L)
 }
 
 stack_tuple_elements <- function(elements, dims) {
@@ -728,28 +744,10 @@ preserve_random_seed <- function(expr) {
 # turn into JSON; otherwise it is nested as reader_nest() says, ready for
 # the JSON reader.
 tuple_init_value <- function(slots, natural = FALSE) {
-  steps <- lapply(names(slots), tuple_steps)
-  build <- function(entries, depth) {
-    if (length(entries) == 1L && length(steps[[entries]]) < depth)
-      return(slots[[entries]])
-    keys <- vapply(entries, function(i) steps[[i]][depth], "")
-    unique_keys <- unique(keys)
-    if (!startsWith(unique_keys[1L], "[")) {
-      unique_keys <- unique_keys[order(as.integer(unique_keys))]
-      return(stats::setNames(lapply(unique_keys, function(k)
-        build(entries[keys == k], depth + 1L)), unique_keys))
-    }
-    index <- do.call(rbind, lapply(strsplit(gsub("\\[|\\]", "", unique_keys),
-                                            ",", fixed = TRUE), as.integer))
-    dims <- apply(index, 2L, max)
-    serial <- as.vector((index - 1L) %*% cumprod(c(1, utils::head(dims, -1L))))
-    elements <- lapply(unique_keys[order(serial)], function(k)
-      build(entries[keys == k], depth + 1L))
-    if (!natural) return(reader_nest(elements, dims))
+  fold_tuple_slots(slots, if (natural) function(elements, dims) {
     dim(elements) <- dims
     elements
-  }
-  build(seq_along(slots), 1L)
+  } else reader_nest)
 }
 
 # The seed for the random parameters that chain `chain`'s init leaves out:
@@ -1020,22 +1018,19 @@ sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
   algorithm_interrupt(res, "sampling")
   run <- nuts_arrays(res, col_sel$columns)
   nchain <- res$chains
-  structure(list(draws = run$draws, sampler = run$sampler,
-                 unconstrained = run$unconstrained,
-                 columns = col_sel$columns, max_depth = max_depth, seed = seed,
-                 model = model, report = run$report,
-                 warmup_draws = if (isTRUE(save_warmup))
-                   as.integer(ceiling(warmup / max(1, thin))) else 0L,
-                 warmup = as.integer(warmup), thin = as.integer(max(1, thin)),
-                 samples = as.integer(samples), save_warmup = isTRUE(save_warmup),
-                 chains = as.integer(nchain), delta = as.double(delta),
-                 metric = metric, step_size = res$step_size,
-                 initial_step_size = if (is.null(step_size)) 1 else as.double(step_size),
-                 inv_metric = split_inv_metric(res$inv_metric, metric, nchain,
-                                               model$n_unconstrained),
-                 adapt_engaged = adapt_engaged, adapt_metric = adapt_metric,
-                 chain_id = chain_id, resume = res$resume),
-            class = "stanli_fit")
+  new_stanli_fit(
+    draws = run$draws, sampler = run$sampler, unconstrained = run$unconstrained,
+    columns = col_sel$columns, model = model, seed = seed, report = run$report,
+    warmup = warmup, samples = samples, thin = max(1, thin), chains = nchain,
+    chain_id = chain_id, save_warmup = isTRUE(save_warmup),
+    warmup_draws = if (isTRUE(save_warmup)) ceiling(warmup / max(1, thin)) else 0L,
+    max_depth = max_depth, delta = as.double(delta),
+    metric = metric, step_size = res$step_size,
+    initial_step_size = if (is.null(step_size)) 1 else as.double(step_size),
+    inv_metric = split_inv_metric(res$inv_metric, metric, nchain,
+                                  model$n_unconstrained),
+    adapt_engaged = adapt_engaged, adapt_metric = adapt_metric,
+    resume = res$resume)
 }
 
 # Resolve optional `pars` / `include` column filtering before sampling so
@@ -1139,7 +1134,7 @@ sample_more <- function(fit, samples = 1000, refresh = 100,
          "so only samples, refresh, show_messages, parallel_chains and ",
          "threads_per_chain can be given; got ", paste(extra, collapse = ", "), call. = FALSE)
   require_nuts_fit(fit, "sample_more()")
-  if (identical(fit$sampler_backend, "nutpie"))
+  if (!fit_spec(fit)$resumable)
     stop("this fit has no resume record: sample_nutpie() fits cannot be ",
          "continued", call. = FALSE)
   if (!is.list(fit$resume) || length(fit$resume) != fit$chains)

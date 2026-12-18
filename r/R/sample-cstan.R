@@ -56,10 +56,29 @@ sample_cstan <- function(model_code, data = list(), chains = 4, parallel_chains 
                          inv_metric = NULL, step_size = NULL,
                          adapt_engaged = NULL, adapt_metric = TRUE,
                          show_messages = TRUE, ...) {
-  # Consume any per-model cache handoff immediately so nested sample_cstan()
-  # calls inside user init callbacks never inherit the outer model's cache.
-  active <- .cstan_mir_cache$active
-  .cstan_mir_cache$active <- NULL
+  # Pass each argument on by name, so that it is evaluated here, lazily.
+  args <- setdiff(names(formals()), "...")
+  eval(as.call(c(sample_cstan_impl, stats::setNames(lapply(args, as.name), args),
+                 quote(...))))
+}
+
+# sample_cstan() with the same arguments and defaults, plus `mir_cache`: an
+# environment from cstan_model() that holds the model's compiled MIR in
+# `mir`. The first run compiles into it and later runs reuse it, so the
+# model compiles once and its #include files are read once. A test checks
+# that the two signatures agree.
+sample_cstan_impl <- function(model_code, data = list(), chains = 4,
+                              parallel_chains = chains,
+                              iter_warmup = 1000, iter_sampling = 1000,
+                              seed = NULL, init = NULL, adapt_delta = 0.8,
+                              max_treedepth = 10, thin = 1, save_warmup = FALSE,
+                              refresh = 100, init_radius = 2,
+                              pathfinder_init = NULL, threads_per_chain = 1,
+                              include_paths = NULL,
+                              metric = c("diag_e", "dense_e", "unit_e"),
+                              inv_metric = NULL, step_size = NULL,
+                              adapt_engaged = NULL, adapt_metric = TRUE,
+                              show_messages = TRUE, ..., mir_cache = NULL) {
   if (length(list(...))) stop("unsupported sample_cstan arguments: ",
                              paste(names(list(...)), collapse = ", "), call. = FALSE)
   for (name in c("chains", "parallel_chains", "threads_per_chain", "iter_sampling", "max_treedepth", "thin"))
@@ -88,23 +107,17 @@ sample_cstan <- function(model_code, data = list(), chains = 4, parallel_chains 
          "object or an MCMC fit", call. = FALSE)
   metric <- match.arg(metric)
   seed <- resolve_run_seed(seed)
-  use_cache <- !is.null(active) && identical(active$code, model_code) &&
-    identical(active$paths, include_paths)
-  if (use_cache && !is.null(active$mir)) {
-    model <- stanli_model(mir = active$mir, data = data, seed = seed,
-                          threads_per_chain = threads_per_chain)
-    model$model_code <- model_code
-  } else {
-    if (use_cache) {
-      prev_hook <- .cstan_mir_cache$on_compiled
-      .cstan_mir_cache$on_compiled <- function(m) {
-        active$mir <- m
-      }
-      on.exit(.cstan_mir_cache$on_compiled <- prev_hook, add = TRUE)
-    }
+  if (is.null(mir_cache)) {
     model <- stanli_model(code = model_code, data = data, seed = seed,
                           threads_per_chain = threads_per_chain,
                           include_paths = include_paths)
+  } else {
+    if (is.null(mir_cache$mir))
+      mir_cache$mir <- compile_stan_mir(model_code, include_paths,
+                                        model_only = TRUE)
+    model <- stanli_model(mir = mir_cache$mir, data = data, seed = seed,
+                          threads_per_chain = threads_per_chain)
+    model$model_code <- model_code
   }
   unconstrained <- NULL
   if (draws_init) init <- draws_inits(model, init, chains, seed)

@@ -54,9 +54,11 @@ stanfit_nuts_control <- function(x) {
   if (is.null(start) && !engaged && length(x$step_size) > 0L &&
       all(is.finite(x$step_size)) && length(unique(x$step_size)) == 1L)
     start <- x$step_size[1L]
-  c(list(adapt_delta = x$delta, max_treedepth = x$max_depth,
-         metric = if (is.null(x$metric)) "diag_e" else x$metric,
-         adapt_engaged = engaged),
+  # nutpie's mass matrix is not a Stan metric, so its fits record none.
+  metric <- fit_metric(x)
+  c(list(adapt_delta = x$delta, max_treedepth = x$max_depth),
+    if (!is.null(metric)) list(metric = metric),
+    list(adapt_engaged = engaged),
     if (identical(x$adapt_metric, FALSE)) list(adapt_metric = FALSE),
     if (!is.null(start)) list(stepsize = as.double(start)))
 }
@@ -67,7 +69,7 @@ stanfit_adaptation_info <- function(x, chain, control) {
     return("")
   number <- function(values) formatC(values, digits = 6L, format = "g")
   inv_metric <- if (length(x$inv_metric) >= chain) x$inv_metric[[chain]]
-  metric_lines <- switch(control$metric,
+  metric_lines <- if (!is.null(control$metric)) switch(control$metric,
     unit_e = "No free parameters for unit metric",
     diag_e = if (is.numeric(inv_metric))
       c("Diagonal elements of inverse mass matrix:",
@@ -259,22 +261,11 @@ as_stanfit.stanli_fit <- function(x, model = x$model, exclude = NULL, ...,
   live_model <- model
   model_columns <- if (!is.null(x$model$columns)) x$model$columns else x$columns
   stanfit_check_model(live_model, model_columns, dim(x$unconstrained)[3L])
-  algorithm <- fit_algorithm(x)
-  nuts <- algorithm == "sampling"
-  # an approximation: independent draws, no chain to diagnose
-  approximate <- !algorithm %in% c("sampling", "fixed_param", "walnuts")
-  required <- c("warmup", "thin", "samples", "save_warmup", "chains",
-                if (nuts) "delta")
-  if (!all(required %in% names(x)))
-    stop("this fit lacks sampling metadata; create it with the current ",
-         "sample_model() before using as_stanfit()", call. = FALSE)
+  nuts <- identical(fit_spec(x)$engine, "nuts")
+  spec <- validate_stanli_fit(x, require = if (nuts) "delta")
   shape <- dim(x$draws)
   saved_warmup <- if (x$save_warmup) ceiling(x$warmup / x$thin) else 0L
-  kept <- ceiling(x$samples / x$thin)
-  if (length(shape) != 3L || shape[1L] != kept + saved_warmup ||
-      shape[2L] != x$chains || shape[3L] != length(x$columns) ||
-      !identical(dim(x$sampler)[1:2], shape[1:2]) || kept < 1L)
-    stop("sampling metadata does not match the stored draws", call. = FALSE)
+  kept <- shape[1L] - saved_warmup
   if (!is.null(exclude) && (!is.character(exclude) || anyNA(exclude)))
     stop("exclude must be a character vector of variable names", call. = FALSE)
   # Dropped variables leave the stored draws only: the live model, and so
@@ -286,7 +277,7 @@ as_stanfit.stanli_fit <- function(x, model = x$model, exclude = NULL, ...,
   columns <- x$columns[kept_columns]
   # lp__ closes every fit; an approximation also has the density of the
   # approximation at each draw, as cmdstanr names it.
-  special <- if (approximate) c("lp__", "lp_approx__") else "lp__"
+  special <- spec$special
   kept_vars <- !(names(variables) %in% exclude |
                  variable_base(names(variables)) %in% exclude)
   layout <- variable_layout(c(variables[kept_vars],
@@ -304,21 +295,11 @@ as_stanfit.stanli_fit <- function(x, model = x$model, exclude = NULL, ...,
   # Fixed-parameter sampling has CmdStan's one diagnostic for it, and an
   # approximation has none, which is what brms builds from a CmdStan CSV of
   # a variational, Pathfinder or Laplace run.
-  sampler_names <- if (nuts) c("accept_stat__", "treedepth__", "stepsize__",
-                               "divergent__", "n_leapfrog__", "energy__")
-                   else if (approximate || algorithm == "walnuts") character(0)
-                   else "accept_stat__"
+  sampler_names <- spec$diagnostics
   control <- if (nuts) stanfit_nuts_control(x)
-  sampler_t <- if (nuts) paste0("NUTS(", control$metric, ")") else
-    if (algorithm == "walnuts") "WALNUTS" else if (!approximate) "Fixed_param"
-  method_args <- switch(algorithm,
-    sampling = list(method = "sampling", algorithm = "NUTS"),
-    fixed_param = list(method = "sampling", algorithm = "Fixed_param"),
-    walnuts = list(method = "sampling", algorithm = "WALNUTS"),
-    meanfield = , fullrank = list(method = "variational", algorithm = algorithm),
-    pathfinder = list(method = "pathfinder", algorithm = "lbfgs"),
-    laplace = list(method = "laplace", algorithm = "lbfgs"),
-    stop("unknown algorithm '", algorithm, "'", call. = FALSE))
+  sampler_t <- if (!is.null(control$metric))
+    paste0(spec$sampler_t, "(", control$metric, ")") else spec$sampler_t
+  method_args <- spec$rstan
   chains <- vector("list", x$chains)
   arguments <- vector("list", x$chains)
   chain_ids <- fit_chain_ids(x)
@@ -359,7 +340,7 @@ as_stanfit.stanli_fit <- function(x, model = x$model, exclude = NULL, ...,
     pars_oi = layout$parameters, dims_oi = layout$dimensions,
     fnames_oi = flat_names, n_flatnames = length(flat_names)
   )
-  if (algorithm %in% c("meanfield", "fullrank"))
+  if (identical(spec$rstan$method, "variational"))
     simulation$diagnostics <- stanfit_vb_diagnostics(
       chains[[1L]], x$sampler[, 1L, "lp__"] - x$sampler[, 1L, "lp_approx__"])
   description <- if (is.null(live_model)) x$model else live_model

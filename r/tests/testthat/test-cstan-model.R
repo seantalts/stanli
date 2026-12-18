@@ -1,26 +1,58 @@
+test_that("sample_cstan and its cached twin share one signature", {
+  impl <- as.list(formals(stanli:::sample_cstan_impl))
+  expect_identical(as.list(formals(sample_cstan)), impl[names(impl) != "mir_cache"])
+  expect_null(impl$mir_cache)
+})
+
+test_that("sample_cstan passes every argument on, including through wrappers", {
+  testthat::local_mocked_bindings(sample_cstan_impl=function(...) list(...), .package="stanli")
+  got <- sample_cstan("code", chains = 3, refresh = 0)
+  expect_identical(names(got), setdiff(names(formals(sample_cstan)), "..."))
+  expect_identical(got[c("model_code", "chains", "parallel_chains", "refresh", "seed")],
+                   list(model_code = "code", chains = 3, parallel_chains = 3,
+                        refresh = 0, seed = NULL))
+  expect_null(got$mir_cache)
+  # Arguments that arrive through another function's dots are evaluated
+  # where they were written.
+  wrapper <- function(...) sample_cstan("code", ...)
+  outer <- function(n) wrapper(chains = n, cpp_options = list())
+  got <- outer(5)
+  expect_identical(got$chains, 5)
+  expect_identical(got$cpp_options, list())
+})
+
 test_that("the model delegates sampling options without introducing new defaults", {
-  testthat::local_mocked_bindings(sample_cstan=function(...) list(...), .package="stanli")
+  testthat::local_mocked_bindings(sample_cstan_impl=function(...) list(...), .package="stanli")
   code <- "parameters { real a; } model { a ~ normal(0,1); }"
   model <- cstan_model(code)
   expect_s3_class(model,"stanli_cstanmodel")
   expect_identical(model$code(),code)
   expect_identical(model$model_name(),"stanli_model")
   expect_output(print(model),"stanli_model")
-  expect_identical(model$sample(),list(model_code=code))
+  first <- model$sample()
+  expect_identical(first[c("model_code", "include_paths")],
+                   list(model_code=code, include_paths=NULL))
+  expect_true(is.environment(first$mir_cache))
+  expect_identical(model$sample()$mir_cache, first$mir_cache)
   args <- list(data=list(y=1),chains=4,parallel_chains=2,iter_warmup=30,
     iter_sampling=31,init=list(a=.2),adapt_delta=.9,max_treedepth=8,
-    seed=42,thin=3,refresh=0,save_warmup=TRUE)
-  expect_identical(do.call(model$sample,c(args,list(threads_per_chain=1))),
-                   do.call(sample_cstan,c(list(model_code=code),args,list(threads_per_chain=1))))
+    seed=42,thin=3,refresh=0,save_warmup=TRUE,threads_per_chain=1)
+  through_model <- do.call(model$sample,args)
+  expect_identical(through_model[names(args)], args)
+  # Other include paths than the model's do not use its cache.
+  other <- model$sample(include_paths = tempdir())
+  expect_identical(other$include_paths, tempdir())
+  expect_null(other$mir_cache)
   path <- tempfile()
   on.exit(unlink(path), add=TRUE)
   saveRDS(model,path)
   expect_identical(readRDS(path)$code(),code)
-  expect_identical(readRDS(path)$sample(),model$sample())
+  expect_identical(readRDS(path)$sample()$model_code,code)
 })
 
 test_that("invalid model and sampler options fail before preparation", {
   testthat::local_mocked_bindings(stanli_model=function(...) stop("unexpected preparation"),
+                                 compile_stan_mir=function(...) stop("unexpected preparation"),
                                  .package="stanli")
   for (code in list(NULL,NA_character_,character(),c("a","b"),1,"", "  "))
     expect_error(cstan_model(code),"model_code must")

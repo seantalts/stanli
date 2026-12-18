@@ -229,6 +229,7 @@ test_that("sample_walnuts fits convert to draws and cmdstanr-style objects", {
   expect_identical(cs$metadata()$engine, "walnuts")
   expect_identical(cs$metadata()$sampler_diagnostics, character(0))
   expect_identical(dim(cs$sampler_diagnostics())[3L], 0L)
+  expect_identical(cs$metadata()$metric, NA_character_)
   expect_error(cs$inv_metric(), "sample_walnuts\\(\\).*no Stan inverse metric")
 })
 
@@ -238,6 +239,8 @@ test_that("sample_walnuts fits convert to stanfit", {
   fit <- walnuts_fit()
   sf <- as_stanfit(fit)
   expect_true(inherits(sf, "stanfit"))
+  expect_identical(sf@stan_args[[1L]]$sampler_t, "WALNUTS")
+  expect_null(sf@stan_args[[1L]]$control)
   expect_equal(as.vector(as.array(sf)[, , "mu"]), as.vector(fit$draws[, , "mu"]))
 })
 

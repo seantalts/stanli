@@ -19,8 +19,10 @@
 #'   CmdStanR's CSV order may differ.
 #' * `$metadata()` includes iteration counts **before** thinning, `thin`,
 #'   `save_warmup`, variable names, chain IDs, and sampler settings, including
-#'   `metric`, `step_size_adaptation` (the step size each chain holds after
-#'   warmup, `NA` when unavailable) and `adapt_engaged` (1 or 0).
+#'   `metric` (`NA` for a fit from [sample_nutpie()] or [sample_walnuts()],
+#'   whose samplers do not adapt a Stan metric), `step_size_adaptation` (the
+#'   step size each chain holds after warmup, `NA` when unavailable) and
+#'   `adapt_engaged` (1 or 0).
 #' * `$inv_metric(matrix = TRUE)` returns the inverse metric each chain holds
 #'   after warmup, as a list named by chain id. A `diag_e` metric is a diagonal
 #'   matrix when `matrix = TRUE` and a vector otherwise; a `dense_e` metric is
@@ -44,24 +46,8 @@
 as_cstanfit <- function(x) {
   if (inherits(x, "stanli_cstanfit")) return(x)
   if (!inherits(x, "stanli_fit")) stop("x must be a stanli_fit", call. = FALSE)
-  if (!is_walnuts_fit(x)) require_nuts_fit(x, "as_cstanfit()")
-  required <- c("warmup", "samples", "thin", "chains", "warmup_draws", "save_warmup")
-  if (!all(required %in% names(x)))
-    stop("fit lacks sampling metadata; sample with the current Stanli version", call. = FALSE)
-  for (name in c("warmup", "samples", "thin", "chains", "warmup_draws"))
-    check_integer(x[[name]], name,
-                  min = if (name %in% c("warmup", "warmup_draws")) 0L else 1L)
-  check_flag(x$save_warmup, "save_warmup")
-  warmup <- if (x$save_warmup) ceiling(x$warmup / x$thin) else 0L
-  dims <- c(warmup + ceiling(x$samples / x$thin), x$chains, length(x$columns))
-  diagnostics <- cstan_diagnostic_names(x)
-  if (!identical(dim(x$draws), as.integer(dims)) ||
-      length(dim(x$sampler)) != 3L ||
-      !identical(dim(x$sampler)[1:2], as.integer(dims[1:2])) ||
-      x$warmup_draws != warmup ||
-      (length(x$columns) > 0L && !identical(dimnames(x$draws)[[3L]], x$columns)) ||
-      !all(c("lp__", diagnostics) %in% dimnames(x$sampler)[[3L]]))
-    stop("fit arrays and sampling metadata do not agree", call. = FALSE)
+  if (is.null(fit_spec(x)$engine)) require_nuts_fit(x, "as_cstanfit()")
+  validate_stanli_fit(x, require = "warmup_draws")
   cstan_methods(x)
 }
 
@@ -107,9 +93,9 @@ cstan_summary <- function(x, variables = NULL, ...) {
   posterior::summarise_draws(cstan_draws(x, variables), ...)
 }
 
+# CmdStanR lists the diagnostics in alphabetical order.
 cstan_diagnostic_names <- function(x) {
-  if (is_walnuts_fit(x)) return(character(0))
-  c("accept_stat__", "divergent__", "energy__", "n_leapfrog__", "stepsize__", "treedepth__")
+  sort(fit_spec(x)$diagnostics, method = "radix")
 }
 
 cstan_diagnostics <- function(x, inc_warmup = FALSE, format = "draws_array") {
@@ -120,8 +106,8 @@ cstan_metadata <- function(x) {
   vars <- fit_column_variables(model_variables(x), x$columns)$variables
   layout <- variable_layout(c(list(lp__ = integer(0)),
                               variable_groups(vars)))
-  list(method = "sample", algorithm = "hmc",
-    engine = if (is_walnuts_fit(x)) "walnuts" else "nuts",
+  metric <- fit_metric(x)
+  list(method = "sample", algorithm = "hmc", engine = fit_spec(x)$engine,
     model_name = x$model$model_name, iter_warmup = x$warmup, iter_sampling = x$samples,
     thin = x$thin, save_warmup = x$save_warmup, chains = x$chains,
     id = fit_chain_ids(x), variables = c("lp__", x$columns),
@@ -129,19 +115,15 @@ cstan_metadata <- function(x) {
     stan_variable_sizes = lapply(layout$dimensions, function(d) if (length(d)) d else 1L),
     sampler_diagnostics = cstan_diagnostic_names(x), adapt_delta = x$delta,
     max_treedepth = x$max_depth, seed = x$seed,
-    metric = if (is.null(x$metric)) "diag_e" else x$metric,
+    metric = if (is.null(metric)) NA_character_ else metric,
     step_size_adaptation = if (is.null(x$step_size)) rep(NA_real_, x$chains) else x$step_size,
     adapt_engaged = if (is.null(x$adapt_engaged)) 1L else as.integer(x$adapt_engaged))
 }
 
 cstan_inv_metric <- function(x, matrix = TRUE) {
   check_flag(matrix, "matrix")
-  if (identical(x$sampler_backend, "nutpie"))
-    stop("a fit from sample_nutpie() has no Stan inverse metric: nutpie's ",
-         "mass matrix is not one another run can start from", call. = FALSE)
-  if (is_walnuts_fit(x))
-    stop("a fit from sample_walnuts() has no Stan inverse metric: WALNUTS ",
-         "does not report the metric it adapts", call. = FALSE)
+  spec <- fit_spec(x)
+  if (!is.null(spec$no_metric)) stop(spec$no_metric, call. = FALSE)
   if (is.null(x$metric) || length(x$inv_metric) != x$chains ||
       (x$metric != "unit_e" && any(vapply(x$inv_metric, is.null, logical(1)))))
     stop("this fit does not carry the adapted inverse metric; sample with ",

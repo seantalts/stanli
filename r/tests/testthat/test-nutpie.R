@@ -203,12 +203,23 @@ test_that("a nutpie fit converts to the other fit classes", {
   expect_identical(dim(cmd$sampler_diagnostics()), c(100L, 2L, 6L))
   expect_identical(cmd$metadata()$iter_sampling, 100L)
   expect_error(cmd$inv_metric(), "nutpie")
+  # nutpie's mass matrix is not a Stan metric, so none is reported.
+  expect_identical(cmd$metadata()$metric, NA_character_)
+  low_rank <- nutpie_fit(adaptation = "low_rank")
+  expect_identical(as_cstanfit(low_rank)$metadata()$metric, NA_character_)
   rfit <- as_rfit(fit)
   expect_identical(dim(get_sampler_params(rfit)[[1L]]), c(100L, 6L))
   expect_identical(dim(get_elapsed_time(rfit)), c(2L, 2L))
   skip_if_not_installed("rstan")
   sf <- as_stanfit(fit)
   expect_identical(sf@sim$chains, 2L)
+  args <- sf@stan_args[[1L]]
+  expect_identical(args$sampler_t, "NUTS")
+  expect_null(args$control$metric)
+  expect_identical(args$control$adapt_delta, fit$delta)
+  sf_low <- as_stanfit(low_rank)
+  expect_identical(sf_low@stan_args[[1L]]$sampler_t, "NUTS")
+  expect_match(attr(sf_low@sim$samples[[1L]], "adaptation_info"), "Step size")
 })
 
 test_that("a nutpie fit does not offer an inverse metric for reuse", {

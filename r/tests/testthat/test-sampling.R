@@ -373,9 +373,10 @@ test_that("sampling progress is informative and observational", {
   expect_gte(loud$report$sampling_seconds, 0)
   expect_gte(loud$report$n_divergent, 0)
   expect_gte(loud$report$n_max_treedepth, 0)
+  # Every producer puts the fields that all fits share first.
   expect_identical(names(loud)[seq_len(7)],
                    c("draws", "sampler", "unconstrained", "columns",
-                     "max_depth", "seed", "model"))
+                     "model", "seed", "report"))
 
   quiet <- NULL
   quiet_text <- capture.output({
