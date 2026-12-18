@@ -52,7 +52,7 @@ jobs:
         with:
           path: .ccache
           key: >-
-            ccache-libfuzzer-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/fuzz/**', 'tests/tbb_stub.cpp', 'deps/fetch.sh', 'deps/pins.env') }}
+            ccache-libfuzzer-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/fuzz/**', 'tests/tbb_stub.cpp', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-libfuzzer-v1-${{ steps.toolchain.outputs.id }}-
 
       - name: Restore the vendored dependencies

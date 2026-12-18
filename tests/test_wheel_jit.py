@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The installed library runs generated code, not only the interpreter.
 
-A wheel whose build lost the Cranelift JIT still passes every numerical
+A wheel whose build lost the JIT still passes every numerical
 test, because the interpreter computes the same values. This test fails for
 such a wheel. It evaluates a gradient in a child process with
 STANLI_JIT_FORCE=1 and STANLI_JIT_STATS=1 and reads the summary that the

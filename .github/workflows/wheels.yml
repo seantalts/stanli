@@ -52,7 +52,6 @@ concurrency:
 
 env:
   OPAM_VERSION: 2.5.2
-  CARGO_INCREMENTAL: '0'
 
 jobs:
   # Keep the required workflow present on every PR, but distinguish changes
@@ -117,7 +116,7 @@ jobs:
           # own definition. Each of these paths is also a full-build path.
           replays() {
             case "$1" in
-              runtime/*|rust/*|compiler/*|tools/stanc_embed/*|deps/pins.env|deps/fetch.sh) echo true ;;
+              runtime/*|libs/*|compiler/*|tools/stanc_embed/*|deps/pins.env|deps/fetch.sh) echo true ;;
               tools/dev_setup.sh|harnesses/conformance/build_stanc.sh) echo true ;;
               CMakeLists.txt|cmake/*) echo true ;;
               tools/stanli_check.cpp|tools/stanc_process.cpp|tools/*.hpp) echo true ;;
@@ -136,11 +135,11 @@ jobs:
             esac
           }
           # Prints true for a path that can introduce memory, UB, or concurrency
-          # bugs in the C++/Rust runtime or generated stdlib/IR code. Each of
+          # bugs in the C++ runtime, the JIT or generated stdlib/IR code. Each of
           # these paths is also a full-build path.
           sanitizes() {
             case "$1" in
-              runtime/*|rust/*|CMakeLists.txt|tools/ir_schema/*|tools/stdlib_emit/*) echo true ;;
+              runtime/*|libs/*|CMakeLists.txt|tools/ir_schema/*|tools/stdlib_emit/*) echo true ;;
               *) echo false ;;
             esac
           }
@@ -320,7 +319,7 @@ jobs:
         with:
           path: .ccache
           key: >-
-            ccache-no-stdio-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tools/check_no_stdio.sh', 'deps/fetch.sh', 'deps/pins.env') }}
+            ccache-no-stdio-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tools/check_no_stdio.sh', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-no-stdio-
       - name: Build stanli_runtime_objects under STANLI_NO_STDIO
         run: |
@@ -412,7 +411,7 @@ jobs:
         with:
           path: .ccache
           key: >-
-            ccache-${{ matrix.plat }}-${{ github.event_name == 'pull_request' && 'release-clang-v6' || 'release-v4' }}-${{ steps.toolchain.outputs.id }}-${{ github.event_name == 'pull_request' && hashFiles('CMakeLists.txt', '.github/manylinux/**', '.github/workflows/clang-ccache-seed.yml', '.github/workflows/wheels.yml', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') || hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+            ccache-${{ matrix.plat }}-${{ github.event_name == 'pull_request' && 'release-clang-v6' || 'release-v4' }}-${{ steps.toolchain.outputs.id }}-${{ github.event_name == 'pull_request' && hashFiles('CMakeLists.txt', '.github/manylinux/**', '.github/workflows/clang-ccache-seed.yml', '.github/workflows/wheels.yml', 'runtime/**', 'libs/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') || hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-${{ matrix.plat }}-${{ github.event_name == 'pull_request' && 'release-clang-v6' || 'release-v4' }}-${{ steps.toolchain.outputs.id }}-
 
       - name: System packages (macOS arm64)
@@ -461,39 +460,6 @@ jobs:
       # turns that skip into a failure.
       - name: Install mpmath
         run: python3 -m pip install mpmath==1.3.0
-
-      - name: Set up Rust toolchain for Cranelift JIT
-        id: rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo crates
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-${{ matrix.plat }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}
-          restore-keys: cargo-${{ matrix.plat }}-
-
-      # The JIT's compiled dependency crates and prelinked archive. Only main
-      # saves; PRs, mac-replay, oracle, and the Clang seed restore by exact
-      # Rust-source key (skipping cargo rebuilds when rust/ is unchanged) or
-      # fall back to the Cargo.lock prefix (reusing compiled dependencies).
-      - name: Restore the JIT's cargo target directory
-        id: cargo-target
-        uses: actions/cache/restore@v4
-        with:
-          path: build-rel/rust
-          key: cargo-target-v2-${{ matrix.plat }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'runtime/include/stanli/stanli_jit.h', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
-          restore-keys: cargo-target-v2-${{ matrix.plat }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-
-
-      - name: Refresh exact-hit prelinked JIT archive timestamp
-        if: steps.cargo-target.outputs.cache-hit == 'true'
-        run: |
-          if [ -f build-rel/rust/libstanli_jit_prelinked.a ]; then
-            touch build-rel/rust/libstanli_jit_prelinked.a
-          fi
 
       # Everything fetch.sh pulls is pinned by a git SHA, so these two source
       # trees are a pure function of the script. Compiler products under
@@ -665,30 +631,6 @@ jobs:
           path: .ccache-delta
           key: ${{ steps.ccache-snapshot.outputs.key }}
 
-      # Run the Rust JIT unit tests in --release against build-rel/rust so they
-      # reuse the release crates compiled by cmake without building a second
-      # debug copy of Cranelift (lint.yml covers debug cargo test).
-      - name: Rust JIT unit tests
-        run: |
-          cargo test --release --locked --manifest-path rust/stanli_jit/Cargo.toml \
-            --target-dir build-rel/rust
-
-      - name: Save the JIT's cargo target directory
-        id: save-cargo-target
-        if: >-
-          github.ref == 'refs/heads/main' &&
-          steps.cargo-target.outcome == 'success' &&
-          steps.cargo-target.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: build-rel/rust
-          key: ${{ steps.cargo-target.outputs.cache-primary-key }}
-      - name: Delete the cargo-target entries that this save supersedes
-        if: "!cancelled() && steps.save-cargo-target.outcome == 'success'"
-        uses: ./.github/actions/drop-superseded-caches
-        with:
-          key: ${{ steps.cargo-target.outputs.cache-primary-key }}
-
       # A cached embedded stanc3 object skips the stanc3 checkout, and the
       # stanc3 test suites need its test models at the pinned commit.
       - name: Fetch stanc3's test models
@@ -760,7 +702,7 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           python3 tools/check_rethinking.py
-          # Default tier: Pro-FMA + Cranelift JIT under PR #752 contract (k=20, kappa_max=2^19).
+          # Default tier: Pro-FMA + the JIT under PR #752 contract (k=20, kappa_max=2^19).
           python3 tools/verify_refs.py deps/posteriordb \
             --check build-rel/stanli_check --jobs 4
 
@@ -1067,7 +1009,7 @@ jobs:
         with:
           path: .ccache-oracle
           key: >-
-            ccache-manylinux_2_28_x86_64-${{ github.event_name == 'pull_request' && 'oracle-clang-v1' || 'oracle-v1' }}-${{ steps.toolchain.outputs.id }}-${{ github.event_name == 'pull_request' && hashFiles('CMakeLists.txt', '.github/manylinux/**', '.github/workflows/clang-ccache-seed.yml', '.github/workflows/wheels.yml', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') || hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+            ccache-manylinux_2_28_x86_64-${{ github.event_name == 'pull_request' && 'oracle-clang-v1' || 'oracle-v1' }}-${{ steps.toolchain.outputs.id }}-${{ github.event_name == 'pull_request' && hashFiles('CMakeLists.txt', '.github/manylinux/**', '.github/workflows/clang-ccache-seed.yml', '.github/workflows/wheels.yml', 'runtime/**', 'libs/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') || hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-manylinux_2_28_x86_64-${{ github.event_name == 'pull_request' && 'oracle-clang-v1' || 'oracle-v1' }}-${{ steps.toolchain.outputs.id }}-
 
       - name: Build tooling
@@ -1075,42 +1017,6 @@ jobs:
 
       - name: Install mpmath
         run: python3 -m pip install mpmath==1.3.0
-
-      - name: Set up Rust toolchain for Cranelift JIT
-        id: rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo crates
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-manylinux_2_28_x86_64-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}
-          restore-keys: cargo-manylinux_2_28_x86_64-
-
-      # Reuse the Linux x86-64 build leg's cargo target cache (same path so
-      # GitHub's cache version matches), then stage it into build-oracle/rust.
-      - name: Restore the JIT's cargo target directory
-        id: cargo-target
-        uses: actions/cache/restore@v4
-        with:
-          path: build-rel/rust
-          key: cargo-target-v2-manylinux_2_28_x86_64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'runtime/include/stanli/stanli_jit.h', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
-          restore-keys: cargo-target-v2-manylinux_2_28_x86_64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-
-
-      - name: Stage restored JIT cargo target for build-oracle
-        run: |
-          if [ -d build-rel/rust ]; then
-            mkdir -p build-oracle
-            rm -rf build-oracle/rust
-            mv build-rel/rust build-oracle/rust
-            if [ "${{ steps.cargo-target.outputs.cache-hit }}" = "true" ] &&
-               [ -f build-oracle/rust/libstanli_jit_prelinked.a ]; then
-              touch build-oracle/rust/libstanli_jit_prelinked.a
-            fi
-          fi
 
       - name: Restore the vendored dependencies
         uses: actions/cache@v4
@@ -1287,7 +1193,7 @@ jobs:
         with:
           path: .ccache
           key: >-
-            ccache-macosx_11_0_arm64-release-v4-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+            ccache-macosx_11_0_arm64-release-v4-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-macosx_11_0_arm64-release-v4-${{ steps.toolchain.outputs.id }}-
 
       - name: System packages
@@ -1302,36 +1208,6 @@ jobs:
 
       - name: Install mpmath
         run: python3 -m pip install mpmath==1.3.0
-
-      - name: Set up Rust toolchain for Cranelift JIT
-        id: rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo crates
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-macosx_11_0_arm64-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}
-          restore-keys: cargo-macosx_11_0_arm64-
-
-      # The entry that the arm64 leg of build saves on main.
-      - name: Restore the JIT's cargo target directory
-        id: cargo-target
-        uses: actions/cache/restore@v4
-        with:
-          path: build-rel/rust
-          key: cargo-target-v2-macosx_11_0_arm64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'runtime/include/stanli/stanli_jit.h', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
-          restore-keys: cargo-target-v2-macosx_11_0_arm64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-
-
-      - name: Refresh exact-hit prelinked JIT archive timestamp
-        if: steps.cargo-target.outputs.cache-hit == 'true'
-        run: |
-          if [ -f build-rel/rust/libstanli_jit_prelinked.a ]; then
-            touch build-rel/rust/libstanli_jit_prelinked.a
-          fi
 
       - name: Restore the vendored dependencies
         uses: actions/cache@v4
@@ -1928,7 +1804,7 @@ jobs:
         with:
           path: .ccache
           key: >-
-            ccache-win_amd64-ucrt64-release-v2-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+            ccache-win_amd64-ucrt64-release-v2-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-win_amd64-ucrt64-release-v2-${{ steps.toolchain.outputs.id }}-
 
       - name: Fetch pinned dependencies
@@ -1967,34 +1843,6 @@ jobs:
           test "$(cat deps/stanc3/stanc.src)" = "$STANC3_SRC_SHA"
           ./deps/stanc3/stanc.exe --version
 
-      - name: Set up Rust toolchain for Windows MinGW
-        id: rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-gnu
-
-      - name: Cache Cargo crates
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-win_amd64-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}
-          restore-keys: cargo-win_amd64-
-
-      # The JIT's compiled release dependency crates and prelinked archive,
-      # saved only on main. On Windows (Ninja without .ninja_log), Ninja still
-      # invokes cargo, which reuses the restored release crates inside
-      # build-rel/rust in a few seconds; cargo test --release shares them too.
-      - name: Restore the JIT's cargo target directory
-        id: cargo-target
-        uses: actions/cache/restore@v4
-        with:
-          path: build-rel/rust
-          key: cargo-target-v2-win_amd64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'runtime/include/stanli/stanli_jit.h', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
-          restore-keys: cargo-target-v2-win_amd64-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-
-
       # Pull requests save only what they add to main's cache, as a delta
       # (tools/ccache_delta.py). A full PR-scoped archive would hide main's
       # newer one from every later run of the pull request. On main, the
@@ -2027,21 +1875,16 @@ jobs:
           # 900M: one build filled the old 600M cap.
           export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=900M
           ccache -z
-          # The MSYS2 shell does not inherit the runner's PATH, so name
-          # rustup's directory. An explicit STANLI_ENABLE_JIT=ON makes a
-          # missing cargo an error instead of an interpreter-only wheel.
-          export PATH="$(cygpath -u "$USERPROFILE")/.cargo/bin:$PATH"
+          # An explicit STANLI_ENABLE_JIT=ON makes a host without JIT
+          # support an error instead of an interpreter-only wheel.
           cmake -B build-rel -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DSTANLI_STAN_DENSITY_ORACLE=OFF \
             -DSTANLI_DEBUG_SWITCHES=OFF \
             -DSTANLI_ENABLE_JIT=ON \
-            -DSTANLI_RUST_TARGET=x86_64-pc-windows-gnu \
             -DSTANLI_EMBED_STANC=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-rel -j4
-          cargo test --release --locked --manifest-path rust/stanli_jit/Cargo.toml \
-            --target x86_64-pc-windows-gnu --target-dir build-rel/rust
           ccache -s
 
       # Main only, before saving: this build compiles every target that
@@ -2087,19 +1930,6 @@ jobs:
           path: .ccache-delta
           key: ${{ steps.ccache-snapshot.outputs.key }}
 
-      - name: Save the JIT's cargo target directory
-        id: save-cargo-target
-        if: github.ref == 'refs/heads/main' && steps.cargo-target.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: build-rel/rust
-          key: ${{ steps.cargo-target.outputs.cache-primary-key }}
-      - name: Delete the cargo-target entries that this save supersedes
-        if: "!cancelled() && steps.save-cargo-target.outcome == 'success'"
-        uses: ./.github/actions/drop-superseded-caches
-        with:
-          key: ${{ steps.cargo-target.outputs.cache-primary-key }}
-
       # A pull request runs every test except the signature_refs models, plus
       # the 10 of them labeled signature_refs_smoke. The full set of 74
       # signature models still runs on pull requests in the manylinux build,
@@ -2111,7 +1941,6 @@ jobs:
         env:
           SIGNATURE_SMOKE_ONLY: ${{ github.event_name == 'pull_request' }}
         run: |
-          export PATH="$(cygpath -u "$USERPROFILE")/.cargo/bin:$PATH"
           if [ "$SIGNATURE_SMOKE_ONLY" != true ]; then
             ctest --test-dir build-rel --timeout 600 --parallel 4 --output-on-failure
             exit
@@ -2373,7 +2202,7 @@ jobs:
           # never be handed to, or taken from, the wheel build's cache.
           path: .ccache
           key: >-
-            ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+            ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-
       - name: Restore the vendored dependencies
         uses: actions/cache/restore@v4
@@ -2597,7 +2426,7 @@ jobs:
         with:
           path: .ccache
           key: >-
-            ccache-tsan-clang-o1-g1-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+            ccache-tsan-clang-o1-g1-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-tsan-clang-o1-g1-v1-${{ steps.toolchain.outputs.id }}-
       - name: Restore the vendored dependencies
         uses: actions/cache/restore@v4
@@ -2608,35 +2437,6 @@ jobs:
           key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
       - name: Fetch pinned dependencies
         run: ./deps/fetch.sh
-      # The JIT is on: the background compile thread and the generated code's
-      # calls into the runtime are among the threaded paths this job is for.
-      # Cranelift and the generated code are not instrumented; TSan sees their
-      # memory accesses only through the instrumented C++ they call.
-      - name: Set up Rust toolchain for Cranelift JIT
-        id: rust
-        uses: dtolnay/rust-toolchain@stable
-      - name: Cache Cargo crates
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-tsan-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}
-          restore-keys: cargo-tsan-
-      - name: Restore the JIT's cargo target directory
-        id: cargo-target
-        uses: actions/cache/restore@v4
-        with:
-          path: build-tsan/rust
-          key: cargo-target-v2-tsan-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'runtime/include/stanli/stanli_jit.h', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
-          restore-keys: cargo-target-v2-tsan-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-
-      - name: Refresh exact-hit prelinked JIT archive timestamp
-        if: steps.cargo-target.outputs.cache-hit == 'true'
-        run: |
-          if [ -f build-tsan/rust/libstanli_jit_prelinked.a ]; then
-            touch build-tsan/rust/libstanli_jit_prelinked.a
-          fi
       - name: Install the pinned compiler from the native build
         uses: actions/download-artifact@v4
         with:
@@ -2665,6 +2465,10 @@ jobs:
       # the same target with the same flags.
       - name: Snapshot main's compiler cache
         run: python3 tools/ccache_delta.py snapshot .ccache "$RUNNER_TEMP/ccache-tsan.snapshot"
+      # The JIT is on: the background compile thread and the generated code's
+      # calls into the runtime are among the threaded paths this job is for.
+      # The generated machine code is not instrumented; TSan sees its memory
+      # accesses only through the instrumented C++ that it calls.
       - name: Build with -fsanitize=thread
         run: |
           # 900M: one build wrote over twice the old 300M cap.
@@ -2698,18 +2502,6 @@ jobs:
         uses: ./.github/actions/drop-superseded-caches
         with:
           key: ${{ steps.tsan-cache.outputs.cache-primary-key }}
-      - name: Save the JIT's cargo target directory
-        id: save-cargo-target
-        if: github.ref == 'refs/heads/main' && steps.cargo-target.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: build-tsan/rust
-          key: ${{ steps.cargo-target.outputs.cache-primary-key }}
-      - name: Delete the cargo-target entries that this save supersedes
-        if: "!cancelled() && steps.save-cargo-target.outcome == 'success'"
-        uses: ./.github/actions/drop-superseded-caches
-        with:
-          key: ${{ steps.cargo-target.outputs.cache-primary-key }}
       - name: ctest
         run: >-
           ctest --test-dir build-tsan --timeout 600 --output-on-failure
@@ -2717,7 +2509,7 @@ jobs:
 
   # Fast PR-time sanitizer gates: run the focused StanLIR + runtime unit-test
   # suite under ASan+UBSan (san_pr) and the threaded suite under TSan with JIT
-  # enabled (tsan_threaded) in parallel on PRs touching runtime/Rust/build/codegen.
+  # enabled (tsan_threaded) in parallel on PRs touching the runtime, JIT, build or codegen.
   # Each restores main's warm compiler cache and saves only its own delta.
   # Keep each ccache size equal to its main job's.
   san-pr-asan:
@@ -2787,7 +2579,7 @@ jobs:
         with:
           path: .ccache
           key: >-
-            ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+            ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-
       - name: Snapshot main's compiler cache
         id: ccache-snapshot
@@ -2888,31 +2680,6 @@ jobs:
           key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
       - name: Fetch pinned dependencies
         run: ./deps/fetch.sh
-      - name: Set up Rust toolchain for Cranelift JIT
-        id: rust
-        uses: dtolnay/rust-toolchain@stable
-      - name: Restore Cargo crates
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-tsan-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}
-          restore-keys: cargo-tsan-
-      - name: Restore the JIT's cargo target directory
-        id: cargo-target
-        uses: actions/cache/restore@v4
-        with:
-          path: build-tsan/rust
-          key: cargo-target-v2-tsan-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-${{ hashFiles('rust/stanli_jit/Cargo.toml', 'rust/stanli_jit/src/**', 'rust/stanli_jit/include/**', 'runtime/include/stanli/stanli_jit.h', 'cmake/StanliJit.cmake', 'cmake/StanliJitCoffArchive.cmake') }}
-          restore-keys: cargo-target-v2-tsan-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}-
-      - name: Refresh exact-hit prelinked JIT archive timestamp
-        if: steps.cargo-target.outputs.cache-hit == 'true'
-        run: |
-          if [ -f build-tsan/rust/libstanli_jit_prelinked.a ]; then
-            touch build-tsan/rust/libstanli_jit_prelinked.a
-          fi
       - name: Install the pinned compiler from the native build
         uses: actions/download-artifact@v4
         with:
@@ -2941,7 +2708,7 @@ jobs:
         with:
           path: .ccache
           key: >-
-            ccache-tsan-clang-o1-g1-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+            ccache-tsan-clang-o1-g1-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-tsan-clang-o1-g1-v1-${{ steps.toolchain.outputs.id }}-
       - name: Snapshot main's compiler cache
         id: ccache-snapshot
@@ -3005,9 +2772,9 @@ jobs:
 
   # Native build with STANLI_ENABLE_JIT=OFF so the portable StanLIR Region
   # Interpreter stays continuously tested on Linux x86-64 independently of
-  # the Cranelift JIT.
+  # the JIT.
   jit-off:
-    name: native tests without Cranelift JIT (Region Interpreter)
+    name: native tests without the JIT (Region Interpreter)
     permissions:
       contents: read
       packages: read
@@ -3039,7 +2806,7 @@ jobs:
         with:
           path: .ccache
           key: >-
-            ccache-jit-off-clang-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+            ccache-jit-off-clang-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-jit-off-clang-v1-${{ steps.toolchain.outputs.id }}-
       - name: Restore the vendored dependencies
         uses: actions/cache/restore@v4
@@ -3161,7 +2928,7 @@ jobs:
           # whose -fPIC objects cannot satisfy this browser build; after every
           # main run a PR therefore restored the wrong ~500 MB cache first.
           key: >-
-            ccache-wasm-browser-emsdk6.0.6-v4-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/tbb_stub.cpp', 'deps/fetch.sh', 'deps/pins.env') }}
+            ccache-wasm-browser-emsdk6.0.6-v4-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/tbb_stub.cpp', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-wasm-browser-emsdk6.0.6-v4-${{ steps.toolchain.outputs.id }}-
       - name: Restore the vendored dependencies
         uses: actions/cache/restore@v4
@@ -3254,7 +3021,7 @@ jobs:
         with:
           path: .ccache
           key: >-
-            ccache-wasm-webr-emsdk4.0.8-side-v4-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/tbb_stub.cpp', 'deps/fetch.sh', 'deps/pins.env') }}
+            ccache-wasm-webr-emsdk4.0.8-side-v4-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/tbb_stub.cpp', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-wasm-webr-emsdk4.0.8-side-v4-${{ steps.toolchain.outputs.id }}-
       - name: Restore the vendored dependencies
         uses: actions/cache/restore@v4
@@ -3281,7 +3048,7 @@ jobs:
           ccache -s
       - name: Check that it exports only the C API
         run: python3 tests/check_wasm_exports.py build-wasm-side/libstanli.so
-      # STANLI_ENABLE_JIT above is the native Cranelift JIT. The WebAssembly
+      # STANLI_ENABLE_JIT above is the native JIT. The WebAssembly
       # JIT is always built for Emscripten, and with the compiler argument
       # test_webr.mjs checks that it compiles and runs inside webR.
       - name: Load it into webR
