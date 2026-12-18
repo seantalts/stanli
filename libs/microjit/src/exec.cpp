@@ -30,6 +30,9 @@ std::atomic<uint64_t> g_epoch{1};
 namespace {
 #ifdef MICROJIT_POSIX
 void bump_epoch() { detail::g_epoch.fetch_add(1, std::memory_order_relaxed); }
+// Set when pthread_atfork refused the handler (ENOMEM): then the epoch does
+// not change in a child, so install() maps nothing.
+std::atomic<bool> g_no_handler{false};
 #endif
 }  // namespace
 
@@ -38,7 +41,13 @@ uint64_t fork_epoch() noexcept {
   static std::once_flag once;
   // A child of fork() gets a new epoch, so that it never runs (or unmaps)
   // a mapping that it inherited.
-  std::call_once(once, [] { pthread_atfork(nullptr, nullptr, &bump_epoch); });
+  std::call_once(once, [] {
+    if (pthread_atfork(nullptr, nullptr, &bump_epoch) != 0)
+      g_no_handler.store(true, std::memory_order_relaxed);
+  });
+  // Without the handler the process id tells a child from its parent.
+  if (g_no_handler.load(std::memory_order_relaxed))
+    return (uint64_t)getpid() << 1 | 1;
 #endif
   return epoch_now();
 }
@@ -54,6 +63,8 @@ bool install(const Code& code, ExecMem& out, std::string* err) {
   const size_t bytes = code.bytes.size();
   const uint64_t epoch = fork_epoch();
 #if defined(MICROJIT_POSIX)
+  if (g_no_handler.load(std::memory_order_relaxed))
+    return fail("no fork handler");
   const long ps = sysconf(_SC_PAGESIZE);
   const size_t page = ps > 0 ? (size_t)ps : 16384;
   const size_t len = (bytes + page - 1) / page * page;

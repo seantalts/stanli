@@ -30,7 +30,9 @@ esac
 # CPUs that have FMA (ARM64 always; x86-64 only when -march enables it).
 # -ffp-contract=off is a GCC and Clang flag, not a portable one, so
 # Makevars.in cannot name it. configure adds it only when the C++ compiler
-# accepts it without a message.
+# accepts it without a message, and then defines STANLI_FP_CONTRACT_OFF,
+# without which runtime/include/stanli/stanli_jit.h leaves the JIT off
+# wherever the compiler could fuse.
 cxx=`"${R_HOME}/bin/R" CMD config CXX20`
 cxxstd=`"${R_HOME}/bin/R" CMD config CXX20STD`
 cxxflags=`"${R_HOME}/bin/R" CMD config CXX20FLAGS`
@@ -41,6 +43,7 @@ printf 'double stanli_conftest(double a, double b, double c) { return a * b + c;
 if $cxx $cxxstd $cxxflags -ffp-contract=off -c -o conftest.dir/t.o conftest.dir/t.cpp \
     > conftest.dir/log 2>&1 && test ! -s conftest.dir/log; then
   fp_cxxflags=-ffp-contract=off
+  arch_cppflags="$arch_cppflags -DSTANLI_FP_CONTRACT_OFF"
 fi
 rm -rf conftest.dir
 libs=`"${R_HOME}/bin/Rscript" tools/ldflags.R` || exit 1
@@ -70,7 +73,8 @@ echo "stanli: target $machine${arch_cppflags:+, $arch_cppflags}"
 if [ -n "$fp_cxxflags" ]; then
   echo "stanli: compiling C++ with $fp_cxxflags"
 else
-  echo "stanli: the C++ compiler does not take -ffp-contract=off"
+  echo "stanli: the C++ compiler does not take -ffp-contract=off;" \
+    "the JIT is on only for x86-64 CPUs without FMA"
 fi
 case "$libs" in
   *--no-keep-memory*) echo "stanli: linking with -Wl,--no-keep-memory" ;;

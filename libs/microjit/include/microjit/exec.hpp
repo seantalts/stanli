@@ -46,7 +46,9 @@ namespace detail {
 extern std::atomic<uint64_t> g_epoch;
 }
 // The current fork epoch: a child process of fork() sees a new value. The
-// first call registers the fork handler that changes it.
+// first call registers the fork handler that changes it. Where the handler
+// cannot be registered, the value comes from the process id and install()
+// fails.
 uint64_t fork_epoch() noexcept;
 // fork_epoch() without the registration check, for the hot path: wherever
 // a mapping from install() exists, install() has registered the handler.

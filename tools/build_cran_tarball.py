@@ -178,6 +178,11 @@ DEFINES = [
     # hosts run every model on the interpreter.
     "-DSTANLI_JIT_IF_SUPPORTED",
 ]
+# The include trace also defines what configure adds at install time when
+# the compiler takes -ffp-contract=off, without which stanli_jit.h may leave
+# the JIT off on the machine that stages the package, and the trace would
+# then miss the JIT's headers.
+TRACE_DEFINES = DEFINES + ["-DSTANLI_FP_CONTRACT_OFF"]
 # Include directories inside the staged src/, in search order.
 STAGED_INCLUDES = ["include", "runtime/include", "runtime/ext", "sundials",
                    "microjit/include"]
@@ -476,7 +481,7 @@ def trace(sources: list[str], cwd: pathlib.Path, include_flags: list[str],
     def one(source: str) -> tuple[str, list[str]]:
         compiler = toolchain.cc if source.endswith(".c") else toolchain.cxx
         cmd = compiler + include_flags + toolchain.include_flags() + \
-            DEFINES + ["-MM", source]
+            TRACE_DEFINES + ["-MM", source]
         proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
         if proc.returncode != 0:
             raise PackagingError(f"-MM failed for {source}:\n{proc.stderr}")

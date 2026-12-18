@@ -459,7 +459,8 @@ class ConfigureTest(unittest.TestCase):
         self.assertEqual(
             self.run_configure("aarch64-unknown-linux-gnu", fp_option="ok"),
             "PKG_CPPFLAGS = -Iinclude "
-            "-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false\n" +
+            "-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false "
+            "-DSTANLI_FP_CONTRACT_OFF\n" +
             self.LIBS.replace("PKG_CXXFLAGS = ",
                               "PKG_CXXFLAGS = -ffp-contract=off"))
 

@@ -24,12 +24,20 @@
  * STANLI_JIT_IF_SUPPORTED instead, and this header then turns the JIT on
  * for the hosts whose executable memory libs/microjit/src/exec.cpp can map:
  * macOS and Linux on ARM64 or x86-64, and Windows on x86-64. Every other
- * host interprets. */
-#if defined(STANLI_JIT_IF_SUPPORTED) && !defined(STANLI_HAS_JIT) && \
-    !defined(__EMSCRIPTEN__) &&                                     \
-    (((defined(__APPLE__) || defined(__linux__)) &&                 \
-      (defined(__aarch64__) || defined(__x86_64__))) ||             \
-     (defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))))
+ * host interprets.
+ *
+ * The interpreter and the JIT must give the same bits, and the JIT never
+ * fuses a * b + c into one FMA. So the JIT is on only where the compiler
+ * cannot fuse it either: with -ffp-contract=off, which the package's
+ * configure confirms by defining STANLI_FP_CONTRACT_OFF, or on x86-64 for a
+ * CPU without FMA (no -march that enables it). */
+#if defined(STANLI_JIT_IF_SUPPORTED) && !defined(STANLI_HAS_JIT) &&    \
+    !defined(__EMSCRIPTEN__) &&                                        \
+    (((defined(__APPLE__) || defined(__linux__)) &&                    \
+      (defined(__aarch64__) || defined(__x86_64__))) ||                \
+     (defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64)))) && \
+    (defined(STANLI_FP_CONTRACT_OFF) ||                                \
+     ((defined(__x86_64__) || defined(_M_X64)) && !defined(__FMA__)))
 #define STANLI_HAS_JIT 1
 #endif
 

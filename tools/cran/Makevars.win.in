@@ -10,9 +10,10 @@
 # and which of stanli's CMake flags the package does without.
 #
 # Without configure there is no -ffp-contract=off here. The JIT runs on
-# Windows only on x86-64, where R's default flags give the compiler no FMA
-# instruction to contract a * b + c into, so the interpreter and the JIT
-# still round alike. A user who adds -march flags that enable FMA loses that.
+# Windows only on x86-64, and runtime/include/stanli/stanli_jit.h turns it on
+# only when the compiler targets a CPU without FMA (R's default flags), so
+# that the compiler cannot fuse a * b + c where the JIT does not. A user
+# whose -march enables FMA gets the interpreter alone.
 
 CXX_STD = CXX20
 

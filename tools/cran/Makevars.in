@@ -22,7 +22,8 @@
 # for results, -ffp-contract=off, comes from configure, in PKG_CXXFLAGS,
 # when the compiler accepts it: the interpreter and the JIT then round
 # a * b + c the same way, as they must, because a chain switches from one to
-# the other mid-run.
+# the other mid-run. configure then also defines STANLI_FP_CONTRACT_OFF;
+# without it stanli_jit.h turns the JIT on only for x86-64 CPUs without FMA.
 
 CXX_STD = CXX20
 
