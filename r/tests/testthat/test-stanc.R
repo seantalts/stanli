@@ -850,3 +850,119 @@ test_that("compile_stan_mir passes model_only on without the embedded compiler",
   stanli:::compile_stan_mir("model {}", paths = character())
   expect_false(seen)
 })
+
+test_that("a stack overflow from stanli_compile_model is recognized", {
+  overflow <- stanli:::is_js_stack_overflow
+  expect_true(overflow("stanli_compile_model: 248,Stack_overflow,-9"))
+  expect_true(overflow(paste0("stanli_compile_model: 0,Internal compiler ",
+                              "error:\nStack overflow\n")))
+  expect_true(overflow(paste0("stanli_compile_model: RangeError: Maximum ",
+                              "call stack size exceeded")))
+  expect_false(overflow(paste0("stanli_compile_model: 0,Semantic error: ",
+                               "Identifier 'Stack_overflow' not in scope.")))
+  expect_false(overflow("stanli_compile_models: 248,Stack_overflow,-9"))
+})
+
+test_that("a model_only overflow in a JavaScript engine drops the context", {
+  engines <- installed_js_engines()
+  skip_if(!length(engines), "neither V8 nor QuickJSR is installed")
+  state <- stanli:::stanc_js_ctx
+  for (engine in engines) {
+    js <- bare_js_context(engine)
+    js$eval("globalThis.stanli_compile_model = function() {
+      throw '248,Stack_overflow,-9';
+    }; globalThis.stanli_compile = function() {
+      throw '0,Semantic error: not a model';
+    }; 0")
+    restore <- use_js_compiler(engine, js$ctx)
+    on.exit(restore(), add = TRUE)
+    cached <- state$compilers[[engine]]
+    expect_false(is.null(cached))
+    # An ordinary compiler error keeps the context in use.
+    expect_error(stanli:::mir_from_js("model {}", engine = engine),
+                 "stanli_compile: 0,Semantic error", fixed = TRUE)
+    expect_identical(state$compilers[[engine]], cached)
+    # The overflow from stanli_compile_model() is the overflow error, and the
+    # next compilation starts from a fresh context.
+    err <- tryCatch(stanli:::mir_from_js("model {}", engine = engine,
+                                         model_only = TRUE),
+                    error = conditionMessage)
+    expect_match(err, "ran out of stack space", fixed = TRUE)
+    expect_match(err, engine, fixed = TRUE)
+    expect_null(state$compilers[[engine]])
+    restore()
+  }
+})
+
+test_that("webR keeps the compiler after an ordinary error and reloads it after a model_only overflow", {
+  state <- stanli:::stanc_js_ctx
+  had_loaded <- exists("webr_loaded", envir = state, inherits = FALSE)
+  old_loaded <- state$webr_loaded
+  on.exit(if (had_loaded) state$webr_loaded <- old_loaded else
+            rm("webr_loaded", envir = state), add = TRUE)
+  respond <- function(error) function(script)
+    if (grepl("__stanli_webr.error", script, fixed = TRUE)) error else TRUE
+
+  state$webr_loaded <- TRUE
+  expect_error(stanli:::mir_from_webr(
+    respond("stanli_compile: 0,Semantic error: not a model"), "model {}"),
+    "Semantic error: not a model", fixed = TRUE)
+  expect_true(state$webr_loaded)
+
+  expect_error(stanli:::mir_from_webr(
+    respond("stanli_compile_model: 248,Stack_overflow,-9"), "model {}",
+    model_only = TRUE), "ran out of stack space", fixed = TRUE)
+  expect_null(state$webr_loaded)
+
+  # Any other error that eval_js() raises also reloads the compiler, and
+  # keeps the original condition.
+  state$webr_loaded <- TRUE
+  err <- tryCatch(stanli:::mir_from_webr(
+    function(script) stop(structure(
+      class = c("webr_failure", "error", "condition"),
+      list(message = "worker gone", call = NULL))), "model {}"),
+    error = identity)
+  expect_s3_class(err, "webr_failure")
+  expect_null(state$webr_loaded)
+})
+
+test_that("fail_js_compile drops the compiler only for overflows and engine errors", {
+  dropped <- 0L
+  drop <- function() dropped <<- dropped + 1L
+  fail <- stanli:::fail_js_compile
+  expect_error(fail("stanli_compile: 0,Syntax error", "V8", drop),
+               "stanli_compile: 0,Syntax error", fixed = TRUE)
+  expect_identical(dropped, 0L)
+  expect_error(fail("stanli_compile: 248,Stack_overflow,-9", "V8", drop),
+               "ran out of stack space", fixed = TRUE)
+  expect_identical(dropped, 1L)
+  condition <- simpleError("engine failure")
+  err <- tryCatch(fail("engine failure", "V8", drop, condition),
+                  error = identity)
+  expect_identical(err, condition)
+  expect_identical(dropped, 2L)
+})
+
+test_that("each JavaScript path reports a missing stanc.js the same way", {
+  local_mocked_bindings(stanc_js_path = function() "", .package = "stanli")
+  expect_error(stanli:::require_stanc_js(),
+               "the bundled stanc.js is missing", fixed = TRUE)
+  state <- stanli:::stanc_js_ctx
+  old <- state$compilers
+  on.exit(state$compilers <- old, add = TRUE)
+  state$compilers <- list()
+  expect_error(stanli:::js_compiler("V8"),
+               "the bundled stanc.js is missing", fixed = TRUE)
+  had_loaded <- exists("webr_loaded", envir = state, inherits = FALSE)
+  old_loaded <- state$webr_loaded
+  on.exit(if (had_loaded) state$webr_loaded <- old_loaded else
+            rm("webr_loaded", envir = state), add = TRUE)
+  state$webr_loaded <- NULL
+  expect_error(stanli:::mir_from_webr(function(script) stop("not reached"),
+                                      "model {}"),
+               "the bundled stanc.js is missing", fixed = TRUE)
+  local_mocked_bindings(stanc_js_path = function()
+    file.path(tempdir(), "no-such-stanc.js"), .package = "stanli")
+  expect_error(stanli:::require_stanc_js(),
+               "the bundled stanc.js is missing", fixed = TRUE)
+})
