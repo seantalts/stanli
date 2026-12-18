@@ -703,3 +703,150 @@ test_that("QuickJS compiles a long else-if chain and stops a deeper one without 
   expect_match(result$deep, "ran out of stack space", fixed = TRUE)
   expect_identical(result$after, "compiled")
 })
+
+test_that("model_only reaches the native compiler as --model-only", {
+  seen <- NULL
+  run_stanc <- function(compiler, args, stdout, stderr) {
+    seen <<- args
+    writeLines("STANLI5:ZmFrZQ==", stdout)
+    write_messages(args)
+    0L
+  }
+  stanli:::mir_from_binary("fake-stanli-compile", "model {}",
+                           run_stanc = run_stanc, model_only = TRUE)
+  expect_identical(seen[[1]], "--model-only")
+  stanli:::mir_from_binary("fake-stanli-compile", "model {}",
+                           run_stanc = run_stanc)
+  expect_false("--model-only" %in% seen)
+})
+
+test_that("model_only selects the stanli_compile_model export in each JavaScript engine", {
+  engines <- installed_js_engines()
+  skip_if(!length(engines), "neither V8 nor QuickJSR is installed")
+  for (engine in engines) {
+    js <- bare_js_context(engine)
+    js$eval("globalThis.__stanli_called = [];
+    globalThis.stanli_compile = function() {
+      globalThis.__stanli_called.push('stanli_compile');
+      return {result: 'STANLI5:ZnVsbA==', warnings: []};
+    };
+    globalThis.stanli_compile_model = function() {
+      globalThis.__stanli_called.push('stanli_compile_model');
+      return {result: 'STANLI5:bW9kZWw=', warnings: []};
+    }; 0")
+    restore <- use_js_compiler(engine, js$ctx)
+    on.exit(restore(), add = TRUE)
+    called <- function() jsonlite::fromJSON(
+      js$eval("JSON.stringify(globalThis.__stanli_called)"))
+    expect_identical(stanli:::mir_from_js("model {}", engine = engine,
+                                          model_only = TRUE),
+                     "STANLI5:bW9kZWw=")
+    expect_identical(stanli:::mir_from_js("model {}", engine = engine),
+                     "STANLI5:ZnVsbA==")
+    expect_identical(called(), c("stanli_compile_model", "stanli_compile"))
+    # A compiler without the export is an error, not a full compilation.
+    js$eval("delete globalThis.stanli_compile_model; 0")
+    expect_error(stanli:::mir_from_js("model {}", engine = engine,
+                                      model_only = TRUE),
+                 "no stanli_compile_model() export", fixed = TRUE)
+    restore()
+  }
+})
+
+test_that("the bundled JavaScript compiler drops unreachable functions with model_only", {
+  skip_without_js_compiler()
+  code <- "
+    functions {
+      real unreachable_helper_fn(real x) { return x + 1; }
+    }
+    parameters { real mu; }
+    model { mu ~ normal(0, 1); }"
+  full <- portable_payload(stanli:::mir_from_js(code))
+  model <- portable_payload(stanli:::mir_from_js(code, model_only = TRUE))
+  expect_true(raw_contains(full, "unreachable_helper_fn"))
+  expect_false(raw_contains(model, "unreachable_helper_fn"))
+  expect_true(raw_contains(model, "normal"))
+})
+
+test_that("model_only selects the stanli_compile_model export under webR", {
+  skip_if_not_installed("V8")
+  state <- stanli:::stanc_js_ctx
+  had_loaded <- exists("webr_loaded", envir = state, inherits = FALSE)
+  old_loaded <- state$webr_loaded
+  on.exit(if (had_loaded) state$webr_loaded <- old_loaded else
+            rm("webr_loaded", envir = state), add = TRUE)
+  state$webr_loaded <- TRUE
+  ctx <- V8::v8()
+  ctx$eval("globalThis.__stanli_called = [];
+  globalThis.Module = {FS: {
+    readFile: function() { return 'model {}'; },
+    writeFile: function(path, value) {
+      globalThis.__stanli_written = String(value);
+    }
+  }};
+  globalThis.stanli_compile = function() {
+    globalThis.__stanli_called.push('stanli_compile');
+    return {result: 'STANLI5:ZnVsbA==', warnings: []};
+  };
+  globalThis.stanli_compile_model = function() {
+    globalThis.__stanli_called.push('stanli_compile_model');
+    return {result: 'STANLI5:bW9kZWw=', warnings: []};
+  };")
+  # The mock filesystem keeps the MIR in a global; copy it to the real file.
+  eval_js <- function(script) {
+    status <- ctx$eval(script)
+    path <- regmatches(script, regexec(
+      "Module\\.FS\\.writeFile\\(([^,]+),", script))[[1]]
+    if (length(path))
+      stanli:::write_utf8_file(ctx$eval(path[[2]]),
+                               ctx$eval("globalThis.__stanli_written"))
+    status
+  }
+  expect_identical(stanli:::mir_from_webr(eval_js, "model {}",
+                                          model_only = TRUE),
+                   "STANLI5:bW9kZWw=")
+  expect_identical(stanli:::mir_from_webr(eval_js, "model {}"),
+                   "STANLI5:ZnVsbA==")
+  expect_identical(jsonlite::fromJSON(
+    ctx$eval("JSON.stringify(globalThis.__stanli_called)")),
+    c("stanli_compile_model", "stanli_compile"))
+})
+
+test_that("model_only reaches every compiler that stanc_mir can choose", {
+  seen <- list()
+  record <- function(backend) function(...) {
+    seen[[backend]] <<- list(...)$model_only
+    "STANLI5:ZmFrZQ=="
+  }
+  local_mocked_bindings(mir_from_binary = record("binary"),
+                        mir_from_webr = record("webr"),
+                        mir_from_js = record("js"), .package = "stanli")
+  local_mocked_bindings(find_native_compiler = function() "stanli-compile",
+                        .package = "stanli")
+  stanli:::stanc_mir("model {}", model_only = TRUE)
+  local_mocked_bindings(find_native_compiler = function() NULL,
+                        webr_eval_js = function() function(script) NULL,
+                        .package = "stanli")
+  stanli:::stanc_mir("model {}", model_only = TRUE)
+  local_mocked_bindings(webr_eval_js = function() NULL, .package = "stanli")
+  stanli:::stanc_mir("model {}", model_only = TRUE)
+  expect_identical(seen, list(binary = TRUE, webr = TRUE, js = TRUE))
+  stanli:::stanc_mir("model {}")
+  expect_false(seen$js)
+})
+
+test_that("compile_stan_mir passes model_only on without the embedded compiler", {
+  seen <- NULL
+  local_mocked_bindings(
+    load_runtime = function(...) invisible(TRUE),
+    has_embedded_stanc = function() FALSE,
+    commit_mismatch_note = function(...) NULL,
+    stanc_mir = function(code, include_paths, file, model_only = FALSE) {
+      seen <<- model_only
+      "STANLI5:ZmFrZQ=="
+    }, .package = "stanli")
+  stanli:::compile_stan_mir("model {}", model_only = TRUE, paths = character())
+  expect_true(seen)
+  stanli:::compile_stan_mir("model {}", paths = character())
+  expect_false(seen)
+})

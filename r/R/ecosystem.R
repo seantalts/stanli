@@ -232,15 +232,23 @@ bridge_sampler.stanli_fit <- function(samples, repetitions = 1, method = "normal
             call. = FALSE)
     cores <- 1
   }
+  du <- dim(samples$unconstrained)
+  if (length(du) != 3L || du[1L] != dim(samples$draws)[1L] || du[1L] == 0L)
+    stop("bridge_sampler() needs the unconstrained draws that NUTS stores; ",
+         "this fit from algorithm '", fit_algorithm(samples), "' has none",
+         call. = FALSE)
+  if (du[3L] == 0L)
+    stop("bridge_sampler() needs a model with parameters", call. = FALSE)
   u <- samples$unconstrained[post_warmup_rows(samples), , , drop = FALSE]
   n_par <- dim(u)[3L]
   p <- paste0("x", seq_len(n_par))
   chains <- coda::mcmc.list(lapply(seq_len(dim(u)[2L]), function(chain)
     coda::mcmc(matrix(u[, chain, ], ncol = n_par, dimnames = list(NULL, p)))))
+  log_jacobian <- whitening_log_jacobian(model$whitening, n_par)
   log_posterior <- function(pars, data) {
     lp <- tryCatch(.Call("stanli_r_log_prob", data$ptr, as.double(pars)),
                    error = function(e) -Inf)
-    if (is.na(lp)) -Inf else lp
+    if (is.na(lp)) -Inf else lp + log_jacobian
   }
   bridgesampling::bridge_sampler(
     chains, log_posterior = log_posterior, data = model,

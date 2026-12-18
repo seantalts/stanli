@@ -327,10 +327,13 @@ compile_stan_mir <- function(code, include_paths = NULL, file = NULL,
                                                            file)) {
   force(paths)
   load_runtime()
-  with_commit_note(if (.Call("stanli_r_has_embedded_stanc"))
+  with_commit_note(if (has_embedded_stanc())
     embedded_mir(code, paths, file, model_only = model_only) else
-    stanc_mir(code, include_paths = paths, file = file))
+    stanc_mir(code, include_paths = paths, file = file,
+              model_only = model_only))
 }
+
+has_embedded_stanc <- function() .Call("stanli_r_has_embedded_stanc")
 
 embedded_mir <- function(code, paths, file, model_only = FALSE) {
   mir <- .Call("stanli_r_stan_to_mir", code, paths, file, model_only)
@@ -1162,6 +1165,11 @@ sample_more <- function(fit, samples = 1000, refresh = 100,
   out$samples <- as.integer(fit$samples + samples)
   out$model <- model
   out$resume <- res$resume
+  # A fit from as_rfit() carries permutations of its old draw count; make
+  # them those of one run with all the draws.
+  if (!is.null(out$rfit_permutation))
+    out$rfit_permutation <- fit_permutations(out$seed, dim(out$draws)[2L],
+                                             length(post_warmup_rows(out)))
   out
 }
 

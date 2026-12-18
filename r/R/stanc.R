@@ -119,18 +119,20 @@ default_js_engine <- function(
        call. = FALSE)
 }
 
-# __stanli_invoke() calls the stanli_compile() export, looked up on every
-# call, and returns {ok, result, warnings} or {ok: false, error}. It is ES5 so
-# that every engine runs it; the V8/QuickJSR and webR adapters below differ
-# only in how the request and the outcome travel.
-js_compile_core <- "function __stanli_invoke(name, src, includes, file) {
-  var fn = 'stanli_compile', g = globalThis, compile;
+# __stanli_invoke() calls the stanli_compile() export, or stanli_compile_model()
+# when modelOnly is true, looked up on every call, and returns
+# {ok, result, warnings} or {ok: false, error}. It is ES5 so that every
+# engine runs it; the V8/QuickJSR and webR adapters below differ only in how
+# the request and the outcome travel.
+js_compile_core <- "function __stanli_invoke(name, src, includes, file, modelOnly) {
+  var fn = modelOnly ? 'stanli_compile_model' : 'stanli_compile';
+  var g = globalThis, compile;
   var has = Object.prototype.hasOwnProperty, common;
   if (has.call(g, fn)) compile = g[fn];
   else if ((common = g.module && g.module.exports) && has.call(common, fn))
     compile = common[fn];
   else return {ok: false,
-               error: 'JavaScript compiler: no stanli_compile() export'};
+               error: 'JavaScript compiler: no ' + fn + '() export'};
   function fail(message) { return {ok: false, error: fn + ': ' + message}; }
   if (typeof compile !== 'function') return fail('export is not a function');
   try {
@@ -154,7 +156,8 @@ js_compile_wrapper <- paste0("globalThis.__stanli_r_compile = (function () {
   return function (request) {
     var q = JSON.parse(request);
     return JSON.stringify(__stanli_invoke(q.name, q.src, q.includes,
-                                          q.named ? q.file : null));
+                                          q.named ? q.file : null,
+                                          q.model_only === true));
   };
 })();")
 
@@ -270,7 +273,7 @@ js_compiler <- function(engine = NULL) {
 
 # `engine` is for tests; by default the first installed engine is used.
 mir_from_js <- function(code, name = "stanli_model", include_paths = character(),
-                        file = NULL, engine = NULL) {
+                        file = NULL, engine = NULL, model_only = FALSE) {
   if (is.null(engine)) engine <- default_js_engine()
   # V8::v8() draws from R's random number generator to name the context.
   # Compiling a model must leave .Random.seed as it was, which
@@ -282,7 +285,8 @@ mir_from_js <- function(code, name = "stanli_model", include_paths = character()
   request <- jsonlite::toJSON(
     list(src = enc2utf8(code),
          name = enc2utf8(name), includes = includes, named = !is.null(file),
-         file = if (is.null(file)) "" else enc2utf8(file)),
+         file = if (is.null(file)) "" else enc2utf8(file),
+         model_only = isTRUE(model_only)),
     auto_unbox = TRUE)
   # An overflow, or any error that the engine itself raises, can leave the
   # compiler's state half updated, so the next compilation then starts from
@@ -370,7 +374,7 @@ silent_compiler_failure <- function(compiler, status, r_warnings) {
 
 mir_from_binary <- function(compiler, code, run_stanc = system2,
                             include_paths = character(),
-                            file = NULL) {
+                            file = NULL, model_only = FALSE) {
   work <- tempfile("stanli-compile-")
   if (!dir.create(work))
     stop("could not create a temporary compiler directory", call. = FALSE)
@@ -385,7 +389,7 @@ mir_from_binary <- function(compiler, code, run_stanc = system2,
   include_args <- as.vector(rbind(rep("--include-path", length(include_paths)),
                                   shQuote(include_paths)))
   name_args <- if (is.null(file)) character() else c("--filename", shQuote(file))
-  args <- c(name_args, include_args,
+  args <- c(if (isTRUE(model_only)) "--model-only", name_args, include_args,
             "--messages-json", shQuote(messages_file), shQuote(source))
   r_warnings <- character()
   status <- tryCatch(
@@ -431,7 +435,7 @@ webr_eval_js <- function() {
 
 mir_from_webr <- function(eval_js, code, name = "stanli_model",
                           include_paths = character(),
-                          file = NULL) {
+                          file = NULL, model_only = FALSE) {
   if (is.null(stanc_js_ctx$webr_loaded)) {
     js <- stanc_js_path()
     if (!nzchar(js) || !file.exists(js))
@@ -466,7 +470,7 @@ mir_from_webr <- function(eval_js, code, name = "stanli_model",
     var src = Module.FS.readFile(%s, {encoding: 'utf8'});
     var includes = Object.create(null);
     %s
-    var o = __stanli_invoke(%s, src, includes, %s);
+    var o = __stanli_invoke(%s, src, includes, %s, %s);
     if (o.ok) {
       try {
         Module.FS.writeFile(%s, o.result);
@@ -481,6 +485,7 @@ mir_from_webr <- function(eval_js, code, name = "stanli_model",
   })()", js_compile_core, js_string_literal(src),
     paste(include_js, collapse = "\n"), js_string_literal(name),
     if (is.null(file)) "null" else js_string_literal(file),
+    if (isTRUE(model_only)) "true" else "false",
     js_string_literal(mirf))), error = function(e) {
       stanc_js_ctx$webr_loaded <- NULL
       if (is_js_stack_overflow(conditionMessage(e)))
@@ -504,14 +509,15 @@ mir_from_webr <- function(eval_js, code, name = "stanli_model",
 }
 
 stanc_mir <- function(code, include_paths = character(),
-                      file = NULL) {
+                      file = NULL, model_only = FALSE) {
   compiler <- find_native_compiler()
   if (!is.null(compiler))
     return(mir_from_binary(compiler, code, include_paths = include_paths,
-                           file = file))
+                           file = file, model_only = model_only))
   ejs <- webr_eval_js()
   if (!is.null(ejs))
     return(mir_from_webr(ejs, code, include_paths = include_paths,
-                         file = file))
-  mir_from_js(code, include_paths = include_paths, file = file)
+                         file = file, model_only = model_only))
+  mir_from_js(code, include_paths = include_paths, file = file,
+              model_only = model_only)
 }
