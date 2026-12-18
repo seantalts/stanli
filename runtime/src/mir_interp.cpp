@@ -1,6 +1,7 @@
 // The double-only MIR interpreter (MirInterp).
 #include <stanli/mir_interp.hpp>
 
+#include <stanli/assign_size.hpp>
 #include <stanli/builtin_registry.hpp>
 #include <stanli/compile.hpp>
 #include <stanli/container_shape.hpp>
@@ -13,6 +14,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/stdlib_mir.hpp>
 #include <stanli/structured_check.hpp>
+#include "mir_common.hpp"
 
 #include <stan/math/prim/fun/Eigen.hpp>
 #include <stan/math/prim/err/check_greater_or_equal.hpp>
@@ -190,18 +192,11 @@ SelectorSite read_site(const mir::Expr& e, size_t dim) {
   return SelectorSite::Array;
 }
 
-bool check_scalar_type(const mir::Expr& e) {
-  return e.unsized.depth == 0 && (e.unsized.leaf == mir::UnsizedLeaf::Int ||
-                                  e.unsized.leaf == mir::UnsizedLeaf::Real);
-}
-
 bool check_container_type(const mir::Expr& e) {
   if (e.unsized.leaf == mir::UnsizedLeaf::Unknown ||
       e.unsized.leaf == mir::UnsizedLeaf::Complex)
     return false;
-  return e.unsized.depth != 0 || e.unsized.leaf == mir::UnsizedLeaf::Vector ||
-         e.unsized.leaf == mir::UnsizedLeaf::RowVector ||
-         e.unsized.leaf == mir::UnsizedLeaf::Matrix;
+  return e.unsized.depth != 0 || mir::eigen_leaf(e);
 }
 
 CheckGeometry check_geometry(const mir::Expr& e, std::vector<int64_t> dims) {
@@ -771,10 +766,7 @@ void MirInterp::exec_simple(const mir::Stmt& st) {
             [&](const mir::Expr& message_argument) {
               // A stdlib message prints fixed6(x) as std::to_string(x).
               const bool fixed6 =
-                  stdlib_ && message_argument.kind == mir::Expr::FunApp &&
-                  message_argument.fn_lib == mir::Expr::Lib::StanLib &&
-                  message_argument.name == "fixed6" &&
-                  message_argument.args.size() == 1;
+                  stdlib_ && mir_common::fixed6_argument(message_argument);
               const mir::Expr& argument =
                   fixed6 ? message_argument.args[0] : message_argument;
               values.push_back(eval(argument));
@@ -817,8 +809,7 @@ void MirInterp::exec_simple(const mir::Stmt& st) {
       // existing newtrans input; the function name is not generally pure.
       // New names must never silently join this list.
       if (mir::internal_name(st) == "FnValidateSize") {
-        if (st.fn_args.size() != 3 || st.fn_args[0].kind != mir::Expr::LitStr ||
-            st.fn_args[1].kind != mir::Expr::LitStr)
+        if (!mir_common::named_check_args(st, 3))
           fail("malformed FnValidateSize", st.raw);
         stan::math::validate_non_negative_index(
             st.fn_args[0].lit_s.c_str(), st.fn_args[1].lit_s.c_str(),
@@ -826,8 +817,7 @@ void MirInterp::exec_simple(const mir::Stmt& st) {
         return;
       }
       if (mir::internal_name(st) == "FnValidateSizePositive") {
-        if (st.fn_args.size() != 3 || st.fn_args[0].kind != mir::Expr::LitStr ||
-            st.fn_args[1].kind != mir::Expr::LitStr)
+        if (!mir_common::named_check_args(st, 3))
           fail("malformed FnValidateSizePositive", st.raw);
         stan::math::validate_positive_index(
             st.fn_args[0].lit_s.c_str(), st.fn_args[1].lit_s.c_str(),
@@ -835,8 +825,7 @@ void MirInterp::exec_simple(const mir::Stmt& st) {
         return;
       }
       if (mir::library_name(st) == "check_greater_or_equal") {
-        if (st.fn_args.size() != 4 || st.fn_args[0].kind != mir::Expr::LitStr ||
-            st.fn_args[1].kind != mir::Expr::LitStr)
+        if (!mir_common::named_check_args(st, 4))
           fail("malformed check_greater_or_equal", st.raw);
         stan::math::check_greater_or_equal(
             st.fn_args[0].lit_s.c_str(), st.fn_args[1].lit_s.c_str(),
@@ -844,8 +833,7 @@ void MirInterp::exec_simple(const mir::Stmt& st) {
         return;
       }
       if (mir::internal_name(st) == "FnValidateSizeUnitVector") {
-        if (st.fn_args.size() != 3 || st.fn_args[0].kind != mir::Expr::LitStr ||
-            st.fn_args[1].kind != mir::Expr::LitStr)
+        if (!mir_common::named_check_args(st, 3))
           fail("malformed FnValidateSizeUnitVector", st.raw);
         stan::math::validate_unit_vector_index(
             st.fn_args[0].lit_s.c_str(), st.fn_args[1].lit_s.c_str(),
@@ -1722,17 +1710,13 @@ void MirInterp::select_leading_array(const std::string& name,
   }
   const int64_t given =
       rhs.dims.empty() ? static_cast<int64_t>(rhs.r.size()) : rhs.dims.front();
-  if (count != given) {
-    const bool empty_range =
-        count == 0 && index.kind == mir::Expr::IndexBetween;
+  if (count != given)
     reject(MessageError::InvalidArgument,
-           std::string(empty_range ? "array[negative_min_max, ...] assign"
-                                   : "array[multi, ...] assign") +
-               ": assigning variable " + name + " (" + std::to_string(count) +
-               ") and right hand side" + (empty_range ? "" : " size") + " (" +
-               std::to_string(given) + ") must match in size",
+           selected_assign_size_message(name,
+                                        index.kind == mir::Expr::IndexBetween,
+                                        index.kind == mir::Expr::IndexUpfrom,
+                                        /*array=*/true, count, given),
            raw);
-  }
   selected.reserve(static_cast<size_t>(count));
   for (int64_t k = 0; k < count; ++k) {
     const long position = index.kind == mir::Expr::IndexMulti
@@ -1908,14 +1892,12 @@ std::vector<int64_t> MirInterp::check_dims(const mir::Expr& e,
 }
 
 void MirInterp::exec_matching_dims(const mir::Stmt& st) {
-  if (st.fn_args.size() != 5 || st.fn_args[0].kind != mir::Expr::LitStr ||
-      st.fn_args[1].kind != mir::Expr::LitStr ||
-      st.fn_args[3].kind != mir::Expr::LitStr)
+  if (!mir_common::matching_dims_args(st))
     fail("malformed check_matching_dims", st.raw);
   const Value a = eval(st.fn_args[2]);
   const Value b = eval(st.fn_args[4]);
-  const bool a_scalar = check_scalar_type(st.fn_args[2]);
-  const bool b_scalar = check_scalar_type(st.fn_args[4]);
+  const bool a_scalar = mir::language_scalar(st.fn_args[2]);
+  const bool b_scalar = mir::language_scalar(st.fn_args[4]);
   const bool a_container = check_container_type(st.fn_args[2]);
   const bool b_container = check_container_type(st.fn_args[4]);
   if ((!a_scalar && !a_container) || (!b_scalar && !b_container))
@@ -1975,9 +1957,9 @@ void MirInterp::exec_check(const mir::Stmt& st) {
   const Value bound = eval(st.fn_args[1]);
   const std::string& name =
       st.check_var_name.empty() ? st.fn_args[0].name : st.check_var_name;
-  const bool y_scalar = check_scalar_type(st.fn_args[0]);
+  const bool y_scalar = mir::language_scalar(st.fn_args[0]);
   const bool y_container = check_container_type(st.fn_args[0]);
-  const bool b_scalar = check_scalar_type(st.fn_args[1]);
+  const bool b_scalar = mir::language_scalar(st.fn_args[1]);
   const bool b_container = check_container_type(st.fn_args[1]);
   if ((!y_scalar && !y_container) || (!b_scalar && !b_container))
     fail("unsupported FnCheck operand type", st.raw);

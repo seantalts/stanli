@@ -64,6 +64,8 @@
 #include <utility>
 #include <vector>
 
+#include "mir_common.hpp"
+
 namespace stanli {
 namespace ir {
 namespace {
@@ -807,6 +809,13 @@ class Lowerer {
   [[noreturn]] void refuse(std::string why,
                            const mir::Stmt* version = nullptr) const {
     throw Refuse{std::move(why), rolled_loop_, rolled_mark_, version};
+  }
+  // The body of the user-defined function that `call` names.
+  const mir::FunDef& user_function(const mir::Expr& call) const {
+    if (!funs_) refuse("user function " + call.name + " without bodies");
+    const mir::FunDef* f = mir::find_function(*funs_, call);
+    if (!f) refuse("unknown function " + call.name);
+    return *f;
   }
   // The statement that each lowered copy of a statement (version_extent,
   // version_stmt) was made from, so that a retry names the same statement
@@ -3015,10 +3024,7 @@ void Lowerer::stmt(const mir::Stmt& s) {
         return;
       }
       if (const auto call = mir::user_defined_statement_call(s)) {
-        if (!funs_) refuse("user function " + call->name + " without bodies");
-        auto it = funs_->find(mir::function_key(*call));
-        if (it == funs_->end()) refuse("unknown function " + call->name);
-        (void)user_call(*call, *it->second, true);
+        (void)user_call(*call, user_function(*call), true);
         return;
       }
       refuse("statement function " + s.fn_name);
@@ -3276,10 +3282,7 @@ void Lowerer::multi_assign(const mir::Stmt& s) {
     if (!matrix) refuse("assignment of several results from " + call.name);
     (void)matrix_builtin(call, *matrix, &values);
   } else {
-    if (!funs_) refuse("user function " + call.name + " without bodies");
-    const auto it = funs_->find(mir::function_key(call));
-    if (it == funs_->end()) refuse("unknown function " + call.name);
-    const mir::FunDef& f = *it->second;
+    const mir::FunDef& f = user_function(call);
     if (f.results.size() != s.fn_args.size())
       refuse("assignment of " + std::to_string(f.results.size()) +
              " results to " + std::to_string(s.fn_args.size()) + " variables");
@@ -3992,9 +3995,7 @@ void Lowerer::check(const mir::Stmt& s) {
 }
 
 void Lowerer::check_matching_dims(const mir::Stmt& s) {
-  if (s.fn_args.size() != 5 || s.fn_args[0].kind != mir::Expr::LitStr ||
-      s.fn_args[1].kind != mir::Expr::LitStr ||
-      s.fn_args[3].kind != mir::Expr::LitStr)
+  if (!mir_common::matching_dims_args(s))
     refuse("malformed check_matching_dims");
   const Val value = to_real(expr(s.fn_args[2]));
   const Val bound = to_real(expr(s.fn_args[4]));
@@ -4010,9 +4011,7 @@ void Lowerer::check_matching_dims(const mir::Stmt& s) {
 // extent known now that is negative rejects there, and one known only at
 // run time is tested there.
 void Lowerer::validate_size(const mir::Stmt& s) {
-  if (s.fn_args.size() != 3 || s.fn_args[0].kind != mir::Expr::LitStr ||
-      s.fn_args[1].kind != mir::Expr::LitStr)
-    refuse("malformed FnValidateSize");
+  if (!mir_common::named_check_args(s, 3)) refuse("malformed FnValidateSize");
   const Val n = expr(s.fn_args[2]);
   if (!n.scalar() || !n.is_int) refuse("FnValidateSize of a non-integer");
   const std::string head =
@@ -4057,10 +4056,7 @@ void Lowerer::message(const mir::Stmt& s, MessageAction action) {
       s.fn_args, s.print_layout, [&](const mir::Expr& message_argument) {
         // A stdlib message prints fixed6(x) as std::to_string(x).
         const bool fixed6 =
-            stdlib_depth_ > 0 && message_argument.kind == mir::Expr::FunApp &&
-            message_argument.fn_lib == mir::Expr::Lib::StanLib &&
-            message_argument.name == "fixed6" &&
-            message_argument.args.size() == 1;
+            stdlib_depth_ > 0 && mir_common::fixed6_argument(message_argument);
         const mir::Expr& argument =
             fixed6 ? message_argument.args[0] : message_argument;
         const Val v = fixed6 ? to_real(expr(argument)) : expr(argument);
@@ -8757,9 +8753,7 @@ Val Lowerer::call(const mir::Expr& e) {
     }
   }
   if (e.fn_lib == mir::Expr::Lib::UserDefined) {
-    if (!funs_) refuse("user function " + e.name + " without bodies");
-    auto it = funs_->find(mir::function_key(e));
-    if (it == funs_->end()) refuse("unknown function " + e.name);
+    const mir::FunDef& udf = user_function(e);
     if (opts.extern_real && e.data_only &&
         mir::is_unsized(e, mir::UnsizedLeaf::Real)) {
       mir::Expr literal = e;
@@ -8767,7 +8761,7 @@ Val Lowerer::call(const mir::Expr& e) {
       if (literalize_locals(&literal) && opts.extern_real(literal, &value))
         return known_scalar(value, false);
     }
-    return user_call(e, *it->second, false);
+    return user_call(e, udf, false);
   }
   // A shape query reads the local's size, which a zero-size local takes
   // from the path that assigned it.

@@ -1,6 +1,8 @@
 // The runtime/stdlib programs, one for each file, from the portable MIR that
-// tools/stdlib_emit/gen_stdlib_mir.py committed. Each program is decoded
-// lazily, the first time that a call names one of its functions.
+// tools/stdlib_emit/gen_stdlib_mir.py committed, packed. The payloads are
+// unpacked once, the first time that a call names a stdlib function, and
+// each program is decoded the first time that a call names one of its
+// functions.
 #include <stanli/stdlib_mir.hpp>
 
 #include <stanli/mir_decode.hpp>
@@ -8,6 +10,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <utility>
@@ -17,20 +21,19 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace stanli {
 
 namespace {
 
-// The binary payload of the program's portable MIR.
-// The programs, one for each file of runtime/stdlib/matrix, scalar and
-// special (each with the common/ and special/ files that it calls), one
-// after another.
-constexpr unsigned char kMir[] = {
+// The binary payloads of the programs' portable MIR, one for each file of
+// runtime/stdlib/matrix, scalar and special (each with the common/ and
+// special/ files that it calls), one after another: kMirSize bytes with the
+// hash kMirHash, packed into kMirPacked by gen_stdlib_mir.py pack().
 #include "../stdlib/gen/stdlib_mir.inc"
-};
 // Each function that the programs define, with the bytes of the program
-// that defines it.
+// that defines it in the unpacked payloads.
 struct NameEntry {
   std::string_view name;
   uint32_t offset, size;
@@ -54,6 +57,60 @@ const NameEntry* entry(std::string_view name) {
   return e != std::end(kNames) && e->name == name ? e : nullptr;
 }
 
+// The inverse of gen_stdlib_mir.py pack(). It reads a series of (literal
+// count, literal bytes, match length - kMirMinMatch, distance - 1), each
+// count an unsigned LEB128 number, ending after a literal run. A match
+// copies one byte at a time, so it may overlap what it writes.
+std::string unpack_payloads() {
+  const auto corrupt = [] {
+    return std::logic_error("stdlib_mir.inc: the packed programs are corrupt");
+  };
+  const size_t n = sizeof kMirPacked;
+  size_t p = 0;
+  const auto number = [&]() -> uint64_t {
+    uint64_t v = 0;
+    for (int shift = 0; shift < 35; shift += 7) {
+      if (p == n) throw corrupt();
+      const unsigned char b = kMirPacked[p++];
+      v |= uint64_t{b & 0x7Fu} << shift;
+      if (b < 0x80) return v;
+    }
+    throw corrupt();
+  };
+  std::string out(kMirSize, '\0');
+  char* const o = out.data();
+  size_t w = 0;
+  for (;;) {
+    const uint64_t count = number();
+    if (count > n - p || count > kMirSize - w) throw corrupt();
+    std::memcpy(o + w, kMirPacked + p, count);
+    p += count;
+    w += count;
+    if (p == n) break;
+    const uint64_t length = number() + kMirMinMatch;
+    const uint64_t distance = number() + 1;
+    if (distance > w || length > kMirSize - w) throw corrupt();
+    for (uint64_t k = 0; k < length; ++k, ++w) o[w] = o[w - distance];
+  }
+  // gen_stdlib_mir.py word_hash(): FNV-1a over 64-bit little-endian
+  // words, the last one padded with zeros.
+  uint64_t hash = 0xCBF29CE484222325u;
+  for (size_t i = 0; i < out.size(); i += 8) {
+    uint64_t word = 0;
+    for (size_t k = 0; k < 8 && i + k < out.size(); ++k)
+      word |= uint64_t{static_cast<unsigned char>(o[i + k])} << (8 * k);
+    hash = (hash ^ word) * 0x100000001B3u;
+  }
+  if (w != kMirSize || hash != kMirHash) throw corrupt();
+  return out;
+}
+
+// The unpacked payloads, made by the first call and never freed.
+std::string_view stdlib_payloads() {
+  static const std::string* const bytes = new std::string(unpack_payloads());
+  return *bytes;
+}
+
 // One program, decoded the first time that a call names one of its
 // functions: a model decodes only the stdlib functions that it calls.
 struct Library {
@@ -69,11 +126,11 @@ struct Library {
 };
 
 Library::Library(const NameEntry& e) {
-  if (e.offset > sizeof kMir || e.size > sizeof kMir - e.offset)
+  const std::string_view mir = stdlib_payloads();
+  if (e.offset > mir.size() || e.size > mir.size() - e.offset)
     throw std::logic_error(std::string(e.name) +
                            ": stdlib_names.inc is out of date");
-  program = decode_program_payload(
-      std::string_view(reinterpret_cast<const char*>(kMir) + e.offset, e.size));
+  program = decode_program_payload(mir.substr(e.offset, e.size));
   for (const mir::FunDef& f : program.fun_defs) {
     funs[mir::function_key(f)] = &f;
     overloads[f.name].push_back(&f);

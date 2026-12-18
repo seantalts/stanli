@@ -226,9 +226,13 @@ Stan Math's message.
 compiles each file of `matrix/`, `scalar/` and `special/` with the build's
 pinned stanc3 (`stanli-compile --stdlib`), together with the files of
 `common/` and `special/` whose functions it calls. The result is one portable
-MIR program per file, stored in `gen/stdlib_mir.inc`. `gen/stdlib_names.inc`
-maps each function name to its program, so a model decodes only the programs
-of the functions that it calls (`runtime/src/stdlib_mir.cpp`).
+MIR program per file. The programs repeat the same checks and helpers, so the
+tool packs them together (a small LZ77 format, about 19 times smaller) into
+`gen/stdlib_mir.inc`, and the runtime unpacks them once, in well under a
+millisecond, the first time that a model calls a stdlib function.
+`gen/stdlib_names.inc` maps each function name to its program, so a model
+decodes only the programs of the functions that it calls
+(`runtime/src/stdlib_mir.cpp`).
 
 **Adding or changing a function.**
 

@@ -16,7 +16,7 @@
 #include "categorical_check_mir.hpp"
 
 #include "../runtime/src/build_id.hpp"
-#include "../runtime/ext/nlohmann_json.hpp"
+#include "../tools/json_value.hpp"
 
 #include <stanli/bridgestan_internal.hpp>
 #include <stanli/compile.hpp>
@@ -839,7 +839,7 @@ void test_necessity_effects() {
   expect_eq_int("necessity callback install",
                 bs_set_print_callback(&collect_print, &err), 0);
 
-  nlohmann::json root = {{"mode", 1}};
+  stanli::json::Value root = {{"mode", 1}};
   root["__stanli"] = {{"build_id", stanli::runtime_build_id()},
                       {"mir", mir},
                       {"name", "necessity_effects"}};
@@ -969,8 +969,8 @@ void test_manifest() {
 // in-process here.
 void test_embedded_manifest() {
   const std::string mir = slurp("tests/fixtures/conj.mir");
-  nlohmann::json root =
-      nlohmann::json::parse(slurp("tests/fixtures/conj.json"));
+  stanli::json::Value root =
+      stanli::json::Value::parse(slurp("tests/fixtures/conj.json"));
   root["__stanli"] = {{"build_id", stanli::runtime_build_id()},
                       {"mir", mir},
                       {"name", "conj_embedded"}};
@@ -1030,8 +1030,8 @@ void test_embedded_manifest() {
   // The data reader checks shapes as CmdStan does, except that it allows
   // extents of 1 to be added or dropped: the scalar N given as [50, 50] is
   // rejected.
-  nlohmann::json wrapped = root;
-  wrapped["N"] = nlohmann::json::array({50, 50});
+  stanli::json::Value wrapped = root;
+  wrapped["N"] = stanli::json::Value::array({50, 50});
   err = nullptr;
   m = bs_model_construct(wrapped.dump().c_str(), 1234, &err);
   if (m != nullptr) {
@@ -1125,12 +1125,12 @@ void check_whitened_bridge(const std::string& label, int64_t k) {
     return;
   }
 
-  nlohmann::json root = nlohmann::json::parse(json);
-  nlohmann::json whiten = {{"q_hat", base64_of(q_hat)},
-                           {"perm", base64_of(perm)},
-                           {"col_ptr", base64_of(col_ptr)},
-                           {"row_idx", base64_of(row_idx)},
-                           {"values", base64_of(values)}};
+  stanli::json::Value root = stanli::json::Value::parse(json);
+  stanli::json::Value whiten = {{"q_hat", base64_of(q_hat)},
+                                {"perm", base64_of(perm)},
+                                {"col_ptr", base64_of(col_ptr)},
+                                {"row_idx", base64_of(row_idx)},
+                                {"values", base64_of(values)}};
   if (k > 0) {
     whiten["k"] = k;
     whiten["c"] = base64_of(c);
@@ -1205,8 +1205,8 @@ void check_whitened_bridge(const std::string& label, int64_t k) {
                      back[(size_t)i], want_back[(size_t)i]);
 
     const std::string inits =
-        "{\"mu_c\": " + nlohmann::json(want_row[0]).dump() +
-        ", \"sigma\": " + nlohmann::json(want_row[1]).dump() + "}";
+        "{\"mu_c\": " + stanli::json::Value(want_row[0]).dump() +
+        ", \"sigma\": " + stanli::json::Value(want_row[1]).dump() + "}";
     std::vector<double> back_json((size_t)n);
     expect_eq_int(
         at + " unconstrain_json rc",

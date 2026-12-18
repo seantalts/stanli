@@ -34,7 +34,7 @@
 
 #include "env_helpers.hpp"
 #include "../tools/check_protocol.hpp"
-#include "../runtime/ext/nlohmann_json.hpp"
+#include "../tools/json_value.hpp"
 
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
@@ -575,9 +575,9 @@ struct Ledger {
     }
     std::ostringstream ss;
     ss << f.rdbuf();
-    nlohmann::json j;
+    json::Value j;
     try {
-      j = nlohmann::json::parse(ss.str());
+      j = json::Value::parse(ss.str());
     } catch (const std::exception& e) {
       led.error = std::string(path) + ": " + e.what();
       return led;

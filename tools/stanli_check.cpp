@@ -77,7 +77,7 @@ using stanli::check_protocol::build_once;
 using stanli::check_protocol::eval_point;
 using stanli::check_protocol::one_line;
 using stanli::check_protocol::parse_points;
-using Json = nlohmann::json;
+using Json = stanli::json::Value;
 
 // The JSON-lines status file. Every record is flushed when written, so a
 // run that crashes keeps the records it finished.
@@ -89,8 +89,8 @@ class StatusFile {
   }
   void write(const Json& record) {
     if (!file_) return;
-    const std::string line =
-        record.dump(-1, ' ', false, Json::error_handler_t::replace);
+    // dump() replaces any byte of a message that is not UTF-8.
+    const std::string line = record.dump();
     std::fprintf(file_, "%s\n", line.c_str());
     std::fflush(file_);
   }
