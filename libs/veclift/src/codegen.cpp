@@ -376,7 +376,16 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
   if (!verify(fn_in, err)) return false;
   double t1 = times ? now_us() : 0;
   Function fn = fn_in;
-  if (opt.optimize) optimize(fn, opt.passes);
+  const RegInfo ri = reg_info(t);
+  if (opt.optimize) {
+    // Promoted words hold registers around their loops: half of each
+    // class at most, so that the loop body keeps the other half.
+    OptOptions passes = opt.passes;
+    for (int cls = 0; cls < 2; ++cls)
+      if (passes.promote_budget[cls] < 0)
+        passes.promote_budget[cls] = ri.norder[cls] / 2;
+    optimize(fn, passes);
+  }
   if (!legalize(fn, t)) {
     if (err) *err = "no helper functions for this calling convention";
     return false;
@@ -384,7 +393,6 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
   if (opt.passes.exits) close_loops(fn);
   double t2 = times ? now_us() : 0;
 
-  const RegInfo ri = reg_info(t);
   // Hot loop headers start at a multiple of loop_align bytes.
   int loop_align = opt.loop_align >= 0 ? opt.loop_align
                    : t.isa == Isa::X64 ? 32

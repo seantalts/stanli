@@ -1194,7 +1194,16 @@ bool compile_wasm(const std::vector<WasmFunc>& fns, const WasmOptions& opt,
     }
     if (!verify(*wf.fn, err)) return false;
     Function fn = *wf.fn;
-    if (opt.optimize) optimize(fn, opt.passes);
+    if (opt.optimize) {
+      // Locals are not registers, so the default budget is well past a
+      // register file's. It stays finite because every call in a loop
+      // (in a cold block) reloads each promoted word after it: 200 words
+      // around 200 calls make a body of 1.5 MB.
+      OptOptions passes = opt.passes;
+      for (int& b : passes.promote_budget)
+        if (b < 0) b = 64;
+      optimize(fn, passes);
+    }
     if (!legalize(fn, target)) {
       if (err) *err = "no helper functions for WebAssembly";
       return false;
