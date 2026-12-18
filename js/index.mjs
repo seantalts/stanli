@@ -24,12 +24,15 @@ const defaultMaxWorkers = () => Math.max(
 let maxWorkers = null;  // set on first use, so a later navigator counts
 const limit = () => maxWorkers == null ? defaultMaxWorkers() : maxWorkers;
 
-// `hasStanc` is true once the worker was given a request that loads
-// stanc3. `reason` is why dispose() terminated it.
+// `hasStanc` is true once the worker has answered with stanc3 loaded.
+// `stancPending` is true while it holds a request that loads stanc3; a
+// failed or cancelled request clears it, so a later preload() tries again.
+// `reason` is why dispose() terminated it.
 function spawn(loadsStanc) {
   const slot = { worker: new Worker(new URL("./worker.js", import.meta.url)),
-                 busy: true, dead: false, hasStanc: !!loadsStanc,
-                 cancel: null, reason: undefined };
+                 busy: true, dead: false, hasStanc: false,
+                 stancPending: !!loadsStanc, cancel: null,
+                 reason: undefined };
   pool.push(slot);
   return slot;
 }
@@ -38,7 +41,7 @@ function spawn(loadsStanc) {
 // preload(), say) already sees which worker will have the compiler.
 function claim(slot, loadsStanc) {
   slot.busy = true;
-  if (loadsStanc) slot.hasStanc = true;
+  if (loadsStanc) slot.stancPending = true;
   return Promise.resolve(slot);
 }
 
@@ -161,11 +164,17 @@ function request(msg, opts) {
   const loadsStanc = msg.stanc === true;
   const wantStanc = opts.wantStanc == null ? loadsStanc : opts.wantStanc;
   return acquire(signal, wantStanc, loadsStanc).then((slot) => {
+    // A waiter is handed its slot unmarked.
+    if (loadsStanc) slot.stancPending = true;
+    const unmark = () => { if (loadsStanc) slot.stancPending = false; };
     // dispose() can terminate the worker before this call reaches it.
-    if (slot.dead)
+    if (slot.dead) {
+      unmark();
       throw slot.reason === undefined
           ? new Error("stanli: the worker was terminated") : slot.reason;
+    }
     if (signal && signal.aborted) {
+      unmark();
       release(slot);
       throw signal.reason;
     }
@@ -194,8 +203,15 @@ function request(msg, opts) {
           if (opts.onLive) opts.onLive(m);
           return;
         }
-        if (m.error) settle(reject, new Error(m.error));
-        else settle(resolve, m.done);
+        // An error reply says whether the worker has the compiler, since
+        // the error may have come from loading it.
+        if (m.error) {
+          if (m.stanc === true) slot.hasStanc = true;
+          settle(reject, new Error(m.error));
+        } else {
+          if (loadsStanc) slot.hasStanc = true;
+          settle(resolve, m.done);
+        }
       };
       // A worker that fails, whether it never loaded or it cannot deliver
       // a reply, may never answer again. It leaves the pool like an aborted
@@ -221,10 +237,10 @@ function request(msg, opts) {
         signal.addEventListener("abort", onAbort);
       }
       slot.cancel = fail;
-      if (loadsStanc) slot.hasStanc = true;
       w.postMessage(msg);
     }).finally(() => {
       detach();
+      unmark();
       if (!slot.dead) release(slot);
     });
   });
@@ -244,7 +260,9 @@ function request(msg, opts) {
 export function preload(opts) {
   const o = opts || {};
   const n = Math.max(1, Math.min(limit(), o.chains || 2));
-  const loaded = pool.some((s) => !s.dead && s.hasStanc);
+  // A worker that is still loading the compiler counts, so that two
+  // preload() calls in one tick load it once.
+  const loaded = pool.some((s) => !s.dead && (s.hasStanc || s.stancPending));
   const jobs = [request({ cmd: "preload", stanc: !loaded },
                         { ...o, wantStanc: true })];
   for (let k = 1; k < n; ++k)

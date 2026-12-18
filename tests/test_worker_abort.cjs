@@ -31,6 +31,9 @@ Object.defineProperty(globalThis, "navigator", {
 const created = [];
 // The next `failures` workers fail to start: their constructor throws.
 let failures = 0;
+// The next `stancFailures` requests that load the compiler fail to load it,
+// and answer with an error.
+let stancFailures = 0;
 let terminations = 0;
 const done = () => ({ done: {
   names: ["x"], samples: 1, generatedStart: 1,
@@ -56,7 +59,11 @@ globalThis.Worker = class {
     // A run that never finishes, and a broken worker never answers.
     if (this.broken) return;
     let reply = null;
-    if (msg.cmd === "preload") reply = { done: { warmed: true } };
+    if (msg.stanc === true && stancFailures > 0) {
+      --stancFailures;
+      reply = { error: "NetworkError: stanli-compiler.js failed to load",
+                stanc: false };
+    } else if (msg.cmd === "preload") reply = { done: { warmed: true } };
     else if (msg.cmd === "compile" && msg.code === "ok")
       reply = { done: { mir: "m", warnings: [] } };
     else if (msg.seed === 99) reply = done();
@@ -418,6 +425,9 @@ function counted(signal, n = { added: 0, removed: 0 }) {
   dispose();
   assert.equal(live().length, 0);
   const loadedStanc = (w) => w.posted.some((m) => m.stanc === true);
+  // Requests, in every worker so far, that asked to load the compiler.
+  const stancPosts = () => created.reduce(
+      (n, w) => n + w.posted.filter((m) => m.stanc === true).length, 0);
   const sinceDispose = created.length;
   const fresh = () => created.slice(sinceDispose).filter((w) => !w.terminated);
 
@@ -553,6 +563,30 @@ function counted(signal, n = { added: 0, removed: 0 }) {
   const warmed = created.slice(twice).filter((w) => !w.terminated);
   assert.equal(warmed.length, 2);
   assert.equal(warmed.filter(loadedStanc).length, 1);
+  dispose();
+
+  // A compiler that fails to load is loaded again by the next preload().
+  stancFailures = 1;
+  const failedLoads = stancPosts();
+  await assert.rejects(preload({ chains: 1 }), /failed to load/);
+  assert.equal(stancPosts(), failedLoads + 1);
+  await preload({ chains: 1 });
+  assert.equal(stancPosts(), failedLoads + 2,
+               "preload() did not try the compiler again after a failure");
+  await preload({ chains: 1 });
+  assert.equal(stancPosts(), failedLoads + 2, "the compiler loaded twice");
+  dispose();
+
+  // So is one whose preload() was cancelled before it reached the worker.
+  const cancelledLoads = stancPosts();
+  const early = new AbortController();
+  const cancelled = preload({ chains: 1, signal: early.signal });
+  early.abort();
+  await assert.rejects(cancelled, isAbort);
+  assert.equal(stancPosts(), cancelledLoads, "a cancelled call was posted");
+  await preload({ chains: 1 });
+  assert.equal(stancPosts(), cancelledLoads + 1,
+               "preload() did not load the compiler after a cancellation");
   dispose();
 
   // A lower limit terminates idle workers above it at once, and busy ones

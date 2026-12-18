@@ -519,6 +519,9 @@ onmessage = async (e) => {
       if (errPtr) M._free(errPtr);
     }
   } catch (err) {
-    postMessage({ error: String(err && err.message || err) });
+    // `stanc` tells the page whether this worker has the compiler, so a
+    // compiler that failed to load is loaded again by the next request.
+    postMessage({ error: String(err && err.message || err),
+                  stanc: typeof globalThis.stanli_compile === "function" });
   }
 };

@@ -13,6 +13,8 @@ const compilerPath = path.resolve(process.argv[3]);
 
 const imports = [];
 const messages = [];
+// The next import of the compiler fails, as a network error would.
+let failCompiler = false;
 
 globalThis.importScripts = (asset) => {
   imports.push(asset);
@@ -21,6 +23,10 @@ globalThis.importScripts = (asset) => {
     return;
   }
   if (asset === "stanli-compiler.js") {
+    if (failCompiler) {
+      failCompiler = false;
+      throw new Error("NetworkError: stanli-compiler.js failed to load");
+    }
     Object.assign(globalThis, require(compilerPath));
     return;
   }
@@ -44,23 +50,40 @@ model { y ~ normal(a + b * x, sigma); }`;
 const warningCode =
     "parameters { real x; } model { if (0 < x < 1) target += 0; }";
 
-async function reply(request) {
+async function result(request) {
   const before = messages.length;
   await globalThis.onmessage({data: request});
   const results = messages.slice(before).filter((m) => m.done || m.error);
   if (results.length !== 1)
     throw new Error("expected one reply, got " + JSON.stringify(results));
-  if (results[0].error) throw new Error(results[0].error);
-  return results[0].done;
+  return results[0];
+}
+
+async function reply(request) {
+  const r = await result(request);
+  if (r.error) throw new Error(r.error);
+  return r.done;
 }
 
 (async () => {
+  // A compiler that failed to load says so in the error reply, and the
+  // next request loads it again.
+  failCompiler = true;
+  const failed = await result({cmd: "preload", stanc: true});
+  if (!failed.error || failed.stanc !== false)
+    throw new Error("a failed compiler load replied " +
+                    JSON.stringify(failed));
   const plain = await reply({cmd: "compile", code});
   if (typeof plain.mir !== "string" || !plain.mir.startsWith("STANLI6:"))
     throw new Error("worker did not return portable MIR");
   if (JSON.stringify(imports) !==
-      JSON.stringify(["stanli.js", "stanli-compiler.js"]))
+      JSON.stringify(["stanli.js", "stanli-compiler.js",
+                      "stanli-compiler.js"]))
     throw new Error("unexpected import order: " + JSON.stringify(imports));
+  // A compile error comes from a loaded compiler.
+  const bad = await result({cmd: "compile", code: "model { x ~ ; }"});
+  if (!bad.error || bad.stanc !== true)
+    throw new Error("a compile error replied " + JSON.stringify(bad));
   if (!Array.isArray(plain.warnings) || plain.warnings.length !== 0)
     throw new Error("a small clean model reported compiler messages: " +
                     JSON.stringify(plain.warnings));
