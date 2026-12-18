@@ -278,8 +278,8 @@ def check_variational(work):
     for algorithm in ("meanfield", "fullrank"):
         out = work / f"advi_{algorithm}.csv"
         run(work / "m.stan", work / "d.json", "variational",
-            f"algorithm={algorithm}", "output_samples=40", "output",
-            f"file={out}")
+            f"algorithm={algorithm}", "output_samples=40", "random", "seed=1",
+            "output", f"file={out}")
         f = CmdStanCsv(out)
         assert f.names == ["lp__", "log_p__", "log_g__"] + PARAMS
         assert f.config["algorithm"] == algorithm
@@ -298,7 +298,7 @@ def check_variational(work):
 def check_pathfinder(work):
     out = work / "pathfinder.csv"
     run(work / "m.stan", work / "d.json", "pathfinder", "num_draws=50",
-        "output", f"file={out}")
+        "random", "seed=1", "output", f"file={out}")
     f = CmdStanCsv(out)
     assert f.names == ["lp_approx__", "lp__", "path__"] + PARAMS
     assert len(f.rows) == 50 and set(f.column("path__")) == {1}
@@ -402,7 +402,7 @@ def check_ergonomic(work):
                            ("pathfinder", "lp_approx__"),
                            ("laplace", "log_p__")):
         extra = [] if method == "optimize" else ["--samples", "5"]
-        result = run(model, "--method", method, *extra)
+        result = run(model, "--method", method, "--seed", "1", *extra)
         names, rows = stdout_rows(result.stdout)
         assert names[0] == header and "#" not in result.stdout
     print("PASS --flag syntax, a model without data, every method on stdout")
@@ -586,7 +586,8 @@ def check_leading_rows_by_method(work):
     """ADVI's mean row and fixed_param's missing warmup are not draws."""
     m, d = work / "m.stan", work / "d.json"
     advi = work / "advi10.csv"
-    run(m, d, "variational", "output_samples=10", "output", f"file={advi}")
+    run(m, d, "variational", "output_samples=10", "random", "seed=1", "output",
+        f"file={advi}")
     assert len(CmdStanCsv(advi).rows) == 11
     assert "1 chains, 10 draws each" in run("summary", advi).stdout
     gq = work / "advi10_gq.csv"
