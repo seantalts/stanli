@@ -2192,6 +2192,10 @@ int stanli_pathfinder_mean_with_poll(stanli_model* m, uint32_t seed,
   }
 }
 
+int stanli_pathfinder_start_draws(int64_t n_unconstrained) {
+  return stanli::laplace::pathfinder_start_draws(n_unconstrained);
+}
+
 void stanli_sample_opts_init(stanli_sample_opts* o) {
   if (o == nullptr) return;
   *o = stanli_sample_opts{};

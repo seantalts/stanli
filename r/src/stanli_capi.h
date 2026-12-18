@@ -1149,6 +1149,11 @@ int stanli_pathfinder_mean_with_poll(stanli_model* m, uint32_t seed,
                                      void* poll_user, int* interrupted,
                                      char* err, size_t err_len);
 
+/* The draw count that stanli_pathfinder_mean_with_poll uses for num_draws 0
+ * on a model with n_unconstrained parameters. A host that finds this symbol
+ * knows the runtime accepts num_draws 0. */
+int stanli_pathfinder_start_draws(int64_t n_unconstrained);
+
 /* ---- fixed_param, Laplace, Pathfinder, ADVI -------------------------------
  *
  * Stan's own services for its other inference algorithms. They share a

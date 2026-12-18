@@ -174,6 +174,7 @@ static int g_mode = RUNTIME_NONE;
   OPTIONAL(sample_walnuts_stats_init)           \
   REQUIRED(pathfinder_inits_with_poll)          \
   OPTIONAL(pathfinder_mean_with_poll)           \
+  OPTIONAL(pathfinder_start_draws)              \
   REQUIRED(sampler_column_name)                 \
   REQUIRED(summary_stats)                       \
   REQUIRED(diagnose_text)                       \
@@ -1515,18 +1516,32 @@ static SEXP pathfinder_mean_via_inits(stanli_model* mm, uint32_t u_seed,
   return out;
 }
 
+/* The default draw count for a runtime that predates
+ * stanli_pathfinder_start_draws (v0.37.0 and older), which refuses num_draws
+ * 0. The runtime's stanli::laplace::pathfinder_start_draws is the policy;
+ * delete this copy once the pinned runtime release exports that symbol. */
+static int legacy_start_draws(int64_t n) {
+  if (n <= 0) return 1000;
+  int64_t d = 20 * n;
+  if (d > 20000) d = 20000;
+  if (25000000 / n < d) d = 25000000 / n;
+  return (int)(d < 1000 ? 1000 : d);
+}
+
 SEXP stanli_r_pathfinder_mean(SEXP m, SEXP seed, SEXP num_draws,
                               SEXP chain_id) {
   require_loaded();
   poll_reset();
   stanli_model* mm = model_ptr(m);
-  const int ndraw = asInteger(num_draws);
+  int ndraw = asInteger(num_draws);
   /* 0 lets the runtime choose the count (laplace_whiten's default). */
   if (ndraw == NA_INTEGER || ndraw < 0)
     error("num_draws must be 0 (the default) or positive");
   const int64_t n = p_n_unconstrained(mm);
   const uint32_t u_seed = check_uint32_seed(seed, "seed");
   const int cid = asInteger(chain_id);
+  if (ndraw == 0 && p_pathfinder_start_draws == NULL)
+    ndraw = legacy_start_draws(n);
   if (p_pathfinder_mean_with_poll != NULL) {
     char err[4096];
     err[0] = '\0';
@@ -1547,12 +1562,7 @@ SEXP stanli_r_pathfinder_mean(SEXP m, SEXP seed, SEXP num_draws,
     UNPROTECT(1);
     return out;
   }
-  /* Fallback for an older runtime without stanli_pathfinder_mean_with_poll.
-   * Only the runtime knows the default count. */
-  if (ndraw == 0)
-    error(
-        "this stanli runtime is too old to choose Pathfinder's draw count; "
-        "update it with stanli_install()");
+  /* Fallback for an older runtime without stanli_pathfinder_mean_with_poll. */
   return pathfinder_mean_via_inits(mm, u_seed, cid, ndraw, n);
 }
 

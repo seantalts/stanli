@@ -461,7 +461,9 @@ void test_pathfinder_mean() {
   // num_draws == 0 picks the default count, which for n = 15 is 1000: the
   // same mean, bit for bit, as asking for 1000 draws.
   expect_true("this model's default draw count is the 1000 used above",
-              n == 15);
+              n == 15 && stanli_pathfinder_start_draws(n) == 1000);
+  expect_true("stanli_pathfinder_start_draws(63) == 1260",
+              stanli_pathfinder_start_draws(63) == 1260);
   std::vector<double> auto_mean(n, 0.0);
   err[0] = '\0';
   rc = stanli_pathfinder_mean_with_poll(m, 1u, 1, 0, auto_mean.data(), nullptr,
