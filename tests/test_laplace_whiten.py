@@ -320,6 +320,34 @@ def test_all_latent_has_no_hyperparameters():
     assert whitened.n_unconstrained == m.n_unconstrained
 
 
+def test_unaligned_init_reaches_the_runtime_aligned():
+    import ctypes
+    from unittest import mock
+    from stanli import laplace as laplace_module
+    m = stanli.Model(stan_code=STRUCTURED)
+    n = m.n_unconstrained
+    values = np.linspace(-0.2, 0.3, n)
+    raw = np.zeros(1 + 8 * n, dtype=np.uint8)
+    unaligned = raw[1:].view(np.float64)
+    unaligned[:] = values
+    assert not unaligned.flags.aligned
+    lib = laplace_module._lib
+    original = lib.stanli_laplace_whiten
+    offsets = []
+
+    def spy(model, q_start, *rest):
+        offsets.append(ctypes.cast(q_start, ctypes.c_void_p).value % 8)
+        return original(model, q_start, *rest)
+
+    with mock.patch.object(lib, "stanli_laplace_whiten", spy):
+        _, got = stanli.laplace_whiten(m, latent=["s", "v"], init=unaligned,
+                                       seed=3)
+    _, want = stanli.laplace_whiten(m, latent=["s", "v"], init=values, seed=3)
+    assert offsets == [0], offsets
+    assert _same(got.q_hat, want.q_hat)
+    assert _same(got.theta_hat, want.theta_hat)
+    np.testing.assert_array_equal(unaligned, values)
+
 def main():
     failed = 0
     for name, fn in sorted(globals().items()):

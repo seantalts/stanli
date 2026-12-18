@@ -155,8 +155,11 @@ class Function:
                     raise OverflowError(f"argument '{name}' does not fit a Stan integer")
             elif array.dtype.kind != "f":
                 raise TypeError(f"argument '{name}' must contain real or integer numbers")
-            flat = np.ascontiguousarray(array.ravel(order="F"),
-                                        dtype=np.intc if is_int else np.float64)
+            # np.require copies an unaligned view as well; ascontiguousarray
+            # would hand C a misaligned pointer.
+            flat = np.require(array.ravel(order="F"),
+                              dtype=np.intc if is_int else np.float64,
+                              requirements=("C", "A"))
             dims = (ctypes.c_int64 * array.ndim)(*array.shape)
             encoded_name = name.encode()
             native[i] = _Argument(

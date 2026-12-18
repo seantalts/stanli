@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import _lib, _dptr, _register_mirror, _SamplePollCallback
+from . import _lib, _dptr, _register_mirror, _SamplePollCallback, _as_aligned_f64
 from . import _experimental, _LAPLACE_WHITENING_ADVICE, _resolve_seed
 
 _lib.stanli_pathfinder_mean_with_poll.restype = ctypes.c_int
@@ -347,7 +347,7 @@ def laplace_whiten(model, latent=None, *, init=None, seed=None, max_outer=60,
             q_start = _pathfinder_mean(model, seed, n)
             pathfinder_seconds = time.time() - t
         else:
-            q_start = np.ascontiguousarray(init, dtype=np.float64)
+            q_start = _as_aligned_f64(init)
             if q_start.shape != (n,):
                 raise ValueError(f"init has shape {q_start.shape}, the model has "
                                  f"{n} unconstrained parameters")

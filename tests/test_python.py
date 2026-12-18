@@ -235,6 +235,60 @@ def test_function_container_layout_ownership_and_empty_dimensions():
     assert stanli.Function("affine", mir=mir)(x=[], a=2., b=1.).shape == (0,)
 
 
+def _unaligned(values, dtype):
+    """An unaligned 1-D view that holds `values`, as from a packed buffer."""
+    dtype = np.dtype(dtype)
+    raw = np.zeros(1 + len(values) * dtype.itemsize, dtype=np.uint8)
+    view = raw[1:].view(dtype)
+    view[:] = values
+    assert not view.flags.aligned
+    return view
+
+
+def test_function_passes_aligned_pointers_for_unaligned_views():
+    mir = stanli.stan_to_mir(FUNCTION_SOURCE)
+    lib = stanli._lib
+    original = lib.stanli_function_call_values
+    seen = []
+
+    def spy(function, args, n, *rest):
+        for i in range(n):
+            arg = args[i]
+            ptr = arg.ints if arg.is_int else arg.reals
+            if arg.size:
+                address = ctypes.cast(ptr, ctypes.c_void_p).value
+                width = ctypes.sizeof(ctypes.c_int if arg.is_int
+                                      else ctypes.c_double)
+                seen.append((arg.name, address % width))
+        return original(function, args, n, *rest)
+
+    x = _unaligned([1., 2., 4.], np.float64)
+    ints = _unaligned([3, -1, 7, 0, 5, 2], np.intc).reshape(2, 3, order="F")
+    assert ints.flags.f_contiguous and not ints.flags.aligned
+    reals = _unaligned(np.arange(6.), np.float64).reshape(2, 3, order="F")
+    assert reals.flags.f_contiguous and not reals.flags.aligned
+    scalar = _unaligned([2.5], np.float64).reshape(())
+    assert scalar.ndim == 0 and not scalar.flags.aligned
+    iscalar = _unaligned([4], np.intc).reshape(())
+    with mock.patch.object(lib, "stanli_function_call_values", spy):
+        np.testing.assert_array_equal(
+            stanli.Function("affine", mir=mir)(x=x, a=scalar, b=-1),
+            [1.5, 4, 9])
+        np.testing.assert_array_equal(
+            stanli.Function("int_matrix", mir=mir)(x=ints), np.asarray(ints))
+        np.testing.assert_array_equal(
+            stanli.Function("scale_matrix", mir=mir)(x=reals, a=2.),
+            2. * np.asarray(reals))
+        assert stanli.Function("real_identity", mir=mir)(x=scalar) == 2.5
+        assert stanli.Function("numeric", mir=mir)(x=iscalar) == 14.
+    names = {name for name, _ in seen}
+    assert {b"x", b"a"} <= names, seen
+    assert all(offset == 0 for _, offset in seen), seen
+    # The caller's buffers are left as they were.
+    np.testing.assert_array_equal(x, [1., 2., 4.])
+    assert not x.flags.aligned
+
+
 def test_function_errors_and_recovery():
     mir = stanli.stan_to_mir(FUNCTION_SOURCE)
     integer = stanli.Function("int_identity", mir=mir)
