@@ -546,6 +546,17 @@ class Emitter {
   mj::Value tape_room(int64_t total);
   // Pushes one f64 onto the tape (TapePushF64 of a scalar).
   void push_tape_f64(mj::Value x);
+  // TapeArena::push_bit of v != 0.0 (an If's kIfPushBit) and push_trip of
+  // the i64 trip (a loop's kLoopPushTrip): inline while the stack has room,
+  // else through h_push_bit / h_push_trip in a cold block.
+  void push_tape_bit(ValueId v);
+  void push_tape_trip(mj::Value trip);
+  // The branch of push_tape_bit and push_tape_trip: `fast` pushes at `top`
+  // when top < cap (fields top_at and cap_at of the frame), else `slow`
+  // calls the helper; FORCE_SLOW always calls it.
+  void push_bit_or_trip(int32_t top_at, int32_t cap_at,
+                        const std::function<void(mj::Value)>& fast,
+                        const std::function<mj::Value()>& slow);
   // fold_add of x into element i of cell (and its compensation, if any).
   void fold_cell_x(ValueId cell, mj::Value x, int64_t i = 0);
   // The value that an adjoint op last stored to a cell (byte offset off),

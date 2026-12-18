@@ -1361,13 +1361,79 @@ bool Emitter::lower_if(const Op& op, int depth) {
     arms.push_back(Arm{b().current(), env_});
   }
   join(std::move(arms));
-  if (op.law & kIfPushBit) {
-    const Value cd = get(in(op, 0));
-    const Value rc = call_helper((const void*)&h_push_bit,
-                                 mj::sig_of(&h_push_bit), {F_, cd});
-    check_rc(rc);
-  }
+  if (op.law & kIfPushBit) push_tape_bit(in(op, 0));
   return true;
+}
+
+// TapeArena::push_bit and push_trip. The tops, caps and array pointers are
+// frame fields that helpers change (kFrameTag, not readonly); the bit and
+// trip arrays are not in a class (kAliasFrame).
+void Emitter::push_bit_or_trip(int32_t top_at, int32_t cap_at,
+                               const std::function<void(Value)>& fast,
+                               const std::function<Value()>& slow) {
+  const Value top = b().load(Type::I64, F_, top_at, kFrameTag);
+  const Value cap = b().load(Type::I64, F_, cap_at, kFrameTag);
+  Value full = b().cmp(mj::Cond::Ge, top, cap);
+  if (force_slow_) {
+    // A flag read at run time, as in with_slow_path.
+    static const int32_t kTrue = 1;
+    const Value f = b().load(Type::I32, ptr(&kTrue), 0);
+    full = b().bor(full, b().cmp(mj::Cond::Ne, f, ci32(0)));
+  }
+  const mj::Block grow = block({}, true), room = block();
+  b().br_cond(full, grow, {}, room, {});
+  Env before = env_;
+  b().set_block(room);
+  fast(top);
+  b().store(b().add(top, ci(1)), F_, top_at, kFrameTag);
+  std::vector<Arm> arms;
+  arms.reserve(2);
+  arms.push_back(Arm{b().current(), std::move(env_)});
+  b().set_block(grow);
+  env_ = std::move(before);
+  check_rc(slow());
+  // The helper call forgot the frame keys. Reading back those that the
+  // fast arm holds lets the join pass them as parameters, so that the fast
+  // arm need not store them.
+  for (const auto& kv : arms[0].env) {
+    if (kv.first >= 0) break;
+    getk(kv.first);
+  }
+  arms.push_back(Arm{b().current(), std::move(env_)});
+  join(std::move(arms));
+}
+
+void Emitter::push_tape_bit(ValueId v) {
+  push_bit_or_trip(
+      (int32_t)fo_.tape_bit_top, (int32_t)fo_.tape_bit_cap,
+      [&](Value top) {
+        // Bit top & 63 of word top >> 6 becomes v != 0.0 (NaN sets it).
+        // Storage is reused across gradients, so a 0 must clear the bit.
+        const Value words = load_ptr(F_, (int32_t)fo_.tape_bits, kFrameTag);
+        const Value at = b().lshr(top, ci(6));
+        const Value sh = b().band(top, ci(63));
+        const Value w = b().load_idx(Type::I64, words, at, 3);
+        const Value keep = b().bxor(b().shl(ci(1), sh), ci(-1));
+        const Value bit = b().shl(b().zext(truth01(v)), sh);
+        b().store_idx(b().bor(b().band(w, keep), bit), words, at, 3);
+      },
+      [&] {
+        return call_helper((const void*)&h_push_bit, mj::sig_of(&h_push_bit),
+                           {F_, get(v)});
+      });
+}
+
+void Emitter::push_tape_trip(Value trip) {
+  push_bit_or_trip((int32_t)fo_.tape_trip_top, (int32_t)fo_.tape_trip_cap,
+                   [&](Value top) {
+                     const Value trips =
+                         load_ptr(F_, (int32_t)fo_.tape_trips, kFrameTag);
+                     b().store_idx(trip, trips, top, 3);
+                   },
+                   [&] {
+                     return call_helper((const void*)&h_push_trip,
+                                        mj::sig_of(&h_push_trip), {F_, trip});
+                   });
 }
 
 // exec_while_64: before.args = inputs; loop { run before; exit with
@@ -1440,11 +1506,7 @@ bool Emitter::lower_while(const Op& op, int depth) {
   b().set_block(exit);
   env_ = at_cond;
   if (op.n_out > 0) copy_values(yb_vals, outs, op.n_out);
-  if (push) {
-    const Value rc = call_helper((const void*)&h_push_trip,
-                                 mj::sig_of(&h_push_trip), {F_, n});
-    check_rc(rc);
-  }
+  if (push) push_tape_trip(n);
   return true;
 }
 
@@ -1650,11 +1712,7 @@ bool Emitter::lower_unrolled_for(const Op& op, int depth) {
       store_key(it->first, it->second.v);
     it = env_.erase(it);
   }
-  if (op.law & kLoopPushTrip) {
-    const Value rc = call_helper((const void*)&h_push_trip,
-                                 mj::sig_of(&h_push_trip), {F_, ci(n)});
-    check_rc(rc);
-  }
+  if (op.law & kLoopPushTrip) push_tape_trip(ci(n));
   ++st_.unrolled_loops;
   return true;
 }
@@ -1753,11 +1811,7 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
   }
   if (n_carried > 0)
     copy_values(carried, &m_.operands[op.first_out], n_carried);
-  if (op.law & kLoopPushTrip) {
-    const Value rc = call_helper((const void*)&h_push_trip,
-                                 mj::sig_of(&h_push_trip), {F_, trip});
-    check_rc(rc);
-  }
+  if (op.law & kLoopPushTrip) push_tape_trip(trip);
   return true;
 }
 
