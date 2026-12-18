@@ -493,8 +493,9 @@ set(STANLI_MATRIX_KERNEL_SOURCES
 # another member meant for its own. A member with a namespace-scope
 # using-directive goes last. stanlir_interp.cpp and stanlir_runner.cpp stay
 # single, because GCC's -Wsubobject-linkage warns about their classes outside
-# the main source file. stanlir_lower_mir.cpp and stanlir_passes.cpp must not
-# share a bundle: overloads in the first would take calls in the second.
+# the main source file. stanlir_lower_mir.cpp and the pass sources
+# (unity_stanlir_passes.cpp) must not share a bundle: overloads in the first
+# would take calls in the second.
 # Some hot sources stay single because GCC inlines less inside a bundle, and
 # that made small models up to 9% slower on x86-64: stanlir_ad.cpp (Stan Math's
 # scalar functions in its derivative rules), stanlir_model_runner.cpp (the
@@ -555,7 +556,7 @@ set(STANLI_IR_SOURCES
   runtime/src/unity_stanlir_core.cpp
   runtime/src/unity_stanlir_run.cpp
   runtime/src/stanlir_ad.cpp
-  runtime/src/stanlir_passes.cpp
+  runtime/src/unity_stanlir_passes.cpp
   runtime/src/stanlir_interp.cpp
   runtime/src/stanlir_runner.cpp
   runtime/src/stanlir_builder.cpp
@@ -601,7 +602,7 @@ if(EMSCRIPTEN)
   # the JIT-emitted gradient module.
   set_property(SOURCE
     runtime/src/stanlir_ad.cpp
-    runtime/src/stanlir_passes.cpp
+    runtime/src/unity_stanlir_passes.cpp
     runtime/src/jit_microjit.cpp
     runtime/src/jit_microjit_ops.cpp
     runtime/src/jit_microjit_vec.cpp

@@ -1,6 +1,7 @@
-// Internal bridge declarations shared between runtime/src/stanlir_passes.cpp,
-// runtime/src/stanlir_loop_tables.cpp, and
-// runtime/src/stanlir_stdlib_inline.cpp.
+// Internal declarations shared by the StanLIR pass files
+// (runtime/src/stanlir_passes.cpp and runtime/src/stanlir_pass_*.cpp) and by
+// runtime/src/stanlir_loop_tables.cpp, runtime/src/stanlir_stdlib_inline.cpp
+// and the other sources that include this header.
 #pragma once
 
 #include <stanli/stanlir_core.hpp>
@@ -474,6 +475,163 @@ class AnalysisCache {
   Stamp at_;
   int64_t builds_ = 0;
 };
+
+// ---------------------------------------------------------------------------
+// Shared by the pass files (stanlir_passes.cpp and stanlir_pass_*.cpp).
+
+inline void set_ins(Module& m, OpId oi, const std::vector<ValueId>& ins) {
+  const Op op = m.op(oi);
+  if (ins.size() <= op.n_in) {
+    for (size_t k = 0; k < ins.size(); ++k)
+      m.operands[op.first_in + (uint32_t)k] = ins[k];
+    m.set_op_inputs(oi, op.first_in, (uint16_t)ins.size());
+  } else {
+    const uint32_t first = (uint32_t)m.operands.size();
+    m.operands.insert(m.operands.end(), ins.begin(), ins.end());
+    m.set_op_inputs(oi, first, (uint16_t)ins.size());
+  }
+}
+
+inline void set_outs(Module& m, OpId oi, const std::vector<ValueId>& outs) {
+  const Op op = m.op(oi);
+  if (outs.size() <= op.n_out) {
+    for (size_t k = 0; k < outs.size(); ++k)
+      m.operands[op.first_out + (uint32_t)k] = outs[k];
+    m.set_op_outputs(oi, op.first_out, (uint16_t)outs.size());
+  } else {
+    const uint32_t first = (uint32_t)m.operands.size();
+    m.operands.insert(m.operands.end(), outs.begin(), outs.end());
+    m.set_op_outputs(oi, first, (uint16_t)outs.size());
+  }
+}
+
+template <typename T>
+bool same_ids(const std::vector<T>& a, const std::vector<T>& b) {
+  return std::equal(a.begin(), a.end(), b.begin(), b.end(),
+                    [](T x, T y) { return x.v == y.v; });
+}
+
+// Whether a pass may change how the adjoint of `v` is accumulated.
+// Only inactive values may be regrouped freely; active values make only
+// the exact merges of whole-number adjoints (Cse's term phases).
+inline bool may_regroup(const FnInfo& I, ValueId v) { return !I.act(v); }
+
+inline const double* const_data(const Module& m, const FnInfo& I, ValueId v) {
+  for (int depth = 0; depth < 16; ++depth) {
+    const OpId d = I.def(v);
+    if (!d.valid()) return nullptr;
+    const Op op = m.op(d);
+    if (op.kind == OpKind::Const) return m.pool.data() + op.aux;
+    if (op.kind == OpKind::CheckIndex && op.n_in == 1) {
+      v = m.in(op, 0);
+      continue;
+    }
+    return nullptr;
+  }
+  return nullptr;
+}
+
+// Every element of a constant `v` equals x (as numbers).
+inline bool const_all(const Module& m, const FnInfo& I, ValueId v, double x) {
+  const double* p = const_data(m, I, v);
+  if (!p) return false;
+  const int64_t n = len(m, v);
+  if (n < 1) return false;
+  for (int64_t k = 0; k < n; ++k)
+    if (!(p[k] == x)) return false;
+  return true;
+}
+
+inline bool single_element_insert(const Module& m, const Op& op) {
+  if (op.kind != OpKind::Insert || op.n_in < 3 || op.n_out != 1 ||
+      (op.law & kInsertRun))
+    return false;
+  return !(op.n_in == 3 && m.type(m.in(op, 1)).rank >= 1);
+}
+
+inline std::vector<int64_t> operand_lengths(const Module& m, const Op& op) {
+  std::vector<int64_t> l;
+  for (int k = 0; k < op.n_in; ++k) l.push_back(len(m, m.in(op, k)));
+  return l;
+}
+
+// Values whose storage slot in Module::storage_of is shared with another value
+// (e.g. an in-place Insert or coalesced container version). Post-AD passes
+// never CSE or hoist ops touching aliased storage.
+std::vector<uint8_t> aliased_storage_values(const Module& m);
+
+// The flat element that the index operands [first, first + count) of `op`
+// select in a container of type `t`, as an affine form (the interpreter's
+// flat_index). False when it cannot be expressed or a per-axis index could
+// leave its axis.
+bool flat_index_affine(const Module& m, const FnInfo& I, const Op& op,
+                       int first, int count, const Type& t, Affine* out);
+
+// A control op whose regions hold only pure ops (and Yields), none of
+// which may throw unless `allow_throw`.
+bool pure_subtree(const Module& m, const Op& op, bool allow_throw);
+
+// Facts that the ops computing v prove, whatever guards surround v. A
+// caller asks for the columns it needs (`want`), and each column follows
+// the ops that its rules name, to its own depth:
+//   kNotInf  every non-NaN element of v is finite, so 0 * v cannot be NaN
+//            (6 ops deep);
+//   kMaxAbs  a bound on |v| whenever v is finite, so that scaling a finite
+//            v cannot overflow (8 ops deep; +Inf when unbounded).
+enum DeriveColumn : uint8_t { kNotInf = 1, kMaxAbs = 2 };
+struct DerivedFacts {
+  bool not_inf = false;
+  double max_abs = INFINITY;
+};
+
+DerivedFacts derive_facts(const Module& m, const FnInfo& I, ValueId v,
+                          uint8_t want, int depth = 0);
+
+// The facts of a constant, or of data that `data` (by default
+// m.data_pool) holds; null when v is neither.
+const ValueFacts* value_facts(const Module& m, const FnInfo& I, ValueId v,
+                              const double* data = nullptr,
+                              int64_t data_size = 0);
+
+// Proves the exact Stan Math no-throw bound predicate on scalar/elementwise
+// values:
+//   is_lower && !strict : !(v <  bound)  (i.e. v >= bound or v is NaN)
+//   is_lower &&  strict : !(v <= bound)  (i.e. v >  bound or v is NaN)
+//  !is_lower && !strict : !(v >  bound)  (i.e. v <= bound or v is NaN)
+//  !is_lower &&  strict : !(v >= bound)  (i.e. v <  bound or v is NaN)
+// Stan Math's log1p(x) throws only on x < -1 and log1m(x) throws only on x > 1
+// (both return NaN without throwing on NaN, matching std::log1p(NaN) and
+// block_log1m_unchecked(NaN)).
+// Constants (const_data) explicitly reject NaN so NaN literals never clear
+// domain checks, and BinaryOp::Div requires a strictly-signed denominator
+// (strict=true) to exclude both +0.0 and -0.0.
+bool prove_bound_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
+                    bool is_lower, double bound, bool strict = false,
+                    int depth = 0, OpId hoist_root = {}, OpId hoist_to = {});
+
+enum class ValProp : uint8_t { NotNan = 0, Finite = 1 };
+
+bool prove_prop_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
+                   ValProp prop, int depth = 0);
+
+// Passes that one pass file runs and another schedules. Each returns the
+// number of changes it made.
+int prove_no_throw(Module& m, uint32_t fn_idx, AnalysisCache& C, PassStats* st);
+int hoist_check_loops_to_leaf_guards(Module& m, uint32_t fn_idx, PassStats* st);
+int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
+                         const PassOptions& opt, PassStats* st);
+int fold_constants(Module& m, uint32_t fn_idx, AnalysisCache& C,
+                   const PassOptions& opt, PassStats* st);
+// Loop-invariant code motion (class Licm); returns the ops hoisted.
+int run_licm(Module& m, uint32_t fn_idx, AnalysisCache& C);
+int fold_control(Module& m, uint32_t fn_idx, AnalysisCache& C, PassStats* st);
+int hoist_counted_terms(Module& m, uint32_t fn_idx, PassStats* stats);
+int mark_block_loops(Module& m, uint32_t fn_idx);
+void vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats,
+                          bool block_loops);
+int ifs_to_selects(Module& m, uint32_t fn_idx);
+int collapse_idempotent_loops(Module& m, uint32_t fn_idx, PassStats* stats);
+
 bool const_scalar(const Module& m, const FnInfo& I, ValueId v, double* x);
 bool for_bounds(const Module& m, const FnInfo& I, const Op& op, int64_t* lo,
                 int64_t* hi);
