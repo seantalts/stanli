@@ -20,6 +20,8 @@
 #include <stanli/reduce_sum.hpp>
 #include <stanli/rng_draw.hpp>
 
+#include <utility>
+#include <stdexcept>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -96,8 +98,8 @@ std::vector<double> read_metric_file(const std::string& path,
 std::string adaptation_comments(const stanli::NutsConfig& cfg,
                                 const stanli::SamplingReport& report,
                                 int digits) {
-  std::string out;
-  if (cfg.adapt && cfg.warmup > 0) out += "# Adaptation terminated\n";
+  // CmdStan writes this line even when adaptation was off.
+  std::string out = "# Adaptation terminated\n";
   out += "# Step size = " + format_number(report.step_size, digits) + "\n";
   const auto& m = report.inv_metric;
   const auto row = [&](size_t begin, size_t n) {
@@ -199,6 +201,16 @@ int run_nuts(const Invocation& inv) {
       stanli::compile_model(mir, data, cfg.seed, compile_options);
   // The CSV carries the whole section; refuse rather than write short rows.
   if (cm.write_array) cm.write_array->require();
+  const size_t metric_size =
+      (size_t)(cfg.metric == stanli::Metric::Dense
+                   ? cm.n_unconstrained * cm.n_unconstrained
+                   : cm.n_unconstrained);
+  if (!metric_file.empty() && inv_metric.size() != metric_size)
+    throw std::runtime_error(
+        metric_file + " holds " + std::to_string(inv_metric.size()) +
+        " inverse metric values; this model needs " +
+        std::to_string(metric_size) +
+        (cfg.metric == stanli::Metric::Dense ? " (a square matrix)" : ""));
   std::vector<double> inits;
   if (!init_file.empty()) {
     // Constrained values, unconstrained once and shared by every chain.

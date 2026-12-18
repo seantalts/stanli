@@ -202,10 +202,15 @@ def check_metrics(work):
         f"file={out}")
     f = CmdStanCsv(out)
     lines = [line for _, line in f.comments]
-    assert "# Adaptation terminated" not in lines
+    # CmdStan writes the line even when adaptation is off.
+    assert "# Adaptation terminated" in lines
     assert "# Step size = 0.29999999999999999" in lines
     assert "# 0.5, 0.25" in lines
     assert set(f.column("stepsize__")) == {0.3}
+    metric_file.write_text(json.dumps({"inv_metric": [0.5]}))
+    fails(work / "m.stan", work / "d.json", "sample", "num_warmup=10",
+          f"metric_file={metric_file}", rc=1,
+          says="holds 1 inverse metric values; this model needs 2")
     print("PASS sample: dense_e, unit_e, metric_file with adaptation off")
 
 
@@ -219,7 +224,24 @@ def check_fixed_param(work):
     assert len({(r[2], r[3]) for r in f.rows}) == 1, "parameters moved"
     assert f.column("mu") == [0.0] * 5 and f.column("sigma") == [1.0] * 5
     assert len(set(f.column("y_rep"))) == 5
-    print("PASS sample algorithm=fixed_param")
+    # A JSON init holds constrained values: the parameters stay exactly there.
+    init = work / "init.json"
+    init.write_text(json.dumps({"mu": 0.75, "sigma": 2.5}))
+    out = work / "fp_init.csv"
+    run(work / "m.stan", work / "d.json", "sample", "algorithm=fixed_param",
+        "num_samples=3", f"init={init}", "output", f"file={out}")
+    f = CmdStanCsv(out)
+    assert f.config["init"] == str(init)
+    assert f.column("mu") == [0.75] * 3 and f.column("sigma") == [2.5] * 3
+    # NUTS starts there too.
+    out = work / "nuts_init.csv"
+    run(work / "m.stan", work / "d.json", f"init={init}", "num_warmup=0",
+        "num_samples=1", "adapt", "engaged=0", "algorithm=hmc", "max_depth=1",
+        "stepsize=1e-9", "output", f"file={out}")
+    f = CmdStanCsv(out)
+    assert abs(f.column("mu")[0] - 0.75) < 1e-6
+    assert abs(f.column("sigma")[0] - 2.5) < 1e-6
+    print("PASS sample algorithm=fixed_param, init= from JSON")
 
 
 def check_optimize(work):
@@ -319,6 +341,27 @@ def check_generate_quantities(work, fitted):
     print("PASS generate_quantities from a 2-chain fit (warmup rows skipped)")
 
 
+def check_model_inputs(work):
+    """Portable MIR runs as Stan source does, and paths may contain '='."""
+    odd = work / "a=b"
+    odd.mkdir()
+    shutil.copy(work / "m.stan", odd / "m.stan")
+    shutil.copy(work / "d.json", odd / "d.json")
+    common = ["--seed", "5", "--warmup", "20", "--samples", "10"]
+    want = run(work / "m.stan", work / "d.json", *common).stdout
+    assert run(odd / "m.stan", odd / "d.json", *common).stdout == want
+    source = ROOT / "tests/fixtures/gq_rng_stream.stan"
+    mir = source.with_suffix(".mir")
+    if not mir.exists():
+        print("SKIP portable MIR: build stanli_mir_fixtures first")
+        return
+    empty = work / "empty.json"
+    empty.write_text("{}")
+    assert (run(mir, empty, *common).stdout ==
+            run(source, empty, *common).stdout)
+    print("PASS portable MIR input and paths containing '='")
+
+
 def check_ergonomic(work):
     model = work / "nodata.stan"
     model.write_text(NO_DATA_MODEL)
@@ -397,6 +440,9 @@ def check_errors(work):
             ((m, d, "init=nope.json"), "neither a radius nor"),
             ((m, d, "generate_quantities"), "needs fitted_params"),
             ((m, d, "--fast-math"), "--fast-math was removed"),
+            ((m, d, "optimize", "--timings"), "apply to NUTS sampling"),
+            ((m, d, "optimize", "--sampler-stats"),
+             "--sampler-stats applies to method sample"),
             ((m,), "missing data for N, y")):
         fails(*args, rc=1 if says.startswith("missing data") else 2,
               says=says)
@@ -419,28 +465,33 @@ def check_cmdstanr(work, sample_files):
     if probe.stdout.strip() != "TRUE":
         print("SKIP cmdstanr: not installed")
         return
+    model_vars = "mu sigma y_rep"
+    # The variables and draw counts that cmdstanr reads back. Which
+    # sampler-side columns it keeps differs between its versions, so only
+    # the model's own are compared.
     checks = {
-        "sample": (sample_files, "dim(x$post_warmup_draws)", "10 2 4"),
-        "warmup": (sample_files, "dim(x$warmup_draws)", "20 2 4"),
-        "step size": (sample_files, "length(x$step_size)", "2"),
-        "optimize": ([work / "opt.csv"], "dim(x$point_estimates)", "1 4"),
-        # cmdstanr drops the mean row and folds log_p__/log_g__ into
-        # lp__/lp_approx__.
-        "variational": ([work / "advi_meanfield.csv"], "dim(x$draws)",
-                        "40 5"),
-        "pathfinder": ([work / "pathfinder.csv"], "dim(x$draws)", "50 6"),
-        "laplace": ([work / "laplace_csv.csv"], "dim(x$draws)", "30 5"),
-        "fixed_param": ([work / "fp.csv"], "dim(x$post_warmup_draws)",
-                        "5 1 3"),
+        "sample": (sample_files, "x$post_warmup_draws", 10, 2),
+        "warmup": (sample_files, "x$warmup_draws", 20, 2),
+        "optimize": ([work / "opt.csv"], "x$point_estimates", 1, 1),
+        "variational": ([work / "advi_meanfield.csv"], "x$draws", 40, 1),
+        "pathfinder": ([work / "pathfinder.csv"], "x$draws", 50, 1),
+        "laplace": ([work / "laplace_csv.csv"], "x$draws", 30, 1),
+        "fixed_param": ([work / "fp.csv"], "x$post_warmup_draws", 5, 1),
     }
-    for label, (files, expr, want) in checks.items():
+    for label, (files, expr, draws, chains) in checks.items():
         paths = ", ".join(json.dumps(str(p)) for p in files)
-        code = (f"x <- cmdstanr::read_cmdstan_csv(c({paths})); "
-                f"cat({expr})")
+        code = (f"x <- cmdstanr::read_cmdstan_csv(c({paths})); d <- {expr}; "
+                "v <- posterior::variables(d); "
+                "cat(posterior::niterations(d), posterior::nchains(d), "
+                "v[!grepl('__$', v)], length(x$step_size))")
         result = subprocess.run([rscript, "-e", code], capture_output=True,
                                 text=True, timeout=120)
         assert result.returncode == 0, (label, result.stderr)
-        assert result.stdout.strip() == want, (label, result.stdout, want)
+        got = result.stdout.split()
+        assert got[:2] == [str(draws), str(chains)], (label, got)
+        assert " ".join(got[2:5]) == model_vars, (label, got)
+        if label == "sample":
+            assert got[5] == "2", "one step size per chain"
     print("PASS cmdstanr::read_cmdstan_csv reads every method's CSV")
 
 
@@ -459,6 +510,7 @@ def main():
         check_pathfinder(work)
         check_laplace(work, mode)
         check_generate_quantities(work, files)
+        check_model_inputs(work)
         check_ergonomic(work)
         check_summary_and_diagnose(work, files)
         check_errors(work)

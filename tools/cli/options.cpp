@@ -1,5 +1,9 @@
 #include "options.hpp"
 
+#include <vector>
+#include <string>
+#include <stdexcept>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -418,7 +422,8 @@ std::string usage(const std::string& program) {
          p +
          " --help | --version\n"
          "\n"
-         "MODEL is Stan source (.stan) or portable MIR. DATA is CmdStan JSON;\n"
+         "MODEL is Stan source (.stan) or stanli's portable MIR (a file\n"
+         "starting STANLI6:, as stanli-compile writes). DATA is CmdStan JSON;\n"
          "leave it out for a model with no data. Draws go to stdout as CSV\n"
          "unless an output file is named.\n"
          "\n"
@@ -562,6 +567,13 @@ std::string flag_path(const std::string& flag, const std::string& method) {
     return m + "/fitted_params";
   }
   return "";
+}
+
+bool is_identifier(const std::string& s) {
+  if (s.empty() || std::isdigit((unsigned char)s[0])) return false;
+  for (char c : s)
+    if (!std::isalnum((unsigned char)c) && c != '_') return false;
+  return true;
 }
 
 // Whether `name` is a section (`adapt`, `data`, `output`) anywhere in the
@@ -771,8 +783,10 @@ Invocation parse_command_line(int argc, const char* const* argv,
       }
       continue;
     }
+    // key=value only when the key could be an argument's name, so that a
+    // file path with '=' in it is still a path.
     const size_t eq = arg.find('=');
-    if (eq != std::string::npos && eq > 0) {
+    if (eq != std::string::npos && is_identifier(arg.substr(0, eq))) {
       const std::string key = arg.substr(0, eq), value = arg.substr(eq + 1);
       if (key == "method") {
         if (!is_method(value))

@@ -5,6 +5,10 @@
 
 #include <stanli/diagnose.hpp>
 
+#include <vector>
+#include <string>
+#include <stdexcept>
+#include <cctype>
 #include <cstdio>
 #include <fstream>
 #include <limits>
@@ -45,6 +49,16 @@ bool init_radius_of(const Arguments& args, double& radius, std::string& file) {
 }
 
 std::string compile_model_source(const Invocation& inv) {
+  // Portable MIR, as stanli-compile writes it, needs no compiler.
+  {
+    std::ifstream in(inv.model, std::ios::binary);
+    char magic[8] = {0};
+    in.read(magic, sizeof magic);
+    if (in.gcount() == (std::streamsize)sizeof magic &&
+        std::string(magic, 6) == "STANLI" &&
+        std::isdigit((unsigned char)magic[6]) && magic[7] == ':')
+      return read_text_file(inv.model);
+  }
   const std::string mir = tooling::compile_source(inv.compiler, inv.model);
   if (mir.empty())
     throw std::runtime_error("the Stan compiler exited without output");
@@ -61,6 +75,9 @@ int run_model(const Invocation& inv) {
   require(threads >= 0, "num_threads must be an integer >= 0");
   if (a.method() == "sample" && a.text("method/sample/algorithm") == "hmc")
     return run_nuts(inv);
+  require(!inv.timings, "--timings and --timings-json apply to NUTS sampling");
+  require(!inv.sampler_stats || a.method() == "sample",
+          "--sampler-stats applies to method sample");
   return run_other_method(inv);
 }
 

@@ -8,6 +8,9 @@
 
 #include <stanli/diagnose.hpp>
 
+#include <utility>
+#include <stdexcept>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>

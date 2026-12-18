@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <fmt/format.h>
 
+#include <utility>
+#include <vector>
+#include <string>
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <ctime>
