@@ -26,7 +26,7 @@ set(STANLI_RUNTIME_SOURCES
 set(STANLI_IR_SOURCES
   runtime/src/ir.cpp
   runtime/src/one.cpp)
-if(STANLI_CPP_JIT OR EMSCRIPTEN)
+if(STANLI_ENABLE_JIT OR EMSCRIPTEN)
   list(APPEND STANLI_IR_SOURCES runtime/src/jit_helpers.cpp)
 endif()
 list(APPEND SUNDIALS_SRC
@@ -40,6 +40,14 @@ add_library(stanli_shared SHARED
   $<TARGET_OBJECTS:stanli_ir_objects>)
 """
 
+MICROJIT_CMAKE = """
+add_library(microjit STATIC
+  src/ir.cpp
+  # a comment
+  src/exec.cpp)
+target_include_directories(microjit PUBLIC include)
+"""
+
 DESCRIPTION = """Package: stanli
 Type: Package
 Title: The Stan Language Interpreter
@@ -47,9 +55,9 @@ Version: 0.37.0
 Authors@R: person("Sean", "Talts", email = "someone@example.com",
                   role = c("aut", "cre"))
 Description: Compile and sample. Sampling starts at once on a bytecode
-    virtual machine; a just-in-time compiler built on 'Cranelift' turns the
-    model into native machine code in the background, and chains switch to it
-    mid-run with identical finite results. The runtime library is downloaded
+    virtual machine; a just-in-time compiler turns the model into native
+    machine code in the background, and chains switch to it mid-run with
+    identical finite results. The runtime library is downloaded
     on first use rather than bundled; see stanli_install(). The bundled
     'inst/js/stanc.js' is built from source; inst/js/stanc.js.src records its
     revision.
@@ -66,8 +74,8 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(cxx, [
             "runtime/src/one.cpp", "runtime/kernels/matrix_a.cpp",
             "runtime/kernels/matrix_b.cpp", "runtime/src/two.cpp",
-            "runtime/src/ir.cpp", "runtime/src/bridgestan_abi.cpp",
-            "runtime/src/capi.cpp"])
+            "runtime/src/ir.cpp", "runtime/src/jit_helpers.cpp",
+            "runtime/src/bridgestan_abi.cpp", "runtime/src/capi.cpp"])
         self.assertEqual(c, ["runtime/kernels/fixed_n1.c"])
 
     def test_unknown_variable_is_an_error(self):
@@ -79,11 +87,19 @@ class InventoryTest(unittest.TestCase):
         cxx, c = cran.runtime_sources((REPO / "CMakeLists.txt").read_text())
         self.assertIn("runtime/src/capi.cpp", cxx)
         self.assertIn("runtime/src/walnuts.cpp", cxx)
+        # The package compiles the native JIT.
+        self.assertIn("runtime/src/jit_microjit.cpp", cxx)
+        self.assertIn("runtime/src/jit_helpers.cpp", cxx)
+        microjit = cran.microjit_sources(
+            (REPO / cran.MICROJIT / "CMakeLists.txt").read_text())
+        self.assertIn("libs/microjit/src/codegen.cpp", microjit)
+        self.assertIn("libs/microjit/src/exec.cpp", microjit)
         self.assertGreaterEqual(len(c), 1)
-        for path in cxx + c:
+        for path in cxx + c + microjit:
             self.assertTrue((REPO / path).is_file(), path)
             self.assertNotIn(path, cran.EXCLUDED_SOURCES)
-        self.assertEqual(cran.unaccounted_sources(REPO, cxx + c), [])
+        self.assertEqual(
+            cran.unaccounted_sources(REPO, cxx + c + microjit), [])
         for path in cran.EXCLUDED_SOURCES:
             self.assertTrue((REPO / path).is_file(), path)
         # A source that is both listed and in a bundle would be compiled
@@ -92,6 +108,25 @@ class InventoryTest(unittest.TestCase):
         self.assertIn("runtime/src/program_transform.cpp", bundled)
         self.assertEqual(sorted(set(bundled) & set(cxx)), [])
         self.assertEqual(len(bundled), len(set(bundled)))
+
+    def test_microjit_sources(self):
+        self.assertEqual(cran.microjit_sources(MICROJIT_CMAKE),
+                         ["libs/microjit/src/ir.cpp",
+                          "libs/microjit/src/exec.cpp"])
+        with self.assertRaises(cran.PackagingError):
+            cran.microjit_sources("add_library(other STATIC src/a.cpp)")
+
+    def test_new_microjit_sources_are_unaccounted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "libs/microjit/src").mkdir(parents=True)
+            (root / "libs/microjit/tests").mkdir()
+            for name in ("src/ir.cpp", "src/new.cpp", "tests/t.cpp"):
+                (root / "libs/microjit" / name).write_text("")
+            # The tests are not part of the library.
+            self.assertEqual(
+                cran.unaccounted_sources(root, ["libs/microjit/src/ir.cpp"]),
+                ["libs/microjit/src/new.cpp"])
 
     def test_bundle_members_are_accounted_for(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -168,10 +203,13 @@ class DescriptionTest(unittest.TestCase):
         self.assertEqual(fields["License"], "BSD_3_clause + file LICENSE")
         self.assertEqual(fields["Version"], "0.37.0")
         description = fields["Description"]
-        self.assertIn("compiled into the package", description)
-        self.assertIn("stanli_runtime_info()", description)
-        self.assertNotIn("downloaded on first use", description)
-        self.assertIn("inst/js/stanc.js.src", description)
+        words = " ".join(description.split())
+        self.assertIn("compiled into the package", words)
+        self.assertIn("On ARM64 and x86-64", words)
+        self.assertIn("stanli_runtime_info()", words)
+        self.assertNotIn("downloaded on first use", words)
+        self.assertNotIn("Cranelift", words)
+        self.assertIn("inst/js/stanc.js.src", words)
         for line in description.split("\n")[1:]:
             self.assertTrue(line.startswith("    "), line)
 
@@ -182,6 +220,14 @@ class DescriptionTest(unittest.TestCase):
 
     def test_builtin_runtime_is_defined(self):
         self.assertIn("-DSTANLI_BUILTIN_RUNTIME", cran.DEFINES)
+
+    def test_jit_is_chosen_by_the_header(self):
+        self.assertIn("-DSTANLI_JIT_IF_SUPPORTED", cran.DEFINES)
+        self.assertNotIn("-DSTANLI_HAS_JIT", cran.DEFINES)
+        self.assertNotIn("-DSTANLI_HAS_JIT=1", cran.DEFINES)
+        self.assertIn("microjit/include", cran.STAGED_INCLUDES)
+        header = (REPO / "runtime/include/stanli/stanli_jit.h").read_text()
+        self.assertIn("STANLI_JIT_IF_SUPPORTED", header)
 
     def test_existing_requirements_are_kept(self):
         text = DESCRIPTION + "SystemRequirements: pandoc\n"
@@ -219,6 +265,7 @@ class MakevarsTest(unittest.TestCase):
         filled = filled_templates()
         self.assertNotIn("@STANLI_CPPFLAGS@", filled["Makevars.in"])
         self.assertIn("@STANLI_ARCH_CPPFLAGS@", filled["Makevars.in"])
+        self.assertIn("@STANLI_FP_CXXFLAGS@", filled["Makevars.in"])
         self.assertIn("PKG_LIBS = @STANLI_LIBS@", filled["Makevars.in"])
         self.assertNotIn("@", filled["Makevars.win.in"])
         for text in filled.values():
@@ -248,6 +295,24 @@ class MakevarsTest(unittest.TestCase):
         text = ("# $(shell nope) -O3\n"
                 "PKG_LIBS = `Rscript -e 'cat(\"-fopenmp\")'` -lm\n")
         self.assertEqual(cran.lint_makevars(text), [])
+
+
+class CapiHeaderTest(unittest.TestCase):
+    def test_forwarder_reaches_the_r_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            header = src / cran.CAPI_HEADER
+            header.parent.mkdir(parents=True)
+            header.write_text(cran.capi_forwarder())
+            (src / cran.CAPI_COPY).write_text("/* capi */\n")
+            self.assertEqual(cran.unstaged_includes(src), {})
+            name = cran.INCLUDE_LINE.search(header.read_text()).group(2)
+            self.assertEqual((header.parent / name).resolve(),
+                             (src / cran.CAPI_COPY).resolve())
+
+    def test_r_copy_matches_the_runtime_header(self):
+        self.assertEqual((REPO / "r/src" / cran.CAPI_COPY).read_bytes(),
+                         (REPO / cran.CAPI_HEADER).read_bytes())
 
 
 class EigenCopyrightTest(unittest.TestCase):
@@ -322,9 +387,11 @@ class UnstagedIncludesTest(unittest.TestCase):
 
 
 class ConfigureTest(unittest.TestCase):
-    def run_configure(self, machine: str, linker_option: str = "") -> str:
+    def run_configure(self, machine: str, linker_option: str = "",
+                      fp_option: str = "") -> str:
         """linker_option is what the fake compiler does when asked to link
-        with -Wl,--no-keep-memory: "" rejects it, "ok" accepts it and
+        with -Wl,--no-keep-memory, and fp_option what it does when asked to
+        compile with -ffp-contract=off: "" rejects it, "ok" accepts it and
         "warn" accepts it with a message."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
@@ -336,9 +403,12 @@ class ConfigureTest(unittest.TestCase):
                 "#!/bin/sh\n"
                 f'case "$*" in *-dumpmachine*) echo {machine}; exit 0 ;; esac\n'
                 f'case "$*" in *--no-keep-memory*) {link[linker_option]} ;; esac\n'
+                f'case "$*" in *-ffp-contract=off*) {link[fp_option]} ;; esac\n'
                 "exit 1\n")
             r = tmp / "bin/R"
             r.write_text(f'#!/bin/sh\ncase "$*" in *CPICFLAGS*) echo -fpic ;;'
+                         ' *CXX20STD*) echo -std=gnu++20 ;;'
+                         ' *CXX20FLAGS*) echo -O2 ;;'
                          f' *) echo {cc} ;; esac\n')
             # Stands in for Rscript tools/ldflags.R: a quoted path with a
             # space, characters that sed treats specially, and "#" and "$",
@@ -352,6 +422,7 @@ class ConfigureTest(unittest.TestCase):
             (pkg / "src").mkdir(parents=True)
             (pkg / "src/Makevars.in").write_text(
                 "PKG_CPPFLAGS = -Iinclude @STANLI_ARCH_CPPFLAGS@\n"
+                "PKG_CXXFLAGS = @STANLI_FP_CXXFLAGS@\n"
                 "PKG_LIBS = @STANLI_LIBS@\n")
             subprocess.run(["sh", str(cran.CRAN_TEMPLATES / "configure")],
                            cwd=pkg, check=True, capture_output=True,
@@ -359,7 +430,7 @@ class ConfigureTest(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in pkg.iterdir()), ["src"])
             return (pkg / "src/Makevars").read_text()
 
-    LIBS = "PKG_LIBS = '/a b/x&y|z\\#w$$v.a' -ltbb\n"
+    LIBS = "PKG_CXXFLAGS = \nPKG_LIBS = '/a b/x&y|z\\#w$$v.a' -ltbb\n"
 
     def test_x86_keeps_boost_default(self):
         self.assertEqual(self.run_configure("x86_64-pc-linux-gnu"),
@@ -383,6 +454,19 @@ class ConfigureTest(unittest.TestCase):
             self.run_configure("x86_64-pc-linux-gnu", "ok"),
             "PKG_CPPFLAGS = -Iinclude \n" +
             self.LIBS.replace("-ltbb", "-ltbb -Wl,--no-keep-memory"))
+
+    def test_a_compiler_that_takes_it_compiles_without_contraction(self):
+        self.assertEqual(
+            self.run_configure("aarch64-unknown-linux-gnu", fp_option="ok"),
+            "PKG_CPPFLAGS = -Iinclude "
+            "-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false\n" +
+            self.LIBS.replace("PKG_CXXFLAGS = ",
+                              "PKG_CXXFLAGS = -ffp-contract=off"))
+
+    def test_a_compiler_that_warns_does_not_get_the_fp_option(self):
+        self.assertEqual(
+            self.run_configure("x86_64-pc-linux-gnu", fp_option="warn"),
+            "PKG_CPPFLAGS = -Iinclude \n" + self.LIBS)
 
     def test_a_linker_that_warns_does_not_get_the_option(self):
         self.assertEqual(self.run_configure("x86_64-pc-linux-gnu", "warn"),

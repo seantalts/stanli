@@ -8,19 +8,18 @@ Description: Compile and sample 'Stan' models without a C++ toolchain.
     The 'stanc3' compiler parses a model, and once data are bound the
     model is lowered to StanLIR, a typed intermediate language of loops
     and calls into precompiled 'Stan Math' functions. Sampling starts at
-    once on a bytecode virtual machine; a just-in-time compiler built on
-    'Cranelift' turns the model into native machine code in the
-    background, and chains switch to it mid-run with identical finite
-    results. Preparing a model takes milliseconds rather than the
-    minutes a C++ build needs. Provides the No-U-Turn sampler with
-    'CmdStan' adaptation and its diagnostics (rank-normalized split
-    R-hat, bulk and tail effective sample size, E-BFMI), L-BFGS
-    optimization, Laplace approximation, variational inference and
-    'Pathfinder'. The runtime library is downloaded on first use rather
-    than bundled; see stanli_install(). The bundled 'inst/js/stanc.js' is
-    the 'stanc3' compiler, built from its 'OCaml' source with
-    'js_of_ocaml'; inst/js/stanc.js.src records the 'stanc3' source
-    revision and the toolchain that built it.
+    once on a bytecode virtual machine; a just-in-time compiler turns the
+    model into native machine code in the background, and chains switch
+    to it mid-run with identical finite results. Preparing a model takes
+    milliseconds rather than the minutes a C++ build needs. Provides the
+    No-U-Turn sampler with 'CmdStan' adaptation and its diagnostics
+    (rank-normalized split R-hat, bulk and tail effective sample size,
+    E-BFMI), L-BFGS optimization, Laplace approximation, variational
+    inference and 'Pathfinder'. The runtime library is downloaded on first
+    use rather than bundled; see stanli_install(). The bundled
+    'inst/js/stanc.js' is the 'stanc3' compiler, built from its 'OCaml'
+    source with 'js_of_ocaml'; inst/js/stanc.js.src records the 'stanc3'
+    source revision and the toolchain that built it.
 License: BSD_3_clause + file LICENSE
 URL: https://github.com/seantalts/stanli
 BugReports: https://github.com/seantalts/stanli/issues

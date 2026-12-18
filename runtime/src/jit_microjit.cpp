@@ -117,6 +117,21 @@ bool native_compile(const mj::Function& fn, const mj::Target& t, mj::Code& out,
 #endif
 }
 
+// microjit::compile_wasm, for an Emscripten build. Elsewhere the target is
+// never WebAssembly; leaving the WebAssembly emitter unreferenced there lets
+// the linker drop it, and lets the R package leave its source out.
+bool wasm_compile(const std::vector<mj::WasmFunc>& fns,
+                  const mj::WasmOptions& opt, mj::WasmModule& out,
+                  std::string* err) {
+#if defined(__wasm__)
+  return mj::compile_wasm(fns, opt, out, err);
+#else
+  (void)fns, (void)opt, (void)out;
+  if (err) *err = "this build emits native code only";
+  return false;
+#endif
+}
+
 const Sig kEntrySig{Type::I32, {Type::I64, Type::I64}, 0b11};
 
 // The target: the host's best tier, or the one that the debug switch
@@ -481,7 +496,7 @@ Compiled compile(const Module& m,
       wopts.passes = copts.passes;
       mj::WasmModule mod;
       std::string err;
-      if (!mj::compile_wasm(funcs, wopts, mod, &err)) {
+      if (!wasm_compile(funcs, wopts, mod, &err)) {
         c.error = "microjit: " + err;
         return c;
       }

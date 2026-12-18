@@ -8,6 +8,11 @@
 # The libraries come from tools/ldflags.R, run in backticks when the shell
 # runs the link command. See Makevars.in for why the file stays portable make
 # and which of stanli's CMake flags the package does without.
+#
+# Without configure there is no -ffp-contract=off here. The JIT runs on
+# Windows only on x86-64, where R's default flags give the compiler no FMA
+# instruction to contract a * b + c into, so the interpreter and the JIT
+# still round alike. A user who adds -march flags that enable FMA loses that.
 
 CXX_STD = CXX20
 

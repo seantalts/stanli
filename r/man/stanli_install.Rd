@@ -39,7 +39,6 @@ about 25 to 50 MB, depending on the platform.
 }
 \details{
 The CRAN build of stanli has a runtime built in and works without this
-step; there the download is an optional upgrade to the native runtime,
-whose JIT compiler makes most models faster. R sessions started after the
-download use it. [stanli_runtime_info()] tells which runtime is in use.
+step; there the download is an optional upgrade to the prebuilt runtime.
+R sessions started after the download use it. [stanli_runtime_info()] tells which runtime is in use.
 }
