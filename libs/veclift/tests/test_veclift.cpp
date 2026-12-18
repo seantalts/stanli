@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cfenv>
+#include <cstddef>
 #include <functional>
 
 #include "../src/regalloc.hpp"
@@ -1180,23 +1181,29 @@ void test_select_on_compare() {
 // reads: the compare sets the flags and the select reads them (on x86-64
 // an integer Select on an f64 Eq or Ne does not fuse). Operands are the
 // compared values where the types match (so the result may take a dying
-// compare operand's register), other values, constant 0 and a constant,
-// with eight results live at once; the harness adds spills. Fused code is
+// compare operand's register), other values, constant 0 and another
+// constant, with ten results live at once; the harness adds spills. The
+// last two pairs compare +0 and NaN (or 0x80000000) with a constant (-2
+// for integers, so that signed and unsigned conditions differ). Every condition
+// that the verifier allows for the compare's type is covered. Fused code is
 // smaller than the same select on a compare result that it must test.
 void test_select_on_any_compare() {
   const Type cts[] = {Type::I32, Type::I64, Type::F64};
   const Type rts[] = {Type::I32,  Type::I64,  Type::F64,
                       Type::F64V, Type::I64V, Type::MV};
-  const Cond fconds[] = {Cond::Eq, Cond::Ne, Cond::Lt, Cond::Ge, Cond::Uno};
-  const Cond iconds[] = {Cond::Eq, Cond::Ne, Cond::Lt, Cond::Ule, Cond::Ugt};
-  // f64 slots: 0 +0, 1 -0, 11 NaN, 7 2.5; integer pairs 4 and 5 compare
-  // a value with itself.
-  const int xs[] = {0, 1, 11, 7, 7, 11, 3, 0};
-  const int ys[] = {1, 0, 7, 11, 7, 11, 2, 9};
+  const std::vector<Cond> fconds = {Cond::Eq, Cond::Ne, Cond::Lt,  Cond::Le,
+                                    Cond::Gt, Cond::Ge, Cond::Ord, Cond::Uno};
+  const std::vector<Cond> iconds = {Cond::Eq,  Cond::Ne, Cond::Lt,  Cond::Le,
+                                    Cond::Gt,  Cond::Ge, Cond::Ult, Cond::Ule,
+                                    Cond::Ugt, Cond::Uge};
+  // f64 slots: 0 +0, 1 -0, 11 NaN, 7 2.5, 9 +inf; pairs 2, 3, 5 and 9
+  // hold a NaN. Integer pairs 4 and 5 compare a value with itself; slot 11
+  // is 0x80000000, negative as an i32. ys[8] and ys[9] are unused.
+  const int xs[] = {0, 1, 11, 7, 7, 11, 3, 0, 0, 11};
+  const int ys[] = {1, 0, 7, 11, 7, 11, 2, 9, 0, 0};
   for (Type ct : cts)
     for (Type rt : rts)
-      for (int k = 0; k < 5; ++k) {
-        const Cond c = ct == Type::F64 ? fconds[k] : iconds[k];
+      for (Cond c : ct == Type::F64 ? fconds : iconds) {
         // A value of type rt from slot i (masks from a vector compare).
         auto val = [rt](Builder& b, int i) {
           if (rt != Type::MV) return ld(b, rt, i);
@@ -1217,6 +1224,20 @@ void test_select_on_any_compare() {
               return rt == Type::MV ? b.bitcast(z, rt) : z;
           }
         };
+        auto other = [rt](Builder& b) {
+          switch (rt) {
+            case Type::I32:
+              return b.ci32(-5);
+            case Type::I64:
+              return b.ci64(0x123456789);
+            case Type::F64:
+              return b.cf64(-3.5);
+            default:
+              if (rt == Type::F64V) return b.splat(b.cf64(4.25));
+              const Value z = b.splat(b.ci64(-1));
+              return rt == Type::MV ? b.bitcast(z, rt) : z;
+          }
+        };
         for (int W : {2, 4}) {
           if (!is_vector(rt) && W != 2) continue;
           check(
@@ -1224,9 +1245,12 @@ void test_select_on_any_compare() {
                   " " + cond_name(c) + " W=" + std::to_string(W),
               [&](Builder& b) {
                 std::vector<Value> held;
-                for (int pair = 0; pair < 8; ++pair) {
+                for (int pair = 0; pair < 10; ++pair) {
                   const Value x = ld(b, ct, xs[pair]);
-                  const Value y = ld(b, ct, ys[pair]);
+                  const Value y = pair < 8          ? ld(b, ct, ys[pair])
+                                  : ct == Type::I32 ? b.ci32(-2)
+                                  : ct == Type::I64 ? b.ci64(-2)
+                                                    : b.cf64(2.5);
                   // The Select's operands come first: the compare
                   // fuses only with the instruction right after it.
                   Value u, v;
@@ -1241,7 +1265,7 @@ void test_select_on_any_compare() {
                       break;
                     case 2:
                       u = val(b, pair + 2);
-                      v = zero(b);
+                      v = pair < 4 ? zero(b) : other(b);
                       break;
                     default:
                       u = rt == ct ? y : val(b, 5);
@@ -3359,8 +3383,9 @@ int count_op(const Function& fn, Op op, const std::vector<uint32_t>& blocks) {
 void test_loop_licm() {
   uint32_t head = 0, body_b = 0, arm_b = 0, join_b = 0;
   // A chain of invariant values, each reading the last: a readonly load,
-  // f64 ops, a conversion, an integer And that only an index reads, and
-  // the indexed load. Moves to the preheader in one pass.
+  // f64 ops, a conversion and an integer And. Moves to the preheader in one
+  // pass. The indexed load that the And feeds stays: its index is computed
+  // in the loop, so the load may be readable only there.
   const auto chain = [&](Builder& b, bool) {
     Value in = b.arg(0);
     Value n = b.band(ld(b, Type::I64, 4), b.ci64(7));
@@ -3390,11 +3415,15 @@ void test_loop_licm() {
     const Function fn = optimized(chain);
     const std::vector<uint32_t> hot = {head, body_b};
     int left = 0;
-    for (Op op : {Op::Load, Op::Mul, Op::Sqrt, Op::F64ToI64, Op::And,
-                  Op::I64ToF64, Op::ConstF64})
+    for (Op op :
+         {Op::Mul, Op::Sqrt, Op::F64ToI64, Op::And, Op::I64ToF64, Op::ConstF64})
       left += count_op(fn, op, hot);
-    // The loop keeps i + 1, acc + v, the compare and the branches only.
-    expect(left == 0, "licm: chain left in the loop: " + std::to_string(left));
+    // The loop keeps the indexed load e, e * (s * -1.75) (one Mul), the
+    // Adds, the compare and the branches.
+    const int loads = count_op(fn, Op::Load, hot);
+    expect(left == 1 && loads == 1,
+           "licm: chain left in the loop: " + std::to_string(left) +
+               " ops and " + std::to_string(loads) + " loads");
   }
   // The same invariant loads on both arms of a branch in the loop (a
   // readonly one and one that nothing in the loop stores) end up as one
@@ -3531,6 +3560,111 @@ void test_loop_licm() {
   }
 }
 
+// OptOptions' fields from before promote_budget keep their positions, so
+// that positional initializers written for them mean the same.
+static_assert(offsetof(OptOptions, hoist) < offsetof(OptOptions, promote) &&
+                  offsetof(OptOptions, promote) < offsetof(OptOptions, exits) &&
+                  offsetof(OptOptions, exits) <
+                      offsetof(OptOptions, promote_budget),
+              "OptOptions: new fields go after exits");
+void test_opt_options_order() {
+  const OptOptions o{true, true, false};
+  expect(o.hoist && o.promote && !o.exits && o.promote_budget[0] == -1 &&
+             o.promote_budget[1] == -1,
+         "OptOptions{true, true, false} turns off exits only");
+  const OptOptions o2{false, false, true, {3, 4}};
+  expect(!o2.hoist && !o2.promote && o2.exits && o2.promote_budget[0] == 3 &&
+             o2.promote_budget[1] == 4,
+         "OptOptions: promote_budget comes after exits");
+}
+
+// A movable access may run wherever its operands were defined before
+// LICM, not wherever LICM later moves them. f(n, p) runs a top-tested loop
+// n times whose body computes q = p - 8 and reads [q] (movable). Hoisting
+// the pure q must not carry the access into the preheader: with n = 0 and
+// p = nullptr, the preheader would read address -8.
+//   kind 0: a readonly load of [q] (loop-invariant load motion);
+//   kind 1: a load and a store of [q], and (double)q, which always moves
+//           and takes q with it (scalar promotion's preheader load).
+void test_licm_address_in_loop() {
+  const MemTag kRo{kIn, true, true}, kRw{kOutF, false, true};
+  for (int kind = 0; kind < 2; ++kind) {
+    const std::string what =
+        std::string("licm: address computed in the loop (") +
+        (kind ? "promotion" : "load") + ")";
+    const Sig sig{Type::F64, {Type::I64, Type::I64}};
+    Function fn;
+    uint32_t pre = 0;
+    {
+      Builder b(fn, Target::host().lanes, sig);
+      Value n = b.arg(0), p = b.arg(1);
+      const Block h = b.block({Type::I64, Type::F64}), body = b.block(),
+                  done = b.block();
+      pre = b.current().id;
+      b.br(h, {b.ci64(0), b.cf64(0)});
+      b.set_block(h);
+      Value i = b.param(h, 0), acc = b.param(h, 1);
+      b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+      b.set_block(body);
+      Value q = b.sub(p, b.ci64(8));
+      Value v;
+      if (kind == 0) {
+        v = b.load(Type::F64, q, 0, kRo);
+      } else {
+        Value w = b.load(Type::F64, q, 0, kRw);
+        b.store(b.add(w, b.cf64(1)), q, 0, kRw);
+        v = b.i64_to_f64(q);
+      }
+      b.br(h, {b.add(i, b.ci64(1)), b.add(acc, v)});
+      b.set_block(done);
+      b.ret(acc);
+    }
+    {
+      Function o = fn;
+      optimize(o);
+      std::string err;
+      expect(verify(o, &err), what + ": verifies: " + err);
+      const int pre_mem = count_op(o, Op::Load, {pre});
+      expect(pre_mem == 0,
+             what + ": " + std::to_string(pre_mem) + " loads in the preheader");
+    }
+    if (!install_supported() || !host_can_run(Target::host())) continue;
+    Code code;
+    std::string err;
+    if (!compile(fn, Target::host(), code, &err)) {
+      expect(false, what + ": compile: " + err);
+      continue;
+    }
+    ExecMem m;
+    if (!install(code, m, &err)) {
+      expect(false, what + ": install: " + err);
+      continue;
+    }
+    using F = double (*)(int64_t, const void*);
+    const F f = entry_as<F>(m);
+    double buf[2] = {2.5, -1};
+    const double r = f(3, &buf[1]);
+    const double want =
+        kind ? 3.0 * (double)(int64_t)(intptr_t)&buf[0] : 3 * 2.5;
+    expect(r == want && buf[0] == (kind ? 5.5 : 2.5),
+           what + ": n = 3 gives " + std::to_string(r) +
+               " and [q] = " + std::to_string(buf[0]));
+#ifndef _WIN32
+    // In a child, so that a fault shows as a failure.
+    const pid_t pid = fork();
+    if (pid == 0) _exit(f(0, nullptr) == 0 ? 0 : 1);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    expect(
+        WIFEXITED(status) && WEXITSTATUS(status) == 0,
+        what + ": n = 0, p = nullptr (status " + std::to_string(status) + ")");
+#else
+    expect(f(0, nullptr) == 0, what + ": n = 0, p = nullptr");
+#endif
+    release(m);
+  }
+}
+
 // Pointer arguments and results (Sig::ptr_args and ptr_ret, as sig_of
 // marks them): 64-bit targets pass them as i64, WebAssembly as i32, in the
 // entry's own signature and in calls.
@@ -3638,6 +3772,8 @@ int main() {
   test_select_on_compare();
   test_select_on_any_compare();
   test_loop_licm();
+  test_licm_address_in_loop();
+  test_opt_options_order();
   test_wide_args();
   test_large_frames();
   test_frame_limit();

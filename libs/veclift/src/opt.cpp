@@ -159,6 +159,10 @@ class Opt {
   std::vector<std::vector<std::pair<uint32_t, int>>> in_edges_;
   // Per value: scratch marks for loop_licm, all 0 between loops.
   std::vector<uint8_t> mark_;
+  // Per value: 1 when loop_licm moved it to a preheader. A movable access
+  // may run wherever its operands were defined before LICM, so a moved
+  // value cannot justify moving an access that reads it as an address.
+  std::vector<uint8_t> hoisted_;
   // The preheaders that loop_licm added code to.
   std::vector<uint32_t> preheaders_;
 };
@@ -920,9 +924,12 @@ bool Opt::aliases_any(const MemIndex& ix, const Inst& probe, Skip skip) const {
 // 1. Loop-invariant code moves to P, in one pass over L's blocks in an
 //    order where each block follows those that reach it without a back
 //    edge, so that a chain of invariant values moves together:
-//    - loads that are movable, whose operands are defined outside L and
-//      whose memory nothing in L can change (a readonly load; else no
-//      call that may write memory and no store that may alias it);
+//    - loads that are movable, whose operands were defined outside L
+//      before any LICM moved code (not values that LICM moved, here or in
+//      an inner loop: the address may be readable only where the code
+//      that computes it ran) and whose memory nothing in L can change (a
+//      readonly load; else no call that may write memory and no store
+//      that may alias it);
 //    - pure ops (total, so they may run where L would not) outside cold
 //      blocks whose operands are defined outside L, or move with them.
 //      A constant moves only when code that moves reads it. So does an
@@ -931,14 +938,15 @@ bool Opt::aliases_any(const MemIndex& ix, const Inst& probe, Skip skip) const {
 //      through the whole loop for an instruction that costs about as
 //      much as the register.
 // 2. Scalar promotion: a word X = [base + disp] of one type, with base
-//    defined outside L, at least one movable access (so that P may load it
-//    and an exit may store it) and one in a hot block, and with every other
-//    access in L that may alias it readonly, lives in a header parameter:
-//    P loads it, L's loads of it become the value, its stores update the
-//    value, and the value is stored back at each exit of L, before each
-//    TrapIf and around each call (calls must be in cold blocks), where
-//    memory may not hold it yet. Accesses and calls in inner loops of L
-//    rule the word out (inner loops, done first, have their own). Each
+//    defined outside L before any LICM moved code, at least one movable
+//    access (so that P may load it and an exit may store it) and one in a
+//    hot block, and with every other access in L that may alias it
+//    readonly, lives in a header parameter: P loads it, L's loads of it
+//    become the value, its stores update the value, and the value is
+//    stored back at each exit of L, before each TrapIf and around each
+//    call (calls must be in cold blocks), where memory may not hold it
+//    yet. Accesses and calls in inner loops of L rule the word out (inner
+//    loops, done first, have their own). Each
 //    word holds a register around the whole loop, so no more than
 //    OptOptions::promote_budget words of each register class are
 //    promoted: those that the most accesses read and write, counting an
@@ -978,6 +986,12 @@ bool Opt::loop_licm(uint32_t li) {
       for_each_operand_mut(fn_, fn_.insts[id], [&](uint32_t& u) { u = R(u); });
   const auto invariant = [&](uint32_t v) {
     return def_blk_[v] != kNone && !in_loop(def_blk_[v], li);
+  };
+  // Whether P may run a movable access that reads v as an address: v was
+  // defined outside L, and not because LICM moved it there.
+  hoisted_.resize(fn_.insts.size(), 0);
+  const auto addr_invariant = [&](uint32_t v) {
+    return invariant(v) && !hoisted_[v];
   };
 
   // Blocks of L in an order where each block follows the predecessors that
@@ -1026,8 +1040,8 @@ bool Opt::loop_licm(uint32_t li) {
         const Inst& in = fn_.insts[id];
         bool ok;
         if (in.op == Op::Load) {
-          ok = (in.aux2 & kMemMovable) && inv(in.a) &&
-               (!is_indexed(in) || inv(in.b)) &&
+          ok = (in.aux2 & kMemMovable) && addr_invariant(in.a) &&
+               (!is_indexed(in) || addr_invariant(in.b)) &&
                ((in.aux2 & kMemReadonly) ||
                 (!any_call &&
                  !aliases_any(st_ix, in, [](uint32_t) { return false; })));
@@ -1090,6 +1104,7 @@ bool Opt::loop_licm(uint32_t li) {
       for (uint32_t id : moved) {
         def_blk_[id] = P;
         mark_[id] = 0;
+        hoisted_[id] = 1;
       }
     }
   }
@@ -1125,7 +1140,7 @@ bool Opt::loop_licm(uint32_t li) {
       const Inst& in = fn_.insts[id];
       if (!((in.op == Op::Load && !(in.aux2 & kMemReadonly)) ||
             in.op == Op::Store) ||
-          is_indexed(in) || !invariant(in.a))
+          is_indexed(in) || !addr_invariant(in.a))
         continue;
       std::vector<uint32_t>& at = cs_at[word_key(in.a, in.b)];
       size_t k = 0;

@@ -42,16 +42,18 @@ struct OptOptions {
   // Loop-invariant loads and pure ops move to the preheader.
   bool hoist = true;
   bool promote = true;  // memory words live in registers across a loop
+  // compile() only: values that a loop defines and later code reads leave
+  // it through parameters of its exit blocks, so that the register
+  // allocator's intervals end with the loop.
+  bool exits = true;
   // The most words that promotion keeps in registers around one loop, per
   // register class (0: general purpose, 1: FP/vector), the most accessed
   // first. Negative: the default, which is half of the target's
   // allocatable registers in compile(), 64 in compile_wasm() (WebAssembly
   // locals are not registers), and 12 in optimize() alone.
+  // Last, so that positional initializers such as {true, true, false}
+  // keep their meaning.
   int promote_budget[2] = {-1, -1};
-  // compile() only: values that a loop defines and later code reads leave
-  // it through parameters of its exit blocks, so that the register
-  // allocator's intervals end with the loop.
-  bool exits = true;
 };
 
 struct CompileOptions {
