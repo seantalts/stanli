@@ -127,14 +127,26 @@ let rec write_unconstrained (var : expr) (st : expr SizedType.t) trans :
           (FnWriteParam {unconstrain_opt= Some trans; var})
           [] Location_span.empty ]
 
+module String_map = Map.Make (String)
+
+(* A map from each name in [pairs] to its value. If a name appears twice, the
+   first value wins, as in List.assoc. A model can declare thousands of
+   variables, so a lookup per declaration must not scan a list. *)
+let map_of_pairs pairs =
+  List.fold_left
+    (fun map (name, value) ->
+      if String_map.mem name map then map else String_map.add name value map)
+    String_map.empty pairs
+
 (* Give each parameter's declaration in [stmts] its read. A tuple parameter
    is left without one: Stanli_tuples reads each of its leaves. *)
 let add_param_reads params (stmts : stmt list) =
+  let params = map_of_pairs params in
   List.map
     (fun (s : stmt) ->
       match s.pattern with
       | Decl ({decl_id; _} as decl) -> (
-          match List.assoc_opt decl_id params with
+          match String_map.find_opt decl_id params with
           | Some (loc, (out : _ Program.outvar))
             when not (SizedType.contains_tuple out.out_constrained_st) ->
               { s with
@@ -151,11 +163,12 @@ let add_param_reads params (stmts : stmt list) =
 
 (* Read each data variable after its declaration. *)
 let add_data_reads inputs (stmts : stmt list) =
+  let inputs = map_of_pairs inputs in
   List.concat_map
     (fun (s : stmt) ->
       match s.pattern with
       | Decl {decl_id; _} -> (
-          match List.assoc_opt decl_id inputs with
+          match String_map.find_opt decl_id inputs with
           | Some (loc, st) -> [s; read_data decl_id st loc]
           | None -> [s])
       | _ -> [s])

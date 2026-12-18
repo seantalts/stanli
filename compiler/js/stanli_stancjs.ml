@@ -46,6 +46,19 @@ let includes_of_js includes =
   ( String.Map.of_list files
   , List.map ~f:Frontend.Warnings.stancjs_bad_include bad )
 
+(* The filename to print in messages, or None if the argument is undefined or
+   null. As in stanc.js, a value that is not a string is converted with
+   JavaScript's String(), so 42 prints as "42". *)
+let printed_filename_of_js filename =
+  (* JavaScript's loose equality: true for undefined as well as null. *)
+  if Js.Unsafe.equals filename Js.null then None
+  else
+    Some
+      (Js.to_string
+         (Js.Unsafe.fun_call
+            (Js.Unsafe.pure_js_expr "String")
+            [|Js.Unsafe.inject filename|]))
+
 let render pp value =
   let buffer = Buffer.create 64 in
   let ppf = Format.formatter_of_buffer buffer in
@@ -76,8 +89,7 @@ let compile_portable ~model_only name code includes filename : stancReturn Js.t
   | Error message, _ | _, Error message ->
       js_error ~warnings:include_warnings message
   | Ok name, Ok code -> (
-      let printed_filename =
-        Option.map ~f:Js.to_string (Js.Optdef.to_option filename) in
+      let printed_filename = printed_filename_of_js filename in
       let compilation =
         Stanli_pipeline.compile_portable ~model_only ~model_name:name code
           ~include_source:(Frontend.Include_files.InMemory includes) in
