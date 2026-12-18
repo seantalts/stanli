@@ -18,6 +18,7 @@
 #include <stanli/stanlir_core.hpp>
 #include <stanli/packet_unary.hpp>
 #include <stanli/pairwise_sum.hpp>
+#include <stanli/stanlir_block_plan.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
@@ -2494,6 +2495,81 @@ void test_vectorize_block_loops() {
   }
 }
 
+// A loop of stdlib density calls is judged as pass_inline_stdlib_densities
+// leaves it. A hurdle's term, normal_lpdf(y[i] | mu, sigma) + log(hu), feeds
+// an add before the TargetAdd, so the vector form would make the density's
+// elementwise call, which the inliner writes as a loop that stores one
+// element per trip and AD tapes. Inlined in the loop instead, every op has
+// a block form, so the loop stays a block loop. A term that only the
+// TargetAdd reads (`summed`) takes the density's vector call, whose inlined
+// checked loop reduces in chunks, so that loop still vectorizes, and so does
+// a log_mix of two such calls, which has no block form
+// (test_vectorize_mixture_loops).
+void test_vectorize_density_block_loops() {
+  const int n = 100;
+  std::vector<double> data;
+  for (int k = 0; k < n; ++k) data.push_back(0.37 * k - 11.0 + (k % 3));
+  KernelSite site;
+  if (!bind_kernel_site(OP_NORMAL_LPDF, DensityMode{6, false, false}.byte(),
+                        {1, 1, 1}, 1, {}, nullptr, &site))
+    throw std::logic_error("no OP_NORMAL_LPDF kernel");
+  const auto program = [&](bool summed) {
+    return build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(3));
+          const ValueId mu = b.extract(th, {i32(b, 0)});
+          const ValueId sigma =
+              b.unary(UnaryOp::Exp, b.extract(th, {i32(b, 1)}));
+          const ValueId hu = b.unary(UnaryOp::Exp, b.extract(th, {i32(b, 2)}));
+          const ValueId yv = b.data(Type::vec(n), 0);
+          const uint32_t s = b.add_site(site);
+          b.for_loop(i32(b, 0), i32(b, n - 1), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       const ValueId lp =
+                           b.call_kernel(s, {b.extract(yv, {i}), mu, sigma},
+                                         {Type::scalar()})[0];
+                       b.target_add(
+                           summed ? lp : add(b, lp, b.unary(UnaryOp::Log, hu)));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        data);
+  };
+  const std::vector<std::vector<double>> pts = {
+      {0.3, 0.7, -0.2},
+      {-2.0, 1.4, -1.1},
+      {0.3, -1e4, -0.2},  // sigma -> 0 reject
+      {std::numeric_limits<double>::quiet_NaN(), 0.7, -0.2}  // non-finite mu
+  };
+  for (const bool summed : {false, true})
+    for (const bool block_loops : {true, false}) {
+      const std::string tag = std::string(summed ? "summed" : "hurdle") +
+                              (block_loops ? ": " : ", all loops: ");
+      Prog before = program(summed);
+      pass_const_fold_and_licm(before.m, before.fn, PassOptions{});
+      const bool kept = block_loops && !summed;
+      Prog p = before;
+      PassStats st;
+      pass_vectorize_for_interp(p.m, p.fn, &st, block_loops);
+      pass_dce_and_cleanup(p.m, p.fn);
+      expect_count(tag + "loops vectorized", st.loops_vectorized, !kept);
+      int elementwise = 0;
+      count_kernel(p, OP_NORMAL_LPDF, &elementwise);
+      expect_count(tag + "elementwise density", elementwise, !kept && !summed);
+      check_parity(tag + "parity", before, p, pts, 1e-12, true);
+      if (!kept) continue;
+      // The kept loop runs in blocks once its density is inlined.
+      pass_inline_stdlib_densities(p.m, p.fn, PassOptions{});
+      const auto f = nth_loop(p, OpKind::For, 0);
+      expect_true(
+          tag + "block loop",
+          f && (f->law & kForBlock) != 0 &&
+              plan_block_loop(p.m, p.m.functions[p.fn], f->first_region));
+      check_parity(tag + "inlined interp parity", before, p, pts, 1e-12, false);
+      check_parity(tag + "inlined jit parity", before, p, pts, 1e-12, true);
+    }
+}
+
 // A loop that divides data by an active scalar. Division has no
 // elementwise kernel, so the vectorized loop reads the scalar through a
 // Gather, whose pullback adds the trips' contributions in the loop's
@@ -3187,7 +3263,10 @@ Prog density_loop_program(const std::vector<double>& groups, bool sigma_param,
 // A term that only its TargetAdd reads becomes the vector
 // call, which adds the terms in its own order, as pass_reroll_densities'
 // call does; a term that something else reads first (`weighted`) becomes
-// the elementwise form, whose lanes the TargetAdd adds in trip order.
+// the elementwise form, whose lanes the TargetAdd adds in trip order. Once
+// its normal_lpdf call is inlined, the weighted body runs in blocks, so
+// block_loops would keep it as a loop (test_vectorize_density_block_loops):
+// the vector form is tested with every loop taken.
 void test_vectorize_density_loops() {
   std::vector<double> groups;
   for (int i = 0; i < 24; ++i) groups.push_back(1 + (i * 3) % 5);
@@ -3199,6 +3278,7 @@ void test_vectorize_density_loops() {
     *out = before;
     PassOptions o = PassOptions{};
     o.vectorize_for_interp = true;
+    o.block_loops = false;
     const PassStats st = run_stanlir_passes(out->m, out->fn, o);
     return st.loops_vectorized;
   };
@@ -17801,6 +17881,7 @@ int main() {
       {"unread_checked_carried", test_unread_checked_carried},
       {"vectorize_for_interp", test_vectorize_for_interp},
       {"vectorize_block_loops", test_vectorize_block_loops},
+      {"vectorize_density_block_loops", test_vectorize_density_block_loops},
       {"vectorize_row_reductions", test_vectorize_row_reductions},
       {"vectorize_active_scalar_order", test_vectorize_active_scalar_order},
       {"vectorize_scalar_kernels", test_vectorize_scalar_kernels},
