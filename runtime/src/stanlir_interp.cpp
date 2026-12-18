@@ -14,6 +14,7 @@
 #include <stanli/block_math.hpp>
 #include "jit_veclift.hpp"
 #include "stanlir_block_prog.hpp"
+#include "stanlir_kernel_exec.hpp"
 #include "stanlir_vm_vec.hpp"
 
 #include <stan/math/prim/fun/log_mix.hpp>
@@ -1420,70 +1421,28 @@ struct ColdCtx {
   void exec_density_backward(const Op& op) const {
     const KernelSite& site = m_.sites[op.aux];
     const int n = op.law;
-    const int64_t len = site.scratch_len;
-    int64_t& pos =
-        f64_pos((KernelCall)op.sub == KernelCall::DensityBackwardRead);
-    if (pos < len + 1) throw std::logic_error("StanLIR: scratch underflow");
-    TapeArena& tape = f_.tape;
-    const int64_t pad = (int64_t)tape.f64[pos - 1];
-    const double* scratch = tape.f64 + (pos - 1 - len);
-    pos -= len + 1 + pad;
-    const bool ow = (op.flags & kAdjOverwrite) != 0;
     const DensityMode mode = DensityMode::of(site.variant);
-    if (scratch[len - 1] == 0.0) {
-      if (ow) {
-        for (int k = 0; k < n; ++k) {
-          const ValueId orig = in(op, k);
-          const int64_t lk = L(in(op, n + k));
-          if (mode.is_active(k) && ((site.adjoint_mask >> k) & 1u) &&
-              has_cell(orig))
-            std::fill_n(C(orig), lk, 0.0);
-        }
-      }
-      return;
-    }
     const ValueId out0 = in(op, 2 * n);
-    const double seed = has_cell(out0) ? C(out0)[0] : 0.0;
-    int64_t off = 0;
-    for (int k = 0; k < n; ++k) {
-      const ValueId orig = in(op, k);
-      const int64_t lk = L(in(op, n + k));
-      if (mode.is_active(k) && ((site.adjoint_mask >> k) & 1u) &&
-          has_cell(orig)) {
-        double* c = C(orig);
-        if (ow) {
-          for (int64_t i = 0; i < lk; ++i) c[i] = seed * scratch[off + i];
-        } else {
-          for (int64_t i = 0; i < lk; ++i) c[i] += seed * scratch[off + i];
-        }
-      }
-      off += lk;
-    }
+    density_bwd_apply(f_.tape, site.scratch_len,
+                      (KernelCall)op.sub == KernelCall::DensityBackwardRead,
+                      (op.flags & kAdjOverwrite) != 0,
+                      has_cell(out0) ? C(out0) : nullptr, [&](auto&& apply) {
+                        int64_t off = 0;
+                        for (int k = 0; k < n; ++k) {
+                          const ValueId orig = in(op, k);
+                          const int64_t lk = L(in(op, n + k));
+                          if (mode.is_active(k) &&
+                              ((site.adjoint_mask >> k) & 1u) && has_cell(orig))
+                            apply(C(orig), off, lk);
+                          off += lk;
+                        }
+                      });
   }
 
-  int32_t exec_kernel_cold(const Op& op) const {
-    if (op.kind == OpKind::CallKernel &&
-        op.sub >= (uint16_t)KernelCall::DensityBackwardPop) {
-      exec_density_backward(op);
-      return 0;
-    }
-    const KernelSite& site = m_.sites[op.aux];
-    KernelCtx& ctx = f_.ctxs[op.aux];
-    ctx.variant = site.variant;
-    ctx.idata = site.idata.empty() ? nullptr : site.idata.data();
-    ctx.n_idata = (int64_t)site.idata.size();
-    ctx.udata = site.udata.get();
-    ctx.eval_state = f_.eval_state;
-    ctx.unit_seed = (site.unit_seed ? kCtxUnitSeed : 0) |
-                    ((op.flags & kAdjOverwrite) ? kCtxAdjOverwrite : 0);
-    ctx.state = f_.states ? f_.states[op.aux] : nullptr;
-    ctx.dyn_lengths = site.dyn_lengths;
-    ctx.dyn_extent_in = site.dyn_lengths ? site.dyn_extent_in : (int8_t)-1;
-    ctx.dyn_capacity = site.dyn_lengths ? site.dyn_capacity : 0;
-    const KernelCall call = (KernelCall)op.sub;
-    const bool backward =
-        call == KernelCall::BackwardPop || call == KernelCall::BackwardRead;
-    TapeArena& tape = f_.tape;
+  // The views of the call's context: its inputs and outputs, and for a
+  // backward call the adjoints and the output's seed.
+  void bind_kernel_views(const Op& op, const KernelSite& site, KernelCtx& ctx,
+                         bool backward) const {
     if (!backward) {
       const int n = op.n_in;
       if (n > 6) throw std::logic_error("StanLIR: a kernel takes at most 6");
@@ -1495,34 +1454,7 @@ struct ColdCtx {
       ctx.out_adj = 0.0;
       ctx.out_adj_vec = Desc{nullptr, 0};
       ctx.out2_adj = 0.0;
-      if (site.dyn_lengths) {
-        apply_dynamic_length(ctx, true);
-        const int64_t cap = L(out(op, 0));
-        std::fill(ctx.out.data + ctx.out.len, ctx.out.data + cap, 0.0);
-      }
-      const int64_t len = site.scratch_len;
-      const int64_t saved_top = tape.f64_top;
-      int64_t pad = 0;
-      if (len > 0) {
-        const int64_t start = tape.f64_top;
-        pad =
-            (kScratchAlignment - start % kScratchAlignment) % kScratchAlignment;
-        tape.reserve_f64(start + pad + len + 1);
-        ctx.scratch = tape.f64 + start + pad;
-      } else {
-        ctx.scratch = nullptr;
-      }
-      const int32_t status = stanli_ir_call(&ctx, site.forward, &f_);
-      if (status != 0) return status;
-      if (len > 0) {
-        if (call == KernelCall::ForwardSaveScratch) {
-          tape.f64[saved_top + pad + len] = (double)pad;
-          tape.f64_top = saved_top + pad + len + 1;
-        } else {
-          tape.f64_top = saved_top;
-        }
-      }
-      return 0;
+      return;
     }
     const int n = op.law;
     const int k_out = (op.n_in - 2 * n) / 2;
@@ -1550,111 +1482,75 @@ struct ColdCtx {
       ctx.out2 = Desc{nullptr, 0};
       ctx.out2_adj = 0.0;
     }
-    if (site.dyn_lengths) apply_dynamic_length(ctx, false);
-    const int64_t len = site.scratch_len;
-    if (len > 0) {
-      int64_t& pos = f64_pos(call == KernelCall::BackwardRead);
-      if (pos < len + 1) throw std::logic_error("StanLIR: scratch underflow");
-      const int64_t pad = (int64_t)tape.f64[pos - 1];
-      ctx.scratch = tape.f64 + (pos - 1 - len);
-      pos -= len + 1 + pad;
-    } else {
-      ctx.scratch = nullptr;
+  }
+
+  uint8_t unit_seed(const Op& op, const KernelSite& site) const {
+    return (uint8_t)((site.unit_seed ? kCtxUnitSeed : 0) |
+                     ((op.flags & kAdjOverwrite) ? kCtxAdjOverwrite : 0));
+  }
+
+  int32_t exec_kernel_cold(const Op& op) const {
+    if (op.kind == OpKind::CallKernel &&
+        op.sub >= (uint16_t)KernelCall::DensityBackwardPop) {
+      exec_density_backward(op);
+      return 0;
     }
-    return stanli_ir_call(&ctx, site.backward, &f_);
+    const KernelSite& site = m_.sites[op.aux];
+    KernelCtx& ctx = f_.ctxs[op.aux];
+    init_kernel_ctx_meta(ctx, site, unit_seed(op, site), f_.eval_state,
+                         f_.states ? f_.states[op.aux] : nullptr);
+    const KernelCall call = (KernelCall)op.sub;
+    const bool backward =
+        call == KernelCall::BackwardPop || call == KernelCall::BackwardRead;
+    TapeArena& tape = f_.tape;
+    bind_kernel_views(op, site, ctx, backward);
+    if (site.dyn_lengths) apply_dynamic_length(ctx, !backward);
+    const int64_t len = site.scratch_len;
+    if (backward) {
+      ctx.scratch = len > 0 ? tape_pop_scratch(tape, len,
+                                               call == KernelCall::BackwardRead)
+                            : nullptr;
+      return stanli_ir_call(&ctx, site.backward, &f_);
+    }
+    if (site.dyn_lengths)
+      std::fill(ctx.out.data + ctx.out.len, ctx.out.data + L(out(op, 0)), 0.0);
+    const int64_t saved_top = tape.f64_top;
+    int64_t pad = 0;
+    ctx.scratch = tape_alloc_scratch(tape, len, pad);
+    const int32_t status = stanli_ir_call(&ctx, site.forward, &f_);
+    if (status != 0) return status;
+    tape_commit_scratch(tape, saved_top, len, pad,
+                        call == KernelCall::ForwardSaveScratch);
+    return 0;
   }
 
   int32_t exec_kernel_fold(const Op& op) const {
-    struct Saved {
-      double *cell, *comp, *keep;
-      int64_t len;
-    };
-    constexpr int kMaxSaved = 8;
-    Saved saved[kMaxSaved];
-    int n_saved = 0;
-    int64_t total = 0;
-    const uint8_t adj_mask = m_.sites[op.aux].adjoint_mask;
-    for (int k = 0; k < op.law && k < op.n_in; ++k) {
-      if (((adj_mask >> k) & 1u) == 0) continue;
-      const ValueId v = in(op, k);
-      double* comp = comp_of(v);
-      if (!comp) continue;
-      bool seen = false;
-      for (int j = 0; j < n_saved; ++j) seen = seen || saved[j].comp == comp;
-      if (seen) continue;
-      if (n_saved == kMaxSaved)
-        throw std::logic_error("StanLIR: too many compensated kernel inputs");
-      const int64_t len = m_.types[v.v].size();
-      saved[n_saved++] = {C(v), comp, nullptr, len};
-      total += len;
-    }
-    if (n_saved == 0) return exec_kernel_cold(op);
     const KernelSite& site = m_.sites[op.aux];
-    if (n_saved == 1 && site.opcode == OP_GATHER &&
-        (site.variant == 5 || site.variant == 6) && site.scratch_len == 0 &&
-        !site.may_throw && !site.dyn_lengths && !site.stateful &&
-        !site.make_state) {
+    FoldCell cells[kMaxFoldCells];
+    const int n_fold =
+        collect_fold_cells(site.adjoint_mask, std::min<int>(op.law, op.n_in),
+                           cells, [&](int k, FoldCell& c) {
+                             const ValueId v = in(op, k);
+                             double* comp = comp_of(v);
+                             if (!comp) return false;
+                             c = FoldCell{C(v) - f_.adj, comp - f_.adj, L(v)};
+                             return true;
+                           });
+    if (n_fold < 0)
+      throw std::logic_error("StanLIR: too many compensated kernel inputs");
+    if (n_fold == 0) return exec_kernel_cold(op);
+    if (kernel_fold_direct_eligible(site, n_fold)) {
       KernelCtx& ctx = f_.ctxs[op.aux];
-      ctx.variant = site.variant;
-      ctx.idata = site.idata.empty() ? nullptr : site.idata.data();
-      ctx.n_idata = (int64_t)site.idata.size();
-      ctx.udata = site.udata.get();
-      ctx.eval_state = f_.eval_state;
-      ctx.unit_seed = (site.unit_seed ? kCtxUnitSeed : 0) |
-                      ((op.flags & kAdjOverwrite) ? kCtxAdjOverwrite : 0);
-      ctx.state = nullptr;
-      ctx.dyn_lengths = 0;
-      ctx.dyn_extent_in = -1;
-      ctx.dyn_capacity = 0;
-      const int n = op.law;
-      const int k_out = (op.n_in - 2 * n) / 2;
-      for (int k = 0; k < n; ++k) {
-        const ValueId orig = in(op, k), val = in(op, n + k);
-        ctx.in[k] = Desc{K(val), L(val)};
-        const bool receives = has_cell(orig) && ((site.adjoint_mask >> k) & 1u);
-        ctx.in_adj[k] = Desc{receives ? C(orig) : nullptr, L(orig)};
-      }
-      ctx.n_in = n;
-      const ValueId out0 = in(op, 2 * n), val0 = in(op, 2 * n + k_out);
-      ctx.out = Desc{V(val0), L(val0)};
-      if (has_cell(out0)) {
-        ctx.out_adj_vec = Desc{C(out0), L(out0)};
-        ctx.out_adj = L(out0) > 0 ? C(out0)[0] : 0.0;
-      } else {
-        ctx.out_adj_vec = Desc{nullptr, L(out0)};
-        ctx.out_adj = 0.0;
-      }
-      ctx.out2 = Desc{nullptr, 0};
-      ctx.out2_adj = 0.0;
-      ctx.scratch = saved[0].comp;
+      init_kernel_ctx_meta(ctx, site, unit_seed(op, site), f_.eval_state,
+                           nullptr);
+      bind_kernel_views(op, site, ctx, true);
+      ctx.scratch = f_.adj + cells[0].comp;
       site.backward(ctx);
       ctx.scratch = nullptr;
       return 0;
     }
-    double small[64];
-    std::unique_ptr<double[]> big;
-    double* keep = small;
-    if (total > 64) {
-      big.reset(new double[(size_t)total]);
-      keep = big.get();
-    }
-    for (int j = 0; j < n_saved; ++j) {
-      Saved& sv = saved[j];
-      sv.keep = keep;
-      keep += sv.len;
-      std::copy_n(sv.cell, sv.len, sv.keep);
-      std::fill_n(sv.cell, sv.len, -0.0);
-    }
-    const int32_t rc = exec_kernel_cold(op);
-    for (int j = 0; j < n_saved; ++j) {
-      const Saved& sv = saved[j];
-      for (int64_t i = 0; i < sv.len; ++i) {
-        const double term = sv.cell[i];
-        sv.cell[i] = sv.keep[i];
-        if (rc == 0) fold_add(sv.cell[i], term, sv.comp[i]);
-      }
-    }
-    return rc;
+    return run_kernel_fold_cells(f_.adj, cells, n_fold,
+                                 [&] { return exec_kernel_cold(op); });
   }
 
   bool fold_each(const Op& op) const {
@@ -3610,9 +3506,9 @@ struct VmDensityBwd {
 struct VmKernelCall {
   KernelCtx* ctx;
   KernelFn fn;
+  const KernelSite* site;
   const int32_t* idata;
   int64_t n_idata;
-  const void* udata;
   KernelState* state;
   int64_t scratch_len;
   Desc in[6];
@@ -3622,7 +3518,6 @@ struct VmKernelCall {
   Desc out_adj_vec;
   const double* out_adj_ptr;
   const double* out2_adj_ptr;
-  uint8_t variant;
   uint8_t unit_seed;
   uint8_t n_in;
   uint8_t save_or_read;  // ForwardSaveScratch / BackwardRead
@@ -4603,12 +4498,11 @@ class VmCompiler {
     VmKernelCall kc{};
     kc.ctx = &f_.ctxs[op.aux];
     kc.fn = backward ? site.backward : site.forward;
+    kc.site = &site;
     kc.idata = site.idata.empty() ? nullptr : site.idata.data();
     kc.n_idata = (int64_t)site.idata.size();
-    kc.udata = site.udata.get();
     kc.state = f_.states ? f_.states[op.aux] : nullptr;
     kc.scratch_len = site.scratch_len;
-    kc.variant = site.variant;
     kc.unit_seed =
         (uint8_t)((site.unit_seed ? kCtxUnitSeed : 0) |
                   ((op.flags & kAdjOverwrite) ? kCtxAdjOverwrite : 0));
@@ -4933,118 +4827,58 @@ class VmCompiler {
 [[gnu::noinline]] void vm_density_bwd(const VmDensityBwd& d,
                                       const VmDensityArg* args, TapeArena& tape,
                                       double* __restrict adj) {
-  int64_t& pos = d.is_read ? tape.f64_cursor : tape.f64_top;
-  if (pos < d.scratch_len + 1) [[unlikely]]
-    throw std::logic_error("StanLIR: scratch underflow");
-  const int64_t pad = (int64_t)tape.f64[pos - 1];
-  const double* const scratch = tape.f64 + (pos - 1 - d.scratch_len);
-  pos -= d.scratch_len + 1 + pad;
-  if (scratch[d.scratch_len - 1] == 0.0) {
-    if (d.ow) {
-      for (uint32_t k = 0; k < d.n_args; ++k) {
-        const VmDensityArg& a = args[k];
-        std::fill_n(adj + a.adj_off, a.len, 0.0);
-      }
-    }
-    return;
+  density_bwd_apply(tape, d.scratch_len, d.is_read, d.ow,
+                    d.out_adj_off != kNone ? adj + d.out_adj_off : nullptr,
+                    [&](auto&& apply) {
+                      for (uint32_t k = 0; k < d.n_args; ++k)
+                        apply(adj + args[k].adj_off, args[k].scratch_off,
+                              args[k].len);
+                    });
+}
+
+// The fields that VmCompiler::compile_kernel bound, and the call's views.
+void vm_bind_kernel(const VmKernelCall& kc, IrFrame& f, bool backward) {
+  KernelCtx& ctx = *kc.ctx;
+  init_kernel_ctx_meta(ctx, *kc.site, kc.unit_seed, f.eval_state, kc.state);
+  ctx.n_in = kc.n_in;
+  for (uint8_t k = 0; k < kc.n_in; ++k) {
+    ctx.in[k] = kc.in[k];
+    if (backward) ctx.in_adj[k] = kc.in_adj[k];
   }
-  const double seed = d.out_adj_off != kNone ? adj[d.out_adj_off] : 0.0;
-  if (d.ow) {
-    for (uint32_t k = 0; k < d.n_args; ++k) {
-      const VmDensityArg& a = args[k];
-      double* const c = adj + a.adj_off;
-      const double* const s = scratch + a.scratch_off;
-      for (uint32_t i = 0; i < a.len; ++i) c[i] = seed * s[i];
-    }
+  ctx.out = kc.out;
+  ctx.out2 = kc.out2;
+  if (backward) {
+    ctx.out_adj_vec = kc.out_adj_vec;
+    ctx.out_adj = kc.out_adj_ptr ? *kc.out_adj_ptr : 0.0;
+    ctx.out2_adj = kc.out2_adj_ptr ? *kc.out2_adj_ptr : 0.0;
   } else {
-    for (uint32_t k = 0; k < d.n_args; ++k) {
-      const VmDensityArg& a = args[k];
-      double* const c = adj + a.adj_off;
-      const double* const s = scratch + a.scratch_off;
-      for (uint32_t i = 0; i < a.len; ++i) c[i] += seed * s[i];
-    }
+    ctx.out_adj = 0.0;
+    ctx.out_adj_vec = Desc{nullptr, 0};
+    ctx.out2_adj = 0.0;
   }
 }
 
 [[gnu::noinline]] int32_t vm_call_kernel_fwd(const VmKernelCall& kc,
                                              IrFrame& f) {
+  vm_bind_kernel(kc, f, false);
   KernelCtx& ctx = *kc.ctx;
-  ctx.variant = kc.variant;
-  ctx.idata = kc.idata;
-  ctx.n_idata = kc.n_idata;
-  ctx.udata = kc.udata;
-  ctx.eval_state = f.eval_state;
-  ctx.unit_seed = kc.unit_seed;
-  ctx.state = kc.state;
-  ctx.dyn_lengths = 0;
-  ctx.dyn_extent_in = -1;
-  ctx.dyn_capacity = 0;
-  ctx.n_in = kc.n_in;
-  for (uint8_t k = 0; k < kc.n_in; ++k) ctx.in[k] = kc.in[k];
-  ctx.out = kc.out;
-  ctx.out2 = kc.out2;
-  ctx.out_adj = 0.0;
-  ctx.out_adj_vec = Desc{nullptr, 0};
-  ctx.out2_adj = 0.0;
   TapeArena& tape = f.tape;
   const int64_t len = kc.scratch_len;
   const int64_t saved_top = tape.f64_top;
   int64_t pad = 0;
-  if (len > 0) {
-    pad =
-        (kScratchAlignment - saved_top % kScratchAlignment) % kScratchAlignment;
-    tape.reserve_f64(saved_top + pad + len + 1);
-    ctx.scratch = tape.f64 + saved_top + pad;
-  } else {
-    ctx.scratch = nullptr;
-  }
+  ctx.scratch = tape_alloc_scratch(tape, len, pad);
   if (stanli_ir_call(&ctx, kc.fn, &f) != 0) return 1;
-  if (len > 0) {
-    if (kc.save_or_read) {
-      tape.f64[saved_top + pad + len] = (double)pad;
-      tape.f64_top = saved_top + pad + len + 1;
-    } else {
-      tape.f64_top = saved_top;
-    }
-  }
+  tape_commit_scratch(tape, saved_top, len, pad, kc.save_or_read);
   return 0;
 }
 
 [[gnu::noinline]] int32_t vm_call_kernel_bwd(const VmKernelCall& kc,
                                              IrFrame& f) {
+  vm_bind_kernel(kc, f, true);
   KernelCtx& ctx = *kc.ctx;
-  ctx.variant = kc.variant;
-  ctx.idata = kc.idata;
-  ctx.n_idata = kc.n_idata;
-  ctx.udata = kc.udata;
-  ctx.eval_state = f.eval_state;
-  ctx.unit_seed = kc.unit_seed;
-  ctx.state = kc.state;
-  ctx.dyn_lengths = 0;
-  ctx.dyn_extent_in = -1;
-  ctx.dyn_capacity = 0;
-  ctx.n_in = kc.n_in;
-  for (uint8_t k = 0; k < kc.n_in; ++k) {
-    ctx.in[k] = kc.in[k];
-    ctx.in_adj[k] = kc.in_adj[k];
-  }
-  ctx.out = kc.out;
-  ctx.out_adj_vec = kc.out_adj_vec;
-  ctx.out_adj = kc.out_adj_ptr ? *kc.out_adj_ptr : 0.0;
-  ctx.out2 = kc.out2;
-  ctx.out2_adj = kc.out2_adj_ptr ? *kc.out2_adj_ptr : 0.0;
-  TapeArena& tape = f.tape;
   const int64_t len = kc.scratch_len;
-  if (len > 0) {
-    int64_t& pos = kc.save_or_read ? tape.f64_cursor : tape.f64_top;
-    if (pos < len + 1) [[unlikely]]
-      throw std::logic_error("StanLIR: scratch underflow");
-    const int64_t pad = (int64_t)tape.f64[pos - 1];
-    ctx.scratch = tape.f64 + (pos - 1 - len);
-    pos -= len + 1 + pad;
-  } else {
-    ctx.scratch = nullptr;
-  }
+  ctx.scratch =
+      len > 0 ? tape_pop_scratch(f.tape, len, kc.save_or_read) : nullptr;
   return stanli_ir_call(&ctx, kc.fn, &f);
 }
 

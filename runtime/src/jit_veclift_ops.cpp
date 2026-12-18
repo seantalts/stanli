@@ -1442,26 +1442,18 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
     }
   }
   if (op.flags & kCompensated) {
-    // exec_kernel_fold's list: the inputs that receive an adjoint and whose
-    // cell has a compensation, each cell once.
-    for (int q = 0; q < op.law && q < op.n_in; ++q) {
-      if (((site.adjoint_mask >> q) & 1u) == 0) continue;
-      const ValueId v = in(op, q);
-      const int64_t e = comp_off(v);
-      if (e < 0) continue;
-      bool seen = false;
-      for (int j = 0; j < k.n_fold; ++j) seen |= k.fold_comp[j] == e / 8;
-      if (seen) continue;
-      if (k.n_fold == 8) return false;
-      k.fold_cell[k.n_fold] = coff(v);
-      k.fold_comp[k.n_fold] = e / 8;
-      k.fold_len[k.n_fold] = L(v);
-      ++k.n_fold;
-    }
-    k.fold_direct = k.n_fold == 1 && site.opcode == OP_GATHER &&
-                    (site.variant == 5 || site.variant == 6) &&
-                    site.scratch_len == 0 && !site.may_throw &&
-                    !site.dyn_lengths && !site.stateful && !site.make_state;
+    // exec_kernel_fold's list.
+    k.n_fold =
+        collect_fold_cells(site.adjoint_mask, std::min<int>(op.law, op.n_in),
+                           k.fold, [&](int q, FoldCell& c) {
+                             const ValueId v = in(op, q);
+                             const int64_t e = comp_off(v);
+                             if (e < 0) return false;
+                             c = FoldCell{coff(v), e / 8, L(v)};
+                             return true;
+                           });
+    if (k.n_fold < 0) return false;
+    k.fold_direct = kernel_fold_direct_eligible(site, k.n_fold);
   }
   // The kernel reads its inputs in memory and writes its outputs there.
   flush();

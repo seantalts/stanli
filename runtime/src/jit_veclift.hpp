@@ -38,6 +38,8 @@
 #include <stanli/stanli_jit.h>
 #include <stanli/stanlir.hpp>
 
+#include "stanlir_kernel_exec.hpp"
+
 #if defined(STANLI_HAS_JIT) || defined(STANLI_HAS_WASM_JIT)
 #define STANLI_CPPJIT_FRONTEND 1
 #endif
@@ -127,7 +129,7 @@ struct KernelSlot {
   // scratch.
   int n_fold = 0;
   bool fold_direct = false;
-  int64_t fold_cell[8], fold_comp[8], fold_len[8];
+  FoldCell fold[kMaxFoldCells];
 };
 
 // The kernel calls of one function that use their own contexts. The entry

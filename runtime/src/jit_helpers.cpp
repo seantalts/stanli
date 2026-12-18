@@ -8,6 +8,7 @@
 #ifdef STANLI_CPPJIT_FRONTEND
 
 #include "stanlir_block_prog.hpp"
+#include "stanlir_kernel_exec.hpp"
 #include "stanlir_vm_vec.hpp"
 
 #include <stanli/kernel_call.hpp>
@@ -406,205 +407,10 @@ inline double* kin(IrFrame* f, const KernelSlot* s, int k) {
 }
 
 namespace {
-int32_t kernel_call(IrFrame* f, const KernelSlot* s) noexcept;
-
-// The interpreter's exec_kernel_fold: each listed cell takes the call's
-// terms in a buffer of -0.0 and folds them in afterwards.
-int32_t kernel_fold(IrFrame* f, const KernelSlot* s) noexcept {
-  const Module& m = *static_cast<const Module*>(f->module);
-  const KernelSite& site = m.sites[s->site];
-  double* adj = f->adj;
-  if (s->fold_direct) {
-    KernelCtx& ctx = f->ctxs[s->site];
-    double* vals = f->vals;
-    ctx.variant = site.variant;
-    ctx.idata = site.idata.empty() ? nullptr : site.idata.data();
-    ctx.n_idata = (int64_t)site.idata.size();
-    ctx.udata = site.udata.get();
-    ctx.eval_state = f->eval_state;
-    ctx.unit_seed = s->unit_seed;
-    ctx.state = nullptr;
-    ctx.dyn_lengths = 0;
-    ctx.dyn_extent_in = -1;
-    ctx.dyn_capacity = 0;
-    for (int k = 0; k < s->n; ++k) {
-      ctx.in[k] = Desc{kin(f, s, k), s->in_len[k]};
-      ctx.in_adj[k] =
-          Desc{s->in_adj[k] >= 0 ? adj + s->in_adj[k] : nullptr, s->in_len[k]};
-    }
-    ctx.n_in = s->n;
-    ctx.out = Desc{vals + s->out_off, s->out_len};
-    if (s->out_adj >= 0) {
-      ctx.out_adj_vec = Desc{adj + s->out_adj, s->out_adj_len};
-      ctx.out_adj = s->out_adj_len > 0 ? adj[s->out_adj] : 0.0;
-    } else {
-      ctx.out_adj_vec = Desc{nullptr, s->out_adj_len};
-      ctx.out_adj = 0.0;
-    }
-    ctx.out2 = Desc{nullptr, 0};
-    ctx.out2_adj = 0.0;
-    ctx.scratch = adj + s->fold_comp[0];
-    site.backward(ctx);
-    ctx.scratch = nullptr;
-    return 0;
-  }
-  int64_t total = 0;
-  for (int j = 0; j < s->n_fold; ++j) total += s->fold_len[j];
-  // A local buffer, as exec_kernel_fold has: the kernel may call back into
-  // h_kernel (an ODE or map_rect body), which needs its own.
-  double small[64];
-  std::unique_ptr<double[]> big;
-  double* keep = small;
-  if (total > 64) {
-    try {
-      big.reset(new double[(size_t)total]);
-    } catch (...) {
-      return store_exception(f);
-    }
-    keep = big.get();
-  }
-  for (int j = 0, at = 0; j < s->n_fold; at += (int)s->fold_len[j], ++j) {
-    double* cell = adj + s->fold_cell[j];
-    std::copy_n(cell, s->fold_len[j], keep + at);
-    std::fill_n(cell, s->fold_len[j], -0.0);
-  }
-  const int32_t rc = kernel_call(f, s);
-  for (int64_t j = 0, at = 0; j < s->n_fold; at += s->fold_len[j], ++j) {
-    double* cell = adj + s->fold_cell[j];
-    double* comp = adj + s->fold_comp[j];
-    for (int64_t i = 0; i < s->fold_len[j]; ++i) {
-      const double term = cell[i];
-      cell[i] = keep[at + i];
-      if (rc == 0) fold_add(cell[i], term, comp[i]);
-    }
-  }
-  return rc;
-}
-}  // namespace
-
-int32_t h_kernel(IrFrame* f, const KernelSlot* s) noexcept {
-  return s->n_fold > 0 ? kernel_fold(f, s) : kernel_call(f, s);
-}
-
-namespace {
-int32_t kernel_call(IrFrame* f, const KernelSlot* s) noexcept {
-  const Module& m = *static_cast<const Module*>(f->module);
-  const KernelSite& site = m.sites[s->site];
-  KernelCtx& ctx = f->ctxs[s->site];
-  double* vals = f->vals;
-  double* adj = f->adj;
-  ctx.variant = site.variant;
-  ctx.idata = site.idata.empty() ? nullptr : site.idata.data();
-  ctx.n_idata = (int64_t)site.idata.size();
-  ctx.udata = site.udata.get();
-  ctx.eval_state = f->eval_state;
-  ctx.unit_seed = s->unit_seed;
-  ctx.state = f->states ? f->states[s->site] : nullptr;
-  ctx.dyn_lengths = s->dyn_lengths;
-  ctx.dyn_extent_in = s->dyn_lengths ? s->dyn_extent_in : (int8_t)-1;
-  ctx.dyn_capacity = s->dyn_lengths ? s->dyn_capacity : 0;
-  TapeArena& tape = f->tape;
-  const KernelCall call = (KernelCall)s->call;
-  if (call == KernelCall::Forward || call == KernelCall::ForwardSaveScratch) {
-    for (int k = 0; k < s->n; ++k) ctx.in[k] = Desc{kin(f, s, k), s->in_len[k]};
-    ctx.n_in = s->n;
-    ctx.out = Desc{vals + s->out_off, s->out_len};
-    ctx.out2 = s->out2_off >= 0 ? Desc{vals + s->out2_off, s->out2_len}
-                                : Desc{nullptr, 0};
-    ctx.out_adj = 0.0;
-    ctx.out_adj_vec = Desc{nullptr, 0};
-    ctx.out2_adj = 0.0;
-    if (s->dyn_lengths) {
-      try {
-        apply_dynamic_length(ctx, true);
-      } catch (...) {
-        return store_exception(f);
-      }
-      std::fill(ctx.out.data + ctx.out.len, ctx.out.data + s->out_len, 0.0);
-    }
-    const int64_t len = s->scratch_len;
-    const int64_t saved_top = tape.f64_top;
-    int64_t pad = 0;
-    if (len > 0) {
-      const int64_t start = tape.f64_top;
-      pad = (kScratchAlignment - start % kScratchAlignment) % kScratchAlignment;
-      try {
-        tape.reserve_f64(start + pad + len + 1);
-      } catch (...) {
-        return store_exception(f);
-      }
-      ctx.scratch = tape.f64 + start + pad;
-    } else {
-      ctx.scratch = nullptr;
-    }
-    const int32_t status = stanli_ir_call(&ctx, site.forward, f);
-    if (status != 0) return status;
-    if (len > 0) {
-      if (call == KernelCall::ForwardSaveScratch) {
-        tape.f64[saved_top + pad + len] = (double)pad;
-        tape.f64_top = saved_top + pad + len + 1;
-      } else {
-        tape.f64_top = saved_top;
-      }
-    }
-    return 0;
-  }
-  for (int k = 0; k < s->n; ++k) {
-    ctx.in[k] = Desc{kin(f, s, k), s->in_len[k]};
-    ctx.in_adj[k] =
-        Desc{s->in_adj[k] >= 0 ? adj + s->in_adj[k] : nullptr, s->in_len[k]};
-  }
-  ctx.n_in = s->n;
-  ctx.out = Desc{vals + s->out_off, s->out_len};
-  if (s->out_adj >= 0) {
-    ctx.out_adj_vec = Desc{adj + s->out_adj, s->out_adj_len};
-    ctx.out_adj = s->out_adj_len > 0 ? adj[s->out_adj] : 0.0;
-  } else {
-    ctx.out_adj_vec = Desc{nullptr, s->out_adj_len};
-    ctx.out_adj = 0.0;
-  }
-  if (s->out2_off >= 0) {
-    ctx.out2 = Desc{vals + s->out2_off, s->out2_len};
-    ctx.out2_adj = s->out2_adj >= 0 ? adj[s->out2_adj] : 0.0;
-  } else {
-    ctx.out2 = Desc{nullptr, 0};
-    ctx.out2_adj = 0.0;
-  }
-  if (s->dyn_lengths) {
-    try {
-      apply_dynamic_length(ctx, false);
-    } catch (...) {
-      return store_exception(f);
-    }
-  }
-  const int64_t len = s->scratch_len;
-  if (len > 0) {
-    int64_t& pos =
-        call == KernelCall::BackwardRead ? tape.f64_cursor : tape.f64_top;
-    if (pos < len + 1) {
-      try {
-        throw std::logic_error("StanLIR: scratch underflow");
-      } catch (...) {
-        return store_exception(f);
-      }
-    }
-    const int64_t pad = (int64_t)tape.f64[pos - 1];
-    ctx.scratch = tape.f64 + (pos - 1 - len);
-    pos -= len + 1 + pad;
-  } else {
-    ctx.scratch = nullptr;
-  }
-  return stanli_ir_call(&ctx, site.backward, f);
-}
-}  // namespace
-
-// A fast-path call (lower_kernel) at a site with run-time lengths and no
-// scratch: the op's own context, which h_fill_ctxs filled, with the views
-// that the last call narrowed set back to their full length, then narrowed
-// to this call's extent as kernel_call does.
-int32_t h_kernel_dyn(IrFrame* f, const KernelSlot* s, const void* fn) noexcept {
-  KernelCtx& ctx = f->ctxs[s->ctx];
-  const bool backward = s->call >= (uint8_t)KernelCall::BackwardPop;
+// The views of the call's context, as the interpreter's bind_kernel_views
+// sets them; a forward call has no adjoints.
+void bind_views(IrFrame* f, const KernelSlot* s, KernelCtx& ctx,
+                bool backward) {
   double* adj = f->adj;
   for (int k = 0; k < s->n; ++k) {
     ctx.in[k] = Desc{kin(f, s, k), s->in_len[k]};
@@ -614,11 +420,98 @@ int32_t h_kernel_dyn(IrFrame* f, const KernelSlot* s, const void* fn) noexcept {
                         : Desc{nullptr, 0};
   }
   ctx.n_in = s->n;
-  ctx.out.len = s->out_len;
+  ctx.out = Desc{f->vals + s->out_off, s->out_len};
+  ctx.out2 = s->out2_off >= 0 ? Desc{f->vals + s->out2_off, s->out2_len}
+                              : Desc{nullptr, 0};
   ctx.out_adj_vec =
       backward
           ? Desc{s->out_adj >= 0 ? adj + s->out_adj : nullptr, s->out_adj_len}
           : Desc{nullptr, 0};
+}
+
+// The output seeds of a backward call.
+void bind_seeds(IrFrame* f, const KernelSlot* s, KernelCtx& ctx) {
+  ctx.out_adj =
+      s->out_adj >= 0 && s->out_adj_len > 0 ? f->adj[s->out_adj] : 0.0;
+  ctx.out2_adj =
+      s->out2_off >= 0 && s->out2_adj >= 0 ? f->adj[s->out2_adj] : 0.0;
+}
+
+int32_t kernel_call(IrFrame* f, const KernelSlot* s) noexcept {
+  try {
+    const Module& m = *static_cast<const Module*>(f->module);
+    const KernelSite& site = m.sites[s->site];
+    KernelCtx& ctx = f->ctxs[s->site];
+    init_kernel_ctx_meta(ctx, site, s->unit_seed, f->eval_state,
+                         f->states ? f->states[s->site] : nullptr);
+    TapeArena& tape = f->tape;
+    const KernelCall call = (KernelCall)s->call;
+    const bool backward =
+        call != KernelCall::Forward && call != KernelCall::ForwardSaveScratch;
+    bind_views(f, s, ctx, backward);
+    const int64_t len = s->scratch_len;
+    if (backward) {
+      bind_seeds(f, s, ctx);
+      if (s->dyn_lengths) apply_dynamic_length(ctx, false);
+      ctx.scratch = len > 0 ? tape_pop_scratch(tape, len,
+                                               call == KernelCall::BackwardRead)
+                            : nullptr;
+      return stanli_ir_call(&ctx, site.backward, f);
+    }
+    ctx.out_adj = 0.0;
+    ctx.out2_adj = 0.0;
+    if (s->dyn_lengths) {
+      apply_dynamic_length(ctx, true);
+      std::fill(ctx.out.data + ctx.out.len, ctx.out.data + s->out_len, 0.0);
+    }
+    const int64_t saved_top = tape.f64_top;
+    int64_t pad = 0;
+    ctx.scratch = tape_alloc_scratch(tape, len, pad);
+    const int32_t status = stanli_ir_call(&ctx, site.forward, f);
+    if (status != 0) return status;
+    tape_commit_scratch(tape, saved_top, len, pad,
+                        call == KernelCall::ForwardSaveScratch);
+    return 0;
+  } catch (...) {
+    return store_exception(f);
+  }
+}
+
+// The interpreter's exec_kernel_fold.
+int32_t kernel_fold(IrFrame* f, const KernelSlot* s) noexcept {
+  try {
+    if (s->fold_direct) {
+      const Module& m = *static_cast<const Module*>(f->module);
+      const KernelSite& site = m.sites[s->site];
+      KernelCtx& ctx = f->ctxs[s->site];
+      init_kernel_ctx_meta(ctx, site, s->unit_seed, f->eval_state, nullptr);
+      bind_views(f, s, ctx, true);
+      bind_seeds(f, s, ctx);
+      ctx.scratch = f->adj + s->fold[0].comp;
+      site.backward(ctx);
+      ctx.scratch = nullptr;
+      return 0;
+    }
+    return run_kernel_fold_cells(f->adj, s->fold, s->n_fold,
+                                 [&] { return kernel_call(f, s); });
+  } catch (...) {
+    return store_exception(f);
+  }
+}
+}  // namespace
+
+int32_t h_kernel(IrFrame* f, const KernelSlot* s) noexcept {
+  return s->n_fold > 0 ? kernel_fold(f, s) : kernel_call(f, s);
+}
+
+// A fast-path call (lower_kernel) at a site with run-time lengths and no
+// scratch: the op's own context, which h_fill_ctxs filled, with the views
+// that the last call narrowed set back to their full length, then narrowed
+// to this call's extent as kernel_call does.
+int32_t h_kernel_dyn(IrFrame* f, const KernelSlot* s, const void* fn) noexcept {
+  KernelCtx& ctx = f->ctxs[s->ctx];
+  const bool backward = s->call >= (uint8_t)KernelCall::BackwardPop;
+  bind_views(f, s, ctx, backward);
   ctx.dyn_lengths = s->dyn_lengths;
   ctx.dyn_extent_in = s->dyn_extent_in;
   ctx.dyn_capacity = s->dyn_capacity;
@@ -645,43 +538,14 @@ int32_t h_fill_ctxs(IrFrame* f, const CtxFill* c) noexcept {
     }
   }
   const Module& m = *static_cast<const Module*>(f->module);
-  double* vals = f->vals;
-  double* adj = f->adj;
   for (const KernelSlot* s : c->ops) {
-    const KernelSite& site = m.sites[s->site];
     KernelCtx& ctx = f->ctxs[s->ctx];
-    ctx.variant = s->variant;
-    ctx.idata = site.idata.empty() ? nullptr : site.idata.data();
-    ctx.n_idata = (int64_t)site.idata.size();
-    ctx.udata = site.udata.get();
-    ctx.eval_state = f->eval_state;
-    ctx.unit_seed = s->unit_seed;
-    ctx.state = f->states ? f->states[s->site] : nullptr;
-    // h_kernel_dyn sets these on each call too; a ranged call that
-    // jit_veclift_ops.cpp makes inline reads them from here.
-    ctx.dyn_lengths = s->dyn_lengths;
-    ctx.dyn_extent_in = s->dyn_extent_in;
-    ctx.dyn_capacity = s->dyn_capacity;
+    init_kernel_ctx_meta(ctx, m.sites[s->site], s->unit_seed, f->eval_state,
+                         f->states ? f->states[s->site] : nullptr);
     ctx.scratch = nullptr;
     ctx.out_adj = 0.0;
     ctx.out2_adj = 0.0;
-    const bool backward = s->call >= (uint8_t)KernelCall::BackwardPop;
-    for (int k = 0; k < s->n; ++k) {
-      ctx.in[k] = Desc{kin(f, s, k), s->in_len[k]};
-      ctx.in_adj[k] =
-          backward ? Desc{s->in_adj[k] >= 0 ? adj + s->in_adj[k] : nullptr,
-                          s->in_len[k]}
-                   : Desc{nullptr, 0};
-    }
-    ctx.n_in = s->n;
-    ctx.out = Desc{vals + s->out_off, s->out_len};
-    ctx.out2 = s->out2_off >= 0 ? Desc{vals + s->out2_off, s->out2_len}
-                                : Desc{nullptr, 0};
-    if (!backward)
-      ctx.out_adj_vec = Desc{nullptr, 0};
-    else
-      ctx.out_adj_vec =
-          Desc{s->out_adj >= 0 ? adj + s->out_adj : nullptr, s->out_adj_len};
+    bind_views(f, s, ctx, s->call >= (uint8_t)KernelCall::BackwardPop);
   }
   if (c->fn < 64) f->ctx_bound |= uint64_t{1} << c->fn;
   return 0;
