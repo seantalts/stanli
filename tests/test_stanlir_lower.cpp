@@ -4053,6 +4053,207 @@ void test_model_loop_snapshot_unroll() {
   }
 }
 
+// A rolled loop of discrete densities whose outcomes are data (y[i]) keeps
+// the loop: lowering passes the outcomes as runtime values
+// (OP_RUNTIME_INT_DENSITY), and vectorize_loops packs the trips' outcomes
+// into the idata of one vector call, as pass_reroll_densities did for the
+// unrolled copies. When only the outcome varies by trip, each distinct
+// outcome takes one scalar call, which the target adds times its count.
+void test_model_rolled_discrete_outcomes() {
+  constexpr int N = 5;
+  const UnsizedView kIntArr{1, UnsizedLeaf::Int};
+  const std::vector<long> y01{1, 0, 0, 1, 1}, yb{2, 0, 3, 1, 4},
+      trials{3, 2, 5, 1, 4}, yo{1, 3, 1, 2, 3};
+  const std::vector<double> xs{0.3, -1.2, 0.8, 0.1, -0.4}, cuts{-0.5, 0.7};
+  const double a = 0.25;
+  auto at_i = [&](const char* name, UnsizedView t, bool data) {
+    return index(var(name, t, data), {single(var("i", kInt))},
+                 t.leaf == UnsizedLeaf::Int ? kInt : kReal);
+  };
+  struct Case {
+    std::string name;
+    Expr call;
+    uint16_t opcode;
+    // The vector call's idata, or empty for the repeated-outcome case.
+    std::vector<int32_t> idata;
+    int scalar_calls;
+    double want_lp;
+  };
+  std::vector<Case> cases;
+  {
+    Expr call = fun(
+        "bernoulli_logit_lpmf",
+        {at_i("y01", kIntArr, true), add(var("a"), at_i("x", kVec, false))});
+    call.fn_suffix = mir::FnSuffix::Lpmf;
+    double lp = 0;
+    for (int i = 0; i < N; ++i)
+      lp += stan::math::bernoulli_logit_lpmf((int)y01[i], a + xs[i]);
+    cases.push_back({"bernoulli_logit",
+                     call,
+                     OP_BERNOULLI_LOGIT_LPMF,
+                     {1, 0, 0, 1, 1},
+                     0,
+                     lp});
+  }
+  {
+    Expr call = fun("binomial_logit_lpmf",
+                    {at_i("yb", kIntArr, true), at_i("trials", kIntArr, true),
+                     at_i("x", kVec, false)});
+    call.fn_suffix = mir::FnSuffix::Lpmf;
+    double lp = 0;
+    for (int i = 0; i < N; ++i)
+      lp += stan::math::binomial_logit_lpmf((int)yb[i], (int)trials[i], xs[i]);
+    cases.push_back({"binomial_logit",
+                     call,
+                     OP_BINOMIAL_LOGIT_LPMF,
+                     {N, 2, 0, 3, 1, 4, N, 3, 2, 5, 1, 4, 0},
+                     0,
+                     lp});
+  }
+  {
+    Expr call = fun("ordered_logistic_lpmf",
+                    {at_i("yo", kIntArr, true), var("a"), var("c", kVec)});
+    call.fn_suffix = mir::FnSuffix::Lpmf;
+    Eigen::VectorXd c(2);
+    c << cuts[0], cuts[1];
+    double lp = 0;
+    for (int i = 0; i < N; ++i)
+      lp += stan::math::ordered_logistic_lpmf((int)yo[i], a, c);
+    cases.push_back(
+        {"ordered_logistic", call, OP_ORDERED_LOGISTIC_LPMF, {}, 3, lp});
+  }
+  for (const Case& cv : cases) {
+    const std::string what = "rolled discrete outcomes " + cv.name;
+    std::vector<Stmt> body = {
+        for_("i", lit_int(1), lit_int(N), {target(cv.call)})};
+    MirIslandOptions o;
+    o.bind_extern = [](const std::string& name, OuterValue* ov) {
+      if (name == "a") {
+        *ov = scalar_in();
+        return true;
+      }
+      if (name == "x") {
+        *ov = vector_in(N);
+        return true;
+      }
+      if (name == "c") {
+        *ov = vector_in(2);
+        return true;
+      }
+      return false;
+    };
+    o.extern_ints = [&](const Expr& e, std::vector<long>* vals,
+                        std::vector<int64_t>* dims) {
+      if (e.kind != Expr::Var) return false;
+      const std::map<std::string, const std::vector<long>*> ints = {
+          {"y01", &y01}, {"yb", &yb}, {"trials", &trials}, {"yo", &yo}};
+      const auto it = ints.find(e.name);
+      if (it == ints.end()) return false;
+      *vals = *it->second;
+      *dims = {N};
+      return true;
+    };
+    ModelPasses passes;
+    passes.enabled = true;
+    passes.vectorize_for_interp = true;
+    int lowered_runtime = 0, vectorized_runtime = -1, vector_calls = 0,
+        scalar_calls = 0;
+    passes.after_stage = [&](const char* name, const Module& m, uint32_t fn) {
+      const std::string stage = name;
+      if (stage != "lower" && stage != "vectorize_for_interp") return;
+      std::vector<ir::Op> calls;
+      const std::function<void(RegionId)> walk = [&](RegionId r) {
+        for (OpId oi : m.region(r).ops) {
+          const ir::Op op = m.op(oi);
+          if (op.kind == OpKind::CallKernel) calls.push_back(op);
+          for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+        }
+      };
+      walk(m.functions[fn].body);
+      int runtime = 0;
+      for (const ir::Op& op : calls) {
+        const KernelSite& site = m.sites[op.aux];
+        runtime += site.opcode == OP_RUNTIME_INT_DENSITY;
+        if (stage != "vectorize_for_interp" || site.opcode != cv.opcode)
+          continue;
+        if (!cv.idata.empty() &&
+            std::vector<int32_t>(site.idata.begin(), site.idata.end()) ==
+                cv.idata)
+          ++vector_calls;
+        if (site.in_len[0] == 1) ++scalar_calls;
+      }
+      (stage == "lower" ? lowered_runtime : vectorized_runtime) = runtime;
+    };
+    Island is;
+    is.res = lower_mir_model(body, o, passes);
+    is.values = {{"a", {a}}, {"x", xs}, {"c", cuts}};
+    if (!lowered(what, is)) continue;
+    expect_true(what + ": the loop stays rolled", lowered_runtime >= 1);
+    expect_eq(what + ": no runtime outcome after vectorizing",
+              vectorized_runtime, 0);
+    if (cv.idata.empty())
+      expect_eq(what + ": one call per distinct outcome", scalar_calls,
+                cv.scalar_calls);
+    else
+      expect_true(what + ": one vector call", vector_calls >= 1);
+    const Run r = run(is, is.inputs(), {});
+    close(what + " lp", r.lp, cv.want_lp, 1e-12);
+    check_fd(what, is, is.inputs(), {});
+  }
+  // A body that branches on the outcome unrolls, so that each copy folds
+  // its branch: no runtime outcome reaches the lowered program.
+  {
+    const std::string what = "rolled discrete outcomes branch";
+    Expr call = fun("bernoulli_logit_lpmf",
+                    {at_i("y01", kIntArr, true), at_i("x", kVec, false)});
+    call.fn_suffix = mir::FnSuffix::Lpmf;
+    std::vector<Stmt> body = {
+        for_("i", lit_int(1), lit_int(N),
+             {if_(cmp("Equals__", at_i("y01", kIntArr, true), lit_int(1)),
+                  {target(call)})})};
+    MirIslandOptions o;
+    o.bind_extern = [](const std::string& name, OuterValue* ov) {
+      if (name != "x") return false;
+      *ov = vector_in(N);
+      return true;
+    };
+    o.extern_ints = [&](const Expr& e, std::vector<long>* vals,
+                        std::vector<int64_t>* dims) {
+      if (e.kind != Expr::Var || e.name != "y01") return false;
+      *vals = y01;
+      *dims = {N};
+      return true;
+    };
+    ModelPasses passes;
+    passes.enabled = true;
+    passes.vectorize_for_interp = true;
+    int runtime = -1;
+    passes.after_stage = [&](const char* name, const Module& m, uint32_t fn) {
+      if (std::string(name) != "lower") return;
+      runtime = 0;
+      const std::function<void(RegionId)> walk = [&](RegionId r) {
+        for (OpId oi : m.region(r).ops) {
+          const ir::Op op = m.op(oi);
+          runtime += op.kind == OpKind::CallKernel &&
+                     m.sites[op.aux].opcode == OP_RUNTIME_INT_DENSITY;
+          for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+        }
+      };
+      walk(m.functions[fn].body);
+    };
+    Island is;
+    is.res = lower_mir_model(body, o, passes);
+    is.values = {{"x", xs}};
+    if (lowered(what, is)) {
+      expect_eq(what + ": the loop unrolls", runtime, 0);
+      double lp = 0;
+      for (int i = 0; i < N; ++i)
+        if (y01[i] == 1) lp += stan::math::bernoulli_logit_lpmf(1, xs[i]);
+      close(what + " lp", run(is, is.inputs(), {}).lp, lp, 1e-12);
+    }
+  }
+}
+
 void test_post_stdlib_target_fold() {
   // Lower a counted loop calling normal_lpdf(1.0 / i | mu, 1.3) with
   // vectorize_for_interp = false so the scalar density stays in the loop until
@@ -4478,6 +4679,7 @@ int main() {
       {"loops", test_loops},
       {"model_loop_refusal", test_model_loop_refusal},
       {"model_loop_snapshot_unroll", test_model_loop_snapshot_unroll},
+      {"model_rolled_discrete_outcomes", test_model_rolled_discrete_outcomes},
       {"model_loop_refusal_no_tls", test_model_loop_refusal_no_tls},
       {"break_continue", test_break_continue},
       {"function_return", test_function_return},

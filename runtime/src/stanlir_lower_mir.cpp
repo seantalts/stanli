@@ -118,14 +118,20 @@ constexpr int64_t kUnrollMax = 256;
 // or a static index) is lowered again with loops unrolled up to this many
 // trips, as the register programs that preceded StanLIR did.
 constexpr int64_t kUnrollRetryMax = 1 << 16;
-// A rolled loop whose trips carry state from one to the next (carries_state)
-// keeps a density call with an integer outcome that only the trip knows,
-// such as y[i] (runtime_outcome_density), when unrolling it would copy at
-// least this many MIR nodes (trips times the body's nodes). Such a loop's
-// density terms read the carried state, so no pass can make them one vector
-// call, and the unrolled copies would cost preparation time and code size
-// without a later gain. A shorter loop unrolls, which lets its outcomes stay
-// compile-time constants.
+// A rolled loop keeps a density call with an integer outcome that only the
+// trip knows, such as y[i] (runtime_outcome_density), in two cases. The
+// first is a loop that no other loop encloses, whose body and the user
+// functions that it calls do not branch (branches): vectorize_loops then
+// packs the trips' outcomes into one vector call's idata, as
+// pass_reroll_densities does for the copies of an unrolled loop, without
+// making the copies. The second is a loop whose trips carry state from one
+// to the next (carries_state), when unrolling it would copy at least this
+// many MIR nodes (trips times the body's nodes): its density terms read the
+// carried state, so no pass can make them one vector call, and the copies
+// would cost preparation time and code size without a later gain. Any other
+// loop unrolls, which makes its outcomes compile-time constants: a branch
+// on an outcome (a hurdle model's y[i] == 0) then folds away, and equal
+// terms merge.
 constexpr int64_t kRolledOutcomeMin = int64_t(1) << 14;
 // A loop whose body may break or return under runtime control unrolls only
 // this far: every copy nests inside an If on the flags.
@@ -572,6 +578,40 @@ bool has_while(const mir::Expr& e, const FunMap* funs,
   }
   for (const mir::Expr& a : e.args)
     if (has_while(a, funs, seen)) return true;
+  return false;
+}
+
+// Whether a statement, or a user function that it calls, branches: an If,
+// a loop, a jump or a conditional expression. An unrolled copy of such a
+// statement folds the branches that its known integers decide.
+bool branches(const mir::Expr& e, const FunMap* funs,
+              std::set<std::string>* seen);
+bool branches(const mir::Stmt& s, const FunMap* funs,
+              std::set<std::string>* seen) {
+  if (s.kind == mir::Stmt::For || s.kind == mir::Stmt::IfElse ||
+      s.kind == mir::Stmt::While || s.kind == mir::Stmt::Break ||
+      s.kind == mir::Stmt::Continue)
+    return true;
+  bool found = false;
+  mir::for_each_expr(
+      s, [&](const mir::Expr& e) { found = found || branches(e, funs, seen); });
+  for (const mir::Stmt& child : s.body)
+    found = found || branches(child, funs, seen);
+  return found;
+}
+bool branches(const mir::Expr& e, const FunMap* funs,
+              std::set<std::string>* seen) {
+  if (e.kind == mir::Expr::TernaryIf) return true;
+  if (e.kind == mir::Expr::FunApp && e.fn_lib == mir::Expr::Lib::UserDefined &&
+      funs) {
+    const std::string key = mir::function_key(e);
+    const auto f = funs->find(key);
+    if (f != funs->end() && seen->insert(key).second)
+      for (const mir::Stmt& st : f->second->body)
+        if (branches(st, funs, seen)) return true;
+  }
+  for (const mir::Expr& a : e.args)
+    if (branches(a, funs, seen)) return true;
   return false;
 }
 
@@ -2316,9 +2356,19 @@ void Lowerer::for_stmt(const mir::Stmt& s) {
         std::max<int64_t>(0, (int64_t)hi.kv[0] - (int64_t)lo.kv[0] + 1);
     std::set<std::string> seen_while;
     const bool body_while = has_while(body, funs_, &seen_while);
+    // No loop, rolled or unrolled, encloses this one: each unrolled copy
+    // of an outer loop would vectorize its own short loop, where unrolling
+    // both lets pass_reroll_densities make one call of all their trips.
+    bool outermost = true;
+    for (size_t k = 0; k + 1 < stmt_stack_.size(); ++k)
+      outermost = outermost && stmt_stack_[k].stmt->kind != mir::Stmt::For &&
+                  stmt_stack_[k].stmt->kind != mir::Stmt::While;
+    std::set<std::string> seen_branch;
+    const bool straight =
+        outermost && !exits && !branches(body, funs_, &seen_branch);
     outcomes_for_self =
         !opts.in_write_array &&
-        (body_while ||
+        (straight || body_while ||
          (carries_state(s) && trips * mir_nodes(s) >= kRolledOutcomeMin));
   }
   while (true) {
