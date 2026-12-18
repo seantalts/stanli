@@ -8,7 +8,19 @@
 "use strict";
 importScripts("stanli.js");
 
-const ready = createStanli();
+// The runtime starts loading as soon as the worker does, so that it loads
+// while the first request compiles. A failed load is forgotten once it has
+// rejected, and the next request that needs the runtime tries again.
+let ready = null;
+function runtime() {
+  if (!ready) {
+    const p = createStanli();
+    ready = p;
+    p.catch(() => { if (ready === p) ready = null; });
+  }
+  return ready;
+}
+runtime();
 
 // The shortest interval between two ordinary live sampler messages. The
 // first transition and the last transition of each phase are always
@@ -24,6 +36,30 @@ const LIVE_MS = 100;
 // between two messages. A row wider than LIVE_VALUES goes out alone.
 const LIVE_ROWS = 20;
 const LIVE_VALUES = 65536;
+
+// A WASM allocation of `bytes` bytes. wasm32 malloc takes a 32-bit size,
+// so a larger request would wrap around to a small block; such a request
+// throws before malloc is called. A null result for a nonzero size is out of
+// memory.
+function wasmAlloc(M, bytes) {
+  if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > 0xffffffff)
+    throw new RangeError("cannot allocate " + bytes +
+                         " bytes in 32-bit WASM memory");
+  const ptr = M._malloc(bytes);
+  if (!ptr && bytes > 0)
+    throw new Error("out of memory: could not allocate " + bytes +
+                    " bytes of WASM memory");
+  return ptr;
+}
+
+// A new NUL-terminated UTF-8 copy of `s` in WASM memory.
+function wasmString(M, s) {
+  const ptr = M.stringToNewUTF8(s);
+  if (!ptr)
+    throw new Error("out of memory: could not copy a string of " + s.length +
+                    " characters into WASM memory");
+  return ptr;
+}
 
 // The stanli compiler (stanc3 plus the portable-MIR encoder) loads only when
 // a request arrives with Stan source. Apps that ship a fixed model compile it
@@ -48,8 +84,8 @@ function compileMir(code) {
 function diagnose(M, req) {
   const allocations = [];
   const alloc = (bytes) => {
-    const ptr = M._malloc(bytes);
-    allocations.push(ptr);
+    const ptr = wasmAlloc(M, bytes);
+    if (ptr) allocations.push(ptr);
     return ptr;
   };
   try {
@@ -59,7 +95,7 @@ function diagnose(M, req) {
     const statsPtr = alloc(8 * chains.length * samples * 7);
     const namesPtr = alloc(4 * nCols);
     const namePtrs = names.map((name) => {
-      const ptr = M.stringToNewUTF8(name);
+      const ptr = wasmString(M, name);
       allocations.push(ptr);
       return ptr;
     });
@@ -110,7 +146,7 @@ function diagnose(M, req) {
 // call and left unasked-for here: k-hat, the one thing the page shows
 // them for, already comes back computed.
 function runPathfinder(M, model, req, numDraws, drawsPtr, errPtr, errLen) {
-  const sumPtr = M._malloc(8 * 4);
+  const sumPtr = wasmAlloc(M, 8 * 4);
   const path = [];
   let cbPtr = 0;
   try {
@@ -182,8 +218,8 @@ function sampleNuts(M, model, req, warmup, samples, initPtr, width, live,
                     errPtr, errLen) {
   const allocations = [];
   const alloc = (bytes) => {
-    const ptr = M._malloc(bytes);
-    allocations.push(ptr);
+    const ptr = wasmAlloc(M, bytes);
+    if (ptr) allocations.push(ptr);
     return ptr;
   };
   let cbPtr = 0;
@@ -245,7 +281,7 @@ onmessage = async (e) => {
       // runtime and, when asked, parse the 3.0 MB compiler. Sent by the
       // page at idle so the first Run pays neither load.
       if (req.stanc) ensureStanc();
-      await ready;
+      await runtime();
       postMessage({ done: { warmed: true,
                             stanc: typeof globalThis.stanli_compile === "function",
                             ms: { preload: performance.now() - t0 } } });
@@ -261,7 +297,7 @@ onmessage = async (e) => {
                             ms: { stanc: performance.now() - t0 } } });
       return;
     }
-    const M = await ready;
+    const M = await runtime();
     if (req.cmd === "diagnose") {
       postMessage({ done: diagnose(M, req) });
       return;
@@ -282,12 +318,12 @@ onmessage = async (e) => {
     let optsPtr = 0;
     try {
       const mo = structLayout(M, "stanli_model_opts");
-      mirPtr = M.stringToNewUTF8(mir);
-      dataPtr = M.stringToNewUTF8(req.dataJson || "{}");
-      errPtr = M._malloc(errLen);
+      mirPtr = wasmString(M, mir);
+      dataPtr = wasmString(M, req.dataJson || "{}");
+      errPtr = wasmAlloc(M, errLen);
       // The construction seed CmdStan would use: transformed data draws
       // from it once, at build time, so every chain of this run shares them.
-      optsPtr = M._malloc(mo.size);
+      optsPtr = wasmAlloc(M, mo.size);
       M._stanli_model_opts_init(optsPtr);
       new Uint32Array(M.HEAPF64.buffer, optsPtr + mo.fields.seed, 1)[0] =
           (req.seed ?? 1) >>> 0;
@@ -376,22 +412,31 @@ onmessage = async (e) => {
         // These two return unconstrained draws; their rows are written after.
         // WALNUTS's tunable is the max Hamiltonian error per macro step, and 0
         // asks the runtime for its default.
-        const drawsPtr = M._malloc(8 * samples * n);
+        const drawsPtr = wasmAlloc(M, 8 * samples * n);
         let cbPtr = 0;
         let rowPtr = 0;
+        // The draw whose constrain call failed in the live callback. The
+        // callback runs inside the sampler's WASM frames, so it records the
+        // failure and the error is raised once the sampler has returned.
+        let badDraw = -1;
         try {
           if (pathfinder) {
             pf = runPathfinder(M, model, req, samples, drawsPtr, errPtr, errLen);
           } else {
             if (live) {
-              rowPtr = M._malloc(8 * nCon);
+              rowPtr = wasmAlloc(M, 8 * nCon);
               // When the model has no write_array, the live callback already
               // constrains every output column; record `rows` once instead of
               // calling _stanli_constrain a second time after sampling.
               if (!useWa) rows = new Float64Array(nCon * samples);
               cbPtr = M.addFunction((i, wu) => {
                 if (wu) return live.onWarmup(i);
-                M._stanli_constrain(model, drawsPtr + 8 * i * n, rowPtr);
+                if (badDraw >= 0) return;
+                if (M._stanli_constrain(model, drawsPtr + 8 * i * n,
+                                        rowPtr) !== 0) {
+                  badDraw = i;
+                  return;
+                }
                 if (!useWa)
                   rows.set(M.HEAPF64.subarray(rowPtr / 8, rowPtr / 8 + nCon),
                            i * nCon);
@@ -402,17 +447,20 @@ onmessage = async (e) => {
                 model, req.seed >>> 0, warmup, samples, +req.maxError || 0,
                 drawsPtr, cbPtr, 0, errPtr, errLen);
             if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
+            if (badDraw >= 0)
+              throw new Error("constrain failed on draw " + badDraw);
           }
           if (!rows) {
             rows = new Float64Array(nCon * samples);
-            if (!rowPtr) rowPtr = M._malloc(8 * nCon);
+            if (!rowPtr) rowPtr = wasmAlloc(M, 8 * nCon);
             if (useWa) M._stanli_wa_seed_chain(model, req.seed >>> 0, 1);
             for (let s = 0; s < samples; ++s) {
               if (useWa) {
                 if (M._stanli_wa_row(model, drawsPtr + 8 * s * n, rowPtr) !== 0)
                   throw new Error("write_array failed on draw " + s);
-              } else {
-                M._stanli_constrain(model, drawsPtr + 8 * s * n, rowPtr);
+              } else if (M._stanli_constrain(model, drawsPtr + 8 * s * n,
+                                             rowPtr) !== 0) {
+                throw new Error("constrain failed on draw " + s);
               }
               rows.set(M.HEAPF64.subarray(rowPtr / 8, rowPtr / 8 + nCon),
                        s * nCon);
@@ -421,10 +469,10 @@ onmessage = async (e) => {
         } finally {
           if (rowPtr) M._free(rowPtr);
           if (cbPtr) M.removeFunction(cbPtr);
-          M._free(drawsPtr);
+          if (drawsPtr) M._free(drawsPtr);
         }
       } else {
-        const initPtr = req.pathfinderInit ? M._malloc(8 * n) : 0;
+        const initPtr = req.pathfinderInit ? wasmAlloc(M, 8 * n) : 0;
         try {
           if (req.pathfinderInit) {
             say("Pathfinder initialization: fitting approximation");
@@ -471,6 +519,9 @@ onmessage = async (e) => {
       if (errPtr) M._free(errPtr);
     }
   } catch (err) {
-    postMessage({ error: String(err && err.message || err) });
+    // `stanc` tells the page whether this worker has the compiler, so a
+    // compiler that failed to load is loaded again by the next request.
+    postMessage({ error: String(err && err.message || err),
+                  stanc: typeof globalThis.stanli_compile === "function" });
   }
 };

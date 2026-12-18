@@ -327,10 +327,13 @@ compile_stan_mir <- function(code, include_paths = NULL, file = NULL,
                                                            file)) {
   force(paths)
   load_runtime()
-  with_commit_note(if (.Call("stanli_r_has_embedded_stanc"))
+  with_commit_note(if (has_embedded_stanc())
     embedded_mir(code, paths, file, model_only = model_only) else
-    stanc_mir(code, include_paths = paths, file = file))
+    stanc_mir(code, include_paths = paths, file = file,
+              model_only = model_only))
 }
+
+has_embedded_stanc <- function() .Call("stanli_r_has_embedded_stanc")
 
 embedded_mir <- function(code, paths, file, model_only = FALSE) {
   mir <- .Call("stanli_r_stan_to_mir", code, paths, file, model_only)
@@ -445,6 +448,30 @@ variable_columns <- function(variables) {
 column_variables <- function(variables) {
   rep(names(variables), vapply(variables, function(d) as.integer(prod(d)),
                                integer(1)))
+}
+
+# How a fit's columns map to the model's variables: `col_vars` names the
+# variable of each column, and `variables` keeps the variables that have
+# columns. When a variable has only some of its columns, as after a filtered
+# read of CSV output, `rebuild` makes the layout again from the column names
+# themselves, and col_vars then follows that layout. Without `rebuild`,
+# col_vars always names the model's variables (NA for a column the model does
+# not have), as extract() and summary() need for element subsets.
+fit_column_variables <- function(variables, columns, rebuild = TRUE) {
+  all_col_vars <- as.character(column_variables(variables))
+  all_cols <- as.character(variable_columns(variables))
+  if (identical(columns, all_cols))
+    return(list(variables = variables, col_vars = all_col_vars))
+  col_vars <- all_col_vars[match(columns, all_cols)]
+  present <- unique(col_vars[!is.na(col_vars)])
+  whole <- !anyNA(col_vars) && all(vapply(present, function(v)
+    identical(columns[col_vars == v], all_cols[all_col_vars == v]),
+    logical(1)))
+  if (whole || !rebuild)
+    return(list(variables = variables[present], col_vars = col_vars))
+  variables <- stanfit_column_layout(columns)$dimensions
+  list(variables = variables,
+       col_vars = as.character(column_variables(variables)))
 }
 
 # The runtime gives each slot of a tuple as a variable (`tp:2`, `g.1:1`);
@@ -1054,11 +1081,15 @@ nuts_arrays <- function(res, columns) {
                      n_max_treedepth = res$n_max_treedepth))
 }
 
-# `a` with the draws of `b` after it, chain by chain.
+# `a` with the draws of `b` after it, chain by chain. A NULL `a` is no draws.
+# The result keeps the chain and variable names of `a`, not its draw names.
 append_draws <- function(a, b) {
+  if (is.null(a)) return(b)
   na <- dim(a)[1L]
+  names <- dimnames(a)
+  if (!is.null(names)) names[1L] <- list(NULL)
   out <- array(0, dim = c(na + dim(b)[1L], dim(a)[2L], dim(a)[3L]),
-               dimnames = dimnames(a))
+               dimnames = names)
   out[seq_len(na), , ] <- a
   out[na + seq_len(dim(b)[1L]), , ] <- b
   out
@@ -1162,6 +1193,11 @@ sample_more <- function(fit, samples = 1000, refresh = 100,
   out$samples <- as.integer(fit$samples + samples)
   out$model <- model
   out$resume <- res$resume
+  # A fit from as_rfit() carries permutations of its old draw count; make
+  # them those of one run with all the draws.
+  if (!is.null(out$rfit_permutation))
+    out$rfit_permutation <- fit_permutations(out$seed, dim(out$draws)[2L],
+                                             length(post_warmup_rows(out)))
   out
 }
 

@@ -20,6 +20,17 @@ apply_whitening <- function(ptr, w) {
         w$values, low$c, low$b, low$w)
 }
 
+# log|dq/dz| of a whitening w, which a whitened model's log density drops:
+# q = q_hat + P' L^-T C^-T z, with C = diag(c) + tril(w b', -1), so the
+# determinant is 1 / (prod(diag(L)) prod(c)). The runtime checks that each
+# column of L starts with its diagonal entry.
+whitening_log_jacobian <- function(w, n) {
+  if (is.null(w)) return(0)
+  diagonal <- w$values[w$col_ptr[seq_len(n)] + 1]
+  -(sum(log(abs(diagonal))) +
+      if (is.null(w$lowrank)) 0 else sum(log(abs(w$lowrank$c))))
+}
+
 # Whiten model by w, the 0-based arrays that apply_whitening() takes, and keep
 # w so that a rebuild with a new seed applies it again.
 attach_whitening <- function(model, w) {

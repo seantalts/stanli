@@ -1,8 +1,11 @@
 // Cancelling a call through its AbortSignal: the promise rejects with the
 // signal's reason, the worker that held the call is terminated and leaves
-// the pool, and a later call gets a fresh worker. The workers here are
-// stand-ins that never answer a run unless its seed is 99, or 98 when the
-// test calls reply(), so no wasm build is needed.
+// the pool, and a later call gets a fresh worker. A worker that raises an
+// error or a message error leaves the pool the same way. Calls that need
+// the compiler share one worker, and dispose() and configure() manage the
+// pool. The workers here are stand-ins that never answer a run unless its
+// seed is 99, or 98 when the test calls reply(); they answer every preload
+// and a compile of the code "ok". No wasm build is needed.
 //
 //   node tests/test_worker_abort.cjs [index.mjs]
 "use strict";
@@ -28,6 +31,10 @@ Object.defineProperty(globalThis, "navigator", {
 const created = [];
 // The next `failures` workers fail to start: their constructor throws.
 let failures = 0;
+// The next `stancFailures` requests that load the compiler fail to load it,
+// and answer with an error.
+let stancFailures = 0;
+let terminations = 0;
 const done = () => ({ done: {
   names: ["x"], samples: 1, generatedStart: 1,
   columns: new Float64Array([1.5]).buffer,
@@ -41,6 +48,7 @@ globalThis.Worker = class {
       throw new Error("worker failed to start");
     }
     this.terminated = false;
+    this.broken = false;
     this.onmessage = null;
     this.posted = [];
     created.push(this);
@@ -48,14 +56,38 @@ globalThis.Worker = class {
   postMessage(msg) {
     assert.ok(!this.terminated, "message posted to a terminated worker");
     this.posted.push(msg);
-    if (msg.seed !== 99) return;  // a run that never finishes
-    setTimeout(() => this.onmessage && this.onmessage({ data: done() }), 0);
+    // A run that never finishes, and a broken worker never answers.
+    if (this.broken) return;
+    let reply = null;
+    if (msg.stanc === true && stancFailures > 0) {
+      --stancFailures;
+      reply = { error: "NetworkError: stanli-compiler.js failed to load",
+                stanc: false };
+    } else if (msg.cmd === "preload") reply = { done: { warmed: true } };
+    else if (msg.cmd === "compile" && msg.code === "ok")
+      reply = { done: { mir: "m", warnings: [] } };
+    else if (msg.seed === 99) reply = done();
+    if (!reply) return;
+    setTimeout(() => this.onmessage && this.onmessage({ data: reply }), 0);
   }
   // Answer a run at once, as a reply that is already in the queue would.
   reply() {
     if (this.onmessage) this.onmessage({ data: done() });
   }
-  terminate() { this.terminated = true; }
+  // The worker fails: it raises an error event, or a reply that cannot be
+  // deserialized. Either way it answers nothing from then on.
+  fail(kind) {
+    this.broken = true;
+    if (kind === "error") {
+      if (this.onerror) this.onerror({ message: "importScripts failed" });
+    } else if (this.onmessageerror) {
+      this.onmessageerror({ data: null });
+    }
+  }
+  terminate() {
+    this.terminated = true;
+    ++terminations;
+  }
 };
 
 const isAbort = (e) => e instanceof Error && e.name === "AbortError";
@@ -65,6 +97,17 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 // The live worker whose latest message is the run with this seed.
 const holder = (seed) => created.findLast((w) => !w.terminated &&
     w.posted.length && w.posted[w.posted.length - 1].seed === seed);
+// How a call settles. A call that hangs reads as "pending" after a
+// generous wait, so a slow machine does not fail the test.
+const within = (p) => {
+  let timer;
+  return Promise.race([
+    p.then(() => "resolved", () => "rejected"),
+    new Promise((r) => { timer = setTimeout(() => r("pending"), 5000); }),
+  ]).finally(() => clearTimeout(timer));
+};
+const workerFailure = (kind) => kind === "error"
+    ? /stanli worker: importScripts failed/ : /could not be deserialized/;
 const state = (p) => Promise.race([
   p.then(() => "resolved", () => "rejected"),
   tick().then(() => "pending"),
@@ -86,7 +129,8 @@ function counted(signal, n = { added: 0, removed: 0 }) {
 
 (async () => {
   const wrapper = path.resolve(process.argv[2] || "js/index.mjs");
-  const { sample, compile } = await import(pathToFileURL(wrapper));
+  const { sample, compile, preload, dispose, configure } =
+      await import(pathToFileURL(wrapper));
 
   // An aborted signal rejects before any worker exists.
   const pre = new AbortController();
@@ -288,6 +332,286 @@ function counted(signal, n = { added: 0, removed: 0 }) {
     assert.ok(n.added > 0);
   }
   AbortSignal.any = anySignal;
+
+  for (const kind of ["error", "messageerror"]) {
+    // A worker that fails with nobody waiting for one: its call rejects,
+    // the worker is terminated and leaves the pool, and later calls run on
+    // healthy workers instead of hanging on the broken one.
+    const lone = sample({ mir: "m", seed: 20 });
+    await tick();
+    const bad = holder(20);
+    bad.fail(kind);
+    await assert.rejects(lone, workerFailure(kind));
+    assert.ok(bad.terminated, "a failed worker is terminated");
+    assert.ok(!live().includes(bad));
+    const later = [sample({ mir: "m", seed: 99 }),
+                   sample({ mir: "m", seed: 99 })];
+    for (const p of later) assert.equal(await within(p), "resolved");
+
+    // A worker that fails while a call waits in the queue: the waiting
+    // call gets a fresh worker, not the broken one.
+    const s1 = new AbortController(), s2 = new AbortController();
+    const held1 = sample({ mir: "m", seed: 21, signal: s1.signal });
+    const held2 = sample({ mir: "m", seed: 22, signal: s2.signal });
+    held1.catch(() => {});
+    held2.catch(() => {});
+    await tick();
+    const waiting = sample({ mir: "m", seed: 99 });
+    await tick();
+    assert.equal(live().length, 2);
+    const made = created.length;
+    const broken = holder(21);
+    broken.fail(kind);
+    await assert.rejects(held1, workerFailure(kind));
+    assert.equal(await within(waiting), "resolved");
+    assert.ok(broken.terminated);
+    assert.equal(created.length, made + 1, "the queue gets a new worker");
+    assert.ok(!created[made].broken && !created[made].terminated);
+
+    // The replacement fails to start: the waiting call rejects with that
+    // error rather than waiting, and the pool keeps room for the next.
+    const held3 = sample({ mir: "m", seed: 23 });
+    held3.catch(() => {});
+    await tick();
+    const queued = sample({ mir: "m", seed: 99 });
+    queued.catch(() => {});
+    await tick();
+    assert.equal(live().length, 2);
+    failures = 1;
+    holder(22).fail(kind);
+    await assert.rejects(held2, workerFailure(kind));
+    await assert.rejects(queued, /worker failed to start/);
+    assert.equal(failures, 0);
+    assert.equal(live().length, 1);
+    assert.equal(await within(sample({ mir: "m", seed: 99 })), "resolved");
+    holder(23).fail(kind);
+    await assert.rejects(held3, workerFailure(kind));
+
+    // An abort and a failure that race settle the call once and terminate
+    // the worker once, whichever comes first, and leave no listener on the
+    // signal.
+    for (const abortFirst of [true, false]) {
+      const ac = new AbortController();
+      const n = counted(ac.signal);
+      if (anySignal)
+        AbortSignal.any = (signals) => {
+          const own = anySignal.call(AbortSignal, signals);
+          counted(own, n);
+          return own;
+        };
+      const before = terminations;
+      const run = sample({ mir: "m", seed: 24, signal: ac.signal });
+      await tick();
+      const w = holder(24);
+      if (abortFirst) {
+        ac.abort();
+        w.fail(kind);
+        await assert.rejects(run, isAbort);
+      } else {
+        w.fail(kind);
+        ac.abort();
+        await assert.rejects(run, workerFailure(kind));
+      }
+      assert.ok(w.terminated);
+      assert.equal(terminations, before + 1, "the worker is terminated once");
+      AbortSignal.any = anySignal;
+      assert.ok(n.added > 0);
+      assert.equal(n.added, n.removed, "a listener was left on the signal");
+      assert.equal(await within(sample({ mir: "m", seed: 99 })), "resolved");
+    }
+  }
+
+  // dispose() terminates idle workers and leaves an empty pool.
+  dispose();
+  assert.equal(live().length, 0);
+  const loadedStanc = (w) => w.posted.some((m) => m.stanc === true);
+  // Requests, in every worker so far, that asked to load the compiler.
+  const stancPosts = () => created.reduce(
+      (n, w) => n + w.posted.filter((m) => m.stanc === true).length, 0);
+  const sinceDispose = created.length;
+  const fresh = () => created.slice(sinceDispose).filter((w) => !w.terminated);
+
+  // Room for three workers, so that a chain has a worker of its own.
+  assert.throws(() => configure({ maxWorkers: 0 }), RangeError);
+  assert.throws(() => configure({ maxWorkers: 1.5 }), RangeError);
+  assert.deepEqual(configure({ maxWorkers: 3 }), { maxWorkers: 3 });
+  assert.deepEqual(configure(), { maxWorkers: 3 });
+
+  // preload() puts the compiler in one worker. Chains with MIR run on the
+  // other workers, and a compile goes back to the compiler's worker.
+  await preload({ chains: 2 });
+  assert.equal(fresh().length, 2);
+  const [stancWorker, runtimeWorker] = fresh();
+  assert.ok(loadedStanc(stancWorker));
+  assert.ok(!loadedStanc(runtimeWorker));
+  const chains = await Promise.all([sample({ mir: "m", seed: 99 }),
+                                    sample({ mir: "m", seed: 99 })]);
+  assert.equal(chains.length, 2);
+  assert.equal(fresh().length, 3, "the second chain gets a new worker");
+  assert.ok(!stancWorker.posted.some((m) => m.cmd === "run"),
+            "a chain with MIR does not take the compiler's worker");
+  const compiled = await compile({ code: "ok" });
+  assert.equal(compiled.mir, "m");
+  assert.equal(stancWorker.posted[stancWorker.posted.length - 1].cmd,
+               "compile");
+  // preload() again neither loads a second compiler nor starts workers.
+  await preload({ chains: 2 });
+  await preload({ chains: 3 });
+  assert.equal(fresh().length, 3);
+  assert.deepEqual(fresh().filter(loadedStanc), [stancWorker]);
+  // sample() with code compiles, so it goes to the compiler's worker too.
+  const fromCode = await sample({ code: "parameters { real x; }", seed: 99 });
+  assert.deepEqual(Array.from(fromCode.columns.x), [1.5]);
+  const lastRun = stancWorker.posted[stancWorker.posted.length - 1];
+  assert.equal(lastRun.cmd, "run");
+  assert.equal(lastRun.stanc, true);
+
+  // A chain with MIR takes the compiler's worker only when every other
+  // worker is busy and the pool is full.
+  const s1 = new AbortController();
+  const busy = [sample({ mir: "m", seed: 30, signal: s1.signal }),
+                sample({ mir: "m", seed: 31, signal: s1.signal })];
+  for (const p of busy) p.catch(() => {});
+  await tick();
+  assert.equal(holder(30) === stancWorker || holder(31) === stancWorker,
+               false);
+  const third = sample({ mir: "m", seed: 32, signal: s1.signal });
+  third.catch(() => {});
+  await tick();
+  assert.equal(holder(32), stancWorker);
+  s1.abort();
+  for (const p of [...busy, third]) await assert.rejects(p, isAbort);
+  assert.equal(fresh().length, 0);
+
+  // After the compiler's worker fails, a compile runs on a new worker.
+  await preload({ chains: 1 });
+  const loader = fresh()[0];
+  assert.ok(loadedStanc(loader));
+  const pending = compile({ code: "never" });
+  await tick();
+  loader.fail("error");
+  await assert.rejects(pending, workerFailure("error"));
+  assert.ok(loader.terminated);
+  assert.equal((await compile({ code: "ok" })).mir, "m");
+  const replacement = fresh().find(loadedStanc);
+  assert.ok(replacement && replacement !== loader);
+  await preload({ chains: 1 });
+  assert.deepEqual(fresh().filter(loadedStanc), [replacement]);
+
+  // dispose() rejects running and queued calls, terminates every worker
+  // once, takes every listener off the signals, and the next call starts
+  // a fresh worker.
+  configure({ maxWorkers: 2 });
+  assert.ok(fresh().length <= 2);
+  const dc = new AbortController();
+  const dn = counted(dc.signal);
+  const anyAgain = AbortSignal.any;
+  if (anyAgain)
+    AbortSignal.any = (signals) => {
+      const own = anyAgain.call(AbortSignal, signals);
+      counted(own, dn);
+      return own;
+    };
+  const running = [sample({ mir: "m", seed: 40, signal: dc.signal }),
+                   sample({ mir: "m", seed: 41, signal: dc.signal })];
+  const queuedRun = sample({ mir: "m", seed: 42, signal: dc.signal });
+  for (const p of [...running, queuedRun]) p.catch(() => {});
+  await tick();
+  AbortSignal.any = anyAgain;
+  assert.equal(fresh().length, 2);
+  const beforeDispose = terminations;
+  const doomed = fresh();
+  const gone = new Error("page closed");
+  dispose(gone);
+  for (const p of [...running, queuedRun])
+    await assert.rejects(p, (e) => e === gone);
+  assert.ok(doomed.every((w) => w.terminated));
+  assert.equal(terminations, beforeDispose + doomed.length);
+  assert.equal(live().length, 0);
+  assert.equal(dn.added, dn.removed, "dispose left a listener on a signal");
+  dc.abort();  // too late to matter: nothing is terminated twice
+  assert.equal(terminations, beforeDispose + doomed.length);
+  // The default reason is an Error.
+  const one = sample({ mir: "m", seed: 43 });
+  await tick();
+  dispose();
+  await assert.rejects(one, /worker pool was disposed/);
+  const reborn = created.length;
+  assert.deepEqual(Array.from((await sample({ mir: "m", seed: 99 }))
+                       .columns.x), [1.5]);
+  assert.equal(created.length, reborn + 1);
+
+  // dispose() in the same tick as a call, before the call reaches its
+  // worker: the call rejects with the reason and posts nothing, whether it
+  // started a new worker or took an idle one.
+  dispose();
+  for (const idleFirst of [false, true]) {
+    if (idleFirst) await sample({ mir: "m", seed: 99 });
+    assert.equal(live().length, idleFirst ? 1 : 0);
+    const sentBefore = posted();
+    const why = new Error("disposed at once");
+    const early = sample({ mir: "m", seed: 60 });
+    dispose(why);
+    await assert.rejects(early, (e) => e === why);
+    assert.equal(posted(), sentBefore);
+    assert.equal(live().length, 0);
+  }
+
+  // Two preload() calls in one tick load the compiler in one worker.
+  const twice = created.length;
+  await Promise.all([preload({ chains: 2 }), preload({ chains: 2 })]);
+  const warmed = created.slice(twice).filter((w) => !w.terminated);
+  assert.equal(warmed.length, 2);
+  assert.equal(warmed.filter(loadedStanc).length, 1);
+  dispose();
+
+  // A compiler that fails to load is loaded again by the next preload().
+  stancFailures = 1;
+  const failedLoads = stancPosts();
+  await assert.rejects(preload({ chains: 1 }), /failed to load/);
+  assert.equal(stancPosts(), failedLoads + 1);
+  await preload({ chains: 1 });
+  assert.equal(stancPosts(), failedLoads + 2,
+               "preload() did not try the compiler again after a failure");
+  await preload({ chains: 1 });
+  assert.equal(stancPosts(), failedLoads + 2, "the compiler loaded twice");
+  dispose();
+
+  // So is one whose preload() was cancelled before it reached the worker.
+  const cancelledLoads = stancPosts();
+  const early = new AbortController();
+  const cancelled = preload({ chains: 1, signal: early.signal });
+  early.abort();
+  await assert.rejects(cancelled, isAbort);
+  assert.equal(stancPosts(), cancelledLoads, "a cancelled call was posted");
+  await preload({ chains: 1 });
+  assert.equal(stancPosts(), cancelledLoads + 1,
+               "preload() did not load the compiler after a cancellation");
+  dispose();
+
+  // A lower limit terminates idle workers above it at once, and busy ones
+  // as they finish; null restores the default (two here).
+  configure({ maxWorkers: 3 });
+  await Promise.all([1, 2, 3].map(() => sample({ mir: "m", seed: 99 })));
+  assert.equal(live().length, 3);
+  assert.deepEqual(configure({ maxWorkers: 1 }), { maxWorkers: 1 });
+  assert.equal(live().length, 1);
+  assert.deepEqual(configure({ maxWorkers: null }), { maxWorkers: 2 });
+  const lc2 = new AbortController();
+  const pair = [sample({ mir: "m", seed: 50, signal: lc2.signal }),
+                sample({ mir: "m", seed: 51, signal: lc2.signal })];
+  for (const p of pair) p.catch(() => {});
+  await tick();
+  assert.equal(live().length, 2);
+  configure({ maxWorkers: 1 });
+  assert.equal(live().length, 2, "busy workers finish their calls");
+  holder(51).reply();
+  await pair[1];
+  assert.equal(live().length, 1, "a finished worker above the limit leaves");
+  lc2.abort();
+  await assert.rejects(pair[0], isAbort);
+  configure({ maxWorkers: null });
+  dispose();
 
   completed = true;
   console.log("test_worker_abort: ok");

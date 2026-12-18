@@ -279,26 +279,9 @@ as_stanfit.stanli_fit <- function(x, model = x$model, exclude = NULL, ...,
     stop("exclude must be a character vector of variable names", call. = FALSE)
   # Dropped variables leave the stored draws only: the live model, and so
   # log_prob and the transforms, still know every parameter.
-  all_variables <- model_variables(x)
-  all_col_vars <- column_variables(all_variables)
-  all_cols <- variable_columns(all_variables)
-  if (identical(x$columns, all_cols)) {
-    variables <- all_variables
-    col_vars <- all_col_vars
-  } else {
-    idx <- match(x$columns, all_cols)
-    col_vars <- all_col_vars[idx]
-    present <- unique(col_vars)
-    full_match <- vapply(present, function(v) {
-      identical(x$columns[col_vars == v], all_cols[all_col_vars == v])
-    }, logical(1))
-    if (all(full_match)) {
-      variables <- all_variables[present]
-    } else {
-      variables <- stanfit_column_layout(x$columns)$dimensions
-      col_vars <- column_variables(variables)
-    }
-  }
+  mapped <- fit_column_variables(model_variables(x), x$columns)
+  variables <- mapped$variables
+  col_vars <- mapped$col_vars
   kept_columns <- !(col_vars %in% exclude | variable_base(col_vars) %in% exclude)
   columns <- x$columns[kept_columns]
   # lp__ closes every fit; an approximation also has the density of the

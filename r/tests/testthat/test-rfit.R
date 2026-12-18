@@ -166,3 +166,53 @@ test_that("permutations are fixed by the fit's seed", {
   expect_length(unique(permutation), 4L)
   expect_identical(as_rfit(raw)$rfit_permutation, permutation)
 })
+
+test_that("summary handles arrays of tuples and prints them row-major", {
+  skip_without_runtime()
+  skip_if_not_installed("posterior")
+  model <- stanli_model(code = "
+    parameters { real mu; }
+    model { mu ~ normal(0, 1); }
+    generated quantities {
+      array[2] tuple(real, real) g;
+      for (i in 1:2) g[i] = (10 * i + 0.5, 10 * i + 0.25);
+      array[2, 2] tuple(real, matrix[2, 2]) h;
+      for (i in 1:2) for (j in 1:2)
+        h[i, j] = (10 * i + j, [[1, 2], [3, 4]] * (10 * i + j));
+      tuple(real, array[2] tuple(int, vector[2])) w =
+        (1, {(2, [3, 4]'), (5, [6, 7]')});
+    }")
+  fit <- sample_model(model, chains = 2, warmup = 20, samples = 3, seed = 1,
+                      refresh = 0)
+  native <- as_rfit(fit)
+  # Each tuple element in array order; the matrix inside each h element is
+  # printed row-major, as RStan prints a matrix.
+  h_names <- unlist(lapply(list(c(1, 1), c(2, 1), c(1, 2), c(2, 2)), function(ij) {
+    at <- paste(ij, collapse = ",")
+    c(sprintf("h[%s:1]", at),
+      sprintf("h[%s:2,%s]", at, c("1,1", "1,2", "2,1", "2,2")))
+  }))
+  h_means <- unlist(lapply(list(c(1, 1), c(2, 1), c(1, 2), c(2, 2)), function(ij) {
+    k <- 10 * ij[1] + ij[2]
+    c(k, k * c(1, 2, 3, 4))
+  }))
+  g_names <- c("g[1:1]", "g[1:2]", "g[2:1]", "g[2:2]")
+  w_names <- c("w:1", "w:2[1:1]", "w:2[1:2,1]", "w:2[1:2,2]", "w:2[2:1]",
+               "w:2[2:2,1]", "w:2[2:2,2]")
+  s <- summary(native)$summary
+  expect_identical(rownames(s), c("mu", g_names, h_names, w_names, "lp__"))
+  expect_equal(unname(s[g_names, "mean"]), c(10.5, 10.25, 20.5, 20.25))
+  expect_equal(unname(s[h_names, "mean"]), h_means)
+  expect_equal(unname(s[w_names, "mean"]), c(1, 2, 3, 4, 5, 6, 7))
+  g <- summary(native, pars = "g")
+  expect_identical(rownames(g$summary), g_names)
+  expect_identical(dimnames(g$c_summary)[[1L]], g_names)
+  expect_identical(rownames(summary(native, pars = "h")$summary), h_names)
+  expect_identical(rownames(summary(native, pars = "w")$summary), w_names)
+  expect_identical(rownames(summary(native, pars = "h[1,1:2,1,1]")$summary),
+                   "h[1,1:2,1,1]")
+  skip_if_not_installed("rstan")
+  oracle <- rstan::summary(as_stanfit(fit))$summary
+  expect_identical(rownames(s), rownames(oracle))
+  expect_equal(s[, c("mean", "sd")], oracle[, c("mean", "sd")])
+})

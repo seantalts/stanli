@@ -75,7 +75,8 @@ rfit_array <- function(object, inc_warmup = FALSE) {
 }
 
 rfit_variables <- function(variables, columns, pars, include = TRUE) {
-  of <- variable_base(column_variables(variables)[match(columns, variable_columns(variables))])
+  of <- variable_base(fit_column_variables(variables, columns,
+                                           rebuild = FALSE)$col_vars)
   if (is.null(pars)) return(unique(of))
   if (!is.character(pars) || anyNA(pars) || anyDuplicated(pars))
     stop("pars must contain unique parameter names", call. = FALSE)
@@ -106,8 +107,15 @@ extract <- function(object, pars = NULL, permuted = TRUE, inc_warmup = FALSE,
     return(arr[, , select_draw_variables(columns, pars), drop = FALSE])
   layout <- variable_layout(variables)
   n <- dim(arr)[1L]
+  permutation <- object$rfit_permutation
+  # Permutations of another draw count would drop or repeat draws; those of
+  # the fit's seed are the ones as_rfit() gives it.
+  if (length(permutation) != dim(arr)[2L] ||
+      !all(vapply(permutation, function(p) identical(sort(p), seq_len(n)),
+                  logical(1))))
+    permutation <- fit_permutations(object$seed, dim(arr)[2L], n)
   chain_rows <- unlist(lapply(seq_len(dim(arr)[2L]), function(chain)
-    object$rfit_permutation[[chain]] + (chain - 1L) * n), use.names = FALSE)
+    permutation[[chain]] + (chain - 1L) * n), use.names = FALSE)
   flat <- matrix(arr, nrow = n * dim(arr)[2L])
   bases <- variable_base(names(variables))
   out <- lapply(pars, function(par) {
@@ -143,13 +151,14 @@ summary.stanli_rfit <- function(object, pars = NULL,
   columns <- dimnames(arr)[[3L]]
   variables <- c(model_variables(object), list(lp__ = integer(0)))
   layout <- variable_layout(variables)
-  of <- column_variables(variables)[match(columns, variable_columns(variables))]
+  of <- fit_column_variables(variables, columns, rebuild = FALSE)$col_vars
   indices <- unlist(lapply(unique(of), function(par) {
-    selected <- select_draw_variables(columns, par)
+    # `of` names runtime variables, which for tuple slots (`g.1:1`) are not
+    # prefixes of their column names (`g[1:1]`), so match on `of` itself.
+    selected <- which(of == par)
     shape <- layout$dimensions[[par]]
     if (length(shape) > 1L) {
-      full <- c(object$columns, "lp__")
-      names <- full[select_draw_variables(full, par)]
+      names <- variable_columns(variables[par])
       printed <- as.vector(aperm(array(names, shape), rev(seq_along(shape))))
       selected <- selected[order(match(columns[selected], printed))]
     }

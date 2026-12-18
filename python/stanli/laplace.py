@@ -14,8 +14,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import (_lib, _dptr, _interruptible,
-               _register_mirror, _SamplePollCallback)
+from . import _lib, _dptr, _register_mirror, _SamplePollCallback, _as_aligned_f64
 from . import _experimental, _LAPLACE_WHITENING_ADVICE, _resolve_seed
 
 _lib.stanli_pathfinder_mean_with_poll.restype = ctypes.c_int
@@ -173,14 +172,10 @@ def _pathfinder_mean(model, seed, n):
     num_draws = 0
     mean = np.empty(n, dtype=np.float64)
     err = ctypes.create_string_buffer(4096)
-
-    def call(poll, interrupted):
-        return _lib.stanli_pathfinder_mean_with_poll(
-            model._handle, seed, 1, num_draws, _dptr(mean), poll, None,
-            interrupted, err, len(err))
-
-    with model._lock:
-        rc = _interruptible(call)
+    rc = model._run_native(
+        lambda m, run: _lib.stanli_pathfinder_mean_with_poll(
+            m, seed, 1, num_draws, _dptr(mean), run.poll, None,
+            ctypes.byref(run.interrupted), err, len(err)))
     if rc != 0:
         msg = err.value.decode(errors="replace")
         if "pass init" in msg:
@@ -205,16 +200,18 @@ def _run(model, q_start, iu, opts):
     err = ctypes.create_string_buffer(4096)
     handle = None
 
-    def call(poll, interrupted):
+    def call(m, run):
         nonlocal handle
         handle = _lib.stanli_laplace_whiten(
-            model._handle, _dptr(q_start), len(iu), iu.ctypes.data_as(_I64),
-            ctypes.byref(opts), poll, None, interrupted, err, len(err))
+            m, _dptr(q_start), len(iu), iu.ctypes.data_as(_I64),
+            ctypes.byref(opts), run.poll, None,
+            ctypes.byref(run.interrupted), err, len(err))
         return 0
 
     try:
-        with model._lock:
-            _interruptible(call)
+        # The builder's result is freed below even when the run raises
+        # after the native call returned it (Ctrl-C, a callback error).
+        model._run_native(call)
         if not handle:
             raise RuntimeError("laplace_whiten: "
                                + err.value.decode(errors="replace"))
@@ -334,7 +331,11 @@ def laplace_whiten(model, latent=None, *, init=None, seed=None, max_outer=60,
     if clip is None:
         clip = 1e-3 if repair == "clip" else 1e-8
     seed = _resolve_seed(seed)
-    with model._lock:
+    # One session for the whole build, so no other thread can rebuild or
+    # close the model between its steps. Each native call below marks
+    # itself, which is what stops a callback from closing the model or
+    # calling into it while the call runs.
+    with model._session():
         model._prepare_run(seed)
         if latent is None:
             latent = _annotated_latent(model)
@@ -346,7 +347,7 @@ def laplace_whiten(model, latent=None, *, init=None, seed=None, max_outer=60,
             q_start = _pathfinder_mean(model, seed, n)
             pathfinder_seconds = time.time() - t
         else:
-            q_start = np.ascontiguousarray(init, dtype=np.float64)
+            q_start = _as_aligned_f64(init)
             if q_start.shape != (n,):
                 raise ValueError(f"init has shape {q_start.shape}, the model has "
                                  f"{n} unconstrained parameters")

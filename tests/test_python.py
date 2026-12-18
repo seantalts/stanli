@@ -235,6 +235,60 @@ def test_function_container_layout_ownership_and_empty_dimensions():
     assert stanli.Function("affine", mir=mir)(x=[], a=2., b=1.).shape == (0,)
 
 
+def _unaligned(values, dtype):
+    """An unaligned 1-D view that holds `values`, as from a packed buffer."""
+    dtype = np.dtype(dtype)
+    raw = np.zeros(1 + len(values) * dtype.itemsize, dtype=np.uint8)
+    view = raw[1:].view(dtype)
+    view[:] = values
+    assert not view.flags.aligned
+    return view
+
+
+def test_function_passes_aligned_pointers_for_unaligned_views():
+    mir = stanli.stan_to_mir(FUNCTION_SOURCE)
+    lib = stanli._lib
+    original = lib.stanli_function_call_values
+    seen = []
+
+    def spy(function, args, n, *rest):
+        for i in range(n):
+            arg = args[i]
+            ptr = arg.ints if arg.is_int else arg.reals
+            if arg.size:
+                address = ctypes.cast(ptr, ctypes.c_void_p).value
+                width = ctypes.sizeof(ctypes.c_int if arg.is_int
+                                      else ctypes.c_double)
+                seen.append((arg.name, address % width))
+        return original(function, args, n, *rest)
+
+    x = _unaligned([1., 2., 4.], np.float64)
+    ints = _unaligned([3, -1, 7, 0, 5, 2], np.intc).reshape(2, 3, order="F")
+    assert ints.flags.f_contiguous and not ints.flags.aligned
+    reals = _unaligned(np.arange(6.), np.float64).reshape(2, 3, order="F")
+    assert reals.flags.f_contiguous and not reals.flags.aligned
+    scalar = _unaligned([2.5], np.float64).reshape(())
+    assert scalar.ndim == 0 and not scalar.flags.aligned
+    iscalar = _unaligned([4], np.intc).reshape(())
+    with mock.patch.object(lib, "stanli_function_call_values", spy):
+        np.testing.assert_array_equal(
+            stanli.Function("affine", mir=mir)(x=x, a=scalar, b=-1),
+            [1.5, 4, 9])
+        np.testing.assert_array_equal(
+            stanli.Function("int_matrix", mir=mir)(x=ints), np.asarray(ints))
+        np.testing.assert_array_equal(
+            stanli.Function("scale_matrix", mir=mir)(x=reals, a=2.),
+            2. * np.asarray(reals))
+        assert stanli.Function("real_identity", mir=mir)(x=scalar) == 2.5
+        assert stanli.Function("numeric", mir=mir)(x=iscalar) == 14.
+    names = {name for name, _ in seen}
+    assert {b"x", b"a"} <= names, seen
+    assert all(offset == 0 for _, offset in seen), seen
+    # The caller's buffers are left as they were.
+    np.testing.assert_array_equal(x, [1., 2., 4.])
+    assert not x.flags.aligned
+
+
 def test_function_errors_and_recovery():
     mir = stanli.stan_to_mir(FUNCTION_SOURCE)
     integer = stanli.Function("int_identity", mir=mir)
@@ -1669,7 +1723,7 @@ class ForkingStream(io.StringIO):
             if forked[0] == 0:
                 code = 1
                 try:
-                    assert old_lock.depth == 1 and m._lock is not old_lock
+                    assert old_lock.depth >= 1 and m._lock is not old_lock
                     assert m._lock.depth == 0 and m._fork_error is not None
                     expect_fork_error(lambda: m.log_prob_grad(q))
                     os.write(write_end, b"ok")
@@ -1731,7 +1785,7 @@ try:
     pid = os.fork()
     if pid == 0:
         sys.stdout = real_stdout
-        assert old_lock.depth == 1 and busy._lock is not old_lock
+        assert old_lock.depth >= 1 and busy._lock is not old_lock
         acquire_on_new_thread(busy._lock)
         expect_fork_error(lambda: busy.log_prob_grad(q))
         expect_fork_error(lambda: busy.sample(chains=1, warmup=10,
@@ -1837,6 +1891,50 @@ def early_hook():
 os.register_at_fork(after_in_child=early_hook)
 """)
 
+
+def test_laplace_whiten_in_an_unreset_child_raises_instead_of_waiting():
+    # As above, but the early hook calls laplace_whiten, which holds the
+    # Model across several calls. It must check for the fork before it
+    # takes the Model's lock, which a thread the child does not have holds.
+    _run_fork_script(r"""
+from stanli.laplace import laplace_whiten
+warnings.simplefilter("ignore")
+m = stanli.Model(stan_code=LATENT)
+EARLY["model"] = m
+t, release = hold_lock(m._lock)
+pid = os.fork()
+if pid == 0:
+    assert EARLY.get("result", "").find(FORK_ERROR) >= 0, EARLY
+    sys.exit(0)
+wait_for_child(pid, timeout=30)
+release.set()
+t.join(30)
+assert not t.is_alive()
+whitened, report = laplace_whiten(m, init=np.zeros(m.n_unconstrained), seed=1)
+assert whitened.n_unconstrained == m.n_unconstrained
+print("parent ok")
+""", before_import=r"""
+EARLY = {}
+LATENT = ("parameters { real mu; real<lower=0> tau; @latent vector[3] a; }"
+          "model { mu ~ normal(0, 1); tau ~ normal(0, 1);"
+          " a ~ normal(mu, tau); }")
+
+
+def early_hook():
+    model = EARLY.get("model")
+    if model is None:
+        return
+    try:
+        import stanli.laplace
+        stanli.laplace.laplace_whiten(
+            model, init=np.zeros(model.n_unconstrained), seed=1)
+        EARLY["result"] = "laplace_whiten ran"
+    except BaseException as exc:
+        EARLY["result"] = repr(exc)
+
+
+os.register_at_fork(after_in_child=early_hook)
+""")
 
 def test_fork_while_a_model_is_being_built():
     # A print in transformed data reaches sys.stdout while Model() still
@@ -3649,18 +3747,19 @@ def test_laplace_whiten_edge_cases_without_scipy():
     empty = lp._pathfinder_mean(m, 1, 0)
     assert empty.shape == (0,) and empty.dtype == np.float64
 
-    # Handle returned by stanli_laplace_whiten must be freed if _interruptible raises.
+    # Handle returned by stanli_laplace_whiten must be freed if Ctrl-C is
+    # seen only after the native call returned it.
     freed = []
     real_free = lp._lib.stanli_whitening_free
-    real_interruptible = lp._interruptible
 
     def fake_free(h):
         freed.append(h)
         real_free(h)
 
-    def interrupt_after_call(call):
-        real_interruptible(call)
-        raise KeyboardInterrupt("simulated interrupt")
+    class InterruptAfterCall(stanli._InterruptWatch):
+        def __exit__(self, *exc):
+            self.tripped = True
+            return super().__exit__(*exc)
 
     n = m.n_unconstrained
     iu = np.arange(1, n, dtype=np.int64)
@@ -3669,13 +3768,56 @@ def test_laplace_whiten_edge_cases_without_scipy():
                     clip=1e-8, dense_pattern=0, dense_hessian=0,
                     keep_precision=0)
     with mock.patch.object(lp._lib, "stanli_whitening_free", side_effect=fake_free), \
-         mock.patch.object(lp, "_interruptible", side_effect=interrupt_after_call):
+         mock.patch.object(stanli, "_InterruptWatch", InterruptAfterCall):
         try:
             lp._run(m, np.zeros(n), iu, opts)
             raise AssertionError("expected KeyboardInterrupt")
         except KeyboardInterrupt:
             pass
     assert len(freed) == 1 and freed[0], f"expected handle to be freed, got {freed}"
+
+
+def test_whiten_frees_the_new_model_when_interrupted_after_the_call():
+    # Ctrl-C seen only when the native call ends must not leak the model
+    # that stanli_model_whiten_lowrank already returned.
+    m = _es()
+    n = m.n_unconstrained
+    made, freed = [], []
+    real_whiten = stanli._lib.stanli_model_whiten_lowrank
+    real_free = stanli._lib.stanli_model_free
+
+    def fake_whiten(*args):
+        h = real_whiten(*args)
+        made.append(h)
+        return h
+
+    def fake_free(h):
+        freed.append(h)
+        real_free(h)
+
+    class InterruptAfterCall(stanli._InterruptWatch):
+        def __exit__(self, *exc):
+            self.tripped = True
+            return super().__exit__(*exc)
+
+    with warnings.catch_warnings(), \
+         mock.patch.object(stanli._lib, "stanli_model_whiten_lowrank",
+                           side_effect=fake_whiten), \
+         mock.patch.object(stanli._lib, "stanli_model_free",
+                           side_effect=fake_free), \
+         mock.patch.object(stanli, "_InterruptWatch", InterruptAfterCall):
+        warnings.simplefilter("ignore", stanli.ExperimentalWarning)
+        try:
+            m.whiten(np.zeros(n), np.arange(n),
+                     (np.arange(n + 1), np.arange(n), np.ones(n)))
+            raise AssertionError("expected KeyboardInterrupt")
+        except KeyboardInterrupt:
+            pass
+    assert len(made) == 1 and made[0], made
+    leaked = [h for h in made if h not in freed]
+    assert leaked == [], f"whitened handles leaked: {leaked}"
+    # The source model is untouched and still usable.
+    m.log_prob_grad(np.zeros(n))
 
 
 def test_fit_getitem_and_stan_variables_on_zero_sized_variables():
@@ -4792,6 +4934,223 @@ def test_embedded_compilation_is_freed_when_output_delivery_fails():
         else:
             raise AssertionError("the flush error was not raised")
     assert freed == [handle], freed
+
+
+
+# No RNG in generated quantities: those draw from the sampler's stream for
+# every saved row, warmup rows included, which would shift the later draws.
+WARMUP_SOURCE = """
+data { int<lower=1> N; vector[N] y; }
+parameters { real mu; real<lower=0> sigma; }
+model {
+  mu ~ normal(0, 5);
+  sigma ~ lognormal(0, 1);
+  y ~ normal(mu, sigma);
+}
+generated quantities { real twice = 2 * mu; }
+"""
+
+
+def _warmup_model():
+    return stanli.Model(stan_code=WARMUP_SOURCE, data=RESUME_DATA)
+
+
+def _warmup_pair(m, **kw):
+    """The same run with and without save_warmup."""
+    no_w = m.sample(save_warmup=False, refresh=0, **kw)
+    with_w = m.sample(save_warmup=True, refresh=0, **kw)
+    return no_w, with_w
+
+
+def _assert_post_warmup_views_match(with_w, no_w, what):
+    assert _same_bits(with_w.summary().stats, no_w.summary().stats), what
+    assert with_w.summary().names == no_w.summary().names, what
+    assert with_w.diagnose() == no_w.diagnose(), what
+    assert np.array_equal(with_w.ebfmi(), no_w.ebfmi(), equal_nan=True), what
+    assert np.array_equal(with_w.divergences, no_w.divergences), what
+    assert np.array_equal(with_w.max_treedepth_hits,
+                          no_w.max_treedepth_hits), what
+
+
+def test_saved_warmup_is_left_out_of_summary_diagnose_and_ebfmi():
+    m = _warmup_model()
+    for thin in (1, 3):
+        kw = dict(chains=2, seed=4, warmup=150, samples=60, thin=thin)
+        no_w, with_w = _warmup_pair(m, **kw)
+        kept = (150 + thin - 1) // thin
+        assert no_w.warmup_draws == 0 and with_w.warmup_draws == kept
+        # The saved rows stay in the draws, ahead of the sampling rows.
+        assert with_w.n_draws == kept + no_w.n_draws, thin
+        assert _same_bits(with_w.draws()[:, kept:], no_w.draws()), thin
+        assert _same_bits(with_w.sampler_stats[:, kept:],
+                          no_w.sampler_stats), thin
+        _assert_post_warmup_views_match(with_w, no_w, thin)
+        assert with_w.summary(params=["mu"]).names == ["mu"]
+        assert _same_bits(with_w.summary(params=["mu"]).stats,
+                          no_w.summary(params=["mu"]).stats), thin
+
+
+def test_saved_warmup_divergences_without_reports():
+    # The funnel diverges in warmup, so counting from the sampler columns
+    # (the path a fit without per-chain reports takes) must skip those rows.
+    m = stanli.Model(stan_code=FUNNEL)
+    no_w, with_w = _warmup_pair(m, chains=2, seed=3, warmup=100, samples=100)
+    col = stanli.SAMPLER_COLUMNS.index("divergent__")
+    w = with_w.warmup_draws
+    assert with_w.sampler_stats[:, :w, col].sum() > 0, \
+        "the funnel no longer diverges in warmup; this test checks nothing"
+    for fit in (no_w, with_w):
+        fit._divergence_counts = None
+        fit._max_treedepth_counts = None
+    assert np.array_equal(with_w.divergences, no_w.divergences)
+    assert np.array_equal(with_w.max_treedepth_hits, no_w.max_treedepth_hits)
+
+
+def test_continue_from_keeps_saved_warmup_out_of_the_summary():
+    m = _warmup_model()
+    kw = dict(chains=2, seed=4, warmup=150, thin=3)
+    one = m.sample(samples=41, save_warmup=False, refresh=0, **kw)
+    first = m.sample(samples=20, save_warmup=True, refresh=0, **kw)
+    more = m.sample(continue_from=first, samples=21, refresh=0)
+    assert more.warmup_draws == first.warmup_draws == 50
+    assert _same_bits(more.draws()[:, 50:], one.draws())
+    _assert_post_warmup_views_match(more, one, "continue_from")
+    # A pickled continued fit keeps the count.
+    again = pickle.loads(pickle.dumps(more))
+    assert again.warmup_draws == 50
+    _assert_post_warmup_views_match(again, one, "pickled")
+
+
+def test_saved_warmup_with_no_sampling_draws():
+    m = _warmup_model()
+    fit = m.sample(chains=2, seed=1, warmup=20, samples=0, save_warmup=True,
+                   refresh=0)
+    assert fit.warmup_draws == 20 and fit.n_draws == 20
+    s = fit.summary()
+    assert np.isnan(s.stats).all()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        e = fit.ebfmi()
+    assert e.shape == (2,) and np.isnan(e).all()
+    assert isinstance(fit.diagnose(), str)
+    assert np.array_equal(fit.divergences, [0, 0])
+
+
+def test_legacy_fit_unpickles_without_warmup_count():
+    m = _warmup_model()
+    fit = m.sample(chains=2, seed=1, warmup=20, samples=20, refresh=0)
+    legacy = pickle.loads(pickle.dumps(fit))
+    del legacy.__dict__["_warmup_draws"]
+    restored = pickle.loads(pickle.dumps(legacy))
+    assert restored.warmup_draws == 0
+    assert _same_bits(restored.summary().stats, fit.summary().stats)
+
+
+def test_to_arviz_separates_saved_warmup():
+    import inspect
+    import types
+
+    m = _warmup_model()
+    no_w, with_w = _warmup_pair(m, chains=2, seed=4, warmup=30, samples=10,
+                                thin=3)
+    w = with_w.warmup_draws
+    assert w == 10
+
+    # ArviZ 0.x: keyword groups plus save_warmup.
+    az0 = types.ModuleType("arviz")
+
+    def from_dict_0x(posterior=None, *, sample_stats=None,
+                     warmup_posterior=None, warmup_sample_stats=None,
+                     save_warmup=None):
+        return dict(posterior=posterior, sample_stats=sample_stats,
+                    warmup_posterior=warmup_posterior,
+                    warmup_sample_stats=warmup_sample_stats,
+                    save_warmup=save_warmup)
+    az0.from_dict = from_dict_0x
+
+    # ArviZ 1.x: one dict of groups plus save_warmup.
+    az1 = types.ModuleType("arviz")
+
+    def from_dict_1x(data, *, save_warmup=None, coords=None):
+        return dict(data, save_warmup=save_warmup)
+    az1.from_dict = from_dict_1x
+
+    # A from_dict that knows no warmup groups still gets only sampling rows.
+    az_old = types.ModuleType("arviz")
+    az_old.from_dict = lambda posterior=None, sample_stats=None: dict(
+        posterior=posterior, sample_stats=sample_stats)
+
+    orig_az = sys.modules.get("arviz")
+    try:
+        for mod in (az0, az1, az_old):
+            sys.modules["arviz"] = mod
+            got = with_w.to_arviz()
+            ref = no_w.to_arviz()
+            assert _same_bits(got["posterior"]["mu"], ref["posterior"]["mu"])
+            for k, v in ref["sample_stats"].items():
+                assert _same_bits(got["sample_stats"][k], v), k
+            assert got["posterior"]["mu"].shape == (2, no_w.n_draws)
+            if "save_warmup" in inspect.signature(mod.from_dict).parameters:
+                assert got["save_warmup"] is True
+                assert _same_bits(got["warmup_posterior"]["mu"],
+                                  with_w.draws("mu")[:, :w])
+                assert got["warmup_sample_stats"]["lp"].shape == (2, w)
+                assert ref["save_warmup"] is None
+            else:
+                assert set(got) == {"posterior", "sample_stats"}
+    finally:
+        if orig_az is None:
+            sys.modules.pop("arviz", None)
+        else:
+            sys.modules["arviz"] = orig_az
+
+    try:
+        import arviz  # noqa: F401
+    except ImportError:
+        return
+    idata = with_w.to_arviz()
+    assert idata.posterior["mu"].shape == (2, no_w.n_draws)
+    assert np.array_equal(idata.posterior["mu"].values, no_w.draws("mu"))
+    if hasattr(idata, "warmup_posterior"):
+        assert idata.warmup_posterior["mu"].shape == (2, w)
+
+
+
+def test_sample_raises_a_callback_error_before_a_chain_failure():
+    # A progress callback error is raised ahead of the sampler's own
+    # failure, as in every other native run, since the failure may come
+    # from it.
+    model, _, _ = _conjugate_normal_model()
+
+    def fake_sampler(m, opts, metric_opts, refresh, _a, stats, out,
+                     progress_cb, *rest):
+        progress_cb(1, 1, 10, 1, 0, 0, None)
+        return 1
+
+    class BrokenStdout:
+        def write(self, text):
+            raise OSError("stdout is gone")
+
+        def flush(self):
+            pass
+
+    old_stdout = sys.stdout
+    sys.stdout = BrokenStdout()
+    try:
+        with mock.patch.object(stanli._lib, "stanli_sample_multi_metric",
+                               fake_sampler):
+            try:
+                model.sample(chains=1, seed=1, warmup=10, samples=10,
+                             refresh=1)
+            except OSError as exc:
+                assert "stdout is gone" in str(exc), exc
+            else:
+                raise AssertionError("the callback error was not raised")
+    finally:
+        sys.stdout = old_stdout
+    assert not model._in_native_call
+    lp, _ = model.log_prob_grad(np.array([0.0]))
+    assert np.isfinite(lp)
 
 
 def main():

@@ -11,19 +11,38 @@
 // Workers pool up to the hardware's concurrency, so independent calls --
 // one chain each -- run simultaneously. Compiling once and passing `mir`
 // keeps the 3.0 MB compiler in a single worker (or out of the page entirely,
-// if the model's MIR was saved from an earlier compile()).
+// if the model's MIR was saved from an earlier compile()). Calls that need
+// the compiler go to a worker that already has it when one is idle, and
+// calls that do not go to other workers first. configure() changes the pool size and dispose()
+// terminates every worker, so that a page can free their memory.
 
 const pool = [];
 const waiters = [];
-const MAX_WORKERS = Math.max(
+const defaultMaxWorkers = () => Math.max(
     2, Math.min(8, ((typeof navigator !== "undefined" &&
                      navigator.hardwareConcurrency) || 4)));
+let maxWorkers = null;  // set on first use, so a later navigator counts
+const limit = () => maxWorkers == null ? defaultMaxWorkers() : maxWorkers;
 
-function spawn() {
+// `hasStanc` is true once the worker has answered with stanc3 loaded.
+// `stancPending` is true while it holds a request that loads stanc3; a
+// failed or cancelled request clears it, so a later preload() tries again.
+// `reason` is why dispose() terminated it.
+function spawn(loadsStanc) {
   const slot = { worker: new Worker(new URL("./worker.js", import.meta.url)),
-                 busy: true, dead: false };
+                 busy: true, dead: false, hasStanc: false,
+                 stancPending: !!loadsStanc, cancel: null,
+                 reason: undefined };
   pool.push(slot);
   return slot;
+}
+
+// The slot is marked at once, so that a call in the same tick (a second
+// preload(), say) already sees which worker will have the compiler.
+function claim(slot, loadsStanc) {
+  slot.busy = true;
+  if (loadsStanc) slot.stancPending = true;
+  return Promise.resolve(slot);
 }
 
 // A signal that only the real abort of `signal` aborts. Another listener
@@ -41,19 +60,22 @@ function privateSignal(signal) {
 // A request that is still waiting for a worker leaves the queue as soon
 // as its signal aborts, so a stopped run gives up its place in line.
 // A waiter is handed a slot, or the error that kept it from getting one.
-function acquire(signal) {
-  const slot = pool.find((s) => !s.busy);
-  if (slot) {
-    slot.busy = true;
-    return Promise.resolve(slot);
-  }
-  if (pool.length < MAX_WORKERS) {
+// With `wantStanc`, an idle worker that has the compiler is taken first;
+// without it, an idle worker without the compiler, then a new worker, and
+// only then the compiler's worker. A waiter takes the first worker freed.
+function acquire(signal, wantStanc, loadsStanc) {
+  const idle = pool.filter((s) => !s.busy);
+  const preferred = idle.find((s) => s.hasStanc === wantStanc);
+  if (preferred) return claim(preferred, loadsStanc);
+  if (wantStanc && idle.length) return claim(idle[0], loadsStanc);
+  if (pool.length < limit()) {
     try {
-      return Promise.resolve(spawn());
+      return Promise.resolve(spawn(loadsStanc));
     } catch (e) {
       return Promise.reject(e);
     }
   }
+  if (idle.length) return claim(idle[0], loadsStanc);
   return new Promise((resolve, reject) => {
     const done = () => {
       if (signal) signal.removeEventListener("abort", onAbort);
@@ -88,6 +110,11 @@ function nextWaiter() {
 }
 
 function release(slot) {
+  // configure() lowered the limit: the pool shrinks as workers come back.
+  if (pool.length > limit()) {
+    discard(slot);
+    return;
+  }
   const next = nextWaiter();
   if (next) next.give(slot);  // handed over still busy
   else slot.busy = false;
@@ -98,8 +125,10 @@ function release(slot) {
 // first, so a reply that the worker already queued is dropped.
 function discard(slot) {
   slot.dead = true;
+  slot.cancel = null;
   slot.worker.onmessage = null;
   slot.worker.onerror = null;
+  slot.worker.onmessageerror = null;
   slot.worker.terminate();
   const k = pool.indexOf(slot);
   if (k >= 0) pool.splice(k, 1);
@@ -109,7 +138,7 @@ function discard(slot) {
 // loads the runtime again on first use. A request whose worker cannot be
 // created fails with that error instead of waiting for good.
 function refill() {
-  while (pool.length < MAX_WORKERS) {
+  while (pool.length < limit()) {
     const next = nextWaiter();
     if (!next) return;
     let slot;
@@ -126,12 +155,26 @@ function refill() {
 // `opts.signal` is an optional AbortSignal. Aborting it rejects the
 // request with the signal's reason (an AbortError unless the caller gave
 // another) and terminates the worker if the request already holds one.
-// Once the worker has answered, an abort changes nothing.
+// Once the worker has answered, an abort changes nothing. `msg.stanc`
+// says whether the request loads stanc3 in its worker, and
+// `opts.wantStanc` overrides which worker it would rather have.
 function request(msg, opts) {
   const signal = privateSignal(opts.signal);
   if (signal && signal.aborted) return Promise.reject(signal.reason);
-  return acquire(signal).then((slot) => {
+  const loadsStanc = msg.stanc === true;
+  const wantStanc = opts.wantStanc == null ? loadsStanc : opts.wantStanc;
+  return acquire(signal, wantStanc, loadsStanc).then((slot) => {
+    // A waiter is handed its slot unmarked.
+    if (loadsStanc) slot.stancPending = true;
+    const unmark = () => { if (loadsStanc) slot.stancPending = false; };
+    // dispose() can terminate the worker before this call reaches it.
+    if (slot.dead) {
+      unmark();
+      throw slot.reason === undefined
+          ? new Error("stanli: the worker was terminated") : slot.reason;
+    }
     if (signal && signal.aborted) {
+      unmark();
       release(slot);
       throw signal.reason;
     }
@@ -142,6 +185,8 @@ function request(msg, opts) {
       onAbort = null;
       w.onmessage = null;
       w.onerror = null;
+      w.onmessageerror = null;
+      slot.cancel = null;
     };
     return new Promise((resolve, reject) => {
       const settle = (f, x) => {
@@ -158,26 +203,44 @@ function request(msg, opts) {
           if (opts.onLive) opts.onLive(m);
           return;
         }
-        if (m.error) settle(reject, new Error(m.error));
-        else settle(resolve, m.done);
+        // An error reply says whether the worker has the compiler, since
+        // the error may have come from loading it.
+        if (m.error) {
+          if (m.stanc === true) slot.hasStanc = true;
+          settle(reject, new Error(m.error));
+        } else {
+          if (loadsStanc) slot.hasStanc = true;
+          settle(resolve, m.done);
+        }
+      };
+      // A worker that fails, whether it never loaded or it cannot deliver
+      // a reply, may never answer again. It leaves the pool like an aborted
+      // one, and a fresh worker takes its place for the queue.
+      const fail = (err) => {
+        detach();
+        discard(slot);
+        reject(err);
+        refill();
       };
       w.onerror = (e) => {
-        settle(reject, new Error("stanli worker: " + (e.message ||
-                                                      "failed to load")));
+        fail(new Error("stanli worker: " + (e && e.message ||
+                                            "failed to load")));
+      };
+      w.onmessageerror = () => {
+        fail(new Error("stanli worker: a reply could not be deserialized"));
       };
       if (signal) {
         onAbort = () => {
           if (!signal.aborted) return;
-          detach();
-          discard(slot);
-          reject(signal.reason);
-          refill();
+          fail(signal.reason);
         };
         signal.addEventListener("abort", onAbort);
       }
+      slot.cancel = fail;
       w.postMessage(msg);
     }).finally(() => {
       detach();
+      unmark();
       if (!slot.dead) release(slot);
     });
   });
@@ -187,7 +250,8 @@ function request(msg, opts) {
  * worker holds the parsed stanc3 compiler and `chains - 1` more hold the
  * instantiated wasm runtime, so a later compile() or sample() starts at
  * full speed instead of paying the fetch+parse on the user's click.
- * Safe to call more than once; the pool reuses warmed workers.
+ * Safe to call more than once; the pool reuses warmed workers, and once a
+ * worker has the compiler no other worker loads it for preload().
  * @param {object} [opts]
  * @param {number} [opts.chains=2] Workers to warm (first gets stanc3).
  * @param {function} [opts.onProgress]
@@ -195,11 +259,53 @@ function request(msg, opts) {
  */
 export function preload(opts) {
   const o = opts || {};
-  const n = Math.max(1, Math.min(MAX_WORKERS, o.chains || 2));
-  const jobs = [request({ cmd: "preload", stanc: true }, o)];
+  const n = Math.max(1, Math.min(limit(), o.chains || 2));
+  // A worker that is still loading the compiler counts, so that two
+  // preload() calls in one tick load it once.
+  const loaded = pool.some((s) => !s.dead && (s.hasStanc || s.stancPending));
+  const jobs = [request({ cmd: "preload", stanc: !loaded },
+                        { ...o, wantStanc: true })];
   for (let k = 1; k < n; ++k)
     jobs.push(request({ cmd: "preload", stanc: false }, o));
   return Promise.all(jobs);
+}
+
+/** Set how many workers the pool may hold. The default is the hardware's
+ * concurrency, between 2 and 8. A lower limit takes effect as busy workers
+ * finish; idle workers above it are terminated at once.
+ * @param {object} opts
+ * @param {number} [opts.maxWorkers]  A positive integer, or null for the
+ *   default.
+ * @returns {{maxWorkers: number}} The limit now in force. */
+export function configure(opts) {
+  const o = opts || {};
+  if ("maxWorkers" in o) {
+    const n = o.maxWorkers;
+    if (n != null && (!Number.isInteger(n) || n < 1))
+      throw new RangeError("maxWorkers must be a positive integer or null");
+    maxWorkers = n == null ? null : n;
+    for (const slot of pool.filter((s) => !s.busy)) {
+      if (pool.length <= limit()) break;
+      discard(slot);
+    }
+    refill();
+  }
+  return { maxWorkers: limit() };
+}
+
+/** Terminate every worker in the pool, which frees their WASM memory.
+ * Calls that are running or waiting for a worker reject with `reason`
+ * (an Error by default). A later call starts fresh workers.
+ * @param {*} [reason] */
+export function dispose(reason) {
+  const err = reason === undefined
+      ? new Error("stanli: the worker pool was disposed") : reason;
+  for (const w of waiters.splice(0)) w.fail(err);
+  for (const slot of pool.slice()) {
+    slot.reason = err;
+    if (slot.cancel) slot.cancel(err);
+    else discard(slot);
+  }
 }
 
 /** Compile Stan source to portable MIR (one worker loads stanc3).
@@ -211,7 +317,7 @@ export function preload(opts) {
  *                    ms: {stanc: number}}>}
  *   `warnings` are the compiler's warnings. */
 export function compile(opts) {
-  return request({ cmd: "compile", code: opts.code }, opts);
+  return request({ cmd: "compile", code: opts.code, stanc: true }, opts);
 }
 
 function pathfinderInitOptions(value) {
@@ -316,6 +422,7 @@ export function sample(opts) {
     cmd: "run",
     code: opts.code,
     mir: opts.mir,
+    stanc: !opts.mir,  // without MIR, the worker compiles with stanc3
     live: !!opts.onLive,
     dataJson: typeof opts.data === "string"
         ? opts.data

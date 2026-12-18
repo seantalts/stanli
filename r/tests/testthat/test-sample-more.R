@@ -50,6 +50,25 @@ test_that("sample_more continues a run exactly", {
     }
 })
 
+test_that("sample_more on a native view extracts every draw", {
+  skip_without_runtime()
+  m <- resume_model()
+  run <- function(samples)
+    sample_model(m, chains = 2, seed = 4, warmup = 50, samples = samples,
+                 refresh = 0)
+  more <- sample_more(as_rfit(run(20)), samples = 20, refresh = 0)
+  expect_s3_class(more, "stanli_rfit")
+  expect_length(extract(more)$mu, 80L)
+  one <- as_rfit(run(40))
+  expect_identical(more$rfit_permutation, one$rfit_permutation)
+  expect_identical(extract(more), extract(one))
+  # A view whose stored permutations predate its draws still extracts all
+  # of them, in the order a fresh view gives.
+  stale <- more
+  stale$rfit_permutation <- as_rfit(run(20))$rfit_permutation
+  expect_identical(extract(stale), extract(one))
+})
+
 test_that("sample_more numbers its progress from where the run stopped", {
   skip_without_runtime()
   first <- sample_model(resume_model(), chains = 1, seed = 3, warmup = 50,
@@ -80,4 +99,17 @@ test_that("sample_more refuses what it cannot continue", {
   fixed <- sample_model(m, fixed_param = TRUE, chains = 1, samples = 5,
                         init = c(0, 0), refresh = 0)
   expect_error(sample_more(fixed), "needs a NUTS fit")
+})
+
+test_that("append_draws stacks draws chain by chain and accepts no earlier draws", {
+  a <- array(1:12 + 0, c(2L, 2L, 3L),
+             dimnames = list(c("w1", "w2"), c("c1", "c2"), c("x", "y", "z")))
+  b <- array(100 + 1:18, c(3L, 2L, 3L))
+  out <- stanli:::append_draws(a, b)
+  expect_identical(dim(out), c(5L, 2L, 3L))
+  expect_identical(dimnames(out), list(NULL, c("c1", "c2"), c("x", "y", "z")))
+  expect_identical(unname(out[1:2, , ]), unname(a))
+  expect_identical(unname(out[3:5, , ]), b)
+  expect_identical(stanli:::append_draws(NULL, b), b)
+  expect_null(dimnames(stanli:::append_draws(unname(a), b)))
 })
