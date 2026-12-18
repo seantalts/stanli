@@ -252,15 +252,16 @@ def runtime_sources(manifest: str) -> tuple[list[str], list[str]]:
     body = re.sub(r"#[^\n]*", "", manifest)
     # Read one set() list at a time. Anything else between them fails at
     # once; a single regex over the whole file backtracks for a long time.
-    block = re.compile(r"\s*set\((\w+)([^()]*)\)")
+    ws = re.compile(r"\s*")
+    block = re.compile(r"set\((\w+)([^()]*)\)")
     blocks = []
-    pos = 0
-    while body[pos:].strip():
+    pos = ws.match(body, 0).end()
+    while pos < len(body):
         match = block.match(body, pos)
         if not match:
             raise PackagingError(f"{SOURCES} may hold only set() lists")
         blocks.append(match)
-        pos = match.end()
+        pos = ws.match(body, match.end()).end()
     lists: dict[str, list[str]] = {}
     named: set[str] = set()
     for match in blocks:
