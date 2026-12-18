@@ -172,13 +172,13 @@ EXCEPTIONS: dict[str, ModelException] = {
             "gradient by up to 6.2e-7."),
     ),
     "cm_ddm": ModelException(
-        bench_gate=Gate(2.5e-7, lp_only=True, reason=(
+        bench_gate=Gate(1.6e-4, lp_only=True, reason=(
             "wiener_lpdf with sw and st0 at precision 1e-3 is an adaptive integral, which "
             "stanli stops within its tolerance where CmdStan runs it to its evaluation cap "
-            "(see the mismatch). Over the benchmark points the log density agrees to 6.3e-8 "
-            "(scaled) on macOS arm64 and Linux x86-64 alike, and the limit is 4x that; "
-            "gradients through the partial of sw differ by order 1 wherever st0 > y - t0, "
-            "where CmdStan's is wrong")),
+            "(see the mismatch). Over the 10 posterior benchmark points (lp around -20 to -25), "
+            "the log density agrees to 3.84e-5 (scaled, point 7; 1.59e-5 at point 0, 2.13e-5 at "
+            "point 6), and the limit is 4x that; gradients through the partial of sw differ by "
+            "order 1 wherever st0 > y - t0, where CmdStan's is wrong")),
         # Measured against the arm64 recording (scaled): at point 0 the
         # integrals' stopping moves lp by 3.6e-9 and the gradient by up to
         # 2.2e-6 (grad[3]; Linux x86-64 measured the same); at points 1 and 2

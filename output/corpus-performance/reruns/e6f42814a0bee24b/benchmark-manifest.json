@@ -1,0 +1,348 @@
+{
+  "identity": {
+    "config": {
+      "bench": "/Users/xitrium/claud/stanli-lir/wt-bench-0380/build-rel/bench_grad",
+      "build_timeout": 900,
+      "cmdstan": "/Users/xitrium/claud/stanli-lir/wt-bench-0380/deps/cmdstan",
+      "corpus": "all",
+      "filter": "",
+      "gradient_timeout": 60,
+      "measure_ms": 40,
+      "models": "accel_splines,arK,arma11,bayesdfa_dfa,bayesdfa_dfa_gp,beeguts_guts_sd,blr,ch09_m9_5,ch12_m12_1,sw_vonmises,sw_weibull,sw_weights,sw_zi_binomial,sw_zi_negbin,sw_zi_poisson,walker_rw1_model,walker_rw1_model_naive,wells_daae_c_model,wells_dae_c_model,wells_dae_inter_model,wells_dae_model,wells_dist,wells_dist100_model,wells_dist100ars_model,wells_interaction_c_model,wells_interaction_model",
+      "pdb": "/Users/xitrium/claud/stanli-lir/wt-bench-0380/deps/posteriordb",
+      "points": 10,
+      "rounds": 6,
+      "stanc": "/Users/xitrium/claud/stanli-lir/wt-bench-0380/deps/stanc3/stanc-pinned",
+      "stancflags": "",
+      "stanli_compile": "/Users/xitrium/claud/stanli-lir/wt-bench-0380/deps/stanc3/embed/1624bc0f9ef453ec/stanli-compile",
+      "warmup_ms": 20
+    },
+    "executables": {
+      "bench": "302e7d9d0dcbed72889033682a9dcc910042473f0a1f1d1d170c24f5c36ba029",
+      "stanc": "d549f0ddbccff17f6b882a54109339f2a0f718b3d1fc09fce118ccdf452adc2d",
+      "stanli_compile": "8c639c8b7979428f795b7d78f1b35c7f45dcd4bf0b3ded66ac856d4ffd01fdcf"
+    },
+    "inputs": {
+      "accel_splines": {
+        "collection": "posteriordb",
+        "data": "ef8260893b04ac52d43c71fb2819b5e187c7112f9ccc2ccb3640c375516818e9",
+        "gradient_count": 1858733,
+        "point_source": "reference_run",
+        "points_sha256": "3be85979f1ab6f873c54d9e69844f155842c40fe4c385cb6c31d9696647bae22",
+        "reference_sha256": "9235434a2d4b853c86fc04ea4451081cabf3952d3405f3a01ebfe6be8cdf8b12",
+        "stan": "9996e181a5d23d8c2a127adfa19c4c1e12051abf91539ce40a14249fc94d8bae"
+      },
+      "arK": {
+        "collection": "posteriordb",
+        "data": "8c561dcceb3e74654097f25f07277cd5448fc175f4a2589962bb817a54e4e742",
+        "gradient_count": 59092,
+        "point_source": "reference_run",
+        "points_sha256": "edfb7ae25bfa8b94cb4eb0415b954ebfbb759e19efa9f5200dae11d07f3fe3d2",
+        "reference_sha256": "6b5d233797b8198a3338072666d84b2dda272e44c957aa643cc627b284270d59",
+        "stan": "fd5c71a891f648de3b9b65e2a65885c974fd9478b0a137b6b229f76ff4e01de6"
+      },
+      "arma11": {
+        "collection": "posteriordb",
+        "data": "42dae9f7ccca02a5e62f6e89e6e0ffcc15dee5d42638d7540147b0c8b88b8cab",
+        "gradient_count": 11165,
+        "point_source": "reference_run",
+        "points_sha256": "e6803b5488b5cc912ffe04d8dd74bfb393be2a5b74e2ca9a833f6fd52c9e51ab",
+        "reference_sha256": "618127a8ccce8f89f4cb45171dd6d109c93d8b39e14e36eb941d5ffa12a4f8a2",
+        "stan": "aa713e50a5154ab9efda30f2b5fe320d6a77510434ff73cef6708cbf72d1fae8"
+      },
+      "bayesdfa_dfa": {
+        "collection": "bayesdfa",
+        "data": "3c98d5c636121a97033430e88b737c67e52818e917e6e0a78bee14cb175566a1",
+        "gradient_count": 170891,
+        "point_source": "reference_run",
+        "points_sha256": "022c8e0d7afde630b9307ca1c3560a69f0a53f5241b6b220f42e53274f2a284f",
+        "reference_sha256": "596defcbd110f4d1c31e309ec446be77b8ffe276a022abf3730d660b74733a3e",
+        "stan": "4b553e775035a3965f9500391355ba9d10a385a0d9e9d9e8a15590e0eb4fc363"
+      },
+      "bayesdfa_dfa_gp": {
+        "collection": "bayesdfa",
+        "data": "5893400fe1151dd5da90a55c1f6b4cc066c6b6a0d0d71e7bcd53b55bae357493",
+        "gradient_count": 86080,
+        "point_source": "reference_run",
+        "points_sha256": "f07a51b5d094ca5549196c628ed82e3f50e4592e1fa2f320cc8c8f8059a4bb91",
+        "reference_sha256": "8a4b230e1bd42b7a55d53501b6c97d91ca8a48d6b96bc9ff55d37a93b6107ef5",
+        "stan": "4b553e775035a3965f9500391355ba9d10a385a0d9e9d9e8a15590e0eb4fc363"
+      },
+      "beeguts_guts_sd": {
+        "collection": "beeguts",
+        "data": "f517f301749b6439b48ee7350aff75062ce596fc1f9b2e5a4016388042f54933",
+        "gradient_count": 18876,
+        "point_source": "reference_run",
+        "points_sha256": "d1e4a310f669b76d585dcebb9dafe6e9888e17dfbc21481bd72a67c0d1948154",
+        "reference_sha256": "fef172dcb120452f5a8681ebca339a3d5b7f3fad8d6bda2a66082d3c1c2c09fb",
+        "stan": "873a376ace0aed82cb1dc6a64425a3f779554ea262b89bb6506bb6362c838a39"
+      },
+      "blr": {
+        "collection": "posteriordb",
+        "data": "d78239c2ff72fb578461d3ed4494f8c5d46e9089c61b4275d7c2f530452e3e9e",
+        "gradient_count": 32350,
+        "point_source": "reference_run",
+        "points_sha256": "517fa5706130cabf8abc23d8ad4242ca174a1d647dbdf0057142810a6c4f9343",
+        "reference_sha256": "4d858b6403ff4fbc9e473c15a6fc0a6cbc12b3418e0b06d4c3f3968c4656b16b",
+        "stan": "e6407c4391ab11c0b59f17f3a04132df87aa69b7dae459e173036f16f9e8b161"
+      },
+      "ch09_m9_5": {
+        "collection": "rethinking",
+        "data": "d7fa0b6f011c1a0d034a4f8b1cf3529208b1e8e10a28def6ea074d8b8ebbf8ba",
+        "gradient_count": 398076,
+        "point_source": "reference_run",
+        "points_sha256": "d64fd1241565e2b1026b79882cadfd8f004a8c7af67e23b8072faaa512f59d2c",
+        "reference_sha256": "5f2ecbdbcf7e3b621d983315dca11ab81f025db43070ee8750785781d765e23c",
+        "stan": "b59d4cd338c07d6d7ed15040405fd1f35242c16a255e4efd0b5709ad45e068d8"
+      },
+      "ch12_m12_1": {
+        "collection": "rethinking",
+        "data": "adb4fbdfca519159cf87f6ca038af06e3a260fa9f0d7069b544ae9f7a3a0024f",
+        "gradient_count": 11834,
+        "point_source": "reference_run",
+        "points_sha256": "35aaadf620c23b563e19ba2b9ecc7c4b94876d827853ab4b6c69e46fc4d150b7",
+        "reference_sha256": "9b554babdb45f9f576b78bb01a673f6b27f3efc8d591b11a39613b4376c65c9f",
+        "stan": "a8ecc58377228e5e1435d4a49e6d2ad8351981e5dcd79cc5a0951f9057301790"
+      },
+      "sw_vonmises": {
+        "collection": "brms",
+        "data": "052e7844af5b34908baca5b2322ae346e45e1bfc54ad6ef921ed71e70a797b1d",
+        "gradient_count": 730089,
+        "point_source": "reference_run",
+        "points_sha256": "957dfe044945e88ce9b29bdc8d77146c4b9f2f2897b50e9b61629098db3fc3cd",
+        "reference_sha256": "3eac403bc9a1dc748d22243e068f82b615f40a9585225d634874439bb8250e24",
+        "stan": "18fdd22094ddc217bb7fa9f8f6938de470ab4879da77c99f610f97075a984fec"
+      },
+      "sw_weibull": {
+        "collection": "brms",
+        "data": "5f283d724a9a1458f6c31a5493ade456303bed40740b34494d83f62057e05ba2",
+        "gradient_count": 10314,
+        "point_source": "reference_run",
+        "points_sha256": "7126a1db561061149c5f2c7a722ed4a347908bf8f92d3165227482a378e61268",
+        "reference_sha256": "533734e64f284a99e01b43a59a8001c238223e1b627f3b135e3c37fa561748dd",
+        "stan": "2645c9f84aa0d0bb43b3a8c94767d9d2ad03cf48cca62414d5b31a429e27b56c"
+      },
+      "sw_weights": {
+        "collection": "brms",
+        "data": "fffd6e26d25e9da95052493a5d5bd2c8e3dc797d2035d1c60ff6b5b8f62f161b",
+        "gradient_count": 9979,
+        "point_source": "reference_run",
+        "points_sha256": "0e9482a481e17e1dbe16f31f140bfdc8cb0df138df00f1f61b946b1bd952ce86",
+        "reference_sha256": "7281740edf138ff7fdb2fc7a4736b9b8c25a82e60e5ec97c14dc7ad85b3f3881",
+        "stan": "f20d53a02af38a919a97dac02413834c9a97dd6b15a2c71d46bd9f83c85e808a"
+      },
+      "sw_zi_binomial": {
+        "collection": "brms",
+        "data": "3a6c7c25be8de0f1948002f657ca31466a19c34333580411e36635c28bde4331",
+        "gradient_count": 10176,
+        "point_source": "reference_run",
+        "points_sha256": "283449cb5fafd834c6142f66cc2545e3f0b87ed3114618c125fc1e8a04826353",
+        "reference_sha256": "d70a3b7d18fe0fe112b758d9deb0c0497f6a6992fbad6d2b408abfd6bc54844f",
+        "stan": "b3f73db46872be9eba5587e9c45493d1d062721d996fa46659365eb03c5ac129"
+      },
+      "sw_zi_negbin": {
+        "collection": "brms",
+        "data": "a2a77324440fb1d54978654f85243b61e8b6688b356b3479ba40ba37d6d0f8cf",
+        "gradient_count": 20505,
+        "point_source": "reference_run",
+        "points_sha256": "614b58ac8d4e877138fd0af7a0dfe26b1af4e67219e64e7d783c1520dae4d517",
+        "reference_sha256": "dab1eb746c1ba74c0dae023f76c0a04c754b13cedd094ca69ca3f326909715cc",
+        "stan": "75a732ea0e6f5e8e5a3338aad008e36b1111bbfc6aa34b02225d2ca27ed1e8e0"
+      },
+      "sw_zi_poisson": {
+        "collection": "brms",
+        "data": "a2a77324440fb1d54978654f85243b61e8b6688b356b3479ba40ba37d6d0f8cf",
+        "gradient_count": 11501,
+        "point_source": "reference_run",
+        "points_sha256": "2ef50f6df4501b3167d4e236eb3c7862807082aae4e66d114a825584d840a251",
+        "reference_sha256": "735a2444f8c2d3317ede704ad84b5a41ef956080d38c2ee832684204ccc9625f",
+        "stan": "69da0792ba895ba3d8b68a82de799b92789affbdc3b5ff7e5650c2ef12eaa2c5"
+      },
+      "walker_rw1_model": {
+        "collection": "walker",
+        "data": "91da9da799fa81f8e3dabbcec2ec247d78bbd25cfabce7596aefc49c4fafd392",
+        "gradient_count": 16897,
+        "point_source": "reference_run",
+        "points_sha256": "6506dcd3ed26e8444072277588d48b96ecb7f825f863c72a76f0768124377aba",
+        "reference_sha256": "3ac7194872ac7bba645ca612ce0c0526a9f2e583057831d75ba7b9007bfa4ec5",
+        "stan": "98aa8d1021416f93247a3abf679da192ad408db0e1e3d3937585c45fe13ec2ef"
+      },
+      "walker_rw1_model_naive": {
+        "collection": "walker",
+        "data": "5093679e1766b0a3f2405cc701d585c58d4ed1fca6e2a7353ff3e679c4cdccef",
+        "gradient_count": 453368,
+        "point_source": "reference_run",
+        "points_sha256": "69bb0d916bb2442f781ba8d84e6f8c53bf5b8be74f729266f7c176e5d0a53e8d",
+        "reference_sha256": "e893839d4ba44ff3a9d609a46d129df2910b217123b3f362bc7bb374422ae659",
+        "stan": "3cf85a1cc9f9d3c78014b39e6aa7074a834a2f11d018ec3e7e4219dcf8d3d136"
+      },
+      "wells_daae_c_model": {
+        "collection": "posteriordb",
+        "data": "dfa61ec04d9785a0b811553d1366221fd75f509b0c308275cd314df2cc2b879c",
+        "gradient_count": 17564,
+        "point_source": "reference_run",
+        "points_sha256": "06f54198d791218d455814cf3560ceafbd13f2e94738c7279adc1b7f990d1a93",
+        "reference_sha256": "71794691c5f033876c1be2b03867edb7ea68f2b27027761d334a551f6b669210",
+        "stan": "0791694f69f5c63c9aff64c4b88a857df9d14cbca01594c4de5df290a6553708"
+      },
+      "wells_dae_c_model": {
+        "collection": "posteriordb",
+        "data": "dfa61ec04d9785a0b811553d1366221fd75f509b0c308275cd314df2cc2b879c",
+        "gradient_count": 16469,
+        "point_source": "reference_run",
+        "points_sha256": "5d419ea84a03262a57a881b60280123c807091a7a126e5bdc7ea893a441ee5b0",
+        "reference_sha256": "483694908908248496a5130cf78df4c3a46a6f064f6046466a6fde9c981d18b0",
+        "stan": "0284ca32ef2523fb09f5be590e5415de7a40b09d24d068f10c3062a44b0eb331"
+      },
+      "wells_dae_inter_model": {
+        "collection": "posteriordb",
+        "data": "dfa61ec04d9785a0b811553d1366221fd75f509b0c308275cd314df2cc2b879c",
+        "gradient_count": 12842,
+        "point_source": "reference_run",
+        "points_sha256": "b28157e6dc6d3bdb768b5e2e40a4c0f7654e6517940e42ba77bf1814d6ecabe9",
+        "reference_sha256": "7c30e8549865b55acfc95b3c00da3373127e4266624f9aa45083c9c38489f2b7",
+        "stan": "6c97e5b043c59f7ec82f94148354f157b52185ac73d368d25143732b425e1698"
+      },
+      "wells_dae_model": {
+        "collection": "posteriordb",
+        "data": "dfa61ec04d9785a0b811553d1366221fd75f509b0c308275cd314df2cc2b879c",
+        "gradient_count": 24245,
+        "point_source": "reference_run",
+        "points_sha256": "2d98b5e7ac3e4086ad99f95b0b4fec314b194350ff7d71c0acf3f55f72afd193",
+        "reference_sha256": "af9acf7a4c10b2636de25947cba68ed3ff31cc943f80b79ec1d7e657b95b23f9",
+        "stan": "5c0dc0d1ea6c201de429ad018a7abeeb13593cecb1be0dbf59c4a388a2c5f5e0"
+      },
+      "wells_dist": {
+        "collection": "posteriordb",
+        "data": "dfa61ec04d9785a0b811553d1366221fd75f509b0c308275cd314df2cc2b879c",
+        "gradient_count": 26528,
+        "point_source": "reference_run",
+        "points_sha256": "93e1027b44efa55f1fcbaba7f60650463fc6783005dcb3ddd562dfb47c763f1d",
+        "reference_sha256": "ab35681c75430b469da1210d97a47e28a293f0a254f3d3a94b09a11ccfe90550",
+        "stan": "33d67128b28b9d4b57c4cd1881a0da40a627334d1fe2ea9b07736c451199afef"
+      },
+      "wells_dist100_model": {
+        "collection": "posteriordb",
+        "data": "dfa61ec04d9785a0b811553d1366221fd75f509b0c308275cd314df2cc2b879c",
+        "gradient_count": 11513,
+        "point_source": "reference_run",
+        "points_sha256": "e808cbf57500137fd0c0bb64147f123c9c419ea65046d0e4227554cd909b27d0",
+        "reference_sha256": "6d615444dc34ff339a145c9c361986aac582a94460a78a7eea80faffb12c3d35",
+        "stan": "e32bd4a05563e46dd0d678659eb167be2abcc377b080183ae7087a0c7cb518c5"
+      },
+      "wells_dist100ars_model": {
+        "collection": "posteriordb",
+        "data": "dfa61ec04d9785a0b811553d1366221fd75f509b0c308275cd314df2cc2b879c",
+        "gradient_count": 19096,
+        "point_source": "reference_run",
+        "points_sha256": "f214cd5d021d8185bbdd8d4eec6d2745da08e980b27e9d3c3620dde84046d837",
+        "reference_sha256": "4f4598ee2e7e8915a129ecbca262e6123ed41bf1a41e708366273ebdcbee9f82",
+        "stan": "3a7b224616882026bd1bb2d34c21ed12b1eed58159df88e3f5c2fe72eeeaccdf"
+      },
+      "wells_interaction_c_model": {
+        "collection": "posteriordb",
+        "data": "dfa61ec04d9785a0b811553d1366221fd75f509b0c308275cd314df2cc2b879c",
+        "gradient_count": 11150,
+        "point_source": "reference_run",
+        "points_sha256": "41ebe64367c36a62900490f350ad0e580f32eb9fa74042605844b5ae45bcdcdb",
+        "reference_sha256": "10594bd1ffd0a0b187552b97f9d126d25fe25f19ac3398db784e500bcc048fa8",
+        "stan": "6e288f00a6d9acc05a2eaeb3f298797a3afd36800f8500928aaf3f23a1e6fee0"
+      },
+      "wells_interaction_model": {
+        "collection": "posteriordb",
+        "data": "dfa61ec04d9785a0b811553d1366221fd75f509b0c308275cd314df2cc2b879c",
+        "gradient_count": 32082,
+        "point_source": "reference_run",
+        "points_sha256": "c645648d891f2723f394e9c76fc27d2fffdc246eccb60d7ccf79f96bd80bc04d",
+        "reference_sha256": "01047327f4d0d9bef005639fd0d654b81d0f4c9a76d4f75c99c0f882cfb18a7c",
+        "stan": "42d51e3a6d1325703f4ec4f8f3b934f7a2d5b1ab8dc8be96e9771d229d92a087"
+      }
+    },
+    "machine": {
+      "host": "Seans-Mac-Studio.local",
+      "logical_cpus": 32,
+      "platform": "macOS-26.6.2-arm64-arm-64bit",
+      "processor": "arm"
+    },
+    "points_file_sha256": "191a38e9d7435b5c3b595797f0edba3fffe5f66fbb77c439cecaced74f62c6e0",
+    "protocol": "stanli-corpus-v6",
+    "reference_settings": {
+      "chains": 1,
+      "delta": 0.8,
+      "draws": 1000,
+      "max_depth": 10,
+      "points": 10,
+      "save_warmup": true,
+      "seed": 1,
+      "warmup": 1000
+    },
+    "sources": {
+      "harnesses/corpus_bench.py": "847daef0498d46f3bd7dede114e87c6b33cc59ab521f3387fb803c72c0ae882a",
+      "tools/bench_cmdstan_grad.cpp": "eb4ef7c0bb27aac34a189f605af5ed0ea0869928293ce5f0aa1793a3a782536f",
+      "tools/bench_grad.cpp": "c0f11d8087cc7b294909872673107dfe067de5749b37f8bd1291a97c6dd8a0b0",
+      "tools/benchmark_timer.hpp": "08c7b09589d126d78b91b8f81e53b8f772f58dbcdc906bad9ca70397d13181d4",
+      "tools/cmdstan_ref.py": "7201b28ffbb40a2b18669646e852e0b4741adb84e0ba31b11f033536724a9658",
+      "tools/corpus_inventory.py": "5e100d7fb0310a19ec3cc686ae691d9834cf30b259124522e47a509dfec41205",
+      "tools/numerical_gates.py": "0703ed8f88d065a1cfc791a80891981ef3fe18d126ac2a98f67888abd6a80e6a",
+      "tools/verify_refs.py": "189786c1e52d130f2f708a98582f8770f7aa056295976ab1e3ccca11d7dfe31c"
+    },
+    "stanli_source": {
+      "head": "ffb6ee3a99dfa658b7e11c6fe7decac98d9fd1b3",
+      "tracked_diff_sha256": "587a92f7ba625294a5d90c66db5dd67e224ec98625dd22292285fdbd9b7bb636"
+    },
+    "threads": {
+      "MKL_NUM_THREADS": "1",
+      "OMP_NUM_THREADS": "1",
+      "OPENBLAS_NUM_THREADS": "1",
+      "STAN_NUM_THREADS": "1",
+      "VECLIB_MAXIMUM_THREADS": "1"
+    },
+    "toolchains": {
+      "build_environment": {
+        "CC": null,
+        "CFLAGS": null,
+        "CPPFLAGS": null,
+        "CXX": null,
+        "CXXFLAGS": null,
+        "LDFLAGS": null,
+        "MAKEFLAGS": null
+      },
+      "clang_sha256": "b8763cf250e607a778bb4603cecb5b90338814d0a3dfcba0d57b1de242f610e9",
+      "cmdstan": {
+        "head": "d3d5df6a22565edbe13edbd4eb40762cc8c5a4d6",
+        "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "libraries": {
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_cvodes.a": "3c7398013f7c7c2d271be1107495b4af3fa6c91ce4b276987e7da589c1b3a9ab",
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_idas.a": "c4fa89a1f841cba924769baf133fa60cd0fac4a94c1c3bfd247664600de62ca7",
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_kinsol.a": "9c277256b65e09dc5b77e26ccf9c967cbd612c7f86f9334e334ed1678c19a2b7",
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_nvecserial.a": "d1ea28ff4d38bb0e14febc427c257e67141451399ceb3a4f70ad348cfb2e60f3",
+        "stan/lib/stan_math/lib/tbb/libtbb.dylib": "3e1261fbe451cdfd7eddb0c93507065128c8ab02d4fcbbbfb20385a61f6f5289",
+        "stan/lib/stan_math/lib/tbb/libtbbmalloc.dylib": "9a6247602224ac8e233f06e381e38be4797a8120c9944828eeba971e75c5879f",
+        "stan/lib/stan_math/lib/tbb/libtbbmalloc_proxy.dylib": "0aba46a96c6c38bb32f8a7aa43dfd8d0b9aa1bc8537a1160d22b566dc8304e21"
+      },
+      "math": {
+        "head": "5252d51d47c1d5e78005fc043ad996fad6dd8da8",
+        "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stan": {
+        "head": "a6806ef8477a7b5f65b27449ec33528c162bc024",
+        "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stanli_fmt": {
+        "head": "40626af88bd7df9a5fb80be7b25ac85b122d6c21",
+        "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stanli_math": {
+        "head": "5252d51d47c1d5e78005fc043ad996fad6dd8da8",
+        "tracked_diff_sha256": "a46ab8328d3da9cfaa9b5787dc73261f9f96d46bf6a935d1af1e1aed6a8040eb"
+      },
+      "stanli_stan": {
+        "head": "a6806ef8477a7b5f65b27449ec33528c162bc024",
+        "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    }
+  },
+  "run_id": "e6f42814a0bee24b",
+  "started_utc": "2026-12-18T14:35:23Z"
+}

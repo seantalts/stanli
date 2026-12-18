@@ -33,6 +33,7 @@ RULES = (
     ("Boost, NUTS, libc\\+\\+",
      re.compile(r"boost::|stanli::(nuts|walnuts)|^_?std::|__cxx")),
     ("stan-math, everything else", re.compile(r"stan::math::|stan::")),
+    ("veclift JIT", re.compile(r"veclift::")),
     ("stanli itself", re.compile(r"stanli::")),
 )
 
