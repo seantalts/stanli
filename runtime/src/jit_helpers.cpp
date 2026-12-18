@@ -798,9 +798,11 @@ int32_t h_fill_ctxs(IrFrame* f, const CtxFill* c) noexcept {
     ctx.eval_state = f->eval_state;
     ctx.unit_seed = s->unit_seed;
     ctx.state = f->states ? f->states[s->site] : nullptr;
-    ctx.dyn_lengths = 0;
-    ctx.dyn_extent_in = -1;
-    ctx.dyn_capacity = 0;
+    // h_kernel_dyn sets these on each call too; a ranged call that
+    // jit_microjit_ops.cpp makes inline reads them from here.
+    ctx.dyn_lengths = s->dyn_lengths;
+    ctx.dyn_extent_in = s->dyn_extent_in;
+    ctx.dyn_capacity = s->dyn_capacity;
     ctx.scratch = nullptr;
     ctx.out_adj = 0.0;
     ctx.out2_adj = 0.0;

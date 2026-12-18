@@ -3791,6 +3791,158 @@ void test_block_chunk_invariant_target() {
 // a compensated LogMix, and atan's
 // pullback where x * x overflows. Each JIT must give the interpreter's
 // bits, and the C++ JIT must run every adjoint op natively.
+// Indices read from a Const table of ints (as preparation stores a data
+// index): an index check that every table element passes can go, and any
+// other table keeps its checks. lp = sum_k log(p[t[k]]) with a 0-based t,
+// and sum_k log(p[c[k] - 1]) with a 1-based c that CheckIndex checks first
+// (that check stays; the Sub hides the table from the Extract). A 0-based
+// table with one element past the end, one below zero or one that is not
+// an int, and a 1-based one with a 0 or an element past the end, must fail
+// as the interpreter does, on every engine.
+void test_table_read_ranges() {
+  constexpr int kTrips = 70, kLen = 40;
+  std::vector<double> fits(kTrips);
+  for (int k = 0; k < kTrips; ++k) fits[k] = (k * 7) % kLen;
+  std::vector<double> past = fits, neg = fits, half = fits, ones(kTrips), zero,
+                      over;
+  past[65] = kLen;
+  neg[30] = -1;
+  half[3] = 2.5;
+  for (int k = 0; k < kTrips; ++k) ones[k] = fits[k] + 1;
+  zero = ones;
+  zero[10] = 0;
+  over = ones;
+  over[20] = kLen + 1;
+  std::vector<double> p(kLen);
+  for (int i = 0; i < kLen; ++i) p[i] = 0.5 + 0.01 * i;
+  struct Out {
+    std::vector<double> g;
+    double lp = 0;
+    std::string error;
+  };
+  const auto run = [&](const Model& M, int engine) {
+    Out o;
+    try {
+      auto r = runner(M);
+      if (engine > 0) {
+        JitPolicy policy;
+        policy.mode = JitMode::Force;
+        policy.cpp_jit = engine == 2;
+        JitEntries e;
+        e.fwd = M.ad.fwd_fn;
+        e.bwd = M.ad.bwd_fn;
+        const auto code = JitRunner::compile(M.m, e, policy, "table reads");
+        expect_true("table reads compiles", code->compiled());
+        r->set_jit(code);
+      }
+      o.g = gradient(*r, p, &o.lp);
+    } catch (const std::exception& x) {
+      o.error = x.what();
+    }
+    return o;
+  };
+  for (const bool one_based : {false, true}) {
+    for (const auto* entries :
+         one_based
+             ? std::vector<const std::vector<double>*>{&ones, &zero, &over}
+             : std::vector<const std::vector<double>*>{&fits, &past, &neg,
+                                                       &half}) {
+      auto M = make([&](Builder& b) {
+        const ValueId pv = b.param(Type::vec(kLen));
+        const ValueId t = b.constant_vec(*entries);
+        const auto out = b.for_loop(
+            b.constant_i32(0), b.constant_i32(kTrips - 1), {b.constant(0.0)},
+            [&](ValueId k, const std::vector<ValueId>& c) {
+              ValueId at = b.extract(t, {k});
+              if (one_based)
+                at = b.binary(BinaryOp::Sub, b.check_index(at, kLen),
+                              b.constant(1.0));
+              const ValueId l = b.unary(UnaryOp::Log, b.extract(pv, {at}));
+              return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], l)};
+            });
+        b.target_add(out[0]);
+      });
+      const bool ok = entries == &fits || entries == &ones;
+      const std::string tag = std::string("table reads ") +
+                              (one_based ? "1-based " : "0-based ") +
+                              (ok ? "in range" : "bad entry");
+      const Out want = run(*M, 0);
+      expect_true(tag + " interpreter " + (ok ? "runs" : "fails"),
+                  want.error.empty() == ok);
+      if (!jit_available()) continue;
+      for (int engine : {1, 2}) {
+        const Out got = run(*M, engine);
+        const std::string who = tag + (engine == 2 ? " cpp_jit" : " jit");
+        expect_true(who + " same error: '" + got.error + "'",
+                    got.error == want.error);
+        bool same = got.g.size() == want.g.size() && same_bits(got.lp, want.lp);
+        for (size_t k = 0; same && k < got.g.size(); ++k)
+          same = same_bits(got.g[k], want.g[k]);
+        expect_true(who + " same bits", !ok || same);
+      }
+    }
+  }
+}
+
+// A loop carries an I32 value that is not an int: CheckIndex passes 1.5
+// through (it checks the range only), and each trip adds ToI32 of it, which
+// truncates to 1. The JITs carry an i32 shadow of the loop value; it must not
+// stand for the double. 2^31 (in range for the extent) fails ToI32.
+void test_loop_int_shadow_not_exact() {
+  for (const double x : {1.5, 2.0, 2147483648.0}) {
+    auto M = make([&](Builder& b) {
+      const ValueId a = b.param(Type::scalar());
+      const ValueId c = b.check_index(b.constant(x), 4294967295ll);
+      const auto out = b.for_loop(
+          b.constant_i32(0), b.constant_i32(69), {c, a},
+          [&](ValueId, const std::vector<ValueId>& v) {
+            const ValueId t =
+                b.cast(CastOp::ToF64, b.cast(CastOp::ToI32, v[0]));
+            return std::vector<ValueId>{v[0], b.binary(BinaryOp::Add, v[1], t)};
+          });
+      b.target_add(out[1]);
+    });
+    const std::string tag = "loop int shadow x=" + std::to_string(x);
+    struct Out {
+      double lp = 0;
+      std::vector<double> g;
+      std::string error;
+    };
+    const auto run = [&](int engine) {
+      Out o;
+      try {
+        auto r = runner(*M);
+        if (engine > 0) {
+          JitPolicy policy;
+          policy.mode = JitMode::Force;
+          policy.cpp_jit = engine == 2;
+          JitEntries e;
+          e.fwd = M->ad.fwd_fn;
+          e.bwd = M->ad.bwd_fn;
+          const auto code = JitRunner::compile(M->m, e, policy, tag);
+          expect_true(tag + " compiles", code->compiled());
+          r->set_jit(code);
+        }
+        o.g = gradient(*r, {0.25}, &o.lp);
+      } catch (const std::exception& ex) {
+        o.error = ex.what();
+      }
+      return o;
+    };
+    const Out want = run(0);
+    if (x == 1.5) expect_eq(tag + " interpreter lp", want.lp, 70.25);
+    if (!jit_available()) continue;
+    for (int engine : {1, 2}) {
+      const Out got = run(engine);
+      const std::string who = tag + (engine == 2 ? " cpp_jit" : " jit");
+      expect_true(
+          who + " same error: '" + got.error + "' vs '" + want.error + "'",
+          got.error == want.error);
+      expect_true(who + " same lp", same_bits(got.lp, want.lp));
+    }
+  }
+}
+
 void test_cpp_jit_inline_rules() {
   constexpr int N = 24;
   constexpr int T = 300;  // loop trips: past kFoldMinTerms, so folds compensate
@@ -3963,6 +4115,239 @@ void test_cpp_jit_inline_rules() {
         for (size_t k = 0; same && k < g_i.size(); ++k)
           same = same_bits(g_j[k], g_i[k]) || both_nan(g_j[k], g_i[k]);
         expect_true(who + " gradient", same);
+      }
+    }
+  }
+}
+
+// The tape's branch bits (kIfPushBit) and trip counts (kLoopPushTrip),
+// which the C++ JIT pushes inline while the stack has room and through
+// h_push_bit / h_push_trip when it is full. A runner's first gradient
+// starts with empty stacks, so it grows them in the middle of each loop
+// (more than 64 bits per loop); later gradients push into the old storage,
+// whose words still hold the bits of the gradient before. The conditions
+// are raw doubles (NaN, -0.0, +0.0, a subnormal, infinities: the bit is
+// c != 0.0) and the loop counter (an exact int above 1). The second point
+// flips every raw decision. Every engine must push the interpreter's bits
+// and trips and give its lp and gradient, bit for bit; the C++ JIT is also
+// run with STANLI_CPP_JIT_FORCE_SLOW, which sends every push to the helper.
+void test_tape_push_bits_trips() {
+  constexpr int N = 150;  // bit-pushing trips per If
+  constexpr int M = 70;   // outer trips of the trip-pushing loops
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  // Parameters: mu, then z[N], the raw conditions.
+  const auto point = [&](bool flip) {
+    static const double a[] = {nan, -0.0, 0.0, 1e-310, -inf, 2.5, -1.0, 0.0};
+    std::vector<double> pt{flip ? 1.3 : 0.8};
+    for (int k = 0; k < N; ++k) {
+      const double x = a[(k * 5 + k / 8) % 8];
+      const bool truthy = x != 0.0;
+      if (!flip)
+        pt.push_back(x);
+      else if (truthy)
+        pt.push_back(k % 2 ? 0.0 : -0.0);
+      else
+        pt.push_back(k % 3 == 0 ? nan : (k % 3 == 1 ? 4e-320 : inf));
+    }
+    return pt;
+  };
+  for (const bool joint : {false, true}) {
+    AdOptions opt;
+    opt.joint = joint;
+    auto M_ = make(
+        [&](Builder& b) {
+          const ValueId mu = b.param(Type::scalar());
+          const ValueId z = b.param(Type::vec(N));
+          const auto acc = b.for_loop(
+              b.constant_i32(0), b.constant_i32(N - 1), {b.constant(0.0)},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId zi = b.extract(z, {i});
+                const ValueId y1 = b.if_else(
+                    zi,
+                    [&] {
+                      return std::vector<ValueId>{
+                          b.binary(BinaryOp::Mul, mu, mu)};
+                    },
+                    [&] {
+                      return std::vector<ValueId>{
+                          b.binary(BinaryOp::Add, mu, b.constant(1.0))};
+                    })[0];
+                const ValueId y2 = b.if_else(
+                    b.cast(CastOp::ToF64, i),
+                    [&] {
+                      return std::vector<ValueId>{b.unary(UnaryOp::Exp, mu)};
+                    },
+                    [&] {
+                      return std::vector<ValueId>{
+                          b.binary(BinaryOp::Mul, mu, b.constant(3.0))};
+                    })[0];
+                return std::vector<ValueId>{b.binary(
+                    BinaryOp::Add, c[0], b.binary(BinaryOp::Add, y1, y2))};
+              });
+          b.target_add(acc[0]);
+          b.for_loop(
+              b.constant_i32(0), b.constant_i32(M - 1), {},
+              [&](ValueId i, const std::vector<ValueId>&) {
+                // A For loop whose bound varies with the outer counter.
+                b.for_loop(b.constant_i32(0), i, {},
+                           [&](ValueId j, const std::vector<ValueId>&) {
+                             b.target_add(b.binary(BinaryOp::Mul, mu,
+                                                   b.cast(CastOp::ToF64, j)));
+                             return std::vector<ValueId>{};
+                           });
+                // A For loop of 3 trips, which the C++ JIT unrolls. Its
+                // bounds are defined in the outer loop, so it pushes too.
+                b.for_loop(b.constant_i32(0), b.constant_i32(2), {},
+                           [&](ValueId j, const std::vector<ValueId>&) {
+                             b.target_add(b.binary(BinaryOp::Mul,
+                                                   b.unary(UnaryOp::Exp, mu),
+                                                   b.cast(CastOp::ToF64, j)));
+                             return std::vector<ValueId>{};
+                           });
+                // A While loop of i trips.
+                const ValueId lim = b.cast(CastOp::ToF64, i);
+                const auto w = b.while_loop(
+                    {b.constant(0.0), mu},
+                    [&](const std::vector<ValueId>& c) {
+                      return std::make_pair(b.cmp(CmpOp::Lt, c[0], lim), c);
+                    },
+                    [&](const std::vector<ValueId>& c) {
+                      return std::vector<ValueId>{
+                          b.binary(BinaryOp::Add, c[0], b.constant(1.0)),
+                          b.binary(BinaryOp::Mul, c[1], b.constant(0.5))};
+                    });
+                b.target_add(w[1]);
+                return std::vector<ValueId>{};
+              });
+        },
+        opt);
+    const std::string tag =
+        std::string("push_bits_trips joint=") + (joint ? "1" : "0");
+    int bit_ifs = 0, trip_fors = 0, trip_whiles = 0;
+    const uint32_t fwd = joint ? M_->ad.fwdbwd_fn : M_->ad.fwd_fn;
+    std::function<void(RegionId)> scan = [&](RegionId rg) {
+      for (OpId oi : M_->m.region(rg).ops) {
+        const ir::Op op = M_->m.op(oi);
+        bit_ifs += op.kind == OpKind::If && (op.law & kIfPushBit);
+        trip_fors += op.kind == OpKind::For && (op.law & kLoopPushTrip);
+        trip_whiles += op.kind == OpKind::While && (op.law & kLoopPushTrip);
+        for (int r = 0; r < op.n_regions; ++r) scan(op.region_id(r));
+      }
+    };
+    scan(M_->m.functions[fwd].body);
+    expect_true(tag + " two Ifs push bits (" + std::to_string(bit_ifs) + ")",
+                bit_ifs == 2);
+    // The joint sweep does not need the inner Fors' trip counts.
+    expect_true(tag + " loops push trips (For " + std::to_string(trip_fors) +
+                    ", While " + std::to_string(trip_whiles) + ")",
+                trip_whiles == 1 && (joint || trip_fors == 2));
+
+    // One gradient: lp, the gradient and (without joint, where the forward
+    // leaves them on the tape) the pushed bits and trips.
+    struct Run {
+      double lp = 0;
+      std::vector<double> g;
+      int64_t bit_top = -1, trip_top = -1;
+      std::vector<bool> bits;
+      std::vector<int64_t> trips;
+    };
+    const auto run = [&](InterpRunner& r, const std::vector<double>& pt) {
+      Run out;
+      out.g.assign(pt.size(), 0.0);
+      if (joint) {
+        out.lp = r.gradient(pt.data(), 1.0, out.g.data());
+        return out;
+      }
+      out.lp = r.forward(pt.data());
+      const TapeArena& t = r.frame().tape;
+      out.bit_top = t.bit_top;
+      out.trip_top = t.trip_top;
+      for (int64_t k = 0; k < t.bit_top; ++k) out.bits.push_back(t.bit_at(k));
+      out.trips.assign(t.trips, t.trips + t.trip_top);
+      r.backward(out.g.data());
+      return out;
+    };
+    const std::vector<std::vector<double>> pts{point(false), point(true),
+                                               point(false)};
+    auto r_i = runner(*M_);
+    std::vector<Run> want;
+    for (const auto& pt : pts) want.push_back(run(*r_i, pt));
+    if (!joint)
+      expect_true(tag + " interp pushes " + std::to_string(want[0].bit_top) +
+                      " bits, " + std::to_string(want[0].trip_top) + " trips",
+                  want[0].bit_top == 2 * N && want[0].trip_top == 3 * M);
+    if (!jit_available()) continue;
+    struct Engine {
+      const char* name;
+      bool cpp, force_slow;
+    };
+    std::vector<Engine> engines{{"jit", false, false}};
+    if (cpp_jit_compiled_in()) {
+      engines.push_back({"cpp_jit", true, false});
+#ifndef STANLI_NO_DEBUG_SWITCHES
+      engines.push_back({"cpp_jit force_slow", true, true});
+#else
+      std::printf("  %s: cpp_jit force_slow needs STANLI_DEBUG_SWITCHES=ON\n",
+                  tag.c_str());
+#endif
+    }
+    for (const Engine& en : engines) {
+      const std::string who = tag + " " + en.name;
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      pol.cpp_jit = en.cpp;
+      pol.stats = en.cpp;
+      JitEntries e;
+      if (joint) {
+        e.fwd = M_->ad.fwdbwd_fn;
+      } else {
+        e.fwd = M_->ad.fwd_fn;
+        e.bwd = M_->ad.bwd_fn;
+      }
+      if (en.force_slow) test_setenv("STANLI_CPP_JIT_FORCE_SLOW", "1");
+      std::string diag;
+      set_diagnostic_sink(
+          [&](const char* text, std::size_t len) { diag.append(text, len); });
+      auto code = JitRunner::compile(M_->m, e, pol, who);
+      set_diagnostic_sink(nullptr);
+      if (en.force_slow) test_unsetenv("STANLI_CPP_JIT_FORCE_SLOW");
+      expect_true(who + " compiles", code && code->compiled());
+      if (!code || !code->compiled()) continue;
+      expect_true(who + " runs natively", code->runs_native(e.fwd));
+      if (en.cpp) {
+        // Every entry's stats line says fallback_ops=0.
+        size_t lines = 0, zero = 0;
+        for (size_t at = diag.find("fallback_ops="); at != std::string::npos;
+             at = diag.find("fallback_ops=", at + 1)) {
+          ++lines;
+          zero += diag.compare(at, 15, "fallback_ops=0 ") == 0;
+        }
+        expect_true(who + " has no fallback op (" + diag + ")",
+                    lines > 0 && zero == lines);
+        // The 3-trip For pushes from the unrolled copies' code.
+        if (!joint)
+          expect_true(who + " unrolls a loop (" + diag + ")",
+                      diag.find("unrolled_loops=") != std::string::npos &&
+                          diag.find("unrolled_loops=0 ") == std::string::npos);
+      }
+      auto r_j = runner(*M_);
+      r_j->set_jit(code);
+      for (size_t p = 0; p < pts.size(); ++p) {
+        const std::string at = who + " point " + std::to_string(p);
+        const Run got = run(*r_j, pts[p]);
+        expect_true(at + " lp", same_bits(got.lp, want[p].lp));
+        bool same = got.g.size() == want[p].g.size();
+        for (size_t k = 0; same && k < got.g.size(); ++k)
+          same = same_bits(got.g[k], want[p].g[k]);
+        expect_true(at + " gradient", same);
+        if (joint) continue;
+        expect_true(at + " bit_top " + std::to_string(got.bit_top),
+                    got.bit_top == want[p].bit_top);
+        expect_true(at + " trip_top " + std::to_string(got.trip_top),
+                    got.trip_top == want[p].trip_top);
+        expect_true(at + " bits", got.bits == want[p].bits);
+        expect_true(at + " trips", got.trips == want[p].trips);
       }
     }
   }
@@ -9083,6 +9468,9 @@ int main() {
       {"block_chunk_in_registers", test_block_chunk_in_registers},
       {"block_chunk_invariant_target", test_block_chunk_invariant_target},
       {"cpp_jit_inline_rules", test_cpp_jit_inline_rules},
+      {"tape_push_bits_trips", test_tape_push_bits_trips},
+      {"table_read_ranges", test_table_read_ranges},
+      {"loop_int_shadow_not_exact", test_loop_int_shadow_not_exact},
       {"block_simd_parity", test_block_simd_parity},
       {"block_lane_call_unary", test_block_lane_call_unary},
       {"block_lane_call_binary", test_block_lane_call_binary},

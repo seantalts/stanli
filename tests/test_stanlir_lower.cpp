@@ -1688,6 +1688,17 @@ bool same_bits(const std::vector<double>& a, const std::vector<double>& b) {
           std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0);
 }
 
+// The same bits, except that any NaN matches a NaN: generated code may
+// give a NaN another sign or payload than the interpreter's.
+bool same_values(const std::vector<double>& a, const std::vector<double>& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t k = 0; k < a.size(); ++k)
+    if (std::memcmp(&a[k], &b[k], sizeof(double)) != 0 &&
+        !(std::isnan(a[k]) && std::isnan(b[k])))
+      return false;
+  return true;
+}
+
 struct Jac {
   std::vector<double> out, jac;
 };
@@ -1803,15 +1814,20 @@ void check_fused(const std::string& name,
   std::vector<int64_t> lens;
   for (ValueId p : m.functions[ad.fwd_fn].params)
     lens.push_back(m.type(p).size());
-  std::vector<Jac> by_engine[2];
-  for (int native = 0; native < 2; ++native) {
+  // Engines: the interpreter, Cranelift and the C++ JIT (which falls back
+  // to Cranelift where it is not built).
+  std::vector<Jac> by_engine[3];
+  for (int native = 0; native < 3; ++native) {
     if (native && !jit_available()) break;
-    const std::string tag = name + (native ? " native" : " interp");
+    const std::string tag = name + (native == 2 ? " cpp_jit"
+                                    : native    ? " native"
+                                                : " interp");
     InterpRunner oracle(m, ad, program->plain_fn);
     InterpRunner fused(m, ad, program->plain_fn);
     if (native) {
       JitPolicy policy;
       policy.mode = JitMode::Force;
+      policy.cpp_jit = native == 2;
       JitEntries e;
       e.fwd = ad.fwd_fn;
       e.bwd = ad.bwd_fn;
@@ -1850,14 +1866,17 @@ void check_fused(const std::string& name,
       by_engine[native].push_back(got);
     }
   }
-  if (!by_engine[1].empty())
+  for (int native = 1; native < 3; ++native) {
+    if (by_engine[native].empty()) continue;
+    const std::string who = native == 2 ? " cpp_jit" : " native";
     for (size_t k = 0; k < inputs.size(); ++k) {
       const std::string at = name + " input " + std::to_string(k);
-      expect_true(at + " native results match the interpreter",
-                  same_bits(by_engine[1][k].out, by_engine[0][k].out));
-      expect_true(at + " native rows match the interpreter",
-                  same_bits(by_engine[1][k].jac, by_engine[0][k].jac));
+      expect_true(at + who + " results match the interpreter",
+                  same_values(by_engine[native][k].out, by_engine[0][k].out));
+      expect_true(at + who + " rows match the interpreter",
+                  same_values(by_engine[native][k].jac, by_engine[0][k].jac));
     }
+  }
   // The runner seam, with the program's own JIT slot.
   StanLirRunner r(program, true);
   const Jac want = by_engine[0].empty() ? Jac{} : by_engine[0][0];
@@ -1921,6 +1940,90 @@ void test_ode_callback() {
   r.callback_backward(seed, g2.data());
   for (int j = 0; j < 4; ++j) expect_eq("ode sweep repeat", g1[j], g2[j]);
   check_fused("ode", res.program, {in, {-3.5, 0.0, -0.0, 1e-300}});
+}
+
+// An ODE right-hand side with quotients, whose partials run as callback
+// Div rules (the C++ JIT emits them inline):
+//   f(t, y, theta) = [y[1] / theta, theta / y[2] + y[2] / y[2]]'
+// at ordinary points, a zero denominator, a subnormal one and NaN.
+void test_ode_callback_div() {
+  FunDef f;
+  f.name = "qf";
+  f.arg_names = {"t", "y", "theta"};
+  f.arg_views = {kReal, kVec, kReal};
+  f.arg_data_only = {true, false, false};
+  f.results = {kVec};
+  const auto y = [](long k) {
+    return index(var("y", kVec), {single(lit_int(k))});
+  };
+  Expr row = fun("FnMakeRowVec",
+                 {fun("Divide__", {y(1), var("theta")}),
+                  add(fun("Divide__", {var("theta"), y(2)}),
+                      fun("Divide__", {y(2), y(2)}))},
+                 kRowVec, Expr::Lib::Internal);
+  f.body = {ret(fun("transpose", {row}, kVec))};
+  const FunMap funs{{"qf", &f}};
+  std::vector<CallbackArg> args(1);
+  args[0].is_param = true;
+  args[0].len = 1;
+  const LowerResult res = compile_ode_callback(f, funs, 2, args);
+  if (!res.ok) {
+    ++failures;
+    std::printf("FAIL ode div callback refused: %s\n", res.why.c_str());
+    return;
+  }
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  // inputs: t, y[2], theta
+  check_fused("ode div", res.program,
+              {{0.25, 0.7, -1.3, 2.5},
+               {0.0, 0.0, 1e-310, 3.0},
+               {0.0, 2.0, 0.0, 1e-300},
+               {0.0, 1e300, -1e-308, 0.0},
+               {0.0, 1.0, nan, 2.0}});
+}
+
+// erfc in a callback: its pullback, s * erfc_slope(x), with the |x| <= 2
+// split (1.9 and 1.99 square with an error that the far form would use), the
+// square-error correction past it and -0.0 where exp(-x x) underflows (x past
+// about 27.3).
+//   qf(t, y, theta) = [erfc(y[1] * theta), erfc(y[2])]'
+void test_ode_callback_erfc() {
+  FunDef f;
+  f.name = "qf";
+  f.arg_names = {"t", "y", "theta"};
+  f.arg_views = {kReal, kVec, kReal};
+  f.arg_data_only = {true, false, false};
+  f.results = {kVec};
+  const auto y = [](long k) {
+    return index(var("y", kVec), {single(lit_int(k))});
+  };
+  Expr row = fun("FnMakeRowVec",
+                 {fun("erfc", {mul(y(1), var("theta"))}), fun("erfc", {y(2)})},
+                 kRowVec, Expr::Lib::Internal);
+  f.body = {ret(fun("transpose", {row}, kVec))};
+  const FunMap funs{{"qf", &f}};
+  std::vector<CallbackArg> args(1);
+  args[0].is_param = true;
+  args[0].len = 1;
+  const LowerResult res = compile_ode_callback(f, funs, 2, args);
+  if (!res.ok) {
+    ++failures;
+    std::printf("FAIL ode erfc callback refused: %s\n", res.why.c_str());
+    return;
+  }
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  // inputs: t, y[2], theta
+  check_fused("ode erfc", res.program,
+              {{0.25, 0.7, -1.3, 2.5},
+               {0.0, 2.0, 2.0, 1.0},
+               {0.0, 1.9, 1.99, 1.0},
+               {0.0, 1.0, -2.0000000000000004, 2.0000000000000004},
+               {0.0, 3.0, 5.5, -1.0},
+               {0.0, 27.0, -27.5, 1.0},
+               {0.0, 0.0, 30.0, 4.0},
+               {0.0, 1.0, inf, -inf},
+               {0.0, 1.0, nan, 2.0}});
 }
 
 void test_dae_algebra_quadrature() {
@@ -2582,6 +2685,71 @@ void test_kernel_call() {
   for (int k = 0; k < 3; ++k) close("kernel call grad", g[k], 2 * v[k]);
 }
 
+// Runs `is` on the interpreter and then, forced, on each JIT (Cranelift,
+// and the C++ JIT where it is built): every engine must give the
+// interpreter's bits or throw the same exception.
+void same_on_engines(const std::string& what, const Island& is) {
+  struct Eval {
+    std::vector<double> out, grad;
+    std::string error;
+  };
+  const auto eval = [&](bool native) {
+    Eval e;
+    const std::vector<double> in = is.inputs();
+    // A program keeps the JIT slot (and policy) of its first native runner,
+    // so each engine runs its own copy.
+    auto program = std::make_shared<StanLirProgram>(*is.res.program);
+    program->native_code = nullptr;
+    try {
+      StanLirRunner r(program, native);
+      e.out.assign((size_t)program->n_outputs(), 0.0);
+      r.forward(in.data(), e.out.data());
+      if (native)
+        expect_true(what + " runs generated code",
+                    r.engine() == Engine::Native);
+      const std::vector<double> seed(e.out.size(), 0.75);
+      e.grad.assign(in.size(), 0.0);
+      r.reverse(seed.data(), 0.0, e.grad.data());
+    } catch (const std::exception& x) {
+      e.error = x.what();
+    }
+    return e;
+  };
+  const auto bits = [](double a, double b) {
+    return std::memcmp(&a, &b, sizeof a) == 0;
+  };
+  const Eval want = eval(false);
+  if (!jit_available()) return;
+  const char* force = std::getenv("STANLI_JIT_FORCE");
+  const char* cpp = std::getenv("STANLI_CPP_JIT");
+  const std::string saved_force = force ? force : "",
+                    saved_cpp = cpp ? cpp : "";
+  test_setenv("STANLI_JIT_FORCE", "1");
+  for (const char* engine : {"0", "1"}) {
+    test_setenv("STANLI_CPP_JIT", engine);
+    const std::string who = what + " STANLI_CPP_JIT=" + engine;
+    const Eval got = eval(true);
+    expect_true(
+        who + " same error: '" + want.error + "' vs '" + got.error + "'",
+        want.error == got.error);
+    bool same = want.out.size() == got.out.size() &&
+                want.grad.size() == got.grad.size();
+    for (size_t k = 0; same && k < want.out.size(); ++k)
+      same = bits(want.out[k], got.out[k]);
+    for (size_t k = 0; same && k < want.grad.size(); ++k)
+      same = bits(want.grad[k], got.grad[k]);
+    expect_true(who + " same bits", same);
+  }
+  if (force)
+    test_setenv("STANLI_JIT_FORCE", saved_force.c_str());
+  else
+    test_unsetenv("STANLI_JIT_FORCE");
+  if (cpp)
+    test_setenv("STANLI_CPP_JIT", saved_cpp.c_str());
+  else
+    test_unsetenv("STANLI_CPP_JIT");
+}
+
 // prod(v[k:j]) and log_sum_exp(v[k:4]) with a runtime k: one kernel call over
 // the range (KernelSite kDynamicRange), no masked full-length copy.
 //   for (j in 1:4) p = p + prod(v[k:j]);   l = log_sum_exp(v[k:4])
@@ -2645,6 +2813,73 @@ void test_runtime_range_kernels() {
   close("all prods empty", e.out[0], 4.0);
   expect_true("empty log_sum_exp is -inf",
               std::isinf(e.out[1]) && e.out[1] < 0);
+  // Generated code narrows the views inline; a bad range raises the
+  // interpreter's error, and an empty one calls the kernel with none.
+  same_on_engines("ranged kernels k=2", is);
+  same_on_engines("ranged kernels k=0", bad);
+  same_on_engines("ranged kernels empty", empty);
+  Island last = is;
+  last.values["k"] = {4};
+  same_on_engines("ranged kernels k=4", last);
+}
+
+// A search loop over data with an int counter, as an interpolation callback
+// writes it, then a quotient of two parameters:
+//   i = 1; while (t >= xt[i + 1]) i = i + 1;  r = a / t + t * xt[i]
+// The C++ JIT carries i as an int through the loop header, the index check
+// keeps its int, and the quotient's pullback is inline. t = 7.5 runs off
+// the end of xt, so xt[9] raises the index error.
+void test_int_loop_search() {
+  Stmt s =
+      block({assign("i", lit_int(1)),
+             while_(cmp("Geq__", var("t"),
+                        index(var("xt", kVec, true),
+                              {single(add(var("i", kInt), lit_int(1), kInt))})),
+                    {assign("i", add(var("i", kInt), lit_int(1), kInt))}),
+             assign("r", add(fun("Divide__", {var("a"), var("t")}),
+                             mul(var("t"), index(var("xt", kVec, true),
+                                                 {single(var("i", kInt))}))))});
+  OuterValue xt = vector_in(8);
+  xt.active = false;
+  xt.static_var = false;
+  for (const double t : {0.5, 1.0, 3.5, 6.99, 7.5, -0.0}) {
+    Island is = lower(s,
+                      {{"t", scalar_in()},
+                       {"a", scalar_in()},
+                       {"xt", xt},
+                       {"i", int_in()},
+                       {"r", scalar_in()}},
+                      {{"t", {t}},
+                       {"i", {1}},
+                       {"a", {1.25}},
+                       {"xt", {0, 1, 2, 3, 4, 5, 6, 7}},
+                       {"r", {0}}},
+                      {"r"});
+    if (!lowered("int loop search", is)) return;
+    same_on_engines("int loop search t=" + std::to_string(t), is);
+  }
+}
+
+// Stan Math's log1p and log1m, inline: NaN comes back as is (log1m: negated),
+// x = -1 (log1m: 1) gives -inf, and past it each throws with the
+// interpreter's message.
+//   r = log1p(t) + log1m(a)
+void test_checked_log1p_log1m() {
+  Stmt s = block(
+      {assign("r", add(fun("log1p", {var("t")}), fun("log1m", {var("a")})))});
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const std::vector<std::pair<double, double>> cases = {
+      {0.5, 0.25}, {-1.0, 1.0}, {-1.5, 0.0},  {0.0, 1.5},
+      {nan, 0.5},  {0.5, nan},  {-0.0, -0.0}, {1e300, -1e300}};
+  for (const auto& [t, a] : cases) {
+    Island is =
+        lower(s, {{"t", scalar_in()}, {"a", scalar_in()}, {"r", scalar_in()}},
+              {{"t", {t}}, {"a", {a}}, {"r", {0}}}, {"r"});
+    if (!lowered("checked log1p log1m", is)) return;
+    same_on_engines(
+        "log1p(" + std::to_string(t) + ") + log1m(" + std::to_string(a) + ")",
+        is);
+  }
 }
 
 // dot_product of ranges with runtime bounds: one OP_DOT over both ranges in
@@ -4280,6 +4515,10 @@ int main() {
       {"values_compile_lazily", test_values_compile_lazily},
       {"kernel_call", test_kernel_call},
       {"runtime_range_kernels", test_runtime_range_kernels},
+      {"int_loop_search", test_int_loop_search},
+      {"ode_callback_div", test_ode_callback_div},
+      {"ode_callback_erfc", test_ode_callback_erfc},
+      {"checked_log1p_log1m", test_checked_log1p_log1m},
       {"runtime_range_dot", test_runtime_range_dot},
 #ifdef STANLI_EMBED_STANC
       {"runtime_range_dot_source", test_runtime_range_dot_source},
