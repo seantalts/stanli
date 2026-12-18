@@ -28,7 +28,14 @@
 // often each call runs, with no more values at any point than there are
 // registers (pick_intervals). A value without one takes a caller-saved
 // register that the code generator saves to a slot (save_slot) and
-// reloads after each call, or a stack slot when that is cheaper. The save
+// reloads after each call, or a stack slot when that is cheaper. Where
+// more values are live than there are registers, such a value competes
+// for a register with what it saves over its stack slot once it is saved
+// around its calls; a value that no callee-saved register can hold, and
+// that saving would cost more than its slot, goes to its slot directly.
+// A value that holds a callee-saved register but loses that competition
+// gives the register up, so that it does not keep out the values that
+// win. The save
 // is a store before each call, or one store where the value is defined
 // when that runs less often than the calls. A constant that would be
 // spilled, or saved around calls, is instead built again where it is used
@@ -135,7 +142,10 @@ int value_bytes(Type t, const RegInfo& ri);
 // largest total benefit in which no more than k intervals overlap at any
 // point (intervals that only touch do not overlap). Intervals with
 // start >= end or w <= 0 are never picked. Exact: a min-cost flow over the
-// interval graph.
+// interval graph, solved separately for each group of intervals that
+// overlap one another (a group with no more than k intervals is picked
+// whole). The input need not be sorted; input sorted by start skips a
+// sort.
 std::vector<uint8_t> pick_intervals(const std::vector<int32_t>& start,
                                     const std::vector<int32_t>& end,
                                     const std::vector<double>& w, int k);

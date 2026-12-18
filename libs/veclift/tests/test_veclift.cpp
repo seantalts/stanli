@@ -1463,10 +1463,59 @@ void test_hot_calls() {
         Type::Void, W);
 }
 
+// Whether pick_intervals finds a best set, by brute force over every
+// subset (n <= 12).
+bool pick_intervals_optimal(const std::vector<int32_t>& s,
+                            const std::vector<int32_t>& e,
+                            const std::vector<double>& w, int k,
+                            std::string* why) {
+  const int n = (int)s.size();
+  int32_t lo = 0, hi = 0;
+  for (int i = 0; i < n; ++i) {
+    lo = std::min(lo, std::min(s[i], e[i]));
+    hi = std::max(hi, std::max(s[i], e[i]));
+  }
+  auto fits = [&](uint32_t mask) {
+    for (int32_t x = lo - 1; x <= hi; ++x) {  // overlap over (x, x + 1)
+      int c = 0;
+      for (int i = 0; i < n; ++i)
+        if ((mask >> i) & 1u) c += s[i] <= x && e[i] >= x + 1;
+      if (c > k) return false;
+    }
+    for (int i = 0; i < n; ++i)
+      if (((mask >> i) & 1u) && (s[i] >= e[i] || w[i] <= 0)) return false;
+    return true;
+  };
+  double best = 0;
+  for (uint32_t m = 0; m < (1u << n); ++m) {
+    if (!fits(m)) continue;
+    double t = 0;
+    for (int i = 0; i < n; ++i)
+      if ((m >> i) & 1u) t += w[i];
+    best = std::max(best, t);
+  }
+  const std::vector<uint8_t> p = pick_intervals(s, e, w, k);
+  uint32_t pm = 0;
+  double got = 0;
+  for (int i = 0; i < n; ++i)
+    if (p[(size_t)i]) {
+      pm |= 1u << i;
+      got += w[i];
+    }
+  if (fits(pm) && got == best) return true;
+  *why = std::to_string(got) + " vs " + std::to_string(best);
+  return false;
+}
+
 // pick_intervals against brute force: random sets of up to 11 intervals
-// (touching ones and empty ones among them), k = 1..4.
+// (touching ones and empty ones among them), k = 1..4. Then sets of two to
+// four groups of intervals that do not overlap each other, which
+// pick_intervals solves one at a time: some groups only touch the next
+// one, some hold no more intervals than k, and the intervals come in
+// random order.
 void test_pick_intervals() {
   Rng r(11);
+  std::string why;
   for (int it = 0; it < 3000; ++it) {
     const int n = 1 + (int)r.below(11), k = 1 + (int)r.below(4);
     std::vector<int32_t> s(n), e(n);
@@ -1476,41 +1525,44 @@ void test_pick_intervals() {
       e[i] = s[i] + (int32_t)r.below(8) - (r.coin(10) ? 2 : 0);
       w[i] = r.coin(10) ? 0.0 : (double)(1 + r.below(40)) / 4;
     }
-    auto fits = [&](uint32_t mask) {
-      for (int32_t x = -2; x < 24; ++x) {  // overlap over (x, x + 1)
-        int c = 0;
-        for (int i = 0; i < n; ++i)
-          if ((mask >> i) & 1u) c += s[i] <= x && e[i] >= x + 1;
-        if (c > k) return false;
-      }
-      for (int i = 0; i < n; ++i)
-        if (((mask >> i) & 1u) && (s[i] >= e[i] || w[i] <= 0)) return false;
-      return true;
-    };
-    double best = 0;
-    for (uint32_t m = 0; m < (1u << n); ++m) {
-      if (!fits(m)) continue;
-      double t = 0;
-      for (int i = 0; i < n; ++i)
-        if ((m >> i) & 1u) t += w[i];
-      best = std::max(best, t);
-    }
-    const std::vector<uint8_t> p = pick_intervals(s, e, w, k);
-    uint32_t pm = 0;
-    double got = 0;
-    for (int i = 0; i < n; ++i)
-      if (p[(size_t)i]) {
-        pm |= 1u << i;
-        got += w[i];
-      }
-    if (!fits(pm) || got != best) {
+    if (!pick_intervals_optimal(s, e, w, k, &why)) {
       expect(false, "pick_intervals is optimal (case " + std::to_string(it) +
-                        ": " + std::to_string(got) + " vs " +
-                        std::to_string(best) + ")");
+                        ": " + why + ")");
       return;
     }
   }
   expect(true, "pick_intervals is optimal");
+  for (int it = 0; it < 3000; ++it) {
+    const int k = 1 + (int)r.below(3), groups = 2 + (int)r.below(3);
+    std::vector<int32_t> s, e;
+    std::vector<double> w;
+    int32_t at = 0;
+    for (int g = 0; g < groups; ++g) {
+      const int cnt = 1 + (int)r.below(12 / groups);
+      int32_t hi = at;
+      for (int c = 0; c < cnt; ++c) {
+        const int32_t a = at + (int32_t)r.below(5);
+        const int32_t z = a + (r.coin(10) ? 0 : 1 + (int32_t)r.below(6));
+        s.push_back(a);
+        e.push_back(z);
+        w.push_back(r.coin(10) ? 0.0 : (double)(1 + r.below(40)) / 4);
+        hi = std::max(hi, z);
+      }
+      at = r.coin(50) ? hi : hi + 1 + (int32_t)r.below(3);
+    }
+    for (size_t i = s.size(); i > 1; --i) {
+      const size_t j = r.below((uint32_t)i);
+      std::swap(s[i - 1], s[j]);
+      std::swap(e[i - 1], e[j]);
+      std::swap(w[i - 1], w[j]);
+    }
+    if (!pick_intervals_optimal(s, e, w, k, &why)) {
+      expect(false, "pick_intervals is optimal on separate groups (case " +
+                        std::to_string(it) + ": " + why + ")");
+      return;
+    }
+  }
+  expect(true, "pick_intervals is optimal on separate groups");
 }
 
 // Values that cross calls compete for the callee-saved registers. Four
@@ -1666,6 +1718,122 @@ void test_keep_long_values() {
            std::string("a long-lived value keeps its register on ") + t.name() +
                " (spill cost " + std::to_string(cost[1]) +
                ", with fresh loads " + std::to_string(cost[0]) + ")");
+  }
+}
+
+// A value that lives across a call, has no register that the call
+// preserves, and is used less often than the call runs, is cheaper in its
+// stack slot than in a register that is saved around each call. It must
+// not take a register from a value that never crosses a call. Here k
+// values fill the FP registers (k = how many there are), then three such
+// values start, so that more values are live than there are registers.
+// Each of the k values is used twice before a loop with a call per trip
+// (weight 3). Each of the three is used five times after that loop
+// (weight 6, while saving it around the calls costs 8 + 1). Vectors: a
+// call on AArch64 preserves only the low 64 bits of v8-v15, and on SysV
+// it preserves no FP register at all. The three values go to their slots
+// (6 each), and every one of the k values keeps its register: 18 memory
+// accesses. Before the fix, the allocator spilled three of the k values
+// (3 each) to give the three values registers, and then saved those
+// around the calls (9 each): 36 accesses.
+void test_call_values_without_preserved_reg() {
+  for (const Target& t :
+       {Target::x64_sse2(Abi::SysV), Target::a64_neon(Abi::AAPCS64)}) {
+    const RegInfo ri = reg_info(t);
+    const int k = ri.norder[1];
+    std::vector<Value> hot, cross;
+    auto body = [&](Builder& b, bool) {
+      hot.clear();
+      cross.clear();
+      for (int i = 0; i < k; ++i) hot.push_back(ld(b, Type::F64V, i));
+      for (int j = 0; j < 3; ++j) cross.push_back(ld(b, Type::F64V, 40 + j));
+      for (int i = 0; i < k; ++i)
+        st(b, b.mul(hot[(size_t)i], hot[(size_t)i]), i);
+      Block head = b.block({Type::I64}), body = b.block(), done = b.block();
+      b.br(head, {b.ci64(0)});
+      b.set_block(head);
+      Value n = b.param(head, 0);
+      b.br_cond(b.cmp(Cond::Lt, n, b.ci64(4)), body, {}, done, {});
+      b.set_block(body);
+      Value c = call_h(b, false, 7, {b.load_idx(Type::F64, b.arg(0), n, 3)});
+      b.store_idx(c, b.arg(1), n, 3);
+      b.br(head, {b.add(n, b.ci64(1))});
+      b.set_block(done);
+      for (int j = 0; j < 3; ++j) {
+        const Value d = cross[(size_t)j];
+        Value x = b.add(d, d);
+        x = b.mul(b.add(x, d), d);
+        st(b, b.sub(x, d), 40 + j);
+      }
+      b.ret();
+    };
+    Function fn;
+    build_fn(fn, body, Sig{Type::Void, {Type::I64, Type::I64}}, 2, false);
+    Allocation a;
+    std::string err;
+    expect(allocate(fn, ri, 0, a, &err), "allocate: " + err);
+    bool hot_regs = true, cross_slots = true;
+    for (Value v : hot) hot_regs &= a.loc[v.id].kind == Loc::Reg;
+    for (Value v : cross) cross_slots &= a.loc[v.id].kind == Loc::Sp;
+    expect(hot_regs && cross_slots && a.nspilled == 3 && a.spill_cost == 18 &&
+               a.call_cost == 18,
+           std::string("values across a call without a preserved register "
+                       "leave the registers to the others on ") +
+               t.name() + " (" + std::to_string(a.nspilled) +
+               " spilled, spill cost " + std::to_string(a.spill_cost) +
+               ", call cost " + std::to_string(a.call_cost) + ")");
+  }
+}
+
+// When the allocator reserves a callee-saved register for a value that
+// crosses a call, and then gives that value's place to values that save
+// more, the reservation must go too. With k FP registers, k values start
+// (each stored three times: weight 4), then u, so that k + 1 values are
+// live. u is stored once, after a loop with a call per trip (weight 2).
+// It is the only FP value that crosses the call, so the allocator
+// reserves the first callee-saved register for it; it has the least
+// weight, so it is the value to spill. Before the fix, the reservation
+// stayed: the last of the k values found no free register when it
+// started, and the allocator spilled one of them (cost 4) instead of u
+// (cost 2).
+void test_lost_reservation() {
+  for (const Target& t :
+       {Target::x64_sse2(Abi::Win64), Target::a64_neon(Abi::AAPCS64)}) {
+    const RegInfo ri = reg_info(t);
+    const int k = ri.norder[1];
+    std::vector<Value> kept;
+    Value u;
+    auto body = [&](Builder& b, bool) {
+      kept.clear();
+      for (int i = 0; i < k; ++i) kept.push_back(ld(b, Type::F64, i));
+      u = ld(b, Type::F64, 40);
+      for (int r = 0; r < 3; ++r)
+        for (int i = 0; i < k; ++i) st(b, kept[(size_t)i], i + 32 * r);
+      Block head = b.block({Type::I64}), body = b.block(), done = b.block();
+      b.br(head, {b.ci64(0)});
+      b.set_block(head);
+      Value n = b.param(head, 0);
+      b.br_cond(b.cmp(Cond::Lt, n, b.ci64(4)), body, {}, done, {});
+      b.set_block(body);
+      Value c = call_h(b, false, 7, {b.load_idx(Type::F64, b.arg(0), n, 3)});
+      b.store_idx(c, b.arg(1), n, 3);
+      b.br(head, {b.add(n, b.ci64(1))});
+      b.set_block(done);
+      st(b, u, 100);
+      b.ret();
+    };
+    Function fn;
+    build_fn(fn, body, Sig{Type::Void, {Type::I64, Type::I64}}, 2, false);
+    Allocation a;
+    std::string err;
+    expect(allocate(fn, ri, 0, a, &err), "allocate: " + err);
+    bool regs = true;
+    for (Value v : kept) regs &= a.loc[v.id].kind == Loc::Reg;
+    expect(regs && a.loc[u.id].kind == Loc::Sp && a.nspilled == 1 &&
+               a.spill_cost == 2,
+           std::string("a lost reservation leaves its register free on ") +
+               t.name() + " (" + std::to_string(a.nspilled) +
+               " spilled, spill cost " + std::to_string(a.spill_cost) + ")");
   }
 }
 
@@ -3156,6 +3324,8 @@ int main() {
   test_callee_saved_choice();
   test_save_at_def();
   test_keep_long_values();
+  test_call_values_without_preserved_reg();
+  test_lost_reservation();
   test_loop_align();
   test_far_branches();
   test_f64_constants();

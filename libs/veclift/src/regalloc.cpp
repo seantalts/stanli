@@ -61,91 +61,138 @@ bool fmov_imm8(uint64_t bits) {
 std::vector<uint8_t> pick_intervals(const std::vector<int32_t>& start,
                                     const std::vector<int32_t>& end,
                                     const std::vector<double>& w, int k) {
-  // Nodes are the distinct endpoints in order. A chain edge of capacity k
-  // and cost 0 joins each node to the next; each interval is an edge of
-  // capacity 1 and cost -w from its start to its end. A flow of k units
-  // from the first node to the last is a set of intervals with at most k
-  // over any point, and a cheapest one has the largest total benefit.
   const size_t n = start.size();
   std::vector<uint8_t> picked(n, 0);
-  std::vector<int32_t> xs;
+  if (k <= 0) return picked;
+  // The intervals that may be picked, by start. Intervals that overlap no
+  // other one in a group (a connected component of the overlap graph)
+  // never constrain each other, so each group is solved on its own: a
+  // sweep in start order begins a new group at the first interval that
+  // starts at or after every earlier interval ends. The callers pass
+  // intervals sorted by start; other input is sorted here.
+  std::vector<uint32_t> idx;
   for (size_t i = 0; i < n; ++i)
-    if (start[i] < end[i] && w[i] > 0) {
-      xs.push_back(start[i]);
-      xs.push_back(end[i]);
-    }
-  if (xs.empty() || k <= 0) return picked;
-  std::sort(xs.begin(), xs.end());
-  xs.erase(std::unique(xs.begin(), xs.end()), xs.end());
-  const int m = (int)xs.size();
-  auto node = [&](int32_t x) {
-    return (int)(std::lower_bound(xs.begin(), xs.end(), x) - xs.begin());
-  };
+    if (start[i] < end[i] && w[i] > 0) idx.push_back((uint32_t)i);
+  auto by_start = [&](uint32_t a, uint32_t b) { return start[a] < start[b]; };
+  if (!std::is_sorted(idx.begin(), idx.end(), by_start))
+    std::stable_sort(idx.begin(), idx.end(), by_start);
+
+  // Within a group, nodes are the distinct endpoints in order. A chain
+  // edge of capacity k and cost 0 joins each node to the next; each
+  // interval is an edge of capacity 1 and cost -w from its start to its
+  // end. A flow of k units from the first node to the last is a set of
+  // intervals with at most k over any point, and a cheapest one has the
+  // largest total benefit. The buffers below are reused by every group.
   struct E {
     int to, cap;
     double cost;
-    size_t item;  // interval index, or n for a chain edge
+    uint32_t item;  // interval index, or kNone for a chain edge
   };
-  std::vector<E> es;  // edge 2i and its residual 2i + 1
-  std::vector<std::vector<int>> out(m);
-  auto add = [&](int a, int b, int cap, double cost, size_t item) {
-    out[a].push_back((int)es.size());
-    es.push_back({b, cap, cost, item});
-    out[b].push_back((int)es.size());
-    es.push_back({a, 0, -cost, item});
-  };
-  for (int i = 0; i + 1 < m; ++i) add(i, i + 1, k, 0.0, n);
-  for (size_t i = 0; i < n; ++i)
-    if (start[i] < end[i] && w[i] > 0)
-      add(node(start[i]), node(end[i]), 1, -w[i], i);
-  // Potentials: shortest distances in the first graph, a DAG whose edges
-  // all go forward, so that every reduced cost is nonnegative.
-  const double inf = 1e300;
-  std::vector<double> pot(m, inf), dist(m);
-  pot[0] = 0;
-  for (int a = 0; a < m; ++a)
-    for (int ei : out[a])
-      if (es[ei].cap > 0 && pot[a] + es[ei].cost < pot[es[ei].to])
-        pot[es[ei].to] = pot[a] + es[ei].cost;
-  std::vector<int> via(m);
+  std::vector<int32_t> xs;
+  std::vector<E> es;            // edge 2i and its residual 2i + 1
+  std::vector<int> first, adj;  // out-edges of node a: adj[first[a]..]
+  std::vector<double> pot, dist;
+  std::vector<int> via;
   using QE = std::pair<double, int>;
-  for (int sent = 0; sent < k;) {
-    std::fill(dist.begin(), dist.end(), inf);
-    std::fill(via.begin(), via.end(), -1);
-    std::priority_queue<QE, std::vector<QE>, std::greater<QE>> q;
-    dist[0] = 0;
-    q.push({0.0, 0});
-    while (!q.empty()) {
-      const QE t = q.top();
-      q.pop();
-      const int a = t.second;
-      if (t.first > dist[a]) continue;
-      for (int ei : out[a]) {
-        const E& e = es[ei];
-        if (e.cap <= 0) continue;
-        // Rounding can leave a reduced cost a hair below zero.
-        const double rc = std::max(0.0, e.cost + pot[a] - pot[e.to]);
-        if (dist[a] + rc < dist[e.to]) {
-          dist[e.to] = dist[a] + rc;
-          via[e.to] = ei;
-          q.push({dist[e.to], e.to});
+  std::vector<QE> qbuf;
+  auto solve = [&](const uint32_t* g, size_t ng) {
+    if (ng <= (size_t)k) {  // never more than k over any point
+      for (size_t j = 0; j < ng; ++j) picked[g[j]] = 1;
+      return;
+    }
+    xs.clear();
+    for (size_t j = 0; j < ng; ++j) {
+      xs.push_back(start[g[j]]);
+      xs.push_back(end[g[j]]);
+    }
+    std::sort(xs.begin(), xs.end());
+    xs.erase(std::unique(xs.begin(), xs.end()), xs.end());
+    const int m = (int)xs.size();
+    auto node = [&](int32_t x) {
+      return (int)(std::lower_bound(xs.begin(), xs.end(), x) - xs.begin());
+    };
+    es.clear();
+    auto add = [&](int a, int b, int cap, double cost, uint32_t item) {
+      es.push_back({b, cap, cost, item});
+      es.push_back({a, 0, -cost, item});
+    };
+    for (int i = 0; i + 1 < m; ++i) add(i, i + 1, k, 0.0, kNone);
+    for (size_t j = 0; j < ng; ++j)
+      add(node(start[g[j]]), node(end[g[j]]), 1, -w[g[j]], g[j]);
+    // Flat adjacency, each node's edges in the order that they were added.
+    // Edge ei leaves the node that its partner ei ^ 1 enters.
+    first.assign((size_t)m + 1, 0);
+    for (size_t ei = 0; ei < es.size(); ++ei)
+      ++first[(size_t)es[ei ^ 1u].to + 1];
+    for (int a = 0; a < m; ++a) first[(size_t)a + 1] += first[(size_t)a];
+    adj.resize(es.size());
+    via.assign(first.begin(), first.end() - 1);  // fill cursor
+    for (size_t ei = 0; ei < es.size(); ++ei)
+      adj[(size_t)via[(size_t)es[ei ^ 1u].to]++] = (int)ei;
+    // Potentials: shortest distances in the first graph, a DAG whose edges
+    // all go forward, so that every reduced cost is nonnegative.
+    const double inf = 1e300;
+    pot.assign((size_t)m, inf);
+    dist.resize((size_t)m);
+    pot[0] = 0;
+    for (int a = 0; a < m; ++a)
+      for (int p = first[(size_t)a]; p < first[(size_t)a + 1]; ++p) {
+        const E& e = es[(size_t)adj[(size_t)p]];
+        if (e.cap > 0 && pot[(size_t)a] + e.cost < pot[(size_t)e.to])
+          pot[(size_t)e.to] = pot[(size_t)a] + e.cost;
+      }
+    for (int sent = 0; sent < k;) {
+      std::fill(dist.begin(), dist.end(), inf);
+      std::fill(via.begin(), via.end(), -1);
+      // A binary heap on a reused buffer, smallest distance first.
+      std::vector<QE>& q = qbuf;
+      q.clear();
+      dist[0] = 0;
+      q.push_back({0.0, 0});
+      while (!q.empty()) {
+        std::pop_heap(q.begin(), q.end(), std::greater<QE>());
+        const QE t = q.back();
+        q.pop_back();
+        const int a = t.second;
+        if (t.first > dist[(size_t)a]) continue;
+        for (int p = first[(size_t)a]; p < first[(size_t)a + 1]; ++p) {
+          const int ei = adj[(size_t)p];
+          const E& e = es[(size_t)ei];
+          if (e.cap <= 0) continue;
+          // Rounding can leave a reduced cost a hair below zero.
+          const double rc =
+              std::max(0.0, e.cost + pot[(size_t)a] - pot[(size_t)e.to]);
+          if (dist[(size_t)a] + rc < dist[(size_t)e.to]) {
+            dist[(size_t)e.to] = dist[(size_t)a] + rc;
+            via[(size_t)e.to] = ei;
+            q.push_back({dist[(size_t)e.to], e.to});
+            std::push_heap(q.begin(), q.end(), std::greater<QE>());
+          }
         }
       }
+      if (dist[(size_t)m - 1] >= inf) break;
+      for (int a = 0; a < m; ++a)
+        if (dist[(size_t)a] < inf) pot[(size_t)a] += dist[(size_t)a];
+      int f = k - sent;
+      for (int a = m - 1; a != 0; a = es[(size_t)via[(size_t)a] ^ 1u].to)
+        f = std::min(f, es[(size_t)via[(size_t)a]].cap);
+      for (int a = m - 1; a != 0; a = es[(size_t)via[(size_t)a] ^ 1u].to) {
+        es[(size_t)via[(size_t)a]].cap -= f;
+        es[(size_t)via[(size_t)a] ^ 1u].cap += f;
+      }
+      sent += f;
     }
-    if (dist[m - 1] >= inf) break;
-    for (int a = 0; a < m; ++a)
-      if (dist[a] < inf) pot[a] += dist[a];
-    int f = k - sent;
-    for (int a = m - 1; a != 0; a = es[(size_t)via[a] ^ 1u].to)
-      f = std::min(f, es[(size_t)via[a]].cap);
-    for (int a = m - 1; a != 0; a = es[(size_t)via[a] ^ 1u].to) {
-      es[(size_t)via[a]].cap -= f;
-      es[(size_t)via[a] ^ 1u].cap += f;
-    }
-    sent += f;
+    for (size_t ei = 0; ei < es.size(); ei += 2)
+      if (es[ei].item != kNone && es[ei].cap == 0) picked[es[ei].item] = 1;
+  };
+  for (size_t a = 0; a < idx.size();) {
+    size_t b = a + 1;
+    int32_t max_end = end[idx[a]];
+    for (; b < idx.size() && start[idx[b]] < max_end; ++b)
+      max_end = std::max(max_end, end[idx[b]]);
+    solve(idx.data() + a, b - a);
+    a = b;
   }
-  for (size_t ei = 0; ei < es.size(); ei += 2)
-    if (es[ei].item < n && es[ei].cap == 0) picked[es[ei].item] = 1;
   return picked;
 }
 
@@ -474,6 +521,30 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     return bits == 0 || fmov_imm8(bits);
   };
 
+  // How many callee-saved registers each class can allocate.
+  int callee_count[2] = {0, 0};
+  for (int cls = 0; cls < 2; ++cls)
+    for (int i = 0; i < ri.norder[cls]; ++i)
+      callee_count[cls] += is_callee(cls, ri.order[cls][i]);
+  // Whether some register that a call preserves can hold v.
+  auto can_preserve = [&](uint32_t v) {
+    const int cls = reg_class(fn.insts[v].type);
+    return callee_count[cls] > 0 &&
+           ri.callee_saved_bytes[cls] >= value_bytes(fn.insts[v].type, ri);
+  };
+  // Values that cross a call, that no preserved register can hold, and
+  // that cost more to save around their calls than to load at each use:
+  // the scan gives up any free register that it finds for such a value,
+  // for its stack slot. They go to their slots directly. They take no
+  // part in the choice below of which values keep their registers, where
+  // they would take places from values that save more, and they never
+  // push another value out of its register.
+  std::vector<uint8_t> to_slot(nv, 0);
+  if (!stress)
+    for (uint32_t v : ivs)
+      to_slot[v] = !remat(v) && crosses(v) && !can_preserve(v) &&
+                   saves_cost(v) > weight[v];
+
   // Callee-saved registers go first to the values that cross calls, by
   // what they save: without one, a value costs the cheaper of saving it
   // around its calls and keeping it in its stack slot. Taken in start
@@ -490,24 +561,27 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   // preference: the scan below keeps other values off a reserved register
   // while its interval runs.
   struct Resv {
-    int32_t end;
+    int32_t start, end;
     uint32_t v;
   };
-  std::vector<std::map<int32_t, Resv>> resv(64);  // [cls * 32 + reg]
+  // Per register [cls * 32 + reg]: reservations in start order, which is
+  // the order that the values are taken in. They never overlap.
+  std::vector<std::vector<Resv>> resv(64);
   std::vector<int8_t> pre(nv, -1);
-  // Whether a reservation of (cls, r) other than v's overlaps v.
+  // Whether a reservation of (cls, r) other than v's overlaps v: the last
+  // one that starts before v ends, if that one ends after v starts.
   auto reserved = [&](int cls, int r, uint32_t v) {
-    const std::map<int32_t, Resv>& m = resv[(size_t)(cls * 32 + r)];
-    auto it = m.lower_bound(end[v]);
-    if (it == m.begin()) return false;
+    const std::vector<Resv>& rs = resv[(size_t)(cls * 32 + r)];
+    auto it =
+        std::lower_bound(rs.begin(), rs.end(), end[v],
+                         [](const Resv& x, int32_t e) { return x.start < e; });
+    if (it == rs.begin()) return false;
     --it;
-    return it->second.v != v && it->second.end > start[v];
+    return it->v != v && it->end > start[v];
   };
   if (!call_pos.empty()) {
     for (int cls = 0; cls < 2; ++cls) {
-      int k = 0;
-      for (int i = 0; i < ri.norder[cls]; ++i)
-        k += is_callee(cls, ri.order[cls][i]);
+      const int k = callee_count[cls];
       std::vector<uint32_t> cand;
       std::vector<int32_t> cs, ce;
       std::vector<double> cw;
@@ -528,7 +602,7 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
         for (int i = 0; i < ri.norder[cls]; ++i) {
           const int r = ri.order[cls][i];
           if (!preserves(cls, r, v) || reserved(cls, r, v)) continue;
-          resv[(size_t)(cls * 32 + r)][start[v]] = Resv{end[v], v};
+          resv[(size_t)(cls * 32 + r)].push_back(Resv{start[v], end[v], v});
           pre[v] = (int8_t)r;
           break;
         }
@@ -545,14 +619,17 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   // (pick_intervals); the scan spills values outside it first. A value
   // that never overlaps a point where more values are live than there are
   // registers competes with none: it is kept, and left out of that
-  // (slower) choice.
+  // (slower) choice. A value that crosses a call without a reserved
+  // register saves only what it saves over its stack slot once it is
+  // saved around its calls; one that saves nothing is never kept.
   std::vector<uint8_t> keep(nv, 1);
   for (int cls = 0; cls < 2; ++cls) {
     const int k = ri.norder[cls];
     std::vector<uint32_t> vs;
     std::vector<std::pair<int32_t, int>> ev;
     for (uint32_t v : ivs) {
-      if (reg_class(fn.insts[v].type) != cls || remat(v)) continue;
+      if (reg_class(fn.insts[v].type) != cls || remat(v) || to_slot[v])
+        continue;
       vs.push_back(v);
       ev.push_back({start[v], 1});
       ev.push_back({end[v], -1});
@@ -587,11 +664,25 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
         cand.push_back(v);
         cs.push_back(start[v]);
         ce.push_back(end[v]);
-        cw.push_back(weight[v]);
+        // pick_intervals never picks a benefit <= 0, so keep[v] becomes 0.
+        cw.push_back(!stress && pre[v] < 0 && crosses(v)
+                         ? weight[v] - saves_cost(v)
+                         : weight[v]);
       }
     const std::vector<uint8_t> pick = pick_intervals(cs, ce, cw, k);
     for (size_t j = 0; j < cand.size(); ++j) keep[cand[j]] = pick[j];
   }
+  // A value that holds a reservation but is not kept gives it up: the
+  // kept values save more, and its reservation would keep them off the
+  // register before it starts.
+  for (std::vector<Resv>& rs : resv)
+    rs.erase(std::remove_if(rs.begin(), rs.end(),
+                            [&](const Resv& x) {
+                              if (keep[x.v]) return false;
+                              pre[x.v] = -1;
+                              return true;
+                            }),
+             rs.end());
 
   for (uint32_t v : ivs) {
     // Expire.
@@ -606,6 +697,10 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     }
     active.resize(w);
 
+    if (to_slot[v]) {
+      spilled[v] = 1;
+      continue;
+    }
     const int cls = reg_class(fn.insts[v].type);
     const bool cx = crosses(v);
     // Hints in order of preference.
@@ -707,8 +802,8 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
       // the callee-saved register reserved for it stays: it was chosen for
       // what it saves across calls, and a base address used all along
       // would otherwise give way to a brief value (by weight over length
-      // it is the cheapest). A reserved value outside the kept set still
-      // gives way to a kept one, as the kept set saves more in total.
+      // it is the cheapest). No value outside the kept set holds a
+      // reservation: each such value gave its reservation up above.
       uint32_t victim = v;
       auto held = [&](uint32_t a) {
         return a != v && pre[a] >= 0 && out.loc[a].reg == pre[a];
