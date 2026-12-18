@@ -42,6 +42,7 @@ def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+@unittest.skipIf(sys.platform == "win32", "install.sh targets macOS and Linux")
 class InstallScriptTest(unittest.TestCase):
     def test_posix_syntax(self):
         subprocess.run(["sh", "-n", str(INSTALL_SH)], check=True)
