@@ -100,6 +100,7 @@ function discard(slot) {
   slot.dead = true;
   slot.worker.onmessage = null;
   slot.worker.onerror = null;
+  slot.worker.onmessageerror = null;
   slot.worker.terminate();
   const k = pool.indexOf(slot);
   if (k >= 0) pool.splice(k, 1);
@@ -142,6 +143,7 @@ function request(msg, opts) {
       onAbort = null;
       w.onmessage = null;
       w.onerror = null;
+      w.onmessageerror = null;
     };
     return new Promise((resolve, reject) => {
       const settle = (f, x) => {
@@ -161,17 +163,26 @@ function request(msg, opts) {
         if (m.error) settle(reject, new Error(m.error));
         else settle(resolve, m.done);
       };
+      // A worker that fails, whether it never loaded or it cannot deliver
+      // a reply, may never answer again. It leaves the pool like an aborted
+      // one, and a fresh worker takes its place for the queue.
+      const fail = (err) => {
+        detach();
+        discard(slot);
+        reject(err);
+        refill();
+      };
       w.onerror = (e) => {
-        settle(reject, new Error("stanli worker: " + (e.message ||
-                                                      "failed to load")));
+        fail(new Error("stanli worker: " + (e && e.message ||
+                                            "failed to load")));
+      };
+      w.onmessageerror = () => {
+        fail(new Error("stanli worker: a reply could not be deserialized"));
       };
       if (signal) {
         onAbort = () => {
           if (!signal.aborted) return;
-          detach();
-          discard(slot);
-          reject(signal.reason);
-          refill();
+          fail(signal.reason);
         };
         signal.addEventListener("abort", onAbort);
       }
