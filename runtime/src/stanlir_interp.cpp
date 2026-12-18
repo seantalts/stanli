@@ -6176,7 +6176,7 @@ int32_t interpret_op(const Module& m, uint32_t fn_idx, IrFrame& frame,
   }
 }
 
-// The JIT's per-op fallback (jit_microjit.hpp): interpret_op with the op's
+// The JIT's per-op fallback (jit_veclift.hpp): interpret_op with the op's
 // VM code compiled once and kept, and a block-plan cache of its own, so
 // that an op that the JIT does not lower costs what it costs in the VM.
 struct CachedOpVm {
@@ -6863,7 +6863,7 @@ extern "C" [[gnu::flatten]] void jit_binary_pullback(uint32_t op, uint32_t law,
   }
 }
 
-// Bulk moves for long values (jit_microjit_vec.cpp). Each element gets the
+// Bulk moves for long values (jit_veclift_vec.cpp). Each element gets the
 // bits that the interpreter's element-by-element loop gives it; the
 // compiler may vectorize these loops because the ranges do not overlap.
 extern "C" void jit_bulk_copy(double* dst, const double* src,
@@ -6921,7 +6921,7 @@ static_assert(offsetof(IrFrame, states) % alignof(void*) == 0 &&
 // compile_block_prog reads the block callouts (and their slopes) from this
 // table for the lane loops that the interpreter and the JIT share. The
 // scalar callouts before them in stanli_jit_fn_id served the deleted
-// Cranelift backend; microjit calls its helpers (jit_helpers.cpp)
+// Cranelift backend; veclift calls its helpers (jit_helpers.cpp)
 // directly, so their slots are null.
 extern "C" const void* const* stanli_jit_default_fns() noexcept {
   static const std::array<const void*, STANLI_JIT_FN_COUNT> table = [] {

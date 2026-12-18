@@ -129,7 +129,7 @@ WorkEstimate estimate_work(const Module& m, const uint32_t* fns, size_t n_fns);
 // group and the browser differ (compile_after_runs in stanlir_runner.cpp).
 // Measured on an M-series Mac (paired rounds, whole processes, the compile
 // in the background as a sampler runs it):
-// - microjit compiles 150 to 800 ops (its own count) in 0.2 to 4.5 ms and
+// - veclift compiles 150 to 800 ops (its own count) in 0.2 to 4.5 ms and
 //   1400 to 31000 in 13 to 93 ms. At exit a POSIX process joins the compile
 //   in flight (stanlir_runner.cpp), so a process that evaluates a model once
 //   pays for a compile that it starts.
