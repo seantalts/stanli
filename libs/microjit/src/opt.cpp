@@ -673,18 +673,26 @@ void Opt::loops() {
 bool Opt::find_loops(std::vector<Loop>& ls, std::vector<uint32_t>& idom) {
   const std::vector<uint32_t> order = rpo(fn_);
   const size_t nb = fn_.blocks.size();
-  idom = dominators(fn_, order);
-  const DomOrder dom = dom_order(idom, order);
+  // A back edge goes to a block no later in reverse post-order: without
+  // one, there is no loop and no need for dominators.
+  std::vector<uint32_t> at(nb, kNone);
+  for (size_t i = 0; i < order.size(); ++i) at[order[i]] = (uint32_t)i;
   in_edges_.assign(nb, {});
-  bool any_back = false;
+  bool any_retreat = false;
   for (uint32_t b : order) {
     Function::Edge e[2];
     const int ns = fn_.succs(fn_.insts[fn_.blocks[b].insts.back()], e);
     for (int k = 0; k < ns; ++k) {
       in_edges_[e[k].block].push_back({b, k});
-      any_back |= dom.dominates(e[k].block, b);
+      any_retreat |= at[e[k].block] <= at[b];
     }
   }
+  if (!any_retreat) return false;
+  idom = dominators(fn_, order);
+  const DomOrder dom = dom_order(idom, order);
+  bool any_back = false;
+  for (uint32_t b : order)
+    for (const auto& pe : in_edges_[b]) any_back |= dom.dominates(b, pe.first);
   if (!any_back) return false;
   def_blk_.assign(fn_.insts.size(), kNone);
   for (uint32_t b : order) {
