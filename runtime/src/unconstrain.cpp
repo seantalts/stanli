@@ -321,15 +321,15 @@ void constrain_leaf(mir::Transform::Kind kind,
   }
 
   need_args(args, 0, "a structured transform");
-  // The span takes a log-density accumulator, which a starting value has no
-  // use for; the constrained values do not depend on it.
+  // constrain_leaf computes a starting value and does not need the Jacobian,
+  // so it calls stan-math's value-only overloads. Some of them return NaN on
+  // saturated input, where the Jacobian overloads throw.
   structured::Shape s;
   s.out_rows = leaf_dims[0];
   s.out_cols = leaf_dims.size() == 2 ? leaf_dims[1] : 0;
   s.is_matrix = leaf_dims.size() == 2;
   s.inner_in = free_len;
-  double lp = 0.0;
-  structured::constrain_span(callable_kind(kind), s, free, out, lp);
+  structured::constrain_span(callable_kind(kind), s, free, out, nullptr);
 }
 
 }  // namespace stanli

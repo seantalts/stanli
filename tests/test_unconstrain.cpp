@@ -10,6 +10,7 @@
 
 #include <stanli/unconstrain.hpp>
 
+#include <stanli/callable_transform.hpp>
 #include <stanli/compile.hpp>
 
 #include <stan/math.hpp>
@@ -17,7 +18,9 @@
 #include <Eigen/Dense>
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -396,6 +399,154 @@ void forward_matches_stan_math() {
   check(threw, "a zero multiplier is refused by name");
 }
 
+// constrain_leaf computes a starting value and does not need the Jacobian,
+// so it calls stan-math's value-only overloads. On saturated input those
+// return NaN, and the Jacobian overloads throw from log1m.
+void forward_saturated_matches_stan_math() {
+  using K = stanli::mir::Transform;
+  const std::vector<double> y = {0, 0, 0, -0.16714370728371986, 20, 0};
+  const Eigen::MatrixXd want_m = stan::math::cholesky_corr_constrain(
+      Eigen::Map<const Eigen::VectorXd>(y.data(), 6), 4);
+  const std::vector<double> want = as_vector(want_m);
+  std::vector<double> got(16, 0.0);
+  try {
+    stanli::constrain_leaf(K::CholeskyCorr, {4, 4}, y.data(), {}, got.data());
+  } catch (const std::exception& e) {
+    ++failures;
+    std::printf("FAIL saturated cholesky_factor_corr[4] threw: %s\n", e.what());
+    return;
+  }
+  bool any_nan = false;
+  for (size_t i = 0; i < want.size(); ++i) {
+    any_nan = any_nan || std::isnan(want[i]);
+    const bool same = std::isnan(want[i])
+                          ? std::isnan(got[i])
+                          : std::memcmp(&got[i], &want[i], sizeof(double)) == 0;
+    if (!same) {
+      ++failures;
+      std::printf(
+          "FAIL saturated cholesky_factor_corr[4][%zu]: got %.17g "
+          "want %.17g\n",
+          i, got[i], want[i]);
+      return;
+    }
+  }
+  check(any_nan, "saturated cholesky_factor_corr[4] gives NaN in stan-math");
+}
+
+// Leaves with no elements constrain to nothing and free back to nothing.
+// The one exception is the empty Cholesky factor: stan-math throws when
+// asked to free it.
+void empty_leaves() {
+  using K = stanli::mir::Transform;
+  struct Case {
+    const char* what;
+    K::Kind kind;
+    std::vector<int64_t> dims;
+  };
+  const std::vector<Case> cases = {
+      {"ordered[0]", K::Ordered, {0}},
+      {"positive_ordered[0]", K::PositiveOrdered, {0}},
+      {"column_stochastic_matrix[3,0]", K::StochasticColumn, {3, 0}},
+      {"row_stochastic_matrix[0,3]", K::StochasticRow, {0, 3}},
+  };
+  for (const Case& c : cases) {
+    int64_t n_free = -1;
+    try {
+      n_free = stanli::free_leaf_size(c.kind, c.dims);
+    } catch (const std::exception& e) {
+      ++failures;
+      std::printf("FAIL %s: free_leaf_size threw: %s\n", c.what, e.what());
+      continue;
+    }
+    check(n_free == 0, std::string(c.what) + " has no free values");
+    // One sentinel slot on each side catches a write past the empty leaf.
+    std::vector<double> in(1, 0.25), out(1, -1.0);
+    try {
+      stanli::constrain_leaf(c.kind, c.dims, in.data(), {}, out.data());
+      check(out[0] == -1.0, std::string(c.what) + " forward writes nothing");
+      stanli::unconstrain_leaf(c.kind, c.dims, in.data(), {}, out.data());
+      check(out[0] == -1.0, std::string(c.what) + " inverse writes nothing");
+    } catch (const std::exception& e) {
+      ++failures;
+      std::printf("FAIL %s threw: %s\n", c.what, e.what());
+    }
+  }
+
+  const double none = 0.0;
+  double sink = -1.0;
+  bool threw = false;
+  try {
+    stanli::unconstrain_leaf(K::CholeskyCov, {0, 0}, &none, {}, &sink);
+  } catch (const std::domain_error&) {
+    threw = true;
+  } catch (const std::exception& e) {
+    std::printf("empty cholesky_factor_cov threw %s\n", e.what());
+  }
+  check(threw, "freeing an empty cholesky_factor_cov raises domain_error");
+}
+
+// free_leaf_shape at the edges of int64, called directly so no leaf is
+// ever allocated.
+void free_leaf_shape_limits() {
+  using C = stanli::CallableTransformKind;
+  constexpr int64_t kMax = INT64_MAX;
+  constexpr int64_t kMin = INT64_MIN;
+  int64_t r = 0, c = 0;
+  bool m = false;
+  const auto ok = [&](C kind, int64_t rows, int64_t cols) {
+    const bool is_mat = cols != 0 || stanli::constrained_matrix_only(kind);
+    return stanli::free_leaf_shape(kind, rows, cols, is_mat, &r, &c, &m);
+  };
+
+  for (const C kind :
+       {C::Ordered, C::Simplex, C::SumToZero, C::StochasticColumn,
+        C::StochasticRow, C::CholeskyFactorCorr, C::CorrMatrix, C::CovMatrix,
+        C::CholeskyFactorCov}) {
+    check(!ok(kind, kMin, 0), "INT64_MIN rows are refused");
+    check(!ok(kind, -1, 0), "-1 rows are refused");
+    check(!ok(kind, 3, kMin), "INT64_MIN cols are refused");
+    check(!ok(kind, 3, -1), "-1 cols are refused");
+  }
+
+  check(ok(C::Ordered, kMax, 0) && r == kMax, "ordered[INT64_MAX] fits");
+  check(ok(C::Simplex, kMax, 0) && r == kMax - 1, "simplex[INT64_MAX] fits");
+  check(!ok(C::CovMatrix, kMax, kMax), "cov_matrix[INT64_MAX] overflows");
+  check(!ok(C::CholeskyFactorCov, kMax, kMax),
+        "cholesky_factor_cov[INT64_MAX] overflows");
+  check(!ok(C::CholeskyFactorCorr, kMax, kMax),
+        "cholesky_factor_corr[INT64_MAX] overflows");
+
+  // 3037000501 * 3037000500 is just past INT64_MAX, and
+  // 3037000500 * 3037000499 is just below it.
+  check(!ok(C::CorrMatrix, 3037000501LL, 3037000501LL),
+        "corr_matrix triangle product overflows");
+  check(ok(C::CorrMatrix, 3037000500LL, 3037000500LL) &&
+            r == 3037000500LL * 3037000499LL / 2,
+        "corr_matrix triangle product just fits");
+  check(!ok(C::CovMatrix, 3037000500LL, 3037000500LL),
+        "cov_matrix triangle product overflows");
+
+  // With cols = 2^31 the triangle is 2^61 + 2^30. A gap of rows - cols =
+  // 2^32 - 2^30 makes the rectangle 2^63 - 2^61; each part fits, and the
+  // sum is 2^63 + 2^30. One row fewer brings the sum to 2^63 - 2^30.
+  const int64_t cols = int64_t{1} << 31;
+  const int64_t gap = (int64_t{1} << 32) - (int64_t{1} << 30);
+  const int64_t tri = (cols / 2) * (cols + 1);
+  check(!ok(C::CholeskyFactorCov, cols + gap, cols),
+        "cholesky_factor_cov sum of triangle and rectangle overflows");
+  check(ok(C::CholeskyFactorCov, cols + gap - 1, cols) &&
+            r == tri + (gap - 1) * cols,
+        "cholesky_factor_cov one row below the sum overflow fits");
+
+  check(ok(C::CholeskyFactorCov, 3, 0) && r == 0 && c == 0,
+        "cholesky_factor_cov[3,0] frees nothing");
+  check(ok(C::CholeskyFactorCov, 0, 0) && r == 0 && c == 0,
+        "cholesky_factor_cov[0,0] frees nothing");
+  check(ok(C::CholeskyFactorCov, kMax, 0) && r == 0,
+        "cholesky_factor_cov[INT64_MAX,0] frees nothing");
+}
+
 // Shape disagreements are malformed models, and a violated constraint is a
 // user's value. Both must be refused rather than quietly produce numbers.
 void refusals() {
@@ -468,6 +619,9 @@ int main() {
   elementwise_ignores_rank();
   free_sizes();
   forward_matches_stan_math();
+  forward_saturated_matches_stan_math();
+  empty_leaves();
+  free_leaf_shape_limits();
   refusals();
   return finish("test_unconstrain");
 }
