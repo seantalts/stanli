@@ -997,9 +997,16 @@ void test_loop_copies() {
     expect(nc == 2, "close_loops shared call record: two calls");
     if (nc == 2) {
       fn.insts[calls[1]].a = fn.insts[calls[0]].a;
+      const uint32_t at = fn.insts[calls[0]].a;
+      const uint32_t target[2] = {fn.extra[at], fn.extra[at + 1]};
       std::string err;
       expect(verify(fn, &err), "close_loops shared call record: input: " + err);
       close_loops(fn);
+      for (uint32_t c : calls) {
+        const uint32_t a = fn.insts[c].a;
+        expect(fn.extra[a] == target[0] && fn.extra[a + 1] == target[1],
+               "close_loops shared call record: the call keeps its target");
+      }
       expect(verify(fn, &err), "close_loops shared call record: verify: " +
                                    err + "\n" + dump(fn));
     }
