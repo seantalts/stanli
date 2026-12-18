@@ -984,15 +984,24 @@ void native_parallel_gradient_tiles() {
   }
 }
 
-// As above, with values whose sums round: children scale by 1 / (c + 3)
-// and the parameters are not multiples of a power of two. A change in the
-// order in which chunk values or gradients are added would change the
-// bits; threads 1, 2 and 4 must agree bitwise.
+// As above, with gradients whose sum rounds. Child c scales by scale[c],
+// and each element's gradient must be exactly the scales added in chunk
+// order from zero. For these scales the reversed order gives another
+// double, so a merge that changed the order would fail. Threads 1, 2 and 4
+// (element tiles on a team) must give those bits, and the same lp.
 void native_parallel_rounding_order() {
   using namespace stanli;
   if (!thread_safe_build()) return;
   constexpr int64_t kLen = 4608;
   constexpr size_t kChildren = 6;
+
+  const double scale[] = {1.0, 3e-17, 7e-17, 1.1e-16, 5e-17, 9e-17};
+  static_assert(sizeof(scale) / sizeof(scale[0]) == kChildren);
+  double in_order = 0.0, reversed = 0.0;
+  for (size_t c = 0; c < kChildren; ++c) in_order += scale[c];
+  for (size_t c = kChildren; c-- > 0;) reversed += scale[c];
+  expect_true("rounding order: the scales detect a reversed sum",
+              in_order != reversed);
 
   auto spec = std::make_shared<ReduceSumSpec>();
   for (size_t c = 0; c < kChildren; ++c) {
@@ -1002,7 +1011,7 @@ void native_parallel_rounding_order() {
     const int s_dot = child.add_slot(1, false);
     child.add_op(OP_DOT, {s_x, s_scale}, s_dot);
     std::vector<std::vector<double>> data(child.slots.size());
-    data[(size_t)s_scale].assign((size_t)kLen, 1.0 / double(c + 3));
+    data[(size_t)s_scale].assign((size_t)kLen, scale[c]);
     ReduceSumSpec::Child ch;
     ch.program = lower_oplist(child, data).program;
     ch.windows.push_back({0, 0, kLen, 0, true});
@@ -1016,32 +1025,22 @@ void native_parallel_rounding_order() {
   g.udata_pool.push_back(spec);
   g.result_slot = s_out;
 
-  double grad_expected = 0.0;
-  for (size_t c = 0; c < kChildren; ++c) grad_expected += 1.0 / double(c + 3);
-  std::vector<double> lp(3), first;
+  double lp1 = 0.0;
   const int threads[] = {1, 2, 4};
-  for (int t = 0; t < 3; ++t) {
+  for (const int t : threads) {
     OpListRunner ex(g);
-    ReduceExecutionContext team(threads[t]);
+    ReduceExecutionContext team(t);
     ex.executor().set_reduce_context(&team);
     for (int64_t j = 0; j < kLen; ++j)
       ex.params_data()[j] = std::sin(0.37 * double(j)) * 3.1;
     std::vector<double> grad(kLen);
-    lp[(size_t)t] = ex.gradient(grad.data());
-    if (t == 0) {
-      first = grad;
-      bool close = true;
-      for (double v : grad)
-        close = close && std::abs(v - grad_expected) < 1e-12;
-      expect_true("rounding order: gradient matches analytic", close);
-      continue;
-    }
-    expect_true("rounding order: lp threads=" + std::to_string(threads[t]) +
-                    " bitwise == threads=1",
-                lp[(size_t)t] == lp[0]);
-    expect_true("rounding order: grad threads=" + std::to_string(threads[t]) +
-                    " bitwise == threads=1",
-                grad == first);
+    const double lp = ex.gradient(grad.data());
+    if (t == 1) lp1 = lp;
+    const std::string tag = "rounding order: threads=" + std::to_string(t);
+    expect_true(tag + " lp bitwise == threads=1", lp == lp1);
+    bool exact = true;
+    for (double v : grad) exact = exact && v == in_order;
+    expect_true(tag + " grad is the chunk-order sum, bitwise", exact);
   }
 }
 
