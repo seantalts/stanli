@@ -6721,6 +6721,123 @@ void test_row_split_threads() {
 }
 }  // namespace
 
+// The structured *_unconstrain functions on leaves of sizes that Stan Math's
+// *_free functions refuse: an argument error where the call runs (as
+// CmdStan raises it), never a read past the input or a negative size, and
+// no error from a call that does not run. A K by 0 sum_to_zero matrix once
+// passed as a vector of K, so that an array of two of them read 6 values
+// from a register of 5, and a single one returned a vector of zeros.
+const char* unconstrain_sizes_code = R"(
+data {
+  int which;
+  int K;
+}
+transformed data {
+  int n = 0;
+  if (which == 1)
+    n = num_elements(sum_to_zero_unconstrain(rep_array(rep_matrix(0, 3, K), 2)));
+  if (which == 2)
+    n = num_elements(sum_to_zero_unconstrain(rep_matrix(0, 3, K)));
+  if (which == 3) n = num_elements(simplex_unconstrain(rep_vector(0, K)));
+  if (which == 4)
+    n = num_elements(
+        stochastic_column_unconstrain(rep_matrix(1.0 / max(K, 1), K, K)));
+  if (which == 5)
+    n = num_elements(stochastic_row_unconstrain(rep_matrix(0, 3, K)));
+  if (which == 6)
+    n = num_elements(cholesky_factor_cov_unconstrain(rep_matrix(0, 1, 4)));
+  if (which == 7)
+    n = num_elements(corr_matrix_unconstrain(rep_matrix(0, 2, 3)));
+  if (which == 8) n = num_elements(sum_to_zero_unconstrain(rep_vector(0, K)));
+  if (which == 9)
+    n = num_elements(sum_to_zero_unconstrain(rep_array(rep_matrix(0, 3, K), 0)));
+  if (which == 10)
+    n = num_elements(cov_matrix_unconstrain(rep_matrix(0, K, K)));
+  if (which == 11)
+    n = num_elements(cholesky_factor_cov_unconstrain(diag_matrix(rep_vector(1, 3))[:, 1:K]));
+}
+parameters {
+  real mu;
+}
+model {
+  mu ~ normal(0, 1);
+  if (which == 21)
+    target += sum(sum_to_zero_unconstrain(rep_array(rep_matrix(mu, 3, K), 2))[1]);
+  if (which == 22)
+    target += sum(sum_to_zero_unconstrain(rep_matrix(mu, 3, K)));
+  if (which == 23) target += sum(simplex_unconstrain(rep_vector(mu, K)));
+  if (which == 24)
+    target += sum(stochastic_row_unconstrain(rep_matrix(mu, 3, K)));
+  if (which == 25)
+    target += sum(cholesky_factor_cov_unconstrain(rep_matrix(mu, 1, 4)));
+}
+)";
+
+void test_unconstrain_sizes() {
+  if (!stanli_has_embedded_stanc()) return;
+  const auto data = [](int which, int k) {
+    return "{\"which\": " + std::to_string(which) +
+           ", \"K\": " + std::to_string(k) + "}";
+  };
+  // Transformed data: the model fails to load, with the function's name.
+  // The last two are sizes that the kernel passes on and Stan Math's own
+  // check refuses, with its message.
+  for (const auto& [which, name] : std::vector<std::pair<int, std::string>>{
+           {1, "sum_to_zero_unconstrain"},
+           {2, "sum_to_zero_unconstrain"},
+           {3, "simplex_unconstrain"},
+           {4, "stochastic_column_unconstrain"},
+           {5, "stochastic_row_unconstrain"},
+           {6, "cholesky_factor_cov_unconstrain"},
+           {7, "corr_matrix_unconstrain"},
+           {8, "sum_to_zero_unconstrain"},
+           {10, "cov_matrix_free"},
+           {11, "cholesky_factor_free"}}) {
+    char err[8192]{};
+    stanli_model* m = stanli_model_new_from_stan_with_opts(
+        unconstrain_sizes_code, data(which, 0).c_str(), nullptr, err,
+        sizeof err);
+    expect_true("transformed data " + name + " (case " + std::to_string(which) +
+                    ") refuses its size: " + err,
+                m == nullptr && std::strstr(err, name.c_str()) != nullptr);
+    if (m) stanli_model_free(m);
+  }
+  // Sizes that Stan Math takes, and calls that do not run: the model loads.
+  for (const auto& [which, k] : std::vector<std::pair<int, int>>{
+           {0, 0}, {9, 0}, {1, 2}, {2, 2}, {4, 2}, {8, 1}, {11, 2}}) {
+    stanli_model* m = from_stan(unconstrain_sizes_code, data(which, k).c_str());
+    expect_true("unconstrain sizes case " + std::to_string(which) +
+                    " K=" + std::to_string(k) + " loads",
+                m != nullptr);
+    if (m) stanli_model_free(m);
+  }
+  // The model block: the gradient fails with the function's name, and the
+  // same model evaluates when the call does not run.
+  for (const auto& [which, name] : std::vector<std::pair<int, std::string>>{
+           {0, ""},
+           {21, "sum_to_zero_unconstrain"},
+           {22, "sum_to_zero_unconstrain"},
+           {23, "simplex_unconstrain"},
+           {24, "stochastic_row_unconstrain"},
+           {25, "cholesky_factor_cov_unconstrain"}}) {
+    stanli_model* m = from_stan(unconstrain_sizes_code, data(which, 0).c_str());
+    if (!m) continue;
+    const double q = 0.25;
+    double lp = 0.0, g = 0.0;
+    char err[8192]{};
+    const int rc = stanli_grad_err(m, &q, &lp, &g, err, sizeof err);
+    if (name.empty())
+      expect_true("unconstrain sizes: the model evaluates when no call runs",
+                  rc == STANLI_EVAL_OK && lp == -0.5 * q * q && g == -q);
+    else
+      expect_true(
+          "model block " + name + " (case " + std::to_string(which) +
+              ") refuses its size: " + err,
+          rc != STANLI_EVAL_OK && std::strstr(err, name.c_str()) != nullptr);
+    stanli_model_free(m);
+  }
+}
+
 // categorical_logit_glm with no covariates: X is N by 0, beta is 0 by C and
 // alpha holds the C intercepts, which Stan Math takes. The kernel once found
 // the class count as beta's size over X's columns, 0 / 0. The log density
@@ -6955,6 +7072,7 @@ int main() {
   expect_summary_stats();
   expect_diagnose_text();
   expect_null_and_worker_safety();
+  test_unconstrain_sizes();
   test_categorical_logit_glm_no_covariates();
 
   if (failures == 0) std::printf("test_capi OK\n");

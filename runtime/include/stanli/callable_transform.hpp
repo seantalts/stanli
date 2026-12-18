@@ -120,59 +120,105 @@ inline bool callable_transform(std::string_view name,
   return true;
 }
 
-// The unconstrained leaf a structured inverse produces from one constrained
-// leaf of `rows` by `cols` (cols is 0 for a vector). Returns false when the
-// transform does not take that kind of leaf.
+// Whether the structured inverse `kind` takes a matrix leaf (is_matrix) or a
+// vector leaf. sum_to_zero takes either.
+inline bool free_leaf_takes(CallableTransformKind kind, bool is_matrix) {
+  switch (kind) {
+    case CallableTransformKind::Ordered:
+    case CallableTransformKind::PositiveOrdered:
+    case CallableTransformKind::UnitVector:
+    case CallableTransformKind::Simplex:
+      return !is_matrix;
+    case CallableTransformKind::SumToZero:
+      return true;
+    case CallableTransformKind::StochasticColumn:
+    case CallableTransformKind::StochasticRow:
+    case CallableTransformKind::CholeskyFactorCorr:
+    case CallableTransformKind::CorrMatrix:
+    case CallableTransformKind::CovMatrix:
+    case CallableTransformKind::CholeskyFactorCov:
+      return is_matrix;
+    default:
+      return false;
+  }
+}
+
+// The unconstrained leaf that a structured inverse produces from one
+// constrained leaf of `rows` by `cols`. is_matrix says whether the leaf is a
+// matrix; a vector leaf has cols 0. Returns false when the transform does
+// not take that kind of leaf (free_leaf_takes) or that size of leaf, and
+// then sets *why, when it is not null. The sizes refused are those that
+// Stan Math's *_free functions reject with std::invalid_argument (an empty
+// simplex or sum_to_zero, a non-square correlation or covariance matrix, a
+// Cholesky factor with fewer rows than columns) or would give a negative
+// size, as unconstrain.cpp's free_leaf_size does for parameters. A leaf
+// that this accepts has an unconstrained leaf of nonnegative size; Stan
+// Math still checks its values, and some sizes that it accepts here (an
+// empty unit_vector or corr_matrix) when the kernel runs. *out_matrix is
+// set whenever the leaf kind is right, so that a caller can still shape an
+// empty array of leaves of a refused size: Stan Math checks no leaf there.
 inline bool free_leaf_shape(CallableTransformKind kind, int64_t rows,
-                            int64_t cols, int64_t* out_rows, int64_t* out_cols,
-                            bool* out_matrix) {
-  const bool matrix = cols != 0 ||
-                      kind == CallableTransformKind::StochasticColumn ||
-                      kind == CallableTransformKind::StochasticRow ||
-                      kind == CallableTransformKind::CholeskyFactorCorr ||
-                      kind == CallableTransformKind::CorrMatrix ||
-                      kind == CallableTransformKind::CovMatrix ||
-                      kind == CallableTransformKind::CholeskyFactorCov;
+                            int64_t cols, bool is_matrix, int64_t* out_rows,
+                            int64_t* out_cols, bool* out_matrix,
+                            const char** why = nullptr) {
+  *out_rows = 0;
   *out_cols = 0;
-  *out_matrix = false;
+  *out_matrix = is_matrix && (kind == CallableTransformKind::SumToZero ||
+                              kind == CallableTransformKind::StochasticColumn ||
+                              kind == CallableTransformKind::StochasticRow);
+  const auto refuse = [&](const char* reason) {
+    if (why) *why = reason;
+    return false;
+  };
+  if (!free_leaf_takes(kind, is_matrix) || (!is_matrix && cols != 0))
+    return refuse(is_matrix ? "expected a vector" : "expected a matrix");
+  if (rows < 0 || cols < 0) return refuse("negative dimension");
   switch (kind) {
     case CallableTransformKind::Ordered:
     case CallableTransformKind::PositiveOrdered:
     case CallableTransformKind::UnitVector:
       *out_rows = rows;
-      return !matrix;
+      return true;
     case CallableTransformKind::Simplex:
+      if (rows < 1) return refuse("a simplex must have a non-zero size");
       *out_rows = rows - 1;
-      return !matrix;
+      return true;
     case CallableTransformKind::SumToZero:
+      if (rows < 1 || (is_matrix && cols < 1))
+        return refuse(
+            "a sum_to_zero vector or matrix must have a non-zero "
+            "size");
       *out_rows = rows - 1;
-      if (matrix) {
-        *out_cols = cols - 1;
-        *out_matrix = true;
-      }
+      if (is_matrix) *out_cols = cols - 1;
       return true;
     case CallableTransformKind::StochasticColumn:
+      if (rows < 1) return refuse("a column stochastic matrix must have a row");
       *out_rows = rows - 1;
       *out_cols = cols;
-      *out_matrix = true;
-      return matrix;
+      return true;
     case CallableTransformKind::StochasticRow:
+      if (cols < 1) return refuse("a row stochastic matrix must have a column");
       *out_rows = rows;
       *out_cols = cols - 1;
-      *out_matrix = true;
-      return matrix;
+      return true;
     case CallableTransformKind::CholeskyFactorCorr:
     case CallableTransformKind::CorrMatrix:
+      if (rows != cols) return refuse("expected a square matrix");
       *out_rows = rows * (rows - 1) / 2;
-      return matrix;
+      return true;
     case CallableTransformKind::CovMatrix:
+      if (rows != cols) return refuse("expected a square matrix");
       *out_rows = rows * (rows + 1) / 2;
-      return matrix;
+      return true;
     case CallableTransformKind::CholeskyFactorCov:
+      if (rows < cols)
+        return refuse(
+            "a Cholesky factor must have at least as many rows as "
+            "columns");
       *out_rows = cols * (cols + 1) / 2 + (rows - cols) * cols;
-      return matrix;
+      return true;
     default:
-      return false;
+      return refuse("not a structured transform");
   }
 }
 

@@ -251,6 +251,7 @@ void run_transform(const TransformCall& tr, T* reg) {
       s.out_rows = tr.out_rows;
       s.out_cols = tr.out_cols;
       s.inner_in = tr.inner_raw;
+      s.is_matrix = tr.matrix;
       if (unconstrain)
         structured::unconstrain_span(tr.kind, s, reg + tr.in[0], reg + tr.out);
       else

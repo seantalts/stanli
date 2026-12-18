@@ -1302,6 +1302,189 @@ static void check_paths(const PathCase& c) {
   }
 }
 
+// free_leaf_shape against the sizes that Stan Math's *_free functions take.
+// A K by 0 sum_to_zero matrix is a matrix, not a vector of K (whose
+// unconstrained leaf would read K values from a leaf that holds none), and
+// no accepted leaf has an unconstrained leaf of negative size.
+static void test_free_leaf_shape_sizes() {
+  using namespace stanli;
+  using K = CallableTransformKind;
+  struct Case {
+    const char* name;
+    K kind;
+    int64_t rows, cols;
+    bool matrix;
+    bool ok;
+    int64_t out_rows, out_cols;
+    bool out_matrix;
+  };
+  const Case cases[] = {
+      {"ordered 0", K::Ordered, 0, 0, false, true, 0, 0, false},
+      {"ordered matrix", K::Ordered, 3, 2, true, false, 0, 0, false},
+      {"positive_ordered 3", K::PositiveOrdered, 3, 0, false, true, 3, 0,
+       false},
+      {"unit_vector 3x0 matrix", K::UnitVector, 3, 0, true, false, 0, 0, false},
+      {"unit_vector 0", K::UnitVector, 0, 0, false, true, 0, 0, false},
+      {"simplex 0", K::Simplex, 0, 0, false, false, 0, 0, false},
+      {"simplex 1", K::Simplex, 1, 0, false, true, 0, 0, false},
+      {"simplex matrix", K::Simplex, 3, 3, true, false, 0, 0, false},
+      {"sum_to_zero vector 0", K::SumToZero, 0, 0, false, false, 0, 0, false},
+      {"sum_to_zero vector 1", K::SumToZero, 1, 0, false, true, 0, 0, false},
+      {"sum_to_zero vector 4", K::SumToZero, 4, 0, false, true, 3, 0, false},
+      {"sum_to_zero 3x0", K::SumToZero, 3, 0, true, false, 0, 0, true},
+      {"sum_to_zero 0x3", K::SumToZero, 0, 3, true, false, 0, 0, true},
+      {"sum_to_zero 1x1", K::SumToZero, 1, 1, true, true, 0, 0, true},
+      {"sum_to_zero 3x4", K::SumToZero, 3, 4, true, true, 2, 3, true},
+      {"stochastic_column 0x0", K::StochasticColumn, 0, 0, true, false, 0, 0,
+       true},
+      {"stochastic_column 0x3", K::StochasticColumn, 0, 3, true, false, 0, 0,
+       true},
+      {"stochastic_column 2x0", K::StochasticColumn, 2, 0, true, true, 1, 0,
+       true},
+      {"stochastic_column vector", K::StochasticColumn, 3, 0, false, false, 0,
+       0, false},
+      {"stochastic_row 3x0", K::StochasticRow, 3, 0, true, false, 0, 0, true},
+      {"stochastic_row 0x2", K::StochasticRow, 0, 2, true, true, 0, 1, true},
+      {"cholesky_factor_corr 0x0", K::CholeskyFactorCorr, 0, 0, true, true, 0,
+       0, false},
+      {"cholesky_factor_corr 2x3", K::CholeskyFactorCorr, 2, 3, true, false, 0,
+       0, false},
+      {"corr_matrix 2x3", K::CorrMatrix, 2, 3, true, false, 0, 0, false},
+      {"corr_matrix 3x3", K::CorrMatrix, 3, 3, true, true, 3, 0, false},
+      {"cov_matrix 0x0", K::CovMatrix, 0, 0, true, true, 0, 0, false},
+      {"cov_matrix 3x2", K::CovMatrix, 3, 2, true, false, 0, 0, false},
+      {"cholesky_factor_cov 1x4", K::CholeskyFactorCov, 1, 4, true, false, 0, 0,
+       false},
+      {"cholesky_factor_cov 0x0", K::CholeskyFactorCov, 0, 0, true, true, 0, 0,
+       false},
+      {"cholesky_factor_cov 3x0", K::CholeskyFactorCov, 3, 0, true, true, 0, 0,
+       false},
+      {"cholesky_factor_cov 4x2", K::CholeskyFactorCov, 4, 2, true, true, 7, 0,
+       false},
+      {"negative rows", K::Ordered, -1, 0, false, false, 0, 0, false},
+      {"negative cols", K::StochasticRow, 2, -1, true, false, 0, 0, true},
+  };
+  for (const Case& c : cases) {
+    int64_t rows = -7, cols = -7;
+    bool matrix = !c.out_matrix;
+    const char* why = nullptr;
+    const bool ok = free_leaf_shape(c.kind, c.rows, c.cols, c.matrix, &rows,
+                                    &cols, &matrix, &why);
+    const std::string tag = std::string("free_leaf_shape ") + c.name;
+    expect_true(tag + " accepts as Stan Math does", ok == c.ok);
+    expect_true(tag + " gives a reason when it refuses",
+                ok || (why != nullptr && why[0] != '\0'));
+    expect_true(tag + " output is never negative", rows >= 0 && cols >= 0);
+    expect_true(tag + " output kind", matrix == c.out_matrix);
+    if (c.ok) {
+      expect_true(tag + " output rows", rows == c.out_rows);
+      expect_true(tag + " output cols", cols == c.out_cols);
+    }
+  }
+}
+
+// OP_FREE_STRUCTURED refuses a leaf that Stan Math refuses, before it reads
+// any input, and an empty batch of such leaves (Stan Math checks no leaf of
+// an empty array) runs nothing.
+static void test_free_structured_kernel_sizes() {
+  using namespace stanli;
+  using K = CallableTransformKind;
+  const Kernel& free_k = *find_kernel(OP_FREE_STRUCTURED);
+  struct Case {
+    const char* name;
+    K kind;
+    int in_rows, in_cols, batch, out_rows, out_cols, matrix;
+  };
+  const Case refused[] = {
+      // Two 3 by 0 matrices hold no values; read as vectors of 3 they would
+      // be read past the end.
+      {"sum_to_zero 2 x (3x0) as matrices", K::SumToZero, 3, 0, 2, 2, 0, 1},
+      {"sum_to_zero 2 x (3x0) as matrices, -1 cols", K::SumToZero, 3, 0, 2, 2,
+       -1, 1},
+      {"simplex 0", K::Simplex, 0, 0, 1, 0, 0, 0},
+      {"stochastic_column 0x0", K::StochasticColumn, 0, 0, 1, 0, 0, 1},
+      {"stochastic_row 2x0", K::StochasticRow, 2, 0, 1, 2, 0, 1},
+      {"cholesky_factor_cov 1x4", K::CholeskyFactorCov, 1, 4, 1, 0, 0, 1},
+      {"corr_matrix 2x3", K::CorrMatrix, 2, 3, 1, 1, 0, 1},
+      {"unit_vector as a 3x0 matrix", K::UnitVector, 3, 0, 1, 3, 0, 1},
+  };
+  // A guard value after the (empty) input: any read of it is a bug that
+  // AddressSanitizer would also report for a heap buffer.
+  std::vector<double> in(8, std::numeric_limits<double>::quiet_NaN());
+  std::vector<double> out(8, 0.0), adj(8, 0.0), seed(8, 1.0);
+  for (const Case& c : refused) {
+    const int idata[7] = {static_cast<int>(c.kind),
+                          c.in_rows,
+                          c.in_cols,
+                          c.batch,
+                          c.out_rows,
+                          c.out_cols,
+                          c.matrix};
+    KernelCtx ctx;
+    ctx.n_in = 1;
+    ctx.in[0] = {in.data(), 0};
+    ctx.out = {out.data(), 8};
+    ctx.in_adj[0] = {adj.data(), 0};
+    ctx.out_adj_vec = {seed.data(), 8};
+    ctx.idata = idata;
+    ctx.n_idata = 7;
+    for (const bool backward : {false, true}) {
+      bool threw = false;
+      try {
+        if (backward)
+          free_k.backward(ctx);
+        else
+          free_k.forward(ctx);
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      expect_true(std::string("free_structured refuses ") + c.name +
+                      (backward ? " (backward)" : " (forward)"),
+                  threw);
+    }
+  }
+  // An empty array of 3 by 0 sum_to_zero matrices: nothing to check or run.
+  {
+    const int idata[7] = {static_cast<int>(K::SumToZero), 3, 0, 0, 0, 0, 1};
+    KernelCtx ctx;
+    ctx.n_in = 1;
+    ctx.in[0] = {in.data(), 0};
+    ctx.out = {out.data(), 0};
+    ctx.in_adj[0] = {adj.data(), 0};
+    ctx.out_adj_vec = {seed.data(), 0};
+    ctx.idata = idata;
+    ctx.n_idata = 7;
+    bool threw = false;
+    try {
+      free_k.forward(ctx);
+      free_k.backward(ctx);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    expect_true("free_structured runs an empty batch of 3x0 sum_to_zero",
+                !threw);
+  }
+  // A 2 by 3 sum_to_zero matrix stays a matrix when it is a single leaf,
+  // and gives sum_to_zero_free's 1 by 2 result.
+  {
+    Eigen::MatrixXd z(2, 3);
+    z << 0.5, -0.25, 0.125, -0.5, 0.25, -0.125;
+    const Eigen::MatrixXd want = stan::math::sum_to_zero_free(z);
+    const int idata[7] = {static_cast<int>(K::SumToZero), 2, 3, 1, 1, 2, 1};
+    std::vector<double> got(2, 0.0);
+    KernelCtx ctx;
+    ctx.n_in = 1;
+    ctx.in[0] = {z.data(), 6};
+    ctx.out = {got.data(), 2};
+    ctx.idata = idata;
+    ctx.n_idata = 7;
+    free_k.forward(ctx);
+    for (int i = 0; i < 2; ++i)
+      expect_eq("free_structured sum_to_zero 2x3 " + std::to_string(i),
+                got[(size_t)i], want.data()[i]);
+  }
+}
+
 // Verify OP_FREE_STRUCTURED (all 12 structured transforms, plus SumToZeroMat)
 // forward + backward gradients + edge cases, and OP_CONSTRAIN_SUM_TO_ZERO_MAT
 // through the unified structured transform helper.
@@ -1483,6 +1666,7 @@ static void test_structured_free_kernel() {
       ctr.inner_raw = inner_raw;
       ctr.out_rows = c.in_rows;
       ctr.out_cols = c.in_cols;
+      ctr.matrix = true;
       ctr.in[0] = 0;
       ctr.in_len[0] = free_len;
       ctr.out = free_len;
@@ -1537,12 +1721,17 @@ static void test_structured_free_kernel() {
     for (int i = 0; i < free_len; ++i)
       seed[static_cast<size_t>(i)] = 0.6 + 0.1 * double(i % 5);
     std::vector<double> in_adj(static_cast<size_t>(con_len), 0.0);
-    const int free_idata[6] = {static_cast<int>(c.kind),
+    // sum_to_zero's leaf is a matrix only in its matrix case; the other
+    // kinds take one kind of leaf.
+    const bool c_matrix =
+        c.kind == K::SumToZero ? c.in_cols != 0 : free_leaf_takes(c.kind, true);
+    const int free_idata[7] = {static_cast<int>(c.kind),
                                c.in_rows,
                                c.in_cols,
                                c.batch,
                                c.out_rows,
-                               c.out_cols};
+                               c.out_cols,
+                               c_matrix ? 1 : 0};
     KernelCtx fctx;
     fctx.n_in = 1;
     fctx.in[0] = {con.data(), con_len};
@@ -1550,7 +1739,7 @@ static void test_structured_free_kernel() {
     fctx.in_adj[0] = {in_adj.data(), con_len};
     fctx.out_adj_vec = {seed.data(), free_len};
     fctx.idata = free_idata;
-    fctx.n_idata = 6;
+    fctx.n_idata = 7;
     free_k.forward(fctx);
     free_k.backward(fctx);
 
@@ -1564,6 +1753,7 @@ static void test_structured_free_kernel() {
     ftr.batch = c.batch;
     ftr.out_rows = c.out_rows;
     ftr.out_cols = c.out_cols;
+    ftr.matrix = c_matrix;
     ftr.inner_raw = inner_con;
     ftr.in[0] = 0;
     ftr.in_len[0] = con_len;
@@ -1629,7 +1819,7 @@ static void test_structured_free_kernel() {
 
   // Edge case: zero-batch OP_FREE_STRUCTURED (fwd + bwd no-op).
   {
-    const int idata[6] = {static_cast<int>(K::Simplex), 4, 0, 0, 3, 0};
+    const int idata[7] = {static_cast<int>(K::Simplex), 4, 0, 0, 3, 0, 0};
     KernelCtx fctx;
     fctx.n_in = 1;
     fctx.in[0] = {nullptr, 0};
@@ -1637,7 +1827,7 @@ static void test_structured_free_kernel() {
     fctx.in_adj[0] = {nullptr, 0};
     fctx.out_adj_vec = {nullptr, 0};
     fctx.idata = idata;
-    fctx.n_idata = 6;
+    fctx.n_idata = 7;
     free_k.forward(fctx);
     free_k.backward(fctx);
   }
@@ -1678,6 +1868,7 @@ static void test_structured_free_kernel() {
     tr.inner_raw = 0;
     tr.out_rows = R;
     tr.out_cols = C;
+    tr.matrix = true;
     tr.in[0] = 0;
     tr.in_len[0] = 0;
     tr.out = 0;
@@ -1705,13 +1896,13 @@ static void test_structured_free_kernel() {
   {
     std::vector<double> buf = {-1.0, 0.2, 1.5, -0.5, 0.1, 0.9, 0.0};
     std::vector<double> ref(6, 0.0);
-    const int idata[6] = {static_cast<int>(K::Ordered), 3, 0, 2, 3, 0};
+    const int idata[7] = {static_cast<int>(K::Ordered), 3, 0, 2, 3, 0, 0};
     KernelCtx ref_ctx;
     ref_ctx.n_in = 1;
     ref_ctx.in[0] = {buf.data(), 6};
     ref_ctx.out = {ref.data(), 6};
     ref_ctx.idata = idata;
-    ref_ctx.n_idata = 6;
+    ref_ctx.n_idata = 7;
     free_k.forward(ref_ctx);
 
     KernelCtx ov_ctx = ref_ctx;
@@ -1742,8 +1933,8 @@ static void test_structured_free_kernel() {
   };
   {
     std::vector<double> in(3, 0.0), out(3, 0.0), adj(3, 0.0), seed(3, 1.0);
-    const int ok_idata[6] = {static_cast<int>(K::Ordered), 3, 0, 1, 3, 0};
-    const int bad_shape[6] = {static_cast<int>(K::Ordered), 2, 0, 1, 3, 0};
+    const int ok_idata[7] = {static_cast<int>(K::Ordered), 3, 0, 1, 3, 0, 0};
+    const int bad_shape[7] = {static_cast<int>(K::Ordered), 2, 0, 1, 3, 0, 0};
     KernelCtx base;
     base.n_in = 1;
     base.in[0] = {in.data(), 3};
@@ -1751,7 +1942,7 @@ static void test_structured_free_kernel() {
     base.in_adj[0] = {adj.data(), 3};
     base.out_adj_vec = {seed.data(), 3};
     base.idata = ok_idata;
-    base.n_idata = 6;
+    base.n_idata = 7;
 
     KernelCtx short_in = base;
     short_in.in[0].len = 2;
@@ -1772,28 +1963,32 @@ static void test_structured_free_kernel() {
     expect_invalid("bwd mismatched dims", mismatch, true);
 
     KernelCtx bad_idata = base;
-    bad_idata.n_idata = 4;
+    bad_idata.n_idata = 6;
     expect_invalid("fwd short idata", bad_idata, false);
     expect_invalid("bwd short idata", bad_idata, true);
 
-    const int neg_out[6] = {
-        static_cast<int>(K::StochasticColumn), 0, 0, 1, -1, 0};
+    const int neg_out[7] = {
+        static_cast<int>(K::StochasticColumn), 0, 0, 1, -1, 0, 1};
     KernelCtx neg_ctx = base;
     neg_ctx.idata = neg_out;
     expect_invalid("fwd negative out_rows", neg_ctx, false);
     expect_invalid("bwd negative out_rows", neg_ctx, true);
 
-    const int neg_cols[6] = {
-        static_cast<int>(K::StochasticRow), 0, 0, 1, 0, -1};
+    const int neg_cols[7] = {
+        static_cast<int>(K::StochasticRow), 0, 0, 1, 0, -1, 1};
     KernelCtx neg_col_ctx = base;
     neg_col_ctx.idata = neg_cols;
     expect_invalid("fwd negative out_cols", neg_col_ctx, false);
     expect_invalid("bwd negative out_cols", neg_col_ctx, true);
 
     // 100001 x 100000 -> 100000 x 100000; INT_MAX * 1e10 overflows int64_t.
-    const int ovf_batch[6] = {
-        static_cast<int>(K::StochasticColumn), 100001, 100000,
-        std::numeric_limits<int>::max(),       100000, 100000};
+    const int ovf_batch[7] = {static_cast<int>(K::StochasticColumn),
+                              100001,
+                              100000,
+                              std::numeric_limits<int>::max(),
+                              100000,
+                              100000,
+                              1};
     KernelCtx ovf_ctx = base;
     ovf_ctx.idata = ovf_batch;
     expect_invalid("fwd overflow batch", ovf_ctx, false, "overflow");
@@ -1808,13 +2003,16 @@ static void test_structured_free_kernel() {
                                       const char* substr) {
     const int out_len = out_c ? out_r * out_c : out_r;
     std::vector<double> out(static_cast<size_t>(out_len), 0.0);
-    const int idata[6] = {static_cast<int>(kind), in_r, in_c, 1, out_r, out_c};
+    const bool matrix =
+        kind == K::SumToZero ? in_c != 0 : free_leaf_takes(kind, true);
+    const int idata[7] = {static_cast<int>(kind), in_r, in_c, 1, out_r, out_c,
+                          matrix ? 1 : 0};
     KernelCtx fctx;
     fctx.n_in = 1;
     fctx.in[0] = {bad.data(), static_cast<int64_t>(bad.size())};
     fctx.out = {out.data(), out_len};
     fctx.idata = idata;
-    fctx.n_idata = 6;
+    fctx.n_idata = 7;
     bool threw = false;
     std::string msg;
     try {
@@ -2272,6 +2470,8 @@ int main() {
   test_long_jacobian_sums();
   test_program_transform_paths();
   test_structured_free_kernel();
+  test_free_leaf_shape_sizes();
+  test_free_structured_kernel_sizes();
   test_offset_multiplier_validation();
   test_constant_lu_bounds();
   test_one_element_sums();

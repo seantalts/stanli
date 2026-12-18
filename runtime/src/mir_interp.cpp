@@ -2886,16 +2886,27 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
     for (size_t i = 0; i < outer_rank; ++i) batch *= a.dims[i];
     tr.in_rows = (int32_t)a.dims[outer_rank];
     tr.in_cols = input_matrix ? (int32_t)a.dims[outer_rank + 1] : 0;
+    tr.matrix = input_matrix;
     int64_t rows = 0, cols = 0;
     bool out_matrix = false;
-    if (!free_leaf_shape(transform.kind, tr.in_rows, tr.in_cols, &rows, &cols,
-                         &out_matrix))
+    const char* why = "";
+    if (!free_leaf_takes(transform.kind, input_matrix))
       fail(e.name + ": invalid input container", e.raw);
+    // A leaf of the wrong size is a Stan Math argument error, raised when
+    // the call runs, as CmdStan raises it. An empty array has no leaf to
+    // check.
+    if (!free_leaf_shape(transform.kind, tr.in_rows, tr.in_cols, input_matrix,
+                         &rows, &cols, &out_matrix, &why) &&
+        batch > 0)
+      reject(MessageError::InvalidArgument, e.name + ": " + why, e.raw);
+    const int64_t out_len = batch * (out_matrix ? rows * cols : rows);
+    if (out_len > std::numeric_limits<int32_t>::max())
+      fail(e.name + ": output too large", e.raw);
     tr.batch = (int32_t)batch;
     tr.inner_raw = input_matrix ? tr.in_rows * tr.in_cols : tr.in_rows;
     tr.out_rows = (int32_t)rows;
     tr.out_cols = (int32_t)cols;
-    tr.out_len = (int32_t)(batch * (out_matrix ? rows * cols : rows));
+    tr.out_len = (int32_t)out_len;
     Value o;
     o.dims.assign(a.dims.begin(), a.dims.begin() + outer_rank);
     o.dims.push_back(rows);
@@ -2995,6 +3006,7 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
       const bool output_matrix = e.unsized.leaf == mir::UnsizedLeaf::Matrix;
       const int64_t inner_con = output_matrix ? rows * cols : rows;
       tr.out_len = (int32_t)(batch * inner_con);
+      tr.matrix = output_matrix;
       o.dims.resize(outer_rank);
       o.dims.push_back(rows);
       if (output_matrix) o.dims.push_back(cols);

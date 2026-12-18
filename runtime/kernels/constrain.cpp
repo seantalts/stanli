@@ -559,13 +559,14 @@ void check_lub_free_fwd(KernelCtx& ctx) {
 // The structured inverse transforms (`simplex_unconstrain`, ...), via the
 // shared span-based structured::unconstrain_span helper. in[0] holds the
 // constrained leaves in graph order; idata is
-// {kind, in_rows, in_cols, batch, out_rows, out_cols}. Stan Math has no rev
+// {kind, in_rows, in_cols, batch, out_rows, out_cols, is_matrix}. Stan Math
+// has no rev
 // overloads for these, so the pullback differentiates the same templated
 // arithmetic on a nested tape, as CmdStan's autodiff does.
 structured::Shape free_structured_shape(const KernelCtx& ctx,
                                         CallableTransformKind* kind,
                                         int64_t* in_leaf, int64_t* out_leaf) {
-  if (ctx.n_idata < 6 || ctx.idata == nullptr)
+  if (ctx.n_idata < 7 || ctx.idata == nullptr)
     throw std::invalid_argument("OP_FREE_STRUCTURED: incomplete idata");
   *kind = static_cast<CallableTransformKind>(ctx.idata[0]);
   structured::Shape s;
@@ -574,12 +575,18 @@ structured::Shape free_structured_shape(const KernelCtx& ctx,
   s.batch = ctx.idata[3];
   s.out_rows = ctx.idata[4];
   s.out_cols = ctx.idata[5];
+  s.is_matrix = ctx.idata[6] != 0;
   int64_t exp_rows = 0, exp_cols = 0;
   bool exp_mat = false;
-  if (s.in_rows < 0 || s.in_cols < 0 || s.out_rows < 0 || s.out_cols < 0 ||
-      !free_leaf_shape(*kind, s.in_rows, s.in_cols, &exp_rows, &exp_cols,
-                       &exp_mat) ||
-      s.out_rows != exp_rows || s.out_cols != exp_cols) {
+  // An empty batch runs nothing, so a leaf size that Stan Math refuses is
+  // allowed there (as Stan Math checks no leaf of an empty array), with an
+  // empty unconstrained leaf.
+  const bool fits = free_leaf_shape(*kind, s.in_rows, s.in_cols, s.is_matrix,
+                                    &exp_rows, &exp_cols, &exp_mat) ||
+                    (s.batch == 0 && free_leaf_takes(*kind, s.is_matrix) &&
+                     s.in_rows >= 0 && s.in_cols >= 0);
+  if (s.out_rows < 0 || s.out_cols < 0 || !fits || s.out_rows != exp_rows ||
+      s.out_cols != exp_cols) {
     throw std::invalid_argument("OP_FREE_STRUCTURED: invalid shape");
   }
   structured::free_leaf_widths(*kind, s, in_leaf, out_leaf);

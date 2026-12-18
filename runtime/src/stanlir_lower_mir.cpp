@@ -7925,13 +7925,23 @@ Val Lowerer::free_structured(const mir::Expr& e,
   const size_t outer_rank = dims.size() - leaf_rank(leaf);
   int64_t batch = 1;
   for (size_t i = 0; i < outer_rank; ++i) batch *= dims[i];
+  const bool in_matrix = leaf == ViewKind::Matrix;
   const int64_t in_rows = dims[outer_rank];
-  const int64_t in_cols = leaf == ViewKind::Matrix ? dims.back() : 0;
+  const int64_t in_cols = in_matrix ? dims.back() : 0;
+  if (!free_leaf_takes(tr.kind, in_matrix))
+    refuse(e.name + ": invalid input container");
   int64_t rows = 0, cols = 0;
   bool out_matrix = false;
-  if (!free_leaf_shape(tr.kind, in_rows, in_cols, &rows, &cols, &out_matrix) ||
-      rows < 0 || cols < 0)
-    refuse(e.name + ": invalid input container");
+  const char* why = "";
+  // A refused size is Stan Math's argument error, raised where the call
+  // runs, as CmdStan raises it: the sizes are data, and the call may sit in
+  // a branch that never runs. The result is then an empty placeholder that
+  // no run reaches. An empty array has no leaf to check.
+  const bool refused = !free_leaf_shape(tr.kind, in_rows, in_cols, in_matrix,
+                                        &rows, &cols, &out_matrix, &why) &&
+                       batch > 0;
+  if (refused)
+    deferred_error(MessageError::InvalidArgument, e.name + ": " + why);
   Val out;
   out.len = batch * (out_matrix ? rows * cols : rows);
   if (outer_rank) {
@@ -7951,10 +7961,15 @@ Val Lowerer::free_structured(const mir::Expr& e,
   } else {
     out.kind = ViewKind::Vector;
   }
-  return kernel(OP_FREE_STRUCTURED, {raw}, out, 0, 0x1,
-                {(int32_t)tr.kind, (int32_t)in_rows, (int32_t)in_cols,
-                 (int32_t)batch, (int32_t)rows, (int32_t)cols},
-                e.name);
+  if (refused) {
+    out.known = true;
+    return out;
+  }
+  return kernel(
+      OP_FREE_STRUCTURED, {raw}, out, 0, 0x1,
+      {(int32_t)tr.kind, (int32_t)in_rows, (int32_t)in_cols, (int32_t)batch,
+       (int32_t)rows, (int32_t)cols, (int32_t)in_matrix},
+      e.name);
 }
 
 Val Lowerer::transform(const mir::Expr& e, const CallableTransformSpec& tr) {

@@ -627,6 +627,10 @@ struct Shape {
   int64_t out_rows = 0;
   int64_t out_cols = 0;
   int64_t inner_in = 0;
+  // Whether the constrained leaf is a matrix (the output of a constrain, the
+  // input of an unconstrain). Only sum_to_zero takes both a vector and a
+  // matrix; a dimension of 0 cannot tell them apart.
+  bool is_matrix = false;
 };
 
 template <CallableTransformKind K, bool IsMatrix = false>
@@ -646,7 +650,7 @@ constexpr bool kMatrixCon =
 inline void free_leaf_widths(CallableTransformKind kind, const Shape& s,
                              int64_t* in_leaf, int64_t* out_leaf) {
   const bool sum_to_zero_mat =
-      kind == CallableTransformKind::SumToZero && s.in_cols != 0;
+      kind == CallableTransformKind::SumToZero && s.is_matrix;
   const bool mat_in = sum_to_zero_mat ||
                       kind == CallableTransformKind::StochasticColumn ||
                       kind == CallableTransformKind::StochasticRow ||
@@ -757,7 +761,7 @@ inline void constrain_span(CallableTransformKind kind, const Shape& s,
     STANLI_CONSTRAIN_CASE(Simplex);
     STANLI_CONSTRAIN_CASE(UnitVector);
     case CallableTransformKind::SumToZero:
-      if (s.out_cols != 0)
+      if (s.is_matrix)
         run(std::integral_constant<CallableTransformKind,
                                    CallableTransformKind::SumToZero>{},
             std::true_type{});
@@ -824,7 +828,7 @@ inline void unconstrain_span(CallableTransformKind kind, const Shape& s,
         store(Vec(stan::math::unit_vector_free(vec())));
         break;
       case CallableTransformKind::SumToZero:
-        if (s.in_cols != 0)
+        if (s.is_matrix)
           store(Mat(stan::math::sum_to_zero_free(mat())));
         else
           store(Vec(stan::math::sum_to_zero_free(Vec(vec()))));
