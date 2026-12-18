@@ -1,5 +1,106 @@
 # Changelog
 
+## 0.38.0
+
+`0.38.0` replaces the Rust/Cranelift JIT and legacy browser WASM emitter with
+**[`veclift`](https://github.com/seantalts/veclift)**, a pure-C++17 SSA
+vectorizing micro-JIT targeting x86-64 (SSE2 + AVX2+FMA), ARM64 (NEON), and
+WebAssembly SIMD128 from one shared frontend. Dropping Rust and Cranelift
+removes **36K LOC**, shrinks native shared libraries by **~2.8 MB**, speeds up
+JIT compilation by **4.5x**, beats Cranelift across the 400-model Linux x86-64
+corpus (**0.951x** geomean, **0** models >20% slower), cuts `stanli.wasm` by
+**679 KB** via LZ77-packed stdlib MIR, and enables a self-contained **3.93 MB**
+zero-Rust CRAN source package with the full native JIT built in across Linux,
+macOS, and Windows. `0.38.0` also adds the `@grad(vg)` and `@vectorize`
+annotations and delivers broad kernel, stdlib, and linear-algebra speedups.
+
+### Performance
+
+- **Pure-C++17 `veclift` sole JIT (x86-64, ARM64, WASM SIMD128):** Replaced
+  `rust/stanli_jit` (Cranelift) and the legacy `wasm_jit` backend with
+  `libs/veclift` (vendored from the standalone
+  [`seantalts/veclift`](https://github.com/seantalts/veclift) library).
+  Includes alias-class LICM and scalar promotion, cost-weighted register
+  allocation, loop-closed SSA coalescing, fused chunk reductions, loop
+  unrolling, inline tape bit/trip pushes, inline `pow`/`LogMix`/density
+  pullbacks, and unified WASM SIMD128 emission (`-9.3K` browser LOC). Delivers
+  **0.951x** Cranelift geomean (**0.977x** median, **0** models >20% slower)
+  across 400 corpus models on Linux x86-64, **0.971x** on macOS ARM64, and
+  **4.5x** faster JIT compile times with zero Rust toolchain dependency (#869,
+  #871, #873, #876, #877, #879, #880, #882, #883, #884).
+- **Inline `veclift` `MATVEC` & 1-column `GEMM` micro-kernels and warmup
+  tuning:** Lowers small/medium dense matrix-vector products (`rows <= 128`)
+  directly into bit-exact `f64v` SIMD loops in `veclift` (`1.162x` geomean on
+  macOS ARM64 targets including `sw_spline_t2` 1.56x and `s2_t2_by` 1.54x;
+  Linux x86-64 `ecoensemble` 1.29x, `s2_sar` 1.26x, `gp_pois_regr` 1.18x),
+  retires dead Cranelift callouts, raises native eager JIT work threshold from
+  500 to 5000 (`0.883x` cold 1-gradient latency), and isolates `clglm_rows_fwd`
+  and `matrix_mvn.cpp` for better Linux GCC codegen (#885).
+- **Keep block-friendly & elementwise-density loops as `FOR_BLOCK` loops:**
+  Preserves loops whose elementwise terms (including stdlib densities feeding
+  further ops) run in 64-lane SIMD blocks once inlined, avoiding full-vector
+  temporaries and AD taping. Speeds up hierarchical Student-t loops by **3.0x**
+  (`75.6 -> 25.2 us`) and speeds up all three affected corpus models
+  (`sw_hurdle_gamma` 1.35x, `sw_hurdle_lognormal` 1.11x, `sw_weights`
+  1.13x–1.21x on JIT; 2.09x–2.63x on the interpreter) (#868, #886).
+- **Stdlib ports, kernels, and quadrature speedups:**
+  - Computed Wiener densities in pure `double` with double-only packed
+    representations (#862, #878).
+  - Ported array-of-vectors `multi_normal` / `multi_normal_cholesky`,
+    `dirichlet`, and array forms of `categorical` and ordered densities to
+    stdlib Stan (#861, #866).
+  - Integrated `f` and its gradient in a single pass in `integrate_1d` (#866).
+  - Batched `exp` and `log1p` in `ordered_logistic` and `categorical_logit_glm`
+    via `block_math` (#863).
+  - Merged stdlib domain-check loops, kept block-loop accumulators in
+    registers, fused unit-seeded AD reduction loops, precomputed constant
+    lower-upper parameter bounds at prep time, and skipped 1-element
+    `pairwise_sum` (#859, #860, #877).
+  - Accelerated `stanc.js` under QuickJS in R and eliminated R stack overflows
+    on deep models (#865).
+
+### Features
+
+- **`@grad(vg)` and `@vectorize` annotations & `@vjp` parallel pullbacks:**
+  Added `@grad(vg)` for user-defined combined value-and-gradient functions and
+  `@vectorize` for elementwise vectorization of user functions, and wired
+  `@vjp` pullbacks into `reduce_sum` and `map_rect` (#867).
+- **Self-contained zero-Rust CRAN source package with built-in native JIT:**
+  Packages the C++ runtime and `veclift` native JIT into a **3.93 MB** CRAN
+  source tarball with zero Rust dependencies, verified across Linux, macOS, and
+  Windows (`R CMD check --as-cran`), with **31.6%** faster serial CRAN compile
+  time via unity TUs and single-instance quadrature/Pathfinder templates (#865,
+  #868, #869, #870, #875, #878, #883, #884).
+
+### Fixes
+
+- Fixed `laplace_whiten` latent ordering, CSC sparse layout, and Pathfinder
+  policy (#880).
+- Fixed double-counting, stopping criteria, and support bounds in `hcubature`
+  (#862, #867).
+- Fixed Windows CRAN TLS worker exit crash, older Windows header guards for
+  `PROCESSOR_RELATIONSHIP::EfficiencyClass`, macOS `__builtin_available`
+  portability, and Rtools45 GCC 14.3.0 MinGW64 SEH prologue ICE in
+  `sem::round_even` (#872, #875, #884).
+- Deflaked `parfor` helper waits and `test_row_kernel` / `test_parfor_loops` on
+  loaded CI runners and isolated Windows CRAN tests (#874, #883, #887).
+
+### Docs and Internal
+
+- Dropped `nlohmann/json` (`920 KB`) in favor of a RapidJSON-backed wrapper,
+  LZ77-packed `stdlib_mir.inc` (`1.88 MB -> 121 KB`, `-94%`, cutting
+  `stanli.wasm` by `679 KB` and the CRAN tarball by `124 KB`), split
+  `stanlir_passes.cpp` into 5 modular files, and shared MIR statement checks
+  (#881).
+- Unified the parallel chunking layer across `parfor` and row kernels (#880),
+  trimmed Stan Math header includes across runtime TUs (#867), removed the
+  unbuilt AVX2 kernel option (#866), and retired legacy `stanr` CI (#876).
+- Refreshed `0.37.0` corpus, interpreter/WASM, and install-size benchmarks,
+  added geometric means beside medians in benchmark docs and charts, flagged
+  `>25%` between-round spread for corpus reruns, highlighted user-facing
+  features and language extensions in `README.md`, and rewrote
+  `runtime/stdlib/README.md` (#855, #856, #857, #858, #864).
+
 ## 0.37.0
 
 `0.37.0` delivers a **~15%+ cumulative Linux x86-64 corpus speedup** over
