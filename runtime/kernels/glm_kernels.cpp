@@ -3,6 +3,7 @@
 //   - OP_POISSON_LOG_GLM_LPMF
 //   - OP_NEG_BINOMIAL_2_LOG_GLM_LPMF
 //   - OP_NORMAL_ID_GLM_LPDF
+//   - OP_BINOMIAL_LOGIT_GLM_LPMF
 //
 // Zero Stan Math autodiff tape (no rvar, no var, no nested_rev_autodiff) and
 // no <stan/math/prim.hpp> aggregate: only Eigen + prim/err + digamma.
@@ -15,13 +16,18 @@
 
 #include <stan/math/prim/err/check_bounded.hpp>
 #include <stan/math/prim/err/check_consistent_size.hpp>
+#include <stan/math/prim/err/check_consistent_sizes.hpp>
 #include <stan/math/prim/err/check_finite.hpp>
 #include <stan/math/prim/err/check_nonnegative.hpp>
 #include <stan/math/prim/err/check_positive_finite.hpp>
+#include <stan/math/prim/err/check_size_match.hpp>
 #include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/fun/binomial_coefficient_log.hpp>
 #include <stan/math/prim/fun/constants.hpp>
 #include <stan/math/prim/fun/digamma.hpp>
 #include <stan/math/prim/fun/lgamma.hpp>
+#include <stan/math/prim/fun/log1m_inv_logit.hpp>
+#include <stan/math/prim/fun/log_inv_logit.hpp>
 
 #include <algorithm>
 #include <array>
@@ -813,6 +819,139 @@ void normal_id_glm_fwd(KernelCtx& ctx) {
   // +0, which turns a -0 partial into +0. Do the same.
   for (int64_t i = 0; i < n_partials; ++i)
     ctx.scratch[i] = 0.0 + ctx.scratch[i];
+}
+
+// ============================================================================
+// OP_BINOMIAL_LOGIT_GLM_LPMF
+// ============================================================================
+//
+// binomial_logit_glm_lpmf(n | N, X, alpha, beta): Stan Math's prim
+// implementation step for step, its checks in its order and its Eigen sums.
+// idata is a GlmLayout over the successes n, then the trials N; a scalar n or
+// N reads its first entry. Scratch (density_scratch<3>): the partials of X,
+// alpha and beta, then the connection flag.
+
+void binomial_logit_glm_fwd(KernelCtx& ctx) {
+  static constexpr const char* kFn = "binomial_logit_glm_lpmf";
+  const GlmLayout layout = glm_layout(ctx.idata, ctx.n_idata);
+  const bool row_x = layout.row_vector_design();
+  const int64_t rows = layout.rows, cols = layout.cols;
+  const int64_t n_rows = row_x ? layout.n_outcomes / 2 : rows;
+  const bool scalar_n = layout.scalar_outcome(0);
+  const bool scalar_N = layout.scalar_outcome(1);
+  const int* n_ptr = ctx.idata;
+  const int* N_ptr = ctx.idata + n_rows;
+  const int64_t n_len = scalar_n ? 1 : n_rows;
+  const int64_t N_len = scalar_N ? 1 : n_rows;
+  const Desc& x = ctx.in[0];
+  const Desc& alpha = ctx.in[1];
+  const Desc& beta = ctx.in[2];
+  const DensityMode mode = density_mode(ctx);
+  const unsigned mask = mode.active & 0x7u;
+  const bool record = !values_only(ctx) && ctx.scratch != nullptr;
+  const int64_t n_partials = x.len + alpha.len + beta.len;
+  if (record) std::fill_n(ctx.scratch, n_partials + 1, 0.0);
+
+  if (n_len == 0 || N_len == 0 || alpha.len == 0 || beta.len == 0 ||
+      x.len == 0 || (mode.propto && mask == 0)) {
+    ctx.out.data[0] = 0.0;
+    return;
+  }
+  const int64_t N =
+      std::max({n_len, N_len, row_x ? int64_t{1} : rows, alpha.len});
+  using IntCVec = Eigen::Map<const Eigen::VectorXi>;
+  if (!scalar_n && !scalar_N && n_len != N_len)
+    stan::math::check_consistent_sizes(
+        kFn, "Successes variable", IntCVec(n_ptr, n_len),
+        "Population size parameter", IntCVec(N_ptr, N_len));
+  if (n_len != 1 && n_len != N)
+    stan::math::check_consistent_size(kFn, "Successes variable",
+                                      IntCVec(n_ptr, n_len), (size_t)N);
+  if (N_len != 1 && N_len != N)
+    stan::math::check_consistent_size(kFn, "Population size parameter",
+                                      IntCVec(N_ptr, N_len), (size_t)N);
+  if (beta.len != cols)
+    stan::math::check_consistent_size(
+        kFn, "Weight vector", GlmCVec(beta.data, beta.len), (size_t)cols);
+  if (alpha.len != 1 && alpha.len != N)
+    stan::math::check_consistent_size(
+        kFn, "Vector of intercepts", GlmCVec(alpha.data, alpha.len), (size_t)N);
+  if (!row_x && N != rows)
+    stan::math::check_size_match(kFn, "Rows of Matrix of independent variables",
+                                 rows, "Number of outcomes", N);
+  // n in [0, N] and N >= 0, with Stan Math's messages.
+  const auto n_at = [&](int64_t i) { return scalar_n ? n_ptr[0] : n_ptr[i]; };
+  const auto N_at = [&](int64_t i) { return scalar_N ? N_ptr[0] : N_ptr[i]; };
+  bool counts_ok = true;
+  for (int64_t i = 0; i < std::max(n_len, N_len); ++i)
+    counts_ok = counts_ok && n_at(i) >= 0 && n_at(i) <= N_at(i);
+  if (!counts_ok) {
+    const auto with_counts = [&](auto&& f) {
+      using IntCArr = Eigen::Map<const Eigen::ArrayXi>;
+      if (scalar_n && scalar_N)
+        f(n_ptr[0], N_ptr[0]);
+      else if (scalar_n)
+        f(n_ptr[0], IntCArr(N_ptr, N_len));
+      else if (scalar_N)
+        f(IntCArr(n_ptr, n_len), N_ptr[0]);
+      else
+        f(IntCArr(n_ptr, n_len), IntCArr(N_ptr, N_len));
+    };
+    with_counts([&](const auto& n_v, const auto& N_v) {
+      stan::math::check_bounded(kFn, "Successes variable", n_v, 0, N_v);
+      stan::math::check_nonnegative(kFn, "Population size parameter", N_v);
+    });
+  }
+
+  // theta = X * beta + alpha, then each row's log probability.
+  const GlmShape s{rows, cols, false, row_x, N, N};
+  ScratchMark scratch(ctx_scratch(ctx));
+  Eigen::Map<GlmArr> theta(scratch.alloc<double>(static_cast<size_t>(N)), N);
+  compute_linear_predictor(s, x.data, alpha.data, alpha.len, beta.data,
+                           theta.data());
+  Eigen::Map<GlmArr> log_inv_logit_theta(
+      scratch.alloc<double>(static_cast<size_t>(N)), N);
+  Eigen::Map<GlmArr> terms(scratch.alloc<double>(static_cast<size_t>(N)), N);
+  for (int64_t i = 0; i < N; ++i) {
+    const double t = theta[i];
+    const double n_i = n_at(i), N_i = N_at(i);
+    log_inv_logit_theta[i] = stan::math::log_inv_logit(t);
+    terms[i] = n_i * log_inv_logit_theta[i] +
+               (N_i - n_i) * stan::math::log1m_inv_logit(t);
+  }
+  // Stan Math sums these lazy expressions, which Eigen cannot vectorize, one
+  // after another.
+  const auto sum_in_order = [&](int64_t n) {
+    double sum = terms[0];
+    for (int64_t i = 1; i < n; ++i) sum += terms[i];
+    return sum;
+  };
+  double logp = sum_in_order(N);
+  if (!std::isfinite(logp)) {
+    stan::math::check_finite(kFn, "Weight vector",
+                             GlmCVec(beta.data, beta.len));
+    check_finite_intercept(kFn, alpha);
+    stan::math::check_finite(kFn, "Matrix of independent variables",
+                             GlmCMat(x.data, row_x ? 1 : N, cols));
+  }
+  if (!mode.propto) {
+    // Stan Math adds sum(binomial_coefficient_log(N, n)), times the rows
+    // when both counts are scalars broadcast over them.
+    const int64_t n_terms = std::max(n_len, N_len);
+    for (int64_t i = 0; i < n_terms; ++i)
+      terms[i] = stan::math::binomial_coefficient_log(N_at(i), n_at(i));
+    const int64_t broadcast = n_terms == N ? 1 : N;
+    logp += sum_in_order(n_terms) * broadcast;
+  }
+  ctx.out.data[0] = logp;
+  if (!record) return;
+
+  // d lp / d theta = n - N * inv_logit(theta).
+  Eigen::Map<GlmVec> d(terms.data(), N);
+  for (int64_t i = 0; i < N; ++i)
+    d[i] = n_at(i) - N_at(i) * std::exp(log_inv_logit_theta[i]);
+  if (mask != 0) write_glm_xab_partials(s, mask, ctx, d.data(), d.sum(), false);
+  ctx.scratch[n_partials] = mask != 0 ? 1.0 : 0.0;
 }
 
 void normal_id_glm_bwd(KernelCtx& ctx) {

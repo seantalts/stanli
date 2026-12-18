@@ -5,8 +5,8 @@
 // (matrix_product.cpp), the factorizations (matrix_factor.cpp), the
 // eigendecomposition and matrix_exp (matrix_spectral.cpp), GP
 // covariances (matrix_gp.cpp), the multivariate normal densities
-// (matrix_mvn.cpp), the ordered densities and nested-tape GLMs
-// (matrix_ordered.cpp), wiener (matrix_wiener.cpp), the tail CDFs
+// (matrix_mvn.cpp), the ordered densities and the categorical and ordered
+// GLMs (matrix_ordered.cpp), wiener (matrix_wiener.cpp), the tail CDFs
 // (matrix_tail_cdf.cpp) and the solves (matrix_solve.cpp). Shared helpers are
 // in matrix_fns_impl.hpp.
 //

@@ -296,7 +296,12 @@ static void check_tail_glm(const std::string& tag, uint16_t opcode, bool propto,
   const int ss = g.add_slot(1, false);
   const int total = g.add_slot(1, false);
   const int op = g.add_op(opcode, {Xs, as, bs}, lp, idata);
-  g.ops[(size_t)op].variant = propto ? 0x87u : 0x00u;
+  // Lowering marks each autodiff argument active. The binomial kernel
+  // forms only the active arguments' partials, so it gets the bits that
+  // lowering emits for three parameters.
+  const uint8_t all_active =
+      opcode == OP_BINOMIAL_LOGIT_GLM_LPMF ? 0x07u : 0x00u;
+  g.ops[(size_t)op].variant = propto ? 0x87u : all_active;
   g.add_op(OP_MUL, {lp, ss}, total);
   g.result_slot = total;
 

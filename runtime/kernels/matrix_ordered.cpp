@@ -1,6 +1,6 @@
-// ordered_logistic and ordered_probit with one cutpoint vector, and the GLMs
-// on the nested tape (binomial_logit_glm, categorical_logit_glm,
-// ordered_logistic_glm), split from matrix_fns.cpp; see matrix_fns_impl.hpp.
+// ordered_logistic and ordered_probit with one cutpoint vector, and
+// categorical_logit_glm and ordered_logistic_glm, split from matrix_fns.cpp;
+// see matrix_fns_impl.hpp.
 #include <stanli/block_spans.hpp>
 
 #include "matrix_fns_impl.hpp"
@@ -14,7 +14,6 @@
 #include <stan/math/prim/fun/value_of_rec.hpp>
 #include <stan/math/prim/functor/operands_and_partials.hpp>
 #include <stan/math/prim/functor/partials_propagator.hpp>
-#include <stan/math/prim/prob/binomial_logit_glm_lpmf.hpp>
 #include <stan/math/prim/prob/categorical_logit_glm_lpmf.hpp>
 #include <stan/math/prim/prob/ordered_logistic_glm_lpmf.hpp>
 #include <stan/math/prim/prob/ordered_logistic_lpmf.hpp>
@@ -586,73 +585,12 @@ int64_t oprobit_scratch(const KernelShape& shape) {
   return 5 * shape.in_len[0] + shape.in_len[1];
 }
 
-// ---- the GLMs on the nested tape ----------------------------------------
-// Binomial logit GLM on the nested tape.
-// idata is a GlmLayout over n then N.
+// ---- categorical_logit_glm and ordered_logistic_glm ----------------------
+// Calls Stan Math with the outcome as an int when it is a scalar.
 template <typename F>
 decltype(auto) with_glm_integer(std::vector<int>& values, bool scalar, F&& f) {
   return scalar ? std::forward<F>(f)(values[0]) : std::forward<F>(f)(values);
 }
-double blglm_eval(KernelCtx& ctx) {
-  const GlmLayout layout = glm_layout(ctx.idata, ctx.n_idata);
-  const int64_t rows = layout.rows, cols = layout.cols;
-  const bool row_design = layout.row_vector_design();
-  const int64_t outcomes = row_design ? layout.n_outcomes / 2 : rows;
-  const auto with_design = [&](const auto& X, auto&& f) {
-    if (row_design)
-      f(X.row(0));
-    else
-      f(X);
-  };
-  const bool propto = density_mode(ctx).propto;
-  std::vector<int> nn(ctx.idata, ctx.idata + outcomes);
-  std::vector<int> NN(ctx.idata + outcomes, ctx.idata + 2 * outcomes);
-  if (propto && (density_mode(ctx).active & 0x7u) == 0) {
-    const CMapM Xd(ctx.in[0].data, rows, cols);
-    const CMapV beta_d(ctx.in[2].data, cols);
-    if (!values_only(ctx))
-      std::fill_n(ctx.scratch, ctx.in[0].len + ctx.in[1].len + ctx.in[2].len,
-                  0.0);
-    double lp = 0;
-    with_design(Xd, [&](const auto& x) {
-      lp = with_glm_integer(
-          nn, layout.scalar_outcome(0), [&](const auto& n_arg) {
-            return with_glm_integer(
-                NN, layout.scalar_outcome(1), [&](const auto& N_arg) {
-                  if (ctx.in[1].len == 1)
-                    return stan::math::binomial_logit_glm_lpmf<true>(
-                        n_arg, N_arg, x, ctx.in[1].data[0], beta_d);
-                  return stan::math::binomial_logit_glm_lpmf<true>(
-                      n_arg, N_arg, x, CMapV(ctx.in[1].data, ctx.in[1].len),
-                      beta_d);
-                });
-          });
-    });
-    return lp;
-  }
-  stan::math::nested_rev_autodiff nested;
-  using stan::math::var;
-  VarM X = tail_m(ctx, 0, rows, cols);
-  var out;
-  VarV beta = tail_v(ctx, 2, cols);
-  const auto eval = [&](const auto& alpha) {
-    with_design(X, [&](const auto& x) {
-      with_glm_integer(nn, layout.scalar_outcome(0), [&](const auto& n_arg) {
-        with_glm_integer(NN, layout.scalar_outcome(1), [&](const auto& N_arg) {
-          out = propto ? stan::math::binomial_logit_glm_lpmf<true>(
-                             n_arg, N_arg, x, alpha, beta)
-                       : stan::math::binomial_logit_glm_lpmf<false>(
-                             n_arg, N_arg, x, alpha, beta);
-        });
-      });
-    });
-    return tail_density_fwd(ctx, out, X, alpha, beta);
-  };
-  if (ctx.in[1].len == 1) return eval(var(ctx.in[1].data[0]));
-  return eval(tail_v(ctx, 1, ctx.in[1].len));
-}
-
-void blglm_fwd(KernelCtx& ctx) { ctx.out.data[0] = blglm_eval(ctx); }
 // d term_i / d x_i(c) = beta(c, y_i) - sum_k p_ik beta(c, k), for every row
 // i and column c of the design matrix, into dx (rows x cols, column-major).
 // It is formed as -sum_k p_ik (beta(c, k) - beta(c, y_i)), which is equal in
@@ -1193,10 +1131,6 @@ void register_matrix_ordered_kernels() {
                                                    recorded_tail_scratch<2>});
   register_kernel(OP_ORDERED_PROBIT_LPMF,
                   Kernel{oprobit_fwd, oprobit_bwd, oprobit_scratch});
-  register_kernel(
-      OP_BINOMIAL_LOGIT_GLM_LPMF,
-      Kernel{blglm_fwd, tail_density_bwd<3>, tail_density_scratch<3>, nullptr,
-             backward_reads_none});
   register_kernel(OP_CATEGORICAL_LOGIT_GLM_LPMF,
                   Kernel{clglm_fwd, clglm_bwd, clglm_scratch, nullptr,
                          backward_reads_none, adj_overwrite_first_n<3>});
