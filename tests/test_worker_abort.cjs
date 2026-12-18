@@ -3,7 +3,8 @@
 // the pool, and a later call gets a fresh worker. A worker that raises an
 // error or a message error leaves the pool the same way. Calls that need
 // the compiler share one worker, and dispose() and configure() manage the
-// pool, and sample() checks its chainId. The workers here are stand-ins that never answer a run unless its
+// pool, and sample() checks its chainId. A run goes to the idle worker
+// that keeps its model. The workers here are stand-ins that never answer a run unless its
 // seed is 99, or 98 when the test calls reply(); they answer every preload
 // and a compile of the code "ok". No wasm build is needed.
 //
@@ -29,6 +30,8 @@ Object.defineProperty(globalThis, "navigator", {
 });
 
 const created = [];
+// Every message posted to any worker, in order: {worker, msg}.
+const postLog = [];
 // The next `failures` workers fail to start: their constructor throws.
 let failures = 0;
 // The next `stancFailures` requests that load the compiler fail to load it,
@@ -56,6 +59,7 @@ globalThis.Worker = class {
   postMessage(msg) {
     assert.ok(!this.terminated, "message posted to a terminated worker");
     this.posted.push(msg);
+    postLog.push({ worker: this, msg });
     // A run that never finishes, and a broken worker never answers.
     if (this.broken) return;
     let reply = null;
@@ -67,6 +71,12 @@ globalThis.Worker = class {
     else if (msg.cmd === "compile" && msg.code === "ok")
       reply = { done: { mir: "m", warnings: [] } };
     else if (msg.seed === 99) reply = done();
+    // A run of MIR "keep..." answers too. "keep-td" stands for a model with
+    // transformed data RNG, and "keep-fail" for a run that fails.
+    else if (/^keep/.test(msg.mir || "")) {
+      reply = msg.mir === "keep-fail" ? { error: "run failed", stanc: false }
+          : { done: { ...done().done, tdRng: msg.mir === "keep-td" } };
+    }
     if (!reply) return;
     setTimeout(() => this.onmessage && this.onmessage({ data: reply }), 0);
   }
@@ -612,6 +622,65 @@ function counted(signal, n = { added: 0, removed: 0 }) {
   await assert.rejects(pair[0], isAbort);
   configure({ maxWorkers: null });
   dispose();
+
+  // A run goes to the idle worker that keeps its model from an earlier run
+  // with the same MIR and data, and with the same seed when the model
+  // depends on it. Two runs at once put "keep-a" on the first worker and
+  // "keep-b" on the second, so that the worker the pool would take without
+  // the model is the first one.
+  {
+    // The workers that received the runs of `opts`, in order.
+    const runOn = async (...opts) => {
+      const before = postLog.length;
+      await Promise.all(opts.map((o) => sample({ seed: 1, data: { N: 1 },
+                                                 ...o })));
+      return postLog.slice(before).filter((e) => e.msg.cmd === "run")
+          .map((e) => e.worker);
+    };
+    const [wa, wb] = await runOn({ mir: "keep-a" }, { mir: "keep-b" });
+    assert.ok(wa !== wb && live()[0] === wa && live().length === 2);
+    assert.deepEqual(await runOn({ mir: "keep-b" }), [wb],
+                     "a run goes to the worker that keeps its model");
+    assert.deepEqual(await runOn({ mir: "keep-b", seed: 7, chainId: 2 }), [wb],
+                     "another seed or chain id reuses a seed-free model");
+    assert.deepEqual(await runOn({ mir: "keep-b", data: { N: 2 } }), [wa],
+                     "other data has no worker of its own");
+    assert.deepEqual(await runOn({ mir: "keep-b", data: "{\"N\":2}" }), [wa],
+                     "data as JSON text names the same model");
+    // A model with transformed data RNG is kept for its seed only.
+    assert.deepEqual(await runOn({ mir: "keep-a" },
+                                 { mir: "keep-td", seed: 3 }), [wa, wb]);
+    assert.deepEqual(await runOn({ mir: "keep-td", seed: 3, chainId: 2 }),
+                     [wb], "the same seed reuses the model");
+    assert.deepEqual(await runOn({ mir: "keep-td", seed: 4 }), [wa],
+                     "another seed needs another model");
+    // A failed run leaves no model behind. A run that waits for reply()
+    // holds the first worker, so keep-fail runs on keep-b's worker and
+    // fails there; keep-b then has no worker of its own.
+    assert.deepEqual(await runOn({ mir: "keep-a" }, { mir: "keep-b" }),
+                     [wa, wb]);
+    const held = sample({ mir: "m", seed: 98 });
+    await tick();
+    assert.equal(holder(98), wa);
+    const before = postLog.length;
+    await assert.rejects(sample({ mir: "keep-fail", seed: 1 }), /run failed/);
+    assert.equal(postLog[before].worker, wb);
+    wa.reply();
+    await held;
+    assert.deepEqual(await runOn({ mir: "keep-b" }), [wa],
+                     "a failed run's worker keeps no model");
+    dispose();
+
+    // When both workers keep the model, a run with MIR leaves the
+    // compiler's worker free, even though it comes first in the pool.
+    await preload({ chains: 2 });
+    const [withStanc, without] = live();
+    assert.ok(loadedStanc(withStanc) && !loadedStanc(without));
+    await runOn({ mir: "keep-a" }, { mir: "keep-a" });
+    assert.deepEqual(await runOn({ mir: "keep-a" }), [without]);
+    assert.deepEqual(await runOn({ mir: "keep-a" }), [without]);
+    dispose();
+  }
 
   // sample() sends chainId 1 when it is omitted and passes an explicit one
   // through. A chain id outside CmdStan's range, or not an integer, throws

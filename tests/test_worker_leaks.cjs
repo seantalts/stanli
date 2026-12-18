@@ -7,7 +7,9 @@
 // failed constrain call fails the run. A runtime that fails to load once is
 // loaded again by the next request that needs it. The diagnostics text and
 // counts come from one native call, NUTS passes no per-chain report buffer,
-// and the chain id of a request reaches every sampler.
+// and the chain id of a request reaches every sampler. A worker keeps the
+// model of its last successful run for the next run that can use it, never
+// holds two models at once, and keeps none after a failed run.
 //
 //   node tests/test_worker_leaks.cjs js/worker.js
 "use strict";
@@ -28,6 +30,10 @@ function makeMockWasm(overrides = {}) {
   const liveModels = new Set();
   const liveFns = new Map();
   let nextModel = 100;
+  let modelsBuilt = 0;
+  // How many models a clean worker may still hold: the one it keeps for
+  // the next run.
+  let cachedModels = 0;
   let nextFn = 1;
   let constrainCalls = 0;
   let diagnoseCalls = 0;
@@ -139,6 +145,10 @@ function makeMockWasm(overrides = {}) {
     },
     _stanli_model_new_with_opts: (_mir, _data, optsPtr, errPtr, errLen) => {
       lastModelOptsSeed = new Uint32Array(buf, optsPtr, 1)[0];
+      // The worker frees the model it keeps before it builds another.
+      assert.equal(liveModels.size, 0, "a second model was built while " +
+                   "another was alive");
+      ++modelsBuilt;
       if (overrides.failModelNew) {
         writeCString(errPtr, "bad data json", errLen);
         return 0;
@@ -151,6 +161,7 @@ function makeMockWasm(overrides = {}) {
       assert(liveModels.has(id), "double/invalid model_free: " + id);
       liveModels.delete(id);
     },
+    _stanli_transformed_data_rng: () => overrides.tdRng ? 1 : 0,
     _stanli_warnings: () => {
       const ptr = 8;
       u8[ptr] = 0;
@@ -293,13 +304,14 @@ function makeMockWasm(overrides = {}) {
 
   return {
     M,
-    assertClean: (label) => {
+    assertClean: (label, models = cachedModels) => {
       assert.equal(liveAllocs.size, 0, label + ": leaked mallocs: " + liveAllocs.size);
-      assert.equal(liveModels.size, 0, label + ": leaked models: " + liveModels.size);
+      assert.equal(liveModels.size, models, label + ": live models");
       assert.equal(liveFns.size, 0, label + ": leaked functions: " + liveFns.size);
     },
-    stats: () => ({ constrainCalls, diagnoseCalls, chainIds,
+    stats: () => ({ constrainCalls, diagnoseCalls, chainIds, modelsBuilt,
                    lastModelOptsSeed, mallocSizes, mallocs }),
+    expectCached: (n) => { cachedModels = n; },
     sentinelIntact: () => f64[0] === SENTINEL,
   };
 }
@@ -321,7 +333,38 @@ async function runWorker(overrides, req) {
   await context.onmessage({ data: req });
   const finals = messages.filter((m) => m.done || m.error);
   assert.equal(finals.length, 1);
+  // A run that succeeds keeps its model for the next run; a failed one, and
+  // any other command, leaves none.
+  const isRun = !["preload", "compile", "diagnose"].includes(req.cmd);
+  mock.expectCached(isRun && finals[0].done ? 1 : 0);
   return { final: finals[0], messages, mock };
+}
+
+// A worker that takes several requests in turn. send(req) resolves with
+// the request's final message and every message that it posted.
+function openWorker(overrides) {
+  const mock = makeMockWasm(overrides);
+  const messages = [];
+  const context = vm.createContext({
+    performance, console, onmessage: null,
+    importScripts: (asset) => {
+      if (asset === "stanli.js") context.createStanli = () => Promise.resolve(mock.M);
+      else throw new Error("unexpected asset: " + asset);
+    },
+    postMessage: (msg) => messages.push(msg),
+  });
+  vm.runInContext(fs.readFileSync(workerPath, "utf8"), context);
+  return {
+    mock,
+    async send(req) {
+      const before = messages.length;
+      await context.onmessage({ data: req });
+      const mine = messages.slice(before);
+      const finals = mine.filter((m) => m.done || m.error);
+      assert.equal(finals.length, 1);
+      return { final: finals[0], messages: mine };
+    },
+  };
 }
 
 (async () => {
@@ -581,7 +624,7 @@ async function runWorker(overrides, req) {
                                  sampler: "nuts" });
     assert.ok(sampled.done, label + ": " + JSON.stringify(sampled));
     assert.equal(loads, 2, label + ": loads");
-    mock.assertClean(label);
+    mock.assertClean(label, 1);  // the run's model stays for the next run
   }
   process.off("unhandledRejection", onUnhandled);
 
@@ -617,6 +660,98 @@ async function runWorker(overrides, req) {
       ...run, warmup: 2, samples: 3, sampler: "nuts",
     });
     assert.equal(final.done.maxDepth, 7, "maxDepth comes from the options");
+  }
+
+  // 13. A worker keeps the model of its last run for the next run with the
+  // same MIR and data. The seed matters only when transformed data draws
+  // from an RNG. The kept model is freed before another is built (the mock
+  // fails if two are alive at once), and a failed run leaves none.
+  {
+    const base = { mir: "STANLI5:dummy", dataJson: "{}", seed: 1, warmup: 2,
+                   samples: 3 };
+    // Every sampler reuses the model, whatever its seed and chain id.
+    {
+      const w = openWorker({ useWa: true });
+      const reqs = [
+        { ...base, sampler: "nuts" },
+        { ...base, sampler: "walnuts", seed: 2, chainId: 3 },
+        { ...base, sampler: "pathfinder", seed: 3 },
+        { ...base, sampler: "nuts", seed: 4, live: true },
+      ];
+      for (const [k, req] of reqs.entries()) {
+        const { final, messages } = await w.send(req);
+        assert.ok(final.done, "reuse " + k + ": " + JSON.stringify(final));
+        const fresh = await runWorker({ useWa: true }, req);
+        assert.deepEqual(new Float64Array(final.done.columns),
+                         new Float64Array(fresh.final.done.columns),
+                         "reuse " + k + " matches a fresh worker");
+        const lowering = messages.some((m) => /lowering/.test(m.status));
+        assert.equal(lowering, k === 0, "reuse " + k + " lowers");
+        if (k > 0) assert.equal(final.done.ms.lower, 0, "reuse " + k);
+        assert.equal(final.done.tdRng, false);
+      }
+      assert.equal(w.mock.stats().modelsBuilt, 1);
+      assert.equal(w.mock.stats().lastModelOptsSeed, 1);
+      assert.deepEqual(w.mock.stats().chainIds.wa_seed_chain, [3, 1]);
+      w.mock.assertClean("reuse", 1);
+    }
+    // With transformed data RNG, another seed builds another model; another
+    // chain id with the same seed does not.
+    {
+      const w = openWorker({ tdRng: true });
+      for (const [seed, chainId, built] of [[1, 1, 1], [1, 2, 1], [2, 1, 2],
+                                            [2, 4, 2], [1, 1, 3]]) {
+        const { final } = await w.send({ ...base, sampler: "nuts", seed,
+                                         chainId });
+        assert.ok(final.done);
+        assert.equal(final.done.tdRng, true);
+        assert.equal(w.mock.stats().modelsBuilt, built, `seed ${seed}`);
+        assert.equal(w.mock.stats().lastModelOptsSeed, seed);
+        w.mock.assertClean("tdRng seed " + seed, 1);
+      }
+    }
+    // Other data or other MIR builds another model.
+    {
+      const w = openWorker({});
+      await w.send({ ...base, sampler: "nuts" });
+      await w.send({ ...base, sampler: "nuts", dataJson: '{"N": 1}' });
+      assert.equal(w.mock.stats().modelsBuilt, 2);
+      await w.send({ ...base, sampler: "nuts", dataJson: '{"N": 1}',
+                     mir: "STANLI5:other" });
+      assert.equal(w.mock.stats().modelsBuilt, 3);
+      // A request without data has the data "{}".
+      await w.send({ ...base, sampler: "nuts", dataJson: undefined,
+                     mir: "STANLI5:other" });
+      await w.send({ ...base, sampler: "nuts", mir: "STANLI5:other" });
+      assert.equal(w.mock.stats().modelsBuilt, 4);
+      w.mock.assertClean("other data", 1);
+    }
+    // A failed run on a kept model frees it; the next run builds again.
+    // So does a failed build after a kept model, and a run that fails
+    // its checks. Diagnosis does not touch the kept model.
+    for (const fail of ["failNuts", "failWalnuts", "failPathfinder",
+                        "failWaRow", "failModelNew", "negative"]) {
+      const overrides = { useWa: fail === "failWaRow" };
+      const w = openWorker(overrides);
+      assert.ok((await w.send({ ...base, sampler: "nuts" })).final.done);
+      assert.ok((await w.send(diagReq)).final.done);
+      w.mock.assertClean(fail + ", kept", 1);
+      if (fail !== "negative") overrides[fail] = true;
+      const sampler = { failWalnuts: "walnuts", failPathfinder: "pathfinder",
+                        failWaRow: "walnuts" }[fail] || "nuts";
+      const req = { ...base, sampler,
+                    samples: fail === "negative" ? -1 : 3,
+                    dataJson: fail === "failModelNew" ? '{"N": 2}' : "{}" };
+      const { final } = await w.send(req);
+      assert.ok(final.error, fail + ": " + JSON.stringify(final));
+      w.mock.assertClean(fail, 0);
+      overrides[fail] = false;
+      assert.ok((await w.send({ ...base, sampler: "nuts" })).final.done);
+      // The failed build counts as an attempt.
+      assert.equal(w.mock.stats().modelsBuilt,
+                   fail === "failModelNew" ? 3 : 2, fail);
+      w.mock.assertClean(fail + ", rebuilt", 1);
+    }
   }
 
   console.log("test_worker_leaks OK");

@@ -1,6 +1,7 @@
 // Run the public JS API and actual worker against WASM, with a minimal Node
 // Worker adapter. No sampler/diagnostic mocks: this checks transfers, packing,
-// chain aggregation, parameter attribution, and unavailable-data handling.
+// chain aggregation, parameter attribution, and unavailable-data handling,
+// chain ids against the C API, and runs on a kept model against fresh ones.
 // node tests/test_worker_diagnostics.cjs stanli.js stanli-compiler.js [index.mjs]
 "use strict";
 const assert = require("node:assert/strict");
@@ -33,6 +34,7 @@ globalThis.Worker = class {
       this.onerror?.(error);
     });
   }
+  terminate() {}
 };
 
 // Byte offsets of a C struct's fields, from the runtime's layout table.
@@ -147,9 +149,72 @@ async function checkChainIds(compile, sample, regression, regressionData) {
   assert.notDeepEqual(Array.from(p1.columns.a), Array.from(p2.columns.a));
 }
 
+// A worker keeps the model of its last run for the next run with the same
+// MIR and data. A run on the kept model must give the same draws, bit for
+// bit, as the same run on a fresh worker, whatever ran on the model
+// before: every sampler, live or not, with generated quantities and with
+// transformed data drawn from an RNG.
+async function checkModelReuse(compile, sample, configure, dispose) {
+  const code = {
+    gq: `parameters { real x; real<lower=0> s; }
+         model { x ~ normal(0, s); s ~ exponential(1); }
+         generated quantities { real z = normal_rng(x, s); }`,
+    td: `transformed data { real mu = normal_rng(0, 10); }
+         parameters { real x; }
+         model { x ~ normal(mu, 1); }
+         generated quantities { real mu_out = mu; }`,
+  };
+  const mir = {};
+  for (const k in code) mir[k] = (await compile({ code: code[k] })).mir;
+  const runs = [
+    ["gq", { sampler: "nuts", seed: 3 }],
+    ["gq", { sampler: "walnuts", seed: 4, chainId: 2 }],
+    ["gq", { sampler: "pathfinder", seed: 5, samples: 30 }],
+    ["gq", { sampler: "nuts", seed: 3, chainId: 3, onLive: () => {} }],
+    ["gq", { sampler: "nuts", seed: 6, pathfinderInit: {} }],
+    ["gq", { sampler: "walnuts", seed: 4, chainId: 2, onLive: () => {} }],
+    ["gq", { sampler: "nuts", seed: 3 }],
+    ["td", { sampler: "nuts", seed: 11 }],
+    ["td", { sampler: "nuts", seed: 11, chainId: 2 }],
+    ["td", { sampler: "walnuts", seed: 12 }],
+    ["td", { sampler: "nuts", seed: 11 }],
+  ];
+  const go = ([k, o]) => sample({ mir: mir[k], warmup: 100, samples: 40, ...o });
+  const same = (a, b, what) => {
+    assert.deepEqual(a.names, b.names, what);
+    for (const name of a.names)
+      assert(a.columns[name].every((v, i) => Object.is(v, b.columns[name][i])),
+             what + ": " + name);
+    assert.deepEqual(a.samplerStats, b.samplerStats, what);
+  };
+  // Each reference run gets a fresh worker.
+  const fresh = [];
+  for (const r of runs) {
+    dispose();
+    fresh.push(await go(r));
+  }
+  dispose();
+  configure({ maxWorkers: 1 });
+  const lowered = [];
+  for (const [i, [k, o]] of runs.entries()) {
+    const status = [];
+    const fit = await go([k, { ...o, onProgress: (m) => status.push(m) }]);
+    same(fit, fresh[i], "run " + i + " on one worker");
+    const built = status.some((m) => /lowering/.test(m));
+    lowered.push(built);
+    if (!built) assert.equal(fit.ms.lower, 0, "run " + i);
+  }
+  // Only a new model is lowered: the first gq run, the first td run, and
+  // the td run with another seed and the one after it.
+  assert.deepEqual(lowered, [true, false, false, false, false, false, false,
+                             true, false, true, true]);
+  configure({ maxWorkers: null });
+  dispose();
+}
+
 (async () => {
   const wrapper = path.resolve(process.argv[4] || "js/index.mjs");
-  const { compile, sample, diagnose, diagnoseReport } =
+  const { compile, sample, diagnose, diagnoseReport, configure, dispose } =
       await import(pathToFileURL(wrapper));
   const { mir } = await compile({ code: `
     parameters { real x; real y; }
@@ -255,6 +320,7 @@ async function checkChainIds(compile, sample, regression, regressionData) {
   for (const name of unset.names) assert(unset.columns[name].every(Number.isFinite));
 
   await checkChainIds(compile, sample, regression, regressionData);
+  await checkModelReuse(compile, sample, configure, dispose);
 
   console.log("test_worker_diagnostics OK: clean, failing, short, and " +
               "unsupported fits, chain ids");

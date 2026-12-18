@@ -207,8 +207,18 @@ function runPathfinderInit(M, model, req, initPtr, errPtr, errLen) {
 }
 
 // Byte offsets of a C struct's fields, read from the runtime's own layout
-// table so that the worker never hard-codes them.
+// table so that the worker never hard-codes them. The table is scanned once
+// per runtime instance and type.
+const layoutCache = new WeakMap();
 function structLayout(M, type) {
+  let byType = layoutCache.get(M);
+  if (!byType) layoutCache.set(M, byType = new Map());
+  let layout = byType.get(type);
+  if (!layout) byType.set(type, layout = readLayout(M, type));
+  return layout;
+}
+
+function readLayout(M, type) {
   const entries = M._stanli_field_layouts();
   const count = Number(M._stanli_n_field_layouts());
   const fields = {};
@@ -229,7 +239,8 @@ function structLayout(M, type) {
 // draws, and a rejected generated quantity leaves a row of NaN. When `live`
 // is given, live.onRow(i, rowPtr) sees each stored output row as it is
 // written and live.onWarmup(i) each warmup transition. Returns the output
-// rows and the sampler columns, draw-major, and the run's maximum treedepth.
+// columns (column-major, one column of `samples` draws after another), the
+// sampler columns (draw-major), and the run's maximum treedepth.
 function sampleNuts(M, model, req, warmup, samples, initPtr, width, live,
                     errPtr, errLen) {
   return withWasmScope(M, ({ alloc, addFn }) => {
@@ -268,8 +279,15 @@ function sampleNuts(M, model, req, warmup, samples, initPtr, width, live,
         model, optsPtr, metricPtr, live ? 1 : 0, 0, statsPtr, valuesPtr,
         cbPtr, 0, 0, 0, 0, 0, errPtr, errLen);
     if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
+    // Transpose straight out of WASM memory, so that no draw-major copy of
+    // the draws exists in JS memory.
+    const cols = new Float64Array(width * samples);
+    const heap = M.HEAPF64;
+    for (let s = 0, at = valuesPtr / 8; s < samples; ++s)
+      for (let i = 0; i < width; ++i, ++at)
+        cols[i * samples + s] = heap[at];
     return {
-      values: M.HEAPF64.slice(valuesPtr / 8, valuesPtr / 8 + samples * width),
+      cols,
       stats: M.HEAPF64.slice(statsPtr / 8, statsPtr / 8 + samples * 7),
       maxDepth: new Int32Array(M.HEAPF64.buffer,
                                optsPtr + so.fields.max_depth, 1)[0],
@@ -322,15 +340,20 @@ function liveStream(M, names, nLive, warmup, samples) {
 // WALNUTS or Pathfinder. Both return unconstrained draws, and the output
 // rows are written from them afterwards. WALNUTS's tunable is the max
 // Hamiltonian error per macro step, and 0 asks the runtime for its default.
-// Returns the output rows, draw-major, and Pathfinder's summary.
+// Returns the output columns, column-major, and Pathfinder's summary.
 function sampleUnconstrained(M, model, req, sampler, warmup, samples, out,
                              live, errPtr, errLen) {
   const { n, nCon, useWa } = out;
   return withWasmScope(M, ({ alloc, addFn }) => {
     const drawsPtr = alloc(8 * samples * n);
     let rowPtr = 0;
-    let rows = null;
+    let cols = null;
     let pf = null;
+    // Scatter the output row at rowPtr into column-major `cols` as draw s.
+    const keepRow = (s) => {
+      for (let i = 0, at = rowPtr / 8, heap = M.HEAPF64; i < nCon; ++i)
+        cols[i * samples + s] = heap[at + i];
+    };
     if (sampler === "pathfinder") {
       pf = runPathfinder(M, model, req, samples, drawsPtr, errPtr, errLen);
     } else {
@@ -342,9 +365,9 @@ function sampleUnconstrained(M, model, req, sampler, warmup, samples, out,
       if (live) {
         rowPtr = alloc(8 * nCon);
         // When the model has no write_array, the live callback already
-        // constrains every output column; record `rows` once instead of
+        // constrains every output column; record `cols` once instead of
         // calling _stanli_constrain a second time after sampling.
-        if (!useWa) rows = new Float64Array(nCon * samples);
+        if (!useWa) cols = new Float64Array(nCon * samples);
         cbPtr = addFn((i, wu) => {
           if (wu) return live.onWarmup(i);
           if (badDraw >= 0) return;
@@ -352,9 +375,7 @@ function sampleUnconstrained(M, model, req, sampler, warmup, samples, out,
             badDraw = i;
             return;
           }
-          if (!useWa)
-            rows.set(M.HEAPF64.subarray(rowPtr / 8, rowPtr / 8 + nCon),
-                     i * nCon);
+          if (!useWa) keepRow(i);
           live.onRow(i, rowPtr);
         }, "viii");
       }
@@ -366,8 +387,8 @@ function sampleUnconstrained(M, model, req, sampler, warmup, samples, out,
       if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
       if (badDraw >= 0) throw new Error("constrain failed on draw " + badDraw);
     }
-    if (!rows) {
-      rows = new Float64Array(nCon * samples);
+    if (!cols) {
+      cols = new Float64Array(nCon * samples);
       if (!rowPtr) rowPtr = alloc(8 * nCon);
       if (useWa)
         M._stanli_wa_seed_chain(model, req.seed >>> 0, chainIdOf(req));
@@ -379,42 +400,74 @@ function sampleUnconstrained(M, model, req, sampler, warmup, samples, out,
                                        rowPtr) !== 0) {
           throw new Error("constrain failed on draw " + s);
         }
-        rows.set(M.HEAPF64.subarray(rowPtr / 8, rowPtr / 8 + nCon), s * nCon);
+        keepRow(s);
       }
     }
-    return { rows, pf };
+    return { cols, pf };
   });
 }
 
-// Builds the model from `mir` and runs the requested sampler on it, then
-// posts the {done} message.
-function runModel(M, req, mir, t0, tStanc, say) {
+// The model of the last run on this worker, kept for the next run with the
+// same MIR and data. Building a model decodes the MIR, parses the data,
+// runs transformed data, lowers and optimizes the program and, where the
+// JIT is on, compiles it to WebAssembly, so a second chain or a second
+// sampler on the same worker starts at once. A model whose transformed data draws from an RNG depends
+// on the seed too (stanli_transformed_data_rng); any other model can run
+// with any seed. Sampling leaves no state in the model that the next run
+// would see: each run seeds its own streams. Only one model is kept, it is
+// freed before another is built, and a failed run frees it, since the run
+// may have stopped partway. Terminating the worker frees it with the rest
+// of WASM memory.
+let cached = null;  // {mir, dataJson, seed, tdRng, model}
+
+function releaseModel(M) {
+  if (!cached) return;
+  const { model } = cached;
+  cached = null;
+  M._stanli_model_free(model);
+}
+
+// The model for (mir, dataJson, seed): the cached one when it fits, or a
+// new one, which then takes its place in the cache.
+function modelFor(M, mir, dataJson, seed, errPtr, errLen, say) {
+  if (cached && cached.mir === mir && cached.dataJson === dataJson &&
+      (!cached.tdRng || cached.seed === seed))
+    return { model: cached.model, reused: true, tdRng: cached.tdRng };
+  releaseModel(M);
   say("lowering MIR -> op graph");
+  // The MIR, the data and the options are freed as soon as the model is
+  // built, before the draw buffers are allocated.
+  const model = withWasmScope(M, ({ alloc, cstr }) => {
+    const mo = structLayout(M, "stanli_model_opts");
+    const mirPtr = cstr(mir);
+    const dataPtr = cstr(dataJson);
+    // The construction seed CmdStan would use: transformed data draws from
+    // it once, at build time, so every chain of this run shares them.
+    const optsPtr = alloc(mo.size);
+    M._stanli_model_opts_init(optsPtr);
+    new Uint32Array(M.HEAPF64.buffer, optsPtr + mo.fields.seed, 1)[0] = seed;
+    return M._stanli_model_new_with_opts(mirPtr, dataPtr, optsPtr, errPtr,
+                                         errLen);
+  });
+  if (!model) throw new Error(M.UTF8ToString(errPtr));
+  const tdRng = M._stanli_transformed_data_rng(model) !== 0;
+  cached = { mir, dataJson, seed, tdRng, model };
+  const note = M.UTF8ToString(M._stanli_warnings(model));
+  if (note) console.warn(note);
+  return { model, reused: false, tdRng };
+}
+
+// Runs the requested sampler on the model for `mir` and the request's data,
+// then posts the {done} message.
+function runModel(M, req, mir, t0, tStanc, say) {
   const errLen = 8192;
-  let model = 0;
   try {
     withWasmScope(M, ({ alloc }) => {
       const errPtr = alloc(errLen);
-      // The MIR, the data and the options are freed as soon as the model is
-      // built, before the draw buffers are allocated.
-      model = withWasmScope(M, (build) => {
-        const mo = structLayout(M, "stanli_model_opts");
-        const mirPtr = build.cstr(mir);
-        const dataPtr = build.cstr(req.dataJson || "{}");
-        // The construction seed CmdStan would use: transformed data draws
-        // from it once, at build time, so every chain of this run shares
-        // them.
-        const optsPtr = build.alloc(mo.size);
-        M._stanli_model_opts_init(optsPtr);
-        new Uint32Array(M.HEAPF64.buffer, optsPtr + mo.fields.seed, 1)[0] =
-            (req.seed ?? 1) >>> 0;
-        return M._stanli_model_new_with_opts(mirPtr, dataPtr, optsPtr,
-                                             errPtr, errLen);
-      });
-      if (!model) throw new Error(M.UTF8ToString(errPtr));
-      const note = M.UTF8ToString(M._stanli_warnings(model));
-      if (note) console.warn(note);
-      const tCompile = performance.now();
+      const { model, reused, tdRng } = modelFor(
+          M, mir, req.dataJson || "{}", (req.seed ?? 1) >>> 0, errPtr, errLen,
+          say);
+      const tCompile = reused ? tStanc : performance.now();
 
       const n = Number(M._stanli_n_unconstrained(model));
       const samples = req.samples | 0;
@@ -448,9 +501,9 @@ function runModel(M, req, mir, t0, tStanc, say) {
       let pf = null;
       let samplerStats = null;
       let maxDepth = null;  // NUTS only
-      let rows = null;  // output rows, draw-major
+      let cols = null;  // output columns, column-major
       if (sampler !== "nuts") {
-        ({ rows, pf } = sampleUnconstrained(
+        ({ cols, pf } = sampleUnconstrained(
             M, model, req, sampler, warmup, samples, { n, nCon, useWa }, live,
             errPtr, errLen));
       } else {
@@ -462,17 +515,11 @@ function runModel(M, req, mir, t0, tStanc, say) {
         }
         const run = sampleNuts(M, model, req, warmup, samples, initPtr, nCon,
                                live, errPtr, errLen);
-        rows = run.values;
+        cols = run.cols;
         samplerStats = run.stats;
         maxDepth = run.maxDepth;
       }
       const tSample = performance.now();
-
-      say("computing CSV columns");
-      const cols = new Float64Array(nCon * samples);
-      for (let s = 0; s < samples; ++s)
-        for (let i = 0; i < nCon; ++i)
-          cols[i * samples + s] = rows[s * nCon + i];
 
       postMessage({
         done: {
@@ -481,6 +528,8 @@ function runModel(M, req, mir, t0, tStanc, say) {
           samplerStats: samplerStats ? samplerStats.buffer : null,
           exactLp: M._stanli_exact_lp() !== 0,
           columns: cols.buffer,
+          // Tells the page which later runs can reuse this worker's model.
+          tdRng,
           ms: {
             stanc: tStanc - t0,
             lower: tCompile - tStanc,
@@ -490,8 +539,9 @@ function runModel(M, req, mir, t0, tStanc, say) {
         },
       }, samplerStats ? [cols.buffer, samplerStats.buffer] : [cols.buffer]);
     });
-  } finally {
-    if (model) M._stanli_model_free(model);
+  } catch (err) {
+    releaseModel(M);
+    throw err;
   }
 }
 

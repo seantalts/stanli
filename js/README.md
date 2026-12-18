@@ -76,6 +76,12 @@ Each chain then draws from its own random stream, while transformed data
 that uses an RNG is drawn once from `seed`, so every chain sees the same
 data. `chainId` defaults to 1 and must be an integer from 0 to 2147483647.
 
+A worker keeps the model of its last run. A later `sample()` with the same
+`mir` (or `code`) and data goes to that worker when it is idle and skips
+building the model again; its `ms.lower` is 0. A model whose transformed
+data draws from an RNG is reused only for the same `seed`. `dispose()` frees
+the kept models along with the workers.
+
 `diagnose()` returns the same text report as the R and Python packages. The
 report covers divergences, maximum-treedepth saturation, E-BFMI,
 rank-normalized R-hat, and bulk and tail ESS. It takes one NUTS fit, or an

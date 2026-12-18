@@ -15,6 +15,10 @@
 // the compiler go to a worker that already has it when one is idle, and
 // calls that do not go to other workers first. configure() changes the pool size and dispose()
 // terminates every worker, so that a page can free their memory.
+//
+// A worker keeps the model of its last run, so a later sample() with the
+// same model and data skips building and compiling it again. Such a call
+// goes to that worker when it is idle.
 
 const pool = [];
 const waiters = [];
@@ -27,12 +31,13 @@ const limit = () => maxWorkers == null ? defaultMaxWorkers() : maxWorkers;
 // `hasStanc` is true once the worker has answered with stanc3 loaded.
 // `stancPending` is true while it holds a request that loads stanc3; a
 // failed or cancelled request clears it, so a later preload() tries again.
-// `reason` is why dispose() terminated it.
+// `reason` is why dispose() terminated it. `model` is the key of the model
+// that the worker keeps from its last run, or null.
 function spawn(loadsStanc) {
   const slot = { worker: new Worker(new URL("./worker.js", import.meta.url)),
                  busy: true, dead: false, hasStanc: false,
                  stancPending: !!loadsStanc, cancel: null,
-                 reason: undefined };
+                 reason: undefined, model: null };
   pool.push(slot);
   return slot;
 }
@@ -60,12 +65,16 @@ function privateSignal(signal) {
 // A request that is still waiting for a worker leaves the queue as soon
 // as its signal aborts, so a stopped run gives up its place in line.
 // A waiter is handed a slot, or the error that kept it from getting one.
-// With `wantStanc`, an idle worker that has the compiler is taken first;
-// without it, an idle worker without the compiler, then a new worker, and
-// only then the compiler's worker. A waiter takes the first worker freed.
-function acquire(signal, wantStanc, loadsStanc) {
+// An idle worker that keeps the model for `key` is taken first, and among
+// several, one that has the compiler exactly when `wantStanc` asks for it.
+// Then, with `wantStanc`, an idle worker that has the compiler; without it,
+// an idle worker without the compiler, then a new worker, and only then the
+// compiler's worker. A waiter takes the first worker freed.
+function acquire(signal, wantStanc, loadsStanc, key) {
   const idle = pool.filter((s) => !s.busy);
-  const preferred = idle.find((s) => s.hasStanc === wantStanc);
+  const keepers = key ? idle.filter((s) => keepsModel(s, key)) : [];
+  const preferred = keepers.find((s) => s.hasStanc === wantStanc) ||
+      keepers[0] || idle.find((s) => s.hasStanc === wantStanc);
   if (preferred) return claim(preferred, loadsStanc);
   if (wantStanc && idle.length) return claim(idle[0], loadsStanc);
   if (pool.length < limit()) {
@@ -107,6 +116,14 @@ function nextWaiter() {
     w.fail(w.signal.reason);
   }
   return null;
+}
+
+// Whether the worker in `slot` keeps the model that a run with `key` needs.
+// The kept seed is null when the model does not depend on it.
+function keepsModel(slot, key) {
+  const m = slot.model;
+  return !!m && m.mir === key.mir && m.code === key.code &&
+      m.dataJson === key.dataJson && (m.seed === null || m.seed === key.seed);
 }
 
 function release(slot) {
@@ -157,13 +174,15 @@ function refill() {
 // another) and terminates the worker if the request already holds one.
 // Once the worker has answered, an abort changes nothing. `msg.stanc`
 // says whether the request loads stanc3 in its worker, and
-// `opts.wantStanc` overrides which worker it would rather have.
+// `opts.wantStanc` overrides which worker it would rather have. A run
+// passes the key of its model as `opts.modelKey`.
 function request(msg, opts) {
   const signal = privateSignal(opts.signal);
   if (signal && signal.aborted) return Promise.reject(signal.reason);
   const loadsStanc = msg.stanc === true;
   const wantStanc = opts.wantStanc == null ? loadsStanc : opts.wantStanc;
-  return acquire(signal, wantStanc, loadsStanc).then((slot) => {
+  const key = opts.modelKey || null;
+  return acquire(signal, wantStanc, loadsStanc, key).then((slot) => {
     // A waiter is handed its slot unmarked.
     if (loadsStanc) slot.stancPending = true;
     const unmark = () => { if (loadsStanc) slot.stancPending = false; };
@@ -205,11 +224,16 @@ function request(msg, opts) {
         }
         // An error reply says whether the worker has the compiler, since
         // the error may have come from loading it.
+        // A run leaves its model in the worker when it succeeds, and none
+        // when it fails.
         if (m.error) {
           if (m.stanc === true) slot.hasStanc = true;
+          if (key) slot.model = null;
           settle(reject, new Error(m.error));
         } else {
           if (loadsStanc) slot.hasStanc = true;
+          if (key)
+            slot.model = { ...key, seed: m.done.tdRng ? key.seed : null };
           settle(resolve, m.done);
         }
       };
@@ -434,16 +458,23 @@ export function sample(opts) {
   const chainId = chainIdOption(opts.chainId);
   if (pathfinderInit && sampler !== "nuts")
     throw new RangeError("pathfinderInit is available only with NUTS");
+  const dataJson = typeof opts.data === "string"
+      ? opts.data
+      : JSON.stringify(opts.data || {}, stanNumber);
+  const seed = opts.seed == null ? 1 : opts.seed;
+  // The model a run needs. Stan source compiles to the same MIR every time,
+  // so either one names it. The worker builds the model from the seed as
+  // an unsigned 32-bit integer.
+  const modelKey = { mir: opts.mir || null, code: opts.mir ? null : opts.code,
+                     dataJson, seed: seed >>> 0 };
   return request({
     cmd: "run",
     code: opts.code,
     mir: opts.mir,
     stanc: !opts.mir,  // without MIR, the worker compiles with stanc3
     live: !!opts.onLive,
-    dataJson: typeof opts.data === "string"
-        ? opts.data
-        : JSON.stringify(opts.data || {}, stanNumber),
-    seed: opts.seed == null ? 1 : opts.seed,
+    dataJson,
+    seed,
     chainId,
     warmup: opts.warmup == null ? 1000 : opts.warmup,
     samples: opts.samples == null ? 1000 : opts.samples,
@@ -451,7 +482,7 @@ export function sample(opts) {
     sampler,
     maxError: opts.maxError == null ? 0 : opts.maxError,
     pathfinderInit,
-  }, opts).then((done) => {
+  }, { ...opts, modelKey }).then((done) => {
     const { names, samples, generatedStart, ms, exactLp, pathfinder,
             sampler, maxDepth } = done;
     const flat = new Float64Array(done.columns);
