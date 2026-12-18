@@ -2242,11 +2242,10 @@ class _NativeCallGuard:
         model = self.model
         if model._in_native_call:
             raise RuntimeError(_REENTERED)
-        model._in_native_call = True
-        # __exit__ runs only once __enter__ returns, so an interrupt that
-        # arrives before then must clear the mark here, or the Model would
-        # stay busy for good.
+        # __exit__ runs only once __enter__ returns, so set the flag inside
+        # try: so an interrupt on any line before return clears it cleanly.
         try:
+            model._in_native_call = True
             return self
         except BaseException:
             model._in_native_call = False
