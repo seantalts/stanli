@@ -34,9 +34,7 @@ class Model {
     stanli_model_opts opts;
     stanli_model_opts_init(&opts);
     opts.seed = seed;
-    opts.threads_per_chain = (int)inv.args.integer("threads_per_chain");
-    require(opts.threads_per_chain >= 0,
-            "--threads-per-chain must be positive, or 0 for auto");
+    opts.threads_per_chain = int_arg(inv.args, "threads_per_chain", 0);
     char err[kErrLen] = {0};
     m_ = stanli_model_new_with_opts(mir.c_str(), data.c_str(), &opts, err,
                                     sizeof err);
@@ -130,16 +128,18 @@ class Model {
   stanli_model* m_ = nullptr;
 };
 
-// Where a method's rows go: one CmdStan CSV per chain, or stdout.
+// Where a method's rows go: one CmdStan CSV per chain, or stdout. `paths`
+// comes from planned_outputs, which runs before the inputs are read; this
+// opens (and truncates) the files, so build it only after reading them.
 class MethodOutput {
  public:
-  MethodOutput(const Invocation& inv, int n_chains)
+  MethodOutput(const Invocation& inv, int n_chains,
+               const std::vector<std::string>& paths)
       : digits_(output_digits(inv.args)) {
     if (inv.to_file()) {
       for (int c = 0; c < n_chains; ++c) {
         const int64_t id = chain_id_of(inv.args) + c;
-        files_.push_back(std::make_unique<OutputFile>(
-            chain_file(inv.args.text("output/file"), id, n_chains)));
+        files_.push_back(std::make_unique<OutputFile>(paths[(size_t)c]));
         files_.back()->write(csv_preamble(inv, id));
         writers_.push_back(std::make_unique<tooling::CsvWriter>(
             files_.back()->get(), digits_));
@@ -203,6 +203,26 @@ struct LogTarget {
   }
 };
 
+// ADVI's messages, passed on as LogTarget does, with the step size that
+// eta adaptation settled on kept from Stan's "Found best value [eta = X]".
+struct VariationalLog {
+  LogTarget target;
+  std::string eta;
+  static void log(int32_t level, const char* text, void* user) {
+    auto* self = static_cast<VariationalLog*>(user);
+    const std::string message = text;
+    const std::string mark = "Found best value [eta = ";
+    const size_t at = message.find(mark);
+    if (at != std::string::npos) {
+      const size_t begin = at + mark.size();
+      const size_t end = message.find(']', begin);
+      if (end != std::string::npos)
+        self->eta = message.substr(begin, end - begin);
+    }
+    LogTarget::log(level, text, &self->target);
+  }
+};
+
 void check(int rc, const char* err) {
   if (rc != 0) throw std::runtime_error(err);
 }
@@ -242,16 +262,16 @@ int run_fixed_param(const Invocation& inv) {
   stanli_fixed_param_opts o;
   stanli_fixed_param_opts_init(&o);
   o.seed = seed_of(a);
-  o.chains = (int)a.integer(s + "/num_chains");
-  o.chain_id = chain_id_of(a);
-  o.samples = (int)a.integer(s + "/num_samples");
-  o.thin = (int)a.integer(s + "/thin");
-  o.refresh = inv.to_file() ? (int)a.integer("output/refresh") : 0;
+  o.chains = int_arg(a, s + "/num_chains", 1);
+  o.chain_id = first_chain_id(a, o.chains);
+  o.samples = int_arg(a, s + "/num_samples", 0);
+  o.thin = int_arg(a, s + "/thin", 1);
+  o.refresh = inv.to_file() ? int_arg(a, "output/refresh", 0) : 0;
   std::string init_file;
   init_radius_of(a, o.init_radius, init_file);
   char err[kErrLen] = {0};
   if (stanli_fixed_param_opts_check(&o, err, sizeof err)) throw UsageError(err);
-  MethodOutput out(inv, o.chains);
+  const auto paths = planned_outputs(inv, o.chains);
   Model model(inv, o.seed);
   std::vector<double> inits;
   if (!init_file.empty()) {
@@ -260,6 +280,7 @@ int run_fixed_param(const Invocation& inv) {
       inits.insert(inits.end(), q.begin(), q.end());
     o.inits = inits.data();
   }
+  MethodOutput out(inv, o.chains, paths);
   const auto names = model.output_names();
   const int64_t n_draws = stanli_fixed_param_n_draws(&o);
   std::vector<double> values((size_t)(o.chains * n_draws) * names.size());
@@ -297,7 +318,7 @@ void lbfgs_controls(const Arguments& a, const std::string& path, Opts& o) {
   o.tol_grad = a.real(path + "/tol_grad");
   o.tol_rel_grad = a.real(path + "/tol_rel_grad");
   o.tol_param = a.real(path + "/tol_param");
-  o.history_size = (int)a.integer(path + "/history_size");
+  o.history_size = int_arg(a, path + "/history_size", 1);
 }
 
 // The optimize options from the arguments, with `jacobian` as given.
@@ -309,7 +330,7 @@ stanli_optimize_opts optimize_opts(const Arguments& a, bool jacobian) {
   o.chain_id = chain_id_of(a);
   o.jacobian = jacobian;
   if (a.method() == "optimize") {
-    o.iter = (int)a.integer(p + "/iter");
+    o.iter = int_arg(a, p + "/iter", 1);
     lbfgs_controls(a, p + "/algorithm/lbfgs", o);
   }
   std::string unused;
@@ -326,10 +347,11 @@ int run_optimize(const Invocation& inv) {
           "save_iterations=1 is not supported: stanli's optimize reports "
           "only the optimum");
   stanli_optimize_opts o = optimize_opts(a, a.flag(p + "/jacobian"));
-  MethodOutput out(inv, 1);
+  const auto paths = planned_outputs(inv, 1);
   Model model(inv, o.seed);
   const auto init = init_point(model, a, o.init_radius);
   o.init = init.empty() ? nullptr : init.data();
+  MethodOutput out(inv, 1, paths);
   const auto names = model.output_names();
   std::vector<double> q((size_t)model.n_params()), values(names.size());
   double lp = 0;
@@ -362,38 +384,43 @@ int run_variational(const Invocation& inv) {
   o.chain_id = chain_id_of(a);
   o.algorithm = a.text(p + "/algorithm") == "fullrank" ? STANLI_ADVI_FULLRANK
                                                        : STANLI_ADVI_MEANFIELD;
-  o.iter = (int)a.integer(p + "/iter");
-  o.grad_samples = (int)a.integer(p + "/grad_samples");
-  o.elbo_samples = (int)a.integer(p + "/elbo_samples");
+  o.iter = int_arg(a, p + "/iter", 1);
+  o.grad_samples = int_arg(a, p + "/grad_samples", 1);
+  o.elbo_samples = int_arg(a, p + "/elbo_samples", 1);
   o.eta = a.real(p + "/eta");
   o.adapt_engaged = a.flag(p + "/adapt/engaged");
-  o.adapt_iter = (int)a.integer(p + "/adapt/iter");
+  o.adapt_iter = int_arg(a, p + "/adapt/iter", 1);
   o.tol_rel_obj = a.real(p + "/tol_rel_obj");
-  o.eval_elbo = (int)a.integer(p + "/eval_elbo");
-  o.output_samples = (int)a.integer(p + "/output_samples");
+  o.eval_elbo = int_arg(a, p + "/eval_elbo", 1);
+  o.output_samples = int_arg(a, p + "/output_samples", 1);
   std::string unused;
   init_radius_of(a, o.init_radius, unused);
   char err[kErrLen] = {0};
   if (stanli_variational_opts_check(&o, err, sizeof err)) throw UsageError(err);
-  MethodOutput out(inv, 1);
+  const auto paths = planned_outputs(inv, 1);
   Model model(inv, o.seed);
   const auto init = init_point(model, a, o.init_radius);
   o.init = init.empty() ? nullptr : init.data();
+  MethodOutput out(inv, 1, paths);
   const auto names = model.output_names();
   const int64_t n = o.output_samples;
   const int64_t w = (int64_t)names.size();
   std::vector<double> mean((size_t)w), values((size_t)(n * w)), lp((size_t)n),
       lp_approx((size_t)n);
-  LogTarget log{inv.to_file() ? stdout : stderr};
+  VariationalLog log{{inv.to_file() ? stdout : stderr}, ""};
   const auto start = std::chrono::steady_clock::now();
   check(stanli_variational(model.get(), &o, mean.data(), values.data(),
-                           lp.data(), lp_approx.data(), &LogTarget::log, &log,
-                           nullptr, nullptr, nullptr, err, sizeof err),
+                           lp.data(), lp_approx.data(), &VariationalLog::log,
+                           &log, nullptr, nullptr, nullptr, err, sizeof err),
         err);
   const double elapsed = seconds_since(start);
-  // CmdStan's layout: the mean of the approximation first, with zeros in
-  // the three leading columns, then the draws with lp__ zero.
+  // CmdStan's layout: the adapted step size when adaptation ran (CmdStanPy
+  // reads it), the mean of the approximation with zeros in the three
+  // leading columns, then the draws with lp__ zero.
   out.header({"lp__", "log_p__", "log_g__"}, names);
+  if (o.adapt_engaged && !log.eta.empty())
+    out.comment(0,
+                "# Stepsize adaptation complete.\n# eta = " + log.eta + "\n");
   out.row(0, {0, 0, 0}, mean.data(), w);
   for (int64_t i = 0; i < n; ++i)
     out.row(0, {0, lp[(size_t)i], lp_approx[(size_t)i]}, values.data() + i * w,
@@ -420,22 +447,23 @@ int run_pathfinder(const Invocation& inv) {
   o.seed = seed_of(a);
   o.chain_id = chain_id_of(a);
   o.num_paths = 1;
-  o.num_draws = (int)a.integer(p + "/num_draws");
-  o.num_psis_draws = (int)a.integer(p + "/num_psis_draws");
-  o.num_elbo_draws = (int)a.integer(p + "/num_elbo_draws");
-  o.max_lbfgs_iters = (int)a.integer(p + "/max_lbfgs_iters");
+  o.num_draws = int_arg(a, p + "/num_draws", 1);
+  o.num_psis_draws = int_arg(a, p + "/num_psis_draws", 1);
+  o.num_elbo_draws = int_arg(a, p + "/num_elbo_draws", 1);
+  o.max_lbfgs_iters = int_arg(a, p + "/max_lbfgs_iters", 1);
   lbfgs_controls(a, p, o);
   o.psis_resample = a.flag(p + "/psis_resample");
   o.calculate_lp = a.flag(p + "/calculate_lp");
-  o.refresh = inv.to_file() ? (int)a.integer("output/refresh") : 0;
+  o.refresh = inv.to_file() ? int_arg(a, "output/refresh", 0) : 0;
   std::string unused;
   init_radius_of(a, o.init_radius, unused);
   char err[kErrLen] = {0};
   if (stanli_pathfinder_opts_check(&o, err, sizeof err)) throw UsageError(err);
-  MethodOutput out(inv, 1);
+  const auto out_paths = planned_outputs(inv, 1);
   Model model(inv, o.seed);
   const auto init = init_point(model, a, o.init_radius);
   o.inits = init.empty() ? nullptr : init.data();
+  MethodOutput out(inv, 1, out_paths);
   const auto names = model.output_names();
   const int64_t max = stanli_pathfinder_max_draws(&o);
   const int64_t w = (int64_t)names.size();
@@ -505,15 +533,16 @@ int run_laplace(const Invocation& inv) {
   stanli_laplace_opts o;
   stanli_laplace_opts_init(&o);
   o.seed = seed_of(a);
-  o.draws = (int)a.integer(p + "/draws");
+  o.draws = int_arg(a, p + "/draws", 1);
   o.jacobian = a.flag(p + "/jacobian");
   o.calculate_lp = a.flag(p + "/calculate_lp");
-  o.refresh = inv.to_file() ? (int)a.integer("output/refresh") : 0;
+  o.refresh = inv.to_file() ? int_arg(a, "output/refresh", 0) : 0;
   char err[kErrLen] = {0};
   if (stanli_laplace_opts_check(&o, err, sizeof err)) throw UsageError(err);
-  MethodOutput out(inv, 1);
+  const auto paths = planned_outputs(inv, 1);
   Model model(inv, o.seed);
   const std::vector<double> mode = laplace_mode(inv, model, o.jacobian != 0);
+  MethodOutput out(inv, 1, paths);
   const auto names = model.output_names();
   const int64_t n = o.draws;
   const int64_t w = (int64_t)names.size();
@@ -542,16 +571,16 @@ int run_generate_quantities(const Invocation& inv) {
   require(!fitted.empty(),
           "generate_quantities needs fitted_params=FILE.csv, the draws to "
           "generate from");
-  const int n_chains = (int)a.integer(p + "/num_chains");
-  require(n_chains >= 1, "num_chains must be an integer >= 1");
+  const int n_chains = int_arg(a, p + "/num_chains", 1);
   const uint32_t seed = seed_of(a);
-  const int id = chain_id_of(a);
+  const int id = first_chain_id(a, n_chains);
+  const auto paths = planned_outputs(inv, n_chains);
   // Read every input before writing any output.
   std::vector<CsvDraws> inputs;
   for (int c = 0; c < n_chains; ++c)
     inputs.push_back(read_cmdstan_csv(chain_file(fitted, id + c, n_chains)));
-  MethodOutput out(inv, n_chains);
   Model model(inv, seed);
+  MethodOutput out(inv, n_chains, paths);
   stanli_model* m = model.get();
   const int64_t width = stanli_wa_n_columns(m);
   const int64_t first = stanli_wa_n_generated_start(m);

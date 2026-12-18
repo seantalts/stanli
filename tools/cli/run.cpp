@@ -10,8 +10,10 @@
 #include <stdexcept>
 #include <cctype>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <limits>
+#include <system_error>
 
 namespace stanli::cli {
 
@@ -31,6 +33,98 @@ int chain_id_of(const Arguments& args) {
   require(id >= 0 && id <= std::numeric_limits<int>::max(),
           "id must be an integer >= 0");
   return (int)id;
+}
+
+int int_arg(const Arguments& args, const std::string& path, int64_t min) {
+  const int64_t v = args.integer(path);
+  const int64_t max = std::numeric_limits<int>::max();
+  if (v < min || v > max) {
+    const size_t slash = path.rfind('/');
+    const std::string name =
+        slash == std::string::npos ? path : path.substr(slash + 1);
+    throw UsageError(name + " must be an integer from " + std::to_string(min) +
+                     " to " + std::to_string(max) + ", not " +
+                     std::to_string(v));
+  }
+  return (int)v;
+}
+
+int first_chain_id(const Arguments& args, int n_chains) {
+  const int id = chain_id_of(args);
+  require((int64_t)id + n_chains - 1 <= std::numeric_limits<int>::max(),
+          "id + num_chains - 1 must not exceed 2147483647");
+  return id;
+}
+
+namespace {
+
+namespace fs = std::filesystem;
+
+// The path made absolute, with symbolic links and ".." resolved as far as
+// the path exists.
+fs::path normalized(const std::string& path) {
+  std::error_code ec;
+  fs::path p = fs::absolute(path, ec);
+  if (ec) p = fs::path(path);
+  const fs::path resolved = fs::weakly_canonical(p, ec);
+  return ec ? p.lexically_normal() : resolved;
+}
+
+bool same_file(const std::string& a, const std::string& b) {
+  std::error_code ec;
+  if (fs::exists(a, ec) && fs::exists(b, ec)) {
+    const bool same = fs::equivalent(a, b, ec);
+    if (!ec) return same;
+  }
+  return normalized(a) == normalized(b);
+}
+
+// Every file the run reads, whichever method uses it.
+std::vector<std::string> input_files(const Invocation& inv) {
+  const Arguments& a = inv.args;
+  std::vector<std::string> out{inv.model};
+  for (const char* path :
+       {"data/file", "method/sample/algorithm/hmc/metric_file",
+        "method/laplace/mode"})
+    if (!a.text(path).empty()) out.push_back(a.text(path));
+  double radius = 0;
+  if (!parse_real(a.text("init"), radius)) out.push_back(a.text("init"));
+  if (!inv.compiler.empty()) out.push_back(inv.compiler);
+  const std::string& fitted =
+      a.text("method/generate_quantities/fitted_params");
+  if (a.method() == "generate_quantities" && !fitted.empty()) {
+    const int n = int_arg(a, "method/generate_quantities/num_chains", 1);
+    const int id = first_chain_id(a, n);
+    for (int c = 0; c < n; ++c) out.push_back(chain_file(fitted, id + c, n));
+  }
+  return out;
+}
+
+}  // namespace
+
+std::vector<std::string> planned_outputs(const Invocation& inv, int n_chains) {
+  std::vector<std::string> out;
+  if (inv.to_file()) {
+    const int id = first_chain_id(inv.args, n_chains);
+    for (int c = 0; c < n_chains; ++c)
+      out.push_back(chain_file(inv.args.text("output/file"), id + c, n_chains));
+  }
+  if (!inv.timings_json.empty()) out.push_back(inv.timings_json);
+  const std::vector<std::string> inputs = input_files(inv);
+  for (const auto& file : out) {
+    for (const auto& input : inputs)
+      if (same_file(file, input))
+        throw UsageError("the output file " + file +
+                         " is also an input of this run (" + input +
+                         "); writing it would destroy the input before it "
+                         "is read");
+    std::error_code ec;
+    const fs::path dir = normalized(file).parent_path();
+    if (!fs::is_directory(dir, ec))
+      throw std::runtime_error("cannot write " + file + ": " + dir.string() +
+                               " is not a directory");
+  }
+  return out;
 }
 
 bool init_radius_of(const Arguments& args, double& radius, std::string& file) {
@@ -67,12 +161,14 @@ std::string compile_model_source(const Invocation& inv) {
 
 int run_model(const Invocation& inv) {
   const Arguments& a = inv.args;
-  require(a.integer("output/refresh") >= 0, "refresh must be an integer >= 0");
+  int_arg(a, "output/refresh", 0);
+  int_arg(a, "num_threads", 0);
+  require(a.integer("threads_per_chain") >= 0,
+          "--threads-per-chain must be positive, or 0 for auto");
+  int_arg(a, "threads_per_chain", 0);
   const int64_t sig_figs = a.integer("output/sig_figs");
   require(sig_figs == -1 || (sig_figs >= 1 && sig_figs <= 18),
           "sig_figs must be -1 (every digit) or an integer from 1 to 18");
-  const int64_t threads = a.integer("num_threads");
-  require(threads >= 0, "num_threads must be an integer >= 0");
   if (a.method() == "sample" && a.text("method/sample/algorithm") == "hmc")
     return run_nuts(inv);
   require(!inv.timings, "--timings and --timings-json apply to NUTS sampling");
@@ -160,6 +256,10 @@ Chains parameters_only(const Chains& c) {
 }  // namespace
 
 int run_summary(const Invocation& inv) {
+  for (const auto& file : inv.csv_files)
+    if (!inv.summary_csv.empty() && same_file(inv.summary_csv, file))
+      throw UsageError("--csv-file " + inv.summary_csv +
+                       " is also one of the CSV files to summarize");
   const Chains c = read_chains(inv.csv_files);
   const stanli::DrawSet ds{c.draws.data(), c.n_chains, c.n_draws,
                            (int64_t)c.names.size()};

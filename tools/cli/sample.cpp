@@ -43,20 +43,20 @@ const std::string kHmc = kSample + "/algorithm/hmc";
 stanli::NutsConfig nuts_config(const Arguments& a) {
   stanli::NutsConfig cfg;
   cfg.seed = seed_of(a);
-  cfg.chain_id = chain_id_of(a);
-  cfg.warmup = (int)a.integer(kSample + "/num_warmup");
-  cfg.samples = (int)a.integer(kSample + "/num_samples");
-  cfg.thin = (int)a.integer(kSample + "/thin");
+  cfg.chain_id = first_chain_id(a, int_arg(a, kSample + "/num_chains", 1));
+  cfg.warmup = int_arg(a, kSample + "/num_warmup", 0);
+  cfg.samples = int_arg(a, kSample + "/num_samples", 0);
+  cfg.thin = int_arg(a, kSample + "/thin", 1);
   cfg.save_warmup = a.flag(kSample + "/save_warmup");
   cfg.adapt = a.flag(kAdapt + "/engaged");
   cfg.delta = a.real(kAdapt + "/delta");
   cfg.gamma = a.real(kAdapt + "/gamma");
   cfg.kappa = a.real(kAdapt + "/kappa");
   cfg.t0 = a.real(kAdapt + "/t0");
-  cfg.init_buffer = (int)a.integer(kAdapt + "/init_buffer");
-  cfg.term_buffer = (int)a.integer(kAdapt + "/term_buffer");
-  cfg.window = (int)a.integer(kAdapt + "/window");
-  cfg.max_depth = (int)a.integer(kHmc + "/engine/nuts/max_depth");
+  cfg.init_buffer = int_arg(a, kAdapt + "/init_buffer", 0);
+  cfg.term_buffer = int_arg(a, kAdapt + "/term_buffer", 0);
+  cfg.window = int_arg(a, kAdapt + "/window", 1);
+  cfg.max_depth = int_arg(a, kHmc + "/engine/nuts/max_depth", 1);
   const std::string& metric = a.text(kHmc + "/metric");
   cfg.metric = metric == "unit_e"    ? stanli::Metric::Unit
                : metric == "dense_e" ? stanli::Metric::Dense
@@ -66,12 +66,13 @@ stanli::NutsConfig nuts_config(const Arguments& a) {
   require(cfg.step_size > 0, "stepsize must be a number > 0");
   require(cfg.stepsize_jitter >= 0 && cfg.stepsize_jitter <= 1,
           "stepsize_jitter must be a number from 0 to 1");
+  // The sampler takes any target acceptance rate strictly between 0 and 1,
+  // as stanli_run always has; the C API's floor of 0.1 does not apply here.
+  require(cfg.delta > 0 && cfg.delta < 1,
+          "adapt delta must be a number > 0 and < 1");
   require(cfg.gamma > 0, "adapt gamma must be a number > 0");
   require(cfg.kappa > 0, "adapt kappa must be a number > 0");
   require(cfg.t0 > 0, "adapt t0 must be a number > 0");
-  require(cfg.init_buffer >= 0, "adapt init_buffer must be an integer >= 0");
-  require(cfg.term_buffer >= 0, "adapt term_buffer must be an integer >= 0");
-  require(cfg.window >= 1, "adapt window must be an integer >= 1");
   std::string init_file;
   init_radius_of(a, cfg.init_radius, init_file);
   return cfg;
@@ -127,7 +128,7 @@ int run_nuts(const Invocation& inv) {
   const Arguments& a = inv.args;
   const char* const program = inv.program.c_str();
   stanli::NutsConfig cfg = nuts_config(a);
-  const int n_chains = (int)a.integer(kSample + "/num_chains");
+  const int n_chains = int_arg(a, kSample + "/num_chains", 1);
   {
     // CmdStan's ranges for the shared fields, worded as the C API words them.
     stanli_sample_opts o;
@@ -138,7 +139,7 @@ int run_nuts(const Invocation& inv) {
     o.warmup = cfg.warmup;
     o.samples = cfg.samples;
     o.thin = cfg.thin;
-    o.delta = cfg.delta;
+    // nuts_config checked delta already, against the sampler's own range.
     o.max_depth = cfg.max_depth;
     o.init_radius = cfg.init_radius;
     char err[512] = {0};
@@ -152,11 +153,9 @@ int run_nuts(const Invocation& inv) {
   // 0 means "one thread per chain", resolved once n_chains is known.
   // Threading does not change the draws -- they are byte-identical to a
   // sequential run -- so there is nothing to opt into.
-  int n_threads = (int)a.integer("num_threads");
+  int n_threads = int_arg(a, "num_threads", 0);
   const bool threads_asked = a.given("num_threads");
-  int threads_per_chain = (int)a.integer("threads_per_chain");
-  if (threads_per_chain < 0)
-    throw UsageError("--threads-per-chain must be positive, or 0 for auto");
+  int threads_per_chain = int_arg(a, "threads_per_chain", 0);
   const bool threads_auto = threads_per_chain == 0;
   if (threads_auto) threads_per_chain = 1;
   if (threads_per_chain > 1 && !stanli::thread_safe_build())
@@ -183,13 +182,10 @@ int run_nuts(const Invocation& inv) {
   double unused_radius = 0;
   std::string init_file;
   init_radius_of(a, unused_radius, init_file);
-  // Open every output file before the model compiles, so that a bad path
-  // fails in a moment rather than after a long run.
-  std::vector<std::unique_ptr<OutputFile>> files;
-  if (to_file)
-    for (int c = 0; c < n_chains; ++c)
-      files.push_back(std::make_unique<OutputFile>(
-          chain_file(a.text("output/file"), cfg.chain_id + c, n_chains)));
+  // Check the output paths now, so that a bad one fails in a moment rather
+  // than after the model compiles, but open them only once every input has
+  // been read: an output file that names an input would destroy it.
+  const std::vector<std::string> out_paths = planned_outputs(inv, n_chains);
 
   using Clock = std::chrono::steady_clock;
   const auto timing_start = inv.timings ? Clock::now() : Clock::time_point{};
@@ -220,6 +216,10 @@ int run_nuts(const Invocation& inv) {
     for (int c = 0; c < n_chains; ++c)
       inits.insert(inits.end(), q.begin(), q.end());
   }
+  std::vector<std::unique_ptr<OutputFile>> files;
+  if (to_file)
+    for (int c = 0; c < n_chains; ++c)
+      files.push_back(std::make_unique<OutputFile>(out_paths[(size_t)c]));
   const auto reductions = (std::ptrdiff_t)cm.reduce_sum_chunks.size();
   const auto row_sites = (std::ptrdiff_t)cm.row_chunks.size();
   const auto parfor_sites = (std::ptrdiff_t)cm.parfor_chunks.size();
@@ -401,8 +401,7 @@ int run_nuts(const Invocation& inv) {
   };
 
   // CmdStan's progress lines, on stdout when the draws go to files.
-  const int refresh = to_file ? (int)a.integer("output/refresh") : 0;
-  require(refresh >= 0, "refresh must be an integer >= 0");
+  const int refresh = to_file ? int_arg(a, "output/refresh", 0) : 0;
   const stanli::ChainProgressObserver progress =
       [&](int c, int64_t i, bool warmup, int64_t, int64_t) {
         const int64_t total = (int64_t)cfg.warmup + cfg.samples;

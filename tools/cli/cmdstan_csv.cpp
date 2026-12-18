@@ -105,16 +105,28 @@ CsvDraws read_cmdstan_csv(const std::string& path) {
   }
   if (out.names.empty())
     throw std::runtime_error(path + " has no CSV header row");
-  // Saved warmup comes first: ceil(num_warmup / thin) rows.
+  // Rows that are not draws come first. ADVI writes the mean of its
+  // approximation as row 0. NUTS writes ceil(num_warmup / thin) rows of
+  // saved warmup; fixed_param has no warmup phase, so it writes none even
+  // when save_warmup is set.
+  const std::string method = out.config_value("method", "sample");
   const std::string save = out.config_value("save_warmup", "false");
-  if (save == "true" || save == "1") {
+  int64_t leading = 0;
+  if (method == "variational") {
+    leading = 1;
+  } else if (method == "sample" &&
+             out.config_value("algorithm", "hmc") != "fixed_param" &&
+             (save == "true" || save == "1")) {
     int64_t warmup = 0, thin = 1;
     if (!parse_int(out.config_value("num_warmup", "0"), warmup) ||
         !parse_int(out.config_value("thin", "1"), thin) || warmup < 0 ||
         thin < 1)
       throw std::runtime_error(path + ": unreadable num_warmup or thin");
-    out.n_warmup = std::min(out.n_rows(), (warmup + thin - 1) / thin);
+    // ceil(warmup / thin), written so that it cannot overflow.
+    leading = warmup == 0 ? 0 : (warmup - 1) / thin + 1;
   }
+  // A file cut short may hold fewer rows than its configuration promises.
+  out.n_warmup = std::clamp<int64_t>(leading, 0, out.n_rows());
   return out;
 }
 
@@ -135,7 +147,10 @@ void OutputFile::write(const std::string& text) {
 void OutputFile::close() {
   std::FILE* f = file_;
   file_ = nullptr;
-  if (std::ferror(f) | std::fclose(f))
+  // Two statements, so that ferror reads the stream before fclose ends it.
+  const bool write_failed = std::ferror(f) != 0;
+  const bool close_failed = std::fclose(f) != 0;
+  if (write_failed || close_failed)
     throw std::runtime_error("write to " + path_ + " failed");
 }
 

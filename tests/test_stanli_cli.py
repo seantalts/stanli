@@ -275,6 +275,11 @@ def check_variational(work):
         assert f.config["algorithm"] == algorithm
         assert len(f.rows) == 41
         assert f.rows[0][:3] == [0, 0, 0], "first row is the mean"
+        # CmdStan's adaptation lines sit between the header and the mean.
+        lines = [line for _, line in f.comments]
+        at = lines.index("# Stepsize adaptation complete.")
+        assert f.comments[at][0] == 0, "before the mean row"
+        assert re.fullmatch(r"# eta = \d+(\.\d+)?", lines[at + 1]), lines
         assert set(f.column("lp__")) == {0}
         assert all(math.isfinite(x) for x in f.column("log_p__")[1:])
     print("PASS variational meanfield and fullrank")
@@ -454,6 +459,200 @@ def check_errors(work):
     print("PASS clear errors for unknown, invalid and missing arguments")
 
 
+def write_csv(path, config, names, rows):
+    """A hand-written CmdStan CSV file."""
+    lines = [f"# {k} = {v}" for k, v in config.items()]
+    lines.append(",".join(names))
+    lines += [",".join(map(str, r)) for r in rows]
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def check_warmup_rows_in_range(work):
+    """The count of saved warmup rows cannot overflow or leave the file."""
+    rows = [[-1.0, 0.1], [-1.5, 0.2], [-2.0, 0.3]]
+    config = {"method": "sample", "save_warmup": "1", "thin": "2",
+              "num_warmup": str(2**63 - 1)}
+    huge = write_csv(work / "huge_warmup.csv", config, ["lp__", "x"], rows)
+    # ceil((2^63 - 1) / 2) rows of warmup: more than the file holds.
+    fails("summary", huge, rc=1, says="has no draws")
+    fails("diagnose", huge, rc=1, says="has no draws")
+    config["num_warmup"] = "-4"
+    negative = write_csv(work / "negative_warmup.csv", config, ["lp__", "x"],
+                         rows)
+    fails("summary", negative, rc=1, says="unreadable num_warmup or thin")
+    config.update(num_warmup="10", thin=str(2**63 - 1))
+    thin = write_csv(work / "huge_thin.csv", config, ["lp__", "x"], rows)
+    assert "1 chains, 2 draws each" in run("summary", thin).stdout
+    # A generate_quantities input whose warmup claim exceeds its rows.
+    config.update(num_warmup=str(2**63 - 1), thin="1")
+    fitted = write_csv(work / "huge_fitted.csv", config,
+                       ["lp__", "mu", "sigma"], [[-1, 0.5, 1.5]])
+    out = work / "huge_gq.csv"
+    run(work / "m.stan", work / "d.json", "generate_quantities",
+        f"fitted_params={fitted}", "output", f"file={out}")
+    assert CmdStanCsv(out).rows == []
+    print("PASS saved warmup rows: no overflow, never past the last row")
+
+
+def check_outputs_never_destroy_inputs(work):
+    """An output file that names an input is refused before it is opened,
+    and a failed load leaves an existing output file alone."""
+    m, d = work / "m.stan", work / "d.json"
+    mode = work / "alias" / "mode.csv"
+    mode.parent.mkdir()
+    run(m, d, "optimize", "output", f"file={mode}")
+    before = mode.read_bytes()
+    respelled = mode.parent / ".." / "alias" / "mode.csv"
+    link = mode.parent / "link.csv"
+    link.symlink_to(mode)
+    for target in (mode, respelled, link):
+        fails(m, d, "laplace", f"mode={mode}", "output", f"file={target}",
+              says="is also an input of this run")
+    fails(m, d, "generate_quantities", f"fitted_params={mode}", "output",
+          f"file={mode}", says="is also an input of this run")
+    fails(m, d, "optimize", "output", f"file={d}",
+          says="is also an input of this run")
+    fails(m, d, "--output", m, says="is also an input of this run")
+    init = work / "alias" / "init.json"
+    init.write_text(json.dumps({"mu": 0.5, "sigma": 1.5}))
+    fails(m, d, f"init={init}", "--timings-json", init,
+          says="is also an input of this run")
+    metric = work / "alias" / "metric.json"
+    metric.write_text(json.dumps({"inv_metric": [1.0, 1.0]}))
+    fails(m, d, f"metric_file={metric}", "output", f"file={metric}",
+          says="is also an input of this run")
+    # Two chains write out_1.csv and out_2.csv; out_2.csv is the input.
+    chain2 = mode.parent / "out_2.csv"
+    chain2.write_bytes(before)
+    fails(m, d, "sample", "algorithm=fixed_param", "num_chains=2",
+          f"init={chain2}", "output", f"file={mode.parent / 'out.csv'}",
+          says="is also an input of this run")
+    assert mode.read_bytes() == before and chain2.read_bytes() == before
+    fails("summary", mode, "--csv-file", mode, says="is also one of the CSV")
+    assert mode.read_bytes() == before
+    # The model cannot load without data, so the old file must survive.
+    keep = work / "alias" / "keep.csv"
+    for method in ("sample", "optimize", "variational", "pathfinder",
+                   "laplace"):
+        keep.write_text("keep me\n")
+        fails(m, method, "output", f"file={keep}", rc=1,
+              says="missing data for N, y")
+        assert keep.read_text() == "keep me\n", method
+    keep.write_text("keep me\n")
+    fails(m, "generate_quantities", f"fitted_params={mode}", "output",
+          f"file={keep}", rc=1, says="missing data for N, y")
+    assert keep.read_text() == "keep me\n"
+    print("PASS outputs never alias inputs; files open after the inputs load")
+
+
+def check_close_errors(work, files):
+    """A failed write or close is an error, read before fclose."""
+    source = (ROOT / "tools/cli/cmdstan_csv.cpp").read_text()
+    assert "ferror(f) |" not in source and "ferror(f) ||" not in source
+    full = Path("/dev/full")
+    if not full.exists():
+        print("PASS close sequencing (no /dev/full here to fill)")
+        return
+    # summary prints its table to stdout before it writes the CSV table.
+    result = run("summary", *files, "--csv-file", full, rc=1)
+    assert "write to /dev/full failed" in result.stderr, result.stderr
+    fails(work / "m.stan", work / "d.json", "optimize", "output",
+          f"file={full}", rc=1, says="write to /dev/full failed")
+    print("PASS a full disk fails the run (/dev/full)")
+
+
+def check_leading_rows_by_method(work):
+    """ADVI's mean row and fixed_param's missing warmup are not draws."""
+    m, d = work / "m.stan", work / "d.json"
+    advi = work / "advi10.csv"
+    run(m, d, "variational", "output_samples=10", "output", f"file={advi}")
+    assert len(CmdStanCsv(advi).rows) == 11
+    assert "1 chains, 10 draws each" in run("summary", advi).stdout
+    gq = work / "advi10_gq.csv"
+    run(m, d, "generate_quantities", f"fitted_params={advi}", "output",
+        f"file={gq}")
+    assert len(CmdStanCsv(gq).rows) == 10
+    fixed = work / "fixed_warmup.csv"
+    run(m, d, "sample", "algorithm=fixed_param", "num_samples=5",
+        "num_warmup=20", "save_warmup=1", "output", f"file={fixed}")
+    assert len(CmdStanCsv(fixed).rows) == 5
+    assert "1 chains, 5 draws each" in run("summary", fixed).stdout
+    print("PASS variational's mean row and fixed_param's rows are read right")
+
+
+def check_integer_ranges(work, files):
+    """Integers beyond int's range are refused, never wrapped around."""
+    m, d = work / "m.stan", work / "d.json"
+    big = str(2**32 + 1)  # wraps to 1 as a 32-bit int
+    for args, says in (
+            (("sample", f"num_samples={big}"), "num_samples must be an integer"
+             " from 0 to 2147483647"),
+            (("sample", f"num_warmup={big}"), "num_warmup must be"),
+            (("sample", f"thin={big}"), "thin must be"),
+            (("--chains", big), "num_chains must be"),
+            (("sample", "adapt", f"window={big}"), "window must be"),
+            (("sample", f"max_depth={big}"), "max_depth must be"),
+            (("sample", "algorithm=fixed_param", f"num_samples={big}"),
+             "num_samples must be"),
+            (("optimize", f"iter={big}"), "iter must be"),
+            (("optimize", f"history_size={big}"), "history_size must be"),
+            (("variational", f"output_samples={big}"),
+             "output_samples must be"),
+            (("pathfinder", f"num_draws={big}"), "num_draws must be"),
+            (("laplace", f"draws={big}"), "draws must be"),
+            (("generate_quantities", f"fitted_params={files[0]}",
+              f"num_chains={big}"), "num_chains must be"),
+            ((f"num_threads={big}",), "num_threads must be"),
+            (("output", f"refresh={big}"), "refresh must be"),
+            (("sample", "num_chains=2", "id=2147483647"),
+             "id + num_chains - 1 must not exceed"),
+            (("sample", "algorithm=fixed_param", "num_chains=2",
+              "id=2147483647"), "id + num_chains - 1 must not exceed"),
+            (("generate_quantities", f"fitted_params={files[0]}",
+              "num_chains=2", "id=2147483647"),
+             "id + num_chains - 1 must not exceed")):
+        fails(m, d, *args, says=says)
+    print("PASS integers outside int's range are usage errors")
+
+
+def check_relative_names_with_equals(work):
+    """Relative model and data names may contain '='."""
+    here = work / "rel"
+    here.mkdir()
+    shutil.copy(work / "m.stan", here / "a=b.stan")
+    shutil.copy(work / "d.json", here / "a=b.json")
+    common = ["--seed", "5", "--warmup", "20", "--samples", "10"]
+    want = run(work / "m.stan", work / "d.json", *common).stdout
+    assert run("a=b.stan", "a=b.json", *common, cwd=here).stdout == want
+    # A file that exists counts too, whatever its extension.
+    shutil.copy(work / "d.json", here / "x=1.data")
+    assert run("a=b.stan", "x=1.data", *common, cwd=here).stdout == want
+    # An argument's own name keeps its meaning: data file=a=b.json.
+    assert run("a=b.stan", "data", "file=a=b.json", *common,
+               cwd=here).stdout == want
+    # A missing .json is still a file name, and the error says so.
+    result = run("a=b.stan", "y=2.json", rc=1, cwd=here)
+    assert "cannot read" in result.stderr, result.stderr
+    print("PASS relative a=b.stan and a=b.json are files, not arguments")
+
+
+def check_small_delta(work):
+    """Any target acceptance rate between 0 and 1, as the sampler takes."""
+    m, d = work / "m.stan", work / "d.json"
+    common = ["--seed", "2", "--warmup", "30", "--samples", "10"]
+    names, rows = stdout_rows(run(m, d, *common, "--delta", "0.05").stdout)
+    assert names == PARAMS and len(rows) == 10
+    out = work / "delta.csv"
+    run(m, d, "sample", "num_warmup=30", "num_samples=10", "adapt",
+        "delta=0.05", "output", f"file={out}")
+    assert CmdStanCsv(out).config["delta"] == "0.05"
+    for bad in ("0", "1", "-0.5"):
+        fails(m, d, "sample", "adapt", f"delta={bad}",
+              says="delta must be a number > 0 and < 1")
+    print("PASS adapt delta takes any value between 0 and 1")
+
+
 def check_cmdstanr(work, sample_files):
     rscript = shutil.which("Rscript")
     if not rscript:
@@ -514,6 +713,13 @@ def main():
         check_ergonomic(work)
         check_summary_and_diagnose(work, files)
         check_errors(work)
+        check_warmup_rows_in_range(work)
+        check_outputs_never_destroy_inputs(work)
+        check_close_errors(work, files)
+        check_leading_rows_by_method(work)
+        check_integer_ranges(work, files)
+        check_relative_names_with_equals(work)
+        check_small_delta(work)
         check_cmdstanr(work, files)
 
 

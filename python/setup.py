@@ -70,6 +70,9 @@ setup(
     python_requires=">=3.9",
     install_requires=["numpy>=1.22"],
     packages=["stanli"],
+    # The `stanli` command: the same program as the standalone executable,
+    # run through the library in _bin/ (python/stanli/_cli.py).
+    entry_points={"console_scripts": ["stanli=stanli._cli:main"]},
     package_data={"stanli": ["_bin/*", "LICENSE",
                          "THIRD_PARTY_LICENSES.md"]},
     include_package_data=True,

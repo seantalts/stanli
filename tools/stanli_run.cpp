@@ -38,47 +38,12 @@
 // machine: no C++ toolchain, no separate compiler binary. Without it,
 // stanli-compile is found beside the executable or on PATH. --stanli-compile
 // selects it explicitly.
-#include "../runtime/src/version.hpp"
-#include "cli/options.hpp"
-#include "cli/run.hpp"
-#include "stanc_process.hpp"
-
-#include <cstdio>
-#include <exception>
+#include "cli/entry.hpp"
 
 #ifndef STANLI_CLI_NAME
 #define STANLI_CLI_NAME "stanli"
 #endif
 
 int main(int argc, char** argv) {
-  namespace cli = stanli::cli;
-  const std::string program = STANLI_CLI_NAME;
-  try {
-    const cli::Invocation inv = cli::parse_command_line(argc, argv, program);
-    switch (inv.command) {
-      case cli::Command::Help:
-        std::fputs(cli::usage(program).c_str(), stdout);
-        return 0;
-      case cli::Command::Version:
-        std::printf("stanli %s\n", STANLI_VERSION);
-        return 0;
-      case cli::Command::Summary:
-        return cli::run_summary(inv);
-      case cli::Command::Diagnose:
-        return cli::run_diagnose(inv);
-      case cli::Command::Run:
-        return cli::run_model(inv);
-    }
-  } catch (const cli::UsageError& e) {
-    std::fprintf(stderr, "%s: %s\nRun '%s --help' for usage.\n",
-                 program.c_str(), e.what(), program.c_str());
-    return 2;
-  } catch (const stanli::tooling::CompileError& e) {
-    std::fprintf(stderr, "%s\n", e.what());
-    return 1;
-  } catch (const std::exception& e) {
-    std::fprintf(stderr, "%s: %s\n", program.c_str(), e.what());
-    return 1;
-  }
-  return 0;
+  return stanli::cli::main_entry(argc, argv, STANLI_CLI_NAME);
 }

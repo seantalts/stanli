@@ -1138,36 +1138,53 @@ endif()
 # `stanli` is the command line: CmdStan's arguments and CSV files, every
 # method, and the summary and diagnose tools (tools/cli/). `stanli_run` is
 # the same program under its older name, kept for the scripts and tests that
-# call it. The C API (capi.cpp) drives the methods other than NUTS, so both
-# link it statically, as the shared library does. The objects are compiled
-# once for both; only the main file, which names the program, differs.
+# call it. The objects are compiled once for both executables and for
+# stanli_shared, which exports the same program as stanli_cli_run (the
+# Python package's `stanli` command calls it). The C API (capi.cpp) drives
+# the methods other than NUTS; stanli_shared compiles it already, so the
+# executables take it from a second object library.
 add_library(stanli_cli_objects OBJECT
   tools/cli/options.cpp
   tools/cli/cmdstan_csv.cpp
   tools/cli/run.cpp
   tools/cli/sample.cpp
   tools/cli/methods.cpp
+  tools/cli/entry.cpp)
+add_library(stanli_cli_capi_objects OBJECT
   runtime/src/capi.cpp
   runtime/src/function.cpp)
-target_link_libraries(stanli_cli_objects PRIVATE stanli stanli_stanc_process)
-target_include_directories(stanli_cli_objects PRIVATE
-  ${DEPS}/fmt/include ${DEPS}/stan/lib/rapidjson_1.1.0)
-target_compile_definitions(stanli_cli_objects PRIVATE FMT_HEADER_ONLY)
-if(STANLI_EMBED_OBJECT)
-  # The embedded compiler's entry points, which stanli_embed_stanc links
-  # into each executable below.
-  target_include_directories(stanli_cli_objects PRIVATE ${STANLI_EMBED_INCLUDE})
-  target_compile_definitions(stanli_cli_objects PRIVATE STANLI_EMBED_STANC)
-endif()
+foreach(_stanli_cli_objs stanli_cli_objects stanli_cli_capi_objects)
+  target_link_libraries(${_stanli_cli_objs} PRIVATE stanli stanli_stanc_process)
+  target_include_directories(${_stanli_cli_objs} PRIVATE
+    ${DEPS}/fmt/include ${DEPS}/stan/lib/rapidjson_1.1.0)
+  target_compile_definitions(${_stanli_cli_objs} PRIVATE FMT_HEADER_ONLY)
+  if(STANLI_EMBED_OBJECT)
+    # The embedded compiler's entry points, which stanli_embed_stanc links
+    # into each executable below.
+    target_include_directories(${_stanli_cli_objs} PRIVATE
+      ${STANLI_EMBED_INCLUDE})
+    target_compile_definitions(${_stanli_cli_objs} PRIVATE STANLI_EMBED_STANC)
+  endif()
+endforeach()
 foreach(_stanli_cli stanli_cli stanli_run)
   add_executable(${_stanli_cli} tools/stanli_run.cpp
     $<TARGET_OBJECTS:stanli_cli_objects>
+    $<TARGET_OBJECTS:stanli_cli_capi_objects>
     $<TARGET_OBJECTS:stanli_tbb_stub>)
   target_link_libraries(${_stanli_cli} PRIVATE stanli stanli_stanc_process)
   target_include_directories(${_stanli_cli} PRIVATE ${DEPS}/fmt/include)
   target_compile_definitions(${_stanli_cli} PRIVATE FMT_HEADER_ONLY)
   stanli_embed_stanc(${_stanli_cli})
 endforeach()
+if(NOT EMSCRIPTEN)
+  # The shared library is position independent, and so must be everything
+  # linked into it.
+  set_target_properties(stanli_cli_objects stanli_stanc_process PROPERTIES
+                        POSITION_INDEPENDENT_CODE ON)
+  target_sources(stanli_shared PRIVATE tools/cli/shared_entry.cpp
+                 $<TARGET_OBJECTS:stanli_cli_objects>)
+  target_link_libraries(stanli_shared PRIVATE stanli_stanc_process)
+endif()
 # The library target already owns the name `stanli`.
 set_target_properties(stanli_cli PROPERTIES OUTPUT_NAME stanli)
 target_compile_definitions(stanli_cli PRIVATE STANLI_CLI_NAME="stanli")
@@ -1182,6 +1199,10 @@ if(WIN32)
   target_link_options(stanli_cli PRIVATE -static)
   target_link_options(stanli_run PRIVATE -static)
   target_link_options(stanli_check PRIVATE -static)
+elseif(UNIX AND NOT APPLE AND NOT STANLI_SANITIZE)
+  # The release archive is this one file, so, as with stanli_shared, link
+  # the C++ runtime in and leave glibc as its only versioned dependency.
+  target_link_options(stanli_cli PRIVATE -static-libstdc++ -static-libgcc)
 endif()
 # Without the embedded object, both tools run the same pipeline through
 # its executable, stanli-compile, which it looks for beside itself.
@@ -2097,6 +2118,16 @@ if(Python3_Interpreter_FOUND)
                    $<TARGET_FILE:stanli_cli> $<TARGET_FILE:stanli_run>
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   set_tests_properties(test_stanli_cli PROPERTIES TIMEOUT 600)
+  # install.sh, the Homebrew formula generator and the Python entry point.
+  add_test(NAME test_cli_packaging
+           COMMAND ${Python3_EXECUTABLE} -m unittest tests/test_cli_packaging.py
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  # The Python entry point loads this build's library, which an ordinary
+  # interpreter cannot do under a sanitizer.
+  if(NOT STANLI_SANITIZE)
+    set_tests_properties(test_cli_packaging PROPERTIES ENVIRONMENT
+      "STANLI_LIB=$<TARGET_FILE:stanli_shared>;STANLI_EXE=$<TARGET_FILE:stanli_cli>")
+  endif()
   add_test(NAME test_run_timings
            COMMAND ${Python3_EXECUTABLE} tests/test_run_timings.py
                    $<TARGET_FILE:stanli_run>

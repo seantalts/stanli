@@ -369,8 +369,8 @@ jobs:
       matrix:
         include: >-
           ${{ fromJSON(github.event_name == 'pull_request'
-              && '[{"os":"ubuntu-24.04","plat":"manylinux_2_28_x86_64","container":"ghcr.io/seantalts/stanli-manylinux:2_28-x86_64","opam_arch":"x86_64-linux","build_jobs":3,"runtime":"linux-x86_64"}]'
-              || '[{"os":"macos-26","plat":"macosx_11_0_arm64","macos_target":"11.0","opam_arch":"arm64-macos","build_jobs":4,"runtime":"darwin-arm64"},{"os":"macos-15-intel","plat":"macosx_10_15_x86_64","macos_target":"10.15","opam_arch":"x86_64-macos","build_jobs":4,"runtime":"darwin-x86_64"},{"os":"ubuntu-24.04","plat":"manylinux_2_28_x86_64","container":"ghcr.io/seantalts/stanli-manylinux:2_28-x86_64","opam_arch":"x86_64-linux","build_jobs":2,"runtime":"linux-x86_64"},{"os":"ubuntu-24.04-arm","plat":"manylinux_2_28_aarch64","container":"ghcr.io/seantalts/stanli-manylinux:2_28-aarch64","opam_arch":"arm64-linux","build_jobs":2,"runtime":"linux-arm64"}]') }}
+              && '[{"os":"ubuntu-24.04","plat":"manylinux_2_28_x86_64","container":"ghcr.io/seantalts/stanli-manylinux:2_28-x86_64","opam_arch":"x86_64-linux","build_jobs":3,"runtime":"linux-x86_64","cli":"linux-x86_64"}]'
+              || '[{"os":"macos-26","plat":"macosx_11_0_arm64","macos_target":"11.0","opam_arch":"arm64-macos","build_jobs":4,"runtime":"darwin-arm64","cli":"darwin-arm64"},{"os":"macos-15-intel","plat":"macosx_10_15_x86_64","macos_target":"10.15","opam_arch":"x86_64-macos","build_jobs":4,"runtime":"darwin-x86_64","cli":"darwin-x86_64"},{"os":"ubuntu-24.04","plat":"manylinux_2_28_x86_64","container":"ghcr.io/seantalts/stanli-manylinux:2_28-x86_64","opam_arch":"x86_64-linux","build_jobs":2,"runtime":"linux-x86_64","cli":"linux-x86_64"},{"os":"ubuntu-24.04-arm","plat":"manylinux_2_28_aarch64","container":"ghcr.io/seantalts/stanli-manylinux:2_28-aarch64","opam_arch":"arm64-linux","build_jobs":2,"runtime":"linux-arm64","cli":"linux-aarch64"}]') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -767,6 +767,18 @@ jobs:
           /tmp/wheeltest/bin/python tests/test_bridgestan_embed.py
           # The wheel runs generated code, not only the interpreter.
           /tmp/wheeltest/bin/python tests/test_wheel_jit.py
+          # The `stanli` console script runs the command line through the
+          # wheel's library (python/stanli/_cli.py).
+          (
+            cli=/tmp/wheeltest/bin/stanli
+            mkdir -p "$RUNNER_TEMP/wheel-cli" && cd "$RUNNER_TEMP/wheel-cli"
+            "$cli" --version
+            printf 'parameters { real x; }\nmodel { x ~ normal(0, 1); }\n' > tiny.stan
+            "$cli" tiny.stan --chains 2 --samples 20 --warmup 20 \
+              --refresh 0 -o out.csv
+            "$cli" summary out_1.csv out_2.csv | grep '2 chains, 20 draws each'
+            "$cli" diagnose out_1.csv out_2.csv
+          )
 
       # scipy is optional for the package, so it is installed only for these.
       - name: Laplace whitening and annotation tests
@@ -947,6 +959,59 @@ jobs:
         with:
           name: runtime-${{ matrix.runtime }}
           path: runtime-dist/*.tar.gz
+
+      # The command line as one executable, for install.sh and the Homebrew
+      # formula (tools/gen_homebrew_formula.py). matrix.cli spells the
+      # architecture as uname -m does on each OS: arm64 on macOS, aarch64 on
+      # Linux. The smoke test runs the binary from a fresh directory that
+      # holds only the unpacked archive, so it cannot lean on the build tree.
+      - name: CLI archive
+        env:
+          COPYFILE_DISABLE: '1'
+        run: |
+          name="${{ matrix.cli }}"
+          stage="$RUNNER_TEMP/cli-stage"
+          rm -rf "$stage" && mkdir -p "$stage" cli-dist
+          cp build-rel/stanli "$stage/stanli"
+          # The archive holds only this file, so it may link only what
+          # every machine has: the OS's own libraries on macOS, and glibc
+          # on Linux (CMake links libstdc++ and libgcc in statically).
+          if [ "$(uname -s)" = Darwin ]; then
+            strip -x "$stage/stanli"
+            otool -L "$stage/stanli"
+            if otool -L "$stage/stanli" | tail -n +2 |
+                 grep -vE '^[[:space:]]*(/usr/lib/|/System/Library/)'; then
+              echo "stanli links a library outside the OS" >&2
+              exit 1
+            fi
+          else
+            strip --strip-unneeded "$stage/stanli"
+            ldd "$stage/stanli"
+            if ldd "$stage/stanli" | grep -vE \
+                 '(linux-vdso|ld-linux|lib(c|m|dl|rt|pthread)\.so)'; then
+              echo "stanli links a library beyond glibc" >&2
+              exit 1
+            fi
+          fi
+          cp LICENSE THIRD_PARTY_LICENSES.md "$stage/"
+          archive="cli-dist/stanli-cli-$name.tar.gz"
+          tar czf "$archive" -C "$stage" stanli LICENSE THIRD_PARTY_LICENSES.md
+          tar tzf "$archive"
+          ls -la cli-dist/
+          smoke="$RUNNER_TEMP/cli-smoke"
+          rm -rf "$smoke" && mkdir -p "$smoke"
+          tar xzf "$archive" -C "$smoke"
+          cd "$smoke"
+          ./stanli --version
+          printf 'parameters { real x; }\nmodel { x ~ normal(0, 1); }\n' > tiny.stan
+          ./stanli tiny.stan sample num_samples=20 num_warmup=20 \
+            output file=out.csv refresh=0
+          test "$(grep -vc '^#' out.csv)" -eq 21
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.cli }}
+          path: cli-dist/*.tar.gz
 
       - uses: actions/upload-artifact@v4
         with:
@@ -1744,6 +1809,7 @@ jobs:
             mingw-w64-ucrt-x86_64-python-setuptools
             git
             unzip
+            zip
             curl
 
       - name: Set up MSYS2 again after a failed attempt
@@ -1763,6 +1829,7 @@ jobs:
             mingw-w64-ucrt-x86_64-python-setuptools
             git
             unzip
+            zip
             curl
 
       # In mingw-w64 r777, libwinpthread's cond.o has an empty cold
@@ -2039,6 +2106,23 @@ jobs:
           wheeltest\Scripts\python tests\test_bridgestan_embed.py
           # The wheel runs generated code, not only the interpreter.
           wheeltest\Scripts\python tests\test_wheel_jit.py
+          # The `stanli` console script runs the command line through the
+          # wheel's library. pwsh does not stop on a failed native command,
+          # so check each exit code.
+          $cli = (Resolve-Path wheeltest\Scripts\stanli.exe).Path
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\wheel-cli" | Out-Null
+          Push-Location "$env:RUNNER_TEMP\wheel-cli"
+          & $cli --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Set-Content -Path tiny.stan -Value "parameters { real x; }`nmodel { x ~ normal(0, 1); }"
+          & $cli tiny.stan --chains 2 --samples 20 --warmup 20 --refresh 0 -o out.csv
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $summary = & $cli summary out_1.csv out_2.csv
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not ($summary -match '2 chains, 20 draws each')) { exit 1 }
+          & $cli diagnose out_1.csv out_2.csv
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Pop-Location
 
       - name: Laplace whitening and annotation tests
         shell: pwsh
@@ -2073,6 +2157,43 @@ jobs:
         with:
           name: runtime-windows-x86_64
           path: runtime-dist/*.tar.gz
+
+      # The command line as one executable, as the build job packages it
+      # for macOS and Linux. stanli.exe links -static, so it must import
+      # no MinGW runtime DLL; the smoke test runs it from a fresh directory
+      # that holds only the unpacked zip.
+      - name: CLI archive
+        run: |
+          temp=$(cygpath -u "$RUNNER_TEMP")
+          stage="$temp/cli-stage"
+          rm -rf "$stage" && mkdir -p "$stage" cli-dist
+          cp build-rel/stanli.exe "$stage/stanli.exe"
+          strip "$stage/stanli.exe"
+          objdump -p "$stage/stanli.exe" | grep 'DLL Name'
+          if objdump -p "$stage/stanli.exe" |
+               grep -Ei 'DLL Name: *(lib|msvcrt)'; then
+            echo "stanli.exe must not depend on MinGW runtime DLLs" >&2
+            exit 1
+          fi
+          cp LICENSE THIRD_PARTY_LICENSES.md "$stage/"
+          archive="$PWD/cli-dist/stanli-cli-windows-x86_64.zip"
+          (cd "$stage" && zip -9 "$archive" stanli.exe LICENSE \
+             THIRD_PARTY_LICENSES.md)
+          unzip -l "$archive"
+          smoke="$temp/cli-smoke"
+          rm -rf "$smoke" && mkdir -p "$smoke"
+          unzip -q "$archive" -d "$smoke"
+          cd "$smoke"
+          ./stanli.exe --version
+          printf 'parameters { real x; }\nmodel { x ~ normal(0, 1); }\n' > tiny.stan
+          ./stanli.exe tiny.stan sample num_samples=20 num_warmup=20 \
+            output file=out.csv refresh=0
+          test "$(grep -vc '^#' out.csv)" -eq 21
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-windows-x86_64
+          path: cli-dist/*.zip
 
       - name: Stage the CSV oracle CLI and its MinGW runtime dependencies
         run: |
@@ -3481,6 +3602,11 @@ jobs:
                   "runtime-linux-arm64",
                   "runtime-windows-x86_64",
                   "runtime-emscripten-wasm32",
+                  "cli-darwin-arm64",
+                  "cli-darwin-x86_64",
+                  "cli-linux-x86_64",
+                  "cli-linux-aarch64",
+                  "cli-windows-x86_64",
                   "wasm",
                   "browser-compilers",
               ]
@@ -3702,6 +3828,16 @@ jobs:
           github-token: ${{ github.token }}
           path: browser-compilers
 
+      # The command line as one executable per platform, for install.sh and
+      # the Homebrew formula.
+      - uses: actions/download-artifact@v4
+        with:
+          path: cli
+          pattern: cli-*
+          merge-multiple: true
+          run-id: ${{ needs.release-source.outputs.run_id }}
+          github-token: ${{ github.token }}
+
       # The R package pins the release it was built against rather than
       # tracking "latest", so the two have to be bumped together. Caught
       # here, that is a failed tag build; missed, it is every user's
@@ -3731,6 +3867,23 @@ jobs:
           n=$(ls runtime/*.tar.gz | wc -l)
           echo "$n runtime assets"
           [ "$n" -eq 6 ]
+          # Five CLI platforms: four tarballs and the Windows zip.
+          ls -la cli/
+          [ "$(ls cli/stanli-cli-*.tar.gz | wc -l)" -eq 4 ]
+          [ "$(ls cli/stanli-cli-*.zip | wc -l)" -eq 1 ]
+          for name in darwin-arm64.tar.gz darwin-x86_64.tar.gz \
+                      linux-x86_64.tar.gz linux-aarch64.tar.gz \
+                      windows-x86_64.zip; do
+            test -f "cli/stanli-cli-$name"
+          done
+          # One checksum file for every binary asset. install.sh and
+          # tools/gen_homebrew_formula.py read it, and both expect bare
+          # file names in sha256sum's "<hex>  <name>" format.
+          mkdir checksums
+          cp cli/stanli-cli-* runtime/*.tar.gz checksums/
+          (cd checksums && sha256sum -- * > ../SHA256SUMS)
+          cat SHA256SUMS
+          [ "$(wc -l < SHA256SUMS)" -eq 11 ]
           # Immutable releases freeze their assets the moment they are
           # published, so everything must attach while the release is a
           # draft and publishing is the last step. Publishing first and
@@ -3741,6 +3894,7 @@ jobs:
               --title "stanli ${GITHUB_REF_NAME#v}" --generate-notes
           gh release upload "$GITHUB_REF_NAME" \
             runtime/*.tar.gz stanli_*.tar.gz \
+            cli/stanli-cli-* SHA256SUMS \
             browser-compilers/stanli-compiler.js \
             browser-compilers/stanli-compiler.js.stamp --clobber
           gh release edit "$GITHUB_REF_NAME" --draft=false
@@ -3860,7 +4014,26 @@ jobs:
             gh release create "$GITHUB_REF_NAME" --draft \
               --title "stanli R ${GITHUB_REF_NAME#r-v}" --generate-notes
           fi
-          gh release upload "$GITHUB_REF_NAME" stanli_*.tar.gz --clobber
+          # This release becomes the latest, and install.sh and the Windows
+          # line in docs/cli.md download the command line from the latest
+          # release. Copy its archives and SHA256SUMS from the runtime
+          # release that the package pins, so that those links still work.
+          pin=$(sed -n 's/^stanli_runtime_release <- "\(.*\)"$/\1/p' \
+                r/R/install.R)
+          mkdir -p cli-assets
+          if gh release download "$pin" --dir cli-assets \
+               --pattern 'stanli-cli-*' --pattern SHA256SUMS; then
+            ls -la cli-assets
+            # Four tarballs, the Windows zip and SHA256SUMS.
+            [ "$(ls cli-assets | wc -l)" -eq 6 ]
+          else
+            echo "::warning::$pin has no command line archives to copy;" \
+                 "install.sh cannot install from the latest release until" \
+                 "the next runtime release"
+            rm -rf cli-assets && mkdir cli-assets
+          fi
+          gh release upload "$GITHUB_REF_NAME" stanli_*.tar.gz \
+            $(ls -d cli-assets/* 2>/dev/null) --clobber
           # Being the latest release is what moves R-universe and
           # install_github("seantalts/stanli@*release", subdir = "r").
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest

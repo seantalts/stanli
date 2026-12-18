@@ -8,6 +8,7 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 HEADERS = (
     "runtime/include/stanli/capi.h",
+    "runtime/include/stanli/cli.h",
     "runtime/include/stanli/function.hpp",
     "runtime/ext/bridgestan.h",
 )

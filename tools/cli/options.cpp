@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <deque>
+#include <filesystem>
+#include <system_error>
 #include <utility>
 
 namespace stanli::cli {
@@ -589,6 +591,29 @@ bool is_section(const Arg& node, const std::string& name) {
   return false;
 }
 
+// Whether `name` names any argument or section in the tree.
+bool is_argument_name(const Arg& node, const std::string& name) {
+  for (const auto& c : node.children)
+    if (c.name == name || is_argument_name(c, name)) return true;
+  return false;
+}
+
+bool ends_with(const std::string& s, const std::string& suffix) {
+  return s.size() >= suffix.size() &&
+         s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+// A word such as `a=b.stan` or `x=1.json` is a file name, not an
+// assignment, when the part before '=' is no argument's name and the word
+// either names a file that exists or ends in a model or data extension.
+bool is_file_word(const std::string& word, const std::string& key) {
+  if (is_argument_name(cmdstan_arguments(), key)) return false;
+  for (const char* ext : {".stan", ".sexp", ".json"})
+    if (ends_with(word, ext)) return true;
+  std::error_code ec;
+  return std::filesystem::exists(word, ec);
+}
+
 bool is_switch(const std::string& flag) {
   return flag == "--save-warmup" || flag == "--sampler-stats" ||
          flag == "--summary" || flag == "--diagnose" || flag == "--timings";
@@ -786,7 +811,8 @@ Invocation parse_command_line(int argc, const char* const* argv,
     // key=value only when the key could be an argument's name, so that a
     // file path with '=' in it is still a path.
     const size_t eq = arg.find('=');
-    if (eq != std::string::npos && is_identifier(arg.substr(0, eq))) {
+    if (eq != std::string::npos && is_identifier(arg.substr(0, eq)) &&
+        !is_file_word(arg, arg.substr(0, eq))) {
       const std::string key = arg.substr(0, eq), value = arg.substr(eq + 1);
       if (key == "method") {
         if (!is_method(value))

@@ -2,11 +2,67 @@
 
 `stanli` runs a Stan model from the shell. It takes the arguments that a
 CmdStan model executable takes and writes the CSV files that CmdStan writes,
-so scripts and readers built for CmdStan (cmdstanr's `read_cmdstan_csv`,
-`posterior`, `stansummary`) work on its output. Nothing is compiled per
-model: the binary embeds the Stan compiler.
+so scripts and readers built for CmdStan work on its output. Nothing is
+compiled per model: the binary embeds the Stan compiler, so you need no C++
+toolchain and no separate `stanc`.
 
 `stanli_run` is the same program under its older name.
+
+## Install
+
+**Homebrew** (macOS and Linux):
+
+```sh
+brew install seantalts/tap/stanli
+```
+
+**Install script** (macOS arm64 and x86_64, Linux x86_64 and aarch64). It
+downloads the release archive for your platform, checks it against the
+release's `SHA256SUMS`, and puts `stanli` in `~/.local/bin`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/seantalts/stanli/main/install.sh | sh
+```
+
+Set `STANLI_VERSION=0.38.0` to pick a release, and `STANLI_INSTALL_DIR` to
+install somewhere else.
+
+**Windows** (PowerShell): unpack the release zip into a folder and add that
+folder to your `PATH`:
+
+```powershell
+$d = "$env:LOCALAPPDATA\stanli"; New-Item -ItemType Directory -Force $d | Out-Null; Invoke-WebRequest https://github.com/seantalts/stanli/releases/latest/download/stanli-cli-windows-x86_64.zip -OutFile "$env:TEMP\stanli.zip"; Expand-Archive -Force "$env:TEMP\stanli.zip" $d; [Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$d", "User")
+```
+
+Open a new terminal afterwards. `Get-FileHash -Algorithm SHA256` gives the
+checksum to compare with the release's `SHA256SUMS`.
+
+**Python**: the `stanli` package installs the same command. It runs the same
+C++ program through the runtime library in the wheel, so it adds no second
+copy of the runtime:
+
+```sh
+pip install stanli        # or: uv tool install stanli
+```
+
+**By hand**: every release has `stanli-cli-<os>-<arch>.tar.gz` for
+`darwin-arm64`, `darwin-x86_64`, `linux-x86_64` and `linux-aarch64`, and
+`stanli-cli-windows-x86_64.zip`, each holding the one executable and its
+licenses, with their checksums in `SHA256SUMS`.
+
+## Quick start
+
+```sh
+cat > normal.stan <<'STAN'
+data { int<lower=0> N; vector[N] y; }
+parameters { real mu; real<lower=0> sigma; }
+model { y ~ normal(mu, sigma); }
+STAN
+echo '{"N": 4, "y": [1.2, 0.4, -0.3, 2.1]}' > normal.json
+
+stanli normal.stan normal.json --chains 4 -o fit.csv   # fit_1.csv ... fit_4.csv
+stanli summary fit_*.csv
+```
 
 ## Running a model
 
@@ -63,6 +119,23 @@ the ELBO, the constant can also change the iteration at which `variational`
 stops.
 
 Run `stanli --help` for every argument and flag.
+
+## Reading the CSV files
+
+The files follow CmdStan's layout: the configuration as `#` lines, the
+header, the draws, the adaptation block and the elapsed times. These readers
+take them as they take CmdStan's own files:
+
+- R: `cmdstanr::read_cmdstan_csv()`, which stanli's tests run on the files
+  of every method, and from there the `posterior` package's draws formats.
+- CmdStan itself: its `generate_quantities` and `laplace` methods read
+  stanli's sample and optimize files.
+- Python: CmdStanPy 1.3's `cmdstanpy.from_csv()` reads the files of
+  `sample`, `optimize`, `variational`, `pathfinder` and `laplace`, and
+  ArviZ 0.23's `az.from_cmdstan(posterior=[...])` reads the sample files.
+  CmdStanPy 2.0's `from_csv` also asks for the `_config.json` file that
+  CmdStan writes beside each CSV. stanli does not write that file yet, so
+  use CmdStanPy 1.3 for now. ArviZ 1.x reads only CmdStanPy fits.
 
 ## Summaries and diagnostics
 

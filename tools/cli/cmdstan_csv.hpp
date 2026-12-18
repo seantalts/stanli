@@ -13,7 +13,7 @@
 namespace stanli::cli {
 
 // One CmdStan CSV file: its `# key = value` configuration, its columns and
-// its rows, with the saved warmup rows counted separately.
+// its rows, with the leading rows that are not draws counted separately.
 struct CsvDraws {
   std::string path;
   // The first value of each key in the `#` lines, as in "num_warmup" ->
@@ -21,7 +21,9 @@ struct CsvDraws {
   std::map<std::string, std::string> config;
   std::vector<std::string> names;
   std::vector<double> values;  // row-major, names.size() per row
-  int64_t n_warmup = 0;        // leading rows that are saved warmup
+  // The leading rows that are not draws: saved warmup, or the mean of an
+  // ADVI approximation. Always from 0 to n_rows().
+  int64_t n_warmup = 0;
 
   int64_t n_rows() const {
     return names.empty() ? 0 : (int64_t)(values.size() / names.size());
