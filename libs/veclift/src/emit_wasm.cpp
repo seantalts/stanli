@@ -1199,8 +1199,10 @@ bool compile_wasm(const std::vector<WasmFunc>& fns, const WasmOptions& opt,
       if (err) *err = "no helper functions for WebAssembly";
       return false;
     }
-    for (const BlockData& bd : fn.blocks)
-      for (uint32_t id : bd.insts) calls |= fn.insts[id].op == Op::Call;
+    // The calls that can run: FnEmitter emits the reachable blocks only.
+    for (uint32_t b : rpo(fn))
+      for (uint32_t id : fn.blocks[b].insts)
+        calls |= fn.insts[id].op == Op::Call;
     fn_type.push_back(types.index(wasm_type(fn.sig, true)));
     FnEmitter em(fn, opt, types);
     uint32_t frame = 0;

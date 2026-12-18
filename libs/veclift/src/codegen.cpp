@@ -200,9 +200,13 @@ bool legalize(Function& fn, const Target& t) {
         return false;
     }
   };
+  // Only the blocks that a path reaches: the backends emit no others, so a
+  // dead block's op needs no helper call (whose table or stack space would
+  // then be set up for nothing).
+  const std::vector<uint32_t> order = rpo(fn);
   bool any = false;
-  for (const BlockData& bd : fn.blocks)
-    for (uint32_t id : bd.insts) any |= needs(fn.insts[id]);
+  for (uint32_t b : order)
+    for (uint32_t id : fn.blocks[b].insts) any |= needs(fn.insts[id]);
   if (!any) return true;
   Helpers hp;
   if (!helpers_for(t, &hp)) return false;
@@ -221,7 +225,8 @@ bool legalize(Function& fn, const Target& t) {
     return (uint32_t)fn.sigs.size() - 1;
   };
   const uint32_t si1 = sig_index(s1), si3 = sig_index(s3);
-  for (BlockData& bd : fn.blocks) {
+  for (uint32_t blk : order) {
+    BlockData& bd = fn.blocks[blk];
     std::vector<uint32_t> out;
     out.reserve(bd.insts.size());
     for (uint32_t id : bd.insts) {
@@ -350,8 +355,8 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
   if (loop_align > 4096 || (loop_align & (loop_align - 1)) != 0) loop_align = 0;
   int32_t outgoing = 0;
   std::vector<ArgLoc> args;
-  for (const BlockData& bd : fn.blocks)
-    for (uint32_t id : bd.insts)
+  for (uint32_t b : rpo(fn))  // the calls that can run
+    for (uint32_t id : fn.blocks[b].insts)
       if (fn.insts[id].op == Op::Call)
         outgoing = std::max(outgoing,
                             abi_args(ri, fn.sigs[fn.insts[id].c].args, args));

@@ -1235,12 +1235,39 @@ void Opt::loop_licm(uint32_t li) {
   }
 }
 
+// Makes each block that no path reaches (order lists those that one does)
+// an empty loop to itself, with no parameters. The passes see only
+// reachable predecessors, so when one of them adds parameters to a block,
+// it leaves the branches of dead blocks (some of which died when a
+// constant branch folded) one argument per parameter short; verify checks
+// those on every block. This also drops the dead blocks' calls and other
+// code.
+void empty_dead_blocks(Function& fn, const std::vector<uint32_t>& order) {
+  std::vector<uint8_t> reached(fn.blocks.size(), 0);
+  for (uint32_t b : order) reached[b] = 1;
+  for (uint32_t b = 1; b < fn.blocks.size(); ++b) {
+    if (reached[b]) continue;
+    BlockData& bd = fn.blocks[b];
+    bd.params.clear();
+    if (bd.insts.empty()) continue;  // not a valid function; leave it
+    const uint32_t t = bd.insts.back();
+    Inst br;
+    br.op = Op::Br;
+    br.a = b;
+    br.b = 0;
+    br.c = 0;
+    fn.insts[t] = br;
+    bd.insts.assign(1, t);
+  }
+}
+
 void Opt::dce() {
   // A branch argument is live only when its block parameter is: a value
   // that only flows around a loop into parameters nothing reads is dead,
   // and so are those parameters. Entry parameters are the signature.
   const std::vector<uint32_t> order = rpo(fn_);
   const size_t nb = fn_.blocks.size();
+  empty_dead_blocks(fn_, order);
   std::vector<uint8_t> live(fn_.insts.size(), 0);
   // Per parameter: its block and index; per block: the edges into it.
   std::vector<std::pair<uint32_t, uint32_t>> param_at(fn_.insts.size(),
@@ -1313,16 +1340,26 @@ void Opt::dce() {
     }
   }
   if (!any) return;
-  for (uint32_t b = 0; b < nb; ++b) {
-    if (fn_.blocks[b].insts.empty()) continue;
+  // Dead blocks now pass no arguments, so only reachable branches change.
+  // An edge passes as many arguments as its target has parameters
+  // (verify's first pass); one that does not, in a function that was
+  // never verified, is left alone rather than read past keep.
+  const auto fits = [&](uint32_t target, uint32_t n) {
+    return target == 0 || keep[target].size() == n;
+  };
+  for (uint32_t b : order) {
     Inst& t = fn_.insts[fn_.blocks[b].insts.back()];
     if (t.op == Op::Br) {
-      if (t.a == 0) continue;
+      if (t.a == 0 || !fits(t.a, t.c)) continue;
       uint32_t w = 0;
       for (uint32_t i = 0; i < t.c; ++i)
         if (keep[t.a][i]) fn_.extra[t.b + w++] = fn_.extra[t.b + i];
       t.c = w;
     } else if (t.op == Op::BrCond) {
+      const uint32_t p = t.b, q = p + 2 + fn_.extra[p + 1];
+      if (!fits(fn_.extra[p], fn_.extra[p + 1]) ||
+          !fits(fn_.extra[q], fn_.extra[q + 1]))
+        continue;
       uint32_t r = t.b, w = t.b;
       for (int k = 0; k < 2; ++k) {
         const uint32_t tb = fn_.extra[r], n = fn_.extra[r + 1];
@@ -1464,6 +1501,9 @@ void optimize(Function& fn, const OptOptions& opt) {
 }
 
 void close_loops(Function& fn) {
+  // compile runs this with the optimizer off too, when dce has not
+  // emptied the dead blocks.
+  empty_dead_blocks(fn, rpo(fn));
   Opt o(fn, OptOptions());
   o.exits();
 }

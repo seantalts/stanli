@@ -2261,6 +2261,210 @@ void test_dead_params() {
                           " parameters left, want 2");
 }
 
+// Blocks that no path reaches. verify checks their branch argument counts,
+// as it checks every block's structure, because dce edits their argument
+// lists too: it once indexed its per-parameter table with a dead block's
+// longer argument list, past the table's end. And code generation leaves
+// them out: a call (or an Fma that becomes one) that only a dead block
+// holds does not make compile_wasm import a table, whether the block was
+// dead from the start or became dead when a constant branch folded.
+bool imports_table(const WasmModule& m) {
+  static const std::string name = "table";
+  return std::search(m.bytes.begin(), m.bytes.end(), name.begin(),
+                     name.end()) != m.bytes.end();
+}
+
+void test_unreachable_blocks() {
+  const Helper& h = helpers()[6];
+  // target's parameter is dead; a block that no path reaches branches to
+  // target with `dead_args` arguments.
+  const auto with_dead_branch = [](Builder& b, int dead_args) {
+    Block target = b.block({Type::I64}), dead = b.block();
+    Value v = ld(b, Type::I64, 0);
+    b.br(target, {v});
+    b.set_block(dead);
+    b.br(target, std::vector<Value>((size_t)dead_args, v));
+    b.set_block(target);
+    st(b, b.add(v, b.ci64(1)), 0);
+    b.ret();
+  };
+  {
+    Function fn;
+    {
+      Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+      with_dead_branch(b, 3);
+    }
+    std::string err;
+    expect(!verify(fn, &err) && err.find("malformed") != std::string::npos,
+           "verify rejects a dead block's branch with 3 arguments for 1 "
+           "parameter: " +
+               err);
+    // optimize() itself, which compile and compile_wasm reach only after
+    // verify: it leaves that edge alone rather than read past its table.
+    Function g = fn;
+    optimize(g);
+    Code code;
+    expect(!compile(fn, Target::host(), code, &err),
+           "compile refuses a dead block's branch with 3 arguments");
+    WasmModule m;
+    expect(!compile_wasm({{&fn, "f"}}, WasmOptions(), m, &err),
+           "compile_wasm refuses a dead block's branch with 3 arguments");
+  }
+  check("a dead block's branch to a dead parameter",
+        [&](Builder& b) { with_dead_branch(b, 1); });
+  {
+    Function fn;
+    {
+      Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+      with_dead_branch(b, 1);
+    }
+    optimize(fn);
+    std::string err;
+    expect(
+        verify(fn, &err),
+        "verify after dce drops a parameter that a dead block passes: " + err);
+    expect(fn.blocks[1].params.empty(),
+           "dce drops the dead parameter of a block that a dead block "
+           "branches to");
+  }
+  // Dead from the start: a block with no predecessors holds the only call
+  // and the only Fma (which WebAssembly lowers to a helper call).
+  const auto dead_call = [&](Builder& b) {
+    Block dead = b.block(), done = b.block();
+    Value x = ld(b, Type::I64, 0), f = ld(b, Type::F64, 1);
+    b.br(done);
+    b.set_block(dead);
+    b.call(h.sysv, h.sig, {x});
+    st(b, b.fma(f, f, f), 1);
+    b.br(done);
+    b.set_block(done);
+    st(b, x, 0);
+    b.ret();
+  };
+  // Dead after folding: br_cond on the constant 0.
+  const auto folded_call = [&](Builder& b) {
+    Block called = b.block(), done = b.block();
+    Value x = ld(b, Type::I64, 0);
+    b.br_cond(b.ci32(0), called, {}, done, {});
+    b.set_block(called);
+    b.call(h.sysv, h.sig, {x});
+    b.br(done);
+    b.set_block(done);
+    st(b, x, 0);
+    b.ret();
+  };
+  // A dead block that branches to a loop header. Promoting out[0] to a
+  // register adds a header parameter, and the promotion passes the new
+  // argument only on the edges that a path reaches.
+  const auto dead_into_loop = [](Builder& b) {
+    Block head = b.block({Type::I64}), body = b.block(), done = b.block(),
+          dead = b.block();
+    const MemTag tag{2, false, true};
+    Value out = b.arg(1), x = ld(b, Type::F64, 1), n = ld(b, Type::I64, 2);
+    b.br(head, {b.ci64(0)});
+    b.set_block(head);
+    Value i = b.param(head, 0);
+    b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+    b.set_block(body);
+    b.store(b.add(b.load(Type::F64, out, 0, tag), x), out, 0, tag);
+    b.br(head, {b.add(i, b.ci64(1))});
+    b.set_block(dead);
+    b.br(head, {b.ci64(3)});
+    b.set_block(done);
+    b.ret();
+  };
+  check("a dead block that branches to a loop header", dead_into_loop);
+  // A dead block that branches to a loop's exit block, which reads a
+  // value from the loop. compile's close_loops, which also runs without
+  // the optimizer, gives the exit block a parameter for that value.
+  const auto dead_into_exit = [](Builder& b) {
+    Block head = b.block({Type::I64}), body = b.block(), done = b.block(),
+          dead = b.block();
+    Value n = ld(b, Type::I64, 2);
+    b.br(head, {b.ci64(0)});
+    b.set_block(head);
+    Value i = b.param(head, 0);
+    Value sq = b.mul(i, i);
+    b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+    b.set_block(body);
+    b.br(head, {b.add(i, b.ci64(1))});
+    b.set_block(dead);
+    b.br(done);
+    b.set_block(done);
+    st(b, sq, 0);
+    b.ret();
+  };
+  check("a dead block that branches to a loop exit", dead_into_exit);
+  {
+    Function fn;
+    {
+      Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+      dead_into_exit(b);
+    }
+    close_loops(fn);
+    std::string err;
+    expect(verify(fn, &err),
+           "verify after close_loops adds a loop exit parameter that a dead "
+           "block branches to: " +
+               err);
+    expect(fn.blocks[3].params.size() == 1,
+           "close_loops adds a parameter to the loop exit (otherwise this "
+           "case tests nothing)");
+  }
+  {
+    Function fn;
+    {
+      Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+      dead_into_loop(b);
+    }
+    const size_t params = fn.blocks[1].params.size();
+    optimize(fn);
+    std::string err;
+    expect(verify(fn, &err),
+           "verify after optimize adds a loop header parameter that a dead "
+           "block branches to: " +
+               err);
+    expect(fn.blocks[1].params.size() > params,
+           "the optimizer adds a parameter to the loop header (otherwise "
+           "this case tests nothing)");
+    const Inst& t = fn.insts[fn.blocks[4].insts.back()];
+    expect(fn.blocks[4].params.empty() && fn.blocks[4].insts.size() == 1 &&
+               t.op == Op::Br && t.a == 4 && t.c == 0,
+           "dce leaves a dead block as an empty loop to itself");
+  }
+  check("a call in a dead block", dead_call);
+  check("a call behind a constant false branch", folded_call);
+  for (const bool optimize_it : {false, true}) {
+    for (int which = 0; which < 2; ++which) {
+      if (which == 1 && !optimize_it) continue;  // reachable until folded
+      Function fn;
+      {
+        Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+        if (which == 0)
+          dead_call(b);
+        else
+          folded_call(b);
+      }
+      std::string err;
+      expect(verify(fn, &err), "dead call verify: " + err);
+      WasmOptions opt;
+      opt.optimize = optimize_it;
+      WasmModule m;
+      const std::string tag =
+          std::string(which == 0 ? "a call in a dead block"
+                                 : "a call behind a constant false branch") +
+          (optimize_it ? " (optimized)" : "");
+      expect(compile_wasm({{&fn, "f"}}, opt, m, &err), tag + ": " + err);
+      expect(!imports_table(m), tag + ": the module imports no table");
+      if (optimize_it) {
+        Function g = fn;
+        optimize(g);
+        expect(verify(g, &err), tag + ": verify after optimize: " + err);
+      }
+    }
+  }
+}
+
 // A chain of guards that all branch to one shared, cold failure block
 // (thousands of predecessors, as a log density's reject path has), run
 // natively. The dominator computation and liveness used to be quadratic
@@ -2928,6 +3132,7 @@ int main() {
   test_wrapped_address();
   test_verify_dump();
   test_dead_params();
+  test_unreachable_blocks();
   test_forward_across_blocks();
   test_vector_from_words();
   test_memory_tags();
