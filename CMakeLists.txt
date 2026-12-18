@@ -569,12 +569,22 @@ if(NOT EMSCRIPTEN)
 # them without linking the library. stanli_shared compiles them itself:
 # the generators order a target's own sources and its object libraries
 # differently, and the link order sets where the library's code lies.
+# They compile with whatever stanli_shared compiles them with, including
+# the definitions and include directories that the embedded compiler adds,
+# so the check sees the same preprocessor branches that ship.
 add_library(stanli_capi_objects OBJECT EXCLUDE_FROM_ALL ${STANLI_CAPI_SOURCES})
-target_include_directories(stanli_capi_objects PRIVATE runtime/include)
-target_link_libraries(stanli_capi_objects PRIVATE stanmath sundials
-                      Threads::Threads)
+target_include_directories(stanli_capi_objects PRIVATE
+  $<TARGET_PROPERTY:stanli_shared,INCLUDE_DIRECTORIES>)
+target_compile_definitions(stanli_capi_objects PRIVATE
+  $<TARGET_PROPERTY:stanli_shared,COMPILE_DEFINITIONS>)
+target_compile_options(stanli_capi_objects PRIVATE
+  $<TARGET_PROPERTY:stanli_shared,COMPILE_OPTIONS>)
 set_target_properties(stanli_capi_objects PROPERTIES
                       POSITION_INDEPENDENT_CODE ON)
+# The same libraries as stanli_shared, so that anything they build first
+# is built first here too.
+target_link_libraries(stanli_capi_objects PRIVATE stanmath sundials
+                      Threads::Threads)
 if(STANLI_ENABLE_JIT)
   target_link_libraries(stanli_capi_objects PRIVATE veclift)
 endif()

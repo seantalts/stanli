@@ -250,12 +250,20 @@ def runtime_sources(manifest: str) -> tuple[list[str], list[str]]:
     all of them. Sources in EXCLUDED_SOURCES are left out.
     """
     body = re.sub(r"#[^\n]*", "", manifest)
-    block = r"set\((\w+)([^()]*)\)"
-    if not re.fullmatch(r"(?:\s*%s)*\s*" % block, body):
-        raise PackagingError(f"{SOURCES} may hold only set() lists")
+    # Read one set() list at a time. Anything else between them fails at
+    # once; a single regex over the whole file backtracks for a long time.
+    block = re.compile(r"\s*set\((\w+)([^()]*)\)")
+    blocks = []
+    pos = 0
+    while body[pos:].strip():
+        match = block.match(body, pos)
+        if not match:
+            raise PackagingError(f"{SOURCES} may hold only set() lists")
+        blocks.append(match)
+        pos = match.end()
     lists: dict[str, list[str]] = {}
     named: set[str] = set()
-    for match in re.finditer(block, body):
+    for match in blocks:
         out = []
         for token in match.group(2).split():
             ref = re.fullmatch(r"\$\{(\w+)\}", token)

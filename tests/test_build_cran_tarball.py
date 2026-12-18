@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -87,6 +88,16 @@ class InventoryTest(unittest.TestCase):
             with self.subTest(extra=extra), \
                     self.assertRaises(cran.PackagingError):
                 cran.runtime_sources(MANIFEST + extra)
+
+    def test_an_unsupported_command_after_many_lists_fails_fast(self):
+        # A whole-file regex backtracked for minutes on this input.
+        lists = "".join(f"set(STANLI_L{i}\n  runtime/src/f{i}.cpp\n)\n"
+                        for i in range(200))
+        text = lists + "list(APPEND STANLI_L0 runtime/src/x.cpp)\n"
+        start = time.monotonic()
+        with self.assertRaises(cran.PackagingError):
+            cran.runtime_sources(text)
+        self.assertLess(time.monotonic() - start, 1.0)
 
     def test_repository_sources_are_all_accounted_for(self):
         cxx, c = cran.runtime_sources((REPO / cran.SOURCES).read_text())

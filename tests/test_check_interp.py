@@ -57,5 +57,55 @@ class Ledger(unittest.TestCase):
         self.assertEqual(ci.classify(rec), "interp_timeout")
 
 
+def side(lines, err=""):
+    """A summary of one stanli_check run whose stdout is `lines`."""
+    return ci.summarize((0, "\n".join(lines) + "\n", err, 0.1))
+
+
+# Points 3 and 4 are the ones whose gradients compare (GRAD_POINTS).
+COMPILED = ["POINT 3", "OK -1.5 0.25 -2", "POINT 4", "OK -3 1 0.5"]
+INTERP = ["POINT 3", "GRAD_ERR 1e-9 1e-9", "OK -1.5 0.25 -2",
+          "POINT 4", "GRAD_ERR 1e-9 1e-9", "OK -3 1 0.5"]
+
+
+class Summaries(unittest.TestCase):
+    def test_reads_the_interp_time_record(self):
+        err = ("INTERP_TIME prepare_ms 4.500\n"
+               "INTERP_TIME point 3 lp_ms 0.125 grad_ms 2.000\n"
+               "INTERP_TIME point 4 lp_ms 0.250 grad_ms 3.500\n")
+        res = side(INTERP, err)
+        self.assertEqual(res["prepare_ms"], 4.5)
+        self.assertEqual(res["lp_ms"], [0.125, 0.25])
+        self.assertEqual(res["grad_ms"], [2.0, 3.5])
+        self.assertNotIn("wa_ms", res)
+
+    def test_points_have_no_write_array_fields(self):
+        res = side(INTERP)
+        self.assertEqual(res["state"], "points")
+        self.assertEqual(res["points"]["3"], {
+            "status": "ok", "lp": "-1.5", "grad": ["0.25", "-2"],
+            "grad_err": ["1e-9", "1e-9"]})
+        self.assertEqual(res["prints"], {"pre": [], "3": [], "4": []})
+
+    def test_matching_sides_agree_without_write_array(self):
+        v = ci.compare(side(COMPILED), side(INTERP))
+        self.assertEqual((v["lp"], v["grad"], v["output"]),
+                         ("agree_1e-10", "agree", "same"))
+        self.assertFalse({"wa", "wa_worst"} & v.keys())
+        self.assertTrue(ci.agrees(v))
+        rec = {"stan": "x.stan", "compiled": side(COMPILED),
+               "interp": side(INTERP), "cmp": v}
+        self.assertEqual(ci.classify(rec), "agree_1e-10")
+
+    def test_a_different_lp_disagrees(self):
+        interp = [x.replace("OK -3 ", "OK -3.1 ") for x in INTERP]
+        v = ci.compare(side(COMPILED), side(interp))
+        self.assertEqual(v["lp"], "disagree")
+        self.assertFalse(ci.agrees(v))
+        rec = {"stan": "x.stan", "compiled": side(COMPILED),
+               "interp": side(interp), "cmp": v}
+        self.assertEqual(ci.classify(rec), "disagree")
+
+
 if __name__ == "__main__":
     unittest.main()
