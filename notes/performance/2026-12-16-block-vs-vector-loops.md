@@ -122,4 +122,10 @@ through a cell.
   planner refuses. A block form for them would let such loops stay loops.
 - `pow`'s pullback has no block form; with one, bodies with `pow` could
   stay loops too.
-- The sw_hurdle models want their per-lane density in a block loop.
+- **Resolved (2026-12-18, `veclift`):** `loop_runs_better_in_blocks` now
+  keeps loops whose stdlib density terms feed other ops (rather than only
+  `TargetAdd`) when trial-inlining the density yields a block-plannable loop.
+  Across all 404 corpus models, only `sw_hurdle_gamma`, `sw_hurdle_lognormal`,
+  and `sw_weights` change program; under `veclift` all three speed up on both
+  Linux x86-64 (1.35x, 1.11x, 1.21x) and macOS ARM64 (1.35x, 1.11x, 1.13x) as
+  well as the bytecode interpreter (2.09x, 2.63x, 2.41x).

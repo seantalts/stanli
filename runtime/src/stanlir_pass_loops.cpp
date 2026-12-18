@@ -12,6 +12,7 @@
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_stage.hpp>
+#include <stanli/stdlib_mir.hpp>
 #include "stanlir_passes_internal.hpp"
 
 #include <algorithm>
@@ -472,14 +473,42 @@ bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
       m.region(loop, 0).args.size() != 1)
     return false;
   bool ok = true, target = false;
+  // Each density call's value, and whether an op other than a TargetAdd
+  // reads it.
+  std::unordered_map<uint32_t, bool> densities;
   walk_region(m, loop.region_id(0), [&](OpId oi, RegionId) {
     const Op op = m.op(oi);
     target = target || op.kind == OpKind::TargetAdd;
-    if (op.kind == OpKind::Insert || op.kind == OpKind::CallKernel ||
-        block_lane_call(op) || block_pullback_lane_call(op))
+    if (op.kind == OpKind::CallKernel) {
+      const uint16_t opcode = m.site(op.site_id()).opcode;
+      if (op.n_out == 1 && (opcode == OP_RUNTIME_INT_DENSITY ||
+                            stdlib_density_n_int(opcode) >= 0))
+        densities.emplace(m.out(op, 0).v, false);
+      else
+        ok = false;
+    }
+    if (op.kind == OpKind::Insert || block_lane_call(op) ||
+        block_pullback_lane_call(op))
       ok = false;
   });
   if (!ok || !target) return false;
+  if (!densities.empty()) {
+    std::unordered_map<uint32_t, int> uses;
+    walk_region(m, loop.region_id(0), [&](OpId oi, RegionId) {
+      const Op op = m.op(oi);
+      for (int k = 0; k < op.n_in; ++k) {
+        const auto d = densities.find(m.in(op, k).v);
+        if (d == densities.end()) continue;
+        ++uses[d->first];
+        if (op.kind != OpKind::TargetAdd) d->second = true;
+      }
+    });
+    // A term that only its TargetAdd reads takes the density's vector call
+    // there (vectorize_loops), which the inliner writes as one checked block
+    // loop that reduces in chunks. Keep only loops whose terms feed other ops.
+    for (const auto& [v, other] : densities)
+      if (!other && uses[v] == 1) return false;
+  }
   std::unordered_set<uint32_t> body_vals;
   for (ValueId a : m.region(loop, 0).args) body_vals.insert(a.v);
   walk_region(m, loop.region_id(0), [&](OpId oi, RegionId) {
@@ -516,6 +545,48 @@ bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
       if (outer.empty()) break;
     }
     if (!outer.empty()) return false;
+  }
+  if (!densities.empty()) {
+    const std::vector<OpId>& top_ops = m.region(fn.body).ops;
+    const auto pos = std::find(top_ops.begin(), top_ops.end(), li);
+    if (pos == top_ops.end()) return false;
+    Module trial = m;
+    Function& tf = trial.functions[fn_idx];
+    std::vector<OpId>& top = trial.region(tf.body).ops;
+    const auto at = top.begin() + (pos - top_ops.begin());
+    std::unordered_set<uint32_t> need;
+    const auto read_by = [&](OpId oi) {
+      const Op op = trial.op(oi);
+      for (int k = 0; k < op.n_in; ++k) need.insert(trial.in(op, k).v);
+      for (int r = 0; r < op.n_regions; ++r)
+        walk_region(trial, op.region_id(r), [&](OpId x, RegionId) {
+          const Op o = trial.op(x);
+          for (int k = 0; k < o.n_in; ++k) need.insert(trial.in(o, k).v);
+        });
+    };
+    std::vector<OpId> kept{li};
+    read_by(li);
+    for (auto it = std::make_reverse_iterator(at); it != top.rend(); ++it) {
+      const Op op = trial.op(*it);
+      bool read = false;
+      for (int k = 0; k < op.n_out && !read; ++k)
+        read = need.count(trial.out(op, k).v) != 0;
+      if (!read) continue;
+      kept.push_back(*it);
+      read_by(*it);
+    }
+    std::reverse(kept.begin(), kept.end());
+    top = std::move(kept);
+    tf.results.clear();
+    try {
+      if (pass_inline_stdlib_densities(trial, fn_idx, PassOptions{}) == 0)
+        return false;
+    } catch (const std::logic_error&) {
+      return false;
+    }
+    const Op t = trial.op(li);
+    return t.kind == OpKind::For && t.n_regions == 1 &&
+           loop_runs_better_in_blocks(trial, fn_idx, li);
   }
   return plan_block_loop(m, fn, loop.first_region);
 }
