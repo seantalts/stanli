@@ -38,13 +38,24 @@ const USAGE =
     "[--point N | --points N,N,...] [--wa-values] [--columns]\n" +
     "       [--mir PATH | --passes SPEC] [--status-json PATH]";
 
+// A point index as stanli_check reads it: a nonnegative decimal integer
+// that fits in a C++ int. Anything else is null, so that a huge index
+// cannot round to a different point.
+const INT_MAX = 2147483647;
+function parseIndex(tok) {
+  if (!/^[0-9]+$/.test(tok)) return null;
+  const n = Number(tok);
+  return Number.isSafeInteger(n) && n >= 0 && n <= INT_MAX ? n : null;
+}
+
 // parse_points in tools/check_protocol.hpp: comma-separated nonnegative
 // integers, no empty entries.
 function parsePoints(list) {
   const out = [];
   for (const tok of list.split(",")) {
-    if (!/^[0-9]+$/.test(tok)) return null;
-    out.push(parseInt(tok, 10));
+    const n = parseIndex(tok);
+    if (n === null) return null;
+    out.push(n);
   }
   return out;
 }
@@ -64,8 +75,9 @@ function parseArgs(args) {
     else if (a === "--columns") o.columns = true;
     else if (a === "--point") {
       const v = value();
-      if (v === null || !/^[0-9]+$/.test(v)) return "bad --point";
-      o.point = parseInt(v, 10);
+      const n = v === null ? null : parseIndex(v);
+      if (n === null) return "bad --point";
+      o.point = n;
     } else if (a === "--points") {
       const v = value();
       o.points = v === null ? null : parsePoints(v);
@@ -187,9 +199,12 @@ async function main(o) {
              write_array: nWa > 0
                  ? { section: "graph", columns: nWa, truncated: null }
                  : { section: "none" } });
+    // Only --wa-values and --columns print the column names; a gradient-only
+    // replay does not copy them.
     const names = [];
-    for (let i = 0; i < nWa; ++i)
-      names.push(M.UTF8ToString(M._stanli_wa_column_name(m, BigInt(i))));
+    if (o.waValues || o.columns)
+      for (let i = 0; i < nWa; ++i)
+        names.push(M.UTF8ToString(M._stanli_wa_column_name(m, BigInt(i))));
 
     // --columns: the CSV header the write_array graph would write.
     if (o.columns) {
@@ -206,7 +221,7 @@ async function main(o) {
     const lpPtr = alloc(8);
     const gradPtr = alloc(8 * n);
     const evalErrPtr = alloc(errLen);
-    const waPtr = nWa > 0 ? alloc(8 * nWa) : 0;
+    const waPtr = nWa > 0 && o.waValues ? alloc(8 * nWa) : 0;
 
     // One point, printed and recorded as stanli_check does: the write_array
     // lines come before the result line, which is always the last.
@@ -295,4 +310,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { parseArgs, parsePoints, oneLine };
+module.exports = { parseArgs, parseIndex, parsePoints, oneLine };

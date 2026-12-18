@@ -165,7 +165,8 @@ class BuildOnce(unittest.TestCase):
 # sum and the gradient is 2q. Evaluation throws a two-line message where
 # q[0] < 0 (point 1). The write_array row is [q[0], rng], where rng counts
 # up from the last stanli_wa_seed. At exit it writes what it saw to
-# $STUB_LOG.
+# $STUB_LOG, including the size of every _malloc and the number of column
+# name queries.
 STUB_MODULE = r"""
 "use strict";
 const fs = require("fs");
@@ -174,8 +175,10 @@ module.exports = function createStanli() {
   const strings = new Map();
   const live = new Set();
   let top = 8, rng = 0, model = null;
-  const log = { mir: null, seeds: 0, model_freed: false, models: 0 };
+  const log = { mir: null, seeds: 0, model_freed: false, models: 0,
+                malloc_sizes: [], column_name_calls: 0 };
   const malloc = (n) => {
+    log.malloc_sizes.push(n);
     const p = top;
     top += Math.ceil(Math.max(n, 8) / 8) * 8;
     live.add(p);
@@ -212,6 +215,7 @@ module.exports = function createStanli() {
     _stanli_n_interpreter_fallbacks: () => 0n,
     _stanli_wa_n_columns: () => 2n,
     _stanli_wa_column_name: (m, i) => {
+      ++log.column_name_calls;
       const p = str(["a", "b"][Number(i)]);
       live.delete(p);
       return p;
@@ -338,6 +342,23 @@ class WasmCheckDriver(unittest.TestCase):
         self.assertNotIn("WANAMES", proc.stdout)
         self.assertNotIn("write_array", status.points[0])
 
+    def test_gradient_only_runs_skip_write_array_buffers(self):
+        # The stub has two write_array columns, so the row buffer is 16
+        # bytes; nothing else the driver allocates has that size.
+        wa_bytes = 8 * 2
+        proc, _, log, _ = self.run_driver("--mir", self.mir,
+                                          "--points", "0,2")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn(wa_bytes, log["malloc_sizes"])
+        self.assertEqual(log["column_name_calls"], 0)
+        self.assert_released(log)
+        proc, _, log, _ = self.run_driver("--mir", self.mir,
+                                          "--points", "0,2", "--wa-values")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(log["malloc_sizes"].count(wa_bytes), 1)
+        self.assertEqual(log["column_name_calls"], 2)
+        self.assert_released(log)
+
     def test_mir_is_read_and_nothing_compiles(self):
         proc, status, log, argv = self.run_driver("--mir", self.mir)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -363,6 +384,14 @@ class WasmCheckDriver(unittest.TestCase):
     def test_bad_arguments_exit_2_before_any_work(self):
         for args in (["--bogus"], ["--points", "0,,1"], ["--points", "-1"],
                      ["--point", "x"], ["--mir"],
+                     # Too large for a C++ int, or for a double to hold
+                     # exactly: each would evaluate some other point.
+                     ["--point", "2147483648"],
+                     ["--point", "9007199254740993"],
+                     ["--point", "1" * 310],
+                     ["--points", "0,2147483648"],
+                     ["--points", "9007199254740993"],
+                     ["--points", "1," + "9" * 310],
                      ["--mir", "a.mir", "--passes", "none"]):
             proc, status, log, argv = self.run_driver(*args)
             self.assertEqual(proc.returncode, 2, args)
@@ -370,6 +399,16 @@ class WasmCheckDriver(unittest.TestCase):
             self.assertIsNone(status, args)
             self.assertIsNone(log, args)
             self.assertIsNone(argv, args)
+
+    def test_the_largest_int_point_is_accepted(self):
+        proc, status, _, _ = self.run_driver("--mir", self.mir,
+                                             "--point", "2147483647")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(set(status.points), {2147483647})
+        proc, status, _, _ = self.run_driver("--mir", self.mir,
+                                             "--points", "0,2147483647")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(set(status.points), {0, 2147483647})
 
     def test_compile_failure_is_one_line(self):
         mir = self.work / "bad.mir"
