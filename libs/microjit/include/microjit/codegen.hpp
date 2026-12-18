@@ -27,12 +27,22 @@ struct Code {
   // Its estimate of what spilled values cost: their uses and definitions,
   // weighted the same way, each a stack access.
   double spill_cost = 0;
+  // The move instructions that pass block arguments to block parameters
+  // on control-flow edges (cycles broken through a scratch register
+  // included), and the same weighted by how often each edge runs: the
+  // weight of the less frequent of its two blocks, as above.
+  int edge_moves = 0;
+  double edge_cost = 0;
 };
 
 // Loop passes of the optimizer (on by default; off to measure them).
 struct OptOptions {
   bool hoist = true;    // loop-invariant loads move to the preheader
   bool promote = true;  // memory words live in registers across a loop
+  // compile() only: values that a loop defines and later code reads leave
+  // it through parameters of its exit blocks, so that the register
+  // allocator's intervals end with the loop.
+  bool exits = true;
 };
 
 struct CompileOptions {

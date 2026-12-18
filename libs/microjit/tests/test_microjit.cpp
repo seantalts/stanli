@@ -717,6 +717,252 @@ void test_pressure_loops() {
   });
 }
 
+// Loop-carried values keep their registers: each loop below runs with no
+// move on any edge that runs every trip (Code::edge_cost weighs a move
+// by how often its edge runs, 8 per loop level and 1/64 in cold blocks,
+// so the entry and exit moves stay below one trip's 8).
+// - accumulators: acc' = x * x + acc, where the product (operand a) dies
+//   at the add as well as acc; acc' must take acc's register.
+// - header test: the exit reads the header's parameters, which would
+//   keep them live through the body (close_loops passes them on).
+// - cold join: a join in the loop whose cold predecessor is laid out
+//   first; the join parameter must take the hot argument's register.
+// The first and last read nothing after the loop, so that each needs one
+// of these mechanisms.
+// Then loops whose values do interfere (a swap, a counter read after its
+// increment), and the shapes close_loops leaves alone or chains.
+BuildFn loop_accumulators() {
+  return [](Builder& b, bool) {
+    Block l = b.block(
+              {Type::I64, Type::F64V, Type::F64V, Type::F64V, Type::F64V}),
+          d = b.block();
+    Value z = b.splat(b.cf64(0));
+    b.br(l, {b.ci64(0), z, z, z, z});
+    b.set_block(l);
+    Value i = b.param(l, 0);
+    std::vector<Value> next = {Value{}};
+    for (int k = 0; k < 4; ++k) {
+      Value x = b.load_idx(Type::F64V, b.arg(0), b.add(i, b.ci64(k + 4)), 3);
+      next.push_back(b.add(b.mul(x, x), b.param(l, 1 + k)));
+    }
+    st(b, b.add(next[1], next[2]), 0);
+    st(b, b.add(next[3], next[4]), 1);
+    // The counter is incremented last: i dies there, so i + 1 can take
+    // its register.
+    next[0] = b.add(i, b.ci64(1));
+    b.br_cond(b.cmp(Cond::Lt, next[0], b.ci64(9)), l, next, d, {});
+    b.set_block(d);
+    b.ret();
+  };
+}
+BuildFn loop_header_test() {
+  return [](Builder& b, bool) {
+    Block h = b.block({Type::I64, Type::F64, Type::F64, Type::I64}),
+          body = b.block(), d = b.block();
+    b.br(h, {b.ci64(0), b.cf64(0), b.cf64(1), b.ci64(0)});
+    b.set_block(h);
+    Value i = b.param(h, 0), s = b.param(h, 1), q = b.param(h, 2),
+          n = b.param(h, 3);
+    b.br_cond(b.cmp(Cond::Lt, i, b.ci64(7)), body, {}, d, {});
+    b.set_block(body);
+    Value x = b.load_idx(Type::F64, b.arg(0), i, 3);
+    Value m = b.load_idx(Type::I64, b.arg(0), b.add(i, b.ci64(64)), 3);
+    b.br(h, {b.add(i, b.ci64(1)), b.add(s, x), b.add(b.mul(x, x), q),
+             b.bxor(n, m)});
+    b.set_block(d);
+    st(b, s, 0);
+    st(b, q, 1);
+    st(b, n, 0);
+    b.ret();
+  };
+}
+BuildFn loop_cold_join() {
+  return [](Builder& b, bool) {
+    Block h = b.block({Type::I64, Type::F64, Type::F64}), body = b.block(),
+          cold = b.block(), hot = b.block(),
+          join = b.block({Type::F64, Type::F64}), d = b.block();
+    b.set_cold(cold);
+    b.br(h, {b.ci64(0), b.cf64(0), b.cf64(0)});
+    b.set_block(h);
+    Value i = b.param(h, 0), a = b.param(h, 1), c = b.param(h, 2);
+    b.br_cond(b.cmp(Cond::Lt, i, b.ci64(20)), body, {}, d, {});
+    b.set_block(body);
+    Value x = b.load_idx(Type::F64, b.arg(0), i, 3);
+    b.br_cond(b.cmp(Cond::Lt, x, b.cf64(-1e300)), cold, {}, hot, {});
+    b.set_block(cold);
+    b.br(join, {b.mul(a, x), b.mul(c, x)});
+    b.set_block(hot);
+    b.br(join, {b.add(a, x), b.sub(c, x)});
+    b.set_block(join);
+    Value a2 = b.param(join, 0), c2 = b.param(join, 1);
+    st(b, a2, 0);
+    st(b, c2, 1);
+    b.br(h, {b.add(i, b.ci64(1)), a2, c2});
+    b.set_block(d);
+    b.ret();
+  };
+}
+
+void test_loop_copies() {
+  const struct {
+    const char* name;
+    BuildFn body;
+  } loops[] = {{"accumulators", loop_accumulators()},
+               {"header test", loop_header_test()},
+               {"cold join", loop_cold_join()}};
+  for (const auto& l : loops) {
+    check_ms(std::string("loop copies: ") + l.name, l.body);
+    check_ms(std::string("loop copies: ") + l.name + " W=4", l.body, Type::Void,
+             4);
+    for (const Target& t :
+         {Target::a64_neon(Abi::AAPCS64), Target::a64_neon(Abi::Apple64),
+          Target::x64_sse2(Abi::SysV), Target::x64_sse41(Abi::Win64),
+          Target::x64_avx2(Abi::SysV), Target::x64_avx2(Abi::Win64)}) {
+      Function fn;
+      build_fn(fn, l.body, Sig{Type::Void, {Type::I64, Type::I64}},
+               t.f64_lanes(), false);
+      Code code;
+      std::string err;
+      expect(compile(fn, t, code, &err), "compile: " + err);
+      expect(code.edge_cost < 8,
+             std::string("no move on a hot loop edge: ") + l.name + " on " +
+                 t.name() + " (edge cost " + std::to_string(code.edge_cost) +
+                 ", " + std::to_string(code.edge_moves) + " moves)");
+    }
+  }
+
+  // Values that do interfere: a parallel-move swap and a counter read
+  // after its increment.
+  check("loop copies: swap", [](Builder& b) {
+    Block h = b.block({Type::I64, Type::F64, Type::F64}), d = b.block();
+    b.br(h, {b.ci64(0), ld(b, Type::F64, 2), ld(b, Type::F64, 5)});
+    b.set_block(h);
+    Value i = b.param(h, 0), x = b.param(h, 1), y = b.param(h, 2);
+    Value i2 = b.add(i, b.ci64(1));
+    b.br_cond(b.cmp(Cond::Lt, i2, b.ci64(5)), h, {i2, b.add(y, x), x}, d, {});
+    b.set_block(d);
+    st(b, x, 0);
+    st(b, y, 1);
+    b.ret();
+  });
+  check("loop copies: counter read after increment", [](Builder& b) {
+    Block h = b.block({Type::I64, Type::F64}), d = b.block();
+    b.br(h, {b.ci64(0), b.cf64(0)});
+    b.set_block(h);
+    Value i = b.param(h, 0), s = b.param(h, 1);
+    Value i2 = b.add(i, b.ci64(1));
+    Value s2 = b.add(s, b.load_idx(Type::F64, b.arg(0), i, 3));
+    b.br_cond(b.cmp(Cond::Lt, i2, b.ci64(6)), h, {i2, s2}, d, {});
+    b.set_block(d);
+    st(b, s2, 0);
+    st(b, i, 0);
+    b.ret();
+  });
+
+  // close_loops: a value read after two nested loops leaves through both
+  // exits; a block that two exit edges enter, and a join after two exits,
+  // keep reading the loop's own value.
+  auto nested = [](Builder& b, bool) {
+    // do { for (i = 0; i < 3; ++i) s += x[i + j]; } while (++j < 4)
+    Block outer = b.block({Type::I64, Type::F64}),
+          inner = b.block({Type::I64, Type::F64}), body = b.block(),
+          latch = b.block(), d = b.block();
+    b.br(outer, {b.ci64(0), b.cf64(0)});
+    b.set_block(outer);
+    Value j = b.param(outer, 0);
+    b.br(inner, {b.ci64(0), b.param(outer, 1)});
+    b.set_block(inner);
+    Value i = b.param(inner, 0), s = b.param(inner, 1);
+    b.br_cond(b.cmp(Cond::Lt, i, b.ci64(3)), body, {}, latch, {});
+    b.set_block(body);
+    Value x = b.load_idx(Type::F64, b.arg(0), b.add(i, j), 3);
+    b.br(inner, {b.add(i, b.ci64(1)), b.add(s, x)});
+    b.set_block(latch);
+    Value j2 = b.add(j, b.ci64(1));
+    b.br_cond(b.cmp(Cond::Lt, j2, b.ci64(4)), outer, {j2, s}, d, {});
+    b.set_block(d);
+    st(b, s, 0);
+    st(b, b.mul(s, s), 1);
+    b.ret();
+  };
+  auto two_exits = [](Builder& b, bool) {
+    // A loop left early (to e1) or at its end (to e2), both then to j;
+    // and a loop whose two exit edges enter one block x.
+    Block h = b.block({Type::I64, Type::F64}), body = b.block(), e1 = b.block(),
+          e2 = b.block(), j = b.block();
+    b.br(h, {b.ci64(0), b.cf64(0)});
+    b.set_block(h);
+    Value i = b.param(h, 0), s = b.param(h, 1);
+    b.br_cond(b.cmp(Cond::Lt, i, b.ci64(9)), body, {}, e2, {});
+    b.set_block(body);
+    Value s2 = b.add(s, b.load_idx(Type::F64, b.arg(0), i, 3));
+    b.br_cond(b.cmp(Cond::Gt, s2, b.cf64(4)), e1, {}, h,
+              {b.add(i, b.ci64(1)), s2});
+    b.set_block(e1);
+    st(b, s2, 2);
+    b.br(j);
+    b.set_block(e2);
+    b.br(j);
+    b.set_block(j);
+    st(b, s, 0);
+    Block h2 = b.block({Type::I64, Type::I64}), b2 = b.block(), x = b.block();
+    b.br(h2, {b.ci64(0), b.ci64(1)});
+    b.set_block(h2);
+    Value k = b.param(h2, 0), p = b.param(h2, 1);
+    Value m = b.load_idx(Type::I64, b.arg(0), b.add(k, b.ci64(64)), 3);
+    Value p2 = b.mul(p, m);
+    Value k2 = b.add(k, b.ci64(1));
+    b.br_cond(b.cmp(Cond::Eq, p2, b.ci64(0)), x, {}, b2, {});
+    b.set_block(b2);
+    b.br_cond(b.cmp(Cond::Lt, k2, b.ci64(30)), h2, {k2, p2}, x, {});
+    b.set_block(x);
+    st(b, b.add(p, k), 1);
+    b.ret();
+  };
+  // A constant and an alloca built in a loop and used after it stay as
+  // they are: a vector shift takes only a constant count.
+  check("close_loops: constant and alloca from a loop", [](Builder& b) {
+    Block h = b.block({Type::I64}), d = b.block();
+    b.br(h, {b.ci64(0)});
+    b.set_block(h);
+    Value i = b.param(h, 0);
+    Value k = b.ci64(3);
+    Value a = b.alloca_(16);
+    b.store(i, a, 0);
+    Value i2 = b.add(i, b.ci64(1));
+    b.br_cond(b.cmp(Cond::Lt, i2, b.ci64(4)), h, {i2}, d, {});
+    b.set_block(d);
+    st(b, b.shl(ld(b, Type::I64V, 1), k), 0);
+    st(b, b.load(Type::I64, a, 0), 1);
+    b.ret();
+  });
+  check_ms("close_loops: nested", nested);
+  check_ms("close_loops: two exits", two_exits);
+  {
+    Function fn;
+    build_fn(fn, nested, Sig{Type::Void, {Type::I64, Type::I64}}, 2, false);
+    close_loops(fn);
+    std::string err;
+    expect(verify(fn, &err), "close_loops nested: verify: " + err);
+    // s goes from the inner loop to the latch, then out to d.
+    expect(fn.blocks[4].params.size() == 1 && fn.blocks[5].params.size() == 1,
+           "close_loops nested: one parameter in each exit\n" + dump(fn));
+  }
+  {
+    Function fn;
+    build_fn(fn, two_exits, Sig{Type::Void, {Type::I64, Type::I64}}, 2, false);
+    close_loops(fn);
+    std::string err;
+    expect(verify(fn, &err), "close_loops two exits: verify: " + err);
+    // e1 reads s2 (defined in the loop): one parameter. e2 reads
+    // nothing; the join j, which no exit dominates, reads s itself. Both
+    // exit edges of h2's loop enter x, so x has none.
+    expect(fn.blocks[3].params.size() == 1 && fn.blocks[4].params.empty() &&
+               fn.blocks[5].params.empty() && fn.blocks[8].params.empty(),
+           "close_loops two exits: parameters\n" + dump(fn));
+  }
+}
+
 // Cold blocks: slow paths that rejoin the hot code, inside a loop and with
 // many values live across them, a cold block that only cold blocks reach,
 // and a cold exit. They are laid out after the hot code, with their
@@ -2513,6 +2759,7 @@ int main() {
   test_memory();
   test_calls();
   test_pressure_loops();
+  test_loop_copies();
   test_cold_blocks();
   test_hot_calls();
   test_pick_intervals();

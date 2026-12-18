@@ -12,6 +12,15 @@
 // its result to the register of an operand that dies at it, so emitters
 // must allow the destination to alias any operand.
 //
+// Each value first tries registers that save moves. A block parameter
+// tries its arguments' registers, from the edges that run most often. Any
+// other value tries the register of the parameter that it is passed to,
+// when that is already placed (so a loop's next value takes its header
+// parameter's register), then that of an operand that dies at it (on
+// x86-64 an instruction overwrites its first operand). compile() first
+// runs close_loops, so that a loop's values do not stay live through the
+// loop because code after it reads them.
+//
 // Values live across a call compete for the callee-saved registers that
 // are wide enough for their type (AArch64 preserves only the low 64 bits
 // of v8-v15; Win64 only the low 128 bits of xmm6-15). The allocator gives
@@ -77,6 +86,9 @@ struct Allocation {
   std::vector<uint32_t> order;  // block layout (emission order)
   // Per block: the header of a natural loop, and not cold.
   std::vector<uint8_t> loop_head;
+  // Per block: how often it runs, 8^(loop depth), and 1/64 of that in cold
+  // blocks.
+  std::vector<double> freq;
   std::vector<Loc> loc;  // per value
   std::vector<int32_t>
       save_slot;  // per value: sp offset when saved around calls, else -1
@@ -127,6 +139,12 @@ int value_bytes(Type t, const RegInfo& ri);
 std::vector<uint8_t> pick_intervals(const std::vector<int32_t>& start,
                                     const std::vector<int32_t>& end,
                                     const std::vector<double>& w, int k);
+
+// Loop-closed SSA (opt.cpp): a use of a value after a loop that defines
+// it reads a new parameter of the loop's exit block instead, wherever that
+// block is entered by its one edge and dominates the use. Intervals are
+// hulls in layout order, so this ends a loop's values with the loop.
+void close_loops(Function& fn);
 
 // Allocates fn's values. Slots start at sp + base (the outgoing argument
 // area lies below). A nonzero stress seed randomizes the choices (tests).

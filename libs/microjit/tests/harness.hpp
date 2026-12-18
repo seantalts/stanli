@@ -19,6 +19,7 @@
 #include "microjit/exec.hpp"
 #include "microjit/interp.hpp"
 #include "microjit/ir.hpp"
+#include "../src/regalloc.hpp"
 #include "abi_call.hpp"
 
 namespace mjt {
@@ -155,12 +156,20 @@ inline int differential(const BuildFn& body, const Sig& sig, int lanes,
   }
   if (lanes == 2 && wasm_hook())
     wasm_hook()(fn, buf, extra, ref, ref_out, what);
-  // The optimizer must not change the interpreter's answer either.
+  // The optimizer must not change the interpreter's answer either, and
+  // nor may close_loops, which compile() runs before allocation (at every
+  // W: this is the only check of W = 8).
   {
     Function f2 = fn;
     optimize(f2);
     if (!verify(f2, &err)) {
       std::printf("%s: optimized IR fails verify: %s\n%s", what.c_str(),
+                  err.c_str(), dump(f2).c_str());
+      return 1;
+    }
+    close_loops(f2);
+    if (!verify(f2, &err)) {
+      std::printf("%s: IR after close_loops fails verify: %s\n%s", what.c_str(),
                   err.c_str(), dump(f2).c_str());
       return 1;
     }
@@ -178,8 +187,10 @@ inline int differential(const BuildFn& body, const Sig& sig, int lanes,
       same = fl ? canon(out3[i]) == canon(ref_out[i]) : out3[i] == ref_out[i];
     }
     if (!same) {
-      std::printf("%s: the optimizer changed the interpreter's result\n",
-                  what.c_str());
+      std::printf(
+          "%s: the optimizer or close_loops changed the interpreter's "
+          "result\n",
+          what.c_str());
       return 1;
     }
   }

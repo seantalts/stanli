@@ -284,6 +284,8 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     for (int i = 0; i < depth[b] && i < 6; ++i) f *= 8.0;
     return f;
   };
+  out.freq.assign(nb, 0.0);
+  for (uint32_t b : order) out.freq[b] = freq(b);
   for (uint32_t b : order) {
     const BlockData& bd = fn.blocks[b];
     const double f = freq(b);
@@ -612,25 +614,43 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     {
       const Inst& in = fn.insts[v];
       if (in.op == Op::Param) {
+        // The registers of the arguments already placed, from the edges
+        // that run most often first: a cold path's moves cost little.
+        std::pair<double, int> hr[4];
+        int n = 0;
         for (uint32_t p : preds[in.a]) {
           Function::Edge e[2];
           const int ns = fn.succs(fn.insts[fn.blocks[p].insts.back()], e);
-          for (int k = 0; k < ns; ++k)
-            if (e[k].block == in.a) {
-              const Loc& l = out.loc[e[k].args[in.b]];
-              if (l.kind == Loc::Reg && nh < 4) hints[nh++] = l.reg;
-            }
+          for (int k = 0; k < ns && n < 4; ++k) {
+            const Loc& l = out.loc[e[k].args[in.b]];
+            if (e[k].block == in.a && l.kind == Loc::Reg)
+              hr[n++] = {-freq(p), l.reg};
+          }
         }
-      } else if (in.op != Op::Call && in.op != Op::Load && in.op != Op::Store &&
-                 in.a != kNone && in.a < nv &&
-                 !(in.op == Op::Alloca || fn.is_const(v)) &&
-                 end[in.a] == start[v] && out.loc[in.a].kind == Loc::Reg &&
-                 reg_class(fn.insts[in.a].type) == cls) {
-        hints[nh++] = out.loc[in.a].reg;
+        std::stable_sort(
+            hr, hr + n,
+            [](const std::pair<double, int>& x,
+               const std::pair<double, int>& y) { return x.first < y.first; });
+        for (int i = 0; i < n; ++i) hints[nh++] = hr[i].second;
+      } else {
+        // The register of the parameter that v flows to, when that is
+        // already placed (a loop header's, for a value on the back edge):
+        // then the edge needs no move, on every trip of the loop.
+        if (flows_to[v] != kNone && out.loc[flows_to[v]].kind == Loc::Reg)
+          hints[nh++] = out.loc[flows_to[v]].reg;
+        // Then an operand that dies at v: the result can overwrite it.
+        if (in.op != Op::Call && in.op != Op::Load && in.op != Op::Store &&
+            in.op != Op::Alloca && !fn.is_const(v)) {
+          auto dying = [&](uint32_t u) {
+            if (u != kNone && u < nv && end[u] == start[v] &&
+                out.loc[u].kind == Loc::Reg &&
+                reg_class(fn.insts[u].type) == cls && nh < 4)
+              hints[nh++] = out.loc[u].reg;
+          };
+          dying(in.a);
+          if (in.op == Op::Fma) dying(in.c);
+        }
       }
-      if (flows_to[v] != kNone && out.loc[flows_to[v]].kind == Loc::Reg &&
-          nh < 4)
-        hints[nh++] = out.loc[flows_to[v]].reg;
       if (abi_hint[v] >= 0 && nh < 4) hints[nh++] = abi_hint[v];
       if (stress && nh > 0) {
         if (rnd(3) == 0)
