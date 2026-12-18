@@ -1952,11 +1952,12 @@ def pin_drift(recorded, required=("cmdstan", "stan", "math")):
 def replay_corpus(name, selected, check_bin, passes, jobs, timeout):
     """Replay a local corpus against its archive. Exit status.
 
-    Every value is held to 1e-9 scaled error against CmdStan; the local
-    corpora store no true values.
+    Every value is held to 1e-9 scaled error against CmdStan, excused by
+    any true values recorded for `name` in tests/ulp_ledger.json.
     """
     corpus = CORPORA[name]
     refs, _ = load_corpus_refs(corpus)
+    truth = truth_section(load_ulp_ledger(), name)
     label = name + (" --fixture-passes" if passes else "")
     with tempfile.TemporaryDirectory(prefix=f"stanli_{name}_") as tmp:
         work = pathlib.Path(tmp)
@@ -2011,7 +2012,7 @@ def replay_corpus(name, selected, check_bin, passes, jobs, timeout):
                           corpus.scale_floor, corpus.strict, labels, columns,
                           INDEPENDENT_VALUES.get(model, {}))
             return check_model(model, ref, None, check_bin, work, timeout,
-                               1e-9, opts=opts)
+                               1e-9, opts=opts, truth=truth.get(model))
 
         leg = " with the fixture passes" if passes else ""
         with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
