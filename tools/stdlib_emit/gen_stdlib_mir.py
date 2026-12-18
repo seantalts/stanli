@@ -7,16 +7,17 @@ Each .stanfunctions file under runtime/stdlib/matrix, scalar and special
 (runtime/stdlib/README.md describes the layout) compiles to its own
 program, together with the files of common/ and special/ whose functions it
 calls, with the build's pinned stanc pipeline (`stanli-compile --stdlib`,
-which runs the shipping passes). The binary payloads
-of their portable MIR, unchanged, follow one another as the bytes of a C++
-array initializer in runtime/stdlib/gen/stdlib_mir.inc (the base64 envelope
-would take a third more space in the library). stdlib_names.inc beside it
-names each function that a file defines, with the bytes of that file's
-program, so that a model decodes only the programs of the functions that it
-calls, and a call of any other function decodes nothing. The MIR lowering
-and the MIR interpreter inline these functions where a model calls a Stan
-function of the same name; this tool does no lowering or optimization of
-its own.
+which runs the shipping passes). The binary payloads of their portable MIR,
+unchanged, follow one another; pack() compresses them (the programs repeat
+the same helpers and checks, so they pack about 19 times smaller) into the
+array that runtime/stdlib/gen/stdlib_mir.inc defines, and
+stdlib_mir.cpp unpacks it once, the first time that a model calls a stdlib
+function. stdlib_names.inc beside it names each function that a file
+defines, with the bytes of that file's program in the unpacked payloads,
+so that a model decodes only the programs of the functions that it calls,
+and a call of any other function decodes nothing. The MIR lowering and the
+MIR interpreter inline these functions where a model calls a Stan function
+of the same name; this tool does no lowering or optimization of its own.
 
 The output is committed; --check fails if it differs from what this
 compiler would print (the test_stdlib_mir_generated ctest).
@@ -125,14 +126,139 @@ def compile_program(tool, root, rel, files):
     return base64.b64decode(text[len("STANLI6:"):].strip(), validate=True)
 
 
+# pack() format: a series of (literal count, literal bytes, match length
+# - MIN_MATCH, distance - 1), each count an unsigned LEB128 number, ending
+# after a literal run. A match copies `length` bytes from `distance` bytes
+# back in the output, one at a time, so it may overlap what it writes.
+MIN_MATCH = 4
+# The candidates that pack() tries at each position, most recent first.
+# Any limit packs the same bytes on every machine. Measured on the 754,169
+# payload bytes of December 2026: 256 packs to 42,689 bytes in 1.0 s, 4096
+# to 40,443 in 4.5 s, and no limit to 40,065 in 20 s.
+CHAIN = 4096
+
+
+def leb128(n, out):
+    while n >= 0x80:
+        out.append(n & 0x7F | 0x80)
+        n >>= 7
+    out.append(n)
+
+
+def pack(data):
+    """LZ77 with lazy matching: at each position, the longest earlier match
+    of at least MIN_MATCH bytes among the last CHAIN with the same first
+    bytes, taken unless the next position has a longer one."""
+    out = bytearray()
+    head, prev = {}, [-1] * len(data)
+
+    def insert(i):
+        if i + MIN_MATCH <= len(data):
+            key = data[i:i + MIN_MATCH]
+            prev[i] = head.get(key, -1)
+            head[key] = i
+
+    def longest(i):
+        best = (0, 0)
+        if i + MIN_MATCH > len(data):
+            return best
+        end = len(data)
+        j = head.get(data[i:i + MIN_MATCH], -1)
+        for _ in range(CHAIN):
+            if j < 0:
+                break
+            # A candidate beats the best match only if it also matches at
+            # the best match's length; most do not, and checking that byte
+            # first changes no result.
+            b = best[0]
+            if b == 0 or (i + b < end and data[j + b] == data[i + b]):
+                n = MIN_MATCH
+                while i + n + 64 <= end and \
+                        data[j + n:j + n + 64] == data[i + n:i + n + 64]:
+                    n += 64
+                while i + n < end and data[j + n] == data[i + n]:
+                    n += 1
+                if n > b:
+                    best = (n, i - j)
+            j = prev[j]
+        return best
+
+    # longest(i) always runs after every position before i is inserted.
+    start = i = 0
+    match = longest(0)
+    while i < len(data):
+        n, distance = match
+        insert(i)
+        later = longest(i + 1) if n >= MIN_MATCH else None
+        if n < MIN_MATCH or later[0] > n:
+            i += 1
+            match = later if later is not None else longest(i)
+            continue
+        leb128(i - start, out)
+        out += data[start:i]
+        leb128(n - MIN_MATCH, out)
+        leb128(distance - 1, out)
+        for k in range(i + 1, i + n):
+            insert(k)
+        i = start = i + n
+        match = longest(i)
+    leb128(len(data) - start, out)
+    out += data[start:]
+    return bytes(out)
+
+
+def unpack(packed):
+    """The inverse of pack(), as stdlib_mir.cpp unpack() reads it."""
+    out, p = bytearray(), 0
+
+    def number():
+        nonlocal p
+        n = shift = 0
+        while True:
+            b = packed[p]
+            p += 1
+            n |= (b & 0x7F) << shift
+            shift += 7
+            if b < 0x80:
+                return n
+
+    while True:
+        count = number()
+        out += packed[p:p + count]
+        p += count
+        if p == len(packed):
+            return bytes(out)
+        n, distance = number() + MIN_MATCH, number() + 1
+        for _ in range(n):
+            out.append(out[-distance])
+
+
+def word_hash(data):
+    """FNV-1a over the data as 64-bit little-endian words, the last one
+    padded with zeros: a byte-wise hash would take most of the unpacking
+    time in stdlib_mir.cpp."""
+    h = 0xCBF29CE484222325
+    for i in range(0, len(data), 8):
+        word = int.from_bytes(data[i:i + 8], "little")
+        h = (h ^ word) * 0x100000001B3 & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
 def emit(payloads):
-    """The payloads, one after another, as the numbers of an unsigned char
-    initializer (decode_program_payload reads each)."""
+    """The payloads, one after another, packed, with their size and
+    word_hash(), which stdlib_mir.cpp checks after it unpacks them."""
     data = b"".join(payloads)
-    lines = list(HEADER)
-    for i in range(0, len(data), PIECE):
-        lines.append(",".join(str(b) for b in data[i:i + PIECE]) + ",")
-    return "\n".join(lines) + "\n"
+    packed = pack(data)
+    if unpack(packed) != data:
+        sys.exit("gen_stdlib_mir: pack() does not round-trip")
+    lines = HEADER + [
+        f"constexpr uint32_t kMirSize = {len(data)};",
+        f"constexpr uint32_t kMirMinMatch = {MIN_MATCH};",
+        f"constexpr uint64_t kMirHash = 0x{word_hash(data):016x};",
+        "constexpr unsigned char kMirPacked[] = {"]
+    for i in range(0, len(packed), PIECE):
+        lines.append(",".join(str(b) for b in packed[i:i + PIECE]) + ",")
+    return "\n".join(lines + ["};"]) + "\n"
 
 
 def emit_names(rows):

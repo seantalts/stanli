@@ -1,6 +1,6 @@
 #include "stanc_process.hpp"
 
-#include <nlohmann_json.hpp>
+#include "json_value.hpp"
 
 #include <array>
 #include <atomic>
@@ -358,7 +358,7 @@ class MessagesFile {
                                string());
     std::stringstream text;
     text << in.rdbuf();
-    const nlohmann::json messages = nlohmann::json::parse(text.str());
+    const stanli::json::Value messages = stanli::json::Value::parse(text.str());
     for (const auto& warning : messages.at("warnings"))
       result.warnings.push_back(warning.get<std::string>());
   }

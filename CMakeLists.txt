@@ -1133,7 +1133,7 @@ set(STANLI_TESTS_WITHOUT_PCH
   test_rapidjson_ns test_recorder test_reduce_sum test_rejectprint
   test_row_kernel test_sampling test_solve_reuse test_stanlir_background_jit
   test_stanlir_fuse_glm test_stanlir_fuzzer test_stanlir_profile
-  test_stanlir_reroll test_stanlir_verify
+  test_stanlir_reroll test_stanlir_verify test_stdlib_programs
   test_structured_arrays test_tile_calls test_udf_activity test_wa_parallel
   test_walnuts)
 
@@ -1204,7 +1204,7 @@ endfunction()
 # language whose reference implementation compiles C++ per model.
 add_library(stanli_stanc_process STATIC tools/stanc_process.cpp)
 target_include_directories(stanli_stanc_process PUBLIC runtime/include
-                           PRIVATE runtime/ext)
+                           PRIVATE ${DEPS}/stan/lib/rapidjson_1.1.0)
 if(NOT EMSCRIPTEN)
   target_link_libraries(stanli_stanc_process PRIVATE Threads::Threads)
 endif()
@@ -1269,6 +1269,7 @@ set(_stanli_fixture_dependencies
     "${CMAKE_CURRENT_SOURCE_DIR}/tools/stanli_check.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/tools/stanc_embedded.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/tools/stanc_process.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tools/json_value.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/stanc_embed_c.cpp")
 if(STANLI_EMBED_OBJECT)
   list(APPEND _stanli_fixture_dependencies "${STANLI_EMBED_OBJECT}")
@@ -1795,7 +1796,8 @@ set(STANLI_TESTS
   test_init_interp test_constrain_structured test_csr_times_vector
   test_hmm_marginal
   test_laplace
-  test_sparse_indicator_mv)
+  test_sparse_indicator_mv
+  test_stdlib_programs)
 foreach(STANLI_TEST IN LISTS STANLI_TESTS)
   stanli_add_test(${STANLI_TEST})
 endforeach()

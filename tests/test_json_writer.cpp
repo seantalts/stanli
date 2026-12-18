@@ -1,6 +1,8 @@
 #include <stanli/json_writer.hpp>
 #include "../runtime/src/rapidjson.hpp"
+#include "../tools/json_value.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -170,9 +172,52 @@ void compare(const char* name, const std::string& expected,
                 expected.c_str(), actual.c_str());
   }
 }
+// tools/json_value.hpp, which stanli_check's status file and the tests use:
+// what it prints and what it refuses to read.
+void json_value() {
+  using stanli::json::Value;
+  compare(
+      "value: sorted keys, null, nested",
+      "{\"a\":[true,null,0.1,-3],\"b\":{\"c\":\"d\"}}",
+      Value{{"b", {{"c", "d"}}}, {"a", Value::array({true, nullptr, 0.1, -3})}}
+          .dump());
+  compare("value: not UTF-8 prints as U+FFFD", "[\"x\xEF\xBF\xBDy\"]",
+          Value::array({"x\xFFy"}).dump());
+  compare("value: overlong and surrogate bytes print as U+FFFD",
+          "[\"\xEF\xBF\xBD\xEF\xBF\xBD|\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD|"
+          "\xC3\xA9\"]",
+          Value::array({"\xC0\xAF|\xED\xA0\x80|\xC3\xA9"}).dump());
+  compare("value: NaN and infinity print as null", "[null,null]",
+          Value::array({std::nan(""), HUGE_VAL}).dump());
+  compare("value: uint64", "[18446744073709551615]",
+          Value::array({std::numeric_limits<uint64_t>::max()}).dump());
+  for (double d : {0.1, 1.0 / 3, 5e-324, 1.7976931348623157e308, -2.5e-17}) {
+    const Value back = Value::parse(Value::array({d}).dump());
+    double got = 0;
+    for (const Value& v : back) got = v.get<double>();
+    if (got != d) {
+      ++failures;
+      std::printf("FAIL value: %.17g reads back as %.17g\n", d, got);
+    }
+  }
+  if (Value::parse("{\"k\": [1, 2.5, \"s\"]}") !=
+      Value{{"k", Value::array({1, 2.5, "s"})}}) {
+    ++failures;
+    std::printf("FAIL value: parse does not match the built value\n");
+  }
+  for (const char* bad : {"{", "[1] x", "[NaN]", "", "{\"a\" 1}"}) {
+    try {
+      (void)Value::parse(bad);
+      ++failures;
+      std::printf("FAIL value: parsed invalid JSON '%s'\n", bad);
+    } catch (const std::runtime_error&) {
+    }
+  }
+}
 }  // namespace
 
 int main() {
+  json_value();
   compare("strings", run<Reference>(strings<Reference>),
           run<stanli::JsonWriter>(strings<stanli::JsonWriter>));
   compare("numbers", run<Reference>(numbers<Reference>),

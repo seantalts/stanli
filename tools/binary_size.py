@@ -30,8 +30,8 @@ RULES = (
      re.compile(r"_lpdf|_lpmf|_cdf|_lcdf|_lccdf|_rng\b|stanli::.*densit")),
     ("SUNDIALS", re.compile(r"^_?(N_V|CV|IDA|SUNLin|SUNMat|SUNNonlin|ARK)")),
     ("Eigen (out-of-line)", re.compile(r"Eigen::")),
-    ("Boost, nlohmann/json, NUTS, libc\\+\\+",
-     re.compile(r"boost::|nlohmann::|stanli::(nuts|walnuts)|^_?std::|__cxx")),
+    ("Boost, NUTS, libc\\+\\+",
+     re.compile(r"boost::|stanli::(nuts|walnuts)|^_?std::|__cxx")),
     ("stan-math, everything else", re.compile(r"stan::math::|stan::")),
     ("stanli itself", re.compile(r"stanli::")),
 )

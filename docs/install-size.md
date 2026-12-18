@@ -37,7 +37,7 @@ library):
 | `unattributed` (Cranelift native JIT and Rust runtime*) | 5.9 MiB | 22% |
 | stanli runtime & StanLIR compiler (IR, AD, passes, bytecode VM, JIT lowering) | 5.6 MiB | 20% |
 | C++ density, CDF and RNG functions (Stan Math and the remaining stanli kernels) | 4.2 MiB | 15% |
-| Boost, `nlohmann/json`, NUTS/inference algorithms, C++ runtime | 4.1 MiB | 15% |
+| Boost, NUTS/inference algorithms, C++ runtime | 4.1 MiB | 15% |
 | Embedded `stanc3` (native OCaml compiler) | 3.9 MiB | 14% |
 | Eigen (out-of-line linear algebra) | 3.1 MiB | 11% |
 | Stan Math & SUNDIALS (ODE/DAE/algebra solvers) | 0.6 MiB | 2% |

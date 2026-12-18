@@ -55,7 +55,7 @@ std::string unit_data(const std::string& mir_text) {
   using namespace stanli;
   const mir::Program p = decode_program(mir_text);
   std::map<std::string, long> ints;
-  nlohmann::json j = nlohmann::json::object();
+  json::Value j = json::Value::object();
   for (const auto& [name, t] : p.input_vars) {
     const std::string& leaf = t.base == "SArray" ? t.elem_base : t.base;
     const bool is_int = leaf == "SInt";
@@ -71,9 +71,9 @@ std::string unit_data(const std::string& mir_text) {
       else
         return "";
     }
-    nlohmann::json v = is_int ? nlohmann::json(1) : nlohmann::json(0.5);
+    json::Value v = is_int ? json::Value(1) : json::Value(0.5);
     for (size_t k = dims.size(); k-- > 0;)
-      v = nlohmann::json(std::vector<nlohmann::json>((size_t)dims[k], v));
+      v = json::Value::array(json::Value::Array((size_t)dims[k], v));
     if (is_int && dims.empty()) ints[name] = 1;
     j[name] = v;
   }

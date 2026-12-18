@@ -11,7 +11,7 @@
 #include "../runtime/src/mir_tuples.hpp"
 #include "lowering_digest.hpp"
 #include "portable_mir_writer.hpp"
-#include "../runtime/ext/nlohmann_json.hpp"
+#include "../tools/json_value.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -32,7 +32,7 @@
 
 namespace {
 
-using json = nlohmann::json;
+using json = stanli::json::Value;
 using namespace stanli;
 using namespace stanli::portable_writer;
 
