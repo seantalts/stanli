@@ -77,8 +77,8 @@ Everything in stanli obeys three design principles from
          v                             v                             v
   +------------------+      +---------------------+      +-------------------+
   | Native JIT       |      |  WASM SIMD128 JIT   |      | Flat Pre-Decoded  |
-  | (jit_microjit +  |      | (jit_microjit +     |      | Bytecode VM       |
-  |  libs/microjit)  |      |  compile_wasm)      |      | (VmFunc)          |
+  | (jit_veclift +   |      | (jit_veclift +      |      | Bytecode VM       |
+  |  libs/veclift)   |      |  compile_wasm)      |      | (VmFunc)          |
   | Async background |      | Zero-copy shared    |      | Instant startup,  |
   | compile, 64-lane |      | memory, f64x2       |      | fallback & oracle |
   | SIMD, W^X safe   |      |                     |      |                   |
@@ -272,14 +272,14 @@ C++ `BlockLoopPlan` planner
 duplicates loop planning and all three engines agree bit-for-bit on tiles,
 bounds checks, and compensated reductions.
 
-### 1. Native JIT (`jit_microjit.hpp` + `libs/microjit`)
+### 1. Native JIT (`jit_veclift.hpp` + `libs/veclift`)
 
-The native JIT ([`jit_microjit.hpp`](../runtime/src/jit_microjit.hpp),
-[`libs/microjit`](../libs/microjit/README.md),
+The native JIT ([`jit_veclift.hpp`](../runtime/src/jit_veclift.hpp),
+[`libs/veclift`](../libs/veclift/README.md),
 [`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp)) is plain
 C++17 and needs no other toolchain. Its frontend reads the post-AD
-StanLIR-Core `ir::Module` directly and lowers each function to microjit's
-SSA IR. microjit then emits ARM64 (NEON) or x86-64 (SSE2, SSE4.1, or AVX2
+StanLIR-Core `ir::Module` directly and lowers each function to veclift's
+SSA IR. veclift then emits ARM64 (NEON) or x86-64 (SSE2, SSE4.1, or AVX2
 with FMA) machine code under the AAPCS64, Apple, SysV or Win64 calling
 convention:
 
@@ -304,19 +304,19 @@ convention:
   `digamma`, `erfc`, `log1p_exp`, `inv_logit`) go to native C++ `BLOCK_*`
   routines.
 - **Clean W^X and `fork()` safety:**
-  [`exec.hpp`](../libs/microjit/include/microjit/exec.hpp) handles the
+  [`exec.hpp`](../libs/veclift/include/veclift/exec.hpp) handles the
   W^X rules of each OS (`MAP_JIT` + `pthread_jit_write_protect_np` on macOS
   arm64, `mmap`/`mprotect` on other POSIX systems, `VirtualAlloc`/`VirtualProtect`
   with registered unwind data on Windows). A child process after `fork()`
   installs its own copy of the code. If the OS denies executable mappings,
   the runner falls back cleanly to `VmFunc`.
 
-### 2. WASM SIMD128 JIT (`jit_microjit.hpp` + `microjit::compile_wasm`)
+### 2. WASM SIMD128 JIT (`jit_veclift.hpp` + `veclift::compile_wasm`)
 
 For browser and Node.js WebAssembly builds, the same frontend
-([`jit_microjit.hpp`](../runtime/src/jit_microjit.hpp)) lowers
-StanLIR-Core to [microjit](../libs/microjit/README.md)'s SSA IR, as it does
-for ARM64 and x86-64, and `microjit::compile_wasm` encodes it as one
+([`jit_veclift.hpp`](../runtime/src/jit_veclift.hpp)) lowers
+StanLIR-Core to [veclift](../libs/veclift/README.md)'s SSA IR, as it does
+for ARM64 and x86-64, and `veclift::compile_wasm` encodes it as one
 WebAssembly module per program (export `e<k>` is entry k):
 
 - **Zero-copy shared linear memory:** generated modules import `env.memory`

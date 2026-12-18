@@ -1,5 +1,5 @@
-// Native code for a StanLIR module through the JIT (jit_microjit.hpp, over
-// libs/microjit), with the interpreter as the fallback.
+// Native code for a StanLIR module through the JIT (jit_veclift.hpp, over
+// libs/veclift), with the interpreter as the fallback.
 //
 // JitRunner::compile compiles the requested functions of a post-AD module
 // and installs the code in executable memory. The result always exists:
@@ -44,7 +44,7 @@ enum class JitMode : uint8_t {
 // runners keep interpreting, and each runner takes the code at the start of
 // a later evaluation. Inline: the thread that reached the count compiles it
 // before that run, so the run count alone decides which runs are native.
-// Both give the same bits (jit_microjit.hpp). JitMode::Force,
+// Both give the same bits (jit_veclift.hpp). JitMode::Force,
 // solver callbacks and builds without background compiles
 // (WebAssembly, no JIT) always compile inline.
 enum class JitCompile : uint8_t { Background, Inline };
@@ -94,7 +94,7 @@ struct JitPolicy {
   // compiles inline and STANLI_JIT_STATS prints statistics. Each is on when
   // set to 1, true, yes or on. They
   // change speed, not results (but see "Known differences" in
-  // jit_microjit.hpp), so they are not developer switches. Call it
+  // jit_veclift.hpp), so they are not developer switches. Call it
   // when preparing a model or binding an executor, never per evaluation.
   void apply_env();
 };

@@ -1,8 +1,8 @@
-// JitRunner: StanLIR modules compiled by the JIT (jit_microjit.hpp), with
+// JitRunner: StanLIR modules compiled by the JIT (jit_veclift.hpp), with
 // the interpreter as the fallback. See stanlir_jit_runner.hpp.
 #include <stanli/stanlir_jit_runner.hpp>
 #if defined(STANLI_HAS_JIT) || defined(STANLI_HAS_WASM_JIT)
-#include "jit_microjit.hpp"
+#include "jit_veclift.hpp"
 #endif
 
 #include <stanli/message_sink.hpp>
@@ -33,8 +33,8 @@
 // webR's main module loads with dlopen. The JavaScript below must work in
 // both. The loader evaluates a side module's EM_JS bodies inside the main
 // module's JavaScript, so they can name only what every main module defines
-// (Module, wasmMemory, wasmTable). The JIT's frontend (jit_microjit.hpp)
-// emits each module with microjit::compile_wasm: it imports the memory and
+// (Module, wasmMemory, wasmTable). The JIT's frontend (jit_veclift.hpp)
+// emits each module with veclift::compile_wasm: it imports the memory and
 // the function table, and calls the C helpers through the table at their
 // function pointers, which are table indices. That holds in the side
 // module too, whose helpers are hidden but whose function pointers index
@@ -366,7 +366,7 @@ bool runs_loop(const Module& m) {
 // Read in every build, unlike the developer switches of debug_switch.hpp:
 // generated code computes the interpreter's bits, so the switches change
 // speed and output on stderr, not results (see "Known differences" in
-// jit_microjit.hpp).
+// jit_veclift.hpp).
 void JitPolicy::apply_env() {
   if (env_true(std::getenv("STANLI_DISABLE_JIT"))) mode = JitMode::Off;
   if (mode != JitMode::Off && env_true(std::getenv("STANLI_JIT_FORCE")))

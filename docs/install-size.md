@@ -61,7 +61,7 @@ Key architectural drivers behind that layout:
   make compilation ~8x slower, so native OCaml is kept.)
 - **Native JIT:** Compiles lowered StanLIR programs directly to x86-64 and
   ARM64 machine code with SIMD vectorization. After `0.37.0`, stanli's own C++
-  JIT ([`libs/microjit`](../libs/microjit/README.md)) has replaced the Cranelift
+  JIT ([`libs/veclift`](../libs/veclift/README.md)) has replaced the Cranelift
   JIT.
 - **Specialized C++ kernels and libraries:** SUNDIALS (ODE/DAE/algebra
   solvers), Eigen, Boost, fused GLM kernels, and special CDF kernels that

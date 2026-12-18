@@ -14,7 +14,7 @@ Companion documents:
 - [`docs/benchmarks.md`](benchmarks.md) — benchmark harnesses and numbers.
 - [`runtime/stdlib/README.md`](../runtime/stdlib/README.md) — the Stan-authored
   standard library (`.stanfunctions`, `stanc --stdlib`, `@vjp`).
-- [`libs/microjit/README.md`](../libs/microjit/README.md) — the code generator
+- [`libs/veclift/README.md`](../libs/veclift/README.md) — the code generator
   that the JIT uses for ARM64, x86-64 and WebAssembly.
 - [`TESTING.md`](../TESTING.md) — inventory of every oracle, accuracy tier, and
   CI gate.
@@ -70,8 +70,8 @@ build_reverse_ad + lower_to_core (stanlir_ad.cpp, stanlir_core.cpp)
   v
 Executor (stanlir_model_runner.hpp) -> ir::StanLirRunner
   |  flat VmFunc bytecode VM (stanlir_interp.cpp),
-  |  native JIT (jit_microjit*.cpp over libs/microjit), or
-  |  browser WASM SIMD128 JIT (the same code over microjit::compile_wasm)
+  |  native JIT (jit_veclift*.cpp over libs/veclift), or
+  |  browser WASM SIMD128 JIT (the same code over veclift::compile_wasm)
   v
 forward()  -> log density
 backward() -> gradient
@@ -140,11 +140,11 @@ backward() -> gradient
    - **Interpreter** ([`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp)):
      compiles StanLIR-Core into a flat `VmFunc` bytecode stream and executes it
      on plain `double`s, with a reusable `malloc`/`realloc` tape arena.
-   - **Native JIT** ([`jit_microjit.hpp`](../runtime/src/jit_microjit.hpp),
-     [`libs/microjit`](../libs/microjit/README.md),
+   - **Native JIT** ([`jit_veclift.hpp`](../runtime/src/jit_veclift.hpp),
+     [`libs/veclift`](../libs/veclift/README.md),
      [`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp)):
      the JIT is plain C++17 and needs no other toolchain. It lowers
-     StanLIR-Core from the `ir::Module` to microjit's SSA IR, and microjit
+     StanLIR-Core from the `ir::Module` to veclift's SSA IR, and veclift
      emits ARM64 (NEON) or x86-64 (SSE2, SSE4.1, or AVX2 with FMA) machine
      code. `JitRunner` compiles hot programs on a background worker thread
      (or inline when all cores are busy with chains) and runs the
@@ -155,7 +155,7 @@ backward() -> gradient
      [`stanli_jit.h`](../runtime/include/stanli/stanli_jit.h). See
      [JIT switches](#jit-switches) for the environment variables.
    - **WASM JIT**: in browser, Node and webR builds, the same frontend
-     lowers StanLIR-Core to microjit's IR, and `microjit::compile_wasm` turns
+     lowers StanLIR-Core to veclift's IR, and `veclift::compile_wasm` turns
      it into a WebAssembly module with `f64x2` SIMD128. An engine without
      SIMD128, or a page whose Content-Security-Policy blocks compiling, runs
      the bytecode interpreter.
@@ -200,8 +200,8 @@ backward() -> gradient
 | [`runtime/src/stanlir_pipeline.cpp`](../runtime/src/stanlir_pipeline.cpp), [`stanlir_passes.cpp`](../runtime/src/stanlir_passes.cpp), [`stanlir_fuse_glm.cpp`](../runtime/src/stanlir_fuse_glm.cpp), [`stanlir_stdlib_inline.cpp`](../runtime/src/stanlir_stdlib_inline.cpp) | Canonical pass schedule, scalar/loop optimizations, GLM fusion, stdlib density inlining. |
 | [`runtime/src/stanlir_ad.cpp`](../runtime/src/stanlir_ad.cpp), [`stanlir_core.cpp`](../runtime/src/stanlir_core.cpp), [`stanlir_block_plan.cpp`](../runtime/src/stanlir_block_plan.cpp), [`stanlir_verify.cpp`](../runtime/src/stanlir_verify.cpp) | Reverse-mode AD, StanLIR-Core lowering, 64-lane SIMD block planner, IR verifier. |
 | [`runtime/src/stanlir_model_runner.cpp`](../runtime/src/stanlir_model_runner.cpp), [`stanlir_runner.cpp`](../runtime/src/stanlir_runner.cpp), [`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp), [`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp) | `Executor`, `StanLirRunner`, flat `VmFunc` bytecode interpreter, JIT bridge (`JitRunner`). |
-| [`runtime/src/jit_microjit.hpp`](../runtime/src/jit_microjit.hpp), [`jit_microjit.cpp`](../runtime/src/jit_microjit.cpp), [`jit_microjit_ops.cpp`](../runtime/src/jit_microjit_ops.cpp), [`jit_microjit_vec.cpp`](../runtime/src/jit_microjit_vec.cpp), [`jit_microjit_block.cpp`](../runtime/src/jit_microjit_block.cpp), [`jit_helpers.cpp`](../runtime/src/jit_helpers.cpp) | The JIT: lowers StanLIR-Core to microjit IR (scalar ops, vector loops, 64-lane block loops) and holds the helpers that generated code calls. |
-| [`libs/microjit/`](../libs/microjit/README.md) | SSA IR, optimizer, register allocator, and the ARM64, x86-64 and WebAssembly code generators. |
+| [`runtime/src/jit_veclift.hpp`](../runtime/src/jit_veclift.hpp), [`jit_veclift.cpp`](../runtime/src/jit_veclift.cpp), [`jit_veclift_ops.cpp`](../runtime/src/jit_veclift_ops.cpp), [`jit_veclift_vec.cpp`](../runtime/src/jit_veclift_vec.cpp), [`jit_veclift_block.cpp`](../runtime/src/jit_veclift_block.cpp), [`jit_helpers.cpp`](../runtime/src/jit_helpers.cpp) | The JIT: lowers StanLIR-Core to veclift IR (scalar ops, vector loops, 64-lane block loops) and holds the helpers that generated code calls. |
+| [`libs/veclift/`](../libs/veclift/README.md) | SSA IR, optimizer, register allocator, and the ARM64, x86-64 and WebAssembly code generators. |
 | [`runtime/stdlib/`](../runtime/stdlib/README.md) | Stan-authored stdlib functions (`.stanfunctions`), `@vjp` pullbacks, and generated MIR/kernel tables. |
 | [`runtime/kernels/`](../runtime/kernels/), [`runtime/src/dense_blas.cpp`](../runtime/src/dense_blas.cpp) | Precompiled C++ kernels (`densities.cpp`, `elementwise.cpp`, `constrain.cpp`, `matrix_fns.cpp` and its `matrix_*.cpp` pieces, `library_fns.cpp` and its `library_*.cpp` pieces, `probability_fns.cpp`, `ode.cpp`, etc.) and Accelerate BLAS/LAPACK dispatch. |
 | [`runtime/src/reduce_sum.cpp`](../runtime/src/reduce_sum.cpp), [`stanlir_parfor.cpp`](../runtime/src/stanlir_parfor.cpp), [`row_kernel.cpp`](../runtime/src/row_kernel.cpp), [`whiten.cpp`](../runtime/src/whiten.cpp) | Deterministic within-chain parallelism (`reduce_sum`, `ParFor`, row-separable kernels) and Laplace whitening. |
@@ -461,7 +461,7 @@ sign bit of a NaN that arithmetic produces. To check a change, run
 
 The switches below are developer switches: they work only in builds with
 `-DSTANLI_DEBUG_SWITCHES=ON`. The code that reads them is in
-`runtime/src/jit_microjit*.cpp`.
+`runtime/src/jit_veclift*.cpp`.
 
 - `STANLI_CPP_JIT_TARGET=avx2|sse41|sse2` picks the x86-64 tier (default:
   the best tier that the CPU has). It has no effect on other CPUs.
@@ -471,19 +471,19 @@ The switches below are developer switches: they work only in builds with
   prints the counts when the code is freed.
 - `STANLI_CPP_JIT_LIST=1` lists every op and marks the ones that the JIT
   lowers natively.
-- `STANLI_CPP_JIT_DUMP_IR=1` prints the microjit IR as the JIT builds it.
-  `STANLI_CPP_JIT_DUMP_OPT=1` prints it after microjit's optimizer, with the
+- `STANLI_CPP_JIT_DUMP_IR=1` prints the veclift IR as the JIT builds it.
+  `STANLI_CPP_JIT_DUMP_OPT=1` prints it after veclift's optimizer, with the
   memory tags, the hoisted loads and the cells that loops keep in registers.
 - `STANLI_CPP_JIT_DUMP_CODE=<path>` writes the machine code of entry n to
   `<path>.<n>` (for `llvm-objdump -D -b binary`). It also prints the address
   where each entry runs, so that you can place `perf` samples.
-- `STANLI_CPP_JIT_NO_HOIST=1` turns off microjit's hoisting of loads that do
+- `STANLI_CPP_JIT_NO_HOIST=1` turns off veclift's hoisting of loads that do
   not change inside a loop.
-- `STANLI_CPP_JIT_NO_PROMOTE=1` turns off microjit's promotion of memory
+- `STANLI_CPP_JIT_NO_PROMOTE=1` turns off veclift's promotion of memory
   words to registers across loops. Promotion runs on AArch64 only, and
   `STANLI_CPP_JIT_PROMOTE=1` turns it on for x86-64 too.
 - `STANLI_CPP_JIT_LOOP_ALIGN=<n>` starts each hot loop header at a multiple
-  of n bytes (0: no padding; default: microjit's choice for the target).
+  of n bytes (0: no padding; default: veclift's choice for the target).
 - `STANLI_CPP_JIT_TIMES=1` prints the IR size of each entry and the time
   that each compile phase takes.
 - `STANLI_CPP_JIT_NO_BLOCK=1` keeps loops that could become block loops as
@@ -519,9 +519,9 @@ column-name checks.
 ### JIT, WASM, and hygiene gates
 
 ```sh
-# The JIT against the interpreter, and microjit's own tests
+# The JIT against the interpreter, and veclift's own tests
 ctest --test-dir build-rel -R 'test_stanli_jit|test_jit_bits'
-ctest --test-dir build-rel -L microjit
+ctest --test-dir build-rel -L veclift
 
 # Browser WASM JIT parity (interp, SIMD128, scalar, CSP fallback, async compile)
 node tests/test_wasm_jit_parity.cjs

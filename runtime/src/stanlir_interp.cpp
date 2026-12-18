@@ -13,7 +13,7 @@
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_profile.hpp>
 #include <stanli/block_math.hpp>
-#include "jit_microjit.hpp"
+#include "jit_veclift.hpp"
 #include "stanlir_block_prog.hpp"
 #include "stanlir_vm_vec.hpp"
 
@@ -3424,7 +3424,7 @@ uint64_t interp_block_runs() { return g_block_runs.load(); }
 // a caller that binds other data with set_data may change it in place
 // between runs, so its Args copy it on every run.
 //
-// The JIT (jit_microjit.hpp) applies the same rule to values of two or
+// The JIT (jit_veclift.hpp) applies the same rule to values of two or
 // more elements and reads them from the pool or the data
 // on every run; these slots hold them for readers outside generated code.
 struct InterpRunner::Prefill {

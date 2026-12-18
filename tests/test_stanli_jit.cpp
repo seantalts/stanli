@@ -1,10 +1,10 @@
-// The JIT (runtime/src/jit_microjit.hpp) through JitRunner, on modules that
+// The JIT (runtime/src/jit_veclift.hpp) through JitRunner, on modules that
 // the Builder makes: what the process and the build can run, one compiled
 // module on many threads at once, fork(), modules with many ops or many
 // loop-carried values, tapes that grow while generated code runs, and the
 // bits of pow's pullback at the edges of its range. Every case compares
 // the JIT with the interpreter bit for bit (NaNs by class: see "Known
-// differences" in jit_microjit.hpp) and checks that the code ran natively.
+// differences" in jit_veclift.hpp) and checks that the code ran natively.
 // test_stanlir and test_stanlir_lower cover the ops one by one.
 #include "expect.hpp"
 

@@ -1,7 +1,7 @@
 // The value and pullback of StanLIR's scalar Unary, Binary and contracted
 // Fma ops, as the interpreter runs them (stanlir_interp.cpp) and as the
 // emitted library kernels (runtime/stdlib) run them, so that both give the
-// same bits. The JIT (jit_microjit.hpp) implements the same rules.
+// same bits. The JIT (jit_veclift.hpp) implements the same rules.
 #ifndef STANLI_STANLIR_SEMANTICS_HPP
 #define STANLI_STANLIR_SEMANTICS_HPP
 

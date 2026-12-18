@@ -312,10 +312,10 @@ if(EMSCRIPTEN AND STANLI_WASM_SIDE)
   add_compile_definitions(SUNDIALS_STATIC_DEFINE)
 endif()
 
-# The native JIT (runtime/src/jit_microjit*.cpp over libs/microjit): plain
+# The native JIT (runtime/src/jit_veclift*.cpp over libs/veclift): plain
 # C++17 that generates ARM64 or x86-64 machine code, with no toolchain beyond
 # the C++ compiler. It defaults to ON for the hosts whose executable memory
-# libs/microjit/src/exec.cpp can map (macOS and Linux on ARM64 or x86-64,
+# libs/veclift/src/exec.cpp can map (macOS and Linux on ARM64 or x86-64,
 # Windows on x86-64) and to OFF elsewhere, where the interpreter runs every
 # program. The browser builds always have the WebAssembly backend instead
 # (STANLI_HAS_WASM_JIT below). At run time STANLI_DISABLE_JIT=1 turns it off.
@@ -329,7 +329,7 @@ else()
   if(NOT _stanli_jit_archs)
     set(_stanli_jit_archs ${CMAKE_SYSTEM_PROCESSOR})
   endif()
-  # As libs/microjit/src/exec.cpp: executable memory on macOS, Linux
+  # As libs/veclift/src/exec.cpp: executable memory on macOS, Linux
   # (with Android) and Windows only.
   set(_stanli_jit_possible ON)
   if(WIN32)
@@ -528,13 +528,13 @@ set(STANLI_IR_SOURCES
   runtime/src/stanlir_stage.cpp
   runtime/src/stanlir_jit_runner.cpp
   runtime/src/stanlir_profile.cpp)
-# The JIT (runtime/src/jit_microjit.hpp): a StanLIR frontend in plain C++17
-# over libs/microjit. Natively (STANLI_ENABLE_JIT) it generates ARM64 or
-# x86-64 code; the Emscripten builds always have it, and there microjit
+# The JIT (runtime/src/jit_veclift.hpp): a StanLIR frontend in plain C++17
+# over libs/veclift. Natively (STANLI_ENABLE_JIT) it generates ARM64 or
+# x86-64 code; the Emscripten builds always have it, and there veclift
 # emits a WebAssembly module (SIMD128) that the browser compiles.
 if(STANLI_ENABLE_JIT OR EMSCRIPTEN)
-  list(APPEND STANLI_IR_SOURCES runtime/src/jit_microjit.cpp
-       runtime/src/jit_microjit_ops.cpp runtime/src/jit_microjit_vec.cpp runtime/src/jit_microjit_block.cpp
+  list(APPEND STANLI_IR_SOURCES runtime/src/jit_veclift.cpp
+       runtime/src/jit_veclift_ops.cpp runtime/src/jit_veclift_vec.cpp runtime/src/jit_veclift_block.cpp
        runtime/src/jit_helpers.cpp)
 endif()
 if(MSVC)
@@ -558,10 +558,10 @@ if(EMSCRIPTEN)
   set_property(SOURCE
     runtime/src/stanlir_ad.cpp
     runtime/src/unity_stanlir_passes.cpp
-    runtime/src/jit_microjit.cpp
-    runtime/src/jit_microjit_ops.cpp
-    runtime/src/jit_microjit_vec.cpp
-    runtime/src/jit_microjit_block.cpp
+    runtime/src/jit_veclift.cpp
+    runtime/src/jit_veclift_ops.cpp
+    runtime/src/jit_veclift_vec.cpp
+    runtime/src/jit_veclift_block.cpp
     runtime/src/stanlir_interp.cpp
     runtime/src/unity_stanlir_build.cpp
     runtime/src/unity_stanlir_core.cpp
@@ -585,12 +585,12 @@ target_link_libraries(stanli_ir_objects PRIVATE stanmath)
 # masked-FP-exception environment; clang already defaults to -fno-trapping-math.
 target_compile_options(stanli_ir_objects PRIVATE -fno-trapping-math)
 if(STANLI_ENABLE_JIT)
-  # microjit is defined further down (libs/microjit); every library built
+  # veclift is defined further down (libs/veclift); every library built
   # from these objects links it as well.
-  target_link_libraries(stanli_ir_objects PRIVATE microjit)
+  target_link_libraries(stanli_ir_objects PRIVATE veclift)
   target_compile_definitions(stanli_ir_objects PRIVATE STANLI_HAS_JIT=1)
 elseif(EMSCRIPTEN)
-  target_link_libraries(stanli_ir_objects PRIVATE microjit)
+  target_link_libraries(stanli_ir_objects PRIVATE veclift)
   target_compile_definitions(stanli_ir_objects PRIVATE STANLI_HAS_WASM_JIT=1)
 endif()
 if(NOT EMSCRIPTEN)
@@ -606,7 +606,7 @@ add_library(stanli_ir STATIC
 target_include_directories(stanli_ir PUBLIC runtime/include)
 target_link_libraries(stanli_ir PUBLIC stanmath)
 if(STANLI_ENABLE_JIT OR EMSCRIPTEN)
-  target_link_libraries(stanli_ir PRIVATE microjit)
+  target_link_libraries(stanli_ir PRIVATE veclift)
 endif()
 if(NOT EMSCRIPTEN)
   target_link_libraries(stanli_ir PUBLIC Threads::Threads)
@@ -681,7 +681,7 @@ elseif(UNIX)
     -static-libstdc++ -static-libgcc)
 endif()
 if(STANLI_ENABLE_JIT)
-  target_link_libraries(stanli_shared PRIVATE microjit)
+  target_link_libraries(stanli_shared PRIVATE veclift)
 endif()
 
 # In-process stanc3: link the OCaml-compiled embed object
@@ -791,7 +791,7 @@ target_link_libraries(stanli PUBLIC stanmath sundials)
 if(STANLI_ENABLE_JIT OR EMSCRIPTEN)
   # PRIVATE: consumers get the archive on their link line (CMake carries a
   # static library's private links as link-only), but not its include path.
-  target_link_libraries(stanli PRIVATE microjit)
+  target_link_libraries(stanli PRIVATE veclift)
 endif()
 if(NOT EMSCRIPTEN)
   # ${CMAKE_DL_LIBS}: the embedded OCaml runtime uses dlopen. Not under
@@ -836,7 +836,7 @@ if(STANLI_SHARED_TEST_RUNTIME AND NOT STANLI_SANITIZE AND
                         -Wl,-undefined,dynamic_lookup)
   endif()
   if(STANLI_ENABLE_JIT)
-    target_link_libraries(stanli_test_runtime PRIVATE microjit)
+    target_link_libraries(stanli_test_runtime PRIVATE veclift)
   endif()
   set(STANLI_TEST_RUNTIME_TARGET stanli_test_runtime)
 endif()
@@ -845,16 +845,16 @@ endif()
 # entry point (no embedded stanc; stanc.js supplies the MIR in JS). One
 # .js + .wasm pair, MODULARIZE'd so web pages and Node both load it.
 if(EMSCRIPTEN)
-  # microjit, library only: the JIT's frontend emits WebAssembly modules
-  # with it (microjit::compile_wasm). Its tests run in the native build.
-  set(MICROJIT_TESTS OFF CACHE BOOL "" FORCE)
-  add_subdirectory(libs/microjit)
+  # veclift, library only (its default under add_subdirectory): the JIT's
+  # frontend emits WebAssembly modules with it (veclift::compile_wasm). Its
+  # tests run in the native build.
+  add_subdirectory(libs/veclift)
   # -Oz, as the JIT's frontend above: it runs once per program, not in the
   # gradient loop (the helpers in jit_helpers.cpp do).
-  target_compile_options(microjit PRIVATE -fwasm-exceptions -Oz)
+  target_compile_options(veclift PRIVATE -fwasm-exceptions -Oz)
   # Relocatable only in the webR side module, like the rest of the tree.
   if(NOT STANLI_WASM_SIDE)
-    set_target_properties(microjit PROPERTIES POSITION_INDEPENDENT_CODE OFF)
+    set_target_properties(veclift PROPERTIES POSITION_INDEPENDENT_CODE OFF)
   endif()
   # The C API surface the wasm artifacts export: without an explicit list
   # wasm-ld garbage-collects the capi functions, which nothing inside the
@@ -925,9 +925,15 @@ endif()
 if(NOT EMSCRIPTEN)
 enable_testing()
 
-# microjit: a standalone SSA JIT core (libs/microjit) with its own unit
-# tests and differential fuzzer. The JIT (STANLI_ENABLE_JIT) links it.
-add_subdirectory(libs/microjit)
+# veclift: a standalone SSA JIT core (libs/veclift, vendored from its own
+# repository; see libs/veclift/UPSTREAM.md) with its own unit tests,
+# differential fuzzer, compile-time benchmark and example. The JIT
+# (STANLI_ENABLE_JIT) links it. Under add_subdirectory these default off,
+# so turn them on here: they are part of stanli's ctest.
+set(VECLIFT_BUILD_TESTS ON CACHE BOOL "" FORCE)
+set(VECLIFT_BUILD_BENCHMARKS ON CACHE BOOL "" FORCE)
+set(VECLIFT_BUILD_EXAMPLES ON CACHE BOOL "" FORCE)
+add_subdirectory(libs/veclift)
 
 # Runtime and lowering tests consume portable MIR, but the generated bytes are
 # not source. Build them once from the checked-in Stan models with

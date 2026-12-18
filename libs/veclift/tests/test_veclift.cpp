@@ -1,0 +1,2896 @@
+// Unit tests: every op on edge-case inputs (NaN, -0.0, infinities,
+// subnormals, integer wrap, signed/unsigned compares), addressing modes,
+// allocas, calls with stack arguments, values live across calls, high
+// register pressure, nested loops, large frames, Win64 unwind data, fork
+// reinstall, and the IR verifier and printer. Each case runs in the
+// interpreter and natively on every runnable target (optimizer off, on,
+// and under register-allocation stress); W = 4 runs natively on AVX2
+// machines and W = 8 in the interpreter only.
+#ifndef _WIN32
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+#include <algorithm>
+#include <cfenv>
+#include <functional>
+
+#include "../src/regalloc.hpp"
+#include "fuzz_gen.hpp"
+#include "wasm_node.hpp"
+
+using namespace vlt;
+
+namespace {
+
+int g_fail = 0, g_cases = 0, g_runs = 0;
+std::vector<std::string> g_targets;
+
+const uint64_t kSpecialF[] = {
+    0x0000000000000000ull,  // +0
+    0x8000000000000000ull,  // -0
+    0x3FF0000000000000ull,  // 1
+    0xBFF0000000000000ull,  // -1
+    0x3FE0000000000000ull,  // 0.5
+    0xBFE0000000000000ull,  // -0.5
+    0x3FF8000000000000ull,  // 1.5
+    0x4004000000000000ull,  // 2.5
+    0xC004000000000000ull,  // -2.5
+    0x7FF0000000000000ull,  // +inf
+    0xFFF0000000000000ull,  // -inf
+    0x7FF8000000000000ull,  // NaN
+    0x0000000000000001ull,  // min subnormal
+    0x800FFFFFFFFFFFFFull,  // -max subnormal
+    0x7FEFFFFFFFFFFFFFull,  // max
+    0x43E0000000000000ull,  // 2^63
+    0xC3E0000000000000ull,  // -2^63
+    0x41E0000000000000ull,  // 2^31
+    0xC1E0000000200000ull,  // -2^31 - 1
+    0x41DFFFFFFFC00000ull,  // 2^31 - 1
+    0x4330000000000001ull,  // 2^52 + 1
+    0x3FDFFFFFFFFFFFFFull,  // 0.49999999999999994
+    0x400921FB54442D18ull,  // pi
+    0xC1D0000000000000ull,  // -2^30
+};
+const uint64_t kSpecialI[] = {
+    0,
+    1,
+    2,
+    3,
+    7,
+    31,
+    32,
+    63,
+    64,
+    0xFFFFFFFFull,
+    0x7FFFFFFFull,
+    0x80000000ull,
+    0xFFFFFFFF80000000ull,
+    0x8000000000000000ull,
+    0x7FFFFFFFFFFFFFFFull,
+    0xFFFFFFFFFFFFFFFFull,
+    0xFFFFFFFFFFFFFFFEull,
+    0x123456789ABCDEF0ull,
+    0xFEDCBA9876543210ull,
+    100,
+    0xFFFFFFFFFFFFFF9Cull,
+};
+constexpr int kNF = sizeof(kSpecialF) / 8, kNI = sizeof(kSpecialI) / 8;
+
+// in: [0, 64) f64 specials, [64, 128) ints. out: 256 words; [0, 128)
+// hold f64 results (compared modulo NaN payload), [128, 256) integers.
+Buffers make_buffers() {
+  Buffers b;
+  b.in.resize(128);
+  for (int i = 0; i < 64; ++i) b.in[(size_t)i] = kSpecialF[i % kNF];
+  for (int i = 0; i < 64; ++i) b.in[64 + (size_t)i] = kSpecialI[i % kNI];
+  b.out.assign(256, 0x5A5A5A5A5A5A5A5Aull);
+  b.out_is_f64.assign(256, 0);
+  for (int i = 0; i < 128; ++i) b.out_is_f64[(size_t)i] = 1;
+  return b;
+}
+
+void check_sig(const std::string& what, const BuildFn& body, const Sig& sig,
+               int lanes, const std::vector<uint64_t>& extra = {}) {
+  ++g_cases;
+  const int bad =
+      differential(body, sig, lanes, make_buffers(), helper_thunks(), what,
+                   &g_runs, &g_targets, extra);
+  if (bad) ++g_fail;
+}
+void check_ms(const std::string& what, const BuildFn& body,
+              Type ret = Type::Void, int lanes = 2) {
+  check_sig(what, body, Sig{ret, {Type::I64, Type::I64}}, lanes);
+}
+void check(const std::string& what, const std::function<void(Builder&)>& body,
+           Type ret = Type::Void, int lanes = 2) {
+  check_ms(what, [&](Builder& b, bool) { body(b); }, ret, lanes);
+}
+void expect(bool ok, const std::string& what) {
+  ++g_cases;
+  if (!ok) {
+    std::printf("FAIL: %s\n", what.c_str());
+    ++g_fail;
+  }
+}
+
+// Operand i (0..63) of type t from the input buffer.
+Value ld(Builder& b, Type t, int i) {
+  Value in = b.arg(0);
+  switch (t) {
+    case Type::F64:
+      return b.load(t, in, 8 * (i % 64));
+    case Type::I32:
+    case Type::I64:
+      return b.load(t, in, 8 * (64 + i % 64));
+    case Type::F64V:
+      return b.load(t, in, 8 * (i % (65 - b.lanes())));
+    default:
+      return b.load(Type::I64V, in, 8 * (64 + i % (65 - b.lanes())));
+  }
+}
+// Stores v to the output slot for result number o (f64 words in the f64
+// half, everything else in the integer half; vectors take W words).
+void st(Builder& b, Value v, int o) {
+  Value out = b.arg(1);
+  const Type t = b.type(v);
+  const int W = b.lanes();
+  switch (t) {
+    case Type::F64:
+      b.store(v, out, 8 * (o % 128));
+      break;
+    case Type::I32:
+    case Type::I64:
+      b.store(v, out, 8 * (128 + o % 128));
+      break;
+    case Type::F64V:
+      b.store(v, out, 8 * (o * W % 128));
+      break;
+    case Type::MV:
+      b.store(b.bitcast(v, Type::I64V), out, 8 * (128 + o * W % 128));
+      break;
+    default:
+      b.store(v, out, 8 * (128 + o * W % 128));
+      break;
+  }
+}
+int slots(Type t, int W) { return is_vector(t) ? 128 / W : 120; }
+
+// Runs op over every (i, j) pair of n specials, a program per chunk.
+void pairs(const std::string& name, Type t, Type rt, int n, int W,
+           const std::function<Value(Builder&, Value, Value)>& op) {
+  std::vector<std::pair<int, int>> ps;
+  for (int i = 0; i < n; ++i)
+    for (int j = 0; j < n; ++j) ps.push_back({i, j});
+  const size_t per = (size_t)slots(rt, W);
+  for (size_t s = 0; s < ps.size(); s += per)
+    check(
+        name + " " + type_name(t) + " W=" + std::to_string(W) + " #" +
+            std::to_string(s / per),
+        [&](Builder& b) {
+          int o = 0;
+          for (size_t k = s; k < std::min(ps.size(), s + per); ++k)
+            st(b, op(b, ld(b, t, ps[k].first), ld(b, t, ps[k].second)), o++);
+          b.ret();
+        },
+        Type::Void, W);
+}
+void unary(const std::string& name, Type t, int n, int W,
+           const std::function<Value(Builder&, Value, int)>& op) {
+  check(
+      name + " " + type_name(t) + " W=" + std::to_string(W),
+      [&](Builder& b) {
+        for (int i = 0; i < std::min(n, slots(t, W)); ++i)
+          st(b, op(b, ld(b, t, i), i), i);
+        b.ret();
+      },
+      Type::Void, W);
+}
+
+Value binop(Builder& b, Op op, Value x, Value y) {
+  switch (op) {
+    case Op::Add:
+      return b.add(x, y);
+    case Op::Sub:
+      return b.sub(x, y);
+    case Op::Mul:
+      return b.mul(x, y);
+    case Op::Div:
+      return b.div(x, y);
+    case Op::And:
+      return b.band(x, y);
+    case Op::Or:
+      return b.bor(x, y);
+    case Op::Xor:
+      return b.bxor(x, y);
+    case Op::Shl:
+      return b.shl(x, y);
+    case Op::Lshr:
+      return b.lshr(x, y);
+    default:
+      return b.ashr(x, y);
+  }
+}
+
+void test_arith() {
+  for (Op op : {Op::Add, Op::Sub, Op::Mul, Op::Div})
+    for (int W : {2, 4, 8}) {
+      if (W == 2)
+        pairs(
+            op_name(op), Type::F64, Type::F64, kNF, 2,
+            [op](Builder& b, Value x, Value y) { return binop(b, op, x, y); });
+      pairs(op_name(op), Type::F64V, Type::F64V, 24, W,
+            [op](Builder& b, Value x, Value y) { return binop(b, op, x, y); });
+    }
+  for (Op op : {Op::Add, Op::Sub, Op::Mul, Op::Div, Op::And, Op::Or, Op::Xor,
+                Op::Shl, Op::Lshr, Op::Ashr})
+    for (Type t : {Type::I32, Type::I64})
+      pairs(op_name(op), t, t, kNI, 2,
+            [op](Builder& b, Value x, Value y) { return binop(b, op, x, y); });
+  for (Op op : {Op::Add, Op::Sub, Op::And, Op::Or, Op::Xor})
+    for (int W : {2, 4, 8})
+      pairs(op_name(op), Type::I64V, Type::I64V, 16, W,
+            [op](Builder& b, Value x, Value y) { return binop(b, op, x, y); });
+  // i64v shifts by constant counts (masked to 6 bits).
+  for (int W : {2, 4, 8})
+    for (Op op : {Op::Shl, Op::Lshr})
+      unary(std::string(op_name(op)) + " const", Type::I64V, 18, W,
+            [op](Builder& b, Value x, int i) {
+              const int64_t counts[] = {0, 1, 7, 31, 32, 63, 64, 65, -1};
+              return binop(b, op, x, b.ci64(counts[i % 9]));
+            });
+  // Mask logic.
+  for (int W : {2, 4})
+    for (Op op : {Op::And, Op::Or, Op::Xor})
+      pairs(std::string(op_name(op)) + " mv", Type::F64V, Type::MV, 6, W,
+            [op](Builder& b, Value x, Value y) {
+              return binop(b, op, b.cmp(Cond::Lt, x, y),
+                           b.cmp(Cond::Uno, x, y));
+            });
+}
+
+void test_unary() {
+  for (Op op : {Op::Neg, Op::Abs, Op::Sqrt, Op::Floor, Op::Ceil, Op::Trunc,
+                Op::Round, Op::RoundEven})
+    for (Type t : {Type::F64, Type::F64V})
+      for (int W : {2, 4, 8}) {
+        if (t == Type::F64 && W != 2) continue;
+        auto f = [op](Builder& b, Value x) {
+          switch (op) {
+            case Op::Neg:
+              return b.neg(x);
+            case Op::Abs:
+              return b.abs(x);
+            case Op::Sqrt:
+              return b.sqrt(x);
+            case Op::Floor:
+              return b.floor(x);
+            case Op::Ceil:
+              return b.ceil(x);
+            case Op::Trunc:
+              return b.trunc(x);
+            case Op::Round:
+              return b.round(x);
+            default:
+              return b.round_even(x);
+          }
+        };
+        unary(op_name(op), t, 64, W,
+              [&](Builder& b, Value x, int) { return f(b, x); });
+        // Rounding near the halfway points and at large magnitudes.
+        check(
+            std::string(op_name(op)) + " grid " + type_name(t) +
+                " W=" + std::to_string(W),
+            [&](Builder& b) {
+              int o = 0;
+              for (int k = -24; k <= 24 && o < slots(t, W); ++k)
+                for (double d :
+                     {0.0, 0.25, 0.4999999999999999, 0.5, 0.5000000000000001}) {
+                  if (o >= slots(t, W)) break;
+                  const double big = k % 7 == 0 ? 4503599627370496.0 : 0.0;
+                  // Added at run time so that the optimizer cannot fold it.
+                  Value x = b.add(
+                      b.cf64(k * 0.5 + (k < 0 ? -d : d) + (k < 0 ? -big : big)),
+                      ld(b, Type::F64, 0));
+                  if (t == Type::F64V) x = b.splat(x);
+                  st(b, f(b, x), o++);
+                }
+              b.ret();
+            },
+            Type::Void, W);
+      }
+  for (Type t : {Type::I32, Type::I64})
+    unary("neg", t, kNI, 2, [](Builder& b, Value x, int) { return b.neg(x); });
+}
+
+void test_fma() {
+  for (int k = 0; k < 4; ++k)
+    for (Type t : {Type::F64, Type::F64V})
+      for (int W : {2, 4, 8}) {
+        if (t == Type::F64 && W != 2) continue;
+        check(
+            std::string("fma ") + std::to_string(k) + " " + type_name(t) +
+                " W=" + std::to_string(W),
+            [&](Builder& b) {
+              // Seeded here: bodies run again for the Win64 variant.
+              Rng r(77 + (uint64_t)k);
+              const int n = std::min(slots(t, W), 64);
+              for (int i = 0; i < n; ++i) {
+                // Signed zeros and exact cancellation separate a fused
+                // negation from a negated result.
+                const int x = (int)r.below(kNF), y = (int)r.below(kNF),
+                          z = (int)r.below(kNF);
+                Value a = ld(b, t, x), c = ld(b, t, z);
+                Value bb = i % 5 == 0 ? b.neg(a) : ld(b, t, y);
+                if (i % 7 == 0) c = b.mul(a, bb);
+                st(b, b.fma(a, bb, c, (FmaKind)k), i);
+              }
+              b.ret();
+            },
+            Type::Void, W);
+      }
+}
+
+void test_cmp_select() {
+  for (int c = 0; c < 10; ++c)
+    for (Type t : {Type::I32, Type::I64})
+      pairs(std::string("cmp ") + cond_name((Cond)c), t, Type::I32, kNI, 2,
+            [c](Builder& b, Value x, Value y) { return b.cmp((Cond)c, x, y); });
+  const Cond fc[] = {Cond::Eq, Cond::Ne, Cond::Lt,  Cond::Le,
+                     Cond::Gt, Cond::Ge, Cond::Ord, Cond::Uno};
+  for (Cond c : fc) {
+    pairs(std::string("cmp ") + cond_name(c), Type::F64, Type::I32, kNF, 2,
+          [c](Builder& b, Value x, Value y) { return b.cmp(c, x, y); });
+    for (int W : {2, 4, 8})
+      pairs(std::string("cmp ") + cond_name(c), Type::F64V, Type::MV, 24, W,
+            [c](Builder& b, Value x, Value y) { return b.cmp(c, x, y); });
+    // A compare that feeds a branch.
+    check(std::string("cmp branch ") + cond_name(c), [&](Builder& b) {
+      for (int i = 0; i < 12; ++i) {
+        Value x = ld(b, Type::F64, i), y = ld(b, Type::F64, (i * 5 + 3) % kNF);
+        Block t = b.block(), f = b.block(), j = b.block({Type::I64});
+        b.br_cond(b.cmp(c, x, y), t, {}, f, {});
+        b.set_block(t);
+        b.br(j, {b.ci64(1000 + i)});
+        b.set_block(f);
+        b.br(j, {b.ci64(-i)});
+        b.set_block(j);
+        st(b, b.param(j, 0), i);
+      }
+      b.ret();
+    });
+  }
+  for (Type t :
+       {Type::I32, Type::I64, Type::F64, Type::F64V, Type::I64V, Type::MV})
+    for (int W : {2, 4}) {
+      if (!is_vector(t) && W != 2) continue;
+      check(
+          std::string("select ") + type_name(t) + " W=" + std::to_string(W),
+          [&](Builder& b) {
+            const Type src = t == Type::MV ? Type::F64V : t;
+            for (int i = 0; i < 12; ++i) {
+              Value x = ld(b, src, i), y = ld(b, src, i + 5);
+              if (t == Type::MV) {
+                x = b.cmp(Cond::Lt, x, y);
+                y = b.cmp(Cond::Ord, y, y);
+              }
+              Value c = b.cmp(Cond::Ult, ld(b, Type::I32, i),
+                              ld(b, Type::I32, i + 3));
+              st(b, b.select(c, x, y), i);
+              st(b, b.select(c, x, x), 12 + i);
+            }
+            b.ret();
+          },
+          Type::Void, W);
+    }
+  for (Type t : {Type::F64V, Type::I64V, Type::MV})
+    for (int W : {2, 4, 8})
+      check(
+          std::string("vselect ") + type_name(t) + " W=" + std::to_string(W),
+          [&](Builder& b) {
+            for (int i = 0; i < slots(t, W); ++i) {
+              const Type src = t == Type::MV ? Type::F64V : t;
+              Value m = b.cmp(i % 2 ? Cond::Lt : Cond::Ne, ld(b, Type::F64V, i),
+                              ld(b, Type::F64V, i + 7));
+              Value x = ld(b, src, i + 1), y = ld(b, src, i + 2);
+              if (t == Type::MV) {
+                x = b.cmp(Cond::Gt, x, y);
+                y = b.cmp(Cond::Uno, y, y);
+              }
+              st(b, b.vselect(m, x, y), i);
+            }
+            b.ret();
+          },
+          Type::Void, W);
+}
+
+void test_conversions() {
+  using U = std::function<Value(Builder&, Value, int)>;
+  unary("f64_to_i32", Type::F64, 64, 2,
+        U([](Builder& b, Value x, int) { return b.f64_to_i32(x); }));
+  unary("f64_to_i64", Type::F64, 64, 2,
+        U([](Builder& b, Value x, int) { return b.f64_to_i64(x); }));
+  unary("i32_to_f64", Type::I32, kNI, 2,
+        U([](Builder& b, Value x, int) { return b.i32_to_f64(x); }));
+  unary("i64_to_f64", Type::I64, kNI, 2,
+        U([](Builder& b, Value x, int) { return b.i64_to_f64(x); }));
+  unary("sext", Type::I32, kNI, 2,
+        U([](Builder& b, Value x, int) { return b.sext(x); }));
+  unary("zext", Type::I32, kNI, 2,
+        U([](Builder& b, Value x, int) { return b.zext(x); }));
+  unary("narrow", Type::I64, kNI, 2,
+        U([](Builder& b, Value x, int) { return b.narrow(x); }));
+  unary("bitcast f64>i64", Type::F64, 64, 2, U([](Builder& b, Value x, int) {
+          return b.bitcast(b.select(b.cmp(Cond::Ord, x, x), x, b.cf64(0)),
+                           Type::I64);
+        }));
+  unary("bitcast i64>f64", Type::I64, kNI, 2,
+        U([](Builder& b, Value x, int) { return b.bitcast(x, Type::F64); }));
+  for (int W : {2, 4, 8}) {
+    unary("bitcast i64v>f64v", Type::I64V, 16, W,
+          U([](Builder& b, Value x, int) {
+            return b.bitcast(b.bitcast(x, Type::F64V), Type::I64V);
+          }));
+    unary("bitcast mv>i64v", Type::F64V, 16, W, U([](Builder& b, Value x, int) {
+            return b.bitcast(b.cmp(Cond::Lt, x, b.splat(b.cf64(1.0))),
+                             Type::I64V);
+          }));
+  }
+  check("f64_to_int limits", [](Builder& b) {
+    int o = 0;
+    for (double d : {2147483647.0, 2147483647.5, 2147483648.0, -2147483648.0,
+                     -2147483648.5, -2147483649.0, 9223372036854774784.0,
+                     9223372036854775808.0, -9223372036854775808.0,
+                     -9223372036854777856.0, -0.0, 0.99999, -0.99999}) {
+      st(b, b.f64_to_i32(b.cf64(d)), o++);
+      st(b, b.f64_to_i64(b.cf64(d)), o++);
+      st(b, b.f64_to_i32(b.add(b.cf64(d), ld(b, Type::F64, 0))),
+         o++);  // not folded
+      st(b, b.f64_to_i64(b.add(b.cf64(d), ld(b, Type::F64, 0))), o++);
+    }
+    b.ret();
+  });
+}
+
+void test_lanes() {
+  for (int W : {2, 4, 8}) {
+    const std::string w = " W=" + std::to_string(W);
+    check(
+        "splat/extract/insert" + w,
+        [W](Builder& b) {
+          int o = 0;
+          for (int i = 0; i < 3; ++i) {
+            Value f = ld(b, Type::F64, i * 9), n = ld(b, Type::I64, i * 4);
+            st(b, b.splat(f), o++);
+            st(b, b.splat(n), o++);
+            Value v = ld(b, Type::F64V, i * 5), u = ld(b, Type::I64V, i * 3);
+            for (int k = 0; k < W; ++k) {
+              st(b, b.extract(v, k), 64 + o);
+              st(b, b.extract(u, k), 64 + o);
+              st(b, b.insert(v, f, k), o++);
+              st(b, b.insert(u, n, k), o++);
+            }
+          }
+          b.ret();
+        },
+        Type::Void, W);
+    check(
+        "hadd" + w,
+        [](Builder& b) {
+          for (int i = 0; i < 40; ++i) st(b, b.hadd(ld(b, Type::F64V, i)), i);
+          b.ret();
+        },
+        Type::Void, W);
+    check(
+        "any/all" + w,
+        [](Builder& b) {
+          for (int i = 0; i < 40; ++i) {
+            Value m = b.cmp(i % 3 ? Cond::Lt : Cond::Ord, ld(b, Type::F64V, i),
+                            ld(b, Type::F64V, i + 1));
+            st(b, b.any(m), 2 * i);
+            st(b, b.all(m), 2 * i + 1);
+          }
+          Value one = b.add(b.splat(b.cf64(1.0)), ld(b, Type::F64V, 0));
+          st(b, b.all(b.cmp(Cond::Eq, one, one)), 100);
+          st(b, b.any(b.cmp(Cond::Uno, one, one)), 101);
+          b.ret();
+        },
+        Type::Void, W);
+  }
+}
+
+void test_memory() {
+  check("addressing", [](Builder& b) {
+    Value in = b.arg(0), out = b.arg(1);
+    int o = 0;
+    // [base + disp]: zero, small, negative, large (disp32).
+    Value mid = b.add(in, b.ci64(512));
+    for (int32_t d : {0, 8, -8, -512, 504})
+      st(b, b.load(Type::F64, mid, d), o++);
+    Value far = b.add(in, b.ci64(-1000000));
+    st(b, b.load(Type::F64, far, 1000000 + 16), o++);
+    st(b, b.load(Type::I64, b.add(far, b.ci64(512)), 1000000), o++);
+    // i32 from the high half of a word, and an unaligned f64.
+    st(b, b.load(Type::I32, in, 8 * 64 + 4), o++);
+    st(b, b.load(Type::F64, in, 8 * 70 + 4), 70);
+    // [base + idx << s] for every scale, positive and negative indices.
+    for (int s = 0; s < 4; ++s)
+      for (int64_t idx : {0, 3, -2}) {
+        Value i = b.ci64(idx * (8 >> s));
+        st(b, b.load_idx(Type::F64, mid, i, s), o++);
+        st(b,
+           b.load_idx(Type::I64, b.add(mid, b.ci64(256)),
+                      b.add(i, b.band(ld(b, Type::I64, 0), b.ci64(0))), s),
+           o++);
+      }
+    // Stores in every form and type.
+    Value ob = b.add(out, b.ci64(8 * 200));
+    b.store(ld(b, Type::I64, 17), ob, 0);
+    b.store(ld(b, Type::I32, 18), ob, 12);
+    b.store_idx(ld(b, Type::I64, 19), ob, b.ci64(2), 3);
+    b.store_idx(ld(b, Type::I32, 20), ob, b.ci64(28), 0);
+    b.store_idx(ld(b, Type::F64, 9), b.add(out, b.ci64(8 * 90)),
+                ld(b, Type::I64, 2), 3);
+    b.store(ld(b, Type::F64V, 3), out, 8 * 100);
+    b.store_idx(ld(b, Type::I64V, 4), ob, b.ci64(4), 3);
+    b.ret();
+  });
+  for (int W : {2, 4, 8})
+    check_ms(
+        "allocas W=" + std::to_string(W),
+        [W](Builder& b, bool ms) {
+          Value p = b.alloca_(64, 16), q = b.alloca_(24, 8),
+                r = b.alloca_(4, 4);
+          b.store(ld(b, Type::F64V, 1), p, 0);
+          b.store(ld(b, Type::I64, 2), q, 8);
+          b.store(ld(b, Type::I32, 3), r, 0);
+          b.store(ld(b, Type::F64, 4), p, 8 * W);
+          // Forwarded loads, then a call (which cannot see private allocas).
+          st(b, b.load(Type::F64V, p, 0), 0);
+          st(b, b.load(Type::I64, q, 8), 1);
+          Value v = b.load(Type::I32, r, 0);
+          const Helper& h = helpers()[6];
+          b.call(ms ? h.ms : h.sysv, h.sig, {b.ci64(1)});
+          st(b, v, 2);
+          st(b, b.load(Type::F64, p, 8 * W), 3);
+          st(b, b.load_idx(Type::F64, p, b.ci64(1), 3), 4);
+          b.ret();
+        },
+        Type::Void, W);
+}
+
+Value call_h(Builder& b, bool ms, int h, const std::vector<Value>& args) {
+  const Helper& H = helpers()[(size_t)h];
+  return b.call(ms ? H.ms : H.sysv, H.sig, args);
+}
+
+void test_calls() {
+  check_ms("call mix12 (stack args)", [](Builder& b, bool ms) {
+    for (int k = 0; k < 3; ++k) {
+      std::vector<Value> a;
+      const std::vector<Type>& ts = helpers()[3].sig.args;
+      for (size_t i = 0; i < ts.size(); ++i)
+        a.push_back(ld(b, ts[i], (int)(i * 3 + (size_t)k)));
+      st(b, call_h(b, ms, 3, a), k);
+    }
+    b.ret();
+  });
+  check_ms("call d10 and i10", [](Builder& b, bool ms) {
+    std::vector<Value> d, n;
+    for (int i = 0; i < 10; ++i) {
+      d.push_back(ld(b, Type::F64, i + 2));
+      n.push_back(ld(b, Type::I32, i + 4));
+    }
+    st(b, call_h(b, ms, 4, d), 0);
+    st(b, call_h(b, ms, 5, n), 1);
+    b.ret();
+  });
+  for (int W : {2, 4})
+    check_ms(
+        "live across calls W=" + std::to_string(W),
+        [](Builder& b, bool ms) {
+          std::vector<Value> fs, is, vs;
+          for (int i = 0; i < 24; ++i) fs.push_back(ld(b, Type::F64, i));
+          for (int i = 0; i < 24; ++i) is.push_back(ld(b, Type::I64, i));
+          for (int i = 0; i < 10; ++i) vs.push_back(ld(b, Type::F64V, i));
+          Value c = call_h(b, ms, 7,
+                           {fs[3]});  // clobbers every caller-saved register
+          c = b.add(c, call_h(b, ms, 0, {fs[1], fs[2]}));
+          Value n = call_h(b, ms, 1, {is[1], is[2]});
+          for (int i = 0; i < 24; ++i) {
+            st(b, b.add(fs[(size_t)i], c), i);
+            st(b, b.add(is[(size_t)i], n), i);
+          }
+          for (int i = 0; i < 10; ++i) st(b, vs[(size_t)i], 4 + i);
+          b.ret();
+        },
+        Type::Void, W);
+  check_ms(
+      "calls in a loop",
+      [](Builder& b, bool ms) {
+        Value acc0 = ld(b, Type::F64, 2), n0 = b.ci64(0);
+        Block loop = b.block({Type::F64, Type::I64}),
+              done = b.block({Type::F64});
+        b.br(loop, {acc0, n0});
+        b.set_block(loop);
+        Value acc = b.param(loop, 0), n = b.param(loop, 1);
+        Value acc2 = call_h(b, ms, 0, {acc, b.i64_to_f64(n)});
+        call_h(b, ms, 6, {n});
+        Value n2 = b.add(n, b.ci64(1));
+        b.br_cond(b.cmp(Cond::Lt, n2, b.ci64(9)), loop, {acc2, n2}, done,
+                  {acc2});
+        b.set_block(done);
+        b.ret(b.param(done, 0));
+      },
+      Type::F64);
+  for (Type rt : {Type::I32, Type::I64, Type::F64})
+    check_ms(
+        std::string("call result ") + type_name(rt),
+        [rt](Builder& b, bool ms) {
+          Value r =
+              rt == Type::F64
+                  ? call_h(b, ms, 0, {ld(b, Type::F64, 6), ld(b, Type::F64, 2)})
+              : rt == Type::I64
+                  ? call_h(b, ms, 1, {ld(b, Type::I64, 5), ld(b, Type::I64, 9)})
+                  : call_h(b, ms, 2,
+                           {ld(b, Type::I32, 3), ld(b, Type::F64, 2),
+                            ld(b, Type::I64, 4)});
+          b.ret(r);
+        },
+        rt);
+}
+
+void test_pressure_loops() {
+  for (int W : {2, 4})
+    check(
+        "pressure W=" + std::to_string(W),
+        [](Builder& b) {
+          std::vector<Value> f, n, v;
+          for (int i = 0; i < 48; ++i)
+            f.push_back(b.mul(ld(b, Type::F64, i), ld(b, Type::F64, i + 3)));
+          for (int i = 0; i < 48; ++i)
+            n.push_back(b.mul(ld(b, Type::I64, i), ld(b, Type::I64, i + 1)));
+          for (int i = 0; i < 20; ++i)
+            v.push_back(b.add(ld(b, Type::F64V, i), ld(b, Type::F64V, i + 2)));
+          Value sf = b.cf64(0), sn = b.ci64(0), sv = b.splat(b.cf64(0));
+          for (int i = 47; i >= 0; --i) {
+            sf = b.add(sf, f[(size_t)i]);
+            sn = b.bxor(sn, n[(size_t)i]);
+          }
+          for (int i = 0; i < 20; ++i) sv = b.sub(sv, v[(size_t)i]);
+          st(b, sf, 0);
+          st(b, sn, 0);
+          st(b, sv, 1);
+          b.ret();
+        },
+        Type::Void, W);
+  // for i in 0..6: for j in 0..i: acc = fma(in[i + 2], in[j], acc); cnt += i ^
+  // j
+  check("nested loops", [](Builder& b) {
+    Block outer = b.block({Type::I64, Type::F64, Type::I64}),
+          inner = b.block({Type::I64, Type::I64, Type::F64, Type::I64}),
+          next = b.block({Type::I64, Type::F64, Type::I64}),
+          done = b.block({Type::F64, Type::I64});
+    b.br(outer, {b.ci64(0), b.cf64(0), b.ci64(0)});
+    b.set_block(outer);
+    Value i = b.param(outer, 0), acc = b.param(outer, 1),
+          cnt = b.param(outer, 2);
+    b.br(inner, {i, b.ci64(0), acc, cnt});
+    b.set_block(inner);
+    Value ii = b.param(inner, 0), j = b.param(inner, 1), a = b.param(inner, 2),
+          c = b.param(inner, 3);
+    Value x = b.load_idx(Type::F64, b.arg(0), b.add(ii, b.ci64(2)), 3);
+    Value y = b.load_idx(Type::F64, b.arg(0), j, 3);
+    Value a2 = b.fma(x, y, a);
+    Value c2 = b.add(c, b.bxor(ii, j));
+    Value j2 = b.add(j, b.ci64(1));
+    b.br_cond(b.cmp(Cond::Le, j2, ii), inner, {ii, j2, a2, c2}, next,
+              {ii, a2, c2});
+    b.set_block(next);
+    Value i2 = b.add(b.param(next, 0), b.ci64(1));
+    b.br_cond(b.cmp(Cond::Lt, i2, b.ci64(7)), outer,
+              {i2, b.param(next, 1), b.param(next, 2)}, done,
+              {b.param(next, 1), b.param(next, 2)});
+    b.set_block(done);
+    st(b, b.param(done, 0), 0);
+    st(b, b.param(done, 1), 0);
+    b.ret();
+  });
+  // Swapping block parameters (a parallel-move cycle) in a loop.
+  check("param swap cycle", [](Builder& b) {
+    Block l = b.block({Type::F64, Type::F64, Type::I64, Type::I64, Type::I64}),
+          d = b.block();
+    b.br(l, {ld(b, Type::F64, 2), ld(b, Type::F64, 6), ld(b, Type::I64, 3),
+             ld(b, Type::I64, 4), b.ci64(0)});
+    b.set_block(l);
+    Value x = b.param(l, 0), y = b.param(l, 1), p = b.param(l, 2),
+          q = b.param(l, 3), k = b.param(l, 4);
+    st(b, b.add(x, b.load(Type::F64, b.arg(1), 0)), 0);
+    st(b, b.add(p, b.load(Type::I64, b.arg(1), 8 * 128)), 0);
+    Value k2 = b.add(k, b.ci64(1));
+    b.br_cond(b.cmp(Cond::Lt, k2, b.ci64(5)), l, {y, x, q, p, k2}, d, {});
+    b.set_block(d);
+    st(b, y, 1);
+    st(b, q, 1);
+    b.ret();
+  });
+}
+
+// Loop-carried values keep their registers: each loop below runs with no
+// move on any edge that runs every trip (Code::edge_cost weighs a move
+// by how often its edge runs, 8 per loop level and 1/64 in cold blocks,
+// so the entry and exit moves stay below one trip's 8).
+// - accumulators: acc' = x * x + acc, where the product (operand a) dies
+//   at the add as well as acc; acc' must take acc's register.
+// - header test: the exit reads the header's parameters, which would
+//   keep them live through the body (close_loops passes them on).
+// - cold join: a join in the loop whose cold predecessor is laid out
+//   first; the join parameter must take the hot argument's register.
+// The first and last read nothing after the loop, so that each needs one
+// of these mechanisms.
+// Then loops whose values do interfere (a swap, a counter read after its
+// increment), and the shapes close_loops leaves alone or chains.
+BuildFn loop_accumulators() {
+  return [](Builder& b, bool) {
+    Block l = b.block(
+              {Type::I64, Type::F64V, Type::F64V, Type::F64V, Type::F64V}),
+          d = b.block();
+    Value z = b.splat(b.cf64(0));
+    b.br(l, {b.ci64(0), z, z, z, z});
+    b.set_block(l);
+    Value i = b.param(l, 0);
+    std::vector<Value> next = {Value{}};
+    for (int k = 0; k < 4; ++k) {
+      Value x = b.load_idx(Type::F64V, b.arg(0), b.add(i, b.ci64(k + 4)), 3);
+      next.push_back(b.add(b.mul(x, x), b.param(l, 1 + k)));
+    }
+    st(b, b.add(next[1], next[2]), 0);
+    st(b, b.add(next[3], next[4]), 1);
+    // The counter is incremented last: i dies there, so i + 1 can take
+    // its register.
+    next[0] = b.add(i, b.ci64(1));
+    b.br_cond(b.cmp(Cond::Lt, next[0], b.ci64(9)), l, next, d, {});
+    b.set_block(d);
+    b.ret();
+  };
+}
+BuildFn loop_header_test() {
+  return [](Builder& b, bool) {
+    Block h = b.block({Type::I64, Type::F64, Type::F64, Type::I64}),
+          body = b.block(), d = b.block();
+    b.br(h, {b.ci64(0), b.cf64(0), b.cf64(1), b.ci64(0)});
+    b.set_block(h);
+    Value i = b.param(h, 0), s = b.param(h, 1), q = b.param(h, 2),
+          n = b.param(h, 3);
+    b.br_cond(b.cmp(Cond::Lt, i, b.ci64(7)), body, {}, d, {});
+    b.set_block(body);
+    Value x = b.load_idx(Type::F64, b.arg(0), i, 3);
+    Value m = b.load_idx(Type::I64, b.arg(0), b.add(i, b.ci64(64)), 3);
+    b.br(h, {b.add(i, b.ci64(1)), b.add(s, x), b.add(b.mul(x, x), q),
+             b.bxor(n, m)});
+    b.set_block(d);
+    st(b, s, 0);
+    st(b, q, 1);
+    st(b, n, 0);
+    b.ret();
+  };
+}
+BuildFn loop_cold_join() {
+  return [](Builder& b, bool) {
+    Block h = b.block({Type::I64, Type::F64, Type::F64}), body = b.block(),
+          cold = b.block(), hot = b.block(),
+          join = b.block({Type::F64, Type::F64}), d = b.block();
+    b.set_cold(cold);
+    b.br(h, {b.ci64(0), b.cf64(0), b.cf64(0)});
+    b.set_block(h);
+    Value i = b.param(h, 0), a = b.param(h, 1), c = b.param(h, 2);
+    b.br_cond(b.cmp(Cond::Lt, i, b.ci64(20)), body, {}, d, {});
+    b.set_block(body);
+    Value x = b.load_idx(Type::F64, b.arg(0), i, 3);
+    b.br_cond(b.cmp(Cond::Lt, x, b.cf64(-1e300)), cold, {}, hot, {});
+    b.set_block(cold);
+    b.br(join, {b.mul(a, x), b.mul(c, x)});
+    b.set_block(hot);
+    b.br(join, {b.add(a, x), b.sub(c, x)});
+    b.set_block(join);
+    Value a2 = b.param(join, 0), c2 = b.param(join, 1);
+    st(b, a2, 0);
+    st(b, c2, 1);
+    b.br(h, {b.add(i, b.ci64(1)), a2, c2});
+    b.set_block(d);
+    b.ret();
+  };
+}
+
+void test_loop_copies() {
+  const struct {
+    const char* name;
+    BuildFn body;
+  } loops[] = {{"accumulators", loop_accumulators()},
+               {"header test", loop_header_test()},
+               {"cold join", loop_cold_join()}};
+  for (const auto& l : loops) {
+    check_ms(std::string("loop copies: ") + l.name, l.body);
+    check_ms(std::string("loop copies: ") + l.name + " W=4", l.body, Type::Void,
+             4);
+    for (const Target& t :
+         {Target::a64_neon(Abi::AAPCS64), Target::a64_neon(Abi::Apple64),
+          Target::x64_sse2(Abi::SysV), Target::x64_sse41(Abi::Win64),
+          Target::x64_avx2(Abi::SysV), Target::x64_avx2(Abi::Win64)}) {
+      Function fn;
+      build_fn(fn, l.body, Sig{Type::Void, {Type::I64, Type::I64}},
+               t.f64_lanes(), false);
+      Code code;
+      std::string err;
+      expect(compile(fn, t, code, &err), "compile: " + err);
+      expect(code.edge_cost < 8,
+             std::string("no move on a hot loop edge: ") + l.name + " on " +
+                 t.name() + " (edge cost " + std::to_string(code.edge_cost) +
+                 ", " + std::to_string(code.edge_moves) + " moves)");
+    }
+  }
+
+  // Values that do interfere: a parallel-move swap and a counter read
+  // after its increment.
+  check("loop copies: swap", [](Builder& b) {
+    Block h = b.block({Type::I64, Type::F64, Type::F64}), d = b.block();
+    b.br(h, {b.ci64(0), ld(b, Type::F64, 2), ld(b, Type::F64, 5)});
+    b.set_block(h);
+    Value i = b.param(h, 0), x = b.param(h, 1), y = b.param(h, 2);
+    Value i2 = b.add(i, b.ci64(1));
+    b.br_cond(b.cmp(Cond::Lt, i2, b.ci64(5)), h, {i2, b.add(y, x), x}, d, {});
+    b.set_block(d);
+    st(b, x, 0);
+    st(b, y, 1);
+    b.ret();
+  });
+  check("loop copies: counter read after increment", [](Builder& b) {
+    Block h = b.block({Type::I64, Type::F64}), d = b.block();
+    b.br(h, {b.ci64(0), b.cf64(0)});
+    b.set_block(h);
+    Value i = b.param(h, 0), s = b.param(h, 1);
+    Value i2 = b.add(i, b.ci64(1));
+    Value s2 = b.add(s, b.load_idx(Type::F64, b.arg(0), i, 3));
+    b.br_cond(b.cmp(Cond::Lt, i2, b.ci64(6)), h, {i2, s2}, d, {});
+    b.set_block(d);
+    st(b, s2, 0);
+    st(b, i, 0);
+    b.ret();
+  });
+
+  // close_loops: a value read after two nested loops leaves through both
+  // exits; a block that two exit edges enter, and a join after two exits,
+  // keep reading the loop's own value.
+  auto nested = [](Builder& b, bool) {
+    // do { for (i = 0; i < 3; ++i) s += x[i + j]; } while (++j < 4)
+    Block outer = b.block({Type::I64, Type::F64}),
+          inner = b.block({Type::I64, Type::F64}), body = b.block(),
+          latch = b.block(), d = b.block();
+    b.br(outer, {b.ci64(0), b.cf64(0)});
+    b.set_block(outer);
+    Value j = b.param(outer, 0);
+    b.br(inner, {b.ci64(0), b.param(outer, 1)});
+    b.set_block(inner);
+    Value i = b.param(inner, 0), s = b.param(inner, 1);
+    b.br_cond(b.cmp(Cond::Lt, i, b.ci64(3)), body, {}, latch, {});
+    b.set_block(body);
+    Value x = b.load_idx(Type::F64, b.arg(0), b.add(i, j), 3);
+    b.br(inner, {b.add(i, b.ci64(1)), b.add(s, x)});
+    b.set_block(latch);
+    Value j2 = b.add(j, b.ci64(1));
+    b.br_cond(b.cmp(Cond::Lt, j2, b.ci64(4)), outer, {j2, s}, d, {});
+    b.set_block(d);
+    st(b, s, 0);
+    st(b, b.mul(s, s), 1);
+    b.ret();
+  };
+  // A loop left early (to e1, at i == e) or at its end (to e2), both then
+  // to j; and a loop whose two exit edges enter one block x, from h2 (at
+  // k == e) or from b2. e = 5 takes the early exits, e = 99 the others.
+  auto two_exits = [](int e) {
+    return [e](Builder& b, bool) {
+      Block h = b.block({Type::I64, Type::F64}), body = b.block(),
+            e1 = b.block(), e2 = b.block(), j = b.block();
+      b.br(h, {b.ci64(0), b.cf64(0)});
+      b.set_block(h);
+      Value i = b.param(h, 0), s = b.param(h, 1);
+      b.br_cond(b.cmp(Cond::Lt, i, b.ci64(9)), body, {}, e2, {});
+      b.set_block(body);
+      Value s2 = b.add(s, b.load_idx(Type::F64, b.arg(0), i, 3));
+      b.br_cond(b.cmp(Cond::Eq, i, b.ci64(e)), e1, {}, h,
+                {b.add(i, b.ci64(1)), s2});
+      b.set_block(e1);
+      st(b, s2, 2);
+      b.br(j);
+      b.set_block(e2);
+      b.br(j);
+      b.set_block(j);
+      st(b, s, 0);
+      Block h2 = b.block({Type::I64, Type::I64}), b2 = b.block(), x = b.block();
+      b.br(h2, {b.ci64(0), b.ci64(1)});
+      b.set_block(h2);
+      Value k = b.param(h2, 0), p = b.param(h2, 1);
+      Value m = b.load_idx(Type::I64, b.arg(0), b.add(k, b.ci64(64)), 3);
+      Value p2 = b.mul(p, m);
+      Value k2 = b.add(k, b.ci64(1));
+      b.br_cond(b.cmp(Cond::Eq, k2, b.ci64(e)), x, {}, b2, {});
+      b.set_block(b2);
+      b.br_cond(b.cmp(Cond::Lt, k2, b.ci64(30)), h2, {k2, p2}, x, {});
+      b.set_block(x);
+      st(b, b.add(p, k), 1);
+      b.ret();
+    };
+  };
+  // A constant and an alloca built in a loop and used after it stay as
+  // they are: a vector shift takes only a constant count.
+  check("close_loops: constant and alloca from a loop", [](Builder& b) {
+    Block h = b.block({Type::I64}), d = b.block();
+    b.br(h, {b.ci64(0)});
+    b.set_block(h);
+    Value i = b.param(h, 0);
+    Value k = b.ci64(3);
+    Value a = b.alloca_(16);
+    b.store(i, a, 0);
+    Value i2 = b.add(i, b.ci64(1));
+    b.br_cond(b.cmp(Cond::Lt, i2, b.ci64(4)), h, {i2}, d, {});
+    b.set_block(d);
+    st(b, b.shl(ld(b, Type::I64V, 1), k), 0);
+    st(b, b.load(Type::I64, a, 0), 1);
+    b.ret();
+  });
+  check_ms("close_loops: nested", nested);
+  check_ms("close_loops: two exits, early", two_exits(5));
+  check_ms("close_loops: two exits, late", two_exits(99));
+  {
+    Function fn;
+    build_fn(fn, nested, Sig{Type::Void, {Type::I64, Type::I64}}, 2, false);
+    close_loops(fn);
+    std::string err;
+    expect(verify(fn, &err), "close_loops nested: verify: " + err);
+    // s goes from the inner loop to the latch, then out to d.
+    expect(fn.blocks[4].params.size() == 1 && fn.blocks[5].params.size() == 1,
+           "close_loops nested: one parameter in each exit\n" + dump(fn));
+  }
+  {
+    Function fn;
+    build_fn(fn, two_exits(5), Sig{Type::Void, {Type::I64, Type::I64}}, 2,
+             false);
+    close_loops(fn);
+    std::string err;
+    expect(verify(fn, &err), "close_loops two exits: verify: " + err);
+    // e1 reads s2 (defined in the loop): one parameter. e2 reads
+    // nothing; the join j, which no exit dominates, reads s itself. Both
+    // exit edges of h2's loop enter x, so x has none.
+    expect(fn.blocks[3].params.size() == 1 && fn.blocks[4].params.empty() &&
+               fn.blocks[5].params.empty() && fn.blocks[8].params.empty(),
+           "close_loops two exits: parameters\n" + dump(fn));
+  }
+  {
+    // Two calls that share one argument record in extra (verify allows
+    // it), each in its own exit of a loop and both reading the loop's i:
+    // each must come to read its own exit's parameter.
+    Function fn;
+    build_fn(
+        fn,
+        [](Builder& b, bool) {
+          Block h = b.block({Type::I64}), body = b.block(), x = b.block(),
+                y = b.block();
+          b.br(h, {b.ci64(0)});
+          b.set_block(h);
+          Value i = b.param(h, 0);
+          b.br_cond(b.cmp(Cond::Lt, i, b.ci64(4)), body, {}, x, {});
+          b.set_block(body);
+          Value i2 = b.add(i, b.ci64(1));
+          b.br_cond(b.cmp(Cond::Eq, i2, b.ci64(7)), y, {}, h, {i2});
+          b.set_block(x);
+          st(b, call_h(b, false, 1, {i, i}), 0);
+          b.ret();
+          b.set_block(y);
+          st(b, call_h(b, false, 1, {i, i}), 1);
+          b.ret();
+        },
+        Sig{Type::Void, {Type::I64, Type::I64}}, 2, false);
+    uint32_t calls[2], nc = 0;
+    for (uint32_t id = 0; id < (uint32_t)fn.insts.size(); ++id)
+      if (fn.insts[id].op == Op::Call && nc < 2) calls[nc++] = id;
+    expect(nc == 2, "close_loops shared call record: two calls");
+    if (nc == 2) {
+      fn.insts[calls[1]].a = fn.insts[calls[0]].a;
+      const uint32_t at = fn.insts[calls[0]].a;
+      const uint32_t target[2] = {fn.extra[at], fn.extra[at + 1]};
+      std::string err;
+      expect(verify(fn, &err), "close_loops shared call record: input: " + err);
+      close_loops(fn);
+      for (uint32_t c : calls) {
+        const uint32_t a = fn.insts[c].a;
+        expect(fn.extra[a] == target[0] && fn.extra[a + 1] == target[1],
+               "close_loops shared call record: the call keeps its target");
+      }
+      expect(verify(fn, &err), "close_loops shared call record: verify: " +
+                                   err + "\n" + dump(fn));
+    }
+  }
+  // A branch to T(v) or F(): the hints for T's parameter must read only
+  // the edge into T (F's edge has no arguments).
+  check("hints: branch with arguments on one edge only", [](Builder& b) {
+    Block t = b.block({Type::I64}), f = b.block();
+    Value v = ld(b, Type::I64, 1);
+    b.br_cond(b.cmp(Cond::Lt, v, b.ci64(0)), t, {v}, f, {});
+    b.set_block(t);
+    st(b, b.param(t, 0), 0);
+    b.ret();
+    b.set_block(f);
+    st(b, b.add(v, b.ci64(1)), 0);
+    b.ret();
+  });
+}
+
+// Cold blocks: slow paths that rejoin the hot code, inside a loop and with
+// many values live across them, a cold block that only cold blocks reach,
+// and a cold exit. They are laid out after the hot code, with their
+// allocation next to the block that branches to them.
+void test_cold_blocks() {
+  for (int W : {2, 4})
+    check_ms(
+        "cold slow paths W=" + std::to_string(W),
+        [](Builder& b, bool ms) {
+          std::vector<Value> live;
+          for (int i = 0; i < 20; ++i) live.push_back(ld(b, Type::F64, i));
+          Value vv = ld(b, Type::F64V, 1);
+          Block head = b.block({Type::I64, Type::F64}), body = b.block(),
+                slow = b.block(), slow2 = b.block(),
+                join = b.block({Type::F64}), done = b.block();
+          b.set_cold(slow);
+          b.br(head, {b.ci64(0), b.cf64(0)});
+          b.set_block(head);
+          Value k = b.param(head, 0), acc = b.param(head, 1);
+          b.br_cond(b.cmp(Cond::Lt, k, b.ci64(6)), body, {}, done, {});
+          b.set_block(body);
+          Value x = b.load_idx(Type::F64, b.arg(0), k, 3);
+          // Slow when x < 0: a helper call that clobbers every caller-saved
+          // register, then (only cold blocks reach slow2) one more.
+          b.br_cond(b.cmp(Cond::Lt, x, b.cf64(0)), slow, {}, join,
+                    {b.mul(x, live[(size_t)(0)])});
+          b.set_block(slow);
+          Value c = call_h(b, ms, 7, {x});
+          b.br(slow2);
+          b.set_block(slow2);
+          b.br(join, {b.add(c, call_h(b, ms, 0, {x, live[1]}))});
+          b.set_block(join);
+          Value t = b.add(acc, b.param(join, 0));
+          b.br(head, {b.add(k, b.ci64(1)), t});
+          b.set_block(done);
+          Value s = acc;
+          for (Value v : live) s = b.add(s, v);
+          st(b, s, 0);
+          st(b, b.add(vv, b.splat(acc)), 1);
+          b.ret();
+        },
+        Type::Void, W);
+  check("cold return", [](Builder& b) {
+    Block bad = b.block(), ok = b.block();
+    b.set_cold(bad);
+    Value x = ld(b, Type::F64, 3);
+    b.br_cond(b.cmp(Cond::Gt, x, b.cf64(0)), bad, {}, ok, {});
+    b.set_block(bad);
+    st(b, b.sqrt(x), 0);
+    b.ret();
+    b.set_block(ok);
+    st(b, b.neg(x), 0);
+    b.ret();
+  });
+}
+
+// A compare that only a conditional branch reads becomes a compare and a
+// branch: every condition on f64 (NaN among the inputs) and integers,
+// branching on true and on false (the block layouts differ).
+void test_branch_on_compare() {
+  const Cond fconds[] = {Cond::Eq, Cond::Ne, Cond::Lt,  Cond::Le,
+                         Cond::Gt, Cond::Ge, Cond::Ord, Cond::Uno};
+  const Cond iconds[] = {Cond::Eq, Cond::Ne,  Cond::Lt,  Cond::Le,  Cond::Gt,
+                         Cond::Ge, Cond::Ult, Cond::Ule, Cond::Ugt, Cond::Uge};
+  for (Type t : {Type::F64, Type::I32, Type::I64}) {
+    const Cond* cs = t == Type::F64 ? fconds : iconds;
+    const int nc = t == Type::F64 ? 8 : 10;
+    for (int k = 0; k < nc; ++k)
+      for (bool yes_first : {true, false})
+        check(std::string("branch on ") + cond_name(cs[k]) + " " +
+                  type_name(t) + (yes_first ? " yes-first" : " no-first"),
+              [&, k, yes_first, t](Builder& b) {
+                // f64 slot 11 is NaN; pairs 4 and 5 compare a slot with
+                // itself.
+                const int xs[] = {1, 11, 8, 15, 22, 11};
+                const int ys[] = {2, 7, 11, 17, 22, 11};
+                for (int pair = 0; pair < 6; ++pair) {
+                  const Value x = ld(b, t, xs[pair]);
+                  const Value y = ld(b, t, ys[pair]);
+                  Block yes, no;
+                  if (yes_first) {
+                    yes = b.block();
+                    no = b.block();
+                  } else {
+                    no = b.block();
+                    yes = b.block();
+                  }
+                  const Block join = b.block({Type::F64});
+                  b.br_cond(b.cmp(cs[k], x, y), yes, {}, no, {});
+                  b.set_block(yes);
+                  b.br(join, {b.cf64(1.0)});
+                  b.set_block(no);
+                  b.br(join, {b.cf64(2.0)});
+                  b.set_block(join);
+                  st(b, b.param(join, 0), pair);
+                }
+                b.ret();
+              });
+  }
+}
+
+// A compare that only the Select right after it reads: x64 compares and
+// branches on the flags. Every f64 condition, on +0 against -0, NaN on
+// either side and equal operands, selecting the compared values themselves
+// (the result may take an operand's register), other values, immediates,
+// and with eight results live at once.
+void test_select_on_compare() {
+  const Cond fconds[] = {Cond::Eq, Cond::Ne, Cond::Lt,  Cond::Le,
+                         Cond::Gt, Cond::Ge, Cond::Ord, Cond::Uno};
+  // f64 slots: 0 +0, 1 -0, 11 NaN, 7 2.5, 9 +inf.
+  const int xs[] = {0, 1, 11, 7, 7, 11, 9, 0};
+  const int ys[] = {1, 0, 7, 11, 7, 11, 9, 0};
+  for (Cond c : fconds)
+    for (int form = 0; form < 5; ++form)
+      check(std::string("select on ") + cond_name(c) + " form " +
+                std::to_string(form),
+            [&, c, form](Builder& b) {
+              std::vector<Value> held;
+              for (int pair = 0; pair < 8; ++pair) {
+                const Value x = ld(b, Type::F64, xs[pair]);
+                const Value y = ld(b, Type::F64, ys[pair]);
+                const Value k = b.cmp(c, x, y);
+                Value r;
+                switch (form) {
+                  case 0:
+                    r = b.select(k, x, y);
+                    break;
+                  case 1:
+                    r = b.select(k, ld(b, Type::F64, 6), ld(b, Type::F64, 3));
+                    break;
+                  case 2:
+                    r = b.select(k, x, b.cf64(-3.5));
+                    break;
+                  case 3:
+                    r = b.select(k, b.cf64(4.25), y);
+                    break;
+                  default:
+                    r = b.select(k, y, x);
+                    break;
+                }
+                if (form == 4)
+                  held.push_back(b.add(r, x));
+                else
+                  st(b, r, pair);
+              }
+              for (size_t i = 0; i < held.size(); ++i) st(b, held[i], (int)i);
+              b.ret();
+            });
+}
+
+// Integer operands that the emitters encode as immediates, at the edges
+// of each form's range, next to values just past them.
+void test_const_operands() {
+  const int64_t ks[] = {0,
+                        1,
+                        -1,
+                        7,
+                        4095,
+                        -4095,
+                        4096,
+                        -4096,
+                        65536,
+                        INT32_MAX,
+                        INT32_MIN,
+                        (int64_t)1 << 40,
+                        -((int64_t)1 << 40)};
+  for (Type t : {Type::I32, Type::I64}) {
+    const int w = t == Type::I64 ? 64 : 32;
+    auto c = [&](Builder& b, int64_t k) {
+      return t == Type::I64 ? b.ci64(k) : b.ci32((int32_t)k);
+    };
+    check(std::string("add/sub const ") + type_name(t), [&](Builder& b) {
+      int o = 0;
+      for (int64_t k : ks) {
+        st(b, b.add(ld(b, t, o), c(b, k)), o);
+        st(b, b.sub(ld(b, t, o + 1), c(b, k)), o + 1);
+        o += 2;
+      }
+      b.ret();
+    });
+    check(std::string("shift const ") + type_name(t), [&](Builder& b) {
+      int o = 0;
+      for (int k : {0, 1, 5, 31, w - 1}) {
+        st(b, b.shl(ld(b, t, o), c(b, k)), o);
+        st(b, b.lshr(ld(b, t, o + 1), c(b, k)), o + 1);
+        st(b, b.ashr(ld(b, t, o + 2), c(b, k)), o + 2);
+        o += 3;
+      }
+      b.ret();
+    });
+    // Inputs (kSpecialI slots) equal to, or next to, the constants below.
+    const int xs[] = {0, 1, 2, 4, 10, 11, 12, 15, 16, 19, 20};
+    const int64_t kc[] = {0, 1, -1, 7, 4095, -4095, INT32_MAX, INT32_MIN};
+    const Cond cs[] = {Cond::Eq, Cond::Ne,  Cond::Lt,  Cond::Le,  Cond::Gt,
+                       Cond::Ge, Cond::Ult, Cond::Ule, Cond::Ugt, Cond::Uge};
+    for (Cond cc : cs)
+      for (bool branch : {false, true})
+        check(std::string("cmp const ") + cond_name(cc) + " " + type_name(t) +
+                  (branch ? " branch" : ""),
+              [&](Builder& b) {
+                int o = 0;
+                for (int64_t k : kc)
+                  for (int i : xs) {
+                    const Value x = ld(b, t, i);
+                    if (!branch) {
+                      st(b, b.cmp(cc, x, c(b, k)), o++);
+                      continue;
+                    }
+                    const Block yes = b.block(), no = b.block();
+                    const Block join = b.block({Type::I32});
+                    b.br_cond(b.cmp(cc, x, c(b, k)), yes, {}, no, {});
+                    b.set_block(yes);
+                    b.br(join, {b.ci32(1)});
+                    b.set_block(no);
+                    b.br(join, {b.ci32(2)});
+                    b.set_block(join);
+                    st(b, b.param(join, 0), o++);
+                  }
+                b.ret();
+              });
+  }
+}
+
+// A conditional branch over more than 1 MB of code: a64 emits the function
+// again with far branches. The second compare has two uses, so it is not
+// fused into its branch.
+void test_far_branches() {
+  for (bool fused : {true, false})
+    check(std::string("branch over 1 MB") + (fused ? " fused" : ""),
+          [fused](Builder& b) {
+            for (int pair = 0; pair < 2; ++pair) {
+              const Value c = b.cmp(Cond::Lt, ld(b, Type::F64, 1 + pair * 10),
+                                    ld(b, Type::F64, 2));
+              const Block no = b.block(), yes = b.block();
+              const Block join = b.block({Type::F64});
+              b.br_cond(c, yes, {}, no, {});
+              b.set_block(no);
+              Value acc = ld(b, Type::F64, 0);
+              for (int i = 0; i < 300000; ++i)
+                acc = b.add(acc, ld(b, Type::F64, i));
+              b.br(join, {acc});
+              b.set_block(yes);
+              const Value one = b.cf64(1.0);
+              b.br(join, {fused ? one : b.add(one, b.select(c, one, one))});
+              b.set_block(join);
+              st(b, b.param(join, 0), pair);
+            }
+            b.ret();
+          });
+}
+
+// f64 constants that no fmov/xor builds: many distinct ones and repeats,
+// all live at once (more than the registers, so the allocator must
+// rematerialize them), and one whose a64 literal pool lands more than
+// 1 MB away, so the function is emitted again with the constant inline.
+void test_f64_constants() {
+  for (int n : {3, 40})
+    check("f64 constants live x" + std::to_string(n), [n](Builder& b) {
+      std::vector<Value> ks, xs;
+      for (int i = 0; i < n; ++i) ks.push_back(b.cf64(0.1 * (i % 17) + 1e-3));
+      for (int i = 0; i < n; ++i)
+        xs.push_back(b.mul(ld(b, Type::F64, i), ks[i]));
+      Value acc = b.cf64(-2.5e-300);
+      for (int i = 0; i < n; ++i) acc = b.add(acc, b.mul(xs[i], ks[n - 1 - i]));
+      st(b, acc, 0);
+      b.ret();
+    });
+  check("f64 constant before 1 MB", [](Builder& b) {
+    const Value k = b.cf64(0.3);
+    st(b, b.mul(ld(b, Type::F64, 1), k), 1);
+    Value acc = ld(b, Type::F64, 0);
+    for (int i = 0; i < 300000; ++i)
+      acc = b.add(acc, ld(b, Type::F64, i % 100));
+    st(b, b.add(acc, b.cf64(0.7)), 0);
+    b.ret();
+  });
+}
+
+// Int to f64 conversions while many f64 values are live: x64 zeroes the
+// destination register before cvtsi2sd, which must not clobber a value that
+// is still needed, and the converted scalar must not depend on what the
+// register held before.
+void test_int_to_f64_live() {
+  for (int n : {4, 24})
+    check("int to f64 with live f64 x" + std::to_string(n), [n](Builder& b) {
+      std::vector<Value> xs;
+      for (int i = 0; i < n; ++i)
+        xs.push_back(b.mul(ld(b, Type::F64, i), ld(b, Type::F64, i + 1)));
+      Value acc = b.cf64(0.0);
+      for (int i = 0; i < n; ++i) {
+        const Value c32 = b.i32_to_f64(ld(b, Type::I32, 2 * i));
+        const Value c64 = b.i64_to_f64(ld(b, Type::I64, i + 3));
+        acc = b.add(acc, b.add(b.mul(xs[i], c32), c64));
+      }
+      for (int i = 0; i < n; ++i) acc = b.add(acc, xs[n - 1 - i]);
+      st(b, acc, 0);
+      b.ret();
+    });
+}
+
+// TrapIf: a conditional return of a constant, with no CFG edge. Stores
+// before a trap that fires stay visible; the first trap that fires sets
+// the result. Conditions from compares that the backends fuse into the
+// branch, compares read again later, and plain i32 values.
+void test_trap_if() {
+  for (Type rt : {Type::I32, Type::I64}) {
+    const std::string tn = type_name(rt);
+    for (int fuse = 0; fuse < 2; ++fuse)
+      check(
+          "trap_if " + tn + (fuse ? " fused" : " unfused"),
+          [&](Builder& b) {
+            const Cond fc[] = {Cond::Eq, Cond::Lt,  Cond::Ge,
+                               Cond::Ne, Cond::Uno, Cond::Ord};
+            const Cond ic[] = {Cond::Eq, Cond::Ne, Cond::Lt, Cond::Ugt};
+            int o = 0;
+            for (int i = 0; i < 40; ++i) {
+              Value c;
+              if (i % 2 == 0)
+                c = b.cmp(fc[i % 6], ld(b, Type::F64, i), ld(b, Type::F64, 3));
+              else
+                c = b.cmp(ic[i % 4], ld(b, Type::I64, i), ld(b, Type::I64, 5));
+              st(b, ld(b, Type::F64, i), o++);
+              b.trap_if(c, i % 3 == 0 ? -(i + 1) : i + 100);
+              if (!fuse) st(b, c, 64 + o);
+            }
+            b.ret(rt == Type::I32 ? b.ci32(7) : b.ci64(7));
+          },
+          rt);
+  }
+  check(
+      "trap_if never taken, then a plain i32 condition",
+      [](Builder& b) {
+        Value acc = b.cf64(0.0);
+        for (int i = 0; i < 20; ++i) {
+          acc = b.add(acc, ld(b, Type::F64, i));
+          b.trap_if(b.cmp(Cond::Ne, ld(b, Type::I64, 0), ld(b, Type::I64, 0)),
+                    i);
+        }
+        st(b, acc, 0);
+        b.trap_if(ld(b, Type::I32, 9), 5);
+        b.ret(b.ci32(0));
+      },
+      Type::I32);
+  // A trap stub more than 1 MB from the trap (a64 far branches).
+  check(
+      "trap_if over 1 MB",
+      [](Builder& b) {
+        b.trap_if(b.cmp(Cond::Lt, ld(b, Type::F64, 1), ld(b, Type::F64, 2)), 3);
+        Value acc = ld(b, Type::F64, 0);
+        for (int i = 0; i < 300000; ++i)
+          acc = b.add(acc, ld(b, Type::F64, i % 64));
+        st(b, acc, 0);
+        b.ret(b.ci32(0));
+      },
+      Type::I32);
+  // 5000 guards in one block: no failure block, no CFG edges.
+  const auto guards = [](Builder& b) {
+    Value acc = b.cf64(0.0);
+    for (int i = 0; i < 5000; ++i) {
+      acc = b.add(acc, b.mul(ld(b, Type::F64, i), ld(b, Type::F64, i + 7)));
+      b.trap_if(b.cmp(Cond::Uno, acc, acc), 1);
+    }
+    st(b, acc, 0);
+    b.ret(b.ci32(0));
+  };
+  check("5000 trap_if guards", guards, Type::I32);
+  {
+    Function fn;
+    Builder b(fn, 2, Sig{Type::I32, {Type::I64, Type::I64}});
+    guards(b);
+    expect(fn.blocks.size() == 1, "5000 trap_if guards stay in one block");
+    std::string err;
+    expect(verify(fn, &err), "5000 trap_if guards verify: " + err);
+    const std::string d = dump(fn);
+    expect(d.find("TrapIf v") != std::string::npos && d.find(", 1\n"),
+           "dump shows TrapIf");
+  }
+  // verify: the function must return an integer; the condition is i32.
+  for (int k = 0; k < 2; ++k) {
+    Function fn;
+    Builder b(fn, 2, Sig{k ? Type::I32 : Type::Void, {Type::I64, Type::I64}});
+    b.trap_if(k ? ld(b, Type::I64, 0) : ld(b, Type::I32, 0), 1);
+    if (k)
+      b.ret(b.ci32(0));
+    else
+      b.ret();
+    std::string err;
+    expect(!verify(fn, &err) && !err.empty(),
+           k ? "verify rejects an i64 TrapIf condition"
+             : "verify rejects TrapIf in a void function");
+  }
+  // The optimizer drops a trap on the constant 0 and keeps the others.
+  {
+    Function fn;
+    Builder b(fn, 2, Sig{Type::I32, {Type::I64, Type::I64}});
+    b.trap_if(b.ci32(0), 1);
+    b.trap_if(b.ci32(1), 2);
+    b.ret(b.ci32(0));
+    optimize(fn);
+    int n = 0;
+    for (uint32_t id : fn.blocks[0].insts) n += fn.insts[id].op == Op::TrapIf;
+    expect(n == 1, "opt drops only the never-taken TrapIf");
+  }
+}
+
+// Hot calls in a loop with many values live across them and used only
+// after the loop: the allocator may keep such values in their stack slots
+// rather than save them around every call.
+void test_hot_calls() {
+  for (int W : {2, 4})
+    check_ms(
+        "hot calls, long-lived values W=" + std::to_string(W),
+        [](Builder& b, bool ms) {
+          std::vector<Value> live;
+          for (int i = 0; i < 24; ++i) live.push_back(ld(b, Type::F64, i));
+          Value vv = ld(b, Type::F64V, 1);
+          Block head = b.block({Type::I64, Type::F64}), body = b.block(),
+                done = b.block();
+          b.br(head, {b.ci64(0), b.cf64(0)});
+          b.set_block(head);
+          Value k = b.param(head, 0), acc = b.param(head, 1);
+          b.br_cond(b.cmp(Cond::Lt, k, b.ci64(5)), body, {}, done, {});
+          b.set_block(body);
+          Value x = b.load_idx(Type::F64, b.arg(0), k, 3);
+          Value c = call_h(b, ms, 7, {x});
+          Value d = call_h(b, ms, 0, {c, live[2]});
+          b.br(head, {b.add(k, b.ci64(1)), b.add(acc, d)});
+          b.set_block(done);
+          Value s = acc;
+          for (Value v : live) s = b.add(s, v);
+          st(b, s, 0);
+          st(b, b.add(vv, b.splat(acc)), 1);
+          b.ret();
+        },
+        Type::Void, W);
+}
+
+// pick_intervals against brute force: random sets of up to 11 intervals
+// (touching ones and empty ones among them), k = 1..4.
+void test_pick_intervals() {
+  Rng r(11);
+  for (int it = 0; it < 3000; ++it) {
+    const int n = 1 + (int)r.below(11), k = 1 + (int)r.below(4);
+    std::vector<int32_t> s(n), e(n);
+    std::vector<double> w(n);
+    for (int i = 0; i < n; ++i) {
+      s[i] = (int32_t)r.below(12);
+      e[i] = s[i] + (int32_t)r.below(8) - (r.coin(10) ? 2 : 0);
+      w[i] = r.coin(10) ? 0.0 : (double)(1 + r.below(40)) / 4;
+    }
+    auto fits = [&](uint32_t mask) {
+      for (int32_t x = -2; x < 24; ++x) {  // overlap over (x, x + 1)
+        int c = 0;
+        for (int i = 0; i < n; ++i)
+          if ((mask >> i) & 1u) c += s[i] <= x && e[i] >= x + 1;
+        if (c > k) return false;
+      }
+      for (int i = 0; i < n; ++i)
+        if (((mask >> i) & 1u) && (s[i] >= e[i] || w[i] <= 0)) return false;
+      return true;
+    };
+    double best = 0;
+    for (uint32_t m = 0; m < (1u << n); ++m) {
+      if (!fits(m)) continue;
+      double t = 0;
+      for (int i = 0; i < n; ++i)
+        if ((m >> i) & 1u) t += w[i];
+      best = std::max(best, t);
+    }
+    const std::vector<uint8_t> p = pick_intervals(s, e, w, k);
+    uint32_t pm = 0;
+    double got = 0;
+    for (int i = 0; i < n; ++i)
+      if (p[(size_t)i]) {
+        pm |= 1u << i;
+        got += w[i];
+      }
+    if (!fits(pm) || got != best) {
+      expect(false, "pick_intervals is optimal (case " + std::to_string(it) +
+                        ": " + std::to_string(got) + " vs " +
+                        std::to_string(best) + ")");
+      return;
+    }
+  }
+  expect(true, "pick_intervals is optimal");
+}
+
+// Values that cross calls compete for the callee-saved registers. Four
+// long-lived values are each used three times per trip of a loop and live
+// through two more loops, each with a call per trip and as many values
+// across it as there are callee-saved registers. Giving the long values
+// registers saves 4 x 17 (a store and a reload around each loop's
+// calls), but costs 4 values of each later loop theirs (4 x 2 x 16), so
+// they must not get them. a64: 8 (d8-d15); Win64: 10 (xmm6-15).
+void test_callee_saved_choice() {
+  auto body = [](int nloc) {
+    return [nloc](Builder& b, bool ms) {
+      std::vector<Value> lng;
+      for (int i = 0; i < 4; ++i) lng.push_back(ld(b, Type::F64, 40 + i));
+      auto loop = [&](const std::function<void(Value)>& trip) {
+        Block head = b.block({Type::I64}), body = b.block(), done = b.block();
+        b.br(head, {b.ci64(0)});
+        b.set_block(head);
+        Value k = b.param(head, 0);
+        b.br_cond(b.cmp(Cond::Lt, k, b.ci64(3)), body, {}, done, {});
+        b.set_block(body);
+        trip(k);
+        b.br(head, {b.add(k, b.ci64(1))});
+        b.set_block(done);
+      };
+      loop([&](Value k) {
+        Value x = b.load_idx(Type::F64, b.arg(0), k, 3);
+        for (int i = 0; i < 4; ++i) {
+          Value y = b.mul(b.add(x, lng[(size_t)i]), lng[(size_t)i]);
+          b.store_idx(b.sub(y, lng[(size_t)i]), b.arg(1),
+                      b.add(k, b.ci64(8 * i)), 3);
+        }
+      });
+      for (int rep = 0; rep < 2; ++rep)
+        loop([&](Value k) {
+          std::vector<Value> loc;
+          for (int i = 0; i < nloc; ++i)
+            loc.push_back(
+                b.load_idx(Type::F64, b.arg(0), b.add(k, b.ci64(i + 1)), 3));
+          Value c = call_h(b, ms, 7, {b.load_idx(Type::F64, b.arg(0), k, 3)});
+          for (int i = 0; i < nloc; ++i) c = b.add(c, loc[(size_t)i]);
+          b.store_idx(c, b.arg(1), b.add(k, b.ci64(40 + 4 * rep)), 3);
+        });
+      Value t = lng[0];
+      for (int i = 1; i < 4; ++i) t = b.add(t, lng[(size_t)i]);
+      st(b, t, 60);
+      b.ret();
+    };
+  };
+  for (int nloc : {8, 10}) {
+    check_ms("callee-saved choice, " + std::to_string(nloc) + " per loop",
+             body(nloc));
+    const Target t = nloc == 8 ? Target::a64_neon(Abi::AAPCS64)
+                               : Target::x64_sse2(Abi::Win64);
+    Function fn;
+    build_fn(fn, body(nloc), Sig{Type::Void, {Type::I64, Type::I64}}, 2, false);
+    Code code;
+    std::string err;
+    CompileOptions co;
+    co.optimize = false;
+    const bool ok = compile(fn, t, code, &err, co);
+    // The long values pay 4 x 17 = 68. On Win64 only xmm0-2 are
+    // caller-saved, so two of them stay in their slots and pay 26 instead
+    // of 17. The greedy choice cost 128 on a64 and 232 on Win64.
+    const double best = nloc == 8 ? 68 : 86;
+    expect(ok && code.call_cost <= best + 0.5,
+           std::string("callee-saved registers go to the hot loops on ") +
+               t.name() + " (call cost " + std::to_string(code.call_cost) +
+               ")");
+  }
+}
+
+// A value defined once before a loop and read twice per trip after the
+// loop's call: its save slot is written once, where it is defined, and it
+// is reloaded after each call (8 + 1), not stored before each call too
+// (8 + 8). x86-64 SysV saves no vector register.
+void test_save_at_def() {
+  auto body = [](Builder& b, bool ms) {
+    Value v = ld(b, Type::F64, 5);
+    Block head = b.block({Type::I64}), body = b.block(), done = b.block();
+    b.br(head, {b.ci64(0)});
+    b.set_block(head);
+    Value k = b.param(head, 0);
+    b.br_cond(b.cmp(Cond::Lt, k, b.ci64(4)), body, {}, done, {});
+    b.set_block(body);
+    Value c = call_h(b, ms, 7, {b.load_idx(Type::F64, b.arg(0), k, 3)});
+    // Two calls in a row: v's reload after the first is not needed.
+    c = call_h(b, ms, 0, {c, b.load_idx(Type::F64, b.arg(0), k, 3)});
+    b.store_idx(b.mul(b.add(c, v), v), b.arg(1), k, 3);
+    b.br(head, {b.add(k, b.ci64(1))});
+    b.set_block(done);
+    st(b, v, 9);
+    b.ret();
+  };
+  check_ms("saved where defined, reloaded after calls", body);
+  Function fn;
+  build_fn(fn, body, Sig{Type::Void, {Type::I64, Type::I64}}, 2, false);
+  Code code;
+  std::string err;
+  CompileOptions co;
+  co.optimize = false;
+  const bool ok = compile(fn, Target::x64_sse2(Abi::SysV), code, &err, co);
+  expect(ok && code.call_cost <= 17.5,
+         "a value is saved once where it is defined (call cost " +
+             std::to_string(code.call_cost) + ")");
+}
+
+// A value used all along keeps its register through a burst of short
+// values that outnumber the registers. By weight over length it would be
+// the one to spill (it lives longest), and each of its later uses would
+// load it; spilling one short value more costs two accesses. Program A
+// reads one base value in every segment, program B loads a fresh one per
+// segment instead; A should cost about one short value more than B.
+void test_keep_long_values() {
+  auto body = [](bool shared) {
+    return [shared](Builder& b, bool) {
+      Value base = ld(b, Type::I64, 0);
+      std::vector<Value> t;  // the burst: 40 values live at once
+      for (int j = 0; j < 40; ++j) t.push_back(ld(b, Type::I64, 1 + j));
+      Value s = t[0];
+      for (int j = 1; j < 40; ++j) s = b.add(s, t[(size_t)j]);
+      st(b, s, 0);
+      for (int r = 0; r < 20; ++r) {
+        Value bv = shared ? base : ld(b, Type::I64, 0);
+        Value x = b.add(ld(b, Type::I64, 50 + r), bv);
+        x = b.mul(x, bv);
+        st(b, b.sub(x, bv), 1 + r);
+        // f64 work that lengthens the segment without using registers of
+        // the integer class.
+        Value f = ld(b, Type::F64, r);
+        for (int i = 0; i < 30; ++i) f = b.add(b.mul(f, f), b.cf64(0.5));
+        st(b, f, r);
+      }
+      b.ret();
+    };
+  };
+  check_ms("long value through a burst", body(true));
+  for (const Target& t :
+       {Target::x64_avx2(Abi::SysV), Target::a64_neon(Abi::AAPCS64)}) {
+    double cost[2];
+    for (int shared = 0; shared < 2; ++shared) {
+      Function fn;
+      build_fn(fn, body(shared != 0), Sig{Type::Void, {Type::I64, Type::I64}},
+               t.f64_lanes(), false);
+      Code code;
+      std::string err;
+      CompileOptions co;
+      co.optimize = false;
+      expect(compile(fn, t, code, &err, co), "compile: " + err);
+      cost[shared] = code.spill_cost;
+    }
+    expect(cost[1] <= cost[0] + 4.5,
+           std::string("a long-lived value keeps its register on ") + t.name() +
+               " (spill cost " + std::to_string(cost[1]) +
+               ", with fresh loads " + std::to_string(cost[0]) + ")");
+  }
+}
+
+// Hot loop headers start at a multiple of CompileOptions::loop_align
+// bytes: the code before the header is the same as without padding, then
+// come no-ops up to the boundary. Code without loops is unchanged.
+void test_loop_align() {
+  // `pre` stores before the loop move its header, so that some variant
+  // needs padding.
+  auto body = [](bool loop, int pre) {
+    return [loop, pre](Builder& b, bool) {
+      for (int i = 0; i < pre; ++i) st(b, ld(b, Type::F64, 2 + i), 1 + i);
+      Value s0 = ld(b, Type::F64, 1);
+      if (loop) {
+        Block head = b.block({Type::I64, Type::F64}), body = b.block(),
+              done = b.block();
+        b.br(head, {b.ci64(0), s0});
+        b.set_block(head);
+        Value k = b.param(head, 0), s = b.param(head, 1);
+        b.br_cond(b.cmp(Cond::Lt, k, b.ci64(7)), body, {}, done, {});
+        b.set_block(body);
+        b.br(head, {b.add(k, b.ci64(1)),
+                    b.add(s, b.load_idx(Type::F64, b.arg(0), k, 3))});
+        b.set_block(done);
+        s0 = s;
+      }
+      st(b, s0, 0);
+      b.ret();
+    };
+  };
+  check_ms("loop aligned", body(true, 1));
+  for (const Target& t :
+       {Target::a64_neon(Abi::AAPCS64), Target::x64_sse2(Abi::SysV),
+        Target::x64_avx2(Abi::Win64)}) {
+    size_t padded = 0;
+    for (int v = 0; v < 8; ++v) {
+      const bool loop = v > 0;
+      Function fn;
+      build_fn(fn, body(loop, v), Sig{Type::Void, {Type::I64, Type::I64}},
+               t.lanes, false);
+      Code c0, c64;
+      std::string err;
+      CompileOptions co;
+      co.loop_align = 0;
+      bool ok = compile(fn, t, c0, &err, co);
+      co.loop_align = 64;
+      ok = ok && compile(fn, t, c64, &err, co);
+      const std::vector<uint8_t>&a = c0.bytes, &p = c64.bytes;
+      size_t i = 0;
+      while (i < a.size() && i < p.size() && a[i] == p[i]) ++i;
+      const size_t pad = p.size() - a.size();
+      bool nops = ok && pad < 64 && (pad == 0 || (i + pad) % 64 == 0);
+      if (t.isa == Isa::A64) {
+        for (size_t j = i & ~(size_t)3; nops && j < (i & ~(size_t)3) + pad;
+             j += 4)
+          nops = p[j] == 0x1F && p[j + 1] == 0x20 && p[j + 2] == 0x03 &&
+                 p[j + 3] == 0xD5;
+      } else {
+        // Every multi-byte NOP is 0F 1F, after at most one 66 prefix.
+        for (size_t j = i; nops && j < i + pad;) {
+          if (p[j] == 0x90) {
+            ++j;
+            continue;
+          }
+          const size_t q = p[j] == 0x66 ? j + 1 : j;
+          nops = p[q] == 0x0F && p[q + 1] == 0x1F;
+          const uint8_t modrm = p[q + 2];
+          j = q + 3 + ((modrm & 7) == 4 ? 1 : 0) +
+              ((modrm >> 6) == 1   ? 1
+               : (modrm >> 6) == 2 ? 4
+                                   : 0);
+        }
+      }
+      padded += pad;
+      expect(nops && (loop ? pad > 0 || i == a.size() : pad == 0 && a == p),
+             std::string("loop header aligned to 64 bytes on ") + t.name() +
+                 (loop ? "" : " (no loop: no padding)"));
+    }
+    expect(padded > 0, std::string("loop headers padded on ") + t.name());
+  }
+}
+
+void test_wide_args() {
+  Rng r(5);
+  const std::vector<uint64_t> extra = wide_args(r);
+  for (Type rt : {Type::F64, Type::I64, Type::I32})
+    check_sig(
+        std::string("wide signature ") + type_name(rt),
+        [rt](Builder& b, bool) {
+          const std::vector<Type> ts = wide_sig();
+          Value sf = b.cf64(0), sn = b.ci64(0);
+          for (size_t i = 2; i < ts.size(); ++i) {
+            Value a = b.arg((int)i);
+            st(b, a, (int)i);  // each argument as received
+            if (ts[i] == Type::F64)
+              sf = b.add(b.mul(sf, b.cf64(3.0)), a);
+            else
+              sn = b.add(b.mul(sn, b.ci64(7)),
+                         ts[i] == Type::I32 ? b.sext(a) : a);
+          }
+          b.ret(rt == Type::F64 ? sf : rt == Type::I64 ? sn : b.narrow(sn));
+        },
+        Sig{rt, wide_sig()}, 2, extra);
+}
+
+// A frame larger than a page (probes), and one beyond 1 MB (Win64
+// ALLOC_LARGE with a 32-bit size, and SAVE_XMM128_FAR offsets).
+void test_large_frames() {
+  for (uint32_t bytes : {70000u, 1200000u})
+    check("large frame " + std::to_string(bytes), [bytes](Builder& b) {
+      Value p = b.alloca_(bytes, 16);
+      b.store(ld(b, Type::F64, 2), p, 0);
+      b.store(ld(b, Type::F64, 6), p, (int32_t)bytes - 8);
+      std::vector<Value> f;  // FP pressure: Win64 also uses xmm6-15
+      for (int i = 0; i < 20; ++i)
+        f.push_back(b.mul(ld(b, Type::F64, i), ld(b, Type::F64, i + 1)));
+      Value s = b.add(b.load(Type::F64, p, 0),
+                      b.load(Type::F64, p, (int32_t)bytes - 8));
+      for (Value v : f) s = b.add(s, v);
+      st(b, s, 0);
+      b.ret();
+    });
+  // About 48 KB of spill slots, live all at once: spill offsets pass the
+  // 32 KB reach of an a64 load or store immediate.
+  check("spill slots beyond 32 KB", [](Builder& b) {
+    std::vector<Value> f, n, v;
+    for (int i = 0; i < 3000; ++i)
+      f.push_back(b.mul(ld(b, Type::F64, i), ld(b, Type::F64, i + 7)));
+    for (int i = 0; i < 1500; ++i)
+      n.push_back(b.add(ld(b, Type::I64, i), ld(b, Type::I64, i + 3)));
+    for (int i = 0; i < 800; ++i)
+      v.push_back(b.mul(ld(b, Type::F64V, i), ld(b, Type::F64V, i + 5)));
+    Value s = f.back(), k = n.back(), w = v.back();
+    for (size_t i = f.size() - 1; i-- > 0;) s = b.add(s, f[i]);
+    for (size_t i = n.size() - 1; i-- > 0;) k = b.add(k, n[i]);
+    for (size_t i = v.size() - 1; i-- > 0;) w = b.add(w, v[i]);
+    st(b, s, 0);
+    st(b, k, 1);
+    st(b, w, 2);
+    b.ret();
+  });
+}
+
+// Decodes the Win64 UNWIND_INFO of c and checks each code against the
+// prologue instruction that ends at its offset.
+bool check_unwind(const Code& c, std::string* why) {
+  const std::vector<uint8_t>& u = c.unwind;
+  const std::vector<uint8_t>& x = c.bytes;
+  auto fail = [&](const std::string& s) {
+    *why = s;
+    return false;
+  };
+  if (u.size() < 4 || (u[0] & 7) != 1 || (u[0] >> 3) != 0 || u[3] != 0)
+    return fail("bad header");
+  const int size = u[1], n = u[2];
+  if (u.size() != 4 + 2 * (size_t)(n + (n & 1))) return fail("bad length");
+  auto slot = [&](int i) { return (int)(u[4 + 2 * i] | u[5 + 2 * i] << 8); };
+  int last = 256, pushes = 0;
+  int64_t alloc = -1;
+  for (int i = 0; i < n;) {
+    const int off = u[4 + 2 * i], op = u[5 + 2 * i] & 15,
+              info = u[5 + 2 * i] >> 4;
+    if (off > last || off > size || off > (int)x.size())
+      return fail("offsets not descending");
+    if (off < (op == 0 ? 1 : 7))
+      return fail("code offset inside the first instruction");
+    last = off;
+    const uint8_t* p = &x[(size_t)off];
+    if (op == 0) {  // PUSH_NONVOL
+      const bool rex = info >= 8;
+      if (p[-1] != (0x50 | (info & 7)) || (rex && (off < 2 || p[-2] != 0x41)))
+        return fail("push mismatch at " + std::to_string(off));
+      ++pushes;
+      i += 1;
+    } else if (op == 1 || op == 2) {  // ALLOC_LARGE / ALLOC_SMALL
+      int64_t sz;
+      if (op == 2)
+        sz = info * 8 + 8, i += 1;
+      else if (info == 0)
+        sz = slot(i + 1) * 8, i += 2;
+      else
+        sz = slot(i + 1) | (int64_t)slot(i + 2) << 16, i += 3;
+      int32_t imm32;
+      std::memcpy(&imm32, p - 4, 4);
+      const bool imm8 = p[-4] == 0x48 && p[-3] == 0x83 && p[-2] == 0xEC &&
+                        (int8_t)p[-1] == sz;
+      const bool i32 =
+          p[-7] == 0x48 && p[-6] == 0x81 && p[-5] == 0xEC && imm32 == sz;
+      if (!imm8 && !i32) return fail("alloc mismatch");
+      alloc = sz;
+    } else if (op == 8 || op == 9) {  // SAVE_XMM128 / SAVE_XMM128_FAR
+      const int64_t disp = op == 8 ? (int64_t)slot(i + 1) * 16
+                                   : (slot(i + 1) | (int64_t)slot(i + 2) << 16);
+      i += op == 8 ? 2 : 3;
+      int32_t d32;
+      std::memcpy(&d32, p - 4, 4);
+      // movaps [rsp + disp], xmm: 0F 29 (or VEX .. 29), ModRM, SIB 24, disp.
+      const bool m0 = disp == 0 && p[-2] == ((info & 7) << 3 | 4) &&
+                      p[-1] == 0x24 && p[-3] == 0x29;
+      const bool m8 = p[-3] == (0x44 | (info & 7) << 3) && p[-2] == 0x24 &&
+                      (int8_t)p[-1] == disp && p[-4] == 0x29;
+      const bool m32 = p[-6] == (0x84 | (info & 7) << 3) && p[-5] == 0x24 &&
+                       d32 == disp && p[-7] == 0x29;
+      if (!m0 && !m8 && !m32)
+        return fail("xmm save mismatch at " + std::to_string(off));
+    } else {
+      return fail("unexpected unwind op " + std::to_string(op));
+    }
+  }
+  // Entry rsp is 8 mod 16 (the return address); the body's must be 0.
+  if (pushes < 1 || alloc < 0 || (alloc + 8 * pushes) % 16 != 8)
+    return fail("frame not 16-aligned");
+  return true;
+}
+
+void test_win64_unwind() {
+  // Encoding only: runs on every host.
+  for (Target t : {Target::x64_sse2(Abi::Win64), Target::x64_avx2(Abi::Win64)})
+    for (uint32_t frame : {1u, 0u, 200u, 70000u, 1200000u}) {
+      // frame 1: few values (a frame of at most 128 bytes, ALLOC_SMALL).
+      Function fn;
+      Builder b(fn, t.lanes, Sig{Type::F64, {Type::I64, Type::I64}});
+      std::vector<Value> f, n;
+      const int nf = frame == 1 ? 2 : 16, nn = frame == 1 ? 1 : 12;
+      for (int i = 0; i < nf; ++i)
+        f.push_back(b.load(Type::F64, b.arg(0), 8 * i));
+      for (int i = 0; i < nn; ++i)
+        n.push_back(b.load(Type::I64, b.arg(0), 8 * (64 + i)));
+      if (frame == 1) frame = 0;
+      if (frame) b.store(f[0], b.alloca_(frame, 16), 0);
+      Value r = b.call(helpers()[0].ms, helpers()[0].sig, {f[0], f[1]});
+      Value sn = b.ci64(0);
+      for (Value v : n) sn = b.add(sn, v);
+      for (Value v : f) r = b.add(r, v);
+      b.store(sn, b.arg(1), 0);
+      b.ret(r);
+      Code code;
+      std::string err, why;
+      const bool ok = compile(fn, t, code, &err);
+      expect(ok, std::string("win64 compile ") + t.name() + ": " + err);
+      if (!ok) continue;
+      expect(check_unwind(code, &why), std::string("win64 unwind ") + t.name() +
+                                           " frame " + std::to_string(frame) +
+                                           ": " + why);
+    }
+}
+
+void test_fork() {
+#ifndef _WIN32
+  Function fn;
+  Builder b(fn, Target::host().lanes, Sig{Type::I64, {}});
+  b.ret(b.add(b.ci64(40), b.ci64(2)));
+  Code code;
+  std::string err;
+  if (!compile(fn, Target::host(), code, &err))
+    return expect(false, "fork: compile: " + err);
+  ExecMem m;
+  if (!install(code, m, &err)) return expect(false, "fork: install: " + err);
+  expect(current(m) && entry_as<int64_t (*)()>(m)() == 42, "fork: parent runs");
+  expect(epoch_now() == fork_epoch() && m.epoch == epoch_now(),
+         "fork: epoch_now matches fork_epoch");
+  const pid_t pid = fork();
+  if (pid == 0) {
+    if (current(m)) _exit(2);  // the parent's mapping is stale in the child
+    ExecMem m2;
+    std::string e2;
+    if (!install(code, m2, &e2)) _exit(3);
+    const int64_t r = entry_as<int64_t (*)()>(m2)();
+    release(m2);
+    release(m);  // a no-op for the parent's mapping
+    _exit(r == 42 ? 0 : 4);
+  }
+  int status = 0;
+  waitpid(pid, &status, 0);
+  expect(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+         "fork: child reinstalls (status " + std::to_string(status) + ")");
+  expect(current(m) && entry_as<int64_t (*)()>(m)() == 42,
+         "fork: parent still runs");
+  release(m);
+#endif
+}
+
+void test_verify_dump() {
+  auto rejects = [](const std::string& what,
+                    const std::function<void(Builder&)>& body) {
+    Function fn;
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    body(b);
+    std::string err;
+    expect(!verify(fn, &err) && !err.empty(), "verify rejects " + what);
+  };
+  rejects("a missing terminator", [](Builder&) {});
+  rejects("mixed operand types", [](Builder& b) {
+    st(b, b.add(ld(b, Type::I32, 0), ld(b, Type::I64, 0)), 0);
+    b.ret();
+  });
+  rejects("a lane out of range", [](Builder& b) {
+    st(b, b.extract(ld(b, Type::F64V, 0), 2), 0);
+    b.ret();
+  });
+  rejects("an i64v shift by a variable", [](Builder& b) {
+    st(b, b.shl(ld(b, Type::I64V, 0), ld(b, Type::I64, 0)), 0);
+    b.ret();
+  });
+  rejects("an i32 base address", [](Builder& b) {
+    st(b, b.load(Type::F64, ld(b, Type::I32, 0), 0), 0);
+    b.ret();
+  });
+  rejects("a branch argument count mismatch", [](Builder& b) {
+    Block j = b.block({Type::I64});
+    b.br(j, {});
+    b.set_block(j);
+    b.ret();
+  });
+  rejects("a use not dominated by its definition", [](Builder& b) {
+    Block t = b.block(), f = b.block(), j = b.block();
+    b.br_cond(ld(b, Type::I32, 0), t, {}, f, {});
+    b.set_block(t);
+    Value x = ld(b, Type::I64, 1);
+    b.br(j);
+    b.set_block(f);
+    b.br(j);
+    b.set_block(j);
+    st(b, x, 0);
+    b.ret();
+  });
+  rejects("a use in the sibling arm of its definition", [](Builder& b) {
+    Block t = b.block(), f = b.block(), j = b.block();
+    b.br_cond(ld(b, Type::I32, 0), t, {}, f, {});
+    b.set_block(t);
+    Value x = ld(b, Type::I64, 1);
+    b.br(j);
+    b.set_block(f);
+    st(b, x, 0);
+    b.br(j);
+    b.set_block(j);
+    b.ret();
+  });
+  // A long chain of diamonds: values from the entry and from each join
+  // dominate everything after them; an arm's value does not reach past its
+  // join.
+  const auto diamonds = [](Builder& b, bool leak) {
+    Value base = ld(b, Type::I64, 0), arm_val;
+    for (int k = 0; k < 2000; ++k) {
+      Block t = b.block(), f = b.block(), j = b.block();
+      b.br_cond(ld(b, Type::I32, 1), t, {}, f, {});
+      b.set_block(t);
+      if (k == 7) arm_val = ld(b, Type::I64, 1);
+      b.br(j);
+      b.set_block(f);
+      b.br(j);
+      b.set_block(j);
+    }
+    st(b, leak ? arm_val : base, 0);
+    b.ret();
+  };
+  rejects("a use of an arm's value 1993 joins later",
+          [&](Builder& b) { diamonds(b, true); });
+  {
+    Function fn;
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    diamonds(b, false);
+    std::string err;
+    expect(verify(fn, &err), "verify accepts 2000 diamonds: " + err);
+  }
+  rejects("an over-aligned alloca", [](Builder& b) {
+    st(b, b.alloca_(64, 32), 0);
+    b.ret();
+  });
+  rejects("an alloca of 2 GiB", [](Builder& b) {
+    st(b, b.alloca_(2u << 30, 16), 0);
+    b.ret();
+  });
+  // Malformed IR that the Builder cannot produce: verify must reject it
+  // without reading out of range.
+  auto rejects_raw = [](const std::string& what,
+                        const std::function<void(Function&)>& break_it) {
+    Function fn;
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    Block j = b.block();
+    Value x = ld(b, Type::I64, 0);
+    st(b, b.add(x, x), 0);
+    b.call(helpers()[6].sysv, helpers()[6].sig, {x});
+    b.br(j);
+    b.set_block(j);
+    b.ret();
+    std::string err;
+    expect(verify(fn, &err), "rejects_raw base case: " + err);
+    break_it(fn);
+    err.clear();
+    expect(!verify(fn, &err) && !err.empty(), "verify rejects " + what);
+  };
+  auto find = [](Function& fn, Op op) -> Inst& {
+    for (Inst& in : fn.insts)
+      if (in.op == op) return in;
+    return fn.insts[0];
+  };
+  rejects_raw("a branch to a missing block",
+              [&](Function& fn) { find(fn, Op::Br).a = 7; });
+  rejects_raw("call arguments past the extra pool",
+              [&](Function& fn) { find(fn, Op::Call).b = 1000; });
+  rejects_raw("a call with a bad signature index",
+              [&](Function& fn) { find(fn, Op::Call).c = 99; });
+  rejects_raw("a missing operand",
+              [&](Function& fn) { find(fn, Op::Add).b = kNone; });
+  rejects_raw("an operand id out of range",
+              [&](Function& fn) { find(fn, Op::Add).a = 1u << 20; });
+  rejects_raw("an instruction type out of range", [&](Function& fn) {
+    find(fn, Op::Ret).type = static_cast<Type>(255);
+  });
+  rejects_raw("a call signature type out of range", [&](Function& fn) {
+    fn.sigs[0].args[0] = static_cast<Type>(200);
+  });
+  rejects_raw("a param that names another block",
+              [&](Function& fn) { fn.insts[0].a = 123456; });
+  rejects_raw("a param with the wrong index",
+              [&](Function& fn) { fn.insts[1].b = 0; });
+  rejects_raw("an unplaced alloca with alignment 0", [&](Function& fn) {
+    Inst in;
+    in.op = Op::Alloca;
+    in.type = Type::I64;
+    in.a = 8;
+    in.b = 0;
+    fn.insts.push_back(in);
+  });
+
+  Function fn;
+  Builder b(fn, 2, Sig{Type::F64, {Type::I64, Type::I64}});
+  Value x = ld(b, Type::F64, 0);
+  b.ret(b.fma(x, x, b.sqrt(x), FmaKind::NegMulSub));
+  std::string err;
+  expect(verify(fn, &err), "verify accepts a valid function: " + err);
+  const std::string d = dump(fn);
+  expect(d.find("Fma.nms") != std::string::npos &&
+             d.find("Sqrt") != std::string::npos &&
+             d.find("Ret") != std::string::npos &&
+             d.find("Load [v0 + 0]") != std::string::npos,
+         "dump names the ops:\n" + d);
+  // compile() reports errors instead of failing silently.
+  Code code;
+  err.clear();
+  expect(!compile(fn, Target::x64_avx2(Abi::SysV), code, &err) && !err.empty(),
+         "compile rejects lanes that do not match the target");
+}
+
+// RoundEven (the interpreter, the folder and the SSE2 helper) must not
+// depend on the current rounding mode; FRINTN and roundsd do not.
+void test_rounding_modes() {
+  std::vector<double> xs;
+  for (int k = -40; k <= 40; ++k)
+    for (double d : {0.0, 0.25, 0.5, 0.75, 0.4999999999999999})
+      xs.push_back(k * 0.5 + (k < 0 ? -d : d));
+  xs.push_back(4503599627370495.5);
+  xs.push_back(-4503599627370495.5);
+  std::vector<double> ref;
+  for (double x : xs) ref.push_back(sem::round_even(x));
+  for (int mode : {FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO}) {
+    std::fesetround(mode);
+    bool ok = true;
+    for (size_t i = 0; i < xs.size(); ++i)
+      ok &= sem::round_even(xs[i]) == ref[i];
+    std::fesetround(FE_TONEAREST);
+    expect(ok, "round_even is independent of rounding mode " +
+                   std::to_string(mode));
+  }
+  bool ok = true;
+  for (size_t i = 0; i < xs.size(); ++i) ok &= ref[i] == std::nearbyint(xs[i]);
+  expect(ok, "round_even matches nearbyint in the default mode");
+}
+
+// [p + c1] + c2 where c1 + c2 overflows int64 (the IR's add wraps).
+void test_wrapped_address() {
+  check("wrapped address sum", [](Builder& b) {
+    Value p =
+        b.add(b.add(b.arg(0), b.ci64(INT64_MIN)), b.ci64(INT64_MAX));  // in - 1
+    st(b, b.load(Type::F64, p, 9), 0);
+    b.ret();
+  });
+}
+
+// A value that only flows around a loop into block parameters that nothing
+// reads is dead, with its parameters: the optimizer drops them, and the
+// loop keeps its result. Both edges of a BrCond into one block and a
+// parameter fed by another dead parameter are covered.
+void test_dead_params() {
+  const auto body = [](Builder& b) {
+    // for i in 0..5: acc += in[i]; dead = dead * 3.0 + i; dead2 = dead
+    Block loop = b.block({Type::I64, Type::F64, Type::F64, Type::F64}),
+          step = b.block({Type::F64, Type::F64}), done = b.block();
+    b.br(loop, {b.ci64(0), b.cf64(0), ld(b, Type::F64, 7), b.cf64(0)});
+    b.set_block(loop);
+    Value i = b.param(loop, 0), acc = b.param(loop, 1), dead = b.param(loop, 2);
+    Value acc2 = b.add(acc, b.load_idx(Type::F64, b.arg(0), i, 3));
+    Value dead2 = b.add(b.mul(dead, b.cf64(3.0)), b.i64_to_f64(i));
+    Value odd = b.cmp(Cond::Ne, b.band(i, b.ci64(1)), b.ci64(0));
+    b.br_cond(odd, step, {acc2, dead2}, step, {acc2, dead});
+    b.set_block(step);
+    Value i2 = b.add(i, b.ci64(1));
+    b.br_cond(b.cmp(Cond::Lt, i2, b.ci64(5)), loop,
+              {i2, b.param(step, 0), b.param(step, 1), b.param(step, 1)}, done,
+              {});
+    b.set_block(done);
+    st(b, acc2, 0);
+    b.ret();
+  };
+  check("dead loop parameters", body);
+  Function fn;
+  {
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    body(b);
+  }
+  optimize(fn);
+  std::string err;
+  expect(verify(fn, &err), "dead loop parameters verify: " + err);
+  size_t params = 0;
+  for (size_t k = 1; k < fn.blocks.size(); ++k)
+    params += fn.blocks[k].params.size();
+  // i and acc; step's first parameter is acc2 on both edges.
+  expect(params == 2, "dead loop parameters: " + std::to_string(params) +
+                          " parameters left, want 2");
+}
+
+// A chain of guards that all branch to one shared, cold failure block
+// (thousands of predecessors, as a log density's reject path has), run
+// natively. The dominator computation and liveness used to be quadratic
+// in such a function; bench_veclift times it.
+void test_shared_exit() {
+  const auto body = [](Builder& b) {
+    const int n = 5000;
+    Block fail = b.block({Type::F64, Type::I64});
+    b.set_cold(fail);
+    Value acc = b.cf64(0.0);
+    for (int i = 0; i < n; ++i) {
+      acc = b.add(acc, b.mul(ld(b, Type::F64, i), ld(b, Type::F64, i + 7)));
+      Block next = b.block();
+      b.br_cond(b.cmp(Cond::Ord, acc, acc), next, {}, fail, {acc, b.ci64(i)});
+      b.set_block(next);
+    }
+    st(b, acc, 0);
+    b.ret();
+    b.set_block(fail);
+    st(b, b.param(fail, 0), 1);
+    st(b, b.param(fail, 1), 2);
+    b.ret();
+  };
+  check("shared failure block with 5000 predecessors", body);
+  Function fn;
+  {
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    body(b);
+  }
+  const std::vector<uint32_t> order = rpo(fn);
+  const std::vector<uint32_t> idom = dominators(fn, order);
+  // The first guard sits in the entry block, so it dominates the failure
+  // block (block 1); each guard dominates the next.
+  bool ok = idom[1] == 0;
+  for (size_t k = 3; k < fn.blocks.size(); ++k) ok &= idom[k] == k - 1;
+  expect(ok, "shared failure block: immediate dominators");
+}
+
+// dominators() and dom_order() against dominance by definition (a
+// dominates b when b cannot be reached from the entry without a), on the
+// control flow of fuzz programs.
+void test_dominators_brute() {
+  int checked = 0;
+  for (uint64_t seed = 1; seed <= 300; ++seed) {
+    Function fn;
+    Builder b(fn, 2, Sig{Type::F64, {Type::I64, Type::I64}});
+    FuzzGen g(seed, b, false);
+    g.program();
+    const size_t nb = fn.blocks.size();
+    const std::vector<uint32_t> order = rpo(fn);
+    const std::vector<uint32_t> idom = dominators(fn, order);
+    const DomOrder dom = dom_order(idom, order);
+    auto reach = [&](uint32_t skip) {
+      std::vector<uint8_t> seen(nb, 0);
+      std::vector<uint32_t> st;
+      if (skip != 0) {
+        seen[0] = 1;
+        st.push_back(0);
+      }
+      while (!st.empty()) {
+        const uint32_t x = st.back();
+        st.pop_back();
+        Function::Edge e[2];
+        const int ns = fn.succs(fn.insts[fn.blocks[x].insts.back()], e);
+        for (int k = 0; k < ns; ++k)
+          if (e[k].block != skip && !seen[e[k].block]) {
+            seen[e[k].block] = 1;
+            st.push_back(e[k].block);
+          }
+      }
+      return seen;
+    };
+    const std::vector<uint8_t> all = reach(kNone);
+    for (uint32_t a = 0; a < nb; ++a) {
+      if (!all[a]) continue;
+      const std::vector<uint8_t> r = reach(a);
+      for (uint32_t c = 0; c < nb; ++c) {
+        if (!all[c]) continue;
+        const bool want = a == c || !r[c];
+        if (dom.dominates(a, c) != want) {
+          expect(false, "dominance of block " + std::to_string(c) + " by " +
+                            std::to_string(a) + ", seed " +
+                            std::to_string(seed));
+          return;
+        }
+        ++checked;
+      }
+    }
+  }
+  expect(checked > 10000,
+         "dominators: only " + std::to_string(checked) + " pairs checked");
+}
+
+// Store-to-load forwarding across blocks: a block with one incoming edge
+// reads what its predecessor stored, and a loop header (two edges) does
+// not take the value stored before the loop, since the back edge stores
+// another.
+void test_forward_across_blocks() {
+  const auto one_edge = [](Builder& b) {
+    Value p = b.alloca_(16);
+    b.store(ld(b, Type::F64, 3), p, 0);
+    Block next = b.block(), other = b.block();
+    b.br_cond(b.cmp(Cond::Lt, ld(b, Type::I64, 0), b.ci64(0)), next, {}, other,
+              {});
+    b.set_block(next);
+    st(b, b.load(Type::F64, p, 0), 0);
+    b.ret();
+    b.set_block(other);
+    st(b, b.load(Type::F64, p, 0), 1);
+    b.ret();
+  };
+  check("forward a store into a block with one edge", one_edge);
+  check("forward around a loop", [](Builder& b) {
+    // p[0] = in[3]; for i in 0..4: out[i] = p[0]; p[0] = p[0] * 2 + i
+    Value p = b.alloca_(16);
+    b.store(ld(b, Type::F64, 3), p, 0);
+    Block loop = b.block({Type::I64}), done = b.block();
+    b.br(loop, {b.ci64(0)});
+    b.set_block(loop);
+    Value i = b.param(loop, 0);
+    Value x = b.load(Type::F64, p, 0);
+    b.store(x, b.add(b.arg(1), b.shl(i, b.ci64(3))));
+    b.store(b.add(b.mul(x, b.cf64(2.0)), b.i64_to_f64(i)), p, 0);
+    Value i2 = b.add(i, b.ci64(1));
+    b.br_cond(b.cmp(Cond::Lt, i2, b.ci64(4)), loop, {i2}, done, {});
+    b.set_block(done);
+    b.ret();
+  });
+  Function fn;
+  {
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    one_edge(b);
+  }
+  optimize(fn);
+  int loads = 0;
+  for (const BlockData& bd : fn.blocks)
+    for (uint32_t id : bd.insts)
+      loads += fn.insts[id].op == Op::Load && fn.insts[id].type == Type::F64;
+  // in[3] only: both branch blocks read the stored value directly.
+  expect(loads == 1, "forward a store into a block with one edge: " +
+                         std::to_string(loads) + " f64 loads left, want 1");
+}
+
+// A vector load of words that were just stored one by one becomes a
+// splat and lane inserts of the stored values (the load would wait for
+// the stores to reach the cache). With one lane unknown it stays a load.
+void test_vector_from_words() {
+  for (int W : {2, 4, 8})
+    for (bool all : {true, false}) {
+      const auto body = [W, all](Builder& b) {
+        Value out = b.arg(1);
+        Value p = b.alloca_(8 * W);
+        for (int l = 0; l < W; ++l)
+          b.store(b.mul(ld(b, Type::F64, l), b.cf64(2.0 + l)), p, 8 * l);
+        // The words also go to out, which is then read back as a vector.
+        for (int l = 0; l < W; ++l) {
+          if (!all && l == W - 1) continue;
+          b.store(b.add(ld(b, Type::F64, l), b.cf64(1.0)), out, 8 * (100 + l));
+        }
+        // An i32 word: the lane's f64 is not known.
+        if (!all) b.store(b.ci32(7), out, 8 * (100 + W - 1));
+        st(b, b.load(Type::F64V, p, 0), 0);
+        st(b, b.add(b.load(Type::F64V, out, 8 * 100), b.splat(b.cf64(0.5))), 1);
+        b.ret();
+      };
+      const std::string what =
+          "vector load of stored words W=" + std::to_string(W) +
+          (all ? "" : ", one unknown");
+      check(what, body, Type::Void, W);
+      Function fn;
+      {
+        Builder b(fn, W, Sig{Type::Void, {Type::I64, Type::I64}});
+        body(b);
+      }
+      optimize(fn);
+      int vloads = 0;
+      for (const BlockData& bd : fn.blocks)
+        for (uint32_t id : bd.insts)
+          vloads +=
+              fn.insts[id].op == Op::Load && fn.insts[id].type == Type::F64V;
+      expect(vloads == (all ? 0 : 1),
+             what + ": " + std::to_string(vloads) + " vector loads left");
+    }
+  // Words that were only loaded stay one vector load: no store to wait for.
+  for (int W : {2, 4}) {
+    const auto body = [](Builder& b) {
+      Value in = b.arg(0);
+      Value s = b.load(Type::F64, in, 0);
+      for (int l = 1; l < b.lanes(); ++l)
+        s = b.add(s, b.load(Type::F64, in, 8 * l));
+      Value v = b.load(Type::F64V, in, 0);  // before any store to out
+      st(b, s, 0);
+      st(b, v, 1);
+      b.ret();
+    };
+    check("vector load of loaded words W=" + std::to_string(W), body,
+          Type::Void, W);
+    Function fn;
+    {
+      Builder b(fn, W, Sig{Type::Void, {Type::I64, Type::I64}});
+      body(b);
+    }
+    optimize(fn);
+    int vloads = 0;
+    for (const BlockData& bd : fn.blocks)
+      for (uint32_t id : bd.insts)
+        vloads +=
+            fn.insts[id].op == Op::Load && fn.insts[id].type == Type::F64V;
+    expect(vloads == 1, "vector load of loaded words W=" + std::to_string(W) +
+                            ": " + std::to_string(vloads) +
+                            " vector loads, want 1");
+  }
+}
+
+// Memory tags (MemTag, kCallNoMem): what the optimizer may assume, checked
+// in the optimized IR, and every program also run against the interpreter.
+// in is readonly (class 1); out's f64 words are class 2 and its integer
+// words class 3, as in the fuzzer.
+constexpr uint8_t kIn = 1, kOutF = 2, kOutI = 3;
+const MemTag kInTag{kIn, true, true}, kOutFTag{kOutF, false, true},
+    kOutITag{kOutI, false, true};
+
+// Loads and stores of `t` at [base + disp] (any base when base is kNone),
+// in the given blocks (all when empty).
+int count_mem(const Function& fn, Op op, Type t, int32_t disp,
+              const std::vector<uint32_t>& blocks = {}) {
+  int n = 0;
+  for (uint32_t b = 0; b < fn.blocks.size(); ++b) {
+    if (!blocks.empty() &&
+        std::find(blocks.begin(), blocks.end(), b) == blocks.end())
+      continue;
+    for (uint32_t id : fn.blocks[b].insts) {
+      const Inst& in = fn.insts[id];
+      n += in.op == op && in.type == t && !is_indexed(in) &&
+           (int32_t)in.b == disp;
+    }
+  }
+  return n;
+}
+Function optimized(const std::function<void(Builder&, bool)>& body) {
+  Function fn;
+  {
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    body(b, false);
+  }
+  optimize(fn);
+  std::string err;
+  if (!verify(fn, &err)) expect(false, "optimized program verifies: " + err);
+  return fn;
+}
+
+void test_memory_tags() {
+  const Helper& hdd = helpers()[0];  // h_dd: no memory
+  const Helper& bump = helpers().back();
+  // x = out[0]; a store elsewhere; y = out[0]: the store's class decides
+  // whether y is x.
+  const auto reload = [&](int kind) {
+    return [&, kind](Builder& b, bool ms) {
+      Value out = b.arg(1);
+      Value x = b.load(Type::F64, out, 0, kOutFTag);
+      Value v = ld(b, Type::I64, 1);
+      Value i = b.band(ld(b, Type::I64, 2), b.ci64(15));
+      switch (kind) {
+        case 0:  // an integer word by index (class 3): y is x
+          b.store_idx(v, b.add(out, b.ci64(128 * 8)), i, 3, kOutITag);
+          break;
+        case 1:  // f64 words by index (class 2): reload
+          b.store_idx(ld(b, Type::F64, 4), out, i, 3, kOutFTag);
+          break;
+        case 2:  // an untagged store: reload
+          b.store_idx(v, b.add(out, b.ci64(128 * 8)), i, 3);
+          break;
+        case 3:  // a call that touches no memory: y is x
+          b.store(b.call(ms ? hdd.ms : hdd.sysv, hdd.sig,
+                         {x, ld(b, Type::F64, 5)}, true),
+                  out, 8);
+          break;
+        case 4:  // the same call, not marked: reload
+          b.store(
+              b.call(ms ? hdd.ms : hdd.sysv, hdd.sig, {x, ld(b, Type::F64, 5)}),
+              out, 8);
+          break;
+        default:  // a call that writes out[0]
+          b.call(ms ? bump.ms : bump.sysv, bump.sig, {out, x});
+          break;
+      }
+      Value y = b.load(Type::F64, out, 0, kOutFTag);
+      b.store(b.sub(y, x), out, 16, kOutFTag);
+      b.ret();
+    };
+  };
+  const char* names[] = {"class 3 store", "class 2 store", "untagged store",
+                         "nomem call",    "call",          "writing call"};
+  const int want[] = {1, 2, 2, 1, 2, 2};
+  for (int k = 0; k < 6; ++k) {
+    check_ms(std::string("tags: reload after a ") + names[k], reload(k));
+    const Function fn = optimized(reload(k));
+    const int n = count_mem(fn, Op::Load, Type::F64, 0);
+    expect(n == want[k], std::string("tags: loads of out[0] after a ") +
+                             names[k] + ": " + std::to_string(n));
+  }
+  // A readonly load is one value across stores and calls that may write
+  // memory, and across blocks (value numbering over the dominator tree).
+  const auto ro = [&](Builder& b, bool ms) {
+    Value in = b.arg(0), out = b.arg(1);
+    Value x = b.load(Type::F64, in, 24, kInTag);
+    b.call(ms ? bump.ms : bump.sysv, bump.sig, {out, x});
+    b.store(x, out, 8);  // untagged
+    Block t = b.block(), f = b.block();
+    b.br_cond(b.cmp(Cond::Lt, ld(b, Type::I64, 3), b.ci64(0)), t, {}, f, {});
+    b.set_block(t);
+    st(b, b.add(b.load(Type::F64, in, 24, kInTag), x), 3);
+    b.ret();
+    b.set_block(f);
+    st(b, b.mul(b.load(Type::F64, in, 24, kInTag), x), 4);
+    b.ret();
+  };
+  check_ms("tags: readonly loads", ro);
+  {
+    const Function fn = optimized(ro);
+    expect(count_mem(fn, Op::Load, Type::F64, 24) == 1,
+           "tags: one readonly load of in[3]");
+  }
+  // Dead stores: an overwritten store goes, unless a TrapIf exit (which
+  // hands memory back) or a load that may alias it comes between.
+  const auto dse = [&](int kind) {
+    return [kind](Builder& b, bool) {
+      // Readonly loads of in, which no store to out can feed.
+      Value in = b.arg(0), out = b.arg(1);
+      Value x = b.load(Type::F64, in, 8, kInTag),
+            y = b.load(Type::F64, in, 16, kInTag);
+      b.store(x, out, 40, kOutFTag);
+      if (kind == 1)
+        b.trap_if(
+            b.cmp(Cond::Lt, b.load(Type::I64, in, 8 * 67, kInTag), b.ci64(0)),
+            7);
+      if (kind == 2) {
+        Value i = b.band(b.load(Type::I64, in, 8 * 66, kInTag), b.ci64(15));
+        b.store(b.load_idx(Type::F64, out, i, 3, kOutFTag), out, 8 * 9,
+                kOutFTag);
+      }
+      b.store(y, out, 40, kOutFTag);
+      b.ret(b.ci32(0));
+    };
+  };
+  for (int k = 0; k < 3; ++k) {
+    const char* nm[] = {"", " across a TrapIf", " read between"};
+    Function fn;
+    {
+      Builder b(fn, 2, Sig{Type::I32, {Type::I64, Type::I64}});
+      dse(k)(b, false);
+    }
+    optimize(fn);
+    const int n = count_mem(fn, Op::Store, Type::F64, 40);
+    expect(n == (k == 0 ? 1 : 2),
+           std::string("tags: dead store") + nm[k] + ": " + std::to_string(n));
+    check_ms(std::string("tags: dead store") + nm[k], dse(k), Type::I32);
+  }
+  // Loops: for i < n (n = in[64 + 4] & 7 = 7): acc += in[2] (readonly, movable:
+  // hoisted), out[100] = out[100] * 0.5 + in[i] (promoted: no access in the
+  // loop), with a cold arm that calls h_bump on out[100] when in[i] < 0,
+  // and a TrapIf exit. `taint`: an untagged store in the loop (out's
+  // integer half) may alias out[100], so it stays in memory; the readonly
+  // load is still hoisted.
+  uint32_t head = 0, body_b = 0, arm_b = 0, join_b = 0;
+  const auto loop = [&](bool taint, bool movable, bool trap) {
+    return [&, taint, movable, trap](Builder& b, bool ms) {
+      Value in = b.arg(0), out = b.arg(1);
+      Value n = b.band(ld(b, Type::I64, 4), b.ci64(7));
+      // out starts as 0x5A5A... (about 1e127): small words show updates.
+      b.store(b.cf64(0.25), out, 800, kOutFTag);
+      b.store(b.cf64(-0.75), out, 808, kOutFTag);
+      const Block h = b.block({Type::I64, Type::F64}), body = b.block(),
+                  arm = b.block(), join = b.block(), done = b.block();
+      head = h.id;
+      body_b = body.id;
+      arm_b = arm.id;
+      join_b = join.id;
+      b.set_cold(arm);
+      b.br(h, {b.ci64(0), b.cf64(0)});
+      b.set_block(h);
+      Value i = b.param(h, 0), acc = b.param(h, 1);
+      b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+      b.set_block(body);
+      MemTag inv = kInTag;
+      inv.movable = movable;
+      Value k = b.load(Type::F64, in, 16, inv);
+      Value e = b.load_idx(Type::F64, in, i, 3, kInTag);
+      Value w = b.load(Type::F64, out, 800, kOutFTag);
+      b.store(b.fma(w, b.cf64(0.5), e), out, 800, kOutFTag);
+      if (taint)  // an untagged store by index: it may hit out[100]
+        b.store_idx(i, b.add(out, b.ci64(128 * 8)), b.band(i, b.ci64(3)), 3);
+      if (trap) b.trap_if(b.cmp(Cond::Gt, e, b.cf64(1e300)), 3);
+      b.br_cond(b.cmp(Cond::Lt, e, b.cf64(0)), arm, {}, join, {});
+      b.set_block(arm);
+      b.call(ms ? bump.ms : bump.sysv, bump.sig, {b.add(out, b.ci64(800)), k});
+      b.br(join, {});
+      b.set_block(join);
+      b.br(h, {b.add(i, b.ci64(1)), b.add(acc, k)});
+      b.set_block(done);
+      st(b, acc, 5);
+      b.ret(b.ci32(0));
+    };
+  };
+  for (int k = 0; k < 4; ++k) {
+    const bool taint = k == 1, movable = k != 2, trap = k != 3;
+    const std::string nm =
+        std::string("tags: loop") + (taint ? ", untagged store" : "") +
+        (movable ? "" : ", not movable") + (trap ? "" : ", no TrapIf");
+    check_ms(nm, loop(taint, movable, trap), Type::I32);
+    Function fn;
+    {
+      Builder b(fn, 2, Sig{Type::I32, {Type::I64, Type::I64}});
+      loop(taint, movable, trap)(b, false);
+    }
+    optimize(fn);
+    std::string err;
+    expect(verify(fn, &err), nm + " verifies: " + err);
+    const std::vector<uint32_t> hot = {head, body_b, join_b};
+    const int inv = count_mem(fn, Op::Load, Type::F64, 16, hot);
+    expect(inv == (movable ? 0 : 1),
+           nm + ": loads of in[2] in the loop: " + std::to_string(inv));
+    const int mem = count_mem(fn, Op::Load, Type::F64, 800, hot) +
+                    count_mem(fn, Op::Store, Type::F64, 800, hot);
+    // Promoted: memory is written back before the TrapIf (one store), and
+    // around the cold call only in the arm and at the exit.
+    expect(
+        mem == (taint  ? 2
+                : trap ? 1
+                       : 0),
+        nm + ": accesses of out[100] in the hot loop: " + std::to_string(mem));
+  }
+  // A movable load that a store in the loop may change stays in the loop:
+  // for i < n: k = out[101]; out[100 + (i & 1)] = k + in[i]; acc += k.
+  // And one that a call may change: the same with h_bump(out + 101).
+  for (int k = 0; k < 2; ++k) {
+    const bool call = k == 1;
+    check_ms(
+        call ? "tags: no hoist past a call" : "tags: no hoist past a store",
+        [&, call](Builder& b, bool ms) {
+          Value in = b.arg(0), out = b.arg(1);
+          Value n = b.band(ld(b, Type::I64, 4), b.ci64(7));
+          b.store(b.cf64(0.25), out, 800, kOutFTag);
+          b.store(b.cf64(-0.75), out, 808, kOutFTag);
+          const Block h = b.block({Type::I64, Type::F64}), body = b.block(),
+                      done = b.block();
+          b.br(h, {b.ci64(0), b.cf64(0)});
+          b.set_block(h);
+          Value i = b.param(h, 0), acc = b.param(h, 1);
+          b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+          b.set_block(body);
+          Value kv = b.load(Type::F64, out, 808, kOutFTag);
+          Value e = b.load_idx(Type::F64, in, i, 3, kInTag);
+          if (call)
+            b.call(ms ? bump.ms : bump.sysv, bump.sig,
+                   {b.add(out, b.ci64(808)), e});
+          else
+            b.store_idx(b.add(kv, e), b.add(out, b.ci64(800)),
+                        b.band(i, b.ci64(1)), 3, kOutFTag);
+          b.br(h, {b.add(i, b.ci64(1)), b.add(acc, kv)});
+          b.set_block(done);
+          st(b, acc, 5);
+          b.ret();
+        });
+  }
+  // A loop around an irreducible cycle: X enters A or B, A updates
+  // out[100] and goes to B, B goes back to A twice in all. Neither A nor B
+  // heads a natural loop, so out[100] must not be carried around A-B as if
+  // it did not change there.
+  {
+    const auto irr = [&](Builder& b, bool) {
+      Value in = b.arg(0), out = b.arg(1);
+      Value n = b.band(ld(b, Type::I64, 4), b.ci64(7));
+      b.store(b.cf64(0.25), out, 800, kOutFTag);
+      const Block h = b.block({Type::I64}), x = b.block(),
+                  a = b.block({Type::I64}), bl = b.block({Type::I64}),
+                  latch = b.block(), done = b.block();
+      b.br(h, {b.ci64(0)});
+      b.set_block(h);
+      Value i = b.param(h, 0);
+      b.br_cond(b.cmp(Cond::Lt, i, n), x, {}, done, {});
+      b.set_block(x);
+      b.br_cond(b.cmp(Cond::Eq, b.band(i, b.ci64(1)), b.ci64(0)), a,
+                {b.ci64(0)}, bl, {b.ci64(0)});
+      b.set_block(a);
+      Value j = b.param(a, 0);
+      Value e = b.load_idx(Type::F64, in, i, 3, kInTag);
+      Value w = b.load(Type::F64, out, 800, kOutFTag);
+      b.store(b.fma(w, b.cf64(0.5), e), out, 800, kOutFTag);
+      b.br(bl, {b.add(j, b.ci64(1))});
+      b.set_block(bl);
+      Value jb = b.param(bl, 0);
+      b.br_cond(b.cmp(Cond::Lt, jb, b.ci64(2)), a, {jb}, latch, {});
+      b.set_block(latch);
+      b.br(h, {b.add(i, b.ci64(1))});
+      b.set_block(done);
+      b.ret();
+    };
+    check_ms("tags: loop around an irreducible cycle", irr);
+  }
+  // A word that a movable load reads and a store that is not movable
+  // writes: promotion would write it back where no store ran, which only
+  // a movable store allows. It stays in memory.
+  {
+    const auto ldst = [&](Builder& b, bool) {
+      Value in = b.arg(0), out = b.arg(1);
+      Value n = b.band(ld(b, Type::I64, 4), b.ci64(7));
+      b.store(b.cf64(0.25), out, 800, kOutFTag);
+      const Block h = b.block({Type::I64}), body = b.block(), done = b.block();
+      head = h.id;
+      body_b = body.id;
+      b.br(h, {b.ci64(0)});
+      b.set_block(h);
+      Value i = b.param(h, 0);
+      b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+      b.set_block(body);
+      Value e = b.load_idx(Type::F64, in, i, 3, kInTag);
+      Value w = b.load(Type::F64, out, 800, kOutFTag);
+      MemTag fixed = kOutFTag;
+      fixed.movable = false;
+      b.store(b.fma(w, b.cf64(0.5), e), out, 800, fixed);
+      b.br(h, {b.add(i, b.ci64(1))});
+      b.set_block(done);
+      b.ret();
+    };
+    check_ms("tags: loop, store not movable", ldst);
+    const Function fn = optimized(ldst);
+    const int mem = count_mem(fn, Op::Load, Type::F64, 800, {head, body_b}) +
+                    count_mem(fn, Op::Store, Type::F64, 800, {head, body_b});
+    expect(mem == 2,
+           "tags: loop, store not movable: accesses of out[100] in "
+           "the loop: " +
+               std::to_string(mem));
+  }
+  // Exits that carry arguments into one block: done(acc) is reached from
+  // the header and from the body, so promotion splits both edges to write
+  // out[100] back.
+  {
+    const auto exits = [&](Builder& b, bool) {
+      Value in = b.arg(0), out = b.arg(1);
+      Value n = b.band(ld(b, Type::I64, 4), b.ci64(7));
+      b.store(b.cf64(0.25), out, 800, kOutFTag);
+      const Block h = b.block({Type::I64, Type::F64}), body = b.block(),
+                  done = b.block({Type::F64});
+      b.br(h, {b.ci64(0), b.cf64(1)});
+      b.set_block(h);
+      Value i = b.param(h, 0), acc = b.param(h, 1);
+      b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {acc});
+      b.set_block(body);
+      Value e = b.load_idx(Type::F64, in, i, 3, kInTag);
+      Value w = b.load(Type::F64, out, 800, kOutFTag);
+      Value nw = b.fma(w, b.cf64(0.5), e);
+      b.store(nw, out, 800, kOutFTag);
+      Value acc2 = b.add(acc, nw);
+      b.br_cond(b.cmp(Cond::Gt, nw, b.cf64(1e300)), done, {acc2}, h,
+                {b.add(i, b.ci64(1)), acc2});
+      b.set_block(done);
+      st(b, b.param(done, 0), 5);
+      b.ret();
+    };
+    check_ms("tags: loop exits with arguments", exits);
+  }
+  // The verifier and the dump.
+  {
+    Function fn;
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    Value x = b.load(Type::F64, b.arg(0), 8, kInTag);
+    b.store(x, b.arg(1), 0, kOutFTag);
+    b.call(hdd.sysv, hdd.sig, {x, x}, true);
+    b.ret();
+    const std::string d = dump(fn);
+    expect(d.find("alias1 readonly movable") != std::string::npos &&
+               d.find("alias2 movable") != std::string::npos &&
+               d.find("nomem") != std::string::npos,
+           "tags: dump shows them");
+    std::string err;
+    expect(verify(fn, &err), "tags: verify accepts them: " + err);
+    fn.insts[fn.blocks[0].insts[1]].aux2 |= kMemReadonly;  // the store
+    expect(!verify(fn, &err), "tags: verify rejects a readonly store");
+  }
+}
+}  // namespace
+
+// A C function of pointers (sig_of marks them): *p = *p * 0.5 + x, and
+// the next word.
+double* h_ptr_step(double* p, double x) {
+  *p = *p * 0.5 + x;
+  return p + 1;
+}
+#if defined(VLT_MS_ABI)
+VLT_MSABI double* h_ptr_step_ms(double* p, double x) {
+  *p = *p * 0.5 + x;
+  return p + 1;
+}
+#endif
+
+// Pointer arguments and results (Sig::ptr_args and ptr_ret, as sig_of
+// marks them): 64-bit targets pass them as i64, WebAssembly as i32, in the
+// entry's own signature and in calls.
+void test_pointer_sigs() {
+  const Sig s = sig_of(&h_ptr_step);
+  expect(s.ret == Type::I64 && s.ptr_ret && s.args.size() == 2 &&
+             s.args[0] == Type::I64 && s.args[1] == Type::F64 &&
+             s.ptr_args == 1,
+         "sig_of marks pointer arguments and results");
+  {
+    void (*copy)(double*, const double*, int64_t, uint32_t) = nullptr;
+    const Sig c = sig_of(copy);
+    expect(c.ret == Type::Void && !c.ptr_ret && c.ptr_args == 3 &&
+               c.args == std::vector<Type>{Type::I64, Type::I64, Type::I64,
+                                           Type::I32},
+           "sig_of of a void function");
+  }
+  {
+    Function fn;
+    Builder b(fn, 2, Sig{Type::Void, {Type::I32}, 1, false});
+    b.ret();
+    std::string e;
+    expect(!verify(fn, &e), "verify rejects a pointer mark on an i32");
+  }
+  wasm_extras().push_back({(const void*)&h_ptr_step, "h_ptr_step", s});
+  InterpOptions io = helper_thunks();
+  io.thunks.push_back({(const void*)&h_ptr_step, thunk_for<&h_ptr_step>});
+  const void* ms_fn = (const void*)&h_ptr_step;
+#if defined(VLT_MS_ABI)
+  ms_fn = (const void*)&h_ptr_step_ms;
+  io.thunks.push_back({ms_fn, thunk_for<&h_ptr_step>});
+#endif
+  Sig entry{Type::F64, {Type::I64, Type::I64}};
+  entry.ptr_args = 3;
+  ++g_cases;
+  const int bad = differential(
+      [&](Builder& b, bool ms) {
+        Value p = b.add(b.arg(1), b.ci64(8));
+        for (int k = 0; k < 5; ++k)
+          p = b.call(ms ? ms_fn : (const void*)&h_ptr_step, s,
+                     {p, ld(b, Type::F64, k + 2)});
+        b.store(b.load(Type::F64, b.arg(0), 16), p, 0);
+        b.ret(b.load(Type::F64, b.arg(1), 8));
+      },
+      entry, 2, make_buffers(), io, "pointer arguments and results", &g_runs,
+      &g_targets);
+  if (bad) ++g_fail;
+  // A TrapIf in a function whose result is a pointer returns its code as
+  // that result (an i32 in WebAssembly). The trap always fires here, so
+  // that every target returns the same value.
+  Sig pret{Type::I64, {Type::I64, Type::I64}};
+  pret.ptr_args = 3;
+  pret.ptr_ret = true;
+  ++g_cases;
+  if (differential(
+          [&](Builder& b, bool) {
+            b.trap_if(b.cmp(Cond::Ne, b.arg(0), b.ci64(0)), 7);
+            b.ret(b.add(b.arg(1), b.ci64(8)));
+          },
+          pret, 2, make_buffers(), io, "TrapIf with a pointer result", &g_runs,
+          &g_targets))
+    ++g_fail;
+}
+
+int main() {
+  wasm_enable("unit");
+  test_pointer_sigs();
+  test_rounding_modes();
+  test_wrapped_address();
+  test_verify_dump();
+  test_dead_params();
+  test_forward_across_blocks();
+  test_vector_from_words();
+  test_memory_tags();
+  test_shared_exit();
+  test_dominators_brute();
+  test_win64_unwind();
+  test_fork();
+  test_arith();
+  test_unary();
+  test_fma();
+  test_cmp_select();
+  test_conversions();
+  test_lanes();
+  test_memory();
+  test_calls();
+  test_pressure_loops();
+  test_loop_copies();
+  test_cold_blocks();
+  test_hot_calls();
+  test_pick_intervals();
+  test_callee_saved_choice();
+  test_save_at_def();
+  test_keep_long_values();
+  test_loop_align();
+  test_far_branches();
+  test_f64_constants();
+  test_int_to_f64_live();
+  test_trap_if();
+  test_const_operands();
+  test_branch_on_compare();
+  test_select_on_compare();
+  test_wide_args();
+  test_large_frames();
+  g_fail += wasm_report("veclift unit");
+  std::printf("veclift unit: %d cases, %d native runs on", g_cases, g_runs);
+  for (const std::string& n : g_targets) std::printf(" %s", n.c_str());
+  std::printf("; %d failed\n", g_fail);
+  return g_fail ? 1 : 0;
+}

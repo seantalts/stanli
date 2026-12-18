@@ -4,7 +4,7 @@
 # the standard streams, abort/exit, the assert failure path, sprintf, or the
 # C rand family. The objects are stanli_ir_objects, stanli_runtime_objects
 # and the sources that only the shared library compiles (capi.cpp,
-# function.cpp, build_id.cpp), plus the microjit library (libs/microjit);
+# function.cpp, build_id.cpp), plus the veclift library (libs/veclift);
 # no file among them is exempt. On macOS it also links those objects into a
 # scratch library and checks that, because the linker adds code from
 # compiler-rt (an availability check there calls __assert_rtn). Not covered:
@@ -48,7 +48,7 @@ cmake -B "$BUILD_DIR" -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release \
   "${EXTRA_FLAGS[@]}"
 jobs=$(tools/build_jobs.sh)
 cmake --build "$BUILD_DIR" --target stanli_ir_objects stanli_runtime_objects \
-  microjit --parallel "$jobs"
+  veclift --parallel "$jobs"
 cmake --build "$BUILD_DIR" --target runtime/src/capi.cpp.o \
   runtime/src/function.cpp.o runtime/src/build_id.cpp.o --parallel "$jobs"
 
@@ -96,7 +96,7 @@ while IFS= read -r -d '' obj; do
 done < <(find "$BUILD_DIR/CMakeFiles/stanli_ir_objects.dir" \
               "$BUILD_DIR/CMakeFiles/stanli_runtime_objects.dir" \
               "$BUILD_DIR/CMakeFiles/stanli_shared.dir" \
-              "$BUILD_DIR/libs/microjit/CMakeFiles/microjit.dir" \
+              "$BUILD_DIR/libs/veclift/CMakeFiles/veclift.dir" \
               -name '*.o' -print0)
 
 # On macOS the C++ runtime is a system library, so compiler-rt is the only

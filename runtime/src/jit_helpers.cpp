@@ -2,8 +2,8 @@
 // Kept apart from jit_lower.cpp because they include Stan Math through
 // stanlir_semantics.hpp. None of them throws: an exception is stored in the
 // frame and the helper returns 1.
-#include "jit_microjit.hpp"
-// A build without the JIT (jit_microjit.hpp: STANLI_CPPJIT_FRONTEND) compiles
+#include "jit_veclift.hpp"
+// A build without the JIT (jit_veclift.hpp: STANLI_CPPJIT_FRONTEND) compiles
 // this file to nothing.
 #ifdef STANLI_CPPJIT_FRONTEND
 
@@ -802,7 +802,7 @@ int32_t h_fill_ctxs(IrFrame* f, const CtxFill* c) noexcept {
     ctx.unit_seed = s->unit_seed;
     ctx.state = f->states ? f->states[s->site] : nullptr;
     // h_kernel_dyn sets these on each call too; a ranged call that
-    // jit_microjit_ops.cpp makes inline reads them from here.
+    // jit_veclift_ops.cpp makes inline reads them from here.
     ctx.dyn_lengths = s->dyn_lengths;
     ctx.dyn_extent_in = s->dyn_extent_in;
     ctx.dyn_capacity = s->dyn_capacity;
