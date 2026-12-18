@@ -2,10 +2,12 @@
 //   - OP_BERNOULLI_LOGIT_GLM_LPMF
 //   - OP_POISSON_LOG_GLM_LPMF
 //   - OP_NEG_BINOMIAL_2_LOG_GLM_LPMF
+//   - OP_NORMAL_ID_GLM_LPDF
 //
 // Zero Stan Math autodiff tape (no rvar, no var, no nested_rev_autodiff) and
 // no <stan/math/prim.hpp> aggregate: only Eigen + prim/err + digamma.
 #include <stanli/block_math_prim.hpp>
+#include <stanli/dense_blas.hpp>
 #include <stanli/density_layout.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
@@ -17,6 +19,7 @@
 #include <stan/math/prim/err/check_nonnegative.hpp>
 #include <stan/math/prim/err/check_positive_finite.hpp>
 #include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/fun/constants.hpp>
 #include <stan/math/prim/fun/digamma.hpp>
 #include <stan/math/prim/fun/lgamma.hpp>
 
@@ -26,6 +29,7 @@
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace stanli {
@@ -582,6 +586,256 @@ void neg_binomial_2_log_glm_fwd(KernelCtx& ctx) {
     ctx.scratch[ctx.in[0].len + ctx.in[1].len + ctx.in[2].len + ctx.in[3].len] =
         mask != 0 ? 1.0 : 0.0;
   }
+}
+
+}  // namespace dens
+
+// ============================================================================
+// OP_NORMAL_ID_GLM_LPDF
+// ============================================================================
+//
+// normal_id_glm_lpdf(y | X, alpha, beta, sigma): Stan Math's prim
+// implementation step for step, its checks in its order, and its Eigen
+// expressions, so that the sums round as Stan Math's do. A y, alpha or sigma
+// of length 1 is a scalar. The scratch (normal_id_glm_scratch) holds y's
+// partials only when y is active and X's only when X is active, then those
+// of alpha, beta and sigma, so a large data design matrix takes no scratch.
+
+namespace {
+
+using GlmVec = Eigen::VectorXd;
+using GlmMat = Eigen::MatrixXd;
+using GlmArr = Eigen::ArrayXd;
+using GlmCVec = Eigen::Map<const GlmVec>;
+using GlmCMat = Eigen::Map<const GlmMat>;
+using GlmCArr = Eigen::Map<const GlmArr>;
+
+// Accelerate's dgemv for X * beta and X' * d: a large dense data design with
+// data y and an active beta. fuse_glm_gather leaves exactly these calls to
+// this kernel (blas::prefers_direct_normal_glm).
+bool nid_glm_use_blas(const KernelCtx& ctx, const DensityMode& mode,
+                      int64_t rows, int64_t cols, bool row_x) {
+#ifdef STANLI_ACCELERATE
+  const blas::Thresholds& t = blas::thresholds();
+  return !ctx.dyn_lengths && !row_x && !mode.is_active(0) &&
+         !mode.is_active(1) && mode.is_active(3) &&
+         ctx.in[1].len == rows * cols && rows >= t.glm_min_rows &&
+         cols >= t.glm_min_cols && blas::active();
+#else
+  (void)ctx;
+  (void)mode;
+  (void)rows;
+  (void)cols;
+  (void)row_x;
+  return false;
+#endif
+}
+
+template <typename F>
+void with_scalar_or_array(const Desc& d, int64_t n, F&& f) {
+  if (d.len == 1)
+    f(d.data[0]);
+  else
+    f(GlmCArr(d.data, n));
+}
+
+}  // namespace
+
+namespace dens {
+
+void normal_id_glm_fwd(KernelCtx& ctx) {
+  static constexpr const char* kFn = "normal_id_glm_lpdf";
+  const GlmLayout layout = glm_layout(ctx.idata, ctx.n_idata);
+  const bool row_x = layout.row_vector_design();
+  const int64_t cols = layout.cols;
+  const Desc& y = ctx.in[0];
+  const Desc& x = ctx.in[1];
+  const Desc& alpha = ctx.in[2];
+  const Desc& beta = ctx.in[3];
+  const Desc& sigma = ctx.in[4];
+  const int64_t N = row_x ? y.len : layout.rows;
+  const DensityMode mode = density_mode(ctx);
+  const unsigned mask = mode.active & 0x1fu;
+
+  if (y.len != 1 && y.len != N)
+    stan::math::check_consistent_size(kFn, "Vector of dependent variables",
+                                      GlmCVec(y.data, y.len), (size_t)N);
+  if (beta.len != cols)
+    stan::math::check_consistent_size(
+        kFn, "Weight vector", GlmCVec(beta.data, beta.len), (size_t)cols);
+  if (sigma.len != 1 && sigma.len != N)
+    stan::math::check_consistent_size(kFn, "Vector of scale parameters",
+                                      GlmCVec(sigma.data, sigma.len),
+                                      (size_t)N);
+  if (alpha.len != 1 && alpha.len != N)
+    stan::math::check_consistent_size(
+        kFn, "Vector of intercepts", GlmCVec(alpha.data, alpha.len), (size_t)N);
+  if (sigma.len == 1)
+    stan::math::check_positive_finite(kFn, "Scale vector", sigma.data[0]);
+  else
+    stan::math::check_positive_finite(kFn, "Scale vector",
+                                      GlmCVec(sigma.data, sigma.len));
+
+  // The partials' slots, in normal_id_glm_scratch's layout.
+  const bool record = !values_only(ctx) && ctx.scratch != nullptr;
+  double* d_y = nullptr;
+  double* d_x = nullptr;
+  double* d_alpha = nullptr;
+  int64_t n_partials = 0;
+  if (record) {
+    double* p = ctx.scratch;
+    if (mode.is_active(0)) d_y = p, p += y.len;
+    if (mode.is_active(1)) d_x = p, p += x.len;
+    d_alpha = p;
+    n_partials = (d_alpha - ctx.scratch) + alpha.len + beta.len + sigma.len;
+    std::fill_n(ctx.scratch, n_partials, 0.0);
+  }
+  double* d_beta = record ? d_alpha + alpha.len : nullptr;
+  double* d_sigma = record ? d_beta + beta.len : nullptr;
+  if (y.len == 0 || sigma.len == 0 || (mode.propto && mask == 0)) {
+    ctx.out.data[0] = 0.0;
+    return;
+  }
+
+  ScratchMark scratch(ctx_scratch(ctx));
+  Eigen::Map<GlmArr> y_scaled(scratch.alloc<double>(static_cast<size_t>(N)), N);
+  const GlmCVec beta_v(beta.data, cols);
+  const bool blas_path = nid_glm_use_blas(ctx, mode, layout.rows, cols, row_x);
+  double y_scaled_sq_sum = 0.0;
+  // y_scaled = (y - X * beta - alpha) / sigma, then the partials.
+  with_scalar_or_array(sigma, N, [&](const auto& sigma_v) {
+    using SigmaT = std::decay_t<decltype(sigma_v)>;
+    constexpr bool kSigmaVec = !std::is_same_v<SigmaT, double>;
+    const auto inv_sigma = [&] {
+      if constexpr (kSigmaVec)
+        return GlmArr(1.0 / sigma_v);
+      else
+        return 1.0 / sigma_v;
+    }();
+    with_scalar_or_array(y, N, [&](const auto& y_v) {
+      with_scalar_or_array(alpha, N, [&](const auto& alpha_v) {
+        if (row_x) {
+          const double xb =
+              (Eigen::Map<const Eigen::RowVectorXd>(x.data, cols) * beta_v)
+                  .coeff(0, 0);
+          y_scaled = (y_v - xb - alpha_v) * inv_sigma;
+        } else {
+          if (blas_path) {
+#ifdef STANLI_ACCELERATE
+            blas::gemv(false, N, cols, 1.0, x.data, N, beta.data, 0.0,
+                       y_scaled.data());
+#endif
+          } else {
+            y_scaled.matrix().noalias() = GlmCMat(x.data, N, cols) * beta_v;
+          }
+          y_scaled = (y_v - y_scaled - alpha_v) * inv_sigma;
+        }
+      });
+    });
+    if (!record) {
+      y_scaled_sq_sum = (y_scaled * y_scaled).sum();
+      return;
+    }
+    Eigen::Map<GlmVec> mu_derivative(
+        scratch.alloc<double>(static_cast<size_t>(N)), N);
+    mu_derivative = (inv_sigma * y_scaled).matrix();
+    if (d_y) {
+      if (y.len == 1)
+        d_y[0] = -mu_derivative.sum();
+      else
+        Eigen::Map<GlmVec>(d_y, N) = -mu_derivative;
+    }
+    if (d_x) {
+      if (row_x)
+        Eigen::Map<GlmVec>(d_x, cols) = beta_v * mu_derivative.sum();
+      else
+        Eigen::Map<GlmMat>(d_x, N, cols).noalias() =
+            mu_derivative * beta_v.transpose();
+    }
+    if (mode.is_active(3)) {
+      if (row_x) {
+        Eigen::Map<Eigen::RowVectorXd>(d_beta, cols) =
+            mu_derivative.sum() *
+            Eigen::Map<const Eigen::RowVectorXd>(x.data, cols);
+      } else if (blas_path) {
+#ifdef STANLI_ACCELERATE
+        blas::gemv(true, N, cols, 1.0, x.data, N, mu_derivative.data(), 0.0,
+                   d_beta);
+#endif
+      } else {
+        Eigen::Map<Eigen::RowVectorXd>(d_beta, cols).noalias() =
+            mu_derivative.transpose() * GlmCMat(x.data, N, cols);
+      }
+    }
+    if (mode.is_active(2)) {
+      if (alpha.len == 1)
+        d_alpha[0] = mu_derivative.sum();
+      else
+        Eigen::Map<GlmVec>(d_alpha, N) = mu_derivative;
+    }
+    if (mode.is_active(4)) {
+      if constexpr (kSigmaVec) {
+        const GlmArr y_scaled_sq = y_scaled * y_scaled;
+        y_scaled_sq_sum = y_scaled_sq.sum();
+        Eigen::Map<GlmArr>(d_sigma, N) = (y_scaled_sq - 1) * inv_sigma;
+      } else {
+        y_scaled_sq_sum = (y_scaled * y_scaled).sum();
+        d_sigma[0] = (y_scaled_sq_sum - static_cast<double>(N)) * inv_sigma;
+      }
+    } else {
+      y_scaled_sq_sum = (y_scaled * y_scaled).sum();
+    }
+  });
+
+  if (!std::isfinite(y_scaled_sq_sum)) {
+    if (y.len == 1)
+      stan::math::check_finite(kFn, "Vector of dependent variables", y.data[0]);
+    else
+      stan::math::check_finite(kFn, "Vector of dependent variables",
+                               GlmCVec(y.data, y.len));
+    stan::math::check_finite(kFn, "Weight vector", beta_v);
+    check_finite_intercept(kFn, alpha);
+    stan::math::check_finite(kFn, "Matrix of independent variables",
+                             y_scaled_sq_sum);
+  }
+
+  double logp = 0.0;
+  if (!mode.propto) logp += stan::math::NEG_LOG_SQRT_TWO_PI * N;
+  if (!mode.propto || mode.is_active(4)) {
+    if (sigma.len == 1)
+      logp -= N * std::log(sigma.data[0]);
+    else
+      logp -= GlmCArr(sigma.data, N).log().sum();
+  }
+  logp -= 0.5 * y_scaled_sq_sum;
+  ctx.out.data[0] = logp;
+  // Stan Math's reverse pass adds each partial to an adjoint that starts at
+  // +0, which turns a -0 partial into +0. Do the same.
+  for (int64_t i = 0; i < n_partials; ++i)
+    ctx.scratch[i] = 0.0 + ctx.scratch[i];
+}
+
+void normal_id_glm_bwd(KernelCtx& ctx) {
+  const DensityMode mode = density_mode(ctx);
+  const double* s = ctx.scratch;
+  const double w = ctx.out_adj;
+  // The forward's layout: y's and X's partials are present exactly when
+  // they are active.
+  for (int k = 0; k < 5; ++k) {
+    if (k < 2 && !mode.is_active(k)) continue;
+    if (mode.is_active(k) && ctx.in_adj[k].data)
+      for (int64_t i = 0; i < ctx.in[k].len; ++i)
+        ctx.in_adj[k].data[i] += w * s[i];
+    s += ctx.in[k].len;
+  }
+}
+
+int64_t normal_id_glm_scratch(const KernelShape& shape) {
+  const DensityMode mode = density_mode(shape);
+  int64_t n = shape.in_len[2] + shape.in_len[3] + shape.in_len[4];
+  if (mode.is_active(0)) n += shape.in_len[0];
+  if (mode.is_active(1)) n += shape.in_len[1];
+  return n;
 }
 
 }  // namespace dens

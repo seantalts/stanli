@@ -1,11 +1,11 @@
 // Shared by the matrix kernel pieces (matrix_fns.cpp, matrix_product.cpp,
 // matrix_factor.cpp, matrix_spectral.cpp, matrix_gp.cpp, matrix_mvn.cpp,
-// matrix_normal_glm.cpp, matrix_ordered.cpp, matrix_wiener.cpp and
-// matrix_tail_cdf.cpp): the Eigen aliases, the var-tape binding and scatter
-// helpers of the tail densities, and the per-piece registration entry points.
-// The kernels were one translation unit; they are split so that no piece
-// needs more than about 3 GB to compile under GCC -g -O2. Everything here
-// except the registration entry points has internal linkage.
+// matrix_ordered.cpp, matrix_wiener.cpp and matrix_tail_cdf.cpp): the Eigen
+// aliases, the var-tape binding and scatter helpers of the tail densities, and
+// the per-piece registration entry points. The kernels were one translation
+// unit; they are split so that no piece needs more than about 3 GB to compile
+// under GCC -g -O2. Everything here except the registration entry points has
+// internal linkage.
 #ifndef STANLI_KERNELS_MATRIX_FNS_IMPL_HPP
 #define STANLI_KERNELS_MATRIX_FNS_IMPL_HPP
 
@@ -39,7 +39,6 @@ void register_matrix_factor_kernels();
 void register_matrix_spectral_kernels();
 void register_matrix_gp_kernels();
 void register_matrix_mvn_kernels();
-void register_matrix_normal_glm_kernels();
 void register_matrix_ordered_kernels();
 void register_matrix_wiener_kernels();
 void register_matrix_tail_cdf_kernels();

@@ -209,8 +209,10 @@ static void check(int n, int cols, unsigned mask, unsigned scalar, bool row_x,
   for (int k = 0; k < 5; ++k) {
     if (k < 2 && !(mask & (1u << k))) continue;
     for (int i = 0; i < lens[k]; ++i, ++at) {
-      expect_eq_or_both_nan(tag + " partial " + std::to_string(at), scratch[at],
-                            expected[at]);
+      // The backward reads only an active argument's partials.
+      if (mask & (1u << k))
+        expect_eq_or_both_nan(tag + " partial " + std::to_string(at),
+                              scratch[at], expected[at]);
       const double want =
           (mask & (1u << k)) ? -0.25 + weight * expected[at] : -0.25;
       expect_eq_or_both_nan(tag + " scatter", adjoints[k][i], want);
@@ -245,7 +247,7 @@ static void check(int n, int cols, unsigned mask, unsigned scalar, bool row_x,
 
 int main() {
   if (std::string(find_kernel(OP_NORMAL_ID_GLM_LPDF)->derivative_mechanism) !=
-      "recorded_partials") {
+      "closed form") {
     ++failures;
     std::printf("FAIL normal GLM derivative classification\n");
   }

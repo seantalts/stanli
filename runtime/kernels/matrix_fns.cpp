@@ -5,10 +5,10 @@
 // (matrix_product.cpp), the factorizations (matrix_factor.cpp), the
 // eigendecomposition and matrix_exp (matrix_spectral.cpp), GP
 // covariances (matrix_gp.cpp), the multivariate normal densities
-// (matrix_mvn.cpp), normal_id_glm (matrix_normal_glm.cpp), the ordered
-// densities and nested-tape GLMs (matrix_ordered.cpp), wiener
-// (matrix_wiener.cpp), the tail CDFs (matrix_tail_cdf.cpp) and the solves
-// (matrix_solve.cpp). Shared helpers are in matrix_fns_impl.hpp.
+// (matrix_mvn.cpp), the ordered densities and nested-tape GLMs
+// (matrix_ordered.cpp), wiener (matrix_wiener.cpp), the tail CDFs
+// (matrix_tail_cdf.cpp) and the solves (matrix_solve.cpp). Shared helpers are
+// in matrix_fns_impl.hpp.
 //
 // Matrices live in slots column-major, matching Eigen and the rest of the
 // pipeline, so a flat slot maps straight onto Map<MatrixXd>. Most forwards
@@ -232,7 +232,6 @@ void register_matrix_kernels() {
   register_matrix_spectral_kernels();
   register_matrix_gp_kernels();
   register_matrix_mvn_kernels();
-  register_matrix_normal_glm_kernels();
   register_matrix_ordered_kernels();
   register_matrix_wiener_kernels();
   register_matrix_tail_cdf_kernels();
