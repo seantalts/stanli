@@ -6838,6 +6838,84 @@ void test_unconstrain_sizes() {
   }
 }
 
+// A conditional arm whose structured unconstrain has a size that Stan Math
+// refuses always throws, and its empty placeholder result takes the other
+// arm's shape: the model loads, evaluates when the arm does not run, and
+// fails with the function's argument error when it does. Lowering once
+// refused the model because the arms had different shapes. Cases 5 and 6
+// check that the same call in an if statement behaves the same way.
+const char* unconstrain_ternary_code = R"(
+data {
+  int which;
+}
+parameters {
+  real mu;
+}
+model {
+  mu ~ normal(0, 1);
+  if (which == 1)
+    target += sum(mu > 0 ? cov_matrix_unconstrain(rep_matrix(mu, 2, 3))
+                         : rep_vector(0, 3));
+  if (which == 2)
+    target += sum(mu <= 0 ? rep_vector(0, 3)
+                          : cov_matrix_unconstrain(rep_matrix(mu, 2, 3)));
+  if (which == 3)
+    target += sum(mu > 0 ? cov_matrix_unconstrain(rep_matrix(mu, 2, 3))
+                         : rep_vector(mu, 3));
+  if (which == 4)
+    target += sum(mu <= 0 ? rep_vector(mu, 3)
+                          : cov_matrix_unconstrain(rep_matrix(mu, 2, 3)));
+  if (which == 5) {
+    vector[3] v = rep_vector(mu, 3);
+    if (mu > 0) v = cov_matrix_unconstrain(rep_matrix(mu, 2, 3));
+    target += sum(v);
+  }
+  if (which == 6) {
+    vector[3] v;
+    if (mu > 0)
+      v = cov_matrix_unconstrain(rep_matrix(mu, 2, 3));
+    else
+      v = rep_vector(mu, 3);
+    target += sum(v);
+  }
+}
+)";
+
+void test_unconstrain_ternary() {
+  if (!stanli_has_embedded_stanc()) return;
+  for (const int which : {1, 2, 3, 4, 5, 6}) {
+    const std::string data = "{\"which\": " + std::to_string(which) + "}";
+    const std::string tag =
+        "unconstrain ternary (case " + std::to_string(which) + ")";
+    stanli_model* m = from_stan(unconstrain_ternary_code, data.c_str());
+    expect_true(tag + " loads", m != nullptr);
+    if (!m) continue;
+    {
+      const double q = -0.25;
+      double lp = 0.0, g = 0.0;
+      char err[8192]{};
+      const int rc = stanli_grad_err(m, &q, &lp, &g, err, sizeof err);
+      // Cases 3 to 6 add the surviving arm's sum(rep_vector(mu, 3)).
+      const double k = which >= 3 ? 3.0 : 0.0;
+      expect_true(
+          tag + " evaluates when the refused arm does not run: " + err,
+          rc == STANLI_EVAL_OK && lp == -0.5 * q * q + k * q && g == -q + k);
+    }
+    {
+      const double q = 0.25;
+      double lp = 0.0, g = 0.0;
+      char err[8192]{};
+      const int rc = stanli_grad_err(m, &q, &lp, &g, err, sizeof err);
+      // Stan Math's check_square throws std::invalid_argument, which
+      // CmdStan treats as an error rather than a rejected point.
+      expect_true(tag + " fails when the refused arm runs: " + err,
+                  rc == STANLI_EVAL_FAILED &&
+                      std::strstr(err, "cov_matrix_unconstrain") != nullptr);
+    }
+    stanli_model_free(m);
+  }
+}
+
 // categorical_logit_glm with no covariates: X is N by 0, beta is 0 by C and
 // alpha holds the C intercepts, which Stan Math takes. The kernel once found
 // the class count as beta's size over X's columns, 0 / 0. The log density
@@ -7073,6 +7151,7 @@ int main() {
   expect_diagnose_text();
   expect_null_and_worker_safety();
   test_unconstrain_sizes();
+  test_unconstrain_ternary();
   test_categorical_logit_glm_no_covariates();
 
   if (failures == 0) std::printf("test_capi OK\n");

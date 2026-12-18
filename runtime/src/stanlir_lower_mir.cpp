@@ -1814,13 +1814,33 @@ Val Lowerer::value_if(ValueId c, const std::function<Val()>& then_value,
   m_.regions.emplace_back();
   b_.set_region(rt);
   const size_t rejects = rejects_;
-  const Val a = then_value();
-  const ValueId ya = materialize(a);
+  Val a = then_value();
+  ValueId ya = materialize(a);
   b_.emit(OpKind::Yield, 0, {ya}, {});
   const bool then_rejects = rejects_ != rejects;
+  // The arm's own region holds the error, so the arm always throws.
+  const bool then_always = then_rejects && reject_region_ == rt;
   const std::string then_error = last_deferred_;
+  const size_t else_rejects = rejects_;
   b_.set_region(re);
-  const Val e = else_value();
+  Val e = else_value();
+  const bool else_always = rejects_ != else_rejects && reject_region_ == re;
+  // An arm that always throws yields nothing that a run reads, so it takes
+  // the other arm's shape (a structured transform's refused size gives an
+  // empty placeholder): the program then rejects only when that arm runs.
+  if ((!same_shape(a, e) || a.is_int != e.is_int) &&
+      then_always != else_always) {
+    if (then_always) {
+      a = filler(e);
+      b_.set_region(rt);
+      m_.region(rt).ops.pop_back();  // the Yield
+      ya = materialize(a);
+      b_.emit(OpKind::Yield, 0, {ya}, {});
+      b_.set_region(re);
+    } else {
+      e = filler(a);
+    }
+  }
   if (!same_shape(a, e) || a.is_int != e.is_int) {
     // An arm whose own error (such as add's size check) gave it the wrong
     // view: name that error, which Stan throws when the arm runs.
