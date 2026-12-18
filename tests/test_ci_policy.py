@@ -1,5 +1,6 @@
 """Exercise workflow routing and the actual required-gate shell (needs PyYAML)."""
 import ast
+import hashlib
 import importlib.util
 import json
 import os
@@ -1812,6 +1813,11 @@ class ReleasePromotionTest(unittest.TestCase):
         "runtime-linux-arm64",
         "runtime-windows-x86_64",
         "runtime-emscripten-wasm32",
+        "cli-darwin-arm64",
+        "cli-darwin-x86_64",
+        "cli-linux-x86_64",
+        "cli-linux-aarch64",
+        "cli-windows-x86_64",
         "wasm",
         "browser-compilers",
     ]
@@ -1901,7 +1907,8 @@ class ReleasePromotionTest(unittest.TestCase):
                         for leg in build_legs:
                             actual_artifacts.add(
                                 aname.replace("${{ matrix.plat }}", leg["plat"])
-                                     .replace("${{ matrix.runtime }}", leg["runtime"]))
+                                     .replace("${{ matrix.runtime }}", leg["runtime"])
+                                     .replace("${{ matrix.cli }}", leg["cli"]))
                     elif key == "r-platform-tests":
                         for leg in r_plat_legs:
                             actual_artifacts.add(
@@ -2083,12 +2090,106 @@ class ReleasePromotionTest(unittest.TestCase):
         self.assertIn("No main wheels.yml run found", msg)
 
 
+class RuntimeReleaseAssetsTest(unittest.TestCase):
+    """runtime-release attaches the five CLI archives and one SHA256SUMS
+    that install.sh and tools/gen_homebrew_formula.py read."""
+
+    cli = ["stanli-cli-darwin-arm64.tar.gz", "stanli-cli-darwin-x86_64.tar.gz",
+           "stanli-cli-linux-x86_64.tar.gz", "stanli-cli-linux-aarch64.tar.gz",
+           "stanli-cli-windows-x86_64.zip"]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.job = workflow("wheels.yml")["jobs"]["runtime-release"]
+
+    def test_downloads_every_cli_artifact(self):
+        downloads = [s for s in self.job["steps"]
+                     if s.get("uses", "").startswith("actions/download-artifact@")]
+        cli = [s for s in downloads if s["with"].get("pattern") == "cli-*"]
+        self.assertEqual(len(cli), 1)
+        self.assertEqual(cli[0]["with"]["path"], "cli")
+        self.assertTrue(cli[0]["with"]["merge-multiple"])
+
+    def attach(self, cli):
+        step = next(s for s in self.job["steps"]
+                    if s.get("name") == "Attach the assets")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "runtime").mkdir()
+            (tmp / "cli").mkdir()
+            for i in range(6):
+                (tmp / "runtime" / f"stanli-runtime-{i}.tar.gz").write_text(f"r{i}")
+            for name in cli:
+                (tmp / "cli" / name).write_text(name)
+            (tmp / "stanli_1.0.0.tar.gz").write_text("r source")
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            fake_gh(bin_dir)
+            if not shutil.which("sha256sum"):
+                (bin_dir / "sha256sum").write_text(
+                    '#!/bin/sh\n[ "$1" = -- ] && shift\nexec shasum -a 256 "$@"\n')
+                (bin_dir / "sha256sum").chmod(0o755)
+            log = tmp / "log"
+            result = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", step["run"]],
+                cwd=tmp, capture_output=True, text=True,
+                env=dict(os.environ,
+                         PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
+                         GITHUB_REF_NAME="v1.0.0", GH_LOG=str(log),
+                         GH_VIEW="", GH_VIEW_STATUS="1"))
+            sums = tmp / "SHA256SUMS"
+            return (result.returncode,
+                    log.read_text() if log.exists() else "",
+                    sums.read_text() if sums.exists() else "")
+
+    def test_checksums_cover_every_binary_asset_by_bare_name(self):
+        status, log, sums = self.attach(self.cli)
+        self.assertEqual(status, 0)
+        expected = {name: hashlib.sha256(name.encode()).hexdigest()
+                    for name in self.cli}
+        expected.update({f"stanli-runtime-{i}.tar.gz":
+                         hashlib.sha256(f"r{i}".encode()).hexdigest()
+                         for i in range(6)})
+        found = {}
+        for line in sums.splitlines():
+            digest, name = line.split("  ", 1)
+            found[name] = digest
+        self.assertEqual(found, expected)
+        lines = log.splitlines()
+        upload = next(i for i, l in enumerate(lines)
+                      if l.startswith("gh release upload"))
+        publish = next(i for i, l in enumerate(lines)
+                       if "--draft=false" in l)
+        self.assertLess(upload, publish)
+        for name in self.cli:
+            self.assertIn("cli/" + name, lines[upload])
+        self.assertIn(" SHA256SUMS ", lines[upload])
+
+    def test_a_missing_cli_archive_publishes_nothing(self):
+        for missing in self.cli:
+            with self.subTest(missing=missing):
+                status, log, _ = self.attach([n for n in self.cli if n != missing])
+                self.assertNotEqual(status, 0)
+                self.assertNotIn("gh release upload", log)
+
+
 def fake_gh(directory):
     fake = Path(directory) / "gh"
     fake.write_text(
         '#!/usr/bin/env bash\necho "gh $*" >> "$GH_LOG"\n'
         'case "$2" in\n'
-        '  view) printf "%s" "$GH_VIEW"; exit "$GH_VIEW_STATUS" ;;\n'
+        '  view) if [ "${4:-}" = "--json" ] && [ "${5:-}" = "assets" ]; then\n'
+        '          [ "${GH_PIN_VIEW_STATUS:-0}" -eq 0 ] || exit "$GH_PIN_VIEW_STATUS"\n'
+        '          if [ -n "${GH_ASSETS:-}" ]; then ls "$GH_ASSETS" | wc -l | tr -d " "\n'
+        '          else printf "0"; fi\n'
+        '          exit 0\n'
+        '        fi\n'
+        '        printf "%s" "$GH_VIEW"; exit "$GH_VIEW_STATUS" ;;\n'
+        # gh release download TAG --dir DIR ...: copy GH_ASSETS into DIR,
+        # or fail as gh does when no asset matches or download fails.
+        '  download) [ "${GH_DOWNLOAD_STATUS:-0}" -eq 0 ] || exit "$GH_DOWNLOAD_STATUS"\n'
+        '            [ -n "${GH_ASSETS:-}" ] || exit 1\n'
+        '            cp "$GH_ASSETS"/* "$5"/ ;;\n'
         'esac\n')
     fake.chmod(0o755)
 
@@ -2158,11 +2259,28 @@ class RReleaseTest(unittest.TestCase):
                 self.assertNotEqual(status, 0)
                 self.assertIn(message, out)
 
-    def publish(self, view="", view_status=1):
+    CLI_ASSETS = RuntimeReleaseAssetsTest.cli + ["SHA256SUMS"]
+
+    def publish(self, view="", view_status=1, assets=None,
+                pin_view_status=0, download_status=0):
+        """Runs the publish step; `assets` are the pinned release's CLI
+        assets, or None when it has none."""
         step = self.step("Publish the R release")
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "stanli_0.33.0.1.tar.gz").write_text("")
+            (tmp / "r/R").mkdir(parents=True)
+            (tmp / "r/R/install.R").write_text(
+                'stanli_runtime_release <- "v0.33.0"\n')
+            env = {
+                "GH_PIN_VIEW_STATUS": str(pin_view_status),
+                "GH_DOWNLOAD_STATUS": str(download_status),
+            }
+            if assets is not None:
+                (tmp / "pinned").mkdir()
+                for name in assets:
+                    (tmp / "pinned" / name).write_text(name)
+                env["GH_ASSETS"] = str(tmp / "pinned")
             bin_dir = tmp / "bin"
             bin_dir.mkdir()
             fake_gh(bin_dir)
@@ -2170,11 +2288,41 @@ class RReleaseTest(unittest.TestCase):
             result = subprocess.run(
                 ["bash", "-e", "-o", "pipefail", "-c", step["run"]],
                 cwd=tmp, capture_output=True, text=True,
-                env=dict(os.environ,
+                env=dict(os.environ, **env,
                          PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
                          GITHUB_REF_NAME="r-v0.33.0.1", GH_LOG=str(log),
                          GH_VIEW=view, GH_VIEW_STATUS=str(view_status)))
             return result.returncode, log.read_text() if log.exists() else ""
+
+    def test_the_latest_release_carries_the_pinned_cli_archives(self):
+        status, log = self.publish(assets=self.CLI_ASSETS)
+        self.assertEqual(status, 0)
+        lines = log.splitlines()
+        self.assertIn("gh release download v0.33.0", log)
+        upload = next(line for line in lines
+                      if line.startswith("gh release upload"))
+        for name in self.CLI_ASSETS:
+            self.assertIn("cli-assets/" + name, upload)
+        edit = next(line for line in lines if line.startswith("gh release edit"))
+        self.assertLess(lines.index(upload), lines.index(edit))
+
+    def test_a_partial_set_of_cli_archives_publishes_nothing(self):
+        status, log = self.publish(assets=self.CLI_ASSETS[1:])
+        self.assertNotEqual(status, 0)
+        self.assertNotIn("gh release upload", log)
+        self.assertNotIn("gh release edit", log)
+
+    def test_a_pinned_release_api_error_publishes_nothing(self):
+        status, log = self.publish(assets=self.CLI_ASSETS, pin_view_status=1)
+        self.assertNotEqual(status, 0)
+        self.assertNotIn("gh release upload", log)
+        self.assertNotIn("gh release edit", log)
+
+    def test_a_pinned_cli_download_error_publishes_nothing(self):
+        status, log = self.publish(assets=self.CLI_ASSETS, download_status=1)
+        self.assertNotEqual(status, 0)
+        self.assertNotIn("gh release upload", log)
+        self.assertNotIn("gh release edit", log)
 
     def test_a_new_tag_gets_a_draft_that_is_then_published_as_latest(self):
         status, log = self.publish()

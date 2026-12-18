@@ -8,7 +8,7 @@
 #include <vector>
 
 bool check_spools() {
-  stanli::tooling::ChainCsv first(false), second(false), empty(false);
+  stanli::tooling::ChainCsv first(nullptr), second(nullptr), empty(nullptr);
   std::string expected;
   for (int i = 0; i < 20000; ++i) {
     first.writer().value(i);
@@ -36,6 +36,35 @@ bool check_spools() {
   std::fclose(file);
   if (!pass) std::fprintf(stderr, "chain CSV ordering failed\n");
   return pass;
+}
+
+// sig_figs: fewer significant digits match printf's %.<digits>g.
+bool check_digits(const std::vector<double>& values) {
+  for (int digits : {1, 6, 8}) {
+    std::FILE* file = std::tmpfile();
+    if (!file) return false;
+    stanli::tooling::CsvWriter csv(file, digits);
+    std::string expected;
+    char legacy[64];
+    for (double v : values) {
+      csv.value(v);
+      csv.end_row();
+      std::snprintf(legacy, sizeof(legacy), "%.*g\n", digits, v);
+      expected += legacy;
+    }
+    csv.flush();
+    std::rewind(file);
+    std::string actual(expected.size(), '\0');
+    const size_t n = std::fread(actual.data(), 1, actual.size(), file);
+    const bool pass =
+        n == expected.size() && actual == expected && std::fgetc(file) == EOF;
+    std::fclose(file);
+    if (!pass) {
+      std::fprintf(stderr, "CSV differs from %%.%dg\n", digits);
+      return false;
+    }
+  }
+  return true;
 }
 
 int main() {
@@ -100,5 +129,5 @@ int main() {
                  "expected %.80s\n",
                  i, actual.c_str() + i, expected.c_str() + i);
   }
-  return pass && check_spools() ? 0 : 1;
+  return pass && check_spools() && check_digits(values) ? 0 : 1;
 }

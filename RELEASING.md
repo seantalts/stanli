@@ -105,6 +105,32 @@ The next full release bumps every version to X.Y.(Z+1) or later as usual.
 `tools/check_versions.sh` accepts an `r/DESCRIPTION` version equal to the
 Python version or that version plus `.N`.
 
+## Command line
+
+The `build` and `windows` jobs strip the `stanli` executable, run it from a
+fresh directory on a small model, and package it with `LICENSE` and
+`THIRD_PARTY_LICENSES.md` as one of five archives:
+`stanli-cli-darwin-arm64.tar.gz`, `stanli-cli-darwin-x86_64.tar.gz`,
+`stanli-cli-linux-x86_64.tar.gz`, `stanli-cli-linux-aarch64.tar.gz` and
+`stanli-cli-windows-x86_64.zip`. `runtime-release` fails unless all five
+are present. It then writes `SHA256SUMS` (sha256sum's format, with bare
+file names) for the CLI archives and the runtime tarballs, and attaches
+the archives and `SHA256SUMS` to the draft release with the other assets.
+`install.sh` reads `SHA256SUMS` from the release that it installs from and
+refuses an archive whose checksum does not match.
+
+After the release is published, write the Homebrew formula from the same
+checksums and commit it to the tap repository's `Formula/stanli.rb`:
+
+```
+gh release download v0.21.0 --pattern SHA256SUMS
+python3 tools/gen_homebrew_formula.py --version 0.21.0 \
+  --checksums SHA256SUMS --output Formula/stanli.rb
+```
+
+The Python wheels need nothing extra: their `stanli` console script runs
+the same command line through the shared library.
+
 ## npm
 
 `@seantalts/stanli` rides the same `v*` tag. An `npm-vX.Y.Z` tag republishes

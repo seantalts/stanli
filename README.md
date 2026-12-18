@@ -30,10 +30,27 @@ Every language package wraps the same StanLIR runtime and Stan algorithms
 | **Python** | `pip install stanli` | [python/README.md](python/README.md), [PyPI](https://pypi.org/project/stanli/) |
 | **R** | `install.packages("stanli", repos = "https://seantalts.r-universe.dev")` then `stanli::stanli_install()` | [r/README.md](r/README.md) |
 | **Browser (WASM)** | `npm install @seantalts/stanli` | [js/README.md](js/README.md), [npm](https://www.npmjs.com/package/@seantalts/stanli) |
+| **Command line** | `brew install seantalts/tap/stanli`, the install script below, or `pip install stanli` | [docs/cli.md](docs/cli.md) |
 
 The Python wheel depends only on NumPy and bundles the compiler and runtime.
 In R, `stanli::stanli_install()` downloads the matching prebuilt runtime once per
 release. You never compile C++ or Stan Math.
+
+### Command line
+
+`stanli` takes a CmdStan model executable's arguments and writes CmdStan's
+CSV files, with the Stan compiler built in:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/seantalts/stanli/main/install.sh | sh
+
+stanli model.stan sample num_chains=4 data file=data.json output file=out.csv
+stanli model.stan data.json --chains 4 -o out.csv     # the same run, shorter
+stanli summary out_*.csv
+```
+
+[docs/cli.md](docs/cli.md) covers Homebrew, Windows, every method, and the
+`summary` and `diagnose` commands.
 
 ## 30-second example
 
@@ -311,7 +328,8 @@ three models step by step.
 Browse the full map in [docs/README.md](docs/README.md).
 
 - **User guides:** [Python](python/README.md), [R](r/README.md),
-  [JavaScript](js/README.md), [Coming from cmdstanr](docs/from-cmdstanr.md),
+  [JavaScript](js/README.md), [Command line](docs/cli.md),
+  [Coming from cmdstanr](docs/from-cmdstanr.md),
   [Teaching with stanli](docs/teaching.md),
   [Within-chain `reduce_sum`](docs/native-reduce-sum.md)
 - **Reference & benchmarks:** [TESTING.md](TESTING.md),
