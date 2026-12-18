@@ -1881,6 +1881,68 @@ let tuple_correctness_tests () =
          (collect_call_order mf_opt_mir.log_prob)) in
   require (mf_opt_lpdf >= 2)
     "O1 DCE dropped rejecting normal_lpdf component";
+  (* A discarded scalar is evaluated into a plain scalar temporary; O1 keeps
+     it because stanc3 knows an index can throw. No one-element array stands
+     in for it. *)
+  let one_element_arrays stmts =
+    let n = ref 0 in
+    let rec stmt (s : Stmt.Located.t) =
+      (match s.pattern with
+      | Decl {decl_type= Sized (SArray (_, {pattern= Lit (Int, "1"); _})); _} ->
+          incr n
+      | _ -> ());
+      Stmt.Pattern.fold (fun () _ -> ()) (fun () s -> stmt s) () s.pattern in
+    List.iter stmt stmts;
+    !n in
+  List.iter
+    (fun (label, (mir : Program.Typed.t)) ->
+      require (one_element_arrays mir.log_prob = 0)
+        (label ^ ": a discarded scalar went into a one-element array"))
+    [("O0", mf_mir); ("O1", mf_opt_mir)];
+
+  (* Total math in a discarded component is not hoisted, while a call that
+     can throw is. stanc3's Mir_utils decides both. *)
+  let purity_model = {|
+    parameters { real x; }
+    model {
+      real kept = (x, exp(x) + fmin(x, 1.0) + atan2(x, 2.0) + inv_logit(x)).1;
+      real thrown = (x, Phi(x)).1;
+      target += -0.5 * square(kept + thrown);
+    }
+  |} in
+  List.iter
+    (fun (label, passes) ->
+      let mir =
+        match
+          (Stanli_pipeline.compile_mir ~passes ~model_name:"tuple_purity"
+             purity_model)
+            .result
+        with
+        | Ok mir -> mir
+        | Error _ -> failwith (label ^ ": tuple_purity did not compile") in
+      let count name =
+        let n = ref 0 in
+        let rec expr (e : Expr.Typed.t) =
+          (match e.pattern with
+          | FunApp (StanLib (called, _), _) when String.equal called name ->
+              incr n
+          | _ -> ());
+          Expr.Pattern.fold (fun () e -> expr e) () e.pattern in
+        let rec stmt (s : Stmt.Located.t) =
+          Stmt.Pattern.fold (fun () e -> expr e) (fun () s -> stmt s) ()
+            s.pattern in
+        List.iter stmt mir.log_prob;
+        !n in
+      List.iter
+        (fun name ->
+          require (count name = 0)
+            (label ^ ": total " ^ name ^ " in a discarded component was kept"))
+        ["exp"; "fmin"; "atan2"; "inv_logit"];
+      require (count "Phi" = 1)
+        (label ^ ": Phi, which can throw, was not evaluated once");
+      require (one_element_arrays mir.log_prob = 0)
+        (label ^ ": tuple_purity used a one-element array"))
+    [("O0", Stanli_pipeline.No_passes); ("O1", Stanli_pipeline.Shipping)];
 
   (* 5. Slice bounds left-to-right order (a[lo():hi()]), indexed assignment
         RHS-before-LHS order (a[idx()] = rhs().1 and a[idx().1] = rhs()),

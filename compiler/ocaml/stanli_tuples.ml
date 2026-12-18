@@ -156,59 +156,15 @@ let zero = Expr.Helpers.int 0
 let rec exists_expr p (e : expr) =
   p e || Expr.Pattern.fold (fun found e -> found || exists_expr p e) false e.pattern
 
-let is_scalar_type = function
-  | UnsizedType.UInt | UReal | UComplex -> true
-  | _ -> false
-
-let is_pure_operator op args =
-  match op with
-  | Operator.Plus | PPlus | Minus | PMinus | Times | Or | And
-   |Equals | NEquals | Less | Leq | Greater | Geq | PNot ->
-      List.for_all (fun (a : expr) -> is_scalar_type a.meta.type_) args
-  | Divide | IntDivide | Modulo | LDivide | EltTimes | EltDivide | Pow | EltPow
-   |Transpose ->
-      false
-
-let is_pure_internal = function
-  | Internal_fun.FnLength | FnMakeArray | FnMakeTuple | FnMakeRowVec | FnNegInf
-   |FnNaN | FnDeepCopy | FnToRef | FnReturnSoA _ ->
-      true
-  | FnReadData | FnReadDeserializer | FnReadParam _ | FnWriteParam _
-   |FnValidateSize | FnValidateSizePositive | FnValidateSizeUnitVector
-   |FnCheck _ | FnPrint | FnReject | FnFatalError | FnResizeToMatch
-   |FnReadWriteEventsOpenCL _ ->
-      false
-
 (* True when evaluating [e] can have an observable effect: RNG draws, target or
-   jacobian updates, printing, user-defined calls, bounds-checked indexing, or
-   library/operator calls that may reject or throw. Pure variables, literals,
-   and total scalar arithmetic return false. Recurses into TernaryIf/EAnd/EOr
-   so callers hoist the whole conditional rather than pulling work out of a
-   branch. *)
-let is_pure_stanlib name suffix args =
-  match (suffix, name) with
-  | ( Fun_kind.FnPlain
-    , ( "square" | "abs" | "fabs" | "exp" | "exp2" | "expm1" | "sin" | "cos"
-      | "sinh" | "cosh" | "tanh" | "atan" | "erf" | "erfc" | "inv_logit"
-      | "cbrt" | "floor" | "ceil" | "round" | "trunc" ) ) ->
-      List.for_all
-        (fun (a : expr) ->
-          match a.meta.type_ with UnsizedType.UInt | UReal -> true | _ -> false)
-        args
-  | _ -> false
-
-let has_observable_effect =
-  exists_expr (fun e ->
-      match e.pattern with
-      | Indexed _ -> true
-      | FunApp (UserDefined _, _) -> true
-      | FunApp (StanLib (name, suffix), args) ->
-          not (is_pure_stanlib name suffix args)
-      | FunApp (Operator op, args) -> not (is_pure_operator op args)
-      | FunApp (CompilerInternal internal, _) -> not (is_pure_internal internal)
-      | Var _ | Lit _ | TupleProjection _ | TernaryIf _ | EAnd _ | EOr _
-       |Promotion _ ->
-          false)
+   jacobian updates, user-defined calls, bounds-checked indexing, or library
+   and operator calls that may reject or throw. This is the effect analysis
+   that stanc3's optimizer uses, so O1 dead-code elimination keeps exactly
+   what this keeps. It recurses into TernaryIf/EAnd/EOr, so callers hoist the
+   whole conditional rather than pulling work out of a branch. *)
+let has_observable_effect e =
+  Analysis_and_optimization.Mir_utils.cannot_remove_expr e
+  || Analysis_and_optimization.Mir_utils.cannot_duplicate_expr e
 
 let mentions names =
   exists_expr (fun e ->
@@ -295,44 +251,11 @@ let hoist_observable_index state pre (index : expr Index.t) =
 let hoist_observable state pre tree =
   map_tree (hoist_observable_expr state pre) tree
 
-let scalar_sized_type = function
-  | UnsizedType.UInt -> Some SizedType.SInt
-  | UReal -> Some SReal
-  | UComplex -> Some SComplex
-  | _ -> None
-
-let mentions_temporary state =
-  exists_expr (fun e ->
-      match e.pattern with
-      | Var name -> Hashtbl.mem state.temporaries name
-      | _ -> false)
-
 (* Evaluate a discarded leaf for its observable effects (bounds checks, domain
-   checks, RNG/target updates). For scalar types, stanc3 O1 dead-code
-   elimination drops unindexed assignments to unread temporaries when it does
-   not recognize the RHS as throwing (notably [Indexed] reads). Storing into a
-   1-element array sets [lvalue_has_index] so O1 DCE preserves the evaluation
-   (and keeps any referenced hoisted temporary live), while containers already
-   have [type_has_size = true]. *)
+   checks, RNG/target updates). O1 dead-code elimination keeps the assignment
+   to the unread temporary because its right-hand side can throw. *)
 let discard_observable_expr state pre (e : expr) =
-  if not (has_observable_effect e || mentions_temporary state e) then e
-  else
-    match scalar_sized_type e.meta.type_ with
-    | Some st ->
-        let name = fresh state in
-        Hashtbl.replace state.temporaries name ();
-        emit pre
-          (stmt e.meta.loc
-             (Decl
-                { decl_adtype= e.meta.adlevel
-                ; decl_id= name
-                ; decl_type= Sized (SArray (st, one))
-                ; initialize= Uninit
-                ; decl_annotations= [] }));
-        emit pre
-          (assign e.meta.loc name [Index.Single one] e.meta.type_ e);
-        e
-    | None -> copy state pre e
+  if has_observable_effect e then copy state pre e else e
 
 let discard_observable state pre tree =
   map_tree (discard_observable_expr state pre) tree
