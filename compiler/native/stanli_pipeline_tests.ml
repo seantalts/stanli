@@ -1,9 +1,9 @@
 open Middle
 
-let compile ?(passes = Stanli_pipeline.Shipping)
-    ?(prune_unused_sections = true) ?(model_only = false) ?(cache_signatures = true) code =
+let compile ?(passes = Stanli_pipeline.Shipping) ?(model_only = false)
+    ?(cache_signatures = true) code =
   match
-    Stanli_pipeline.compile_mir ~passes ~prune_unused_sections ~model_only ~cache_signatures
+    Stanli_pipeline.compile_mir ~passes ~model_only ~cache_signatures
       ~model_name:"pass_selection_test" code
   with
   | {result= Ok mir; _} -> mir
@@ -19,26 +19,11 @@ let compile_portable code =
   | {result= Ok encoded; _} -> encoded
   | {result= Error _; _} -> failwith "Stan source did not compile"
 
-(* Upstream's optimizer run in one piece, without stanli's pipeline. *)
-let compile_upstream ~settings code =
-  let flags =
-    { Driver.Flags.default with
-      optimization_level= Analysis_and_optimization.Optimize.O0 } in
-  match
-    Driver.Entry.stan2mir "pass_selection_test" (`Code code) flags (fun _ -> ())
-  with
-  | Ok mir -> Analysis_and_optimization.Optimize.optimization_suite ~settings mir
-  | Error _ -> failwith "Stan source did not compile"
-
-let compile_upstream_o0 code =
-  let flags =
-    { Driver.Flags.default with
-      optimization_level= Analysis_and_optimization.Optimize.O0 } in
-  match
-    Driver.Entry.stan2mir "pass_selection_test" (`Code code) flags (fun _ -> ())
-  with
-  | Ok mir -> mir
-  | Error _ -> failwith "Stan source did not compile"
+(* The MIR before the tuple split and the optimizer. *)
+let lower code =
+  match Stanli_pipeline.lower_mir ~model_name:"pass_selection_test" code with
+  | {result= Ok mir; _} -> mir
+  | {result= Error _; _} -> failwith "Stan source did not compile"
 
 let encode mir = Portable_mir.encode mir
 
@@ -53,6 +38,11 @@ let compile_o0 code =
   with
   | {result= Ok mir; _} -> mir
   | {result= Error _; _} -> failwith "Stan source did not compile at O0"
+
+(* stanc3's optimizer run in one piece over the split, unoptimized MIR. *)
+let optimize_o0 ~settings code =
+  Analysis_and_optimization.Optimize.optimization_suite ~settings
+    (compile_o0 code)
 
 let rec count_for_stmt (stmt : Stmt.Located.t) =
   let current = match stmt.pattern with Stmt.Pattern.For _ -> 1 | _ -> 0 in
@@ -338,7 +328,7 @@ let tuple_tests () =
     }
   |} in
   let pruned = compile ~model_only:true stability in
-  let unpruned = compile ~prune_unused_sections:false stability in
+  let unpruned = compile stability in
   require (not (List.exists (fun fn -> String.equal fn.Program.fdname "unused") pruned.functions_block))
     "the unused tuple function survived pruning";
   let projected =
@@ -512,8 +502,8 @@ let () =
   require (List.length pruned.functions_block = 4)
     "pruning did not retain both overloads and the transitive ODE callback";
   require (pruned.reverse_mode_log_prob = [] && pruned.unconstrain_array = [])
-    "unused backend procedures survived pruning";
-  let old = compile ~prune_unused_sections:false reachability_model in
+    "the C++ backend's procedures were written";
+  let old = compile reachability_model in
   require (List.length (compile reachability_model).functions_block = 5)
     "general compilation lost an exported function";
   let projected_old =
@@ -524,18 +514,17 @@ let () =
 
   List.iter
     (fun (name, code) ->
-      let pass_off_bytes =
-        encode (compile ~passes:(passes false) ~prune_unused_sections:false code) in
+      let pass_off_bytes = encode (compile ~passes:(passes false) code) in
       let upstream_bytes =
         encode
-          (compile_upstream
+          (optimize_o0
              ~settings:
                {Stanli_pipeline.production_settings with vectorize_loops= false}
              code) in
       require
         (String.equal pass_off_bytes upstream_bytes)
-        ("pass-off output differs from upstream's optimizer with the same \
-          settings for " ^ name);
+        ("pass-off output differs from upstream's optimizer over the O0 MIR \
+          with the same settings for " ^ name);
       let pass_on_bytes =
         encode (compile ~passes:(passes true) code) in
       require
@@ -941,7 +930,7 @@ let tuple_wire_tests () =
 (* print, reject and fatal_error take an array of tuples, in the form that
    Stanli_tuples leaves it, as its leaves and a layout. *)
 let tuple_print_test () =
-  let mir = compile_upstream_o0 {|
+  let mir = compile_o0 {|
     transformed data {
       array[2] real a;
       array[2] vector[2] b;
@@ -1040,7 +1029,7 @@ let split_overload_test () =
     parameters { real x; }
     model { target += f(x); }
   |});
-  let mir = compile_upstream_o0 {|
+  let mir = compile_o0 {|
     functions {
       real f(real a, real b) { return a + b; }
       real f(real a, int b) { return a * b; }
@@ -1106,7 +1095,7 @@ let tuple_phase_a_tests () =
   (* A statement Phase A cannot rewrite: a check of a whole tuple. Over a
      split tuple it names the variable; over a tuple expression it is left
      for the runtime to refuse. *)
-  let mir = compile_upstream_o0 {|
+  let mir = lower {|
     parameters { real x; }
     model { tuple(real, real) t = (x, x); target += t.1; }
   |} in
@@ -1201,8 +1190,8 @@ let pass_override_tests () =
     | {result= Error _; _} -> failwith "pass override did not compile" in
   require
     (String.equal (encode (mir (parse_passes "none")))
-       (encode (compile_upstream_o0 code)))
-    "--passes none is not the transformed O0 MIR";
+       (encode (Stanli_tuples.scalarize (lower code))))
+    "--passes none is not the split, unoptimized MIR";
   require
     (String.equal (portable ~passes:(parse_passes "o1") ()) (portable ()))
     "--passes o1 differs from the production output";
@@ -2091,6 +2080,41 @@ let tuple_leaf_scope_tests () =
           {Stanli_pipeline.production_settings with function_inlining= true} )
     ]
 
+(* The embedded and browser compilers compile many models in one process, so
+   each compile resets the frontend's state: fresh names, includes, and the
+   model name. A second compile of a model gives the same bytes after
+   another model, and an include provider does not leak into the next
+   compile. *)
+let repeat_compile_test () =
+  let model = {|
+    functions {
+      tuple(real, vector) f(real x, vector v) { return (x, v * x); }
+    }
+    data { int N; array[N] tuple(real, vector[2]) d; }
+    parameters { array[2] tuple(real<lower=0>, vector[2]) p; }
+    model {
+      for (n in 1:N) target += f(p[1].1, d[n].2).1;
+      for (i in 1:2) p[i].2 ~ normal(0, 1);
+    }
+    generated quantities { real y = normal_rng(p[1].1, 1); }
+  |} in
+  let first = compile_portable model in
+  ignore (compile_portable (snd (List.nth o1_equivalence_models 1)));
+  require (String.equal first (compile_portable model))
+    "a second compile of the same model gave different bytes";
+  let with_include =
+    Stanli_pipeline.compile_portable ~model_name:"includes"
+      ~include_source:
+        (Frontend.Include_files.InMemory
+           (Std.String.Map.of_list [("a.stan", "real x;")]))
+      "parameters {\n#include a.stan\n}\nmodel { x ~ std_normal(); }" in
+  require (Result.is_ok with_include.result) "an in-memory include failed";
+  let without =
+    Stanli_pipeline.compile_portable ~model_name:"includes"
+      "parameters {\n#include a.stan\n}\nmodel { x ~ std_normal(); }" in
+  require (Result.is_error without.result)
+    "an include provider leaked into the next compile"
+
 (* ---- stack safety, bound checks and model-only pruning ----------------- *)
 
 let program_of log_prob functions_block : Program.Typed.t =
@@ -2440,8 +2464,8 @@ let bound_check_tests () =
     "the bound-check model left an unsupported node"
 
 let model_only_annotation_tests () =
-  (* 1. A pullback named after a C++ keyword is renamed _stan_delete; the
-        @vjp annotation still says delete. *)
+  (* 1. A pullback named after a C++ keyword keeps its name, as its @vjp
+        annotation spells it. *)
   let keyword_vjp = {|
     functions {
       real helper(real x) { return 2 * x; }
@@ -2458,7 +2482,7 @@ let model_only_annotation_tests () =
     (fun name ->
       require (List.mem name pruned)
         ("model-only pruning lost " ^ name ^ ": " ^ String.concat ", " pruned))
-    ["myf"; "_stan_delete"; "helper"];
+    ["myf"; "delete"; "helper"];
   require
     (not (List.mem "unrelated" pruned))
     "model-only pruning kept an unused function";
@@ -2469,12 +2493,12 @@ let model_only_annotation_tests () =
    with
   | Ok encoded ->
       let program = Wire.read encoded in
-      ignore (find_function program "_stan_delete")
+      ignore (find_function program "delete")
   | Error _ -> failwith "the keyword @vjp model did not compile model-only");
   (* 2. @grad(vg) reaches vg through the annotation alone. stanc3 writes
         [return vg(...).1;] as f's body, so drop that body to see the edge. *)
   List.iter
-    (fun (vg, mangled) ->
+    (fun vg ->
       let model =
         Printf.sprintf {|
         functions {
@@ -2487,8 +2511,8 @@ let model_only_annotation_tests () =
         model { target += f(x); }
       |} vg vg in
       let mir = compile ~model_only:false model in
-      require (List.mem mangled (fn_names mir))
-        ("the @grad model has no function " ^ mangled);
+      require (List.mem vg (fn_names mir))
+        ("the @grad model has no function " ^ vg);
       let bodiless =
         { mir with
           functions_block=
@@ -2502,7 +2526,7 @@ let model_only_annotation_tests () =
         (fun name ->
           require (List.mem name pruned)
             ("@grad pruning lost " ^ name ^ ": " ^ String.concat ", " pruned))
-        ["f"; mangled; "scale"];
+        ["f"; vg; "scale"];
       ignore
         (Wire.read
            (match
@@ -2512,7 +2536,7 @@ let model_only_annotation_tests () =
             with
            | Ok encoded -> encoded
            | Error _ -> failwith "the @grad model did not compile model-only")))
-    [("f_vg", "f_vg"); ("class", "_stan_class")]
+    ["f_vg"; "class"]
 
 let () =
   vjp_tests ();
@@ -2525,6 +2549,7 @@ let () =
   tuple_correctness_tests ();
   streaming_encoder_edge_tests ();
   tuple_leaf_scope_tests ();
+  repeat_compile_test ();
   stack_safety_tests ();
   bound_check_tests ();
   model_only_annotation_tests ()

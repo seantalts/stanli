@@ -25,3 +25,10 @@ val scalar_ad : Middle.UnsizedType.autodifftype -> Middle.UnsizedType.autodiffty
 val strip_arrays : int -> Middle.UnsizedType.t -> int * Middle.UnsizedType.t
 (** [strip_arrays 0 t] is the array depth of [t] and the type of its
     elements. *)
+
+val write_array_section :
+     Middle.Stmt.Located.t
+  -> [`Transformed_parameters | `Generated_quantities] option
+(** Whether a statement of generate_quantities is the frontend's guard that
+    starts the transformed parameters or the generated quantities of
+    write_array. *)

@@ -883,40 +883,9 @@ and array_of_tuples loc (t : UnsizedType.t) adlevel value =
         t adlevel loc
   | _ -> unsupported "printing a tuple"
 
-let read_constrain_dims constrain st =
-  let rec constrain_get_dims (st : expr SizedType.t) =
-    match st with
-    | SInt | SReal | SComplex | STuple _ -> []
-    | SArray (t, dim) -> dim :: constrain_get_dims t
-    | SVector (_, d) | SRowVector (_, d) | SComplexVector d | SComplexRowVector d -> [d]
-    | SMatrix (_, _, dim2) | SComplexMatrix (_, dim2) -> [dim2] in
-  match constrain with
-  | Transformation.CholeskyCorr | Correlation | Covariance -> constrain_get_dims st
-  | _ -> SizedType.get_dims st
-
-(* stanc3 reads a tuple parameter one component at a time, an array of
-   tuples in loops over its elements. The reads of `name` among stmts, as
-   (component path, read) pairs, or None if stmts do anything else. *)
-let rec param_reads name (s : stmt) =
-  match s.pattern with
-  | Assignment (lvalue, _, {pattern= FunApp (CompilerInternal (FnReadParam {constrain; _}), []); meta})
-    when String.equal (lvalue_root lvalue) name ->
-      let rec path (lbase, _) acc =
-        match lbase with
-        | Stmt.Pattern.LVariable _ -> acc
-        | LTupleProjection (inner, k) -> path inner (k :: acc) in
-      Some [(path lvalue [], (constrain, meta))]
-  | For {body; _} -> param_reads name body
-  | Block body | SList body ->
-      List.fold_left
-        (fun acc s ->
-          match (acc, param_reads name s) with
-          | Some a, Some b -> Some (a @ b)
-          | _ -> None)
-        (Some []) body
-  | _ -> None
-
-type proc = {tuple_params: string list}
+(* The tuple parameters that a procedure reads, each with its location and
+   transformation. *)
+type proc = {tuple_params: (string * (Location_span.t * expr Transformation.t)) list}
 
 (* The split tuple variables a statement names: those it reads, assigns or
    loops over that are bound to leaves in this scope. *)
@@ -983,14 +952,9 @@ and rewrite_block state proc (stmts : stmt list) : stmt list =
   | ({pattern= Decl {decl_id; decl_type= Sized st; decl_adtype; decl_annotations; _}; meta}
      as s)
     :: rest
-    when List.mem decl_id proc.tuple_params -> (
-      let rec take acc = function
-        | s :: rest -> (
-            match param_reads decl_id s with
-            | Some reads when not (List.is_empty reads) -> take (acc @ reads) rest
-            | _ -> (acc, s :: rest))
-        | [] -> (acc, []) in
-      let reads, rest' = take [] rest in
+    when List.mem_assoc decl_id proc.tuple_params -> (
+      (* Each leaf is read and constrained by its own transformation. *)
+      let read_loc, trans = List.assoc decl_id proc.tuple_params in
       match
         try
           Some
@@ -998,31 +962,18 @@ and rewrite_block state proc (stmts : stmt list) : stmt list =
                  let st = rewrite_sized state pre st in
                  let t = SizedType.to_unsized st in
                  let named = bind_tuple state decl_id t decl_adtype meta in
-                 let paths = leaves (path_tree t) in
+                 let transforms = Stanli_transform_mir.leaf_transforms st trans in
                  let sized = leaves (sized_tree st) in
                  if
-                   List.length paths <> List.length named
+                   List.length transforms <> List.length named
                    || List.length sized <> List.length named
                  then unsupported "tuple parameter of different shapes";
                  List.map2
-                   (fun (path, (name, _, adlevel)) leaf_st ->
-                     let read_constrain, (read_meta : Expr.Typed.Meta.t) =
-                       match List.assoc_opt path reads with
-                       | Some r -> r
-                       | None -> unsupported "a parameter component without a read" in
+                   (fun (leaf_trans, (name, _, adlevel)) leaf_st ->
                      let constrain =
-                       Transformation.map (rewrite state pre) read_constrain in
+                       Transformation.map (rewrite state pre) leaf_trans in
                      let init =
-                       mk
-                         (FunApp
-                            ( CompilerInternal
-                                (FnReadParam
-                                   { constrain
-                                   ; dims= read_constrain_dims constrain leaf_st
-                                   ; mem_pattern= SizedType.get_mem_pattern leaf_st })
-                            , [] ))
-                         (SizedType.to_unsized leaf_st) (scalar_ad read_meta.adlevel)
-                         read_meta.loc in
+                       Stanli_transform_mir.param_read read_loc constrain leaf_st in
                      stmt meta
                        (Decl
                           { decl_adtype= adlevel
@@ -1030,10 +981,10 @@ and rewrite_block state proc (stmts : stmt list) : stmt list =
                           ; decl_type= Sized leaf_st
                           ; initialize= Assign init
                           ; decl_annotations }))
-                   (List.combine paths named) sized))
+                   (List.combine transforms named) sized))
         with Unsupported _ -> None
       with
-      | Some stmts -> stmts @ rewrite_block state proc rest'
+      | Some stmts -> stmts @ rewrite_block state proc rest
       | None ->
           bind state decl_id None;
           s :: rewrite_block state proc rest)
@@ -1385,9 +1336,10 @@ let scalarize (mir : Program.Typed.t) : Program.Typed.t =
   else
     let tuple_params =
       List.filter_map
-        (fun (name, _, (o : _ Program.outvar)) ->
+        (fun (name, loc, (o : _ Program.outvar)) ->
           match o.out_block with
-          | Parameters when SizedType.contains_tuple o.out_constrained_st -> Some name
+          | Parameters when SizedType.contains_tuple o.out_constrained_st ->
+              Some (name, (loc, o.out_trans))
           | _ -> None)
         mir.output_vars in
     let plain = {tuple_params= []} in

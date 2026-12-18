@@ -374,8 +374,9 @@ is empty for an unannotated function, and absent from a v5 document.
 The three argument lists must have identical lengths. `results` is empty
 for a void function, one view for an ordinary function, and one view per
 leaf, depth first, for a function returning a tuple; a tuple argument is
-one argument per leaf. Function names are stanc3's names,
-including its `_stan_` prefix for a C++ keyword, which the finalizer removes.
+one argument per leaf. Function names are the names in the Stan source. A
+document from an older compiler may spell a name that is a C++ keyword with
+a `_stan_` prefix, which the finalizer removes.
 A `propto` flag is true only for an `FnLpdf`/`FnLpmf` call written
 `_lupdf`/`_lupmf`.
 

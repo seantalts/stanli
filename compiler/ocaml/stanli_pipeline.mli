@@ -17,7 +17,7 @@ val production_settings :
 (** An explicit pass set that replaces the shipping policy, for testing the
     optimizer against unoptimized output. *)
 type pass_override =
-  | No_passes  (** The transformed O0 MIR. *)
+  | No_passes  (** The split MIR, unoptimized. *)
   | Shipping  (** The shipping selection, as if no override were given. *)
   | Only of Analysis_and_optimization.Optimize.optimization_settings
       (** These upstream settings with stability preserved. *)
@@ -30,18 +30,27 @@ val parse_pass_override : string -> (pass_override, string) result
 (** [none], [o1], or a comma-separated list of {!pass_names} (optionally
     starting with [o1] and using [-<pass>] to disable individual passes). *)
 
+val lower_mir :
+     ?include_source:Frontend.Include_files.t
+  -> ?stdlib_mode:bool
+  -> model_name:string
+  -> string
+  -> Middle.Program.Typed.t compilation
+(** Parse, typecheck, translate to MIR and add the reads and writes that a
+    model runs ({!Stanli_transform_mir}), before tuples are split or anything
+    is optimized. Exposed for tests. *)
+
 val compile_mir :
      ?include_source:Frontend.Include_files.t
   -> ?stdlib_mode:bool
   -> ?cache_signatures:bool
-  -> ?prune_unused_sections:bool
   -> ?model_only:bool
   -> ?passes:pass_override
   -> model_name:string
   -> string
   -> Middle.Program.Typed.t compilation
-(** Parse, typecheck, apply the Stan Math MIR transform, and run the exact
-    optimization policy selected by stanli, or [passes] when given.
+(** {!lower_mir}, split tuples, and run the exact optimization policy
+    selected by stanli, or [passes] when given.
     [stdlib_mode] is stanc3's [--stdlib], for compiling stanli's Stan standard
     library: it defaults to false, as for every user model. *)
 
@@ -63,8 +72,7 @@ val compile_portable :
 val prune_portable_procedures : Middle.Program.Typed.t -> Middle.Program.Typed.t
 (** What [model_only] keeps: the functions reachable from the model's entry
     points, following calls, function-valued arguments, and the functions
-    that [@vjp] and [@grad] name. Also drops the sections that stanli never
-    reads. Exposed for tests. *)
+    that [@vjp] and [@grad] name. Exposed for tests. *)
 
 val guard : (unit -> 'a) -> ('a, error) result
 (** Run a compiler pass. [Portable_mir.Not_supported] becomes [Unsupported],

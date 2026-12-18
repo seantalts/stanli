@@ -1152,9 +1152,9 @@ let encode_envelope (w : writer) =
   loop 0;
   Stdlib.Bytes.unsafe_to_string output
 
-(* stanc3 separates write_array's three sections with top-level early-return
-   guards on its emit flags, which it recognizes with these predicates
-   (Transform_Mir's tparam_start and gq_start). The runtime always emits every
+(* stanc3's frontend separates write_array's three sections with top-level
+   early-return guards on its emit flags. They are the only marks of the
+   sections that survive the optimizer. The runtime always emits every
    section, so the guards are dropped and their positions kept: the statement
    indices where the transformed-parameter and generated-quantity sections
    begin. *)
@@ -1164,19 +1164,19 @@ let rec mentions name (expr : Expr.Typed.t) =
   | pattern ->
       Expr.Pattern.fold (fun found e -> found || mentions name e) false pattern
 
+let write_array_section (stmt : Stmt.Located.t) =
+  match stmt.pattern with
+  | IfElse
+      ( {pattern= FunApp (_, [{pattern= Var "emit_generated_quantities__"; _}]); _}
+      , _
+      , _ ) ->
+      Some `Generated_quantities
+  | IfElse (cond, _, _) when mentions "emit_transformed_parameters__" cond ->
+      Some `Transformed_parameters
+  | _ -> None
+
 let write_array_sections stmts =
-  let guard (stmt : Stmt.Located.t) =
-    match stmt.pattern with
-    | IfElse
-        ( { pattern=
-              FunApp (_, [{pattern= Var "emit_generated_quantities__"; _}])
-          ; _ }
-        , _
-        , _ ) ->
-        Some `Generated_quantities
-    | IfElse (cond, _, _) when mentions "emit_transformed_parameters__" cond ->
-        Some `Transformed_parameters
-    | _ -> None in
+  let guard = write_array_section in
   let kept, length, tp_begin, gq_begin =
     List.fold_left stmts ~init:([], 0, None, None)
       ~f:(fun (kept, length, tp_begin, gq_begin) stmt ->
