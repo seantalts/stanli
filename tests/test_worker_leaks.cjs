@@ -129,7 +129,7 @@ function makeMockWasm(overrides = {}) {
     _stanli_field_layouts: () => layoutTablePtr,
     _stanli_n_field_layouts: () => BigInt(layouts.length),
     _stanli_model_opts_init: (ptr) => {
-      new Uint32Array(buf, ptr, 7).fill(0);
+      new Uint32Array(buf, ptr, 6).fill(0);  // 24 bytes
     },
     _stanli_model_new_with_opts: (_mir, _data, optsPtr, errPtr, errLen) => {
       lastModelOptsSeed = new Uint32Array(buf, optsPtr, 1)[0];
@@ -225,8 +225,15 @@ function makeMockWasm(overrides = {}) {
     _stanli_sample_multi_metric: (_m, optsPtr, _metric, _refresh, _draws,
                                   statsPtr, valuesPtr, cbPtr, _u, _p, _pu,
                                   _i, reportsPtr, errPtr, errLen) => {
-      if (!optsPtr || !reportsPtr) {
+      // The worker reads no per-chain report, so it passes none rather
+      // than a buffer whose size it would have to know.
+      assert.equal(reportsPtr, 0, "stanli_sample_report buffer passed");
+      if (!optsPtr) {
         writeCString(errPtr, "null options", errLen);
+        return 1;
+      }
+      if (overrides.failNuts) {
+        writeCString(errPtr, "nuts failed", errLen);
         return 1;
       }
       const o = new Int32Array(buf, optsPtr, 5);
@@ -336,6 +343,22 @@ async function runWorker(overrides, req) {
     assert.match(final.error, /pathfinder failed/);
     mock.assertClean("failPathfinder");
   }
+
+  // 4b. A NUTS failure frees everything, live or not, with or without a
+  // Pathfinder start.
+  for (const live of [false, true])
+    for (const pathfinderInit of [null, { numIterations: 10, numElboDraws: 5,
+                                          historySize: 3, initRadius: 2 }]) {
+      const label = "failNuts" + (live ? " live" : "") +
+          (pathfinderInit ? " pathfinderInit" : "");
+      const { final, mock } = await runWorker({ failNuts: true }, {
+        mir: "STANLI5:dummy", dataJson: "{}", seed: 1, warmup: 2, samples: 3,
+        sampler: "nuts", live, pathfinderInit,
+      });
+      assert.match(String(final.error), /nuts failed/, label);
+      assert.ok(mock.sentinelIntact(), label);
+      mock.assertClean(label);
+    }
 
   // 5. write_array failure frees rowPtr, drawsPtr, model, errPtr.
   {
