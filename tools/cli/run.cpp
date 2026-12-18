@@ -159,6 +159,7 @@ std::string compile_model_source(const Invocation& inv) {
   // Portable MIR, as stanli-compile writes it, needs no compiler.
   {
     std::ifstream in(inv.model, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot read " + inv.model);
     char magic[8] = {0};
     in.read(magic, sizeof magic);
     if (in.gcount() == (std::streamsize)sizeof magic &&
