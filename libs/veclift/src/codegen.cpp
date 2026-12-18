@@ -313,6 +313,43 @@ bool legalize(Function& fn, const Target& t) {
   return true;
 }
 
+// --- moves
+// ---------------------------------------------------------------------
+
+void Emitter::move(Loc d, Loc s, int cls, int bytes) {
+  if (s.kind == Loc::Imm) {  // regalloc: only into a register
+    if (d.kind != Loc::Reg) return emit_fail("constant moved to memory");
+    return emit_imm(d.reg, (uint32_t)s.off, cls);
+  }
+  if (d.kind == Loc::Reg && s.kind == Loc::Reg)
+    return emit_reg_move(d.reg, s.reg, cls, 8);
+  const bool load = d.kind == Loc::Reg;
+  const int r = load ? d.reg : s.reg;
+  const Loc& slot = load ? s : d;
+  if (load && reuse_held(r, slot, cls, bytes)) return;
+  const bool kept =
+      load && held_live() && !(r == held_.reg && cls == held_.cls);
+  emit_mem_move(load, r, slot, cls, bytes);
+  if (!load)
+    held_ = {r, cls, bytes, slot.kind, slot.off, code_pos()};
+  else if (kept)
+    held_.at = code_pos();
+  else
+    held_.reg = -1;
+}
+
+bool Emitter::reuse_held(int r, const Loc& slot, int cls, int bytes) {
+  const Held& h = held_;
+  if (!held_live() || h.cls != cls || h.bytes != bytes || h.kind != slot.kind ||
+      h.off != slot.off)
+    return false;
+  if (r != h.reg) {
+    emit_reg_move(r, h.reg, cls, bytes);  // as the load, zero-extends
+    held_.at = code_pos();
+  }
+  return true;
+}
+
 // --- the driver
 // ---------------------------------------------------------------
 

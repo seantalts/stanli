@@ -61,7 +61,6 @@ class X64Emitter final : public Emitter {
 
   void prologue(int32_t outgoing) override;
   void epilogue() override;
-  int32_t incoming_base() const override { return 16; }
 
   void load_imm(int r, uint64_t v) override { as_.mov_ri(r, v); }
   int label() override { return as_.label(); }
@@ -131,33 +130,37 @@ class X64Emitter final : public Emitter {
     as_.mov_ri(RAX, (uint64_t)(uintptr_t)f);
     as_.call_r(RAX);
   }
-  void move(Loc d, Loc s, int cls, int bytes) override {
-    if (s.kind == Loc::Imm) {  // regalloc: only into a register
-      const uint32_t v = (uint32_t)s.off;
-      const uint64_t bits = fn_->const_bits(v);
-      if (d.kind != Loc::Reg) return as_.fail("constant moved to memory");
-      if (cls == 0)  // mov, not xor: flags may be live here
-        as_.mov_ri(d.reg, I(v).type == Type::I32 ? (uint32_t)bits : bits);
-      else if (bits == 0)
-        as_.sse(P_66, M_0F, 0x57, d.reg, d.reg, d.reg, nullptr);  // xorpd
-      else
-        as_.movsd_load(d.reg, as_.lit(as_.splat_literal(bits)));
-      return;
+  bool finish(Code& out, std::string* err) override {
+    if (!as_.finish()) {
+      if (err) *err = "x64: " + as_.err;
+      return false;
     }
-    if (d.kind == Loc::Reg && s.kind == Loc::Reg) {
-      if (cls)
-        as_.movapd(d.reg, s.reg, wide_);
-      else
-        as_.mov_rr(true, d.reg, s.reg);
-      return;
-    }
-    const bool load = d.kind == Loc::Reg;
-    const Mem m = M(load ? s : d);
-    const int r = load ? d.reg : s.reg;
-    const Loc& slot = load ? s : d;
-    if (load && reuse_held(r, slot, cls, bytes)) return;
-    const bool kept =
-        load && held_live() && !(r == held_.reg && cls == held_.cls);
+    out.bytes = as_.b;
+    out.frame_bytes = frame_;
+    out.unwind = unwind_;
+    return true;
+  }
+  void inst(uint32_t id) override;
+
+ protected:
+  size_t code_pos() const override { return as_.pos(); }
+  size_t last_bind() const override { return as_.last_bind; }
+  void emit_fail(const char* msg) override { as_.fail(msg); }
+  void emit_imm(int r, uint32_t v, int cls) override {
+    const uint64_t bits = fn_->const_bits(v);
+    if (cls)
+      fconst(r, bits);
+    else  // mov, not xor: flags may be live here
+      as_.mov_ri(r, I(v).type == Type::I32 ? (uint32_t)bits : bits);
+  }
+  void emit_reg_move(int d, int s, int cls, int bytes) override {
+    if (cls)
+      as_.movapd(d, s, wide_);
+    else
+      as_.mov_rr(bytes == 8, d, s);  // a 32-bit mov zero-extends
+  }
+  void emit_mem_move(bool load, int r, Loc slot, int cls, int bytes) override {
+    const Mem m = M(slot);
     if (cls == 0) {
       if (load)
         as_.load(bytes == 8, r, m);
@@ -174,24 +177,7 @@ class X64Emitter final : public Emitter {
       else
         as_.movupd_store(m, r, bytes == 32);
     }
-    if (!load)
-      held_ = {r, cls, bytes, slot.kind, slot.off, as_.pos()};
-    else if (kept)
-      held_.at = as_.pos();
-    else
-      held_.reg = -1;
   }
-  bool finish(Code& out, std::string* err) override {
-    if (!as_.finish()) {
-      if (err) *err = "x64: " + as_.err;
-      return false;
-    }
-    out.bytes = as_.b;
-    out.frame_bytes = frame_;
-    out.unwind = unwind_;
-    return true;
-  }
-  void inst(uint32_t id) override;
 
  private:
   struct Save {
@@ -202,36 +188,6 @@ class X64Emitter final : public Emitter {
     uint8_t at, op, info;
     std::vector<uint16_t> slots;
   };
-  // A slot that the last emitted code stored from a register that still
-  // holds the value. A load from the slot that follows at once copies the
-  // register instead, so the value does not wait for the store to
-  // forward. Only loads into other registers may come in between; any
-  // other code, or a label bound since the store, ends it.
-  struct Held {
-    int reg = -1, cls = 0, bytes = 0;
-    Loc::Kind kind = Loc::Sp;
-    int32_t off = 0;
-    size_t at = 0;
-  } held_;
-  // Whether held_ still describes the registers: nothing but loads into
-  // other registers since the store, and no label bound after it.
-  bool held_live() const {
-    return held_.reg >= 0 && held_.at == as_.pos() && as_.last_bind != held_.at;
-  }
-  bool reuse_held(int r, const Loc& slot, int cls, int bytes) {
-    const Held& h = held_;
-    if (!held_live() || h.cls != cls || h.bytes != bytes ||
-        h.kind != slot.kind || h.off != slot.off)
-      return false;
-    if (r != h.reg) {
-      if (cls)
-        as_.movapd(r, h.reg, wide_);
-      else
-        as_.mov_rr(bytes == 8, r, h.reg);  // a 32-bit mov zero-extends
-      held_.at = as_.pos();
-    }
-    return true;
-  }
   Asm as_;
   bool wide_ = false;
   std::vector<int> gsaves_;
@@ -240,26 +196,18 @@ class X64Emitter final : public Emitter {
   std::vector<UCode> ucodes_;
   std::vector<uint8_t> unwind_;
 
-  const Inst& I(uint32_t v) const { return fn_->insts[v]; }
-  const Loc& L(uint32_t v) const { return al_->loc[v]; }
-  int vb(uint32_t v) const { return value_bytes(I(v).type, ri_); }
   // Whether vector ops on type t use 256-bit registers.
   bool L256(Type t) const { return is_vector(t) && wide_; }
   static Mem M(const Loc& l) {
     return mem(l.kind == Loc::Fp ? RBP : RSP, l.off);
   }
 
-  int G(uint32_t v, int k) {
-    if (L(v).kind == Loc::Reg) return L(v).reg;
-    const int s = scratch(0, k);
-    move(Loc::r(s), L(v), 0, vb(v));
-    return s;
-  }
-  int F(uint32_t v, int k) {
-    if (L(v).kind == Loc::Reg) return L(v).reg;
-    const int s = scratch(1, k);
-    move(Loc::r(s), L(v), 1, vb(v));
-    return s;
+  // Builds f64 constant bits in register d.
+  void fconst(int d, uint64_t bits) {
+    if (bits == 0)
+      as_.sse(P_66, M_0F, 0x57, d, d, d, nullptr);  // xorpd
+    else
+      as_.movsd_load(d, as_.lit(as_.splat_literal(bits)));
   }
   // Copies value v into GP register r.
   void gload(int r, uint32_t v) {
@@ -267,13 +215,6 @@ class X64Emitter final : public Emitter {
       as_.mov_rr(true, r, L(v).reg);
     else
       move(Loc::r(r), L(v), 0, vb(v));
-  }
-  int D(uint32_t v, int cls) {
-    return L(v).kind == Loc::Reg ? L(v).reg : scratch(cls, 0);
-  }
-  void W(uint32_t v, int r) {
-    if (L(v).kind == Loc::Sp)
-      move(L(v), Loc::r(r), reg_class(I(v).type), vb(v));
   }
   // Sets the flags as cmp of the integer operands a and b.
   void int_cmp(const Inst& in) {
@@ -561,11 +502,7 @@ void X64Emitter::inst(uint32_t id) {
     }
     case Op::ConstF64: {
       const int d = D(id, 1);
-      const uint64_t v = fn_->const_bits(id);
-      if (v == 0)
-        as_.sse(P_66, M_0F, 0x57, d, d, d, nullptr);  // xorpd
-      else
-        as_.movsd_load(d, as_.lit(as_.splat_literal(v)));
+      fconst(d, fn_->const_bits(id));
       return W(id, d);
     }
     case Op::Add:
