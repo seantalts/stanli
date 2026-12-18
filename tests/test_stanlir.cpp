@@ -1949,6 +1949,113 @@ void test_tail_cdf_seeds() {
   }
 }
 
+// A tail cdf's backward with an infinite or NaN out_adj replays the tape
+// with that seed, so that the 0 * inf products give the NaNs that Stan
+// Math gives. A finite seed scales the forward's partials instead, which
+// rounds within a few ULP of the seeded tape.
+void test_tail_cdf_nonfinite_seeds() {
+  using stan::math::var;
+  using VarV = Eigen::Matrix<var, Eigen::Dynamic, 1>;
+  struct Case {
+    const char* name;
+    uint16_t opcode;
+    std::vector<std::vector<double>> in;
+    std::vector<int> idata;
+  };
+  const Case cases[] = {
+      {"von_mises_lcdf",
+       OP_VON_MISES_LCDF,
+       {{0.4, -1.1, 2.0}, {0.3}, {1.6}},
+       {}},
+      {"neg_binomial_2_lcdf",
+       OP_NEG_BINOMIAL_2_LCDF,
+       {{2.5, 4.0, 1.5}, {3.2}},
+       {1, 4, 2}},
+  };
+  const double inf = std::numeric_limits<double>::infinity();
+  const double seeds[] = {inf, -inf, std::numeric_limits<double>::quiet_NaN(),
+                          2.0, -0.5};
+  for (const Case& c : cases) {
+    const Kernel* kernel = find_kernel(c.opcode);
+    expect_true(std::string(c.name) + " kernel", kernel != nullptr);
+    if (!kernel) continue;
+    const size_t n = c.in.size();
+    for (double seed : seeds) {
+      char seed_name[32];
+      std::snprintf(seed_name, sizeof seed_name, " seed=%g", seed);
+      const std::string tag = std::string(c.name) + seed_name;
+      // Stan Math's gradient of seed * f, every argument a var.
+      std::vector<std::vector<double>> want;
+      {
+        stan::math::nested_rev_autodiff nested;
+        std::vector<VarV> vec(n);
+        std::vector<var> sc(n);
+        for (size_t k = 0; k < n; ++k) {
+          if (c.in[k].size() == 1) {
+            sc[k] = c.in[k][0];
+          } else {
+            vec[k].resize((Eigen::Index)c.in[k].size());
+            for (size_t i = 0; i < c.in[k].size(); ++i)
+              vec[k]((Eigen::Index)i) = c.in[k][i];
+          }
+        }
+        var out;
+        if (c.opcode == OP_VON_MISES_LCDF) {
+          out = stan::math::von_mises_lcdf(vec[0], sc[1], sc[2]);
+        } else {
+          const std::vector<int> y = c.idata;
+          out = stan::math::neg_binomial_2_lcdf(y, vec[0], sc[1]);
+        }
+        var seeded = out * seed;
+        stan::math::grad(seeded.vi_);
+        for (size_t k = 0; k < n; ++k) {
+          std::vector<double> a(c.in[k].size());
+          for (size_t i = 0; i < a.size(); ++i)
+            a[i] = c.in[k].size() == 1 ? sc[k].adj()
+                                       : vec[k]((Eigen::Index)i).adj();
+          want.push_back(a);
+        }
+      }
+      std::vector<std::vector<double>> in = c.in, adj;
+      for (const auto& v : c.in) adj.emplace_back(v.size(), 0.0);
+      KernelShape shape;
+      shape.opcode = c.opcode;
+      shape.n_in = (int)n;
+      for (size_t k = 0; k < n; ++k) shape.in_len[k] = (int64_t)in[k].size();
+      shape.out_len = 1;
+      std::vector<double> scratch(
+          (size_t)std::max<int64_t>(kernel->scratch_size(shape), 1));
+      EvalState state;
+      double value = 0.0;
+      KernelCtx ctx;
+      ctx.n_in = (int)n;
+      for (size_t k = 0; k < n; ++k) {
+        ctx.in[k] = Desc{in[k].data(), (int64_t)in[k].size()};
+        ctx.in_adj[k] = Desc{adj[k].data(), (int64_t)in[k].size()};
+      }
+      ctx.out = Desc{&value, 1};
+      ctx.scratch = scratch.data();
+      ctx.idata = c.idata.empty() ? nullptr : c.idata.data();
+      ctx.n_idata = (int64_t)c.idata.size();
+      ctx.eval_state = &state;
+      kernel->forward(ctx);
+      ctx.out_adj = seed;
+      kernel->backward(ctx);
+      for (size_t k = 0; k < n; ++k)
+        for (size_t i = 0; i < adj[k].size(); ++i) {
+          const std::string what = tag + " adj[" + std::to_string(k) + "][" +
+                                   std::to_string(i) + "]";
+          if (std::isfinite(seed))
+            expect_close(what, adj[k][i], want[k][i], 1e-12);
+          else
+            expect_true(what + " matches the seeded tape",
+                        same_bits(adj[k][i], want[k][i]) ||
+                            both_nan(adj[k][i], want[k][i]));
+        }
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 10b. The summed density pullback runs inline, without a kernel call.
 
@@ -9904,6 +10011,7 @@ int main() {
       {"release_defs_moving_ops", test_release_defs_moving_ops},
       {"kernel_shape_bounds", test_kernel_shape_bounds},
       {"tail_cdf_seeds", test_tail_cdf_seeds},
+      {"tail_cdf_nonfinite_seeds", test_tail_cdf_nonfinite_seeds},
       {"density_pullback_inline", test_density_pullback_inline},
       {"density_pullback_long", test_density_pullback_long},
       {"ordered_logistic_glm_location_scratch",
