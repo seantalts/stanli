@@ -2492,8 +2492,7 @@ void test_vectorize_block_loops() {
       PassStats st;
       pass_vectorize_for_interp(p.m, p.fn, &st, block_loops);
       pass_dce_and_cleanup(p.m, p.fn);
-      const bool kept =
-          shape == kTwoIndices || (block_loops && shape != kPow);
+      const bool kept = shape == kTwoIndices || (block_loops && shape != kPow);
       const std::string t = tag + (block_loops ? "" : "all loops: ");
       expect_count(t + "loops vectorized", st.loops_vectorized, !kept);
       expect_count(t + "loops left", count(p, OpKind::For), kept);

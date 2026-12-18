@@ -127,8 +127,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
   constexpr int64_t kNo = std::numeric_limits<int64_t>::min();
   if (body_reg >= m.regions.size()) return false;
   const Region& body = m.regions[body_reg];
-  if (body.ops.empty() || body.args.size() != 1)
-    return false;
+  if (body.ops.empty() || body.args.size() != 1) return false;
   const ValueId iv_val = body.args[0];
   const auto len = [&](ValueId v) { return (int64_t)m.types[v.v].size(); };
   if (len(iv_val) != 1) return false;

@@ -534,9 +534,8 @@ struct VecGen {
     const Value cb = aaddr(e.coff(d));
     if (mode == AdjMode::Lp) {
       bcast(cb, ct(d, ld),
-            b().load(Type::F64, e.F_, fo::lp_adj,
-                     Emitter::kFramePtrTag),
-            ld, ow);
+            b().load(Type::F64, e.F_, fo::lp_adj, Emitter::kFramePtrTag), ld,
+            ow);
       wrote_adj();
       return true;
     }
@@ -1626,8 +1625,7 @@ struct VecGen {
       b().store(p, e.F_, pos, Emitter::kFrameTag);
       // The bit and trip arrays are not in a class (kAliasFrame).
       if (bit) {
-        const Value words =
-            e.load_ptr(e.F_, fo::tape_bits, Emitter::kFrameTag);
+        const Value words = e.load_ptr(e.F_, fo::tape_bits, Emitter::kFrameTag);
         const Value w = b().load_idx(Type::I64, words, b().lshr(p, ci(6)), 3);
         const Value one = b().band(b().lshr(w, b().band(p, ci(63))), ci(1));
         const Value i = b().narrow(one);

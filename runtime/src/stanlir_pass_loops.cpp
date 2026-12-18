@@ -533,8 +533,7 @@ bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
         if (oi == li) return true;
         const Op op = m.op(oi);
         for (int k = 0; k < op.n_regions; ++k)
-          if (find(op.region_id(k), arms && op.kind == OpKind::If))
-            return true;
+          if (find(op.region_id(k), arms && op.kind == OpKind::If)) return true;
       }
       if (arms) path.pop_back();
       return false;

@@ -2925,8 +2925,7 @@ void test_fused_loop_reads_if_arm_value() {
       const RegionId fb = M->m.functions[M->ad.fwdbwd_fn].body;
       const int rev = count_ops(M->m, fb, is_rev_for);
       if (nested)
-        expect_true(tag + ": repeated arm keeps the inner loop taped",
-                    rev > 0);
+        expect_true(tag + ": repeated arm keeps the inner loop taped", rev > 0);
       else
         expect_true(tag + ": both arms' loops fused (no reverse For)",
                     rev == 0);
@@ -2958,13 +2957,13 @@ void test_fused_loop_reads_if_arm_value() {
         const std::string at = tag + " pt" + std::to_string(p);
         expect_true(at + " lp bits interp == JIT",
                     std::memcmp(&lp_i, &lp_j, sizeof(double)) == 0);
-        expect_true(at + " grad bits interp == JIT",
-                    std::memcmp(g_i.data(), g_j.data(), 2 * sizeof(double)) ==
-                        0);
-        expect_true(at + " reused runner == fresh runner",
-                    std::memcmp(&lp_i, &lp_f, sizeof(double)) == 0 &&
-                        std::memcmp(g_i.data(), g_f.data(),
-                                    2 * sizeof(double)) == 0);
+        expect_true(
+            at + " grad bits interp == JIT",
+            std::memcmp(g_i.data(), g_j.data(), 2 * sizeof(double)) == 0);
+        expect_true(
+            at + " reused runner == fresh runner",
+            std::memcmp(&lp_i, &lp_f, sizeof(double)) == 0 &&
+                std::memcmp(g_i.data(), g_f.data(), 2 * sizeof(double)) == 0);
       }
     }
 }
@@ -2990,34 +2989,31 @@ void test_block_overlapping_scatters() {
     const ValueId x = b.param(Type::vec(N));
     const ValueId mu = b.param(Type::vec(K));
     const ValueId gt = b.constant_vec(g), ht = b.constant_vec(h);
-    b.for_loop(b.constant_i32(1), b.constant_i32(N - 2), {},
-               [&](ValueId n, const std::vector<ValueId>&) {
-                 const auto at = [&](int shift) {
-                   return b.extract(
-                       x, {b.binary(BinaryOp::IAdd, n, b.constant_i32(shift))});
-                 };
-                 // Three reads of x add three terms to each element, in
-                 // an order that differs from scatter by scatter.
-                 const ValueId d =
-                     indirect
-                         ? b.binary(BinaryOp::Sub,
-                                    b.extract(mu, {b.extract(gt, {n})}),
-                                    b.extract(mu, {b.extract(ht, {n})}))
-                         : b.binary(
-                               BinaryOp::Sub,
-                               b.binary(BinaryOp::Mul, b.constant(1.7),
-                                        b.binary(BinaryOp::Sub, at(1), at(0))),
-                               b.binary(BinaryOp::Sub, at(0), at(-1)));
-                 const ValueId w = b.binary(BinaryOp::Mul, b.constant(0.3),
-                                            indirect ? b.extract(x, {n})
-                                                     : at(0));
-                 b.target_add(b.binary(
-                     BinaryOp::Sub,
-                     b.binary(BinaryOp::Mul, b.constant(-0.5),
-                              b.unary(UnaryOp::Square, d)),
-                     w));
-                 return std::vector<ValueId>{};
-               });
+    b.for_loop(
+        b.constant_i32(1), b.constant_i32(N - 2), {},
+        [&](ValueId n, const std::vector<ValueId>&) {
+          const auto at = [&](int shift) {
+            return b.extract(
+                x, {b.binary(BinaryOp::IAdd, n, b.constant_i32(shift))});
+          };
+          // Three reads of x add three terms to each element, in
+          // an order that differs from scatter by scatter.
+          const ValueId d =
+              indirect
+                  ? b.binary(BinaryOp::Sub, b.extract(mu, {b.extract(gt, {n})}),
+                             b.extract(mu, {b.extract(ht, {n})}))
+                  : b.binary(BinaryOp::Sub,
+                             b.binary(BinaryOp::Mul, b.constant(1.7),
+                                      b.binary(BinaryOp::Sub, at(1), at(0))),
+                             b.binary(BinaryOp::Sub, at(0), at(-1)));
+          const ValueId w = b.binary(BinaryOp::Mul, b.constant(0.3),
+                                     indirect ? b.extract(x, {n}) : at(0));
+          b.target_add(b.binary(BinaryOp::Sub,
+                                b.binary(BinaryOp::Mul, b.constant(-0.5),
+                                         b.unary(UnaryOp::Square, d)),
+                                w));
+          return std::vector<ValueId>{};
+        });
     if (block)
       for (OpId oi : M->m.region(M->m.functions[M->lp].body).ops)
         if (M->m.op(oi).kind == OpKind::For) M->m.or_op_law(oi, kForBlock);
@@ -3054,8 +3050,7 @@ void test_block_overlapping_scatters() {
     expect_close(tag + ": block lp vs trip-at-a-time lp", lb, ls, 1e-14);
     bool same = true;
     for (int k = 0; k < N + K; ++k) same = same && same_bits(gb[k], gs[k]);
-    expect_true(tag + ": block gradient bits == trip-at-a-time gradient",
-                same);
+    expect_true(tag + ": block gradient bits == trip-at-a-time gradient", same);
     if (!jit_available()) continue;
     JitPolicy pol;
     pol.mode = JitMode::Force;

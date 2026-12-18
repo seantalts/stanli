@@ -164,8 +164,8 @@ mj::Target pick_target() {
 // the cells that the backward can touch, rewind the tape, seed the
 // element's cell with 1, run the backward at `bwd` and write the row.
 bool build_jacobian(const JacPlan& plan, const mj::Target& target,
-                    const void* fwd,
-                    const void* bwd, mj::Code& out, std::string* err) {
+                    const void* fwd, const void* bwd, mj::Code& out,
+                    std::string* err) {
   mj::Function fn;
   mj::Builder b(fn, target.f64_lanes(),
                 Sig{Type::I32, {Type::I64, Type::I64, Type::I64}, 0b111});
@@ -206,9 +206,9 @@ bool build_jacobian(const JacPlan& plan, const mj::Target& target,
     const Value src = b.load(Type::I64, inputs, (int32_t)(8 * p));
     fill(at(vals, 8 * plan.params[p].off), &src, plan.params[p].len);
   }
-  for (int32_t f : {fo::tape_f64_top, fo::tape_f64_cursor, fo::tape_bit_top,
-                    fo::tape_bit_cursor, fo::tape_trip_top,
-                    fo::tape_trip_cursor})
+  for (int32_t f :
+       {fo::tape_f64_top, fo::tape_f64_cursor, fo::tape_bit_top,
+        fo::tape_bit_cursor, fo::tape_trip_top, fo::tape_trip_cursor})
     b.store(b.ci64(0), frame, f);
   b.store(b.cf64(0.0), frame, fo::lp);
   b.store(b.cf64(0.0), frame, fo::lp_adj);
@@ -333,8 +333,8 @@ const ExecMem* Code::current() const noexcept {
     // Without a Jacobian entry the runner computes Jacobians itself.
     mj::Code jc;
     if (jac && fresh->fn[0].mem && fresh->fn[1].mem &&
-        build_jacobian(*jac, target, fresh->fn[0].mem,
-                       fresh->fn[1].mem, jc, &err))
+        build_jacobian(*jac, target, fresh->fn[0].mem, fresh->fn[1].mem, jc,
+                       &err))
       mj::install(jc, fresh->jac, &err);
     installs.push_back(std::move(fresh));
     exec.store(installs.back().get(), std::memory_order_release);
@@ -1621,16 +1621,16 @@ void Emitter::push_tape_bit(ValueId v) {
 }
 
 void Emitter::push_tape_trip(Value trip) {
-  push_bit_or_trip(fo::tape_trip_top, fo::tape_trip_cap,
-                   [&](Value top) {
-                     const Value trips =
-                         load_ptr(F_, fo::tape_trips, kFrameTag);
-                     b().store_idx(trip, trips, top, 3);
-                   },
-                   [&] {
-                     return call_helper((const void*)&h_push_trip,
-                                        mj::sig_of(&h_push_trip), {F_, trip});
-                   });
+  push_bit_or_trip(
+      fo::tape_trip_top, fo::tape_trip_cap,
+      [&](Value top) {
+        const Value trips = load_ptr(F_, fo::tape_trips, kFrameTag);
+        b().store_idx(trip, trips, top, 3);
+      },
+      [&] {
+        return call_helper((const void*)&h_push_trip, mj::sig_of(&h_push_trip),
+                           {F_, trip});
+      });
 }
 
 // exec_while_64: before.args = inputs; loop { run before; exit with

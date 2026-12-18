@@ -418,8 +418,8 @@ struct KernelSite {
 // Whether the engines call `s`'s kernels directly (KernelSite::noexcept_call
 // and none of the context fields that a direct call leaves unset).
 inline bool calls_directly(const KernelSite& s) {
-  return s.noexcept_call && !s.may_throw && s.dyn_lengths == 0 &&
-         !s.stateful && !s.make_state && s.scratch_len == 0 && !s.udata;
+  return s.noexcept_call && !s.may_throw && s.dyn_lengths == 0 && !s.stateful &&
+         !s.make_state && s.scratch_len == 0 && !s.udata;
 }
 
 // The shape that Kernel::scratch_size and make_state size a site's call
