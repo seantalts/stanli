@@ -7,8 +7,9 @@
  * compiles in seconds. The CRAN source package compiles the runtime into this
  * library as well (with the JIT on ARM64 and x86-64) and defines
  * STANLI_BUILTIN_RUNTIME; then the entry points can also be bound directly to
- * it, so the package works with nothing downloaded. A runtime that stanli_install() downloaded, or one that
- * STANLI_RUNTIME names, still takes precedence there; R/install.R decides.
+ * it, so the package works with nothing downloaded. A runtime that
+ * stanli_install() downloaded, or one that STANLI_RUNTIME names, still takes
+ * precedence there; R/install.R decides.
  *
  * Nothing here is callable until stanli_bridge_load() or
  * stanli_bridge_load_builtin() has succeeded, so every wrapper checks and
