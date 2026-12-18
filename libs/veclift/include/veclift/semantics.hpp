@@ -52,15 +52,20 @@ inline uint64_t f64_to_i32(uint64_t xb) {
   if (!(x > -2147483649.0 && x < 2147483648.0)) return i32(0x80000000u);
   return i32((uint32_t)(int32_t)x);
 }
-// Round half to even, independent of the current rounding mode: trunc
-// and x - trunc(x) are exact, and so is adding 1 below 2^52.
+// Round half to even, independent of the current rounding mode: for
+// |x| < 2^52, trunc(a) fits exactly in uint64_t and parity is u & 1.
+// Keeping this a call-free leaf function also avoids a GCC 14 MinGW64 SEH
+// prologue ICE (choose_baseaddr) when saving XMM registers across libm calls.
 inline double round_even(double x) {
-  const double a = std::fabs(x);
+  const uint64_t xb = bits(x);
+  const uint64_t sign = xb & (1ull << 63);
+  const double a = f64(xb & ~(1ull << 63));
   if (!(a < 4503599627370496.0)) return x;  // NaN, infinities, integral
-  double r = std::trunc(a);
+  const uint64_t u = (uint64_t)a;
+  double r = (double)u;
   const double f = a - r;
-  if (f > 0.5 || (f == 0.5 && std::fmod(r, 2.0) != 0.0)) r += 1.0;
-  return std::copysign(r, x);
+  if (f > 0.5 || (f == 0.5 && (u & 1u) != 0)) r += 1.0;
+  return f64((bits(r) & ~(1ull << 63)) | sign);
 }
 
 // Binary ops on one lane (t is a scalar type).

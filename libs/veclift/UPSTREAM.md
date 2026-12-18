@@ -6,7 +6,7 @@ one is identical to the file in veclift at the commit below. Stanli builds
 the copy with `add_subdirectory` and turns on its tests, benchmark and
 example, so stanli's `ctest` runs them (label `veclift`).
 
-Commit: 32808ca419406e6a5e236d96bdbc78a8773a5820
+Commit: fb941eef7cce37304fe1f15fead604421755760f
 
 ## Changing veclift
 
