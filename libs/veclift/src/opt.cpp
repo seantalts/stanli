@@ -38,7 +38,7 @@ struct KeyHash {
   }
 };
 
-bool commutative(Op op, Type t) {
+bool commutative(Op op) {
   switch (op) {
     case Op::Add:
     case Op::Mul:
@@ -47,7 +47,6 @@ bool commutative(Op op, Type t) {
     case Op::Xor:
       return true;
     default:
-      (void)t;
       return false;
   }
 }
@@ -100,7 +99,6 @@ class Opt {
     in.a = (uint32_t)bits;
     in.b = t == Type::I32 ? kNone : (uint32_t)(bits >> 32);
     in.c = kNone;
-    if (t == Type::I32) in.b = kNone;
   }
   uint32_t new_const(Type t, uint64_t bits) {
     Inst in;
@@ -155,8 +153,6 @@ class Opt {
 // parameter itself) become v.
 void Opt::params() {
   const std::vector<uint32_t> order = rpo(fn_);
-  std::vector<std::vector<std::pair<uint32_t, int>>> in_edges(
-      fn_.blocks.size());
   bool changed = true;
   while (changed) {
     changed = false;
@@ -194,7 +190,7 @@ bool Opt::simplify(uint32_t id) {
   const Type t = in.type;
   const bool scalar = t == Type::I32 || t == Type::I64 || t == Type::F64;
   // Canonical operand order for commutative ops: constant second.
-  if (commutative(in.op, t) && is_c(in.a) && !is_c(in.b)) std::swap(in.a, in.b);
+  if (commutative(in.op) && is_c(in.a) && !is_c(in.b)) std::swap(in.a, in.b);
 
   switch (in.op) {
     case Op::Add:
@@ -1112,7 +1108,6 @@ void Opt::loop_licm(uint32_t li) {
         else
           fwd.push_back(pe);
       }
-      std::vector<uint32_t> np;  // new parameters of b, per x or kNone
       std::vector<uint32_t> added;
       for (size_t x = 0; x < nx; ++x) {
         const State& s0 = out.at(fwd[0].first);
@@ -1448,7 +1443,7 @@ void Opt::run() {
                 in.a,
                 in.b,
                 in.c};
-          if (commutative(in.op, in.type) && k.a > k.b) std::swap(k.a, k.b);
+          if (commutative(in.op) && k.a > k.b) std::swap(k.a, k.b);
           auto it = table_.find(k);
           if (it != table_.end()) {
             replace(id, it->second);

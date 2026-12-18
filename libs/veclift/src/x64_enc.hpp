@@ -290,7 +290,6 @@ class Asm {
     legacy(0, 0, w, 0x89, r, 0, &m, 0);
   }
   void lea(int r, const Mem& m) { legacy(0, 0, true, 0x8D, r, 0, &m, 0); }
-  void lea32(int r, const Mem& m) { legacy(0, 0, false, 0x8D, r, 0, &m, 0); }
   void alu_rr(Alu op, bool w, int d, int s) {
     legacy(0, 0, w, (uint8_t)(op * 8 + 1), s, d, nullptr, 0);
   }

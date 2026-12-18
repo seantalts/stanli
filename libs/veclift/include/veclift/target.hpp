@@ -60,11 +60,7 @@ struct RegInfo {
   int shadow = 0;            // home space the caller reserves (Win64: 32)
   bool apple_stack = false;  // stack arguments packed by natural size
   int vbytes = 16;           // bytes of a vector register as used (16, 32)
-  // Whether any f64 constant loads into a register without another
-  // register (x86-64: from an immediate; AArch64: from a pc-relative
-  // literal pool). Regalloc then rematerializes constants, never spills.
-  bool any_f64_imm = false;
-  bool a64 = false;  // AArch64 (immediate ranges differ from x86-64)
+  bool a64 = false;          // AArch64 (immediate ranges differ from x86-64)
 };
 RegInfo reg_info(const Target& t);
 

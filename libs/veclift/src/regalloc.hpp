@@ -116,9 +116,6 @@ struct Allocation {
   double spill_cost = 0;
 };
 
-// Whether an a64 fmov (immediate) encodes the f64 with these bits.
-bool fmov_imm8(uint64_t bits);
-
 // Whether the emitters encode operand b of `in` in the instruction: an
 // integer constant b of an Add, Sub, Cmp or shift that fits the immediate
 // form (a64: |b| < 4096, x86-64: 32 bits; shifts: 0 <= b < width). Such

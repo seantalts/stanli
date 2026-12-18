@@ -623,7 +623,6 @@ void A64Emitter::inst(uint32_t id) {
       return W(id, d);
     }
     case Op::Bitcast: {
-      const Type st = I(in.a).type;
       if (t == Type::I64) {
         const int a = F(in.a, 0), d = D(id, 0);
         as_.f1(Asm::FMOV_XD, d, a);
@@ -634,7 +633,6 @@ void A64Emitter::inst(uint32_t id) {
         as_.f1(Asm::FMOV_DX, d, a);
         return W(id, d);
       }
-      (void)st;
       const int a = F(in.a, 0), d = D(id, 1);
       as_.vmov(d, a);
       return W(id, d);

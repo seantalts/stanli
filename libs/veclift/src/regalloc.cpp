@@ -48,16 +48,6 @@ bool imm_b(const Function& fn, const Inst& in, const RegInfo& ri, int64_t* v) {
   return ok;
 }
 
-bool fmov_imm8(uint64_t bits) {
-  for (uint64_t imm8 = 0; imm8 < 256; ++imm8) {
-    const uint64_t sign = imm8 >> 7, b = (imm8 >> 6) & 1u,
-                   cd = (imm8 >> 4) & 3u, mant = imm8 & 15u;
-    const uint64_t exp = (b ^ 1u) << 10 | (b ? 0xFFu : 0u) << 2 | cd;
-    if ((sign << 63 | exp << 52 | mant << 48) == bits) return true;
-  }
-  return false;
-}
-
 std::vector<uint8_t> pick_intervals(const std::vector<int32_t>& start,
                                     const std::vector<int32_t>& end,
                                     const std::vector<double>& w, int k) {
@@ -222,24 +212,26 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   const std::vector<uint32_t> rpo_order = rpo(fn);
   const std::vector<uint32_t> idom = dominators(fn, rpo_order);
 
+  // Predecessors of each block that a path reaches, in reverse post-order.
+  // A branch with both edges to one block lists it twice, consecutively.
+  std::vector<std::vector<uint32_t>> preds(nb);
+  for (uint32_t b : rpo_order) {
+    Function::Edge e[2];
+    const int ns = fn.succs(fn.insts[fn.blocks[b].insts.back()], e);
+    for (int k = 0; k < ns; ++k) preds[e[k].block].push_back(b);
+  }
   // Cold blocks (BlockData::cold, and blocks that only cold blocks reach)
   // are emitted after the hot ones. For allocation each sits right after
   // its nearest hot dominator: a branch to it leaves every register as it
   // was at that block's end, so intervals that run into it stay short.
   std::vector<uint8_t> cold(nb, 0);
   {
-    std::vector<std::vector<uint32_t>> pr(nb);
     std::vector<uint8_t> seen(nb, 0);
-    for (uint32_t b : rpo_order) {
-      Function::Edge e[2];
-      const int ns = fn.succs(fn.insts[fn.blocks[b].insts.back()], e);
-      for (int k = 0; k < ns; ++k) pr[e[k].block].push_back(b);
-    }
     for (uint32_t b : rpo_order) {
       seen[b] = 1;
       if (b == 0) continue;
-      bool all_cold = !pr[b].empty();
-      for (uint32_t p : pr[b]) all_cold &= seen[p] && cold[p];
+      bool all_cold = !preds[b].empty();
+      for (uint32_t p : preds[b]) all_cold &= seen[p] && cold[p];
       cold[b] = fn.blocks[b].cold || all_cold;
     }
   }
@@ -263,13 +255,7 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
       if (cold[b]) out.order.push_back(b);
   }
 
-  // Predecessors and loop depth (natural loops of back edges).
-  std::vector<std::vector<uint32_t>> preds(nb);
-  for (uint32_t b : order) {
-    Function::Edge e[2];
-    const int ns = fn.succs(fn.insts[fn.blocks[b].insts.back()], e);
-    for (int k = 0; k < ns; ++k) preds[e[k].block].push_back(b);
-  }
+  // Loop depth (natural loops of back edges).
   std::vector<int> depth(nb, 0);
   out.loop_head.assign(nb, 0);
   {
@@ -513,13 +499,9 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   auto spill_weight = [&](uint32_t v) {
     return weight[v] / (double)(end[v] - start[v] + 2);
   };
-  // Constants that a move can build in its destination register alone.
-  auto remat = [&](uint32_t v) {
-    if (!fn.is_const(v)) return false;
-    if (fn.insts[v].op != Op::ConstF64 || ri.any_f64_imm) return true;
-    const uint64_t bits = fn.const_bits(v);
-    return bits == 0 || fmov_imm8(bits);
-  };
+  // Constants, which a move builds in its destination register alone (an
+  // f64 from an immediate or a pc-relative literal pool).
+  auto remat = [&](uint32_t v) { return fn.is_const(v); };
 
   // How many callee-saved registers each class can allocate.
   int callee_count[2] = {0, 0};

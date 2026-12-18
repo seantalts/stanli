@@ -60,7 +60,6 @@ class Asm {
     last_bind = w.size();
   }
   size_t last_bind = (size_t)-1;  // position of the last bound label
-  bool bound(int l) const { return labels_[(size_t)l] >= 0; }
   bool finish() {
     for (const Fix& f : fixes_) {
       const int64_t to = labels_[(size_t)f.label];
@@ -165,7 +164,6 @@ class Asm {
   }
   // add/sub with an extended register (uxtx): the forms that take sp.
   void add_ext(int d, int n, int m) { rrr(0x8B206000u, d, n, m); }
-  void sub_ext(int d, int n, int m) { rrr(0xCB206000u, d, n, m); }
   // Immediate add/sub; imm < 4096, or imm < 2^24 with the low 12 bits zero.
   bool add_imm(bool x, int d, int n, uint32_t imm) {
     if (imm < 4096)
@@ -355,13 +353,9 @@ class Asm {
     SCVTF_X = 0x9E620000u,
     SCVTF_W = 0x1E620000u,
     FCVTZS_X = 0x9E780000u,
-    FCVTZS_W = 0x1E780000u,
     FMOV_DX = 0x9E670000u,
     FMOV_XD = 0x9E660000u
   };
-  void fmov(int d, int n) {
-    if (d != n) f1(0x1E604000u, d, n);
-  }
   void fcmp(int n, int m) {
     put(0x1E602000u | (uint32_t)m << 16 | (uint32_t)n << 5);
   }
@@ -425,7 +419,6 @@ class Asm {
   void ushr_2d(int d, int n, int s) {  // 1 <= s <= 64
     f1(0x6F000400u | (uint32_t)(128 - s) << 16, d, n);
   }
-  void movi_zero(int d) { put(0x6F00E400u | (uint32_t)d); }
 
   // --- branches -----------------------------------------------------------
   void b(int l) {

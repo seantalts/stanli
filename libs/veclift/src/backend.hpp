@@ -99,8 +99,6 @@ class Emitter {
   virtual bool finish(Code& out, std::string* err) = 0;
 
   int scratch(int cls, int k) const { return ri_.scratch[cls][k]; }
-  const Target& target() const { return t_; }
-  const RegInfo& reg_info() const { return ri_; }
 
  protected:
   Target t_;
