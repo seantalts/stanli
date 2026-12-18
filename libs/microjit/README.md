@@ -17,8 +17,8 @@ the tests hold each backend to it bit for bit.
 | `include/microjit/target.hpp` | Targets (instruction set tier and calling convention), CPU detection, register files. |
 | `include/microjit/codegen.hpp` | `compile()` and `optimize()`. |
 | `include/microjit/exec.hpp` | `install()` and `release()`: W^X executable memory, fork safety, Win64 unwind registration. |
-| `src/opt.cpp` | Constant folding, IEEE-exact identities, value numbering, store-to-load forwarding, dead code removal. |
-| `src/regalloc.cpp` | Linear-scan register allocation, shared by both backends. Where values outnumber registers, the values that keep one (and those that get callee-saved ones) are the set that saves the most memory accesses, found as a min-cost flow. |
+| `src/opt.cpp` | Constant folding, IEEE-exact identities, value numbering, store-to-load forwarding, dead code removal; and, before register allocation, loop-closed SSA (a value that code after a loop reads leaves through a parameter of the exit block). |
+| `src/regalloc.cpp` | Linear-scan register allocation, shared by both backends. Where values outnumber registers, the values that keep one (and those that get callee-saved ones) are the set that saves the most memory accesses, found as a min-cost flow. Hints give a loop's next values their header parameters' registers, so that back edges need no moves. |
 | `src/codegen.cpp` | The calling conventions, parallel moves, and the lowering of rounding and FMA to C helpers on tiers without them. |
 | `src/a64_enc.hpp`, `src/emit_a64.cpp` | ARM64 encoder and emitter (AAPCS64 and Apple's variant). |
 | `src/x64_enc.hpp`, `src/emit_x64.cpp` | x86-64 encoder and emitter (SysV and Win64). |

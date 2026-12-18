@@ -526,6 +526,14 @@ bool jit_compiled_in() noexcept {
 #endif
 }
 
+bool cpp_jit_compiled_in() noexcept {
+#if defined(STANLI_HAS_CPP_JIT)
+  return true;
+#else
+  return false;
+#endif
+}
+
 bool jit_available() noexcept {
 #ifdef STANLI_HAS_JIT
   return stanli_jit_available() != 0;

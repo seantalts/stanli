@@ -33,44 +33,12 @@ namespace {
 using namespace ir;
 using ir::Op;
 
-// Process-wide test/debug override (ParForScope / STANLI_PARFOR_CHUNKS):
-//   > 0: force outlining with min(override, trip_count) chunks
-//   < 0: disable outlining
-//   == 0: default static heuristic
-std::atomic<int64_t> g_forced_parfor_chunks{0};
-std::atomic<int64_t> g_parfor_team_runs{0};
-std::atomic<int64_t> g_parfor_serial_runs{0};
-std::atomic<int64_t> g_parfor_auto_probe_runs{0};
-std::atomic<int64_t> g_parfor_auto_declined_runs{0};
 // ParForCostScope: > 0 replaces the measured loop time on auto chains, and
 // g_parfor_cost_native then says whether the site runs generated code.
 std::atomic<double> g_parfor_cost_override{0.0};
 std::atomic<bool> g_parfor_cost_native{true};
 
-int64_t env_parfor_chunks() {
-  static const int64_t val = []() -> int64_t {
-    const char* v = debug_env("STANLI_PARFOR_CHUNKS");
-    if (!v || !*v) return 0;
-    return std::atoll(v);
-  }();
-  return val;
-}
-
-int64_t active_parfor_override() {
-  const int64_t scoped = g_forced_parfor_chunks.load(std::memory_order_relaxed);
-  return scoped != 0 ? scoped : env_parfor_chunks();
-}
-
 }  // namespace
-
-ParForScope::ParForScope(int64_t chunks)
-    : previous_(g_forced_parfor_chunks.load(std::memory_order_relaxed)) {
-  g_forced_parfor_chunks.store(chunks, std::memory_order_relaxed);
-}
-
-ParForScope::~ParForScope() {
-  g_forced_parfor_chunks.store(previous_, std::memory_order_relaxed);
-}
 
 ParForCostScope::ParForCostScope(double ns, bool native)
     : previous_(g_parfor_cost_override.load(std::memory_order_relaxed)),
@@ -84,17 +52,10 @@ ParForCostScope::~ParForCostScope() {
   g_parfor_cost_native.store(previous_native_, std::memory_order_relaxed);
 }
 
-ParForDispatchCounts parfor_dispatch_counts() {
-  return {g_parfor_team_runs.load(std::memory_order_relaxed),
-          g_parfor_serial_runs.load(std::memory_order_relaxed),
-          g_parfor_auto_probe_runs.load(std::memory_order_relaxed),
-          g_parfor_auto_declined_runs.load(std::memory_order_relaxed)};
-}
-
 int auto_threads_per_chain(int concurrent_chains, int performance_cores) {
-  // More threads than this add little: a loop has at most kParForMaxChunks
-  // chunks of about kParForChunkNs each, and every thread keeps its own
-  // runner.
+  // More threads than this add little: a loop has at most kParallelMaxChunks
+  // chunks of about kLoopChunkCost.chunk_ns each, and every thread keeps its
+  // own runner.
   constexpr int kMaxThreads = 8;
 #if defined(__EMSCRIPTEN__)
   (void)concurrent_chains;
@@ -599,8 +560,7 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
   // Per captured value: its row window [kmin, kmax], if it has one.
   std::vector<std::optional<std::pair<int64_t, int64_t>>> cap_rows;
   std::unordered_map<uint32_t, int64_t> rows_kmin;  // child param -> kmin
-  const int64_t max_trips =
-      ParForSpec::longest_chunk(info.hi - info.lo + 1, chunks);
+  const int64_t max_trips = ChunkPlan{info.hi - info.lo + 1, chunks}.longest();
 
   int64_t flat_at = 2;
   for (ValueId ov : outer_vals) {
@@ -897,8 +857,8 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
   out.spec->chunks = chunks;
   out.spec->work_ns = info.work_ns;
   for (size_t k = 0; k < out.captured_vals.size(); ++k) {
-    ParForSpec::Binding bind{(int)k, 0, m.type(out.captured_vals[k]).size(),
-                             cap_at[k], out.captured_active[k]};
+    ChildWindow bind{(int)k, 0, m.type(out.captured_vals[k]).size(), cap_at[k],
+                     out.captured_active[k]};
     if (const auto& rows = cap_rows[k]) {
       bind.rows = true;
       bind.offset = info.lo + rows->first;
@@ -924,7 +884,7 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
   using namespace ir;
   using ir::Op;
   if (fn_idx >= m.functions.size()) return 0;
-  const int64_t override_chunks = active_parfor_override();
+  const int64_t override_chunks = forced_chunks(ChunkLayer::Loop);
   if (override_chunks < 0) return 0;
 
   const std::vector<OpId> def = build_def_map(m);
@@ -952,7 +912,7 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
       // Do not auto-outline kForBlock leaf SIMD loops (e.g. vectorized density
       // loops like radon_pooled): Cranelift 64-lane SIMD executes them in ~1-2
       // ns/trip, whereas outlining strips kForBlock and adds chunk-buffer copy
-      // overhead. Explicit ParForScope overrides still work for tests.
+      // overhead. An explicit ChunkScope still outlines them for tests.
       if (override_chunks == 0 && (op.law & kForBlock) != 0) continue;
       const ParForAnalysis info = analyze_parfor_loop_impl(m, def, oi);
       if (!info.safe) continue;
@@ -960,7 +920,7 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
       if (override_chunks > 0) {
         chunks = std::min<int64_t>(override_chunks, info.trip_count);
       } else if (std::isfinite(info.work_ns) &&
-                 info.work_ns >= kParForMinWorkNs) {
+                 kLoopChunkCost.splits(info.work_ns)) {
         // Estimate active captured doubles that each chunk must zero/copy/sum
         // in its runner's gradient buffer. Keep single-thread (tpc=1) chunking
         // overhead <= ~2.5% of estimated loop work. A row window costs each
@@ -980,17 +940,17 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
         }
         const double per_chunk_overhead_ns =
             400.0 + 1.5 * (double)active_cap_len;
-        const double cap_d = (double)std::min<int64_t>(stanli::kParForMaxChunks,
-                                                       info.trip_count);
+        const double cap_d =
+            (double)std::min<int64_t>(kParallelMaxChunks, info.trip_count);
         const double raw_overhead =
             std::floor((0.025 * info.work_ns) / per_chunk_overhead_ns);
-        const double raw_want = std::floor(info.work_ns / kParForChunkNs);
-        if (std::isfinite(raw_overhead) && std::isfinite(raw_want)) {
+        if (std::isfinite(raw_overhead)) {
           const int64_t max_by_overhead =
               (int64_t)std::clamp(raw_overhead, 0.0, cap_d);
-          const int64_t want = (int64_t)std::clamp(raw_want, 0.0, cap_d);
+          const int64_t want =
+              kLoopChunkCost.chunks(info.work_ns, info.trip_count);
           const int64_t cap = std::min<int64_t>(
-              {stanli::kParForMaxChunks, info.trip_count, max_by_overhead});
+              {kParallelMaxChunks, info.trip_count, max_by_overhead});
           chunks = cap >= 2 ? std::clamp<int64_t>(want, 2, cap) : 1;
         }
       }
@@ -1200,9 +1160,8 @@ struct ParForState : KernelState {
   std::vector<double> chunk_values;
   std::vector<std::vector<double>> chunk_grads;
 
-  // Per parent operand: summed unit-seed gradients and touched [lo, hi) range.
-  std::vector<std::vector<double>> partials;
-  std::vector<std::pair<int64_t, int64_t>> touched;
+  // Per parent operand: summed unit-seed gradients and touched range.
+  ChunkPartials partials;
 
   bool values_only = false;
   bool ready = false;
@@ -1251,7 +1210,8 @@ struct ParForState : KernelState {
   }
 
   // Records one timed serial run of the whole loop and chooses once there
-  // are enough (kParForAutoProbes, kParForAutoMaxProbes).
+  // are enough (kParForAutoProbes, kParForAutoMaxProbes). The team is worth
+  // waking at kParallelDispatchMinNs of measured work, as of estimated work.
   void record_probe(double ns, bool native) {
     if (native) {
       best_native_ns = std::min(best_native_ns, ns);
@@ -1268,7 +1228,7 @@ struct ParForState : KernelState {
     } else {
       return;
     }
-    if (best >= kParForAutoMinNs) {
+    if (best >= kParallelDispatchMinNs) {
       gate = AutoGate::Team;
       recheck_native = probes_native < kParForAutoProbes && !rechecked;
     } else {
@@ -1281,7 +1241,7 @@ struct ParForState : KernelState {
   void decline() {
     gate = AutoGate::Serial;
     recheck_native = false;
-    g_parfor_auto_declined_runs.fetch_add(1, std::memory_order_relaxed);
+    count_dispatch(ChunkLayer::Loop, DispatchKind::AutoDeclined);
   }
 
   ParForState(const ParForSpec& s, const KernelShape& shape) : spec(s) {
@@ -1292,38 +1252,21 @@ struct ParForState : KernelState {
     n_inputs = spec.program->n_inputs();
     base_input.assign((size_t)n_inputs, 0.0);
     chunk_values.assign((size_t)spec.chunks, 0.0);
-
-    partials.resize((size_t)shape.n_in);
-    touched.assign((size_t)shape.n_in, {0, 0});
     in_data.assign((size_t)shape.n_in, nullptr);
-    for (const auto& b : spec.bindings) {
-      for (int64_t c = 0; c < spec.chunks; ++c) {
-        int64_t first = 0, count = 0;
-        spec.window(b, c, &first, &count);
-        if (b.input < 0 || b.input >= shape.n_in || first < 0 || count < 0 ||
-            first > shape.in_len[b.input] ||
-            count > shape.in_len[b.input] - first || count > b.len ||
-            b.at < 2 || b.len > n_inputs - b.at)
+
+    for (const auto& b : spec.bindings)
+      for (int64_t c = 0; c < spec.chunks; ++c)
+        if (!b.fits(spec.window(b, c), shape.n_in, shape.in_len, n_inputs, 2))
           throw std::logic_error("OP_PAR_FOR invalid binding window");
+    partials.reset(shape.n_in);
+    for (const auto& b : spec.bindings) {
+      if (!b.active || b.len <= 0) continue;
+      for (int64_t c = 0; c < spec.chunks; ++c) {
+        const ChildWindow::Slice w = spec.window(b, c);
+        if (w.count > 0) partials.touch(b.input, w.first, w.count);
       }
     }
-    for (int k = 0; k < shape.n_in; ++k) {
-      int64_t lo = shape.in_len[k], hi = 0;
-      for (const auto& b : spec.bindings) {
-        if (!b.active || b.input != k || b.len <= 0) continue;
-        for (int64_t c = 0; c < spec.chunks; ++c) {
-          int64_t first = 0, count = 0;
-          spec.window(b, c, &first, &count);
-          if (count <= 0) continue;
-          lo = std::min(lo, first);
-          hi = std::max(hi, first + count);
-        }
-      }
-      if (lo >= hi) continue;
-      has_active = true;
-      touched[(size_t)k] = {lo, hi};
-      partials[(size_t)k].assign((size_t)shape.in_len[k], 0.0);
-    }
+    has_active = partials.allocate(shape.in_len);
 
     ensure_workers(1);
   }
@@ -1360,9 +1303,8 @@ struct ParForState : KernelState {
   void copy_rows(int64_t c, double* input) const {
     for (const auto& b : spec.bindings) {
       if (!b.rows) continue;
-      int64_t first = 0, count = 0;
-      spec.window(b, c, &first, &count);
-      std::copy_n(in_data[(size_t)b.input] + first, count, input + b.at);
+      const ChildWindow::Slice w = spec.window(b, c);
+      std::copy_n(in_data[(size_t)b.input] + w.first, w.count, input + b.at);
     }
   }
 
@@ -1391,52 +1333,24 @@ struct ParForState : KernelState {
         nullptr, w.input.data(), nullptr, self.chunk_grads[c_idx].data());
   }
 
-  struct Merge {
-    ParForState* self;
-    size_t input;
-    int64_t tile;
-  };
-
-  void merge_input_range(size_t k, int64_t begin, int64_t end) {
-    double* dst = partials[k].data();
-    std::fill(dst + begin, dst + end, 0.0);
-    for (int64_t c = 0; c < spec.chunks; ++c) {
-      const double* cg = chunk_grads[(size_t)c].data();
-      for (const auto& b : spec.bindings) {
+  // Adds the chunks' gradients for elements [begin, end) of operand k, in
+  // chunk order.
+  static void add_gradients(void* state, size_t k, int64_t begin, int64_t end,
+                            double* sum) {
+    const auto& self = *static_cast<const ParForState*>(state);
+    for (int64_t c = 0; c < self.spec.chunks; ++c) {
+      const double* cg = self.chunk_grads[(size_t)c].data();
+      for (const auto& b : self.spec.bindings) {
         if (!b.active || (size_t)b.input != k) continue;
-        int64_t first = 0, count = 0;
-        spec.window(b, c, &first, &count);
-        const int64_t lo = std::max(begin, first);
-        const int64_t hi = std::min(end, first + count);
+        const ChildWindow::Slice w = self.spec.window(b, c);
+        const int64_t lo = std::max(begin, w.first);
+        const int64_t hi = std::min(end, w.first + w.count);
         if (lo >= hi) continue;
-        // src[0] is row `first`; index by offset so the pointer never
+        // src[0] is row `w.first`; index by offset so the pointer never
         // leaves the chunk's gradient buffer.
         const double* src = cg + b.at;
-        for (int64_t j = lo; j < hi; ++j) dst[j] += src[j - first];
+        for (int64_t j = lo; j < hi; ++j) sum[j] += src[j - w.first];
       }
-    }
-  }
-
-  static void merge_job(void* state, size_t t) {
-    const auto& m = *static_cast<const Merge*>(state);
-    const auto& range = m.self->touched[m.input];
-    const int64_t begin = range.first + (int64_t)t * m.tile;
-    m.self->merge_input_range(m.input, begin,
-                              std::min(begin + m.tile, range.second));
-  }
-
-  void merge_partials(ir::ParForTeam* team, int threads) {
-    for (size_t k = 0; k < partials.size(); ++k) {
-      const auto [begin, end] = touched[k];
-      if (begin >= end) continue;
-      constexpr int64_t kTile = 2048;
-      if (team == nullptr || threads < 2 || end - begin < 2 * kTile) {
-        merge_input_range(k, begin, end);
-        continue;
-      }
-      Merge m{this, k, kTile};
-      team->run((size_t)((end - begin + kTile - 1) / kTile), &m, merge_job,
-                threads);
     }
   }
 };
@@ -1446,7 +1360,7 @@ void parfor_forward(KernelCtx& c) {
   state.ready = false;
   state.values_only = values_only(c);
 
-  const int64_t forced = active_parfor_override();
+  const int64_t forced = forced_chunks(ChunkLayer::Loop);
   int threads = 1;
   ir::ParForTeam* team = nullptr;
   // Whether this run times the loop for an auto chain's choice, and
@@ -1458,7 +1372,7 @@ void parfor_forward(KernelCtx& c) {
   ReduceExecutionContext* const context =
       c.eval_state != nullptr ? c.eval_state->reduce : nullptr;
   if (state.spec.chunks > 1 && context != nullptr &&
-      (state.spec.work_ns >= kParForDispatchMinNs || forced > 0)) {
+      (state.spec.work_ns >= kParallelDispatchMinNs || forced > 0)) {
     using Gate = ParForState::AutoGate;
     // An auto context in a build without threads, or with one thread, can
     // never run a team: the loop runs as with no context at all.
@@ -1512,7 +1426,7 @@ void parfor_forward(KernelCtx& c) {
   }
 
   if (threads > 1 && team != nullptr) {
-    g_parfor_team_runs.fetch_add(1, std::memory_order_relaxed);
+    count_dispatch(ChunkLayer::Loop, DispatchKind::Team);
     state.ensure_workers((size_t)threads);
     if (!state.values_only && state.has_active) state.ensure_chunk_grads();
     for (const auto& b : state.spec.bindings) {
@@ -1528,7 +1442,8 @@ void parfor_forward(KernelCtx& c) {
     c.out.data[0] =
         ir::parfor_sum(state.chunk_values.data(), state.chunk_values.size());
     if (state.values_only) return;
-    if (state.has_active) state.merge_partials(team, threads);
+    if (state.has_active)
+      state.partials.merge(team, threads, &state, ParForState::add_gradients);
     state.ready = true;
     return;
   }
@@ -1537,8 +1452,8 @@ void parfor_forward(KernelCtx& c) {
   // partition, pairwise value sum, and chunk-order gradient accumulation.
   // A declined auto site counts nothing, so its runs cost what they cost
   // without the context.
-  if (!declined) g_parfor_serial_runs.fetch_add(1, std::memory_order_relaxed);
-  if (probe) g_parfor_auto_probe_runs.fetch_add(1, std::memory_order_relaxed);
+  if (!declined) count_dispatch(ChunkLayer::Loop, DispatchKind::Serial);
+  if (probe) count_dispatch(ChunkLayer::Loop, DispatchKind::AutoProbe);
   using Clock = std::chrono::steady_clock;
   const Clock::time_point started = probe ? Clock::now() : Clock::time_point{};
   ParForState::WorkerSlot& w = *state.workers[0];
@@ -1549,15 +1464,7 @@ void parfor_forward(KernelCtx& c) {
     }
   }
   const bool need_grad = !state.values_only && state.has_active;
-  if (need_grad) {
-    for (size_t k = 0; k < state.partials.size(); ++k) {
-      const auto [begin, end] = state.touched[k];
-      if (begin < end) {
-        std::fill(state.partials[k].data() + begin,
-                  state.partials[k].data() + end, 0.0);
-      }
-    }
-  }
+  if (need_grad) state.partials.zero();
   // The BLAS policy of a team's threads (stanlir_parfor.cpp run_chunk):
   // a chunk calls Accelerate on its own thread alone wherever it runs, so
   // a chunk gives the same bits on the team and here.
@@ -1578,11 +1485,10 @@ void parfor_forward(KernelCtx& c) {
         w.runner->gradient(nullptr, w.input.data(), nullptr, w.grad.data());
     for (const auto& b : state.spec.bindings) {
       if (!b.active || b.len <= 0) continue;
-      int64_t first = 0, count = 0;
-      state.spec.window(b, ch, &first, &count);
-      double* dst = state.partials[(size_t)b.input].data() + first;
+      const ChildWindow::Slice win = state.spec.window(b, ch);
+      double* dst = state.partials.sum((size_t)b.input) + win.first;
       const double* src = w.grad.data() + b.at;
-      for (int64_t j = 0; j < count; ++j) dst[j] += src[j];
+      for (int64_t j = 0; j < win.count; ++j) dst[j] += src[j];
     }
   }
   c.out.data[0] =
@@ -1608,14 +1514,7 @@ void parfor_backward(KernelCtx& c) {
   if (!state.ready)
     throw std::logic_error("OP_PAR_FOR reverse requires forward");
   state.ready = false;
-  const double seed = c.out_adj;
-  for (size_t k = 0; k < state.partials.size(); ++k) {
-    double* adj = c.in_adj[k].data;
-    if (adj == nullptr) continue;
-    const auto [begin, end] = state.touched[k];
-    const double* partial = state.partials[k].data();
-    for (int64_t j = begin; j < end; ++j) adj[j] += seed * partial[j];
-  }
+  state.partials.apply(c, c.out_adj);
 }
 
 KernelState* parfor_make_state(const KernelShape& shape) {

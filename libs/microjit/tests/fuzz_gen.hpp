@@ -1,6 +1,7 @@
 // Random SSA programs for the differential fuzzer: straight-line code over
 // every legal (op, type) pair, if/else diamonds and counted loops (top-
-// and bottom-tested) with block parameters, calls with stack arguments
+// and bottom-tested) with block parameters, which code after the loop may
+// read, calls with stack arguments
 // and values live across them, allocas, every addressing mode, and runs
 // of many simultaneously live values.
 //
@@ -870,8 +871,11 @@ class FuzzGen {
     std::vector<Value> saved[kNumTypes];
     for (int i = 0; i < kNumTypes; ++i) saved[i] = pool_[i];
     Block exit = b_.block(ct);
+    Block head;  // dominates the exit: code after the loop may read its
+                 // parameters (compile() then passes them out)
     if (top_tested) {
-      Block head = b_.block(ht), body = b_.block();
+      head = b_.block(ht);
+      Block body = b_.block();
       if (r_.coin(10)) b_.set_cold(body);
       if (r_.coin(10)) b_.set_cold(exit);
       b_.br(head, init);
@@ -892,6 +896,7 @@ class FuzzGen {
     } else {
       // do { ... } while (++i < trip): BrCond with arguments on both edges.
       Block body = b_.block(ht);
+      head = body;
       b_.br(body, init);
       b_.set_block(body);
       Value i = b_.param(body, 0);
@@ -908,6 +913,8 @@ class FuzzGen {
     for (int i = 0; i < kNumTypes; ++i) pool_[i] = saved[i];
     b_.set_block(exit);
     for (size_t k = 0; k < ct.size(); ++k) push(b_.param(exit, (int)k));
+    if (r_.coin(50))
+      for (size_t k = 0; k < ht.size(); ++k) push(b_.param(head, (int)k));
   }
   // A loop whose memory accesses all carry their true tags, so that
   // promotion takes its words: updates of hot words (also in one arm of a

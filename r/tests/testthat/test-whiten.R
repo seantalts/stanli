@@ -387,3 +387,113 @@ test_that("stanli_r_pathfinder_mean older-runtime fallback matches C API", {
     "seed"
   )
 })
+
+test_that("laplace_whiten finds the latent block after the run seed resizes parameters", {
+  skip_without_whiten()
+  # K comes from the transformed data RNG, so the run seed changes the size of
+  # b, which comes before the latent block a.
+  m <- stanli_model(code = "
+    data { int<lower=1> J; int<lower=1> N; array[N] int<lower=1, upper=J> g;
+           vector[N] y; }
+    transformed data { int K = discrete_range_rng(2, 6); }
+    parameters { vector[K] b; real mu; real<lower=0> tau; @latent vector[J] a; }
+    model {
+      b ~ normal(0, 1); mu ~ normal(0, 1); tau ~ normal(0, 1);
+      a ~ normal(mu, tau); y ~ normal(a[g], 1);
+    }", data = list(J = 4L, N = 12L, g = rep(1:4, 3),
+                    y = c(0.3, -0.2, 1.1, 0.4, 0.5, -0.1, 0.9, 0.2, 0.1, 0.0,
+                          1.3, 0.6)))
+  seeds <- Filter(function(s)
+    stanli:::with_run_seed(m, s)$n_unconstrained != m$n_unconstrained, 1:40)
+  expect_true(length(seeds) > 0)
+  s <- seeds[[1]]
+  n <- stanli:::with_run_seed(m, s)$n_unconstrained
+  out <- suppressWarnings(laplace_whiten(m, seed = s))
+  expect_identical(out$report$n, n)
+  expect_identical(out$report$latent_index, (n - 3L):n)
+  expect_identical(out$report$n_theta, n - 4L)
+  expect_true(is.finite(log_prob_grad(out$model, numeric(n))$lp))
+})
+
+test_that("laplace_whiten passes the builder's CSC arrays straight to the runtime", {
+  skip_without_whiten()
+  check <- function(m, out, lowrank, points) {
+    r <- out$report
+    via <- whiten(stanli:::with_run_seed(m, r$seed), r$q_hat, r$perm, r$L,
+                  lowrank)
+    # The arrays from the builder are those that the Matrix round trip gives.
+    for (f in c("q_hat", "perm", "col_ptr", "row_idx", "values"))
+      expect_identical(as.double(out$model$whitening[[f]]),
+                       as.double(via$whitening[[f]]), info = f)
+    expect_identical(out$model$whitening$lowrank, via$whitening$lowrank)
+    expect_identical(r$nnz_L, length(r$L@x))
+    for (z in points)
+      expect_identical(log_prob_grad(out$model, z), log_prob_grad(via, z))
+  }
+  m <- centred_model()
+  out <- laplace_whiten(m, seed = 3)
+  expect_s4_class(out$report$L, "dgCMatrix")
+  set.seed(1)
+  check(m, out, NULL, lapply(1:3, function(i) 0.5 * rnorm(15)))
+
+  saddle <- stanli_model(code = "
+    data { int<lower=1> J; vector[J] c; }
+    parameters { vector[J] x; vector[J] y; }
+    model {
+      target += sum(c .* square(x)) / 2 - sum(square(square(x))) / 4;
+      y ~ normal(0.5 * x, 1);
+    }", data = list(J = 3L, c = c(1, 1.2, 1.4)))
+  out <- suppressWarnings(laplace_whiten(saddle, latent = "y",
+                                         init = numeric(6)))
+  w <- out$model$whitening$lowrank
+  k <- out$report$rank
+  expect_identical(k, 3L)
+  check(saddle, out, list(c = w$c, b = matrix(w$b, 6, k, byrow = TRUE),
+                          w = matrix(w$w, 6, k, byrow = TRUE)),
+        lapply(1:3, function(i) 0.3 * rnorm(6)))
+})
+
+test_that("laplace_whiten returns report$L as CSC arrays without Matrix", {
+  skip_without_whiten()
+  m <- centred_model()
+  with_matrix <- laplace_whiten(m, seed = 3)
+  local_mocked_bindings(has_matrix = function() FALSE)
+  out <- laplace_whiten(m, seed = 3)
+  L <- out$report$L
+  expect_identical(names(L), c("p", "i", "x", "dims"))
+  expect_identical(L$p, with_matrix$report$L@p)
+  expect_identical(L$i, with_matrix$report$L@i)
+  expect_identical(L$x, with_matrix$report$L@x)
+  expect_identical(L$dims, c(15L, 15L))
+  expect_identical(out$report$nnz_L, with_matrix$report$nnz_L)
+  z <- 0.5 * seq(-1, 1, length.out = 15)
+  expect_identical(log_prob_grad(out$model, z),
+                   log_prob_grad(with_matrix$model, z))
+  # whiten() takes the list form back without the Matrix package.
+  via <- whiten(m, out$report$q_hat, out$report$perm, L)
+  expect_identical(log_prob_grad(via, z), log_prob_grad(out$model, z))
+  # A rebuild applies the whitening again.
+  expect_identical(log_prob_grad(stanli:::with_run_seed(out$model, 99), z),
+                   log_prob_grad(out$model, z))
+})
+
+test_that("Pathfinder's default draw count comes from the runtime", {
+  skip_without_whiten()
+  m <- centred_model()
+  # n = 15 gives the floor of 1000 draws.
+  expect_identical(.Call("stanli_r_pathfinder_mean", m$ptr, 3, 0L, 1L,
+                         PACKAGE = "stanli"),
+                   .Call("stanli_r_pathfinder_mean", m$ptr, 3, 1000L, 1L,
+                         PACKAGE = "stanli"))
+  big <- centred_model(J = 60L, N = 240L)
+  expect_identical(big$n_unconstrained, 63L)
+  expect_identical(.Call("stanli_r_pathfinder_mean", big$ptr, 3, 0L, 1L,
+                         PACKAGE = "stanli"),
+                   .Call("stanli_r_pathfinder_mean", big$ptr, 3, 1260L, 1L,
+                         PACKAGE = "stanli"))
+  for (bad in list(-1L, NA_integer_))
+    expect_error(.Call("stanli_r_pathfinder_mean", m$ptr, 3, bad, 1L,
+                       PACKAGE = "stanli"), "num_draws")
+  expect_error(.Call("stanli_r_pathfinder_mean_fallback", m$ptr, 3, 0L, 1L,
+                     PACKAGE = "stanli"), "num_draws")
+})

@@ -952,30 +952,95 @@ void native_parallel_gradient_tiles() {
   g.udata_pool.push_back(spec);
   g.result_slot = s_out;
 
-  OpListRunner ex1(g), ex4(g);
-  ReduceExecutionContext team1(1), team4(4);
+  OpListRunner ex1(g), ex2(g), ex4(g);
+  ReduceExecutionContext team1(1), team2(2), team4(4);
   ex1.executor().set_reduce_context(&team1);
+  ex2.executor().set_reduce_context(&team2);
   ex4.executor().set_reduce_context(&team4);
 
-  std::vector<double> g1(kLen), g4(kLen);
+  std::vector<double> g1(kLen), g2(kLen), g4(kLen);
   for (int trial = 0; trial < 2; ++trial) {
     double expected_lp = 0.0;
     for (int64_t j = 0; j < kLen; ++j) {
       const double v = (trial + 1) * static_cast<double>(j - 500) / 64.0;
       ex1.params_data()[j] = v;
+      ex2.params_data()[j] = v;
       ex4.params_data()[j] = v;
       expected_lp += 10.0 * v;
     }
     const double lp1 = ex1.gradient(g1.data());
+    const double lp2 = ex2.gradient(g2.data());
     const double lp4 = ex4.gradient(g4.data());
     expect_true("gradient tiles lp matches analytic",
                 std::abs(lp4 - expected_lp) < 1e-9);
-    expect_true("gradient tiles lp threads=4 bitwise == threads=1", lp4 == lp1);
+    expect_true("gradient tiles lp threads=2,4 bitwise == threads=1",
+                lp2 == lp1 && lp4 == lp1);
     bool exact = true;
     for (int64_t j = 0; j < kLen; ++j)
-      exact = exact && (g4[(size_t)j] == g1[(size_t)j]) &&
+      exact = exact && (g2[(size_t)j] == g1[(size_t)j]) &&
+              (g4[(size_t)j] == g1[(size_t)j]) &&
               (std::abs(g4[(size_t)j] - 10.0) < 1e-12);
-    expect_true("gradient tiles grad threads=4 bitwise == threads=1", exact);
+    expect_true("gradient tiles grad threads=2,4 bitwise == threads=1", exact);
+  }
+}
+
+// As above, with gradients whose sum rounds. Child c scales by scale[c],
+// and each element's gradient must be exactly the scales added in chunk
+// order from zero. For these scales the reversed order gives another
+// double, so a merge that changed the order would fail. Threads 1, 2 and 4
+// (element tiles on a team) must give those bits, and the same lp.
+void native_parallel_rounding_order() {
+  using namespace stanli;
+  if (!thread_safe_build()) return;
+  constexpr int64_t kLen = 4608;
+  constexpr size_t kChildren = 6;
+
+  const double scale[] = {1.0, 3e-17, 7e-17, 1.1e-16, 5e-17, 9e-17};
+  static_assert(sizeof(scale) / sizeof(scale[0]) == kChildren);
+  double in_order = 0.0, reversed = 0.0;
+  for (size_t c = 0; c < kChildren; ++c) in_order += scale[c];
+  for (size_t c = kChildren; c-- > 0;) reversed += scale[c];
+  expect_true("rounding order: the scales detect a reversed sum",
+              in_order != reversed);
+
+  auto spec = std::make_shared<ReduceSumSpec>();
+  for (size_t c = 0; c < kChildren; ++c) {
+    OpList child;
+    const int s_x = child.add_slot(kLen, true);
+    const int s_scale = child.add_slot(kLen, false);
+    const int s_dot = child.add_slot(1, false);
+    child.add_op(OP_DOT, {s_x, s_scale}, s_dot);
+    std::vector<std::vector<double>> data(child.slots.size());
+    data[(size_t)s_scale].assign((size_t)kLen, scale[c]);
+    ReduceSumSpec::Child ch;
+    ch.program = lower_oplist(child, data).program;
+    ch.windows.push_back({0, 0, kLen, 0, true});
+    spec->children.push_back(std::move(ch));
+  }
+  OpList g;
+  const int s_param = g.add_slot(kLen, true);
+  const int s_out = g.add_slot(1, false);
+  g.add_op(OP_REDUCE_SUM, {s_param}, s_out);
+  g.ops.back().udata = spec.get();
+  g.udata_pool.push_back(spec);
+  g.result_slot = s_out;
+
+  double lp1 = 0.0;
+  const int threads[] = {1, 2, 4};
+  for (const int t : threads) {
+    OpListRunner ex(g);
+    ReduceExecutionContext team(t);
+    ex.executor().set_reduce_context(&team);
+    for (int64_t j = 0; j < kLen; ++j)
+      ex.params_data()[j] = std::sin(0.37 * double(j)) * 3.1;
+    std::vector<double> grad(kLen);
+    const double lp = ex.gradient(grad.data());
+    if (t == 1) lp1 = lp;
+    const std::string tag = "rounding order: threads=" + std::to_string(t);
+    expect_true(tag + " lp bitwise == threads=1", lp == lp1);
+    bool exact = true;
+    for (double v : grad) exact = exact && v == in_order;
+    expect_true(tag + " grad is the chunk-order sum, bitwise", exact);
   }
 }
 
@@ -983,6 +1048,7 @@ int main() {
   using namespace stanli;
 
   native_parallel_gradient_tiles();
+  native_parallel_rounding_order();
 
   accumulated_terms();
   native_review_regressions();

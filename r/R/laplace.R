@@ -2,10 +2,14 @@
 # q = q_hat + P' L^-T z, where q is the original unconstrained vector.
 # whiten() applies a given factor; laplace_whiten() finds q_hat and the factor
 # for a model with random effects, with the runtime's builder
-# (stanli_laplace_whiten), and needs the Matrix package.
+# (stanli_laplace_whiten). Neither needs the Matrix package: laplace_whiten()
+# hands the builder's CSC arrays straight to the runtime and uses Matrix only
+# to return report$L as a sparse matrix when it is installed.
+
+has_matrix <- function() requireNamespace("Matrix", quietly = TRUE)
 
 require_matrix <- function() {
-  if (!requireNamespace("Matrix", quietly = TRUE))
+  if (!has_matrix())
     stop("this needs the Matrix package: install.packages(\"Matrix\")",
          call. = FALSE)
 }
@@ -14,6 +18,14 @@ apply_whitening <- function(ptr, w) {
   low <- w$lowrank
   .Call("stanli_r_model_whiten", ptr, w$q_hat, w$perm, w$col_ptr, w$row_idx,
         w$values, low$c, low$b, low$w)
+}
+
+# Whiten model by w, the 0-based arrays that apply_whitening() takes, and keep
+# w so that a rebuild with a new seed applies it again.
+attach_whitening <- function(model, w) {
+  model$ptr <- apply_whitening(model$ptr, w)
+  model$whitening <- w
+  model
 }
 
 # A lower triangular L as 0-based CSC arrays: a Matrix, or list(p, i, x).
@@ -104,13 +116,10 @@ whiten <- function(model, q_hat, perm, L, lowrank = NULL) {
   if (!is.numeric(perm) || length(perm) != n || !setequal(perm, seq_len(n)))
     stop("perm must be a permutation of 1:", n, call. = FALSE)
   arrays <- csc_arrays(L, n)
-  w <- list(q_hat = as.double(q_hat), perm = as.double(perm) - 1,
-            col_ptr = as.double(arrays$p), row_idx = as.double(arrays$i),
-            values = as.double(arrays$x),
-            lowrank = lowrank_arrays(lowrank, n))
-  model$ptr <- apply_whitening(model$ptr, w)
-  model$whitening <- w
-  model
+  attach_whitening(model, list(
+    q_hat = as.double(q_hat), perm = as.double(perm) - 1,
+    col_ptr = as.double(arrays$p), row_idx = as.double(arrays$i),
+    values = as.double(arrays$x), lowrank = lowrank_arrays(lowrank, n)))
 }
 
 #' Annotations on a model's parameters
@@ -164,12 +173,22 @@ lw_check_seed <- function(seed) {
                 msg = "seed must be a single finite integer in [0, 4294967295]")
 }
 
-lw_pathfinder_mean <- function(model, seed, n) {
-  num_draws <- max(1000L, min(20L * n, 20000L, 25000000L %/% n))
-  q_start <- .Call("stanli_r_pathfinder_mean", model$ptr, seed,
-                   as.integer(num_draws), 1L)
+# num_draws 0 lets the runtime choose the count, so that R and Python share
+# one policy.
+lw_pathfinder_mean <- function(model, seed) {
+  q_start <- .Call("stanli_r_pathfinder_mean", model$ptr, seed, 0L, 1L)
   algorithm_interrupt(q_start, "Pathfinder")
   q_start
+}
+
+# The factor for report$L: a Matrix when the package is installed, otherwise
+# the 0-based CSC arrays, which whiten() also takes.
+lw_report_factor <- function(r, n, matrix = has_matrix()) {
+  if (matrix)
+    return(Matrix::sparseMatrix(i = r$row_idx + 1, p = r$col_ptr, x = r$values,
+                                dims = c(n, n)))
+  list(p = as.integer(r$col_ptr), i = as.integer(r$row_idx), x = r$values,
+       dims = c(n, n))
 }
 
 #' Laplace-whiten a model (experimental)
@@ -203,7 +222,7 @@ lw_pathfinder_mean <- function(model, seed, n) {
 #' marginal mode stops at `max_outer` (or `inner_iter`) without converging, the
 #' builder warns: raise `max_outer` (or `inner_iter`), or sample the whitened
 #' model with `metric = "diag_e"` and metric adaptation enabled
-#' (`adapt_metric = TRUE`, the default). Needs the Matrix package.
+#' (`adapt_metric = TRUE`, the default).
 #'
 #' @param model A `stanli_model`.
 #' @param latent Names of the latent parameters, or `NULL`.
@@ -223,7 +242,10 @@ lw_pathfinder_mean <- function(model, seed, n) {
 #' @return A list with `model`, the whitened model, and `report`: counts of
 #'   gradient evaluations by stage, `theta_hat`, the fill of the factor
 #'   (`nnz_L`), the repaired eigenvalue count (`n_clipped`) and `rank`, and
-#'   timings. `perm` and `latent_index` are 1-based.
+#'   timings. `perm` and `latent_index` are 1-based. `L` is the factor: a
+#'   sparse `Matrix` when the Matrix package is installed, and otherwise a
+#'   list of its 0-based CSC arrays `p`, `i` and `x` with `dims`, a form that
+#'   [whiten()] also takes.
 #' @export
 laplace_whiten <- function(model, latent = NULL, init = NULL, seed = NULL,
                            max_outer = 60L, inner_iter = 2000L,
@@ -232,7 +254,6 @@ laplace_whiten <- function(model, latent = NULL, init = NULL, seed = NULL,
                            hessian = c("coloured", "dense"),
                            pattern = c("probe", "dense")) {
   laplace_whitening_notice()
-  require_matrix()
   if (!inherits(model, "stanli_model"))
     stop("model must be a stanli_model", call. = FALSE)
   repair <- match.arg(repair)
@@ -250,13 +271,15 @@ laplace_whiten <- function(model, latent = NULL, init = NULL, seed = NULL,
   }
   t0 <- proc.time()[["elapsed"]]
   seed <- lw_check_seed(seed)
-  iu <- lw_latent_index(model, latent)
+  # The run seed can change the parameter sizes (transformed data RNG), so
+  # find the latent block in the rebuilt model.
   model <- with_run_seed(model, seed)
+  iu <- lw_latent_index(model, latent)
   n <- model$n_unconstrained
   pathfinder_seconds <- 0
   if (is.null(init)) {
     t <- proc.time()[["elapsed"]]
-    q_start <- lw_pathfinder_mean(model, seed, n)
+    q_start <- lw_pathfinder_mean(model, seed)
     pathfinder_seconds <- proc.time()[["elapsed"]] - t
   } else {
     if (!is.numeric(init) || length(init) != n)
@@ -276,11 +299,12 @@ laplace_whiten <- function(model, latent = NULL, init = NULL, seed = NULL,
   r <- .Call("stanli_r_laplace_whiten", model$ptr, q_start, iu - 1, options)
   algorithm_interrupt(r, "laplace_whiten")
   for (w in r$warnings) warning(w, call. = FALSE)
-  L <- Matrix::sparseMatrix(i = r$row_idx + 1, p = r$col_ptr, x = r$values,
-                            dims = c(n, n))
-  lowrank <- if (r$rank > 0L)
-    list(c = r$c, b = matrix(r$b, n, r$rank, byrow = TRUE),
-         w = matrix(r$w, n, r$rank, byrow = TRUE))
+  # The builder's arrays are already in the form the runtime takes: 0-based
+  # CSC with each column's diagonal first, and row-major low-rank factors.
+  whitened <- attach_whitening(model, list(
+    q_hat = r$q_hat, perm = r$perm, col_ptr = r$col_ptr, row_idx = r$row_idx,
+    values = r$values,
+    lowrank = if (r$rank > 0L) list(c = r$c, b = r$b, w = r$w)))
   gradients <- list(pattern_hessian = r$pattern_gradients,
                     marginal_mode = r$marginal_gradients,
                     final_hessian = r$final_gradients)
@@ -289,15 +313,16 @@ laplace_whiten <- function(model, latent = NULL, init = NULL, seed = NULL,
     list(iterations = r$outer_iterations, evaluations = r$outer_evaluations,
          message = r$outer_message) else list()
   spectrum <- r$has_spectrum
-  list(model = whiten(model, r$q_hat, r$perm + 1, L, lowrank),
+  list(model = whitened,
        report = list(n = n, n_latent = length(iu), n_theta = n - length(iu),
                      latent_index = iu, q_hat = r$q_hat,
                      theta_hat = r$theta_hat, theta_start = r$theta_start,
                      n_clipped = r$n_clipped,
                      min_eigenvalue = if (spectrum) r$min_eigenvalue,
                      max_eigenvalue = if (spectrum) r$max_eigenvalue,
-                     nnz_L = length(L@x), ordering = "amd", perm = r$perm + 1,
-                     L = L, gradients = gradients,
+                     nnz_L = length(r$values), ordering = "amd",
+                     perm = r$perm + 1, L = lw_report_factor(r, n),
+                     gradients = gradients,
                      pathfinder_seconds = pathfinder_seconds,
                      wall_seconds = proc.time()[["elapsed"]] - t0,
                      outer = outer, rank = r$rank, n_colours = r$n_colours,

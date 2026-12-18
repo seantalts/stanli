@@ -361,7 +361,7 @@ Built build_fused(const Case& c, const Values& v) {
   idata.insert(idata.end(), glm.idata, glm.idata + glm.n_idata);
   idata.push_back(static_cast<int>(c.fam));
   idata.push_back(c.gathers);
-  // Let row_plan decide, so that a RowSplitScope can cut small calls.
+  // Let row_plan decide, so that a ChunkScope (Row) can cut small calls.
   int flags = kFusedGlmRowPlan | (c.grouped ? kFusedGlmGroupedTerms : 0);
   if (c.gathers >= 1)
     flags |= fused_glm_sorted_flag(v.J1.data(), (int64_t)v.J1.size(),
@@ -858,7 +858,7 @@ void check_chunked() {
   const GlmFamily fams[] = {GlmFamily::BernoulliLogit, GlmFamily::PoissonLog,
                             GlmFamily::NormalId, GlmFamily::NegBinomial2Log};
   for (int64_t chunks : {2, 3, 7}) {
-    RowSplitScope force(chunks);
+    ChunkScope force(ChunkLayer::Row, chunks);
     chunked = true;
     for (GlmFamily fam : fams) {
       family_matrix(fam);
@@ -873,7 +873,7 @@ void check_chunked() {
     c.sorted_j = true;
     c.N = 1000;
     const Values v = values_of(c);
-    RowSplitScope force(5);
+    ChunkScope force(ChunkLayer::Row, 5);
     Built a = build_fused(c, v), b = build_fused(c, v);
     const Run ra = run(a.g, a, v), rb = run(b.g, b, v);
     bool same = same_bits(ra.lp, rb.lp) && ra.grad.size() == rb.grad.size();
@@ -918,7 +918,7 @@ void check_team_bits() {
       }
       if (performance_cores() >= 2)
         expect_true(c.name + ": the team ran chunks",
-                    row_dispatch_counts().team > 0);
+                    dispatch_counts(ChunkLayer::Row).team > 0);
       for (size_t t = 1; t < runs.size(); ++t) {
         bool same = same_bits(runs[t].lp, runs[0].lp) &&
                     runs[t].grad.size() == runs[0].grad.size();
@@ -930,7 +930,7 @@ void check_team_bits() {
       // Against the same op in one piece, within the default tier.
       Run whole;
       {
-        RowSplitScope one(1);
+        ChunkScope one(ChunkLayer::Row, 1);
         Built b = build_fused(c, v);
         whole = run(b.g, b, v);
       }

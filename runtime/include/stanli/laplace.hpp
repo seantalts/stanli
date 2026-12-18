@@ -174,6 +174,15 @@ struct Result {
   Eigen::MatrixXd precision;  // empty unless Options::keep_precision
 };
 
+// How many draws the Pathfinder run that picks the builder's starting point
+// takes for a model with n unconstrained parameters:
+// max(1000, min(20 n, 20000, 25000000 / n)). The draws are about 20 per
+// coordinate, between 1000 and 20000, and the draw matrix is held to about
+// 25 million doubles (200 MB) unless that leaves fewer than 1000 draws.
+// stanli_pathfinder_mean_with_poll uses it when num_draws is 0, so R and
+// Python share one policy. n <= 0 gives 1000.
+int pathfinder_start_draws(int64_t n);
+
 // The whole builder. `latent` is the sorted index of the latent block in the
 // unconstrained vector; every other coordinate is a hyperparameter.
 Result whiten(Gradient& grad, const HessianFn& hessian,

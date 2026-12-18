@@ -1,6 +1,8 @@
 // The micro-optimizer: block-parameter simplification, constant folding
 // and IEEE-exact identities, value numbering over the dominator tree,
 // local store-to-load forwarding, branch folding and dead code removal.
+// Also close_loops, which compile() runs on its copy before register
+// allocation.
 //
 // Every rewrite keeps the exact result bits (NaN payloads aside, which the
 // IR leaves unspecified). In particular x + 0.0 is not x (-0.0 + 0.0 is
@@ -12,6 +14,7 @@
 
 #include "microjit/codegen.hpp"
 #include "microjit/semantics.hpp"
+#include "regalloc.hpp"
 
 namespace microjit {
 namespace {
@@ -53,6 +56,7 @@ class Opt {
  public:
   Opt(Function& f, const OptOptions& o) : fn_(f), oo_(o) {}
   void run();
+  void exits();
 
  private:
   Function& fn_;
@@ -122,6 +126,7 @@ class Opt {
     std::vector<uint32_t> blocks;  // all of them, inner loops' included
   };
   void loops();
+  bool find_loops(std::vector<Loop>& ls, std::vector<uint32_t>& idom);
   void loop_licm(uint32_t li);
   bool private_alloca(uint32_t v) const {
     return fn_.insts[v].op == Op::Alloca && !escapes_[v];
@@ -655,27 +660,46 @@ bool Opt::in_loop(uint32_t b, uint32_t loop) const {
 // Only loops whose header has a single entry edge, an unconditional branch
 // from a preheader, are changed; the frontend's and the fuzzer's are.
 void Opt::loops() {
+  std::vector<Loop> ls;
+  std::vector<uint32_t> idom;
+  if (!find_loops(ls, idom)) return;
+  for (uint32_t li = 0; li < (uint32_t)ls.size(); ++li) loop_licm(li);
+  loops_ = nullptr;
+}
+
+// The natural loops (inner ones first) into ls, and loops_, loop_of_,
+// in_edges_, def_blk_ and the immediate dominators. False when there is
+// no loop.
+bool Opt::find_loops(std::vector<Loop>& ls, std::vector<uint32_t>& idom) {
   const std::vector<uint32_t> order = rpo(fn_);
   const size_t nb = fn_.blocks.size();
-  const std::vector<uint32_t> idom = dominators(fn_, order);
-  const DomOrder dom = dom_order(idom, order);
+  // A back edge goes to a block no later in reverse post-order: without
+  // one, there is no loop and no need for dominators.
+  std::vector<uint32_t> at(nb, kNone);
+  for (size_t i = 0; i < order.size(); ++i) at[order[i]] = (uint32_t)i;
   in_edges_.assign(nb, {});
-  bool any_back = false;
+  bool any_retreat = false;
   for (uint32_t b : order) {
     Function::Edge e[2];
     const int ns = fn_.succs(fn_.insts[fn_.blocks[b].insts.back()], e);
     for (int k = 0; k < ns; ++k) {
       in_edges_[e[k].block].push_back({b, k});
-      any_back |= dom.dominates(e[k].block, b);
+      any_retreat |= at[e[k].block] <= at[b];
     }
   }
-  if (!any_back) return;
+  if (!any_retreat) return false;
+  idom = dominators(fn_, order);
+  const DomOrder dom = dom_order(idom, order);
+  bool any_back = false;
+  for (uint32_t b : order)
+    for (const auto& pe : in_edges_[b]) any_back |= dom.dominates(b, pe.first);
+  if (!any_back) return false;
   def_blk_.assign(fn_.insts.size(), kNone);
   for (uint32_t b : order) {
     for (uint32_t p : fn_.blocks[b].params) def_blk_[p] = b;
     for (uint32_t id : fn_.blocks[b].insts) def_blk_[id] = b;
   }
-  std::vector<Loop> ls;
+  ls.clear();
   loops_ = &ls;
   loop_of_.assign(nb, kNone);
   // Headers from the last in reverse post-order: inner loops come first.
@@ -708,7 +732,104 @@ void Opt::loops() {
         if (!dom.dominates(ls[l].head, pe.first)) work.push_back(pe.first);
     }
   }
-  for (uint32_t li = 0; li < (uint32_t)ls.size(); ++li) loop_licm(li);
+  return true;
+}
+
+// Values that a loop defines and code after the loop reads leave it
+// through parameters of its exit blocks (loop-closed SSA), where an exit
+// block is entered by its one edge. A use that an exit block dominates
+// reads the parameter. The register allocator gives each value one
+// interval over the blocks in layout order, and an exit block is laid out
+// after the loop's body: a header parameter that the exit reads would
+// otherwise stay live through the whole body, so that the value for the
+// next trip could not take its register and the back edge would copy it
+// on every trip. The exit edge copies it once instead, or not at all when
+// the parameter takes the same register.
+void Opt::exits() {
+  repl_.assign(fn_.insts.size(), kNone);
+  escapes_.assign(fn_.insts.size(), 0);
+  std::vector<Loop> ls;
+  std::vector<uint32_t> idom;
+  if (!find_loops(ls, idom)) return;
+  // Phase 1 decides and makes the parameters; extra, which holds the
+  // operands of branches and calls, changes only after it.
+  struct Use {
+    uint32_t id, from, to;
+  };
+  std::vector<Use> uses;
+  std::unordered_map<uint64_t, uint32_t> param_of;  // (block, value)
+  std::vector<std::vector<uint32_t>> args(fn_.blocks.size());
+  std::vector<uint32_t> chain;
+  for (uint32_t b : rpo(fn_))
+    for (uint32_t id : fn_.blocks[b].insts) {
+      // A copy: new parameters grow insts.
+      const Inst in = fn_.insts[id];
+      for_each_operand(fn_, in, [&](uint32_t v) {
+        const uint32_t d = def_blk_[v];
+        // Constants and allocas stay: they hold no register through the
+        // loop (constants are built where used, and some operands must
+        // be constants).
+        if (d == kNone || d == b || is_c(v) || fn_.insts[v].op == Op::Alloca ||
+            loop_of_[d] == kNone || in_loop(b, loop_of_[d]))
+          return;
+        // d dominates b. On the dominator tree path from d down to b,
+        // each exit of a loop around the current definition takes over.
+        chain.clear();
+        for (uint32_t x = b; x != d; x = idom[x]) {
+          if (x == 0 || idom[x] == kNone) return;
+          chain.push_back(x);
+        }
+        uint32_t cur = v;
+        for (size_t i = chain.size(); i-- > 0;) {
+          const uint32_t x = chain[i];
+          if (in_edges_[x].size() != 1) continue;
+          const uint32_t u = in_edges_[x][0].first;
+          bool leaves = false;
+          for (uint32_t l = loop_of_[def_blk_[cur]]; l != kNone && !leaves;
+               l = ls[l].parent)
+            leaves = in_loop(u, l) && !in_loop(x, l);
+          if (!leaves) continue;
+          const uint64_t key = (uint64_t)x << 32 | cur;
+          auto it = param_of.find(key);
+          if (it == param_of.end()) {
+            Inst pi;
+            pi.op = Op::Param;
+            pi.type = fn_.insts[cur].type;
+            pi.a = x;
+            pi.b = (uint32_t)fn_.blocks[x].params.size();
+            const uint32_t p = new_inst(pi, x);
+            fn_.blocks[x].params.push_back(p);
+            args[x].push_back(cur);
+            it = param_of.emplace(key, p).first;
+          }
+          cur = it->second;
+        }
+        if (cur != v) uses.push_back({id, v, cur});
+      });
+    }
+  // Calls and branches may share their operand records in extra, so each
+  // instruction that changes first gets a record of its own.
+  std::vector<char> owns(fn_.insts.size(), 0);
+  for (const Use& u : uses) {
+    Inst& in = fn_.insts[u.id];
+    if (!owns[u.id]) {
+      owns[u.id] = 1;
+      if (in.op == Op::Call) {
+        const uint32_t at = in.a, n = 2 + in.b;
+        in.a = (uint32_t)fn_.extra.size();
+        for (uint32_t i = 0; i < n; ++i) fn_.extra.push_back(fn_.extra[at + i]);
+      } else if (in.op == Op::Br || in.op == Op::BrCond) {
+        append_edge_args(u.id, kNone, {});
+      }
+    }
+    for_each_operand_mut(fn_, fn_.insts[u.id], [&](uint32_t& w) {
+      if (w == u.from) w = u.to;
+    });
+  }
+  for (uint32_t x = 0; x < (uint32_t)args.size(); ++x)
+    if (!args[x].empty())
+      append_edge_args(fn_.blocks[in_edges_[x][0].first].insts.back(), x,
+                       args[x]);
   loops_ = nullptr;
 }
 
@@ -976,7 +1097,7 @@ void Opt::loop_licm(uint32_t li) {
   for (uint32_t b : topo) {
     State cur;
     cur.v.resize(nx);
-    cur.synced.resize(nx);
+    cur.synced.assign(nx, 0);
     if (b == h) {
       for (size_t x = 0; x < nx; ++x) {
         cur.v[x] = hp[x];
@@ -1340,6 +1461,11 @@ void Opt::run() {
 void optimize(Function& fn, const OptOptions& opt) {
   Opt o(fn, opt);
   o.run();
+}
+
+void close_loops(Function& fn) {
+  Opt o(fn, OptOptions());
+  o.exits();
 }
 
 }  // namespace microjit

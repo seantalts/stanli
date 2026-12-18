@@ -9,9 +9,13 @@
 // runs the op through the interpreter to raise the same error.
 #include "jit_microjit_emit.hpp"
 
+#include <stanli/adjoint_rules.hpp>
+#include <stanli/kernel_types.hpp>
+
 #include <climits>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -37,8 +41,46 @@ const Sig kSigFrameSlot{Type::I32, {Type::I64, Type::I64}, 0b11};
 // bulk moves, whose compiled loops beat a generated one (as Cranelift's
 // BULK_MIN).
 constexpr int64_t kBulkMin = 16;
+constexpr double kInf = std::numeric_limits<double>::infinity();
 bool overlap(int64_t a0, int64_t alen, int64_t b0, int64_t blen) {
   return a0 < b0 + blen && b0 < a0 + alen;
+}
+
+// One element of h_adj_bin_of<Pow>: pow_rule into ca and cb (null when
+// inactive), from 0.0 when overwriting. The C++ JIT calls it for the
+// elements whose rule leaves the inline formula (a zero base, or a
+// subnormal result or seed product).
+void h_pow_pb1(double* ca, double* cb, double a, double b, double y, double t,
+               int32_t law, int32_t ow) noexcept {
+  if (ow) {
+    double ra = 0.0, rb = 0.0;
+    pow_rule((uint8_t)law, t, a, b, y, ra, rb);
+    if (ca) *ca = ra;
+    if (cb) *cb = rb;
+    return;
+  }
+  double sink_a = 0.0, sink_b = 0.0;
+  pow_rule((uint8_t)law, t, a, b, y, ca ? *ca : sink_a, cb ? *cb : sink_b);
+}
+
+// A compensated LogMix TernaryRule, as fold_each runs it: per element, the
+// three partials of log_mix_rule added to -0.0, each folded into its active
+// cell (and its compensation cell, if any). log_mix_rule cannot throw.
+void h_log_mix_fold(IrFrame* f, const AdjRuleSlot* r) noexcept {
+  const double* const v = f->vals;
+  double* const adj = f->adj;
+  const int64_t cell[3] = {r->ca, r->cb, r->cc},
+                comp[3] = {r->ea, r->eb, r->ec};
+  for (int64_t n = 0; n < r->len; ++n) {
+    const int64_t i[3] = {n * r->sa, n * r->sb, n * r->sc};
+    double d[3] = {-0.0, -0.0, -0.0};
+    log_mix_rule(v[r->vseed + n], v[r->va + i[0]], v[r->vb + i[1]],
+                 v[r->vc + i[2]], d[0], d[1], d[2]);
+    for (int k = 0; k < 3; ++k)
+      if (cell[k] >= 0)
+        h_fold_cell(adj + cell[k] + i[k],
+                    comp[k] >= 0 ? adj + comp[k] + i[k] : nullptr, d[k]);
+  }
 }
 }  // namespace
 
@@ -725,6 +767,7 @@ struct VecGen {
       wrote_adj();
       return true;
     }
+    if (bo == BinaryOp::Pow && adj_pow(op, n, sa, sb)) return true;
     auto r = blank_rule();
     if (act_a) r->ca = e.coff(da);
     if (act_b) r->cb = e.coff(db);
@@ -739,6 +782,83 @@ struct VecGen {
     r->sb = e.L(vb) == 1 ? 0 : 1;
     r->ow = (op.flags & kAdjOverwrite) ? 1 : 0;
     call_rule(std::move(r), adj_bin_v_fn((uint32_t)bo), true);
+    return true;
+  }
+
+  // h_adj_bin_of<Pow> inline (pow_rule per element, in order): with m =
+  // t y, a += m b / a and b += m log(a), each into its active cell, or
+  // into 0.0 when overwriting. An element with a zero base, or whose rule
+  // takes pow_rule's subnormal branch, calls h_pow_pb1 in a cold block.
+  // The cells of a and b must not overlap, and an overwritten cell must
+  // step with the elements.
+  bool adj_pow(const Op& op, int64_t n, int sa, int sb) {
+    const ValueId da = e.in(op, 0), db = e.in(op, 1), va = e.in(op, 2),
+                  vb = e.in(op, 3), y = e.in(op, 4), s = e.in(op, 5);
+    const bool act_a = (op.aux >> 16) & 1u, act_b = (op.aux >> 17) & 1u;
+    const bool ow = (op.flags & kAdjOverwrite) != 0;
+    if ((sa && e.L(va) != n) || (sb && e.L(vb) != n) || e.L(y) != n ||
+        (!act_a && !act_b))
+      return false;
+    if (act_a && act_b &&
+        overlap(e.coff(da), sa ? n : 1, e.coff(db), sb ? n : 1))
+      return false;
+    if (ow && ((act_a && !sa) || (act_b && !sb))) return false;
+    in_mem(va);
+    in_mem(vb);
+    in_mem(y);
+    in_mem(s);
+    const Value ra = scalar_of(va), rb = scalar_of(vb);
+    const Value ya = vaddr(e.voff(y)), sv = vaddr(e.voff(s));
+    const Value ca = act_a ? aaddr(e.coff(da)) : Value{},
+                cb = act_b ? aaddr(e.coff(db)) : Value{};
+    const mj::MemTag ta = act_a ? ct(da, sa ? n : 1) : mj::MemTag{},
+                     tb = act_b ? ct(db, sb ? n : 1) : mj::MemTag{};
+    const PureUnary log_fn = pure_unary((uint16_t)UnaryOp::Log, 0);
+    const Value dbl_min = e.cf(std::numeric_limits<double>::min());
+    const Value zero = e.cf(0.0);
+    loop(n, [&](Value k) {
+      const Value a = elem(va, ra, k, Type::F64),
+                  bx = elem(vb, rb, k, Type::F64);
+      const Value yk = b().load_idx(Type::F64, ya, k, 3, vt(y));
+      const Value t = b().load_idx(Type::F64, sv, k, 3, vt(s));
+      const Value m = b().mul(t, yk);
+      // pow_rule's other branches: a == 0, or (|y| or a nonzero t's |m|
+      // below DBL_MIN) with 0 < a < 1 and a finite b.
+      const Value tiny =
+          b().bor(b().cmp(Cond::Lt, b().abs(yk), dbl_min),
+                  b().band(b().cmp(Cond::Ne, t, zero),
+                           b().cmp(Cond::Lt, b().abs(m), dbl_min)));
+      const Value sub =
+          b().band(b().band(tiny, b().cmp(Cond::Gt, a, zero)),
+                   b().band(b().cmp(Cond::Lt, a, e.cf(1.0)),
+                            b().cmp(Cond::Lt, b().abs(bx), e.cf(kInf))));
+      const Value cold_c = b().bor(b().cmp(Cond::Eq, a, zero), sub);
+      const mj::Block hot = e.block(), cold = e.block({}, true),
+                      next = e.block();
+      b().br_cond(cold_c, cold, {}, hot, {});
+      b().set_block(hot);
+      const auto into = [&](Value base, int st, mj::MemTag tag, Value x) {
+        const Value p = st ? at(base, k) : base;
+        b().store(b().add(ow ? zero : b().load(Type::F64, p, 0, tag), x), p, 0,
+                  tag);
+      };
+      if (act_a) into(ca, sa, ta, b().div(b().mul(m, bx), a));
+      if (act_b)
+        into(cb, sb, tb,
+             b().mul(
+                 m, e.call_pure((const void*)log_fn, mj::sig_of(log_fn), {a})));
+      b().br(next);
+      b().set_block(cold);
+      const auto cell = [&](Value base, int st) {
+        return !base.valid() ? ci(0) : st ? at(base, k) : base;
+      };
+      b().call((const void*)&h_pow_pb1, mj::sig_of(&h_pow_pb1),
+               {cell(ca, sa), cell(cb, sb), a, bx, yk, t,
+                e.ci32((int32_t)op.law), e.ci32(ow ? 1 : 0)});
+      b().br(next);
+      b().set_block(next);
+    });
+    wrote_adj();
     return true;
   }
 
@@ -1094,6 +1214,35 @@ struct VecGen {
     return true;
   }
 
+  // A compensated LogMix TernaryRule (h_log_mix_fold).
+  bool adj_log_mix_fold(const Op& op) {
+    if ((AdjMode)op.sub != AdjMode::TernaryRule ||
+        (TernaryOp)(op.aux & 0xFFFFu) != TernaryOp::LogMix || op.n_in != 8)
+      return false;
+    auto r = blank_rule();
+    int64_t* const cell[3] = {&r->ca, &r->cb, &r->cc};
+    int64_t* const comp[3] = {&r->ea, &r->eb, &r->ec};
+    for (int k = 0; k < 3; ++k) {
+      if (!((op.aux >> (16 + k)) & 1u)) continue;
+      const ValueId d = e.in(op, k);
+      if (!e.has_cell(d)) return false;
+      *cell[k] = e.coff(d);
+      const int64_t eb = e.comp_off(d);  // bytes, or -1
+      *comp[k] = eb < 0 ? -1 : eb / 8;
+    }
+    const auto st = [&](int k) { return e.L(e.in(op, k)) == 1 ? 0 : 1; };
+    r->va = e.voff(e.in(op, 3));
+    r->vb = e.voff(e.in(op, 4));
+    r->vc = e.voff(e.in(op, 5));
+    r->vseed = e.voff(e.in(op, 7));
+    r->len = e.L(e.in(op, 7));
+    r->sa = (uint8_t)st(3);
+    r->sb = (uint8_t)st(4);
+    r->sc = (uint8_t)st(5);
+    call_rule(std::move(r), (const void*)&h_log_mix_fold, false);
+    return true;
+  }
+
   // LogMix values and pullbacks through the interpreter's special functions.
   bool log_mix(const Op& op) {
     if (op.n_in != 3 || op.n_out != 1) return false;
@@ -1217,7 +1366,8 @@ struct VecGen {
   bool adj_accum(OpId oi, const Op& op, int depth) {
     if ((AdjMode)op.sub == AdjMode::DotRule) return adj_dot(op);
     if (op.flags & kCompensated)
-      return adj_fma_fold(op) || adj_fold(oi, op, depth);
+      return adj_fma_fold(op) || adj_log_mix_fold(op) ||
+             adj_fold(oi, op, depth);
     if ((AdjMode)op.sub == AdjMode::TernaryRule &&
         (TernaryOp)(op.aux & 0xFFFFu) == TernaryOp::LogMix)
       return adj_log_mix(op);
@@ -1251,7 +1401,8 @@ struct VecGen {
     const ValueId y = e.out(op);
     const int64_t len = e.L(y);
     if (len <= 1 || len >= (1ll << 31)) return false;
-    if (op.kind == OpKind::Binary && op.n_in == 2 && inline_binary(op))
+    if (op.kind == OpKind::Binary && op.n_in == 2 &&
+        (inline_binary(op) || inline_pure_binary(op)))
       return true;
     if (op.kind == OpKind::Unary && op.n_in == 1 && inline_unary(op))
       return true;
@@ -1334,19 +1485,57 @@ struct VecGen {
     return true;
   }
 
-  // Neg, Fabs, Square, Exp and Log over a vector, inline: the
-  // interpreter's loops do the one lane operation, or call std::exp /
-  // std::log once per element (outside wasm).
+  // A Binary op that pure_binary gives (Pow, Fmax, Fmin, Atan2, Hypot,
+  // LogSumExp, MultiplyLog) over a vector: one call per element, in
+  // order, as the interpreter's VBinGen loop calls binary_value. An operand
+  // may be y itself (the same run) but not overlap it otherwise.
+  bool inline_pure_binary(const Op& op) {
+    const PureBinary f = pure_binary(op.sub);
+    if (!f) return false;
+    const ValueId y = e.out(op), a = e.in(op, 0), c = e.in(op, 1);
+    const int64_t n = e.L(y);
+    for (ValueId v : {a, c}) {
+      if (e.L(v) != 1 && e.L(v) != n) return false;
+      if (overlap(e.voff(y), n, e.voff(v), e.L(v)) &&
+          !(e.voff(v) == e.voff(y) && e.L(v) == n))
+        return false;
+    }
+    in_mem(a);
+    in_mem(c);
+    const Value ra = scalar_of(a), rc = scalar_of(c);
+    wrote(y);
+    const Value yb = vaddr(e.voff(y));
+    loop(n, [&](Value k) {
+      const Value r =
+          e.call_pure((const void*)f, mj::sig_of(f),
+                      {elem(a, ra, k, Type::F64), elem(c, rc, k, Type::F64)});
+      b().store(r, at(yb, k), 0, vt(y));
+    });
+    return true;
+  }
+
+  // Neg, Fabs and Square over a vector, inline: the interpreter's loops do
+  // the one lane operation. The ops that pure_unary gives call it once per
+  // element, as vm_vunary_disjoint and vm_vunary_alias call libm, except
+  // where vm_vunary_disjoint runs four or more elements through
+  // block_math, whose bits differ: InvLogit and Log1pExp, and Exp and Log
+  // under wasm SIMD128.
   bool inline_unary(const Op& op) {
     const UnaryOp u = (UnaryOp)op.sub;
     const bool lane_op =
         u == UnaryOp::Neg || u == UnaryOp::Fabs || u == UnaryOp::Square;
-    if (!lane_op && u != UnaryOp::Exp && u != UnaryOp::Log) return false;
     const ValueId y = e.out(op), x = e.in(op, 0);
     const int64_t n = e.L(y);
     if (e.L(x) != n) return false;
     if (overlap(e.voff(y), n, e.voff(x), n) && e.voff(x) != e.voff(y))
       return false;
+    if (!lane_op && n >= 4 && e.voff(x) != e.voff(y)) {
+      bool block_math = u == UnaryOp::InvLogit || u == UnaryOp::Log1pExp;
+#if defined(__wasm_simd128__)
+      block_math = block_math || u == UnaryOp::Exp || u == UnaryOp::Log;
+#endif
+      if (block_math) return false;
+    }
     const PureUnary f = lane_op ? nullptr : pure_unary(op.sub, op.aux);
     if (!lane_op && !f) return false;
     in_mem(x);
@@ -1364,7 +1553,7 @@ struct VecGen {
       return true;
     }
     loop(n, [&](Value k) {
-      b().store(e.call_pure((const void*)f, Sig{Type::F64, {Type::F64}},
+      b().store(e.call_pure((const void*)f, mj::sig_of(f),
                             {b().load(Type::F64, at(xb, k), 0, vt(x))}),
                 at(yb, k), 0, vt(y));
     });
@@ -1437,6 +1626,91 @@ struct VecGen {
         const Value t = b().load_idx(Type::I64, trips, p, 3);
         e.put(y, 0, b().i64_to_f64(t));
       }
+    });
+    return true;
+  }
+
+  // A density's summed pullback (KernelCall::DensityBackwardPop and
+  // DensityBackwardRead), as exec_density_backward computes it. The tape
+  // holds the partials of the inputs in order, then a flag, then the pad
+  // count; the pop (or the read cursor) moves past all three. Unless the
+  // flag is 0, every input that is active in the site's variant and
+  // adjoint mask, and has a cell, gets cell[i] += seed * partial[i] (=
+  // when overwriting), with seed the output's adjoint (0 without a cell);
+  // when it is 0 an overwrite zeroes those cells. The inputs go in order,
+  // so a cell that two inputs share gets both updates. Too few elements on
+  // the tape take the slow path, which raises the interpreter's error.
+  bool density_backward(OpId oi, const Op& op, int depth) {
+    if (op.aux >= e.m_.sites.size() || (op.flags & kCompensated)) return false;
+    const KernelSite& site = e.m_.sites[op.aux];
+    const int n = op.law;
+    const int64_t len = site.scratch_len;
+    if (n < 1 || n > 6 || op.n_in != 2 * n + 2 || op.n_out != 0) return false;
+    int64_t total = 0;
+    for (int k = 0; k < n; ++k) total += e.L(e.in(op, n + k));
+    if (total + 1 != len || len >= (1ll << 28)) return false;
+    const DensityMode mode = DensityMode::of(site.variant);
+    std::vector<int> act;
+    for (int k = 0; k < n; ++k)
+      if (mode.is_active(k) && ((site.adjoint_mask >> k) & 1u) &&
+          e.has_cell(e.in(op, k))) {
+        if (e.L(e.in(op, k)) < e.L(e.in(op, n + k))) return false;
+        act.push_back(k);
+      }
+    const bool ow = (op.flags & kAdjOverwrite) != 0;
+    const bool read = op.sub == (uint16_t)KernelCall::DensityBackwardRead;
+    const int64_t key = read ? kKeyTapeCur : kKeyTapeTop;
+    const ValueId out0 = e.in(op, 2 * n);
+    e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
+      const Value pos = e.getk(key);
+      const mj::Block ok = e.block();
+      b().br_cond(b().cmp(Cond::Lt, pos, ci(len + 1)), slow, {}, ok, {});
+      b().set_block(ok);
+      const Value end = at(e.getk(kKeyTapeBase), pos);
+      const Value pad =
+          b().f64_to_i64(b().load(Type::F64, end, -8, Emitter::kTapeTag));
+      e.putk(key, b().sub(b().sub(pos, ci(len + 1)), pad));
+      const Value scr = b().add(end, ci(-8 * (len + 1)));
+      const Value flag =
+          b().load(Type::F64, scr, (int32_t)(8 * (len - 1)), Emitter::kTapeTag);
+      const mj::Block body = e.block(), done = e.block();
+      const mj::Block none = ow ? e.block({}, true) : done;
+      b().br_cond(b().cmp(Cond::Eq, flag, e.cf(0.0)), none, {}, body, {});
+      if (ow) {
+        b().set_block(none);
+        for (int k : act) {
+          const ValueId d = e.in(op, k);
+          const int64_t lk = e.L(e.in(op, n + k));
+          bcast(aaddr(e.coff(d)), ct(d, lk), e.cf(0.0), lk, true);
+        }
+        b().br(done);
+      }
+      b().set_block(body);
+      const Value seed =
+          e.has_cell(out0)
+              ? b().load(Type::F64, aaddr(e.coff(out0)), 0, ct(out0, 1))
+              : e.cf(0.0);
+      const Value seed_v = b().splat(seed);
+      int64_t off = 0;
+      for (int k = 0; k < n; ++k) {
+        const int64_t lk = e.L(e.in(op, n + k));
+        if (std::find(act.begin(), act.end(), k) != act.end()) {
+          const ValueId d = e.in(op, k);
+          const Value cb = aaddr(e.coff(d)), sb = b().add(scr, ci(8 * off));
+          const mj::MemTag tag = ct(d, lk);
+          lanes(lk, [&](Value i, Type t) {
+            const Value p = at(cb, i);
+            const Value x =
+                b().mul(t == Type::F64 ? seed : seed_v,
+                        b().load(t, at(sb, i), 0, Emitter::kTapeTag));
+            b().store(ow ? x : b().add(b().load(t, p, 0, tag), x), p, 0, tag);
+          });
+        }
+        off += lk;
+      }
+      b().br(done);
+      b().set_block(done);
+      wrote_adj();
     });
     return true;
   }
@@ -1518,6 +1792,11 @@ bool Emitter::lower_vec(OpId oi, const Op& op, int depth) {
       return g.adj_zero_at(oi, op, depth);
     case OpKind::TargetAdd:
       return g.target_add(op);
+    case OpKind::CallKernel:
+      if (op.sub == (uint16_t)KernelCall::DensityBackwardPop ||
+          op.sub == (uint16_t)KernelCall::DensityBackwardRead)
+        return g.density_backward(oi, op, depth);
+      return false;
     default:
       return false;
   }

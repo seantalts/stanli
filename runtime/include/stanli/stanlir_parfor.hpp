@@ -31,6 +31,8 @@
 #ifndef STANLI_STANLIR_PARFOR_HPP
 #define STANLI_STANLIR_PARFOR_HPP
 
+#include <stanli/parallel_chunk.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -39,10 +41,9 @@ namespace stanli::ir {
 
 // At most this many chunks for a partition whose chunk count Stan leaves to
 // the implementation (reduce_sum, not reduce_sum_static), unless chunks
-// would then exceed kParForMaxChunkLen. It gives 4 chunks per thread at 8
-// threads per chain, enough to balance uneven chunks, while the cost of
-// preparing each chunk (about 0.5 ms) stays small.
-inline constexpr int64_t kParForMaxChunks = 32;
+// would then exceed kParForMaxChunkLen; the cost of preparing each chunk
+// (about 0.5 ms) stays small.
+inline constexpr int64_t kParForMaxChunks = kParallelMaxChunks;
 
 // At most this many elements per chunk. A kernel that calls Stan Math
 // allocates its temporaries on every evaluation, one double per element of
@@ -53,14 +54,9 @@ inline constexpr int64_t kParForMaxChunks = 32;
 // no faster with 4 threads each than with 1 until chunks had 4096 rows.
 inline constexpr int64_t kParForMaxChunkLen = 4096;
 
-// Chunk p of n elements covers [begin(p), end(p)). Chunk sizes differ by at
-// most one element.
-struct ParForPartition {
-  int64_t n = 0;
-  int64_t chunks = 1;
-  int64_t begin(int64_t p) const { return n * p / chunks; }
-  int64_t end(int64_t p) const { return n * (p + 1) / chunks; }
-};
+// Chunk p of n elements covers [begin(p), end(p)) (parallel_chunk.hpp).
+// Chunk sizes differ by at most one element.
+using ParForPartition = ChunkPlan;
 
 // ceil(n / grain) chunks, but at most max_chunks, except that no chunk is
 // longer than max_len; and at least one chunk. That is

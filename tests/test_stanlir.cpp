@@ -2049,19 +2049,37 @@ void test_density_pullback_inline() {
               (double)(count_call(M->m, body, KernelCall::BackwardPop) +
                        count_call(M->m, body, KernelCall::BackwardRead)),
               0.0);
-    for (bool native : {false, true}) {
+    // 0: the interpreter; 1: Cranelift; 2: the C++ JIT, which must run
+    // each pullback natively.
+    for (int engine : {0, 1, 2}) {
+      const bool native = engine > 0;
       if (native && !jit_available()) continue;
-      const std::string t = tag + (native ? " jit" : " interp");
+      if (engine == 2 && !cpp_jit_compiled_in()) continue;
+      const std::string t = tag + (engine == 2 ? " cpp_jit"
+                                   : native    ? " jit"
+                                               : " interp");
       auto r = runner(*M);
       if (native) {
         JitPolicy policy;
         policy.mode = JitMode::Force;
+        policy.cpp_jit = engine == 2;
+        policy.stats = engine == 2;
+        std::string diag;
+        set_diagnostic_sink(
+            [&](const char* text, std::size_t len) { diag.append(text, len); });
+        struct Unset {
+          ~Unset() { set_diagnostic_sink(nullptr); }
+        } unset;
         JitEntries e;
         e.fwd = M->ad.fwd_fn;
         e.bwd = M->ad.bwd_fn;
         auto code = JitRunner::compile(M->m, e, policy, "density_pullback");
         expect_true(t + " compiles", code && code->compiled());
         if (!code || !code->compiled()) continue;
+        if (engine == 2)
+          expect_true(t + " runs the pullbacks natively (" + diag + ")",
+                      diag.find("cppjit") != std::string::npos &&
+                          diag.find("CallKernel") == std::string::npos);
         r->set_jit(code);
       }
       double lp = 0;
@@ -2091,19 +2109,39 @@ void test_density_pullback_long() {
     for (int i = 0; i < n; ++i) yv.push_back(std::sin(0.7 * i) * 2.0);
     for (int i = 0; i < n; ++i) x.push_back(std::cos(0.3 * i) - 0.2);
     x.push_back(0.35);  // log sigma
+    for (int i = 0; i < n; ++i) x.push_back(0.5 * std::sin(0.2 * i));
+    x.push_back(-0.25);  // a second log sigma
     for (bool multi : {false, true}) {
       AdOptions opt;
       opt.multi_sweep = multi;
+      int overwrites = 0;
       auto M = make(
           [&](Builder& b) {
             const ValueId th = b.param(Type::vec(n));
             const ValueId ls = b.param(Type::scalar());
+            const ValueId th2 = b.param(Type::vec(n));
+            const ValueId ls2 = b.param(Type::scalar());
             const ValueId y = b.constant_vec(yv);
             const ValueId sig = b.unary(UnaryOp::Exp, ls);
             b.target_add(cdf_site(b, {y, th, sig}, 0x6));
             b.target_add(cdf_site(b, {th, y, sig}, 0x5));
+            // Inputs that no other op reads and that are not parameters:
+            // the pullback, the first write to their cells, overwrites
+            // them.
+            b.target_add(cdf_site(
+                b, {y, b.unary(UnaryOp::Sin, th2), b.unary(UnaryOp::Exp, ls2)},
+                0x6));
           },
           opt);
+      for (OpId oi : M->m.region(M->m.functions[M->ad.bwd_fn].body).ops) {
+        const ir::Op o = M->m.op(oi);
+        overwrites +=
+            o.kind == OpKind::CallKernel && (o.flags & kAdjOverwrite) != 0;
+      }
+      // A multi-sweep backward keeps every adjoint zeroed on entry, so only
+      // the single sweep overwrites.
+      expect_true("density_pullback_long an overwriting pullback",
+                  (overwrites >= 1) != multi);
       const std::string tag =
           "n=" + std::to_string(n) + (multi ? " multi-sweep" : " single sweep");
       auto r = runner(*M);
@@ -2111,20 +2149,34 @@ void test_density_pullback_long() {
       const std::vector<double> g_interp = gradient(*r, x, &lp_interp);
       check_fd("density pullback " + tag, *r, x);
       if (!jit_available()) continue;
-      JitPolicy policy;
-      policy.mode = JitMode::Force;
-      JitEntries e;
-      e.fwd = M->ad.fwd_fn;
-      e.bwd = M->ad.bwd_fn;
-      auto code = JitRunner::compile(M->m, e, policy, "density_pullback_long");
-      expect_true(tag + " compiles", code && code->compiled());
-      if (!code || !code->compiled()) continue;
-      auto rj = runner(*M);
-      rj->set_jit(code);
-      double lp_jit = 0;
-      const std::vector<double> g_jit = gradient(*rj, x, &lp_jit);
-      expect_true(tag + " jit lp same bits", lp_jit == lp_interp);
-      expect_true(tag + " jit gradient same bits", g_jit == g_interp);
+      for (const bool cpp : {false, true}) {
+        if (cpp && !cpp_jit_compiled_in()) continue;
+        const std::string t = tag + (cpp ? " cpp_jit" : " jit");
+        JitPolicy policy;
+        policy.mode = JitMode::Force;
+        policy.cpp_jit = cpp;
+        JitEntries e;
+        e.fwd = M->ad.fwd_fn;
+        e.bwd = M->ad.bwd_fn;
+        auto code =
+            JitRunner::compile(M->m, e, policy, "density_pullback_long");
+        expect_true(t + " compiles", code && code->compiled());
+        if (!code || !code->compiled()) continue;
+        auto rj = runner(*M);
+        rj->set_jit(code);
+        // A first gradient at another point leaves values in the cells that
+        // the pullback overwrites, so adding to them changes the bits.
+        std::vector<double> x0 = x;
+        for (double& v : x0) v = 0.5 * v + 0.125;
+        (void)gradient(*rj, x0, nullptr);
+        double lp_jit = 0;
+        const std::vector<double> g_jit = gradient(*rj, x, &lp_jit);
+        expect_true(t + " lp same bits", same_bits(lp_jit, lp_interp));
+        bool same = g_jit.size() == g_interp.size();
+        for (size_t k = 0; same && k < g_jit.size(); ++k)
+          same = same_bits(g_jit[k], g_interp[k]);
+        expect_true(t + " gradient same bits", same);
+      }
     }
   }
 }
@@ -2449,13 +2501,19 @@ void test_ordered_logistic_glm_location_scratch() {
     if (!c.x_active)
       std::fill(want_g.begin(), want_g.begin() + (ptrdiff_t)R * P, 0.0);
     std::vector<double> g_first;
-    for (bool native : {false, true}) {
+    // 0: the interpreter; 1: Cranelift; 2: the C++ JIT.
+    for (int engine : {0, 1, 2}) {
+      const bool native = engine > 0;
       if (native && !jit_available()) continue;
-      const std::string t = tag + (native ? " jit" : " interp");
+      if (engine == 2 && !cpp_jit_compiled_in()) continue;
+      const std::string t = tag + (engine == 2 ? " cpp_jit"
+                                   : native    ? " jit"
+                                               : " interp");
       auto r = runner(*M);
       if (native) {
         JitPolicy policy;
         policy.mode = JitMode::Force;
+        policy.cpp_jit = engine == 2;
         JitEntries e;
         e.fwd = M->ad.fwd_fn;
         e.bwd = M->ad.bwd_fn;
@@ -3647,6 +3705,7 @@ void test_block_chunk_in_registers() {
         expect_true(ct + " interp lp is finite", std::isfinite(lp_i));
       if (!jit_available()) continue;
       for (const bool cpp : {false, true}) {
+        if (cpp && !cpp_jit_compiled_in()) continue;
         const std::string who = ct + (cpp ? " cpp_jit" : " jit");
         JitPolicy pol;
         pol.mode = JitMode::Force;
@@ -3721,6 +3780,191 @@ void test_block_chunk_invariant_target() {
     for (int k = 0; same && k < N; ++k)
       same = same_bits(g_j[(size_t)k], g_i[(size_t)k]);
     expect_true(who + " gradient", same);
+  }
+}
+
+// Adjoint rules that the C++ JIT's vector code runs inline rather than
+// through a helper or the interpreter: pow over vectors (forward and
+// pullback, with a zero base under each law, subnormal and overflowing
+// results, a scalar base whose cell takes every element's term, and both
+// operands active), compensated unary rules folded across a loop's trips,
+// a compensated LogMix, and atan's
+// pullback where x * x overflows. Each JIT must give the interpreter's
+// bits, and the C++ JIT must run every adjoint op natively.
+void test_cpp_jit_inline_rules() {
+  constexpr int N = 24;
+  constexpr int T = 300;  // loop trips: past kFoldMinTerms, so folds compensate
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  // Exponents, as data: the special cases of pow_rule's zero base, 0, 1,
+  // 2 and fractions. At the edge point, 1e-200^2 underflows to 0 and
+  // 0.7^2100 is subnormal, so pow_rule takes its subnormal branch.
+  std::vector<double> ex;
+  for (int k = 0; k < N; ++k) {
+    static const double e[] = {1.0, -1.0, -2.0, -0.5, 0.0,  2.0,
+                               0.5, 3.7,  2.0,  2100, -3.0, 1.0};
+    ex.push_back(e[k % 12]);
+  }
+  std::vector<double> w_d(T);
+  for (int i = 0; i < T; ++i) w_d[(size_t)i] = 0.25 + 0.5 * std::sin(0.1 * i);
+  const UnaryOp unary_ops[] = {UnaryOp::Neg,    UnaryOp::Exp,  UnaryOp::Log,
+                               UnaryOp::Square, UnaryOp::Sqrt, UnaryOp::Atan};
+  constexpr int kU = 6;
+  // Parameters: lam, z[kU], th, la, lb, q, then v[3][N] (one per law), u[N]
+  // and w[N]. Each pow has its own operands, so a small partial is not
+  // lost in a sum with another op's.
+  const auto make_model = [&](bool joint) {
+    AdOptions opt;
+    opt.joint = joint;
+    return make(
+        [&](Builder& b) {
+          const ValueId lam = b.param(Type::scalar());
+          std::vector<ValueId> z;
+          for (int k = 0; k < kU; ++k) z.push_back(b.param(Type::scalar()));
+          const ValueId th = b.param(Type::scalar());
+          const ValueId la = b.param(Type::scalar());
+          const ValueId lb = b.param(Type::scalar());
+          const ValueId q = b.param(Type::scalar());
+          ValueId v[3];
+          for (ValueId& vk : v) vk = b.param(Type::vec(N));
+          const ValueId u = b.param(Type::vec(N));
+          const ValueId w = b.param(Type::vec(N));
+          const ValueId xd = b.constant_vec(ex);
+          const ValueId wd = b.constant_vec(w_d);
+          const auto sum = [&](ValueId x) {
+            return b.reduce(ReduceOp::Sum, x);
+          };
+          // pow over vectors: a vector base and data exponents under each
+          // zero-base law, a scalar base, and both operands active.
+          const uint8_t laws[3] = {kPowZeroBaseGuarded, kPowZeroBaseScalar,
+                                   kPowZeroBaseMatrix};
+          for (int k = 0; k < 3; ++k)
+            b.target_add(sum(b.binary(BinaryOp::Pow, v[k], xd, laws[k])));
+          b.target_add(sum(b.binary(BinaryOp::Pow, lam, xd)));
+          b.target_add(sum(b.binary(BinaryOp::Pow, u, w)));
+          // atan's pullback, not compensated.
+          b.target_add(b.unary(UnaryOp::Atan, q));
+          b.for_loop(
+              b.constant_i32(0), b.constant_i32(T - 1), {},
+              [&](ValueId iv, const std::vector<ValueId>&) {
+                const ValueId wi = b.extract(wd, {iv});
+                // Compensated unary rules (into scalar cells: the AD
+                // hoists a vector one out of the loop).
+                for (int k = 0; k < kU; ++k)
+                  b.target_add(b.binary(
+                      BinaryOp::Mul, b.unary(unary_ops[k], z[(size_t)k]), wi));
+                // ... and into a vector cell.
+                // A compensated LogMix into three scalar cells.
+                b.target_add(b.binary(
+                    BinaryOp::Mul,
+                    b.emit1(OpKind::Ternary, (uint16_t)TernaryOp::LogMix,
+                            {th, la, lb}, Type::scalar()),
+                    wi));
+                return std::vector<ValueId>{};
+              });
+        },
+        opt);
+  };
+  // Point: lam, z[6], th, la, lb, q, v[3][N], u[N], w[N].
+  const auto point = [&](bool edge) {
+    std::vector<double> pt{0.8, 0.3,  0.4,  1.7,  -0.6, 2.5,
+                           0.9, 0.35, -0.4, -1.2, 0.7};
+    if (edge) {
+      pt[0] = 0.0;     // lam: a zero scalar base
+      pt[5] = 0.0;     // sqrt(0): the rule adds nothing
+      pt[10] = 1e160;  // atan: x * x overflows, s / x / x is subnormal
+      pt[3] = 0.0;     // log(0)
+    }
+    static const double vb[] = {0.0, -0.0, 1e-310, 0.5, -1.5, 2.0,
+                                0.9, 3.0,  1e-200, 0.7, 1.25, 0.6};
+    for (int rep = 0; rep < 4; ++rep)  // v[0..2], then w
+      for (int k = 0; k < N; ++k) {
+        double x = vb[k % 12];
+        if (!edge && x <= 1e-100 && x >= -1e-100) x = 0.4 + 0.01 * k;
+        if (!edge && x < 0) x = -x;
+        pt.push_back(x);
+      }
+    std::vector<double> uk;
+    for (int k = 0; k < N; ++k)
+      uk.push_back(edge && k == 7 ? inf
+                                  : (edge && k == 9 ? nan : 0.3 + 0.1 * k));
+    pt.insert(pt.end() - N, uk.begin(), uk.end());
+    return pt;
+  };
+  for (const bool joint : {false, true}) {
+    auto M = make_model(joint);
+    const auto grad = [&](InterpRunner& r, const std::vector<double>& pt,
+                          double* lp) {
+      if (M->ad.fwdbwd_fn == kNone) return gradient(r, pt, lp);
+      std::vector<double> g(pt.size());
+      *lp = r.gradient(pt.data(), 1.0, g.data());
+      return g;
+    };
+    int comp_unary = 0, comp_mix = 0;
+    const Function& f = M->m.functions[joint ? M->ad.fwdbwd_fn : M->ad.bwd_fn];
+    std::function<void(RegionId)> scan = [&](RegionId rg) {
+      for (OpId oi : M->m.region(rg).ops) {
+        const ir::Op op = M->m.op(oi);
+        if (op.kind == OpKind::AdjAccum && (op.flags & kCompensated)) {
+          comp_unary += (AdjMode)op.sub == AdjMode::UnaryRule;
+          comp_mix += (AdjMode)op.sub == AdjMode::TernaryRule &&
+                      (TernaryOp)(op.aux & 0xFFFFu) == TernaryOp::LogMix;
+        }
+        for (int r = 0; r < op.n_regions; ++r) scan(op.region_id(r));
+      }
+    };
+    scan(f.body);
+    const std::string tag =
+        std::string("inline_rules joint=") + (joint ? "1" : "0");
+    expect_true(
+        tag + " compensated unary rules (" + std::to_string(comp_unary) + ")",
+        comp_unary >= kU);
+    expect_true(
+        tag + " a compensated LogMix (" + std::to_string(comp_mix) + ")",
+        comp_mix >= 1);
+    for (const bool edge : {false, true}) {
+      const std::string ct = tag + (edge ? " edge" : " normal");
+      const std::vector<double> pt = point(edge);
+      auto r_i = runner(*M);
+      double lp_i = 0;
+      const std::vector<double> g_i = grad(*r_i, pt, &lp_i);
+      if (!jit_available()) continue;
+      for (const bool cpp : {false, true}) {
+        if (cpp && !cpp_jit_compiled_in()) continue;
+        const std::string who = ct + (cpp ? " cpp_jit" : " jit");
+        JitPolicy pol;
+        pol.mode = JitMode::Force;
+        pol.cpp_jit = cpp;
+        pol.stats = cpp;
+        JitEntries e;
+        if (M->ad.fwdbwd_fn != kNone) {
+          e.fwd = M->ad.fwdbwd_fn;
+        } else {
+          e.fwd = M->ad.fwd_fn;
+          e.bwd = M->ad.bwd_fn;
+        }
+        std::string diag;
+        set_diagnostic_sink(
+            [&](const char* text, std::size_t len) { diag.append(text, len); });
+        auto code = JitRunner::compile(M->m, e, pol, who);
+        set_diagnostic_sink(nullptr);
+        expect_true(who + " compiles", code && code->compiled());
+        if (!code || !code->compiled()) continue;
+        if (cpp)
+          expect_true(who + " runs every adjoint op natively (" + diag + ")",
+                      diag.find("cppjit") != std::string::npos &&
+                          diag.find("AdjAccum") == std::string::npos);
+        auto r_j = runner(*M);
+        r_j->set_jit(code);
+        double lp_j = 0;
+        const std::vector<double> g_j = grad(*r_j, pt, &lp_j);
+        expect_true(who + " lp", same_bits(lp_j, lp_i) || both_nan(lp_j, lp_i));
+        bool same = g_j.size() == g_i.size();
+        for (size_t k = 0; same && k < g_i.size(); ++k)
+          same = same_bits(g_j[k], g_i[k]) || both_nan(g_j[k], g_i[k]);
+        expect_true(who + " gradient", same);
+      }
+    }
   }
 }
 
@@ -8838,6 +9082,7 @@ int main() {
       {"const_trip_loops", test_const_trip_loops},
       {"block_chunk_in_registers", test_block_chunk_in_registers},
       {"block_chunk_invariant_target", test_block_chunk_invariant_target},
+      {"cpp_jit_inline_rules", test_cpp_jit_inline_rules},
       {"block_simd_parity", test_block_simd_parity},
       {"block_lane_call_unary", test_block_lane_call_unary},
       {"block_lane_call_binary", test_block_lane_call_binary},

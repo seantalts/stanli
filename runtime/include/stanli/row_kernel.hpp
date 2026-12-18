@@ -7,17 +7,19 @@
 // chunks can run on the chain's ParForTeam (stanlir_parfor.hpp) or one after
 // another on the calling thread with the same bits.
 //
-// row_plan() decides the partition from the number of rows and a fixed cost
-// per row that the kernel declares (a constant of the kernel, never a
-// measurement), so the partition does not depend on threads_per_chain, the
-// number of chains, the machine or whether a team exists. Below
-// kRowSplitMinNs of estimated work the plan has one chunk, and the kernel
-// keeps its serial code and bits.
+// row_plan() decides the partition (a ChunkPlan, parallel_chunk.hpp) from
+// the number of rows and a fixed cost per row that the kernel declares (a
+// constant of the kernel, never a measurement), so the partition does not
+// depend on threads_per_chain, the number of chains, the machine or whether
+// a team exists. Below kRowChunkCost.split_min_ns of estimated work the plan
+// has one chunk, and the kernel keeps its serial code and bits.
 //
 // row_for() runs the chunks. Whether it hands them to the team is a
 // question of speed only (row_dispatch); the chunk results are the same.
 #ifndef STANLI_ROW_KERNEL_HPP
 #define STANLI_ROW_KERNEL_HPP
+
+#include <stanli/parallel_chunk.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -36,52 +38,22 @@ struct RowCost {
   int64_t align = 1;
 };
 
-// Estimated work below which a row kernel stays in one piece.
-inline constexpr double kRowSplitMinNs = 100'000;
-// The work that one chunk should carry, and the most chunks of one call.
-inline constexpr double kRowChunkNs = 20'000;
-inline constexpr int64_t kRowMaxChunks = 32;
+// A row kernel's partition: chunk boundaries are multiples of `align` rows,
+// and work_ns is rows * the kernel's cost per row.
+using RowPlan = ChunkPlan;
 
-struct RowPlan {
-  int64_t rows = 0;
-  int64_t chunks = 1;
-  // Chunk boundaries are multiples of `align` rows.
-  int64_t align = 1;
-  // rows * the kernel's cost per row.
-  double work_ns = 0;
-  int64_t begin(int64_t c) const {
-    return c <= 0 ? 0 : (rows * c / chunks) / align * align;
-  }
-  int64_t end(int64_t c) const { return c + 1 >= chunks ? rows : begin(c + 1); }
-};
-
-// The partition of `rows` rows at `ns_per_row` each: one chunk below
-// kRowSplitMinNs, otherwise about kRowChunkNs of work per chunk, at most
-// kRowMaxChunks, and no chunk shorter than `align` rows. A RowSplitScope
-// replaces the chunk count (tests); so does the developer switch
-// STANLI_ROW_CHUNKS.
+// The partition of `rows` rows at `ns_per_row` each: chunks by
+// kRowChunkCost, and no chunk shorter than `align` rows. A ChunkScope for
+// ChunkLayer::Row replaces the chunk count (tests); so does the developer
+// switch STANLI_ROW_CHUNKS.
 RowPlan row_plan(int64_t rows, double ns_per_row, int64_t align);
 inline RowPlan row_plan(const RowCost& c) {
   return row_plan(c.rows, c.ns_per_row, c.align);
 }
 
-// While it lives, row_plan cuts every call with at least 2 * align rows
-// into `chunks` chunks (0: no override), in the whole process. For tests
-// that need the chunked path at small sizes; not for concurrent use.
-class RowSplitScope {
- public:
-  explicit RowSplitScope(int64_t chunks);
-  ~RowSplitScope();
-  RowSplitScope(const RowSplitScope&) = delete;
-  RowSplitScope& operator=(const RowSplitScope&) = delete;
-
- private:
-  int64_t previous_;
-};
-
 // Estimated work (RowPlan::work_ns) below which row_for keeps a call on the
-// calling thread: below it, waking workers costs more than they save.
-inline constexpr double kRowDispatchMinNs = 200'000;
+// calling thread.
+inline constexpr double kRowDispatchMinNs = kParallelDispatchMinNs;
 
 // While it lives, one more chain of this process is running. run_nuts
 // (nuts.cpp) holds one for each chain, so that chains that finish early
@@ -129,18 +101,12 @@ int reserved_helpers();
 // are free; otherwise they run in chunk order on this thread. Either way the
 // chunks are the same, so the result is too. A chunk that throws stops
 // nothing else; afterwards the exception of the lowest such chunk reaches
-// the caller, as a serial loop would give.
+// the caller, as a serial loop would give. dispatch_counts(ChunkLayer::Row)
+// counts the calls with more than one chunk: those that went to a team, and
+// those that ran on the calling thread (no team, work below
+// kRowDispatchMinNs, or row_threads of 1).
 void row_for(const KernelCtx& ctx, const RowPlan& plan, void* state,
              void (*fn)(void*, size_t));
-
-// Process-wide counts of row_for calls with more than one chunk: those that
-// went to a team, and those that ran on the calling thread (no team, work
-// below kRowDispatchMinNs, or row_threads of 1). For tests and benchmarks.
-struct RowDispatchCounts {
-  int64_t team = 0;
-  int64_t serial = 0;
-};
-RowDispatchCounts row_dispatch_counts();
 
 // Whether row_for would hand `plan` to a team. A kernel whose chunks give
 // the same bits as one pass (independent rows) runs in one pass otherwise.

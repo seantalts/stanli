@@ -1,7 +1,9 @@
 #include <stanli/stanlir_parfor.hpp>
 #include <stanli/message_sink.hpp>
 
+#include <stanli/debug_switch.hpp>
 #include <stanli/dense_blas.hpp>
+#include <stanli/kernel_types.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/threading.hpp>
 
@@ -10,7 +12,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <exception>
 #include <limits>
 #include <mutex>
@@ -34,7 +38,7 @@ ParForPartition parfor_partition(int64_t n, int64_t grain, int64_t max_chunks,
     return a == 0 ? 0 : 1 + (a - 1) / b;
   };
   ParForPartition partition;
-  partition.n = n;
+  partition.rows = n;
   partition.chunks = std::max<int64_t>(
       {1, ceil_div(n, max_len), std::min(ceil_div(n, grain), max_chunks)});
   return partition;
@@ -367,3 +371,139 @@ void parfor(ParForTeam* team, size_t count, void* state,
 }
 
 }  // namespace stanli::ir
+
+// The shared pieces of chunked runs (parallel_chunk.hpp).
+namespace stanli {
+
+int64_t ChunkCost::chunks(double work_ns, int64_t cap) const {
+  if (!splits(work_ns)) return 1;
+  const double most = (double)std::min(kParallelMaxChunks, cap);
+  return (int64_t)std::max(0.0, std::min(std::floor(work_ns / chunk_ns), most));
+}
+
+namespace {
+constexpr size_t kChunkLayers = 2;
+constexpr size_t kDispatchKinds = 4;
+// Set only by tests (ChunkScope) on one thread; read on every call, so a
+// plain relaxed atomic rather than a thread_local lookup.
+std::atomic<int64_t> g_scoped_chunks[kChunkLayers]{};
+std::atomic<int64_t> g_dispatches[kChunkLayers][kDispatchKinds]{};
+
+// Each layer reads its developer switch once, on its own first use.
+int64_t read_chunk_switch(const char* name) {
+  const char* v = debug_env(name);
+  return v ? std::atoll(v) : 0;
+}
+int64_t switch_chunks(ChunkLayer layer) {
+  if (layer == ChunkLayer::Row) {
+    static const int64_t row = read_chunk_switch("STANLI_ROW_CHUNKS");
+    return row;
+  }
+  static const int64_t loop = read_chunk_switch("STANLI_PARFOR_CHUNKS");
+  return loop;
+}
+}  // namespace
+
+ChunkScope::ChunkScope(ChunkLayer layer, int64_t chunks)
+    : layer_(layer),
+      previous_(
+          g_scoped_chunks[(size_t)layer].load(std::memory_order_relaxed)) {
+  g_scoped_chunks[(size_t)layer].store(chunks, std::memory_order_relaxed);
+}
+ChunkScope::~ChunkScope() {
+  g_scoped_chunks[(size_t)layer_].store(previous_, std::memory_order_relaxed);
+}
+
+int64_t forced_chunks(ChunkLayer layer) {
+  const int64_t scoped =
+      g_scoped_chunks[(size_t)layer].load(std::memory_order_relaxed);
+  return scoped != 0 ? scoped : switch_chunks(layer);
+}
+
+DispatchCounts dispatch_counts(ChunkLayer layer) {
+  const auto& n = g_dispatches[(size_t)layer];
+  return {n[0].load(std::memory_order_relaxed),
+          n[1].load(std::memory_order_relaxed),
+          n[2].load(std::memory_order_relaxed),
+          n[3].load(std::memory_order_relaxed)};
+}
+void count_dispatch(ChunkLayer layer, DispatchKind kind) {
+  g_dispatches[(size_t)layer][(size_t)kind].fetch_add(
+      1, std::memory_order_relaxed);
+}
+
+void ChunkPartials::reset(int n_in) {
+  ops_.assign((size_t)n_in, Operand{});
+  for (auto& op : ops_) op.begin = std::numeric_limits<int64_t>::max();
+}
+
+void ChunkPartials::touch(int k, int64_t first, int64_t count) {
+  Operand& op = ops_[(size_t)k];
+  op.begin = std::min(op.begin, first);
+  op.end = std::max(op.end, first + count);
+}
+
+bool ChunkPartials::allocate(const int64_t* operand_len) {
+  bool any = false;
+  for (size_t k = 0; k < ops_.size(); ++k) {
+    Operand& op = ops_[k];
+    if (op.begin >= op.end) {
+      op.begin = op.end = 0;
+      continue;
+    }
+    op.sum.assign((size_t)operand_len[k], 0.0);
+    any = true;
+  }
+  return any;
+}
+
+void ChunkPartials::zero() {
+  for (auto& op : ops_)
+    if (op.begin < op.end)
+      std::fill(op.sum.data() + op.begin, op.sum.data() + op.end, 0.0);
+}
+
+void ChunkPartials::merge(ir::ParForTeam* team, int threads, void* state,
+                          void (*add)(void*, size_t, int64_t, int64_t,
+                                      double*)) {
+  constexpr int64_t kTile = 2048;
+  struct Tiles {
+    Operand* op;
+    size_t k;
+    void* state;
+    void (*add)(void*, size_t, int64_t, int64_t, double*);
+    static void zero_add(const Tiles& t, int64_t begin, int64_t end) {
+      double* sum = t.op->sum.data();
+      std::fill(sum + begin, sum + end, 0.0);
+      t.add(t.state, t.k, begin, end, sum);
+    }
+    static void job(void* self, size_t i) {
+      const auto& t = *static_cast<const Tiles*>(self);
+      const int64_t begin = t.op->begin + (int64_t)i * kTile;
+      zero_add(t, begin, std::min(begin + kTile, t.op->end));
+    }
+  };
+  for (size_t k = 0; k < ops_.size(); ++k) {
+    Operand& op = ops_[k];
+    if (op.begin >= op.end) continue;
+    Tiles tiles{&op, k, state, add};
+    if (team == nullptr || threads < 2 || op.end - op.begin < 2 * kTile) {
+      Tiles::zero_add(tiles, op.begin, op.end);
+      continue;
+    }
+    team->run((size_t)((op.end - op.begin + kTile - 1) / kTile), &tiles,
+              Tiles::job, threads);
+  }
+}
+
+void ChunkPartials::apply(KernelCtx& ctx, double seed) const {
+  for (size_t k = 0; k < ops_.size(); ++k) {
+    double* adj = ctx.in_adj[k].data;
+    if (adj == nullptr) continue;
+    const Operand& op = ops_[k];
+    const double* sum = op.sum.data();
+    for (int64_t j = op.begin; j < op.end; ++j) adj[j] += seed * sum[j];
+  }
+}
+
+}  // namespace stanli

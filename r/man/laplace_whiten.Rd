@@ -48,7 +48,10 @@ falling back to the dense Hessian with a warning if the check fails;
 A list with `model`, the whitened model, and `report`: counts of
   gradient evaluations by stage, `theta_hat`, the fill of the factor
   (`nnz_L`), the repaired eigenvalue count (`n_clipped`) and `rank`, and
-  timings. `perm` and `latent_index` are 1-based.
+  timings. `perm` and `latent_index` are 1-based. `L` is the factor: a
+  sparse `Matrix` when the Matrix package is installed, and otherwise a
+  list of its 0-based CSC arrays `p`, `i` and `x` with `dims`, a form that
+  [whiten()] also takes.
 }
 \description{
 Finds the Laplace-approximate marginal mode of the hyperparameters and
@@ -81,5 +84,5 @@ Run the whitened model with `metric = "unit_e"` and `adapt_metric = FALSE`
 marginal mode stops at `max_outer` (or `inner_iter`) without converging, the
 builder warns: raise `max_outer` (or `inner_iter`), or sample the whitened
 model with `metric = "diag_e"` and metric adaptation enabled
-(`adapt_metric = TRUE`, the default). Needs the Matrix package.
+(`adapt_metric = TRUE`, the default).
 }

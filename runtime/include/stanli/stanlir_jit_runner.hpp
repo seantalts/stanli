@@ -150,6 +150,8 @@ uint32_t jit_compile_after(const WorkEstimate& w, const JitPolicy& policy);
 // True when the runtime was built with a JIT: the crate (STANLI_HAS_JIT),
 // the C++ JIT (STANLI_HAS_CPP_JIT) or the wasm backend.
 bool jit_compiled_in() noexcept;
+// True when the runtime was built with the native C++ JIT (STANLI_HAS_CPP_JIT).
+bool cpp_jit_compiled_in() noexcept;
 // True when it was, and this process can map executable memory.
 bool jit_available() noexcept;
 // A value that differs between this process and any process forked from

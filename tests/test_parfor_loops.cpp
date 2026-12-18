@@ -97,29 +97,29 @@ void check_analysis() {
 
     // Below threshold by default -> NOT outlined.
     {
-      ParForScope off_override(0);
+      ChunkScope off_override(ChunkLayer::Loop, 0);
       expect_true("small loop below threshold not outlined",
                   pass_outline_parfor_loops(m, fn) == 0);
     }
-    // Disabled via ParForScope(-1) -> NOT outlined.
+    // Disabled via ChunkScope(Loop, -1) -> NOT outlined.
     {
-      ParForScope disable(-1);
-      expect_true("ParForScope(-1) disables outlining",
+      ChunkScope disable(ChunkLayer::Loop, -1);
+      expect_true("ChunkScope(Loop, -1) disables outlining",
                   pass_outline_parfor_loops(m, fn) == 0);
     }
-    // Forced via ParForScope(4) -> outlined into 4 chunks.
+    // Forced via ChunkScope(Loop, 4) -> outlined into 4 chunks.
     {
-      ParForScope force(4);
+      ChunkScope force(ChunkLayer::Loop, 4);
       std::vector<int64_t> chunks;
       const int n = pass_outline_parfor_loops(m, fn, &chunks);
-      expect_true("ParForScope(4) outlines small loop",
+      expect_true("ChunkScope(Loop, 4) outlines small loop",
                   n == 1 && chunks.size() == 1 && chunks[0] == 4);
     }
   }
 
   // (a2) Large kForBlock leaf SIMD loop (e.g. radon_pooled N=12573) must NOT
   // be auto-outlined by the heuristic (would strip kForBlock SIMD and regress
-  // single-thread speed by >7x), though ParForScope(4) still overrides it.
+  // single-thread speed by >7x), though ChunkScope(Loop, 4) still overrides it.
   {
     Module m;
     Builder b(m);
@@ -136,14 +136,15 @@ void check_analysis() {
     b.set_results({});
     m.or_op_law(first_for(m), kForBlock);
     {
-      ParForScope off_override(0);
+      ChunkScope off_override(ChunkLayer::Loop, 0);
       expect_true("large kForBlock loop not auto-outlined",
                   pass_outline_parfor_loops(m, fn) == 0);
     }
     {
-      ParForScope force(4);
-      expect_true("ParForScope(4) still outlines kForBlock loop when forced",
-                  pass_outline_parfor_loops(m, fn) == 1);
+      ChunkScope force(ChunkLayer::Loop, 4);
+      expect_true(
+          "ChunkScope(Loop, 4) still outlines kForBlock loop when forced",
+          pass_outline_parfor_loops(m, fn) == 1);
     }
   }
 
@@ -347,7 +348,7 @@ void check_bit_exact_parity(int n_captured) {
   // Un-outlined serial oracle.
   auto [oracle_m, oracle_fn] = build_module();
   {
-    ParForScope disable(-1);
+    ChunkScope disable(ChunkLayer::Loop, -1);
     expect_true("oracle not outlined",
                 pass_outline_parfor_loops(*oracle_m, oracle_fn) == 0);
   }
@@ -360,7 +361,7 @@ void check_bit_exact_parity(int n_captured) {
 
   // Outlined program.
   auto [m, fn] = build_module();
-  ParForScope force(8);
+  ChunkScope force(ChunkLayer::Loop, 8);
   const int outlined = pass_outline_parfor_loops(*m, fn);
   expect_true("check_bit_exact_parity(" + std::to_string(n_captured) +
                   "): outlined 1 loop",
@@ -376,7 +377,7 @@ void check_bit_exact_parity(int n_captured) {
 
   const std::vector<int> tpcs =
       thread_safe_build() ? std::vector<int>{1, 2, 4, 8} : std::vector<int>{1};
-  const int64_t team_before = parfor_dispatch_counts().team;
+  const int64_t team_before = dispatch_counts(ChunkLayer::Loop).team;
 
   for (int tpc : tpcs) {
     std::unique_ptr<ReduceExecutionContext> team;
@@ -423,7 +424,7 @@ void check_bit_exact_parity(int n_captured) {
 
   if (thread_safe_build()) {
     expect_true("parfor team dispatch actually fired",
-                parfor_dispatch_counts().team > team_before);
+                dispatch_counts(ChunkLayer::Loop).team > team_before);
   }
 }
 
@@ -476,7 +477,7 @@ void check_row_windows() {
 
   auto [oracle_m, oracle_fn] = build_module(false);
   {
-    ParForScope disable(-1);
+    ChunkScope disable(ChunkLayer::Loop, -1);
     expect_true("row windows: oracle not outlined",
                 pass_outline_parfor_loops(*oracle_m, oracle_fn) == 0);
   }
@@ -486,7 +487,7 @@ void check_row_windows() {
       oracle_runner.gradient(nullptr, x.data(), nullptr, oracle_grad.data());
 
   auto [m, fn] = build_module(false);
-  ParForScope force(8);
+  ChunkScope force(ChunkLayer::Loop, 8);
   expect_true("row windows: outlined", pass_outline_parfor_loops(*m, fn) == 1);
   const auto* spec =
       static_cast<const ParForSpec*>(m->sites.back().udata.get());
@@ -630,14 +631,14 @@ void check_packed_row_windows_and_index_errors() {
 
   auto compile_oracle = [&](Variant v) {
     auto [om, ofn] = build_module(v);
-    ParForScope disable(-1);
+    ChunkScope disable(ChunkLayer::Loop, -1);
     expect_true("packed windows: oracle not outlined",
                 pass_outline_parfor_loops(*om, ofn) == 0);
     return compile_high_module(om, ofn, ins);
   };
   auto compile_outlined = [&](Variant v) {
     auto [om, ofn] = build_module(v);
-    ParForScope force(8);
+    ChunkScope force(ChunkLayer::Loop, 8);
     expect_true("packed windows: outlined",
                 pass_outline_parfor_loops(*om, ofn) == 1);
     const auto* spec =
@@ -665,19 +666,19 @@ void check_packed_row_windows_and_index_errors() {
 
     std::vector<double> ref_grad;
     double ref_lp = 0.0;
-    ParForScope force(8);
+    ChunkScope force(ChunkLayer::Loop, 8);
     for (int tpc : tpcs) {
       std::unique_ptr<ReduceExecutionContext> team;
       if (tpc > 1) team = std::make_unique<ReduceExecutionContext>(tpc);
       StanLirRunner runner(prog);
-      const int64_t team_before = parfor_dispatch_counts().team;
+      const int64_t team_before = dispatch_counts(ChunkLayer::Loop).team;
       std::vector<double> grad((size_t)width, 0.0);
       const double lp =
           runner.gradient(team.get(), x.data(), nullptr, grad.data());
       const std::string tag = "packed windows: tpc=" + std::to_string(tpc);
       if (tpc > 1 && row_threads(tpc) > 1)
         expect_true(tag + " ran on the team (tiled merge)",
-                    parfor_dispatch_counts().team > team_before);
+                    dispatch_counts(ChunkLayer::Loop).team > team_before);
       expect_true(
           tag + " lp matches the un-outlined loop",
           std::fabs(lp - oracle_lp) <= 1e-12 * (1.0 + std::fabs(oracle_lp)));
@@ -725,17 +726,17 @@ void check_packed_row_windows_and_index_errors() {
     for (const auto& bind : spec.bindings) windows += bind.rows ? 1 : 0;
     expect_true("packed windows: " + name + " capture stays whole",
                 windows == 5);
-    ParForScope force(8);
+    ChunkScope force(ChunkLayer::Loop, 8);
     for (int tpc : tpcs) {
       std::unique_ptr<ReduceExecutionContext> team;
       if (tpc > 1) team = std::make_unique<ReduceExecutionContext>(tpc);
-      const int64_t team_before = parfor_dispatch_counts().team;
+      const int64_t team_before = dispatch_counts(ChunkLayer::Loop).team;
       const std::string got = error_of(prog, team.get());
       const std::string tag =
           "packed windows: " + name + " tpc=" + std::to_string(tpc);
       if (tpc > 1 && row_threads(tpc) > 1)
         expect_true(tag + " ran on the team",
-                    parfor_dispatch_counts().team > team_before);
+                    dispatch_counts(ChunkLayer::Loop).team > team_before);
       expect_true(tag + " throws the un-outlined error (" + got + ")",
                   got == expected);
     }
@@ -780,7 +781,7 @@ void check_deterministic_exceptions(bool fatal) {
   });
   b.set_results({});
 
-  ParForScope force(8);
+  ChunkScope force(ChunkLayer::Loop, 8);
   expect_true("exception test loop outlined",
               pass_outline_parfor_loops(*m, fn) == 1);
   auto prog = compile_high_module(m, fn, {LiveIn{"x", 1, true, true}});
@@ -879,7 +880,7 @@ void check_mcmc_byte_identical_draws() {
   });
   b.set_results({});
 
-  ParForScope force(8);
+  ChunkScope force(ChunkLayer::Loop, 8);
   expect_true("MCMC test loop outlined",
               pass_outline_parfor_loops(*m, fn) == 1);
   auto prog = compile_high_module(m, fn, {LiveIn{"theta", P, true, true}});
@@ -897,7 +898,7 @@ void check_mcmc_byte_identical_draws() {
   const std::vector<int> tpcs =
       thread_safe_build() ? std::vector<int>{1, 2, 4} : std::vector<int>{1};
   std::vector<std::vector<double>> ref_draws;
-  const int64_t team_before = parfor_dispatch_counts().team;
+  const int64_t team_before = dispatch_counts(ChunkLayer::Loop).team;
 
   for (int tpc : tpcs) {
     Executor ex(mp);
@@ -926,7 +927,7 @@ void check_mcmc_byte_identical_draws() {
 
   if (thread_safe_build()) {
     expect_true("MCMC parfor team dispatch fired",
-                parfor_dispatch_counts().team > team_before);
+                dispatch_counts(ChunkLayer::Loop).team > team_before);
   }
 }
 
@@ -965,7 +966,7 @@ void check_non_unit_seed_and_if_branch() {
   };
 
   auto [m, fn] = build_if_loop();
-  ParForScope force(4);
+  ChunkScope force(ChunkLayer::Loop, 4);
   expect_true("If-nested For outlined", pass_outline_parfor_loops(*m, fn) == 1);
 
   // Compile non-joint Fwd/Bwd so we can invoke forward() + reverse(seed=2.5).
@@ -1035,7 +1036,7 @@ void check_zero_and_mixed_packed_captures() {
                });
     b.set_results({});
 
-    ParForScope force(4);
+    ChunkScope force(ChunkLayer::Loop, 4);
     expect_true("zero-capture loop outlined",
                 pass_outline_parfor_loops(*m, fn) == 1);
     auto prog = compile_high_module(m, fn, {LiveIn{"x", 1, true, true}});
@@ -1104,7 +1105,7 @@ void check_zero_and_mixed_packed_captures() {
     const double olp = orun.gradient(nullptr, x.data(), nullptr, ograd.data());
 
     auto [m, fn] = build_mixed();
-    ParForScope force(4);
+    ChunkScope force(ChunkLayer::Loop, 4);
     expect_true("mixed I32+F64 packed loop outlined",
                 pass_outline_parfor_loops(*m, fn) == 1);
     auto prog = compile_high_module(m, fn, ins);
@@ -1167,7 +1168,7 @@ void check_concurrent_clones() {
              });
   b.set_results({});
 
-  ParForScope force(8);
+  ChunkScope force(ChunkLayer::Loop, 8);
   expect_true("concurrent clones loop outlined",
               pass_outline_parfor_loops(*m, fn) == 1);
   auto prog = compile_high_module(m, fn, {LiveIn{"theta", P, true, true}});
@@ -1432,7 +1433,7 @@ void check_scratch_inner_loops_and_branches() {
     expect_true("scratch carried across trips refused", !a.safe);
     expect_true("scratch carried across trips: reason names carried values",
                 a.reason.find("loop-carried") != std::string::npos);
-    ParForScope force(8);
+    ChunkScope force(ChunkLayer::Loop, 8);
     expect_true("scratch carried across trips not outlined",
                 pass_outline_parfor_loops(*m, fn) == 0);
   }
@@ -1445,7 +1446,7 @@ void check_scratch_inner_loops_and_branches() {
     expect_true("per-trip scratch, inner loops and branch targets accepted: " +
                     a.reason,
                 a.safe && a.trip_count == N);
-    ParForScope disable(-1);
+    ChunkScope disable(ChunkLayer::Loop, -1);
     expect_true("scratch oracle not outlined",
                 pass_outline_parfor_loops(*oracle_m, oracle_fn) == 0);
   }
@@ -1457,7 +1458,7 @@ void check_scratch_inner_loops_and_branches() {
       oracle.gradient(nullptr, x.data(), nullptr, oracle_grad.data());
 
   auto [m, fn] = build_scratch_branch_loop(N, false);
-  ParForScope force(8);
+  ChunkScope force(ChunkLayer::Loop, 8);
   expect_true("per-trip scratch loop outlined",
               pass_outline_parfor_loops(*m, fn) == 1);
   auto prog = compile_high_module(m, fn, {LiveIn{"theta", 3, true, true}});
@@ -1730,7 +1731,7 @@ std::shared_ptr<StanLirProgram> gate_program() {
                return std::vector<ValueId>{};
              });
   b.set_results({});
-  ParForScope force(8);
+  ChunkScope force(ChunkLayer::Loop, 8);
   expect_true("gate program outlined", pass_outline_parfor_loops(*m, fn) == 1);
   return compile_high_module(m, fn, {LiveIn{"theta", 2, true, true}});
 }
@@ -1742,9 +1743,9 @@ void check_auto_measured_gate() {
   std::vector<double> ref_grad(2, 0.0);
   const double ref_lp =
       ref_runner.gradient(nullptr, x.data(), nullptr, ref_grad.data());
-  // The dispatch rule reads ParForScope at run time too: keep it for the
+  // The dispatch rule reads ChunkScope (Loop) at run time too: keep it for the
   // static work check, as a forced-outlining test needs.
-  ParForScope force(8);
+  ChunkScope force(ChunkLayer::Loop, 8);
   const auto run = [&](ReduceExecutionContext* ctx, int evals,
                        const std::string& label) {
     StanLirRunner runner(prog);
@@ -1773,9 +1774,9 @@ void check_auto_measured_gate() {
   {
     ParForCostScope short_loop(1000.0);
     ReduceExecutionContext spare(4, ReduceExecutionContext::ParForOnly{});
-    const ParForDispatchCounts before = parfor_dispatch_counts();
+    const DispatchCounts before = dispatch_counts(ChunkLayer::Loop);
     run(&spare, 6, "auto short loop");
-    const ParForDispatchCounts after = parfor_dispatch_counts();
+    const DispatchCounts after = dispatch_counts(ChunkLayer::Loop);
     expect_true("auto short loop: timed exactly kParForAutoProbes runs",
                 after.auto_probe - before.auto_probe == probes);
     expect_true(
@@ -1794,9 +1795,9 @@ void check_auto_measured_gate() {
   {
     ParForCostScope long_loop(1e6);
     ReduceExecutionContext spare(4, ReduceExecutionContext::ParForOnly{});
-    const ParForDispatchCounts before = parfor_dispatch_counts();
+    const DispatchCounts before = dispatch_counts(ChunkLayer::Loop);
     run(&spare, 6, "auto long loop");
-    const ParForDispatchCounts after = parfor_dispatch_counts();
+    const DispatchCounts after = dispatch_counts(ChunkLayer::Loop);
     const bool can_thread = threads && row_threads(4) > 1;
     expect_true("auto long loop: timed exactly kParForAutoProbes runs",
                 after.auto_probe - before.auto_probe == probes);
@@ -1821,7 +1822,7 @@ void check_auto_measured_gate() {
                   bits_equal(lp, ref_lp) && bits_equal(g[0], ref_grad[0]) &&
                       bits_equal(g[1], ref_grad[1]));
     };
-    const ParForDispatchCounts before = parfor_dispatch_counts();
+    const DispatchCounts before = dispatch_counts(ChunkLayer::Loop);
     {
       ParForCostScope long_loop(1e6);
       auto first = std::make_unique<ReduceExecutionContext>(
@@ -1834,7 +1835,7 @@ void check_auto_measured_gate() {
           4, ReduceExecutionContext::ParForOnly{});
       for (int e = 0; e < 4; ++e) grad(second.get());
     }
-    const ParForDispatchCounts after = parfor_dispatch_counts();
+    const DispatchCounts after = dispatch_counts(ChunkLayer::Loop);
     expect_true("auto context reset: each context timed the loop",
                 after.auto_probe - before.auto_probe == 2 * kParForAutoProbes);
     expect_true("auto context reset: the second context declined",
@@ -1854,12 +1855,12 @@ void check_auto_measured_gate() {
                       bits_equal(g[1], ref_grad[1]));
     };
     const bool can_thread = row_threads(4) > 1;
-    const ParForDispatchCounts before = parfor_dispatch_counts();
+    const DispatchCounts before = dispatch_counts(ChunkLayer::Loop);
     {
       ParForCostScope interpreted_long(1e6, /*native=*/false);
       for (int e = 0; e < kParForAutoMaxProbes + 2; ++e) grad();
     }
-    const ParForDispatchCounts mid = parfor_dispatch_counts();
+    const DispatchCounts mid = dispatch_counts(ChunkLayer::Loop);
     expect_true("auto native recheck: kParForAutoMaxProbes interpreted runs",
                 mid.auto_probe - before.auto_probe == kParForAutoMaxProbes);
     expect_true("auto native recheck: then the team",
@@ -1869,7 +1870,7 @@ void check_auto_measured_gate() {
       ParForCostScope native_short(1000.0, /*native=*/true);
       for (int e = 0; e < 5; ++e) grad();
     }
-    const ParForDispatchCounts after = parfor_dispatch_counts();
+    const DispatchCounts after = dispatch_counts(ChunkLayer::Loop);
     expect_true("auto native recheck: generated code timed again",
                 after.auto_probe - mid.auto_probe == kParForAutoProbes);
     expect_true(
@@ -1889,17 +1890,17 @@ void check_auto_measured_gate() {
   if (thread_safe_build() && row_threads(2) > 1) {
     ParForCostScope short_loop(1000.0);
     ReduceExecutionContext team(2);
-    const ParForDispatchCounts before = parfor_dispatch_counts();
+    const DispatchCounts before = dispatch_counts(ChunkLayer::Loop);
     run(&team, 3, "explicit team");
-    const ParForDispatchCounts after = parfor_dispatch_counts();
+    const DispatchCounts after = dispatch_counts(ChunkLayer::Loop);
     expect_true("explicit team: every gradient dispatched",
                 after.team - before.team == 3 + 1 &&
                     after.auto_probe == before.auto_probe);
   }
 }
 
-// A loop under kParForMinWorkNs is not outlined, so auto gives it nothing:
-// no OP_PAR_FOR runs at all.
+// A loop under kLoopChunkCost.split_min_ns is not outlined, so auto gives it
+// nothing: no OP_PAR_FOR runs at all.
 void check_tiny_loop_stays_serial() {
   auto m = std::make_shared<Module>();
   m->data_pool = {0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8};
@@ -1916,19 +1917,19 @@ void check_tiny_loop_stays_serial() {
              });
   b.set_results({});
   const ParForAnalysis a = analyze_parfor_loop(*m, fn, first_top_for(*m, fn));
-  expect_true("tiny loop: safe but far below kParForMinWorkNs",
-              a.safe && a.work_ns < kParForMinWorkNs);
-  ParForScope defaults(0);
+  expect_true("tiny loop: safe but far below kLoopChunkCost.split_min_ns",
+              a.safe && a.work_ns < kLoopChunkCost.split_min_ns);
+  ChunkScope defaults(ChunkLayer::Loop, 0);
   expect_true("tiny loop not outlined by default",
               pass_outline_parfor_loops(*m, fn) == 0);
   auto prog = compile_high_module(m, fn, {LiveIn{"mu", 1, true, true}});
   ReduceExecutionContext spare(4, ReduceExecutionContext::ParForOnly{});
   StanLirRunner runner(prog);
-  const ParForDispatchCounts before = parfor_dispatch_counts();
+  const DispatchCounts before = dispatch_counts(ChunkLayer::Loop);
   const double x = 0.25;
   double g = 0.0;
   runner.gradient(&spare, &x, nullptr, &g);
-  const ParForDispatchCounts after = parfor_dispatch_counts();
+  const DispatchCounts after = dispatch_counts(ChunkLayer::Loop);
   expect_true("tiny loop: no OP_PAR_FOR ran",
               after.team == before.team && after.serial == before.serial);
   expect_true("tiny loop: no team started", !spare.team_started());
@@ -1946,8 +1947,8 @@ void check_auto_multichain_draws() {
   cfg.chain_id = 1;
   cfg.warmup = 20;
   cfg.samples = 20;
-  ParForScope force(8);
-  const auto sample = [&](bool spare_cores, ParForDispatchCounts* delta) {
+  ChunkScope force(ChunkLayer::Loop, 8);
+  const auto sample = [&](bool spare_cores, DispatchCounts* delta) {
     Executor base(mp);
     auto clones = clone_executors(base, 1);
     std::vector<Executor*> execs{&base, clones[0].get()};
@@ -1958,16 +1959,16 @@ void check_auto_multichain_draws() {
             2, ReduceExecutionContext::ParForOnly{}));
         e->set_reduce_context(contexts.back().get());
       }
-    const ParForDispatchCounts before = parfor_dispatch_counts();
+    const DispatchCounts before = dispatch_counts(ChunkLayer::Loop);
     auto res = run_nuts_chains(execs, cfg, 2);
-    const ParForDispatchCounts after = parfor_dispatch_counts();
+    const DispatchCounts after = dispatch_counts(ChunkLayer::Loop);
     *delta = {after.team - before.team, after.serial - before.serial,
               after.auto_probe - before.auto_probe,
               after.auto_declined - before.auto_declined};
     for (Executor* e : execs) e->set_reduce_context(nullptr);
     return res;
   };
-  ParForDispatchCounts serial_delta, auto_delta;
+  DispatchCounts serial_delta, auto_delta;
   const auto serial = sample(false, &serial_delta);
   ParForCostScope long_loop(1e6);
   const auto spare = sample(true, &auto_delta);
@@ -2028,14 +2029,14 @@ std::shared_ptr<StanLirProgram> blas_loop_program() {
                return std::vector<ValueId>{};
              });
   b.set_results({});
-  ParForScope force(8);
+  ChunkScope force(ChunkLayer::Loop, 8);
   expect_true("blas loop outlined", pass_outline_parfor_loops(*m, fn) == 1);
   return compile_high_module(m, fn, {LiveIn{"theta", K * K, true, true}});
 }
 
 void check_blas_chunks_same_policy() {
   auto prog = blas_loop_program();
-  ParForScope force(8);
+  ChunkScope force(ChunkLayer::Loop, 8);
   std::vector<double> x(32 * 32);
   for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(double(i) * 0.37);
   const ParallelBlasScope parallel_blas(true);

@@ -60,8 +60,10 @@ bool same(const Loc& a, int ca, const Loc& b, int cb) {
 // Performs the moves as if all sources were read first. at_call: the
 // second scratch register may be an argument register, so memory to
 // memory moves use the first (they all happen before any cycle is
-// broken, because their destinations are never sources there).
-void pmove(Emitter& em, std::vector<Mv> mv, bool at_call) {
+// broken, because their destinations are never sources there). Returns
+// the number of moves that it asks the emitter for.
+int pmove(Emitter& em, std::vector<Mv> mv, bool at_call) {
+  int n = 0;
   size_t w = 0;
   for (const Mv& m : mv)
     if (m.d.kind != Loc::None && !same(m.d, m.cls, m.s, m.cls)) mv[w++] = m;
@@ -71,8 +73,10 @@ void pmove(Emitter& em, std::vector<Mv> mv, bool at_call) {
       const Loc t = Loc::r(em.scratch(m.cls, at_call ? 0 : 1));
       em.move(t, m.s, m.cls, m.bytes);
       em.move(m.d, t, m.cls, m.bytes);
+      n += 2;
     } else {
       em.move(m.d, m.s, m.cls, m.bytes);
+      ++n;
     }
   };
   while (!mv.empty()) {
@@ -101,9 +105,11 @@ void pmove(Emitter& em, std::vector<Mv> mv, bool at_call) {
       }
     const Loc t = Loc::r(em.scratch(cls, 0));
     em.move(t, m.d, cls, bytes);
+    ++n;
     for (Mv& o : mv)
       if (same(o.s, o.cls, m.d, m.cls)) o.s = t;
   }
+  return n;
 }
 
 // --- legalization
@@ -333,6 +339,7 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
     if (err) *err = "no helper functions for this calling convention";
     return false;
   }
+  if (opt.passes.exits) close_loops(fn);
   double t2 = times ? now_us() : 0;
 
   const RegInfo ri = reg_info(t);
@@ -426,6 +433,16 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
       else
         em->branch(v, t, l);
     };
+    // The moves on control-flow edges (Code::edge_moves), each weighted
+    // by how often its edge runs: no more often than either end.
+    int n_edge = 0;
+    double edge_cost = 0;
+    auto edge_pmove = [&](uint32_t from, uint32_t to,
+                          const std::vector<Mv>& mv) {
+      const int n = pmove(*em, mv, false);
+      n_edge += n;
+      edge_cost += n * std::min(al.freq[from], al.freq[to]);
+    };
     // TrapIf exits: one stub per exit code, after the last block.
     std::vector<std::pair<int32_t, int>> traps;
     // Writes v's save slot where v is defined (Allocation::save_at_def).
@@ -502,7 +519,7 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
           case Op::Br: {
             Function::Edge e[2];
             fn.succs(in, e);
-            pmove(*em, edge_moves(e[0]), false);
+            edge_pmove(b, e[0].block, edge_moves(e[0]));
             if (e[0].block != next) em->jump(lab[e[0].block]);
             break;
           }
@@ -519,19 +536,19 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
               }
             } else if (m0.empty()) {
               branch(in.a, true, lab[e[0].block]);
-              pmove(*em, m1, false);
+              edge_pmove(b, e[1].block, m1);
               if (e[1].block != next) em->jump(lab[e[1].block]);
             } else if (m1.empty()) {
               branch(in.a, false, lab[e[1].block]);
-              pmove(*em, m0, false);
+              edge_pmove(b, e[0].block, m0);
               if (e[0].block != next) em->jump(lab[e[0].block]);
             } else {
               const int lf = em->label();
               branch(in.a, false, lf);
-              pmove(*em, m0, false);
+              edge_pmove(b, e[0].block, m0);
               em->jump(lab[e[0].block]);
               em->bind(lf);
-              pmove(*em, m1, false);
+              edge_pmove(b, e[1].block, m1);
               if (e[1].block != next) em->jump(lab[e[1].block]);
             }
             break;
@@ -574,6 +591,8 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
     out.spills = al.nspilled;
     out.call_cost = al.call_cost;
     out.spill_cost = al.spill_cost;
+    out.edge_moves = n_edge;
+    out.edge_cost = edge_cost;
     if (em->finish(out, err)) break;
     if (far || !em->needs_far_branches()) return false;
     if (err) err->clear();

@@ -39,19 +39,123 @@ void check_partition(const RowPlan& p, const std::string& what) {
   }
 }
 
+// The shared ChunkPlan (parallel_chunk.hpp) against the three partitions
+// that it replaced, written out as they were: row kernels' RowPlan (aligned
+// floor(rows * c / chunks)), reduce_sum's ParForPartition (n * p / chunks)
+// and OP_PAR_FOR's overflow-safe ParForSpec::partition_point over [lo, hi].
+// Every boundary must match, so that the chunks and every bit of a chunked
+// result stay as they were.
+void check_shared_partition() {
+  const auto old_row_begin = [](int64_t rows, int64_t chunks, int64_t align,
+                                int64_t c) -> int64_t {
+    return c <= 0 ? 0 : (rows * c / chunks) / align * align;
+  };
+  const auto old_row_end = [&](int64_t rows, int64_t chunks, int64_t align,
+                               int64_t c) -> int64_t {
+    return c + 1 >= chunks ? rows : old_row_begin(rows, chunks, align, c + 1);
+  };
+  const auto old_point = [](int64_t total, int64_t chunks,
+                            int64_t c) -> int64_t {
+    const int64_t q = total / chunks;
+    const uint64_t r = (uint64_t)(total % chunks);
+    return q * c + (int64_t)((r * (uint64_t)c) / (uint64_t)chunks);
+  };
+  const auto old_longest = [](int64_t total, int64_t chunks) -> int64_t {
+    return total / chunks + (total % chunks != 0 ? 1 : 0);
+  };
+  int64_t mismatches = 0, cases = 0;
+  const int64_t sizes[] = {0,    1,      2,       3,        7,
+                           31,   32,     33,      97,       1000,
+                           4096, 123457, 1 << 20, 10000019, (int64_t)1 << 31};
+  for (const int64_t n : sizes)
+    for (int64_t chunks = 1; chunks <= 40; ++chunks)
+      for (const int64_t align : {1, 2, 3, 8, 16}) {
+        ++cases;
+        const ChunkPlan p{n, chunks, align};
+        for (int64_t c = 0; c < chunks; ++c) {
+          if (p.begin(c) != old_row_begin(n, chunks, align, c) ||
+              p.end(c) != old_row_end(n, chunks, align, c))
+            ++mismatches;
+          if (align != 1) continue;
+          // ParForPartition: begin n * c / chunks, end n * (c + 1) / chunks.
+          const ir::ParForPartition q{n, chunks};
+          if (q.begin(c) != n * c / chunks || q.end(c) != n * (c + 1) / chunks)
+            ++mismatches;
+          // ParForSpec over trips [lo, lo + n - 1].
+          if (p.begin(c) != old_point(n, chunks, c) ||
+              p.end(c) != old_point(n, chunks, c + 1))
+            ++mismatches;
+        }
+        if (align == 1 && p.longest() != old_longest(n, chunks)) ++mismatches;
+      }
+  expect_true("shared partition: " + std::to_string(cases) +
+                  " plans match the old formulas",
+              mismatches == 0);
+  // reduce_sum's parfor_partition still returns ChunkPlans with align 1.
+  const ir::ParForPartition big = ir::parfor_partition(1000000, 10);
+  expect_true("parfor_partition: chunk length cap",
+              big.chunks == 245 && big.align == 1 && big.end(244) == 1000000 &&
+                  big.end(0) - big.begin(0) <= ir::kParForMaxChunkLen);
+}
+
+// The cost rules (ChunkCost) give the chunk counts that each layer had.
+void check_chunk_cost() {
+  expect_true("row cost: below split min",
+              kRowChunkCost.chunks(99999, 32) == 1);
+  expect_true("row cost: 450 us -> 22",
+              kRowChunkCost.chunks(450000, 1000) == 22);
+  expect_true("row cost: capped by kParallelMaxChunks",
+              kRowChunkCost.chunks(1e9, 1 << 20) == kParallelMaxChunks);
+  expect_true("row cost: capped by cap", kRowChunkCost.chunks(1e9, 3) == 3);
+  expect_true("row cost: cap 0", kRowChunkCost.chunks(1e9, 0) == 0);
+  expect_true("row cost: infinite work",
+              kRowChunkCost.chunks(INFINITY, 1000) == kParallelMaxChunks);
+  expect_true("row cost: NaN work", kRowChunkCost.chunks(NAN, 1000) == 1);
+  expect_true("loop cost: below split min",
+              kLoopChunkCost.chunks(199999, 32) == 1);
+  expect_true("loop cost: 300 us -> 10",
+              kLoopChunkCost.chunks(300000, 1000) == 10);
+}
+
+// ChunkScope overrides one layer only, nests, and restores.
+void check_chunk_scope() {
+  expect_true("scope: none", forced_chunks(ChunkLayer::Row) == 0 &&
+                                 forced_chunks(ChunkLayer::Loop) == 0);
+  {
+    ChunkScope loop(ChunkLayer::Loop, -1);
+    expect_true("scope: loop only", forced_chunks(ChunkLayer::Loop) == -1 &&
+                                        forced_chunks(ChunkLayer::Row) == 0);
+    expect_true("scope: loop scope leaves rows alone",
+                row_plan(97, 1.0, 8).chunks == 1);
+    {
+      ChunkScope row(ChunkLayer::Row, 3);
+      expect_true("scope: nested", forced_chunks(ChunkLayer::Row) == 3 &&
+                                       forced_chunks(ChunkLayer::Loop) == -1);
+    }
+    expect_true("scope: inner restored", forced_chunks(ChunkLayer::Row) == 0);
+    // A negative count means nothing to row kernels.
+    ChunkScope row(ChunkLayer::Row, -2);
+    expect_true("scope: negative row count is the rule",
+                row_plan(97, 1.0, 8).chunks == 1);
+  }
+  expect_true("scope: restored", forced_chunks(ChunkLayer::Row) == 0 &&
+                                     forced_chunks(ChunkLayer::Loop) == 0);
+}
+
 void check_plan() {
   // Below the threshold: one chunk.
   expect_true("small: one chunk", row_plan(1000, 4.5, 8).chunks == 1);
   expect_true("just under: one chunk",
               row_plan(22222, 4.5, 8).chunks == 1);  // 99999 ns
   expect_true("empty: one chunk", row_plan(0, 4.5, 8).chunks == 1);
-  // About kRowChunkNs per chunk: 1e5 rows at 4.5 ns is 450 us, 22 chunks.
+  // About kRowChunkCost.chunk_ns per chunk: 1e5 rows at 4.5 ns is 450 us, 22
+  // chunks.
   const RowPlan p = row_plan(100000, 4.5, 8);
   expect_true("1e5 rows: 22 chunks", p.chunks == 22);
   check_partition(p, "1e5 rows");
-  // At most kRowMaxChunks.
+  // At most kParallelMaxChunks.
   expect_true("1e7 rows: capped",
-              row_plan(10000000, 4.5, 256).chunks == kRowMaxChunks);
+              row_plan(10000000, 4.5, 256).chunks == kParallelMaxChunks);
   check_partition(row_plan(10000000, 4.5, 256), "1e7 rows");
   // Every chunk keeps at least `align` rows.
   const RowPlan tight = row_plan(64, 1e5, 16);
@@ -60,15 +164,15 @@ void check_plan() {
   // The same inputs give the same plan, on any thread.
   expect_true("repeatable", row_plan(123457, 3.3, 8).chunks ==
                                 row_plan(123457, 3.3, 8).chunks);
-  // A RowSplitScope forces the count for calls of at least 2 * align rows.
+  // A ChunkScope (Row) forces the count for calls of at least 2 * align rows.
   {
-    RowSplitScope force(5);
+    ChunkScope force(ChunkLayer::Row, 5);
     const RowPlan f = row_plan(97, 1.0, 8);
     expect_true("forced: 5 chunks", f.chunks == 5);
     check_partition(f, "forced");
     expect_true("forced, too short: one chunk",
                 row_plan(15, 1.0, 8).chunks == 1);
-    RowSplitScope inner(0);
+    ChunkScope inner(ChunkLayer::Row, 0);
     expect_true("nested scope 0: rule again", row_plan(97, 1.0, 8).chunks == 1);
   }
   expect_true("scope restored", row_plan(97, 1.0, 8).chunks == 1);
@@ -76,7 +180,7 @@ void check_plan() {
 
 void check_for() {
   KernelCtx ctx;
-  RowSplitScope force(6);
+  ChunkScope force(ChunkLayer::Row, 6);
   const RowPlan p = row_plan(600, 1.0, 1);
   std::vector<int> runs((size_t)p.chunks, 0);
   auto count = [&](int64_t c) { ++runs[(size_t)c]; };
@@ -143,21 +247,21 @@ void check_team() {
   const RowPlan p = row_plan(1000000, 10.0, 8);  // 10 ms of work
   std::vector<std::atomic<int>> runs((size_t)p.chunks);
   auto count = [&](int64_t c) { runs[(size_t)c].fetch_add(1); };
-  const RowDispatchCounts before = row_dispatch_counts();
+  const DispatchCounts before = dispatch_counts(ChunkLayer::Row);
   row_for(ctx, p, count);
   bool once = true;
   for (auto& r : runs) once = once && r.load() == 1;
   expect_true("row_for on a team runs every chunk once", once);
   if (performance_cores() >= 2)
     expect_true("row_for dispatched to the team",
-                row_dispatch_counts().team == before.team + 1);
+                dispatch_counts(ChunkLayer::Row).team == before.team + 1);
   // Below kRowDispatchMinNs it stays on this thread.
-  RowSplitScope force(4);
+  ChunkScope force(ChunkLayer::Row, 4);
   const RowPlan small = row_plan(1000, 1.0, 8);
   auto none = [&](int64_t) {};
   row_for(ctx, small, none);
   expect_true("a small call stays serial",
-              row_dispatch_counts().serial >= before.serial + 1);
+              dispatch_counts(ChunkLayer::Row).serial >= before.serial + 1);
 }
 
 // Many short runs back to back, each with more chunks than the one before
@@ -474,23 +578,30 @@ void check_reduce_rows() {
       k->backward(c);
       return out;
     };
-    std::vector<double> a0, a4;
+    std::vector<double> a0;
     const std::vector<double> one = run(nullptr, &a0);
     if (!thread_safe_build()) return;
-    ReduceExecutionContext team(4);
-    const int64_t before = row_dispatch_counts().team;
-    const std::vector<double> four = run(&team, &a4);
-    expect_true("OP_REDUCE_ROWS: same values with a team" + tag, one == four);
-    expect_true("OP_REDUCE_ROWS: same adjoints with a team" + tag, a0 == a4);
-    if (performance_cores() >= 2)
-      expect_true("OP_REDUCE_ROWS ran on the team" + tag,
-                  row_dispatch_counts().team >= before + 2);
+    for (const int threads : {2, 4}) {
+      ReduceExecutionContext team(threads);
+      const int64_t before = dispatch_counts(ChunkLayer::Row).team;
+      std::vector<double> a;
+      const std::vector<double> got = run(&team, &a);
+      const std::string on = " with a team of " + std::to_string(threads) + tag;
+      expect_true("OP_REDUCE_ROWS: same values" + on, one == got);
+      expect_true("OP_REDUCE_ROWS: same adjoints" + on, a0 == a);
+      if (row_threads(threads) > 1)
+        expect_true("OP_REDUCE_ROWS ran on the team" + on,
+                    dispatch_counts(ChunkLayer::Row).team >= before + 2);
+    }
   }
 }
 
 }  // namespace
 
 int main() {
+  check_shared_partition();
+  check_chunk_cost();
+  check_chunk_scope();
   check_plan();
   check_for();
   check_team();

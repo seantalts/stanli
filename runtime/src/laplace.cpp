@@ -920,6 +920,13 @@ Eigenpairs bad_eigenpairs(const Sparse& q, double floor, int64_t n_negative) {
                            "use the \"abs_dense\" repair");
 }
 
+int pathfinder_start_draws(int64_t n) {
+  if (n <= 0) return 1000;
+  const int64_t draws =
+      std::max<int64_t>(1000, std::min({20 * n, int64_t{20000}, 25000000 / n}));
+  return (int)draws;
+}
+
 Result whiten(Gradient& grad, const HessianFn& hessian, const VectorXd& q_start,
               const std::vector<int>& latent, const Options& o) {
   const int n = (int)q_start.size();

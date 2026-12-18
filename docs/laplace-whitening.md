@@ -80,7 +80,7 @@ on `transformed parameters` and `generated quantities` have no effect.
 
 ## Sampling, Laplace approximation, and BridgeStan
 
-Python (requires `numpy` and `scipy`):
+Python (requires `numpy`; `scipy` is optional and only used to wrap `report.L` as a `csc_matrix`):
 
 ```python
 model = stanli.Model(stan_file="model.stan", data="data.json")
@@ -97,7 +97,7 @@ lap = model.laplace(draws=1000, seed=1)
 bs_model = whitened.bridgestan_model()
 ```
 
-R (requires the `Matrix` package):
+R (`Matrix` is optional and only used to wrap `report$L` as a `dgCMatrix`):
 
 ```r
 m <- stanli_model(file = "model.stan", data = data)

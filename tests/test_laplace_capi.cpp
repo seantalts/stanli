@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <random>
 #include <sstream>
@@ -457,11 +458,23 @@ void test_pathfinder_mean() {
   expect_true("pathfinder_mean rejects null mean_out when n > 0",
               rc != 0 && err[0] != '\0' && interrupted == 0);
 
+  // num_draws == 0 picks the default count, which for n = 15 is 1000: the
+  // same mean, bit for bit, as asking for 1000 draws.
+  expect_true("this model's default draw count is the 1000 used above",
+              n == 15 && stanli_pathfinder_start_draws(n) == 1000);
+  expect_true("stanli_pathfinder_start_draws(63) == 1260",
+              stanli_pathfinder_start_draws(63) == 1260);
+  std::vector<double> auto_mean(n, 0.0);
   err[0] = '\0';
-  rc = stanli_pathfinder_mean_with_poll(m, 1u, 1, 0, mean.data(), nullptr,
+  rc = stanli_pathfinder_mean_with_poll(m, 1u, 1, 0, auto_mean.data(), nullptr,
                                         nullptr, &interrupted, err, sizeof err);
-  expect_true("pathfinder_mean rejects num_draws == 0",
-              rc != 0 && err[0] != '\0');
+  expect_true(std::string("pathfinder_mean num_draws == 0: ") + err,
+              rc == 0 && interrupted == 0);
+  expect_true("pathfinder_mean with num_draws == 0 equals num_draws == 1000",
+              std::equal(auto_mean.begin(), auto_mean.end(), mean.begin(),
+                         [](double a, double b) {
+                           return std::memcmp(&a, &b, sizeof a) == 0;
+                         }));
 
   err[0] = '\0';
   rc = stanli_pathfinder_mean_with_poll(m, 1u, 1, -5, mean.data(), nullptr,

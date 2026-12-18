@@ -19,6 +19,7 @@
 #include <limits>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1167,6 +1168,21 @@ void test_iteration_limit_warnings() {
   }
 }
 
+void test_pathfinder_start_draws() {
+  // max(1000, min(20 n, 20000, 25000000 / n)), checked at each boundary.
+  const std::vector<std::pair<int64_t, int>> cases = {
+      {-3, 1000},     {0, 1000},     {1, 1000},     {49, 1000},
+      {50, 1000},     {51, 1020},    {999, 19980},  {1000, 20000},
+      {1250, 20000},  {1251, 19984}, {25000, 1000}, {25001, 1000},
+      {1000000, 1000}};
+  for (const auto& [n, want] : cases) {
+    const int got = stanli::laplace::pathfinder_start_draws(n);
+    expect_true("pathfinder_start_draws(" + std::to_string(n) + ") = " +
+                    std::to_string(got) + ", want " + std::to_string(want),
+                got == want);
+  }
+}
+
 void test_finite_draw_mean() {
   const double nan = std::numeric_limits<double>::quiet_NaN();
   const double inf = std::numeric_limits<double>::infinity();
@@ -1215,6 +1231,7 @@ int main() {
   test_probe_pattern_catches_eval_error_and_qhat_reprobe();
   test_iteration_limit_warnings();
   test_finite_draw_mean();
+  test_pathfinder_start_draws();
   test_sparse_hessian_matches_the_exact_one();
   test_probe_finds_the_exact_pattern();
   test_probe_gradients_do_not_grow_with_groups();
