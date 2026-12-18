@@ -5355,38 +5355,38 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
 
   VM_CASE(VAdd)
   if (ins.flags & 4u)
-    vm_vadd_alias(vals + ins.a, vals + ins.b, vals + ins.c, ins.d,
-                  ins.flags & 3u);
+    vm_vbin_alias<BinaryOp::Add>(vals + ins.a, vals + ins.b, vals + ins.c,
+                                 ins.d, ins.flags & 3u);
   else
-    vm_vadd_disjoint(vals + ins.a, vals + ins.b, vals + ins.c, ins.d,
-                     ins.flags);
+    vm_vbin_disjoint<BinaryOp::Add>(vals + ins.a, vals + ins.b, vals + ins.c,
+                                    ins.d, ins.flags);
   VM_NEXT()
 
   VM_CASE(VSub)
   if (ins.flags & 4u)
-    vm_vsub_alias(vals + ins.a, vals + ins.b, vals + ins.c, ins.d,
-                  ins.flags & 3u);
+    vm_vbin_alias<BinaryOp::Sub>(vals + ins.a, vals + ins.b, vals + ins.c,
+                                 ins.d, ins.flags & 3u);
   else
-    vm_vsub_disjoint(vals + ins.a, vals + ins.b, vals + ins.c, ins.d,
-                     ins.flags);
+    vm_vbin_disjoint<BinaryOp::Sub>(vals + ins.a, vals + ins.b, vals + ins.c,
+                                    ins.d, ins.flags);
   VM_NEXT()
 
   VM_CASE(VMul)
   if (ins.flags & 4u)
-    vm_vmul_alias(vals + ins.a, vals + ins.b, vals + ins.c, ins.d,
-                  ins.flags & 3u);
+    vm_vbin_alias<BinaryOp::Mul>(vals + ins.a, vals + ins.b, vals + ins.c,
+                                 ins.d, ins.flags & 3u);
   else
-    vm_vmul_disjoint(vals + ins.a, vals + ins.b, vals + ins.c, ins.d,
-                     ins.flags);
+    vm_vbin_disjoint<BinaryOp::Mul>(vals + ins.a, vals + ins.b, vals + ins.c,
+                                    ins.d, ins.flags);
   VM_NEXT()
 
   VM_CASE(VDiv)
   if (ins.flags & 4u)
-    vm_vdiv_alias(vals + ins.a, vals + ins.b, vals + ins.c, ins.d,
-                  ins.flags & 3u);
+    vm_vbin_alias<BinaryOp::Div>(vals + ins.a, vals + ins.b, vals + ins.c,
+                                 ins.d, ins.flags & 3u);
   else
-    vm_vdiv_disjoint(vals + ins.a, vals + ins.b, vals + ins.c, ins.d,
-                     ins.flags);
+    vm_vbin_disjoint<BinaryOp::Div>(vals + ins.a, vals + ins.b, vals + ins.c,
+                                    ins.d, ins.flags);
   VM_NEXT()
 
   VM_CASE(VBinGen) {

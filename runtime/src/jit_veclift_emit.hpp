@@ -464,10 +464,6 @@ class Emitter {
   void scan_region(RegionId r, RegionInfo& ri,
                    std::unordered_set<uint32_t>& defined);
   // A loop: the keys that become header parameters.
-  struct LoopState {
-    std::vector<int64_t> keys;
-    mj::Block head;
-  };
   std::vector<int64_t> loop_keys(const std::vector<RegionId>& body,
                                  const std::vector<int64_t>& must);
   // The keys of the scalar Stan ints among loop-carried values `vs`, which

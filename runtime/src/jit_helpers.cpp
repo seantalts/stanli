@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <memory>
 #include <stdexcept>
+#include <type_traits>
 
 namespace stanli {
 namespace ir {
@@ -35,21 +36,66 @@ int32_t store_exception(IrFrame* f) noexcept {
 // happen in the same order.
 namespace {
 uint32_t off32(int64_t o) { return o < 0 ? kNone : (uint32_t)o; }
-}  // namespace
 
-int32_t h_adj_unary_v(IrFrame* f, const AdjRuleSlot* r) noexcept {
+// The unary and binary ops whose pullback helpers below are compiled for
+// the op (the others use the kAnyOp copy, which switches per element).
+// clang-format off
+#define STANLI_PB_UNARY_OPS(X)                                             \
+  X(Neg) X(Exp) X(Log) X(Log1p) X(Expm1) X(Sin) X(Cos) X(Tan) X(Sqrt)     \
+  X(Square) X(Fabs) X(Tanh) X(Sinh) X(Cosh) X(Atan) X(Asin) X(Acos)      \
+  X(Lgamma) X(Erf) X(Erfc) X(Inv) X(Log1m) X(Table) X(InvLogit) X(Logit) \
+  X(Digamma) X(Log1pExp)
+#define STANLI_PB_BINARY_OPS(X)                                           \
+  X(Div) X(Pow) X(Fmax) X(Fmin) X(Atan2) X(Hypot) X(LogSumExp)           \
+  X(LogDiffExp) X(MultiplyLog) X(Lbeta)
+// clang-format on
+
+// The helper H<OP> for the op `op`, or H<kAnyOp> for an op without one.
+template <typename H>
+const void* unary_helper(UnaryOp op) {
+  switch (op) {
+#define STANLI_U(X) \
+  case UnaryOp::X:  \
+    return H::template of<(int)UnaryOp::X>();
+    STANLI_PB_UNARY_OPS(STANLI_U)
+#undef STANLI_U
+    default:
+      return H::template of<vmvec::kAnyOp>();
+  }
+}
+template <typename H>
+const void* binary_helper(BinaryOp op) {
+  switch (op) {
+#define STANLI_B(X) \
+  case BinaryOp::X: \
+    return H::template of<(int)BinaryOp::X>();
+    STANLI_PB_BINARY_OPS(STANLI_B)
+#undef STANLI_B
+    default:
+      return H::template of<vmvec::kAnyOp>();
+  }
+}
+
+// vm_adj_unary_v and vm_adj_bin_gen, with the op fixed at compile time
+// unless OP is kAnyOp.
+template <int OP>
+int32_t h_adj_unary_of(IrFrame* f, const AdjRuleSlot* r) noexcept {
   try {
     const vmvec::VmUnaryVRule v{
         off32(r->ca),     off32(r->va), off32(r->vy), off32(r->vseed),
         (uint32_t)r->len, r->op_aux,    r->ow};
-    vmvec::vm_adj_unary_v(v, f->vals, f->adj);
+    if constexpr (OP == vmvec::kAnyOp)
+      vmvec::vm_adj_unary_v(v, f->vals, f->adj);
+    else
+      vmvec::adj_unary_v<OP>(v, f->vals, f->adj);
     return 0;
   } catch (...) {
     return store_exception(f);
   }
 }
 
-int32_t h_adj_bin_v(IrFrame* f, const AdjRuleSlot* r) noexcept {
+template <int OP>
+int32_t h_adj_bin_of(IrFrame* f, const AdjRuleSlot* r) noexcept {
   try {
     const vmvec::VmBinRule v{off32(r->ca),
                              off32(r->cb),
@@ -63,154 +109,37 @@ int32_t h_adj_bin_v(IrFrame* f, const AdjRuleSlot* r) noexcept {
                              r->sa,
                              r->sb,
                              r->ow};
-    vmvec::vm_adj_bin_gen(v, f->vals, f->adj);
+    if constexpr (OP == vmvec::kAnyOp)
+      vmvec::vm_adj_bin_gen(v, f->vals, f->adj);
+    else
+      vmvec::adj_bin_v<OP>(v, f->vals, f->adj);
     return 0;
   } catch (...) {
     return store_exception(f);
   }
 }
 
-// vm_adj_unary_v and the default loops of vm_adj_bin_gen with the op fixed
-// at compile time: the same pullback (the switches of unary_pullback and
-// binary_pullback call these templates), without the per-element dispatch.
-namespace {
-template <UnaryOp OP>
-int32_t h_adj_unary_of(IrFrame* f, const AdjRuleSlot* r) noexcept {
-  try {
-    double* const c = f->adj + r->ca;
-    const double* const xv = f->vals + r->va;
-    const double* const yv = f->vals + r->vy;
-    const double* const sv = f->vals + r->vseed;
-    const uint32_t uaux = r->op_aux >> 16;
-    const uint32_t len = (uint32_t)r->len;
-    if constexpr (OP == UnaryOp::Log1pExp) {
-      // The pullback is seed * inv_logit(x). block_inv_logit computes each
-      // lane with the same inv_logit_lane (and Stan Math's inv_logit past
-      // |x| > 700) that the scalar rule uses, so the bits match the VM.
-      double g[64];
-      for (uint32_t n0 = 0; n0 < len; n0 += 64) {
-        const uint32_t k = len - n0 < 64 ? len - n0 : 64;
-        block_math::block_inv_logit(xv + n0, g, (int)k);
-        if (r->ow) {
-          for (uint32_t i = 0; i < k; ++i) {
-            double acc = 0.0;
-            acc += sv[n0 + i] * g[i];
-            c[n0 + i] = acc;
-          }
-        } else {
-          for (uint32_t i = 0; i < k; ++i) c[n0 + i] += sv[n0 + i] * g[i];
-        }
-      }
-      return 0;
-    }
-    if (r->ow) {
-      for (uint32_t n = 0; n < len; ++n) {
-        double acc = 0.0;
-        unary_pullback_of<OP>(uaux, xv[n], yv[n], sv[n], acc);
-        c[n] = acc;
-      }
-    } else {
-      for (uint32_t n = 0; n < len; ++n)
-        unary_pullback_of<OP>(uaux, xv[n], yv[n], sv[n], c[n]);
-    }
-    return 0;
-  } catch (...) {
-    return store_exception(f);
+struct AdjUnaryV {
+  template <int OP>
+  static const void* of() {
+    return (const void*)&h_adj_unary_of<OP>;
   }
-}
-
-template <BinaryOp OP>
-int32_t h_adj_bin_of(IrFrame* f, const AdjRuleSlot* r) noexcept {
-  try {
-    double* const ca = r->ca >= 0 ? f->adj + r->ca : nullptr;
-    double* const cb = r->cb >= 0 ? f->adj + r->cb : nullptr;
-    const double* const av = f->vals + r->va;
-    const double* const bv = f->vals + r->vb;
-    const double* const yv = f->vals + r->vy;
-    const double* const sv = f->vals + r->vseed;
-    const uint32_t len = (uint32_t)r->len, sa = r->sa, sb = r->sb;
-    if (r->ow) {
-      for (uint32_t n = 0; n < len; ++n) {
-        const uint32_t ia = n * sa, ib = n * sb;
-        double ra = 0.0, rb = 0.0;
-        binary_pullback_of<OP>(r->law, av[ia], bv[ib], yv[n], sv[n], ra, rb);
-        if (ca) ca[ia] = ra;
-        if (cb) cb[ib] = rb;
-      }
-    } else {
-      double sink_a = 0.0, sink_b = 0.0;
-      for (uint32_t n = 0; n < len; ++n) {
-        const uint32_t ia = n * sa, ib = n * sb;
-        double& ra = ca ? ca[ia] : sink_a;
-        double& rb = cb ? cb[ib] : sink_b;
-        binary_pullback_of<OP>(r->law, av[ia], bv[ib], yv[n], sv[n], ra, rb);
-      }
-    }
-    return 0;
-  } catch (...) {
-    return store_exception(f);
+};
+struct AdjBinV {
+  template <int OP>
+  static const void* of() {
+    return (const void*)&h_adj_bin_of<OP>;
   }
-}
+};
 }  // namespace
 
 const void* adj_unary_v_fn(uint32_t op_aux) {
-#define STANLI_U(X) \
-  case UnaryOp::X:  \
-    return (const void*)&h_adj_unary_of<UnaryOp::X>
-  switch ((UnaryOp)(op_aux & 0xFFFFu)) {
-    STANLI_U(Neg);
-    STANLI_U(Exp);
-    STANLI_U(Log);
-    STANLI_U(Log1p);
-    STANLI_U(Expm1);
-    STANLI_U(Sin);
-    STANLI_U(Cos);
-    STANLI_U(Tan);
-    STANLI_U(Sqrt);
-    STANLI_U(Square);
-    STANLI_U(Fabs);
-    STANLI_U(Tanh);
-    STANLI_U(Sinh);
-    STANLI_U(Cosh);
-    STANLI_U(Atan);
-    STANLI_U(Asin);
-    STANLI_U(Acos);
-    STANLI_U(Lgamma);
-    STANLI_U(Erf);
-    STANLI_U(Erfc);
-    STANLI_U(Inv);
-    STANLI_U(Log1m);
-    STANLI_U(Table);
-    STANLI_U(InvLogit);
-    STANLI_U(Logit);
-    STANLI_U(Digamma);
-    STANLI_U(Log1pExp);
-    default:
-      return (const void*)&h_adj_unary_v;
-  }
-#undef STANLI_U
+  return unary_helper<AdjUnaryV>((UnaryOp)(op_aux & 0xFFFFu));
 }
 
+// Add, Sub and Mul have their own loops in vm_adj_bin_gen.
 const void* adj_bin_v_fn(uint32_t op) {
-#define STANLI_B(X) \
-  case BinaryOp::X: \
-    return (const void*)&h_adj_bin_of<BinaryOp::X>
-  switch ((BinaryOp)op) {
-    STANLI_B(Div);
-    STANLI_B(Pow);
-    STANLI_B(Fmax);
-    STANLI_B(Fmin);
-    STANLI_B(Atan2);
-    STANLI_B(Hypot);
-    STANLI_B(LogSumExp);
-    STANLI_B(LogDiffExp);
-    STANLI_B(MultiplyLog);
-    STANLI_B(Lbeta);
-    // Add, Sub and Mul have their own loops in vm_adj_bin_gen
-    default:
-      return (const void*)&h_adj_bin_v;
-  }
-#undef STANLI_B
+  return binary_helper<AdjBinV>((BinaryOp)op);
 }
 
 void h_adj_fma_v(IrFrame* f, const AdjRuleSlot* r) noexcept {
@@ -304,30 +233,25 @@ int32_t h_velem(IrFrame* f, const VElemSlot* s) noexcept {
       return 0;
     }
     const uint8_t st = (uint8_t)s->strides;
+    const auto vbin = [&](auto op) {
+      constexpr BinaryOp OP = decltype(op)::value;
+      if (s->alias)
+        vmvec::vm_vbin_alias<OP>(y, a, b, len, st);
+      else
+        vmvec::vm_vbin_disjoint<OP>(y, a, b, len, st);
+    };
     switch ((BinaryOp)s->op) {
       case BinaryOp::Add:
-        if (s->alias)
-          vmvec::vm_vadd_alias(y, a, b, len, st);
-        else
-          vmvec::vm_vadd_disjoint(y, a, b, len, st);
+        vbin(std::integral_constant<BinaryOp, BinaryOp::Add>{});
         return 0;
       case BinaryOp::Sub:
-        if (s->alias)
-          vmvec::vm_vsub_alias(y, a, b, len, st);
-        else
-          vmvec::vm_vsub_disjoint(y, a, b, len, st);
+        vbin(std::integral_constant<BinaryOp, BinaryOp::Sub>{});
         return 0;
       case BinaryOp::Mul:
-        if (s->alias)
-          vmvec::vm_vmul_alias(y, a, b, len, st);
-        else
-          vmvec::vm_vmul_disjoint(y, a, b, len, st);
+        vbin(std::integral_constant<BinaryOp, BinaryOp::Mul>{});
         return 0;
       case BinaryOp::Div:
-        if (s->alias)
-          vmvec::vm_vdiv_alias(y, a, b, len, st);
-        else
-          vmvec::vm_vdiv_disjoint(y, a, b, len, st);
+        vbin(std::integral_constant<BinaryOp, BinaryOp::Div>{});
         return 0;
       default: {  // VBinGen
         const uint32_t sa = (st >> 1) & 1u, sb = st & 1u;
@@ -394,60 +318,23 @@ int32_t h_binary(IrFrame* f, uint32_t op, double a, double b,
   }
 }
 
-// AdjUnaryGenS of the VM.
-int32_t h_unary_pb(IrFrame* f, uint32_t aux, uint32_t ow, double x, double y,
-                   double t, double* cell) noexcept {
-  try {
-    double acc = ow ? 0.0 : *cell;
-    unary_pullback((UnaryOp)(aux & 0xFFFFu), aux >> 16, x, y, t, acc);
-    *cell = acc;
-    return 0;
-  } catch (...) {
-    return store_exception(f);
-  }
-}
-
-// vm_adj_bin_gen for one element.
-int32_t h_binary_pb(IrFrame* f, const BinRule* r) noexcept {
-  try {
-    const double* vals = f->vals;
-    double* adj = f->adj;
-    double* ca = r->ca >= 0 ? adj + r->ca : nullptr;
-    double* cb = r->cb >= 0 ? adj + r->cb : nullptr;
-    const double a = vals[r->va], b = vals[r->vb], y = vals[r->vy],
-                 s = vals[r->vs];
-    if (r->ow) {
-      double ra = 0.0, rb = 0.0;
-      binary_pullback((BinaryOp)r->bop, r->law, a, b, y, s, ra, rb);
-      if (ca) *ca = ra;
-      if (cb) *cb = rb;
-    } else {
-      double sink_a = 0.0, sink_b = 0.0;
-      double& ra = ca ? *ca : sink_a;
-      double& rb = cb ? *cb : sink_b;
-      binary_pullback((BinaryOp)r->bop, r->law, a, b, y, s, ra, rb);
-    }
-    return 0;
-  } catch (...) {
-    return store_exception(f);
-  }
-}
-
-// h_unary_pb and h_binary_pb with the op fixed at compile time.
+// The VM's AdjUnaryGenS and vm_adj_bin_gen for one element, with the op
+// fixed at compile time unless OP is kAnyOp.
 namespace {
-template <UnaryOp OP>
+template <int OP>
 int32_t h_unary_pb_of(IrFrame* f, uint32_t aux, uint32_t ow, double x, double y,
                       double t, double* cell) noexcept {
   try {
     double acc = ow ? 0.0 : *cell;
-    unary_pullback_of<OP>(aux >> 16, x, y, t, acc);
+    vmvec::unary_pb<OP>(aux, x, y, t, acc);
     *cell = acc;
     return 0;
   } catch (...) {
     return store_exception(f);
   }
 }
-template <BinaryOp OP>
+
+template <int OP>
 int32_t h_binary_pb_of(IrFrame* f, const BinRule* r) noexcept {
   try {
     const double* vals = f->vals;
@@ -456,84 +343,53 @@ int32_t h_binary_pb_of(IrFrame* f, const BinRule* r) noexcept {
     double* cb = r->cb >= 0 ? adj + r->cb : nullptr;
     const double a = vals[r->va], b = vals[r->vb], y = vals[r->vy],
                  s = vals[r->vs];
+    const BinaryOp bop = (BinaryOp)r->bop;
     if (r->ow) {
       double ra = 0.0, rb = 0.0;
-      binary_pullback_of<OP>(r->law, a, b, y, s, ra, rb);
+      vmvec::binary_pb<OP>(bop, r->law, a, b, y, s, ra, rb);
       if (ca) *ca = ra;
       if (cb) *cb = rb;
     } else {
       double sink_a = 0.0, sink_b = 0.0;
       double& ra = ca ? *ca : sink_a;
       double& rb = cb ? *cb : sink_b;
-      binary_pullback_of<OP>(r->law, a, b, y, s, ra, rb);
+      vmvec::binary_pb<OP>(bop, r->law, a, b, y, s, ra, rb);
     }
     return 0;
   } catch (...) {
     return store_exception(f);
   }
 }
+
+struct UnaryPb {
+  template <int OP>
+  static const void* of() {
+    return (const void*)&h_unary_pb_of<OP>;
+  }
+};
+struct BinaryPb {
+  template <int OP>
+  static const void* of() {
+    return (const void*)&h_binary_pb_of<OP>;
+  }
+};
 }  // namespace
 
 const void* unary_pb_fn(uint32_t aux) {
-#define STANLI_U(X) \
-  case UnaryOp::X:  \
-    return (const void*)&h_unary_pb_of<UnaryOp::X>
-  switch ((UnaryOp)(aux & 0xFFFFu)) {
-    STANLI_U(Neg);
-    STANLI_U(Exp);
-    STANLI_U(Log);
-    STANLI_U(Log1p);
-    STANLI_U(Expm1);
-    STANLI_U(Sin);
-    STANLI_U(Cos);
-    STANLI_U(Tan);
-    STANLI_U(Sqrt);
-    STANLI_U(Square);
-    STANLI_U(Fabs);
-    STANLI_U(Tanh);
-    STANLI_U(Sinh);
-    STANLI_U(Cosh);
-    STANLI_U(Atan);
-    STANLI_U(Asin);
-    STANLI_U(Acos);
-    STANLI_U(Lgamma);
-    STANLI_U(Erf);
-    STANLI_U(Erfc);
-    STANLI_U(Inv);
-    STANLI_U(Log1m);
-    STANLI_U(Table);
-    STANLI_U(InvLogit);
-    STANLI_U(Logit);
-    STANLI_U(Digamma);
-    STANLI_U(Log1pExp);
-    default:
-      return (const void*)&h_unary_pb;
-  }
-#undef STANLI_U
+  return unary_helper<UnaryPb>((UnaryOp)(aux & 0xFFFFu));
 }
 
 const void* binary_pb_fn(uint32_t op) {
-#define STANLI_B(X) \
-  case BinaryOp::X: \
-    return (const void*)&h_binary_pb_of<BinaryOp::X>
   switch ((BinaryOp)op) {
-    STANLI_B(Add);
-    STANLI_B(Sub);
-    STANLI_B(Mul);
-    STANLI_B(Div);
-    STANLI_B(Pow);
-    STANLI_B(Fmax);
-    STANLI_B(Fmin);
-    STANLI_B(Atan2);
-    STANLI_B(Hypot);
-    STANLI_B(LogSumExp);
-    STANLI_B(LogDiffExp);
-    STANLI_B(MultiplyLog);
-    STANLI_B(Lbeta);
+    case BinaryOp::Add:
+      return BinaryPb::of<(int)BinaryOp::Add>();
+    case BinaryOp::Sub:
+      return BinaryPb::of<(int)BinaryOp::Sub>();
+    case BinaryOp::Mul:
+      return BinaryPb::of<(int)BinaryOp::Mul>();
     default:
-      return (const void*)&h_binary_pb;
+      return binary_helper<BinaryPb>((BinaryOp)op);
   }
-#undef STANLI_B
 }
 
 // InterpRunner's kptr: a prefilled operand of two or more elements is read
@@ -831,34 +687,12 @@ int32_t h_fill_ctxs(IrFrame* f, const CtxFill* c) noexcept {
   return 0;
 }
 
-// fold_add of stanlir_interp.cpp on the target.
-void h_fold_lp(IrFrame* f, double x) noexcept {
-  double& c = f->lp;
-  double& e = f->lp_comp;
-  const double s = c + x;
-  if (std::isfinite(s)) {
-    double err = two_sum_error(c, x, s);
-    if (!std::isfinite(err))
-      err = 2.0 * two_sum_error(0.5 * c, 0.5 * x, 0.5 * s);
-    e += err;
-  }
-  c = s;
-}
-
 // c += x, compensated into e when e is non-null (fold_each's Acc).
 void h_fold_cell(double* c, double* e, double x) noexcept {
-  if (!e) {
+  if (e)
+    fold_add(*c, x, *e);
+  else
     *c += x;
-    return;
-  }
-  const double s = *c + x;
-  if (std::isfinite(s)) {
-    double err = two_sum_error(*c, x, s);
-    if (!std::isfinite(err))
-      err = 2.0 * two_sum_error(0.5 * *c, 0.5 * x, 0.5 * s);
-    *e += err;
-  }
-  *c = s;
 }
 
 // The interpreter's compensated UnaryRule (fold_each): per element,
@@ -943,32 +777,6 @@ double* h_block_bank(IrFrame* f, int64_t bytes) noexcept {
     cache->block_bank = nullptr;
     store_exception(f);
     return nullptr;
-  }
-}
-
-int32_t h_blk_call(IrFrame* f, const BlkCall* c) noexcept {
-  try {
-    double* const* p = const_cast<double* const*>(c->p);
-    switch (c->kind) {
-      case 0:
-        reinterpret_cast<blk::UnaryLoop>(c->fn)(p[0], p[1], c->n,
-                                                (uint32_t)c->aux);
-        break;
-      case 1:
-        reinterpret_cast<blk::BinaryLoop>(c->fn)(p[0], p[1], p[2], c->n);
-        break;
-      case 2:
-        reinterpret_cast<blk::UnaryPbLoop>(c->fn)(p[0], p[1], p[2], p[3], c->n,
-                                                  (uint32_t)c->aux);
-        break;
-      default:
-        reinterpret_cast<blk::BinaryPbLoop>(c->fn)(p[0], p[1], p[2], p[3], p[4],
-                                                   p[5], c->n, (uint8_t)c->aux);
-        break;
-    }
-    return 0;
-  } catch (...) {
-    return store_exception(f);
   }
 }
 

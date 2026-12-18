@@ -88,7 +88,6 @@ struct Stats {
   uint64_t guarded_loops = 0;   // FOR_BLOCK loops native below the threshold
   uint64_t vm_loops = 0;        // ... that hand longer loops to the VM
   uint64_t unrolled_loops = 0;  // For loops emitted as copies of the body
-  uint64_t pinned_fp = 0;       // loop-carried values kept in registers
   uint64_t env_spills = 0;      // times the environment grew past kEnvCap
   uint64_t code_bytes = 0;
   double compile_us = 0;
@@ -294,14 +293,10 @@ int32_t h_unary(IrFrame* f, uint32_t op, uint32_t aux, double x,
                 double* out) noexcept;
 int32_t h_binary(IrFrame* f, uint32_t op, double a, double b,
                  double* out) noexcept;
-int32_t h_unary_pb(IrFrame* f, uint32_t aux, uint32_t ow, double x, double y,
-                   double t, double* cell) noexcept;
-int32_t h_binary_pb(IrFrame* f, const BinRule* r) noexcept;
 int32_t h_kernel(IrFrame* f, const KernelSlot* s) noexcept;
 // A fast-path call of kernel fn at a site with run-time lengths.
 int32_t h_kernel_dyn(IrFrame* f, const KernelSlot* s, const void* fn) noexcept;
 int32_t h_fill_ctxs(IrFrame* f, const CtxFill* c) noexcept;
-void h_fold_lp(IrFrame* f, double x) noexcept;
 void h_fold_cell(double* c, double* e, double x) noexcept;
 int32_t h_tape_grow(IrFrame* f, int32_t which, int64_t need) noexcept;
 int32_t h_push_bit(IrFrame* f, double c) noexcept;
@@ -313,10 +308,7 @@ void h_zero(double* dst, int64_t n) noexcept;
 // thread's tile bank, 64-byte aligned, zeroed when it grows, of at least
 // `bytes` bytes; null (with the exception stored) when it cannot grow.
 double* h_block_bank(IrFrame* f, int64_t bytes) noexcept;
-// One call of a lane loop of a block program (blk::UnaryLoop and the
-// others), which generated code writes into the bank: kind 0 UnaryLoop(p0,
-// p1, n, aux), 1 BinaryLoop(p0, p1, p2, n), 2 UnaryPbLoop(p0, p1, p2, p3, n,
-// aux), 3 BinaryPbLoop(p0, ..., p5, n, law).
+
 // An AdjAccum rule over vectors (the interpreter's vm_adj_unary_v,
 // vm_adj_bin_gen, vm_adj_fma_rule and vm_adj_fma_fold). Offsets are in doubles;
 // a cell offset of -1 is an inactive operand. sa/sb/sc are 0 for a broadcast
@@ -332,14 +324,15 @@ struct AdjRuleSlot {
   uint8_t neg_p;  // FMA rule: kRuleNegProduct
   uint8_t neg_c;  // FMA rule: kRuleNegAddend
 };
-int32_t h_adj_unary_v(IrFrame* f, const AdjRuleSlot* r) noexcept;
 int32_t h_adj_unary_fold(IrFrame* f, const AdjRuleSlot* r) noexcept;
-int32_t h_adj_bin_v(IrFrame* f, const AdjRuleSlot* r) noexcept;
-// The same, specialized to one op (h_adj_unary_v or h_adj_bin_v otherwise).
+// The helpers that run them (vm_adj_unary_v and vm_adj_bin_gen), compiled
+// for the rule's op where there is a copy for it.
 const void* adj_unary_v_fn(uint32_t op_aux);
 const void* adj_bin_v_fn(uint32_t op);
-const void* unary_pb_fn(uint32_t aux);  // h_unary_pb for one op
-const void* binary_pb_fn(uint32_t op);  // h_binary_pb for one op
+// The helpers for one element of a UnaryRule (int32_t(IrFrame*, aux, ow, x,
+// y, t, cell)) and a BinaryRule (int32_t(IrFrame*, const BinRule*)).
+const void* unary_pb_fn(uint32_t aux);
+const void* binary_pb_fn(uint32_t op);
 void h_adj_fma_v(IrFrame* f, const AdjRuleSlot* r) noexcept;
 void h_adj_fma_fold(IrFrame* f, const AdjRuleSlot* r) noexcept;
 // LogMix over len elements: y = special_value(LOG_MIX, a, b, c), and its
@@ -358,15 +351,6 @@ struct VElemSlot {
   uint8_t alias;
 };
 int32_t h_velem(IrFrame* f, const VElemSlot* s) noexcept;
-
-struct BlkCall {
-  void (*fn)();
-  const double* p[6];
-  int64_t n;
-  uint64_t aux;
-  uint64_t kind;
-};
-int32_t h_blk_call(IrFrame* f, const BlkCall* c) noexcept;
 
 // The interpreter's unary_value / binary_value for one op, as a plain
 // function that cannot throw, or nullptr when the op can throw (checked
