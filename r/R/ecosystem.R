@@ -201,8 +201,20 @@ log_lik.stanli_fit <- function(object, variable = "log_lik", ...) {
 #'   from the likelihood with `loo::relative_eff()` using the chain axis.
 loo.stanli_fit <- function(x, ..., variable = "log_lik", r_eff = NULL, cores = getOption("mc.cores", 1)) {
   ll <- log_lik(x, variable = variable)
-  if (is.null(r_eff)) r_eff <- loo::relative_eff(exp(ll), cores = cores)
+  if (is.null(r_eff)) r_eff <- fit_loo_r_eff(ll, cores)
   loo::loo(ll, r_eff = r_eff, cores = cores, ...)
+}
+
+# loo::relative_eff() of the pointwise likelihood exp(ll), for an (iteration,
+# chain, observation) array. Each observation is first shifted by its largest
+# log-likelihood: the shift cancels in the relative efficiency, and without
+# it exp() underflows to 0 below about -745 and the efficiency is NaN. A
+# column whose largest value is not finite keeps its values unshifted.
+fit_loo_r_eff <- function(ll, cores = 1L) {
+  ll <- unclass(ll)
+  shift <- apply(ll, 3L, max)
+  shift[!is.finite(shift)] <- 0
+  loo::relative_eff(exp(sweep(ll, 3L, shift, "-")), cores = cores)
 }
 
 #' @rdname stanli-ecosystem

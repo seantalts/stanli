@@ -45,3 +45,49 @@ test_that("log likelihood retains singleton axes and excludes warmup", {
                                    samples = 10, refresh = 0)),
                "generated quantities block")
 })
+
+test_that("relative efficiency does not underflow for very negative log_lik", {
+  skip_if_not_installed("loo")
+  set.seed(4)
+  base <- array(stats::rnorm(200 * 2 * 3, sd = 0.5), c(200L, 2L, 3L))
+  ll <- base - 1000
+  expect_true(all(exp(ll) == 0))
+  r_eff <- stanli:::fit_loo_r_eff(ll)
+  expect_true(all(is.finite(r_eff)))
+  expect_equal(r_eff, loo::relative_eff(exp(base - 0.5)), tolerance = 1e-12)
+  # A column without a finite maximum keeps loo's own answer.
+  odd <- ll
+  odd[, , 2L] <- -Inf
+  expected <- suppressWarnings(loo::relative_eff(exp(odd)))
+  got <- suppressWarnings(stanli:::fit_loo_r_eff(odd))
+  expect_identical(is.finite(got[2L]), is.finite(expected[2L]))
+  expect_equal(got[c(1L, 3L)], r_eff[c(1L, 3L)])
+})
+
+test_that("loo() and as_cstanfit()$loo() agree when log_lik is near -1000", {
+  skip_without_runtime()
+  skip_if_not_installed("loo")
+  skip_if_not_installed("posterior")
+  model <- stanli_model(code = "
+    data { int N; vector[N] y; }
+    parameters { real mu; }
+    model { mu ~ normal(0, 1); y ~ normal(mu, 1); }
+    generated quantities {
+      vector[N] log_lik;
+      for (n in 1:N) log_lik[n] = normal_lpdf(y[n] | mu, 1) - 1000;
+    }", data = list(N = 6L, y = c(-0.4, 0.3, 1.2, -1.1, 0.8, 0.1)))
+  fit <- sample_model(model, chains = 2, warmup = 200, samples = 300,
+                      seed = 9, refresh = 0)
+  expect_true(all(log_lik(fit) < -745))
+  out <- loo::loo(fit)
+  expect_true(all(is.finite(out$estimates)))
+  expect_true(all(is.finite(out$diagnostics$pareto_k)))
+  expect_true(all(is.finite(out$diagnostics$n_eff)))
+  cstan <- as_cstanfit(fit)$loo()
+  expect_equal(out$estimates, cstan$estimates, tolerance = 1e-12)
+  expect_equal(out$diagnostics$pareto_k, cstan$diagnostics$pareto_k,
+               tolerance = 1e-12)
+  # Shifting log_lik by a constant leaves the relative efficiency alone.
+  expect_equal(stanli:::fit_loo_r_eff(log_lik(fit)),
+               stanli:::fit_loo_r_eff(log_lik(fit) + 1000), tolerance = 1e-12)
+})

@@ -32,3 +32,69 @@ test_that("ambiguous, incomplete, and misordered columns are rejected", {
     expect_error(parse(bad), "invalid Stan column")
   expect_error(parse("x[99999999999999]"), "index dimensions")
 })
+
+test_that("fit_column_variables maps whole, filtered, partial and empty column sets", {
+  map <- stanli:::fit_column_variables
+  variables <- list(alpha = integer(0), beta = 3L, Sigma = c(2L, 2L),
+                    gq = 2L)
+  all_cols <- stanli:::variable_columns(variables)
+
+  whole <- map(variables, all_cols)
+  expect_identical(whole$variables, variables)
+  expect_identical(whole$col_vars, stanli:::column_variables(variables))
+
+  # Whole variables dropped: the kept ones stay with the model's shapes.
+  kept <- c("alpha", "Sigma[1,1]", "Sigma[2,1]", "Sigma[1,2]", "Sigma[2,2]")
+  filtered <- map(variables, kept)
+  expect_identical(filtered$variables, variables[c("alpha", "Sigma")])
+  expect_identical(filtered$col_vars, c("alpha", rep("Sigma", 4L)))
+
+  # Part of a variable: the layout comes from the column names.
+  partial <- c("alpha", "beta[1]", "beta[2]")
+  rebuilt <- map(variables, partial)
+  expect_identical(rebuilt$variables, list(alpha = integer(0), beta = 2L))
+  expect_identical(rebuilt$col_vars, c("alpha", "beta", "beta"))
+  # Without rebuild, each column names the model's own variable.
+  direct <- map(variables, c("beta[3]", "alpha", "lp__"), rebuild = FALSE)
+  expect_identical(direct$col_vars, c("beta", "alpha", NA))
+  expect_identical(direct$variables, variables[c("beta", "alpha")])
+
+  empty <- map(variables, character(0))
+  expect_identical(empty$variables, variables[character(0)])
+  expect_identical(empty$col_vars, character(0))
+  none <- map(list(), character(0))
+  expect_length(none$variables, 0L)
+  expect_identical(none$col_vars, character(0))
+
+  # Tuple slots keep their runtime names.
+  tuples <- list(g.1 = 2L, "g.2:1" = integer(0))
+  tuple_cols <- stanli:::variable_columns(tuples)
+  expect_identical(map(tuples, tuple_cols)$col_vars,
+                   c("g.1", "g.1", "g.2:1"))
+  expect_identical(map(tuples, tuple_cols[2:3], rebuild = FALSE)$col_vars,
+                   c("g.1", "g.2:1"))
+})
+
+test_that("cstanfit metadata follows the stored columns of a partial fit", {
+  draws <- array(seq_len(4 * 1 * 3), c(4L, 1L, 3L),
+                 dimnames = list(NULL, NULL, c("alpha", "beta[1]", "beta[2]")))
+  sampler <- array(0, c(4L, 1L, 7L), dimnames = list(NULL, NULL,
+    c("lp__", "accept_stat__", "stepsize__", "treedepth__", "n_leapfrog__",
+      "divergent__", "energy__")))
+  fit <- structure(list(
+    draws = draws, sampler = sampler, columns = dimnames(draws)[[3L]],
+    model = list(variables = list(alpha = integer(0), beta = 3L),
+                 columns = c("alpha", "beta[1]", "beta[2]", "beta[3]"),
+                 model_name = "partial"),
+    chains = 1L, warmup = 0L, samples = 4L, thin = 1L, save_warmup = FALSE,
+    seed = 1L, delta = 0.8, max_depth = 10L), class = "stanli_fit")
+  meta <- stanli:::cstan_metadata(fit)
+  expect_identical(meta$stan_variables, c("lp__", "alpha", "beta"))
+  expect_identical(meta$stan_variable_sizes,
+                   list(lp__ = 1L, alpha = 1L, beta = 2L))
+  # A fit without its model reads the layout from the columns alone.
+  fit$model <- NULL
+  meta <- stanli:::cstan_metadata(fit)
+  expect_identical(meta$stan_variable_sizes,
+                   list(lp__ = 1L, alpha = 1L, beta = 2L))
+})

@@ -117,13 +117,7 @@ cstan_diagnostics <- function(x, inc_warmup = FALSE, format = "draws_array") {
 }
 
 cstan_metadata <- function(x) {
-  vars <- model_variables(x)
-  if (!is.null(x$model$columns) && !identical(x$columns, x$model$columns)) {
-    all_col_vars <- if (length(x$model$columns) > 0L)
-      column_variables(vars) else character(0)
-    kept_vars <- unique(all_col_vars[match(x$columns, x$model$columns)])
-    vars <- vars[names(vars) %in% kept_vars]
-  }
+  vars <- fit_column_variables(model_variables(x), x$columns)$variables
   layout <- variable_layout(c(list(lp__ = integer(0)),
                               variable_groups(vars)))
   list(method = "sample", algorithm = "hmc",
@@ -184,10 +178,8 @@ cstan_loo <- function(x, variables = "log_lik", r_eff = TRUE, moment_match = FAL
   if (is.logical(r_eff)) {
     check_flag(r_eff, "r_eff")
     r_eff <- if (r_eff) {
-      # Scaling cancels in relative efficiency and prevents exp underflow.
-      likelihood <- exp(sweep(ll, 3L, apply(ll, 3L, max), "-"))
       cores <- list(...)$cores
-      loo::relative_eff(likelihood, cores = if (is.null(cores)) 1L else cores)
+      fit_loo_r_eff(ll, if (is.null(cores)) 1L else cores)
     } else NULL
   }
   loo::loo(ll, r_eff = r_eff, ...)

@@ -75,7 +75,8 @@ rfit_array <- function(object, inc_warmup = FALSE) {
 }
 
 rfit_variables <- function(variables, columns, pars, include = TRUE) {
-  of <- variable_base(column_variables(variables)[match(columns, variable_columns(variables))])
+  of <- variable_base(fit_column_variables(variables, columns,
+                                           rebuild = FALSE)$col_vars)
   if (is.null(pars)) return(unique(of))
   if (!is.character(pars) || anyNA(pars) || anyDuplicated(pars))
     stop("pars must contain unique parameter names", call. = FALSE)
@@ -150,7 +151,7 @@ summary.stanli_rfit <- function(object, pars = NULL,
   columns <- dimnames(arr)[[3L]]
   variables <- c(model_variables(object), list(lp__ = integer(0)))
   layout <- variable_layout(variables)
-  of <- column_variables(variables)[match(columns, variable_columns(variables))]
+  of <- fit_column_variables(variables, columns, rebuild = FALSE)$col_vars
   indices <- unlist(lapply(unique(of), function(par) {
     # `of` names runtime variables, which for tuple slots (`g.1:1`) are not
     # prefixes of their column names (`g[1:1]`), so match on `of` itself.

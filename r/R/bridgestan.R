@@ -28,10 +28,9 @@ bridgestan_data <- function(model) {
   if (!inherits(model, "stanli_model"))
     stop("model must be a stanli_model", call. = FALSE)
   load_runtime()
-  mir <- if (isTRUE(model$source$is_mir)) model$source$code else
-    suppressWarnings(embedded_mir(model$source$code, character(), NULL))
+  # build_model() keeps every model's MIR as its source.
   .Call("stanli_r_model_bridgestan_data", model$ptr, model$source$data_json,
-        mir, model$model_name, !is.null(model$whitening))
+        model$source$code, model$model_name, !is.null(model$whitening))
 }
 
 nutpie_version <- function() {
@@ -152,14 +151,6 @@ nutpie_array <- function(d, field, n, chains) {
   array(as.double(v[i]), c(n, chains, 1L))
 }
 
-nutpie_join <- function(pre, post) {
-  if (is.null(pre)) return(post)
-  out <- array(NA_real_, c(dim(pre)[1L] + dim(post)[1L], dim(post)[-1L]))
-  out[seq_len(dim(pre)[1L]), , ] <- pre
-  out[dim(pre)[1L] + seq_len(dim(post)[1L]), , ] <- post
-  out
-}
-
 # nutpie's sampler settings arrive as JSON text. The settings nest, so the
 # key is looked up at any depth.
 nutpie_config_number <- function(config, key, default) {
@@ -197,10 +188,10 @@ nutpie_fit_from <- function(raw, model, seed, adaptation, save_warmup) {
   }
   post <- function(field) nutpie_array(diag, field, nsample, nchain)
   post_matrix <- function(field) matrix(post(field), nsample, nchain)
-  both <- function(field) nutpie_join(
+  both <- function(field) append_draws(
     if (nwarm) nutpie_array(warm_diag, field, nwarm, nchain), post(field))
 
-  draws <- nutpie_join(
+  draws <- append_draws(
     if (nwarm) unclass(warm)[, , pick, drop = FALSE],
     unclass(raw)[, , pick, drop = FALSE])
   dimnames(draws) <- list(NULL, NULL, columns)
