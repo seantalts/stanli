@@ -1466,9 +1466,9 @@ void Emitter::copy_values(const ValueId* src, const ValueId* dst, size_t n) {
 bool Emitter::sequential_ok(const ValueId* src, const ValueId* dst,
                             size_t n) const {
   for (size_t i = 0; i < n; ++i) {
+    if (voff(src[i]) == voff(dst[i]) && L(src[i]) == L(dst[i])) continue;
     const int64_t d0 = voff(dst[i]), d1 = d0 + L(dst[i]);
-    for (size_t j = 0; j < n; ++j) {
-      if (j == i) continue;
+    for (size_t j = i + 1; j < n; ++j) {
       const int64_t s0 = voff(src[j]), s1 = s0 + L(src[j]);
       if (d0 < s1 && s0 < d1) return false;
     }

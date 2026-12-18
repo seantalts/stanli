@@ -9845,6 +9845,67 @@ void test_cpp_jit_gemm_column() {
   }
 }
 
+// A For loop whose two carried vectors start from the same initial value
+// (as CSE produces when two arrays receive identical setup): layout coalesces
+// one carried argument with the shared init, and Emitter::sequential_ok must
+// recognize the no-op self-copy so the loop compiles natively instead of
+// falling back to the interpreter.
+void test_for_shared_carried_init() {
+  if (!jit_available()) return;
+  constexpr int64_t N = 20;
+  auto M = make([&](Builder& b) {
+    const ValueId x = b.param(Type::scalar());
+    const ValueId v0 = b.broadcast(x, Type::vec(N));
+    const ValueId init = b.insert(v0, {b.constant_i32(0)},
+                                  b.binary(BinaryOp::Add, x, b.constant(1.0)));
+    const auto out = b.for_loop(
+        b.constant_i32(1), b.constant_i32(N - 1), {init, init},
+        [&](ValueId iv, const std::vector<ValueId>& c) {
+          const ValueId a_prev = b.extract(
+              c[0], {b.binary(BinaryOp::ISub, iv, b.constant_i32(1))});
+          const ValueId b_prev = b.extract(
+              c[1], {b.binary(BinaryOp::ISub, iv, b.constant_i32(1))});
+          const ValueId a1 = b.insert(
+              c[0], {iv}, b.binary(BinaryOp::Add, a_prev, b.constant(0.5)));
+          const ValueId b1 = b.insert(
+              c[1], {iv}, b.binary(BinaryOp::Sub, b_prev, b.constant(0.25)));
+          return std::vector<ValueId>{a1, b1};
+        });
+    const ValueId s0 = b.extract(out[0], {b.constant_i32(N - 1)});
+    const ValueId s1 = b.extract(out[1], {b.constant_i32(N - 1)});
+    b.target_add(b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, s0, s0),
+                          b.binary(BinaryOp::Mul, s1, b.constant(3.0))));
+  });
+  auto r_i = runner(*M);
+  JitPolicy pol;
+  pol.mode = JitMode::Force;
+  pol.stats = true;
+  JitEntries e;
+  e.fwd = M->ad.fwd_fn;
+  e.bwd = M->ad.bwd_fn;
+  std::string diag;
+  set_diagnostic_sink(
+      [&](const char* text, std::size_t len) { diag.append(text, len); });
+  auto code = JitRunner::compile(M->m, e, pol, "for_shared_carried_init");
+  set_diagnostic_sink(nullptr);
+  expect_true("for_shared_carried_init compiles", code && code->compiled());
+  if (!code || !code->compiled()) return;
+  expect_true("for_shared_carried_init no For fallback (" + diag + ")",
+              diag.find("fallback_ops=0") != std::string::npos);
+  auto r_j = runner(*M);
+  r_j->set_jit(code);
+  for (double xv : {0.75, -1.25, 2.5}) {
+    double lp_i = 0, lp_j = 0;
+    const std::vector<double> g_i = gradient(*r_i, {xv}, &lp_i);
+    const std::vector<double> g_j = gradient(*r_j, {xv}, &lp_j);
+    expect_true("for_shared_carried_init lp bits",
+                std::memcmp(&lp_i, &lp_j, sizeof(double)) == 0);
+    expect_true(
+        "for_shared_carried_init grad bits",
+        std::memcmp(g_i.data(), g_j.data(), g_i.size() * sizeof(double)) == 0);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -9915,6 +9976,7 @@ int main() {
       {"block_spans", test_block_spans},
       {"cpp_jit_matvec", test_cpp_jit_matvec},
       {"cpp_jit_gemm_column", test_cpp_jit_gemm_column},
+      {"for_shared_carried_init", test_for_shared_carried_init},
   };
   for (const auto& c : cases) {
     const int before = failures;
