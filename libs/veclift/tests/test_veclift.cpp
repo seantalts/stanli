@@ -1773,6 +1773,79 @@ void test_wide_args() {
 
 // A frame larger than a page (probes), and one beyond 1 MB (Win64
 // ALLOC_LARGE with a 32-bit size, and SAVE_XMM128_FAR offsets).
+// The frame of allocas has the same 1 GiB bound on every path. Each alloca
+// may be 1 GiB, so compile_wasm once summed four of them in 32 bits to a
+// 0-byte frame, and a fifth alloca then had the first one's offset. Now
+// compile_wasm and the interpreter refuse such a function, as the native
+// allocator does, and accept a frame of exactly 1 GiB.
+void test_frame_limit() {
+  auto build = [](Function& fn, const std::vector<uint32_t>& sizes) {
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    for (size_t i = 0; i < sizes.size(); ++i)
+      st(b, b.alloca_(sizes[i], 16), (int)i);
+    b.ret();
+  };
+  const uint32_t gib = kMaxFrameBytes;
+  struct Case {
+    const char* name;
+    std::vector<uint32_t> sizes;
+    bool fits;
+  };
+  const Case cases[] = {
+      {"four 1 GiB allocas", {gib, gib, gib, gib}, false},
+      {"four 1 GiB allocas and 16 bytes", {gib, gib, gib, gib, 16}, false},
+      {"1 GiB and 16 bytes", {gib, 16}, false},
+      {"1 GiB less 15 bytes, aligned, and 16 bytes", {gib - 15, 16}, false},
+      {"one 1 GiB alloca", {gib}, true},
+      {"1 GiB less 16 bytes and 16 bytes", {gib - 16, 16}, true},
+  };
+  for (const Case& c : cases) {
+    Function fn;
+    build(fn, c.sizes);
+    std::string err;
+    expect(verify(fn, &err), std::string(c.name) + ": verify: " + err);
+    for (const bool optimize : {false, true}) {
+      WasmOptions opt;
+      opt.optimize = optimize;
+      WasmModule m;
+      err.clear();
+      const bool ok = compile_wasm({{&fn, "f"}}, opt, m, &err);
+      const std::string tag = std::string(c.name) +
+                              (optimize ? " (optimized)" : "") +
+                              ": compile_wasm ";
+      if (c.fits) {
+        expect(ok && m.frame_bytes.size() == 1 && m.frame_bytes[0] == gib,
+               tag + "accepts a frame of 1 GiB: " + err);
+      } else {
+        expect(!ok && !err.empty(), tag + "refuses a frame over 1 GiB");
+      }
+    }
+    // The native allocator's bound, which compile_wasm now matches. (The
+    // a64 emitter also refuses frames of 16 MiB or more, so only x64 shows
+    // that a frame of 1 GiB is accepted.)
+    for (const Target& t :
+         {Target::a64_neon(Abi::AAPCS64), Target::x64_sse2(Abi::SysV)}) {
+      if (c.fits && t.isa == Isa::A64) continue;
+      Code code;
+      err.clear();
+      const bool native = compile(fn, t, code, &err);
+      expect(native == c.fits, std::string(c.name) + ": native compile " +
+                                   (c.fits ? "accepts" : "refuses") + ": " +
+                                   err);
+    }
+    // The interpreter would allocate the whole frame; run it only where it
+    // must refuse before allocating anything.
+    if (!c.fits) {
+      std::vector<uint64_t> words(8, 0);
+      const uint64_t args[2] = {(uint64_t)(uintptr_t)words.data(),
+                                (uint64_t)(uintptr_t)words.data()};
+      err.clear();
+      expect(!interp(fn, 2, args, nullptr, &err) && !err.empty(),
+             std::string(c.name) + ": interp refuses");
+    }
+  }
+}
+
 void test_large_frames() {
   for (uint32_t bytes : {70000u, 1200000u})
     check("large frame " + std::to_string(bytes), [bytes](Builder& b) {
@@ -2888,6 +2961,7 @@ int main() {
   test_select_on_compare();
   test_wide_args();
   test_large_frames();
+  test_frame_limit();
   g_fail += wasm_report("veclift unit");
   std::printf("veclift unit: %d cases, %d native runs on", g_cases, g_runs);
   for (const std::string& n : g_targets) std::printf(" %s", n.c_str());

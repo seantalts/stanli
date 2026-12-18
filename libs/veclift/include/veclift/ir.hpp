@@ -154,6 +154,12 @@ enum class FmaKind : uint8_t { MulAdd, MulSub, NegMulAdd, NegMulSub };
 
 constexpr uint32_t kNone = 0xFFFFFFFFu;
 
+// The largest stack frame of a function, in bytes: no Alloca may ask for
+// more, and every backend refuses a function whose frame (its allocas, and
+// spill slots where there are any) is larger. Offsets within the frame then
+// fit in 31 bits with room to spare.
+constexpr uint32_t kMaxFrameBytes = 1u << 30;
+
 struct Value {
   uint32_t id = kNone;
   bool valid() const { return id != kNone; }

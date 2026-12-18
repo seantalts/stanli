@@ -623,8 +623,8 @@ bool verify(const Function& fn, std::string* err) {
   // frames from the whole instruction list.
   for (uint32_t v = 0; v < ni; ++v) {
     const Inst& in = fn.insts[v];
-    if (in.op == Op::Alloca && (in.a == 0 || in.a > (1u << 30) || in.b == 0 ||
-                                (in.b & (in.b - 1)) || in.b > 16))
+    if (in.op == Op::Alloca && (in.a == 0 || in.a > kMaxFrameBytes ||
+                                in.b == 0 || (in.b & (in.b - 1)) || in.b > 16))
       return fail(vname(v) + " (Alloca): alloca size/alignment");
   }
   const uint64_t ne = fn.extra.size();

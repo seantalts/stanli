@@ -20,16 +20,20 @@ bool interp(const Function& fn, int W, const uint64_t* args, uint64_t* ret,
   if (W != fn.lanes || W < 1 || W > 8) return fail("W does not match fn.lanes");
   std::vector<Lanes> v(fn.insts.size());
   // The frame: every Alloca gets its own aligned region.
+  // The frame is at most kMaxFrameBytes, as in the backends, so that the
+  // offsets fit and the interpreter does not try to allocate gigabytes.
   std::vector<uint32_t> alloca_off(fn.insts.size(), 0);
-  size_t frame = 0;
+  uint64_t frame = 0;
   for (size_t i = 0; i < fn.insts.size(); ++i) {
     const Inst& in = fn.insts[i];
     if (in.op != Op::Alloca) continue;
     frame = (frame + in.b - 1) / in.b * in.b;
+    if (frame + in.a > kMaxFrameBytes)
+      return fail("stack frame larger than 1 GiB");
     alloca_off[i] = (uint32_t)frame;
     frame += in.a;
   }
-  std::vector<uint8_t> frame_mem(frame + 64, 0xA5);
+  std::vector<uint8_t> frame_mem((size_t)frame + 64, 0xA5);
   uint8_t* fbase = frame_mem.data();
   fbase += (64 - (uintptr_t)fbase % 64) % 64;
 

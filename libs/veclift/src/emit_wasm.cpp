@@ -253,16 +253,23 @@ bool FnEmitter::run(Buf& body, uint32_t* frame_bytes, WasmModule& stats,
   analyze();
   assign_locals();
   // Allocas (every one, placed or not, as the interpreter lays them out).
+  // The sum is 64-bit and checked: each alloca may take up to
+  // kMaxFrameBytes, so four of them would wrap a 32-bit total to 0, giving
+  // a later alloca the first one's offset and the host a 0-byte frame.
   alloca_off_.assign(f_.insts.size(), 0);
-  uint32_t frame = 0;
+  uint64_t frame = 0;
   for (uint32_t v = 0; v < f_.insts.size(); ++v) {
     const Inst& in = f_.insts[v];
     if (in.op != Op::Alloca) continue;
     frame = (frame + in.b - 1) / in.b * in.b;
-    alloca_off_[v] = frame;
+    if (frame + in.a > kMaxFrameBytes) {
+      if (err) *err = "stack frame larger than 1 GiB";
+      return false;
+    }
+    alloca_off_[v] = (uint32_t)frame;
     frame += in.a;
   }
-  *frame_bytes = (frame + 15) / 16 * 16;
+  *frame_bytes = (uint32_t)((frame + 15) / 16 * 16);
   // The arguments into the entry block's parameter locals.
   const std::vector<uint32_t>& ps = f_.blocks[0].params;
   for (size_t i = 0; i < ps.size(); ++i) {
