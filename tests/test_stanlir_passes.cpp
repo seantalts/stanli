@@ -2402,11 +2402,12 @@ void test_vectorize_for_interp() {
 // A hand-written Student-t loop, target += c * log1p(square((y[i] - mu) /
 // sigma) / nu): every op has a SIMD block form, so the loop stays a loop for
 // the block engines, which fuse its forward and backward trips. A body with
-// pow, which a block calls once per lane, vectorizes as before, and so does
-// a loop in an If arm that reads a real value defined in the arm, which AD
-// would tape. The rule also refuses a body that reads a parameter vector at
-// two data indices, whose adjoint writes no block can take (the vectorizer
-// does not take that body either).
+// pow, which a block calls once per lane, vectorizes as before. A loop in
+// an If arm that reads a real value defined in the arm, and a body that
+// reads a parameter vector at two data indices, stay loops too: AD fuses
+// the first (outer_cell_ok) and the block engines commit the second's
+// overlapping adjoint writes lane by lane (the vectorizer does not take
+// that body either).
 void test_vectorize_block_loops() {
   const int n = 100;
   std::vector<double> data;
@@ -2475,20 +2476,41 @@ void test_vectorize_block_loops() {
               pass_detail::loop_runs_better_in_blocks(before.m, before.fn, oi);
         });
     expect_count(tag + "loops", loops, 1);
-    expect_count(tag + "rule keeps the loop", in_blocks, shape == kStudentT);
+    expect_count(tag + "rule keeps the loop", in_blocks, shape != kPow);
     for (const bool block_loops : {true, false}) {
       Prog p = before;
       PassStats st;
       pass_vectorize_for_interp(p.m, p.fn, &st, block_loops);
       pass_dce_and_cleanup(p.m, p.fn);
       const bool kept =
-          shape == kTwoIndices || (block_loops && shape == kStudentT);
+          shape == kTwoIndices || (block_loops && shape != kPow);
       const std::string t = tag + (block_loops ? "" : "all loops: ");
       expect_count(t + "loops vectorized", st.loops_vectorized, !kept);
       expect_count(t + "loops left", count(p, OpKind::For), kept);
-      if (kept && shape == kStudentT) {
-        const auto f = nth_loop(p, OpKind::For, 0);
-        expect_true(t + "block loop", f && (f->law & kForBlock) != 0);
+      if (kept && block_loops) {
+        bool marked = false;
+        pass_detail::walk_region(
+            p.m, p.m.functions[p.fn].body, [&](OpId oi, RegionId) {
+              const ir::Op op = p.m.op(oi);
+              marked = marked ||
+                       (op.kind == OpKind::For && (op.law & kForBlock) != 0);
+            });
+        expect_true(t + "block loop", marked);
+        // AD fuses the kept loop's forward and backward trips: the joint
+        // function has no reverse loop and pushes nothing to the tape.
+        Module jm = p.m;
+        AdOptions jopt;
+        jopt.joint = true;
+        const AdResult ad = build_reverse_ad(jm, p.fn, jopt);
+        int rev = 0, pushes = 0;
+        pass_detail::walk_region(
+            jm, jm.functions[ad.fwdbwd_fn].body, [&](OpId oi, RegionId) {
+              const ir::Op op = jm.op(oi);
+              rev += op.kind == OpKind::For && (op.law & kForReverse);
+              pushes += op.kind == OpKind::TapePushF64;
+            });
+        expect_count(t + "fused: reverse loops", rev, 0);
+        expect_count(t + "fused: tape pushes", pushes, 0);
       }
       check_parity(t + "parity", before, p, pts, 1e-12, true);
     }

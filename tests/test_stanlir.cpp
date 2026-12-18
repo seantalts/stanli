@@ -2832,6 +2832,248 @@ void test_fused_independent_loops() {
 // Activity-aware kernel primal reads (kBackwardValueFree, kBilinearPrimalReads,
 // OP_DIV, OP_CHOLESKY, OP_MDIVIDE_LEFT_TRI_LOW) and in-place linear adjoint
 // aliasing (OP_ADD / OP_SUB).
+// A fused loop that reads an active value defined in an enclosing If arm
+// which runs at most once: the arm's forward zeroes the value's cell before
+// the loop adds to it, and its reverse leaves the cell alone. Gradients
+// match finite differences on both arms, the interpreter and the JIT give
+// the same bits, and a runner that flips the branch between calls keeps no
+// stale adjoint. Inside a loop that is not fused, the arm repeats and the
+// inner loop keeps its tape.
+void test_fused_loop_reads_if_arm_value() {
+  auto count_ops = [](const Module& m, RegionId r, auto&& pred) {
+    int n = 0;
+    std::function<void(RegionId)> walk = [&](RegionId reg) {
+      for (OpId oi : m.region(reg).ops) {
+        const ir::Op op = m.op(oi);
+        if (pred(op)) ++n;
+        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      }
+    };
+    walk(r);
+    return n;
+  };
+  const auto is_rev_for = [](const ir::Op& op) {
+    return op.kind == OpKind::For && (op.law & kForReverse);
+  };
+  const std::vector<double> ys{0.4, 1.2, 2.5, 0.8, 3.1, 1.7, 0.6, 2.2,
+                               1.5, 0.9, 2.8, 1.1, 0.3, 1.9, 2.4, 0.7};
+  AdOptions jopt;
+  jopt.joint = true;
+  // The arm's loop: target += -0.5 * ((y[i] - a) / sigma)^2 for every i.
+  auto arm_loop = [&](Builder& b, ValueId yv, ValueId a, ValueId sigma) {
+    b.for_loop(b.constant_i32(0), b.constant_i32((int32_t)ys.size() - 1), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 const ValueId z = b.binary(
+                     BinaryOp::Div,
+                     b.binary(BinaryOp::Sub, b.extract(yv, {i}), a), sigma);
+                 b.target_add(b.binary(BinaryOp::Mul, b.constant(-0.5),
+                                       b.unary(UnaryOp::Square, z)));
+                 return std::vector<ValueId>{};
+               });
+  };
+  for (const bool nested : {false, true})
+    for (const bool mark_block : {false, true}) {
+      const std::string tag = std::string("if-arm outer ") +
+                              (nested ? "nested " : "") +
+                              (mark_block ? "block" : "scalar");
+      auto M = std::make_unique<Model>();
+      M->m.data_pool = ys;
+      Builder b(M->m);
+      M->lp = b.begin_function(FunctionRole::LogProb);
+      const ValueId alpha = b.param(Type::scalar());
+      const ValueId sigma = b.param(Type::scalar());
+      const ValueId yv = b.data(Type::vec((int32_t)ys.size()), 0);
+      auto branch = [&](ValueId shift) {
+        b.if_else(
+            b.cmp(CmpOp::Gt, alpha, b.constant(0.0)),
+            [&] {
+              const ValueId a = b.binary(
+                  BinaryOp::Add,
+                  b.binary(BinaryOp::Mul, b.unary(UnaryOp::Exp, alpha), sigma),
+                  shift);
+              arm_loop(b, yv, a, sigma);
+              b.target_add(b.unary(UnaryOp::Log, a));
+              return std::vector<ValueId>{};
+            },
+            [&] {
+              const ValueId a = b.binary(
+                  BinaryOp::Add, b.binary(BinaryOp::Mul, alpha, alpha), shift);
+              arm_loop(b, yv, a, sigma);
+              return std::vector<ValueId>{};
+            });
+      };
+      if (nested) {
+        // A loop that carries a value is not fused, so its body repeats.
+        b.for_loop(b.constant_i32(0), b.constant_i32(2), {b.constant(0.0)},
+                   [&](ValueId, const std::vector<ValueId>& c) {
+                     branch(c[0]);
+                     return std::vector<ValueId>{
+                         b.binary(BinaryOp::Add, c[0], b.constant(0.25))};
+                   });
+      } else {
+        branch(b.constant(0.0));
+      }
+      b.target_add(b.unary(UnaryOp::Log, sigma));
+      if (mark_block)
+        for (uint32_t oi = 0; oi < (uint32_t)M->m.num_ops(); ++oi) {
+          const ir::Op op = M->m.op(OpId{oi});
+          if (op.kind == OpKind::For && op.n_out == 0)
+            M->m.or_op_law(OpId{oi}, kForBlock);
+        }
+      M->ad = build_reverse_ad(M->m, M->lp, jopt);
+      lower_to_core(M->m);
+      const RegionId fb = M->m.functions[M->ad.fwdbwd_fn].body;
+      const int rev = count_ops(M->m, fb, is_rev_for);
+      if (nested)
+        expect_true(tag + ": repeated arm keeps the inner loop taped",
+                    rev > 0);
+      else
+        expect_true(tag + ": both arms' loops fused (no reverse For)",
+                    rev == 0);
+      const std::vector<std::vector<double>> pts{
+          {0.3, 1.4}, {-0.6, 1.1}, {0.8, 0.9}, {0.3, 1.4}, {-0.2, 1.6}};
+      auto r_i = runner(*M);
+      for (size_t p = 0; p < pts.size(); ++p)
+        check_fd(tag + " fd pt" + std::to_string(p), *r_i, pts[p], 1e-6);
+      if (!jit_available()) continue;
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = M->ad.fwdbwd_fn;
+      auto code = JitRunner::compile(M->m, e, pol, "if_arm_outer");
+      expect_true(tag + " JIT compiles", code && code->compiled());
+      if (!code || !code->compiled()) continue;
+      auto r_a = runner(*M);
+      auto r_j = runner(*M);
+      r_j->set_jit(code);
+      // One runner of each engine across all points, so that a cell left
+      // over from the other arm would show.
+      for (size_t p = 0; p < pts.size(); ++p) {
+        std::vector<double> g_i(2, 0.0), g_j(2, 0.0);
+        const double lp_i = r_a->gradient(pts[p].data(), 1.0, g_i.data());
+        const double lp_j = r_j->gradient(pts[p].data(), 1.0, g_j.data());
+        auto fresh = runner(*M);
+        std::vector<double> g_f(2, 0.0);
+        const double lp_f = fresh->gradient(pts[p].data(), 1.0, g_f.data());
+        const std::string at = tag + " pt" + std::to_string(p);
+        expect_true(at + " lp bits interp == JIT",
+                    std::memcmp(&lp_i, &lp_j, sizeof(double)) == 0);
+        expect_true(at + " grad bits interp == JIT",
+                    std::memcmp(g_i.data(), g_j.data(), 2 * sizeof(double)) ==
+                        0);
+        expect_true(at + " reused runner == fresh runner",
+                    std::memcmp(&lp_i, &lp_f, sizeof(double)) == 0 &&
+                        std::memcmp(g_i.data(), g_f.data(),
+                                    2 * sizeof(double)) == 0);
+      }
+    }
+}
+
+// A fused block loop whose indexed adjoint writes overlap: reads of one
+// parameter vector at shifted positions (x[n - 1], x[n], x[n + 1]) and through
+// two index tables (mu[g[n]] - mu[h[n]]). The block planner takes it, and
+// both engines commit the overlapping scatters lane by lane, in trip order,
+// so the gradient has the bits of the same loop run one trip at a time.
+void test_block_overlapping_scatters() {
+  constexpr int N = 70, K = 9;
+  std::vector<double> g(N), h(N);
+  for (int n = 0; n < N; ++n) {
+    g[n] = (n * 5) % K;
+    h[n] = (n * 2 + 3) % K;
+  }
+  AdOptions jopt;
+  jopt.joint = true;
+  auto build = [&](bool block, bool indirect) {
+    auto M = std::make_unique<Model>();
+    Builder b(M->m);
+    M->lp = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(N));
+    const ValueId mu = b.param(Type::vec(K));
+    const ValueId gt = b.constant_vec(g), ht = b.constant_vec(h);
+    b.for_loop(b.constant_i32(1), b.constant_i32(N - 2), {},
+               [&](ValueId n, const std::vector<ValueId>&) {
+                 const auto at = [&](int shift) {
+                   return b.extract(
+                       x, {b.binary(BinaryOp::IAdd, n, b.constant_i32(shift))});
+                 };
+                 // Three reads of x add three terms to each element, in
+                 // an order that differs from scatter by scatter.
+                 const ValueId d =
+                     indirect
+                         ? b.binary(BinaryOp::Sub,
+                                    b.extract(mu, {b.extract(gt, {n})}),
+                                    b.extract(mu, {b.extract(ht, {n})}))
+                         : b.binary(
+                               BinaryOp::Sub,
+                               b.binary(BinaryOp::Mul, b.constant(1.7),
+                                        b.binary(BinaryOp::Sub, at(1), at(0))),
+                               b.binary(BinaryOp::Sub, at(0), at(-1)));
+                 const ValueId w = b.binary(BinaryOp::Mul, b.constant(0.3),
+                                            indirect ? b.extract(x, {n})
+                                                     : at(0));
+                 b.target_add(b.binary(
+                     BinaryOp::Sub,
+                     b.binary(BinaryOp::Mul, b.constant(-0.5),
+                              b.unary(UnaryOp::Square, d)),
+                     w));
+                 return std::vector<ValueId>{};
+               });
+    if (block)
+      for (OpId oi : M->m.region(M->m.functions[M->lp].body).ops)
+        if (M->m.op(oi).kind == OpKind::For) M->m.or_op_law(oi, kForBlock);
+    M->ad = build_reverse_ad(M->m, M->lp, jopt);
+    lower_to_core(M->m);
+    return M;
+  };
+  std::vector<double> pt(N + K);
+  for (int k = 0; k < N + K; ++k) pt[k] = std::sin(0.7 * k) + 0.1 * k;
+  for (const bool indirect : {false, true}) {
+    const std::string tag =
+        indirect ? "overlapping scatters mu[g[n]] - mu[h[n]]"
+                 : "overlapping scatters x[n - 1], x[n], x[n + 1]";
+    auto B = build(true, indirect);
+    auto S = build(false, indirect);
+    const Function& fb = B->m.functions[B->ad.fwdbwd_fn];
+    bool planned = false;
+    for (OpId oi : B->m.region(fb.body).ops) {
+      const ir::Op op = B->m.op(oi);
+      if (op.kind == OpKind::For && (op.law & kForBlock))
+        planned = planned || plan_block_loop(B->m, fb, op.first_region);
+    }
+    expect_true(tag + ": the block planner takes the fused loop", planned);
+    auto rb = runner(*B);
+    auto rs = runner(*S);
+    check_fd(tag + " fd", *rb, pt, 1e-6);
+    std::vector<double> gb(N + K), gs(N + K);
+    const uint64_t before = interp_block_runs();
+    const double lb = rb->gradient(pt.data(), 1.0, gb.data());
+    expect_true(tag + ": blocks ran", interp_block_runs() > before);
+    const double ls = rs->gradient(pt.data(), 1.0, gs.data());
+    // The scatters change only the gradient; the forward's sum is the
+    // engines' own business (1 ULP apart on the indirect loop).
+    expect_close(tag + ": block lp vs trip-at-a-time lp", lb, ls, 1e-14);
+    bool same = true;
+    for (int k = 0; k < N + K; ++k) same = same && same_bits(gb[k], gs[k]);
+    expect_true(tag + ": block gradient bits == trip-at-a-time gradient",
+                same);
+    if (!jit_available()) continue;
+    JitPolicy pol;
+    pol.mode = JitMode::Force;
+    JitEntries e;
+    e.fwd = B->ad.fwdbwd_fn;
+    auto code = JitRunner::compile(B->m, e, pol, "overlapping scatters");
+    expect_true(tag + " JIT compiles", code && code->compiled());
+    if (!code || !code->compiled()) continue;
+    auto rj = runner(*B);
+    rj->set_jit(code);
+    std::vector<double> gj(N + K);
+    const double lj = rj->gradient(pt.data(), 1.0, gj.data());
+    same = same_bits(lj, lb);
+    for (int k = 0; k < N + K; ++k) same = same && same_bits(gj[k], gb[k]);
+    expect_true(tag + ": JIT bits == interpreter bits", same);
+  }
+}
+
 void test_activity_primal_reads_and_inplace_linear_adj() {
   auto count_tape_f64 = [](const Module& m, uint32_t fn_idx) {
     int64_t pushed = 0, popped = 0;
@@ -8585,9 +8827,10 @@ void test_interp_flat_vm_parity() {
                 same_bits(vals[(size_t)rm.val_offset[res[0].v]], 1.0));
   }
 
-  // Case 12: Manually marked kForChunkReduce loop with >256 body ops (exceeds
-  // block planner limit) must use the 64-lane canonical chunk-reduction tree in
-  // exec_for_64, giving 1.0 for [1e16, 1, -1e16, 0, ...] instead of 0.0.
+  // Case 12: Manually marked kForChunkReduce loop whose body needs more
+  // value tiles than the block planner's bank holds must use the 64-lane
+  // canonical chunk-reduction tree in exec_for_64, giving 1.0 for
+  // [1e16, 1, -1e16, 0, ...] instead of 0.0.
   {
     Module cm;
     Builder cb(cm);
@@ -8597,8 +8840,8 @@ void test_interp_flat_vm_parity() {
     cb.for_loop(cb.constant_i32(0), cb.constant_i32(63), {},
                 [&](ValueId iv, const std::vector<ValueId>&) {
                   ValueId v = cb.extract(arr, {iv});
-                  // >256 pure ops so plan_block_loop rejects the body.
-                  for (int k = 0; k < 260; ++k)
+                  // More value tiles than plan_block_loop's bank holds.
+                  for (int k = 0; k < 1100; ++k)
                     v = cb.binary(BinaryOp::Add, v, zero);
                   cb.target_add(v);
                   return std::vector<ValueId>{};
@@ -8634,7 +8877,7 @@ void test_interp_flat_vm_parity() {
       b.for_loop(b.constant_i32(0), b.constant_i32(64), {},
                  [&](ValueId iv, const std::vector<ValueId>&) {
                    ValueId v = b.extract(arr, {iv});
-                   for (int k = 0; k < 260; ++k)
+                   for (int k = 0; k < 1100; ++k)
                      v = b.binary(BinaryOp::Add, v, zero);
                    b.target_add(v);
                    return std::vector<ValueId>{};
@@ -8676,7 +8919,7 @@ void test_interp_flat_vm_parity() {
                  [&](ValueId iv, const std::vector<ValueId>&) {
                    ValueId v0 = b.extract(a0, {iv});
                    ValueId v1 = b.extract(a1, {iv});
-                   for (int k = 0; k < 260; ++k)
+                   for (int k = 0; k < 1100; ++k)
                      v0 = b.binary(BinaryOp::Add, v0, zero);
                    b.target_add(v0);
                    b.target_add(v1);
@@ -8719,7 +8962,7 @@ void test_interp_flat_vm_parity() {
                        },
                        [&] { return std::vector<ValueId>{}; });
                    ValueId v = b.extract(arr, {iv});
-                   for (int k = 0; k < 260; ++k)
+                   for (int k = 0; k < 1100; ++k)
                      v = b.binary(BinaryOp::Add, v, zero);
                    b.target_add(v);
                    return std::vector<ValueId>{};
@@ -8773,7 +9016,7 @@ void test_interp_flat_vm_parity() {
                  [&](ValueId iv, const std::vector<ValueId>&) {
                    ValueId v1 = b.extract(a1, {iv});
                    ValueId v2 = b.extract(a2, {iv});
-                   for (int k = 0; k < 260; ++k)
+                   for (int k = 0; k < 1100; ++k)
                      v1 = b.binary(BinaryOp::Add, v1, zero);
                    b.target_add(v1);
                    b.target_add(v2);
@@ -9557,6 +9800,8 @@ int main() {
       {"zero_values_prefix", test_zero_values_prefix},
       {"lazy_branch_adjoint_zeroing", test_lazy_branch_adjoint_zeroing},
       {"fused_independent_loops", test_fused_independent_loops},
+      {"fused_loop_reads_if_arm_value", test_fused_loop_reads_if_arm_value},
+      {"block_overlapping_scatters", test_block_overlapping_scatters},
       {"activity_primal_reads_and_inplace_linear_adj",
        test_activity_primal_reads_and_inplace_linear_adj},
       {"deferred_adj_zero_and_overwrite", test_deferred_adj_zero_and_overwrite},

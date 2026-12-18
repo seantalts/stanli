@@ -1227,6 +1227,7 @@ struct BlockScratch {
   std::vector<uint8_t> smask;
   struct DeferredIdx {
     double* dst;
+    int64_t len;    // of the array at dst
     int64_t first;  // the first index of consecutive ones, or -1
     const double* val;
     const double* idx;
@@ -2875,7 +2876,7 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
             if (!index_in_bounds(ix[l], dlen)) return false;
         }
         sc.deferred.push_back(
-            {real_cell(dv), I.flag ? (int64_t)ix[0] : -1, tile(I.a), ix});
+            {real_cell(dv), dlen, I.flag ? (int64_t)ix[0] : -1, tile(I.a), ix});
         break;
       }
       case K::AccUnary:
@@ -3047,10 +3048,22 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
   };
   const auto commit_deferred = [&](int64_t n) {
     // A scatter to consecutive elements adds once to each element, so when
-    // every scatter is one, each element still gets its adds in scatter
-    // order if they run scatter by scatter.
+    // every scatter is one, each element still gets its adds in trip order
+    // if they run scatter by scatter, unless two of them add to one array
+    // at different indices (x[n] and x[n - 1]): an element then takes one
+    // trip's add from the second scatter before a later trip's add from
+    // the first. Those run lane by lane. BlockGen::commit_deferred makes
+    // the same choice.
     bool consecutive = true;
-    for (const auto& di : sc.deferred) consecutive &= di.first >= 0;
+    for (size_t a = 0; a < sc.deferred.size() && consecutive; ++a) {
+      const auto& da = sc.deferred[a];
+      consecutive = da.first >= 0;
+      for (size_t b = 0; b < a && consecutive; ++b) {
+        const auto& db = sc.deferred[b];
+        consecutive = db.idx == da.idx || da.dst + da.len <= db.dst ||
+                      db.dst + db.len <= da.dst;
+      }
+    }
     if (consecutive) {
       for (const auto& di : sc.deferred) {
         double* __restrict d = di.dst + di.first;

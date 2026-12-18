@@ -2190,6 +2190,18 @@ void ReverseAd::assign_cells() {
       it->second = lca(it->second, r);
     }
   }
+  // A class that an If arm owns and a fused loop's forward adds to
+  // (outer_cell_ok) must be zero before the arm runs, not when its reverse
+  // starts: it is zeroed on entry with the top-level cells.
+  std::set<uint32_t> at_entry;
+  for (size_t v = 0; v < fused_outer_.size(); ++v) {
+    if (!fused_outer_[v]) continue;
+    const uint32_t root = cell_class(ValueId{(uint32_t)v});
+    const auto it = class_owner.find(root);
+    if (it != class_owner.end() && it->second != fn.body &&
+        !fused_body_[it->second.v])
+      at_entry.insert(root);
+  }
   // Place top-level cells (owned by fn.body) first in [0, fn.n_adj_entry) so
   // run_backward zeroes them in one contiguous pass; region-owned cells sit
   // after and are zeroed lazily by AdjZero when their owning region runs.
@@ -2199,11 +2211,14 @@ void ReverseAd::assign_cells() {
     fn.adj_cell_offset.push_back(offset);
     offset += m_.types[root].size();
   };
+  auto entry_zeroed = [&](uint32_t root) {
+    return class_owner[root] == fn.body || at_entry.count(root) != 0;
+  };
   for (uint32_t root : roots)
-    if (class_owner[root] == fn.body) assign_root(root);
+    if (entry_zeroed(root)) assign_root(root);
   fn.n_adj_entry = offset;
   for (uint32_t root : roots)
-    if (class_owner[root] != fn.body) assign_root(root);
+    if (!entry_zeroed(root)) assign_root(root);
   for (size_t v = 0; v < info_.def_region.size(); ++v) {
     if (!info_.def_region[v].valid() || !active(m_, ValueId{(uint32_t)v}) ||
         va_[v])
@@ -2219,7 +2234,8 @@ void ReverseAd::assign_cells() {
       members_[fn.val_to_adj_cell[v]].push_back((uint32_t)v);
   owned_.assign(m_.regions.size(), {});
   for (const auto& co : class_owner)
-    owned_[co.second.v].push_back(ValueId{co.first});
+    if (!at_entry.count(co.first))
+      owned_[co.second.v].push_back(ValueId{co.first});
 }
 
 bool ReverseAd::pullback(const Op& op) const {
@@ -2732,18 +2748,24 @@ void ReverseAd::plan_fused_loops() {
 // The forward of a fused loop adds to the cells of the active values that
 // its body reads from outside. Such a cell must be the value's own (not an
 // adjoint as a value, va_), must not be zeroed again before the reverse
-// sweep reaches the value's definition (every value of its class sits in
-// the function's body, which zeroes nothing, or in a fused loop's body,
-// which zeroes its cells before each trip's forward), and no value of the
-// class may be defined at or after the loop (a later version would take
-// over the cell first).
+// sweep reaches the value's definition, and no value of the class may be
+// defined at or after the loop (a later version would take over the cell
+// first). Every value of its class sits in the function's body, which
+// zeroes nothing; in a fused loop's body, which zeroes its cells before
+// each trip's forward; or in an If arm that runs at most once and holds
+// the loop, whose cell assign_cells then zeroes on entry with the
+// top-level cells instead of when the arm's reverse starts.
 bool ReverseAd::outer_cell_ok(ValueId v, OpId loop) const {
   if (va_[v.v]) return false;
   const uint32_t root = cell_class(v);
   const RegionId owner = class_owner_[root];
-  return owner.valid() &&
-         (owner == m_.functions[fn_idx_].body || fused_body_[owner.v]) &&
-         class_max_ord_[root] < enter_ord_[loop.v];
+  if (!owner.valid() || class_max_ord_[root] >= enter_ord_[loop.v])
+    return false;
+  if (owner == m_.functions[fn_idx_].body || fused_body_[owner.v]) return true;
+  const OpId arm_of = info_.region_owner[owner.v];
+  return !info_.region_repeated[owner.v] && arm_of.valid() &&
+         m_.op(arm_of).kind == OpKind::If &&
+         inside(info_.op_region[loop.v], owner);
 }
 
 // Which values each looping region saves, and which in-place Inserts save

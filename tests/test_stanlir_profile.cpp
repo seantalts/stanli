@@ -386,9 +386,10 @@ void test_zero_trip_while_and_block_replay_exception() {
   }
 
   // 3. ColdCtx control-flow profiling regression: valid Core IR kForBlock |
-  // kForChunkReduce loop (>256 body ops so plan_block_loop rejects it) with
-  // lane-5 Reject executes via ColdCtx::exec_for_64 and must record child op
-  // counts, trip count, and parent tick attribution after rejection.
+  // kForChunkReduce loop (more value tiles than plan_block_loop's bank
+  // holds, so it rejects the body) with lane-5 Reject executes via
+  // ColdCtx::exec_for_64 and must record child op counts, trip count, and
+  // parent tick attribution after rejection.
   {
     auto M = make([](Builder& b) {
       const ValueId th = b.param(Type::scalar());
@@ -397,7 +398,7 @@ void test_zero_trip_while_and_block_replay_exception() {
                  [&](ValueId iv, const std::vector<ValueId>&) {
                    const ValueId fi = b.cast(CastOp::ToF64, iv);
                    ValueId v = b.binary(BinaryOp::Add, th, fi);
-                   for (int k = 0; k < 260; ++k)
+                   for (int k = 0; k < 1100; ++k)
                      v = b.binary(BinaryOp::Add, v, zero);
                    const ValueId bad = b.cmp(CmpOp::Eq, iv, b.constant_i32(5));
                    b.if_else(

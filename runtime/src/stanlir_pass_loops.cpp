@@ -453,18 +453,13 @@ namespace pass_detail {
 // (interpreter); at 16 to 1024 trips the loop wins too. A body with pow takes
 // a scalar pullback call per lane and loses to the vector form (25% at 40
 // trips), as does one with a density call (2.6x for a two-normal mixture).
-// Two later refusals leave a kept loop running one trip at a time, which
-// the interpreter does far slower than the vector form, so the rule checks
-// for them here, before AD has marked what is active, by taking every real
-// value as active. AD tapes a loop instead of fusing it when the loop reads
-// an active value defined in an If arm (plan_fused_loops), so every real
+// AD tapes a loop instead of fusing it when the loop reads an active value
+// defined inside another loop (plan_fused_loops, outer_cell_ok), and a
+// kept loop that runs one trip at a time is far slower in the interpreter
+// than the vector form. So the rule checks for that here, before AD has
+// marked what is active, by taking every real value as active: every real
 // value that the body reads from outside must be defined in the function's
-// top region (the loop itself may sit in an If arm, such as the one that
-// unswitching makes for an argument check). The block planner refuses two
-// indexed adjoint writes into one container at different offsets, so no real
-// container may be read at two different indices. Kept loops of these shapes,
-// 5000 trips, interpreter: a real value defined in an If arm, 54 -> 246 us;
-// mu[g[n]] - mu[h[n]], 81 -> 392 us (the JIT gained 9% and 24% on them).
+// top region or in an If arm around the loop that no loop encloses.
 bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
   const Function& fn = m.functions[fn_idx];
   const Op loop = m.op(li);
@@ -517,32 +512,40 @@ bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
     for (int k = 0; k < op.n_regions; ++k)
       for (ValueId a : m.region(op, k).args) body_vals.insert(a.v);
   });
-  // The real values that the body reads from outside, and the index at
-  // which it reads each real container.
+  // The real values that the body reads from outside.
   std::unordered_set<uint32_t> outer;
-  std::unordered_map<uint32_t, uint32_t> index_of;
   walk_region(m, loop.region_id(0), [&](OpId oi, RegionId) {
     const Op op = m.op(oi);
     for (int k = 0; k < op.n_in; ++k) {
       const ValueId v = m.in(op, k);
       if (f64(m, v) && !body_vals.count(v.v)) outer.insert(v.v);
     }
-    if (op.kind == OpKind::Extract && op.n_in == 2 && f64(m, m.in(op, 0)) &&
-        !body_vals.count(m.in(op, 0).v)) {
-      const auto ins = index_of.emplace(m.in(op, 0).v, m.in(op, 1).v);
-      if (!ins.second && ins.first->second != m.in(op, 1).v) ok = false;
-    }
   });
-  if (!ok) return false;
   if (!outer.empty()) {
-    const Region& top = m.region(fn.body);
     for (ValueId p : fn.params) outer.erase(p.v);
-    for (ValueId a : top.args) outer.erase(a.v);
-    for (OpId oi : top.ops) {
-      const Op op = m.op(oi);
-      for (int k = 0; k < op.n_out && !outer.empty(); ++k)
-        outer.erase(m.out(op, k).v);
-      if (outer.empty()) break;
+    // The regions from the top to the loop, up to the first one that a
+    // loop (rather than an If) opens.
+    std::vector<RegionId> path;
+    const std::function<bool(RegionId, bool)> find = [&](RegionId r,
+                                                         bool arms) {
+      if (arms) path.push_back(r);
+      for (OpId oi : m.region(r).ops) {
+        if (oi == li) return true;
+        const Op op = m.op(oi);
+        for (int k = 0; k < op.n_regions; ++k)
+          if (find(op.region_id(k), arms && op.kind == OpKind::If))
+            return true;
+      }
+      if (arms) path.pop_back();
+      return false;
+    };
+    find(fn.body, true);
+    for (RegionId r : path) {
+      for (ValueId a : m.region(r).args) outer.erase(a.v);
+      for (OpId oi : m.region(r).ops) {
+        const Op op = m.op(oi);
+        for (int k = 0; k < op.n_out; ++k) outer.erase(m.out(op, k).v);
+      }
     }
     if (!outer.empty()) return false;
   }

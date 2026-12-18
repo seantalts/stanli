@@ -1502,14 +1502,27 @@ struct BlockGen {
     if (I.b == p.iv) return b().add(b().add(lo_, s), l);
     return b().f64_to_i64(lane_ld(Type::F64, I.b, l));
   }
+  // Whether the deferred scatters may commit scatter by scatter: every one
+  // adds to consecutive elements, and two that add to one array read the
+  // same index (the interpreter's commit_deferred makes the same choice).
+  bool consecutive_commit(const std::vector<const Instr*>& acc) const {
+    for (size_t a = 0; a < acc.size(); ++a) {
+      if (!acc[a]->flag) return false;
+      const ValueId va{acc[a]->v};
+      for (size_t c = 0; c < a; ++c) {
+        const ValueId vc{acc[c]->v};
+        if (acc[c]->b != acc[a]->b && e.coff(va) < e.coff(vc) + e.L(vc) &&
+            e.coff(vc) < e.coff(va) + e.L(va))
+          return false;
+      }
+    }
+    return true;
+  }
   void commit_deferred(Value s, Value n) {
     std::vector<const Instr*> acc;
-    bool consecutive = true;
     for (const Instr& I : p.code)
-      if (I.k == K::AccIndex) {
-        acc.push_back(&I);
-        consecutive = consecutive && I.flag;
-      }
+      if (I.k == K::AccIndex) acc.push_back(&I);
+    const bool consecutive = consecutive_commit(acc);
     if (acc.empty()) return;
     const auto cell_base = [&](const Instr& I) {
       return b().add(e.A_, ci(e.coff(ValueId{I.v}) * 8));
