@@ -387,5 +387,121 @@ def test_transformed_data_resize_across_seeds():
     assert len(seen_sizes) >= 2, f"expected parameter resize across seeds, saw {seen_sizes}"
 
 
+RESIZED = """
+data {
+  int<lower=1> J;
+  int<lower=1> N;
+  array[N] int<lower=1, upper=J> g;
+  vector[N] y;
+}
+transformed data {
+  int K = discrete_range_rng(2, 6);
+}
+parameters {
+  vector[K] b;
+  real mu;
+  real<lower=0> tau;
+  vector[J] a;
+}
+model {
+  b ~ normal(0, 1);
+  mu ~ normal(0, 1);
+  tau ~ normal(0, 1);
+  a ~ normal(mu, tau);
+  y ~ normal(a[g], 1);
+}
+"""
+
+
+def test_latent_block_follows_a_resize_before_it():
+    # The run seed changes the size of b, which comes before the latent block,
+    # so the latent index must come from the model rebuilt under that seed.
+    data = {"J": 4, "N": 12, "g": [1, 2, 3, 4] * 3,
+            "y": [0.3, -0.2, 1.1, 0.4, 0.5, -0.1, 0.9, 0.2, 0.1, 0.0, 1.3,
+                  0.6]}
+    built = stanli.Model(stan_code=RESIZED, data=data)
+    n_built = built.n_unconstrained
+    for seed in range(1, 41):
+        m = stanli.Model(stan_code=RESIZED, data=data)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            whitened, rep = stanli.laplace_whiten(m, latent=["a"], seed=seed)
+        if rep.n == n_built:
+            continue
+        assert list(rep.latent_index) == list(range(rep.n - 4, rep.n)), (
+            seed, rep.n, rep.latent_index)
+        assert rep.n_theta == rep.n - 4
+        val, grad = whitened.log_prob_grad(np.zeros(rep.n))
+        assert np.isfinite(val) and np.all(np.isfinite(grad))
+        return
+    raise AssertionError("no seed in 1..40 resized the parameters")
+
+
+def _same(a, b):
+    return np.array_equal(np.asarray(a), np.asarray(b))
+
+
+def test_builder_arrays_go_straight_to_whiten():
+    # The builder's CSC arrays need no scipy round trip: whitening with them
+    # gives the model that whitening with report.L gives.
+    for model, kwargs in ((centred(), dict(latent=["alpha"], seed=1)),
+                          (stanli.Model(stan_code=SADDLE),
+                           dict(latent=["y"], init=np.zeros(2)))):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            whitened, rep = stanli.laplace_whiten(model, **kwargs)
+        assert isinstance(rep.L, scipy.sparse.csc_matrix)
+        lowrank = whitened._whitening[5]
+        via = model.whiten(rep.q_hat, rep.perm, rep.L, lowrank=lowrank)
+        for got, want in zip(whitened._whitening[:5], via._whitening[:5]):
+            assert _same(got, want)
+        rng = np.random.default_rng(2)
+        for _ in range(3):
+            z = 0.3 * rng.standard_normal(rep.n)
+            a, b = whitened.log_prob_grad(z), via.log_prob_grad(z)
+            assert a[0] == b[0] and _same(a[1], b[1])
+
+
+def test_report_factor_is_a_tuple_without_scipy():
+    from unittest import mock
+    m = centred()
+    want_model, want = stanli.laplace_whiten(m, latent=["alpha"], seed=1)
+    with mock.patch.dict(sys.modules, {"scipy": None, "scipy.sparse": None}):
+        whitened, rep = stanli.laplace_whiten(m, latent=["alpha"], seed=1)
+    indptr, indices, data = rep.L
+    assert _same(indptr, want.L.indptr) and _same(indices, want.L.indices)
+    assert _same(data, want.L.data)
+    z = np.linspace(-0.5, 0.5, rep.n)
+    a, b = whitened.log_prob_grad(z), want_model.log_prob_grad(z)
+    assert a[0] == b[0] and _same(a[1], b[1])
+    via = m.whiten(rep.q_hat, rep.perm, rep.L)
+    assert via.log_prob_grad(z)[0] == a[0]
+
+
+def test_default_pathfinder_draws_come_from_the_runtime():
+    import ctypes
+    import stanli.laplace as lp
+
+    def mean(m, num_draws):
+        out = np.empty(m.n_unconstrained)
+        err = ctypes.create_string_buffer(4096)
+        interrupted = ctypes.c_int(0)
+        rc = lp._lib.stanli_pathfinder_mean_with_poll(
+            m._handle, 3, 1, num_draws, lp._dptr(out),
+            lp._SamplePollCallback(), None, ctypes.byref(interrupted), err,
+            len(err))
+        assert rc == 0, err.value
+        return out
+
+    # max(1000, min(20 n, 20000, 25000000 // n)): 1000 for n = 17, 1300 for
+    # n = 65.
+    for j, count in ((J, 1000), (60, 1300)):
+        m = stanli.Model(stan_code=CENTRED, data=radon_data(J=j, N=240, seed=5))
+        assert m.n_unconstrained == j + 5
+        assert _same(mean(m, 0), mean(m, count))
+        assert _same(lp._pathfinder_mean(m, 3, m.n_unconstrained),
+                     mean(m, count))
+
+
 if __name__ == "__main__":
     sys.exit(main())

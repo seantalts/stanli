@@ -1132,6 +1132,10 @@ int stanli_pathfinder_inits_with_poll(stanli_model* m, uint32_t seed,
  * by R and Python laplace_whiten so both compute the exact same starting point
  * without transferring the full draw matrix or diverging in summation order.
  *
+ * `num_draws` 0 picks the count that laplace_whiten uses by default,
+ * max(1000, min(20 n, 20000, 25000000 / n)) for n = n_unconstrained; a
+ * positive count is used as given and a negative one is refused.
+ *
  * Non-finite filtering is whole-row: any draw with at least one non-finite
  * coordinate is excluded from the mean, and zero finite draws fails with a
  * nonzero return code. `poll`, when non-null, is asked periodically; a nonzero

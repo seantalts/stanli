@@ -2,8 +2,10 @@
 
 See `laplace_whiten`. The builder itself runs in the native library
 (stanli_laplace_whiten); this module chooses the latent block and the
-starting point, and returns the result as scipy matrices. Needs scipy; the
-rest of the package does not.
+starting point. It hands the builder's CSC arrays straight to
+`Model.whiten`, and needs scipy only to return ``report.L`` as a scipy matrix:
+without scipy, ``report.L`` is the ``(indptr, indices, data)`` tuple that
+`Model.whiten` also takes.
 """
 import ctypes
 import time
@@ -166,7 +168,9 @@ def _block_index(model, latent):
 def _pathfinder_mean(model, seed, n):
     if n <= 0:
         return np.empty(0, dtype=np.float64)
-    num_draws = max(1000, min(20 * n, 20000, 25_000_000 // n))
+    # num_draws 0 lets the runtime choose the count, so that R and Python
+    # share one policy.
+    num_draws = 0
     mean = np.empty(n, dtype=np.float64)
     err = ctypes.create_string_buffer(4096)
 
@@ -184,6 +188,16 @@ def _pathfinder_mean(model, seed, n):
         raise RuntimeError("Pathfinder failed (" + msg
                            + "); pass init= to choose the starting point")
     return mean
+
+
+def _report_factor(out, n):
+    """``report.L``: a scipy CSC matrix, or the CSC tuple without scipy."""
+    parts = (out["col_ptr"], out["row_idx"], out["values"])
+    try:
+        import scipy.sparse as sp
+    except ImportError:
+        return parts
+    return sp.csc_matrix(parts[::-1], shape=(n, n))
 
 
 def _run(model, q_start, iu, opts):
@@ -303,13 +317,13 @@ def laplace_whiten(model, latent=None, *, init=None, seed=None, max_outer=60,
     mode search stops at ``max_outer`` (or ``inner_iter``) without converging,
     the builder warns: raise that limit, or sample the whitened model with
     ``metric="diag_e"`` and metric adaptation enabled (``adapt_metric=True``).
-    Needs scipy.
+    ``report.L`` is a scipy CSC matrix when scipy is installed, and
+    otherwise the ``(indptr, indices, data)`` tuple of its CSC arrays.
 
     `init` is an unconstrained starting point that replaces Pathfinder.
     `keep_precision` stores the repaired Q' on the report as a dense array.
     """
     _experimental("Laplace whitening", _LAPLACE_WHITENING_ADVICE)
-    import scipy.sparse as sp
     t0 = time.time()
     if repair not in _REPAIRS:
         raise ValueError('repair must be "abs", "abs_dense" or "clip"')
@@ -350,10 +364,13 @@ def laplace_whiten(model, latent=None, *, init=None, seed=None, max_outer=60,
         opts.keep_precision = int(bool(keep_precision))
         rep, out = _run(model, q_start, np.ascontiguousarray(iu, dtype=np.int64),
                         opts)
-        L = sp.csc_matrix((out["values"], out["row_idx"], out["col_ptr"]),
-                          shape=(n, n))
+        # The builder's arrays are already in the form the runtime takes:
+        # CSC with each column's diagonal first, and row-major n by k
+        # low-rank factors.
         lowrank = (out["c"], out["b"], out["w"]) if rep.rank else None
-        whitened = model.whiten(out["q_hat"], out["perm"], L, lowrank=lowrank)
+        whitened = model.whiten(
+            out["q_hat"], out["perm"],
+            (out["col_ptr"], out["row_idx"], out["values"]), lowrank=lowrank)
     for message in out["warnings"]:
         warnings.warn(message, RuntimeWarning, stacklevel=2)
     spectrum = rep.has_spectrum
@@ -372,7 +389,8 @@ def laplace_whiten(model, latent=None, *, init=None, seed=None, max_outer=60,
         theta_start=out["theta_start"], n_clipped=rep.n_clipped,
         min_eigenvalue=rep.min_eigenvalue if spectrum else None,
         max_eigenvalue=rep.max_eigenvalue if spectrum else None,
-        nnz_L=rep.nnz, ordering="amd", perm=out["perm"], L=L,
+        nnz_L=rep.nnz, ordering="amd", perm=out["perm"],
+        L=_report_factor(out, n),
         gradients=gradients, pathfinder_seconds=pathfinder_seconds,
         wall_seconds=time.time() - t0, outer=outer,
         precision=out["precision"], rank=rep.rank, n_colors=rep.n_colors,

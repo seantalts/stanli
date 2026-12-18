@@ -1521,7 +1521,9 @@ SEXP stanli_r_pathfinder_mean(SEXP m, SEXP seed, SEXP num_draws,
   poll_reset();
   stanli_model* mm = model_ptr(m);
   const int ndraw = asInteger(num_draws);
-  if (ndraw <= 0) error("num_draws must be positive");
+  /* 0 lets the runtime choose the count (laplace_whiten's default). */
+  if (ndraw == NA_INTEGER || ndraw < 0)
+    error("num_draws must be 0 (the default) or positive");
   const int64_t n = p_n_unconstrained(mm);
   const uint32_t u_seed = check_uint32_seed(seed, "seed");
   const int cid = asInteger(chain_id);
@@ -1545,7 +1547,12 @@ SEXP stanli_r_pathfinder_mean(SEXP m, SEXP seed, SEXP num_draws,
     UNPROTECT(1);
     return out;
   }
-  /* Fallback for an older runtime without stanli_pathfinder_mean_with_poll. */
+  /* Fallback for an older runtime without stanli_pathfinder_mean_with_poll.
+   * Only the runtime knows the default count. */
+  if (ndraw == 0)
+    error(
+        "this stanli runtime is too old to choose Pathfinder's draw count; "
+        "update it with stanli_install()");
   return pathfinder_mean_via_inits(mm, u_seed, cid, ndraw, n);
 }
 

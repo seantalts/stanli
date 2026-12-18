@@ -2151,12 +2151,13 @@ int stanli_pathfinder_mean_with_poll(stanli_model* m, uint32_t seed,
   try {
     if (m == nullptr) throw std::invalid_argument("null model");
     const HandleStack stack(*m);
+    const int64_t n = m->ex->n_params();
+    if (num_draws == 0) num_draws = stanli::laplace::pathfinder_start_draws(n);
     Rules rules;
     rules.chain_ids(chain_id, 1);
     rules.at_least("num_draws", num_draws, 1);
     if (!rules.ok()) throw std::invalid_argument(rules.problem());
 
-    const int64_t n = m->ex->n_params();
     if (n > 0 && mean_out == nullptr)
       throw std::invalid_argument("null mean_out buffer");
 
