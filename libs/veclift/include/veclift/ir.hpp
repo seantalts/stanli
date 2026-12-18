@@ -46,7 +46,9 @@
 //     wherever the access's operands are defined, and nothing else (no
 //     other thread) uses it while the function runs. A load may then run
 //     earlier than written, or on a path that did not run it, and a word
-//     may be written back with the value that it holds.
+//     may be written back with the value that it holds. When optimize()
+//     moves the code that computes an access's base or index to an
+//     earlier block, it clears the access's movable tag.
 //   * nomem (calls): the callee reads and writes no memory that the
 //     function can see (a function of its arguments, such as log).
 #ifndef VECLIFT_IR_HPP

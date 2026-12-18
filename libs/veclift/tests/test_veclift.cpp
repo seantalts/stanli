@@ -3608,8 +3608,9 @@ void test_licm_address_in_loop() {
       b.set_block(body);
       Value q = b.sub(p, b.ci64(8));
       Value v;
+      // i64_to_f64(q) moves to the preheader and takes q with it.
       if (kind == 0) {
-        v = b.load(Type::F64, q, 0, kRo);
+        v = b.add(b.load(Type::F64, q, 0, kRo), b.i64_to_f64(q));
       } else {
         Value w = b.load(Type::F64, q, 0, kRw);
         b.store(b.add(w, b.cf64(1)), q, 0, kRw);
@@ -3619,49 +3620,60 @@ void test_licm_address_in_loop() {
       b.set_block(done);
       b.ret(acc);
     }
-    {
-      Function o = fn;
-      optimize(o);
+    // optimize() must leave IR whose tags still hold, so that a second
+    // optimize() (or compile(), which optimizes again) cannot move the
+    // load ahead of the loop either.
+    Function once = fn;
+    optimize(once);
+    for (int round = 1; round <= 2; ++round) {
+      Function o = once;
+      if (round == 2) optimize(o);
       std::string err;
       expect(verify(o, &err), what + ": verifies: " + err);
       const int pre_mem = count_op(o, Op::Load, {pre});
-      expect(pre_mem == 0,
-             what + ": " + std::to_string(pre_mem) + " loads in the preheader");
+      expect(pre_mem == 0, what + ": " + std::to_string(pre_mem) +
+                               " loads in the preheader after " +
+                               std::to_string(round) + " optimize()");
     }
     if (!install_supported() || !host_can_run(Target::host())) continue;
-    Code code;
-    std::string err;
-    if (!compile(fn, Target::host(), code, &err)) {
-      expect(false, what + ": compile: " + err);
-      continue;
-    }
-    ExecMem m;
-    if (!install(code, m, &err)) {
-      expect(false, what + ": install: " + err);
-      continue;
-    }
-    using F = double (*)(int64_t, const void*);
-    const F f = entry_as<F>(m);
-    double buf[2] = {2.5, -1};
-    const double r = f(3, &buf[1]);
-    const double want =
-        kind ? 3.0 * (double)(int64_t)(intptr_t)&buf[0] : 3 * 2.5;
-    expect(r == want && buf[0] == (kind ? 5.5 : 2.5),
-           what + ": n = 3 gives " + std::to_string(r) +
-               " and [q] = " + std::to_string(buf[0]));
+    // The raw IR, and the IR that optimize() returned, through compile().
+    for (int pass = 0; pass < 2; ++pass) {
+      const std::string how = what + (pass ? " after optimize()" : "");
+      Code code;
+      std::string err;
+      if (!compile(pass ? once : fn, Target::host(), code, &err)) {
+        expect(false, how + ": compile: " + err);
+        continue;
+      }
+      ExecMem m;
+      if (!install(code, m, &err)) {
+        expect(false, how + ": install: " + err);
+        continue;
+      }
+      using F = double (*)(int64_t, const void*);
+      const F f = entry_as<F>(m);
+      double buf[2] = {2.5, -1};
+      const double r = f(3, &buf[1]);
+      const double qd = (double)(int64_t)(intptr_t)&buf[0];
+      double want = 0;
+      for (int k = 0; k < 3; ++k) want += kind ? qd : 2.5 + qd;
+      expect(r == want && buf[0] == (kind ? 5.5 : 2.5),
+             how + ": n = 3 gives " + std::to_string(r) +
+                 " and [q] = " + std::to_string(buf[0]));
 #ifndef _WIN32
-    // In a child, so that a fault shows as a failure.
-    const pid_t pid = fork();
-    if (pid == 0) _exit(f(0, nullptr) == 0 ? 0 : 1);
-    int status = 0;
-    waitpid(pid, &status, 0);
-    expect(
-        WIFEXITED(status) && WEXITSTATUS(status) == 0,
-        what + ": n = 0, p = nullptr (status " + std::to_string(status) + ")");
+      // In a child, so that a fault shows as a failure.
+      const pid_t pid = fork();
+      if (pid == 0) _exit(f(0, nullptr) == 0 ? 0 : 1);
+      int status = 0;
+      waitpid(pid, &status, 0);
+      expect(
+          WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          how + ": n = 0, p = nullptr (status " + std::to_string(status) + ")");
 #else
-    expect(f(0, nullptr) == 0, what + ": n = 0, p = nullptr");
+      expect(f(0, nullptr) == 0, how + ": n = 0, p = nullptr");
 #endif
-    release(m);
+      release(m);
+    }
   }
 }
 
