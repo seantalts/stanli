@@ -1366,6 +1366,9 @@ add_test(NAME test_check_protocol
   COMMAND ${Python3_EXECUTABLE} tests/test_check_protocol.py
           $<TARGET_FILE:check_protocol_points>
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_check_jit_bits
+  COMMAND ${Python3_EXECUTABLE} tests/test_check_jit_bits.py
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 if(STANLI_ENABLE_JIT)
   # The JIT through JitRunner on hand-built modules: fork, threads, large
   # frames and the pullback bits that test_adjoint checks.
@@ -1535,6 +1538,17 @@ if(NOT EMSCRIPTEN)
   add_test(NAME callback_geometry
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_callback_geometry.py
             $<TARGET_FILE:stanli_check> $<TARGET_FILE:execution_manifest>
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  # A reduce_sum keeps its own site only in a build with STAN_THREADS.
+  if(STANLI_THREADS AND NOT EMSCRIPTEN)
+    set(_manifest_threads ON)
+  else()
+    set(_manifest_threads OFF)
+  endif()
+  add_test(NAME execution_manifest_program
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_execution_manifest_program.py
+            $<TARGET_FILE:stanli_check> $<TARGET_FILE:execution_manifest>
+            ${_manifest_threads}
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   # Native hosts initialize the sanitizer runtime before the C ABI library;
   # an ordinary Python interpreter cannot load that library with ctypes.

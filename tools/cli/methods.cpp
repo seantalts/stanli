@@ -141,6 +141,7 @@ class MethodOutput {
         const int64_t id = chain_id_of(inv.args) + c;
         files_.push_back(std::make_unique<OutputFile>(paths[(size_t)c]));
         files_.back()->write(csv_preamble(inv, id));
+        write_config_json(inv, paths[(size_t)c], id);
         writers_.push_back(std::make_unique<tooling::CsvWriter>(
             files_.back()->get(), digits_));
       }

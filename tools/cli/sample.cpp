@@ -295,8 +295,10 @@ int run_nuts(const Invocation& inv) {
   }
   header += '\n';
   if (to_file) {
-    for (size_t c = 0; c < files.size(); ++c)
+    for (size_t c = 0; c < files.size(); ++c) {
       files[c]->write(csv_preamble(inv, cfg.chain_id + (int64_t)c) + header);
+      write_config_json(inv, out_paths[c], cfg.chain_id + (int64_t)c);
+    }
   } else {
     std::fputs(header.c_str(), stdout);
   }
@@ -329,13 +331,16 @@ int run_nuts(const Invocation& inv) {
   const int64_t thin = std::max(1, cfg.thin);
   const int64_t warmup_rows =
       cfg.save_warmup ? ((int64_t)cfg.warmup + thin - 1) / thin : 0;
-  const int64_t expected =
-      ((int64_t)cfg.samples + thin - 1) / thin + warmup_rows;
+  const int64_t sample_rows = ((int64_t)cfg.samples + thin - 1) / thin;
   const int64_t split =
       to_file ? warmup_rows : std::numeric_limits<int64_t>::max();
+  // --summary reads the sampling rows only: saved warmup rows are not
+  // draws from the posterior, so they go to the CSV but not to the summary
+  // or the diagnostics, as in stansummary and the C API.
   std::vector<double> summary_draws;
   if (want_summary)
-    summary_draws.resize((size_t)n_chains * expected * col_names.size());
+    summary_draws.resize((size_t)n_chains * (size_t)sample_rows *
+                         col_names.size());
   std::vector<ChainOutput> output((size_t)n_chains);
   for (int c = 0; c < n_chains; ++c) {
     auto& o = output[(size_t)c];
@@ -394,10 +399,11 @@ int run_nuts(const Invocation& inv) {
       for (double value : o.row) csv.value(value);
     }
     csv.end_row();
-    if (want_summary)
+    if (want_summary && index >= warmup_rows)
       std::copy(o.row.begin(), o.row.end(),
                 summary_draws.begin() +
-                    ((int64_t)c * expected + index) * col_names.size());
+                    ((int64_t)c * sample_rows + index - warmup_rows) *
+                        col_names.size());
   };
 
   // CmdStan's progress lines, on stdout when the draws go to files.
@@ -427,7 +433,8 @@ int run_nuts(const Invocation& inv) {
       throw std::runtime_error("chain " + std::to_string(cfg.chain_id + c) +
                                ": " + chain_res[c].error);
   }
-  const int64_t per_chain = output.empty() ? 0 : output[0].stored;
+  const int64_t per_chain =
+      output.empty() ? 0 : std::max<int64_t>(0, output[0].stored - warmup_rows);
   stanli::SamplerStats stats;
   for (size_t c = 0; c < output.size(); ++c) {
     auto& o = output[c];
@@ -449,8 +456,10 @@ int run_nuts(const Invocation& inv) {
                    program, cfg.chain_id + c, o.errors, (size_t)o.stored,
                    o.first_error.c_str());
     if (want_summary) {
-      stats.rows.insert(stats.rows.end(), chain_res[c].stats.rows.begin(),
-                        chain_res[c].stats.rows.end());
+      const auto& rows = chain_res[c].stats.rows;
+      const size_t skip = std::min(rows.size(), (size_t)warmup_rows);
+      stats.rows.insert(stats.rows.end(), rows.begin() + (std::ptrdiff_t)skip,
+                        rows.end());
     }
   }
 
@@ -469,12 +478,14 @@ int run_nuts(const Invocation& inv) {
     const auto fd = stanli::diagnose(ds, sm, flat_stats.data(), cfg.max_depth);
     std::fprintf(stderr, "%s", stanli::format_diagnostics(fd).c_str());
   }
-  // Gradient evaluations = leapfrog steps + init probes. Reported so a
+  // Gradient evaluations = leapfrog steps + init probes, summed over the
+  // chains, each of which counts on its own executor. Reported so a
   // sampling-time comparison can be split into "cost per gradient" and
   // "how many gradients the sampler asked for", which are different
   // claims and can move in opposite directions.
-  std::fprintf(stderr, "%s: %lld gradient evaluations\n", program,
-               (long long)ex.n_grad_evals());
+  long long grad_evals = 0;
+  for (const auto* e : execs) grad_evals += (long long)e->n_grad_evals();
+  std::fprintf(stderr, "%s: %lld gradient evaluations\n", program, grad_evals);
   if (inv.timings) {
     // Generated quantities and CSV formatting now run during sampling.
     // Output time covers ordered spool copying and the final flush.

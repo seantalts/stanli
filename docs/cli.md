@@ -90,6 +90,15 @@ seven sampler columns, the step size and inverse metric after warmup, and the
 elapsed times. Unlike CmdStan, which writes the first chain's `id` in every
 file, each file records the id of the chain it holds.
 
+Beside each CSV file stanli writes CmdStan's `_config.json` file:
+`out_config.json` for `out.csv`. It holds the same settings as the `#` lines,
+in the JSON layout that CmdStan 2.40 writes with `save_cmdstan_config=1`.
+CmdStan writes this file only when asked; stanli writes it by default, and
+`output save_cmdstan_config=0` turns it off. With several chains CmdStan
+writes one `out_config.json` for all the files. stanli instead writes one per
+file, `out_1_config.json` to `out_4_config.json`, each describing one chain.
+That is the layout that CmdStanPy 2.0 reads (see below).
+
 Without an output file the draws go to stdout as plain CSV with no `#` lines,
 chain after chain. Add `--sampler-stats` to include the sampler columns
 there.
@@ -106,8 +115,13 @@ there.
 | `laplace` | `log_p__`, `log_q__`, then the model's | `mode=` takes an optimize CSV or a JSON file of parameter values. Without it, stanli runs `optimize` first with the same `jacobian`. |
 | `generate_quantities` | the generated quantities | `fitted_params=` takes a CmdStan CSV. With `num_chains=N` it reads one file per chain, named as the output files are. |
 
-`init=` takes a radius or a JSON file of parameter values. `random seed=`
-defaults to 1, so a run without a seed is still reproducible.
+`init=` takes a radius or a JSON file of parameter values. Without
+`random seed=` (or `--seed`), or with `seed=-1`, the seed comes from the
+clock, as in CmdStan, so two runs give different draws. The CSV files and
+their `_config.json` files record the seed that was used. A run that writes
+to stdout prints it to stderr instead. Pass that seed to repeat the run.
+This is the command line's default only: stanli's Python, R and JavaScript
+functions keep their own seed defaults.
 `output sig_figs=` sets the significant digits written. Its default of -1
 writes every value exactly, with 17 significant digits.
 
@@ -133,9 +147,14 @@ take them as they take CmdStan's own files:
 - Python: CmdStanPy 1.3's `cmdstanpy.from_csv()` reads the files of
   `sample`, `optimize`, `variational`, `pathfinder` and `laplace`, and
   ArviZ 0.23's `az.from_cmdstan(posterior=[...])` reads the sample files.
-  CmdStanPy 2.0's `from_csv` also asks for the `_config.json` file that
-  CmdStan writes beside each CSV. stanli does not write that file yet, so
-  use CmdStanPy 1.3 for now. ArviZ 1.x reads only CmdStanPy fits.
+  CmdStanPy 2.0's `from_csv()` reads them through the `_config.json` files:
+  give it one CSV or config file, a list of CSV files, a glob, or the
+  directory. It reads `sample`, `optimize`, `variational`, `pathfinder` and
+  `laplace` (CmdStanPy 2.0 does not load `generate_quantities` files this
+  way). For `laplace` it also needs the `optimize` run named by `mode=`,
+  with its own `_config.json` file and the same `jacobian`, so a `laplace`
+  run that optimizes first, or that takes its mode from JSON, does not load.
+  ArviZ 1.x reads only CmdStanPy fits.
 
 ## Summaries and diagnostics
 

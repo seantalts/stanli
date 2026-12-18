@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory() as directory:
                                    chunk=0, start=1, end=n,
                                    x=[.1]*n, y=[.3]*n)))
     command = [binary, str(repo/'tests/fixtures/reduce_sum_parallel_probe.stan'),
-               str(path), '--chains', '2', '--threads-per-chain', '4',
+               str(path), '--seed', '1', '--chains', '2', '--threads-per-chain', '4',
                '--warmup', '5', '--samples', '5', '--max-depth', '3']
     def run(threads):
         return subprocess.run(command + ['--num-threads', str(threads)],

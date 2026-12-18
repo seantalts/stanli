@@ -34,6 +34,9 @@ struct Arg {
   std::string fallback;  // the default, as CmdStan prints it
   std::vector<Arg> children;
   std::vector<std::string> values;  // Enum only
+  // A Choice alternative that CmdStan's config JSON leaves out entirely
+  // (`fixed_param`), where other empty alternatives print as {}.
+  bool unvalued = false;
 };
 
 // The root of the tree: `method`, `id`, `data`, `init`, `random`, `output`,
@@ -63,6 +66,11 @@ class Arguments {
   // path, defaults marked "(Default)".
   std::string config_comments() const;
 
+  // Replaces the value at `path` with one chosen at run time, keeping
+  // given(path): CmdStan's seed=-1 becomes the clock seed this way, and
+  // still prints "(Default)" when it was not given.
+  void settle(const std::string& path, const std::string& value);
+
   // Resolves `key` (or `key=value`) as CmdStan does: in the innermost open
   // scope first, then outwards. Returns the path found and updates `scopes`.
   std::string resolve(std::vector<std::string>& scopes,
@@ -70,6 +78,7 @@ class Arguments {
 
  private:
   std::map<std::string, std::string> given_;
+  std::map<std::string, std::string> settled_;  // see settle()
 };
 
 enum class Command { Run, Help, Version, Summary, Diagnose };
@@ -88,6 +97,8 @@ struct Invocation {
   bool timings = false;
   std::string timings_json;
   std::string compiler;  // --stanli-compile
+  // The seed came from the clock: seed=-1, CmdStan's default.
+  bool seed_from_clock = false;
 
   // Summary and Diagnose.
   std::vector<std::string> csv_files;
@@ -100,7 +111,13 @@ struct Invocation {
   bool to_file() const { return !args.text("output/file").empty(); }
 };
 
-// Parses argv. Throws UsageError.
+// CmdStan's seed for seed=-1: the milliseconds since the epoch, cut to 32
+// bits.
+uint32_t clock_seed();
+
+// Parses argv. Throws UsageError. A run without a seed gets clock_seed()
+// here, once, so that every file and every chain of the run records and
+// uses the same one.
 Invocation parse_command_line(int argc, const char* const* argv,
                               const std::string& program);
 

@@ -234,7 +234,7 @@ jobs:
           for test in bench_select bench_interp_wasm corpus_bench corpus_bench_cache \
               benchmark_points corpus_inventory corpus_reports \
               gen_web_models numerical_gates testing_table corpus_sampling toolchain \
-              benchmark_charts check_protocol build_cran_tarball; do
+              benchmark_charts check_protocol check_jit_bits build_cran_tarball; do
             python3 "tests/test_$test.py"
           done
       - name: Check static packaging inputs

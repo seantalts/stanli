@@ -22,7 +22,11 @@ list cannot go stale.
 On Linux the runs of one model share one CPU: on a CPU with performance and
 efficiency cores, a process that starts on the other kind of core can take
 other BLAS and Eigen blocking and round differently, whichever path runs
-(test_blas_determinism shows the same).
+(test_blas_determinism shows the same). The pinning goes through
+`taskset -c CPU`, so the runs are unpinned where taskset is missing. It is
+not a preexec_fn: the worker threads start processes concurrently, and a
+preexec_fn makes Python fork and run Python code in the child, which can
+deadlock on a lock that another thread held at the fork.
 
     tools/check_jit_bits.py --check STANLI_CHECK [--pdb deps/posteriordb]
                             [--models a,b] [--shard I/N] [--jobs N]
@@ -42,6 +46,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -91,10 +96,11 @@ COMPILE_FAIL = re.compile(r"^COMPILE_FAIL (.*)$", re.MULTILINE)
 TIMEOUT = 900
 
 
-def pin_to(cpu):
-    if cpu is None:
-        return None
-    return lambda: os.sched_setaffinity(0, {cpu})
+def pinned(argv, cpu):
+    """argv run on CPU `cpu` through taskset, or argv itself when cpu is
+    None or there is no taskset."""
+    taskset = shutil.which("taskset") if cpu is not None else None
+    return argv if taskset is None else [taskset, "-c", str(cpu)] + argv
 
 
 def run(check, case, data, env, mode, cpu):
@@ -105,8 +111,8 @@ def run(check, case, data, env, mode, cpu):
     if isinstance(case, FixtureCase):
         argv += ["--mir", str(case.mir)]
     try:
-        p = subprocess.run(argv, env={**base, **env}, capture_output=True,
-                           text=True, timeout=TIMEOUT, preexec_fn=pin_to(cpu))
+        p = subprocess.run(pinned(argv, cpu), env={**base, **env},
+                           capture_output=True, text=True, timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
         return None
     return p
