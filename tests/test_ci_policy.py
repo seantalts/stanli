@@ -2178,10 +2178,17 @@ def fake_gh(directory):
     fake.write_text(
         '#!/usr/bin/env bash\necho "gh $*" >> "$GH_LOG"\n'
         'case "$2" in\n'
-        '  view) printf "%s" "$GH_VIEW"; exit "$GH_VIEW_STATUS" ;;\n'
+        '  view) if [ "${4:-}" = "--json" ] && [ "${5:-}" = "assets" ]; then\n'
+        '          [ "${GH_PIN_VIEW_STATUS:-0}" -eq 0 ] || exit "$GH_PIN_VIEW_STATUS"\n'
+        '          if [ -n "${GH_ASSETS:-}" ]; then ls "$GH_ASSETS" | wc -l | tr -d " "\n'
+        '          else printf "0"; fi\n'
+        '          exit 0\n'
+        '        fi\n'
+        '        printf "%s" "$GH_VIEW"; exit "$GH_VIEW_STATUS" ;;\n'
         # gh release download TAG --dir DIR ...: copy GH_ASSETS into DIR,
-        # or fail as gh does when no asset matches.
-        '  download) [ -n "${GH_ASSETS:-}" ] || exit 1\n'
+        # or fail as gh does when no asset matches or download fails.
+        '  download) [ "${GH_DOWNLOAD_STATUS:-0}" -eq 0 ] || exit "$GH_DOWNLOAD_STATUS"\n'
+        '            [ -n "${GH_ASSETS:-}" ] || exit 1\n'
         '            cp "$GH_ASSETS"/* "$5"/ ;;\n'
         'esac\n')
     fake.chmod(0o755)
@@ -2254,7 +2261,8 @@ class RReleaseTest(unittest.TestCase):
 
     CLI_ASSETS = RuntimeReleaseAssetsTest.cli + ["SHA256SUMS"]
 
-    def publish(self, view="", view_status=1, assets=None):
+    def publish(self, view="", view_status=1, assets=None,
+                pin_view_status=0, download_status=0):
         """Runs the publish step; `assets` are the pinned release's CLI
         assets, or None when it has none."""
         step = self.step("Publish the R release")
@@ -2264,7 +2272,10 @@ class RReleaseTest(unittest.TestCase):
             (tmp / "r/R").mkdir(parents=True)
             (tmp / "r/R/install.R").write_text(
                 'stanli_runtime_release <- "v0.33.0"\n')
-            env = {}
+            env = {
+                "GH_PIN_VIEW_STATUS": str(pin_view_status),
+                "GH_DOWNLOAD_STATUS": str(download_status),
+            }
             if assets is not None:
                 (tmp / "pinned").mkdir()
                 for name in assets:
@@ -2297,6 +2308,18 @@ class RReleaseTest(unittest.TestCase):
 
     def test_a_partial_set_of_cli_archives_publishes_nothing(self):
         status, log = self.publish(assets=self.CLI_ASSETS[1:])
+        self.assertNotEqual(status, 0)
+        self.assertNotIn("gh release upload", log)
+        self.assertNotIn("gh release edit", log)
+
+    def test_a_pinned_release_api_error_publishes_nothing(self):
+        status, log = self.publish(assets=self.CLI_ASSETS, pin_view_status=1)
+        self.assertNotEqual(status, 0)
+        self.assertNotIn("gh release upload", log)
+        self.assertNotIn("gh release edit", log)
+
+    def test_a_pinned_cli_download_error_publishes_nothing(self):
+        status, log = self.publish(assets=self.CLI_ASSETS, download_status=1)
         self.assertNotEqual(status, 0)
         self.assertNotIn("gh release upload", log)
         self.assertNotIn("gh release edit", log)

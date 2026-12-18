@@ -4020,17 +4020,24 @@ jobs:
           # release that the package pins, so that those links still work.
           pin=$(sed -n 's/^stanli_runtime_release <- "\(.*\)"$/\1/p' \
                 r/R/install.R)
+          # Query the pinned release's asset list first so a transient API or
+          # download failure aborts publication instead of treating an error as
+          # a pre-CLI release and publishing an immutable latest without CLI
+          # archives.
+          cli_asset_count=$(gh release view "$pin" --json assets \
+            --jq '[.assets[].name | select(startswith("stanli-cli-") or . == "SHA256SUMS")] | length')
           mkdir -p cli-assets
-          if gh release download "$pin" --dir cli-assets \
-               --pattern 'stanli-cli-*' --pattern SHA256SUMS; then
-            ls -la cli-assets
+          if [ "$cli_asset_count" -gt 0 ]; then
             # Four tarballs, the Windows zip and SHA256SUMS.
+            [ "$cli_asset_count" -eq 6 ]
+            gh release download "$pin" --dir cli-assets \
+              --pattern 'stanli-cli-*' --pattern SHA256SUMS
+            ls -la cli-assets
             [ "$(ls cli-assets | wc -l)" -eq 6 ]
           else
             echo "::warning::$pin has no command line archives to copy;" \
                  "install.sh cannot install from the latest release until" \
                  "the next runtime release"
-            rm -rf cli-assets && mkdir cli-assets
           fi
           gh release upload "$GITHUB_REF_NAME" stanli_*.tar.gz \
             $(ls -d cli-assets/* 2>/dev/null) --clobber
