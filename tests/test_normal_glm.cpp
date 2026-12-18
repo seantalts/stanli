@@ -5,7 +5,6 @@
 
 #include "oplist.hpp"
 #include <stanli/optable.hpp>
-#include <stanli/packet.hpp>
 #include <stan/math.hpp>
 #include <array>
 #include <cstdio>

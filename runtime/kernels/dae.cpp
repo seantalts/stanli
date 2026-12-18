@@ -5,7 +5,6 @@
 
 #include <stanli/dae.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/packet.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 
 #include <stan/math/prim/fun/Eigen.hpp>

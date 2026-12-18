@@ -24,87 +24,44 @@ namespace {
 // quad_form_sym convention: bit 0 marks vector B and bit 1 marks an active
 // expression. The active vector overload associates B' * A * B, whereas the
 // primitive overload uses B.dot(A * B).
-template <int N, typename A, typename B>
-FixM<N == Eigen::Dynamic ? Eigen::Dynamic : 1,
-     N == Eigen::Dynamic ? Eigen::Dynamic : 1>
-quad_vec_chain(const A& a, const B& b) {
-  if constexpr (N == Eigen::Dynamic) {
-    return b.transpose() * a * b;
-  } else {
-    const FixM<1, N> t = b.transpose() * a + FixM<1, N>::Zero();
-    return t * b;
-  }
-}
-template <int N, int M, bool Vec>
+template <bool Vec>
 void qf_fwd_t(KernelCtx& ctx) {
-  constexpr int K = (N == Eigen::Dynamic) ? Eigen::Dynamic : (Vec ? 1 : M);
   const int64_t n = ctx.idata[0], m = ctx.idata[1];
-  const FixCMap<N, N> a(ctx.in[0].data, n, n);
+  const CMapM a(ctx.in[0].data, n, n);
   if constexpr (!Vec) {
-    const FixCMap<N, M> b(ctx.in[1].data, n, m);
-    if constexpr (N == 2) {
-      stan::math::check_square("quad_form", "A", a);
-      stan::math::check_multiplicable("quad_form", "A", a, "B", b);
-      FixMap<M, M>(ctx.out.data, m, m) =
-          b.transpose() * a * b + FixM<M, M>::Zero();
-    } else {
-      FixMap<M, M>(ctx.out.data, m, m) = stan::math::quad_form(a, b);
-    }
+    MapM(ctx.out.data, m, m) =
+        stan::math::quad_form(a, CMapM(ctx.in[1].data, n, m));
   } else {
-    const FixM<N, 1> b = Eigen::Map<const FixM<N, 1>>(ctx.in[1].data, n);
+    const VecD b = CMapV(ctx.in[1].data, n);
     if (!(ctx.variant & 2u)) {
-      if constexpr (N == Eigen::Dynamic) {
-        ctx.out.data[0] = stan::math::quad_form(a, b);
-      } else {
-        stan::math::check_square("quad_form", "A", a);
-        stan::math::check_multiplicable("quad_form", "A", a, "B", b);
-        const FixM<N, 1> y = a * b + FixM<N, 1>::Zero();
-        ctx.out.data[0] = b.dot(y);
-      }
+      ctx.out.data[0] = stan::math::quad_form(a, b);
       return;
     }
     stan::math::check_square("quad_form", "A", a);
     stan::math::check_multiplicable("quad_form", "A", a, "B", b);
-    const FixM<K, K> c = quad_vec_chain<N>(a, b);
+    const MatD c = b.transpose() * a * b;
     ctx.out.data[0] = c(0, 0);
   }
 }
-template <typename F>
-void qf_shape_dispatch(const KernelCtx& ctx, F&& f) {
-  const int64_t n = ctx.idata[0];
-  const bool vec = ctx.variant & 1u;
-  if (n == 2 && fixed_small_matrices()) {
-    if (vec) return f(IntC<2>{}, IntC<1>{}, std::true_type{});
-    if (ctx.idata[1] == 2) return f(IntC<2>{}, IntC<2>{}, std::false_type{});
-  }
-  if (vec) return f(IntC<-1>{}, IntC<-1>{}, std::true_type{});
-  f(IntC<-1>{}, IntC<-1>{}, std::false_type{});
-}
 void qf_fwd(KernelCtx& ctx) {
-  qf_shape_dispatch(
-      ctx, [&](auto N, auto M, auto Vec) { qf_fwd_t<N, M, Vec>(ctx); });
+  (ctx.variant & 1u) ? qf_fwd_t<true>(ctx) : qf_fwd_t<false>(ctx);
 }
-template <int N, int M>
-void qf_bwd_t(KernelCtx& ctx, bool vec) {
+void qf_bwd_impl(KernelCtx& ctx, bool vec) {
   if (!ctx.in_adj[0].data && !ctx.in_adj[1].data) return;
   const int64_t n = ctx.idata[0], m = vec ? 1 : ctx.idata[1];
-  const FixCMap<N, N> a(ctx.in[0].data, n, n);
-  const FixCMap<N, M> b(ctx.in[1].data, n, m);
-  FixM<M, M> g(m, m);
+  const CMapM a(ctx.in[0].data, n, n);
+  const CMapM b(ctx.in[1].data, n, m);
+  MatD g(m, m);
   if (vec) {
     g(0, 0) = ctx.out_adj;
   } else {
-    g = FixCMap<M, M>(ctx.out_adj_vec.data, m, m);
+    g = CMapM(ctx.out_adj_vec.data, m, m);
   }
   if (ctx.in_adj[0].data)
-    FixMap<N, N>(ctx.in_adj[0].data, n, n) += b * g * b.transpose();
+    MapM(ctx.in_adj[0].data, n, n) += b * g * b.transpose();
   if (ctx.in_adj[1].data)
-    FixMap<N, M>(ctx.in_adj[1].data, n, m) +=
+    MapM(ctx.in_adj[1].data, n, m) +=
         a * b * g.transpose() + a.transpose() * b * g;
-}
-void qf_bwd_impl(KernelCtx& ctx, bool vec) {
-  with_small_nm(ctx.idata[0], vec ? 1 : ctx.idata[1],
-                [&](auto N, auto M) { qf_bwd_t<N, M>(ctx, vec); });
 }
 void qf_bwd(KernelCtx& ctx) { qf_bwd_impl(ctx, ctx.variant & 1u); }
 
@@ -123,45 +80,29 @@ void qf_bwd(KernelCtx& ctx) { qf_bwd_impl(ctx, ctx.variant & 1u); }
 // B.dot(A * B), a gemv and then a dot, while the rev path builds a
 // quad_form_vari over a column vector and evaluates B' * A * B, grouping
 // from the other end. The matrix overload has one association in both.
-template <int N, int M, bool Vec>
+template <bool Vec>
 void qfs_fwd_t(KernelCtx& ctx) {
-  constexpr int K = (N == Eigen::Dynamic) ? Eigen::Dynamic : (Vec ? 1 : M);
   const int64_t n = ctx.idata[0], m = ctx.idata[1];
-  const FixCMap<N, N> a(ctx.in[0].data, n, n);
+  const CMapM a(ctx.in[0].data, n, n);
   if constexpr (!Vec) {
-    const FixCMap<N, M> b(ctx.in[1].data, n, m);
-    if constexpr (N == 2) {
-      stan::math::check_multiplicable("quad_form_sym", "A", a, "B", b);
-      stan::math::check_symmetric("quad_form_sym", "A", a);
-      const FixM<M, M> ret = b.transpose() * a * b + FixM<M, M>::Zero();
-      FixMap<M, M>(ctx.out.data, m, m) = 0.5 * (ret + ret.transpose());
-    } else {
-      FixMap<M, M>(ctx.out.data, m, m) = stan::math::quad_form_sym(a, b);
-    }
+    MapM(ctx.out.data, m, m) =
+        stan::math::quad_form_sym(a, CMapM(ctx.in[1].data, n, m));
   } else {
-    const FixM<N, 1> b = Eigen::Map<const FixM<N, 1>>(ctx.in[1].data, n);
+    const VecD b = CMapV(ctx.in[1].data, n);
     if (!(ctx.variant & 2u)) {
-      if constexpr (N == Eigen::Dynamic) {
-        ctx.out.data[0] = stan::math::quad_form_sym(a, b);
-      } else {
-        stan::math::check_multiplicable("quad_form_sym", "A", a, "B", b);
-        stan::math::check_symmetric("quad_form_sym", "A", a);
-        const FixM<N, 1> y = a * b + FixM<N, 1>::Zero();
-        ctx.out.data[0] = b.dot(y);
-      }
+      ctx.out.data[0] = stan::math::quad_form_sym(a, b);
       return;
     }
     stan::math::check_multiplicable("quad_form_sym", "A", a, "B", b);
     stan::math::check_symmetric("quad_form_sym", "A", a);
-    FixM<K, K> c = quad_vec_chain<N>(a, b);
-    const FixM<K, K> sym = 0.5 * (c + c.transpose());
+    MatD c = b.transpose() * a * b;
+    const MatD sym = 0.5 * (c + c.transpose());
     c = sym;
     ctx.out.data[0] = c(0, 0);
   }
 }
 void qfs_fwd(KernelCtx& ctx) {
-  qf_shape_dispatch(
-      ctx, [&](auto N, auto M, auto Vec) { qfs_fwd_t<N, M, Vec>(ctx); });
+  (ctx.variant & 1u) ? qfs_fwd_t<true>(ctx) : qfs_fwd_t<false>(ctx);
 }
 void qfs_bwd(KernelCtx& ctx) { qf_bwd_impl(ctx, ctx.variant & 1u); }
 
@@ -249,49 +190,14 @@ void gemm_bwd_dynamic(KernelCtx& ctx) {
       MapM(ctx.in_adj[1].data, ca, cb) += A.transpose() * scalar_adjoint;
   }
 }
-template <int CB>
-void gemm_fwd_2x2(KernelCtx& ctx) {
-  const int64_t cb = ctx.idata[2];
-  FixCMap<2, 2> A(ctx.in[0].data, 2, 2);
-  FixCMap<2, CB> B(ctx.in[1].data, 2, cb);
-  FixMap<2, CB>(ctx.out.data, 2, cb) = (A * B).eval() + FixM<2, CB>::Zero();
-}
-template <int CB>
-void gemm_bwd_2x2(KernelCtx& ctx) {
-  const int64_t cb = ctx.idata[2];
-  FixCMap<2, 2> A(ctx.in[0].data, 2, 2);
-  FixCMap<2, CB> B(ctx.in[1].data, 2, cb);
-  FixCMap<2, CB> dO(ctx.out_adj_vec.data, 2, cb);
-  const auto scalar_adjoint = dO.unaryExpr([](double value) { return value; });
-  if (ctx.in_adj[0].data) {
-    FixMap<2, 2> dA(ctx.in_adj[0].data, 2, 2);
-    if (ctx.in_adj[1].data)
-      dA += dO * B.transpose();
-    else
-      dA += scalar_adjoint * B.transpose();
-  }
-  if (ctx.in_adj[1].data) {
-    FixMap<2, CB> dB(ctx.in_adj[1].data, 2, cb);
-    if (ctx.in_adj[0].data)
-      dB += A.transpose() * dO;
-    else
-      dB += A.transpose() * scalar_adjoint;
-  }
-}
-bool gemm_is_2x2(const KernelCtx& ctx) {
-  return fixed_small_matrices() && !ctx.dyn_lengths && ctx.idata[0] == 2 &&
-         ctx.idata[1] == 2 && (ctx.idata[2] == 1 || ctx.idata[2] == 2);
-}
 void gemm_fwd(KernelCtx& ctx) {
   // A data X that pass_sparse_data_products compressed.
   if (ctx.udata != nullptr && sparse_gemm_forward(ctx)) return;
-  if (!gemm_is_2x2(ctx)) return gemm_fwd_dynamic(ctx);
-  ctx.idata[2] == 1 ? gemm_fwd_2x2<1>(ctx) : gemm_fwd_2x2<2>(ctx);
+  gemm_fwd_dynamic(ctx);
 }
 void gemm_bwd(KernelCtx& ctx) {
   if (ctx.udata != nullptr && sparse_gemm_backward(ctx)) return;
-  if (!gemm_is_2x2(ctx)) return gemm_bwd_dynamic(ctx);
-  ctx.idata[2] == 1 ? gemm_bwd_2x2<1>(ctx) : gemm_bwd_2x2<2>(ctx);
+  gemm_bwd_dynamic(ctx);
 }
 
 // ---- crossprod(A): out = A' * A ------------------------------------------

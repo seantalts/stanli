@@ -11,7 +11,6 @@
 #include <stanli/dense_blas.hpp>
 #endif
 #include <stanli/optable.hpp>
-#include <stanli/packet.hpp>
 
 #include <stan/math.hpp>
 
@@ -53,6 +52,20 @@ void expect_bits(const std::string& what, double got, double want) {
                 what.c_str(), got, (unsigned long long)bits(got), want,
                 (unsigned long long)bits(want));
   }
+}
+
+// The kernels keep Stan Math's checks, branches and non-finite results but
+// not its rounding: they solve where Stan Math multiplies by an explicit
+// inverse. A finite value must lie within 1e-12 of Stan Math's, relative to
+// the larger of 1 and its magnitude (the worst measured is 3.9e-13 relative,
+// on a gradient entry with cancellation); a non-finite one must match it,
+// apart from a NaN's payload.
+void expect_close(const std::string& what, double got, double want) {
+  if (std::isnan(got) && std::isnan(want)) return;
+  if (std::isfinite(got) && std::isfinite(want) &&
+      std::fabs(got - want) <= 1e-12 * std::max(1.0, std::fabs(want)))
+    return;
+  expect_bits(what, got, want);
 }
 
 struct Inputs {
@@ -195,19 +208,19 @@ void compare_direct(const std::string& tag, const Inputs& x, uint8_t variant,
   const std::vector<double> dmu0 = sentinel(x.mu.size(), -5.5);
   const std::vector<double> dL0 = sentinel(x.L.size(), 0.375);
   const Result got = run_direct(x, variant, seed, dy0, dmu0, dL0, L_active);
-  expect_bits(tag + " density", got.density, want.density);
-  expect_bits(tag + " total", got.total, want.total);
+  expect_close(tag + " density", got.density, want.density);
+  expect_close(tag + " total", got.total, want.total);
   for (size_t i = 0; i < got.dy.size(); ++i) {
     const double expected = y_active ? dy0[i] + want.dy[i] : dy0[i];
-    expect_bits(tag + " dy[" + std::to_string(i) + "]", got.dy[i], expected);
+    expect_close(tag + " dy[" + std::to_string(i) + "]", got.dy[i], expected);
   }
   for (size_t i = 0; i < got.dmu.size(); ++i) {
     const double expected = mu_active ? dmu0[i] + want.dmu[i] : dmu0[i];
-    expect_bits(tag + " dmu[" + std::to_string(i) + "]", got.dmu[i], expected);
+    expect_close(tag + " dmu[" + std::to_string(i) + "]", got.dmu[i], expected);
   }
   for (size_t i = 0; i < got.dL.size(); ++i)
-    expect_bits(tag + " dL[" + std::to_string(i) + "]", got.dL[i],
-                L_active ? dL0[i] + want.dL[i] : dL0[i]);
+    expect_close(tag + " dL[" + std::to_string(i) + "]", got.dL[i],
+                 L_active ? dL0[i] + want.dL[i] : dL0[i]);
 }
 
 stanli::OpList fast_list(int n) {
@@ -263,12 +276,12 @@ class Runner {
 
 void compare_runner(const std::string& tag, const Result& got,
                     const Result& want, bool gradient) {
-  expect_bits(tag + " density", got.density, want.density);
-  expect_bits(tag + " total", got.total, want.total);
+  expect_close(tag + " density", got.density, want.density);
+  expect_close(tag + " total", got.total, want.total);
   if (gradient)
     for (size_t i = 0; i < got.dL.size(); ++i)
-      expect_bits(tag + " dL[" + std::to_string(i) + "]", got.dL[i],
-                  want.dL[i]);
+      expect_close(tag + " dL[" + std::to_string(i) + "]", got.dL[i],
+                   want.dL[i]);
 }
 
 int64_t scratch_for(uint8_t variant, int n, int m, int64_t y_len,
@@ -390,29 +403,11 @@ void check_multi_normal(const std::string& tag, int n, uint8_t variant,
   stan::math::var scaled = ref * seed;
   stan::math::grad(scaled.vi_);
 
-  // NaN payloads are not part of the density contract; all other values,
-  // including signed zero and infinity, must agree bit for bit unless the
-  // canonical propto L-only MNC kernel dispatched directly to Apple Accelerate.
-#ifdef STANLI_ACCELERATE
-  const bool accelerated =
-      stanli::blas::active() && opcode == OP_MULTI_NORMAL_CHOL_LPDF && propto &&
-      !ay && !am && aS && n >= stanli::blas::thresholds().tri_inverse_min_n;
-#else
-  const bool accelerated = false;
-#endif
+  // A run repeats its own bits; against Stan Math it meets expect_close.
   auto compare_exact = [&](const std::string& what, double a, double b) {
     if (!(std::isnan(a) && std::isnan(b))) expect_bits(what, a, b);
   };
-  auto compare = [&](const std::string& what, double a, double b) {
-    if (std::isnan(a) && std::isnan(b)) return;
-    if (accelerated) {
-      if (bits(a) == bits(b)) return;
-      if (std::isfinite(a) && std::isfinite(b) &&
-          std::fabs(a - b) <= 1e-12 * std::max(1.0, std::fabs(b)))
-        return;
-    }
-    expect_bits(what, a, b);
-  };
+  const auto compare = expect_close;
   compare(tag + " total", got, scaled.val());
   compare(tag + " value only", value_only, scaled.val());
   compare_exact(tag + " reused total", again, got);
@@ -615,9 +610,8 @@ void compare_mask(const std::string& tag, const Inputs& x, uint8_t variant,
                (mask & 2u) ? &dmu : nullptr, (mask & 4u) ? &dL : nullptr);
   check(got.error == want.error, tag + " error matches Stan Math");
   if (!want.error.empty()) return;
-  // NaN payloads are not part of the density contract.
   auto same = [&](const std::string& what, double a, double b) {
-    if (!(std::isnan(a) && std::isnan(b))) expect_bits(tag + what, a, b);
+    expect_close(tag + what, a, b);
   };
   same(" density", got.density, want.density);
   for (size_t i = 0; i < dy.size(); ++i)
@@ -632,27 +626,20 @@ void compare_mask(const std::string& tag, const Inputs& x, uint8_t variant,
 }
 
 // D = 0..5, 8 and 11 for every mask, propto setting, output adjoint and
-// stress case. n = 1 and 2 also run with the fixed-size copy turned off, so
-// both the small path and the dynamic path meet the same Stan Math oracle.
+// stress case, against the Stan Math oracle.
 void check_direct_paths() {
-  for (bool fixed : {true, false})
-    for (int n : {0, 1, 2, 3, 4, 5, 8, 11}) {
-      if (!fixed && n > 2) continue;
-      stanli::set_fixed_small_matrices(fixed);
-      for (unsigned mask = 0; mask < 8; ++mask)
-        for (bool propto : {false, true})
-          for (int scenario = 0; scenario < 10; ++scenario)
-            for (double seed : {1.0, -0.73, 0.0, -0.0, 3e300}) {
-              const uint8_t variant = mask | (propto ? 0x80u : 0u);
-              const std::string tag = "direct n=" + std::to_string(n) +
-                                      " variant=" + std::to_string(variant) +
-                                      " case=" + std::to_string(scenario) +
-                                      (fixed ? "" : " dynamic") +
-                                      " seed=" + std::to_string(seed);
-              compare_mask(tag, direct_case(n, scenario), variant, seed);
-            }
-    }
-  stanli::set_fixed_small_matrices(true);
+  for (int n : {0, 1, 2, 3, 4, 5, 8, 11})
+    for (unsigned mask = 0; mask < 8; ++mask)
+      for (bool propto : {false, true})
+        for (int scenario = 0; scenario < 10; ++scenario)
+          for (double seed : {1.0, -0.73, 0.0, -0.0, 3e300}) {
+            const uint8_t variant = mask | (propto ? 0x80u : 0u);
+            const std::string tag = "direct n=" + std::to_string(n) +
+                                    " variant=" + std::to_string(variant) +
+                                    " case=" + std::to_string(scenario) +
+                                    " seed=" + std::to_string(seed);
+            compare_mask(tag, direct_case(n, scenario), variant, seed);
+          }
 }
 
 // The overload's checks in its order, for every mask: a non-finite mu is
@@ -728,7 +715,7 @@ int main() {
 
   // Every path keeps one partial per input element, so the scratch size,
   // and with it a structured loop's class for the call, does not depend on
-  // the activity mask, propto, the array layout or fixed_small_matrices().
+  // the activity mask, propto or the array layout.
   for (uint8_t variant : {0x84u, 0x04u, 0x85u, 0x00u, 0x07u, 0x86u, 0xC4u})
     check(scratch_for(variant, 11, 1, 11, 11, 121) == 143,
           "single vector variant " + std::to_string(variant) +
@@ -737,12 +724,7 @@ int main() {
         "vectorized y gets one partial per element");
   check(scratch_for(0x84u, 11, 1, 11, 10, 121) == 142,
         "malformed mu gets one partial per element");
-  for (bool fixed : {true, false}) {
-    set_fixed_small_matrices(fixed);
-    check(scratch_for(0x85u, 2, 1, 2, 2, 4) == 8,
-          "n=2 scratch does not depend on fixed_small_matrices");
-  }
-  stanli::set_fixed_small_matrices(true);
+  check(scratch_for(0x85u, 2, 1, 2, 2, 4) == 8, "n=2 gets 2n+n*n scratch");
 
   // Functional oracles accompany the sizing sentinels: non-propto and the
   // hier_2pl all-active contract on the direct path.

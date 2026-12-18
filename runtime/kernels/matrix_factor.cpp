@@ -18,12 +18,6 @@ namespace stanli {
 namespace {
 
 // ---- cholesky_decompose(A) ------------------------------------------------
-template <int N>
-void chol_fwd_t(KernelCtx& ctx) {
-  const int64_t n = ctx.idata[0];
-  FixM<N, N> a = FixCMap<N, N>(ctx.in[0].data, n, n);
-  FixMap<N, N>(ctx.out.data, n, n) = stan::math::cholesky_decompose(a);
-}
 #ifdef STANLI_ACCELERATE
 inline bool use_blas_cholesky(int64_t n) {
   return n >= blas::thresholds().cholesky_min_n && blas::active();
@@ -104,7 +98,6 @@ void chol_fwd(KernelCtx& ctx) {
     return;
   }
 #endif
-  if (n == 2 && fixed_small_matrices()) return chol_fwd_t<2>(ctx);
   // Stan Math's cholesky_decompose: the same checks and Eigen's LLT, which
   // here factors the output in place instead of in a new matrix.
   static constexpr const char* function = "cholesky_decompose";
@@ -127,28 +120,6 @@ struct MatrixAdjointView {
   Eigen::Index cols() const { return storage.cols(); }
   MapM& adj() { return storage; }
 };
-void chol_bwd_small(KernelCtx& ctx, int n) {
-  const double* L_A = ctx.out.data;
-  double adjL[4], adjA[4] = {};
-  for (int i = 0; i < n; ++i)
-    for (int j = 0; j <= i; ++j)
-      adjL[i * n + j] = ctx.out_adj_vec.data[j * n + i];
-  for (int i = n - 1; i >= 0; --i) {
-    for (int j = i; j >= 0; --j) {
-      if (i == j) {
-        adjA[j * n + i] = 0.5 * adjL[i * n + j] / L_A[j * n + i];
-      } else {
-        adjA[j * n + i] = adjL[i * n + j] / L_A[j * n + j];
-        adjL[j * n + j] -= adjL[i * n + j] * L_A[j * n + i] / L_A[j * n + j];
-      }
-      for (int k = j - 1; k >= 0; --k) {
-        adjL[i * n + k] -= adjA[j * n + i] * L_A[k * n + j];
-        adjL[j * n + k] -= adjA[j * n + i] * L_A[k * n + i];
-      }
-    }
-  }
-  for (int i = 0; i < n * n; ++i) ctx.in_adj[0].data[i] += adjA[i];
-}
 // Stan Math's unblocked_cholesky_lambda step for step, with its two working
 // matrices in the scratch arena instead of on the heap.
 void chol_bwd_unblocked(KernelCtx& ctx, int64_t n) {
@@ -188,8 +159,6 @@ void chol_bwd(KernelCtx& ctx) {
     return;
   }
 #endif
-  if (n <= 2 && fixed_small_matrices())
-    return chol_bwd_small(ctx, static_cast<int>(n));
   if (n <= 35) return chol_bwd_unblocked(ctx, n);
   CMapM factor(ctx.out.data, n, n);
   MatrixAdjointView out{MapM(ctx.out_adj_vec.data, n, n)};

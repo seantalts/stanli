@@ -22,7 +22,6 @@
 #include <stanli/stanlir_runner.hpp>
 #include <stanli/ode_adjoint.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/packet.hpp>
 #include <stanli/rng_draw.hpp>
 
 #include <stan/io/dump.hpp>

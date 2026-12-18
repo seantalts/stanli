@@ -15,7 +15,6 @@
 #include <stanli/recorder.hpp>
 #include <stanli/legacy.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/packet.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/sparse_data_product.hpp>
 #include <stanli/stdlib_mir.hpp>
@@ -51,23 +50,6 @@ using MatD = Eigen::MatrixXd;
 using VecD = Eigen::VectorXd;
 using MapM = Eigen::Map<MatD>;
 using CMapM = Eigen::Map<const MatD>;
-template <int R, int C>
-using FixM = Eigen::Matrix<double, R, C>;
-template <int R, int C>
-using FixMap = Eigen::Map<FixM<R, C>>;
-template <int R, int C>
-using FixCMap = Eigen::Map<const FixM<R, C>>;
-template <int V>
-using IntC = std::integral_constant<int, V>;
-
-template <typename F>
-void with_small_nm(int64_t n, int64_t m, F&& f) {
-  if (fixed_small_matrices()) {
-    if (n == 2 && m == 1) return f(IntC<2>{}, IntC<1>{});
-    if (n == 2 && m == 2) return f(IntC<2>{}, IntC<2>{});
-  }
-  f(IntC<-1>{}, IntC<-1>{});
-}
 using CMapV = Eigen::Map<const VecD>;
 using VarV = Eigen::Matrix<stan::math::var, -1, 1>;
 using VarM = Eigen::Matrix<stan::math::var, -1, -1>;

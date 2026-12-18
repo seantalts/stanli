@@ -10,7 +10,6 @@
 // out = constrained values, out2 = summed log-jacobian term.
 #include <stanli/bound_transform.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/packet.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 

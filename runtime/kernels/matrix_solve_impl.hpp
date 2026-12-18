@@ -10,7 +10,6 @@
 
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/packet.hpp>
 #include <stan/math/prim/fun/Eigen.hpp>
 #include <stan/math/prim/fun/abs.hpp>
 #include <stan/math/prim/fun/mdivide_left.hpp>
@@ -183,20 +182,7 @@ auto solve_active_left_values(const FMat<N, N>& a, const B& b,
       FMap<N, N>(qr_scratch, a.rows(), a.cols()) = factor.matrixQR();
       FMap<N, 1>(qr_scratch + a.size(), a.rows()) = factor.hCoeffs();
     }
-    if constexpr (N == 2 && B::ColsAtCompileTime == 2) {
-      Result x = b;
-      Eigen::Map<MatD> xm(x.data(), 2, 2);
-      Eigen::Map<const MatD> qr(factor.matrixQR().data(), 2, 2);
-      Eigen::Map<const VecD> tau(factor.hCoeffs().data(), 2);
-      Eigen::Matrix<double, 1, kDyn, Eigen::RowMajor, 1, 2> workspace;
-      Eigen::HouseholderSequence<Eigen::Map<const MatD>, Eigen::Map<const VecD>>
-          q(qr, tau);
-      q.setLength(2).transpose().applyThisOnTheLeft(xm, workspace);
-      factor.matrixQR().template triangularView<Eigen::Upper>().solveInPlace(x);
-      return x;
-    } else {
-      return Result(factor.solve(b));
-    }
+    return Result(factor.solve(b));
   }
 }
 
@@ -344,26 +330,6 @@ void solve_double(KernelCtx& ctx) {
   for (Eigen::Index i = 0; i < out.size(); ++i) ctx.out.data[i] = out.data()[i];
 }
 
-template <bool Left, SolveKind Kind, bool DV, bool DD, bool Vec>
-void solve_var_sized(KernelCtx& ctx) {
-  if constexpr (Kind != SolveKind::TriLow && (Left || Kind == SolveKind::Spd)) {
-    if (!fixed_small_matrices()) return solve_var<Left, Kind, DV, DD, Vec>(ctx);
-    const int64_t n = ctx.idata[0], k = ctx.idata[1];
-    if constexpr (Vec) {
-      if (n == 2 && k == 1) {
-        if constexpr (Left)
-          return solve_var<Left, Kind, DV, DD, Vec, 2, 2, 1>(ctx);
-        else
-          return solve_var<Left, Kind, DV, DD, Vec, 2, 1, 2>(ctx);
-      }
-    } else {
-      if (n == 2 && k == 2)
-        return solve_var<Left, Kind, DV, DD, Vec, 2, 2, 2>(ctx);
-    }
-  }
-  solve_var<Left, Kind, DV, DD, Vec>(ctx);
-}
-
 template <bool Left, SolveKind Kind = SolveKind::Plain>
 void solve_active_fwd(KernelCtx& ctx, bool vec) {
   // Bits 2 and 3 are the exact divisor/dividend scalar types. Activity 0 on
@@ -371,16 +337,16 @@ void solve_active_fwd(KernelCtx& ctx, bool vec) {
   // for an in-memory graph built by an older caller.
   switch ((ctx.variant >> 2u) & 3u) {
     case 1u:
-      vec ? solve_var_sized<Left, Kind, true, false, true>(ctx)
-          : solve_var_sized<Left, Kind, true, false, false>(ctx);
+      vec ? solve_var<Left, Kind, true, false, true>(ctx)
+          : solve_var<Left, Kind, true, false, false>(ctx);
       return;
     case 2u:
-      vec ? solve_var_sized<Left, Kind, false, true, true>(ctx)
-          : solve_var_sized<Left, Kind, false, true, false>(ctx);
+      vec ? solve_var<Left, Kind, false, true, true>(ctx)
+          : solve_var<Left, Kind, false, true, false>(ctx);
       return;
     default:
-      vec ? solve_var_sized<Left, Kind, true, true, true>(ctx)
-          : solve_var_sized<Left, Kind, true, true, false>(ctx);
+      vec ? solve_var<Left, Kind, true, true, true>(ctx)
+          : solve_var<Left, Kind, true, true, false>(ctx);
       return;
   }
 }
@@ -470,13 +436,6 @@ void solve_bwd_t(KernelCtx& ctx) {
 
 template <bool Left, SolveKind Kind = SolveKind::Plain>
 void solve_bwd(KernelCtx& ctx) {
-  const int64_t n = ctx.idata[0], k = ctx.idata[1];
-  if constexpr (Kind != SolveKind::TriLow) {
-    if (!fixed_small_matrices())
-      return solve_bwd_t<Left, Kind, kDyn, kDyn>(ctx);
-    if (n == 2 && k == 1) return solve_bwd_t<Left, Kind, 2, kDyn>(ctx);
-    if (n == 2 && k == 2) return solve_bwd_t<Left, Kind, 2, 2>(ctx);
-  }
   solve_bwd_t<Left, Kind, kDyn, kDyn>(ctx);
 }
 
