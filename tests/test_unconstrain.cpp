@@ -292,6 +292,110 @@ void free_sizes() {
   check(stanli::transform_leaf_rank(K::Lower) == 0, "bounds take any shape");
 }
 
+// constrain_leaf must give exactly what stan-math's overload without a
+// log-density accumulator gives, bit for bit, including on the smallest
+// leaves. `make` builds stan-math's constrained value from the free values.
+template <typename Make>
+void forward_exact(const std::string& what, stanli::mir::Transform::Kind kind,
+                   const std::vector<int64_t>& leaf_dims, Make make) {
+  const int64_t n_free = stanli::free_leaf_size(kind, leaf_dims);
+  const std::vector<double> y = free_values(n_free);
+  const Eigen::MatrixXd want_m = make(as_eigen(y));
+  const std::vector<double> want = as_vector(want_m);
+  std::vector<double> got(want.size(), -1.0);
+  try {
+    stanli::constrain_leaf(kind, leaf_dims, y.data(), {}, got.data());
+  } catch (const std::exception& e) {
+    ++failures;
+    std::printf("FAIL %s: constrain_leaf threw: %s\n", what.c_str(), e.what());
+    return;
+  }
+  expect_near(what + " forward", got, want, 0.0);
+  // And back again through the same dispatch. stan-math refuses to free an
+  // empty Cholesky factor, and unit_vector is not injective.
+  if (kind == stanli::mir::Transform::UnitVector || want.empty()) return;
+  std::vector<double> back((size_t)n_free, 0.0);
+  stanli::unconstrain_leaf(kind, leaf_dims, want.data(), {}, back.data());
+  expect_near(what + " inverse", back, y, 1e-12);
+}
+
+void forward_matches_stan_math() {
+  using K = stanli::mir::Transform;
+  namespace sm = stan::math;
+  using V = Eigen::VectorXd;
+  using M = Eigen::MatrixXd;
+  const auto block = [](const V& y, int64_t r, int64_t c) {
+    return M(Eigen::Map<const M>(y.data(), r, c));
+  };
+  for (const int64_t k : {1, 2, 5}) {
+    const std::string n = std::to_string(k);
+    forward_exact("simplex[" + n + "]", K::Simplex, {k},
+                  [](const V& y) { return M(sm::simplex_constrain(y)); });
+    forward_exact("ordered[" + n + "]", K::Ordered, {k},
+                  [](const V& y) { return M(sm::ordered_constrain(y)); });
+    forward_exact(
+        "positive_ordered[" + n + "]", K::PositiveOrdered, {k},
+        [](const V& y) { return M(sm::positive_ordered_constrain(y)); });
+    forward_exact("unit_vector[" + n + "]", K::UnitVector, {k},
+                  [](const V& y) { return M(sm::unit_vector_constrain(y)); });
+    forward_exact("sum_to_zero_vector[" + n + "]", K::SumToZero, {k},
+                  [](const V& y) { return M(sm::sum_to_zero_constrain(y)); });
+    forward_exact(
+        "cholesky_factor_corr[" + n + "]", K::CholeskyCorr, {k, k},
+        [k](const V& y) { return M(sm::cholesky_corr_constrain(y, (int)k)); });
+    forward_exact("corr_matrix[" + n + "]", K::Correlation, {k, k},
+                  [k](const V& y) {
+                    return M(sm::corr_matrix_constrain(y, (Eigen::Index)k));
+                  });
+    forward_exact("cov_matrix[" + n + "]", K::Covariance, {k, k},
+                  [k](const V& y) {
+                    return M(sm::cov_matrix_constrain(y, (Eigen::Index)k));
+                  });
+  }
+  for (const auto& rc : std::vector<std::pair<int64_t, int64_t>>{
+           {1, 1}, {1, 3}, {4, 1}, {4, 3}}) {
+    const int64_t r = rc.first, c = rc.second;
+    const std::string n = std::to_string(r) + "," + std::to_string(c);
+    forward_exact("sum_to_zero_matrix[" + n + "]", K::SumToZero, {r, c},
+                  [&](const V& y) {
+                    return M(sm::sum_to_zero_constrain(block(y, r - 1, c - 1)));
+                  });
+    forward_exact(
+        "column_stochastic_matrix[" + n + "]", K::StochasticColumn, {r, c},
+        [&](const V& y) {
+          return M(sm::stochastic_column_constrain(block(y, r - 1, c)));
+        });
+    forward_exact("row_stochastic_matrix[" + n + "]", K::StochasticRow, {r, c},
+                  [&](const V& y) {
+                    return M(sm::stochastic_row_constrain(block(y, r, c - 1)));
+                  });
+  }
+  for (const auto& rc : std::vector<std::pair<int64_t, int64_t>>{
+           {0, 0}, {1, 1}, {3, 3}, {5, 2}}) {
+    const int64_t r = rc.first, c = rc.second;
+    forward_exact("cholesky_factor_cov[" + std::to_string(r) + "," +
+                      std::to_string(c) + "]",
+                  K::CholeskyCov, {r, c}, [&](const V& y) {
+                    return M(sm::cholesky_factor_constrain(y, (int)r, (int)c));
+                  });
+  }
+  // An offset and multiplier that are not finite and positive are refused
+  // with stan-math's check, whatever the leaf length.
+  const std::vector<double> x = {0.5, -0.25};
+  const std::vector<double> mu = {0.0}, bad_sigma = {0.0};
+  std::vector<double> out(2, 0.0);
+  bool threw = false;
+  try {
+    stanli::constrain_leaf(K::OffsetMultiplier, {2}, x.data(),
+                           {stanli::TransformArg{mu.data(), 1},
+                            stanli::TransformArg{bad_sigma.data(), 1}},
+                           out.data());
+  } catch (const std::domain_error& e) {
+    threw = std::string(e.what()).find("multiplier") != std::string::npos;
+  }
+  check(threw, "a zero multiplier is refused by name");
+}
+
 // Shape disagreements are malformed models, and a violated constraint is a
 // user's value. Both must be refused rather than quietly produce numbers.
 void refusals() {
@@ -363,6 +467,7 @@ int main() {
   elementwise_round_trips();
   elementwise_ignores_rank();
   free_sizes();
+  forward_matches_stan_math();
   refusals();
   return finish("test_unconstrain");
 }

@@ -5,6 +5,7 @@
 #ifndef STANLI_MIR_HPP
 #define STANLI_MIR_HPP
 
+#include <stanli/callable_transform.hpp>
 #include <stanli/optable.hpp>
 
 #include <cstdint>
@@ -359,37 +360,48 @@ struct Transform {
   std::string raw;
 };
 
-inline bool is_structured_check(Transform::Kind kind) {
+// The callable transform that a parameter transform names. Returns false
+// for Identity, Offset, Multiplier and Unsupported, which have no callable
+// form of their own.
+inline bool to_callable_transform(Transform::Kind kind,
+                                  CallableTransformKind* out) {
   switch (kind) {
-    case Transform::Simplex:
-    case Transform::Ordered:
-    case Transform::PositiveOrdered:
-    case Transform::CholeskyCorr:
-    case Transform::UnitVector:
-    case Transform::SumToZero:
-    case Transform::Correlation:
-    case Transform::Covariance:
-    case Transform::CholeskyCov:
-    case Transform::StochasticColumn:
-    case Transform::StochasticRow:
-      return true;
+#define STANLI_TRANSFORM(MIR, CALLABLE)     \
+  case Transform::MIR:                      \
+    *out = CallableTransformKind::CALLABLE; \
+    return true;
+    STANLI_TRANSFORM(Lower, Lower)
+    STANLI_TRANSFORM(Upper, Upper)
+    STANLI_TRANSFORM(LowerUpper, LowerUpper)
+    STANLI_TRANSFORM(OffsetMultiplier, OffsetMultiplier)
+    STANLI_TRANSFORM(Simplex, Simplex)
+    STANLI_TRANSFORM(Ordered, Ordered)
+    STANLI_TRANSFORM(PositiveOrdered, PositiveOrdered)
+    STANLI_TRANSFORM(CholeskyCorr, CholeskyFactorCorr)
+    STANLI_TRANSFORM(UnitVector, UnitVector)
+    STANLI_TRANSFORM(SumToZero, SumToZero)
+    STANLI_TRANSFORM(Correlation, CorrMatrix)
+    STANLI_TRANSFORM(Covariance, CovMatrix)
+    STANLI_TRANSFORM(CholeskyCov, CholeskyFactorCov)
+    STANLI_TRANSFORM(StochasticColumn, StochasticColumn)
+    STANLI_TRANSFORM(StochasticRow, StochasticRow)
+#undef STANLI_TRANSFORM
     default:
       return false;
   }
 }
 
+// Whether a parameter transform applies to a whole vector or matrix leaf
+// rather than to each element.
+inline bool is_structured_check(Transform::Kind kind) {
+  CallableTransformKind c{};
+  return to_callable_transform(kind, &c) && structured_transform(c);
+}
+
+// Whether a parameter transform only applies to a matrix leaf.
 inline bool is_matrix_only_check(Transform::Kind kind) {
-  switch (kind) {
-    case Transform::CholeskyCorr:
-    case Transform::Correlation:
-    case Transform::Covariance:
-    case Transform::CholeskyCov:
-    case Transform::StochasticColumn:
-    case Transform::StochasticRow:
-      return true;
-    default:
-      return false;
-  }
+  CallableTransformKind c{};
+  return to_callable_transform(kind, &c) && constrained_matrix_only(c);
 }
 
 struct SizedType {

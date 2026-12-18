@@ -634,33 +634,18 @@ struct Shape {
 };
 
 template <CallableTransformKind K, bool IsMatrix = false>
-constexpr bool kMatrixRaw = K == CallableTransformKind::StochasticColumn ||
-                            K == CallableTransformKind::StochasticRow ||
-                            (K == CallableTransformKind::SumToZero && IsMatrix);
+constexpr bool kMatrixRaw = free_leaf_matrix(K, IsMatrix);
 
 template <CallableTransformKind K, bool IsMatrix = false>
 constexpr bool kMatrixCon =
-    kMatrixRaw<K, IsMatrix> || K == CallableTransformKind::CholeskyFactorCorr ||
-    K == CallableTransformKind::CorrMatrix ||
-    K == CallableTransformKind::CovMatrix ||
-    K == CallableTransformKind::CholeskyFactorCov;
+    kMatrixRaw<K, IsMatrix> || constrained_matrix_only(K);
 
 // Leaf element widths (constrained input, unconstrained output) for one
 // unconstrain leaf, derived from kind and Shape dimensions.
 inline void free_leaf_widths(CallableTransformKind kind, const Shape& s,
                              int64_t* in_leaf, int64_t* out_leaf) {
-  const bool sum_to_zero_mat =
-      kind == CallableTransformKind::SumToZero && s.is_matrix;
-  const bool mat_in = sum_to_zero_mat ||
-                      kind == CallableTransformKind::StochasticColumn ||
-                      kind == CallableTransformKind::StochasticRow ||
-                      kind == CallableTransformKind::CholeskyFactorCorr ||
-                      kind == CallableTransformKind::CorrMatrix ||
-                      kind == CallableTransformKind::CovMatrix ||
-                      kind == CallableTransformKind::CholeskyFactorCov;
-  const bool mat_out = sum_to_zero_mat ||
-                       kind == CallableTransformKind::StochasticColumn ||
-                       kind == CallableTransformKind::StochasticRow;
+  const bool mat_out = free_leaf_matrix(kind, s.is_matrix);
+  const bool mat_in = mat_out || constrained_matrix_only(kind);
   *in_leaf = mat_in ? s.in_rows * s.in_cols : s.in_rows;
   *out_leaf = mat_out ? s.out_rows * s.out_cols : s.out_rows;
 }
