@@ -800,7 +800,6 @@ bool FoldEvaluator::run(const vector<OpId>& ops) {
   frame_.reverse_ready = false;
   eval_.values_only = false;
   eval_.no_reverse = false;
-  eval_.unit_reverse_follows = true;
   eval_.wa_rng = nullptr;
   m_.region(region_).ops = ops;
   if (interpret(m_, fn_, frame_) == 0) return true;

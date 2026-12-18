@@ -17,7 +17,6 @@ namespace stanli {
 // binary ops also appear in the STANLI_SCALAR_BINARY*_LIST lists below, which
 // give their evaluators.
 #define STANLI_OPCODE_LIST(X)         \
-  X(OP_ADD_N)                         \
   X(OP_MATVEC)                        \
   X(OP_POISSON_LOG_LPMF)              \
   X(OP_BERNOULLI_LOGIT_LPMF)          \
@@ -34,12 +33,7 @@ namespace stanli {
   X(OP_MEAN)                          \
   X(OP_SD)                            \
   X(OP_VARIANCE)                      \
-  X(OP_INDEX)                         \
-  X(OP_SET_INDEX)                     \
-  X(OP_SET_SLICE_STRIDED)             \
   X(OP_GATHER)                        \
-  X(OP_CONCAT2)                       \
-  X(OP_REP_MAT)                       \
   X(OP_GP_COV)                        \
   X(OP_DIAG_MATRIX)                   \
   X(OP_CHOLESKY)                      \
@@ -162,8 +156,6 @@ namespace stanli {
   X(OP_RUNTIME_INT_DENSITY)           \
   X(OP_DIRICHLET_LPDF)                \
   X(OP_PROD_VEC)                      \
-  X(OP_EXTREMA_VEC)                   \
-  X(OP_DYNAMIC_SLICE)                 \
   X(OP_MATRIX_EXP)                    \
   X(OP_QUAD_FORM_SYM)                 \
   X(OP_INVERSE)                       \
@@ -216,7 +208,6 @@ namespace stanli {
   X(OP_QR_THIN)                       \
   X(OP_EIGENDECOMPOSE_SYM)            \
   X(OP_SVD)                           \
-  X(OP_MULTINOMIAL_SOFTMAX_LPMF)      \
   X(OP_DIAG_MULTIPLY)                 \
   X(OP_FREE_STRUCTURED)
 
@@ -1032,13 +1023,10 @@ constexpr uint8_t op_traits(uint16_t opcode) {
     case OP_ADD:
     case OP_SUB:
     case OP_NEG:
-    case OP_ADD_N:
     case OP_SUM_VEC:
     case OP_MEAN:
     case OP_SD:
     case OP_VARIANCE:
-    case OP_CONCAT2:
-    case OP_REP_MAT:
     case OP_CUMSUM:
     case OP_SORT_ASC:
     case OP_SORT_DESC:
@@ -1047,14 +1035,10 @@ constexpr uint8_t op_traits(uint16_t opcode) {
     case OP_DIAG_MATRIX:
     case OP_ADD_DIAG:
     case OP_TRACE:
-    case OP_INDEX:
     case OP_GATHER:
-    case OP_SET_INDEX:
-    case OP_SET_SLICE_STRIDED:
     case OP_LOG_SUM_EXP:
     case OP_SEGMENT_SUM:
     case OP_SLIDING_SUM:
-    case OP_EXTREMA_VEC:
       return op_trait::kBackwardValueFree;
 
     default:

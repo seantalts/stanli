@@ -42,16 +42,18 @@ namespace {
 // builds its result through stan-math's partials propagator, so neither
 // can be handed an rvar. See STANLI_TAIL_CDF_LIST in optable.hpp.
 
-// finish_tail_density's shape, over arguments that are variants: one
-// visit picks the scalar-or-vector instantiation, a second scatters each
-// argument's adjoints back through the overload its own alternative
-// selects.
-template <bool Grad, typename F, typename... A>
+// Evaluates a compact density over arguments that are variants: one visit
+// picks the scalar-or-vector instantiation. The forward grads its tape with
+// a seed of 1 and keeps each argument's partials for tail_density_bwd. A
+// backward with a non-finite out_adj replays the tape with that seed and
+// scatters each argument's adjoints through the overload that its own
+// alternative selects, so that 0 * inf gives the NaN that Stan Math gives.
+template <bool Seeded, typename F, typename... A>
 double tail_visit(KernelCtx& ctx, F&& f, const A&... a) {
   stan::math::var out = std::visit(
       [&](const auto&... x) -> stan::math::var { return f(x...); }, a...);
   const double value = out.val();
-  if constexpr (Grad) {
+  if constexpr (Seeded) {
     stan::math::var seeded = out * ctx.out_adj;
     stan::math::grad(seeded.vi_);
     int slot = 0;
@@ -59,28 +61,28 @@ double tail_visit(KernelCtx& ctx, F&& f, const A&... a) {
       ++slot),
      ...);
   } else {
-    std::visit([&](const auto&... x) { unit_seed_stash(ctx, out, x...); },
+    std::visit([&](const auto&... x) { tail_density_fwd(ctx, out, x...); },
                a...);
   }
   return value;
 }
 
-#define STANLI_TAIL_CDF_KERNEL(code, fn, nreal)                             \
-  template <bool Grad>                                                      \
-  double fn##_eval(KernelCtx& ctx) {                                        \
-    stan::math::nested_rev_autodiff nested;                                 \
-    const TailArg a0 = tail_arg(ctx, 0), a1 = tail_arg(ctx, 1),             \
-                  a2 = tail_arg(ctx, 2);                                    \
-    return tail_visit<Grad>(                                                \
-        ctx, [](const auto&... x) { return stan::math::fn(x...); }, a0, a1, \
-        a2);                                                                \
-  }                                                                         \
-  void fn##_fwd(KernelCtx& ctx) {                                           \
-    unit_seed_clear(ctx);                                                   \
-    ctx.out.data[0] = fn##_eval<false>(ctx);                                \
-  }                                                                         \
-  void fn##_bwd(KernelCtx& ctx) {                                           \
-    if (!unit_seed_bwd<nreal>(ctx)) fn##_eval<true>(ctx);                   \
+#define STANLI_TAIL_CDF_KERNEL(code, fn, nreal)                              \
+  template <bool Seeded>                                                     \
+  double fn##_eval(KernelCtx& ctx) {                                         \
+    stan::math::nested_rev_autodiff nested;                                  \
+    const TailArg a0 = tail_arg(ctx, 0), a1 = tail_arg(ctx, 1),              \
+                  a2 = tail_arg(ctx, 2);                                     \
+    return tail_visit<Seeded>(                                               \
+        ctx, [](const auto&... x) { return stan::math::fn(x...); }, a0, a1,  \
+        a2);                                                                 \
+  }                                                                          \
+  void fn##_fwd(KernelCtx& ctx) { ctx.out.data[0] = fn##_eval<false>(ctx); } \
+  void fn##_bwd(KernelCtx& ctx) {                                            \
+    if (std::isfinite(ctx.out_adj)) [[likely]]                               \
+      tail_density_bwd<nreal>(ctx);                                          \
+    else                                                                     \
+      fn##_eval<true>(ctx);                                                  \
   }
 STANLI_TAIL_CDF_LIST(STANLI_TAIL_CDF_KERNEL)
 #undef STANLI_TAIL_CDF_KERNEL
@@ -88,23 +90,23 @@ STANLI_TAIL_CDF_LIST(STANLI_TAIL_CDF_KERNEL)
 // The integer outcome rides in idata as one whole group, the way the
 // other integer-outcome cdfs read theirs; the lowering has already
 // replicated a language-level scalar to the lane count.
-#define STANLI_TAIL_INT_CDF_KERNEL(code, fn, nreal)                         \
-  template <bool Grad>                                                      \
-  double fn##_eval(KernelCtx& ctx) {                                        \
-    stan::math::nested_rev_autodiff nested;                                 \
-    Eigen::Map<const Eigen::VectorXi> y(                                    \
-        ctx.idata, static_cast<Eigen::Index>(ctx.n_idata));                 \
-    const TailArg a0 = tail_arg(ctx, 0), a1 = tail_arg(ctx, 1);             \
-    return tail_visit<Grad>(                                                \
-        ctx, [&](const auto&... x) { return stan::math::fn(y, x...); }, a0, \
-        a1);                                                                \
-  }                                                                         \
-  void fn##_fwd(KernelCtx& ctx) {                                           \
-    unit_seed_clear(ctx);                                                   \
-    ctx.out.data[0] = fn##_eval<false>(ctx);                                \
-  }                                                                         \
-  void fn##_bwd(KernelCtx& ctx) {                                           \
-    if (!unit_seed_bwd<nreal>(ctx)) fn##_eval<true>(ctx);                   \
+#define STANLI_TAIL_INT_CDF_KERNEL(code, fn, nreal)                          \
+  template <bool Seeded>                                                     \
+  double fn##_eval(KernelCtx& ctx) {                                         \
+    stan::math::nested_rev_autodiff nested;                                  \
+    Eigen::Map<const Eigen::VectorXi> y(                                     \
+        ctx.idata, static_cast<Eigen::Index>(ctx.n_idata));                  \
+    const TailArg a0 = tail_arg(ctx, 0), a1 = tail_arg(ctx, 1);              \
+    return tail_visit<Seeded>(                                               \
+        ctx, [&](const auto&... x) { return stan::math::fn(y, x...); }, a0,  \
+        a1);                                                                 \
+  }                                                                          \
+  void fn##_fwd(KernelCtx& ctx) { ctx.out.data[0] = fn##_eval<false>(ctx); } \
+  void fn##_bwd(KernelCtx& ctx) {                                            \
+    if (std::isfinite(ctx.out_adj)) [[likely]]                               \
+      tail_density_bwd<nreal>(ctx);                                          \
+    else                                                                     \
+      fn##_eval<true>(ctx);                                                  \
   }
 STANLI_TAIL_INT_CDF_LIST(STANLI_TAIL_INT_CDF_KERNEL)
 #undef STANLI_TAIL_INT_CDF_KERNEL
@@ -113,7 +115,8 @@ STANLI_TAIL_INT_CDF_LIST(STANLI_TAIL_INT_CDF_KERNEL)
 
 void register_matrix_tail_cdf_kernels() {
 #define STANLI_REGISTER_TAIL_CDF(code, fn, nreal) \
-  register_kernel(code, Kernel{fn##_fwd, fn##_bwd, unit_seed_scratch<nreal>});
+  register_kernel(code,                           \
+                  Kernel{fn##_fwd, fn##_bwd, tail_density_scratch<nreal>});
   STANLI_TAIL_CDF_LIST(STANLI_REGISTER_TAIL_CDF)
   STANLI_TAIL_INT_CDF_LIST(STANLI_REGISTER_TAIL_CDF)
 #undef STANLI_REGISTER_TAIL_CDF

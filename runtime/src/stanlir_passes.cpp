@@ -1782,15 +1782,6 @@ bool value_satisfies_prop(const Module& m, const FnInfo& I, OpId at_oi,
                  prove_prop_at(m, I, at_oi, m.in(op, 1), ValProp::Finite,
                                depth + 1);
         break;
-      case OP_ADD_N:
-        if (prop == ValProp::NotNan && op.n_in >= 2) {
-          bool ok = true;
-          for (int k = 0; k < op.n_in && ok; ++k)
-            ok = prove_prop_at(m, I, at_oi, m.in(op, k), ValProp::Finite,
-                               depth + 1);
-          if (ok) return true;
-        }
-        break;
       case OP_INV_LOGIT:
       case OP_TANHV:
       case OP_PHI:
@@ -2611,19 +2602,6 @@ bool expand_to_leaf_guards(const Module& m, uint32_t fn_idx, const FnInfo& I,
                                       ValProp::Finite, &tmp, depth + 1) &&
                 expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 1),
                                       ValProp::Finite, &tmp, depth + 1)) {
-              *leaves = std::move(tmp);
-              return true;
-            }
-          }
-          break;
-        case OP_ADD_N:
-          if (prop == ValProp::NotNan && op.n_in >= 2) {
-            vector<LeafGuard> tmp = *leaves;
-            bool ok = true;
-            for (int k = 0; k < op.n_in && ok; ++k)
-              ok = expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, k),
-                                         ValProp::Finite, &tmp, depth + 1);
-            if (ok) {
               *leaves = std::move(tmp);
               return true;
             }

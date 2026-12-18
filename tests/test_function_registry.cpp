@@ -285,6 +285,126 @@ static void check_density_layouts() {
     fail("a bare vector counting two is refused");
 }
 
+// The GLM kernels see only a length, so a one-element vector looks like a
+// scalar to them. density_call_plan must reject one wherever Stan Math does,
+// with Stan Math's message. Each case gives a plan its argument shapes and
+// calls the Stan Math function with those same shapes.
+static void check_glm_singleton_vectors() {
+  using namespace stanli;
+  using Vec = Eigen::VectorXd;
+  using Mat = Eigen::MatrixXd;
+  const auto real = [](FunctionContainerKind c, std::vector<int64_t> dims) {
+    DensityCallArgument a;
+    int64_t size = 1;
+    for (int64_t d : dims) size *= d;
+    a.shape = make_function_shape(FunctionArgumentKind::Real, c,
+                                  FunctionContainerKind::Scalar,
+                                  std::move(dims), size);
+    return a;
+  };
+  const auto scalar = [&] { return real(FunctionContainerKind::Scalar, {}); };
+  const auto vec = [&](int64_t n) {
+    return real(FunctionContainerKind::Vector, {n});
+  };
+  const auto mat = [&](int64_t r, int64_t c) {
+    return real(FunctionContainerKind::Matrix, {r, c});
+  };
+  const auto ints = [](std::vector<int> v, bool is_scalar) {
+    return integer_density_argument(std::move(v), is_scalar, true);
+  };
+  const auto plan_error = [](const char* name,
+                             const std::vector<DensityCallArgument>& args) {
+    const FunctionSpec* spec =
+        function_spec(name, args.size(), FunctionFamily::Density);
+    if (spec == nullptr || spec->density() == nullptr)
+      return std::string("no spec");
+    try {
+      density_call_plan(*spec->density(), args, false);
+    } catch (const DensitySizeError& e) {
+      return std::string(name) + ": " + e.what();
+    } catch (const std::exception& e) {
+      return std::string("not a size error: ") + e.what();
+    }
+    return std::string();
+  };
+  const auto stan_error = [](auto&& f) {
+    try {
+      f();
+    } catch (const std::exception& e) {
+      return std::string(e.what());
+    }
+    return std::string();
+  };
+  const auto check_case = [&](const std::string& what, const std::string& got,
+                              const std::string& want) {
+    if (want.empty()) {
+      ++failures;
+      std::printf("FAIL %s: Stan Math accepts the reference call\n",
+                  what.c_str());
+    }
+    if (got != want) {
+      ++failures;
+      std::printf("FAIL %s\n  plan: %s\n  Stan: %s\n", what.c_str(),
+                  got.c_str(), want.c_str());
+    }
+  };
+  const Vec v1 = Vec::Constant(1, 0.5), v2 = Vec::Constant(2, 0.5);
+  const Mat x32 = Mat::Constant(3, 2, 0.1);
+  const std::vector<int> y3{1, 0, 1};
+
+  // normal_id_glm's y and sigma, and its intercept.
+  check_case("normal_id_glm vector[1] y",
+             plan_error("normal_id_glm_lpdf",
+                        {vec(1), mat(3, 2), scalar(), vec(2), scalar()}),
+             stan_error([&] {
+               stan::math::normal_id_glm_lpdf(v1, x32, 0.5, v2, 1.0);
+             }));
+  check_case("normal_id_glm vector[1] sigma",
+             plan_error("normal_id_glm_lpdf",
+                        {vec(3), mat(3, 2), scalar(), vec(2), vec(1)}),
+             stan_error([&] {
+               stan::math::normal_id_glm_lpdf(Vec::Constant(3, 0.5), x32, 0.5,
+                                              v2, v1);
+             }));
+  check_case("normal_id_glm vector[1] alpha",
+             plan_error("normal_id_glm_lpdf",
+                        {vec(3), mat(3, 2), vec(1), vec(2), scalar()}),
+             stan_error([&] {
+               stan::math::normal_id_glm_lpdf(Vec::Constant(3, 0.5), x32, v1,
+                                              v2, 1.0);
+             }));
+  // The integer GLMs' intercept, and neg_binomial_2_log_glm's phi.
+  check_case(
+      "poisson_log_glm vector[1] alpha",
+      plan_error("poisson_log_glm_lpmf",
+                 {ints(y3, false), mat(3, 2), vec(1), vec(2)}),
+      stan_error([&] { stan::math::poisson_log_glm_lpmf(y3, x32, v1, v2); }));
+  check_case("bernoulli_logit_glm vector[1] alpha",
+             plan_error("bernoulli_logit_glm_lpmf",
+                        {ints(y3, false), mat(3, 2), vec(1), vec(2)}),
+             stan_error([&] {
+               stan::math::bernoulli_logit_glm_lpmf(y3, x32, v1, v2);
+             }));
+  check_case("neg_binomial_2_log_glm vector[1] phi",
+             plan_error("neg_binomial_2_log_glm_lpmf",
+                        {ints(y3, false), mat(3, 2), scalar(), vec(2), vec(1)}),
+             stan_error([&] {
+               stan::math::neg_binomial_2_log_glm_lpmf(y3, x32, 0.5, v2, v1);
+             }));
+  check_case("neg_binomial_2_log_glm vector[1] alpha",
+             plan_error("neg_binomial_2_log_glm_lpmf",
+                        {ints(y3, false), mat(3, 2), vec(1), vec(2), scalar()}),
+             stan_error([&] {
+               stan::math::neg_binomial_2_log_glm_lpmf(y3, x32, v1, v2, 1.0);
+             }));
+  check_case(
+      "binomial_logit_glm vector[1] alpha",
+      plan_error("binomial_logit_glm_lpmf",
+                 {ints(y3, false), ints(y3, false), mat(3, 2), vec(1), vec(2)}),
+      stan_error(
+          [&] { stan::math::binomial_logit_glm_lpmf(y3, y3, x32, v1, v2); }));
+}
+
 // A density's size check must name the arguments, and report the message,
 // that its Stan Math function does. Every argument is a container of size 2
 // except the probed one, of size 1, so the function reports the first named
@@ -409,6 +529,7 @@ static void check_density_size_names() {
 int main() {
   using namespace stanli;
   check_density_layouts();
+  check_glm_singleton_vectors();
   check_density_size_names();
   std::set<std::string> keys;
   std::set<const FunctionSpec*> canonical_entries;

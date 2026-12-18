@@ -186,7 +186,7 @@ static OpRun run_unrolled(uint16_t opcode, int64_t n,
         args.push_back(s);
       } else {
         const int e = g.add_slot(1, false);
-        g.add_op(OP_INDEX, {s}, e, {(int)i});
+        g.add_op(OPLIST_INDEX, {s}, e, {(int)i});
         args.push_back(e);
       }
     }
@@ -197,7 +197,7 @@ static OpRun run_unrolled(uint16_t opcode, int64_t n,
     for (int s : args) op.in[op.n_in++] = s;
     g.ops.push_back(op);
     const int next = g.add_slot(n, false);
-    g.add_op(OP_SET_INDEX, {vec, fi}, next, {(int)i});
+    g.add_op(OPLIST_SET_INDEX, {vec, fi}, next, {(int)i});
     vec = next;
   }
   const int lp = g.add_slot(1, false);

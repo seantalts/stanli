@@ -1,6 +1,6 @@
 // unsupported_minmax_expression, generalized: `min`/`max` of a contiguous
 // `v[lo:hi]` range slice (not just a bare vector variable) must still lower
-// to the native OP_EXTREMA_VEC opcode, with a working reverse pass, for
+// to a native min/max reduction, with a working reverse pass, for
 // both a vector and a row-vector argument.
 parameters {
   vector[4] x;

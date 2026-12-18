@@ -1,9 +1,19 @@
-// Exact forward oracle: preserve the pinned Stan overload's scalar types,
-// Eigen vector/matrix shape, validation order, and nonfinite behavior.
+// Forward oracle against the pinned Stan overload for each operand scalar
+// type and Eigen vector/matrix shape: the same validation errors, in the
+// same order, the same non-finite values, and finite values within the
+// accuracy contract (10 ULP, or 1e-9 of the reference's magnitude).
+//
+// On an ill-conditioned divisor (condition number above 1e6) any change of
+// rounding can move the solution by more than that. There a solution that
+// misses the contract against Stan Math passes only when it is as close to
+// the true solution as Stan Math's: its normwise error from the solution of
+// refined_solve is at most twice Stan Math's plus 20 n U. The normwise
+// backward error of each such solution is printed, as a diagnostic.
 #include "expect.hpp"
 
 #include <stanli/optable.hpp>
 #include <stan/math.hpp>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -16,6 +26,7 @@ using Mat = Eigen::MatrixXd;
 using Var = stan::math::var;
 enum class Kind { Plain, Spd, Tri };
 static int cases = 0;
+static double worst_relative = 0.0;
 
 template <bool Left, bool Vector, typename T>
 using Dividend = std::conditional_t<
@@ -50,6 +61,63 @@ Outcome evaluate(F&& f) {
     return {{}, std::string("invalid: ") + e.what()};
   }
 }
+
+// The divisor that a solve of `kind` reads: the lower triangle for Tri, the
+// symmetric matrix of the lower triangle for Spd (its LLT reads no more).
+Mat divisor(Kind kind, const Mat& a) {
+  if (kind == Kind::Tri) return a.triangularView<Eigen::Lower>();
+  if (kind == Kind::Spd) return a.selfadjointView<Eigen::Lower>();
+  return a;
+}
+
+// The normwise backward error |A x - b| / (|A| |x| + |b|) of x as A \ b,
+// or of x as b / A.
+template <bool Left>
+double backward_error(Kind kind, const Mat& a, const Mat& b, const Mat& x) {
+  const Mat used = divisor(kind, a);
+  const Mat residual = Left ? Mat(used * x - b) : Mat(x * used - b);
+  const double scale = used.norm() * x.norm() + b.norm();
+  return scale > 0 ? residual.norm() / scale : residual.norm();
+}
+
+// The solution of A x = b by iterative refinement, with each residual
+// b - A x accumulated exactly (fma and Knuth's two-sum) before it is
+// rounded. While cond(A) U is well below 1, as for the n = 10 Hilbert
+// matrix (cond(A) about 1.6e13), this converges to within a few ULP of the
+// true solution, whatever the rounding of the first solve.
+Mat refined_solve(const Mat& a, const Mat& b) {
+  const Eigen::FullPivLU<Mat> lu(a);
+  Mat x = lu.solve(b);
+  for (int step = 0; step < 10; ++step) {
+    Mat r(b.rows(), b.cols());
+    for (int j = 0; j < b.cols(); ++j)
+      for (int i = 0; i < b.rows(); ++i) {
+        double sum = b(i, j), error = 0.0;
+        for (int k = 0; k < a.cols(); ++k) {
+          const double p = a(i, k) * x(k, j);
+          const double p_error = std::fma(a(i, k), x(k, j), -p);
+          const double next = sum - p;
+          const double b_part = next - sum;
+          error += (sum - (next - b_part)) + (-p - b_part) - p_error;
+          sum = next;
+        }
+        r(i, j) = sum + error;
+      }
+    x += lu.solve(r);
+  }
+  return x;
+}
+
+// cond(A) in the 2-norm.
+double condition(const Mat& a) {
+  if (a.size() == 0) return 1.0;
+  const Eigen::JacobiSVD<Mat> svd(a);
+  const auto& sigma = svd.singularValues();
+  return sigma(0) / sigma(sigma.size() - 1);
+}
+
+static double worst_ill_ratio = 0.0, worst_backward = 0.0;
+static int ill_conditioned_passes = 0;
 
 template <bool Left, bool Vector, int Activity>
 void compare(Kind kind, Mat a, Mat b, int fixture) {
@@ -97,14 +165,56 @@ void compare(Kind kind, Mat a, Mat b, int fixture) {
   if (ok && got.error.empty()) {
     ok = got.value.rows() == want.value.rows() &&
          got.value.cols() == want.value.cols();
+    bool contract = true;
     for (int i = 0; ok && i < got.value.size(); ++i) {
       const double x = got.value.data()[i], y = want.value.data()[i];
-      // NaN payloads are not a numerical contract. Finite values, infinities
-      // and signed zero are compared by representation, with no ULP budget.
-      ok = (std::isnan(x) && std::isnan(y)) ||
-           std::memcmp(&x, &y, sizeof(double)) == 0;
-      if (!ok && failures < 12)
-        std::printf("  value[%d] %.17g != %.17g\n", i, x, y);
+      // NaN payloads are not a numerical contract, and infinities must
+      // match by sign.
+      if (!std::isfinite(x) || !std::isfinite(y)) {
+        ok = (std::isnan(x) && std::isnan(y)) ||
+             std::memcmp(&x, &y, sizeof(double)) == 0;
+        if (!ok && failures < 12)
+          std::printf("  value[%d] %.17g != %.17g\n", i, x, y);
+        continue;
+      }
+      const double relative = std::abs(x - y) / std::max(1.0, std::abs(y));
+      worst_relative = std::max(worst_relative, relative);
+      contract = contract && (ulp_distance(x, y) <= 10 || relative <= 1e-9);
+    }
+    if (ok && !contract) {
+      // The true-solution test, for an ill-conditioned divisor only.
+      const Mat used = divisor(kind, a);
+      const double kappa = condition(used);
+      if (kappa > 1e6) {
+        const Mat truth =
+            Left ? refined_solve(used, b)
+                 : Mat(refined_solve(used.transpose(), b.transpose())
+                           .transpose());
+        const double scale = truth.norm();
+        const double got_error = (got.value - truth).norm() / scale;
+        const double want_error = (want.value - truth).norm() / scale;
+        const double allowed =
+            2.0 * want_error + 20.0 * std::max(n, 1) * 0x1p-53;
+        ok = got_error <= allowed;
+        if (ok) {
+          ++ill_conditioned_passes;
+          worst_ill_ratio = std::max(
+              worst_ill_ratio, want_error > 0 ? got_error / want_error : 0.0);
+          worst_backward = std::max(
+              worst_backward, backward_error<Left>(kind, a, b, got.value));
+        }
+        if (!ok && failures < 12)
+          std::printf(
+              "  cond %.3g: error from the true solution %.3g, Stan Math's "
+              "%.3g\n",
+              kappa, got_error, want_error);
+      } else {
+        ok = false;
+        if (failures < 12)
+          for (int i = 0; i < got.value.size(); ++i)
+            std::printf("  value[%d] %.17g, Stan Math %.17g\n", i,
+                        got.value.data()[i], want.value.data()[i]);
+      }
     }
   }
   if (!ok && ++failures <= 12)
@@ -149,7 +259,7 @@ int main() {
 
   for (auto kind : {Kind::Plain, Kind::Spd, Kind::Tri})
     for (int n : {1, 5, 10})
-      for (int fixture = 0; fixture < 9; ++fixture) {
+      for (int fixture = 0; fixture < 10; ++fixture) {
         Mat a(n, n), b(n, 1);
         for (int j = 0; j < n; ++j)
           for (int i = 0; i < n; ++i) a(i, j) = 1.0 / (i + j + 1.0);
@@ -166,8 +276,20 @@ int main() {
           b.setConstant(-0.0);
         }
         if (fixture == 8) a.setZero();  // singular / division by zero
+        // 0 / 0. Eigen's triangular solve of a vector skips a zero entry, so
+        // the active plain solve of a vector gives 0 where a one-column
+        // matrix gives NaN; each must keep the type that Stan Math solves.
+        if (fixture == 9) {
+          a.setZero();
+          b.setZero();
+        }
         both_sides(kind, a, b, 10 + fixture);
       }
-  std::printf("%d cases\n", cases);
+  std::printf(
+      "%d cases, worst relative difference %.3g; %d ill-conditioned cases "
+      "pass on the true solution, at worst %.3g times Stan Math's error, "
+      "with normwise backward error at most %.3g\n",
+      cases, worst_relative, ill_conditioned_passes, worst_ill_ratio,
+      worst_backward);
   return finish("test_solve_forwards");
 }

@@ -4,11 +4,10 @@
 #include "oplist.hpp"
 
 #include <stanli/adjoint_rules.hpp>
-#include <stanli/expression_layout.hpp>
-#include <stanli/extrema_grouping.hpp>
 #include <stanli/mir.hpp>
 #include <stanli/mir_interp.hpp>
 #include <stanli/packet_unary.hpp>
+#include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir.hpp>
 #include <stan/math.hpp>
 #include <stan/model/indexing.hpp>
@@ -154,221 +153,6 @@ static void check_inv_logit(const std::string& tag, int64_t out_len,
               (unsigned long long)worst, (unsigned long long)kSlopeUlp);
 }
 
-static uint64_t layout_bits(double value) {
-  uint64_t bits = 0;
-  std::memcpy(&bits, &value, sizeof(bits));
-  return bits;
-}
-
-static void test_expression_layout_policy() {
-  using stanli::ExpressionLayout;
-  using stanli::expression_layout::contiguous;
-  using stanli::expression_layout::elementwise;
-
-  if (contiguous(ExpressionLayout::unknown(), 3).known() ||
-      contiguous(ExpressionLayout::direct(7), 5) !=
-          ExpressionLayout::direct(12) ||
-      contiguous(ExpressionLayout::packet(), 5) != ExpressionLayout::packet() ||
-      contiguous(ExpressionLayout::direct(std::numeric_limits<int64_t>::max()),
-                 1)
-          .known()) {
-    ++failures;
-    std::printf("FAIL expression layout contiguous policy\n");
-  }
-  if (elementwise(true, true, true, true) != ExpressionLayout::scalar() ||
-      elementwise(false, true, true, true) != ExpressionLayout::packet() ||
-      elementwise(false, false, true, true) != ExpressionLayout::scalar() ||
-      elementwise(false, true, false, true).known() ||
-      elementwise(false, true, true, false) != ExpressionLayout::scalar()) {
-    ++failures;
-    std::printf("FAIL expression layout elementwise policy\n");
-  }
-
-  using stanli::mir::Expr;
-  using stanli::mir::UnsizedLeaf;
-  Expr vector;
-  vector.kind = Expr::Var;
-  vector.unsized.leaf = UnsizedLeaf::Vector;
-  Expr multi;
-  multi.kind = stanli::mir::Expr::IndexMulti;
-  Expr gather;
-  gather.kind = Expr::Indexed;
-  gather.unsized.leaf = UnsizedLeaf::Vector;
-  gather.args = {vector, multi};
-  Expr exp_gather;
-  exp_gather.kind = Expr::FunApp;
-  exp_gather.fn_lib = Expr::Lib::StanLib;
-  exp_gather.name = "exp";
-  exp_gather.unsized.leaf = UnsizedLeaf::Vector;
-  exp_gather.args = {gather};
-  Expr start;
-  start.kind = Expr::LitInt;
-  start.lit_i = 2;
-  start.unsized.leaf = UnsizedLeaf::Int;
-  Expr count = start;
-  Expr segment_gather;
-  segment_gather.kind = Expr::FunApp;
-  segment_gather.fn_lib = Expr::Lib::StanLib;
-  segment_gather.name = "segment";
-  segment_gather.unsized.leaf = UnsizedLeaf::Vector;
-  segment_gather.args = {gather, start, count};
-  Expr matrix = vector;
-  matrix.unsized.leaf = UnsizedLeaf::Matrix;
-  Expr transpose;
-  transpose.kind = Expr::FunApp;
-  transpose.fn_lib = Expr::Lib::StanLib;
-  transpose.name = "Transpose__";
-  transpose.unsized.leaf = UnsizedLeaf::Matrix;
-  transpose.args = {matrix};
-  Expr udf_return = vector;
-  udf_return.kind = Expr::FunApp;
-  udf_return.fn_lib = Expr::Lib::UserDefined;
-  Expr array_vector = vector;
-  array_vector.unsized.depth = 1;
-  Expr single = multi;
-  single.kind = stanli::mir::Expr::IndexSingle;
-  Expr inner = vector;
-  inner.kind = Expr::Indexed;
-  inner.args = {array_vector, single};
-  Expr between = multi;
-  between.kind = stanli::mir::Expr::IndexBetween;
-  between.args = {start, count};
-  Expr inner_range = inner;
-  inner_range.args = {array_vector, single, between};
-  // `{a, b}` builds a new std::vector and `[a, b]` a new row vector, so
-  // Stan Math reduces either one as it reduces a named container.
-  Expr real_value;
-  real_value.kind = Expr::Var;
-  real_value.unsized.leaf = UnsizedLeaf::Real;
-  Expr array_literal;
-  array_literal.kind = Expr::FunApp;
-  array_literal.fn_lib = Expr::Lib::Internal;
-  array_literal.name = "FnMakeArray";
-  array_literal.unsized.leaf = UnsizedLeaf::Real;
-  array_literal.unsized.depth = 1;
-  array_literal.args = {real_value, real_value};
-  Expr row_literal = array_literal;
-  row_literal.name = "FnMakeRowVec";
-  row_literal.unsized.leaf = UnsizedLeaf::RowVector;
-  row_literal.unsized.depth = 0;
-  if (stanli::mir::source_expression_layout(exp_gather) !=
-          ExpressionLayout::scalar() ||
-      stanli::mir::source_expression_layout(segment_gather) !=
-          ExpressionLayout::scalar() ||
-      stanli::mir::source_expression_layout(transpose).known() ||
-      stanli::mir::source_expression_layout(udf_return) !=
-          ExpressionLayout::direct() ||
-      stanli::mir::source_expression_layout(inner) !=
-          ExpressionLayout::direct() ||
-      stanli::mir::source_expression_layout(inner_range) !=
-          ExpressionLayout::direct(1) ||
-      stanli::mir::source_expression_layout(array_literal) !=
-          stanli::new_std_vector_layout(2) ||
-      stanli::mir::source_expression_layout(row_literal) !=
-          ExpressionLayout::direct()) {
-    ++failures;
-    std::printf("FAIL MIR source expression layout policy\n");
-  }
-
-  // An array literal is a new std::vector, which Stan Math maps without
-  // knowing its alignment. Wherever operator new may place its storage, a
-  // known layout must give Stan Math's max and min, NaN and signed zeros
-  // included; on a target whose packets need more alignment than operator
-  // new gives, it must not claim lane zero for a vector that can form one.
-  {
-    constexpr int64_t step =
-        __STDCPP_DEFAULT_NEW_ALIGNMENT__ / static_cast<int64_t>(sizeof(double));
-    const int64_t packet = Eigen::internal::packet_traits<double>::size;
-    const double nan = std::numeric_limits<double>::quiet_NaN();
-    const std::vector<std::vector<double>> cases = {
-        {0.0, nan, 2.0, 3.0},
-        {0.0, -0.0},
-        {-0.0, 0.0},
-        {nan, 1.0},
-        {1.0, nan, -0.0, 0.0, 2.0, nan, 5.0, -1.0, 0.0}};
-    bool layout_ok = true;
-    for (const std::vector<double>& values : cases) {
-      const int64_t len = static_cast<int64_t>(values.size());
-      const ExpressionLayout layout = stanli::new_std_vector_layout(len);
-      if (layout.direct_access() && layout.element_offset == 0 &&
-          len >= packet && stanli::extrema_phase_modulus() > step)
-        layout_ok = false;
-      if (!layout.known()) continue;
-      const auto [grouping, phase] = stanli::sum_grouping(layout);
-      alignas(64) double buffer[32];
-      for (int64_t shift = 0; shift + len <= 32; shift += step) {
-        std::copy(values.begin(), values.end(), buffer + shift);
-        // stan::math::max(std::vector) reduces this Map of its storage.
-        const Eigen::Map<const Eigen::VectorXd> mapped(buffer + shift, len);
-        for (const bool maximum : {true, false}) {
-          const double want = maximum ? mapped.maxCoeff() : mapped.minCoeff();
-          const double got = stanli::ir::reduce_row_value(
-              maximum ? stanli::ir::ReduceOp::Max : stanli::ir::ReduceOp::Min,
-              static_cast<uint8_t>(grouping), static_cast<uint32_t>(phase),
-              values.data(), len);
-          if (layout_bits(got) != layout_bits(want)) layout_ok = false;
-        }
-      }
-    }
-    if (!layout_ok) {
-      ++failures;
-      std::printf("FAIL MIR array literal layout matches Stan Math's Map\n");
-    }
-  }
-
-  // Pin the policy to two actual Stan Math reduction expressions. An owning
-  // vector exposes packet access; a row of a matrix is strided and reduces in
-  // scalar coefficient order. The generated values deliberately search for a
-  // bit-level distinction between those two expressions on the host Eigen
-  // packet width.
-  const int packet_width = std::max(
-      1, static_cast<int>(Eigen::internal::packet_traits<double>::size));
-  const int n = 2 * packet_width + 1;
-  Eigen::VectorXd owning(n);
-  VecV active(n);
-  bool distinguished = packet_width == 1;
-  uint64_t state = 0x4d4154524958524fULL;
-  double packet_ref = 0.0;
-  double scalar_ref = 0.0;
-  for (int trial = 0; trial < 4096 && !distinguished; ++trial) {
-    for (int i = 0; i < n; ++i) {
-      state = state * 6364136223846793005ULL + 1442695040888963407ULL;
-      const double p = 0.01 + 0.98 * static_cast<double>(state >> 11) /
-                                  static_cast<double>(uint64_t{1} << 53);
-      owning[i] = 1.0 - p;
-      active[i] = owning[i];
-    }
-    packet_ref = stan::math::prod(
-        owning.unaryExpr(Eigen::internal::core_cast_op<double, double>()));
-    scalar_ref = stan::math::prod(active).val();
-    distinguished =
-        packet_width == 1 || layout_bits(packet_ref) != layout_bits(scalar_ref);
-  }
-  if (!distinguished && packet_width != 1) {
-    ++failures;
-    std::printf(
-        "FAIL expression layout grouping oracle did not distinguish "
-        "(width %d, packet %016llx, scalar %016llx)\n",
-        packet_width, static_cast<unsigned long long>(layout_bits(packet_ref)),
-        static_cast<unsigned long long>(layout_bits(scalar_ref)));
-  } else {
-    const ExpressionLayout packet_layout = elementwise(false, true, true, true);
-    const ExpressionLayout scalar_layout = ExpressionLayout::scalar();
-    const double packet_result =
-        packet_layout.kind == ExpressionLayout::Kind::Packet ? packet_ref
-                                                             : scalar_ref;
-    const double scalar_result =
-        scalar_layout.kind == ExpressionLayout::Kind::Scalar ? scalar_ref
-                                                             : packet_ref;
-    if (layout_bits(packet_result) != layout_bits(packet_ref) ||
-        layout_bits(scalar_result) != layout_bits(scalar_ref)) {
-      ++failures;
-      std::printf("FAIL expression layout selected wrong Stan Math grouping\n");
-    }
-  }
-  stan::math::recover_memory();
-}
-
 // dot(src[idata], weights) plus, for a parameter source, a second term that
 // seeds a nonzero adjoint before the gather's backward runs.
 static std::vector<double> run_gather_dot(const std::vector<int>& idx,
@@ -398,7 +182,7 @@ static std::vector<double> run_gather_dot(const std::vector<int>& idx,
     g.add_op(OP_ADD, {src, offsets}, shifted);
     g.add_op(OP_SUM_VEC, {shifted}, seed_sum);
     lp = g.add_slot(1, false);
-    g.add_op(OP_ADD_N, {dotv, seed_sum}, lp);
+    g.add_op(OPLIST_ADD, {dotv, seed_sum}, lp);
   } else {
     const int extra = g.add_slot(1, true);
     lp = g.add_slot(1, false);
@@ -889,13 +673,15 @@ static void test_reduction_overloads() {
 
     const Kernel* sum = find_kernel(OP_SUM_VEC);
     ctx.n_in = 1;
-    ctx.variant = 1;  // owning Eigen double input
-    // Up to 8 terms the sum is Stan Math's, bit for bit; a longer one is
-    // compensated and held to the exact sum.
+    ctx.variant = 0;  // in order
+    // Up to kPlainSumMax terms the sum adds in order, bit for bit; a longer
+    // one is compensated and held to the exact sum.
     const auto expect_sum = [n](const std::string& what, double got,
                                 const auto& terms) {
       if (n <= kPlainSumMax) {
-        expect_eq_or_both_nan(what, got, stan::math::sum(terms));
+        double in_order = 0.0;
+        for (double v : terms) in_order += v;
+        expect_eq_or_both_nan(what, got, in_order);
         return;
       }
       ExactSum want;
@@ -904,11 +690,7 @@ static void test_reduction_overloads() {
     };
     sum->forward(ctx);
     expect_sum("sum owning Eigen", output, values.head(n));
-    int offset = 1;
     ctx.in[0] = {values.data() + 1, n};
-    ctx.variant = 2;
-    ctx.idata = &offset;
-    ctx.n_idata = 1;
     sum->forward(ctx);
     expect_sum("sum shifted Eigen", output, values.segment(1, n));
   }
@@ -928,6 +710,42 @@ static bool same_reduction_value(double got, double want) {
   if (std::isnan(got) || std::isnan(want))
     return std::isnan(got) && std::isnan(want);
   return reduction_bits(got) == reduction_bits(want);
+}
+
+// A product against Stan Math's: within the default 2 ULP when both are
+// finite and nonzero, and otherwise the same value, zero sign and infinity
+// included. Stan Math groups the factors in Eigen's packets and stanli
+// multiplies them in order, so the two round differently.
+static bool same_product(double got, double want) {
+  if (std::isfinite(got) && std::isfinite(want) && got != 0.0 && want != 0.0)
+    return ulp_distance(got, want) <= 2;
+  return same_reduction_value(got, want);
+}
+
+// The product of finite nonzero factors in an order that keeps every partial
+// product as near 1 as it can: at each step the factor whose exponent best
+// cancels the partial's. Where some order keeps every partial in the normal
+// range, this is the true product to within one rounding per factor,
+// however Eigen's packets group the factors. NaN when a factor is zero,
+// infinite or NaN.
+static double in_range_product(std::vector<double> factors) {
+  double product = 1.0;
+  while (!factors.empty()) {
+    size_t best = 0;
+    int best_exponent = std::numeric_limits<int>::max();
+    for (size_t i = 0; i < factors.size(); ++i) {
+      if (factors[i] == 0.0 || !std::isfinite(factors[i]))
+        return std::numeric_limits<double>::quiet_NaN();
+      const int e = std::abs(std::ilogb(product) + std::ilogb(factors[i]));
+      if (e < best_exponent) {
+        best_exponent = e;
+        best = i;
+      }
+    }
+    product *= factors[best];
+    factors.erase(factors.begin() + static_cast<std::ptrdiff_t>(best));
+  }
+  return product;
 }
 
 static void test_product_exact_grouping() {
@@ -967,6 +785,9 @@ static void test_product_exact_grouping() {
       {0.5, 0.5, 0.5, 0.5, 0.5},
       {1e200, 1e200, 1e-200, 1e-200, 3.0},
       {1e200, 1e-200, 1e200, 1e-200, 3.0},
+      {1e200, 1e200, 1e-200, 1e-200},
+      {1e-300, 1e-20, 1e300},  // a subnormal partial product
+      {1e300, 1e300, 1e-300},
       {denorm, 2.0, 2.0, 2.0, 2.0},
       {-0.0, -1.0, -1.0, 1.0, 1.0},
       {inf, -0.0, nan, -inf, 1.0},
@@ -1005,6 +826,21 @@ static void test_product_exact_grouping() {
   call.unsized.leaf = mir::UnsizedLeaf::Real;
   call.args = {variable};
 
+  // Stan Math's product is the reference. Where a plain in-order product
+  // would overflow or underflow on the way to a finite result, as with
+  // {1e200, 1e200, 1e-200, 1e-200, 3}, stanli's must not. Eigen's packets
+  // can do so themselves: Stan Math gives NaN for {1e200, 1e-200, 1e200,
+  // 1e-200, 3} (inf times 0 across two lanes), +inf for {1e300, 1e300,
+  // 1e-300} and loses digits through a subnormal partial for {1e-300,
+  // 1e-20, 1e300}. There stanli's product must instead be within one ULP
+  // per factor of in_range_product.
+  const auto agrees = [](double got, double want,
+                         const std::vector<double>& values) {
+    if (same_product(got, want)) return true;
+    const double truth = in_range_product(values);
+    return std::isfinite(truth) && std::isfinite(got) &&
+           ulp_distance(got, truth) <= values.size();
+  };
   for (size_t c = 0; c < cases.size(); ++c) {
     const std::vector<double>& values = cases[c];
     Eigen::VectorXd pinned(static_cast<Eigen::Index>(values.size()));
@@ -1016,15 +852,14 @@ static void test_product_exact_grouping() {
     entry.dims = {static_cast<int64_t>(values.size())};
     interp.env()["x"] = std::move(entry);
     const double interpreted = interp.eval(call).r.at(0);
-    if (!same_reduction_value(interpreted, want)) {
+    if (!agrees(interpreted, want, values)) {
       ++failures;
       std::printf("FAIL product interpreter case %zu: got %llx want %llx\n", c,
                   static_cast<unsigned long long>(reduction_bits(interpreted)),
                   static_cast<unsigned long long>(reduction_bits(want)));
     }
 
-    // Pin the address-independence seam at every packet-relevant shift.  A
-    // direct Eigen::Map differs at odd shifts; OP_PROD_VEC must not.
+    // The product must not depend on the input's address.
     for (int offset = 0; offset < packet_width; ++offset) {
       Eigen::VectorXd storage(static_cast<Eigen::Index>(
           values.size() + static_cast<size_t>(packet_width)));
@@ -1037,7 +872,7 @@ static void test_product_exact_grouping() {
           Desc{storage.data() + offset, static_cast<int64_t>(values.size())};
       ctx.out = Desc{&got, 1};
       product.forward(ctx);
-      if (!same_reduction_value(got, want)) {
+      if (!agrees(got, want, values)) {
         ++failures;
         std::printf(
             "FAIL product kernel case %zu offset %d: got %llx want "
@@ -1047,246 +882,10 @@ static void test_product_exact_grouping() {
       }
     }
   }
-
-  // This tranche changes only Eigen vector/row-vector products.  Stan arrays
-  // retain MirInterp's existing ascending scalar fold.
-  mir::Expr array_variable = variable;
-  array_variable.name = "a";
-  array_variable.unsized.leaf = mir::UnsizedLeaf::Real;
-  array_variable.unsized.depth = 1;
-  mir::Expr array_call = call;
-  array_call.args = {array_variable};
-  const std::vector<double> array_values = {1e200, 1e200, 1e-200, 1e-200, 3.0};
-  DataMap::Entry array_entry;
-  array_entry.r = array_values;
-  array_entry.dims = {static_cast<int64_t>(array_values.size())};
-  interp.env()["a"] = std::move(array_entry);
-  double array_want = 1.0;
-  for (double value : array_values) array_want *= value;
-  const double array_got = interp.eval(array_call).r.at(0);
-  if (reduction_bits(array_got) != reduction_bits(array_want)) {
-    ++failures;
-    std::printf("FAIL array product changed its scalar left fold\n");
-  }
-
-  // Pin the actual expression surfaces admitted by lower.cpp.  CmdStan
-  // gives Eigen the unevaluated CwiseBinary expression; stanli materializes
-  // subtraction into a graph slot before OP_PROD_VEC.  Basic subtraction is
-  // lane-bit-transparent, so the two product groupings must still agree.
-  const auto check_minus_surface = [&](int n, const char* label) {
-    std::vector<Eigen::VectorXd> indexed(2, Eigen::VectorXd(n));
-    const double xs[] = {0.5,  -0.25, 2.0, -1.0, std::nextafter(1.0, 0.0),
-                         -0.5, 0.25,  1.5};
-    for (int i = 0; i < n; ++i)
-      indexed[1][i] = xs[i % static_cast<int>(sizeof(xs) / sizeof(xs[0]))];
-
-    const uint64_t direct =
-        reduction_bits(stan::math::prod(Eigen::VectorXd::Ones(n) - indexed[1]));
-    const uint64_t indexed_transpose = reduction_bits(
-        stan::math::prod(Eigen::RowVectorXd::Ones(n) - indexed[1].transpose()));
-    if (direct != indexed_transpose) {
-      ++failures;
-      std::printf(
-          "FAIL %s pinned outer-minus surfaces disagree: %llx vs "
-          "%llx\n",
-          label, static_cast<unsigned long long>(direct),
-          static_cast<unsigned long long>(indexed_transpose));
-    }
-
-    std::vector<double> materialized(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i)
-      materialized[static_cast<size_t>(i)] = 1.0 - indexed[1][i];
-    for (int offset = 0; offset < packet_width; ++offset) {
-      Eigen::VectorXd storage(n + packet_width);
-      storage.setZero();
-      std::copy(materialized.begin(), materialized.end(),
-                storage.data() + offset);
-      double got = 0.0;
-      KernelCtx ctx;
-      ctx.n_in = 1;
-      ctx.in[0] = Desc{storage.data() + offset, n};
-      ctx.out = Desc{&got, 1};
-      product.forward(ctx);
-      const uint64_t bits = reduction_bits(got);
-      if (bits != direct || bits != indexed_transpose) {
-        ++failures;
-        std::printf("FAIL %s offset %d: got %llx want %llx\n", label, offset,
-                    static_cast<unsigned long long>(bits),
-                    static_cast<unsigned long long>(direct));
-      }
-    }
-  };
-  check_minus_surface(5, "len5 outer-minus product");
-  check_minus_surface(2 * packet_width + 1,
-                      "packet-boundary outer-minus product");
-
-  // The corpus surface indexes a row of a column-major matrix and transposes
-  // it.  That Eigen block remains strided, disables packet access on the
-  // outer subtraction, and makes prod reduce from coefficient zero in
-  // ascending scalar order.  Search deterministic valid probabilities for a
-  // case that distinguishes that order from the packet variant, then pin the
-  // raw-expression oracle and the materialized graph kernel to the scalar
-  // result.  Scalar-only Eigen builds have no distinct packet order.
-  const int matrix_n = 2 * packet_width + 1;
-  Eigen::MatrixXd matrix(2, matrix_n);
-  std::vector<double> factors(static_cast<size_t>(matrix_n));
-  bool distinguished = packet_width == 1;
-  uint64_t state = 0x4d4154524958524fULL;
-  for (int trial = 0; trial < 4096 && !distinguished; ++trial) {
-    for (int i = 0; i < matrix_n; ++i) {
-      state = state * 6364136223846793005ULL + 1442695040888963407ULL;
-      const double p = 0.01 + 0.98 * static_cast<double>(state >> 11) /
-                                  static_cast<double>(uint64_t{1} << 53);
-      matrix(0, i) = 0.25;
-      matrix(1, i) = p;
-      factors[static_cast<size_t>(i)] = 1.0 - p;
-    }
-    double scalar = factors[0];
-    for (int i = 1; i < matrix_n; ++i)
-      scalar *= factors[static_cast<size_t>(i)];
-
-    double packet = 0.0;
-    KernelCtx packet_ctx;
-    packet_ctx.n_in = 1;
-    packet_ctx.in[0] = Desc{factors.data(), matrix_n};
-    packet_ctx.out = Desc{&packet, 1};
-    packet_ctx.variant = 0;
-    product.forward(packet_ctx);
-    if (reduction_bits(packet) == reduction_bits(scalar)) continue;
-
-    const double direct = stan::math::prod(Eigen::VectorXd::Ones(matrix_n) -
-                                           matrix.row(1).transpose());
-    double got = 0.0;
-    KernelCtx scalar_ctx = packet_ctx;
-    scalar_ctx.out = Desc{&got, 1};
-    scalar_ctx.variant = 1;
-    product.forward(scalar_ctx);
-    if (reduction_bits(direct) != reduction_bits(scalar) ||
-        reduction_bits(got) != reduction_bits(scalar)) {
-      ++failures;
-      std::printf("FAIL matrix-row product did not use scalar grouping\n");
-    }
-    distinguished = true;
-  }
-  if (!distinguished) {
-    ++failures;
-    std::printf("FAIL matrix-row oracle did not distinguish packet order\n");
-  }
 }
 
-static void test_reduction_view_grouping() {
+static void test_gathered_product_adjoints() {
   using namespace stanli;
-  const Kernel& product = kernel(OP_PROD_VEC);
-  const Kernel& extrema = kernel(OP_EXTREMA_VEC);
-  const int phase_modulus = static_cast<int>(extrema_phase_modulus());
-  const double nan = std::numeric_limits<double>::quiet_NaN();
-  const double tie_pool[] = {0.0, -0.0, 2.0, -3.0, 2.0, nan, -0.0,
-                             0.0, -4.0, 9.0, -4.0, 1.0, nan, -2.0};
-  const int tie_pool_size =
-      static_cast<int>(sizeof(tie_pool) / sizeof(*tie_pool));
-
-  // A graph value has already been materialized, so the reduction opcode
-  // carries the source view's phase explicitly. Compare both native kernels
-  // with Stan Math reducing the original Eigen segment.
-  for (int n = 1; n <= 257; ++n) {
-    for (int offset = 0; offset < phase_modulus; ++offset) {
-      Eigen::VectorXd product_base(offset + n + 2);
-      Eigen::VectorXd extrema_base(offset + n + 2);
-      for (int i = 0; i < product_base.size(); ++i) {
-        const int centered = (i * 37 + n * 11) % 29 - 14;
-        product_base[i] = 1.0 + centered * 0x1p-16;
-        extrema_base[i] = tie_pool[i % tie_pool_size];
-      }
-      const Eigen::VectorXd product_owned = product_base.segment(offset, n);
-      const Eigen::VectorXd extrema_owned = extrema_base.segment(offset, n);
-      const double product_want =
-          stan::math::prod(product_base.segment(offset, n));
-      const double extrema_wants[] = {
-          stan::math::min(extrema_base.segment(offset, n)),
-          stan::math::max(extrema_base.segment(offset, n))};
-
-      int phase = offset;
-      double product_got = 0.0;
-      KernelCtx product_ctx;
-      product_ctx.n_in = 1;
-      product_ctx.in[0] = Desc{const_cast<double*>(product_owned.data()), n};
-      product_ctx.out = Desc{&product_got, 1};
-      product_ctx.variant = 4;
-      product_ctx.idata = &phase;
-      product_ctx.n_idata = 1;
-      product.forward(product_ctx);
-      if (!same_reduction_value(product_got, product_want)) {
-        ++failures;
-        std::printf("FAIL phased product n=%d offset=%d\n", n, offset);
-      }
-
-      for (int maximum = 0; maximum < 2; ++maximum) {
-        double got = 0.0;
-        KernelCtx ctx;
-        ctx.n_in = 1;
-        ctx.in[0] = Desc{const_cast<double*>(extrema_owned.data()), n};
-        ctx.out = Desc{&got, 1};
-        ctx.variant = static_cast<uint8_t>(maximum | 4);
-        ctx.idata = &phase;
-        ctx.n_idata = 1;
-        extrema.forward(ctx);
-        if (!same_reduction_value(got, extrema_wants[maximum])) {
-          ++failures;
-          std::printf("FAIL phased extrema n=%d offset=%d %s\n", n, offset,
-                      maximum ? "max" : "min");
-        }
-      }
-    }
-  }
-
-  // The contract here is exact parity with the original view. Some Eigen
-  // configurations use the same scalar traversal for every tested size, so
-  // requiring a value difference from an unphased reduction would be brittle.
-
-  // Gathered arguments have no packet access. Repeated indices are retained
-  // in index order and the scalar reduction's reverse path must scatter back
-  // through OP_GATHER rather than treating the gather as a copy.
-  bool gather_distinguished = false;
-  for (int n = 1; n <= 20; ++n) {
-    Eigen::VectorXd source(n);
-    for (int i = 0; i < n; ++i) source[i] = tie_pool[i % tie_pool_size];
-    std::vector<int> positions(static_cast<size_t>(n));
-    std::vector<double> gathered(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i) {
-      positions[static_cast<size_t>(i)] = n - i;
-      gathered[static_cast<size_t>(i)] = source[n - i - 1];
-    }
-    const stan::model::index_multi index(positions);
-    for (int maximum = 0; maximum < 2; ++maximum) {
-      const double want =
-          maximum
-              ? stan::math::max(stan::model::rvalue(source, "source", index))
-              : stan::math::min(stan::model::rvalue(source, "source", index));
-      double got = 0.0;
-      double selected = 0.0;
-      KernelCtx ctx;
-      ctx.n_in = 1;
-      ctx.in[0] = Desc{gathered.data(), n};
-      ctx.out = Desc{&got, 1};
-      ctx.variant = static_cast<uint8_t>(maximum | 2);
-      ctx.scratch = &selected;
-      extrema.forward(ctx);
-      if (!same_reduction_value(got, want)) {
-        ++failures;
-        std::printf("FAIL gathered extrema n=%d %s\n", n,
-                    maximum ? "max" : "min");
-      }
-      const Eigen::Map<const Eigen::VectorXd> packet(gathered.data(), n);
-      const double packet_want =
-          maximum ? stan::math::max(packet) : stan::math::min(packet);
-      gather_distinguished |= !same_reduction_value(packet_want, want);
-    }
-  }
-  if (!gather_distinguished) {
-    ++failures;
-    std::printf(
-        "FAIL gathered extrema oracle never distinguished packet order\n");
-  }
 
   {
     OpList graph;
@@ -1295,7 +894,7 @@ static void test_reduction_view_grouping() {
     const int out = graph.add_slot(1, false);
     graph.add_op(OP_GATHER, {source}, gathered, {2, 2, 0, 2});
     const int product_op = graph.add_op(OP_PROD_VEC, {gathered}, out);
-    graph.ops[product_op].variant = 1;
+    graph.ops[product_op].variant = 0;
     graph.result_slot = out;
     OpListRunner executor(std::move(graph));
     const std::array<double, 3> values = {2.0, 3.0, 5.0};
@@ -1307,135 +906,11 @@ static void test_reduction_view_grouping() {
       std::printf("FAIL gathered product adjoints were not accumulated\n");
     }
   }
-  {
-    OpList graph;
-    const int source = graph.add_slot(3, true);
-    const int gathered = graph.add_slot(4, false);
-    const int out = graph.add_slot(1, false);
-    graph.add_op(OP_GATHER, {source}, gathered, {1, 1, 2, 0});
-    const int extrema_op = graph.add_op(OP_EXTREMA_VEC, {gathered}, out);
-    graph.ops[extrema_op].variant = 2;
-    graph.result_slot = out;
-    OpListRunner executor(std::move(graph));
-    const std::array<double, 3> values = {5.0, 2.0, 7.0};
-    std::copy(values.begin(), values.end(), executor.params_data());
-    double adj[3] = {};
-    const double value = executor.gradient(adj);
-    if (value != 2.0 || adj[0] != 0.0 || adj[1] != 1.0 || adj[2] != 0.0) {
-      ++failures;
-      std::printf(
-          "FAIL gathered extrema adjoint did not route through gather\n");
-    }
-  }
 }
 
-static void test_extrema_exact_grouping() {
+static void test_extrema_empty_containers() {
   using namespace stanli;
-  const Kernel& extrema = kernel(OP_EXTREMA_VEC);
-  if (extrema.backward == nullptr || extrema.scratch_size == nullptr) {
-    ++failures;
-    std::printf("FAIL extrema kernel has no differentiable implementation\n");
-  }
-
   const double inf = std::numeric_limits<double>::infinity();
-  const double nan = std::numeric_limits<double>::quiet_NaN();
-  std::vector<std::vector<double>> cases = {
-      {},
-      {1.0},
-      {0.0, -0.0},
-      {-0.0, 0.0},
-      {inf, -inf, 3.0},
-      {-inf, inf, -3.0},
-      {2.0, 2.0, -4.0, -4.0, 2.0},
-      {nan, 1.0, -2.0},
-      {1.0, nan, -2.0},
-      {1.0, -2.0, nan},
-      {nan, nan, 0.0, -0.0},
-  };
-  const int packet_width = std::max(
-      1, static_cast<int>(Eigen::internal::packet_traits<double>::size));
-  for (int n : {packet_width - 1, packet_width, packet_width + 1,
-                2 * packet_width - 1, 2 * packet_width, 2 * packet_width + 1}) {
-    if (n < 0) continue;
-    std::vector<double> values(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i) {
-      const double magnitude =
-          std::ldexp(1.0 + static_cast<double>((i * 7 + 3) % 11) * 0x1p-52,
-                     (i % 7) * 137 - 411);
-      values[static_cast<size_t>(i)] = i % 2 == 0 ? magnitude : -magnitude;
-    }
-    if (n > 2) values[static_cast<size_t>(n - 1)] = values[1];
-    cases.push_back(std::move(values));
-  }
-
-  for (size_t c = 0; c < cases.size(); ++c) {
-    const std::vector<double>& values = cases[c];
-    Eigen::VectorXd pinned(static_cast<Eigen::Index>(values.size()));
-    std::copy(values.begin(), values.end(), pinned.data());
-    const double wants[] = {stan::math::min(pinned), stan::math::max(pinned)};
-    for (int variant = 0; variant < 2; ++variant) {
-      for (int offset = 0; offset < packet_width; ++offset) {
-        Eigen::VectorXd storage(static_cast<Eigen::Index>(
-            values.size() + static_cast<size_t>(packet_width)));
-        storage.setZero();
-        std::copy(values.begin(), values.end(), storage.data() + offset);
-        double got = 0.0;
-        KernelCtx ctx;
-        ctx.n_in = 1;
-        ctx.in[0] =
-            Desc{storage.data() + offset, static_cast<int64_t>(values.size())};
-        ctx.out = Desc{&got, 1};
-        ctx.variant = static_cast<uint8_t>(variant);
-        extrema.forward(ctx);
-        if (!same_reduction_value(got, wants[variant])) {
-          ++failures;
-          std::printf(
-              "FAIL extrema kernel case %zu variant %d offset %d: got %llx "
-              "want %llx\n",
-              c, variant, offset,
-              static_cast<unsigned long long>(reduction_bits(got)),
-              static_cast<unsigned long long>(reduction_bits(wants[variant])));
-        }
-      }
-
-      std::vector<double> active_values = values;
-      Eigen::Matrix<stan::math::var, -1, 1> active(
-          static_cast<Eigen::Index>(values.size()));
-      for (size_t i = 0; i < values.size(); ++i)
-        active(static_cast<Eigen::Index>(i)) = values[i];
-      stan::math::var want_active =
-          variant == 0 ? stan::math::min(active) : stan::math::max(active);
-      double got_active = 0.0;
-      double selected = 0.0;
-      std::vector<double> adj(values.size(), 0.0);
-      KernelCtx active_ctx;
-      active_ctx.n_in = 1;
-      active_ctx.in[0] =
-          Desc{active_values.data(), static_cast<int64_t>(values.size())};
-      active_ctx.out = Desc{&got_active, 1};
-      active_ctx.scratch = &selected;
-      active_ctx.variant = static_cast<uint8_t>(variant | 2);
-      extrema.forward(active_ctx);
-      active_ctx.in_adj[0] = Desc{adj.data(), static_cast<int64_t>(adj.size())};
-      active_ctx.out_adj = 1.0;
-      extrema.backward(active_ctx);
-      want_active.grad();
-      if (!same_reduction_value(got_active, want_active.val())) {
-        ++failures;
-        std::printf("FAIL active extrema value case %zu variant %d\n", c,
-                    variant);
-      }
-      for (size_t i = 0; i < adj.size(); ++i) {
-        if (adj[i] == active(static_cast<Eigen::Index>(i)).adj()) continue;
-        ++failures;
-        std::printf(
-            "FAIL active extrema adjoint case %zu variant %d index %zu\n", c,
-            variant, i);
-      }
-      stan::math::recover_memory();
-    }
-  }
-
   // The generic interpreter keeps scalar-fold behavior outside the audited
   // direct write_array surface, except that Stan's defined empty-container
   // results/errors must not become an out_of_range accident.
@@ -1482,51 +957,6 @@ static void test_extrema_exact_grouping() {
       ++failures;
       std::printf(
           "FAIL empty int legacy %s did not preserve invalid_argument\n", name);
-    }
-  }
-}
-
-// The interpreter's name labels its errors and nothing else: the Eigen
-// reduction for min/max is chosen by set_native_extrema.
-void test_extrema_rule_is_not_the_label() {
-  using namespace stanli;
-  std::map<std::string, const mir::FunDef*> funs;
-  mir::Expr arg;
-  arg.kind = mir::Expr::Var;
-  arg.name = "a";
-  arg.unsized.leaf = mir::UnsizedLeaf::Vector;
-  mir::Expr call;
-  call.kind = mir::Expr::FunApp;
-  call.name = "max";
-  call.fn_lib = mir::Expr::Lib::StanLib;
-  call.unsized.leaf = mir::UnsizedLeaf::Real;
-  call.args = {arg};
-  DataMap::Entry values;
-  const double nan = std::numeric_limits<double>::quiet_NaN();
-  values.r = {1, nan, 3, 2, 5, nan, 0, 4};
-  values.dims = {8};
-  const auto run = [&](const char* label, bool native) {
-    MirInterp interp(funs, label);
-    interp.set_native_extrema(native);
-    interp.env()["a"] = values;
-    return reduction_bits(interp.eval(call).r.at(0));
-  };
-  const uint64_t fold = run("extrema rule test", false);
-  const uint64_t eigen = run("extrema rule test", true);
-  // Eigen's NaN selection is the platform's packet max. Where it happens to
-  // match the fold on this input, the input cannot tell the rules apart.
-  if (fold == eigen) {
-    std::printf("SKIP extrema rule: both rules agree on this platform\n");
-    return;
-  }
-  for (const char* label : {"write_array", "prepare_data"}) {
-    if (run(label, false) != fold) {
-      ++failures;
-      std::printf("FAIL label %s selected the native extrema rule\n", label);
-    }
-    if (run(label, true) != eigen) {
-      ++failures;
-      std::printf("FAIL label %s with native extrema differs\n", label);
     }
   }
 }
@@ -1738,15 +1168,13 @@ void test_kernel_adj_overwrite_contracts() {
 int main() {
   test_matrix_transpose_add();
   using namespace stanli;
-  test_expression_layout_policy();
   test_div_edge_and_activity();
   test_pow_subnormal_underflow();
   test_power_seed_grouping();
   test_reduction_overloads();
   test_product_exact_grouping();
-  test_reduction_view_grouping();
-  test_extrema_exact_grouping();
-  test_extrema_rule_is_not_the_label();
+  test_gathered_product_adjoints();
+  test_extrema_empty_containers();
   const int N = 4;
 
   // Binary: all shape combos. Scalars are length-1 slots; the var reference

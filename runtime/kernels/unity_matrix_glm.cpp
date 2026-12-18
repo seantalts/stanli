@@ -7,5 +7,4 @@
 // Sources in one bundle must not define the same name in an anonymous
 // namespace. A source with a namespace-scope using-directive goes last.
 
-#include "matrix_normal_glm.cpp"  // NOLINT(bugprone-suspicious-include)
-#include "matrix_ordered.cpp"     // NOLINT(bugprone-suspicious-include)
+#include "matrix_ordered.cpp"  // NOLINT(bugprone-suspicious-include)

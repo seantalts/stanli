@@ -1309,14 +1309,13 @@ void test_kernel_scratch_in_loop() {
 // 9. LogProb, LogProbDouble and WriteArray reach kernels distinctly.
 
 struct ModeSeen {
-  bool values_only = false, no_reverse = false, unit = false;
+  bool values_only = false, no_reverse = false;
   const void* rng = nullptr;
 } g_mode;
 
 void mode_forward(KernelCtx& c) {
   g_mode.values_only = c.eval_state->values_only;
   g_mode.no_reverse = c.eval_state->no_reverse;
-  g_mode.unit = c.eval_state->unit_reverse_follows;
   g_mode.rng = c.eval_state->wa_rng;
   c.out.data[0] = 2.0 * c.in[0].data[0];
 }
@@ -1346,21 +1345,20 @@ void test_modes() {
   double g = 0;
   r->forward(&th);
   expect_true("LogProb mode", r->frame().mode == 0 && !g_mode.values_only &&
-                                  !g_mode.no_reverse && g_mode.unit);
+                                  !g_mode.no_reverse);
   r->backward(&g);
   expect_eq("LogProb gradient", g, 2.0);
   const double lp = r->forward_double(&th);
   expect_eq("LogProbDouble value", lp, 2.5);
-  expect_true("LogProbDouble mode",
-              r->frame().mode == 1 && g_mode.values_only && g_mode.no_reverse &&
-                  !g_mode.unit && !g_mode.rng);
+  expect_true("LogProbDouble mode", r->frame().mode == 1 &&
+                                        g_mode.values_only &&
+                                        g_mode.no_reverse && !g_mode.rng);
   int token = 0;
   WaRng* rng = reinterpret_cast<WaRng*>(&token);
   double out[3];
   r->write_array(&th, out, rng);
   expect_true("WriteArray mode", r->frame().mode == 2 && g_mode.values_only &&
-                                     g_mode.no_reverse && !g_mode.unit &&
-                                     g_mode.rng == &token);
+                                     g_mode.no_reverse && g_mode.rng == &token);
   expect_eq("WriteArray column 0", out[0], 1.25);
   expect_eq("WriteArray column 1", out[1], 2.5);
   expect_eq("WriteArray column 2", out[2], 3.5);
@@ -1745,34 +1743,31 @@ void test_release_defs_moving_ops() {
 }
 
 // ---------------------------------------------------------------------------
-// 13. A kernel call whose output's adjoint is the sweep's seed carries
-// KernelSite::unit_seed (build_reverse_ad), and its forward then keeps the
-// gradient for the backward. nb = neg_binomial_2_lcdf(3 | r, eta)
-// with r and eta parameters:
+// 13. A tail cdf keeps its partials in the forward and scales them by the
+// output's adjoint in the backward, wherever that adjoint comes from.
+// nb = neg_binomial_2_lcdf(3 | r, eta) with r and eta parameters:
 //   direct:  target += nb
 //   chain:   target += nb + r
 //   loop:    for 3 trips, target += nb (each trip)
-//   scaled:  target += 2 * nb          (no mark)
-//   twice:   target += nb; target += nb (no mark)
-//   carried: acc = acc + nb over 3 trips; target += acc (no mark)
-//   one:     target += nb * 1          (no mark; the replay's reference)
+//   scaled:  target += 2 * nb
+//   twice:   target += nb; target += nb
+//   carried: acc = acc + nb over 3 trips; target += acc
+//   one:     target += nb * 1
 
 enum class SeedShape { Direct, Chain, Loop, Scaled, Twice, Carried, One };
 
 struct SeedModel {
   std::unique_ptr<Model> M;
   uint32_t site = 0;
-  int64_t plain_scratch = 0;
 };
 
-SeedModel unit_seed_model(SeedShape shape) {
+SeedModel tail_cdf_seed_model(SeedShape shape) {
   SeedModel out;
   out.M = make([&](Builder& b) {
     KernelSite site;
     const bool bound = bind_kernel_site(OP_NEG_BINOMIAL_2_LCDF, 0, {1, 1}, 1,
                                         {3}, nullptr, &site);
     expect_true("neg_binomial_2_lcdf site binds", bound);
-    out.plain_scratch = site.scratch_len;
     out.site = b.add_site(site);
     const ValueId r = b.param(Type::scalar());
     const ValueId eta = b.param(Type::scalar());
@@ -1901,36 +1896,26 @@ void test_kernel_shape_bounds() {
               rejects([&] { SiteStorage storage(m); }));
 }
 
-void test_unit_seed_marking() {
+void test_tail_cdf_seeds() {
   const std::vector<double> x = {0.3, 1.7};
   struct Case {
     SeedShape shape;
     const char* name;
-    bool marked;
     double nb_terms;  // the nb terms that the target adds
     double r_terms;
   };
   const Case cases[] = {
-      {SeedShape::Direct, "direct", true, 1, 0},
-      {SeedShape::Chain, "chain", true, 1, 1},
-      {SeedShape::Loop, "loop", true, 3, 0},
-      {SeedShape::Scaled, "scaled", false, 2, 0},
-      {SeedShape::Twice, "twice", false, 2, 0},
-      {SeedShape::Carried, "carried", false, 3, 0},
-      {SeedShape::One, "one", false, 1, 0},
+      {SeedShape::Direct, "direct", 1, 0},
+      {SeedShape::Chain, "chain", 1, 1},
+      {SeedShape::Loop, "loop", 3, 0},
+      {SeedShape::Scaled, "scaled", 2, 0},
+      {SeedShape::Twice, "twice", 2, 0},
+      {SeedShape::Carried, "carried", 3, 0},
+      {SeedShape::One, "one", 1, 0},
   };
-  SeedModel ref = unit_seed_model(SeedShape::One);
-  auto rr = runner(*ref.M);
-  const std::vector<double> g_ref = gradient(*rr, x);
   for (const Case& c : cases) {
-    const std::string tag = std::string("unit seed ") + c.name;
-    SeedModel sm = unit_seed_model(c.shape);
-    const KernelSite& site = sm.M->m.sites[sm.site];
-    expect_true(tag + (c.marked ? " marked" : " not marked"),
-                site.unit_seed == c.marked);
-    expect_true(tag + " scratch", c.marked
-                                      ? site.scratch_len > sm.plain_scratch
-                                      : site.scratch_len == sm.plain_scratch);
+    const std::string tag = std::string("tail cdf seed ") + c.name;
+    SeedModel sm = tail_cdf_seed_model(c.shape);
     for (bool native : {false, true}) {
       if (native && !jit_available()) continue;
       const std::string t = tag + (native ? " jit" : " interp");
@@ -1947,16 +1932,6 @@ void test_unit_seed_marking() {
         r->set_jit(code);
       }
       const double lp = r->forward(x.data());
-      // The last call's scratch sits at the top of the tape, under its
-      // padding count and, in the loop, the trip's saved output: its first
-      // element says whether the forward kept the gradient.
-      if (c.marked) {
-        const TapeArena& tape = r->frame().tape;
-        const int64_t saved = c.shape == SeedShape::Loop ? 1 : 0;
-        const int64_t at = tape.f64_top - 1 - saved - site.scratch_len;
-        expect_true(t + " forward kept the gradient",
-                    at >= 0 && tape.f64[at] == 1.0);
-      }
       std::vector<double> g(x.size());
       r->backward(g.data());
       expect_true(t + " tape consumed", r->frame().tape.f64_top == 0 &&
@@ -1970,9 +1945,113 @@ void test_unit_seed_marking() {
           x);
       for (size_t k = 0; k < x.size(); ++k)
         expect_close(t + " fd[" + std::to_string(k) + "]", g[k], fd[k], 1e-6);
-      // The kept gradient is the replay's, bit for bit.
-      if (c.shape == SeedShape::Direct)
-        expect_true(t + " same bits as the replay", g == g_ref);
+    }
+  }
+}
+
+// A tail cdf's backward with an infinite or NaN out_adj replays the tape
+// with that seed, so that the 0 * inf products give the NaNs that Stan
+// Math gives. A finite seed scales the forward's partials instead, which
+// rounds within a few ULP of the seeded tape.
+void test_tail_cdf_nonfinite_seeds() {
+  using stan::math::var;
+  using VarV = Eigen::Matrix<var, Eigen::Dynamic, 1>;
+  struct Case {
+    const char* name;
+    uint16_t opcode;
+    std::vector<std::vector<double>> in;
+    std::vector<int> idata;
+  };
+  const Case cases[] = {
+      {"von_mises_lcdf",
+       OP_VON_MISES_LCDF,
+       {{0.4, -1.1, 2.0}, {0.3}, {1.6}},
+       {}},
+      {"neg_binomial_2_lcdf",
+       OP_NEG_BINOMIAL_2_LCDF,
+       {{2.5, 4.0, 1.5}, {3.2}},
+       {1, 4, 2}},
+  };
+  const double inf = std::numeric_limits<double>::infinity();
+  const double seeds[] = {inf, -inf, std::numeric_limits<double>::quiet_NaN(),
+                          2.0, -0.5};
+  for (const Case& c : cases) {
+    const Kernel* kernel = find_kernel(c.opcode);
+    expect_true(std::string(c.name) + " kernel", kernel != nullptr);
+    if (!kernel) continue;
+    const size_t n = c.in.size();
+    for (double seed : seeds) {
+      char seed_name[32];
+      std::snprintf(seed_name, sizeof seed_name, " seed=%g", seed);
+      const std::string tag = std::string(c.name) + seed_name;
+      // Stan Math's gradient of seed * f, every argument a var.
+      std::vector<std::vector<double>> want;
+      {
+        stan::math::nested_rev_autodiff nested;
+        std::vector<VarV> vec(n);
+        std::vector<var> sc(n);
+        for (size_t k = 0; k < n; ++k) {
+          if (c.in[k].size() == 1) {
+            sc[k] = c.in[k][0];
+          } else {
+            vec[k].resize((Eigen::Index)c.in[k].size());
+            for (size_t i = 0; i < c.in[k].size(); ++i)
+              vec[k]((Eigen::Index)i) = c.in[k][i];
+          }
+        }
+        var out;
+        if (c.opcode == OP_VON_MISES_LCDF) {
+          out = stan::math::von_mises_lcdf(vec[0], sc[1], sc[2]);
+        } else {
+          const std::vector<int> y = c.idata;
+          out = stan::math::neg_binomial_2_lcdf(y, vec[0], sc[1]);
+        }
+        var seeded = out * seed;
+        stan::math::grad(seeded.vi_);
+        for (size_t k = 0; k < n; ++k) {
+          std::vector<double> a(c.in[k].size());
+          for (size_t i = 0; i < a.size(); ++i)
+            a[i] = c.in[k].size() == 1 ? sc[k].adj()
+                                       : vec[k]((Eigen::Index)i).adj();
+          want.push_back(a);
+        }
+      }
+      std::vector<std::vector<double>> in = c.in, adj;
+      for (const auto& v : c.in) adj.emplace_back(v.size(), 0.0);
+      KernelShape shape;
+      shape.opcode = c.opcode;
+      shape.n_in = (int)n;
+      for (size_t k = 0; k < n; ++k) shape.in_len[k] = (int64_t)in[k].size();
+      shape.out_len = 1;
+      std::vector<double> scratch(
+          (size_t)std::max<int64_t>(kernel->scratch_size(shape), 1));
+      EvalState state;
+      double value = 0.0;
+      KernelCtx ctx;
+      ctx.n_in = (int)n;
+      for (size_t k = 0; k < n; ++k) {
+        ctx.in[k] = Desc{in[k].data(), (int64_t)in[k].size()};
+        ctx.in_adj[k] = Desc{adj[k].data(), (int64_t)in[k].size()};
+      }
+      ctx.out = Desc{&value, 1};
+      ctx.scratch = scratch.data();
+      ctx.idata = c.idata.empty() ? nullptr : c.idata.data();
+      ctx.n_idata = (int64_t)c.idata.size();
+      ctx.eval_state = &state;
+      kernel->forward(ctx);
+      ctx.out_adj = seed;
+      kernel->backward(ctx);
+      for (size_t k = 0; k < n; ++k)
+        for (size_t i = 0; i < adj[k].size(); ++i) {
+          const std::string what = tag + " adj[" + std::to_string(k) + "][" +
+                                   std::to_string(i) + "]";
+          if (std::isfinite(seed))
+            expect_close(what, adj[k][i], want[k][i], 1e-12);
+          else
+            expect_true(what + " matches the seeded tape",
+                        same_bits(adj[k][i], want[k][i]) ||
+                            both_nan(adj[k][i], want[k][i]));
+        }
     }
   }
 }
@@ -9931,7 +10010,8 @@ int main() {
       {"while_version_coalescing", test_while_version_coalescing},
       {"release_defs_moving_ops", test_release_defs_moving_ops},
       {"kernel_shape_bounds", test_kernel_shape_bounds},
-      {"unit_seed_marking", test_unit_seed_marking},
+      {"tail_cdf_seeds", test_tail_cdf_seeds},
+      {"tail_cdf_nonfinite_seeds", test_tail_cdf_nonfinite_seeds},
       {"density_pullback_inline", test_density_pullback_inline},
       {"density_pullback_long", test_density_pullback_long},
       {"ordered_logistic_glm_location_scratch",

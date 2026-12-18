@@ -23,13 +23,14 @@ namespace stanli {
 
 inline constexpr int64_t kPairwiseBlock = 8;
 
-// sum() and mean() of up to kPlainSumMax terms keep their plain grouping,
-// which is Stan Math's to the bit; longer ones are compensated
-// (compensated_sum). A compensated sum costs about seven operations per
-// term, so the cutoff gives up its accuracy on sums of up to 32 terms for
-// speed. Measured on arm64, 181 independent sums of 32 terms take 4.4 ns each
-// plain and 10.1 ns compensated, and a model that adds 181 sums of 11 terms
-// had a 1.14x slower gradient with the cutoff at 8.
+// An autodiff sum() or mean() of up to kPlainSumMax terms adds in order,
+// as Stan Math does; a longer one is compensated (compensated_sum). A
+// compensated sum costs about seven operations per term, so the cutoff gives
+// up its accuracy on sums of up to 32 terms for speed. Measured on arm64,
+// 181 independent sums of 32 terms take 4.4 ns each plain and 10.1 ns
+// compensated, and a model that adds 181 sums of 11 terms had a 1.14x
+// slower gradient with the cutoff at 8. A sum without autodiff is
+// compensated at any length (SumGrouping::Compensated).
 inline constexpr int64_t kPlainSumMax = 32;
 
 // The sum that pairwise_sum forms when log2(Blocks) halvings, and no fewer,
@@ -212,6 +213,35 @@ class CompensatedSum {
   double in_order_error_ = 0.0;
   int64_t n_ = 0;
 };
+
+// x[0] + ... + x[n - 1] in order with Knuth's two-sum, adding the rounding
+// errors at the end: compensated_sum's accuracy for a short sum, with one
+// dependent addition per term. [1e16, 1, -1e16, 1] sums to 2, where a plain
+// sum gives 1. Falls back to compensated_sum_in_order on non-finite results
+// so intermediate overflow near DBL_MAX recovers identically to
+// compensated_sum.
+inline double compensated_sum_short(const double* x, int64_t n) {
+  double sum = 0.0, error = 0.0;
+  for (int64_t i = 0; i < n; ++i) two_sum_into(sum, x[i], error);
+  const double r = std::isfinite(sum) ? sum + error : sum;
+  if (std::isfinite(r)) [[likely]]
+    return r;
+  return compensated_sum_in_order(x, n);
+}
+
+// The sum of x[0, n) with a SumGrouping: a Pairwise sum is pairwise at any
+// length; an InOrder sum adds in order up to kPlainSumMax terms and is
+// compensated beyond; a Compensated sum is compensated at any length, in
+// order up to kPlainSumMax terms and in four lanes beyond.
+inline double sum_grouped(const double* x, int64_t n, SumGrouping grouping) {
+  if (n == 0) return 0.0;
+  if (grouping == SumGrouping::Pairwise) return pairwise_sum(x, n);
+  if (n > kPlainSumMax) return compensated_sum(x, n);
+  if (grouping == SumGrouping::Compensated) return compensated_sum_short(x, n);
+  double sum = 0.0;
+  for (int64_t i = 0; i < n; ++i) sum += x[i];
+  return sum;
+}
 
 // acc += term(0) + ... + term(n - 1). A short sum goes into acc one term at a
 // time; a longer one is summed pairwise and added once.

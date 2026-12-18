@@ -233,10 +233,11 @@ int main() {
             check_cholesky_reverse(size, batches, magnitude, jac, seed);
   const int64_t nb = 2, K = 4;
 
-  // Gradient evaluation must use the scalar-var transform's values. The
-  // double overload has packet tanh, so value-only evaluation keeps its own
-  // reference. Include empty, scalar and packet-sized batches, and alternate
-  // evaluation modes to catch retained mode state.
+  // Gradient and value-only evaluation both take the scalar-var transform's
+  // values, bit for bit. The double overload has packet tanh, so its values
+  // are held to the accuracy contract (10 ULP). Include empty, scalar and
+  // packet-sized batches, and alternate evaluation modes to catch retained
+  // mode state.
   for (int size : {0, 1, 2, 4, 8}) {
     const int raw = size * (size - 1) / 2, width = size * size;
     OpList g;
@@ -256,7 +257,7 @@ int main() {
     op.n_idata = 4;
     g.ops.push_back(op);
     g.add_op(OP_SUM_VEC, {output}, sum);
-    g.add_op(OP_ADD_N, {sum, jac}, lp);
+    g.add_op(OPLIST_ADD, {sum, jac}, lp);
     g.result_slot = lp;
     OpListRunner ex(std::move(g));
     for (int i = 0; i < nb * raw; ++i)
@@ -286,12 +287,16 @@ int main() {
         check(reused_gradient == expected_gradient,
               "Cholesky correlation gradient after value-only reuse");
       }
-      const auto& values = value_only ? prim_values : rev_values;
-      for (int i = 0; i < nb * width; ++i)
-        check(ex.value_ptr(output)[i] == values[i],
+      for (int i = 0; i < nb * width; ++i) {
+        check(ex.value_ptr(output)[i] == rev_values[i],
               "Cholesky correlation forward value");
-      check(ex.value_ptr(jac)[0] == (value_only ? prim_lp : rev_lp.val()),
+        expect_ulp("Cholesky correlation prim value", ex.value_ptr(output)[i],
+                   prim_values[i], 10);
+      }
+      check(ex.value_ptr(jac)[0] == rev_lp.val(),
             "Cholesky correlation forward Jacobian");
+      expect_ulp("Cholesky correlation prim Jacobian", ex.value_ptr(jac)[0],
+                 prim_lp, 10);
     }
   }
 

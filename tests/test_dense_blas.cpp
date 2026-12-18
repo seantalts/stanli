@@ -271,7 +271,8 @@ MnRun run_mn(const Vec& y, const Vec& mu, const Mat& sigma, uint8_t variant) {
 }
 
 // normal_id_glm(y | X, alpha, beta, sigma) with data y and X: the log
-// density and the partials of alpha, beta and sigma, or the error.
+// density and the partials of alpha, beta and sigma, or the error. A y of
+// length 1 is a scalar.
 struct GlmRun {
   double lp = 0;
   Vec dalpha, dbeta, dsigma;
@@ -287,22 +288,22 @@ GlmRun run_glm(const Vec& y, const Mat& x, const Vec& alpha, const Vec& beta,
   r.dalpha = Vec::Zero(alpha.size());
   r.dbeta = Vec::Zero(cols);
   r.dsigma = Vec::Zero(sigma.size());
-  Vec dy = Vec::Zero(rows);
+  Vec dy = Vec::Zero(y.size());
   Mat dx = Mat::Zero(rows, cols);
   std::vector<double> scratch(
-      (size_t)(rows + rows * cols + alpha.size() + cols + sigma.size()));
+      (size_t)(y.size() + rows * cols + alpha.size() + cols + sigma.size()));
   double out = 0;
   KernelCtx ctx;
   ctx.n_in = 5;
   ctx.idata = dims;
   ctx.n_idata = 3;
   ctx.variant = variant;
-  ctx.in[0] = {const_cast<double*>(y.data()), rows};
+  ctx.in[0] = {const_cast<double*>(y.data()), y.size()};
   ctx.in[1] = {const_cast<double*>(x.data()), rows * cols};
   ctx.in[2] = {const_cast<double*>(alpha.data()), alpha.size()};
   ctx.in[3] = {const_cast<double*>(beta.data()), cols};
   ctx.in[4] = {const_cast<double*>(sigma.data()), sigma.size()};
-  ctx.in_adj[0] = {(variant & 1) ? dy.data() : nullptr, rows};
+  ctx.in_adj[0] = {(variant & 1) ? dy.data() : nullptr, y.size()};
   ctx.in_adj[1] = {(variant & 2) ? dx.data() : nullptr, rows * cols};
   ctx.in_adj[2] = {(variant & 4) ? r.dalpha.data() : nullptr, alpha.size()};
   ctx.in_adj[3] = {(variant & 8) ? r.dbeta.data() : nullptr, cols};
@@ -654,9 +655,9 @@ void accelerated_kernels_agree() {
     }
   }
   // normal_id_glm: the accelerated path against the plain one for each
-  // activity with an active beta, scalar and vector alpha and sigma, and the
-  // plain path's errors for a non-positive or non-finite scale and non-finite
-  // data.
+  // activity with an active beta, scalar and vector y, alpha and sigma, and
+  // the plain path's errors for a non-positive or non-finite scale and
+  // non-finite data.
   {
     const int64_t rows = t.glm_min_rows, cols = t.glm_min_cols;
     const Mat x = seed(rows, cols, 0.3) * 0.5;
@@ -665,20 +666,23 @@ void accelerated_kernels_agree() {
     const Vec a1 = Vec::Constant(1, 0.1), av = seed(rows, 1, 0.4) * 0.1;
     const Vec s1 = Vec::Constant(1, 0.7),
               sv = (seed(rows, 1, 0.8).array().abs() + 0.5).matrix();
+    const Vec y1 = Vec::Constant(1, y.mean());
     for (uint8_t variant : {uint8_t(0x1c), uint8_t(0x9c), uint8_t(0x88),
                             uint8_t(0x08), uint8_t(0x18), uint8_t(0x8c)})
-      for (int shape = 0; shape < 4; ++shape) {
+      for (int shape = 0; shape < 8; ++shape) {
         const Vec& alpha = (shape & 1) ? av : a1;
         const Vec& sigma = (shape & 2) ? sv : s1;
-        const GlmRun fast = run_glm(y, x, alpha, beta, sigma, variant);
+        const Vec& y_arg = (shape & 4) ? y1 : y;
+        const GlmRun fast = run_glm(y_arg, x, alpha, beta, sigma, variant);
         GlmRun plain;
         {
           const NoAccelerateScope off;
-          plain = run_glm(y, x, alpha, beta, sigma, variant);
+          plain = run_glm(y_arg, x, alpha, beta, sigma, variant);
         }
         const std::string at = " variant=" + std::to_string(int(variant)) +
                                ((shape & 1) ? " alpha vector" : "") +
-                               ((shape & 2) ? " sigma vector" : "");
+                               ((shape & 2) ? " sigma vector" : "") +
+                               ((shape & 4) ? " y scalar" : "");
         expect_true("plain normal_id_glm succeeds" + at, plain.error.empty());
         expect_true("plain normal_id_glm makes no BLAS call" + at,
                     plain.calls == 0);
@@ -747,6 +751,7 @@ void accelerated_kernels_agree() {
     Vec ynan = y;
     ynan(3) = nan;
     bad.push_back({"nan in y", ynan, s1, x});
+    bad.push_back({"nan scalar y", Vec::Constant(1, nan), s1, x});
     Mat xinf = x;
     xinf(5, 2) = inf;
     bad.push_back({"infinite x", y, s1, xinf});

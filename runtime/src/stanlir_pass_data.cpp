@@ -3133,7 +3133,6 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
                 contrib = bound_of(out, depth + 1);
               break;
             case OP_ADD:
-            case OP_ADD_N:
             case OP_SUB:
             case OP_LSE2:
               contrib = bcast * bound_of(out, depth + 1);

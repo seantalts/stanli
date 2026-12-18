@@ -18,7 +18,6 @@ Lowering::Lowering(const DataMap& d, PrepTrace& p, PassDumper& dump_to,
       dumper(dump_to),
       prep_graph(graph_name),
       td_rng(std::move(stream)) {
-  td.set_native_extrema(true);
   td.refuse_propto_densities();
 }
 Lowering Lowering::fork_region_trial() {
@@ -311,6 +310,18 @@ Lowering::ParamShape Lowering::param_shape(
     con_len =
         checked_product({n_batch, inner_con}, "parameter constrained shape");
   };
+  // The free size of a correlation, covariance or Cholesky-factor leaf,
+  // from the formula that every other transform caller shares.
+  auto triangular_free_size = [&](int64_t rows, int64_t cols) {
+    CallableTransformKind kind{};
+    int64_t free_rows = 0, free_cols = 0;
+    bool free_matrix = false;
+    if (!mir::to_callable_transform(tr.kind, &kind) ||
+        !free_leaf_shape(kind, rows, cols, /*is_matrix=*/true, &free_rows,
+                         &free_cols, &free_matrix))
+      fail("parameter free shape: invalid or overflowing extent", raw);
+    return free_rows;
+  };
   auto flat_matrix_leaf = [&](int64_t free_size) {
     if (leaf != ViewKind::Matrix || declared_dims.size() < 2)
       fail("matrix parameter transform has a non-matrix declaration", raw);
@@ -361,10 +372,7 @@ Lowering::ParamShape Lowering::param_shape(
     const int64_t K = declared_dims.back();
     if (declared_dims[declared_dims.size() - 2] != K)
       fail("square matrix transform has a rectangular declaration", raw);
-    const int64_t free_size = tr.kind == mir::Transform::Covariance
-                                  ? K * (K + 1) / 2
-                                  : K * (K - 1) / 2;
-    flat_matrix_leaf(free_size);
+    flat_matrix_leaf(triangular_free_size(K, K));
   } else if (tr.kind == mir::Transform::StochasticColumn ||
              tr.kind == mir::Transform::StochasticRow) {
     if (leaf != ViewKind::Matrix || declared_dims.size() < 2)
@@ -390,7 +398,7 @@ Lowering::ParamShape Lowering::param_shape(
     const int64_t M = declared_dims[declared_dims.size() - 2];
     const int64_t N = declared_dims.back();
     if (M < N) fail("cholesky-factor-cov rows are smaller than columns", raw);
-    flat_matrix_leaf(N * (N + 1) / 2 + (M - N) * N);
+    flat_matrix_leaf(triangular_free_size(M, N));
   }
 
   return shape;

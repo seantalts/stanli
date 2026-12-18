@@ -14,14 +14,14 @@ import bench_select as select
 OPS = """program log_prob forward_only=0 parallel_blas=0 slots 2 4
 function 0 role=0 params %0 results %3
   region 0 args
-    %1:e0r1l0f3s0[4] = CallKernel.0 law=0 flags=2 aux=0 (OP_CONCAT2) %0 %0
-    %2:e0r1l0f3s0[6] = CallKernel.0 law=0 flags=2 aux=1 (OP_CONCAT2) %1 %0
+    %1:e0r1l0f3s0[4] = CallKernel.0 law=0 flags=2 aux=0 (OP_ADD_DIAG) %0 %0
+    %2:e0r1l0f3s0[6] = CallKernel.0 law=0 flags=2 aux=1 (OP_ADD_DIAG) %1 %0
     %3:e0r1l0f3s0[6] = CallKernel.0 law=0 flags=2 aux=2 (OP_TRANSPOSE) %2
-site 0 OP_CONCAT2 variant=0 mask=3 unit=0 udata=0 in 2 2 out 4 idata
+site 0 OP_ADD_DIAG variant=0 mask=3 unit=0 udata=0 in 2 2 out 4 idata
 """
-NEW_OPS = OPS.replace("(OP_CONCAT2) %0 %0", "(OP_REP_MAT) %0").replace(
-    "(OP_CONCAT2) %1 %0", "(OP_SET_SLICE_STRIDED) %1 %0").replace(
-    "(OP_TRANSPOSE) %2", "(OP_SET_SLICE_STRIDED) %2 %0")
+NEW_OPS = OPS.replace("(OP_ADD_DIAG) %0 %0", "(OP_DIAG_MATRIX) %0").replace(
+    "(OP_ADD_DIAG) %1 %0", "(OP_CUMSUM) %1 %0").replace(
+    "(OP_TRANSPOSE) %2", "(OP_CUMSUM) %2 %0")
 
 LOOP_OPS = """program log_prob forward_only=0 parallel_blas=0 slots 1 1
 function 0 role=0 params %0 results %4
@@ -29,7 +29,7 @@ function 0 role=0 params %0 results %4
     %1:e0r0l0f3s0 = For.0 law=0 flags=0 aux=0 %0
       region 1 args %2:e1r0l0f4s0
         %3:e0r1l0f3s0[4] = CallKernel.0 law=0 flags=2 aux=0 (OP_MATRIX_EXP) %0
-    %4:e0r0l0f3s0 = CallKernel.0 law=0 flags=2 aux=1 (OP_INDEX) %1
+    %4:e0r0l0f3s0 = CallKernel.0 law=0 flags=2 aux=1 (OP_GATHER) %1
 """
 
 
@@ -39,11 +39,11 @@ def program(ops=OPS, mir="aa", wa_ops=OPS):
 
 class OpcodeTests(unittest.TestCase):
     def test_counts_kernel_calls_and_skips_the_site_table(self):
-        self.assertEqual(select.opcode_counts(OPS), {"CONCAT2": 2, "TRANSPOSE": 1})
+        self.assertEqual(select.opcode_counts(OPS), {"ADD_DIAG": 2, "TRANSPOSE": 1})
 
     def test_model_prints_before_the_dump_are_ignored(self):
         printed = "Number of groups: 1\n\nGroup 1: [1,2]\n" + OPS
-        self.assertEqual(select.opcode_counts(printed), {"CONCAT2": 2, "TRANSPOSE": 1})
+        self.assertEqual(select.opcode_counts(printed), {"ADD_DIAG": 2, "TRANSPOSE": 1})
 
     def test_the_two_programs_split_at_the_write_array_header(self):
         wa = OPS.replace("program log_prob", "program write_array")
@@ -56,13 +56,13 @@ class OpcodeTests(unittest.TestCase):
         self.assertEqual(select.used_opcodes(ops, ["CATEGORICAL_LOGIT"]), ["CATEGORICAL_LOGIT"])
 
     def test_opcodes_inside_a_loop_body_count(self):
-        self.assertEqual(select.opcode_counts(LOOP_OPS), {"MATRIX_EXP": 1, "INDEX": 1})
+        self.assertEqual(select.opcode_counts(LOOP_OPS), {"MATRIX_EXP": 1, "GATHER": 1})
         self.assertEqual(select.used_opcodes(LOOP_OPS, ["OP_MATRIX_EXP", "OP_ADD"]),
                          ["MATRIX_EXP"])
 
     def test_opcode_names_come_from_the_op_table(self):
-        table = "  X(OP_ADD_N)                         \\\n  X(OP_CATEGORICAL)   \\\n"
-        self.assertEqual(select.table_opcodes(table), {"ADD_N", "CATEGORICAL"})
+        table = "  X(OP_MATVEC)                        \\\n  X(OP_CATEGORICAL)   \\\n"
+        self.assertEqual(select.table_opcodes(table), {"MATVEC", "CATEGORICAL"})
 
     def test_list_entries_with_arguments_are_opcodes_too(self):
         table = ("  X(OP_NORMAL_LPDF, normal_lpdf, 3, 3)         \\\n"
@@ -76,8 +76,8 @@ class ChangeTests(unittest.TestCase):
 
     def test_summary_names_the_opcode_count_changes(self):
         self.assertEqual(select.program_change(program(), program(ops=NEW_OPS)),
-                         "ops 3 -> 3: -CONCAT2 x2, -TRANSPOSE, +REP_MAT, "
-                         "+SET_SLICE_STRIDED x2")
+                         "ops 3 -> 3: -ADD_DIAG x2, -TRANSPOSE, +DIAG_MATRIX, "
+                         "+CUMSUM x2")
 
     def test_a_change_only_inside_a_loop_body_is_a_program_change(self):
         replaced = LOOP_OPS.replace("MATRIX_EXP", "QUAD_FORM_SYM")
@@ -93,7 +93,7 @@ class ChangeTests(unittest.TestCase):
                                                program(wa_ops=replaced)),
                          "write_array ops 2 -> 2: -MATRIX_EXP, +QUAD_FORM_SYM")
         self.assertEqual(select.program_change(program(wa_ops=""), program()),
-                         "write_array ops 0 -> 3: +CONCAT2 x2, +TRANSPOSE")
+                         "write_array ops 0 -> 3: +ADD_DIAG x2, +TRANSPOSE")
         both = select.program_change(program(), program(ops=NEW_OPS, wa_ops=NEW_OPS))
         self.assertTrue(both.startswith("ops 3 -> 3: "), both)
         self.assertIn("; write_array ops 3 -> 3: ", both)
@@ -104,7 +104,7 @@ class ChangeTests(unittest.TestCase):
                          ["MATRIX_EXP"])
 
     def test_operand_and_mir_differences_are_reported(self):
-        moved = OPS.replace("(OP_CONCAT2) %1 %0", "(OP_CONCAT2) %0 %1")
+        moved = OPS.replace("(OP_ADD_DIAG) %1 %0", "(OP_ADD_DIAG) %0 %1")
         self.assertEqual(select.program_change(program(), program(ops=moved)),
                          "ops 3 -> 3: same opcodes, different operands")
         site = OPS.replace("mask=3", "mask=1")

@@ -8,7 +8,6 @@
 // take the in-place path.
 //
 // The partial forms are stan-math's own reverse-mode chains, written out.
-#include <stanli/extrema_grouping.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/row_kernel.hpp>
@@ -35,7 +34,7 @@ int64_t lse_scratch(const KernelShape& shape) { return shape.in_len[0]; }
 
 // Packet exp rounds up to a last bit away from the scalar-libm var reference.
 double lse_fwd_partials(const double* data, int64_t len, double* partials) {
-  const double value = log_sum_exp_value(data, len);
+  const double value = ir::log_sum_exp_value(data, len);
   Eigen::Map<Eigen::ArrayXd>(partials, len) =
       (Eigen::Map<const Eigen::ArrayXd>(data, len) - value).exp();
   return value;

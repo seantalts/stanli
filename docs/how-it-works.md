@@ -221,7 +221,7 @@ stanli draws a sharp boundary between **distributions (in Stan)** and
   ([`matrix_product.cpp`](../runtime/kernels/matrix_product.cpp),
   [`matrix_factor.cpp`](../runtime/kernels/matrix_factor.cpp),
   [`matrix_mvn.cpp`](../runtime/kernels/matrix_mvn.cpp),
-  [`matrix_normal_glm.cpp`](../runtime/kernels/matrix_normal_glm.cpp))—alongside fused
+  [`glm_kernels.cpp`](../runtime/kernels/glm_kernels.cpp))—alongside fused
   GLM kernels ([`fused_glm_gather.cpp`](../runtime/kernels/fused_glm_gather.cpp),
   [`glm_kernels.cpp`](../runtime/kernels/glm_kernels.cpp)), a recording-scalar
   path ([`recorder.hpp`](../runtime/include/stanli/recorder.hpp)), and a

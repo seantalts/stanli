@@ -1592,8 +1592,6 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             uint8_t variant = (uint8_t)(op.law & 0x0Fu);
             vector<int32_t> idata = {(int32_t)sg->second.start0,
                                      (int32_t)sg->second.width, (int32_t)trip};
-            if ((SumGrouping)(op.law & 0x0Fu) == SumGrouping::Phased)
-              idata.push_back((int32_t)op.aux);
             KernelSite s;
             if (!bind_kernel_site(OP_SLIDING_SUM, variant,
                                   {len(m, sg->second.base)}, trip,

@@ -4,7 +4,7 @@
 // Shape dispatch is runtime: len==1 broadcasts.
 #include <stanli/adjoint_rules.hpp>
 #include <stanli/builtin_registry.hpp>
-#include <stanli/extrema_grouping.hpp>
+#include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
@@ -776,13 +776,11 @@ void logitv_bwd(KernelCtx& ctx) {
   }
 }
 
-// mean = sum / n, the sum grouped like OP_SUM_VEC's (the variant), which is
-// what Eigen's mean() computes for the container Stan Math was given.
+// mean = sum / n, the sum grouped like OP_SUM_VEC's (the variant).
 void mean_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.in[0].len;
   stan::math::check_nonzero_size("mean", "m", in_a(ctx, 0));
-  ctx.out.data[0] = sum_grouped(ctx.in[0].data, n, (SumGrouping)ctx.variant,
-                                ctx.n_idata > 0 ? ctx.idata[0] : 0) /
+  ctx.out.data[0] = sum_grouped(ctx.in[0].data, n, (SumGrouping)ctx.variant) /
                     static_cast<double>(n);
 }
 void mean_bwd(KernelCtx& ctx) {

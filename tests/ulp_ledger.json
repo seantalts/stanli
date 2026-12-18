@@ -1,6 +1,62 @@
 {
  "schema": 4,
  "true_values": {
+  "fixtures": {
+   "gq_bounded_row_vector": {
+    "wa result": {
+     "bound": 1,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa result": {
+        "scale": 1.0000000000000008e+16,
+        "value": "10000000000000007.1000000000000000055511151231257827021181583"
+       }
+      },
+      "1": {
+       "wa result": {
+        "scale": 48.76,
+        "value": "48.759999999999999995003996389186795568093657493591308593750"
+       }
+      },
+      "2": {
+       "wa result": {
+        "scale": 49.0,
+        "value": "49"
+       }
+      }
+     }
+    }
+   },
+   "gq_bounded_vector": {
+    "wa result": {
+     "bound": 1,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa result": {
+        "scale": 1.0000000000000008e+16,
+        "value": "10000000000000007.1000000000000000055511151231257827021181583"
+       }
+      },
+      "1": {
+       "wa result": {
+        "scale": 48.76,
+        "value": "48.759999999999999995003996389186795568093657493591308593750"
+       }
+      },
+      "2": {
+       "wa result": {
+        "scale": 49.0,
+        "value": "49"
+       }
+      }
+     }
+    }
+   }
+  },
   "main": {
    "2pl_latent_reg_irt": {
     "grad[17]": {

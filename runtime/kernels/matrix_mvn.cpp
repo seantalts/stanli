@@ -64,11 +64,10 @@ bool mn_single_shape(const KernelCtx& ctx) {
 
 // The single-vector overload in Stan Math's prim/prob/multi_normal_lpdf.hpp
 // computes double partials before constructing its autodiff edges. Keep its
-// validation and activity-specific arithmetic, depositing those partials in
-// scratch instead of allocating three var operands and traversing their tape.
-// In particular, active covariance uses an explicit inverse for the value;
-// inactive covariance uses the solve. Substituting one for the other changes
-// rounding. The shape gate proves the overload's three size comparisons.
+// validation, depositing those partials in scratch instead of allocating
+// three var operands and traversing their tape. The value always solves
+// with the LDLT factor; an active covariance also needs the inverse for its
+// partial. The shape gate proves the overload's three size comparisons.
 double mn_single_fwd(KernelCtx& ctx) {
   static constexpr const char* function = "multi_normal_lpdf";
   const int64_t n = vectorized_layout(ctx.idata, ctx.n_idata, 2).width;
@@ -138,19 +137,20 @@ double mn_single_fwd(KernelCtx& ctx) {
   double logp = 0.0;
   if (!propto) logp += stan::math::NEG_LOG_SQRT_TWO_PI * n;
   if (mask != 0 || !propto) {
-    VecD half(n);
-    VecD difference = (y - mu).eval();
-    if (!(mask & 4u)) {
-      half = stan::math::mdivide_left_ldlt(factor, difference);
-      if (!propto) logp += -0.5 * stan::math::log_determinant_ldlt(factor);
-    } else {
-      MatD inverse =
-          stan::math::mdivide_left_ldlt(factor, MatD::Identity(n, n));
-      half.noalias() = inverse * difference;
+    const VecD difference = (y - mu).eval();
+    VecD half = stan::math::mdivide_left_ldlt(factor, difference);
+    if (!propto || (mask & 4u))
       logp += -0.5 * stan::math::log_determinant_ldlt(factor);
-      if (record)
-        MapM(ctx.scratch + 2 * n, n, n) +=
-            0.5 * (half * half.transpose() - inverse);
+    if (record && (mask & 4u)) {
+      const MatD inverse =
+          stan::math::mdivide_left_ldlt(factor, MatD::Identity(n, n));
+      // An inverse or solution that is not finite: take Stan Math's product
+      // with the inverse, so that the value and partials are infinite or NaN
+      // where CmdStan's are (a solve turns an infinite y into NaN).
+      if (!inverse.allFinite() || !half.allFinite()) [[unlikely]]
+        half.noalias() = inverse * difference;
+      MapM(ctx.scratch + 2 * n, n, n) +=
+          0.5 * (half * half.transpose() - inverse);
     }
     logp += -0.5 * stan::math::dot_product(difference, half);
     if (record && (mask & 1u)) Eigen::Map<VecD>(ctx.scratch, n) += -half;
@@ -170,31 +170,9 @@ void mn_bwd(KernelCtx& ctx) { tail_density_bwd<3>(ctx); }
 // hands them to a partials_propagator, whose reverse sweep multiplies the
 // output adjoint in once per operand. mnc_direct_fwd transcribes that
 // overload for every activity mask and stores the partials in scratch with
-// tail_density_fwd's layout, so tail_density_bwd gives the same bits as the
-// tape. kMncSmall keeps the fixed-size N <= 2 copy, which must match the
-// dynamic path bit for bit. kMncShapeError is a shape that Stan Math rejects.
-enum MncPath { kMncShapeError, kMncDirect, kMncSmall };
-
-inline MncPath mnc_path(uint8_t variant, const int* idata, int64_t n_idata,
-                        int64_t n_in, int64_t len_y, int64_t len_mu,
-                        int64_t len_l, int64_t len_out) {
-  if (n_in != 3 || len_out != 1) return kMncShapeError;
-  const VectorizedLayout layout = vectorized_layout(idata, n_idata, 2);
-  if (layout.is_array(0) || layout.is_array(1)) return kMncShapeError;
-  const int64_t n = layout.width;
-  if (len_y != n || len_mu != n || len_l != n * n) return kMncShapeError;
-  const unsigned mask = DensityMode::of(variant).active & 7u;
-  if (n >= 1 && n <= 2 && mask != 0 && fixed_small_matrices()) return kMncSmall;
-  return kMncDirect;
-}
-
-MncPath mnc_path(const KernelCtx& ctx) {
-  return mnc_path(ctx.variant, ctx.idata, ctx.n_idata, ctx.n_in,
-                  ctx.n_in == 3 ? ctx.in[0].len : -1,
-                  ctx.n_in == 3 ? ctx.in[1].len : -1,
-                  ctx.n_in == 3 ? ctx.in[2].len : -1, ctx.out.len);
-}
-
+// tail_density_fwd's layout, for tail_density_bwd to contract with the
+// output's adjoint.
+//
 // The pinned single-vector Stan Math overload's checks. That overload
 // intentionally does not call check_cholesky_factor; changing its observable
 // domain here would make the native and fallback paths disagree.
@@ -210,11 +188,40 @@ void mnc_checks(const CMapV& y, const CMapV& mu, const CMapM& L) {
   stan::math::check_not_nan(function, "Random variable", y);
 }
 
-// The overload's arithmetic in its order. A data L takes the two triangular
-// solves; an active L takes the explicit inverse. The two round differently,
-// so the choice follows the activity of L as Stan Math's does. The partials
-// start at zero and are updated with -= and +=, as the propagator's are.
-// scaled_diff feeds only the partials, so a value-only call skips it.
+// Stan Math's arithmetic for an active L, through the explicit inverse of L.
+// mnc_direct_fwd's solves round differently and no worse, but where L has a
+// zero, infinite or NaN entry the two give different infinities and NaNs.
+// This runs only when the solves give a non-finite result, so that those
+// are Stan Math's.
+[[gnu::cold]] double mnc_inverse_fwd(KernelCtx& ctx, int64_t n, bool propto,
+                                     unsigned mask, bool record) {
+  CMapV y(ctx.in[0].data, n), mu(ctx.in[1].data, n);
+  CMapM L(ctx.in[2].data, n, n);
+  double logp = 0.0;
+  if (!propto) logp += stan::math::NEG_LOG_SQRT_TWO_PI * n;
+  const VecD y_minus_mu = y - mu;
+  const MatD inv_L = stan::math::mdivide_left_tri<Eigen::Lower>(L);
+  const Eigen::RowVectorXd half =
+      (inv_L.triangularView<Eigen::Lower>() * y_minus_mu).transpose();
+  logp += stan::math::sum(stan::math::log(inv_L.diagonal()));
+  logp -= 0.5 * stan::math::sum(stan::math::dot_self(half));
+  if (record) {
+    std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
+    const VecD scaled_diff =
+        (half * inv_L.triangularView<Eigen::Lower>()).transpose();
+    if (mask & 1u) Eigen::Map<VecD>(ctx.scratch, n) -= scaled_diff;
+    if (mask & 2u) Eigen::Map<VecD>(ctx.scratch + n, n) += scaled_diff;
+    MapM(ctx.scratch + 2 * n, n, n) += scaled_diff * half - inv_L.transpose();
+  }
+  return logp;
+}
+
+// The overload's arithmetic, with its temporaries in the scratch arena so
+// that no size allocates. The value takes two triangular solves whatever
+// the activity of L, and only L's partial forms the explicit inverse. The
+// partials start at zero and are updated with -= and +=, as the
+// propagator's are. scaled_diff feeds only the partials, so a value-only
+// call skips it.
 double mnc_direct_fwd(KernelCtx& ctx) {
   const int64_t n = vectorized_layout(ctx.idata, ctx.n_idata, 2).width;
   const DensityMode mode = density_mode(ctx);
@@ -255,116 +262,45 @@ double mnc_direct_fwd(KernelCtx& ctx) {
   }
 #endif
 
-  if (record) std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
+  ScratchMark mark(ctx_scratch(ctx));
+  const auto lower = L.triangularView<Eigen::Lower>();
+  // Both solves take a one-column matrix, as Stan Math's mdivide_left_tri
+  // and mdivide_right_tri do. Eigen's triangular solve of a vector skips a
+  // zero entry, which turns 0 / 0 into 0: with L = [0] and y = mu, Stan
+  // Math's value is NaN.
+  Eigen::Map<MatD> half(mark.alloc<double>(static_cast<size_t>(n)), n, 1);
+  half = y - mu;
+  lower.solveInPlace(half);
+  if (!propto || (mask & 4u))
+    logp -= stan::math::sum(stan::math::log(L.diagonal()));
+  logp -= 0.5 * half.squaredNorm();
+  if ((mask & 4u) && !std::isfinite(logp))
+    return mnc_inverse_fwd(ctx, n, propto, mask, record);
+  if (!record) return logp;
 
-  Eigen::RowVectorXd half;
-  VecD scaled_diff;
-  VecD y_minus_mu = y - mu;
-  if (!(mask & 4u)) {
-    MatD L_val = L;
-    half = stan::math::mdivide_left_tri<Eigen::Lower>(L_val, y_minus_mu)
-               .transpose();
-    if (record)
-      scaled_diff =
-          stan::math::mdivide_right_tri<Eigen::Lower>(half, L_val).transpose();
-    if (!propto) logp -= stan::math::sum(stan::math::log(L_val.diagonal()));
-  } else {
-    MatD inv_L = stan::math::mdivide_left_tri<Eigen::Lower>(L);
-    half = (inv_L.template triangularView<Eigen::Lower>() *
-            y_minus_mu.template cast<double>())
-               .transpose();
-    logp += stan::math::sum(stan::math::log(inv_L.diagonal()));
-    if (record) {
-      scaled_diff =
-          (half * inv_L.template triangularView<Eigen::Lower>()).transpose();
-      MapM(ctx.scratch + 2 * n, n, n) += scaled_diff * half - inv_L.transpose();
-    }
-  }
-  logp -= 0.5 * stan::math::sum(stan::math::dot_self(half));
-  if (record && (mask & 1u)) Eigen::Map<VecD>(ctx.scratch, n) -= scaled_diff;
-  if (record && (mask & 2u))
-    Eigen::Map<VecD>(ctx.scratch + n, n) += scaled_diff;
-  return logp;
-}
-
-template <int N>
-double mnc_small_fwd(KernelCtx& ctx) {
-  static constexpr const char* function = "multi_normal_cholesky_lpdf";
-  const int64_t n = vectorized_layout(ctx.idata, ctx.n_idata, 2).width;
-  const unsigned mask = density_mode(ctx).active & 7u;
-  const bool propto = density_mode(ctx).propto;
-  const bool record = !values_only(ctx);
-  const FixM<N, 1> y = FixCMap<N, 1>(ctx.in[0].data, n, 1);
-  const FixM<N, 1> mu = FixCMap<N, 1>(ctx.in[1].data, n, 1);
-  const FixM<N, N> L = FixCMap<N, N>(ctx.in[2].data, n, n);
-  stan::math::check_size_match(function, "Size of random variable", y.size(),
-                               "size of location parameter", mu.size());
-  stan::math::check_size_match(function, "Size of random variable", y.size(),
-                               "rows of covariance parameter", L.rows());
-  stan::math::check_size_match(function, "Size of random variable", y.size(),
-                               "columns of covariance parameter", L.cols());
-  stan::math::check_finite(function, "Location parameter", mu);
-  stan::math::check_not_nan(function, "Random variable", y);
-
-  double logp = 0.0;
-  if (!propto) logp += stan::math::NEG_LOG_SQRT_TWO_PI * n;
-  const FixM<N, 1> y_minus_mu = y - mu;
-  Eigen::Matrix<double, 1, N> half;
-  FixM<N, 1> scaled_diff;
-  FixM<N, N> l_partial;
-  if (!(mask & 4u)) {
-    // Stan Math's mdivide_left_tri and mdivide_right_tri, as Eigen's
-    // dynamic triangular solver computes them: it multiplies by the
-    // reciprocal of each diagonal entry.
-    const double r0 = 1.0 / L(0, 0);
-    half(0) = y_minus_mu(0) * r0;
-    if constexpr (N == 2) {
-      const double r1 = 1.0 / L(1, 1);
-      half(1) = (y_minus_mu(1) - half(0) * L(1, 0)) * r1;
-      scaled_diff(1) = half(1) * r1;
-      scaled_diff(0) = (half(0) - L(1, 0) * scaled_diff(1)) * r0;
-    } else {
-      scaled_diff(0) = half(0) * r0;
-    }
-    if (!propto) logp -= stan::math::sum(stan::math::log(L.diagonal()));
-  } else {
-    const FixM<N, N> inv_L = stan::math::mdivide_left_tri<Eigen::Lower>(L);
-    half = (inv_L.template triangularView<Eigen::Lower>() * y_minus_mu)
-               .transpose();
-    if (record) {
-      scaled_diff =
-          (half * inv_L.template triangularView<Eigen::Lower>()).transpose();
-      l_partial = scaled_diff * half - inv_L.transpose();
-    }
-    logp += stan::math::sum(stan::math::log(inv_L.diagonal()));
-  }
-  logp -= 0.5 * stan::math::sum(stan::math::dot_self(half));
-  if (record) {
-    FixMap<N, 1> py(ctx.scratch, n, 1), pmu(ctx.scratch + n, n, 1);
-    FixMap<N, N> pl(ctx.scratch + 2 * n, n, n);
-    py.setZero();
-    pmu.setZero();
-    pl.setZero();
-    if (mask & 1u) py -= scaled_diff;
-    if (mask & 2u) pmu += scaled_diff;
-    if (mask & 4u) pl += l_partial;
+  std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
+  Eigen::Map<MatD> scaled_diff(mark.alloc<double>(static_cast<size_t>(n)), n,
+                               1);
+  scaled_diff = half;
+  lower.transpose().solveInPlace(scaled_diff);
+  if (mask & 1u) Eigen::Map<VecD>(ctx.scratch, n) -= scaled_diff.col(0);
+  if (mask & 2u) Eigen::Map<VecD>(ctx.scratch + n, n) += scaled_diff.col(0);
+  if (mask & 4u) {
+    Eigen::Map<MatD> inv_L(mark.alloc<double>(static_cast<size_t>(n * n)), n,
+                           n);
+    inv_L.setIdentity();
+    lower.solveInPlace(inv_L);
+    MapM partial(ctx.scratch + 2 * n, n, n);
+    partial += scaled_diff * half.transpose() - inv_L.transpose();
+    if (!partial.allFinite() || !scaled_diff.allFinite())
+      return mnc_inverse_fwd(ctx, n, propto, mask, record);
   }
   return logp;
 }
 
 void mnc_fwd(KernelCtx& ctx) {
-  switch (mnc_path(ctx)) {
-    case kMncSmall:
-      ctx.out.data[0] = vectorized_layout(ctx.idata, ctx.n_idata, 2).width == 1
-                            ? mnc_small_fwd<1>(ctx)
-                            : mnc_small_fwd<2>(ctx);
-      return;
-    case kMncDirect:
-      ctx.out.data[0] = mnc_direct_fwd(ctx);
-      return;
-    default:
-      mn_shape_error<kMnChol>(ctx);
-  }
+  if (!mn_single_shape(ctx)) mn_shape_error<kMnChol>(ctx);
+  ctx.out.data[0] = mnc_direct_fwd(ctx);
 }
 
 }  // namespace

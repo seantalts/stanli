@@ -6,12 +6,10 @@
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/kernel_call.hpp>
-#include <stanli/packet.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cassert>
-#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -27,15 +25,6 @@ static Kernel g_table[OP_COUNT_];
 Kernel& kernel(uint16_t opcode) {
   assert(opcode < OP_COUNT_);
   return g_table[opcode];
-}
-
-// Atomic so that a test flipping it cannot race a kernel on another thread.
-static std::atomic<bool> g_fixed_small_matrices{true};
-bool fixed_small_matrices() {
-  return g_fixed_small_matrices.load(std::memory_order_relaxed);
-}
-void set_fixed_small_matrices(bool on) {
-  g_fixed_small_matrices.store(on, std::memory_order_relaxed);
 }
 
 const char* opcode_name(uint16_t opcode) {

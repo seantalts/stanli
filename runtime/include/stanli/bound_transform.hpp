@@ -65,6 +65,7 @@
 #include <stan/math/rev/meta.hpp>
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <functional>
@@ -634,33 +635,18 @@ struct Shape {
 };
 
 template <CallableTransformKind K, bool IsMatrix = false>
-constexpr bool kMatrixRaw = K == CallableTransformKind::StochasticColumn ||
-                            K == CallableTransformKind::StochasticRow ||
-                            (K == CallableTransformKind::SumToZero && IsMatrix);
+constexpr bool kMatrixRaw = free_leaf_matrix(K, IsMatrix);
 
 template <CallableTransformKind K, bool IsMatrix = false>
 constexpr bool kMatrixCon =
-    kMatrixRaw<K, IsMatrix> || K == CallableTransformKind::CholeskyFactorCorr ||
-    K == CallableTransformKind::CorrMatrix ||
-    K == CallableTransformKind::CovMatrix ||
-    K == CallableTransformKind::CholeskyFactorCov;
+    kMatrixRaw<K, IsMatrix> || constrained_matrix_only(K);
 
 // Leaf element widths (constrained input, unconstrained output) for one
 // unconstrain leaf, derived from kind and Shape dimensions.
 inline void free_leaf_widths(CallableTransformKind kind, const Shape& s,
                              int64_t* in_leaf, int64_t* out_leaf) {
-  const bool sum_to_zero_mat =
-      kind == CallableTransformKind::SumToZero && s.is_matrix;
-  const bool mat_in = sum_to_zero_mat ||
-                      kind == CallableTransformKind::StochasticColumn ||
-                      kind == CallableTransformKind::StochasticRow ||
-                      kind == CallableTransformKind::CholeskyFactorCorr ||
-                      kind == CallableTransformKind::CorrMatrix ||
-                      kind == CallableTransformKind::CovMatrix ||
-                      kind == CallableTransformKind::CholeskyFactorCov;
-  const bool mat_out = sum_to_zero_mat ||
-                       kind == CallableTransformKind::StochasticColumn ||
-                       kind == CallableTransformKind::StochasticRow;
+  const bool mat_out = free_leaf_matrix(kind, s.is_matrix);
+  const bool mat_in = mat_out || constrained_matrix_only(kind);
   *in_leaf = mat_in ? s.in_rows * s.in_cols : s.in_rows;
   *out_leaf = mat_out ? s.out_rows * s.out_cols : s.out_rows;
 }
@@ -718,9 +704,60 @@ inline auto apply_constrain_leaf(const Y& y, Lp& lp, int64_t out_rows,
         y, static_cast<int>(out_rows), static_cast<int>(out_cols), lp);
 }
 
-template <typename T>
-inline void constrain_span(CallableTransformKind kind, const Shape& s,
-                           const T* in, T* out, T& lp) {
+// The same transforms through stan-math's overloads that take no log-density
+// accumulator. Those overloads skip the Jacobian terms, and a few of them
+// return NaN where the Jacobian overload would throw, so a caller that only
+// wants values (a starting point, a generated quantity) must use these.
+template <CallableTransformKind K, bool IsMatrix = false, typename Y>
+inline auto apply_constrain_value_leaf(const Y& y, int64_t out_rows,
+                                       int64_t out_cols) {
+  if constexpr (K == CallableTransformKind::Simplex)
+    return stan::math::simplex_constrain(y);
+  else if constexpr (K == CallableTransformKind::Ordered)
+    return stan::math::ordered_constrain(y);
+  else if constexpr (K == CallableTransformKind::PositiveOrdered)
+    return stan::math::positive_ordered_constrain(y);
+  else if constexpr (K == CallableTransformKind::CholeskyFactorCorr)
+    return stan::math::cholesky_corr_constrain(y, static_cast<int>(out_rows));
+  else if constexpr (K == CallableTransformKind::UnitVector)
+    return stan::math::unit_vector_constrain(y);
+  else if constexpr (K == CallableTransformKind::SumToZero && IsMatrix) {
+    // See apply_constrain_leaf: an empty input gives the full zero matrix.
+    using Mat =
+        Eigen::Matrix<stan::value_type_t<Y>, Eigen::Dynamic, Eigen::Dynamic>;
+    if (y.rows() == 0 || y.cols() == 0)
+      return Mat(Mat::Zero(out_rows, out_cols));
+    return Mat(stan::math::sum_to_zero_constrain(y));
+  } else if constexpr (K == CallableTransformKind::SumToZero)
+    return stan::math::sum_to_zero_constrain(y);
+  else if constexpr (K == CallableTransformKind::StochasticColumn)
+    return stan::math::stochastic_column_constrain(y);
+  else if constexpr (K == CallableTransformKind::StochasticRow)
+    return stan::math::stochastic_row_constrain(y);
+  else if constexpr (K == CallableTransformKind::CorrMatrix)
+    return stan::math::corr_matrix_constrain(
+        y, static_cast<Eigen::Index>(out_rows));
+  else if constexpr (K == CallableTransformKind::CovMatrix)
+    return stan::math::cov_matrix_constrain(
+        y, static_cast<Eigen::Index>(out_rows));
+  else
+    return stan::math::cholesky_factor_constrain(y, static_cast<int>(out_rows),
+                                                 static_cast<int>(out_cols));
+}
+
+// WithJacobian selects the overloads that add the Jacobian to *lp. Without
+// it, lp is unused and the value-only overloads run.
+template <bool WithJacobian, typename T>
+inline void constrain_span_impl(CallableTransformKind kind, const Shape& s,
+                                const T* in, T* out, T* lp) {
+  const auto leaf = [&](auto tag, auto mat_tag, const auto& y) {
+    constexpr CallableTransformKind K = decltype(tag)::value;
+    constexpr bool IsMatrix = decltype(mat_tag)::value;
+    if constexpr (WithJacobian)
+      return apply_constrain_leaf<K, IsMatrix>(y, *lp, s.out_rows, s.out_cols);
+    else
+      return apply_constrain_value_leaf<K, IsMatrix>(y, s.out_rows, s.out_cols);
+  };
   using Vec = Eigen::Matrix<T, Eigen::Dynamic, 1>;
   using Mat = Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic>;
   const auto run = [&](auto tag, auto mat_tag) {
@@ -738,13 +775,11 @@ inline void constrain_span(CallableTransformKind kind, const Shape& s,
         const int64_t rc =
             s.out_cols -
             (K == CallableTransformKind::StochasticRow || IsMatrix);
-        const auto x = apply_constrain_leaf<K, IsMatrix>(
-            Eigen::Map<const Mat>(input, rr, rc), lp, s.out_rows, s.out_cols);
+        const auto x = leaf(tag, mat_tag, Eigen::Map<const Mat>(input, rr, rc));
         for (int64_t i = 0; i < con; ++i) output[i] = x.data()[i];
       } else {
-        const auto x = apply_constrain_leaf<K, IsMatrix>(
-            Eigen::Map<const Vec>(input, s.inner_in), lp, s.out_rows,
-            s.out_cols);
+        const auto x =
+            leaf(tag, mat_tag, Eigen::Map<const Vec>(input, s.inner_in));
         for (int64_t i = 0; i < con; ++i) output[i] = x.data()[i];
       }
     }
@@ -782,6 +817,21 @@ inline void constrain_span(CallableTransformKind kind, const Shape& s,
       break;
 #undef STANLI_CONSTRAIN_CASE
   }
+}
+
+// Constrain s.batch leaves from `in` into `out` and add each Jacobian to lp.
+template <typename T>
+inline void constrain_span(CallableTransformKind kind, const Shape& s,
+                           const T* in, T* out, T& lp) {
+  constrain_span_impl<true>(kind, s, in, out, &lp);
+}
+
+// Constrain s.batch leaves from `in` into `out` with no Jacobian, through
+// stan-math's value-only overloads.
+template <typename T>
+inline void constrain_span(CallableTransformKind kind, const Shape& s,
+                           const T* in, T* out, std::nullptr_t) {
+  constrain_span_impl<false, T>(kind, s, in, out, nullptr);
 }
 
 template <typename T>

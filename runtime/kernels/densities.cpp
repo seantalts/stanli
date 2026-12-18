@@ -58,6 +58,16 @@ void register_density_kernels() {
                  nullptr, backward_reads_none};
   nb2_glm.derivative_mechanism = "closed form";
   register_kernel(OP_NEG_BINOMIAL_2_LOG_GLM_LPMF, nb2_glm);
+  // normal_id_glm's scratch leaves out the partials of a data y or X, so it
+  // has its own scratch size and backward.
+  Kernel normal_glm{normal_id_glm_fwd, normal_id_glm_bwd, normal_id_glm_scratch,
+                    nullptr, backward_reads_none};
+  normal_glm.derivative_mechanism = "closed form";
+  register_kernel(OP_NORMAL_ID_GLM_LPDF, normal_glm);
+  Kernel binom_glm{binomial_logit_glm_fwd, density_bwd<3>, density_scratch<3>,
+                   nullptr, backward_reads_none};
+  binom_glm.derivative_mechanism = "closed form";
+  register_kernel(OP_BINOMIAL_LOGIT_GLM_LPMF, binom_glm);
 #define STANLI_REGISTER_CDF(code, fn, n)                                      \
   register_kernel(                                                            \
       code, Kernel{fn##_fwd_gen, density_bwd<n>, density_scratch<n>, nullptr, \

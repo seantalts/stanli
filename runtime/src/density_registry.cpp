@@ -920,7 +920,8 @@ DensityCallPlan density_call_plan(
                static_cast<int64_t>(plan.idata.size()) != instances) {
       throw std::invalid_argument("density outcome does not match matrix rows");
     }
-    // The intercept, and normal_id_glm's scale, is a scalar or one value per
+    // The intercept, normal_id_glm's outcome and scale, and
+    // neg_binomial_2_log_glm's precision are each a scalar or one value per
     // instance. The kernels read a one-element vector as a shared scalar, so
     // the check Stan Math makes on it happens here.
     const char* glm_function =
@@ -951,8 +952,16 @@ DensityCallPlan density_call_plan(
         if (real_shapes[alpha].container != FunctionContainerKind::Scalar)
           expected = std::max(expected, real_shapes[alpha].storage_size);
       }
-      if (spec.opcode == OP_NORMAL_ID_GLM_LPDF)
+      // Stan Math checks y, beta, sigma or phi, then alpha. The kernel
+      // checks beta.
+      if (spec.opcode == OP_NORMAL_ID_GLM_LPDF) {
+        check_glm_argument_size(glm_function, "Vector of dependent variables",
+                                real_shapes[0], expected);
         check_glm_argument_size(glm_function, "Vector of scale parameters",
+                                real_shapes[alpha + 2], expected);
+      }
+      if (spec.opcode == OP_NEG_BINOMIAL_2_LOG_GLM_LPMF)
+        check_glm_argument_size(glm_function, "Vector of precision parameters",
                                 real_shapes[alpha + 2], expected);
       check_glm_argument_size(glm_function, "Vector of intercepts",
                               real_shapes[alpha], expected);

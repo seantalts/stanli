@@ -22,7 +22,6 @@
 #include <stanli/stanlir_runner.hpp>
 #include <stanli/ode_adjoint.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/packet.hpp>
 #include <stanli/rng_draw.hpp>
 
 #include <stan/io/dump.hpp>
@@ -2484,7 +2483,7 @@ int main() {
     for (const ir::KernelSite* site :
          testutil::direct_sites(reductions.program))
       if (site->opcode == OP_PROD_VEC)
-        check(site->variant == 2, "A1 active product scalar grouping");
+        check(site->variant == 0, "A1 product in ascending order");
     check(count_extrema(reductions) == 2, "A1 extrema reduction census");
     check(count_opcode(reductions, OP_SD) == 2, "A1 sd opcode census");
     check(count_opcode(reductions, OP_VARIANCE) == 2,
@@ -5038,7 +5037,7 @@ int main() {
     check(count_opcode(lm, OP_PROD_VEC) == 2, "sliceprod opcode census");
     for (const ir::KernelSite* site : testutil::direct_sites(lm.program))
       if (site->opcode == OP_PROD_VEC)
-        check(site->variant == 2, "sliceprod packet grouping, active");
+        check(site->variant == 0, "sliceprod product in ascending order");
     check(lm.n_unconstrained == 8, "sliceprod 8 unconstrained");
     Executor lex(std::move(lm.program));
     const double q[] = {0.4, -0.2, 0.9, 0.1, -0.5, 0.3, 0.8, -0.7};
@@ -8758,9 +8757,9 @@ int main() {
           found_exact = true;
           exact_value = m.out(op);
         }
-        found_decomposition = found_decomposition || opcode == OP_INDEX ||
-                              opcode == OP_GATHER || opcode == OP_LOGV ||
-                              opcode == OP_LOG_SOFTMAX || opcode == OP_SUM_VEC;
+        found_decomposition = found_decomposition || opcode == OP_GATHER ||
+                              opcode == OP_LOGV || opcode == OP_LOG_SOFTMAX ||
+                              opcode == OP_SUM_VEC;
       }
       bool exact_value_used = false;
       for (const ir::Op& op : ops)

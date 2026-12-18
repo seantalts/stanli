@@ -20,7 +20,6 @@
 #include <stanli/message.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/packet.hpp>
 #include <stanli/rejection.hpp>
 #include <stanli/kernel_call.hpp>
 #include <stanli/structured_check.hpp>

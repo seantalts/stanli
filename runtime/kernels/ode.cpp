@@ -25,7 +25,6 @@
 #include "solver_common.hpp"
 
 #include <stanli/stanlir_model_runner.hpp>
-#include <stanli/packet.hpp>
 #include <stanli/fixed_nvector.hpp>
 #include <stanli/ode.hpp>
 #include <stanli/optable.hpp>

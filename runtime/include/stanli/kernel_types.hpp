@@ -265,11 +265,6 @@ struct EvalState {
   // No later reverse sweep can consume history. Unlike values_only, this
   // preserves the chosen active forward arithmetic (for example QR vs LU).
   bool no_reverse = false;
-  // Executor::gradient(): a reverse sweep seeded with 1 follows this
-  // forward. A kernel may then take an op's gradient in the forward when
-  // the call site is marked unit_seed. Other forwards leave it false, so a
-  // value-only caller of forward() pays nothing for that work.
-  bool unit_reverse_follows = false;
   // The runner has bound data other than the module's own
   // (InterpRunner::set_data). A kernel must then not use anything that a
   // pass read from the module's data while it prepared the program.
@@ -336,20 +331,16 @@ struct DensityMode {
   }
 };
 
-// How OP_SUM_VEC and OP_MEAN add their terms; the op's variant holds it.
-// InOrder is how Matrix<var>, std::vector and strided Eigen views reduce.
-// Packet is Eigen's packet grouping for a container whose first element is
-// aligned; Phased is the same for a view that starts `offset` elements into
-// one. Pairwise is for the sums that the passes build from a loop's target
-// terms, which no Stan expression fixes the order of. None of
-// them depends on the address of the slot. A sum of more than kPlainSumMax
-// terms with any grouping but Pairwise is compensated (compensated_sum).
-enum class SumGrouping : uint8_t {
-  InOrder = 0,
-  Packet = 1,
-  Phased = 2,
-  Pairwise = 3
-};
+// How a Reduce Sum, OP_SUM_VEC, OP_SLIDING_SUM and OP_MEAN add their terms;
+// the op's law or variant holds it. InOrder adds them in order, as Stan
+// Math does for autodiff values; a sum of more than kPlainSumMax terms is
+// compensated (compensated_sum). Compensated is compensated at any length:
+// the sums and means of values without autodiff, which Stan Math reduces
+// with Eigen's packets, so that cancelling terms keep their remainder
+// (mean([1e16, 1, -1e16, 1]) is 0.5). Pairwise is for the sums that the
+// passes build from a loop's target terms, which no Stan expression fixes
+// the order of. None depends on the address of the slot. See sum_grouped.
+enum class SumGrouping : uint8_t { InOrder = 0, Pairwise = 1, Compensated = 2 };
 
 // The variant of OP_ODE, OP_ODE_ADJOINT, OP_DAE and OP_QUADRATURE: bit k says
 // in[k] is autodiff. Runtime-control inputs are never active.

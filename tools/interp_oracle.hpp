@@ -750,7 +750,6 @@ inline double log_density(const Model& m, const std::vector<double>& theta,
   };
   MirInterp in(m.funs, "log_prob", std::move(h));
   current = &in;
-  in.set_native_extrema(true);
   in.set_model_types(true);
   in.set_parent_env(m.shared_env.get());
   in.set_target_sink(&target);

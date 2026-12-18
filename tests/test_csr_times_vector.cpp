@@ -1,7 +1,6 @@
 #include "expect.hpp"
 
 #include <stanli/compile.hpp>
-#include <stanli/packet.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/stanlir_runner.hpp>

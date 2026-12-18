@@ -13,7 +13,6 @@
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/legacy.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/packet.hpp>
 
 #include <stan/math/prim/fun/Eigen.hpp>
 #include <stan/math/prim/fun/elt_multiply.hpp>

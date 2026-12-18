@@ -397,6 +397,11 @@ ValueId Builder::reduce(ReduceOp op, ValueId x, SumGrouping grouping,
                (uint32_t)phase, (uint8_t)grouping);
 }
 
+ValueId Builder::reduce_extremum(ReduceOp op, ValueId x, uint8_t law) {
+  return emit1(OpKind::Reduce, (uint16_t)op, {x},
+               plain(Type::scalar(), Elem::F64, static_var_of({x})), 0, law);
+}
+
 std::vector<ValueId> Builder::call_kernel(uint32_t site,
                                           const std::vector<ValueId>& ins,
                                           const std::vector<Type>& outs) {

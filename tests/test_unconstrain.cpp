@@ -10,6 +10,7 @@
 
 #include <stanli/unconstrain.hpp>
 
+#include <stanli/callable_transform.hpp>
 #include <stanli/compile.hpp>
 
 #include <stan/math.hpp>
@@ -17,7 +18,9 @@
 #include <Eigen/Dense>
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -292,6 +295,258 @@ void free_sizes() {
   check(stanli::transform_leaf_rank(K::Lower) == 0, "bounds take any shape");
 }
 
+// constrain_leaf must give exactly what stan-math's overload without a
+// log-density accumulator gives, bit for bit, including on the smallest
+// leaves. `make` builds stan-math's constrained value from the free values.
+template <typename Make>
+void forward_exact(const std::string& what, stanli::mir::Transform::Kind kind,
+                   const std::vector<int64_t>& leaf_dims, Make make) {
+  const int64_t n_free = stanli::free_leaf_size(kind, leaf_dims);
+  const std::vector<double> y = free_values(n_free);
+  const Eigen::MatrixXd want_m = make(as_eigen(y));
+  const std::vector<double> want = as_vector(want_m);
+  std::vector<double> got(want.size(), -1.0);
+  try {
+    stanli::constrain_leaf(kind, leaf_dims, y.data(), {}, got.data());
+  } catch (const std::exception& e) {
+    ++failures;
+    std::printf("FAIL %s: constrain_leaf threw: %s\n", what.c_str(), e.what());
+    return;
+  }
+  expect_near(what + " forward", got, want, 0.0);
+  // And back again through the same dispatch. stan-math refuses to free an
+  // empty Cholesky factor, and unit_vector is not injective.
+  if (kind == stanli::mir::Transform::UnitVector || want.empty()) return;
+  std::vector<double> back((size_t)n_free, 0.0);
+  stanli::unconstrain_leaf(kind, leaf_dims, want.data(), {}, back.data());
+  expect_near(what + " inverse", back, y, 1e-12);
+}
+
+void forward_matches_stan_math() {
+  using K = stanli::mir::Transform;
+  namespace sm = stan::math;
+  using V = Eigen::VectorXd;
+  using M = Eigen::MatrixXd;
+  const auto block = [](const V& y, int64_t r, int64_t c) {
+    return M(Eigen::Map<const M>(y.data(), r, c));
+  };
+  for (const int64_t k : {1, 2, 5}) {
+    const std::string n = std::to_string(k);
+    forward_exact("simplex[" + n + "]", K::Simplex, {k},
+                  [](const V& y) { return M(sm::simplex_constrain(y)); });
+    forward_exact("ordered[" + n + "]", K::Ordered, {k},
+                  [](const V& y) { return M(sm::ordered_constrain(y)); });
+    forward_exact(
+        "positive_ordered[" + n + "]", K::PositiveOrdered, {k},
+        [](const V& y) { return M(sm::positive_ordered_constrain(y)); });
+    forward_exact("unit_vector[" + n + "]", K::UnitVector, {k},
+                  [](const V& y) { return M(sm::unit_vector_constrain(y)); });
+    forward_exact("sum_to_zero_vector[" + n + "]", K::SumToZero, {k},
+                  [](const V& y) { return M(sm::sum_to_zero_constrain(y)); });
+    forward_exact(
+        "cholesky_factor_corr[" + n + "]", K::CholeskyCorr, {k, k},
+        [k](const V& y) { return M(sm::cholesky_corr_constrain(y, (int)k)); });
+    forward_exact("corr_matrix[" + n + "]", K::Correlation, {k, k},
+                  [k](const V& y) {
+                    return M(sm::corr_matrix_constrain(y, (Eigen::Index)k));
+                  });
+    forward_exact("cov_matrix[" + n + "]", K::Covariance, {k, k},
+                  [k](const V& y) {
+                    return M(sm::cov_matrix_constrain(y, (Eigen::Index)k));
+                  });
+  }
+  for (const auto& rc : std::vector<std::pair<int64_t, int64_t>>{
+           {1, 1}, {1, 3}, {4, 1}, {4, 3}}) {
+    const int64_t r = rc.first, c = rc.second;
+    const std::string n = std::to_string(r) + "," + std::to_string(c);
+    forward_exact("sum_to_zero_matrix[" + n + "]", K::SumToZero, {r, c},
+                  [&](const V& y) {
+                    return M(sm::sum_to_zero_constrain(block(y, r - 1, c - 1)));
+                  });
+    forward_exact(
+        "column_stochastic_matrix[" + n + "]", K::StochasticColumn, {r, c},
+        [&](const V& y) {
+          return M(sm::stochastic_column_constrain(block(y, r - 1, c)));
+        });
+    forward_exact("row_stochastic_matrix[" + n + "]", K::StochasticRow, {r, c},
+                  [&](const V& y) {
+                    return M(sm::stochastic_row_constrain(block(y, r, c - 1)));
+                  });
+  }
+  for (const auto& rc : std::vector<std::pair<int64_t, int64_t>>{
+           {0, 0}, {1, 1}, {3, 3}, {5, 2}}) {
+    const int64_t r = rc.first, c = rc.second;
+    forward_exact("cholesky_factor_cov[" + std::to_string(r) + "," +
+                      std::to_string(c) + "]",
+                  K::CholeskyCov, {r, c}, [&](const V& y) {
+                    return M(sm::cholesky_factor_constrain(y, (int)r, (int)c));
+                  });
+  }
+  // An offset and multiplier that are not finite and positive are refused
+  // with stan-math's check, whatever the leaf length.
+  const std::vector<double> x = {0.5, -0.25};
+  const std::vector<double> mu = {0.0}, bad_sigma = {0.0};
+  std::vector<double> out(2, 0.0);
+  bool threw = false;
+  try {
+    stanli::constrain_leaf(K::OffsetMultiplier, {2}, x.data(),
+                           {stanli::TransformArg{mu.data(), 1},
+                            stanli::TransformArg{bad_sigma.data(), 1}},
+                           out.data());
+  } catch (const std::domain_error& e) {
+    threw = std::string(e.what()).find("multiplier") != std::string::npos;
+  }
+  check(threw, "a zero multiplier is refused by name");
+}
+
+// constrain_leaf computes a starting value and does not need the Jacobian,
+// so it calls stan-math's value-only overloads. On saturated input those
+// return NaN, and the Jacobian overloads throw from log1m.
+void forward_saturated_matches_stan_math() {
+  using K = stanli::mir::Transform;
+  const std::vector<double> y = {0, 0, 0, -0.16714370728371986, 20, 0};
+  const Eigen::MatrixXd want_m = stan::math::cholesky_corr_constrain(
+      Eigen::Map<const Eigen::VectorXd>(y.data(), 6), 4);
+  const std::vector<double> want = as_vector(want_m);
+  std::vector<double> got(16, 0.0);
+  try {
+    stanli::constrain_leaf(K::CholeskyCorr, {4, 4}, y.data(), {}, got.data());
+  } catch (const std::exception& e) {
+    ++failures;
+    std::printf("FAIL saturated cholesky_factor_corr[4] threw: %s\n", e.what());
+    return;
+  }
+  bool any_nan = false;
+  for (size_t i = 0; i < want.size(); ++i) {
+    any_nan = any_nan || std::isnan(want[i]);
+    const bool same = std::isnan(want[i])
+                          ? std::isnan(got[i])
+                          : std::memcmp(&got[i], &want[i], sizeof(double)) == 0;
+    if (!same) {
+      ++failures;
+      std::printf(
+          "FAIL saturated cholesky_factor_corr[4][%zu]: got %.17g "
+          "want %.17g\n",
+          i, got[i], want[i]);
+      return;
+    }
+  }
+  check(any_nan, "saturated cholesky_factor_corr[4] gives NaN in stan-math");
+}
+
+// Leaves with no elements constrain to nothing and free back to nothing.
+// The one exception is the empty Cholesky factor: stan-math throws when
+// asked to free it.
+void empty_leaves() {
+  using K = stanli::mir::Transform;
+  struct Case {
+    const char* what;
+    K::Kind kind;
+    std::vector<int64_t> dims;
+  };
+  const std::vector<Case> cases = {
+      {"ordered[0]", K::Ordered, {0}},
+      {"positive_ordered[0]", K::PositiveOrdered, {0}},
+      {"column_stochastic_matrix[3,0]", K::StochasticColumn, {3, 0}},
+      {"row_stochastic_matrix[0,3]", K::StochasticRow, {0, 3}},
+  };
+  for (const Case& c : cases) {
+    int64_t n_free = -1;
+    try {
+      n_free = stanli::free_leaf_size(c.kind, c.dims);
+    } catch (const std::exception& e) {
+      ++failures;
+      std::printf("FAIL %s: free_leaf_size threw: %s\n", c.what, e.what());
+      continue;
+    }
+    check(n_free == 0, std::string(c.what) + " has no free values");
+    // One sentinel slot on each side catches a write past the empty leaf.
+    std::vector<double> in(1, 0.25), out(1, -1.0);
+    try {
+      stanli::constrain_leaf(c.kind, c.dims, in.data(), {}, out.data());
+      check(out[0] == -1.0, std::string(c.what) + " forward writes nothing");
+      stanli::unconstrain_leaf(c.kind, c.dims, in.data(), {}, out.data());
+      check(out[0] == -1.0, std::string(c.what) + " inverse writes nothing");
+    } catch (const std::exception& e) {
+      ++failures;
+      std::printf("FAIL %s threw: %s\n", c.what, e.what());
+    }
+  }
+
+  const double none = 0.0;
+  double sink = -1.0;
+  bool threw = false;
+  try {
+    stanli::unconstrain_leaf(K::CholeskyCov, {0, 0}, &none, {}, &sink);
+  } catch (const std::domain_error&) {
+    threw = true;
+  } catch (const std::exception& e) {
+    std::printf("empty cholesky_factor_cov threw %s\n", e.what());
+  }
+  check(threw, "freeing an empty cholesky_factor_cov raises domain_error");
+}
+
+// free_leaf_shape at the edges of int64, called directly so no leaf is
+// ever allocated.
+void free_leaf_shape_limits() {
+  using C = stanli::CallableTransformKind;
+  constexpr int64_t kMax = INT64_MAX;
+  constexpr int64_t kMin = INT64_MIN;
+  int64_t r = 0, c = 0;
+  bool m = false;
+  const auto ok = [&](C kind, int64_t rows, int64_t cols) {
+    const bool is_mat = cols != 0 || stanli::constrained_matrix_only(kind);
+    return stanli::free_leaf_shape(kind, rows, cols, is_mat, &r, &c, &m);
+  };
+
+  for (const C kind :
+       {C::Ordered, C::Simplex, C::SumToZero, C::StochasticColumn,
+        C::StochasticRow, C::CholeskyFactorCorr, C::CorrMatrix, C::CovMatrix,
+        C::CholeskyFactorCov}) {
+    check(!ok(kind, kMin, 0), "INT64_MIN rows are refused");
+    check(!ok(kind, -1, 0), "-1 rows are refused");
+    check(!ok(kind, 3, kMin), "INT64_MIN cols are refused");
+    check(!ok(kind, 3, -1), "-1 cols are refused");
+  }
+
+  check(ok(C::Ordered, kMax, 0) && r == kMax, "ordered[INT64_MAX] fits");
+  check(ok(C::Simplex, kMax, 0) && r == kMax - 1, "simplex[INT64_MAX] fits");
+  check(!ok(C::CovMatrix, kMax, kMax), "cov_matrix[INT64_MAX] overflows");
+  check(!ok(C::CholeskyFactorCov, kMax, kMax),
+        "cholesky_factor_cov[INT64_MAX] overflows");
+  check(!ok(C::CholeskyFactorCorr, kMax, kMax),
+        "cholesky_factor_corr[INT64_MAX] overflows");
+
+  // 3037000501 * 3037000500 is just past INT64_MAX, and
+  // 3037000500 * 3037000499 is just below it.
+  check(!ok(C::CorrMatrix, 3037000501LL, 3037000501LL),
+        "corr_matrix triangle product overflows");
+  check(ok(C::CorrMatrix, 3037000500LL, 3037000500LL) &&
+            r == 3037000500LL * 3037000499LL / 2,
+        "corr_matrix triangle product just fits");
+  check(!ok(C::CovMatrix, 3037000500LL, 3037000500LL),
+        "cov_matrix triangle product overflows");
+
+  // With cols = 2^31 the triangle is 2^61 + 2^30. A gap of rows - cols =
+  // 2^32 - 2^30 makes the rectangle 2^63 - 2^61; each part fits, and the
+  // sum is 2^63 + 2^30. One row fewer brings the sum to 2^63 - 2^30.
+  const int64_t cols = int64_t{1} << 31;
+  const int64_t gap = (int64_t{1} << 32) - (int64_t{1} << 30);
+  const int64_t tri = (cols / 2) * (cols + 1);
+  check(!ok(C::CholeskyFactorCov, cols + gap, cols),
+        "cholesky_factor_cov sum of triangle and rectangle overflows");
+  check(ok(C::CholeskyFactorCov, cols + gap - 1, cols) &&
+            r == tri + (gap - 1) * cols,
+        "cholesky_factor_cov one row below the sum overflow fits");
+
+  check(ok(C::CholeskyFactorCov, 3, 0) && r == 0 && c == 0,
+        "cholesky_factor_cov[3,0] frees nothing");
+  check(ok(C::CholeskyFactorCov, 0, 0) && r == 0 && c == 0,
+        "cholesky_factor_cov[0,0] frees nothing");
+  check(ok(C::CholeskyFactorCov, kMax, 0) && r == 0,
+        "cholesky_factor_cov[INT64_MAX,0] frees nothing");
+}
+
 // Shape disagreements are malformed models, and a violated constraint is a
 // user's value. Both must be refused rather than quietly produce numbers.
 void refusals() {
@@ -363,6 +618,10 @@ int main() {
   elementwise_round_trips();
   elementwise_ignores_rank();
   free_sizes();
+  forward_matches_stan_math();
+  forward_saturated_matches_stan_math();
+  empty_leaves();
+  free_leaf_shape_limits();
   refusals();
   return finish("test_unconstrain");
 }

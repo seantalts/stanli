@@ -39,7 +39,7 @@ const char* glm_function_name(GlmFamily f);
 // ---- the op's layout -------------------------------------------------------
 // OP_FUSED_GLM_GATHER reads X in in[0], beta in in[1] and the base of alpha
 // in in[2]. The other operands ("roles") are either direct inputs or
-// segments of one packed input, built by a chain of OP_CONCAT2 when the op
+// segments of one packed input, built by a Concat when the op
 // would otherwise need more than six inputs. idata is
 //   [J_1 (N, with a gather)] [J_2 (N, with two)] [the GLM's own idata]
 //   [trailer]

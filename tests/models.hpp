@@ -70,7 +70,7 @@ inline EightSchools eight_schools() {
                                 lp2);
   stanli::testutil::add_density(g, OP_NORMAL_LPDF, {m.mu, zero, five}, lp3);
   stanli::testutil::add_density(g, OP_CAUCHY_LPDF, {tau, zero, five}, lp4);
-  g.add_op(OP_ADD_N, {lp1, lp2, lp3, lp4, m.log_tau}, lp);
+  g.add_op(OPLIST_ADD, {lp1, lp2, lp3, lp4, m.log_tau}, lp);
   g.result_slot = lp;
   return m;
 }
@@ -135,7 +135,7 @@ inline LogisticGlm logistic_glm() {
                        LogisticGlm::kYint + LogisticGlm::N));
   stanli::testutil::add_density(g, OP_NORMAL_LPDF, {m.beta, zero, p25}, lp2);
   stanli::testutil::add_density(g, OP_NORMAL_LPDF, {m.alpha, zero, five}, lp3);
-  g.add_op(OP_ADD_N, {lp1, lp2, lp3}, lp);
+  g.add_op(OPLIST_ADD, {lp1, lp2, lp3}, lp);
   g.result_slot = lp;
   return m;
 }

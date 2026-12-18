@@ -2,7 +2,6 @@
 // runtime callouts that generated code shares with it.
 #include <stanli/adjoint_rules.hpp>
 #include <stanli/builtin_registry.hpp>
-#include <stanli/extrema_grouping.hpp>
 #include <stanli/int_arith.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/rejection.hpp>
@@ -18,6 +17,7 @@
 #include "stanlir_vm_vec.hpp"
 
 #include <stan/math/prim/fun/log_mix.hpp>
+#include <stan/math/prim/fun/log_sum_exp.hpp>
 #include <stan/math/prim/fun/max.hpp>
 #include <stan/math/prim/fun/min.hpp>
 
@@ -391,34 +391,43 @@ double short_log_sum_exp(const double* x, int64_t n) {
   return m + std::log(s);
 }
 
-// ReduceOp `op` over xv[0, n), with the op's law and aux.
+}  // namespace
+
+double log_sum_exp_value(const double* x, int64_t n) {
+  const double y =
+      stan::math::log_sum_exp(Eigen::Map<const Eigen::VectorXd>(x, n));
+  if (std::isinf(y))
+    for (int64_t i = 0; i < n; ++i)
+      if (std::isnan(x[i])) return x[i];
+  return y;
+}
+
+double extremum_value(const double* x, int64_t n, bool maximum,
+                      bool propagate_nan) {
+  double r = maximum ? -std::numeric_limits<double>::infinity()
+                     : std::numeric_limits<double>::infinity();
+  if (n > 0) r = x[0];
+  for (int64_t k = 0; k < n; ++k) {
+    const double v = x[k];
+    if (propagate_nan && std::isnan(v)) return v;
+    if (maximum ? v > r : v < r) r = v;
+  }
+  return r;
+}
+
+namespace {
+
+// ReduceOp `op` over xv[0, n), with the op's law (a SumGrouping for Sum).
 double reduce_value(ReduceOp op, uint8_t law, uint32_t aux, const double* xv,
                     int64_t n) {
+  (void)aux;
   switch (op) {
     case ReduceOp::Sum:
-      return sum_grouped(xv, n, (SumGrouping)law, (int64_t)aux);
+      return sum_grouped(xv, n, (SumGrouping)law);
     case ReduceOp::Max:
-    case ReduceOp::Min: {
-      const bool mx = op == ReduceOp::Max;
-      const SumGrouping grouping = (SumGrouping)law;
-      if (n > 0 && grouping == SumGrouping::Phased) {
-        // A data container read at an offset into its owner: replay
-        // Eigen's packets from that phase.
-        return extrema_phased(xv, n, (int64_t)aux, mx);
-      }
-      if (n > 0 && grouping == SumGrouping::Packet) {
-        // Stan Math reduces a data container with Eigen's packets.
-        const Eigen::Map<const Eigen::VectorXd> input(xv, (Eigen::Index)n);
-        const auto owning = input.unaryExpr(LaneZeroPacketOp());
-        return mx ? stan::math::max(owning) : stan::math::min(owning);
-      }
-      double r = mx ? -std::numeric_limits<double>::infinity()
-                    : std::numeric_limits<double>::infinity();
-      if (n > 0) r = xv[0];
-      for (int64_t k = 1; k < n; ++k)
-        if (mx ? xv[k] > r : xv[k] < r) r = xv[k];
-      return r;
-    }
+    case ReduceOp::Min:
+      return extremum_value(xv, n, op == ReduceOp::Max,
+                            law == kExtremaPropagateNan);
     case ReduceOp::LogSumExp:
       if (n <= kShortLogSumExp) return short_log_sum_exp(xv, n);
       return log_sum_exp_value(xv, n);
@@ -3273,23 +3282,11 @@ void reduce_sum_bwd_kernel(KernelCtx& ctx) noexcept {
 }
 
 void reduce_plain_max_fwd_kernel(KernelCtx& ctx) noexcept {
-  const double* x = ctx.in[0].data;
-  const int64_t n = ctx.in[0].len;
-  double r = -std::numeric_limits<double>::infinity();
-  if (n > 0) r = x[0];
-  for (int64_t k = 1; k < n; ++k)
-    if (x[k] > r) r = x[k];
-  ctx.out.data[0] = r;
+  ctx.out.data[0] = extremum_value(ctx.in[0].data, ctx.in[0].len, true, false);
 }
 
 void reduce_plain_min_fwd_kernel(KernelCtx& ctx) noexcept {
-  const double* x = ctx.in[0].data;
-  const int64_t n = ctx.in[0].len;
-  double r = std::numeric_limits<double>::infinity();
-  if (n > 0) r = x[0];
-  for (int64_t k = 1; k < n; ++k)
-    if (x[k] < r) r = x[k];
-  ctx.out.data[0] = r;
+  ctx.out.data[0] = extremum_value(ctx.in[0].data, ctx.in[0].len, false, false);
 }
 
 void reduce_extrema_bwd_kernel(KernelCtx& ctx) noexcept {
@@ -6328,7 +6325,6 @@ inline void InterpRunner::prepare_eval(int32_t mode, bool values_only) {
   if (frame_.exception) frame_.exception = nullptr;
   eval_.values_only = values_only;
   eval_.no_reverse = values_only;
-  eval_.unit_reverse_follows = mode == 0;
   eval_.wa_rng = nullptr;
 }
 
@@ -6500,7 +6496,6 @@ double InterpRunner::gradient(const double* params, double lp_adj,
     return lp;
   }
   prepare(0, false);
-  eval_.unit_reverse_follows = (lp_adj == 1.0);
   for (const CellAt& p : param_vals_) {
     copy_values(vals_.data() + p.off, params, p.len);
     params += p.len;

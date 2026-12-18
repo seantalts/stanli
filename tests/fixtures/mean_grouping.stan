@@ -1,6 +1,6 @@
-// mean() adds its terms the way Stan Math's Eigen reduction does: in order
-// for autodiff values and for strided data views, in packets for contiguous
-// data. With these values the two orders give 0.25 and 0.5.
+// mean() adds autodiff values in order, which with these values gives 0.25,
+// and compensates the sum of other values, which gives the exact 0.5
+// (test_mean_grouping).
 data {
   vector[4] d;
   array[4] real a;
