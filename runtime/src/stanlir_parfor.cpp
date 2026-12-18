@@ -389,14 +389,18 @@ constexpr size_t kDispatchKinds = 4;
 std::atomic<int64_t> g_scoped_chunks[kChunkLayers]{};
 std::atomic<int64_t> g_dispatches[kChunkLayers][kDispatchKinds]{};
 
+// Each layer reads its developer switch once, on its own first use.
+int64_t read_chunk_switch(const char* name) {
+  const char* v = debug_env(name);
+  return v ? std::atoll(v) : 0;
+}
 int64_t switch_chunks(ChunkLayer layer) {
-  const auto read = [](const char* name) -> int64_t {
-    const char* v = debug_env(name);
-    return v ? std::atoll(v) : 0;
-  };
-  static const int64_t row = read("STANLI_ROW_CHUNKS");
-  static const int64_t loop = read("STANLI_PARFOR_CHUNKS");
-  return layer == ChunkLayer::Row ? row : loop;
+  if (layer == ChunkLayer::Row) {
+    static const int64_t row = read_chunk_switch("STANLI_ROW_CHUNKS");
+    return row;
+  }
+  static const int64_t loop = read_chunk_switch("STANLI_PARFOR_CHUNKS");
+  return loop;
 }
 }  // namespace
 
