@@ -1127,6 +1127,55 @@ void test_branch_on_compare() {
   }
 }
 
+// A compare that only the Select right after it reads: x64 compares and
+// branches on the flags. Every f64 condition, on +0 against -0, NaN on
+// either side and equal operands, selecting the compared values themselves
+// (the result may take an operand's register), other values, immediates,
+// and with eight results live at once.
+void test_select_on_compare() {
+  const Cond fconds[] = {Cond::Eq, Cond::Ne, Cond::Lt,  Cond::Le,
+                         Cond::Gt, Cond::Ge, Cond::Ord, Cond::Uno};
+  // f64 slots: 0 +0, 1 -0, 11 NaN, 7 2.5, 9 +inf.
+  const int xs[] = {0, 1, 11, 7, 7, 11, 9, 0};
+  const int ys[] = {1, 0, 7, 11, 7, 11, 9, 0};
+  for (Cond c : fconds)
+    for (int form = 0; form < 5; ++form)
+      check(std::string("select on ") + cond_name(c) + " form " +
+                std::to_string(form),
+            [&, c, form](Builder& b) {
+              std::vector<Value> held;
+              for (int pair = 0; pair < 8; ++pair) {
+                const Value x = ld(b, Type::F64, xs[pair]);
+                const Value y = ld(b, Type::F64, ys[pair]);
+                const Value k = b.cmp(c, x, y);
+                Value r;
+                switch (form) {
+                  case 0:
+                    r = b.select(k, x, y);
+                    break;
+                  case 1:
+                    r = b.select(k, ld(b, Type::F64, 6), ld(b, Type::F64, 3));
+                    break;
+                  case 2:
+                    r = b.select(k, x, b.cf64(-3.5));
+                    break;
+                  case 3:
+                    r = b.select(k, b.cf64(4.25), y);
+                    break;
+                  default:
+                    r = b.select(k, y, x);
+                    break;
+                }
+                if (form == 4)
+                  held.push_back(b.add(r, x));
+                else
+                  st(b, r, pair);
+              }
+              for (size_t i = 0; i < held.size(); ++i) st(b, held[i], (int)i);
+              b.ret();
+            });
+}
+
 // Integer operands that the emitters encode as immediates, at the edges
 // of each form's range, next to values just past them.
 void test_const_operands() {
@@ -2836,6 +2885,7 @@ int main() {
   test_trap_if();
   test_const_operands();
   test_branch_on_compare();
+  test_select_on_compare();
   test_wide_args();
   test_large_frames();
   g_fail += wasm_report("microjit unit");

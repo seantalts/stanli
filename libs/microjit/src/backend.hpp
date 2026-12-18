@@ -76,6 +76,18 @@ class Emitter {
     (void)if_true;
     (void)l;
   }
+  // Whether inst() can lower Select `sel` with the scalar Cmp `cmp` right
+  // before it, which only `sel` reads, as a compare and branches, without
+  // the Cmp's i32 result. inst() then reads fused_cmp(cmp).
+  virtual bool can_select_cmp(uint32_t sel, uint32_t cmp) const {
+    (void)sel;
+    (void)cmp;
+    return false;
+  }
+  void set_fused(const std::vector<uint8_t>* fused) { fused_ = fused; }
+  bool fused_cmp(uint32_t id) const {
+    return fused_ && id < fused_->size() && (*fused_)[id];
+  }
   // Copies bytes (4, 8, 16 or 32) between two locations of class cls.
   // Register to register moves always copy the whole register.
   virtual void move(Loc dst, Loc src, int cls, int bytes) = 0;
@@ -93,6 +105,7 @@ class Emitter {
  protected:
   Target t_;
   RegInfo ri_;
+  const std::vector<uint8_t>* fused_ = nullptr;
   const Function* fn_ = nullptr;
   const Allocation* al_ = nullptr;
 };

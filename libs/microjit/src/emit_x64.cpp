@@ -73,33 +73,57 @@ class X64Emitter final : public Emitter {
     as_.test_rr(false, r, r);
     as_.jcc(nz ? CC_NE : CC_E, l);
   }
-  // F64 Eq and Ne read two flags (ZF and PF), so they keep setcc.
   bool can_branch_cmp(uint32_t id) const override {
     const Type st = I(I(id).a).type;
-    if (st == Type::I32 || st == Type::I64) return true;
-    const Cond c = (Cond)I(id).aux;
-    return st == Type::F64 && c != Cond::Eq && c != Cond::Ne;
+    return st == Type::I32 || st == Type::I64 || st == Type::F64;
+  }
+  // The ucomisd of F64 Cmp `in`, as the Cmp lowering: a < b as b > a.
+  void f64_compare(const Inst& in) {
+    const Cond c = (Cond)in.aux;
+    const int a = F(in.a, 0), b = F(in.b, 1);
+    const bool swap = c == Cond::Lt || c == Cond::Le;
+    as_.sse(P_66, M_0F, 0x2E, swap ? b : a, -1, swap ? a : b, nullptr);
+  }
+  // After f64_compare: jumps to l when Cmp `c` is t. ucomisd sets ZF, PF
+  // and CF when unordered, so Eq is ZF and not PF, and Ne is not ZF or PF:
+  // two jumps.
+  void f64_jump(Cond c, bool t, int l) {
+    if (c == Cond::Eq || c == Cond::Ne) {
+      if ((c == Cond::Eq) == t) {
+        const int skip = as_.label();
+        as_.jcc(CC_P, skip);
+        as_.jcc(CC_E, l);
+        as_.bind(skip);
+      } else {
+        as_.jcc(CC_NE, l);
+        as_.jcc(CC_P, l);
+      }
+      return;
+    }
+    const CC cc = c == Cond::Lt || c == Cond::Gt   ? CC_A
+                  : c == Cond::Le || c == Cond::Ge ? CC_AE
+                  : c == Cond::Ord                 ? CC_NP
+                                                   : CC_P;
+    // Inverting the low bit negates the condition code.
+    as_.jcc(t ? cc : (CC)(cc ^ 1u), l);
   }
   void branch_cmp(uint32_t id, bool t, int l) override {
     const Inst& in = I(id);
-    const Type st = I(in.a).type;
-    const Cond c = (Cond)in.aux;
-    CC cc;
-    if (st == Type::F64) {
-      // As the Cmp lowering: ucomisd, with a < b as b > a.
-      const int a = F(in.a, 0), b = F(in.b, 1);
-      const bool swap = c == Cond::Lt || c == Cond::Le;
-      as_.sse(P_66, M_0F, 0x2E, swap ? b : a, -1, swap ? a : b, nullptr);
-      cc = c == Cond::Lt || c == Cond::Gt   ? CC_A
-           : c == Cond::Le || c == Cond::Ge ? CC_AE
-           : c == Cond::Ord                 ? CC_NP
-                                            : CC_P;
-    } else {
-      int_cmp(in);
-      cc = int_cc(c);
+    if (I(in.a).type == Type::F64) {
+      f64_compare(in);
+      f64_jump((Cond)in.aux, t, l);
+      return;
     }
-    // Inverting the low bit negates the condition code.
+    int_cmp(in);
+    const CC cc = int_cc((Cond)in.aux);
     as_.jcc(t ? cc : (CC)(cc ^ 1u), l);
+  }
+  // A scalar F64 Select of an F64 Cmp: the compare, then the branch that
+  // the Select makes anyway, on the flags. Moves and loads leave the flags
+  // as they are, and the compare reads its operands before the Select
+  // writes its result.
+  bool can_select_cmp(uint32_t sel, uint32_t cmp) const override {
+    return I(sel).type == Type::F64 && I(I(cmp).a).type == Type::F64;
   }
   void call(const void* f) override {
     // The callee may use legacy SSE encodings: clear the upper halves.
@@ -742,6 +766,23 @@ void X64Emitter::inst(uint32_t id) {
       return W(id, d);
     }
     case Op::Select: {
+      if (fused_cmp(in.a)) {
+        const Inst& ci = I(in.a);
+        f64_compare(ci);
+        const Cond c = (Cond)ci.aux;
+        const int a = F(in.b, 1), b = F(in.c, 2), d = D(id, 1);
+        const int skip = as_.label();
+        if (d == a) {
+          f64_jump(c, true, skip);
+          as_.movapd(d, b, wide_);
+        } else {
+          if (d != b) as_.movapd(d, b, wide_);
+          f64_jump(c, false, skip);
+          as_.movapd(d, a, wide_);
+        }
+        as_.bind(skip);
+        return W(id, d);
+      }
       const int cnd = G(in.a, 0);
       if (t == Type::I32 || t == Type::I64) {
         const int a = G(in.b, 1), b = G(in.c, 2), d = D(id, 0);
