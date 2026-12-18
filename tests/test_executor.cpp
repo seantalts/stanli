@@ -47,7 +47,7 @@ int main() {
   const int ea = g.add_slot(1, false);
   const int lp = g.add_slot(1, false);
   g.add_op(OP_EXPV, {a}, ea);
-  g.add_op(OP_ADD_N, {ea, b}, lp);
+  g.add_op(OPLIST_ADD, {ea, b}, lp);
   g.result_slot = lp;
 
   OpListRunner ex(std::move(g));
@@ -111,7 +111,7 @@ int main() {
     const int sd = sparse.add_slot(INT64_C(1) << 20, false);
     const int sp = sparse.add_slot(1, false);
     const int slp = sparse.add_slot(1, false);
-    sparse.add_op(OP_INDEX, {sd}, sp, {17});
+    sparse.add_op(OPLIST_INDEX, {sd}, sp, {17});
     sparse.add_op(OP_MUL, {sx, sp}, slp);
     sparse.result_slot = slp;
     OpListRunner sparse_ex(std::move(sparse));
@@ -134,7 +134,7 @@ int main() {
     OpList source;
     const int source_param = source.add_slot(3, true);
     const int source_result = source.add_slot(1, false);
-    source.add_op(OP_INDEX, {source_param}, source_result, {1});
+    source.add_op(OPLIST_INDEX, {source_param}, source_result, {1});
     source.result_slot = source_result;
     Executor source_ex(lower_oplist(source, {}));
     source_ex.params_data()[0] = 2.0;
@@ -171,7 +171,7 @@ int main() {
     stanli::testutil::add_density(density, OP_NORMAL_LPDF,
                                   {vector_y, mu, sigma}, vector_lp);
     density.ops.back().variant = 0x06;
-    density.add_op(OP_ADD_N, {shifted_lp, vector_lp}, total_lp);
+    density.add_op(OPLIST_ADD, {shifted_lp, vector_lp}, total_lp);
     density.result_slot = total_lp;
     std::vector<std::vector<double>> data(density.slots.size());
     data[(size_t)scalar_y] = {2.0};

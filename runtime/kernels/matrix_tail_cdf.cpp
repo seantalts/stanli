@@ -42,7 +42,7 @@ namespace {
 // builds its result through stan-math's partials propagator, so neither
 // can be handed an rvar. See STANLI_TAIL_CDF_LIST in optable.hpp.
 
-// finish_tail_density's shape, over arguments that are variants: one
+// Evaluates a compact density over arguments that are variants: one
 // visit picks the scalar-or-vector instantiation, a second scatters each
 // argument's adjoints back through the overload its own alternative
 // selects.

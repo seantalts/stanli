@@ -215,9 +215,7 @@ void register_matrix_kernels() {
   // multinomial, multinomial_logit, dirichlet_multinomial and dirichlet have
   // no kernel:
   // the MIR lowering inlines them from runtime/stdlib (stdlib_mir.hpp) before
-  // it would emit one, and so does the interpreter. OP_MULTINOMIAL_SOFTMAX_LPMF
-  // has no producer left. The opcodes stay so that later ones keep their
-  // numbers.
+  // it would emit one, and so does the interpreter.
 
   register_kernel(OP_DIAG_MATRIX, Kernel{diag_fwd, diag_bwd, nullptr, nullptr,
                                          backward_reads_none});

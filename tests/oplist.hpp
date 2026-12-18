@@ -62,6 +62,19 @@ struct OpListOp {
   uint8_t unit_seed = 0;
 };
 
+// Test-only ops that lower_oplist builds from StanLIR ops instead of a
+// kernel call. Their numbers lie above every Opcode.
+// A scalar: the sum of the scalar inputs, added in input order.
+constexpr uint16_t OPLIST_ADD = 0xF000;
+// A scalar: in[0][idata[0]], 0-based.
+constexpr uint16_t OPLIST_INDEX = 0xF001;
+// A copy of in[0] with element idata[0] (0-based) set to the scalar in[1].
+constexpr uint16_t OPLIST_SET_INDEX = 0xF002;
+// in[0] followed by in[1].
+constexpr uint16_t OPLIST_CONCAT = 0xF003;
+static_assert((uint16_t)OP_COUNT_ < OPLIST_ADD,
+              "OpList's own ops collide with Opcode");
+
 // The KernelShape of `op`, reading input and output lengths from `slots`.
 inline KernelShape op_shape(const OpListOp& op, const OpListSlot* slots) {
   KernelShape shape;
@@ -231,6 +244,39 @@ inline ModelProgram lower_oplist(const OpList& g,
         mask |= (uint8_t)(1u << j);
         any = true;
       }
+    }
+    if (op.opcode >= OPLIST_ADD) {
+      const int64_t out_len = g.slots[(size_t)op.out].len;
+      ir::ValueId y{ir::kNone};
+      switch (op.opcode) {
+        case OPLIST_ADD:
+          y = b.copy(ins.at(0));
+          for (size_t j = 1; j < ins.size(); ++j)
+            y = b.binary(ir::BinaryOp::Add, y, ins[j]);
+          break;
+        case OPLIST_INDEX:
+          y = m->type(ins.at(0)).rank == 0
+                  ? b.copy(ins[0])
+                  : b.extract(ins[0], {b.constant_i32(op.idata[0])});
+          break;
+        case OPLIST_SET_INDEX:
+          y = b.insert(ins.at(0), {b.constant_i32(op.idata[0])},
+                       m->type(ins.at(1)).rank == 0
+                           ? ins[1]
+                           : b.reshape(ins[1], ir::Type::scalar()));
+          break;
+        case OPLIST_CONCAT:
+          y = b.concat({ins.at(0), ins.at(1)});
+          break;
+        default:
+          throw std::logic_error("oplist: unknown native op " +
+                                 std::to_string(op.opcode));
+      }
+      if (m->type(y).rank != 0 && out_len == 1)
+        y = b.reshape(y, ir::Type::scalar());
+      value[(size_t)op.out] = y;
+      active[(size_t)op.out] = any;
+      continue;
     }
     std::vector<int32_t> idata(op.idata, op.idata + op.n_idata);
     std::shared_ptr<const void> udata;
@@ -434,7 +480,7 @@ inline void reduce_into_result(OpList& g, const std::vector<int>& terms) {
   int acc = terms[0];
   for (size_t k = 1; k < terms.size(); ++k) {
     const int s = g.add_slot(1, false);
-    g.add_op(OP_ADD_N, {acc, terms[k]}, s);
+    g.add_op(OPLIST_ADD, {acc, terms[k]}, s);
     acc = s;
   }
   g.result_slot = acc;
@@ -535,7 +581,7 @@ inline RunResult run_op_sum(uint16_t opcode, int64_t out_len,
   }
   g.ops.push_back(op);
   if (out_len == 1) {
-    g.add_op(OP_ADD_N, {out}, lp);
+    g.add_op(OPLIST_ADD, {out}, lp);
   } else {
     g.add_op(OP_SUM_VEC, {out}, lp);
   }

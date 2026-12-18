@@ -607,7 +607,7 @@ static void test_categorical_existing_adjoint() {
   g.ops[(size_t)cat_op].variant =
       kCategoricalLogit | kCategoricalScalarOutcome | kCategoricalArgAutodiff;
   const int beta0 = g.add_slot(1, false);
-  g.add_op(OP_INDEX, {beta}, beta0, {0});
+  g.add_op(OPLIST_INDEX, {beta}, beta0, {0});
   const int scale = g.add_slot(1, false);
   const int linear = g.add_slot(1, false);
   g.add_op(OP_MUL, {beta0, scale}, linear);
@@ -653,7 +653,7 @@ static void test_categorical_native_scalar() {
   const int scaled_cat = g.add_slot(1, false);
   g.add_op(OP_MUL, {cat, cat_scale}, scaled_cat);
   const int selected = g.add_slot(1, false);
-  g.add_op(OP_INDEX, {theta}, selected, {1});
+  g.add_op(OPLIST_INDEX, {theta}, selected, {1});
   const int linear_scale = g.add_slot(1, false);
   const int linear = g.add_slot(1, false);
   g.add_op(OP_MUL, {selected, linear_scale}, linear);

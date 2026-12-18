@@ -115,20 +115,6 @@ using TailArg = std::variant<stan::math::var, VarV>;
   if (ctx.in_adj[k].data) ctx.in_adj[k].data[0] += x.adj();
 }
 
-// Complete a compact density and return all argument adjoints in slot order.
-template <bool Grad, typename... Args>
-[[gnu::always_inline]] inline double finish_tail_density(
-    KernelCtx& ctx, const stan::math::var& density, const Args&... args) {
-  const double value = density.val();
-  if constexpr (Grad) {
-    stan::math::var seeded = density * ctx.out_adj;
-    stan::math::grad(seeded.vi_);
-    int slot = 0;
-    (tail_scatter(ctx, slot++, args), ...);
-  }
-  return value;
-}
-
 [[maybe_unused]] double* tail_stash(double* s, const VarM& M) {
   for (int64_t i = 0; i < M.size(); ++i) *s++ = M.data()[i].adj();
   return s;
@@ -145,7 +131,7 @@ template <bool Grad, typename... Args>
 // ---- one tape per gradient under a unit seed ------------------------------
 // The densities that reduce through var arithmetic evaluate on a nested var
 // tape in the forward, drop it, and build it again in the backward to grad
-// `density * out_adj` (finish_tail_density). When preparation proved that
+// `density * out_adj`. When preparation proved that
 // the output's adjoint is the sweep's seed (KernelSite::unit_seed), the forward
 // also grads its own tape with a seed of 1 and keeps every argument's adjoint.
 // The backward adds those adjoints only when out_adj is exactly 1, and
@@ -216,7 +202,7 @@ bool unit_seed_bwd(KernelCtx& ctx) {
   return true;
 }
 
-// finish_tail_density split across the sweeps: one tape per gradient, gradded
+// A compact density split across the sweeps: one tape per gradient, gradded
 // in the FORWARD with a seed of 1, contracted in the backward. That is only
 // bitwise for a density whose reverse sweep multiplies the output adjoint in
 // once per operand -- the partials_propagator family. Densities that reduce

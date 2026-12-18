@@ -158,7 +158,7 @@ static void check_lu_case(const LuCaseTruth& t, double lp, const double* grad,
   }
 }
 
-// OpList: lp = sum(constrained) + jac, via OP_SUM_VEC then OP_ADD_N.
+// OpList: lp = sum(constrained) + jac, via OP_SUM_VEC then OPLIST_ADD.
 static void run_case(const std::string& tag, uint16_t opcode, int n,
                      const double* x0, double lb, double ub) {
   using namespace stanli;
@@ -184,7 +184,7 @@ static void run_case(const std::string& tag, uint16_t opcode, int n,
     g.ops.push_back(op);
   }
   g.add_op(OP_SUM_VEC, {con}, s);
-  g.add_op(OP_ADD_N, {s, jac}, lp);
+  g.add_op(OPLIST_ADD, {s, jac}, lp);
   g.result_slot = lp;
 
   OpListRunner ex(std::move(g));
@@ -265,9 +265,9 @@ static void run_bound_case(const std::string& tag, uint16_t opcode, int n,
   // Without the jacobian the sum IS the result, which is what leaving the
   // op's second output unrooted comes to in a lowered model.
   if (jacobian)
-    g.add_op(OP_ADD_N, {s, jac}, lp);
+    g.add_op(OPLIST_ADD, {s, jac}, lp);
   else
-    g.add_op(OP_ADD_N, {s}, lp);
+    g.add_op(OPLIST_ADD, {s}, lp);
   g.result_slot = lp;
 
   OpListRunner ex(std::move(g));
@@ -353,13 +353,13 @@ static void run_mixed_lu_case(const std::string& tag, int n, const double* x0,
   g.add_op(OP_SUM_VEC, {con}, s);
   const int shared = nlb == 1 ? lb : ub;
   if (jacobian && reuse_shared)
-    g.add_op(OP_ADD_N, {s, jac, shared}, lp);
+    g.add_op(OPLIST_ADD, {s, jac, shared}, lp);
   else if (jacobian)
-    g.add_op(OP_ADD_N, {s, jac}, lp);
+    g.add_op(OPLIST_ADD, {s, jac}, lp);
   else if (reuse_shared)
-    g.add_op(OP_ADD_N, {s, shared}, lp);
+    g.add_op(OPLIST_ADD, {s, shared}, lp);
   else
-    g.add_op(OP_ADD_N, {s}, lp);
+    g.add_op(OPLIST_ADD, {s}, lp);
   g.result_slot = lp;
 
   OpListRunner ex(std::move(g));

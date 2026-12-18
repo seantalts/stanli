@@ -256,7 +256,7 @@ int main() {
     op.n_idata = 4;
     g.ops.push_back(op);
     g.add_op(OP_SUM_VEC, {output}, sum);
-    g.add_op(OP_ADD_N, {sum, jac}, lp);
+    g.add_op(OPLIST_ADD, {sum, jac}, lp);
     g.result_slot = lp;
     OpListRunner ex(std::move(g));
     for (int i = 0; i < nb * raw; ++i)

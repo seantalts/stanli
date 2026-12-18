@@ -325,7 +325,7 @@ Built build_fused(const Case& c, const Values& v) {
     }
   } else {
     // The two longest roles stay direct; the rest go into one input that a
-    // chain of OP_CONCAT2 packs.
+    // chain of OPLIST_CONCAT packs.
     std::vector<int> by_len = present;
     std::stable_sort(by_len.begin(), by_len.end(), [&](int x, int y) {
       return slot_len(role_slot[x]) > slot_len(role_slot[y]);
@@ -348,7 +348,7 @@ Built build_fused(const Case& c, const Values& v) {
       } else {
         const int out =
             g.add_slot(slot_len(packed) + slot_len(role_slot[r]), false);
-        g.add_op(OP_CONCAT2, {packed, role_slot[r]}, out);
+        g.add_op(OPLIST_CONCAT, {packed, role_slot[r]}, out);
         packed = out;
       }
       at += slot_len(role_slot[r]);

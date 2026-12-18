@@ -8758,9 +8758,9 @@ int main() {
           found_exact = true;
           exact_value = m.out(op);
         }
-        found_decomposition = found_decomposition || opcode == OP_INDEX ||
-                              opcode == OP_GATHER || opcode == OP_LOGV ||
-                              opcode == OP_LOG_SOFTMAX || opcode == OP_SUM_VEC;
+        found_decomposition = found_decomposition || opcode == OP_GATHER ||
+                              opcode == OP_LOGV || opcode == OP_LOG_SOFTMAX ||
+                              opcode == OP_SUM_VEC;
       }
       bool exact_value_used = false;
       for (const ir::Op& op : ops)
