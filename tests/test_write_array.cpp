@@ -1220,10 +1220,11 @@ void test_constant_folded_gq_column() {
   }
 }
 
-// mean() groups its sum the way Stan Math's Eigen reduction does, so the
-// result does not depend on where the slot sits. CmdStan gives lp 51.75 and
-// these generated quantities at this data: a strided row adds in order
-// (0.25), contiguous data in packets (0.5), and an autodiff value in order.
+// mean() adds its terms in order for data and autodiff values alike, so the
+// result does not depend on where the slot sits. With these cancelling
+// values that gives lp 27.75 and the generated quantities below. CmdStan
+// adds contiguous data in Eigen's packets: it gives lp 51.75, and 0.5 for
+// every generated quantity except m_row.
 void test_mean_grouping() {
   using namespace stanli;
   DataMap data = DataMap::from_json_file("tests/fixtures/mean_grouping.json");
@@ -1238,12 +1239,12 @@ void test_mean_grouping() {
   pex.params_data()[0] = 0.1;
   double grad = 1.0;
   const double lp = pex.gradient(&grad);
-  if (lp != 51.75 || grad != 0.0) {
+  if (lp != 27.75 || grad != 0.0) {
     ++failures;
     std::printf("FAIL mean_grouping lp %.17g grad %.17g\n", lp, grad);
   }
   const std::vector<double> row = wa_row(cm, {0.1}, 1);
-  const std::vector<double> want{0.5, 0.5, 0.5, 0.25, 0.5};
+  const std::vector<double> want{0.25, 0.25, 0.25, 0.25, 0.0};
   if (row.size() != 18) {
     ++failures;
     std::printf("FAIL mean_grouping row: got %zu values\n", row.size());
@@ -1252,7 +1253,7 @@ void test_mean_grouping() {
   for (size_t k = 0; k < want.size(); ++k)
     if (row[13 + k] != want[k]) {
       ++failures;
-      std::printf("FAIL mean_grouping gq %zu: %.17g, CmdStan %.17g\n", k,
+      std::printf("FAIL mean_grouping gq %zu: %.17g, want %.17g\n", k,
                   row[13 + k], want[k]);
     }
 }
@@ -2040,6 +2041,27 @@ static bool same_reduction_value(double got, double want) {
   return reduction_bits(got) == reduction_bits(want);
 }
 
+// stanli's prod multiplies in ascending order.
+static double prod_in_order(const double* x, size_t n) {
+  double product = 1.0;
+  for (size_t i = 0; i < n; ++i) product *= x[i];
+  return product;
+}
+static double prod_in_order(const Eigen::VectorXd& x) {
+  return prod_in_order(x.data(), static_cast<size_t>(x.size()));
+}
+
+// stanli's max and min scan in order with strict comparisons and keep the
+// first extremum, so a NaN counts only as the first value.
+static double fold_extremum(const double* x, size_t n, bool maximum) {
+  double r =
+      n == 0 ? (maximum ? -1.0 : 1.0) * std::numeric_limits<double>::infinity()
+             : x[0];
+  for (size_t i = 0; i < n; ++i)
+    if (maximum ? r < x[i] : x[i] < r) r = x[i];
+  return r;
+}
+
 static stanli::DataMap reduction_data() {
   stanli::DataMap data;
   data.set_real_array("d", {0.5, -2.0, 4.0});
@@ -2056,7 +2078,7 @@ static std::vector<double> reduction_direct_row(double pad,
                                                 bool poisson = false) {
   Eigen::VectorXd xv(static_cast<Eigen::Index>(x.size()));
   std::copy(x.begin(), x.end(), xv.data());
-  const double pr = stan::math::prod(xv);
+  const double pr = prod_in_order(xv);
   auto& g = rng.gen();
   const int z2 = poisson ? stan::math::poisson_log_rng(pr, g)
                          : stan::math::bernoulli_rng(pr, g);
@@ -2082,27 +2104,21 @@ void test_layout_materialization_boundaries() {
   CompiledModel cm = compile_model(text, data);
   if (!compiled_completely(cm, "layout materialization fixture")) return;
 
-  // The groupings that the program's products and minimum take: Eigen's
-  // packets (OP_PROD_VEC variant 0), packets at phase 1 (variant 4), and an
-  // in-order minimum.
-  int packet_products = 0, phased_products = 0;
+  // Every product multiplies in ascending order (OP_PROD_VEC variant 0),
+  // and the minimum is an in-order Reduce.
+  int products = 0;
   for (const ir::KernelSite* site :
-       testutil::direct_sites(cm.write_array->program)) {
-    if (site->opcode != OP_PROD_VEC) continue;
-    packet_products += site->variant == 0;
-    phased_products +=
-        site->variant == 4 && site->idata == std::vector<int32_t>{1};
-  }
+       testutil::direct_sites(cm.write_array->program))
+    products += site->opcode == OP_PROD_VEC && site->variant == 0 &&
+                site->idata.empty();
   const int scalar_extrema = testutil::count_direct_reductions(
       cm.write_array->program, ir::ReduceOp::Min, (int)SumGrouping::InOrder);
   // CSE merges the three identical prod(x[idx]) calls (initialized, assigned,
-  // returned) into one OP_PROD_VEC variant 0 alongside prod(av[2]), leaving 2
-  // packet products, 1 phased product (av[2, 2:5]), and 1 in-order minimum.
-  if (packet_products != 2 || phased_products != 1 || scalar_extrema != 1) {
+  // returned) into one product, beside prod(av[2]) and prod(av[2, 2:5]).
+  if (products != 3 || scalar_extrema != 1) {
     ++failures;
-    std::printf(
-        "FAIL materialization variants: packet=%d phased=%d scalar_min=%d\n",
-        packet_products, phased_products, scalar_extrema);
+    std::printf("FAIL materialization variants: prod=%d scalar_min=%d\n",
+                products, scalar_extrema);
   }
 
   const std::vector<double> x = {1e200, 1e200, 1e-200, 1e-200, 3.0};
@@ -2132,15 +2148,16 @@ void test_layout_materialization_boundaries() {
 
   Eigen::VectorXd owned(5);
   std::copy(x.begin(), x.end(), owned.data());
-  const double owned_product = stan::math::prod(owned);
-  const double tail_product = stan::math::prod(owned.segment(1, 4));
+  const double owned_product = prod_in_order(owned);
+  const double tail_product = prod_in_order(owned.data() + 1, 4);
   const std::map<std::string, double> want = {
       {"initialized_prod", owned_product},
       {"assigned_prod", owned_product},
       {"returned_prod", owned_product},
       {"inner_prod", owned_product},
       {"inner_tail_prod", tail_product},
-      {"exp_gather_min", stan::math::min(stan::math::exp(owned))},
+      {"exp_gather_min",
+       fold_extremum(Eigen::VectorXd(stan::math::exp(owned)).data(), 5, false)},
   };
   for (const auto& expected : want) {
     const auto actual = got.find(expected.first);
@@ -2199,19 +2216,17 @@ void test_main_index_layout_metadata() {
   CompiledModel cm = compile_model(text, data);
   if (!compiled_completely(cm, "main index layout fixture")) return;
 
-  int phased_products = 0;
+  int products = 0;
   for (const ir::KernelSite* site :
        testutil::direct_sites(cm.write_array->program))
-    phased_products += site->opcode == OP_PROD_VEC && site->variant == 4 &&
-                       site->idata == std::vector<int32_t>{1};
-  const int packet_extrema = testutil::count_direct_reductions(
-      cm.write_array->program, ir::ReduceOp::Min, (int)SumGrouping::Packet);
-  if (phased_products != 1 || packet_extrema != 1) {
+    products += site->opcode == OP_PROD_VEC && site->variant == 0 &&
+                site->idata.empty();
+  const int extrema = testutil::count_direct_reductions(
+      cm.write_array->program, ir::ReduceOp::Min, (int)SumGrouping::InOrder);
+  if (products != 1 || extrema != 1) {
     ++failures;
-    std::printf(
-        "FAIL main index layout variants: phased_prod=%d "
-        "packet_min=%d\n",
-        phased_products, packet_extrema);
+    std::printf("FAIL main index layout variants: prod=%d min=%d\n", products,
+                extrema);
   }
 
   Executor wa_ex(std::move(cm.write_array->program));
@@ -2240,7 +2255,7 @@ void test_main_index_layout_metadata() {
   Eigen::VectorXd nested_range(4);
   std::copy(params.begin() + 11, params.begin() + 15, nested_range.data());
   const std::map<std::string, double> want = {
-      {"nested_range_prod", stan::math::prod(nested_range)},
+      {"nested_range_prod", prod_in_order(nested_range)},
       {"matrix_cell_min", std::min({params[20], params[24], params[28]})},
   };
   for (const auto& expected : want) {
@@ -2253,10 +2268,9 @@ void test_main_index_layout_metadata() {
   }
 }
 
-// min over a matrix transpose groups its comparisons as Eigen's transposed
-// traversal does. The program does not reproduce that grouping, so it must not
-// compile the call with some other grouping: either the model is refused, or
-// the value matches Stan Math bit for bit.
+// min over a matrix transpose scans the transpose's elements in column-major
+// order, as min over any other matrix does; a NaN that is not first is
+// passed over.
 void test_matrix_transpose_extrema() {
   using namespace stanli;
   const std::string text =
@@ -2266,24 +2280,10 @@ void test_matrix_transpose_extrema() {
                                       nan, -0.0, 0.0, -4.0, 9.0};
   Eigen::Matrix<double, 5, 2> matrix;
   std::copy(values.begin(), values.end(), matrix.data());
-  const double want = stan::math::min(matrix.transpose());
+  const Eigen::Matrix<double, 2, 5> transposed = matrix.transpose();
+  const double want = fold_extremum(transposed.data(), 10, false);
 
-  CompiledModel cm;
-  try {
-    cm = compile_model(text, DataMap());
-  } catch (const CompileError& e) {
-    if (std::string(e.what()).find("grouping is not native") ==
-        std::string::npos) {
-      ++failures;
-      std::printf("FAIL matrix transpose extrema refused: %s\n", e.what());
-    }
-    return;
-  }
-  // A refused write_array keeps the model and names why.
-  if (cm.write_array && cm.write_array->truncated &&
-      cm.write_array->truncated->find("grouping is not native") !=
-          std::string::npos)
-    return;
+  CompiledModel cm = compile_model(text, DataMap());
   if (!compiled_completely(cm, "matrix transpose extrema")) return;
   const std::vector<double> row = wa_row(cm, values, 1234);
   const std::vector<std::string> names =
@@ -2347,20 +2347,12 @@ void test_compiled_gq_extrema() {
     wa_ex.run_forward_only();
     std::vector<double> wa_row = read_row(cm.write_array->columns, wa_ex);
 
-    // Stan Math reduces owned, aligned Eigen vectors.
-    const auto vec = [](const std::vector<double>& v) {
-      Eigen::VectorXd out(static_cast<Eigen::Index>(v.size()));
-      std::copy(v.begin(), v.end(), out.data());
-      return out;
-    };
-    const Eigen::VectorXd ex = vec(x), ed = vec(x);
-    const Eigen::RowVectorXd er = vec(xr).transpose();
     std::vector<double> want_row = x;
     want_row.insert(want_row.end(), xr.begin(), xr.end());
-    for (double v :
-         {stan::math::min(ex), stan::math::max(ex), stan::math::min(er),
-          stan::math::max(er), stan::math::min(ed), stan::math::max(ed)})
-      want_row.push_back(v);
+    for (const std::vector<double>* v :
+         std::initializer_list<const std::vector<double>*>{&x, &xr, &x})
+      for (const bool maximum : {false, true})
+        want_row.push_back(fold_extremum(v->data(), v->size(), maximum));
     if (wa_row.size() != want_row.size()) {
       ++failures;
       std::printf("FAIL extrema fixture row width case %zu\n", c);
@@ -2732,32 +2724,26 @@ void test_gq_reduction_lowering_guards() {
   const std::string base = slurp("tests/fixtures/gq_reductions.mir");
 
   // Generated optimized MIR for the exact corpus surface:
-  // prod(rep_vector(1,T) - Transpose__(Indexed(Var p,i))).  Its matrix-row
-  // operand deliberately selects the scalar product variant.
+  // prod(rep_vector(1,T) - Transpose__(Indexed(Var p,i))). Every product
+  // multiplies in ascending order.
   const std::string udf_fixture = slurp("tests/fixtures/gq_prod_udf.mir");
   {
     DataMap no_data;
     CompiledModel surface = compile_model(udf_fixture, no_data);
-    int products = 0, packet_products = 0, scalar_products = 0;
+    int products = 0, in_order = 0;
     if (surface.write_array)
       for (const ir::KernelSite* site :
            testutil::direct_sites(surface.write_array->program)) {
         if (site->opcode != OP_PROD_VEC) continue;
         ++products;
-        packet_products += site->variant == 0;
-        scalar_products += site->variant == 1;
+        in_order += site->variant == 0;
       }
-    if (!surface.write_array || products != 3 || packet_products != 2 ||
-        scalar_products != 1) {
+    if (!surface.write_array || products != 3 || in_order != 3) {
       ++failures;
-      std::printf(
-          "FAIL exact product surfaces did not select packet/scalar "
-          "variants\n");
+      std::printf("FAIL exact product surfaces: %d products, %d in order\n",
+                  products, in_order);
     } else {
-      // Execute all three admitted syntactic surfaces against Stan Math as
-      // CmdStan calls it. In particular, `prod(1 - x')` must be classified
-      // Packet rather than silently emitted as variant 0 from a Legacy
-      // classifier result.
+      // Execute all three admitted syntactic surfaces.
       const std::vector<double> x = {0.5, -0.25, 2.0, -1.0,
                                      std::nextafter(1.0, 0.0)};
       const std::vector<double> p = {0.25, 0.11, 0.25, 0.37, 0.25,
@@ -2770,11 +2756,11 @@ void test_gq_reduction_lowering_guards() {
       Eigen::MatrixXd pm(2, 5);
       std::copy(p.begin(), p.end(), pm.data());
       std::vector<double> want = q;
-      want.push_back(stan::math::prod(xv));
-      want.push_back(stan::math::prod(
-          stan::math::subtract(1.0, stan::math::transpose(xv))));
-      want.push_back(stan::math::prod(stan::math::subtract(
-          stan::math::rep_vector(1.0, 5), stan::math::transpose(pm.row(1)))));
+      want.push_back(prod_in_order(xv));
+      want.push_back(prod_in_order(Eigen::VectorXd(
+          stan::math::subtract(1.0, stan::math::transpose(xv)).transpose())));
+      want.push_back(prod_in_order(Eigen::VectorXd(stan::math::subtract(
+          stan::math::rep_vector(1.0, 5), stan::math::transpose(pm.row(1))))));
       if (wa_row_values.size() != want.size()) {
         ++failures;
         std::printf("FAIL exact product surface row widths differ\n");
@@ -2783,7 +2769,7 @@ void test_gq_reduction_lowering_guards() {
           if (reduction_bits(wa_row_values[i]) != reduction_bits(want[i])) {
             ++failures;
             std::printf(
-                "FAIL exact product surface compiled/Stan Math bits at %zu\n",
+                "FAIL exact product surface compiled/in-order bits at %zu\n",
                 i);
             break;
           }

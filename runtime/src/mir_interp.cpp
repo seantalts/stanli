@@ -7,10 +7,10 @@
 #include <stanli/container_shape.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/execution_report.hpp>
-#include <stanli/extrema_grouping.hpp>
 #include <stanli/function_registry.hpp>
 #include <stanli/int_arith.hpp>
 #include <stanli/kernel_call.hpp>
+#include <stanli/pairwise_sum.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stdlib_mir.hpp>
 #include <stanli/structured_check.hpp>
@@ -83,22 +83,6 @@ namespace stanli {
 namespace {
 
 inline double val(double x) { return x; }
-
-std::optional<std::pair<SumGrouping, int64_t>> eigen_sum_grouping(
-    const mir::Expr& operand) {
-  if (!mir::eigen_leaf(operand) || operand.unsized.depth != 0)
-    return std::nullopt;
-  ExpressionLayout layout = mir::source_expression_layout(operand);
-  const mir::Expr* base = &operand;
-  if (base->kind == mir::Expr::Indexed && !base->args.empty() &&
-      base->args[0].unsized.depth > 0)
-    base = &base->args[0];
-  CallableTransformSpec transform;
-  if (base->kind == mir::Expr::FunApp &&
-      callable_transform(base->name, &transform))
-    layout = ExpressionLayout::direct();
-  return sum_grouping(layout);
-}
 
 template <typename P, typename L>
 Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic> gp_family_cov(
@@ -228,15 +212,6 @@ void unchecked_unit_vector(const TransformCall& tr, double* reg) {
 }
 
 }  // namespace
-
-ExpressionLayout new_std_vector_layout(int64_t n) {
-  using Packet = typename Eigen::internal::packet_traits<double>::type;
-  constexpr int64_t packet_size = Eigen::internal::packet_traits<double>::size;
-  if (alignof(Packet) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__)
-    return ExpressionLayout::direct();
-  if (n < packet_size) return ExpressionLayout::scalar();
-  return ExpressionLayout::unknown();
-}
 
 MirInterp::MirInterp(const std::map<std::string, const mir::FunDef*>& funs,
                      std::string where, MirHooks hooks)
@@ -1094,7 +1069,6 @@ MirInterp::Value MirInterp::stdlib_density_eval(
   // Build one sub-interpreter and rebind its environment per element so
   // hooks_ (four std::functions) are copied once per density call.
   MirInterp sub(*d.funs, where_, hooks_);
-  sub.native_extrema_ = native_extrema_;
   sub.udf_depth_ = udf_depth_ + 1;
   sub.propto_ctx_ = false;
   sub.refuse_propto_ = refuse_propto_;
@@ -1246,7 +1220,6 @@ std::optional<MirInterp::Value> MirInterp::stdlib_call(const mir::Expr& e) {
   }
   // The stdlib's functions call each other, not the model's.
   MirInterp sub(stdlib_functions(e.name), where_, hooks_);
-  sub.native_extrema_ = native_extrema_;
   sub.udf_depth_ = udf_depth_ + 1;
   sub.propto_ctx_ = propto(e);
   sub.refuse_propto_ = refuse_propto_;
@@ -2115,7 +2088,6 @@ MirInterp MirInterp::function_scope(bool propto) {
   MirHooks sub_hooks = hooks_;
   sub_hooks.on_var_read = nullptr;
   MirInterp sub(funs_, where_, std::move(sub_hooks));
-  sub.native_extrema_ = native_extrema_;
   sub.target_sink_ = target_sink_;
   sub.jacobian_sink_ = jacobian_sink_;
   sub.magnitude_sink_ = magnitude_sink_;
@@ -3134,31 +3106,17 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
       r.r = {static_cast<double>(total)};
       return r;
     }
-    const auto grouping = eigen_sum_grouping(e.args[0]);
-    if (grouping && grouping->first != SumGrouping::InOrder) {
-      r.r = {sum_grouped(a.r.data(), (int64_t)a.r.size(), grouping->first,
-                         grouping->second)};
-      return r;
-    }
     const BuiltinSpec* reduction = reduction_builtin_spec(e.name, 1);
     if (reduction == nullptr) fail("sum: missing reduction descriptor", e.raw);
     std::vector<Value> values;
     values.push_back(std::move(a));
     return builtin_kernel_eval(e, *reduction, std::move(values));
   }
-  // mean is the grouped sum over n, as Eigen's mean() computes it for the
-  // container Stan Math receives: in order for autodiff values, and for
-  // data the grouping of the Eigen view or, for a std::vector, packets.
+  // mean is the sum over n, the sum as OP_MEAN adds it.
   if (e.name == "mean" && e.args.size() == 1) {
     Value a = eval(e.args[0]);
     stan::math::check_nonzero_size("mean", "m", a.r);
-    const auto grouping =
-        autodiff(e.args[0])
-            ? std::pair<SumGrouping, int64_t>{SumGrouping::InOrder, 0}
-            : eigen_sum_grouping(e.args[0]).value_or(
-                  std::pair<SumGrouping, int64_t>{SumGrouping::Packet, 0});
-    r.r = {sum_grouped(a.r.data(), (int64_t)a.r.size(), grouping.first,
-                       grouping.second) /
+    r.r = {sum_grouped(a.r.data(), (int64_t)a.r.size(), SumGrouping::InOrder) /
            static_cast<double>(a.r.size())};
     return r;
   }
@@ -3241,44 +3199,12 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
       }
     return r;
   }
+  // prod multiplies in ascending order, as OP_PROD_VEC does.
   if (e.name == "prod") {
     Value a = eval(e.args[0]);
-    if (a.r.empty()) {
-      r.r = {1.0};
-      return r;
-    }
-    const bool eigen_container =
-        e.args[0].unsized.depth == 0 &&
-        (e.args[0].unsized.leaf == mir::UnsizedLeaf::Vector ||
-         e.args[0].unsized.leaf == mir::UnsizedLeaf::RowVector);
-    const ExpressionLayout layout =
-        udf_depth_ == 0 ? mir::source_expression_layout(e.args[0])
-                        : ExpressionLayout::unknown();
-    if (!eigen_container || !layout.known()) {
-      double product = 1.0;
-      for (const double& value : a.r) product *= value;
-      r.r = {product};
-      return r;
-    }
-    if (layout.kind == ExpressionLayout::Kind::Scalar) {
-      double product = a.r[0];
-      for (size_t i = 1; i < a.r.size(); ++i) product *= a.r[i];
-      r.r = {product};
-      return r;
-    }
-    if (layout.kind == ExpressionLayout::Kind::Direct &&
-        layout.element_offset != 0) {
-      r.r = {prod_phased(a.r.data(), static_cast<int64_t>(a.r.size()),
-                         layout.element_offset)};
-      return r;
-    }
-    // Match the address-independent packet grouping used by the compiled
-    // generated-quantities kernel.  A direct Map (including the Map used
-    // by stan::math::prod(std::vector)) can pick a different alignedStart
-    // when this vector's allocation is shifted under AVX.
-    using Vec = Eigen::Matrix<double, Eigen::Dynamic, 1>;
-    const Eigen::Map<const Vec> input(a.r.data(), a.r.size());
-    r.r = {stan::math::prod(input.unaryExpr(LaneZeroPacketOp()))};
+    double product = 1.0;
+    for (const double& value : a.r) product *= value;
+    r.r = {product};
     return r;
   }
   if ((e.name == "diag_pre_multiply" || e.name == "diag_post_multiply") &&
@@ -3319,110 +3245,9 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
     r.r = {static_cast<double>(answer)};
     return r;
   }
+  // max and min scan in order with strict comparisons and keep the first
+  // extremum, as the Reduce op does (reduce_value).
   if (e.name == "max" || e.name == "min") {
-    const mir::ExtremaCall native = native_extrema_ && udf_depth_ == 0
-                                        ? mir::extrema_call(e)
-                                        : mir::ExtremaCall{};
-    const bool real_container =
-        native.surface == mir::ExtremaSurface::RealVector ||
-        native.surface == mir::ExtremaSurface::RealMatrix ||
-        native.surface == mir::ExtremaSurface::RealArray;
-    if (native.kind != mir::ExtremaKind::Legacy && real_container) {
-      // A bare matrix transpose is deliberately refused by graph lowering:
-      // Eigen's transpose evaluator has a packet order that cannot be
-      // reconstructed from a materialized col-major transpose. Preserve
-      // that evaluator here as the fallback contract, including its
-      // platform-dependent NaN and signed-zero selection.
-      const mir::Expr& operand = e.args[0];
-      const bool bare_matrix_transpose =
-          (operand.name == "Transpose__" || operand.name == "transpose") &&
-          operand.args.size() == 1 && operand.args[0].kind == mir::Expr::Var &&
-          operand.args[0].unsized.depth == 0 &&
-          operand.args[0].unsized.leaf == mir::UnsizedLeaf::Matrix;
-      if (bare_matrix_transpose) {
-        Value source = eval(operand.args[0]);
-        if (source.dims.size() != 2 || source.dims[0] < 0 ||
-            source.dims[1] < 0 ||
-            (source.dims[0] != 0 &&
-             source.dims[1] >
-                 std::numeric_limits<int64_t>::max() / source.dims[0]) ||
-            source.dims[0] * source.dims[1] !=
-                static_cast<int64_t>(source.r.size()))
-          fail("min/max matrix transpose has invalid dimensions", e.raw);
-        if (source.r.empty()) {
-          r.r = {native.kind == mir::ExtremaKind::Min
-                     ? double(std::numeric_limits<double>::infinity())
-                     : double(-std::numeric_limits<double>::infinity())};
-          return r;
-        }
-        using Mat = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic>;
-        const Eigen::Map<const Mat> matrix(source.r.data(), source.dims[0],
-                                           source.dims[1]);
-        r.r = {native.kind == mir::ExtremaKind::Min
-                   ? stan::math::min(matrix.transpose())
-                   : stan::math::max(matrix.transpose())};
-        return r;
-      }
-      Value a = eval(e.args[0]);
-      if (a.r.empty()) {
-        r.r = {native.kind == mir::ExtremaKind::Min
-                   ? double(std::numeric_limits<double>::infinity())
-                   : double(-std::numeric_limits<double>::infinity())};
-        return r;
-      }
-      const int64_t len = static_cast<int64_t>(a.r.size());
-      const ExpressionLayout layout = mir::extrema_layout(e.args[0], len);
-      if (layout.kind == ExpressionLayout::Kind::Direct &&
-          layout.element_offset != 0) {
-        r.r = {extrema_phased(a.r.data(), static_cast<int64_t>(a.r.size()),
-                              layout.element_offset,
-                              native.kind == mir::ExtremaKind::Max)};
-        return r;
-      }
-      if (mir::allocation_phased(e.args[0], len)) {
-        // Stan Math's result can depend on where the storage lands (a new
-        // std::vector under AVX). Give it only when the ascending order
-        // and every packet phase agree, and otherwise decline, as the
-        // graph lowering does.
-        const std::optional<double> m =
-            extrema_any_phase(a.r.data(), static_cast<int64_t>(a.r.size()),
-                              native.kind == mir::ExtremaKind::Max);
-        if (!m)
-          fail(e.name +
-                   ": the result depends on a packet phase that "
-                   "compile-time evaluation does not know",
-               e.raw);
-        r.r = {*m};
-        return r;
-      }
-      if (!layout.packet_access()) {
-        // Indexed views have no packet traversal.  Keep the same strict
-        // comparison and ascending coefficient order as Eigen's default
-        // redux path; this also covers matrix rows and gathers.
-        const auto vmax = [](const double& x, const double& y) {
-          return val(x) < val(y) ? y : x;
-        };
-        const auto vmin = [](const double& x, const double& y) {
-          return val(y) < val(x) ? y : x;
-        };
-        double m = a.r.at(0);
-        for (const double& x : a.r)
-          m = native.kind == mir::ExtremaKind::Max ? vmax(m, x) : vmin(m, x);
-        r.r = {m};
-        return r;
-      }
-      // The std::vector backing an interpreted value has no aligned-owning
-      // address contract.  Clear DirectAccessBit but retain packet access,
-      // making lane zero Eigen's packet start just as for CmdStan's owning
-      // vector and the graph kernel.
-      using Vec = Eigen::Matrix<double, Eigen::Dynamic, 1>;
-      const Eigen::Map<const Vec> input(a.r.data(), a.r.size());
-      const auto owning_grouping = input.unaryExpr(LaneZeroPacketOp());
-      r.r = {native.kind == mir::ExtremaKind::Min
-                 ? stan::math::min(owning_grouping)
-                 : stan::math::max(owning_grouping)};
-      return r;
-    }
     // std::max/min semantics on values, not fmax/fmin: NaN handling and
     // tie selection must not change under the template.
     const auto vmax = [](const double& x, const double& y) {

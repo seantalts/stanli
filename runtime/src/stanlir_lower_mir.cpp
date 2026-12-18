@@ -26,7 +26,6 @@
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/debug_switch.hpp>
 #include <stanli/density_registry.hpp>
-#include <stanli/extrema_grouping.hpp>
 #include <tuple>
 #include <stanli/function_registry.hpp>
 #include <stanli/int_arith.hpp>
@@ -972,8 +971,6 @@ class Lowerer {
   // when the expression reads any other local.
   bool literalize_locals(mir::Expr* e);
   std::optional<Val> extern_value(const mir::Expr& e);
-  // source_expression_layout, with the known integer locals as literals.
-  ExpressionLayout known_layout(const mir::Expr& e);
   // `v[lo:hi]` of a vector whose bounds are runtime integers: the base
   // vector and the bounds, after Stan's checks of a non-empty range.
   struct RuntimeRange {
@@ -1251,8 +1248,7 @@ class Lowerer {
   // composed from elementwise operations as Stan Math writes them.
   Val free_bound(const mir::Expr& e, const CallableTransformSpec& spec);
   Val extrema(const mir::Expr& e, const mir::ExtremaCall& call);
-  Val sum(const Val& a, bool integer,
-          SumGrouping grouping = SumGrouping::InOrder, int64_t phase = 0);
+  Val sum(const Val& a, bool integer);
   // Matrix library functions that the graph lowering builds from several
   // kernels (tcrossprod, quad_form_diag, the GP covariances,
   // csr_matrix_times_vector, gaussian_dlm_obs_lpdf), with the same kernels.
@@ -3638,18 +3634,10 @@ void Lowerer::target_add(const mir::Stmt& s) {
   // Stan's accumulator adds a vector, row vector or matrix as one term,
   // its sum, and an array of containers as one sum per element. log_prob's
   // (rev/fun/accumulator.hpp) also adds an array of reals as its sum;
-  // write_array's (prim) adds its elements one at a time. A var
-  // container's sum adds its values in order; a double Eigen value sums
-  // with its evaluator's grouping, as the sum builtin does.
+  // write_array's (prim) adds its elements one at a time. Each sum adds its
+  // values as the sum builtin does.
   const bool doubles = opts.in_write_array || s.target.data_only;
-  if (v.kind != ViewKind::Array) {
-    std::pair<SumGrouping, int64_t> grouping{SumGrouping::InOrder, 0};
-    if (doubles && mir::eigen_leaf(s.target) && s.target.unsized.depth == 0) {
-      const ExpressionLayout layout = known_layout(s.target);
-      if (layout.known()) grouping = sum_grouping(layout);
-    }
-    return add_term(sum(v, false, grouping.first, grouping.second));
-  }
+  if (v.kind != ViewKind::Array) return add_term(sum(v, false));
   const size_t rank = leaf_rank(v.leaf);
   if (rank == 0) return add_term(opts.in_write_array ? v : sum(v, false));
   int64_t unit = 1;
@@ -3679,11 +3667,6 @@ void Lowerer::target_add(const mir::Stmt& s) {
     return add_term(kernel(OP_SEGMENT_SUM, {v}, sums, 0, 0x1,
                            std::move(offsets), "target"));
   }
-  // An element of an array is a plain Eigen object, whose values a
-  // double sum reads in packets from the first.
-  const std::pair<SumGrouping, int64_t> grouping =
-      doubles ? sum_grouping(ExpressionLayout::direct())
-              : std::pair<SumGrouping, int64_t>{SumGrouping::InOrder, 0};
   const ValueId x = materialize(v);
   for (int64_t at = 0; at < v.len; at += unit) {
     Val part;
@@ -3693,7 +3676,7 @@ void Lowerer::target_add(const mir::Stmt& s) {
     part.rows = unit;
     part.cols = 1;
     part.v = b_.gather_run(x, b_.constant_i32((int32_t)at), (int32_t)unit);
-    add_term(sum(part, false, grouping.first, grouping.second));
+    add_term(sum(part, false));
   }
 }
 
@@ -6170,8 +6153,7 @@ Val Lowerer::compare(CmpOp op, const Val& a, const Val& b) {
   return r;
 }
 
-Val Lowerer::sum(const Val& a, bool integer, SumGrouping grouping,
-                 int64_t phase) {
+Val Lowerer::sum(const Val& a, bool integer) {
   if (a.scalar()) return a;
   if (a.known) {
     double total = 0.0;
@@ -6198,15 +6180,11 @@ Val Lowerer::sum(const Val& a, bool integer, SumGrouping grouping,
                                            SumGrouping::InOrder));
     return r;
   }
-  if (a.len > kPlainSumMax) {
-    std::vector<int32_t> idata;
-    if (grouping == SumGrouping::Phased) idata.push_back((int32_t)phase);
-    return kernel(OP_SUM_VEC, {a}, Val{}, (uint8_t)grouping, 0x1,
-                  std::move(idata), "sum");
-  }
+  if (a.len > kPlainSumMax)
+    return kernel(OP_SUM_VEC, {a}, Val{}, (uint8_t)SumGrouping::InOrder, 0x1,
+                  {}, "sum");
   Val r;
-  r.v = b_.reduce(ReduceOp::Sum, materialize(a), grouping,
-                  grouping == SumGrouping::Phased ? phase : 0);
+  r.v = b_.reduce(ReduceOp::Sum, materialize(a), SumGrouping::InOrder);
   return r;
 }
 
@@ -7719,13 +7697,9 @@ std::optional<Val> Lowerer::function_body(const mir::FunDef& f,
 }
 
 // min and max. An int pair selects; a container reduces in ascending order
-// with strict comparisons, keeping the first extremum, as the register
-// program's EXTREMA_RANGE does for var and int operands; its reverse rule
-// sends the adjoint to that element. A data container reduces with the
-// grouping of its source layout, and is refused when that is unknown. Known
-// values of a new std::vector (an array literal, or a call such as head
-// that returns a real array) whose phase depends on its allocation fold
-// only if every phase gives the same result.
+// with strict comparisons, keeping the first extremum (reduce_value), for
+// var, double and int operands alike; its reverse rule sends the adjoint to
+// that element. Known values fold the same way.
 Val Lowerer::extrema(const mir::Expr& e, const mir::ExtremaCall& call) {
   const bool maximum = call.kind == mir::ExtremaKind::Max;
   if (call.surface == mir::ExtremaSurface::IntPair) {
@@ -7758,51 +7732,13 @@ Val Lowerer::extrema(const mir::Expr& e, const mir::ExtremaCall& call) {
                                 : std::numeric_limits<double>::infinity(),
                         false);
   }
-  // Matrix<var>, vector<var> and std::vector<var> reduce in ascending
-  // order; a data container keeps the grouping of its source expression's
-  // double evaluator (Lowering::reduction_grouping).
-  const bool active = autodiff(e.args[0]);
-  SumGrouping grouping = SumGrouping::InOrder;
-  int64_t phase = 0;
-  const ExpressionLayout layout = integer || active
-                                      ? ExpressionLayout::scalar()
-                                      : mir::extrema_layout(e.args[0], a.len);
-  if (layout.known()) {
-    std::tie(grouping, phase) = sum_grouping(layout);
-    phase %= extrema_phase_modulus();
-  }
-  if (a.known) {
-    // Known values fold with the law that the Reduce op below would apply
-    // at run time, so a NaN or a tie of +0 and -0 gives the same result as
-    // when the values arrive in a loop. Integers, and other values without
-    // a known layout, fold in ascending order. A new std::vector (an array
-    // literal, or head, sort_asc and other calls that return a real array)
-    // whose packet phase depends on its allocation folds only when the
-    // ascending order and every packet phase agree, and is refused
-    // otherwise.
-    if (!integer && !active && mir::allocation_phased(e.args[0], a.len)) {
-      if (const std::optional<double> r =
-              extrema_any_phase(a.kv.data(), (int64_t)a.kv.size(), maximum))
-        return known_scalar(*r, false);
-      refuse(e.name + ": the result depends on an unknown packet phase");
-    }
-    if (integer || !layout.known()) {
-      double r = a.kv[0];
-      for (double x : a.kv)
-        if (maximum ? r < x : x < r) r = x;
-      return known_scalar(r, integer);
-    }
+  const ReduceOp op = maximum ? ReduceOp::Max : ReduceOp::Min;
+  if (a.known)
     return known_scalar(
-        reduce_row_value(maximum ? ReduceOp::Max : ReduceOp::Min,
-                         (uint8_t)grouping, (uint32_t)phase, a.kv.data(),
-                         (int64_t)a.kv.size()),
-        false);
-  }
-  if (!layout.known()) refuse(e.name + ": expression grouping is not native");
+        reduce_row_value(op, 0, 0, a.kv.data(), (int64_t)a.kv.size()), integer);
   Val r;
   r.is_int = integer;
-  r.v = b_.reduce(maximum ? ReduceOp::Max : ReduceOp::Min, materialize(a),
-                  grouping, phase);
+  r.v = b_.reduce(op, materialize(a));
   if (integer) r.v = b_.cast(CastOp::ToI32, r.v);
   return r;
 }
@@ -8320,7 +8256,7 @@ std::optional<Val> Lowerer::prod_of_runtime_range(const mir::Expr& e) {
   if (r->literal) return call(with_argument(e, 0, *r->literal));
   // The checks passed, so a range of an empty vector is empty.
   if (r->range.base.len == 0) return known_scalar(1.0, false);
-  return ranged_kernel(OP_PROD_VEC, {r->range}, Val{}, 2, 0x1, "prod");
+  return ranged_kernel(OP_PROD_VEC, {r->range}, Val{}, 0, 0x1, "prod");
 }
 
 std::optional<Val> Lowerer::dot_product_of_runtime_ranges(const mir::Expr& e) {
@@ -8441,33 +8377,6 @@ Val Lowerer::paired_reduction(const mir::Expr& e, const BuiltinSpec& paired,
                                                                 : 0;
   return kernel(OP_DOT, {a, b}, Val{}, variant, variant == 1 ? 0x1 : 0x3, {},
                 e.name);
-}
-
-ExpressionLayout Lowerer::known_layout(const mir::Expr& e) {
-  const ExpressionLayout layout = mir::source_expression_layout(e);
-  if (layout.known()) return layout;
-  // An index that an unrolled loop made a known integer gives the same
-  // layout as its literal.
-  mir::Expr copy = e;
-  // So does an integer index expression whose value is known here (an
-  // inlined function's argument, or transformed data).
-  std::function<void(mir::Expr*)> substitute = [&](mir::Expr* x) {
-    long value = 0;
-    if (x->kind != mir::Expr::LitInt && !mir::is_index(*x) &&
-        x->unsized.depth == 0 && x->unsized.leaf == mir::UnsizedLeaf::Int &&
-        try_int(*x, &value)) {
-      *x = mir::Expr{};
-      x->kind = mir::Expr::LitInt;
-      x->lit_i = value;
-      x->unsized = {0, mir::UnsizedLeaf::Int};
-      x->data_only = true;
-      return;
-    }
-    if (x->kind == mir::Expr::Var) return;
-    for (mir::Expr& arg : x->args) substitute(&arg);
-  };
-  substitute(&copy);
-  return mir::source_expression_layout(copy);
 }
 
 bool Lowerer::literalize_locals(mir::Expr* e) {
@@ -9103,21 +9012,13 @@ Val Lowerer::call(const mir::Expr& e) {
       } catch (const std::invalid_argument& error) {
         refuse(builtin_error_message(e.name, error));
       }
-      std::pair<SumGrouping, int64_t> grouping{SumGrouping::InOrder, 0};
-      if (reduction->opcode == OP_MEAN && !autodiff(e.args[0]))
-        grouping = sum_grouping(mir::eigen_leaf(e.args[0]) &&
-                                        e.args[0].unsized.depth == 0
-                                    ? mir::source_expression_layout(e.args[0])
-                                    : ExpressionLayout::direct());
-      std::vector<int32_t> idata;
-      if (grouping.first == SumGrouping::Phased)
-        idata.push_back((int32_t)grouping.second);
       const bool var_array = reduction->opcode == OP_VARIANCE &&
                              e.args[0].unsized.depth == 1 &&
                              autodiff(e.args[0]);
-      return kernel(reduction->opcode, {a}, Val{},
-                    var_array ? kVarianceOfVarArray : (uint8_t)grouping.first,
-                    reduction->activity_mask, std::move(idata), e.name);
+      return kernel(
+          reduction->opcode, {a}, Val{},
+          var_array ? kVarianceOfVarArray : (uint8_t)SumGrouping::InOrder,
+          reduction->activity_mask, {}, e.name);
     }
   }
 
@@ -9627,60 +9528,17 @@ Val Lowerer::call(const mir::Expr& e) {
     const bool integer = mir::is_unsized(e, mir::UnsizedLeaf::Int);
     if (e.name == "prod" && !integer)
       if (std::optional<Val> r = prod_of_runtime_range(e)) return *r;
-    const size_t rejects_before = rejects_;
     const Val a = expr(e.args[0]);
-    if (e.name == "sum") {
-      // A double Eigen value sums with its evaluator's grouping (Stan
-      // Math's m.sum()); Matrix<var> and std::vector add in order.
-      if (!integer && !a.scalar() && !autodiff(e.args[0]) &&
-          mir::eigen_leaf(e.args[0]) && e.args[0].unsized.depth == 0) {
-        const ExpressionLayout layout = known_layout(e.args[0]);
-        if (layout.known()) {
-          const auto [grouping, phase] = sum_grouping(layout);
-          return sum(to_real(a), false, grouping, phase);
-        }
-      }
-      return sum(integer ? a : to_real(a), integer);
-    }
+    if (e.name == "sum") return sum(integer ? a : to_real(a), integer);
+    // OP_PROD_VEC multiplies a vector, row vector or real array in
+    // ascending order.
     if (e.name == "prod" && !integer && !a.scalar() &&
-        e.args[0].unsized.depth == 0) {
-      // OP_PROD_VEC: Matrix<var> multiplies in ascending order (bit 1); a
-      // double expression keeps its Eigen evaluator's grouping: in order
-      // (bit 0), packets (0), or packets at a known phase (bit 2).
+        (e.args[0].unsized.depth == 0 ||
+         (e.args[0].unsized.depth == 1 &&
+          e.args[0].unsized.leaf == mir::UnsizedLeaf::Real))) {
       const Val x = to_real(a);
       if (x.len == 0) return known_scalar(1.0, false);
-      const bool active = autodiff(e.args[0]);
-      uint8_t variant = 2;
-      std::vector<int32_t> idata;
-      if (!active) {
-        const ExpressionLayout layout = known_layout(e.args[0]);
-        // An argument whose shapes disagree (view_mismatch) rejects before
-        // the product runs, so its grouping does not matter.
-        const bool unreachable =
-            rejects_ != rejects_before && reject_region_ == b_.current_region();
-        if (!layout.known() && !unreachable)
-          refuse("prod: expression grouping is not native");
-        const auto [grouping, phase] =
-            layout.known()
-                ? sum_grouping(layout)
-                : std::pair<SumGrouping, int64_t>{SumGrouping::InOrder, 0};
-        variant = grouping == SumGrouping::InOrder  ? 1
-                  : grouping == SumGrouping::Phased ? 4
-                                                    : 0;
-        if (grouping == SumGrouping::Phased) idata.push_back((int32_t)phase);
-      }
-      return kernel(OP_PROD_VEC, {x}, Val{}, variant, 0x1, std::move(idata),
-                    "prod");
-    }
-    if (e.name == "prod" && !integer && !a.scalar() &&
-        e.args[0].unsized.depth == 1 &&
-        e.args[0].unsized.leaf == mir::UnsizedLeaf::Real) {
-      // Stan Math multiplies a std::vector in ascending order, for doubles
-      // (bit 0) and vars (bit 1) alike.
-      const Val x = to_real(a);
-      if (x.len == 0) return known_scalar(1.0, false);
-      const bool active = autodiff(e.args[0]);
-      return kernel(OP_PROD_VEC, {x}, Val{}, active ? 2 : 1, 0x1, {}, "prod");
+      return kernel(OP_PROD_VEC, {x}, Val{}, 0, 0x1, {}, "prod");
     }
     if (e.name == "log_sum_exp") {
       if (a.scalar()) return to_real(a);

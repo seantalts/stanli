@@ -486,6 +486,11 @@ double reduce_row_value(ReduceOp op, uint8_t law, uint32_t aux, const double* x,
                         int64_t n);
 void reduce_row_pullback(ReduceOp op, const double* x, int64_t n, double y,
                          double t, double* c);
+// Stan Math's log_sum_exp of x[0, n), except that a NaN element always gives
+// NaN. Eigen's maxCoeff need not propagate a NaN (it can return an infinity
+// found in another packet lane), and Stan Math then returns that infinity
+// without looking at the other elements.
+double log_sum_exp_value(const double* x, int64_t n);
 
 // Specialized noexcept Core kernels for lowered Reduce and ReduceRule ops.
 void reduce_short_lse_fwd_kernel(KernelCtx& ctx) noexcept;

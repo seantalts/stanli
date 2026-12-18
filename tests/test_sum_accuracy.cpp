@@ -8,8 +8,6 @@
 #include "oplist.hpp"
 #include "expect.hpp"
 
-#include <stanli/extrema_grouping.hpp>
-#include "oplist.hpp"
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
@@ -237,10 +235,9 @@ std::vector<double> cancelling_terms(int64_t n) {
   return x;
 }
 
-// sum() and mean() of more than kPlainSumMax values are compensated,
-// whatever the grouping that Stan Math would use: within one ULP of the
-// exact sum even when the terms cancel. Up to kPlainSumMax values keep Stan
-// Math's grouping.
+// sum() and mean() of more than kPlainSumMax values are compensated: within
+// one ULP of the exact sum even when the terms cancel. Up to kPlainSumMax
+// values add in order.
 void test_sum_and_mean_values() {
   for (const int64_t n :
        {kPlainSumMax + 1, int64_t{46}, int64_t{750}, int64_t{3000}}) {
@@ -248,10 +245,8 @@ void test_sum_and_mean_values() {
     ExactSum want;
     for (double v : x) want.add(v);
     const std::string at = " n=" + std::to_string(n);
-    for (const SumGrouping grouping :
-         {SumGrouping::InOrder, SumGrouping::Packet, SumGrouping::Phased})
-      expect_ulp("sum_grouped " + std::to_string((int)grouping) + at,
-                 sum_grouped(x.data(), n, grouping, 1), want.value(), 1);
+    expect_ulp("sum_grouped" + at,
+               sum_grouped(x.data(), n, SumGrouping::InOrder), want.value(), 1);
     for (const uint16_t opcode : {OP_SUM_VEC, OP_MEAN}) {
       OpList g;
       const int xs = g.add_slot(n, true), out = g.add_slot(1, false);
@@ -276,7 +271,7 @@ void test_sum_and_mean_values() {
     for (double v : x) in_order += v;
     ExactSum want;
     for (double v : x) want.add(v);
-    const double got = sum_grouped(x.data(), n, SumGrouping::InOrder, 0);
+    const double got = sum_grouped(x.data(), n, SumGrouping::InOrder);
     const std::string at = " n=" + std::to_string(n);
     expect_true("plain sum is off by more than one ULP" + at,
                 ulp_distance(in_order, want.value()) > 1);

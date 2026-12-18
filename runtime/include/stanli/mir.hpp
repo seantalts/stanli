@@ -5,7 +5,6 @@
 #ifndef STANLI_MIR_HPP
 #define STANLI_MIR_HPP
 
-#include <stanli/expression_layout.hpp>
 #include <stanli/optable.hpp>
 
 #include <cstdint>
@@ -252,40 +251,6 @@ inline bool any_argument_active(const Expr& call) {
   return false;
 }
 
-// A matrix row is a non-contiguous Eigen block.  Transposing it changes the
-// logical orientation but not the stride, so an outer elementwise expression
-// containing it has no packet access and Stan Math's product reduces in
-// ascending scalar order.  Both write_array engines consult this syntactic
-// fact before materializing the expression, when the stride is still visible.
-inline bool is_matrix_row_value(const Expr& value) {
-  const Expr* indexed = &value;
-  if (value.kind == Expr::FunApp && value.fn_lib == Expr::Lib::StanLib &&
-      (value.name == "Transpose__" || value.name == "transpose") &&
-      value.args.size() == 1)
-    indexed = &value.args[0];
-  if (indexed->kind != Expr::Indexed ||
-      indexed->unsized.leaf != UnsizedLeaf::RowVector ||
-      indexed->args.empty() || indexed->args[0].kind != Expr::Var ||
-      indexed->args[0].unsized.depth != 0 ||
-      indexed->args[0].unsized.leaf != UnsizedLeaf::Matrix)
-    return false;
-  const bool implicit_all =
-      indexed->args.size() == 2 && indexed->args[1].kind == Expr::IndexSingle;
-  const bool explicit_all = indexed->args.size() == 3 &&
-                            indexed->args[1].kind == Expr::IndexSingle &&
-                            indexed->args[2].kind == Expr::IndexAll;
-  return implicit_all || explicit_all;
-}
-
-inline bool reduction_container(const Expr& e) {
-  if (e.unsized.depth == 0)
-    return e.unsized.leaf == UnsizedLeaf::Vector ||
-           e.unsized.leaf == UnsizedLeaf::RowVector ||
-           e.unsized.leaf == UnsizedLeaf::Matrix;
-  return e.unsized.depth == 1 && (e.unsized.leaf == UnsizedLeaf::Real ||
-                                  e.unsized.leaf == UnsizedLeaf::Int);
-}
-
 inline bool language_scalar(const Expr& e) {
   return e.unsized.depth == 0 && (e.unsized.leaf == UnsizedLeaf::Int ||
                                   e.unsized.leaf == UnsizedLeaf::Real);
@@ -304,177 +269,8 @@ inline uint8_t pow_zero_base_law(const Expr& base, const Expr& exponent,
   return eigen_leaf(exponent) ? kPowZeroBaseGuarded : kPowZeroBaseMatrix;
 }
 
-inline bool source_unary_elementwise(const std::string& name) {
-  bool unary = false;
-#define STANLI_SOURCE_UNARY(code, fn_name, value, delta, topology) \
-  unary = unary || name == #fn_name;
-  STANLI_SCALAR_UNARY_LIST(STANLI_SOURCE_UNARY)
-#undef STANLI_SOURCE_UNARY
-  return unary || name == "PMinus__" || name == "minus" || name == "exp" ||
-         name == "log" || name == "inv_logit" || name == "sqrt" ||
-         name == "square" || name == "log1m" || name == "tanh" ||
-         name == "trigamma" || name == "std_normal_qf" || name == "logit";
-}
-
-inline bool source_binary_elementwise(const std::string& name) {
-  bool binary = false;
-#define STANLI_SOURCE_BINARY(code, fn_name, fn) \
-  binary = binary || name == #fn_name;
-  STANLI_SCALAR_BINARY_LIST(STANLI_SOURCE_BINARY)
-  STANLI_SCALAR_BINARY_INT_FIRST_LIST(STANLI_SOURCE_BINARY)
-  STANLI_SCALAR_BINARY_INT_SECOND_LIST(STANLI_SOURCE_BINARY)
-  STANLI_SCALAR_BINARY_INTEGER_LIST(STANLI_SOURCE_BINARY)
-#undef STANLI_SOURCE_BINARY
-  return binary || name == "Plus__" || name == "Minus__" ||
-         name == "EltTimes__" || name == "EltDivide__" || name == "EltPow__" ||
-         name == "add" || name == "subtract" || name == "elt_multiply" ||
-         name == "elt_divide" || name == "plus";
-}
-
-// True for an expression whose value is a new std::vector<double> (or a new
-// std::vector<int>, for an array literal): an array literal, or a Stan Math
-// call that returns a real array, such as head, tail, segment, rep_array,
-// sort_asc, reverse, append_array or exp of an array. Stan Math returns each
-// of these by value, so only operator new places its storage, as for an
-// array literal. That holds even where the same call on a vector returns a
-// view (segment, head, reverse).
-inline bool new_std_vector(const Expr& e) {
-  if (e.kind != Expr::FunApp) return false;
-  if (e.fn_lib == Expr::Lib::Internal)
-    return e.name == "FnMakeArray" && reduction_container(e);
-  return e.fn_lib == Expr::Lib::StanLib && e.unsized.depth == 1 &&
-         e.unsized.leaf == UnsizedLeaf::Real;
-}
-
-// Conservative source-level counterpart of Lowering::Val::layout for the MIR
-// interpreter. Both product and extrema consume this one classification so a
-// newly admitted expression cannot acquire two different grouping rules.
-inline ExpressionLayout source_expression_layout(const Expr& e) {
-  if (language_scalar(e)) return ExpressionLayout::scalar();
-  if (e.kind == Expr::Var && reduction_container(e))
-    return ExpressionLayout::direct();
-  if (e.kind == Expr::FunApp && e.fn_lib == Expr::Lib::UserDefined &&
-      reduction_container(e))
-    return ExpressionLayout::direct();
-  // A row vector literal is a new Eigen RowVectorXd, whose storage Eigen
-  // aligns for its packets, so Stan Math reduces it from lane zero. An array
-  // literal is a new std::vector, whose storage only operator new aligns.
-  if (e.kind == Expr::FunApp && e.fn_lib == Expr::Lib::Internal &&
-      e.name == "FnMakeRowVec" && reduction_container(e))
-    return ExpressionLayout::direct();
-  // A call that returns a new std::vector has a length that is not known
-  // here. Its layout is then known only if every start is packet aligned.
-  if (new_std_vector(e))
-    return new_std_vector_layout(e.name == "FnMakeArray"
-                                     ? static_cast<int64_t>(e.args.size())
-                                     : std::numeric_limits<int64_t>::max());
-  if (is_matrix_row_value(e)) return ExpressionLayout::scalar();
-  if (e.kind == Expr::Indexed && reduction_container(e) && !e.args.empty()) {
-    const Expr& base = e.args[0];
-    if (base.kind != Expr::Var || e.args.size() < 2)
-      return ExpressionLayout::unknown();
-    const Expr& index = e.args[1];
-    if (base.unsized.depth > 0) {
-      // Single outer-array indices expose an independently owning Eigen leaf.
-      // A following range then has a phase relative to that leaf, never the
-      // flattened offset of the preceding array elements. Non-single outer
-      // indices instead build a new std::vector result at offset zero.
-      bool selected_one_leaf = base.unsized.leaf == UnsizedLeaf::Vector ||
-                               base.unsized.leaf == UnsizedLeaf::RowVector;
-      for (uint8_t i = 0; i < base.unsized.depth; ++i)
-        selected_one_leaf = selected_one_leaf && i + 1 < e.args.size() &&
-                            e.args[i + 1].kind == Expr::IndexSingle;
-      const size_t leaf_index = static_cast<size_t>(base.unsized.depth) + 1;
-      if (selected_one_leaf && leaf_index < e.args.size()) {
-        const Expr& inner = e.args[leaf_index];
-        if (!is_index(inner)) return ExpressionLayout::unknown();
-        if (inner.kind == Expr::IndexMulti) return ExpressionLayout::scalar();
-        if ((inner.kind == Expr::IndexBetween ||
-             inner.kind == Expr::IndexUpfrom) &&
-            !inner.args.empty() && inner.args[0].kind == Expr::LitInt &&
-            inner.args[0].lit_i >= 1)
-          return ExpressionLayout::direct(
-              static_cast<int64_t>(inner.args[0].lit_i - 1));
-        if (inner.kind != Expr::IndexAll) return ExpressionLayout::unknown();
-      }
-      return ExpressionLayout::direct();
-    }
-    if (!is_index(index)) return ExpressionLayout::unknown();
-    if (index.kind == Expr::IndexMulti) return ExpressionLayout::scalar();
-    if ((index.kind == Expr::IndexBetween || index.kind == Expr::IndexUpfrom) &&
-        !index.args.empty() && index.args[0].kind == Expr::LitInt &&
-        index.args[0].lit_i >= 1)
-      return ExpressionLayout::direct(
-          static_cast<int64_t>(index.args[0].lit_i - 1));
-    if (index.kind == Expr::IndexAll) return source_expression_layout(base);
-    return ExpressionLayout::unknown();
-  }
-  if (e.kind != Expr::FunApp || e.fn_lib != Expr::Lib::StanLib ||
-      !reduction_container(e))
-    return ExpressionLayout::unknown();
-  if (e.name == "segment" && e.args.size() == 3 &&
-      e.args[1].kind == Expr::LitInt && e.args[1].lit_i >= 1)
-    return expression_layout::contiguous(
-        source_expression_layout(e.args[0]),
-        static_cast<int64_t>(e.args[1].lit_i - 1));
-  if (e.args.size() == 1 &&
-      (e.name == "Transpose__" || e.name == "transpose")) {
-    if (e.unsized.leaf == UnsizedLeaf::Matrix)
-      return ExpressionLayout::unknown();
-    return source_expression_layout(e.args[0]);
-  }
-  if (e.args.size() == 1 && (e.name == "PPlus__" || e.name == "plus"))
-    return source_expression_layout(e.args[0]);
-  if (e.name == "softmax" || e.name == "log_softmax" ||
-      e.name == "cumulative_sum" || e.name == "rep_vector" ||
-      e.name == "rep_row_vector" || e.name == "to_vector" ||
-      e.name == "to_row_vector")
-    return ExpressionLayout::packet();
-  if (e.args.size() == 1 && source_unary_elementwise(e.name)) {
-    const ExpressionLayout input = source_expression_layout(e.args[0]);
-    if (!input.known()) return ExpressionLayout::unknown();
-    return input.packet_access() ? ExpressionLayout::packet()
-                                 : ExpressionLayout::scalar();
-  }
-  if (e.args.size() == 2 && source_binary_elementwise(e.name)) {
-    bool saw_container = false;
-    bool all_known = true;
-    bool all_packet_access = true;
-    for (const Expr& operand : e.args) {
-      if (language_scalar(operand)) continue;
-      if (!reduction_container(operand)) return ExpressionLayout::unknown();
-      const ExpressionLayout input = source_expression_layout(operand);
-      saw_container = true;
-      all_known = all_known && input.known();
-      all_packet_access = all_packet_access && input.packet_access();
-    }
-    if (!saw_container) return ExpressionLayout::unknown();
-    return expression_layout::elementwise(false, true, all_known,
-                                          all_packet_access);
-  }
-  return ExpressionLayout::unknown();
-}
-
-// The layout that Stan Math's max and min see for an argument of `n`
-// elements. The lowerer and the MIR interpreter both call this with the
-// length that they evaluated, so a new std::vector gets the same layout in
-// both.
-inline ExpressionLayout extrema_layout(const Expr& e, int64_t n) {
-  return new_std_vector(e) ? new_std_vector_layout(n)
-                           : source_expression_layout(e);
-}
-
-// True for a new std::vector of `n` elements whose packet phase depends on
-// where operator new places its storage (new_std_vector_layout is unknown).
-// Stan Math's max and min of it can then differ from run to run when the
-// values hold a NaN or a tie of +0 and -0.
-inline bool allocation_phased(const Expr& e, int64_t n) {
-  return new_std_vector(e) && !new_std_vector_layout(n).known();
-}
-
 // min/max is overloaded across scalars, arrays, matrices, and Eigen
-// expressions. The overload surface is independent of expression provenance;
-// the graph lowerer obtains the latter from Val::layout after lowering.
+// expressions.
 enum class ExtremaKind : uint8_t { Legacy, Min, Max };
 
 enum class ExtremaSurface : uint8_t {
@@ -496,9 +292,7 @@ inline bool extrema_typed(const Expr& e, UnsizedLeaf leaf, uint8_t depth) {
 }
 
 // Determine the overload from language-level types only. A vector expression
-// or a gathered array element is still the same overload as its named source;
-// ExpressionLayout decides whether the native kernel can reproduce its
-// evaluation grouping.
+// or a gathered array element is still the same overload as its named source.
 inline ExtremaSurface extrema_container(const Expr& arg) {
   if (extrema_typed(arg, UnsizedLeaf::Vector, 0) ||
       extrema_typed(arg, UnsizedLeaf::RowVector, 0))

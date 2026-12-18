@@ -18,7 +18,6 @@ Lowering::Lowering(const DataMap& d, PrepTrace& p, PassDumper& dump_to,
       dumper(dump_to),
       prep_graph(graph_name),
       td_rng(std::move(stream)) {
-  td.set_native_extrema(true);
   td.refuse_propto_densities();
 }
 Lowering Lowering::fork_region_trial() {

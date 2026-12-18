@@ -5,7 +5,7 @@ model {
   to_vector(m) ~ normal(0, 1);
 }
 generated quantities {
-  // Eigen's matrix-transpose evaluator is not equivalent to reducing a
-  // materialized col-major transpose slot with the input matrix's layout.
+  // min scans the materialized transpose in column-major order, keeping
+  // the first minimum.
   real transpose_min = min(m');
 }

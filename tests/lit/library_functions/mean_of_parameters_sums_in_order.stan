@@ -1,8 +1,8 @@
 // STANLI-LIT: PASS
 // STANLI-LIT-EXPECT: OK
 // STANLI-LIT-DATA: {"d": [1e16, 1, -1e16, 1]}
-// Stan Math's mean of autodiff values sums them in order, and of data in
-// Eigen's packets: CmdStan gives 0.25 and 0.5 here.
+// stanli's mean sums autodiff values and data alike in order, giving 0.25
+// for both here. CmdStan sums data in Eigen's packets and gives 0.5 for d.
 data {
   vector[4] d;
 }
@@ -14,6 +14,6 @@ transformed parameters {
 }
 model {
   if (mean(y) != 0.25) reject("mean(y) is ", mean(y));
-  if (mean(d) != 0.5) reject("mean(d) is ", mean(d));
+  if (mean(d) != 0.25) reject("mean(d) is ", mean(d));
   t ~ normal(0, 1);
 }

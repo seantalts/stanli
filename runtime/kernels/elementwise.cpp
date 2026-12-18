@@ -1,15 +1,12 @@
 // Native elementwise / structural ops with hand-written vjps.
 #include <stanli/dense_blas.hpp>
-#include <stanli/extrema_grouping.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/sparse_data_product.hpp>
 
-#include <stan/math/prim/fun/prod.hpp>
 #include <stan/math/rev/core.hpp>
 
-#include <cassert>
 #include <cmath>
 #include <limits>
 #include <vector>
@@ -79,8 +76,7 @@ void matvec_bwd(KernelCtx& ctx) {
 // OP_SUM_VEC: scalar out = sum(x), grouped by the variant (SumGrouping).
 void sum_vec_fwd(KernelCtx& ctx) {
   ctx.out.data[0] =
-      sum_grouped(ctx.in[0].data, ctx.in[0].len, (SumGrouping)ctx.variant,
-                  ctx.n_idata > 0 ? ctx.idata[0] : 0);
+      sum_grouped(ctx.in[0].data, ctx.in[0].len, (SumGrouping)ctx.variant);
 }
 void sum_vec_bwd(KernelCtx& ctx) {
   if (ctx.in_adj[0].data)
@@ -108,7 +104,7 @@ void segment_sum_bwd(KernelCtx& ctx) {
 }
 
 // OP_SLIDING_SUM: out[t] = sum(x[start0 + t .. start0 + t + W - 1]) for
-// t = 0..trip-1. idata = {start0, W, trip [, phase]}.
+// t = 0..trip-1. idata = {start0, W, trip}.
 // Low 4 bits of variant carry SumGrouping.
 void sliding_sum_fwd(KernelCtx& ctx) {
   const int64_t start0 = ctx.idata[0];
@@ -117,7 +113,6 @@ void sliding_sum_fwd(KernelCtx& ctx) {
   const double* x = ctx.in[0].data + start0;
   double* out = ctx.out.data;
   const SumGrouping grouping = (SumGrouping)(ctx.variant & 0x0Fu);
-  const int64_t phase = ctx.n_idata >= 4 ? ctx.idata[3] : 0;
   if (grouping == SumGrouping::InOrder && W <= kPlainSumMax) {
     for (int64_t t = 0; t < trip; ++t) {
       const double* p = x + t;
@@ -127,8 +122,7 @@ void sliding_sum_fwd(KernelCtx& ctx) {
     }
     return;
   }
-  for (int64_t t = 0; t < trip; ++t)
-    out[t] = sum_grouped(x + t, W, grouping, phase);
+  for (int64_t t = 0; t < trip; ++t) out[t] = sum_grouped(x + t, W, grouping);
 }
 
 void sliding_sum_bwd(KernelCtx& ctx) {
@@ -150,50 +144,19 @@ void sliding_sum_bwd(KernelCtx& ctx) {
   }
 }
 
-// OP_PROD_VEC: product of a vector/row-vector.
-// Bit 0 preserves the ascending scalar reduction selected by Eigen when the
-// source expression contains a strided matrix row. Bit 1 marks an active
-// expression: Matrix<var> has no double packet reducer, so its value follows
-// the same ascending scalar order even for a contiguous named vector.
-// Bit 2 carries a known nonzero phase for a contiguous direct view.
-// Eigen's redux normally chooses its packet boundary from the input address.
-// Values share one arena, so that would make the arithmetic grouping
-// depend on every value laid out before this one.  The explicit same-type
-// CwiseUnary expression has no DirectAccessBit but retains packet access:
-// first_default_aligned is consequently lane zero, matching the Eigen value
-// CmdStan passes to stan::math::prod without allocating a copy here.
+// OP_PROD_VEC: the product of a vector or row vector, in ascending order,
+// as Matrix<var> and std::vector reduce; 1 for an empty runtime range.
 void prod_vec_fwd(KernelCtx& ctx) {
-  if (ctx.in[0].len == 0) {  // an empty runtime range
-    ctx.out.data[0] = 1.0;
-    return;
-  }
-  assert(ctx.variant <= 7);
-  assert((ctx.variant & 6u) != 6u);
-  if (ctx.variant & 4u) {
-    assert(ctx.idata != nullptr && ctx.n_idata == 1);
-    ctx.out.data[0] = prod_phased(ctx.in[0].data, ctx.in[0].len, ctx.idata[0]);
-  } else if (ctx.variant & 3u) {
-    double product = ctx.in[0].data[0];
-    for (int64_t i = 1; i < ctx.in[0].len; ++i) product *= ctx.in[0].data[i];
-    ctx.out.data[0] = product;
-  } else {
-    using Vec = Eigen::Matrix<double, Eigen::Dynamic, 1>;
-    const Eigen::Map<const Vec> input(ctx.in[0].data, ctx.in[0].len);
-    ctx.out.data[0] = stan::math::prod(input.unaryExpr(LaneZeroPacketOp()));
-  }
+  double product = 1.0;
+  for (int64_t i = 0; i < ctx.in[0].len; ++i) product *= ctx.in[0].data[i];
+  ctx.out.data[0] = product;
 }
 void prod_vec_bwd_fallback(KernelCtx& ctx) {
   stan::math::nested_rev_autodiff nested;
   Eigen::Matrix<stan::math::var, Eigen::Dynamic, 1> input(ctx.in[0].len);
   for (int64_t i = 0; i < ctx.in[0].len; ++i) input(i) = ctx.in[0].data[i];
-  stan::math::var product;
-  if (ctx.variant & 1u) {
-    // A strided row expression takes Eigen's ascending scalar reducer.
-    product = input(0);
-    for (int64_t i = 1; i < ctx.in[0].len; ++i) product *= input(i);
-  } else {
-    product = stan::math::prod(input);
-  }
+  stan::math::var product = input(0);
+  for (int64_t i = 1; i < ctx.in[0].len; ++i) product *= input(i);
   stan::math::var seeded = product * ctx.out_adj;
   stan::math::grad(seeded.vi_);
   for (int64_t i = 0; i < ctx.in[0].len; ++i)

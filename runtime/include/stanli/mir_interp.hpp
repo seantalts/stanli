@@ -65,7 +65,6 @@ class MirInterp {
 
   std::map<std::string, Value>& env() { return env_; }
 
-  void set_native_extrema(bool on) { native_extrema_ = on; }
   void set_target_sink(double* sum) { target_sink_ = sum; }
   void set_jacobian_sink(double* sum) { jacobian_sink_ = sum; }
   void set_magnitude_sink(double* sum) { magnitude_sink_ = sum; }
@@ -198,7 +197,6 @@ class MirInterp {
 
   const std::map<std::string, const mir::FunDef*>& funs_;
   std::string where_;
-  bool native_extrema_ = false;
   double* target_sink_ = nullptr;
   double* jacobian_sink_ = nullptr;
   double* magnitude_sink_ = nullptr;

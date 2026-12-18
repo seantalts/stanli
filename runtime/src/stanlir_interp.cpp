@@ -2,7 +2,6 @@
 // runtime callouts that generated code shares with it.
 #include <stanli/adjoint_rules.hpp>
 #include <stanli/builtin_registry.hpp>
-#include <stanli/extrema_grouping.hpp>
 #include <stanli/int_arith.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/rejection.hpp>
@@ -18,6 +17,7 @@
 #include "stanlir_vm_vec.hpp"
 
 #include <stan/math/prim/fun/log_mix.hpp>
+#include <stan/math/prim/fun/log_sum_exp.hpp>
 #include <stan/math/prim/fun/max.hpp>
 #include <stan/math/prim/fun/min.hpp>
 
@@ -391,27 +391,32 @@ double short_log_sum_exp(const double* x, int64_t n) {
   return m + std::log(s);
 }
 
-// ReduceOp `op` over xv[0, n), with the op's law and aux.
+}  // namespace
+
+double log_sum_exp_value(const double* x, int64_t n) {
+  const double y =
+      stan::math::log_sum_exp(Eigen::Map<const Eigen::VectorXd>(x, n));
+  if (std::isinf(y))
+    for (int64_t i = 0; i < n; ++i)
+      if (std::isnan(x[i])) return x[i];
+  return y;
+}
+
+namespace {
+
+// ReduceOp `op` over xv[0, n), with the op's law (a SumGrouping for Sum).
+// Max and Min scan in order with strict comparisons and keep the first
+// extremum, as Eigen does for Matrix<var>: x[0] wins when it is a NaN, a
+// later NaN never replaces a number, and of +0 and -0 the first wins.
 double reduce_value(ReduceOp op, uint8_t law, uint32_t aux, const double* xv,
                     int64_t n) {
+  (void)aux;
   switch (op) {
     case ReduceOp::Sum:
-      return sum_grouped(xv, n, (SumGrouping)law, (int64_t)aux);
+      return sum_grouped(xv, n, (SumGrouping)law);
     case ReduceOp::Max:
     case ReduceOp::Min: {
       const bool mx = op == ReduceOp::Max;
-      const SumGrouping grouping = (SumGrouping)law;
-      if (n > 0 && grouping == SumGrouping::Phased) {
-        // A data container read at an offset into its owner: replay
-        // Eigen's packets from that phase.
-        return extrema_phased(xv, n, (int64_t)aux, mx);
-      }
-      if (n > 0 && grouping == SumGrouping::Packet) {
-        // Stan Math reduces a data container with Eigen's packets.
-        const Eigen::Map<const Eigen::VectorXd> input(xv, (Eigen::Index)n);
-        const auto owning = input.unaryExpr(LaneZeroPacketOp());
-        return mx ? stan::math::max(owning) : stan::math::min(owning);
-      }
       double r = mx ? -std::numeric_limits<double>::infinity()
                     : std::numeric_limits<double>::infinity();
       if (n > 0) r = xv[0];
