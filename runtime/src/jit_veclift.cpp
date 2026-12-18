@@ -1633,10 +1633,10 @@ void Emitter::push_tape_trip(Value trip) {
       });
 }
 
-// exec_while_64: before.args = inputs; loop { run before; exit with
-// outputs = its yield[1..] when yield[0] == 0; after.args = yield[1..];
-// run after; before.args = its yield }, then the trip count onto the tape
-// when the loop pushes it.
+// The VM's While (VmCompiler::compile_while): before.args = inputs; loop { run
+// before; exit with outputs = its yield[1..] when yield[0] == 0; after.args =
+// yield[1..]; run after; before.args = its yield }, then the trip count onto
+// the tape when the loop pushes it.
 bool Emitter::lower_while(const Op& op, int depth) {
   if (op.n_regions != 2) return false;
   const bool push = (op.law & kLoopPushTrip) != 0;
@@ -1878,8 +1878,8 @@ bool Emitter::lower_unrolled_for(const Op& op, int depth) {
     return false;
   const double lo_d = clo->second, hi_d = chi->second;
   if (!(std::fabs(lo_d) < 1e15 && std::fabs(hi_d) < 1e15)) return false;
-  // As exec_for_64: the counter runs from (int64)lo for max(0, hi - lo + 1)
-  // trips.
+  // As the VM's ForFwdInit: the counter runs from (int64)lo for max(0, hi - lo
+  // + 1) trips.
   const int64_t lo = (int64_t)lo_d;
   const int64_t n = std::max<int64_t>(0, (int64_t)hi_d - lo + 1);
   if (n >= kMinBlockTrips || !unroll_fits(op, n)) return false;
@@ -1972,7 +1972,7 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
   const ValueId* carried = body.args.data() + 1;
   const ValueId* init = &m_.operands[op.first_in + 2u];
   if (n_carried > 0 && !sequential_ok(init, carried, n_carried)) return false;
-  // lo, hi -> trip = max(0, hi - lo + 1), as exec_for_64 computes them.
+  // lo, hi -> trip = max(0, hi - lo + 1), as the VM's ForFwdInit computes them.
   const Value lo = b().f64_to_i64(get(in(op, 0)));
   const Value hi = b().f64_to_i64(get(in(op, 1)));
   const Value t0 = b().add(b().sub(hi, lo), ci(1));

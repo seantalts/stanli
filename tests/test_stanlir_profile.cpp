@@ -385,11 +385,11 @@ void test_zero_trip_while_and_block_replay_exception() {
     }
   }
 
-  // 3. ColdCtx control-flow profiling regression: valid Core IR kForBlock |
+  // 3. Control-flow profiling regression: valid Core IR kForBlock |
   // kForChunkReduce loop (more value tiles than plan_block_loop's bank
-  // holds, so it rejects the body) with lane-5 Reject executes via
-  // ColdCtx::exec_for_64 and must record child op counts, trip count, and
-  // parent tick attribution after rejection.
+  // holds, so it rejects the body) with lane-5 Reject runs as the VM's
+  // scalar loop (10 trips, fewer than a chunk) and must record child op
+  // counts, trip count, and parent tick attribution after rejection.
   {
     auto M = make([](Builder& b) {
       const ValueId th = b.param(Type::scalar());

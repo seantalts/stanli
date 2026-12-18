@@ -338,7 +338,7 @@ const void* binary_pb_fn(uint32_t op);
 void h_adj_fma_v(IrFrame* f, const AdjRuleSlot* r) noexcept;
 void h_adj_fma_fold(IrFrame* f, const AdjRuleSlot* r) noexcept;
 // LogMix over len elements: y = special_value(LOG_MIX, a, b, c), and its
-// pullback as exec_adj_accum_cold runs it (va, vb, vc, vy, vseed; sa, sb,
+// pullback as ColdCtx::exec_adj_accum runs it (va, vb, vc, vy, vseed; sa, sb,
 // sc; ca, cb, cc; ow).
 int32_t h_log_mix_v(IrFrame* f, const AdjRuleSlot* r) noexcept;
 int32_t h_log_mix_pb(IrFrame* f, const AdjRuleSlot* r) noexcept;

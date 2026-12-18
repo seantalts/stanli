@@ -773,9 +773,9 @@ void Emitter::acc_adj(int64_t byte_off, Value x, bool overwrite, bool neg) {
   store_adj(byte_off, r);
 }
 
-// kCompensated BinaryRule (fold_each): for each element n of the seed, in
-// order, ta = -0.0 + rule and tb = -0.0 + rule, each folded into its active
-// cell (a scalar operand and its cell take every element's term).
+// kCompensated BinaryRule (ColdCtx::exec_adj_accum): for each element n of the
+// seed, in order, ta = -0.0 + rule and tb = -0.0 + rule, each folded into its
+// active cell (a scalar operand and its cell take every element's term).
 bool Emitter::lower_adj_fold_binary(const Op& op) {
   const ValueId da = in(op, 0), db = in(op, 1), va = in(op, 2), vb = in(op, 3),
                 s = in(op, 5);

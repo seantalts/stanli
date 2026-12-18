@@ -8948,18 +8948,16 @@ void test_interp_flat_vm_parity() {
                 same_bits(vals[(size_t)cm.val_offset[c.v]], 3.25));
   }
 
-  // Case 11: Bytecode rollback to PC 0 after spilling >8 inline instructions
-  // must not resurrect stale inline instructions.
-  {
+  // Case 11: an If whose then-arm has lost its Yield (after more than 8
+  // instructions, so the code has spilled). The VM compiles the arm with
+  // an instruction that throws where the yield's copies would go: taking
+  // the valid else arm gives its value, and taking the then-arm throws.
+  for (const bool take_then : {false, true}) {
     Module rm;
     Builder rb(rm);
     const uint32_t rfn = rb.begin_function(FunctionRole::LogProb);
     ValueId cond = rb.param(Type::scalar());
     ValueId one = rb.param(Type::scalar());
-    // If is the very first op (PC 0), with >8 ops in the malformed then-arm
-    // and a valid else-arm yielding `one`. Rolling back after spilling >8
-    // instructions truncates `code` all the way to 0 before emitting
-    // FallbackOp.
     auto res = rb.if_else(
         cond,
         [&]() -> std::vector<ValueId> {
@@ -8972,21 +8970,57 @@ void test_interp_flat_vm_parity() {
     rm.region(rm.op(if_oi).region_id(0)).ops.pop_back();
     layout_values(rm);
     std::vector<double> vals((size_t)rm.n_vals, -99.0);
-    vals[(size_t)rm.val_offset[cond.v]] = 0.0;  // false -> take valid else arm
+    vals[(size_t)rm.val_offset[cond.v]] = take_then ? 1.0 : 0.0;
     vals[(size_t)rm.val_offset[one.v]] = 1.0;
     IrFrame f;
     f.vals = vals.data();
     f.n_vals = (int64_t)vals.size();
     f.pool = rm.pool.data();
     const int32_t rc = interpret(rm, rfn, f);
-    expect_eq("vm_spill_rollback_pc0 rc == 0", (int64_t)rc, (int64_t)0);
-    expect_true("vm_spill_rollback_pc0 out == 1.0",
-                same_bits(vals[(size_t)rm.val_offset[res[0].v]], 1.0));
+    if (!take_then) {
+      expect_eq("if_lost_yield else rc == 0", (int64_t)rc, (int64_t)0);
+      expect_true("if_lost_yield else out == 1.0",
+                  same_bits(vals[(size_t)rm.val_offset[res[0].v]], 1.0));
+      continue;
+    }
+    expect_eq("if_lost_yield then rc == 1", (int64_t)rc, (int64_t)1);
+    bool arity = false;
+    try {
+      if (f.exception) std::rethrow_exception(f.exception);
+    } catch (const std::logic_error& e) {
+      arity = std::string(e.what()) == "StanLIR: yield arity mismatch";
+    }
+    expect_true("if_lost_yield then throws yield arity mismatch", arity);
+  }
+
+  // Case 11b: the VM holds value and adjoint offsets in 32 bits, so a module
+  // with more values than that is refused before it runs.
+  {
+    Module bm;
+    Builder bb(bm);
+    const uint32_t bfn = bb.begin_function(FunctionRole::LogProb);
+    bb.target_add(bb.param(Type::scalar()));
+    layout_values(bm);
+    std::vector<double> vals((size_t)bm.n_vals, 0.0);
+    bm.n_vals = (int64_t)kNone + 1;
+    IrFrame f;
+    f.vals = vals.data();
+    f.n_vals = (int64_t)vals.size();
+    f.pool = bm.pool.data();
+    expect_eq("frame_too_large rc == 1", (int64_t)interpret(bm, bfn, f),
+              (int64_t)1);
+    bool refused = false;
+    try {
+      if (f.exception) std::rethrow_exception(f.exception);
+    } catch (const std::length_error&) {
+      refused = true;
+    }
+    expect_true("frame_too_large throws length_error", refused);
   }
 
   // Case 12: Manually marked kForChunkReduce loop whose body needs more
   // value tiles than the block planner's bank holds must use the 64-lane
-  // canonical chunk-reduction tree in exec_for_64, giving 1.0 for
+  // canonical chunk-reduction tree (the VM's ForChunk), giving 1.0 for
   // [1e16, 1, -1e16, 0, ...] instead of 0.0.
   {
     Module cm;

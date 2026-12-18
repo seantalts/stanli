@@ -551,7 +551,8 @@ int32_t h_fill_ctxs(IrFrame* f, const CtxFill* c) noexcept {
   return 0;
 }
 
-// c += x, compensated into e when e is non-null (fold_each's Acc).
+// c += x, compensated into e when e is non-null (ColdCtx::exec_adj_accum's
+// Acc).
 void h_fold_cell(double* c, double* e, double x) noexcept {
   if (e)
     fold_add(*c, x, *e);
@@ -559,8 +560,8 @@ void h_fold_cell(double* c, double* e, double x) noexcept {
     *c += x;
 }
 
-// The interpreter's compensated UnaryRule (fold_each): per element,
-// t = -0.0 + pullback, then a compensated add into its cell.
+// The interpreter's compensated UnaryRule (ColdCtx::exec_adj_accum): per
+// element, t = -0.0 + pullback, then a compensated add into its cell.
 int32_t h_adj_unary_fold(IrFrame* f, const AdjRuleSlot* r) noexcept {
   try {
     double* const c = f->adj + r->ca;
