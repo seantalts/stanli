@@ -1619,15 +1619,30 @@ struct ColdCtx {
         }
         const int64_t n_idx = L(idx);
         const bool desc = (op.law & kDescending) != 0;
+        // A plain sum over equal consecutive indices stays in a register:
+        // the same adds in the same order as one per element.
+        int64_t prev = -1;
+        double run = 0.0;
         for (int64_t k = 0; k < n_idx; ++k) {
           const int64_t n = desc ? n_idx - 1 - k : k;
           const double raw = iv[n];
-          const int64_t at =
-              raw >= 0.0 && raw < (double)ld && raw == std::trunc(raw)
-                  ? (int64_t)raw
-                  : checked_index(raw, ld);
-          c(at, sv[ls == 1 ? 0 : n]);
+          if (!(raw >= 0.0 && raw < (double)ld && raw == std::trunc(raw))) {
+            if (!kComp && prev >= 0) c.c[prev] = run;
+            checked_index(raw, ld);
+          }
+          const int64_t at = (int64_t)raw;
+          const double x = sv[ls == 1 ? 0 : n];
+          if constexpr (kComp) {
+            c(at, x);
+          } else if (at == prev) {
+            run += x;
+          } else {
+            if (prev >= 0) c.c[prev] = run;
+            run = c.c[at] + x;
+            prev = at;
+          }
         }
+        if (!kComp && prev >= 0) c.c[prev] = run;
         return;
       }
       case AdjMode::GatherFrom: {
@@ -1676,8 +1691,23 @@ struct ColdCtx {
         const int64_t lc = L(c), ld = L(dst);
         const bool want = op.aux != 0;
         const double *cv = V(c), *sv = V(seed);
+        const int64_t len = L(seed);
+        if (!kComp && ld == 1) {  // the plain sum stays in a register
+          double* cd = nullptr;
+          double a = 0.0;
+          for (int64_t n = 0; n < len; ++n)
+            if ((cv[lc == 1 ? 0 : n] != 0.0) == want) {
+              if (!cd) {
+                cd = C(dst);
+                a = cd[0];
+              }
+              a += sv[n];
+            }
+          if (cd) cd[0] = a;
+          return;
+        }
         Acc cd{nullptr, nullptr};
-        for (int64_t n = 0, len = L(seed); n < len; ++n)
+        for (int64_t n = 0; n < len; ++n)
           if ((cv[lc == 1 ? 0 : n] != 0.0) == want) {
             if (!cd.c) cd = acc(0);
             cd(ld == 1 ? 0 : n, sv[n]);
@@ -5358,7 +5388,12 @@ int32_t vm_run_chunk_for(const VmFunc::ChunkLoop& cl, const Module& m,
                          VmScratch& sc, OpProfile* prof,
                          BlockPlanCache* block_plans, int64_t lo, int64_t trip,
                          int64_t& done) {
-  ChunkCapture& cap = sc.chunk;
+  // A chunk loop inside another one's kernel callback takes a capture of
+  // its own.
+  std::unique_ptr<ChunkCapture> own;
+  ChunkCapture* const outer = sc.capture;
+  if (outer) own = std::make_unique<ChunkCapture>();
+  ChunkCapture& cap = outer ? *own : sc.chunk;
   double* const iv = f.vals + cl.iv;
   const size_t base_depth = sc.prof_stack.size();
   // exec_vm starts with an empty loop_overflow; the enclosing loops' frames
@@ -5369,15 +5404,16 @@ int32_t vm_run_chunk_for(const VmFunc::ChunkLoop& cl, const Module& m,
     OpProfile* prof;
     const TapeArena& tape;
     size_t base_depth;
+    ChunkCapture* outer;
     std::vector<VmLoopFrame> saved_loops;
     ~Guard() {
-      sc.capture = nullptr;
+      sc.capture = outer;
       sc.loop_overflow.swap(saved_loops);
       if (prof) {
         while (sc.prof_stack.size() > base_depth) vm_prof_leave(sc, prof, tape);
       }
     }
-  } guard{sc, prof, f.tape, base_depth, {}};
+  } guard{sc, prof, f.tape, base_depth, outer, {}};
   guard.saved_loops.swap(sc.loop_overflow);
   const auto replay_log = [&]() {
     for (const ChunkTerm& t : cap.log) {
@@ -5399,17 +5435,17 @@ int32_t vm_run_chunk_for(const VmFunc::ChunkLoop& cl, const Module& m,
       try {
         rc = exec_vm(*cl.body, m, fn_idx, f, skips, sc, prof, block_plans);
       } catch (...) {
-        sc.capture = nullptr;
+        sc.capture = outer;
         replay_log();
         throw;
       }
       if (rc != 0) {
-        sc.capture = nullptr;
+        sc.capture = outer;
         replay_log();
         return 1;
       }
     }
-    sc.capture = nullptr;
+    sc.capture = outer;
     double tent_lp = f.lp;
     double tent_comp = f.lp_comp;
     bool ok = true;

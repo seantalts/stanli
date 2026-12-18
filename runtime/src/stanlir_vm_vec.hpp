@@ -290,12 +290,14 @@ template <bool kNeg, typename Prod>
       fma_fold_loops<false>(c, e, c_vec, len, prod);
   };
   if (!f) {
-    run([sv](uint32_t n) { return sv[n]; });
+    run([sv](uint32_t n) __attribute__((always_inline)) { return sv[n]; });
   } else if (f_vec) {
-    run([sv, f](uint32_t n) { return sv[n] * f[n]; });
+    run([sv, f](uint32_t n)
+            __attribute__((always_inline)) { return sv[n] * f[n]; });
   } else {
     const double f0 = f[0];
-    run([sv, f0](uint32_t n) { return sv[n] * f0; });
+    run([sv, f0](uint32_t n)
+            __attribute__((always_inline)) { return sv[n] * f0; });
   }
 }
 
