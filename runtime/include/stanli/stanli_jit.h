@@ -30,14 +30,15 @@
  * fuses a * b + c into one FMA. So the JIT is on only where the compiler
  * cannot fuse it either: with -ffp-contract=off, which the package's
  * configure confirms by defining STANLI_FP_CONTRACT_OFF, or on x86-64 for a
- * CPU without FMA (no -march that enables it). */
+ * CPU without FMA3 or FMA4 (no -march that enables either). */
 #if defined(STANLI_JIT_IF_SUPPORTED) && !defined(STANLI_HAS_JIT) &&    \
     !defined(__EMSCRIPTEN__) &&                                        \
     (((defined(__APPLE__) || defined(__linux__)) &&                    \
       (defined(__aarch64__) || defined(__x86_64__))) ||                \
      (defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64)))) && \
     (defined(STANLI_FP_CONTRACT_OFF) ||                                \
-     ((defined(__x86_64__) || defined(_M_X64)) && !defined(__FMA__)))
+     ((defined(__x86_64__) || defined(_M_X64)) && !defined(__FMA__) && \
+      !defined(__FMA4__)))
 #define STANLI_HAS_JIT 1
 #endif
 

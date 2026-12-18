@@ -392,21 +392,30 @@ class ConfigureTest(unittest.TestCase):
         """linker_option is what the fake compiler does when asked to link
         with -Wl,--no-keep-memory, and fp_option what it does when asked to
         compile with -ffp-contract=off: "" rejects it, "ok" accepts it and
-        "warn" accepts it with a message."""
+        "warn" accepts it with a message. "fused" accepts it but writes a
+        fused multiply-add, as when a later flag (-ffast-math) wins."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
             (tmp / "bin").mkdir()
             cc = tmp / "cc"
             link = {"": "exit 1", "ok": "exit 0",
                     "warn": "echo 'ld: warning: ignored'; exit 0"}
+            # The assembly that the compiler writes to its -o file.
+            asm = {"": "exit 1", "ok": "echo 'ret' > \"$out\"; exit 0",
+                   "warn": "echo 'warning: ignored'; "
+                           "echo 'ret' > \"$out\"; exit 0",
+                   "fused": "echo 'fmadd d0, d1, d0, d2' > \"$out\"; exit 0"}
             cc.write_text(
                 "#!/bin/sh\n"
                 f'case "$*" in *-dumpmachine*) echo {machine}; exit 0 ;; esac\n'
                 f'case "$*" in *--no-keep-memory*) {link[linker_option]} ;; esac\n'
-                f'case "$*" in *-ffp-contract=off*) {link[fp_option]} ;; esac\n'
+                'out=; prev=\n'
+                'for a in "$@"; do [ "$prev" = -o ] && out=$a; prev=$a; done\n'
+                f'case "$*" in *-ffp-contract=off*) {asm[fp_option]} ;; esac\n'
                 "exit 1\n")
             r = tmp / "bin/R"
             r.write_text(f'#!/bin/sh\ncase "$*" in *CPICFLAGS*) echo -fpic ;;'
+                         ' *CXX20PICFLAGS*) echo -fpic ;;'
                          ' *CXX20STD*) echo -std=gnu++20 ;;'
                          ' *CXX20FLAGS*) echo -O2 ;;'
                          f' *) echo {cc} ;; esac\n')
@@ -461,6 +470,14 @@ class ConfigureTest(unittest.TestCase):
             "PKG_CPPFLAGS = -Iinclude "
             "-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false "
             "-DSTANLI_FP_CONTRACT_OFF\n" +
+            self.LIBS.replace("PKG_CXXFLAGS = ",
+                              "PKG_CXXFLAGS = -ffp-contract=off"))
+
+    def test_a_later_flag_that_fuses_keeps_the_jit_off(self):
+        self.assertEqual(
+            self.run_configure("aarch64-unknown-linux-gnu", fp_option="fused"),
+            "PKG_CPPFLAGS = -Iinclude "
+            "-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false\n" +
             self.LIBS.replace("PKG_CXXFLAGS = ",
                               "PKG_CXXFLAGS = -ffp-contract=off"))
 

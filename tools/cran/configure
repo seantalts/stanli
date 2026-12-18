@@ -29,21 +29,32 @@ esac
 # one FMA either: Clang does by default, and GCC does with -std=gnu++20, on
 # CPUs that have FMA (ARM64 always; x86-64 only when -march enables it).
 # -ffp-contract=off is a GCC and Clang flag, not a portable one, so
-# Makevars.in cannot name it. configure adds it only when the C++ compiler
-# accepts it without a message, and then defines STANLI_FP_CONTRACT_OFF,
-# without which runtime/include/stanli/stanli_jit.h leaves the JIT off
-# wherever the compiler could fuse.
+# Makevars.in cannot name it. configure adds it when the C++ compiler accepts
+# it without a message. R puts PKG_CXXFLAGS before CXX20FLAGS, where a flag
+# such as -ffp-contract=fast or -ffast-math would win, so configure compiles
+# a * b + c to assembly with the flags in that order and defines
+# STANLI_FP_CONTRACT_OFF only when no fused multiply-add comes out. Without
+# it, runtime/include/stanli/stanli_jit.h leaves the JIT off wherever the
+# compiler could fuse.
 cxx=`"${R_HOME}/bin/R" CMD config CXX20`
 cxxstd=`"${R_HOME}/bin/R" CMD config CXX20STD`
+cxxpicflags=`"${R_HOME}/bin/R" CMD config CXX20PICFLAGS`
 cxxflags=`"${R_HOME}/bin/R" CMD config CXX20FLAGS`
 fp_cxxflags=
 mkdir conftest.dir || exit 1
 printf 'double stanli_conftest(double a, double b, double c) { return a * b + c; }\n' \
   > conftest.dir/t.cpp
-if $cxx $cxxstd $cxxflags -ffp-contract=off -c -o conftest.dir/t.o conftest.dir/t.cpp \
-    > conftest.dir/log 2>&1 && test ! -s conftest.dir/log; then
+if $cxx $cxxstd -ffp-contract=off $cxxpicflags $cxxflags -S \
+    -o conftest.dir/t.s conftest.dir/t.cpp > conftest.dir/log 2>&1 &&
+    test ! -s conftest.dir/log; then
   fp_cxxflags=-ffp-contract=off
-  arch_cppflags="$arch_cppflags -DSTANLI_FP_CONTRACT_OFF"
+  # The fused instructions of ARM64 (fmadd, fnmsub, ...) and x86-64 (FMA3
+  # vfmadd231sd, FMA4 vfmaddsd, ...).
+  if test -s conftest.dir/t.s &&
+      ! grep -i -E 'fn?m(add|sub)|vfn?m(add|sub)' conftest.dir/t.s \
+        > /dev/null 2>&1; then
+    arch_cppflags="$arch_cppflags -DSTANLI_FP_CONTRACT_OFF"
+  fi
 fi
 rm -rf conftest.dir
 libs=`"${R_HOME}/bin/Rscript" tools/ldflags.R` || exit 1
@@ -70,12 +81,11 @@ sed -e "s|@STANLI_ARCH_CPPFLAGS@|$arch_cppflags|" \
     -e "s|@STANLI_FP_CXXFLAGS@|$fp_cxxflags|" \
     -e "s|@STANLI_LIBS@|$libs|" src/Makevars.in > src/Makevars
 echo "stanli: target $machine${arch_cppflags:+, $arch_cppflags}"
-if [ -n "$fp_cxxflags" ]; then
-  echo "stanli: compiling C++ with $fp_cxxflags"
-else
-  echo "stanli: the C++ compiler does not take -ffp-contract=off;" \
-    "the JIT is on only for x86-64 CPUs without FMA"
-fi
+case "$arch_cppflags" in
+  *STANLI_FP_CONTRACT_OFF*) echo "stanli: compiling C++ with $fp_cxxflags" ;;
+  *) echo "stanli: the C++ compiler may fuse a * b + c;" \
+       "the JIT is on only for x86-64 CPUs without FMA" ;;
+esac
 case "$libs" in
   *--no-keep-memory*) echo "stanli: linking with -Wl,--no-keep-memory" ;;
 esac
