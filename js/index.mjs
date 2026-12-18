@@ -5,8 +5,8 @@
 //
 //   import { compile, sample } from "@seantalts/stanli";
 //   const { mir } = await compile({ code });
-//   const fits = await Promise.all([1, 2, 3, 4].map((c) =>
-//       sample({ mir, data, seed: c })));
+//   const fits = await Promise.all([1, 2, 3, 4].map((chainId) =>
+//       sample({ mir, data, seed: 1, chainId })));
 //
 // Workers pool up to the hardware's concurrency, so independent calls --
 // one chain each -- run simultaneously. Compiling once and passing `mir`
@@ -320,6 +320,14 @@ export function compile(opts) {
   return request({ cmd: "compile", code: opts.code, stanc: true }, opts);
 }
 
+// A chain id as CmdStan takes it: an integer from 0 to 2^31 - 1.
+function chainIdOption(value) {
+  if (value == null) return 1;
+  if (!Number.isInteger(value) || value < 0 || value > 2147483647)
+    throw new RangeError("chainId must be an integer from 0 to 2147483647");
+  return value;
+}
+
 function pathfinderInitOptions(value) {
   if (value == null) return null;
   if (typeof value !== "object" || Array.isArray(value))
@@ -354,13 +362,19 @@ function pathfinderInitOptions(value) {
  * @param {Object|string} [opts.data]  Data as an object or JSON text.
  * @param {number} [opts.seed=1]       Run seed: transformed-data RNG at
  *   model construction (as CmdStan seeds it), then sampler and GQ RNG.
+ * @param {number} [opts.chainId=1]    Which chain of the run this is, an
+ *   integer from 0 to 2147483647. Chains of one run share `seed` and take
+ *   chain ids 1, 2, ..., as in CmdStan, Python and R: each chain then
+ *   gets its own sampler stream, and all chains see the same
+ *   transformed data.
  * @param {number} [opts.warmup=1000]
  * @param {number} [opts.samples=1000]
  * @param {number} [opts.delta=0.8]    Adaptation target acceptance (NUTS).
  * @param {Object} [opts.pathfinderInit]  Generate the NUTS start with
  *   single-path Pathfinder. `{}` uses defaults; supported keys are
  *   `numIterations`, `numElboDraws`, `historySize`, and `initRadius`.
- *   The sampling seed controls both stages. NUTS only; no PSIS resampling.
+ *   The seed and chain id control both stages. NUTS only; no PSIS
+ *   resampling.
  * @param {string} [opts.sampler="nuts"]  "nuts", "walnuts" (within-orbit
  *   adaptive step-length NUTS, arXiv:2506.18746), or "pathfinder"
  *   (a normal approximation fitted along an L-BFGS path). Pathfinder
@@ -402,7 +416,8 @@ function pathfinderInitOptions(value) {
  *   parameters, transformed parameters, and generated quantities.
  *   NUTS also returns post-warmup samplerStats in draw-major order:
  *   lp__, accept_stat__, stepsize__, treedepth__, n_leapfrog__,
- *   divergent__, energy__. Other methods return null for samplerStats.
+ *   divergent__, energy__, and `maxDepth`, the maximum treedepth the run
+ *   used. Other methods return null for samplerStats and maxDepth.
  */
 // JSON.stringify writes null for a non-finite number, which Stan's data
 // reader rejects. It takes these quoted tokens.
@@ -416,6 +431,7 @@ export function sample(opts) {
   const sampler = opts.sampler === "walnuts" || opts.sampler === "pathfinder"
       ? opts.sampler : "nuts";
   const pathfinderInit = pathfinderInitOptions(opts.pathfinderInit);
+  const chainId = chainIdOption(opts.chainId);
   if (pathfinderInit && sampler !== "nuts")
     throw new RangeError("pathfinderInit is available only with NUTS");
   return request({
@@ -428,6 +444,7 @@ export function sample(opts) {
         ? opts.data
         : JSON.stringify(opts.data || {}, stanNumber),
     seed: opts.seed == null ? 1 : opts.seed,
+    chainId,
     warmup: opts.warmup == null ? 1000 : opts.warmup,
     samples: opts.samples == null ? 1000 : opts.samples,
     delta: opts.delta == null ? 0.8 : opts.delta,

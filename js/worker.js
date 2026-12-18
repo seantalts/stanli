@@ -1,9 +1,8 @@
 // The sampling worker: stanc3 (js_of_ocaml) compiles the model to MIR,
 // stanli.wasm lowers it and runs NUTS or WALNUTS. Everything heavy lives
 // here so the page never blocks. Protocol: {cmd: "run", code, dataJson,
-// seed, warmup, samples, delta, sampler, maxError, pathfinderInit} in;
-// {status} progress
-// messages and one {done} or {error} out. `sampler` is "nuts",
+// seed, chainId, warmup, samples, delta, sampler, maxError, pathfinderInit}
+// in; {status} progress messages and one {done} or {error} out. `sampler` is "nuts",
 // "walnuts" or "pathfinder".
 "use strict";
 importScripts("stanli.js");
@@ -94,6 +93,11 @@ function withWasmScope(M, fn) {
   }
 }
 
+// The chain id of a run request; 1 when the request has none.
+function chainIdOf(req) {
+  return req.chainId ?? 1;
+}
+
 // The stanli compiler (stanc3 plus the portable-MIR encoder) loads only when
 // a request arrives with Stan source. Apps that ship a fixed model compile it
 // to MIR ahead of time and never pay for the compiler.
@@ -158,9 +162,9 @@ function diagnose(M, req) {
 // but the climb itself streams out iterate by iterate so the page can
 // animate it.
 //
-// chain_id is 1, which is what the worker's NUTS chain uses too, so
-// Pathfinder and a NUTS chain given the same seed start from the exact
-// same point. lp and lp_approx per draw are available from the same
+// The NUTS and WALNUTS chains take the same (seed, chain id), so Pathfinder
+// and a chain given the same pair start from the exact same point. lp and
+// lp_approx per draw are available from the same
 // call and left unasked-for here: k-hat, the one thing the page shows
 // them for, already comes back computed.
 function runPathfinder(M, model, req, numDraws, drawsPtr, errPtr, errLen) {
@@ -171,9 +175,9 @@ function runPathfinder(M, model, req, numDraws, drawsPtr, errPtr, errLen) {
       path.push({ iter, lp });
       if (req.live) postMessage({ live: { phase: "path", iter, lp } });
     }, "vidi");
-    const rc = M._stanli_run_pathfinder(model, req.seed >>> 0, 1, numDraws,
-                                        drawsPtr, 0, 0, sumPtr, cbPtr, 0,
-                                        errPtr, errLen);
+    const rc = M._stanli_run_pathfinder(model, req.seed >>> 0,
+                                        chainIdOf(req), numDraws, drawsPtr, 0,
+                                        0, sumPtr, cbPtr, 0, errPtr, errLen);
     const sum = Array.from(M.HEAPF64.subarray(sumPtr / 8, sumPtr / 8 + 4));
     if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
     return { path, khat: sum[0], selectedIter: sum[1], selectedElbo: sum[2],
@@ -182,8 +186,8 @@ function runPathfinder(M, model, req, numDraws, drawsPtr, errPtr, errLen) {
 }
 
 // Fit a single Pathfinder approximation and draw one unconstrained start for
-// this worker's NUTS chain. A page runs chains in separate workers, each with
-// its already-established per-chain seed, so the starts and subsequent chains
+// this worker's NUTS chain. A page runs chains in separate workers, each
+// with its own (seed, chain id), so the starts and subsequent chains
 // reproduce together without sharing mutable WASM state.
 function runPathfinderInit(M, model, req, initPtr, errPtr, errLen) {
   const opts = req.pathfinderInit;
@@ -193,7 +197,8 @@ function runPathfinderInit(M, model, req, initPtr, errPtr, errLen) {
         postMessage({ live: { phase: "pathfinder-init", iter, lp } });
     }, "vidi");
     const rc = M._stanli_pathfinder_inits(
-        model, req.seed >>> 0, 1, 1, opts.numIterations, opts.numElboDraws,
+        model, req.seed >>> 0, chainIdOf(req), 1, opts.numIterations,
+        opts.numElboDraws,
         opts.historySize, opts.initRadius, initPtr, cbPtr, 0, errPtr, errLen);
     if (rc !== 0)
       throw new Error("Pathfinder initialization failed: " +
@@ -224,7 +229,7 @@ function structLayout(M, type) {
 // draws, and a rejected generated quantity leaves a row of NaN. When `live`
 // is given, live.onRow(i, rowPtr) sees each stored output row as it is
 // written and live.onWarmup(i) each warmup transition. Returns the output
-// rows and the sampler columns, draw-major.
+// rows and the sampler columns, draw-major, and the run's maximum treedepth.
 function sampleNuts(M, model, req, warmup, samples, initPtr, width, live,
                     errPtr, errLen) {
   return withWasmScope(M, ({ alloc, addFn }) => {
@@ -240,7 +245,7 @@ function sampleNuts(M, model, req, warmup, samples, initPtr, width, live,
       new Int32Array(M.HEAPF64.buffer, optsPtr + so.fields[field], 1)[0] = v;
     u32("seed", req.seed >>> 0);
     i32("chains", 1);
-    i32("chain_id", 1);
+    i32("chain_id", chainIdOf(req));
     i32("warmup", warmup);
     i32("samples", samples);
     new Float64Array(M.HEAPF64.buffer, optsPtr + so.fields.delta, 1)[0] =
@@ -266,6 +271,8 @@ function sampleNuts(M, model, req, warmup, samples, initPtr, width, live,
     return {
       values: M.HEAPF64.slice(valuesPtr / 8, valuesPtr / 8 + samples * width),
       stats: M.HEAPF64.slice(statsPtr / 8, statsPtr / 8 + samples * 7),
+      maxDepth: new Int32Array(M.HEAPF64.buffer,
+                               optsPtr + so.fields.max_depth, 1)[0],
     };
   });
 }
@@ -351,16 +358,19 @@ function sampleUnconstrained(M, model, req, sampler, warmup, samples, out,
           live.onRow(i, rowPtr);
         }, "viii");
       }
-      const rc = M._stanli_sample_walnuts_stream(
-          model, req.seed >>> 0, warmup, samples, +req.maxError || 0,
-          drawsPtr, cbPtr, 0, errPtr, errLen);
+      // The start is drawn in (-2, 2) as for NUTS. WALNUTS has no
+      // counterpart for most NUTS sampler columns, so it returns no stats.
+      const rc = M._stanli_sample_walnuts_stats_init(
+          model, req.seed >>> 0, chainIdOf(req), warmup, samples,
+          +req.maxError || 0, 2, 0, drawsPtr, 0, cbPtr, 0, errPtr, errLen);
       if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
       if (badDraw >= 0) throw new Error("constrain failed on draw " + badDraw);
     }
     if (!rows) {
       rows = new Float64Array(nCon * samples);
       if (!rowPtr) rowPtr = alloc(8 * nCon);
-      if (useWa) M._stanli_wa_seed_chain(model, req.seed >>> 0, 1);
+      if (useWa)
+        M._stanli_wa_seed_chain(model, req.seed >>> 0, chainIdOf(req));
       for (let s = 0; s < samples; ++s) {
         if (useWa) {
           if (M._stanli_wa_row(model, drawsPtr + 8 * s * n, rowPtr) !== 0)
@@ -437,6 +447,7 @@ function runModel(M, req, mir, t0, tStanc, say) {
 
       let pf = null;
       let samplerStats = null;
+      let maxDepth = null;  // NUTS only
       let rows = null;  // output rows, draw-major
       if (sampler !== "nuts") {
         ({ rows, pf } = sampleUnconstrained(
@@ -453,6 +464,7 @@ function runModel(M, req, mir, t0, tStanc, say) {
                                live, errPtr, errLen);
         rows = run.values;
         samplerStats = run.stats;
+        maxDepth = run.maxDepth;
       }
       const tSample = performance.now();
 
@@ -465,7 +477,7 @@ function runModel(M, req, mir, t0, tStanc, say) {
       postMessage({
         done: {
           names, samples, generatedStart, pathfinder: pf, sampler,
-          maxDepth: pathfinder ? null : 10,
+          maxDepth,
           samplerStats: samplerStats ? samplerStats.buffer : null,
           exactLp: M._stanli_exact_lp() !== 0,
           columns: cols.buffer,

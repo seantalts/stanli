@@ -5,7 +5,9 @@
 // allocation is checked: a null malloc is out of memory and nothing is
 // written at address 0, a size past 32 bits never reaches malloc, and a
 // failed constrain call fails the run. A runtime that fails to load once is
-// loaded again by the next request that needs it.
+// loaded again by the next request that needs it. The diagnostics text and
+// counts come from one native call, NUTS passes no per-chain report buffer,
+// and the chain id of a request reaches every sampler.
 //
 //   node tests/test_worker_leaks.cjs js/worker.js
 "use strict";
@@ -29,6 +31,9 @@ function makeMockWasm(overrides = {}) {
   let nextFn = 1;
   let constrainCalls = 0;
   let diagnoseCalls = 0;
+  // The chain id each native entry point received, by entry point.
+  const chainIds = {};
+  const sawChain = (fn, id) => { (chainIds[fn] ||= []).push(id); };
   let lastModelOptsSeed = null;
   // Every size passed to malloc, and how many calls returned a block.
   const mallocSizes = [];
@@ -76,6 +81,7 @@ function makeMockWasm(overrides = {}) {
     ["stanli_sample_opts", "samples", 16, 4, 40],
     ["stanli_sample_opts", "inits", 20, 4, 40],
     ["stanli_sample_opts", "delta", 24, 8, 40],
+    ["stanli_sample_opts", "max_depth", 32, 4, 40],
     ["stanli_metric_opts", "adapt_engaged", 0, 4, 16],
   ];
   // Static layout table in low memory (not tracked in liveAllocs).
@@ -168,7 +174,9 @@ function makeMockWasm(overrides = {}) {
       f64[outPtr / 8 + 1] = f64[inPtr / 8 + 1] + 20;
       return 0;
     },
-    _stanli_wa_seed_chain: () => {},
+    _stanli_wa_seed_chain: (_m, _seed, chainId) => {
+      sawChain("wa_seed_chain", chainId);
+    },
     _stanli_wa_row: (_m, inPtr, outPtr) => {
       if (overrides.failWaRow) return -1;
       if (!inPtr || !outPtr) return 1;
@@ -176,8 +184,16 @@ function makeMockWasm(overrides = {}) {
       f64[outPtr / 8 + 1] = f64[inPtr / 8 + 1] + 200;
       return 0;
     },
-    _stanli_sample_walnuts_stream: (_m, _seed, warmup, samples, _me,
-                                    drawsPtr, cbPtr, _u, errPtr, errLen) => {
+    // As in capi.cpp: the worker asks for no stats and no init, and the
+    // start radius of NUTS.
+    _stanli_sample_walnuts_stats_init: (_m, _seed, chainId, warmup, samples,
+                                        _me, initRadius, initPtr, drawsPtr,
+                                        statsPtr, cbPtr, _u, errPtr,
+                                        errLen) => {
+      sawChain("walnuts", chainId);
+      assert.equal(initRadius, 2);
+      assert.equal(initPtr, 0);
+      assert.equal(statsPtr, 0);
       if (overrides.failWalnuts) {
         writeCString(errPtr, "walnuts failed", errLen);
         return -1;
@@ -195,8 +211,9 @@ function makeMockWasm(overrides = {}) {
     },
     // As in capi.cpp: null draws and summary are optional, so a null
     // buffer is skipped and the call still succeeds.
-    _stanli_run_pathfinder: (_m, _s, _cid, numDraws, drawsPtr, _lp, _lpa,
+    _stanli_run_pathfinder: (_m, _s, chainId, numDraws, drawsPtr, _lp, _lpa,
                              sumPtr, _cb, _u, errPtr, errLen) => {
+      sawChain("pathfinder", chainId);
       if (overrides.failPathfinder) {
         writeCString(errPtr, "pathfinder failed", errLen);
         return -1;
@@ -208,8 +225,9 @@ function makeMockWasm(overrides = {}) {
       if (sumPtr) f64.set([0.5, 3, -1, 2], sumPtr / 8);
       return 0;
     },
-    _stanli_pathfinder_inits: (_m, _s, _cid, _chains, _ni, _ne, _hs, _ir,
+    _stanli_pathfinder_inits: (_m, _s, chainId, _chains, _ni, _ne, _hs, _ir,
                                initPtr, _cb, _u, errPtr, errLen) => {
+      sawChain("pathfinder_inits", chainId);
       if (!initPtr) {
         writeCString(errPtr, "null inits buffer", errLen);
         return 1;
@@ -218,7 +236,10 @@ function makeMockWasm(overrides = {}) {
       f64[initPtr / 8 + 1] = -0.25;
       return 0;
     },
-    _stanli_sample_opts_init: (ptr) => { new Uint8Array(buf, ptr, 40).fill(0); },
+    _stanli_sample_opts_init: (ptr) => {
+      new Uint8Array(buf, ptr, 40).fill(0);
+      new Int32Array(buf, ptr + 32, 1)[0] = overrides.maxDepth ?? 10;
+    },
     _stanli_metric_opts_init: (ptr) => { new Uint8Array(buf, ptr, 16).fill(0); },
     // As in capi.cpp: null stats and values are optional, so a null buffer
     // is skipped and the call still succeeds.
@@ -238,6 +259,7 @@ function makeMockWasm(overrides = {}) {
       }
       const o = new Int32Array(buf, optsPtr, 5);
       const warmup = o[3], samples = o[4];
+      sawChain("nuts", o[2]);
       const cb = cbPtr ? liveFns.get(cbPtr) : null;
       const total = BigInt(warmup + samples);
       for (let i = 0; i < warmup; ++i)
@@ -276,8 +298,8 @@ function makeMockWasm(overrides = {}) {
       assert.equal(liveModels.size, 0, label + ": leaked models: " + liveModels.size);
       assert.equal(liveFns.size, 0, label + ": leaked functions: " + liveFns.size);
     },
-    stats: () => ({ constrainCalls, diagnoseCalls, lastModelOptsSeed,
-                   mallocSizes, mallocs }),
+    stats: () => ({ constrainCalls, diagnoseCalls, chainIds,
+                   lastModelOptsSeed, mallocSizes, mallocs }),
     sentinelIntact: () => f64[0] === SENTINEL,
   };
 }
@@ -562,6 +584,40 @@ async function runWorker(overrides, req) {
     mock.assertClean(label);
   }
   process.off("unhandledRejection", onUnhandled);
+
+  // 12. The chain id reaches every native entry point that takes one, and
+  // defaults to 1. maxDepth is the max_depth that NUTS ran with, read from
+  // the runtime's options, and null for WALNUTS and Pathfinder.
+  for (const chainId of [undefined, 0, 3, 2147483647]) {
+    const want = chainId ?? 1;
+    const at = (label) => label + ", chainId " + chainId;
+    const runs = [
+      ["nuts", {}, { sampler: "nuts", pathfinderInit: pfInit },
+       ["pathfinder_inits", "nuts"]],
+      ["walnuts", { useWa: true }, { sampler: "walnuts", live: true },
+       ["walnuts", "wa_seed_chain"]],
+      ["pathfinder", { useWa: true }, { sampler: "pathfinder" },
+       ["pathfinder", "wa_seed_chain"]],
+    ];
+    for (const [label, overrides, req, fns] of runs) {
+      const { final, mock } = await runWorker(overrides, {
+        ...run, warmup: 2, samples: 3, chainId, ...req,
+      });
+      assert.ok(final.done, at(label) + ": " + JSON.stringify(final));
+      const seen = mock.stats().chainIds;
+      assert.deepEqual(Object.keys(seen).sort(), [...fns].sort(), at(label));
+      for (const fn of fns) assert.deepEqual(seen[fn], [want], at(label + " " + fn));
+      assert.equal(final.done.maxDepth, label === "nuts" ? 10 : null,
+                   at(label));
+      mock.assertClean(at(label));
+    }
+  }
+  {
+    const { final } = await runWorker({ maxDepth: 7 }, {
+      ...run, warmup: 2, samples: 3, sampler: "nuts",
+    });
+    assert.equal(final.done.maxDepth, 7, "maxDepth comes from the options");
+  }
 
   console.log("test_worker_leaks OK");
 })().catch((err) => {

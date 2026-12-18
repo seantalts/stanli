@@ -878,7 +878,7 @@ function showDiagnostics(parent, f) {
 async function runChains(sampler, opts, nChains, seed, onLive) {
   const results = await Promise.all(
       Array.from({ length: nChains }, (_, c) => sample({
-        ...opts, code: undefined, seed: seed + c, sampler,
+        ...opts, code: undefined, seed, chainId: c + 1, sampler,
         onLive: onLive ? (m) => onLive(c, m) : undefined,
       })));
   const ms = { lower: 0, sample: 0 };
@@ -1181,7 +1181,7 @@ async function runCompare(opts, nChains, seed, compiled, tWall) {
   for (let c = 0; c < nChains; ++c)
     for (const w of ["nuts", "walnuts"])
       jobs.push(sample({
-        ...opts, code: undefined, seed: seed + c, sampler: w,
+        ...opts, code: undefined, seed, chainId: c + 1, sampler: w,
         onLive: (m) => handlers[w](c, m),
       }).then((r) => ({ w, r })));
   const done = await Promise.all(jobs);
@@ -1656,7 +1656,7 @@ async function runNutsPathfinder(opts, nChains, seed, compiled, tWall) {
     }).then((r) => ({ w: "pathfinder", r })));
     for (let c = 0; c < nChains; ++c)
       jobs.push(sample({
-        ...opts, code: undefined, seed: seed + c, sampler: "nuts",
+        ...opts, code: undefined, seed, chainId: c + 1, sampler: "nuts",
         onLive: (m) => nutsHandler(c, m),
       }).then((r) => ({ w: "nuts", r })));
     // The Pathfinder half lands first and its panels settle immediately;

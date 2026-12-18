@@ -3,7 +3,7 @@
 // the pool, and a later call gets a fresh worker. A worker that raises an
 // error or a message error leaves the pool the same way. Calls that need
 // the compiler share one worker, and dispose() and configure() manage the
-// pool. The workers here are stand-ins that never answer a run unless its
+// pool, and sample() checks its chainId. The workers here are stand-ins that never answer a run unless its
 // seed is 99, or 98 when the test calls reply(); they answer every preload
 // and a compile of the code "ok". No wasm build is needed.
 //
@@ -611,6 +611,24 @@ function counted(signal, n = { added: 0, removed: 0 }) {
   lc2.abort();
   await assert.rejects(pair[0], isAbort);
   configure({ maxWorkers: null });
+  dispose();
+
+  // sample() sends chainId 1 when it is omitted and passes an explicit one
+  // through. A chain id outside CmdStan's range, or not an integer, throws
+  // before any worker gets the call.
+  for (const [given, sent] of [[undefined, 1], [null, 1], [0, 0], [4, 4],
+                               [2147483647, 2147483647]]) {
+    await sample({ mir: "m", seed: 99, chainId: given });
+    const last = created.filter((w) => w.posted.length)
+        .map((w) => w.posted[w.posted.length - 1])
+        .filter((m) => m.cmd === "run").pop();
+    assert.equal(last.chainId, sent, "chainId " + given);
+  }
+  const postsBeforeBad = posted();
+  for (const bad of [-1, 1.5, 2147483648, NaN, "2", Infinity])
+    assert.throws(() => sample({ mir: "m", seed: 99, chainId: bad }),
+                  RangeError, "chainId " + String(bad));
+  assert.equal(posted(), postsBeforeBad, "an invalid chainId reached a worker");
   dispose();
 
   completed = true;

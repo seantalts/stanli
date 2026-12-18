@@ -35,6 +35,118 @@ globalThis.Worker = class {
   }
 };
 
+// Byte offsets of a C struct's fields, from the runtime's layout table.
+function structLayout(M, type) {
+  const entries = M._stanli_field_layouts();
+  const fields = {};
+  let size = 0;
+  for (let i = 0; i < Number(M._stanli_n_field_layouts()); ++i) {
+    const e = new Uint32Array(M.HEAPF64.buffer, entries + 20 * i, 5);
+    if (M.UTF8ToString(e[0]) !== type) continue;
+    fields[M.UTF8ToString(e[1])] = e[2];
+    size = e[4];
+  }
+  return { fields, size };
+}
+
+// Draws from the C API called directly, without the worker: one chain with
+// the given (seed, chainId), as output rows, draw-major.
+function nativeDraws(M, mir, dataJson, sampler, seed, chainId, warmup,
+                     samples) {
+  const err = M._malloc(4096);
+  const mo = structLayout(M, "stanli_model_opts");
+  const modelOpts = M._malloc(mo.size);
+  M._stanli_model_opts_init(modelOpts);
+  new Uint32Array(M.HEAPF64.buffer, modelOpts + mo.fields.seed, 1)[0] = seed;
+  const model = M._stanli_model_new_with_opts(
+      M.stringToNewUTF8(mir), M.stringToNewUTF8(dataJson), modelOpts, err,
+      4096);
+  assert(model, M.UTF8ToString(err));
+  const n = Number(M._stanli_n_unconstrained(model));
+  const width = Number(M._stanli_n_output_columns(model));
+  const rows = M._malloc(8 * samples * width);
+  if (sampler === "nuts") {
+    const so = structLayout(M, "stanli_sample_opts");
+    const sm = structLayout(M, "stanli_metric_opts");
+    const opts = M._malloc(so.size);
+    const metric = M._malloc(sm.size);
+    M._stanli_sample_opts_init(opts);
+    M._stanli_metric_opts_init(metric);
+    const i32 = (f, v) => {
+      new Int32Array(M.HEAPF64.buffer, opts + so.fields[f], 1)[0] = v;
+    };
+    i32("seed", seed);
+    i32("chains", 1);
+    i32("chain_id", chainId);
+    i32("warmup", warmup);
+    i32("samples", samples);
+    assert.equal(M._stanli_sample_multi_metric(
+        model, opts, metric, 0, 0, 0, rows, 0, 0, 0, 0, 0, 0, err, 4096), 0,
+        M.UTF8ToString(err));
+  } else {
+    const draws = M._malloc(8 * samples * n);
+    assert.equal(M._stanli_sample_walnuts_stats_init(
+        model, seed, chainId, warmup, samples, 0, 2, 0, draws, 0, 0, 0, err,
+        4096), 0, M.UTF8ToString(err));
+    for (let s = 0; s < samples; ++s)
+      assert.equal(M._stanli_constrain(model, draws + 8 * s * n,
+                                       rows + 8 * s * width), 0);
+  }
+  const out = M.HEAPF64.slice(rows / 8, rows / 8 + samples * width);
+  M._stanli_model_free(model);
+  return { out, width };
+}
+
+// Chains of one run share a seed and differ by chain id, as in CmdStan,
+// Python and R. Transformed data that draws from an RNG is drawn from the
+// seed alone, so every chain of the run sees the same value. The chain id
+// gives each chain its own sampler stream, and the worker's draws for a
+// (seed, chain id) are the C API's own.
+async function checkChainIds(compile, sample, regression, regressionData) {
+  const td = (await compile({ code: `
+    transformed data { real mu = normal_rng(0, 10); }
+    parameters { real x; }
+    model { x ~ normal(mu, 1); }
+    generated quantities { real mu_out = mu; }` })).mir;
+  const run = (opts) => sample({ mir: td, warmup: 100, samples: 50, ...opts });
+  const [c1, c2, other] = await Promise.all([
+    run({ seed: 11, chainId: 1 }), run({ seed: 11, chainId: 2 }),
+    run({ seed: 12, chainId: 1 })]);
+  assert.equal(c1.columns.mu_out[0], c2.columns.mu_out[0],
+               "chains of one seed share transformed data");
+  assert(c1.columns.mu_out.every((v) => v === c1.columns.mu_out[0]));
+  assert.notEqual(c1.columns.mu_out[0], other.columns.mu_out[0],
+                  "another seed draws other transformed data");
+  assert.notDeepEqual(Array.from(c1.columns.x), Array.from(c2.columns.x),
+                      "chain ids give each chain its own stream");
+  // chainId 1 is the default.
+  const omitted = await run({ seed: 11 });
+  assert.deepEqual(Array.from(omitted.columns.x), Array.from(c1.columns.x));
+
+  const { mir } = await compile({ code: regression });
+  const dataJson = JSON.stringify(regressionData);
+  const M = await createStanli();
+  for (const sampler of ["nuts", "walnuts"])
+    for (const chainId of [1, 2, 7]) {
+      const fit = await sample({ mir, data: regressionData, seed: 5, chainId,
+                                 sampler, warmup: 150, samples: 40 });
+      const { out, width } = nativeDraws(M, mir, dataJson, sampler, 5,
+                                         chainId, 150, 40);
+      assert.equal(width, fit.names.length);
+      fit.names.forEach((name, j) => {
+        for (let s = 0; s < 40; ++s)
+          assert(Object.is(fit.columns[name][s], out[s * width + j]),
+                 `${sampler} chain ${chainId} ${name}[${s}] differs from ` +
+                 "the C API");
+      });
+    }
+  // Pathfinder takes the chain id too: another id is another path.
+  const [p1, p2] = await Promise.all([1, 2].map((chainId) => sample({
+    mir, data: regressionData, seed: 5, chainId, sampler: "pathfinder",
+    samples: 20 })));
+  assert.notDeepEqual(Array.from(p1.columns.a), Array.from(p2.columns.a));
+}
+
 (async () => {
   const wrapper = path.resolve(process.argv[4] || "js/index.mjs");
   const { compile, sample, diagnose, diagnoseReport } =
@@ -43,9 +155,9 @@ globalThis.Worker = class {
     parameters { real x; real y; }
     model { x ~ normal(0, 1); y ~ normal(10, 2); }` });
   const live = [];
-  const fits = await Promise.all([1, 2, 3, 4].map((seed) => sample({
-    mir, seed, warmup: 500, samples: 1000,
-    onLive: seed === 1 ? (message) => live.push(message) : undefined,
+  const fits = await Promise.all([1, 2, 3, 4].map((chainId) => sample({
+    mir, seed: 1, chainId, warmup: 500, samples: 1000,
+    onLive: chainId === 1 ? (message) => live.push(message) : undefined,
   })));
   for (const fit of fits) {
     assert.equal(fit.sampler, "nuts");
@@ -118,6 +230,7 @@ globalThis.Worker = class {
     const fit = await sample({ mir, sampler, warmup: 100, samples: 100 });
     assert.equal(fit.sampler, sampler);
     assert.equal(fit.samplerStats, null);
+    assert.equal(fit.maxDepth, null, sampler + " has no treedepth");
     await assert.rejects(diagnose(fit), /diagnose requires/);
   }
   const gq = await sample({ code: `
@@ -141,7 +254,10 @@ globalThis.Worker = class {
   assert(unset.samplerStats.every(Number.isFinite));
   for (const name of unset.names) assert(unset.columns[name].every(Number.isFinite));
 
-  console.log("test_worker_diagnostics OK: clean, failing, short, and unsupported fits");
+  await checkChainIds(compile, sample, regression, regressionData);
+
+  console.log("test_worker_diagnostics OK: clean, failing, short, and " +
+              "unsupported fits, chain ids");
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;
