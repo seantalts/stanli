@@ -217,11 +217,16 @@ class CompensatedSum {
 // x[0] + ... + x[n - 1] in order with Knuth's two-sum, adding the rounding
 // errors at the end: compensated_sum's accuracy for a short sum, with one
 // dependent addition per term. [1e16, 1, -1e16, 1] sums to 2, where a plain
-// sum gives 1. An infinite or NaN total comes back without its correction.
-inline double compensated_sum_in_order(const double* x, int64_t n) {
+// sum gives 1. Falls back to compensated_sum_in_order on non-finite results
+// so intermediate overflow near DBL_MAX recovers identically to
+// compensated_sum.
+inline double compensated_sum_short(const double* x, int64_t n) {
   double sum = 0.0, error = 0.0;
   for (int64_t i = 0; i < n; ++i) two_sum_into(sum, x[i], error);
-  return std::isfinite(sum) ? sum + error : sum;
+  const double r = std::isfinite(sum) ? sum + error : sum;
+  if (std::isfinite(r)) [[likely]]
+    return r;
+  return compensated_sum_in_order(x, n);
 }
 
 // The sum of x[0, n) with a SumGrouping: a Pairwise sum is pairwise at any
@@ -232,8 +237,7 @@ inline double sum_grouped(const double* x, int64_t n, SumGrouping grouping) {
   if (n == 0) return 0.0;
   if (grouping == SumGrouping::Pairwise) return pairwise_sum(x, n);
   if (n > kPlainSumMax) return compensated_sum(x, n);
-  if (grouping == SumGrouping::Compensated)
-    return compensated_sum_in_order(x, n);
+  if (grouping == SumGrouping::Compensated) return compensated_sum_short(x, n);
   double sum = 0.0;
   for (int64_t i = 0; i < n; ++i) sum += x[i];
   return sum;
