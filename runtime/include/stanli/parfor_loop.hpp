@@ -3,9 +3,9 @@
 //
 // A top-level StanLIR::For loop with no loop-carried values (pure TargetAdd
 // reduction, no Print/Rng/stateful/nested-parallel effects) and static work
-// above kParForMinWorkNs is outlined once into a single child StanLirProgram
-// taking (lo, hi, captured...) and replaced in the parent by CallKernel
-// (OP_PAR_FOR) + TargetAdd.
+// above kLoopChunkCost.split_min_ns is outlined once into a single child
+// StanLirProgram taking (lo, hi, captured...) and replaced in the parent by
+// CallKernel (OP_PAR_FOR) + TargetAdd.
 //
 // At runtime, OP_PAR_FOR runs a fixed contiguous chunk partition depending
 // only on (lo, hi, chunks) — never on threads_per_chain, active chains, or
@@ -18,11 +18,12 @@
 //
 // threads_per_chain left on auto (capi.h) gives a sampling chain spare
 // cores only for these loops (auto_threads_per_chain), and a loop uses
-// them only once its measured serial time reaches kParForAutoMinNs. A
+// them only once its measured serial time reaches kParallelDispatchMinNs. A
 // model with no outlined loop never builds a team.
 #ifndef STANLI_PARFOR_LOOP_HPP
 #define STANLI_PARFOR_LOOP_HPP
 
+#include <stanli/parallel_chunk.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_runner.hpp>
 
@@ -33,24 +34,20 @@
 
 namespace stanli {
 
-// Static estimated total loop work (forward + backward, in nanoseconds) below
-// which a kParallelSafe For loop is NOT outlined (zero overhead on small-N
-// models).
-inline constexpr double kParForMinWorkNs = 200'000.0;
-// Target work per chunk (nanoseconds) and upper bound on chunks.
-inline constexpr double kParForChunkNs = 30'000.0;
-inline constexpr int64_t kParForMaxChunks = 32;
-// Estimated work below which OP_PAR_FOR stays serial even if a team exists
-// (unless a test override forced outlining).
-inline constexpr double kParForDispatchMinNs = 200'000.0;
+// A kParallelSafe For loop is outlined only when its static estimated work
+// (forward and backward) reaches kLoopChunkCost.split_min_ns
+// (parallel_chunk.hpp), about kLoopChunkCost.chunk_ns of work per chunk,
+// which keeps small-N models free of overhead. OP_PAR_FOR uses a team only
+// above kParallelDispatchMinNs of estimated work (unless a ChunkScope
+// forced the outlining).
+//
 // On a chain whose threads_per_chain was left on auto (a ParForOnly
 // ReduceExecutionContext), an OP_PAR_FOR site first runs its chunks in
 // order on the chain's thread and times the whole loop. Only when the
-// fastest of those runs took at least this long does the site use the
-// team; otherwise it stays serial for the rest of the chain. The choice
-// only changes which thread runs a chunk: the chunks, and so every bit of
-// the result, are the same either way.
-inline constexpr double kParForAutoMinNs = 200'000.0;
+// fastest of those runs took at least kParallelDispatchMinNs does the site
+// use the team; otherwise it stays serial for the rest of the chain. The
+// choice only changes which thread runs a chunk: the chunks, and so every
+// bit of the result, are the same either way.
 // The gradient runs that a site times before it chooses: kParForAutoProbes
 // runs of generated code, or kParForAutoMaxProbes runs of any engine when
 // no generated code arrives (a build or program without the JIT), since an
@@ -71,15 +68,7 @@ struct ParForSpec {
   // chunk whose trips are [c_lo, c_hi] gets elements starting at
   // offset + (c_lo - lo), (c_hi - c_lo + 1) + span of them, and `len` is the
   // child slot's length, the longest chunk plus span.
-  struct Binding {
-    int input = -1;
-    int64_t offset = 0;
-    int64_t len = 0;
-    int64_t at = 0;
-    bool active = false;
-    bool rows = false;
-    int64_t span = 0;
-  };
+  using Binding = ChildWindow;
   std::shared_ptr<const ir::StanLirProgram> program;
   std::vector<Binding> bindings;
   int64_t lo = 0;
@@ -87,57 +76,21 @@ struct ParForSpec {
   int64_t chunks = 1;
   double work_ns = 0.0;
 
-  // floor(total * c / chunks) for 0 <= c <= chunks, without forming
-  // total * c. With total = q * chunks + r, the result is
-  // q * c + floor(r * c / chunks), and r * c < chunks^2 fits in uint64_t
-  // because chunks <= total < 2^32 (loop bounds are 32-bit ints).
-  static int64_t partition_point(int64_t total, int64_t chunks, int64_t c) {
-    const int64_t q = total / chunks;
-    const uint64_t r = (uint64_t)(total % chunks);
-    return q * c + (int64_t)((r * (uint64_t)c) / (uint64_t)chunks);
-  }
-  // The trip count of the longest chunk: ceil(total / chunks).
-  static int64_t longest_chunk(int64_t total, int64_t chunks) {
-    return total / chunks + (total % chunks != 0 ? 1 : 0);
-  }
-  // Chunk c's trips [*c_lo, *c_hi]. The partition depends only on lo, hi
-  // and chunks, never on the thread count.
+  // The partition of the trips [lo, hi]: it depends only on lo, hi and
+  // chunks, never on the thread count.
+  ChunkPlan plan() const { return {hi - lo + 1, chunks, 1, work_ns}; }
+  // Chunk c's trips [*c_lo, *c_hi].
   void chunk_bounds(int64_t c, int64_t* c_lo, int64_t* c_hi) const {
-    const int64_t total = hi - lo + 1;
-    *c_lo = lo + partition_point(total, chunks, c);
-    *c_hi = lo + partition_point(total, chunks, c + 1) - 1;
+    const ChunkPlan p = plan();
+    *c_lo = lo + p.begin(c);
+    *c_hi = lo + p.end(c) - 1;
   }
-  // Binding b's first parent element and element count in chunk c.
-  void window(const Binding& b, int64_t c, int64_t* first,
-              int64_t* count) const {
-    if (!b.rows) {
-      *first = b.offset;
-      *count = b.len;
-      return;
-    }
-    int64_t c_lo = 0, c_hi = 0;
-    chunk_bounds(c, &c_lo, &c_hi);
-    *first = b.offset + (c_lo - lo);
-    *count = c_hi - c_lo + 1 + b.span;
+  // Binding b's parent elements in chunk c.
+  ChildWindow::Slice window(const Binding& b, int64_t c) const {
+    if (!b.rows) return b.slice(0, 0);
+    const ChunkPlan p = plan();
+    return b.slice(p.begin(c), p.end(c) - p.begin(c));
   }
-};
-
-// While it lives, overrides the chunk count for kParallelSafe For loops:
-//   chunks > 0 : force outlining of any kParallelSafe loop with >= 2 trips
-//                into min(chunks, trip_count) chunks (and allow team dispatch
-//                even when work_ns < kParForDispatchMinNs).
-//   chunks < 0 : disable outlining completely.
-//   chunks == 0: restore default threshold heuristic (or STANLI_PARFOR_CHUNKS).
-// For tests and benchmarks; not for concurrent use.
-class ParForScope {
- public:
-  explicit ParForScope(int64_t chunks);
-  ~ParForScope();
-  ParForScope(const ParForScope&) = delete;
-  ParForScope& operator=(const ParForScope&) = delete;
-
- private:
-  int64_t previous_;
 };
 
 // While it lives, every OP_PAR_FOR site on an auto chain takes `ns` as
@@ -187,7 +140,8 @@ ParForAnalysis analyze_parfor_loop(const ir::Module& m, uint32_t fn_idx,
                                    ir::OpId for_op);
 
 // Outlines every eligible kParallelSafe top-level For loop (with work_ns >=
-// kParForMinWorkNs, or forced by ParForScope / STANLI_PARFOR_CHUNKS) in
+// kLoopChunkCost.split_min_ns, or forced by a ChunkScope for
+// ChunkLayer::Loop / STANLI_PARFOR_CHUNKS) in
 // function `fn_idx` into a single child StanLirProgram and replaces the For
 // loop with CallKernel(OP_PAR_FOR) + TargetAdd. Returns the number of loops
 // outlined. If `outlined_chunks` is non-null, appends each outlined loop's
@@ -195,19 +149,12 @@ ParForAnalysis analyze_parfor_loop(const ir::Module& m, uint32_t fn_idx,
 int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
                               std::vector<int64_t>* outlined_chunks = nullptr);
 
-// Process-wide dispatch counters for OP_PAR_FOR (for tests and benchmarks).
-struct ParForDispatchCounts {
-  int64_t team = 0;
-  int64_t serial = 0;
-  // Of `serial`: runs on an auto chain that timed the loop before the site
-  // chose (probe).
-  int64_t auto_probe = 0;
-  // Choices by a site on an auto chain to stay serial, one per choice. The
-  // runs after such a choice are counted nowhere, so that they cost no more
-  // than the loop itself.
-  int64_t auto_declined = 0;
-};
-ParForDispatchCounts parfor_dispatch_counts();
+// dispatch_counts(ChunkLayer::Loop) (parallel_chunk.hpp) counts OP_PAR_FOR
+// runs; the C API reads them through these names.
+using ParForDispatchCounts = DispatchCounts;
+inline ParForDispatchCounts parfor_dispatch_counts() {
+  return dispatch_counts(ChunkLayer::Loop);
+}
 
 void register_parfor_loop_kernel();
 

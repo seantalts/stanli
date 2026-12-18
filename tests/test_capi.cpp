@@ -2456,10 +2456,10 @@ void test_threads_per_chain_auto() {
       }
     }
   )";
-  // Long enough that the loop takes well over kParForAutoMinNs (200 us) in
-  // generated code, so that auto picks the team on any machine with cores
-  // to spare: on an M-series Mac 6000 rows measure about 200 us, so 30000
-  // leave a margin of about five.
+  // Long enough that the loop takes well over kParallelDispatchMinNs (200 us)
+  // in generated code, so that auto picks the team on any machine with cores to
+  // spare: on an M-series Mac 6000 rows measure about 200 us, so 30000 leave a
+  // margin of about five.
   constexpr int N = 30000, M = 7;
   std::string data = "{\"N\":" + std::to_string(N) +
                      ",\"M\":" + std::to_string(M) + ",\"g\":[";

@@ -56,30 +56,27 @@ ir::ParForTeam& ReduceExecutionContext::team() {
   return *impl_->team;
 }
 
+ir::ParForTeam* chunk_team(const KernelCtx& ctx) {
+  ReduceExecutionContext* const context =
+      ctx.eval_state != nullptr ? ctx.eval_state->reduce : nullptr;
+  return context != nullptr && !context->parfor_only() ? &context->team()
+                                                       : nullptr;
+}
+
 namespace {
 struct ReductionState : KernelState {
-  // Operand `input`'s values [offset, offset + len) go to `value`; the
-  // child's gradient for them starts at `gradient` (-1: inactive).
-  struct Binding {
-    double* value;
-    int input;
-    int64_t offset, len, gradient;
-  };
-  // A child: its runner and flat input. Bindings point into `input`, and
-  // `gradient` holds d(partial sum)/d(input).
+  // A child: its runner, flat input and windows. `gradient` holds
+  // d(partial sum)/d(input).
   struct Child {
     std::unique_ptr<ir::StanLirRunner> runner;
     std::vector<double> input;
-    std::vector<Binding> bindings;
+    std::vector<ChildWindow> windows;
     std::vector<double> gradient;
     double value = 0;
   };
   std::vector<Child> children;
   std::vector<double> values;
-  // Per operand: the summed unit-seed gradients of the children, and the
-  // range [first, second) of elements that some child differentiates.
-  std::vector<std::vector<double>> partials;
-  std::vector<std::pair<int64_t, int64_t>> touched;
+  ChunkPartials partials;
   KernelCtx* context = nullptr;
   bool values_only = false, ready = false;
 
@@ -92,22 +89,13 @@ struct ReductionState : KernelState {
         throw std::logic_error("reduction child has no StanLIR program");
       children.push_back(program_child(program, shape));
     }
-    partials.resize(size_t(shape.n_in));
-    touched.assign(size_t(shape.n_in), {0, 0});
-    for (int k = 0; k < shape.n_in; ++k) {
-      int64_t lo = shape.in_len[k], hi = 0;
-      for (const auto& child : children)
-        for (const auto& in : child.bindings)
-          if (in.gradient >= 0 && in.input == k && in.len) {
-            lo = std::min(lo, in.offset);
-            hi = std::max(hi, in.offset + in.len);
-          }
-      if (lo >= hi) continue;
-      touched[size_t(k)] = {lo, hi};
-      partials[size_t(k)].assign(size_t(shape.in_len[k]), 0.0);
-    }
+    partials.reset(shape.n_in);
+    for (const auto& child : children)
+      for (const auto& w : child.windows)
+        if (w.active && w.len) partials.touch(w.input, w.offset, w.len);
+    partials.allocate(shape.in_len);
   }
-  // A child's runner, its windows as bindings.
+  // A child's runner, and its windows checked against the operands.
   static Child program_child(const ReduceSumSpec::Child& program,
                              const KernelShape& shape) {
     Child child;
@@ -118,23 +106,19 @@ struct ReductionState : KernelState {
     child.input.assign(size_t(p.n_inputs()), 0.0);
     child.gradient.assign(child.input.size(), 0.0);
     for (const auto& w : program.windows) {
-      if (w.input < 0 || w.input >= shape.n_in || w.offset < 0 || w.len < 0 ||
-          w.at < 0 || w.offset > shape.in_len[w.input] ||
-          w.len > shape.in_len[w.input] - w.offset ||
-          w.at > int64_t(child.input.size()) ||
-          w.len > int64_t(child.input.size()) - w.at)
+      if (w.rows || !w.fits(w.slice(0, 0), shape.n_in, shape.in_len,
+                            int64_t(child.input.size()), 0))
         throw std::logic_error("invalid reduction window");
-      child.bindings.push_back({child.input.data() + w.at, w.input, w.offset,
-                                w.len, w.active ? w.at : -1});
+      child.windows.push_back(w);
     }
     return child;
   }
   static void forward_job(void* state, size_t i) {
     auto& self = *static_cast<ReductionState*>(state);
     auto& child = self.children[i];
-    for (const auto& in : child.bindings)
-      std::copy_n(self.context->in[in.input].data + in.offset, in.len,
-                  in.value);
+    for (const auto& w : child.windows)
+      std::copy_n(self.context->in[w.input].data + w.offset, w.len,
+                  child.input.data() + w.at);
     if (self.values_only) {
       child.runner->forward_values(child.input.data(), &child.value);
       return;
@@ -147,64 +131,33 @@ struct ReductionState : KernelState {
     const double one = 1.0;
     child.runner->reverse(&one, 0.0, child.gradient.data());
   }
-  // Adds the children's gradients for elements [begin, end) of one
-  // input's partials, in chunk order.
-  struct Merge {
-    ReductionState* self;
-    size_t input;
-    int64_t tile;
-  };
-  void merge(size_t k, int64_t begin, int64_t end) {
-    double* dst = partials[k].data();
-    std::fill(dst + begin, dst + end, 0.0);
-    for (const auto& child : children)
-      for (const auto& in : child.bindings) {
-        if (in.gradient < 0 || size_t(in.input) != k) continue;
-        const int64_t lo = std::max(begin, in.offset);
-        const int64_t hi = std::min(end, in.offset + in.len);
-        const double* g = child.gradient.data() + in.gradient - in.offset;
-        for (int64_t j = lo; j < hi; ++j) dst[j] += g[j];
+  // Adds the children's gradients for elements [begin, end) of operand k,
+  // in chunk order.
+  static void add_gradients(void* state, size_t k, int64_t begin, int64_t end,
+                            double* sum) {
+    const auto& self = *static_cast<const ReductionState*>(state);
+    for (const auto& child : self.children)
+      for (const auto& w : child.windows) {
+        if (!w.active || size_t(w.input) != k) continue;
+        const int64_t lo = std::max(begin, w.offset);
+        const int64_t hi = std::min(end, w.offset + w.len);
+        const double* g = child.gradient.data() + w.at;
+        for (int64_t j = lo; j < hi; ++j) sum[j] += g[j - w.offset];
       }
-  }
-  static void merge_job(void* state, size_t t) {
-    const auto& m = *static_cast<const Merge*>(state);
-    const auto& range = m.self->touched[m.input];
-    const int64_t begin = range.first + int64_t(t) * m.tile;
-    m.self->merge(m.input, begin, std::min(begin + m.tile, range.second));
-  }
-  // A ParForOnly context (spare cores on auto) lends its team to outlined
-  // loops alone: the chunks then run in order on this thread.
-  ir::ParForTeam* team() const {
-    return context->eval_state && context->eval_state->reduce &&
-                   !context->eval_state->reduce->parfor_only()
-               ? &context->eval_state->reduce->team()
-               : nullptr;
   }
   // The children run as a fixed-partition ParFor: on the chain's team when
   // it has one, else on this thread in chunk order. Either way each child
   // keeps its own value and gradient, and the lowest failing chunk's
   // exception reaches the caller.
   void run(void (*job)(void*, size_t)) {
-    ir::parfor(team(), children.size(), this, job);
+    ir::parfor(chunk_team(*context), children.size(), this, job);
   }
   // Every element's partial is the sum of the children's gradients in chunk
-  // order. Long inputs split into element tiles, which the team adds in
-  // parallel; the tiles change who adds an element, never the order.
+  // order, whichever threads add it.
   void merge_partials() {
-    ir::ParForTeam* workers = team();
-    for (size_t k = 0; k < partials.size(); ++k) {
-      const auto [begin, end] = touched[k];
-      if (begin >= end) continue;
-      constexpr int64_t kTile = 2048;
-      if (workers == nullptr || workers->threads() < 2 ||
-          end - begin < 2 * kTile) {
-        merge(k, begin, end);
-        continue;
-      }
-      Merge m{this, k, kTile};
-      ir::parfor(workers, size_t((end - begin + kTile - 1) / kTile), &m,
-                 merge_job);
-    }
+    ir::ParForTeam* team = chunk_team(*context);
+    partials.merge(team, team != nullptr ? team->threads() : 1, this,
+                   add_gradients);
   }
 };
 void forward(KernelCtx& c) {
@@ -228,14 +181,7 @@ void backward(KernelCtx& c) {
   if (!state.ready)
     throw std::logic_error("reduction reverse requires forward");
   state.ready = false;
-  const double seed = c.out_adj;
-  for (size_t k = 0; k < state.partials.size(); ++k) {
-    double* adj = c.in_adj[k].data;
-    if (adj == nullptr) continue;
-    const auto [begin, end] = state.touched[k];
-    const double* partial = state.partials[k].data();
-    for (int64_t j = begin; j < end; ++j) adj[j] += seed * partial[j];
-  }
+  state.partials.apply(c, c.out_adj);
 }
 KernelState* make_state(const KernelShape& shape) {
   if (!shape.udata) throw std::logic_error("missing reduction program");

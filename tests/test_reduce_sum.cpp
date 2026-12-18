@@ -952,30 +952,96 @@ void native_parallel_gradient_tiles() {
   g.udata_pool.push_back(spec);
   g.result_slot = s_out;
 
-  OpListRunner ex1(g), ex4(g);
-  ReduceExecutionContext team1(1), team4(4);
+  OpListRunner ex1(g), ex2(g), ex4(g);
+  ReduceExecutionContext team1(1), team2(2), team4(4);
   ex1.executor().set_reduce_context(&team1);
+  ex2.executor().set_reduce_context(&team2);
   ex4.executor().set_reduce_context(&team4);
 
-  std::vector<double> g1(kLen), g4(kLen);
+  std::vector<double> g1(kLen), g2(kLen), g4(kLen);
   for (int trial = 0; trial < 2; ++trial) {
     double expected_lp = 0.0;
     for (int64_t j = 0; j < kLen; ++j) {
       const double v = (trial + 1) * static_cast<double>(j - 500) / 64.0;
       ex1.params_data()[j] = v;
+      ex2.params_data()[j] = v;
       ex4.params_data()[j] = v;
       expected_lp += 10.0 * v;
     }
     const double lp1 = ex1.gradient(g1.data());
+    const double lp2 = ex2.gradient(g2.data());
     const double lp4 = ex4.gradient(g4.data());
     expect_true("gradient tiles lp matches analytic",
                 std::abs(lp4 - expected_lp) < 1e-9);
-    expect_true("gradient tiles lp threads=4 bitwise == threads=1", lp4 == lp1);
+    expect_true("gradient tiles lp threads=2,4 bitwise == threads=1",
+                lp2 == lp1 && lp4 == lp1);
     bool exact = true;
     for (int64_t j = 0; j < kLen; ++j)
-      exact = exact && (g4[(size_t)j] == g1[(size_t)j]) &&
+      exact = exact && (g2[(size_t)j] == g1[(size_t)j]) &&
+              (g4[(size_t)j] == g1[(size_t)j]) &&
               (std::abs(g4[(size_t)j] - 10.0) < 1e-12);
-    expect_true("gradient tiles grad threads=4 bitwise == threads=1", exact);
+    expect_true("gradient tiles grad threads=2,4 bitwise == threads=1", exact);
+  }
+}
+
+// As above, with values whose sums round: children scale by 1 / (c + 3)
+// and the parameters are not multiples of a power of two. A change in the
+// order in which chunk values or gradients are added would change the
+// bits; threads 1, 2 and 4 must agree bitwise.
+void native_parallel_rounding_order() {
+  using namespace stanli;
+  if (!thread_safe_build()) return;
+  constexpr int64_t kLen = 4608;
+  constexpr size_t kChildren = 6;
+
+  auto spec = std::make_shared<ReduceSumSpec>();
+  for (size_t c = 0; c < kChildren; ++c) {
+    OpList child;
+    const int s_x = child.add_slot(kLen, true);
+    const int s_scale = child.add_slot(kLen, false);
+    const int s_dot = child.add_slot(1, false);
+    child.add_op(OP_DOT, {s_x, s_scale}, s_dot);
+    std::vector<std::vector<double>> data(child.slots.size());
+    data[(size_t)s_scale].assign((size_t)kLen, 1.0 / double(c + 3));
+    ReduceSumSpec::Child ch;
+    ch.program = lower_oplist(child, data).program;
+    ch.windows.push_back({0, 0, kLen, 0, true});
+    spec->children.push_back(std::move(ch));
+  }
+  OpList g;
+  const int s_param = g.add_slot(kLen, true);
+  const int s_out = g.add_slot(1, false);
+  g.add_op(OP_REDUCE_SUM, {s_param}, s_out);
+  g.ops.back().udata = spec.get();
+  g.udata_pool.push_back(spec);
+  g.result_slot = s_out;
+
+  double grad_expected = 0.0;
+  for (size_t c = 0; c < kChildren; ++c) grad_expected += 1.0 / double(c + 3);
+  std::vector<double> lp(3), first;
+  const int threads[] = {1, 2, 4};
+  for (int t = 0; t < 3; ++t) {
+    OpListRunner ex(g);
+    ReduceExecutionContext team(threads[t]);
+    ex.executor().set_reduce_context(&team);
+    for (int64_t j = 0; j < kLen; ++j)
+      ex.params_data()[j] = std::sin(0.37 * double(j)) * 3.1;
+    std::vector<double> grad(kLen);
+    lp[(size_t)t] = ex.gradient(grad.data());
+    if (t == 0) {
+      first = grad;
+      bool close = true;
+      for (double v : grad)
+        close = close && std::abs(v - grad_expected) < 1e-12;
+      expect_true("rounding order: gradient matches analytic", close);
+      continue;
+    }
+    expect_true("rounding order: lp threads=" + std::to_string(threads[t]) +
+                    " bitwise == threads=1",
+                lp[(size_t)t] == lp[0]);
+    expect_true("rounding order: grad threads=" + std::to_string(threads[t]) +
+                    " bitwise == threads=1",
+                grad == first);
   }
 }
 
@@ -983,6 +1049,7 @@ int main() {
   using namespace stanli;
 
   native_parallel_gradient_tiles();
+  native_parallel_rounding_order();
 
   accumulated_terms();
   native_review_regressions();

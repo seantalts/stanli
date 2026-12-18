@@ -2,6 +2,7 @@
 #define STANLI_REDUCE_SUM_HPP
 
 #include <stanli/kernel_types.hpp>
+#include <stanli/parallel_chunk.hpp>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -22,8 +23,8 @@ class ReduceExecutionContext {
   // threads_per_chain was left on auto (parfor_loop.hpp,
   // auto_threads_per_chain). Only outlined parallel loops (OP_PAR_FOR) may
   // use its team, and only after their measured cost passes
-  // kParForAutoMinNs. reduce_sum and row kernels see no team and run their
-  // fixed chunks in order on the chain's thread. The team's threads start
+  // kParallelDispatchMinNs. reduce_sum and row kernels see no team and run
+  // their fixed chunks in order on the chain's thread. The team's threads start
   // on the first call of team(), so a chain that never passes the gate
   // starts none.
   struct ParForOnly {};
@@ -59,14 +60,9 @@ class ReduceExecutionContext {
 struct ReduceSumSpec {
   // A window of operand `input` that a StanLIR child reads: `len` values
   // from `offset`, copied to position `at` of the child's flat input. An
-  // active window takes the child's gradient.
-  struct Window {
-    int input = -1;
-    int64_t offset = 0;
-    int64_t len = 0;
-    int64_t at = 0;
-    bool active = false;
-  };
+  // active window takes the child's gradient. Each child has its own
+  // windows, so they are whole windows (rows == false).
+  using Window = ChildWindow;
   // A child: a StanLIR program whose one output is the partial sum, and
   // the windows of the operands that it reads.
   struct Child {
