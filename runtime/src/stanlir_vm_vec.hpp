@@ -476,8 +476,8 @@ template <int OP>
     // lane with the same inv_logit_lane (and Stan Math's inv_logit past
     // |x| > 700) that the scalar rule uses, so the bits are the same.
     double g[64];
-    for (uint32_t n0 = 0; n0 < r.len; n0 += 64) {
-      const uint32_t k = r.len - n0 < 64 ? r.len - n0 : 64;
+    for (size_t n0 = 0; n0 < r.len; n0 += 64) {
+      const uint32_t k = (uint32_t)(r.len - n0 < 64 ? r.len - n0 : 64);
       block_math::block_inv_logit(xv + n0, g, (int)k);
       if (r.ow) {
         for (uint32_t i = 0; i < k; ++i) {

@@ -10019,6 +10019,256 @@ void test_for_shared_carried_init() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Edge cases of the bytecode VM: a frame whose adjoints do not fit in 32
+// bits, an If without results as a module's last op, chunk-reduce loops
+// that run inside a kernel callback in another chunk loop's body, and a
+// chunk that fails after its trips wrote the tape and the adjoints.
+
+// A kernel whose forward, the first time it runs at depth 0, runs the
+// whole LogProb function again on the same runner (and so on the same VM
+// scratch) from inside the outer chunk loop. With `throw_inner` the nested
+// run's kernel throws.
+struct NestedChunkCall {
+  InterpRunner* runner = nullptr;
+  const double* params = nullptr;
+  int depth = 0;
+  bool throw_inner = false;
+  bool nested_done = false;
+  double inner_lp = 0.0;
+} g_nested_chunk;
+
+void nested_chunk_forward(KernelCtx& c) {
+  const double x = c.in[0].data[0];
+  NestedChunkCall& g = g_nested_chunk;
+  if (g.depth > 0 && g.throw_inner)
+    throw std::runtime_error("nested chunk callback failed");
+  if (g.depth == 0 && g.runner && !g.nested_done) {
+    g.nested_done = true;
+    struct Depth {
+      int& d;
+      explicit Depth(int& v) : d(v) { ++d; }
+      ~Depth() { --d; }
+    } depth(g.depth);
+    g.inner_lp = g.runner->forward_double(g.params);
+  }
+  c.out.data[0] = x;
+}
+
+void test_vm_frame_and_chunk_edges() {
+  // 1. A function with more adjoints than 32-bit offsets reach is refused
+  // before it runs, as a module with too many values is.
+  {
+    Module bm;
+    Builder bb(bm);
+    const uint32_t bfn = bb.begin_function(FunctionRole::LogProb);
+    bb.target_add(bb.param(Type::scalar()));
+    layout_values(bm);
+    bm.functions[bfn].n_adj = (int64_t)kNone + 1;
+    std::vector<double> vals((size_t)bm.n_vals, 0.0);
+    IrFrame f;
+    f.vals = vals.data();
+    f.n_vals = (int64_t)vals.size();
+    f.pool = bm.pool.data();
+    expect_eq("adj_frame_too_large rc == 1", (int64_t)interpret(bm, bfn, f),
+              (int64_t)1);
+    bool refused = false;
+    try {
+      if (f.exception) std::rethrow_exception(f.exception);
+    } catch (const std::length_error&) {
+      refused = true;
+    }
+    expect_true("adj_frame_too_large throws length_error", refused);
+  }
+
+  // 2. An If without results as the module's last op: its first_out is one
+  // past the end of the operand table.
+  for (const double cond_v : {0.0, 1.0}) {
+    Module im;
+    Builder ib(im);
+    const uint32_t ifn = ib.begin_function(FunctionRole::LogProb);
+    const ValueId cond = ib.param(Type::scalar());
+    const ValueId x = ib.param(Type::scalar());
+    ib.target_add(x);
+    ib.if_else(
+        cond,
+        [&]() {
+          ib.target_add(x);
+          return std::vector<ValueId>{};
+        },
+        [&]() { return std::vector<ValueId>{}; });
+    const OpId if_oi = im.region(im.functions[ifn].body).ops.back();
+    const Op if_op = im.op(if_oi);
+    expect_true("if_no_results is the module's last op",
+                if_op.kind == OpKind::If &&
+                    if_oi.v + 1 == (uint32_t)im.num_ops() && if_op.n_out == 0 &&
+                    (size_t)if_op.first_out == im.operands.size());
+    layout_values(im);
+    std::vector<double> vals((size_t)im.n_vals, 0.0);
+    vals[(size_t)im.val_offset[cond.v]] = cond_v;
+    vals[(size_t)im.val_offset[x.v]] = 1.5;
+    IrFrame f;
+    f.vals = vals.data();
+    f.n_vals = (int64_t)vals.size();
+    f.pool = im.pool.data();
+    const std::string tag =
+        std::string("if_no_results cond=") + (cond_v != 0.0 ? "1" : "0");
+    expect_eq(tag + " rc == 0", (int64_t)interpret(im, ifn, f), (int64_t)0);
+    expect_eq(tag + " lp", f.lp, cond_v != 0.0 ? 3.0 : 1.5);
+  }
+
+  // 3. A chunk-reduce loop whose kernel runs the same function again on the
+  // same runner, so a chunk loop starts while another one's capture is
+  // active. The nested run succeeds; then its kernel throws, which fails
+  // the outer run; then the runner runs (nested and not) as before.
+  {
+    constexpr int N = 64;
+    Module cm;
+    Builder b(cm);
+    const uint32_t site = b.add_site(site_of(nested_chunk_forward, nullptr, 1));
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId a = b.param(Type::vec(N));
+    b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId xi = b.extract(a, {iv});
+                 b.target_add(b.call_kernel(site, {xi}, {Type::scalar()})[0]);
+                 return std::vector<ValueId>{};
+               });
+    const OpId fi = cm.region(cm.functions[fn].body).ops.back();
+    cm.set_op_law(fi, cm.op(fi).law | kForChunkReduce);
+    layout_values(cm);
+    AdResult cad;
+    cad.fwd_fn = fn;
+    InterpRunner r(cm, cad, fn);
+    std::vector<double> p(N);
+    double sum = 0.0;
+    for (int k = 0; k < N; ++k) sum += (p[(size_t)k] = (double)(k + 1));
+    NestedChunkCall& g = g_nested_chunk;
+    const auto run = [&](bool nested, bool throw_inner) {
+      g = NestedChunkCall{};
+      g.runner = nested ? &r : nullptr;
+      g.params = p.data();
+      g.throw_inner = throw_inner;
+      return r.forward_double(p.data());
+    };
+    expect_eq("nested_chunk plain lp", run(false, false), sum);
+    // The nested run leaves its own sum in lp, and the outer chunk adds its
+    // sum to that.
+    const double lp = run(true, false);
+    expect_true("nested_chunk ran nested", g.nested_done);
+    expect_eq("nested_chunk inner lp", g.inner_lp, sum);
+    expect_eq("nested_chunk outer lp", lp, 2.0 * sum);
+    bool threw = false;
+    try {
+      run(true, true);
+    } catch (const std::runtime_error& e) {
+      threw = std::string(e.what()) == "nested chunk callback failed";
+    }
+    expect_true("nested_chunk inner throw fails the outer run", threw);
+    expect_eq("nested_chunk depth unwound", (int64_t)g.depth, (int64_t)0);
+    expect_eq("nested_chunk reuse nested lp", run(true, false), 2.0 * sum);
+    expect_eq("nested_chunk reuse plain lp", run(false, false), sum);
+  }
+
+  // 4. A chunk-reduce loop (that the block executor does not take) whose
+  // trips push to the tape and add to adjoints before a Reject in the
+  // second full chunk. The VM leaves the frame as the plain scalar loop
+  // does: the same lp, adjoints and tape, up to and including the
+  // rejecting trip's writes before its Reject.
+  {
+    constexpr int N = 130;
+    constexpr int kBad = 81;
+    struct Out {
+      int32_t rc;
+      double lp;
+      std::vector<double> adj;
+      std::vector<double> tape;
+      bool rejected;
+    };
+    const auto run = [&](bool chunk) {
+      Module m;
+      Builder b(m);
+      const uint32_t fn_idx = b.begin_function(FunctionRole::LogProb);
+      const ValueId x = b.param(Type::vec(N));
+      const ValueId s = b.param(Type::scalar());
+      const ValueId a_vec = b.param(Type::vec(N));
+      const ValueId zero = b.constant(0.0);
+      b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   const ValueId xi = b.extract(x, {iv});
+                   b.emit(OpKind::TapePushF64, 0, {xi}, {}, 0, 0, kEffect);
+                   b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {s, xi},
+                          {}, 0, 0, kEffect);
+                   b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Index,
+                          {a_vec, xi, iv}, {}, 0, 0, kEffect);
+                   b.target_add(xi);
+                   const ValueId bad = b.cmp(CmpOp::Le, xi, zero);
+                   b.if_else(
+                       bad,
+                       [&]() {
+                         b.reject("x must be positive");
+                         return std::vector<ValueId>{};
+                       },
+                       [&]() { return std::vector<ValueId>{}; });
+                   return std::vector<ValueId>{};
+                 });
+      if (chunk)
+        for (OpId oi : m.region(m.functions[fn_idx].body).ops)
+          if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForChunkReduce);
+      Function& fn = m.functions[fn_idx];
+      fn.val_to_adj_cell.assign(m.types.size(), kNone);
+      fn.val_to_adj_cell[s.v] = 0;
+      fn.val_to_adj_cell[a_vec.v] = 1;
+      fn.adj_cell_offset = {0, 1};
+      fn.n_adj_cells = 2;
+      fn.n_adj = 1 + N;
+      layout_values(m);
+      std::vector<double> vals((size_t)m.n_vals, 0.0);
+      for (int k = 0; k < N; ++k)
+        vals[(size_t)m.val_offset[x.v] + (size_t)k] =
+            k == kBad ? -1.5 : 1.0 + 0.125 * (double)k;
+      Out o{0, 0.0, std::vector<double>((size_t)fn.n_adj, 0.0), {}, false};
+      IrFrame f;
+      f.vals = vals.data();
+      f.n_vals = m.n_vals;
+      f.adj = o.adj.data();
+      f.n_adj = fn.n_adj;
+      f.pool = m.pool.data();
+      o.rc = interpret(m, fn_idx, f);
+      o.lp = f.lp;
+      o.tape.assign(f.tape.f64, f.tape.f64 + f.tape.f64_top);
+      try {
+        if (f.exception) std::rethrow_exception(f.exception);
+      } catch (const std::exception& e) {
+        o.rejected = std::string(e.what()).find("x must be positive") !=
+                     std::string::npos;
+      }
+      return o;
+    };
+    const Out ref = run(false);
+    const Out got = run(true);
+    expect_true("chunk_fail_writes scalar loop rejects",
+                ref.rc != 0 && ref.rejected);
+    expect_true("chunk_fail_writes chunk loop rejects",
+                got.rc != 0 && got.rejected);
+    expect_eq("chunk_fail_writes tape depth", (int64_t)got.tape.size(),
+              (int64_t)(kBad + 1));
+    expect_true("chunk_fail_writes lp bits", same_bits(got.lp, ref.lp));
+    bool tape_same = got.tape.size() == ref.tape.size();
+    for (size_t k = 0; tape_same && k < got.tape.size(); ++k)
+      tape_same = same_bits(got.tape[k], ref.tape[k]);
+    expect_true("chunk_fail_writes tape bits", tape_same);
+    bool adj_same = got.adj.size() == ref.adj.size();
+    for (size_t k = 0; adj_same && k < got.adj.size(); ++k)
+      adj_same = same_bits(got.adj[k], ref.adj[k]);
+    expect_true("chunk_fail_writes adjoint bits", adj_same);
+    expect_true("chunk_fail_writes rejecting trip's adjoint written",
+                same_bits(got.adj[(size_t)(1 + kBad)], -1.5));
+    expect_true("chunk_fail_writes later trips untouched",
+                same_bits(got.adj[(size_t)(1 + kBad + 1)], 0.0));
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -10083,6 +10333,7 @@ int main() {
       {"m2_prove_no_throw_e2e", test_m2_prove_no_throw_e2e},
       {"m2_block_fusion_barriers", test_m2_block_fusion_barriers},
       {"interp_flat_vm_parity", test_interp_flat_vm_parity},
+      {"vm_frame_and_chunk_edges", test_vm_frame_and_chunk_edges},
       {"block_plan_parity_and_regressions",
        test_block_plan_parity_and_regressions},
       {"aliased_lbeta_log_mix_exec_vs_jit",

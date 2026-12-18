@@ -2996,8 +2996,10 @@ using namespace vmvec;
 
 struct VmDensityArg {
   uint32_t adj_off;
-  uint32_t scratch_off;
   uint32_t len;
+  // 64 bits: a kernel that repeats one operand can need more scratch than
+  // the frame has values.
+  int64_t scratch_off;
 };
 
 struct VmDensityBwd {
@@ -3958,8 +3960,7 @@ class VmCompiler {
         const int64_t lk = vlen(m_.in(op, n + k));
         if (mode.is_active(k) && ((site.adjoint_mask >> k) & 1u) &&
             has_cell(orig)) {
-          vm_->density_args.push_back(
-              {coff(orig), (uint32_t)off, (uint32_t)lk});
+          vm_->density_args.push_back({coff(orig), (uint32_t)lk, off});
         }
         off += lk;
       }
@@ -4066,14 +4067,18 @@ class VmCompiler {
       emit_fail(VmFail::YieldArity);
       return;
     }
-    emit_assign(&m_.operands[m_.op(y).first_in + (uint32_t)first], dst, n,
-                parallel);
+    if (n == 0) return;
+    emit_assign(m_.operands.data() + m_.op(y).first_in + (uint32_t)first, dst,
+                n, parallel);
   }
 
   void compile_if(OpId, const Op& op) {
     const Region& rt = m_.region(op, 0);
     const Region& re = m_.region(op, 1);
-    const ValueId* outs = &m_.operands[op.first_out];
+    // An If without results may be the module's last op, so first_out can
+    // be one past the end of operands.
+    const ValueId* outs =
+        op.n_out ? m_.operands.data() + op.first_out : nullptr;
     const uint32_t jz_pc = emit(VmOp::JumpIfZero, 0, 0, voff(m_.in(op, 0)), 0);
     OpId yt;
     compile_region(rt, yt);
@@ -4147,7 +4152,8 @@ class VmCompiler {
     const size_t n_carried = body.args.size() - 1;
     const ValueId* carried = body.args.data() + 1;
     if (n_carried > 0)
-      emit_assign(&m_.operands[op.first_in + 2], carried, n_carried, false);
+      emit_assign(m_.operands.data() + op.first_in + 2, carried, n_carried,
+                  false);
     const uint8_t push_trip = (op.law & kLoopPushTrip) ? 1 : 0;
     const uint32_t init_pc =
         emit(VmOp::ForFwdInit, push_trip, 0, voff(m_.in(op, 0)),
@@ -4159,7 +4165,7 @@ class VmCompiler {
     emit(VmOp::ForFwdNext, push_trip, 0, voff(body.args[0]), body_pc);
     inst_at(init_pc).d = code_size();
     if (n_carried > 0)
-      emit_assign(carried, &m_.operands[op.first_out], n_carried, false);
+      emit_assign(carried, m_.operands.data() + op.first_out, n_carried, false);
     if (push_trip) emit(VmOp::ForPushTrip);
     if (pre_pc != kNone) {
       inst_at(pre_pc).d = code_size();
@@ -4171,7 +4177,7 @@ class VmCompiler {
     const Region& before = m_.region(op, 0);
     const Region& after = m_.region(op, 1);
     if (!before.args.empty())
-      emit_assign(&m_.operands[op.first_in], before.args.data(),
+      emit_assign(m_.operands.data() + op.first_in, before.args.data(),
                   before.args.size(), false);
     const bool push_trip = (op.law & kLoopPushTrip) != 0;
     const bool track_trip = push_trip || profile_;
@@ -4196,7 +4202,7 @@ class VmCompiler {
     emit(VmOp::Jump, 0, 0, before_pc);
     inst_at(exit_jmp).b = code_size();
     if (op.n_out > 0)
-      emit_yield(yb, 1, &m_.operands[op.first_out], op.n_out, false);
+      emit_yield(yb, 1, m_.operands.data() + op.first_out, op.n_out, false);
     if (profile_) emit(VmOp::ProfTrips, 2, 0, oi.v, push_trip ? 0u : 1u);
     if (push_trip) emit(VmOp::ForPushTrip);
   }
