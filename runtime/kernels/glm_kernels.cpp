@@ -864,10 +864,12 @@ void binomial_logit_glm_fwd(KernelCtx& ctx) {
     stan::math::check_consistent_sizes(
         kFn, "Successes variable", IntCVec(n_ptr, n_len),
         "Population size parameter", IntCVec(N_ptr, N_len));
-  if (n_len != 1 && n_len != N)
+  // Only a scalar count broadcasts. An array of one count is a vector to
+  // Stan Math, which rejects it unless there is one instance.
+  if (!scalar_n && n_len != N)
     stan::math::check_consistent_size(kFn, "Successes variable",
                                       IntCVec(n_ptr, n_len), (size_t)N);
-  if (N_len != 1 && N_len != N)
+  if (!scalar_N && N_len != N)
     stan::math::check_consistent_size(kFn, "Population size parameter",
                                       IntCVec(N_ptr, N_len), (size_t)N);
   if (beta.len != cols)
