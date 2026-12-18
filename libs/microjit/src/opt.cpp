@@ -1074,7 +1074,7 @@ void Opt::loop_licm(uint32_t li) {
   for (uint32_t b : topo) {
     State cur;
     cur.v.resize(nx);
-    cur.synced.resize(nx);
+    cur.synced.assign(nx, 0);
     if (b == h) {
       for (size_t x = 0; x < nx; ++x) {
         cur.v[x] = hp[x];
