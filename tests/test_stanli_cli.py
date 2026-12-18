@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""The stanli command line: CmdStan's arguments, every method, CmdStan CSV
+files, the summary and diagnose tools, and stanli_run's stdout unchanged.
+
+usage: test_stanli_cli.py STANLI STANLI_RUN
+
+When Rscript with cmdstanr is installed, cmdstanr::read_cmdstan_csv must
+also read every file the methods write.
+"""
+import csv
+import io
+import json
+import math
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+STANLI = str(Path(sys.argv[1]).resolve())
+STANLI_RUN = str(Path(sys.argv[2]).resolve())
+VERSION = re.search(r'STANLI_VERSION "([^"]+)"',
+                    (ROOT / "runtime/src/version.hpp").read_text()).group(1)
+
+MODEL = """
+data { int<lower=0> N; vector[N] y; }
+parameters { real mu; real<lower=0> sigma; }
+model { mu ~ normal(0, 5); sigma ~ lognormal(0, 1); y ~ normal(mu, sigma); }
+generated quantities { real y_rep = normal_rng(mu, sigma); }
+"""
+DATA = {"N": 6, "y": [1.2, 0.4, -0.3, 2.1, 1.7, 0.9]}
+NO_DATA_MODEL = """
+parameters { real x; }
+model { x ~ normal(1, 2); }
+generated quantities { real z = normal_rng(x, 1); }
+"""
+SAMPLER = ["lp__", "accept_stat__", "stepsize__", "treedepth__",
+           "n_leapfrog__", "divergent__", "energy__"]
+PARAMS = ["mu", "sigma", "y_rep"]
+
+
+def run(*args, binary=STANLI, rc=0, cwd=None):
+    result = subprocess.run([binary, *map(str, args)], capture_output=True,
+                            text=True, timeout=300, cwd=cwd)
+    assert result.returncode == rc, (
+        f"{args}: exit {result.returncode}, wanted {rc}\n{result.stderr}")
+    return result
+
+
+def fails(*args, rc=2, says=""):
+    """A clear non-zero exit whose message contains `says`."""
+    result = run(*args, rc=rc)
+    assert says in result.stderr, (args, result.stderr)
+    assert result.stdout == "", (args, result.stdout)
+
+
+class CmdStanCsv:
+    """A CmdStan CSV file: its `#` configuration, the blocks of comments
+    between rows, its columns and its rows."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.config = {}
+        self.comments = []  # (rows before the comment, text)
+        self.names = None
+        self.rows = []
+        for line in self.path.read_text().splitlines():
+            if line.startswith("#"):
+                match = re.match(r"#\s*([A-Za-z_]\w*) = (.*?)( \(Default\))?$",
+                                 line)
+                if match and match.group(1) not in self.config:
+                    self.config[match.group(1)] = match.group(2)
+                self.comments.append((len(self.rows), line))
+            elif self.names is None:
+                self.names = line.split(",")
+            else:
+                row = [float(x) for x in line.split(",")]
+                assert len(row) == len(self.names), (path, line)
+                self.rows.append(row)
+        assert self.names, f"{path} has no header"
+
+    def column(self, name):
+        i = self.names.index(name)
+        return [row[i] for row in self.rows]
+
+    def comment_at(self, text):
+        """The number of rows before the first comment containing text."""
+        for rows, line in self.comments:
+            if text in line:
+                return rows
+        raise AssertionError(f"{self.path}: no comment {text!r}")
+
+
+def stdout_rows(text):
+    records = list(csv.reader(io.StringIO(text)))
+    return records[0], [[float(x) for x in r] for r in records[1:]]
+
+
+def check_help_and_version():
+    for flag in ("--version", "-V", "version"):
+        assert run(flag).stdout == f"stanli {VERSION}\n"
+    for flag in ("--help", "-h", "help"):
+        text = run(flag).stdout
+        for word in ("sample", "optimize", "variational", "pathfinder",
+                     "laplace", "generate_quantities", "summary", "diagnose",
+                     "--chains", "output file="):
+            assert word in text, word
+    print("PASS --help and --version")
+
+
+def check_legacy_stdout(work):
+    """stanli and stanli_run write stanli_run's plain CSV to stdout."""
+    common = [work / "m.stan", work / "d.json", "--seed", "7", "--warmup",
+              "60", "--samples", "30", "--chains", "2", "--save-warmup",
+              "--thin", "3", "--sampler-stats"]
+    a = run(*common, binary=STANLI_RUN)
+    b = run(*common)
+    assert a.stdout == b.stdout
+    assert "#" not in a.stdout
+    names, rows = stdout_rows(a.stdout)
+    assert names == SAMPLER + PARAMS
+    assert len(rows) == 2 * (20 + 10)
+    names, _ = stdout_rows(run(*common[:-1]).stdout)
+    assert names == PARAMS
+    print("PASS legacy stdout (stanli == stanli_run, no # lines)")
+    return common
+
+
+def check_sample(work, legacy):
+    """CmdStan syntax: two chains from id 3, saved and thinned warmup."""
+    out = work / "nuts" / "out.csv"
+    out.parent.mkdir()
+    run(work / "m.stan", "sample", "num_samples=30", "num_warmup=60",
+        "save_warmup=1", "thin=3", "num_chains=2", "adapt", "delta=0.8",
+        "data", f"file={work / 'd.json'}", "random", "seed=7", "id=3",
+        "output", f"file={out}", "refresh=0")
+    files = [out.parent / "out_3.csv", out.parent / "out_4.csv"]
+    assert sorted(out.parent.iterdir()) == files
+    # The same chains as the stdout run of the same settings.
+    _, expected = stdout_rows(run(*legacy, "--id", "3").stdout)
+    got = []
+    for chain, path in enumerate(files):
+        f = CmdStanCsv(path)
+        assert f.names == SAMPLER + PARAMS
+        assert len(f.rows) == 20 + 10
+        got += f.rows
+        for key, value in {"stan_version_major": "2", "model": "m_model",
+                           "method": "sample", "num_samples": "30",
+                           "num_warmup": "60", "save_warmup": "true",
+                           "thin": "3", "delta": "0.8", "seed": "7",
+                           "id": str(3 + chain), "num_chains": "2",
+                           "metric": "diag_e", "algorithm": "hmc",
+                           "engine": "nuts", "max_depth": "10",
+                           "stanli_version": VERSION}.items():
+            assert f.config.get(key) == value, (path, key, f.config.get(key))
+        assert re.match(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC$",
+                        f.config["start_datetime"])
+        # The adaptation block sits between the 20 warmup rows and the draws.
+        assert f.comment_at("Adaptation terminated") == 20
+        lines = [line for _, line in f.comments]
+        i = lines.index("# Adaptation terminated")
+        step = float(lines[i + 1].split("=")[1])
+        assert step == f.column("stepsize__")[20]
+        assert lines[i + 2] == "# Diagonal elements of inverse mass matrix:"
+        metric = [float(x) for x in lines[i + 3][2:].split(",")]
+        assert len(metric) == 2 and all(m > 0 for m in metric)
+        assert f.comment_at("Elapsed Time") == 30
+        assert any("(Sampling)" in line for line in lines)
+        assert all(math.isfinite(x) for row in f.rows for x in row)
+    assert got == expected, "file and stdout runs of one seed differ"
+    print("PASS sample: CmdStan syntax, 2 chains from id 3, saved warmup, "
+          "thin, adaptation and timing blocks, same draws as stdout")
+    return files
+
+
+def check_metrics(work):
+    for metric, header in (("dense_e", "# Elements of inverse mass matrix:"),
+                           ("unit_e", "# No free parameters for unit metric")):
+        out = work / f"{metric}.csv"
+        run(work / "m.stan", work / "d.json", "sample", f"metric={metric}",
+            "num_samples=20", "num_warmup=150", "output", f"file={out}")
+        f = CmdStanCsv(out)
+        lines = [line for _, line in f.comments]
+        assert f.config["metric"] == metric
+        assert header in lines, (metric, lines)
+        if metric == "dense_e":
+            i = lines.index(header)
+            rows = [[float(x) for x in line[2:].split(",")]
+                    for line in lines[i + 1:i + 3]]
+            # Stan's covariance estimate is symmetric up to rounding.
+            assert math.isclose(rows[0][1], rows[1][0], rel_tol=1e-12)
+        assert len(f.rows) == 20
+    # A metric file starts the chain there, with adaptation off.
+    metric_file = work / "metric.json"
+    metric_file.write_text(json.dumps({"inv_metric": [0.5, 0.25]}))
+    out = work / "fixed_metric.csv"
+    run(work / "m.stan", work / "d.json", "sample", "num_samples=10",
+        "num_warmup=0", "adapt", "engaged=0", "algorithm=hmc",
+        f"metric_file={metric_file}", "stepsize=0.3", "output",
+        f"file={out}")
+    f = CmdStanCsv(out)
+    lines = [line for _, line in f.comments]
+    assert "# Adaptation terminated" not in lines
+    assert "# Step size = 0.29999999999999999" in lines
+    assert "# 0.5, 0.25" in lines
+    assert set(f.column("stepsize__")) == {0.3}
+    print("PASS sample: dense_e, unit_e, metric_file with adaptation off")
+
+
+def check_fixed_param(work):
+    out = work / "fp.csv"
+    run(work / "m.stan", work / "d.json", "sample", "algorithm=fixed_param",
+        "num_samples=5", "init=0", "output", f"file={out}")
+    f = CmdStanCsv(out)
+    assert f.names == ["lp__", "accept_stat__"] + PARAMS
+    assert len(f.rows) == 5
+    assert len({(r[2], r[3]) for r in f.rows}) == 1, "parameters moved"
+    assert f.column("mu") == [0.0] * 5 and f.column("sigma") == [1.0] * 5
+    assert len(set(f.column("y_rep"))) == 5
+    print("PASS sample algorithm=fixed_param")
+
+
+def check_optimize(work):
+    plain, jac = work / "opt.csv", work / "opt_jacobian.csv"
+    run(work / "m.stan", work / "d.json", "optimize", "output", f"file={plain}")
+    run(work / "m.stan", work / "d.json", "optimize", "jacobian=1", "iter=500",
+        "output", f"file={jac}")
+    a, b = CmdStanCsv(plain), CmdStanCsv(jac)
+    assert a.names == ["lp__"] + PARAMS and len(a.rows) == 1
+    assert a.config["method"] == "optimize" and a.config["jacobian"] == "false"
+    assert b.config["jacobian"] == "true" and b.config["iter"] == "500"
+    # The mode of sigma moves when the Jacobian of its log transform is in.
+    assert abs(a.rows[0][2] - b.rows[0][2]) > 1e-3
+    assert abs(a.column("mu")[0] - sum(DATA["y"]) / 6) < 0.1
+    fails(work / "m.stan", work / "d.json", "optimize", "save_iterations=1",
+          says="save_iterations=1 is not supported")
+    fails(work / "m.stan", work / "d.json", "optimize", "algorithm=newton",
+          says="algorithm must be one of: lbfgs")
+    print("PASS optimize, jacobian=0 and 1")
+    return jac
+
+
+def check_variational(work):
+    for algorithm in ("meanfield", "fullrank"):
+        out = work / f"advi_{algorithm}.csv"
+        run(work / "m.stan", work / "d.json", "variational",
+            f"algorithm={algorithm}", "output_samples=40", "output",
+            f"file={out}")
+        f = CmdStanCsv(out)
+        assert f.names == ["lp__", "log_p__", "log_g__"] + PARAMS
+        assert f.config["algorithm"] == algorithm
+        assert len(f.rows) == 41
+        assert f.rows[0][:3] == [0, 0, 0], "first row is the mean"
+        assert set(f.column("lp__")) == {0}
+        assert all(math.isfinite(x) for x in f.column("log_p__")[1:])
+    print("PASS variational meanfield and fullrank")
+
+
+def check_pathfinder(work):
+    out = work / "pathfinder.csv"
+    run(work / "m.stan", work / "d.json", "pathfinder", "num_draws=50",
+        "output", f"file={out}")
+    f = CmdStanCsv(out)
+    assert f.names == ["lp_approx__", "lp__", "path__"] + PARAMS
+    assert len(f.rows) == 50 and set(f.column("path__")) == {1}
+    fails(work / "m.stan", work / "d.json", "pathfinder", "num_paths=4",
+          says="single-path Pathfinder only")
+    print("PASS pathfinder")
+
+
+def check_laplace(work, mode_csv):
+    by_csv, by_json, auto = (work / "laplace_csv.csv", work / "laplace_json.csv",
+                             work / "laplace_auto.csv")
+    run(work / "m.stan", work / "d.json", "laplace", f"mode={mode_csv}",
+        "draws=30", "output", f"file={by_csv}")
+    mode = CmdStanCsv(mode_csv)
+    mode_json = work / "mode.json"
+    mode_json.write_text(json.dumps({"mu": mode.column("mu")[0],
+                                     "sigma": mode.column("sigma")[0]}))
+    run(work / "m.stan", work / "d.json", "laplace", f"mode={mode_json}",
+        "draws=30", "output", f"file={by_json}")
+    result = run(work / "m.stan", work / "d.json", "laplace", "draws=30",
+                 "output", f"file={auto}")
+    assert "optimizing first" in result.stderr
+    files = [CmdStanCsv(p) for p in (by_csv, by_json, auto)]
+    for f in files:
+        assert f.names == ["log_p__", "log_q__"] + PARAMS
+        assert len(f.rows) == 30
+    # One mode, one seed: the same draws, up to the CSV round trip.
+    for f in files[1:]:
+        for a, b in zip(files[0].rows, f.rows):
+            assert all(abs(x - y) <= 1e-8 * (1 + abs(x)) for x, y in zip(a, b))
+    print("PASS laplace with mode= (CSV and JSON) and without (optimizes)")
+
+
+def check_generate_quantities(work, fitted):
+    out = work / "gq" / "gq.csv"
+    out.parent.mkdir()
+    stem = fitted[0].parent / "out.csv"
+    for _ in range(2):
+        run(work / "m.stan", work / "d.json", "generate_quantities",
+            f"fitted_params={stem}", "num_chains=2", "id=3", "random",
+            "seed=11", "output", f"file={out}")
+        first = [CmdStanCsv(out.parent / f"gq_{i}.csv") for i in (3, 4)]
+        assert all(f.names == ["y_rep"] and len(f.rows) == 10 for f in first)
+    assert first[0].rows != first[1].rows, "chains share an RNG stream"
+    one = work / "gq_one.csv"
+    run(work / "m.stan", work / "d.json", "generate_quantities",
+        f"fitted_params={fitted[0]}", "random", "seed=11", "id=3", "output",
+        f"file={one}")
+    assert CmdStanCsv(one).rows == first[0].rows
+    # A model without generated quantities has nothing to generate.
+    plain = work / "plain.stan"
+    plain.write_text(MODEL.split("generated quantities")[0])
+    fails(plain, work / "d.json", "generate_quantities",
+          f"fitted_params={fitted[0]}", rc=1, says="generates no quantities")
+    print("PASS generate_quantities from a 2-chain fit (warmup rows skipped)")
+
+
+def check_ergonomic(work):
+    model = work / "nodata.stan"
+    model.write_text(NO_DATA_MODEL)
+    names, rows = stdout_rows(run(model, "--samples", "40", "--warmup", "40",
+                                  "--seed", "3").stdout)
+    assert names == ["x", "z"] and len(rows) == 40
+    out = work / "ergo.csv"
+    run(model, "--chains", "2", "--samples", "25", "--warmup", "50",
+        "--delta", "0.9", "--max-depth", "6", "--metric", "dense_e",
+        "--init", "0.5", "--seed", "4", "--refresh", "0", "--sig-figs", "6",
+        "-o", out)
+    for i in (1, 2):
+        f = CmdStanCsv(work / f"ergo_{i}.csv")
+        assert f.config["delta"] == "0.9" and f.config["max_depth"] == "6"
+        assert f.config["metric"] == "dense_e" and f.config["init"] == "0.5"
+        assert f.config["sig_figs"] == "6" and len(f.rows) == 25
+        # Six significant digits.
+        text = f.path.read_text().splitlines()[-30]
+        assert all(len(x.lstrip("-").replace(".", "").lstrip("0")) <= 6 or
+                   "e" in x for x in text.split(","))
+    for method, header in (("optimize", "lp__"), ("variational", "lp__"),
+                           ("pathfinder", "lp_approx__"),
+                           ("laplace", "log_p__")):
+        extra = [] if method == "optimize" else ["--samples", "5"]
+        result = run(model, "--method", method, *extra)
+        names, rows = stdout_rows(result.stdout)
+        assert names[0] == header and "#" not in result.stdout
+    print("PASS --flag syntax, a model without data, every method on stdout")
+
+
+def check_summary_and_diagnose(work, files):
+    result = run("summary", *files)
+    for word in ("2 chains, 10 draws each", "Mean", "MCSE", "StdDev", "5%",
+                 "ESS_bulk", "R_hat", "mu", "sigma", "y_rep", "lp__"):
+        assert word in result.stdout, word
+    table = work / "summary.csv"
+    result = run("summary", *files, "--sig-figs", "3", "--percentiles",
+                 "10,90", "--csv-file", table)
+    assert "10%" in result.stdout and "90%" in result.stdout
+    rows = list(csv.reader(table.open()))
+    assert rows[0] == ["name", "Mean", "MCSE", "StdDev", "10%", "90%",
+                       "ESS_bulk", "ESS_tail", "R_hat"]
+    assert [r[0] for r in rows[1:]] == SAMPLER + PARAMS
+    result = run("diagnose", *files)
+    assert "Processing csv files" in result.stdout
+    assert "divergent" in result.stdout and "R-hat" in result.stdout
+    fails("summary", work / "missing.csv", rc=1, says="cannot read")
+    bad = work / "bad.csv"
+    bad.write_text("a,b\n1,2\n3\n")
+    fails("diagnose", bad, rc=1, says="1 values in a row of 2 columns")
+    fails("summary", rc=2, says="needs at least one")
+    fails("summary", files[0], "--bogus", "1", says="unknown summary option")
+    print("PASS summary (--sig-figs, --percentiles, --csv-file) and diagnose")
+
+
+def check_errors(work):
+    m, d = work / "m.stan", work / "d.json"
+    for args, says in (
+            ((m, d, "--bogus"), "unknown flag --bogus"),
+            ((m, d, "sample", "bogus=1"), "unknown argument 'bogus'"),
+            ((m, d, "sample", "algorithm=nuts"), "must be one of: hmc"),
+            ((m, d, "sample", "metric=diag"), "must be one of: unit_e"),
+            ((m, d, "sample", "num_samples=ten"), "must be an integer"),
+            ((m, d, "sample", "adapt", "delta=1.5"), "delta must be"),
+            ((m, d, "sample", "num_chains=0"), "chains must be an integer"),
+            ((m, d, "optimize", "num_samples=10"),
+             "it is an argument of method/sample"),
+            ((m, d, "--method", "optimize", "--warmup", "10"),
+             "--warmup applies to method sample"),
+            ((m, d, "sample", "optimize"), "two methods given"),
+            ((m, d, "--method", "nuts"), "unknown method 'nuts'"),
+            ((m, d, "sample", "file=x.csv"), "'file' is ambiguous"),
+            ((m, d, "--seed"), "--seed needs a value"),
+            ((m, d, "random", "seed=-4"), "seed must be"),
+            ((m, d, "init=-1"), "init must be a radius"),
+            ((m, d, "init=nope.json"), "neither a radius nor"),
+            ((m, d, "generate_quantities"), "needs fitted_params"),
+            ((m, d, "--fast-math"), "--fast-math was removed"),
+            ((m,), "missing data for N, y")):
+        fails(*args, rc=1 if says.startswith("missing data") else 2,
+              says=says)
+    fails(work / "missing.stan", d, rc=1, says="cannot read")
+    fails(m, work / "missing.json", rc=1, says="cannot read")
+    fails(m, d, "output", f"file={work / 'no' / 'dir.csv'}", rc=1,
+          says="cannot write")
+    fails(rc=2, says="no model given")
+    print("PASS clear errors for unknown, invalid and missing arguments")
+
+
+def check_cmdstanr(work, sample_files):
+    rscript = shutil.which("Rscript")
+    if not rscript:
+        print("SKIP cmdstanr: no Rscript")
+        return
+    probe = subprocess.run([rscript, "-e",
+                            "cat(requireNamespace('cmdstanr', quietly=TRUE))"],
+                           capture_output=True, text=True, timeout=120)
+    if probe.stdout.strip() != "TRUE":
+        print("SKIP cmdstanr: not installed")
+        return
+    checks = {
+        "sample": (sample_files, "dim(x$post_warmup_draws)", "10 2 4"),
+        "warmup": (sample_files, "dim(x$warmup_draws)", "20 2 4"),
+        "step size": (sample_files, "length(x$step_size)", "2"),
+        "optimize": ([work / "opt.csv"], "dim(x$point_estimates)", "1 4"),
+        # cmdstanr drops the mean row and folds log_p__/log_g__ into
+        # lp__/lp_approx__.
+        "variational": ([work / "advi_meanfield.csv"], "dim(x$draws)",
+                        "40 5"),
+        "pathfinder": ([work / "pathfinder.csv"], "dim(x$draws)", "50 6"),
+        "laplace": ([work / "laplace_csv.csv"], "dim(x$draws)", "30 5"),
+        "fixed_param": ([work / "fp.csv"], "dim(x$post_warmup_draws)",
+                        "5 1 3"),
+    }
+    for label, (files, expr, want) in checks.items():
+        paths = ", ".join(json.dumps(str(p)) for p in files)
+        code = (f"x <- cmdstanr::read_cmdstan_csv(c({paths})); "
+                f"cat({expr})")
+        result = subprocess.run([rscript, "-e", code], capture_output=True,
+                                text=True, timeout=120)
+        assert result.returncode == 0, (label, result.stderr)
+        assert result.stdout.strip() == want, (label, result.stdout, want)
+    print("PASS cmdstanr::read_cmdstan_csv reads every method's CSV")
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="stanli_cli_") as directory:
+        work = Path(directory)
+        (work / "m.stan").write_text(MODEL)
+        (work / "d.json").write_text(json.dumps(DATA))
+        check_help_and_version()
+        legacy = check_legacy_stdout(work)
+        files = check_sample(work, legacy)
+        check_metrics(work)
+        check_fixed_param(work)
+        mode = check_optimize(work)
+        check_variational(work)
+        check_pathfinder(work)
+        check_laplace(work, mode)
+        check_generate_quantities(work, files)
+        check_ergonomic(work)
+        check_summary_and_diagnose(work, files)
+        check_errors(work)
+        check_cmdstanr(work, files)
+
+
+if __name__ == "__main__":
+    main()

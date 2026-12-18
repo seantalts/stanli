@@ -1134,12 +1134,44 @@ target_include_directories(stanli_stanc_process PUBLIC runtime/include
 if(NOT EMSCRIPTEN)
   target_link_libraries(stanli_stanc_process PRIVATE Threads::Threads)
 endif()
-add_executable(stanli_run tools/stanli_run.cpp
-  $<TARGET_OBJECTS:stanli_tbb_stub>)
-target_link_libraries(stanli_run PRIVATE stanli stanli_stanc_process)
-target_include_directories(stanli_run PRIVATE ${DEPS}/fmt/include)
-target_compile_definitions(stanli_run PRIVATE FMT_HEADER_ONLY)
-stanli_embed_stanc(stanli_run)
+#
+# `stanli` is the command line: CmdStan's arguments and CSV files, every
+# method, and the summary and diagnose tools (tools/cli/). `stanli_run` is
+# the same program under its older name, kept for the scripts and tests that
+# call it. The C API (capi.cpp) drives the methods other than NUTS, so both
+# link it statically, as the shared library does. The objects are compiled
+# once for both; only the main file, which names the program, differs.
+add_library(stanli_cli_objects OBJECT
+  tools/cli/options.cpp
+  tools/cli/cmdstan_csv.cpp
+  tools/cli/run.cpp
+  tools/cli/sample.cpp
+  tools/cli/methods.cpp
+  runtime/src/capi.cpp
+  runtime/src/function.cpp)
+target_link_libraries(stanli_cli_objects PRIVATE stanli stanli_stanc_process)
+target_include_directories(stanli_cli_objects PRIVATE
+  ${DEPS}/fmt/include ${DEPS}/stan/lib/rapidjson_1.1.0)
+target_compile_definitions(stanli_cli_objects PRIVATE FMT_HEADER_ONLY)
+if(STANLI_EMBED_OBJECT)
+  # The embedded compiler's entry points, which stanli_embed_stanc links
+  # into each executable below.
+  target_include_directories(stanli_cli_objects PRIVATE ${STANLI_EMBED_INCLUDE})
+  target_compile_definitions(stanli_cli_objects PRIVATE STANLI_EMBED_STANC)
+endif()
+foreach(_stanli_cli stanli_cli stanli_run)
+  add_executable(${_stanli_cli} tools/stanli_run.cpp
+    $<TARGET_OBJECTS:stanli_cli_objects>
+    $<TARGET_OBJECTS:stanli_tbb_stub>)
+  target_link_libraries(${_stanli_cli} PRIVATE stanli stanli_stanc_process)
+  target_include_directories(${_stanli_cli} PRIVATE ${DEPS}/fmt/include)
+  target_compile_definitions(${_stanli_cli} PRIVATE FMT_HEADER_ONLY)
+  stanli_embed_stanc(${_stanli_cli})
+endforeach()
+# The library target already owns the name `stanli`.
+set_target_properties(stanli_cli PROPERTIES OUTPUT_NAME stanli)
+target_compile_definitions(stanli_cli PRIVATE STANLI_CLI_NAME="stanli")
+target_compile_definitions(stanli_run PRIVATE STANLI_CLI_NAME="stanli_run")
 add_executable(stanli_check tools/stanli_check.cpp
   $<TARGET_OBJECTS:stanli_tbb_stub>)
 target_link_libraries(stanli_check PRIVATE stanli stanli_stanc_process)
@@ -1147,6 +1179,7 @@ stanli_embed_stanc(stanli_check)
 if(WIN32)
   # Standalone-compiler deployments must also run without MSYS2's C++/thread
   # runtime DLLs on PATH. Embedded targets already receive these link flags.
+  target_link_options(stanli_cli PRIVATE -static)
   target_link_options(stanli_run PRIVATE -static)
   target_link_options(stanli_check PRIVATE -static)
 endif()
@@ -1166,7 +1199,7 @@ if(NOT STANLI_EMBED_OBJECT)
     endforeach()
   endif()
   if(STANLI_PORTABLE_COMPILER)
-    foreach(_stanli_tool stanli_run stanli_check)
+    foreach(_stanli_tool stanli_cli stanli_run stanli_check)
       # Re-run the copy when setup rebuilds the compiler, including when
       # only stanli_run is requested in the release build.
       set_property(TARGET ${_stanli_tool} APPEND PROPERTY LINK_DEPENDS
@@ -1586,7 +1619,7 @@ add_custom_target(stanli_signature_models ALL
 # needs. `cmake --install build-rel --prefix ...` is the whole story;
 # the Python wheel does its own copying (tools/build_wheel.sh).
 include(GNUInstallDirs)
-install(TARGETS stanli_run stanli_check
+install(TARGETS stanli_cli stanli_run stanli_check
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT NativeTools)
 # Sanitizer builds share the instrumented core to keep test links small.
 # Relocated native tools need that library alongside them as well.
@@ -1601,7 +1634,7 @@ if(_stanli_core_type STREQUAL "SHARED_LIBRARY")
     set(_stanli_tool_rpath "$ORIGIN")
   endif()
   if(DEFINED _stanli_tool_rpath)
-    set_property(TARGET stanli_run stanli_check APPEND PROPERTY
+    set_property(TARGET stanli_cli stanli_run stanli_check APPEND PROPERTY
                  INSTALL_RPATH "${_stanli_tool_rpath}")
   endif()
 endif()
@@ -2059,6 +2092,11 @@ if(Python3_Interpreter_FOUND)
                    --output ${CMAKE_CURRENT_BINARY_DIR}/corpus-sampling/results.json
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   set_tests_properties(test_corpus_sampling PROPERTIES TIMEOUT 180)
+  add_test(NAME test_stanli_cli
+           COMMAND ${Python3_EXECUTABLE} tests/test_stanli_cli.py
+                   $<TARGET_FILE:stanli_cli> $<TARGET_FILE:stanli_run>
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  set_tests_properties(test_stanli_cli PROPERTIES TIMEOUT 600)
   add_test(NAME test_run_timings
            COMMAND ${Python3_EXECUTABLE} tests/test_run_timings.py
                    $<TARGET_FILE:stanli_run>
@@ -2158,7 +2196,7 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME test_windows_unwind_tables
              COMMAND ${Python3_EXECUTABLE} tools/check_pe_unwind.py
                      $<TARGET_FILE:stanli_check> $<TARGET_FILE:stanli_run>
-                     $<TARGET_FILE:stanli_shared>
+                     $<TARGET_FILE:stanli_cli> $<TARGET_FILE:stanli_shared>
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   endif()
   add_test(NAME test_function_model_generation

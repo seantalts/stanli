@@ -1,0 +1,202 @@
+#include "run.hpp"
+
+#include "../stanc_embedded.hpp"
+#include "cmdstan_csv.hpp"
+
+#include <stanli/diagnose.hpp>
+
+#include <cstdio>
+#include <fstream>
+#include <limits>
+
+namespace stanli::cli {
+
+void require(bool ok, const std::string& message) {
+  if (!ok) throw UsageError(message);
+}
+
+uint32_t seed_of(const Arguments& args) {
+  const int64_t seed = args.integer("random/seed");
+  require(seed >= 0 && seed <= (int64_t)std::numeric_limits<uint32_t>::max(),
+          "seed must be an integer from 0 to 4294967295");
+  return (uint32_t)seed;
+}
+
+int chain_id_of(const Arguments& args) {
+  const int64_t id = args.integer("id");
+  require(id >= 0 && id <= std::numeric_limits<int>::max(),
+          "id must be an integer >= 0");
+  return (int)id;
+}
+
+bool init_radius_of(const Arguments& args, double& radius, std::string& file) {
+  const std::string& init = args.text("init");
+  double r = 0;
+  if (parse_real(init, r)) {
+    require(r >= 0, "init must be a radius >= 0 or a JSON file");
+    radius = r;
+    return true;
+  }
+  if (!std::ifstream(init))
+    throw UsageError("init=" + init +
+                     " is neither a radius nor a readable JSON file");
+  file = init;
+  return false;
+}
+
+std::string compile_model_source(const Invocation& inv) {
+  const std::string mir = tooling::compile_source(inv.compiler, inv.model);
+  if (mir.empty())
+    throw std::runtime_error("the Stan compiler exited without output");
+  return mir;
+}
+
+int run_model(const Invocation& inv) {
+  const Arguments& a = inv.args;
+  require(a.integer("output/refresh") >= 0, "refresh must be an integer >= 0");
+  const int64_t sig_figs = a.integer("output/sig_figs");
+  require(sig_figs == -1 || (sig_figs >= 1 && sig_figs <= 18),
+          "sig_figs must be -1 (every digit) or an integer from 1 to 18");
+  const int64_t threads = a.integer("num_threads");
+  require(threads >= 0, "num_threads must be an integer >= 0");
+  if (a.method() == "sample" && a.text("method/sample/algorithm") == "hmc")
+    return run_nuts(inv);
+  return run_other_method(inv);
+}
+
+namespace {
+
+// The draws of several CSV files of one run, chain-major, with the saved
+// warmup rows dropped.
+struct Chains {
+  std::vector<std::string> names;
+  std::vector<double> draws;
+  int64_t n_chains = 0, n_draws = 0;
+  int max_depth = 10;
+};
+
+Chains read_chains(const std::vector<std::string>& files) {
+  Chains out;
+  for (const auto& file : files) {
+    const CsvDraws csv = read_cmdstan_csv(file);
+    if (out.n_chains == 0) {
+      out.names = csv.names;
+      out.n_draws = csv.n_draws();
+      int64_t depth = 10;
+      if (parse_int(csv.config_value("max_depth", "10"), depth))
+        out.max_depth = (int)depth;
+    } else if (csv.names != out.names) {
+      throw std::runtime_error(file + " has different columns from " +
+                               files[0]);
+    } else if (csv.n_draws() != out.n_draws) {
+      throw std::runtime_error(file + " has " + std::to_string(csv.n_draws()) +
+                               " draws, but " + files[0] + " has " +
+                               std::to_string(out.n_draws));
+    }
+    out.draws.insert(out.draws.end(), csv.row(csv.n_warmup),
+                     csv.row(csv.n_rows()));
+    ++out.n_chains;
+  }
+  if (out.n_draws < 1) throw std::runtime_error(files[0] + " has no draws");
+  return out;
+}
+
+// The seven NUTS columns, when the CSV has all of them, chain-major as
+// diagnose() reads them; empty otherwise.
+std::vector<double> sampler_columns(const Chains& c) {
+  std::vector<int64_t> at;
+  for (const char* name : {"lp__", "accept_stat__", "stepsize__", "treedepth__",
+                           "n_leapfrog__", "divergent__", "energy__"}) {
+    int64_t found = -1;
+    for (size_t j = 0; j < c.names.size(); ++j)
+      if (c.names[j] == name) found = (int64_t)j;
+    if (found < 0) return {};
+    at.push_back(found);
+  }
+  const int64_t rows = c.n_chains * c.n_draws;
+  std::vector<double> out;
+  out.reserve((size_t)(rows * stanli::N_SAMPLER_COLS));
+  for (int64_t r = 0; r < rows; ++r)
+    for (int64_t j : at)
+      out.push_back(c.draws[(size_t)(r * c.names.size() + j)]);
+  return out;
+}
+
+// The model's own columns: everything but the sampler's `__` columns.
+Chains parameters_only(const Chains& c) {
+  Chains out = c;
+  out.names.clear();
+  out.draws.clear();
+  std::vector<size_t> keep;
+  for (size_t j = 0; j < c.names.size(); ++j) {
+    const std::string& n = c.names[j];
+    if (n.size() < 2 || n.compare(n.size() - 2, 2, "__") != 0) {
+      keep.push_back(j);
+      out.names.push_back(n);
+    }
+  }
+  for (int64_t r = 0; r < c.n_chains * c.n_draws; ++r)
+    for (size_t j : keep) out.draws.push_back(c.draws[r * c.names.size() + j]);
+  return out;
+}
+
+}  // namespace
+
+int run_summary(const Invocation& inv) {
+  const Chains c = read_chains(inv.csv_files);
+  const stanli::DrawSet ds{c.draws.data(), c.n_chains, c.n_draws,
+                           (int64_t)c.names.size()};
+  std::vector<double> probs;
+  for (double p : inv.percentiles) probs.push_back(p / 100.0);
+  const auto sm = stanli::summarize(ds, c.names, probs);
+  stanli::SummaryFormat format;
+  format.sig_figs = inv.summary_sig_figs;
+  format.percentiles = inv.percentiles;
+  std::printf("%lld chains, %lld draws each\n\n%s", (long long)c.n_chains,
+              (long long)c.n_draws,
+              stanli::format_summary_with(sm, format).c_str());
+  if (!inv.summary_csv.empty()) {
+    OutputFile f(inv.summary_csv);
+    const int digits = inv.summary_sig_figs > 0 ? inv.summary_sig_figs : 17;
+    std::string line = "name,Mean,MCSE,StdDev";
+    std::vector<double> percentiles = inv.percentiles;
+    if (percentiles.empty()) percentiles = {5, 50, 95};
+    for (double p : percentiles) line += "," + format_number(p, 6) + "%";
+    f.write(line + ",ESS_bulk,ESS_tail,R_hat\n");
+    for (const auto& s : sm) {
+      std::vector<double> q = inv.percentiles.empty()
+                                  ? std::vector<double>{s.q5, s.q50, s.q95}
+                                  : s.quantiles;
+      line = "\"" + s.name + "\"";
+      for (double v : {s.mean, s.mcse_mean, s.sd})
+        line += "," + format_number(v, digits);
+      for (double v : q) line += "," + format_number(v, digits);
+      for (double v : {s.ess_bulk, s.ess_tail, s.rhat})
+        line += "," + format_number(v, digits);
+      f.write(line + "\n");
+    }
+    f.close();
+  }
+  return 0;
+}
+
+int run_diagnose(const Invocation& inv) {
+  const Chains all = read_chains(inv.csv_files);
+  const std::vector<double> stats = sampler_columns(all);
+  const Chains c = parameters_only(all);
+  const stanli::DrawSet ds{c.draws.data(), c.n_chains, c.n_draws,
+                           (int64_t)c.names.size()};
+  const auto fd = stanli::diagnose_draws(
+      ds, c.names, stats.empty() ? nullptr : stats.data(), all.max_depth);
+  std::printf("Processing csv files:");
+  for (const auto& f : inv.csv_files) std::printf(" %s", f.c_str());
+  std::printf("\n\n");
+  if (stats.empty())
+    std::printf(
+        "These files have no NUTS sampler columns; checking R-hat and ESS "
+        "only.\n\n");
+  std::printf("%s", stanli::format_diagnostics(fd).c_str());
+  return 0;
+}
+
+}  // namespace stanli::cli

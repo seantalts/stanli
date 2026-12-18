@@ -683,15 +683,22 @@ double ebfmi(const double* energy, int64_t n, int64_t stride) {
 
 std::vector<ParamSummary> summarize(const DrawSet& d,
                                     const std::vector<std::string>& names) {
+  return summarize(d, names, {});
+}
+
+std::vector<ParamSummary> summarize(const DrawSet& d,
+                                    const std::vector<std::string>& names,
+                                    const std::vector<double>& probs) {
   std::vector<ParamSummary> out;
   if (d.n_cols <= 0) return out;
   out.resize((size_t)d.n_cols);
 
   const int64_t n_total =
       (d.n_chains > 0 && d.n_draws > 0) ? d.n_chains * d.n_draws : 0;
-  const auto fill_nan = [](ParamSummary& s) {
+  const auto fill_nan = [&probs](ParamSummary& s) {
     s.mean = s.sd = s.mcse_mean = s.mcse_sd = kNaN;
     s.q5 = s.q50 = s.q95 = kNaN;
+    s.quantiles.assign(probs.size(), kNaN);
     s.ess_bulk = s.ess_tail = kNaN;
     s.rhat = s.rhat_bulk = s.rhat_tail = kNaN;
   };
@@ -776,6 +783,9 @@ std::vector<ParamSummary> summarize(const DrawSet& d,
               s.q50 = stan::math::quantile(flat, 0.50);
               s.q95 = stan::math::quantile(flat, 0.95);
             }
+            s.quantiles.clear();
+            for (double p : probs)
+              s.quantiles.push_back(stan::math::quantile(flat, p));
 
             // MCSE for mean and sd, matching stan::analyze::mcse_mean /
             // stan::analyze::mcse_sd bit-for-bit while reusing `ws.fft`.
@@ -889,6 +899,66 @@ std::string format_summary(const std::vector<ParamSummary>& s) {
     out += pad(fmt(r.ess_bulk, 0), kNum, false);
     out += pad(fmt(r.ess_tail, 0), kNum, false);
     out += pad(fmt(r.rhat, 3), kNum, false);
+    out += "\n";
+  }
+  return out;
+}
+
+std::string format_summary_with(const std::vector<ParamSummary>& s,
+                                const SummaryFormat& format) {
+  if (format.sig_figs <= 0 && format.percentiles.empty())
+    return format_summary(s);
+  const auto number = [&format](double v, int fixed_prec) {
+    if (format.sig_figs <= 0) return fmt(v, fixed_prec);
+    if (std::isnan(v)) return std::string("nan");
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%.*g", format.sig_figs, v);
+    return std::string(buf);
+  };
+  std::vector<std::string> headers = {"Mean", "MCSE", "StdDev"};
+  if (format.percentiles.empty()) {
+    headers.insert(headers.end(), {"5%", "50%", "95%"});
+  } else {
+    for (double p : format.percentiles) {
+      char buf[32];
+      std::snprintf(buf, sizeof buf, "%g%%", p);
+      headers.push_back(buf);
+    }
+  }
+  headers.insert(headers.end(), {"ESS_bulk", "ESS_tail", "R_hat"});
+  std::vector<std::vector<std::string>> rows;
+  for (const auto& r : s) {
+    std::vector<std::string> row = {r.name, number(r.mean, 4),
+                                    number(r.mcse_mean, 4), number(r.sd, 4)};
+    if (format.percentiles.empty()) {
+      for (double q : {r.q5, r.q50, r.q95}) row.push_back(number(q, 4));
+    } else {
+      for (size_t i = 0; i < format.percentiles.size(); ++i)
+        row.push_back(
+            number(i < r.quantiles.size() ? r.quantiles[i] : kNaN, 4));
+    }
+    row.push_back(fmt(r.ess_bulk, 0));
+    row.push_back(fmt(r.ess_tail, 0));
+    row.push_back(number(r.rhat, 3));
+    rows.push_back(std::move(row));
+  }
+  size_t name_width = 8, width = 11;
+  for (const auto& row : rows) {
+    name_width = std::max(name_width, row[0].size());
+    for (size_t i = 1; i < row.size(); ++i)
+      width = std::max(width, row[i].size() + 2);
+  }
+  const auto pad = [](const std::string& v, size_t n, bool left) {
+    if (v.size() >= n) return v;
+    const std::string sp(n - v.size(), ' ');
+    return left ? v + sp : sp + v;
+  };
+  std::string out = pad("name", name_width, true);
+  for (const auto& h : headers) out += pad(h, width, false);
+  out += "\n";
+  for (const auto& row : rows) {
+    out += pad(row[0], name_width, true);
+    for (size_t i = 1; i < row.size(); ++i) out += pad(row[i], width, false);
     out += "\n";
   }
   return out;

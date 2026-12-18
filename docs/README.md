@@ -11,6 +11,7 @@ language: [Python](../python/README.md), [R](../r/README.md), or
 | [Python guide](../python/README.md) | You want to install and run Stan models from Python (`pip install stanli`). |
 | [R guide](../r/README.md) | You want to run Stan models from R, including `brms`, `rstan`, `rmsb`, `loo`, and `posterior`. |
 | [JavaScript / WASM guide](../js/README.md) | You want to run Stan in the browser, Node, or webR with WebAssembly. |
+| [Command line](cli.md) | You want to run models from the shell with CmdStan's arguments and CSV files, or summarize CSV files. |
 | [Coming from cmdstanr](from-cmdstanr.md) | You have `cmdstanr` code and want the `stanli` equivalent of each call. |
 | [Teaching with stanli](teaching.md) | You are setting up a class or lab, including `brms` and Rethinking models. |
 | [Within-chain parallelism](native-reduce-sum.md) | You want several threads per chain, for `reduce_sum` or for heavy loops that stanli parallelizes on its own. |

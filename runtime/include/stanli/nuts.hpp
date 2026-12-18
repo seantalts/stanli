@@ -60,6 +60,21 @@ struct NutsConfig {
   // CmdStan's `stepsize`: the starting step size, which also centres dual
   // averaging at log(10 * step_size).
   double step_size = 1.0;
+  // CmdStan's `stepsize_jitter`: each transition scales the step size by a
+  // uniform factor in [1 - jitter, 1 + jitter]. 0 draws nothing from the
+  // chain's generator, so it leaves every other draw unchanged.
+  double stepsize_jitter = 0.0;
+  // CmdStan's dual averaging controls (`adapt gamma`, `kappa`, `t0`), with
+  // its defaults.
+  double gamma = 0.05;
+  double kappa = 0.75;
+  double t0 = 10.0;
+  // CmdStan's metric adaptation windows (`adapt init_buffer`, `term_buffer`,
+  // `window`), with its defaults. Stan shrinks them, with a warning, when
+  // warmup is too short for all three.
+  int init_buffer = 75;
+  int term_buffer = 50;
+  int window = 25;
   // CmdStan's `adapt engaged`. When false no step size search or adaptation
   // runs, and warmup iterations are plain transitions.
   bool adapt = true;

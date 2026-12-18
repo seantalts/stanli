@@ -312,13 +312,18 @@ std::vector<std::vector<double>> run_nuts_with(Executor& ex,
   const double initial_stepsize =
       cfg.resume ? cfg.resume->step_size : cfg.step_size;
   sampler.set_nominal_stepsize(initial_stepsize);
-  sampler.set_stepsize_jitter(0.0);
-  sampler.get_stepsize_adaptation().set_mu(std::log(10.0 * initial_stepsize));
-  sampler.get_stepsize_adaptation().set_delta(cfg.delta);
+  sampler.set_stepsize_jitter(cfg.stepsize_jitter);
+  auto& stepsize_adaptation = sampler.get_stepsize_adaptation();
+  stepsize_adaptation.set_mu(std::log(10.0 * initial_stepsize));
+  stepsize_adaptation.set_delta(cfg.delta);
+  stepsize_adaptation.set_gamma(cfg.gamma);
+  stepsize_adaptation.set_kappa(cfg.kappa);
+  stepsize_adaptation.set_t0(cfg.t0);
   sampler.set_max_depth(cfg.max_depth);
   if (cfg.adapt) {
     if constexpr (M != Metric::Unit && has_metric_windows<Sampler>::value)
-      sampler.set_window_params(cfg.warmup, 75, 50, 25, logger);
+      sampler.set_window_params(cfg.warmup, cfg.init_buffer, cfg.term_buffer,
+                                cfg.window, logger);
     sampler.engage_adaptation();
     sampler.init_stepsize(logger);
     logger.flush();

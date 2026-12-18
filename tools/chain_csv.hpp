@@ -17,14 +17,15 @@
 
 namespace stanli::tooling {
 
-// Per-chain CSV ordering without retaining a second draw matrix. Chain zero
-// can stream directly when its header is known. Other chains format once
-// into buffered, automatically deleted files and are copied in chain order.
+// Per-chain CSV ordering without retaining a second draw matrix. A chain
+// whose output position is already known streams directly to `direct`.
+// Other chains format once into buffered, automatically deleted files and
+// are copied in order. `digits` is the significant digits of every value.
 class ChainCsv {
  public:
-  explicit ChainCsv(bool direct)
-      : file_(direct ? stdout : temporary(), Closer{!direct}),
-        writer_(file_.get()) {}
+  explicit ChainCsv(std::FILE* direct, int digits = 17)
+      : file_(direct ? direct : temporary(), Closer{!direct}),
+        writer_(file_.get(), digits) {}
 
   CsvWriter& writer() { return writer_; }
   void finish() { writer_.flush(); }

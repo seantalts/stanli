@@ -44,6 +44,9 @@ struct ParamSummary {
   // rhat is max(bulk, tail): a parameter is converged only if both are,
   // and one number is what a user scans a table for.
   double rhat = 0, rhat_bulk = 0, rhat_tail = 0;
+  // The quantiles summarize was asked for, in the order of its `probs`;
+  // empty unless it was asked for any.
+  std::vector<double> quantiles;
 };
 
 // The seven sampler columns, per draw, in CmdStan's order. This mirrors
@@ -115,6 +118,13 @@ double ebfmi(const double* energy, int64_t n, int64_t stride);
 std::vector<ParamSummary> summarize(const DrawSet& d,
                                     const std::vector<std::string>& names);
 
+// The same, also filling ParamSummary::quantiles with the quantile of each
+// column at every probability in `probs` (each in [0, 1]), by
+// stan::math::quantile, which is what stansummary's --percentiles uses.
+std::vector<ParamSummary> summarize(const DrawSet& d,
+                                    const std::vector<std::string>& names,
+                                    const std::vector<double>& probs);
+
 // Whole-fit diagnostics. `stats` is the sampler columns in the same
 // chain-major packing as `d`, N_SAMPLER_COLS wide; pass a null stats
 // pointer to compute only the Rhat/ESS half.
@@ -137,6 +147,18 @@ FitDiagnostics diagnose_draws(const DrawSet& d, const char* const* names,
 
 // stansummary's table. Column widths adapt to the data.
 std::string format_summary(const std::vector<ParamSummary>& s);
+
+// How format_summary_with lays the table out. sig_figs > 0 prints every
+// statistic with that many significant digits, as stansummary's --sig_figs
+// does; otherwise the default fixed-point layout. Non-empty `percentiles`
+// (in percent, the probs given to summarize times 100) replaces the 5%, 50%
+// and 95% columns with ParamSummary::quantiles.
+struct SummaryFormat {
+  int sig_figs = 0;
+  std::vector<double> percentiles;
+};
+std::string format_summary_with(const std::vector<ParamSummary>& s,
+                                const SummaryFormat& format);
 
 // Betancourt's checks as prose: one line per check, each either a
 // confirmation or a specific complaint with the number that failed and

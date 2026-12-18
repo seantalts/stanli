@@ -12,13 +12,15 @@
 
 namespace stanli::tooling {
 
-// Match %.17g in the CLI's C locale without per-field stdio locking or
-// locale-aware conversion. Use {fmt} for the same fast conversion on older
-// macOS and libstdc++ versions without floating-point std::to_chars. Bound
-// buffering independently of the row width.
+// Match %.17g (or %.<digits>g, for CmdStan's sig_figs) in the CLI's C locale
+// without per-field stdio locking or locale-aware conversion. Use {fmt} for
+// the same fast conversion on older macOS and libstdc++ versions without
+// floating-point std::to_chars. Bound buffering independently of the row
+// width.
 class CsvWriter {
  public:
-  explicit CsvWriter(std::FILE* stream) : stream_(stream) {
+  explicit CsvWriter(std::FILE* stream, int digits = 17)
+      : stream_(stream), digits_(digits) {
     buffer_.reserve(65536 + 64);
   }
 
@@ -34,7 +36,7 @@ class CsvWriter {
         throw std::runtime_error("CSV number formatting failed");
       buffer_.append(number, static_cast<size_t>(size));
     } else {
-      fmt::format_to(std::back_inserter(buffer_), "{:.17g}", value);
+      fmt::format_to(std::back_inserter(buffer_), "{:.{}g}", value, digits_);
     }
     if (buffer_.size() >= 65536) flush();
   }
@@ -54,6 +56,7 @@ class CsvWriter {
 
  private:
   std::FILE* stream_;
+  int digits_;
   std::string buffer_;
   bool first_ = true;
 };

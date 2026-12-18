@@ -207,7 +207,7 @@ backward() -> gradient
 | [`runtime/src/reduce_sum.cpp`](../runtime/src/reduce_sum.cpp), [`stanlir_parfor.cpp`](../runtime/src/stanlir_parfor.cpp), [`row_kernel.cpp`](../runtime/src/row_kernel.cpp), [`whiten.cpp`](../runtime/src/whiten.cpp) | Deterministic within-chain parallelism (`reduce_sum`, `ParFor`, row-separable kernels) and Laplace whitening. |
 | [`runtime/src/nuts.cpp`](../runtime/src/nuts.cpp), [`algorithms.cpp`](../runtime/src/algorithms.cpp), [`rng_draw.cpp`](../runtime/src/rng_draw.cpp) | NUTS sampler, Laplace/ADVI/Pathfinder/fixed_param services, shared RNG draws. |
 | [`runtime/src/capi.cpp`](../runtime/src/capi.cpp), [`python/`](../python/), [`r/`](../r/), [`js/`](../js/), [`web/`](../web/) | Stable C ABI, Python ctypes package, R package (`r/src/stanli_capi.h` mirrors `capi.h`), npm package, and browser demo. |
-| [`tools/`](../tools/), [`harnesses/`](../harnesses/), [`tests/`](../tests/) | CLI binaries (`stanli_check`, `stanli_run`, `bench_grad`, `execution_manifest`), codegen/verification scripts, conformance harnesses, and C++/JS tests. |
+| [`tools/`](../tools/), [`harnesses/`](../harnesses/), [`tests/`](../tests/) | CLI binaries (`stanli_check`, `stanli`/`stanli_run`, `bench_grad`, `execution_manifest`), codegen/verification scripts, conformance harnesses, and C++/JS tests. |
 
 For a quick code tour, start with [`stanlir.hpp`](../runtime/include/stanli/stanlir.hpp),
 [`optable.hpp`](../runtime/include/stanli/optable.hpp),
@@ -412,9 +412,12 @@ the `STANLI_JIT_FORCE`, `STANLI_JIT_SYNC`, `STANLI_JIT_STATS` and
   against the MIR interpreter with finite differences
   ([`tools/check_interp.py`](../tools/check_interp.py)), or `--cross` for
   cross-path checks.
-- **`stanli_run`** ([`tools/stanli_run.cpp`](../tools/stanli_run.cpp)): full
-  sampling run outputting CmdStan-style CSV (`--threads-per-chain N` enables
-  within-chain `reduce_sum` parallelism).
+- **`stanli`** and **`stanli_run`** ([`tools/stanli_run.cpp`](../tools/stanli_run.cpp),
+  [`tools/cli/`](../tools/cli/)): one program under two names. It runs a
+  model with CmdStan's arguments and every method, writes CmdStan CSV files
+  or plain CSV on stdout, and summarizes or diagnoses CSV files
+  ([command line](cli.md)). `--threads-per-chain N` enables within-chain
+  `reduce_sum` parallelism.
 - **`execution_manifest`**
   ([`tools/execution_manifest.cpp`](../tools/execution_manifest.cpp)):
   prints JSON describing which engines, kernels, and callbacks a model uses.
