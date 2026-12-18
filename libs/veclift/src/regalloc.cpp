@@ -48,6 +48,20 @@ bool imm_b(const Function& fn, const Inst& in, const RegInfo& ri, int64_t* v) {
   return ok;
 }
 
+bool can_fuse_cmp(const Function& fn, const Inst& user, uint32_t cmp,
+                  const RegInfo& ri) {
+  if (cmp >= fn.insts.size() || user.a != cmp) return false;
+  const Inst& c = fn.insts[cmp];
+  if (c.op != Op::Cmp) return false;
+  const Type st = fn.insts[c.a].type;
+  if (st != Type::I32 && st != Type::I64 && st != Type::F64) return false;
+  if (user.op == Op::BrCond || user.op == Op::TrapIf) return true;
+  if (user.op != Op::Select) return false;
+  if (ri.a64 || st != Type::F64 || !is_int_scalar(user.type)) return true;
+  const Cond k = (Cond)c.aux;
+  return k != Cond::Eq && k != Cond::Ne;
+}
+
 std::vector<uint8_t> pick_intervals(const std::vector<int32_t>& start,
                                     const std::vector<int32_t>& end,
                                     const std::vector<double>& w, int k) {
@@ -290,6 +304,32 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     }
   }
 
+  // Compares that the next instruction lowers (can_fuse_cmp). Such a Cmp
+  // gets no interval, and its operands are read at that instruction.
+  out.fused.assign(nv, 0);
+  {
+    std::vector<uint32_t> uses(nv, 0);
+    for (uint32_t b : order)
+      for (uint32_t id : fn.blocks[b].insts)
+        for_each_operand(fn, fn.insts[id], [&](uint32_t u) { ++uses[u]; });
+    for (uint32_t b : order) {
+      const std::vector<uint32_t>& is = fn.blocks[b].insts;
+      for (size_t i = 1; i < is.size(); ++i)
+        if (uses[is[i - 1]] == 1 &&
+            can_fuse_cmp(fn, fn.insts[is[i]], is[i - 1], ri))
+          out.fused[is[i - 1]] = 1;
+    }
+  }
+  // Calls f(u, late) for each register operand u of instruction id, with
+  // late = 2 when the next instruction (2 positions on) reads it for a
+  // fused Cmp id. A fused Cmp operand is never read from a register.
+  auto reads = [&](uint32_t id, auto&& f) {
+    const int32_t late = out.fused[id] ? 2 : 0;
+    for_each_reg_operand(fn, fn.insts[id], ri, [&](uint32_t u) {
+      if (!out.fused[u]) f(u, late);
+    });
+  };
+
   // Positions.
   std::vector<int32_t> ipos(nv, -1), bstart(nb, -1), bend(nb, -1);
   std::vector<uint32_t> def_block(nv, kNone);
@@ -328,12 +368,12 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     }
     for (uint32_t id : bd.insts) {
       const Inst& in = fn.insts[id];
-      if (in.type != Type::Void && in.op != Op::Store) {
+      if (in.type != Type::Void && in.op != Op::Store && !out.fused[id]) {
         start[id] = end[id] = ipos[id];
         weight[id] += f;
       }
-      for_each_reg_operand(fn, in, ri, [&](uint32_t u) {
-        end[u] = std::max(end[u], ipos[id]);
+      reads(id, [&](uint32_t u, int32_t late) {
+        end[u] = std::max(end[u], ipos[id] + late);
         weight[u] += f;
       });
     }
@@ -341,8 +381,7 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   std::vector<uint8_t> used(nv, 0);
   for (uint32_t b : order)
     for (uint32_t id : fn.blocks[b].insts)
-      for_each_reg_operand(fn, fn.insts[id], ri,
-                           [&](uint32_t u) { used[u] = 1; });
+      reads(id, [&](uint32_t u, int32_t) { used[u] = 1; });
   // Liveness, one value at a time: from each use outside the defining
   // block, walk predecessors back to the definition. v is live into every
   // block it reaches and live out of each such block's predecessors. The
@@ -352,7 +391,7 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     std::vector<uint32_t> ustart(nv + 1, 0), ublock;
     for (uint32_t b : order)
       for (uint32_t id : fn.blocks[b].insts)
-        for_each_reg_operand(fn, fn.insts[id], ri, [&](uint32_t u) {
+        reads(id, [&](uint32_t u, int32_t) {
           if (def_block[u] != b) ++ustart[u + 1];
         });
     for (size_t v = 0; v < nv; ++v) ustart[v + 1] += ustart[v];
@@ -360,7 +399,7 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     std::vector<uint32_t> fill(ustart.begin(), ustart.end() - 1);
     for (uint32_t b : order)
       for (uint32_t id : fn.blocks[b].insts)
-        for_each_reg_operand(fn, fn.insts[id], ri, [&](uint32_t u) {
+        reads(id, [&](uint32_t u, int32_t) {
           if (def_block[u] != b) ublock[fill[u]++] = b;
         });
     std::vector<uint32_t> seen(nb, kNone), work;

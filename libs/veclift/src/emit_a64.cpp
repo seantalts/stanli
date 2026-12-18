@@ -146,21 +146,8 @@ class A64Emitter final : public Emitter {
       as_.cbz(false, r, l);
   }
   void load_imm(int r, uint64_t v) override { as_.mov_imm(r, v); }
-  bool can_branch_cmp(uint32_t id) const override {
-    const Type st = I(I(id).a).type;
-    return st == Type::I32 || st == Type::I64 || st == Type::F64;
-  }
   void branch_cmp(uint32_t id, bool t, int l) override {
-    const Inst& in = I(id);
-    const Type st = I(in.a).type;
-    a64::Cond cc;
-    if (st == Type::F64) {
-      as_.fcmp(F(in.a, 0), F(in.b, 1));
-      cc = fp_cond((Cond)in.aux);
-    } else {
-      int_cmp(in);
-      cc = int_cond((Cond)in.aux);
-    }
+    const a64::Cond cc = cmp_flags(I(id));
     // Inverting the low bit negates the condition, unordered included.
     as_.bcond(t ? cc : (a64::Cond)(cc ^ 1u), l);
   }
@@ -233,6 +220,16 @@ class A64Emitter final : public Emitter {
     if (lo) as_.add_imm(true, 29, 29, lo);
   }
   void fconst(int d, uint64_t bits);
+  // Sets the flags as scalar Cmp `in` and returns its condition. Moves,
+  // loads and constants (mov_imm, fconst) leave the flags as they are.
+  a64::Cond cmp_flags(const Inst& in) {
+    if (I(in.a).type == Type::F64) {
+      as_.fcmp(F(in.a, 0), F(in.b, 1));
+      return fp_cond((Cond)in.aux);
+    }
+    int_cmp(in);
+    return int_cond((Cond)in.aux);
+  }
   // Sets the flags as cmp of the integer operands a and b.
   void int_cmp(const Inst& in) {
     const bool x = I(in.a).type == Type::I64;
@@ -522,20 +519,26 @@ void A64Emitter::inst(uint32_t id) {
       return W(id, d);
     }
     case Op::Select: {
-      const int cnd = G(in.a, 0);
-      as_.cmp_imm(false, cnd, 0);
+      // The flags of a fused Cmp, or a test of the i32 condition. The
+      // compare reads its operands before d (which may alias them) is
+      // written.
+      a64::Cond cc = NE;
+      if (fused_cmp(in.a))
+        cc = cmp_flags(I(in.a));
+      else
+        as_.cmp_imm(false, G(in.a, 0), 0);
       if (t == Type::I32 || t == Type::I64) {
         const int a = G(in.b, 1), b = G(in.c, 2), d = D(id, 0);
-        as_.csel(true, d, a, b, NE);
+        as_.csel(true, d, a, b, cc);
         return W(id, d);
       }
       const int a = F(in.b, 1), b = F(in.c, 2), d = D(id, 1);
       if (t == Type::F64) {
-        as_.fcsel(d, a, b, NE);
+        as_.fcsel(d, a, b, cc);
         return W(id, d);
       }
       const int m = scratch(1, 0);
-      as_.csetm(scratch(0, 0), NE);
+      as_.csetm(scratch(0, 0), cc);
       as_.dup_x(m, scratch(0, 0));
       as_.rrr(Asm::VBSL, m, a, b);
       as_.vmov(d, m);

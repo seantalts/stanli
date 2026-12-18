@@ -451,27 +451,9 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
       return mv;
     };
 
-    // A scalar Cmp that only the BrCond, TrapIf or (where the backend can)
-    // Select right after it reads becomes a compare and a conditional
-    // branch.
-    std::vector<uint32_t> uses(fn.insts.size(), 0);
-    for (uint32_t b : al.order)
-      for (uint32_t id : fn.blocks[b].insts)
-        for_each_operand(fn, fn.insts[id], [&](uint32_t u) { ++uses[u]; });
-    std::vector<uint8_t> fused(fn.insts.size(), 0);
-    for (uint32_t b : al.order) {
-      const std::vector<uint32_t>& is = fn.blocks[b].insts;
-      for (size_t i = 1; i < is.size(); ++i) {
-        const Inst& br = fn.insts[is[i]];
-        const uint32_t c = is[i - 1];
-        if (br.a != c || fn.insts[c].op != Op::Cmp || uses[c] != 1) continue;
-        if ((br.op == Op::BrCond || br.op == Op::TrapIf)
-                ? em->can_branch_cmp(c)
-                : br.op == Op::Select && em->can_select_cmp(is[i], c))
-          fused[c] = 1;
-      }
-    }
-    em->set_fused(&fused);
+    // A fused Cmp (Allocation::fused) is lowered by the instruction after
+    // it, as a compare and a conditional branch or select.
+    const std::vector<uint8_t>& fused = al.fused;
     // Branches to l when the i32 value v is nonzero (if_true) or zero.
     auto branch = [&](uint32_t v, bool t, int l) {
       if (fused[v])

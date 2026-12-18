@@ -1176,6 +1176,124 @@ void test_select_on_compare() {
             });
 }
 
+// A Select of every type on a scalar compare of every type that only it
+// reads: the compare sets the flags and the select reads them (on x86-64
+// an integer Select on an f64 Eq or Ne does not fuse). Operands are the
+// compared values where the types match (so the result may take a dying
+// compare operand's register), other values, constant 0 and a constant,
+// with eight results live at once; the harness adds spills. Fused code is
+// smaller than the same select on a compare result that it must test.
+void test_select_on_any_compare() {
+  const Type cts[] = {Type::I32, Type::I64, Type::F64};
+  const Type rts[] = {Type::I32,  Type::I64,  Type::F64,
+                      Type::F64V, Type::I64V, Type::MV};
+  const Cond fconds[] = {Cond::Eq, Cond::Ne, Cond::Lt, Cond::Ge, Cond::Uno};
+  const Cond iconds[] = {Cond::Eq, Cond::Ne, Cond::Lt, Cond::Ule, Cond::Ugt};
+  // f64 slots: 0 +0, 1 -0, 11 NaN, 7 2.5; integer pairs 4 and 5 compare
+  // a value with itself.
+  const int xs[] = {0, 1, 11, 7, 7, 11, 3, 0};
+  const int ys[] = {1, 0, 7, 11, 7, 11, 2, 9};
+  for (Type ct : cts)
+    for (Type rt : rts)
+      for (int k = 0; k < 5; ++k) {
+        const Cond c = ct == Type::F64 ? fconds[k] : iconds[k];
+        // A value of type rt from slot i (masks from a vector compare).
+        auto val = [rt](Builder& b, int i) {
+          if (rt != Type::MV) return ld(b, rt, i);
+          return b.cmp(i % 2 ? Cond::Lt : Cond::Ord, ld(b, Type::F64V, i),
+                       ld(b, Type::F64V, i + 3));
+        };
+        auto zero = [rt](Builder& b) {
+          switch (rt) {
+            case Type::I32:
+              return b.ci32(0);
+            case Type::I64:
+              return b.ci64(0);
+            case Type::F64:
+              return b.cf64(0.0);
+            default:
+              if (rt == Type::F64V) return b.splat(b.cf64(0.0));
+              const Value z = b.splat(b.ci64(0));
+              return rt == Type::MV ? b.bitcast(z, rt) : z;
+          }
+        };
+        for (int W : {2, 4}) {
+          if (!is_vector(rt) && W != 2) continue;
+          check(
+              std::string("select ") + type_name(rt) + " on " + type_name(ct) +
+                  " " + cond_name(c) + " W=" + std::to_string(W),
+              [&](Builder& b) {
+                std::vector<Value> held;
+                for (int pair = 0; pair < 8; ++pair) {
+                  const Value x = ld(b, ct, xs[pair]);
+                  const Value y = ld(b, ct, ys[pair]);
+                  // The Select's operands come first: the compare
+                  // fuses only with the instruction right after it.
+                  Value u, v;
+                  switch (pair % 4) {
+                    case 0:
+                      u = rt == ct ? x : val(b, pair);
+                      v = rt == ct ? y : val(b, 9);
+                      break;
+                    case 1:
+                      u = zero(b);
+                      v = val(b, pair + 1);
+                      break;
+                    case 2:
+                      u = val(b, pair + 2);
+                      v = zero(b);
+                      break;
+                    default:
+                      u = rt == ct ? y : val(b, 5);
+                      v = rt == ct ? x : val(b, pair);
+                      break;
+                  }
+                  const Value r = b.select(b.cmp(c, x, y), u, v);
+                  held.push_back(r);
+                }
+                for (size_t i = 0; i < held.size(); ++i) st(b, held[i], (int)i);
+                b.ret();
+              },
+              Type::Void, W);
+        }
+      }
+  // Code size: the same instructions with a load between the compare and
+  // the Select (which keeps them apart) and before the compare (fused).
+  for (const Target& t :
+       {Target::a64_neon(Abi::AAPCS64), Target::x64_sse41(Abi::SysV),
+        Target::x64_avx2(Abi::Win64)})
+    for (Type ct : cts)
+      for (Type rt : {Type::I64, Type::F64, Type::F64V}) {
+        size_t bytes[2] = {0, 0};
+        for (int apart = 0; apart < 2; ++apart) {
+          Function fn;
+          build_fn(
+              fn,
+              [&](Builder& b, bool) {
+                const Value u = ld(b, rt, 3), v = ld(b, rt, 4);
+                const Value x = ld(b, ct, 1), y = ld(b, ct, 2);
+                Value w;
+                if (!apart) w = ld(b, Type::I64, 5);
+                const Value k = b.cmp(Cond::Lt, x, y);
+                if (apart) w = ld(b, Type::I64, 5);
+                st(b, b.select(k, u, v), 0);
+                st(b, w, 1);
+                b.ret();
+              },
+              Sig{Type::Void, {Type::I64, Type::I64}}, t.f64_lanes(), false);
+          Code code;
+          std::string err;
+          expect(compile(fn, t, code, &err), "compile: " + err);
+          bytes[apart] = code.bytes.size();
+        }
+        expect(bytes[0] < bytes[1], std::string("fused select is smaller: ") +
+                                        type_name(rt) + " on " + type_name(ct) +
+                                        " on " + t.name() + " (" +
+                                        std::to_string(bytes[0]) + " vs " +
+                                        std::to_string(bytes[1]) + " bytes)");
+      }
+}
+
 // Integer operands that the emitters encode as immediates, at the edges
 // of each form's range, next to values just past them.
 void test_const_operands() {
@@ -3334,6 +3452,7 @@ int main() {
   test_const_operands();
   test_branch_on_compare();
   test_select_on_compare();
+  test_select_on_any_compare();
   test_wide_args();
   test_large_frames();
   test_frame_limit();

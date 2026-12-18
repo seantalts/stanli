@@ -72,10 +72,6 @@ class X64Emitter final : public Emitter {
     as_.test_rr(false, r, r);
     as_.jcc(nz ? CC_NE : CC_E, l);
   }
-  bool can_branch_cmp(uint32_t id) const override {
-    const Type st = I(I(id).a).type;
-    return st == Type::I32 || st == Type::I64 || st == Type::F64;
-  }
   // The ucomisd of F64 Cmp `in`, as the Cmp lowering: a < b as b > a.
   void f64_compare(const Inst& in) {
     const Cond c = (Cond)in.aux;
@@ -99,30 +95,35 @@ class X64Emitter final : public Emitter {
       }
       return;
     }
-    const CC cc = c == Cond::Lt || c == Cond::Gt   ? CC_A
-                  : c == Cond::Le || c == Cond::Ge ? CC_AE
-                  : c == Cond::Ord                 ? CC_NP
-                                                   : CC_P;
+    const CC cc = f64_cc(c);
     // Inverting the low bit negates the condition code.
     as_.jcc(t ? cc : (CC)(cc ^ 1u), l);
   }
-  void branch_cmp(uint32_t id, bool t, int l) override {
-    const Inst& in = I(id);
-    if (I(in.a).type == Type::F64) {
+  // The one condition code of f64 Cmp `c` after f64_compare (not Eq/Ne).
+  static CC f64_cc(Cond c) {
+    return c == Cond::Lt || c == Cond::Gt   ? CC_A
+           : c == Cond::Le || c == Cond::Ge ? CC_AE
+           : c == Cond::Ord                 ? CC_NP
+                                            : CC_P;
+  }
+  // Sets the flags as scalar Cmp `in`. Moves, loads and constants (mov,
+  // not xor) leave them as they are, so the operands of the instruction
+  // that reads them may be loaded after.
+  void cmp_flags(const Inst& in) {
+    if (I(in.a).type == Type::F64)
       f64_compare(in);
-      f64_jump((Cond)in.aux, t, l);
-      return;
-    }
-    int_cmp(in);
+    else
+      int_cmp(in);
+  }
+  // After cmp_flags(in): jumps to l when Cmp `in` is t.
+  void cmp_jump(const Inst& in, bool t, int l) {
+    if (I(in.a).type == Type::F64) return f64_jump((Cond)in.aux, t, l);
     const CC cc = int_cc((Cond)in.aux);
     as_.jcc(t ? cc : (CC)(cc ^ 1u), l);
   }
-  // A scalar F64 Select of an F64 Cmp: the compare, then the branch that
-  // the Select makes anyway, on the flags. Moves and loads leave the flags
-  // as they are, and the compare reads its operands before the Select
-  // writes its result.
-  bool can_select_cmp(uint32_t sel, uint32_t cmp) const override {
-    return I(sel).type == Type::F64 && I(I(cmp).a).type == Type::F64;
+  void branch_cmp(uint32_t id, bool t, int l) override {
+    cmp_flags(I(id));
+    cmp_jump(I(id), t, l);
   }
   void call(const void* f) override {
     // The callee may use legacy SSE encodings: clear the upper halves.
@@ -704,17 +705,31 @@ void X64Emitter::inst(uint32_t id) {
     }
     case Op::Select: {
       if (fused_cmp(in.a)) {
+        // The compare, then a cmov or the branch that the Select makes
+        // anyway, on its flags. The compare reads its operands before the
+        // Select writes d.
         const Inst& ci = I(in.a);
-        f64_compare(ci);
-        const Cond c = (Cond)ci.aux;
+        cmp_flags(ci);
+        if (t == Type::I32 || t == Type::I64) {
+          const CC cc = I(ci.a).type == Type::F64 ? f64_cc((Cond)ci.aux)
+                                                  : int_cc((Cond)ci.aux);
+          const int a = G(in.b, 1), b = G(in.c, 2), d = D(id, 0);
+          if (d == a) {
+            as_.cmov((CC)(cc ^ 1u), true, d, b);
+          } else {
+            if (d != b) as_.mov_rr(true, d, b);  // flags survive mov
+            as_.cmov(cc, true, d, a);
+          }
+          return W(id, d);
+        }
         const int a = F(in.b, 1), b = F(in.c, 2), d = D(id, 1);
         const int skip = as_.label();
         if (d == a) {
-          f64_jump(c, true, skip);
+          cmp_jump(ci, true, skip);
           as_.movapd(d, b, wide_);
         } else {
           if (d != b) as_.movapd(d, b, wide_);
-          f64_jump(c, false, skip);
+          cmp_jump(ci, false, skip);
           as_.movapd(d, a, wide_);
         }
         as_.bind(skip);

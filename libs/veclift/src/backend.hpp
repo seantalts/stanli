@@ -64,31 +64,12 @@ class Emitter {
   virtual void jump(int l) = 0;
   // Branches to l when the i32 value v is nonzero (or zero).
   virtual void branch(uint32_t v, bool if_nonzero, int l) = 0;
-  // Whether branch_cmp can lower scalar Cmp `cmp` as a compare and one
-  // conditional branch, without its i32 result.
-  virtual bool can_branch_cmp(uint32_t cmp) const {
-    (void)cmp;
-    return false;
-  }
-  // Compares as Cmp `cmp` does and branches to l when the result is
-  // if_true; only when can_branch_cmp(cmp).
-  virtual void branch_cmp(uint32_t cmp, bool if_true, int l) {
-    (void)cmp;
-    (void)if_true;
-    (void)l;
-  }
-  // Whether inst() can lower Select `sel` with the scalar Cmp `cmp` right
-  // before it, which only `sel` reads, as a compare and branches, without
-  // the Cmp's i32 result. inst() then reads fused_cmp(cmp).
-  virtual bool can_select_cmp(uint32_t sel, uint32_t cmp) const {
-    (void)sel;
-    (void)cmp;
-    return false;
-  }
-  void set_fused(const std::vector<uint8_t>* fused) { fused_ = fused; }
-  bool fused_cmp(uint32_t id) const {
-    return fused_ && id < fused_->size() && (*fused_)[id];
-  }
+  // Compares as the fused Cmp `cmp` does (Allocation::fused) and branches
+  // to l when the result is if_true.
+  virtual void branch_cmp(uint32_t cmp, bool if_true, int l) = 0;
+  // Whether v is a Cmp that the instruction after it lowers
+  // (can_fuse_cmp): inst() reads the flags of a fused Select's Cmp.
+  bool fused_cmp(uint32_t v) const { return al_->fused[v] != 0; }
   // Copies bytes (4, 8, 16 or 32) between two locations of class cls.
   // Register to register moves always copy the whole register. A load
   // from the slot that the last code stored from a register copies that
@@ -147,7 +128,6 @@ class Emitter {
 
   Target t_;
   RegInfo ri_;
-  const std::vector<uint8_t>* fused_ = nullptr;
   const Function* fn_ = nullptr;
   const Allocation* al_ = nullptr;
 
