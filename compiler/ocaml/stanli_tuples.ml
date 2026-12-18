@@ -1282,11 +1282,15 @@ and rewrite_nr_call state loc pre (kind : expr Fun_kind.t) args =
       unsupported "checking a whole tuple"
   | CompilerInternal (FnWriteParam {var; _}), _ when is_tuple_expr var ->
       unsupported "writing a whole tuple"
+  | CompilerInternal _, _ when List.exists is_tuple_expr args ->
+      unsupported "a compiler function taking a tuple"
+  | CompilerInternal (FnCheck {trans; var_name; var}), _ ->
+      rewrite_check state loc pre trans var_name var args
   | CompilerInternal internal, _ ->
       let internal = Internal_fun.map (rewrite state pre) internal in
-      if List.exists is_tuple_expr args then
-        unsupported "a compiler function taking a tuple";
-      call (CompilerInternal internal) (List.map (rewrite state pre) args)
+      call (CompilerInternal internal)
+        (eval_ordered ~hoist_item:(hoist_observable_expr state) pre args
+           (fun local a -> rewrite state local a))
   | UserDefined _, _ -> call kind (spread state pre args)
   | StanLib _, _ when higher_order args -> call kind (spread state pre args)
   | _, _ when List.exists is_tuple_expr args ->
@@ -1295,6 +1299,42 @@ and rewrite_nr_call state loc pre (kind : expr Fun_kind.t) args =
       call kind
         (eval_ordered ~hoist_item:(hoist_observable_expr state) pre args
            (fun local a -> rewrite state local a))
+
+(* stanc3 writes each bound of a check twice: in [trans], and in [args] as
+   the bound itself or, for an element of an array, the bound indexed like the
+   element. The bounds are rewritten once, so a bound that calls a function
+   runs once, and each argument is rebuilt from the bound it copies. *)
+and rewrite_check state loc pre trans var_name var args =
+  let bounds = Transformation.fold (fun acc b -> b :: acc) [] trans |> List.rev in
+  let rewritten =
+    eval_ordered ~hoist_item:(hoist_observable_expr state) pre bounds
+      (fun local b -> rewrite state local b) in
+  let pairs = List.combine bounds rewritten in
+  let from_bound (arg : expr) =
+    match List.find_opt (fun (b, _) -> Expr.Typed.equal arg b) pairs with
+    | Some (_, b') -> Some b'
+    | None -> (
+      match arg.pattern with
+      | Indexed (base, indices)
+        when not (index_list_has_effect indices) -> (
+        match List.find_opt (fun (b, _) -> Expr.Typed.equal base b) pairs with
+        | Some (_, b') -> Some {arg with pattern= Indexed (b', indices)}
+        | None -> None )
+      | Lit _ -> Some arg
+      | _ -> None ) in
+  let args =
+    match List.map from_bound args with
+    | derived when List.for_all Option.is_some derived ->
+        List.map Option.get derived
+    | _ ->
+        eval_ordered ~hoist_item:(hoist_observable_expr state) pre args
+          (fun local a -> rewrite state local a) in
+  (* [map] may visit a pair's components in either order, so each bound is
+     looked up by identity rather than by position. *)
+  let trans = Transformation.map (fun b -> List.assq b pairs) trans in
+  let var = rewrite state pre var in
+  [ stmt loc
+      (NRFunApp (CompilerInternal (FnCheck {trans; var_name; var}), args)) ]
 
 let rewrite_fundef state (fd : stmt Program.fun_def) =
   scoped state (fun () ->

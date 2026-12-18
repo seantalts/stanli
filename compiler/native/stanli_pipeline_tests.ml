@@ -2114,6 +2114,374 @@ let streaming_encoder_edge_tests () =
   require (String.length encoded_then > 0)
     "depth-4096 nested then-chain encoded output empty"
 
+
+(* ---- stack safety, bound checks and model-only pruning ----------------- *)
+
+let program_of log_prob functions_block : Program.Typed.t =
+  { Program.functions_block
+  ; input_vars= []
+  ; prepare_data= []
+  ; log_prob
+  ; generate_quantities= []
+  ; transform_inits= []
+  ; output_vars= []
+  ; prog_name= "regression_test"
+  ; prog_path= ""
+  ; reverse_mode_log_prob= []
+  ; unconstrain_array= [] }
+
+let fn_names (mir : Program.Typed.t) =
+  List.map (fun (fn : _ Program.fun_def) -> fn.fdname) mir.functions_block
+
+(* The [n]-branch chain [if (c) s_1 else if (c) s_2 ... else tail], built from
+   the inside out without recursion. Each else arm is the bare IfElse when
+   [blocks] is false, and the Block [IfElse] that stanc3 writes when it is
+   true. *)
+let else_if_chain ?(blocks = false) n ~branch ~tail =
+  let loc = Location_span.empty in
+  let cond : Expr.Typed.t =
+    { pattern= Lit (Int, "1")
+    ; meta= Expr.Typed.Meta.create ~type_:UInt ~adlevel:DataOnly ~loc () } in
+  let rec build i (acc : Stmt.Located.t) =
+    if i = 0 then acc
+    else
+      let else_arm : Stmt.Located.t =
+        if blocks then {pattern= Block [acc]; meta= loc} else acc in
+      build (i - 1)
+        {pattern= IfElse (cond, branch i, Some else_arm); meta= loc} in
+  build n tail
+
+(* Run [f] with the OCaml stack capped at 256 KB, the budget that
+   [node --stack-size=256] gives the JavaScript build. Native OCaml 5 grows
+   its stack to 1 GB, so without the cap no test-sized chain overflows it. *)
+let with_small_stack f =
+  let saved = Gc.get () in
+  Gc.set {saved with stack_limit= 32 * 1024};
+  Fun.protect ~finally:(fun () -> Gc.set saved) f
+
+let stack_safety_tests () =
+  let loc = Location_span.empty in
+  let real_lit : Expr.Typed.t =
+    { pattern= Lit (Real, "1.0")
+    ; meta= Expr.Typed.Meta.create ~type_:UReal ~adlevel:DataOnly ~loc () } in
+  let skip : Stmt.Located.t = {pattern= Skip; meta= loc} in
+  let call name : Stmt.Located.t =
+    { pattern=
+        TargetPE
+          { pattern= FunApp (UserDefined (name, FnPlain), [real_lit])
+          ; meta= Expr.Typed.Meta.create ~type_:UReal ~adlevel:DataOnly ~loc () }
+    ; meta= loc } in
+  let fundef name : Stmt.Located.t Program.fun_def =
+    { fdrt= ReturnType UReal
+    ; fdname= name
+    ; fdsuffix= FnPlain
+    ; fdargs= [(DataOnly, "x", UReal)]
+    ; fdbody=
+        Some
+          { pattern=
+              Return
+                (Some
+                   { pattern= Var "x"
+                   ; meta=
+                       Expr.Typed.Meta.create ~type_:UReal ~adlevel:DataOnly ~loc
+                         () })
+          ; meta= loc }
+    ; fdloc= loc
+    ; fdannotations= [] } in
+  (* 1. Model-only pruning walks a chain far deeper than any stack allows for
+        recursion, and still finds the call in the last else arm. *)
+  let depth = 100_000 in
+  List.iter
+    (fun blocks ->
+      let deep =
+        program_of
+          [else_if_chain ~blocks depth ~branch:(fun _ -> skip) ~tail:(call "f")]
+          [fundef "f"; fundef "unused"] in
+      let pruned =
+        with_small_stack (fun () ->
+            Stanli_pipeline.prune_portable_procedures deep) in
+      require (fn_names pruned = ["f"])
+        ("pruning a deep else-if chain kept "
+        ^ String.concat ", " (fn_names pruned)))
+    [false; true];
+  (* 2. The encoder's tuple-leaf pre-allocation walks the chain iteratively as
+        well. *)
+  List.iter
+    (fun blocks ->
+      let deep =
+        program_of [else_if_chain ~blocks depth ~branch:(fun _ -> skip) ~tail:skip] []
+      in
+      ignore (with_small_stack (fun () -> encode deep)))
+    [false; true];
+  (* 3. Tuple-leaf names are allocated else before then along a chain, and
+        emitted then before else. The names below are what the recursive
+        allocation gave; walking the chain with a loop must not change them. *)
+  let t1 = UnsizedType.UTuple [UReal] in
+  let tuple_decl : Stmt.Located.t =
+    { pattern=
+        Decl
+          { decl_adtype= DataOnly
+          ; decl_id= "tmp"
+          ; decl_type= Unsized t1
+          ; initialize= Uninit
+          ; decl_annotations= [] }
+    ; meta= loc } in
+  let decl_names program =
+    List.filter_map
+      (function Wire.Decl {id; _} -> Some id | _ -> None)
+      (Wire.all_stmts (Wire.read (encode program))) in
+  let expected =
+    (* The tail block is allocated first (tmp.1, tmp.1_1), then the then arms
+       from the innermost out; emission runs from the outermost then arm. *)
+    ["tmp.1_6"; "tmp.1_5"; "tmp.1_4"; "tmp.1_3"; "tmp.1_2"; "tmp.1"; "tmp.1_1"]
+  in
+  List.iter
+    (fun blocks ->
+      let chain =
+        else_if_chain ~blocks 5
+          ~branch:(fun _ -> tuple_decl)
+          ~tail:{pattern= Block [tuple_decl; tuple_decl]; meta= loc} in
+      let names = decl_names (program_of [chain] []) in
+      require (names = expected)
+        ("else-if tuple-leaf names changed: " ^ String.concat ", " names))
+    [false; true];
+  (* 4. A long chain compiled from source gives the same bytes whether or not
+        model-only pruning runs, since the model has no functions. *)
+  let branches = 2_000 in
+  let source =
+    let b = Buffer.create (branches * 40) in
+    Buffer.add_string b "data { int k; }\nparameters { real x; }\nmodel {\n";
+    for i = 1 to branches do
+      Buffer.add_string b
+        (Printf.sprintf "  %sif (k == %d) target += %d * x;\n"
+           (if i = 1 then "" else "else ") i i)
+    done;
+    Buffer.add_string b "  else target += -0.5 * square(x);\n}\n";
+    Buffer.contents b in
+  let portable model_only =
+    match
+      (Stanli_pipeline.compile_portable ~model_only ~model_name:"else_if_chain"
+         source)
+        .result
+    with
+    | Ok encoded -> encoded
+    | Error (Internal_error m | Unsupported m) ->
+        failwith ("else-if chain did not compile: " ^ m)
+    | Error (Frontend_error _) -> failwith "else-if chain did not parse" in
+  let full = portable false in
+  require (String.equal full (portable true))
+    "model-only pruning changed the bytes of a model without functions";
+  ignore (Wire.read full);
+  (* 5. Every pass reports exceptions as errors; none escapes to the
+        embedding caller. *)
+  (match Stanli_pipeline.guard (fun () -> raise Stack_overflow) with
+  | Error (Internal_error _) -> ()
+  | _ -> failwith "guard let Stack_overflow escape");
+  (match
+     Stanli_pipeline.guard (fun () ->
+         raise (Portable_mir.Not_supported "a construct"))
+   with
+  | Error (Unsupported "a construct") -> ()
+  | _ -> failwith "guard did not report Not_supported as Unsupported");
+  (match Stanli_pipeline.guard (fun () -> 7) with
+  | Ok 7 -> ()
+  | _ -> failwith "guard changed a successful result")
+
+(* Count the user-defined calls to [name] in [stmts]. *)
+let count_user_calls name stmts =
+  let n = ref 0 in
+  let rec expr (e : Expr.Typed.t) =
+    (match e.pattern with
+    | FunApp (UserDefined (called, _), _) when String.equal called name -> incr n
+    | _ -> ());
+    Expr.Pattern.fold (fun () e -> expr e) () e.pattern in
+  let rec stmt (s : Stmt.Located.t) =
+    (match s.pattern with
+    | NRFunApp (UserDefined (called, _), _) when String.equal called name ->
+        incr n
+    | NRFunApp (CompilerInternal internal, _) ->
+        Internal_fun.fold (fun () e -> expr e) () internal
+    | _ -> ());
+    Stmt.Pattern.fold (fun () e -> expr e) (fun () s -> stmt s) () s.pattern
+  in
+  List.iter stmt stmts;
+  !n
+
+(* Every bound check in [stmts], as (transform, args). *)
+let bound_checks stmts =
+  let found = ref [] in
+  let rec stmt (s : Stmt.Located.t) =
+    (match s.pattern with
+    | NRFunApp (CompilerInternal (FnCheck {trans; _}), args) ->
+        found := (trans, args) :: !found
+    | _ -> ());
+    Stmt.Pattern.fold (fun () _ -> ()) (fun () s -> stmt s) () s.pattern in
+  List.iter stmt stmts;
+  List.rev !found
+
+(* A bound that calls a function runs once, as it does in CmdStan. (A
+   container bound is also read by stanc3's check_matching_dims statement, in
+   CmdStan too, so these bounds are scalars.) *)
+let bound_check_tests () =
+  let model = {|
+    functions {
+      tuple(real, real) bound_lp(real x) {
+        target += x;
+        return (x - 1, x);
+      }
+      tuple(real, real) lo_lp(real x) {
+        target += x;
+        return (x - 2, x);
+      }
+      tuple(real, real) hi_lp(real x) {
+        target += x;
+        return (x + 2, x);
+      }
+      tuple(real, real) bound_rng() {
+        return (normal_rng(0, 1), 1.0);
+      }
+    }
+    parameters { real x; }
+    transformed parameters {
+      real<lower=bound_lp(x).1> y = x;
+      real<lower=lo_lp(x).1, upper=hi_lp(x).1> w = x;
+    }
+    model { target += -0.5 * square(x); }
+    generated quantities {
+      real<lower=bound_rng().1> z = 100.0;
+    }
+  |} in
+  List.iter
+    (fun (label, passes) ->
+      let mir =
+        match
+          (Stanli_pipeline.compile_mir ~passes ~model_name:"bound_checks" model)
+            .result
+        with
+        | Ok mir -> mir
+        | Error (Internal_error m | Unsupported m) ->
+            failwith (label ^ ": bound-check model: " ^ m)
+        | Error (Frontend_error e) ->
+            failwith
+              (label ^ ": bound-check model did not parse: "
+              ^ Fmt.str "%a"
+                  (Frontend.Errors.pp ~printed_filename:"bound_checks" ~code:model)
+                  e) in
+      List.iter
+        (fun (section, stmts, name) ->
+          let n = count_user_calls name stmts in
+          require (n = 1)
+            (Printf.sprintf "%s: %s calls %s %d times" label section name n))
+        [ ("log_prob", mir.log_prob, "bound_lp")
+        ; ("log_prob", mir.log_prob, "lo_lp")
+        ; ("log_prob", mir.log_prob, "hi_lp")
+        ; ("generate_quantities", mir.generate_quantities, "bound_lp")
+        ; ("generate_quantities", mir.generate_quantities, "lo_lp")
+        ; ("generate_quantities", mir.generate_quantities, "hi_lp")
+        ; ("generate_quantities", mir.generate_quantities, "bound_rng") ];
+      (* The bound that a check reports is the value that it compares. *)
+      List.iter
+        (fun (section, stmts) ->
+          let checks = bound_checks stmts in
+          require (checks <> []) (label ^ ": no bound checks in " ^ section);
+          List.iter
+            (fun ((trans : Expr.Typed.t Transformation.t), args) ->
+              match (trans, args) with
+              | (Lower b | Upper b), [arg] ->
+                  let same =
+                    Expr.Typed.equal arg b
+                    ||
+                    match arg.pattern with
+                    | Indexed (base, _) -> Expr.Typed.equal base b
+                    | _ -> false in
+                  require same
+                    (Fmt.str "%s: %s check compares %a but reports %a" label
+                       section Expr.Typed.pp arg Expr.Typed.pp b)
+              | _ -> ())
+            checks)
+        [ ("log_prob", mir.log_prob)
+        ; ("generate_quantities", mir.generate_quantities) ])
+    [("O0", Stanli_pipeline.No_passes); ("O1", Stanli_pipeline.Shipping)];
+  (* The checks reach the wire with one call each. *)
+  let program = Wire.read (compile_portable model) in
+  require (not (Wire.has_unsupported program))
+    "the bound-check model left an unsupported node"
+
+let model_only_annotation_tests () =
+  (* 1. A pullback named after a C++ keyword is renamed _stan_delete; the
+        @vjp annotation still says delete. *)
+  let keyword_vjp = {|
+    functions {
+      real helper(real x) { return 2 * x; }
+      real delete(real x, real y, real dy) { return dy * helper(x); }
+      real unrelated(real x) { return x; }
+      @vjp(delete)
+      real myf(real x) { return x * x; }
+    }
+    parameters { real x; }
+    model { target += myf(x); }
+  |} in
+  let pruned = fn_names (compile ~model_only:true keyword_vjp) in
+  List.iter
+    (fun name ->
+      require (List.mem name pruned)
+        ("model-only pruning lost " ^ name ^ ": " ^ String.concat ", " pruned))
+    ["myf"; "_stan_delete"; "helper"];
+  require
+    (not (List.mem "unrelated" pruned))
+    "model-only pruning kept an unused function";
+  (match
+     (Stanli_pipeline.compile_portable ~model_only:true ~model_name:"keyword_vjp"
+        keyword_vjp)
+       .result
+   with
+  | Ok encoded ->
+      let program = Wire.read encoded in
+      ignore (find_function program "_stan_delete")
+  | Error _ -> failwith "the keyword @vjp model did not compile model-only");
+  (* 2. @grad(vg) reaches vg through the annotation alone. stanc3 writes
+        [return vg(...).1;] as f's body, so drop that body to see the edge. *)
+  List.iter
+    (fun (vg, mangled) ->
+      let model =
+        Printf.sprintf {|
+        functions {
+          real scale(real x) { return 3 * x; }
+          tuple(real, real) %s(real x) { return (x * x, scale(x)); }
+          @grad(%s)
+          real f(real x);
+        }
+        parameters { real x; }
+        model { target += f(x); }
+      |} vg vg in
+      let mir = compile ~model_only:false model in
+      require (List.mem mangled (fn_names mir))
+        ("the @grad model has no function " ^ mangled);
+      let bodiless =
+        { mir with
+          functions_block=
+            List.map
+              (fun (fn : _ Program.fun_def) ->
+                if String.equal fn.fdname "f" then {fn with fdbody= None}
+                else fn)
+              mir.functions_block } in
+      let pruned = fn_names (Stanli_pipeline.prune_portable_procedures bodiless) in
+      List.iter
+        (fun name ->
+          require (List.mem name pruned)
+            ("@grad pruning lost " ^ name ^ ": " ^ String.concat ", " pruned))
+        ["f"; mangled; "scale"];
+      ignore
+        (Wire.read
+           (match
+              (Stanli_pipeline.compile_portable ~model_only:true
+                 ~model_name:"grad_test" model)
+                .result
+            with
+           | Ok encoded -> encoded
+           | Error _ -> failwith "the @grad model did not compile model-only")))
+    [("f_vg", "f_vg"); ("class", "_stan_class")]
+
 let () =
   vjp_tests ();
   pass_override_tests ();
@@ -2123,4 +2491,7 @@ let () =
   split_overload_test ();
   tuple_phase_a_tests ();
   tuple_correctness_tests ();
-  streaming_encoder_edge_tests ()
+  streaming_encoder_edge_tests ();
+  stack_safety_tests ();
+  bound_check_tests ();
+  model_only_annotation_tests ()
