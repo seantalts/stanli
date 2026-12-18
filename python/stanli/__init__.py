@@ -2514,9 +2514,28 @@ class Model:
         # Held, as in __init__, so that a fork during the build leaves the
         # new Model unusable in the child rather than half built.
         with out._lock:
-            built = self._run_native(
-                lambda m, _run: out._apply_whitening(m))
-            out._adopt(built, self._seed, self._threads_per_chain)
+            # The callback records the new handle as soon as it exists, so
+            # that an error raised when the call ends (Ctrl-C, a callback
+            # error, a failed flush) or by _adopt cannot leak it.
+            built = []
+
+            def build(m, _run):
+                built.append(out._apply_whitening(m))
+                return built[0]
+
+            try:
+                self._run_native(build)
+                out._adopt(built[0], self._seed, self._threads_per_chain)
+            except BaseException:
+                # In the child of a fork made during the build, the handle
+                # may be half built, so the child leaks it rather than free
+                # it.
+                _reset_after_fork()
+                if (built and out._m is not built[0]
+                        and out._fork_error is None
+                        and self._fork_error is None):
+                    _lib.stanli_model_free(built[0])
+                raise
         return out
 
     def _after_fork_in_child(self):

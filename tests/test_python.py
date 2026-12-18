@@ -3777,6 +3777,49 @@ def test_laplace_whiten_edge_cases_without_scipy():
     assert len(freed) == 1 and freed[0], f"expected handle to be freed, got {freed}"
 
 
+def test_whiten_frees_the_new_model_when_interrupted_after_the_call():
+    # Ctrl-C seen only when the native call ends must not leak the model
+    # that stanli_model_whiten_lowrank already returned.
+    m = _es()
+    n = m.n_unconstrained
+    made, freed = [], []
+    real_whiten = stanli._lib.stanli_model_whiten_lowrank
+    real_free = stanli._lib.stanli_model_free
+
+    def fake_whiten(*args):
+        h = real_whiten(*args)
+        made.append(h)
+        return h
+
+    def fake_free(h):
+        freed.append(h)
+        real_free(h)
+
+    class InterruptAfterCall(stanli._InterruptWatch):
+        def __exit__(self, *exc):
+            self.tripped = True
+            return super().__exit__(*exc)
+
+    with warnings.catch_warnings(), \
+         mock.patch.object(stanli._lib, "stanli_model_whiten_lowrank",
+                           side_effect=fake_whiten), \
+         mock.patch.object(stanli._lib, "stanli_model_free",
+                           side_effect=fake_free), \
+         mock.patch.object(stanli, "_InterruptWatch", InterruptAfterCall):
+        warnings.simplefilter("ignore", stanli.ExperimentalWarning)
+        try:
+            m.whiten(np.zeros(n), np.arange(n),
+                     (np.arange(n + 1), np.arange(n), np.ones(n)))
+            raise AssertionError("expected KeyboardInterrupt")
+        except KeyboardInterrupt:
+            pass
+    assert len(made) == 1 and made[0], made
+    leaked = [h for h in made if h not in freed]
+    assert leaked == [], f"whitened handles leaked: {leaked}"
+    # The source model is untouched and still usable.
+    m.log_prob_grad(np.zeros(n))
+
+
 def test_fit_getitem_and_stan_variables_on_zero_sized_variables():
     m = stanli.Model(stan_code="""
         parameters {
