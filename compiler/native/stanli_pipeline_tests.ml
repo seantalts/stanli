@@ -2381,9 +2381,9 @@ let bound_checks stmts =
   List.iter stmt stmts;
   List.rev !found
 
-(* A bound that calls a function runs once, as it does in CmdStan. (A
-   container bound is also read by stanc3's check_matching_dims statement, in
-   CmdStan too, so these bounds are scalars.) *)
+(* A scalar bound that calls a function runs once, as it does in CmdStan. A
+   vector bound runs twice, again as in CmdStan's C++: once for stanc3's
+   check_matching_dims statement and once for the check itself. *)
 let bound_check_tests () =
   let model = {|
     functions {
@@ -2399,6 +2399,10 @@ let bound_check_tests () =
         target += x;
         return (x + 2, x);
       }
+      tuple(vector, real) vbound_lp(real x) {
+        target += x;
+        return (rep_vector(x - 1, 2), x);
+      }
       tuple(real, real) bound_rng() {
         return (normal_rng(0, 1), 1.0);
       }
@@ -2407,6 +2411,7 @@ let bound_check_tests () =
     transformed parameters {
       real<lower=bound_lp(x).1> y = x;
       real<lower=lo_lp(x).1, upper=hi_lp(x).1> w = x;
+      vector<lower=vbound_lp(x).1>[2] v = rep_vector(x, 2);
     }
     model { target += -0.5 * square(x); }
     generated quantities {
@@ -2429,6 +2434,14 @@ let bound_check_tests () =
               ^ Fmt.str "%a"
                   (Frontend.Errors.pp ~printed_filename:"bound_checks" ~code:model)
                   e) in
+      List.iter
+        (fun (section, stmts, name, expected) ->
+          let n = count_user_calls name stmts in
+          require (n = expected)
+            (Printf.sprintf "%s: %s calls %s %d times, not %d" label section
+               name n expected))
+        [ ("log_prob", mir.log_prob, "vbound_lp", 2)
+        ; ("generate_quantities", mir.generate_quantities, "vbound_lp", 2) ];
       List.iter
         (fun (section, stmts, name) ->
           let n = count_user_calls name stmts in
