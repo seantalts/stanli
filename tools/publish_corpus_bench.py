@@ -130,15 +130,17 @@ def publish_vectorized(output, stanli_run, cmdstan_runs):
     """Pair the default run's Stanli timings with already published vectorized CmdStan runs."""
     output = Path(output)
     default = json.loads((Path(stanli_run) / "benchmark-manifest.json").read_text())
+    default_inputs = default["identity"]["inputs"]
     sources = {}
     for run in cmdstan_runs:
         manifest = json.loads((Path(run) / "benchmark-manifest.json").read_text())
         if Path(run).resolve().parent != (output / "cmdstan-runs").resolve() or Path(run).name != manifest["run_id"]:
             raise ValueError(f"CmdStan runs must be published under {output / 'cmdstan-runs'}/RUN_ID")
-        for model in manifest["identity"]["inputs"]:
-            sources[model] = manifest["run_id"]
+        for model, meta in manifest["identity"]["inputs"].items():
+            if default_inputs.get(model) == meta:
+                sources[model] = manifest["run_id"]
     combined = {"stanli_run_id": default["run_id"],
-                "cmdstan_runs": {model: sources[model] for model in sorted(default["identity"]["inputs"])
+                "cmdstan_runs": {model: sources[model] for model in sorted(default_inputs)
                                  if model in sources}}
     (output / "combined.json").write_text(json.dumps(combined, indent=2) + "\n")
     table = render_gradient_catalog(output, stanli_run)
