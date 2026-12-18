@@ -1245,8 +1245,9 @@ class Lowerer {
   // (OP_RUNTIME_INT_DENSITY, density_registry.hpp).
   Val runtime_int_density(const mir::Expr& e, const DensitySpec& spec);
   // A density in log_prob whose scalar integer arguments are only known as
-  // the program runs (RuntimeOutcomeCall). It keeps a loop over observed
-  // outcomes rolled; the refusal it answers otherwise unrolls the loop.
+  // the program runs (a planned RuntimeIntDensity). It keeps a loop over
+  // observed outcomes rolled; the refusal it answers otherwise unrolls the
+  // loop.
   Val runtime_outcome_density(const mir::Expr& e, const DensitySpec& spec);
   // `lowered`, when given, holds the arguments that the caller has
   // already lowered: lowering one again would repeat its ops and its
@@ -6441,49 +6442,6 @@ Val Lowerer::builtin_kernel(const mir::Expr& e, const BuiltinSpec& spec,
                 e.name);
 }
 
-// Runs `fn` of the call's kernel on a context with this evaluation's idata.
-// The idata lives on this stack frame, so runners that share the site do
-// not share it.
-void run_runtime_outcome(KernelCtx& ctx, bool backward) {
-  const auto& call = *static_cast<const RuntimeOutcomeCall*>(ctx.udata);
-  constexpr size_t kStack = 64;
-  int stack[kStack];
-  std::vector<int> heap;
-  int* idata = stack;
-  if (call.idata.size() > kStack) {
-    heap.resize(call.idata.size());
-    idata = heap.data();
-  }
-  std::copy(call.idata.begin(), call.idata.end(), idata);
-  for (const auto& [at, from] : call.slots)
-    idata[at] = static_cast<int>(ctx.in[0].data[from]);
-  KernelCtx inner = ctx;
-  inner.n_in = ctx.n_in - 1;
-  for (int k = 0; k + 1 < ctx.n_in; ++k) {
-    inner.in[k] = ctx.in[k + 1];
-    inner.in_adj[k] = ctx.in_adj[k + 1];
-  }
-  inner.in[inner.n_in] = Desc{nullptr, 0};
-  inner.in_adj[inner.n_in] = Desc{nullptr, 0};
-  inner.variant = call.variant;
-  inner.idata = call.idata.empty() ? nullptr : idata;
-  inner.n_idata = (int64_t)call.idata.size();
-  inner.udata = nullptr;
-  inner.state = nullptr;
-  if (backward)
-    call.kernel->backward(inner);
-  else
-    call.kernel->forward(inner);
-}
-
-void runtime_outcome_bwd(KernelCtx& ctx) { run_runtime_outcome(ctx, true); }
-
-}  // namespace
-
-void runtime_outcome_fwd(KernelCtx& ctx) { run_runtime_outcome(ctx, false); }
-
-namespace {
-
 Val Lowerer::density(const mir::Expr& e, const DensitySpec& spec) {
   if ((int)e.args.size() != spec.arity) refuse(e.name + ": wrong arity");
   std::vector<Val> args;
@@ -6588,88 +6546,81 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
   if (spec.evaluation != DensityEvaluationPolicy::GraphKernel ||
       spec.glm_layout || spec.shape == DensityShape::PoissonBinomial)
     refuse(e.name + ": integer outcomes must be known");
-  // Two sets of placeholder integers that no extent or flag of a plan
-  // takes. A position of the plan's idata that holds the k-th placeholder
-  // of both sets is filled from the k-th integer when the call runs; every
-  // other position must agree between the two plans.
-  constexpr int kFirst = 1 << 29, kSecond = (1 << 29) + (1 << 28);
+  // The call is planned once with each integer as 0; the plan's
+  // integer_slots say where each evaluation writes the integers that it
+  // reads.
+  auto call = std::make_shared<RuntimeIntDensity>();
+  call->spec = &spec;
+  call->name = e.name;
+  call->propto = e.fn_propto && frame().propto;
   std::vector<Val> args;
   std::vector<ValueId> integers;
-  std::vector<DensityCallArgument> first, second;
-  int count = 0;
+  std::vector<DensityCallArgument> plan_arguments;
   for (size_t k = 0; k < e.args.size(); ++k) {
     const mir::Expr& source = e.args[k];
-    if (k < (size_t)spec.integer_args) {
-      const Val v = expr(source);
-      if (!v.is_int || !v.scalar() || source.unsized.depth != 0)
-        refuse(e.name + ": integer outcomes must be known");
-      first.push_back(
-          integer_density_argument({kFirst + count}, true, source.data_only));
-      second.push_back(
-          integer_density_argument({kSecond + count}, true, source.data_only));
-      ++count;
-      integers.push_back(materialize(to_real(v)));
-      continue;
-    }
-    DensityCallArgument argument;
+    RuntimeIntDensity::Argument argument;
     argument.scalar = source.unsized.depth == 0;
     argument.data_only = source.data_only;
-    argument.active = autodiff(source);
-    args.push_back(to_real(expr(source)));
-    argument.shape =
-        shape_of(args.back(), source.unsized.leaf == mir::UnsizedLeaf::Int);
-    first.push_back(argument);
-    second.push_back(std::move(argument));
+    if (k < (size_t)spec.integer_args) {
+      const Val v = expr(source);
+      if (!v.is_int || !v.scalar() || !argument.scalar)
+        refuse(e.name + ": integer outcomes must be known");
+      argument.integer = true;
+      argument.offset = (int64_t)integers.size();
+      argument.len = 1;
+      integers.push_back(materialize(to_real(v)));
+      plan_arguments.push_back(
+          integer_density_argument({0}, true, source.data_only));
+    } else {
+      DensityCallArgument& plan = argument.plan;
+      plan.scalar = argument.scalar;
+      plan.data_only = source.data_only;
+      plan.active = autodiff(source);
+      args.push_back(to_real(expr(source)));
+      plan.shape =
+          shape_of(args.back(), source.unsized.leaf == mir::UnsizedLeaf::Int);
+      plan_arguments.push_back(plan);
+    }
+    call->arguments.push_back(std::move(argument));
   }
-  const bool propto = e.fn_propto && frame().propto;
-  const DensityCallPlan a = density_call_plan(spec, first, propto);
-  const DensityCallPlan b = density_call_plan(spec, second, propto);
-  if (a.empty_result && b.empty_result) return known_scalar(0.0, false);
-  if (a.empty_result != b.empty_result || a.variant != b.variant ||
-      a.activity_mask != b.activity_mask || a.idata.size() != b.idata.size() ||
-      args.size() > 5)
-    refuse(e.name + ": integer outcomes must be known");
-  auto call = std::make_shared<RuntimeOutcomeCall>();
-  call->opcode = spec.opcode;
-  call->n_int = spec.integer_args;
-  call->variant = a.variant;
-  call->idata = a.idata;
-  for (size_t p = 0; p < a.idata.size(); ++p) {
-    if (a.idata[p] == b.idata[p]) continue;
-    const int64_t k = (int64_t)a.idata[p] - kFirst;
-    if (k < 0 || k >= count || (int64_t)b.idata[p] - kSecond != k)
-      refuse(e.name + ": integer outcomes must be known");
-    call->idata[p] = 0;
-    call->slots.emplace_back((int32_t)p, (int32_t)k);
-  }
-  // The density's own site for these shapes, bound with both plans: its
-  // scratch must not depend on the integers.
+  const int count = (int)integers.size();
+  const DensityCallPlan plan =
+      density_call_plan(spec, plan_arguments, call->propto);
+  if (plan.empty_result) return known_scalar(0.0, false);
+  if (args.size() > 5) refuse(e.name + ": integer outcomes must be known");
+  call->variant = plan.variant;
+  call->idata = plan.idata;
+  call->slots = plan.integer_slots;
+  // The density's own site for these shapes, bound again with other
+  // integers: its scratch must not depend on them.
   std::vector<int64_t> lens;
   for (const Val& x : args) lens.push_back(x.scalar() ? 1 : x.len);
+  std::vector<int32_t> other(plan.idata.begin(), plan.idata.end());
+  for (const auto& [at, from] : plan.integer_slots) other[(size_t)at] = 1;
   KernelSite inner, check;
-  if (!bind_kernel_site(spec.opcode, a.variant, lens, 1,
-                        std::vector<int32_t>(a.idata.begin(), a.idata.end()),
-                        nullptr, &inner) ||
-      !bind_kernel_site(spec.opcode, b.variant, lens, 1,
-                        std::vector<int32_t>(b.idata.begin(), b.idata.end()),
+  if (!bind_kernel_site(
+          spec.opcode, plan.variant, lens, 1,
+          std::vector<int32_t>(plan.idata.begin(), plan.idata.end()), nullptr,
+          &inner) ||
+      !bind_kernel_site(spec.opcode, plan.variant, lens, 1, std::move(other),
                         nullptr, &check))
     refuse(e.name + ": graph kernel is unavailable");
   if (inner.scratch_len != check.scratch_len || inner.stateful ||
       inner.dyn_lengths != 0 ||
-      (a.activity_mask != 0 && inner.backward == nullptr))
+      (plan.activity_mask != 0 && inner.backward == nullptr))
     refuse(e.name + ": integer outcomes must be known");
   call->kernel = find_kernel(spec.opcode);
   BackwardPrimalReads reads{(uint8_t)(inner.primal_read_mask & 0x3Fu),
                             (uint8_t)(inner.primal_read_mask >> 6)};
   if (inner.primal_reads)
-    reads = inner.primal_reads(a.variant, a.activity_mask,
+    reads = inner.primal_reads(plan.variant, plan.activity_mask,
                                static_cast<int>(lens.size()));
 
   KernelSite site;
   site.opcode = OP_RUNTIME_INT_DENSITY;
   site.n_in = (uint8_t)(args.size() + 1);
-  site.forward = runtime_outcome_fwd;
-  site.backward = inner.backward ? runtime_outcome_bwd : nullptr;
+  site.forward = find_kernel(OP_RUNTIME_INT_DENSITY)->forward;
+  site.backward = inner.backward ? runtime_int_density_bwd : nullptr;
   site.scratch_len = inner.scratch_len;
   site.in_len[0] = count;
   for (size_t k = 0; k < lens.size(); ++k) site.in_len[k + 1] = lens[k];
@@ -6678,7 +6629,7 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
   // and which never take an adjoint.
   site.primal_read_mask = (uint8_t)(1u | ((reads.input_mask << 1) & 0x3Eu) |
                                     ((reads.output_mask & 0x3u) << 6));
-  site.adjoint_mask = (uint8_t)((a.activity_mask << 1) & 0x3Eu);
+  site.adjoint_mask = (uint8_t)((plan.activity_mask << 1) & 0x3Eu);
   site.udata = std::move(call);
   std::vector<ValueId> ins;
   Val packed;

@@ -47,6 +47,15 @@ constexpr int64_t kUnaryKernelMinLen = 16;
 // trip while it is vectorized.
 constexpr int64_t kKnownLanesMax = int64_t{1} << 16;
 
+// The payload of a runtime-integer density call that the lowering planned
+// (log_prob), or null.
+const RuntimeIntDensity* planned_int_density(const KernelSite& site) {
+  if (site.opcode != OP_RUNTIME_INT_DENSITY || site.udata == nullptr)
+    return nullptr;
+  const auto* call = static_cast<const RuntimeIntDensity*>(site.udata.get());
+  return call->planned() ? call : nullptr;
+}
+
 // The vector kernel that computes a Unary op with the op's own bits, value
 // and pullback (unary_value and unary_pullback in stanlir_interp.cpp), and
 // the primal values that its backward reads (KernelSite::primal_read_mask:
@@ -887,8 +896,9 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         vector<int64_t> lens;
       };
       std::unordered_map<uint32_t, Density> densities;
-      // The integers that a runtime-outcome density reads as one Concat of
-      // scalars (RuntimeOutcomeCall with more than one), by the Concat.
+      // The integers that a planned runtime-integer density reads as one
+      // Concat of scalars (RuntimeIntDensity with more than one), by the
+      // Concat.
       std::unordered_map<uint32_t, vector<ValueId>> known_tuples;
       // A density term whose real arguments are loop-invariant, by the
       // scalar call's result: the term of each distinct outcome and the
@@ -906,7 +916,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
           const Op user = m.op(u.first);
           if (user.kind != OpKind::CallKernel || u.second != 0 ||
               user.aux >= m.sites.size() ||
-              m.sites[user.aux].forward != &runtime_outcome_fwd)
+              planned_int_density(m.sites[user.aux]) == nullptr)
             return false;
         }
         if (op.kind == OpKind::Gather) return true;
@@ -1751,13 +1761,9 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             // A real-argument or integer-outcome density, as its
             // elementwise form. An integer outcome is a constant of the site's
             // idata, the same on every trip, or a runtime value of input 0
-            // (RuntimeOutcomeCall) whose trips' values are known.
-            const RuntimeOutcomeCall* rcall =
-                site->opcode == OP_RUNTIME_INT_DENSITY &&
-                        site->forward == &runtime_outcome_fwd
-                    ? static_cast<const RuntimeOutcomeCall*>(site->udata.get())
-                    : nullptr;
-            const uint16_t opcode = rcall ? rcall->opcode : site->opcode;
+            // (a planned RuntimeIntDensity) whose trips' values are known.
+            const RuntimeIntDensity* rcall = planned_int_density(*site);
+            const uint16_t opcode = rcall ? rcall->opcode() : site->opcode;
             const uint8_t variant = rcall ? rcall->variant : site->variant;
             const int first_real = rcall ? 1 : 0;
             const bool is_idata_dens =
@@ -1808,7 +1814,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                           table[(int64_t)(*start)[(size_t)t] + j];
                 }
               }
-              if (tiled || (int)outcomes.size() != rcall->n_int) {
+              if (tiled || (int)outcomes.size() != rcall->spec->integer_args) {
                 ok = false;
                 break;
               }

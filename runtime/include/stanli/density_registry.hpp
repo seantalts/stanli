@@ -147,6 +147,11 @@ DensityCallArgument integer_density_argument(std::vector<int> values,
 
 struct DensityCallPlan {
   std::vector<int> idata;
+  // Each idata position that holds an integer argument's value, and the
+  // index of that value among all the integer arguments' values in order.
+  // Filled for the plain and vectorized layouts; a GLM, poisson_binomial or
+  // all-integer plan rebuilds idata and leaves it empty.
+  std::vector<std::pair<int32_t, int32_t>> integer_slots;
   uint8_t variant = 0;
   uint8_t activity_mask = 0;
   bool empty_result = false;
@@ -212,14 +217,24 @@ DensityCallPlan density_call_plan(
     const DensitySpec& spec, const std::vector<DensityCallArgument>& arguments,
     bool propto);
 
+struct Kernel;
+
 // OP_RUNTIME_INT_DENSITY's payload: a density call whose integer arguments
-// are values that write_array computes as it runs (an RNG draw, an index
-// that a loop or branch picks), so they cannot be packed into idata when
-// the call is lowered. The op's input 0 holds the integer arguments one
-// after another; its other inputs are the real arguments in order. Each
-// call plans the density with density_call_plan on the integers it reads,
-// as the MIR interpreter does for transformed data, and runs the same
-// registered kernel forward. Forward only: write_array takes no gradient.
+// are values that the program computes as it runs (y[n] in a rolled loop,
+// an RNG draw or an index in write_array), so they cannot be packed into
+// idata when the call is lowered. The op's input 0 holds the integer
+// arguments one after another; its other inputs are the real arguments in
+// order.
+//
+// The call takes one of two forms:
+// - Planned (kernel != nullptr; log_prob): the lowering planned the call
+//   once, since only scalar integers vary. Each evaluation writes input 0's
+//   values into `idata` at `slots` and runs `kernel` forward and backward
+//   (runtime_int_density_bwd).
+// - Unplanned (write_array): each evaluation plans the density with
+//   density_call_plan on the integers that it reads, as the MIR
+//   interpreter does for transformed data, and runs the kernel forward.
+//   Integer arrays may change length. Forward only.
 struct RuntimeIntDensity {
   const DensitySpec* spec = nullptr;
   std::string name;
@@ -235,7 +250,19 @@ struct RuntimeIntDensity {
     DensityCallArgument plan;
   };
   std::vector<Argument> arguments;
+  // The planned form's kernel, variant, idata and integer slots
+  // (DensityCallPlan::integer_slots: idata position, value of input 0).
+  const Kernel* kernel = nullptr;
+  uint8_t variant = 0;
+  std::vector<int> idata;
+  std::vector<std::pair<int32_t, int32_t>> slots;
+  bool planned() const { return kernel != nullptr; }
+  uint16_t opcode() const { return spec ? spec->opcode : 0; }
 };
+
+// The planned form's backward. The forward of both forms is the registered
+// OP_RUNTIME_INT_DENSITY kernel.
+void runtime_int_density_bwd(KernelCtx& ctx);
 
 }  // namespace stanli
 

@@ -778,8 +778,15 @@ DensityCallPlan density_call_plan(
   std::vector<std::vector<int>> integer_groups;
   int glm_flags = 0;
   bool scalar_outcome = false;
+  // Records where each integer value sits in idata (see integer_slots).
+  // GLM and poisson_binomial layouts rebuild idata below and drop them.
+  const auto add_slots = [&](size_t at, size_t count, int32_t first) {
+    for (size_t e = 0; e < count; ++e)
+      plan.integer_slots.emplace_back((int32_t)(at + e), first + (int32_t)e);
+  };
   if (spec.integer_args == 1) {
     plan.idata = arguments[0].integers;
+    add_slots(0, plan.idata.size(), 0);
     scalar_outcome = arguments[0].scalar && plan.idata.size() == 1;
     if (scalar_outcome) glm_flags |= kGlmScalarFirstOutcome;
   } else if (spec.integer_args == 2) {
@@ -795,6 +802,8 @@ DensityCallPlan density_call_plan(
       } else {
         if (argument.scalar && argument.integers.size() != 1)
           throw std::logic_error("malformed scalar integer density argument");
+        add_slots(plan.idata.size() + 1, argument.integers.size(),
+                  k == 0 ? 0 : (int32_t)arguments[0].integers.size());
         append_int_group(plan.idata, argument.integers.data(),
                          static_cast<int64_t>(argument.integers.size()));
         if (argument.scalar) scalar_mask |= 1 << k;
@@ -862,15 +871,22 @@ DensityCallPlan density_call_plan(
         if (shape.container != FunctionContainerKind::Scalar)
           widest = std::max(widest, shape.storage_size);
       }
-      if (widest == 0) plan.idata.clear();
+      if (widest == 0) {
+        plan.idata.clear();
+        plan.integer_slots.clear();
+      }
     }
     if (lanes > 1) {
       const int outcome = plan.idata[0];
       plan.idata.assign(static_cast<size_t>(lanes), outcome);
+      plan.integer_slots.clear();
+      for (int64_t p = 0; p < lanes; ++p)
+        plan.integer_slots.emplace_back((int32_t)p, 0);
     }
   }
 
   if (spec.glm_layout) {
+    plan.integer_slots.clear();
     const auto [rows, cols] = matrix_dimensions(spec.glm_matrix_arg, true);
     int64_t instances = rows;
     const bool row_design = (spec.opcode == OP_POISSON_LOG_GLM_LPMF ||
@@ -996,6 +1012,7 @@ DensityCallPlan density_call_plan(
     if (arguments[0].integers.empty())
       throw std::invalid_argument(
           "poisson_binomial requires nonempty outcomes");
+    plan.integer_slots.clear();
     plan.idata = {width, arguments[0].scalar ? 1 : 0};
     plan.idata.insert(plan.idata.end(), arguments[0].integers.begin(),
                       arguments[0].integers.end());
@@ -1035,6 +1052,9 @@ DensityCallPlan density_call_plan(
     plan.variant = DensityMode{active, false, propto}.byte();
   }
 
+  if (spec.shape == DensityShape::FirstMatrixRows ||
+      spec.shape == DensityShape::FirstMatrixDimensions)
+    plan.integer_slots.clear();
   if (spec.shape == DensityShape::FirstMatrixRows) {
     const auto [rows, cols] = matrix_dimensions(0);
     plan.idata = {as_int_extent(rows), as_int_extent(cols)};
@@ -1050,7 +1070,10 @@ DensityCallPlan density_call_plan(
     plan.empty_result =
         std::any_of(layout.vector_counts.begin(), layout.vector_counts.end(),
                     [](int count) { return count == 0; });
-    if (!spec.integer_args) plan.idata.clear();
+    if (!spec.integer_args) {
+      plan.idata.clear();
+      plan.integer_slots.clear();
+    }
     append_vectorized_layout(plan.idata, as_int_extent(layout.width),
                              layout.vector_counts, layout.array_mask);
   }
