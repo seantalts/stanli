@@ -1669,7 +1669,7 @@ class ForkingStream(io.StringIO):
             if forked[0] == 0:
                 code = 1
                 try:
-                    assert old_lock.depth == 1 and m._lock is not old_lock
+                    assert old_lock.depth >= 1 and m._lock is not old_lock
                     assert m._lock.depth == 0 and m._fork_error is not None
                     expect_fork_error(lambda: m.log_prob_grad(q))
                     os.write(write_end, b"ok")
@@ -1731,7 +1731,7 @@ try:
     pid = os.fork()
     if pid == 0:
         sys.stdout = real_stdout
-        assert old_lock.depth == 1 and busy._lock is not old_lock
+        assert old_lock.depth >= 1 and busy._lock is not old_lock
         acquire_on_new_thread(busy._lock)
         expect_fork_error(lambda: busy.log_prob_grad(q))
         expect_fork_error(lambda: busy.sample(chains=1, warmup=10,
@@ -1837,6 +1837,50 @@ def early_hook():
 os.register_at_fork(after_in_child=early_hook)
 """)
 
+
+def test_laplace_whiten_in_an_unreset_child_raises_instead_of_waiting():
+    # As above, but the early hook calls laplace_whiten, which holds the
+    # Model across several calls. It must check for the fork before it
+    # takes the Model's lock, which a thread the child does not have holds.
+    _run_fork_script(r"""
+from stanli.laplace import laplace_whiten
+warnings.simplefilter("ignore")
+m = stanli.Model(stan_code=LATENT)
+EARLY["model"] = m
+t, release = hold_lock(m._lock)
+pid = os.fork()
+if pid == 0:
+    assert EARLY.get("result", "").find(FORK_ERROR) >= 0, EARLY
+    sys.exit(0)
+wait_for_child(pid, timeout=30)
+release.set()
+t.join(30)
+assert not t.is_alive()
+whitened, report = laplace_whiten(m, init=np.zeros(m.n_unconstrained), seed=1)
+assert whitened.n_unconstrained == m.n_unconstrained
+print("parent ok")
+""", before_import=r"""
+EARLY = {}
+LATENT = ("parameters { real mu; real<lower=0> tau; @latent vector[3] a; }"
+          "model { mu ~ normal(0, 1); tau ~ normal(0, 1);"
+          " a ~ normal(mu, tau); }")
+
+
+def early_hook():
+    model = EARLY.get("model")
+    if model is None:
+        return
+    try:
+        import stanli.laplace
+        stanli.laplace.laplace_whiten(
+            model, init=np.zeros(model.n_unconstrained), seed=1)
+        EARLY["result"] = "laplace_whiten ran"
+    except BaseException as exc:
+        EARLY["result"] = repr(exc)
+
+
+os.register_at_fork(after_in_child=early_hook)
+""")
 
 def test_fork_while_a_model_is_being_built():
     # A print in transformed data reaches sys.stdout while Model() still
@@ -3649,18 +3693,19 @@ def test_laplace_whiten_edge_cases_without_scipy():
     empty = lp._pathfinder_mean(m, 1, 0)
     assert empty.shape == (0,) and empty.dtype == np.float64
 
-    # Handle returned by stanli_laplace_whiten must be freed if _interruptible raises.
+    # Handle returned by stanli_laplace_whiten must be freed if Ctrl-C is
+    # seen only after the native call returned it.
     freed = []
     real_free = lp._lib.stanli_whitening_free
-    real_interruptible = lp._interruptible
 
     def fake_free(h):
         freed.append(h)
         real_free(h)
 
-    def interrupt_after_call(call):
-        real_interruptible(call)
-        raise KeyboardInterrupt("simulated interrupt")
+    class InterruptAfterCall(stanli._InterruptWatch):
+        def __exit__(self, *exc):
+            self.tripped = True
+            return super().__exit__(*exc)
 
     n = m.n_unconstrained
     iu = np.arange(1, n, dtype=np.int64)
@@ -3669,7 +3714,7 @@ def test_laplace_whiten_edge_cases_without_scipy():
                     clip=1e-8, dense_pattern=0, dense_hessian=0,
                     keep_precision=0)
     with mock.patch.object(lp._lib, "stanli_whitening_free", side_effect=fake_free), \
-         mock.patch.object(lp, "_interruptible", side_effect=interrupt_after_call):
+         mock.patch.object(stanli, "_InterruptWatch", InterruptAfterCall):
         try:
             lp._run(m, np.zeros(n), iu, opts)
             raise AssertionError("expected KeyboardInterrupt")

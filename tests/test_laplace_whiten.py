@@ -503,5 +503,96 @@ def test_default_pathfinder_draws_come_from_the_runtime():
                      mean(m, count))
 
 
+PRINTING = """
+parameters {
+  real mu;
+  real<lower=0> tau;
+  @latent vector[3] a;
+}
+model {
+  print("lp");
+  mu ~ normal(0, 1);
+  tau ~ normal(0, 1);
+  a ~ normal(mu, tau);
+}
+"""
+
+
+def test_callbacks_cannot_close_or_reenter_the_model_during_the_build():
+    # The model's print output reaches sys.stdout from the poll callback
+    # while Pathfinder (no init) runs on the handle, and when the builder's
+    # output is flushed. A stream that closes the model or calls into it there must get
+    # an error, not free or change the handle under the running call.
+    from unittest import mock
+    from stanli import laplace as lp
+
+    for init in (None, "zeros"):
+        m = stanli.Model(stan_code=PRINTING)
+        q = np.zeros(m.n_unconstrained)
+        running = []
+        seen = {}
+
+        def track(name, real):
+            def call(*args):
+                running.append(name)
+                try:
+                    return real(*args)
+                finally:
+                    running.pop()
+            return call
+
+        class HostileStdout:
+            def write(self, text):
+                where = running[-1] if running else "outside"
+                if not m._in_native_call:
+                    # Without the guard, close() here would free the handle
+                    # under the running call; record instead.
+                    seen.setdefault(where, []).append("unguarded")
+                    return len(text)
+                for attempt in (m.close, lambda: m.log_prob_grad(q)):
+                    try:
+                        attempt()
+                    except RuntimeError as exc:
+                        seen.setdefault(where, []).append(str(exc))
+                    else:
+                        seen.setdefault(where, []).append("ran")
+                return len(text)
+
+            def flush(self):
+                pass
+
+        old = sys.stdout
+        sys.stdout = HostileStdout()
+        try:
+            with warnings.catch_warnings(), mock.patch.object(
+                    lp._lib, "stanli_laplace_whiten",
+                    track("builder", lp._lib.stanli_laplace_whiten)), \
+                    mock.patch.object(
+                        lp._lib, "stanli_pathfinder_mean_with_poll",
+                        track("pathfinder",
+                              lp._lib.stanli_pathfinder_mean_with_poll)):
+                warnings.simplefilter("ignore")
+                whitened, _ = stanli.laplace_whiten(
+                    m, seed=1, init=None if init is None else q)
+        finally:
+            sys.stdout = old
+        # Pathfinder flushes while it runs; the builder's output arrives
+        # when its capture ends, still inside its guarded call.
+        assert seen, (init, "no output reached sys.stdout")
+        if init is None:
+            assert "pathfinder" in seen, seen
+        for where, results in seen.items():
+            assert "unguarded" not in results, (init, where, results)
+            assert "ran" not in results, (init, where, results)
+            for text in results:
+                assert ("native call is active" in text
+                        or "re-entered" in text), (init, where, text)
+        # Both the model and the whitened one still work.
+        lp_value, grad = m.log_prob_grad(q)
+        assert np.isfinite(lp_value) and np.all(np.isfinite(grad))
+        lp_value, grad = whitened.log_prob_grad(np.zeros(m.n_unconstrained))
+        assert np.isfinite(lp_value) and np.all(np.isfinite(grad))
+
+
 if __name__ == "__main__":
     sys.exit(main())
