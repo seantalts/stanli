@@ -17040,18 +17040,21 @@ model {
               reject_first.find("q too large at 4") != std::string::npos);
 }
 
-// stanli's max and min fold in ascending order with strict comparisons,
-// keeping the first extremum; a NaN counts only as the first value.
+// stanli's max and min of values without autodiff: any NaN gives NaN, and
+// otherwise they fold in ascending order with strict comparisons, keeping
+// the first extremum.
 static double fold_extremum(const std::vector<double>& x, bool maximum) {
   double r = x[0];
-  for (double v : x)
+  for (double v : x) {
+    if (std::isnan(v)) return v;
     if (maximum ? r < v : v < r) r = v;
+  }
   return r;
 }
 
 // Known literal values fold with the law that a rolled loop applies to the
 // same values read from data, NaN and signed zero included: max({0, NaN, 2,
-// 3}) is 3 and min([0, -0]) is +0. The loop reads only data, so the compiled
+// 3}) is NaN and min([0, -0]) is +0. The loop reads only data, so the compiled
 // program can be evaluated before it runs; whatever evaluates the loop's
 // Reduce ops (the passes or the executor) applies each op's own law through
 // reduce_row_value, not the lowering's fold.

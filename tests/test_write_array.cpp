@@ -1220,11 +1220,12 @@ void test_constant_folded_gq_column() {
   }
 }
 
-// mean() adds its terms in order for data and autodiff values alike, so the
-// result does not depend on where the slot sits. With these cancelling
-// values that gives lp 27.75 and the generated quantities below. CmdStan
-// adds contiguous data in Eigen's packets: it gives lp 51.75, and 0.5 for
-// every generated quantity except m_row.
+// mean() of autodiff values adds in order, as Stan Math's does, and mean()
+// of values without autodiff is compensated: with these cancelling values
+// the first give 0.25 (0 for Y) and the second the exact 0.5. That gives lp
+// 52.25 and 0.5 for every generated quantity, which are all doubles.
+// CmdStan gives lp 51.75 and 0.25 for m_row: it adds contiguous data in
+// Eigen's packets, which are exact here, and a strided row in order.
 void test_mean_grouping() {
   using namespace stanli;
   DataMap data = DataMap::from_json_file("tests/fixtures/mean_grouping.json");
@@ -1239,12 +1240,12 @@ void test_mean_grouping() {
   pex.params_data()[0] = 0.1;
   double grad = 1.0;
   const double lp = pex.gradient(&grad);
-  if (lp != 27.75 || grad != 0.0) {
+  if (lp != 52.25 || grad != 0.0) {
     ++failures;
     std::printf("FAIL mean_grouping lp %.17g grad %.17g\n", lp, grad);
   }
   const std::vector<double> row = wa_row(cm, {0.1}, 1);
-  const std::vector<double> want{0.25, 0.25, 0.25, 0.25, 0.0};
+  const std::vector<double> want{0.5, 0.5, 0.5, 0.5, 0.5};
   if (row.size() != 18) {
     ++failures;
     std::printf("FAIL mean_grouping row: got %zu values\n", row.size());
@@ -2041,7 +2042,21 @@ static bool same_reduction_value(double got, double want) {
   return reduction_bits(got) == reduction_bits(want);
 }
 
-// stanli's prod multiplies in ascending order.
+// A product against Stan Math's: within the default 2 ULP when both are
+// finite and nonzero, and otherwise the same value. Stan Math groups the
+// factors in Eigen's packets and stanli multiplies them in order.
+static bool same_product(double got, double want) {
+  if (std::isfinite(got) && std::isfinite(want) && got != 0.0 && want != 0.0) {
+    if (std::signbit(got) != std::signbit(want)) return false;
+    const auto g = static_cast<int64_t>(reduction_bits(got));
+    const auto w = static_cast<int64_t>(reduction_bits(want));
+    return (g > w ? g - w : w - g) <= 2;
+  }
+  return same_reduction_value(got, want);
+}
+
+// stanli's prod multiplies in ascending order, which is its value wherever
+// no partial product leaves the normal range (scaled_product).
 static double prod_in_order(const double* x, size_t n) {
   double product = 1.0;
   for (size_t i = 0; i < n; ++i) product *= x[i];
@@ -2051,14 +2066,17 @@ static double prod_in_order(const Eigen::VectorXd& x) {
   return prod_in_order(x.data(), static_cast<size_t>(x.size()));
 }
 
-// stanli's max and min scan in order with strict comparisons and keep the
-// first extremum, so a NaN counts only as the first value.
+// stanli's max and min of values without autodiff, which write_array's
+// all are: any NaN gives NaN, as Stan Math's Eigen reduction propagates it,
+// and otherwise the scan keeps the first extremum with strict comparisons.
 static double fold_extremum(const double* x, size_t n, bool maximum) {
   double r =
       n == 0 ? (maximum ? -1.0 : 1.0) * std::numeric_limits<double>::infinity()
              : x[0];
-  for (size_t i = 0; i < n; ++i)
+  for (size_t i = 0; i < n; ++i) {
+    if (std::isnan(x[i])) return x[i];
     if (maximum ? r < x[i] : x[i] < r) r = x[i];
+  }
   return r;
 }
 
@@ -2105,14 +2123,15 @@ void test_layout_materialization_boundaries() {
   if (!compiled_completely(cm, "layout materialization fixture")) return;
 
   // Every product multiplies in ascending order (OP_PROD_VEC variant 0),
-  // and the minimum is an in-order Reduce.
+  // and the minimum, of doubles, is a Reduce that propagates NaN.
   int products = 0;
   for (const ir::KernelSite* site :
        testutil::direct_sites(cm.write_array->program))
     products += site->opcode == OP_PROD_VEC && site->variant == 0 &&
                 site->idata.empty();
   const int scalar_extrema = testutil::count_direct_reductions(
-      cm.write_array->program, ir::ReduceOp::Min, (int)SumGrouping::InOrder);
+      cm.write_array->program, ir::ReduceOp::Min,
+      (int)ir::kExtremaPropagateNan);
   // CSE merges the three identical prod(x[idx]) calls (initialized, assigned,
   // returned) into one product, beside prod(av[2]) and prod(av[2, 2:5]).
   if (products != 3 || scalar_extrema != 1) {
@@ -2146,10 +2165,12 @@ void test_layout_materialization_boundaries() {
       got[names[position++]] = values[column.storage_index(i)];
   }
 
+  // A plain in-order product of x overflows to +inf on the way to a finite
+  // value; stanli's, like Stan Math's, does not.
   Eigen::VectorXd owned(5);
   std::copy(x.begin(), x.end(), owned.data());
-  const double owned_product = prod_in_order(owned);
-  const double tail_product = prod_in_order(owned.data() + 1, 4);
+  const double owned_product = stan::math::prod(owned);
+  const double tail_product = stan::math::prod(Eigen::VectorXd(owned.tail(4)));
   const std::map<std::string, double> want = {
       {"initialized_prod", owned_product},
       {"assigned_prod", owned_product},
@@ -2161,8 +2182,10 @@ void test_layout_materialization_boundaries() {
   };
   for (const auto& expected : want) {
     const auto actual = got.find(expected.first);
+    const bool product = expected.first.find("_prod") != std::string::npos;
     if (actual != got.end() &&
-        same_reduction_value(actual->second, expected.second))
+        (product ? same_product(actual->second, expected.second)
+                 : same_reduction_value(actual->second, expected.second)))
       continue;
     ++failures;
     std::printf("FAIL materialization value %s\n", expected.first.c_str());
@@ -2196,7 +2219,7 @@ void test_layout_materialization_boundaries() {
       for (const auto& column : udf.write_array->columns) {
         for (int64_t i = 0; i < column.len; ++i, ++cursor) {
           if (cursor != target) continue;
-          matched = same_reduction_value(
+          matched = same_product(
               udf_wa.value_ptr(column.slot)[column.storage_index(i)],
               owned_product);
         }
@@ -2222,7 +2245,8 @@ void test_main_index_layout_metadata() {
     products += site->opcode == OP_PROD_VEC && site->variant == 0 &&
                 site->idata.empty();
   const int extrema = testutil::count_direct_reductions(
-      cm.write_array->program, ir::ReduceOp::Min, (int)SumGrouping::InOrder);
+      cm.write_array->program, ir::ReduceOp::Min,
+      (int)ir::kExtremaPropagateNan);
   if (products != 1 || extrema != 1) {
     ++failures;
     std::printf("FAIL main index layout variants: prod=%d min=%d\n", products,
@@ -2269,8 +2293,7 @@ void test_main_index_layout_metadata() {
 }
 
 // min over a matrix transpose scans the transpose's elements in column-major
-// order, as min over any other matrix does; a NaN that is not first is
-// passed over.
+// order, as min over any other matrix does; its NaN gives NaN.
 void test_matrix_transpose_extrema() {
   using namespace stanli;
   const std::string text =

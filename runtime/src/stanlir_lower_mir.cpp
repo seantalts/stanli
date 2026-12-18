@@ -1248,7 +1248,10 @@ class Lowerer {
   // composed from elementwise operations as Stan Math writes them.
   Val free_bound(const mir::Expr& e, const CallableTransformSpec& spec);
   Val extrema(const mir::Expr& e, const mir::ExtremaCall& call);
-  Val sum(const Val& a, bool integer);
+  // The sum of a's values; `grouping` is SumGrouping::Compensated for
+  // values without autodiff.
+  Val sum(const Val& a, bool integer,
+          SumGrouping grouping = SumGrouping::InOrder);
   // Matrix library functions that the graph lowering builds from several
   // kernels (tcrossprod, quad_form_diag, the GP covariances,
   // csr_matrix_times_vector, gaussian_dlm_obs_lpdf), with the same kernels.
@@ -3635,11 +3638,14 @@ void Lowerer::target_add(const mir::Stmt& s) {
   // its sum, and an array of containers as one sum per element. log_prob's
   // (rev/fun/accumulator.hpp) also adds an array of reals as its sum;
   // write_array's (prim) adds its elements one at a time. Each sum adds its
-  // values as the sum builtin does.
+  // values as the sum builtin does: compensated without autodiff.
   const bool doubles = opts.in_write_array || s.target.data_only;
-  if (v.kind != ViewKind::Array) return add_term(sum(v, false));
+  const SumGrouping grouping =
+      doubles ? SumGrouping::Compensated : SumGrouping::InOrder;
+  if (v.kind != ViewKind::Array) return add_term(sum(v, false, grouping));
   const size_t rank = leaf_rank(v.leaf);
-  if (rank == 0) return add_term(opts.in_write_array ? v : sum(v, false));
+  if (rank == 0)
+    return add_term(opts.in_write_array ? v : sum(v, false, grouping));
   int64_t unit = 1;
   for (size_t d = v.dims.size() - std::min(rank, v.dims.size());
        d < v.dims.size(); ++d)
@@ -3676,7 +3682,7 @@ void Lowerer::target_add(const mir::Stmt& s) {
     part.rows = unit;
     part.cols = 1;
     part.v = b_.gather_run(x, b_.constant_i32((int32_t)at), (int32_t)unit);
-    add_term(sum(part, false));
+    add_term(sum(part, false, grouping));
   }
 }
 
@@ -6153,7 +6159,7 @@ Val Lowerer::compare(CmpOp op, const Val& a, const Val& b) {
   return r;
 }
 
-Val Lowerer::sum(const Val& a, bool integer) {
+Val Lowerer::sum(const Val& a, bool integer, SumGrouping grouping) {
   if (a.scalar()) return a;
   if (a.known) {
     double total = 0.0;
@@ -6181,10 +6187,9 @@ Val Lowerer::sum(const Val& a, bool integer) {
     return r;
   }
   if (a.len > kPlainSumMax)
-    return kernel(OP_SUM_VEC, {a}, Val{}, (uint8_t)SumGrouping::InOrder, 0x1,
-                  {}, "sum");
+    return kernel(OP_SUM_VEC, {a}, Val{}, (uint8_t)grouping, 0x1, {}, "sum");
   Val r;
-  r.v = b_.reduce(ReduceOp::Sum, materialize(a), SumGrouping::InOrder);
+  r.v = b_.reduce(ReduceOp::Sum, materialize(a), grouping);
   return r;
 }
 
@@ -7696,10 +7701,11 @@ std::optional<Val> Lowerer::function_body(const mir::FunDef& f,
   return out;
 }
 
-// min and max. An int pair selects; a container reduces in ascending order
-// with strict comparisons, keeping the first extremum (reduce_value), for
-// var, double and int operands alike; its reverse rule sends the adjoint to
-// that element. Known values fold the same way.
+// min and max. An int pair selects; a container reduces as extremum_value
+// does: the first extremum wins, and a NaN element of values without
+// autodiff gives NaN (kExtremaPropagateNan), where a Matrix<var> counts a
+// NaN only as its first value. The reverse rule sends the adjoint to the
+// element selected. Known values fold the same way.
 Val Lowerer::extrema(const mir::Expr& e, const mir::ExtremaCall& call) {
   const bool maximum = call.kind == mir::ExtremaKind::Max;
   if (call.surface == mir::ExtremaSurface::IntPair) {
@@ -7733,12 +7739,14 @@ Val Lowerer::extrema(const mir::Expr& e, const mir::ExtremaCall& call) {
                         false);
   }
   const ReduceOp op = maximum ? ReduceOp::Max : ReduceOp::Min;
+  const uint8_t law = integer || autodiff(e.args[0]) ? 0 : kExtremaPropagateNan;
   if (a.known)
     return known_scalar(
-        reduce_row_value(op, 0, 0, a.kv.data(), (int64_t)a.kv.size()), integer);
+        reduce_row_value(op, law, 0, a.kv.data(), (int64_t)a.kv.size()),
+        integer);
   Val r;
   r.is_int = integer;
-  r.v = b_.reduce(op, materialize(a));
+  r.v = b_.reduce_extremum(op, materialize(a), law);
   if (integer) r.v = b_.cast(CastOp::ToI32, r.v);
   return r;
 }
@@ -9015,10 +9023,15 @@ Val Lowerer::call(const mir::Expr& e) {
       const bool var_array = reduction->opcode == OP_VARIANCE &&
                              e.args[0].unsized.depth == 1 &&
                              autodiff(e.args[0]);
-      return kernel(
-          reduction->opcode, {a}, Val{},
-          var_array ? kVarianceOfVarArray : (uint8_t)SumGrouping::InOrder,
-          reduction->activity_mask, {}, e.name);
+      // The mean of values without autodiff is compensated, so that
+      // cancelling terms keep their remainder.
+      const uint8_t variant =
+          var_array ? kVarianceOfVarArray
+          : reduction->opcode == OP_MEAN && !autodiff(e.args[0])
+              ? (uint8_t)SumGrouping::Compensated
+              : (uint8_t)SumGrouping::InOrder;
+      return kernel(reduction->opcode, {a}, Val{}, variant,
+                    reduction->activity_mask, {}, e.name);
     }
   }
 
@@ -9529,7 +9542,10 @@ Val Lowerer::call(const mir::Expr& e) {
     if (e.name == "prod" && !integer)
       if (std::optional<Val> r = prod_of_runtime_range(e)) return *r;
     const Val a = expr(e.args[0]);
-    if (e.name == "sum") return sum(integer ? a : to_real(a), integer);
+    if (e.name == "sum")
+      return sum(integer ? a : to_real(a), integer,
+                 autodiff(e.args[0]) ? SumGrouping::InOrder
+                                     : SumGrouping::Compensated);
     // OP_PROD_VEC multiplies a vector, row vector or real array in
     // ascending order.
     if (e.name == "prod" && !integer && !a.scalar() &&
@@ -10658,7 +10674,11 @@ bool exact_direct_callback(const StanLirProgram& program, std::string* why) {
         case OpKind::Ternary:
           break;
         case OpKind::Reduce:
-          if ((SumGrouping)op.law != SumGrouping::InOrder)
+          // A Compensated sum, or an extremum that propagates NaN, reads
+          // only data, so the double and the autodiff evaluation compute it
+          // alike.
+          if ((ReduceOp)op.sub == ReduceOp::Sum &&
+              (SumGrouping)op.law == SumGrouping::Pairwise)
             return no("a grouped reduction");
           break;
         case OpKind::ScatterAdd:

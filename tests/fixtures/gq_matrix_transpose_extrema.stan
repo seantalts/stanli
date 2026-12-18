@@ -6,6 +6,6 @@ model {
 }
 generated quantities {
   // min scans the materialized transpose in column-major order, keeping
-  // the first minimum.
+  // the first minimum; a NaN element gives NaN.
   real transpose_min = min(m');
 }

@@ -3,6 +3,8 @@
 // matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
 
+#include <stan/math/prim/err/check_multiplicable.hpp>
+#include <stan/math/prim/err/check_symmetric.hpp>
 #include <stan/math/prim/fun/crossprod.hpp>
 #include <stan/math/prim/fun/quad_form.hpp>
 #include <stan/math/prim/fun/quad_form_sym.hpp>
@@ -48,10 +50,22 @@ void qf_bwd(KernelCtx& ctx) { qf_bwd_impl(ctx, ctx.variant & 1u); }
 // matrix 0.5 * (C + C') with C = B' A B, or a scalar when B is a vector
 // (variant bit 0). stan-math checks A for symmetry and throws what CmdStan
 // would when it is not.
+//
+// Variant bit 1 marks an active result. For a vector B, Stan Math's double
+// overload returns B.dot(A * B), while its var overload forms the 1 x 1
+// matrix C = (B' A) B and returns 0.5 * (C + C'). The sum C + C' overflows
+// to +-inf when |C| is above half of DBL_MAX (A = [1e308], B = [1]), so an
+// active result keeps that arithmetic, as pass_inline_small_matrix does.
 void qfs_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0], m = ctx.idata[1];
   const CMapM a(ctx.in[0].data, n, n);
-  if (ctx.variant & 1u)
+  if ((ctx.variant & 3u) == 3u) {
+    const VecD b = CMapV(ctx.in[1].data, n);
+    stan::math::check_multiplicable("quad_form_sym", "A", a, "B", b);
+    stan::math::check_symmetric("quad_form_sym", "A", a);
+    const MatD c = b.transpose() * a * b;
+    ctx.out.data[0] = (0.5 * (c + c.transpose()))(0, 0);
+  } else if (ctx.variant & 1u)
     ctx.out.data[0] =
         stan::math::quad_form_sym(a, VecD(CMapV(ctx.in[1].data, n)));
   else

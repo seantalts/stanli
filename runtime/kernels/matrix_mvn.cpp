@@ -264,7 +264,11 @@ double mnc_direct_fwd(KernelCtx& ctx) {
 
   ScratchMark mark(ctx_scratch(ctx));
   const auto lower = L.triangularView<Eigen::Lower>();
-  Eigen::Map<VecD> half(mark.alloc<double>(static_cast<size_t>(n)), n);
+  // Both solves take a one-column matrix, as Stan Math's mdivide_left_tri
+  // and mdivide_right_tri do. Eigen's triangular solve of a vector skips a
+  // zero entry, which turns 0 / 0 into 0: with L = [0] and y = mu, Stan
+  // Math's value is NaN.
+  Eigen::Map<MatD> half(mark.alloc<double>(static_cast<size_t>(n)), n, 1);
   half = y - mu;
   lower.solveInPlace(half);
   if (!propto || (mask & 4u))
@@ -275,11 +279,12 @@ double mnc_direct_fwd(KernelCtx& ctx) {
   if (!record) return logp;
 
   std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
-  Eigen::Map<VecD> scaled_diff(mark.alloc<double>(static_cast<size_t>(n)), n);
+  Eigen::Map<MatD> scaled_diff(mark.alloc<double>(static_cast<size_t>(n)), n,
+                               1);
   scaled_diff = half;
   lower.transpose().solveInPlace(scaled_diff);
-  if (mask & 1u) Eigen::Map<VecD>(ctx.scratch, n) -= scaled_diff;
-  if (mask & 2u) Eigen::Map<VecD>(ctx.scratch + n, n) += scaled_diff;
+  if (mask & 1u) Eigen::Map<VecD>(ctx.scratch, n) -= scaled_diff.col(0);
+  if (mask & 2u) Eigen::Map<VecD>(ctx.scratch + n, n) += scaled_diff.col(0);
   if (mask & 4u) {
     Eigen::Map<MatD> inv_L(mark.alloc<double>(static_cast<size_t>(n * n)), n,
                            n);

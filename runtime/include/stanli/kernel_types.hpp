@@ -331,13 +331,16 @@ struct DensityMode {
   }
 };
 
-// How a Reduce Sum, OP_SUM_VEC and OP_MEAN add their terms; the op's law or
-// variant holds it. InOrder adds them in order. Pairwise is for the sums
-// that the passes build from a loop's target terms, which no Stan
-// expression fixes the order of. Neither depends on the address of the
-// slot. An InOrder sum of more than kPlainSumMax terms is compensated
-// (compensated_sum); see sum_grouped.
-enum class SumGrouping : uint8_t { InOrder = 0, Pairwise = 1 };
+// How a Reduce Sum, OP_SUM_VEC, OP_SLIDING_SUM and OP_MEAN add their terms;
+// the op's law or variant holds it. InOrder adds them in order, as Stan
+// Math does for autodiff values; a sum of more than kPlainSumMax terms is
+// compensated (compensated_sum). Compensated is compensated at any length:
+// the sums and means of values without autodiff, which Stan Math reduces
+// with Eigen's packets, so that cancelling terms keep their remainder
+// (mean([1e16, 1, -1e16, 1]) is 0.5). Pairwise is for the sums that the
+// passes build from a loop's target terms, which no Stan expression fixes
+// the order of. None depends on the address of the slot. See sum_grouped.
+enum class SumGrouping : uint8_t { InOrder = 0, Pairwise = 1, Compensated = 2 };
 
 // The variant of OP_ODE, OP_ODE_ADJOINT, OP_DAE and OP_QUADRATURE: bit k says
 // in[k] is autodiff. Runtime-control inputs are never active.

@@ -875,6 +875,51 @@ static void qf_family(bool sym, uint16_t opcode, int64_t max_ulp) {
             qf_case(sym, opcode, n, m, vec, activity, s, max_ulp);
 }
 
+// quad_form_sym of a vector near DBL_MAX. Stan Math's var overload returns
+// 0.5 * (C + C') of C = B' A B, whose sum overflows: A = [1e308] and B = [1]
+// give +inf. Its double overload returns B.dot(A * B), 1e308. An active
+// result (variant bit 1) must take the first, a double one the second.
+static void test_quad_form_sym_vector_overflow() {
+  using namespace stanli;
+  const Kernel& kern = *find_kernel(OP_QUAD_FORM_SYM);
+  for (const double a_value : {1e308, -1e308, 8e307, 1e307}) {
+    for (const bool active : {false, true}) {
+      double a[1] = {a_value}, b[1] = {1.0}, out[1] = {0.0};
+      int dims[] = {1, 1};
+      KernelCtx ctx;
+      ctx.n_in = 2;
+      ctx.idata = dims;
+      ctx.n_idata = 2;
+      ctx.in[0] = {a, 1};
+      ctx.in[1] = {b, 1};
+      ctx.out = {out, 1};
+      ctx.variant = active ? 3u : 1u;
+      kern.forward(ctx);
+      double want;
+      if (active) {
+        stan::math::nested_rev_autodiff scope;
+        Eigen::Matrix<stan::math::var, -1, -1> av(1, 1);
+        Eigen::Matrix<stan::math::var, -1, 1> bv(1);
+        av(0, 0) = a_value;
+        bv(0) = 1.0;
+        want = stan::math::quad_form_sym(av, bv).val();
+      } else {
+        want =
+            stan::math::quad_form_sym(Eigen::MatrixXd::Constant(1, 1, a_value),
+                                      Eigen::VectorXd::Constant(1, 1.0));
+      }
+      char label[64];
+      std::snprintf(label, sizeof label, "quad_form_sym vector A=%g %s",
+                    a_value, active ? "active" : "double");
+      const std::string tag = label;
+      check(out[0], want, tag.c_str(), true);
+      if (std::fabs(a_value) > 0.5 * std::numeric_limits<double>::max())
+        expect_true(tag + ": " + (active ? "overflows" : "stays finite"),
+                    std::isinf(out[0]) == active);
+    }
+  }
+}
+
 // A scalar add_diag argument receives one contribution per diagonal entry.
 // The additions are created from the first coefficient to the last, so the
 // reverse tape accumulates a deliberately cancellation-sensitive seed in
@@ -1437,6 +1482,7 @@ int main(int argc, char** argv) {
   qf_family(false, OP_QUAD_FORM, 2);
   qf_family(true, OP_QUAD_FORM_SYM, 2);
   std::printf("quad_form: max adj ulp=%.0f\n", g_max_qf_ulp);
+  test_quad_form_sym_vector_overflow();
 
   test_add_diag_scalar_reverse_order();
   test_mult_lower_tri_self_transpose_pullback();

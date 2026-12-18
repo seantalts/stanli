@@ -593,6 +593,13 @@ Inputs direct_case(int n, int scenario) {
   if (scenario == 7 && n > 1) x.L[(size_t)n] = 1e300;
   if (scenario == 8) x.y[0] = 1e200;
   if (scenario == 9) x.y[0] = -std::numeric_limits<double>::infinity();
+  // 0 / 0: Stan Math solves a one-column matrix, which gives NaN, where the
+  // triangular solve of a vector would skip the zero and give 0. With data
+  // L and propto, that NaN is the whole density.
+  if (scenario == 10) {
+    x.y = x.mu;
+    std::fill(x.L.begin(), x.L.end(), 0.0);
+  }
   return x;
 }
 
@@ -626,12 +633,13 @@ void compare_mask(const std::string& tag, const Inputs& x, uint8_t variant,
 }
 
 // D = 0..5, 8 and 11 for every mask, propto setting, output adjoint and
-// stress case, against the Stan Math oracle.
+// stress case, against the Stan Math oracle. With n = 1, scenario 10 is
+// L = [0] and y = mu.
 void check_direct_paths() {
   for (int n : {0, 1, 2, 3, 4, 5, 8, 11})
     for (unsigned mask = 0; mask < 8; ++mask)
       for (bool propto : {false, true})
-        for (int scenario = 0; scenario < 10; ++scenario)
+        for (int scenario = 0; scenario < 11; ++scenario)
           for (double seed : {1.0, -0.73, 0.0, -0.0, 3e300}) {
             const uint8_t variant = mask | (propto ? 0x80u : 0u);
             const std::string tag = "direct n=" + std::to_string(n) +

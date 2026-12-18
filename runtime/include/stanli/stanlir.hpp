@@ -491,6 +491,20 @@ void reduce_row_pullback(ReduceOp op, const double* x, int64_t n, double y,
 // found in another packet lane), and Stan Math then returns that infinity
 // without looking at the other elements.
 double log_sum_exp_value(const double* x, int64_t n);
+// The law of a Max or Min Reduce over values without autodiff: a NaN
+// element gives NaN. Law 0, for autodiff values, scans as Stan Math does a
+// Matrix<var>: a NaN counts only as the first value.
+inline constexpr uint8_t kExtremaPropagateNan = 1;
+
+// max (maximum) or min of x[0, n), -inf or +inf when n == 0: the Reduce op's
+// value, which the lowerer and the MIR interpreter also fold with. The scan
+// keeps the first extremum with strict comparisons, so of +0 and -0 the
+// first wins, and x[0] wins when it is a NaN. With `propagate_nan` any NaN
+// element gives the first NaN: max([0, NaN, 2, 3]) is NaN, as Stan Math's
+// Eigen reduction of a data vector propagates it, where the plain scan
+// gives 3.
+double extremum_value(const double* x, int64_t n, bool maximum,
+                      bool propagate_nan);
 
 // Specialized noexcept Core kernels for lowered Reduce and ReduceRule ops.
 void reduce_short_lse_fwd_kernel(KernelCtx& ctx) noexcept;
@@ -870,6 +884,8 @@ class Builder {
   ValueId reduce(ReduceOp op, ValueId x,
                  SumGrouping grouping = SumGrouping::InOrder,
                  int64_t phase = 0);
+  // A Max or Min Reduce with law 0 or kExtremaPropagateNan.
+  ValueId reduce_extremum(ReduceOp op, ValueId x, uint8_t law);
   std::vector<ValueId> call_kernel(uint32_t site,
                                    const std::vector<ValueId>& ins,
                                    const std::vector<Type>& outs);

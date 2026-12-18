@@ -402,12 +402,22 @@ double log_sum_exp_value(const double* x, int64_t n) {
   return y;
 }
 
+double extremum_value(const double* x, int64_t n, bool maximum,
+                      bool propagate_nan) {
+  double r = maximum ? -std::numeric_limits<double>::infinity()
+                     : std::numeric_limits<double>::infinity();
+  if (n > 0) r = x[0];
+  for (int64_t k = 0; k < n; ++k) {
+    const double v = x[k];
+    if (propagate_nan && std::isnan(v)) return v;
+    if (maximum ? v > r : v < r) r = v;
+  }
+  return r;
+}
+
 namespace {
 
 // ReduceOp `op` over xv[0, n), with the op's law (a SumGrouping for Sum).
-// Max and Min scan in order with strict comparisons and keep the first
-// extremum, as Eigen does for Matrix<var>: x[0] wins when it is a NaN, a
-// later NaN never replaces a number, and of +0 and -0 the first wins.
 double reduce_value(ReduceOp op, uint8_t law, uint32_t aux, const double* xv,
                     int64_t n) {
   (void)aux;
@@ -415,15 +425,9 @@ double reduce_value(ReduceOp op, uint8_t law, uint32_t aux, const double* xv,
     case ReduceOp::Sum:
       return sum_grouped(xv, n, (SumGrouping)law);
     case ReduceOp::Max:
-    case ReduceOp::Min: {
-      const bool mx = op == ReduceOp::Max;
-      double r = mx ? -std::numeric_limits<double>::infinity()
-                    : std::numeric_limits<double>::infinity();
-      if (n > 0) r = xv[0];
-      for (int64_t k = 1; k < n; ++k)
-        if (mx ? xv[k] > r : xv[k] < r) r = xv[k];
-      return r;
-    }
+    case ReduceOp::Min:
+      return extremum_value(xv, n, op == ReduceOp::Max,
+                            law == kExtremaPropagateNan);
     case ReduceOp::LogSumExp:
       if (n <= kShortLogSumExp) return short_log_sum_exp(xv, n);
       return log_sum_exp_value(xv, n);
@@ -3278,23 +3282,11 @@ void reduce_sum_bwd_kernel(KernelCtx& ctx) noexcept {
 }
 
 void reduce_plain_max_fwd_kernel(KernelCtx& ctx) noexcept {
-  const double* x = ctx.in[0].data;
-  const int64_t n = ctx.in[0].len;
-  double r = -std::numeric_limits<double>::infinity();
-  if (n > 0) r = x[0];
-  for (int64_t k = 1; k < n; ++k)
-    if (x[k] > r) r = x[k];
-  ctx.out.data[0] = r;
+  ctx.out.data[0] = extremum_value(ctx.in[0].data, ctx.in[0].len, true, false);
 }
 
 void reduce_plain_min_fwd_kernel(KernelCtx& ctx) noexcept {
-  const double* x = ctx.in[0].data;
-  const int64_t n = ctx.in[0].len;
-  double r = std::numeric_limits<double>::infinity();
-  if (n > 0) r = x[0];
-  for (int64_t k = 1; k < n; ++k)
-    if (x[k] < r) r = x[k];
-  ctx.out.data[0] = r;
+  ctx.out.data[0] = extremum_value(ctx.in[0].data, ctx.in[0].len, false, false);
 }
 
 void reduce_extrema_bwd_kernel(KernelCtx& ctx) noexcept {

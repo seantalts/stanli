@@ -3,6 +3,7 @@
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
+#include <stanli/scaled_product.hpp>
 #include <stanli/sparse_data_product.hpp>
 
 #include <stan/math/rev/core.hpp>
@@ -140,12 +141,11 @@ void sliding_sum_bwd(KernelCtx& ctx) {
   }
 }
 
-// OP_PROD_VEC: the product of a vector or row vector, in ascending order,
-// as Matrix<var> and std::vector reduce; 1 for an empty runtime range.
+// OP_PROD_VEC: the product of a vector, row vector or real array, in
+// ascending order and rescaled where a partial product would overflow or
+// underflow (scaled_product); 1 for an empty runtime range.
 void prod_vec_fwd(KernelCtx& ctx) {
-  double product = 1.0;
-  for (int64_t i = 0; i < ctx.in[0].len; ++i) product *= ctx.in[0].data[i];
-  ctx.out.data[0] = product;
+  ctx.out.data[0] = scaled_product(ctx.in[0].data, ctx.in[0].len);
 }
 void prod_vec_bwd_fallback(KernelCtx& ctx) {
   stan::math::nested_rev_autodiff nested;

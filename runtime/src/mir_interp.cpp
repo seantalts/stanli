@@ -11,7 +11,9 @@
 #include <stanli/int_arith.hpp>
 #include <stanli/kernel_call.hpp>
 #include <stanli/pairwise_sum.hpp>
+#include <stanli/scaled_product.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/stanlir.hpp>
 #include <stanli/stdlib_mir.hpp>
 #include <stanli/structured_check.hpp>
 #include "mir_common.hpp"
@@ -1430,6 +1432,9 @@ MirInterp::Value MirInterp::builtin_kernel_eval(const mir::Expr& e,
       spec.opcode == OP_POW
           ? mir::pow_zero_base_law(e.args[0], e.args[1], !e.args[1].data_only)
           : 0;
+  // A sum without autodiff is compensated, as the lowerer's is.
+  if (spec.opcode == OP_SUM_VEC && !autodiff(e.args[0]))
+    variant = (uint8_t)SumGrouping::Compensated;
   if (model_types_ && spec.opcode == OP_VARIANCE &&
       e.args[0].unsized.depth == 1 && !e.args[0].data_only)
     variant = kVarianceOfVarArray;
@@ -3112,11 +3117,14 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
     values.push_back(std::move(a));
     return builtin_kernel_eval(e, *reduction, std::move(values));
   }
-  // mean is the sum over n, the sum as OP_MEAN adds it.
+  // mean is the sum over n, the sum as OP_MEAN adds it: compensated
+  // without autodiff, as the lowerer chooses.
   if (e.name == "mean" && e.args.size() == 1) {
     Value a = eval(e.args[0]);
     stan::math::check_nonzero_size("mean", "m", a.r);
-    r.r = {sum_grouped(a.r.data(), (int64_t)a.r.size(), SumGrouping::InOrder) /
+    const SumGrouping grouping =
+        autodiff(e.args[0]) ? SumGrouping::InOrder : SumGrouping::Compensated;
+    r.r = {sum_grouped(a.r.data(), (int64_t)a.r.size(), grouping) /
            static_cast<double>(a.r.size())};
     return r;
   }
@@ -3199,12 +3207,10 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
       }
     return r;
   }
-  // prod multiplies in ascending order, as OP_PROD_VEC does.
+  // prod multiplies as OP_PROD_VEC does (scaled_product).
   if (e.name == "prod") {
     Value a = eval(e.args[0]);
-    double product = 1.0;
-    for (const double& value : a.r) product *= value;
-    r.r = {product};
+    r.r = {scaled_product(a.r.data(), (int64_t)a.r.size())};
     return r;
   }
   if ((e.name == "diag_pre_multiply" || e.name == "diag_post_multiply") &&
@@ -3245,8 +3251,10 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
     r.r = {static_cast<double>(answer)};
     return r;
   }
-  // max and min scan in order with strict comparisons and keep the first
-  // extremum, as the Reduce op does (reduce_value).
+  // max and min of a container fold as the Reduce op does
+  // (ir::extremum_value): the first extremum wins, and a NaN element of
+  // values without autodiff gives NaN. A pair selects with std::max and
+  // std::min.
   if (e.name == "max" || e.name == "min") {
     // std::max/min semantics on values, not fmax/fmin: NaN handling and
     // tie selection must not change under the template.
@@ -3280,8 +3288,9 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
                  : double(-std::numeric_limits<double>::infinity())};
       return r;
     }
-    double m = a.r.at(0);
-    for (const double& x : a.r) m = e.name == "max" ? vmax(m, x) : vmin(m, x);
+    const double m =
+        ir::extremum_value(a.r.data(), (int64_t)a.r.size(), e.name == "max",
+                           !a.is_int && !autodiff(e.args[0]));
     r.is_int = a.is_int;
     if (r.is_int) r.i = {(int)val(m)};
     r.r = {m};

@@ -712,6 +712,42 @@ static bool same_reduction_value(double got, double want) {
   return reduction_bits(got) == reduction_bits(want);
 }
 
+// A product against Stan Math's: within the default 2 ULP when both are
+// finite and nonzero, and otherwise the same value, zero sign and infinity
+// included. Stan Math groups the factors in Eigen's packets and stanli
+// multiplies them in order, so the two round differently.
+static bool same_product(double got, double want) {
+  if (std::isfinite(got) && std::isfinite(want) && got != 0.0 && want != 0.0)
+    return ulp_distance(got, want) <= 2;
+  return same_reduction_value(got, want);
+}
+
+// The product of finite nonzero factors in an order that keeps every partial
+// product as near 1 as it can: at each step the factor whose exponent best
+// cancels the partial's. Where some order keeps every partial in the normal
+// range, this is the true product to within one rounding per factor,
+// however Eigen's packets group the factors. NaN when a factor is zero,
+// infinite or NaN.
+static double in_range_product(std::vector<double> factors) {
+  double product = 1.0;
+  while (!factors.empty()) {
+    size_t best = 0;
+    int best_exponent = std::numeric_limits<int>::max();
+    for (size_t i = 0; i < factors.size(); ++i) {
+      if (factors[i] == 0.0 || !std::isfinite(factors[i]))
+        return std::numeric_limits<double>::quiet_NaN();
+      const int e = std::abs(std::ilogb(product) + std::ilogb(factors[i]));
+      if (e < best_exponent) {
+        best_exponent = e;
+        best = i;
+      }
+    }
+    product *= factors[best];
+    factors.erase(factors.begin() + static_cast<std::ptrdiff_t>(best));
+  }
+  return product;
+}
+
 static void test_product_exact_grouping() {
   using namespace stanli;
   // Direct kernel calls need the one-time registration normally performed by
@@ -749,6 +785,9 @@ static void test_product_exact_grouping() {
       {0.5, 0.5, 0.5, 0.5, 0.5},
       {1e200, 1e200, 1e-200, 1e-200, 3.0},
       {1e200, 1e-200, 1e200, 1e-200, 3.0},
+      {1e200, 1e200, 1e-200, 1e-200},
+      {1e-300, 1e-20, 1e300},  // a subnormal partial product
+      {1e300, 1e300, 1e-300},
       {denorm, 2.0, 2.0, 2.0, 2.0},
       {-0.0, -1.0, -1.0, 1.0, 1.0},
       {inf, -0.0, nan, -inf, 1.0},
@@ -787,17 +826,33 @@ static void test_product_exact_grouping() {
   call.unsized.leaf = mir::UnsizedLeaf::Real;
   call.args = {variable};
 
+  // Stan Math's product is the reference. Where a plain in-order product
+  // would overflow or underflow on the way to a finite result, as with
+  // {1e200, 1e200, 1e-200, 1e-200, 3}, stanli's must not. Eigen's packets
+  // can do so themselves: Stan Math gives NaN for {1e200, 1e-200, 1e200,
+  // 1e-200, 3} (inf times 0 across two lanes), +inf for {1e300, 1e300,
+  // 1e-300} and loses digits through a subnormal partial for {1e-300,
+  // 1e-20, 1e300}. There stanli's product must instead be within one ULP
+  // per factor of in_range_product.
+  const auto agrees = [](double got, double want,
+                         const std::vector<double>& values) {
+    if (same_product(got, want)) return true;
+    const double truth = in_range_product(values);
+    return std::isfinite(truth) && std::isfinite(got) &&
+           ulp_distance(got, truth) <= values.size();
+  };
   for (size_t c = 0; c < cases.size(); ++c) {
     const std::vector<double>& values = cases[c];
-    double want = 1.0;
-    for (double value : values) want *= value;
+    Eigen::VectorXd pinned(static_cast<Eigen::Index>(values.size()));
+    for (size_t i = 0; i < values.size(); ++i) pinned[i] = values[i];
+    const double want = stan::math::prod(pinned);
 
     DataMap::Entry entry;
     entry.r = values;
     entry.dims = {static_cast<int64_t>(values.size())};
     interp.env()["x"] = std::move(entry);
     const double interpreted = interp.eval(call).r.at(0);
-    if (!same_reduction_value(interpreted, want)) {
+    if (!agrees(interpreted, want, values)) {
       ++failures;
       std::printf("FAIL product interpreter case %zu: got %llx want %llx\n", c,
                   static_cast<unsigned long long>(reduction_bits(interpreted)),
@@ -817,7 +872,7 @@ static void test_product_exact_grouping() {
           Desc{storage.data() + offset, static_cast<int64_t>(values.size())};
       ctx.out = Desc{&got, 1};
       product.forward(ctx);
-      if (!same_reduction_value(got, want)) {
+      if (!agrees(got, want, values)) {
         ++failures;
         std::printf(
             "FAIL product kernel case %zu offset %d: got %llx want "

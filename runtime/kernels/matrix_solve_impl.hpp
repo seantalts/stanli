@@ -185,7 +185,14 @@ void solve_fwd(KernelCtx& ctx) {
         MapM(ctx.scratch, n, n) = factor.matrixQR();
         Eigen::Map<VecD>(ctx.scratch + n * n, n) = factor.hCoeffs();
       }
-      out = factor.solve(b);
+      // A vector dividend solves as a vector, as in Stan Math's var
+      // overload: Eigen's triangular solve of a vector skips a zero entry,
+      // so A = [0], b = [0] gives 0, where a one-column matrix gives NaN.
+      if (ctx.variant & 2u)
+        Eigen::Map<VecD>(ctx.out.data, n) =
+            factor.solve(VecD(CMapV(ctx.in[bi].data, n)));
+      else
+        out = factor.solve(b);
       return;
     }
   }
