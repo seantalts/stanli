@@ -397,7 +397,7 @@ for (i in 1:N_subjects)
   ([`parfor_loop.cpp`](../runtime/src/parfor_loop.cpp)) estimates the forward +
   backward cost of independent top-level `for` loops. Safe loops (no `print`,
   RNG, or loop-carried dependencies) whose estimated work is at least **200 µs**
-  (`kParForMinWorkNs = 200,000 ns`)—subject to chunking-overhead limits (up to
+  (`kLoopChunkCost.split_min_ns = 200,000 ns`)—subject to chunking-overhead limits (up to
   32 chunks)—are outlined into `OP_PAR_FOR` chunks dispatched by `ParForTeam`
   (and still run serially at runtime when configured for 1 thread per chain).
   Fast `kForBlock` SIMD loops stay inline.
