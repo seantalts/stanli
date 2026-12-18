@@ -428,15 +428,5 @@
  "tuples/unpack_promote.stan": {
   "cause": "complex numbers are not supported yet (in variable z)",
   "status": "unsupported"
- },
- "warning/self-assign.stan": {
-  "cause": "stanli does not evaluate the index of an unset model-block int, int k = n[k] with k still INT_MIN, so it returns values where CmdStan throws the out-of-range index. Not a tuple issue: the same two lines without the tuple statements behave the same; the model was ledgered unsupported before tuples worked.",
-  "points": {
-   "0": "one_side_threw",
-   "1": "one_side_threw",
-   "2": "one_side_threw",
-   "3": "one_side_threw",
-   "4": "one_side_threw"
-  }
  }
 }
