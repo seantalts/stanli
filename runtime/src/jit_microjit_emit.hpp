@@ -607,6 +607,8 @@ class Emitter {
   // Copies values src -> dst (memcpy order), skipping identical slots.
   void copy_values(const ValueId* src, const ValueId* dst, size_t n);
   bool sequential_ok(const ValueId* src, const ValueId* dst, size_t n) const;
+  bool copy_values_parallel(const ValueId* src, const ValueId* dst,
+                            size_t n);
   bool arm_fails(RegionId r) const;
   bool arm_empty(RegionId r) const;
   bool cold_if_shape(const Op& op) const;

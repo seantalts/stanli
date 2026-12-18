@@ -1430,6 +1430,44 @@ bool Emitter::sequential_ok(const ValueId* src, const ValueId* dst,
   return true;
 }
 
+// Copies src to dst as one parallel assignment, such as a loop that yields
+// its carried values in another order. It reads every source before it
+// writes any destination, so it handles only values short enough to hold
+// in registers; it returns false for longer ones.
+bool Emitter::copy_values_parallel(const ValueId* src, const ValueId* dst,
+                                   size_t n) {
+  if (sequential_ok(src, dst, n)) {
+    copy_values(src, dst, n);
+    return true;
+  }
+  for (size_t k = 0; k < n; ++k)
+    if (L(dst[k]) > kMaxUnroll) return false;
+  struct Lane {
+    Value v, i;
+    bool exact = false;
+  };
+  std::vector<std::vector<Lane>> got(n);
+  for (size_t k = 0; k < n; ++k) {
+    const int64_t len = L(dst[k]);
+    got[k].resize((size_t)len);
+    for (int64_t j = 0; j < len; ++j) {
+      Lane& g = got[k][(size_t)j];
+      const auto it = env_.find(voff(src[k]) + j);
+      if (it != env_.end()) {
+        g.i = it->second.i;
+        g.exact = it->second.iexact;
+      }
+      g.v = get(src[k], j);
+    }
+  }
+  for (size_t k = 0; k < n; ++k)
+    for (int64_t j = 0; j < L(dst[k]); ++j) {
+      const Lane& g = got[k][(size_t)j];
+      put(dst[k], j, g.v, g.i, g.exact);
+    }
+  return true;
+}
+
 // An If whose one arm fails and whose other arm is empty: a test and a
 // branch to a cold block, which stores what memory needs, runs the arm
 // (which raises the error) and fails.
@@ -1589,6 +1627,7 @@ bool Emitter::lower_while(const Op& op, int depth) {
   const std::vector<int64_t> ints = int_keys(before.args.data(), nb);
   const mj::Block head = loop_head(keys, {Type::I64}, {ci(0)}, ints);
   const Value n = b().param(head, 0);
+  const Env at_head = env_;
   OpId y;
   emit_region(op.region_id(0), &y, depth + 1);
   if (!err_.empty()) return true;
@@ -1604,12 +1643,15 @@ bool Emitter::lower_while(const Op& op, int depth) {
   if (y.v != ya.v) return fail("while without a yield"), true;
   if (nb > 0) copy_values(ya_vals, before.args.data(), nb);
   {
-    // What the body defines and memory needs is stored on the back edge.
+    // What either region defines and memory needs is stored on the back
+    // edge: the next trip starts from the head, which holds only what it
+    // held on entry. (A push in the condition region leaves the tape top
+    // here.)
     std::unordered_set<int64_t> kk(keys.begin(), keys.end());
     for (auto& kv : env_)
       if (!kk.count(kv.first) && kv.second.dirty && needed(kv.second)) {
-        const auto h = at_cond.find(kv.first);
-        if (h == at_cond.end() || !(h->second.v == kv.second.v))
+        const auto h = at_head.find(kv.first);
+        if (h == at_head.end() || !(h->second.v == kv.second.v))
           store_key(kv.first, kv.second.v);
       }
   }
@@ -1680,9 +1722,8 @@ void Emitter::plain_loop(const Op& op, int depth, Value from, Value end) {
   if (n_carried > 0) {
     if (!y.valid()) return (void)fail("for without yield");
     const ValueId* ys = &m_.operands[m_.op(y).first_in];
-    if (!sequential_ok(ys, carried, n_carried))
+    if (!copy_values_parallel(ys, carried, n_carried))
       return (void)fail("parallel yield");
-    copy_values(ys, carried, n_carried);
   }
   {
     std::unordered_set<int64_t> kk(keys.begin(), keys.end());
@@ -1761,9 +1802,8 @@ void Emitter::unrolled_trips(const Op& op, int depth, int64_t first,
     if (n_carried > 0) {
       if (!y.valid()) return (void)fail("for without yield");
       const ValueId* ys = &m_.operands[m_.op(y).first_in];
-      if (!sequential_ok(ys, carried, n_carried))
+      if (!copy_values_parallel(ys, carried, n_carried))
         return (void)fail("parallel yield");
-      copy_values(ys, carried, n_carried);
     }
   }
 }
