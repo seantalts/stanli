@@ -12,8 +12,9 @@ Both work from C++, C, Python, R, and `stanli_run`. In Python and R each chain
 uses one thread by default (`threads_per_chain = 1`). In C and `stanli_run` the
 default is auto (`STANLI_THREADS_PER_CHAIN_AUTO`, `--threads-per-chain 0`),
 which gives a sampling chain spare cores only for long outlined loops; see
-[Spare cores on auto](#spare-cores-on-auto). The browser build always runs each
-chain on one thread.
+[Spare cores on auto](#spare-cores-on-auto). To use auto in Python, pass
+`threads_per_chain="auto"` (or 0). The browser build always runs each chain
+on one thread.
 
 ## Using it
 
@@ -38,7 +39,8 @@ fit$model$reduce_sum_fallbacks
 
 Each example runs at most 2 chains concurrently with 4 threads per chain (up to
 8 active threads). `threads_per_chain` includes the chain's own sampling thread
-and must be a positive integer, or 0 for auto in C and `stanli_run`.
+and must be a positive integer, or auto: 0 in C and `stanli_run`, `"auto"` or
+0 in Python. R does not take auto.
 
 In Python and R, set `threads_per_chain` when constructing `stanli.Model()` or
 `stanli_model()`; sampling, optimization, approximate methods, and direct
@@ -150,6 +152,18 @@ with `threads_per_chain = 1`.
 
 Set `threads_per_chain = 1` (or `STAN_NUM_THREADS`) to keep every chain on one
 thread, for example when several sampling processes share the machine.
+
+In Python:
+
+```python
+model = stanli.Model(stan_file="model.stan", data="data.json",
+                     threads_per_chain="auto")
+fit = model.sample(chains=4)
+model.threads_per_chain, fit.threads_per_chain   # ("auto", "auto")
+```
+
+`threads_per_chain=0` means the same. `continue_from` keeps auto without
+rebuilding the model.
 
 ## Determinism and thread-scoped messages
 

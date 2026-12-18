@@ -369,6 +369,10 @@ if(STANLI_ENABLE_JIT)
   message(STATUS "STANLI_ENABLE_JIT: ON")
 endif()
 
+# Which sources make up the runtime: cmake/StanliSources.cmake, which
+# tools/build_cran_tarball.py reads too.
+include(cmake/StanliSources.cmake)
+
 # The distributable shared library: C ABI + all kernels, TBB stubbed
 # (single-threaded until the payload ships real TBB).
 # SUNDIALS (CVODES) for the ODE integrators: the same translation units
@@ -390,9 +394,7 @@ list(FILTER SUNDIALS_SRC EXCLUDE REGEX "sundials_profiler\\.c$")
 list(FILTER SUNDIALS_SRC EXCLUDE REGEX "/f(nvector|sunmatrix|sunlinsol|sunnonlinsol)")
 # The serial vector again at fixed lengths 1 to 4, with SUNDIALS' own flags
 # (runtime/kernels/fixed_nvector_body.h).
-list(APPEND SUNDIALS_SRC
-  runtime/kernels/fixed_nvector_n1.c runtime/kernels/fixed_nvector_n2.c
-  runtime/kernels/fixed_nvector_n3.c runtime/kernels/fixed_nvector_n4.c)
+list(APPEND SUNDIALS_SRC ${STANLI_FIXED_NVECTOR_SOURCES})
 add_library(sundials STATIC ${SUNDIALS_SRC})
 target_include_directories(sundials PUBLIC ${_sundials}/include
                            PRIVATE ${_sundials}/src ${_sundials}/src/sundials)
@@ -427,73 +429,7 @@ endif()
 set_source_files_properties(runtime/src/build_id.cpp PROPERTIES
   COMPILE_DEFINITIONS STANLI_BUILD_SOURCE="${STANLI_BUILD_SOURCE}")
 
-# The dense-matrix kernels: matrix_fns.cpp registers them all, and the others
-# are its pieces (matrix_fns_impl.hpp, matrix_solve_impl.hpp). Most of them
-# compile in unity bundles (see "Unity bundles" below). Each bundle and each
-# single source must need no more than about 3 GB to compile under GCC -g -O2
-# (the CRAN flags).
-set(STANLI_MATRIX_KERNEL_SOURCES
-  runtime/kernels/unity_matrix_factor.cpp
-  runtime/kernels/matrix_mvn.cpp
-  runtime/kernels/unity_matrix_product.cpp
-  runtime/kernels/unity_matrix_gp.cpp
-  runtime/kernels/elementwise.cpp
-  runtime/kernels/unity_matrix_glm.cpp
-  runtime/kernels/matrix_wiener.cpp
-  runtime/kernels/unity_matrix_solve_a.cpp
-  runtime/kernels/unity_matrix_solve_b.cpp)
 
-# One runtime source inventory. The implementation is compiled once as a PIC
-# object library and reused by the shared library and the test/static library.
-# These targets intentionally keep separate link behavior; recompiling every
-# stan-math-heavy translation unit merely to change the final archive kind
-# used to make a clean native build do the expensive half of its work twice.
-#
-# Unity bundles: a runtime/{kernels,src}/unity_*.cpp file #includes several
-# sources that share most of their headers and template instantiations, so the
-# compiler parses and generates that code once. This shortens the serial GCC
-# -g -O2 build of the CRAN package. A bundle only groups sources that take the
-# same per-source compile options below (-falign-loops, -Oz,
-# -Werror=switch-enum). Its members must not define the same name in an
-# anonymous namespace: one member's overload could then take a call that
-# another member meant for its own. A member with a namespace-scope
-# using-directive goes last. stanlir_interp.cpp and stanlir_runner.cpp stay
-# single, because GCC's -Wsubobject-linkage warns about their classes outside
-# the main source file. stanlir_lower_mir.cpp and the pass sources
-# (unity_stanlir_passes.cpp) must not share a bundle: overloads in the first
-# would take calls in the second.
-# Some hot sources stay single because GCC inlines less inside a bundle, and
-# that made small models up to 9% slower on x86-64: stanlir_ad.cpp (Stan Math's
-# scalar functions in its derivative rules), stanlir_model_runner.cpp (the
-# Executor gradient path), fused_glm_gather.cpp and elementwise.cpp. So does
-# matrix_mvn.cpp: next to matrix_factor.cpp and matrix_fns.cpp, GCC 13 called
-# Eigen's LDLT::compute and DenseStorage::resize out of line from its
-# densities, and s2_cosy and ch15_m15_7 ran about 3% more instructions per
-# gradient (compiled alone it adds about 8 s to the serial GCC -g -O2 build).
-# Before adding a hot kernel to a bundle, compare instructions per gradient on
-# Linux GCC with perf stat.
-set(STANLI_RUNTIME_SOURCES
-  runtime/src/unity_registries.cpp
-  runtime/src/stanlir_model_runner.cpp
-  runtime/src/unity_mir.cpp
-  runtime/src/unity_runtime_misc.cpp
-  runtime/src/unity_services.cpp
-  runtime/kernels/unity_probability.cpp
-  runtime/kernels/unity_kernels_misc.cpp
-  runtime/kernels/fused_glm_gather.cpp
-  runtime/kernels/densities_cdf_a.cpp
-  ${STANLI_MATRIX_KERNEL_SOURCES}
-  runtime/kernels/unity_dlm_obs.cpp
-  runtime/kernels/unity_algebra.cpp
-  runtime/kernels/unity_library_matrix_exp.cpp
-  runtime/kernels/unity_library_ginv.cpp
-  runtime/kernels/unity_solvers.cpp
-  runtime/kernels/fixed_nvector.cpp
-  runtime/kernels/unity_constrain.cpp
-  runtime/src/unity_samplers.cpp
-  runtime/src/walnuts.cpp
-  runtime/src/pathfinder.cpp
-  runtime/src/laplace.cpp)
 # On Linux x86-64 GCC, align the loops of the elementwise and matrix kernels to
 # 32 bytes. Their hot loops are short (a copy, scale or add of 20 to 30 bytes in
 # add_diag and mul), and how fast they run depended on where the linker put
@@ -518,29 +454,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
                  APPEND PROPERTY COMPILE_OPTIONS -falign-loops=32)
   endif()
 endif()
-# StanLIR IR, passes, verifier, AD, interpreter, JIT runner and MIR lowering
-# live in their own object library so pure IR unit tests and StanLIR-only
-# rebuilds do not compile heavy Stan Math kernel translation units.
-set(STANLI_IR_SOURCES
-  runtime/src/unity_stanlir_build.cpp
-  runtime/src/unity_stanlir_core.cpp
-  runtime/src/unity_stanlir_run.cpp
-  runtime/src/stanlir_ad.cpp
-  runtime/src/unity_stanlir_passes.cpp
-  runtime/src/stanlir_interp.cpp
-  runtime/src/stanlir_runner.cpp
-  runtime/src/stanlir_builder.cpp
-  runtime/src/stanlir_stage.cpp
-  runtime/src/stanlir_jit_runner.cpp
-  runtime/src/stanlir_profile.cpp)
-# The JIT (runtime/src/jit_veclift.hpp): a StanLIR frontend in plain C++17
-# over libs/veclift. Natively (STANLI_ENABLE_JIT) it generates ARM64 or
-# x86-64 code; the Emscripten builds always have it, and there veclift
-# emits a WebAssembly module (SIMD128) that the browser compiles.
+# The JIT needs libs/veclift, which native builds have with
+# STANLI_ENABLE_JIT and the Emscripten builds always have.
 if(STANLI_ENABLE_JIT OR EMSCRIPTEN)
-  list(APPEND STANLI_IR_SOURCES runtime/src/jit_veclift.cpp
-       runtime/src/jit_veclift_ops.cpp runtime/src/jit_veclift_vec.cpp runtime/src/jit_veclift_block.cpp
-       runtime/src/jit_helpers.cpp)
+  list(APPEND STANLI_IR_SOURCES ${STANLI_JIT_SOURCES})
 endif()
 if(MSVC)
   set_source_files_properties(${STANLI_IR_SOURCES}
@@ -576,7 +493,7 @@ if(EMSCRIPTEN)
     APPEND PROPERTY COMPILE_OPTIONS -Oz)
 endif()
 if(NOT EMSCRIPTEN)
-  list(APPEND STANLI_RUNTIME_SOURCES runtime/src/bridgestan_abi.cpp)
+  list(APPEND STANLI_RUNTIME_SOURCES ${STANLI_BRIDGESTAN_SOURCES})
 endif()
 
 add_library(stanli_ir_objects OBJECT ${STANLI_IR_SOURCES})
@@ -617,6 +534,11 @@ if(NOT EMSCRIPTEN)
   target_link_libraries(stanli_ir PUBLIC Threads::Threads)
 endif()
 
+# One runtime source inventory. The implementation is compiled once as a PIC
+# object library and reused by the shared library and the test/static library.
+# These targets intentionally keep separate link behavior; recompiling every
+# stan-math-heavy translation unit merely to change the final archive kind
+# used to make a clean native build do the expensive half of its work twice.
 add_library(stanli_runtime_objects OBJECT ${STANLI_RUNTIME_SOURCES})
 target_include_directories(stanli_runtime_objects PRIVATE runtime/include)
 target_link_libraries(stanli_runtime_objects PRIVATE stanmath)
@@ -643,10 +565,32 @@ if(NOT EMSCRIPTEN)
 endif()
 
 if(NOT EMSCRIPTEN)
+# The C ABI sources on their own, for tools/check_no_stdio.sh, which checks
+# them without linking the library. stanli_shared compiles them itself:
+# the generators order a target's own sources and its object libraries
+# differently, and the link order sets where the library's code lies.
+# They compile with whatever stanli_shared compiles them with, including
+# the definitions and include directories that the embedded compiler adds,
+# so the check sees the same preprocessor branches that ship.
+add_library(stanli_capi_objects OBJECT EXCLUDE_FROM_ALL ${STANLI_CAPI_SOURCES})
+target_include_directories(stanli_capi_objects PRIVATE
+  $<TARGET_PROPERTY:stanli_shared,INCLUDE_DIRECTORIES>)
+target_compile_definitions(stanli_capi_objects PRIVATE
+  $<TARGET_PROPERTY:stanli_shared,COMPILE_DEFINITIONS>)
+target_compile_options(stanli_capi_objects PRIVATE
+  $<TARGET_PROPERTY:stanli_shared,COMPILE_OPTIONS>)
+set_target_properties(stanli_capi_objects PROPERTIES
+                      POSITION_INDEPENDENT_CODE ON)
+# The same libraries as stanli_shared, so that anything they build first
+# is built first here too.
+target_link_libraries(stanli_capi_objects PRIVATE stanmath sundials
+                      Threads::Threads)
+if(STANLI_ENABLE_JIT)
+  target_link_libraries(stanli_capi_objects PRIVATE veclift)
+endif()
+
 add_library(stanli_shared SHARED
-  runtime/src/capi.cpp
-  runtime/src/function.cpp
-  runtime/src/build_id.cpp
+  ${STANLI_CAPI_SOURCES}
   $<TARGET_OBJECTS:stanli_ir_objects>
   $<TARGET_OBJECTS:stanli_runtime_objects>
   $<TARGET_OBJECTS:stanli_tbb_stub>)
@@ -868,6 +812,9 @@ if(EMSCRIPTEN)
   # remembering this file; the R bridge resolves whatever subset it needs
   # (stanli_abi_version among it, which the hand-kept browser list missed).
   file(READ runtime/include/stanli/capi.h _capi_h)
+  # Configure again when capi.h changes, so the export list follows it.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+               runtime/include/stanli/capi.h)
   string(REGEX MATCHALL "(stanli|bs)_[a-zA-Z0-9_]+[ \t]*\\(" _capi_decls
          "${_capi_h}")
   set(_capi_names "")

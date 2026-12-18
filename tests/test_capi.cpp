@@ -1671,6 +1671,47 @@ void expect_scoped_message_queues() {
       stanli_message_queue_free(chain[i]);
     }
 
+    // The first 8 restore entries live inline and deeper ones spill to the
+    // heap. Nest to depths on both sides of that boundary, free one queue
+    // out of order from the middle of the stack (inside the inline part and,
+    // for the deep cases, while entries have spilled), then unwind: every
+    // pop must return the exact queue that was installed, skipping the freed
+    // one, and end back at base.
+    for (int depth : {7, 8, 9, 17}) {
+      std::vector<stanli_message_queue*> nest(depth, nullptr);
+      for (int i = 0; i < depth; ++i) {
+        nest[i] = stanli_message_queue_new();
+        stanli_message_queue* was = stanli_set_thread_message_queue(nest[i]);
+        expect_true("boundary nesting returned previous queue",
+                    was == (i > 0 ? nest[i - 1] : base));
+      }
+      const int gone = 3;
+      stanli_message_queue_free(nest[gone]);
+      nest[gone] = nullptr;
+      // The freed queue's slot is dropped: unwinding from the top restores
+      // each surviving queue, and the one below the freed queue restores
+      // past it.
+      for (int i = depth - 1; i >= 1; --i) {
+        if (i == gone) continue;
+        int below = i - 1;
+        if (below == gone) --below;
+        stanli_message_queue* target = below >= 0 ? nest[below] : base;
+        stanli_message_queue* popped = stanli_set_thread_message_queue(target);
+        expect_true("boundary unwind restored exact queue", popped == nest[i]);
+        stanli_message_queue_free(nest[i]);
+        nest[i] = nullptr;
+      }
+      stanli_message_queue* last = stanli_set_thread_message_queue(base);
+      expect_true("boundary unwind reached the bottom queue", last == nest[0]);
+      stanli_message_queue_free(nest[0]);
+      // A fresh queue installed now restores base: no stale entries remain.
+      stanli_message_queue* probe = stanli_message_queue_new();
+      stanli_set_thread_message_queue(probe);
+      stanli_message_queue_free(probe);
+      expect_true("boundary unwind left no stale entries",
+                  stanli_set_thread_message_queue(base) == base);
+    }
+
     // Temporarily uninstalling with nullptr then restoring B preserves A when B
     // is later freed while installed.
     stanli_message_queue* qa = stanli_message_queue_new();
@@ -2160,6 +2201,78 @@ void expect_diagnose_text() {
                                        10, &failed, &unavailable) == 0);
     expect_true("one draw per chain leaves checks unavailable",
                 unavailable > 0);
+  }
+
+  // stanli_diagnose_report gives the text and the counts from one call, and
+  // they agree with the two older entry points.
+  for (const double* stats : {static_cast<const double*>(st.data()),
+                              static_cast<const double*>(nullptr)}) {
+    const int64_t need_text =
+        stanli_diagnose_text(d.data(), C, N, 1, names, stats, 4, nullptr, 0);
+    std::vector<char> buf((size_t)need_text, 'z');
+    int failed = -1, unavailable = -1;
+    const int64_t need_report =
+        stanli_diagnose_report(d.data(), C, N, 1, names, stats, 4, &failed,
+                               &unavailable, buf.data(), buf.size());
+    expect_true("diagnose_report needs as many bytes as diagnose_text",
+                need_report == need_text);
+    expect_true("diagnose_report text equals diagnose_text",
+                std::string(buf.data()) == text(d.data(), names, stats, 4));
+    expect_true(
+        "diagnose_report counts equal diagnose_counts",
+        std::make_pair(failed, unavailable) == counts(d.data(), stats, 4));
+  }
+  {
+    // Every out-param may be null: the call still reports the full length.
+    const int64_t need_all = stanli_diagnose_report(
+        d.data(), C, N, 1, names, st.data(), 10, nullptr, nullptr, nullptr, 0);
+    expect_true(
+        "diagnose_report with no outputs reports the length",
+        need_all == (int64_t)text(d.data(), names, st.data(), 10).size() + 1);
+    // Counts only, with a zero-length buffer that must stay untouched.
+    int failed = -1, unavailable = -1;
+    char untouched = 'q';
+    expect_true(
+        "diagnose_report fills counts without a buffer",
+        stanli_diagnose_report(d.data(), C, N, 1, names, st.data(), 10, &failed,
+                               &unavailable, &untouched, 0) == need_all &&
+            untouched == 'q' &&
+            std::make_pair(failed, unavailable) ==
+                counts(d.data(), st.data(), 10));
+    // A short buffer is truncated and terminated; the counts are complete,
+    // and a retry with the returned size gets the whole text.
+    char short_buf[16];
+    failed = unavailable = -1;
+    const int64_t need_short =
+        stanli_diagnose_report(d.data(), C, N, 1, names, st.data(), 10, &failed,
+                               nullptr, short_buf, sizeof short_buf);
+    std::vector<char> full((size_t)need_short);
+    stanli_diagnose_report(d.data(), C, N, 1, names, st.data(), 10, nullptr,
+                           &unavailable, full.data(), full.size());
+    expect_true(
+        "diagnose_report truncates, then retries in full",
+        need_short == need_all && failed >= 0 && unavailable >= 0 &&
+            std::string(short_buf) ==
+                std::string(full.data()).substr(0, sizeof short_buf - 1) &&
+            std::string(full.data()).size() + 1 == (size_t)need_short);
+    // Bad arguments return 0 and write nothing.
+    failed = unavailable = 7;
+    char kept[4] = "abc";
+    expect_true(
+        "diagnose_report rejects null draws",
+        stanli_diagnose_report(nullptr, C, N, 1, names, st.data(), 10, &failed,
+                               &unavailable, kept, sizeof kept) == 0 &&
+            failed == 7 && unavailable == 7 && std::string(kept) == "abc");
+    expect_true(
+        "diagnose_report rejects negative shapes",
+        stanli_diagnose_report(d.data(), -1, N, 1, names, st.data(), 10,
+                               &failed, &unavailable, kept, sizeof kept) == 0 &&
+            failed == 7 && std::string(kept) == "abc");
+    expect_true("diagnose_counts still requires both out-params",
+                stanli_diagnose_counts(d.data(), C, N, 1, st.data(), 10,
+                                       &failed, nullptr) == 1 &&
+                    stanli_diagnose_counts(nullptr, C, N, 1, st.data(), 10,
+                                           &failed, &unavailable) == 1);
   }
 
   char small[8];

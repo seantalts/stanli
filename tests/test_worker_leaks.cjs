@@ -5,7 +5,12 @@
 // allocation is checked: a null malloc is out of memory and nothing is
 // written at address 0, a size past 32 bits never reaches malloc, and a
 // failed constrain call fails the run. A runtime that fails to load once is
-// loaded again by the next request that needs it.
+// loaded again by the next request that needs it. The diagnostics text and
+// counts come from one native call, NUTS passes no per-chain report buffer,
+// and the chain id of a request reaches every sampler. A worker keeps the
+// model of its last successful run for the next run that can use it, never
+// holds two models at once, and keeps none after a failed run, including
+// a run whose Stan code fails to compile.
 //
 //   node tests/test_worker_leaks.cjs js/worker.js
 "use strict";
@@ -26,8 +31,16 @@ function makeMockWasm(overrides = {}) {
   const liveModels = new Set();
   const liveFns = new Map();
   let nextModel = 100;
+  let modelsBuilt = 0;
+  // How many models a clean worker may still hold: the one it keeps for
+  // the next run.
+  let cachedModels = 0;
   let nextFn = 1;
   let constrainCalls = 0;
+  let diagnoseCalls = 0;
+  // The chain id each native entry point received, by entry point.
+  const chainIds = {};
+  const sawChain = (fn, id) => { (chainIds[fn] ||= []).push(id); };
   let lastModelOptsSeed = null;
   // Every size passed to malloc, and how many calls returned a block.
   const mallocSizes = [];
@@ -75,6 +88,7 @@ function makeMockWasm(overrides = {}) {
     ["stanli_sample_opts", "samples", 16, 4, 40],
     ["stanli_sample_opts", "inits", 20, 4, 40],
     ["stanli_sample_opts", "delta", 24, 8, 40],
+    ["stanli_sample_opts", "max_depth", 32, 4, 40],
     ["stanli_metric_opts", "adapt_engaged", 0, 4, 16],
   ];
   // Static layout table in low memory (not tracked in liveAllocs).
@@ -128,10 +142,14 @@ function makeMockWasm(overrides = {}) {
     _stanli_field_layouts: () => layoutTablePtr,
     _stanli_n_field_layouts: () => BigInt(layouts.length),
     _stanli_model_opts_init: (ptr) => {
-      new Uint32Array(buf, ptr, 7).fill(0);
+      new Uint32Array(buf, ptr, 6).fill(0);  // 24 bytes
     },
     _stanli_model_new_with_opts: (_mir, _data, optsPtr, errPtr, errLen) => {
       lastModelOptsSeed = new Uint32Array(buf, optsPtr, 1)[0];
+      // The worker frees the model it keeps before it builds another.
+      assert.equal(liveModels.size, 0, "a second model was built while " +
+                   "another was alive");
+      ++modelsBuilt;
       if (overrides.failModelNew) {
         writeCString(errPtr, "bad data json", errLen);
         return 0;
@@ -144,6 +162,7 @@ function makeMockWasm(overrides = {}) {
       assert(liveModels.has(id), "double/invalid model_free: " + id);
       liveModels.delete(id);
     },
+    _stanli_transformed_data_rng: () => overrides.tdRng ? 1 : 0,
     _stanli_warnings: () => {
       const ptr = 8;
       u8[ptr] = 0;
@@ -167,7 +186,9 @@ function makeMockWasm(overrides = {}) {
       f64[outPtr / 8 + 1] = f64[inPtr / 8 + 1] + 20;
       return 0;
     },
-    _stanli_wa_seed_chain: () => {},
+    _stanli_wa_seed_chain: (_m, _seed, chainId) => {
+      sawChain("wa_seed_chain", chainId);
+    },
     _stanli_wa_row: (_m, inPtr, outPtr) => {
       if (overrides.failWaRow) return -1;
       if (!inPtr || !outPtr) return 1;
@@ -175,8 +196,16 @@ function makeMockWasm(overrides = {}) {
       f64[outPtr / 8 + 1] = f64[inPtr / 8 + 1] + 200;
       return 0;
     },
-    _stanli_sample_walnuts_stream: (_m, _seed, warmup, samples, _me,
-                                    drawsPtr, cbPtr, _u, errPtr, errLen) => {
+    // As in capi.cpp: the worker asks for no stats and no init, and the
+    // start radius of NUTS.
+    _stanli_sample_walnuts_stats_init: (_m, _seed, chainId, warmup, samples,
+                                        _me, initRadius, initPtr, drawsPtr,
+                                        statsPtr, cbPtr, _u, errPtr,
+                                        errLen) => {
+      sawChain("walnuts", chainId);
+      assert.equal(initRadius, 2);
+      assert.equal(initPtr, 0);
+      assert.equal(statsPtr, 0);
       if (overrides.failWalnuts) {
         writeCString(errPtr, "walnuts failed", errLen);
         return -1;
@@ -194,8 +223,9 @@ function makeMockWasm(overrides = {}) {
     },
     // As in capi.cpp: null draws and summary are optional, so a null
     // buffer is skipped and the call still succeeds.
-    _stanli_run_pathfinder: (_m, _s, _cid, numDraws, drawsPtr, _lp, _lpa,
+    _stanli_run_pathfinder: (_m, _s, chainId, numDraws, drawsPtr, _lp, _lpa,
                              sumPtr, _cb, _u, errPtr, errLen) => {
+      sawChain("pathfinder", chainId);
       if (overrides.failPathfinder) {
         writeCString(errPtr, "pathfinder failed", errLen);
         return -1;
@@ -207,8 +237,9 @@ function makeMockWasm(overrides = {}) {
       if (sumPtr) f64.set([0.5, 3, -1, 2], sumPtr / 8);
       return 0;
     },
-    _stanli_pathfinder_inits: (_m, _s, _cid, _chains, _ni, _ne, _hs, _ir,
+    _stanli_pathfinder_inits: (_m, _s, chainId, _chains, _ni, _ne, _hs, _ir,
                                initPtr, _cb, _u, errPtr, errLen) => {
+      sawChain("pathfinder_inits", chainId);
       if (!initPtr) {
         writeCString(errPtr, "null inits buffer", errLen);
         return 1;
@@ -217,19 +248,30 @@ function makeMockWasm(overrides = {}) {
       f64[initPtr / 8 + 1] = -0.25;
       return 0;
     },
-    _stanli_sample_opts_init: (ptr) => { new Uint8Array(buf, ptr, 40).fill(0); },
+    _stanli_sample_opts_init: (ptr) => {
+      new Uint8Array(buf, ptr, 40).fill(0);
+      new Int32Array(buf, ptr + 32, 1)[0] = overrides.maxDepth ?? 10;
+    },
     _stanli_metric_opts_init: (ptr) => { new Uint8Array(buf, ptr, 16).fill(0); },
     // As in capi.cpp: null stats and values are optional, so a null buffer
     // is skipped and the call still succeeds.
     _stanli_sample_multi_metric: (_m, optsPtr, _metric, _refresh, _draws,
                                   statsPtr, valuesPtr, cbPtr, _u, _p, _pu,
                                   _i, reportsPtr, errPtr, errLen) => {
-      if (!optsPtr || !reportsPtr) {
+      // The worker reads no per-chain report, so it passes none rather
+      // than a buffer whose size it would have to know.
+      assert.equal(reportsPtr, 0, "stanli_sample_report buffer passed");
+      if (!optsPtr) {
         writeCString(errPtr, "null options", errLen);
+        return 1;
+      }
+      if (overrides.failNuts) {
+        writeCString(errPtr, "nuts failed", errLen);
         return 1;
       }
       const o = new Int32Array(buf, optsPtr, 5);
       const warmup = o[3], samples = o[4];
+      sawChain("nuts", o[2]);
       const cb = cbPtr ? liveFns.get(cbPtr) : null;
       const total = BigInt(warmup + samples);
       for (let i = 0; i < warmup; ++i)
@@ -245,34 +287,32 @@ function makeMockWasm(overrides = {}) {
       }
       return 0;
     },
-    // As in capi.cpp: null draws with a nonempty shape fail with 0; null
-    // output is allowed and only reports the size.
-    _stanli_diagnose_text: (drawsPtr, nChains, nDraws, nCols, _names,
-                            _stats, _maxDepth, outPtr, outLen) => {
+    // As in capi.cpp: null draws with a nonempty shape fail with 0 and
+    // write nothing; null counts and null output are allowed.
+    _stanli_diagnose_report: (drawsPtr, nChains, nDraws, nCols, _names,
+                              _stats, _maxDepth, failedPtr, unavailPtr,
+                              outPtr, outLen) => {
+      ++diagnoseCalls;
       if (nChains > 0n && nDraws > 0n && nCols > 0n && !drawsPtr) return 0n;
       const text = "diagnostics ok" + ".".repeat(overrides.diagLength || 0);
+      if (failedPtr) new Int32Array(buf, failedPtr, 1)[0] = 0;
+      if (unavailPtr) new Int32Array(buf, unavailPtr, 1)[0] = 2;
       if (outPtr && outLen > 0) writeCString(outPtr, text, outLen);
       return BigInt(Buffer.byteLength(text) + 1);
-    },
-    _stanli_diagnose_counts: (drawsPtr, nChains, nDraws, nCols, _stats,
-                              _maxDepth, failedPtr, unavailPtr) => {
-      if (!failedPtr || !unavailPtr) return 1;
-      if (nChains > 0n && nDraws > 0n && nCols > 0n && !drawsPtr) return 1;
-      new Int32Array(buf, failedPtr, 1)[0] = 0;
-      new Int32Array(buf, unavailPtr, 1)[0] = 2;
-      return 0;
     },
     _stanli_exact_lp: () => 1,
   };
 
   return {
     M,
-    assertClean: (label) => {
+    assertClean: (label, models = cachedModels) => {
       assert.equal(liveAllocs.size, 0, label + ": leaked mallocs: " + liveAllocs.size);
-      assert.equal(liveModels.size, 0, label + ": leaked models: " + liveModels.size);
+      assert.equal(liveModels.size, models, label + ": live models");
       assert.equal(liveFns.size, 0, label + ": leaked functions: " + liveFns.size);
     },
-    stats: () => ({ constrainCalls, lastModelOptsSeed, mallocSizes, mallocs }),
+    stats: () => ({ constrainCalls, diagnoseCalls, chainIds, modelsBuilt,
+                   lastModelOptsSeed, mallocSizes, mallocs }),
+    expectCached: (n) => { cachedModels = n; },
     sentinelIntact: () => f64[0] === SENTINEL,
   };
 }
@@ -294,7 +334,46 @@ async function runWorker(overrides, req) {
   await context.onmessage({ data: req });
   const finals = messages.filter((m) => m.done || m.error);
   assert.equal(finals.length, 1);
+  // A run that succeeds keeps its model for the next run; a failed one, and
+  // any other command, leaves none.
+  const isRun = !["preload", "compile", "diagnose"].includes(req.cmd);
+  mock.expectCached(isRun && finals[0].done ? 1 : 0);
   return { final: finals[0], messages, mock };
+}
+
+// A worker that takes several requests in turn. send(req) resolves with
+// the request's final message and every message that it posted.
+function openWorker(overrides) {
+  const mock = makeMockWasm(overrides);
+  const messages = [];
+  const context = vm.createContext({
+    performance, console, onmessage: null,
+    importScripts: (asset) => {
+      if (asset === "stanli.js") {
+        context.createStanli = () => Promise.resolve(mock.M);
+      } else if (asset === "stanli-compiler.js") {
+        // The code "bad" does not compile; any other compiles to its MIR.
+        context.stanli_compile = (_name, code) => code === "bad"
+            ? { errors: ["Syntax error"] }
+            : { result: "STANLI5:" + code, warnings: [] };
+      } else {
+        throw new Error("unexpected asset: " + asset);
+      }
+    },
+    postMessage: (msg) => messages.push(msg),
+  });
+  vm.runInContext(fs.readFileSync(workerPath, "utf8"), context);
+  return {
+    mock,
+    async send(req) {
+      const before = messages.length;
+      await context.onmessage({ data: req });
+      const mine = messages.slice(before);
+      const finals = mine.filter((m) => m.done || m.error);
+      assert.equal(finals.length, 1);
+      return { final: finals[0], messages: mine };
+    },
+  };
 }
 
 (async () => {
@@ -338,6 +417,22 @@ async function runWorker(overrides, req) {
     assert.match(final.error, /pathfinder failed/);
     mock.assertClean("failPathfinder");
   }
+
+  // 4b. A NUTS failure frees everything, live or not, with or without a
+  // Pathfinder start.
+  for (const live of [false, true])
+    for (const pathfinderInit of [null, { numIterations: 10, numElboDraws: 5,
+                                          historySize: 3, initRadius: 2 }]) {
+      const label = "failNuts" + (live ? " live" : "") +
+          (pathfinderInit ? " pathfinderInit" : "");
+      const { final, mock } = await runWorker({ failNuts: true }, {
+        mir: "STANLI5:dummy", dataJson: "{}", seed: 1, warmup: 2, samples: 3,
+        sampler: "nuts", live, pathfinderInit,
+      });
+      assert.match(String(final.error), /nuts failed/, label);
+      assert.ok(mock.sentinelIntact(), label);
+      mock.assertClean(label);
+    }
 
   // 5. write_array failure frees rowPtr, drawsPtr, model, errPtr.
   {
@@ -409,9 +504,15 @@ async function runWorker(overrides, req) {
       mock.assertClean(at);
     }
   }
-  {
-    const { final } = await runWorker({}, diagReq);
+  // The report and its counts come from one native call; only a report
+  // longer than the first 8192-byte buffer needs a second one.
+  for (const [diagLength, calls] of [[0, 1], [9000, 2]]) {
+    const { final, mock } = await runWorker({ diagLength }, diagReq);
+    assert.equal(final.done.failed, 0);
     assert.equal(final.done.unavailable, 2);
+    assert.equal(final.done.text, "diagnostics ok" + ".".repeat(diagLength));
+    assert.equal(mock.stats().diagnoseCalls, calls, "diagnose calls");
+    mock.assertClean("diagnose " + diagLength);
   }
 
   // 8. A size past 32 bits throws before malloc is called, since wasm32
@@ -532,9 +633,156 @@ async function runWorker(overrides, req) {
                                  sampler: "nuts" });
     assert.ok(sampled.done, label + ": " + JSON.stringify(sampled));
     assert.equal(loads, 2, label + ": loads");
-    mock.assertClean(label);
+    mock.assertClean(label, 1);  // the run's model stays for the next run
   }
   process.off("unhandledRejection", onUnhandled);
+
+  // 12. The chain id reaches every native entry point that takes one, and
+  // defaults to 1. maxDepth is the max_depth that NUTS ran with, read from
+  // the runtime's options, and null for WALNUTS and Pathfinder.
+  for (const chainId of [undefined, 0, 3, 2147483647]) {
+    const want = chainId ?? 1;
+    const at = (label) => label + ", chainId " + chainId;
+    const runs = [
+      ["nuts", {}, { sampler: "nuts", pathfinderInit: pfInit },
+       ["pathfinder_inits", "nuts"]],
+      ["walnuts", { useWa: true }, { sampler: "walnuts", live: true },
+       ["walnuts", "wa_seed_chain"]],
+      ["pathfinder", { useWa: true }, { sampler: "pathfinder" },
+       ["pathfinder", "wa_seed_chain"]],
+    ];
+    for (const [label, overrides, req, fns] of runs) {
+      const { final, mock } = await runWorker(overrides, {
+        ...run, warmup: 2, samples: 3, chainId, ...req,
+      });
+      assert.ok(final.done, at(label) + ": " + JSON.stringify(final));
+      const seen = mock.stats().chainIds;
+      assert.deepEqual(Object.keys(seen).sort(), [...fns].sort(), at(label));
+      for (const fn of fns) assert.deepEqual(seen[fn], [want], at(label + " " + fn));
+      assert.equal(final.done.maxDepth, label === "nuts" ? 10 : null,
+                   at(label));
+      mock.assertClean(at(label));
+    }
+  }
+  {
+    const { final } = await runWorker({ maxDepth: 7 }, {
+      ...run, warmup: 2, samples: 3, sampler: "nuts",
+    });
+    assert.equal(final.done.maxDepth, 7, "maxDepth comes from the options");
+  }
+
+  // 13. A worker keeps the model of its last run for the next run with the
+  // same MIR and data. The seed matters only when transformed data draws
+  // from an RNG. The kept model is freed before another is built (the mock
+  // fails if two are alive at once), and a failed run leaves none.
+  {
+    const base = { mir: "STANLI5:dummy", dataJson: "{}", seed: 1, warmup: 2,
+                   samples: 3 };
+    // Every sampler reuses the model, whatever its seed and chain id.
+    {
+      const w = openWorker({ useWa: true });
+      const reqs = [
+        { ...base, sampler: "nuts" },
+        { ...base, sampler: "walnuts", seed: 2, chainId: 3 },
+        { ...base, sampler: "pathfinder", seed: 3 },
+        { ...base, sampler: "nuts", seed: 4, live: true },
+      ];
+      for (const [k, req] of reqs.entries()) {
+        const { final, messages } = await w.send(req);
+        assert.ok(final.done, "reuse " + k + ": " + JSON.stringify(final));
+        const fresh = await runWorker({ useWa: true }, req);
+        assert.deepEqual(new Float64Array(final.done.columns),
+                         new Float64Array(fresh.final.done.columns),
+                         "reuse " + k + " matches a fresh worker");
+        const lowering = messages.some((m) => /lowering/.test(m.status));
+        assert.equal(lowering, k === 0, "reuse " + k + " lowers");
+        if (k > 0) assert.equal(final.done.ms.lower, 0, "reuse " + k);
+        assert.equal(final.done.tdRng, false);
+      }
+      assert.equal(w.mock.stats().modelsBuilt, 1);
+      assert.equal(w.mock.stats().lastModelOptsSeed, 1);
+      assert.deepEqual(w.mock.stats().chainIds.wa_seed_chain, [3, 1]);
+      w.mock.assertClean("reuse", 1);
+    }
+    // With transformed data RNG, another seed builds another model; another
+    // chain id with the same seed does not.
+    {
+      const w = openWorker({ tdRng: true });
+      for (const [seed, chainId, built] of [[1, 1, 1], [1, 2, 1], [2, 1, 2],
+                                            [2, 4, 2], [1, 1, 3]]) {
+        const { final } = await w.send({ ...base, sampler: "nuts", seed,
+                                         chainId });
+        assert.ok(final.done);
+        assert.equal(final.done.tdRng, true);
+        assert.equal(w.mock.stats().modelsBuilt, built, `seed ${seed}`);
+        assert.equal(w.mock.stats().lastModelOptsSeed, seed);
+        w.mock.assertClean("tdRng seed " + seed, 1);
+      }
+    }
+    // Other data or other MIR builds another model.
+    {
+      const w = openWorker({});
+      await w.send({ ...base, sampler: "nuts" });
+      await w.send({ ...base, sampler: "nuts", dataJson: '{"N": 1}' });
+      assert.equal(w.mock.stats().modelsBuilt, 2);
+      await w.send({ ...base, sampler: "nuts", dataJson: '{"N": 1}',
+                     mir: "STANLI5:other" });
+      assert.equal(w.mock.stats().modelsBuilt, 3);
+      // A request without data has the data "{}".
+      await w.send({ ...base, sampler: "nuts", dataJson: undefined,
+                     mir: "STANLI5:other" });
+      await w.send({ ...base, sampler: "nuts", mir: "STANLI5:other" });
+      assert.equal(w.mock.stats().modelsBuilt, 4);
+      w.mock.assertClean("other data", 1);
+    }
+    // A failed run on a kept model frees it; the next run builds again.
+    // So does a failed build after a kept model, and a run that fails
+    // its checks. Diagnosis does not touch the kept model.
+    for (const fail of ["failNuts", "failWalnuts", "failPathfinder",
+                        "failWaRow", "failModelNew", "negative"]) {
+      const overrides = { useWa: fail === "failWaRow" };
+      const w = openWorker(overrides);
+      assert.ok((await w.send({ ...base, sampler: "nuts" })).final.done);
+      assert.ok((await w.send(diagReq)).final.done);
+      w.mock.assertClean(fail + ", kept", 1);
+      if (fail !== "negative") overrides[fail] = true;
+      const sampler = { failWalnuts: "walnuts", failPathfinder: "pathfinder",
+                        failWaRow: "walnuts" }[fail] || "nuts";
+      const req = { ...base, sampler,
+                    samples: fail === "negative" ? -1 : 3,
+                    dataJson: fail === "failModelNew" ? '{"N": 2}' : "{}" };
+      const { final } = await w.send(req);
+      assert.ok(final.error, fail + ": " + JSON.stringify(final));
+      w.mock.assertClean(fail, 0);
+      overrides[fail] = false;
+      assert.ok((await w.send({ ...base, sampler: "nuts" })).final.done);
+      // The failed build counts as an attempt.
+      assert.equal(w.mock.stats().modelsBuilt,
+                   fail === "failModelNew" ? 3 : 2, fail);
+      w.mock.assertClean(fail + ", rebuilt", 1);
+    }
+  }
+
+  // 14. A run whose Stan code fails to compile frees the kept model too,
+  // since the page forgets the worker's model on any error reply. The next
+  // run builds its model again.
+  {
+    const base = { dataJson: "{}", seed: 1, warmup: 2, samples: 3,
+                   sampler: "nuts" };
+    const w = openWorker({});
+    assert.ok((await w.send({ ...base, code: "model {}" })).final.done);
+    w.mock.assertClean("compile failure, kept", 1);
+    const { final } = await w.send({ ...base, code: "bad" });
+    assert.match(String(final.error), /Syntax error/);
+    w.mock.assertClean("compile failure", 0);
+    const { final: again, messages } = await w.send({ ...base,
+                                                      code: "model {}" });
+    assert.ok(again.done, JSON.stringify(again));
+    assert.ok(messages.some((m) => /lowering/.test(m.status)),
+              "the run after a compile failure builds its model again");
+    assert.equal(w.mock.stats().modelsBuilt, 2);
+    w.mock.assertClean("compile failure, rebuilt", 1);
+  }
 
   console.log("test_worker_leaks OK");
 })().catch((err) => {

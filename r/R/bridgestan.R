@@ -217,22 +217,19 @@ nutpie_fit_from <- function(raw, model, seed, adaptation, save_warmup) {
   step_size <- if (is.null(diag$step_size_bar))
     colMeans(post_matrix("step_size")) else post("step_size_bar")[nsample, , 1L]
 
-  structure(list(
+  new_stanli_fit(
     draws = draws, sampler = sampler, unconstrained = unconstrained,
-    columns = columns,
-    max_depth = as.integer(nutpie_config_number(config, "maxdepth", 10)),
-    seed = seed, model = model,
+    columns = columns, model = model, seed = seed,
     report = list(
       warmup_seconds = rep(NA_real_, nchain),
       sampling_seconds = rep(as.numeric(attr(raw, "sampling_time")), nchain),
       n_divergent = colSums(post_matrix("diverging")),
       n_max_treedepth = colSums(post_matrix("maxdepth_reached"))),
-    warmup_draws = as.integer(nwarm), warmup = as.integer(attr(raw, "num_warmup")),
-    thin = 1L, samples = as.integer(nsample), save_warmup = save_warmup,
-    chains = as.integer(nchain),
+    warmup = attr(raw, "num_warmup"), samples = nsample, thin = 1L,
+    chains = nchain, sampler_backend = "nutpie",
+    save_warmup = save_warmup, warmup_draws = nwarm,
+    max_depth = as.integer(nutpie_config_number(config, "maxdepth", 10)),
     delta = nutpie_config_number(config, "target_accept", 0.8),
     metric = NULL, step_size = as.numeric(step_size), inv_metric = NULL,
-    adapt_engaged = TRUE, chain_id = 1L, sampler_backend = "nutpie",
-    adaptation = adaptation),
-    class = "stanli_fit")
+    adapt_engaged = TRUE, adaptation = adaptation)
 }

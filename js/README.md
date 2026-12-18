@@ -61,15 +61,26 @@ core up to a maximum of eight, so independent calls run at the same time.
 `configure({maxWorkers})` changes that limit. `compile()` and
 `sample({code})` go to a worker that already has the compiler when one is
 idle, and chains that get `mir` run on the other workers first. To run several chains, compile once and pass
-`mir` to each call:
+`mir` to each call. Give every chain the same `seed` and its own `chainId`
+(1, 2, ...), as CmdStan, Python and R do:
 
 ```js
 import { compile, diagnose, sample } from "@seantalts/stanli";
 const { mir } = await compile({ code });
-const fits = await Promise.all([1, 2, 3, 4].map((seed) =>
-  sample({ mir, data, seed })));
+const fits = await Promise.all([1, 2, 3, 4].map((chainId) =>
+  sample({ mir, data, seed: 1, chainId })));
 console.log(await diagnose(fits));
 ```
+
+Each chain then draws from its own random stream, while transformed data
+that uses an RNG is drawn once from `seed`, so every chain sees the same
+data. `chainId` defaults to 1 and must be an integer from 0 to 2147483647.
+
+A worker keeps the model of its last run. A later `sample()` with the same
+`mir` (or `code`) and data goes to that worker when it is idle and skips
+building the model again; its `ms.lower` is 0. A model whose transformed
+data draws from an RNG is reused only for the same `seed`. `dispose()` frees
+the kept models along with the workers.
 
 `diagnose()` returns the same text report as the R and Python packages. The
 report covers divergences, maximum-treedepth saturation, E-BFMI,
@@ -78,7 +89,8 @@ array of chains from the same model and settings.
 
 `fit.samplerStats` holds seven doubles per post-warmup draw, in order:
 `lp__`, `accept_stat__`, `stepsize__`, `treedepth__`, `n_leapfrog__`,
-`divergent__`, `energy__`. `fit.maxDepth` is the treedepth limit (10).
+`divergent__`, `energy__`. `fit.maxDepth` is the treedepth limit that the run
+used (10).
 
 ## Other algorithms
 
@@ -92,11 +104,13 @@ ignores `warmup` and `delta` and treats `samples` as its number of draws. It
 returns a `fit.pathfinder` block with the path, the selected iteration, its
 ELBO, and the k-hat of the importance weights.
 
-WALNUTS and Pathfinder return `null` for `samplerStats`, and `diagnose()`
-does not accept them.
+WALNUTS and Pathfinder return `null` for `samplerStats` and `maxDepth`, and
+`diagnose()` does not accept them. Both take `seed` and `chainId` as NUTS
+does. Pathfinder and a NUTS chain with the same `seed` and `chainId` start
+from the same point.
 
-NUTS can also start from single-path Pathfinder. The seed controls both
-stages, and `{}` uses the defaults:
+NUTS can also start from single-path Pathfinder. The seed and chain id
+control both stages, and `{}` uses the defaults:
 
 ```js
 const fit = await sample({

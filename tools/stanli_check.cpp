@@ -498,10 +498,8 @@ int main(int argc, char** argv) {
           const auto t2 = Clock::now();
           // The interpreter oracle runs no generated quantities.
           std::fprintf(stderr, "write_array: not interpreted\n");
-          std::fprintf(stderr,
-                       "INTERP_TIME point %d lp_ms %.3f grad_ms %.3f "
-                       "wa_ms %.3f\n",
-                       v, ms(t1, lp_end), ms(lp_end, t2), ms(t2, Clock::now()));
+          std::fprintf(stderr, "INTERP_TIME point %d lp_ms %.3f grad_ms %.3f\n",
+                       v, ms(t1, lp_end), ms(lp_end, t2));
           std::printf("OK");
           print_real(r.lp);
           for (double g : r.grad) print_real(g);

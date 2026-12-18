@@ -601,7 +601,7 @@ class CheckModelPointsTest(unittest.TestCase):
 
     # What stanli_check reports for a model whose generated quantities
     # call a function that only the interpreter knows, and it throws.
-    WA_GAP = (compiled(["generated quantities (unsupported f)"], "interpreted",
+    WA_GAP = (compiled(["generated quantities (unsupported f)"], "graph",
                        "generated quantities (unsupported f)")
               + 'if [ -n "$wa" ]; then echo "WANAMES FAIL unsupported f"; '
                 'echo "WAVALS FAIL"; fi\n')
@@ -624,7 +624,7 @@ class CheckModelPointsTest(unittest.TestCase):
             # of the gap.
             other = compiled(["generated quantities (unsupported f)",
                               "the ODE right-hand side g (unsupported h)"],
-                             "interpreted", "generated quantities (unsupported f)")
+                             "graph", "generated quantities (unsupported f)")
             body = (other + 'if [ -n "$wa" ]; then echo "WANAMES FAIL x"; '
                     'echo "WAVALS FAIL"; fi\necho "OK -3.5 1 -2"')
             self.assertEqual(self.run_check(body, wa=False)[1], "INTERPRETER")
@@ -1875,8 +1875,11 @@ class CorpusOptionsTest(unittest.TestCase):
                                         interpreted=True)[1], "INTERPRETER")
         self.assertEqual(self.run_check(self.row("1 2", interp), wa=False,
                                         interpreted=True)[1], "OK")
-        wa_interpreted = compiled(section="interpreted")
-        self.assertEqual(self.run_check(self.row("1 2", wa_interpreted),
+        # A write_array fallback counts too, unless a write_array gap
+        # excuses it.
+        wa_fallback = compiled(["generated quantities (unsupported f)"],
+                               truncated="generated quantities (unsupported f)")
+        self.assertEqual(self.run_check(self.row("1 2", wa_fallback),
                                         wa=False)[1], "INTERPRETER")
         note = 'echo "write_array interpreted" >&2\n'
         self.assertEqual(self.run_check(self.row("1 2", note), wa=False)[1],
@@ -1992,8 +1995,6 @@ class WriteArrayCoverageTest(unittest.TestCase):
         self.assertEqual(self.coverage("none")[:2], ("NO_GQ_SECTION", ""))
         self.assertEqual(self.coverage("graph", wa=done),
                          ("COMPLETE", "2 vars, 1/3 nonfinite", None))
-        self.assertEqual(self.coverage("interpreted", "f", done)[:2],
-                         ("COMPLETE", "2 vars (interpreted), 1/3 nonfinite"))
         self.assertEqual(self.coverage("graph", "unsupported function f",
                                        done),
                          ("TRUNCATED", "unsupported function f, 1/3 nonfinite",

@@ -42,20 +42,8 @@
 as_rfit <- function(x) {
   if (inherits(x, "stanli_rfit")) return(x)
   if (!inherits(x, "stanli_fit")) stop("x must be a stanli_fit", call. = FALSE)
-  if (is.null(x$warmup_draws))
-    stop("fit lacks warmup metadata; sample with the current Stanli version",
-         call. = FALSE)
-  d <- dim(x$draws)
-  ds <- dim(x$sampler)
-  warmup <- x$warmup_draws
-  if (length(d) != 3L || length(ds) != 3L || !identical(d[1:2], ds[1:2]) ||
-      (length(x$columns) > 0L && !identical(dimnames(x$draws)[[3L]], x$columns)) ||
-      !"lp__" %in% dimnames(x$sampler)[[3L]] ||
-      length(warmup) != 1L || !is.numeric(warmup) || !is.finite(warmup) ||
-      warmup < 0 || warmup != floor(warmup) || warmup >= d[1L])
-    stop("fit arrays and warmup metadata do not agree", call. = FALSE)
+  validate_stanli_fit(x, "warmup")
   n <- length(post_warmup_rows(x))
-  if (n < 1L) stop("fit has no post-warmup draws", call. = FALSE)
   x$rfit_permutation <- fit_permutations(x$seed, dim(x$draws)[2L], n)
   class(x) <- c("stanli_rfit", class(x))
   x
@@ -190,8 +178,7 @@ get_sampler_params <- function(object, inc_warmup = TRUE) {
   check_flag(inc_warmup, "inc_warmup")
   require_nuts_fit(object, "get_sampler_params()")
   rows <- post_warmup_rows(object, inc_warmup)
-  pars <- c("accept_stat__", "treedepth__", "stepsize__", "divergent__",
-            "n_leapfrog__", "energy__")
+  pars <- nuts_diagnostics
   lapply(seq_len(dim(object$sampler)[2L]), function(chain) {
     matrix(object$sampler[rows, chain, pars, drop = FALSE], nrow = length(rows),
            dimnames = list(NULL, pars))

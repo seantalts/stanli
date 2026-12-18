@@ -44,8 +44,10 @@ Neither cmdstanr nor rstan is needed. The original fit is unchanged.
   CmdStanR's CSV order may differ.
 * `$metadata()` includes iteration counts **before** thinning, `thin`,
   `save_warmup`, variable names, chain IDs, and sampler settings, including
-  `metric`, `step_size_adaptation` (the step size each chain holds after
-  warmup, `NA` when unavailable) and `adapt_engaged` (1 or 0).
+  `metric` (`NA` for a fit from [sample_nutpie()] or [sample_walnuts()],
+  whose samplers do not adapt a Stan metric), `step_size_adaptation` (the
+  step size each chain holds after warmup, `NA` when unavailable) and
+  `adapt_engaged` (1 or 0).
 * `$inv_metric(matrix = TRUE)` returns the inverse metric each chain holds
   after warmup, as a list named by chain id. A `diag_e` metric is a diagonal
   matrix when `matrix = TRUE` and a vector otherwise; a `dense_e` metric is

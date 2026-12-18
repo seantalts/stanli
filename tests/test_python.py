@@ -10,6 +10,7 @@ import ctypes
 import concurrent.futures
 import contextlib
 import copy
+import inspect
 import io
 import math
 import os
@@ -2999,7 +3000,7 @@ def test_reduce_sum_threads_per_chain():
     args = dict(chains=2, warmup=25, samples=10, refresh=0, seed=123,
                 max_depth=6)
     serial = m.sample(**args)
-    for invalid in (0, -1, 1.5, True, "2", 2**40):
+    for invalid in (-1, 1.5, True, "2", "Auto", 2**40):
         try:
             m.sample(**args, threads_per_chain=invalid)
         except (ValueError, TypeError, OverflowError) as e:
@@ -5151,6 +5152,708 @@ def test_sample_raises_a_callback_error_before_a_chain_failure():
     assert not model._in_native_call
     lp, _ = model.log_prob_grad(np.array([0.0]))
     assert np.isfinite(lp)
+
+
+# ---------------------------------------------------------------------------
+# Output schema: read once per native handle, handed out as fresh objects.
+
+
+def _count_output_scans(model):
+    """Patch model._column_shapes to count scans of the output columns."""
+    calls = []
+    real = stanli.Model._column_shapes
+
+    def counting(self, which):
+        if which == stanli._OUTPUT_COLUMNS:
+            calls.append(self._m)
+        return real(self, which)
+
+    return calls, mock.patch.object(stanli.Model, "_column_shapes", counting)
+
+
+def test_output_schema_is_scanned_once_per_handle():
+    model, _, _ = _conjugate_normal_model()
+    calls, patch = _count_output_scans(model)
+    with patch:
+        names = model._column_names()
+        model.optimize(seed=1)
+        model.sample(chains=1, seed=1, warmup=20, samples=5, refresh=0)
+        model.sample(fixed_param=True, chains=1, seed=1, samples=3,
+                     refresh=0)
+        model.fixed_param(chains=1, seed=1, samples=3)
+        model.laplace(seed=1, draws=5)
+        model.pathfinder(seed=1, draws=5)
+        model.variational(seed=1, draws=5, iter=200)
+        assert model._column_names() == names
+    assert calls == [model._m], calls
+
+
+def test_output_schema_is_read_again_after_a_rebuild():
+    # A rebuild under the run seed can change the columns, so the cache
+    # must follow the handle.
+    src = ("transformed data { int k = 1 + poisson_rng(2.0); }\n"
+           "parameters { vector[k] mu; }\nmodel { mu ~ normal(0, 1); }\n")
+    first = stanli.Model(stan_code=src, seed=1)
+    other = next(s for s in range(2, 64)
+                 if stanli.Model(stan_code=src, seed=s).n_unconstrained
+                 != first.n_unconstrained)
+    before = first._column_names()
+    old_handle = first._m
+    calls, patch = _count_output_scans(first)
+    with patch:
+        fit = first.sample(chains=1, seed=other, warmup=10, samples=5,
+                           refresh=0)
+        again = first.sample(chains=1, seed=other, warmup=10, samples=5,
+                             refresh=0)
+    assert first._m != old_handle
+    assert calls == [first._m], calls
+    fresh = stanli.Model(stan_code=src, seed=other)
+    assert fit.names == again.names == fresh._column_names() != before
+    assert list(fit.variables) == ["mu"]
+    assert fit.variables["mu"] == (fresh.n_unconstrained,)
+
+
+def test_interrupted_rebuild_does_not_keep_the_old_output_schema():
+    # Ctrl-C while _adopt reads the new handle's metadata must not leave
+    # the old handle's output columns cached for the new handle.
+    src = ("transformed data { int k = 1 + poisson_rng(2.0); }\n"
+           "parameters { vector[k] mu; }\nmodel { mu ~ normal(0, 1); }\n")
+    first = stanli.Model(stan_code=src, seed=1)
+    other = next(s for s in range(2, 64)
+                 if stanli.Model(stan_code=src, seed=s).n_unconstrained
+                 != first.n_unconstrained)
+    before = first._column_names()  # Cache the seed-1 columns.
+    old_handle = first._m
+    with mock.patch.object(stanli, "_variable_columns",
+                           side_effect=KeyboardInterrupt):
+        try:
+            first.sample(chains=1, seed=other, warmup=10, samples=5,
+                         refresh=0)
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("the rebuild was not interrupted")
+    assert first._m != old_handle and not first._in_native_call
+    fresh = stanli.Model(stan_code=src, seed=other)
+    assert first._column_names() == fresh._column_names() != before
+    fit = first.sample(chains=1, seed=other, warmup=10, samples=5, refresh=0)
+    assert fit.names == fresh._column_names()
+    assert fit.variables["mu"] == (fresh.n_unconstrained,)
+
+
+def test_interrupt_inside_native_call_guard_entry_leaves_model_usable():
+    # An interrupt after __enter__ marks the Model busy but before it
+    # returns skips __exit__, so __enter__ must clear the mark itself.
+    m = stanli.Model(stan_code=PRINTING)
+    q = np.array([0.25])
+    want = m.log_prob_grad(q)
+    enter = stanli._NativeCallGuard.__enter__.__code__
+    lines, start = inspect.getsourcelines(stanli._NativeCallGuard.__enter__)
+    target = start + next(i for i, line in enumerate(lines)
+                          if line.strip() == "return self")
+
+    def tracer(frame, event, _arg):
+        if frame.f_code is not enter:
+            return None
+        def local(frame, event, _arg):
+            if event == "line" and frame.f_lineno == target:
+                raise KeyboardInterrupt
+            return local
+        return local
+
+    sys.settrace(tracer)
+    try:
+        m.log_prob_grad(q)
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("the guard's entry was not interrupted")
+    finally:
+        sys.settrace(None)
+    assert not m._in_native_call
+    lp, grad = m.log_prob_grad(q)
+    assert lp == want[0] and np.array_equal(grad, want[1])
+
+
+def test_output_schema_cache_cannot_be_changed_through_results():
+    model, _, _ = _conjugate_normal_model()
+    names, variables = model._output_schema()
+    want_names = list(names)
+    want_vars = {k: (dims, np.array(idx, copy=True))
+                 for k, (dims, idx) in variables.items()}
+    # Change everything a caller can reach.
+    names.append("bogus")
+    variables["bogus"] = ((), np.array(0))
+    variables["mu"][1][...] = 99
+    fit = model.fixed_param(chains=1, seed=1, samples=2)
+    fit.names.append("also bogus")
+    fit._variables.pop("mu")
+    opt = model.optimize(seed=1)
+    opt._variables["mu"][1][...] = 77
+    got_names, got_vars = model._output_schema()
+    assert got_names == want_names and model._column_names() == want_names
+    assert got_names is not names and got_vars is not variables
+    assert set(got_vars) == set(want_vars)
+    for k, (dims, idx) in want_vars.items():
+        assert got_vars[k][0] == dims
+        np.testing.assert_array_equal(got_vars[k][1], idx)
+    # The cache holds only tuples.
+    shapes, cached_names = model._output_columns
+    assert isinstance(shapes, tuple) and isinstance(cached_names, tuple)
+    assert all(isinstance(s, tuple) and isinstance(s[1], tuple)
+               for s in shapes)
+
+
+def test_output_schema_of_a_closed_model_raises():
+    model, _, _ = _conjugate_normal_model()
+    model._column_names()  # cached
+    model.close()
+    try:
+        model._column_names()
+    except RuntimeError as exc:
+        assert "no longer valid" in str(exc)
+    else:
+        raise AssertionError("a closed model returned its cached columns")
+
+
+# ---------------------------------------------------------------------------
+# Shared inference plumbing in Model.
+
+
+def test_service_fits_share_one_shape():
+    model, _, _ = _conjugate_normal_model()
+    fits = {
+        "fixed_param": model.fixed_param(chains=3, seed=1, samples=4, thin=2),
+        "laplace": model.laplace(seed=1, draws=5),
+        "pathfinder": model.pathfinder(seed=1, draws=5),
+        "meanfield": model.variational(seed=1, draws=5, iter=200),
+    }
+    for algorithm, fit in fits.items():
+        assert fit.algorithm == algorithm
+        assert fit.metric is None and fit.delta is None and fit.max_depth == 0
+        assert fit.threads_per_chain == model.threads_per_chain
+        assert fit.names == model._column_names()
+        assert fit.warmup_seconds.dtype == np.float64
+        assert fit.sampling_seconds.dtype == np.float64
+        assert fit.warmup_seconds.shape == (fit.n_chains,)
+        assert fit.sampling_seconds.shape == (fit.n_chains,)
+        assert np.all(fit.warmup_seconds == 0)
+        assert np.all(fit.sampling_seconds >= 0)
+    assert fits["fixed_param"].thin == 2 and fits["laplace"].thin == 1
+    assert fits["laplace"].mode is not None and fits["laplace"].mean is None
+    assert fits["meanfield"].mean is not None
+    assert fits["pathfinder"].mode is None and fits["pathfinder"].mean is None
+
+
+def test_refresh_is_validated_the_same_way_everywhere():
+    model, _, _ = _conjugate_normal_model()
+    calls = {
+        "sample": lambda r: model.sample(chains=1, warmup=10, samples=5,
+                                         seed=1, refresh=r),
+        "fixed_param": lambda r: model.fixed_param(chains=1, samples=2,
+                                                   seed=1, refresh=r),
+        "sample(fixed_param=True)": lambda r: model.sample(
+            fixed_param=True, chains=1, samples=2, seed=1, refresh=r),
+        "laplace": lambda r: model.laplace(seed=1, draws=5, refresh=r),
+        "pathfinder": lambda r: model.pathfinder(seed=1, draws=5, refresh=r),
+        "variational": lambda r: model.variational(seed=1, draws=5,
+                                                   iter=200, refresh=r),
+    }
+    for where, call in calls.items():
+        for bad, kind, text in ((-1, ValueError, "refresh must be nonnegative"),
+                                (True, TypeError,
+                                 "refresh must be a nonnegative integer"),
+                                (1.5, TypeError,
+                                 "refresh must be a nonnegative integer"),
+                                (2**40, OverflowError,
+                                 "refresh does not fit in a C int")):
+            try:
+                call(bad)
+            except kind as exc:
+                assert str(exc) == text, (where, bad, exc)
+            else:
+                raise AssertionError(f"{where} accepted refresh={bad!r}")
+
+
+def test_sample_fixed_param_refuses_every_nuts_only_setting():
+    # The settings that fixed_param=True refuses are compared with
+    # Model.sample's own defaults, so changing a default cannot leave this
+    # check behind.
+    defaults = {name: p.default for name, p in
+                inspect.signature(stanli.Model.sample).parameters.items()}
+    assert stanli._SAMPLE_DEFAULTS == defaults
+    for name in stanli._NUTS_ONLY:
+        assert name in defaults, name
+    gq = stanli.Model(
+        stan_code="generated quantities { real y = normal_rng(0, 1); }")
+    for name, value in (("warmup", 10), ("delta", 0.9), ("max_depth", 5),
+                        ("metric", "unit_e"), ("inv_metric", np.ones(0)),
+                        ("step_size", 0.5), ("adapt_engaged", False),
+                        ("adapt_engaged", True), ("adapt_metric", False),
+                        ("save_warmup", True)):
+        try:
+            gq.sample(fixed_param=True, chains=1, samples=2, seed=1,
+                      **{name: value})
+        except ValueError as exc:
+            assert "do not apply with fixed_param=True" in str(exc), exc
+        else:
+            raise AssertionError(f"fixed_param=True accepted {name}={value!r}")
+    # Each default, given explicitly, and warmup=0 are accepted.
+    explicit = {name: defaults[name] for name in stanli._NUTS_ONLY}
+    want = gq.fixed_param(chains=1, samples=3, seed=4, refresh=0).draws()
+    for extra in (explicit, {"warmup": 0}, {"adapt_metric": np.bool_(True)}):
+        got = gq.sample(fixed_param=True, chains=1, samples=3, seed=4,
+                        refresh=0, **extra).draws()
+        np.testing.assert_array_equal(got, want)
+    # The checks that both branches share raise the same errors in each.
+    for kwargs, kind in (({"show_messages": 1}, TypeError),
+                         ({"adapt_metric": "yes"}, TypeError),
+                         ({"adapt_engaged": 0}, TypeError),
+                         ({"metric": "nope"}, ValueError),
+                         ({"step_size": -1.0}, ValueError)):
+        for fixed in (False, True):
+            try:
+                gq.sample(fixed_param=fixed, chains=1, samples=2, seed=1,
+                          **kwargs)
+            except kind:
+                pass
+            else:
+                raise AssertionError(
+                    f"sample(fixed_param={fixed}, {kwargs}) was accepted")
+
+
+def test_sample_inits_on_a_parameter_free_model_match_fixed_param():
+    gq = stanli.Model(
+        stan_code="generated quantities { real y = normal_rng(0, 1); }")
+    assert gq.n_unconstrained == 0
+    want = gq.fixed_param(chains=2, samples=4, seed=3, inits=np.zeros(0))
+    for inits in (np.zeros(0), np.zeros((2, 0)), []):
+        got = gq.sample(fixed_param=True, chains=2, samples=4, seed=3,
+                        refresh=0, inits=inits)
+        np.testing.assert_array_equal(got.draws(), want.draws())
+    # NUTS takes the same inits through the same packing: empty starts on a
+    # model without parameters change nothing. (Its warmup advances the
+    # stream, so its draws differ from fixed_param's.)
+    nuts = gq.sample(chains=2, samples=4, seed=3, refresh=0)
+    for inits in (np.zeros(0), np.zeros((2, 0)), []):
+        got = gq.sample(chains=2, samples=4, seed=3, refresh=0, inits=inits)
+        assert _same_bits(got.draws(), nuts.draws())
+    for fixed in (True, False):
+        for bad in (np.zeros(1), np.zeros((3, 0))):
+            try:
+                gq.sample(fixed_param=fixed, chains=2, samples=4, seed=3,
+                          refresh=0, inits=bad)
+            except ValueError as exc:
+                assert "inits must be (2, 0) or (0,)" in str(exc), exc
+            else:
+                raise AssertionError(
+                    f"inits of shape {bad.shape} were accepted")
+
+
+def test_sample_threads_per_chain_warns_once_in_both_branches():
+    require_thread_safe()
+    for fixed in (False, True):
+        m = _reduce_sum_model(1)
+        kwargs = (dict(fixed_param=True, chains=1, samples=2, seed=1,
+                       refresh=0)
+                  if fixed else dict(samples=5, **REDUCE_SUM_ARGS))
+        _, deprecations = _sample_and_deprecations(m, threads_per_chain=1,
+                                                   **kwargs)
+        assert not deprecations, (fixed, deprecations)
+        fit, deprecations = _sample_and_deprecations(m, threads_per_chain=2,
+                                                     **kwargs)
+        assert len(deprecations) == 1, (fixed, deprecations)
+        assert "Model(..., threads_per_chain=2)" in str(deprecations[0].message)
+        assert deprecations[0].filename == __file__
+        assert m.threads_per_chain == 2 and fit.threads_per_chain == 2
+
+
+# ---------------------------------------------------------------------------
+# threads_per_chain="auto": C's STANLI_THREADS_PER_CHAIN_AUTO.
+
+
+def test_threads_per_chain_auto_is_accepted_and_reported():
+    code = "parameters { real x; } model { x ~ normal(0, 1); }"
+    for given in ("auto", 0, np.int32(0)):
+        m = stanli.Model(stan_code=code, threads_per_chain=given)
+        assert m.threads_per_chain == "auto", given
+    m = stanli.Model(stan_code=code, threads_per_chain="auto")
+    fit = m.sample(chains=2, warmup=20, samples=5, refresh=0, seed=1)
+    assert fit.threads_per_chain == "auto"
+    assert m.fixed_param(chains=1, samples=2, seed=1).threads_per_chain == "auto"
+    assert m.pathfinder(seed=1, draws=5).threads_per_chain == "auto"
+    assert stanli.Model(stan_code=code).threads_per_chain == 1
+    for bad, kind in (("Auto", ValueError), ("2", ValueError),
+                      ("", ValueError), (-1, ValueError), (True, TypeError),
+                      (None, TypeError), (1.0, TypeError),
+                      (2**40, OverflowError)):
+        try:
+            stanli.Model(stan_code=code, threads_per_chain=bad)
+        except kind as exc:
+            assert "threads_per_chain" in str(exc), (bad, exc)
+        else:
+            raise AssertionError(f"accepted threads_per_chain={bad!r}")
+
+
+def test_threads_per_chain_auto_reaches_the_runtime_as_zero():
+    code = "parameters { real x; } model { x ~ normal(0, 1); }"
+    seen = []
+    real = stanli._lib.stanli_model_new_with_opts
+
+    def spy(mir, data, opts, err, n):
+        seen.append(ctypes.cast(opts, ctypes.POINTER(stanli._ModelOpts))
+                    .contents.threads_per_chain)
+        return real(mir, data, opts, err, n)
+
+    with mock.patch.object(stanli._lib, "stanli_model_new_with_opts", spy):
+        stanli.Model(stan_code=code, threads_per_chain="auto")
+        stanli.Model(stan_code=code, threads_per_chain=0)
+        stanli.Model(stan_code=code)
+    assert seen == [0, 0, 1], seen
+
+
+def test_sample_threads_per_chain_auto_on_an_auto_model_does_not_rebuild():
+    m = stanli.Model(stan_code="parameters { real x; } model { x ~ normal(0, 1); }",
+                     threads_per_chain="auto")
+    handle = m._m
+    for given in ("auto", 0, None):
+        _, deprecations = _sample_and_deprecations(
+            m, chains=1, warmup=10, samples=5, refresh=0, seed=1,
+            threads_per_chain=given)
+        assert not deprecations, (given, deprecations)
+        assert m._m == handle and m.threads_per_chain == "auto"
+    fit, deprecations = _sample_and_deprecations(
+        m, chains=1, warmup=10, samples=5, refresh=0, seed=1,
+        threads_per_chain=1)
+    assert len(deprecations) == 1
+    assert m.threads_per_chain == 1 and fit.threads_per_chain == 1
+    fit, deprecations = _sample_and_deprecations(
+        m, chains=1, warmup=10, samples=5, refresh=0, seed=1,
+        threads_per_chain="auto")
+    assert len(deprecations) == 1
+    assert "Model(..., threads_per_chain='auto')" in str(
+        deprecations[0].message)
+    assert m.threads_per_chain == "auto" and fit.threads_per_chain == "auto"
+
+
+# The model of test_threads_per_chain_auto in tests/test_capi.cpp: a long
+# outlined log_prob loop, so auto can give a chain spare cores.
+_PARFOR_CODE = """
+data {
+  int<lower=1> N;
+  int<lower=1> M;
+  array[N] int<lower=1, upper=M> g;
+  vector[N] y;
+}
+parameters { vector[M] a; real<lower=0> s; }
+model {
+  a ~ normal(0, 1);
+  s ~ lognormal(0, 1);
+  for (n in 1:N) {
+    vector[3] lp;
+    for (k in 1:3) lp[k] = normal_lpdf(y[n] | a[g[n]] * k, s);
+    if (y[n] > 0) target += log_sum_exp(lp);
+    else target += lp[1];
+  }
+}
+"""
+
+
+def _parfor_data():
+    # Long enough that a timed loop usually takes more than the 200 us
+    # that auto needs in generated code (on an M-series Mac 6000 rows take
+    # about 200 us), though no test depends on it.
+    n, m = 30000, 7
+    return {"N": n, "M": m, "g": [1 + (i * 5) % m for i in range(n)],
+            "y": [math.sin(0.37 * i) * 1.5 for i in range(n)]}
+
+
+def _parfor_counts():
+    counts = [ctypes.c_int64() for _ in range(4)]
+    stanli._lib.stanli_parfor_dispatch_counts(
+        *[ctypes.byref(c) for c in counts])
+    return np.array([c.value for c in counts])  # team, serial, probe, declined
+
+
+@contextlib.contextmanager
+def _stan_num_threads(value):
+    saved = os.environ.get("STAN_NUM_THREADS")
+    if value is None:
+        os.environ.pop("STAN_NUM_THREADS", None)
+    else:
+        os.environ["STAN_NUM_THREADS"] = value
+    try:
+        yield
+    finally:
+        if saved is None:
+            os.environ.pop("STAN_NUM_THREADS", None)
+        else:
+            os.environ["STAN_NUM_THREADS"] = saved
+
+
+def test_threads_per_chain_auto_gives_spare_cores_and_the_same_draws():
+    lib = stanli._lib
+    lib.stanli_parfor_dispatch_counts.restype = None
+    lib.stanli_parfor_dispatch_counts.argtypes = [
+        ctypes.POINTER(ctypes.c_int64)] * 4
+    lib.stanli_auto_threads_per_chain.restype = ctypes.c_int
+    lib.stanli_auto_threads_per_chain.argtypes = [ctypes.c_int]
+    data = _parfor_data()
+    args = dict(chains=2, warmup=25, samples=25, seed=4242, refresh=0)
+
+    def run(threads_per_chain, stan_num_threads=None, parallel_chains=2):
+        with _stan_num_threads(stan_num_threads):
+            m = stanli.Model(stan_code=_PARFOR_CODE, data=data,
+                             threads_per_chain=threads_per_chain)
+            before = _parfor_counts()
+            fit = m.sample(**args, parallel_chains=parallel_chains)
+            return m, fit, _parfor_counts() - before
+
+    m_auto, auto, auto_delta = run("auto")
+    _, one, one_delta = run(1)
+    _, pinned, pinned_delta = run("auto", stan_num_threads="1")
+    _, alone, alone_delta = run("auto", parallel_chains=1)
+    assert auto.threads_per_chain == "auto" and one.threads_per_chain == 1
+    for fit in (auto, pinned, alone):
+        assert _same_bits(fit.draws(), one.draws())
+        assert _same_bits(fit.sampler_stats, one.sampler_stats)
+
+    def quiet(c):
+        team, serial, probe, declined = c
+        return team == 0 and probe == 0 and declined == 0 and serial > 0
+
+    # threads_per_chain=1 and STAN_NUM_THREADS opt out: no timing, no team.
+    assert quiet(one_delta), one_delta
+    assert quiet(pinned_delta), pinned_delta
+    if not stanli.thread_safe():
+        # A build without threads keeps auto serial.
+        assert quiet(auto_delta) and quiet(alone_delta), (auto_delta,
+                                                          alone_delta)
+        return
+    # Whether a chain gets spare cores depends on the cores the runtime
+    # counts, so ask it. A chain that gets them times its loop: at least 2
+    # runs and at most 16 per chain. Whether the timed loop then runs on a
+    # team depends on how fast this machine is, so this test asks only
+    # that the site chose one way or the other; the draws above are the
+    # same bits either way. tests/test_parfor_loops.cpp checks the choice
+    # itself with a fixed loop cost.
+    for c in (auto_delta, alone_delta):
+        assert c[2] <= 2 * 2 * 16, c
+    for concurrent, c in ((2, auto_delta), (1, alone_delta)):
+        if lib.stanli_auto_threads_per_chain(concurrent) > 1:
+            assert 2 * 2 <= c[2], (concurrent, c)
+            assert c[0] > 0 or c[3] > 0, (concurrent, c)
+
+    # continue_from keeps auto without rebuilding the model.
+    handle = m_auto._m
+    with _stan_num_threads(None):
+        more, deprecations = _sample_and_deprecations(
+            m_auto, continue_from=auto, samples=5, refresh=0)
+    assert not deprecations and m_auto._m == handle
+    assert more.threads_per_chain == "auto" == m_auto.threads_per_chain
+
+
+# ---------------------------------------------------------------------------
+# Native message queues: one pool per thread, reused by clean calls only.
+
+
+def _installed_queue():
+    """The queue installed on this thread's native side, left in place."""
+    current = stanli._lib.stanli_set_thread_message_queue(None)
+    stanli._lib.stanli_set_thread_message_queue(current)
+    return current
+
+
+def test_native_output_reuses_a_pooled_queue():
+    m = stanli.Model(stan_code=PRINTING)
+    q = np.array([0.25])
+    m.log_prob_grad(q)  # Make sure this thread has a pool with a queue.
+    pool = stanli._thread_output.pool
+    assert len(pool) == 1
+    pooled = pool[0]
+    seen = []
+    real = stanli._lib.stanli_set_thread_message_queue
+
+    def spy(queue):
+        seen.append(queue)
+        return real(queue)
+
+    with mock.patch.object(stanli._lib, "stanli_message_queue_new",
+                           side_effect=AssertionError("allocated")), \
+            mock.patch.object(stanli._lib, "stanli_message_queue_free",
+                              side_effect=AssertionError("freed")), \
+            mock.patch.object(stanli._lib, "stanli_set_thread_message_queue",
+                              spy):
+        for x in (0.5, 0.75, 1.25):
+            _, out = _capture_stdout(lambda: m.log_prob_grad(np.array([x])))
+            # Each call prints only its own message, once.
+            assert out.count("model mu=") == 1 and f"mu={x}" in out, out
+    assert seen[0::2] == [pooled] * 3, seen
+    assert stanli._thread_output.pool == [pooled]
+    # Outside a call no queue is installed on either side.
+    assert _installed_queue() is None
+    assert getattr(stanli._thread_output, "queue", None) is None
+
+
+def test_nested_native_output_takes_distinct_queues_and_caps_the_pool():
+    pool = stanli._thread_output.__dict__.setdefault("pool",
+                                                     stanli._QueuePool())
+    while pool:
+        stanli._lib.stanli_message_queue_free(pool.pop())
+    depth = pool.MAX + 2
+    stack = contextlib.ExitStack()
+    with stack:
+        queues = []
+        for _ in range(depth):
+            stack.enter_context(stanli._native_output())
+            queues.append(_installed_queue())
+        assert len(set(queues)) == depth and None not in queues
+        assert stanli._thread_output.queue == queues[-1]
+    assert len(pool) == pool.MAX
+    assert set(pool) <= set(queues)
+    assert _installed_queue() is None
+    assert getattr(stanli._thread_output, "queue", None) is None
+
+
+def test_native_output_frees_the_queue_when_the_flush_fails():
+    m = stanli.Model(stan_code=PRINTING)
+    m.log_prob_grad(np.array([0.1]))
+    pool = stanli._thread_output.pool
+    before = list(pool)
+    freed = []
+    real_free = stanli._lib.stanli_message_queue_free
+
+    def spy_free(q):
+        freed.append(q)
+        return real_free(q)
+
+    def broken_flush(*_args, **_kwargs):
+        raise OSError("stdout is gone")
+
+    with mock.patch.object(stanli._lib, "stanli_message_queue_free",
+                           spy_free), \
+            mock.patch.object(stanli, "_flush_messages", broken_flush):
+        try:
+            m.log_prob_grad(np.array([0.2]))
+        except OSError:
+            pass
+        else:
+            raise AssertionError("the flush error was not raised")
+    # The queue that the failed call used was freed, not pooled.
+    assert len(freed) == 1 and freed[0] in before, (freed, before)
+    assert freed[0] not in pool
+    assert _installed_queue() is None
+    _, out = _capture_stdout(lambda: m.log_prob_grad(np.array([0.3])))
+    assert "model mu=0.3" in out, out
+
+
+def test_native_output_frees_a_queue_that_was_not_installed_at_exit():
+    # If something else replaced the queue during the call, the restore
+    # stack may still mention it, so it is freed (which drops those
+    # entries) rather than pooled.
+    pool = stanli._thread_output.__dict__.setdefault("pool",
+                                                     stanli._QueuePool())
+    ctx = stanli._native_output()
+    ctx.__enter__()
+    q = ctx._queue
+    before = list(pool)
+    other = stanli._lib.stanli_message_queue_new()
+    try:
+        assert stanli._lib.stanli_set_thread_message_queue(other) == q
+        freed = []
+        real_free = stanli._lib.stanli_message_queue_free
+
+        def spy_free(queue):
+            freed.append(queue)
+            return real_free(queue)
+
+        with mock.patch.object(stanli._lib, "stanli_message_queue_free",
+                               spy_free):
+            ctx.__exit__(None, None, None)
+        assert freed == [q] and q not in pool and list(pool) == before
+    finally:
+        stanli._lib.stanli_set_thread_message_queue(None)
+        stanli._lib.stanli_message_queue_free(other)
+    assert _installed_queue() is None
+
+
+def test_native_output_pool_is_freed_when_its_thread_ends():
+    m = stanli.Model(stan_code=PRINTING)
+    pooled = []
+    freed = []
+    real_free = stanli._lib.stanli_message_queue_free
+
+    def spy_free(q):
+        freed.append(q)
+        return real_free(q)
+
+    def work():
+        _capture_stdout(lambda: m.log_prob_grad(np.array([0.5])))
+        pooled.extend(stanli._thread_output.pool)
+
+    with mock.patch.object(stanli._lib, "stanli_message_queue_free",
+                           spy_free):
+        t = threading.Thread(target=work)
+        t.start()
+        t.join()
+        del t
+        import gc
+        gc.collect()
+    assert len(pooled) == 1 and freed == pooled, (pooled, freed)
+
+
+def test_fork_child_drops_the_inherited_queue_pool():
+    _run_fork_script(r"""
+m = es()
+q = np.zeros(m.n_unconstrained)
+want = m.log_prob_grad(q)
+inherited = list(stanli._thread_output.pool)
+assert inherited
+freed = []
+real_free = stanli._lib.stanli_message_queue_free
+stanli._lib.stanli_message_queue_free = lambda q: (freed.append(q),
+                                                  real_free(q))[1]
+pid = os.fork()
+if pid == 0:
+    # The at-fork hook dropped the pool without freeing the parent's queues.
+    assert getattr(stanli._thread_output, "pool", None) is None
+    assert not freed
+    old = stanli._QueuePool()
+    old.append(inherited[0])
+    old.pid = os.getppid()
+    del old  # A pool from another process never frees its queues.
+    assert not freed
+    if NATIVE_IN_CHILD:
+        assert m.log_prob_grad(q)[0] == want[0]
+        assert stanli._thread_output.pool
+        assert not set(stanli._thread_output.pool) & set(inherited)
+    sys.exit(0)
+wait_for_child(pid)
+assert m.log_prob_grad(q)[0] == want[0]
+assert stanli._thread_output.pool == inherited
+print("parent ok")
+""")
+
+
+def test_native_call_guard_refuses_reentry_and_keeps_the_flag():
+    model, _, _ = _conjugate_normal_model()
+    with model._native_call():
+        assert model._in_native_call
+        try:
+            with model._native_call():
+                raise AssertionError("re-entered")
+        except RuntimeError as exc:
+            assert str(exc) == stanli._REENTERED
+        # A refused re-entry leaves the outer call marked.
+        assert model._in_native_call
+    assert not model._in_native_call
+    try:
+        with model._native_call():
+            raise KeyboardInterrupt
+    except KeyboardInterrupt:
+        pass
+    assert not model._in_native_call
+    model.log_prob_grad(np.zeros(model.n_unconstrained))
 
 
 def main():

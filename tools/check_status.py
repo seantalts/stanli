@@ -11,7 +11,7 @@ the records it finished:
   {"record": "compile", "ok": true, "has_propto": bool,
    "interpreter_fallbacks": [str, ...],
    "write_array": {"section": "none"}
-                | {"section": "graph" | "interpreted", "columns": int,
+                | {"section": "graph", "columns": int,
                    "truncated": null | str}}
   {"record": "point", "point": int, "ok": bool,
    "error": KIND, "message": str,            only when ok is false
@@ -62,9 +62,7 @@ class CheckStatus:
     @property
     def interpreted(self):
         """Does any part of the model run through the MIR interpreter?"""
-        c = self.compile or {}
-        return bool(c.get("interpreter_fallbacks")) or (
-            c.get("write_array", {}).get("section") == "interpreted")
+        return bool((self.compile or {}).get("interpreter_fallbacks"))
 
     @property
     def has_propto(self):

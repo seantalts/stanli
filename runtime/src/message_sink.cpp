@@ -5,8 +5,8 @@
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
-#include <new>
 #include <utility>
 
 void stanli_message_queue::append(const std::string& text) {
@@ -54,17 +54,54 @@ std::atomic<bool>& captured_pending() {
   return pending;
 }
 
-// Raw pointer + unbounded POD linked-list prev stack (trivially destructible:
-// zero thread_local destructor, safe on MinGW/Windows TLS, and zero shared
-// state across threads). Callers ensure the pointed-to MessageQueue outlives
-// any thread scope that installs it.
-struct PrevQueueNode {
+// The stack of queues to restore, one entry {installed, previous} per
+// set_thread_message_queue that did not undo the one before it. The first
+// kInlinePrev entries live in a fixed thread_local array, so the usual
+// nesting depth needs no heap allocation. Deeper entries spill to a
+// malloc'd array, which is freed once the stack is back within the inline
+// part. Everything here is trivially destructible: no thread_local
+// destructor runs (safe on MinGW/Windows TLS), and no state is shared
+// across threads. Callers ensure the pointed-to MessageQueue outlives any
+// thread scope that installs it.
+struct PrevQueueEntry {
   MessageQueue* key;
   MessageQueue* val;
-  PrevQueueNode* next;
 };
+constexpr std::size_t kInlinePrev = 8;
 thread_local MessageQueue* t_message_queue = nullptr;
-thread_local PrevQueueNode* t_prev_head = nullptr;
+thread_local PrevQueueEntry t_prev_inline[kInlinePrev];
+thread_local PrevQueueEntry* t_prev_spill = nullptr;
+thread_local std::size_t t_prev_spill_cap = 0;
+thread_local std::size_t t_prev_depth = 0;
+
+PrevQueueEntry& prev_at(std::size_t i) noexcept {
+  return i < kInlinePrev ? t_prev_inline[i] : t_prev_spill[i - kInlinePrev];
+}
+
+// False, leaving the stack unchanged, when the spill array cannot grow.
+bool prev_push(PrevQueueEntry e) noexcept {
+  if (t_prev_depth >= kInlinePrev) {
+    const std::size_t need = t_prev_depth - kInlinePrev + 1;
+    if (need > t_prev_spill_cap) {
+      const std::size_t cap = t_prev_spill_cap ? 2 * t_prev_spill_cap : 8;
+      void* grown = std::realloc(t_prev_spill, cap * sizeof(PrevQueueEntry));
+      if (grown == nullptr) return false;
+      t_prev_spill = static_cast<PrevQueueEntry*>(grown);
+      t_prev_spill_cap = cap;
+    }
+  }
+  prev_at(t_prev_depth++) = e;
+  return true;
+}
+
+void prev_shrink_to(std::size_t depth) noexcept {
+  t_prev_depth = depth;
+  if (depth <= kInlinePrev && t_prev_spill != nullptr) {
+    std::free(t_prev_spill);
+    t_prev_spill = nullptr;
+    t_prev_spill_cap = 0;
+  }
+}
 
 // Never destroyed: a JIT worker thread may print while the process exits.
 std::mutex& diagnostic_mutex() {
@@ -97,15 +134,15 @@ MessageQueue* swap_thread_message_queue_raw(MessageQueue* q) noexcept {
 MessageQueue* set_thread_message_queue(MessageQueue* q) noexcept {
   MessageQueue* prev = t_message_queue;
   if (q == prev) return prev;
-  if (t_prev_head != nullptr && t_prev_head->key == prev &&
-      t_prev_head->val == q) {
-    PrevQueueNode* done = t_prev_head;
-    t_prev_head = done->next;
-    delete done;
-  } else {
-    if (auto* node = new (std::nothrow) PrevQueueNode{q, prev, t_prev_head})
-      t_prev_head = node;
+  if (t_prev_depth > 0) {
+    const PrevQueueEntry& top = prev_at(t_prev_depth - 1);
+    if (top.key == prev && top.val == q) {
+      prev_shrink_to(t_prev_depth - 1);
+      t_message_queue = q;
+      return prev;
+    }
   }
+  prev_push({q, prev});
   t_message_queue = q;
   return prev;
 }
@@ -114,27 +151,23 @@ void detach_thread_message_queue(MessageQueue* q) noexcept {
   if (q == nullptr) return;
   if (t_message_queue == q) {
     MessageQueue* restore = nullptr;
-    if (t_prev_head != nullptr && t_prev_head->key == q) {
-      PrevQueueNode* done = t_prev_head;
-      restore = done->val;
-      t_prev_head = done->next;
-      delete done;
+    if (t_prev_depth > 0 && prev_at(t_prev_depth - 1).key == q) {
+      restore = prev_at(t_prev_depth - 1).val;
+      prev_shrink_to(t_prev_depth - 1);
     }
     t_message_queue = restore;
   }
-  // Unlink any stale node referencing q so freed pointers are never restored
-  // if a queue is freed out-of-order or after a permanent uninstall.
-  PrevQueueNode** cur = &t_prev_head;
-  while (*cur != nullptr) {
-    if ((*cur)->key == q || ((*cur)->key == nullptr && (*cur)->val == q)) {
-      PrevQueueNode* dead = *cur;
-      *cur = dead->next;
-      delete dead;
-    } else {
-      if ((*cur)->val == q) (*cur)->val = nullptr;
-      cur = &(*cur)->next;
-    }
+  // Drop any stale entry referencing q, keeping the others in order, so a
+  // freed pointer is never restored if a queue is freed out of order or
+  // after a permanent uninstall.
+  std::size_t kept = 0;
+  for (std::size_t i = 0; i < t_prev_depth; ++i) {
+    PrevQueueEntry e = prev_at(i);
+    if (e.key == q || (e.key == nullptr && e.val == q)) continue;
+    if (e.val == q) e.val = nullptr;
+    prev_at(kept++) = e;
   }
+  prev_shrink_to(kept);
 }
 
 void emit_message(const std::string& text) {

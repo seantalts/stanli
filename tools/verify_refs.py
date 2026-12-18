@@ -1231,8 +1231,7 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
     expected = opts.interpreted if opts else model in CORPUS_INTERPRETED
     interpreted = density_interpreted(status) if wa_gap else status.interpreted
     if interpreted != expected:
-        parts = (status.compile["interpreter_fallbacks"]
-                 or ["write_array section"])
+        parts = status.compile["interpreter_fallbacks"]
         return ("INTERPRETER", 0.0, 0, 0,
                 f"point {point}: " + (f"runs through the MIR interpreter: "
                                       f"{', '.join(parts)[:200]}"
@@ -1650,8 +1649,6 @@ def wa_coverage(status, point):
         return "EMPTY", wa["message"], wa["message"]
     note = (f", {wa['nonfinite']}/{wa['values']} nonfinite"
             if wa["nonfinite"] else "")
-    if section["section"] == "interpreted":
-        return "COMPLETE", f"{wa['columns']} vars (interpreted){note}", None
     if truncated is not None:
         return "TRUNCATED", truncated + note, truncated
     return "COMPLETE", f"{wa['columns']} vars{note}", None

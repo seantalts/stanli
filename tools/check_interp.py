@@ -6,9 +6,7 @@ through the compiled path on the shipping MIR, and once with --interp,
 which runs the whole model through the MIR interpreter on doubles with a
 finite-difference gradient. It compares lp, the gradient (within the error
 the interpreter estimates for it), the printed output and the error
-messages. write_array has no interpreter, so --interp reports no row and
-the compiled row has nothing to be compared with; a row from an older
-stanli_check that still interprets write_array is compared.
+messages. write_array has no interpreter, so it is not compared.
 
 Without --out this is the test: the interpreter reads the `--passes none`
 MIR, the models are tests/fixtures, tests/lit and tests/regressions, and
@@ -79,7 +77,7 @@ GRAD_POINTS = ("3", "4")
 GRAD_MAX = 200
 TOLS = (1e-10, 1e-8)
 ABS_TOL = 1e-12
-STATUS_HEADS = (*check_status.STATUS_KINDS, "WANAMES", "WAVALS", "POINT")
+STATUS_HEADS = (*check_status.STATUS_KINDS, "POINT")
 # A gradient component agrees when |compiled - interp| is within
 # GRAD_ERR_FACTOR times the interpreter's error estimate plus
 # GRAD_REL_TOL * max(1, |compiled|).
@@ -97,7 +95,7 @@ def printed_lines(text):
         if k is not None:
             current = k
             sections[current] = []
-        elif head in STATUS_HEADS or line in ("WANAMES", "WAVALS"):
+        elif head in STATUS_HEADS:
             continue
         else:
             sections[current].append(line)
@@ -259,21 +257,13 @@ def summarize(proc, status_path=None):
             p["status"] = "threw"
             p["message"] = st[1][:300]
             p["error"] = records.points.get(k, {}).get("error")
-        wa = sec["wa"]
-        if wa and wa[0] == "ok":
-            p["wa"] = {"names": wa[1], "values": wa[2]}
-        elif wa:
-            p["wa"] = {"threw": wa[1][:300], "error": (
-                records.points.get(k, {}).get("write_array") or {}).get(
-                    "error")}
         pts[str(k)] = p
     res.update(state="points", points=pts)
-    ms = re.findall(r"INTERP_TIME point \d+ lp_ms ([\d.]+) grad_ms ([\d.]+) "
-                    r"wa_ms ([\d.]+)", err)
+    ms = re.findall(r"INTERP_TIME point \d+ lp_ms ([\d.]+) grad_ms ([\d.]+)",
+                    err)
     if ms:
-        res["lp_ms"] = [float(a) for a, _, _ in ms]
-        res["grad_ms"] = [float(b) for _, b, _ in ms]
-        res["wa_ms"] = [float(c) for _, _, c in ms]
+        res["lp_ms"] = [float(a) for a, _ in ms]
+        res["grad_ms"] = [float(b) for _, b in ms]
     m = re.search(r"INTERP_TIME prepare_ms ([\d.]+)", err)
     if m:
         res["prepare_ms"] = float(m.group(1))
@@ -326,7 +316,7 @@ def grad_check(cg, ig, ierr):
 def compare(c, i):
     """Per quantity verdicts.
 
-    lp and wa: agree_1e-10, agree_1e-8, disagree or n/a. grad: agree when
+    lp: agree_1e-10, agree_1e-8, disagree or n/a. grad: agree when
     every checked component is within the tolerance GRAD_ERR gives, else
     disagree. messages: identical, same_class or differ, over the failures
     both sides share. output: same or differ, over the printed lines."""
@@ -339,7 +329,7 @@ def compare(c, i):
                         c["message"][:120], i["message"][:120])]}
     if c["state"] != "points" or i["state"] != "points":
         return v
-    lp_w, g_w, wa_w = [], [], []
+    lp_w, g_w = [], []
     lp_pairs = []
     lp_nonfinite_mismatch = False
     g_bad, g_gap = [], 0.0
@@ -372,33 +362,6 @@ def compare(c, i):
                 if w > 1:
                     g_bad.append(k)
                     g_gap = max(g_gap, gap)
-            cw, iw = cp.get("wa"), ip.get("wa")
-            if iw is None:
-                cw = None
-            # No write_array line and an empty row both mean no columns.
-            if cw is None and iw and iw.get("names") == []:
-                iw = None
-            if iw is None and cw and cw.get("names") == []:
-                cw = None
-            if cw and iw and "names" in cw and "names" in iw:
-                if cw["names"] != iw["names"]:
-                    shape.append("wa names differ")
-                    wa_w.append(math.inf)
-                else:
-                    wa_w.append(worst_rel(cw["values"], iw["values"]))
-            elif cw or iw:
-                if (cw or {}).get("threw") and (iw or {}).get("threw"):
-                    m = message_verdict(cw["threw"], iw["threw"],
-                                        cw.get("error"), iw.get("error"))
-                    msgs.append(m)
-                    if m != "identical":
-                        shape.append("point %s wa: compiled %s / interp %s" % (
-                            k, cw["threw"][:120], iw["threw"][:120]))
-                else:
-                    wa_w.append(math.inf)
-                    shape.append("wa only one side: compiled=%s interp=%s" % (
-                        "row" if cw and "names" in cw else (cw or {}).get("threw"),
-                        "row" if iw and "names" in iw else (iw or {}).get("threw")))
         elif cp["status"] == "threw" and ip["status"] == "threw":
             both_threw += 1
             m = message_verdict(cp["message"], ip["message"], cp.get("error"),
@@ -437,7 +400,7 @@ def compare(c, i):
         shifted = [worst_rel([repr(a - off)], [repr(b)]) for a, b in lp_pairs]
         if max(shifted) <= TOLS[1]:
             lp_w = shifted
-    v = {"lp": verdict(lp_w), "wa": verdict(wa_w),
+    v = {"lp": verdict(lp_w),
          "grad": "n/a" if not g_w else (
              "agree" if not g_bad else
              "disagree" if all(k in g_bad for k in GRAD_POINTS) or
@@ -450,7 +413,6 @@ def compare(c, i):
          "grad_worst": max(g_w) if g_w else None,
          "grad_unchecked": unchecked,
          "grad_components": components,
-         "wa_worst": max(wa_w) if wa_w else None,
          "points_both_threw": both_threw, "points_one_threw": one_threw,
          "notes": shape[:4]}
     return v
@@ -461,7 +423,6 @@ def agrees(v, loose=False):
     vals = ("agree_1e-10", "agree_1e-8", "n/a") if loose else (
         "agree_1e-10", "n/a")
     return (not v.get("points_one_threw") and v.get("lp", "n/a") in vals
-            and v.get("wa", "n/a") in vals
             and v.get("grad", "n/a") in ("agree", "n/a", "one_point")
             and v.get("messages", "n/a") in ("identical", "n/a")
             and v.get("output", "same") == "same")
@@ -496,7 +457,7 @@ def one(case, check, tmp, timeout, interp_o0=False, grad_max=GRAD_MAX,
         rec["state"] = "stanc_fail"
         rec["message"] = problem
         return rec
-    base = [check, stan, data, "--points", POINTS, "--wa-values"]
+    base = [check, stan, data, "--points", POINTS]
 
     def side(tag, mir_path, extra, env=None):
         status = tmp / f"{safe}.{tag}.status.jsonl"
@@ -591,11 +552,9 @@ def classify(rec):
         if cfail and not ifail:
             return "compiled_threw"
         return "one_side_threw"
-    if uses_solver(rec) and not all(v[q] in ("agree_1e-10", "n/a")
-                                    for q in ("lp", "wa")):
+    if uses_solver(rec) and v["lp"] not in ("agree_1e-10", "n/a"):
         return "solver_disagree"
-    if not all(v[q] in ("agree_1e-10", "agree_1e-8", "n/a")
-               for q in ("lp", "wa")):
+    if v["lp"] not in ("agree_1e-10", "agree_1e-8", "n/a"):
         return "disagree"
     if v["messages"] not in ("identical", "n/a"):
         return "message_" + v["messages"]
@@ -605,7 +564,7 @@ def classify(rec):
         return "gradient_only"
     if v["lp"] == "n/a":
         return "both_threw_everywhere"
-    if all(v[q] in ("agree_1e-10", "n/a") for q in ("lp", "wa")):
+    if v["lp"] in ("agree_1e-10", "n/a"):
         return "agree_1e-10"
     return "agree_1e-8"
 
@@ -626,10 +585,10 @@ def table(records):
     for corpus, rs in sorted(by.items()):
         cnt = collections.Counter(r["state"] for r in rs)
         q = {k: collections.Counter(r.get("cmp", {}).get(k, "n/a") for r in rs)
-             for k in ("lp", "grad", "wa", "messages", "output")}
+             for k in ("lp", "grad", "messages", "output")}
         lines.append(f"## {corpus}: {len(rs)} models")
         lines.append("  states: " + ", ".join(f"{k}={n}" for k, n in cnt.most_common()))
-        for k in ("lp", "grad", "wa", "messages", "output"):
+        for k in ("lp", "grad", "messages", "output"):
             lines.append(f"  {k}: " + ", ".join(f"{a}={n}" for a, n in sorted(q[k].items())))
         groups = collections.defaultdict(list)
         for r in rs:
@@ -654,7 +613,6 @@ def table(records):
             v = r["cmp"]
             lines.append(f"  {r['state']} {r['model']}: lp={v.get('lp_worst')} "
                          f"grad_rel={v.get('grad_rel')} at {v.get('grad_points_bad')} "
-                         f"wa={v.get('wa_worst')} "
                          f"{v.get('notes', [])[:2]}")
         partly = [r["model"] for r in rs
                   if r.get("cmp", {}).get("grad_unchecked")]
@@ -738,9 +696,8 @@ def describe(rec):
     """Up to three lines saying how the two sides differ."""
     v = rec.get("cmp", {})
     lines = list(v.get("notes", []))[:2]
-    for q in ("lp", "wa"):
-        if v.get(f"{q}_worst"):
-            lines.append(f"{q} worst relative difference {v[q + '_worst']:.3g}")
+    if v.get("lp_worst"):
+        lines.append(f"lp worst relative difference {v['lp_worst']:.3g}")
     if v.get("grad") == "disagree":
         lines.append(f"gradient relative gap {v.get('grad_rel', 0):.3g} at "
                      f"points {', '.join(v.get('grad_points_bad', []))}")
@@ -775,14 +732,13 @@ def update_ledger(ledger, records):
 
 
 def compared(records):
-    """How many models had their lp, gradient and write_array rows compared
-    at one point or more."""
+    """How many models had their lp and gradient compared at one point or
+    more."""
     def grad(v):
         return v.get("grad") not in (None, "n/a") and \
             v.get("grad_components", 0) > v.get("grad_unchecked", 0)
     vs = [r.get("cmp", {}) for r in records if r["state"] in AGREE]
-    return (len(vs), sum(map(grad, vs)),
-            sum(v.get("wa") not in (None, "n/a") for v in vs))
+    return len(vs), sum(map(grad, vs))
 
 
 def run_test(args):
@@ -826,10 +782,10 @@ def run_test(args):
         print(f"FAIL {k}: {problem}")
         for line in details:
             print(f"    {line}")
-    agree, grads, rows = compared(records)
+    agree, grads = compared(records)
     skipped = sum(e["state"] == SKIPPED for e in ledger.values())
     print(f"{len(records)} models: {agree} agree on lp at one point or more "
-          f"({grads} of them on the gradient, {rows} on write_array rows), "
+          f"({grads} of them on the gradient), "
           f"{len(records) - agree - len(failures)} as the ledger says, "
           f"{len(failures)} failures; {skipped} skipped")
     if args.times:

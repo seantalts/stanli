@@ -18,6 +18,134 @@ require_nuts_fit <- function(fit, what) {
   invisible(fit)
 }
 
+# NUTS's sampler diagnostics, in the order of a CmdStan CSV file.
+nuts_diagnostics <- c("accept_stat__", "treedepth__", "stepsize__",
+                      "divergent__", "n_leapfrog__", "energy__")
+
+# What each kind of fit has and what the adapters report for it, keyed by
+# algorithm, with nutpie's NUTS separate from Stan's:
+#   engine       CmdStan's engine name for an MCMC fit that as_cstanfit()
+#                takes, or NULL
+#   stan_metric  whether the sampler adapts a Stan metric (diag_e, dense_e
+#                or unit_e) that another run can start from
+#   no_metric    why the fit has no Stan inverse metric, when it has none
+#   resumable    whether sample_more() can continue the chains
+#   special      the columns of `sampler` that as_stanfit() keeps with draws
+#   diagnostics  the other columns of `sampler`, the sampler's diagnostics
+#   rstan        the method and algorithm that RStan records for the run
+#   sampler_t    RStan's sampler name; Stan's NUTS adds its metric to "NUTS"
+approximation_spec <- function(method, algorithm) {
+  list(stan_metric = FALSE, resumable = FALSE,
+       special = c("lp__", "lp_approx__"), diagnostics = character(0),
+       rstan = list(method = method, algorithm = algorithm))
+}
+nuts_spec <- list(engine = "nuts", stan_metric = TRUE, resumable = TRUE,
+                  special = "lp__", diagnostics = nuts_diagnostics,
+                  rstan = list(method = "sampling", algorithm = "NUTS"),
+                  sampler_t = "NUTS")
+fit_specs <- list(
+  sampling = nuts_spec,
+  nutpie = utils::modifyList(nuts_spec, list(
+    stan_metric = FALSE, resumable = FALSE,
+    no_metric = paste("a fit from sample_nutpie() has no Stan inverse metric:",
+                      "nutpie's mass matrix is not one another run can start",
+                      "from"))),
+  walnuts = list(engine = "walnuts", stan_metric = FALSE,
+                 no_metric = paste("a fit from sample_walnuts() has no Stan",
+                                   "inverse metric: WALNUTS does not report",
+                                   "the metric it adapts"),
+                 resumable = FALSE, special = "lp__",
+                 diagnostics = character(0),
+                 rstan = list(method = "sampling", algorithm = "WALNUTS"),
+                 sampler_t = "WALNUTS"),
+  fixed_param = list(stan_metric = FALSE, resumable = FALSE, special = "lp__",
+                     diagnostics = "accept_stat__",
+                     rstan = list(method = "sampling",
+                                  algorithm = "Fixed_param"),
+                     sampler_t = "Fixed_param"),
+  meanfield = approximation_spec("variational", "meanfield"),
+  fullrank = approximation_spec("variational", "fullrank"),
+  pathfinder = approximation_spec("pathfinder", "lbfgs"),
+  laplace = approximation_spec("laplace", "lbfgs"))
+
+fit_spec <- function(fit) {
+  key <- if (identical(fit$sampler_backend, "nutpie")) "nutpie" else
+    fit_algorithm(fit)
+  spec <- fit_specs[[key]]
+  if (is.null(spec)) stop("unknown algorithm '", key, "'", call. = FALSE)
+  spec
+}
+
+# The Stan metric of a fit, or NULL when its sampler has none. NUTS fits
+# made before the metric was recorded used diag_e.
+fit_metric <- function(fit) {
+  if (!is.null(fit$metric)) fit$metric else
+    if (fit_spec(fit)$stan_metric) "diag_e"
+}
+
+# Every producer builds its fit here, so that every fit records the fields
+# that the adapters read, including which algorithm and sampler made it.
+# The rest of `...` are fields of that algorithm, such as `delta` for NUTS.
+new_stanli_fit <- function(draws, sampler, unconstrained, columns, model,
+                           seed, report, warmup, samples, thin, chains,
+                           algorithm = "sampling", sampler_backend = "stan",
+                           chain_id = 1L, save_warmup = FALSE,
+                           warmup_draws = 0L, ...) {
+  fit <- structure(list(
+    draws = draws, sampler = sampler, unconstrained = unconstrained,
+    columns = columns, model = model, seed = seed, report = report,
+    warmup = as.integer(warmup), samples = as.integer(samples),
+    thin = as.integer(thin), chains = as.integer(chains),
+    save_warmup = save_warmup, warmup_draws = as.integer(warmup_draws),
+    algorithm = algorithm, sampler_backend = sampler_backend,
+    chain_id = chain_id, ...), class = "stanli_fit")
+  fit_spec(fit)
+  fit
+}
+
+# Check that a fit's arrays agree with its metadata before an adapter reads
+# them, and return the fit's spec. With `metadata = "warmup"` only the arrays
+# and the warmup draw count are needed, which is all that as_rfit() reads.
+# `require` names further fields that the adapter reads. Fits from older
+# versions, and hand-made ones, may lack `algorithm`; they are NUTS fits.
+validate_stanli_fit <- function(x, metadata = c("sampling", "warmup"),
+                                require = character(0)) {
+  metadata <- match.arg(metadata)
+  spec <- fit_spec(x)
+  sampling <- metadata == "sampling"
+  required <- c(require, if (sampling) c("warmup", "samples", "thin",
+                                         "chains", "save_warmup") else
+                  "warmup_draws")
+  if (!all(required %in% names(x)))
+    stop("fit lacks ", metadata, " metadata; sample with the current ",
+         "Stanli version", call. = FALSE)
+  if (sampling) {
+    for (name in intersect(c("warmup", "samples", "thin", "chains",
+                             "warmup_draws"), names(x)))
+      check_integer(x[[name]], name,
+                    min = if (name %in% c("warmup", "warmup_draws")) 0L else 1L)
+    check_flag(x$save_warmup, "save_warmup")
+    saved <- if (x$save_warmup) ceiling(x$warmup / x$thin) else 0L
+  }
+  d <- dim(x$draws)
+  w <- if (is.null(x$warmup_draws)) saved else x$warmup_draws
+  sampler_columns <- dimnames(x$sampler)[[3L]]
+  needed <- if (sampling) c(spec$special, spec$diagnostics) else "lp__"
+  agree <- length(d) == 3L && length(dim(x$sampler)) == 3L &&
+    identical(dim(x$sampler)[1:2], d[1:2]) &&
+    (!length(x$columns) || identical(dimnames(x$draws)[[3L]], x$columns)) &&
+    all(needed %in% sampler_columns) &&
+    length(w) == 1L && is.numeric(w) && is.finite(w) && w >= 0 &&
+    w == floor(w) && w < d[1L]
+  if (agree && sampling) {
+    agree <- d[1L] == saved + ceiling(x$samples / x$thin) &&
+      d[2L] == x$chains && d[3L] == length(x$columns) && w == saved
+  }
+  if (!agree)
+    stop("fit arrays and ", metadata, " metadata do not agree", call. = FALSE)
+  invisible(spec)
+}
+
 # A named list of constrained values would otherwise be flattened and read
 # on the unconstrained scale whenever its length happened to match.
 check_unconstrained_init <- function(init) {
@@ -75,17 +203,14 @@ approximation_fit <- function(model, algorithm, seed, values, diagnostics,
   sarr <- array(unlist(diagnostics, use.names = FALSE),
                 dim = c(ndraw, 1L, length(diagnostics)),
                 dimnames = list(NULL, NULL, names(diagnostics)))
-  fit <- list(draws = arr, sampler = sarr,
-              unconstrained = array(numeric(0),
-                                    dim = c(0L, 1L, model$n_unconstrained)),
-              columns = model$columns, seed = seed, model = model,
-              algorithm = algorithm,
-              # the wall time of the whole run; there is no warmup
-              report = list(warmup_seconds = 0,
-                            sampling_seconds = elapsed),
-              warmup_draws = 0L, warmup = 0L, thin = 1L,
-              samples = as.integer(ndraw), save_warmup = FALSE, chains = 1L)
-  structure(c(fit, extra), class = "stanli_fit")
+  do.call(new_stanli_fit, c(list(
+    draws = arr, sampler = sarr,
+    unconstrained = array(numeric(0), dim = c(0L, 1L, model$n_unconstrained)),
+    columns = model$columns, model = model, seed = seed,
+    # the wall time of the whole run; there is no warmup
+    report = list(warmup_seconds = 0, sampling_seconds = elapsed),
+    warmup = 0L, samples = ndraw, thin = 1L, chains = 1L,
+    algorithm = algorithm), extra))
 }
 
 # sample_model(fixed_param = TRUE), which has checked the arguments.
@@ -108,18 +233,15 @@ fixed_param_fit <- function(model, chains, seed, samples, thin, init,
   # CmdStan's two columns for this sampler, both zero by definition.
   sarr <- array(0, dim = c(res$draws, res$chains, 2L),
                 dimnames = list(NULL, NULL, c("lp__", "accept_stat__")))
-  structure(list(draws = arr, sampler = sarr,
-                 unconstrained = array(numeric(0),
-                                       dim = c(0L, res$chains,
-                                               model$n_unconstrained)),
-                 columns = kept_columns, seed = seed, chain_id = chain_id,
-                 model = model, algorithm = "fixed_param",
-                 report = list(warmup_seconds = rep(0, res$chains),
-                               sampling_seconds = res$seconds),
-                 warmup_draws = 0L, warmup = 0L, thin = thin,
-                 samples = samples, save_warmup = FALSE,
-                 chains = as.integer(res$chains)),
-            class = "stanli_fit")
+  new_stanli_fit(
+    draws = arr, sampler = sarr,
+    unconstrained = array(numeric(0),
+                          dim = c(0L, res$chains, model$n_unconstrained)),
+    columns = kept_columns, model = model, seed = seed,
+    report = list(warmup_seconds = rep(0, res$chains),
+                  sampling_seconds = res$seconds),
+    warmup = 0L, samples = samples, thin = thin, chains = res$chains,
+    algorithm = "fixed_param", chain_id = chain_id)
 }
 
 #' Variational inference with ADVI

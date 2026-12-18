@@ -137,16 +137,13 @@ sample_walnuts <- function(model, chains = 4, seed = NULL, warmup = 1000,
                     dimnames = list(NULL, stat_names))
     sampler[, chain, ] <- stats[, reported]
   }
-  structure(list(
+  new_stanli_fit(
     draws = draws, sampler = sampler, unconstrained = unconstrained,
-    columns = model$columns, max_depth = 10L, seed = seed, model = model,
-    algorithm = "walnuts", sampler_backend = "walnuts",
+    columns = model$columns, model = model, seed = seed,
     report = list(warmup_seconds = rep(NA_real_, chains),
                   sampling_seconds = seconds),
-    warmup_draws = 0L, warmup = warmup, thin = 1L, samples = samples,
-    save_warmup = FALSE, chains = chains, chain_id = chain_id,
-    max_error = max_error, step_size = sampler[samples, , "stepsize__"]),
-    class = "stanli_fit")
+    warmup = warmup, samples = samples, thin = 1L, chains = chains,
+    algorithm = "walnuts", sampler_backend = "walnuts", chain_id = chain_id,
+    max_depth = 10L, max_error = max_error,
+    step_size = sampler[samples, , "stepsize__"])
 }
-
-is_walnuts_fit <- function(x) identical(x$algorithm, "walnuts")

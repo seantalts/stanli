@@ -289,6 +289,7 @@ jobs:
           node tests/test_web_table.cjs
           node tests/test_web_group_plots.cjs
           node tests/test_worker_abort.cjs
+          node tests/test_worker_leaks.cjs
 
   # Extra build configuration for downstream embedding; run after merge.
   no-stdio:

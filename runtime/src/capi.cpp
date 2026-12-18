@@ -2722,43 +2722,47 @@ int64_t stanli_sampling_warnings(const stanli_sample_opts* opts,
   }
 }
 
-int64_t stanli_diagnose_text(const double* draws, int64_t n_chains,
-                             int64_t n_draws, int64_t n_cols,
-                             const char* const* names, const double* stats,
-                             int max_depth, char* out, size_t out_len) {
+int64_t stanli_diagnose_report(const double* draws, int64_t n_chains,
+                               int64_t n_draws, int64_t n_cols,
+                               const char* const* names, const double* stats,
+                               int max_depth, int* n_failed, int* n_unavailable,
+                               char* out, size_t out_len) {
   if (n_chains < 0 || n_draws < 0 || n_cols < 0) return 0;
   if (n_chains > 0 && n_draws > 0 && n_cols > 0 && draws == nullptr) return 0;
   try {
     stanli::DrawSet d{draws, n_chains, n_draws, n_cols};
-    const auto fd = stanli::diagnose_draws(d, names, stats, max_depth);
-    const std::string text = stanli::format_diagnostics(fd);
+    const auto report = stanli::diagnostic_report(
+        stanli::diagnose_draws(d, names, stats, max_depth));
+    if (n_failed != nullptr) *n_failed = report.failed;
+    if (n_unavailable != nullptr) *n_unavailable = report.unavailable;
     if (out != nullptr && out_len > 0) {
-      const size_t k = std::min(text.size(), out_len - 1);
-      std::memcpy(out, text.data(), k);
+      const size_t k = std::min(report.text.size(), out_len - 1);
+      std::memcpy(out, report.text.data(), k);
       out[k] = '\0';
     }
-    return (int64_t)text.size() + 1;
+    return (int64_t)report.text.size() + 1;
   } catch (const std::exception&) {
     return 0;
   }
+}
+
+int64_t stanli_diagnose_text(const double* draws, int64_t n_chains,
+                             int64_t n_draws, int64_t n_cols,
+                             const char* const* names, const double* stats,
+                             int max_depth, char* out, size_t out_len) {
+  return stanli_diagnose_report(draws, n_chains, n_draws, n_cols, names, stats,
+                                max_depth, nullptr, nullptr, out, out_len);
 }
 
 int stanli_diagnose_counts(const double* draws, int64_t n_chains,
                            int64_t n_draws, int64_t n_cols, const double* stats,
                            int max_depth, int* n_failed, int* n_unavailable) {
   if (n_failed == nullptr || n_unavailable == nullptr) return 1;
-  if (n_chains < 0 || n_draws < 0 || n_cols < 0) return 1;
-  if (n_chains > 0 && n_draws > 0 && n_cols > 0 && draws == nullptr) return 1;
-  try {
-    stanli::DrawSet d{draws, n_chains, n_draws, n_cols};
-    const auto report = stanli::diagnostic_report(stanli::diagnose_draws(
-        d, static_cast<const char* const*>(nullptr), stats, max_depth));
-    *n_failed = report.failed;
-    *n_unavailable = report.unavailable;
-    return 0;
-  } catch (const std::exception&) {
-    return 1;
-  }
+  return stanli_diagnose_report(draws, n_chains, n_draws, n_cols, nullptr,
+                                stats, max_depth, n_failed, n_unavailable,
+                                nullptr, 0) > 0
+             ? 0
+             : 1;
 }
 
 namespace {
