@@ -680,6 +680,64 @@ CMDSTAN_ONLY = {"/stanc_version", "/stancflags"}
 STANLI_ONLY = {"/stanli_version", "/threads_per_chain"}
 
 
+def check_run_summary(work):
+    """--summary and --diagnose read the sampling draws only, and the
+    gradient count covers every chain."""
+    # Generated quantities that draw no random numbers: those that do share
+    # the sampler's RNG, as in CmdStan, so saving warmup rows (which runs
+    # them) would change the later draws.
+    m, d = work / "no_rng.stan", work / "d.json"
+    m.write_text(MODEL.replace("normal_rng(mu, sigma)", "mu + 2 * sigma"))
+    common = [m, d, "--seed", "13", "--chains", "2", "--warmup", "40",
+              "--samples", "30", "--thin", "2", "--summary"]
+    plain = run(*common, binary=STANLI_RUN)
+    warm = run(*common, "--save-warmup", binary=STANLI_RUN)
+    # Saved warmup rows go to the CSV: 20 more rows in each chain.
+    _, rows = stdout_rows(plain.stdout)
+    _, warm_rows = stdout_rows(warm.stdout)
+    assert len(rows) == 2 * 15 and len(warm_rows) == 2 * (20 + 15)
+    assert warm_rows[20:35] + warm_rows[55:] == rows
+    # ... but not to the summary or the diagnostics.
+    assert "Mean" in plain.stderr and "R-hat" in plain.stderr
+    assert warm.stderr == plain.stderr, (plain.stderr, warm.stderr)
+    # The summary's means are those of the sampling rows.
+    names = stdout_rows(plain.stdout)[0]
+    for name in ("mu", "sigma"):
+        line = next(l for l in plain.stderr.splitlines()
+                    if l.split() and l.split()[0] == name)
+        mean = float(line.split()[1])
+        values = [r[names.index(name)] for r in rows]
+        # The table rounds to four decimals here.
+        want = sum(values) / len(values)
+        assert abs(mean - want) <= 5e-5 * max(1, abs(want)), (name, mean,
+                                                              want)
+    # Only warmup rows: the CSV has them, and there is nothing to summarize.
+    only = run(m, d, "--seed", "13", "--warmup", "10", "--samples", "0",
+               "--save-warmup", "--summary", binary=STANLI_RUN)
+    assert len(stdout_rows(only.stdout)[1]) == 10
+    assert "Mean" not in only.stderr and "R-hat" not in only.stderr
+    # Negative counts are usage errors, before anything is allocated.
+    for args, says in ((("--samples", "-1"), "num_samples must be"),
+                       (("--warmup", "-1", "--save-warmup"),
+                        "num_warmup must be"),
+                       (("--thin", "0"), "thin must be"),
+                       (("--max-depth", "0"), "max_depth must be")):
+        result = run(m, d, *args, "--summary", binary=STANLI_RUN, rc=2)
+        assert says in result.stderr, (args, result.stderr)
+        assert result.stdout == ""
+    # Two chains count the gradients of both: the sum of the same two
+    # chains run one at a time.
+    def gradients(*args):
+        stderr = run(m, d, "--seed", "13", "--warmup", "40", "--samples",
+                     "30", *args, binary=STANLI_RUN).stderr
+        return int(re.search(r"(\d+) gradient evaluations", stderr).group(1))
+    both = gradients("--chains", "2")
+    first, second = gradients("--id", "1"), gradients("--id", "2")
+    assert both == first + second, (both, first, second)
+    print("PASS --summary skips saved warmup rows, negative counts are "
+          "usage errors, gradient evaluations sum over chains")
+
+
 def check_config_json(work, files):
     """CmdStan's _config.json beside every CSV file, in CmdStan's schema."""
     ref = ROOT / "tests" / "cmdstan_config"
@@ -889,6 +947,7 @@ def main():
         check_integer_ranges(work, files)
         check_relative_names_with_equals(work)
         check_small_delta(work)
+        check_run_summary(work)
         check_config_json(work, files)
         check_clock_seed(work)
         check_cmdstanpy(work, files)
