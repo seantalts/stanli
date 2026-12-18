@@ -50,19 +50,8 @@ using Value = MirInterp::Value;
 // The log density reads its parameters as CmdStan's does: with Stan Math's
 // var overloads, which check bounds, name elements and treat a unit_vector
 // of norm 0 differently from the double ones. Only the values and the
-// Jacobian leave the read; the model itself runs on doubles. write_array
-// reads on doubles, as CmdStan's does.
+// Jacobian leave the read; the model itself runs on doubles.
 using stan::math::var;
-
-// The scalar S counterpart of a double, vector, row vector or matrix leaf.
-template <typename S, typename Leaf>
-struct ScalarLeaf {
-  using type = S;
-};
-template <typename S, int R, int C>
-struct ScalarLeaf<S, Eigen::Matrix<double, R, C>> {
-  using type = Eigen::Matrix<S, R, C>;
-};
 
 struct Refused : CompileError {
   using CompileError::CompileError;
@@ -266,11 +255,12 @@ auto with_sizes(const std::vector<int64_t>& dims, std::index_sequence<I...>,
 // An elementwise transform (identity, bounds, offset and multiplier) reads
 // the whole declaration at once, as stanc3's generated code does, so Stan
 // Math checks the bounds and names an element as CmdStan does.
-template <typename S, typename Leaf, size_t Depth>
-void read_elementwise(stan::io::deserializer<S>& d, const mir::Transform& tr,
-                      const std::vector<Value>& args, const ParamGeom& g, S& lp,
-                      Value& out) {
-  using Ret = typename Nested<typename ScalarLeaf<S, Leaf>::type, Depth>::type;
+template <typename Leaf, size_t Depth>
+void read_elementwise(stan::io::deserializer<var>& d, const mir::Transform& tr,
+                      const std::vector<Value>& args, const ParamGeom& g,
+                      var& lp, Value& out) {
+  using Ret =
+      typename Nested<stan::math::promote_scalar_t<var, Leaf>, Depth>::type;
   const auto sizes = std::make_index_sequence<Depth + leaf_rank_v<Leaf>>{};
   const auto arg = [&](size_t k) -> const Value& {
     if (k >= args.size())
@@ -341,20 +331,20 @@ void read_elementwise(stan::io::deserializer<S>& d, const mir::Transform& tr,
   Layout<Values>::into(Values(stan::math::value_of(x)), out.r, g.dims, 0, 0, 1);
 }
 
-template <typename S, typename Leaf>
-void read_elementwise_at_depth(stan::io::deserializer<S>& d,
+template <typename Leaf>
+void read_elementwise_at_depth(stan::io::deserializer<var>& d,
                                const mir::Transform& tr,
                                const std::vector<Value>& args,
-                               const ParamGeom& g, S& lp, Value& out) {
+                               const ParamGeom& g, var& lp, Value& out) {
   switch (g.outer) {
     case 0:
-      return read_elementwise<S, Leaf, 0>(d, tr, args, g, lp, out);
+      return read_elementwise<Leaf, 0>(d, tr, args, g, lp, out);
     case 1:
-      return read_elementwise<S, Leaf, 1>(d, tr, args, g, lp, out);
+      return read_elementwise<Leaf, 1>(d, tr, args, g, lp, out);
     case 2:
-      return read_elementwise<S, Leaf, 2>(d, tr, args, g, lp, out);
+      return read_elementwise<Leaf, 2>(d, tr, args, g, lp, out);
     case 3:
-      return read_elementwise<S, Leaf, 3>(d, tr, args, g, lp, out);
+      return read_elementwise<Leaf, 3>(d, tr, args, g, lp, out);
     default:
       throw Refused("oracle: parameter arrays deeper than 3 are not supported");
   }
@@ -362,12 +352,12 @@ void read_elementwise_at_depth(stan::io::deserializer<S>& d,
 
 // A structured transform reads one leaf at a time, which is what Stan's
 // std::vector overloads do too.
-template <typename S>
-void read_structured(stan::io::deserializer<S>& d, const mir::Transform& tr,
-                     const ParamGeom& g, S& lp, Value& out) {
-  using VecV = Eigen::Matrix<S, -1, 1>;
-  using MatV = Eigen::Matrix<S, -1, -1>;
-  const auto place = [&](int64_t l, const S* leafval) {
+inline void read_structured(stan::io::deserializer<var>& d,
+                            const mir::Transform& tr, const ParamGeom& g,
+                            var& lp, Value& out) {
+  using VecV = Eigen::Matrix<var, -1, 1>;
+  using MatV = Eigen::Matrix<var, -1, -1>;
+  const auto place = [&](int64_t l, const var* leafval) {
     for (int64_t e = 0; e < g.leaf_len; ++e)
       out.r[(size_t)flat_pos(g, l, e)] = stan::math::value_of(leafval[e]);
   };
@@ -396,8 +386,8 @@ void read_structured(stan::io::deserializer<S>& d, const mir::Transform& tr,
         break;
       }
       case mir::Transform::SumToZero: {
-        // The transform has no Jacobian, so its double overload serves both
-        // reads. The var overload crashes on a matrix with no free values
+        // The transform has no Jacobian, so its double overload serves.
+        // The var overload crashes on a matrix with no free values
         // (sum_to_zero_matrix[1, 3]).
         if (g.leaf.size() == 2) {
           const Eigen::MatrixXd free =
@@ -455,11 +445,9 @@ void read_structured(stan::io::deserializer<S>& d, const mir::Transform& tr,
 }
 
 // Read one parameter declaration: constrain it with the Jacobian into `lp`,
-// bind it in `in`, and record its value for write_array.
-template <typename S>
-void read_param(MirInterp& in, const mir::Stmt& st,
-                stan::io::deserializer<S>& d, S& lp,
-                std::map<std::string, Entry>* record) {
+// and bind it in `in`.
+inline void read_param(MirInterp& in, const mir::Stmt& st,
+                       stan::io::deserializer<var>& d, var& lp) {
   const mir::Transform& tr = *st.read_transform;
   const ParamGeom g = geometry(in, st.decl_type, tr);
   Value out;
@@ -474,15 +462,14 @@ void read_param(MirInterp& in, const mir::Stmt& st,
                                ? st.decl_type.elem_base
                                : st.decl_type.base;
     if (b == "SVector")
-      read_elementwise_at_depth<S, Eigen::VectorXd>(d, tr, args, g, lp, out);
+      read_elementwise_at_depth<Eigen::VectorXd>(d, tr, args, g, lp, out);
     else if (b == "SRowVector")
-      read_elementwise_at_depth<S, Eigen::RowVectorXd>(d, tr, args, g, lp, out);
+      read_elementwise_at_depth<Eigen::RowVectorXd>(d, tr, args, g, lp, out);
     else if (b == "SMatrix")
-      read_elementwise_at_depth<S, Eigen::MatrixXd>(d, tr, args, g, lp, out);
+      read_elementwise_at_depth<Eigen::MatrixXd>(d, tr, args, g, lp, out);
     else
-      read_elementwise_at_depth<S, double>(d, tr, args, g, lp, out);
+      read_elementwise_at_depth<double>(d, tr, args, g, lp, out);
   }
-  if (record) (*record)[st.decl_id] = out;
   in.set_declared_dims(st.decl_id, g.dims);
   in.env()[st.decl_id] = std::move(out);
 }
@@ -733,8 +720,7 @@ inline std::unique_ptr<Model> prepare(const std::string& mir_text,
 
 // The log density with the Jacobian, as CmdStan's
 // log_prob_propto_jacobian, on doubles. propto drops the terms CmdStan's
-// var instantiation drops (set_model_types). `record` receives the
-// constrained parameters.
+// var instantiation drops (set_model_types).
 // `magnitude`, when given, receives the sum of the absolute values of the
 // terms.
 inline double log_density(const Model& m, const std::vector<double>& theta,
@@ -751,7 +737,7 @@ inline double log_density(const Model& m, const std::vector<double>& theta,
   MirHooks h;
   h.stmt = [&](const mir::Stmt& st) {
     if (st.kind != mir::Stmt::Decl || !st.read_transform) return false;
-    read_param(*current, st, d, reads, nullptr);
+    read_param(*current, st, d, reads);
     return true;
   };
   h.fun = [&](MirInterp& in, const mir::Expr& e, Entry* out) {
@@ -773,44 +759,6 @@ inline double log_density(const Model& m, const std::vector<double>& theta,
   in.run(m.prog->log_prob);
   if (magnitude) *magnitude += std::abs(reads.val());
   return reads.val() + jacobian + target;
-}
-
-// The constrained parameters on doubles, as CmdStan's write_array reads
-// them. Bounds see data, transformed data and earlier parameters.
-inline std::map<std::string, Entry> constrained(
-    const Model& m, const std::vector<double>& theta) {
-  std::map<std::string, Entry> out;
-  std::vector<double> th(theta.size());
-  for (size_t k = 0; k < th.size(); ++k)
-    th[k] = theta.at((size_t)m.free_order.at(k));
-  std::vector<int> ints;
-  stan::io::deserializer<double> d(th, ints);
-  double lp = 0.0;
-  MirInterp in(m.funs, "write_array parameters");
-  in.set_parent_env(m.shared_env.get());
-  // The statements among the reads compute bounds (a tuple temporary for
-  // `lower=foo().1`); those after the last read are the model's.
-  std::vector<const mir::Stmt*> flat;
-  std::function<void(const std::vector<mir::Stmt>&)> walk =
-      [&](const std::vector<mir::Stmt>& body) {
-        for (const auto& st : body) {
-          if (st.kind == mir::Stmt::Block || st.kind == mir::Stmt::SList)
-            walk(st.body);
-          else
-            flat.push_back(&st);
-        }
-      };
-  walk(m.prog->log_prob);
-  size_t end = 0;
-  for (size_t k = 0; k < flat.size(); ++k)
-    if (flat[k]->read_transform) end = k + 1;
-  for (size_t k = 0; k < end; ++k) {
-    if (flat[k]->read_transform)
-      read_param(in, *flat[k], d, lp, &out);
-    else if (in.exec(*flat[k]) != MirInterp::Flow::Next)
-      break;
-  }
-  return out;
 }
 
 struct PointResult {
