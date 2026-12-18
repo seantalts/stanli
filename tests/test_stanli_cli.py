@@ -577,7 +577,8 @@ def check_close_errors(work, files):
     result = run("summary", *files, "--csv-file", full, rc=1)
     assert "write to /dev/full failed" in result.stderr, result.stderr
     fails(work / "m.stan", work / "d.json", "optimize", "output",
-          f"file={full}", rc=1, says="write to /dev/full failed")
+          f"file={full}", "save_cmdstan_config=0", rc=1,
+          says="write to /dev/full failed")
     print("PASS a full disk fails the run (/dev/full)")
 
 
