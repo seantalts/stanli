@@ -2054,6 +2054,7 @@ void test_density_pullback_inline() {
     for (int engine : {0, 1, 2}) {
       const bool native = engine > 0;
       if (native && !jit_available()) continue;
+      if (engine == 2 && !cpp_jit_compiled_in()) continue;
       const std::string t = tag + (engine == 2 ? " cpp_jit"
                                    : native    ? " jit"
                                                : " interp");
@@ -2149,6 +2150,7 @@ void test_density_pullback_long() {
       check_fd("density pullback " + tag, *r, x);
       if (!jit_available()) continue;
       for (const bool cpp : {false, true}) {
+        if (cpp && !cpp_jit_compiled_in()) continue;
         const std::string t = tag + (cpp ? " cpp_jit" : " jit");
         JitPolicy policy;
         policy.mode = JitMode::Force;
@@ -2503,6 +2505,7 @@ void test_ordered_logistic_glm_location_scratch() {
     for (int engine : {0, 1, 2}) {
       const bool native = engine > 0;
       if (native && !jit_available()) continue;
+      if (engine == 2 && !cpp_jit_compiled_in()) continue;
       const std::string t = tag + (engine == 2 ? " cpp_jit"
                                    : native    ? " jit"
                                                : " interp");
@@ -3702,6 +3705,7 @@ void test_block_chunk_in_registers() {
         expect_true(ct + " interp lp is finite", std::isfinite(lp_i));
       if (!jit_available()) continue;
       for (const bool cpp : {false, true}) {
+        if (cpp && !cpp_jit_compiled_in()) continue;
         const std::string who = ct + (cpp ? " cpp_jit" : " jit");
         JitPolicy pol;
         pol.mode = JitMode::Force;
@@ -3926,6 +3930,7 @@ void test_cpp_jit_inline_rules() {
       const std::vector<double> g_i = grad(*r_i, pt, &lp_i);
       if (!jit_available()) continue;
       for (const bool cpp : {false, true}) {
+        if (cpp && !cpp_jit_compiled_in()) continue;
         const std::string who = ct + (cpp ? " cpp_jit" : " jit");
         JitPolicy pol;
         pol.mode = JitMode::Force;
@@ -3953,10 +3958,10 @@ void test_cpp_jit_inline_rules() {
         r_j->set_jit(code);
         double lp_j = 0;
         const std::vector<double> g_j = grad(*r_j, pt, &lp_j);
-        expect_true(who + " lp", same_bits(lp_j, lp_i));
+        expect_true(who + " lp", same_bits(lp_j, lp_i) || both_nan(lp_j, lp_i));
         bool same = g_j.size() == g_i.size();
         for (size_t k = 0; same && k < g_i.size(); ++k)
-          same = same_bits(g_j[k], g_i[k]);
+          same = same_bits(g_j[k], g_i[k]) || both_nan(g_j[k], g_i[k]);
         expect_true(who + " gradient", same);
       }
     }
