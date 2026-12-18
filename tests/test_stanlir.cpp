@@ -3794,15 +3794,19 @@ void test_block_chunk_invariant_target() {
 // Indices read from a Const table of ints (as preparation stores a data
 // index): an index check that every table element passes can go, and any
 // other table keeps its checks. lp = sum_k log(p[t[k]]) with a 0-based t,
-// and sum_k log(p[c[k] - 1]) with a 1-based c through CheckIndex. A table
-// with one element past the end, or one that is not an int, must fail as
-// the interpreter does, on every engine.
+// and sum_k log(p[c[k] - 1]) with a 1-based c that CheckIndex checks first
+// (that check stays; the Sub hides the table from the Extract). A 0-based
+// table with one element past the end, one below zero or one that is not
+// an int, and a 1-based one with a 0 or an element past the end, must fail
+// as the interpreter does, on every engine.
 void test_table_read_ranges() {
   constexpr int kTrips = 70, kLen = 40;
   std::vector<double> fits(kTrips);
   for (int k = 0; k < kTrips; ++k) fits[k] = (k * 7) % kLen;
-  std::vector<double> past = fits, half = fits, ones(kTrips), zero, over;
+  std::vector<double> past = fits, neg = fits, half = fits, ones(kTrips), zero,
+                      over;
   past[65] = kLen;
+  neg[30] = -1;
   half[3] = 2.5;
   for (int k = 0; k < kTrips; ++k) ones[k] = fits[k] + 1;
   zero = ones;
@@ -3841,7 +3845,8 @@ void test_table_read_ranges() {
     for (const auto* entries :
          one_based
              ? std::vector<const std::vector<double>*>{&ones, &zero, &over}
-             : std::vector<const std::vector<double>*>{&fits, &past, &half}) {
+             : std::vector<const std::vector<double>*>{&fits, &past, &neg,
+                                                       &half}) {
       auto M = make([&](Builder& b) {
         const ValueId pv = b.param(Type::vec(kLen));
         const ValueId t = b.constant_vec(*entries);
