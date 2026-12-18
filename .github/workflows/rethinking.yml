@@ -33,7 +33,7 @@ jobs:
           options(repos = c(STAN = "https://stan-dev.r-universe.dev",
                            CRAN = "https://cloud.r-project.org"))
           install.packages("remotes")
-          remotes::install_version("cmdstanr", "0.9.0", upgrade = "never")
+          remotes::install_github("stan-dev/cmdstanr@v0.9.0", upgrade = "never")
           remotes::install_version("ape", "5.8-1", upgrade = "never")
           remotes::install_version("MASS", "7.3-65", upgrade = "never")
           remotes::install_version("nlme", "3.1-169", upgrade = "never")

@@ -25,9 +25,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -1212,43 +1214,45 @@ void check_parfor_team_message_queue_propagation() {
   ir::ParForTeam team(2);
   const std::thread::id main_id = std::this_thread::get_id();
 
-  // First dispatch: run enough chunks with a brief yield/sleep so a helper
-  // worker executes at least one chunk without risking a spin-barrier deadlock.
+  // First dispatch: two chunks with a condition-variable rendezvous so both
+  // threads run exactly one chunk and the helper exits before main returns
+  // (keeping ParForTeam's throttle from marking the run unhelpful).
   {
     MessageQueue q1;
     ScopedThreadMessageQueue scope(&q1);
     struct State {
       std::thread::id main_id;
-      std::atomic<int> helper_runs{0};
-      std::atomic<int> main_runs{0};
-      std::atomic<bool> helper_saw_wrong_queue{false};
+      std::mutex mu;
+      std::condition_variable cv;
+      int helper_runs = 0;
+      int main_runs = 0;
+      bool helper_done = false;
+      bool helper_saw_wrong_queue = false;
       MessageQueue* expected_q;
-    } st{main_id, {0}, {0}, {false}, &q1};
+    } st{main_id, {}, {}, 0, 0, false, false, &q1};
 
     team.run(
-        16, &st,
+        2, &st,
         [](void* raw, size_t idx) {
           auto* s = static_cast<State*>(raw);
           if (std::this_thread::get_id() != s->main_id) {
-            if (s->helper_runs.fetch_add(1, std::memory_order_relaxed) == 0) {
-              // Give the main thread up to 500 ms to claim a chunk on loaded
-              // CI runners so the helper cannot drain all 16 items first.
-              for (int w = 0;
-                   w < 500 && s->main_runs.load(std::memory_order_relaxed) == 0;
-                   ++w)
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            if (current_thread_message_queue() != s->expected_q)
-              s->helper_saw_wrong_queue.store(true, std::memory_order_relaxed);
+            const bool wrong = current_thread_message_queue() != s->expected_q;
             emit_message("parfor_helper_q1_" + std::to_string(idx));
+            std::unique_lock<std::mutex> lk(s->mu);
+            ++s->helper_runs;
+            if (wrong) s->helper_saw_wrong_queue = true;
+            s->cv.notify_all();
+            s->cv.wait_for(lk, std::chrono::seconds(2),
+                           [&] { return s->main_runs > 0; });
+            s->helper_done = true;
+            s->cv.notify_all();
           } else {
-            if (s->main_runs.fetch_add(1, std::memory_order_relaxed) == 0) {
-              // Give the helper thread up to 500 ms to wake on loaded CI
-              // runners without risking a deadlock if only one thread can run.
-              for (int w = 0; w < 500 && s->helper_runs.load(
-                                             std::memory_order_relaxed) == 0;
-                   ++w)
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            {
+              std::unique_lock<std::mutex> lk(s->mu);
+              ++s->main_runs;
+              s->cv.notify_all();
+              s->cv.wait_for(lk, std::chrono::seconds(2),
+                             [&] { return s->helper_done; });
             }
             emit_message("parfor_main_q1_" + std::to_string(idx));
           }
@@ -1256,9 +1260,9 @@ void check_parfor_team_message_queue_propagation() {
         2);
 
     const std::string got = q1.take();
-    expect_true("parfor team: helper worker ran", st.helper_runs.load() > 0);
+    expect_true("parfor team: helper worker ran", st.helper_runs > 0);
     expect_true("parfor team: helper inherited caller queue",
-                !st.helper_saw_wrong_queue.load());
+                !st.helper_saw_wrong_queue);
     expect_true("parfor team: helper message captured in q1",
                 got.find("parfor_helper_q1_") != std::string::npos);
     expect_true("parfor team: main message captured in q1",
@@ -1272,26 +1276,34 @@ void check_parfor_team_message_queue_propagation() {
     ScopedThreadMessageQueue scope(&q_throw);
     struct ThrowState {
       std::thread::id main_id;
-      std::atomic<bool> helper_threw{false};
-      std::atomic<int> main_waits{0};
-    } st{main_id, {false}, {0}};
+      std::mutex mu;
+      std::condition_variable cv;
+      bool helper_threw = false;
+    } st{main_id, {}, {}, false};
     bool caught = false;
     try {
       team.run(
-          16, &st,
+          2, &st,
           [](void* raw, size_t) {
             auto* s = static_cast<ThrowState*>(raw);
             if (std::this_thread::get_id() != s->main_id) {
-              if (!s->helper_threw.exchange(true, std::memory_order_acq_rel)) {
+              bool should_throw = false;
+              {
+                std::lock_guard<std::mutex> lk(s->mu);
+                if (!s->helper_threw) {
+                  s->helper_threw = true;
+                  should_throw = true;
+                  s->cv.notify_all();
+                }
+              }
+              if (should_throw) {
                 emit_message("parfor_before_throw");
                 throw std::runtime_error("chunk failed");
               }
-            } else if (s->main_waits.fetch_add(1, std::memory_order_relaxed) ==
-                       0) {
-              for (int w = 0;
-                   w < 500 && !s->helper_threw.load(std::memory_order_acquire);
-                   ++w)
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            } else {
+              std::unique_lock<std::mutex> lk(s->mu);
+              s->cv.wait_for(lk, std::chrono::seconds(2),
+                             [&] { return s->helper_threw; });
             }
           },
           2);
@@ -1299,7 +1311,7 @@ void check_parfor_team_message_queue_propagation() {
       caught = (std::string(e.what()) == "chunk failed");
     }
     expect_true("parfor team: helper exception rethrown", caught);
-    expect_true("parfor team: helper actually threw", st.helper_threw.load());
+    expect_true("parfor team: helper actually threw", st.helper_threw);
     const std::string got = q_throw.take();
     expect_true("parfor team: message before throw captured",
                 got.find("parfor_before_throw") != std::string::npos);
@@ -1308,38 +1320,44 @@ void check_parfor_team_message_queue_propagation() {
   // Third dispatch after q_throw is destroyed, with NO queue installed on the
   // caller (nullptr): helper must observe nullptr, proving TLS was restored
   // after the throwing chunk rather than retaining a dangling pointer.
+  // If OS preemption during the first two dispatches caused ParForTeam's
+  // adaptive throttle to drop cap to 0, pump kProbe (64) dispatches (waiting
+  // only on the probe boundary attempts) to re-open a helper slot on the same
+  // worker thread.
   {
     ScopedThreadMessageQueue scope(nullptr);
     struct NullState {
       std::thread::id main_id;
-      std::atomic<int> helper_runs{0};
-      std::atomic<bool> helper_saw_nonnull{false};
-    } st{main_id, {0}, {false}};
-    team.run(
-        16, &st,
-        [](void* raw, size_t) {
-          auto* s = static_cast<NullState*>(raw);
-          if (std::this_thread::get_id() != s->main_id) {
-            s->helper_runs.fetch_add(1, std::memory_order_relaxed);
-            if (current_thread_message_queue() != nullptr)
-              s->helper_saw_nonnull.store(true, std::memory_order_relaxed);
-          } else {
-            // Wait briefly for a helper thread to pick up another item so a
-            // loaded runner cannot finish all 16 items on the main thread
-            // before the helper wakes.
-            const auto deadline = std::chrono::steady_clock::now() +
-                                  std::chrono::milliseconds(500);
-            while (s->helper_runs.load(std::memory_order_relaxed) == 0 &&
-                   std::chrono::steady_clock::now() < deadline) {
-              std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      std::mutex mu;
+      std::condition_variable cv;
+      int helper_runs = 0;
+      bool helper_saw_nonnull = false;
+      bool wait_for_helper = true;
+    } st{main_id, {}, {}, 0, false, true};
+    for (int attempt = 0; attempt < 130 && st.helper_runs == 0; ++attempt) {
+      st.wait_for_helper =
+          (attempt == 0 || attempt == 63 || attempt == 64 || attempt >= 127);
+      team.run(
+          2, &st,
+          [](void* raw, size_t) {
+            auto* s = static_cast<NullState*>(raw);
+            if (std::this_thread::get_id() != s->main_id) {
+              const bool nonnull = current_thread_message_queue() != nullptr;
+              std::lock_guard<std::mutex> lk(s->mu);
+              ++s->helper_runs;
+              if (nonnull) s->helper_saw_nonnull = true;
+              s->cv.notify_all();
+            } else if (s->wait_for_helper) {
+              std::unique_lock<std::mutex> lk(s->mu);
+              s->cv.wait_for(lk, std::chrono::milliseconds(200),
+                             [&] { return s->helper_runs > 0; });
             }
-          }
-        },
-        2);
-    expect_true("parfor team: helper ran with null queue",
-                st.helper_runs.load() > 0);
+          },
+          2);
+    }
+    expect_true("parfor team: helper ran with null queue", st.helper_runs > 0);
     expect_true("parfor team: helper TLS restored to nullptr after throw",
-                !st.helper_saw_nonnull.load());
+                !st.helper_saw_nonnull);
   }
 
   // Directly verify ScopedThreadMessageQueue restores outer queue on throw.
