@@ -276,6 +276,34 @@ bool Emitter::lower_unary(const Op& op) {
       return true;
     }
     default: {
+      // Stan Math's log1p (aux kLog1pChecked) and log1m: NaN comes back as
+      // x (log1m: -x), x < -1 (log1m: x > 1) throws, and any other x is
+      // std::log1p(x) (log1m: of -x). Only the throwing case calls the
+      // interpreter's unary_value, for its message.
+      const bool checked_log1p = u == UnaryOp::Log1p && op.aux == kLog1pChecked;
+      if (checked_log1p || u == UnaryOp::Log1m) {
+        const PureUnary log1p_fn = pure_unary((uint16_t)UnaryOp::Log1p, 0);
+        for (int64_t k = 0; k < n; ++k) {
+          const Value x = el(in(op, 0), k);
+          const Value bad = checked_log1p ? b().cmp(Cond::Lt, x, cf(-1.0))
+                                          : b().cmp(Cond::Gt, x, cf(1.0));
+          const mj::Block cold = branch_cold(bad);
+          const mj::Block cont = b().current();
+          b().set_block(cold);
+          // A plain call: unary_value reads only x, and the fast path's env
+          // must not see the stores that call_helper's flush would make
+          // here, on the cold path alone.
+          b().call((const void*)&h_unary, mj::sig_of(&h_unary),
+                   {F_, ci32((int32_t)op.sub), ci32((int32_t)op.aux), x,
+                    b().add(V_, ci((voff(out(op)) + k) * 8))});
+          fail_now();
+          b().set_block(cont);
+          const Value arg = checked_log1p ? x : b().neg(x);
+          const Value r = call_pure((const void*)log1p_fn, kSigUnary, {arg});
+          put(out(op), k, b().select(b().cmp(Cond::Ne, x, x), arg, r));
+        }
+        return true;
+      }
       // A libm function that cannot throw: call it directly, as the
       // interpreter's unary_value does. vm_vunary_disjoint runs InvLogit
       // and Log1pExp over four or more elements through block_math, whose
@@ -423,7 +451,10 @@ Value Emitter::index_of(ValueId v, int64_t size, mj::Block slow) {
       return iv.ctr;
     }
   Value i;
-  if (get_exact_int(v, 0, &i)) {
+  const bool exact = get_exact_int(v, 0, &i);
+  if (const auto* r = table_range(v); r && r->first >= 0 && r->second < size)
+    return exact ? b().sext(i) : b().f64_to_i64(get(v));
+  if (exact) {
     const Value x = b().sext(i);
     const Value bad = b().cmp(Cond::Uge, x, ci(size));
     const mj::Block cont = block();
@@ -522,21 +553,24 @@ bool Emitter::lower_extract(OpId oi, const Op& op, int depth) {
 
 bool Emitter::lower_check_index(OpId oi, const Op& op, int depth) {
   if (L(in(op, 0)) != 1) return false;
-  with_slow_path(oi, op, depth, [&](mj::Block slow) {
-    const Value r = get(in(op, 0));
-    // r < 1 (or NaN) or r > aux fails.
-    const Value bad =
-        b().bor(b().cmp(Cond::Ne, b().cmp(Cond::Ge, r, cf(1.0)), ci32(1)),
-                b().cmp(Cond::Gt, r, cf((double)op.aux)));
-    const mj::Block cont = block();
-    b().br_cond(bad, slow, {}, cont, {});
-    b().set_block(cont);
-    if (op.n_out > 0 && voff(out(op)) != voff(in(op, 0))) {
-      Value iv;
-      const bool exact = get_exact_int(in(op, 0), 0, &iv);
-      put(out(op), 0, r, iv, exact);
-    }
-  });
+  with_slow_path(
+      oi, op, depth,
+      [&](mj::Block slow) {
+        const Value r = get(in(op, 0));
+        // r < 1 (or NaN) or r > aux fails.
+        const Value bad =
+            b().bor(b().cmp(Cond::Ne, b().cmp(Cond::Ge, r, cf(1.0)), ci32(1)),
+                    b().cmp(Cond::Gt, r, cf((double)op.aux)));
+        const mj::Block cont = block();
+        b().br_cond(bad, slow, {}, cont, {});
+        b().set_block(cont);
+        if (op.n_out > 0 && voff(out(op)) != voff(in(op, 0))) {
+          Value iv;
+          const bool exact = get_exact_int(in(op, 0), 0, &iv);
+          put(out(op), 0, r, iv, exact);
+        }
+      },
+      true);  // check_index_fail always throws
   return true;
 }
 
@@ -643,7 +677,8 @@ void Emitter::fold_add(Value& c, Value& e, Value x) {
 
 bool Emitter::has_unary_pullback_into(UnaryOp u) {
   return u == UnaryOp::Neg || u == UnaryOp::Exp || u == UnaryOp::Log ||
-         u == UnaryOp::Square || u == UnaryOp::Sqrt || u == UnaryOp::Atan;
+         u == UnaryOp::Square || u == UnaryOp::Sqrt || u == UnaryOp::Atan ||
+         u == UnaryOp::Erfc;
 }
 
 Value Emitter::unary_pullback_into(UnaryOp u, Value s, const ValueFn& acc,
@@ -672,6 +707,30 @@ Value Emitter::unary_pullback_into(UnaryOp u, Value s, const ValueFn& acc,
       const Value t = b().select(fin, b().div(s, b().add(cf(1.0), xx)),
                                  b().div(b().div(s, rx), rx));
       return b().add(a, t);
+    }
+    case UnaryOp::Erfc: {
+      // The OP_ERFC row: s * erfc_slope(x) (optable.hpp), operation for
+      // operation. The slope is -2/sqrt(pi) * exp(-x x); for |x| > 2 the
+      // rounding error e of x x is put back as exp(-x x) * (1 - e). It is
+      // -0.0 where exp(-x x) underflows.
+      const Value a = acc(), rx = x();
+      const Value xx = b().mul(rx, rx);
+      const PureUnary exp_fn = pure_unary((uint16_t)UnaryOp::Exp, 0);
+      const Value ex =
+          call_pure((const void*)exp_fn, mj::sig_of(exp_fn), {b().neg(xx)});
+      const Value k = cf(-kTwoOverSqrtPi);
+      const Value c = b().mul(cf(134217729.0), rx);
+      const Value xh = b().sub(c, b().sub(c, rx));
+      const Value xl = b().sub(rx, xh);
+      const Value e = b().add(b().add(b().sub(b().mul(xh, xh), xx),
+                                      b().mul(b().mul(cf(2.0), xh), xl)),
+                              b().mul(xl, xl));
+      const Value far = b().mul(k, b().mul(ex, b().sub(cf(1.0), e)));
+      const Value near = b().mul(k, ex);
+      Value slope =
+          b().select(b().cmp(Cond::Le, b().abs(rx), cf(2.0)), near, far);
+      slope = b().select(b().cmp(Cond::Eq, ex, cf(0.0)), cf(-0.0), slope);
+      return b().add(a, b().mul(s, slope));
     }
     default:
       return Value{};
@@ -934,6 +993,36 @@ bool Emitter::lower_adj_accum(const Op& op) {
                                             (uint16_t)UnaryOp::Log, 0),
                                         kSigUnary, {rb})));
         if (cb >= 0) into(cb, b().div(b().mul(t, get(va)), rb));
+        return true;
+      }
+      if (bop == BinaryOp::Div) {
+        // binary_pullback_of<Div>: div_partials (kDivSafeGrouping) or
+        // div_partials_replay, each partial added to its cell (to 0.0 when
+        // the op overwrites).
+        const Value t = get(s), rb = get(vb), ret = b().div(t, rb);
+        Value db;
+        if (op.law == kDivSafeGrouping) {
+          // -out * (out == 0 ? t : ret)
+          const Value y = get(vy);
+          db = b().mul(b().neg(y),
+                       b().select(b().cmp(Cond::Eq, y, cf(0.0)), t, ret));
+        } else {
+          // b2 finite and nonzero ? -(t a) / b2 : -(t / b) (a / b)
+          const Value ra = get(va), b2 = b().mul(rb, rb);
+          const Value squared = b().div(b().neg(b().mul(t, ra)), b2);
+          const Value split = b().mul(b().neg(ret), b().div(ra, rb));
+          const Value fin = b().band(b().cmp(Cond::Gt, b2, cf(0.0)),
+                                     b().cmp(Cond::Lt, b2, cf(HUGE_VAL)));
+          db = b().select(fin, squared, split);
+        }
+        const auto into = [&](int64_t c, Value x) {
+          if (ow)
+            store_adj(c, b().add(cf(0.0), x));
+          else
+            acc_adj(c, x, false, false);
+        };
+        if (ca >= 0) into(ca, ret);
+        if (cb >= 0) into(cb, db);
         return true;
       }
       auto rule = std::make_unique<BinRule>();
@@ -1208,6 +1297,83 @@ void Emitter::set_src(KernelSlot& k, int q, ValueId v) {
   k.in_aux[q] = sop.aux;
 }
 
+// apply_dynamic_range inline: each ranged input's view (and, in a backward
+// call, its adjoint's) moves to elements lo..hi, or to none when hi < lo
+// (NaN included), and the context takes dyn_extent_in inputs. h_fill_ctxs
+// stored the rest of the context. A range that apply_dynamic_range rejects
+// takes h_kernel_dyn, which raises its error. Only ranged inputs in vals
+// fit, since a view in the pool or the data starts elsewhere.
+bool Emitter::ranged_call(const Op& op, const KernelSlot& k,
+                          const KernelSite& site, Value ctx, const void* fn,
+                          Value* rc) {
+  if (!(site.dyn_lengths & kDynamicRange)) return false;
+  const int e = k.dyn_extent_in;
+  const bool backward = k.call >= (uint8_t)KernelCall::BackwardPop;
+  // The primal values follow the originals in a backward call's inputs.
+  const int first = backward ? k.n : 0;
+  std::vector<int> ranged;
+  for (int q = 0; q < e && q < 6; ++q)
+    if (site.dyn_lengths & (1u << q)) {
+      if (k.in_src[q]) return false;
+      ranged.push_back(q);
+    }
+  if (e < 0 || e + 2 * (int)ranged.size() > k.n) return false;
+  for (size_t j = 0; j < 2 * ranged.size(); ++j)
+    if (L(in(op, first + e + (int)j)) != 1) return false;
+  // Every range is checked before any view moves.
+  std::vector<Value> begin, len;
+  Value bad = ci32(0);
+  for (size_t j = 0; j < ranged.size(); ++j) {
+    const Value lo = get(in(op, first + e + 2 * (int)j));
+    const Value hi = get(in(op, first + e + 2 * (int)j + 1));
+    const Value some = b().cmp(Cond::Ge, hi, lo);
+    const Value ok = b().band(
+        b().band(b().cmp(Cond::Ge, lo, cf(1.0)),
+                 b().cmp(Cond::Le, hi, cf((double)k.in_len[ranged[j]]))),
+        b().band(b().cmp(Cond::Eq, b().trunc(lo), lo),
+                 b().cmp(Cond::Eq, b().trunc(hi), hi)));
+    bad = b().bor(bad, b().band(some, b().cmp(Cond::Eq, ok, ci32(0))));
+    const Value l = b().f64_to_i64(lo), h = b().f64_to_i64(hi);
+    begin.push_back(b().select(some, b().sub(l, ci(1)), ci(0)));
+    len.push_back(b().select(some, b().add(b().sub(h, l), ci(1)), ci(0)));
+  }
+  const mj::Block cold = block({}, true), go = block(),
+                  done = block({Type::I32});
+  b().br_cond(bad, cold, {}, go, {});
+  b().set_block(go);
+  const auto view = [&](int32_t at, Value base, Value b0, Value n) {
+    store_ptr(b0.valid() ? b().add(base, b().shl(b0, ci(3))) : base, ctx, at,
+              kCtxTag);
+    b().store(n, ctx, at + (int32_t)offsetof(Desc, len), kCtxTag);
+  };
+  for (size_t j = 0; j < ranged.size(); ++j) {
+    const int q = ranged[j];
+    const int32_t at =
+        (int32_t)(offsetof(KernelCtx, in) + (size_t)q * sizeof(Desc));
+    view(at, b().add(V_, ci(k.in_off[q] * 8)), begin[j], len[j]);
+    if (backward) {
+      const int32_t aat =
+          (int32_t)(offsetof(KernelCtx, in_adj) + (size_t)q * sizeof(Desc));
+      if (k.in_adj[q] >= 0)
+        view(aat, b().add(A_, ci(k.in_adj[q] * 8)), begin[j], len[j]);
+      else
+        view(aat, ci(0), Value{}, len[j]);
+    }
+  }
+  b().store(ci32(e), ctx, (int32_t)offsetof(KernelCtx, n_in), kCtxTag);
+  const Value r = b().call((const void*)&stanli_ir_call,
+                           mj::sig_of(&stanli_ir_call), {ctx, ptr(fn), F_});
+  b().br(done, {r});
+  b().set_block(cold);
+  const Value rs =
+      b().call((const void*)&h_kernel_dyn, mj::sig_of(&h_kernel_dyn),
+               {F_, ptr((const void*)&k), ptr(fn)});
+  b().br(done, {rs});
+  b().set_block(done);
+  *rc = b().param(done, 0);
+  return true;
+}
+
 bool Emitter::lower_kernel(OpId oi, const Op& op) {
   if (op.sub > (uint16_t)KernelCall::BackwardRead) return false;
   if ((op.flags & kCompensated) && op.sub < (uint16_t)KernelCall::BackwardPop)
@@ -1346,9 +1512,15 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
   }
   const KernelFn fn = backward ? site.backward : site.forward;
   if (site.dyn_lengths) {
-    const Value rc =
-        b().call((const void*)&h_kernel_dyn, mj::sig_of(&h_kernel_dyn),
-                 {F_, ptr(ks.get()), ptr((const void*)fn)});
+    Value rc;
+    if (ranged_call(op, k, site, ctx, (const void*)fn, &rc)) {
+      code_.kernels.push_back(std::move(ks));
+      after();
+      check_rc(rc);
+      return true;
+    }
+    rc = b().call((const void*)&h_kernel_dyn, mj::sig_of(&h_kernel_dyn),
+                  {F_, ptr(ks.get()), ptr((const void*)fn)});
     code_.kernels.push_back(std::move(ks));
     after();
     check_rc(rc);

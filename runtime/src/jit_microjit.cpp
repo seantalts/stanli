@@ -524,7 +524,88 @@ Emitter::Emitter(const Module& m, uint32_t fn_idx, Code& code, Stats& st,
   count_fb_ = debug_env("STANLI_CPP_JIT_COUNT") != nullptr;
   force_slow_ = debug_env("STANLI_CPP_JIT_FORCE_SLOW") != nullptr;
   fn_consts_ = collect_fn_consts(m, fn_);
+  // A scalar Const that fill_once_ops marks (skip 1) is the only writer of
+  // its slot, and the runner fills that slot once, so every function may
+  // read it as its pool element, as Cranelift's SlotFacts::consts does. A
+  // callback's backward then sees the forward's constant indices.
+  for (uint32_t oi = 0; oi < (uint32_t)skip_.size(); ++oi) {
+    if (skip_[oi] != 1) continue;
+    const Op op = m.op(OpId{oi});
+    const ValueId y = m.out(op, 0);
+    if (m.types[y.v].size() == 1) fn_consts_.vals.emplace(y.v, m.pool[op.aux]);
+  }
+  collect_table_reads();
   build_alias_ranges();
+}
+
+void Emitter::collect_table_reads() {
+  // The [least, greatest] element of each fill-once Const whose elements
+  // are all ints that fit an I32, by the Const's value.
+  std::unordered_map<uint32_t, std::pair<int64_t, int64_t>> tables;
+  for (uint32_t oi = 0; oi < (uint32_t)skip_.size(); ++oi) {
+    if (skip_[oi] != 1) continue;
+    const Op op = m_.op(OpId{oi});
+    const ValueId y = m_.out(op, 0);
+    const int64_t n = m_.types[y.v].size();
+    int64_t lo = INT32_MAX, hi = INT32_MIN;
+    bool ok = n >= 1;
+    for (int64_t k = 0; ok && k < n; ++k) {
+      const double x = m_.pool[op.aux + k];
+      ok = x == std::trunc(x) && x >= INT32_MIN && x <= INT32_MAX;
+      if (ok) {
+        lo = std::min(lo, (int64_t)x);
+        hi = std::max(hi, (int64_t)x);
+      }
+    }
+    if (ok) tables.emplace(y.v, std::make_pair(lo, hi));
+  }
+  if (tables.empty()) return;
+  // Every writer of a value here must be such an Extract: any other op,
+  // region argument, function parameter or result takes it out (bad).
+  std::unordered_map<uint32_t, std::pair<int64_t, int64_t>> found;
+  std::unordered_set<uint32_t> bad;
+  for (const Region& r : m_.regions)
+    for (ValueId a : r.args) bad.insert(a.v);
+  for (const Function& f : m_.functions) {
+    for (ValueId p : f.params) bad.insert(p.v);
+    for (ValueId r : f.results) bad.insert(r.v);
+  }
+  for (uint32_t oi = 0; oi < (uint32_t)m_.num_ops(); ++oi) {
+    const Op op = m_.op(OpId{oi});
+    if (op.kind == OpKind::Extract && op.n_in == 2 && op.n_out == 1) {
+      const ValueId y = m_.out(op, 0);
+      const auto t = tables.find(m_.in(op, 0).v);
+      if (t != tables.end() && m_.types[y.v].size() == 1) {
+        auto [it, fresh] = found.emplace(y.v, t->second);
+        if (!fresh) {
+          it->second.first = std::min(it->second.first, t->second.first);
+          it->second.second = std::max(it->second.second, t->second.second);
+        }
+        continue;
+      }
+    }
+    for (int k = 0; k < op.n_out; ++k) bad.insert(m_.out(op, k).v);
+  }
+  // A value whose slot another value shares (slots are reused across
+  // lifetimes) is left out too, as fill_once_ops leaves such Consts out:
+  // only then does its slot hold one of its tables' elements at every read.
+  std::vector<uint32_t> by_start;
+  for (uint32_t v = 0; v < (uint32_t)m_.types.size(); ++v)
+    if (m_.types[v].size() > 0) by_start.push_back(v);
+  std::sort(by_start.begin(), by_start.end(), [&](uint32_t a, uint32_t b) {
+    return m_.val_offset[a] < m_.val_offset[b];
+  });
+  int64_t reach = INT64_MIN;
+  for (size_t i = 0; i < by_start.size(); ++i) {
+    const uint32_t v = by_start[i];
+    const int64_t off = m_.val_offset[v], end = off + m_.types[v].size();
+    if (off < reach ||
+        (i + 1 < by_start.size() && m_.val_offset[by_start[i + 1]] < end))
+      bad.insert(v);
+    reach = std::max(reach, end);
+  }
+  for (const auto& [v, r] : found)
+    if (!bad.count(v)) table_reads_.emplace(v, r);
 }
 
 namespace {
@@ -1195,9 +1276,27 @@ std::vector<int64_t> Emitter::loop_keys(const std::vector<RegionId>& body,
   return keys;
 }
 
+std::vector<int64_t> Emitter::int_keys(const ValueId* vs, size_t n) const {
+  std::vector<int64_t> keys;
+  for (size_t k = 0; k < n; ++k)
+    if (L(vs[k]) == 1 && m_.type(vs[k]).elem == Elem::I32)
+      keys.push_back(voff(vs[k]));
+  std::sort(keys.begin(), keys.end());
+  keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  return keys;
+}
+
+Value Emitter::key_int(int64_t key) {
+  const auto it = env_.find(key);
+  if (it != env_.end() && it->second.i.valid() && it->second.iexact)
+    return it->second.i;
+  return b().f64_to_i32(it != env_.end() ? it->second.v : load_key(key));
+}
+
 mj::Block Emitter::loop_head(const std::vector<int64_t>& keys,
                              const std::vector<Type>& extra_t,
-                             const std::vector<Value>& extra_v) {
+                             const std::vector<Value>& extra_v,
+                             const std::vector<int64_t>& ints) {
   std::vector<Type> types = extra_t;
   std::vector<Value> args = extra_v;
   for (int64_t key : keys) {
@@ -1205,21 +1304,35 @@ mj::Block Emitter::loop_head(const std::vector<int64_t>& keys,
     args.push_back(key < 0 ? getk(key)
                            : (env_.count(key) ? env_[key].v : getk(key)));
   }
+  for (int64_t key : ints) {
+    types.push_back(Type::I32);
+    args.push_back(key_int(key));
+  }
   const mj::Block head = block(types);
   b().br(head, args);
   b().set_block(head);
   for (size_t q = 0; q < keys.size(); ++q)
     env_[keys[q]] = Ent{b().param(head, (int)(extra_t.size() + q)), Value{},
                         false, true, kNone};
+  // The i32 param is f64_to_i32 of the double, but not exact: an I32 value
+  // need not hold an int (CheckIndex passes 1.5 through), and the body has
+  // not been lowered yet to show that every back edge carries one.
+  for (size_t q = 0; q < ints.size(); ++q) {
+    Ent& e = env_[ints[q]];
+    e.i = b().param(head, (int)(extra_t.size() + keys.size() + q));
+    e.iexact = false;
+  }
   return head;
 }
 
-std::vector<Value> Emitter::back_args(const std::vector<int64_t>& keys) {
+std::vector<Value> Emitter::back_args(const std::vector<int64_t>& keys,
+                                      const std::vector<int64_t>& ints) {
   std::vector<Value> args;
   for (int64_t key : keys) {
     const auto it = env_.find(key);
     args.push_back(it != env_.end() ? it->second.v : load_key(key));
   }
+  for (int64_t key : ints) args.push_back(key_int(key));
   return args;
 }
 
@@ -1473,7 +1586,8 @@ bool Emitter::lower_while(const Op& op, int depth) {
     if (L(before.args[k]) == 1) must.push_back(voff(before.args[k]));
   const std::vector<int64_t> keys =
       loop_keys({op.region_id(0), op.region_id(1)}, must);
-  const mj::Block head = loop_head(keys, {Type::I64}, {ci(0)});
+  const std::vector<int64_t> ints = int_keys(before.args.data(), nb);
+  const mj::Block head = loop_head(keys, {Type::I64}, {ci(0)}, ints);
   const Value n = b().param(head, 0);
   OpId y;
   emit_region(op.region_id(0), &y, depth + 1);
@@ -1500,7 +1614,7 @@ bool Emitter::lower_while(const Op& op, int depth) {
       }
   }
   std::vector<Value> args{b().add(n, ci(1))};
-  const std::vector<Value> ba = back_args(keys);
+  const std::vector<Value> ba = back_args(keys, ints);
   args.insert(args.end(), ba.begin(), ba.end());
   b().br(head, args);
   b().set_block(exit);
@@ -1533,7 +1647,8 @@ void Emitter::plain_loop(const Op& op, int depth, Value from, Value end) {
   std::vector<int64_t> keys = loop_keys({op.region_id(0)}, must);
   keys.erase(std::remove(keys.begin(), keys.end(), voff(body.args[0])),
              keys.end());
-  const mj::Block head = loop_head(keys, {Type::I64}, {from});
+  const std::vector<int64_t> ints = int_keys(carried, n_carried);
+  const mj::Block head = loop_head(keys, {Type::I64}, {from}, ints);
   const Value ctr = b().param(head, 0);
   const mj::Block bb = block(), exit = block();
   const Env at_head = env_;
@@ -1579,7 +1694,7 @@ void Emitter::plain_loop(const Op& op, int depth, Value from, Value end) {
       }
   }
   std::vector<Value> args{b().add(ctr, ci(1))};
-  const std::vector<Value> ba = back_args(keys);
+  const std::vector<Value> ba = back_args(keys, ints);
   args.insert(args.end(), ba.begin(), ba.end());
   b().br(head, args);
   b().set_block(exit);

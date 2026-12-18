@@ -446,16 +446,27 @@ struct VecGen {
     if (c != CastOp::ToF64 && c != CastOp::ToI32 && c != CastOp::ToI1)
       return false;
     if (c == CastOp::ToI32 && len == 1) {
-      e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
-        const Value v = e.get(x);
-        // !(v >= INT_MIN && v <= INT_MAX), NaN included.
-        const Value ok = b().band(b().cmp(Cond::Ge, v, e.cf((double)INT_MIN)),
-                                  b().cmp(Cond::Le, v, e.cf((double)INT_MAX)));
-        const mj::Block cont = e.block();
-        b().br_cond(ok, cont, {}, slow, {});
-        b().set_block(cont);
-        e.put(y, 0, b().trunc(v), b().f64_to_i32(v), true);
-      });
+      // A double that is exactly an i32 is in range, and trunc returns its
+      // bits (-0.0 included).
+      Value iv;
+      if (e.get_exact_int(x, 0, &iv)) {
+        e.put(y, 0, e.get(x), iv, true);
+        return true;
+      }
+      e.with_slow_path(
+          oi, op, depth,
+          [&](mj::Block slow) {
+            const Value v = e.get(x);
+            // !(v >= INT_MIN && v <= INT_MAX), NaN included.
+            const Value ok =
+                b().band(b().cmp(Cond::Ge, v, e.cf((double)INT_MIN)),
+                         b().cmp(Cond::Le, v, e.cf((double)INT_MAX)));
+            const mj::Block cont = e.block();
+            b().br_cond(ok, cont, {}, slow, {});
+            b().set_block(cont);
+            e.put(y, 0, b().trunc(v), b().f64_to_i32(v), true);
+          },
+          true);  // out of range, the interpreter always throws
       return true;
     }
     if (len == 1) return false;  // the scalar lowering takes the others

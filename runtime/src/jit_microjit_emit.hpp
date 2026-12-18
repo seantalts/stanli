@@ -236,6 +236,18 @@ class Emitter {
   mj::Target target_;
   int W_;  // f64 lanes per vector
   FnConsts fn_consts_;
+  // Scalars that only Extracts from fill-once Consts of integers write
+  // (Cranelift's SlotFacts::table_reads): value -> the least and greatest
+  // element of those tables. Wherever such a value is read, it is an exact
+  // int in that range, so an index check that the whole range passes can
+  // go. Preparation stores a data index (y[i], g[i]) this way.
+  std::unordered_map<uint32_t, std::pair<int64_t, int64_t>> table_reads_;
+  void collect_table_reads();
+  // The range of scalar v from table_reads_, if v is there.
+  const std::pair<int64_t, int64_t>* table_range(ValueId v) const {
+    const auto it = table_reads_.find(v.v);
+    return it == table_reads_.end() ? nullptr : &it->second;
+  }
   BlockPlanCache block_plans_;
   std::string err_;
 
@@ -433,14 +445,23 @@ class Emitter {
   };
   std::vector<int64_t> loop_keys(const std::vector<RegionId>& body,
                                  const std::vector<int64_t>& must);
+  // The keys of the scalar Stan ints among loop-carried values `vs`, which
+  // the header carries as i32 as well (see loop_head).
+  std::vector<int64_t> int_keys(const ValueId* vs, size_t n) const;
   // Opens the header with params (extra first, then one per key, taking
-  // their entry values); the environment then maps keys to the params.
+  // their entry values, then one i32 per key of `ints`); the environment
+  // then maps keys to the params, and each key of `ints` to its exact int.
   mj::Block loop_head(const std::vector<int64_t>& keys,
                       const std::vector<mj::Type>& extra_t,
-                      const std::vector<mj::Value>& extra_v);
+                      const std::vector<mj::Value>& extra_v,
+                      const std::vector<int64_t>& ints = {});
   // The back edge's arguments for `keys` (dirty values from the
-  // environment; the rest from memory), after storing what dies here.
-  std::vector<mj::Value> back_args(const std::vector<int64_t>& keys);
+  // environment; the rest from memory), then the ints of `ints`.
+  std::vector<mj::Value> back_args(const std::vector<int64_t>& keys,
+                                   const std::vector<int64_t>& ints = {});
+  // The int of the scalar Stan int in `key`: its exact shadow, or else the
+  // conversion of its double, which holds an int.
+  mj::Value key_int(int64_t key);
 
   // Each enclosing plain For loop variable: its value, its counter (i64)
   // and, with constant bounds, the range [lo, hi] that the counter takes.
@@ -487,6 +508,11 @@ class Emitter {
   bool lower_push_f64(const Op& op);
   bool lower_pop_f64(OpId oi, const Op& op, int depth);
   bool lower_kernel(OpId oi, const Op& op);
+  // A call at a site with run-time ranges, apply_dynamic_range inline (see
+  // jit_microjit_ops.cpp); false when the call does not fit, before any
+  // code is emitted.
+  bool ranged_call(const Op& op, const KernelSlot& k, const KernelSite& site,
+                   mj::Value ctx, const void* fn, mj::Value* rc);
   bool lower_if(const Op& op, int depth);
   bool lower_cold_if(const Op& op, int depth);
   bool lower_for(OpId oi, const Op& op, int depth);
