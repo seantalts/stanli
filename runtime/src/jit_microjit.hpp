@@ -72,14 +72,15 @@ namespace cppjit {
 bool built() noexcept;
 
 struct Stats {
-  uint64_t ops_native = 0;     // static ops lowered to machine code
-  uint64_t ops_fallback = 0;   // static ops that call the interpreter
-  uint64_t kernel_calls = 0;   // CallKernel/Rng sites
-  uint64_t block_loops = 0;    // FOR_BLOCK loops run as NEON blocks
-  uint64_t guarded_loops = 0;  // FOR_BLOCK loops native below the threshold
-  uint64_t vm_loops = 0;       // ... that hand longer loops to the VM
-  uint64_t pinned_fp = 0;      // loop-carried values kept in registers
-  uint64_t env_spills = 0;     // times the environment grew past kEnvCap
+  uint64_t ops_native = 0;      // static ops lowered to machine code
+  uint64_t ops_fallback = 0;    // static ops that call the interpreter
+  uint64_t kernel_calls = 0;    // CallKernel/Rng sites
+  uint64_t block_loops = 0;     // FOR_BLOCK loops run as NEON blocks
+  uint64_t guarded_loops = 0;   // FOR_BLOCK loops native below the threshold
+  uint64_t vm_loops = 0;        // ... that hand longer loops to the VM
+  uint64_t unrolled_loops = 0;  // For loops emitted as copies of the body
+  uint64_t pinned_fp = 0;       // loop-carried values kept in registers
+  uint64_t env_spills = 0;      // times the environment grew past kEnvCap
   uint64_t code_bytes = 0;
   double compile_us = 0;
   std::string fallback_kinds;  // "Kind.sub xN,..." of the fallback ops
@@ -108,7 +109,7 @@ struct KernelSlot {
   uint32_t ctx = 0;
   uint8_t variant = 0;
   // A site whose inputs have run-time lengths (KernelSite::dyn_lengths):
-  // h_kernel narrows the views as the interpreter does.
+  // h_kernel and h_kernel_dyn narrow the views as the interpreter does.
   uint8_t dyn_lengths = 0;
   int8_t dyn_extent_in = -1;
   int64_t dyn_capacity = 0;
@@ -283,6 +284,8 @@ int32_t h_unary_pb(IrFrame* f, uint32_t aux, uint32_t ow, double x, double y,
                    double t, double* cell) noexcept;
 int32_t h_binary_pb(IrFrame* f, const BinRule* r) noexcept;
 int32_t h_kernel(IrFrame* f, const KernelSlot* s) noexcept;
+// A fast-path call of kernel fn at a site with run-time lengths.
+int32_t h_kernel_dyn(IrFrame* f, const KernelSlot* s, const void* fn) noexcept;
 int32_t h_fill_ctxs(IrFrame* f, const CtxFill* c) noexcept;
 void h_fold_lp(IrFrame* f, double x) noexcept;
 void h_fold_cell(double* c, double* e, double x) noexcept;

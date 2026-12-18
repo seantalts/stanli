@@ -18,7 +18,7 @@ the tests hold each backend to it bit for bit.
 | `include/microjit/codegen.hpp` | `compile()` and `optimize()`. |
 | `include/microjit/exec.hpp` | `install()` and `release()`: W^X executable memory, fork safety, Win64 unwind registration. |
 | `src/opt.cpp` | Constant folding, IEEE-exact identities, value numbering, store-to-load forwarding, dead code removal. |
-| `src/regalloc.cpp` | Linear-scan register allocation, shared by both backends. |
+| `src/regalloc.cpp` | Linear-scan register allocation, shared by both backends. Where values outnumber registers, the values that keep one (and those that get callee-saved ones) are the set that saves the most memory accesses, found as a min-cost flow. |
 | `src/codegen.cpp` | The calling conventions, parallel moves, and the lowering of rounding and FMA to C helpers on tiers without them. |
 | `src/a64_enc.hpp`, `src/emit_a64.cpp` | ARM64 encoder and emitter (AAPCS64 and Apple's variant). |
 | `src/x64_enc.hpp`, `src/emit_x64.cpp` | x86-64 encoder and emitter (SysV and Win64). |

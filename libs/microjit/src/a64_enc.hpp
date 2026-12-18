@@ -55,7 +55,11 @@ class Asm {
     labels_.push_back(-1);
     return (int)labels_.size() - 1;
   }
-  void bind(int l) { labels_[(size_t)l] = (int64_t)w.size(); }
+  void bind(int l) {
+    labels_[(size_t)l] = (int64_t)w.size();
+    last_bind = w.size();
+  }
+  size_t last_bind = (size_t)-1;  // position of the last bound label
   bool bound(int l) const { return labels_[(size_t)l] >= 0; }
   bool finish() {
     for (const Fix& f : fixes_) {

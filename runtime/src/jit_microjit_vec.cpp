@@ -52,6 +52,12 @@ struct VecGen {
   // base + i * 8 (i an i64 element index).
   Value at(Value base, Value i) { return b().add(base, b().shl(i, ci(3))); }
 
+  // Memory tags (see kAliasFrame): an access anywhere in v's slots, in its
+  // first n slots, or in the first n elements of v's adjoint cell.
+  mj::MemTag vt(ValueId v) { return e.vrun(e.voff(v), e.L(v)); }
+  mj::MemTag vt(ValueId v, int64_t n) { return e.vrun(e.voff(v), n); }
+  mj::MemTag ct(ValueId v, int64_t n) { return e.arun(e.coff(v), n); }
+
   // Memory holds every element of v (vals) from here on (a scalar that
   // only the environment holds is stored).
   void in_mem(ValueId v) { e.flush_range(e.voff(v), e.voff(v) + e.L(v)); }
@@ -103,9 +109,10 @@ struct VecGen {
   // src do not overlap (or are the same for a copy, which then does
   // nothing): W elements a step, then the rest one at a time. When dst and
   // src lie in different arrays (`distinct`), a long move calls the bulk
-  // move instead; each element gets the same bits.
-  void add_or_copy(Value dst, Value src, int64_t n, bool copy,
-                   bool distinct = false) {
+  // move instead; each element gets the same bits. dt and st: the tags of
+  // the ranges that dst[0, n) and src[0, n) lie in.
+  void add_or_copy(Value dst, mj::MemTag dt, Value src, mj::MemTag st,
+                   int64_t n, bool copy, bool distinct = false) {
     if (distinct && n >= kBulkMin) {
       b().call(
           copy ? (const void*)&jit_bulk_copy : (const void*)&jit_bulk_add_adj,
@@ -117,18 +124,21 @@ struct VecGen {
     if (nv >= 2) {
       loop(nv, [&](Value k) {
         const Value off = b().shl(k, ci(3 + (W == 4 ? 2 : 1)));
-        const Value s = b().load(Type::F64V, b().add(src, off));
+        const Value s = b().load(Type::F64V, b().add(src, off), 0, st);
         const Value d = b().add(dst, off);
-        b().store(copy ? s : b().add(b().load(Type::F64V, d), s), d);
+        b().store(copy ? s : b().add(b().load(Type::F64V, d, 0, dt), s), d, 0,
+                  dt);
       });
     } else if (nv == 1) {
-      const Value s = b().load(Type::F64V, src);
-      b().store(copy ? s : b().add(b().load(Type::F64V, dst), s), dst);
+      const Value s = b().load(Type::F64V, src, 0, st);
+      b().store(copy ? s : b().add(b().load(Type::F64V, dst, 0, dt), s), dst, 0,
+                dt);
     }
     for (int64_t k = nv * W; k < n; ++k) {
       const int32_t d = (int32_t)(k * 8);
-      const Value s = b().load(Type::F64, src, d);
-      b().store(copy ? s : b().add(b().load(Type::F64, dst, d), s), dst, d);
+      const Value s = b().load(Type::F64, src, d, st);
+      b().store(copy ? s : b().add(b().load(Type::F64, dst, d, dt), s), dst, d,
+                dt);
     }
   }
   // An element of v at k as type t (F64, or F64V for W elements from k).
@@ -136,7 +146,7 @@ struct VecGen {
   // loop (a value got inside it would not dominate the code after it).
   Value elem(ValueId v, Value r, Value k, Type t) {
     if (e.L(v) == 1) return t == Type::F64 ? r : b().splat(r);
-    return b().load(t, at(vaddr(e.voff(v)), k));
+    return b().load(t, at(vaddr(e.voff(v)), k), 0, vt(v));
   }
   Value scalar_of(ValueId v) { return e.L(v) == 1 ? e.get(v) : Value{}; }
   // body(k, t) over k < n: W elements a step as F64V, then the rest one
@@ -153,9 +163,9 @@ struct VecGen {
   // cell[k * st] (+)= x(k) for k < n, in the order of the interpreter's
   // loop: with st = 0 every k adds into one cell, one after another, and
   // an overwrite leaves the last x there. neg: -x for an overwrite, cell -
-  // x otherwise.
-  void acc_cells(Value cell, int st, int64_t n, bool ow, bool neg,
-                 const std::function<Value(Value k, Type t)>& x) {
+  // x otherwise. ctag: the tag of cell[0, st ? n : 1).
+  void acc_cells(Value cell, mj::MemTag ctag, int st, int64_t n, bool ow,
+                 bool neg, const std::function<Value(Value k, Type t)>& x) {
     if (st == 1) {
       lanes(n, [&](Value k, Type t) {
         const Value a = at(cell, k), v = x(k, t);
@@ -163,39 +173,42 @@ struct VecGen {
         if (ow)
           r = neg ? b().neg(v) : v;
         else
-          r = neg ? b().sub(b().load(t, a), v) : b().add(b().load(t, a), v);
-        b().store(r, a);
+          r = neg ? b().sub(b().load(t, a, 0, ctag), v)
+                  : b().add(b().load(t, a, 0, ctag), v);
+        b().store(r, a, 0, ctag);
       });
       return;
     }
     if (ow) {
       const Value v = x(ci(n - 1), Type::F64);
-      b().store(neg ? b().neg(v) : v, cell);
+      b().store(neg ? b().neg(v) : v, cell, 0, ctag);
       return;
     }
     const std::vector<Value> c =
-        loop(ci(n), {b().load(Type::F64, cell)},
+        loop(ci(n), {b().load(Type::F64, cell, 0, ctag)},
              [&](Value k, std::vector<Value>& cur) {
                const Value v = x(k, Type::F64);
                cur[0] = neg ? b().sub(cur[0], v) : b().add(cur[0], v);
              });
-    b().store(c[0], cell);
+    b().store(c[0], cell, 0, ctag);
   }
 
-  // dst[k] = x (fill) or dst[k] += x for k < n.
-  void bcast(Value dst, Value x, int64_t n, bool fill) {
+  // dst[k] = x (fill) or dst[k] += x for k < n (dt: the tag of dst[0, n)).
+  void bcast(Value dst, mj::MemTag dt, Value x, int64_t n, bool fill) {
     const int W = e.W_;
     const int64_t nv = n / W;
     if (nv >= 1) {
       const Value xv = b().splat(x);
       loop(nv, [&](Value k) {
         const Value d = b().add(dst, b().shl(k, ci(3 + (W == 4 ? 2 : 1))));
-        b().store(fill ? xv : b().add(b().load(Type::F64V, d), xv), d);
+        b().store(fill ? xv : b().add(b().load(Type::F64V, d, 0, dt), xv), d, 0,
+                  dt);
       });
     }
     for (int64_t k = nv * W; k < n; ++k) {
       const int32_t d = (int32_t)(k * 8);
-      b().store(fill ? x : b().add(b().load(Type::F64, dst, d), x), dst, d);
+      b().store(fill ? x : b().add(b().load(Type::F64, dst, d, dt), x), dst, d,
+                dt);
     }
   }
 
@@ -243,28 +256,32 @@ struct VecGen {
       if (run) {
         const Value s = run_start(idx, size, len, slow);
         if (len == 1) {
-          e.put(y, 0, b().load_idx(Type::F64, vaddr(e.voff(x)), s, 3));
+          e.put(y, 0, b().load_idx(Type::F64, vaddr(e.voff(x)), s, 3, vt(x)));
           return;
         }
         e.flush_range(e.voff(y), e.voff(y) + len);
-        add_or_copy(vaddr(e.voff(y)), at(vaddr(e.voff(x)), s), len, true);
+        add_or_copy(vaddr(e.voff(y)), vt(y, len), at(vaddr(e.voff(x)), s),
+                    vt(x), len, true);
         wrote(y);
         return;
       }
       if (len == 1) {
         const Value raw = e.L(idx) == 1 ? e.get(idx)
                                         : b().load(Type::F64, e.V_,
-                                                   (int32_t)(e.voff(idx) * 8));
+                                                   (int32_t)(e.voff(idx) * 8),
+                                                   e.key_tag(e.voff(idx)));
         const Value i = checked(raw, size, slow);
-        e.put(y, 0, b().load_idx(Type::F64, vaddr(e.voff(x)), i, 3));
+        e.put(y, 0, b().load_idx(Type::F64, vaddr(e.voff(x)), i, 3, vt(x)));
         return;
       }
       const Value xb = vaddr(e.voff(x)), ib = vaddr(e.voff(idx)),
                   yb = vaddr(e.voff(y));
       e.forget_value(y);
       loop(len, [&](Value k) {
-        const Value i = checked(b().load_idx(Type::F64, ib, k, 3), size, slow);
-        b().store_idx(b().load_idx(Type::F64, xb, i, 3), yb, k, 3);
+        const Value i = checked(b().load_idx(Type::F64, ib, k, 3, vt(idx, len)),
+                                size, slow);
+        b().store_idx(b().load_idx(Type::F64, xb, i, 3, vt(x)), yb, k, 3,
+                      vt(y, len));
       });
       wrote(y);
     });
@@ -293,11 +310,13 @@ struct VecGen {
       const Value s = run_start(idx, size, lv, slow);
       e.flush_range(e.voff(y), e.voff(y) + size);
       if (e.voff(y) != e.voff(x))
-        add_or_copy(vaddr(e.voff(y)), vaddr(e.voff(x)), size, true);
+        add_or_copy(vaddr(e.voff(y)), vt(y), vaddr(e.voff(x)), vt(x), size,
+                    true);
       if (lv == 1)
-        b().store_idx(e.get(v), vaddr(e.voff(y)), s, 3);
+        b().store_idx(e.get(v), vaddr(e.voff(y)), s, 3, vt(y));
       else
-        add_or_copy(at(vaddr(e.voff(y)), s), vaddr(e.voff(v)), lv, true);
+        add_or_copy(at(vaddr(e.voff(y)), s), vt(y), vaddr(e.voff(v)), vt(v), lv,
+                    true);
       wrote(y);
     });
     return true;
@@ -322,7 +341,8 @@ struct VecGen {
         in_mem(x);
         e.flush_range(e.voff(y) + at_, e.voff(y) + at_ + e.L(x));
         e.forget_range(e.voff(y) + at_, e.voff(y) + at_ + e.L(x));
-        add_or_copy(vaddr(e.voff(y) + at_), vaddr(e.voff(x)), e.L(x), true);
+        add_or_copy(vaddr(e.voff(y) + at_), e.vrun(e.voff(y) + at_, e.L(x)),
+                    vaddr(e.voff(x)), vt(x), e.L(x), true);
       }
       at_ += e.L(x);
     }
@@ -339,7 +359,7 @@ struct VecGen {
         return true;
       }
       e.forget_value(y);
-      bcast(vaddr(e.voff(y)), s, n, true);
+      bcast(vaddr(e.voff(y)), vt(y, n), s, n, true);
       return true;
     }
     if (e.L(x) != n) return false;
@@ -351,7 +371,8 @@ struct VecGen {
     }
     in_mem(x);
     e.forget_value(y);
-    add_or_copy(vaddr(e.voff(y)), vaddr(e.voff(x)), n, true);
+    add_or_copy(vaddr(e.voff(y)), vt(y, n), vaddr(e.voff(x)), vt(x, n), n,
+                true);
     return true;
   }
 
@@ -368,8 +389,9 @@ struct VecGen {
       return true;
     }
     e.forget_value(y);
-    add_or_copy(vaddr(e.voff(y)), e.ptr(e.m_.pool.data() + op.aux), n, true,
-                true);
+    // The pool is not in a class (kAliasFrame).
+    add_or_copy(vaddr(e.voff(y)), vt(y, n), e.ptr(e.m_.pool.data() + op.aux),
+                mj::MemTag{}, n, true, true);
     return true;
   }
 
@@ -403,7 +425,7 @@ struct VecGen {
       e.forget_value(y);
       const Value xb = vaddr(e.voff(x)), yb = vaddr(e.voff(y));
       loop(len, [&](Value k) {
-        const Value v = b().load_idx(Type::F64, xb, k, 3);
+        const Value v = b().load_idx(Type::F64, xb, k, 3, vt(x, len));
         Value r = v;
         if (c == CastOp::ToI32) {
           const Value ok =
@@ -416,7 +438,7 @@ struct VecGen {
         } else if (c == CastOp::ToI1) {
           r = b().i32_to_f64(b().cmp(Cond::Ne, v, e.cf(0.0)));
         }
-        b().store_idx(r, yb, k, 3);
+        b().store_idx(r, yb, k, 3, vt(y, len));
       });
       wrote(y);
     });
@@ -429,7 +451,8 @@ struct VecGen {
     if (op.n_in == 1) {
       if (e.L(v) < e.L(y)) return false;
       e.forget_value(y);
-      add_or_copy(vaddr(e.voff(y)), aaddr(e.coff(v)), e.L(y), true, true);
+      add_or_copy(vaddr(e.voff(y)), vt(y), aaddr(e.coff(v)), ct(v, e.L(y)),
+                  e.L(y), true, true);
       return true;
     }
     if (op.n_in != 2 || e.L(y) != 1) return false;
@@ -439,7 +462,7 @@ struct VecGen {
     if (size >= (1ll << 31)) return false;
     e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
       const Value i = e.index_of(idx, size, slow);
-      e.put(y, 0, b().load_idx(Type::F64, aaddr(e.coff(v)), i, 3));
+      e.put(y, 0, b().load_idx(Type::F64, aaddr(e.coff(v)), i, 3, ct(v, size)));
     });
     return true;
   }
@@ -454,7 +477,10 @@ struct VecGen {
     const int64_t ld = e.L(d);
     const Value cb = aaddr(e.coff(d));
     if (mode == AdjMode::Lp) {
-      bcast(cb, b().load(Type::F64, e.F_, (int32_t)e.fo_.lp_adj), ld, ow);
+      bcast(cb, ct(d, ld),
+            b().load(Type::F64, e.F_, (int32_t)e.fo_.lp_adj,
+                     Emitter::kFramePtrTag),
+            ld, ow);
       wrote_adj();
       return true;
     }
@@ -462,7 +488,8 @@ struct VecGen {
     if (mode == AdjMode::Slice) {
       if (e.L(s) < (int64_t)op.aux + ld) return false;
       in_mem(s);
-      add_or_copy(cb, vaddr(e.voff(s) + op.aux), ld, ow, true);
+      add_or_copy(cb, ct(d, ld), vaddr(e.voff(s) + op.aux),
+                  e.vrun(e.voff(s) + op.aux, ld), ld, ow, true);
       wrote_adj();
       return true;
     }
@@ -470,18 +497,18 @@ struct VecGen {
     if (mode == AdjMode::Assign || ld == ls) {
       if (ls < ld) return false;
       in_mem(s);
-      add_or_copy(cb, vaddr(e.voff(s)), ld, ow || mode == AdjMode::Assign,
-                  true);
+      add_or_copy(cb, ct(d, ld), vaddr(e.voff(s)), vt(s, ld), ld,
+                  ow || mode == AdjMode::Assign, true);
     } else if (ld == 1) {  // AdjWholeSum
       in_mem(s);
       const Value sb = vaddr(e.voff(s));
-      const Value a0 = ow ? e.cf(0.0) : b().load(Type::F64, cb);
+      const Value a0 = ow ? e.cf(0.0) : b().load(Type::F64, cb, 0, ct(d, 1));
       const Value r = loop(ci(ls), {a0}, [&](Value k, std::vector<Value>& c) {
-        c[0] = b().add(c[0], b().load_idx(Type::F64, sb, k, 3));
+        c[0] = b().add(c[0], b().load_idx(Type::F64, sb, k, 3, vt(s)));
       })[0];
-      b().store(r, cb);
+      b().store(r, cb, 0, ct(d, 1));
     } else if (ls == 1) {  // AdjWholeBcast
-      bcast(cb, e.get(s), ld, ow);
+      bcast(cb, ct(d, ld), e.get(s), ld, ow);
     } else {
       return false;
     }
@@ -508,9 +535,11 @@ struct VecGen {
         const Value st = run_start(idx, size, ls, slow);
         if (ls == 1) {
           const Value p = at(cb, st);
-          b().store(b().add(b().load(Type::F64, p), e.get(s)), p);
+          b().store(b().add(b().load(Type::F64, p, 0, ct(d, size)), e.get(s)),
+                    p, 0, ct(d, size));
         } else {
-          add_or_copy(at(cb, st), vaddr(e.voff(s)), ls, false, true);
+          add_or_copy(at(cb, st), ct(d, size), vaddr(e.voff(s)), vt(s), ls,
+                      false, true);
         }
         wrote_adj();
         return;
@@ -521,7 +550,9 @@ struct VecGen {
         const Value raw = e.get(idx);
         const Value i = checked(raw, size, slow);
         const Value p = at(cb, i);
-        b().store(b().add(b().load(Type::F64, p), ls == 1 ? s0 : e.get(s)), p);
+        b().store(b().add(b().load(Type::F64, p, 0, ct(d, size)),
+                          ls == 1 ? s0 : e.get(s)),
+                  p, 0, ct(d, size));
         wrote_adj();
         return;
       }
@@ -530,10 +561,12 @@ struct VecGen {
           n_idx,
           [&](Value k) {
             const Value i =
-                checked(b().load_idx(Type::F64, ib, k, 3), size, slow);
-            const Value x = ls == 1 ? s0 : b().load_idx(Type::F64, sb, k, 3);
+                checked(b().load_idx(Type::F64, ib, k, 3, vt(idx)), size, slow);
+            const Value x =
+                ls == 1 ? s0 : b().load_idx(Type::F64, sb, k, 3, vt(s));
             const Value p = at(cb, i);
-            b().store(b().add(b().load(Type::F64, p), x), p);
+            b().store(b().add(b().load(Type::F64, p, 0, ct(d, size)), x), p, 0,
+                      ct(d, size));
           },
           (op.law & kDescending) != 0);
       wrote_adj();
@@ -552,37 +585,44 @@ struct VecGen {
     const Value cb = aaddr(e.coff(d)), ccb = vaddr(e.voff(c)),
                 sb = vaddr(e.voff(seed));
     const Value c0 = lc == 1 ? e.get(c) : Value{};
+    // d's cell: ld elements, of which the loops below touch len (or one).
+    const mj::MemTag dt = ct(d, ld == 1 ? 1 : len);
     // A lane takes the seed when (c != 0) == want (NaN counts as nonzero).
     const auto take = [&](Value cv) {
       return b().cmp(want ? Cond::Ne : Cond::Eq, cv, e.cf(0.0));
     };
     if (len == 1) {
-      const Value cv = lc == 1 ? c0 : b().load(Type::F64, ccb);
-      const Value old = b().load(Type::F64, cb);
-      b().store(b().select(take(cv), b().add(old, e.get(seed)), old), cb);
+      const Value cv = lc == 1 ? c0 : b().load(Type::F64, ccb, 0, vt(c, 1));
+      const Value old = b().load(Type::F64, cb, 0, dt);
+      b().store(b().select(take(cv), b().add(old, e.get(seed)), old), cb, 0,
+                dt);
       wrote_adj();
       return true;
     }
     if (ld == 1) {
       // The cell changes only when some lane matches; the sum starts from
       // it.
-      const Value a0 = b().load(Type::F64, cb);
+      const Value a0 = b().load(Type::F64, cb, 0, dt);
       const std::vector<Value> r =
           loop(ci(len), {a0}, [&](Value k, std::vector<Value>& cc) {
-            const Value cv = lc == 1 ? c0 : b().load_idx(Type::F64, ccb, k, 3);
-            const Value sum = b().add(cc[0], b().load_idx(Type::F64, sb, k, 3));
+            const Value cv =
+                lc == 1 ? c0 : b().load_idx(Type::F64, ccb, k, 3, vt(c, len));
+            const Value sum = b().add(
+                cc[0], b().load_idx(Type::F64, sb, k, 3, vt(seed, len)));
             cc[0] = b().select(take(cv), sum, cc[0]);
           });
-      b().store(r[0], cb);
+      b().store(r[0], cb, 0, dt);
       wrote_adj();
       return true;
     }
     loop(len, [&](Value k) {
-      const Value cv = lc == 1 ? c0 : b().load_idx(Type::F64, ccb, k, 3);
+      const Value cv =
+          lc == 1 ? c0 : b().load_idx(Type::F64, ccb, k, 3, vt(c, len));
       const Value p = at(cb, k);
-      const Value old = b().load(Type::F64, p);
-      const Value sum = b().add(old, b().load_idx(Type::F64, sb, k, 3));
-      b().store(b().select(take(cv), sum, old), p);
+      const Value old = b().load(Type::F64, p, 0, dt);
+      const Value sum =
+          b().add(old, b().load_idx(Type::F64, sb, k, 3, vt(seed, len)));
+      b().store(b().select(take(cv), sum, old), p, 0, dt);
     });
     wrote_adj();
     return true;
@@ -627,8 +667,8 @@ struct VecGen {
         const Value a = at(cb, k);
         const Value base =
             ow ? (t == Type::F64 ? e.cf(0.0) : b().splat(e.cf(0.0)))
-               : b().load(t, a);
-        b().store(b().add(base, v), a);
+               : b().load(t, a, 0, ct(d, n));
+        b().store(b().add(base, v), a, 0, ct(d, n));
       });
       wrote_adj();
       return true;
@@ -676,10 +716,12 @@ struct VecGen {
           return b().mul(sk, elem(other, r, k, t));
         };
       };
-      if (act_a) acc_cells(aaddr(e.coff(da)), sa, n, ow, false, term(vb, rb));
+      if (act_a)
+        acc_cells(aaddr(e.coff(da)), ct(da, sa ? n : 1), sa, n, ow, false,
+                  term(vb, rb));
       if (act_b)
-        acc_cells(aaddr(e.coff(db)), sb, n, ow, bo == BinaryOp::Sub,
-                  term(va, ra));
+        acc_cells(aaddr(e.coff(db)), ct(db, sb ? n : 1), sb, n, ow,
+                  bo == BinaryOp::Sub, term(va, ra));
       wrote_adj();
       return true;
     }
@@ -740,12 +782,15 @@ struct VecGen {
             return b().mul(elem(s, Value{}, k, t), elem(other, r, k, t));
           };
         };
+        const auto cell_tag = [&](int i) { return ct(cell[i], st[i] ? n : 1); };
         if (act[0])
-          acc_cells(aaddr(e.coff(da)), st[0], n, ow, neg_p, prod(vb, rb));
+          acc_cells(aaddr(e.coff(da)), cell_tag(0), st[0], n, ow, neg_p,
+                    prod(vb, rb));
         if (act[1])
-          acc_cells(aaddr(e.coff(db)), st[1], n, ow, neg_p, prod(va, ra));
+          acc_cells(aaddr(e.coff(db)), cell_tag(1), st[1], n, ow, neg_p,
+                    prod(va, ra));
         if (act[2])
-          acc_cells(aaddr(e.coff(dc)), st[2], n, ow, neg_c,
+          acc_cells(aaddr(e.coff(dc)), cell_tag(2), st[2], n, ow, neg_c,
                     [&](Value k, Type t) { return elem(s, Value{}, k, t); });
         wrote_adj();
         return true;
@@ -810,18 +855,21 @@ struct VecGen {
   }
 
   // fold_add(cell[i], x, comp[i]) when the cell has a compensation cell,
-  // else cell[i] += x (cb, eb: the cell and compensation bases).
-  void fold_at(Value cb, Value eb, Value i, Value x) {
+  // else cell[i] += x (cb, eb: the cell and compensation bases; ctag,
+  // etag: the tags of the ranges that cb[i] and eb[i] lie in).
+  void fold_at(Value cb, mj::MemTag ctag, Value eb, mj::MemTag etag, Value i,
+               Value x) {
     const Value p = at(cb, i);
     if (!eb.valid()) {
-      b().store(b().add(b().load(Type::F64, p), x), p);
+      b().store(b().add(b().load(Type::F64, p, 0, ctag), x), p, 0, ctag);
       return;
     }
     const Value q = at(eb, i);
-    Value c = b().load(Type::F64, p), ee = b().load(Type::F64, q);
+    Value c = b().load(Type::F64, p, 0, ctag),
+          ee = b().load(Type::F64, q, 0, etag);
     e.fold_add(c, ee, x);
-    b().store(c, p);
-    b().store(ee, q);
+    b().store(c, p, 0, ctag);
+    b().store(ee, q, 0, etag);
   }
 
   // A compensated InsertPull with one scalar index into a scalar cell:
@@ -839,10 +887,11 @@ struct VecGen {
     e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
       const Value i = e.index_of(idx, size, slow);
       const Value px = at(aaddr(e.coff(xp)), i);
-      const Value x = b().load(Type::F64, px);
-      fold_at(aaddr(e.coff(d)), eoff >= 0 ? b().add(e.A_, ci(eoff)) : Value{},
-              ci(0), x);
-      b().store(e.cf(0.0), px);
+      const Value x = b().load(Type::F64, px, 0, ct(xp, size));
+      fold_at(aaddr(e.coff(d)), ct(d, 1),
+              eoff >= 0 ? b().add(e.A_, ci(eoff)) : Value{},
+              e.arun(eoff / 8, 1), ci(0), x);
+      b().store(e.cf(0.0), px, 0, ct(xp, size));
       wrote_adj();
     });
     return true;
@@ -893,7 +942,8 @@ struct VecGen {
       if (ld >= (1ll << 31)) return false;
       e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
         const Value i = e.index_of(idx, ld, slow);
-        fold_at(aaddr(e.coff(d)), ebase(), i, e.get(s));
+        fold_at(aaddr(e.coff(d)), ct(d, ld), ebase(), e.arun(eoff / 8, ld), i,
+                e.get(s));
         wrote_adj();
       });
       return true;
@@ -923,25 +973,27 @@ struct VecGen {
     if (!c_steps) {
       // One cell: carry c (and e) through the loop.
       const Value p = cb;
-      std::vector<Value> init{b().load(Type::F64, p)};
-      if (eb.valid()) init.push_back(b().load(Type::F64, eb));
+      const mj::MemTag pt = ct(d, 1), et = e.arun(eoff / 8, 1);
+      std::vector<Value> init{b().load(Type::F64, p, 0, pt)};
+      if (eb.valid()) init.push_back(b().load(Type::F64, eb, 0, et));
       const std::vector<Value> r =
           loop(ci(n), init, [&](Value k, std::vector<Value>& cc) {
-            const Value x = b().load_idx(Type::F64, sb, k, 3);
+            const Value x = b().load_idx(Type::F64, sb, k, 3, e.vrun(s_off, n));
             if (eb.valid()) {
               e.fold_add(cc[0], cc[1], x);
             } else {
               cc[0] = b().add(cc[0], x);
             }
           });
-      b().store(r[0], p);
-      if (eb.valid()) b().store(r[1], eb);
+      b().store(r[0], p, 0, pt);
+      if (eb.valid()) b().store(r[1], eb, 0, et);
       wrote_adj();
       return true;
     }
     loop(n, [&](Value k) {
-      const Value x = s_steps ? b().load_idx(Type::F64, sb, k, 3) : s0;
-      fold_at(cb, eb, k, x);
+      const Value x =
+          s_steps ? b().load_idx(Type::F64, sb, k, 3, e.vrun(s_off, n)) : s0;
+      fold_at(cb, ct(d, n), eb, e.arun(eoff / 8, n), k, x);
     });
     wrote_adj();
     return true;
@@ -965,17 +1017,17 @@ struct VecGen {
       const Value cb = aaddr(e.coff(v));
       if (run) {
         const Value st = run_start(idx, size, (int64_t)op.aux, slow);
-        bcast(at(cb, st), e.cf(0.0), (int64_t)op.aux, true);
+        bcast(at(cb, st), ct(v, size), e.cf(0.0), (int64_t)op.aux, true);
       } else if (vec) {
         const Value ib = vaddr(e.voff(idx));
         loop(e.L(idx), [&](Value k) {
           const Value i =
-              checked(b().load_idx(Type::F64, ib, k, 3), size, slow);
-          b().store_idx(e.cf(0.0), cb, i, 3);
+              checked(b().load_idx(Type::F64, ib, k, 3, vt(idx)), size, slow);
+          b().store_idx(e.cf(0.0), cb, i, 3, ct(v, size));
         });
       } else {
         const Value i = e.index_of(idx, size, slow);
-        b().store_idx(e.cf(0.0), cb, i, 3);
+        b().store_idx(e.cf(0.0), cb, i, 3, ct(v, size));
       }
       wrote_adj();
     });
@@ -1000,6 +1052,8 @@ struct VecGen {
     // dst and xp are different cells (the interpreter would also read what
     // it zeroes otherwise).
     if (overlap(e.coff(dst), lv, e.coff(xp), size)) return false;
+    // cv[0, lv) and cx[0, size): the loops below stay inside them.
+    const mj::MemTag dtag = ct(dst, lv), xtag = ct(xp, size);
     in_mem(idx);
     e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
       const Value cv = aaddr(e.coff(dst)), cx = aaddr(e.coff(xp));
@@ -1008,27 +1062,32 @@ struct VecGen {
         const Value xs = at(cx, st);
         loop(lv, [&](Value k) {
           const Value p = at(cv, k), q = at(xs, k);
-          b().store(b().add(b().load(Type::F64, p), b().load(Type::F64, q)), p);
-          b().store(e.cf(0.0), q);
+          b().store(b().add(b().load(Type::F64, p, 0, dtag),
+                            b().load(Type::F64, q, 0, xtag)),
+                    p, 0, dtag);
+          b().store(e.cf(0.0), q, 0, xtag);
         });
       } else if (vec) {
         const Value ib = vaddr(e.voff(idx));
         loop(
             e.L(idx),
             [&](Value k) {
-              const Value i =
-                  checked(b().load_idx(Type::F64, ib, k, 3), size, slow);
+              const Value i = checked(
+                  b().load_idx(Type::F64, ib, k, 3, vt(idx)), size, slow);
               const Value p = lv == 1 ? cv : at(cv, k), q = at(cx, i);
-              b().store(b().add(b().load(Type::F64, p), b().load(Type::F64, q)),
-                        p);
-              b().store(e.cf(0.0), q);
+              b().store(b().add(b().load(Type::F64, p, 0, dtag),
+                                b().load(Type::F64, q, 0, xtag)),
+                        p, 0, dtag);
+              b().store(e.cf(0.0), q, 0, xtag);
             },
             true);
       } else {
         const Value i = e.index_of(idx, size, slow);
         const Value q = at(cx, i);
-        b().store(b().add(b().load(Type::F64, cv), b().load(Type::F64, q)), cv);
-        b().store(e.cf(0.0), q);
+        b().store(b().add(b().load(Type::F64, cv, 0, dtag),
+                          b().load(Type::F64, q, 0, xtag)),
+                  cv, 0, dtag);
+        b().store(e.cf(0.0), q, 0, xtag);
       }
       wrote_adj();
     });
@@ -1138,11 +1197,13 @@ struct VecGen {
                     {cb, xb, ci(n), t});
         continue;
       }
+      // Class 0: the run starts sa and sb are not checked here.
       loop(n, [&](Value k) {
         const Value p = at(xb, k);
         Value x = b().add(e.cf(0.0), b().mul(t, b().load(Type::F64, p)));
         if (comp) {
-          fold_at(cb, eb, k, b().add(e.cf(-0.0), x));
+          fold_at(cb, mj::MemTag{}, eb, mj::MemTag{}, k,
+                  b().add(e.cf(-0.0), x));
         } else {
           const Value q = at(cb, k);
           b().store(b().add(b().load(Type::F64, q), x), q);
@@ -1268,7 +1329,7 @@ struct VecGen {
         r = b().mul(x, z);
       else
         r = b().div(x, z);
-      b().store(r, at(yb, k));
+      b().store(r, at(yb, k), 0, vt(y));
     });
     return true;
   }
@@ -1294,18 +1355,18 @@ struct VecGen {
     if (lane_op) {
       // -x, fabs (the sign bit cleared) and x * x, as the interpreter.
       lanes(n, [&](Value k, Type t) {
-        const Value v = b().load(t, at(xb, k));
+        const Value v = b().load(t, at(xb, k), 0, vt(x));
         const Value r = u == UnaryOp::Neg    ? b().neg(v)
                         : u == UnaryOp::Fabs ? b().abs(v)
                                              : b().mul(v, v);
-        b().store(r, at(yb, k));
+        b().store(r, at(yb, k), 0, vt(y));
       });
       return true;
     }
     loop(n, [&](Value k) {
       b().store(e.call_pure((const void*)f, Sig{Type::F64, {Type::F64}},
-                            {b().load(Type::F64, at(xb, k))}),
-                at(yb, k));
+                            {b().load(Type::F64, at(xb, k), 0, vt(x))}),
+                at(yb, k), 0, vt(y));
     });
     return true;
   }
@@ -1336,7 +1397,7 @@ struct VecGen {
           b().cmp(conds[op.sub], elem(a, ra, k, t), elem(c, rc, k, t));
       b().store(
           t == Type::F64 ? b().i32_to_f64(m) : b().vselect(m, one_v, zero_v),
-          at(yb, k));
+          at(yb, k), 0, vt(y));
     });
     return true;
   }
@@ -1355,21 +1416,24 @@ struct VecGen {
         (int32_t)(bit ? (read ? fo.tape_bit_cursor : fo.tape_bit_top)
                       : (read ? fo.tape_trip_cursor : fo.tape_trip_top));
     e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
-      const Value p0 = b().load(Type::I64, e.F_, pos);
+      const Value p0 = b().load(Type::I64, e.F_, pos, Emitter::kFrameTag);
       const mj::Block cont = e.block();
       // Underflow: the interpreter raises it.
       b().br_cond(b().cmp(Cond::Lt, p0, ci(1)), slow, {}, cont, {});
       b().set_block(cont);
       const Value p = b().sub(p0, ci(1));
-      b().store(p, e.F_, pos);
+      b().store(p, e.F_, pos, Emitter::kFrameTag);
+      // The bit and trip arrays are not in a class (kAliasFrame).
       if (bit) {
-        const Value words = e.load_ptr(e.F_, (int32_t)fo.tape_bits);
+        const Value words =
+            e.load_ptr(e.F_, (int32_t)fo.tape_bits, Emitter::kFrameTag);
         const Value w = b().load_idx(Type::I64, words, b().lshr(p, ci(6)), 3);
         const Value one = b().band(b().lshr(w, b().band(p, ci(63))), ci(1));
         const Value i = b().narrow(one);
         e.put(y, 0, b().i32_to_f64(i), i, true);
       } else {
-        const Value trips = e.load_ptr(e.F_, (int32_t)fo.tape_trips);
+        const Value trips =
+            e.load_ptr(e.F_, (int32_t)fo.tape_trips, Emitter::kFrameTag);
         const Value t = b().load_idx(Type::I64, trips, p, 3);
         e.put(y, 0, b().i64_to_f64(t));
       }
@@ -1403,7 +1467,7 @@ struct VecGen {
     if (comp) init.push_back(e.getk(kKeyLpComp));
     const std::vector<Value> r =
         loop(ci(n), init, [&](Value k, std::vector<Value>& c) {
-          const Value v = b().load_idx(Type::F64, xb, k, 3);
+          const Value v = b().load_idx(Type::F64, xb, k, 3, vt(x));
           if (comp)
             e.fold_add(c[0], c[1], v);
           else

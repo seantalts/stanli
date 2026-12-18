@@ -16,6 +16,8 @@
 #include <cfenv>
 #include <functional>
 
+#include "../src/regalloc.hpp"
+#include "fuzz_gen.hpp"
 #include "wasm_node.hpp"
 
 using namespace mjt;
@@ -1103,6 +1105,291 @@ void test_hot_calls() {
         Type::Void, W);
 }
 
+// pick_intervals against brute force: random sets of up to 11 intervals
+// (touching ones and empty ones among them), k = 1..4.
+void test_pick_intervals() {
+  Rng r(11);
+  for (int it = 0; it < 3000; ++it) {
+    const int n = 1 + (int)r.below(11), k = 1 + (int)r.below(4);
+    std::vector<int32_t> s(n), e(n);
+    std::vector<double> w(n);
+    for (int i = 0; i < n; ++i) {
+      s[i] = (int32_t)r.below(12);
+      e[i] = s[i] + (int32_t)r.below(8) - (r.coin(10) ? 2 : 0);
+      w[i] = r.coin(10) ? 0.0 : (double)(1 + r.below(40)) / 4;
+    }
+    auto fits = [&](uint32_t mask) {
+      for (int32_t x = -2; x < 24; ++x) {  // overlap over (x, x + 1)
+        int c = 0;
+        for (int i = 0; i < n; ++i)
+          if ((mask >> i) & 1u) c += s[i] <= x && e[i] >= x + 1;
+        if (c > k) return false;
+      }
+      for (int i = 0; i < n; ++i)
+        if (((mask >> i) & 1u) && (s[i] >= e[i] || w[i] <= 0)) return false;
+      return true;
+    };
+    double best = 0;
+    for (uint32_t m = 0; m < (1u << n); ++m) {
+      if (!fits(m)) continue;
+      double t = 0;
+      for (int i = 0; i < n; ++i)
+        if ((m >> i) & 1u) t += w[i];
+      best = std::max(best, t);
+    }
+    const std::vector<uint8_t> p = pick_intervals(s, e, w, k);
+    uint32_t pm = 0;
+    double got = 0;
+    for (int i = 0; i < n; ++i)
+      if (p[(size_t)i]) {
+        pm |= 1u << i;
+        got += w[i];
+      }
+    if (!fits(pm) || got != best) {
+      expect(false, "pick_intervals is optimal (case " + std::to_string(it) +
+                        ": " + std::to_string(got) + " vs " +
+                        std::to_string(best) + ")");
+      return;
+    }
+  }
+  expect(true, "pick_intervals is optimal");
+}
+
+// Values that cross calls compete for the callee-saved registers. Four
+// long-lived values are each used three times per trip of a loop and live
+// through two more loops, each with a call per trip and as many values
+// across it as there are callee-saved registers. Giving the long values
+// registers saves 4 x 17 (a store and a reload around each loop's
+// calls), but costs 4 values of each later loop theirs (4 x 2 x 16), so
+// they must not get them. a64: 8 (d8-d15); Win64: 10 (xmm6-15).
+void test_callee_saved_choice() {
+  auto body = [](int nloc) {
+    return [nloc](Builder& b, bool ms) {
+      std::vector<Value> lng;
+      for (int i = 0; i < 4; ++i) lng.push_back(ld(b, Type::F64, 40 + i));
+      auto loop = [&](const std::function<void(Value)>& trip) {
+        Block head = b.block({Type::I64}), body = b.block(), done = b.block();
+        b.br(head, {b.ci64(0)});
+        b.set_block(head);
+        Value k = b.param(head, 0);
+        b.br_cond(b.cmp(Cond::Lt, k, b.ci64(3)), body, {}, done, {});
+        b.set_block(body);
+        trip(k);
+        b.br(head, {b.add(k, b.ci64(1))});
+        b.set_block(done);
+      };
+      loop([&](Value k) {
+        Value x = b.load_idx(Type::F64, b.arg(0), k, 3);
+        for (int i = 0; i < 4; ++i) {
+          Value y = b.mul(b.add(x, lng[(size_t)i]), lng[(size_t)i]);
+          b.store_idx(b.sub(y, lng[(size_t)i]), b.arg(1),
+                      b.add(k, b.ci64(8 * i)), 3);
+        }
+      });
+      for (int rep = 0; rep < 2; ++rep)
+        loop([&](Value k) {
+          std::vector<Value> loc;
+          for (int i = 0; i < nloc; ++i)
+            loc.push_back(
+                b.load_idx(Type::F64, b.arg(0), b.add(k, b.ci64(i + 1)), 3));
+          Value c = call_h(b, ms, 7, {b.load_idx(Type::F64, b.arg(0), k, 3)});
+          for (int i = 0; i < nloc; ++i) c = b.add(c, loc[(size_t)i]);
+          b.store_idx(c, b.arg(1), b.add(k, b.ci64(40 + 4 * rep)), 3);
+        });
+      Value t = lng[0];
+      for (int i = 1; i < 4; ++i) t = b.add(t, lng[(size_t)i]);
+      st(b, t, 60);
+      b.ret();
+    };
+  };
+  for (int nloc : {8, 10}) {
+    check_ms("callee-saved choice, " + std::to_string(nloc) + " per loop",
+             body(nloc));
+    const Target t = nloc == 8 ? Target::a64_neon(Abi::AAPCS64)
+                               : Target::x64_sse2(Abi::Win64);
+    Function fn;
+    build_fn(fn, body(nloc), Sig{Type::Void, {Type::I64, Type::I64}}, 2, false);
+    Code code;
+    std::string err;
+    CompileOptions co;
+    co.optimize = false;
+    const bool ok = compile(fn, t, code, &err, co);
+    // The long values pay 4 x 17 = 68. On Win64 only xmm0-2 are
+    // caller-saved, so two of them stay in their slots and pay 26 instead
+    // of 17. The greedy choice cost 128 on a64 and 232 on Win64.
+    const double best = nloc == 8 ? 68 : 86;
+    expect(ok && code.call_cost <= best + 0.5,
+           std::string("callee-saved registers go to the hot loops on ") +
+               t.name() + " (call cost " + std::to_string(code.call_cost) +
+               ")");
+  }
+}
+
+// A value defined once before a loop and read twice per trip after the
+// loop's call: its save slot is written once, where it is defined, and it
+// is reloaded after each call (8 + 1), not stored before each call too
+// (8 + 8). x86-64 SysV saves no vector register.
+void test_save_at_def() {
+  auto body = [](Builder& b, bool ms) {
+    Value v = ld(b, Type::F64, 5);
+    Block head = b.block({Type::I64}), body = b.block(), done = b.block();
+    b.br(head, {b.ci64(0)});
+    b.set_block(head);
+    Value k = b.param(head, 0);
+    b.br_cond(b.cmp(Cond::Lt, k, b.ci64(4)), body, {}, done, {});
+    b.set_block(body);
+    Value c = call_h(b, ms, 7, {b.load_idx(Type::F64, b.arg(0), k, 3)});
+    // Two calls in a row: v's reload after the first is not needed.
+    c = call_h(b, ms, 0, {c, b.load_idx(Type::F64, b.arg(0), k, 3)});
+    b.store_idx(b.mul(b.add(c, v), v), b.arg(1), k, 3);
+    b.br(head, {b.add(k, b.ci64(1))});
+    b.set_block(done);
+    st(b, v, 9);
+    b.ret();
+  };
+  check_ms("saved where defined, reloaded after calls", body);
+  Function fn;
+  build_fn(fn, body, Sig{Type::Void, {Type::I64, Type::I64}}, 2, false);
+  Code code;
+  std::string err;
+  CompileOptions co;
+  co.optimize = false;
+  const bool ok = compile(fn, Target::x64_sse2(Abi::SysV), code, &err, co);
+  expect(ok && code.call_cost <= 17.5,
+         "a value is saved once where it is defined (call cost " +
+             std::to_string(code.call_cost) + ")");
+}
+
+// A value used all along keeps its register through a burst of short
+// values that outnumber the registers. By weight over length it would be
+// the one to spill (it lives longest), and each of its later uses would
+// load it; spilling one short value more costs two accesses. Program A
+// reads one base value in every segment, program B loads a fresh one per
+// segment instead; A should cost about one short value more than B.
+void test_keep_long_values() {
+  auto body = [](bool shared) {
+    return [shared](Builder& b, bool) {
+      Value base = ld(b, Type::I64, 0);
+      std::vector<Value> t;  // the burst: 40 values live at once
+      for (int j = 0; j < 40; ++j) t.push_back(ld(b, Type::I64, 1 + j));
+      Value s = t[0];
+      for (int j = 1; j < 40; ++j) s = b.add(s, t[(size_t)j]);
+      st(b, s, 0);
+      for (int r = 0; r < 20; ++r) {
+        Value bv = shared ? base : ld(b, Type::I64, 0);
+        Value x = b.add(ld(b, Type::I64, 50 + r), bv);
+        x = b.mul(x, bv);
+        st(b, b.sub(x, bv), 1 + r);
+        // f64 work that lengthens the segment without using registers of
+        // the integer class.
+        Value f = ld(b, Type::F64, r);
+        for (int i = 0; i < 30; ++i) f = b.add(b.mul(f, f), b.cf64(0.5));
+        st(b, f, r);
+      }
+      b.ret();
+    };
+  };
+  check_ms("long value through a burst", body(true));
+  for (const Target& t :
+       {Target::x64_avx2(Abi::SysV), Target::a64_neon(Abi::AAPCS64)}) {
+    double cost[2];
+    for (int shared = 0; shared < 2; ++shared) {
+      Function fn;
+      build_fn(fn, body(shared != 0), Sig{Type::Void, {Type::I64, Type::I64}},
+               t.f64_lanes(), false);
+      Code code;
+      std::string err;
+      CompileOptions co;
+      co.optimize = false;
+      expect(compile(fn, t, code, &err, co), "compile: " + err);
+      cost[shared] = code.spill_cost;
+    }
+    expect(cost[1] <= cost[0] + 4.5,
+           std::string("a long-lived value keeps its register on ") + t.name() +
+               " (spill cost " + std::to_string(cost[1]) +
+               ", with fresh loads " + std::to_string(cost[0]) + ")");
+  }
+}
+
+// Hot loop headers start at a multiple of CompileOptions::loop_align
+// bytes: the code before the header is the same as without padding, then
+// come no-ops up to the boundary. Code without loops is unchanged.
+void test_loop_align() {
+  // `pre` stores before the loop move its header, so that some variant
+  // needs padding.
+  auto body = [](bool loop, int pre) {
+    return [loop, pre](Builder& b, bool) {
+      for (int i = 0; i < pre; ++i) st(b, ld(b, Type::F64, 2 + i), 1 + i);
+      Value s0 = ld(b, Type::F64, 1);
+      if (loop) {
+        Block head = b.block({Type::I64, Type::F64}), body = b.block(),
+              done = b.block();
+        b.br(head, {b.ci64(0), s0});
+        b.set_block(head);
+        Value k = b.param(head, 0), s = b.param(head, 1);
+        b.br_cond(b.cmp(Cond::Lt, k, b.ci64(7)), body, {}, done, {});
+        b.set_block(body);
+        b.br(head, {b.add(k, b.ci64(1)),
+                    b.add(s, b.load_idx(Type::F64, b.arg(0), k, 3))});
+        b.set_block(done);
+        s0 = s;
+      }
+      st(b, s0, 0);
+      b.ret();
+    };
+  };
+  check_ms("loop aligned", body(true, 1));
+  for (const Target& t :
+       {Target::a64_neon(Abi::AAPCS64), Target::x64_sse2(Abi::SysV),
+        Target::x64_avx2(Abi::Win64)}) {
+    size_t padded = 0;
+    for (int v = 0; v < 8; ++v) {
+      const bool loop = v > 0;
+      Function fn;
+      build_fn(fn, body(loop, v), Sig{Type::Void, {Type::I64, Type::I64}},
+               t.lanes, false);
+      Code c0, c64;
+      std::string err;
+      CompileOptions co;
+      co.loop_align = 0;
+      bool ok = compile(fn, t, c0, &err, co);
+      co.loop_align = 64;
+      ok = ok && compile(fn, t, c64, &err, co);
+      const std::vector<uint8_t>&a = c0.bytes, &p = c64.bytes;
+      size_t i = 0;
+      while (i < a.size() && i < p.size() && a[i] == p[i]) ++i;
+      const size_t pad = p.size() - a.size();
+      bool nops = ok && pad < 64 && (pad == 0 || (i + pad) % 64 == 0);
+      if (t.isa == Isa::A64) {
+        for (size_t j = i & ~(size_t)3; nops && j < (i & ~(size_t)3) + pad;
+             j += 4)
+          nops = p[j] == 0x1F && p[j + 1] == 0x20 && p[j + 2] == 0x03 &&
+                 p[j + 3] == 0xD5;
+      } else {
+        // Every multi-byte NOP is 0F 1F, after at most one 66 prefix.
+        for (size_t j = i; nops && j < i + pad;) {
+          if (p[j] == 0x90) {
+            ++j;
+            continue;
+          }
+          const size_t q = p[j] == 0x66 ? j + 1 : j;
+          nops = p[q] == 0x0F && p[q + 1] == 0x1F;
+          const uint8_t modrm = p[q + 2];
+          j = q + 3 + ((modrm & 7) == 4 ? 1 : 0) +
+              ((modrm >> 6) == 1   ? 1
+               : (modrm >> 6) == 2 ? 4
+                                   : 0);
+        }
+      }
+      padded += pad;
+      expect(nops && (loop ? pad > 0 || i == a.size() : pad == 0 && a == p),
+             std::string("loop header aligned to 64 bytes on ") + t.name() +
+                 (loop ? "" : " (no loop: no padding)"));
+    }
+    expect(padded > 0, std::string("loop headers padded on ") + t.name());
+  }
+}
+
 void test_wide_args() {
   Rng r(5);
   const std::vector<uint64_t> extra = wide_args(r);
@@ -1686,6 +1973,77 @@ void test_forward_across_blocks() {
                          std::to_string(loads) + " f64 loads left, want 1");
 }
 
+// A vector load of words that were just stored one by one becomes a
+// splat and lane inserts of the stored values (the load would wait for
+// the stores to reach the cache). With one lane unknown it stays a load.
+void test_vector_from_words() {
+  for (int W : {2, 4, 8})
+    for (bool all : {true, false}) {
+      const auto body = [W, all](Builder& b) {
+        Value out = b.arg(1);
+        Value p = b.alloca_(8 * W);
+        for (int l = 0; l < W; ++l)
+          b.store(b.mul(ld(b, Type::F64, l), b.cf64(2.0 + l)), p, 8 * l);
+        // The words also go to out, which is then read back as a vector.
+        for (int l = 0; l < W; ++l) {
+          if (!all && l == W - 1) continue;
+          b.store(b.add(ld(b, Type::F64, l), b.cf64(1.0)), out, 8 * (100 + l));
+        }
+        // An i32 word: the lane's f64 is not known.
+        if (!all) b.store(b.ci32(7), out, 8 * (100 + W - 1));
+        st(b, b.load(Type::F64V, p, 0), 0);
+        st(b, b.add(b.load(Type::F64V, out, 8 * 100), b.splat(b.cf64(0.5))), 1);
+        b.ret();
+      };
+      const std::string what =
+          "vector load of stored words W=" + std::to_string(W) +
+          (all ? "" : ", one unknown");
+      check(what, body, Type::Void, W);
+      Function fn;
+      {
+        Builder b(fn, W, Sig{Type::Void, {Type::I64, Type::I64}});
+        body(b);
+      }
+      optimize(fn);
+      int vloads = 0;
+      for (const BlockData& bd : fn.blocks)
+        for (uint32_t id : bd.insts)
+          vloads +=
+              fn.insts[id].op == Op::Load && fn.insts[id].type == Type::F64V;
+      expect(vloads == (all ? 0 : 1),
+             what + ": " + std::to_string(vloads) + " vector loads left");
+    }
+  // Words that were only loaded stay one vector load: no store to wait for.
+  for (int W : {2, 4}) {
+    const auto body = [](Builder& b) {
+      Value in = b.arg(0);
+      Value s = b.load(Type::F64, in, 0);
+      for (int l = 1; l < b.lanes(); ++l)
+        s = b.add(s, b.load(Type::F64, in, 8 * l));
+      Value v = b.load(Type::F64V, in, 0);  // before any store to out
+      st(b, s, 0);
+      st(b, v, 1);
+      b.ret();
+    };
+    check("vector load of loaded words W=" + std::to_string(W), body,
+          Type::Void, W);
+    Function fn;
+    {
+      Builder b(fn, W, Sig{Type::Void, {Type::I64, Type::I64}});
+      body(b);
+    }
+    optimize(fn);
+    int vloads = 0;
+    for (const BlockData& bd : fn.blocks)
+      for (uint32_t id : bd.insts)
+        vloads +=
+            fn.insts[id].op == Op::Load && fn.insts[id].type == Type::F64V;
+    expect(vloads == 1, "vector load of loaded words W=" + std::to_string(W) +
+                            ": " + std::to_string(vloads) +
+                            " vector loads, want 1");
+  }
+}
+
 // Memory tags (MemTag, kCallNoMem): what the optimizer may assume, checked
 // in the optimized IR, and every program also run against the interpreter.
 // in is readonly (class 1); out's f64 words are class 2 and its integer
@@ -2140,6 +2498,7 @@ int main() {
   test_verify_dump();
   test_dead_params();
   test_forward_across_blocks();
+  test_vector_from_words();
   test_memory_tags();
   test_shared_exit();
   test_dominators_brute();
@@ -2156,6 +2515,11 @@ int main() {
   test_pressure_loops();
   test_cold_blocks();
   test_hot_calls();
+  test_pick_intervals();
+  test_callee_saved_choice();
+  test_save_at_def();
+  test_keep_long_values();
+  test_loop_align();
   test_far_branches();
   test_f64_constants();
   test_int_to_f64_live();

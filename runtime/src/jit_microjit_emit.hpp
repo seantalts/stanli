@@ -92,6 +92,41 @@ constexpr int64_t kKeyMin = -5;
 // below fn.n_adj (the runner sizes adj by the AD function's n_adj). Tape
 // data and kernel contexts are reached through pointers that a grow can
 // move or that are bound per frame, so their accesses are not movable.
+//
+// Vector and block code (jit_microjit_vec.cpp, jit_microjit_block.cpp).
+// These loops reach vals and adj through pointers that they compute
+// (V_ or A_ plus an offset, plus a loop counter or a checked index). Each
+// access gets the class of the whole static range that it can touch, as
+// vrun / arun give it: the slots or elements that the loop covers, or the
+// value or cell that a checked index or run start stays inside (index_of,
+// checked, run_start, the block loop's contig checks and lane_index). The
+// class comes from the bytes of that range, not from the op that names
+// it, so an op that reads or writes past its value's own length (when
+// its operands' lengths differ) still gets the class of what it touches.
+// A range that leaves vals (m.n_vals) or adj (fn.n_adj) gets class 0.
+// None of these accesses is movable: the counter or index is defined
+// before the loop test or the bounds check that keeps it in range. The
+// words at a constant offset from V_, A_ or the frame (a block loop's
+// invariant scalars, the lp and shadow cells that its commit carries,
+// the tape cursors) take the same tags as the scalar code's (vtag, atag,
+// kFrameTag). Left at class 0: the pool constants (ConstV), the
+// adjoint-of-dot runs (adj_dot: its run starts are not checked there),
+// the tape's bit and trip arrays, and the STANLI_CPP_JIT_COUNT counters.
+// Every helper, bulk move, lane loop and BLOCK_* callout stays a call
+// that may read and write any memory.
+//
+// The tile bank. A block loop's bank of 64-lane tiles is an Alloca when it
+// fits kStackBankBytes, else the per-frame heap buffer of h_block_bank. A
+// stack bank's accesses are kAliasBlockBank: an Alloca is a stack slot of
+// this call, valid until it returns (ir.hpp), so its bytes are in no heap
+// allocation (vals, adj, the tape, the contexts) and not in the frame (the
+// runner's own object), and they stay the bank's for the whole call. Only
+// the bank code touches them (tile_addr and lane_ptr, at a tile below
+// ntiles + n_sh and a lane below the block's 64), besides the callouts
+// that it passes tile pointers to. microjit does not see the bank as
+// private, because those pointers escape. A heap bank is left at class 0:
+// a later loop of the same call that needs a larger bank frees the
+// buffer, and the allocator may hand those bytes to the tape.
 constexpr uint8_t kAliasFrame = 1;
 constexpr uint8_t kAliasValsScalar = 2;
 constexpr uint8_t kAliasValsArray = 3;
@@ -100,6 +135,7 @@ constexpr uint8_t kAliasAdjArray = 5;
 constexpr uint8_t kAliasTape = 6;
 constexpr uint8_t kAliasCtx = 7;
 constexpr uint8_t kAliasConst = 8;  // static constants (readonly)
+constexpr uint8_t kAliasBlockBank = 9;
 
 // What the environment knows about one key.
 struct Ent {
@@ -163,6 +199,14 @@ class Env {
 };
 // The most keys the environment holds between ops (see emit_region).
 constexpr size_t kEnvCap = 4096;
+// A For loop with constant bounds and fewer than kMinBlockTrips trips
+// (which every engine runs as the plain loop) becomes straight-line
+// copies of its body when the copies hold fewer than this many ops.
+// The trips after a block loop's last block follow the same rule. A
+// budget of 256 ran a few small models 3-5% faster on x86-64 and others
+// 2-3% slower, and it made the code 8.5% larger (geomean over the
+// corpus) against 3.4% for 64.
+constexpr int64_t kUnrollOps = 64;
 
 class Emitter {
   friend struct BlockGen;
@@ -212,6 +256,21 @@ class Emitter {
   }
   mj::MemTag atag_idx(ValueId v) const {
     mj::MemTag t = atag(coff(v), coff(v) + L(v));
+    t.movable = false;
+    return t;
+  }
+  // An access, at a position that the code computes, that may touch any of
+  // vals slots [lo, lo + n) (vrun) or adj elements [lo, lo + n) (arun):
+  // never movable, and class 0 when the range leaves the array.
+  mj::MemTag vrun(int64_t lo, int64_t n) const {
+    mj::MemTag t;
+    if (lo >= 0 && n > 0 && lo + n <= m_.n_vals) t = vtag(lo, lo + n);
+    t.movable = false;
+    return t;
+  }
+  mj::MemTag arun(int64_t lo, int64_t n) const {
+    mj::MemTag t;
+    if (lo >= 0 && n > 0 && lo + n <= fn_.n_adj) t = atag(lo, lo + n);
     t.movable = false;
     return t;
   }
@@ -422,6 +481,15 @@ class Emitter {
   bool lower_cold_if(const Op& op, int depth);
   bool lower_for(OpId oi, const Op& op, int depth);
   void plain_loop(const Op& op, int depth, mj::Value from, mj::Value end);
+  // A For with constant bounds and few trips (kUnrollOps), emitted as
+  // copies of its body; false, with nothing emitted, for any other loop.
+  bool lower_unrolled_for(const Op& op, int depth);
+  // Whether n copies of For `op`'s body hold fewer than kUnrollOps ops.
+  bool unroll_fits(const Op& op, int64_t n) const;
+  // Trips [first, first + n) of For `op` as copies of its body, with the
+  // loop variable a constant in each. The loop-carried values go from
+  // copy to copy; the caller sets them before and reads them after.
+  void unrolled_trips(const Op& op, int depth, int64_t first, int64_t n);
   bool lower_while(const Op& op, int depth);
 
   // Index checks. A checked index of scalar v into `size` elements: the
@@ -463,7 +531,13 @@ class Emitter {
   void store_adj(int64_t byte_off, mj::Value x);
   void acc_adj(int64_t byte_off, mj::Value x, bool overwrite, bool neg);
   // fold_add into the adjoint of `cell` and its compensation cell, if any.
-  void fold_cell_x(ValueId cell, mj::Value x);
+  // The f64 tape's top once it has room for total more elements (growing
+  // it in a cold block); the caller stores them there and moves the top.
+  mj::Value tape_room(int64_t total);
+  // Pushes one f64 onto the tape (TapePushF64 of a scalar).
+  void push_tape_f64(mj::Value x);
+  // fold_add of x into element i of cell (and its compensation, if any).
+  void fold_cell_x(ValueId cell, mj::Value x, int64_t i = 0);
   // The value that an adjoint op last stored to a cell (byte offset off),
   // so that a read of the cell by the next op takes it instead of loading.
   struct LastAdj {

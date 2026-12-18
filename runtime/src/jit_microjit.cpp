@@ -366,9 +366,14 @@ Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
     // Promotion keeps words in registers around loops. On x86-64, with 16
     // vector registers and none saved across calls, the extra live values
     // cost more than the loads and stores they save (measured over the
-    // corpus), so it runs on AArch64 only.
-    copts.passes.promote = target.isa != mj::Isa::X64 &&
+    // corpus), so it runs on AArch64 only (STANLI_CPP_JIT_PROMOTE=1 turns it
+    // on everywhere, to measure it).
+    copts.passes.promote = (target.isa != mj::Isa::X64 ||
+                            debug_env("STANLI_CPP_JIT_PROMOTE") != nullptr) &&
                            debug_env("STANLI_CPP_JIT_NO_PROMOTE") == nullptr;
+    // Bytes to align hot loop headers to (default: microjit's choice).
+    if (const char* la = debug_env("STANLI_CPP_JIT_LOOP_ALIGN"))
+      copts.loop_align = std::atoi(la);
     const bool print_times = debug_env("STANLI_CPP_JIT_TIMES") != nullptr;
     // A WebAssembly target compiles every entry into one module below.
     const bool wasm = target.isa == mj::Isa::Wasm;
@@ -1519,6 +1524,141 @@ void Emitter::plain_loop(const Op& op, int depth, Value from, Value end) {
   env_ = at_head;
 }
 
+void Emitter::unrolled_trips(const Op& op, int depth, int64_t first,
+                             int64_t n) {
+  const RegionId r = op.region_id(0);
+  const Region& body = m_.region(r);
+  const size_t n_carried = body.args.size() - 1;
+  const ValueId* carried = body.args.data() + 1;
+  // Each copy reads what the body reads, but remaining_ counts the readers
+  // of one copy. So every copy starts from the counts before the first,
+  // and a value from outside the body keeps one more reader until the last
+  // copy: an earlier copy must not drop it before the next one reads it.
+  // The last copy leaves the counts that one plain loop body leaves.
+  std::vector<uint32_t> outer;
+  {
+    std::vector<uint8_t> def(m_.types.size(), 0);
+    std::vector<RegionId> stack{r};
+    std::vector<uint32_t> reads;
+    while (!stack.empty()) {
+      const Region& g = m_.region(stack.back());
+      stack.pop_back();
+      for (ValueId a : g.args) def[a.v] = 1;
+      for (OpId k : g.ops) {
+        const Op& o = m_.op(k);
+        for (int q = 0; q < o.n_out; ++q) def[out(o, q).v] = 1;
+        for (int q = 0; q < o.n_in; ++q) reads.push_back(in(o, q).v);
+        for (uint16_t q = 0; q < o.n_regions; ++q)
+          stack.push_back(o.region_id(q));
+      }
+    }
+    for (uint32_t v : reads)
+      if (!def[v] && v < remaining_.size()) outer.push_back(v);
+    std::sort(outer.begin(), outer.end());
+    outer.erase(std::unique(outer.begin(), outer.end()), outer.end());
+  }
+  // As loop_keys: a body that calls helpers (a fallback op, a kernel)
+  // would store the dirty values at each call, and every copy has its own.
+  if (region_info(r).helper) flush();
+  const std::vector<uint32_t> rem0 = remaining_;
+  for (int64_t k = 0; k < n && err_.empty(); ++k) {
+    if (k > 0) remaining_ = rem0;
+    if (k + 1 < n)
+      for (uint32_t v : outer) ++remaining_[v];
+    const int64_t i = first + k;
+    const bool fits = i >= INT32_MIN && i <= INT32_MAX;
+    put(body.args[0], 0, cf((double)i), fits ? ci32((int32_t)i) : Value{},
+        fits);
+    loop_ivs_.push_back(LoopIv{body.args[0].v, ci(i), true, i, i});
+    OpId y;
+    emit_region(r, &y, depth + 1);
+    loop_ivs_.pop_back();
+    if (!err_.empty()) return;
+    if (k + 1 < n) {
+      // What this copy defined and nothing reads any more is dead: drop
+      // it, before the next copy's restored counts make it look needed.
+      // The values from outside still hold their extra reader here.
+      for (auto it = env_.begin(); it != env_.end();)
+        it = needed(it->second) ? std::next(it) : env_.erase(it);
+    }
+    if (n_carried > 0) {
+      if (!y.valid()) return (void)fail("for without yield");
+      const ValueId* ys = &m_.operands[m_.op(y).first_in];
+      if (!sequential_ok(ys, carried, n_carried))
+        return (void)fail("parallel yield");
+      copy_values(ys, carried, n_carried);
+    }
+  }
+}
+
+bool Emitter::unroll_fits(const Op& op, int64_t n) const {
+  int64_t ops = 0;
+  std::vector<RegionId> stack{op.region_id(0)};
+  while (!stack.empty() && ops * n < kUnrollOps) {
+    const Region& g = m_.region(stack.back());
+    stack.pop_back();
+    for (OpId k : g.ops) {
+      ++ops;
+      const Op& o = m_.op(k);
+      for (uint16_t q = 0; q < o.n_regions; ++q)
+        stack.push_back(o.region_id(q));
+    }
+  }
+  return ops * n < kUnrollOps;
+}
+
+bool Emitter::lower_unrolled_for(const Op& op, int depth) {
+  if (op.n_regions != 1 || (op.law & kForReverse)) return false;
+  const auto clo = fn_consts_.vals.find(in(op, 0).v);
+  const auto chi = fn_consts_.vals.find(in(op, 1).v);
+  if (clo == fn_consts_.vals.end() || chi == fn_consts_.vals.end())
+    return false;
+  const double lo_d = clo->second, hi_d = chi->second;
+  if (!(std::fabs(lo_d) < 1e15 && std::fabs(hi_d) < 1e15)) return false;
+  // As exec_for_64: the counter runs from (int64)lo for max(0, hi - lo + 1)
+  // trips.
+  const int64_t lo = (int64_t)lo_d;
+  const int64_t n = std::max<int64_t>(0, (int64_t)hi_d - lo + 1);
+  if (n >= kMinBlockTrips || !unroll_fits(op, n)) return false;
+  const Region& body = m_.region(op.region_id(0));
+  const size_t n_carried = body.args.size() - 1;
+  const ValueId* carried = body.args.data() + 1;
+  const ValueId* init = &m_.operands[op.first_in + 2u];
+  if (n_carried > 0 && !sequential_ok(init, carried, n_carried)) return false;
+  if (n_carried > 0) copy_values(init, carried, n_carried);
+  std::vector<int64_t> keep;
+  for (const auto& kv : env_) keep.push_back(kv.first);
+  unrolled_trips(op, depth, lo, n);
+  if (!err_.empty()) return true;
+  const ValueId* outs = &m_.operands[op.first_out];
+  if (n_carried > 0) copy_values(carried, outs, n_carried);
+  // As at a plain loop's exit, the environment forgets what the copies
+  // loaded or defined (stored first when memory needs it), so that a later
+  // loop does not keep those values in registers. A key that it held
+  // before keeps its latest value, and so do the frame fields (lp, the
+  // tape) and the loop's results.
+  for (size_t k = 0; k < n_carried; ++k)
+    for (int64_t q = 0; q < L(outs[k]); ++q) keep.push_back(voff(outs[k]) + q);
+  std::sort(keep.begin(), keep.end());
+  for (auto it = env_.begin(); it != env_.end();) {
+    if (it->first < 0 ||
+        std::binary_search(keep.begin(), keep.end(), it->first)) {
+      ++it;
+      continue;
+    }
+    if (it->second.dirty && needed(it->second))
+      store_key(it->first, it->second.v);
+    it = env_.erase(it);
+  }
+  if (op.law & kLoopPushTrip) {
+    const Value rc = call_helper((const void*)&h_push_trip,
+                                 mj::sig_of(&h_push_trip), {F_, ci(n)});
+    check_rc(rc);
+  }
+  ++st_.unrolled_loops;
+  return true;
+}
+
 bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
   if (op.n_regions != 1) return false;
   const Region& body = m_.region(op.region_id(0));
@@ -1552,6 +1692,9 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
     return true;
   }
   if (L(in(op, 0)) != 1 || L(in(op, 1)) != 1) return false;
+  // Fewer trips than kMinBlockTrips: every engine runs the plain loop,
+  // whose copies give its bits.
+  if (lower_unrolled_for(op, depth)) return true;
   // FOR_BLOCK and chunk-reduce loops: the VM changes the summation order
   // (64-lane blocks, chunk trees), so they run there unless the block
   // lowering takes them. A kForBlock loop that the planner rejects runs as

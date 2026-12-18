@@ -20,6 +20,13 @@ struct Code {
   // Statistics.
   int spills = 0;
   int frame_bytes = 0;
+  // The register allocator's estimate of the memory accesses that values
+  // live across calls cost (saves, reloads and stack slot accesses), each
+  // weighted by 8^(loop depth) of its block and 1/64 in cold blocks.
+  double call_cost = 0;
+  // Its estimate of what spilled values cost: their uses and definitions,
+  // weighted the same way, each a stack access.
+  double spill_cost = 0;
 };
 
 // Loop passes of the optimizer (on by default; off to measure them).
@@ -38,6 +45,9 @@ struct CompileOptions {
   // Testing aid: emit every conditional branch in the long form that
   // functions over 1 MB of a64 code need.
   bool far_branches = false;
+  // Each hot loop header starts at a multiple of this many bytes (a power
+  // of two; 0 or 1: no padding; -1: the target's default).
+  int loop_align = -1;
 };
 
 struct CompileTimes {  // microseconds per phase (filled when non-null)

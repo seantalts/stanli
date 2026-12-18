@@ -73,6 +73,7 @@ class Opt {
     uint32_t value;
     uint8_t alias = 0;
     bool readonly = false;
+    bool stored = false;  // known from a store, not a load
   };
   // Per block: the known words at its end, while its dominator subtree is
   // being walked; and how many edges enter it.
@@ -111,6 +112,8 @@ class Opt {
   bool simplify(uint32_t id);
   void params();
   void forward_block(uint32_t b, uint32_t idom);
+  uint32_t vector_from_words(const std::vector<MemEntry>& mem,
+                             const MemEntry& load, uint32_t b);
   void dce();
   // Loop-invariant loads and scalar promotion (LICM); see loops().
   struct Loop {
@@ -406,11 +409,49 @@ bool Opt::may_alias(uint32_t base1, bool idx1, uint32_t key1, Type t1,
   return a0 < b1 && b0 < a1;
 }
 
+// For a vector load of f64 lanes at a fixed displacement whose every lane
+// mem holds as an f64 word from a store: appends to fn_.insts a splat of lane 0
+// and an insert of each other lane, and returns the last (the ids are
+// consecutive). kNone otherwise.
+uint32_t Opt::vector_from_words(const std::vector<MemEntry>& mem,
+                                const MemEntry& load, uint32_t b) {
+  if (load.type != Type::F64V || load.idx || fn_.lanes > 8) return kNone;
+  uint32_t lane[8];
+  for (int l = 0; l < fn_.lanes; ++l) {
+    const int64_t at = (int64_t)(int32_t)load.key + 8 * (int64_t)l;
+    lane[l] = kNone;
+    for (const MemEntry& e : mem)
+      if (e.base == load.base && !e.idx && e.type == Type::F64 && e.stored &&
+          (int64_t)(int32_t)e.key == at)
+        lane[l] = e.value;
+    if (lane[l] == kNone) return kNone;
+  }
+  Inst in;
+  in.op = Op::Vsplat;
+  in.type = Type::F64V;
+  in.a = lane[0];
+  uint32_t v = new_inst(in, b);
+  for (int l = 1; l < fn_.lanes; ++l) {
+    Inst ins;
+    ins.op = Op::Vinsert;
+    ins.type = Type::F64V;
+    ins.a = v;
+    ins.b = lane[l];
+    ins.aux = (uint8_t)l;
+    v = new_inst(ins, b);
+  }
+  return v;
+}
+
 // Store-to-load forwarding, load reuse and dead stores within b. A block
 // with one incoming edge starts from what its predecessor (then its
 // immediate dominator) knew at its end.
 // - A load of a word that memory is known to hold becomes that value; a
 //   readonly word stays known across every store and call.
+// - A vector load whose lanes were stored as f64 words becomes a splat and
+//   lane inserts of the stored values. A wide load from narrower stores
+//   cannot take its data from the store buffer and waits until they reach
+//   the cache. (Words known only from loads stay a vector load.)
 // - A store of the value that memory already holds is dropped.
 // - A store that a later store in b overwrites (same address and type),
 //   with nothing between them that may read the word (a load that may
@@ -436,10 +477,10 @@ void Opt::forward_block(uint32_t b, uint32_t idom) {
       if (private_alloca(base_of(e))) v[k++] = e;
     v.resize(k);
   };
-  std::vector<uint32_t>& insts = fn_.blocks[b].insts;
-  size_t w = 0;
-  for (uint32_t id : insts) {
-    Inst& in = fn_.insts[id];
+  std::vector<uint32_t> out;
+  out.reserve(fn_.blocks[b].insts.size());
+  for (const uint32_t id : fn_.blocks[b].insts) {
+    const Inst& in = fn_.insts[id];
     if (in.op == Op::Call) {
       if (!(in.aux2 & kCallNoMem)) {
         size_t k = 0;
@@ -464,6 +505,15 @@ void Opt::forward_block(uint32_t b, uint32_t idom) {
             break;
           }
         if (hit) continue;  // removed
+        const uint32_t built = vector_from_words(mem, probe, b);
+        if (built != kNone) {
+          replace(id, built);
+          for (int l = fn_.lanes - 1; l >= 0; --l)
+            out.push_back(built - (uint32_t)l);
+          probe.value = built;
+          mem.push_back(probe);
+          continue;
+        }
         // A readonly word is not one that any store writes.
         if (!tag.readonly) {
           size_t k = 0;
@@ -489,13 +539,15 @@ void Opt::forward_block(uint32_t b, uint32_t idom) {
           if (e.readonly || !alias_e(e, probe)) mem[k++] = e;
         mem.resize(k);
         probe.value = in.c;
+        probe.stored = true;
         mem.push_back(probe);
         pending.push_back({probe, id});
       }
     }
-    insts[w++] = id;
+    out.push_back(id);
   }
-  insts.resize(w);
+  std::vector<uint32_t>& insts = fn_.blocks[b].insts;
+  insts = std::move(out);
   if (!dead.empty()) {
     std::sort(dead.begin(), dead.end());
     size_t k = 0;
