@@ -193,15 +193,15 @@ forms and canonicalizing `Copy` and `Reduce` ops) and verifies every invariant.
 - **Native JIT:** once the program reaches `min_runs` (16 by default),
   [`runtime/src/stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp)
   compiles it on a background thread. The JIT's frontend
-  ([`runtime/src/jit_microjit.hpp`](../runtime/src/jit_microjit.hpp)) reads
+  ([`runtime/src/jit_veclift.hpp`](../runtime/src/jit_veclift.hpp)) reads
   StanLIR-Core and its block plans directly and lowers them to
-  [microjit](../libs/microjit/README.md)'s IR, and microjit emits ARM64 or
+  [veclift](../libs/veclift/README.md)'s IR, and veclift emits ARM64 or
   x86-64 machine code. Block loops become 64-lane SIMD loops with compensated
   outer reductions. Each runner swaps to native machine code at the start of
   the next evaluation with bit-identical results.
 - **WASM SIMD128 JIT:** in browser, Node, and webR builds, the same
-  frontend ([`runtime/src/jit_microjit.hpp`](../runtime/src/jit_microjit.hpp))
-  lowers StanLIR-Core to microjit's IR, and `microjit::compile_wasm` emits a
+  frontend ([`runtime/src/jit_veclift.hpp`](../runtime/src/jit_veclift.hpp))
+  lowers StanLIR-Core to veclift's IR, and `veclift::compile_wasm` emits a
   WebAssembly module that shares `env.memory` zero-copy with `stanli.wasm`
   and runs vector code as `f64x2` (`v128`) SIMD128.
 

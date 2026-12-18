@@ -12,7 +12,7 @@
 // the inner one unwinds through its own runner only.
 //
 // The engine: the interpreter, which switches to the program's native code
-// (JitRunner, jit_microjit.hpp). The program compiles once it has run a
+// (JitRunner, jit_veclift.hpp). The program compiles once it has run a
 // number of times that its static work decides (estimate_work,
 // jit_compile_after): once for a solver callback, a loop of unknown length
 // or a long program, and JitPolicy::min_runs times for a short one

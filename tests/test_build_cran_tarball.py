@@ -40,12 +40,12 @@ add_library(stanli_shared SHARED
   $<TARGET_OBJECTS:stanli_ir_objects>)
 """
 
-MICROJIT_CMAKE = """
-add_library(microjit STATIC
+VECLIFT_CMAKE = """
+add_library(veclift STATIC
   src/ir.cpp
   # a comment
   src/exec.cpp)
-target_include_directories(microjit PUBLIC include)
+target_include_directories(veclift PUBLIC include)
 """
 
 DESCRIPTION = """Package: stanli
@@ -88,18 +88,18 @@ class InventoryTest(unittest.TestCase):
         self.assertIn("runtime/src/capi.cpp", cxx)
         self.assertIn("runtime/src/walnuts.cpp", cxx)
         # The package compiles the native JIT.
-        self.assertIn("runtime/src/jit_microjit.cpp", cxx)
+        self.assertIn("runtime/src/jit_veclift.cpp", cxx)
         self.assertIn("runtime/src/jit_helpers.cpp", cxx)
-        microjit = cran.microjit_sources(
-            (REPO / cran.MICROJIT / "CMakeLists.txt").read_text())
-        self.assertIn("libs/microjit/src/codegen.cpp", microjit)
-        self.assertIn("libs/microjit/src/exec.cpp", microjit)
+        veclift = cran.veclift_sources(
+            (REPO / cran.VECLIFT / "CMakeLists.txt").read_text())
+        self.assertIn("libs/veclift/src/codegen.cpp", veclift)
+        self.assertIn("libs/veclift/src/exec.cpp", veclift)
         self.assertGreaterEqual(len(c), 1)
-        for path in cxx + c + microjit:
+        for path in cxx + c + veclift:
             self.assertTrue((REPO / path).is_file(), path)
             self.assertNotIn(path, cran.EXCLUDED_SOURCES)
         self.assertEqual(
-            cran.unaccounted_sources(REPO, cxx + c + microjit), [])
+            cran.unaccounted_sources(REPO, cxx + c + veclift), [])
         for path in cran.EXCLUDED_SOURCES:
             self.assertTrue((REPO / path).is_file(), path)
         # A source that is both listed and in a bundle would be compiled
@@ -109,24 +109,24 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(sorted(set(bundled) & set(cxx)), [])
         self.assertEqual(len(bundled), len(set(bundled)))
 
-    def test_microjit_sources(self):
-        self.assertEqual(cran.microjit_sources(MICROJIT_CMAKE),
-                         ["libs/microjit/src/ir.cpp",
-                          "libs/microjit/src/exec.cpp"])
+    def test_veclift_sources(self):
+        self.assertEqual(cran.veclift_sources(VECLIFT_CMAKE),
+                         ["libs/veclift/src/ir.cpp",
+                          "libs/veclift/src/exec.cpp"])
         with self.assertRaises(cran.PackagingError):
-            cran.microjit_sources("add_library(other STATIC src/a.cpp)")
+            cran.veclift_sources("add_library(other STATIC src/a.cpp)")
 
-    def test_new_microjit_sources_are_unaccounted(self):
+    def test_new_veclift_sources_are_unaccounted(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            (root / "libs/microjit/src").mkdir(parents=True)
-            (root / "libs/microjit/tests").mkdir()
+            (root / "libs/veclift/src").mkdir(parents=True)
+            (root / "libs/veclift/tests").mkdir()
             for name in ("src/ir.cpp", "src/new.cpp", "tests/t.cpp"):
-                (root / "libs/microjit" / name).write_text("")
+                (root / "libs/veclift" / name).write_text("")
             # The tests are not part of the library.
             self.assertEqual(
-                cran.unaccounted_sources(root, ["libs/microjit/src/ir.cpp"]),
-                ["libs/microjit/src/new.cpp"])
+                cran.unaccounted_sources(root, ["libs/veclift/src/ir.cpp"]),
+                ["libs/veclift/src/new.cpp"])
 
     def test_bundle_members_are_accounted_for(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -225,7 +225,7 @@ class DescriptionTest(unittest.TestCase):
         self.assertIn("-DSTANLI_JIT_IF_SUPPORTED", cran.DEFINES)
         self.assertNotIn("-DSTANLI_HAS_JIT", cran.DEFINES)
         self.assertNotIn("-DSTANLI_HAS_JIT=1", cran.DEFINES)
-        self.assertIn("microjit/include", cran.STAGED_INCLUDES)
+        self.assertIn("veclift/include", cran.STAGED_INCLUDES)
         header = (REPO / "runtime/include/stanli/stanli_jit.h").read_text()
         self.assertIn("STANLI_JIT_IF_SUPPORTED", header)
 

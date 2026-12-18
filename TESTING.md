@@ -267,7 +267,7 @@ every corpus model at five points, once with every program compiled
 compares lp, the gradient, the write_array values and the error messages
 as text with 17 significant digits. NaN prints without its sign, which is
 the one difference that the JIT allows: the sign bit of a NaN that
-arithmetic produces (see `runtime/src/jit_microjit.hpp`). It
+arithmetic produces (see `runtime/src/jit_veclift.hpp`). It
 also runs the MIR fixtures under `tests/fixtures`. Both runs must exit with 0, and the
 forced run must compile every program that it runs. The cases that cannot
 (fixtures without data, programs that stanli rejects, and programs that the

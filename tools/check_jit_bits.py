@@ -8,7 +8,7 @@ STANLI_JIT_FORCE=1 (every program compiles before its first run) and once
 with STANLI_DISABLE_JIT=1, and compares the output text: lp, the gradient
 and the write_array values, each printed with 17 significant digits, and the
 error messages. NaN prints without its sign, which is the one documented
-difference ("Known differences" in runtime/src/jit_microjit.hpp).
+difference ("Known differences" in runtime/src/jit_veclift.hpp).
 
 Both runs must exit with 0, and the forced run (with STANLI_JIT_STATS=1)
 must have compiled every program that it ran: at least one compiled, none

@@ -9,8 +9,8 @@
 # suffix rules compile the objects listed below, including those in
 # subdirectories.
 #
-# The objects include the native JIT (runtime/src/jit_*.o) and microjit, the
-# code generator that it uses (microjit/src/*.o). With
+# The objects include the native JIT (runtime/src/jit_*.o) and veclift, the
+# code generator that it uses (veclift/src/*.o). With
 # STANLI_JIT_IF_SUPPORTED, the header runtime/include/stanli/stanli_jit.h
 # turns the JIT on for ARM64 and x86-64 on macOS and Linux, and for x86-64
 # on Windows. Elsewhere the JIT's sources compile to nothing and the

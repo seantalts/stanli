@@ -5,7 +5,7 @@
 //   interp   STANLI_DISABLE_JIT=1: InterpRunner only, the reference.
 //   simd128  STANLI_JIT_FORCE=1: every program compiles on its first run to
 //            a child module with f64x2 SIMD128 code (the C++ JIT's frontend
-//            over microjit::compile_wasm).
+//            over veclift::compile_wasm).
 //   scalar   the same with SIMD128 reported missing: every program must
 //            fall back (no_simd128) to InterpRunner.
 //   csp      WebAssembly.Module, .compile and .instantiate throw, as under a

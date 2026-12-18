@@ -12,7 +12,7 @@ runs every model. This script stages that package and builds its tarball:
   * src/runtime/: the runtime sources that CMakeLists.txt compiles into
     libstanli (STANLI_IR_SOURCES, STANLI_RUNTIME_SOURCES and stanli_shared's
     own sources), less the excluded ones below, and the headers they include;
-  * src/microjit/: the JIT's code generator, from libs/microjit: the sources
+  * src/veclift/: the JIT's code generator, from libs/veclift: the sources
     that its CMakeLists.txt compiles and all of its headers;
   * src/include/: only the pinned Stan Math, Stan, Eigen and RapidJSON
     headers that those sources include, found by running the compiler with
@@ -82,18 +82,18 @@ PATH_LIMIT = 100
 
 # Sources that the shared library compiles but the CRAN package does not,
 # with the reason. Every runtime/**/*.cpp and *.c and every
-# libs/microjit/src/*.cpp is either compiled or listed here; --check
+# libs/veclift/src/*.cpp is either compiled or listed here; --check
 # enforces that.
 EXCLUDED_SOURCES = {
     "runtime/src/stanc_embed_c.cpp":
         "the embedded stanc3 compiler; R compiles models with inst/js/stanc.js",
-    "libs/microjit/src/emit_wasm.cpp":
+    "libs/veclift/src/emit_wasm.cpp":
         "the WebAssembly back end, which only an Emscripten build calls",
-    "libs/microjit/src/interp.cpp":
-        "microjit's reference interpreter, which only its tests call",
+    "libs/veclift/src/interp.cpp":
+        "veclift's reference interpreter, which only its tests call",
 }
 # The headers of those sources, which no staged file includes.
-EXCLUDED_HEADERS = {"libs/microjit/include/microjit/interp.hpp"}
+EXCLUDED_HEADERS = {"libs/veclift/include/veclift/interp.hpp"}
 
 # Includes in staged files that name a header the package does not stage.
 # The trace cannot see these because the preprocessor skips them; each is
@@ -172,7 +172,7 @@ DEFINES = [
     # r/src/bridge.c calls the runtime compiled into the package when no
     # runtime file is found, instead of only loading one with dlopen.
     "-DSTANLI_BUILTIN_RUNTIME",
-    # The native JIT, on the hosts whose executable memory microjit can map
+    # The native JIT, on the hosts whose executable memory veclift can map
     # (ARM64 and x86-64; see runtime/include/stanli/stanli_jit.h). The
     # header decides, so the Makevars files need no branch for it. Other
     # hosts run every model on the interpreter.
@@ -185,12 +185,12 @@ DEFINES = [
 TRACE_DEFINES = DEFINES + ["-DSTANLI_FP_CONTRACT_OFF"]
 # Include directories inside the staged src/, in search order.
 STAGED_INCLUDES = ["include", "runtime/include", "runtime/ext", "sundials",
-                   "microjit/include"]
+                   "veclift/include"]
 
 # The JIT's code generator, a library of its own in the repository. The
-# package compiles the sources that libs/microjit/CMakeLists.txt lists, and
-# stages them, its private headers and its public headers under src/microjit/.
-MICROJIT = "libs/microjit"
+# package compiles the sources that libs/veclift/CMakeLists.txt lists, and
+# stages them, its private headers and its public headers under src/veclift/.
+VECLIFT = "libs/veclift"
 
 DESCRIPTION_PROVENANCE = "inst/js/stanc.js.src"
 
@@ -301,17 +301,17 @@ def runtime_sources(cmake: str) -> tuple[list[str], list[str]]:
     return keep(cxx), keep(c)
 
 
-def microjit_sources(cmake: str) -> list[str]:
-    """The sources of the microjit library, from libs/microjit's
+def veclift_sources(cmake: str) -> list[str]:
+    """The sources of the veclift library, from libs/veclift's
     CMakeLists.txt, as repository paths. Sources in EXCLUDED_SOURCES are
     left out."""
-    match = re.search(r"add_library\(microjit\s+STATIC\s+([^)]*)\)", cmake)
+    match = re.search(r"add_library\(veclift\s+STATIC\s+([^)]*)\)", cmake)
     if not match:
-        raise PackagingError(f"{MICROJIT}/CMakeLists.txt has no "
-                             "add_library(microjit STATIC ...)")
+        raise PackagingError(f"{VECLIFT}/CMakeLists.txt has no "
+                             "add_library(veclift STATIC ...)")
     out = []
     for token in _tokens(match.group(1)):
-        path = f"{MICROJIT}/{token}"
+        path = f"{VECLIFT}/{token}"
         if path not in EXCLUDED_SOURCES and path not in out:
             out.append(path)
     return out
@@ -336,12 +336,12 @@ def bundled_sources(repo: pathlib.Path, compiled: list[str]) -> list[str]:
 
 
 def unaccounted_sources(repo: pathlib.Path, compiled: list[str]) -> list[str]:
-    """Runtime and microjit .cpp and .c files that are neither compiled nor
-    excluded. The microjit tests are not part of the library."""
+    """Runtime and veclift .cpp and .c files that are neither compiled nor
+    excluded. The veclift tests are not part of the library."""
     on_disk = sorted(
         p.relative_to(repo).as_posix()
         for pattern in ("runtime/**/*.cpp", "runtime/**/*.c",
-                        f"{MICROJIT}/src/**/*.cpp", f"{MICROJIT}/src/**/*.c")
+                        f"{VECLIFT}/src/**/*.cpp", f"{VECLIFT}/src/**/*.c")
         for p in repo.glob(pattern))
     known = (set(compiled) | set(bundled_sources(repo, compiled)) |
              set(EXCLUDED_SOURCES))
@@ -410,7 +410,7 @@ def stage_map(repo: pathlib.Path) -> list[tuple[pathlib.Path, str]]:
         (rapidjson / "rapidjson", "include/rapidjson"),
         (sundials / "src/nvector", "sundials/nvector"),
         (repo / "runtime", "runtime"),
-        (repo / MICROJIT, "microjit"),
+        (repo / VECLIFT, "veclift"),
     ]]
 
 
@@ -437,7 +437,7 @@ def repo_include_flags(repo: pathlib.Path) -> list[str]:
         "-I" + str(repo / "runtime/include"),
         "-I" + str(repo / "runtime/ext"),
         "-I" + str(pinned_dir(repo, "deps/math/lib/sundials_*") / "src"),
-        "-I" + str(repo / MICROJIT / "include"),
+        "-I" + str(repo / VECLIFT / "include"),
     ]
 
 
@@ -671,13 +671,13 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
           jobs: int) -> dict:
     cmake = (repo / "CMakeLists.txt").read_text()
     cxx, c = runtime_sources(cmake)
-    microjit = microjit_sources((repo / MICROJIT / "CMakeLists.txt").read_text())
-    missing = [s for s in cxx + c + microjit if not (repo / s).is_file()]
+    veclift = veclift_sources((repo / VECLIFT / "CMakeLists.txt").read_text())
+    missing = [s for s in cxx + c + veclift if not (repo / s).is_file()]
     if missing:
         raise PackagingError(f"CMakeLists.txt names missing sources: {missing}")
 
     mapping = stage_map(repo)
-    cxx += microjit
+    cxx += veclift
     deps = trace(cxx + c, repo, repo_include_flags(repo), toolchain, jobs)
     staged: dict[str, pathlib.Path] = {}
     for source, paths in deps.items():
@@ -690,10 +690,10 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
                     f"{source} includes {dep}, which is neither in a staged "
                     "directory nor in an R package it links to")
             staged[dest] = pathlib.Path(dep)
-    # All of microjit's headers, whichever the trace on this host reached.
-    for pattern in ("src/*.hpp", "include/microjit/*.hpp"):
-        for path in sorted((repo / MICROJIT).glob(pattern)):
-            if f"{MICROJIT}/{path.relative_to(repo / MICROJIT).as_posix()}" \
+    # All of veclift's headers, whichever the trace on this host reached.
+    for pattern in ("src/*.hpp", "include/veclift/*.hpp"):
+        for path in sorted((repo / VECLIFT).glob(pattern)):
+            if f"{VECLIFT}/{path.relative_to(repo / VECLIFT).as_posix()}" \
                     in EXCLUDED_HEADERS:
                 continue
             staged[staged_path(path.resolve(), mapping)] = path.resolve()
@@ -790,8 +790,8 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
         "rapidjson_headers": sum(1 for d in staged
                                  if d.startswith("include/rapidjson/")),
         "runtime_files": sum(1 for d in staged if d.startswith("runtime/")),
-        "microjit_files": sum(1 for d in staged
-                              if d.startswith("microjit/")),
+        "veclift_files": sum(1 for d in staged
+                              if d.startswith("veclift/")),
         "unaccounted": unaccounted_sources(repo, cxx + c),
     }
 
@@ -845,7 +845,7 @@ def unstaged_includes(src: pathlib.Path) -> dict[str, list[str]]:
                 path.read_text(errors="replace")):
             if kind == "<" and not name.startswith(
                     ("stan/", "stanli/", "rapidjson/", "Eigen/",
-                     "unsupported/Eigen/", "microjit/")):
+                     "unsupported/Eigen/", "veclift/")):
                 continue
             if any(f"src/Core/arch/{cpu}/" in name
                    for cpu in EIGEN_ARCH_UNSTAGED):

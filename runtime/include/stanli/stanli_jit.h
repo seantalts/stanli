@@ -1,5 +1,5 @@
 /* The C ABI between the stanli runtime and the code that its JIT
- * (runtime/src/jit_microjit.hpp) generates. Valid C11 and C++20; it names
+ * (runtime/src/jit_veclift.hpp) generates. Valid C11 and C++20; it names
  * no C++ type.
  *
  * The JIT compiles one post-AD StanLIR module into machine code with up to
@@ -22,7 +22,7 @@
  * STANLI_ENABLE_JIT. A build that cannot choose by architecture (the CRAN
  * package, whose Makevars cannot branch on it portably) defines
  * STANLI_JIT_IF_SUPPORTED instead, and this header then turns the JIT on
- * for the hosts whose executable memory libs/microjit/src/exec.cpp can map:
+ * for the hosts whose executable memory libs/veclift/src/exec.cpp can map:
  * macOS and Linux on ARM64 or x86-64, and Windows on x86-64. Every other
  * host interprets.
  *

@@ -936,7 +936,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
             (["docs/internal/archive/plans/plan.md", "web/index.html"], "false", "false", "false"),
             (["web/index.html", "web/group_plots.mjs"], "false", "false", "false"),
             (["runtime/src/executor.cpp"], "true", "true", "true"),
-            (["libs/microjit/src/emit_x64.cpp"], "true", "true", "true"),
+            (["libs/veclift/src/emit_x64.cpp"], "true", "true", "true"),
             (["tools/ir_schema/ops.py"], "true", "false", "true"),
             (["tools/stdlib_emit/density_points.py"], "true", "false", "true"),
             (["compiler/ocaml/portable_mir.ml"], "true", "true", "false"),

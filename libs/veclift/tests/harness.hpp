@@ -1,0 +1,274 @@
+// Test harness: runs a Function in the interpreter and natively on every
+// target that this machine can execute, and compares the results.
+//
+// Test functions have the signature (i64 in, i64 out) -> i32/i64/f64/void:
+// they read inputs from `in` and write results to `out`. Win64 targets run
+// on x86-64 Linux/macOS through ms_abi function pointers.
+#ifndef VECLIFT_TESTS_HARNESS_HPP
+#define VECLIFT_TESTS_HARNESS_HPP
+
+#include <cinttypes>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "veclift/codegen.hpp"
+#include "veclift/exec.hpp"
+#include "veclift/interp.hpp"
+#include "veclift/ir.hpp"
+#include "../src/regalloc.hpp"
+#include "abi_call.hpp"
+
+namespace vlt {
+
+using namespace veclift;
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(_WIN32)
+#define VLT_MS_ABI 1
+#define VLT_MSABI __attribute__((ms_abi))
+#else
+#define VLT_MSABI
+#endif
+
+// Splitmix64: the same stream on every platform and standard library.
+struct Rng {
+  uint64_t s;
+  explicit Rng(uint64_t seed) : s(seed) {}
+  uint64_t next() {
+    uint64_t z = (s += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+  }
+  uint32_t below(uint32_t n) { return (uint32_t)(next() % n); }
+  bool coin(uint32_t pct) { return below(100) < pct; }
+};
+
+// The targets this machine runs, for functions with `lanes` lanes (none
+// without the checking trampoline: only the interpreter runs then).
+inline std::vector<Target> runnable_targets(int lanes) {
+  std::vector<Target> all;
+#ifndef VLT_HAVE_CALL_CHECKED
+  (void)lanes;
+  return all;
+#endif
+#if defined(__aarch64__)
+  all.push_back(Target::a64_neon(Target::host_abi()));
+#elif defined(__x86_64__)
+  for (Abi abi : {Abi::SysV, Abi::Win64}) {
+    all.push_back(Target::x64_sse2(abi));
+    all.push_back(Target::x64_sse41(abi));
+    all.push_back(Target::x64_avx2(abi));
+  }
+#endif
+  std::vector<Target> out;
+  for (const Target& t : all)
+    if (t.lanes == lanes && host_can_run(t)) {
+#if !defined(VLT_MS_ABI)
+      if (t.abi != Target::host_abi()) continue;
+#endif
+      out.push_back(t);
+    }
+  return out;
+}
+
+inline uint64_t canon(uint64_t b) {
+  // NaN payloads and signs are unspecified: compare every NaN as one value.
+  return ((b >> 52) & 0x7FF) == 0x7FF && (b & 0xFFFFFFFFFFFFFull)
+             ? 0x7FF8000000000000ull
+             : b;
+}
+
+// Runs code with arguments of signature sig through the ABI-checking
+// trampoline; returns the result bits.
+inline bool run_code(const Code& code, const Sig& sig,
+                     const std::vector<uint64_t>& args, uint64_t* out,
+                     std::string* err, uint64_t salt) {
+  ExecMem m;
+  if (!install(code, m, err)) return false;
+  const bool ok =
+      call_checked(code.target, m.mem, sig.args, args, sig.ret, out, err, salt);
+  release(m);
+  return ok;
+}
+
+struct Buffers {
+  std::vector<uint64_t> in, out;
+  // Which out words hold f64 bits (compared modulo NaN payload).
+  std::vector<uint8_t> out_is_f64;
+};
+
+// Builds the function under test. ms: call targets must be the ms_abi
+// variants (a Win64 target on a non-Windows host).
+using BuildFn = std::function<void(Builder&, bool ms)>;
+
+// Called by differential() for each function with W = 2, with the
+// interpreter's result (wasm_node.hpp runs it as WebAssembly under Node).
+using WasmHook = std::function<void(
+    const Function& fn, const Buffers& buf, const std::vector<uint64_t>& extra,
+    uint64_t ref, const std::vector<uint64_t>& ref_out,
+    const std::string& what)>;
+inline WasmHook& wasm_hook() {
+  static WasmHook h;
+  return h;
+}
+
+inline bool build_fn(Function& fn, const BuildFn& body, const Sig& sig,
+                     int lanes, bool ms) {
+  Builder b(fn, lanes, sig);
+  body(b, ms);
+  return true;
+}
+
+// Interpreter vs every runnable target: optimizer off, on, and on with
+// two register-allocation stress seeds. sig starts with (i64 in, i64
+// out); extra holds the values of any further arguments. Returns the
+// number of mismatches; prints the first few.
+inline int differential(const BuildFn& body, const Sig& sig, int lanes,
+                        const Buffers& buf, const InterpOptions& iopt,
+                        const std::string& what, int* runs = nullptr,
+                        std::vector<std::string>* names = nullptr,
+                        const std::vector<uint64_t>& extra = {}) {
+  std::string err;
+  Function fn;
+  build_fn(fn, body, sig, lanes, false);
+  if (!verify(fn, &err)) {
+    std::printf("%s: verify failed: %s\n%s", what.c_str(), err.c_str(),
+                dump(fn).c_str());
+    return 1;
+  }
+  std::vector<uint64_t> in = buf.in, ref_out = buf.out;
+  auto argv = [&](std::vector<uint64_t>& i, std::vector<uint64_t>& o) {
+    std::vector<uint64_t> a = {(uint64_t)(uintptr_t)i.data(),
+                               (uint64_t)(uintptr_t)o.data()};
+    a.insert(a.end(), extra.begin(), extra.end());
+    return a;
+  };
+  std::vector<uint64_t> args = argv(in, ref_out);
+  uint64_t ref = 0;
+  if (!interp(fn, fn.lanes, args.data(), &ref, &err, iopt)) {
+    std::printf("%s: interp failed: %s\n", what.c_str(), err.c_str());
+    return 1;
+  }
+  if (lanes == 2 && wasm_hook())
+    wasm_hook()(fn, buf, extra, ref, ref_out, what);
+  // The optimizer must not change the interpreter's answer either, and
+  // nor may close_loops, which compile() runs before allocation (at every
+  // W: this is the only check of W = 8).
+  {
+    Function f2 = fn;
+    optimize(f2);
+    if (!verify(f2, &err)) {
+      std::printf("%s: optimized IR fails verify: %s\n%s", what.c_str(),
+                  err.c_str(), dump(f2).c_str());
+      return 1;
+    }
+    close_loops(f2);
+    if (!verify(f2, &err)) {
+      std::printf("%s: IR after close_loops fails verify: %s\n%s", what.c_str(),
+                  err.c_str(), dump(f2).c_str());
+      return 1;
+    }
+    std::vector<uint64_t> in3 = buf.in, out3 = buf.out;
+    std::vector<uint64_t> a3 = argv(in3, out3);
+    uint64_t r3 = 0;
+    bool same = interp(f2, f2.lanes, a3.data(), &r3, &err, iopt);
+    const Type rt0 = fn.sig.ret;
+    same = same && (rt0 == Type::F64   ? canon(r3) == canon(ref)
+                    : rt0 == Type::I32 ? (uint32_t)r3 == (uint32_t)ref
+                    : rt0 == Type::I64 ? r3 == ref
+                                       : true);
+    for (size_t i = 0; same && i < out3.size(); ++i) {
+      const bool fl = i < buf.out_is_f64.size() && buf.out_is_f64[i];
+      same = fl ? canon(out3[i]) == canon(ref_out[i]) : out3[i] == ref_out[i];
+    }
+    if (!same) {
+      std::printf(
+          "%s: the optimizer or close_loops changed the interpreter's "
+          "result\n",
+          what.c_str());
+      return 1;
+    }
+  }
+  const Type rt = fn.sig.ret;
+  int bad = 0;
+  Function fn_ms;
+  bool have_ms = false;
+  for (const Target& t : runnable_targets(lanes)) {
+    const bool ms = t.abi == Abi::Win64 && Target::host_abi() != Abi::Win64;
+    if (ms && !have_ms) {
+      build_fn(fn_ms, body, sig, lanes, true);
+      have_ms = true;
+    }
+    const Function& f = ms ? fn_ms : fn;
+    for (int o = 0; o < 4; ++o) {
+      CompileOptions co;
+      co.optimize = o >= 1;
+      if (o >= 2)
+        co.regalloc_stress =
+            mix64((uint64_t)o * 0x51ED + std::hash<std::string>()(what));
+      co.far_branches = o == 3;
+      co.loop_align = o == 2 ? 64 : -1;
+      Code code;
+      if (!compile(f, t, code, &err, co)) {
+        std::printf("%s [%s opt=%d]: compile failed: %s\n", what.c_str(),
+                    t.name(), o, err.c_str());
+        ++bad;
+        continue;
+      }
+      std::vector<uint64_t> in2 = buf.in, out2 = buf.out;
+      uint64_t r = 0;
+      if (!run_code(code, sig, argv(in2, out2), &r, &err,
+                    (uint64_t)o + 7 * (uint64_t)bad)) {
+        std::printf("%s [%s opt=%d]: run failed: %s\n", what.c_str(), t.name(),
+                    o, err.c_str());
+        ++bad;
+        continue;
+      }
+      if (runs) ++*runs;
+      if (names) {
+        bool seen = false;
+        for (const std::string& n : *names) seen |= n == t.name();
+        if (!seen) names->push_back(t.name());
+      }
+      bool ok = true;
+      if (rt == Type::F64)
+        ok &= canon(r) == canon(ref);
+      else if (rt == Type::I32)
+        ok &= (uint32_t)r == (uint32_t)ref;
+      else if (rt == Type::I64)
+        ok &= r == ref;
+      int first_bad = -1;
+      for (size_t i = 0; i < out2.size(); ++i) {
+        const bool fl = i < buf.out_is_f64.size() && buf.out_is_f64[i];
+        const bool eq =
+            fl ? canon(out2[i]) == canon(ref_out[i]) : out2[i] == ref_out[i];
+        if (!eq && first_bad < 0) first_bad = (int)i;
+        ok &= eq;
+      }
+      ok &= in2 == in;  // inputs are read-only by convention
+      if (!ok) {
+        if (bad < 3) {
+          std::printf("%s [%s opt=%d]: MISMATCH ret native=%016" PRIx64
+                      " interp=%016" PRIx64,
+                      what.c_str(), t.name(), o, r, ref);
+          if (first_bad >= 0)
+            std::printf(" out[%d] native=%016" PRIx64 " interp=%016" PRIx64,
+                        first_bad, out2[(size_t)first_bad],
+                        ref_out[(size_t)first_bad]);
+          std::printf("\n");
+        }
+        ++bad;
+      }
+    }
+  }
+  return bad;
+}
+
+}  // namespace vlt
+
+#endif
