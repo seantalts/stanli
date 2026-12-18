@@ -1168,15 +1168,15 @@ Prog cse_program() {
       {0.5});
 }
 
-void test_cse_nested_scopes_and_pr755() {
+void test_cse_nested_scopes() {
   const Prog before = cse_program();
   Prog p = before;
   PassStats st;
   pass_cse(p.m, p.fn, PassOptions{}, &st);
   pass_dce_and_cleanup(p.m, p.fn);
-  // Active ops are not regrouped by CSE, preserving adjoint accumulation order.
-  expect_count("active exp kept separate",
-               count(p, OpKind::Unary, UnaryOp::Exp), 3);
+  // Active ops merge like inactive ones: the exps in the then branch and the
+  // loop reuse the top-level one.
+  expect_count("active exp merged", count(p, OpKind::Unary, UnaryOp::Exp), 1);
   // build_reverse_ad passes values from a While's before region to its
   // after region only through the before Yield, so the after region keeps
   // its own log.
@@ -1189,11 +1189,14 @@ void test_cse_nested_scopes_and_pr755() {
         "after region keeps its own log",
         count_in(p.m, w->region_id(1), OpKind::Unary, (int)UnaryOp::Log, true),
         1);
-  expect_count("active fmax kept separate",
-               count(p, OpKind::Binary, BinaryOp::Fmax), 3);
-  expect_count("active static reads stay apart (PR #755)",
-               count(p, OpKind::Extract), 2);
-  check_parity("cse default", before, p, {{0.2, 0.9}, {1.5, 0.4}, {0.5, 0.5}});
+  // fmax(th, dv) twice merges; fmax(dv, th) keeps its operand order.
+  expect_count("active fmax: two orders",
+               count(p, OpKind::Binary, BinaryOp::Fmax), 2);
+  expect_count("active static reads merge within a region",
+               count(p, OpKind::Extract), 1);
+  // Merging sums th's adjoint in a different order (1 ULP).
+  check_parity("cse default", before, p, {{0.2, 0.9}, {1.5, 0.4}, {0.5, 0.5}},
+               1e-15);
 
   // A repeated CheckIndex of one index under the first one goes.
   const Prog ci = build(
@@ -1354,20 +1357,18 @@ Prog whole_terms_program() {
       b.target_add(b.call_kernel(s, {y, b.constant(0.25), b.constant(1.5)},
                                  {Type::scalar()})[0]);
     }
-    // Three copies of exp(th[2]) + log(th[2]): the Add passes its seed to
-    // both terms, so one tree stays.
+    // Three copies of exp(th[2]) + log(th[2]): one tree stays.
     for (int k = 0; k < 3; ++k)
       b.target_add(
           add(b, b.unary(UnaryOp::Exp, x(1)), b.unary(UnaryOp::Log, x(1))));
-    // 3 * th[2] is a term and is read by exp: its adjoint is not whole, so
-    // that exp does not merge with the copy that has its own 3 * th[2].
+    // 3 * th[2] is a term and is read by exp; the other copy of 3 * th[2]
+    // merges into it, and so does its exp.
     const ValueId u = mul(b, x(1), b.constant(3.0));
     b.target_add(u);
     b.target_add(b.unary(UnaryOp::Exp, u));
     b.target_add(b.unary(UnaryOp::Exp, mul(b, x(1), b.constant(3.0))));
-    // sin(th[1]) * th[1] and cos(th[1]) * th[1] are terms, and the sine is
-    // read only by its Mul, so the two copies merge. Each cosine is a term
-    // and is read by a Mul, so both stay, and so do the Muls that read them.
+    // Two copies of sin(th[1]) * th[1], cos(th[1]) and cos(th[1]) * th[1]:
+    // one of each stays.
     for (int k = 0; k < 2; ++k) {
       b.target_add(mul(b, b.unary(UnaryOp::Sin, x(0)), x(0)));
       const ValueId c = b.unary(UnaryOp::Cos, x(0));
@@ -1393,12 +1394,12 @@ void test_cse_whole_terms() {
     const int sines = count(p, OpKind::Unary, UnaryOp::Sin);
     const int cosines = count(p, OpKind::Unary, UnaryOp::Cos);
     expect_count(tag + "calls", calls, 1);
-    expect_count(tag + "exps", exps, 3);
+    expect_count(tag + "exps", exps, 2);
     expect_count(tag + "logs", logs, 1);
     expect_count(tag + "sines", sines, 1);
-    expect_count(tag + "cosines", cosines, 2);
-    expect_count(tag + "muls: 2 * th[1], 3 * th[2] twice, sin, cos twice",
-                 count(p, OpKind::Binary, BinaryOp::Mul), 6);
+    expect_count(tag + "cosines", cosines, 1);
+    expect_count(tag + "muls: 2 * th[1], 3 * th[2], sin, cos",
+                 count(p, OpKind::Binary, BinaryOp::Mul), 4);
     expect_count(tag + "target adds kept", count(p, OpKind::TargetAdd), 16);
     check_parity(tag + "whole terms", before, p, pts, 1e-15);
     // The whole pipeline then scales the TargetAdds of one term.
@@ -1409,10 +1410,8 @@ void test_cse_whole_terms() {
   }
 }
 
-// Six copies of log1p(th[1]^2) as terms. With `loop`, a For loop also
-// adds exp(th[1]) on each of its 6 trips, so th[1] sums its adjoint from 6
-// contributions that cannot merge as well as from the copies; th[2] has
-// copies of its own term and nothing else.
+// Six copies of log1p(th[1]^2) and of exp(th[2]) as terms. With `loop`, a
+// For loop also adds exp(th[1]) on each of its 6 trips.
 Prog mixed_terms_program(bool loop) {
   return build([&](Builder& b) {
     const ValueId th = b.param(Type::vec(2));
@@ -1432,9 +1431,7 @@ Prog mixed_terms_program(bool loop) {
 
 // Six copies of log1p(th[0]^2), and `reads` distinct terms th[0] * c that
 // do not merge, optionally with a loop over th[lo..hi] as well. The copies
-// merge when they make up most of th[0]'s contributions, and stay apart
-// when the reads that do not merge outnumber them, or when a loop reads
-// th[0]. A loop that reads only other elements does not stop them.
+// merge whatever else adds to th[0]'s adjoint.
 void test_cse_mixed_ratio() {
   const auto program = [](int reads, int lo, int hi) {
     return build([&](Builder& b) {
@@ -1459,9 +1456,9 @@ void test_cse_mixed_ratio() {
     int reads, lo, hi, log1ps;
   };
   for (const Case& c : {Case{"mostly copies", 5, -1, -1, 1},
-                        Case{"mostly other reads", 8, -1, -1, 6},
+                        Case{"mostly other reads", 8, -1, -1, 1},
                         Case{"loop over other elements", 0, 1, 3, 1},
-                        Case{"loop over th[0]", 0, 0, 3, 6}}) {
+                        Case{"loop over th[0]", 0, 0, 3, 1}}) {
     const Prog before = program(c.reads, c.lo, c.hi);
     Prog p = before;
     pass_cse(p.m, p.fn, PassOptions{});
@@ -1481,13 +1478,11 @@ void test_cse_mixed_terms() {
     Prog p = before;
     pass_cse(p.m, p.fn, PassOptions{});
     pass_dce_and_cleanup(p.m, p.fn);
-    // The copies that only th[2] reaches merge either way. The copies that
-    // th[1] reaches merge only when nothing else adds to th[1]'s adjoint
-    // more than a few times: a loop that does keeps CmdStan's order.
+    // The copies merge, with or without the loop; the loop's exp(th[1])
+    // stays.
     expect_count(tag + "exps", count(p, OpKind::Unary, UnaryOp::Exp),
                  loop ? 2 : 1);
-    expect_count(tag + "log1ps", count(p, OpKind::Unary, UnaryOp::Log1p),
-                 loop ? 6 : 1);
+    expect_count(tag + "log1ps", count(p, OpKind::Unary, UnaryOp::Log1p), 1);
     check_parity(tag + "mixed terms", before, p, pts, 1e-15);
   }
 }
@@ -1495,11 +1490,8 @@ void test_cse_mixed_terms() {
 // Two copies of a product of a parameter matrix, the first of which
 // nothing reads, as lowering leaves a copy of an expression that it then
 // does not use. It stays only because a kernel call may throw. The second
-// merges into it in every mode: the first copy's adjoint is zero, so the
-// merged pullback adds what the second added, and no op between the two
-// adds to an adjoint. With a term between them, which reads the
-// parameters, the merge would move the product's pullback past that
-// term's, and Default keeps both.
+// merges into it, with or without a term between them that reads the
+// parameters.
 void test_cse_adjoint_free_copies() {
   KernelSite gemm;
   if (!bind_kernel_site(OP_GEMM, 0, {4, 4}, 4, {2, 2, 2}, nullptr, &gemm))
@@ -1522,10 +1514,9 @@ void test_cse_adjoint_free_copies() {
     pass_cse(p.m, p.fn, PassOptions{});
     pass_dce_and_cleanup(p.m, p.fn);
     const std::string at = tag + "default";
-    expect_count(at + " products", count(p, OpKind::CallKernel),
-                 between ? 2 : 1);
+    expect_count(at + " products", count(p, OpKind::CallKernel), 1);
     check_parity(at + " adjoint-free copies", before, p,
-                 {{0.1, -0.7, 1.3, 2.0}, {kNaN, 1.0, 0.5, -3.0}});
+                 {{0.1, -0.7, 1.3, 2.0}, {kNaN, 1.0, 0.5, -3.0}}, 1e-15);
   }
 }
 
@@ -6365,10 +6356,9 @@ void test_div_zero_numerator_partial() {
   }
 }
 
-// target += -log(th0) and target += th1 * log(th0): with cse_regroup_from 0 the
-// two logs merge into one, whose pullback runs once with the summed seed
-// th1 - 1, which stays finite at th0 = 1e-309 where the two pullbacks
-// (+-1/th0) each overflow; without it (Default) both stay.
+// target += -log(th0) and target += th1 * log(th0): CSE merges the two logs
+// into one, whose pullback runs once with the summed seed th1 - 1. That stays
+// finite at th0 = 1e-309, where the two pullbacks (+-1/th0) each overflow.
 void test_cse_regroup() {
   const Prog before = build([](Builder& b) {
     const ValueId th = b.param(Type::vec(2));
@@ -6377,16 +6367,8 @@ void test_cse_regroup() {
     b.target_add(b.unary(UnaryOp::Neg, b.unary(UnaryOp::Log, t0)));
     b.target_add(mul(b, t1, b.unary(UnaryOp::Log, t0)));
   });
-  {
-    Prog p = before;
-    run_stanlir_passes(p.m, p.fn, PassOptions{});
-    expect_count("cse_regroup off: two logs",
-                 count(p, OpKind::Unary, UnaryOp::Log), 2);
-  }
   Prog p = before;
-  PassOptions o = PassOptions{};
-  o.cse_regroup_from = 0;
-  run_stanlir_passes(p.m, p.fn, o);
+  run_stanlir_passes(p.m, p.fn, PassOptions{});
   expect_count("cse_regroup: one log", count(p, OpKind::Unary, UnaryOp::Log),
                1);
   check_parity("cse_regroup", before, p, {{0.3, 2.0}, {5.0, -1.0}}, 1e-15);
@@ -17903,7 +17885,7 @@ int main() {
       {"licm_for_and_while", test_licm_for_and_while},
       {"licm_active_values", test_licm_active_values},
       {"licm_fold_agree", test_licm_fold_agree},
-      {"cse_nested_scopes_and_pr755", test_cse_nested_scopes_and_pr755},
+      {"cse_nested_scopes", test_cse_nested_scopes},
       {"eigen_share_flat_and_nested", test_eigen_share_flat_and_nested},
       {"target_sums_split_and_scale", test_target_sums_split_and_scale},
       {"cse_whole_terms", test_cse_whole_terms},

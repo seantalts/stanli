@@ -7,13 +7,12 @@
 // throw, kStaticVar is never changed on a surviving value, and a value keeps
 // its ValueId and Type when its defining op is rewritten.
 //
-// Floating-point modes. No pass keeps the sign of a zero result (x + 0 -> x
-// may turn -0.0 into +0.0). Beyond that:
-//   - Default keeps the order in which the target is summed but may fuse
-//     a * b + c into an FMA, may scale a repeated target term and may
-//     reassociate adjoint sums (merging, forwarding or hoisting
-//     parameter-dependent values).
-//   - Fast also splits sums that are added to the target into one term each.
+// Floating point. No pass keeps the sign of a zero result (x + 0 -> x may
+// turn -0.0 into +0.0). A pass may fuse a * b + c into an FMA, scale a
+// repeated target term and reassociate adjoint sums: merging, forwarding
+// or hoisting parameter-dependent values changes the order in which their
+// adjoints are summed, which can move a gradient by an ULP or two (the
+// default tier, TESTING.md).
 #ifndef STANLI_STANLIR_PASSES_HPP
 #define STANLI_STANLIR_PASSES_HPP
 
@@ -33,14 +32,6 @@ struct PassOptions {
   // Loop unswitching (pass_unswitch_loops).
   bool unswitch = true;
   bool cse = true;
-  // Cse merges identical parameter-dependent values of the ops at this
-  // index and after, so that their adjoints are summed before one pullback
-  // (at the cost of CmdStan's grouping); 0 lets it merge any. The default
-  // merges none. pass_inline_stdlib_densities sets it to the first op that
-  // it emits: a value that a density's terms share (log(lambda)) then has
-  // one pullback with the summed seed, where two pullbacks could each
-  // overflow, and the model's own values keep CmdStan's grouping.
-  uint32_t cse_regroup_from = UINT32_MAX;
   bool eigen_share = true;
   bool target_sums = true;
   bool gp_cov_fusion = true;

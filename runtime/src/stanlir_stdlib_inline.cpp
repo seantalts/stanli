@@ -562,8 +562,6 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
 
   Builder b(m);
   int n_inlined = 0;
-  // The ops from here on are the inlined densities' (cse_regroup_from).
-  const uint32_t first_new_op = (uint32_t)m.num_ops();
   std::function<void(RegionId)> rewrite = [&](RegionId r) {
     const vector<OpId> orig_ops = m.region(r).ops;
     // A summed vectorized call whose only use is a TargetAdd that follows it
@@ -754,14 +752,12 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
   st->stdlib_inlined += n_inlined;
   // A value that a density's terms share (log(lambda) in pareto_type_2) gets
   // one pullback with the summed seed, where two could each overflow.
-  PassOptions cse_opt = opt;
-  cse_opt.cse_regroup_from = first_new_op;
   for (int round = 0; round < 2; ++round) {
     st->branches_folded += pass_detail_ifs_to_selects(m, fn_idx);
     if (opt.const_fold || opt.licm)
       pass_const_fold_and_licm(m, fn_idx, opt, st);
     if (opt.dce) pass_dce_and_cleanup(m, fn_idx, st);
-    if (opt.cse) pass_cse(m, fn_idx, cse_opt, st);
+    if (opt.cse) pass_cse(m, fn_idx, opt, st);
   }
   if (opt.dce) pass_dce_and_cleanup(m, fn_idx, st);
   if (pass_detail_hoist_check_loops_to_leaf_guards(m, fn_idx, st) > 0 &&
