@@ -156,59 +156,15 @@ let zero = Expr.Helpers.int 0
 let rec exists_expr p (e : expr) =
   p e || Expr.Pattern.fold (fun found e -> found || exists_expr p e) false e.pattern
 
-let is_scalar_type = function
-  | UnsizedType.UInt | UReal | UComplex -> true
-  | _ -> false
-
-let is_pure_operator op args =
-  match op with
-  | Operator.Plus | PPlus | Minus | PMinus | Times | Or | And
-   |Equals | NEquals | Less | Leq | Greater | Geq | PNot ->
-      List.for_all (fun (a : expr) -> is_scalar_type a.meta.type_) args
-  | Divide | IntDivide | Modulo | LDivide | EltTimes | EltDivide | Pow | EltPow
-   |Transpose ->
-      false
-
-let is_pure_internal = function
-  | Internal_fun.FnLength | FnMakeArray | FnMakeTuple | FnMakeRowVec | FnNegInf
-   |FnNaN | FnDeepCopy | FnToRef | FnReturnSoA _ ->
-      true
-  | FnReadData | FnReadDeserializer | FnReadParam _ | FnWriteParam _
-   |FnValidateSize | FnValidateSizePositive | FnValidateSizeUnitVector
-   |FnCheck _ | FnPrint | FnReject | FnFatalError | FnResizeToMatch
-   |FnReadWriteEventsOpenCL _ ->
-      false
-
 (* True when evaluating [e] can have an observable effect: RNG draws, target or
-   jacobian updates, printing, user-defined calls, bounds-checked indexing, or
-   library/operator calls that may reject or throw. Pure variables, literals,
-   and total scalar arithmetic return false. Recurses into TernaryIf/EAnd/EOr
-   so callers hoist the whole conditional rather than pulling work out of a
-   branch. *)
-let is_pure_stanlib name suffix args =
-  match (suffix, name) with
-  | ( Fun_kind.FnPlain
-    , ( "square" | "abs" | "fabs" | "exp" | "exp2" | "expm1" | "sin" | "cos"
-      | "sinh" | "cosh" | "tanh" | "atan" | "erf" | "erfc" | "inv_logit"
-      | "cbrt" | "floor" | "ceil" | "round" | "trunc" ) ) ->
-      List.for_all
-        (fun (a : expr) ->
-          match a.meta.type_ with UnsizedType.UInt | UReal -> true | _ -> false)
-        args
-  | _ -> false
-
-let has_observable_effect =
-  exists_expr (fun e ->
-      match e.pattern with
-      | Indexed _ -> true
-      | FunApp (UserDefined _, _) -> true
-      | FunApp (StanLib (name, suffix), args) ->
-          not (is_pure_stanlib name suffix args)
-      | FunApp (Operator op, args) -> not (is_pure_operator op args)
-      | FunApp (CompilerInternal internal, _) -> not (is_pure_internal internal)
-      | Var _ | Lit _ | TupleProjection _ | TernaryIf _ | EAnd _ | EOr _
-       |Promotion _ ->
-          false)
+   jacobian updates, user-defined calls, bounds-checked indexing, or library
+   and operator calls that may reject or throw. This is the effect analysis
+   that stanc3's optimizer uses, so O1 dead-code elimination keeps exactly
+   what this keeps. It recurses into TernaryIf/EAnd/EOr, so callers hoist the
+   whole conditional rather than pulling work out of a branch. *)
+let has_observable_effect e =
+  Analysis_and_optimization.Mir_utils.cannot_remove_expr e
+  || Analysis_and_optimization.Mir_utils.cannot_duplicate_expr e
 
 let mentions names =
   exists_expr (fun e ->
@@ -295,44 +251,11 @@ let hoist_observable_index state pre (index : expr Index.t) =
 let hoist_observable state pre tree =
   map_tree (hoist_observable_expr state pre) tree
 
-let scalar_sized_type = function
-  | UnsizedType.UInt -> Some SizedType.SInt
-  | UReal -> Some SReal
-  | UComplex -> Some SComplex
-  | _ -> None
-
-let mentions_temporary state =
-  exists_expr (fun e ->
-      match e.pattern with
-      | Var name -> Hashtbl.mem state.temporaries name
-      | _ -> false)
-
 (* Evaluate a discarded leaf for its observable effects (bounds checks, domain
-   checks, RNG/target updates). For scalar types, stanc3 O1 dead-code
-   elimination drops unindexed assignments to unread temporaries when it does
-   not recognize the RHS as throwing (notably [Indexed] reads). Storing into a
-   1-element array sets [lvalue_has_index] so O1 DCE preserves the evaluation
-   (and keeps any referenced hoisted temporary live), while containers already
-   have [type_has_size = true]. *)
+   checks, RNG/target updates). O1 dead-code elimination keeps the assignment
+   to the unread temporary because its right-hand side can throw. *)
 let discard_observable_expr state pre (e : expr) =
-  if not (has_observable_effect e || mentions_temporary state e) then e
-  else
-    match scalar_sized_type e.meta.type_ with
-    | Some st ->
-        let name = fresh state in
-        Hashtbl.replace state.temporaries name ();
-        emit pre
-          (stmt e.meta.loc
-             (Decl
-                { decl_adtype= e.meta.adlevel
-                ; decl_id= name
-                ; decl_type= Sized (SArray (st, one))
-                ; initialize= Uninit
-                ; decl_annotations= [] }));
-        emit pre
-          (assign e.meta.loc name [Index.Single one] e.meta.type_ e);
-        e
-    | None -> copy state pre e
+  if has_observable_effect e then copy state pre e else e
 
 let discard_observable state pre tree =
   map_tree (discard_observable_expr state pre) tree
@@ -1014,31 +937,47 @@ let split_names state (s : stmt) =
   let rec expr (e : expr) =
     (match e.pattern with Var name -> note name | _ -> ());
     Expr.Pattern.fold (fun () e -> expr e) () e.pattern in
-  let rec stmt (s : stmt) =
-    (match s.pattern with
-    | Assignment (lvalue, _, _) -> note (lvalue_root lvalue)
-    | _ -> ());
-    Stmt.Pattern.fold (fun () e -> expr e) (fun () s -> stmt s) () s.pattern in
-  stmt s;
+  (* Statements are visited from a worklist rather than by recursion, since
+     an else-if chain nests one statement per branch. The worklist keeps the
+     order a recursive walk would use, so the error names the same variables
+     in the same order. *)
+  let rec walk = function
+    | [] -> ()
+    | `Expr e :: rest ->
+        expr e;
+        walk rest
+    | `Stmt (s : stmt) :: rest ->
+        (match s.pattern with
+        | Assignment (lvalue, _, _) -> note (lvalue_root lvalue)
+        | _ -> ());
+        let children =
+          Stmt.Pattern.fold
+            (fun acc e -> `Expr e :: acc)
+            (fun acc s -> `Stmt s :: acc)
+            [] s.pattern in
+        walk (List.rev_append children rest) in
+  walk [`Stmt s];
   List.rev !found
 
 (* A statement the pass cannot rewrite is left as it was, for the runtime to
    refuse, unless it names a tuple already split into leaves: the whole
    variable no longer exists, so that is a compile error. *)
+let keep_unsupported state (s : stmt) what =
+  (match s.pattern with
+  | Decl {decl_id; _} -> bind state decl_id None
+  | _ -> ());
+  (match split_names state s with
+  | [] -> ()
+  | names ->
+      raise
+        (Portable_mir.Not_supported
+           ( "stanli does not support " ^ what ^ " ("
+           ^ String.concat ", " names ^ ") yet" )));
+  [s]
+
 let rec rewrite_stmt state proc (s : stmt) : stmt list =
   try rewrite_stmt_exn state proc s
-  with Unsupported what ->
-    (match s.pattern with
-    | Decl {decl_id; _} -> bind state decl_id None
-    | _ -> ());
-    (match split_names state s with
-    | [] -> ()
-    | names ->
-        raise
-          (Portable_mir.Not_supported
-             ( "stanli does not support " ^ what ^ " ("
-             ^ String.concat ", " names ^ ") yet" )));
-    [s]
+  with Unsupported what -> keep_unsupported state s what
 
 and rewrite_body state proc (s : stmt) : stmt =
   scoped state (fun () ->
@@ -1176,12 +1115,7 @@ and rewrite_stmt_exn state proc (s : stmt) : stmt list =
   | Return (Some e) ->
       with_pre state loc (fun pre -> same (Return (Some (rewrite state pre e))))
   | Return None | Break | Continue | Skip -> [s]
-  | IfElse (cond, a, b) ->
-      with_pre state loc (fun pre ->
-          let cond = rewrite state pre cond in
-          let a = rewrite_body state proc a in
-          let b = Option.map (rewrite_body state proc) b in
-          same (IfElse (cond, a, b)))
+  | IfElse _ -> rewrite_if_chain state proc s
   | While (cond, body) ->
       let pre = ref [] in
       let cond' = rewrite state pre cond in
@@ -1242,6 +1176,54 @@ and rewrite_stmt_exn state proc (s : stmt) : stmt list =
       scoped state (fun () -> same (Profile (name, rewrite_block state proc body)))
   | SList body -> same (SList (rewrite_block state proc body))
 
+(* An else-if chain nests each IfElse in the else arm of the one before,
+   either bare or as the only statement of a Block. Rewriting it by recursion
+   would use stack in proportion to the number of branches, which overflows
+   a small (JavaScript) stack, so the links are rewritten with loops.
+   Conditions, then arms, else-arm scopes and [finish] run in the same order
+   as a recursive rewrite, so temporaries get the same names. A link whose
+   condition the pass cannot rewrite is kept as [rewrite_stmt] would keep
+   it, together with the rest of the chain below it. *)
+and rewrite_if_chain state proc (top : stmt) : stmt list =
+  (* [links] holds the rewritten links, innermost first. Each link carries
+     how its statements go into the else arm of the link above it. *)
+  let rec up else_arm = function
+    | [] -> []
+    | ((s : stmt), wrap, pre, cond, a) :: rest -> (
+        let stmts =
+          finish state s.meta (List.rev !pre)
+            [{s with pattern= IfElse (cond, a, else_arm)}] in
+        match rest with [] -> stmts | _ -> up (Some (wrap stmts)) rest) in
+  let rec down links wrap (s : stmt) =
+    match s.pattern with
+    | IfElse (cond, a, b) -> (
+        match
+          let pre = ref [] in
+          let cond = rewrite state pre cond in
+          (pre, cond, rewrite_body state proc a)
+        with
+        | exception Unsupported what when not (List.is_empty links) ->
+            up (Some (wrap (keep_unsupported state s what))) links
+        | pre, cond, a -> (
+            let links = (s, wrap, pre, cond, a) :: links in
+            let open_scope () =
+              state.scopes <- Hashtbl.create 8 :: state.scopes in
+            match b with
+            | Some ({pattern= IfElse _; _} as inner) ->
+                open_scope ();
+                down links (block_of inner.meta) inner
+            | Some ({pattern= Block [({pattern= IfElse _; _} as inner)]; _} as blk)
+              ->
+                open_scope ();
+                down links (fun stmts -> {blk with pattern= Block stmts}) inner
+            | Some other -> up (Some (rewrite_body state proc other)) links
+            | None -> up None links))
+    | _ -> assert false in
+  let saved = state.scopes in
+  Fun.protect
+    ~finally:(fun () -> state.scopes <- saved)
+    (fun () -> down [] (block_of top.meta) top)
+
 and rewrite_nr_call state loc pre (kind : expr Fun_kind.t) args =
   let call kind args = [stmt loc (NRFunApp (kind, args))] in
   match (kind, args) with
@@ -1282,11 +1264,15 @@ and rewrite_nr_call state loc pre (kind : expr Fun_kind.t) args =
       unsupported "checking a whole tuple"
   | CompilerInternal (FnWriteParam {var; _}), _ when is_tuple_expr var ->
       unsupported "writing a whole tuple"
+  | CompilerInternal _, _ when List.exists is_tuple_expr args ->
+      unsupported "a compiler function taking a tuple"
+  | CompilerInternal (FnCheck {trans; var_name; var}), _ ->
+      rewrite_check state loc pre trans var_name var args
   | CompilerInternal internal, _ ->
       let internal = Internal_fun.map (rewrite state pre) internal in
-      if List.exists is_tuple_expr args then
-        unsupported "a compiler function taking a tuple";
-      call (CompilerInternal internal) (List.map (rewrite state pre) args)
+      call (CompilerInternal internal)
+        (eval_ordered ~hoist_item:(hoist_observable_expr state) pre args
+           (fun local a -> rewrite state local a))
   | UserDefined _, _ -> call kind (spread state pre args)
   | StanLib _, _ when higher_order args -> call kind (spread state pre args)
   | _, _ when List.exists is_tuple_expr args ->
@@ -1295,6 +1281,42 @@ and rewrite_nr_call state loc pre (kind : expr Fun_kind.t) args =
       call kind
         (eval_ordered ~hoist_item:(hoist_observable_expr state) pre args
            (fun local a -> rewrite state local a))
+
+(* stanc3 writes each bound of a check twice: in [trans], and in [args] as
+   the bound itself or, for an element of an array, the bound indexed like the
+   element. The bounds are rewritten once, so a bound that calls a function
+   runs once, and each argument is rebuilt from the bound it copies. *)
+and rewrite_check state loc pre trans var_name var args =
+  let bounds = Transformation.fold (fun acc b -> b :: acc) [] trans |> List.rev in
+  let rewritten =
+    eval_ordered ~hoist_item:(hoist_observable_expr state) pre bounds
+      (fun local b -> rewrite state local b) in
+  let pairs = List.combine bounds rewritten in
+  let from_bound (arg : expr) =
+    match List.find_opt (fun (b, _) -> Expr.Typed.equal arg b) pairs with
+    | Some (_, b') -> Some b'
+    | None -> (
+      match arg.pattern with
+      | Indexed (base, indices)
+        when not (index_list_has_effect indices) -> (
+        match List.find_opt (fun (b, _) -> Expr.Typed.equal base b) pairs with
+        | Some (_, b') -> Some {arg with pattern= Indexed (b', indices)}
+        | None -> None )
+      | Lit _ -> Some arg
+      | _ -> None ) in
+  let args =
+    match List.map from_bound args with
+    | derived when List.for_all Option.is_some derived ->
+        List.map Option.get derived
+    | _ ->
+        eval_ordered ~hoist_item:(hoist_observable_expr state) pre args
+          (fun local a -> rewrite state local a) in
+  (* [map] may visit a pair's components in either order, so each bound is
+     looked up by identity rather than by position. *)
+  let trans = Transformation.map (fun b -> List.assq b pairs) trans in
+  let var = rewrite state pre var in
+  [ stmt loc
+      (NRFunApp (CompilerInternal (FnCheck {trans; var_name; var}), args)) ]
 
 let rewrite_fundef state (fd : stmt Program.fun_def) =
   scoped state (fun () ->

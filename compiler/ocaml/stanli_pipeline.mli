@@ -55,6 +55,18 @@ val compile_portable :
   -> string compilation
 (** Compile Stan source and encode canonical compact portable MIR v6.
     [model_only] permits removal of functions unreachable from the model's
-    entry points, keeping the pullback that a reached function's [@vjp] names.
+    entry points, keeping the function that a reached function's [@vjp] or
+    [@grad] names.
     The default preserves every exported function for the public function
     API. *)
+
+val prune_portable_procedures : Middle.Program.Typed.t -> Middle.Program.Typed.t
+(** What [model_only] keeps: the functions reachable from the model's entry
+    points, following calls, function-valued arguments, and the functions
+    that [@vjp] and [@grad] name. Also drops the sections that stanli never
+    reads. Exposed for tests. *)
+
+val guard : (unit -> 'a) -> ('a, error) result
+(** Run a compiler pass. [Portable_mir.Not_supported] becomes [Unsupported],
+    and any other exception, [Stack_overflow] included, becomes
+    [Internal_error]. Exposed for tests. *)

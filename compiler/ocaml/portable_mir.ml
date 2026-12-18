@@ -238,14 +238,26 @@ let rec lvalue_identifiers set (base, _) =
   | Stmt.Pattern.LVariable name -> String.Set.add name set
   | LTupleProjection (inner, _) -> lvalue_identifiers set inner
 
-let rec stmt_identifiers set (s : Stmt.Located.t) =
-  let set =
-    match s.pattern with
-    | Decl {decl_id; _} -> String.Set.add decl_id set
-    | For {loopvar; _} -> String.Set.add loopvar set
-    | Assignment (lhs, _, _) -> lvalue_identifiers set lhs
-    | _ -> set in
-  Stmt.Pattern.fold expr_identifiers stmt_identifiers set s.pattern
+(* Statements are walked from a worklist rather than by recursion, since an
+   else-if chain nests one statement per branch. The result is a set, so the
+   visiting order does not matter. *)
+let stmt_identifiers set (s : Stmt.Located.t) =
+  let rec walk set = function
+    | [] -> set
+    | (s : Stmt.Located.t) :: rest ->
+        let set =
+          match s.pattern with
+          | Decl {decl_id; _} -> String.Set.add decl_id set
+          | For {loopvar; _} -> String.Set.add loopvar set
+          | Assignment (lhs, _, _) -> lvalue_identifiers set lhs
+          | _ -> set in
+        let set, rest =
+          Stmt.Pattern.fold
+            (fun (set, pending) e -> (expr_identifiers set e, pending))
+            (fun (set, pending) s -> (set, s :: pending))
+            (set, rest) s.pattern in
+        walk set rest in
+  walk set [s]
 
 let stmts_identifiers set = List.fold_left ~init:set ~f:stmt_identifiers
 
@@ -1040,6 +1052,9 @@ let flatten_chunks chunk =
     | Concat (a, b) :: stack -> go acc (a :: b :: stack) in
   go [] [chunk]
 
+let is_if_else (stmt : Stmt.Located.t) =
+  match stmt.pattern with Stmt.Pattern.IfElse _ -> true | _ -> false
+
 let rec collect_stmts_leaves names stmts =
   List.fold_left stmts ~init:Empty ~f:(fun acc stmt ->
       concat_chunks acc (collect_stmt_leaves names stmt))
@@ -1064,14 +1079,33 @@ and collect_stmt_leaves names (stmt : Stmt.Located.t) =
   | Block body | SList body | Profile (_, body) ->
       collect_stmts_leaves names body
   | For {body; _} | While (_, body) -> collect_stmt_leaves names body
-  | IfElse (_, if_true, None) -> collect_stmt_leaves names if_true
-  | IfElse (_, if_true, Some if_false) ->
-      let else_chunk = collect_stmt_leaves names if_false in
-      let then_chunk = collect_stmt_leaves names if_true in
-      concat_chunks then_chunk else_chunk
+  | IfElse _ -> collect_if_chain_leaves names stmt
   | Decl _ | Assignment _ | TargetPE _ | Return _ | Break | Continue | Skip
    |NRFunApp _ | JacobianPE _ ->
       Empty
+
+(* An else-if chain nests one statement per branch, so it is walked with a
+   loop, unwrapping the same else shapes as [write_if_chain]. The recursive
+   walk allocated each else arm before its then arm, so the deepest else arm
+   goes first and the then arms follow from the innermost out. An else arm
+   that is a Block of one IfElse allocates exactly as that IfElse does. *)
+and collect_if_chain_leaves names (stmt : Stmt.Located.t) =
+  let open Stmt.Pattern in
+  let rec walk thens (stmt : Stmt.Located.t) =
+    match stmt.pattern with
+    | IfElse (_, if_true, None) -> (if_true :: thens, None)
+    | IfElse (_, if_true, Some if_false) -> (
+        match if_false.pattern with
+        | IfElse _ -> walk (if_true :: thens) if_false
+        | Block [next] when is_if_else next -> walk (if_true :: thens) next
+        | _ -> (if_true :: thens, Some if_false))
+    | _ -> (thens, Some stmt) in
+  let thens, tail = walk [] stmt in
+  let tail_chunk =
+    match tail with None -> Empty | Some tail -> collect_stmt_leaves names tail
+  in
+  List.fold_left thens ~init:tail_chunk ~f:(fun acc if_true ->
+      concat_chunks (collect_stmt_leaves names if_true) acc)
 
 let prealloc_stmts names stmts = ref (flatten_chunks (collect_stmts_leaves names stmts))
 
@@ -1083,9 +1117,6 @@ let next_leaves plan =
       plan := rest;
       leaves
   | [] -> assert false
-
-let is_if_else (stmt : Stmt.Located.t) =
-  match stmt.pattern with Stmt.Pattern.IfElse _ -> true | _ -> false
 
 let rec write_stmts_into w plan env stmts =
   List.fold_left stmts ~init:(env, 0) ~f:(fun (env, count) stmt ->

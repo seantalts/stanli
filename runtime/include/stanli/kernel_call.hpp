@@ -55,6 +55,9 @@ struct TransformCall {
   int32_t out_cols = 0;
   int32_t in_rows = 0;
   int32_t in_cols = 0;
+  // Whether a structured transform's constrained leaf is a matrix
+  // (structured::Shape::is_matrix).
+  bool matrix = false;
   // The Eigen type of a non-structured first input (1 vector, 2 row
   // vector, 3 matrix, 0 anything else) and its row count, so a check can
   // name a bad element as Stan Math does.

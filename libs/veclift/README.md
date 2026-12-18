@@ -84,10 +84,10 @@ code on that machine:
 
 | Target | Instructions | Optimize | Register allocation | Emit | Total |
 | --- | --- | --- | --- | --- | --- |
-| a64-neon | 186 | 14 | 22 | 3 | 44 |
-| a64-neon | 803 | 42 | 336 | 10 | 402 |
-| a64-neon | 3,156 | 181 | 1,776 | 35 | 2,040 |
-| x64-avx2 | 803 | 42 | 212 | 15 | 283 |
+| a64-neon | 186 | 14 | 19 | 3 | 41 |
+| a64-neon | 803 | 40 | 257 | 9 | 320 |
+| a64-neon | 3,156 | 172 | 1,379 | 29 | 1,626 |
+| x64-avx2 | 803 | 40 | 139 | 14 | 207 |
 
 The library is small. A stripped ARM64 program that compiles and installs
 code (the example below, built with clang -O3) is 339 KB. Stanli built

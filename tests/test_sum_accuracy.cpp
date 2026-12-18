@@ -700,6 +700,179 @@ void test_compensated_accumulator() {
 // Regression: scatter_add sparse path (kPairwiseBlock < n < kScatterLanes *
 // n_slots) must not corrupt +-Inf to NaN when a slot receives > kPairwiseBlock
 // updates and reaches infinity.
+// Finite terms whose sum is finite give a finite compensated sum. Two ways
+// that the four-lane sums lost that: near the top of the range, Knuth's
+// two-sum of a = -0x1.8p971 and b = DBL_MAX finds s = fl(a + b) finite but
+// s - a overflows, so the error came out NaN; and terms that cancel only
+// across lanes ({1e308, -1e308, ...}, where lanes 0 and 2 get every 1e308)
+// overflowed lane by lane to inf - inf. Terms whose sum overflows, and NaN
+// terms, still give what a plain sum gives.
+void test_compensated_sum_overflow_recovery() {
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double big = std::numeric_limits<double>::max();
+  const double a = -0x1.8p971;
+  // a + b = 2^1024 - 2.5 ulp: rounded to even, 2^1024 - 2 ulp, and the
+  // error is -0.5 ulp (ulp = 2^971 there).
+  const double s_want = 0x1.ffffffffffffep+1023, e_want = -0x1p970;
+  {
+    double sum = a, err = 0.0;
+    two_sum_finite_into(sum, big, err);
+    expect_true("two_sum_finite_into near overflow: sum",
+                sum == s_want && err == e_want);
+    expect_true("two_sum_error_safe near overflow",
+                two_sum_error_safe(a, big, s_want) == e_want);
+    expect_true("two_sum_error is NaN there (the case recovered)",
+                std::isnan(two_sum_error(a, big, s_want)));
+  }
+  struct Case {
+    std::string name;
+    std::vector<double> x;
+    double want;  // NaN: the result must be NaN
+  };
+  std::vector<Case> cases;
+  // In neighbouring lanes (combined at the end) and in one lane (two-summed
+  // inside the loop), in a sum over and under the four-lane cutoff.
+  for (const int64_t n : {int64_t{8}, int64_t{33}, int64_t{40}}) {
+    std::vector<double> x((size_t)n, 0.0);
+    x[0] = a;
+    x[1] = big;
+    cases.push_back(
+        {"near overflow, two lanes, n=" + std::to_string(n), x, s_want});
+    x.assign((size_t)n, 0.0);
+    x[0] = a;
+    x[4] = big;
+    cases.push_back(
+        {"near overflow, one lane, n=" + std::to_string(n), x, s_want});
+  }
+  for (const int64_t n : {int64_t{36}, int64_t{40}, int64_t{64}, int64_t{37}}) {
+    std::vector<double> x((size_t)n);
+    for (int64_t i = 0; i < n; ++i) x[(size_t)i] = i % 2 ? -1e308 : 1e308;
+    cases.push_back(
+        {"alternating 1e308, n=" + std::to_string(n), x, n % 2 ? 1e308 : 0.0});
+  }
+  cases.push_back({"overflow", std::vector<double>(40, big), inf});
+  cases.push_back({"negative overflow", std::vector<double>(40, -big), -inf});
+  {
+    std::vector<double> x(40, 1e308);
+    x[17] = nan;
+    cases.push_back({"overflow and nan", x, nan});
+  }
+  for (const Case& c : cases) {
+    const double got = compensated_sum(c.x.data(), (int64_t)c.x.size());
+    CompensatedSum acc;
+    for (double v : c.x) acc.add(v);
+    const double streamed = acc.result();
+    if (std::isnan(c.want)) {
+      expect_true("compensated_sum " + c.name + " is NaN", std::isnan(got));
+      expect_true("CompensatedSum " + c.name + " is NaN", std::isnan(streamed));
+      continue;
+    }
+    expect_true(
+        "compensated_sum " + c.name + " (got " + std::to_string(got) + ")",
+        got == c.want);
+    expect_true("CompensatedSum " + c.name + " equals compensated_sum",
+                streamed == got);
+  }
+}
+
+// The same two failures in the scatters behind OP_GATHER's backward pass,
+// in each of their paths. A slot ends at slots[s] + comp[s] (scatter_add_comp
+// leaves comp for the caller to add), which must be the exact sum.
+void test_scatter_overflow_recovery() {
+  const double big = std::numeric_limits<double>::max();
+  const double a = -0x1.8p971;
+  const double s_want = 0x1.ffffffffffffep+1023, e_want = -0x1p970;
+  const auto alternating = [](int64_t k) {
+    return (k / 2) % 2 ? -1e308 : 1e308;
+  };
+  // scatter_add_dense, four lanes per slot (n >= 4 * n_slots): slot k % 2
+  // gets k = 0, 4, 8, ... (all 1e308) in lane 0.
+  {
+    std::vector<double> slots(2, 0.0);
+    scatter_add_dense(
+        slots.data(), 2, 72, [](int64_t k) { return k % 2; }, alternating);
+    expect_true("scatter_add_dense lanes cancel across lanes",
+                slots[0] == 0.0 && slots[1] == 0.0);
+    std::vector<double> run(1, 0.0);
+    scatter_add_dense(
+        run.data(), 1, 64, [](int64_t) { return 0; },
+        [](int64_t k) { return k % 2 ? -1e308 : 1e308; });
+    expect_true("scatter_add_dense run cancels across lanes", run[0] == 0.0);
+    std::vector<double> near(2, 0.0);
+    scatter_add_dense(
+        near.data(), 2, 16, [](int64_t k) { return k % 2; },
+        [&](int64_t k) { return k == 0   ? a
+                                : k == 4 ? big
+                                         : 0.0; });
+    expect_true("scatter_add_dense near overflow in one lane",
+                near[0] == s_want && near[1] == 0.0);
+  }
+  // scatter_add_dense, one lane in place (more than kScatterLaneSlotsMax
+  // slots).
+  {
+    const int64_t n_slots = kScatterLaneSlotsMax + 88;
+    std::vector<double> slots((size_t)n_slots, 0.0);
+    scatter_add_dense(
+        slots.data(), n_slots, 4 * n_slots,
+        [&](int64_t k) { return k % n_slots; },
+        [&](int64_t k) { return k == 0         ? a
+                                : k == n_slots ? big
+                                               : 0.0; });
+    expect_true("scatter_add_dense many slots near overflow",
+                slots[0] == s_want);
+  }
+  // scatter_add_comp, runs of one slot.
+  {
+    std::vector<double> slots(1, 0.0), comp(1, 0.0);
+    scatter_add_comp(
+        slots.data(), comp.data(), 1, 8, [](int64_t) { return 0; },
+        [&](int64_t k) { return k == 0   ? a
+                                : k == 4 ? big
+                                         : 0.0; });
+    expect_true("scatter_add_comp run near overflow in one lane",
+                slots[0] == s_want && comp[0] == e_want);
+    slots[0] = comp[0] = 0.0;
+    scatter_add_comp(
+        slots.data(), comp.data(), 1, 64, [](int64_t) { return 0; },
+        [](int64_t k) { return k % 2 ? -1e308 : 1e308; });
+    expect_true("scatter_add_comp run cancels across lanes",
+                slots[0] + comp[0] == 0.0 && std::isfinite(comp[0]));
+  }
+  // scatter_add_comp, four lanes per slot (no run at the start).
+  {
+    std::vector<double> slots(2, 0.0), comp(2, 0.0);
+    scatter_add_comp(
+        slots.data(), comp.data(), 2, 72, [](int64_t k) { return k % 2; },
+        alternating);
+    expect_true("scatter_add_comp lanes cancel across lanes",
+                slots[0] + comp[0] == 0.0 && slots[1] + comp[1] == 0.0);
+    slots.assign(2, 0.0);
+    comp.assign(2, 0.0);
+    scatter_add_comp(
+        slots.data(), comp.data(), 2, 16, [](int64_t k) { return k % 2; },
+        [&](int64_t k) { return k == 0   ? a
+                                : k == 4 ? big
+                                         : 0.0; });
+    expect_true("scatter_add_comp lanes near overflow in one lane",
+                slots[0] == s_want && comp[0] == e_want && slots[1] == 0.0 &&
+                    comp[1] == 0.0);
+  }
+  // scatter_add_comp, few values for many slots, with no run among the
+  // first four (which would take the run path).
+  {
+    std::vector<double> slots(64, 0.0), comp(64, 0.0);
+    scatter_add_comp(
+        slots.data(), comp.data(), 64, 10,
+        [](int64_t k) { return k == 0 || k == 3 ? 5 : 10 + k; },
+        [&](int64_t k) { return k == 0   ? a
+                                : k == 3 ? big
+                                         : 1.0; });
+    expect_true("scatter_add_comp sparse near overflow",
+                slots[5] == s_want && comp[5] == e_want);
+  }
+}
+
 void test_scatter_add_sparse_inf() {
   const double inf = std::numeric_limits<double>::infinity();
   // Case 1: n_slots <= n, still sparse (kPairwiseBlock=8, kScatterLanes=4).
@@ -1045,6 +1218,8 @@ int main() {
   test_sum_and_mean_values();
   test_compensated_sum_edges();
   test_compensated_accumulator();
+  test_compensated_sum_overflow_recovery();
+  test_scatter_overflow_recovery();
   test_scatter_add_sparse_inf();
   test_scratch_arena_and_scatter_exception_safety();
   return finish("test_sum_accuracy");

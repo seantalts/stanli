@@ -253,16 +253,23 @@ bool FnEmitter::run(Buf& body, uint32_t* frame_bytes, WasmModule& stats,
   analyze();
   assign_locals();
   // Allocas (every one, placed or not, as the interpreter lays them out).
+  // The sum is 64-bit and checked: each alloca may take up to
+  // kMaxFrameBytes, so four of them would wrap a 32-bit total to 0, giving
+  // a later alloca the first one's offset and the host a 0-byte frame.
   alloca_off_.assign(f_.insts.size(), 0);
-  uint32_t frame = 0;
+  uint64_t frame = 0;
   for (uint32_t v = 0; v < f_.insts.size(); ++v) {
     const Inst& in = f_.insts[v];
     if (in.op != Op::Alloca) continue;
     frame = (frame + in.b - 1) / in.b * in.b;
-    alloca_off_[v] = frame;
+    if (frame + in.a > kMaxFrameBytes) {
+      if (err) *err = "stack frame larger than 1 GiB";
+      return false;
+    }
+    alloca_off_[v] = (uint32_t)frame;
     frame += in.a;
   }
-  *frame_bytes = (frame + 15) / 16 * 16;
+  *frame_bytes = (uint32_t)((frame + 15) / 16 * 16);
   // The arguments into the entry block's parameter locals.
   const std::vector<uint32_t>& ps = f_.blocks[0].params;
   for (size_t i = 0; i < ps.size(); ++i) {
@@ -1192,8 +1199,10 @@ bool compile_wasm(const std::vector<WasmFunc>& fns, const WasmOptions& opt,
       if (err) *err = "no helper functions for WebAssembly";
       return false;
     }
-    for (const BlockData& bd : fn.blocks)
-      for (uint32_t id : bd.insts) calls |= fn.insts[id].op == Op::Call;
+    // The calls that can run: FnEmitter emits the reachable blocks only.
+    for (uint32_t b : rpo(fn))
+      for (uint32_t id : fn.blocks[b].insts)
+        calls |= fn.insts[id].op == Op::Call;
     fn_type.push_back(types.index(wasm_type(fn.sig, true)));
     FnEmitter em(fn, opt, types);
     uint32_t frame = 0;

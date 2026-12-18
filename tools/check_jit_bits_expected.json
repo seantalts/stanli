@@ -131,8 +131,6 @@
     "fixtures/viewc_effectful_int_udf_o0": "missing data for x_i; the data must give every variable in the data block",
     "fixtures/viewc_eigen_zero_rect": "log_prob cannot be compiled: eigenvalues_sym: needs a square matrix",
     "fixtures/viewc_matvec_mismatch": "missing data for X; the data must give every variable in the data block",
-    "fixtures/viewc_row_broadcast_program": "log_prob cannot be compiled: add: a (1, 1) and b (1, 2) must match in size",
-    "fixtures/viewc_vec_broadcast_program": "log_prob cannot be compiled: add: a (1, 1) and b (2, 1) must match in size",
     "fixtures/wa_rng_loops": "missing data for N, K, x, len, T; the data must give every variable in the data block",
     "fixtures/wa_scratch": "missing data for N, y, x; the data must give every variable in the data block",
     "fixtures/wa_shadowed_size": "missing data for N, r; the data must give every variable in the data block",

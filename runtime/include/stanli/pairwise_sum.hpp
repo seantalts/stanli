@@ -93,7 +93,23 @@ inline double pairwise_sum(const double* x, int64_t n) {
   return (a - (s - b_part)) + (b - b_part);
 }
 
-// sum = fl(sum + b), and error += the exact rounding error.
+// two_sum_error for a finite s. Near the top of the range, s - a can
+// overflow although s is finite (a = -0x1.8p971, b = DBL_MAX), and the
+// error comes out NaN. The halves of a, b and s are exact there and their
+// error is exactly half, so the cold path recomputes it from them, as
+// block_math_prim.hpp and the JIT helpers do.
+[[gnu::always_inline]] inline double two_sum_error_safe(double a, double b,
+                                                        double s) {
+  const double err = two_sum_error(a, b, s);
+  if (!std::isfinite(err)) [[unlikely]]
+    return 2.0 * two_sum_error(0.5 * a, 0.5 * b, 0.5 * s);
+  return err;
+}
+
+// sum = fl(sum + b), and error += the exact rounding error. No branch, so
+// that lanes of these vectorize: near overflow, `error` can become NaN even
+// though `sum` stays finite. A caller checks the result after its loop and
+// adds the terms again with two_sum_finite_into when it is not finite.
 [[gnu::always_inline]] inline void two_sum_into(double& sum, double b,
                                                 double& error) {
   const double next = sum + b;
@@ -101,12 +117,13 @@ inline double pairwise_sum(const double* x, int64_t n) {
   sum = next;
 }
 
-// Same as two_sum_into, keeping `error` finite when `sum + b` overflows to
-// +-inf or becomes NaN so a later `sum + error` preserves +-inf.
+// Same as two_sum_into, keeping `error` finite: exact when `sum + b` is
+// finite (two_sum_error_safe), and unchanged when `sum + b` overflows to
+// +-inf or becomes NaN, so that a later `sum + error` preserves +-inf.
 [[gnu::always_inline]] inline void two_sum_finite_into(double& sum, double b,
                                                        double& error) {
   const double next = sum + b;
-  if (std::isfinite(next)) error += two_sum_error(sum, b, next);
+  if (std::isfinite(next)) error += two_sum_error_safe(sum, b, next);
   sum = next;
 }
 
@@ -116,12 +133,27 @@ inline double combine_lanes(double (&sum)[4], double (&error)[4]) {
   for (int width = 4; width > 1; width /= 2) {
     for (int j = 0; j < width / 2; ++j) {
       const double s = sum[2 * j] + sum[2 * j + 1];
-      const double e = two_sum_error(sum[2 * j], sum[2 * j + 1], s);
+      const double e = std::isfinite(s)
+                           ? two_sum_error_safe(sum[2 * j], sum[2 * j + 1], s)
+                           : 0.0;
       sum[j] = s;
       error[j] = error[2 * j] + error[2 * j + 1] + e;
     }
   }
   return std::isfinite(sum[0]) ? sum[0] + error[0] : sum[0];
+}
+
+// x[0] + ... + x[n - 1] compensated one term at a time, in order, with
+// two_sum_finite_into. The four-lane sums below fall back to this when
+// their result is not finite: a lane can overflow on terms whose sum is
+// finite ({1e308, -1e308, 1e308, -1e308, ...} puts 1e308 twice in lanes 0
+// and 2), and a lane's error can become NaN near overflow. Terms whose sum
+// overflows, and NaN terms, give what a plain sum gives here too.
+[[gnu::cold, gnu::noinline]] inline double compensated_sum_in_order(
+    const double* x, int64_t n) {
+  double sum = 0.0, error = 0.0;
+  for (int64_t i = 0; i < n; ++i) two_sum_finite_into(sum, x[i], error);
+  return std::isfinite(sum) ? sum + error : sum;
 }
 
 // x[0] + ... + x[n - 1] with Neumaier's compensation, which keeps the exact
@@ -134,7 +166,9 @@ inline double combine_lanes(double (&sum)[4], double (&error)[4]) {
 // Oishi's Sum2): close to correctly rounded unless the terms cancel to
 // almost nothing. An infinite or NaN total is returned without its
 // correction, which would be NaN, so non-finite terms give what a plain sum
-// gives.
+// gives. When the lanes give a result that is not finite, the terms are
+// added again in order (compensated_sum_in_order): only then is the loop
+// not branch-free.
 inline double compensated_sum(const double* x, int64_t n) {
   constexpr int kLanes = 4;
   double sum[kLanes] = {}, error[kLanes] = {};
@@ -143,29 +177,39 @@ inline double compensated_sum(const double* x, int64_t n) {
     for (int j = 0; j < kLanes; ++j) two_sum_into(sum[j], x[i + j], error[j]);
   }
   for (int j = 0; i < n; ++i, ++j) two_sum_into(sum[j], x[i], error[j]);
-  return combine_lanes(sum, error);
+  const double r = combine_lanes(sum, error);
+  if (std::isfinite(r)) [[likely]]
+    return r;
+  return compensated_sum_in_order(x, n);
 }
 
 // compensated_sum for terms that arrive one at a time: result() equals
 // compensated_sum of the terms passed to add(), in that order, bit for bit.
-// Term i goes to lane i % 4, as it does there.
+// Term i goes to lane i % 4, as it does there. It cannot add the terms
+// again, so it also keeps the in-order sum that compensated_sum falls back
+// to.
 class CompensatedSum {
  public:
   void add(double x) {
     const int j = static_cast<int>(n_ & 3);
     two_sum_into(sum_[j], x, error_[j]);
+    two_sum_finite_into(in_order_, x, in_order_error_);
     ++n_;
   }
   int64_t count() const { return n_; }
   double result() const {
     double sum[4] = {sum_[0], sum_[1], sum_[2], sum_[3]};
     double error[4] = {error_[0], error_[1], error_[2], error_[3]};
-    return combine_lanes(sum, error);
+    const double r = combine_lanes(sum, error);
+    if (std::isfinite(r)) return r;
+    return std::isfinite(in_order_) ? in_order_ + in_order_error_ : in_order_;
   }
 
  private:
   double sum_[4] = {};
   double error_[4] = {};
+  double in_order_ = 0.0;
+  double in_order_error_ = 0.0;
   int64_t n_ = 0;
 };
 
@@ -180,6 +224,19 @@ void add_sum(double& acc, int64_t n, const Term& term) {
   acc += pairwise_sum(0, n, term);
 }
 
+// The cold end of the lane scatters: for each slot s that bad[s] marks,
+// (slots[s], comp[s]) takes the values for s again, in order, with
+// two_sum_finite_into. One pass over the values serves every marked slot.
+template <typename Slot, typename Value>
+[[gnu::cold, gnu::noinline]] void scatter_replay_in_order(
+    double* slots, double* comp, const uint8_t* bad, int64_t n,
+    const Slot& slot, const Value& value) {
+  for (int64_t k = 0; k < n; ++k) {
+    const auto s = static_cast<int64_t>(slot(k));
+    if (bad[s]) two_sum_finite_into(slots[s], value(k), comp[s]);
+  }
+}
+
 inline constexpr int kScatterLanes = 4;
 // Up to this many slots, scatter_add_dense keeps four lanes per slot; their
 // sums and errors then take 32 KiB.
@@ -190,10 +247,11 @@ inline constexpr int64_t kScatterLaneSlotsMax = 512;
 // the same slot comes back within a few values, and each addition would wait
 // for the previous one through memory, so value k goes to lane k % 4, each
 // lane keeps its own sum and error for every slot. At the end each slot adds
-// its lanes and all their errors. With more slots, one lane adds into the
-// slots in place. Runs of values for one slot stay in registers and still
-// apply Knuth's two-sum to every term so cancellation within a run is never
-// lost.
+// its lanes and all their errors; a slot whose total is then not finite
+// adds its values again in order (as compensated_sum does). With more
+// slots, one lane adds into the slots in place, in order. Runs of values for
+// one slot stay in registers and still apply Knuth's two-sum to every term
+// so cancellation within a run is never lost.
 template <typename Slot, typename Value>
 void scatter_add_dense(double* slots, int64_t n_slots, int64_t n,
                        const Slot& slot, const Value& value,
@@ -207,7 +265,7 @@ void scatter_add_dense(double* slots, int64_t n_slots, int64_t n,
       const auto s = static_cast<int64_t>(slot(k));
       double sv = slots[s], se = error[s];
       do {
-        two_sum_into(sv, value(k), se);
+        two_sum_finite_into(sv, value(k), se);
       } while (++k < n && static_cast<int64_t>(slot(k)) == s);
       slots[s] = sv;
       error[s] = se;
@@ -249,14 +307,30 @@ void scatter_add_dense(double* slots, int64_t n_slots, int64_t n,
     const auto s = static_cast<int64_t>(slot(k));
     two_sum_into(sum[s], value(k), error[s]);
   }
+  uint8_t* bad = nullptr;
   for (int64_t s = 0; s < n_slots; ++s) {
     double total = slots[s], e = 0.0;
     for (int l = 0; l < L; ++l) {
-      two_sum_into(total, sum[l * n_slots + s], e);
+      two_sum_finite_into(total, sum[l * n_slots + s], e);
       e += error[l * n_slots + s];
     }
-    slots[s] = std::isfinite(total) ? total + e : total;
+    const double r = std::isfinite(total) ? total + e : total;
+    if (std::isfinite(r)) [[likely]] {
+      slots[s] = r;
+      continue;
+    }
+    // A lane overflowed on values that cancel, or a lane's error is NaN:
+    // this slot takes its values again, in order. Lane 0's error for s is
+    // spent, so it holds the slot's in-order error from here on.
+    if (bad == nullptr)
+      bad = mark.alloc_zero<uint8_t>(static_cast<size_t>(n_slots));
+    bad[s] = 1;
+    error[s] = 0.0;
   }
+  if (bad == nullptr) return;
+  scatter_replay_in_order(slots, error, bad, n, slot, value);
+  for (int64_t s = 0; s < n_slots; ++s)
+    if (bad[s] && std::isfinite(slots[s])) slots[s] += error[s];
 }
 
 // Persistent-compensation scatter: accumulates `value(k)` into the caller's
@@ -297,16 +371,18 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
         double sv_try = sv, ce_try = ce;
         bool lane_finite = true;
         for (int l = 0; l < L; ++l) {
-          if (!std::isfinite(c[l])) {
+          // A lane's error is NaN when its two-sum overflowed on a finite
+          // sum; the replay below recovers it.
+          if (!std::isfinite(c[l]) || !std::isfinite(e[l])) {
             lane_finite = false;
             break;
           }
           two_sum_finite_into(sv_try, c[l], ce_try);
-          if (!std::isfinite(sv_try)) {
+          ce_try += e[l];
+          if (!std::isfinite(sv_try) || !std::isfinite(ce_try)) {
             lane_finite = false;
             break;
           }
-          ce_try += e[l];
         }
         while (k < n && static_cast<int64_t>(slot(k)) == run) {
           if (lane_finite) {
@@ -374,6 +450,7 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
       const auto s = static_cast<int64_t>(slot(k));
       two_sum_into(sum[s], value(k), error[s]);
     }
+    uint8_t* bad = nullptr;
     for (int64_t s = 0; s < n_slots; ++s) {
       double total = slots[s], e = comp[s];
       bool ok = true;
@@ -394,14 +471,14 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
         slots[s] = total;
         comp[s] = e;
       } else {
-        double sv = slots[s], ce = comp[s];
-        for (int64_t i = 0; i < n; ++i)
-          if (static_cast<int64_t>(slot(i)) == s)
-            two_sum_finite_into(sv, value(i), ce);
-        slots[s] = sv;
-        comp[s] = ce;
+        // The slot takes its values again, in order, from where it was.
+        if (bad == nullptr)
+          bad = mark.alloc_zero<uint8_t>(static_cast<size_t>(n_slots));
+        bad[s] = 1;
       }
     }
+    if (bad != nullptr)
+      scatter_replay_in_order(slots, comp, bad, n, slot, value);
     return;
   }
   // Sparse / many-slot path: single load of slot(k) per element and branchless
@@ -412,7 +489,7 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
     const double sv = slots[s];
     const double b = value(k);
     const double next = sv + b;
-    const double err = two_sum_error(sv, b, next);
+    const double err = two_sum_error_safe(sv, b, next);
     slots[s] = next;
     const double ce = comp[s];
     comp[s] = std::isfinite(next) ? ce + err : ce;

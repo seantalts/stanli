@@ -1463,10 +1463,59 @@ void test_hot_calls() {
         Type::Void, W);
 }
 
+// Whether pick_intervals finds a best set, by brute force over every
+// subset (n <= 12).
+bool pick_intervals_optimal(const std::vector<int32_t>& s,
+                            const std::vector<int32_t>& e,
+                            const std::vector<double>& w, int k,
+                            std::string* why) {
+  const int n = (int)s.size();
+  int32_t lo = 0, hi = 0;
+  for (int i = 0; i < n; ++i) {
+    lo = std::min(lo, std::min(s[i], e[i]));
+    hi = std::max(hi, std::max(s[i], e[i]));
+  }
+  auto fits = [&](uint32_t mask) {
+    for (int32_t x = lo - 1; x <= hi; ++x) {  // overlap over (x, x + 1)
+      int c = 0;
+      for (int i = 0; i < n; ++i)
+        if ((mask >> i) & 1u) c += s[i] <= x && e[i] >= x + 1;
+      if (c > k) return false;
+    }
+    for (int i = 0; i < n; ++i)
+      if (((mask >> i) & 1u) && (s[i] >= e[i] || w[i] <= 0)) return false;
+    return true;
+  };
+  double best = 0;
+  for (uint32_t m = 0; m < (1u << n); ++m) {
+    if (!fits(m)) continue;
+    double t = 0;
+    for (int i = 0; i < n; ++i)
+      if ((m >> i) & 1u) t += w[i];
+    best = std::max(best, t);
+  }
+  const std::vector<uint8_t> p = pick_intervals(s, e, w, k);
+  uint32_t pm = 0;
+  double got = 0;
+  for (int i = 0; i < n; ++i)
+    if (p[(size_t)i]) {
+      pm |= 1u << i;
+      got += w[i];
+    }
+  if (fits(pm) && got == best) return true;
+  *why = std::to_string(got) + " vs " + std::to_string(best);
+  return false;
+}
+
 // pick_intervals against brute force: random sets of up to 11 intervals
-// (touching ones and empty ones among them), k = 1..4.
+// (touching ones and empty ones among them), k = 1..4. Then sets of two to
+// four groups of intervals that do not overlap each other, which
+// pick_intervals solves one at a time: some groups only touch the next
+// one, some hold no more intervals than k, and the intervals come in
+// random order.
 void test_pick_intervals() {
   Rng r(11);
+  std::string why;
   for (int it = 0; it < 3000; ++it) {
     const int n = 1 + (int)r.below(11), k = 1 + (int)r.below(4);
     std::vector<int32_t> s(n), e(n);
@@ -1476,41 +1525,44 @@ void test_pick_intervals() {
       e[i] = s[i] + (int32_t)r.below(8) - (r.coin(10) ? 2 : 0);
       w[i] = r.coin(10) ? 0.0 : (double)(1 + r.below(40)) / 4;
     }
-    auto fits = [&](uint32_t mask) {
-      for (int32_t x = -2; x < 24; ++x) {  // overlap over (x, x + 1)
-        int c = 0;
-        for (int i = 0; i < n; ++i)
-          if ((mask >> i) & 1u) c += s[i] <= x && e[i] >= x + 1;
-        if (c > k) return false;
-      }
-      for (int i = 0; i < n; ++i)
-        if (((mask >> i) & 1u) && (s[i] >= e[i] || w[i] <= 0)) return false;
-      return true;
-    };
-    double best = 0;
-    for (uint32_t m = 0; m < (1u << n); ++m) {
-      if (!fits(m)) continue;
-      double t = 0;
-      for (int i = 0; i < n; ++i)
-        if ((m >> i) & 1u) t += w[i];
-      best = std::max(best, t);
-    }
-    const std::vector<uint8_t> p = pick_intervals(s, e, w, k);
-    uint32_t pm = 0;
-    double got = 0;
-    for (int i = 0; i < n; ++i)
-      if (p[(size_t)i]) {
-        pm |= 1u << i;
-        got += w[i];
-      }
-    if (!fits(pm) || got != best) {
+    if (!pick_intervals_optimal(s, e, w, k, &why)) {
       expect(false, "pick_intervals is optimal (case " + std::to_string(it) +
-                        ": " + std::to_string(got) + " vs " +
-                        std::to_string(best) + ")");
+                        ": " + why + ")");
       return;
     }
   }
   expect(true, "pick_intervals is optimal");
+  for (int it = 0; it < 3000; ++it) {
+    const int k = 1 + (int)r.below(3), groups = 2 + (int)r.below(3);
+    std::vector<int32_t> s, e;
+    std::vector<double> w;
+    int32_t at = 0;
+    for (int g = 0; g < groups; ++g) {
+      const int cnt = 1 + (int)r.below(12 / groups);
+      int32_t hi = at;
+      for (int c = 0; c < cnt; ++c) {
+        const int32_t a = at + (int32_t)r.below(5);
+        const int32_t z = a + (r.coin(10) ? 0 : 1 + (int32_t)r.below(6));
+        s.push_back(a);
+        e.push_back(z);
+        w.push_back(r.coin(10) ? 0.0 : (double)(1 + r.below(40)) / 4);
+        hi = std::max(hi, z);
+      }
+      at = r.coin(50) ? hi : hi + 1 + (int32_t)r.below(3);
+    }
+    for (size_t i = s.size(); i > 1; --i) {
+      const size_t j = r.below((uint32_t)i);
+      std::swap(s[i - 1], s[j]);
+      std::swap(e[i - 1], e[j]);
+      std::swap(w[i - 1], w[j]);
+    }
+    if (!pick_intervals_optimal(s, e, w, k, &why)) {
+      expect(false, "pick_intervals is optimal on separate groups (case " +
+                        std::to_string(it) + ": " + why + ")");
+      return;
+    }
+  }
+  expect(true, "pick_intervals is optimal on separate groups");
 }
 
 // Values that cross calls compete for the callee-saved registers. Four
@@ -1669,6 +1721,122 @@ void test_keep_long_values() {
   }
 }
 
+// A value that lives across a call, has no register that the call
+// preserves, and is used less often than the call runs, is cheaper in its
+// stack slot than in a register that is saved around each call. It must
+// not take a register from a value that never crosses a call. Here k
+// values fill the FP registers (k = how many there are), then three such
+// values start, so that more values are live than there are registers.
+// Each of the k values is used twice before a loop with a call per trip
+// (weight 3). Each of the three is used five times after that loop
+// (weight 6, while saving it around the calls costs 8 + 1). Vectors: a
+// call on AArch64 preserves only the low 64 bits of v8-v15, and on SysV
+// it preserves no FP register at all. The three values go to their slots
+// (6 each), and every one of the k values keeps its register: 18 memory
+// accesses. Before the fix, the allocator spilled three of the k values
+// (3 each) to give the three values registers, and then saved those
+// around the calls (9 each): 36 accesses.
+void test_call_values_without_preserved_reg() {
+  for (const Target& t :
+       {Target::x64_sse2(Abi::SysV), Target::a64_neon(Abi::AAPCS64)}) {
+    const RegInfo ri = reg_info(t);
+    const int k = ri.norder[1];
+    std::vector<Value> hot, cross;
+    auto body = [&](Builder& b, bool) {
+      hot.clear();
+      cross.clear();
+      for (int i = 0; i < k; ++i) hot.push_back(ld(b, Type::F64V, i));
+      for (int j = 0; j < 3; ++j) cross.push_back(ld(b, Type::F64V, 40 + j));
+      for (int i = 0; i < k; ++i)
+        st(b, b.mul(hot[(size_t)i], hot[(size_t)i]), i);
+      Block head = b.block({Type::I64}), body = b.block(), done = b.block();
+      b.br(head, {b.ci64(0)});
+      b.set_block(head);
+      Value n = b.param(head, 0);
+      b.br_cond(b.cmp(Cond::Lt, n, b.ci64(4)), body, {}, done, {});
+      b.set_block(body);
+      Value c = call_h(b, false, 7, {b.load_idx(Type::F64, b.arg(0), n, 3)});
+      b.store_idx(c, b.arg(1), n, 3);
+      b.br(head, {b.add(n, b.ci64(1))});
+      b.set_block(done);
+      for (int j = 0; j < 3; ++j) {
+        const Value d = cross[(size_t)j];
+        Value x = b.add(d, d);
+        x = b.mul(b.add(x, d), d);
+        st(b, b.sub(x, d), 40 + j);
+      }
+      b.ret();
+    };
+    Function fn;
+    build_fn(fn, body, Sig{Type::Void, {Type::I64, Type::I64}}, 2, false);
+    Allocation a;
+    std::string err;
+    expect(allocate(fn, ri, 0, a, &err), "allocate: " + err);
+    bool hot_regs = true, cross_slots = true;
+    for (Value v : hot) hot_regs &= a.loc[v.id].kind == Loc::Reg;
+    for (Value v : cross) cross_slots &= a.loc[v.id].kind == Loc::Sp;
+    expect(hot_regs && cross_slots && a.nspilled == 3 && a.spill_cost == 18 &&
+               a.call_cost == 18,
+           std::string("values across a call without a preserved register "
+                       "leave the registers to the others on ") +
+               t.name() + " (" + std::to_string(a.nspilled) +
+               " spilled, spill cost " + std::to_string(a.spill_cost) +
+               ", call cost " + std::to_string(a.call_cost) + ")");
+  }
+}
+
+// When the allocator reserves a callee-saved register for a value that
+// crosses a call, and then gives that value's place to values that save
+// more, the reservation must go too. With k FP registers, k values start
+// (each stored three times: weight 4), then u, so that k + 1 values are
+// live. u is stored once, after a loop with a call per trip (weight 2).
+// It is the only FP value that crosses the call, so the allocator
+// reserves the first callee-saved register for it; it has the least
+// weight, so it is the value to spill. Before the fix, the reservation
+// stayed: the last of the k values found no free register when it
+// started, and the allocator spilled one of them (cost 4) instead of u
+// (cost 2).
+void test_lost_reservation() {
+  for (const Target& t :
+       {Target::x64_sse2(Abi::Win64), Target::a64_neon(Abi::AAPCS64)}) {
+    const RegInfo ri = reg_info(t);
+    const int k = ri.norder[1];
+    std::vector<Value> kept;
+    Value u;
+    auto body = [&](Builder& b, bool) {
+      kept.clear();
+      for (int i = 0; i < k; ++i) kept.push_back(ld(b, Type::F64, i));
+      u = ld(b, Type::F64, 40);
+      for (int r = 0; r < 3; ++r)
+        for (int i = 0; i < k; ++i) st(b, kept[(size_t)i], i + 32 * r);
+      Block head = b.block({Type::I64}), body = b.block(), done = b.block();
+      b.br(head, {b.ci64(0)});
+      b.set_block(head);
+      Value n = b.param(head, 0);
+      b.br_cond(b.cmp(Cond::Lt, n, b.ci64(4)), body, {}, done, {});
+      b.set_block(body);
+      Value c = call_h(b, false, 7, {b.load_idx(Type::F64, b.arg(0), n, 3)});
+      b.store_idx(c, b.arg(1), n, 3);
+      b.br(head, {b.add(n, b.ci64(1))});
+      b.set_block(done);
+      st(b, u, 100);
+      b.ret();
+    };
+    Function fn;
+    build_fn(fn, body, Sig{Type::Void, {Type::I64, Type::I64}}, 2, false);
+    Allocation a;
+    std::string err;
+    expect(allocate(fn, ri, 0, a, &err), "allocate: " + err);
+    bool regs = true;
+    for (Value v : kept) regs &= a.loc[v.id].kind == Loc::Reg;
+    expect(regs && a.loc[u.id].kind == Loc::Sp && a.nspilled == 1 &&
+               a.spill_cost == 2,
+           std::string("a lost reservation leaves its register free on ") +
+               t.name() + " (" + std::to_string(a.nspilled) +
+               " spilled, spill cost " + std::to_string(a.spill_cost) + ")");
+  }
+}
+
 // Hot loop headers start at a multiple of CompileOptions::loop_align
 // bytes: the code before the header is the same as without padding, then
 // come no-ops up to the boundary. Code without loops is unchanged.
@@ -1773,6 +1941,79 @@ void test_wide_args() {
 
 // A frame larger than a page (probes), and one beyond 1 MB (Win64
 // ALLOC_LARGE with a 32-bit size, and SAVE_XMM128_FAR offsets).
+// The frame of allocas has the same 1 GiB bound on every path. Each alloca
+// may be 1 GiB, so compile_wasm once summed four of them in 32 bits to a
+// 0-byte frame, and a fifth alloca then had the first one's offset. Now
+// compile_wasm and the interpreter refuse such a function, as the native
+// allocator does, and accept a frame of exactly 1 GiB.
+void test_frame_limit() {
+  auto build = [](Function& fn, const std::vector<uint32_t>& sizes) {
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    for (size_t i = 0; i < sizes.size(); ++i)
+      st(b, b.alloca_(sizes[i], 16), (int)i);
+    b.ret();
+  };
+  const uint32_t gib = kMaxFrameBytes;
+  struct Case {
+    const char* name;
+    std::vector<uint32_t> sizes;
+    bool fits;
+  };
+  const Case cases[] = {
+      {"four 1 GiB allocas", {gib, gib, gib, gib}, false},
+      {"four 1 GiB allocas and 16 bytes", {gib, gib, gib, gib, 16}, false},
+      {"1 GiB and 16 bytes", {gib, 16}, false},
+      {"1 GiB less 15 bytes, aligned, and 16 bytes", {gib - 15, 16}, false},
+      {"one 1 GiB alloca", {gib}, true},
+      {"1 GiB less 16 bytes and 16 bytes", {gib - 16, 16}, true},
+  };
+  for (const Case& c : cases) {
+    Function fn;
+    build(fn, c.sizes);
+    std::string err;
+    expect(verify(fn, &err), std::string(c.name) + ": verify: " + err);
+    for (const bool optimize : {false, true}) {
+      WasmOptions opt;
+      opt.optimize = optimize;
+      WasmModule m;
+      err.clear();
+      const bool ok = compile_wasm({{&fn, "f"}}, opt, m, &err);
+      const std::string tag = std::string(c.name) +
+                              (optimize ? " (optimized)" : "") +
+                              ": compile_wasm ";
+      if (c.fits) {
+        expect(ok && m.frame_bytes.size() == 1 && m.frame_bytes[0] == gib,
+               tag + "accepts a frame of 1 GiB: " + err);
+      } else {
+        expect(!ok && !err.empty(), tag + "refuses a frame over 1 GiB");
+      }
+    }
+    // The native allocator's bound, which compile_wasm now matches. (The
+    // a64 emitter also refuses frames of 16 MiB or more, so only x64 shows
+    // that a frame of 1 GiB is accepted.)
+    for (const Target& t :
+         {Target::a64_neon(Abi::AAPCS64), Target::x64_sse2(Abi::SysV)}) {
+      if (c.fits && t.isa == Isa::A64) continue;
+      Code code;
+      err.clear();
+      const bool native = compile(fn, t, code, &err);
+      expect(native == c.fits, std::string(c.name) + ": native compile " +
+                                   (c.fits ? "accepts" : "refuses") + ": " +
+                                   err);
+    }
+    // The interpreter would allocate the whole frame; run it only where it
+    // must refuse before allocating anything.
+    if (!c.fits) {
+      std::vector<uint64_t> words(8, 0);
+      const uint64_t args[2] = {(uint64_t)(uintptr_t)words.data(),
+                                (uint64_t)(uintptr_t)words.data()};
+      err.clear();
+      expect(!interp(fn, 2, args, nullptr, &err) && !err.empty(),
+             std::string(c.name) + ": interp refuses");
+    }
+  }
+}
+
 void test_large_frames() {
   for (uint32_t bytes : {70000u, 1200000u})
     check("large frame " + std::to_string(bytes), [bytes](Builder& b) {
@@ -2186,6 +2427,210 @@ void test_dead_params() {
   // i and acc; step's first parameter is acc2 on both edges.
   expect(params == 2, "dead loop parameters: " + std::to_string(params) +
                           " parameters left, want 2");
+}
+
+// Blocks that no path reaches. verify checks their branch argument counts,
+// as it checks every block's structure, because dce edits their argument
+// lists too: it once indexed its per-parameter table with a dead block's
+// longer argument list, past the table's end. And code generation leaves
+// them out: a call (or an Fma that becomes one) that only a dead block
+// holds does not make compile_wasm import a table, whether the block was
+// dead from the start or became dead when a constant branch folded.
+bool imports_table(const WasmModule& m) {
+  static const std::string name = "table";
+  return std::search(m.bytes.begin(), m.bytes.end(), name.begin(),
+                     name.end()) != m.bytes.end();
+}
+
+void test_unreachable_blocks() {
+  const Helper& h = helpers()[6];
+  // target's parameter is dead; a block that no path reaches branches to
+  // target with `dead_args` arguments.
+  const auto with_dead_branch = [](Builder& b, int dead_args) {
+    Block target = b.block({Type::I64}), dead = b.block();
+    Value v = ld(b, Type::I64, 0);
+    b.br(target, {v});
+    b.set_block(dead);
+    b.br(target, std::vector<Value>((size_t)dead_args, v));
+    b.set_block(target);
+    st(b, b.add(v, b.ci64(1)), 0);
+    b.ret();
+  };
+  {
+    Function fn;
+    {
+      Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+      with_dead_branch(b, 3);
+    }
+    std::string err;
+    expect(!verify(fn, &err) && err.find("malformed") != std::string::npos,
+           "verify rejects a dead block's branch with 3 arguments for 1 "
+           "parameter: " +
+               err);
+    // optimize() itself, which compile and compile_wasm reach only after
+    // verify: it leaves that edge alone rather than read past its table.
+    Function g = fn;
+    optimize(g);
+    Code code;
+    expect(!compile(fn, Target::host(), code, &err),
+           "compile refuses a dead block's branch with 3 arguments");
+    WasmModule m;
+    expect(!compile_wasm({{&fn, "f"}}, WasmOptions(), m, &err),
+           "compile_wasm refuses a dead block's branch with 3 arguments");
+  }
+  check("a dead block's branch to a dead parameter",
+        [&](Builder& b) { with_dead_branch(b, 1); });
+  {
+    Function fn;
+    {
+      Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+      with_dead_branch(b, 1);
+    }
+    optimize(fn);
+    std::string err;
+    expect(
+        verify(fn, &err),
+        "verify after dce drops a parameter that a dead block passes: " + err);
+    expect(fn.blocks[1].params.empty(),
+           "dce drops the dead parameter of a block that a dead block "
+           "branches to");
+  }
+  // Dead from the start: a block with no predecessors holds the only call
+  // and the only Fma (which WebAssembly lowers to a helper call).
+  const auto dead_call = [&](Builder& b) {
+    Block dead = b.block(), done = b.block();
+    Value x = ld(b, Type::I64, 0), f = ld(b, Type::F64, 1);
+    b.br(done);
+    b.set_block(dead);
+    b.call(h.sysv, h.sig, {x});
+    st(b, b.fma(f, f, f), 1);
+    b.br(done);
+    b.set_block(done);
+    st(b, x, 0);
+    b.ret();
+  };
+  // Dead after folding: br_cond on the constant 0.
+  const auto folded_call = [&](Builder& b) {
+    Block called = b.block(), done = b.block();
+    Value x = ld(b, Type::I64, 0);
+    b.br_cond(b.ci32(0), called, {}, done, {});
+    b.set_block(called);
+    b.call(h.sysv, h.sig, {x});
+    b.br(done);
+    b.set_block(done);
+    st(b, x, 0);
+    b.ret();
+  };
+  // A dead block that branches to a loop header. Promoting out[0] to a
+  // register adds a header parameter, and the promotion passes the new
+  // argument only on the edges that a path reaches.
+  const auto dead_into_loop = [](Builder& b) {
+    Block head = b.block({Type::I64}), body = b.block(), done = b.block(),
+          dead = b.block();
+    const MemTag tag{2, false, true};
+    Value out = b.arg(1), x = ld(b, Type::F64, 1), n = ld(b, Type::I64, 2);
+    b.br(head, {b.ci64(0)});
+    b.set_block(head);
+    Value i = b.param(head, 0);
+    b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+    b.set_block(body);
+    b.store(b.add(b.load(Type::F64, out, 0, tag), x), out, 0, tag);
+    b.br(head, {b.add(i, b.ci64(1))});
+    b.set_block(dead);
+    b.br(head, {b.ci64(3)});
+    b.set_block(done);
+    b.ret();
+  };
+  check("a dead block that branches to a loop header", dead_into_loop);
+  // A dead block that branches to a loop's exit block, which reads a
+  // value from the loop. compile's close_loops, which also runs without
+  // the optimizer, gives the exit block a parameter for that value.
+  const auto dead_into_exit = [](Builder& b) {
+    Block head = b.block({Type::I64}), body = b.block(), done = b.block(),
+          dead = b.block();
+    Value n = ld(b, Type::I64, 2);
+    b.br(head, {b.ci64(0)});
+    b.set_block(head);
+    Value i = b.param(head, 0);
+    Value sq = b.mul(i, i);
+    b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+    b.set_block(body);
+    b.br(head, {b.add(i, b.ci64(1))});
+    b.set_block(dead);
+    b.br(done);
+    b.set_block(done);
+    st(b, sq, 0);
+    b.ret();
+  };
+  check("a dead block that branches to a loop exit", dead_into_exit);
+  {
+    Function fn;
+    {
+      Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+      dead_into_exit(b);
+    }
+    close_loops(fn);
+    std::string err;
+    expect(verify(fn, &err),
+           "verify after close_loops adds a loop exit parameter that a dead "
+           "block branches to: " +
+               err);
+    expect(fn.blocks[3].params.size() == 1,
+           "close_loops adds a parameter to the loop exit (otherwise this "
+           "case tests nothing)");
+  }
+  {
+    Function fn;
+    {
+      Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+      dead_into_loop(b);
+    }
+    const size_t params = fn.blocks[1].params.size();
+    optimize(fn);
+    std::string err;
+    expect(verify(fn, &err),
+           "verify after optimize adds a loop header parameter that a dead "
+           "block branches to: " +
+               err);
+    expect(fn.blocks[1].params.size() > params,
+           "the optimizer adds a parameter to the loop header (otherwise "
+           "this case tests nothing)");
+    const Inst& t = fn.insts[fn.blocks[4].insts.back()];
+    expect(fn.blocks[4].params.empty() && fn.blocks[4].insts.size() == 1 &&
+               t.op == Op::Br && t.a == 4 && t.c == 0,
+           "dce leaves a dead block as an empty loop to itself");
+  }
+  check("a call in a dead block", dead_call);
+  check("a call behind a constant false branch", folded_call);
+  for (const bool optimize_it : {false, true}) {
+    for (int which = 0; which < 2; ++which) {
+      if (which == 1 && !optimize_it) continue;  // reachable until folded
+      Function fn;
+      {
+        Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+        if (which == 0)
+          dead_call(b);
+        else
+          folded_call(b);
+      }
+      std::string err;
+      expect(verify(fn, &err), "dead call verify: " + err);
+      WasmOptions opt;
+      opt.optimize = optimize_it;
+      WasmModule m;
+      const std::string tag =
+          std::string(which == 0 ? "a call in a dead block"
+                                 : "a call behind a constant false branch") +
+          (optimize_it ? " (optimized)" : "");
+      expect(compile_wasm({{&fn, "f"}}, opt, m, &err), tag + ": " + err);
+      expect(!imports_table(m), tag + ": the module imports no table");
+      if (optimize_it) {
+        Function g = fn;
+        optimize(g);
+        expect(verify(g, &err), tag + ": verify after optimize: " + err);
+      }
+    }
+  }
 }
 
 // A chain of guards that all branch to one shared, cold failure block
@@ -2855,6 +3300,7 @@ int main() {
   test_wrapped_address();
   test_verify_dump();
   test_dead_params();
+  test_unreachable_blocks();
   test_forward_across_blocks();
   test_vector_from_words();
   test_memory_tags();
@@ -2878,6 +3324,8 @@ int main() {
   test_callee_saved_choice();
   test_save_at_def();
   test_keep_long_values();
+  test_call_values_without_preserved_reg();
+  test_lost_reservation();
   test_loop_align();
   test_far_branches();
   test_f64_constants();
@@ -2888,6 +3336,7 @@ int main() {
   test_select_on_compare();
   test_wide_args();
   test_large_frames();
+  test_frame_limit();
   g_fail += wasm_report("veclift unit");
   std::printf("veclift unit: %d cases, %d native runs on", g_cases, g_runs);
   for (const std::string& n : g_targets) std::printf(" %s", n.c_str());

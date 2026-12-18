@@ -25,12 +25,25 @@ let rec referenced_expr names (expr : Middle.Expr.Typed.t) =
     | _ -> names in
   Middle.Expr.Pattern.fold referenced_expr names expr.pattern
 
-let rec referenced_stmt names (stmt : Middle.Stmt.Located.t) =
-  let names =
-    match stmt.pattern with
-    | NRFunApp (kind, _) -> referenced_kind names kind
-    | _ -> names in
-  Middle.Stmt.Pattern.fold referenced_expr referenced_stmt names stmt.pattern
+(* Statements are walked from a worklist rather than by recursion, since an
+   else-if chain nests one statement per branch and a long chain would
+   overflow a small (JavaScript) stack. The result is a set, so the visiting
+   order does not matter. *)
+let referenced_stmt names (stmt : Middle.Stmt.Located.t) =
+  let rec walk names = function
+    | [] -> names
+    | (stmt : Middle.Stmt.Located.t) :: rest ->
+        let names =
+          match stmt.pattern with
+          | NRFunApp (kind, _) -> referenced_kind names kind
+          | _ -> names in
+        let names, rest =
+          Middle.Stmt.Pattern.fold
+            (fun (names, pending) expr -> (referenced_expr names expr, pending))
+            (fun (names, pending) child -> (names, child :: pending))
+            (names, rest) stmt.pattern in
+        walk names rest in
+  walk names [stmt]
 
 let prune_portable_procedures (mir : Middle.Program.Typed.t) =
   (* Function-valued variables passed to higher-order functions are roots
@@ -41,16 +54,23 @@ let prune_portable_procedures (mir : Middle.Program.Typed.t) =
     List.fold_left (List.fold_left referenced_stmt) Function_names.empty
       [mir.prepare_data; mir.log_prob; mir.generate_quantities; mir.transform_inits] in
   let bodies = Hashtbl.create 16 in
-  (* A function with @vjp(g) reaches g, which a reverse sweep calls in its
-     place, though no body names g. *)
+  (* A function with @vjp(g) or @grad(g) reaches g, which the runtime calls
+     in its place, though no body need name g. An annotation keeps the name
+     as written, while a definition named after a C++ keyword (such as
+     [delete]) is renamed [_stan_delete], so the name is mangled the same
+     way before it is looked up. *)
   let pullbacks = Hashtbl.create 16 in
   List.iter
     (fun (fn : Middle.Stmt.Located.t Middle.Program.fun_def) ->
       Option.iter (Hashtbl.add bodies fn.fdname) fn.fdbody;
       List.iter
         (fun (a : Middle.Annotation.t) ->
-          if String.equal a.name "vjp" then
-            List.iter (Hashtbl.add pullbacks fn.fdname) a.args)
+          if String.equal a.name "vjp" || String.equal a.name "grad" then
+            List.iter
+              (fun g ->
+                Hashtbl.add pullbacks fn.fdname
+                  (Stan_math_backend.Mangle.add_prefix_to_kwrds g))
+              a.args)
         fn.fdannotations)
     mir.functions_block;
   (* Each reached name's bodies are read once. *)
@@ -99,12 +119,21 @@ let compile_mir_at_level
     | Ok (Ok mir) -> Ok mir in
   {result; warnings= !warnings}
 
-(* Split tuples, reporting a construct the split cannot handle as a compile
-   error rather than an internal one. *)
-let split mir =
-  match Stanli_tuples.scalarize mir with
-  | split -> Ok split
-  | exception Portable_mir.Not_supported message -> Error (Unsupported message)
+(* Run one compiler pass, reporting a construct it cannot handle as a compile
+   error and any other exception (a Stack_overflow included) as an internal
+   one, so that no OCaml exception escapes to the embedding C or JavaScript
+   caller. *)
+let guard f =
+  match
+    Common.ICE.with_exn_message (fun () ->
+        try Ok (f ()) with Portable_mir.Not_supported message -> Error message)
+  with
+  | Error internal -> Error (Internal_error internal)
+  | Ok (Error message) -> Error (Unsupported message)
+  | Ok (Ok value) -> Ok value
+
+(* Split tuples. *)
+let split mir = guard (fun () -> Stanli_tuples.scalarize mir)
 
 (* Upstream O1 with stability preserved and loop vectorization, but without
    function inlining: the runtime inlines every call itself when it lowers
@@ -141,10 +170,10 @@ let compile_with_settings ?include_source ?stdlib_mode
     | Ok mir, Some settings -> (
         let pruned =
           if prune_unused_sections then
-            if model_only then prune_portable_procedures mir
-            else {mir with reverse_mode_log_prob= []; unconstrain_array= []}
-          else mir in
-        match split pruned with
+            if model_only then guard (fun () -> prune_portable_procedures mir)
+            else Ok {mir with reverse_mode_log_prob= []; unconstrain_array= []}
+          else Ok mir in
+        match Result.bind pruned split with
         | Error error -> Error error
         | Ok candidate -> (
             match
@@ -242,13 +271,5 @@ let compile_portable ?include_source ?stdlib_mode ?model_only ?passes
   let result =
     match compiled.result with
     | Error error -> Error error
-    | Ok mir -> (
-      match
-        Common.ICE.with_exn_message (fun () ->
-            try Ok (Portable_mir.encode mir)
-            with Portable_mir.Not_supported message -> Error message)
-      with
-      | Error internal -> Error (Internal_error internal)
-      | Ok (Error message) -> Error (Unsupported message)
-      | Ok (Ok encoded) -> Ok encoded ) in
+    | Ok mir -> guard (fun () -> Portable_mir.encode mir) in
   {result; warnings= compiled.warnings}

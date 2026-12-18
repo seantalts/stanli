@@ -5,4 +5,4 @@ model {
 }
 
 // STANLI-LIT: PASS
-// STANLI-LIT-EXPECT: COMPILE_FAIL log_prob cannot be compiled: add: a (1, 1) and b (1, 2) must match in size
+// STANLI-LIT-EXPECT: EVAL_FAIL add: a (1, 1) and b (1, 2) must match in size

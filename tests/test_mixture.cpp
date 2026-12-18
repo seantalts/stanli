@@ -406,6 +406,119 @@ static void check_reduce_rows() {
 // A short log_sum_exp (up to 8 elements) is the maximum plus the log of the
 // in-order sum of std::exp(x - max), one libm call per element, and its
 // pullback adds t * std::exp(x - y) per element, bit for bit.
+// OP_SPECIAL_ELEMENTWISE's pullback when operands share adjoint cells: one
+// value passed twice, or two operands that CSE merged after vectorization.
+// Each operand's partial must reach the shared cell; loading every cell
+// first and storing each back at the end keeps only the last operand's.
+// The shared buffer gets, at each element, the seed times each operand's
+// Stan Math partial, so the check is against those partials, added up.
+struct SharedAdj {
+  int64_t off;  // where the operand's adjoint cells start in the buffer
+  int64_t len;  // 1 (a broadcast operand) or n
+};
+
+static void check_special_shared_adjoints(
+    const std::string& name, uint32_t id, int64_t n,
+    const std::vector<std::vector<double>>& in,
+    const std::vector<SharedAdj>& adj_at, int64_t buf_len) {
+  const int n_in = static_cast<int>(in.size());
+  std::vector<double> out(static_cast<size_t>(n)), seed(static_cast<size_t>(n));
+  for (int64_t i = 0; i < n; ++i)
+    seed[static_cast<size_t>(i)] = 0.75 - 0.3 * static_cast<double>(i);
+  std::vector<double> buf(static_cast<size_t>(buf_len));
+  for (int64_t j = 0; j < buf_len; ++j)
+    buf[static_cast<size_t>(j)] = 0.125 * static_cast<double>(j + 1);
+  std::vector<double> want = buf;
+  const auto at = [&](int k, int64_t i) {
+    return in[static_cast<size_t>(k)][in[static_cast<size_t>(k)].size() == 1
+                                          ? 0
+                                          : static_cast<size_t>(i)];
+  };
+  for (int64_t i = 0; i < n; ++i) {
+    stan::math::nested_rev_autodiff nested;
+    std::vector<var> x;
+    for (int k = 0; k < n_in; ++k) x.emplace_back(at(k, i));
+    var y;
+    switch (id) {
+      case STANLI_JIT_SPECIAL_LOG_MIX:
+        y = stan::math::log_mix(x[0], x[1], x[2]);
+        break;
+      case STANLI_JIT_SPECIAL_LOG_SUM_EXP:
+        y = stan::math::log_sum_exp(x[0], x[1]);
+        break;
+      case STANLI_JIT_SPECIAL_LOG_DIFF_EXP:
+        y = stan::math::log_diff_exp(x[0], x[1]);
+        break;
+      default:
+        y = stan::math::multiply_log(x[0], x[1]);
+        break;
+    }
+    y.grad();
+    for (int k = 0; k < n_in; ++k) {
+      const SharedAdj& a = adj_at[static_cast<size_t>(k)];
+      want[static_cast<size_t>(a.off + (a.len == 1 ? 0 : i))] +=
+          seed[static_cast<size_t>(i)] * x[static_cast<size_t>(k)].adj();
+    }
+  }
+  const int idata[1] = {static_cast<int>(id)};
+  KernelCtx ctx;
+  ctx.n_in = n_in;
+  for (int k = 0; k < n_in; ++k) {
+    ctx.in[k] = {const_cast<double*>(in[static_cast<size_t>(k)].data()),
+                 static_cast<int64_t>(in[static_cast<size_t>(k)].size())};
+    const SharedAdj& a = adj_at[static_cast<size_t>(k)];
+    ctx.in_adj[k] = {buf.data() + a.off, a.len};
+  }
+  ctx.out = {out.data(), n};
+  ctx.out_adj_vec = {seed.data(), n};
+  ctx.idata = idata;
+  ctx.n_idata = 1;
+  const Kernel& kernel = *find_kernel(OP_SPECIAL_ELEMENTWISE);
+  kernel.forward(ctx);
+  kernel.backward(ctx);
+  for (int64_t j = 0; j < buf_len; ++j)
+    expect_ulp_of(name + " shared adjoint " + std::to_string(j),
+                  buf[static_cast<size_t>(j)], want[static_cast<size_t>(j)],
+                  want[static_cast<size_t>(j)], 8);
+}
+
+static void check_special_aliased_adjoints() {
+  const int64_t n = 4;
+  const std::vector<double> theta{0.3, 0.6, 0.15, 0.9};
+  const std::vector<double> pos{0.7, 1.9, 0.2, 3.1};
+  const SharedAdj whole{0, n};
+  // Two vector operands share all their cells.
+  check_special_shared_adjoints("log_sum_exp vv",
+                                STANLI_JIT_SPECIAL_LOG_SUM_EXP, n, {A, B},
+                                {whole, whole}, n);
+  check_special_shared_adjoints("log_diff_exp vv",
+                                STANLI_JIT_SPECIAL_LOG_DIFF_EXP, n, {HI, LO},
+                                {whole, whole}, n);
+  check_special_shared_adjoints("multiply_log vv",
+                                STANLI_JIT_SPECIAL_MULTIPLY_LOG, n, {A, pos},
+                                {whole, whole}, n);
+  check_special_shared_adjoints("log_mix b and c", STANLI_JIT_SPECIAL_LOG_MIX,
+                                n, {theta, A, B}, {{n, n}, whole, whole},
+                                2 * n);
+  // A broadcast operand's one cell is also the first cell of a vector's.
+  check_special_shared_adjoints("log_sum_exp sv",
+                                STANLI_JIT_SPECIAL_LOG_SUM_EXP, n, {{S}, B},
+                                {{0, 1}, whole}, n);
+  check_special_shared_adjoints("log_diff_exp sv",
+                                STANLI_JIT_SPECIAL_LOG_DIFF_EXP, n, {{SHI}, LO},
+                                {{0, 1}, whole}, n);
+  check_special_shared_adjoints("multiply_log vs",
+                                STANLI_JIT_SPECIAL_MULTIPLY_LOG, n, {A, {2.5}},
+                                {whole, {2, 1}}, n);
+  // All three log_mix operands share cells: theta's one cell is the first
+  // of b's and c's, the path that the fast log_mix loop sends here.
+  check_special_shared_adjoints("log_mix all three", STANLI_JIT_SPECIAL_LOG_MIX,
+                                n, {{0.35}, A, B}, {{0, 1}, whole, whole}, n);
+  check_special_shared_adjoints("log_mix theta and c",
+                                STANLI_JIT_SPECIAL_LOG_MIX, n, {theta, A, {U}},
+                                {whole, {n, n}, {1, 1}}, 2 * n);
+}
+
 static void check_short_log_sum_exp() {
   const auto op = stanli::ir::ReduceOp::LogSumExp;
   uint64_t state = 12345;
@@ -441,6 +554,7 @@ static void check_short_log_sum_exp() {
 int main() {
   const int64_t N = 4;
   check_short_log_sum_exp();
+  check_special_aliased_adjoints();
 
   // -- var reference, every shape combination --
   auto lse2 = [](const std::vector<var>& a) {

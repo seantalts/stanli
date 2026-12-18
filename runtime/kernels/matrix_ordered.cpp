@@ -1054,6 +1054,10 @@ void clglm_fwd(KernelCtx& ctx) {
     return;
   }
   const int64_t rows = layout.rows, cols = layout.cols;
+  // beta is cols by classes. With no covariates beta is empty, and alpha
+  // (one intercept per class) gives the class count, as in
+  // clglm_rows_compensated and clglm_rows_fwd.
+  const int64_t classes = cols > 0 ? ctx.in[2].len / cols : ctx.in[1].len;
   const bool scalar_y = layout.scalar_outcome(0);
   const unsigned raw_active = density_mode(ctx).active & 0x7u;
   const bool propto = density_mode(ctx).propto;
@@ -1064,7 +1068,7 @@ void clglm_fwd(KernelCtx& ctx) {
     std::vector<int> y(ctx.idata, ctx.idata + layout.n_outcomes);
     const CMapM Xd(ctx.in[0].data, rows, cols);
     const CMapV alpha_d(ctx.in[1].data, ctx.in[1].len);
-    const CMapM beta_d(ctx.in[2].data, cols, ctx.in[2].len / cols);
+    const CMapM beta_d(ctx.in[2].data, cols, classes);
     with_glm_integer(y, scalar_y, [&](const auto& outcome) {
       record_probability_call([&] {
         return stan::math::categorical_logit_glm_lpmf<true>(outcome, Xd,
@@ -1084,7 +1088,7 @@ void clglm_fwd(KernelCtx& ctx) {
   std::vector<int> y(ctx.idata, ctx.idata + layout.n_outcomes);
   const auto X = as_rvar_matrix(ctx.in[0], rows, cols);
   const auto alpha = as_rvar(ctx.in[1]);
-  const auto beta = as_rvar_matrix(ctx.in[2], cols, ctx.in[2].len / cols);
+  const auto beta = as_rvar_matrix(ctx.in[2], cols, classes);
   // Preserve the established all-active instantiation, including design
   // matrices supplied as data. Stan Math computes these partials directly;
   // the recorder deposits them without allocating or walking a var tape.

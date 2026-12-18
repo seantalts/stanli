@@ -405,14 +405,6 @@
   "state": "compiled_refused"
  },
  {
-  "cause": "compiled refuses: runtime-control region, its add operands have different sizes",
-  "models": [
-   "fixtures/viewc_row_broadcast_program",
-   "fixtures/viewc_vec_broadcast_program"
-  ],
-  "state": "compiled_refused"
- },
- {
   "cause": "the compiled path finds the size error while it prepares the model and fails to load; the interpreter throws at every point",
   "models": [
    "fixtures/structured_ragged_matvec_mismatch",

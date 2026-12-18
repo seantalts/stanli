@@ -623,8 +623,8 @@ bool verify(const Function& fn, std::string* err) {
   // frames from the whole instruction list.
   for (uint32_t v = 0; v < ni; ++v) {
     const Inst& in = fn.insts[v];
-    if (in.op == Op::Alloca && (in.a == 0 || in.a > (1u << 30) || in.b == 0 ||
-                                (in.b & (in.b - 1)) || in.b > 16))
+    if (in.op == Op::Alloca && (in.a == 0 || in.a > kMaxFrameBytes ||
+                                in.b == 0 || (in.b & (in.b - 1)) || in.b > 16))
       return fail(vname(v) + " (Alloca): alloca size/alignment");
   }
   const uint64_t ne = fn.extra.size();
@@ -639,15 +639,22 @@ bool verify(const Function& fn, std::string* err) {
         case Op::Call:
           ok = in.c < fn.sigs.size() && (uint64_t)in.a + 2 + in.b <= ne;
           break;
+        // A branch passes one argument per parameter of its target, in
+        // every block: the optimizer edits the argument lists of blocks
+        // that no path reaches too, and indexes them by the target's
+        // parameters.
         case Op::Br:
-          ok = in.a < nb && (in.c == 0 || (uint64_t)in.b + in.c <= ne);
+          ok = in.a < nb && (in.c == 0 || (uint64_t)in.b + in.c <= ne) &&
+               fn.blocks[in.a].params.size() == in.c;
           break;
         case Op::BrCond: {
           const uint64_t p = in.b;
-          ok = p + 2 <= ne && fn.extra[p] < nb;
+          ok = p + 2 <= ne && fn.extra[p] < nb &&
+               fn.blocks[fn.extra[p]].params.size() == fn.extra[p + 1];
           const uint64_t q = ok ? p + 2 + fn.extra[p + 1] : 0;
           ok = ok && q + 2 <= ne && fn.extra[q] < nb &&
-               q + 2 + fn.extra[q + 1] <= ne;
+               q + 2 + fn.extra[q + 1] <= ne &&
+               fn.blocks[fn.extra[q]].params.size() == fn.extra[q + 1];
           break;
         }
         default: {

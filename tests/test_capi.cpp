@@ -6721,6 +6721,327 @@ void test_row_split_threads() {
 }
 }  // namespace
 
+// The structured *_unconstrain functions on leaves of sizes that Stan Math's
+// *_free functions refuse: an argument error where the call runs (as
+// CmdStan raises it), never a read past the input or a negative size, and
+// no error from a call that does not run. A K by 0 sum_to_zero matrix once
+// passed as a vector of K, so that an array of two of them read 6 values
+// from a register of 5, and a single one returned a vector of zeros.
+const char* unconstrain_sizes_code = R"(
+data {
+  int which;
+  int K;
+}
+transformed data {
+  int n = 0;
+  if (which == 1)
+    n = num_elements(sum_to_zero_unconstrain(rep_array(rep_matrix(0, 3, K), 2)));
+  if (which == 2)
+    n = num_elements(sum_to_zero_unconstrain(rep_matrix(0, 3, K)));
+  if (which == 3) n = num_elements(simplex_unconstrain(rep_vector(0, K)));
+  if (which == 4)
+    n = num_elements(
+        stochastic_column_unconstrain(rep_matrix(1.0 / max(K, 1), K, K)));
+  if (which == 5)
+    n = num_elements(stochastic_row_unconstrain(rep_matrix(0, 3, K)));
+  if (which == 6)
+    n = num_elements(cholesky_factor_cov_unconstrain(rep_matrix(0, 1, 4)));
+  if (which == 7)
+    n = num_elements(corr_matrix_unconstrain(rep_matrix(0, 2, 3)));
+  if (which == 8) n = num_elements(sum_to_zero_unconstrain(rep_vector(0, K)));
+  if (which == 9)
+    n = num_elements(sum_to_zero_unconstrain(rep_array(rep_matrix(0, 3, K), 0)));
+  if (which == 10)
+    n = num_elements(cov_matrix_unconstrain(rep_matrix(0, K, K)));
+  if (which == 11)
+    n = num_elements(cholesky_factor_cov_unconstrain(diag_matrix(rep_vector(1, 3))[:, 1:K]));
+}
+parameters {
+  real mu;
+}
+model {
+  mu ~ normal(0, 1);
+  if (which == 21)
+    target += sum(sum_to_zero_unconstrain(rep_array(rep_matrix(mu, 3, K), 2))[1]);
+  if (which == 22)
+    target += sum(sum_to_zero_unconstrain(rep_matrix(mu, 3, K)));
+  if (which == 23) target += sum(simplex_unconstrain(rep_vector(mu, K)));
+  if (which == 24)
+    target += sum(stochastic_row_unconstrain(rep_matrix(mu, 3, K)));
+  if (which == 25)
+    target += sum(cholesky_factor_cov_unconstrain(rep_matrix(mu, 1, 4)));
+}
+)";
+
+void test_unconstrain_sizes() {
+  if (!stanli_has_embedded_stanc()) return;
+  const auto data = [](int which, int k) {
+    return "{\"which\": " + std::to_string(which) +
+           ", \"K\": " + std::to_string(k) + "}";
+  };
+  // Transformed data: the model fails to load, with the function's name.
+  // The last two are sizes that the kernel passes on and Stan Math's own
+  // check refuses, with its message.
+  for (const auto& [which, name] : std::vector<std::pair<int, std::string>>{
+           {1, "sum_to_zero_unconstrain"},
+           {2, "sum_to_zero_unconstrain"},
+           {3, "simplex_unconstrain"},
+           {4, "stochastic_column_unconstrain"},
+           {5, "stochastic_row_unconstrain"},
+           {6, "cholesky_factor_cov_unconstrain"},
+           {7, "corr_matrix_unconstrain"},
+           {8, "sum_to_zero_unconstrain"},
+           {10, "cov_matrix_free"},
+           {11, "cholesky_factor_free"}}) {
+    char err[8192]{};
+    stanli_model* m = stanli_model_new_from_stan_with_opts(
+        unconstrain_sizes_code, data(which, 0).c_str(), nullptr, err,
+        sizeof err);
+    expect_true("transformed data " + name + " (case " + std::to_string(which) +
+                    ") refuses its size: " + err,
+                m == nullptr && std::strstr(err, name.c_str()) != nullptr);
+    if (m) stanli_model_free(m);
+  }
+  // Sizes that Stan Math takes, and calls that do not run: the model loads.
+  for (const auto& [which, k] : std::vector<std::pair<int, int>>{
+           {0, 0}, {9, 0}, {1, 2}, {2, 2}, {4, 2}, {8, 1}, {11, 2}}) {
+    stanli_model* m = from_stan(unconstrain_sizes_code, data(which, k).c_str());
+    expect_true("unconstrain sizes case " + std::to_string(which) +
+                    " K=" + std::to_string(k) + " loads",
+                m != nullptr);
+    if (m) stanli_model_free(m);
+  }
+  // The model block: the gradient fails with the function's name, and the
+  // same model evaluates when the call does not run.
+  for (const auto& [which, name] : std::vector<std::pair<int, std::string>>{
+           {0, ""},
+           {21, "sum_to_zero_unconstrain"},
+           {22, "sum_to_zero_unconstrain"},
+           {23, "simplex_unconstrain"},
+           {24, "stochastic_row_unconstrain"},
+           {25, "cholesky_factor_cov_unconstrain"}}) {
+    stanli_model* m = from_stan(unconstrain_sizes_code, data(which, 0).c_str());
+    if (!m) continue;
+    const double q = 0.25;
+    double lp = 0.0, g = 0.0;
+    char err[8192]{};
+    const int rc = stanli_grad_err(m, &q, &lp, &g, err, sizeof err);
+    if (name.empty())
+      expect_true("unconstrain sizes: the model evaluates when no call runs",
+                  rc == STANLI_EVAL_OK && lp == -0.5 * q * q && g == -q);
+    else
+      expect_true(
+          "model block " + name + " (case " + std::to_string(which) +
+              ") refuses its size: " + err,
+          rc != STANLI_EVAL_OK && std::strstr(err, name.c_str()) != nullptr);
+    stanli_model_free(m);
+  }
+}
+
+// A conditional arm whose structured unconstrain has a size that Stan Math
+// refuses always throws, and its empty placeholder result takes the other
+// arm's shape: the model loads, evaluates when the arm does not run, and
+// fails with the function's argument error when it does. Lowering once
+// refused the model because the arms had different shapes. Cases 5 and 6
+// check that the same call in an if statement behaves the same way.
+const char* unconstrain_ternary_code = R"(
+data {
+  int which;
+}
+parameters {
+  real mu;
+}
+model {
+  mu ~ normal(0, 1);
+  if (which == 1)
+    target += sum(mu > 0 ? cov_matrix_unconstrain(rep_matrix(mu, 2, 3))
+                         : rep_vector(0, 3));
+  if (which == 2)
+    target += sum(mu <= 0 ? rep_vector(0, 3)
+                          : cov_matrix_unconstrain(rep_matrix(mu, 2, 3)));
+  if (which == 3)
+    target += sum(mu > 0 ? cov_matrix_unconstrain(rep_matrix(mu, 2, 3))
+                         : rep_vector(mu, 3));
+  if (which == 4)
+    target += sum(mu <= 0 ? rep_vector(mu, 3)
+                          : cov_matrix_unconstrain(rep_matrix(mu, 2, 3)));
+  if (which == 5) {
+    vector[3] v = rep_vector(mu, 3);
+    if (mu > 0) v = cov_matrix_unconstrain(rep_matrix(mu, 2, 3));
+    target += sum(v);
+  }
+  if (which == 6) {
+    vector[3] v;
+    if (mu > 0)
+      v = cov_matrix_unconstrain(rep_matrix(mu, 2, 3));
+    else
+      v = rep_vector(mu, 3);
+    target += sum(v);
+  }
+}
+)";
+
+void test_unconstrain_ternary() {
+  if (!stanli_has_embedded_stanc()) return;
+  for (const int which : {1, 2, 3, 4, 5, 6}) {
+    const std::string data = "{\"which\": " + std::to_string(which) + "}";
+    const std::string tag =
+        "unconstrain ternary (case " + std::to_string(which) + ")";
+    stanli_model* m = from_stan(unconstrain_ternary_code, data.c_str());
+    expect_true(tag + " loads", m != nullptr);
+    if (!m) continue;
+    {
+      const double q = -0.25;
+      double lp = 0.0, g = 0.0;
+      char err[8192]{};
+      const int rc = stanli_grad_err(m, &q, &lp, &g, err, sizeof err);
+      // Cases 3 to 6 add the surviving arm's sum(rep_vector(mu, 3)).
+      const double k = which >= 3 ? 3.0 : 0.0;
+      expect_true(
+          tag + " evaluates when the refused arm does not run: " + err,
+          rc == STANLI_EVAL_OK && lp == -0.5 * q * q + k * q && g == -q + k);
+    }
+    {
+      const double q = 0.25;
+      double lp = 0.0, g = 0.0;
+      char err[8192]{};
+      const int rc = stanli_grad_err(m, &q, &lp, &g, err, sizeof err);
+      // Stan Math's check_square throws std::invalid_argument, which
+      // CmdStan treats as an error rather than a rejected point.
+      expect_true(tag + " fails when the refused arm runs: " + err,
+                  rc == STANLI_EVAL_FAILED &&
+                      std::strstr(err, "cov_matrix_unconstrain") != nullptr);
+    }
+    stanli_model_free(m);
+  }
+}
+
+// categorical_logit_glm with no covariates: X is N by 0, beta is 0 by C and
+// alpha holds the C intercepts, which Stan Math takes. The kernel once found
+// the class count as beta's size over X's columns, 0 / 0. The log density
+// is sum_n alpha[y_n] - N log_sum_exp(alpha), and its gradient in alpha is
+// count_c - N softmax(alpha)_c.
+void test_categorical_logit_glm_no_covariates() {
+  if (!stanli_has_embedded_stanc()) return;
+  const char* active = R"(
+data {
+  int N;
+  int C;
+  array[N] int<lower=1, upper=C> y;
+  matrix[N, 0] X;
+  matrix[0, C] beta;
+}
+parameters {
+  vector[C] alpha;
+}
+model {
+  target += categorical_logit_glm_lpmf(y | X, alpha, beta);
+}
+)";
+  const char* active_beta = R"(
+data {
+  int N;
+  int C;
+  array[N] int<lower=1, upper=C> y;
+  matrix[N, 0] X;
+}
+parameters {
+  vector[C] alpha;
+  matrix[0, C] beta;
+}
+model {
+  y ~ categorical_logit_glm(X, alpha, beta);
+}
+)";
+  // Only data: under ~ the term drops out, but Stan Math still checks it.
+  const char* all_data = R"(
+data {
+  int N;
+  int C;
+  array[N] int<lower=1, upper=C> y;
+  matrix[N, 0] X;
+  matrix[0, C] beta;
+  vector[C] alpha;
+}
+parameters {
+  real mu;
+}
+model {
+  y ~ categorical_logit_glm(X, alpha, beta);
+  mu ~ normal(0, 1);
+}
+)";
+  for (const int n : {0, 3, 40}) {
+    for (const int c : {1, 3}) {
+      std::vector<int> y(static_cast<size_t>(n));
+      for (int i = 0; i < n; ++i) y[static_cast<size_t>(i)] = 1 + (i * 2) % c;
+      std::string ys = "[", xs = "[";
+      for (int i = 0; i < n; ++i) {
+        ys += (i ? "," : "") + std::to_string(y[static_cast<size_t>(i)]);
+        xs += i ? ",[]" : "[]";
+      }
+      ys += "]";
+      xs += "]";
+      std::string alpha_json = "[";
+      std::vector<double> alpha(static_cast<size_t>(c));
+      for (int k = 0; k < c; ++k) {
+        alpha[static_cast<size_t>(k)] = 0.3 * k - 0.2;
+        alpha_json += (k ? "," : "") + std::to_string(0.3 * k - 0.2);
+      }
+      alpha_json += "]";
+      const std::string data = "{\"N\": " + std::to_string(n) +
+                               ", \"C\": " + std::to_string(c) +
+                               ", \"y\": " + ys + ", \"X\": " + xs +
+                               ", \"beta\": [], \"alpha\": " + alpha_json + "}";
+      double lse = -std::numeric_limits<double>::infinity();
+      for (double a : alpha) lse = std::max(lse, a);
+      double tail = 0.0;
+      for (double a : alpha) tail += std::exp(a - lse);
+      lse += std::log(tail);
+      double want_lp = 0.0;
+      std::vector<double> want_g(static_cast<size_t>(c));
+      for (int k = 0; k < c; ++k)
+        want_g[static_cast<size_t>(k)] =
+            -n * std::exp(alpha[static_cast<size_t>(k)] - lse);
+      for (int i = 0; i < n; ++i) {
+        want_lp += alpha[static_cast<size_t>(y[static_cast<size_t>(i)] - 1)];
+        want_g[static_cast<size_t>(y[static_cast<size_t>(i)] - 1)] += 1.0;
+      }
+      want_lp -= n * lse;
+      const std::string tag =
+          "categorical_logit_glm no covariates N=" + std::to_string(n) +
+          " C=" + std::to_string(c);
+      for (const char* code : {active, active_beta}) {
+        stanli_model* m = from_stan(code, data.c_str());
+        if (!m) continue;
+        std::vector<double> g(static_cast<size_t>(c), 0.0);
+        double lp = 0.0;
+        char err[8192]{};
+        const int rc =
+            stanli_grad_err(m, alpha.data(), &lp, g.data(), err, sizeof err);
+        expect_true(tag + " evaluates: " + err, rc == STANLI_EVAL_OK);
+        // ~ drops nothing here: categorical_logit_glm has no constant term.
+        expect_near(tag + (code == active ? " lp" : " lp (beta a parameter)"),
+                    lp, want_lp);
+        for (int k = 0; k < c; ++k)
+          expect_near(tag + " gradient " + std::to_string(k),
+                      g[static_cast<size_t>(k)],
+                      want_g[static_cast<size_t>(k)]);
+        stanli_model_free(m);
+      }
+      stanli_model* m = from_stan(all_data, data.c_str());
+      if (!m) continue;
+      const double q = 0.5;
+      double lp = 0.0, g = 0.0;
+      char err[8192]{};
+      const int rc = stanli_grad_err(m, &q, &lp, &g, err, sizeof err);
+      expect_true(tag + " with only data under ~: " + err,
+                  rc == STANLI_EVAL_OK && lp == -0.5 * q * q && g == -q);
+      stanli_model_free(m);
+    }
+  }
+}
+
 int main() {
   if (!embedded_stanc_matches_build() || !thread_safety_matches_build())
     return 1;
@@ -6829,6 +7150,9 @@ int main() {
   expect_summary_stats();
   expect_diagnose_text();
   expect_null_and_worker_safety();
+  test_unconstrain_sizes();
+  test_unconstrain_ternary();
+  test_categorical_logit_glm_no_covariates();
 
   if (failures == 0) std::printf("test_capi OK\n");
   return failures == 0 ? 0 : 1;
