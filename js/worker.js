@@ -108,11 +108,14 @@ function diagnose(M, req) {
           M.HEAPF64[drawsPtr / 8 + (c * samples + s) * nCols + j] =
               chains[c][names[j]][s];
     }
+    // One call gives the text and its verdict; only a report longer than
+    // the first buffer needs a second call.
+    const countsPtr = alloc(8);
     let size = 8192;
     let outPtr = alloc(size);
-    const report = () => Number(M._stanli_diagnose_text(
+    const report = () => Number(M._stanli_diagnose_report(
         drawsPtr, BigInt(chains.length), BigInt(samples), BigInt(nCols),
-        namesPtr, statsPtr, maxDepth, outPtr, size));
+        namesPtr, statsPtr, maxDepth, countsPtr, countsPtr + 4, outPtr, size));
     const needed = report();
     if (!needed) throw new Error("Could not compute sampling diagnostics");
     if (needed > size) {
@@ -120,11 +123,6 @@ function diagnose(M, req) {
       outPtr = alloc(size);
       if (!report()) throw new Error("Could not compute sampling diagnostics");
     }
-    const countsPtr = alloc(8);
-    if (M._stanli_diagnose_counts(
-        drawsPtr, BigInt(chains.length), BigInt(samples), BigInt(nCols),
-        statsPtr, maxDepth, countsPtr, countsPtr + 4) !== 0)
-      throw new Error("Could not compute sampling diagnostics");
     const counts = new Int32Array(M.HEAPF64.buffer, countsPtr, 2);
     return { text: M.UTF8ToString(outPtr), failed: counts[0],
              unavailable: counts[1] };

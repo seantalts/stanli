@@ -931,10 +931,22 @@ int stanli_summary_stats(const double* draws, int64_t n_chains, int64_t n_draws,
  * sampler columns in the same chain-major packing, STANLI_N_SAMPLER_COLS
  * wide, or null to run only the R-hat/ESS half. `names`, when non-null,
  * must hold n_cols entries and is what lets a complaint name the
- * parameter that failed. Writes at most out_len bytes including the
- * terminator; returns the number of bytes the full text needs, so a
- * caller that gets back more than out_len can retry with a bigger
- * buffer. */
+ * parameter that failed.
+ *
+ * One pass gives both the text and its verdict as numbers. `n_failed` and
+ * `n_unavailable`, when non-null, receive how many checks failed and how
+ * many could not be computed (too few draws, say). `out`, when non-null,
+ * receives at most out_len bytes of the text including the terminator.
+ * Returns the number of bytes the full text needs, so a caller that gets
+ * back more than out_len can retry with a bigger buffer, or 0 on bad
+ * arguments, in which case nothing is written. */
+int64_t stanli_diagnose_report(const double* draws, int64_t n_chains,
+                               int64_t n_draws, int64_t n_cols,
+                               const char* const* names, const double* stats,
+                               int max_depth, int* n_failed, int* n_unavailable,
+                               char* out, size_t out_len);
+
+/* stanli_diagnose_report without the counts. */
 int64_t stanli_diagnose_text(const double* draws, int64_t n_chains,
                              int64_t n_draws, int64_t n_cols,
                              const char* const* names, const double* stats,
@@ -953,9 +965,8 @@ int64_t stanli_sampling_warnings(const stanli_sample_opts* opts,
                                  const double* stats, char* out,
                                  size_t out_len);
 
-/* The verdict stanli_diagnose_text ends with, as numbers: how many checks
- * failed and how many could not be computed (too few draws, say). Takes
- * the same draws, stats and max_depth. Returns 0 on success. */
+/* stanli_diagnose_report without the text or the names. Both out-params are
+ * required. Returns 0 on success and 1 on bad arguments. */
 int stanli_diagnose_counts(const double* draws, int64_t n_chains,
                            int64_t n_draws, int64_t n_cols, const double* stats,
                            int max_depth, int* n_failed, int* n_unavailable);

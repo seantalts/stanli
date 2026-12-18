@@ -90,6 +90,7 @@ EXPORTS
   stanli_summary_stat_name
   stanli_n_summary_stats
   stanli_summary_stats
+  stanli_diagnose_report
   stanli_diagnose_text
   stanli_sampling_warnings
   stanli_diagnose_counts

@@ -28,6 +28,7 @@ function makeMockWasm(overrides = {}) {
   let nextModel = 100;
   let nextFn = 1;
   let constrainCalls = 0;
+  let diagnoseCalls = 0;
   let lastModelOptsSeed = null;
   // Every size passed to malloc, and how many calls returned a block.
   const mallocSizes = [];
@@ -245,22 +246,18 @@ function makeMockWasm(overrides = {}) {
       }
       return 0;
     },
-    // As in capi.cpp: null draws with a nonempty shape fail with 0; null
-    // output is allowed and only reports the size.
-    _stanli_diagnose_text: (drawsPtr, nChains, nDraws, nCols, _names,
-                            _stats, _maxDepth, outPtr, outLen) => {
+    // As in capi.cpp: null draws with a nonempty shape fail with 0 and
+    // write nothing; null counts and null output are allowed.
+    _stanli_diagnose_report: (drawsPtr, nChains, nDraws, nCols, _names,
+                              _stats, _maxDepth, failedPtr, unavailPtr,
+                              outPtr, outLen) => {
+      ++diagnoseCalls;
       if (nChains > 0n && nDraws > 0n && nCols > 0n && !drawsPtr) return 0n;
       const text = "diagnostics ok" + ".".repeat(overrides.diagLength || 0);
+      if (failedPtr) new Int32Array(buf, failedPtr, 1)[0] = 0;
+      if (unavailPtr) new Int32Array(buf, unavailPtr, 1)[0] = 2;
       if (outPtr && outLen > 0) writeCString(outPtr, text, outLen);
       return BigInt(Buffer.byteLength(text) + 1);
-    },
-    _stanli_diagnose_counts: (drawsPtr, nChains, nDraws, nCols, _stats,
-                              _maxDepth, failedPtr, unavailPtr) => {
-      if (!failedPtr || !unavailPtr) return 1;
-      if (nChains > 0n && nDraws > 0n && nCols > 0n && !drawsPtr) return 1;
-      new Int32Array(buf, failedPtr, 1)[0] = 0;
-      new Int32Array(buf, unavailPtr, 1)[0] = 2;
-      return 0;
     },
     _stanli_exact_lp: () => 1,
   };
@@ -272,7 +269,8 @@ function makeMockWasm(overrides = {}) {
       assert.equal(liveModels.size, 0, label + ": leaked models: " + liveModels.size);
       assert.equal(liveFns.size, 0, label + ": leaked functions: " + liveFns.size);
     },
-    stats: () => ({ constrainCalls, lastModelOptsSeed, mallocSizes, mallocs }),
+    stats: () => ({ constrainCalls, diagnoseCalls, lastModelOptsSeed,
+                   mallocSizes, mallocs }),
     sentinelIntact: () => f64[0] === SENTINEL,
   };
 }
@@ -409,9 +407,15 @@ async function runWorker(overrides, req) {
       mock.assertClean(at);
     }
   }
-  {
-    const { final } = await runWorker({}, diagReq);
+  // The report and its counts come from one native call; only a report
+  // longer than the first 8192-byte buffer needs a second one.
+  for (const [diagLength, calls] of [[0, 1], [9000, 2]]) {
+    const { final, mock } = await runWorker({ diagLength }, diagReq);
+    assert.equal(final.done.failed, 0);
     assert.equal(final.done.unavailable, 2);
+    assert.equal(final.done.text, "diagnostics ok" + ".".repeat(diagLength));
+    assert.equal(mock.stats().diagnoseCalls, calls, "diagnose calls");
+    mock.assertClean("diagnose " + diagLength);
   }
 
   // 8. A size past 32 bits throws before malloc is called, since wasm32
