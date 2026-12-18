@@ -4794,6 +4794,185 @@ def test_embedded_compilation_is_freed_when_output_delivery_fails():
     assert freed == [handle], freed
 
 
+
+# No RNG in generated quantities: those draw from the sampler's stream for
+# every saved row, warmup rows included, which would shift the later draws.
+WARMUP_SOURCE = """
+data { int<lower=1> N; vector[N] y; }
+parameters { real mu; real<lower=0> sigma; }
+model {
+  mu ~ normal(0, 5);
+  sigma ~ lognormal(0, 1);
+  y ~ normal(mu, sigma);
+}
+generated quantities { real twice = 2 * mu; }
+"""
+
+
+def _warmup_model():
+    return stanli.Model(stan_code=WARMUP_SOURCE, data=RESUME_DATA)
+
+
+def _warmup_pair(m, **kw):
+    """The same run with and without save_warmup."""
+    no_w = m.sample(save_warmup=False, refresh=0, **kw)
+    with_w = m.sample(save_warmup=True, refresh=0, **kw)
+    return no_w, with_w
+
+
+def _assert_post_warmup_views_match(with_w, no_w, what):
+    assert _same_bits(with_w.summary().stats, no_w.summary().stats), what
+    assert with_w.summary().names == no_w.summary().names, what
+    assert with_w.diagnose() == no_w.diagnose(), what
+    assert np.array_equal(with_w.ebfmi(), no_w.ebfmi(), equal_nan=True), what
+    assert np.array_equal(with_w.divergences, no_w.divergences), what
+    assert np.array_equal(with_w.max_treedepth_hits,
+                          no_w.max_treedepth_hits), what
+
+
+def test_saved_warmup_is_left_out_of_summary_diagnose_and_ebfmi():
+    m = _warmup_model()
+    for thin in (1, 3):
+        kw = dict(chains=2, seed=4, warmup=150, samples=60, thin=thin)
+        no_w, with_w = _warmup_pair(m, **kw)
+        kept = (150 + thin - 1) // thin
+        assert no_w.warmup_draws == 0 and with_w.warmup_draws == kept
+        # The saved rows stay in the draws, ahead of the sampling rows.
+        assert with_w.n_draws == kept + no_w.n_draws, thin
+        assert _same_bits(with_w.draws()[:, kept:], no_w.draws()), thin
+        assert _same_bits(with_w.sampler_stats[:, kept:],
+                          no_w.sampler_stats), thin
+        _assert_post_warmup_views_match(with_w, no_w, thin)
+        assert with_w.summary(params=["mu"]).names == ["mu"]
+        assert _same_bits(with_w.summary(params=["mu"]).stats,
+                          no_w.summary(params=["mu"]).stats), thin
+
+
+def test_saved_warmup_divergences_without_reports():
+    # The funnel diverges in warmup, so counting from the sampler columns
+    # (the path a fit without per-chain reports takes) must skip those rows.
+    m = stanli.Model(stan_code=FUNNEL)
+    no_w, with_w = _warmup_pair(m, chains=2, seed=3, warmup=100, samples=100)
+    col = stanli.SAMPLER_COLUMNS.index("divergent__")
+    w = with_w.warmup_draws
+    assert with_w.sampler_stats[:, :w, col].sum() > 0, \
+        "the funnel no longer diverges in warmup; this test checks nothing"
+    for fit in (no_w, with_w):
+        fit._divergence_counts = None
+        fit._max_treedepth_counts = None
+    assert np.array_equal(with_w.divergences, no_w.divergences)
+    assert np.array_equal(with_w.max_treedepth_hits, no_w.max_treedepth_hits)
+
+
+def test_continue_from_keeps_saved_warmup_out_of_the_summary():
+    m = _warmup_model()
+    kw = dict(chains=2, seed=4, warmup=150, thin=3)
+    one = m.sample(samples=41, save_warmup=False, refresh=0, **kw)
+    first = m.sample(samples=20, save_warmup=True, refresh=0, **kw)
+    more = m.sample(continue_from=first, samples=21, refresh=0)
+    assert more.warmup_draws == first.warmup_draws == 50
+    assert _same_bits(more.draws()[:, 50:], one.draws())
+    _assert_post_warmup_views_match(more, one, "continue_from")
+    # A pickled continued fit keeps the count.
+    again = pickle.loads(pickle.dumps(more))
+    assert again.warmup_draws == 50
+    _assert_post_warmup_views_match(again, one, "pickled")
+
+
+def test_saved_warmup_with_no_sampling_draws():
+    m = _warmup_model()
+    fit = m.sample(chains=2, seed=1, warmup=20, samples=0, save_warmup=True,
+                   refresh=0)
+    assert fit.warmup_draws == 20 and fit.n_draws == 20
+    s = fit.summary()
+    assert np.isnan(s.stats).all()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        e = fit.ebfmi()
+    assert e.shape == (2,) and np.isnan(e).all()
+    assert isinstance(fit.diagnose(), str)
+    assert np.array_equal(fit.divergences, [0, 0])
+
+
+def test_legacy_fit_unpickles_without_warmup_count():
+    m = _warmup_model()
+    fit = m.sample(chains=2, seed=1, warmup=20, samples=20, refresh=0)
+    legacy = pickle.loads(pickle.dumps(fit))
+    del legacy.__dict__["_warmup_draws"]
+    restored = pickle.loads(pickle.dumps(legacy))
+    assert restored.warmup_draws == 0
+    assert _same_bits(restored.summary().stats, fit.summary().stats)
+
+
+def test_to_arviz_separates_saved_warmup():
+    import inspect
+    import types
+
+    m = _warmup_model()
+    no_w, with_w = _warmup_pair(m, chains=2, seed=4, warmup=30, samples=10,
+                                thin=3)
+    w = with_w.warmup_draws
+    assert w == 10
+
+    # ArviZ 0.x: keyword groups plus save_warmup.
+    az0 = types.ModuleType("arviz")
+
+    def from_dict_0x(posterior=None, *, sample_stats=None,
+                     warmup_posterior=None, warmup_sample_stats=None,
+                     save_warmup=None):
+        return dict(posterior=posterior, sample_stats=sample_stats,
+                    warmup_posterior=warmup_posterior,
+                    warmup_sample_stats=warmup_sample_stats,
+                    save_warmup=save_warmup)
+    az0.from_dict = from_dict_0x
+
+    # ArviZ 1.x: one dict of groups plus save_warmup.
+    az1 = types.ModuleType("arviz")
+
+    def from_dict_1x(data, *, save_warmup=None, coords=None):
+        return dict(data, save_warmup=save_warmup)
+    az1.from_dict = from_dict_1x
+
+    # A from_dict that knows no warmup groups still gets only sampling rows.
+    az_old = types.ModuleType("arviz")
+    az_old.from_dict = lambda posterior=None, sample_stats=None: dict(
+        posterior=posterior, sample_stats=sample_stats)
+
+    orig_az = sys.modules.get("arviz")
+    try:
+        for mod in (az0, az1, az_old):
+            sys.modules["arviz"] = mod
+            got = with_w.to_arviz()
+            ref = no_w.to_arviz()
+            assert _same_bits(got["posterior"]["mu"], ref["posterior"]["mu"])
+            for k, v in ref["sample_stats"].items():
+                assert _same_bits(got["sample_stats"][k], v), k
+            assert got["posterior"]["mu"].shape == (2, no_w.n_draws)
+            if "save_warmup" in inspect.signature(mod.from_dict).parameters:
+                assert got["save_warmup"] is True
+                assert _same_bits(got["warmup_posterior"]["mu"],
+                                  with_w.draws("mu")[:, :w])
+                assert got["warmup_sample_stats"]["lp"].shape == (2, w)
+                assert ref["save_warmup"] is None
+            else:
+                assert set(got) == {"posterior", "sample_stats"}
+    finally:
+        if orig_az is None:
+            sys.modules.pop("arviz", None)
+        else:
+            sys.modules["arviz"] = orig_az
+
+    try:
+        import arviz
+    except ImportError:
+        return
+    idata = with_w.to_arviz()
+    assert idata.posterior["mu"].shape == (2, no_w.n_draws)
+    assert np.array_equal(idata.posterior["mu"].values, no_w.draws("mu"))
+    if hasattr(idata, "warmup_posterior"):
+        assert idata.warmup_posterior["mu"].shape == (2, w)
+
+
 def main():
     failed = 0
     for name, fn in sorted(globals().items()):

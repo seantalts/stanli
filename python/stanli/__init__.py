@@ -1445,6 +1445,12 @@ class Fit:
 
     ``warmup_seconds`` and ``sampling_seconds`` hold each chain's times, and
     ``threads_per_chain`` the setting the run used.
+
+    With ``save_warmup=True`` the first ``warmup_draws`` rows of each chain
+    are the saved warmup iterations. ``draws()``, indexing and ``n_draws``
+    include them; ``summary()``, ``diagnose()``, ``ebfmi()``, the
+    divergence and treedepth counts, and the ``posterior`` group of
+    ``to_arviz()`` use only the rows after them.
     """
 
     def __init__(self, names, draws, sampler_stats, max_depth, seed,
@@ -1452,7 +1458,7 @@ class Fit:
                  inv_metric=None, thin=1, delta=0.8, resume=None,
                  threads_per_chain=1, variables=None,
                  algorithm="sampling", sampler_columns=None,
-                 mode=None, mean=None):
+                 mode=None, mean=None, warmup_draws=0):
         self.names = list(names)
         self._columns = {n: i for i, n in enumerate(self.names)}
         self._variables = (_scalar_variables(self.names) if variables is None
@@ -1474,6 +1480,7 @@ class Fit:
         self.thin = thin
         self.delta = delta
         self.threads_per_chain = threads_per_chain
+        self._warmup_draws = warmup_draws
         # Per-chain resume records (bytes) for sample(continue_from=).
         self._resume = resume
         self._divergence_counts = None
@@ -1499,6 +1506,8 @@ class Fit:
             self.mode = None
         if "mean" not in self.__dict__:
             self.mean = None
+        if "_warmup_draws" not in self.__dict__:
+            self._warmup_draws = 0
 
     @property
     def n_chains(self):
@@ -1507,6 +1516,16 @@ class Fit:
     @property
     def n_draws(self):
         return self._draws.shape[1]
+
+    @property
+    def warmup_draws(self):
+        """Saved warmup rows at the start of each chain (0 unless
+        ``save_warmup=True``)."""
+        return self._warmup_draws
+
+    def _post_warmup(self, values):
+        """The rows of a (chains, rows, k) array after the saved warmup."""
+        return values[:, self._warmup_draws:, :]
 
     @property
     def variables(self):
@@ -1595,7 +1614,8 @@ class Fit:
         if self._divergence_counts is not None:
             return self._divergence_counts.copy()
         col = SAMPLER_COLUMNS.index("divergent__")
-        return self.sampler_stats[:, :, col].sum(axis=1).astype(np.int64)
+        return self._post_warmup(self.sampler_stats)[:, :, col] \
+            .sum(axis=1).astype(np.int64)
 
     @property
     def max_treedepth_hits(self):
@@ -1604,8 +1624,8 @@ class Fit:
         if self._max_treedepth_counts is not None:
             return self._max_treedepth_counts.copy()
         col = SAMPLER_COLUMNS.index("treedepth__")
-        return (self.sampler_stats[:, :, col] >= self.max_depth) \
-            .sum(axis=1).astype(np.int64)
+        depth = self._post_warmup(self.sampler_stats)[:, :, col]
+        return (depth >= self.max_depth).sum(axis=1).astype(np.int64)
 
     @property
     def stepsize(self):
@@ -1624,7 +1644,9 @@ class Fit:
         """
         self._require_nuts("ebfmi()")
         col = SAMPLER_COLUMNS.index("energy__")
-        e = self.sampler_stats[:, :, col]
+        e = self._post_warmup(self.sampler_stats)[:, :, col]
+        if e.shape[1] == 0:
+            return np.full(e.shape[0], np.nan)
         num = np.square(np.diff(e, axis=1)).sum(axis=1)
         den = np.square(e - e.mean(axis=1, keepdims=True)).sum(axis=1)
         with np.errstate(invalid="ignore", divide="ignore"):
@@ -1643,7 +1665,7 @@ class Fit:
             for p in params:
                 _, idx = _resolve(p, self._variables, self._columns)
                 cols.extend(_variable_indices(idx))
-        sub = _as_aligned_f64(self._draws[:, :, cols])
+        sub = _as_aligned_f64(self._post_warmup(self._draws)[:, :, cols])
         n_chains, n_draws, n_cols = sub.shape
         out = np.full((n_cols, _N_SUMMARY_STATS), np.nan, dtype=np.float64)
         if n_cols > 0 and n_draws > 0 and _lib.stanli_summary_stats(
@@ -1659,8 +1681,8 @@ class Fit:
         thresholds the rank-normalized estimators call for.
         """
         self._require_nuts("diagnose()")
-        d = _as_aligned_f64(self._draws)
-        st = _as_aligned_f64(self.sampler_stats)
+        d = _as_aligned_f64(self._post_warmup(self._draws))
+        st = _as_aligned_f64(self._post_warmup(self.sampler_stats))
         n_chains, n_draws, n_cols = d.shape
         arr = (ctypes.c_char_p * n_cols)(*[n.encode() for n in self.names])
         # Pass an initial 64 KiB buffer so the common case computes diagnostics
@@ -1686,20 +1708,36 @@ class Fit:
         arviz is not a dependency; this raises ImportError without it.
         """
         import arviz as az
-        posterior = {}
-        for var, (dims, idx) in self._variables.items():
-            if isinstance(idx, np.ndarray):
-                posterior[var] = self._draws[:, :, idx]
-            else:
-                for name, leaf in _tuple_leaves(var, idx):
-                    posterior[name] = self._draws[:, :, leaf]
-        stats = {n.rstrip("_"): self.sampler_stats[:, :, i]
-                 for i, n in enumerate(self.sampler_columns)}
-        groups = {"posterior": posterior}
+
+        def variables(draws):
+            out = {}
+            for var, (dims, idx) in self._variables.items():
+                if isinstance(idx, np.ndarray):
+                    out[var] = draws[:, :, idx]
+                else:
+                    for name, leaf in _tuple_leaves(var, idx):
+                        out[name] = draws[:, :, leaf]
+            return out
+
+        def sampler(stats):
+            return {n.rstrip("_"): stats[:, :, i]
+                    for i, n in enumerate(self.sampler_columns)}
+
+        w = self._warmup_draws
+        groups = {"posterior": variables(self._post_warmup(self._draws))}
+        stats = sampler(self._post_warmup(self.sampler_stats))
         if stats:
             groups["sample_stats"] = stats
+        warmup = {}
+        if w:
+            warmup["warmup_posterior"] = variables(self._draws[:, :w, :])
+            if stats:
+                warmup["warmup_sample_stats"] = sampler(
+                    self.sampler_stats[:, :w, :])
         # ArviZ 0.x takes from_dict(posterior=..., sample_stats=...);
         # ArviZ 1.x takes from_dict({"posterior": ..., "sample_stats": ...}).
+        # Either keeps the saved warmup as warmup_* groups when its
+        # from_dict takes save_warmup; otherwise the warmup is left out.
         try:
             params = inspect.signature(az.from_dict).parameters
         except (TypeError, ValueError):
@@ -1707,8 +1745,13 @@ class Fit:
                 return az.from_dict(**groups)
             except TypeError:
                 return az.from_dict(groups)
+        keep_warmup = bool(warmup) and "save_warmup" in params
         if "posterior" in params:
+            if keep_warmup:
+                return az.from_dict(**groups, **warmup, save_warmup=True)
             return az.from_dict(**groups)
+        if keep_warmup:
+            return az.from_dict({**groups, **warmup}, save_warmup=True)
         return az.from_dict(groups)
 
     def __repr__(self):
@@ -1917,7 +1960,7 @@ def _continued_fit(old, new):
                           for a in old.inv_metric],
               thin=old.thin, delta=old.delta, resume=new._resume,
               threads_per_chain=new.threads_per_chain,
-              variables=old._variables)
+              variables=old._variables, warmup_draws=old._warmup_draws)
     fit._divergence_counts = old.divergences + new.divergences
     fit._max_treedepth_counts = (old.max_treedepth_hits
                                  + new.max_treedepth_hits)
@@ -3054,7 +3097,9 @@ class Model:
                   metric=metric, step_size=adapted_step,
                   inv_metric=fit_inv_metric, thin=opts.thin,
                   delta=opts.delta, resume=records,
-                  threads_per_chain=threads_per_chain, variables=variables)
+                  threads_per_chain=threads_per_chain, variables=variables,
+                  warmup_draws=((opts.warmup + opts.thin - 1) // opts.thin
+                                if opts.save_warmup else 0))
         if refresh:
             _print_sample_reports(reports, first_chain,
                                   _sampling_warnings(opts, reports, stats))
