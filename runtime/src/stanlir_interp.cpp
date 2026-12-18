@@ -153,17 +153,6 @@ void TapeArena::grow(int which, int64_t need) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Frame offsets
-
-namespace {
-template <typename T, typename M>
-uint32_t byte_offset(const T& base, const M& member) {
-  return (uint32_t)(reinterpret_cast<const char*>(&member) -
-                    reinterpret_cast<const char*>(&base));
-}
-}  // namespace
-
 size_t kernel_call_ops(const Module& m) {
   size_t n = 0;
   for (uint32_t k = 0; k < (uint32_t)m.num_ops(); ++k) {
@@ -171,65 +160,6 @@ size_t kernel_call_ops(const Module& m) {
     n += op.kind == OpKind::CallKernel || op.kind == OpKind::Rng;
   }
   return n;
-}
-
-stanli_jit_frame_offsets make_frame_offsets() {
-  stanli_jit_frame_offsets o{};
-  const IrFrame f;
-  const KernelCtx c;
-  o.frame_size = (uint32_t)sizeof(IrFrame);
-  o.vals = byte_offset(f, f.vals);
-  o.n_vals = byte_offset(f, f.n_vals);
-  o.adj = byte_offset(f, f.adj);
-  o.n_adj = byte_offset(f, f.n_adj);
-  o.data = byte_offset(f, f.data);
-  o.pool = byte_offset(f, f.pool);
-  o.tape_f64 = byte_offset(f, f.tape.f64);
-  o.tape_f64_top = byte_offset(f, f.tape.f64_top);
-  o.tape_f64_cap = byte_offset(f, f.tape.f64_cap);
-  o.tape_f64_cursor = byte_offset(f, f.tape.f64_cursor);
-  o.tape_bits = byte_offset(f, f.tape.bits);
-  o.tape_bit_top = byte_offset(f, f.tape.bit_top);
-  o.tape_bit_cap = byte_offset(f, f.tape.bit_cap);
-  o.tape_bit_cursor = byte_offset(f, f.tape.bit_cursor);
-  o.tape_trips = byte_offset(f, f.tape.trips);
-  o.tape_trip_top = byte_offset(f, f.tape.trip_top);
-  o.tape_trip_cap = byte_offset(f, f.tape.trip_cap);
-  o.tape_trip_cursor = byte_offset(f, f.tape.trip_cursor);
-  o.ctxs = byte_offset(f, f.ctxs);
-  o.n_ctxs = byte_offset(f, f.n_ctxs);
-  o.fns = byte_offset(f, f.fns);
-  o.site_fns = byte_offset(f, f.site_fns);
-  o.eval_state = byte_offset(f, f.eval_state);
-  o.lp = byte_offset(f, f.lp);
-  o.lp_adj = byte_offset(f, f.lp_adj);
-  o.mode = byte_offset(f, f.mode);
-  o.reverse_ready = byte_offset(f, f.reverse_ready);
-  o.multi_sweep = byte_offset(f, f.multi_sweep);
-  o.states = byte_offset(f, f.states);
-  o.module = byte_offset(f, f.module);
-  o.ctx_size = (uint32_t)sizeof(KernelCtx);
-  o.ctx_in = byte_offset(c, c.in);
-  o.ctx_n_in = byte_offset(c, c.n_in);
-  o.ctx_out = byte_offset(c, c.out);
-  o.ctx_variant = byte_offset(c, c.variant);
-  o.ctx_scratch = byte_offset(c, c.scratch);
-  o.ctx_idata = byte_offset(c, c.idata);
-  o.ctx_n_idata = byte_offset(c, c.n_idata);
-  o.ctx_udata = byte_offset(c, c.udata);
-  o.ctx_eval_state = byte_offset(c, c.eval_state);
-  o.ctx_state = byte_offset(c, c.state);
-  o.ctx_out2 = byte_offset(c, c.out2);
-  o.ctx_in_adj = byte_offset(c, c.in_adj);
-  o.ctx_out_adj = byte_offset(c, c.out_adj);
-  o.ctx_out_adj_vec = byte_offset(c, c.out_adj_vec);
-  o.ctx_out2_adj = byte_offset(c, c.out2_adj);
-  o.ctx_unit_seed = byte_offset(c, c.unit_seed);
-  o.desc_size = (uint32_t)sizeof(Desc);
-  o.scratch_alignment = (uint32_t)kScratchAlignment;
-  o.ctx_bound = byte_offset(f, f.ctx_bound);
-  o.lp_comp = byte_offset(f, f.lp_comp);
-  return o;
 }
 
 // ---------------------------------------------------------------------------
@@ -6246,8 +6176,6 @@ SiteStorage::SiteStorage(const Module& m) {
   state_ptrs_.assign(m.sites.size(), nullptr);
   for (size_t k = 0; k < m.sites.size(); ++k) {
     const KernelSite& s = m.sites[k];
-    site_fns_.push_back(reinterpret_cast<const void*>(s.forward));
-    site_fns_.push_back(reinterpret_cast<const void*>(s.backward));
     if (s.make_state) {
       states_[k].reset(s.make_state(kernel_shape(s)));
       state_ptrs_[k] = states_[k].get();
@@ -6262,8 +6190,6 @@ void SiteStorage::bind(const Module& m, IrFrame& frame, EvalState& eval) {
   frame.pool = m.pool.data();
   frame.ctxs = ctxs_.data();
   frame.n_ctxs = (int64_t)ctxs_.size();
-  frame.fns = stanli_jit_default_fns();
-  frame.site_fns = site_fns_.data();
   frame.eval_state = &eval;
   frame.states = state_ptrs_.data();
   frame.module = &m;
@@ -6825,17 +6751,6 @@ extern "C" int32_t stanli_ir_call(KernelCtx* ctx, KernelFn fn,
   }
 }
 
-extern "C" int32_t stanli_ir_grow(IrFrame* frame, int32_t which,
-                                  int64_t need) noexcept {
-  try {
-    frame->tape.grow(which, need);
-    return 0;
-  } catch (...) {
-    frame->exception = std::current_exception();
-    return 1;
-  }
-}
-
 namespace {
 
 extern "C" double jit_unary_pullback(uint32_t op, double x, double y,
@@ -6903,10 +6818,6 @@ const void* fn_ptr(F* f) {
 #define STANLI_JIT_CHECK_FN(fn, type)                            \
   static_assert(std::is_convertible<decltype(&fn), type>::value, \
                 #fn " does not have the ABI type " #type)
-STANLI_JIT_CHECK_FN(jit_unary_pullback, stanli_jit_unary_pullback_fn);
-STANLI_JIT_CHECK_FN(jit_binary_pullback, stanli_jit_binary_pullback_fn);
-STANLI_JIT_CHECK_FN(jit_bulk_copy, stanli_jit_bulk_copy_fn);
-STANLI_JIT_CHECK_FN(jit_bulk_add_adj, stanli_jit_bulk_add_adj_fn);
 #define STANLI_JIT_CHECK_BLOCK_FN(ENUM_SUFFIX, WRAPPER, C_FN, ARITY, ABI_TY) \
   STANLI_JIT_CHECK_FN(WRAPPER, ABI_TY);
 STANLI_BLOCK_CALLOUTS(STANLI_JIT_CHECK_BLOCK_FN)
@@ -6919,10 +6830,7 @@ static_assert(offsetof(IrFrame, states) % alignof(void*) == 0 &&
               "generated code loads these pointers aligned");
 
 // compile_block_prog reads the block callouts (and their slopes) from this
-// table for the lane loops that the interpreter and the JIT share. The
-// scalar callouts before them in stanli_jit_fn_id served the deleted
-// Cranelift backend; veclift calls its helpers (jit_helpers.cpp)
-// directly, so their slots are null.
+// table for the lane loops that the interpreter and the JIT share.
 extern "C" const void* const* stanli_jit_default_fns() noexcept {
   static const std::array<const void*, STANLI_JIT_FN_COUNT> table = [] {
     std::array<const void*, STANLI_JIT_FN_COUNT> t{};

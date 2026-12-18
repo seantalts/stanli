@@ -2271,9 +2271,9 @@ void test_filled_values() {
 }
 
 // ---------------------------------------------------------------------------
-// 12. Cleanup passes and the frame offsets.
+// 12. Cleanup passes.
 
-void test_cleanup_and_frame_offsets() {
+void test_cleanup_passes() {
   Module m;
   Builder b(m);
   const uint32_t fn = b.begin_function(FunctionRole::LogProb);
@@ -2313,23 +2313,6 @@ void test_cleanup_and_frame_offsets() {
   r.backward(g);
   expect_eq("cleanup gradient", g[0], 0.5);
   expect_true("printed", printed == "theta = 2\n");
-
-  const stanli_jit_frame_offsets off = make_frame_offsets();
-  // The offsets address the real fields.
-  IrFrame f;
-  f.lp = 12.5;
-  f.tape.f64_top = 77;
-  f.multi_sweep = true;
-  const char* base = reinterpret_cast<const char*>(&f);
-  double lp;
-  int64_t top;
-  std::memcpy(&lp, base + off.lp, sizeof lp);
-  std::memcpy(&top, base + off.tape_f64_top, sizeof top);
-  expect_true("frame offsets address fields",
-              lp == 12.5 && top == 77 && base[off.multi_sweep] == 1 &&
-                  off.frame_size == sizeof(IrFrame) &&
-                  off.ctx_size == sizeof(KernelCtx) &&
-                  off.scratch_alignment == kScratchAlignment);
 }
 
 }  // namespace
@@ -4608,7 +4591,6 @@ void test_block_simd_parity() {
     fi.adj = adj_i.data();
     fi.n_adj = fn.n_adj;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true(tag + " interp rc == 0", interpret(m, fn_idx, fi) == 0);
     expect_true(tag + " interp adj == -0.0", same_bits(adj_i[0], -0.0));
     expect_true(tag + " interp comp == -0.0", same_bits(adj_i[1], -0.0));
@@ -4628,7 +4610,6 @@ void test_block_simd_parity() {
       fj.adj = adj_j.data();
       fj.n_adj = fn.n_adj;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true(tag + " JIT rc == 0", code->run(m, fn_idx, fj) == 0);
       expect_true(tag + " JIT adj == -0.0", same_bits(adj_j[0], -0.0));
       expect_true(tag + " JIT comp == -0.0", same_bits(adj_j[1], -0.0));
@@ -4668,7 +4649,6 @@ void test_block_simd_parity() {
     fi.adj = adj_i.data();
     fi.n_adj = fn.n_adj;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true("outer_overwrite interp rc == 0",
                 interpret(m, fn_idx, fi) == 0);
     expect_true("outer_overwrite interp adj == 1", adj_i[0] == 1.0);
@@ -4688,7 +4668,6 @@ void test_block_simd_parity() {
       fj.adj = adj_j.data();
       fj.n_adj = fn.n_adj;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true("outer_overwrite JIT rc == 0", code->run(m, fn_idx, fj) == 0);
       expect_true("outer_overwrite JIT adj == 1", adj_j[0] == 1.0);
     }
@@ -4739,7 +4718,6 @@ void test_block_simd_parity() {
     fi.adj = adj_i.data();
     fi.n_adj = fn.n_adj;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true("local_alias interp rc == 0", interpret(m, fn_idx, fi) == 0);
     expect_true("local_alias interp lp == 192", fi.lp == 192.0);
 
@@ -4758,7 +4736,6 @@ void test_block_simd_parity() {
       fj.adj = adj_j.data();
       fj.n_adj = fn.n_adj;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true("local_alias JIT rc == 0", code->run(m, fn_idx, fj) == 0);
       expect_true("local_alias JIT lp == 192", fj.lp == 192.0);
     }
@@ -4809,7 +4786,6 @@ void test_block_simd_parity() {
     fi.adj = adj_i.data();
     fi.n_adj = fn.n_adj;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true("multi_elem_local_overlap interp rc == 0",
                 interpret(m, fn_idx, fi) == 0);
     expect_true("multi_elem_local_overlap interp lp == 64", fi.lp == 64.0);
@@ -4832,7 +4808,6 @@ void test_block_simd_parity() {
       fj.adj = adj_j.data();
       fj.n_adj = fn.n_adj;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true("multi_elem_local_overlap JIT rc == 0",
                   code->run(m, fn_idx, fj) == 0);
       expect_true("multi_elem_local_overlap JIT lp == 64", fj.lp == 64.0);
@@ -5509,7 +5484,6 @@ void test_chunk_reduce_64() {
         fi.adj = adj_i.data();
         fi.n_adj = fn.n_adj;
         fi.pool = m.pool.data();
-        fi.fns = stanli_jit_default_fns();
         expect_true(tag + " interp rc == 0", interpret(m, fn_idx, fi) == 0);
 
         if (jit_available()) {
@@ -5527,7 +5501,6 @@ void test_chunk_reduce_64() {
           fj.adj = adj_j.data();
           fj.n_adj = fn.n_adj;
           fj.pool = m.pool.data();
-          fj.fns = stanli_jit_default_fns();
           expect_true(tag + " JIT rc == 0", code->run(m, fn_idx, fj) == 0);
           expect_true(tag + " lp bits", same_bits(fi.lp, fj.lp));
           expect_true(tag + " lp_comp bits", same_bits(fi.lp_comp, fj.lp_comp));
@@ -5594,7 +5567,6 @@ void test_chunk_reduce_64() {
         fi.adj = adj_i.data();
         fi.n_adj = fn.n_adj;
         fi.pool = m.pool.data();
-        fi.fns = stanli_jit_default_fns();
         expect_true(tag + " interp rc == 0", interpret(m, fn_idx, fi) == 0);
         if (all_false) {
           expect_true(tag + " interp adj == -0.0", same_bits(adj_i[0], -0.0));
@@ -5615,7 +5587,6 @@ void test_chunk_reduce_64() {
           fj.adj = adj_j.data();
           fj.n_adj = fn.n_adj;
           fj.pool = m.pool.data();
-          fj.fns = stanli_jit_default_fns();
           expect_true(tag + " JIT rc == 0", code->run(m, fn_idx, fj) == 0);
           expect_true(tag + " adj[0] bits", same_bits(adj_i[0], adj_j[0]));
           expect_true(tag + " adj[1] bits", same_bits(adj_i[1], adj_j[1]));
@@ -5697,7 +5668,6 @@ void test_chunk_reduce_64() {
     fi.adj = adj_i.data();
     fi.n_adj = fn.n_adj;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true(tag + " interp throws (rc != 0)",
                 interpret(m, fn_idx, fi) != 0);
     expect_true(tag + " interp exception set", (bool)fi.exception);
@@ -5724,7 +5694,6 @@ void test_chunk_reduce_64() {
       fj.adj = adj_j.data();
       fj.n_adj = fn.n_adj;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true(tag + " JIT throws (rc != 0)", code->run(m, fn_idx, fj) != 0);
       expect_true(tag + " JIT exception set", (bool)fj.exception);
       expect_true(tag + " lp bits", same_bits(fi.lp, fj.lp));
@@ -5782,7 +5751,6 @@ void test_chunk_reduce_64() {
     fi.n_vals = m.n_vals;
     fi.lp = 1e6;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true("chunk64_accuracy interp rc == 0",
                 interpret(m, fn_idx, fi) == 0);
     const double u = std::numeric_limits<double>::epsilon() * 0.5;
@@ -5804,7 +5772,6 @@ void test_chunk_reduce_64() {
       fj.n_vals = m.n_vals;
       fj.lp = 1e6;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true("chunk64_accuracy JIT rc == 0",
                   code->run(m, fn_idx, fj) == 0);
       expect_true("chunk64_accuracy interp == JIT bits",
@@ -5919,7 +5886,6 @@ void test_chunk_reduce_64() {
           fr.n_adj = m.functions[fn_id].n_adj;
           fr.lp_adj = 1.0;
           fr.pool = m.pool.data();
-          fr.fns = stanli_jit_default_fns();
           expect_true(tag + " interp rc == 0", interpret(m, fn_id, fr) == 0);
           return fr.lp;
         };
@@ -5951,7 +5917,6 @@ void test_chunk_reduce_64() {
             fr.n_adj = m.functions[fn_id].n_adj;
             fr.lp_adj = 1.0;
             fr.pool = m.pool.data();
-            fr.fns = stanli_jit_default_fns();
             expect_true(tag + " JIT rc == 0", code->run(m, fn_id, fr) == 0);
             return fr.lp;
           };
@@ -6028,7 +5993,6 @@ void test_chunk_reduce_64() {
     fi.n_adj = fb.n_adj;
     fi.lp_adj = 1.0;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true("mf2_non_chunk_repeated_fma interp rc == 0",
                 interpret(m, fb_fn, fi) == 0);
     // Expected gradient: sum_{i=1}^{256} 1/(i+1) + 256 ≈ 261.1282360134008.
@@ -6051,7 +6015,6 @@ void test_chunk_reduce_64() {
       fj.n_adj = fb.n_adj;
       fj.lp_adj = 1.0;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true(tag + " JIT rc == 0", code->run(m, fb_fn, fj) == 0);
       expect_true(tag + " grad bits match interp",
                   same_bits(ai[(size_t)toff], aj[(size_t)toff]));
@@ -6115,7 +6078,6 @@ void test_chunk_reduce_64() {
       fi.adj = adj_i.data();
       fi.n_adj = fn.n_adj;
       fi.pool = m.pool.data();
-      fi.fns = stanli_jit_default_fns();
       expect_true(tag + " interp rc == 0", interpret(m, fn_idx, fi) == 0);
       if (jit_available() || comp) {
         expect_true(tag + " interp grad == N",
@@ -6137,7 +6099,6 @@ void test_chunk_reduce_64() {
         fj.adj = adj_j.data();
         fj.n_adj = fn.n_adj;
         fj.pool = m.pool.data();
-        fj.fns = stanli_jit_default_fns();
         expect_true(tag + " JIT rc == 0", code->run(m, fn_idx, fj) == 0);
         expect_true(tag + " adj[0] bits", same_bits(adj_i[0], adj_j[0]));
         expect_true(tag + " adj[1] bits", same_bits(adj_i[1], adj_j[1]));
@@ -6196,7 +6157,6 @@ void test_chunk_reduce_64() {
       fi.adj = adj_i.data();
       fi.n_adj = fn.n_adj;
       fi.pool = m.pool.data();
-      fi.fns = stanli_jit_default_fns();
       expect_true(tag + " interp rc == 0", interpret(m, fn_idx, fi) == 0);
       if (all_false)
         expect_true(tag + " interp dst_s == -0.0", same_bits(adj_i[1], -0.0));
@@ -6216,7 +6176,6 @@ void test_chunk_reduce_64() {
         fj.adj = adj_j.data();
         fj.n_adj = fn.n_adj;
         fj.pool = m.pool.data();
-        fj.fns = stanli_jit_default_fns();
         expect_true(tag + " JIT rc == 0", code->run(m, fn_idx, fj) == 0);
         expect_true(tag + " dst_w bits", same_bits(adj_i[0], adj_j[0]));
         expect_true(tag + " dst_s bits", same_bits(adj_i[1], adj_j[1]));
@@ -6284,7 +6243,6 @@ void test_chunk_reduce_64() {
     fi.adj = adj_i.data();
     fi.n_adj = fn.n_adj;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true(tag + " interp throws (rc != 0)",
                 interpret(m, fn_idx, fi) != 0);
     expect_true(tag + " interp exception set", (bool)fi.exception);
@@ -6312,7 +6270,6 @@ void test_chunk_reduce_64() {
       fj.adj = adj_j.data();
       fj.n_adj = fn.n_adj;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true(tag + " JIT throws (rc != 0)", code->run(m, fn_idx, fj) != 0);
       expect_true(tag + " JIT exception set", (bool)fj.exception);
       expect_true(tag + " lp bits", same_bits(fi.lp, fj.lp));
@@ -6392,7 +6349,6 @@ void test_chunk_reduce_64() {
       fi.adj = adj_i.data();
       fi.n_adj = fn.n_adj;
       fi.pool = m.pool.data();
-      fi.fns = stanli_jit_default_fns();
       const int32_t rc_i = interpret(m, fn_idx, fi);
       expect_true(tag + " interp rc matches expected",
                   mode == 2 ? rc_i != 0 : rc_i == 0);
@@ -6412,7 +6368,6 @@ void test_chunk_reduce_64() {
         fj.adj = adj_j.data();
         fj.n_adj = fn.n_adj;
         fj.pool = m.pool.data();
-        fj.fns = stanli_jit_default_fns();
         const int32_t rc_j = code->run(m, fn_idx, fj);
         expect_true(tag + " JIT rc == Interp rc", (rc_j != 0) == (rc_i != 0));
         expect_true(tag + " lp bits", same_bits(fi.lp, fj.lp));
@@ -6471,7 +6426,6 @@ void test_chunk_reduce_64() {
     fi.adj = adj_i.data();
     fi.n_adj = fn.n_adj;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true("sf_non_chunk_select_route_mask interp rc == 0",
                 interpret(m, fn_idx, fi) == 0);
     expect_true("sf_non_chunk_select_route_mask interp dst == +Inf",
@@ -6494,7 +6448,6 @@ void test_chunk_reduce_64() {
       fj.adj = aj.data();
       fj.n_adj = fn.n_adj;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true(tag + " JIT rc == 0", code->run(m, fn_idx, fj) == 0);
       expect_true(tag + " dst bits", same_bits(adj_i[0], aj[0]));
       expect_true(tag + " comp bits (-0.0 preserved)",
@@ -6551,7 +6504,6 @@ void test_chunk_reduce_64() {
     fi.adj = adj_i.data();
     fi.n_adj = fn.n_adj;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true(tag + " interp rc == 0", interpret(m, fn_idx, fi) == 0);
 
     if (jit_available()) {
@@ -6569,7 +6521,6 @@ void test_chunk_reduce_64() {
       fj.adj = adj_j.data();
       fj.n_adj = fn.n_adj;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true(tag + " JIT rc == 0", code->run(m, fn_idx, fj) == 0);
       expect_true(tag + " adj[0] bits", same_bits(adj_i[0], adj_j[0]));
       expect_true(tag + " adj[1] bits", same_bits(adj_i[1], adj_j[1]));
@@ -6615,7 +6566,6 @@ void test_chunk_reduce_64() {
       fi.vals = vals_i.data();
       fi.n_vals = m.n_vals;
       fi.pool = m.pool.data();
-      fi.fns = stanli_jit_default_fns();
       expect_true(tag + " interp rc == 0", interpret(m, fn_idx, fi) == 0);
       if (jit_available()) {
         JitPolicy pol;
@@ -6629,7 +6579,6 @@ void test_chunk_reduce_64() {
         fj.vals = vals_j.data();
         fj.n_vals = m.n_vals;
         fj.pool = m.pool.data();
-        fj.fns = stanli_jit_default_fns();
         expect_true(tag + " JIT rc == 0", code->run(m, fn_idx, fj) == 0);
         if (kind == 2) {
           expect_true(tag + " -Inf bits", same_bits(fi.lp, fj.lp));
@@ -6691,7 +6640,6 @@ void test_chunk_reduce_64() {
     fi.adj = adj_i.data();
     fi.n_adj = 1;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true("sf_reverse_block interp rc == 0",
                 interpret(m, fn_idx, fi) == 0);
     // Descending order pops 1e16, then 1.0 (absorbed into 1e16), then -1e16 ->
@@ -6713,7 +6661,6 @@ void test_chunk_reduce_64() {
       fj.adj = adj_j.data();
       fj.n_adj = 1;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true("sf_reverse_block JIT rc == 0",
                   code->run(m, fn_idx, fj) == 0);
       expect_true("sf_reverse_block adj bits", same_bits(adj_i[0], adj_j[0]));
@@ -6820,7 +6767,6 @@ void test_chunk_reduce_64() {
         fr.n_adj = m.functions[fn_id].n_adj;
         fr.lp_adj = 1.0;
         fr.pool = m.pool.data();
-        fr.fns = stanli_jit_default_fns();
         expect_true(tag + " interp rc == 0", interpret(m, fn_id, fr) == 0);
         if (fn_id == fb_fn) out_grad = a[(size_t)toff];
         return fr.lp;
@@ -6851,7 +6797,6 @@ void test_chunk_reduce_64() {
           fr.n_adj = m.functions[fn_id].n_adj;
           fr.lp_adj = 1.0;
           fr.pool = m.pool.data();
-          fr.fns = stanli_jit_default_fns();
           expect_true(tag + " JIT rc == 0", code->run(m, fn_id, fr) == 0);
           if (fn_id == fb_fn) out_grad = a[(size_t)toff];
           return fr.lp;
@@ -8890,7 +8835,6 @@ void test_block_plan_parity_and_regressions() {
     fi.vals = vals.data();
     fi.n_vals = m.n_vals;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     const uint64_t runs_before = interp_block_runs();
     expect_true("p0_1_if_cond interp rc == 0", interpret(m, fn_idx, fi) == 0);
     expect_true("p0_1_if_cond blocks ran", interp_block_runs() > runs_before);
@@ -8921,7 +8865,6 @@ void test_block_plan_parity_and_regressions() {
       fj.vals = vals_j.data();
       fj.n_vals = m.n_vals;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true("p0_1_if_cond JIT rc == 0", code->run(m, fn_idx, fj) == 0);
       expect_true("p0_1_if_cond interp vs JIT bits", same_bits(fi.lp, fj.lp));
     }
@@ -8965,7 +8908,6 @@ void test_block_plan_parity_and_regressions() {
     fi.vals = vals.data();
     fi.n_vals = m.n_vals;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     const uint64_t runs_before = interp_block_runs();
     expect_true("p1_2_nonfinite_flush interp rc == 0",
                 interpret(m, fn_idx, fi) == 0);
@@ -8988,7 +8930,6 @@ void test_block_plan_parity_and_regressions() {
       fj.vals = vals_j.data();
       fj.n_vals = m.n_vals;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true("p1_2_nonfinite_flush JIT rc == 0",
                   code->run(m, fn_idx, fj) == 0);
       expect_true("p1_2_nonfinite_flush interp vs JIT bits",
@@ -9026,7 +8967,6 @@ void test_block_plan_parity_and_regressions() {
     fi.vals = vals.data();
     fi.n_vals = m.n_vals;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     const uint64_t runs_before = interp_block_runs();
     expect_true("p1_3_inv_callout interp rc == 0",
                 interpret(m, fn_idx, fi) == 0);
@@ -9044,7 +8984,6 @@ void test_block_plan_parity_and_regressions() {
       fj.vals = vals_j.data();
       fj.n_vals = m.n_vals;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true("p1_3_inv_callout JIT rc == 0",
                   code->run(m, fn_idx, fj) == 0);
       expect_true("p1_3_inv_callout interp vs JIT bits",
@@ -9087,7 +9026,6 @@ void test_block_plan_parity_and_regressions() {
     fi.vals = vals.data();
     fi.n_vals = m.n_vals;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     const uint64_t runs_before = interp_block_runs();
     expect_true("p1_5_planned_fail interp fails",
                 interpret(m, fn_idx, fi) != 0);
@@ -9105,7 +9043,6 @@ void test_block_plan_parity_and_regressions() {
       fj.vals = vals_j.data();
       fj.n_vals = m.n_vals;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true("p1_5_planned_fail JIT fails", code->run(m, fn_idx, fj) != 0);
       expect_true("p1_5_planned_fail lp bits match", same_bits(fi.lp, fj.lp));
       auto exc_msg = [](std::exception_ptr ep) -> std::string {
@@ -9608,7 +9545,7 @@ int main() {
       {"ragged_fold_cost", test_ragged_fold_cost},
       {"int_guards", test_int_guards},
       {"filled_values", test_filled_values},
-      {"cleanup_and_frame_offsets", test_cleanup_and_frame_offsets},
+      {"cleanup_passes", test_cleanup_passes},
       {"while_version_coalescing", test_while_version_coalescing},
       {"release_defs_moving_ops", test_release_defs_moving_ops},
       {"kernel_shape_bounds", test_kernel_shape_bounds},

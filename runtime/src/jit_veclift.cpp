@@ -164,7 +164,7 @@ mj::Target pick_target() {
 // the cells that the backward can touch, rewind the tape, seed the
 // element's cell with 1, run the backward at `bwd` and write the row.
 bool build_jacobian(const JacPlan& plan, const mj::Target& target,
-                    const stanli_jit_frame_offsets& o, const void* fwd,
+                    const void* fwd,
                     const void* bwd, mj::Code& out, std::string* err) {
   mj::Function fn;
   mj::Builder b(fn, target.f64_lanes(),
@@ -199,19 +199,20 @@ bool build_jacobian(const JacPlan& plan, const mj::Target& target,
   const auto at = [&](Value p, int64_t bytes) {
     return bytes == 0 ? p : b.add(p, b.ci64(bytes));
   };
-  const Value vals = b.load(Type::I64, frame, (int32_t)o.vals);
-  const Value adj = b.load(Type::I64, frame, (int32_t)o.adj);
+  const Value vals = b.load(Type::I64, frame, fo::vals);
+  const Value adj = b.load(Type::I64, frame, fo::adj);
   const Value inputs = b.load(Type::I64, io, 0);
   for (size_t p = 0; p < plan.params.size(); ++p) {
     const Value src = b.load(Type::I64, inputs, (int32_t)(8 * p));
     fill(at(vals, 8 * plan.params[p].off), &src, plan.params[p].len);
   }
-  for (uint32_t f : {o.tape_f64_top, o.tape_f64_cursor, o.tape_bit_top,
-                     o.tape_bit_cursor, o.tape_trip_top, o.tape_trip_cursor})
-    b.store(b.ci64(0), frame, (int32_t)f);
-  b.store(b.cf64(0.0), frame, (int32_t)o.lp);
-  b.store(b.cf64(0.0), frame, (int32_t)o.lp_adj);
-  b.store(b.ci32(0), frame, (int32_t)o.mode);
+  for (int32_t f : {fo::tape_f64_top, fo::tape_f64_cursor, fo::tape_bit_top,
+                    fo::tape_bit_cursor, fo::tape_trip_top,
+                    fo::tape_trip_cursor})
+    b.store(b.ci64(0), frame, f);
+  b.store(b.cf64(0.0), frame, fo::lp);
+  b.store(b.cf64(0.0), frame, fo::lp_adj);
+  b.store(b.ci32(0), frame, fo::mode);
   call(fwd);
   // The forward's results.
   const Value results = b.load(Type::I64, io, 8);
@@ -245,11 +246,11 @@ bool build_jacobian(const JacPlan& plan, const mj::Target& target,
     // A sweep from zero in every cell that it can touch.
     for (const AdjRange& z : plan.zero)
       fill(at(adj, 8 * z.begin), nullptr, z.end - z.begin);
-    for (const auto& tc : {std::make_pair(o.tape_f64_top, o.tape_f64_cursor),
-                           std::make_pair(o.tape_bit_top, o.tape_bit_cursor),
-                           std::make_pair(o.tape_trip_top, o.tape_trip_cursor)})
-      b.store(b.load(Type::I64, frame, (int32_t)tc.first), frame,
-              (int32_t)tc.second);
+    for (const auto& tc :
+         {std::make_pair(fo::tape_f64_top, fo::tape_f64_cursor),
+          std::make_pair(fo::tape_bit_top, fo::tape_bit_cursor),
+          std::make_pair(fo::tape_trip_top, fo::tape_trip_cursor)})
+      b.store(b.load(Type::I64, frame, tc.first), frame, tc.second);
     if (r.cell >= 0)
       b.store(b.cf64(1.0), at(b.add(adj, b.shl(k, b.ci64(3))), 8 * r.cell), 0);
     call(bwd);
@@ -332,7 +333,7 @@ const ExecMem* Code::current() const noexcept {
     // Without a Jacobian entry the runner computes Jacobians itself.
     mj::Code jc;
     if (jac && fresh->fn[0].mem && fresh->fn[1].mem &&
-        build_jacobian(*jac, target, make_frame_offsets(), fresh->fn[0].mem,
+        build_jacobian(*jac, target, fresh->fn[0].mem,
                        fresh->fn[1].mem, jc, &err))
       mj::install(jc, fresh->jac, &err);
     installs.push_back(std::move(fresh));
@@ -405,7 +406,6 @@ Compiled compile(const Module& m,
       code->source[y.v] = (int32_t)oi;
     }
     code->skip = skip;
-    const stanli_jit_frame_offsets fo = make_frame_offsets();
     std::string kinds;
     c.stats.target =
         std::string(target.name()) + "/W" + std::to_string(target.f64_lanes());
@@ -430,7 +430,7 @@ Compiled compile(const Module& m,
     for (int e = 0; e < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++e) {
       if (want[e] == kNone) continue;
       const auto tb = std::chrono::steady_clock::now();
-      Emitter em(m, want[e], *code, c.stats, skip, fo, target);
+      Emitter em(m, want[e], *code, c.stats, skip, target);
       mj::Function fn;
       const bool built = em.build(fn);
       const double build_us = std::chrono::duration<double, std::micro>(
@@ -552,15 +552,13 @@ int32_t run(const Code& code, int entry, IrFrame& frame) noexcept {
 // ===========================================================================
 
 Emitter::Emitter(const Module& m, uint32_t fn_idx, Code& code, Stats& st,
-                 const std::vector<uint8_t>& skip,
-                 const stanli_jit_frame_offsets& fo, const mj::Target& target)
+                 const std::vector<uint8_t>& skip, const mj::Target& target)
     : m_(m),
       fn_(m.functions[fn_idx]),
       fn_idx_(fn_idx),
       code_(code),
       st_(st),
       skip_(skip),
-      fo_(fo),
       target_(target),
       W_(target.f64_lanes()) {
   // Developer switches (STANLI_DEBUG_SWITCHES builds only).
@@ -855,8 +853,8 @@ bool Emitter::build(mj::Function& out) {
   build_defer();
   remaining_ = defer_.readers;
   F_ = b().arg(0);
-  V_ = load_ptr(F_, (int32_t)fo_.vals, kFramePtrTag);
-  A_ = load_ptr(F_, (int32_t)fo_.adj, kFramePtrTag);
+  V_ = load_ptr(F_, fo::vals, kFramePtrTag);
+  A_ = load_ptr(F_, fo::adj, kFramePtrTag);
   // A failure returns 1 (fail_if, fail_now), and the caller zeroes
   // lp_comp, as run_vm_function does. What else the environment holds is
   // not stored: a failed call leaves vals as the interpreter would not, and
@@ -864,7 +862,7 @@ bool Emitter::build(mj::Function& out) {
   // The function's own target compensation (kCompensated TargetAdds) starts
   // at zero and is added to lp when it returns; lp_comp then gets back its
   // caller's value.
-  outer_comp_ = b().load(Type::F64, F_, (int32_t)fo_.lp_comp, kFrameTag);
+  outer_comp_ = b().load(Type::F64, F_, fo::lp_comp, kFrameTag);
   putk(kKeyLpComp, cf(0.0));
   emit_fill_ctxs();
   OpId y;
@@ -886,15 +884,15 @@ bool Emitter::build(mj::Function& out) {
 int32_t Emitter::key_disp(int64_t key) const {
   switch (key) {
     case kKeyLp:
-      return (int32_t)fo_.lp;
+      return fo::lp;
     case kKeyLpComp:
-      return (int32_t)fo_.lp_comp;
+      return fo::lp_comp;
     case kKeyTapeTop:
-      return (int32_t)fo_.tape_f64_top;
+      return fo::tape_f64_top;
     case kKeyTapeCur:
-      return (int32_t)fo_.tape_f64_cursor;
+      return fo::tape_f64_cursor;
     case kKeyTapeBase:
-      return (int32_t)fo_.tape_f64;
+      return fo::tape_f64;
     default:
       return (int32_t)(key * 8);
   }
@@ -1604,11 +1602,11 @@ void Emitter::push_bit_or_trip(int32_t top_at, int32_t cap_at,
 
 void Emitter::push_tape_bit(ValueId v) {
   push_bit_or_trip(
-      (int32_t)fo_.tape_bit_top, (int32_t)fo_.tape_bit_cap,
+      fo::tape_bit_top, fo::tape_bit_cap,
       [&](Value top) {
         // Bit top & 63 of word top >> 6 becomes v != 0.0 (NaN sets it).
         // Storage is reused across gradients, so a 0 must clear the bit.
-        const Value words = load_ptr(F_, (int32_t)fo_.tape_bits, kFrameTag);
+        const Value words = load_ptr(F_, fo::tape_bits, kFrameTag);
         const Value at = b().lshr(top, ci(6));
         const Value sh = b().band(top, ci(63));
         const Value w = b().load_idx(Type::I64, words, at, 3);
@@ -1623,10 +1621,10 @@ void Emitter::push_tape_bit(ValueId v) {
 }
 
 void Emitter::push_tape_trip(Value trip) {
-  push_bit_or_trip((int32_t)fo_.tape_trip_top, (int32_t)fo_.tape_trip_cap,
+  push_bit_or_trip(fo::tape_trip_top, fo::tape_trip_cap,
                    [&](Value top) {
                      const Value trips =
-                         load_ptr(F_, (int32_t)fo_.tape_trips, kFrameTag);
+                         load_ptr(F_, fo::tape_trips, kFrameTag);
                      b().store_idx(trip, trips, top, 3);
                    },
                    [&] {

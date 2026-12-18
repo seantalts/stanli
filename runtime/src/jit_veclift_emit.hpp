@@ -28,6 +28,7 @@
 #include <veclift/target.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -43,6 +44,33 @@ namespace cppjit {
 namespace mj = ::veclift;
 
 const char* kind_name(OpKind k);
+
+// Byte offsets of the IrFrame fields that generated code reads or writes.
+namespace fo {
+constexpr int32_t tape(size_t field) {
+  return (int32_t)(offsetof(IrFrame, tape) + field);
+}
+constexpr int32_t vals = (int32_t)offsetof(IrFrame, vals);
+constexpr int32_t adj = (int32_t)offsetof(IrFrame, adj);
+constexpr int32_t ctxs = (int32_t)offsetof(IrFrame, ctxs);
+constexpr int32_t lp = (int32_t)offsetof(IrFrame, lp);
+constexpr int32_t lp_adj = (int32_t)offsetof(IrFrame, lp_adj);
+constexpr int32_t lp_comp = (int32_t)offsetof(IrFrame, lp_comp);
+constexpr int32_t mode = (int32_t)offsetof(IrFrame, mode);
+constexpr int32_t ctx_bound = (int32_t)offsetof(IrFrame, ctx_bound);
+constexpr int32_t tape_f64 = tape(offsetof(TapeArena, f64));
+constexpr int32_t tape_f64_top = tape(offsetof(TapeArena, f64_top));
+constexpr int32_t tape_f64_cap = tape(offsetof(TapeArena, f64_cap));
+constexpr int32_t tape_f64_cursor = tape(offsetof(TapeArena, f64_cursor));
+constexpr int32_t tape_bits = tape(offsetof(TapeArena, bits));
+constexpr int32_t tape_bit_top = tape(offsetof(TapeArena, bit_top));
+constexpr int32_t tape_bit_cap = tape(offsetof(TapeArena, bit_cap));
+constexpr int32_t tape_bit_cursor = tape(offsetof(TapeArena, bit_cursor));
+constexpr int32_t tape_trips = tape(offsetof(TapeArena, trips));
+constexpr int32_t tape_trip_top = tape(offsetof(TapeArena, trip_top));
+constexpr int32_t tape_trip_cap = tape(offsetof(TapeArena, trip_cap));
+constexpr int32_t tape_trip_cursor = tape(offsetof(TapeArena, trip_cursor));
+}  // namespace fo
 
 // Environment keys below zero name frame fields instead of vals slots.
 constexpr int64_t kKeyLp = -1;        // IrFrame::lp (f64)
@@ -213,8 +241,7 @@ class Emitter {
 
  public:
   Emitter(const Module& m, uint32_t fn_idx, Code& code, Stats& st,
-          const std::vector<uint8_t>& skip, const stanli_jit_frame_offsets& fo,
-          const mj::Target& target);
+          const std::vector<uint8_t>& skip, const mj::Target& target);
 
   // Builds the function into `out`; false with err_ set when the module
   // has something that the emitter cannot express (the caller then keeps
@@ -231,7 +258,6 @@ class Emitter {
   Code& code_;
   Stats& st_;
   const std::vector<uint8_t>& skip_;
-  stanli_jit_frame_offsets fo_;
   mj::Target target_;
   int W_;  // f64 lanes per vector
   FnConsts fn_consts_;

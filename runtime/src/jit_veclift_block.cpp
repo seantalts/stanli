@@ -1039,9 +1039,9 @@ struct BlockGen {
     std::vector<Value> init;
     if (!plan.target_adds.empty()) {
       init.push_back(
-          b().load(Type::F64, e.F_, (int32_t)e.fo_.lp, Emitter::kFrameTag));
+          b().load(Type::F64, e.F_, fo::lp, Emitter::kFrameTag));
       if (any_comp_target())
-        init.push_back(b().load(Type::F64, e.F_, (int32_t)e.fo_.lp_comp,
+        init.push_back(b().load(Type::F64, e.F_, fo::lp_comp,
                                 Emitter::kFrameTag));
     }
     for (int64_t off : carried_offs)
@@ -1051,9 +1051,9 @@ struct BlockGen {
   void commit_store(const std::vector<Value>& c) {
     size_t q = 0;
     if (!plan.target_adds.empty()) {
-      b().store(c[q++], e.F_, (int32_t)e.fo_.lp, Emitter::kFrameTag);
+      b().store(c[q++], e.F_, fo::lp, Emitter::kFrameTag);
       if (any_comp_target())
-        b().store(c[q++], e.F_, (int32_t)e.fo_.lp_comp, Emitter::kFrameTag);
+        b().store(c[q++], e.F_, fo::lp_comp, Emitter::kFrameTag);
     }
     for (int64_t off : carried_offs)
       b().store(c[q++], e.A_, (int32_t)off, adj_word(off));
@@ -1174,7 +1174,7 @@ struct BlockGen {
   // one by one: commit_lanes, or a branch to `lanes` when it is valid.
   template <class Red>
   void commit_chunk(Value n, Red red, mj::Block lanes = mj::Block{}) {
-    const int32_t lp_d = (int32_t)e.fo_.lp, lpc_d = (int32_t)e.fo_.lp_comp;
+    const int32_t lp_d = fo::lp, lpc_d = fo::lp_comp;
     Value ok = e.ci32(1);
     Value tlp = b().load(Type::F64, e.F_, lp_d, Emitter::kFrameTag);
     Value tlpc = b().load(Type::F64, e.F_, lpc_d, Emitter::kFrameTag);
@@ -1916,7 +1916,7 @@ struct BlockGen {
       e.fail_if(b().cmp(Cond::Eq, bank, ci(0)));
     }
     lp_adj =
-        b().load(Type::F64, e.F_, (int32_t)e.fo_.lp_adj, Emitter::kFramePtrTag);
+        b().load(Type::F64, e.F_, fo::lp_adj, Emitter::kFramePtrTag);
     {
       Value v = vsplat(0.0);
       for (int j = 1; j < W; ++j) v = b().insert(v, cf((double)j), j);
