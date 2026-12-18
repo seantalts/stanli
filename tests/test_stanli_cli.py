@@ -17,6 +17,7 @@ import csv
 import io
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
@@ -465,6 +466,14 @@ def check_errors(work):
     fails(m, work / "missing.json", rc=1, says="cannot read")
     fails(m, d, "output", f"file={work / 'no' / 'dir.csv'}", rc=1,
           says="cannot write")
+    fails(m, d, "sample", "num_warmup=5", "num_samples=5",
+          "output", f"file={work / 'clash.csv'}",
+          "--timings-json", work / "clash_config.json",
+          rc=2, says="collides with another output")
+    fails(m, d, "sample", "num_warmup=5", "num_samples=5",
+          "output", f"file={work / 'clash.csv'}",
+          "--timings-json", work / "clash.csv",
+          rc=2, says="collides with another output")
     fails(rc=2, says="no model given")
     print("PASS clear errors for unknown, invalid and missing arguments")
 
@@ -846,12 +855,20 @@ def check_clock_seed(work):
 
 def check_cmdstanpy(work, files):
     """CmdStanPy 2.0's from_csv() loads every method's files."""
+    require = os.environ.get("STANLI_REQUIRE_CMDSTANPY") == "1"
     try:
         import cmdstanpy
     except ImportError:
+        if require:
+            raise AssertionError(
+                "STANLI_REQUIRE_CMDSTANPY=1 but cmdstanpy is not installed")
         print("SKIP CmdStanPy 2.0 from_csv (cmdstanpy is not installed)")
         return
     if int(cmdstanpy.__version__.split(".")[0]) < 2:
+        if require:
+            raise AssertionError(
+                f"STANLI_REQUIRE_CMDSTANPY=1 but cmdstanpy is "
+                f"{cmdstanpy.__version__}")
         print(f"SKIP CmdStanPy 2.0 from_csv (cmdstanpy is "
               f"{cmdstanpy.__version__})")
         return
@@ -868,7 +885,8 @@ def check_cmdstanpy(work, files):
         assert fit.draws().shape == (10, 2, len(SAMPLER + PARAMS)), path
         assert fit.draws(inc_warmup=True).shape[0] == 30, path
         assert fit.stan_variable("mu").shape == (20,), path
-    for name, kind, shape in (("opt.csv", "CmdStanMLE", ()),
+    for name, kind, shape in (("fp.csv", "CmdStanMCMC", (5,)),
+                              ("opt.csv", "CmdStanMLE", ()),
                               ("advi_meanfield.csv", "CmdStanVB", (40,)),
                               ("pathfinder.csv", "CmdStanPathfinder", (50,)),
                               ("laplace_csv.csv", "CmdStanLaplace", (30,))):
@@ -876,8 +894,8 @@ def check_cmdstanpy(work, files):
         assert type(fit).__name__ == kind, (name, type(fit))
         assert fit.stan_variable("mu").shape == shape, name
     print(f"PASS CmdStanPy {cmdstanpy.__version__} from_csv() reads sample "
-          "(a file, a list, a glob, a directory), optimize, variational, "
-          "pathfinder and laplace")
+          "(a file, a list, a glob, a directory), fixed_param, optimize, "
+          "variational, pathfinder and laplace")
 
 
 def check_cmdstanr(work, sample_files):

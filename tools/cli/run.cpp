@@ -118,7 +118,13 @@ std::vector<std::string> planned_outputs(const Invocation& inv, int n_chains) {
     for (int c = 0; c < n_chains; ++c)
       written.push_back(config_json_path(out[(size_t)c]));
   const std::vector<std::string> inputs = input_files(inv);
-  for (const auto& file : written) {
+  for (size_t i = 0; i < written.size(); ++i) {
+    const auto& file = written[i];
+    for (size_t j = 0; j < i; ++j)
+      if (same_file(file, written[j]))
+        throw UsageError("the output file " + file +
+                         " collides with another output of this run (" +
+                         written[j] + ")");
     for (const auto& input : inputs)
       if (same_file(file, input))
         throw UsageError("the output file " + file +
