@@ -414,6 +414,59 @@ void test_pow_one_forwards_active() {
   check_parity("pow(th, 1)", before, p, {{0.7}, {-2.0}, {kNaN}});
 }
 
+// pow(th, 1) at the points that check_parity leaves out (+-0 and +-inf),
+// against an oracle that does not run the IR: the value is th, which C's
+// pow(th, 1) also returns, and the derivative is exactly 1. The term
+// 1 / pow(th, 1) shows the sign of a zero th in the value.
+void test_pow_one_signed_zero_and_inf_oracle() {
+  const Prog before = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId p1 = b.binary(BinaryOp::Pow, th, b.constant(1.0));
+    b.target_add(p1);
+  });
+  const Prog inv_before = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId p1 = b.binary(BinaryOp::Pow, th, b.constant(1.0));
+    b.target_add(b.binary(BinaryOp::Div, b.constant(1.0), p1));
+  });
+  Prog p = before, inv = inv_before;
+  for (Prog* q : {&p, &inv}) {
+    pass_const_fold_and_licm(q->m, q->fn, PassOptions{});
+    pass_dce_and_cleanup(q->m, q->fn);
+  }
+  expect_count("pow(th, 1) oracle: pow forwarded",
+               count(p, OpKind::Binary, BinaryOp::Pow), 0);
+  expect_count("1 / pow(th, 1) oracle: pow forwarded",
+               count(inv, OpKind::Binary, BinaryOp::Pow), 0);
+  for (const bool native : {false, true}) {
+    if (native && !jit_available()) continue;
+    bool ran = false, ran_inv = false;
+    auto c = compile(p, native, &ran);
+    auto ci = compile(inv, native, &ran_inv);
+    const std::string eng = native ? " (native)" : " (interp)";
+    if (native)
+      expect_true("pow(th, 1) oracle runs generated code", ran && ran_inv);
+    for (const double th : {0.0, -0.0, kInf, -kInf}) {
+      const std::string at = "pow(th, 1) oracle th=" + std::to_string(th) +
+                             (std::signbit(th) ? " (neg)" : "") + eng;
+      const double val = std::pow(th, 1.0);
+      expect_true(at + ": C pow(th, 1) has th's bits",
+                  std::memcmp(&val, &th, sizeof th) == 0);
+      const Outcome o = evaluate(*c, {th});
+      expect_true(at + " runs", !o.threw && !o.threw_double);
+      // target starts at 0, so a zero term adds +0.
+      expect_match(at + " lp", o.lp, 0.0 + val, 0.0);
+      expect_match(at + " lp_double", o.lp_double, 0.0 + val, 0.0);
+      expect_match(at + " grad", o.grad.at(0), 1.0, 0.0);
+      const Outcome oi = evaluate(*ci, {th});
+      expect_true(at + " 1 / pow runs", !oi.threw && !oi.threw_double);
+      expect_match(at + " 1 / pow lp", oi.lp, 0.0 + 1.0 / val, 0.0);
+      expect_match(at + " 1 / pow lp_double", oi.lp_double, 0.0 + 1.0 / val,
+                   0.0);
+    }
+  }
+}
+
 void test_const_fold_scalar_and_vector() {
   // Without data, n stays a run-time value.
   Prog before = const_fold_program();
@@ -17878,6 +17931,8 @@ int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
       {"pow_one_forwards_active", test_pow_one_forwards_active},
+      {"pow_one_signed_zero_and_inf_oracle",
+       test_pow_one_signed_zero_and_inf_oracle},
       {"const_fold_condition_chain", test_const_fold_condition_chain},
       {"const_fold_kernel_calls", test_const_fold_kernel_calls},
       {"const_fold_data_only_in_loops", test_const_fold_data_only_in_loops},

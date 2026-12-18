@@ -1502,15 +1502,17 @@ struct BlockGen {
     return b().f64_to_i64(lane_ld(Type::F64, I.b, l));
   }
   // Whether the deferred scatters may commit scatter by scatter: every one
-  // adds to consecutive elements, and two that add to one array read the
-  // same index (the interpreter's commit_deferred makes the same choice).
+  // adds to consecutive elements, and two whose cells overlap read the same
+  // index and start at the same cell offset (the interpreter's
+  // commit_deferred makes the same choice).
   bool consecutive_commit(const std::vector<const Instr*>& acc) const {
     for (size_t a = 0; a < acc.size(); ++a) {
       if (!acc[a]->flag) return false;
       const ValueId va{acc[a]->v};
       for (size_t c = 0; c < a; ++c) {
         const ValueId vc{acc[c]->v};
-        if (acc[c]->b != acc[a]->b && e.coff(va) < e.coff(vc) + e.L(vc) &&
+        const bool same = acc[c]->b == acc[a]->b && e.coff(vc) == e.coff(va);
+        if (!same && e.coff(va) < e.coff(vc) + e.L(vc) &&
             e.coff(vc) < e.coff(va) + e.L(va))
           return false;
       }

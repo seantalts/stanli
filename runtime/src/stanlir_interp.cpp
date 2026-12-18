@@ -3049,19 +3049,22 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
   const auto commit_deferred = [&](int64_t n) {
     // A scatter to consecutive elements adds once to each element, so when
     // every scatter is one, each element still gets its adds in trip order
-    // if they run scatter by scatter, unless two of them add to one array
-    // at different indices (x[n] and x[n - 1]): an element then takes one
-    // trip's add from the second scatter before a later trip's add from
-    // the first. Those run lane by lane. BlockGen::commit_deferred makes
-    // the same choice.
+    // if they run scatter by scatter, unless two of them add to overlapping
+    // memory at different elements in one trip: x[n] and x[n - 1], or two
+    // cells that overlap at different bases read with one index. An element
+    // then takes one trip's add from the second scatter before a later
+    // trip's add from the first. Two scatters may overlap only when they
+    // read the same index and start at the same base, so that each trip
+    // adds to the same element through both. Otherwise they run lane by
+    // lane. BlockGen::commit_deferred makes the same choice.
     bool consecutive = true;
     for (size_t a = 0; a < sc.deferred.size() && consecutive; ++a) {
       const auto& da = sc.deferred[a];
       consecutive = da.first >= 0;
       for (size_t b = 0; b < a && consecutive; ++b) {
         const auto& db = sc.deferred[b];
-        consecutive = db.idx == da.idx || da.dst + da.len <= db.dst ||
-                      db.dst + db.len <= da.dst;
+        consecutive = (db.idx == da.idx && db.dst == da.dst) ||
+                      da.dst + da.len <= db.dst || db.dst + db.len <= da.dst;
       }
     }
     if (consecutive) {

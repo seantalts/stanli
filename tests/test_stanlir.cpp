@@ -3069,6 +3069,89 @@ void test_block_overlapping_scatters() {
   }
 }
 
+// Two deferred scatters that read one index but add to cells one element
+// apart (a at offset 0, b at offset 1, so a[i + 1] and b[i] are the same
+// memory). Element k then takes b's add from trip k - 1 before a's add from
+// trip k. With cells at 1e16 and adds of -1e16 (a) and 1 (b), trip order
+// gives 1e16 + 1 - 1e16 == 0 (the 1 rounds away), while scatter by scatter
+// gives 1e16 - 1e16 + 1 == 1. Both engines must match the trip-order oracle.
+void test_block_scatters_offset_cells() {
+  constexpr int N = 64 * 2 + 5;  // two full blocks and a tail
+  Module m;
+  Builder b(m);
+  const uint32_t fn_idx = b.begin_function(FunctionRole::LogProb);
+  const ValueId x = b.param(Type::vec(N));
+  const ValueId y = b.param(Type::vec(N));
+  const ValueId a_vec = b.param(Type::vec(N));
+  const ValueId b_vec = b.param(Type::vec(N));
+  b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+             [&](ValueId iv, const std::vector<ValueId>&) {
+               const ValueId xi = b.extract(x, {iv});
+               const ValueId yi = b.extract(y, {iv});
+               b.target_add(xi);
+               b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Index,
+                      {a_vec, xi, iv}, {}, 0, 0, kEffect);
+               b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Index,
+                      {b_vec, yi, iv}, {}, 0, 0, kEffect);
+               return std::vector<ValueId>{};
+             });
+  for (OpId oi : m.region(m.functions[fn_idx].body).ops)
+    if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+  Function& fn = m.functions[fn_idx];
+  fn.val_to_adj_cell.assign(m.types.size(), kNone);
+  fn.val_to_adj_cell[a_vec.v] = 0;
+  fn.val_to_adj_cell[b_vec.v] = 1;
+  fn.adj_cell_offset = {0, 1};
+  fn.comp_cell = {kNone, kNone};
+  fn.n_adj_cells = 2;
+  fn.n_adj = N + 1;
+  layout_values(m);
+
+  std::vector<double> vals((size_t)m.n_vals, 0.0);
+  for (int k = 0; k < N; ++k) {
+    vals[(size_t)m.val_offset[x.v] + (size_t)k] = -1e16;
+    vals[(size_t)m.val_offset[y.v] + (size_t)k] = 1.0;
+  }
+  // The oracle: the scalar loop, one trip at a time.
+  std::vector<double> want((size_t)N + 1, 1e16);
+  for (int i = 0; i < N; ++i) {
+    want[(size_t)i] += -1e16;
+    want[(size_t)i + 1] += 1.0;
+  }
+  expect_true("offset cells: oracle element 1 is 0", want[1] == 0.0);
+  const auto run = [&](const char* engine,
+                       const std::function<int(IrFrame&)>& exec) {
+    std::vector<double> v = vals;
+    std::vector<double> adj((size_t)fn.n_adj, 1e16);
+    IrFrame f;
+    f.vals = v.data();
+    f.n_vals = m.n_vals;
+    f.adj = adj.data();
+    f.n_adj = fn.n_adj;
+    f.pool = m.pool.data();
+    const uint64_t before = interp_block_runs();
+    const int rc = exec(f);
+    const std::string tag = std::string("offset cells (") + engine + ")";
+    expect_true(tag + " rc == 0", rc == 0);
+    if (std::string(engine) == "interp")
+      expect_true(tag + " blocks ran", interp_block_runs() > before);
+    bool same = true;
+    for (int k = 0; k <= N; ++k)
+      same = same && same_bits(adj[(size_t)k], want[(size_t)k]);
+    expect_true(tag + " adjoints == trip-order oracle", same);
+  };
+  run("interp", [&](IrFrame& f) { return interpret(m, fn_idx, f); });
+  if (!jit_available()) return;
+  JitPolicy pol;
+  pol.mode = JitMode::Force;
+  JitEntries e;
+  e.fwd = fn_idx;
+  auto code = JitRunner::compile(m, e, pol, "offset cells");
+  expect_true("offset cells JIT compiles", code && code->compiled());
+  if (code && code->compiled())
+    run("jit", [&](IrFrame& f) { return code->run(m, fn_idx, f); });
+}
+
 void test_activity_primal_reads_and_inplace_linear_adj() {
   auto count_tape_f64 = [](const Module& m, uint32_t fn_idx) {
     int64_t pushed = 0, popped = 0;
@@ -9797,6 +9880,7 @@ int main() {
       {"fused_independent_loops", test_fused_independent_loops},
       {"fused_loop_reads_if_arm_value", test_fused_loop_reads_if_arm_value},
       {"block_overlapping_scatters", test_block_overlapping_scatters},
+      {"block_scatters_offset_cells", test_block_scatters_offset_cells},
       {"activity_primal_reads_and_inplace_linear_adj",
        test_activity_primal_reads_and_inplace_linear_adj},
       {"deferred_adj_zero_and_overwrite", test_deferred_adj_zero_and_overwrite},
