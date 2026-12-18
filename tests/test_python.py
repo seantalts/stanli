@@ -5213,6 +5213,68 @@ def test_output_schema_is_read_again_after_a_rebuild():
     assert fit.variables["mu"] == (fresh.n_unconstrained,)
 
 
+def test_interrupted_rebuild_does_not_keep_the_old_output_schema():
+    # Ctrl-C while _adopt reads the new handle's metadata must not leave
+    # the old handle's output columns cached for the new handle.
+    src = ("transformed data { int k = 1 + poisson_rng(2.0); }\n"
+           "parameters { vector[k] mu; }\nmodel { mu ~ normal(0, 1); }\n")
+    first = stanli.Model(stan_code=src, seed=1)
+    other = next(s for s in range(2, 64)
+                 if stanli.Model(stan_code=src, seed=s).n_unconstrained
+                 != first.n_unconstrained)
+    before = first._column_names()  # Cache the seed-1 columns.
+    old_handle = first._m
+    with mock.patch.object(stanli, "_variable_columns",
+                           side_effect=KeyboardInterrupt):
+        try:
+            first.sample(chains=1, seed=other, warmup=10, samples=5,
+                         refresh=0)
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("the rebuild was not interrupted")
+    assert first._m != old_handle and not first._in_native_call
+    fresh = stanli.Model(stan_code=src, seed=other)
+    assert first._column_names() == fresh._column_names() != before
+    fit = first.sample(chains=1, seed=other, warmup=10, samples=5, refresh=0)
+    assert fit.names == fresh._column_names()
+    assert fit.variables["mu"] == (fresh.n_unconstrained,)
+
+
+def test_interrupt_inside_native_call_guard_entry_leaves_model_usable():
+    # An interrupt after __enter__ marks the Model busy but before it
+    # returns skips __exit__, so __enter__ must clear the mark itself.
+    m = stanli.Model(stan_code=PRINTING)
+    q = np.array([0.25])
+    want = m.log_prob_grad(q)
+    enter = stanli._NativeCallGuard.__enter__.__code__
+    lines, start = inspect.getsourcelines(stanli._NativeCallGuard.__enter__)
+    target = start + next(i for i, line in enumerate(lines)
+                          if line.strip() == "return self")
+
+    def tracer(frame, event, _arg):
+        if frame.f_code is not enter:
+            return None
+        def local(frame, event, _arg):
+            if event == "line" and frame.f_lineno == target:
+                raise KeyboardInterrupt
+            return local
+        return local
+
+    sys.settrace(tracer)
+    try:
+        m.log_prob_grad(q)
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("the guard's entry was not interrupted")
+    finally:
+        sys.settrace(None)
+    assert not m._in_native_call
+    lp, grad = m.log_prob_grad(q)
+    assert lp == want[0] and np.array_equal(grad, want[1])
+
+
 def test_output_schema_cache_cannot_be_changed_through_results():
     model, _, _ = _conjugate_normal_model()
     names, variables = model._output_schema()
@@ -5498,8 +5560,9 @@ model {
 
 
 def _parfor_data():
-    # Long enough that the loop takes well over the 200 us that auto needs
-    # in generated code (on an M-series Mac 6000 rows take about 200 us).
+    # Long enough that a timed loop usually takes more than the 200 us
+    # that auto needs in generated code (on an M-series Mac 6000 rows take
+    # about 200 us), though no test depends on it.
     n, m = 30000, 7
     return {"N": n, "M": m, "g": [1 + (i * 5) % m for i in range(n)],
             "y": [math.sin(0.37 * i) * 1.5 for i in range(n)]}
@@ -5569,14 +5632,17 @@ def test_threads_per_chain_auto_gives_spare_cores_and_the_same_draws():
         return
     # Whether a chain gets spare cores depends on the cores the runtime
     # counts, so ask it. A chain that gets them times its loop: at least 2
-    # runs and at most 16 per chain.
+    # runs and at most 16 per chain. Whether the timed loop then runs on a
+    # team depends on how fast this machine is, so this test asks only
+    # that the site chose one way or the other; the draws above are the
+    # same bits either way. tests/test_parfor_loops.cpp checks the choice
+    # itself with a fixed loop cost.
     for c in (auto_delta, alone_delta):
         assert c[2] <= 2 * 2 * 16, c
-    if lib.stanli_auto_threads_per_chain(2) > 1:
-        assert 2 * 2 <= auto_delta[2], auto_delta
-    if lib.stanli_auto_threads_per_chain(1) > 1:
-        assert 2 * 2 <= alone_delta[2] and alone_delta[0] > 0, alone_delta
-        assert alone_delta[3] == 0, alone_delta
+    for concurrent, c in ((2, auto_delta), (1, alone_delta)):
+        if lib.stanli_auto_threads_per_chain(concurrent) > 1:
+            assert 2 * 2 <= c[2], (concurrent, c)
+            assert c[0] > 0 or c[3] > 0, (concurrent, c)
 
     # continue_from keeps auto without rebuilding the model.
     handle = m_auto._m

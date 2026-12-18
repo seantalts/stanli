@@ -2239,10 +2239,18 @@ class _NativeCallGuard:
         self.model = model
 
     def __enter__(self):
-        if self.model._in_native_call:
+        model = self.model
+        if model._in_native_call:
             raise RuntimeError(_REENTERED)
-        self.model._in_native_call = True
-        return self
+        model._in_native_call = True
+        # __exit__ runs only once __enter__ returns, so an interrupt that
+        # arrives before then must clear the mark here, or the Model would
+        # stay busy for good.
+        try:
+            return self
+        except BaseException:
+            model._in_native_call = False
+            raise
 
     def __exit__(self, *_exc):
         self.model._in_native_call = False
@@ -2468,7 +2476,11 @@ class Model:
         # handle, so a rebuild under another seed must refresh all of it:
         # transformed data can size a parameter (`int k = poisson_rng(3);`
         # then `vector[k] mu;`), which changes the free vector length and
-        # the column names along with the draws.
+        # the column names along with the draws. The output columns are read
+        # from the handle on first use. Clear them before the handle
+        # changes, so that an interrupt while the metadata below is read
+        # cannot leave columns from the old handle cached for the new one.
+        self._output_columns = None
         if self._m:
             _lib.stanli_model_free(self._m)
         self._m, self._seed = m, seed
@@ -2476,8 +2488,6 @@ class Model:
         self.n_unconstrained = _lib.stanli_n_unconstrained(m)
         self.constrained_names = _variable_columns(
             self._column_shapes(_CONSTRAINED_COLUMNS))
-        # The output columns are read from the handle on first use.
-        self._output_columns = None
 
     def _construct(self, seed, threads_per_chain, *, show_messages=True):
         mir, data_json = self._source
