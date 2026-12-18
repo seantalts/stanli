@@ -333,19 +333,20 @@ void special_ew_bwd(KernelCtx& ctx) {
   const auto at = [&](int k, int64_t i) {
     return k < ctx.n_in ? ctx.in[k].data[ctx.in[k].len == 1 ? 0 : i] : 0.0;
   };
+  // Two operands can share an adjoint cell (one value passed twice, or two
+  // operands that CSE merged), so each partial is added to its cell on its
+  // own rather than loaded, updated and stored back, which would keep only
+  // the last operand's partial. The partials start from -0.0, which every
+  // rule's single += or -= leaves exact, so a cell gets the bits that adding
+  // in place gave it.
   double* cell[3] = {nullptr, nullptr, nullptr};
   for (int k = 0; k < ctx.n_in && k < 3; ++k) cell[k] = ctx.in_adj[k].data;
   for (int64_t i = 0; i < n; ++i) {
-    double* c[3];
-    double adj[3];
-    for (int k = 0; k < 3; ++k) {
-      c[k] = cell[k] ? cell[k] + (ctx.in_adj[k].len == 1 ? 0 : i) : nullptr;
-      adj[k] = c[k] ? *c[k] : 0.0;
-    }
+    double adj[3] = {-0.0, -0.0, -0.0};
     ir::special_pullback(id, at(0, i), at(1, i), at(2, i), ctx.out.data[i],
                          ctx.out_adj_vec.data[i], adj);
     for (int k = 0; k < 3; ++k)
-      if (c[k]) *c[k] = adj[k];
+      if (cell[k]) cell[k][ctx.in_adj[k].len == 1 ? 0 : i] += adj[k];
   }
 }
 
