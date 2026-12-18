@@ -1,7 +1,7 @@
 // Single-source-of-truth 64-lane SIMD eligibility and tile planner for
-// forward kForBlock loops. The interpreter, the WASM emitter and Cranelift
-// (via SLR1's trailing PLN1 section) all read it, so they agree on which loops
-// run in blocks and give the same bits.
+// forward kForBlock loops. The interpreter and the JIT (natively and in
+// WebAssembly) both read it, so they agree on which loops run in blocks and
+// give the same bits.
 
 #include "stanli/stanlir_block_plan.hpp"
 
@@ -57,8 +57,8 @@ bool unary_block_inline(UnaryOp u) {
          u == UnaryOp::Not;
 }
 
-// Runtime check matching Cranelift's `Target::native_round` in
-// rust/stanli_jit/src/lower/mod.rs: SSE4.1 on x86-64, always true elsewhere.
+// Whether the CPU rounds natively (floor, ceil, trunc): SSE4.1 on x86-64,
+// always true elsewhere.
 bool cpu_has_native_round() noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
 #if defined(__SSE4_1__)

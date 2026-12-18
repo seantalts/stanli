@@ -320,7 +320,7 @@ void lower_to_core(Module& m) {
   }
 
   // Neutralize unreachable dead ops left in Module::ops_ by earlier passes
-  // (e.g. drop_ops) so serialize_slr1 never emits a non-Core op record.
+  // (e.g. drop_ops), so that no engine ever sees a non-Core op.
   for (uint32_t oi = 0; oi < static_cast<uint32_t>(m.num_ops()); ++oi) {
     if (visited_op[oi]) continue;
     const Op op = m.op(OpId{oi});

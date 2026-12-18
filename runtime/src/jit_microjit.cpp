@@ -4,6 +4,10 @@
 // Each function of the module becomes one microjit function,
 // int32_t (IrFrame*, const void* base), that returns 0, or 1 with the
 // exception stored in the frame.
+#include "jit_microjit.hpp"
+// A build without the JIT (jit_microjit.hpp: STANLI_CPPJIT_FRONTEND) compiles
+// this file to nothing.
+#ifdef STANLI_CPPJIT_FRONTEND
 #include "jit_microjit_emit.hpp"
 
 #include <microjit/codegen.hpp>
@@ -65,6 +69,38 @@ bool target_supported() noexcept {
 
 bool built() noexcept { return target_supported(); }
 
+bool exec_available() noexcept {
+#if defined(__wasm__)
+  return false;
+#else
+  if (!target_supported()) return false;
+  // The answer for one fork epoch: a child may live under other limits.
+  static std::atomic<uint64_t> probed{0};
+  static std::atomic<bool> ok{false};
+  const uint64_t epoch = fork_epoch();
+  if (probed.load(std::memory_order_acquire) == epoch)
+    return ok.load(std::memory_order_relaxed);
+  bool can = false;
+  try {
+    // One return instruction, installed and released, never run.
+    mj::Code probe;
+    probe.target = mj::Target::host();
+    if (probe.target.isa == mj::Isa::A64)
+      probe.bytes = {0xc0, 0x03, 0x5f, 0xd6};  // ret
+    else
+      probe.bytes = {0xc3};  // ret
+    mj::ExecMem mem;
+    can = mj::install(probe, mem, nullptr);
+    mj::release(mem);
+  } catch (...) {
+    can = false;
+  }
+  ok.store(can, std::memory_order_relaxed);
+  probed.store(epoch, std::memory_order_release);
+  return can;
+#endif
+}
+
 namespace {
 // microjit::compile, for ARM64 and x86-64. An Emscripten build emits only
 // WebAssembly (compile_wasm); leaving the native code generator unreferenced
@@ -105,11 +141,11 @@ mj::Target pick_target() {
 #endif
 }
 
-// The Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN): Cranelift's
-// jacobian_driver (rust/stanli_jit/src/lower/mod.rs) step for step, so
-// that both give the same bits. (frame, base, io) -> status: load the
-// inputs, start from an empty tape with lp = lp_adj = 0 and mode 0, run
-// the forward at `fwd`, copy its results; then per result element zero
+// The Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN), step for step as the
+// runner computes a Jacobian, so that both give the same bits.
+// (frame, base, io) -> status: load the inputs, start from an empty tape
+// with lp = lp_adj = 0 and mode 0, run the forward at `fwd`, copy its
+// results; then per result element zero
 // the cells that the backward can touch, rewind the tape, seed the
 // element's cell with 1, run the backward at `bwd` and write the row.
 bool build_jacobian(const JacPlan& plan, const mj::Target& target,
@@ -264,7 +300,7 @@ const ExecMem* Code::current() const noexcept {
   try {
     auto fresh = std::make_unique<ExecMem>();
     std::string err;
-    for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k) {
+    for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k) {
       if (!has[k]) continue;
       if (!mj::install(fn[k], fresh->fn[k], &err)) {
         for (auto& f : fresh->fn) mj::release(f);
@@ -292,7 +328,8 @@ const ExecMem* Code::current() const noexcept {
   }
 }
 
-Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
+Compiled compile(const Module& m,
+                 const uint32_t want[STANLI_JIT_FUNCTION_ENTRY_COUNT],
                  const std::vector<AdjRange>* jacobian) {
   Compiled c;
   const auto t0 = std::chrono::steady_clock::now();
@@ -379,7 +416,7 @@ Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
     const bool wasm = target.isa == mj::Isa::Wasm;
     std::vector<mj::Function> wasm_fns;
     std::vector<int> wasm_entries;
-    for (int e = 0; e < STANLI_SLR1_ENTRY_COUNT; ++e) {
+    for (int e = 0; e < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++e) {
       if (want[e] == kNone) continue;
       const auto tb = std::chrono::steady_clock::now();
       Emitter em(m, want[e], *code, c.stats, skip, fo, target);
@@ -472,8 +509,8 @@ Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
 }
 
 EntryFn entry_fn(const Code& code, const ExecMem& e, int entry) noexcept {
-  if (entry < 0 || entry >= STANLI_SLR1_ENTRY_COUNT || !code.has[entry] ||
-      !e.fn[entry].mem)
+  if (entry < 0 || entry >= STANLI_JIT_FUNCTION_ENTRY_COUNT ||
+      !code.has[entry] || !e.fn[entry].mem)
     return nullptr;
   return mj::entry_as<EntryFn>(e.fn[entry]);
 }
@@ -526,8 +563,8 @@ Emitter::Emitter(const Module& m, uint32_t fn_idx, Code& code, Stats& st,
   fn_consts_ = collect_fn_consts(m, fn_);
   // A scalar Const that fill_once_ops marks (skip 1) is the only writer of
   // its slot, and the runner fills that slot once, so every function may
-  // read it as its pool element, as Cranelift's SlotFacts::consts does. A
-  // callback's backward then sees the forward's constant indices.
+  // read it as its pool element. A callback's backward then sees the
+  // forward's constant indices.
   for (uint32_t oi = 0; oi < (uint32_t)skip_.size(); ++oi) {
     if (skip_[oi] != 1) continue;
     const Op op = m.op(OpId{oi});
@@ -2048,3 +2085,5 @@ void Emitter::emit_op(OpId oi, const Op& op, int depth) {
 }  // namespace cppjit
 }  // namespace ir
 }  // namespace stanli
+
+#endif  // STANLI_CPPJIT_FRONTEND

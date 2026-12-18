@@ -3,6 +3,10 @@
 // lowering computes the interpreter's operations in the interpreter's
 // order; anything it does not take (false, nothing emitted) runs through
 // the interpreter op by op.
+#include "jit_microjit.hpp"
+// A build without the JIT (jit_microjit.hpp: STANLI_CPPJIT_FRONTEND) compiles
+// this file to nothing.
+#ifdef STANLI_CPPJIT_FRONTEND
 #include "jit_microjit_emit.hpp"
 
 #include <stanli/kernel_call.hpp>
@@ -1616,3 +1620,5 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
 }  // namespace cppjit
 }  // namespace ir
 }  // namespace stanli
+
+#endif  // STANLI_CPPJIT_FRONTEND

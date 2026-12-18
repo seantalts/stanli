@@ -1,12 +1,12 @@
-/* The C ABI between the stanli runtime and the native code generator
- * (rust/stanli_jit). Valid C11 and C++20; it names no C++ type.
+/* The C ABI between the stanli runtime and the code that its JIT
+ * (runtime/src/jit_microjit.hpp) generates. Valid C11 and C++20; it names
+ * no C++ type.
  *
- * The runtime serializes one post-AD StanLIR module into an SLR1 buffer
- * (stanlir.hpp, serialize_slr1) and passes it to stanli_jit_compile, which
- * returns position-independent machine code with up to five entry points.
- * Every entry takes one stanli_jit_frame, the runtime's per-activation
- * IrFrame. The frame's field offsets travel in the SLR1 header as a
- * stanli_jit_frame_offsets, so the generator never hardcodes C++ layout.
+ * The JIT compiles one post-AD StanLIR module into machine code with up to
+ * five entry points. Every entry takes one stanli_jit_frame, the runtime's
+ * per-activation IrFrame, and reaches its fields through the offsets of a
+ * stanli_jit_frame_offsets (make_frame_offsets), so the code generator
+ * never hardcodes C++ layout.
  *
  * Errors never unwind through generated code. An entry returns
  * STANLI_JIT_OK (0) or STANLI_JIT_ERR_RUNTIME (1); on 1 the runtime callout
@@ -18,16 +18,26 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* STANLI_HAS_JIT: the build has the native JIT. CMake defines it with
+ * STANLI_ENABLE_JIT. A build that cannot choose by architecture (the CRAN
+ * package, whose Makevars cannot branch on it portably) defines
+ * STANLI_JIT_IF_SUPPORTED instead, and this header then turns the JIT on
+ * for the hosts whose executable memory libs/microjit/src/exec.cpp can map:
+ * macOS and Linux on ARM64 or x86-64, and Windows on x86-64. Every other
+ * host interprets. */
+#if defined(STANLI_JIT_IF_SUPPORTED) && !defined(STANLI_HAS_JIT) && \
+    !defined(__EMSCRIPTEN__) &&                                     \
+    (((defined(__APPLE__) || defined(__linux__)) &&                 \
+      (defined(__aarch64__) || defined(__x86_64__))) ||             \
+     (defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))))
+#define STANLI_HAS_JIT 1
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define STANLI_JIT_ABI_VERSION 9u
-/* "SLR1" read as a little-endian uint32_t. */
-#define STANLI_SLR1_MAGIC 0x31524C53u
-#define STANLI_SLR1_VERSION 6u
-
-/* Reserved kernel site opcodes (the SLR1 site record's opcode). Generated
+/* Reserved kernel site opcodes (KernelSite::opcode). Generated
  * code may compute these runtime kernels inline and call the kernel only
  * when the inline checks fail; a generator that does not know them calls
  * the kernel.
@@ -59,62 +69,26 @@ extern "C" {
 #define STANLI_JIT_SITE_DIRECT_COMP 0xFFFCu
 #define STANLI_JIT_SITE_RANGED_DOT 0xFFFBu
 
-/* stanli_jit_options.flags */
-#define STANLI_JIT_FLAG_VERIFY_IR (1u << 2)
-
-/* Status codes. An entry point returns only OK or ERR_RUNTIME. */
+/* What an entry point returns. */
 #define STANLI_JIT_OK 0
 #define STANLI_JIT_ERR_RUNTIME 1
-#define STANLI_JIT_ERR_BAD_ABI 2
-#define STANLI_JIT_ERR_BAD_IR 3
-#define STANLI_JIT_ERR_TOO_LARGE 4
-#define STANLI_JIT_ERR_RELOC 5
-#define STANLI_JIT_ERR_UNSUPPORTED 6
-#define STANLI_JIT_ERR_INTERNAL 7
 
-/* Indices of stanli_jit_code.entry_offset. */
+/* The entry points of one compiled module. */
 #define STANLI_JIT_ENTRY_FWD 0
 #define STANLI_JIT_ENTRY_BWD 1
 #define STANLI_JIT_ENTRY_WRITE_ARRAY 2
 #define STANLI_JIT_ENTRY_JVP 3
-/* ABI 3: the Jacobian of the AD pair in entries FWD and BWD
- * (stanli_jit_jacobian_fn), compiled when the SLR1 buffer asks for it. */
+/* The Jacobian of the AD pair in entries FWD and BWD, compiled when the
+ * runner asks for it (JitEntries::jacobian). */
 #define STANLI_JIT_ENTRY_JACOBIAN 4
 #define STANLI_JIT_ENTRY_COUNT 5
-/* The functions that the SLR1 header names: entries FWD through JVP. */
-#define STANLI_SLR1_ENTRY_COUNT 4
+/* The entries that each run one function of the module: FWD through JVP. */
+#define STANLI_JIT_FUNCTION_ENTRY_COUNT 4
 
 /* Whether to compile at all. The decision depends only on the module, never
  * on timing, so two runs of one model take the same path. */
 #define STANLI_JIT_DEFAULT_MIN_OPS 2000u
 #define STANLI_JIT_MAX_IR_BYTES (16u * 1024u * 1024u)
-
-/* Numbers of the StanLIR program that the runtime and the generator must
- * agree on. The runtime defines its constants from these, and the generator
- * reads this header when it is built (rust/stanli_jit/src/header.rs), so
- * neither holds a copy.
- *   OP_COMPENSATED: the Op::flags bit kCompensated. */
-#define STANLI_SLR1_OP_COMPENSATED (1u << 5)
-
-typedef struct stanli_jit_options {
-  uint32_t abi_version; /* STANLI_JIT_ABI_VERSION */
-  uint32_t flags;       /* STANLI_JIT_FLAG_* */
-  uint32_t opt_level;   /* 0 = none, 1 = speed, 2 = speed and size */
-  uint32_t reserved;    /* zero */
-} stanli_jit_options;
-
-/* Machine code from one compile. `code` holds every entry; entry k starts at
- * code + entry_offset[k] for k < n_entries. `unwind` is the platform unwind
- * table for the code (may be empty). Release with stanli_jit_code_free. */
-typedef struct stanli_jit_code {
-  uint8_t* code;
-  size_t code_len;
-  uint32_t n_entries;
-  uint32_t reserved;
-  uint64_t entry_offset[STANLI_JIT_ENTRY_COUNT];
-  uint8_t* unwind;
-  size_t unwind_len;
-} stanli_jit_code;
 
 /* The runtime's per-activation frame (stanli::ir::IrFrame). Opaque here. */
 typedef struct stanli_jit_frame stanli_jit_frame;
@@ -124,9 +98,9 @@ typedef struct stanli_jit_frame stanli_jit_frame;
 typedef int32_t (*stanli_jit_entry)(stanli_jit_frame* frame);
 
 /* Byte offsets of the IrFrame fields that generated code reads or writes,
- * and of the KernelCtx fields it fills before a kernel call. Written into
- * the SLR1 header from the compiled runtime; every field is a uint32_t, so
- * the struct has no padding. */
+ * and of the KernelCtx fields it fills before a kernel call, from the
+ * compiled runtime (make_frame_offsets); every field is a uint32_t, so the
+ * struct has no padding. */
 typedef struct stanli_jit_frame_offsets {
   uint32_t frame_size;
   uint32_t vals;
@@ -157,7 +131,7 @@ typedef struct stanli_jit_frame_offsets {
   uint32_t mode;
   uint32_t reverse_ready;
   uint32_t multi_sweep;
-  uint32_t states; /* KernelState* per site (ABI 2) */
+  uint32_t states; /* KernelState* per site */
   uint32_t module; /* const stanli::ir::Module*, for message templates */
   uint32_t ctx_size;
   uint32_t ctx_in;
@@ -169,7 +143,7 @@ typedef struct stanli_jit_frame_offsets {
   uint32_t ctx_n_idata;
   uint32_t ctx_udata;
   uint32_t ctx_eval_state;
-  uint32_t ctx_state; /* KernelCtx::state (ABI 2) */
+  uint32_t ctx_state; /* KernelCtx::state */
   uint32_t ctx_out2;
   uint32_t ctx_in_adj;
   uint32_t ctx_out_adj;
@@ -262,7 +236,7 @@ typedef enum stanli_jit_fn_id {
    * position, and generated code raises the interpreter's error. */
   STANLI_JIT_FN_BULK_GATHER,      /* stanli_jit_bulk_index_fn */
   STANLI_JIT_FN_BULK_SCATTER_ADD, /* stanli_jit_bulk_index_fn */
-  /* 64-lane block math callouts for FOR_BLOCK SIMD lowering (ABI 6-7). */
+  /* 64-lane block math callouts for FOR_BLOCK SIMD lowering. */
   STANLI_JIT_FN_BLOCK_LOG,       /* stanli_jit_block_unary_fn */
   STANLI_JIT_FN_BLOCK_EXP,       /* stanli_jit_block_unary_fn */
   STANLI_JIT_FN_BLOCK_LOG1P,     /* stanli_jit_block_unary_fn */
@@ -368,20 +342,12 @@ typedef void (*stanli_jit_bulk_add_adj_fn)(double* dst, const double* src,
 typedef int64_t (*stanli_jit_bulk_index_fn)(double* dst, const double* src,
                                             int64_t size, const double* idx,
                                             int64_t n);
-/* 64-lane block math callouts (ABI 6): out[k] = f(in[k]) or f(a[k], b[k]) for
+/* 64-lane block math callouts: out[k] = f(in[k]) or f(a[k], b[k]) for
  * k in [0, nb). None of them throws. */
 typedef void (*stanli_jit_block_unary_fn)(const double* in, double* out,
                                           int32_t nb);
 typedef void (*stanli_jit_block_binary_fn)(const double* a, const double* b,
                                            double* out, int32_t nb);
-
-/* Compiles an SLR1 buffer. Returns a STANLI_JIT_* status and writes a
- * NUL-terminated message into err (when err_len > 0) on failure. */
-int32_t stanli_jit_compile(const uint8_t* slr, size_t slr_len,
-                           const stanli_jit_options* opt, stanli_jit_code* out,
-                           char* err, size_t err_len);
-void stanli_jit_code_free(stanli_jit_code* code);
-const char* stanli_jit_version(void);
 
 #ifdef __cplusplus
 }

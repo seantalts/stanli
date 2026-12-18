@@ -48,8 +48,7 @@ namespace block_math {
 inline constexpr int kB = 64;
 
 // Canonical 64-lane 4xF64X2 interleaved plain fadd tree reduction, matching
-// stanlir_interp.cpp::chunk_reduce_64_plain and rust/stanli_jit/src/lower.rs
-// bit-for-bit.
+// stanlir_interp.cpp::chunk_reduce_64_plain and the JIT bit for bit.
 inline double chunk_reduce_64_plain(const double* buf) {
 #if defined(__clang__)
 #pragma clang fp reassociate(off) contract(off)

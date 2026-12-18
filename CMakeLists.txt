@@ -312,96 +312,57 @@ if(EMSCRIPTEN AND STANLI_WASM_SIDE)
   add_compile_definitions(SUNDIALS_STATIC_DEFINE)
 endif()
 
-# The Cranelift JIT (rust/stanli_jit, StanLIR milestone 0B): a Rust static
-# library behind the runtime's C ABI (runtime/include/stanli/stanli_jit.h,
-# which the crate reads in place, and rust/stanli_jit's stanli_jit_exec.h). The
-# browser builds have no JIT. It defaults to ON when cargo and rustc are on
-# the PATH and to OFF otherwise. On Windows that default needs MinGW GCC
-# with GNU binutils (MSYS2 UCRT64) as well, the only Windows toolchain it
-# has been built and tested with. An explicit -DSTANLI_ENABLE_JIT=ON without
-# these is an error rather than a silently different binary.
-set(_stanli_jit_possible ON)
+# The native JIT (runtime/src/jit_microjit*.cpp over libs/microjit): plain
+# C++17 that generates ARM64 or x86-64 machine code, with no toolchain beyond
+# the C++ compiler. It defaults to ON for the hosts whose executable memory
+# libs/microjit/src/exec.cpp can map (macOS and Linux on ARM64 or x86-64,
+# Windows on x86-64) and to OFF elsewhere, where the interpreter runs every
+# program. The browser builds always have the WebAssembly backend instead
+# (STANLI_HAS_WASM_JIT below). At run time STANLI_DISABLE_JIT=1 turns it off.
+set(_stanli_jit_possible OFF)
 if(EMSCRIPTEN OR STANLI_WASM_SIDE)
-  set(_stanli_jit_possible OFF)
-endif()
-if(_stanli_jit_possible)
-  find_program(STANLI_CARGO cargo)
-  find_program(STANLI_RUSTC rustc)
-endif()
-set(_stanli_jit_toolchain ON)
-if(WIN32 AND NOT (MINGW AND CMAKE_C_COMPILER_ID STREQUAL "GNU"))
-  set(_stanli_jit_toolchain OFF)
-endif()
-# rustup's default host on Windows is MSVC, whose objects MinGW cannot link,
-# so a Windows build always names a MinGW triple.
-set(_stanli_jit_win_target "${STANLI_RUST_TARGET}")
-if(WIN32 AND NOT _stanli_jit_win_target
-   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
-  set(_stanli_jit_win_target x86_64-pc-windows-gnu)
-endif()
-set(_stanli_jit_default OFF)
-set(_stanli_jit_why "cargo/rustc not found; install Rust to build the Cranelift JIT")
-if(NOT _stanli_jit_toolchain)
-  set(_stanli_jit_why "on Windows the JIT is supported only with MinGW GCC and GNU binutils, such as MSYS2 UCRT64")
-elseif(_stanli_jit_possible AND STANLI_CARGO AND STANLI_RUSTC)
-  set(_stanli_jit_default ON)
-  if(WIN32)
-    # The default follows what this rustc can build: rustc prints where the
-    # triple's standard library would be, whether or not it is installed.
-    set(_stanli_jit_std "")
-    if(_stanli_jit_win_target)
-      execute_process(
-        COMMAND ${STANLI_RUSTC} --print target-libdir
-                --target ${_stanli_jit_win_target}
-        OUTPUT_VARIABLE _stanli_jit_std OUTPUT_STRIP_TRAILING_WHITESPACE
-        ERROR_QUIET)
-    endif()
-    if(NOT _stanli_jit_std OR NOT EXISTS "${_stanli_jit_std}")
-      set(_stanli_jit_default OFF)
-      if(_stanli_jit_win_target)
-        set(_stanli_jit_why "this rustc has no ${_stanli_jit_win_target} standard library; run `rustup target add ${_stanli_jit_win_target}`")
-      else()
-        set(_stanli_jit_why "no Rust target is known for ${CMAKE_SYSTEM_PROCESSOR} on Windows; set STANLI_RUST_TARGET")
-      endif()
-    endif()
+  set(_stanli_jit_why "Emscripten builds use the WebAssembly backend")
+else()
+  # The architectures of the build: CMAKE_OSX_ARCHITECTURES when set (a
+  # cross or universal macOS build), else the target processor.
+  set(_stanli_jit_archs ${CMAKE_OSX_ARCHITECTURES})
+  if(NOT _stanli_jit_archs)
+    set(_stanli_jit_archs ${CMAKE_SYSTEM_PROCESSOR})
   endif()
+  set(_stanli_jit_possible ON)
+  foreach(_arch IN LISTS _stanli_jit_archs)
+    string(TOLOWER "${_arch}" _arch)
+    if(WIN32)
+      set(_stanli_jit_ok_re "^(amd64|x86_64|x64)$")
+    else()
+      set(_stanli_jit_ok_re "^(aarch64|arm64|amd64|x86_64|x64)$")
+    endif()
+    if(NOT _arch MATCHES "${_stanli_jit_ok_re}")
+      set(_stanli_jit_possible OFF)
+      set(_stanli_jit_why "no native JIT for ${_arch} on ${CMAKE_SYSTEM_NAME}")
+    endif()
+  endforeach()
 endif()
-# A value that this file chose (rather than the user) is re-derived on every
-# configure, so installing or removing cargo later changes the default.
-if(DEFINED STANLI_ENABLE_JIT AND DEFINED _STANLI_ENABLE_JIT_AUTO
-   AND NOT STANLI_ENABLE_JIT STREQUAL _STANLI_ENABLE_JIT_AUTO)
-  unset(_STANLI_ENABLE_JIT_AUTO CACHE)  # the user changed it
-endif()
-if(NOT DEFINED STANLI_ENABLE_JIT OR DEFINED _STANLI_ENABLE_JIT_AUTO)
-  set(STANLI_ENABLE_JIT ${_stanli_jit_default} CACHE BOOL
-      "Build the Cranelift JIT (needs cargo and rustc)" FORCE)
-  set(_STANLI_ENABLE_JIT_AUTO ${_stanli_jit_default} CACHE INTERNAL "")
-  if(NOT _stanli_jit_default AND _stanli_jit_possible)
+if(NOT DEFINED STANLI_ENABLE_JIT)
+  set(STANLI_ENABLE_JIT ${_stanli_jit_possible} CACHE BOOL
+      "Build the native JIT (ARM64 and x86-64 hosts)")
+  if(NOT _stanli_jit_possible AND NOT (EMSCRIPTEN OR STANLI_WASM_SIDE))
     message(STATUS "STANLI_ENABLE_JIT: OFF (${_stanli_jit_why})")
   endif()
-elseif(STANLI_ENABLE_JIT AND NOT _stanli_jit_possible)
-  message(WARNING "STANLI_ENABLE_JIT is not supported for Emscripten builds; "
-                  "turning it OFF")
+elseif(STANLI_ENABLE_JIT AND (EMSCRIPTEN OR STANLI_WASM_SIDE))
+  message(WARNING "STANLI_ENABLE_JIT is not supported for Emscripten builds, "
+                  "which use the WebAssembly backend; turning it OFF")
   set(STANLI_ENABLE_JIT OFF CACHE BOOL
-      "Build the Cranelift JIT (needs cargo and rustc)" FORCE)
-elseif(STANLI_ENABLE_JIT AND NOT _stanli_jit_toolchain)
-  message(FATAL_ERROR
-    "-DSTANLI_ENABLE_JIT=ON on Windows is supported only with MinGW GCC and "
-    "GNU binutils (for example MSYS2 UCRT64); the JIT has not been built or "
-    "tested with ${CMAKE_C_COMPILER_ID} (${CMAKE_C_COMPILER}). Use that "
-    "toolchain or configure with -DSTANLI_ENABLE_JIT=OFF.")
-elseif(STANLI_ENABLE_JIT AND NOT (STANLI_CARGO AND STANLI_RUSTC))
-  message(FATAL_ERROR
-    "-DSTANLI_ENABLE_JIT=ON needs cargo and rustc, which were not found "
-    "(STANLI_CARGO=${STANLI_CARGO}, STANLI_RUSTC=${STANLI_RUSTC}). Install "
-    "Rust (https://rustup.rs) or configure with -DSTANLI_ENABLE_JIT=OFF.")
+      "Build the native JIT (ARM64 and x86-64 hosts)" FORCE)
+elseif(STANLI_ENABLE_JIT AND NOT _stanli_jit_possible)
+  message(FATAL_ERROR "-DSTANLI_ENABLE_JIT=ON: ${_stanli_jit_why}. "
+                      "Configure with -DSTANLI_ENABLE_JIT=OFF.")
 endif()
-if(NOT _stanli_jit_possible)
+if(EMSCRIPTEN OR STANLI_WASM_SIDE)
   set(STANLI_ENABLE_JIT OFF)
 endif()
-
 if(STANLI_ENABLE_JIT)
-  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/StanliJit.cmake)
+  message(STATUS "STANLI_ENABLE_JIT: ON")
 endif()
 
 # The distributable shared library: C ABI + all kernels, TBB stubbed
@@ -563,21 +524,11 @@ set(STANLI_IR_SOURCES
   runtime/src/stanlir_stage.cpp
   runtime/src/stanlir_jit_runner.cpp
   runtime/src/stanlir_profile.cpp)
-# The C++ JIT (runtime/src/jit_microjit.hpp): a StanLIR frontend in plain
-# C++17 over libs/microjit, which generates ARM64 or x86-64 code and needs
-# no Rust toolchain. JitRunner uses it instead of the Cranelift crate when
-# the environment sets STANLI_CPP_JIT=1; builds without this option are
-# unchanged. The Emscripten builds always have the same frontend: there
-# microjit emits a WebAssembly module (SIMD128) that the browser compiles.
-option(STANLI_CPP_JIT
-       "Build the C++ JIT (selected at run time by STANLI_CPP_JIT=1)" OFF)
-if(STANLI_CPP_JIT)
-  if(EMSCRIPTEN OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES
-                      "^(arm64|aarch64|ARM64|x86_64|AMD64|amd64)$")
-    message(FATAL_ERROR "STANLI_CPP_JIT supports ARM64 and x86-64 hosts only")
-  endif()
-endif()
-if(STANLI_CPP_JIT OR EMSCRIPTEN)
+# The JIT (runtime/src/jit_microjit.hpp): a StanLIR frontend in plain C++17
+# over libs/microjit. Natively (STANLI_ENABLE_JIT) it generates ARM64 or
+# x86-64 code; the Emscripten builds always have it, and there microjit
+# emits a WebAssembly module (SIMD128) that the browser compiles.
+if(STANLI_ENABLE_JIT OR EMSCRIPTEN)
   list(APPEND STANLI_IR_SOURCES runtime/src/jit_microjit.cpp
        runtime/src/jit_microjit_ops.cpp runtime/src/jit_microjit_vec.cpp runtime/src/jit_microjit_block.cpp
        runtime/src/jit_helpers.cpp)
@@ -629,21 +580,14 @@ target_link_libraries(stanli_ir_objects PRIVATE stanmath)
 # Stan Math/Services callers keep their default flags. Assumes the standard
 # masked-FP-exception environment; clang already defaults to -fno-trapping-math.
 target_compile_options(stanli_ir_objects PRIVATE -fno-trapping-math)
-if(STANLI_CPP_JIT)
+if(STANLI_ENABLE_JIT)
   # microjit is defined further down (libs/microjit); every library built
   # from these objects links it as well.
   target_link_libraries(stanli_ir_objects PRIVATE microjit)
-  target_compile_definitions(stanli_ir_objects PRIVATE STANLI_HAS_CPP_JIT=1)
+  target_compile_definitions(stanli_ir_objects PRIVATE STANLI_HAS_JIT=1)
 elseif(EMSCRIPTEN)
   target_link_libraries(stanli_ir_objects PRIVATE microjit)
   target_compile_definitions(stanli_ir_objects PRIVATE STANLI_HAS_WASM_JIT=1)
-endif()
-if(STANLI_ENABLE_JIT)
-  # stanlir_jit_runner.cpp and stanlir_runner.cpp call the crate under
-  # STANLI_HAS_JIT and include stanli_jit_exec.h. Every library built from
-  # these objects links stanli_jit below.
-  target_link_libraries(stanli_ir_objects PRIVATE stanli_jit)
-  target_compile_definitions(stanli_ir_objects PRIVATE STANLI_HAS_JIT=1)
 endif()
 if(NOT EMSCRIPTEN)
   target_link_libraries(stanli_ir_objects PRIVATE Threads::Threads)
@@ -657,10 +601,7 @@ add_library(stanli_ir STATIC
   $<TARGET_OBJECTS:stanli_ir_objects>)
 target_include_directories(stanli_ir PUBLIC runtime/include)
 target_link_libraries(stanli_ir PUBLIC stanmath)
-if(STANLI_ENABLE_JIT)
-  target_link_libraries(stanli_ir PRIVATE stanli_jit)
-endif()
-if(STANLI_CPP_JIT OR EMSCRIPTEN)
+if(STANLI_ENABLE_JIT OR EMSCRIPTEN)
   target_link_libraries(stanli_ir PRIVATE microjit)
 endif()
 if(NOT EMSCRIPTEN)
@@ -736,27 +677,6 @@ elseif(UNIX)
     -static-libstdc++ -static-libgcc)
 endif()
 if(STANLI_ENABLE_JIT)
-  # The archive holds one prelinked object in which every Rust and Cranelift
-  # symbol is already local. Its ten stanli_jit_* entry points, which
-  # stanlir_jit_runner.cpp calls, match the stanli_* export pattern, so the
-  # link hides them: ld64 loads the archive with -load_hidden, and ELF
-  # linkers drop its symbols from the exports with --exclude-libs.
-  if(APPLE)
-    add_dependencies(stanli_shared stanli_jit_cargo)
-    target_link_options(stanli_shared PRIVATE
-      "LINKER:-load_hidden,$<TARGET_FILE:stanli_jit>")
-    set_property(TARGET stanli_shared APPEND PROPERTY LINK_DEPENDS
-      $<TARGET_FILE:stanli_jit>)
-  else()
-    target_link_libraries(stanli_shared PRIVATE stanli_jit)
-    if(NOT WIN32)
-      target_link_options(stanli_shared PRIVATE
-        "LINKER:--exclude-libs,$<TARGET_FILE_NAME:stanli_jit>")
-    endif()
-  endif()
-  target_compile_definitions(stanli_shared PRIVATE STANLI_HAS_JIT=1)
-endif()
-if(STANLI_CPP_JIT)
   target_link_libraries(stanli_shared PRIVATE microjit)
 endif()
 
@@ -864,16 +784,9 @@ if(NOT EMSCRIPTEN)
   target_compile_definitions(stanli PUBLIC BRIDGESTAN_EXPORT=1)
 endif()
 target_link_libraries(stanli PUBLIC stanmath sundials)
-if(STANLI_ENABLE_JIT)
+if(STANLI_ENABLE_JIT OR EMSCRIPTEN)
   # PRIVATE: consumers get the archive on their link line (CMake carries a
-  # static library's private links as link-only), but not its include path
-  # or the definition, so toggling the JIT does not recompile every test.
-  target_link_libraries(stanli PRIVATE stanli_jit)
-endif()
-if(STANLI_CPP_JIT)
-  target_link_libraries(stanli PRIVATE microjit)
-  target_compile_definitions(stanli PRIVATE STANLI_HAS_JIT=1)
-elseif(EMSCRIPTEN)
+  # static library's private links as link-only), but not its include path.
   target_link_libraries(stanli PRIVATE microjit)
 endif()
 if(NOT EMSCRIPTEN)
@@ -919,9 +832,6 @@ if(STANLI_SHARED_TEST_RUNTIME AND NOT STANLI_SANITIZE AND
                         -Wl,-undefined,dynamic_lookup)
   endif()
   if(STANLI_ENABLE_JIT)
-    target_link_libraries(stanli_test_runtime PRIVATE stanli_jit)
-  endif()
-  if(STANLI_CPP_JIT)
     target_link_libraries(stanli_test_runtime PRIVATE microjit)
   endif()
   set(STANLI_TEST_RUNTIME_TARGET stanli_test_runtime)
@@ -1012,7 +922,7 @@ if(NOT EMSCRIPTEN)
 enable_testing()
 
 # microjit: a standalone SSA JIT core (libs/microjit) with its own unit
-# tests and differential fuzzer. The C++ JIT (STANLI_CPP_JIT) links it.
+# tests and differential fuzzer. The JIT (STANLI_ENABLE_JIT) links it.
 add_subdirectory(libs/microjit)
 
 # Runtime and lowering tests consume portable MIR, but the generated bytes are
@@ -1388,16 +1298,9 @@ add_test(NAME test_check_protocol
           $<TARGET_FILE:check_protocol_points>
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 if(STANLI_ENABLE_JIT)
-  # Self-contained: the JIT crate's C ABI only, no Stan runtime. No FP
-  # contraction, so the scalar GLM reference rounds like the JIT, which never
-  # fuses a multiply-add.
-  add_executable(test_stanli_jit tests/test_stanli_jit.cpp)
-  target_link_libraries(test_stanli_jit PRIVATE stanli_jit)
-  # Not through stanli_jit's interface: an imported target's include
-  # directories become -isystem, which would hide warnings in our headers.
-  target_include_directories(test_stanli_jit PRIVATE runtime/include)
-  target_compile_options(test_stanli_jit PRIVATE -ffp-contract=off)
-  add_test(NAME test_stanli_jit COMMAND test_stanli_jit)
+  # The JIT through JitRunner on hand-built modules: fork, threads, large
+  # frames and the pullback bits that test_adjoint checks.
+  stanli_add_test(test_stanli_jit OPTIMIZED)
 endif()
 target_link_libraries(bench_grad PRIVATE stanli)
 add_dependencies(bench_grad stanli_mir_fixtures)
@@ -2485,13 +2388,6 @@ if(Python3_Interpreter_FOUND)
                      --check $<TARGET_FILE:stanli_check> --jobs 4
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(test_jit_bits PROPERTIES PROCESSORS 4 TIMEOUT 600)
-    # The same cases on the C++ JIT frontend (microjit) instead of Cranelift.
-    add_test(NAME test_jit_bits_cpp_jit
-             COMMAND ${Python3_EXECUTABLE} tools/check_jit_bits.py
-                     --check $<TARGET_FILE:stanli_check> --jobs 4
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_jit_bits_cpp_jit PROPERTIES PROCESSORS 4
-                         TIMEOUT 600 ENVIRONMENT "STANLI_CPP_JIT=1")
     # The matrix-argument densities again with every program on the JIT,
     # whose small programs the default policy may leave to the interpreter.
     foreach(_shard RANGE ${_stdlib_matrix_last})
@@ -2608,7 +2504,7 @@ endforeach()
 set(STANLI_TSAN_THREADED_TESTS
   test_capi test_pool test_multichain
   test_wa_parallel test_wa_parallel_switches test_wa_parallel_abi
-  test_bridgestan test_stanlir_background_jit
+  test_bridgestan test_stanlir_background_jit test_stanli_jit
   test_row_kernel test_parfor_loops test_reduce_sum test_stanlir_fuse_glm
   test_jit_unload
   # Runs reduce_sum on 2 threads. It exists only with STANLI_EMBED_STANC,
@@ -2671,7 +2567,8 @@ set(_stanli_tsan_targets)
 foreach(_stanli_target
         test_capi test_pool test_multichain
         test_wa_parallel test_wa_parallel_abi test_bridgestan
-        test_stanlir_background_jit test_row_kernel test_parfor_loops test_reduce_sum
+        test_stanlir_background_jit test_stanli_jit test_row_kernel
+        test_parfor_loops test_reduce_sum
         test_stanlir_fuse_glm test_jit_unload test_custom_vjp)
   if(TARGET ${_stanli_target})
     list(APPEND _stanli_tsan_targets ${_stanli_target})

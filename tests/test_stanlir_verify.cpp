@@ -880,7 +880,7 @@ void test_ad_reciprocal_cse() {
 
 void test_joint_fwdbwd_verify() {
   // 1. Joint FwdBwd passes PostAD + Core verification and matches split
-  //    Fwd+Bwd bit-for-bit in both Interpreter and Cranelift JIT.
+  //    Fwd+Bwd bit-for-bit in both the interpreter and the JIT.
   auto make_model = []() {
     Module m;
     Builder b(m);

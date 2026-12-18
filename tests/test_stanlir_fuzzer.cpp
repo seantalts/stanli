@@ -22,7 +22,7 @@
 //      fuse_elementwise_into_loops, precompute_lpmf_norms,
 //      hoist_unary_past_gather, lower_pow_int), in both separate (Fwd/Bwd) and
 //      joint (FwdBwd) AD modes.
-//   3. Interpreter vs Cranelift JIT bit-exact parity (same_bits on lp and every
+//   3. Interpreter vs JIT bit-exact parity (same_bits on lp and every
 //      grad[i], NaN class parity, signed-zero / ±Inf / throw parity) on both
 //      unoptimized and optimized modules.
 //   4. Reverse AD vs central finite differences on smooth interior points.
@@ -1560,7 +1560,7 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
       return fail_case(err, &pt, &opt_mod);
     }
 
-    // 2. Interpreter vs Cranelift JIT bit-identity on Unoptimized.
+    // 2. Interpreter vs JIT bit-identity on Unoptimized.
     if (unopt_cp->jit_compiled) {
       EvalOutcome unopt_jit;
       if (!run_jit_checked(*unopt_cp, pt.x, pt.label + " (unopt)", unopt_jit)) {
@@ -1572,7 +1572,7 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
       }
     }
 
-    // 3. Interpreter vs Cranelift JIT bit-identity on Optimized.
+    // 3. Interpreter vs JIT bit-identity on Optimized.
     if (opt_cp->jit_compiled) {
       EvalOutcome opt_jit;
       if (!run_jit_checked(*opt_cp, pt.x, pt.label + " (opt)", opt_jit)) {
@@ -1607,7 +1607,7 @@ void print_usage() {
       "  --cases N     number of random programs to test (default: 80)\n"
       "  --case K      run only single case index K (reproducer replay)\n"
       "  --max-ops N   max body ops for DAG cases (default: 24)\n"
-      "  --no-jit      skip Cranelift JIT comparisons\n"
+      "  --no-jit      skip JIT comparisons\n"
       "  --verbose     print per-case details and IR dumps on failure\n");
 }
 

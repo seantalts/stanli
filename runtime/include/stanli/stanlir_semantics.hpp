@@ -1,7 +1,7 @@
 // The value and pullback of StanLIR's scalar Unary, Binary and contracted
 // Fma ops, as the interpreter runs them (stanlir_interp.cpp) and as the
 // emitted library kernels (runtime/stdlib) run them, so that both give the
-// same bits. The JIT implements the same rules in rust/stanli_jit.
+// same bits. The JIT (jit_microjit.hpp) implements the same rules.
 #ifndef STANLI_STANLIR_SEMANTICS_HPP
 #define STANLI_STANLIR_SEMANTICS_HPP
 
@@ -49,8 +49,8 @@ void table_pullback(uint32_t opcode, double x, double y, double seed,
 inline int to_int(double x) { return static_cast<int>(x); }
 
 // A contracted multiply-add (kFmaContracted): one rounding where the
-// hardware fuses, two where it cannot. The JIT (rust/stanli_jit, make_isa)
-// fuses on x86-64 when CPUID reports FMA3 and AVX, even in a baseline SSE2
+// hardware fuses, two where it cannot. The JIT fuses on x86-64 when CPUID
+// reports FMA3 and AVX, even in a baseline SSE2
 // build, so the interpreter asks the CPU the same question to give the same
 // bits. It then calls libm's fma, which rounds once as the instruction does;
 // compiling the instruction into this file would put an FMA instruction in

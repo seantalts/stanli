@@ -761,7 +761,7 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
         const ValueId xv = in(0);
         const auto u = (UnaryOp)x.sub;
         if (!in_body.count(xv.v)) {
-          // Cranelift calls once and splats (block_simd.rs).
+          // The JIT calls once and splats too.
           p.inv_unary.push_back({operand(xv), out(0), u, x.aux});
           return;
         }
@@ -2683,8 +2683,8 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
                            int64_t count);
 
 // Plan-driven 64-lane executor for forward kForBlock loops. Every build runs
-// it, so the interpreter, the Cranelift JIT (block_simd.rs) and the WASM JIT
-// give the same bits for kForChunkReduce sums. `B` lanes run per full block
+// it, so the interpreter and the JIT (natively and in WebAssembly) give the
+// same bits for kForChunkReduce sums. `B` lanes run per full block
 // (0: no full block); the trips after the last full block run as one partial
 // block with the scalar loop's semantics (see blk::Prog).
 // Kept out of line: inlined into vm_run_block_for it makes the small loops
@@ -3424,8 +3424,8 @@ uint64_t interp_block_runs() { return g_block_runs.load(); }
 // a caller that binds other data with set_data may change it in place
 // between runs, so its Args copy it on every run.
 //
-// The JIT (rust/stanli_jit, lower.rs `sources`) applies the same rule to
-// values of two or more elements and reads them from the pool or the data
+// The JIT (jit_microjit.hpp) applies the same rule to values of two or
+// more elements and reads them from the pool or the data
 // on every run; these slots hold them for readers outside generated code.
 struct InterpRunner::Prefill {
   struct Fill {
@@ -7144,8 +7144,7 @@ const void* fn_ptr(F* f) {
 
 }  // namespace
 
-// Each callout has its ABI type, and the table and offsets have the sizes
-// that rust/stanli_jit checks (src/tests.rs, abi_layout).
+// Each callout has its ABI type.
 #define STANLI_JIT_CHECK_FN(fn, type)                            \
   static_assert(std::is_convertible<decltype(&fn), type>::value, \
                 #fn " does not have the ABI type " #type)
@@ -7178,26 +7177,6 @@ STANLI_JIT_CHECK_FN(jit_bulk_scatter_add, stanli_jit_bulk_index_fn);
 STANLI_BLOCK_CALLOUTS(STANLI_JIT_CHECK_BLOCK_FN)
 #undef STANLI_JIT_CHECK_BLOCK_FN
 #undef STANLI_JIT_CHECK_FN
-static_assert(STANLI_JIT_FN_ACOS == 25 && STANLI_JIT_FN_SPECIAL_VALUE == 26 &&
-                  STANLI_JIT_FN_MESSAGE_SPEC == 28 &&
-                  STANLI_JIT_FN_CALL_KERNEL_DYN == 29 &&
-                  STANLI_JIT_FN_DOT_PULLBACK == 36 &&
-                  STANLI_JIT_FN_BULK_ZERO == 37 &&
-                  STANLI_JIT_FN_BULK_ADD_ADJ == 40 &&
-                  STANLI_JIT_FN_BULK_SCATTER_ADD == 42 &&
-                  STANLI_JIT_FN_BLOCK_LOG == 43 &&
-                  STANLI_JIT_FN_BLOCK_POW == 46 &&
-                  STANLI_JIT_FN_BLOCK_LOG1M == 47 &&
-                  STANLI_JIT_FN_BLOCK_INV_LOGIT == 52 &&
-                  STANLI_JIT_FN_BLOCK_LBETA == 53 && STANLI_JIT_FN_COUNT == 54,
-              "callout ids changed: update rust/stanli_jit/src/lib.rs fns");
-static_assert(sizeof(stanli_jit_frame_offsets) == 52 * sizeof(uint32_t),
-              "frame offsets changed: update rust/stanli_jit/src/slr1.rs");
-static_assert(offsetof(stanli_jit_frame_offsets, states) == 29 * 4 &&
-                  offsetof(stanli_jit_frame_offsets, module) == 30 * 4 &&
-                  offsetof(stanli_jit_frame_offsets, ctx_state) == 41 * 4 &&
-                  offsetof(stanli_jit_frame_offsets, ctx_bound) == 50 * 4,
-              "frame offset words moved: update rust/stanli_jit/src/slr1.rs");
 static_assert(offsetof(IrFrame, states) % alignof(void*) == 0 &&
                   offsetof(IrFrame, module) % alignof(void*) == 0 &&
                   offsetof(IrFrame, ctx_bound) % alignof(uint64_t) == 0 &&

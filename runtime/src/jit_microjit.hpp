@@ -1,14 +1,13 @@
-// The C++ JIT: a code generator for post-AD StanLIR-Core modules that reads
-// ir::Module directly (no SLR1, no Rust). It lowers each function to the
-// SSA IR of libs/microjit, which compiles it for the host: ARM64 (NEON) or
-// x86-64 (SSE2, SSE4.1 or AVX2+FMA) under AAPCS64, Apple64, SysV or Win64,
-// or in an Emscripten build, a WebAssembly module with SIMD128 that the
-// browser compiles (microjit::compile_wasm). The frontend has no code for
-// any one instruction set; vector loops take their width from the target
-// (Target::f64_lanes). Natively it is built with -DSTANLI_CPP_JIT=ON, and
-// JitRunner uses it instead of the Cranelift crate when the environment
-// sets STANLI_CPP_JIT=1 (JitPolicy::apply_env); Cranelift stays the
-// reference there. The Emscripten builds always have it
+// The JIT: a code generator for post-AD StanLIR-Core modules that reads
+// ir::Module directly. It lowers each function to the SSA IR of
+// libs/microjit, which compiles it for the host: ARM64 (NEON) or x86-64
+// (SSE2, SSE4.1 or AVX2+FMA) under AAPCS64, Apple64, SysV or Win64, or in an
+// Emscripten build, a WebAssembly module with SIMD128 that the browser
+// compiles (microjit::compile_wasm). The frontend has no code for any one
+// instruction set; vector loops take their width from the target
+// (Target::f64_lanes). Native builds have it with STANLI_ENABLE_JIT (the
+// default on ARM64 and x86-64 hosts; STANLI_HAS_JIT), and JitRunner runs
+// its entries directly. The Emscripten builds always have it
 // (STANLI_HAS_WASM_JIT), and JitRunner runs its modules through
 // JavaScript.
 //
@@ -23,13 +22,23 @@
 // each op in the interpreter's order with the interpreter's own functions,
 // and runs FOR_BLOCK loops from the interpreter's block programs
 // (stanlir_block_prog.hpp). Internal to the runtime.
+//
+// Known differences. The runtime compiles a program on a worker thread
+// while its runners interpret, and each runner switches to the compiled
+// code at the start of a later evaluation, so which evaluations run native
+// code depends on timing. That is sound only because both paths give the
+// same bits; test_jit_bits checks it over the corpus (TESTING.md). The one
+// exception is the sign bit of a NaN that arithmetic produces, which
+// depends on how the C++ compiler arranged an expression (clang rewrites
+// `t * -sin(x)` as `(-t) * sin(x)`), so differential tests compare NaNs by
+// class, not by bits.
 #ifndef STANLI_JIT_MICROJIT_HPP
 #define STANLI_JIT_MICROJIT_HPP
 
 #include <stanli/stanli_jit.h>
 #include <stanli/stanlir.hpp>
 
-#if defined(STANLI_HAS_CPP_JIT) || defined(STANLI_HAS_WASM_JIT)
+#if defined(STANLI_HAS_JIT) || defined(STANLI_HAS_WASM_JIT)
 #define STANLI_CPPJIT_FRONTEND 1
 #endif
 
@@ -166,7 +175,7 @@ struct DeferInfo {
 
 // One installation of a module's entries, all from one fork epoch.
 struct ExecMem {
-  microjit::ExecMem fn[STANLI_SLR1_ENTRY_COUNT];
+  microjit::ExecMem fn[STANLI_JIT_FUNCTION_ENTRY_COUNT];
   // That epoch, or 0 when no entry is installed (is_current compares it).
   uint64_t epoch = 0;
   // The Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN) of entries 0 and 1, when
@@ -192,14 +201,18 @@ uint64_t fork_epoch() noexcept;
 // in an Emscripten build, whether the frontend can emit a module (always;
 // whether the engine can compile it is JavaScript's question).
 bool target_supported() noexcept;
+// Whether this process can map executable memory: target_supported, and a
+// probe install of one instruction succeeds. Probed once per fork epoch.
+// Always false in an Emscripten build.
+bool exec_available() noexcept;
 
 // The compiled code of one module: immutable after compile(), so any number
 // of threads may run it, each with its own frame. After fork() the first
 // run in the child installs the code again.
 struct Code {
   // Per entry: the machine code (empty bytes: no such entry).
-  microjit::Code fn[STANLI_SLR1_ENTRY_COUNT];
-  bool has[STANLI_SLR1_ENTRY_COUNT] = {false, false, false, false};
+  microjit::Code fn[STANLI_JIT_FUNCTION_ENTRY_COUNT];
+  bool has[STANLI_JIT_FUNCTION_ENTRY_COUNT] = {false, false, false, false};
   const Module* m = nullptr;
   // The interpreter fallback reads Arg slots that InterpRunner fills from
   // the module's own data; with other data bound, run() declines.
@@ -228,7 +241,7 @@ struct Code {
   // export "e<k>" is entry k, and per entry the bytes of the alloca area
   // that each call passes as its last argument. fn[] stays empty.
   std::vector<uint8_t> wasm;
-  uint32_t wasm_frame[STANLI_SLR1_ENTRY_COUNT] = {0, 0, 0, 0};
+  uint32_t wasm_frame[STANLI_JIT_FUNCTION_ENTRY_COUNT] = {0, 0, 0, 0};
 
   // The installed copy for the current fork epoch.
   mutable std::mutex install_mu;
@@ -249,7 +262,8 @@ struct Compiled {
 // Compiles functions want[0..3] (kNone: skipped); want[k] becomes entry k.
 // With `jacobian` (the cells that want[1] can touch), each installation
 // also gets the Jacobian entry of entries 0 and 1.
-Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
+Compiled compile(const Module& m,
+                 const uint32_t want[STANLI_JIT_FUNCTION_ENTRY_COUNT],
                  const std::vector<AdjRange>* jacobian = nullptr);
 // The Jacobian entry of installation `e`, or null.
 using JacobianFn = int32_t (*)(IrFrame* frame, const void* base,
