@@ -19,7 +19,7 @@ recipes for common changes, is [`docs/hacking.md`](../../docs/hacking.md).
 Everything else runs the result:
 [`stanlir_model_runner.cpp`](stanlir_model_runner.cpp) evaluates a compiled
 model through [`stanlir_runner.cpp`](stanlir_runner.cpp) (the interpreter in
-[`stanlir_interp.cpp`](stanlir_interp.cpp), or the Cranelift code through
+[`stanlir_interp.cpp`](stanlir_interp.cpp), or the JIT's machine code through
 [`stanlir_jit_runner.cpp`](stanlir_jit_runner.cpp)),
 [`kernel_registry.cpp`](kernel_registry.cpp) holds the kernel table,
 [`nuts.cpp`](nuts.cpp) samples with Stan's own NUTS,

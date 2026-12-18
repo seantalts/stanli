@@ -68,8 +68,9 @@ guides for full language examples.
 - **Sampling starts at once, then speeds up:** the first gradients run on a
   bytecode VM with no compile wait. Meanwhile a JIT compiles the model to
   machine code (on a spare core when one is free), and the chains switch to
-  it mid-run with bit-identical finite results. Native builds use Cranelift, plus hand-written AVX2/FMA code
-  for SIMD loops on x86-64 CPUs that support it. In browsers, Node.js, and
+  it mid-run with bit-identical finite results. Native builds use stanli's own
+  C++ JIT, which emits ARM64 NEON or x86-64 SSE2, SSE4.1 or AVX2/FMA code,
+  whichever the CPU supports. In browsers, Node.js, and
   webR, a WebAssembly SIMD128 JIT does the same job (in webR, Eight Schools
   gradients run 3.1x–3.9x faster than on the interpreter).
 - **Within-chain parallelism without rewriting your model:** stanli splits
@@ -91,9 +92,10 @@ guides for full language examples.
   ([docs/optimizations.md](docs/optimizations.md)).
 - **A standard library written in Stan:** over 100 distributions and helpers
   live as 115 readable `.stanfunctions` files in
-  [runtime/stdlib/](runtime/stdlib/README.md), and two [language extensions](#stan-language-extensions)
-  (`@vjp` and `@grad` custom derivatives and `@latent` annotations) are
-  available to your models too.
+  [runtime/stdlib/](runtime/stdlib/README.md), and three [language extensions](#stan-language-extensions)
+  (`@vjp` and `@grad` custom derivatives, `@vectorize` to call scalar
+  functions on containers, and `@latent` annotations) are available to your
+  models too.
 - **Generated quantities & Stan functions:** Every CSV column CmdStan writes
   in CmdStan order, plus calling pure Stan functions directly from Python or
   C++.
@@ -284,7 +286,8 @@ name (`latent=`) without any annotation.
   code is ready—and on W^X-restricted or JIT-disabled paths—a flat pre-decoded
   bytecode VM (`VmFunc`, compiled lazily on first evaluation) executes
   immediately with no C++ compilation wait and serves as a reference oracle.
-- **Two zero-C++-compiler JITs:** a **Cranelift native JIT** compiles
+- **Two JITs that need no C++ compiler:** a **native JIT**, written in
+  C++17 and built into stanli, compiles
   programs in the background when worker cores are free, or inline when chains
   occupy all cores (queuing heavy or dynamic-loop programs on the first
   evaluation, and short programs after 16 runs), with bit-identical handoff on

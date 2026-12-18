@@ -260,13 +260,14 @@ results can differ wherever the libms differ. To reproduce a run bit for bit,
 use the same build on the same machine.
 
 **JIT and interpreter.** A program runs in the interpreter until its
-Cranelift code is ready, so the two must give the same bits.
+machine code from the JIT is ready, so the two must give the same bits.
 `test_jit_bits` (`tools/check_jit_bits.py`, in builds with the JIT) runs
 every corpus model at five points, once with every program compiled
 (`STANLI_JIT_FORCE=1`) and once interpreted (`STANLI_DISABLE_JIT=1`), and
 compares lp, the gradient, the write_array values and the error messages
 as text with 17 significant digits. NaN prints without its sign, which is
-the one difference that the JIT allows (rust/stanli_jit/README.md). It
+the one difference that the JIT allows: the sign bit of a NaN that
+arithmetic produces (see `runtime/src/jit_microjit.hpp`). It
 also runs the MIR fixtures under `tests/fixtures`. Both runs must exit with 0, and the
 forced run must compile every program that it runs. The cases that cannot
 (fixtures without data, programs that stanli rejects, and programs that the

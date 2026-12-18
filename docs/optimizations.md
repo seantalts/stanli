@@ -424,7 +424,7 @@ for (n in 1:N)
   `plan_block_loop`) plans eligible `kForBlock` loops—including inlined
   densities and reduction/map loops matched by `match_reduce_loop`—into
   **64-element blocks** (with smaller blocks and scalar tails for remainders),
-  shared by the Cranelift native JIT, WebAssembly SIMD128 JIT, and interpreter:
+  shared by the native JIT, the WebAssembly SIMD128 JIT, and the interpreter:
   - Inside each 64-element block, arithmetic runs in 2-wide (`f64x2`) or 4-wide
     (AVX2) SIMD registers, keeping forward and backward intermediates hot in
     registers and L1 cache.

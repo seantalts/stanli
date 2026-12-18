@@ -34,7 +34,7 @@ library):
 
 | Component | Size | Share |
 | --- | ---: | ---: |
-| `unattributed` (Cranelift native JIT and Rust runtime*) | 5.9 MiB | 22% |
+| `unattributed` (the Cranelift JIT and Rust runtime of `0.37.0`*) | 5.9 MiB | 22% |
 | stanli runtime & StanLIR compiler (IR, AD, passes, bytecode VM, JIT lowering) | 5.6 MiB | 20% |
 | C++ density, CDF and RNG functions (Stan Math and the remaining stanli kernels) | 4.2 MiB | 15% |
 | Boost, NUTS/inference algorithms, C++ runtime | 4.1 MiB | 15% |
@@ -42,7 +42,7 @@ library):
 | Eigen (out-of-line linear algebra) | 3.1 MiB | 11% |
 | Stan Math & SUNDIALS (ODE/DAE/algebra solvers) | 0.6 MiB | 2% |
 
-*(Percentages are rounded to the nearest point. `*` `tools/binary_size.py` does not yet define a separate Cranelift bucket; inspecting `nm` directly shows about 2.4 MiB of the `unattributed` bucket is Cranelift codegen and most of the rest is Rust standard-library and other Rust symbols.)*
+*(Percentages are rounded to the nearest point. `*` In `0.37.0`, most of the `unattributed` bucket was the Rust code of the Cranelift JIT. Later builds replace it with stanli's own JIT, which is C++ and has no Rust code, so this bucket does not describe the current library.)*
 
 Key architectural drivers behind that layout:
 
@@ -59,8 +59,10 @@ Key architectural drivers behind that layout:
   typechecking without spawning an external compiler process. (Dead-code
   stripping cannot prune inside the OCaml object, and bytecode `stanc3` would
   make compilation ~8x slower, so native OCaml is kept.)
-- **Cranelift native JIT:** Compiles lowered StanLIR programs directly to
-  x86-64 and ARM64 machine code with SIMD vectorization.
+- **Native JIT:** Compiles lowered StanLIR programs directly to x86-64 and
+  ARM64 machine code with SIMD vectorization. After `0.37.0`, stanli's own C++
+  JIT ([`libs/microjit`](../libs/microjit/README.md)) has replaced the Cranelift
+  JIT.
 - **Specialized C++ kernels and libraries:** SUNDIALS (ODE/DAE/algebra
   solvers), Eigen, Boost, fused GLM kernels, and special CDF kernels that
   remain outside the Stan stdlib, plus the NUTS/L-BFGS/Pathfinder/ADVI/Laplace

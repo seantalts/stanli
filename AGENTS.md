@@ -26,7 +26,7 @@ so far:
   engine's choice. What it computes, including how a sum associates, is
   stated in the IR, so the interpreter and the JIT give the same bits on
   the same prepared program.
-- **One fact, one place.** State a threshold, a predicate or a function's meaning once. Passes share it, and C++ and Rust share it through `stanli_jit.h`.
+- **One fact, one place.** State a threshold, a predicate or a function's meaning once. Passes share it, and the runtime and the code that the JIT generates share it through `stanli_jit.h`.
 - **Remove the bug class.** When a bug appears twice, make it hard to write. Example: do not hold a reference into `Module::ops` across a call that can grow it.
 - **A check covers only what it runs.** Run sanitizers with the changed code switched on. Test accuracy in the tails. Report only runs that finished at the final commit.
 - **Fix the cause before adding a cap.** If a cutoff or a list of opcodes stays, put the measurement that justifies it next to it.

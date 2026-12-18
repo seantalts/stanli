@@ -16,7 +16,7 @@ pip install stanli
 
 That is the entire install. The wheel (~11 MB) depends only on `numpy>=1.22`
 and bundles the embedded `stanc3` compiler, Stan Math, and the StanLIR runtime
-with async Cranelift native JIT compilation (plus Apple Accelerate BLAS on
+with a native JIT that compiles in the background (plus Apple Accelerate BLAS on
 macOS). No C++ compiler, no `make`, and no CmdStan checkout required.
 
 ## Highlights
@@ -72,7 +72,7 @@ model = stanli.Model(
 Four chains run in parallel by default (`seed=None` draws a fresh seed). Each
 chain has its own executor and RNG stream, so parallel runs are byte-identical
 to sequential runs. Sampling starts immediately in the StanLIR interpreter
-while the Cranelift JIT compiles hot programs to machine code in the
+while the JIT compiles hot programs to machine code in the
 background.
 
 Progress and per-chain timing print in CmdStan format every `refresh`

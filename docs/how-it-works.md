@@ -70,17 +70,18 @@ Everything in stanli obeys three design principles from
   |  4. Stdlib density inlining + automatic Stage::Data propto pruning      |
   |  5. High-IR parallel loop outlining (OP_PAR_FOR / ParForTeam)           |
   |  6. Joint FwdBwd reverse AD (ReverseAd -> kForBlock loops)              |
-  |  7. 64-lane BlockLoopPlan ("PLN1") + lower_to_core -> StanLIR-Core      |
+  |  7. 64-lane BlockLoopPlan + lower_to_core -> StanLIR-Core               |
   +-------------------------------------------------------------------------+
          |
          +-----------------------------+-----------------------------+
          v                             v                             v
   +------------------+      +---------------------+      +-------------------+
-  | Native Cranelift |      |  WASM SIMD128 JIT   |      | Flat Pre-Decoded  |
-  | JIT (SLR1+PLN1)  |      | (jit_microjit +     |      | Bytecode VM       |
-  | Async background |      |  compile_wasm)      |      | (VmFunc)          |
-  | compile, 64-lane |      | Zero-copy shared    |      | Instant startup,  |
-  | SIMD, W^X safe   |      | memory, f64x2       |      | fallback & oracle |
+  | Native JIT       |      |  WASM SIMD128 JIT   |      | Flat Pre-Decoded  |
+  | (jit_microjit +  |      | (jit_microjit +     |      | Bytecode VM       |
+  |  libs/microjit)  |      |  compile_wasm)      |      | (VmFunc)          |
+  | Async background |      | Zero-copy shared    |      | Instant startup,  |
+  | compile, 64-lane |      | memory, f64x2       |      | fallback & oracle |
+  | SIMD, W^X safe   |      |                     |      |                   |
   +------------------+      +---------------------+      +-------------------+
          \                             |                             /
           +----------------------------+----------------------------+
@@ -98,7 +99,7 @@ StanLIR eliminates whole classes of structural compiler bugs by construction:
 - **One TableGen-lite schema ([`tools/ir_schema/ops.py`](../tools/ir_schema/ops.py)):**
   every opcode, sub-op, `BLOCK_*` callout descriptor, effect trait (`Pure`,
   `MayThrow`, `NonDet`, `WritesAdj`), arity bound, and legal stage is declared
-  once and generated into C++ and Rust in lockstep.
+  once and generated into the C++ header `stanlir_ops_gen.hpp`.
 - **Safe-by-construction C++ IR ([`stanlir.hpp`](../runtime/include/stanli/stanlir.hpp)):**
   `Module::op(OpId)` returns `Op` by value (preventing dangling references),
   typed IDs (`OpId`, `ValueId`, `RegionId`, `FuncId`, `SiteId`) prevent index
@@ -165,7 +166,7 @@ canonical 7-phase schedule (inspectable via `--dump-passes`):
 7. **Reverse-Mode AD, `BlockLoopPlan`, and StanLIR-Core:** run `ReverseAd`
    ([`stanlir_ad.cpp`](../runtime/src/stanlir_ad.cpp)) for Joint `FwdBwd` (or
    split `Fwd`/`Bwd` for multi-sweep callbacks), build 64-lane `BlockLoopPlan`
-   (`PLN1`, [`stanlir_block_plan.cpp`](../runtime/src/stanlir_block_plan.cpp)),
+   ([`stanlir_block_plan.cpp`](../runtime/src/stanlir_block_plan.cpp)),
    and lower to **StanLIR-Core** ([`stanlir_core.cpp`](../runtime/src/stanlir_core.cpp)).
 
 See [hacking.md](hacking.md#the-stanlir-pipeline) for the full file map and
@@ -211,7 +212,7 @@ stanli draws a sharp boundary between **distributions (in Stan)** and
     tables.
 - **No generated C++ density kernels:** the scalar densities, CDFs and LPMFs
   of `runtime/stdlib/scalar/` run only as the StanLIR that the inline pass
-  makes, on the interpreter, the Cranelift JIT and the WASM JIT alike.
+  makes, on the interpreter, the native JIT and the WASM JIT alike.
 - **Pure-double BLAS/LAPACK primitives underneath:** matrix multiplication,
   Cholesky decompositions, triangular solves, QR/SVD, and eigendecompositions
   stay as pure-double C++ kernels under [`runtime/kernels/`](../runtime/kernels/)—
@@ -252,8 +253,8 @@ preallocated register/slot machine** from millisecond zero:
   with resolved frame offsets, direct kernel descriptors, and cached 64-lane
   `BlockLoopPlan` executors—never a recursive tree-walker. It serves three
   roles:
-  1. **Instant zero-compile startup** while the background Cranelift JIT
-     compiles.
+  1. **Instant startup with no compile wait** while the JIT compiles in the
+     background.
   2. **Universal W^X / no-JIT fallback** where executable mappings are denied.
   3. **Bit-exact reference oracle** cross-checked against both JITs in CI.
 
@@ -263,7 +264,7 @@ Alongside StanLIR, a double-only tree-walking MIR interpreter, **`MirInterp`**
 standalone tuple-returning functions, and `stanli_check --interp`—and never
 runs in the sampler's `log_prob` gradient hot loop.
 
-## Two zero-C++-compiler JITs over the same Core IR
+## Two JITs over the same Core IR, with no C++ compiler
 
 Both JIT backends consume verified `StanLIR-Core` and share the single-source
 C++ `BlockLoopPlan` planner
@@ -271,13 +272,16 @@ C++ `BlockLoopPlan` planner
 duplicates loop planning and all three engines agree bit-for-bit on tiles,
 bounds checks, and compensated reductions.
 
-### 1. Native Cranelift JIT (`rust/stanli_jit`)
+### 1. Native JIT (`jit_microjit.hpp` + `libs/microjit`)
 
-The native JIT ([`rust/stanli_jit/README.md`](../rust/stanli_jit/README.md),
-[`rust/stanli_jit/src/`](../rust/stanli_jit/src/),
-[`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp)) reads the
-compact `SLR1` wire format with its trailing `PLN1` `BlockLoopPlan` section and
-compiles hot programs to native x86-64 or AArch64 machine code:
+The native JIT ([`jit_microjit.hpp`](../runtime/src/jit_microjit.hpp),
+[`libs/microjit`](../libs/microjit/README.md),
+[`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp)) is plain
+C++17 and needs no other toolchain. Its frontend reads the post-AD
+StanLIR-Core `ir::Module` directly and lowers each function to microjit's
+SSA IR. microjit then emits ARM64 (NEON) or x86-64 (SSE2, SSE4.1, or AVX2
+with FMA) machine code under the AAPCS64, Apple, SysV or Win64 calling
+convention:
 
 - **Background compilation with seamless handoff:** under
   `JitMode::Auto`, sampling starts immediately on `VmFunc`. Heavy or
@@ -290,27 +294,26 @@ compiles hot programs to native x86-64 or AArch64 machine code:
   forces VM-only). Because `VmFunc` and the JIT agree bit-for-bit on finite
   values (comparing NaNs by class), draws never depend on which step the
   handoff occurs.
-- **64-lane SIMD register fusion + native `BLOCK_*` callouts:**
-  [`block_simd.rs`](../rust/stanli_jit/src/lower/block_simd.rs) fuses algebraic
-  glue in Cranelift's 128-bit `F64X2` registers instead of spilling temporaries
-  to stack tiles, while dispatching heavy transcendentals (`log`, `exp`,
-  `log1p`, `log1m`, `pow`, `lgamma`, `digamma`, `erfc`, `log1p_exp`,
-  `inv_logit`) to native C++ `BLOCK_*` routines backed by **Apple Accelerate
-  `vForce` / NEON** on macOS and **Eigen AVX2 (4-wide)** on x86-64.
-- **16-byte explicit stack-slot alignment:**
-  [`lower/mod.rs`](../rust/stanli_jit/src/lower/mod.rs) aligns every explicit
-  stack slot to 16 bytes so 128-bit spills never straddle cache lines or 16 KB
-  page boundaries on Apple silicon.
+- **The interpreter's arithmetic, in machine code:** generated code computes
+  each op in the interpreter's order with the interpreter's own functions,
+  and it runs `FOR_BLOCK` loops from the interpreter's block programs. An op
+  that the JIT does not lower yet calls the interpreter for that op alone.
+- **64-lane SIMD loops + native `BLOCK_*` callouts:** vector loops take their
+  width from the target (two lanes with NEON or SSE, four with AVX2). Heavy
+  transcendentals (`log`, `exp`, `log1p`, `log1m`, `pow`, `lgamma`,
+  `digamma`, `erfc`, `log1p_exp`, `inv_logit`) go to native C++ `BLOCK_*`
+  routines.
 - **Clean W^X and `fork()` safety:**
-  [`memory.rs`](../rust/stanli_jit/src/memory.rs) handles OS-specific W^X
-  transitions (`MAP_JIT` + `pthread_jit_write_protect_np` on macOS arm64,
-  `mmap`/`mprotect` on Linux/macOS x86-64, `VirtualAlloc`/`VirtualProtect` on
-  Windows) and tracks a `pthread_atfork` epoch, falling back cleanly to
-  `VmFunc` if the OS denies executable mappings.
+  [`exec.hpp`](../libs/microjit/include/microjit/exec.hpp) handles the
+  W^X rules of each OS (`MAP_JIT` + `pthread_jit_write_protect_np` on macOS
+  arm64, `mmap`/`mprotect` on other POSIX systems, `VirtualAlloc`/`VirtualProtect`
+  with registered unwind data on Windows). A child process after `fork()`
+  installs its own copy of the code. If the OS denies executable mappings,
+  the runner falls back cleanly to `VmFunc`.
 
 ### 2. WASM SIMD128 JIT (`jit_microjit.hpp` + `microjit::compile_wasm`)
 
-For browser and Node.js WebAssembly builds, the C++ JIT's frontend
+For browser and Node.js WebAssembly builds, the same frontend
 ([`jit_microjit.hpp`](../runtime/src/jit_microjit.hpp)) lowers
 StanLIR-Core to [microjit](../libs/microjit/README.md)'s SSA IR, as it does
 for ARM64 and x86-64, and `microjit::compile_wasm` encodes it as one
@@ -422,7 +425,7 @@ Explicit `for` loops are idiomatic in Stan and optimized at four layers:
 2. **Loop-table recording & data folding:** `pass_loop_data_tables` collapses
    data-driven indexing and branching into flat constant tables at model load.
 3. **Stdlib inlining & 64-lane `kForBlock` SIMD:** inlined densities and
-   reduction/map loops lower into 64-lane `BlockLoopPlan` (`PLN1`) chunks
+   reduction/map loops lower into 64-lane `BlockLoopPlan` chunks
    fusing gathers, broadcasts, and target accumulations in registers.
 4. **Within-chain parallelism (`OP_PAR_FOR`):** long independent `log_prob`
    loops outline automatically into deterministic parallel chunks.
@@ -448,7 +451,7 @@ numerical guarantees:
   tile turns non-finite—replicated identically across `VmFunc` and both JITs.
 - **Bit-identical interpreter and JIT:** fixed reduction order,
   `-ffp-contract=off` in C++, shared `BlockLoopPlan`, and shared math callouts
-  guarantee **`VmFunc == Cranelift JIT` bit-for-bit** on finite values (and
+  guarantee **`VmFunc == JIT` bit-for-bit** on finite values (and
   matching NaN class, per [`TESTING.md`](../TESTING.md#numerical-policy)) on
   the same prepared program and platform.
 - **Verification is not correctness:** schema codegen and `verify_module`
@@ -460,7 +463,7 @@ numerical guarantees:
 | **Unoptimized vs. optimized IR** | Pass transformation bugs |
 | **Reverse AD vs. finite differences** | Differentiation and pullback bugs |
 | **stanli vs. CmdStan corpus** | Language semantics, log density, gradient, and `write_array` parity ([every model](../TESTING.md#every-model)) |
-| **Interpreter (`VmFunc`) vs. Cranelift & WASM JITs** | Backend semantic divergence and bit-exactness regressions |
+| **Interpreter (`VmFunc`) vs. native & WASM JITs** | Backend semantic divergence and bit-exactness regressions |
 | **stanli vs. 80-digit `mpmath`** | Tail accuracy, overflow, and cancellation bugs across extreme edge grids |
 | **Randomized differential fuzzer** | Nested loops, broadcasting, conditional guards, and boundary edge cases |
 

@@ -2,7 +2,7 @@
 
 This document tracks repeatable performance benchmarks for:
 
-1. **Native StanLIR bytecode interpreter** (`STANLI_DISABLE_JIT=1`), which also determines first-gradient latency before background Cranelift JIT compilation finishes.
+1. **Native StanLIR bytecode interpreter** (`STANLI_DISABLE_JIT=1`), which also determines first-gradient latency before the JIT finishes compiling in the background.
 2. **Browser WebAssembly runtime** (`build-wasm/stanli.js` + `build-wasm/stanli.wasm`, executed under Node via [`tools/bench_wasm.cjs`](../tools/bench_wasm.cjs)), using the default WebAssembly SIMD128 JIT with bytecode-interpreter fallback.
 3. **WASM artifact size** (`stanli.wasm` and `stanli.js`, raw and level-9 gzip bytes).
 
@@ -92,7 +92,7 @@ Each round runs fresh single-threaded processes (`STAN_NUM_THREADS=1`, `OMP_NUM_
 
 ### Key Takeaways
 
-These numbers come from a separate run from the `5f0d61248` numbers in Git history; the two builds were not timed in pairs. Treat changes of a few percent as noise.
+These numbers come from a separate run from the `5f0d61248` numbers in Git history; the two builds were not timed in pairs. Treat changes of a few percent as noise. Both runs predate stanli's C++ JIT: their native JIT columns measure the Cranelift JIT that stanli used then.
 
 - **Browser WASM gradients are 1.29x faster than in `0.36.0`** (suite geomean `12.03 → 9.349 µs/grad`), and WASM is now within **2.03x** of the native Cranelift JIT across the 13-model suite (was 2.53x). The largest gains: `butterfly-multi_occupancy` **1.92x** (`45.93 → 23.92 µs`), `arK` **1.72x** (`1.874 → 1.087 µs`), `earnings-logearn_interaction` **1.70x** (`5.400 → 3.178 µs`), `radon_all-radon_pooled` **1.48x** (`26.56 → 17.94 µs`) and both `eight_schools` models (**1.42x** and **1.45x**). `wells_data-wells_daae_c_model` and `election88_full` are unchanged.
 - **Native Cranelift JIT** is about flat (`4.748 → 4.599 µs/grad` geomean); `ecdc0401-covid19imperial_v2` is 1.21x faster (`142.4 → 118.1 µs`).

@@ -1,7 +1,7 @@
 # Language and probability-function coverage
 
 stanli implements Stan's core probability functions, scalar and matrix math,
-and parameter transforms, compiling models through StanLIR to a native Cranelift
+and parameter transforms, compiling models through StanLIR to a native
 JIT (x86-64 and ARM64) or a WebAssembly SIMD128 JIT in the browser. If a model
 uses an unsupported overload or construct, stanli stops with an explicit error —
 it never substitutes an approximation.
