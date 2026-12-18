@@ -8,5 +8,4 @@
 // namespace. A source with a namespace-scope using-directive goes last.
 
 #include "matrix_factor.cpp"  // NOLINT(bugprone-suspicious-include)
-#include "matrix_mvn.cpp"     // NOLINT(bugprone-suspicious-include)
 #include "matrix_fns.cpp"     // NOLINT(bugprone-suspicious-include)

@@ -434,6 +434,7 @@ set_source_files_properties(runtime/src/build_id.cpp PROPERTIES
 # (the CRAN flags).
 set(STANLI_MATRIX_KERNEL_SOURCES
   runtime/kernels/unity_matrix_factor.cpp
+  runtime/kernels/matrix_mvn.cpp
   runtime/kernels/unity_matrix_product.cpp
   runtime/kernels/unity_matrix_gp.cpp
   runtime/kernels/elementwise.cpp
@@ -464,9 +465,13 @@ set(STANLI_MATRIX_KERNEL_SOURCES
 # Some hot sources stay single because GCC inlines less inside a bundle, and
 # that made small models up to 9% slower on x86-64: stanlir_ad.cpp (Stan Math's
 # scalar functions in its derivative rules), stanlir_model_runner.cpp (the
-# Executor gradient path), fused_glm_gather.cpp and elementwise.cpp. Before
-# adding a hot kernel to a bundle, compare instructions per gradient on Linux
-# GCC with perf stat.
+# Executor gradient path), fused_glm_gather.cpp and elementwise.cpp. So does
+# matrix_mvn.cpp: next to matrix_factor.cpp and matrix_fns.cpp, GCC 13 called
+# Eigen's LDLT::compute and DenseStorage::resize out of line from its
+# densities, and s2_cosy and ch15_m15_7 ran about 3% more instructions per
+# gradient (compiled alone it adds about 8 s to the serial GCC -g -O2 build).
+# Before adding a hot kernel to a bundle, compare instructions per gradient on
+# Linux GCC with perf stat.
 set(STANLI_RUNTIME_SOURCES
   runtime/src/unity_registries.cpp
   runtime/src/stanlir_model_runner.cpp

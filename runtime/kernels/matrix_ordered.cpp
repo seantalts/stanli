@@ -863,7 +863,11 @@ int64_t clglm_scratch(const KernelShape& shape) {
   return recorded_tail_scratch<3>(shape);
 }
 
-void clglm_rows_fwd(KernelCtx& ctx, const GlmLayout& layout) {
+// Out of line, so that its loops get registers of their own. Inlined into
+// clglm_fwd, next to the Stan Math call, GCC 13 stored a register to the
+// stack on every trip of the outer-product loop below, and
+// grsm_latent_reg_irt took 5% more cycles per gradient on x86-64.
+[[gnu::noinline]] void clglm_rows_fwd(KernelCtx& ctx, const GlmLayout& layout) {
   static constexpr const char* function = "categorical_logit_glm_lpmf";
   const int64_t rows = layout.rows, cols = layout.cols;
   const int64_t classes = ctx.in[1].len;
