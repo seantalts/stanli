@@ -557,14 +557,18 @@ void cumsum_bwd(KernelCtx& ctx) {
     ctx.in_adj[0].data[0] += ctx.out_adj;
     return;
   }
-  double* radj = ctx.out_adj_vec.data;
+  // The adjoint of x[i] is the sum of the output adjoints from i to the end
+  // of its row, added right to left. The output adjoints are an input of
+  // the backward pass, so the running sum lives in a local.
+  const double* radj = ctx.out_adj_vec.data;
   const int64_t width = cumsum_width(ctx);
   for (int64_t row = 0; width > 0 && row < ctx.out.len; row += width) {
-    for (int64_t i = row + width - 1; i > row; --i) {
-      ctx.in_adj[0].data[i] += radj[i];
-      radj[i - 1] += radj[i];
+    double acc = radj[row + width - 1];
+    ctx.in_adj[0].data[row + width - 1] += acc;
+    for (int64_t i = row + width - 2; i >= row; --i) {
+      acc = radj[i] + acc;
+      ctx.in_adj[0].data[i] += acc;
     }
-    ctx.in_adj[0].data[row] += radj[row];
   }
 }
 

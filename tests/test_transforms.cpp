@@ -11,6 +11,7 @@
 #include <stan/math.hpp>
 #include <cfloat>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
@@ -532,6 +533,65 @@ static void run_grouped_cumsum() {
       expect_eq("grouped cumsum value" + at, out[r * width + j], o[j]);
       expect_eq("grouped cumsum adjoint" + at, x_adj[r * width + j], a[j]);
     }
+  }
+}
+
+// OP_CUMSUM's backward pass reads the output adjoints and must not write
+// them: the StanLIR effect model counts them as reads, so a later reader of
+// the same cells would see the suffix sums instead. The input adjoints are
+// the suffix sums, added right to left, on top of what the cells held.
+static void run_cumsum_bwd_keeps_out_adj() {
+  using namespace stanli;
+  const Kernel& k = *find_kernel(OP_CUMSUM);
+  struct Case {
+    int64_t rows, width;
+    bool grouped;
+  };
+  for (const Case c : {Case{1, 7, false}, Case{3, 5, true}, Case{4, 1, true},
+                       Case{1, 2, true}}) {
+    const int64_t n = c.rows * c.width;
+    std::vector<double> x(n), dout(n), out(n);
+    for (int64_t i = 0; i < n; ++i) {
+      x[i] = 0.3 * (double)(i % 4) - 0.7;
+      dout[i] = 0.1 * (double)(i * 3 % 7) - 0.2 + 1e-17 * (double)i;
+    }
+    const std::vector<double> dout_before = dout;
+    std::vector<double> x_adj(n, 0.25);
+    const int idata[3] = {(int)c.rows, (int)c.width, 0};
+    KernelCtx ctx;
+    ctx.n_in = 1;
+    if (c.grouped) {
+      ctx.idata = idata;
+      ctx.n_idata = 3;
+    }
+    ctx.in[0] = {x.data(), n};
+    ctx.out = {out.data(), n};
+    k.forward(ctx);
+    ctx.in_adj[0] = {x_adj.data(), n};
+    ctx.out_adj_vec = {dout.data(), n};
+    k.backward(ctx);
+    const std::string tag = "cumsum bwd rows=" + std::to_string(c.rows) +
+                            " width=" + std::to_string(c.width);
+    expect_true(tag + " leaves out_adj_vec unchanged",
+                std::memcmp(dout.data(), dout_before.data(),
+                            sizeof(double) * (size_t)n) == 0);
+    std::vector<double> suffix(n);
+    for (int64_t r = 0; r < c.rows; ++r) {
+      double acc = 0.0;
+      for (int64_t j = c.width - 1; j >= 0; --j) {
+        const int64_t i = r * c.width + j;
+        acc = j == c.width - 1 ? dout_before[i] : dout_before[i] + acc;
+        suffix[i] = acc;
+        expect_eq(tag + " adjoint " + std::to_string(i), x_adj[i], 0.25 + acc);
+      }
+    }
+    // A second backward call over the same seeds adds the same amounts
+    // again; when the first call turned the seeds into suffix sums, the
+    // second call added more.
+    k.backward(ctx);
+    for (int64_t i = 0; i < n; ++i)
+      expect_eq(tag + " second backward adds the same " + std::to_string(i),
+                x_adj[i], (0.25 + suffix[i]) + suffix[i]);
   }
 }
 
@@ -2196,6 +2256,7 @@ int main() {
                      1, 0);
   run_zero_size_cumsum();
   run_grouped_cumsum();
+  run_cumsum_bwd_keeps_out_adj();
   test_lu_true_values();
   {
     const LuRun wide = run_lu_kernel({0.0, 1.0}, -1e308, 1e308, 1.0, 1.0);
