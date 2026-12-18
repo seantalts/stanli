@@ -55,10 +55,7 @@ let prune_portable_procedures (mir : Middle.Program.Typed.t) =
       [mir.prepare_data; mir.log_prob; mir.generate_quantities; mir.transform_inits] in
   let bodies = Hashtbl.create 16 in
   (* A function with @vjp(g) or @grad(g) reaches g, which the runtime calls
-     in its place, though no body need name g. An annotation keeps the name
-     as written, while a definition named after a C++ keyword (such as
-     [delete]) is renamed [_stan_delete], so the name is mangled the same
-     way before it is looked up. *)
+     in its place, though no body need name g. *)
   let pullbacks = Hashtbl.create 16 in
   List.iter
     (fun (fn : Middle.Stmt.Located.t Middle.Program.fun_def) ->
@@ -67,9 +64,7 @@ let prune_portable_procedures (mir : Middle.Program.Typed.t) =
         (fun (a : Middle.Annotation.t) ->
           if String.equal a.name "vjp" || String.equal a.name "grad" then
             List.iter
-              (fun g ->
-                Hashtbl.add pullbacks fn.fdname
-                  (Stan_math_backend.Mangle.add_prefix_to_kwrds g))
+              (Hashtbl.add pullbacks fn.fdname)
               a.args)
         fn.fdannotations)
     mir.functions_block;
@@ -87,32 +82,62 @@ let prune_portable_procedures (mir : Middle.Program.Typed.t) =
           (List.rev_append (Function_names.elements found) rest) in
   let reachable = closure Function_names.empty (Function_names.elements roots) in
   { mir with
-    reverse_mode_log_prob= []
-  ; unconstrain_array= []
-  ; functions_block=
+    functions_block=
       List.filter
         (fun (fn : Middle.Stmt.Located.t Middle.Program.fun_def) ->
           Function_names.mem fn.fdname reachable)
         mir.functions_block }
 
-let compile_mir_at_level
-    ?(include_source = Driver.Flags.default.include_source)
-    ?(stdlib_mode = false) ~optimization_level ~model_name (code : string) =
-  let flags =
-    {Driver.Flags.default with optimization_level; include_source; stdlib_mode}
-  in
+(* The annotations that stanli acts on, with the types that each may
+   annotate; the frontend warns about any other. *)
+let recognized_annotation name args (typ : Middle.UnsizedType.t) =
+  let on_function = match typ with UFun _ -> true | _ -> false in
+  match (name, args) with
+  | ("vjp" | "grad" | "vectorize"), _ | "extern", [] ->
+      if on_function then `Fine else `WrongType
+  | "latent", [] -> if on_function then `WrongType else `Fine
+  | _ -> `Unknown
+
+(* stanc3's per-compilation state: the fresh-name counter, where #include
+   reads from, and the model name that the typechecker reserves. A name
+   that looks like a file path, such as "dir/name.stan", names the model
+   name_model, as stanc3 does. *)
+let reset_frontend_state ~include_source model_name =
+  Common.Gensym.reset_danger_use_cautiously ();
+  Frontend.Include_files.include_provider := include_source;
+  let base =
+    Common.Files.remove_dotstan
+      (List.hd (List.rev (String.split_on_char '/' model_name))) in
+  Frontend.Typechecker.model_name :=
+    if String.equal model_name base then model_name else base ^ "_model"
+
+(* Parse, typecheck and translate to MIR, passing the parser, annotation,
+   type and deprecation warnings to [warn] in that order. *)
+let frontend_mir ~warn ~stdlib_mode ~model_name code =
+  let ast, parser_warnings = Frontend.Parse.parse_program (`Code code) in
+  warn parser_warnings;
+  Result.bind ast (fun ast ->
+      warn (Frontend.Annotations.find_unrecognized recognized_annotation ast);
+      match
+        Frontend.Typechecker.check_program ~allow_undefined_functions:false
+          ~stdlib_mode ast
+      with
+      | Error error -> Error (Frontend.Errors.Semantic_error error)
+      | Ok (typed, type_warnings) ->
+          warn type_warnings;
+          warn (Frontend.Deprecation_analysis.collect_warnings typed);
+          Ok (Frontend.Ast_to_Mir.trans_prog model_name typed))
+
+let lower_mir ?(include_source = Frontend.Include_files.FileSystemPaths [])
+    ?(stdlib_mode = false) ~model_name (code : string) =
   let warnings = ref [] in
-  let output : Driver.Entry.other_output -> unit = function
-    | Warnings emitted -> warnings := !warnings @ emitted
-    | Formatted _ | DebugOutput _ | Memory_patterns _ | Info _ | Version _
-     |Generated _ ->
-        () in
+  let warn emitted = warnings := !warnings @ emitted in
   let result =
     match
       Common.ICE.with_exn_message (fun () ->
-          Driver.Entry.stan2mir
-            ~allowed_annotations:Stan_math_backend.Annotations.recognized_annotation
-            model_name (`Code code) flags output)
+          reset_frontend_state ~include_source model_name;
+          Result.map Stanli_transform_mir.trans_prog
+            (frontend_mir ~warn ~stdlib_mode ~model_name code))
     with
     | Error internal -> Error (Internal_error internal)
     | Ok (Error error) -> Error (Frontend_error error)
@@ -142,7 +167,7 @@ let split mir = guard (fun () -> Stanli_tuples.scalarize mir)
    Three O1 passes are off. Turning them off changed no byte of portable MIR
    for any of the 2,873 corpus and test models, in the default
    and model-only modes. optimize_soa rewrites only reverse_mode_log_prob,
-   which is dropped before the suite runs. allow_uninitialized_decls turns
+   which stanli's transform never writes. allow_uninitialized_decls turns
    Default into Uninit, and the encoder writes both the same way. For
    block_fixing the evidence is only that sweep. *)
 let production_settings =
@@ -155,23 +180,17 @@ let production_settings =
   ; allow_uninitialized_decls= false
   ; block_fixing= false }
 
-(* [settings = None] returns the transformed O0 MIR. *)
-let compile_with_settings ?include_source ?stdlib_mode
-    ?(prune_unused_sections = true) ?(model_only = false) ~settings ~model_name
-    code =
-  let compiled =
-    compile_mir_at_level ?include_source ?stdlib_mode
-      ~optimization_level:Analysis_and_optimization.Optimize.O0 ~model_name code
-  in
+(* [settings = None] returns the split, unoptimized MIR. *)
+let compile_with_settings ?include_source ?stdlib_mode ?(model_only = false)
+    ~settings ~model_name code =
+  let compiled = lower_mir ?include_source ?stdlib_mode ~model_name code in
   let result =
     match (compiled.result, settings) with
     | Error error, _ -> Error error
     | Ok mir, None -> split mir
     | Ok mir, Some settings -> (
         let pruned =
-          if prune_unused_sections then
-            if model_only then guard (fun () -> prune_portable_procedures mir)
-            else Ok {mir with reverse_mode_log_prob= []; unconstrain_array= []}
+          if model_only then guard (fun () -> prune_portable_procedures mir)
           else Ok mir in
         match Result.bind pruned split with
         | Error error -> Error error
@@ -250,15 +269,15 @@ let parse_pass_override = function
       |> Result.map (fun settings -> Only settings)
 
 let compile_mir ?include_source ?stdlib_mode ?(cache_signatures = true)
-    ?prune_unused_sections ?model_only ?passes ~model_name code =
+    ?model_only ?passes ~model_name code =
   let settings =
     match passes with
     | None | Some Shipping -> Some production_settings
     | Some No_passes -> None
     | Some (Only settings) -> Some {settings with preserve_stability= true} in
   let compile () =
-    compile_with_settings ?include_source ?stdlib_mode ?prune_unused_sections
-      ?model_only ~settings ~model_name code in
+    compile_with_settings ?include_source ?stdlib_mode ?model_only ~settings
+      ~model_name code in
   if cache_signatures then
     Frontend.SignatureMismatch.with_stanlib_cache compile
   else compile ()

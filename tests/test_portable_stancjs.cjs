@@ -192,5 +192,24 @@ if (nativeBad.status === 0 ||
     !String(bad.errors[1]).includes(badCode.trim()))
   fail("JavaScript and native frontend diagnostics differ");
 
+// A filename that is not a string is converted with String(), as in stanc.js,
+// and the error still starts with its heading. Undefined and null print no
+// filename.
+const named = compile("embedded_model", badCode, undefined, "model.stan");
+if (!String(named.errors[1]).includes("model.stan:1:"))
+  fail("string filename not printed: " + String(named.errors[1]));
+const numbered = compile("embedded_model", badCode, undefined, 42);
+if (!numbered.errors || numbered.result !== undefined ||
+    String(numbered.errors[1]) !==
+        String(named.errors[1]).replace("model.stan:1:", "42:1:"))
+  fail("numeric filename was not printed as \"42\": " +
+       String(numbered.errors && numbered.errors[1]));
+for (const missing of [undefined, null]) {
+  const unnamed = compile("embedded_model", badCode, undefined, missing);
+  if (String(unnamed.errors[1]) !== String(bad.errors[1]))
+    fail(String(missing) + " filename changed the error: " +
+         String(unnamed.errors[1]));
+}
+
 console.log(JSON.stringify({portable_mir_measurements: measurements}, null, 2));
 console.log("test_portable_stancjs OK");

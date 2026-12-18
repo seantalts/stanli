@@ -10,22 +10,26 @@ toolchain and no separate `stanc`.
 
 ## Install
 
+**Prebuilt binaries** ([GitHub Releases](https://github.com/seantalts/stanli/releases/latest)):
+every release ships `stanli-cli-<os>-<arch>.tar.gz` for `darwin-arm64`,
+`darwin-x86_64`, `linux-x86_64`, and `linux-aarch64`, and
+`stanli-cli-windows-x86_64.zip`, each holding the single `stanli` executable
+and its licenses, with checksums in `SHA256SUMS`. Unpack the archive and put
+`stanli` on your `PATH`.
+
 **Homebrew** (macOS and Linux):
 
 ```sh
 brew install seantalts/tap/stanli
 ```
 
-**Install script** (macOS arm64 and x86_64, Linux x86_64 and aarch64). It
-downloads the release archive for your platform, checks it against the
-release's `SHA256SUMS`, and puts `stanli` in `~/.local/bin`:
+**Python**: the `stanli` package installs the same command. It runs the same
+C++ program through the runtime library in the wheel, so it adds no second
+copy of the runtime:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/seantalts/stanli/main/install.sh | sh
+pip install stanli        # or: uv tool install stanli
 ```
-
-Set `STANLI_VERSION=0.38.0` to pick a release, and `STANLI_INSTALL_DIR` to
-install somewhere else.
 
 **Windows** (PowerShell): unpack the release zip into a folder and add that
 folder to your `PATH`:
@@ -37,18 +41,17 @@ $d = "$env:LOCALAPPDATA\stanli"; New-Item -ItemType Directory -Force $d | Out-Nu
 Open a new terminal afterwards. `Get-FileHash -Algorithm SHA256` gives the
 checksum to compare with the release's `SHA256SUMS`.
 
-**Python**: the `stanli` package installs the same command. It runs the same
-C++ program through the runtime library in the wheel, so it adds no second
-copy of the runtime:
+**Optional install script** (macOS arm64 and x86_64, Linux x86_64 and
+aarch64): if you prefer a scripted download, `install.sh` fetches the matching
+release archive, verifies it against `SHA256SUMS`, and installs `stanli` into
+`~/.local/bin`:
 
 ```sh
-pip install stanli        # or: uv tool install stanli
+curl -fsSL https://raw.githubusercontent.com/seantalts/stanli/main/install.sh | sh
 ```
 
-**By hand**: every release has `stanli-cli-<os>-<arch>.tar.gz` for
-`darwin-arm64`, `darwin-x86_64`, `linux-x86_64` and `linux-aarch64`, and
-`stanli-cli-windows-x86_64.zip`, each holding the one executable and its
-licenses, with their checksums in `SHA256SUMS`.
+Set `STANLI_VERSION=0.38.0` to pick a release, and `STANLI_INSTALL_DIR` to
+install somewhere else.
 
 ## Quick start
 

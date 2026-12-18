@@ -27,7 +27,3 @@ mkdir -p "$SRC/$STANC3_DIR"
 
 cp compiler/ocaml/*.ml compiler/ocaml/*.mli "$LOCAL_DIR"/*.ml \
   "$LOCAL_DIR"/dune "$SRC/$STANC3_DIR/"
-if [ "$TARGET" = js ]; then
-  cp "$SRC/src/stancjs/conversion.ml" "$SRC/src/stancjs/conversion.mli" \
-    "$SRC/$STANC3_DIR/"
-fi
