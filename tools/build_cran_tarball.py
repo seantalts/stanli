@@ -9,9 +9,8 @@ runs every model. This script stages that package and builds its tarball:
 
   * r/ as tracked in git, with a DESCRIPTION that links to BH, RcppParallel
     and StanHeaders;
-  * src/runtime/: the runtime sources that CMakeLists.txt compiles into
-    libstanli (STANLI_IR_SOURCES, STANLI_RUNTIME_SOURCES and stanli_shared's
-    own sources), less the excluded ones below, and the headers they include;
+  * src/runtime/: the runtime sources that cmake/StanliSources.cmake lists,
+    less the excluded ones below, and the headers they include;
   * src/veclift/: the JIT's code generator, from libs/veclift: the sources
     that its CMakeLists.txt compiles and all of its headers;
   * src/include/: only the pinned Stan Math, Stan, Eigen and RapidJSON
@@ -191,6 +190,8 @@ STAGED_INCLUDES = ["include", "runtime/include", "runtime/ext", "sundials",
 # package compiles the sources that libs/veclift/CMakeLists.txt lists, and
 # stages them, its private headers and its public headers under src/veclift/.
 VECLIFT = "libs/veclift"
+# The runtime's source lists, which CMakeLists.txt includes.
+SOURCES = "cmake/StanliSources.cmake"
 
 DESCRIPTION_PROVENANCE = "inst/js/stanc.js.src"
 
@@ -236,69 +237,53 @@ class PackagingError(RuntimeError):
 
 # ---------------------------------------------------------------- inventory
 
-def _set_block(text: str, name: str) -> list[str]:
-    match = re.search(r"^set\(%s\s*\n(.*?)\)" % re.escape(name), text,
-                      re.M | re.S)
-    if not match:
-        raise PackagingError(f"CMakeLists.txt has no set({name} ...) block")
-    return _tokens(match.group(1))
-
-
 def _tokens(body: str) -> list[str]:
     return [t for t in re.sub(r"#[^\n]*", "", body).split() if t]
 
 
-def runtime_sources(cmake: str) -> tuple[list[str], list[str]]:
+def runtime_sources(manifest: str) -> tuple[list[str], list[str]]:
     """Returns the (C++, C) runtime sources that libstanli compiles.
 
-    These are STANLI_IR_SOURCES and STANLI_RUNTIME_SOURCES, with whatever
-    list(APPEND) adds to them, the runtime sources of the stanli_shared
-    target, and the runtime C files appended to SUNDIALS_SRC. Sources in
-    EXCLUDED_SOURCES are left out.
+    `manifest` is cmake/StanliSources.cmake: set() lists of repository
+    paths and ${NAME} references to lists defined earlier. The lists that no
+    other list names are the ones libstanli compiles; the package compiles
+    all of them. Sources in EXCLUDED_SOURCES are left out.
     """
-    variables = {"STANLI_MATRIX_KERNEL_SOURCES":
-                 _set_block(cmake, "STANLI_MATRIX_KERNEL_SOURCES")}
-
-    def expand(tokens: list[str]) -> list[str]:
+    body = re.sub(r"#[^\n]*", "", manifest)
+    block = r"set\((\w+)([^()]*)\)"
+    if not re.fullmatch(r"(?:\s*%s)*\s*" % block, body):
+        raise PackagingError(f"{SOURCES} may hold only set() lists")
+    lists: dict[str, list[str]] = {}
+    named: set[str] = set()
+    for match in re.finditer(block, body):
         out = []
-        for token in tokens:
+        for token in match.group(2).split():
             ref = re.fullmatch(r"\$\{(\w+)\}", token)
-            if ref:
-                if ref.group(1) not in variables:
-                    raise PackagingError(f"unknown CMake variable {token}")
-                out.extend(variables[ref.group(1)])
+            if ref and ref.group(1) in lists:
+                named.add(ref.group(1))
+                out.extend(lists[ref.group(1)])
+            elif ref or "$" in token:
+                raise PackagingError(f"{SOURCES}: {match.group(1)} names "
+                                     f"{token}, which is not a list above it")
             else:
                 out.append(token)
-        return out
+        lists[match.group(1)] = out
 
-    cxx = (expand(_set_block(cmake, "STANLI_RUNTIME_SOURCES")) +
-           expand(_set_block(cmake, "STANLI_IR_SOURCES")))
-    for match in re.finditer(
-            r"list\(APPEND\s+STANLI_(?:IR|RUNTIME)_SOURCES\s+([^)]*)\)", cmake):
-        cxx.extend(expand(_tokens(match.group(1))))
-    shared = re.search(r"add_library\(stanli_shared\s+SHARED\s+([^)]*)\)",
-                       cmake)
-    if not shared:
-        raise PackagingError("CMakeLists.txt has no stanli_shared target")
-    cxx.extend(t for t in _tokens(shared.group(1))
-               if t.startswith("runtime/"))
-
-    c = []
-    for match in re.finditer(r"list\(APPEND\s+SUNDIALS_SRC\s+([^)]*)\)",
-                             cmake):
-        c.extend(t for t in _tokens(match.group(1))
-                 if t.startswith("runtime/"))
-
-    def keep(paths: list[str]) -> list[str]:
-        seen, out = set(), []
+    cxx, c, seen = [], [], set()
+    for name, paths in lists.items():
+        if name in named:
+            continue
         for path in paths:
             if path in EXCLUDED_SOURCES or path in seen:
                 continue
             seen.add(path)
-            out.append(path)
-        return out
-
-    return keep(cxx), keep(c)
+            if path.endswith(".cpp"):
+                cxx.append(path)
+            elif path.endswith(".c"):
+                c.append(path)
+            else:
+                raise PackagingError(f"{SOURCES}: {path} is not a source")
+    return cxx, c
 
 
 def veclift_sources(cmake: str) -> list[str]:
@@ -669,12 +654,11 @@ def objects_value(cxx: list[str], c: list[str]) -> str:
 
 def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
           jobs: int) -> dict:
-    cmake = (repo / "CMakeLists.txt").read_text()
-    cxx, c = runtime_sources(cmake)
+    cxx, c = runtime_sources((repo / SOURCES).read_text())
     veclift = veclift_sources((repo / VECLIFT / "CMakeLists.txt").read_text())
     missing = [s for s in cxx + c + veclift if not (repo / s).is_file()]
     if missing:
-        raise PackagingError(f"CMakeLists.txt names missing sources: {missing}")
+        raise PackagingError(f"missing sources: {missing}")
 
     mapping = stage_map(repo)
     cxx += veclift
@@ -987,7 +971,7 @@ def build(out: pathlib.Path, jobs: int) -> tuple[pathlib.Path, dict]:
         raise PackagingError(
             "sources neither compiled nor excluded: " +
             ", ".join(stats["unaccounted"]) +
-            "; add them to CMakeLists.txt or to EXCLUDED_SOURCES")
+            f"; add them to {SOURCES} or to EXCLUDED_SOURCES")
     subprocess.run(["R", "CMD", "build", "--no-build-vignettes", "stanli"],
                    cwd=out, check=True)
     tarballs = sorted(out.glob("stanli_*.tar.gz"))

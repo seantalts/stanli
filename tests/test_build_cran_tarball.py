@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""tools/build_cran_tarball.py without a compiler, R or deps/: the CMake
-source inventory, the -MM output parser, the DESCRIPTION rewrite, the
+"""tools/build_cran_tarball.py without a compiler, R or deps/: the runtime
+source lists, the -MM output parser, the DESCRIPTION rewrite, the
 Makevars templates and lint, and configure's choice of flags."""
 import os
 import pathlib
@@ -14,7 +14,8 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 import build_cran_tarball as cran
 
-CMAKE = """
+MANIFEST = """
+# a comment
 set(STANLI_MATRIX_KERNEL_SOURCES
   runtime/kernels/matrix_a.cpp
   runtime/kernels/matrix_b.cpp)
@@ -26,18 +27,12 @@ set(STANLI_RUNTIME_SOURCES
 set(STANLI_IR_SOURCES
   runtime/src/ir.cpp
   runtime/src/one.cpp)
-if(STANLI_ENABLE_JIT OR EMSCRIPTEN)
-  list(APPEND STANLI_IR_SOURCES runtime/src/jit_helpers.cpp)
-endif()
-list(APPEND SUNDIALS_SRC
-  runtime/kernels/fixed_n1.c ${_sundials}/src/other.c)
-if(NOT EMSCRIPTEN)
-  list(APPEND STANLI_RUNTIME_SOURCES runtime/src/bridgestan_abi.cpp)
-endif()
-add_library(stanli_shared SHARED
+set(STANLI_JIT_SOURCES runtime/src/jit_helpers.cpp)
+set(STANLI_CAPI_SOURCES
   runtime/src/capi.cpp
-  runtime/src/stanc_embed_c.cpp
-  $<TARGET_OBJECTS:stanli_ir_objects>)
+  runtime/src/stanc_embed_c.cpp)
+set(STANLI_FIXED_NVECTOR_SOURCES
+  runtime/kernels/fixed_n1.c)
 """
 
 VECLIFT_CMAKE = """
@@ -69,22 +64,32 @@ NeedsCompilation: yes
 
 
 class InventoryTest(unittest.TestCase):
-    def test_lists_appends_shared_and_c_sources(self):
-        cxx, c = cran.runtime_sources(CMAKE)
+    def test_lists_that_no_list_names_are_compiled(self):
+        cxx, c = cran.runtime_sources(MANIFEST)
         self.assertEqual(cxx, [
             "runtime/src/one.cpp", "runtime/kernels/matrix_a.cpp",
             "runtime/kernels/matrix_b.cpp", "runtime/src/two.cpp",
             "runtime/src/ir.cpp", "runtime/src/jit_helpers.cpp",
-            "runtime/src/bridgestan_abi.cpp", "runtime/src/capi.cpp"])
+            "runtime/src/capi.cpp"])
         self.assertEqual(c, ["runtime/kernels/fixed_n1.c"])
 
     def test_unknown_variable_is_an_error(self):
-        text = CMAKE.replace("${STANLI_MATRIX_KERNEL_SOURCES}", "${NOPE}")
-        with self.assertRaises(cran.PackagingError):
-            cran.runtime_sources(text)
+        for ref in ("${NOPE}", "${STANLI_IR_SOURCES}"):
+            text = MANIFEST.replace("${STANLI_MATRIX_KERNEL_SOURCES}", ref)
+            with self.subTest(ref=ref), \
+                    self.assertRaises(cran.PackagingError):
+                cran.runtime_sources(text)
+
+    def test_anything_but_set_lists_is_an_error(self):
+        for extra in ("if(WIN32)\nendif()",
+                      "list(APPEND STANLI_IR_SOURCES runtime/src/x.cpp)",
+                      "set(STANLI_X runtime/src/x.hpp)"):
+            with self.subTest(extra=extra), \
+                    self.assertRaises(cran.PackagingError):
+                cran.runtime_sources(MANIFEST + extra)
 
     def test_repository_sources_are_all_accounted_for(self):
-        cxx, c = cran.runtime_sources((REPO / "CMakeLists.txt").read_text())
+        cxx, c = cran.runtime_sources((REPO / cran.SOURCES).read_text())
         self.assertIn("runtime/src/capi.cpp", cxx)
         self.assertIn("runtime/src/walnuts.cpp", cxx)
         # The package compiles the native JIT.

@@ -2,10 +2,10 @@
 # Builds the runtime objects with STANLI_NO_STDIO defined and fails if any
 # of them references an entry point R CMD check forbids in compiled code:
 # the standard streams, abort/exit, the assert failure path, sprintf, or the
-# C rand family. The objects are stanli_ir_objects, stanli_runtime_objects
-# and the sources that only the shared library compiles (capi.cpp,
-# function.cpp, build_id.cpp), plus the veclift library (libs/veclift);
-# no file among them is exempt. On macOS it also links those objects into a
+# C rand family. The objects are every object library that the shared
+# library links (stanli_ir_objects, stanli_runtime_objects,
+# stanli_capi_objects, stanli_tbb_stub) and the veclift library
+# (libs/veclift); no file among them is exempt. On macOS it also links those objects into a
 # scratch library and checks that, because the linker adds code from
 # compiler-rt (an availability check there calls __assert_rtn). Not covered:
 # stanc_embed_c.cpp (built only with the embedded compiler), and on Linux the
@@ -40,17 +40,16 @@ if [ ! -x deps/stanc3/stanc ]; then
   EXTRA_FLAGS+=(-DSTANLI_STANC_EXECUTABLE=/usr/bin/true)
 fi
 
-# Unix Makefiles provides a target per object file, which builds the shared
-# library's own sources without linking it (and so without the embedded
-# compiler).
-cmake -B "$BUILD_DIR" -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release \
+# Building the object libraries compiles everything the shared library
+# links without linking it (and so without the embedded compiler).
+OBJECT_TARGETS=(stanli_ir_objects stanli_runtime_objects stanli_capi_objects
+                stanli_tbb_stub)
+cmake -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_FLAGS="-DSTANLI_NO_STDIO -DNDEBUG" \
   "${EXTRA_FLAGS[@]}"
 jobs=$(tools/build_jobs.sh)
-cmake --build "$BUILD_DIR" --target stanli_ir_objects stanli_runtime_objects \
-  veclift --parallel "$jobs"
-cmake --build "$BUILD_DIR" --target runtime/src/capi.cpp.o \
-  runtime/src/function.cpp.o runtime/src/build_id.cpp.o --parallel "$jobs"
+cmake --build "$BUILD_DIR" --target "${OBJECT_TARGETS[@]}" veclift \
+  --parallel "$jobs"
 
 # A symbol is forbidden if either the raw nm name or that name with one
 # leading underscore stripped (the Mach-O C-symbol prefix; Linux ELF adds
@@ -89,15 +88,22 @@ check_imports() {
   rm -f "$raw_file" "$demangled_file"
 }
 
+object_dirs=("$BUILD_DIR/libs/veclift/CMakeFiles/veclift.dir")
+for target in "${OBJECT_TARGETS[@]}"; do
+  object_dirs+=("$BUILD_DIR/CMakeFiles/$target.dir")
+done
 objects=()
-while IFS= read -r -d '' obj; do
-  objects+=("$obj")
-  check_imports "$obj"
-done < <(find "$BUILD_DIR/CMakeFiles/stanli_ir_objects.dir" \
-              "$BUILD_DIR/CMakeFiles/stanli_runtime_objects.dir" \
-              "$BUILD_DIR/CMakeFiles/stanli_shared.dir" \
-              "$BUILD_DIR/libs/veclift/CMakeFiles/veclift.dir" \
-              -name '*.o' -print0)
+for dir in "${object_dirs[@]}"; do
+  if [ ! -d "$dir" ]; then
+    echo "check_no_stdio: no objects in $dir" >&2
+    exit 1
+  fi
+  while IFS= read -r -d '' obj; do
+    objects+=("$obj")
+    check_imports "$obj"
+  done < <(find "$dir" -name '*.o' -print0)
+done
+echo "check_no_stdio: checked ${#objects[@]} objects"
 
 # On macOS the C++ runtime is a system library, so compiler-rt is the only
 # toolchain archive that the linker draws code from. The objects leave the
