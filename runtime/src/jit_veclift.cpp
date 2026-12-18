@@ -415,14 +415,10 @@ Compiled compile(const Module& m,
     // Developer switches that turn veclift's loop passes off.
     mj::CompileOptions copts;
     copts.passes.hoist = debug_env("STANLI_CPP_JIT_NO_HOIST") == nullptr;
-    // Promotion keeps words in registers around loops. On x86-64, with 16
-    // vector registers and none saved across calls, the extra live values
-    // cost more than the loads and stores they save (measured over the
-    // corpus), so it runs on AArch64 only (STANLI_CPP_JIT_PROMOTE=1 turns it
-    // on everywhere, to measure it).
-    copts.passes.promote = (target.isa != mj::Isa::X64 ||
-                            debug_env("STANLI_CPP_JIT_PROMOTE") != nullptr) &&
-                           debug_env("STANLI_CPP_JIT_NO_PROMOTE") == nullptr;
+    // Promotion keeps words in registers around loops. veclift promotes
+    // the most accessed words of each register class, up to half of the
+    // target's registers of that class, so it runs on x86-64 too.
+    copts.passes.promote = debug_env("STANLI_CPP_JIT_NO_PROMOTE") == nullptr;
     // Bytes to align hot loop headers to (default: veclift's choice).
     if (const char* la = debug_env("STANLI_CPP_JIT_LOOP_ALIGN"))
       copts.loop_align = std::atoi(la);
