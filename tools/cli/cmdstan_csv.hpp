@@ -65,6 +65,21 @@ class OutputFile {
 // one chain's adaptation for all of them; stanli writes each file's own.
 std::string csv_preamble(const Invocation& inv, int64_t id);
 
+// CmdStan's _config.json for the CSV file of chain `id`: the same
+// arguments as the `#` lines, nested as CmdStan's structured writer nests
+// them, with the seed the run used. When a run writes one file per chain,
+// each file gets its own config with num_chains=1 and its own output file,
+// the layout that CmdStanPy 2.0's from_csv() reads (it cannot read
+// CmdStan's single config for several chain files).
+std::string config_json(const Invocation& inv, int64_t id);
+
+// "dir/out_3.csv" -> "dir/out_3_config.json".
+std::string config_json_path(const std::string& csv_path);
+
+// Writes config_json() beside `csv_path`, unless save_cmdstan_config=0.
+void write_config_json(const Invocation& inv, const std::string& csv_path,
+                       int64_t id);
+
 // `value` with `digits` significant digits (17: round-trip exact).
 std::string format_number(double value, int digits);
 

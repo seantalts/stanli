@@ -154,23 +154,208 @@ void OutputFile::close() {
     throw std::runtime_error("write to " + path_ + " failed");
 }
 
-std::string csv_preamble(const Invocation& inv, int64_t id) {
-  Arguments args = inv.args;
-  if (id != args.integer("id")) args.set("id", std::to_string(id));
+namespace {
+
+std::string utc_now() {
   const std::time_t now = std::time(nullptr);
   // One thread reads the clock here, so std::gmtime's shared buffer is safe.
   const std::tm utc = *std::gmtime(&now);
   char when[32];
   std::strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S UTC", &utc);
+  return when;
+}
+
+// The arguments as the file of chain `id` records them. A run of several
+// chains writes one file per chain, so each file's own config JSON
+// describes that one chain, as CmdStanPy lays out the runs it starts.
+Arguments chain_arguments(const Invocation& inv, int64_t id, bool per_file) {
+  Arguments args = inv.args;
+  if (id != args.integer("id")) args.set("id", std::to_string(id));
+  if (!per_file) return args;
+  const std::string method = args.method();
+  const std::string chains = "method/" + method + "/num_chains";
+  if (method != "sample" && method != "generate_quantities") return args;
+  const int64_t n = args.integer(chains);
+  if (n <= 1) return args;
+  args.set(chains, "1");
+  args.set("output/file", chain_file(inv.args.text("output/file"), id, (int)n));
+  if (method == "generate_quantities") {
+    const std::string fitted = "method/generate_quantities/fitted_params";
+    args.set(fitted, chain_file(inv.args.text(fitted), id, (int)n));
+  }
+  return args;
+}
+
+std::string json_string(const std::string& s) {
+  std::string out = "\"";
+  for (char ch : s) {
+    const auto c = (unsigned char)ch;
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += ch;
+    } else if (c == '\n') {
+      out += "\\n";
+    } else if (c == '\t') {
+      out += "\\t";
+    } else if (c == '\r') {
+      out += "\\r";
+    } else if (c < 0x20) {
+      out += fmt::format("\\u{:04x}", (unsigned)c);
+    } else {
+      out += ch;
+    }
+  }
+  return out + "\"";
+}
+
+// A real argument as a JSON number: integral values without a decimal
+// point, as CmdStan writes them (10000000, not 1e+07).
+std::string json_real(const std::string& text) {
+  double v = 0;
+  if (!parse_real(text, v) || !std::isfinite(v)) return json_string(text);
+  if (v == std::floor(v) && std::fabs(v) < 1e15)
+    return fmt::format("{}", (long long)v);
+  return fmt::format("{}", v);
+}
+
+// CmdStan's structured writer: "key" : value members, two spaces a level.
+class JsonRecord {
+ public:
+  JsonRecord() : out_("{") {}
+  void begin(const std::string& key) {
+    member(key);
+    out_ += "{";
+    first_.push_back(true);
+  }
+  void end() {
+    // CmdStan breaks the line even in an empty record.
+    first_.pop_back();
+    out_ += "\n" + indent() + "}";
+  }
+  void raw(const std::string& key, const std::string& value) {
+    member(key);
+    out_ += value;
+  }
+  void text(const std::string& key, const std::string& value) {
+    raw(key, json_string(value));
+  }
+  std::string finish() {
+    end();
+    return out_ + "\n";
+  }
+
+ private:
+  void member(const std::string& key) {
+    out_ += first_.back() ? "\n" : ",\n";
+    first_.back() = false;
+    out_ += indent() + json_string(key) + " : ";
+  }
+  std::string indent() const { return std::string(2 * first_.size(), ' '); }
+  std::string out_;
+  std::vector<bool> first_{true};
+};
+
+// CmdStan's keys that stanli's argument table leaves out, with CmdStan's
+// values for them: stanli writes no metric, diagnostic or profile files.
+void cmdstan_only_members(const std::string& path, JsonRecord& j) {
+  if (path == "method/sample/adapt") {
+    j.raw("save_metric", "false");
+  } else if (path == "output") {
+    j.text("diagnostic_file", "");
+    j.text("profile_file", "profile.csv");
+  }
+}
+
+void json_members(const Arguments& args, const Arg& node,
+                  const std::string& path, JsonRecord& j) {
+  using Kind = Arg::Kind;
+  for (const auto& c : node.children) {
+    const std::string p = path.empty() ? c.name : path + "/" + c.name;
+    switch (c.kind) {
+      case Kind::Group:
+        j.begin(c.name);
+        json_members(args, c, p, j);
+        cmdstan_only_members(p, j);
+        j.end();
+        break;
+      case Kind::Choice: {
+        const std::string& chosen = args.text(p);
+        j.begin(c.name);
+        j.text("value", chosen);
+        for (const auto& alt : c.children) {
+          if (alt.name != chosen || alt.unvalued) continue;
+          j.begin(chosen);
+          json_members(args, alt, p + "/" + chosen, j);
+          j.end();
+        }
+        j.end();
+        break;
+      }
+      case Kind::Enum:
+        j.begin(c.name);
+        j.text("value", args.text(p));
+        j.end();
+        break;
+      case Kind::Int:
+        j.raw(c.name, std::to_string(args.integer(p)));
+        break;
+      case Kind::Real:
+        j.raw(c.name, json_real(args.text(p)));
+        break;
+      case Kind::Bool:
+        j.raw(c.name, args.flag(p) ? "true" : "false");
+        break;
+      case Kind::Text:
+        j.text(c.name, args.text(p));
+        break;
+    }
+  }
+}
+
+}  // namespace
+
+std::string csv_preamble(const Invocation& inv, int64_t id) {
+  const Arguments args = chain_arguments(inv, id, false);
   std::string out =
       "# stan_version_major = 2\n"
       "# stan_version_minor = 40\n"
       "# stan_version_patch = 0\n";
   out += "# model = " + model_name(inv.model) + "\n";
-  out += "# start_datetime = " + std::string(when) + "\n";
+  out += "# start_datetime = " + utc_now() + "\n";
   out += args.config_comments();
   out += "# stanli_version = " STANLI_VERSION "\n";
   return out;
+}
+
+std::string config_json_path(const std::string& csv_path) {
+  const size_t slash = csv_path.find_last_of("/\\");
+  const size_t dot = csv_path.rfind('.');
+  // As Python's os.path.splitext: a leading dot starts no extension.
+  const size_t start = slash == std::string::npos ? 0 : slash + 1;
+  const bool has_ext = dot != std::string::npos && dot > start;
+  return (has_ext ? csv_path.substr(0, dot) : csv_path) + "_config.json";
+}
+
+std::string config_json(const Invocation& inv, int64_t id) {
+  const Arguments args = chain_arguments(inv, id, true);
+  JsonRecord j;
+  j.text("stan_major_version", "2");
+  j.text("stan_minor_version", "40");
+  j.text("stan_patch_version", "0");
+  j.text("model_name", model_name(inv.model));
+  j.text("start_datetime", utc_now());
+  json_members(args, cmdstan_arguments(), "", j);
+  j.raw("mpi_enabled", "false");
+  j.text("stanli_version", STANLI_VERSION);
+  return j.finish();
+}
+
+void write_config_json(const Invocation& inv, const std::string& csv_path,
+                       int64_t id) {
+  if (!inv.args.flag("output/save_cmdstan_config")) return;
+  OutputFile f(config_json_path(csv_path));
+  f.write(config_json(inv, id));
+  f.close();
 }
 
 std::string format_number(double value, int digits) {

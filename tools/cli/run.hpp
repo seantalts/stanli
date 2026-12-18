@@ -18,7 +18,8 @@ int run_summary(const Invocation& inv);
 int run_diagnose(const Invocation& inv);
 
 // The model's portable MIR, from the embedded compiler or stanli-compile.
-// Throws tooling::CompileError with the compiler's message.
+// Throws tooling::CompileError with the compiler's message. Prints a seed
+// from the clock to stderr first when the CSV goes to stdout.
 std::string compile_model_source(const Invocation& inv);
 
 // NUTS, streaming each chain's draws to stdout or to its CSV file.

@@ -5,7 +5,13 @@ files, the summary and diagnose tools, and stanli_run's stdout unchanged.
 usage: test_stanli_cli.py STANLI STANLI_RUN
 
 When Rscript with cmdstanr is installed, cmdstanr::read_cmdstan_csv must
-also read every file the methods write.
+also read every file the methods write. When this interpreter has
+CmdStanPy 2.0 or later, its from_csv() must load every method's files through
+the _config.json files beside them.
+
+tests/cmdstan_config/METHOD.json are the _config.json files that CmdStan
+2.40's bernoulli example wrote with save_cmdstan_config=1; stanli's files
+must have the same keys, nested the same way, with the same JSON types.
 """
 import csv
 import io
@@ -137,7 +143,8 @@ def check_sample(work, legacy):
         "data", f"file={work / 'd.json'}", "random", "seed=7", "id=3",
         "output", f"file={out}", "refresh=0")
     files = [out.parent / "out_3.csv", out.parent / "out_4.csv"]
-    assert sorted(out.parent.iterdir()) == files
+    configs = [out.parent / "out_3_config.json", out.parent / "out_4_config.json"]
+    assert sorted(out.parent.iterdir()) == sorted(files + configs)
     # The same chains as the stdout run of the same settings.
     _, expected = stdout_rows(run(*legacy, "--id", "3").stdout)
     got = []
@@ -247,8 +254,10 @@ def check_fixed_param(work):
 def check_optimize(work):
     plain, jac = work / "opt.csv", work / "opt_jacobian.csv"
     run(work / "m.stan", work / "d.json", "optimize", "output", f"file={plain}")
+    # check_laplace's run that optimizes first must start where this one
+    # did, so both name the seed.
     run(work / "m.stan", work / "d.json", "optimize", "jacobian=1", "iter=500",
-        "output", f"file={jac}")
+        "random", "seed=1", "output", f"file={jac}")
     a, b = CmdStanCsv(plain), CmdStanCsv(jac)
     assert a.names == ["lp__"] + PARAMS and len(a.rows) == 1
     assert a.config["method"] == "optimize" and a.config["jacobian"] == "false"
@@ -300,16 +309,17 @@ def check_pathfinder(work):
 def check_laplace(work, mode_csv):
     by_csv, by_json, auto = (work / "laplace_csv.csv", work / "laplace_json.csv",
                              work / "laplace_auto.csv")
+    # One explicit seed for all three: the default comes from the clock.
     run(work / "m.stan", work / "d.json", "laplace", f"mode={mode_csv}",
-        "draws=30", "output", f"file={by_csv}")
+        "draws=30", "random", "seed=1", "output", f"file={by_csv}")
     mode = CmdStanCsv(mode_csv)
     mode_json = work / "mode.json"
     mode_json.write_text(json.dumps({"mu": mode.column("mu")[0],
                                      "sigma": mode.column("sigma")[0]}))
     run(work / "m.stan", work / "d.json", "laplace", f"mode={mode_json}",
-        "draws=30", "output", f"file={by_json}")
+        "draws=30", "random", "seed=1", "output", f"file={by_json}")
     result = run(work / "m.stan", work / "d.json", "laplace", "draws=30",
-                 "output", f"file={auto}")
+                 "random", "seed=1", "output", f"file={auto}")
     assert "optimizing first" in result.stderr
     files = [CmdStanCsv(p) for p in (by_csv, by_json, auto)]
     for f in files:
@@ -653,6 +663,165 @@ def check_small_delta(work):
     print("PASS adapt delta takes any value between 0 and 1")
 
 
+def json_shape(value, path=""):
+    """{key path: JSON type} for every leaf of a config JSON."""
+    if isinstance(value, dict):
+        out = {}
+        for key, child in value.items():
+            out.update(json_shape(child, f"{path}/{key}"))
+        return out
+    kind = type(value).__name__
+    return {path: "number" if kind in ("int", "float") else kind}
+
+
+# Keys that only one side writes. CmdStan's come from the C++ model it
+# compiled (stanc_version, stancflags); stanli's from its own arguments.
+CMDSTAN_ONLY = {"/stanc_version", "/stancflags"}
+STANLI_ONLY = {"/stanli_version", "/threads_per_chain"}
+
+
+def check_config_json(work, files):
+    """CmdStan's _config.json beside every CSV file, in CmdStan's schema."""
+    ref = ROOT / "tests" / "cmdstan_config"
+    by_method = {
+        "sample": files[0],
+        "optimize": work / "opt.csv",
+        "variational": work / "advi_meanfield.csv",
+        "pathfinder": work / "pathfinder.csv",
+        "laplace": work / "laplace_csv.csv",
+        "generate_quantities": work / "gq" / "gq_3.csv",
+        "fixed_param": work / "fp.csv",
+    }
+    for method, csv_file in by_method.items():
+        config = csv_file.with_name(csv_file.stem + "_config.json")
+        got = json.loads(config.read_text())
+        want = json.loads((ref / f"{method}.json").read_text())
+        got_shape = {k: v for k, v in json_shape(got).items()
+                     if k not in STANLI_ONLY}
+        want_shape = {k: v for k, v in json_shape(want).items()
+                      if k not in CMDSTAN_ONLY}
+        assert got_shape == want_shape, (method, set(got_shape.items()) ^
+                                         set(want_shape.items()))
+        # The run's own values, as the CSV's `#` lines record them.
+        header = CmdStanCsv(csv_file).config
+        assert got["random"]["seed"] == int(header["seed"]), method
+        assert got["id"] == int(header["id"]), method
+        assert got["model_name"] == header["model"] == "m_model"
+        assert got["stanli_version"] == VERSION
+        assert Path(got["output"]["file"]).name == csv_file.name, method
+    # Two chains: one config per chain file, each a one-chain run with its
+    # own id and file, which is how CmdStanPy 2.0 finds the chains.
+    for chain, csv_file in zip((3, 4), files):
+        got = json.loads(csv_file.with_name(
+            f"out_{chain}_config.json").read_text())
+        assert got["id"] == chain
+        assert got["method"]["sample"]["num_chains"] == 1
+        assert got["output"]["file"].endswith(f"out_{chain}.csv")
+        assert got["method"]["sample"]["save_warmup"] is True
+        assert got["random"]["seed"] == 7
+    gq = json.loads((work / "gq" / "gq_4_config.json").read_text())
+    assert gq["method"]["generate_quantities"]["fitted_params"].endswith(
+        "out_4.csv")
+    # save_cmdstan_config=0 writes only the CSV file.
+    quiet = work / "quiet"
+    quiet.mkdir()
+    run(work / "m.stan", work / "d.json", "optimize", "output",
+        f"file={quiet / 'o.csv'}", "save_cmdstan_config=0")
+    assert sorted(p.name for p in quiet.iterdir()) == ["o.csv"]
+    assert CmdStanCsv(quiet / "o.csv").config["save_cmdstan_config"] == "false"
+    # The config file is an output: it must not overwrite an input.
+    clash = work / "clash"
+    clash.mkdir()
+    data = clash / "o_config.json"
+    data.write_text(json.dumps(DATA))
+    fails(work / "m.stan", data, "optimize", "output",
+          f"file={clash / 'o.csv'}", says="is also an input")
+    assert json.loads(data.read_text()) == DATA
+    print("PASS _config.json beside every CSV file, in CmdStan 2.40's schema")
+
+
+def check_clock_seed(work):
+    """Without a seed, the seed comes from the clock, as in CmdStan, and the
+    run records it so that it can be repeated."""
+    m, d = work / "m.stan", work / "d.json"
+    short = ["--warmup", "20", "--samples", "5"]
+    first = run(m, d, *short)
+    found = re.search(r"seed=(\d+), from the clock", first.stderr)
+    assert found, first.stderr
+    seed = int(found.group(1))
+    assert 0 <= seed < 2**32
+    # The printed seed repeats the run.
+    assert run(m, d, *short, "--seed", seed).stdout == first.stdout
+    assert "from the clock" not in run(m, d, *short, "--seed", seed).stderr
+    # Two runs at different times use different seeds.
+    import time
+    time.sleep(0.05)
+    again = re.search(r"seed=(\d+)", run(m, d, *short).stderr)
+    assert int(again.group(1)) != seed
+    # A file records the chosen seed in its `#` lines and its config JSON,
+    # marked (Default) as CmdStan marks it.
+    out = work / "clock.csv"
+    result = run(m, d, "sample", "num_warmup=20", "num_samples=5", "output",
+                 f"file={out}", "refresh=0")
+    assert "from the clock" not in result.stderr
+    f = CmdStanCsv(out)
+    assert "#   seed = " + f.config["seed"] + " (Default)" in [
+        line for _, line in f.comments]
+    seed = int(f.config["seed"])
+    config = json.loads((work / "clock_config.json").read_text())
+    assert config["random"]["seed"] == seed
+    repeat = work / "repeat.csv"
+    run(m, d, "sample", "num_warmup=20", "num_samples=5", "random",
+        f"seed={seed}", "output", f"file={repeat}", "refresh=0")
+    assert CmdStanCsv(repeat).rows == f.rows
+    # seed=-1, CmdStan's spelling of the default, also reads the clock.
+    explicit = work / "explicit.csv"
+    run(m, d, "optimize", "random", "seed=-1", "output", f"file={explicit}")
+    value = CmdStanCsv(explicit).config["seed"]
+    assert value.isdigit(), value
+    assert f"#   seed = {value}" in [l for _, l in CmdStanCsv(explicit).comments]
+    fails(m, d, "random", "seed=-2", says="or -1 for a seed from the clock")
+    fails(m, d, "--seed", "4294967296", says="seed must be")
+    print("PASS no seed: a clock seed, printed or recorded, that repeats "
+          "the run")
+
+
+def check_cmdstanpy(work, files):
+    """CmdStanPy 2.0's from_csv() loads every method's files."""
+    try:
+        import cmdstanpy
+    except ImportError:
+        print("SKIP CmdStanPy 2.0 from_csv (cmdstanpy is not installed)")
+        return
+    if int(cmdstanpy.__version__.split(".")[0]) < 2:
+        print(f"SKIP CmdStanPy 2.0 from_csv (cmdstanpy is "
+              f"{cmdstanpy.__version__})")
+        return
+    import warnings
+    warnings.simplefilter("ignore", DeprecationWarning)
+    nuts = files[0].parent
+    for path in (files[0], str(files[0]), [str(f) for f in files],
+                 str(nuts / "out_*.csv"), nuts,
+                 nuts / "out_3_config.json"):
+        fit = cmdstanpy.from_csv(path)
+        assert type(fit).__name__ == "CmdStanMCMC", path
+        assert fit.chains == 2 and fit.chain_ids == [3, 4], path
+        # 20 saved warmup rows, then 10 draws, as the CSV files hold them.
+        assert fit.draws().shape == (10, 2, len(SAMPLER + PARAMS)), path
+        assert fit.draws(inc_warmup=True).shape[0] == 30, path
+        assert fit.stan_variable("mu").shape == (20,), path
+    for name, kind, shape in (("opt.csv", "CmdStanMLE", ()),
+                              ("advi_meanfield.csv", "CmdStanVB", (40,)),
+                              ("pathfinder.csv", "CmdStanPathfinder", (50,)),
+                              ("laplace_csv.csv", "CmdStanLaplace", (30,))):
+        fit = cmdstanpy.from_csv(work / name)
+        assert type(fit).__name__ == kind, (name, type(fit))
+        assert fit.stan_variable("mu").shape == shape, name
+    print(f"PASS CmdStanPy {cmdstanpy.__version__} from_csv() reads sample "
+          "(a file, a list, a glob, a directory), optimize, variational, "
+          "pathfinder and laplace")
+
+
 def check_cmdstanr(work, sample_files):
     rscript = shutil.which("Rscript")
     if not rscript:
@@ -720,6 +889,9 @@ def main():
         check_integer_ranges(work, files)
         check_relative_names_with_equals(work)
         check_small_delta(work)
+        check_config_json(work, files)
+        check_clock_seed(work)
+        check_cmdstanpy(work, files)
         check_cmdstanr(work, files)
 
 

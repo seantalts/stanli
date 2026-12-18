@@ -295,8 +295,10 @@ int run_nuts(const Invocation& inv) {
   }
   header += '\n';
   if (to_file) {
-    for (size_t c = 0; c < files.size(); ++c)
+    for (size_t c = 0; c < files.size(); ++c) {
       files[c]->write(csv_preamble(inv, cfg.chain_id + (int64_t)c) + header);
+      write_config_json(inv, out_paths[c], cfg.chain_id + (int64_t)c);
+    }
   } else {
     std::fputs(header.c_str(), stdout);
   }

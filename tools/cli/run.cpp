@@ -23,8 +23,10 @@ void require(bool ok, const std::string& message) {
 
 uint32_t seed_of(const Arguments& args) {
   const int64_t seed = args.integer("random/seed");
+  // parse_command_line has already replaced -1 with the clock seed.
   require(seed >= 0 && seed <= (int64_t)std::numeric_limits<uint32_t>::max(),
-          "seed must be an integer from 0 to 4294967295");
+          "seed must be an integer from 0 to 4294967295, or -1 for a seed "
+          "from the clock");
   return (uint32_t)seed;
 }
 
@@ -110,8 +112,13 @@ std::vector<std::string> planned_outputs(const Invocation& inv, int n_chains) {
       out.push_back(chain_file(inv.args.text("output/file"), id + c, n_chains));
   }
   if (!inv.timings_json.empty()) out.push_back(inv.timings_json);
+  // The config JSON beside each CSV file is an output too.
+  std::vector<std::string> written = out;
+  if (inv.to_file() && inv.args.flag("output/save_cmdstan_config"))
+    for (int c = 0; c < n_chains; ++c)
+      written.push_back(config_json_path(out[(size_t)c]));
   const std::vector<std::string> inputs = input_files(inv);
-  for (const auto& file : out) {
+  for (const auto& file : written) {
     for (const auto& input : inputs)
       if (same_file(file, input))
         throw UsageError("the output file " + file +
@@ -143,6 +150,12 @@ bool init_radius_of(const Arguments& args, double& radius, std::string& file) {
 }
 
 std::string compile_model_source(const Invocation& inv) {
+  // Every method compiles the model once its arguments have passed their
+  // checks, so this is where a run starts. Without a header on stdout,
+  // stderr is the one place a seed from the clock can show.
+  if (inv.seed_from_clock && !inv.to_file())
+    std::fprintf(stderr, "%s: seed=%s, from the clock\n", inv.program.c_str(),
+                 inv.args.text("random/seed").c_str());
   // Portable MIR, as stanli-compile writes it, needs no compiler.
   {
     std::ifstream in(inv.model, std::ios::binary);

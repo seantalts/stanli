@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <deque>
@@ -45,6 +46,11 @@ Arg boolean(std::string name, bool fallback) {
 Arg text(std::string name, std::string fallback = "") {
   return {std::move(name), Kind::Text, std::move(fallback), {}, {}};
 }
+Arg unvalued(std::string name) {
+  Arg out = group(std::move(name), {});
+  out.unvalued = true;
+  return out;
+}
 
 // L-BFGS's controls, shared by optimize and pathfinder.
 std::vector<Arg> lbfgs_controls(bool with_history) {
@@ -73,7 +79,7 @@ Arg build_arguments() {
                                       {"unit_e", "diag_e", "dense_e"}),
                           text("metric_file"), real("stepsize", "1"),
                           real("stepsize_jitter", "0")}),
-            group("fixed_param", {})}),
+            unvalued("fixed_param")}),
        integer("num_chains", "1")});
   std::vector<Arg> lbfgs = lbfgs_controls(true);
   Arg optimize =
@@ -108,9 +114,14 @@ Arg build_arguments() {
       "", {choice("method", "sample",
                   {sample, optimize, variational, pathfinder, laplace, gq}),
            integer("id", "1"), group("data", {text("file")}), text("init", "2"),
-           group("random", {integer("seed", "1")}),
+           // -1: a seed from the clock (clock_seed), as CmdStan does.
+           group("random", {integer("seed", "-1")}),
+           // save_cmdstan_config: the _config.json file beside the CSV
+           // files. CmdStan writes it only when asked; stanli writes it by
+           // default, since CmdStanPy 2.0 reads the CSV files through it.
            group("output", {text("file"), integer("refresh", "100"),
-                            integer("sig_figs", "-1")}),
+                            integer("sig_figs", "-1"),
+                            boolean("save_cmdstan_config", true)}),
            // 0: one thread per chain. stanli's own addition, as is
            // threads_per_chain (0: auto; see stanli_run.cpp).
            integer("num_threads", "0"), integer("threads_per_chain", "0")});
@@ -247,7 +258,18 @@ bool Arguments::given(const std::string& path) const {
 
 const std::string& Arguments::text(const std::string& path) const {
   const auto it = given_.find(path);
-  return it != given_.end() ? it->second : node_at(path).fallback;
+  if (it != given_.end()) return it->second;
+  const auto settled = settled_.find(path);
+  return settled != settled_.end() ? settled->second : node_at(path).fallback;
+}
+
+void Arguments::settle(const std::string& path, const std::string& value) {
+  if (given(path)) {
+    set(path, value);
+  } else {
+    node_at(path);  // throws for a path outside the tree
+    settled_[path] = value;
+  }
 }
 
 int64_t Arguments::integer(const std::string& path) const {
@@ -454,8 +476,11 @@ std::string usage(const std::string& program) {
          "                    when left out) jacobian= draws= calculate_lp=\n"
          "  generate_quantities fitted_params=FILE.csv\n"
          "  data file=PATH  init=RADIUS|FILE.json  random seed=N  id=N\n"
-         "  output file=PATH refresh=N sig_figs=N  num_threads=N\n"
-         "  threads_per_chain=N\n"
+         "  output file=PATH refresh=N sig_figs=N save_cmdstan_config=0|1\n"
+         "  num_threads=N  threads_per_chain=N\n"
+         "\n"
+         "Without a seed (or with seed=-1) the seed comes from the clock, as\n"
+         "in CmdStan; the CSV files and their _config.json record it.\n"
          "\n"
          "With more than one chain, output file=out.csv writes out_ID.csv "
          "for\n"
@@ -859,7 +884,17 @@ Invocation parse_command_line(int argc, const char* const* argv,
   for (const auto& [flag, value] : flags)
     inv.args.set(flag_path(flag, method), value);
   inv.args.check_consistent();
+  if (inv.args.integer("random/seed") == -1) {
+    inv.args.settle("random/seed", std::to_string(clock_seed()));
+    inv.seed_from_clock = true;
+  }
   return inv;
+}
+
+uint32_t clock_seed() {
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch());
+  return (uint32_t)ms.count();
 }
 
 }  // namespace stanli::cli
