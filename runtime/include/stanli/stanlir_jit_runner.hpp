@@ -64,23 +64,16 @@ struct JitPolicy {
   uint64_t min_ops = STANLI_JIT_DEFAULT_MIN_OPS;
   // A module with a For or While runs its body once per trip, a number that
   // only the data knows, so any loop is worth compiling once the module
-  // has run min_runs times. Measured on an M-series Mac: about 3 ms for 17
-  // to 124 ops, 40 ms for 280, and 30 ms on average for the 6662 programs
-  // (200 ops on average) of a since-deleted loop test.
+  // has run min_runs times (compile times: kJitEagerWork).
   uint64_t loop_min_ops = 1;
   uint64_t max_ir_bytes = STANLI_JIT_MAX_IR_BYTES;
   // Under JitMode::Auto, a caller that runs a short module repeatedly (the
   // loop engine, StanLirRunner) compiles it at its min_runs-th forward and
   // interprets the ones before; a long one compiles on its first forward
-  // (jit_compile_after). A compile costs about 0.15 ms per op, so a short
-  // model evaluated a handful of times (a test, a one-off log density)
-  // never pays for it, while a sampler compiles during its first
-  // iterations. Both paths give the same bits, so the count changes only
-  // speed. The C++ JIT compiles much faster (0.8 to 11 ms for small
-  // posteriordb models), but compiling at run 1 instead of run 16 saves
-  // at most 15 interpreted runs (under 0.5 ms for those models), and 1, 2
-  // and 4 changed a 200 + 200 iteration sampling run by no more than the
-  // run-to-run spread.
+  // (jit_compile_after). So a short model evaluated a handful of times (a
+  // test, a one-off log density) never pays for a compile, while a sampler
+  // compiles during its first iterations. Both paths give the same bits,
+  // so the count changes only speed (measurements: kJitEagerWork).
   uint32_t min_runs = 16;
   // One diagnostic line per compile, and a summary at exit.
   bool stats = false;
@@ -129,10 +122,45 @@ struct WorkEstimate {
 // the tape, so they always look dynamic.
 WorkEstimate estimate_work(const Module& m, const uint32_t* fns, size_t n_fns);
 
-// A run with this much work, or with a loop of unknown length, compiles on
-// its first run: waiting min_runs runs would cost more interpreted time
-// than the compile (about 0.15 ms per op, see JitPolicy::loop_min_ops).
+// A program with this much work (estimate_work's ops), or with a loop of
+// unknown length, starts its compile on its first run; a lighter one waits
+// for JitPolicy::min_runs runs. That is the main program of a model or
+// island in a native build; solver callbacks, region maps, the values
+// group and the browser differ (compile_after_runs in stanlir_runner.cpp).
+// Measured on an M-series Mac (paired rounds, whole processes, the compile
+// in the background as a sampler runs it):
+// - veclift compiles 150 to 800 ops (its own count) in 0.2 to 4.5 ms and
+//   1400 to 31000 in 13 to 93 ms. At exit a POSIX process joins the compile
+//   in flight (stanlir_runner.cpp), so a process that evaluates a model once
+//   pays for a compile that it starts.
+// - Against 500, waiting 16 runs below 5000 (205 of 404 corpus models
+//   instead of 82; 20 models from 500 to 5000 ops, 5 rounds) made a
+//   process with one gradient 12% faster (up to 25%), the first 10
+//   gradients 4% faster, and 50 to 1000 gradients the same (0.98 to
+//   1.00). Short NUTS runs (250 iterations, 1 and 4 chains) gave identical
+//   draws and the same time.
+// - 20000 also made a one-gradient process 22% faster on 12 models from
+//   5000 to 20000 ops (up to 51%) with no loss at 10 to 1000 gradients,
+//   but 4 NUTS chains of rats_model took 6% longer (5 ms of 86), and
+//   tests that size their programs from this constant (test_jit_unload,
+//   the fork case of test_stanlir_background_jit) then fail. 200000 cost
+//   up to 12% at 50 gradients on models above 20000 ops whose
+//   interpreted gradient is slow (hmm_example, cm_exgaussian).
+// - Compiling at run 1 instead of run 16 (16 of the 82 of 404 corpus
+//   models under 500 ops, 6 rounds) made a one-gradient process
+//   6% slower and the first 10 gradients 3% slower, and 50 to 1000
+//   gradients no faster. Short NUTS runs (1 and 4 chains) moved by less
+//   than the spread, with identical draws.
+// - Compiling inline instead of in the background made the first gradient
+//   24% slower over 30 models (up to 3x).
+// The browser keeps 500: it has no compile thread (it emits the module on
+// the evaluating thread, and only WebAssembly's own compile of a large
+// module can run asynchronously), and these timings were not taken there.
+#if defined(__EMSCRIPTEN__)
 inline constexpr uint64_t kJitEagerWork = 500;
+#else
+inline constexpr uint64_t kJitEagerWork = 5000;
+#endif
 
 // The run at which JitMode::Auto compiles a program that a caller runs
 // repeatedly: 1 when `w` is heavy (kJitEagerWork, or a dynamic loop),

@@ -2239,23 +2239,6 @@ void test_int_guards() {
   data = {3e9, 1};
   expect_true("out of int range",
               throws<std::domain_error>([&] { r->forward_double(&th); }));
-  // The C callout stores the same error and reports it.
-  IrFrame f;
-  auto div_zero = reinterpret_cast<stanli_jit_div_zero_fn>(
-      const_cast<void*>(stanli_jit_default_fns()[STANLI_JIT_FN_DIV_ZERO]));
-  expect_true("div-zero callout status",
-              div_zero(reinterpret_cast<stanli_jit_frame*>(&f)) == 1);
-  expect_true("div-zero callout error", throws<std::domain_error>([&] {
-                if (f.exception) std::rethrow_exception(f.exception);
-              }));
-  IrFrame f2;
-  auto index_err = reinterpret_cast<stanli_jit_index_err_fn>(
-      const_cast<void*>(stanli_jit_default_fns()[STANLI_JIT_FN_INDEX_ERR]));
-  expect_true("index callout status",
-              index_err(reinterpret_cast<stanli_jit_frame*>(&f2), 5, 3) == 1);
-  expect_true("index callout error", throws<std::out_of_range>([&] {
-                if (f2.exception) std::rethrow_exception(f2.exception);
-              }));
 }
 
 // The runner fills the slots of a Const and of an Arg of the module's own
@@ -9368,6 +9351,242 @@ void test_multiply_log_zero_factor() {
     }
 }
 
+// The inline products in jit_veclift_linalg.hpp handle Eigen packets of
+// at most two doubles (NEON, SSE2, scalar). With AVX the C++ JIT calls the
+// kernel.
+bool cpp_jit_inlines_gemv() {
+  return Eigen::internal::packet_traits<double>::size <= 2;
+}
+
+// The C++ JIT emits OP_MATVEC inline (jit_veclift_linalg.hpp) with the
+// kernel's Eigen arithmetic: the forward out = X * beta and the pullback
+// adj(beta) += X' * dout give the interpreter's bits at every shape, row
+// counts that are not a multiple of the packet or the vector width
+// included. X is a pool constant or data, with mixed signs and magnitudes
+// so that a different summation order would round differently. The
+// shapes that Eigen takes as a dot product (one row forward, one column
+// backward) still call the kernel.
+void test_cpp_jit_matvec() {
+  if (!jit_available()) {
+    std::printf("  cpp_jit_matvec: the JIT is not available\n");
+    return;
+  }
+  struct Shape {
+    int64_t rows, cols;
+  };
+  const Shape shapes[] = {{4, 4},   {5, 5},   {7, 7},   {8, 8},   {9, 9},
+                          {12, 12}, {16, 16}, {23, 23}, {32, 32}, {40, 8},
+                          {100, 5}, {3, 7},   {9, 4},   {33, 31}, {2, 1},
+                          {40, 1},  {1, 6},   {17, 127}};
+  for (const Shape& sh : shapes) {
+    for (bool from_data : {false, true}) {
+      const int64_t R = sh.rows, C = sh.cols;
+      const std::string tag = "matvec " + std::to_string(R) + "x" +
+                              std::to_string(C) +
+                              (from_data ? " data" : " pool");
+      std::vector<double> X((size_t)(R * C)), w((size_t)R);
+      for (int64_t k = 0; k < R * C; ++k)
+        X[(size_t)k] = std::sin(0.71 * (double)k + 0.3) *
+                       std::exp(6.0 * std::sin(1.37 * (double)k));
+      for (int64_t i = 0; i < R; ++i)
+        w[(size_t)i] =
+            std::cos(0.53 * (double)i) * std::exp(3.0 * std::sin((double)i));
+      auto M = make([&](Builder& b) {
+        if (from_data) b.module().data_pool = X;
+        const ValueId Xv =
+            from_data ? b.data(Type::vec(R * C), 0) : b.constant_vec(X);
+        const ValueId beta = b.param(Type::vec(C));
+        KernelSite s;
+        if (!bind_kernel_site(OP_MATVEC, 0, {R * C, C}, R,
+                              {(int32_t)R, (int32_t)C}, nullptr, &s))
+          throw std::logic_error("no matvec kernel");
+        s.adjoint_mask = 0x2;
+        const uint32_t site = b.add_site(std::move(s));
+        const ValueId out = b.call_kernel(site, {Xv, beta}, {Type::vec(R)})[0];
+        // Scalar ops only, so that the product is the one kernel call.
+        ValueId lp = b.constant(0.0);
+        for (int64_t i = 0; i < R; ++i) {
+          const ValueId oi = b.extract(out, {b.constant_i32((int32_t)i)});
+          lp = b.binary(BinaryOp::Add, lp,
+                        b.binary(BinaryOp::Mul, oi, b.constant(w[(size_t)i])));
+          lp = b.binary(BinaryOp::Sub, lp,
+                        b.binary(BinaryOp::Mul, b.constant(1e-9),
+                                 b.binary(BinaryOp::Mul, oi, oi)));
+          // atan2(+-0, -1) is +-pi: the sign of a zero output shows in lp.
+          lp = b.binary(BinaryOp::Add, lp,
+                        b.binary(BinaryOp::Atan2, oi, b.constant(-1.0)));
+        }
+        b.target_add(lp);
+      });
+      std::vector<std::vector<double>> points;
+      for (int p = 0; p < 3; ++p) {
+        std::vector<double> pt((size_t)C);
+        for (int64_t j = 0; j < C; ++j)
+          pt[(size_t)j] = std::sin(2.3 * (double)j + p) *
+                          std::exp(5.0 * std::cos(0.9 * (double)j * (p + 1)));
+        points.push_back(pt);
+      }
+      points.back()[0] = -0.0;
+      auto r_i = runner(*M);
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      pol.stats = true;
+      JitEntries e;
+      e.fwd = M->ad.fwd_fn;
+      e.bwd = M->ad.bwd_fn;
+      std::string diag;
+      set_diagnostic_sink(
+          [&](const char* text, std::size_t len) { diag.append(text, len); });
+      auto code = JitRunner::compile(M->m, e, pol, tag);
+      set_diagnostic_sink(nullptr);
+      expect_true(tag + " compiles", code && code->compiled());
+      if (!code || !code->compiled()) continue;
+      // Both entries emit the product inline unless Eigen takes a dot, or
+      // Eigen's packet is wider than the emitter handles (AVX).
+      const bool inline_fwd = cpp_jit_inlines_gemv() && R > 1,
+                 inline_bwd = cpp_jit_inlines_gemv() && C > 1;
+      size_t calls = 0;
+      for (size_t at = diag.find("kernel_calls="); at != std::string::npos;
+           at = diag.find("kernel_calls=", at + 1))
+        calls += (size_t)std::atoi(diag.c_str() + at + 13);
+      expect_true(tag + " kernel calls (" + diag + ")",
+                  calls == (size_t)(!inline_fwd) + (size_t)(!inline_bwd));
+      auto r_j = runner(*M);
+      r_j->set_jit(code);
+      for (size_t p = 0; p < points.size(); ++p) {
+        double lp_i = 0, lp_j = 0;
+        const std::vector<double> g_i = gradient(*r_i, points[p], &lp_i);
+        const std::vector<double> g_j = gradient(*r_j, points[p], &lp_j);
+        const std::string t = tag + " point " + std::to_string(p);
+        expect_true(t + " lp bits", same_bits(lp_i, lp_j));
+        for (size_t k = 0; k < g_i.size(); ++k)
+          expect_true(t + " g[" + std::to_string(k) + "] bits",
+                      same_bits(g_i[k], g_j[k]));
+      }
+    }
+  }
+}
+
+// OP_GEMM with one result column, emitted inline (jit_veclift_linalg.hpp)
+// where the kernel's Eigen product is a gemv: rows + cols + 1 at or above
+// Eigen's coefficient-based threshold (20). The pullback of A is the
+// depth-1 product dout * B'. Either operand may be data or active; the
+// C++ JIT must give the interpreter's bits, signed zeros included (one
+// point has products that underflow), and call the kernel only for the
+// shapes below the threshold.
+void test_cpp_jit_gemm_column() {
+  if (!jit_available()) {
+    std::printf("  cpp_jit_gemm_column: the JIT is not available\n");
+    return;
+  }
+  struct Shape {
+    int64_t rows, cols;
+  };
+  const Shape shapes[] = {{10, 10}, {11, 11}, {9, 10},  {9, 9},  {8, 8},
+                          {30, 30}, {20, 10}, {10, 20}, {23, 5}, {5, 23},
+                          {17, 2},  {2, 17},  {33, 3},  {7, 31}};
+  // Which operands are parameters: both, B only, A only.
+  const std::pair<bool, bool> actives[] = {
+      {true, true}, {false, true}, {true, false}};
+  for (const Shape& sh : shapes) {
+    for (const auto& act : actives) {
+      const int64_t R = sh.rows, C = sh.cols;
+      const bool a_on = act.first, b_on = act.second;
+      const std::string tag = "gemm column " + std::to_string(R) + "x" +
+                              std::to_string(C) + (a_on ? " A" : "") +
+                              (b_on ? " B" : "");
+      std::vector<double> A((size_t)(R * C)), B((size_t)C), w((size_t)R);
+      for (int64_t k = 0; k < R * C; ++k)
+        A[(size_t)k] = std::sin(0.61 * (double)k + 0.2) *
+                       std::exp(5.0 * std::sin(1.13 * (double)k));
+      for (int64_t j = 0; j < C; ++j)
+        B[(size_t)j] = std::cos(1.7 * (double)j) * std::exp(4.0 * std::sin(j));
+      for (int64_t i = 0; i < R; ++i)
+        w[(size_t)i] =
+            std::cos(0.53 * (double)i) * std::exp(3.0 * std::sin((double)i));
+      auto M = make([&](Builder& b) {
+        std::vector<double> data;
+        if (!a_on) data.insert(data.end(), A.begin(), A.end());
+        if (!b_on) data.insert(data.end(), B.begin(), B.end());
+        b.module().data_pool = data;
+        const ValueId Av =
+            a_on ? b.param(Type::vec(R * C)) : b.data(Type::vec(R * C), 0);
+        const ValueId Bv = b_on ? b.param(Type::vec(C))
+                                : b.data(Type::vec(C), a_on ? 0 : R * C);
+        KernelSite s;
+        if (!bind_kernel_site(OP_GEMM, 0, {R * C, C}, R,
+                              {(int32_t)R, (int32_t)C, 1}, nullptr, &s))
+          throw std::logic_error("no gemm kernel");
+        s.adjoint_mask = (a_on ? 0x1 : 0) | (b_on ? 0x2 : 0);
+        const uint32_t site = b.add_site(std::move(s));
+        const ValueId out = b.call_kernel(site, {Av, Bv}, {Type::vec(R)})[0];
+        ValueId lp = b.constant(0.0);
+        for (int64_t i = 0; i < R; ++i) {
+          const ValueId oi = b.extract(out, {b.constant_i32((int32_t)i)});
+          lp = b.binary(BinaryOp::Add, lp,
+                        b.binary(BinaryOp::Mul, oi, b.constant(w[(size_t)i])));
+          lp = b.binary(BinaryOp::Sub, lp,
+                        b.binary(BinaryOp::Mul, b.constant(1e-9),
+                                 b.binary(BinaryOp::Mul, oi, oi)));
+          // atan2(+-0, -1) is +-pi: the sign of a zero output shows in lp.
+          lp = b.binary(BinaryOp::Add, lp,
+                        b.binary(BinaryOp::Atan2, oi, b.constant(-1.0)));
+        }
+        b.target_add(lp);
+      });
+      std::vector<std::vector<double>> points;
+      for (int p = 0; p < 4; ++p) {
+        std::vector<double> pt;
+        if (a_on)
+          for (int64_t k = 0; k < R * C; ++k)
+            pt.push_back(p == 3 ? (k % 2 ? -1e-170 : 1e-170)
+                                : A[(size_t)k] * (1.0 + 0.3 * p));
+        if (b_on)
+          for (int64_t j = 0; j < C; ++j)
+            pt.push_back(p == 3
+                             ? (j % 3 ? 1e-170 : -0.0)
+                             : std::sin(2.3 * (double)j + p) *
+                                   std::exp(5.0 * std::cos(0.9 * (double)j)));
+        points.push_back(pt);
+      }
+      auto r_i = runner(*M);
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      pol.stats = true;
+      JitEntries e;
+      e.fwd = M->ad.fwd_fn;
+      e.bwd = M->ad.bwd_fn;
+      std::string diag;
+      set_diagnostic_sink(
+          [&](const char* text, std::size_t len) { diag.append(text, len); });
+      auto code = JitRunner::compile(M->m, e, pol, tag);
+      set_diagnostic_sink(nullptr);
+      expect_true(tag + " compiles", code && code->compiled());
+      if (!code || !code->compiled()) continue;
+      const bool taken =
+          cpp_jit_inlines_gemv() && R + C + 1 >= 20 && R > 1 && C > 1;
+      size_t calls = 0;
+      for (size_t at = diag.find("kernel_calls="); at != std::string::npos;
+           at = diag.find("kernel_calls=", at + 1))
+        calls += (size_t)std::atoi(diag.c_str() + at + 13);
+      expect_true(tag + " kernel calls (" + diag + ")",
+                  calls == (taken ? 0u : 2u));
+      auto r_j = runner(*M);
+      r_j->set_jit(code);
+      for (size_t p = 0; p < points.size(); ++p) {
+        double lp_i = 0, lp_j = 0;
+        const std::vector<double> g_i = gradient(*r_i, points[p], &lp_i);
+        const std::vector<double> g_j = gradient(*r_j, points[p], &lp_j);
+        const std::string t = tag + " point " + std::to_string(p);
+        expect_true(t + " lp bits", same_bits(lp_i, lp_j));
+        for (size_t k = 0; k < g_i.size(); ++k)
+          expect_true(t + " g[" + std::to_string(k) + "] bits",
+                      same_bits(g_i[k], g_j[k]));
+      }
+    }
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -9433,6 +9652,8 @@ int main() {
       {"aliased_lbeta_log_mix_exec_vs_jit",
        test_aliased_lbeta_log_mix_exec_vs_jit},
       {"block_spans", test_block_spans},
+      {"cpp_jit_matvec", test_cpp_jit_matvec},
+      {"cpp_jit_gemm_column", test_cpp_jit_gemm_column},
   };
   for (const auto& c : cases) {
     const int before = failures;

@@ -32,10 +32,6 @@ const BlockCalloutInfo* find_block_callout(OpKind kind, uint16_t sub) {
   return nullptr;
 }
 
-bool unary_has_block_callout(UnaryOp u) {
-  return find_block_callout(OpKind::Unary, (uint16_t)u) != nullptr;
-}
-
 bool unary_for_block_ok(UnaryOp u, uint32_t aux) {
   const auto* info = find_block_callout(OpKind::Unary, (uint16_t)u);
   if (!info) return false;
@@ -244,15 +240,12 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
   }
   if (out) plan.cell_tiles = cells;
 
-  bool iv_used_non_affine = false;
   size_t n_vals = 0;
   const auto check_pure = [&](uint32_t r) {
     const auto& rops = m.regions[r].ops;
     if (rops.empty() || rops.size() > 32) return false;
     for (size_t i = 0; i < rops.size(); ++i) {
       const Op x = m.op(rops[i]);
-      for (int k = 0; k < x.n_in; ++k)
-        if (m.in(x, k) == iv_val) iv_used_non_affine = true;
       if (x.kind == OpKind::Yield) return i + 1 == rops.size();
       if (x.flags & kMayThrow) return false;
       const auto lens1 = [&] {
@@ -267,7 +260,6 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
           if (x.n_out != 1 || !lens1() || x.aux >= m.pool.size()) return false;
           const ValueId y = m.out(x, 0);
           mark_body_val(y);
-          if (out) plan.const_vals.push_back({y.v, m.pool[x.aux]});
           continue;
         }
         case OpKind::Unary: {
@@ -315,7 +307,6 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
       }
       const ValueId y = m.out(x, 0);
       mark_body_val(y);
-      if (out) plan.val_tiles.push_back(y.v);
       ++n_vals;
     }
     return false;
@@ -352,7 +343,6 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         mark_body_val(y);
         const double cv = m.pool[x.aux];
         cint[y.v] = int_const(cv);
-        if (out) plan.const_vals.push_back({y.v, cv});
         break;
       }
       case OpKind::Yield:
@@ -367,12 +357,8 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         const bool lane_call = block_lane_call(x);
         if (!is_inline && !lane_call && !unary_for_block_ok(u, x.aux))
           return false;
-        if (unary_has_block_callout(u) || lane_call)
-          plan.flags |= BlockLoopPlan::kHasBlockCallout;
-        if (m.in(x, 0) == iv_val) iv_used_non_affine = true;
         const ValueId y = m.out(x, 0);
         mark_body_val(y);
-        if (out) plan.val_tiles.push_back(y.v);
         ++n_vals;
         ++work;
         break;
@@ -391,7 +377,6 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
             bop != BinaryOp::IMul && bop != BinaryOp::And &&
             bop != BinaryOp::Or)
           return false;
-        if (is_callout) plan.flags |= BlockLoopPlan::kHasBlockCallout;
         if (bop == BinaryOp::IAdd && aff[a.v] != kNo && cint[b.v] != kNo) {
           const int32_t off = (int32_t)((uint32_t)(int32_t)aff[a.v] +
                                         (uint32_t)(int32_t)cint[b.v]);
@@ -407,9 +392,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
                                         (uint32_t)(int32_t)cint[b.v]);
           record_affine(y, off, true);
         }
-        if (a == iv_val || b == iv_val) iv_used_non_affine = true;
         mark_body_val(y);
-        if (out) plan.val_tiles.push_back(y.v);
         ++n_vals;
         ++work;
         break;
@@ -420,11 +403,8 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         if (x.n_in != 3 || x.n_out != 1 || (TernaryOp)x.sub != TernaryOp::Fma ||
             ((x.aux & kFmaContracted) == 0 && x.aux != 0) || !lens(x, 0, 3))
           return false;
-        for (int k = 0; k < 3; ++k)
-          if (m.in(x, k) == iv_val) iv_used_non_affine = true;
         const ValueId y = m.out(x, 0);
         mark_body_val(y);
-        if (out) plan.val_tiles.push_back(y.v);
         ++n_vals;
         ++work;
         break;
@@ -433,22 +413,16 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         if (x.n_in != 2 || x.n_out != 1 || x.sub > (uint16_t)CmpOp::Ne ||
             !lens(x, 0, 2))
           return false;
-        if (m.in(x, 0) == iv_val || m.in(x, 1) == iv_val)
-          iv_used_non_affine = true;
         const ValueId y = m.out(x, 0);
         mark_body_val(y);
-        if (out) plan.val_tiles.push_back(y.v);
         ++n_vals;
         ++work;
         break;
       }
       case OpKind::Select: {
         if (x.n_in != 3 || x.n_out != 1 || !lens(x, 0, 3)) return false;
-        for (int k = 0; k < 3; ++k)
-          if (m.in(x, k) == iv_val) iv_used_non_affine = true;
         const ValueId y = m.out(x, 0);
         mark_body_val(y);
-        if (out) plan.val_tiles.push_back(y.v);
         ++n_vals;
         ++work;
         break;
@@ -457,17 +431,13 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         if (x.n_in != 1 || x.n_out != 1) return false;
         if ((CastOp)x.sub == CastOp::ToI32) {
           if (seen_direct_outer || !cpu_has_native_round()) return false;
-          plan.flags |=
-              BlockLoopPlan::kHasInBodyThrow | BlockLoopPlan::kHasCastToI32;
         }
         if (!lens(x, 0, 1) ||
             ((CastOp)x.sub != CastOp::ToF64 && (CastOp)x.sub != CastOp::ToI1 &&
              (CastOp)x.sub != CastOp::ToI32))
           return false;
-        if (m.in(x, 0) == iv_val) iv_used_non_affine = true;
         const ValueId y = m.out(x, 0);
         mark_body_val(y);
-        if (out) plan.val_tiles.push_back(y.v);
         ++n_vals;
         ++work;
         break;
@@ -482,13 +452,9 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
           if (out)
             plan.contig_checks.push_back(
                 {base.v, (int32_t)aff[idx.v], aff_wrapped[idx.v] != 0});
-        } else {
-          plan.flags |= BlockLoopPlan::kHasIndirectExtract;
-          if (idx == iv_val) iv_used_non_affine = true;
         }
         const ValueId y = m.out(x, 0);
         mark_body_val(y);
-        if (out) plan.val_tiles.push_back(y.v);
         ++n_vals;
         ++work;
         break;
@@ -496,11 +462,8 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
       case OpKind::CheckIndex: {
         if (seen_direct_outer || x.n_in != 1 || x.n_out != 1 || !lens(x, 0, 1))
           return false;
-        plan.flags |= BlockLoopPlan::kHasCheckIndex;
-        if (m.in(x, 0) == iv_val) iv_used_non_affine = true;
         const ValueId y = m.out(x, 0);
         mark_body_val(y);
-        if (out) plan.val_tiles.push_back(y.v);
         ++n_vals;
         break;
       }
@@ -510,16 +473,13 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         if (x.n_in != 1 || x.n_regions != 2 || (x.law & kIfPushBit) ||
             !lens(x, 0, 1))
           return false;
-        if (m.in(x, 0) == iv_val) iv_used_non_affine = true;
         const uint32_t rt = x.first_region, re = x.first_region + 1;
         if (x.n_out == 0) {
           if (seen_direct_outer) return false;
           if (is_reject_only(rt) && is_empty(re)) {
             if (out) plan.reject_ifs.push_back({oi.v, true});
-            plan.flags |= BlockLoopPlan::kHasInBodyThrow;
           } else if (is_empty(rt) && is_reject_only(re)) {
             if (out) plan.reject_ifs.push_back({oi.v, false});
-            plan.flags |= BlockLoopPlan::kHasInBodyThrow;
           } else {
             return false;
           }
@@ -528,7 +488,6 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
           for (int k = 0; k < x.n_out; ++k) {
             const ValueId y = m.out(x, k);
             mark_body_val(y);
-            if (out) plan.val_tiles.push_back(y.v);
           }
           n_vals += (size_t)x.n_out;
           ++work;
@@ -538,7 +497,6 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
       case OpKind::TargetAdd: {
         if (x.n_in != 1 || !lens(x, 0, 1)) return false;
         const ValueId v = m.in(x, 0);
-        if (v == iv_val) iv_used_non_affine = true;
         if (out)
           plan.target_adds.push_back({v.v, (x.flags & kCompensated) != 0});
         ++work;
@@ -549,7 +507,6 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         const ValueId v = m.in(x, 0);
         const int64_t off = adj_offset(v);
         if (off == kNo || !defined[v.v] || !is_cell(off)) return false;
-        plan.flags |= BlockLoopPlan::kUsesAdj;
         break;
       }
       case OpKind::AdjRead: {
@@ -558,8 +515,6 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         if (off == kNo || !is_cell(off)) return false;
         const ValueId y = m.out(x, 0);
         mark_body_val(y);
-        if (out) plan.val_tiles.push_back(y.v);
-        plan.flags |= BlockLoopPlan::kUsesAdj;
         ++n_vals;
         break;
       }
@@ -567,7 +522,6 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         // An overwriting write (kAdjOverwrite) stores instead of adding; the
         // SIMD schedules only add.
         if (x.flags & kAdjOverwrite) return false;
-        plan.flags |= BlockLoopPlan::kUsesAdj;
         ++work;
         const bool comp = (x.flags & kCompensated) != 0;
         const bool is_assign = (AdjMode)x.sub == AdjMode::Assign;
@@ -594,7 +548,6 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
           case AdjMode::Whole:
           case AdjMode::Assign:
             if (x.n_in != 2 || !lens(x, 1, 1)) return false;
-            if (m.in(x, 1) == iv_val) iv_used_non_affine = true;
             if (!reg_dst(m.in(x, 0), 0)) return false;
             break;
           case AdjMode::Lp:
@@ -602,8 +555,6 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
             break;
           case AdjMode::SelectRoute:
             if (x.n_in != 3 || !lens(x, 1, 2)) return false;
-            if (m.in(x, 1) == iv_val || m.in(x, 2) == iv_val)
-              iv_used_non_affine = true;
             if (!reg_dst(m.in(x, 0), 0)) return false;
             break;
           case AdjMode::Index: {
@@ -615,7 +566,6 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
             if (len(d) <= 1 || len(d) > std::numeric_limits<int32_t>::max() ||
                 len(idx) != 1 || len(v) != 1)
               return false;
-            if (v == iv_val) iv_used_non_affine = true;
             const int64_t a = aff[idx.v];
             if (a != kNo) {
               if (out)
@@ -631,14 +581,9 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
                 }
               }
               if (seen_direct_outer && !idx_proven) return false;
-              if (idx_proven && out)
-                plan.proven_indirect_adj_idx.push_back(oi.v);
-              if (idx == iv_val) iv_used_non_affine = true;
-              plan.flags |= BlockLoopPlan::kHasIndirectAdjIndex;
               index_ranges.push_back({d_off, len(d), kNo});
             }
             seen_direct_outer = true;
-            plan.flags |= BlockLoopPlan::kHasAdjIndex;
             break;
           }
           case AdjMode::UnaryRule: {
@@ -654,11 +599,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
                 u != UnaryOp::INeg && u != UnaryOp::Not && u != UnaryOp::IAbs &&
                 !unary_lane_call_ok(u))
               return false;
-            if (adj_unary_slope_has_block_callout(u) || unary_lane_call_ok(u))
-              plan.flags |= BlockLoopPlan::kHasBlockCallout;
             if (!lens(x, 1, 3)) return false;
-            for (int k = 1; k < 4; ++k)
-              if (m.in(x, k) == iv_val) iv_used_non_affine = true;
             if (!reg_dst(m.in(x, 0), 0)) return false;
             break;
           }
@@ -671,12 +612,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
               return false;
             const bool act_a = ((x.aux >> 16) & 1u) != 0;
             const bool act_b = ((x.aux >> 17) & 1u) != 0;
-            if (binary_lane_call_ok(bop) &&
-                !(bop == BinaryOp::MultiplyLog && !act_a))
-              plan.flags |= BlockLoopPlan::kHasBlockCallout;
             if (!lens(x, 2, 4)) return false;
-            for (int k = 2; k < 6; ++k)
-              if (m.in(x, k) == iv_val) iv_used_non_affine = true;
             if (act_a && act_b &&
                 (bop == BinaryOp::Div || binary_lane_call_ok(bop))) {
               const int64_t ca = adj_offset(m.in(x, 0));
@@ -691,8 +627,6 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
             if (x.n_in < 8 || (TernaryOp)(x.aux & 0xFFFFu) != TernaryOp::Fma)
               return false;
             if (!lens(x, 3, 5)) return false;
-            for (int k = 3; k < 8; ++k)
-              if (m.in(x, k) == iv_val) iv_used_non_affine = true;
             const bool act_a = ((x.aux >> 16) & 1u) != 0;
             const bool act_b = ((x.aux >> 17) & 1u) != 0;
             const bool act_c = ((x.aux >> 18) & 1u) != 0;
@@ -728,8 +662,6 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
     }
   }
   if (work == 0) return false;
-
-  if (out && iv_used_non_affine) plan.val_tiles.push_back(iv_val.v);
 
   // Stack budget: value tiles other than the IV, one for the IV, cells,
   // shadows and two scratch tiles, 512 bytes each (<= 512 KiB).

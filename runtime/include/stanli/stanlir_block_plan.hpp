@@ -10,9 +10,9 @@
 namespace stanli {
 namespace ir {
 
-// The lanes in one block of a kForBlock loop: the interpreter's tiles, the
-// WASM emitter's block scratch and the trip count below which a reduction
-// loop stays scalar (ReverseAd::plan_reduce_loops).
+// The lanes in one block of a kForBlock loop: the tile of the lane loops
+// that the interpreter and the JIT share (blk::Prog) and the trip count
+// below which a reduction loop stays scalar (ReverseAd::plan_reduce_loops).
 constexpr int64_t kBlockLanes = 64;
 
 // A shadow write to a scalar adjoint cell outside a kForBlock loop.
@@ -46,8 +46,8 @@ constexpr bool unary_lane_call_ok(UnaryOp u) {
 }
 
 // Binary ops that a block runs as one scalar call per lane, as the scalar
-// path does (the JIT's FN_BINARY_VALUE and FN_BINARY_PULLBACK callouts):
-// the value and, in a BinaryRule, the pullback.
+// path does (binary_value and binary_pullback): the value and, in a
+// BinaryRule, the pullback.
 constexpr bool binary_lane_call_ok(BinaryOp b) {
   switch (b) {
     case BinaryOp::Pow:
@@ -66,17 +66,6 @@ constexpr bool binary_lane_call_ok(BinaryOp b) {
 // Computed once (plan_block_loop) and shared by the interpreter's block
 // executor and the JIT.
 struct BlockLoopPlan {
-  static constexpr uint8_t kUsesAdj = 1u << 0;
-  // The body calls C++ per block: a BLOCK_* callout, or a scalar call per
-  // lane.
-  static constexpr uint8_t kHasBlockCallout = 1u << 1;
-  static constexpr uint8_t kHasIndirectExtract = 1u << 2;
-  static constexpr uint8_t kHasCheckIndex = 1u << 3;
-  static constexpr uint8_t kHasAdjIndex = 1u << 4;
-  static constexpr uint8_t kHasIndirectAdjIndex = 1u << 5;
-  static constexpr uint8_t kHasInBodyThrow = 1u << 6;
-  static constexpr uint8_t kHasCastToI32 = 1u << 7;
-
   struct AffineIv {
     uint32_t val = 0;
     int32_t off = 0;
@@ -95,22 +84,14 @@ struct BlockLoopPlan {
     uint32_t val = 0;
     bool compensated = false;
   };
-  struct ConstVal {
-    uint32_t val = 0;
-    double value = 0.0;
-  };
 
-  uint8_t flags = 0;
-  std::vector<uint32_t> val_tiles;
   std::vector<uint32_t> body_vals;
   std::vector<int64_t> cell_tiles;
-  std::vector<ConstVal> const_vals;
   std::vector<AffineIv> affine_iv;
   std::vector<ContigCheck> contig_checks;
   std::vector<RejectIf> reject_ifs;
   std::vector<TargetAdd> target_adds;
   std::vector<BlockShadowWrite> shadow_writes;
-  std::vector<uint32_t> proven_indirect_adj_idx;
 
   // Uniform-arm skipping (plan_arm_skips). A guard holds on a set of lanes
   // when `cond` is `when_true` on every one of them and each value in
@@ -134,19 +115,6 @@ struct BlockLoopPlan {
   static constexpr size_t kMaxArmGuards = 16;
   std::vector<ArmGuard> arm_guards;
   std::vector<ArmSkip> arm_skips;  // by op order, then guard
-
-  bool uses_adj() const { return (flags & kUsesAdj) != 0; }
-  bool has_block_callout() const { return (flags & kHasBlockCallout) != 0; }
-  bool has_indirect_extract() const {
-    return (flags & kHasIndirectExtract) != 0;
-  }
-  bool has_check_index() const { return (flags & kHasCheckIndex) != 0; }
-  bool has_adj_index() const { return (flags & kHasAdjIndex) != 0; }
-  bool has_indirect_adj_index() const {
-    return (flags & kHasIndirectAdjIndex) != 0;
-  }
-  bool has_in_body_throw() const { return (flags & kHasInBodyThrow) != 0; }
-  bool has_cast_to_i32() const { return (flags & kHasCastToI32) != 0; }
 };
 
 struct BlockLoopPlanEntry {

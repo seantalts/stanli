@@ -65,13 +65,6 @@ namespace {
 // the old copy-and-free growth added (235 MB to 225 MB; a tape sized up
 // front peaks at 215 MB).
 template <typename T>
-T* tape_alloc(int64_t n) {
-  void* p = std::malloc((size_t)n * sizeof(T));
-  if (!p) throw std::bad_alloc();
-  return static_cast<T*>(p);
-}
-
-template <typename T>
 void tape_free(T* p) noexcept {
   std::free(p);
 }
@@ -1372,7 +1365,9 @@ struct ChunkCapture {
 
 // Cold helper context for rare/dynamic ops that the bytecode VM routes via
 // VmOp::FallbackOp (and for direct CallKernel/Rng execution in interpret_op).
-// All hot ops, control flow, and adjoint rules live solely in the bytecode VM.
+// It also runs whole loops that the VM sends here (a kForChunkReduce loop
+// that the block executor cannot take, say), so it covers control flow and
+// every op that such a body holds.
 struct ColdCtx {
   const Module& m_;
   const Function& fn_;
@@ -2190,31 +2185,7 @@ struct ColdCtx {
         const double *av = V(a), *bv = V(b);
         double* yv = V(y);
         for (int64_t n = 0, len = L(y); n < len; ++n) {
-          const double x = av[n * sa], z = bv[n * sb];
-          bool r = false;
-          switch ((CmpOp)op.sub) {
-            case CmpOp::Lt:
-              r = x < z;
-              break;
-            case CmpOp::Le:
-              r = x <= z;
-              break;
-            case CmpOp::Gt:
-              r = x > z;
-              break;
-            case CmpOp::Ge:
-              r = x >= z;
-              break;
-            case CmpOp::Eq:
-              r = x == z;
-              break;
-            case CmpOp::Ne:
-              r = x != z;
-              break;
-            default:
-              throw std::logic_error("StanLIR: bad comparison");
-          }
-          yv[n] = r ? 1.0 : 0.0;
+          yv[n] = cmp_value((CmpOp)op.sub, av[n * sa], bv[n * sb]) ? 1.0 : 0.0;
         }
         return 0;
       }
@@ -6205,7 +6176,7 @@ int32_t interpret_op(const Module& m, uint32_t fn_idx, IrFrame& frame,
   }
 }
 
-// The C++ JIT's per-op fallback (jit_cpp.hpp): interpret_op with the op's
+// The JIT's per-op fallback (jit_veclift.hpp): interpret_op with the op's
 // VM code compiled once and kept, and a block-plan cache of its own, so
 // that an op that the JIT does not lower costs what it costs in the VM.
 struct CachedOpVm {
@@ -6867,153 +6838,6 @@ extern "C" int32_t stanli_ir_grow(IrFrame* frame, int32_t which,
 
 namespace {
 
-IrFrame* as_frame(stanli_jit_frame* f) { return reinterpret_cast<IrFrame*>(f); }
-
-int32_t store_error(stanli_jit_frame* f, std::exception_ptr e) noexcept {
-  as_frame(f)->exception = std::move(e);
-  return 1;
-}
-
-extern "C" int32_t jit_call_kernel(void* ctx, const void* fn,
-                                   stanli_jit_frame* frame) noexcept {
-  return stanli_ir_call(static_cast<KernelCtx*>(ctx),
-                        reinterpret_cast<KernelFn>(const_cast<void*>(fn)),
-                        as_frame(frame));
-}
-extern "C" int32_t jit_tape_grow(stanli_jit_frame* frame, int32_t which,
-                                 int64_t need) noexcept {
-  return stanli_ir_grow(as_frame(frame), which, need);
-}
-extern "C" int32_t jit_reject(stanli_jit_frame* frame, const char* text,
-                              size_t len) noexcept {
-  try {
-    throw std::domain_error(std::string(text, len));
-  } catch (...) {
-    return store_error(frame, std::current_exception());
-  }
-}
-extern "C" int32_t jit_div_zero(stanli_jit_frame* frame) noexcept {
-  try {
-    (void)stanli::int_arith(stanli::IntOp::Div, 1, 0);
-    throw std::domain_error("integer division by zero");
-  } catch (...) {
-    return store_error(frame, std::current_exception());
-  }
-}
-extern "C" int32_t jit_index_err(stanli_jit_frame* frame, int64_t index,
-                                 int64_t size) noexcept {
-  try {
-    stanli::ir::index_error(index, size);
-  } catch (...) {
-    return store_error(frame, std::current_exception());
-  }
-}
-
-#define STANLI_JIT_UNARY_CALLOUTS(X) \
-  X(exp, std::exp)                   \
-  X(log, std::log)                   \
-  X(log1p, std::log1p)               \
-  X(expm1, std::expm1)               \
-  X(sin, std::sin)                   \
-  X(cos, std::cos)                   \
-  X(tan, std::tan)                   \
-  X(lgamma, stan::math::lgamma)      \
-  X(erf, std::erf)                   \
-  X(erfc, std::erfc)                 \
-  X(floor, std::floor)               \
-  X(ceil, std::ceil)                 \
-  X(trunc, std::trunc)               \
-  X(round, std::round)               \
-  X(tanh, std::tanh)                 \
-  X(sinh, std::sinh)                 \
-  X(cosh, std::cosh)                 \
-  X(atan, std::atan)                 \
-  X(asin, std::asin)                 \
-  X(acos, std::acos)
-
-#define STANLI_JIT_DEFINE_UNARY(name, fn) \
-  extern "C" double jit_##name(double x) noexcept { return fn(x); }
-STANLI_JIT_UNARY_CALLOUTS(STANLI_JIT_DEFINE_UNARY)
-#undef STANLI_JIT_DEFINE_UNARY
-
-extern "C" double jit_pow(double x, double y) noexcept {
-  return std::pow(x, y);
-}
-
-extern "C" int32_t jit_special_value(stanli_jit_frame* frame, uint32_t id,
-                                     double a, double b, double c,
-                                     double* y) noexcept {
-  try {
-    *y = stanli::ir::special_value(id, a, b, c);
-    return 0;
-  } catch (...) {
-    return store_error(frame, std::current_exception());
-  }
-}
-extern "C" void jit_special_pullback(uint32_t id, double a, double b, double c,
-                                     double y, double seed,
-                                     double* adj) noexcept {
-  try {
-    stanli::ir::special_pullback(id, a, b, c, y, seed, adj);
-  } catch (...) {
-    adj[0] = adj[1] = adj[2] = std::numeric_limits<double>::quiet_NaN();
-  }
-}
-extern "C" int32_t jit_message_spec(stanli_jit_frame* frame, int32_t kind,
-                                    uint32_t message, uint32_t n_values,
-                                    const double* const* values,
-                                    const int64_t* lens) noexcept {
-  try {
-    IrFrame* f = as_frame(frame);
-    const auto* m = static_cast<const stanli::ir::Module*>(f->module);
-    if (!m) throw std::logic_error("StanLIR: the frame has no module");
-    const std::string text =
-        stanli::ir::op_message(*m, message, n_values, values, lens);
-    stanli::ir::run_message(*m, kind, message, text, f->print_sink);
-    return 0;
-  } catch (...) {
-    return store_error(frame, std::current_exception());
-  }
-}
-extern "C" int32_t jit_call_kernel_dyn(void* ctx, const void* fn,
-                                       stanli_jit_frame* frame, uint32_t dyn,
-                                       int64_t capacity) noexcept {
-  auto* c = static_cast<KernelCtx*>(ctx);
-  try {
-    c->dyn_lengths = (uint8_t)(dyn & 0xFFu);
-    c->dyn_extent_in = (int8_t)((dyn >> 8) & 0xFFu);
-    c->dyn_capacity = capacity;
-    const int64_t cap = c->out.len;
-    stanli::apply_dynamic_length(*c, (dyn & (1u << 16)) != 0);
-    // The tail past the live length is not a value; keep it defined.
-    if (dyn & (1u << 16))
-      std::fill(c->out.data + c->out.len, c->out.data + cap, 0.0);
-  } catch (...) {
-    return store_error(frame, std::current_exception());
-  }
-  return jit_call_kernel(ctx, fn, frame);
-}
-extern "C" int32_t jit_check_index(stanli_jit_frame* frame, double raw,
-                                   int64_t size, uint32_t sub) noexcept {
-  try {
-    const auto* m =
-        static_cast<const stanli::ir::Module*>(as_frame(frame)->module);
-    if (!m) throw std::logic_error("StanLIR: the frame has no module");
-    stanli::ir::check_index_fail(*m, raw, size, sub);
-  } catch (...) {
-    return store_error(frame, std::current_exception());
-  }
-}
-extern "C" int32_t jit_unary_value(stanli_jit_frame* frame, uint32_t op,
-                                   double x, double* y) noexcept {
-  try {
-    *y = stanli::ir::unary_value((stanli::ir::UnaryOp)(op & 0xFFFFu), op >> 16,
-                                 x);
-    return 0;
-  } catch (...) {
-    return store_error(frame, std::current_exception());
-  }
-}
 extern "C" double jit_unary_pullback(uint32_t op, double x, double y,
                                      double seed, double acc) noexcept {
   try {
@@ -7023,15 +6847,6 @@ extern "C" double jit_unary_pullback(uint32_t op, double x, double y,
     acc = std::numeric_limits<double>::quiet_NaN();
   }
   return acc;
-}
-extern "C" int32_t jit_binary_value(stanli_jit_frame* frame, uint32_t op,
-                                    double a, double b, double* y) noexcept {
-  try {
-    *y = stanli::ir::binary_value((stanli::ir::BinaryOp)op, a, b);
-    return 0;
-  } catch (...) {
-    return store_error(frame, std::current_exception());
-  }
 }
 // Flattened so that the compiler inlines binary_pullback here, whatever else
 // this file holds: the JIT calls this once per lane of a block loop's
@@ -7048,77 +6863,17 @@ extern "C" [[gnu::flatten]] void jit_binary_pullback(uint32_t op, uint32_t law,
   }
 }
 
-extern "C" double jit_dot_value(const double* a, const double* b, int64_t n,
-                                uint32_t variant) noexcept {
-  return stanli::ir::dot_value(a, b, n, variant);
-}
-extern "C" void jit_dot_pullback(double* adj, const double* x, int64_t n,
-                                 double seed) noexcept {
-  stanli::ir::dot_pullback(adj, x, n, seed);
-}
-
-// Bulk moves for long values. Each element gets the bits that the
-// interpreter's element-by-element loop gives it; the compiler may
-// vectorize these loops because the ranges do not overlap.
-extern "C" void jit_bulk_zero(double* dst, int64_t n) noexcept {
-  std::memset(dst, 0, static_cast<size_t>(n) * sizeof(double));
-}
+// Bulk moves for long values (jit_veclift_vec.cpp). Each element gets the
+// bits that the interpreter's element-by-element loop gives it; the
+// compiler may vectorize these loops because the ranges do not overlap.
 extern "C" void jit_bulk_copy(double* dst, const double* src,
                               int64_t n) noexcept {
   std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(double));
-}
-extern "C" void jit_bulk_fill(double* dst, double val, int64_t n) noexcept {
-  for (int64_t k = 0; k < n; ++k) dst[k] = val;
 }
 extern "C" void jit_bulk_add_adj(double* __restrict dst,
                                  const double* __restrict src,
                                  int64_t n) noexcept {
   for (int64_t k = 0; k < n; ++k) dst[k] += src[k];
-}
-// idx[k] as an index into `size` elements when checked_index accepts it;
-// -1 otherwise (generated code then raises checked_index's error).
-inline int64_t bulk_index(double raw, int64_t size) {
-  if (!(raw >= 0.0 && raw < static_cast<double>(size))) return -1;
-  const int64_t i = static_cast<int64_t>(raw);
-  return static_cast<double>(i) == raw ? i : -1;
-}
-extern "C" int64_t jit_bulk_gather(double* __restrict dst,
-                                   const double* __restrict src, int64_t size,
-                                   const double* __restrict idx,
-                                   int64_t n) noexcept {
-  for (int64_t k = 0; k < n; ++k) {
-    const int64_t i = bulk_index(idx[k], size);
-    if (i < 0) return k;
-    dst[k] = src[i];
-  }
-  return n;
-}
-extern "C" int64_t jit_bulk_scatter_add(double* __restrict dst,
-                                        const double* __restrict src,
-                                        int64_t size,
-                                        const double* __restrict idx,
-                                        int64_t n) noexcept {
-  // A run of equal indices adds to a register and stores once, with the
-  // same additions per cell in the same order (as the interpreter's
-  // AdjMode::Scatter).
-  int64_t prev = -1;
-  double acc = 0.0;
-  for (int64_t k = 0; k < n; ++k) {
-    const int64_t i = bulk_index(idx[k], size);
-    if (i < 0) {
-      if (prev >= 0) dst[prev] = acc;
-      return k;
-    }
-    if (i == prev) {
-      acc += src[k];
-    } else {
-      if (prev >= 0) dst[prev] = acc;
-      acc = dst[i] + src[k];
-      prev = i;
-    }
-  }
-  if (prev >= 0) dst[prev] = acc;
-  return n;
 }
 
 #define STANLI_DEFINE_JIT_BLOCK_UNARY(ENUM_SUFFIX, WRAPPER, C_FN, UNARY_OP) \
@@ -7148,30 +6903,10 @@ const void* fn_ptr(F* f) {
 #define STANLI_JIT_CHECK_FN(fn, type)                            \
   static_assert(std::is_convertible<decltype(&fn), type>::value, \
                 #fn " does not have the ABI type " #type)
-STANLI_JIT_CHECK_FN(jit_call_kernel, stanli_jit_call_kernel_fn);
-STANLI_JIT_CHECK_FN(jit_tape_grow, stanli_jit_tape_grow_fn);
-STANLI_JIT_CHECK_FN(jit_reject, stanli_jit_message_fn);
-STANLI_JIT_CHECK_FN(jit_div_zero, stanli_jit_div_zero_fn);
-STANLI_JIT_CHECK_FN(jit_index_err, stanli_jit_index_err_fn);
-STANLI_JIT_CHECK_FN(jit_exp, stanli_jit_unary_fn);
-STANLI_JIT_CHECK_FN(jit_pow, stanli_jit_binary_fn);
-STANLI_JIT_CHECK_FN(jit_special_value, stanli_jit_special_value_fn);
-STANLI_JIT_CHECK_FN(jit_special_pullback, stanli_jit_special_pullback_fn);
-STANLI_JIT_CHECK_FN(jit_message_spec, stanli_jit_message_spec_fn);
-STANLI_JIT_CHECK_FN(jit_call_kernel_dyn, stanli_jit_call_kernel_dyn_fn);
-STANLI_JIT_CHECK_FN(jit_check_index, stanli_jit_check_index_fn);
-STANLI_JIT_CHECK_FN(jit_unary_value, stanli_jit_unary_value_fn);
 STANLI_JIT_CHECK_FN(jit_unary_pullback, stanli_jit_unary_pullback_fn);
-STANLI_JIT_CHECK_FN(jit_binary_value, stanli_jit_binary_value_fn);
 STANLI_JIT_CHECK_FN(jit_binary_pullback, stanli_jit_binary_pullback_fn);
-STANLI_JIT_CHECK_FN(jit_dot_value, stanli_jit_dot_value_fn);
-STANLI_JIT_CHECK_FN(jit_dot_pullback, stanli_jit_dot_pullback_fn);
-STANLI_JIT_CHECK_FN(jit_bulk_zero, stanli_jit_bulk_zero_fn);
 STANLI_JIT_CHECK_FN(jit_bulk_copy, stanli_jit_bulk_copy_fn);
-STANLI_JIT_CHECK_FN(jit_bulk_fill, stanli_jit_bulk_fill_fn);
 STANLI_JIT_CHECK_FN(jit_bulk_add_adj, stanli_jit_bulk_add_adj_fn);
-STANLI_JIT_CHECK_FN(jit_bulk_gather, stanli_jit_bulk_index_fn);
-STANLI_JIT_CHECK_FN(jit_bulk_scatter_add, stanli_jit_bulk_index_fn);
 #define STANLI_JIT_CHECK_BLOCK_FN(ENUM_SUFFIX, WRAPPER, C_FN, ARITY, ABI_TY) \
   STANLI_JIT_CHECK_FN(WRAPPER, ABI_TY);
 STANLI_BLOCK_CALLOUTS(STANLI_JIT_CHECK_BLOCK_FN)
@@ -7183,56 +6918,20 @@ static_assert(offsetof(IrFrame, states) % alignof(void*) == 0 &&
                   offsetof(KernelCtx, state) % alignof(void*) == 0,
               "generated code loads these pointers aligned");
 
+// compile_block_prog reads the block callouts (and their slopes) from this
+// table for the lane loops that the interpreter and the JIT share. The
+// scalar callouts before them in stanli_jit_fn_id served the deleted
+// Cranelift backend; veclift calls its helpers (jit_helpers.cpp)
+// directly, so their slots are null.
 extern "C" const void* const* stanli_jit_default_fns() noexcept {
-  static const void* const table[STANLI_JIT_FN_COUNT] = {
-      fn_ptr(&jit_call_kernel),
-      fn_ptr(&jit_tape_grow),
-      fn_ptr(&jit_reject),
-      fn_ptr(&jit_div_zero),
-      fn_ptr(&jit_index_err),
-      fn_ptr(&jit_exp),
-      fn_ptr(&jit_log),
-      fn_ptr(&jit_log1p),
-      fn_ptr(&jit_expm1),
-      fn_ptr(&jit_sin),
-      fn_ptr(&jit_cos),
-      fn_ptr(&jit_tan),
-      fn_ptr(&jit_pow),
-      fn_ptr(&jit_lgamma),
-      fn_ptr(&jit_erf),
-      fn_ptr(&jit_erfc),
-      fn_ptr(&jit_floor),
-      fn_ptr(&jit_ceil),
-      fn_ptr(&jit_trunc),
-      fn_ptr(&jit_round),
-      fn_ptr(&jit_tanh),
-      fn_ptr(&jit_sinh),
-      fn_ptr(&jit_cosh),
-      fn_ptr(&jit_atan),
-      fn_ptr(&jit_asin),
-      fn_ptr(&jit_acos),
-      fn_ptr(&jit_special_value),
-      fn_ptr(&jit_special_pullback),
-      fn_ptr(&jit_message_spec),
-      fn_ptr(&jit_call_kernel_dyn),
-      fn_ptr(&jit_check_index),
-      fn_ptr(&jit_unary_value),
-      fn_ptr(&jit_unary_pullback),
-      fn_ptr(&jit_binary_value),
-      fn_ptr(&jit_binary_pullback),
-      fn_ptr(&jit_dot_value),
-      fn_ptr(&jit_dot_pullback),
-      fn_ptr(&jit_bulk_zero),
-      fn_ptr(&jit_bulk_copy),
-      fn_ptr(&jit_bulk_fill),
-      fn_ptr(&jit_bulk_add_adj),
-      fn_ptr(&jit_bulk_gather),
-      fn_ptr(&jit_bulk_scatter_add),
+  static const std::array<const void*, STANLI_JIT_FN_COUNT> table = [] {
+    std::array<const void*, STANLI_JIT_FN_COUNT> t{};
 #define STANLI_JIT_BLOCK_TABLE_ENTRY(ENUM_SUFFIX, WRAPPER, C_FN, ARITY, \
                                      ABI_TY)                            \
-  fn_ptr(&WRAPPER),
-      STANLI_BLOCK_CALLOUTS(STANLI_JIT_BLOCK_TABLE_ENTRY)
+  t[STANLI_JIT_FN_##ENUM_SUFFIX] = fn_ptr(&WRAPPER);
+    STANLI_BLOCK_CALLOUTS(STANLI_JIT_BLOCK_TABLE_ENTRY)
 #undef STANLI_JIT_BLOCK_TABLE_ENTRY
-  };
-  return table;
+    return t;
+  }();
+  return table.data();
 }

@@ -8,6 +8,7 @@
 // this file to nothing.
 #ifdef STANLI_CPPJIT_FRONTEND
 #include "jit_veclift_emit.hpp"
+#include "jit_veclift_linalg.hpp"
 
 #include <stanli/kernel_call.hpp>
 #include <stanli/stanlir_semantics.hpp>
@@ -1504,6 +1505,48 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
   if (!listed) fill_->ops.push_back(ks.get());
   const Value ctxs = load_ptr(F_, (int32_t)fo_.ctxs, kFramePtrTag);
   const Value ctx = b().add(ctxs, ci((int64_t)(k.ctx * sizeof(KernelCtx))));
+  // A kernel that jit_veclift_linalg.hpp emits inline, with the
+  // kernel's arithmetic; its operands are where the context's views are.
+  const auto inline_linalg = [&]() -> bool {
+    linalg::Gemv g(b(), linalg::eigen_gemv_arith());
+    const bool gemm = site.opcode == OP_GEMM;
+    int64_t rows, cols;
+    if (!g.ok() ||
+        !(gemm ? linalg::gemm_takes(site, k, backward, &rows, &cols)
+               : linalg::matvec_takes(site, k, backward, &rows, &cols)))
+      return false;
+    const auto in_arr = [&](int q) {
+      if (k.in_src[q])  // the pool or the data, read in place
+        return linalg::Arr{
+            load_ptr(ctx, (int32_t)(offsetof(KernelCtx, in) + q * sizeof(Desc)),
+                     kCtxTag),
+            mj::MemTag{}};
+      return linalg::Arr{b().add(V_, ci(k.in_off[q] * 8)),
+                         vrun(k.in_off[q], k.in_len[q])};
+    };
+    const auto adj_arr = [&](int64_t at, int64_t n) {
+      return linalg::Arr{b().add(A_, ci(at * 8)), arun(at, n)};
+    };
+    if (!backward) {
+      g.forward(in_arr(0), in_arr(1),
+                {b().add(V_, ci(k.out_off * 8)), vrun(k.out_off, rows)}, rows,
+                cols);
+      return true;
+    }
+    // gemm_bwd_dynamic: the left operand's adjoint first. OP_MATVEC's
+    // left operand (data) takes none.
+    const linalg::Arr dout = adj_arr(k.out_adj, rows);
+    if (gemm && k.in_adj[0] >= 0)
+      g.outer(dout, in_arr(1), adj_arr(k.in_adj[0], rows * cols), rows, cols);
+    if (k.in_adj[1] >= 0)
+      g.backward(in_arr(0), dout, adj_arr(k.in_adj[1], cols), rows, cols);
+    return true;
+  };
+  if ((site.opcode == OP_MATVEC || site.opcode == OP_GEMM) && inline_linalg()) {
+    code_.kernels.push_back(std::move(ks));
+    if (!backward) forget_value(out(op, 0));
+    return true;
+  }
   if (backward) {
     if (k.out_adj >= 0 && k.out_adj_len > 0)
       b().store(b().load(Type::F64, A_, (int32_t)(k.out_adj * 8),
