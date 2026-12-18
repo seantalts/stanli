@@ -76,12 +76,7 @@ let rec type_tree ?(depth = 0) (t : UnsizedType.t) =
     | UTuple parts -> Node (List.map (type_tree ~depth) parts)
     | _ -> unsupported "tuple type"
 
-let rec scalar_ad = function
-  | UnsizedType.TupleAD levels ->
-      if List.exists (fun l -> scalar_ad l = UnsizedType.AutoDiffable) levels
-      then UnsizedType.AutoDiffable
-      else DataOnly
-  | level -> level
+let scalar_ad = Portable_mir.scalar_ad
 
 let rec ad_tree (ad : UnsizedType.autodifftype) (t : UnsizedType.t) =
   if not (is_tuple t) then Leaf (scalar_ad ad)
@@ -874,10 +869,7 @@ let rec spell loc (t : UnsizedType.t) adlevel value =
    tuple component nesting, each typed as the component under the array's
    dimensions. *)
 and array_of_tuples loc (t : UnsizedType.t) adlevel value =
-  let rec strip depth = function
-    | UnsizedType.UArray inner -> strip (depth + 1) inner
-    | inner -> (depth, inner) in
-  match (strip 0 t, value) with
+  match (Portable_mir.strip_arrays 0 t, value) with
   | _, Leaf v -> v
   | (depth, UTuple parts), Node values when List.length parts = List.length values ->
       let ads =

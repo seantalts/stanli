@@ -11,12 +11,6 @@ type print_item = Print_arg | Print_tuple of int * print_item list
    temporary and read only through its components. *)
 type env = (string * UnsizedType.t) list String.Map.t
 
-(* Fresh names for the leaves of tuple temporaries, chosen against every
-   identifier of the program so far. The identifiers are collected the first
-   time a tuple temporary needs a name, so a program without one never walks
-   them. *)
-type names = {mutable taken: String.Set.t Lazy.t}
-
 exception Not_supported of string
 
 let sexp_string sexp =
@@ -61,16 +55,8 @@ let tuple_leaf_name base components =
   String.concat ~sep:""
     (base :: List.map components ~f:(fun c -> "." ^ Int.to_string c))
 
-let rec wrap_array depth t =
-  if depth = 0 then t else UnsizedType.UArray (wrap_array (depth - 1) t)
-
-let rec tuple_leaf_unsized ?(depth = 0) = function
-  | UnsizedType.UArray inner when has_tuple inner ->
-      tuple_leaf_unsized ~depth:(depth + 1) inner
-  | UnsizedType.UTuple types ->
-      List.concat_map types ~f:(tuple_leaf_unsized ~depth)
-  | typ -> [wrap_array depth typ]
-
+(* The autodiff level of one leaf variable: autodiffable when any component
+   of a tuple level is. *)
 let rec scalar_ad = function
   | UnsizedType.TupleAD levels ->
       if
@@ -140,71 +126,42 @@ let suffix_tag : Fun_kind.suffix -> int = function
   | FnTarget -> 4
   | FnJacobian -> 5
 
-let wrap_sized dims st =
-  List.fold_right dims ~init:st ~f:(fun dim inner ->
-      SizedType.SArray (inner, dim))
+(* The encoder reads the MIR that Stanli_tuples.scalarize writes, in which a
+   tuple remains only in three forms: a flat temporary of two or more
+   components, bound to a call and read through its projections; the flat
+   tuple that a function returns; and an array of tuples printed whole. *)
 
-let rec tuple_leaf_sized ?(dims = []) (st : Expr.Typed.t SizedType.t) =
-  if not (SizedType.contains_tuple st) then Some [wrap_sized dims st]
-  else
-    match st with
-    | SizedType.SArray (inner, dim) ->
-        tuple_leaf_sized ~dims:(dims @ [dim]) inner
-    | STuple ((_ :: _) as parts) ->
-        Option.map ~f:List.concat
-          (Option.all (List.map parts ~f:(tuple_leaf_sized ~dims)))
-    | _ -> None
-
-(* The component types of a flat tuple temporary, or the single leaf type of a
-   1-leaf nested tuple or array of 1-tuples. *)
-let flat_tuple_components = function
-  | Type.Sized (SizedType.STuple ((_ :: _) as components))
-    when not (List.exists components ~f:SizedType.contains_tuple) ->
-      Some (List.map components ~f:(fun c -> Type.Sized c))
-  | Unsized (UnsizedType.UTuple ((_ :: _) as components))
+(* The component types of a flat tuple of two or more non-tuple
+   components. *)
+let flat_components = function
+  | UnsizedType.UTuple (_ :: _ :: _ as components)
     when not (List.exists components ~f:has_tuple) ->
-      Some (List.map components ~f:(fun c -> Type.Unsized c))
-  | Type.Sized st when SizedType.contains_tuple st -> (
-      match tuple_leaf_sized st with
-      | Some [single] -> Some [Type.Sized single]
-      | _ -> None)
-  | Unsized t when has_tuple t -> (
-      match tuple_leaf_unsized t with
-      | [single] when not (has_tuple single) -> Some [Type.Unsized single]
-      | _ -> None)
+      Some components
   | _ -> None
 
-(* The leaves of a returned tuple value written with tuple syntax (including
-   arrays of 1-leaf tuples), depth first; None when some leaf is still a
-   tuple. *)
-let rec return_leaves (expr : Expr.Typed.t) =
-  match (expr.pattern, expr.meta.type_) with
-  | FunApp (CompilerInternal FnMakeTuple, components), UTuple _ ->
-      Option.map ~f:List.concat
-        (Option.all (List.map components ~f:return_leaves))
-  | FunApp (CompilerInternal FnMakeArray, elements), UArray inner
-    when has_tuple inner -> (
-      match tuple_leaf_unsized expr.meta.type_ with
-      | [leaf_type] when not (has_tuple leaf_type) ->
-          Option.bind
-            (Option.all
-               (List.map elements ~f:(fun el ->
-                    match return_leaves el with
-                    | Some [single] -> Some single
-                    | _ -> None)))
-            ~f:(fun leaves ->
-              Some
-                [ ({ pattern= FunApp (CompilerInternal FnMakeArray, leaves)
-                   ; meta= {expr.meta with type_= leaf_type} }
-                    : Expr.Typed.t) ])
-      | _ -> None)
+(* The same for a declared type. Stanli_tuples declares its temporaries
+   unsized; stanc3's function inlining, which runs after it, declares the
+   variable that receives an inlined tuple return with sizes. *)
+let flat_decl_components = function
+  | Type.Unsized typ ->
+      Option.map (flat_components typ)
+        ~f:(List.map ~f:(fun c -> Type.Unsized c))
+  | Sized (SizedType.STuple (_ :: _ :: _ as components))
+    when not (List.exists components ~f:SizedType.contains_tuple) ->
+      Some (List.map components ~f:(fun c -> Type.Sized c))
+  | Sized _ -> None
+
+(* The values of a returned flat tuple, or the one returned value. None when
+   the value is some other tuple. *)
+let return_values (expr : Expr.Typed.t) =
+  match expr.pattern with
+  | FunApp (CompilerInternal FnMakeTuple, values)
+    when Option.is_some (flat_components expr.meta.type_) ->
+      Some values
   | _ when has_tuple expr.meta.type_ -> None
   | _ -> Some [expr]
 
-let string_literal text =
-  { (Expr.Helpers.str text) with
-    meta= {Expr.Typed.Meta.empty with type_= UReal; adlevel= DataOnly} }
-
+(* The array depth of a type and the type of its elements. *)
 let rec strip_arrays depth = function
   | UnsizedType.UArray inner -> strip_arrays (depth + 1) inner
   | typ -> (depth, typ)
@@ -212,73 +169,6 @@ let rec strip_arrays depth = function
 let is_tuple_item = function
   | Print_arg -> false
   | Print_tuple _ -> true
-
-let fresh_name names base component =
-  let first = tuple_leaf_name base [component] in
-  let rec pick n =
-    let candidate =
-      if n = 0 then first else first ^ "_" ^ Int.to_string n in
-    let taken = Lazy.force names.taken in
-    if String.Set.mem candidate taken then pick (n + 1)
-    else (
-      names.taken <- Lazy.from_val (String.Set.add candidate taken);
-      candidate) in
-  pick 0
-
-(* Identifiers within a statement list or function body, so a fresh leaf name
-   avoids collisions within its own lexical namespace without leaking across
-   unrelated functions or procedures. *)
-let rec expr_identifiers set (e : Expr.Typed.t) =
-  let set =
-    match e.pattern with Var name -> String.Set.add name set | _ -> set in
-  Expr.Pattern.fold expr_identifiers set e.pattern
-
-let rec lvalue_identifiers set (base, _) =
-  match base with
-  | Stmt.Pattern.LVariable name -> String.Set.add name set
-  | LTupleProjection (inner, _) -> lvalue_identifiers set inner
-
-(* Statements are walked from a worklist rather than by recursion, since an
-   else-if chain nests one statement per branch. The result is a set, so the
-   visiting order does not matter. *)
-let stmt_identifiers set (s : Stmt.Located.t) =
-  let rec walk set = function
-    | [] -> set
-    | (s : Stmt.Located.t) :: rest ->
-        let set =
-          match s.pattern with
-          | Decl {decl_id; _} -> String.Set.add decl_id set
-          | For {loopvar; _} -> String.Set.add loopvar set
-          | Assignment (lhs, _, _) -> lvalue_identifiers set lhs
-          | _ -> set in
-        let set, rest =
-          Stmt.Pattern.fold
-            (fun (set, pending) e -> (expr_identifiers set e, pending))
-            (fun (set, pending) s -> (set, s :: pending))
-            (set, rest) s.pattern in
-        walk set rest in
-  walk set [s]
-
-let stmts_identifiers set = List.fold_left ~init:set ~f:stmt_identifiers
-
-let fun_identifiers (fn : Stmt.Located.t Program.fun_def) =
-  let set = String.Set.singleton fn.fdname in
-  let set =
-    List.fold_left fn.fdargs ~init:set ~f:(fun set (_, name, _) ->
-        String.Set.add name set) in
-  Option.value_map fn.fdbody ~default:set ~f:(stmt_identifiers set)
-
-(* Model-level identifiers visible across procedures: inputs, outputs, and
-   prepare_data declarations. *)
-let prepare_data_identifiers (program : Program.Typed.t) =
-  let set = String.Set.empty in
-  let set =
-    List.fold_left program.input_vars ~init:set ~f:(fun set (name, _, _) ->
-        String.Set.add name set) in
-  let set =
-    List.fold_left program.output_vars ~init:set ~f:(fun set (name, _, _) ->
-        String.Set.add name set) in
-  stmts_identifiers set program.prepare_data
 
 (* Once the compiler passes a tuple argument as one argument per leaf, two
    definitions stanc3 told apart, f(tuple(real, real)) and f(real, real), can
@@ -512,43 +402,7 @@ let write_unsupported_expr w ~outer_meta ~promoted ~override_raw
   | Some raw -> add_string w raw
   | None -> add_string w (raw_expr_pattern expr.pattern)
 
-let rec can_unwrap_single_leaf_proj (env : env) (expr : Expr.Typed.t) =
-  match expr.pattern with
-  | Expr.Pattern.Var name -> (
-      match String.Map.find_opt name env with Some [_] -> true | _ -> false)
-  | TupleProjection (inner, 1) -> can_unwrap_single_leaf_proj env inner
-  | Indexed (base, _) -> can_unwrap_single_leaf_proj env base
-  | _ -> false
-
-let rec write_single_leaf_proj w (env : env) ~outer_meta ~promoted ~override_raw
-    (expr : Expr.Typed.t) =
-  match expr.pattern with
-  | Expr.Pattern.Var name -> (
-      match String.Map.find_opt name env with
-      | Some [(leaf, leaf_type)] ->
-          add_u8 w 0;
-          add_string w leaf;
-          add_u8 w 0;
-          write_meta w ~outer_meta ~promoted ~override_raw ~inner_type:leaf_type
-            ~inner_adlevel:expr.meta.adlevel ~base_raw:""
-      | _ -> assert false)
-  | TupleProjection (inner, 1) ->
-      write_single_leaf_proj w env ~outer_meta ~promoted ~override_raw inner
-  | Indexed (base, indices) ->
-      add_u8 w 6;
-      add_u32 w (1 + List.length indices);
-      write_single_leaf_proj w env ~outer_meta:None ~promoted:false
-        ~override_raw:None base;
-      List.iter indices ~f:(write_index w env);
-      let leaf_type =
-        match tuple_leaf_unsized expr.meta.type_ with
-        | [t] -> t
-        | _ -> expr.meta.type_ in
-      write_meta w ~outer_meta ~promoted ~override_raw ~inner_type:leaf_type
-        ~inner_adlevel:expr.meta.adlevel ~base_raw:""
-  | _ -> assert false
-
-and write_fun_app_body w (env : env) kind args =
+let rec write_fun_app_body w (env : env) kind args =
   add_u8 w 4;
   let base_raw =
     match kind with
@@ -593,10 +447,6 @@ and write_expr_inner w (env : env) ~outer_meta ~promoted ~override_raw
             ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
             ~base_raw:""
       | _ -> write_unsupported_expr w ~outer_meta ~promoted ~override_raw expr)
-  | TupleProjection (_, 1) when not (has_tuple expr.meta.type_) ->
-      if can_unwrap_single_leaf_proj env expr then
-        write_single_leaf_proj w env ~outer_meta ~promoted ~override_raw expr
-      else write_unsupported_expr w ~outer_meta ~promoted ~override_raw expr
   | TupleProjection _ ->
       write_unsupported_expr w ~outer_meta ~promoted ~override_raw expr
   | _ when has_tuple expr.meta.type_ ->
@@ -720,9 +570,8 @@ and write_index w env = function
       write_expr w env expr;
       write_default_meta w
 
-(* A call returning a tuple: for >= 2 components it keeps its Unknown view as
-   the right side of a MultiAssign; for a 1-component tuple it carries the
-   single leaf's view for a normal Assignment. *)
+(* A call returning a tuple, which keeps its Unknown view as the right side of
+   a MultiAssign. *)
 let tuple_call_parts (expr : Expr.Typed.t) =
   match expr.pattern with
   | FunApp (((StanLib _ | UserDefined _) as kind), args)
@@ -730,11 +579,14 @@ let tuple_call_parts (expr : Expr.Typed.t) =
       Some (kind, args)
   | _ -> None
 
-let write_tuple_call w ?leaf_type env (expr : Expr.Typed.t) kind args =
+(* [targets] = call(...), one target per component. *)
+let write_multi_assign w env targets (expr : Expr.Typed.t) kind args =
+  add_u8 w 15;
+  add_list add_string w targets;
   let base_raw = write_fun_app_body w env kind args in
-  let typ = Option.value leaf_type ~default:expr.meta.type_ in
   write_meta w ~outer_meta:None ~promoted:false ~override_raw:None
-    ~inner_type:typ ~inner_adlevel:expr.meta.adlevel ~base_raw
+    ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel ~base_raw;
+  add_empty_string w
 
 let rec write_sized w env sized =
   let write_simple base dims raw =
@@ -878,42 +730,27 @@ let rec write_tuple_layout w env typ (expr : Expr.Typed.t) =
   | _ -> None
 
 (* Write the flattened arguments for one printed value directly into [w],
-   returning the number of arguments emitted and their layout items. A tuple
-   outside any array is spelled with string literals, as stan_print writes it;
-   an array of tuples becomes one tuple item over its leaves. A tuple of
-   another shape is unsupported. *)
-let rec write_print_value w env (expr : Expr.Typed.t) =
-  match (expr.pattern, strip_arrays 0 expr.meta.type_) with
-  | _ when not (has_tuple expr.meta.type_) ->
-      write_expr w env expr;
-      (1, [Print_arg])
-  | FunApp (CompilerInternal FnMakeTuple, components), (0, UTuple types)
-    when List.length components = List.length types ->
-      let write_lit text = write_expr w env (string_literal text) in
-      write_lit "(";
-      let count, rev_layout =
-        List.fold_left
-          (List.mapi components ~f:(fun i c -> (i, c)))
-          ~init:(1, [Print_arg])
-          ~f:(fun (count, rev_layout) (i, component) ->
-            let count, rev_layout =
-              if i = 0 then (count, rev_layout)
-              else (
-                write_lit ",";
-                (count + 1, Print_arg :: rev_layout)) in
-            let n, layout = write_print_value w env component in
-            (count + n, List.rev_append layout rev_layout)) in
-      write_lit ")";
-      (count + 1, List.rev (Print_arg :: rev_layout))
-  | _ -> (
-      let saved_len = w.len in
-      match write_tuple_layout w env expr.meta.type_ expr with
-      | Some (n, item) -> (n, [item])
-      | None ->
-          w.len <- saved_len;
-          write_unsupported_expr w ~outer_meta:None ~promoted:false
-            ~override_raw:None expr;
-          (1, [Print_arg]))
+   returning the number of arguments emitted and their layout items. An array
+   of tuples becomes one tuple item over its leaves; Stanli_tuples has already
+   spelled a tuple outside any array with string literals, as stan_print
+   writes it. A tuple of another shape is unsupported. *)
+let write_print_value w env (expr : Expr.Typed.t) =
+  if not (has_tuple expr.meta.type_) then (
+    write_expr w env expr;
+    (1, [Print_arg]))
+  else
+    let saved_len = w.len in
+    let layout =
+      if fst (strip_arrays 0 expr.meta.type_) > 0 then
+        write_tuple_layout w env expr.meta.type_ expr
+      else None in
+    match layout with
+    | Some (n, item) -> (n, [item])
+    | None ->
+        w.len <- saved_len;
+        write_unsupported_expr w ~outer_meta:None ~promoted:false
+          ~override_raw:None expr;
+        (1, [Print_arg])
 
 let write_unsupported_stmt w stmt =
   add_u8 w 13;
@@ -1015,199 +852,84 @@ let write_nr_fun_app w env kind args =
       add_u8 w 0;
       add_empty_string w
 
-let single_stmt_expands (stmt : Stmt.Located.t) =
+(* A declaration of a flat tuple temporary, left uninitialized or assigned a
+   call: its components and the call. It becomes one declaration per leaf and,
+   for a call, a MultiAssign of the leaves. *)
+let splittable_tuple_decl (stmt : Stmt.Located.t) =
   match stmt.pattern with
-  | Stmt.Pattern.Decl {decl_type; initialize; _}
-    when has_tuple (Type.to_unsized decl_type) -> (
-      match flat_tuple_components decl_type with
-      | Some components -> (
-          match initialize with
-          | Assign expr -> (
-              match tuple_call_parts expr with
-              | Some _ -> List.length components + 1 > 1
-              | None -> false)
-          | Uninit | Unfilled | Default -> List.length components > 1)
-      | None -> false)
-  | _ -> false
-
-(* Single O(N) pre-allocation pass for tuple-leaf names. Allocates fresh names
-   in the exact order of the original encoder (else before then in IfElse,
-   left-to-right in statement lists) and flattens them into emit order (then
-   before else) so emission streams directly into one writer with zero
-   temporary buffers or repeated subtree scans. Allocates nothing when there
-   are no tuple temporary declarations. *)
-type leaf_chunk =
-  | Empty
-  | One of string list
-  | Concat of leaf_chunk * leaf_chunk
-
-let concat_chunks a b =
-  match (a, b) with Empty, x | x, Empty -> x | a, b -> Concat (a, b)
-
-let flatten_chunks chunk =
-  let rec go acc = function
-    | [] -> List.rev acc
-    | Empty :: stack -> go acc stack
-    | One leaves :: stack -> go (leaves :: acc) stack
-    | Concat (a, b) :: stack -> go acc (a :: b :: stack) in
-  go [] [chunk]
+  | Stmt.Pattern.Decl {decl_type; initialize; _} -> (
+      match (flat_decl_components decl_type, initialize) with
+      | Some components, (Uninit | Unfilled | Default) -> Some (components, None)
+      | Some components, Assign expr ->
+          Option.map (tuple_call_parts expr) ~f:(fun parts ->
+              (components, Some (expr, parts)))
+      | None, _ -> None)
+  | _ -> None
 
 let is_if_else (stmt : Stmt.Located.t) =
   match stmt.pattern with Stmt.Pattern.IfElse _ -> true | _ -> false
 
-let rec collect_stmts_leaves names stmts =
-  List.fold_left stmts ~init:Empty ~f:(fun acc stmt ->
-      concat_chunks acc (collect_stmt_leaves names stmt))
-
-and collect_stmt_leaves names (stmt : Stmt.Located.t) =
-  let open Stmt.Pattern in
-  match stmt.pattern with
-  | Decl {decl_id; decl_type; initialize; _}
-    when has_tuple (Type.to_unsized decl_type) -> (
-      match flat_tuple_components decl_type with
-      | Some components ->
-          let valid_init =
-            match initialize with
-            | Assign expr -> Option.is_some (tuple_call_parts expr)
-            | Uninit | Unfilled | Default -> true in
-          if valid_init then
-            One
-              (List.mapi components ~f:(fun i _ ->
-                   fresh_name names decl_id (i + 1)))
-          else Empty
-      | None -> Empty)
-  | Block body | SList body | Profile (_, body) ->
-      collect_stmts_leaves names body
-  | For {body; _} | While (_, body) -> collect_stmt_leaves names body
-  | IfElse _ -> collect_if_chain_leaves names stmt
-  | Decl _ | Assignment _ | TargetPE _ | Return _ | Break | Continue | Skip
-   |NRFunApp _ | JacobianPE _ ->
-      Empty
-
-(* An else-if chain nests one statement per branch, so it is walked with a
-   loop, unwrapping the same else shapes as [write_if_chain]. The recursive
-   walk allocated each else arm before its then arm, so the deepest else arm
-   goes first and the then arms follow from the innermost out. An else arm
-   that is a Block of one IfElse allocates exactly as that IfElse does. *)
-and collect_if_chain_leaves names (stmt : Stmt.Located.t) =
-  let open Stmt.Pattern in
-  let rec walk thens (stmt : Stmt.Located.t) =
-    match stmt.pattern with
-    | IfElse (_, if_true, None) -> (if_true :: thens, None)
-    | IfElse (_, if_true, Some if_false) -> (
-        match if_false.pattern with
-        | IfElse _ -> walk (if_true :: thens) if_false
-        | Block [next] when is_if_else next -> walk (if_true :: thens) next
-        | _ -> (if_true :: thens, Some if_false))
-    | _ -> (thens, Some stmt) in
-  let thens, tail = walk [] stmt in
-  let tail_chunk =
-    match tail with None -> Empty | Some tail -> collect_stmt_leaves names tail
-  in
-  List.fold_left thens ~init:tail_chunk ~f:(fun acc if_true ->
-      concat_chunks (collect_stmt_leaves names if_true) acc)
-
-let prealloc_stmts names stmts = ref (flatten_chunks (collect_stmts_leaves names stmts))
-
-let prealloc_stmt names stmt = ref (flatten_chunks (collect_stmt_leaves names stmt))
-
-let next_leaves plan =
-  match !plan with
-  | leaves :: rest ->
-      plan := rest;
-      leaves
-  | [] -> assert false
-
-let rec write_stmts_into w plan env stmts =
+let rec write_stmts_into w env stmts =
   List.fold_left stmts ~init:(env, 0) ~f:(fun (env, count) stmt ->
-      let env, emitted = write_stmt w plan env stmt in
+      let env, emitted = write_stmt w env stmt in
       (env, count + emitted))
 
-and write_stmts w plan env = function
+and write_stmts w env = function
   | [] ->
       add_u32 w 0;
       env
   | stmts ->
       let count_pos = reserve_u32 w in
-      let env, count = write_stmts_into w plan env stmts in
+      let env, count = write_stmts_into w env stmts in
       patch_u32 w count_pos count;
       env
 
-and write_scoped_stmts w plan env stmts = ignore (write_stmts w plan env stmts)
+and write_scoped_stmts w env stmts = ignore (write_stmts w env stmts)
 
 (* A body that takes one statement: a declaration of a tuple temporary becomes
    several, kept together in an SList. *)
-and write_single_stmt w plan env (stmt : Stmt.Located.t) =
-  if single_stmt_expands stmt then (
+and write_single_stmt w env (stmt : Stmt.Located.t) =
+  if Option.is_some (splittable_tuple_decl stmt) then (
     add_u8 w 4;
     let count_pos = reserve_u32 w in
-    let _, count = write_stmt w plan env stmt in
+    let _, count = write_stmt w env stmt in
     patch_u32 w count_pos count;
     add_empty_string w)
-  else ignore (write_stmt w plan env stmt)
+  else ignore (write_stmt w env stmt)
 
-and write_stmt w plan (env : env) (stmt : Stmt.Located.t) : env * int =
+and write_stmt w (env : env) (stmt : Stmt.Located.t) : env * int =
   let open Stmt.Pattern in
   match stmt.pattern with
-  | Decl {decl_adtype; decl_id; decl_type; initialize; _}
+  | Decl {decl_adtype; decl_id; decl_type; _}
     when has_tuple (Type.to_unsized decl_type) -> (
       let env = String.Map.remove decl_id env in
-      match flat_tuple_components decl_type with
-      | Some components -> (
-          let leaf_type =
-            match components with
-            | [single] -> Some (Type.to_unsized single)
-            | _ -> None in
-          let call =
-            match initialize with
-            | Assign expr ->
-                Option.map (tuple_call_parts expr) ~f:(fun parts ->
-                    Some (expr, parts))
-            | Uninit | Unfilled | Default -> Some None in
-          match call with
-          | Some call ->
-              let levels =
-                match decl_adtype with
-                | UnsizedType.TupleAD levels
-                  when List.length levels = List.length components ->
-                    List.map levels ~f:scalar_ad
-                | level -> List.map components ~f:(fun _ -> scalar_ad level) in
-              let leaves = next_leaves plan in
-              let rec emit_decls ls cs lvls =
-                match (ls, cs, lvls) with
-                | leaf :: ls, component :: cs, level :: lvls ->
-                    write_decl_stmt w env ~decl_id:leaf ~decl_type:component
-                      ~data_only:(is_data_only level) ~init:None
-                      ~read_transform:None ~read_dims:[];
-                    emit_decls ls cs lvls
-                | [], [], [] -> ()
-                | _ -> assert false in
-              emit_decls leaves components levels;
-              let assign_count =
-                match call with
-                | None -> 0
-                | Some (expr, (kind, args)) ->
-                    (match leaves with
-                    | [leaf] ->
-                        add_u8 w 1;
-                        add_string w leaf;
-                        add_u32 w 0;
-                        write_tuple_call w ?leaf_type env expr kind args;
-                        add_empty_string w
-                    | _ ->
-                        add_u8 w 15;
-                        add_list add_string w leaves;
-                        write_tuple_call w ?leaf_type env expr kind args;
-                        add_empty_string w);
-                    1 in
-              let bound =
-                List.map2 leaves components ~f:(fun leaf component ->
-                    (leaf, Type.to_unsized component)) in
-              ( String.Map.add ~key:decl_id ~data:bound env
-              , List.length leaves + assign_count )
-          | None ->
-              write_unsupported_stmt w stmt;
-              (env, 1))
+      match splittable_tuple_decl stmt with
+      | Some (components, call) ->
+          let leaves =
+            List.mapi components ~f:(fun i _ -> tuple_leaf_name decl_id [i + 1])
+          in
+          let levels =
+            match decl_adtype with
+            | UnsizedType.TupleAD levels
+              when List.length levels = List.length components ->
+                List.map levels ~f:scalar_ad
+            | level -> List.map components ~f:(fun _ -> scalar_ad level) in
+          List.iter2 leaves (List.combine components levels)
+            ~f:(fun leaf (component, level) ->
+              write_decl_stmt w env ~decl_id:leaf ~decl_type:component
+                ~data_only:(is_data_only level) ~init:None ~read_transform:None
+                ~read_dims:[]);
+          let assign_count =
+            match call with
+            | None -> 0
+            | Some (expr, (kind, args)) ->
+                write_multi_assign w env leaves expr kind args;
+                1 in
+          let bound =
+            List.map2 leaves components ~f:(fun leaf component ->
+                (leaf, Type.to_unsized component)) in
+          ( String.Map.add ~key:decl_id ~data:bound env
+          , List.length leaves + assign_count )
       | None ->
           write_unsupported_stmt w stmt;
           (env, 1))
@@ -1222,25 +944,12 @@ and write_stmt w plan (env : env) (stmt : Stmt.Located.t) : env * int =
         ~data_only:(is_data_only decl_adtype) ~init ~read_transform ~read_dims;
       (String.Map.remove decl_id env, 1)
   | Assignment ((LVariable lhs, []), _, rhs) when String.Map.mem lhs env ->
-      let targets = String.Map.find lhs env in
-      (match targets with
-      | [(leaf, leaf_type)] -> (
-          match tuple_call_parts rhs with
-          | Some (kind, args) ->
-              add_u8 w 1;
-              add_string w leaf;
-              add_u32 w 0;
-              write_tuple_call w ~leaf_type env rhs kind args;
-              add_empty_string w
-          | None -> write_unsupported_stmt w stmt)
-      | _ -> (
-          match tuple_call_parts rhs with
-          | Some (kind, args) ->
-              add_u8 w 15;
-              add_list add_string w (List.map ~f:fst targets);
-              write_tuple_call w env rhs kind args;
-              add_empty_string w
-          | None -> write_unsupported_stmt w stmt));
+      (match tuple_call_parts rhs with
+      | Some (kind, args) ->
+          write_multi_assign w env
+            (List.map ~f:fst (String.Map.find lhs env))
+            rhs kind args
+      | None -> write_unsupported_stmt w stmt);
       (env, 1)
   | Assignment ((LVariable _, _), lhs_type, rhs)
     when has_tuple lhs_type || has_tuple rhs.meta.type_ ->
@@ -1263,13 +972,13 @@ and write_stmt w plan (env : env) (stmt : Stmt.Located.t) : env * int =
       (env, 1)
   | Block body ->
       add_u8 w 3;
-      write_scoped_stmts w plan env body;
+      write_scoped_stmts w env body;
       add_empty_string w;
       (env, 1)
   | SList body ->
       (* An SList is not a scope: its declarations stay visible after it. *)
       add_u8 w 4;
-      let env = write_stmts w plan env body in
+      let env = write_stmts w env body in
       add_empty_string w;
       (env, 1)
   | For {loopvar; lower; upper; body} ->
@@ -1278,17 +987,17 @@ and write_stmt w plan (env : env) (stmt : Stmt.Located.t) : env * int =
       write_expr w env lower;
       write_expr w env upper;
       add_u32 w 1;
-      write_single_stmt w plan (String.Map.remove loopvar env) body;
+      write_single_stmt w (String.Map.remove loopvar env) body;
       add_empty_string w;
       (env, 1)
   | IfElse _ ->
-      write_if_chain w plan env stmt;
+      write_if_chain w env stmt;
       (env, 1)
   | While (cond, body) ->
       add_u8 w 7;
       write_expr w env cond;
       add_u32 w 1;
-      write_single_stmt w plan env body;
+      write_single_stmt w env body;
       add_empty_string w;
       (env, 1)
   | Return None ->
@@ -1297,7 +1006,7 @@ and write_stmt w plan (env : env) (stmt : Stmt.Located.t) : env * int =
       add_empty_string w;
       (env, 1)
   | Return (Some expr) ->
-      (match return_leaves expr with
+      (match return_values expr with
       | Some values ->
           add_u8 w 9;
           add_list (fun b v -> write_expr b env v) w values;
@@ -1321,7 +1030,7 @@ and write_stmt w plan (env : env) (stmt : Stmt.Located.t) : env * int =
       (* The profile name is only for stanc's own timing output, which stanli
          does not produce; unwrap to the plain block it wraps. *)
       add_u8 w 3;
-      write_scoped_stmts w plan env body;
+      write_scoped_stmts w env body;
       add_empty_string w;
       (env, 1)
   | JacobianPE expr ->
@@ -1336,7 +1045,7 @@ and write_stmt w plan (env : env) (stmt : Stmt.Located.t) : env * int =
    QuickJS runs out of after a few hundred branches. Walk the chain with a
    loop instead, and close the open statements afterwards, innermost first.
    The bytes are the same as from the recursive form. *)
-and write_if_chain w plan env (stmt : Stmt.Located.t) =
+and write_if_chain w env (stmt : Stmt.Located.t) =
   (* None closes an IfElse; Some pos closes a Block whose count is at pos. *)
   let closers = ref [] in
   let current = ref stmt in
@@ -1349,7 +1058,7 @@ and write_if_chain w plan env (stmt : Stmt.Located.t) =
         add_u8 w 6;
         write_expr w env cond;
         add_u32 w (if Option.is_some if_false then 2 else 1);
-        write_single_stmt w plan env if_true;
+        write_single_stmt w env if_true;
         closers := None :: !closers;
         match if_false with
         | None -> ()
@@ -1363,8 +1072,8 @@ and write_if_chain w plan env (stmt : Stmt.Located.t) =
                 closers := Some (reserve_u32 w) :: !closers;
                 current := next;
                 more := true
-            | _ -> write_single_stmt w plan env if_false))
-    | _ -> ignore (write_stmt w plan env stmt)
+            | _ -> write_single_stmt w env if_false))
+    | _ -> ignore (write_stmt w env stmt)
   done;
   List.iter !closers ~f:(function
     | None -> add_empty_string w
@@ -1373,7 +1082,6 @@ and write_if_chain w plan env (stmt : Stmt.Located.t) =
         add_empty_string w)
 
 let write_fun w (definition : Stmt.Located.t Program.fun_def) =
-  let names = {taken= lazy (fun_identifiers definition)} in
   add_string w definition.fdname;
   let n_args = List.length definition.fdargs in
   add_u32 w n_args;
@@ -1385,12 +1093,14 @@ let write_fun w (definition : Stmt.Located.t Program.fun_def) =
       add_bool w (is_data_only adlevel));
   (match definition.fdrt with
   | Void -> add_u32 w 0
-  | ReturnType typ -> add_list write_unsized_view w (tuple_leaf_unsized typ));
+  | ReturnType typ ->
+      add_list write_unsized_view w
+        (Option.value (flat_components typ) ~default:[typ]));
   (match definition.fdbody with
   | None -> add_u32 w 0
   | Some body ->
       add_u32 w 1;
-      write_single_stmt w (prealloc_stmt names body) String.Map.empty body);
+      write_single_stmt w String.Map.empty body);
   add_list
     (fun b (a : Annotation.t) ->
       add_string b a.name;
@@ -1481,31 +1191,24 @@ let write_array_sections stmts =
 
 let encode (program : Program.Typed.t) =
   check_split_overloads program.functions_block;
-  let base_ids = lazy (prepare_data_identifiers program) in
-  let proc_names stmts =
-    {taken= lazy (stmts_identifiers (Lazy.force base_ids) stmts)} in
-  let proc_plan stmts = prealloc_stmts (proc_names stmts) stmts in
   let w = create_writer 32768 in
   add_list
     (fun b (name, _, sized) ->
       add_string b name;
       write_sized b String.Map.empty sized)
     w program.input_vars;
-  write_scoped_stmts w (proc_plan program.prepare_data) String.Map.empty
-    program.prepare_data;
-  write_scoped_stmts w (proc_plan program.log_prob) String.Map.empty
-    program.log_prob;
+  write_scoped_stmts w String.Map.empty program.prepare_data;
+  write_scoped_stmts w String.Map.empty program.log_prob;
   let write_array, tp_begin, gq_begin =
     write_array_sections program.generate_quantities in
   (* A declaration can become several statements, so each section is encoded
      on its own, the declarations of one staying visible in the next. *)
   let before_tp, rest = List.split_n write_array tp_begin in
   let tp, gq = List.split_n rest (gq_begin - tp_begin) in
-  let gq_plan = proc_plan write_array in
   let gq_count_pos = reserve_u32 w in
-  let env, n_before = write_stmts_into w gq_plan String.Map.empty before_tp in
-  let env, n_tp = write_stmts_into w gq_plan env tp in
-  let _, n_gq = write_stmts_into w gq_plan env gq in
+  let env, n_before = write_stmts_into w String.Map.empty before_tp in
+  let env, n_tp = write_stmts_into w env tp in
+  let _, n_gq = write_stmts_into w env gq in
   patch_u32 w gq_count_pos (n_before + n_tp + n_gq);
   add_u32 w n_before;
   add_u32 w (n_before + n_tp);
@@ -1522,9 +1225,7 @@ let encode (program : Program.Typed.t) =
         (fun b (a : Annotation.t) -> add_string b a.name)
         b out_annotations)
     w program.output_vars;
-  write_scoped_stmts w
-    (proc_plan program.transform_inits)
-    String.Map.empty program.transform_inits;
+  write_scoped_stmts w String.Map.empty program.transform_inits;
   (* The leaves of each tuple input and output variable, depth first. Each slot
      records the array dimensions of the tuple variable before it and the
      component it selects. *)

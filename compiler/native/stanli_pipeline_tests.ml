@@ -849,7 +849,7 @@ let tuple_wire_tests () =
   (* A tuple-returning call the compiler did not inline: its temporary becomes
      one declaration per leaf and one MultiAssign, and each component read
      becomes a read of its leaf. *)
-  let calls = Wire.read (encode (compile_upstream_o0 {|
+  let calls = Wire.read (encode (compile_o0 {|
     functions {
       tuple(real, vector) f(real x, vector v) { return (x * 2, v * x); }
     }
@@ -864,7 +864,7 @@ let tuple_wire_tests () =
   require (not (Wire.has_unsupported calls))
     "a split tuple temporary left an unsupported node";
   (* A component read in a size, an initializer, a loop bound. *)
-  let sizes = Wire.read (encode (compile_upstream_o0 {|
+  let sizes = Wire.read (encode (compile_o0 {|
     functions { tuple(int, real) f(real x) { return (2, x); } }
     parameters { real x; }
     model {
@@ -889,23 +889,26 @@ let tuple_wire_tests () =
       stmts in
   require
     (List.map (fun (targets, call) -> (targets, call.Wire.name, call.view)) multi
-     = [ (["t.1"; "t.2"], "qr_thin", (0, 0))
-       ; (["u.1"; "u.2"], "f", (0, 0)) ])
-    "a tuple-returning call is not a MultiAssign to its leaves";
+     = [ (["tuple.tmp1.1"; "tuple.tmp1.2"], "qr_thin", (0, 0))
+       ; (["tuple.tmp2.1"; "tuple.tmp2.2"], "f", (0, 0)) ])
+    "a tuple-returning call is not a MultiAssign to its temporary's leaves";
   let decls =
     List.filter_map
       (function Wire.Decl {id; data_only; _} -> Some (id, data_only) | _ -> None)
       stmts in
+  let leaves =
+    [ "tuple.tmp1.1"; "tuple.tmp1.2"; "tuple.tmp2.1"; "tuple.tmp2.2"; "t.1"
+    ; "t.2"; "u.1"; "u.2" ] in
   List.iter
     (fun leaf ->
       require (List.mem (leaf, false) decls) ("leaf " ^ leaf ^ " not declared"))
-    ["t.1"; "t.2"; "u.1"; "u.2"];
+    leaves;
   let reads =
     List.concat_map Wire.stmt_exprs stmts
     |> List.filter_map (fun e -> if e.Wire.kind = 0 then Some e.name else None) in
   List.iter
     (fun leaf -> require (List.mem leaf reads) ("leaf " ^ leaf ^ " not read"))
-    ["t.1"; "t.2"; "u.1"; "u.2"];
+    leaves;
   (* Tuple inputs and outputs list their leaves with typed paths. A model
      whose tuples the compiler has not split yet still encodes: what cannot
      be written becomes unsupported rather than an error. *)
@@ -935,8 +938,8 @@ let tuple_wire_tests () =
     "tuple leaves of the inputs and outputs are wrong";
   require (interface.inputs = ["p"; "q"]) "tuple inputs lost"
 
-(* print, reject and fatal_error take an array of tuples as its leaves and a
-   layout; a tuple outside an array as string literals around its leaves. *)
+(* print, reject and fatal_error take an array of tuples, in the form that
+   Stanli_tuples leaves it, as its leaves and a layout. *)
 let tuple_print_test () =
   let mir = compile_upstream_o0 {|
     transformed data {
@@ -958,7 +961,6 @@ let tuple_print_test () =
       [ var (UArray UReal) "a"
       ; tuple (UArray (UTuple [UInt; UVector]))
           [var (UArray UInt) "c"; var (UArray UVector) "b"] ] in
-  let plain = tuple (UTuple [UReal; UReal]) [var UReal "s"; var UReal "s"] in
   let rewrite (stmt : Stmt.Located.t) =
     match stmt.pattern with
     | NRFunApp ((CompilerInternal FnPrint as kind), _) ->
@@ -966,7 +968,7 @@ let tuple_print_test () =
           pattern=
             SList
               [ stmt
-              ; {stmt with pattern= NRFunApp (kind, [nested; plain])} ] }
+              ; {stmt with pattern= NRFunApp (kind, [nested])} ] }
     | _ -> stmt in
   let program =
     Wire.read (encode {mir with prepare_data= List.map rewrite mir.prepare_data}) in
@@ -984,11 +986,8 @@ let tuple_print_test () =
   require
     (calls
      = [ (["s"], None)
-       ; ( ["a"; "c"; "b"; "("; "s"; ","; "s"; ")"]
-         , Some
-             Wire.
-               [ Tuple (1, [Arg; Tuple (0, [Arg; Arg])])
-               ; Arg; Arg; Arg; Arg; Arg ] ) ])
+       ; ( ["a"; "c"; "b"]
+         , Some Wire.[Tuple (1, [Arg; Tuple (0, [Arg; Arg])])] ) ])
     "print of tuples has the wrong arguments or layout"
 
 (* A nested array of tuples printed from source keeps its nesting in the
@@ -1012,7 +1011,26 @@ let tuple_print_source_test () =
       (Wire.all_stmts program) in
   require
     (layouts = [Some Wire.[Arg; Tuple (1, [Arg; Tuple (0, [Arg; Arg])])]])
-    "a nested array of tuples printed from source has the wrong layout"
+    "a nested array of tuples printed from source has the wrong layout";
+  (* A tuple outside an array is printed as string literals around its
+     leaves, as stan_print writes it, and needs no layout. *)
+  let plain = Wire.read (compile_portable {|
+    transformed data { real s = 1; print((s, (2, s))); }
+  |}) in
+  let printed =
+    List.filter_map
+      (function
+        | Wire.Call {name= "FnPrint"; args; layout} ->
+            Some
+              ( List.map
+                  (fun e -> if e.Wire.kind = 3 then e.lit_s else "?")
+                  args
+              , layout )
+        | _ -> None)
+      (Wire.all_stmts plain) in
+  require
+    (printed = [(["("; "?"; ","; "("; "?"; ","; "?"; ")"; ")"], None)])
+    "a tuple outside an array is not spelled with string literals"
 
 (* Splitting tuple arguments can make two overloads take the same arguments;
    a forward declaration and its definition are not overloads. *)
@@ -1349,180 +1367,6 @@ let tuple_correctness_tests () =
         (label ^ ": tuple(real,) input/output leaf metadata changed"))
     [ ("O0", Stanli_pipeline.No_passes)
     ; ("O1", Stanli_pipeline.Shipping) ];
-
-  (* Direct Portable_mir.encode on unsplit O0 MIR containing 1-leaf tuple
-     Decl+Assign and Decl(Uninit)+Assignment across all three shapes:
-     tuple(real,), tuple(tuple(real,),), and array[] tuple(real,). *)
-  let unsplit_1tuple : Program.Typed.t =
-    let loc = Location_span.empty in
-    let meta type_ =
-      Expr.Typed.Meta.create ~type_ ~adlevel:AutoDiffable ~loc () in
-    let t1 = UnsizedType.UTuple [UReal] in
-    let t_nested = UnsizedType.UTuple [t1] in
-    let t_arr = UnsizedType.UArray t1 in
-    let mk_e pattern type_ : Expr.Typed.t = {pattern; meta= meta type_} in
-    let lit15 = mk_e (Lit (Real, "1.5")) UReal in
-    let call_f1 = mk_e (FunApp (UserDefined ("f1", FnPlain), [lit15])) t1 in
-    let call_f2 =
-      mk_e (FunApp (UserDefined ("f2", FnPlain), [lit15])) t_nested in
-    let call_f3 = mk_e (FunApp (UserDefined ("f3", FnPlain), [lit15])) t_arr in
-    let proj1 name = mk_e (TupleProjection (mk_e (Var name) t1, 1)) UReal in
-    let proj_nested name =
-      mk_e
-        (TupleProjection
-           (mk_e (TupleProjection (mk_e (Var name) t_nested, 1)) t1, 1))
-        UReal in
-    let proj_arr name =
-      mk_e
-        (TupleProjection
-           ( mk_e
-               (Indexed (mk_e (Var name) t_arr, [Single (mk_e (Lit (Int, "1")) UInt)]))
-               t1
-           , 1 ))
-        UReal in
-    let stmts : Stmt.Located.t list =
-      [ { pattern=
-            Decl
-              { decl_adtype= AutoDiffable
-              ; decl_id= "t1"
-              ; decl_type= Unsized t1
-              ; initialize= Assign call_f1
-              ; decl_annotations= [] }
-        ; meta= loc }
-      ; { pattern=
-            Decl
-              { decl_adtype= AutoDiffable
-              ; decl_id= "t2"
-              ; decl_type= Unsized t1
-              ; initialize= Uninit
-              ; decl_annotations= [] }
-        ; meta= loc }
-      ; {pattern= Assignment ((LVariable "t2", []), t1, call_f1); meta= loc}
-      ; { pattern=
-            Decl
-              { decl_adtype= TupleAD [TupleAD [AutoDiffable]]
-              ; decl_id= "n1"
-              ; decl_type= Unsized t_nested
-              ; initialize= Assign call_f2
-              ; decl_annotations= [] }
-        ; meta= loc }
-      ; { pattern=
-            Decl
-              { decl_adtype= TupleAD [TupleAD [AutoDiffable]]
-              ; decl_id= "n2"
-              ; decl_type= Unsized t_nested
-              ; initialize= Uninit
-              ; decl_annotations= [] }
-        ; meta= loc }
-      ; { pattern= Assignment ((LVariable "n2", []), t_nested, call_f2)
-        ; meta= loc }
-      ; { pattern=
-            Decl
-              { decl_adtype= TupleAD [AutoDiffable]
-              ; decl_id= "a1"
-              ; decl_type= Unsized t_arr
-              ; initialize= Assign call_f3
-              ; decl_annotations= [] }
-        ; meta= loc }
-      ; { pattern=
-            Decl
-              { decl_adtype= TupleAD [AutoDiffable]
-              ; decl_id= "a2"
-              ; decl_type= Unsized t_arr
-              ; initialize= Uninit
-              ; decl_annotations= [] }
-        ; meta= loc }
-      ; {pattern= Assignment ((LVariable "a2", []), t_arr, call_f3); meta= loc}
-      ; {pattern= TargetPE (proj1 "t1"); meta= loc}
-      ; {pattern= TargetPE (proj1 "t2"); meta= loc}
-      ; {pattern= TargetPE (proj_nested "n1"); meta= loc}
-      ; {pattern= TargetPE (proj_nested "n2"); meta= loc}
-      ; {pattern= TargetPE (proj_arr "a1"); meta= loc}
-      ; {pattern= TargetPE (proj_arr "a2"); meta= loc} ] in
-    let mk_t1 x =
-      mk_e (FunApp (CompilerInternal FnMakeTuple, [x])) t1 in
-    { Program.functions_block=
-        [ { fdname= "f1"
-          ; fdsuffix= Fun_kind.FnPlain
-          ; fdargs= [(AutoDiffable, "x", UReal)]
-          ; fdrt= ReturnType t1
-          ; fdbody=
-              Some
-                { pattern= Return (Some (mk_t1 (mk_e (Var "x") UReal)))
-                ; meta= loc }
-          ; fdloc= loc
-          ; fdannotations= [] }
-        ; { fdname= "f2"
-          ; fdsuffix= Fun_kind.FnPlain
-          ; fdargs= [(AutoDiffable, "x", UReal)]
-          ; fdrt= ReturnType t_nested
-          ; fdbody=
-              Some
-                { pattern=
-                    Return
-                      (Some
-                         (mk_e
-                            (FunApp
-                               ( CompilerInternal FnMakeTuple
-                               , [mk_t1 (mk_e (Var "x") UReal)] ))
-                            t_nested))
-                ; meta= loc }
-          ; fdloc= loc
-          ; fdannotations= [] }
-        ; { fdname= "f3"
-          ; fdsuffix= Fun_kind.FnPlain
-          ; fdargs= [(AutoDiffable, "x", UReal)]
-          ; fdrt= ReturnType t_arr
-          ; fdbody=
-              Some
-                { pattern=
-                    Return
-                      (Some
-                         (mk_e
-                            (FunApp
-                               ( CompilerInternal FnMakeArray
-                               , [mk_t1 (mk_e (Var "x") UReal)] ))
-                            t_arr))
-                ; meta= loc }
-          ; fdloc= loc
-          ; fdannotations= [] } ]
-    ; input_vars= []
-    ; prepare_data= []
-    ; log_prob= stmts
-    ; generate_quantities= []
-    ; transform_inits= []
-    ; output_vars= []
-    ; prog_name= "unsplit_1tuple"
-    ; prog_path= ""
-    ; reverse_mode_log_prob= []
-    ; unconstrain_array= [] } in
-  let unsplit_prog = Wire.read (encode unsplit_1tuple) in
-  require (not (Wire.has_unsupported unsplit_prog))
-    "direct encode of unsplit 1-tuple MIR left an unsupported node";
-  let unsplit_multi =
-    List.filter
-      (function Wire.Multi _ -> true | _ -> false)
-      (Wire.all_stmts unsplit_prog) in
-  require (unsplit_multi = [])
-    "direct encode of unsplit 1-leaf tuples emitted MultiAssign";
-  let check_unsplit_fn name expected_view =
-    let f = find_function unsplit_prog name in
-    require (f.results = [expected_view])
-      ("direct encode: wrong result view for " ^ name);
-    let assigns =
-      List.filter
-        (function
-          | Wire.Assign (_, {kind= 4; name= n; view; _})
-            when n = name && view = expected_view ->
-              true
-          | _ -> false)
-        (Wire.all_stmts unsplit_prog) in
-    require (List.length assigns = 2)
-      ("direct encode: " ^ name ^ " did not emit 2 Assignments with expected view")
-  in
-  check_unsplit_fn "f1" (0, 2);
-  check_unsplit_fn "f2" (0, 2);
-  check_unsplit_fn "f3" (1, 2);
 
   (* 2. Side-effect retention in size(), indexed array projection, Promotion
         projection, and row-major hoisting in FnMakeArray. *)
@@ -2060,15 +1904,16 @@ let streaming_encoder_edge_tests () =
            && String.sub msg 0 (String.length expected_prefix) = expected_prefix)
           (label ^ ": unexpected Invalid_argument: " ^ msg) in
 
-  (* 1. IfElse tuple-leaf name allocation preserves else-before-then order
-        while emitting then before else. *)
-  let t1 = UnsizedType.UTuple [UReal] in
+  (* 1. A tuple temporary declared in both arms of an IfElse is written in
+        one pass, then arm first, each arm declaring the leaves in its own
+        scope (an SList, since an arm takes one statement). *)
+  let pair = UnsizedType.UTuple [UReal; UReal] in
   let tmp_decl : Stmt.Located.t =
     { pattern=
         Decl
           { decl_adtype= DataOnly
           ; decl_id= "tmp"
-          ; decl_type= Unsized t1
+          ; decl_type= Unsized pair
           ; initialize= Uninit
           ; decl_annotations= [] }
     ; meta= loc } in
@@ -2078,12 +1923,21 @@ let streaming_encoder_edge_tests () =
       [ { pattern= IfElse (cond, tmp_decl, Some tmp_decl)
         ; meta= loc } ] in
   let ifelse_wire = Wire.read (encode ifelse_prog) in
-  let decl_names =
-    List.filter_map
-      (function Wire.Decl {id= name; _} -> Some name | _ -> None)
-      (Wire.all_stmts ifelse_wire) in
-  require (decl_names = ["tmp.1_1"; "tmp.1"])
-    ("IfElse tuple-leaf decl order changed: " ^ String.concat ", " decl_names);
+  (match List.nth ifelse_wire.procedures 1 with
+  | [Wire.Body (6, arms)] ->
+      let arm_decls =
+        List.map
+          (function
+            | Wire.Body (4, decls) ->
+                List.filter_map
+                  (function Wire.Decl {id; _} -> Some id | _ -> None)
+                  decls
+            | _ -> failwith "an IfElse arm is not an SList")
+          arms in
+      require
+        (arm_decls = [["tmp.1"; "tmp.2"]; ["tmp.1"; "tmp.2"]])
+        "IfElse arms do not each declare the tuple's leaves"
+  | _ -> failwith "the IfElse was not written as one statement");
 
   (* 2. Promotion with Unknown outer type still validates inner array depth. *)
   let rec nest_array n t =
@@ -2177,6 +2031,66 @@ let streaming_encoder_edge_tests () =
     "depth-4096 nested then-chain encoded output empty"
 
 
+(* The encoder names a tuple temporary's leaves after the temporary, with no
+   renaming, so no two declarations in one scope may share a name. Calls in
+   sibling branches and two calls in one scope, with and without stanc3's
+   function inlining, which copies a function body once per call. *)
+let tuple_leaf_scope_tests () =
+  let code = {|
+    functions {
+      tuple(real, real) f(real x) { return (x, 2 * x); }
+      real g(real x) {
+        tuple(real, real) a = f(x);
+        tuple(real, real) b = f(a.2);
+        return a.1 + b.2;
+      }
+    }
+    parameters { real x; }
+    model {
+      if (x > 0) {
+        target += f(x).1 * f(x + 1).2;
+      } else {
+        target += f(-x).1 + f(x).2 + g(x);
+      }
+    }
+  |} in
+  let rec check_scope label stmts =
+    let ids =
+      List.filter_map (function Wire.Decl {id; _} -> Some id | _ -> None) stmts
+      @ List.concat_map
+          (function
+            (* An SList is not a scope: its declarations belong to the
+               enclosing one. *)
+            | Wire.Body (4, body) ->
+                List.filter_map
+                  (function Wire.Decl {id; _} -> Some id | _ -> None)
+                  body
+            | _ -> [])
+          stmts in
+    require
+      (List.length (List.sort_uniq compare ids) = List.length ids)
+      (label ^ ": one scope declares a name twice: " ^ String.concat ", " ids);
+    List.iter
+      (function Wire.Body (_, body) -> check_scope label body | _ -> ())
+      stmts in
+  List.iter
+    (fun (label, passes) ->
+      match
+        (Stanli_pipeline.compile_portable ~passes ~model_name:"leaf_scope" code)
+          .result
+      with
+      | Ok encoded ->
+          let program = Wire.read encoded in
+          List.iter (check_scope label) program.procedures;
+          List.iter (fun fn -> check_scope label fn.Wire.body) program.functions
+      | Error _ -> failwith (label ^ ": the model did not compile"))
+    [ ("O0", Stanli_pipeline.No_passes)
+    ; ("O1", Stanli_pipeline.Shipping)
+    ; ( "O1 with inlining"
+      , Stanli_pipeline.Only
+          {Stanli_pipeline.production_settings with function_inlining= true} )
+    ]
+
 (* ---- stack safety, bound checks and model-only pruning ----------------- *)
 
 let program_of log_prob functions_block : Program.Typed.t =
@@ -2266,8 +2180,7 @@ let stack_safety_tests () =
         ("pruning a deep else-if chain kept "
         ^ String.concat ", " (fn_names pruned)))
     [false; true];
-  (* 2. The encoder's tuple-leaf pre-allocation walks the chain iteratively as
-        well. *)
+  (* 2. The encoder walks the chain iteratively as well. *)
   List.iter
     (fun blocks ->
       let deep =
@@ -2275,16 +2188,15 @@ let stack_safety_tests () =
       in
       ignore (with_small_stack (fun () -> encode deep)))
     [false; true];
-  (* 3. Tuple-leaf names are allocated else before then along a chain, and
-        emitted then before else. The names below are what the recursive
-        allocation gave; walking the chain with a loop must not change them. *)
-  let t1 = UnsizedType.UTuple [UReal] in
+  (* 3. Each arm along a chain declares a tuple temporary's leaves under the
+        temporary's own name, in the order the arms are written. *)
+  let pair = UnsizedType.UTuple [UReal; UReal] in
   let tuple_decl : Stmt.Located.t =
     { pattern=
         Decl
           { decl_adtype= DataOnly
           ; decl_id= "tmp"
-          ; decl_type= Unsized t1
+          ; decl_type= Unsized pair
           ; initialize= Uninit
           ; decl_annotations= [] }
     ; meta= loc } in
@@ -2292,17 +2204,13 @@ let stack_safety_tests () =
     List.filter_map
       (function Wire.Decl {id; _} -> Some id | _ -> None)
       (Wire.all_stmts (Wire.read (encode program))) in
-  let expected =
-    (* The tail block is allocated first (tmp.1, tmp.1_1), then the then arms
-       from the innermost out; emission runs from the outermost then arm. *)
-    ["tmp.1_6"; "tmp.1_5"; "tmp.1_4"; "tmp.1_3"; "tmp.1_2"; "tmp.1"; "tmp.1_1"]
-  in
+  let expected = List.concat (List.init 6 (fun _ -> ["tmp.1"; "tmp.2"])) in
   List.iter
     (fun blocks ->
       let chain =
         else_if_chain ~blocks 5
           ~branch:(fun _ -> tuple_decl)
-          ~tail:{pattern= Block [tuple_decl; tuple_decl]; meta= loc} in
+          ~tail:{pattern= Block [tuple_decl]; meta= loc} in
       let names = decl_names (program_of [chain] []) in
       require (names = expected)
         ("else-if tuple-leaf names changed: " ^ String.concat ", " names))
@@ -2616,6 +2524,7 @@ let () =
   tuple_phase_a_tests ();
   tuple_correctness_tests ();
   streaming_encoder_edge_tests ();
+  tuple_leaf_scope_tests ();
   stack_safety_tests ();
   bound_check_tests ();
   model_only_annotation_tests ()
