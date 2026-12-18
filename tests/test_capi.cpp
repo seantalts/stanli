@@ -6721,6 +6721,132 @@ void test_row_split_threads() {
 }
 }  // namespace
 
+// categorical_logit_glm with no covariates: X is N by 0, beta is 0 by C and
+// alpha holds the C intercepts, which Stan Math takes. The kernel once found
+// the class count as beta's size over X's columns, 0 / 0. The log density
+// is sum_n alpha[y_n] - N log_sum_exp(alpha), and its gradient in alpha is
+// count_c - N softmax(alpha)_c.
+void test_categorical_logit_glm_no_covariates() {
+  if (!stanli_has_embedded_stanc()) return;
+  const char* active = R"(
+data {
+  int N;
+  int C;
+  array[N] int<lower=1, upper=C> y;
+  matrix[N, 0] X;
+  matrix[0, C] beta;
+}
+parameters {
+  vector[C] alpha;
+}
+model {
+  target += categorical_logit_glm_lpmf(y | X, alpha, beta);
+}
+)";
+  const char* active_beta = R"(
+data {
+  int N;
+  int C;
+  array[N] int<lower=1, upper=C> y;
+  matrix[N, 0] X;
+}
+parameters {
+  vector[C] alpha;
+  matrix[0, C] beta;
+}
+model {
+  y ~ categorical_logit_glm(X, alpha, beta);
+}
+)";
+  // Only data: under ~ the term drops out, but Stan Math still checks it.
+  const char* all_data = R"(
+data {
+  int N;
+  int C;
+  array[N] int<lower=1, upper=C> y;
+  matrix[N, 0] X;
+  matrix[0, C] beta;
+  vector[C] alpha;
+}
+parameters {
+  real mu;
+}
+model {
+  y ~ categorical_logit_glm(X, alpha, beta);
+  mu ~ normal(0, 1);
+}
+)";
+  for (const int n : {0, 3, 40}) {
+    for (const int c : {1, 3}) {
+      std::vector<int> y(static_cast<size_t>(n));
+      for (int i = 0; i < n; ++i) y[static_cast<size_t>(i)] = 1 + (i * 2) % c;
+      std::string ys = "[", xs = "[";
+      for (int i = 0; i < n; ++i) {
+        ys += (i ? "," : "") + std::to_string(y[static_cast<size_t>(i)]);
+        xs += i ? ",[]" : "[]";
+      }
+      ys += "]";
+      xs += "]";
+      std::string alpha_json = "[";
+      std::vector<double> alpha(static_cast<size_t>(c));
+      for (int k = 0; k < c; ++k) {
+        alpha[static_cast<size_t>(k)] = 0.3 * k - 0.2;
+        alpha_json += (k ? "," : "") + std::to_string(0.3 * k - 0.2);
+      }
+      alpha_json += "]";
+      const std::string data = "{\"N\": " + std::to_string(n) +
+                               ", \"C\": " + std::to_string(c) +
+                               ", \"y\": " + ys + ", \"X\": " + xs +
+                               ", \"beta\": [], \"alpha\": " + alpha_json + "}";
+      double lse = -std::numeric_limits<double>::infinity();
+      for (double a : alpha) lse = std::max(lse, a);
+      double tail = 0.0;
+      for (double a : alpha) tail += std::exp(a - lse);
+      lse += std::log(tail);
+      double want_lp = 0.0;
+      std::vector<double> want_g(static_cast<size_t>(c));
+      for (int k = 0; k < c; ++k)
+        want_g[static_cast<size_t>(k)] =
+            -n * std::exp(alpha[static_cast<size_t>(k)] - lse);
+      for (int i = 0; i < n; ++i) {
+        want_lp += alpha[static_cast<size_t>(y[static_cast<size_t>(i)] - 1)];
+        want_g[static_cast<size_t>(y[static_cast<size_t>(i)] - 1)] += 1.0;
+      }
+      want_lp -= n * lse;
+      const std::string tag =
+          "categorical_logit_glm no covariates N=" + std::to_string(n) +
+          " C=" + std::to_string(c);
+      for (const char* code : {active, active_beta}) {
+        stanli_model* m = from_stan(code, data.c_str());
+        if (!m) continue;
+        std::vector<double> g(static_cast<size_t>(c), 0.0);
+        double lp = 0.0;
+        char err[8192]{};
+        const int rc =
+            stanli_grad_err(m, alpha.data(), &lp, g.data(), err, sizeof err);
+        expect_true(tag + " evaluates: " + err, rc == STANLI_EVAL_OK);
+        // ~ drops nothing here: categorical_logit_glm has no constant term.
+        expect_near(tag + (code == active ? " lp" : " lp (beta a parameter)"),
+                    lp, want_lp);
+        for (int k = 0; k < c; ++k)
+          expect_near(tag + " gradient " + std::to_string(k),
+                      g[static_cast<size_t>(k)],
+                      want_g[static_cast<size_t>(k)]);
+        stanli_model_free(m);
+      }
+      stanli_model* m = from_stan(all_data, data.c_str());
+      if (!m) continue;
+      const double q = 0.5;
+      double lp = 0.0, g = 0.0;
+      char err[8192]{};
+      const int rc = stanli_grad_err(m, &q, &lp, &g, err, sizeof err);
+      expect_true(tag + " with only data under ~: " + err,
+                  rc == STANLI_EVAL_OK && lp == -0.5 * q * q && g == -q);
+      stanli_model_free(m);
+    }
+  }
+}
+
 int main() {
   if (!embedded_stanc_matches_build() || !thread_safety_matches_build())
     return 1;
@@ -6829,6 +6955,7 @@ int main() {
   expect_summary_stats();
   expect_diagnose_text();
   expect_null_and_worker_safety();
+  test_categorical_logit_glm_no_covariates();
 
   if (failures == 0) std::printf("test_capi OK\n");
   return failures == 0 ? 0 : 1;
