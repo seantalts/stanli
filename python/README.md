@@ -123,6 +123,12 @@ model = stanli.Model(stan_file="model.stan", data="data.json", threads_per_chain
 fit = model.sample(parallel_chains=2)
 ```
 
+With `threads_per_chain="auto"` (or 0), each `sample()` call decides
+whether a chain gets spare cores: only for long outlined loops, and only when
+the build has threads, `STAN_NUM_THREADS` is not set, and the chains running
+at once are fewer than the performance cores. The default,
+1, keeps every chain on one thread.
+
 `model.reduce_sum_count` and `model.reduce_sum_fallbacks` report which
 `reduce_sum` calls were parallelized. See
 [native reductions](https://github.com/seantalts/stanli/blob/main/docs/native-reduce-sum.md).

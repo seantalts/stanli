@@ -1671,6 +1671,47 @@ void expect_scoped_message_queues() {
       stanli_message_queue_free(chain[i]);
     }
 
+    // The first 8 restore entries live inline and deeper ones spill to the
+    // heap. Nest to depths on both sides of that boundary, free one queue
+    // out of order from the middle of the stack (inside the inline part and,
+    // for the deep cases, while entries have spilled), then unwind: every
+    // pop must return the exact queue that was installed, skipping the freed
+    // one, and end back at base.
+    for (int depth : {7, 8, 9, 17}) {
+      std::vector<stanli_message_queue*> nest(depth, nullptr);
+      for (int i = 0; i < depth; ++i) {
+        nest[i] = stanli_message_queue_new();
+        stanli_message_queue* was = stanli_set_thread_message_queue(nest[i]);
+        expect_true("boundary nesting returned previous queue",
+                    was == (i > 0 ? nest[i - 1] : base));
+      }
+      const int gone = 3;
+      stanli_message_queue_free(nest[gone]);
+      nest[gone] = nullptr;
+      // The freed queue's slot is dropped: unwinding from the top restores
+      // each surviving queue, and the one below the freed queue restores
+      // past it.
+      for (int i = depth - 1; i >= 1; --i) {
+        if (i == gone) continue;
+        int below = i - 1;
+        if (below == gone) --below;
+        stanli_message_queue* target = below >= 0 ? nest[below] : base;
+        stanli_message_queue* popped = stanli_set_thread_message_queue(target);
+        expect_true("boundary unwind restored exact queue", popped == nest[i]);
+        stanli_message_queue_free(nest[i]);
+        nest[i] = nullptr;
+      }
+      stanli_message_queue* last = stanli_set_thread_message_queue(base);
+      expect_true("boundary unwind reached the bottom queue", last == nest[0]);
+      stanli_message_queue_free(nest[0]);
+      // A fresh queue installed now restores base: no stale entries remain.
+      stanli_message_queue* probe = stanli_message_queue_new();
+      stanli_set_thread_message_queue(probe);
+      stanli_message_queue_free(probe);
+      expect_true("boundary unwind left no stale entries",
+                  stanli_set_thread_message_queue(base) == base);
+    }
+
     // Temporarily uninstalling with nullptr then restoring B preserves A when B
     // is later freed while installed.
     stanli_message_queue* qa = stanli_message_queue_new();

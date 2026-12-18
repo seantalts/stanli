@@ -586,34 +586,96 @@ def _flush_messages(show=True, queue=None):
         out.flush()
 
 
+class _QueuePool(list):
+    """This thread's spare native message queues, reused across calls.
+
+    A queue that a call has finished with, uninstalled and drained is kept
+    here instead of freed, so the next call on the thread need not allocate
+    one. Nested calls each take their own. The pool lives in a
+    threading.local, so its __del__ frees the queues when the thread ends.
+
+    The pool stores the pid of the process that made it. The child of a
+    fork drops its forking thread's pool in an at-fork hook, and a pool
+    never frees queues in a process other than its own: they belong to the
+    parent. (A fork made from C runs no hook, so its child may reuse the
+    pooled queues it inherited. That is safe: a pooled queue is installed
+    on no thread and holds no lock or text.)
+    """
+
+    __slots__ = ("pid",)
+    MAX = 4
+
+    def __init__(self):
+        super().__init__()
+        self.pid = os.getpid()
+
+    def __del__(self):
+        try:
+            if self.pid != os.getpid():
+                return
+            while self:
+                _lib.stanli_message_queue_free(self.pop())
+        except Exception:  # noqa: BLE001 - e.g. at interpreter shutdown
+            pass
+
+
+def _new_queue_pool():
+    pool = _thread_output.pool = _QueuePool()
+    return pool
+
+
+def _new_queue():
+    q = _lib.stanli_message_queue_new()
+    if not q:
+        raise MemoryError("failed to allocate stanli message queue")
+    return q
+
+
+def _drop_queue_pool_in_child():
+    _thread_output.__dict__.pop("pool", None)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_drop_queue_pool_in_child)
+
+
 class _native_output:
     """Routes a native call's printed messages to this thread's stdout.
 
     Installs a thread-scoped message queue for the duration of the call so
     concurrent Python handles and BridgeStan callers sharing this runtime
-    never steal, drop, or accumulate each other's messages.
+    never steal, drop, or accumulate each other's messages. Outside a call
+    no queue is installed. The queue comes from this thread's pool and goes
+    back to it when the call ends cleanly; any other ending frees it, which
+    also uninstalls it from the thread.
     """
+
+    __slots__ = ("show", "_queue", "_prev_native", "_prev_py", "_pool")
 
     def __init__(self, show=True):
         self.show = show
         self._queue = None
         self._prev_native = None
         self._prev_py = None
+        self._pool = None
 
     def __enter__(self):
-        q = _lib.stanli_message_queue_new()
-        if not q:
-            raise MemoryError("failed to allocate stanli message queue")
+        try:
+            pool = _thread_output.pool
+        except AttributeError:
+            pool = _new_queue_pool()
+        q = pool.pop() if pool else _new_queue()
         prev_py = getattr(_thread_output, "queue", None)
         try:
             # Native stanli_set_thread_message_queue records the previous queue
-            # inside q atomically with the swap, so stanli_message_queue_free(q)
+            # atomically with the swap, so stanli_message_queue_free(q)
             # restores the exact outer queue even if KeyboardInterrupt fires
             # before the return value is assigned in Python.
             prev_native = _lib.stanli_set_thread_message_queue(q)
             self._queue = q
             self._prev_native = prev_native
             self._prev_py = prev_py
+            self._pool = pool
             _thread_output.queue = q
             return self
         except BaseException:
@@ -625,29 +687,41 @@ class _native_output:
             raise
 
     def __exit__(self, exc_type, *_rest):
+        clean = False
         try:
             q = self._queue
             prev_native = self._prev_native
             prev_py = self._prev_py
             if not q:
                 return False
-            _lib.stanli_set_thread_message_queue(prev_native)
+            installed = _lib.stanli_set_thread_message_queue(prev_native)
             _thread_output.queue = prev_py
             try:
                 _flush_messages(self.show, q)
             except Exception:
                 if exc_type is None:
                     raise
+            else:
+                # Only a queue that was still the installed one has left the
+                # native restore stack; any other is freed, which also
+                # removes the stack's entries for it.
+                clean = installed == q
         finally:
             q = self._queue
             prev_py = self._prev_py
+            pool = self._pool
             self._queue = None
             self._prev_native = None
             self._prev_py = None
+            self._pool = None
             if q:
                 if getattr(_thread_output, "queue", None) == q:
                     _thread_output.queue = prev_py
-                _lib.stanli_message_queue_free(q)
+                if clean and len(pool) < pool.MAX:
+                    # Uninstalled and drained: safe to hand to the next call.
+                    pool.append(q)
+                else:
+                    _lib.stanli_message_queue_free(q)
         return False
 
 # The column names are the ABI's, not ours; the R bridge reads the same
@@ -1954,14 +2028,30 @@ _CONTINUE_ALLOWED = frozenset({
 })
 
 
+# Model.sample settings that only NUTS reads; fixed_param=True takes them
+# only at their defaults (derived into _SAMPLE_DEFAULTS from Model.sample).
+_NUTS_ONLY = ("warmup", "delta", "max_depth", "metric", "inv_metric",
+              "step_size", "adapt_engaged", "adapt_metric", "save_warmup")
+
+
+def _non_default(value, default):
+    """Whether a keyword argument was given a value other than its default.
+
+    A None default compares by identity, so an array value never reaches
+    an elementwise ==.
+    """
+    if default is None:
+        return value is not None
+    return value is not default and value != default
+
+
 def _continue_settings(fit, given):
     if not isinstance(fit, Fit):
         raise TypeError(
             f"continue_from must be a Fit from Model.sample(), got "
             f"{type(fit).__name__}")
     passed = [name for name, default in _CONTINUE_FIXED.items()
-              if (given[name] is not None if default is None
-                  else given[name] is not default and given[name] != default)]
+              if _non_default(given[name], default)]
     if passed:
         raise ValueError(
             "continue_from continues the fit's chains with the fit's "
@@ -2136,8 +2226,47 @@ def _one_call_at_a_time(method):
     return call
 
 
+class _NativeCallGuard:
+    """Marks a Model as inside a native call; raises on a nested call.
+
+    A plain class rather than a generator context manager, because
+    log_prob_grad enters one on every gradient.
+    """
+
+    __slots__ = ("model",)
+
+    def __init__(self, model):
+        self.model = model
+
+    def __enter__(self):
+        if self.model._in_native_call:
+            raise RuntimeError(_REENTERED)
+        self.model._in_native_call = True
+        return self
+
+    def __exit__(self, *_exc):
+        self.model._in_native_call = False
+        return False
+
+
 def _threads_per_chain(value):
-    return _bounded_c_int("threads_per_chain", value, minimum=1)
+    """``"auto"`` or a positive int: the public form of a thread count.
+
+    0 means auto, as STANLI_THREADS_PER_CHAIN_AUTO does in C.
+    """
+    if isinstance(value, str):
+        if value == "auto":
+            return "auto"
+        raise ValueError(
+            f"threads_per_chain must be 'auto' or a positive integer, "
+            f"got {value!r}")
+    count = _bounded_c_int("threads_per_chain", value, minimum=0)
+    return "auto" if count == 0 else count
+
+
+def _native_threads_per_chain(value):
+    """The C ABI's int for a value from _threads_per_chain."""
+    return 0 if value == "auto" else value
 
 
 class Model:
@@ -2166,6 +2295,18 @@ class Model:
     refused others. A different count
     splits the sum differently, which can change floating-point rounding and
     so the NUTS draws.
+
+    ``threads_per_chain="auto"`` (or 0) builds the model as for 1, then lets
+    ``sample`` give each chain spare cores for the model's long outlined
+    loops, as C's ``STANLI_THREADS_PER_CHAIN_AUTO`` and ``stanli_run`` do by
+    default. A chain gets them only when the build has threads, the model
+    has such a loop, ``STAN_NUM_THREADS`` is not set, and the chains running
+    at once in the process are fewer than the performance cores. A loop
+    uses them only after timing its first runs at 200 microseconds or more.
+    The draws are the same bits as with 1. The default, 1, keeps every
+    chain on one thread, which suits several processes sharing a machine.
+    ``model.threads_per_chain`` and ``fit.threads_per_chain`` then read
+    ``"auto"``. See docs/native-reduce-sum.md.
 
     ``include_paths`` accepts a directory or an iterable of directories for
     Stan ``#include`` files. These are searched in order, then the directory
@@ -2262,15 +2403,8 @@ class Model:
         if note:
             warnings.warn(note.decode(), RuntimeWarning, stacklevel=2)
 
-    @contextlib.contextmanager
     def _native_call(self):
-        if self._in_native_call:
-            raise RuntimeError(_REENTERED)
-        self._in_native_call = True
-        try:
-            yield
-        finally:
-            self._in_native_call = False
+        return _NativeCallGuard(self)
 
     @contextlib.contextmanager
     def _session(self):
@@ -2342,6 +2476,8 @@ class Model:
         self.n_unconstrained = _lib.stanli_n_unconstrained(m)
         self.constrained_names = _variable_columns(
             self._column_shapes(_CONSTRAINED_COLUMNS))
+        # The output columns are read from the handle on first use.
+        self._output_columns = None
 
     def _construct(self, seed, threads_per_chain, *, show_messages=True):
         mir, data_json = self._source
@@ -2349,7 +2485,7 @@ class Model:
         opts = _ModelOpts()
         _lib.stanli_model_opts_init(ctypes.byref(opts))
         opts.seed = seed
-        opts.threads_per_chain = threads_per_chain
+        opts.threads_per_chain = _native_threads_per_chain(threads_per_chain)
         opts.allow_interpreter = int(self._allow_interpreter)
         opts.parallel_write_array = self._parallel_write_array
         opts.parallel_blas = int(self._parallel_blas)
@@ -2584,7 +2720,7 @@ class Model:
 
     @property
     def threads_per_chain(self):
-        """Number of threads per chain that the model was built for."""
+        """Threads per chain that the model was built for, or "auto"."""
         return self._threads_per_chain
 
     @property
@@ -2748,11 +2884,25 @@ class Model:
 
     def _column_names(self):
         """The CSV columns of a draw: the row every entry point writes."""
-        return _variable_columns(self._column_shapes(_OUTPUT_COLUMNS))
+        return self._output_schema()[0]
 
-    def _column_variables(self):
-        """The declared variables behind _column_names, from the runtime."""
-        return _variables_from_shapes(self._column_shapes(_OUTPUT_COLUMNS))
+    def _output_schema(self):
+        """(column names, declared variables) of a draw, as new objects.
+
+        The runtime's output shapes cannot change for a handle, so they are
+        read once per handle; _adopt clears them on a rebuild. The cache
+        holds only tuples, and each call builds a fresh list and dict, so a
+        Fit that keeps or changes what it was given cannot change the next
+        call's answer.
+        """
+        self._handle  # Raises on a closed Model or in a forked child.
+        cached = getattr(self, "_output_columns", None)
+        if cached is None:
+            shapes = tuple(self._column_shapes(_OUTPUT_COLUMNS))
+            cached = (shapes, tuple(_variable_columns(shapes)))
+            self._output_columns = cached
+        shapes, names = cached
+        return list(names), _variables_from_shapes(shapes)
 
     def _column_shapes(self, which):
         """The runtime's (CmdStan name, dims) for one set of columns."""
@@ -2787,6 +2937,19 @@ class Model:
                         m, _CONSTRAINED_COLUMNS, i, k).decode()
                     for k in range(count)]
         return found
+
+    def _service_fit(self, names, variables, out, stats, seed, *, algorithm,
+                     sampler_columns, sampling_seconds, thin=1, mode=None,
+                     mean=None):
+        """The Fit of a service other than NUTS: no metric, no warmup."""
+        fit = Fit(names, out, stats, 0, seed, metric=None, thin=thin,
+                  delta=None, threads_per_chain=self.threads_per_chain,
+                  variables=variables, algorithm=algorithm,
+                  sampler_columns=sampler_columns, mode=mode, mean=mean)
+        seconds = np.asarray(sampling_seconds, dtype=np.float64)
+        fit.warmup_seconds = np.zeros(seconds.shape, dtype=np.float64)
+        fit.sampling_seconds = seconds
+        return fit
 
     @_one_call_at_a_time
     def optimize(self, *, seed=None, iter=2000, jacobian=False, init=None,
@@ -2825,8 +2988,7 @@ class Model:
         if init_ptr is not None:
             opts.init = init_ptr
 
-        names = self._column_names()
-        variables = self._column_variables()
+        names, variables = self._output_schema()
         q = np.empty(self.n_unconstrained)
         vals = np.empty(len(names))
         lp = ctypes.c_double()
@@ -2846,6 +3008,25 @@ class Model:
         out.seed = resolved_seed
         out.jacobian = bool(jacobian)
         return out
+
+    def _sample_threads_per_chain(self, threads_per_chain):
+        """sample()'s deprecated threads_per_chain, resolved.
+
+        None means the model's own count. A different count warns; the
+        caller's _prepare_run then rebuilds the model for it.
+        """
+        if threads_per_chain is None:
+            return self.threads_per_chain
+        threads_per_chain = _threads_per_chain(threads_per_chain)
+        if threads_per_chain != self.threads_per_chain:
+            _warn_caller(
+                f"passing threads_per_chain to sample() is deprecated. This "
+                f"call rebuilds the model for {threads_per_chain} threads, "
+                f"and the model keeps that count. Build the model with "
+                f"Model(..., threads_per_chain={threads_per_chain!r}) "
+                f"instead.",
+                DeprecationWarning)
+        return threads_per_chain
 
     @_one_call_at_a_time
     def sample(self, *, chains=4, seed=None, warmup=1000, samples=1000,
@@ -2943,55 +3124,50 @@ class Model:
         section, and the constrained parameters otherwise.
         """
         fixed_param = _bool_arg("fixed_param", fixed_param)
+        show_messages = _bool_arg("show_messages", show_messages)
+        if adapt_engaged is not None and not isinstance(
+                adapt_engaged, (bool, np.bool_)):
+            raise TypeError("adapt_engaged must be a bool or None")
+        adapt_metric = _bool_arg("adapt_metric", adapt_metric)
+        if metric not in _METRICS:
+            raise ValueError(
+                f"metric must be one of {', '.join(_METRICS)}, got {metric!r}")
+        step_size_value = _check_step_size(step_size)
         if fixed_param:
-            show_messages = _bool_arg("show_messages", show_messages)
             save_warmup = _bool_arg("save_warmup", save_warmup)
-            if adapt_engaged is not None and not isinstance(
-                    adapt_engaged, (bool, np.bool_)):
-                raise TypeError("adapt_engaged must be a bool or None")
-            adapt_metric = _bool_arg("adapt_metric", adapt_metric)
             if continue_from is not None:
                 raise ValueError(
                     "continue_from does not apply with fixed_param=True")
             if pathfinder_init is not None:
                 raise ValueError(
                     "pathfinder_init does not apply with fixed_param=True")
-            if metric not in _METRICS:
-                raise ValueError(
-                    f"metric must be one of {', '.join(_METRICS)}, got {metric!r}")
-            _check_step_size(step_size)
-            w = _int_arg("warmup", warmup)
-            if w < 0:
+            warmup = _int_arg("warmup", warmup)
+            if warmup < 0:
                 raise ValueError("warmup must be >= 0")
-            d = _real_arg("delta", delta)
-            if not (0.0 < d < 1.0):
+            delta = _real_arg("delta", delta)
+            if not (0.0 < delta < 1.0):
                 raise ValueError("delta must be between 0 and 1")
-            md = _int_arg("max_depth", max_depth)
-            if md < 1:
+            max_depth = _int_arg("max_depth", max_depth)
+            if max_depth < 1:
                 raise ValueError("max_depth must be >= 1")
             if parallel_chains is not None:
                 pc = _int_arg("parallel_chains", parallel_chains)
                 if pc < 1:
                     raise ValueError("parallel_chains must be an integer >= 1")
-            if (metric != "diag_e" or inv_metric is not None
-                    or step_size is not None or adapt_engaged is not None
-                    or adapt_metric is not True or save_warmup
-                    or d != 0.8 or md != 10 or w not in (0, 1000)):
+            given = locals()
+            # warmup=0 is CmdStan's idiom for a run without warmup, so it
+            # passes alongside the default.
+            if any(_non_default(given[name], _SAMPLE_DEFAULTS[name])
+                   and not (name == "warmup" and warmup == 0)
+                   for name in _NUTS_ONLY):
                 raise ValueError(
                     "warmup, delta, max_depth, metric, inv_metric, step_size, "
                     "adapt_engaged, adapt_metric and save_warmup do not apply "
                     "with fixed_param=True")
-            if threads_per_chain is None:
-                threads_per_chain = self.threads_per_chain
-            threads_per_chain = _threads_per_chain(threads_per_chain)
             resolved_seed = _resolve_seed(seed)
+            threads_per_chain = self._sample_threads_per_chain(
+                threads_per_chain)
             if threads_per_chain != self.threads_per_chain:
-                _warn_caller(
-                    f"passing threads_per_chain to sample() is deprecated. This "
-                    f"call rebuilds the model for {threads_per_chain} threads, "
-                    f"and the model keeps that count. Build the model with "
-                    f"Model(..., threads_per_chain={threads_per_chain}) instead.",
-                    DeprecationWarning)
                 self._prepare_run(resolved_seed, threads_per_chain,
                                   show_messages=show_messages)
             return self.fixed_param(
@@ -3008,30 +3184,10 @@ class Model:
             if metric != "unit_e":
                 inv_metric = continue_from.inv_metric
             adapt_engaged = False
-        if threads_per_chain is None:
-            threads_per_chain = self.threads_per_chain
-        threads_per_chain = _threads_per_chain(threads_per_chain)
-        if threads_per_chain != self.threads_per_chain:
-            _warn_caller(
-                f"passing threads_per_chain to sample() is deprecated. This "
-                f"call rebuilds the model for {threads_per_chain} threads, "
-                f"and the model keeps that count. Build the model with "
-                f"Model(..., threads_per_chain={threads_per_chain}) instead.",
-                DeprecationWarning)
+        threads_per_chain = self._sample_threads_per_chain(threads_per_chain)
         seed = _resolve_seed(seed)
         if inits is not None:
             _reject_named_start("inits", inits)
-        if metric not in _METRICS:
-            raise ValueError(
-                f"metric must be one of {', '.join(_METRICS)}, got {metric!r}")
-        step_size_value = _check_step_size(step_size)
-        if adapt_engaged is not None and not isinstance(
-                adapt_engaged, (bool, np.bool_)):
-            raise TypeError("adapt_engaged must be a bool or None")
-        if not isinstance(adapt_metric, (bool, np.bool_)):
-            raise TypeError("adapt_metric must be a bool")
-        if not isinstance(show_messages, (bool, np.bool_)):
-            raise TypeError("show_messages must be a bool")
         refresh = _bounded_c_int("refresh", refresh, minimum=0)
 
         opts = _SampleOpts()
@@ -3124,8 +3280,7 @@ class Model:
 
         n_stored = _lib.stanli_n_stored_draws(ctypes.byref(opts))
         stats = np.empty((opts.chains, n_stored, _N_SAMPLER_COLS))
-        names = self._column_names()
-        variables = self._column_variables()
+        names, variables = self._output_schema()
         out = np.empty((opts.chains, n_stored, len(names)))
         reports = (_SampleReport * opts.chains)()
         err = ctypes.create_string_buffer(4096)
@@ -3224,8 +3379,7 @@ class Model:
             opts.inits = init_ptr
 
         n_draws = int(_lib.stanli_fixed_param_n_draws(ctypes.byref(opts)))
-        names = self._column_names()
-        variables = self._column_variables()
+        names, variables = self._output_schema()
         out = np.empty((opts.chains, n_draws, len(names)), dtype=np.float64)
         seconds = np.zeros(opts.chains, dtype=np.float64)
         rc = self._run_native(
@@ -3239,14 +3393,10 @@ class Model:
             raise RuntimeError(f"fixed_param failed: {err.value.decode()}")
 
         stats = np.zeros((opts.chains, n_draws, 2), dtype=np.float64)
-        fit = Fit(names, out, stats, 0, resolved_seed,
-                  metric=None, thin=opts.thin, delta=None,
-                  threads_per_chain=self.threads_per_chain,
-                  variables=variables, algorithm="fixed_param",
-                  sampler_columns=("lp__", "accept_stat__"))
-        fit.warmup_seconds = np.zeros(opts.chains, dtype=np.float64)
-        fit.sampling_seconds = seconds
-        return fit
+        return self._service_fit(
+            names, variables, out, stats, resolved_seed,
+            algorithm="fixed_param", sampler_columns=("lp__", "accept_stat__"),
+            sampling_seconds=seconds, thin=opts.thin)
 
     @_one_call_at_a_time
     def laplace(self, *, seed=None, draws=1000, mode=None, jacobian=True,
@@ -3325,8 +3475,7 @@ class Model:
                 f"mode must be an OptimizeResult or ({n},) finite "
                 f"unconstrained values, got shape {q_mode.shape}")
 
-        names = self._column_names()
-        variables = self._column_variables()
+        names, variables = self._output_schema()
         out = np.empty((1, opts.draws, len(names)), dtype=np.float64)
         lp = np.empty(opts.draws, dtype=np.float64)
         lp_approx = np.empty(opts.draws, dtype=np.float64)
@@ -3342,15 +3491,10 @@ class Model:
             raise RuntimeError(f"laplace failed: {err.value.decode()}")
 
         stats = np.stack([lp, lp_approx], axis=-1)[None, :, :]
-        fit = Fit(names, out, stats, 0, resolved_seed,
-                  metric=None, thin=1, delta=None,
-                  threads_per_chain=self.threads_per_chain,
-                  variables=variables, algorithm="laplace",
-                  sampler_columns=("lp__", "lp_approx__"),
-                  mode=q_mode.copy())
-        fit.warmup_seconds = np.zeros(1, dtype=np.float64)
-        fit.sampling_seconds = np.array([elapsed], dtype=np.float64)
-        return fit
+        return self._service_fit(
+            names, variables, out, stats, resolved_seed, algorithm="laplace",
+            sampler_columns=("lp__", "lp_approx__"),
+            sampling_seconds=[elapsed], mode=q_mode.copy())
 
     @_one_call_at_a_time
     def pathfinder(self, *, seed=None, num_paths=1, draws=1000,
@@ -3418,8 +3562,7 @@ class Model:
             opts.inits = init_ptr
 
         max_draws = int(_lib.stanli_pathfinder_max_draws(ctypes.byref(opts)))
-        names = self._column_names()
-        variables = self._column_variables()
+        names, variables = self._output_schema()
         vals = np.empty((max_draws, len(names)), dtype=np.float64)
         lp = np.empty(max_draws, dtype=np.float64)
         lp_approx = np.empty(max_draws, dtype=np.float64)
@@ -3441,14 +3584,11 @@ class Model:
         k = int(n_draws.value)
         out = np.ascontiguousarray(vals[:k])[None, :, :]
         stats = np.stack([lp[:k], lp_approx[:k], path[:k]], axis=-1)[None, :, :]
-        fit = Fit(names, out, stats, 0, resolved_seed,
-                  metric=None, thin=1, delta=None,
-                  threads_per_chain=self.threads_per_chain,
-                  variables=variables, algorithm="pathfinder",
-                  sampler_columns=("lp__", "lp_approx__", "path__"))
-        fit.warmup_seconds = np.zeros(1, dtype=np.float64)
-        fit.sampling_seconds = np.array([elapsed], dtype=np.float64)
-        return fit
+        return self._service_fit(
+            names, variables, out, stats, resolved_seed,
+            algorithm="pathfinder",
+            sampler_columns=("lp__", "lp_approx__", "path__"),
+            sampling_seconds=[elapsed])
 
     @_one_call_at_a_time
     def variational(self, *, algorithm="meanfield", seed=None, iter=10000,
@@ -3501,8 +3641,7 @@ class Model:
         if init_ptr is not None:
             opts.init = init_ptr
 
-        names = self._column_names()
-        variables = self._column_variables()
+        names, variables = self._output_schema()
         mean_buf = np.empty(len(names), dtype=np.float64)
         out = np.empty((1, opts.output_samples, len(names)), dtype=np.float64)
         lp = np.empty(opts.output_samples, dtype=np.float64)
@@ -3521,22 +3660,18 @@ class Model:
 
         mean_dict = {n: float(mean_buf[i]) for i, n in enumerate(names)}
         stats = np.stack([lp, lp_approx], axis=-1)[None, :, :]
-        fit = Fit(names, out, stats, 0, resolved_seed,
-                  metric=None, thin=1, delta=None,
-                  threads_per_chain=self.threads_per_chain,
-                  variables=variables, algorithm=algorithm,
-                  sampler_columns=("lp__", "lp_approx__"),
-                  mean=mean_dict)
-        fit.warmup_seconds = np.zeros(1, dtype=np.float64)
-        fit.sampling_seconds = np.array([elapsed], dtype=np.float64)
-        return fit
+        return self._service_fit(
+            names, variables, out, stats, resolved_seed, algorithm=algorithm,
+            sampler_columns=("lp__", "lp_approx__"),
+            sampling_seconds=[elapsed], mean=mean_dict)
 
 
-_CONTINUE_FIXED = {
+_SAMPLE_DEFAULTS = {
     name: param.default
     for name, param in inspect.signature(Model.sample).parameters.items()
-    if name not in _CONTINUE_ALLOWED
 }
+_CONTINUE_FIXED = {name: default for name, default in _SAMPLE_DEFAULTS.items()
+                   if name not in _CONTINUE_ALLOWED}
 
 
 # Kept separate from Model's JSON data path: functions bind typed buffers.
