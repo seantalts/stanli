@@ -88,9 +88,9 @@ ENTRIES = [
     # supersede a pull request's.
     entry(33, f"ccache-delta-manylinux-release-clang-v6-{H3}-{H1}",
           "2026-11-18T08:00:00Z", ref="refs/pull/577/merge"),
-    entry(34, f"cargo-target-win_amd64-2026112520dd-{H1}",
+    entry(34, f"toolchain-win_amd64-2026112520dd-{H1}",
           "2026-11-17T00:00:00Z", ref="refs/pull/577/merge"),
-    entry(35, f"cargo-target-win_amd64-2026112520dd-{H2}",
+    entry(35, f"toolchain-win_amd64-2026112520dd-{H2}",
           "2026-11-18T00:00:00Z"),
     # The grace period and a later read protect pull-request entries too.
     entry(36, f"ccache-delta-asan-clang-o1-g1-v3-{H3}-{H1}",
@@ -102,9 +102,9 @@ ENTRIES = [
           accessed="2026-11-18T09:00:00Z"),
     entry(39, f"ccache-delta-win_amd64-ucrt64-release-v2-{H3}-{H2}",
           "2026-11-18T08:00:00Z", ref="refs/pull/577/merge"),
-    # The rustc cache key (date and short hash) stays in the family, so a
-    # new toolchain does not supersede the old one's entry.
-    entry(40, f"cargo-target-win_amd64-2026100720dd-{H1}",
+    # A toolchain id (date and short hash) stays in the family, so a new
+    # toolchain does not supersede the old one's entry.
+    entry(40, f"toolchain-win_amd64-2026100720dd-{H1}",
           "2026-11-16T00:00:00Z"),
     # The embedded compiler payload: its week is part of the family.
     entry(41, f"windows-embed-payload-v1-2.5.2-5.5.2-{H1[:40]}-2026-46-{H1}",

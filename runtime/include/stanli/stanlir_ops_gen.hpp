@@ -977,8 +977,6 @@ inline constexpr BlockCalloutInfo kBlockCallouts[kBlockCalloutCount] = {
      STANLI_JIT_FN_BLOCK_LBETA, 2, false, false, -1},
 };
 
-static_assert(kCompensated == STANLI_SLR1_OP_COMPENSATED,
-              "kCompensated must match stanli_jit.h");
 static_assert(STANLI_JIT_FN_COUNT == 54,
               "JIT_FNS count must match stanli_jit.h");
 static_assert(STANLI_JIT_SPECIAL_LOG_MIX == 4,
@@ -1010,9 +1008,9 @@ static_assert(STANLI_JIT_FN_BLOCK_INV_LOGIT == 52,
 static_assert(STANLI_JIT_FN_BLOCK_LBETA == 53,
               "BLOCK_LBETA id must match stanli_jit.h");
 static_assert(stanli::kCtxUnitSeed == 1u << 0,
-              "CTX_UNIT_SEED must match kernel_types.hpp");
+              "kCtxUnitSeed must match kernel_types.hpp");
 static_assert(stanli::kCtxAdjOverwrite == 1u << 1,
-              "CTX_ADJ_OVERWRITE must match kernel_types.hpp");
+              "kCtxAdjOverwrite must match kernel_types.hpp");
 
 }  // namespace ir
 }  // namespace stanli

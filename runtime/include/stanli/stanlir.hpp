@@ -442,8 +442,7 @@ bool is_table_unary(uint32_t opcode);
 uint64_t interp_block_runs();
 
 // Whether a kForBlock loop body is eligible for 64-lane SIMD execution and
-// chunk-64 reduction (matching rust/stanli_jit/src/lower.rs
-// analyze_block_simd).
+// chunk-64 reduction.
 bool block_simd_eligible(const Module& m, const Function& fn,
                          uint32_t body_reg);
 
@@ -1005,13 +1004,6 @@ struct AdjRange {
 std::vector<AdjRange> touched_adjoint_ranges(
     const Module& m, uint32_t fn, const std::vector<ValueId>& also = {});
 AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt = {});
-// `jacobian`, when not null, asks for STANLI_JIT_ENTRY_JACOBIAN of the pair
-// (fwd_fn, bwd_fn) and holds the adjoint cells that it zeroes before each
-// sweep (touched_adjoint_ranges).
-std::vector<uint8_t> serialize_slr1(
-    const Module& m, uint32_t fwd_fn, uint32_t bwd_fn = kNone,
-    uint32_t wa_fn = kNone, uint32_t jvp_fn = kNone,
-    const std::vector<AdjRange>* jacobian = nullptr);
 
 // Runs a function of `m` on `frame`: 0, or 1 with frame.exception set.
 int32_t interpret(const Module& m, uint32_t fn_idx, IrFrame& frame) noexcept;
@@ -1033,15 +1025,13 @@ struct JitDirect {
   using EntryFn = int32_t (*)(IrFrame* frame, const void* base);
   using JacobianFn = int32_t (*)(IrFrame* frame, const void* base,
                                  const JacobianIo* io);
+  // The JIT's installation (cppjit::ExecMem) that fwd and bwd point into.
   const void* exec = nullptr;
   EntryFn fwd = nullptr;
   EntryFn bwd = nullptr;
   // The pair's Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN), when compiled.
   JacobianFn jac = nullptr;
   const void* base = nullptr;
-  // `exec` is a stanli_jit_exec (false) or the C++ JIT installation
-  // (cppjit::ExecMem) that fwd and bwd point into (true).
-  bool cpp = false;
   explicit operator bool() const { return fwd != nullptr; }
 };
 

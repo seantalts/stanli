@@ -46,9 +46,8 @@ constexpr bool unary_lane_call_ok(UnaryOp u) {
 }
 
 // Binary ops that a block runs as one scalar call per lane, as the scalar
-// path does (Cranelift's `via_runtime` value and pullback in ops.rs and
-// ad.rs, the WASM BinaryValue and BinaryPullback imports): the value and,
-// in a BinaryRule, the pullback. block_simd.rs lists the same ops.
+// path does (the JIT's FN_BINARY_VALUE and FN_BINARY_PULLBACK callouts):
+// the value and, in a BinaryRule, the pullback.
 constexpr bool binary_lane_call_ok(BinaryOp b) {
   switch (b) {
     case BinaryOp::Pow:
@@ -64,12 +63,12 @@ constexpr bool binary_lane_call_ok(BinaryOp b) {
 }
 
 // Verified 64-lane SIMD execution plan for one forward kForBlock loop body.
-// Computed once in C++ (plan_block_loop) and shared by both the interpreter's
-// JIT-parity block executor and Cranelift (via SLR1's trailing PLN1 section).
+// Computed once (plan_block_loop) and shared by the interpreter's block
+// executor and the JIT.
 struct BlockLoopPlan {
   static constexpr uint8_t kUsesAdj = 1u << 0;
   // The body calls C++ per block: a BLOCK_* callout, or a scalar call per
-  // lane (Cranelift then takes its staged path, not the register-fused one).
+  // lane.
   static constexpr uint8_t kHasBlockCallout = 1u << 1;
   static constexpr uint8_t kHasIndirectExtract = 1u << 2;
   static constexpr uint8_t kHasCheckIndex = 1u << 3;
@@ -221,7 +220,7 @@ void plan_arm_skips(const Module& m, const Function& fn, uint32_t body_reg,
                     BlockLoopPlan* plan, const FnConsts* consts = nullptr);
 
 // Collect BlockLoopPlan entries for all eligible forward kForBlock loops in
-// every function of `m` (serialized in SLR1's trailing PLN1 section).
+// every function of `m`.
 std::vector<BlockLoopPlanEntry> plan_module_block_loops(const Module& m);
 
 }  // namespace ir

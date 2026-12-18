@@ -13,8 +13,9 @@
 #include <stanli/threading.hpp>
 
 #include <atomic>
-#include <cstdio>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -278,6 +279,7 @@ void check_team_generations() {
     explicit Run(size_t n) : hits(n) {}
   };
   static std::atomic<int64_t> stale{0}, on_workers{0};
+  static std::atomic<int> sleeps{0};
   static std::thread::id caller;
   caller = std::this_thread::get_id();
   ir::ParForTeam team(6);
@@ -286,7 +288,15 @@ void check_team_generations() {
     auto* run = static_cast<Run*>(s);
     if (run->closed.load(std::memory_order_relaxed)) stale.fetch_add(1);
     run->hits[c].fetch_add(1, std::memory_order_relaxed);
-    if (std::this_thread::get_id() != caller) on_workers.fetch_add(1);
+    if (std::this_thread::get_id() != caller) {
+      on_workers.fetch_add(1, std::memory_order_relaxed);
+    } else if (on_workers.load(std::memory_order_relaxed) == 0 &&
+               c + 1 == run->hits.size() &&
+               sleeps.fetch_add(1, std::memory_order_relaxed) < 50) {
+      // On an oversubscribed CI runner, give a sleeping worker time to wake
+      // and claim a remaining chunk before the caller drains the run.
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     // About a microsecond of work, so that the workers help and the team
     // keeps them.
     volatile double x = 1.0;

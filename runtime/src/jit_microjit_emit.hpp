@@ -78,8 +78,7 @@ constexpr int64_t kKeyMin = -5;
 // range with elements of both kinds gets class 0. So each class is a fixed
 // set of bytes for the whole entry (a separate allocation, or a fixed set
 // of slots or elements in one), whichever path runs: microjit's contract
-// holds on paths that a call does not take too. Rust's Promo
-// (rust/stanli_jit/src/lower/mod.rs) promotes slots by the same rule.
+// holds on paths that a call does not take too.
 //
 // Readonly. frame.vals, frame.adj and frame.ctxs are set when a runner
 // binds the frame and frame.lp_adj before it calls an entry (the Jacobian
@@ -236,11 +235,11 @@ class Emitter {
   mj::Target target_;
   int W_;  // f64 lanes per vector
   FnConsts fn_consts_;
-  // Scalars that only Extracts from fill-once Consts of integers write
-  // (Cranelift's SlotFacts::table_reads): value -> the least and greatest
-  // element of those tables. Wherever such a value is read, it is an exact
-  // int in that range, so an index check that the whole range passes can
-  // go. Preparation stores a data index (y[i], g[i]) this way.
+  // Scalars that only Extracts from fill-once Consts of integers write:
+  // value -> the least and greatest element of those tables. Wherever such
+  // a value is read, it is an exact int in that range, so an index check
+  // that the whole range passes can go. Preparation stores a data index
+  // (y[i], g[i]) this way.
   std::unordered_map<uint32_t, std::pair<int64_t, int64_t>> table_reads_;
   void collect_table_reads();
   // The range of scalar v from table_reads_, if v is there.
@@ -607,6 +606,7 @@ class Emitter {
   // Copies values src -> dst (memcpy order), skipping identical slots.
   void copy_values(const ValueId* src, const ValueId* dst, size_t n);
   bool sequential_ok(const ValueId* src, const ValueId* dst, size_t n) const;
+  bool copy_values_parallel(const ValueId* src, const ValueId* dst, size_t n);
   bool arm_fails(RegionId r) const;
   bool arm_empty(RegionId r) const;
   bool cold_if_shape(const Op& op) const;

@@ -11,8 +11,8 @@
 // the inner activation never touches the outer frame, and an exception in
 // the inner one unwinds through its own runner only.
 //
-// The engine: the interpreter, which switches to the program's Cranelift code
-// (JitRunner, rust/stanli_jit). The program compiles once it has run a
+// The engine: the interpreter, which switches to the program's native code
+// (JitRunner, jit_microjit.hpp). The program compiles once it has run a
 // number of times that its static work decides (estimate_work,
 // jit_compile_after): once for a solver callback, a loop of unknown length
 // or a long program, and JitPolicy::min_runs times for a short one
@@ -22,7 +22,7 @@
 // on timing; both paths give the same bits (test_jit_bits). JitCompile
 // says where the compile runs. STANLI_DISABLE_JIT=1, STANLI_JIT_FORCE=1,
 // STANLI_JIT_SYNC=1 and STANLI_JIT_STATS=1 apply (JitPolicy::apply_env); a
-// build without the crate, or a process that refuses executable memory,
+// build without the JIT, or a process that refuses executable memory,
 // interprets.
 #ifndef STANLI_STANLIR_RUNNER_HPP
 #define STANLI_STANLIR_RUNNER_HPP

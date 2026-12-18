@@ -1,7 +1,7 @@
-// JitRunner: StanLIR modules compiled by rust/stanli_jit, with the
-// interpreter as the fallback. See stanlir_jit_runner.hpp.
+// JitRunner: StanLIR modules compiled by the JIT (jit_microjit.hpp), with
+// the interpreter as the fallback. See stanlir_jit_runner.hpp.
 #include <stanli/stanlir_jit_runner.hpp>
-#if defined(STANLI_HAS_CPP_JIT) || defined(STANLI_HAS_WASM_JIT)
+#if defined(STANLI_HAS_JIT) || defined(STANLI_HAS_WASM_JIT)
 #include "jit_microjit.hpp"
 #endif
 
@@ -23,9 +23,7 @@
 #include <utility>
 #include <vector>
 
-#ifdef STANLI_HAS_JIT
-#include <stanli_jit_exec.h>
-#elif defined(__EMSCRIPTEN__)
+#if defined(__EMSCRIPTEN__)
 #include <emscripten/em_js.h>
 #endif
 
@@ -332,7 +330,7 @@ void register_summary() {
 #endif
 }
 
-#if defined(STANLI_HAS_JIT) || defined(STANLI_HAS_CPP_JIT)
+#if defined(STANLI_HAS_JIT)
 bool has_loop(const Module& m) {
   for (uint32_t k = 0; k < (uint32_t)m.num_ops(); ++k) {
     const Op op = m.op(OpId{k});
@@ -366,17 +364,15 @@ bool runs_loop(const Module& m) {
 }  // namespace
 
 // Read in every build, unlike the developer switches of debug_switch.hpp:
-// generated code computes the interpreter's bits, so the three switches
-// change speed and output on stderr, not results. The known exceptions are
-// in rust/stanli_jit/README.md (the sign of a NaN, and the exception type of
-// an internal tape error).
+// generated code computes the interpreter's bits, so the switches change
+// speed and output on stderr, not results (see "Known differences" in
+// jit_microjit.hpp).
 void JitPolicy::apply_env() {
   if (env_true(std::getenv("STANLI_DISABLE_JIT"))) mode = JitMode::Off;
   if (mode != JitMode::Off && env_true(std::getenv("STANLI_JIT_FORCE")))
     mode = JitMode::Force;
   if (env_true(std::getenv("STANLI_JIT_SYNC"))) compile = JitCompile::Inline;
   if (env_true(std::getenv("STANLI_JIT_STATS"))) stats = true;
-  if (const char* v = std::getenv("STANLI_CPP_JIT")) cpp_jit = env_true(v);
 }
 
 namespace {
@@ -393,8 +389,6 @@ JitCompile jit_compile_default() noexcept {
 
 uint64_t jit_process_token() noexcept {
 #ifdef STANLI_HAS_JIT
-  return stanli_jit_process_token();
-#elif defined(STANLI_HAS_CPP_JIT)
   return cppjit::fork_epoch();  // nonzero, and new in each forked child
 #else
   return 1;
@@ -518,16 +512,7 @@ uint32_t jit_compile_after(const WorkEstimate& w, const JitPolicy& policy) {
 }
 
 bool jit_compiled_in() noexcept {
-#if defined(STANLI_HAS_JIT) || defined(STANLI_HAS_CPP_JIT) || \
-    defined(__EMSCRIPTEN__)
-  return true;
-#else
-  return false;
-#endif
-}
-
-bool cpp_jit_compiled_in() noexcept {
-#if defined(STANLI_HAS_CPP_JIT)
+#if defined(STANLI_HAS_JIT) || defined(__EMSCRIPTEN__)
   return true;
 #else
   return false;
@@ -536,9 +521,7 @@ bool cpp_jit_compiled_in() noexcept {
 
 bool jit_available() noexcept {
 #ifdef STANLI_HAS_JIT
-  return stanli_jit_available() != 0;
-#elif defined(STANLI_HAS_CPP_JIT)
-  return cppjit::target_supported();
+  return cppjit::exec_available();
 #elif defined(__EMSCRIPTEN__)
   return wasm_jit_hooks_ready() && stanli_wasm_jit_probe() != 0;
 #else
@@ -556,53 +539,14 @@ struct JitRunner::Impl {
   bool stats = false;
   mutable std::atomic<int64_t> jit_runs{0}, interp_runs{0};
   // Per entry slot, the function it runs.
-  uint32_t entry_fn[STANLI_SLR1_ENTRY_COUNT] = {kNone, kNone, kNone, kNone};
+  uint32_t entry_fn[STANLI_JIT_FUNCTION_ENTRY_COUNT] = {kNone, kNone, kNone,
+                                                        kNone};
   // Whether the code has STANLI_JIT_ENTRY_JACOBIAN for entry_fn[0] and [1].
   bool jacobian = false;
-#ifdef STANLI_HAS_CPP_JIT
-  // The C++ JIT's code (JitPolicy::cpp_jit); entry_fn names its entries.
-  std::shared_ptr<const cppjit::Code> cpp;
-#endif
 #ifdef STANLI_HAS_JIT
-  // The compiled bytes, kept so that a forked child can install them again.
-  stanli_jit_code code{};
-  bool have_code = false;
-  mutable std::atomic<stanli_jit_exec*> exec{nullptr};
-  // Interpreter only, after a failed reinstall.
-  mutable std::atomic<bool> broken{false};
-  mutable std::mutex mu;
-  // Execs from before a fork. Another thread may still be inside
-  // stanli_jit_exec_run on one (it returns ERR_FORKED without running), so
-  // they are freed with the runner. Freeing one never unmaps the parent's
-  // code.
-  mutable std::vector<stanli_jit_exec*> retired;
-
-  ~Impl() {
-    stanli_jit_exec_free(exec.load());
-    for (stanli_jit_exec* e : retired) stanli_jit_exec_free(e);
-    if (have_code) stanli_jit_code_free(&code);
-  }
-
-  // Installs the code again after a fork; null when that failed.
-  stanli_jit_exec* reinstall(stanli_jit_exec* stale) const {
-    std::lock_guard<std::mutex> lock(mu);
-    stanli_jit_exec* now = exec.load(std::memory_order_acquire);
-    if (now != stale) return now;  // another thread did it
-    stanli_jit_exec* fresh = nullptr;
-    char err[256] = {0};
-    if (stanli_jit_exec_install(&code, &fresh, err, sizeof err) !=
-            STANLI_JIT_OK ||
-        !fresh) {
-      broken.store(true, std::memory_order_release);
-      if (stats)
-        emit_diagnostic("stanli_jit: " + label +
-                        " reinstall after fork failed, interpreting: " + err);
-      return nullptr;
-    }
-    retired.push_back(stale);
-    exec.store(fresh, std::memory_order_release);
-    return fresh;
-  }
+  // The JIT's code; entry_fn names its entries. The code installs itself
+  // again after a fork (cppjit::Code::current).
+  std::shared_ptr<const cppjit::Code> cpp;
 #elif defined(STANLI_HAS_WASM_JIT)
   // The frontend's code: the module's bytes and the slots that it points
   // into, which must live as long as the module.
@@ -624,21 +568,12 @@ JitRunner::~JitRunner() = default;
 
 bool JitRunner::compiled() const noexcept { return impl_->fallback.empty(); }
 bool JitRunner::runs_native(uint32_t fn) const noexcept {
-#ifdef STANLI_HAS_CPP_JIT
+#ifdef STANLI_HAS_JIT
   if (impl_->cpp) {
     if (fn == kNone || !impl_->fallback.empty()) return false;
-    for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k)
+    for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k)
       if (impl_->entry_fn[k] == fn) return true;
-    return false;
   }
-#endif
-#ifdef STANLI_HAS_JIT
-  const Impl& I = *impl_;
-  if (fn == kNone || !I.fallback.empty() ||
-      I.broken.load(std::memory_order_acquire))
-    return false;
-  for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k)
-    if (I.entry_fn[k] == fn) return true;
 #else
   (void)fn;
 #endif
@@ -684,7 +619,7 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
   I.ops = m.num_ops();
   I.stats = policy.stats;
   I.count = policy.count_runs || policy.stats;
-  const uint32_t want[STANLI_SLR1_ENTRY_COUNT] = {
+  const uint32_t want[STANLI_JIT_FUNCTION_ENTRY_COUNT] = {
       entries.fwd, entries.bwd, entries.write_array, entries.jvp};
   const bool jacobian = entries.jacobian && entries.fwd != kNone &&
                         entries.bwd != kNone &&
@@ -718,75 +653,77 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
     finish("disabled");
     return r;
   }
-  // SLR1 spends 28 bytes on each op and 4 on each operand, so a module
-  // that cannot fit is refused before it is serialized. The C++ JIT takes
-  // the same limit: its compile time and memory grow with the module, and
-  // a module that Cranelift refuses would take it seconds and gigabytes.
+  // The JIT's compile time and memory grow with the module, so a module
+  // larger than max_ir_bytes in a dense encoding (28 bytes per op and 4 per
+  // operand) is refused: such a module would take seconds and gigabytes.
   [[maybe_unused]] const auto too_large = [&]() {
     return 28 * (uint64_t)m.num_ops() + 4 * (uint64_t)m.operands.size() >
            policy.max_ir_bytes;
   };
-#ifdef STANLI_HAS_CPP_JIT
-  if (policy.cpp_jit) {
-    if (policy.mode != JitMode::Force) {
-      const uint64_t need = has_loop(m) ? policy.loop_min_ops : policy.min_ops;
-      if (I.ops < need) {
-        finish("below_threshold");
-        return r;
-      }
-    }
-    if (too_large()) {
-      finish("too_large");
-      return r;
-    }
-    const auto t0 = std::chrono::steady_clock::now();
-    std::vector<AdjRange> zero;
-    if (jacobian) {
-      try {
-        const Function& fwd = m.functions[entries.fwd];
-        std::vector<ValueId> io = fwd.params;
-        io.insert(io.end(), fwd.results.begin(), fwd.results.end());
-        zero = touched_adjoint_ranges(m, entries.bwd, io);
-      } catch (const std::exception& e) {
-        finish(std::string("cppjit: error: ") + e.what());
-        return r;
-      }
-    }
-    cppjit::Compiled c = cppjit::compile(m, want, jacobian ? &zero : nullptr);
-    if (!c.error.empty()) {
-      finish("cppjit: " + c.error);
-      return r;
-    }
-    for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k) I.entry_fn[k] = want[k];
-    I.cpp = std::move(c.code);
-    I.jacobian = jacobian;
-    I.code_bytes = c.stats.code_bytes;
-    I.compile_ms = std::chrono::duration<double, std::milli>(
-                       std::chrono::steady_clock::now() - t0)
-                       .count();
-    if (policy.stats)
-      emit_diagnostic(
-          "cppjit: " + label + " target=" + c.stats.target +
-          " native_ops=" + std::to_string(c.stats.ops_native) +
-          " fallback_ops=" + std::to_string(c.stats.ops_fallback) +
-          " kernel_calls=" + std::to_string(c.stats.kernel_calls) +
-          " block_loops=" + std::to_string(c.stats.block_loops) +
-          " guarded_loops=" + std::to_string(c.stats.guarded_loops) +
-          " vm_loops=" + std::to_string(c.stats.vm_loops) +
-          " unrolled_loops=" + std::to_string(c.stats.unrolled_loops) +
-          " env_spills=" + std::to_string(c.stats.env_spills) +
-          " code_bytes=" + std::to_string(c.stats.code_bytes) +
-          (c.stats.fallback_kinds.empty()
-               ? ""
-               : " fallback_kinds=" + c.stats.fallback_kinds));
-    finish("");
+#if defined(STANLI_HAS_JIT)
+  if (!jit_available()) {
+    finish("exec_unavailable");
     return r;
   }
-#endif
-#if !defined(STANLI_HAS_JIT) && !defined(__EMSCRIPTEN__)
-  (void)want;
-  (void)jacobian;
-  finish("not_built");
+  if (policy.mode != JitMode::Force) {
+    const uint64_t need = has_loop(m) ? policy.loop_min_ops : policy.min_ops;
+    if (I.ops < need) {
+      finish("below_threshold");
+      return r;
+    }
+  }
+  if (too_large()) {
+    finish("too_large");
+    return r;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<AdjRange> zero;
+  if (jacobian) {
+    try {
+      const Function& fwd = m.functions[entries.fwd];
+      std::vector<ValueId> io = fwd.params;
+      io.insert(io.end(), fwd.results.begin(), fwd.results.end());
+      zero = touched_adjoint_ranges(m, entries.bwd, io);
+    } catch (const std::exception& e) {
+      finish(std::string("cppjit: error: ") + e.what());
+      return r;
+    }
+  }
+  cppjit::Compiled c = cppjit::compile(m, want, jacobian ? &zero : nullptr);
+  if (!c.error.empty()) {
+    finish("cppjit: " + c.error);
+    return r;
+  }
+  for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k)
+    I.entry_fn[k] = want[k];
+  I.cpp = std::move(c.code);
+  // Install now: a process that refuses executable memory interprets from
+  // the start rather than trying to map the code again on every run.
+  if (!I.cpp->current()) {
+    finish("exec_unavailable");
+    return r;
+  }
+  I.jacobian = jacobian;
+  I.code_bytes = c.stats.code_bytes;
+  I.compile_ms = std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - t0)
+                     .count();
+  if (policy.stats)
+    emit_diagnostic(
+        "cppjit: " + label + " target=" + c.stats.target +
+        " native_ops=" + std::to_string(c.stats.ops_native) +
+        " fallback_ops=" + std::to_string(c.stats.ops_fallback) +
+        " kernel_calls=" + std::to_string(c.stats.kernel_calls) +
+        " block_loops=" + std::to_string(c.stats.block_loops) +
+        " guarded_loops=" + std::to_string(c.stats.guarded_loops) +
+        " vm_loops=" + std::to_string(c.stats.vm_loops) +
+        " unrolled_loops=" + std::to_string(c.stats.unrolled_loops) +
+        " env_spills=" + std::to_string(c.stats.env_spills) +
+        " code_bytes=" + std::to_string(c.stats.code_bytes) +
+        (c.stats.fallback_kinds.empty()
+             ? ""
+             : " fallback_kinds=" + c.stats.fallback_kinds));
+  finish("");
   return r;
 #elif defined(__EMSCRIPTEN__)
   // The Jacobian entry calls the forward and backward entries by address,
@@ -846,7 +783,8 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
     finish("wasm_compile_disabled");
     return r;
   }
-  for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k) I.entry_fn[k] = want[k];
+  for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k)
+    I.entry_fn[k] = want[k];
   I.wasm = std::move(c.code);
   I.wasm_handle = handle;
   I.code_bytes = c.stats.code_bytes;
@@ -856,84 +794,9 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
   finish("");
   return r;
 #else
-  if (!jit_available()) {
-    finish("exec_unavailable");
-    return r;
-  }
-  if (policy.mode != JitMode::Force) {
-    const uint64_t need = has_loop(m) ? policy.loop_min_ops : policy.min_ops;
-    if (I.ops < need) {
-      finish("below_threshold");
-      return r;
-    }
-  }
-  if (too_large()) {
-    finish("too_large");
-    return r;
-  }
-  const auto t0 = std::chrono::steady_clock::now();
-  std::vector<uint8_t> slr;
-  try {
-    std::vector<AdjRange> zero;
-    if (jacobian) {
-      const Function& fwd = m.functions[entries.fwd];
-      std::vector<ValueId> io = fwd.params;
-      io.insert(io.end(), fwd.results.begin(), fwd.results.end());
-      zero = touched_adjoint_ranges(m, entries.bwd, io);
-    }
-    slr = serialize_slr1(m, want[0], want[1], want[2], want[3],
-                         jacobian ? &zero : nullptr);
-  } catch (const std::exception& e) {
-    finish(std::string("error: serialize: ") + e.what());
-    return r;
-  }
-  if (slr.size() > policy.max_ir_bytes) {
-    finish("too_large");
-    return r;
-  }
-  const stanli_jit_options opt = {STANLI_JIT_ABI_VERSION, 0, 1, 0};
-  char err[512] = {0};
-  const int32_t rc = stanli_jit_compile(slr.data(), slr.size(), &opt, &I.code,
-                                        err, sizeof err);
-  if (rc != STANLI_JIT_OK) {
-    finish((rc == STANLI_JIT_ERR_UNSUPPORTED ? "unsupported: "
-            : rc == STANLI_JIT_ERR_TOO_LARGE
-                ? "too_large: "
-                : "error: compile " + std::to_string(rc) + ": ") +
-           std::string(err));
-    return r;
-  }
-  I.have_code = true;
-  for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k) {
-    if (want[k] == kNone) continue;
-    if (k >= (int)I.code.n_entries ||
-        I.code.entry_offset[k] == STANLI_JIT_NO_ENTRY) {
-      finish("error: entry " + std::to_string(k) + " missing");
-      return r;
-    }
-    I.entry_fn[k] = want[k];
-  }
-  if (jacobian) {
-    if (STANLI_JIT_ENTRY_JACOBIAN >= (int)I.code.n_entries ||
-        I.code.entry_offset[STANLI_JIT_ENTRY_JACOBIAN] == STANLI_JIT_NO_ENTRY) {
-      finish("error: the Jacobian entry is missing");
-      return r;
-    }
-    I.jacobian = true;
-  }
-  stanli_jit_exec* exec = nullptr;
-  if (stanli_jit_exec_install(&I.code, &exec, err, sizeof err) !=
-          STANLI_JIT_OK ||
-      !exec) {
-    finish(std::string("exec_unavailable: ") + err);
-    return r;
-  }
-  I.exec.store(exec, std::memory_order_release);
-  I.code_bytes = I.code.code_len;
-  I.compile_ms = std::chrono::duration<double, std::milli>(
-                     std::chrono::steady_clock::now() - t0)
-                     .count();
-  finish("");
+  (void)want;
+  (void)jacobian;
+  finish("not_built");
   return r;
 #endif
 }
@@ -941,10 +804,10 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
 int32_t JitRunner::run(const Module& m, uint32_t fn,
                        IrFrame& frame) const noexcept {
   const Impl& I = *impl_;
-#ifdef STANLI_HAS_CPP_JIT
+#ifdef STANLI_HAS_JIT
   if (I.cpp) {
     if (I.fallback.empty())
-      for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k) {
+      for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k) {
         if (I.entry_fn[k] != fn) continue;
         if (!frame.module) frame.module = &m;
         // Provide temporary per-call scratch for callers that pass a bare
@@ -975,36 +838,6 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
     }
     return interpret(m, fn, frame);
   }
-#endif
-#ifdef STANLI_HAS_JIT
-  if (I.fallback.empty() && !I.broken.load(std::memory_order_acquire)) {
-    int entry = -1;
-    for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k)
-      if (I.entry_fn[k] == fn) {
-        entry = k;
-        break;
-      }
-    if (entry >= 0) {
-      // The message and CheckIndex callouts read the module from the frame.
-      if (!frame.module) frame.module = &m;
-      stanli_jit_exec* exec = I.exec.load(std::memory_order_acquire);
-      auto* f = reinterpret_cast<stanli_jit_frame*>(&frame);
-      int32_t rc = stanli_jit_exec_run(exec, (uint32_t)entry, f);
-      if (rc == STANLI_JIT_EXEC_ERR_FORKED)
-        if (stanli_jit_exec* fresh = I.reinstall(exec))
-          rc = stanli_jit_exec_run(fresh, (uint32_t)entry, f);
-      // 0 or 1: the entry ran. A negative code ran nothing, so the
-      // interpreter starts from the same frame.
-      if (rc >= 0) {
-        if (I.count) {
-          I.jit_runs.fetch_add(1, std::memory_order_relaxed);
-          if (I.stats)
-            totals().jit_runs.fetch_add(1, std::memory_order_relaxed);
-        }
-        return rc;
-      }
-    }
-  }
 #elif defined(STANLI_HAS_WASM_JIT)
   if (I.fallback.empty() && I.wasm_handle >= 0 &&
       !I.wasm_broken.load(std::memory_order_acquire)) {
@@ -1018,7 +851,7 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
       }
     }
     int entry = -1;
-    for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k)
+    for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k)
       if (I.entry_fn[k] == fn) {
         entry = k;
         break;
@@ -1102,12 +935,12 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
 
 JitDirect JitRunner::direct(uint32_t fwd, uint32_t bwd) const noexcept {
   JitDirect d;
-#ifdef STANLI_HAS_CPP_JIT
+#ifdef STANLI_HAS_JIT
   if (impl_->cpp) {
     const Impl& I = *impl_;
     if (!I.fallback.empty() || I.count || I.cpp->needs_own_data) return d;
     int fwd_entry = -1, bwd_entry = -1;
-    for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k) {
+    for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k) {
       if (fwd_entry < 0 && I.entry_fn[k] == fwd) fwd_entry = k;
       if (bwd != kNone && bwd_entry < 0 && I.entry_fn[k] == bwd) bwd_entry = k;
     }
@@ -1120,56 +953,13 @@ JitDirect JitRunner::direct(uint32_t fwd, uint32_t bwd) const noexcept {
         bwd != kNone ? cppjit::entry_fn(*I.cpp, *e, bwd_entry) : nullptr;
     if (!f || (bwd != kNone && !b)) return d;
     d.exec = e;
-    d.cpp = true;
     d.fwd = f;
     d.bwd = b;
     // The Jacobian entry belongs to the pair in entries FWD and BWD.
     if (bwd != kNone && I.jacobian && fwd_entry == STANLI_JIT_ENTRY_FWD &&
         bwd_entry == STANLI_JIT_ENTRY_BWD)
       d.jac = cppjit::jacobian_fn(*e);
-    return d;
   }
-#endif
-#ifdef STANLI_HAS_JIT
-  const Impl& I = *impl_;
-  if (!I.fallback.empty() || I.count ||
-      I.broken.load(std::memory_order_acquire))
-    return d;
-  int fwd_entry = -1, bwd_entry = -1;
-  for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k) {
-    if (fwd_entry < 0 && I.entry_fn[k] == fwd) fwd_entry = k;
-    if (bwd != kNone && bwd_entry < 0 && I.entry_fn[k] == bwd) bwd_entry = k;
-  }
-  stanli_jit_exec* exec = I.exec.load(std::memory_order_acquire);
-  if (fwd_entry < 0 || (bwd != kNone && bwd_entry < 0) || !exec ||
-      !stanli_jit_exec_current(exec))
-    return d;
-  const void* f = nullptr;
-  const void* b = nullptr;
-  const void* base = nullptr;
-  const void* base_b = nullptr;
-  if (stanli_jit_exec_entry(exec, (uint32_t)fwd_entry, &f, &base) !=
-      STANLI_JIT_OK)
-    return d;
-  if (bwd != kNone) {
-    if (stanli_jit_exec_entry(exec, (uint32_t)bwd_entry, &b, &base_b) !=
-            STANLI_JIT_OK ||
-        base != base_b)
-      return d;
-  }
-  d.exec = exec;
-  d.fwd = reinterpret_cast<JitDirect::EntryFn>(const_cast<void*>(f));
-  d.bwd = reinterpret_cast<JitDirect::EntryFn>(const_cast<void*>(b));
-  d.base = base;
-  // The Jacobian entry belongs to the pair in entries FWD and BWD.
-  const void* j = nullptr;
-  const void* base_j = nullptr;
-  if (bwd != kNone && I.jacobian && fwd_entry == STANLI_JIT_ENTRY_FWD &&
-      bwd_entry == STANLI_JIT_ENTRY_BWD &&
-      stanli_jit_exec_entry(exec, STANLI_JIT_ENTRY_JACOBIAN, &j, &base_j) ==
-          STANLI_JIT_OK &&
-      base_j == base)
-    d.jac = reinterpret_cast<JitDirect::JacobianFn>(const_cast<void*>(j));
 #else
   (void)fwd;
   (void)bwd;
@@ -1178,14 +968,9 @@ JitDirect JitRunner::direct(uint32_t fwd, uint32_t bwd) const noexcept {
 }
 
 bool JitRunner::current(const JitDirect& d) noexcept {
-#ifdef STANLI_HAS_CPP_JIT
-  if (d.cpp)
-    return d.exec &&
-           cppjit::is_current(*static_cast<const cppjit::ExecMem*>(d.exec));
-#endif
 #ifdef STANLI_HAS_JIT
   return d.exec &&
-         stanli_jit_exec_current(static_cast<const stanli_jit_exec*>(d.exec));
+         cppjit::is_current(*static_cast<const cppjit::ExecMem*>(d.exec));
 #else
   (void)d;
   return false;

@@ -3,6 +3,9 @@
 // stanlir_semantics.hpp. None of them throws: an exception is stored in the
 // frame and the helper returns 1.
 #include "jit_microjit.hpp"
+// A build without the JIT (jit_microjit.hpp: STANLI_CPPJIT_FRONTEND) compiles
+// this file to nothing.
+#ifdef STANLI_CPPJIT_FRONTEND
 
 #include "stanlir_block_prog.hpp"
 #include "stanlir_vm_vec.hpp"
@@ -1047,3 +1050,5 @@ PureBinary pure_binary(uint16_t op) noexcept {
 }  // namespace cppjit
 }  // namespace ir
 }  // namespace stanli
+
+#endif  // STANLI_CPPJIT_FRONTEND

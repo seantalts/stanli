@@ -49,19 +49,6 @@ jobs:
           tools/with_retry.sh sh -c \
             'sudo apt-get update && sudo apt-get install -y clang'
 
-      - name: Set up Rust toolchain for Cranelift JIT
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo crates
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-conformance-linux-x86_64-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}
-          restore-keys: cargo-conformance-linux-x86_64-
-
       # deps/pins.env is in the key, so advancing any pin rolls this cache.
       - name: Restore pinned Stan and CmdStan sources
         id: deps-cache

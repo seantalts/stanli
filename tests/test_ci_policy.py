@@ -685,7 +685,6 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
     def render(text, context):
         """A key with its expressions evaluated and its hashes named."""
         context = dict({"steps.toolchain.outputs.id": "FP",
-                        "steps.rust.outputs.cachekey": "RUST",
                         "matrix.plat": "manylinux_2_28_x86_64"}, **context)
 
         def value(match):
@@ -937,7 +936,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
             (["docs/internal/archive/plans/plan.md", "web/index.html"], "false", "false", "false"),
             (["web/index.html", "web/group_plots.mjs"], "false", "false", "false"),
             (["runtime/src/executor.cpp"], "true", "true", "true"),
-            (["rust/stanli_jit/src/lower.rs"], "true", "true", "true"),
+            (["libs/microjit/src/emit_x64.cpp"], "true", "true", "true"),
             (["tools/ir_schema/ops.py"], "true", "false", "true"),
             (["tools/stdlib_emit/density_points.py"], "true", "false", "true"),
             (["compiler/ocaml/portable_mir.ml"], "true", "true", "false"),
@@ -976,7 +975,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                      ".github/actions/stanc-embed/action.yml",
                      ".github/workflows/wheels.yml", "tools/dev_setup.sh",
                      "harnesses/conformance/build_stanc.sh"):
-            san_pr = "true" if (path.startswith(("runtime/", "rust/",
+            san_pr = "true" if (path.startswith(("runtime/", "libs/",
                                                  "tools/ir_schema/",
                                                  "tools/stdlib_emit/"))
                                 or path == "CMakeLists.txt") else "false"
@@ -1177,75 +1176,9 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
         for field in ("key", "restore-keys"):
             self.assertEqual(render(restore["with"][field], pr_context),
                              render(build["with"][field], main_context))
-        # The cargo target directory that the arm64 leg of build saves.
-        cargo = self.cache_step(job["steps"], "Restore the JIT's cargo target directory")
-        build_cargo = self.cache_step(self.jobs["build"]["steps"],
-                                      "Restore the JIT's cargo target directory")
-        self.assertEqual(cargo["with"]["path"], build_cargo["with"]["path"])
-        for field in ("key", "restore-keys"):
-            self.assertEqual(render(cargo["with"][field], pr_context),
-                             render(build_cargo["with"][field], main_context))
-        self.assertNotIn("if", build_cargo)
         self.assertIn("CCACHE_MAXSIZE=700M",
                       self.step("mac-replay", "Configure and build stanli_check")["run"])
         self.assertIn("ccache_maxsize=700M", self.step("build", "Configure and build")["run"])
-
-    def test_cargo_target_caches_align_across_readers_and_savers(self):
-        build_cargo = self.cache_step(self.jobs["build"]["steps"],
-                                      "Restore the JIT's cargo target directory")
-        # Every exact cargo-target-v2 key must cover the runtime header that
-        # the crate embeds via include_bytes! and the CMake scripts that prelink/isolate the archive,
-        # because exact hits skip invoking cargo on Unix Make builds.
-        for required in (
-            "'rust/stanli_jit/Cargo.toml'",
-            "'rust/stanli_jit/src/**'",
-            "'rust/stanli_jit/include/**'",
-            "'runtime/include/stanli/stanli_jit.h'",
-            "'cmake/StanliJit.cmake'",
-            "'cmake/StanliJitCoffArchive.cmake'",
-        ):
-            self.assertIn(required, build_cargo["with"]["key"])
-        linux_ctx = {"matrix.plat": "manylinux_2_28_x86_64"}
-        seed_steps = workflow("clang-ccache-seed.yml")["jobs"]["seed"]["steps"]
-        for label, steps in (
-            ("oracle", self.jobs["oracle"]["steps"]),
-            ("clang-ccache-seed", seed_steps),
-        ):
-            with self.subTest(reader=label):
-                reader = self.cache_step(steps, "Restore the JIT's cargo target directory")
-                self.assertEqual(reader["with"]["path"], build_cargo["with"]["path"])
-                for field in ("key", "restore-keys"):
-                    self.assertEqual(self.render(reader["with"][field], {}),
-                                     self.render(build_cargo["with"][field], linux_ctx))
-        win_cargo = self.cache_step(self.jobs["windows"]["steps"],
-                                    "Restore the JIT's cargo target directory")
-        for required in ("'rust/stanli_jit/include/**'",
-                         "'runtime/include/stanli/stanli_jit.h'",
-                         "'cmake/StanliJit.cmake'"):
-            self.assertIn(required, win_cargo["with"]["key"])
-        tsan_cargo = self.cache_step(self.jobs["tsan"]["steps"],
-                                     "Restore the JIT's cargo target directory")
-        pr_tsan_cargo = self.cache_step(self.jobs["san-pr-tsan"]["steps"],
-                                        "Restore the JIT's cargo target directory")
-        for required in ("'rust/stanli_jit/include/**'",
-                         "'runtime/include/stanli/stanli_jit.h'",
-                         "'cmake/StanliJit.cmake'"):
-            self.assertIn(required, tsan_cargo["with"]["key"])
-        self.assertEqual(pr_tsan_cargo["with"]["path"], tsan_cargo["with"]["path"])
-        for field in ("key", "restore-keys"):
-            self.assertEqual(pr_tsan_cargo["with"][field], tsan_cargo["with"][field])
-        # cargo test --release shares build-rel/rust and runs before the save.
-        build_steps = self.jobs["build"]["steps"]
-        test_idx = next(i for i, s in enumerate(build_steps)
-                        if s.get("name") == "Rust JIT unit tests")
-        save_idx = next(i for i, s in enumerate(build_steps)
-                        if s.get("name") == "Save the JIT's cargo target directory")
-        self.assertLess(test_idx, save_idx)
-        self.assertIn("cargo test --release", build_steps[test_idx]["run"])
-        self.assertIn("--target-dir build-rel/rust", build_steps[test_idx]["run"])
-        win_build = self.step("windows", "Configure and build")["run"]
-        self.assertIn("cargo test --release", win_build)
-        self.assertIn("--target-dir build-rel/rust", win_build)
 
     def test_intel_mac_installs_nothing_with_homebrew(self):
         # Homebrew has no Intel macOS bottles, so brew install builds from
@@ -1303,7 +1236,7 @@ class CacheBudgetTest(unittest.TestCase):
 
     # Compiler caches and toolchain downloads. Most entries are 50 MB to
     # 1.3 GB, and a branch run that misses saves a new one.
-    LARGE = ("ccache-", "cargo-target-", "emsdk-", "stanc-toolchain-",
+    LARGE = ("ccache-", "emsdk-", "stanc-toolchain-",
              "stanc-dune-", "windows-opam-", "windows-embed-v",
              "windows-dev-ccache-", "conformance-deps-")
     NOT_MAIN = (("workflow_dispatch", "refs/heads/feature"),
@@ -1423,7 +1356,7 @@ class CacheBudgetTest(unittest.TestCase):
     # Families whose main entry changes with pushes and whose readers also
     # restore by prefix. Each job that saves one deletes the entries that its
     # save supersedes (keeping entries another job read after the new save).
-    DROPPED = ("ccache-", "windows-dev-ccache-", "cargo-target-v2-")
+    DROPPED = ("ccache-", "windows-dev-ccache-")
 
     def test_main_deletes_the_entries_that_its_save_supersedes(self):
         covered = 0
@@ -1467,7 +1400,7 @@ class CacheBudgetTest(unittest.TestCase):
                                   step.get("if", "") + job.get("if", ""))
                     following = steps[index + 1] if index + 1 < len(steps) else {}
                     self.assertEqual(following.get("uses"), self.DROP)
-        self.assertEqual(covered, 17)
+        self.assertEqual(covered, 14)
 
     def drop_script(self):
         action = yaml.load((ROOT / ".github/actions/drop-superseded-caches/action.yml")

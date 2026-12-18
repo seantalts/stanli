@@ -4,6 +4,10 @@
 // Each function of the module becomes one microjit function,
 // int32_t (IrFrame*, const void* base), that returns 0, or 1 with the
 // exception stored in the frame.
+#include "jit_microjit.hpp"
+// A build without the JIT (jit_microjit.hpp: STANLI_CPPJIT_FRONTEND) compiles
+// this file to nothing.
+#ifdef STANLI_CPPJIT_FRONTEND
 #include "jit_microjit_emit.hpp"
 
 #include <microjit/codegen.hpp>
@@ -65,6 +69,38 @@ bool target_supported() noexcept {
 
 bool built() noexcept { return target_supported(); }
 
+bool exec_available() noexcept {
+#if defined(__wasm__)
+  return false;
+#else
+  if (!target_supported()) return false;
+  // The answer for one fork epoch: a child may live under other limits.
+  static std::atomic<uint64_t> probed{0};
+  static std::atomic<bool> ok{false};
+  const uint64_t epoch = fork_epoch();
+  if (probed.load(std::memory_order_acquire) == epoch)
+    return ok.load(std::memory_order_relaxed);
+  bool can = false;
+  try {
+    // One return instruction, installed and released, never run.
+    mj::Code probe;
+    probe.target = mj::Target::host();
+    if (probe.target.isa == mj::Isa::A64)
+      probe.bytes = {0xc0, 0x03, 0x5f, 0xd6};  // ret
+    else
+      probe.bytes = {0xc3};  // ret
+    mj::ExecMem mem;
+    can = mj::install(probe, mem, nullptr);
+    mj::release(mem);
+  } catch (...) {
+    can = false;
+  }
+  ok.store(can, std::memory_order_relaxed);
+  probed.store(epoch, std::memory_order_release);
+  return can;
+#endif
+}
+
 namespace {
 // microjit::compile, for ARM64 and x86-64. An Emscripten build emits only
 // WebAssembly (compile_wasm); leaving the native code generator unreferenced
@@ -78,6 +114,21 @@ bool native_compile(const mj::Function& fn, const mj::Target& t, mj::Code& out,
   return false;
 #else
   return mj::compile(fn, t, out, err, opt, times);
+#endif
+}
+
+// microjit::compile_wasm, for an Emscripten build. Elsewhere the target is
+// never WebAssembly; leaving the WebAssembly emitter unreferenced there lets
+// the linker drop it, and lets the R package leave its source out.
+bool wasm_compile(const std::vector<mj::WasmFunc>& fns,
+                  const mj::WasmOptions& opt, mj::WasmModule& out,
+                  std::string* err) {
+#if defined(__wasm__)
+  return mj::compile_wasm(fns, opt, out, err);
+#else
+  (void)fns, (void)opt, (void)out;
+  if (err) *err = "this build emits native code only";
+  return false;
 #endif
 }
 
@@ -105,11 +156,11 @@ mj::Target pick_target() {
 #endif
 }
 
-// The Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN): Cranelift's
-// jacobian_driver (rust/stanli_jit/src/lower/mod.rs) step for step, so
-// that both give the same bits. (frame, base, io) -> status: load the
-// inputs, start from an empty tape with lp = lp_adj = 0 and mode 0, run
-// the forward at `fwd`, copy its results; then per result element zero
+// The Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN), step for step as the
+// runner computes a Jacobian, so that both give the same bits.
+// (frame, base, io) -> status: load the inputs, start from an empty tape
+// with lp = lp_adj = 0 and mode 0, run the forward at `fwd`, copy its
+// results; then per result element zero
 // the cells that the backward can touch, rewind the tape, seed the
 // element's cell with 1, run the backward at `bwd` and write the row.
 bool build_jacobian(const JacPlan& plan, const mj::Target& target,
@@ -264,7 +315,7 @@ const ExecMem* Code::current() const noexcept {
   try {
     auto fresh = std::make_unique<ExecMem>();
     std::string err;
-    for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k) {
+    for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k) {
       if (!has[k]) continue;
       if (!mj::install(fn[k], fresh->fn[k], &err)) {
         for (auto& f : fresh->fn) mj::release(f);
@@ -292,7 +343,8 @@ const ExecMem* Code::current() const noexcept {
   }
 }
 
-Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
+Compiled compile(const Module& m,
+                 const uint32_t want[STANLI_JIT_FUNCTION_ENTRY_COUNT],
                  const std::vector<AdjRange>* jacobian) {
   Compiled c;
   const auto t0 = std::chrono::steady_clock::now();
@@ -379,7 +431,7 @@ Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
     const bool wasm = target.isa == mj::Isa::Wasm;
     std::vector<mj::Function> wasm_fns;
     std::vector<int> wasm_entries;
-    for (int e = 0; e < STANLI_SLR1_ENTRY_COUNT; ++e) {
+    for (int e = 0; e < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++e) {
       if (want[e] == kNone) continue;
       const auto tb = std::chrono::steady_clock::now();
       Emitter em(m, want[e], *code, c.stats, skip, fo, target);
@@ -444,7 +496,7 @@ Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
       wopts.passes = copts.passes;
       mj::WasmModule mod;
       std::string err;
-      if (!mj::compile_wasm(funcs, wopts, mod, &err)) {
+      if (!wasm_compile(funcs, wopts, mod, &err)) {
         c.error = "microjit: " + err;
         return c;
       }
@@ -472,8 +524,8 @@ Compiled compile(const Module& m, const uint32_t want[STANLI_SLR1_ENTRY_COUNT],
 }
 
 EntryFn entry_fn(const Code& code, const ExecMem& e, int entry) noexcept {
-  if (entry < 0 || entry >= STANLI_SLR1_ENTRY_COUNT || !code.has[entry] ||
-      !e.fn[entry].mem)
+  if (entry < 0 || entry >= STANLI_JIT_FUNCTION_ENTRY_COUNT ||
+      !code.has[entry] || !e.fn[entry].mem)
     return nullptr;
   return mj::entry_as<EntryFn>(e.fn[entry]);
 }
@@ -526,8 +578,8 @@ Emitter::Emitter(const Module& m, uint32_t fn_idx, Code& code, Stats& st,
   fn_consts_ = collect_fn_consts(m, fn_);
   // A scalar Const that fill_once_ops marks (skip 1) is the only writer of
   // its slot, and the runner fills that slot once, so every function may
-  // read it as its pool element, as Cranelift's SlotFacts::consts does. A
-  // callback's backward then sees the forward's constant indices.
+  // read it as its pool element. A callback's backward then sees the
+  // forward's constant indices.
   for (uint32_t oi = 0; oi < (uint32_t)skip_.size(); ++oi) {
     if (skip_[oi] != 1) continue;
     const Op op = m.op(OpId{oi});
@@ -1430,6 +1482,44 @@ bool Emitter::sequential_ok(const ValueId* src, const ValueId* dst,
   return true;
 }
 
+// Copies src to dst as one parallel assignment, such as a loop that yields
+// its carried values in another order. It reads every source before it
+// writes any destination, so it handles only values short enough to hold
+// in registers; it returns false for longer ones.
+bool Emitter::copy_values_parallel(const ValueId* src, const ValueId* dst,
+                                   size_t n) {
+  if (sequential_ok(src, dst, n)) {
+    copy_values(src, dst, n);
+    return true;
+  }
+  for (size_t k = 0; k < n; ++k)
+    if (L(dst[k]) > kMaxUnroll) return false;
+  struct Lane {
+    Value v, i;
+    bool exact = false;
+  };
+  std::vector<std::vector<Lane>> got(n);
+  for (size_t k = 0; k < n; ++k) {
+    const int64_t len = L(dst[k]);
+    got[k].resize((size_t)len);
+    for (int64_t j = 0; j < len; ++j) {
+      Lane& g = got[k][(size_t)j];
+      const auto it = env_.find(voff(src[k]) + j);
+      if (it != env_.end()) {
+        g.i = it->second.i;
+        g.exact = it->second.iexact;
+      }
+      g.v = get(src[k], j);
+    }
+  }
+  for (size_t k = 0; k < n; ++k)
+    for (int64_t j = 0; j < L(dst[k]); ++j) {
+      const Lane& g = got[k][(size_t)j];
+      put(dst[k], j, g.v, g.i, g.exact);
+    }
+  return true;
+}
+
 // An If whose one arm fails and whose other arm is empty: a test and a
 // branch to a cold block, which stores what memory needs, runs the arm
 // (which raises the error) and fails.
@@ -1589,6 +1679,7 @@ bool Emitter::lower_while(const Op& op, int depth) {
   const std::vector<int64_t> ints = int_keys(before.args.data(), nb);
   const mj::Block head = loop_head(keys, {Type::I64}, {ci(0)}, ints);
   const Value n = b().param(head, 0);
+  const Env at_head = env_;
   OpId y;
   emit_region(op.region_id(0), &y, depth + 1);
   if (!err_.empty()) return true;
@@ -1604,12 +1695,15 @@ bool Emitter::lower_while(const Op& op, int depth) {
   if (y.v != ya.v) return fail("while without a yield"), true;
   if (nb > 0) copy_values(ya_vals, before.args.data(), nb);
   {
-    // What the body defines and memory needs is stored on the back edge.
+    // What either region defines and memory needs is stored on the back
+    // edge: the next trip starts from the head, which holds only what it
+    // held on entry. (A push in the condition region leaves the tape top
+    // here.)
     std::unordered_set<int64_t> kk(keys.begin(), keys.end());
     for (auto& kv : env_)
       if (!kk.count(kv.first) && kv.second.dirty && needed(kv.second)) {
-        const auto h = at_cond.find(kv.first);
-        if (h == at_cond.end() || !(h->second.v == kv.second.v))
+        const auto h = at_head.find(kv.first);
+        if (h == at_head.end() || !(h->second.v == kv.second.v))
           store_key(kv.first, kv.second.v);
       }
   }
@@ -1680,9 +1774,8 @@ void Emitter::plain_loop(const Op& op, int depth, Value from, Value end) {
   if (n_carried > 0) {
     if (!y.valid()) return (void)fail("for without yield");
     const ValueId* ys = &m_.operands[m_.op(y).first_in];
-    if (!sequential_ok(ys, carried, n_carried))
+    if (!copy_values_parallel(ys, carried, n_carried))
       return (void)fail("parallel yield");
-    copy_values(ys, carried, n_carried);
   }
   {
     std::unordered_set<int64_t> kk(keys.begin(), keys.end());
@@ -1761,9 +1854,8 @@ void Emitter::unrolled_trips(const Op& op, int depth, int64_t first,
     if (n_carried > 0) {
       if (!y.valid()) return (void)fail("for without yield");
       const ValueId* ys = &m_.operands[m_.op(y).first_in];
-      if (!sequential_ok(ys, carried, n_carried))
+      if (!copy_values_parallel(ys, carried, n_carried))
         return (void)fail("parallel yield");
-      copy_values(ys, carried, n_carried);
     }
   }
 }
@@ -2008,3 +2100,5 @@ void Emitter::emit_op(OpId oi, const Op& op, int depth) {
 }  // namespace cppjit
 }  // namespace ir
 }  // namespace stanli
+
+#endif  // STANLI_CPPJIT_FRONTEND

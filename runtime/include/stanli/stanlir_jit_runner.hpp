@@ -1,28 +1,26 @@
-// Native code for a StanLIR module through the Cranelift crate
-// (rust/stanli_jit), with the interpreter as the fallback.
+// Native code for a StanLIR module through the JIT (jit_microjit.hpp, over
+// libs/microjit), with the interpreter as the fallback.
 //
-// JitRunner::compile serializes a post-AD module (serialize_slr1), compiles
-// the requested functions into one stanli_jit_code and installs it in
-// executable memory. The result always exists: when the policy, the build,
-// the process or the module rules native code out, it records why and
-// JitRunner::run calls interpret() instead. Generated code returns the
-// interpreter's status (0, or 1 with IrFrame::exception set), so a caller
-// treats both paths alike.
+// JitRunner::compile compiles the requested functions of a post-AD module
+// and installs the code in executable memory. The result always exists:
+// when the policy, the build, the process or the module rules native code
+// out, it records why and JitRunner::run calls interpret() instead.
+// Generated code returns the interpreter's status (0, or 1 with
+// IrFrame::exception set), so a caller treats both paths alike.
 //
-// This header does not depend on the crate. Builds without STANLI_HAS_JIT
-// compile the same interface, and every module falls back to the
-// interpreter with the reason "not_built".
+// Builds without the JIT (STANLI_ENABLE_JIT=OFF, which defines no
+// STANLI_HAS_JIT) compile the same interface, and every module falls back
+// to the interpreter with the reason "not_built".
 //
 // Thread safety. An installed module is immutable: any number of threads
 // may run one JitRunner at once, each with its own IrFrame. After fork() the
-// child's first run installs the kept code again (the crate refuses a
-// mapping from before the fork); if that fails, the runner uses the
-// interpreter from then on.
+// child's first run installs the code again (a mapping from before the fork
+// is never run); if that fails, the run uses the interpreter.
 //
-// Before running generated code, a frame needs JitRunner::bind_sites: SLR1
-// carries no kernel udata, so the runtime stores each site's idata and udata
-// in IrFrame::ctxs once. The interpreter overwrites the same fields per call,
-// so a frame prepared this way serves both.
+// Before running generated code, a frame needs JitRunner::bind_sites: the
+// runtime stores each site's idata and udata in IrFrame::ctxs once. The
+// interpreter overwrites the same fields per call, so a frame prepared this
+// way serves both.
 #ifndef STANLI_STANLIR_JIT_RUNNER_HPP
 #define STANLI_STANLIR_JIT_RUNNER_HPP
 
@@ -46,7 +44,7 @@ enum class JitMode : uint8_t {
 // runners keep interpreting, and each runner takes the code at the start of
 // a later evaluation. Inline: the thread that reached the count compiles it
 // before that run, so the run count alone decides which runs are native.
-// Both give the same bits (rust/stanli_jit/README.md). JitMode::Force,
+// Both give the same bits (jit_microjit.hpp). JitMode::Force,
 // solver callbacks and builds without background compiles
 // (WebAssembly, no JIT) always compile inline.
 enum class JitCompile : uint8_t { Background, Inline };
@@ -90,22 +88,19 @@ struct JitPolicy {
   // on with `stats`.
   bool count_runs = false;
   JitCompile compile = JitCompile::Background;
-  // Compile with the C++ JIT (jit_cpp.hpp) instead of the Cranelift crate,
-  // in builds with -DSTANLI_CPP_JIT=ON. Set by STANLI_CPP_JIT=1.
-  bool cpp_jit = false;
 
   // Applies the environment, in every build: STANLI_DISABLE_JIT turns the
   // JIT off, STANLI_JIT_FORCE compiles every module, STANLI_JIT_SYNC
   // compiles inline and STANLI_JIT_STATS prints statistics. Each is on when
   // set to 1, true, yes or on. They
   // change speed, not results (but see "Known differences" in
-  // rust/stanli_jit/README.md), so they are not developer switches. Call it
+  // jit_microjit.hpp), so they are not developer switches. Call it
   // when preparing a model or binding an executor, never per evaluation.
   void apply_env();
 };
 
 // The functions to compile, by STANLI_JIT_ENTRY_* slot. A slot holds any
-// function: the crate ignores the role, so a third function (a primal
+// function: the JIT ignores the role, so a third function (a primal
 // forward without a tape, say) can use the write_array slot.
 struct JitEntries {
   uint32_t fwd = kNone;
@@ -147,17 +142,14 @@ inline constexpr uint64_t kJitEagerWork = 500;
 // and JitMode::Off give 1 (Off then records why it interprets).
 uint32_t jit_compile_after(const WorkEstimate& w, const JitPolicy& policy);
 
-// True when the runtime was built with a JIT: the crate (STANLI_HAS_JIT),
-// the C++ JIT (STANLI_HAS_CPP_JIT) or the wasm backend.
+// True when the runtime was built with a JIT: the native one
+// (STANLI_HAS_JIT) or the WebAssembly backend.
 bool jit_compiled_in() noexcept;
-// True when the runtime was built with the native C++ JIT (STANLI_HAS_CPP_JIT).
-bool cpp_jit_compiled_in() noexcept;
-// True when it was, and this process can map executable memory.
+// True when it was, and this process can map executable memory (natively)
+// or compile a WebAssembly module (in the browser).
 bool jit_available() noexcept;
 // A value that differs between this process and any process forked from
-// it (the crate's fork epoch, and the pid where that is not tracked; the
-// C++ JIT's fork epoch in a build with only that JIT). Constant in a build
-// without a native JIT.
+// it (the JIT's fork epoch). Constant in a build without a native JIT.
 uint64_t jit_process_token() noexcept;
 // Registers the STANLI_JIT_STATS summary that prints at exit, if it is not
 // registered yet.
@@ -194,7 +186,9 @@ class JitRunner {
   // Function `fn` of `m`, the module that was compiled: 0, or 1 with
   // frame.exception set. Native code when there is an entry for `fn`, the
   // interpreter otherwise. Sets frame.module to `m` when it is null. Never
-  // throws.
+  // throws. frame.vals must hold the values that InterpRunner fills once
+  // when it binds `m` (the Consts and data Args of fill_once_ops): native
+  // code reads those slots and does not write them.
   int32_t run(const Module& m, uint32_t fn, IrFrame& frame) const noexcept;
 
   // Stores each site's idata and udata in its context in frame.ctxs, and in

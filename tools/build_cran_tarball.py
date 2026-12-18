@@ -2,15 +2,18 @@
 """Assemble the self-contained CRAN source package of stanli.
 
 The R package in r/ loads a separately downloaded runtime. The CRAN package
-instead compiles the runtime into stanli.so from source, without the JIT and
-without the embedded stanc3 (R compiles models with inst/js/stanc.js). This
-script stages that package and builds its tarball:
+instead compiles the runtime into stanli.so from source, without the
+embedded stanc3 (R compiles models with inst/js/stanc.js). It includes the
+native JIT, which runs on ARM64 and x86-64; on other CPUs the interpreter
+runs every model. This script stages that package and builds its tarball:
 
   * r/ as tracked in git, with a DESCRIPTION that links to BH, RcppParallel
     and StanHeaders;
   * src/runtime/: the runtime sources that CMakeLists.txt compiles into
     libstanli (STANLI_IR_SOURCES, STANLI_RUNTIME_SOURCES and stanli_shared's
     own sources), less the excluded ones below, and the headers they include;
+  * src/microjit/: the JIT's code generator, from libs/microjit: the sources
+    that its CMakeLists.txt compiles and all of its headers;
   * src/include/: only the pinned Stan Math, Stan, Eigen and RapidJSON
     headers that those sources include, found by running the compiler with
     -MM on every source, plus Eigen's headers for every CPU's SIMD
@@ -77,23 +80,20 @@ SUPPRESSING_PRAGMA = re.compile(
 # warns about longer ones.
 PATH_LIMIT = 100
 
-# Runtime sources that the shared library compiles but the CRAN package does
-# not, with the reason. Every runtime/**/*.cpp and *.c is either compiled or
-# listed here; --check enforces that.
+# Sources that the shared library compiles but the CRAN package does not,
+# with the reason. Every runtime/**/*.cpp and *.c and every
+# libs/microjit/src/*.cpp is either compiled or listed here; --check
+# enforces that.
 EXCLUDED_SOURCES = {
     "runtime/src/stanc_embed_c.cpp":
         "the embedded stanc3 compiler; R compiles models with inst/js/stanc.js",
-    "runtime/src/jit_microjit.cpp":
-        "the C++ JIT (STANLI_CPP_JIT, Emscripten); CRAN builds are VM-only",
-    "runtime/src/jit_microjit_ops.cpp":
-        "the C++ JIT (STANLI_CPP_JIT, Emscripten); CRAN builds are VM-only",
-    "runtime/src/jit_microjit_vec.cpp":
-        "the C++ JIT (STANLI_CPP_JIT, Emscripten); CRAN builds are VM-only",
-    "runtime/src/jit_microjit_block.cpp":
-        "the C++ JIT (STANLI_CPP_JIT, Emscripten); CRAN builds are VM-only",
-    "runtime/src/jit_helpers.cpp":
-        "the C++ JIT (STANLI_CPP_JIT, Emscripten); CRAN builds are VM-only",
+    "libs/microjit/src/emit_wasm.cpp":
+        "the WebAssembly back end, which only an Emscripten build calls",
+    "libs/microjit/src/interp.cpp":
+        "microjit's reference interpreter, which only its tests call",
 }
+# The headers of those sources, which no staged file includes.
+EXCLUDED_HEADERS = {"libs/microjit/include/microjit/interp.hpp"}
 
 # Includes in staged files that name a header the package does not stage.
 # The trace cannot see these because the preprocessor skips them; each is
@@ -127,13 +127,22 @@ KNOWN_UNSTAGED_SUFFIXES = ("_BLAS.h", "_LAPACKE.h")
 # Eigen's SIMD code for each CPU is in Eigen/src/Core/arch/<CPU>/, and the
 # compiler flags pick which directory Eigen includes, so the trace finds only
 # the one for the machine that builds the tarball. The package stages these
-# directories whole: x86 up to AVX512 and arm64 with NEON or SVE, as -march
-# may select. Other CPUs build Eigen without SIMD (configure defines
-# EIGEN_DONT_VECTORIZE there), and the GPU directories and the generic clang
-# vectors are opt-in, so --check accepts includes of the rest.
-EIGEN_ARCH_STAGED = ["AVX", "AVX512", "Default", "NEON", "SSE", "SVE"]
+# directories whole: x86 up to AVX512 and arm64 with NEON, as -march may
+# select. Other CPUs build Eigen without SIMD (configure defines
+# EIGEN_DONT_VECTORIZE there). Eigen uses SVE only when EIGEN_ARM64_USE_SVE
+# is defined, which the package never does, and the GPU directories and the
+# generic clang vectors are also opt-in, so --check accepts includes of the
+# rest.
+EIGEN_ARCH_STAGED = ["AVX", "AVX512", "Default", "NEON", "SSE"]
 EIGEN_ARCH_UNSTAGED = ["AltiVec", "clang", "GPU", "HIP", "HVX", "LSX", "MSA",
-                       "RVV10", "SYCL", "ZVector"]
+                       "RVV10", "SVE", "SYCL", "ZVector"]
+
+# r/src/stanli_capi.h is a copy of the runtime's C API header, and
+# tools/check_r_capi_copy.sh keeps the two the same. The package stages the
+# runtime's copy as a header that includes r/src's, so the tarball holds the
+# text once.
+CAPI_HEADER = "runtime/include/stanli/capi.h"
+CAPI_COPY = "stanli_capi.h"
 
 LINKING_TO = ["BH", "RcppParallel", "StanHeaders"]
 # Minimum versions. RcppParallel 6.2.0 is the first release that ships oneTBB
@@ -163,9 +172,25 @@ DEFINES = [
     # r/src/bridge.c calls the runtime compiled into the package when no
     # runtime file is found, instead of only loading one with dlopen.
     "-DSTANLI_BUILTIN_RUNTIME",
+    # The native JIT, on the hosts whose executable memory microjit can map
+    # (ARM64 and x86-64; see runtime/include/stanli/stanli_jit.h). The
+    # header decides, so the Makevars files need no branch for it. Other
+    # hosts run every model on the interpreter.
+    "-DSTANLI_JIT_IF_SUPPORTED",
 ]
+# The include trace also defines what configure adds at install time when
+# the compiler takes -ffp-contract=off, without which stanli_jit.h may leave
+# the JIT off on the machine that stages the package, and the trace would
+# then miss the JIT's headers.
+TRACE_DEFINES = DEFINES + ["-DSTANLI_FP_CONTRACT_OFF"]
 # Include directories inside the staged src/, in search order.
-STAGED_INCLUDES = ["include", "runtime/include", "runtime/ext", "sundials"]
+STAGED_INCLUDES = ["include", "runtime/include", "runtime/ext", "sundials",
+                   "microjit/include"]
+
+# The JIT's code generator, a library of its own in the repository. The
+# package compiles the sources that libs/microjit/CMakeLists.txt lists, and
+# stages them, its private headers and its public headers under src/microjit/.
+MICROJIT = "libs/microjit"
 
 DESCRIPTION_PROVENANCE = "inst/js/stanc.js.src"
 
@@ -174,13 +199,13 @@ DESCRIPTION_PROVENANCE = "inst/js/stanc.js.src"
 # Whitespace is compared after collapsing runs to one space.
 DESCRIPTION_REWRITES = [
     ("Sampling starts at once on a bytecode virtual machine; a just-in-time "
-     "compiler built on 'Cranelift' turns the model into native machine code "
-     "in the background, and chains switch to it mid-run with identical "
-     "finite results.",
-     "Sampling runs on a bytecode virtual machine that is compiled into the "
-     "package. The optional native runtime, which stanli_install() downloads, "
-     "adds a just-in-time compiler built on 'Cranelift' that turns the model "
-     "into native machine code in the background."),
+     "compiler turns the model into native machine code in the background, "
+     "and chains switch to it mid-run with identical finite results.",
+     "Sampling starts at once on a bytecode virtual machine, and both it and "
+     "a just-in-time compiler are compiled into the package. On ARM64 and "
+     "x86-64 the compiler turns the model into native machine code in the "
+     "background, and chains switch to it mid-run with identical finite "
+     "results; on other CPUs the virtual machine runs every model."),
     ("The runtime library is downloaded on first use rather than bundled; see "
      "stanli_install().",
      "Nothing is downloaded unless the user asks; see stanli_runtime_info()."),
@@ -276,6 +301,22 @@ def runtime_sources(cmake: str) -> tuple[list[str], list[str]]:
     return keep(cxx), keep(c)
 
 
+def microjit_sources(cmake: str) -> list[str]:
+    """The sources of the microjit library, from libs/microjit's
+    CMakeLists.txt, as repository paths. Sources in EXCLUDED_SOURCES are
+    left out."""
+    match = re.search(r"add_library\(microjit\s+STATIC\s+([^)]*)\)", cmake)
+    if not match:
+        raise PackagingError(f"{MICROJIT}/CMakeLists.txt has no "
+                             "add_library(microjit STATIC ...)")
+    out = []
+    for token in _tokens(match.group(1)):
+        path = f"{MICROJIT}/{token}"
+        if path not in EXCLUDED_SOURCES and path not in out:
+            out.append(path)
+    return out
+
+
 def bundled_sources(repo: pathlib.Path, compiled: list[str]) -> list[str]:
     """The .cpp files that the compiled unity bundles #include.
 
@@ -295,10 +336,12 @@ def bundled_sources(repo: pathlib.Path, compiled: list[str]) -> list[str]:
 
 
 def unaccounted_sources(repo: pathlib.Path, compiled: list[str]) -> list[str]:
-    """Runtime .cpp and .c files that are neither compiled nor excluded."""
+    """Runtime and microjit .cpp and .c files that are neither compiled nor
+    excluded. The microjit tests are not part of the library."""
     on_disk = sorted(
         p.relative_to(repo).as_posix()
-        for pattern in ("runtime/**/*.cpp", "runtime/**/*.c")
+        for pattern in ("runtime/**/*.cpp", "runtime/**/*.c",
+                        f"{MICROJIT}/src/**/*.cpp", f"{MICROJIT}/src/**/*.c")
         for p in repo.glob(pattern))
     known = (set(compiled) | set(bundled_sources(repo, compiled)) |
              set(EXCLUDED_SOURCES))
@@ -367,6 +410,7 @@ def stage_map(repo: pathlib.Path) -> list[tuple[pathlib.Path, str]]:
         (rapidjson / "rapidjson", "include/rapidjson"),
         (sundials / "src/nvector", "sundials/nvector"),
         (repo / "runtime", "runtime"),
+        (repo / MICROJIT, "microjit"),
     ]]
 
 
@@ -393,6 +437,7 @@ def repo_include_flags(repo: pathlib.Path) -> list[str]:
         "-I" + str(repo / "runtime/include"),
         "-I" + str(repo / "runtime/ext"),
         "-I" + str(pinned_dir(repo, "deps/math/lib/sundials_*") / "src"),
+        "-I" + str(repo / MICROJIT / "include"),
     ]
 
 
@@ -436,7 +481,7 @@ def trace(sources: list[str], cwd: pathlib.Path, include_flags: list[str],
     def one(source: str) -> tuple[str, list[str]]:
         compiler = toolchain.cc if source.endswith(".c") else toolchain.cxx
         cmd = compiler + include_flags + toolchain.include_flags() + \
-            DEFINES + ["-MM", source]
+            TRACE_DEFINES + ["-MM", source]
         proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
         if proc.returncode != 0:
             raise PackagingError(f"-MM failed for {source}:\n{proc.stderr}")
@@ -608,7 +653,15 @@ def fill(template: str, values: dict[str, str]) -> str:
     return template
 
 
+def capi_forwarder() -> str:
+    """The staged runtime/include/stanli/capi.h: it includes src/'s copy."""
+    up = "../" * CAPI_HEADER.count("/")
+    return (f"/* The runtime's C API. The package holds it once, in "
+            f"src/{CAPI_COPY}. */\n#include \"{up}{CAPI_COPY}\"\n")
+
+
 def objects_value(cxx: list[str], c: list[str]) -> str:
+    """The OBJECTS of the Makevars files; cxx and c are paths under src/."""
     objects = ["bridge.o", "init.o"] + [
         re.sub(r"\.(cpp|c)$", ".o", s) for s in cxx + c]
     return " \\\n  ".join(objects)
@@ -618,11 +671,13 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
           jobs: int) -> dict:
     cmake = (repo / "CMakeLists.txt").read_text()
     cxx, c = runtime_sources(cmake)
-    missing = [s for s in cxx + c if not (repo / s).is_file()]
+    microjit = microjit_sources((repo / MICROJIT / "CMakeLists.txt").read_text())
+    missing = [s for s in cxx + c + microjit if not (repo / s).is_file()]
     if missing:
         raise PackagingError(f"CMakeLists.txt names missing sources: {missing}")
 
     mapping = stage_map(repo)
+    cxx += microjit
     deps = trace(cxx + c, repo, repo_include_flags(repo), toolchain, jobs)
     staged: dict[str, pathlib.Path] = {}
     for source, paths in deps.items():
@@ -635,6 +690,13 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
                     f"{source} includes {dep}, which is neither in a staged "
                     "directory nor in an R package it links to")
             staged[dest] = pathlib.Path(dep)
+    # All of microjit's headers, whichever the trace on this host reached.
+    for pattern in ("src/*.hpp", "include/microjit/*.hpp"):
+        for path in sorted((repo / MICROJIT).glob(pattern)):
+            if f"{MICROJIT}/{path.relative_to(repo / MICROJIT).as_posix()}" \
+                    in EXCLUDED_HEADERS:
+                continue
+            staged[staged_path(path.resolve(), mapping)] = path.resolve()
     arch = pinned_dir(repo, "deps/math/lib/eigen_*") / "Eigen/src/Core/arch"
     for cpu in EIGEN_ARCH_STAGED:
         for path in sorted((arch / cpu).rglob("*")):
@@ -655,9 +717,16 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
     if configure is None:
         raise PackagingError("r/configure is missing")
 
+    if (pkg / "src" / CAPI_COPY).read_bytes() != \
+            (repo / CAPI_HEADER).read_bytes():
+        raise PackagingError(f"r/src/{CAPI_COPY} differs from {CAPI_HEADER}; "
+                             "run tools/check_r_capi_copy.sh")
     for dest, src in sorted(staged.items()):
         out = pkg / "src" / dest
         out.parent.mkdir(parents=True, exist_ok=True)
+        if dest == CAPI_HEADER:
+            out.write_text(capi_forwarder())
+            continue
         shutil.copy2(src, out)
         text = out.read_text(errors="surrogateescape")
         if SUPPRESSING_PRAGMA.search(text):
@@ -667,7 +736,9 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
     values = {
         "STANLI_CPPFLAGS": " ".join(f"-I{d}" for d in STAGED_INCLUDES) +
         " \\\n  " + " ".join(DEFINES),
-        "STANLI_OBJECTS": objects_value(cxx, c),
+        "STANLI_OBJECTS": objects_value(
+            [staged_path((repo / s).resolve(), mapping) for s in cxx],
+            [staged_path((repo / s).resolve(), mapping) for s in c]),
     }
     (pkg / "src/Makevars.in").write_text(
         fill((CRAN_TEMPLATES / "Makevars.in").read_text(), values))
@@ -719,6 +790,8 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
         "rapidjson_headers": sum(1 for d in staged
                                  if d.startswith("include/rapidjson/")),
         "runtime_files": sum(1 for d in staged if d.startswith("runtime/")),
+        "microjit_files": sum(1 for d in staged
+                              if d.startswith("microjit/")),
         "unaccounted": unaccounted_sources(repo, cxx + c),
     }
 
@@ -772,7 +845,7 @@ def unstaged_includes(src: pathlib.Path) -> dict[str, list[str]]:
                 path.read_text(errors="replace")):
             if kind == "<" and not name.startswith(
                     ("stan/", "stanli/", "rapidjson/", "Eigen/",
-                     "unsupported/Eigen/")):
+                     "unsupported/Eigen/", "microjit/")):
                 continue
             if any(f"src/Core/arch/{cpu}/" in name
                    for cpu in EIGEN_ARCH_UNSTAGED):
@@ -912,7 +985,7 @@ def build(out: pathlib.Path, jobs: int) -> tuple[pathlib.Path, dict]:
     stats = stage(REPO, pkg, toolchain, jobs)
     if stats["unaccounted"]:
         raise PackagingError(
-            "runtime sources neither compiled nor excluded: " +
+            "sources neither compiled nor excluded: " +
             ", ".join(stats["unaccounted"]) +
             "; add them to CMakeLists.txt or to EXCLUDED_SOURCES")
     subprocess.run(["R", "CMD", "build", "--no-build-vignettes", "stanli"],

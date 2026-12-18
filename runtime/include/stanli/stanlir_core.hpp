@@ -1,5 +1,5 @@
 // Lowering from High/PostAD StanLIR to the minimal StanLIR-Core backend
-// dialect executed by both the interpreter and the Cranelift JIT.
+// dialect executed by both the interpreter and the JIT.
 #ifndef STANLI_STANLIR_CORE_HPP
 #define STANLI_STANLIR_CORE_HPP
 

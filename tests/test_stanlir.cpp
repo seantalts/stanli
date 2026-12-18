@@ -1,6 +1,6 @@
-// StanLIR: structural reverse AD, the interpreter, cleanup passes and the
-// SLR1 header. Each case checks gradients against an exact reference (a
-// hand-differentiated recurrence or a closed form) and against central
+// StanLIR: structural reverse AD, the interpreter, cleanup passes, the JIT
+// and the frame offsets. Each case checks gradients against an exact reference
+// (a hand-differentiated recurrence or a closed form) and against central
 // finite differences of the plain log density.
 #include "env_helpers.hpp"
 #include "expect.hpp"
@@ -68,6 +68,22 @@ std::unique_ptr<Model> make(const std::function<void(Builder&)>& body,
 
 std::unique_ptr<InterpRunner> runner(const Model& M) {
   return std::make_unique<InterpRunner>(M.m, M.ad, M.lp, M.wa);
+}
+
+// Writes each Const's value into its slot, as InterpRunner does when it
+// binds a module. Generated code reads those slots and leaves them to the
+// runner, so a test that runs a JitRunner on a frame of its own fills them.
+void fill_consts(const Module& m, std::vector<double>& vals) {
+  for (uint32_t oi = 0; oi < (uint32_t)m.num_ops(); ++oi) {
+    const Op op = m.op(OpId{oi});
+    if (op.kind != OpKind::Const || op.n_out < 1) continue;
+    const ValueId y = m.out(op, 0);
+    const int64_t off = m.val_offset[y.v], len = m.types[y.v].size();
+    if (len < 1 || off + len > (int64_t)vals.size() ||
+        (int64_t)op.aux + len > (int64_t)m.pool.size())
+      continue;
+    std::copy_n(m.pool.data() + op.aux, len, vals.data() + off);
+  }
 }
 
 std::vector<double> gradient(InterpRunner& r, const std::vector<double>& x,
@@ -2049,21 +2065,15 @@ void test_density_pullback_inline() {
               (double)(count_call(M->m, body, KernelCall::BackwardPop) +
                        count_call(M->m, body, KernelCall::BackwardRead)),
               0.0);
-    // 0: the interpreter; 1: Cranelift; 2: the C++ JIT, which must run
-    // each pullback natively.
-    for (int engine : {0, 1, 2}) {
-      const bool native = engine > 0;
+    // The interpreter, then the JIT, which must run each pullback natively.
+    for (const bool native : {false, true}) {
       if (native && !jit_available()) continue;
-      if (engine == 2 && !cpp_jit_compiled_in()) continue;
-      const std::string t = tag + (engine == 2 ? " cpp_jit"
-                                   : native    ? " jit"
-                                               : " interp");
+      const std::string t = tag + (native ? " jit" : " interp");
       auto r = runner(*M);
       if (native) {
         JitPolicy policy;
         policy.mode = JitMode::Force;
-        policy.cpp_jit = engine == 2;
-        policy.stats = engine == 2;
+        policy.stats = true;
         std::string diag;
         set_diagnostic_sink(
             [&](const char* text, std::size_t len) { diag.append(text, len); });
@@ -2076,10 +2086,9 @@ void test_density_pullback_inline() {
         auto code = JitRunner::compile(M->m, e, policy, "density_pullback");
         expect_true(t + " compiles", code && code->compiled());
         if (!code || !code->compiled()) continue;
-        if (engine == 2)
-          expect_true(t + " runs the pullbacks natively (" + diag + ")",
-                      diag.find("cppjit") != std::string::npos &&
-                          diag.find("CallKernel") == std::string::npos);
+        expect_true(t + " runs the pullbacks natively (" + diag + ")",
+                    diag.find("cppjit") != std::string::npos &&
+                        diag.find("CallKernel") == std::string::npos);
         r->set_jit(code);
       }
       double lp = 0;
@@ -2149,12 +2158,10 @@ void test_density_pullback_long() {
       const std::vector<double> g_interp = gradient(*r, x, &lp_interp);
       check_fd("density pullback " + tag, *r, x);
       if (!jit_available()) continue;
-      for (const bool cpp : {false, true}) {
-        if (cpp && !cpp_jit_compiled_in()) continue;
-        const std::string t = tag + (cpp ? " cpp_jit" : " jit");
+      {
+        const std::string t = tag + " jit";
         JitPolicy policy;
         policy.mode = JitMode::Force;
-        policy.cpp_jit = cpp;
         JitEntries e;
         e.fwd = M->ad.fwd_fn;
         e.bwd = M->ad.bwd_fn;
@@ -2281,14 +2288,9 @@ void test_filled_values() {
 }
 
 // ---------------------------------------------------------------------------
-// 12. Cleanup passes and the SLR1 header.
+// 12. Cleanup passes and the frame offsets.
 
-uint32_t read_u32(const std::vector<uint8_t>& b, size_t at) {
-  return (uint32_t)b[at] | (uint32_t)b[at + 1] << 8 |
-         (uint32_t)b[at + 2] << 16 | (uint32_t)b[at + 3] << 24;
-}
-
-void test_cleanup_and_slr1() {
+void test_cleanup_and_frame_offsets() {
   Module m;
   Builder b(m);
   const uint32_t fn = b.begin_function(FunctionRole::LogProb);
@@ -2329,47 +2331,7 @@ void test_cleanup_and_slr1() {
   expect_eq("cleanup gradient", g[0], 0.5);
   expect_true("printed", printed == "theta = 2\n");
 
-  const std::vector<uint8_t> slr = serialize_slr1(m, ad.fwd_fn, ad.bwd_fn);
-  expect_true("SLR1 magic", read_u32(slr, 0) == STANLI_SLR1_MAGIC &&
-                                std::memcmp(slr.data(), "SLR1", 4) == 0);
-  expect_true("SLR1 version", read_u32(slr, 4) == STANLI_SLR1_VERSION);
-  expect_true("SLR1 abi", read_u32(slr, 8) == STANLI_JIT_ABI_VERSION);
-  expect_true("SLR1 entries", read_u32(slr, 12) == STANLI_SLR1_ENTRY_COUNT &&
-                                  read_u32(slr, 16) == ad.fwd_fn &&
-                                  read_u32(slr, 20) == ad.bwd_fn &&
-                                  read_u32(slr, 24) == kNone &&
-                                  read_u32(slr, 28) == kNone);
   const stanli_jit_frame_offsets off = make_frame_offsets();
-  const uint32_t n_words = read_u32(slr, 32);
-  expect_true("SLR1 offsets size",
-              n_words * 4 == sizeof(stanli_jit_frame_offsets));
-  uint32_t words[sizeof(off) / 4];
-  std::memcpy(words, &off, sizeof off);
-  bool same = true;
-  for (uint32_t k = 0; k < n_words && k < sizeof(off) / 4; ++k)
-    same &= read_u32(slr, 36 + 4 * k) == words[k];
-  expect_true("SLR1 offsets round-trip", same);
-  expect_true("SLR1 type count",
-              read_u32(slr, 36 + 4 * n_words) == m.types.size());
-  expect_true("SLR1 deterministic",
-              serialize_slr1(m, ad.fwd_fn, ad.bwd_fn) == slr);
-  // SLR1 v3 adds the Jacobian request and its zero ranges; v4 then ends
-  // with each function's compensation cells.
-  size_t comp_bytes = 0;
-  for (const Function& f : m.functions)
-    comp_bytes += 4 + 4 * f.comp_cell.size();
-  const size_t n = slr.size() - comp_bytes;
-  expect_true("SLR1 no Jacobian request",
-              n > 5 && slr[n - 5] == 0 && read_u32(slr, n - 4) == 0);
-  const std::vector<AdjRange> zero{{0, 3}, {5, 6}};
-  const std::vector<uint8_t> jac =
-      serialize_slr1(m, ad.fwd_fn, ad.bwd_fn, kNone, kNone, &zero);
-  expect_true("SLR1 Jacobian request",
-              jac.size() == slr.size() + 32 &&
-                  std::equal(slr.begin(), slr.begin() + (n - 5), jac.begin()) &&
-                  jac[n - 5] == 1 && read_u32(jac, n - 4) == 2 &&
-                  read_u32(jac, n) == 0 && read_u32(jac, n + 8) == 3 &&
-                  read_u32(jac, n + 16) == 5 && read_u32(jac, n + 24) == 6);
   // The offsets address the real fields.
   IrFrame f;
   f.lp = 12.5;
@@ -2501,19 +2463,13 @@ void test_ordered_logistic_glm_location_scratch() {
     if (!c.x_active)
       std::fill(want_g.begin(), want_g.begin() + (ptrdiff_t)R * P, 0.0);
     std::vector<double> g_first;
-    // 0: the interpreter; 1: Cranelift; 2: the C++ JIT.
-    for (int engine : {0, 1, 2}) {
-      const bool native = engine > 0;
+    for (const bool native : {false, true}) {
       if (native && !jit_available()) continue;
-      if (engine == 2 && !cpp_jit_compiled_in()) continue;
-      const std::string t = tag + (engine == 2 ? " cpp_jit"
-                                   : native    ? " jit"
-                                               : " interp");
+      const std::string t = tag + (native ? " jit" : " interp");
       auto r = runner(*M);
       if (native) {
         JitPolicy policy;
         policy.mode = JitMode::Force;
-        policy.cpp_jit = engine == 2;
         JitEntries e;
         e.fwd = M->ad.fwd_fn;
         e.bwd = M->ad.bwd_fn;
@@ -3435,12 +3391,11 @@ void test_const_trip_loops() {
       g_i = grad(*r_i, M, pt, &lp_i);
     }
     if (!jit_available()) return unrolled;
-    for (const bool cpp : {false, true}) {
-      const std::string who = tag + (cpp ? " cpp_jit" : " jit");
+    {
+      const std::string who = tag + " jit";
       JitPolicy pol;
       pol.mode = JitMode::Force;
-      pol.cpp_jit = cpp;
-      pol.stats = cpp;
+      pol.stats = true;
       JitEntries e;
       if (M.ad.fwdbwd_fn != kNone) {
         e.fwd = M.ad.fwdbwd_fn;
@@ -3454,10 +3409,9 @@ void test_const_trip_loops() {
       auto code = JitRunner::compile(M.m, e, pol, who);
       set_diagnostic_sink(nullptr);
       const size_t at = diag.find("unrolled_loops=");
-      if (cpp && at != std::string::npos)
-        unrolled = std::atoi(diag.c_str() + at + 15);
+      if (at != std::string::npos) unrolled = std::atoi(diag.c_str() + at + 15);
       expect_true(who + " compiles", code && code->compiled());
-      if (!code || !code->compiled()) continue;
+      if (!code || !code->compiled()) return unrolled;
       expect_true(who + " runs native", code->runs_native(e.fwd));
       auto r_j = runner(M);
       r_j->set_jit(code);
@@ -3468,7 +3422,7 @@ void test_const_trip_loops() {
                                               "const trip reject"));
         expect_true(who + " lp at the reject",
                     same_bits(r_j->frame().lp, lp_i));
-        continue;
+        return unrolled;
       }
       const std::vector<double> g_j = grad(*r_j, M, pt, &lp_j);
       expect_true(who + " lp", same_bits(lp_j, lp_i));
@@ -3704,12 +3658,10 @@ void test_block_chunk_in_registers() {
       if (c.name == "cancel")
         expect_true(ct + " interp lp is finite", std::isfinite(lp_i));
       if (!jit_available()) continue;
-      for (const bool cpp : {false, true}) {
-        if (cpp && !cpp_jit_compiled_in()) continue;
-        const std::string who = ct + (cpp ? " cpp_jit" : " jit");
+      {
+        const std::string who = ct + " jit";
         JitPolicy pol;
         pol.mode = JitMode::Force;
-        pol.cpp_jit = cpp;
         JitEntries e;
         e.fwd = M->ad.fwdbwd_fn;
         auto code = JitRunner::compile(M->m, e, pol, who);
@@ -3760,17 +3712,15 @@ void test_block_chunk_invariant_target() {
   std::vector<double> g_i(N);
   const double lp_i = r_i->gradient(pt.data(), 1.0, g_i.data());
   if (!jit_available()) return;
-  for (const bool cpp : {false, true}) {
-    const std::string who =
-        std::string("chunk invariant target") + (cpp ? " cpp_jit" : " jit");
+  {
+    const std::string who = "chunk invariant target jit";
     JitPolicy pol;
     pol.mode = JitMode::Force;
-    pol.cpp_jit = cpp;
     JitEntries e;
     e.fwd = M->ad.fwdbwd_fn;
     auto code = JitRunner::compile(M->m, e, pol, who);
     expect_true(who + " compiles", code && code->compiled());
-    if (!code || !code->compiled()) continue;
+    if (!code || !code->compiled()) return;
     auto r_j = runner(*M);
     r_j->set_jit(code);
     std::vector<double> g_j(N);
@@ -3820,14 +3770,13 @@ void test_table_read_ranges() {
     double lp = 0;
     std::string error;
   };
-  const auto run = [&](const Model& M, int engine) {
+  const auto run = [&](const Model& M, bool jit) {
     Out o;
     try {
       auto r = runner(M);
-      if (engine > 0) {
+      if (jit) {
         JitPolicy policy;
         policy.mode = JitMode::Force;
-        policy.cpp_jit = engine == 2;
         JitEntries e;
         e.fwd = M.ad.fwd_fn;
         e.bwd = M.ad.bwd_fn;
@@ -3866,13 +3815,13 @@ void test_table_read_ranges() {
       const std::string tag = std::string("table reads ") +
                               (one_based ? "1-based " : "0-based ") +
                               (ok ? "in range" : "bad entry");
-      const Out want = run(*M, 0);
+      const Out want = run(*M, false);
       expect_true(tag + " interpreter " + (ok ? "runs" : "fails"),
                   want.error.empty() == ok);
       if (!jit_available()) continue;
-      for (int engine : {1, 2}) {
-        const Out got = run(*M, engine);
-        const std::string who = tag + (engine == 2 ? " cpp_jit" : " jit");
+      {
+        const Out got = run(*M, true);
+        const std::string who = tag + " jit";
         expect_true(who + " same error: '" + got.error + "'",
                     got.error == want.error);
         bool same = got.g.size() == want.g.size() && same_bits(got.lp, want.lp);
@@ -3908,14 +3857,13 @@ void test_loop_int_shadow_not_exact() {
       std::vector<double> g;
       std::string error;
     };
-    const auto run = [&](int engine) {
+    const auto run = [&](bool jit) {
       Out o;
       try {
         auto r = runner(*M);
-        if (engine > 0) {
+        if (jit) {
           JitPolicy policy;
           policy.mode = JitMode::Force;
-          policy.cpp_jit = engine == 2;
           JitEntries e;
           e.fwd = M->ad.fwd_fn;
           e.bwd = M->ad.bwd_fn;
@@ -3929,12 +3877,12 @@ void test_loop_int_shadow_not_exact() {
       }
       return o;
     };
-    const Out want = run(0);
+    const Out want = run(false);
     if (x == 1.5) expect_eq(tag + " interpreter lp", want.lp, 70.25);
     if (!jit_available()) continue;
-    for (int engine : {1, 2}) {
-      const Out got = run(engine);
-      const std::string who = tag + (engine == 2 ? " cpp_jit" : " jit");
+    {
+      const Out got = run(true);
+      const std::string who = tag + " jit";
       expect_true(
           who + " same error: '" + got.error + "' vs '" + want.error + "'",
           got.error == want.error);
@@ -4081,13 +4029,11 @@ void test_cpp_jit_inline_rules() {
       double lp_i = 0;
       const std::vector<double> g_i = grad(*r_i, pt, &lp_i);
       if (!jit_available()) continue;
-      for (const bool cpp : {false, true}) {
-        if (cpp && !cpp_jit_compiled_in()) continue;
-        const std::string who = ct + (cpp ? " cpp_jit" : " jit");
+      {
+        const std::string who = ct + " jit";
         JitPolicy pol;
         pol.mode = JitMode::Force;
-        pol.cpp_jit = cpp;
-        pol.stats = cpp;
+        pol.stats = true;
         JitEntries e;
         if (M->ad.fwdbwd_fn != kNone) {
           e.fwd = M->ad.fwdbwd_fn;
@@ -4102,10 +4048,9 @@ void test_cpp_jit_inline_rules() {
         set_diagnostic_sink(nullptr);
         expect_true(who + " compiles", code && code->compiled());
         if (!code || !code->compiled()) continue;
-        if (cpp)
-          expect_true(who + " runs every adjoint op natively (" + diag + ")",
-                      diag.find("cppjit") != std::string::npos &&
-                          diag.find("AdjAccum") == std::string::npos);
+        expect_true(who + " runs every adjoint op natively (" + diag + ")",
+                    diag.find("cppjit") != std::string::npos &&
+                        diag.find("AdjAccum") == std::string::npos);
         auto r_j = runner(*M);
         r_j->set_jit(code);
         double lp_j = 0;
@@ -4280,24 +4225,20 @@ void test_tape_push_bits_trips() {
     if (!jit_available()) continue;
     struct Engine {
       const char* name;
-      bool cpp, force_slow;
+      bool force_slow;
     };
-    std::vector<Engine> engines{{"jit", false, false}};
-    if (cpp_jit_compiled_in()) {
-      engines.push_back({"cpp_jit", true, false});
+    std::vector<Engine> engines{{"jit", false}};
 #ifndef STANLI_NO_DEBUG_SWITCHES
-      engines.push_back({"cpp_jit force_slow", true, true});
+    engines.push_back({"jit force_slow", true});
 #else
-      std::printf("  %s: cpp_jit force_slow needs STANLI_DEBUG_SWITCHES=ON\n",
-                  tag.c_str());
+    std::printf("  %s: jit force_slow needs STANLI_DEBUG_SWITCHES=ON\n",
+                tag.c_str());
 #endif
-    }
     for (const Engine& en : engines) {
       const std::string who = tag + " " + en.name;
       JitPolicy pol;
       pol.mode = JitMode::Force;
-      pol.cpp_jit = en.cpp;
-      pol.stats = en.cpp;
+      pol.stats = true;
       JitEntries e;
       if (joint) {
         e.fwd = M_->ad.fwdbwd_fn;
@@ -4315,22 +4256,20 @@ void test_tape_push_bits_trips() {
       expect_true(who + " compiles", code && code->compiled());
       if (!code || !code->compiled()) continue;
       expect_true(who + " runs natively", code->runs_native(e.fwd));
-      if (en.cpp) {
-        // Every entry's stats line says fallback_ops=0.
-        size_t lines = 0, zero = 0;
-        for (size_t at = diag.find("fallback_ops="); at != std::string::npos;
-             at = diag.find("fallback_ops=", at + 1)) {
-          ++lines;
-          zero += diag.compare(at, 15, "fallback_ops=0 ") == 0;
-        }
-        expect_true(who + " has no fallback op (" + diag + ")",
-                    lines > 0 && zero == lines);
-        // The 3-trip For pushes from the unrolled copies' code.
-        if (!joint)
-          expect_true(who + " unrolls a loop (" + diag + ")",
-                      diag.find("unrolled_loops=") != std::string::npos &&
-                          diag.find("unrolled_loops=0 ") == std::string::npos);
+      // Every entry's stats line says fallback_ops=0.
+      size_t lines = 0, zero = 0;
+      for (size_t at = diag.find("fallback_ops="); at != std::string::npos;
+           at = diag.find("fallback_ops=", at + 1)) {
+        ++lines;
+        zero += diag.compare(at, 15, "fallback_ops=0 ") == 0;
       }
+      expect_true(who + " has no fallback op (" + diag + ")",
+                  lines > 0 && zero == lines);
+      // The 3-trip For pushes from the unrolled copies' code.
+      if (!joint)
+        expect_true(who + " unrolls a loop (" + diag + ")",
+                    diag.find("unrolled_loops=") != std::string::npos &&
+                        diag.find("unrolled_loops=0 ") == std::string::npos);
       auto r_j = runner(*M_);
       r_j->set_jit(code);
       for (size_t p = 0; p < pts.size(); ++p) {
@@ -5984,6 +5923,7 @@ void test_chunk_reduce_64() {
           check_exact_want = false;
         }
         if (with_theta) vals[(size_t)m.val_offset[theta.v]] = 1.0;
+        fill_consts(m, vals);
 
         auto run_interp = [&](uint32_t fn_id) {
           std::vector<double> v = vals;
@@ -6092,6 +6032,7 @@ void test_chunk_reduce_64() {
     const int64_t zoff = m.val_offset[z.v];
     for (int k = 0; k < N; ++k)
       vals[(size_t)(zoff + k)] = (k % 2 == 0) ? 1e16 : -1e16;
+    fill_consts(m, vals);
 
     const Function& fb = m.functions[fb_fn];
     const int64_t toff = fb.adj_cell_offset[fb.val_to_adj_cell[theta.v]];
@@ -8102,8 +8043,7 @@ void test_interp_flat_vm_parity() {
                       same_bits(g_vm[k], g_ref[k]));
         }
       }
-      // 3. Independent Cranelift JIT oracle when available (both forward_double
-      // and gradient).
+      // 3. The JIT when available (both forward_double and gradient).
       if (r_jit) {
         double lp_dj = 0.0;
         std::string err_dj, pr_dj;
@@ -8993,6 +8933,7 @@ void test_block_plan_parity_and_regressions() {
       std::vector<double> vals_j((size_t)m.n_vals, 0.0);
       vals_j[(size_t)m.val_offset[c_outer.v]] = 0.0;
       vals_j[(size_t)m.val_offset[theta_outer.v]] = 4.0;
+      fill_consts(m, vals_j);
       IrFrame fj;
       fj.vals = vals_j.data();
       fj.n_vals = m.n_vals;
@@ -9004,8 +8945,8 @@ void test_block_plan_parity_and_regressions() {
   }
 
   // 2. P1-2: non-finite chunk sum fallback flushes already-computed tile
-  // values in scalar trip order (matching Cranelift's emit_scalar_flush
-  // bit-for-bit, even when block_exp/block_log differ from std::exp/std::log).
+  // values in scalar trip order (matching the JIT's scalar flush bit for
+  // bit, even when block_exp/block_log differ from std::exp/std::log).
   // Lanes 0 & 8 accumulate +exp(709.5) into s0[0] (+Inf) and lanes 1 & 9
   // accumulate -exp(709.5) into s0[1] (-Inf), so chunk_reduce_64 produces NaN
   // while left-to-right scalar trip order cancels k=0/1 and k=8/9 (absorbing
@@ -9073,7 +9014,7 @@ void test_block_plan_parity_and_regressions() {
   }
 
   // 3. P1-3: loop-invariant operand to a block callout (log/exp) evaluates
-  // one scalar call and splats into 64 lanes, matching Cranelift bit-for-bit.
+  // one scalar call and splats into 64 lanes, matching the JIT bit for bit.
   {
     constexpr int N = 64;
     Module m;
@@ -9200,9 +9141,9 @@ void test_block_plan_parity_and_regressions() {
   }
 }
 
-// End-to-end Exec vs Cranelift JIT vs analytic truth for aliased lbeta(x, x)
-// and log_mix(w, x, x) through the real stanlir_semantics + stanlir_interp +
-// Rust JIT paths.
+// End-to-end Exec vs JIT vs analytic truth for aliased lbeta(x, x) and
+// log_mix(w, x, x) through the real stanlir_semantics, stanlir_interp and
+// JIT paths.
 void test_aliased_lbeta_log_mix_exec_vs_jit() {
   const auto check_model = [&](Model& M, const char* label,
                                const std::vector<double>& theta,
@@ -9448,7 +9389,7 @@ int main() {
       {"ragged_fold_cost", test_ragged_fold_cost},
       {"int_guards", test_int_guards},
       {"filled_values", test_filled_values},
-      {"cleanup_and_slr1", test_cleanup_and_slr1},
+      {"cleanup_and_frame_offsets", test_cleanup_and_frame_offsets},
       {"while_version_coalescing", test_while_version_coalescing},
       {"release_defs_moving_ops", test_release_defs_moving_ops},
       {"kernel_shape_bounds", test_kernel_shape_bounds},

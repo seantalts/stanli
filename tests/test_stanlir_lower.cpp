@@ -1814,20 +1814,16 @@ void check_fused(const std::string& name,
   std::vector<int64_t> lens;
   for (ValueId p : m.functions[ad.fwd_fn].params)
     lens.push_back(m.type(p).size());
-  // Engines: the interpreter, Cranelift and the C++ JIT (which falls back
-  // to Cranelift where it is not built).
-  std::vector<Jac> by_engine[3];
-  for (int native = 0; native < 3; ++native) {
+  // Engines: the interpreter (0) and the JIT (1).
+  std::vector<Jac> by_engine[2];
+  for (int native = 0; native < 2; ++native) {
     if (native && !jit_available()) break;
-    const std::string tag = name + (native == 2 ? " cpp_jit"
-                                    : native    ? " native"
-                                                : " interp");
+    const std::string tag = name + (native ? " native" : " interp");
     InterpRunner oracle(m, ad, program->plain_fn);
     InterpRunner fused(m, ad, program->plain_fn);
     if (native) {
       JitPolicy policy;
       policy.mode = JitMode::Force;
-      policy.cpp_jit = native == 2;
       JitEntries e;
       e.fwd = ad.fwd_fn;
       e.bwd = ad.bwd_fn;
@@ -1866,15 +1862,13 @@ void check_fused(const std::string& name,
       by_engine[native].push_back(got);
     }
   }
-  for (int native = 1; native < 3; ++native) {
-    if (by_engine[native].empty()) continue;
-    const std::string who = native == 2 ? " cpp_jit" : " native";
+  if (!by_engine[1].empty()) {
     for (size_t k = 0; k < inputs.size(); ++k) {
       const std::string at = name + " input " + std::to_string(k);
-      expect_true(at + who + " results match the interpreter",
-                  same_values(by_engine[native][k].out, by_engine[0][k].out));
-      expect_true(at + who + " rows match the interpreter",
-                  same_values(by_engine[native][k].jac, by_engine[0][k].jac));
+      expect_true(at + " native results match the interpreter",
+                  same_values(by_engine[1][k].out, by_engine[0][k].out));
+      expect_true(at + " native rows match the interpreter",
+                  same_values(by_engine[1][k].jac, by_engine[0][k].jac));
     }
   }
   // The runner seam, with the program's own JIT slot.
@@ -2685,9 +2679,8 @@ void test_kernel_call() {
   for (int k = 0; k < 3; ++k) close("kernel call grad", g[k], 2 * v[k]);
 }
 
-// Runs `is` on the interpreter and then, forced, on each JIT (Cranelift,
-// and the C++ JIT where it is built): every engine must give the
-// interpreter's bits or throw the same exception.
+// Runs `is` on the interpreter and then, forced, on the JIT: both must give
+// the same bits or throw the same exception.
 void same_on_engines(const std::string& what, const Island& is) {
   struct Eval {
     std::vector<double> out, grad;
@@ -2721,13 +2714,10 @@ void same_on_engines(const std::string& what, const Island& is) {
   const Eval want = eval(false);
   if (!jit_available()) return;
   const char* force = std::getenv("STANLI_JIT_FORCE");
-  const char* cpp = std::getenv("STANLI_CPP_JIT");
-  const std::string saved_force = force ? force : "",
-                    saved_cpp = cpp ? cpp : "";
+  const std::string saved_force = force ? force : "";
   test_setenv("STANLI_JIT_FORCE", "1");
-  for (const char* engine : {"0", "1"}) {
-    test_setenv("STANLI_CPP_JIT", engine);
-    const std::string who = what + " STANLI_CPP_JIT=" + engine;
+  {
+    const std::string who = what + " jit";
     const Eval got = eval(true);
     expect_true(
         who + " same error: '" + want.error + "' vs '" + got.error + "'",
@@ -2744,10 +2734,6 @@ void same_on_engines(const std::string& what, const Island& is) {
     test_setenv("STANLI_JIT_FORCE", saved_force.c_str());
   else
     test_unsetenv("STANLI_JIT_FORCE");
-  if (cpp)
-    test_setenv("STANLI_CPP_JIT", saved_cpp.c_str());
-  else
-    test_unsetenv("STANLI_CPP_JIT");
 }
 
 // prod(v[k:j]) and log_sum_exp(v[k:4]) with a runtime k: one kernel call over

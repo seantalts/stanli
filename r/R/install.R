@@ -6,10 +6,10 @@
 # directory, the way torch fetches libtorch.
 #
 # The CRAN source package also compiles the runtime into the package itself,
-# without the JIT. That built-in runtime is used when no runtime file is
-# found, so the package works with nothing downloaded; stanli_install() then
-# fetches the native runtime as an optional upgrade, which the next session
-# loads instead.
+# with the JIT on ARM64 and x86-64 and the interpreter alone on other CPUs.
+# That built-in runtime is used when no runtime file is found, so the package
+# works with nothing downloaded; stanli_install() then fetches the prebuilt
+# runtime as an optional upgrade, which the next session loads instead.
 #
 # Nothing is downloaded without being asked. stanli_install() is
 # explicit. In a build without a built-in runtime, everything else fails
@@ -93,12 +93,12 @@ builtin_runtime <- function() isTRUE(.Call("stanli_bridge_info")$builtin)
 
 #' Which stanli runtime this session uses
 #'
-#' The CRAN build of stanli compiles a runtime into the package, which runs
-#' models on stanli's portable interpreter and needs nothing downloaded.
-#' [stanli_install()] downloads the native runtime, whose JIT compiler turns
-#' models into machine code; when it is installed, or when `STANLI_RUNTIME`
-#' names a runtime file, a new R session loads that file instead. Other builds
-#' have no built-in runtime and always load a file.
+#' The CRAN build of stanli compiles a runtime into the package, which needs
+#' nothing downloaded. On ARM64 and x86-64 its JIT compiler turns models into
+#' machine code; on other CPUs it runs them on stanli's portable interpreter.
+#' [stanli_install()] downloads the prebuilt runtime; when it is installed, or
+#' when `STANLI_RUNTIME` names a runtime file, a new R session loads that file
+#' instead. Other builds have no built-in runtime and always load a file.
 #'
 #' The runtime is chosen once per session, when the package loads. When the
 #' built-in runtime is in use, attaching the package at an interactive prompt
@@ -138,9 +138,8 @@ stanli_runtime_info <- function() {
 #' about 25 to 50 MB, depending on the platform.
 #'
 #' The CRAN build of stanli has a runtime built in and works without this
-#' step; there the download is an optional upgrade to the native runtime,
-#' whose JIT compiler makes most models faster. R sessions started after the
-#' download use it. [stanli_runtime_info()] tells which runtime is in use.
+#' step; there the download is an optional upgrade to the prebuilt runtime.
+#' R sessions started after the download use it. [stanli_runtime_info()] tells which runtime is in use.
 #'
 #' @param version Release tag to fetch. Defaults to the release this
 #'   version of the package was built against, which is the pairing its
@@ -485,10 +484,10 @@ runtime_hint <- function(interactive = base::interactive(),
     return(invisible(FALSE))
   native_state$hinted <- TRUE
   packageStartupMessage(
-    "stanli is using its built-in runtime, which runs models on an ",
-    "interpreter. stanli_install() downloads the native runtime, whose JIT ",
-    "compiler makes most models faster; it is used from the next session ",
-    "on. Set options(stanli.quiet_runtime_hint = TRUE) to hide this note.")
+    "stanli is using the runtime built into the package. ",
+    "stanli_install() downloads the prebuilt runtime, which is used from the ",
+    "next session on. Set options(stanli.quiet_runtime_hint = TRUE) to hide ",
+    "this note.")
   invisible(TRUE)
 }
 

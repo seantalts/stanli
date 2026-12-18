@@ -3,7 +3,7 @@
 
 Generates small, valid random `.stan` programs with nested loops, broadcasting,
 conditional guards, and stdlib densities, then checks:
-  1. Interpreter (`STANLI_DISABLE_JIT=1`) vs Cranelift JIT (`STANLI_JIT_FORCE=1`
+  1. Interpreter (`STANLI_DISABLE_JIT=1`) vs the JIT (`STANLI_JIT_FORCE=1`
      with `STANLI_JIT_STATS=1` verifying native JIT compilation and execution)
      exact output parity via `stanli_check`.
   2. Unoptimized stanc3/MIR (`--passes none`) vs default optimized pipeline,

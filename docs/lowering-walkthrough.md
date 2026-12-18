@@ -3,8 +3,8 @@
 This walkthrough traces three small Stan models step by step through every
 layer of stanli's `0.36.0` architecture—from Stan source to Portable MIR
 (`STANLI6:`), StanLIR-High, optimization passes and reverse-mode AD,
-`BlockLoopPlan` and StanLIR-Core, and execution on the bytecode VM, Cranelift
-JIT, or WASM SIMD128 JIT:
+`BlockLoopPlan` and StanLIR-Core, and execution on the bytecode VM, the native
+JIT, or the WASM SIMD128 JIT:
 
 1. **A linear regression.** The normal path taken by nearly every real model.
 2. **A branch on a parameter.** Control flow that can change at every leapfrog
@@ -21,8 +21,8 @@ stanli does not generate or compile C++ for a model. It lowers the model's
 Portable MIR into **StanLIR-High**, runs data-aware optimization passes,
 differentiates the IR statically with `ReverseAd` into paired forward and
 backward programs, lowers to **StanLIR-Core**, and runs immediately on a flat
-pre-decoded bytecode VM (`VmFunc`) while handing off to the native Cranelift
-JIT (or WASM SIMD128 JIT in browsers/Node/webR).
+pre-decoded bytecode VM (`VmFunc`) while handing off to the native JIT (or the
+WASM SIMD128 JIT in browsers/Node/webR).
 
 ### Key terms
 
@@ -148,8 +148,8 @@ Several layers cooperate on this loop:
    loop-invariant work out of the body.
 3. For independent loops with enough iterations, `ReverseAd` marks the loop
    `kForBlock`, and [`plan_block_loop`](../runtime/src/stanlir_block_plan.cpp)
-   builds a 64-lane SIMD **`BlockLoopPlan`** (`PLN1`) shared by the bytecode
-   VM, Cranelift JIT, and WASM SIMD128 JIT.
+   builds a 64-lane SIMD **`BlockLoopPlan`** that the bytecode VM, the native
+   JIT, and the WASM SIMD128 JIT share.
 4. When within-chain parallelism is enabled and the loop is large enough,
    `pass_outline_parfor_loops`
    ([`runtime/src/parfor_loop.cpp`](../runtime/src/parfor_loop.cpp)) outlines
@@ -190,15 +190,16 @@ forms and canonicalizing `Copy` and `Reduce` ops) and verifies every invariant.
   [`runtime/src/stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp)
   compiles the StanLIR-Core functions into a flat, pre-decoded instruction
   array and runs the first evaluations immediately with zero JIT startup delay.
-- **Native Cranelift JIT:** once the program reaches `min_runs` (16 by default),
+- **Native JIT:** once the program reaches `min_runs` (16 by default),
   [`runtime/src/stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp)
-  serializes StanLIR-Core plus its trailing `PLN1` block plans (`SLR1` wire
-  format) and compiles them on a background thread via `rust/stanli_jit`.
-  [`block_simd.rs`](../rust/stanli_jit/src/lower/block_simd.rs) emits 64-lane
-  `f64x2` SIMD loops with compensated outer reductions, and each runner swaps
-  to native machine code at the start of the next evaluation with bit-identical
-  results.
-- **WASM SIMD128 JIT:** in browser, Node, and webR builds, the C++ JIT's
+  compiles it on a background thread. The JIT's frontend
+  ([`runtime/src/jit_microjit.hpp`](../runtime/src/jit_microjit.hpp)) reads
+  StanLIR-Core and its block plans directly and lowers them to
+  [microjit](../libs/microjit/README.md)'s IR, and microjit emits ARM64 or
+  x86-64 machine code. Block loops become 64-lane SIMD loops with compensated
+  outer reductions. Each runner swaps to native machine code at the start of
+  the next evaluation with bit-identical results.
+- **WASM SIMD128 JIT:** in browser, Node, and webR builds, the same
   frontend ([`runtime/src/jit_microjit.hpp`](../runtime/src/jit_microjit.hpp))
   lowers StanLIR-Core to microjit's IR, and `microjit::compile_wasm` emits a
   WebAssembly module that shares `env.memory` zero-copy with `stanli.wasm`
@@ -316,7 +317,7 @@ the required per-trip values onto the tape, and the backward loop runs from
 into the carried state.
 
 At startup, `VmFunc` interprets the 10-trip loop immediately; after `min_runs`
-evaluations, the Cranelift JIT compiles the entire forward and backward loops
+evaluations, the native JIT compiles the entire forward and backward loops
 into native machine code (still calling precompiled kernels where needed, such
 as `lgamma`).
 
@@ -348,4 +349,5 @@ build-rel/stanli_check ex1.stan ex1.json --dump-passes=lower,stanlir_passes,inli
 
 Run the same commands on `ex2.stan` and `ex3.stan` with `ex23.json`. Set
 `STANLI_DISABLE_JIT=1` to run on the flat bytecode VM alone, or
-`STANLI_JIT_SYNC=1` to compile synchronously with Cranelift.
+`STANLI_JIT_SYNC=1` to compile on the thread that runs the model instead of
+on a background thread.

@@ -254,12 +254,11 @@ int mark_unread_ops(Module& m, uint32_t fn_idx, bool forward_only,
 
 // Drops the constants that no op of any function reads from Module::pool.
 // Passes append a new constant for every value they fold and never free the
-// old one, so a pool can grow to many times what the program reads; the JIT
-// serializes the whole pool (SLR1), and a large one makes it refuse the
-// module. Every Const op that a function body reaches keeps its values at a
-// new offset. A Const that no body reaches is never run; it points at a
-// shared block of zeros so that its offset stays in range. Returns the
-// number of doubles removed.
+// old one, so a pool can grow to many times what the program reads, and
+// every engine that holds the module holds the whole pool. Every Const op that
+// a function body reaches keeps its values at a new offset. A Const that no
+// body reaches is never run; it points at a shared block of zeros so that its
+// offset stays in range. Returns the number of doubles removed.
 int64_t compact_pool(Module& m);
 
 struct LoopTableOptions {

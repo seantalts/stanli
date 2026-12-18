@@ -18,12 +18,12 @@ A list with
   * `note`: why a runtime file was not used, or `NA`.
 }
 \description{
-The CRAN build of stanli compiles a runtime into the package, which runs
-models on stanli's portable interpreter and needs nothing downloaded.
-[stanli_install()] downloads the native runtime, whose JIT compiler turns
-models into machine code; when it is installed, or when `STANLI_RUNTIME`
-names a runtime file, a new R session loads that file instead. Other builds
-have no built-in runtime and always load a file.
+The CRAN build of stanli compiles a runtime into the package, which needs
+nothing downloaded. On ARM64 and x86-64 its JIT compiler turns models into
+machine code; on other CPUs it runs them on stanli's portable interpreter.
+[stanli_install()] downloads the prebuilt runtime; when it is installed, or
+when `STANLI_RUNTIME` names a runtime file, a new R session loads that file
+instead. Other builds have no built-in runtime and always load a file.
 }
 \details{
 The runtime is chosen once per session, when the package loads. When the

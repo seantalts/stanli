@@ -7,6 +7,10 @@
 // overlap), the loop moves W elements per step; each lane does the scalar
 // operation. An index out of range branches to the op's slow path, which
 // runs the op through the interpreter to raise the same error.
+#include "jit_microjit.hpp"
+// A build without the JIT (jit_microjit.hpp: STANLI_CPPJIT_FRONTEND) compiles
+// this file to nothing.
+#ifdef STANLI_CPPJIT_FRONTEND
 #include "jit_microjit_emit.hpp"
 
 #include <stanli/adjoint_rules.hpp>
@@ -28,7 +32,7 @@ using mj::Type;
 using mj::Value;
 using Sig = mj::Sig;
 
-// The bulk moves of stanlir_interp.cpp, which Cranelift's code calls too.
+// The bulk moves of stanlir_interp.cpp.
 extern "C" void jit_bulk_copy(double* dst, const double* src,
                               int64_t n) noexcept;
 extern "C" void jit_bulk_add_adj(double* __restrict dst,
@@ -38,8 +42,7 @@ extern "C" void jit_bulk_add_adj(double* __restrict dst,
 namespace {
 const Sig kSigFrameSlot{Type::I32, {Type::I64, Type::I64}, 0b11};
 // Moves of at least this many elements between different arrays call the
-// bulk moves, whose compiled loops beat a generated one (as Cranelift's
-// BULK_MIN).
+// bulk moves, whose compiled loops beat a generated one.
 constexpr int64_t kBulkMin = 16;
 constexpr double kInf = std::numeric_limits<double>::infinity();
 bool overlap(int64_t a0, int64_t alen, int64_t b0, int64_t blen) {
@@ -1816,3 +1819,5 @@ bool Emitter::lower_vec(OpId oi, const Op& op, int depth) {
 }  // namespace cppjit
 }  // namespace ir
 }  // namespace stanli
+
+#endif  // STANLI_CPPJIT_FRONTEND

@@ -21,6 +21,10 @@
 //
 // The environment is empty at every edge between these parts: memory holds
 // every value, so each part reads what it needs from vals and adj.
+#include "jit_microjit.hpp"
+// A build without the JIT (jit_microjit.hpp: STANLI_CPPJIT_FRONTEND) compiles
+// this file to nothing.
+#ifdef STANLI_CPPJIT_FRONTEND
 #include "jit_microjit_emit.hpp"
 
 #include <climits>
@@ -2078,3 +2082,5 @@ bool Emitter::lower_block_for(OpId oi, const Op& op, int depth) {
 }  // namespace cppjit
 }  // namespace ir
 }  // namespace stanli
+
+#endif  // STANLI_CPPJIT_FRONTEND

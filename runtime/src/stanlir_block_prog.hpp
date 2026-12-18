@@ -36,9 +36,8 @@ namespace ir {
   c = s;
 }
 
-// Canonical 64-lane 4xF64X2 plain fadd tree reduction, matching
-// `chunk_reduce_64_plain_src` / `combine_plain_4x2` in
-// rust/stanli_jit/src/lower/block_simd.rs bit-for-bit.
+// Canonical 64-lane 4xF64X2 plain fadd tree reduction, matching the JIT's
+// block reduction bit for bit.
 inline double chunk_reduce_64_plain(const double* buf) {
 #if defined(__clang__)
 #pragma clang fp reassociate(off) contract(off)
@@ -95,7 +94,7 @@ inline bool index_in_bounds(double raw, int64_t size) {
 // tiles once per loop, and each op runs one of the lane loops below, which
 // apply the scalar functions of stanlir_semantics.hpp with the op's switch
 // outside the loop. A full 64-lane block may call a BLOCK_* callout, as
-// Cranelift and the WASM emitter do; a partial block (the tail, or a loop
+// the JIT does; a partial block (the tail, or a loop
 // too short for a block) uses only the scalar functions and commits each lane
 // in order, so it gives the bits of the scalar loop.
 namespace blk {
@@ -227,8 +226,8 @@ const CachedBlockPlan& find_or_plan_block_loop(const Module& m,
                                                const Op& op,
                                                BlockPlanCache& cache);
 
-// Minimum trip count for SIMD block execution with constant bounds (matches
-// Cranelift's `static_trip > UNROLL_TRIPS` = 8 in block_simd.rs).
+// Minimum trip count for SIMD block execution with constant bounds: loops
+// of 8 or fewer trips run as copies of the body instead.
 constexpr int64_t kMinBlockTrips = 9;
 
 // Minimum trip count for running a loop as tiles at all (a partial block

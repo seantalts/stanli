@@ -27,9 +27,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-// ntdll: true once the process has begun to exit, when Windows has already
-// ended every thread but the one that runs the exit handlers.
-extern "C" __declspec(dllimport) BOOLEAN NTAPI RtlDllShutdownInProgress(void);
 #elif defined(STANLI_HAS_JIT) && !defined(__EMSCRIPTEN__)
 #include <pthread.h>
 #include <signal.h>
@@ -253,7 +250,7 @@ std::shared_ptr<JitSlot> jit_slot(const StanLirProgram& program) {
       e.bwd = program.ad.bwd_fn;
     }
     e.write_array = program.wa_fn;
-    // The crate ignores a function's role, so the plain function takes the
+    // The JIT ignores a function's role, so the plain function takes the
     // remaining slot when no other group runs it.
     if (!separate_values(program)) e.jvp = program.plain_fn;
     // A solver takes a callback's Jacobian through one entry.
@@ -367,8 +364,21 @@ JitWorker* this_worker(bool make) {
 //   do harm either, because it stays blocked until the process ends. The
 //   limit is far above a compile's usual time, so a thread that is still
 //   running after it is almost always one of those.
+// ntdll's RtlDllShutdownInProgress: true once the process has begun to
+// exit, when Windows has already ended every thread but the one that runs
+// the exit handlers. Looked up rather than imported, so that no link needs
+// ntdll's import library. ntdll is in every process.
+bool process_shutting_down() {
+  using Fn = BOOLEAN(NTAPI*)(void);
+  const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  const Fn fn = ntdll ? reinterpret_cast<Fn>(reinterpret_cast<void*>(
+                            GetProcAddress(ntdll, "RtlDllShutdownInProgress")))
+                      : nullptr;
+  return fn && fn() != 0;
+}
+
 void stop_worker() {
-  if (RtlDllShutdownInProgress()) return;
+  if (process_shutting_down()) return;
   JitWorker* w = this_worker(false);
   if (!w) return;
   std::deque<std::pair<std::shared_ptr<JitSlot>, JitGroup>> dropped;

@@ -551,7 +551,7 @@ void test_pow_underflow_and_scale() {
     auto [da0, db0] = eval_rule(1e-320, a, 0.0, 1.0);
     expect(da0 == 0.0 && std::isfinite(db0), "pow_rule(1e-320, 2^-1074, 0)");
     // b = 0.01: about 0.0118345, not (t * inf) * b = +Inf. The bits are the
-    // ones that test_stanli_jit.cpp requires of the Cranelift rule.
+    // ones that test_stanli_jit.cpp requires of the JIT's rule.
     auto [da1, db1] = eval_rule(1e-320, a, 0.01, std::pow(a, 0.01));
     uint64_t bits = 0;
     std::memcpy(&bits, &da1, sizeof bits);
@@ -566,7 +566,7 @@ void test_pow_underflow_and_scale() {
     for (const double t : {1e-320, -1e-320}) {
       auto [da2, db2] = eval_rule(t, a, 1e-200, std::pow(a, 1e-200));
       const double want2 = (t > 0.0 ? 2024.0 : -2024.0) * 1e-200;
-      // The bits that test_stanli_jit.cpp requires of the Cranelift rule.
+      // The bits that test_stanli_jit.cpp requires of the JIT's rule.
       uint64_t bits2 = 0;
       std::memcpy(&bits2, &da2, sizeof bits2);
       const uint64_t want_bits =
