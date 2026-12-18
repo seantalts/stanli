@@ -61,7 +61,7 @@ bool same(const Loc& a, int ca, const Loc& b, int cb) {
 // second scratch register may be an argument register, so memory to
 // memory moves use the first (they all happen before any cycle is
 // broken, because their destinations are never sources there). Returns
-// the number of move instructions.
+// the number of moves that it asks the emitter for.
 int pmove(Emitter& em, std::vector<Mv> mv, bool at_call) {
   int n = 0;
   size_t w = 0;

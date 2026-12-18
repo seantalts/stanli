@@ -616,15 +616,29 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
       if (in.op == Op::Param) {
         // The registers of the arguments already placed, from the edges
         // that run most often first: a cold path's moves cost little.
+        // Keeps the four hottest.
         std::pair<double, int> hr[4];
         int n = 0;
-        for (uint32_t p : preds[in.a]) {
+        const std::vector<uint32_t>& ps = preds[in.a];
+        for (size_t j = 0; j < ps.size(); ++j) {
+          // A branch with both edges to in.a is listed twice.
+          const uint32_t p = ps[j];
+          if (j > 0 && ps[j - 1] == p) continue;
           Function::Edge e[2];
           const int ns = fn.succs(fn.insts[fn.blocks[p].insts.back()], e);
-          for (int k = 0; k < ns && n < 4; ++k) {
+          for (int k = 0; k < ns; ++k) {
+            if (e[k].block != in.a) continue;
             const Loc& l = out.loc[e[k].args[in.b]];
-            if (e[k].block == in.a && l.kind == Loc::Reg)
-              hr[n++] = {-freq(p), l.reg};
+            if (l.kind != Loc::Reg) continue;
+            const std::pair<double, int> c = {-freq(p), l.reg};
+            if (n < 4) {
+              hr[n++] = c;
+            } else {
+              int w = 0;
+              for (int i = 1; i < 4; ++i)
+                if (hr[i].first > hr[w].first) w = i;
+              if (c.first < hr[w].first) hr[w] = c;
+            }
           }
         }
         std::stable_sort(

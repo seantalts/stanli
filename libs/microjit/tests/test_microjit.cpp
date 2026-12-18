@@ -885,39 +885,42 @@ void test_loop_copies() {
     st(b, b.mul(s, s), 1);
     b.ret();
   };
-  auto two_exits = [](Builder& b, bool) {
-    // A loop left early (to e1) or at its end (to e2), both then to j;
-    // and a loop whose two exit edges enter one block x.
-    Block h = b.block({Type::I64, Type::F64}), body = b.block(), e1 = b.block(),
-          e2 = b.block(), j = b.block();
-    b.br(h, {b.ci64(0), b.cf64(0)});
-    b.set_block(h);
-    Value i = b.param(h, 0), s = b.param(h, 1);
-    b.br_cond(b.cmp(Cond::Lt, i, b.ci64(9)), body, {}, e2, {});
-    b.set_block(body);
-    Value s2 = b.add(s, b.load_idx(Type::F64, b.arg(0), i, 3));
-    b.br_cond(b.cmp(Cond::Gt, s2, b.cf64(4)), e1, {}, h,
-              {b.add(i, b.ci64(1)), s2});
-    b.set_block(e1);
-    st(b, s2, 2);
-    b.br(j);
-    b.set_block(e2);
-    b.br(j);
-    b.set_block(j);
-    st(b, s, 0);
-    Block h2 = b.block({Type::I64, Type::I64}), b2 = b.block(), x = b.block();
-    b.br(h2, {b.ci64(0), b.ci64(1)});
-    b.set_block(h2);
-    Value k = b.param(h2, 0), p = b.param(h2, 1);
-    Value m = b.load_idx(Type::I64, b.arg(0), b.add(k, b.ci64(64)), 3);
-    Value p2 = b.mul(p, m);
-    Value k2 = b.add(k, b.ci64(1));
-    b.br_cond(b.cmp(Cond::Eq, p2, b.ci64(0)), x, {}, b2, {});
-    b.set_block(b2);
-    b.br_cond(b.cmp(Cond::Lt, k2, b.ci64(30)), h2, {k2, p2}, x, {});
-    b.set_block(x);
-    st(b, b.add(p, k), 1);
-    b.ret();
+  // A loop left early (to e1, at i == e) or at its end (to e2), both then
+  // to j; and a loop whose two exit edges enter one block x, from h2 (at
+  // k == e) or from b2. e = 5 takes the early exits, e = 99 the others.
+  auto two_exits = [](int e) {
+    return [e](Builder& b, bool) {
+      Block h = b.block({Type::I64, Type::F64}), body = b.block(),
+            e1 = b.block(), e2 = b.block(), j = b.block();
+      b.br(h, {b.ci64(0), b.cf64(0)});
+      b.set_block(h);
+      Value i = b.param(h, 0), s = b.param(h, 1);
+      b.br_cond(b.cmp(Cond::Lt, i, b.ci64(9)), body, {}, e2, {});
+      b.set_block(body);
+      Value s2 = b.add(s, b.load_idx(Type::F64, b.arg(0), i, 3));
+      b.br_cond(b.cmp(Cond::Eq, i, b.ci64(e)), e1, {}, h,
+                {b.add(i, b.ci64(1)), s2});
+      b.set_block(e1);
+      st(b, s2, 2);
+      b.br(j);
+      b.set_block(e2);
+      b.br(j);
+      b.set_block(j);
+      st(b, s, 0);
+      Block h2 = b.block({Type::I64, Type::I64}), b2 = b.block(), x = b.block();
+      b.br(h2, {b.ci64(0), b.ci64(1)});
+      b.set_block(h2);
+      Value k = b.param(h2, 0), p = b.param(h2, 1);
+      Value m = b.load_idx(Type::I64, b.arg(0), b.add(k, b.ci64(64)), 3);
+      Value p2 = b.mul(p, m);
+      Value k2 = b.add(k, b.ci64(1));
+      b.br_cond(b.cmp(Cond::Eq, k2, b.ci64(e)), x, {}, b2, {});
+      b.set_block(b2);
+      b.br_cond(b.cmp(Cond::Lt, k2, b.ci64(30)), h2, {k2, p2}, x, {});
+      b.set_block(x);
+      st(b, b.add(p, k), 1);
+      b.ret();
+    };
   };
   // A constant and an alloca built in a loop and used after it stay as
   // they are: a vector shift takes only a constant count.
@@ -937,7 +940,8 @@ void test_loop_copies() {
     b.ret();
   });
   check_ms("close_loops: nested", nested);
-  check_ms("close_loops: two exits", two_exits);
+  check_ms("close_loops: two exits, early", two_exits(5));
+  check_ms("close_loops: two exits, late", two_exits(99));
   {
     Function fn;
     build_fn(fn, nested, Sig{Type::Void, {Type::I64, Type::I64}}, 2, false);
@@ -950,7 +954,8 @@ void test_loop_copies() {
   }
   {
     Function fn;
-    build_fn(fn, two_exits, Sig{Type::Void, {Type::I64, Type::I64}}, 2, false);
+    build_fn(fn, two_exits(5), Sig{Type::Void, {Type::I64, Type::I64}}, 2,
+             false);
     close_loops(fn);
     std::string err;
     expect(verify(fn, &err), "close_loops two exits: verify: " + err);
@@ -961,6 +966,57 @@ void test_loop_copies() {
                fn.blocks[5].params.empty() && fn.blocks[8].params.empty(),
            "close_loops two exits: parameters\n" + dump(fn));
   }
+  {
+    // Two calls that share one argument record in extra (verify allows
+    // it), each in its own exit of a loop and both reading the loop's i:
+    // each must come to read its own exit's parameter.
+    Function fn;
+    build_fn(
+        fn,
+        [](Builder& b, bool) {
+          Block h = b.block({Type::I64}), body = b.block(), x = b.block(),
+                y = b.block();
+          b.br(h, {b.ci64(0)});
+          b.set_block(h);
+          Value i = b.param(h, 0);
+          b.br_cond(b.cmp(Cond::Lt, i, b.ci64(4)), body, {}, x, {});
+          b.set_block(body);
+          Value i2 = b.add(i, b.ci64(1));
+          b.br_cond(b.cmp(Cond::Eq, i2, b.ci64(7)), y, {}, h, {i2});
+          b.set_block(x);
+          st(b, call_h(b, false, 1, {i, i}), 0);
+          b.ret();
+          b.set_block(y);
+          st(b, call_h(b, false, 1, {i, i}), 1);
+          b.ret();
+        },
+        Sig{Type::Void, {Type::I64, Type::I64}}, 2, false);
+    uint32_t calls[2], nc = 0;
+    for (uint32_t id = 0; id < (uint32_t)fn.insts.size(); ++id)
+      if (fn.insts[id].op == Op::Call && nc < 2) calls[nc++] = id;
+    expect(nc == 2, "close_loops shared call record: two calls");
+    if (nc == 2) {
+      fn.insts[calls[1]].a = fn.insts[calls[0]].a;
+      std::string err;
+      expect(verify(fn, &err), "close_loops shared call record: input: " + err);
+      close_loops(fn);
+      expect(verify(fn, &err), "close_loops shared call record: verify: " +
+                                   err + "\n" + dump(fn));
+    }
+  }
+  // A branch to T(v) or F(): the hints for T's parameter must read only
+  // the edge into T (F's edge has no arguments).
+  check("hints: branch with arguments on one edge only", [](Builder& b) {
+    Block t = b.block({Type::I64}), f = b.block();
+    Value v = ld(b, Type::I64, 1);
+    b.br_cond(b.cmp(Cond::Lt, v, b.ci64(0)), t, {v}, f, {});
+    b.set_block(t);
+    st(b, b.param(t, 0), 0);
+    b.ret();
+    b.set_block(f);
+    st(b, b.add(v, b.ci64(1)), 0);
+    b.ret();
+  });
 }
 
 // Cold blocks: slow paths that rejoin the hot code, inside a loop and with

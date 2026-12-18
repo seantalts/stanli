@@ -27,10 +27,12 @@ struct Code {
   // Its estimate of what spilled values cost: their uses and definitions,
   // weighted the same way, each a stack access.
   double spill_cost = 0;
-  // The move instructions that pass block arguments to block parameters
-  // on control-flow edges (cycles broken through a scratch register
-  // included), and the same weighted by how often each edge runs: the
-  // weight of the less frequent of its two blocks, as above.
+  // The moves that pass block arguments to block parameters on
+  // control-flow edges, and the same weighted by how often each edge runs:
+  // the weight of the less frequent of its two blocks, as above. Each
+  // register or stack copy counts once (a memory-to-memory copy twice, a
+  // cycle broken through a scratch register once more); building a
+  // constant counts once, however many instructions it takes.
   int edge_moves = 0;
   double edge_cost = 0;
 };

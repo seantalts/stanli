@@ -807,10 +807,25 @@ void Opt::exits() {
         if (cur != v) uses.push_back({id, v, cur});
       });
     }
-  for (const Use& u : uses)
+  // Calls and branches may share their operand records in extra, so each
+  // instruction that changes first gets a record of its own.
+  std::vector<char> owns(fn_.insts.size(), 0);
+  for (const Use& u : uses) {
+    Inst& in = fn_.insts[u.id];
+    if (!owns[u.id]) {
+      owns[u.id] = 1;
+      if (in.op == Op::Call) {
+        const uint32_t at = in.a, n = 2 + in.b;
+        in.a = (uint32_t)fn_.extra.size();
+        for (uint32_t i = 0; i < n; ++i) fn_.extra.push_back(fn_.extra[at + i]);
+      } else if (in.op == Op::Br || in.op == Op::BrCond) {
+        append_edge_args(u.id, kNone, {});
+      }
+    }
     for_each_operand_mut(fn_, fn_.insts[u.id], [&](uint32_t& w) {
       if (w == u.from) w = u.to;
     });
+  }
   for (uint32_t x = 0; x < (uint32_t)args.size(); ++x)
     if (!args[x].empty())
       append_edge_args(fn_.blocks[in_edges_[x][0].first].insts.back(), x,
