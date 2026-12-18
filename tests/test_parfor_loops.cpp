@@ -1220,26 +1220,36 @@ void check_parfor_team_message_queue_propagation() {
     struct State {
       std::thread::id main_id;
       std::atomic<int> helper_runs{0};
+      std::atomic<int> main_runs{0};
       std::atomic<bool> helper_saw_wrong_queue{false};
       MessageQueue* expected_q;
-    } st{main_id, {0}, {false}, &q1};
+    } st{main_id, {0}, {0}, {false}, &q1};
 
     team.run(
         16, &st,
         [](void* raw, size_t idx) {
           auto* s = static_cast<State*>(raw);
           if (std::this_thread::get_id() != s->main_id) {
-            s->helper_runs.fetch_add(1, std::memory_order_relaxed);
+            if (s->helper_runs.fetch_add(1, std::memory_order_relaxed) == 0) {
+              // Give the main thread up to 500 ms to claim a chunk on loaded
+              // CI runners so the helper cannot drain all 16 items first.
+              for (int w = 0;
+                   w < 500 && s->main_runs.load(std::memory_order_relaxed) == 0;
+                   ++w)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
             if (current_thread_message_queue() != s->expected_q)
               s->helper_saw_wrong_queue.store(true, std::memory_order_relaxed);
             emit_message("parfor_helper_q1_" + std::to_string(idx));
           } else {
-            // Give the helper thread up to 500 ms to wake on loaded CI runners
-            // without risking a deadlock if only one thread can run.
-            for (int w = 0;
-                 w < 500 && s->helper_runs.load(std::memory_order_relaxed) == 0;
-                 ++w)
-              std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (s->main_runs.fetch_add(1, std::memory_order_relaxed) == 0) {
+              // Give the helper thread up to 500 ms to wake on loaded CI
+              // runners without risking a deadlock if only one thread can run.
+              for (int w = 0; w < 500 && s->helper_runs.load(
+                                             std::memory_order_relaxed) == 0;
+                   ++w)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
             emit_message("parfor_main_q1_" + std::to_string(idx));
           }
         },
@@ -1263,18 +1273,25 @@ void check_parfor_team_message_queue_propagation() {
     struct ThrowState {
       std::thread::id main_id;
       std::atomic<bool> helper_threw{false};
-    } st{main_id, {false}};
+      std::atomic<int> main_waits{0};
+    } st{main_id, {false}, {0}};
     bool caught = false;
     try {
       team.run(
           16, &st,
           [](void* raw, size_t) {
             auto* s = static_cast<ThrowState*>(raw);
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            if (std::this_thread::get_id() != s->main_id &&
-                !s->helper_threw.exchange(true, std::memory_order_acq_rel)) {
-              emit_message("parfor_before_throw");
-              throw std::runtime_error("chunk failed");
+            if (std::this_thread::get_id() != s->main_id) {
+              if (!s->helper_threw.exchange(true, std::memory_order_acq_rel)) {
+                emit_message("parfor_before_throw");
+                throw std::runtime_error("chunk failed");
+              }
+            } else if (s->main_waits.fetch_add(1, std::memory_order_relaxed) ==
+                       0) {
+              for (int w = 0;
+                   w < 500 && !s->helper_threw.load(std::memory_order_acquire);
+                   ++w)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
           },
           2);
