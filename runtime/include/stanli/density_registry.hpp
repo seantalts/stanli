@@ -252,6 +252,9 @@ struct RuntimeIntDensity {
   std::vector<Argument> arguments;
   // The planned form's kernel, variant, idata and integer slots
   // (DensityCallPlan::integer_slots: idata position, value of input 0).
+  // A value of input 0 may fill any number of slots: one per element of a
+  // vector argument that a scalar outcome broadcasts over, or none when
+  // that vector is empty.
   const Kernel* kernel = nullptr;
   uint8_t variant = 0;
   std::vector<int> idata;

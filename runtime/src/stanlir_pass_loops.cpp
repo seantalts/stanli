@@ -1818,6 +1818,22 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                 ok = false;
                 break;
               }
+              // A trip whose outcome is outside its support (negative, or
+              // more successes than trials) keeps the loop rolled, so that
+              // each trip makes its own call as Stan does. beta_binomial
+              // returns -inf for such an outcome, and a vector call that
+              // held it would return -inf with no partial for the other
+              // trips either. The other densities throw, on every path.
+              bool outside_support = false;
+              for (size_t t = 0; t < outcomes[0].size(); ++t)
+                outside_support =
+                    outside_support || outcomes[0][t] < 0 ||
+                    (grouped &&
+                     (outcomes[1][t] < 0 || outcomes[0][t] > outcomes[1][t]));
+              if (outside_support) {
+                ok = false;
+                break;
+              }
             }
             const auto trip_idata = [&](int64_t t) {
               if (rcall)

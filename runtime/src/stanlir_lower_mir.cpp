@@ -595,6 +595,10 @@ bool branches(const mir::Stmt& s, const FunMap* funs,
   bool found = false;
   mir::for_each_expr(
       s, [&](const mir::Expr& e) { found = found || branches(e, funs, seen); });
+  // A call statement (foo_lp(...);): for_each_expr sees only its
+  // arguments, not the function that it calls.
+  if (const auto call = mir::user_defined_statement_call(s))
+    found = found || branches(*call, funs, seen);
   for (const mir::Stmt& child : s.body)
     found = found || branches(child, funs, seen);
   return found;
