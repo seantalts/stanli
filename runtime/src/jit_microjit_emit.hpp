@@ -471,7 +471,17 @@ class Emitter {
   bool lower_check_index(OpId oi, const Op& op, int depth);
   bool lower_insert(OpId oi, const Op& op, int depth);
   bool lower_adj_accum(const Op& op);
+  // acc after unary_pullback_of<u>(x, y, s, acc), for the rules that are a
+  // few IEEE operations (Neg, Exp, Log, Square, Sqrt, Atan); an invalid
+  // value, with nothing emitted, for the others. acc(), x() and y() give
+  // the accumulator, the operand and the result, each called only when the
+  // rule reads it.
+  using ValueFn = std::function<mj::Value()>;
+  static bool has_unary_pullback_into(UnaryOp u);
+  mj::Value unary_pullback_into(UnaryOp u, mj::Value s, const ValueFn& acc,
+                                const ValueFn& x, const ValueFn& y);
   bool lower_adj_fold_binary(const Op& op);
+  bool lower_adj_fold_unary(const Op& op);
   bool lower_adj_fold_fma(const Op& op);
   bool lower_adj_indexed(OpId oi, const Op& op, int depth);
   bool lower_push_f64(const Op& op);

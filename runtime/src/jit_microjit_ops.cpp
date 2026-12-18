@@ -641,6 +641,43 @@ void Emitter::fold_add(Value& c, Value& e, Value x) {
   c = s;
 }
 
+bool Emitter::has_unary_pullback_into(UnaryOp u) {
+  return u == UnaryOp::Neg || u == UnaryOp::Exp || u == UnaryOp::Log ||
+         u == UnaryOp::Square || u == UnaryOp::Sqrt || u == UnaryOp::Atan;
+}
+
+Value Emitter::unary_pullback_into(UnaryOp u, Value s, const ValueFn& acc,
+                                   const ValueFn& x, const ValueFn& y) {
+  if (!has_unary_pullback_into(u)) return Value{};
+  switch (u) {
+    case UnaryOp::Neg:
+      return b().sub(acc(), s);
+    case UnaryOp::Exp:
+      return b().add(acc(), b().mul(s, y()));
+    case UnaryOp::Log:
+      return b().add(acc(), b().div(s, x()));
+    case UnaryOp::Square:
+      return b().add(acc(), b().mul(b().mul(s, cf(2.0)), x()));
+    case UnaryOp::Sqrt: {
+      // acc += s / (2 y) unless y == 0 (then acc keeps its value).
+      const Value a = acc(), ry = y();
+      const Value t = b().add(a, b().div(s, b().mul(cf(2.0), ry)));
+      return b().select(b().cmp(Cond::Eq, ry, cf(0.0)), a, t);
+    }
+    case UnaryOp::Atan: {
+      // The OP_ATAN row: s / (1 + x x) while x x is finite, else s / x / x.
+      const Value a = acc(), rx = x();
+      const Value xx = b().mul(rx, rx);
+      const Value fin = b().cmp(Cond::Lt, b().abs(xx), cf(kInf));
+      const Value t = b().select(fin, b().div(s, b().add(cf(1.0), xx)),
+                                 b().div(b().div(s, rx), rx));
+      return b().add(a, t);
+    }
+    default:
+      return Value{};
+  }
+}
+
 Value Emitter::adj_addr(int64_t byte_off) { return b().add(A_, ci(byte_off)); }
 
 Emitter::ElemAddr Emitter::elem_addr(Value root, int64_t elem, Value idx) {
@@ -704,6 +741,22 @@ bool Emitter::lower_adj_fold_binary(const Op& op) {
   return true;
 }
 
+// A compensated scalar UnaryRule whose rule unary_pullback_into computes:
+// t = the rule added to -0.0, folded into the cell (h_adj_unary_fold at
+// len 1).
+bool Emitter::lower_adj_fold_unary(const Op& op) {
+  const ValueId d = in(op, 0), x = in(op, 1), y = in(op, 2), s = in(op, 3);
+  if (!has_cell(d) || (op.flags & kAdjOverwrite) || L(d) != 1 || L(x) != 1 ||
+      L(y) != 1 || L(s) != 1)
+    return false;
+  const Value t = unary_pullback_into(
+      (UnaryOp)(op.aux & 0xFFFFu), get(s), [&] { return cf(-0.0); },
+      [&] { return get(x); }, [&] { return get(y); });
+  if (!t.valid()) return false;
+  fold_cell_x(d, t);
+  return true;
+}
+
 void Emitter::fold_cell_x(ValueId cell, Value x, int64_t i) {
   const int64_t co = (coff(cell) + i) * 8,
                 eo = comp_off(cell) < 0 ? -1 : comp_off(cell) + 8 * i;
@@ -758,6 +811,7 @@ bool Emitter::lower_adj_accum(const Op& op) {
   if (op.flags & kCompensated) {
     if ((AdjMode)op.sub == AdjMode::BinaryRule)
       return lower_adj_fold_binary(op);
+    if ((AdjMode)op.sub == AdjMode::UnaryRule) return lower_adj_fold_unary(op);
     return lower_adj_fold_fma(op);
   }
   const bool ow = (op.flags & kAdjOverwrite) != 0;
@@ -804,49 +858,24 @@ bool Emitter::lower_adj_accum(const Op& op) {
       const int64_t c = coff(d) * 8;
       const UnaryOp u = (UnaryOp)(op.aux & 0xFFFFu);
       const Value rs = get(s);
-      switch (u) {
-        case UnaryOp::Neg: {
-          const Value base = ow ? cf(0.0) : load_adj(c);
-          store_adj(c, b().sub(base, rs));
-          return true;
-        }
-        case UnaryOp::Exp:
-        case UnaryOp::Log:
-        case UnaryOp::Square: {
-          Value t;
-          if (u == UnaryOp::Exp)
-            t = b().mul(rs, get(y));
-          else if (u == UnaryOp::Log)
-            t = b().div(rs, get(x));
-          else
-            t = b().mul(b().mul(rs, cf(2.0)), get(x));
-          const Value base = ow ? cf(0.0) : load_adj(c);
-          store_adj(c, b().add(base, t));
-          return true;
-        }
-        case UnaryOp::Sqrt: {
-          // cell += s / (2 y) unless y == 0 (then the cell keeps its value).
-          const Value ry = get(y);
-          const Value base = ow ? cf(0.0) : load_adj(c);
-          const Value t = b().div(rs, b().mul(cf(2.0), ry));
-          const Value z = b().cmp(Cond::Eq, ry, cf(0.0));
-          store_adj(c, b().select(z, base, b().add(base, t)));
-          return true;
-        }
-        default: {
-          const Value rx = get(x), ry = get(y);
-          const Value rc =
-              call_helper(unary_pb_fn(op.aux),
-                          Sig{Type::I32,
-                              {Type::I64, Type::I32, Type::I32, Type::F64,
-                               Type::F64, Type::F64, Type::I64},
-                              0b1000001},
-                          {F_, ci32((int32_t)op.aux), ci32(ow ? 1 : 0), rx, ry,
-                           rs, adj_addr(c)});
-          check_rc(rc);
-          return true;
-        }
+      const Value r = unary_pullback_into(
+          u, rs, [&] { return ow ? cf(0.0) : load_adj(c); },
+          [&] { return get(x); }, [&] { return get(y); });
+      if (r.valid()) {
+        store_adj(c, r);
+        return true;
       }
+      const Value rx = get(x), ry = get(y);
+      const Value rc =
+          call_helper(unary_pb_fn(op.aux),
+                      Sig{Type::I32,
+                          {Type::I64, Type::I32, Type::I32, Type::F64,
+                           Type::F64, Type::F64, Type::I64},
+                          0b1000001},
+                      {F_, ci32((int32_t)op.aux), ci32(ow ? 1 : 0), rx, ry, rs,
+                       adj_addr(c)});
+      check_rc(rc);
+      return true;
     }
     case AdjMode::BinaryRule: {
       const ValueId da = in(op, 0), db = in(op, 1), va = in(op, 2),
