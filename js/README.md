@@ -57,8 +57,11 @@ quantities, `generatedStart === fit.names.length`.
 ## Sampling and diagnostics
 
 Each `sample()` call runs one chain. stanli keeps a pool of workers, one per
-core up to a maximum of eight, so independent calls run at the same time. To
-run several chains, compile once and pass `mir` to each call:
+core up to a maximum of eight, so independent calls run at the same time.
+`configure({maxWorkers})` changes that limit. `compile()` and
+`sample({code})` go to a worker that already has the compiler when one is
+idle, and chains that get `mir` run on the other workers first. To run several chains, compile once and pass
+`mir` to each call:
 
 ```js
 import { compile, diagnose, sample } from "@seantalts/stanli";
@@ -114,6 +117,8 @@ mode does no PSIS resampling.
 | `diagnose(fit \| fits)` | Text diagnostic report for NUTS fits. |
 | `diagnoseReport(fit \| fits)` | `{ text, failed, unavailable }`: the report and its verdict as counts. |
 | `preload({chains})` | Start loading the compiler and WASM runtime in the background. |
+| `configure({maxWorkers})` | Set how many workers the pool may hold (`null` for the default). Returns `{maxWorkers}`. |
+| `dispose(reason)` | Terminate every worker and free its memory. Running and queued calls reject with `reason`; the next call starts fresh workers. |
 
 `data` is an object or JSON text. stanli passes `NaN` and infinities through
 as Stan expects. For live plots, `onLive` receives draws while NUTS runs, or
