@@ -937,31 +937,47 @@ let split_names state (s : stmt) =
   let rec expr (e : expr) =
     (match e.pattern with Var name -> note name | _ -> ());
     Expr.Pattern.fold (fun () e -> expr e) () e.pattern in
-  let rec stmt (s : stmt) =
-    (match s.pattern with
-    | Assignment (lvalue, _, _) -> note (lvalue_root lvalue)
-    | _ -> ());
-    Stmt.Pattern.fold (fun () e -> expr e) (fun () s -> stmt s) () s.pattern in
-  stmt s;
+  (* Statements are visited from a worklist rather than by recursion, since
+     an else-if chain nests one statement per branch. The worklist keeps the
+     order a recursive walk would use, so the error names the same variables
+     in the same order. *)
+  let rec walk = function
+    | [] -> ()
+    | `Expr e :: rest ->
+        expr e;
+        walk rest
+    | `Stmt (s : stmt) :: rest ->
+        (match s.pattern with
+        | Assignment (lvalue, _, _) -> note (lvalue_root lvalue)
+        | _ -> ());
+        let children =
+          Stmt.Pattern.fold
+            (fun acc e -> `Expr e :: acc)
+            (fun acc s -> `Stmt s :: acc)
+            [] s.pattern in
+        walk (List.rev_append children rest) in
+  walk [`Stmt s];
   List.rev !found
 
 (* A statement the pass cannot rewrite is left as it was, for the runtime to
    refuse, unless it names a tuple already split into leaves: the whole
    variable no longer exists, so that is a compile error. *)
+let keep_unsupported state (s : stmt) what =
+  (match s.pattern with
+  | Decl {decl_id; _} -> bind state decl_id None
+  | _ -> ());
+  (match split_names state s with
+  | [] -> ()
+  | names ->
+      raise
+        (Portable_mir.Not_supported
+           ( "stanli does not support " ^ what ^ " ("
+           ^ String.concat ", " names ^ ") yet" )));
+  [s]
+
 let rec rewrite_stmt state proc (s : stmt) : stmt list =
   try rewrite_stmt_exn state proc s
-  with Unsupported what ->
-    (match s.pattern with
-    | Decl {decl_id; _} -> bind state decl_id None
-    | _ -> ());
-    (match split_names state s with
-    | [] -> ()
-    | names ->
-        raise
-          (Portable_mir.Not_supported
-             ( "stanli does not support " ^ what ^ " ("
-             ^ String.concat ", " names ^ ") yet" )));
-    [s]
+  with Unsupported what -> keep_unsupported state s what
 
 and rewrite_body state proc (s : stmt) : stmt =
   scoped state (fun () ->
@@ -1099,12 +1115,7 @@ and rewrite_stmt_exn state proc (s : stmt) : stmt list =
   | Return (Some e) ->
       with_pre state loc (fun pre -> same (Return (Some (rewrite state pre e))))
   | Return None | Break | Continue | Skip -> [s]
-  | IfElse (cond, a, b) ->
-      with_pre state loc (fun pre ->
-          let cond = rewrite state pre cond in
-          let a = rewrite_body state proc a in
-          let b = Option.map (rewrite_body state proc) b in
-          same (IfElse (cond, a, b)))
+  | IfElse _ -> rewrite_if_chain state proc s
   | While (cond, body) ->
       let pre = ref [] in
       let cond' = rewrite state pre cond in
@@ -1164,6 +1175,54 @@ and rewrite_stmt_exn state proc (s : stmt) : stmt list =
   | Profile (name, body) ->
       scoped state (fun () -> same (Profile (name, rewrite_block state proc body)))
   | SList body -> same (SList (rewrite_block state proc body))
+
+(* An else-if chain nests each IfElse in the else arm of the one before,
+   either bare or as the only statement of a Block. Rewriting it by recursion
+   would use stack in proportion to the number of branches, which overflows
+   a small (JavaScript) stack, so the links are rewritten with loops.
+   Conditions, then arms, else-arm scopes and [finish] run in the same order
+   as a recursive rewrite, so temporaries get the same names. A link whose
+   condition the pass cannot rewrite is kept as [rewrite_stmt] would keep
+   it, together with the rest of the chain below it. *)
+and rewrite_if_chain state proc (top : stmt) : stmt list =
+  (* [links] holds the rewritten links, innermost first. Each link carries
+     how its statements go into the else arm of the link above it. *)
+  let rec up else_arm = function
+    | [] -> []
+    | ((s : stmt), wrap, pre, cond, a) :: rest -> (
+        let stmts =
+          finish state s.meta (List.rev !pre)
+            [{s with pattern= IfElse (cond, a, else_arm)}] in
+        match rest with [] -> stmts | _ -> up (Some (wrap stmts)) rest) in
+  let rec down links wrap (s : stmt) =
+    match s.pattern with
+    | IfElse (cond, a, b) -> (
+        match
+          let pre = ref [] in
+          let cond = rewrite state pre cond in
+          (pre, cond, rewrite_body state proc a)
+        with
+        | exception Unsupported what when not (List.is_empty links) ->
+            up (Some (wrap (keep_unsupported state s what))) links
+        | pre, cond, a -> (
+            let links = (s, wrap, pre, cond, a) :: links in
+            let open_scope () =
+              state.scopes <- Hashtbl.create 8 :: state.scopes in
+            match b with
+            | Some ({pattern= IfElse _; _} as inner) ->
+                open_scope ();
+                down links (block_of inner.meta) inner
+            | Some ({pattern= Block [({pattern= IfElse _; _} as inner)]; _} as blk)
+              ->
+                open_scope ();
+                down links (fun stmts -> {blk with pattern= Block stmts}) inner
+            | Some other -> up (Some (rewrite_body state proc other)) links
+            | None -> up None links))
+    | _ -> assert false in
+  let saved = state.scopes in
+  Fun.protect
+    ~finally:(fun () -> state.scopes <- saved)
+    (fun () -> down [] (block_of top.meta) top)
 
 and rewrite_nr_call state loc pre (kind : expr Fun_kind.t) args =
   let call kind args = [stmt loc (NRFunApp (kind, args))] in

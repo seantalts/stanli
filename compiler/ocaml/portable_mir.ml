@@ -238,14 +238,26 @@ let rec lvalue_identifiers set (base, _) =
   | Stmt.Pattern.LVariable name -> String.Set.add name set
   | LTupleProjection (inner, _) -> lvalue_identifiers set inner
 
-let rec stmt_identifiers set (s : Stmt.Located.t) =
-  let set =
-    match s.pattern with
-    | Decl {decl_id; _} -> String.Set.add decl_id set
-    | For {loopvar; _} -> String.Set.add loopvar set
-    | Assignment (lhs, _, _) -> lvalue_identifiers set lhs
-    | _ -> set in
-  Stmt.Pattern.fold expr_identifiers stmt_identifiers set s.pattern
+(* Statements are walked from a worklist rather than by recursion, since an
+   else-if chain nests one statement per branch. The result is a set, so the
+   visiting order does not matter. *)
+let stmt_identifiers set (s : Stmt.Located.t) =
+  let rec walk set = function
+    | [] -> set
+    | (s : Stmt.Located.t) :: rest ->
+        let set =
+          match s.pattern with
+          | Decl {decl_id; _} -> String.Set.add decl_id set
+          | For {loopvar; _} -> String.Set.add loopvar set
+          | Assignment (lhs, _, _) -> lvalue_identifiers set lhs
+          | _ -> set in
+        let set, rest =
+          Stmt.Pattern.fold
+            (fun (set, pending) e -> (expr_identifiers set e, pending))
+            (fun (set, pending) s -> (set, s :: pending))
+            (set, rest) s.pattern in
+        walk set rest in
+  walk set [s]
 
 let stmts_identifiers set = List.fold_left ~init:set ~f:stmt_identifiers
 

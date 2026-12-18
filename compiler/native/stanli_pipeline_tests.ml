@@ -2307,33 +2307,82 @@ let stack_safety_tests () =
       require (names = expected)
         ("else-if tuple-leaf names changed: " ^ String.concat ", " names))
     [false; true];
-  (* 4. A long chain compiled from source gives the same bytes whether or not
-        model-only pruning runs, since the model has no functions. *)
-  let branches = 2_000 in
-  let source =
-    let b = Buffer.create (branches * 40) in
+  (* 3b. The tuple split rewrites a chain far deeper than any stack allows
+         for recursion, and splits the tuple in every branch, the last one
+         included. *)
+  let is_tuple_decl (s : Stmt.Located.t) =
+    match s.pattern with
+    | Decl {decl_type; _} -> (
+        match Type.to_unsized decl_type with UTuple _ -> true | _ -> false)
+    | _ -> false in
+  List.iter
+    (fun blocks ->
+      let deep =
+        program_of
+          [else_if_chain ~blocks depth ~branch:(fun _ -> tuple_decl) ~tail:skip]
+          [] in
+      let split =
+        with_small_stack (fun () -> Stanli_tuples.scalarize deep) in
+      (* Follow the else arms down the chain, counting the branches whose
+         then arm still declares a whole tuple. *)
+      let rec walk seen whole (stmts : Stmt.Located.t list) =
+        match stmts with
+        | [{pattern= IfElse (_, then_arm, else_arm); _}]
+         |[{pattern= Block [{pattern= IfElse (_, then_arm, else_arm); _}]; _}]
+          -> (
+            let whole =
+              match then_arm.pattern with
+              | Block body when List.exists is_tuple_decl body -> whole + 1
+              | _ when is_tuple_decl then_arm -> whole + 1
+              | _ -> whole in
+            match else_arm with
+            | Some arm -> walk (seen + 1) whole [arm]
+            | None -> (seen + 1, whole))
+        | _ -> (seen, whole) in
+      let seen, whole = walk 0 0 split.log_prob in
+      require (seen = depth && whole = 0)
+        (Printf.sprintf
+           "tuple split of a deep chain: %d of %d branches, %d tuples left"
+           seen depth whole))
+    [false; true];
+  (* 4. A long chain compiled from source, on the stack that
+        [node --stack-size=256] gives, gives the same bytes whether or not
+        model-only pruning runs, since the model has no functions. With
+        [tuple], each branch also declares [real u = (x, x).1], so the tuple
+        split rewrites the whole chain. *)
+  let chain_source ~tuple branches =
+    let b = Buffer.create (branches * 60) in
     Buffer.add_string b "data { int k; }\nparameters { real x; }\nmodel {\n";
     for i = 1 to branches do
       Buffer.add_string b
-        (Printf.sprintf "  %sif (k == %d) target += %d * x;\n"
-           (if i = 1 then "" else "else ") i i)
+        (Printf.sprintf "  %sif (k == %d) { %starget += %d * x; }\n"
+           (if i = 1 then "" else "else ")
+           i
+           (if tuple then "real u = (x, x).1; target += u; " else "")
+           i)
     done;
     Buffer.add_string b "  else target += -0.5 * square(x);\n}\n";
     Buffer.contents b in
-  let portable model_only =
+  let portable ~model_only source =
     match
-      (Stanli_pipeline.compile_portable ~model_only ~model_name:"else_if_chain"
-         source)
+      (with_small_stack (fun () ->
+           Stanli_pipeline.compile_portable ~model_only
+             ~model_name:"else_if_chain" source))
         .result
     with
     | Ok encoded -> encoded
     | Error (Internal_error m | Unsupported m) ->
         failwith ("else-if chain did not compile: " ^ m)
     | Error (Frontend_error _) -> failwith "else-if chain did not parse" in
-  let full = portable false in
-  require (String.equal full (portable true))
-    "model-only pruning changed the bytes of a model without functions";
-  ignore (Wire.read full);
+  List.iter
+    (fun (tuple, branches) ->
+      let source = chain_source ~tuple branches in
+      let full = portable ~model_only:false source in
+      require
+        (String.equal full (portable ~model_only:true source))
+        "model-only pruning changed the bytes of a model without functions";
+      ignore (Wire.read full))
+    [(false, 1_000); (true, 500)];
   (* 5. Every pass reports exceptions as errors; none escapes to the
         embedding caller. *)
   (match Stanli_pipeline.guard (fun () -> raise Stack_overflow) with
