@@ -531,9 +531,11 @@ def test_callbacks_cannot_close_or_reenter_the_model_during_the_build():
         q = np.zeros(m.n_unconstrained)
         running = []
         seen = {}
+        marked = []
 
         def track(name, real):
             def call(*args):
+                marked.append((name, m._in_native_call))
                 running.append(name)
                 try:
                     return real(*args)
@@ -576,6 +578,10 @@ def test_callbacks_cannot_close_or_reenter_the_model_during_the_build():
                     m, seed=1, init=None if init is None else q)
         finally:
             sys.stdout = old
+        # Each C entry point starts with the Model marked as busy.
+        assert {name for name, _ in marked} == (
+            {"builder", "pathfinder"} if init is None else {"builder"}), marked
+        assert all(flag for _, flag in marked), (init, marked)
         # Pathfinder flushes while it runs; the builder's output arrives
         # when its capture ends, still inside its guarded call.
         assert seen, (init, "no output reached sys.stdout")

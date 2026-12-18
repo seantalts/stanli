@@ -120,3 +120,35 @@ test_that("bridge sampling explains that a fit without unconstrained draws canno
   expect_error(bridgesampling::bridge_sampler(advi, silent = TRUE),
                "unconstrained draws that NUTS stores")
 })
+
+test_that("bridge sampling on a laplace_whiten() model includes the Jacobian", {
+  skip_without_runtime()
+  skip_if_not_installed("bridgesampling")
+  # y[j] ~ normal(a[j], 1), a[j] ~ normal(mu, 1), mu ~ normal(0, 1), so
+  # y ~ normal(0, 2 I + 1 1') exactly. The whitening's log|det(L C)| is
+  # about 2.8 here, so an estimate without the Jacobian misses by that much.
+  y <- c(0.3, -1.2, 0.8, 1.5, 0.1, -0.6)
+  J <- length(y)
+  S <- 2 * diag(J) + 1
+  exact <- -0.5 * (J * log(2 * pi) + as.numeric(determinant(S)$modulus) +
+                     sum(y * solve(S, y)))
+  model <- stanli_model(code = "
+    data { int J; vector[J] y; }
+    parameters { real mu; @latent vector[J] a; }
+    model {
+      target += normal_lpdf(mu | 0, 1);
+      target += normal_lpdf(a | mu, 1);
+      target += normal_lpdf(y | a, 1);
+    }", data = list(J = J, y = y))
+  out <- suppressMessages(suppressWarnings(laplace_whiten(model, seed = 3)))
+  jacobian <- stanli:::whitening_log_jacobian(out$model$whitening, J + 1L)
+  expect_gt(abs(jacobian), 1)
+  set.seed(1)
+  plain <- bridgesampling::bridge_sampler(
+    sample_model(model, seed = 1, refresh = 0), silent = TRUE)
+  set.seed(1)
+  whitened <- bridgesampling::bridge_sampler(
+    sample_model(out$model, seed = 1, refresh = 0), silent = TRUE)
+  expect_equal(plain$logml, exact, tolerance = 0.05, scale = 1)
+  expect_equal(whitened$logml, exact, tolerance = 0.05, scale = 1)
+})

@@ -5008,7 +5008,7 @@ def test_to_arviz_separates_saved_warmup():
             sys.modules["arviz"] = orig_az
 
     try:
-        import arviz
+        import arviz  # noqa: F401
     except ImportError:
         return
     idata = with_w.to_arviz()
@@ -5016,6 +5016,44 @@ def test_to_arviz_separates_saved_warmup():
     assert np.array_equal(idata.posterior["mu"].values, no_w.draws("mu"))
     if hasattr(idata, "warmup_posterior"):
         assert idata.warmup_posterior["mu"].shape == (2, w)
+
+
+
+def test_sample_raises_a_callback_error_before_a_chain_failure():
+    # A progress callback error is raised ahead of the sampler's own
+    # failure, as in every other native run, since the failure may come
+    # from it.
+    model, _, _ = _conjugate_normal_model()
+
+    def fake_sampler(m, opts, metric_opts, refresh, _a, stats, out,
+                     progress_cb, *rest):
+        progress_cb(1, 1, 10, 1, 0, 0, None)
+        return 1
+
+    class BrokenStdout:
+        def write(self, text):
+            raise OSError("stdout is gone")
+
+        def flush(self):
+            pass
+
+    old_stdout = sys.stdout
+    sys.stdout = BrokenStdout()
+    try:
+        with mock.patch.object(stanli._lib, "stanli_sample_multi_metric",
+                               fake_sampler):
+            try:
+                model.sample(chains=1, seed=1, warmup=10, samples=10,
+                             refresh=1)
+            except OSError as exc:
+                assert "stdout is gone" in str(exc), exc
+            else:
+                raise AssertionError("the callback error was not raised")
+    finally:
+        sys.stdout = old_stdout
+    assert not model._in_native_call
+    lp, _ = model.log_prob_grad(np.array([0.0]))
+    assert np.isfinite(lp)
 
 
 def main():
