@@ -55,48 +55,64 @@ function structLayout(M, type) {
 // the given (seed, chainId), as output rows, draw-major.
 function nativeDraws(M, mir, dataJson, sampler, seed, chainId, warmup,
                      samples) {
-  const err = M._malloc(4096);
-  const mo = structLayout(M, "stanli_model_opts");
-  const modelOpts = M._malloc(mo.size);
-  M._stanli_model_opts_init(modelOpts);
-  new Uint32Array(M.HEAPF64.buffer, modelOpts + mo.fields.seed, 1)[0] = seed;
-  const model = M._stanli_model_new_with_opts(
-      M.stringToNewUTF8(mir), M.stringToNewUTF8(dataJson), modelOpts, err,
-      4096);
-  assert(model, M.UTF8ToString(err));
-  const n = Number(M._stanli_n_unconstrained(model));
-  const width = Number(M._stanli_n_output_columns(model));
-  const rows = M._malloc(8 * samples * width);
-  if (sampler === "nuts") {
-    const so = structLayout(M, "stanli_sample_opts");
-    const sm = structLayout(M, "stanli_metric_opts");
-    const opts = M._malloc(so.size);
-    const metric = M._malloc(sm.size);
-    M._stanli_sample_opts_init(opts);
-    M._stanli_metric_opts_init(metric);
-    const i32 = (f, v) => {
-      new Int32Array(M.HEAPF64.buffer, opts + so.fields[f], 1)[0] = v;
-    };
-    i32("seed", seed);
-    i32("chains", 1);
-    i32("chain_id", chainId);
-    i32("warmup", warmup);
-    i32("samples", samples);
-    assert.equal(M._stanli_sample_multi_metric(
-        model, opts, metric, 0, 0, 0, rows, 0, 0, 0, 0, 0, 0, err, 4096), 0,
-        M.UTF8ToString(err));
-  } else {
-    const draws = M._malloc(8 * samples * n);
-    assert.equal(M._stanli_sample_walnuts_stats_init(
-        model, seed, chainId, warmup, samples, 0, 2, 0, draws, 0, 0, 0, err,
-        4096), 0, M.UTF8ToString(err));
-    for (let s = 0; s < samples; ++s)
-      assert.equal(M._stanli_constrain(model, draws + 8 * s * n,
-                                       rows + 8 * s * width), 0);
+  // Every block is freed in the finally, whatever assertion fails first.
+  const blocks = [];
+  const malloc = (bytes) => {
+    const p = M._malloc(bytes);
+    blocks.push(p);
+    return p;
+  };
+  const cstr = (s) => {
+    const p = M.stringToNewUTF8(s);
+    blocks.push(p);
+    return p;
+  };
+  let model = 0;
+  try {
+    const err = malloc(4096);
+    const mo = structLayout(M, "stanli_model_opts");
+    const modelOpts = malloc(mo.size);
+    M._stanli_model_opts_init(modelOpts);
+    new Uint32Array(M.HEAPF64.buffer, modelOpts + mo.fields.seed, 1)[0] = seed;
+    model = M._stanli_model_new_with_opts(cstr(mir), cstr(dataJson), modelOpts,
+                                          err, 4096);
+    assert(model, M.UTF8ToString(err));
+    const n = Number(M._stanli_n_unconstrained(model));
+    const width = Number(M._stanli_n_output_columns(model));
+    const rows = malloc(8 * samples * width);
+    if (sampler === "nuts") {
+      const so = structLayout(M, "stanli_sample_opts");
+      const sm = structLayout(M, "stanli_metric_opts");
+      const opts = malloc(so.size);
+      const metric = malloc(sm.size);
+      M._stanli_sample_opts_init(opts);
+      M._stanli_metric_opts_init(metric);
+      const i32 = (f, v) => {
+        new Int32Array(M.HEAPF64.buffer, opts + so.fields[f], 1)[0] = v;
+      };
+      i32("seed", seed);
+      i32("chains", 1);
+      i32("chain_id", chainId);
+      i32("warmup", warmup);
+      i32("samples", samples);
+      assert.equal(M._stanli_sample_multi_metric(
+          model, opts, metric, 0, 0, 0, rows, 0, 0, 0, 0, 0, 0, err, 4096), 0,
+          M.UTF8ToString(err));
+    } else {
+      const draws = malloc(8 * samples * n);
+      assert.equal(M._stanli_sample_walnuts_stats_init(
+          model, seed, chainId, warmup, samples, 0, 2, 0, draws, 0, 0, 0, err,
+          4096), 0, M.UTF8ToString(err));
+      for (let s = 0; s < samples; ++s)
+        assert.equal(M._stanli_constrain(model, draws + 8 * s * n,
+                                         rows + 8 * s * width), 0);
+    }
+    const out = M.HEAPF64.slice(rows / 8, rows / 8 + samples * width);
+    return { out, width };
+  } finally {
+    if (model) M._stanli_model_free(model);
+    for (const p of blocks) M._free(p);
   }
-  const out = M.HEAPF64.slice(rows / 8, rows / 8 + samples * width);
-  M._stanli_model_free(model);
-  return { out, width };
 }
 
 // Chains of one run share a seed and differ by chain id, as in CmdStan,

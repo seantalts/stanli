@@ -9,7 +9,8 @@
 // counts come from one native call, NUTS passes no per-chain report buffer,
 // and the chain id of a request reaches every sampler. A worker keeps the
 // model of its last successful run for the next run that can use it, never
-// holds two models at once, and keeps none after a failed run.
+// holds two models at once, and keeps none after a failed run, including
+// a run whose Stan code fails to compile.
 //
 //   node tests/test_worker_leaks.cjs js/worker.js
 "use strict";
@@ -348,8 +349,16 @@ function openWorker(overrides) {
   const context = vm.createContext({
     performance, console, onmessage: null,
     importScripts: (asset) => {
-      if (asset === "stanli.js") context.createStanli = () => Promise.resolve(mock.M);
-      else throw new Error("unexpected asset: " + asset);
+      if (asset === "stanli.js") {
+        context.createStanli = () => Promise.resolve(mock.M);
+      } else if (asset === "stanli-compiler.js") {
+        // The code "bad" does not compile; any other compiles to its MIR.
+        context.stanli_compile = (_name, code) => code === "bad"
+            ? { errors: ["Syntax error"] }
+            : { result: "STANLI5:" + code, warnings: [] };
+      } else {
+        throw new Error("unexpected asset: " + asset);
+      }
     },
     postMessage: (msg) => messages.push(msg),
   });
@@ -752,6 +761,27 @@ function openWorker(overrides) {
                    fail === "failModelNew" ? 3 : 2, fail);
       w.mock.assertClean(fail + ", rebuilt", 1);
     }
+  }
+
+  // 14. A run whose Stan code fails to compile frees the kept model too,
+  // since the page forgets the worker's model on any error reply. The next
+  // run builds its model again.
+  {
+    const base = { dataJson: "{}", seed: 1, warmup: 2, samples: 3,
+                   sampler: "nuts" };
+    const w = openWorker({});
+    assert.ok((await w.send({ ...base, code: "model {}" })).final.done);
+    w.mock.assertClean("compile failure, kept", 1);
+    const { final } = await w.send({ ...base, code: "bad" });
+    assert.match(String(final.error), /Syntax error/);
+    w.mock.assertClean("compile failure", 0);
+    const { final: again, messages } = await w.send({ ...base,
+                                                      code: "model {}" });
+    assert.ok(again.done, JSON.stringify(again));
+    assert.ok(messages.some((m) => /lowering/.test(m.status)),
+              "the run after a compile failure builds its model again");
+    assert.equal(w.mock.stats().modelsBuilt, 2);
+    w.mock.assertClean("compile failure, rebuilt", 1);
   }
 
   console.log("test_worker_leaks OK");

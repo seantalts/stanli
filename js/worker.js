@@ -579,7 +579,14 @@ onmessage = async (e) => {
     let mir = req.mir;
     if (!mir) {
       say("compiling Stan -> MIR (stanc3)");
-      ({ mir } = compileMir(req.code));
+      try {
+        ({ mir } = compileMir(req.code));
+      } catch (err) {
+        // A failed run keeps no model, whatever the step that failed: the
+        // page forgets this worker's model on any error reply.
+        releaseModel(M);
+        throw err;
+      }
     }
     runModel(M, req, mir, t0, performance.now(), say);
   } catch (err) {

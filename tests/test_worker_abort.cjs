@@ -71,9 +71,12 @@ globalThis.Worker = class {
     else if (msg.cmd === "compile" && msg.code === "ok")
       reply = { done: { mir: "m", warnings: [] } };
     else if (msg.seed === 99) reply = done();
-    // A run of MIR "keep..." answers too. "keep-td" stands for a model with
-    // transformed data RNG, and "keep-fail" for a run that fails.
-    else if (/^keep/.test(msg.mir || "")) {
+    // A run of MIR or code "keep..." answers too. "keep-td" stands for a
+    // model with transformed data RNG, and "keep-fail" for a run that
+    // fails. A run of the code "bad" fails to compile.
+    else if (msg.cmd === "run" && msg.code === "bad")
+      reply = { error: "Syntax error", stanc: true };
+    else if (/^keep/.test(msg.mir || msg.code || "")) {
       reply = msg.mir === "keep-fail" ? { error: "run failed", stanc: false }
           : { done: { ...done().done, tdRng: msg.mir === "keep-td" } };
     }
@@ -670,6 +673,27 @@ function counted(signal, n = { added: 0, removed: 0 }) {
     assert.deepEqual(await runOn({ mir: "keep-b" }), [wa],
                      "a failed run's worker keeps no model");
     dispose();
+
+    // So does a run whose code fails to compile: a successful run of code
+    // "keep-c" on the second worker, then a compile failure there, and
+    // keep-c has no worker of its own.
+    {
+      const [wc, wd] = await runOn({ code: "keep-a" }, { code: "keep-c" });
+      assert.ok(wc !== wd && live()[0] === wc && live().length === 2);
+      assert.deepEqual(await runOn({ code: "keep-c" }), [wd],
+                       "a run of code goes to the worker that keeps it");
+      const held2 = sample({ mir: "m", seed: 98 });
+      await tick();
+      assert.equal(holder(98), wc);
+      const before2 = postLog.length;
+      await assert.rejects(sample({ code: "bad", seed: 1 }), /Syntax error/);
+      assert.equal(postLog[before2].worker, wd);
+      wc.reply();
+      await held2;
+      assert.deepEqual(await runOn({ code: "keep-c" }), [wc],
+                       "a failed compile's worker keeps no model");
+      dispose();
+    }
 
     // When both workers keep the model, a run with MIR leaves the
     // compiler's worker free, even though it comes first in the pool.

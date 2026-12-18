@@ -812,6 +812,9 @@ if(EMSCRIPTEN)
   # remembering this file; the R bridge resolves whatever subset it needs
   # (stanli_abi_version among it, which the hand-kept browser list missed).
   file(READ runtime/include/stanli/capi.h _capi_h)
+  # Configure again when capi.h changes, so the export list follows it.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+               runtime/include/stanli/capi.h)
   string(REGEX MATCHALL "(stanli|bs)_[a-zA-Z0-9_]+[ \t]*\\(" _capi_decls
          "${_capi_h}")
   set(_capi_names "")
