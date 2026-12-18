@@ -578,17 +578,21 @@ void check_reduce_rows() {
       k->backward(c);
       return out;
     };
-    std::vector<double> a0, a4;
+    std::vector<double> a0;
     const std::vector<double> one = run(nullptr, &a0);
     if (!thread_safe_build()) return;
-    ReduceExecutionContext team(4);
-    const int64_t before = dispatch_counts(ChunkLayer::Row).team;
-    const std::vector<double> four = run(&team, &a4);
-    expect_true("OP_REDUCE_ROWS: same values with a team" + tag, one == four);
-    expect_true("OP_REDUCE_ROWS: same adjoints with a team" + tag, a0 == a4);
-    if (performance_cores() >= 2)
-      expect_true("OP_REDUCE_ROWS ran on the team" + tag,
-                  dispatch_counts(ChunkLayer::Row).team >= before + 2);
+    for (const int threads : {2, 4}) {
+      ReduceExecutionContext team(threads);
+      const int64_t before = dispatch_counts(ChunkLayer::Row).team;
+      std::vector<double> a;
+      const std::vector<double> got = run(&team, &a);
+      const std::string on = " with a team of " + std::to_string(threads) + tag;
+      expect_true("OP_REDUCE_ROWS: same values" + on, one == got);
+      expect_true("OP_REDUCE_ROWS: same adjoints" + on, a0 == a);
+      if (row_threads(threads) > 1)
+        expect_true("OP_REDUCE_ROWS ran on the team" + on,
+                    dispatch_counts(ChunkLayer::Row).team >= before + 2);
+    }
   }
 }
 
