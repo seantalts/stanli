@@ -11,8 +11,8 @@
 // may turn -0.0 into +0.0). Beyond that:
 //   - Default keeps the order in which the target is summed but may fuse
 //     a * b + c into an FMA, may scale a repeated target term and may
-//     reassociate adjoint sums (merging or hoisting parameter-dependent
-//     values).
+//     reassociate adjoint sums (merging, forwarding or hoisting
+//     parameter-dependent values).
 //   - Fast also splits sums that are added to the target into one term each.
 #ifndef STANLI_STANLIR_PASSES_HPP
 #define STANLI_STANLIR_PASSES_HPP

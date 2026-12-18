@@ -123,11 +123,10 @@ int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
   vector<std::pair<OpId, OpId>> const_replace;          // (op, new const op)
   vector<std::tuple<OpId, OpId, OpId>> two_op_replace;  // (op, op1, op2)
   int n = 0;
-  // `out` takes the value of `x`: same shape, and an adjoint grouping the
-  // mode allows (a single-use x receives exactly what out would have).
+  // `out` takes the value of `x`, which has the same shape. An active x then
+  // sums out's adjoint contributions with its own, in another order.
   auto forward_to = [&](ValueId out, ValueId x) {
     if (!same_shape(m.type(out), m.type(x))) return false;
-    if (!may_regroup(I, x) && I.n_uses(x) != 1) return false;
     rm.set(out, x);
     ++n;
     return true;
@@ -155,8 +154,10 @@ int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
             if (const_all(m, I, b, 1.0)) forward_to(y, a);
             break;
           case BinaryOp::Pow:
-            // pow's pullback t * y * b / x is not exactly t.
-            if (const_all(m, I, b, 1.0) && may_regroup(I, a)) forward_to(y, a);
+            // pow(x, 1) is x for every x, NaN and the infinities included,
+            // and its derivative is exactly 1 (pow's pullback t * y * b / x
+            // rounds, and gives NaN at x = 0).
+            if (const_all(m, I, b, 1.0)) forward_to(y, a);
             break;
           case BinaryOp::Fmax:
           case BinaryOp::Fmin: {
@@ -2184,35 +2185,6 @@ IndexRel compare_index(const Module& m, const FnInfo& I, const Op& a, int fa,
   return IndexRel::Unknown;
 }
 
-// Whether Extract `e` of the element that single-element Insert `w` stores
-// may read the stored value v itself in every mode: v has no other reader,
-// and the Insert's result x' no other reader that sees that element, only
-// Inserts that overwrite it. The element's adjoint in x' is then the
-// Extract's adjoint alone, 0 + a, which the Insert's pullback adds to v's
-// zero adjoint; reading v directly, the Extract's readers add the same
-// terms to v's adjoint, in the same order, as they added them to the
-// Extract's.
-bool exact_forward(const Module& m, const FnInfo& I, OpId w, OpId e) {
-  const Op ins = m.op(w);
-  const ValueId v = m.in(ins, ins.n_in - 1), x = m.out(ins, 0);
-  // A function result counts as a use but has no user.
-  if (I.n_uses(v) != 1 || I.n_uses(x) != I.users[x.v].size()) return false;
-  const int count = ins.n_in - 2;
-  const Type& t = m.type(x);
-  bool read = false;
-  for (const auto& u : I.users[x.v]) {
-    const Op r = m.op(u.first);
-    if (u.first == e) {
-      read = true;
-      continue;
-    }
-    if (u.second != 0 || !single_element_insert(m, r) || r.n_in != ins.n_in ||
-        compare_index(m, I, ins, 1, r, 1, count, t) != IndexRel::Same)
-      return false;
-  }
-  return read;
-}
-
 int forward_stores(Module& m, uint32_t fn_idx, PassStats* st) {
   const FnInfo I = analyze(m, fn_idx);
   Remap rm;
@@ -2234,9 +2206,7 @@ int forward_stores(Module& m, uint32_t fn_idx, PassStats* st) {
         const IndexRel rel = compare_index(m, I, w, 1, e, 1, count, t);
         if (rel == IndexRel::Same) {
           const ValueId v = m.in(w, w.n_in - 1);
-          if (len(m, v) == 1 && m.type(v).elem == m.type(y).elem &&
-              ((may_regroup(I, v) && may_regroup(I, y)) ||
-               (src == m.in(e, 0) && exact_forward(m, I, d, oi)))) {
+          if (len(m, v) == 1 && m.type(v).elem == m.type(y).elem) {
             rm.set(y, v);
             ++n;
           }
@@ -2250,8 +2220,7 @@ int forward_stores(Module& m, uint32_t fn_idx, PassStats* st) {
       }
       if (w.kind == OpKind::Broadcast && w.n_in == 1) {
         const ValueId s = m.in(w, 0);
-        if (len(m, s) == 1 && m.type(s).elem == m.type(y).elem &&
-            may_regroup(I, s)) {
+        if (len(m, s) == 1 && m.type(s).elem == m.type(y).elem) {
           rm.set(y, s);
           ++n;
         }
@@ -2284,8 +2253,7 @@ int forward_stores(Module& m, uint32_t fn_idx, PassStats* st) {
           const ValueId part = m.in(w, p);
           const int64_t lp = len(m, part);
           if (k < off + lp) {
-            if (lp == 1 && m.type(part).elem == m.type(y).elem &&
-                may_regroup(I, part)) {
+            if (lp == 1 && m.type(part).elem == m.type(y).elem) {
               rm.set(y, part);
               ++n;
             }
@@ -2298,8 +2266,7 @@ int forward_stores(Module& m, uint32_t fn_idx, PassStats* st) {
       }
       break;
     }
-    if (!done && src != m.in(e, 0) && may_regroup(I, y) &&
-        may_regroup(I, src)) {
+    if (!done && src != m.in(e, 0)) {
       m.operands[e.first_in] = src;
       ++n;
     }

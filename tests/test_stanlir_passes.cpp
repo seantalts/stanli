@@ -395,6 +395,25 @@ Prog const_fold_program() {
   });
 }
 
+// pow(th, 1) is th for every th, so the identity applies to an active th
+// that other ops also read. The forwarded derivative is exactly 1, as in
+// Stan Math, whose pow returns the base for the exponent 1; pow's pullback
+// t * y * b / x rounds, and gives NaN at th = 0 or an infinite th, so the
+// parity points leave those out.
+void test_pow_one_forwards_active() {
+  const Prog before = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId p1 = b.binary(BinaryOp::Pow, th, b.constant(1.0));
+    b.target_add(b.binary(BinaryOp::Add, p1, b.unary(UnaryOp::Square, th)));
+  });
+  Prog p = before;
+  pass_const_fold_and_licm(p.m, p.fn, PassOptions{});
+  pass_dce_and_cleanup(p.m, p.fn);
+  expect_count("pow(th, 1) forwarded", count(p, OpKind::Binary, BinaryOp::Pow),
+               0);
+  check_parity("pow(th, 1)", before, p, {{0.7}, {-2.0}, {kNaN}});
+}
+
 void test_const_fold_scalar_and_vector() {
   // Without data, n stays a run-time value.
   Prog before = const_fold_program();
@@ -413,10 +432,10 @@ void test_const_fold_scalar_and_vector() {
   // e * six, w * th, th * 0 and cast(s) * th remain.
   expect_count("muls", count(p, OpKind::Binary, BinaryOp::Mul), 4);
   expect_count("x - x stays", count(p, OpKind::Binary, BinaryOp::Sub), 1);
-  // Identities apply only where the value they forward has no other use, so
-  // th + 0 stays while untaken th + 1 goes.
-  expect_count("keeps th + 0 (th has other uses)",
-               count(p, OpKind::Binary, BinaryOp::Add), 1);
+  // Identities apply to active values with other uses too: th + 0 goes, as
+  // does untaken th + 1.
+  expect_count("th + 0 goes (th has other uses)",
+               count(p, OpKind::Binary, BinaryOp::Add), 0);
   // IAdd(n, 0) and IMul(1, n) go; IMul(n, 0) becomes 0 and n - 0 goes.
   expect_count("int ops",
                count(p, OpKind::Binary, BinaryOp::IAdd) +
@@ -1751,12 +1770,12 @@ void test_store_forward_and_dead_stores() {
   pass_const_fold_and_licm(p.m, p.fn, o);  // index proofs
   pass_forward_stores_and_inplace(p.m, p.fn, o, &st);
   pass_dce_and_cleanup(p.m, p.fn);
-  // Forwards only values without an adjoint (e1 -> 0.5); active reads stay.
-  expect_true("inactive store forwarded", st.stores_forwarded >= 1);
+  // Forwards both inactive (e1 -> 0.5) and active (e0 -> a, r -> x) reads.
+  expect_true("stores forwarded", st.stores_forwarded >= 3);
   expect_true("dead stores", st.dead_stores_elided >= 2);
   expect_count("sin of the overwritten store gone",
                count(p, OpKind::Unary, UnaryOp::Sin), 1);
-  expect_count("active extracts kept", count(p, OpKind::Extract), 2);
+  expect_count("active extracts forwarded", count(p, OpKind::Extract), 0);
   expect_count("one concat", count(p, OpKind::Concat), 1);
   expect_true("inserts fewer",
               count(p, OpKind::Insert) < count(before, OpKind::Insert));
@@ -17877,6 +17896,7 @@ void test_merge_check_loops_keeps_proved_domains() {
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
+      {"pow_one_forwards_active", test_pow_one_forwards_active},
       {"const_fold_condition_chain", test_const_fold_condition_chain},
       {"const_fold_kernel_calls", test_const_fold_kernel_calls},
       {"const_fold_data_only_in_loops", test_const_fold_data_only_in_loops},

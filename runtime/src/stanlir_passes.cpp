@@ -30,13 +30,13 @@
 //
 // Adjoints. Each use of a value adds its contribution to the value's
 // adjoint cell, in reverse order. A rewrite that merges two
-// parameter-dependent values, or hoists one out of a loop, sums those
-// contributions in a different grouping. Default refuses
-// such rewrites for parameter-dependent F64 values; Fast allows them.
-// Default makes two exceptions: adjoints that are whole numbers (Cse), and
-// the adjoint of a loop-invariant scalar that a vectorized loop reads on
-// every trip, or of an element that it gathers on two trips
-// (pass_vectorize_for_interp).
+// parameter-dependent values, forwards one (an algebraic identity or a
+// stored element read back), or hoists one out of a loop, sums those
+// contributions in a different grouping. Default forwards such values
+// freely. It merges them in Cse only where their adjoints are whole numbers,
+// and hoists the adjoint of a loop-invariant scalar that a vectorized loop
+// reads on every trip, or of an element that it gathers on two trips
+// (pass_vectorize_for_interp); Fast allows every such rewrite.
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_passes.hpp>
