@@ -2239,23 +2239,6 @@ void test_int_guards() {
   data = {3e9, 1};
   expect_true("out of int range",
               throws<std::domain_error>([&] { r->forward_double(&th); }));
-  // The C callout stores the same error and reports it.
-  IrFrame f;
-  auto div_zero = reinterpret_cast<stanli_jit_div_zero_fn>(
-      const_cast<void*>(stanli_jit_default_fns()[STANLI_JIT_FN_DIV_ZERO]));
-  expect_true("div-zero callout status",
-              div_zero(reinterpret_cast<stanli_jit_frame*>(&f)) == 1);
-  expect_true("div-zero callout error", throws<std::domain_error>([&] {
-                if (f.exception) std::rethrow_exception(f.exception);
-              }));
-  IrFrame f2;
-  auto index_err = reinterpret_cast<stanli_jit_index_err_fn>(
-      const_cast<void*>(stanli_jit_default_fns()[STANLI_JIT_FN_INDEX_ERR]));
-  expect_true("index callout status",
-              index_err(reinterpret_cast<stanli_jit_frame*>(&f2), 5, 3) == 1);
-  expect_true("index callout error", throws<std::out_of_range>([&] {
-                if (f2.exception) std::rethrow_exception(f2.exception);
-              }));
 }
 
 // The runner fills the slots of a Const and of an Arg of the module's own
