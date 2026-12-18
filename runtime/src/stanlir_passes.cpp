@@ -30,13 +30,9 @@
 //
 // Adjoints. Each use of a value adds its contribution to the value's
 // adjoint cell, in reverse order. A rewrite that merges two
-// parameter-dependent values, or hoists one out of a loop, sums those
-// contributions in a different grouping. Default refuses
-// such rewrites for parameter-dependent F64 values; Fast allows them.
-// Default makes two exceptions: adjoints that are whole numbers (Cse), and
-// the adjoint of a loop-invariant scalar that a vectorized loop reads on
-// every trip, or of an element that it gathers on two trips
-// (pass_vectorize_for_interp).
+// parameter-dependent values, forwards one, or hoists one out of a loop
+// sums those contributions in a different grouping, which the default tier
+// allows.
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_passes.hpp>
@@ -2899,8 +2895,6 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
     pass_dce_and_cleanup(m, fn_idx, &st);
     check("dce_and_cleanup");
   }
-  // Before the term phases of Cse, which keep CmdStan's order for an input
-  // that such a loop also reads (block_mixed).
   if (opt.target_sums && role == FunctionRole::LogProb &&
       hoist_counted_terms(m, fn_idx, &st)) {
     check("hoist_counted_terms");

@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cfenv>
+#include <cstddef>
 #include <functional>
 
 #include "../src/regalloc.hpp"
@@ -1174,6 +1175,147 @@ void test_select_on_compare() {
               for (size_t i = 0; i < held.size(); ++i) st(b, held[i], (int)i);
               b.ret();
             });
+}
+
+// A Select of every type on a scalar compare of every type that only it
+// reads: the compare sets the flags and the select reads them (on x86-64
+// an integer Select on an f64 Eq or Ne does not fuse). Operands are the
+// compared values where the types match (so the result may take a dying
+// compare operand's register), other values, constant 0 and another
+// constant, with ten results live at once; the harness adds spills. The
+// last two pairs compare +0 and NaN (or 0x80000000) with a constant (-2
+// for integers, so that signed and unsigned conditions differ). Every condition
+// that the verifier allows for the compare's type is covered. Fused code is
+// smaller than the same select on a compare result that it must test.
+void test_select_on_any_compare() {
+  const Type cts[] = {Type::I32, Type::I64, Type::F64};
+  const Type rts[] = {Type::I32,  Type::I64,  Type::F64,
+                      Type::F64V, Type::I64V, Type::MV};
+  const std::vector<Cond> fconds = {Cond::Eq, Cond::Ne, Cond::Lt,  Cond::Le,
+                                    Cond::Gt, Cond::Ge, Cond::Ord, Cond::Uno};
+  const std::vector<Cond> iconds = {Cond::Eq,  Cond::Ne, Cond::Lt,  Cond::Le,
+                                    Cond::Gt,  Cond::Ge, Cond::Ult, Cond::Ule,
+                                    Cond::Ugt, Cond::Uge};
+  // f64 slots: 0 +0, 1 -0, 11 NaN, 7 2.5, 9 +inf; pairs 2, 3, 5 and 9
+  // hold a NaN. Integer pairs 4 and 5 compare a value with itself; slot 11
+  // is 0x80000000, negative as an i32. ys[8] and ys[9] are unused.
+  const int xs[] = {0, 1, 11, 7, 7, 11, 3, 0, 0, 11};
+  const int ys[] = {1, 0, 7, 11, 7, 11, 2, 9, 0, 0};
+  for (Type ct : cts)
+    for (Type rt : rts)
+      for (Cond c : ct == Type::F64 ? fconds : iconds) {
+        // A value of type rt from slot i (masks from a vector compare).
+        auto val = [rt](Builder& b, int i) {
+          if (rt != Type::MV) return ld(b, rt, i);
+          return b.cmp(i % 2 ? Cond::Lt : Cond::Ord, ld(b, Type::F64V, i),
+                       ld(b, Type::F64V, i + 3));
+        };
+        auto zero = [rt](Builder& b) {
+          switch (rt) {
+            case Type::I32:
+              return b.ci32(0);
+            case Type::I64:
+              return b.ci64(0);
+            case Type::F64:
+              return b.cf64(0.0);
+            default:
+              if (rt == Type::F64V) return b.splat(b.cf64(0.0));
+              const Value z = b.splat(b.ci64(0));
+              return rt == Type::MV ? b.bitcast(z, rt) : z;
+          }
+        };
+        auto other = [rt](Builder& b) {
+          switch (rt) {
+            case Type::I32:
+              return b.ci32(-5);
+            case Type::I64:
+              return b.ci64(0x123456789);
+            case Type::F64:
+              return b.cf64(-3.5);
+            default:
+              if (rt == Type::F64V) return b.splat(b.cf64(4.25));
+              const Value z = b.splat(b.ci64(-1));
+              return rt == Type::MV ? b.bitcast(z, rt) : z;
+          }
+        };
+        for (int W : {2, 4}) {
+          if (!is_vector(rt) && W != 2) continue;
+          check(
+              std::string("select ") + type_name(rt) + " on " + type_name(ct) +
+                  " " + cond_name(c) + " W=" + std::to_string(W),
+              [&](Builder& b) {
+                std::vector<Value> held;
+                for (int pair = 0; pair < 10; ++pair) {
+                  const Value x = ld(b, ct, xs[pair]);
+                  const Value y = pair < 8          ? ld(b, ct, ys[pair])
+                                  : ct == Type::I32 ? b.ci32(-2)
+                                  : ct == Type::I64 ? b.ci64(-2)
+                                                    : b.cf64(2.5);
+                  // The Select's operands come first: the compare
+                  // fuses only with the instruction right after it.
+                  Value u, v;
+                  switch (pair % 4) {
+                    case 0:
+                      u = rt == ct ? x : val(b, pair);
+                      v = rt == ct ? y : val(b, 9);
+                      break;
+                    case 1:
+                      u = zero(b);
+                      v = val(b, pair + 1);
+                      break;
+                    case 2:
+                      u = val(b, pair + 2);
+                      v = pair < 4 ? zero(b) : other(b);
+                      break;
+                    default:
+                      u = rt == ct ? y : val(b, 5);
+                      v = rt == ct ? x : val(b, pair);
+                      break;
+                  }
+                  const Value r = b.select(b.cmp(c, x, y), u, v);
+                  held.push_back(r);
+                }
+                for (size_t i = 0; i < held.size(); ++i) st(b, held[i], (int)i);
+                b.ret();
+              },
+              Type::Void, W);
+        }
+      }
+  // Code size: the same instructions with a load between the compare and
+  // the Select (which keeps them apart) and before the compare (fused).
+  for (const Target& t :
+       {Target::a64_neon(Abi::AAPCS64), Target::x64_sse41(Abi::SysV),
+        Target::x64_avx2(Abi::Win64)})
+    for (Type ct : cts)
+      for (Type rt : {Type::I64, Type::F64, Type::F64V}) {
+        size_t bytes[2] = {0, 0};
+        for (int apart = 0; apart < 2; ++apart) {
+          Function fn;
+          build_fn(
+              fn,
+              [&](Builder& b, bool) {
+                const Value u = ld(b, rt, 3), v = ld(b, rt, 4);
+                const Value x = ld(b, ct, 1), y = ld(b, ct, 2);
+                Value w;
+                if (!apart) w = ld(b, Type::I64, 5);
+                const Value k = b.cmp(Cond::Lt, x, y);
+                if (apart) w = ld(b, Type::I64, 5);
+                st(b, b.select(k, u, v), 0);
+                st(b, w, 1);
+                b.ret();
+              },
+              Sig{Type::Void, {Type::I64, Type::I64}}, t.f64_lanes(), false);
+          Code code;
+          std::string err;
+          expect(compile(fn, t, code, &err), "compile: " + err);
+          bytes[apart] = code.bytes.size();
+        }
+        expect(bytes[0] < bytes[1], std::string("fused select is smaller: ") +
+                                        type_name(rt) + " on " + type_name(ct) +
+                                        " on " + t.name() + " (" +
+                                        std::to_string(bytes[0]) + " vs " +
+                                        std::to_string(bytes[1]) + " bytes)");
+      }
 }
 
 // Integer operands that the emitters encode as immediates, at the edges
@@ -3228,6 +3370,312 @@ VLT_MSABI double* h_ptr_step_ms(double* p, double x) {
   return p + 1;
 }
 #endif
+// Loop-invariant code motion and scalar promotion (opt.cpp loop_licm),
+// checked in the optimized IR, and every program also run against the
+// interpreter. The loops run i = 0 .. 6 (n = in[64 + 4] & 7 = 7) through
+// a header that tests i < n.
+int count_op(const Function& fn, Op op, const std::vector<uint32_t>& blocks) {
+  int n = 0;
+  for (uint32_t b : blocks)
+    for (uint32_t id : fn.blocks[b].insts) n += fn.insts[id].op == op;
+  return n;
+}
+void test_loop_licm() {
+  uint32_t head = 0, body_b = 0, arm_b = 0, join_b = 0;
+  // A chain of invariant values, each reading the last: a readonly load,
+  // f64 ops, a conversion and an integer And. Moves to the preheader in one
+  // pass. The indexed load that the And feeds stays: its index is computed
+  // in the loop, so the load may be readable only there.
+  const auto chain = [&](Builder& b, bool) {
+    Value in = b.arg(0);
+    Value n = b.band(ld(b, Type::I64, 4), b.ci64(7));
+    const Block h = b.block({Type::I64, Type::F64}), body = b.block(),
+                done = b.block();
+    head = h.id;
+    body_b = body.id;
+    b.br(h, {b.ci64(0), b.cf64(0)});
+    b.set_block(h);
+    Value i = b.param(h, 0), acc = b.param(h, 1);
+    b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+    b.set_block(body);
+    Value a = b.load(Type::F64, in, 8 * 7, kInTag);  // 2.5
+    Value s = b.sqrt(b.mul(a, a));
+    Value k = b.band(b.f64_to_i64(s), b.ci64(7));
+    Value e = b.load_idx(Type::F64, in, k, 3, kInTag);
+    // Constants made in the loop (and nowhere before it) move with the
+    // ops that read them.
+    Value v = b.add(b.mul(e, b.mul(s, b.cf64(-1.75))), b.i64_to_f64(k));
+    b.br(h, {b.add(i, b.ci64(1)), b.add(acc, v)});
+    b.set_block(done);
+    st(b, acc, 5);
+    b.ret();
+  };
+  check_ms("licm: chain of loads and pure ops", chain);
+  {
+    const Function fn = optimized(chain);
+    const std::vector<uint32_t> hot = {head, body_b};
+    int left = 0;
+    for (Op op :
+         {Op::Mul, Op::Sqrt, Op::F64ToI64, Op::And, Op::I64ToF64, Op::ConstF64})
+      left += count_op(fn, op, hot);
+    // The loop keeps the indexed load e, e * (s * -1.75) (one Mul), the
+    // Adds, the compare and the branches.
+    const int loads = count_op(fn, Op::Load, hot);
+    expect(left == 1 && loads == 1,
+           "licm: chain left in the loop: " + std::to_string(left) +
+               " ops and " + std::to_string(loads) + " loads");
+  }
+  // The same invariant loads on both arms of a branch in the loop (a
+  // readonly one and one that nothing in the loop stores) end up as one
+  // load each in the preheader.
+  const auto arms = [&](Builder& b, bool) {
+    Value in = b.arg(0), out = b.arg(1);
+    Value n = b.band(ld(b, Type::I64, 4), b.ci64(7));
+    b.store(b.cf64(0.25), out, 816, kOutFTag);
+    const Block h = b.block({Type::I64, Type::F64}), body = b.block(),
+                l = b.block(), r = b.block(), join = b.block({Type::F64}),
+                done = b.block();
+    b.br(h, {b.ci64(0), b.cf64(0)});
+    b.set_block(h);
+    Value i = b.param(h, 0), acc = b.param(h, 1);
+    b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+    b.set_block(body);
+    b.br_cond(b.cmp(Cond::Eq, b.band(i, b.ci64(1)), b.ci64(0)), l, {}, r, {});
+    for (int arm = 0; arm < 2; ++arm) {
+      b.set_block(arm ? r : l);
+      Value x = b.load(Type::F64, in, 24, kInTag);
+      Value y = b.load(Type::F64, out, 816, kOutFTag);
+      b.br(join, {arm ? b.sub(x, y) : b.add(x, y)});
+    }
+    b.set_block(join);
+    b.br(h, {b.add(i, b.ci64(1)), b.add(acc, b.param(join, 0))});
+    b.set_block(done);
+    st(b, acc, 5);
+    b.ret();
+  };
+  check_ms("licm: loads from both arms", arms);
+  {
+    const Function fn = optimized(arms);
+    const int nin = count_mem(fn, Op::Load, Type::F64, 24),
+              nout = count_mem(fn, Op::Load, Type::F64, 816);
+    expect(nin == 1 && nout <= 1,
+           "licm: loads from both arms in the preheader: " +
+               std::to_string(nin) + " and " + std::to_string(nout));
+  }
+  // Promotion with more words than the budget: 16 f64 words out[100 + j]
+  // updated in the loop, the first 4 twice (once on each side of a join,
+  // so that forwarding leaves both), and 2 i64 words. Each class keeps
+  // its own budget for its most accessed words.
+  constexpr int kWords = 16, kHot = 4;
+  const auto many = [&](Builder& b, bool) {
+    Value in = b.arg(0), out = b.arg(1);
+    Value n = b.band(ld(b, Type::I64, 4), b.ci64(7));
+    const Block h = b.block({Type::I64}), body = b.block(), l = b.block(),
+                r = b.block(), join = b.block(), done = b.block();
+    head = h.id;
+    body_b = body.id;
+    arm_b = l.id;
+    join_b = join.id;
+    b.br(h, {b.ci64(0)});
+    b.set_block(h);
+    Value i = b.param(h, 0);
+    b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+    b.set_block(body);
+    Value e = b.load_idx(Type::F64, in, i, 3, kInTag);
+    // Cold words first: discovery order alone would take them.
+    for (int j = kWords; j-- > 0;) {
+      Value w = b.load(Type::F64, out, 800 + 8 * j, kOutFTag);
+      b.store(b.add(w, e), out, 800 + 8 * j, kOutFTag);
+    }
+    for (int j = 0; j < 2; ++j) {
+      Value w = b.load(Type::I64, out, 1600 + 8 * j, kOutITag);
+      b.store(b.add(w, i), out, 1600 + 8 * j, kOutITag);
+    }
+    b.br_cond(b.cmp(Cond::Eq, b.band(i, b.ci64(1)), b.ci64(0)), l, {}, r, {});
+    b.set_block(l);
+    b.br(join, {});
+    b.set_block(r);
+    b.br(join, {});
+    b.set_block(join);
+    for (int j = 0; j < kHot; ++j) {
+      Value w = b.load(Type::F64, out, 800 + 8 * j, kOutFTag);
+      b.store(b.mul(w, b.cf64(0.5)), out, 800 + 8 * j, kOutFTag);
+    }
+    b.br(h, {b.add(i, b.ci64(1))});
+    b.set_block(done);
+    b.ret();
+  };
+  check_ms("licm: promotion past the budget", many);
+  for (int budget : {-1, 0, 2, 100}) {
+    Function fn;
+    {
+      Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+      many(b, false);
+    }
+    OptOptions oo;
+    oo.promote_budget[1] = budget;
+    optimize(fn, oo);
+    std::string err;
+    expect(verify(fn, &err), "licm: budget verifies: " + err);
+    const std::vector<uint32_t> loop = {head, body_b, arm_b, join_b};
+    int promoted = 0, hot_promoted = 0;
+    for (int j = 0; j < kWords; ++j) {
+      const bool in_mem =
+          count_mem(fn, Op::Load, Type::F64, 800 + 8 * j, loop) +
+              count_mem(fn, Op::Store, Type::F64, 800 + 8 * j, loop) >
+          0;
+      promoted += !in_mem;
+      hot_promoted += !in_mem && j < kHot;
+    }
+    const int want = budget < 0 ? 12 : std::min(budget, kWords);
+    int ints = 0;
+    for (int j = 0; j < 2; ++j)
+      ints += count_mem(fn, Op::Load, Type::I64, 1600 + 8 * j, loop);
+    expect(
+        promoted == want && hot_promoted == std::min(want, kHot) && ints == 0,
+        "licm: budget " + std::to_string(budget) + ": " +
+            std::to_string(promoted) + " f64 words promoted (" +
+            std::to_string(hot_promoted) + " hot), " + std::to_string(ints) +
+            " i64 loads left");
+  }
+  // WebAssembly's default budget (64) promotes all 16 words: the module
+  // is the one with a budget of 1000, not the one with optimize()'s 12.
+  {
+    Function fn;
+    {
+      Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+      many(b, false);
+    }
+    std::vector<uint8_t> mods[3];
+    for (int k = 0; k < 3; ++k) {
+      WasmOptions wo;
+      if (k) wo.passes.promote_budget[1] = k == 1 ? 12 : 1000;
+      WasmModule m;
+      std::string err;
+      expect(compile_wasm({{&fn, "f"}}, wo, m, &err), "wasm: " + err);
+      mods[k] = m.bytes;
+    }
+    expect(mods[0] == mods[2] && mods[0] != mods[1],
+           "licm: WebAssembly promotes past 12 words");
+  }
+}
+
+// OptOptions' fields from before promote_budget keep their positions, so
+// that positional initializers written for them mean the same.
+static_assert(offsetof(OptOptions, hoist) < offsetof(OptOptions, promote) &&
+                  offsetof(OptOptions, promote) < offsetof(OptOptions, exits) &&
+                  offsetof(OptOptions, exits) <
+                      offsetof(OptOptions, promote_budget),
+              "OptOptions: new fields go after exits");
+void test_opt_options_order() {
+  const OptOptions o{true, true, false};
+  expect(o.hoist && o.promote && !o.exits && o.promote_budget[0] == -1 &&
+             o.promote_budget[1] == -1,
+         "OptOptions{true, true, false} turns off exits only");
+  const OptOptions o2{false, false, true, {3, 4}};
+  expect(!o2.hoist && !o2.promote && o2.exits && o2.promote_budget[0] == 3 &&
+             o2.promote_budget[1] == 4,
+         "OptOptions: promote_budget comes after exits");
+}
+
+// A movable access may run wherever its operands were defined before
+// LICM, not wherever LICM later moves them. f(n, p) runs a top-tested loop
+// n times whose body computes q = p - 8 and reads [q] (movable). Hoisting
+// the pure q must not carry the access into the preheader: with n = 0 and
+// p = nullptr, the preheader would read address -8.
+//   kind 0: a readonly load of [q] (loop-invariant load motion);
+//   kind 1: a load and a store of [q], and (double)q, which always moves
+//           and takes q with it (scalar promotion's preheader load).
+void test_licm_address_in_loop() {
+  const MemTag kRo{kIn, true, true}, kRw{kOutF, false, true};
+  for (int kind = 0; kind < 2; ++kind) {
+    const std::string what =
+        std::string("licm: address computed in the loop (") +
+        (kind ? "promotion" : "load") + ")";
+    const Sig sig{Type::F64, {Type::I64, Type::I64}};
+    Function fn;
+    uint32_t pre = 0;
+    {
+      Builder b(fn, Target::host().lanes, sig);
+      Value n = b.arg(0), p = b.arg(1);
+      const Block h = b.block({Type::I64, Type::F64}), body = b.block(),
+                  done = b.block();
+      pre = b.current().id;
+      b.br(h, {b.ci64(0), b.cf64(0)});
+      b.set_block(h);
+      Value i = b.param(h, 0), acc = b.param(h, 1);
+      b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+      b.set_block(body);
+      Value q = b.sub(p, b.ci64(8));
+      Value v;
+      // i64_to_f64(q) moves to the preheader and takes q with it.
+      if (kind == 0) {
+        v = b.add(b.load(Type::F64, q, 0, kRo), b.i64_to_f64(q));
+      } else {
+        Value w = b.load(Type::F64, q, 0, kRw);
+        b.store(b.add(w, b.cf64(1)), q, 0, kRw);
+        v = b.i64_to_f64(q);
+      }
+      b.br(h, {b.add(i, b.ci64(1)), b.add(acc, v)});
+      b.set_block(done);
+      b.ret(acc);
+    }
+    // optimize() must leave IR whose tags still hold, so that a second
+    // optimize() (or compile(), which optimizes again) cannot move the
+    // load ahead of the loop either.
+    Function once = fn;
+    optimize(once);
+    for (int round = 1; round <= 2; ++round) {
+      Function o = once;
+      if (round == 2) optimize(o);
+      std::string err;
+      expect(verify(o, &err), what + ": verifies: " + err);
+      const int pre_mem = count_op(o, Op::Load, {pre});
+      expect(pre_mem == 0, what + ": " + std::to_string(pre_mem) +
+                               " loads in the preheader after " +
+                               std::to_string(round) + " optimize()");
+    }
+    if (!install_supported() || !host_can_run(Target::host())) continue;
+    // The raw IR, and the IR that optimize() returned, through compile().
+    for (int pass = 0; pass < 2; ++pass) {
+      const std::string how = what + (pass ? " after optimize()" : "");
+      Code code;
+      std::string err;
+      if (!compile(pass ? once : fn, Target::host(), code, &err)) {
+        expect(false, how + ": compile: " + err);
+        continue;
+      }
+      ExecMem m;
+      if (!install(code, m, &err)) {
+        expect(false, how + ": install: " + err);
+        continue;
+      }
+      using F = double (*)(int64_t, const void*);
+      const F f = entry_as<F>(m);
+      double buf[2] = {2.5, -1};
+      const double r = f(3, &buf[1]);
+      const double qd = (double)(int64_t)(intptr_t)&buf[0];
+      double want = 0;
+      for (int k = 0; k < 3; ++k) want += kind ? qd : 2.5 + qd;
+      expect(r == want && buf[0] == (kind ? 5.5 : 2.5),
+             how + ": n = 3 gives " + std::to_string(r) +
+                 " and [q] = " + std::to_string(buf[0]));
+#ifndef _WIN32
+      // In a child, so that a fault shows as a failure.
+      const pid_t pid = fork();
+      if (pid == 0) _exit(f(0, nullptr) == 0 ? 0 : 1);
+      int status = 0;
+      waitpid(pid, &status, 0);
+      expect(
+          WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          how + ": n = 0, p = nullptr (status " + std::to_string(status) + ")");
+#else
+      expect(f(0, nullptr) == 0, how + ": n = 0, p = nullptr");
+#endif
+      release(m);
+    }
+  }
+}
 
 // Pointer arguments and results (Sig::ptr_args and ptr_ret, as sig_of
 // marks them): 64-bit targets pass them as i64, WebAssembly as i32, in the
@@ -3334,6 +3782,10 @@ int main() {
   test_const_operands();
   test_branch_on_compare();
   test_select_on_compare();
+  test_select_on_any_compare();
+  test_loop_licm();
+  test_licm_address_in_loop();
+  test_opt_options_order();
   test_wide_args();
   test_large_frames();
   test_frame_limit();

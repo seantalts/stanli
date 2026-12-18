@@ -261,97 +261,51 @@ class BlockCalloutDef:
 
 
 # Single-source BLOCK_* callout registry.
-# Numeric jit_fn_id values 43..53 follow _JIT_FNS_BASE (ABI 9).
+# Numeric jit_fn_id values 0..10, the order of stanli_jit_fn_id.
 BLOCK_CALLOUTS: Tuple[BlockCalloutDef, ...] = (
     BlockCalloutDef(
-        "BLOCK_LOG", "Unary", "Log", 43, 1, "block_log", "jit_block_log",
+        "BLOCK_LOG", "Unary", "Log", 0, 1, "block_log", "jit_block_log",
     ),
     BlockCalloutDef(
-        "BLOCK_EXP", "Unary", "Exp", 44, 1, "block_exp", "jit_block_exp",
+        "BLOCK_EXP", "Unary", "Exp", 1, 1, "block_exp", "jit_block_exp",
     ),
     BlockCalloutDef(
-        "BLOCK_LOG1P", "Unary", "Log1p", 45, 1, "block_log1p_unchecked", "jit_block_log1p",
+        "BLOCK_LOG1P", "Unary", "Log1p", 2, 1, "block_log1p_unchecked", "jit_block_log1p",
         for_block_req_aux0=True,
     ),
     BlockCalloutDef(
-        "BLOCK_POW", "Binary", "Pow", 46, 2, "block_pow", "jit_block_pow",
+        "BLOCK_POW", "Binary", "Pow", 3, 2, "block_pow", "jit_block_pow",
     ),
     BlockCalloutDef(
-        "BLOCK_LOG1M", "Unary", "Log1m", 47, 1, "block_log1m_unchecked", "jit_block_log1m",
+        "BLOCK_LOG1M", "Unary", "Log1m", 4, 1, "block_log1m_unchecked", "jit_block_log1m",
     ),
     BlockCalloutDef(
-        "BLOCK_LGAMMA", "Unary", "Lgamma", 48, 1, "block_lgamma", "jit_block_lgamma",
+        "BLOCK_LGAMMA", "Unary", "Lgamma", 5, 1, "block_lgamma", "jit_block_lgamma",
         vec_callout=True, adj_slope_fn="BLOCK_DIGAMMA",
     ),
     BlockCalloutDef(
-        "BLOCK_DIGAMMA", "Unary", "Digamma", 49, 1, "block_digamma", "jit_block_digamma",
+        "BLOCK_DIGAMMA", "Unary", "Digamma", 6, 1, "block_digamma", "jit_block_digamma",
         vec_callout=True,
     ),
     BlockCalloutDef(
-        "BLOCK_ERFC", "Unary", "Erfc", 50, 1, "block_erfc", "jit_block_erfc",
+        "BLOCK_ERFC", "Unary", "Erfc", 7, 1, "block_erfc", "jit_block_erfc",
         vec_callout=True,
     ),
     BlockCalloutDef(
-        "BLOCK_LOG1P_EXP", "Unary", "Log1pExp", 51, 1, "block_log1p_exp", "jit_block_log1p_exp",
+        "BLOCK_LOG1P_EXP", "Unary", "Log1pExp", 8, 1, "block_log1p_exp", "jit_block_log1p_exp",
         vec_callout=True, adj_slope_fn="BLOCK_INV_LOGIT",
     ),
     BlockCalloutDef(
-        "BLOCK_INV_LOGIT", "Unary", "InvLogit", 52, 1, "block_inv_logit", "jit_block_inv_logit",
+        "BLOCK_INV_LOGIT", "Unary", "InvLogit", 9, 1, "block_inv_logit", "jit_block_inv_logit",
         vec_callout=True,
     ),
     BlockCalloutDef(
-        "BLOCK_LBETA", "Binary", "Lbeta", 53, 2, "block_lbeta", "jit_block_lbeta",
+        "BLOCK_LBETA", "Binary", "Lbeta", 10, 2, "block_lbeta", "jit_block_lbeta",
     ),
 )
 
-# stanli_jit_fn_id table (stanli_jit.h). Must match the C enum order exactly.
-_JIT_FNS_BASE: Tuple[Tuple[int, str], ...] = (
-    (0, "CALL_KERNEL"),
-    (1, "TAPE_GROW"),
-    (2, "REJECT"),
-    (3, "DIV_ZERO"),
-    (4, "INDEX_ERR"),
-    (5, "EXP"),
-    (6, "LOG"),
-    (7, "LOG1P"),
-    (8, "EXPM1"),
-    (9, "SIN"),
-    (10, "COS"),
-    (11, "TAN"),
-    (12, "POW"),
-    (13, "LGAMMA"),
-    (14, "ERF"),
-    (15, "ERFC"),
-    (16, "FLOOR"),
-    (17, "CEIL"),
-    (18, "TRUNC"),
-    (19, "ROUND"),
-    (20, "TANH"),
-    (21, "SINH"),
-    (22, "COSH"),
-    (23, "ATAN"),
-    (24, "ASIN"),
-    (25, "ACOS"),
-    (26, "SPECIAL_VALUE"),
-    (27, "SPECIAL_PULLBACK"),
-    (28, "MESSAGE_SPEC"),
-    (29, "CALL_KERNEL_DYN"),
-    (30, "CHECK_INDEX"),
-    (31, "UNARY_VALUE"),
-    (32, "UNARY_PULLBACK"),
-    (33, "BINARY_VALUE"),
-    (34, "BINARY_PULLBACK"),
-    (35, "DOT_VALUE"),
-    (36, "DOT_PULLBACK"),
-    (37, "BULK_ZERO"),
-    (38, "BULK_COPY"),
-    (39, "BULK_FILL"),
-    (40, "BULK_ADD_ADJ"),
-    (41, "BULK_GATHER"),
-    (42, "BULK_SCATTER_ADD"),
-)
-
-JIT_FNS: Tuple[Tuple[int, str], ...] = _JIT_FNS_BASE + tuple(
+# stanli_jit_fn_id (stanli_jit.h): the block callouts, in enum order.
+JIT_FNS: Tuple[Tuple[int, str], ...] = tuple(
     (bc.jit_fn_id, bc.name) for bc in BLOCK_CALLOUTS
 )
 

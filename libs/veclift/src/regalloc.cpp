@@ -48,14 +48,18 @@ bool imm_b(const Function& fn, const Inst& in, const RegInfo& ri, int64_t* v) {
   return ok;
 }
 
-bool fmov_imm8(uint64_t bits) {
-  for (uint64_t imm8 = 0; imm8 < 256; ++imm8) {
-    const uint64_t sign = imm8 >> 7, b = (imm8 >> 6) & 1u,
-                   cd = (imm8 >> 4) & 3u, mant = imm8 & 15u;
-    const uint64_t exp = (b ^ 1u) << 10 | (b ? 0xFFu : 0u) << 2 | cd;
-    if ((sign << 63 | exp << 52 | mant << 48) == bits) return true;
-  }
-  return false;
+bool can_fuse_cmp(const Function& fn, const Inst& user, uint32_t cmp,
+                  const RegInfo& ri) {
+  if (cmp >= fn.insts.size() || user.a != cmp) return false;
+  const Inst& c = fn.insts[cmp];
+  if (c.op != Op::Cmp) return false;
+  const Type st = fn.insts[c.a].type;
+  if (st != Type::I32 && st != Type::I64 && st != Type::F64) return false;
+  if (user.op == Op::BrCond || user.op == Op::TrapIf) return true;
+  if (user.op != Op::Select) return false;
+  if (ri.a64 || st != Type::F64 || !is_int_scalar(user.type)) return true;
+  const Cond k = (Cond)c.aux;
+  return k != Cond::Eq && k != Cond::Ne;
 }
 
 std::vector<uint8_t> pick_intervals(const std::vector<int32_t>& start,
@@ -222,24 +226,26 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   const std::vector<uint32_t> rpo_order = rpo(fn);
   const std::vector<uint32_t> idom = dominators(fn, rpo_order);
 
+  // Predecessors of each block that a path reaches, in reverse post-order.
+  // A branch with both edges to one block lists it twice, consecutively.
+  std::vector<std::vector<uint32_t>> preds(nb);
+  for (uint32_t b : rpo_order) {
+    Function::Edge e[2];
+    const int ns = fn.succs(fn.insts[fn.blocks[b].insts.back()], e);
+    for (int k = 0; k < ns; ++k) preds[e[k].block].push_back(b);
+  }
   // Cold blocks (BlockData::cold, and blocks that only cold blocks reach)
   // are emitted after the hot ones. For allocation each sits right after
   // its nearest hot dominator: a branch to it leaves every register as it
   // was at that block's end, so intervals that run into it stay short.
   std::vector<uint8_t> cold(nb, 0);
   {
-    std::vector<std::vector<uint32_t>> pr(nb);
     std::vector<uint8_t> seen(nb, 0);
-    for (uint32_t b : rpo_order) {
-      Function::Edge e[2];
-      const int ns = fn.succs(fn.insts[fn.blocks[b].insts.back()], e);
-      for (int k = 0; k < ns; ++k) pr[e[k].block].push_back(b);
-    }
     for (uint32_t b : rpo_order) {
       seen[b] = 1;
       if (b == 0) continue;
-      bool all_cold = !pr[b].empty();
-      for (uint32_t p : pr[b]) all_cold &= seen[p] && cold[p];
+      bool all_cold = !preds[b].empty();
+      for (uint32_t p : preds[b]) all_cold &= seen[p] && cold[p];
       cold[b] = fn.blocks[b].cold || all_cold;
     }
   }
@@ -263,13 +269,7 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
       if (cold[b]) out.order.push_back(b);
   }
 
-  // Predecessors and loop depth (natural loops of back edges).
-  std::vector<std::vector<uint32_t>> preds(nb);
-  for (uint32_t b : order) {
-    Function::Edge e[2];
-    const int ns = fn.succs(fn.insts[fn.blocks[b].insts.back()], e);
-    for (int k = 0; k < ns; ++k) preds[e[k].block].push_back(b);
-  }
+  // Loop depth (natural loops of back edges).
   std::vector<int> depth(nb, 0);
   out.loop_head.assign(nb, 0);
   {
@@ -303,6 +303,32 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
       }
     }
   }
+
+  // Compares that the next instruction lowers (can_fuse_cmp). Such a Cmp
+  // gets no interval, and its operands are read at that instruction.
+  out.fused.assign(nv, 0);
+  {
+    std::vector<uint32_t> uses(nv, 0);
+    for (uint32_t b : order)
+      for (uint32_t id : fn.blocks[b].insts)
+        for_each_operand(fn, fn.insts[id], [&](uint32_t u) { ++uses[u]; });
+    for (uint32_t b : order) {
+      const std::vector<uint32_t>& is = fn.blocks[b].insts;
+      for (size_t i = 1; i < is.size(); ++i)
+        if (uses[is[i - 1]] == 1 &&
+            can_fuse_cmp(fn, fn.insts[is[i]], is[i - 1], ri))
+          out.fused[is[i - 1]] = 1;
+    }
+  }
+  // Calls f(u, late) for each register operand u of instruction id, with
+  // late = 2 when the next instruction (2 positions on) reads it for a
+  // fused Cmp id. A fused Cmp operand is never read from a register.
+  auto reads = [&](uint32_t id, auto&& f) {
+    const int32_t late = out.fused[id] ? 2 : 0;
+    for_each_reg_operand(fn, fn.insts[id], ri, [&](uint32_t u) {
+      if (!out.fused[u]) f(u, late);
+    });
+  };
 
   // Positions.
   std::vector<int32_t> ipos(nv, -1), bstart(nb, -1), bend(nb, -1);
@@ -342,12 +368,12 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     }
     for (uint32_t id : bd.insts) {
       const Inst& in = fn.insts[id];
-      if (in.type != Type::Void && in.op != Op::Store) {
+      if (in.type != Type::Void && in.op != Op::Store && !out.fused[id]) {
         start[id] = end[id] = ipos[id];
         weight[id] += f;
       }
-      for_each_reg_operand(fn, in, ri, [&](uint32_t u) {
-        end[u] = std::max(end[u], ipos[id]);
+      reads(id, [&](uint32_t u, int32_t late) {
+        end[u] = std::max(end[u], ipos[id] + late);
         weight[u] += f;
       });
     }
@@ -355,8 +381,7 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   std::vector<uint8_t> used(nv, 0);
   for (uint32_t b : order)
     for (uint32_t id : fn.blocks[b].insts)
-      for_each_reg_operand(fn, fn.insts[id], ri,
-                           [&](uint32_t u) { used[u] = 1; });
+      reads(id, [&](uint32_t u, int32_t) { used[u] = 1; });
   // Liveness, one value at a time: from each use outside the defining
   // block, walk predecessors back to the definition. v is live into every
   // block it reaches and live out of each such block's predecessors. The
@@ -366,7 +391,7 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     std::vector<uint32_t> ustart(nv + 1, 0), ublock;
     for (uint32_t b : order)
       for (uint32_t id : fn.blocks[b].insts)
-        for_each_reg_operand(fn, fn.insts[id], ri, [&](uint32_t u) {
+        reads(id, [&](uint32_t u, int32_t) {
           if (def_block[u] != b) ++ustart[u + 1];
         });
     for (size_t v = 0; v < nv; ++v) ustart[v + 1] += ustart[v];
@@ -374,7 +399,7 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     std::vector<uint32_t> fill(ustart.begin(), ustart.end() - 1);
     for (uint32_t b : order)
       for (uint32_t id : fn.blocks[b].insts)
-        for_each_reg_operand(fn, fn.insts[id], ri, [&](uint32_t u) {
+        reads(id, [&](uint32_t u, int32_t) {
           if (def_block[u] != b) ublock[fill[u]++] = b;
         });
     std::vector<uint32_t> seen(nb, kNone), work;
@@ -513,13 +538,9 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   auto spill_weight = [&](uint32_t v) {
     return weight[v] / (double)(end[v] - start[v] + 2);
   };
-  // Constants that a move can build in its destination register alone.
-  auto remat = [&](uint32_t v) {
-    if (!fn.is_const(v)) return false;
-    if (fn.insts[v].op != Op::ConstF64 || ri.any_f64_imm) return true;
-    const uint64_t bits = fn.const_bits(v);
-    return bits == 0 || fmov_imm8(bits);
-  };
+  // Constants, which a move builds in its destination register alone (an
+  // f64 from an immediate or a pc-relative literal pool).
+  auto remat = [&](uint32_t v) { return fn.is_const(v); };
 
   // How many callee-saved registers each class can allocate.
   int callee_count[2] = {0, 0};

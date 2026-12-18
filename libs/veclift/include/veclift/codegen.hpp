@@ -39,12 +39,21 @@ struct Code {
 
 // Loop passes of the optimizer (on by default; off to measure them).
 struct OptOptions {
-  bool hoist = true;    // loop-invariant loads move to the preheader
+  // Loop-invariant loads and pure ops move to the preheader.
+  bool hoist = true;
   bool promote = true;  // memory words live in registers across a loop
   // compile() only: values that a loop defines and later code reads leave
   // it through parameters of its exit blocks, so that the register
   // allocator's intervals end with the loop.
   bool exits = true;
+  // The most words that promotion keeps in registers around one loop, per
+  // register class (0: general purpose, 1: FP/vector), the most accessed
+  // first. Negative: the default, which is half of the target's
+  // allocatable registers in compile(), 64 in compile_wasm() (WebAssembly
+  // locals are not registers), and 12 in optimize() alone.
+  // Last, so that positional initializers such as {true, true, false}
+  // keep their meaning.
+  int promote_budget[2] = {-1, -1};
 };
 
 struct CompileOptions {
@@ -73,7 +82,8 @@ bool compile(const Function& fn, const Target& t, Code& out, std::string* err,
 
 // The optimizer alone (in place): constant folding, IEEE-exact algebraic
 // identities, dominator-scoped value numbering, local store-to-load
-// forwarding, dead code and unreachable block removal.
+// forwarding, loop-invariant code motion, scalar promotion, dead code and
+// unreachable block removal.
 void optimize(Function& fn, const OptOptions& opt = {});
 
 }  // namespace veclift

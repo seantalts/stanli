@@ -313,6 +313,43 @@ bool legalize(Function& fn, const Target& t) {
   return true;
 }
 
+// --- moves
+// ---------------------------------------------------------------------
+
+void Emitter::move(Loc d, Loc s, int cls, int bytes) {
+  if (s.kind == Loc::Imm) {  // regalloc: only into a register
+    if (d.kind != Loc::Reg) return emit_fail("constant moved to memory");
+    return emit_imm(d.reg, (uint32_t)s.off, cls);
+  }
+  if (d.kind == Loc::Reg && s.kind == Loc::Reg)
+    return emit_reg_move(d.reg, s.reg, cls, 8);
+  const bool load = d.kind == Loc::Reg;
+  const int r = load ? d.reg : s.reg;
+  const Loc& slot = load ? s : d;
+  if (load && reuse_held(r, slot, cls, bytes)) return;
+  const bool kept =
+      load && held_live() && !(r == held_.reg && cls == held_.cls);
+  emit_mem_move(load, r, slot, cls, bytes);
+  if (!load)
+    held_ = {r, cls, bytes, slot.kind, slot.off, code_pos()};
+  else if (kept)
+    held_.at = code_pos();
+  else
+    held_.reg = -1;
+}
+
+bool Emitter::reuse_held(int r, const Loc& slot, int cls, int bytes) {
+  const Held& h = held_;
+  if (!held_live() || h.cls != cls || h.bytes != bytes || h.kind != slot.kind ||
+      h.off != slot.off)
+    return false;
+  if (r != h.reg) {
+    emit_reg_move(r, h.reg, cls, bytes);  // as the load, zero-extends
+    held_.at = code_pos();
+  }
+  return true;
+}
+
 // --- the driver
 // ---------------------------------------------------------------
 
@@ -339,7 +376,16 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
   if (!verify(fn_in, err)) return false;
   double t1 = times ? now_us() : 0;
   Function fn = fn_in;
-  if (opt.optimize) optimize(fn, opt.passes);
+  const RegInfo ri = reg_info(t);
+  if (opt.optimize) {
+    // Promoted words hold registers around their loops: half of each
+    // class at most, so that the loop body keeps the other half.
+    OptOptions passes = opt.passes;
+    for (int cls = 0; cls < 2; ++cls)
+      if (passes.promote_budget[cls] < 0)
+        passes.promote_budget[cls] = ri.norder[cls] / 2;
+    optimize(fn, passes);
+  }
   if (!legalize(fn, t)) {
     if (err) *err = "no helper functions for this calling convention";
     return false;
@@ -347,7 +393,6 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
   if (opt.passes.exits) close_loops(fn);
   double t2 = times ? now_us() : 0;
 
-  const RegInfo ri = reg_info(t);
   // Hot loop headers start at a multiple of loop_align bytes.
   int loop_align = opt.loop_align >= 0 ? opt.loop_align
                    : t.isa == Isa::X64 ? 32
@@ -414,27 +459,9 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
       return mv;
     };
 
-    // A scalar Cmp that only the BrCond, TrapIf or (where the backend can)
-    // Select right after it reads becomes a compare and a conditional
-    // branch.
-    std::vector<uint32_t> uses(fn.insts.size(), 0);
-    for (uint32_t b : al.order)
-      for (uint32_t id : fn.blocks[b].insts)
-        for_each_operand(fn, fn.insts[id], [&](uint32_t u) { ++uses[u]; });
-    std::vector<uint8_t> fused(fn.insts.size(), 0);
-    for (uint32_t b : al.order) {
-      const std::vector<uint32_t>& is = fn.blocks[b].insts;
-      for (size_t i = 1; i < is.size(); ++i) {
-        const Inst& br = fn.insts[is[i]];
-        const uint32_t c = is[i - 1];
-        if (br.a != c || fn.insts[c].op != Op::Cmp || uses[c] != 1) continue;
-        if ((br.op == Op::BrCond || br.op == Op::TrapIf)
-                ? em->can_branch_cmp(c)
-                : br.op == Op::Select && em->can_select_cmp(is[i], c))
-          fused[c] = 1;
-      }
-    }
-    em->set_fused(&fused);
+    // A fused Cmp (Allocation::fused) is lowered by the instruction after
+    // it, as a compare and a conditional branch or select.
+    const std::vector<uint8_t>& fused = al.fused;
     // Branches to l when the i32 value v is nonzero (if_true) or zero.
     auto branch = [&](uint32_t v, bool t, int l) {
       if (fused[v])

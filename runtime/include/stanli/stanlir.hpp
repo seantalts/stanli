@@ -405,7 +405,22 @@ struct KernelSite {
   // immutable table). The Bwd may run it again from the same operands
   // instead of saving its result on the tape.
   bool rematerializable = false;
+  // The engines may call forward and backward directly, without the
+  // stanli_ir_call trampoline that catches exceptions: both are noexcept
+  // and allocate nothing, and they read only the context's inputs, output,
+  // idata and input adjoints. C++ exceptions must never unwind through
+  // generated code, so a site sets this only when its kernels are proved
+  // never to throw, not merely when may_throw is false (which a kernel
+  // that can raise std::bad_alloc also has). See calls_directly.
+  bool noexcept_call = false;
 };
+
+// Whether the engines call `s`'s kernels directly (KernelSite::noexcept_call
+// and none of the context fields that a direct call leaves unset).
+inline bool calls_directly(const KernelSite& s) {
+  return s.noexcept_call && !s.may_throw && s.dyn_lengths == 0 && !s.stateful &&
+         !s.make_state && s.scratch_len == 0 && !s.udata;
+}
 
 // The shape that Kernel::scratch_size and make_state size a site's call
 // from, with `unit_seed` in place of KernelSite::unit_seed: a pass may size
@@ -763,8 +778,6 @@ struct IrFrame {
   TapeArena tape;
   KernelCtx* ctxs = nullptr;  // one per KernelSite
   int64_t n_ctxs = 0;
-  const void* const* fns = nullptr;       // stanli_jit_fn_id table
-  const void* const* site_fns = nullptr;  // forward, backward per site
   EvalState* eval_state = nullptr;
   double lp = 0.0;
   double lp_adj = 1.0;
@@ -796,7 +809,6 @@ static_assert(std::is_standard_layout<TapeArena>::value,
 static_assert(std::is_standard_layout<IrFrame>::value,
               "the JIT reads IrFrame by offset");
 
-stanli_jit_frame_offsets make_frame_offsets();
 // The CallKernel and Rng ops of `m`. Each has a KernelCtx of its own in
 // IrFrame::ctxs, after the one per KernelSite, in op order.
 size_t kernel_call_ops(const Module& m);
@@ -1063,15 +1075,14 @@ class SiteStorage {
   explicit SiteStorage(const Module& m);
   SiteStorage(const SiteStorage&) = delete;
   SiteStorage& operator=(const SiteStorage&) = delete;
-  // Points `frame` at this storage and at the module's pool, data, entry
-  // table and EvalState `eval`.
+  // Points `frame` at this storage and at the module's pool, data and
+  // EvalState `eval`.
   void bind(const Module& m, IrFrame& frame, EvalState& eval);
 
  private:
   std::vector<KernelCtx> ctxs_;
   std::vector<std::unique_ptr<KernelState>> states_;
   std::vector<KernelState*> state_ptrs_;
-  std::vector<const void*> site_fns_;
   ScratchArena scratch_;
   FrameOpCache op_cache_;
 };
@@ -1234,13 +1245,12 @@ class InterpRunner {
 }  // namespace ir
 }  // namespace stanli
 
-// Runtime trampolines shared by the interpreter and generated code. Neither
-// throws: a C++ exception is stored in frame->exception and 1 is returned.
+// The kernel trampoline shared by the interpreter and generated code. It
+// does not throw: a C++ exception is stored in frame->exception and 1 is
+// returned.
 extern "C" int32_t stanli_ir_call(stanli::KernelCtx* ctx,
                                   stanli::ir::KernelFn fn,
                                   stanli::ir::IrFrame* frame) noexcept;
-extern "C" int32_t stanli_ir_grow(stanli::ir::IrFrame* frame, int32_t which,
-                                  int64_t need) noexcept;
 // STANLI_JIT_FN_COUNT callouts, indexed by stanli_jit_fn_id.
 extern "C" const void* const* stanli_jit_default_fns() noexcept;
 

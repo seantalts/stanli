@@ -91,6 +91,10 @@ struct Loc {
 
 struct Allocation {
   std::vector<uint32_t> order;  // block layout (emission order)
+  // Per value: a Cmp that the instruction right after it lowers
+  // (can_fuse_cmp). It has no location; the code generator emits nothing
+  // for it, and its operands live until that instruction.
+  std::vector<uint8_t> fused;
   // Per block: the header of a natural loop, and not cold.
   std::vector<uint8_t> loop_head;
   // Per block: how often it runs, 8^(loop depth), and 1/64 of that in cold
@@ -116,15 +120,23 @@ struct Allocation {
   double spill_cost = 0;
 };
 
-// Whether an a64 fmov (immediate) encodes the f64 with these bits.
-bool fmov_imm8(uint64_t bits);
-
 // Whether the emitters encode operand b of `in` in the instruction: an
 // integer constant b of an Add, Sub, Cmp or shift that fits the immediate
 // form (a64: |b| < 4096, x86-64: 32 bits; shifts: 0 <= b < width). Such
 // an operand needs no register. *v gets its value.
 bool imm_b(const Function& fn, const Inst& in, const RegInfo& ri,
            int64_t* v = nullptr);
+
+// Whether the emitters lower Cmp `cmp`, which `user` (the instruction
+// right after it) alone reads, together with `user`, without the Cmp's
+// i32 result: a scalar compare that sets the flags, then a conditional
+// branch (BrCond, TrapIf) or a select on them. Every Select fuses on
+// AArch64 (csel, fcsel, or a mask from csetm). x86-64 selects integers
+// with one cmov, which tests one condition code, and other types with a
+// branch; an f64 Eq or Ne compare needs two codes (ZF and PF), so an
+// integer Select does not fuse with one.
+bool can_fuse_cmp(const Function& fn, const Inst& user, uint32_t cmp,
+                  const RegInfo& ri);
 
 // for_each_operand without an operand that imm_b encodes.
 template <class F>

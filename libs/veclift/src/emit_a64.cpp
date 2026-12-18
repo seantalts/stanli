@@ -128,7 +128,6 @@ class A64Emitter final : public Emitter {
     as_.ldp_x_post(29, 30, SP, 16);
     as_.ret();
   }
-  int32_t incoming_base() const override { return 16; }
 
   void set_far_branches() override { as_.far = true; }
   bool needs_far_branches() const override { return as_.far_needed; }
@@ -147,60 +146,14 @@ class A64Emitter final : public Emitter {
       as_.cbz(false, r, l);
   }
   void load_imm(int r, uint64_t v) override { as_.mov_imm(r, v); }
-  bool can_branch_cmp(uint32_t id) const override {
-    const Type st = I(I(id).a).type;
-    return st == Type::I32 || st == Type::I64 || st == Type::F64;
-  }
   void branch_cmp(uint32_t id, bool t, int l) override {
-    const Inst& in = I(id);
-    const Type st = I(in.a).type;
-    a64::Cond cc;
-    if (st == Type::F64) {
-      as_.fcmp(F(in.a, 0), F(in.b, 1));
-      cc = fp_cond((Cond)in.aux);
-    } else {
-      int_cmp(in);
-      cc = int_cond((Cond)in.aux);
-    }
+    const a64::Cond cc = cmp_flags(I(id));
     // Inverting the low bit negates the condition, unordered included.
     as_.bcond(t ? cc : (a64::Cond)(cc ^ 1u), l);
   }
   void call(const void* f) override {
     as_.mov_imm(16, (uint64_t)(uintptr_t)f);
     as_.blr(16);
-  }
-  void move(Loc d, Loc s, int cls, int bytes) override {
-    if (s.kind == Loc::Imm) {  // regalloc: only into a register
-      const uint64_t bits = fn_->const_bits((uint32_t)s.off);
-      if (d.kind != Loc::Reg) return as_.fail("constant moved to memory");
-      if (cls)
-        fconst(d.reg, bits);
-      else
-        as_.mov_imm(d.reg, bits);
-      return;
-    }
-    if (d.kind == Loc::Reg && s.kind == Loc::Reg) {
-      if (cls)
-        as_.vmov(d.reg, s.reg);
-      else
-        as_.mov(d.reg, s.reg);
-      return;
-    }
-    const int sz = cls ? (bytes > 8 ? Asm::Q16 : Asm::D8)
-                       : (bytes == 4 ? Asm::W4 : Asm::X8);
-    if (d.kind == Loc::Reg) {
-      if (reuse_held(d.reg, s, cls, sz)) return;
-      const bool kept =
-          held_live() && !(d.reg == held_.reg && cls == held_.cls);
-      mem(sz, true, d.reg, s.kind == Loc::Fp ? 29 : SP, s.off);
-      if (kept)
-        held_.at = as_.w.size();
-      else
-        held_.reg = -1;
-    } else {
-      mem(sz, false, s.reg, d.kind == Loc::Fp ? 29 : SP, d.off);
-      held_ = {s.reg, cls, sz, d.kind, d.off, as_.w.size()};
-    }
   }
 
   bool finish(Code& out, std::string* err) override {
@@ -216,40 +169,32 @@ class A64Emitter final : public Emitter {
 
   void inst(uint32_t id) override;
 
+ protected:
+  size_t code_pos() const override { return as_.pos(); }
+  size_t last_bind() const override { return as_.last_bind; }
+  void emit_fail(const char* msg) override { as_.fail(msg); }
+  void emit_imm(int r, uint32_t v, int cls) override {
+    const uint64_t bits = fn_->const_bits(v);
+    if (cls)
+      fconst(r, bits);
+    else
+      as_.mov_imm(r, bits);
+  }
+  void emit_reg_move(int d, int s, int cls, int bytes) override {
+    if (cls)
+      as_.vmov(d, s);
+    else if (bytes == 4)
+      as_.mov_w(d, s);
+    else
+      as_.mov(d, s);
+  }
+  void emit_mem_move(bool load, int r, Loc slot, int cls, int bytes) override {
+    const int sz = cls ? (bytes > 8 ? Asm::Q16 : Asm::D8)
+                       : (bytes == 4 ? Asm::W4 : Asm::X8);
+    mem(sz, load, r, slot.kind == Loc::Fp ? 29 : SP, slot.off);
+  }
+
  private:
-  // A slot that the last emitted code stored from a register that still
-  // holds the value. A load from the slot that follows at once copies the
-  // register instead, so the value does not wait for the store to
-  // forward. Only loads into other registers may come in between; any
-  // other code, or a label bound since the store, ends it.
-  struct Held {
-    int reg = -1, cls = 0, sz = 0;
-    Loc::Kind kind = Loc::Sp;
-    int32_t off = 0;
-    size_t at = 0;
-  } held_;
-  // Whether held_ still describes the registers: nothing but loads into
-  // other registers since the store, and no label bound after it.
-  bool held_live() const {
-    return held_.reg >= 0 && held_.at == as_.w.size() &&
-           as_.last_bind != held_.at;
-  }
-  bool reuse_held(int r, const Loc& slot, int cls, int sz) {
-    const Held& h = held_;
-    if (!held_live() || h.cls != cls || h.sz != sz || h.kind != slot.kind ||
-        h.off != slot.off)
-      return false;
-    if (r != h.reg) {
-      if (cls)
-        as_.vmov(r, h.reg);
-      else if (sz == Asm::W4)
-        as_.mov_w(r, h.reg);  // as the 32-bit load, zero-extends
-      else
-        as_.mov(r, h.reg);
-      held_.at = as_.w.size();
-    }
-    return true;
-  }
   struct Save {
     int cls, reg;
     int32_t off;
@@ -257,10 +202,6 @@ class A64Emitter final : public Emitter {
   Asm as_;
   std::vector<Save> saves_;
   int32_t frame_ = 0;
-
-  const Inst& I(uint32_t v) const { return fn_->insts[v]; }
-  const Loc& L(uint32_t v) const { return al_->loc[v]; }
-  int vb(uint32_t v) const { return value_bytes(I(v).type, ri_); }
 
   void mem(int sz, bool load, int t, int n, int64_t off) {
     if (as_.mem_imm(sz, load, t, n, off)) return;
@@ -278,28 +219,17 @@ class A64Emitter final : public Emitter {
     as_.add_imm(true, 29, SP, hi);
     if (lo) as_.add_imm(true, 29, 29, lo);
   }
-  // Operand v in a register: its own, or scratch k after a reload.
-  int G(uint32_t v, int k) {
-    if (L(v).kind == Loc::Reg) return L(v).reg;
-    const int s = scratch(0, k);
-    move(Loc::r(s), L(v), 0, 8);
-    return s;
-  }
-  int F(uint32_t v, int k) {
-    if (L(v).kind == Loc::Reg) return L(v).reg;
-    const int s = scratch(1, k);
-    move(Loc::r(s), L(v), 1, vb(v));
-    return s;
-  }
-  // Destination register for v and its write-back.
-  int D(uint32_t v, int cls) {
-    return L(v).kind == Loc::Reg ? L(v).reg : scratch(cls, 0);
-  }
-  void W(uint32_t v, int r) {
-    if (L(v).kind == Loc::Sp)
-      move(L(v), Loc::r(r), reg_class(I(v).type), vb(v));
-  }
   void fconst(int d, uint64_t bits);
+  // Sets the flags as scalar Cmp `in` and returns its condition. Moves,
+  // loads and constants (mov_imm, fconst) leave the flags as they are.
+  a64::Cond cmp_flags(const Inst& in) {
+    if (I(in.a).type == Type::F64) {
+      as_.fcmp(F(in.a, 0), F(in.b, 1));
+      return fp_cond((Cond)in.aux);
+    }
+    int_cmp(in);
+    return int_cond((Cond)in.aux);
+  }
   // Sets the flags as cmp of the integer operands a and b.
   void int_cmp(const Inst& in) {
     const bool x = I(in.a).type == Type::I64;
@@ -589,20 +519,26 @@ void A64Emitter::inst(uint32_t id) {
       return W(id, d);
     }
     case Op::Select: {
-      const int cnd = G(in.a, 0);
-      as_.cmp_imm(false, cnd, 0);
+      // The flags of a fused Cmp, or a test of the i32 condition. The
+      // compare reads its operands before d (which may alias them) is
+      // written.
+      a64::Cond cc = NE;
+      if (fused_cmp(in.a))
+        cc = cmp_flags(I(in.a));
+      else
+        as_.cmp_imm(false, G(in.a, 0), 0);
       if (t == Type::I32 || t == Type::I64) {
         const int a = G(in.b, 1), b = G(in.c, 2), d = D(id, 0);
-        as_.csel(true, d, a, b, NE);
+        as_.csel(true, d, a, b, cc);
         return W(id, d);
       }
       const int a = F(in.b, 1), b = F(in.c, 2), d = D(id, 1);
       if (t == Type::F64) {
-        as_.fcsel(d, a, b, NE);
+        as_.fcsel(d, a, b, cc);
         return W(id, d);
       }
       const int m = scratch(1, 0);
-      as_.csetm(scratch(0, 0), NE);
+      as_.csetm(scratch(0, 0), cc);
       as_.dup_x(m, scratch(0, 0));
       as_.rrr(Asm::VBSL, m, a, b);
       as_.vmov(d, m);
@@ -623,7 +559,6 @@ void A64Emitter::inst(uint32_t id) {
       return W(id, d);
     }
     case Op::Bitcast: {
-      const Type st = I(in.a).type;
       if (t == Type::I64) {
         const int a = F(in.a, 0), d = D(id, 0);
         as_.f1(Asm::FMOV_XD, d, a);
@@ -634,7 +569,6 @@ void A64Emitter::inst(uint32_t id) {
         as_.f1(Asm::FMOV_DX, d, a);
         return W(id, d);
       }
-      (void)st;
       const int a = F(in.a, 0), d = D(id, 1);
       as_.vmov(d, a);
       return W(id, d);

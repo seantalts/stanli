@@ -2271,9 +2271,9 @@ void test_filled_values() {
 }
 
 // ---------------------------------------------------------------------------
-// 12. Cleanup passes and the frame offsets.
+// 12. Cleanup passes.
 
-void test_cleanup_and_frame_offsets() {
+void test_cleanup_passes() {
   Module m;
   Builder b(m);
   const uint32_t fn = b.begin_function(FunctionRole::LogProb);
@@ -2313,23 +2313,6 @@ void test_cleanup_and_frame_offsets() {
   r.backward(g);
   expect_eq("cleanup gradient", g[0], 0.5);
   expect_true("printed", printed == "theta = 2\n");
-
-  const stanli_jit_frame_offsets off = make_frame_offsets();
-  // The offsets address the real fields.
-  IrFrame f;
-  f.lp = 12.5;
-  f.tape.f64_top = 77;
-  f.multi_sweep = true;
-  const char* base = reinterpret_cast<const char*>(&f);
-  double lp;
-  int64_t top;
-  std::memcpy(&lp, base + off.lp, sizeof lp);
-  std::memcpy(&top, base + off.tape_f64_top, sizeof top);
-  expect_true("frame offsets address fields",
-              lp == 12.5 && top == 77 && base[off.multi_sweep] == 1 &&
-                  off.frame_size == sizeof(IrFrame) &&
-                  off.ctx_size == sizeof(KernelCtx) &&
-                  off.scratch_alignment == kScratchAlignment);
 }
 
 }  // namespace
@@ -2849,6 +2832,326 @@ void test_fused_independent_loops() {
 // Activity-aware kernel primal reads (kBackwardValueFree, kBilinearPrimalReads,
 // OP_DIV, OP_CHOLESKY, OP_MDIVIDE_LEFT_TRI_LOW) and in-place linear adjoint
 // aliasing (OP_ADD / OP_SUB).
+// A fused loop that reads an active value defined in an enclosing If arm
+// which runs at most once: the arm's forward zeroes the value's cell before
+// the loop adds to it, and its reverse leaves the cell alone. Gradients
+// match finite differences on both arms, the interpreter and the JIT give
+// the same bits, and a runner that flips the branch between calls keeps no
+// stale adjoint. Inside a loop that is not fused, the arm repeats and the
+// inner loop keeps its tape.
+void test_fused_loop_reads_if_arm_value() {
+  auto count_ops = [](const Module& m, RegionId r, auto&& pred) {
+    int n = 0;
+    std::function<void(RegionId)> walk = [&](RegionId reg) {
+      for (OpId oi : m.region(reg).ops) {
+        const ir::Op op = m.op(oi);
+        if (pred(op)) ++n;
+        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      }
+    };
+    walk(r);
+    return n;
+  };
+  const auto is_rev_for = [](const ir::Op& op) {
+    return op.kind == OpKind::For && (op.law & kForReverse);
+  };
+  const std::vector<double> ys{0.4, 1.2, 2.5, 0.8, 3.1, 1.7, 0.6, 2.2,
+                               1.5, 0.9, 2.8, 1.1, 0.3, 1.9, 2.4, 0.7};
+  AdOptions jopt;
+  jopt.joint = true;
+  // The arm's loop: target += -0.5 * ((y[i] - a) / sigma)^2 for every i.
+  auto arm_loop = [&](Builder& b, ValueId yv, ValueId a, ValueId sigma) {
+    b.for_loop(b.constant_i32(0), b.constant_i32((int32_t)ys.size() - 1), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 const ValueId z = b.binary(
+                     BinaryOp::Div,
+                     b.binary(BinaryOp::Sub, b.extract(yv, {i}), a), sigma);
+                 b.target_add(b.binary(BinaryOp::Mul, b.constant(-0.5),
+                                       b.unary(UnaryOp::Square, z)));
+                 return std::vector<ValueId>{};
+               });
+  };
+  for (const bool nested : {false, true})
+    for (const bool mark_block : {false, true}) {
+      const std::string tag = std::string("if-arm outer ") +
+                              (nested ? "nested " : "") +
+                              (mark_block ? "block" : "scalar");
+      auto M = std::make_unique<Model>();
+      M->m.data_pool = ys;
+      Builder b(M->m);
+      M->lp = b.begin_function(FunctionRole::LogProb);
+      const ValueId alpha = b.param(Type::scalar());
+      const ValueId sigma = b.param(Type::scalar());
+      const ValueId yv = b.data(Type::vec((int32_t)ys.size()), 0);
+      auto branch = [&](ValueId shift) {
+        b.if_else(
+            b.cmp(CmpOp::Gt, alpha, b.constant(0.0)),
+            [&] {
+              const ValueId a = b.binary(
+                  BinaryOp::Add,
+                  b.binary(BinaryOp::Mul, b.unary(UnaryOp::Exp, alpha), sigma),
+                  shift);
+              arm_loop(b, yv, a, sigma);
+              b.target_add(b.unary(UnaryOp::Log, a));
+              return std::vector<ValueId>{};
+            },
+            [&] {
+              const ValueId a = b.binary(
+                  BinaryOp::Add, b.binary(BinaryOp::Mul, alpha, alpha), shift);
+              arm_loop(b, yv, a, sigma);
+              return std::vector<ValueId>{};
+            });
+      };
+      if (nested) {
+        // A loop that carries a value is not fused, so its body repeats.
+        b.for_loop(b.constant_i32(0), b.constant_i32(2), {b.constant(0.0)},
+                   [&](ValueId, const std::vector<ValueId>& c) {
+                     branch(c[0]);
+                     return std::vector<ValueId>{
+                         b.binary(BinaryOp::Add, c[0], b.constant(0.25))};
+                   });
+      } else {
+        branch(b.constant(0.0));
+      }
+      b.target_add(b.unary(UnaryOp::Log, sigma));
+      if (mark_block)
+        for (uint32_t oi = 0; oi < (uint32_t)M->m.num_ops(); ++oi) {
+          const ir::Op op = M->m.op(OpId{oi});
+          if (op.kind == OpKind::For && op.n_out == 0)
+            M->m.or_op_law(OpId{oi}, kForBlock);
+        }
+      M->ad = build_reverse_ad(M->m, M->lp, jopt);
+      lower_to_core(M->m);
+      const RegionId fb = M->m.functions[M->ad.fwdbwd_fn].body;
+      const int rev = count_ops(M->m, fb, is_rev_for);
+      if (nested)
+        expect_true(tag + ": repeated arm keeps the inner loop taped", rev > 0);
+      else
+        expect_true(tag + ": both arms' loops fused (no reverse For)",
+                    rev == 0);
+      const std::vector<std::vector<double>> pts{
+          {0.3, 1.4}, {-0.6, 1.1}, {0.8, 0.9}, {0.3, 1.4}, {-0.2, 1.6}};
+      auto r_i = runner(*M);
+      for (size_t p = 0; p < pts.size(); ++p)
+        check_fd(tag + " fd pt" + std::to_string(p), *r_i, pts[p], 1e-6);
+      if (!jit_available()) continue;
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = M->ad.fwdbwd_fn;
+      auto code = JitRunner::compile(M->m, e, pol, "if_arm_outer");
+      expect_true(tag + " JIT compiles", code && code->compiled());
+      if (!code || !code->compiled()) continue;
+      auto r_a = runner(*M);
+      auto r_j = runner(*M);
+      r_j->set_jit(code);
+      // One runner of each engine across all points, so that a cell left
+      // over from the other arm would show.
+      for (size_t p = 0; p < pts.size(); ++p) {
+        std::vector<double> g_i(2, 0.0), g_j(2, 0.0);
+        const double lp_i = r_a->gradient(pts[p].data(), 1.0, g_i.data());
+        const double lp_j = r_j->gradient(pts[p].data(), 1.0, g_j.data());
+        auto fresh = runner(*M);
+        std::vector<double> g_f(2, 0.0);
+        const double lp_f = fresh->gradient(pts[p].data(), 1.0, g_f.data());
+        const std::string at = tag + " pt" + std::to_string(p);
+        expect_true(at + " lp bits interp == JIT",
+                    std::memcmp(&lp_i, &lp_j, sizeof(double)) == 0);
+        expect_true(
+            at + " grad bits interp == JIT",
+            std::memcmp(g_i.data(), g_j.data(), 2 * sizeof(double)) == 0);
+        expect_true(
+            at + " reused runner == fresh runner",
+            std::memcmp(&lp_i, &lp_f, sizeof(double)) == 0 &&
+                std::memcmp(g_i.data(), g_f.data(), 2 * sizeof(double)) == 0);
+      }
+    }
+}
+
+// A fused block loop whose indexed adjoint writes overlap: reads of one
+// parameter vector at shifted positions (x[n - 1], x[n], x[n + 1]) and through
+// two index tables (mu[g[n]] - mu[h[n]]). The block planner takes it, and
+// both engines commit the overlapping scatters lane by lane, in trip order,
+// so the gradient has the bits of the same loop run one trip at a time.
+void test_block_overlapping_scatters() {
+  constexpr int N = 70, K = 9;
+  std::vector<double> g(N), h(N);
+  for (int n = 0; n < N; ++n) {
+    g[n] = (n * 5) % K;
+    h[n] = (n * 2 + 3) % K;
+  }
+  AdOptions jopt;
+  jopt.joint = true;
+  auto build = [&](bool block, bool indirect) {
+    auto M = std::make_unique<Model>();
+    Builder b(M->m);
+    M->lp = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(N));
+    const ValueId mu = b.param(Type::vec(K));
+    const ValueId gt = b.constant_vec(g), ht = b.constant_vec(h);
+    b.for_loop(
+        b.constant_i32(1), b.constant_i32(N - 2), {},
+        [&](ValueId n, const std::vector<ValueId>&) {
+          const auto at = [&](int shift) {
+            return b.extract(
+                x, {b.binary(BinaryOp::IAdd, n, b.constant_i32(shift))});
+          };
+          // Three reads of x add three terms to each element, in
+          // an order that differs from scatter by scatter.
+          const ValueId d =
+              indirect
+                  ? b.binary(BinaryOp::Sub, b.extract(mu, {b.extract(gt, {n})}),
+                             b.extract(mu, {b.extract(ht, {n})}))
+                  : b.binary(BinaryOp::Sub,
+                             b.binary(BinaryOp::Mul, b.constant(1.7),
+                                      b.binary(BinaryOp::Sub, at(1), at(0))),
+                             b.binary(BinaryOp::Sub, at(0), at(-1)));
+          const ValueId w = b.binary(BinaryOp::Mul, b.constant(0.3),
+                                     indirect ? b.extract(x, {n}) : at(0));
+          b.target_add(b.binary(BinaryOp::Sub,
+                                b.binary(BinaryOp::Mul, b.constant(-0.5),
+                                         b.unary(UnaryOp::Square, d)),
+                                w));
+          return std::vector<ValueId>{};
+        });
+    if (block)
+      for (OpId oi : M->m.region(M->m.functions[M->lp].body).ops)
+        if (M->m.op(oi).kind == OpKind::For) M->m.or_op_law(oi, kForBlock);
+    M->ad = build_reverse_ad(M->m, M->lp, jopt);
+    lower_to_core(M->m);
+    return M;
+  };
+  std::vector<double> pt(N + K);
+  for (int k = 0; k < N + K; ++k) pt[k] = std::sin(0.7 * k) + 0.1 * k;
+  for (const bool indirect : {false, true}) {
+    const std::string tag =
+        indirect ? "overlapping scatters mu[g[n]] - mu[h[n]]"
+                 : "overlapping scatters x[n - 1], x[n], x[n + 1]";
+    auto B = build(true, indirect);
+    auto S = build(false, indirect);
+    const Function& fb = B->m.functions[B->ad.fwdbwd_fn];
+    bool planned = false;
+    for (OpId oi : B->m.region(fb.body).ops) {
+      const ir::Op op = B->m.op(oi);
+      if (op.kind == OpKind::For && (op.law & kForBlock))
+        planned = planned || plan_block_loop(B->m, fb, op.first_region);
+    }
+    expect_true(tag + ": the block planner takes the fused loop", planned);
+    auto rb = runner(*B);
+    auto rs = runner(*S);
+    check_fd(tag + " fd", *rb, pt, 1e-6);
+    std::vector<double> gb(N + K), gs(N + K);
+    const uint64_t before = interp_block_runs();
+    const double lb = rb->gradient(pt.data(), 1.0, gb.data());
+    expect_true(tag + ": blocks ran", interp_block_runs() > before);
+    const double ls = rs->gradient(pt.data(), 1.0, gs.data());
+    // The scatters change only the gradient; the forward's sum is the
+    // engines' own business (1 ULP apart on the indirect loop).
+    expect_close(tag + ": block lp vs trip-at-a-time lp", lb, ls, 1e-14);
+    bool same = true;
+    for (int k = 0; k < N + K; ++k) same = same && same_bits(gb[k], gs[k]);
+    expect_true(tag + ": block gradient bits == trip-at-a-time gradient", same);
+    if (!jit_available()) continue;
+    JitPolicy pol;
+    pol.mode = JitMode::Force;
+    JitEntries e;
+    e.fwd = B->ad.fwdbwd_fn;
+    auto code = JitRunner::compile(B->m, e, pol, "overlapping scatters");
+    expect_true(tag + " JIT compiles", code && code->compiled());
+    if (!code || !code->compiled()) continue;
+    auto rj = runner(*B);
+    rj->set_jit(code);
+    std::vector<double> gj(N + K);
+    const double lj = rj->gradient(pt.data(), 1.0, gj.data());
+    same = same_bits(lj, lb);
+    for (int k = 0; k < N + K; ++k) same = same && same_bits(gj[k], gb[k]);
+    expect_true(tag + ": JIT bits == interpreter bits", same);
+  }
+}
+
+// Two deferred scatters that read one index but add to cells one element
+// apart (a at offset 0, b at offset 1, so a[i + 1] and b[i] are the same
+// memory). Element k then takes b's add from trip k - 1 before a's add from
+// trip k. With cells at 1e16 and adds of -1e16 (a) and 1 (b), trip order
+// gives 1e16 + 1 - 1e16 == 0 (the 1 rounds away), while scatter by scatter
+// gives 1e16 - 1e16 + 1 == 1. Both engines must match the trip-order oracle.
+void test_block_scatters_offset_cells() {
+  constexpr int N = 64 * 2 + 5;  // two full blocks and a tail
+  Module m;
+  Builder b(m);
+  const uint32_t fn_idx = b.begin_function(FunctionRole::LogProb);
+  const ValueId x = b.param(Type::vec(N));
+  const ValueId y = b.param(Type::vec(N));
+  const ValueId a_vec = b.param(Type::vec(N));
+  const ValueId b_vec = b.param(Type::vec(N));
+  b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+             [&](ValueId iv, const std::vector<ValueId>&) {
+               const ValueId xi = b.extract(x, {iv});
+               const ValueId yi = b.extract(y, {iv});
+               b.target_add(xi);
+               b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Index,
+                      {a_vec, xi, iv}, {}, 0, 0, kEffect);
+               b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Index,
+                      {b_vec, yi, iv}, {}, 0, 0, kEffect);
+               return std::vector<ValueId>{};
+             });
+  for (OpId oi : m.region(m.functions[fn_idx].body).ops)
+    if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+  Function& fn = m.functions[fn_idx];
+  fn.val_to_adj_cell.assign(m.types.size(), kNone);
+  fn.val_to_adj_cell[a_vec.v] = 0;
+  fn.val_to_adj_cell[b_vec.v] = 1;
+  fn.adj_cell_offset = {0, 1};
+  fn.comp_cell = {kNone, kNone};
+  fn.n_adj_cells = 2;
+  fn.n_adj = N + 1;
+  layout_values(m);
+
+  std::vector<double> vals((size_t)m.n_vals, 0.0);
+  for (int k = 0; k < N; ++k) {
+    vals[(size_t)m.val_offset[x.v] + (size_t)k] = -1e16;
+    vals[(size_t)m.val_offset[y.v] + (size_t)k] = 1.0;
+  }
+  // The oracle: the scalar loop, one trip at a time.
+  std::vector<double> want((size_t)N + 1, 1e16);
+  for (int i = 0; i < N; ++i) {
+    want[(size_t)i] += -1e16;
+    want[(size_t)i + 1] += 1.0;
+  }
+  expect_true("offset cells: oracle element 1 is 0", want[1] == 0.0);
+  const auto run = [&](const char* engine,
+                       const std::function<int(IrFrame&)>& exec) {
+    std::vector<double> v = vals;
+    std::vector<double> adj((size_t)fn.n_adj, 1e16);
+    IrFrame f;
+    f.vals = v.data();
+    f.n_vals = m.n_vals;
+    f.adj = adj.data();
+    f.n_adj = fn.n_adj;
+    f.pool = m.pool.data();
+    const uint64_t before = interp_block_runs();
+    const int rc = exec(f);
+    const std::string tag = std::string("offset cells (") + engine + ")";
+    expect_true(tag + " rc == 0", rc == 0);
+    if (std::string(engine) == "interp")
+      expect_true(tag + " blocks ran", interp_block_runs() > before);
+    bool same = true;
+    for (int k = 0; k <= N; ++k)
+      same = same && same_bits(adj[(size_t)k], want[(size_t)k]);
+    expect_true(tag + " adjoints == trip-order oracle", same);
+  };
+  run("interp", [&](IrFrame& f) { return interpret(m, fn_idx, f); });
+  if (!jit_available()) return;
+  JitPolicy pol;
+  pol.mode = JitMode::Force;
+  JitEntries e;
+  e.fwd = fn_idx;
+  auto code = JitRunner::compile(m, e, pol, "offset cells");
+  expect_true("offset cells JIT compiles", code && code->compiled());
+  if (code && code->compiled())
+    run("jit", [&](IrFrame& f) { return code->run(m, fn_idx, f); });
+}
+
 void test_activity_primal_reads_and_inplace_linear_adj() {
   auto count_tape_f64 = [](const Module& m, uint32_t fn_idx) {
     int64_t pushed = 0, popped = 0;
@@ -4608,7 +4911,6 @@ void test_block_simd_parity() {
     fi.adj = adj_i.data();
     fi.n_adj = fn.n_adj;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true(tag + " interp rc == 0", interpret(m, fn_idx, fi) == 0);
     expect_true(tag + " interp adj == -0.0", same_bits(adj_i[0], -0.0));
     expect_true(tag + " interp comp == -0.0", same_bits(adj_i[1], -0.0));
@@ -4628,7 +4930,6 @@ void test_block_simd_parity() {
       fj.adj = adj_j.data();
       fj.n_adj = fn.n_adj;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true(tag + " JIT rc == 0", code->run(m, fn_idx, fj) == 0);
       expect_true(tag + " JIT adj == -0.0", same_bits(adj_j[0], -0.0));
       expect_true(tag + " JIT comp == -0.0", same_bits(adj_j[1], -0.0));
@@ -4668,7 +4969,6 @@ void test_block_simd_parity() {
     fi.adj = adj_i.data();
     fi.n_adj = fn.n_adj;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true("outer_overwrite interp rc == 0",
                 interpret(m, fn_idx, fi) == 0);
     expect_true("outer_overwrite interp adj == 1", adj_i[0] == 1.0);
@@ -4688,7 +4988,6 @@ void test_block_simd_parity() {
       fj.adj = adj_j.data();
       fj.n_adj = fn.n_adj;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true("outer_overwrite JIT rc == 0", code->run(m, fn_idx, fj) == 0);
       expect_true("outer_overwrite JIT adj == 1", adj_j[0] == 1.0);
     }
@@ -4739,7 +5038,6 @@ void test_block_simd_parity() {
     fi.adj = adj_i.data();
     fi.n_adj = fn.n_adj;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true("local_alias interp rc == 0", interpret(m, fn_idx, fi) == 0);
     expect_true("local_alias interp lp == 192", fi.lp == 192.0);
 
@@ -4758,7 +5056,6 @@ void test_block_simd_parity() {
       fj.adj = adj_j.data();
       fj.n_adj = fn.n_adj;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true("local_alias JIT rc == 0", code->run(m, fn_idx, fj) == 0);
       expect_true("local_alias JIT lp == 192", fj.lp == 192.0);
     }
@@ -4809,7 +5106,6 @@ void test_block_simd_parity() {
     fi.adj = adj_i.data();
     fi.n_adj = fn.n_adj;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true("multi_elem_local_overlap interp rc == 0",
                 interpret(m, fn_idx, fi) == 0);
     expect_true("multi_elem_local_overlap interp lp == 64", fi.lp == 64.0);
@@ -4832,7 +5128,6 @@ void test_block_simd_parity() {
       fj.adj = adj_j.data();
       fj.n_adj = fn.n_adj;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true("multi_elem_local_overlap JIT rc == 0",
                   code->run(m, fn_idx, fj) == 0);
       expect_true("multi_elem_local_overlap JIT lp == 64", fj.lp == 64.0);
@@ -5509,7 +5804,6 @@ void test_chunk_reduce_64() {
         fi.adj = adj_i.data();
         fi.n_adj = fn.n_adj;
         fi.pool = m.pool.data();
-        fi.fns = stanli_jit_default_fns();
         expect_true(tag + " interp rc == 0", interpret(m, fn_idx, fi) == 0);
 
         if (jit_available()) {
@@ -5527,7 +5821,6 @@ void test_chunk_reduce_64() {
           fj.adj = adj_j.data();
           fj.n_adj = fn.n_adj;
           fj.pool = m.pool.data();
-          fj.fns = stanli_jit_default_fns();
           expect_true(tag + " JIT rc == 0", code->run(m, fn_idx, fj) == 0);
           expect_true(tag + " lp bits", same_bits(fi.lp, fj.lp));
           expect_true(tag + " lp_comp bits", same_bits(fi.lp_comp, fj.lp_comp));
@@ -5594,7 +5887,6 @@ void test_chunk_reduce_64() {
         fi.adj = adj_i.data();
         fi.n_adj = fn.n_adj;
         fi.pool = m.pool.data();
-        fi.fns = stanli_jit_default_fns();
         expect_true(tag + " interp rc == 0", interpret(m, fn_idx, fi) == 0);
         if (all_false) {
           expect_true(tag + " interp adj == -0.0", same_bits(adj_i[0], -0.0));
@@ -5615,7 +5907,6 @@ void test_chunk_reduce_64() {
           fj.adj = adj_j.data();
           fj.n_adj = fn.n_adj;
           fj.pool = m.pool.data();
-          fj.fns = stanli_jit_default_fns();
           expect_true(tag + " JIT rc == 0", code->run(m, fn_idx, fj) == 0);
           expect_true(tag + " adj[0] bits", same_bits(adj_i[0], adj_j[0]));
           expect_true(tag + " adj[1] bits", same_bits(adj_i[1], adj_j[1]));
@@ -5697,7 +5988,6 @@ void test_chunk_reduce_64() {
     fi.adj = adj_i.data();
     fi.n_adj = fn.n_adj;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true(tag + " interp throws (rc != 0)",
                 interpret(m, fn_idx, fi) != 0);
     expect_true(tag + " interp exception set", (bool)fi.exception);
@@ -5724,7 +6014,6 @@ void test_chunk_reduce_64() {
       fj.adj = adj_j.data();
       fj.n_adj = fn.n_adj;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true(tag + " JIT throws (rc != 0)", code->run(m, fn_idx, fj) != 0);
       expect_true(tag + " JIT exception set", (bool)fj.exception);
       expect_true(tag + " lp bits", same_bits(fi.lp, fj.lp));
@@ -5782,7 +6071,6 @@ void test_chunk_reduce_64() {
     fi.n_vals = m.n_vals;
     fi.lp = 1e6;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true("chunk64_accuracy interp rc == 0",
                 interpret(m, fn_idx, fi) == 0);
     const double u = std::numeric_limits<double>::epsilon() * 0.5;
@@ -5804,7 +6092,6 @@ void test_chunk_reduce_64() {
       fj.n_vals = m.n_vals;
       fj.lp = 1e6;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true("chunk64_accuracy JIT rc == 0",
                   code->run(m, fn_idx, fj) == 0);
       expect_true("chunk64_accuracy interp == JIT bits",
@@ -5919,7 +6206,6 @@ void test_chunk_reduce_64() {
           fr.n_adj = m.functions[fn_id].n_adj;
           fr.lp_adj = 1.0;
           fr.pool = m.pool.data();
-          fr.fns = stanli_jit_default_fns();
           expect_true(tag + " interp rc == 0", interpret(m, fn_id, fr) == 0);
           return fr.lp;
         };
@@ -5951,7 +6237,6 @@ void test_chunk_reduce_64() {
             fr.n_adj = m.functions[fn_id].n_adj;
             fr.lp_adj = 1.0;
             fr.pool = m.pool.data();
-            fr.fns = stanli_jit_default_fns();
             expect_true(tag + " JIT rc == 0", code->run(m, fn_id, fr) == 0);
             return fr.lp;
           };
@@ -6028,7 +6313,6 @@ void test_chunk_reduce_64() {
     fi.n_adj = fb.n_adj;
     fi.lp_adj = 1.0;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true("mf2_non_chunk_repeated_fma interp rc == 0",
                 interpret(m, fb_fn, fi) == 0);
     // Expected gradient: sum_{i=1}^{256} 1/(i+1) + 256 ≈ 261.1282360134008.
@@ -6051,7 +6335,6 @@ void test_chunk_reduce_64() {
       fj.n_adj = fb.n_adj;
       fj.lp_adj = 1.0;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true(tag + " JIT rc == 0", code->run(m, fb_fn, fj) == 0);
       expect_true(tag + " grad bits match interp",
                   same_bits(ai[(size_t)toff], aj[(size_t)toff]));
@@ -6115,7 +6398,6 @@ void test_chunk_reduce_64() {
       fi.adj = adj_i.data();
       fi.n_adj = fn.n_adj;
       fi.pool = m.pool.data();
-      fi.fns = stanli_jit_default_fns();
       expect_true(tag + " interp rc == 0", interpret(m, fn_idx, fi) == 0);
       if (jit_available() || comp) {
         expect_true(tag + " interp grad == N",
@@ -6137,7 +6419,6 @@ void test_chunk_reduce_64() {
         fj.adj = adj_j.data();
         fj.n_adj = fn.n_adj;
         fj.pool = m.pool.data();
-        fj.fns = stanli_jit_default_fns();
         expect_true(tag + " JIT rc == 0", code->run(m, fn_idx, fj) == 0);
         expect_true(tag + " adj[0] bits", same_bits(adj_i[0], adj_j[0]));
         expect_true(tag + " adj[1] bits", same_bits(adj_i[1], adj_j[1]));
@@ -6196,7 +6477,6 @@ void test_chunk_reduce_64() {
       fi.adj = adj_i.data();
       fi.n_adj = fn.n_adj;
       fi.pool = m.pool.data();
-      fi.fns = stanli_jit_default_fns();
       expect_true(tag + " interp rc == 0", interpret(m, fn_idx, fi) == 0);
       if (all_false)
         expect_true(tag + " interp dst_s == -0.0", same_bits(adj_i[1], -0.0));
@@ -6216,7 +6496,6 @@ void test_chunk_reduce_64() {
         fj.adj = adj_j.data();
         fj.n_adj = fn.n_adj;
         fj.pool = m.pool.data();
-        fj.fns = stanli_jit_default_fns();
         expect_true(tag + " JIT rc == 0", code->run(m, fn_idx, fj) == 0);
         expect_true(tag + " dst_w bits", same_bits(adj_i[0], adj_j[0]));
         expect_true(tag + " dst_s bits", same_bits(adj_i[1], adj_j[1]));
@@ -6284,7 +6563,6 @@ void test_chunk_reduce_64() {
     fi.adj = adj_i.data();
     fi.n_adj = fn.n_adj;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true(tag + " interp throws (rc != 0)",
                 interpret(m, fn_idx, fi) != 0);
     expect_true(tag + " interp exception set", (bool)fi.exception);
@@ -6312,7 +6590,6 @@ void test_chunk_reduce_64() {
       fj.adj = adj_j.data();
       fj.n_adj = fn.n_adj;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true(tag + " JIT throws (rc != 0)", code->run(m, fn_idx, fj) != 0);
       expect_true(tag + " JIT exception set", (bool)fj.exception);
       expect_true(tag + " lp bits", same_bits(fi.lp, fj.lp));
@@ -6392,7 +6669,6 @@ void test_chunk_reduce_64() {
       fi.adj = adj_i.data();
       fi.n_adj = fn.n_adj;
       fi.pool = m.pool.data();
-      fi.fns = stanli_jit_default_fns();
       const int32_t rc_i = interpret(m, fn_idx, fi);
       expect_true(tag + " interp rc matches expected",
                   mode == 2 ? rc_i != 0 : rc_i == 0);
@@ -6412,7 +6688,6 @@ void test_chunk_reduce_64() {
         fj.adj = adj_j.data();
         fj.n_adj = fn.n_adj;
         fj.pool = m.pool.data();
-        fj.fns = stanli_jit_default_fns();
         const int32_t rc_j = code->run(m, fn_idx, fj);
         expect_true(tag + " JIT rc == Interp rc", (rc_j != 0) == (rc_i != 0));
         expect_true(tag + " lp bits", same_bits(fi.lp, fj.lp));
@@ -6471,7 +6746,6 @@ void test_chunk_reduce_64() {
     fi.adj = adj_i.data();
     fi.n_adj = fn.n_adj;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true("sf_non_chunk_select_route_mask interp rc == 0",
                 interpret(m, fn_idx, fi) == 0);
     expect_true("sf_non_chunk_select_route_mask interp dst == +Inf",
@@ -6494,7 +6768,6 @@ void test_chunk_reduce_64() {
       fj.adj = aj.data();
       fj.n_adj = fn.n_adj;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true(tag + " JIT rc == 0", code->run(m, fn_idx, fj) == 0);
       expect_true(tag + " dst bits", same_bits(adj_i[0], aj[0]));
       expect_true(tag + " comp bits (-0.0 preserved)",
@@ -6551,7 +6824,6 @@ void test_chunk_reduce_64() {
     fi.adj = adj_i.data();
     fi.n_adj = fn.n_adj;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true(tag + " interp rc == 0", interpret(m, fn_idx, fi) == 0);
 
     if (jit_available()) {
@@ -6569,7 +6841,6 @@ void test_chunk_reduce_64() {
       fj.adj = adj_j.data();
       fj.n_adj = fn.n_adj;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true(tag + " JIT rc == 0", code->run(m, fn_idx, fj) == 0);
       expect_true(tag + " adj[0] bits", same_bits(adj_i[0], adj_j[0]));
       expect_true(tag + " adj[1] bits", same_bits(adj_i[1], adj_j[1]));
@@ -6615,7 +6886,6 @@ void test_chunk_reduce_64() {
       fi.vals = vals_i.data();
       fi.n_vals = m.n_vals;
       fi.pool = m.pool.data();
-      fi.fns = stanli_jit_default_fns();
       expect_true(tag + " interp rc == 0", interpret(m, fn_idx, fi) == 0);
       if (jit_available()) {
         JitPolicy pol;
@@ -6629,7 +6899,6 @@ void test_chunk_reduce_64() {
         fj.vals = vals_j.data();
         fj.n_vals = m.n_vals;
         fj.pool = m.pool.data();
-        fj.fns = stanli_jit_default_fns();
         expect_true(tag + " JIT rc == 0", code->run(m, fn_idx, fj) == 0);
         if (kind == 2) {
           expect_true(tag + " -Inf bits", same_bits(fi.lp, fj.lp));
@@ -6691,7 +6960,6 @@ void test_chunk_reduce_64() {
     fi.adj = adj_i.data();
     fi.n_adj = 1;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     expect_true("sf_reverse_block interp rc == 0",
                 interpret(m, fn_idx, fi) == 0);
     // Descending order pops 1e16, then 1.0 (absorbed into 1e16), then -1e16 ->
@@ -6713,7 +6981,6 @@ void test_chunk_reduce_64() {
       fj.adj = adj_j.data();
       fj.n_adj = 1;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true("sf_reverse_block JIT rc == 0",
                   code->run(m, fn_idx, fj) == 0);
       expect_true("sf_reverse_block adj bits", same_bits(adj_i[0], adj_j[0]));
@@ -6820,7 +7087,6 @@ void test_chunk_reduce_64() {
         fr.n_adj = m.functions[fn_id].n_adj;
         fr.lp_adj = 1.0;
         fr.pool = m.pool.data();
-        fr.fns = stanli_jit_default_fns();
         expect_true(tag + " interp rc == 0", interpret(m, fn_id, fr) == 0);
         if (fn_id == fb_fn) out_grad = a[(size_t)toff];
         return fr.lp;
@@ -6851,7 +7117,6 @@ void test_chunk_reduce_64() {
           fr.n_adj = m.functions[fn_id].n_adj;
           fr.lp_adj = 1.0;
           fr.pool = m.pool.data();
-          fr.fns = stanli_jit_default_fns();
           expect_true(tag + " JIT rc == 0", code->run(m, fn_id, fr) == 0);
           if (fn_id == fb_fn) out_grad = a[(size_t)toff];
           return fr.lp;
@@ -8640,9 +8905,10 @@ void test_interp_flat_vm_parity() {
                 same_bits(vals[(size_t)rm.val_offset[res[0].v]], 1.0));
   }
 
-  // Case 12: Manually marked kForChunkReduce loop with >256 body ops (exceeds
-  // block planner limit) must use the 64-lane canonical chunk-reduction tree in
-  // exec_for_64, giving 1.0 for [1e16, 1, -1e16, 0, ...] instead of 0.0.
+  // Case 12: Manually marked kForChunkReduce loop whose body needs more
+  // value tiles than the block planner's bank holds must use the 64-lane
+  // canonical chunk-reduction tree in exec_for_64, giving 1.0 for
+  // [1e16, 1, -1e16, 0, ...] instead of 0.0.
   {
     Module cm;
     Builder cb(cm);
@@ -8652,8 +8918,8 @@ void test_interp_flat_vm_parity() {
     cb.for_loop(cb.constant_i32(0), cb.constant_i32(63), {},
                 [&](ValueId iv, const std::vector<ValueId>&) {
                   ValueId v = cb.extract(arr, {iv});
-                  // >256 pure ops so plan_block_loop rejects the body.
-                  for (int k = 0; k < 260; ++k)
+                  // More value tiles than plan_block_loop's bank holds.
+                  for (int k = 0; k < 1100; ++k)
                     v = cb.binary(BinaryOp::Add, v, zero);
                   cb.target_add(v);
                   return std::vector<ValueId>{};
@@ -8689,7 +8955,7 @@ void test_interp_flat_vm_parity() {
       b.for_loop(b.constant_i32(0), b.constant_i32(64), {},
                  [&](ValueId iv, const std::vector<ValueId>&) {
                    ValueId v = b.extract(arr, {iv});
-                   for (int k = 0; k < 260; ++k)
+                   for (int k = 0; k < 1100; ++k)
                      v = b.binary(BinaryOp::Add, v, zero);
                    b.target_add(v);
                    return std::vector<ValueId>{};
@@ -8731,7 +8997,7 @@ void test_interp_flat_vm_parity() {
                  [&](ValueId iv, const std::vector<ValueId>&) {
                    ValueId v0 = b.extract(a0, {iv});
                    ValueId v1 = b.extract(a1, {iv});
-                   for (int k = 0; k < 260; ++k)
+                   for (int k = 0; k < 1100; ++k)
                      v0 = b.binary(BinaryOp::Add, v0, zero);
                    b.target_add(v0);
                    b.target_add(v1);
@@ -8774,7 +9040,7 @@ void test_interp_flat_vm_parity() {
                        },
                        [&] { return std::vector<ValueId>{}; });
                    ValueId v = b.extract(arr, {iv});
-                   for (int k = 0; k < 260; ++k)
+                   for (int k = 0; k < 1100; ++k)
                      v = b.binary(BinaryOp::Add, v, zero);
                    b.target_add(v);
                    return std::vector<ValueId>{};
@@ -8828,7 +9094,7 @@ void test_interp_flat_vm_parity() {
                  [&](ValueId iv, const std::vector<ValueId>&) {
                    ValueId v1 = b.extract(a1, {iv});
                    ValueId v2 = b.extract(a2, {iv});
-                   for (int k = 0; k < 260; ++k)
+                   for (int k = 0; k < 1100; ++k)
                      v1 = b.binary(BinaryOp::Add, v1, zero);
                    b.target_add(v1);
                    b.target_add(v2);
@@ -8890,7 +9156,6 @@ void test_block_plan_parity_and_regressions() {
     fi.vals = vals.data();
     fi.n_vals = m.n_vals;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     const uint64_t runs_before = interp_block_runs();
     expect_true("p0_1_if_cond interp rc == 0", interpret(m, fn_idx, fi) == 0);
     expect_true("p0_1_if_cond blocks ran", interp_block_runs() > runs_before);
@@ -8921,7 +9186,6 @@ void test_block_plan_parity_and_regressions() {
       fj.vals = vals_j.data();
       fj.n_vals = m.n_vals;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true("p0_1_if_cond JIT rc == 0", code->run(m, fn_idx, fj) == 0);
       expect_true("p0_1_if_cond interp vs JIT bits", same_bits(fi.lp, fj.lp));
     }
@@ -8965,7 +9229,6 @@ void test_block_plan_parity_and_regressions() {
     fi.vals = vals.data();
     fi.n_vals = m.n_vals;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     const uint64_t runs_before = interp_block_runs();
     expect_true("p1_2_nonfinite_flush interp rc == 0",
                 interpret(m, fn_idx, fi) == 0);
@@ -8988,7 +9251,6 @@ void test_block_plan_parity_and_regressions() {
       fj.vals = vals_j.data();
       fj.n_vals = m.n_vals;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true("p1_2_nonfinite_flush JIT rc == 0",
                   code->run(m, fn_idx, fj) == 0);
       expect_true("p1_2_nonfinite_flush interp vs JIT bits",
@@ -9026,7 +9288,6 @@ void test_block_plan_parity_and_regressions() {
     fi.vals = vals.data();
     fi.n_vals = m.n_vals;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     const uint64_t runs_before = interp_block_runs();
     expect_true("p1_3_inv_callout interp rc == 0",
                 interpret(m, fn_idx, fi) == 0);
@@ -9044,7 +9305,6 @@ void test_block_plan_parity_and_regressions() {
       fj.vals = vals_j.data();
       fj.n_vals = m.n_vals;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true("p1_3_inv_callout JIT rc == 0",
                   code->run(m, fn_idx, fj) == 0);
       expect_true("p1_3_inv_callout interp vs JIT bits",
@@ -9087,7 +9347,6 @@ void test_block_plan_parity_and_regressions() {
     fi.vals = vals.data();
     fi.n_vals = m.n_vals;
     fi.pool = m.pool.data();
-    fi.fns = stanli_jit_default_fns();
     const uint64_t runs_before = interp_block_runs();
     expect_true("p1_5_planned_fail interp fails",
                 interpret(m, fn_idx, fi) != 0);
@@ -9105,7 +9364,6 @@ void test_block_plan_parity_and_regressions() {
       fj.vals = vals_j.data();
       fj.n_vals = m.n_vals;
       fj.pool = m.pool.data();
-      fj.fns = stanli_jit_default_fns();
       expect_true("p1_5_planned_fail JIT fails", code->run(m, fn_idx, fj) != 0);
       expect_true("p1_5_planned_fail lp bits match", same_bits(fi.lp, fj.lp));
       auto exc_msg = [](std::exception_ptr ep) -> std::string {
@@ -9587,6 +9845,67 @@ void test_cpp_jit_gemm_column() {
   }
 }
 
+// A For loop whose two carried vectors start from the same initial value
+// (as CSE produces when two arrays receive identical setup): layout coalesces
+// one carried argument with the shared init, and Emitter::sequential_ok must
+// recognize the no-op self-copy so the loop compiles natively instead of
+// falling back to the interpreter.
+void test_for_shared_carried_init() {
+  if (!jit_available()) return;
+  constexpr int64_t N = 20;
+  auto M = make([&](Builder& b) {
+    const ValueId x = b.param(Type::scalar());
+    const ValueId v0 = b.broadcast(x, Type::vec(N));
+    const ValueId init = b.insert(v0, {b.constant_i32(0)},
+                                  b.binary(BinaryOp::Add, x, b.constant(1.0)));
+    const auto out = b.for_loop(
+        b.constant_i32(1), b.constant_i32(N - 1), {init, init},
+        [&](ValueId iv, const std::vector<ValueId>& c) {
+          const ValueId a_prev = b.extract(
+              c[0], {b.binary(BinaryOp::ISub, iv, b.constant_i32(1))});
+          const ValueId b_prev = b.extract(
+              c[1], {b.binary(BinaryOp::ISub, iv, b.constant_i32(1))});
+          const ValueId a1 = b.insert(
+              c[0], {iv}, b.binary(BinaryOp::Add, a_prev, b.constant(0.5)));
+          const ValueId b1 = b.insert(
+              c[1], {iv}, b.binary(BinaryOp::Sub, b_prev, b.constant(0.25)));
+          return std::vector<ValueId>{a1, b1};
+        });
+    const ValueId s0 = b.extract(out[0], {b.constant_i32(N - 1)});
+    const ValueId s1 = b.extract(out[1], {b.constant_i32(N - 1)});
+    b.target_add(b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, s0, s0),
+                          b.binary(BinaryOp::Mul, s1, b.constant(3.0))));
+  });
+  auto r_i = runner(*M);
+  JitPolicy pol;
+  pol.mode = JitMode::Force;
+  pol.stats = true;
+  JitEntries e;
+  e.fwd = M->ad.fwd_fn;
+  e.bwd = M->ad.bwd_fn;
+  std::string diag;
+  set_diagnostic_sink(
+      [&](const char* text, std::size_t len) { diag.append(text, len); });
+  auto code = JitRunner::compile(M->m, e, pol, "for_shared_carried_init");
+  set_diagnostic_sink(nullptr);
+  expect_true("for_shared_carried_init compiles", code && code->compiled());
+  if (!code || !code->compiled()) return;
+  expect_true("for_shared_carried_init no For fallback (" + diag + ")",
+              diag.find("fallback_ops=0") != std::string::npos);
+  auto r_j = runner(*M);
+  r_j->set_jit(code);
+  for (double xv : {0.75, -1.25, 2.5}) {
+    double lp_i = 0, lp_j = 0;
+    const std::vector<double> g_i = gradient(*r_i, {xv}, &lp_i);
+    const std::vector<double> g_j = gradient(*r_j, {xv}, &lp_j);
+    expect_true("for_shared_carried_init lp bits",
+                std::memcmp(&lp_i, &lp_j, sizeof(double)) == 0);
+    expect_true(
+        "for_shared_carried_init grad bits",
+        std::memcmp(g_i.data(), g_j.data(), g_i.size() * sizeof(double)) == 0);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -9608,7 +9927,7 @@ int main() {
       {"ragged_fold_cost", test_ragged_fold_cost},
       {"int_guards", test_int_guards},
       {"filled_values", test_filled_values},
-      {"cleanup_and_frame_offsets", test_cleanup_and_frame_offsets},
+      {"cleanup_passes", test_cleanup_passes},
       {"while_version_coalescing", test_while_version_coalescing},
       {"release_defs_moving_ops", test_release_defs_moving_ops},
       {"kernel_shape_bounds", test_kernel_shape_bounds},
@@ -9620,6 +9939,9 @@ int main() {
       {"zero_values_prefix", test_zero_values_prefix},
       {"lazy_branch_adjoint_zeroing", test_lazy_branch_adjoint_zeroing},
       {"fused_independent_loops", test_fused_independent_loops},
+      {"fused_loop_reads_if_arm_value", test_fused_loop_reads_if_arm_value},
+      {"block_overlapping_scatters", test_block_overlapping_scatters},
+      {"block_scatters_offset_cells", test_block_scatters_offset_cells},
       {"activity_primal_reads_and_inplace_linear_adj",
        test_activity_primal_reads_and_inplace_linear_adj},
       {"deferred_adj_zero_and_overwrite", test_deferred_adj_zero_and_overwrite},
@@ -9654,6 +9976,7 @@ int main() {
       {"block_spans", test_block_spans},
       {"cpp_jit_matvec", test_cpp_jit_matvec},
       {"cpp_jit_gemm_column", test_cpp_jit_gemm_column},
+      {"for_shared_carried_init", test_for_shared_carried_init},
   };
   for (const auto& c : cases) {
     const int before = failures;

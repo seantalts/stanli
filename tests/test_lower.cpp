@@ -2745,8 +2745,8 @@ int main() {
     // computed with mpmath at 80 digits. The bounds are the largest
     // distances that CI measured over macOS, Linux and Windows on x86-64 and
     // arm64; Stan Math's arithmetic is 2 ULP away from both. The inlined
-    // calls share log(p) and log1m(p), whose pullbacks the inline pass merges
-    // (cse_regroup_from): the summed seed puts dp 3 ULP away on macOS arm64.
+    // calls share log(p) and log1m(p), whose pullbacks CSE merges: the summed
+    // seed puts dp 3 ULP away on macOS arm64.
     expect_true_lp("staticif lp", lp, -5.99459517266270644747111, 2);
     expect_true_lp("staticif dp", g, -3.467752718551566797694504, 3);
   }
@@ -4600,14 +4600,17 @@ int main() {
     // pow(x, -1) lowers to UnaryOp::Inv, whose non-Callback safe pullback
     // -(seed * y) * y avoids division and x * x overflow/underflow. Check each
     // gradient against its 50-digit true value (within 2 ULP; at x=0.77 Stan
-    // Math is also 2 ULP from truth on the opposite side).
+    // Math is also 2 ULP from truth on the opposite side). g2 (x = 0.011)
+    // allows 3: pow(x, 2) and pow(x, -2) = inv(square(x)) share square(x),
+    // which Cse merges, so its pullback runs once with the seed 1 - 1/x^4,
+    // whose rounding adds an ULP. Stan Math's g2 is the true value.
     const double truth_g[5] = {
         -85.71521735326083118196, 3.804800546757401831271,
         -1511321.667386147373354, 6.791454997901214626318,
         -3.69767024432047024168};
     for (int k = 0; k < 5; ++k)
       expect_ulp("pow data exponent g" + std::to_string(k), grad[k], truth_g[k],
-                 2);
+                 k == 2 ? 3 : 2);
     expect_eq("pow data exponent gt", grad[5], t.adj());
     stan::math::recover_memory();
   }

@@ -127,8 +127,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
   constexpr int64_t kNo = std::numeric_limits<int64_t>::min();
   if (body_reg >= m.regions.size()) return false;
   const Region& body = m.regions[body_reg];
-  if (body.ops.empty() || body.ops.size() > 256 || body.args.size() != 1)
-    return false;
+  if (body.ops.empty() || body.args.size() != 1) return false;
   const ValueId iv_val = body.args[0];
   const auto len = [&](ValueId v) { return (int64_t)m.types[v.v].size(); };
   if (len(iv_val) != 1) return false;
@@ -323,7 +322,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
 
   std::vector<int64_t> shadow_offs;
   std::vector<std::pair<int64_t, int64_t>> comp_first;
-  std::vector<std::array<int64_t, 3>> index_ranges;
+  std::vector<std::array<int64_t, 2>> index_ranges;
   std::vector<std::pair<uint32_t, int64_t>> checked_idx;
   bool seen_direct_outer = false;
   size_t work = 0;
@@ -571,7 +570,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
               if (out)
                 plan.contig_checks.push_back(
                     {d.v, (int32_t)a, aff_wrapped[idx.v] != 0});
-              index_ranges.push_back({d_off, len(d), a});
+              index_ranges.push_back({d_off, len(d)});
             } else {
               bool idx_proven = false;
               for (const auto& ci : checked_idx) {
@@ -581,7 +580,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
                 }
               }
               if (seen_direct_outer && !idx_proven) return false;
-              index_ranges.push_back({d_off, len(d), kNo});
+              index_ranges.push_back({d_off, len(d)});
             }
             seen_direct_outer = true;
             break;
@@ -645,21 +644,15 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
     }
   }
 
-  // An indexed destination may not overlap the body's cells, a shadow, or
-  // another indexed destination at a different effective offset.
-  for (size_t a = 0; a < index_ranges.size(); ++a) {
-    const int64_t ioff = index_ranges[a][0], iend = ioff + index_ranges[a][1];
+  // An indexed destination may not overlap the body's cells or a shadow.
+  // Two indexed destinations may overlap: the engines commit such scatters
+  // lane by lane, in trip order (commit_deferred).
+  for (const auto& ir : index_ranges) {
+    const int64_t ioff = ir[0], iend = ioff + ir[1];
     for (int64_t c : cells)
       if (c >= ioff && c < iend) return false;
     for (int64_t s : shadow_offs)
       if (s >= ioff && s < iend) return false;
-    for (size_t b = a + 1; b < index_ranges.size(); ++b) {
-      const int64_t joff = index_ranges[b][0], jend = joff + index_ranges[b][1];
-      if (ioff < jend && joff < iend &&
-          (index_ranges[a][2] == kNo || index_ranges[b][2] == kNo ||
-           ioff + index_ranges[a][2] != joff + index_ranges[b][2]))
-        return false;
-    }
   }
   if (work == 0) return false;
 

@@ -511,11 +511,6 @@ bool same_ids(const std::vector<T>& a, const std::vector<T>& b) {
                     [](T x, T y) { return x.v == y.v; });
 }
 
-// Whether a pass may change how the adjoint of `v` is accumulated.
-// Only inactive values may be regrouped freely; active values make only
-// the exact merges of whole-number adjoints (Cse's term phases).
-inline bool may_regroup(const FnInfo& I, ValueId v) { return !I.act(v); }
-
 inline const double* const_data(const Module& m, const FnInfo& I, ValueId v) {
   for (int depth = 0; depth < 16; ++depth) {
     const OpId d = I.def(v);

@@ -911,8 +911,7 @@ bool Emitter::lower_adj_accum(const Op& op) {
     case AdjMode::Lp: {
       const ValueId d = in(op, 0);
       if (!has_cell(d) || L(d) != 1) return false;
-      const Value lpa =
-          b().load(Type::F64, F_, (int32_t)fo_.lp_adj, kFramePtrTag);
+      const Value lpa = b().load(Type::F64, F_, fo::lp_adj, kFramePtrTag);
       acc_adj(coff(d) * 8, lpa, ow, false);
       return true;
     }
@@ -1150,8 +1149,7 @@ constexpr int64_t kTapeInline = 64;
 Value Emitter::tape_room(int64_t total) {
   // top + total > cap: grow, in a cold block.
   const Value top = getk(kKeyTapeTop);
-  const Value cap =
-      b().load(Type::I64, F_, (int32_t)fo_.tape_f64_cap, kFrameTag);
+  const Value cap = b().load(Type::I64, F_, fo::tape_f64_cap, kFrameTag);
   const Value need = b().add(top, ci(total));
   const mj::Block grow = block({}, true);
   const mj::Block cont = block();
@@ -1257,8 +1255,7 @@ void Emitter::emit_fill_ctxs() {
   code_.fills.push_back(std::move(c));
   const mj::Block fill = block({}, true), cont = block();
   if (fn_idx_ < 64) {
-    const Value bound =
-        b().load(Type::I64, F_, (int32_t)fo_.ctx_bound, kFrameTag);
+    const Value bound = b().load(Type::I64, F_, fo::ctx_bound, kFrameTag);
     const Value bit = b().band(bound, ci((int64_t)(1ull << fn_idx_)));
     b().br_cond(b().cmp(Cond::Eq, bit, ci(0)), fill, {}, cont, {});
   } else {
@@ -1503,7 +1500,7 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
   bool listed = false;
   for (const KernelSlot* p : fill_->ops) listed |= p->ctx == k.ctx;
   if (!listed) fill_->ops.push_back(ks.get());
-  const Value ctxs = load_ptr(F_, (int32_t)fo_.ctxs, kFramePtrTag);
+  const Value ctxs = load_ptr(F_, fo::ctxs, kFramePtrTag);
   const Value ctx = b().add(ctxs, ci((int64_t)(k.ctx * sizeof(KernelCtx))));
   // A kernel that jit_veclift_linalg.hpp emits inline, with the
   // kernel's arithmetic; its operands are where the context's views are.
@@ -1573,9 +1570,7 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
     check_rc(rc);
     return true;
   }
-  const bool nothrow =
-      fn != nullptr && (site.opcode == STANLI_JIT_SITE_NOEXCEPT ||
-                        site.opcode == STANLI_JIT_SITE_DIRECT_COMP);
+  const bool nothrow = fn != nullptr && calls_directly(site);
   const KernelSlot* slot = ks.get();
   code_.kernels.push_back(std::move(ks));
   const int32_t scratch_at = (int32_t)offsetof(KernelCtx, scratch);
@@ -1623,8 +1618,7 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
         b().band(b().sub(ci(0), start), ci(kScratchAlignment - 1));
     s0 = b().add(start, pad);
     const Value need = b().add(s0, ci(len + 1));
-    const Value cap =
-        b().load(Type::I64, F_, (int32_t)fo_.tape_f64_cap, kFrameTag);
+    const Value cap = b().load(Type::I64, F_, fo::tape_f64_cap, kFrameTag);
     const mj::Block grow = block({}, true), cont = block();
     b().br_cond(b().cmp(Cond::Gt, need, cap), grow, {}, cont, {});
     std::vector<Arm> arms;

@@ -1038,11 +1038,10 @@ struct BlockGen {
   std::vector<Value> commit_init() {
     std::vector<Value> init;
     if (!plan.target_adds.empty()) {
-      init.push_back(
-          b().load(Type::F64, e.F_, (int32_t)e.fo_.lp, Emitter::kFrameTag));
+      init.push_back(b().load(Type::F64, e.F_, fo::lp, Emitter::kFrameTag));
       if (any_comp_target())
-        init.push_back(b().load(Type::F64, e.F_, (int32_t)e.fo_.lp_comp,
-                                Emitter::kFrameTag));
+        init.push_back(
+            b().load(Type::F64, e.F_, fo::lp_comp, Emitter::kFrameTag));
     }
     for (int64_t off : carried_offs)
       init.push_back(b().load(Type::F64, e.A_, (int32_t)off, adj_word(off)));
@@ -1051,9 +1050,9 @@ struct BlockGen {
   void commit_store(const std::vector<Value>& c) {
     size_t q = 0;
     if (!plan.target_adds.empty()) {
-      b().store(c[q++], e.F_, (int32_t)e.fo_.lp, Emitter::kFrameTag);
+      b().store(c[q++], e.F_, fo::lp, Emitter::kFrameTag);
       if (any_comp_target())
-        b().store(c[q++], e.F_, (int32_t)e.fo_.lp_comp, Emitter::kFrameTag);
+        b().store(c[q++], e.F_, fo::lp_comp, Emitter::kFrameTag);
     }
     for (int64_t off : carried_offs)
       b().store(c[q++], e.A_, (int32_t)off, adj_word(off));
@@ -1174,7 +1173,7 @@ struct BlockGen {
   // one by one: commit_lanes, or a branch to `lanes` when it is valid.
   template <class Red>
   void commit_chunk(Value n, Red red, mj::Block lanes = mj::Block{}) {
-    const int32_t lp_d = (int32_t)e.fo_.lp, lpc_d = (int32_t)e.fo_.lp_comp;
+    const int32_t lp_d = fo::lp, lpc_d = fo::lp_comp;
     Value ok = e.ci32(1);
     Value tlp = b().load(Type::F64, e.F_, lp_d, Emitter::kFrameTag);
     Value tlpc = b().load(Type::F64, e.F_, lpc_d, Emitter::kFrameTag);
@@ -1502,14 +1501,29 @@ struct BlockGen {
     if (I.b == p.iv) return b().add(b().add(lo_, s), l);
     return b().f64_to_i64(lane_ld(Type::F64, I.b, l));
   }
+  // Whether the deferred scatters may commit scatter by scatter: every one
+  // adds to consecutive elements, and two whose cells overlap read the same
+  // index and start at the same cell offset (the interpreter's
+  // commit_deferred makes the same choice).
+  bool consecutive_commit(const std::vector<const Instr*>& acc) const {
+    for (size_t a = 0; a < acc.size(); ++a) {
+      if (!acc[a]->flag) return false;
+      const ValueId va{acc[a]->v};
+      for (size_t c = 0; c < a; ++c) {
+        const ValueId vc{acc[c]->v};
+        const bool same = acc[c]->b == acc[a]->b && e.coff(vc) == e.coff(va);
+        if (!same && e.coff(va) < e.coff(vc) + e.L(vc) &&
+            e.coff(vc) < e.coff(va) + e.L(va))
+          return false;
+      }
+    }
+    return true;
+  }
   void commit_deferred(Value s, Value n) {
     std::vector<const Instr*> acc;
-    bool consecutive = true;
     for (const Instr& I : p.code)
-      if (I.k == K::AccIndex) {
-        acc.push_back(&I);
-        consecutive = consecutive && I.flag;
-      }
+      if (I.k == K::AccIndex) acc.push_back(&I);
+    const bool consecutive = consecutive_commit(acc);
     if (acc.empty()) return;
     const auto cell_base = [&](const Instr& I) {
       return b().add(e.A_, ci(e.coff(ValueId{I.v}) * 8));
@@ -1915,8 +1929,7 @@ struct BlockGen {
                       {e.F_, ci(bank_bytes)});
       e.fail_if(b().cmp(Cond::Eq, bank, ci(0)));
     }
-    lp_adj =
-        b().load(Type::F64, e.F_, (int32_t)e.fo_.lp_adj, Emitter::kFramePtrTag);
+    lp_adj = b().load(Type::F64, e.F_, fo::lp_adj, Emitter::kFramePtrTag);
     {
       Value v = vsplat(0.0);
       for (int j = 1; j < W; ++j) v = b().insert(v, cf((double)j), j);

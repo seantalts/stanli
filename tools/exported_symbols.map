@@ -2,7 +2,6 @@
   global: stanli_*; bs_*;
   local:
     stanli_ir_call;
-    stanli_ir_grow;
     stanli_jit_default_fns;
     *;
 };

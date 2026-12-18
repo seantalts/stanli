@@ -480,11 +480,10 @@ The switches below are developer switches: they work only in builds with
 - `STANLI_CPP_JIT_DUMP_CODE=<path>` writes the machine code of entry n to
   `<path>.<n>` (for `llvm-objdump -D -b binary`). It also prints the address
   where each entry runs, so that you can place `perf` samples.
-- `STANLI_CPP_JIT_NO_HOIST=1` turns off veclift's hoisting of loads that do
-  not change inside a loop.
+- `STANLI_CPP_JIT_NO_HOIST=1` turns off veclift's hoisting of loads and
+  pure ops that do not change inside a loop.
 - `STANLI_CPP_JIT_NO_PROMOTE=1` turns off veclift's promotion of memory
-  words to registers across loops. Promotion runs on AArch64 only, and
-  `STANLI_CPP_JIT_PROMOTE=1` turns it on for x86-64 too.
+  words to registers across loops. Promotion runs on AArch64 and x86-64.
 - `STANLI_CPP_JIT_LOOP_ALIGN=<n>` starts each hot loop header at a multiple
   of n bytes (0: no padding; default: veclift's choice for the target).
 - `STANLI_CPP_JIT_TIMES=1` prints the IR size of each entry and the time

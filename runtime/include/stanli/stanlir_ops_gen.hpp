@@ -964,20 +964,20 @@ inline constexpr BlockCalloutInfo kBlockCallouts[kBlockCalloutCount] = {
     {"BLOCK_LOG1M", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Log1m),
      STANLI_JIT_FN_BLOCK_LOG1M, 1, false, false, -1},
     {"BLOCK_LGAMMA", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Lgamma),
-     STANLI_JIT_FN_BLOCK_LGAMMA, 1, false, true, 49},
+     STANLI_JIT_FN_BLOCK_LGAMMA, 1, false, true, 6},
     {"BLOCK_DIGAMMA", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Digamma),
      STANLI_JIT_FN_BLOCK_DIGAMMA, 1, false, true, -1},
     {"BLOCK_ERFC", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Erfc),
      STANLI_JIT_FN_BLOCK_ERFC, 1, false, true, -1},
     {"BLOCK_LOG1P_EXP", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Log1pExp),
-     STANLI_JIT_FN_BLOCK_LOG1P_EXP, 1, false, true, 52},
+     STANLI_JIT_FN_BLOCK_LOG1P_EXP, 1, false, true, 9},
     {"BLOCK_INV_LOGIT", OpKind::Unary, static_cast<uint16_t>(UnaryOp::InvLogit),
      STANLI_JIT_FN_BLOCK_INV_LOGIT, 1, false, true, -1},
     {"BLOCK_LBETA", OpKind::Binary, static_cast<uint16_t>(BinaryOp::Lbeta),
      STANLI_JIT_FN_BLOCK_LBETA, 2, false, false, -1},
 };
 
-static_assert(STANLI_JIT_FN_COUNT == 54,
+static_assert(STANLI_JIT_FN_COUNT == 11,
               "JIT_FNS count must match stanli_jit.h");
 static_assert(STANLI_JIT_SPECIAL_LOG_MIX == 4,
               "JIT_SPECIAL must match stanli_jit.h");
@@ -985,27 +985,27 @@ static_assert(stanli::kDivSafeGrouping == 1,
               "DIV_SAFE_GROUPING must match optable.hpp");
 static_assert(stanli::kDynamicRange == 1u << 7,
               "DYN_RANGE must match kernel_types.hpp");
-static_assert(STANLI_JIT_FN_BLOCK_LOG == 43,
+static_assert(STANLI_JIT_FN_BLOCK_LOG == 0,
               "BLOCK_LOG id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_EXP == 44,
+static_assert(STANLI_JIT_FN_BLOCK_EXP == 1,
               "BLOCK_EXP id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_LOG1P == 45,
+static_assert(STANLI_JIT_FN_BLOCK_LOG1P == 2,
               "BLOCK_LOG1P id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_POW == 46,
+static_assert(STANLI_JIT_FN_BLOCK_POW == 3,
               "BLOCK_POW id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_LOG1M == 47,
+static_assert(STANLI_JIT_FN_BLOCK_LOG1M == 4,
               "BLOCK_LOG1M id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_LGAMMA == 48,
+static_assert(STANLI_JIT_FN_BLOCK_LGAMMA == 5,
               "BLOCK_LGAMMA id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_DIGAMMA == 49,
+static_assert(STANLI_JIT_FN_BLOCK_DIGAMMA == 6,
               "BLOCK_DIGAMMA id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_ERFC == 50,
+static_assert(STANLI_JIT_FN_BLOCK_ERFC == 7,
               "BLOCK_ERFC id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_LOG1P_EXP == 51,
+static_assert(STANLI_JIT_FN_BLOCK_LOG1P_EXP == 8,
               "BLOCK_LOG1P_EXP id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_INV_LOGIT == 52,
+static_assert(STANLI_JIT_FN_BLOCK_INV_LOGIT == 9,
               "BLOCK_INV_LOGIT id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_LBETA == 53,
+static_assert(STANLI_JIT_FN_BLOCK_LBETA == 10,
               "BLOCK_LBETA id must match stanli_jit.h");
 static_assert(stanli::kCtxUnitSeed == 1u << 0,
               "kCtxUnitSeed must match kernel_types.hpp");

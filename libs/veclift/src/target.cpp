@@ -154,7 +154,6 @@ uint32_t mask(std::initializer_list<int> regs) {
 
 RegInfo reg_info(const Target& t) {
   RegInfo r{};
-  int n = 0;
   if (t.isa == Isa::A64) {
     r.a64 = true;
     // x15-x17 scratch (x16/x17 are IP0/IP1), x18 platform, x29 fp, x30 lr.
@@ -168,7 +167,6 @@ RegInfo reg_info(const Target& t) {
     r.callee_saved[1] = mask({8, 9, 10, 11, 12, 13, 14, 15});
     r.callee_saved_bytes[0] = 8;
     r.callee_saved_bytes[1] = 8;  // only d8-d15, never the full q register
-    r.any_f64_imm = true;         // a pc-relative load from the literal pool
     r.scratch[0][0] = 16;
     r.scratch[0][1] = 17;
     r.scratch[0][2] = 15;
@@ -192,7 +190,6 @@ RegInfo reg_info(const Target& t) {
   r.ret[1] = 0;
   r.callee_saved_bytes[0] = 8;
   r.vbytes = t.lanes * 8;
-  r.any_f64_imm = true;
   if (t.abi == Abi::Win64) {
     set(r.order[0], &r.norder[0], {10, 11, 8, 9, 3, 6, 7, 12, 13, 14, 15});
     set(r.order[1], &r.norder[1],
@@ -219,7 +216,6 @@ RegInfo reg_info(const Target& t) {
     set(r.args[0], &r.nargs[0], {7, 6, 2, 1, 8, 9});
     set(r.args[1], &r.nargs[1], {0, 1, 2, 3, 4, 5, 6, 7});
   }
-  (void)n;
   return r;
 }
 

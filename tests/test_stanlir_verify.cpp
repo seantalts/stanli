@@ -6,13 +6,16 @@
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace stanli::ir;
@@ -2487,6 +2490,192 @@ void test_dynamic_range_site_layout() {
   }
 }
 
+// Wrappers that count the calls of the kernel that they stand in for, one
+// slot per site, so a test can see that an engine called a site's kernel and
+// did not compute the op some other way.
+constexpr int kCountSlots = 8;
+stanli::ir::KernelFn g_counted_fn[kCountSlots] = {};
+int g_counted_calls[kCountSlots] = {};
+template <int K>
+void counted_kernel(stanli::KernelCtx& ctx) {
+  ++g_counted_calls[K];
+  g_counted_fn[K](ctx);
+}
+template <int... K>
+constexpr std::array<stanli::ir::KernelFn, sizeof...(K)> counted_kernels(
+    std::integer_sequence<int, K...>) {
+  return {&counted_kernel<K>...};
+}
+
+// A site whose kernels the engines call without the trampoline must not
+// throw and must not need the context fields that a direct call leaves
+// unset (calls_directly).
+void test_noexcept_call_sites() {
+  for (const bool throws : {false, true}) {
+    Module m;
+    Builder b(m);
+    b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    KernelSite site;
+    site.n_in = 1;
+    site.may_throw = throws;
+    site.noexcept_call = true;
+    const uint32_t sid = (uint32_t)m.sites.size();
+    m.sites.push_back(site);
+    b.emit(OpKind::CallKernel, (uint16_t)KernelCall::Forward, {x}, {}, sid);
+    expect(calls_directly(m.sites[sid]) == !throws,
+           "calls_directly follows may_throw");
+    if (throws)
+      expect_invalid(m, IrStage::High, "noexcept_call site that may throw",
+                     "is noexcept_call but may throw");
+    else
+      expect_valid(m, IrStage::High, "noexcept_call site");
+  }
+  // Each context field that a direct call leaves unset rules it out on its
+  // own, and the verifier rejects a noexcept_call site that sets one.
+  struct Exclusion {
+    const char* what;
+    std::function<void(KernelSite&)> set;
+  };
+  const MakeStateFn no_state =
+      [](const stanli::KernelShape&) -> stanli::KernelState* {
+    return nullptr;
+  };
+  const std::vector<Exclusion> exclusions = {
+      {"noexcept_call unset", [](KernelSite& s) { s.noexcept_call = false; }},
+      {"may_throw", [](KernelSite& s) { s.may_throw = true; }},
+      {"dyn_lengths", [](KernelSite& s) { s.dyn_lengths = 1; }},
+      {"stateful", [](KernelSite& s) { s.stateful = true; }},
+      {"make_state", [&](KernelSite& s) { s.make_state = no_state; }},
+      {"scratch_len", [](KernelSite& s) { s.scratch_len = 2; }},
+      {"udata",
+       [](KernelSite& s) { s.udata = std::make_shared<const double>(1.0); }},
+  };
+  for (const Exclusion& ex : exclusions) {
+    Module m;
+    Builder b(m);
+    b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    KernelSite site;
+    site.n_in = 1;
+    site.may_throw = false;
+    site.noexcept_call = true;
+    expect(calls_directly(site), "the base site is called directly");
+    ex.set(site);
+    const std::string tag = std::string("calls_directly excludes ") + ex.what;
+    expect(!calls_directly(site), tag);
+    const uint32_t sid = (uint32_t)m.sites.size();
+    m.sites.push_back(site);
+    b.emit(OpKind::CallKernel, (uint16_t)KernelCall::Forward, {x}, {}, sid);
+    if (site.noexcept_call)
+      expect_invalid(m, IrStage::High, tag + ": verifier rejects the site",
+                     "is noexcept_call but may throw");
+    else
+      expect_valid(m, IrStage::High, tag + ": a trampoline site is valid");
+  }
+  // lower_to_core's reduction sites are such sites, with no opcode.
+  Module m;
+  Builder b(m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId x = b.param(Type::vec(40));
+  b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Exp, x)));
+  const AdResult ad = build_reverse_ad(m, fn);
+  lower_to_core(m);
+  int direct = 0;
+  for (const KernelSite& s : m.sites)
+    if (s.noexcept_call) {
+      ++direct;
+      expect(s.opcode == 0 && calls_directly(s),
+             "reduction site is called directly and keeps no opcode");
+    }
+  expect(direct > 0, "lower_to_core makes direct-call reduction sites");
+  expect_valid(m, IrStage::Core, "reduction sites after lower_to_core");
+  // The direct sites run forward and backward kernels.
+  int fwd_calls = 0, bwd_calls = 0;
+  std::function<void(RegionId)> walk = [&](RegionId r) {
+    for (OpId oi : m.region(r).ops) {
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::CallKernel && m.sites[op.aux].noexcept_call)
+        ++((KernelCall)op.sub == KernelCall::Forward ? fwd_calls : bwd_calls);
+      for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+    }
+  };
+  walk(m.functions[ad.fwd_fn].body);
+  walk(m.functions[ad.bwd_fn].body);
+  expect(fwd_calls > 0 && bwd_calls > 0,
+         "direct sites are called in the forward and the backward");
+  // Each site's kernel goes through a counting wrapper, so each run below
+  // shows that the engine called the sites and did not inline the
+  // reduction.
+  const auto wrappers =
+      counted_kernels(std::make_integer_sequence<int, kCountSlots>{});
+  expect(m.sites.size() <= (size_t)kCountSlots, "few enough sites to count");
+  for (size_t k = 0; k < m.sites.size() && k < (size_t)kCountSlots; ++k) {
+    KernelSite& s = m.sites[k];
+    KernelFn& fn = s.forward ? s.forward : s.backward;
+    g_counted_fn[k] = fn;
+    fn = wrappers[k];
+  }
+  // The same sites through the stanli_ir_call trampoline give the same
+  // bits, forward and backward, in the interpreter and in generated code.
+  Module tramp = m;
+  for (KernelSite& s : tramp.sites) s.noexcept_call = false;
+  expect_valid(tramp, IrStage::Core, "trampoline reduction sites");
+  std::vector<double> pt(40);
+  for (int k = 0; k < 40; ++k) pt[(size_t)k] = std::sin(0.37 * k) - 0.2;
+  struct Run {
+    double lp = 0;
+    std::vector<double> g = std::vector<double>(40, 0.0);
+  };
+  const auto run = [&](const Module& mod, bool native, bool* ran) {
+    Run out;
+    *ran = false;
+    InterpRunner r(mod, ad, fn);
+    if (native) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = ad.fwd_fn;
+      e.bwd = ad.bwd_fn;
+      auto code = JitRunner::compile(mod, e, pol, "noexcept_call_sites");
+      if (!code || !code->compiled()) return out;
+      r.set_jit(code);
+    }
+    for (int& c : g_counted_calls) c = 0;
+    out.lp = r.forward(pt.data());
+    r.backward(out.g.data());
+    // Every site's kernel ran.
+    *ran = true;
+    for (size_t k = 0; k < mod.sites.size() && k < (size_t)kCountSlots; ++k)
+      *ran = *ran && g_counted_calls[k] > 0;
+    return out;
+  };
+  for (const bool native : {false, true}) {
+    if (native && !jit_available()) continue;
+    const std::string tag = native ? "JIT" : "interp";
+    bool ran_d = false, ran_t = false;
+    const Run d = run(m, native, &ran_d);
+    const Run t = run(tramp, native, &ran_t);
+    expect(ran_d && ran_t,
+           "every direct and trampoline site's kernel runs (" + tag + ")");
+    expect(std::memcmp(&d.lp, &t.lp, sizeof(double)) == 0,
+           "direct lp == trampoline lp (" + tag + ")");
+    expect(std::memcmp(d.g.data(), t.g.data(), 40 * sizeof(double)) == 0,
+           "direct gradient == trampoline gradient (" + tag + ")");
+    double want_lp = 0;
+    bool grad_ok = true;
+    for (int k = 0; k < 40; ++k) {
+      want_lp += std::exp(pt[(size_t)k]);
+      grad_ok =
+          grad_ok && std::fabs(d.g[(size_t)k] - std::exp(pt[(size_t)k])) <=
+                         1e-15 * std::exp(pt[(size_t)k]);
+    }
+    expect(std::fabs(d.lp - want_lp) <= 1e-13 * want_lp,
+           "direct lp == sum of exp (" + tag + ")");
+    expect(grad_ok, "direct gradient == exp (" + tag + ")");
+  }
+}
+
 int main() {
   test_structural_bounds();
   test_stage_and_arity();
@@ -2508,6 +2697,7 @@ int main() {
   test_for_block_and_keep_unread_invariants();
   test_custom_vjp_rules();
   test_dynamic_range_site_layout();
+  test_noexcept_call_sites();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;
