@@ -2,7 +2,7 @@
 // static analysis acceptance/refusal, outlining, bit-exact lp/grad across
 // tpc = 1, 2, 4, 8, deterministic lowest-failing-iteration Reject/FatalError,
 // and byte-identical MCMC draws across tpc = 1, 2, 4; loop bodies with
-// per-trip scratch, inner loops, branch targets and While loops; the
+// per-trip scratch, inner loops and branch targets (with While refused); the
 // spare-core budget and measured gate of threads_per_chain on auto, which
 // looks again after choosing to stay serial; and Stan models compiled end
 // to end, bit-identical across tpc = 1, 2, 4, 8.
@@ -244,14 +244,11 @@ void check_analysis() {
         !a.safe);
   }
 
-  // (f) Nested While inside the body. Chunks run past a trip that throws,
-  // where a serial loop stops, so a While whose end depends on a parameter
-  // could run forever in a trip that a serial loop never reaches: refused.
-  // A While whose condition reads no parameter (here a counter, then a
-  // counter against data) ends the same way at every point: accepted, and
-  // its work counts toward the loop's estimate.
-  // Variant 3 compares a counter with a constant, but the counter moves
-  // only on a branch that a parameter decides: refused too.
+  // (f) Nested While inside the body: refused unconditionally, even when the
+  // condition reads no parameter. Parallel chunks execute past an earlier
+  // trip's reject() or domain error, so a data-dependent While on a later trip
+  // that a serial loop never reaches could loop forever and hang waiting to
+  // join before rethrowing the earlier error.
   for (int variant = 0; variant < 4; ++variant) {
     Module m;
     m.data_pool = {3.0};
@@ -283,13 +280,9 @@ void check_analysis() {
     });
     b.set_results({});
     const ParForAnalysis a = analyze_parfor_loop(m, fn, first_for(m));
-    if (variant < 2) {
-      expect_true("While with a parameter-free condition accepted", a.safe);
-      expect_true("While work counted", a.work_ns > 16 * 8 * 15.0);
-    } else {
-      expect_true("While whose condition reads a parameter refused",
-                  !a.safe && a.reason.find("While") != std::string::npos);
-    }
+    expect_true(
+        "While in body refused (variant " + std::to_string(variant) + ")",
+        !a.safe && a.reason.find("While") != std::string::npos);
   }
 
   // (g) Runtime (non-constant) bounds: refused.
@@ -2227,18 +2220,89 @@ void check_blas_chunks_same_policy() {
 }
 
 // ---------------------------------------------------------------------------
+// A parameter-free data-dependent While on a later trip must not speculate
+// past an earlier trip's reject(): with spin = [0, 1, ..., 1], trip 0 rejects
+// "first" when theta > 0 before reaching trip 1..N-1. Refusing While keeps
+// the loop serial so both 1 and 2 threads return "first" promptly.
+// ---------------------------------------------------------------------------
+void check_while_after_reject_does_not_hang() {
+  constexpr int64_t N = 16;
+  auto m = std::make_shared<Module>();
+  m->data_pool.assign((size_t)N, 1.0);
+  m->data_pool[0] = 0.0;
+  Builder b(*m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId theta = b.param(Type::scalar(), true, true);
+  const ValueId spin = b.data(Type::vec((int32_t)N), 0);
+  const ValueId lo = b.constant_i32(0);
+  const ValueId hi = b.constant_i32((int32_t)(N - 1));
+  b.for_loop(lo, hi, {}, [&](ValueId iv, const std::vector<ValueId>&) {
+    const ValueId first = b.cmp(CmpOp::Eq, iv, b.constant_i32(0));
+    const ValueId pos = b.cmp(CmpOp::Gt, theta, b.constant(0.0));
+    const ValueId should_reject = b.binary(BinaryOp::And, first, pos);
+    b.if_else(
+        should_reject,
+        [&]() {
+          b.reject("first");
+          return std::vector<ValueId>{};
+        },
+        [&]() { return std::vector<ValueId>{}; });
+    const ValueId s = b.extract(spin, {iv});
+    const auto w = b.while_loop(
+        {b.constant(0.0)},
+        [&](const std::vector<ValueId>& c) {
+          return std::make_pair(b.cmp(CmpOp::Ne, s, b.constant(0.0)), c);
+        },
+        [&](const std::vector<ValueId>& c) {
+          return std::vector<ValueId>{
+              b.binary(BinaryOp::Add, c[0], b.constant(1.0))};
+        });
+    const ValueId term =
+        b.binary(BinaryOp::Add,
+                 b.unary(UnaryOp::Neg, b.unary(UnaryOp::Square, theta)), w[0]);
+    b.target_add(term);
+    return std::vector<ValueId>{};
+  });
+  b.set_results({});
+
+  ChunkScope force(ChunkLayer::Loop, 4);
+  expect_true("reject+while loop is not outlined",
+              pass_outline_parfor_loops(*m, fn) == 0);
+  auto prog = compile_high_module(m, fn, {LiveIn{"theta", 1, true, true}});
+
+  const std::vector<int> tpcs =
+      thread_safe_build() ? std::vector<int>{1, 2} : std::vector<int>{1};
+  for (int tpc : tpcs) {
+    std::unique_ptr<ReduceExecutionContext> team;
+    if (tpc > 1) team = std::make_unique<ReduceExecutionContext>(tpc);
+    StanLirRunner runner(prog);
+    const double theta_val = 1.0;
+    double grad = 0.0;
+    std::string caught;
+    try {
+      (void)runner.gradient(team.get(), &theta_val, nullptr, &grad);
+    } catch (const std::exception& e) {
+      caught = e.what();
+    }
+    expect_true("reject+while tpc=" + std::to_string(tpc) +
+                    " throws \"first\" (" + caught + ")",
+                caught.find("first") != std::string::npos);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Stan models (tests/fixtures/parfor_*.stan) through the whole compiler: a
 // loop with a per-trip local vector, an inner loop and log_sum_exp; one with
-// matrix callouts and a While that reads only data; one of density callouts;
-// one whose trips reject or raise domain errors at scattered trips. With
-// the loop cut into 8 chunks, lp, gradient and the error that reaches the
-// caller are bit-identical at threads_per_chain 1, 2, 4 and 8, over points
-// visited forward, backward and forward again, so that every runner sees
-// chunks that another runner ran before. Loops that must stay serial (a
-// value carried from trip to trip, a While whose condition reads a
-// parameter, and a solver call, whose kernel state one runner keeps per
-// site) are not outlined even when outlining is forced, and still give
-// the same bits.
+// matrix callouts and a While that reads only data (whose While remains in the
+// parent and never enters an OP_PAR_FOR child); one of density callouts; one
+// whose trips reject or raise domain errors at scattered trips. With the loop
+// cut into 8 chunks, lp, gradient and the error that reaches the caller are
+// bit-identical at threads_per_chain 1, 2, 4 and 8, over points visited
+// forward, backward and forward again, so that every runner sees chunks that
+// another runner ran before. Loops that must stay serial (a value carried from
+// trip to trip, a While inside the loop body, and a solver call, whose kernel
+// state one runner keeps per site) are not outlined even when outlining is
+// forced, and still give the same bits.
 // ---------------------------------------------------------------------------
 struct StanParforCase {
   std::string name;
@@ -2346,6 +2410,21 @@ void check_stan_models_threads_bit_exact() {
             tag + (c.outlined ? ": loop outlined" : ": loop not outlined"),
             c.outlined == !cm.parfor_chunks.empty());
         const size_t sites = cm.parfor_chunks.size();
+        // No outlined OP_PAR_FOR child may contain a While loop.
+        if (cm.program.program && cm.program.program->module) {
+          bool any_child_while = false;
+          for (const auto& s : cm.program.program->module->sites) {
+            if (s.opcode != OP_PAR_FOR) continue;
+            const auto* spec = static_cast<const ParForSpec*>(s.udata.get());
+            if (!spec || !spec->program || !spec->program->module) continue;
+            const Module& cmod = *spec->program->module;
+            for (uint32_t oi = 0; oi < cmod.num_ops(); ++oi)
+              if (cmod.op(OpId{oi}).kind == OpKind::While)
+                any_child_while = true;
+          }
+          expect_true(tag + ": no OP_PAR_FOR child contains a While loop",
+                      !any_child_while);
+        }
         Executor ex(std::move(cm.program));
         ReduceExecutionContext team(tpc);
         if (tpc > 1) ex.set_reduce_context(&team);
@@ -2456,6 +2535,7 @@ int main() {
   check_tiny_loop_stays_serial();
   check_auto_multichain_draws();
   check_blas_chunks_same_policy();
+  check_while_after_reject_does_not_hang();
   check_stan_models_threads_bit_exact();
   return finish("test_parfor_loops");
 }

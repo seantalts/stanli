@@ -1,5 +1,6 @@
-// An outlined loop with matrix callouts and a While whose condition reads
-// only data and a trip-local counter (test_parfor_loops).
+// A model with matrix callouts and a While whose condition reads only data
+// and a trip-local counter. Its While stays in the parent (never inside an
+// OP_PAR_FOR child) while the independent loops outline (test_parfor_loops).
 data {
   int<lower=1> N;
   array[N] vector[3] x;

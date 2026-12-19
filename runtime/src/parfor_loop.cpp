@@ -210,12 +210,9 @@ double kernel_site_work_ns(const KernelSite& s) {
 }
 
 struct BodyCheck {
-  // The trips assumed for an inner For with bounds that are not constants
-  // and for a While.
+  // The trips assumed for an inner For with bounds that are not constants.
   static constexpr int64_t kUnknownTrips = 8;
 
-  explicit BodyCheck(const StageMap& stage) : stage(stage) {}
-  const StageMap& stage;
   bool safe = true;
   bool has_target_add = false;
   std::string reason;
@@ -297,32 +294,15 @@ struct BodyCheck {
           ns += (double)trips * inner_ns;
           break;
         }
-        case OpKind::While: {
-          // Its state is the loop's own (carried values and region-local
-          // temporaries), so each chunk's runner has a copy. But chunks run
-          // past a trip that throws, where a serial loop stops: a While
-          // whose end depends on a parameter could then run forever in a
-          // later trip that a reject() in an earlier one kept a serial loop
-          // from reaching. A condition that reads no parameter takes the
-          // same values at every point, so such a While ends wherever the
-          // serial loop's does. Its trip count is unknown until it runs; an
-          // estimate that is too low only keeps a loop serial.
-          const Region& before = m.region(op, 0);
-          if (before.ops.empty() ||
-              m.op(before.ops.back()).kind != OpKind::Yield ||
-              m.op(before.ops.back()).n_in < 1 ||
-              stage.of(m.in(m.op(before.ops.back()), 0)).kind ==
-                  Stage::Gradient) {
-            refuse(
-                "body contains a While loop whose condition reads a "
-                "parameter");
-            return ns;
-          }
-          const double before_ns = walk_region(m, def, op.region_id(0));
-          const double after_ns = walk_region(m, def, op.region_id(1));
-          ns += (double)kUnknownTrips * (before_ns + after_ns);
-          break;
-        }
+        case OpKind::While:
+          // Refuse While loops unconditionally, even when the condition reads
+          // no parameter: parallel chunks run past an earlier trip's reject()
+          // or domain error, so a data-dependent While on a later trip that a
+          // serial loop never reaches could loop forever and hang waiting to
+          // join before rethrowing the earlier error. Allowing While safely
+          // requires a termination proof or chunk cancellation.
+          refuse("body contains While loop");
+          return ns;
         case OpKind::If: {
           const double then_ns = walk_region(m, def, op.region_id(0));
           const double else_ns = walk_region(m, def, op.region_id(1));
@@ -394,7 +374,7 @@ struct BodyCheck {
 
 ParForAnalysis analyze_parfor_loop_impl(const Module& m,
                                         const std::vector<OpId>& def,
-                                        const StageMap& stage, OpId for_op) {
+                                        OpId for_op) {
   ParForAnalysis res;
   if (!for_op.valid() || for_op.v >= m.num_ops()) {
     res.reason = "invalid op id";
@@ -439,7 +419,7 @@ ParForAnalysis analyze_parfor_loop_impl(const Module& m,
     res.reason = "For trip count is less than 2";
     return res;
   }
-  BodyCheck check(stage);
+  BodyCheck check;
   check.trip_work_ns = check.walk_region(m, def, op.region_id(0));
   if (!check.safe) {
     res.reason = check.reason;
@@ -908,14 +888,9 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
 
 ParForAnalysis analyze_parfor_loop(const ir::Module& m, uint32_t fn_idx,
                                    ir::OpId for_op) {
-  if (fn_idx >= m.functions.size()) {
-    ParForAnalysis res;
-    res.reason = "invalid function index";
-    return res;
-  }
+  (void)fn_idx;
   const std::vector<ir::OpId> def = build_def_map(m);
-  const ir::StageMap stage(m, fn_idx);
-  return analyze_parfor_loop_impl(m, def, stage, for_op);
+  return analyze_parfor_loop_impl(m, def, for_op);
 }
 
 int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
@@ -954,7 +929,7 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
       // chunk-buffer copy overhead. An explicit ChunkScope still outlines them
       // for tests.
       if (override_chunks == 0 && (op.law & kForBlock) != 0) continue;
-      const ParForAnalysis info = analyze_parfor_loop_impl(m, def, stage, oi);
+      const ParForAnalysis info = analyze_parfor_loop_impl(m, def, oi);
       if (!info.safe) continue;
       int64_t chunks = 1;
       if (override_chunks > 0) {

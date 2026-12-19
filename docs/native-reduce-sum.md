@@ -111,10 +111,11 @@ or nested-parallel effects) and static estimated work above 200 us are outlined
 once in high IR into a single child `StanLirProgram` invoked via `OP_PAR_FOR`
 (targeting ~30 us per chunk, up to 32 chunks). Small-N loops stay inline with
 zero overhead. A loop body may hold inner loops, per-trip local variables,
-`log_sum_exp`, matrix functions and density calls. It may also hold a `while`
-loop whose condition reads no parameter. A `while` whose condition reads a
-parameter keeps the loop serial: the chunks after a trip that rejects still
-run, and such a `while` might never end there. Solver calls (ODEs, DAEs,
+`log_sum_exp`, matrix functions and density calls. `while` loops inside
+outlined bodies remain refused: parallel chunks run past a trip that rejects or
+raises a domain error, so even a parameter-free data-dependent `while` on a
+later trip that a serial loop never reaches could loop forever and hang waiting
+to join before rethrowing the earlier error. Solver calls (ODEs, DAEs,
 algebraic solvers, `integrate_1d`) keep the loop serial too.
 
 When `threads_per_chain > 1`, `OP_PAR_FOR` dispatches chunks across the chain's
