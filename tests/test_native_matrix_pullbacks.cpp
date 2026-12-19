@@ -5,6 +5,7 @@
 #include <stanli/dense_blas.hpp>
 #endif
 #include <stanli/jit_blas.hpp>
+#include <stanli/jit_small_linalg.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stan/math.hpp>
@@ -285,9 +286,11 @@ static void chol(int n) {
   // cholesky_min_n (1-2 ULP vs Eigen).
 #ifdef STANLI_ACCELERATE
   const bool exact = !(stanli::blas::active() &&
-                       n >= stanli::blas::thresholds().cholesky_min_n);
+                       n >= stanli::blas::thresholds().cholesky_min_n) &&
+                     !stanli::jit_small_linalg::can_handle(n);
 #else
-  const bool exact = !stanli::jit_blas::use_cholesky(n);
+  const bool exact = !stanli::jit_blas::use_cholesky(n) &&
+                     !stanli::jit_small_linalg::can_handle(n);
 #endif
   for (int i = 0; i < n * n; ++i) {
     check(out.data()[i], factor.val().data()[i], "Cholesky value", exact);
@@ -329,9 +332,11 @@ static void chol_in_place(int n, int misalign) {
   stan::math::grad(objective.vi_);
 #ifdef STANLI_ACCELERATE
   const bool exact = !(stanli::blas::active() &&
-                       n >= stanli::blas::thresholds().cholesky_min_n);
+                       n >= stanli::blas::thresholds().cholesky_min_n) &&
+                     !stanli::jit_small_linalg::can_handle(n);
 #else
-  const bool exact = !stanli::jit_blas::use_cholesky(n);
+  const bool exact = !stanli::jit_blas::use_cholesky(n) &&
+                     !stanli::jit_small_linalg::can_handle(n);
 #endif
   for (int i = 0; i < n * n; ++i) {
     check(out[i + misalign], factor.val().data()[i], "Cholesky in place value",
@@ -420,9 +425,11 @@ static void chol_vs_stan(stanli::KernelCtx& ctx, const Mat& a,
   stan::math::grad(objective.vi_);
 #ifdef STANLI_ACCELERATE
   const bool exact = !(stanli::blas::active() &&
-                       n >= stanli::blas::thresholds().cholesky_min_n);
+                       n >= stanli::blas::thresholds().cholesky_min_n) &&
+                     !stanli::jit_small_linalg::can_handle(n);
 #else
-  const bool exact = !stanli::jit_blas::use_cholesky(n);
+  const bool exact = !stanli::jit_blas::use_cholesky(n) &&
+                     !stanli::jit_small_linalg::can_handle(n);
 #endif
   int mismatches = 0, first = -1;
   for (int i = 0; i < n * n; ++i) {
@@ -431,7 +438,7 @@ static void chol_vs_stan(stanli::KernelCtx& ctx, const Mat& a,
     const auto same = [&](double got, double want) {
       // The unblocked pullback (n <= 35) gives Stan Math's bits, signed
       // zeros included; the blocked one is checked as chol_in_place does.
-      if (n > 35) {
+      if (n > 35 || !exact) {
         const int before = failures;
         check(got, want, tag, exact);
         const bool ok = failures == before;

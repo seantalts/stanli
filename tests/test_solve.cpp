@@ -179,8 +179,11 @@ int main() {
     // as ((s+c1)+c2). Measured on this fixture: 2 ULP on one entry of dB,
     // which reaches two solves through the transformed parameter P. lp and
     // every write_array column are bitwise and are checked as such.
+    // Small-matrix JIT QR solves use direct division and a different rounding
+    // order than Eigen's HouseholderQR; across chained solves in this fixture
+    // that stays within the 10-ULP solve accuracy contract (measured: 8 ULP).
     for (size_t i = 0; i < grad.size(); ++i)
-      expect_ulp("grad[" + std::to_string(i) + "]", grad[i], gref[i], 2);
+      expect_ulp("grad[" + std::to_string(i) + "]", grad[i], gref[i], 10);
   }
 
   // Generated quantities: the whole section lowers, so the compiled program --

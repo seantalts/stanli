@@ -28,7 +28,9 @@ enum ForLaw : uint8_t {
 inline constexpr uint8_t kIfPushBit = 1u << 1;
 inline constexpr uint8_t kInsertSaveOld = 1u << 0;
 inline constexpr uint8_t kInsertRun = 1u << 1;
+inline constexpr uint8_t kInsertSkipBase = 1u << 2;
 inline constexpr uint8_t kAdjZeroPrefix = 1u << 2;
+inline constexpr uint8_t kAdjZeroRange = 1u << 3;
 inline constexpr uint8_t kDescending = 1u << 0;
 inline constexpr uint8_t kGatherRun = 1u << 1;
 

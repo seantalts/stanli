@@ -9,6 +9,7 @@
 #define STANLI_KERNELS_MATRIX_SOLVE_IMPL_HPP
 
 #include <stanli/jit_blas.hpp>
+#include <stanli/jit_small_linalg.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stan/math/prim/fun/Eigen.hpp>
@@ -416,6 +417,53 @@ void solve_fwd(KernelCtx& ctx) {
   const int64_t br = Left ? n : k, bc = Left ? k : n;
   const CMapM a(ctx.in[ai].data, n, n);
   const CMapM b(ctx.in[bi].data, br, bc);
+#if defined(STANLI_HAS_JIT_SMALL_LINALG)
+  if (n >= 1 && n <= jit_small_linalg::kMaxDim && k >= 1) {
+    if constexpr (Left && Kind == SolveKind::Plain) {
+      if ((ctx.variant & 1u) && !values_only(ctx)) {
+        stan::math::check_square("mdivide_left", "A", a);
+        stan::math::check_multiplicable("mdivide_left", "A", a, "B", b);
+        double* qr_out = ctx.scratch;
+        double* tau_out = ctx.scratch ? ctx.scratch + n * n : nullptr;
+        if (jit_small_linalg::qr_solve_fwd(n, k, a.data(), n, b.data(), n,
+                                           ctx.out.data, n, qr_out,
+                                           tau_out) == 0) {
+          return;
+        }
+      }
+    } else if constexpr (Kind == SolveKind::Spd) {
+      constexpr const char* fn =
+          Left ? "mdivide_left_spd" : "mdivide_right_spd";
+      if constexpr (Left)
+        stan::math::check_multiplicable(fn, "A", a, "b", b);
+      else
+        stan::math::check_multiplicable(fn, "b", b, "A", a);
+      const int rc = Left ? jit_small_linalg::spd_solve_left_fwd(
+                                n, k, a.data(), n, b.data(), n, ctx.out.data, n,
+                                stan::math::CONSTRAINT_TOLERANCE)
+                          : jit_small_linalg::spd_solve_right_fwd(
+                                n, k, a.data(), n, b.data(), k, ctx.out.data, k,
+                                stan::math::CONSTRAINT_TOLERANCE);
+      if (rc == 0) return;
+    } else if constexpr (Kind == SolveKind::TriLow) {
+      constexpr const char* fn =
+          Left ? "mdivide_left_tri_low" : "mdivide_right_tri";
+      stan::math::check_square(fn, "A", a);
+      if constexpr (Left)
+        stan::math::check_multiplicable(fn, "A", a, "b", b);
+      else
+        stan::math::check_multiplicable(fn, "b", b, "A", a);
+      const int64_t sz = br * bc;
+      if (ctx.out.data != b.data())
+        std::copy_n(b.data(), static_cast<size_t>(sz), ctx.out.data);
+      if (jit_small_linalg::trsm(Left, /*lower=*/true, /*trans=*/false,
+                                 /*unit=*/false, n, k, a.data(), n,
+                                 ctx.out.data, br) == 0) {
+        return;
+      }
+    }
+  }
+#endif
   const bool small = small_solve(n, k);
   if constexpr (Left && Kind == SolveKind::Plain) {
     if ((ctx.variant & 1u) && !values_only(ctx) && n > 0) {
@@ -552,6 +600,48 @@ void solve_bwd_t(KernelCtx& ctx) {
 
 template <bool Left, SolveKind Kind = SolveKind::Plain>
 void solve_bwd(KernelCtx& ctx) {
+#if defined(STANLI_HAS_JIT_SMALL_LINALG)
+  const int64_t n = ctx.idata[0], k = ctx.idata[1];
+  if (n >= 1 && n <= jit_small_linalg::kMaxDim && k >= 1) {
+    const int ai = Left ? 0 : 1, bi = Left ? 1 : 0;
+    bool divisor_var = true, dividend_var = true;
+    switch ((ctx.variant >> 2u) & 3u) {
+      case 1u:
+        dividend_var = false;
+        break;
+      case 2u:
+        divisor_var = false;
+        break;
+      default:
+        break;
+    }
+    divisor_var = divisor_var && ctx.in_adj[ai].data != nullptr;
+    dividend_var = dividend_var && ctx.in_adj[bi].data != nullptr;
+    if (!divisor_var && !dividend_var) return;
+    if constexpr (Kind == SolveKind::Spd) {
+      const int64_t ld_b = Left ? n : k;
+      const int rc =
+          Left ? jit_small_linalg::spd_solve_left_bwd(
+                     n, k, ctx.in[ai].data, n, ctx.out.data, ld_b,
+                     ctx.out_adj_vec.data, ld_b, divisor_var, dividend_var,
+                     ctx.in_adj[ai].data, n, ctx.in_adj[bi].data, ld_b)
+               : jit_small_linalg::spd_solve_right_bwd(
+                     n, k, ctx.in[ai].data, n, ctx.out.data, ld_b,
+                     ctx.out_adj_vec.data, ld_b, divisor_var, dividend_var,
+                     ctx.in_adj[ai].data, n, ctx.in_adj[bi].data, ld_b);
+      if (rc == 0) return;
+    } else if constexpr (Left && Kind == SolveKind::Plain) {
+      const double* qr_in = (ctx.variant & 1u) ? ctx.scratch : nullptr;
+      const double* tau_in = qr_in ? qr_in + n * n : nullptr;
+      if (jit_small_linalg::qr_solve_bwd(
+              n, k, ctx.in[ai].data, n, ctx.out.data, n, ctx.out_adj_vec.data,
+              n, qr_in, tau_in, divisor_var, dividend_var, ctx.in_adj[ai].data,
+              n, ctx.in_adj[bi].data, n) == 0) {
+        return;
+      }
+    }
+  }
+#endif
   if (small_solve(ctx.idata[0], ctx.idata[1]))
     solve_bwd_t<Left, Kind, kSmallSolve>(ctx);
   else

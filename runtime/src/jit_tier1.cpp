@@ -18,9 +18,12 @@
 #include <stanli/block_math_prim.hpp>
 #include <stanli/block_math_special.hpp>
 
+#include <veclift/cache.hpp>
 #include <veclift/codegen.hpp>
 #include <veclift/exec.hpp>
 #include <veclift/ir.hpp>
+#include <veclift/loop.hpp>
+#include <veclift/math.hpp>
 #include <veclift/target.hpp>
 
 #include <atomic>
@@ -158,468 +161,34 @@ struct VecKit {
   Value f64v_to_i64(Value v) { return b.bitcast(v, Type::I64); }
   Value i64_to_f64(Value v) { return b.bitcast(v, Type::F64); }
 
-  // Emit exp_normal(x) on F64V, using constants from block_math_prim.hpp.
+  // Canonical Layer 2 polymorphic math emitters (F64V, width W).
   Value exp_normal_v(Value x) {
-    const Value shift = vf(bm::kRoundShift);
-    const Value shift_bits =
-        vi(static_cast<int64_t>(bm::double_bits(bm::kRoundShift)));
-    // Keep x * kInvLn2 + kRoundShift unfused so rounding matches std::rint.
-    const Value shifted = unfused_madd(x, vf(bm::kExpNormalInvLn2), shift);
-    const Value k = b.sub(shifted, shift);
-    const Value r = b.sub(b.sub(x, b.mul(k, vf(bm::kExpNormalLn2Hi))),
-                          b.mul(k, vf(bm::kExpNormalLn2Lo)));
-    const Value r2 = b.mul(r, r);
-    const Value r4 = b.mul(r2, r2);
-    const Value r8 = b.mul(r4, r4);
-    const Value p01 = b.add(vf(1.0), r);
-    const Value p23 = madd(vf(bm::kExpNormalP3), r, vf(bm::kExpNormalP2));
-    const Value p45 = madd(vf(bm::kExpNormalP5), r, vf(bm::kExpNormalP4));
-    const Value p67 = madd(vf(bm::kExpNormalP7), r, vf(bm::kExpNormalP6));
-    const Value p89 = madd(vf(bm::kExpNormalP9), r, vf(bm::kExpNormalP8));
-    const Value p1011 = madd(vf(bm::kExpNormalP11), r, vf(bm::kExpNormalP10));
-    const Value p1213 = madd(vf(bm::kExpNormalP13), r, vf(bm::kExpNormalP12));
-    const Value q03 = madd(r2, p23, p01);
-    const Value q47 = madd(r2, p67, p45);
-    const Value q811 = madd(r2, p1011, p89);
-    const Value p = madd(r8, madd(r4, p1213, q811), madd(r4, q47, q03));
-    const Value ki = b.sub(f64v_to_i64v(shifted), shift_bits);
-    const Value scale = i64v_to_f64v(b.shl(b.add(ki, vi(1023)), ci(52)));
-    return b.mul(p, scale);
+    return mj::math::MathEmitter::vec(b, W, use_fma).exp_normal(x);
   }
-
-  // Emit log_normal(x) on F64V, using constants from block_math_prim.hpp.
-  // Plain ops match block_math::log_normal bit-for-bit.
   Value log_normal_v(Value x) {
-    const Value shift = vf(bm::kRoundShift);
-    const Value shift_bits =
-        vi(static_cast<int64_t>(bm::double_bits(bm::kRoundShift)));
-    const Value ix = f64v_to_i64v(x);
-    const Value k = b.sub(
-        b.lshr(b.add(ix, vi(static_cast<int64_t>(bm::kLogMagic))), ci(52)),
-        vi(1023));
-    const Value m = i64v_to_f64v(b.sub(ix, b.shl(k, ci(52))));
-    const Value f = b.sub(m, vf(1.0));
-    const Value s = b.div(f, b.add(vf(2.0), f));
-    const Value z = b.mul(s, s);
-    const Value w = b.mul(z, z);
-    const Value t1 = b.mul(
-        w,
-        b.add(vf(bm::kLog1pLp2),
-              b.mul(w, b.add(vf(bm::kLog1pLp4), b.mul(w, vf(bm::kLog1pLp6))))));
-    const Value t2 = b.mul(
-        z,
-        b.add(vf(bm::kLog1pLp1),
-              b.mul(w, b.add(vf(bm::kLog1pLp3),
-                             b.mul(w, b.add(vf(bm::kLog1pLp5),
-                                            b.mul(w, vf(bm::kLog1pLp7))))))));
-    const Value R = b.add(t2, t1);
-    const Value hfsq = b.mul(b.mul(vf(0.5), f), f);
-    const Value dk = b.sub(i64v_to_f64v(b.add(shift_bits, k)), shift);
-    return b.sub(b.mul(dk, vf(bm::kLn2Hi)),
-                 b.sub(b.sub(hfsq, b.add(b.mul(s, b.add(hfsq, R)),
-                                         b.mul(dk, vf(bm::kLn2Lo)))),
-                       f));
+    return mj::math::MathEmitter::vec(b, W, /*fma=*/false).log_normal(x);
   }
-
-  // Emit log1p_unit(u) on F64V for u in [0, 1].
   Value log1p_unit_v(Value u) {
-    const Value one = vf(1.0);
-    const Value zero = vf(0.0);
-    const Value u1 = b.add(one, u);
-    const Value big = b.cmp(Cond::Ge, u1, vf(bm::kLog1pUnitSqrt2));
-    const Value k = b.vselect(big, one, zero);
-    const Value c = b.vselect(
-        big, b.mul(b.sub(u, b.sub(u1, one)), vf(bm::kLog1pUnitCorrScale)),
-        zero);
-    const Value f = b.vselect(big, b.sub(b.mul(vf(0.5), u1), one), u);
-    const Value hfsq = b.mul(b.mul(vf(0.5), f), f);
-    const Value s = b.div(f, b.add(vf(2.0), f));
-    const Value z = b.mul(s, s);
-    const Value w = b.mul(z, z);
-    const Value t1 =
-        b.mul(w, madd(w, madd(w, vf(bm::kLog1pLp6), vf(bm::kLog1pLp4)),
-                      vf(bm::kLog1pLp2)));
-    const Value t2 =
-        b.mul(z, madd(w,
-                      madd(w, madd(w, vf(bm::kLog1pLp7), vf(bm::kLog1pLp5)),
-                           vf(bm::kLog1pLp3)),
-                      vf(bm::kLog1pLp1)));
-    const Value R = b.add(t2, t1);
-    return b.sub(b.mul(k, vf(bm::kLn2Hi)),
-                 b.sub(b.sub(hfsq, b.add(b.mul(s, b.add(hfsq, R)),
-                                         b.add(b.mul(k, vf(bm::kLn2Lo)), c))),
-                       f));
+    return mj::math::MathEmitter::vec(b, W, use_fma).log1p_unit(u);
   }
-
-  // Emit exp_tab_dd<bias>(hi, lo) on F64V (for erfc_far).
   Value exp_tab_dd_v(Value hi, Value lo, int bias) {
-    const Value shift = vf(bm::kRoundShift);
-    const Value shift_bits =
-        vi(static_cast<int64_t>(bm::double_bits(bm::kRoundShift)));
-    const Value z = unfused_madd(b.add(hi, lo), vf(bm::kExpInvLn2N), shift);
-    const Value kd = b.sub(z, shift);
-    const Value ki = b.sub(f64v_to_i64v(z), shift_bits);
-    const Value r = b.add(b.sub(hi, b.mul(kd, vf(bm::kExpTabHi))),
-                          b.sub(lo, b.mul(kd, vf(bm::kExpTabLo))));
-    const Value idx_v = b.band(ki, vi(127));
-    const Value tab_base = ptr(bm::kExpTab);
-    Value tail_v = vf(0.0);
-    Value sbits_v = vi(0);
-    for (int lane = 0; lane < W; ++lane) {
-      const Value idx = b.extract(idx_v, lane);
-      const Value entry = b.add(tab_base, b.shl(idx, ci(4)));
-      const Value tail = b.load(Type::F64, entry, 0, kConstTag);
-      const Value sbits = b.load(Type::I64, entry, 8, kConstTag);
-      tail_v = b.insert(tail_v, tail, lane);
-      sbits_v = b.insert(sbits_v, sbits, lane);
-    }
-    const Value bias_bits = vi(static_cast<int64_t>(bias) << 52);
-    const Value s =
-        i64v_to_f64v(b.add(b.add(sbits_v, b.shl(ki, ci(45))), bias_bits));
-    const Value r2 = b.mul(r, r);
-    const Value c23 = madd(r, vf(bm::kExpC3), vf(bm::kExpC2));
-    const Value c45 = madd(r, vf(bm::kExpC5), vf(bm::kExpC4));
-    const Value p = b.add(b.add(b.add(tail_v, r), b.mul(r2, c23)),
-                          b.mul(b.mul(r2, r2), c45));
-    return madd(s, p, s);
+    return mj::math::MathEmitter::vec(b, W, use_fma)
+        .exp_tab_dd(hi, lo, bias, kConstTag);
   }
-
-  // Emit erfc_near(x) on F64V, matching block_math::erfc_near bit-for-bit.
   Value erfc_near_v(Value x) {
-    const Value a = b.abs(x);
-    const Value r0 = b.cmp(Cond::Lt, a, vf(bm::kErfcR0Thresh));
-    const Value v = b.vselect(r0, b.mul(x, x), b.sub(a, vf(1.0)));
-    auto sel_n = [&](int k) {
-      return b.vselect(r0, vf(bm::kErfcNearN0[k]), vf(bm::kErfcNearN1[k]));
-    };
-    auto sel_d = [&](int k) {
-      return b.vselect(r0, vf(bm::kErfcNearD0[k]), vf(bm::kErfcNearD1[k]));
-    };
-    const Value p =
-        madd(v,
-             madd(v,
-                  madd(v,
-                       madd(v, madd(v, madd(v, sel_n(6), sel_n(5)), sel_n(4)),
-                            sel_n(3)),
-                       sel_n(2)),
-                  sel_n(1)),
-             sel_n(0));
-    const Value q =
-        madd(v,
-             madd(v,
-                  madd(v,
-                       madd(v, madd(v, madd(v, sel_d(5), sel_d(4)), sel_d(3)),
-                            sel_d(2)),
-                       sel_d(1)),
-                  sel_d(0)),
-             vf(1.0));
-    const Value y = b.div(p, q);
-    const Value xy = b.mul(x, y);
-    const Value e0 =
-        b.vselect(b.cmp(Cond::Lt, x, vf(0.25)), b.sub(vf(1.0), b.add(x, xy)),
-                  b.sub(vf(0.5), b.add(b.sub(x, vf(0.5)), xy)));
-    const Value e1 =
-        b.vselect(b.cmp(Cond::Gt, x, vf(0.0)), b.sub(vf(1.0 - bm::kErfcErx), y),
-                  b.add(vf(1.0), b.add(vf(bm::kErfcErx), y)));
-    return b.vselect(r0, e0, e1);
+    return mj::math::MathEmitter::vec(b, W, use_fma).erfc_near(x);
   }
-
-  // Emit erfc_far(x) on F64V, matching block_math::erfc_far bit-for-bit.
   Value erfc_far_v(Value x) {
-    const Value a0 = b.abs(x);
-    const Value clamp = vf(bm::kErfcClamp);
-    const Value a = b.vselect(b.cmp(Cond::Lt, a0, clamp), a0, clamp);
-    const Value r2 = b.cmp(Cond::Lt, a, vf(bm::kErfcR2Thresh));
-    const Value s = b.div(vf(1.0), b.mul(a, a));
-    auto sel_n = [&](int k) {
-      return b.vselect(r2, vf(bm::kErfcFarN2[k]), vf(bm::kErfcFarN3[k]));
-    };
-    auto sel_d = [&](int k) {
-      return b.vselect(r2, vf(bm::kErfcFarD2[k]), vf(bm::kErfcFarD3[k]));
-    };
-    const Value r = madd(
-        s,
-        madd(s,
-             madd(s,
-                  madd(s,
-                       madd(s, madd(s, madd(s, sel_n(7), sel_n(6)), sel_n(5)),
-                            sel_n(4)),
-                       sel_n(3)),
-                  sel_n(2)),
-             sel_n(1)),
-        sel_n(0));
-    const Value q = madd(
-        s,
-        madd(s,
-             madd(s,
-                  madd(s,
-                       madd(s,
-                            madd(s,
-                                 madd(s, madd(s, sel_d(7), sel_d(6)), sel_d(5)),
-                                 sel_d(4)),
-                            sel_d(3)),
-                       sel_d(2)),
-                  sel_d(1)),
-             sel_d(0)),
-        vf(1.0));
-    const Value z = i64v_to_f64v(b.band(
-        f64v_to_i64v(a), vi(static_cast<int64_t>(0xFFFFFFFF00000000ULL))));
-    const Value hi = b.sub(b.neg(b.mul(z, z)), vf(bm::kErfcHiOff));
-    const Value lo = b.add(b.mul(b.sub(z, a), b.add(z, a)), b.div(r, q));
-    const Value e = b.mul(b.div(exp_tab_dd_v(hi, lo, bm::kErfcExpBias), a),
-                          vf(bm::kErfcExpUnscale));
-    const Value y =
-        b.vselect(b.cmp(Cond::Gt, x, vf(0.0)), e, b.sub(vf(2.0), e));
-    return b.vselect(b.cmp(Cond::Eq, x, x), y, x);
+    return mj::math::MathEmitter::vec(b, W, use_fma).erfc_far(x, kConstTag);
   }
-
-  // Exact positive-normal high-word comparison using F64V compare.
-  Value hi_ge(Value x, uint32_t hw) {
-    return b.cmp(Cond::Ge, x, vf(bm::bits_double(uint64_t{hw} << 32)));
-  }
-  Value hi_le(Value x, uint32_t hw) {
-    return b.cmp(Cond::Lt, x, vf(bm::bits_double(uint64_t{hw + 1} << 32)));
-  }
-
-  // Emit lgamma_lane_small(x) on F64V (plain ops, matches C++ bit-for-bit).
   Value lgamma_small_v(Value x) {
-    const Value lo = hi_le(x, bm::kLgammaLoMaxHi);
-    const Value i0 =
-        b.vselect(lo, hi_ge(x, bm::kLgammaLoI0Hi), hi_ge(x, bm::kLgammaHiI0Hi));
-    const Value not_i0 = b.bxor(i0, b.bitcast(vi(-1), Type::MV));
-    const Value i1_raw =
-        b.vselect(lo, hi_ge(x, bm::kLgammaLoI1Hi), hi_ge(x, bm::kLgammaHiI1Hi));
-    const Value i1 = b.band(not_i0, i1_raw);
-    const Value y_lo =
-        b.vselect(i0, b.sub(vf(1.0), x),
-                  b.vselect(i1, b.sub(x, vf(bm::kLgammaTC - 1.0)), x));
-    const Value y_hi = b.vselect(
-        i0, b.sub(vf(2.0), x),
-        b.vselect(i1, b.sub(x, vf(bm::kLgammaTC)), b.sub(x, vf(1.0))));
-    const Value y = b.vselect(lo, y_lo, y_hi);
-    // Clamp dummy lanes into [min_norm, 2) so log_normal never gets 0/neg.
-    const Value x_safe = b.vselect(lo, x, vf(1.0));
-    const Value r0 = b.vselect(lo, b.neg(log_normal_v(x_safe)), vf(0.0));
-    const Value z = b.mul(y, y);
-    const Value pa1 = b.add(
-        vf(bm::kLgammaA[0]),
-        b.mul(
-            z,
-            b.add(
-                vf(bm::kLgammaA[2]),
-                b.mul(
-                    z,
-                    b.add(
-                        vf(bm::kLgammaA[4]),
-                        b.mul(
-                            z,
-                            b.add(
-                                vf(bm::kLgammaA[6]),
-                                b.mul(
-                                    z,
-                                    b.add(
-                                        vf(bm::kLgammaA[8]),
-                                        b.mul(z, vf(bm::kLgammaA[10])))))))))));
-    const Value pa2 = b.mul(
-        z,
-        b.add(
-            vf(bm::kLgammaA[1]),
-            b.mul(
-                z,
-                b.add(
-                    vf(bm::kLgammaA[3]),
-                    b.mul(
-                        z,
-                        b.add(
-                            vf(bm::kLgammaA[5]),
-                            b.mul(
-                                z,
-                                b.add(vf(bm::kLgammaA[7]),
-                                      b.mul(z,
-                                            b.add(vf(bm::kLgammaA[9]),
-                                                  b.mul(z,
-                                                        vf(bm::kLgammaA
-                                                               [11]))))))))))));
-    const Value ra = b.sub(b.add(b.mul(y, pa1), pa2), b.mul(vf(0.5), y));
-    const Value w = b.mul(z, y);
-    const Value pt1 = b.add(
-        vf(bm::kLgammaT[0]),
-        b.mul(
-            w,
-            b.add(vf(bm::kLgammaT[3]),
-                  b.mul(w,
-                        b.add(vf(bm::kLgammaT[6]),
-                              b.mul(w,
-                                    b.add(vf(bm::kLgammaT[9]),
-                                          b.mul(w, vf(bm::kLgammaT[12])))))))));
-    const Value pt2 = b.add(
-        vf(bm::kLgammaT[1]),
-        b.mul(
-            w,
-            b.add(vf(bm::kLgammaT[4]),
-                  b.mul(w,
-                        b.add(vf(bm::kLgammaT[7]),
-                              b.mul(w,
-                                    b.add(vf(bm::kLgammaT[10]),
-                                          b.mul(w, vf(bm::kLgammaT[13])))))))));
-    const Value pt3 = b.add(
-        vf(bm::kLgammaT[2]),
-        b.mul(
-            w,
-            b.add(vf(bm::kLgammaT[5]),
-                  b.mul(w,
-                        b.add(vf(bm::kLgammaT[8]),
-                              b.mul(w,
-                                    b.add(vf(bm::kLgammaT[11]),
-                                          b.mul(w, vf(bm::kLgammaT[14])))))))));
-    const Value rt = b.add(
-        vf(bm::kLgammaTF),
-        b.sub(b.mul(z, pt1),
-              b.sub(vf(bm::kLgammaTT), b.mul(w, b.add(pt2, b.mul(y, pt3))))));
-    const Value pu = b.mul(
-        y,
-        b.add(
-            vf(bm::kLgammaU[0]),
-            b.mul(
-                y,
-                b.add(
-                    vf(bm::kLgammaU[1]),
-                    b.mul(
-                        y,
-                        b.add(
-                            vf(bm::kLgammaU[2]),
-                            b.mul(
-                                y,
-                                b.add(
-                                    vf(bm::kLgammaU[3]),
-                                    b.mul(y,
-                                          b.add(vf(bm::kLgammaU[4]),
-                                                b.mul(y, vf(bm::kLgammaU
-                                                                [5]))))))))))));
-    const Value pv = b.add(
-        vf(1.0),
-        b.mul(
-            y,
-            b.add(
-                vf(bm::kLgammaV[0]),
-                b.mul(
-                    y,
-                    b.add(
-                        vf(bm::kLgammaV[1]),
-                        b.mul(
-                            y,
-                            b.add(
-                                vf(bm::kLgammaV[2]),
-                                b.mul(y,
-                                      b.add(vf(bm::kLgammaV[3]),
-                                            b.mul(y,
-                                                  vf(bm::kLgammaV[4])))))))))));
-    const Value ru = b.add(b.mul(vf(-0.5), y), b.div(pu, pv));
-    return b.add(r0, b.vselect(i0, ra, b.vselect(i1, rt, ru)));
+    return mj::math::MathEmitter::vec(b, W, /*fma=*/false).lgamma_small(x);
   }
-
-  // Emit lgamma_lane_mid(x) on F64V (plain ops, matches C++ bit-for-bit).
   Value lgamma_mid_v(Value x) {
-    const Value shift = vf(bm::kRoundShift);
-    const Value t = b.sub(b.add(x, shift), shift);
-    const Value k = b.vselect(b.cmp(Cond::Gt, t, x), b.sub(t, vf(1.0)), t);
-    const Value y = b.sub(x, k);
-    const Value p = b.mul(
-        y,
-        b.add(
-            vf(bm::kLgammaS[0]),
-            b.mul(
-                y,
-                b.add(
-                    vf(bm::kLgammaS[1]),
-                    b.mul(
-                        y,
-                        b.add(
-                            vf(bm::kLgammaS[2]),
-                            b.mul(
-                                y,
-                                b.add(
-                                    vf(bm::kLgammaS[3]),
-                                    b.mul(
-                                        y,
-                                        b.add(
-                                            vf(bm::kLgammaS[4]),
-                                            b.mul(
-                                                y,
-                                                b.add(
-                                                    vf(bm::kLgammaS[5]),
-                                                    b.mul(
-                                                        y,
-                                                        vf(bm::kLgammaS
-                                                               [6]))))))))))))));
-    const Value q = b.add(
-        vf(1.0),
-        b.mul(
-            y,
-            b.add(
-                vf(bm::kLgammaR[0]),
-                b.mul(
-                    y,
-                    b.add(
-                        vf(bm::kLgammaR[1]),
-                        b.mul(
-                            y,
-                            b.add(
-                                vf(bm::kLgammaR[2]),
-                                b.mul(
-                                    y,
-                                    b.add(
-                                        vf(bm::kLgammaR[3]),
-                                        b.mul(
-                                            y,
-                                            b.add(vf(bm::kLgammaR[4]),
-                                                  b.mul(y,
-                                                        vf(bm::kLgammaR
-                                                               [5])))))))))))));
-    const Value r = b.add(b.mul(vf(0.5), y), b.div(p, q));
-    Value z =
-        b.vselect(b.cmp(Cond::Ge, k, vf(7.0)), b.add(y, vf(6.0)), vf(1.0));
-    z = b.mul(
-        z, b.vselect(b.cmp(Cond::Ge, k, vf(6.0)), b.add(y, vf(5.0)), vf(1.0)));
-    z = b.mul(
-        z, b.vselect(b.cmp(Cond::Ge, k, vf(5.0)), b.add(y, vf(4.0)), vf(1.0)));
-    z = b.mul(
-        z, b.vselect(b.cmp(Cond::Ge, k, vf(4.0)), b.add(y, vf(3.0)), vf(1.0)));
-    z = b.mul(
-        z, b.vselect(b.cmp(Cond::Ge, k, vf(3.0)), b.add(y, vf(2.0)), vf(1.0)));
-    return b.add(r, log_normal_v(z));
+    return mj::math::MathEmitter::vec(b, W, /*fma=*/false).lgamma_mid(x);
   }
-
-  // Emit lgamma_lane_big(x) on F64V (plain ops, matches C++ bit-for-bit).
   Value lgamma_big_v(Value x) {
-    const Value t = log_normal_v(x);
-    const Value z = b.div(vf(1.0), x);
-    const Value y = b.mul(z, z);
-    const Value w = b.add(
-        vf(bm::kLgammaW[0]),
-        b.mul(
-            z,
-            b.add(
-                vf(bm::kLgammaW[1]),
-                b.mul(
-                    y,
-                    b.add(
-                        vf(bm::kLgammaW[2]),
-                        b.mul(
-                            y,
-                            b.add(
-                                vf(bm::kLgammaW[3]),
-                                b.mul(
-                                    y,
-                                    b.add(
-                                        vf(bm::kLgammaW[4]),
-                                        b.mul(
-                                            y,
-                                            b.add(vf(bm::kLgammaW[5]),
-                                                  b.mul(y,
-                                                        vf(bm::kLgammaW
-                                                               [6])))))))))))));
-    return b.add(b.mul(b.sub(x, vf(0.5)), b.sub(t, vf(1.0))), w);
+    return mj::math::MathEmitter::vec(b, W, /*fma=*/false).lgamma_big(x);
   }
 };
 
@@ -1500,23 +1069,9 @@ struct Tier1Bundle {
   }
 };
 
-// State machine encoded as (epoch << 2) | kind:
-//   - Zero mutexes, zero std::call_once, zero pthread_atfork.
-//   - Same epoch + kStateCompiling: yield until the owning thread finishes.
-//   - Different epoch (after fork()): child immediately takes over instead of
-//     spinning on a dead parent thread.
-constexpr uint64_t kStateUninit = 0;
-constexpr uint64_t kStateCompiling = 1;
-constexpr uint64_t kStateReady = 2;
-constexpr uint64_t kStateFailed = 3;
-
-constexpr uint64_t pack_state(uint64_t epoch, uint64_t kind) noexcept {
-  return (epoch << 2) | (kind & 3u);
-}
-constexpr uint64_t state_epoch(uint64_t s) noexcept { return s >> 2; }
-constexpr uint64_t state_kind(uint64_t s) noexcept { return s & 3u; }
-
-std::atomic<uint64_t> g_init_state{0};
+// State machine delegated to veclift::EpochInitState (fork-safe, lock-free).
+using InitKind = mj::EpochInitState::Kind;
+mj::EpochInitState g_init_state;
 std::atomic<const Kernels*> g_kernels{nullptr};
 std::atomic<uint64_t> g_dispatch_skip_epoch{0};
 
@@ -1559,41 +1114,38 @@ inline void store_dispatch_disabled(uint64_t epoch) noexcept {
 const Kernels* init_impl(bool for_dispatch) noexcept {
   for (;;) {
     const uint64_t epoch = current_process_epoch();
-    uint64_t s = g_init_state.load(std::memory_order_acquire);
+    const InitKind kind = g_init_state.peek(epoch);
 
-    if (state_epoch(s) == epoch) {
-      const uint64_t kind = state_kind(s);
-      if (kind == kStateReady) {
-        const Kernels* existing = g_kernels.load(std::memory_order_acquire);
-        if (existing && existing->epoch == epoch) {
-          if (!for_dispatch) return existing;
+    if (kind == InitKind::kReady) {
+      const Kernels* existing = g_kernels.load(std::memory_order_acquire);
+      if (existing && existing->epoch == epoch) {
+        if (!for_dispatch) return existing;
 #if STANLI_JIT_TIER1_DISPATCH
-          const Target target = Target::host();
-          if (should_dispatch_for_target(target)) {
-            detail::g_dispatch_epoch.store(epoch, std::memory_order_release);
-            detail::g_dispatch_ptr.store(reinterpret_cast<uintptr_t>(existing),
-                                         std::memory_order_release);
-            return existing;
-          }
-          store_dispatch_disabled(epoch);
-#endif
-          return nullptr;
-        }
-      }
-      if (kind == kStateFailed) {
-#if STANLI_JIT_TIER1_DISPATCH
-        if (for_dispatch) {
+        const Target target = Target::host();
+        if (should_dispatch_for_target(target)) {
           detail::g_dispatch_epoch.store(epoch, std::memory_order_release);
-          detail::g_dispatch_ptr.store(detail::kDispatchDisabled,
+          detail::g_dispatch_ptr.store(reinterpret_cast<uintptr_t>(existing),
                                        std::memory_order_release);
+          return existing;
         }
+        store_dispatch_disabled(epoch);
 #endif
         return nullptr;
       }
-      if (kind == kStateCompiling) {
-        std::this_thread::yield();
-        continue;
+    }
+    if (kind == InitKind::kFailed) {
+#if STANLI_JIT_TIER1_DISPATCH
+      if (for_dispatch) {
+        detail::g_dispatch_epoch.store(epoch, std::memory_order_release);
+        detail::g_dispatch_ptr.store(detail::kDispatchDisabled,
+                                     std::memory_order_release);
       }
+#endif
+      return nullptr;
+    }
+    if (kind == InitKind::kCompiling) {
+      std::this_thread::yield();
+      continue;
     }
 
     if (for_dispatch &&
@@ -1606,27 +1158,15 @@ const Kernels* init_impl(bool for_dispatch) noexcept {
       return nullptr;
     }
 
-    if (!g_init_state.compare_exchange_weak(
-            s, pack_state(epoch, kStateCompiling), std::memory_order_acq_rel,
-            std::memory_order_acquire)) {
+    InitKind observed = InitKind::kUninit;
+    if (!g_init_state.try_begin(epoch, observed)) {
       continue;
     }
 
-    struct InitGuard {
-      uint64_t epoch;
-      uint64_t final_state = kStateUninit;
-      ~InitGuard() noexcept {
-        const uint64_t next =
-            (final_state == kStateUninit) ? 0 : pack_state(epoch, final_state);
-        uint64_t expected = pack_state(epoch, kStateCompiling);
-        g_init_state.compare_exchange_strong(expected, next,
-                                             std::memory_order_release,
-                                             std::memory_order_relaxed);
-      }
-    } guard{epoch};
+    mj::EpochInitState::Guard guard(g_init_state, epoch);
 
     if (env_disabled()) {
-      guard.final_state = kStateFailed;
+      guard.fail();
       store_dispatch_disabled(epoch);
       return nullptr;
     }
@@ -1634,7 +1174,7 @@ const Kernels* init_impl(bool for_dispatch) noexcept {
     const Target target = Target::host();
     if (target.isa == mj::Isa::Wasm || !mj::host_can_run(target) ||
         !mj::install_supported()) {
-      guard.final_state = kStateFailed;
+      guard.fail();
       store_dispatch_disabled(epoch);
       return nullptr;
     }
@@ -1667,7 +1207,7 @@ const Kernels* init_impl(bool for_dispatch) noexcept {
       ok = ok && build_block_lgamma(target, bundle->mem_block_lgamma);
 
       if (!ok) {
-        guard.final_state = kStateFailed;
+        guard.fail();
         store_dispatch_disabled(epoch);
         return nullptr;
       }
@@ -1713,10 +1253,10 @@ const Kernels* init_impl(bool for_dispatch) noexcept {
       } else {
         store_dispatch_disabled(epoch);
       }
-      guard.final_state = kStateReady;
+      guard.commit();
       return for_dispatch ? (dispatch_ok ? tbl : nullptr) : tbl;
     } catch (...) {
-      guard.final_state = kStateFailed;
+      guard.fail();
       store_dispatch_disabled(epoch);
       return nullptr;
     }

@@ -92,7 +92,8 @@ struct VmUnaryVRule {
         break;
       }
 #endif
-      for (uint32_t n = 0; n < len; ++n) yv[n] = std::log(xv[n]);
+      for (uint32_t n = 0; n < len; ++n)
+        yv[n] = unary_value_of<UnaryOp::Log>(0, xv[n]);
       break;
     case UnaryOp::InvLogit:
       if (len >= 4) {

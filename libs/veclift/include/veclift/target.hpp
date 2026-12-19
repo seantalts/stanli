@@ -24,6 +24,7 @@ struct Target {
       false;          // floor/ceil/trunc/nearest instructions (frint*, roundsd)
   bool vex = false;   // x86: VEX (AVX) encodings, three-operand SSE ops
   bool avx2 = false;  // x86: 256-bit integer ops
+  bool avx512 = false;  // x86: AVX-512F + DQ + VL (EVEX, W = 8, zmm0-31)
 
   int f64_lanes() const { return lanes; }
   // Bytes of a pointer. An address is an I64 value on every target; a
@@ -36,8 +37,9 @@ struct Target {
   static Target a64_neon(Abi abi);
   static Target x64_sse2(Abi abi);
   static Target x64_sse41(Abi abi);
-  static Target x64_avx2(Abi abi);  // W = 4, FMA
-  static Target wasm_simd128();     // W = 2 (f64x2), no FMA
+  static Target x64_avx2(Abi abi);    // W = 4, FMA
+  static Target x64_avx512(Abi abi);  // W = 8, FMA, EVEX (AVX-512F/DQ/VL)
+  static Target wasm_simd128();       // W = 2 (f64x2), no FMA
   static Abi host_abi();
 };
 
@@ -59,7 +61,7 @@ struct RegInfo {
   int8_t ret[2];
   int shadow = 0;            // home space the caller reserves (Win64: 32)
   bool apple_stack = false;  // stack arguments packed by natural size
-  int vbytes = 16;           // bytes of a vector register as used (16, 32)
+  int vbytes = 16;           // bytes of a vector register as used (16, 32, 64)
   bool a64 = false;          // AArch64 (immediate ranges differ from x86-64)
 };
 RegInfo reg_info(const Target& t);

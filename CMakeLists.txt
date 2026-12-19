@@ -497,7 +497,7 @@ if(NOT EMSCRIPTEN)
 endif()
 
 add_library(stanli_ir_objects OBJECT ${STANLI_IR_SOURCES})
-target_include_directories(stanli_ir_objects PRIVATE runtime/include)
+target_include_directories(stanli_ir_objects PRIVATE runtime/include libs/veclift/include)
 target_link_libraries(stanli_ir_objects PRIVATE stanmath)
 # Let GCC evaluate both arms of floating-point selects in block_math.hpp
 # (block_inv_logit, block_log1p_exp) so the shipped SSE2 build auto-vectorizes
@@ -527,7 +527,7 @@ endif()
 # do not need Stan Math kernels, SUNDIALS or the full runtime.
 add_library(stanli_ir STATIC
   $<TARGET_OBJECTS:stanli_ir_objects>)
-target_include_directories(stanli_ir PUBLIC runtime/include)
+target_include_directories(stanli_ir PUBLIC runtime/include libs/veclift/include)
 target_link_libraries(stanli_ir PUBLIC stanmath)
 if(STANLI_ENABLE_JIT OR EMSCRIPTEN)
   target_link_libraries(stanli_ir PRIVATE veclift)
@@ -544,7 +544,7 @@ endif()
 # stan-math-heavy translation unit merely to change the final archive kind
 # used to make a clean native build do the expensive half of its work twice.
 add_library(stanli_runtime_objects OBJECT ${STANLI_RUNTIME_SOURCES})
-target_include_directories(stanli_runtime_objects PRIVATE runtime/include)
+target_include_directories(stanli_runtime_objects PRIVATE runtime/include libs/veclift/include)
 target_link_libraries(stanli_runtime_objects PRIVATE stanmath)
 target_compile_options(stanli_runtime_objects PRIVATE -fno-trapping-math)
 if(NOT STANLI_ENABLE_JIT AND NOT EMSCRIPTEN)
@@ -605,7 +605,7 @@ add_library(stanli_shared SHARED
   $<TARGET_OBJECTS:stanli_ir_objects>
   $<TARGET_OBJECTS:stanli_runtime_objects>
   $<TARGET_OBJECTS:stanli_tbb_stub>)
-target_include_directories(stanli_shared PUBLIC runtime/include)
+target_include_directories(stanli_shared PUBLIC runtime/include libs/veclift/include)
 # ${CMAKE_DL_LIBS}: the embedded OCaml runtime uses dlopen.
 target_link_libraries(stanli_shared
                       PUBLIC stanmath sundials Threads::Threads ${CMAKE_DL_LIBS})
@@ -737,7 +737,7 @@ if(STANLI_SANITIZE)
     target_link_options(stanli PRIVATE -Wl,-undefined,dynamic_lookup)
   endif()
 endif()
-target_include_directories(stanli PUBLIC runtime/include)
+target_include_directories(stanli PUBLIC runtime/include libs/veclift/include)
 # The BridgeStan facade is native-only: it is the BridgeStan C ABI that
 # native hosts load, and nothing under wasm references a bs_ symbol, so this
 # only saves compiling it.
@@ -787,7 +787,7 @@ if(STANLI_SHARED_TEST_RUNTIME AND NOT STANLI_SANITIZE AND
     $<TARGET_OBJECTS:stanli_runtime_objects>)
   set_target_properties(stanli_test_runtime PROPERTIES
                         OUTPUT_NAME stanli_test_core)
-  target_include_directories(stanli_test_runtime PUBLIC runtime/include)
+  target_include_directories(stanli_test_runtime PUBLIC runtime/include libs/veclift/include)
   target_compile_definitions(stanli_test_runtime PUBLIC BRIDGESTAN_EXPORT=1)
   target_link_libraries(stanli_test_runtime
                         PUBLIC stanmath sundials Threads::Threads
@@ -1107,7 +1107,7 @@ endfunction()
 # stanc to find -- which is the whole point of an interpreter for a
 # language whose reference implementation compiles C++ per model.
 add_library(stanli_stanc_process STATIC tools/stanc_process.cpp)
-target_include_directories(stanli_stanc_process PUBLIC runtime/include
+target_include_directories(stanli_stanc_process PUBLIC runtime/include libs/veclift/include
                            PRIVATE ${DEPS}/stan/lib/rapidjson_1.1.0)
 if(NOT EMSCRIPTEN)
   target_link_libraries(stanli_stanc_process PRIVATE Threads::Threads)
@@ -1284,7 +1284,7 @@ if(NOT CMAKE_CROSSCOMPILING AND NOT EMSCRIPTEN AND
       string(APPEND _expected -threads)
     endif()
     add_executable(${_name} tests/test_build_id_default.cpp)
-    target_include_directories(${_name} PRIVATE runtime/include)
+    target_include_directories(${_name} PRIVATE runtime/include libs/veclift/include)
     if(_threads)
       target_compile_definitions(${_name} PRIVATE STAN_THREADS)
     endif()
@@ -1670,6 +1670,8 @@ install(TARGETS stanli_shared
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(DIRECTORY runtime/include/stanli
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(DIRECTORY libs/veclift/include/veclift
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
 if(STANLI_EMBED_OBJECT OR STANLI_PORTABLE_COMPILER)
   set(_stanli_deploy_stanc "${_stanli_stanc_legacy}")
@@ -1703,6 +1705,9 @@ target_compile_definitions(test_blas_backend PRIVATE
   STANLI_EXPECTED_BLAS="${STANLI_EXPECTED_BLAS}")
 if(STANLI_ENABLE_JIT)
   stanli_add_test(test_jit_blas OPTIMIZED)
+  stanli_add_test(test_veclift_avx512 OPTIMIZED)
+  target_link_libraries(test_veclift_avx512 PRIVATE veclift)
+  stanli_add_test(test_jit_small_linalg OPTIMIZED)
 endif()
 if(NOT EMSCRIPTEN AND NOT WIN32)
   add_test(NAME test_blas_link
@@ -1766,6 +1771,7 @@ set(STANLI_TESTS
   test_function_registry test_function_shape
   test_solve test_solve_forwards test_solve_reuse
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture
+  test_jit_fused_kernels
   test_block_math_ulp
   test_stanlir test_stanlir_passes test_stanlir_verify test_stanlir_lower test_stanlir_fuse_glm
   test_stanlir_small_matrix
@@ -1962,7 +1968,7 @@ add_test(NAME test_capi COMMAND test_capi
 # FreeLibrary, as R does).
 if(STANLI_ENABLE_JIT AND STANLI_EMBED_STANC)
   add_executable(test_jit_unload tests/test_jit_unload.cpp)
-  target_include_directories(test_jit_unload PRIVATE runtime/include)
+  target_include_directories(test_jit_unload PRIVATE runtime/include libs/veclift/include)
   target_link_libraries(test_jit_unload PRIVATE ${CMAKE_DL_LIBS}
                         Threads::Threads)
   add_dependencies(test_jit_unload stanli_shared)

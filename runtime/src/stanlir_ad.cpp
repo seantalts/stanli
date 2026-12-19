@@ -4504,6 +4504,514 @@ void ReverseAd::gen_if(OpId oi, ValueMap& map) {
   b_.emit(OpKind::If, 0, {c}, {}, 0, 0, 0, 2, rt);
 }
 
+// Recognizes the general sequential-growth-then-ranged-LSE pattern:
+//   y0 = Insert(const_vec, 0, v0)
+//   y1 = Insert(y0, 1, v1) ... y_{m-1} = Insert(y_{m-2}, m-1, v_{m-1})
+//   (k_out, y_out, stop_out) = While(m, y_{m-1}, 0) {
+//     cond(k, y, stop): reads only y[k-1], y[k-2]; stops immediately if stop!=0
+//     body(k, y, stop): k' = k+1; if stop==0 writes y[k'-1] and yields stop=0
+//                       else yields (y, 1)
+//   }
+//   every non-AD reader of y_out is OP_LOG_SUM_EXP(y_out, 1, hi) with hi <=
+//   k_out
+//
+// Proves every read/write of the buffer stays strictly within [0, k), so:
+//   1. y0 gets kInsertSkipBase (skip copying the unused tail of const_vec).
+//   2. In a backward region that exclusively owns the adjoint cell, an entry
+//      full-cell AdjZero(y0) followed by BackwardPop(OP_LOG_SUM_EXP) with
+//      popped bounds (lo_pop, hi_pop) already in scope narrows to
+//      kAdjZeroRange.
+void optimize_seq_insert_lse(Module& m, uint32_t fn_idx) {
+  if (fn_idx == kNone || fn_idx >= m.functions.size()) return;
+  Function& fn = m.functions[fn_idx];
+  if (!fn.body.valid()) return;
+
+  const size_t nv = m.types.size();
+  std::vector<OpId> def_op(nv);
+  std::vector<std::vector<OpId>> uses(nv);
+  auto collect_def_use = [&](auto&& self, RegionId r) -> void {
+    for (OpId oi : m.region(r).ops) {
+      const Op op = m.op(oi);
+      for (int k = 0; k < op.n_out; ++k) {
+        const ValueId y = m.out(op, k);
+        if (y.v < nv) def_op[y.v] = oi;
+      }
+      for (int k = 0; k < op.n_in; ++k) {
+        const ValueId x = m.in(op, k);
+        if (x.v < nv) uses[x.v].push_back(oi);
+      }
+      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+    }
+  };
+  collect_def_use(collect_def_use, fn.body);
+
+  auto const_exact = [&](ValueId v, double* out) -> bool {
+    if (v.v >= nv || !def_op[v.v].valid()) return false;
+    const Op d = m.op(def_op[v.v]);
+    if (d.kind != OpKind::Const || m.type(v).size() != 1 ||
+        d.aux >= m.pool.size())
+      return false;
+    *out = m.pool[d.aux];
+    return true;
+  };
+  auto is_const_eq = [&](ValueId v, double want) -> bool {
+    double x = 0.0;
+    return const_exact(v, &x) && x == want;
+  };
+  auto strip_check = [&](ValueId v) -> ValueId {
+    for (int step = 0; step < 4 && v.v < nv && def_op[v.v].valid(); ++step) {
+      const Op d = m.op(def_op[v.v]);
+      if (d.kind == OpKind::CheckIndex && d.n_in == 1)
+        v = m.in(d, 0);
+      else
+        break;
+    }
+    return v;
+  };
+  auto is_int_offset = [&](ValueId v, ValueId base, double delta) -> bool {
+    v = strip_check(v);
+    if (v.v >= nv || !def_op[v.v].valid()) return false;
+    const Op d = m.op(def_op[v.v]);
+    if (d.kind != OpKind::Binary || d.n_in != 2) return false;
+    if ((BinaryOp)d.sub == BinaryOp::IAdd) {
+      return (strip_check(m.in(d, 0)).v == base.v &&
+              is_const_eq(m.in(d, 1), delta)) ||
+             (strip_check(m.in(d, 1)).v == base.v &&
+              is_const_eq(m.in(d, 0), delta));
+    }
+    if ((BinaryOp)d.sub == BinaryOp::ISub) {
+      return strip_check(m.in(d, 0)).v == base.v &&
+             is_const_eq(m.in(d, 1), -delta);
+    }
+    return false;
+  };
+  auto is_lse_site = [&](uint32_t site_idx) -> bool {
+    return site_idx < m.sites.size() &&
+           m.sites[site_idx].opcode == OP_LOG_SUM_EXP;
+  };
+  auto is_bound_from_const = [&](ValueId v, double want) -> bool {
+    if (is_const_eq(v, want)) return true;
+    if (v.v >= nv || !def_op[v.v].valid()) return false;
+    const Op d = m.op(def_op[v.v]);
+    if (d.kind == OpKind::Cast && (CastOp)d.sub == CastOp::ToF64 && d.n_in == 1)
+      v = m.in(d, 0);
+    if (is_const_eq(v, want)) return true;
+    if (v.v >= nv || !def_op[v.v].valid()) return false;
+    const Op d2 = m.op(def_op[v.v]);
+    if (d2.kind != OpKind::If || d2.n_regions != 2) return false;
+    int slot = -1;
+    for (int k = 0; k < d2.n_out; ++k)
+      if (m.out(d2, k).v == v.v) slot = k;
+    if (slot < 0) return false;
+    for (int arm = 0; arm < 2; ++arm) {
+      const auto& ops = m.region(d2.region_id(arm)).ops;
+      if (ops.empty()) return false;
+      const Op yop = m.op(ops.back());
+      if (yop.kind != OpKind::Yield || slot >= yop.n_in ||
+          !is_const_eq(m.in(yop, slot), want))
+        return false;
+    }
+    return true;
+  };
+  auto is_bound_from_k = [&](ValueId v, ValueId k_out) -> bool {
+    if (strip_check(v).v == k_out.v) return true;
+    if (v.v >= nv || !def_op[v.v].valid()) return false;
+    const Op d = m.op(def_op[v.v]);
+    if (d.kind == OpKind::Cast && (CastOp)d.sub == CastOp::ToF64 && d.n_in == 1)
+      v = m.in(d, 0);
+    if (strip_check(v).v == k_out.v) return true;
+    if (v.v >= nv || !def_op[v.v].valid()) return false;
+    const Op d2 = m.op(def_op[v.v]);
+    if (d2.kind != OpKind::If || d2.n_regions != 2) return false;
+    int slot = -1;
+    for (int k = 0; k < d2.n_out; ++k)
+      if (m.out(d2, k).v == v.v) slot = k;
+    if (slot < 0) return false;
+    for (int arm = 0; arm < 2; ++arm) {
+      const auto& ops = m.region(d2.region_id(arm)).ops;
+      if (ops.empty()) return false;
+      const Op yop = m.op(ops.back());
+      if (yop.kind != OpKind::Yield || slot >= yop.n_in ||
+          strip_check(m.in(yop, slot)).v != k_out.v)
+        return false;
+    }
+    return true;
+  };
+  std::function<bool(ValueId, ValueId, int)> requires_stop_zero =
+      [&](ValueId b, ValueId stop_v, int d) -> bool {
+    if (d <= 0 || b.v >= nv || !def_op[b.v].valid()) return false;
+    const Op op = m.op(def_op[b.v]);
+    if (op.kind == OpKind::Cmp && (CmpOp)op.sub == CmpOp::Eq && op.n_in == 2) {
+      return (m.in(op, 0).v == stop_v.v && is_const_eq(m.in(op, 1), 0.0)) ||
+             (m.in(op, 1).v == stop_v.v && is_const_eq(m.in(op, 0), 0.0));
+    }
+    if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::And &&
+        op.n_in == 2) {
+      return requires_stop_zero(m.in(op, 0), stop_v, d - 1) ||
+             requires_stop_zero(m.in(op, 1), stop_v, d - 1);
+    }
+    return false;
+  };
+  auto check_cond = [&](RegionId r, ValueId k_c, ValueId vec_c,
+                        ValueId stop_c) -> bool {
+    bool yielded_ok = false;
+    bool ok = true;
+    auto walk = [&](auto&& self, RegionId cr) -> void {
+      for (OpId oi : m.region(cr).ops) {
+        if (!ok) return;
+        const Op op = m.op(oi);
+        for (int k = 0; k < op.n_in; ++k) {
+          if (m.in(op, k).v != vec_c.v) continue;
+          if (op.kind == OpKind::Yield && cr == r && k == 2) continue;
+          if (op.kind != OpKind::Extract || op.n_in != 2 || k != 0) {
+            ok = false;
+            return;
+          }
+          const ValueId idx = m.in(op, 1);
+          const bool k_m1 = is_int_offset(idx, k_c, -1.0);
+          bool k_m2 = false;
+          if (!k_m1) {
+            const ValueId sidx = strip_check(idx);
+            if (sidx.v < nv && def_op[sidx.v].valid()) {
+              const Op sd = m.op(def_op[sidx.v]);
+              if (sd.kind == OpKind::Binary &&
+                  (BinaryOp)sd.sub == BinaryOp::ISub && sd.n_in == 2 &&
+                  is_const_eq(m.in(sd, 1), 1.0)) {
+                k_m2 = is_int_offset(m.in(sd, 0), k_c, -1.0);
+              }
+            }
+          }
+          if (!k_m1 && !k_m2) {
+            ok = false;
+            return;
+          }
+        }
+        if (op.kind == OpKind::Yield && cr == r) {
+          if (op.n_in != 4 || !requires_stop_zero(m.in(op, 0), stop_c, 4) ||
+              m.in(op, 1).v != k_c.v || m.in(op, 2).v != vec_c.v ||
+              m.in(op, 3).v != stop_c.v) {
+            ok = false;
+            return;
+          }
+          yielded_ok = true;
+        }
+        for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+      }
+    };
+    walk(walk, r);
+    return ok && yielded_ok;
+  };
+  auto check_body = [&](RegionId r, ValueId k_b, ValueId vec_b,
+                        ValueId stop_b) -> bool {
+    const auto& ops = m.region(r).ops;
+    if (ops.empty()) return false;
+    const Op yop = m.op(ops.back());
+    if (yop.kind != OpKind::Yield || yop.n_in != 3) return false;
+    const ValueId k_next = m.in(yop, 0), vec_next = m.in(yop, 1),
+                  stop_next = m.in(yop, 2);
+    if (!is_int_offset(k_next, k_b, 1.0)) return false;
+    if (vec_next.v >= nv || !def_op[vec_next.v].valid()) return false;
+    const Op if_op = m.op(def_op[vec_next.v]);
+    if (if_op.kind != OpKind::If || if_op.n_regions != 2 || if_op.n_out != 2)
+      return false;
+    if (m.out(if_op, 0).v != vec_next.v || m.out(if_op, 1).v != stop_next.v)
+      return false;
+    if (!requires_stop_zero(m.in(if_op, 0), stop_b, 1)) return false;
+    const auto& then_ops = m.region(if_op.region_id(0)).ops;
+    if (then_ops.empty()) return false;
+    const Op ty = m.op(then_ops.back());
+    if (ty.kind != OpKind::Yield || ty.n_in != 2 ||
+        !is_const_eq(m.in(ty, 1), 0.0))
+      return false;
+    const ValueId ins_v = m.in(ty, 0);
+    if (ins_v.v >= nv || !def_op[ins_v.v].valid()) return false;
+    const Op ins_op = m.op(def_op[ins_v.v]);
+    if (ins_op.kind != OpKind::Insert || ins_op.n_in != 3 ||
+        (ins_op.law & (kInsertRun | kInsertSaveOld)) != 0 ||
+        m.in(ins_op, 0).v != vec_b.v ||
+        !is_int_offset(m.in(ins_op, 1), k_next, -1.0))
+      return false;
+    const auto& else_ops = m.region(if_op.region_id(1)).ops;
+    if (else_ops.empty()) return false;
+    const Op ey = m.op(else_ops.back());
+    if (ey.kind != OpKind::Yield || ey.n_in != 2 || m.in(ey, 0).v != vec_b.v ||
+        !is_const_eq(m.in(ey, 1), 1.0))
+      return false;
+    bool ok = true;
+    auto check_refs = [&](auto&& self, RegionId cr) -> void {
+      for (OpId oi : m.region(cr).ops) {
+        if (!ok) return;
+        const Op op = m.op(oi);
+        for (int k = 0; k < op.n_in; ++k) {
+          const ValueId x = m.in(op, k);
+          if (x.v == vec_b.v) {
+            if (!((oi == def_op[ins_v.v] || oi == else_ops.back()) && k == 0)) {
+              ok = false;
+              return;
+            }
+          } else if (x.v == ins_v.v) {
+            if (!(oi == then_ops.back() && k == 0)) {
+              ok = false;
+              return;
+            }
+          } else if (x.v == vec_next.v) {
+            if (!(oi == ops.back() && k == 1)) {
+              ok = false;
+              return;
+            }
+          }
+        }
+        for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+      }
+    };
+    check_refs(check_refs, r);
+    return ok;
+  };
+
+  const uint32_t nc = fn.n_adj_cells;
+  auto cell_of = [&](ValueId v) -> uint32_t {
+    if (v.v >= fn.val_to_adj_cell.size()) return kNone;
+    return fn.val_to_adj_cell[v.v];
+  };
+  std::vector<uint8_t> in_results(nv, 0);
+  for (ValueId rv : fn.results)
+    if (rv.v < nv) in_results[rv.v] = 1;
+
+  auto scan_region = [&](auto&& self, RegionId r) -> void {
+    const auto& ops = m.region(r).ops;
+    for (size_t i = 0; i < ops.size(); ++i) {
+      const OpId oi0 = ops[i];
+      const Op op0 = m.op(oi0);
+      for (int k = 0; k < op0.n_regions; ++k) self(self, op0.region_id(k));
+      if (op0.kind != OpKind::Insert || op0.n_in != 3 || op0.n_out != 1 ||
+          (op0.law & (kInsertRun | kInsertSaveOld)) != 0)
+        continue;
+      const ValueId base = m.in(op0, 0), y0 = m.out(op0, 0);
+      if (m.type(y0).size() <= 16 || base.v >= nv || !def_op[base.v].valid() ||
+          m.op(def_op[base.v]).kind != OpKind::Const ||
+          !is_const_eq(m.in(op0, 1), 0.0))
+        continue;
+      std::vector<ValueId> chain{y0};
+      ValueId cur = y0;
+      for (int64_t t = 1; t < 16; ++t) {
+        OpId next_ins;
+        bool ok_uses = true;
+        for (OpId u : uses[cur.v]) {
+          const Op uop = m.op(u);
+          if (uop.kind == OpKind::AdjZero ||
+              (uop.kind == OpKind::AdjAccum &&
+               (AdjMode)uop.sub == AdjMode::InsertPull))
+            continue;
+          if (uop.kind == OpKind::Insert && uop.n_in == 3 && uop.n_out == 1 &&
+              (uop.law & (kInsertRun | kInsertSaveOld)) == 0 &&
+              m.in(uop, 0).v == cur.v && is_const_eq(m.in(uop, 1), (double)t)) {
+            if (next_ins.valid()) {
+              ok_uses = false;
+              break;
+            }
+            next_ins = u;
+          } else {
+            ok_uses = false;
+            break;
+          }
+        }
+        if (!ok_uses || !next_ins.valid()) break;
+        cur = m.out(m.op(next_ins), 0);
+        chain.push_back(cur);
+      }
+      if (chain.size() < 2) continue;
+      OpId while_oi;
+      bool tip_ok = true;
+      for (OpId u : uses[cur.v]) {
+        const Op uop = m.op(u);
+        if (uop.kind == OpKind::AdjZero ||
+            (uop.kind == OpKind::AdjAccum &&
+             (AdjMode)uop.sub == AdjMode::InsertPull))
+          continue;
+        if (uop.kind == OpKind::While && uop.n_in == 3 && uop.n_out == 3 &&
+            uop.n_regions == 2 && m.in(uop, 1).v == cur.v &&
+            is_const_eq(m.in(uop, 0), (double)chain.size()) &&
+            is_const_eq(m.in(uop, 2), 0.0)) {
+          if (while_oi.valid()) {
+            tip_ok = false;
+            break;
+          }
+          while_oi = u;
+        } else {
+          tip_ok = false;
+          break;
+        }
+      }
+      if (!tip_ok || !while_oi.valid()) continue;
+      const Op wop = m.op(while_oi);
+      const RegionId cond_r = wop.region_id(0), body_r = wop.region_id(1);
+      if (m.region(cond_r).args.size() != 3 ||
+          m.region(body_r).args.size() != 3)
+        continue;
+      if (!check_cond(cond_r, m.region(cond_r).args[0],
+                      m.region(cond_r).args[1], m.region(cond_r).args[2]))
+        continue;
+      if (!check_body(body_r, m.region(body_r).args[0],
+                      m.region(body_r).args[1], m.region(body_r).args[2]))
+        continue;
+      const ValueId k_out = m.out(wop, 0), vec_out = m.out(wop, 1);
+      bool escapes = in_results[vec_out.v] != 0;
+      for (ValueId cv : chain)
+        if (cv.v < nv && in_results[cv.v]) escapes = true;
+      if (escapes || uses[vec_out.v].empty()) continue;
+      bool out_ok = true;
+      for (OpId u : uses[vec_out.v]) {
+        const Op uop = m.op(u);
+        if (uop.kind != OpKind::CallKernel || !is_lse_site(uop.aux)) {
+          out_ok = false;
+          break;
+        }
+        if ((uop.sub == (uint16_t)KernelCall::Forward ||
+             uop.sub == (uint16_t)KernelCall::ForwardSaveScratch) &&
+            uop.n_in == 3 && m.in(uop, 0).v == vec_out.v &&
+            is_bound_from_const(m.in(uop, 1), 1.0) &&
+            is_bound_from_k(m.in(uop, 2), k_out))
+          continue;
+        if ((uop.sub == (uint16_t)KernelCall::BackwardPop ||
+             uop.sub == (uint16_t)KernelCall::BackwardRead) &&
+            uop.n_in >= 6 && m.in(uop, 0).v == vec_out.v &&
+            is_bound_from_const(m.in(uop, 1), 1.0) &&
+            is_bound_from_k(m.in(uop, 2), k_out))
+          continue;
+        out_ok = false;
+        break;
+      }
+      if (!out_ok) continue;
+
+      m.or_op_law(oi0, kInsertSkipBase);
+
+      if (fn.role != FunctionRole::FwdBwd) continue;
+      const uint32_t c = cell_of(y0);
+      if (c == kNone || c >= nc) continue;
+      // Find the backward region containing BackwardPop(OP_LOG_SUM_EXP) on
+      // vec_out (in FwdBwd this lives in the paired backward If arm).
+      RegionId br{};
+      size_t bwd_idx = 0;
+      ValueId pop_lo{}, pop_hi{};
+      auto find_bwd = [&](auto&& self, RegionId cr) -> void {
+        if (br.valid()) return;
+        const auto& cops = m.region(cr).ops;
+        for (size_t j = 0; j < cops.size(); ++j) {
+          const Op q = m.op(cops[j]);
+          if (q.kind == OpKind::CallKernel &&
+              q.sub == (uint16_t)KernelCall::BackwardPop &&
+              is_lse_site(q.aux) && q.n_in >= 6 && m.in(q, 0).v == vec_out.v) {
+            br = cr;
+            bwd_idx = j;
+            pop_lo = m.in(q, 4);
+            pop_hi = m.in(q, 5);
+            return;
+          }
+          for (int k = 0; k < q.n_regions; ++k) self(self, q.region_id(k));
+        }
+      };
+      find_bwd(find_bwd, fn.body);
+      if (!br.valid() || br == fn.body) continue;
+      const auto& bops = m.region(br).ops;
+      size_t z_idx = bops.size();
+      for (size_t j = 0; j < bwd_idx; ++j) {
+        const Op q = m.op(bops[j]);
+        if (q.kind == OpKind::AdjZero && q.n_in == 1 &&
+            (q.law & (kAdjZeroPrefix | kAdjZeroRange | kInsertRun)) == 0 &&
+            cell_of(m.in(q, 0)) == c) {
+          z_idx = j;
+          break;
+        }
+      }
+      if (z_idx >= bwd_idx) continue;
+      bool saw_lo = false, saw_hi = false;
+      for (size_t j = 0; j < z_idx; ++j) {
+        const Op q = m.op(bops[j]);
+        for (int k = 0; k < q.n_out; ++k) {
+          if (m.out(q, k).v == pop_lo.v) saw_lo = true;
+          if (m.out(q, k).v == pop_hi.v) saw_hi = true;
+        }
+      }
+      if (!saw_lo || !saw_hi) continue;
+      std::unordered_set<uint32_t> chain_set;
+      for (ValueId cv : chain) chain_set.insert(cv.v);
+      chain_set.insert(vec_out.v);
+      const Op if_op_b =
+          m.op(def_op[m.in(m.op(m.region(body_r).ops.back()), 1).v]);
+      const ValueId ins_b =
+          m.in(m.op(m.region(if_op_b.region_id(0)).ops.back()), 0);
+      chain_set.insert(ins_b.v);
+      bool cell_ok = true;
+      std::function<void(RegionId)> check_cell = [&](RegionId cr) {
+        for (OpId qo : m.region(cr).ops) {
+          if (!cell_ok) return;
+          const Op q = m.op(qo);
+          if (qo == bops[z_idx] || qo == bops[bwd_idx]) continue;
+          if (q.kind == OpKind::AdjAccum &&
+              (AdjMode)q.sub == AdjMode::InsertPull && q.n_in == 3 &&
+              (q.flags & kCompensated) == 0 && cell_of(m.in(q, 1)) == c &&
+              chain_set.count(m.in(q, 1).v))
+            continue;
+          if (q.kind == OpKind::AdjZero || q.kind == OpKind::AdjRead ||
+              q.kind == OpKind::AdjAccum) {
+            for (int k = 0; k < q.n_in; ++k)
+              if (cell_of(m.in(q, k)) == c) {
+                cell_ok = false;
+                return;
+              }
+          } else if (q.kind == OpKind::CallKernel &&
+                     is_backward_kernel_call(q.sub)) {
+            for (int k = 0; k < q.n_in; ++k)
+              if (cell_of(m.in(q, k)) == c) {
+                cell_ok = false;
+                return;
+              }
+          }
+          for (int k = 0; k < q.n_regions; ++k) check_cell(q.region_id(k));
+        }
+      };
+      size_t touches_in_r = 0, touches_total = 0;
+      auto count_touches = [&](auto&& self, RegionId cr, bool in_sub) -> void {
+        const bool here = in_sub || cr == br;
+        for (OpId qo : m.region(cr).ops) {
+          const Op q = m.op(qo);
+          bool touches = false;
+          if (q.kind == OpKind::AdjZero || q.kind == OpKind::AdjRead ||
+              q.kind == OpKind::AdjAccum ||
+              (q.kind == OpKind::CallKernel &&
+               is_backward_kernel_call(q.sub))) {
+            for (int k = 0; k < q.n_in; ++k)
+              if (cell_of(m.in(q, k)) == c) {
+                touches = true;
+                break;
+              }
+          }
+          if (touches) {
+            ++touches_total;
+            if (here) ++touches_in_r;
+          }
+          for (int k = 0; k < q.n_regions; ++k)
+            self(self, q.region_id(k), here);
+        }
+      };
+      count_touches(count_touches, fn.body, false);
+      check_cell(br);
+      if (cell_ok && touches_in_r == touches_total &&
+          fn.adj_cell_offset[c] >= fn.n_adj_entry) {
+        Op z = m.op(bops[z_idx]);
+        z.first_in = (uint32_t)m.operands.size();
+        m.operands.push_back(y0);
+        m.operands.push_back(pop_lo);
+        m.operands.push_back(pop_hi);
+        z.n_in = 3;
+        z.law = kAdjZeroRange;
+        m.regions[br.v].ops[z_idx] = m.add_op(z);
+      }
+    }
+  };
+  scan_region(scan_region, fn.body);
+}
+
 // Identifies first-write full-cell adjoint writers (kAdjOverwrite), partitions
 // top-level adjoint cells so zero-required cells sit in [0, n_zero) and
 // write-once/overwritten cells sit after, and defers FwdBwd entry zeroing into
@@ -4814,6 +5322,170 @@ void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
     }
   }
 
+  // Elide dead trailing full-cell AdjZero ops on kRegionOwned cells in ANY
+  // region r (including If branches and loops) that unconditionally executes
+  // a full-cell AdjZero on that cell before any read or write of it on entry.
+  // Sound across loops, branches, early rejects/exceptions, and repeated
+  // gradient evaluations because every future entry into r zeroes the cell
+  // first before reading or writing it.
+  {
+    constexpr uint32_t kUnseen = UINT32_MAX;
+    constexpr uint32_t kIneligible = UINT32_MAX - 1;
+    std::vector<uint32_t> parent_region(m.regions.size(), kUnseen);
+    std::vector<uint32_t> depth(m.regions.size(), 0);
+    auto build_tree = [&](auto&& self, RegionId r, uint32_t p,
+                          uint32_t d) -> void {
+      parent_region[r.v] = p;
+      depth[r.v] = d;
+      for (OpId oi : m.regions[r.v].ops) {
+        const Op op = m.op(oi);
+        for (int k = 0; k < op.n_regions; ++k)
+          self(self, op.region_id(k), r.v, d + 1);
+      }
+    };
+    build_tree(build_tree, fn.body, kUnseen, 0);
+    auto lca_region = [&](uint32_t a, uint32_t b) -> uint32_t {
+      while (depth[a] > depth[b]) a = parent_region[a];
+      while (depth[b] > depth[a]) b = parent_region[b];
+      while (a != b) {
+        a = parent_region[a];
+        b = parent_region[b];
+      }
+      return a;
+    };
+
+    std::vector<uint32_t> lca_owner(nc, kUnseen);
+    for (uint32_t c = 0; c < nc; ++c) {
+      if (state[c] != kRegionOwned || cell_len[c] <= 0)
+        lca_owner[c] = kIneligible;
+    }
+    for (ValueId p : fn.params) {
+      const uint32_t c = cell_of(p);
+      if (c != kNone && c < nc) lca_owner[c] = kIneligible;
+    }
+    for (ValueId p : io_params) {
+      const uint32_t c = cell_of(p);
+      if (c != kNone && c < nc) lca_owner[c] = kIneligible;
+    }
+    for (ValueId r : fn.results) {
+      const uint32_t c = cell_of(r);
+      if (c != kNone && c < nc) lca_owner[c] = kIneligible;
+    }
+    for (ValueId r : io_results) {
+      const uint32_t c = cell_of(r);
+      if (c != kNone && c < nc) lca_owner[c] = kIneligible;
+    }
+    for (uint32_t c = 0; c < fn.comp_cell.size() && c < nc; ++c) {
+      if (fn.comp_cell[c] != kNone) {
+        lca_owner[c] = kIneligible;
+        if (fn.comp_cell[c] < nc) lca_owner[fn.comp_cell[c]] = kIneligible;
+      }
+    }
+    auto record_lca = [&](uint32_t c, RegionId r) {
+      if (c >= nc || lca_owner[c] == kIneligible) return;
+      if (r == fn.body) {
+        lca_owner[c] = kIneligible;
+        return;
+      }
+      const uint32_t next =
+          lca_owner[c] == kUnseen ? r.v : lca_region(lca_owner[c], r.v);
+      lca_owner[c] = next == fn.body.v ? kIneligible : next;
+    };
+    auto collect_lca = [&](auto&& self, RegionId r) -> void {
+      for (OpId oi : m.regions[r.v].ops) {
+        const Op op = m.op(oi);
+        const AdjOpEffects eff = decode_adj_op_effects(m, fn, cell_len, op);
+        for (uint32_t c : eff.reads) record_lca(c, r);
+        for (const AdjOpEffects::Write& w : eff.writes) record_lca(w.cell, r);
+        for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+      }
+    };
+    collect_lca(collect_lca, fn.body);
+
+    std::unordered_map<uint32_t, std::vector<uint32_t>> region_cells;
+    for (uint32_t c = 0; c < nc; ++c) {
+      if (lca_owner[c] != kUnseen && lca_owner[c] != kIneligible)
+        region_cells[lca_owner[c]].push_back(c);
+    }
+
+    auto collect_sub_touches = [&](auto&& self, RegionId r,
+                                   std::unordered_set<uint32_t>& out) -> void {
+      for (OpId oi : m.regions[r.v].ops) {
+        const Op op = m.op(oi);
+        const AdjOpEffects eff = decode_adj_op_effects(m, fn, cell_len, op);
+        for (uint32_t c : eff.reads) out.insert(c);
+        for (const AdjOpEffects::Write& w : eff.writes) out.insert(w.cell);
+        for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k), out);
+      }
+    };
+
+    for (const auto& [rid, cells] : region_cells) {
+      // 0 = unseen before entry zero, 1 = entry-zeroed, 2 = disqualified
+      std::unordered_map<uint32_t, uint8_t> ez;
+      std::unordered_map<uint32_t, std::vector<OpId>> trailing;
+      for (uint32_t c : cells) ez[c] = 0;
+      bool saw_abort = false;
+      for (OpId oi : m.regions[rid].ops) {
+        const Op op = m.op(oi);
+        if (op.kind == OpKind::Reject || op.kind == OpKind::FatalError) {
+          saw_abort = true;
+          continue;
+        }
+        if (op.n_regions > 0) {
+          std::unordered_set<uint32_t> touched;
+          for (int k = 0; k < op.n_regions; ++k)
+            collect_sub_touches(collect_sub_touches, op.region_id(k), touched);
+          for (uint32_t c : touched) {
+            auto it = ez.find(c);
+            if (it == ez.end()) continue;
+            trailing.erase(c);
+            if (it->second == 0) it->second = 2;
+          }
+          continue;
+        }
+        const AdjOpEffects eff = decode_adj_op_effects(m, fn, cell_len, op);
+        if (op.kind == OpKind::AdjZero && eff.prefix_zero_len < 0 &&
+            eff.unconditional_overwrite && eff.can_overwrite &&
+            eff.writes.size() == 1) {
+          const uint32_t c = eff.writes[0].cell;
+          auto it = ez.find(c);
+          if (it != ez.end()) {
+            if (it->second == 0 && !saw_abort) {
+              it->second = 1;
+            } else if (it->second == 1) {
+              trailing[c].push_back(oi);
+            }
+            continue;
+          }
+        }
+        for (uint32_t c : eff.reads) {
+          auto it = ez.find(c);
+          if (it == ez.end()) continue;
+          trailing.erase(c);
+          if (it->second == 0) it->second = 2;
+        }
+        for (const AdjOpEffects::Write& w : eff.writes) {
+          auto it = ez.find(w.cell);
+          if (it == ez.end()) continue;
+          trailing.erase(w.cell);
+          if (it->second == 0) it->second = 2;
+        }
+      }
+      std::unordered_set<uint32_t> dead;
+      for (const auto& [c, ops_to_kill] : trailing) {
+        if (ez[c] == 1)
+          for (OpId z : ops_to_kill) dead.insert(z.v);
+      }
+      if (!dead.empty()) {
+        auto& ops_mut = m.regions[rid].ops;
+        ops_mut.erase(
+            std::remove_if(ops_mut.begin(), ops_mut.end(),
+                           [&](OpId oi) { return dead.count(oi.v) != 0; }),
+            ops_mut.end());
+      }
+    }
+  }
+
   // Deferred zeroing for FwdBwd: insert one AdjZero(kAdjZeroPrefix) right
   // before the first op in fn.body that touches any adjoint cell, so Forward's
   // streaming writes don't evict freshly zeroed adjoints (and rejected draws
@@ -4921,6 +5593,8 @@ AdResult ReverseAd::run() {
     sync_comp_cells(res.fwdbwd_fn);
     run_post_ad_passes(m_, res.fwdbwd_fn);
     pass_optimize_adj_zeroing(m_, res.fwdbwd_fn, src.params, src.results);
+    optimize_seq_insert_lse(m_, fn_idx_);
+    optimize_seq_insert_lse(m_, res.fwdbwd_fn);
     layout_values(m_);
     for (const auto& [src_oi, ad_oi] : for_pairs_) {
       const Op sop = m_.op(src_oi);
@@ -4979,6 +5653,9 @@ AdResult ReverseAd::run() {
   sync_comp_cells(res.bwd_fn);
   if (!opt_.multi_sweep)
     pass_optimize_adj_zeroing(m_, res.bwd_fn, src.params, src.results);
+  optimize_seq_insert_lse(m_, fn_idx_);
+  optimize_seq_insert_lse(m_, res.fwd_fn);
+  optimize_seq_insert_lse(m_, res.bwd_fn);
   {
     const Function& bwd = m_.functions[res.bwd_fn];
     Function& fwd_fn = m_.functions[res.fwd_fn];

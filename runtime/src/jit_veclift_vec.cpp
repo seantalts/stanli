@@ -542,20 +542,33 @@ struct VecGen {
       return true;
     }
     const ValueId s = e.in(op, 1);
+    const auto alias_it = e.adj_read_src_.find(s.v);
     if (mode == AdjMode::Slice) {
       if (e.L(s) < (int64_t)op.aux + ld) return false;
-      in_mem(s);
-      add_or_copy(cb, ct(d, ld), vaddr(e.voff(s) + op.aux),
-                  e.vrun(e.voff(s) + op.aux, ld), ld, ow, true);
+      if (alias_it != e.adj_read_src_.end()) {
+        const ValueId src_v = alias_it->second;
+        add_or_copy(cb, ct(d, ld), aaddr(e.coff(src_v) + op.aux),
+                    e.arun(e.coff(src_v) + op.aux, ld), ld, ow, true);
+      } else {
+        in_mem(s);
+        add_or_copy(cb, ct(d, ld), vaddr(e.voff(s) + op.aux),
+                    e.vrun(e.voff(s) + op.aux, ld), ld, ow, true);
+      }
       wrote_adj();
       return true;
     }
     const int64_t ls = e.L(s);
     if (mode == AdjMode::Assign || ld == ls) {
       if (ls < ld) return false;
-      in_mem(s);
-      add_or_copy(cb, ct(d, ld), vaddr(e.voff(s)), vt(s, ld), ld,
-                  ow || mode == AdjMode::Assign, true);
+      if (alias_it != e.adj_read_src_.end()) {
+        const ValueId src_v = alias_it->second;
+        add_or_copy(cb, ct(d, ld), aaddr(e.coff(src_v)), ct(src_v, ld), ld,
+                    ow || mode == AdjMode::Assign, true);
+      } else {
+        in_mem(s);
+        add_or_copy(cb, ct(d, ld), vaddr(e.voff(s)), vt(s, ld), ld,
+                    ow || mode == AdjMode::Assign, true);
+      }
     } else if (ld == 1) {  // AdjWholeSum
       in_mem(s);
       const Value sb = vaddr(e.voff(s));
@@ -833,7 +846,7 @@ struct VecGen {
                 cb = act_b ? aaddr(e.coff(db)) : Value{};
     const mj::MemTag ta = act_a ? ct(da, sa ? n : 1) : mj::MemTag{},
                      tb = act_b ? ct(db, sb ? n : 1) : mj::MemTag{};
-    const PureUnary log_fn = pure_unary((uint16_t)UnaryOp::Log, 0);
+    const PureUnary log_fn = &std_log_pure;
     const Value dbl_min = e.cf(std::numeric_limits<double>::min());
     const Value zero = e.cf(0.0);
     loop(n, [&](Value k) {

@@ -537,15 +537,21 @@ inline constexpr bool kBlockErfcLanes = true;
 // whichever loop computes it.
 STANLI_BLOCK_NOINLINE inline void block_erfc(const double* in, double* out,
                                              int nb) noexcept {
+  if (nb >= jit_tier1::kMinBlockN) {
+    if (const auto* k = jit_tier1::dispatch()) {
+      if (in != out && detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+        detail::run_unary_overlap(
+            in, out, nb,
+            [k](const double* s, double* d, int m) { k->block_erfc(s, d, m); });
+      } else {
+        k->block_erfc(in, out, nb);
+      }
+      return;
+    }
+  }
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_erfc);
     return;
-  }
-  if (nb >= jit_tier1::kMinBlockN) {
-    if (const auto* k = jit_tier1::dispatch()) {
-      k->block_erfc(in, out, nb);
-      return;
-    }
   }
   if constexpr (!kBlockErfcLanes) {
     for (int i = 0; i < nb; ++i) out[i] = std::erfc(in[i]);

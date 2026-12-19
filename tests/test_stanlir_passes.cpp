@@ -11509,7 +11509,7 @@ void test_hoist_unary_past_gather() {
       const ValueId g = b.gather(x, idx);
       const ValueId lg = b.unary(UnaryOp::Log, g);
       const ValueId c_log =
-          b.constant_vec(std::vector<double>(4, std::log(1e308)));
+          b.constant_vec(std::vector<double>(4, block_math::log_scalar(1e308)));
       const ValueId diff = b.binary(BinaryOp::Sub, lg, c_log);
       const ValueId c_scale = b.constant_vec(std::vector<double>(4, 1e308));
       const ValueId prod = b.binary(BinaryOp::Mul, c_scale, diff);
@@ -11546,7 +11546,7 @@ void test_hoist_unary_past_gather() {
       const ValueId g = b.gather(x, idx);
       const ValueId lg = b.unary(UnaryOp::Log, g);
       const ValueId c_log6 =
-          b.constant_vec(std::vector<double>(6, std::log(1e308)));
+          b.constant_vec(std::vector<double>(6, block_math::log_scalar(1e308)));
       const ValueId v = b.insert_run(c_log6, i32(b, 1), lg);
       const ValueId diff = b.binary(BinaryOp::Sub, v, c_log6);
       const ValueId c_scale = b.constant_vec(std::vector<double>(6, 1e308));
@@ -12958,6 +12958,248 @@ void test_dot_rule_signed_zero() {
           std::memcpy(&bj, &g_jit[(size_t)i], sizeof bj);
           expect_true(tag + " interp==jit bits", bi == bj);
         }
+      }
+    }
+  }
+}
+
+void test_seq_insert_lse_guards() {
+  auto build_and_check = [&](bool read_vec_next, bool escape_y0,
+                             bool expect_skip_base, const std::string& tag) {
+    Module m;
+    Builder b(m);
+    const uint32_t fn_idx = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId base = b.constant_vec(std::vector<double>(20, 42.0));
+    const ValueId c0 = b.constant(0.0);
+    const ValueId c1 = b.constant(1.0);
+    const ValueId c2 = b.constant(2.0);
+    const ValueId c5 = b.constant(5.0);
+    const ValueId c19 = b.constant(19.0);
+    const ValueId y0 =
+        b.emit1(OpKind::Insert, 0, {base, c0, x}, Type::vec(20), 0);
+    const ValueId y1 =
+        b.emit1(OpKind::Insert, 0, {y0, c1, b.binary(BinaryOp::Add, x, c1)},
+                Type::vec(20), 0);
+    const std::vector<ValueId> w_res = b.while_loop(
+        {c2, y1, c0},
+        [&](const std::vector<ValueId>& args) {
+          ValueId keep = b.binary(BinaryOp::And, b.cmp(CmpOp::Eq, args[2], c0),
+                                  b.cmp(CmpOp::Lt, args[0], c5));
+          return std::make_pair(keep, args);
+        },
+        [&](const std::vector<ValueId>& args) {
+          ValueId k_next = b.binary(BinaryOp::IAdd, args[0], c1);
+          ValueId cond = b.cmp(CmpOp::Eq, args[2], c0);
+          std::vector<ValueId> res = b.if_else(
+              cond,
+              [&]() -> std::vector<ValueId> {
+                ValueId idx = b.binary(BinaryOp::ISub, k_next, c1);
+                ValueId ins_v = b.emit1(OpKind::Insert, 0, {args[1], idx, x},
+                                        Type::vec(20), 0);
+                return {ins_v, c0};
+              },
+              [&]() -> std::vector<ValueId> { return {args[1], c1}; });
+          if (read_vec_next) {
+            ValueId tail =
+                b.emit1(OpKind::Extract, 0, {res[0], c19}, Type::scalar());
+            b.target_add(tail);
+          }
+          return std::vector<ValueId>{k_next, res[0], res[1]};
+        });
+    const ValueId w_res_k = w_res[0], w_res_v = w_res[1];
+    KernelSite lse_s;
+    expect_true(tag + " bind OP_LOG_SUM_EXP",
+                bind_kernel_site(stanli::OP_LOG_SUM_EXP, 0, {20, 1, 1}, 1, {},
+                                 nullptr, &lse_s));
+    lse_s.adjoint_mask = 1u;
+    const uint32_t lse_id = b.add_site(std::move(lse_s));
+    ValueId lse =
+        b.call_kernel(lse_id, {w_res_v, c1, w_res_k}, {Type::scalar()})[0];
+    b.target_add(lse);
+    if (escape_y0) m.functions[fn_idx].results.push_back(y0);
+
+    AdOptions opt;
+    opt.joint = true;
+    const AdResult ad = build_reverse_ad(m, fn_idx, opt);
+    bool saw_skip = false;
+    std::function<void(RegionId)> walk = [&](RegionId r) {
+      for (OpId oi : m.region(r).ops) {
+        const Op op = m.op(oi);
+        if (op.kind == OpKind::Insert && (op.law & kInsertSkipBase) != 0)
+          saw_skip = true;
+        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      }
+    };
+    walk(m.functions[fn_idx].body);
+    expect_true(tag + " kInsertSkipBase state", saw_skip == expect_skip_base);
+    if (read_vec_next) {
+      InterpRunner r(m, ad);
+      const double p = 0.5;
+      double g = 0.0;
+      const double lp = r.gradient(&p, 1.0, &g);
+      // 3 iterations (k=2,3,4) each read vec_next[19] = 42.0 (126.0 total)
+      // plus log_sum_exp([0.5, 1.5, 0.5, 0.5, 0.5]).
+      const double want_lp =
+          3.0 * 42.0 + 1.5 + std::log(1.0 + 4.0 * std::exp(-1.0));
+      expect_true(tag + " tail read sees initialized base 42.0",
+                  std::fabs(lp - want_lp) < 1e-12);
+    }
+  };
+  build_and_check(false, false, true, "seq_insert_lse positive");
+  build_and_check(true, false, false, "seq_insert_lse vec_next read");
+  build_and_check(false, true, false, "seq_insert_lse y0 escapes");
+}
+
+void test_adj_read_alias_snapshot() {
+  // Exact R1 counterexample: v[0..64), d1 aliases v[0..32), d2 at [64..96).
+  // y = AdjRead(v)
+  // AdjAccum::Slice(d1, y, off=32)  -- mutates v[0..32)
+  // AdjAccum::Slice(d2, y, off=0)   -- must see original v[0..32)
+  Module m;
+  Builder b(m);
+  const uint32_t fn_idx = b.begin_function(FunctionRole::FwdBwd);
+  const ValueId p = b.param(Type::vec(96));
+  const ValueId v = b.new_value(Type::vec(64));
+  const ValueId d1 = b.new_value(Type::vec(32));
+  const ValueId d2 = b.new_value(Type::vec(32));
+  std::vector<double> init_v(64), init_d2(32, 0.0);
+  for (int i = 0; i < 64; ++i) init_v[(size_t)i] = (double)(i + 1);
+  const ValueId cv = b.constant_vec(init_v);
+  const ValueId cd2 = b.constant_vec(init_d2);
+  b.emit(OpKind::AdjZero, 0, {p}, {}, 0, 0, kEffect);
+  b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Assign, {v, cv}, {}, 0, 0,
+         kEffect);
+  b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Assign, {d2, cd2}, {}, 0, 0,
+         kEffect);
+  const ValueId y = b.emit1(OpKind::AdjRead, 0, {v}, Type::vec(64));
+  b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Slice, {d1, y}, {}, 32, 0,
+         kEffect);
+  b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Slice, {d2, y}, {}, 0, 0,
+         kEffect);
+  Function& fn = m.functions[fn_idx];
+  fn.val_to_adj_cell.assign(m.types.size(), kNone);
+  fn.val_to_adj_cell[p.v] = 0;
+  fn.val_to_adj_cell[v.v] = 1;
+  fn.val_to_adj_cell[d1.v] = 2;
+  fn.val_to_adj_cell[d2.v] = 3;
+  fn.adj_cell_offset = {0, 0, 0, 64};
+  fn.n_adj_cells = 4;
+  fn.n_adj = 96;
+  fn.n_adj_entry = 0;
+  fn.comp_cell = {kNone, kNone, kNone, kNone};
+  layout_values(m);
+
+  std::vector<double> p0(96, 0.0), g_int(96, 0.0), g_jit(96, 0.0);
+  AdResult ad_only;
+  ad_only.fwdbwd_fn = fn_idx;
+  for (bool native : {false, true}) {
+    if (native && !jit_available()) continue;
+    InterpRunner r(m, ad_only);
+    if (native) {
+      JitPolicy policy;
+      policy.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = fn_idx;
+      auto code = JitRunner::compile(m, e, policy, "adj_read_alias_snapshot");
+      expect_true("adj_read_alias_snapshot jit compiled",
+                  code && code->compiled());
+      if (!code || !code->compiled()) continue;
+      r.set_jit(code);
+    }
+    r.gradient(p0.data(), 1.0, native ? g_jit.data() : g_int.data());
+  }
+  for (int i = 0; i < 32; ++i) {
+    // d1[i] = v[i] + v[32+i] = (i+1) + (i+33) = 2i + 34
+    expect_true("adj_read_alias_snapshot interp d1",
+                g_int[(size_t)i] == (double)(2 * i + 34));
+    // d2[i] = original v[i] = i + 1 (not mutated d1[i])
+    expect_true("adj_read_alias_snapshot interp d2",
+                g_int[(size_t)(64 + i)] == (double)(i + 1));
+    if (jit_available()) {
+      expect_true("adj_read_alias_snapshot jit==interp d1",
+                  g_jit[(size_t)i] == g_int[(size_t)i]);
+      expect_true("adj_read_alias_snapshot jit==interp d2",
+                  g_jit[(size_t)(64 + i)] == g_int[(size_t)(64 + i)]);
+    }
+  }
+}
+
+void test_adj_zero_range_jit_parity() {
+  struct Case {
+    double lo, hi;
+    bool throws;
+    std::vector<double> expect;
+  };
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const std::vector<double> base = {10, 20, 30, 40, 50, 60, 70, 80};
+  const std::vector<Case> cases = {
+      {1.0, -1.0, false, base},
+      {1.0, 0.0, false, base},
+      {2.0, 3.0, false, {10, 0, 0, 40, 50, 60, 70, 80}},
+      {nan, 2.0, false, base},
+      {1.0, nan, false, base},
+      {nan, nan, false, base},
+      {1.0, 4.0, false, {0, 0, 0, 0, 50, 60, 70, 80}},
+      {1.0, 99.0, true, {}},
+  };
+  for (size_t ci = 0; ci < cases.size(); ++ci) {
+    const Case& c = cases[ci];
+    Module m;
+    Builder b(m);
+    const uint32_t fn_idx = b.begin_function(FunctionRole::FwdBwd);
+    const ValueId p = b.param(Type::vec(8));
+    const ValueId cbase = b.constant_vec(base);
+    const ValueId lo = b.data(Type::scalar(), 0);
+    const ValueId hi = b.data(Type::scalar(), 1);
+    b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Assign, {p, cbase}, {}, 0, 0,
+           kEffect);
+    b.emit(OpKind::AdjZero, 0, {p, lo, hi}, {}, 0, kAdjZeroRange, kEffect);
+    Function& fn = m.functions[fn_idx];
+    fn.val_to_adj_cell.assign(m.types.size(), kNone);
+    fn.val_to_adj_cell[p.v] = 0;
+    fn.adj_cell_offset = {0};
+    fn.n_adj_cells = 1;
+    fn.n_adj = 8;
+    fn.n_adj_entry = 0;
+    fn.comp_cell = {kNone};
+    layout_values(m);
+    const std::vector<double> data = {c.lo, c.hi};
+    const std::vector<double> p0(8, 0.0);
+    std::vector<double> g_int(8, 0.0), g_jit(8, 0.0);
+    AdResult ad_only;
+    ad_only.fwdbwd_fn = fn_idx;
+    for (bool native : {false, true}) {
+      if (native && !jit_available()) continue;
+      InterpRunner r(m, ad_only);
+      r.set_data(data.data());
+      if (native) {
+        JitPolicy policy;
+        policy.mode = JitMode::Force;
+        JitEntries e;
+        e.fwd = fn_idx;
+        auto code = JitRunner::compile(m, e, policy, "adj_zero_range_parity");
+        expect_true("adj_zero_range_parity jit compiled",
+                    code && code->compiled());
+        if (!code || !code->compiled()) continue;
+        r.set_jit(code);
+      }
+      bool threw = false;
+      try {
+        r.gradient(p0.data(), 1.0, native ? g_jit.data() : g_int.data());
+      } catch (const std::exception&) {
+        threw = true;
+      }
+      expect_true(std::string("adj_zero_range_parity case ") +
+                      std::to_string(ci) + (native ? " jit" : " interp") +
+                      " throw",
+                  threw == c.throws);
+      if (!c.throws && !threw) {
+        const auto& g = native ? g_jit : g_int;
+        expect_true(std::string("adj_zero_range_parity case ") +
+                        std::to_string(ci) + (native ? " jit" : " interp") +
+                        " values",
+                    g == c.expect);
       }
     }
   }
@@ -17940,6 +18182,9 @@ int main() {
        test_merge_check_loops_keeps_proved_domains},
       {"reduce_loops_fuse_unit_seed", test_reduce_loops_fuse_unit_seed},
       {"dot_rule_signed_zero", test_dot_rule_signed_zero},
+      {"seq_insert_lse_guards", test_seq_insert_lse_guards},
+      {"adj_read_alias_snapshot", test_adj_read_alias_snapshot},
+      {"adj_zero_range_jit_parity", test_adj_zero_range_jit_parity},
 #ifdef STANLI_EMBED_STANC
       {"sink_target_add_twosum_keeps_nonfinite_class",
        test_sink_target_add_twosum_keeps_nonfinite_class},

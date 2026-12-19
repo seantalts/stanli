@@ -14,6 +14,8 @@
 #include <cstring>
 #include <limits>
 
+#include <veclift/math_tables.hpp>
+
 // Portable auto-vectorization hint for independent 64-lane block loops: the
 // lanes are independent and the buffers do not overlap, which compilers cannot
 // prove; clang's cost model also declines width-2 loops with selects that pay.
@@ -184,7 +186,7 @@ STANLI_BLOCK_ALWAYS_INLINE double madd(double a, double b, double c) noexcept {
 // on 1.9e8 inputs, near-ties included, with -ffp-contract=off, which the
 // build sets; contracting x * kInvLn2 + kRoundShift into an FMA would pick
 // the other, equally accurate k at some ties).
-inline constexpr double kRoundShift = 6755399441055744.0;
+inline constexpr double kRoundShift = veclift::math_tables::kRoundShift;
 
 STANLI_BLOCK_ALWAYS_INLINE uint64_t double_bits(double x) noexcept {
   uint64_t b;
@@ -200,24 +202,22 @@ STANLI_BLOCK_ALWAYS_INLINE double bits_double(uint64_t b) noexcept {
 
 inline constexpr double kMinNorm = 2.2250738585072014e-308;
 inline constexpr double kMaxNorm = 1.7976931348623157e+308;
-inline constexpr double kExpNormalMaxAbs = 700.0;
-inline constexpr double kExpNormalInvLn2 = 1.44269504088896338700e+00;
-// fdlibm's split of ln 2: kLn2Hi has 32 trailing zero bits, so k * kLn2Hi
-// is exact for |k| < 2^20.
-inline constexpr double kExpNormalLn2Hi = 6.93147180369123816490e-01;
-inline constexpr double kExpNormalLn2Lo = 1.90821492927058770002e-10;
-inline constexpr double kExpNormalP2 = 0.5;
-inline constexpr double kExpNormalP3 = 1.0 / 6.0;
-inline constexpr double kExpNormalP4 = 1.0 / 24.0;
-inline constexpr double kExpNormalP5 = 1.0 / 120.0;
-inline constexpr double kExpNormalP6 = 1.0 / 720.0;
-inline constexpr double kExpNormalP7 = 1.0 / 5040.0;
-inline constexpr double kExpNormalP8 = 1.0 / 40320.0;
-inline constexpr double kExpNormalP9 = 1.0 / 362880.0;
-inline constexpr double kExpNormalP10 = 1.0 / 3628800.0;
-inline constexpr double kExpNormalP11 = 1.0 / 39916800.0;
-inline constexpr double kExpNormalP12 = 1.0 / 479001600.0;
-inline constexpr double kExpNormalP13 = 1.0 / 6227020800.0;
+using veclift::math_tables::kExpNormalInvLn2;
+using veclift::math_tables::kExpNormalLn2Hi;
+using veclift::math_tables::kExpNormalLn2Lo;
+using veclift::math_tables::kExpNormalMaxAbs;
+using veclift::math_tables::kExpNormalP10;
+using veclift::math_tables::kExpNormalP11;
+using veclift::math_tables::kExpNormalP12;
+using veclift::math_tables::kExpNormalP13;
+using veclift::math_tables::kExpNormalP2;
+using veclift::math_tables::kExpNormalP3;
+using veclift::math_tables::kExpNormalP4;
+using veclift::math_tables::kExpNormalP5;
+using veclift::math_tables::kExpNormalP6;
+using veclift::math_tables::kExpNormalP7;
+using veclift::math_tables::kExpNormalP8;
+using veclift::math_tables::kExpNormalP9;
 
 // exp(x) for |x| <= 700: range reduction by ln(2) + degree-13 Taylor
 // polynomial (truncation r^14 / 14! < 5e-18; <= 2 ULP total error with
@@ -246,30 +246,16 @@ STANLI_BLOCK_ALWAYS_INLINE double exp_normal(double x) noexcept {
   return p * bits_double((ki + 1023) << 52);
 }
 
-// 2^(i/128) for i = 0..127 as a double s (sbits: its bits minus i << 45)
-// and the rounding error of s relative to it (tail).
-struct ExpTabEntry {
-  double tail;
-  uint64_t sbits;
-};
-static_assert(sizeof(ExpTabEntry) == 16, "ExpTabEntry must be 16 bytes");
-static_assert(offsetof(ExpTabEntry, tail) == 0,
-              "ExpTabEntry::tail must be at offset 0");
-static_assert(offsetof(ExpTabEntry, sbits) == 8,
-              "ExpTabEntry::sbits must be at offset 8");
-alignas(64) inline constexpr ExpTabEntry kExpTab[128] = {
-#include <stanli/block_math_tables.inc>
-};
-
-// Shared exp_tab / exp_scalar constants (also consumed by the veclift JIT).
-inline constexpr double kExpTabMaxAbs = 700.0;
-inline constexpr double kExpInvLn2N = 0x1.71547652b82fep+7;  // 128 / ln 2
-inline constexpr double kExpTabHi = 0x1.62e42fee00000p-8;
-inline constexpr double kExpTabLo = 0x1.a39ef35793c76p-40;
-inline constexpr double kExpC2 = 0.5;
-inline constexpr double kExpC3 = 1.0 / 6.0;
-inline constexpr double kExpC4 = 1.0 / 24.0;
-inline constexpr double kExpC5 = 1.0 / 120.0;
+using veclift::math_tables::ExpTabEntry;
+using veclift::math_tables::kExpC2;
+using veclift::math_tables::kExpC3;
+using veclift::math_tables::kExpC4;
+using veclift::math_tables::kExpC5;
+using veclift::math_tables::kExpInvLn2N;
+using veclift::math_tables::kExpTab;
+using veclift::math_tables::kExpTabHi;
+using veclift::math_tables::kExpTabLo;
+using veclift::math_tables::kExpTabMaxAbs;
 
 // exp(x) for |x| <= 700, within 1 ULP: x = (128 q + i) ln2/128 + r with
 // |r| <= ln2/256, exp(x) = 2^q 2^(i/128) exp(r), and exp(r) - 1 a degree-5
@@ -311,51 +297,31 @@ STANLI_BLOCK_ALWAYS_INLINE double inv_logit_lane(double x) noexcept {
   return (x >= 0.0 ? 1.0 : u) / (1.0 + u);
 }
 
-// 128-entry log table for log1p_scalar: midpoint c_i = 1 + (i + 0.5)/128.
-// inv_c = 1/c_i, (log_hi, log_lo) = log(c_i) to 106 bits.
-struct LogTabEntry {
-  double inv_c;
-  double log_hi;
-  double log_lo;
-};
-static_assert(sizeof(LogTabEntry) == 24, "LogTabEntry must be 24 bytes");
-static_assert(offsetof(LogTabEntry, inv_c) == 0,
-              "LogTabEntry::inv_c must be at offset 0");
-static_assert(offsetof(LogTabEntry, log_hi) == 8,
-              "LogTabEntry::log_hi must be at offset 8");
-static_assert(offsetof(LogTabEntry, log_lo) == 16,
-              "LogTabEntry::log_lo must be at offset 16");
-alignas(64) inline constexpr LogTabEntry kLogTab[128] = {
-#include <stanli/block_math_log_tables.inc>
-};
-
-// Shared log1p_scalar constants (also consumed by the veclift JIT).
-inline constexpr double kLog1pTinyMax = 0.0625;
-inline constexpr double kLog1pT2 = -0.5;
-inline constexpr double kLog1pT3 = 1.0 / 3.0;
-inline constexpr double kLog1pT4 = -0.25;
-inline constexpr double kLog1pT5 = 1.0 / 5.0;
-inline constexpr double kLog1pT6 = -1.0 / 6.0;
-inline constexpr double kLog1pT7 = 1.0 / 7.0;
-inline constexpr double kLog1pT8 = -1.0 / 8.0;
-inline constexpr double kLog1pT9 = 1.0 / 9.0;
-inline constexpr double kLog1pT10 = -1.0 / 10.0;
-inline constexpr double kLog1pT11 = 1.0 / 11.0;
-inline constexpr double kLog1pT12 = -1.0 / 12.0;
-inline constexpr double kLog1pT13 = 1.0 / 13.0;
-
-// Shared fdlibm split of ln 2 (kLn2Hi has 32 trailing zero bits) and
-// e_log.c / s_log1p.c minimax coefficients (shared by log_normal, log1p_unit).
-inline constexpr double kLn2Hi = 6.93147180369123816490e-01;
-inline constexpr double kLn2Lo = 1.90821492927058770002e-10;
-inline constexpr uint64_t kLogMagic = 0x00095f619980c433ULL;
-inline constexpr double kLog1pLp1 = 6.666666666666735130e-01;
-inline constexpr double kLog1pLp2 = 3.999999999940941908e-01;
-inline constexpr double kLog1pLp3 = 2.857142874366239149e-01;
-inline constexpr double kLog1pLp4 = 2.222219843214978396e-01;
-inline constexpr double kLog1pLp5 = 1.818357216161805012e-01;
-inline constexpr double kLog1pLp6 = 1.531383769920937332e-01;
-inline constexpr double kLog1pLp7 = 1.479819860511658591e-01;
+using veclift::math_tables::kLn2Hi;
+using veclift::math_tables::kLn2Lo;
+using veclift::math_tables::kLog1pLp1;
+using veclift::math_tables::kLog1pLp2;
+using veclift::math_tables::kLog1pLp3;
+using veclift::math_tables::kLog1pLp4;
+using veclift::math_tables::kLog1pLp5;
+using veclift::math_tables::kLog1pLp6;
+using veclift::math_tables::kLog1pLp7;
+using veclift::math_tables::kLog1pT10;
+using veclift::math_tables::kLog1pT11;
+using veclift::math_tables::kLog1pT12;
+using veclift::math_tables::kLog1pT13;
+using veclift::math_tables::kLog1pT2;
+using veclift::math_tables::kLog1pT3;
+using veclift::math_tables::kLog1pT4;
+using veclift::math_tables::kLog1pT5;
+using veclift::math_tables::kLog1pT6;
+using veclift::math_tables::kLog1pT7;
+using veclift::math_tables::kLog1pT8;
+using veclift::math_tables::kLog1pT9;
+using veclift::math_tables::kLog1pTinyMax;
+using veclift::math_tables::kLogMagic;
+using veclift::math_tables::kLogTab;
+using veclift::math_tables::LogTabEntry;
 
 // fdlibm e_log.c minimax polynomial for positive normal x (<= 1 ULP).
 STANLI_BLOCK_ALWAYS_INLINE double log_normal(double x) noexcept {
@@ -377,8 +343,8 @@ STANLI_BLOCK_ALWAYS_INLINE double log_normal(double x) noexcept {
   return dk * kLn2Hi - ((hfsq - (s * (hfsq + R) + dk * kLn2Lo)) - f);
 }
 
-inline constexpr double kLog1pUnitSqrt2 = 1.41421356237309514547e+00;
-inline constexpr double kLog1pUnitCorrScale = 0.6;
+using veclift::math_tables::kLog1pUnitCorrScale;
+using veclift::math_tables::kLog1pUnitSqrt2;
 
 // log1p(u) for u in [0, 1]. fdlibm's s_log1p.c minimax polynomial (<= 1 ULP):
 // 1 + u is reduced to m * 2^k with m in [sqrt(2)/2, sqrt(2)), k in {0, 1}.
@@ -403,9 +369,27 @@ STANLI_BLOCK_ALWAYS_INLINE double log1p_unit(double u) noexcept {
   return k * kLn2Hi - ((hfsq - (s * (hfsq + R) + (k * kLn2Lo + c))) - f);
 }
 
+// Shared log1p_scalar / log_scalar tiny-argument degree-13 Estrin Taylor
+// polynomial for |x| < kLog1pTinyMax (|x^14|/14 < 1e-18; preserves signed zero
+// and subnormals with or without FMA).
+STANLI_BLOCK_ALWAYS_INLINE double log1p_tiny(double x) noexcept {
+  const double x2 = x * x;
+  const double x4 = x2 * x2;
+  const double p23 = madd(x, kLog1pT3, kLog1pT2);
+  const double p45 = madd(x, kLog1pT5, kLog1pT4);
+  const double p67 = madd(x, kLog1pT7, kLog1pT6);
+  const double p89 = madd(x, kLog1pT9, kLog1pT8);
+  const double p1011 = madd(x, kLog1pT11, kLog1pT10);
+  const double p1213 = madd(x, kLog1pT13, kLog1pT12);
+  const double q25 = madd(x2, p45, p23);
+  const double q69 = madd(x2, p89, p67);
+  const double q1013 = madd(x2, p1213, p1011);
+  const double p = madd(x4, madd(x4, q1013, q69), q25);
+  return madd(x2, p, x);
+}
+
 // Division-free log1p(x) for finite x > -1 (<= 1 ULP):
-//   |x| < 1/16: Estrin degree-13 Taylor polynomial (|x^14|/14 < 1e-18;
-//               preserves signed zero and subnormals with or without FMA).
+//   |x| < 1/16: log1p_tiny (Estrin degree-13 Taylor polynomial).
 //   |x| >= 1/16: 128-entry kLogTab lookup with exact Sterbenz m - c_i
 //                (|r| <= 1/256) and degree-6 Taylor polynomial.
 // Falls back to std::log1p for x <= -1, +Inf, and NaN. Shared by StanLIR
@@ -413,21 +397,7 @@ STANLI_BLOCK_ALWAYS_INLINE double log1p_unit(double u) noexcept {
 STANLI_BLOCK_ALWAYS_INLINE double log1p_scalar(double x) noexcept {
   if (!(x > -1.0 && x < std::numeric_limits<double>::infinity()))
     return std::log1p(x);
-  if (std::fabs(x) < kLog1pTinyMax) {
-    const double x2 = x * x;
-    const double x4 = x2 * x2;
-    const double p23 = madd(x, kLog1pT3, kLog1pT2);
-    const double p45 = madd(x, kLog1pT5, kLog1pT4);
-    const double p67 = madd(x, kLog1pT7, kLog1pT6);
-    const double p89 = madd(x, kLog1pT9, kLog1pT8);
-    const double p1011 = madd(x, kLog1pT11, kLog1pT10);
-    const double p1213 = madd(x, kLog1pT13, kLog1pT12);
-    const double q25 = madd(x2, p45, p23);
-    const double q69 = madd(x2, p89, p67);
-    const double q1013 = madd(x2, p1213, p1011);
-    const double p = madd(x4, madd(x4, q1013, q69), q25);
-    return madd(x2, p, x);
-  }
+  if (std::fabs(x) < kLog1pTinyMax) return log1p_tiny(x);
   const double u = 1.0 + x;
   const double c = (x > 1.0) ? (1.0 - (u - x)) : (x - (u - 1.0));
   const uint64_t ix = double_bits(u);
@@ -448,6 +418,138 @@ STANLI_BLOCK_ALWAYS_INLINE double log1p_scalar(double x) noexcept {
   const double hi = dk * kLn2Hi + e.log_hi;
   const double lo = dk * kLn2Lo + e.log_lo + cu + r + p;
   return hi + lo;
+}
+
+// Division-free log(x) for positive normal finite x (<= 1 ULP):
+//   |x - 1| < 1/16: exact Sterbenz t = x - 1 and log1p_tiny(t) (preserves
+//                   log(1.0) == +0.0 and avoids cancellation near 1.0).
+//   otherwise: 128-entry kLogTab lookup with exact Sterbenz m - c_i
+//              (|r| <= 1/256) and degree-6 Taylor polynomial.
+// Falls back to std::log for NaN, <= 0, subnormals, and +Inf. Shared by
+// StanLIR scalar semantics and mirrored op-for-op by veclift JIT.
+STANLI_BLOCK_ALWAYS_INLINE double log_scalar(double x) noexcept {
+  if (!(x >= std::numeric_limits<double>::min() &&
+        x < std::numeric_limits<double>::infinity()))
+    return std::log(x);
+  const double t = x - 1.0;
+  if (std::fabs(t) < kLog1pTinyMax) return log1p_tiny(t);
+  const uint64_t ix = double_bits(x);
+  const int64_t k = static_cast<int64_t>((ix >> 52) & 0x7ff) - 1023;
+  const uint64_t mant = ix & 0x000fffffffffffffULL;
+  const uint64_t idx = (mant >> 45) & 127;
+  const double m = bits_double(mant | 0x3ff0000000000000ULL);
+  const double ci =
+      bits_double(0x3ff0000000000000ULL | (idx << 45) | (1ULL << 44));
+  const LogTabEntry& e = kLogTab[idx];
+  const double r = (m - ci) * e.inv_c;
+  const double r2 = r * r;
+  const double p = r2 * (madd(r, kLog1pT3, kLog1pT2) +
+                         r2 * (madd(r, kLog1pT5, kLog1pT4) + r2 * kLog1pT6));
+  const double dk = static_cast<double>(k);
+  const double hi = dk * kLn2Hi + e.log_hi;
+  const double lo = dk * kLn2Lo + e.log_lo + r + p;
+  return hi + lo;
+}
+
+using veclift::math_tables::kExpm1E10;
+using veclift::math_tables::kExpm1E11;
+using veclift::math_tables::kExpm1E6;
+using veclift::math_tables::kExpm1E7;
+using veclift::math_tables::kExpm1E8;
+using veclift::math_tables::kExpm1E9;
+using veclift::math_tables::kExpm1TinyMax;
+using veclift::math_tables::kExpm1ZeroMax;
+
+// expm1(x) for |x| <= kExpTabMaxAbs (<= 1 ULP):
+//   |x| < 2^-54: returns x (preserves +-0.0 and subnormals).
+//   |x| < 1/16: Estrin degree-11 Taylor polynomial (|x|^12/12! < 1e-23).
+//   |x| >= 1/16: reuses kExpTab[128] with madd(s, p, s - 1.0).
+// Falls back to std::expm1 for |x| > kExpTabMaxAbs, +-Inf, and NaN. Shared by
+// StanLIR scalar semantics and mirrored op-for-op by veclift JIT.
+STANLI_BLOCK_ALWAYS_INLINE double expm1_scalar(double x) noexcept {
+  const double ax = std::fabs(x);
+  if (!(ax <= kExpTabMaxAbs)) return std::expm1(x);
+  if (ax < kExpm1TinyMax) {
+    if (ax < kExpm1ZeroMax) return x;
+    const double x2 = x * x;
+    const double x4 = x2 * x2;
+    const double p23 = madd(x, kExpC3, kExpC2);
+    const double p45 = madd(x, kExpC5, kExpC4);
+    const double p67 = madd(x, kExpm1E7, kExpm1E6);
+    const double p89 = madd(x, kExpm1E9, kExpm1E8);
+    const double p1011 = madd(x, kExpm1E11, kExpm1E10);
+    const double q25 = madd(x2, p45, p23);
+    const double q69 = madd(x2, p89, p67);
+    const double p = madd(x4, madd(x4, p1011, q69), q25);
+    return madd(x2, p, x);
+  }
+  const double z = x * kExpInvLn2N + kRoundShift;
+  const double kd = z - kRoundShift;
+  const uint64_t ki = double_bits(z) - double_bits(kRoundShift);
+  const double r = (x - kd * kExpTabHi) - kd * kExpTabLo;
+  const ExpTabEntry& e = kExpTab[ki & 127];
+  const double s = bits_double(e.sbits + (ki << 45));
+  const double r2 = r * r;
+  const double p = e.tail + r + r2 * madd(r, kExpC3, kExpC2) +
+                   (r2 * r2) * madd(r, kExpC5, kExpC4);
+  return madd(s, p, s - 1.0);
+}
+
+// Exponents handled inline by pow_scalar and veclift JIT constant-exponent pow.
+inline constexpr bool is_fast_pow_exp(double y) noexcept {
+  return y == 0.0 || y == 1.0 || y == 2.0 || y == -1.0 || y == -2.0 ||
+         y == 3.0 || y == -3.0 || y == 4.0 || y == 0.5 || y == -0.5;
+}
+
+// Fast scalar pow(x, y) for common exact small integer and half-integer
+// exponents; falls back to std::pow outside that set or near overflow,
+// underflow, or negative bases for fractional exponents. Shared by StanLIR
+// scalar semantics and mirrored op-for-op by veclift JIT for constant y.
+STANLI_BLOCK_ALWAYS_INLINE double pow_scalar(double x, double y) noexcept {
+  if (std::fabs(y) <= 4.0) {
+    const double y2 = y + y;
+    const int k = static_cast<int>(y2);
+    if (static_cast<double>(k) == y2) {
+      switch (k) {
+        case 0:
+          return 1.0;
+        case 2:
+          return x;
+        case 4:
+          return x * x;
+        case -2:
+          return 1.0 / x;
+        case 6:
+          return (x * x) * x;
+        case 8: {
+          const double x2 = x * x;
+          return x2 * x2;
+        }
+        case -4: {
+          const double t = x * x;
+          if (t >= std::numeric_limits<double>::min() &&
+              t < std::numeric_limits<double>::infinity())
+            return 1.0 / t;
+          break;
+        }
+        case -6: {
+          const double t = (x * x) * x;
+          const double at = std::fabs(t);
+          if (at >= std::numeric_limits<double>::min() &&
+              at < std::numeric_limits<double>::infinity())
+            return 1.0 / t;
+          break;
+        }
+        case 1:
+          return x >= 0.0 ? std::sqrt(x + 0.0) : std::pow(x, y);
+        case -1:
+          return x >= 0.0 ? 1.0 / std::sqrt(x + 0.0) : std::pow(x, y);
+        default:
+          break;
+      }
+    }
+  }
+  return std::pow(x, y);
 }
 
 // ---------------------------------------------------------------------------
