@@ -19,6 +19,9 @@
 #include <limits>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <boost/math/special_functions/gamma.hpp>
+#endif
 
 namespace {
 
@@ -193,7 +196,14 @@ void check_lgamma() {
     const double u = uniform();
     double x = (i & 1) ? 20.0 * u : std::exp2(1080.0 * u - 1022.0);
     if (!(x >= kLgammaLaneMin && x < kLgammaLaneMax)) continue;
-    worst_libm = std::max(worst_libm, ulps(lgamma_lane(x), std::lgamma(x)));
+#ifdef _WIN32
+    // Windows UCRT std::lgamma loses ~19 bits near the roots x=1 and x=2;
+    // compare against Boost's lgamma so the sweep still checks real accuracy.
+    const double ref = boost::math::lgamma(x);
+#else
+    const double ref = std::lgamma(x);
+#endif
+    worst_libm = std::max(worst_libm, ulps(lgamma_lane(x), ref));
   }
   print_ulp_measure(kTest, "lgamma vs libm", (double)worst_libm, 5);
   expect_true("lgamma within 5 ulp of libm", worst_libm <= 5);
