@@ -2061,41 +2061,45 @@ void expect_walnuts_values_and_poll() {
 
   // Generated quantities model: write_array runs before callback with
   // (seed, chain_id) stream.
-  const std::string gq_stan = R"(
-    parameters { real mu; }
-    model { mu ~ normal(0, 1); }
-    generated quantities { real y_rep = normal_rng(mu, 1); }
-  )";
-  char cerr[8192]{};
-  auto* gq_model = stanli_model_new_from_stan_with_opts(
-      gq_stan.c_str(), "{}", nullptr, cerr, sizeof cerr);
-  if (gq_model != nullptr) {
-    const int64_t gn = stanli_n_unconstrained(gq_model);
-    const int64_t gwidth = stanli_n_output_columns(gq_model);
-    expect_true("walnuts gq model uses write_array",
-                stanli_wa_n_columns(gq_model) > 0);
-    std::vector<double> gdraws((size_t)(10 * gn));
-    std::vector<double> gexp((size_t)(10 * gwidth));
-    expect_true("walnuts gq baseline",
-                stanli_sample_walnuts_stats_init(
-                    gq_model, 17, 2, 20, 10, 0, 2, nullptr, gdraws.data(),
-                    nullptr, nullptr, nullptr, cerr, sizeof cerr) == 0);
-    stanli_wa_seed_chain(gq_model, 17, 2);
-    for (int s = 0; s < 10; ++s)
-      expect_true("walnuts gq wa_row " + std::to_string(s),
-                  stanli_wa_row(gq_model, gdraws.data() + s * gn,
-                                gexp.data() + s * gwidth) == 0);
-    std::vector<double> gvals((size_t)(10 * gwidth),
-                              std::numeric_limits<double>::quiet_NaN());
-    CbState gcb{gvals.data(), gexp.data(), gwidth};
-    expect_true("walnuts gq values_with_poll",
-                stanli_sample_walnuts_values_with_poll(
-                    gq_model, 17, 2, 20, 10, 0, 2, nullptr, nullptr, nullptr,
-                    gvals.data(), cb, &gcb, nullptr, nullptr, nullptr, cerr,
-                    sizeof cerr) == 0);
-    expect_true("walnuts gq values match write_array before callback",
-                gcb.samp_seen == 10 && gcb.all_match && gvals == gexp);
-    stanli_model_free(gq_model);
+  if (stanli_has_embedded_stanc()) {
+    const std::string gq_stan = R"(
+      parameters { real mu; }
+      model { mu ~ normal(0, 1); }
+      generated quantities { real y_rep = normal_rng(mu, 1); }
+    )";
+    char cerr[8192]{};
+    auto* gq_model = stanli_model_new_from_stan_with_opts(
+        gq_stan.c_str(), "{}", nullptr, cerr, sizeof cerr);
+    expect_true(std::string("walnuts gq model compiled: ") + cerr,
+                gq_model != nullptr);
+    if (gq_model != nullptr) {
+      const int64_t gn = stanli_n_unconstrained(gq_model);
+      const int64_t gwidth = stanli_n_output_columns(gq_model);
+      expect_true("walnuts gq model uses write_array",
+                  stanli_wa_n_columns(gq_model) > 0);
+      std::vector<double> gdraws((size_t)(10 * gn));
+      std::vector<double> gexp((size_t)(10 * gwidth));
+      expect_true("walnuts gq baseline",
+                  stanli_sample_walnuts_stats_init(
+                      gq_model, 17, 2, 20, 10, 0, 2, nullptr, gdraws.data(),
+                      nullptr, nullptr, nullptr, cerr, sizeof cerr) == 0);
+      stanli_wa_seed_chain(gq_model, 17, 2);
+      for (int s = 0; s < 10; ++s)
+        expect_true("walnuts gq wa_row " + std::to_string(s),
+                    stanli_wa_row(gq_model, gdraws.data() + s * gn,
+                                  gexp.data() + s * gwidth) == 0);
+      std::vector<double> gvals((size_t)(10 * gwidth),
+                                std::numeric_limits<double>::quiet_NaN());
+      CbState gcb{gvals.data(), gexp.data(), gwidth};
+      expect_true("walnuts gq values_with_poll",
+                  stanli_sample_walnuts_values_with_poll(
+                      gq_model, 17, 2, 20, 10, 0, 2, nullptr, nullptr, nullptr,
+                      gvals.data(), cb, &gcb, nullptr, nullptr, nullptr, cerr,
+                      sizeof cerr) == 0);
+      expect_true("walnuts gq values match write_array before callback",
+                  gcb.samp_seen == 10 && gcb.all_match && gvals == gexp);
+      stanli_model_free(gq_model);
+    }
   }
 }
 
