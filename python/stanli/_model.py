@@ -1,0 +1,1792 @@
+"""Model lifecycle, fork safety, native call guards, and inference services."""
+from collections.abc import Mapping
+import contextlib
+import ctypes
+import functools
+import inspect
+import math
+import numbers
+import os
+import pathlib
+import threading
+import time
+import warnings
+import weakref
+
+import numpy as np
+
+from . import _abi
+from ._compile import (
+    _call_bridgestan_data,
+    _compile_stan,
+    _read_stan_source,
+    _source_label,
+    _warn_compiler_messages,
+)
+from ._fit import Fit, OptimizeResult, _continued_fit
+from ._output import (
+    _NativeRun,
+    _data_to_json,
+    _flush_messages,
+    _native_output,
+    _print_sample_progress,
+    _print_sample_reports,
+    _sampling_warnings,
+)
+from ._runtime import (
+    _ADVI_FULLRANK,
+    _ADVI_MEANFIELD,
+    _CONSTRAINED_COLUMNS,
+    _EVAL_FAILURE,
+    _FixedParamOpts,
+    _LAPLACE_WHITENING_ADVICE,
+    _LaplaceOpts,
+    _METRICS,
+    _MetricOpts,
+    _ModelOpts,
+    _N_SAMPLER_COLS,
+    _OUTPUT_COLUMNS,
+    _OptimizeOpts,
+    _PARALLEL_WRITE_ARRAY,
+    _PathfinderOpts,
+    _SampleOpts,
+    _SampleProgressCallback,
+    _SampleReport,
+    _VariationalOpts,
+    _as_aligned_f64,
+    _bool_arg,
+    _bounded_c_int,
+    _dptr,
+    _experimental,
+    _int_arg,
+    _lib,
+    _real_arg,
+    _resolve_seed,
+    _warn_caller,
+    runtime_path,
+)
+from ._variables import _variable_columns, _variables_from_shapes
+
+_PATHFINDER_INIT_DEFAULTS = {
+    "num_iterations": 1000,
+    "num_elbo_draws": 25,
+    "history_size": 5,
+    "init_radius": 2.0,
+}
+
+
+def _pathfinder_init_options(value):
+    """Validate the small, deliberately separate Pathfinder-init surface."""
+    if not isinstance(value, Mapping):
+        raise TypeError("pathfinder_init must be a mapping of options")
+    unknown = set(value) - set(_PATHFINDER_INIT_DEFAULTS)
+    if unknown:
+        raise ValueError(
+            "unknown pathfinder_init option" + ("s" if len(unknown) > 1 else "")
+            + ": " + ", ".join(sorted(map(str, unknown))))
+    out = dict(_PATHFINDER_INIT_DEFAULTS)
+    out.update(value)
+    for name in ("num_iterations", "num_elbo_draws", "history_size"):
+        out[name] = _bounded_c_int(f"pathfinder_init {name}", out[name],
+                                   minimum=1)
+    radius = out["init_radius"]
+    if isinstance(radius, (bool, np.bool_)):
+        raise TypeError("pathfinder_init init_radius must be nonnegative")
+    try:
+        radius = float(radius)
+    except (TypeError, ValueError):
+        raise TypeError(
+            "pathfinder_init init_radius must be nonnegative") from None
+    if not math.isfinite(radius) or radius < 0:
+        raise ValueError(
+            "pathfinder_init init_radius must be finite and nonnegative")
+    out["init_radius"] = radius
+    return out
+
+
+def _reject_named_start(name, value):
+    rows = value if isinstance(value, (list, tuple)) else [value]
+    if any(isinstance(v, (Mapping, str)) for v in rows):
+        raise TypeError(
+            f"{name} must be the start as a vector on the unconstrained "
+            f"scale (or one row per chain), not named values. To start from "
+            f"named constrained values, convert them first: "
+            f"{name}=model.unconstrain({{'theta': ...}})")
+
+
+def _check_step_size(step_size):
+    if step_size is None:
+        return 1.0
+    ok = (isinstance(step_size, numbers.Real)
+          and not isinstance(step_size, (bool, np.bool_)))
+    if not ok or not math.isfinite(step_size) or step_size <= 0:
+        raise ValueError(
+            f"step_size must be a single positive finite number, "
+            f"got {step_size!r}")
+    return float(step_size)
+
+
+def _inv_metric_buffer(inv_metric, metric, chains, n):
+    if metric == "unit_e":
+        raise ValueError("inv_metric cannot be used with metric='unit_e'")
+    one = (n,) if metric == "diag_e" else (n, n)
+    try:
+        arr = np.asarray(inv_metric)
+        if arr.dtype == object:
+            raise TypeError
+        arr = arr.astype(np.float64)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"inv_metric for {metric} must be numeric with shape {one} or "
+            f"{(chains,) + one}") from None
+    if arr.shape == one:
+        arr = np.broadcast_to(arr, (chains,) + one)
+    elif arr.shape != (chains,) + one:
+        raise ValueError(
+            f"inv_metric for {metric} must have shape {one} or "
+            f"{(chains,) + one}, got {arr.shape}")
+    return np.ascontiguousarray(arr)
+
+
+# Parameters allowed alongside sample(continue_from=); every other parameter
+# comes from the fit and is derived into _CONTINUE_FIXED from Model.sample.
+_CONTINUE_ALLOWED = frozenset({
+    "self", "samples", "refresh", "show_messages",
+    "parallel_chains", "threads_per_chain", "continue_from",
+})
+
+
+# Model.sample settings that only NUTS reads; fixed_param=True takes them
+# only at their defaults (derived into _SAMPLE_DEFAULTS from Model.sample).
+_NUTS_ONLY = ("warmup", "delta", "max_depth", "metric", "inv_metric",
+              "step_size", "adapt_engaged", "adapt_metric", "save_warmup")
+
+
+def _non_default(value, default):
+    """Whether a keyword argument was given a value other than its default.
+
+    A None default compares by identity, so an array value never reaches
+    an elementwise ==.
+    """
+    if default is None:
+        return value is not None
+    return value is not default and value != default
+
+
+def _continue_settings(fit, given):
+    if not isinstance(fit, Fit):
+        raise TypeError(
+            f"continue_from must be a Fit from Model.sample(), got "
+            f"{type(fit).__name__}")
+    passed = [name for name, default in _CONTINUE_FIXED.items()
+              if _non_default(given[name], default)]
+    if passed:
+        raise ValueError(
+            "continue_from continues the fit's chains with the fit's "
+            "settings, so only samples, refresh, show_messages, "
+            "parallel_chains and threads_per_chain can be given; got " + ", ".join(passed))
+    records = getattr(fit, "_resume", None)
+    if not records or len(records) != fit.n_chains:
+        raise ValueError(
+            "this fit has no resume record to continue from: continue_from "
+            "needs a NUTS fit from Model.sample(), and fits made by earlier "
+            "stanli versions carry none")
+    return records
+
+
+class _ModelLock:
+    """A Model's reentrant lock, which counts how deeply it is held.
+
+    Only the thread that holds the lock changes the count, so after a fork
+    the child can tell that some thread, possibly the one that forked, was
+    inside a call on the model. The lock alone cannot show that, because
+    the forking thread still owns it in the child and can take it again.
+    """
+
+    __slots__ = ("_rlock", "depth")
+
+    def __init__(self):
+        self._rlock = threading.RLock()
+        self.depth = 0
+
+    def __enter__(self):
+        self._rlock.acquire()
+        self.depth += 1
+        return self
+
+    def __exit__(self, *_exc):
+        self.depth -= 1
+        self._rlock.release()
+        return False
+
+
+# Every live Model, so that the child of a fork can reset their locks. A
+# fork copies only the thread that called it, so a lock that another thread
+# held stays held forever in the child, and the native state that the
+# thread was changing may be half changed. A WeakSet needs its members to be
+# hashable and weakly referenceable, so Model must keep the default
+# __hash__ (no __eq__ without one) and must not use __slots__ without
+# __weakref__.
+_MODELS = weakref.WeakSet()
+_MODELS_LOCK = threading.RLock()
+# The process whose Models are known to be reset. The after_in_child hook
+# below resets them right after a fork. Some code runs in the child before
+# that hook, such as an after_in_child hook that was registered before this
+# module was imported, and a fork made directly from C runs no hooks at all.
+# The package then sees a pid that differs from this one and resets the
+# Models before it uses any of them.
+_LAST_PID = os.getpid()
+# One lock per process for that reset. Any lock that existed before the
+# fork may be held by a thread that the child does not have, so the child
+# makes a new one under its own pid.
+_RESET_LOCKS = {}
+
+_FORK_ERROR = ("this stanli Model was in use when the process forked, so "
+               "its native state may be inconsistent in the child process; "
+               "build a new Model in the child")
+
+
+def _reset_after_fork():
+    """Reset every Model once in a process that a fork created."""
+    global _LAST_PID, _MODELS_LOCK
+    pid = os.getpid()
+    if pid == _LAST_PID:
+        return
+    with _RESET_LOCKS.setdefault(pid, threading.RLock()):
+        if pid == _LAST_PID:
+            return
+        # A new lock, never the old one: the old one may be held by a
+        # thread that the child does not have.
+        _MODELS_LOCK = threading.RLock()
+        # _after_fork_in_child catches its own errors, so one Model cannot
+        # stop the others from being reset. CPython would only report an
+        # exception from a fork hook as ignored and run the next hook.
+        for model in list(_MODELS):
+            model._after_fork_in_child()
+        _LAST_PID = pid
+        for old in [key for key in _RESET_LOCKS if key != pid]:
+            _RESET_LOCKS.pop(old, None)
+
+
+def _register_model(model):
+    # Reset first, so that a Model built in the child of a fork does not
+    # hide the fork from the Models that were inherited.
+    _reset_after_fork()
+    model._lock = _ModelLock()
+    model._in_native_call = False
+    with _MODELS_LOCK:
+        _MODELS.add(model)
+
+
+def _before_fork():
+    # Only the registry lock: taking a Model's lock here would make fork()
+    # wait for any run that another thread has in progress. A process that
+    # is itself an unreset child resets first, so that it never waits for
+    # a registry lock that a lost thread holds.
+    _reset_after_fork()
+    _MODELS_LOCK.acquire()
+
+
+def _after_fork_in_parent():
+    _MODELS_LOCK.release()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(before=_before_fork,
+                        after_in_parent=_after_fork_in_parent,
+                        after_in_child=_reset_after_fork)
+
+
+def _check_not_forked(model):
+    # The pid test is inline because every native call runs this check.
+    if os.getpid() != _LAST_PID:
+        _reset_after_fork()
+    if model._fork_error is not None:
+        raise RuntimeError(model._fork_error)
+
+
+_REENTERED = "Model cannot be re-entered while a native call is active"
+
+
+def _check_usable(model):
+    # Run with the Model's lock held. The pid was checked before taking it;
+    # a fork while this thread waited for the lock marks the Model in the
+    # child.
+    if model._fork_error is not None:
+        raise RuntimeError(model._fork_error)
+    if getattr(model, "_in_native_call", False):
+        raise RuntimeError(_REENTERED)
+
+
+def _one_call_at_a_time(method):
+    """Hold the Model's lock for the call, as Model._session does.
+
+    The C API allows one evaluating call per handle at a time, and a run
+    can rebuild the model and free the old handle. This is the same
+    protocol as Model._session, written out because log_prob_grad pays for
+    it on every gradient.
+    """
+    @functools.wraps(method)
+    def call(self, *args, **kwargs):
+        _check_not_forked(self)
+        with self._lock:
+            _check_usable(self)
+            return method(self, *args, **kwargs)
+    return call
+
+
+class _NativeCallGuard:
+    """Marks a Model as inside a native call; raises on a nested call.
+
+    A plain class rather than a generator context manager, because
+    log_prob_grad enters one on every gradient.
+    """
+
+    __slots__ = ("model",)
+
+    def __init__(self, model):
+        self.model = model
+
+    def __enter__(self):
+        model = self.model
+        if model._in_native_call:
+            raise RuntimeError(_REENTERED)
+        # __exit__ runs only once __enter__ returns, so set the flag inside
+        # try: so an interrupt on any line before return clears it cleanly.
+        try:
+            model._in_native_call = True
+            return self
+        except BaseException:
+            model._in_native_call = False
+            raise
+
+    def __exit__(self, *_exc):
+        self.model._in_native_call = False
+        return False
+
+
+def _threads_per_chain(value):
+    """``"auto"`` or a positive int: the public form of a thread count.
+
+    0 means auto, as STANLI_THREADS_PER_CHAIN_AUTO does in C.
+    """
+    if isinstance(value, str):
+        if value == "auto":
+            return "auto"
+        raise ValueError(
+            f"threads_per_chain must be 'auto' or a positive integer, "
+            f"got {value!r}")
+    count = _bounded_c_int("threads_per_chain", value, minimum=0)
+    return "auto" if count == 0 else count
+
+
+def _native_threads_per_chain(value):
+    """The C ABI's int for a value from _threads_per_chain."""
+    return 0 if value == "auto" else value
+
+
+class Model:
+    """A compiled (model, data) pair.
+
+    ``mir`` is portable MIR from ``stan_to_mir`` or stanli-compile, in place
+    of ``stan_file`` or ``stan_code``. Other text, such as stock stanc's
+    ``--debug-optimized-mir`` output, is refused.
+
+    ``seed`` is the model-construction seed: RNG calls in transformed data
+    draw from it once, here, the way CmdStan's generated constructor does,
+    so the same seed reproduces the same transformed data. ``sample`` and
+    ``optimize`` forward their own seed here when transformed data drew
+    from it, rebuilding the model for that run, so one seed governs a whole
+    run as it does in CmdStan. The rebuild replaces this object's model:
+    afterwards ``log_prob_grad``, ``n_unconstrained`` and
+    ``constrained_names`` all describe the model as built under the run
+    seed.
+
+    ``threads_per_chain`` is the number of threads each chain can use for
+    eligible ``reduce_sum`` calls. The model is compiled for this count, and
+    sampling, optimization and direct gradient calls all use it. To use
+    another count, build a new Model. Small or unsupported ``reduce_sum``
+    calls stay serial. ``reduce_sum_count`` is the number that run in
+    parallel, and ``reduce_sum_fallbacks`` gives the reasons that lowering
+    refused others. A different count
+    splits the sum differently, which can change floating-point rounding and
+    so the NUTS draws.
+
+    ``threads_per_chain="auto"`` (or 0) builds the model as for 1, then lets
+    ``sample`` give each chain spare cores for the model's long outlined
+    loops, as C's ``STANLI_THREADS_PER_CHAIN_AUTO`` and ``stanli_run`` do by
+    default. A chain gets them only when the build has threads, the model
+    has such a loop, ``STAN_NUM_THREADS`` is not set, and the chains running
+    at once in the process are fewer than the performance cores. A loop
+    uses them only after timing its first runs at 200 microseconds or more.
+    The draws are the same bits as with 1. The default, 1, keeps every
+    chain on one thread, which suits several processes sharing a machine.
+    ``model.threads_per_chain`` and ``fit.threads_per_chain`` then read
+    ``"auto"``. See docs/native-reduce-sum.md.
+
+    ``include_paths`` accepts a directory or an iterable of directories for
+    Stan ``#include`` files. These are searched in order, then the directory
+    containing ``stan_file`` (or the current directory for ``stan_code``).
+    Nested includes use the same search path. Included source is compiled
+    once and retained for later sampling, even if its files change or move.
+
+    ``parallel_blas=True`` lets this model's large dense operations, which a
+    macOS build on Apple silicon runs through Apple's Accelerate on macOS 15
+    or later, use Accelerate's own threads while the chains that run in
+    parallel leave cores free. With it on, results can differ from those
+    with it off by rounding: in our tests the threaded matrix products,
+    symmetric products, Cholesky factorization and inverse from a Cholesky
+    factor did. Whether a call uses threads depends on how many chains run in
+    parallel, so results can also change with that number. The default runs
+    each such operation on one thread, with the same result in every run.
+    Elsewhere it does nothing.
+
+    ``allow_interpreter=False`` makes construction raise, naming the parts,
+    when parts of the model have no compiled path and would run through the
+    much slower MIR interpreter.
+
+    ``close()`` frees the native model at once rather than when the Model
+    is garbage collected, and ``with Model(...) as m:`` closes it at the
+    end of the block. A closed Model's native calls raise ``RuntimeError``.
+
+    If the process forks while a thread is in a call on a Model, such as
+    ``sample``, the child process inherits that Model marked unusable:
+    native calls on it in the child raise ``RuntimeError``, ``close`` does
+    nothing, and the child never frees its native model. Build a new Model
+    in the child. A child that forks from inside a callback of a run, such
+    as progress output during ``sample``, cannot return into that run, so
+    it must leave with ``os._exit()`` or replace itself with ``exec()``.
+    The child does not mark a Model that no thread was using at the fork.
+    On Linux such a Model keeps working in the child. Other platforms do
+    not promise that native code works in the child of a fork (macOS
+    system libraries, for example, do not), so there build Models only
+    after ``exec()``, such as with the "spawn" start method of
+    ``multiprocessing``.
+
+    The child resets only this package's own locks: each Model's lock and
+    the module's registry of Models. The native runtime also has locks
+    that the whole process shares, such as the one that lets only one
+    thread at a time compile Stan source and the one around native
+    diagnostic output, and a fork does not reset them. If another thread
+    held one of them at the fork, a call in the child that needs the same
+    lock can wait forever.
+    """
+
+    # Set in the child of a fork that happened during a call on this Model.
+    _fork_error = None
+
+    def __init__(self, stan_file=None, data=None, stan_code=None, mir=None,
+                 seed=None, threads_per_chain=1, include_paths=None,
+                 allow_interpreter=True,
+                 parallel_blas=False, _parallel_write_array="auto"):
+        _register_model(self)
+        threads_per_chain = _threads_per_chain(threads_per_chain)
+        if _parallel_write_array not in _PARALLEL_WRITE_ARRAY:
+            raise ValueError("_parallel_write_array must be one of "
+                             + ", ".join(_PARALLEL_WRITE_ARRAY))
+        self._parallel_write_array = _PARALLEL_WRITE_ARRAY[_parallel_write_array]
+        seed = _resolve_seed(seed)
+        if not isinstance(allow_interpreter, bool):
+            raise TypeError("allow_interpreter must be True or False")
+        self._allow_interpreter = allow_interpreter
+        if not isinstance(parallel_blas, bool):
+            raise TypeError("parallel_blas must be True or False")
+        self._parallel_blas = parallel_blas
+        self._label = None
+        compiler_messages = []
+        if mir is None:
+            self._label = _source_label(stan_file, stan_code)
+            stan_code, paths = _read_stan_source(stan_file, stan_code, include_paths)
+            mir, compiler_messages = _compile_stan(
+                stan_code, paths, self._label, model_only=True,
+                emit_warnings=False)
+        self._source = (mir, _data_to_json(data))
+        self._whitening = None
+        self._m = None
+        self._err_buf = ctypes.create_string_buffer(4096)
+        self._lp_buf = ctypes.c_double()
+        # Held so that a fork during construction leaves this Model unusable
+        # in the child rather than half built.
+        with self._lock:
+            self._adopt(self._construct(seed, threads_per_chain), seed,
+                        threads_per_chain)
+            # Read under the lock, so that no other thread can close the
+            # Model between reading the handle and using it.
+            note = _lib.stanli_warnings(self._handle)
+        # Compiler warnings wait for construction, so that a construction
+        # error is not hidden when warnings are turned into errors.
+        _warn_compiler_messages(compiler_messages)
+        if note:
+            warnings.warn(note.decode(), RuntimeWarning, stacklevel=2)
+
+    def _native_call(self):
+        return _NativeCallGuard(self)
+
+    @contextlib.contextmanager
+    def _session(self):
+        """Hold this Model for a sequence of calls, as a decorated method
+        does: the fork check comes before the lock, because after a fork
+        the old lock may be held by a thread the child does not have."""
+        _check_not_forked(self)
+        with self._lock:
+            _check_usable(self)
+            yield
+
+    def _run_native(self, call, *, show_messages=True, verbose=False):
+        """call(handle, run) inside a session, marked as a native call.
+
+        The way to make an evaluating C call on this Model's handle. While
+        it runs, a callback that reaches Python (sys.stdout, progress,
+        logging) cannot close the Model or call into it again: both raise
+        RuntimeError. ``run`` is the call's _NativeRun. Stan's warning
+        notes become a warning when the call returns 0.
+        """
+        with self._session(), self._native_call():
+            with _NativeRun(show_messages, verbose) as run:
+                rc = call(self._handle, run)
+        if rc == 0 and run.notes and show_messages:
+            _warn_caller("\n".join(run.notes))
+        return rc
+
+    def _prepare_inits(self, inits, chains=None, name="init"):
+        """(buffer, pointer) for unconstrained starting values.
+
+        ``inits`` is one vector, or with ``chains`` one vector per chain or
+        one shared by all. The pointer borrows the buffer, so keep the
+        buffer until the native call returns. Both are None without inits;
+        the pointer is None for a model with no unconstrained parameters.
+        """
+        if inits is None:
+            return None, None
+        n = self.n_unconstrained
+        arr = _as_aligned_f64(inits)
+        if chains is None:
+            if arr.shape != (n,):
+                raise ValueError(
+                    f"{name} must be ({n},) on the unconstrained scale, "
+                    f"got {arr.shape}")
+        else:
+            if arr.ndim == 1:
+                arr = _as_aligned_f64(np.tile(arr, (chains, 1)))
+            if arr.shape != (chains, n):
+                raise ValueError(
+                    f"{name} must be ({chains}, {n}) or ({n},) on the "
+                    f"unconstrained scale, got {arr.shape}")
+        return arr, (_dptr(arr) if n > 0 else None)
+
+    def _adopt(self, m, seed, threads_per_chain):
+        if getattr(self, "_in_native_call", False):
+            raise RuntimeError(_REENTERED)
+        # If the process forked while m was being built, m may be half
+        # built, and the child neither keeps nor frees it.
+        _check_not_forked(self)
+        # Everything this object caches about its model is derived from the
+        # handle, so a rebuild under another seed must refresh all of it:
+        # transformed data can size a parameter (`int k = poisson_rng(3);`
+        # then `vector[k] mu;`), which changes the free vector length and
+        # the column names along with the draws. The output columns are read
+        # from the handle on first use. Clear them before the handle
+        # changes, so that an interrupt while the metadata below is read
+        # cannot leave columns from the old handle cached for the new one.
+        self._output_columns = None
+        if self._m:
+            _lib.stanli_model_free(self._m)
+        self._m, self._seed = m, seed
+        self._threads_per_chain = threads_per_chain
+        self.n_unconstrained = _lib.stanli_n_unconstrained(m)
+        self.constrained_names = _variable_columns(
+            self._column_shapes(_CONSTRAINED_COLUMNS))
+
+    def _construct(self, seed, threads_per_chain, *, show_messages=True):
+        mir, data_json = self._source
+        err = ctypes.create_string_buffer(8192)
+        opts = _ModelOpts()
+        _lib.stanli_model_opts_init(ctypes.byref(opts))
+        opts.seed = seed
+        opts.threads_per_chain = _native_threads_per_chain(threads_per_chain)
+        opts.allow_interpreter = int(self._allow_interpreter)
+        opts.parallel_write_array = self._parallel_write_array
+        opts.parallel_blas = int(self._parallel_blas)
+        m = None
+        try:
+            with self._native_call(), _native_output(show_messages):
+                m = _lib.stanli_model_new_with_opts(
+                    mir.encode(), data_json.encode(), ctypes.byref(opts),
+                    err, len(err))
+        except BaseException:
+            # In the child of a fork made during the build, m may be half
+            # built, so the child leaks it rather than free it.
+            _reset_after_fork()
+            if m and self._fork_error is None:
+                _lib.stanli_model_free(m)
+            raise
+        if not m:
+            raise RuntimeError(err.value.decode())
+        if self._whitening is not None:
+            # A sys.stdout that forks while the build flushes its messages
+            # brings this thread into the child, so check before more
+            # native work. The child leaks m rather than free it.
+            _check_not_forked(self)
+            try:
+                whitened = self._apply_whitening(m)
+            finally:
+                _reset_after_fork()
+                if self._fork_error is None:
+                    _lib.stanli_model_free(m)
+            m = whitened
+        return m
+
+    def _apply_whitening(self, inner):
+        q_hat, perm, col_ptr, row_idx, values, lowrank = self._whitening
+        err = ctypes.create_string_buffer(4096)
+        if lowrank is None:
+            c = b = w = None
+            k = 0
+        else:
+            c, b, w = lowrank
+            k = b.shape[1]
+            c, b, w = (_dptr(c), _dptr(b), _dptr(w))
+        m = _lib.stanli_model_whiten_lowrank(
+            inner,
+            q_hat.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            q_hat.size,
+            perm.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            col_ptr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            row_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            values.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            values.size, k, c, b, w, err, len(err))
+        if not m:
+            raise ValueError(err.value.decode())
+        return m
+
+    @_one_call_at_a_time
+    def bridgestan_data(self, name=None):
+        """The data argument that makes the runtime serve this model to BridgeStan.
+
+        Like the module-level ``bridgestan_data``, for the program and data
+        this model was built from. On a model returned by ``whiten`` the
+        manifest also carries the whitening (``q_hat``, the permutation, L
+        and any low-rank factors, as exact little-endian bytes), so a
+        BridgeStan client sees the same free vector z and the same log
+        density, gradient and constrain/unconstrain maps as this object.
+        Unconstrained parameter names are ``z.1``, ``z.2``, ... for a
+        whitened model.
+        """
+        mir, data_json = self._source
+        if name is None:
+            name = (pathlib.Path(self._label).stem if self._label
+                    else "stanli_model")
+        return _call_bridgestan_data(
+            self._handle, data_json, mir, name,
+            is_whitened=self._whitening is not None)
+
+    def bridgestan_model(self, name=None, **kw):
+        """A ``bridgestan.StanModel`` over ``bridgestan_data(name)``."""
+        import bridgestan
+
+        kw.setdefault("warn", False)
+        return bridgestan.StanModel(runtime_path(), self.bridgestan_data(name),
+                                    **kw)
+
+    @_one_call_at_a_time
+    def whiten(self, q_hat, perm, L, lowrank=None):
+        """EXPERIMENTAL. A new Model over whitened coordinates z.
+
+        With q this model's unconstrained vector, the new model's free
+        vector z satisfies ``q = q_hat + P.T @ inv(L.T) @ z`` where
+        ``(P v)[i] = v[perm[i]]`` and ``L`` is a lower triangular Cholesky
+        factor with ``P Q P.T = L L.T``; Q is typically the negative Hessian
+        of the log density at ``q_hat``, so z is close to standard normal.
+        The log density is this model's at q(z) with the constant
+        ``log|det L|`` dropped. Every algorithm (sample, optimize, pathfinder,
+        laplace, log_prob_grad, log_prob_hessian) runs on z unchanged, and
+        sampler settings such as ``metric="unit_e"`` apply to z.
+
+        Columns, constrained names and output rows are this model's own, at
+        q(z). ``unconstrain`` returns z for given constrained values.
+        Unconstrained inits, modes and Hessians passed in or read back are in
+        z. The result does not depend on this model afterwards.
+
+        ``L`` is a scipy.sparse matrix (any format; converted to CSC) or a
+        ``(indptr, indices, data)`` tuple of CSC arrays. It must be lower
+        triangular with a nonzero diagonal. scipy is not imported by this
+        package; pass the tuple form to avoid needing it.
+
+        ``lowrank=(c, B, W)`` inserts the factor ``C = diag(c) +
+        tril(W B.T, -1)`` (``B`` and ``W`` are n by k): ``q = q_hat + P.T @
+        inv(L.T) @ inv(C.T) @ z``. With ``L`` unit lower triangular and ``C
+        C.T = D + W W.T`` the whitened precision is ``P.T L (D + W W.T) L.T
+        P``. The per-gradient cost is O(nnz(L) + n k).
+        """
+        _experimental("Laplace whitening", _LAPLACE_WHITENING_ADVICE)
+        n = self.n_unconstrained
+        q_hat = np.ascontiguousarray(q_hat, dtype=np.float64)
+        if q_hat.shape != (n,):
+            raise ValueError(f"q_hat has shape {q_hat.shape}, the model has "
+                             f"{n} unconstrained parameters")
+        perm = np.ascontiguousarray(perm, dtype=np.int64)
+        if perm.shape != (n,):
+            raise ValueError(f"perm has shape {perm.shape}, expected ({n},)")
+        if hasattr(L, "tocsc"):
+            if tuple(L.shape) != (n, n):
+                raise ValueError(f"L has shape {tuple(L.shape)}, expected "
+                                 f"({n}, {n})")
+            L = L.tocsc().copy()
+            L.sum_duplicates()
+            L.sort_indices()
+            parts = (L.indptr, L.indices, L.data)
+        else:
+            parts = tuple(L)
+            if len(parts) != 3:
+                raise ValueError("L must be a scipy.sparse matrix or an "
+                                 "(indptr, indices, data) tuple")
+        col_ptr = np.ascontiguousarray(parts[0], dtype=np.int64)
+        row_idx = np.ascontiguousarray(parts[1], dtype=np.int64)
+        values = np.ascontiguousarray(parts[2], dtype=np.float64)
+        if col_ptr.shape != (n + 1,) or row_idx.shape != values.shape:
+            raise ValueError(f"L is not an {n} by {n} CSC matrix")
+        if lowrank is not None:
+            c, B, W = (np.ascontiguousarray(a, dtype=np.float64)
+                       for a in lowrank)
+            if (c.shape != (n,) or B.ndim != 2 or B.shape[0] != n
+                    or B.shape != W.shape or B.shape[1] < 1):
+                raise ValueError(f"lowrank must be (c, B, W) with c of "
+                                 f"shape ({n},) and B, W of shape ({n}, k)")
+            lowrank = (c.copy(), B.copy(), W.copy())
+        out = Model.__new__(Model)
+        _register_model(out)
+        out._allow_interpreter = self._allow_interpreter
+        out._parallel_write_array = self._parallel_write_array
+        out._parallel_blas = self._parallel_blas
+        out._label = self._label
+        out._source = self._source
+        out._whitening = (q_hat.copy(), perm.copy(), col_ptr.copy(),
+                          row_idx.copy(), values.copy(), lowrank)
+        out._m = None
+        out._err_buf = ctypes.create_string_buffer(4096)
+        out._lp_buf = ctypes.c_double()
+        # Held, as in __init__, so that a fork during the build leaves the
+        # new Model unusable in the child rather than half built.
+        with out._lock:
+            # The callback records the new handle as soon as it exists, so
+            # that an error raised when the call ends (Ctrl-C, a callback
+            # error, a failed flush) or by _adopt cannot leak it.
+            built = []
+
+            def build(m, _run):
+                built.append(out._apply_whitening(m))
+                return built[0]
+
+            try:
+                self._run_native(build)
+                out._adopt(built[0], self._seed, self._threads_per_chain)
+            except BaseException:
+                # In the child of a fork made during the build, the handle
+                # may be half built, so the child leaks it rather than free
+                # it.
+                _reset_after_fork()
+                if (built and out._m is not built[0]
+                        and out._fork_error is None
+                        and self._fork_error is None):
+                    _lib.stanli_model_free(built[0])
+                raise
+        return out
+
+    def _after_fork_in_child(self):
+        # Runs once in the child of a fork, where only the forking thread
+        # is alive. A thread that was inside a call on this Model, the
+        # forking thread included, may have left the native model half
+        # changed, so the child marks the Model unusable and never frees
+        # its handle. The child always gets a fresh lock. A call that the
+        # forking thread was making still unwinds, because its with
+        # statement releases the old lock object that it holds.
+        try:
+            lock = self._lock
+            in_use = lock.depth > 0 or self._in_native_call
+            if not in_use:
+                # A thread may hold the lock without the count, for
+                # example one that took lock._rlock directly.
+                if lock._rlock.acquire(blocking=False):
+                    lock._rlock.release()
+                else:
+                    in_use = True
+        except Exception:  # noqa: BLE001 - unknown state counts as in use
+            in_use = True
+        self._lock = _ModelLock()
+        if in_use:
+            self._fork_error = _FORK_ERROR
+            self._m = None
+
+    @property
+    def _handle(self):
+        _check_not_forked(self)
+        m = getattr(self, "_m", None)
+        if not m:
+            raise RuntimeError("stanli model handle is no longer valid")
+        return m
+
+    def __reduce__(self):
+        raise TypeError(
+            "stanli models cannot be copied or pickled; build another with "
+            "Model(...)")
+
+    @property
+    def parallel_blas(self):
+        """Whether this model's accelerated dense operations may use
+        Accelerate's own threads (results can then differ by rounding)."""
+        return self._parallel_blas
+
+    @property
+    def threads_per_chain(self):
+        """Threads per chain that the model was built for, or "auto"."""
+        return self._threads_per_chain
+
+    @property
+    @_one_call_at_a_time
+    def reduce_sum_count(self):
+        """Number of retained native parallel reductions in the prepared program."""
+        return _lib.stanli_reduce_sum_count(self._handle)
+
+    @property
+    @_one_call_at_a_time
+    def reduce_sum_fallbacks(self):
+        """Reasons why lowering ran a reduce_sum serially."""
+        m = self._handle
+        return [_lib.stanli_reduce_sum_fallback(m, i).decode()
+                for i in range(_lib.stanli_n_reduce_sum_fallbacks(m))]
+
+    @_one_call_at_a_time
+    def _prepare_run(self, seed, threads_per_chain=None, *,
+                     show_messages=True):
+        # threads_per_chain is given only by sample()'s deprecated argument.
+        if threads_per_chain is None:
+            threads_per_chain = self.threads_per_chain
+        construction_seed = (seed if _lib.stanli_transformed_data_rng(self._handle)
+                             else self._seed)
+        if (construction_seed != self._seed or
+                threads_per_chain != self.threads_per_chain):
+            m = self._construct(construction_seed, threads_per_chain,
+                                show_messages=show_messages)
+            self._adopt(m, construction_seed, threads_per_chain)
+
+    def close(self):
+        """Free the native model now. Later native calls raise.
+
+        Closing again does nothing. On a Model that the child of a fork
+        marked unusable, closing does nothing either: the child never frees
+        that native model.
+        """
+        _reset_after_fork()
+        if self._fork_error is not None:
+            return
+        with self._lock:
+            if self._fork_error is not None:
+                return
+            if self._in_native_call:
+                raise RuntimeError(
+                    "Model cannot be closed while a native call is active")
+            m, self._m = self._m, None
+            if m:
+                _lib.stanli_model_free(m)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+        return False
+
+    def __del__(self):
+        # Never takes a lock. In a process that a fork created and that has
+        # not reset its Models yet, a thread that the child does not have
+        # may have been using this Model, so the child leaks the native
+        # model rather than free state that may be torn.
+        try:
+            if self._fork_error is not None or os.getpid() != _LAST_PID:
+                return
+        except Exception:  # noqa: BLE001 - e.g. at interpreter shutdown
+            return
+        m = getattr(self, "_m", None)
+        if m:
+            self._m = None
+            _lib.stanli_model_free(m)
+
+    @_one_call_at_a_time
+    def log_prob_grad(self, q):
+        """log density (jacobian included) and gradient at unconstrained q."""
+        if not (isinstance(q, np.ndarray) and q.dtype == np.float64
+                and q.flags.c_contiguous and q.flags.aligned):
+            q = _as_aligned_f64(q)
+        if q.size != self.n_unconstrained:
+            raise ValueError(f"q has {q.size} elements, model has "
+                             f"{self.n_unconstrained} unconstrained parameters")
+        lp = self._lp_buf
+        grad = np.empty(self.n_unconstrained)
+        err = self._err_buf
+        with self._native_call(), _native_output():
+            status = _lib.stanli_grad_err(self._handle, _dptr(q),
+                                          ctypes.byref(lp), _dptr(grad), err,
+                                          len(err))
+        if status != 0:
+            # The gradient buffer is uninitialized on failure; never let a
+            # caller see it.
+            raise RuntimeError(f"{_EVAL_FAILURE[status]}: "
+                               f"{err.value.decode(errors='replace')}")
+        return lp.value, grad
+
+    @_one_call_at_a_time
+    def log_prob_hessian(self, q):
+        """log density, gradient and Hessian at unconstrained q.
+
+        The density is that of `log_prob_grad`. The Hessian has shape (n, n)
+        and is symmetric: Stan's finite-difference Hessian of the gradient,
+        which costs 1 + 2n gradient evaluations. It is the routine Stan's Laplace
+        approximation uses, so the error is that of a finite difference.
+        """
+        q = _as_aligned_f64(q)
+        n = self.n_unconstrained
+        if q.size != n:
+            raise ValueError(f"q has {q.size} elements, model has "
+                             f"{n} unconstrained parameters")
+        lp = ctypes.c_double()
+        grad = np.empty(n)
+        hess = np.empty((n, n))
+        err = ctypes.create_string_buffer(4096)
+        rc = self._run_native(lambda m, run: _lib.stanli_hessian_with_poll(
+            m, _dptr(q), ctypes.byref(lp), _dptr(grad), _dptr(hess),
+            run.poll, None, ctypes.byref(run.interrupted), err, len(err)))
+        if rc != 0:
+            raise RuntimeError("Hessian evaluation failed at this point: "
+                               + err.value.decode(errors="replace"))
+        return lp.value, grad, hess
+
+    @_one_call_at_a_time
+    def unconstrain(self, values):
+        """Starting values on the CONSTRAINED scale, as the free vector.
+
+        `values` is a dict of parameter name to value, or a JSON string in
+        CmdStan's data format. Every declared parameter must appear, at its
+        declared size; a missing, unknown, wrong-length, or out-of-support
+        value raises naming the parameter.
+
+        Each value has its declared shape: a numpy array of that shape, or
+        lists nested first index outermost. Extents of 1 may be added or left
+        out, so a float works for `vector[1]` and `[x]` for a `real`. A flat
+        list for a matrix, or a transposed one, raises. A zero-size parameter
+        may be left out or given any empty array, such as `np.zeros((0, 3))`.
+
+        The result is what `sample(inits=...)`, `optimize(init=...)`, and
+        `log_prob_grad` all take, so unconstraining is a step you do once per
+        starting point rather than a second kind of argument on every call.
+        """
+        # The same shapes data accepts: a dict, a path, or JSON text.
+        document = _data_to_json(values).encode()
+        q = np.empty(self.n_unconstrained)
+        err = ctypes.create_string_buffer(4096)
+        rc = self._run_native(lambda m, _run: _lib.stanli_unconstrain_inits(
+            m, document, _dptr(q), err, len(err)))
+        if rc != 0:
+            raise ValueError(err.value.decode())
+        return q
+
+    @_one_call_at_a_time
+    def _unconstrained_layout(self):
+        """[(parameter name, unconstrained entries)] in vector order.
+
+        Empty for a whitened model, whose vector is not in the declared
+        parameters' terms.
+        """
+        return [(_lib.stanli_param_block_name(self._handle, i).decode(),
+                 _lib.stanli_param_block_size(self._handle, i))
+                for i in range(_lib.stanli_n_param_blocks(self._handle))]
+
+    def _column_names(self):
+        """The CSV columns of a draw: the row every entry point writes."""
+        return self._output_schema()[0]
+
+    def _output_schema(self):
+        """(column names, declared variables) of a draw, as new objects.
+
+        The runtime's output shapes cannot change for a handle, so they are
+        read once per handle; _adopt clears them on a rebuild. The cache
+        holds only tuples, and each call builds a fresh list and dict, so a
+        Fit that keeps or changes what it was given cannot change the next
+        call's answer.
+        """
+        self._handle  # Raises on a closed Model or in a forked child.
+        cached = getattr(self, "_output_columns", None)
+        if cached is None:
+            shapes = tuple(self._column_shapes(_OUTPUT_COLUMNS))
+            cached = (shapes, tuple(_variable_columns(shapes)))
+            self._output_columns = cached
+        shapes, names = cached
+        return list(names), _variables_from_shapes(shapes)
+
+    def _column_shapes(self, which):
+        """The runtime's (CmdStan name, dims) for one set of columns."""
+        m = self._handle
+        shapes = []
+        for i in range(_lib.stanli_n_variables(m, which)):
+            dims = tuple(_lib.stanli_variable_dim(m, which, i, k) for k in
+                         range(_lib.stanli_variable_n_dims(m, which, i)))
+            shapes.append((_lib.stanli_variable_name(m, which, i).decode(),
+                           dims))
+        return shapes
+
+    @_one_call_at_a_time
+    def parameter_annotations(self):
+        """The declaration annotations on each parameter.
+
+        A {name: [annotation, ...]} of the parameters that carry at least
+        one, in source order and without the `@`: `@latent vector[J] a;`
+        gives {"a": ["latent"]}. Transformed parameters and generated
+        quantities are not listed; an annotation on one has no effect.
+        """
+        m = self._handle
+        found = {}
+        for i in range(_lib.stanli_n_variables(m, _CONSTRAINED_COLUMNS)):
+            count = _lib.stanli_variable_n_annotations(
+                m, _CONSTRAINED_COLUMNS, i)
+            if count:
+                name = _lib.stanli_variable_name(
+                    m, _CONSTRAINED_COLUMNS, i).decode()
+                found[name] = [
+                    _lib.stanli_variable_annotation(
+                        m, _CONSTRAINED_COLUMNS, i, k).decode()
+                    for k in range(count)]
+        return found
+
+    def _service_fit(self, names, variables, out, stats, seed, *, algorithm,
+                     sampler_columns, sampling_seconds, thin=1, mode=None,
+                     mean=None):
+        """The Fit of a service other than NUTS: no metric, no warmup."""
+        fit = Fit(names, out, stats, 0, seed, metric=None, thin=thin,
+                  delta=None, threads_per_chain=self.threads_per_chain,
+                  variables=variables, algorithm=algorithm,
+                  sampler_columns=sampler_columns, mode=mode, mean=mean)
+        seconds = np.asarray(sampling_seconds, dtype=np.float64)
+        fit.warmup_seconds = np.zeros(seconds.shape, dtype=np.float64)
+        fit.sampling_seconds = seconds
+        return fit
+
+    @_one_call_at_a_time
+    def optimize(self, *, seed=None, iter=2000, jacobian=False, init=None,
+                 init_radius=2.0, show_messages=True):
+        """The mode by L-BFGS -- the same optimizer CmdStan's `optimize` runs.
+
+        Returns an OptimizeResult: a {name: float} of every CSV column at
+        the mode, matching one draw of what `sample()` returns, with the
+        unconstrained point and lp attached. `.unconstrained` is what
+        `sample(inits=...)` takes.
+
+        `jacobian=False` (the default, matching CmdStan and cmdstanpy)
+        leaves out the Jacobian of the change of variables and returns
+        the penalized maximum likelihood. `jacobian=True` returns the
+        posterior mode of the unconstrained parameters, the point that
+        Laplace and Pathfinder start from. The two differ for any
+        constrained parameter. The first `jacobian=False` call compiles
+        the model's log density again without the Jacobian terms, once
+        per model, when the model has any.
+        """
+        show_messages = _bool_arg("show_messages", show_messages)
+        opts = _OptimizeOpts()
+        _lib.stanli_optimize_opts_init(ctypes.byref(opts))
+        resolved_seed = _resolve_seed(seed)
+        opts.seed = resolved_seed
+        opts.iter = _int_arg("iter", iter)
+        opts.jacobian = int(bool(jacobian))
+        opts.init_radius = _real_arg("init_radius", init_radius)
+        err = ctypes.create_string_buffer(4096)
+        if _lib.stanli_optimize_opts_check(ctypes.byref(opts), err, len(err)):
+            raise ValueError(err.value.decode())
+        if init is not None:
+            _reject_named_start("init", init)
+        self._prepare_run(opts.seed, show_messages=show_messages)
+        init_arr, init_ptr = self._prepare_inits(init)
+        if init_ptr is not None:
+            opts.init = init_ptr
+
+        names, variables = self._output_schema()
+        q = np.empty(self.n_unconstrained)
+        vals = np.empty(len(names))
+        lp = ctypes.c_double()
+        rc = self._run_native(
+            lambda m, run: _lib.stanli_optimize_with_poll(
+                m, ctypes.byref(opts), _dptr(q), _dptr(vals),
+                ctypes.byref(lp), run.poll, None,
+                ctypes.byref(run.interrupted), err, len(err)),
+            show_messages=show_messages)
+        del init_arr
+        if rc != 0:
+            raise RuntimeError(f"optimize failed: {err.value.decode()}")
+        out = OptimizeResult({n: vals[i] for i, n in enumerate(names)},
+                             variables)
+        out.unconstrained = q
+        out.lp = lp.value
+        out.seed = resolved_seed
+        out.jacobian = bool(jacobian)
+        return out
+
+    def _sample_threads_per_chain(self, threads_per_chain):
+        """sample()'s deprecated threads_per_chain, resolved.
+
+        None means the model's own count. A different count warns; the
+        caller's _prepare_run then rebuilds the model for it.
+        """
+        if threads_per_chain is None:
+            return self.threads_per_chain
+        threads_per_chain = _threads_per_chain(threads_per_chain)
+        if threads_per_chain != self.threads_per_chain:
+            _warn_caller(
+                f"passing threads_per_chain to sample() is deprecated. This "
+                f"call rebuilds the model for {threads_per_chain} threads, "
+                f"and the model keeps that count. Build the model with "
+                f"Model(..., threads_per_chain={threads_per_chain!r}) "
+                f"instead.",
+                DeprecationWarning)
+        return threads_per_chain
+
+    @_one_call_at_a_time
+    def sample(self, *, chains=4, seed=None, warmup=1000, samples=1000,
+               delta=0.8, max_depth=10, thin=1, save_warmup=False,
+               inits=None, init_radius=2.0, pathfinder_init=None,
+               parallel_chains=None, refresh=100, show_messages=True,
+               threads_per_chain=None, metric="diag_e", inv_metric=None, step_size=None,
+               adapt_engaged=None, adapt_metric=True, continue_from=None,
+               fixed_param=False, chain_id=1):
+        """NUTS draws as a Fit.
+
+        Four chains by default, because R-hat needs more than one and a
+        single-chain run cannot be checked for convergence at all. Chain c
+        uses CmdStan's stream for (seed, chain id c+1), so a matched seed
+        means a matched stream per chain.
+
+        Generated quantities consume that live stream between saved draws,
+        including saved warmup; thinned-away transitions do not run them.
+        Numerical differences between model implementations can still change
+        trajectories. A generated-quantity domain error fills its output row
+        with NaN and sampling continues with the already advanced RNG.
+
+        `inits` is on the UNCONSTRAINED scale: one vector shared by every
+        chain, or one row per chain. Start from constrained values by
+        passing them through `unconstrain()` first -- one scale here means
+        one contract for what a start is. `init_radius=0` starts every
+        chain at the origin, which is CmdStan's `init=0`.
+
+        `pathfinder_init={}` instead fits one single-path Pathfinder
+        approximation and draws one unconstrained start per chain from it.
+        The mapping can override `num_iterations` (1000), `num_elbo_draws`
+        (25), `history_size` (5), and Pathfinder's own `init_radius` (2).
+        It uses this call's seed and is mutually exclusive with `inits`.
+        Single-path Pathfinder does not perform PSIS resampling.
+
+        `parallel_chains` defaults to running every chain at once, capped
+        at the machine's cores. Threading changes nothing about the
+        answer -- the draws are byte-identical to a sequential run,
+        because each chain has its own executor and its own RNG stream --
+        so it is on by default. A build without thread support clamps it
+        to 1 (see ``thread_safe()``).
+
+        Sampling uses the `threads_per_chain` that the model was built with.
+        Each active chain can use this many threads, including its sampling
+        thread, so a run uses up to `parallel_chains * threads_per_chain`
+        threads. The `threads_per_chain` argument here is deprecated. When it
+        differs from the model's count, sample() warns and rebuilds this model
+        for the new count, and the model keeps that count afterwards. Build
+        the model with `Model(..., threads_per_chain=N)` instead.
+
+        `metric` is "diag_e" (the default), "dense_e" or "unit_e", as in
+        CmdStan. `inv_metric` is the starting inverse metric: shape (n,) for
+        "diag_e" or (n, n) for "dense_e" with n the number of unconstrained
+        parameters, shared by every chain, or with a leading chain axis, or a
+        list of one array per chain such as `fit.inv_metric`. None starts from
+        the identity. "unit_e" takes none. `step_size` is the initial step
+        size (default 1). `adapt_engaged=False` runs no adaptation, so the
+        metric and step size stay as given. The default, None, means True
+        unless `warmup=0`, which then runs at exactly `step_size`; an explicit
+        `adapt_engaged=True` with `warmup=0` is an error, as in CmdStan. With
+        warmup under 150 Stan does not adapt the metric and a supplied one is
+        kept, as in CmdStan. `adapt_metric=False` with `adapt_engaged=True` adapts only the step
+        size and keeps `inv_metric` (the identity if None) unchanged; it has
+        no effect with "unit_e" or `adapt_engaged=False`.
+
+        The Fit reports `metric`, `step_size` (one per chain) and
+        `inv_metric` (a list with one array per chain, None for "unit_e"):
+        what each chain holds after warmup. A pilot fit's `inv_metric` and
+        mean `step_size` can start a later fit with `warmup=0` and
+        `adapt_engaged=False`.
+
+        `refresh` is the number of transitions between CmdStan-shaped
+        progress updates. The default is 100; zero disables the automatic
+        progress, timing, and sampler-problem summaries. The sampler's own
+        notices (a rejected proposal, too few warmup iterations to adapt) print
+        whatever `refresh` is, as in CmdStan. `show_messages=False` drops them,
+        and with them anything the model itself prints. Reporting only observes
+        the run and does not change draws, sampler statistics, or RNG streams.
+
+        `continue_from=fit` runs `samples` more transitions of each of the
+        fit's chains, starting where they stopped with their own step size,
+        inverse metric and random stream, and no warmup or adaptation. It
+        returns a new Fit with the new draws and sampler statistics appended
+        to the old ones per chain; `fit` itself is unchanged. The result is
+        the run a single call with the summed `samples` would have made,
+        bitwise, generated quantities included, when the model has the same
+        `threads_per_chain` as the run that made the fit. Only `samples`,
+        `refresh`, `show_messages`, `parallel_chains` and the deprecated
+        `threads_per_chain` can be given with it; the other settings come
+        from the fit. The model and data must be the ones that made the fit.
+
+        Columns are every column CmdStan's CSV would carry -- constrained
+        parameters, transformed parameters, generated quantities, with RNG
+        draws streamed per chain -- for models with a generate_quantities
+        section, and the constrained parameters otherwise.
+        """
+        fixed_param = _bool_arg("fixed_param", fixed_param)
+        show_messages = _bool_arg("show_messages", show_messages)
+        if adapt_engaged is not None and not isinstance(
+                adapt_engaged, (bool, np.bool_)):
+            raise TypeError("adapt_engaged must be a bool or None")
+        adapt_metric = _bool_arg("adapt_metric", adapt_metric)
+        if metric not in _METRICS:
+            raise ValueError(
+                f"metric must be one of {', '.join(_METRICS)}, got {metric!r}")
+        step_size_value = _check_step_size(step_size)
+        if fixed_param:
+            save_warmup = _bool_arg("save_warmup", save_warmup)
+            if continue_from is not None:
+                raise ValueError(
+                    "continue_from does not apply with fixed_param=True")
+            if pathfinder_init is not None:
+                raise ValueError(
+                    "pathfinder_init does not apply with fixed_param=True")
+            warmup = _int_arg("warmup", warmup)
+            if warmup < 0:
+                raise ValueError("warmup must be >= 0")
+            delta = _real_arg("delta", delta)
+            if not (0.0 < delta < 1.0):
+                raise ValueError("delta must be between 0 and 1")
+            max_depth = _int_arg("max_depth", max_depth)
+            if max_depth < 1:
+                raise ValueError("max_depth must be >= 1")
+            if parallel_chains is not None:
+                pc = _int_arg("parallel_chains", parallel_chains)
+                if pc < 1:
+                    raise ValueError("parallel_chains must be an integer >= 1")
+            given = locals()
+            # warmup=0 is CmdStan's idiom for a run without warmup, so it
+            # passes alongside the default.
+            if any(_non_default(given[name], _SAMPLE_DEFAULTS[name])
+                   and not (name == "warmup" and warmup == 0)
+                   for name in _NUTS_ONLY):
+                raise ValueError(
+                    "warmup, delta, max_depth, metric, inv_metric, step_size, "
+                    "adapt_engaged, adapt_metric and save_warmup do not apply "
+                    "with fixed_param=True")
+            resolved_seed = _resolve_seed(seed)
+            threads_per_chain = self._sample_threads_per_chain(
+                threads_per_chain)
+            if threads_per_chain != self.threads_per_chain:
+                self._prepare_run(resolved_seed, threads_per_chain,
+                                  show_messages=show_messages)
+            return self.fixed_param(
+                chains=chains, seed=resolved_seed, samples=samples, thin=thin,
+                inits=inits, init_radius=init_radius, chain_id=chain_id,
+                refresh=refresh, show_messages=show_messages)
+        resume_in = None
+        if continue_from is not None:
+            resume_in = _continue_settings(continue_from, locals())
+            chains, seed = continue_from.n_chains, continue_from.seed
+            warmup = 0
+            thin, delta = continue_from.thin, continue_from.delta
+            max_depth, metric = continue_from.max_depth, continue_from.metric
+            if metric != "unit_e":
+                inv_metric = continue_from.inv_metric
+            adapt_engaged = False
+        threads_per_chain = self._sample_threads_per_chain(threads_per_chain)
+        seed = _resolve_seed(seed)
+        if inits is not None:
+            _reject_named_start("inits", inits)
+        refresh = _bounded_c_int("refresh", refresh, minimum=0)
+
+        opts = _SampleOpts()
+        _lib.stanli_sample_opts_init(ctypes.byref(opts))
+        opts.seed = seed
+        opts.chain_id = _int_arg("chain_id", chain_id)
+        opts.chains = _int_arg("chains", chains)
+        opts.warmup = _int_arg("warmup", warmup)
+        if adapt_engaged is None:
+            adapt_engaged = opts.warmup != 0
+        opts.samples = _int_arg("samples", samples)
+        opts.thin = _int_arg("thin", thin)
+        opts.delta = _real_arg("delta", delta)
+        opts.max_depth = _int_arg("max_depth", max_depth)
+        opts.save_warmup = 1 if save_warmup else 0
+        opts.init_radius = _real_arg("init_radius", init_radius)
+        if parallel_chains is None:
+            parallel_chains = min(max(opts.chains, 1), os.cpu_count() or 1)
+        parallel_chains = _int_arg("parallel_chains", parallel_chains)
+        if parallel_chains < 1:
+            raise ValueError("parallel_chains must be an integer >= 1")
+        opts.num_threads = parallel_chains
+        err = ctypes.create_string_buffer(4096)
+        if _lib.stanli_sample_opts_check(ctypes.byref(opts), err, len(err)):
+            raise ValueError(err.value.decode())
+        self._prepare_run(seed, threads_per_chain, show_messages=show_messages)
+
+        # Held in a local until sample_multi returns: opts.inits borrows
+        # this buffer, so letting it fall out of scope would hand the
+        # sampler freed memory.
+        init_arr = None
+        if inits is not None and pathfinder_init is not None:
+            raise ValueError("inits and pathfinder_init are mutually exclusive")
+        if pathfinder_init is not None:
+            pf = _pathfinder_init_options(pathfinder_init)
+            init_arr = np.empty((opts.chains, self.n_unconstrained))
+            err = ctypes.create_string_buffer(4096)
+            rc = self._run_native(
+                lambda m, run: _lib.stanli_pathfinder_inits_with_poll(
+                    m, opts.seed, opts.chain_id, opts.chains,
+                    pf["num_iterations"], pf["num_elbo_draws"],
+                    pf["history_size"], pf["init_radius"], _dptr(init_arr),
+                    _abi.stanli_path_cb(), None, run.poll, None,
+                    ctypes.byref(run.interrupted), err, len(err)),
+                show_messages=show_messages)
+            if rc != 0:
+                raise RuntimeError(
+                    f"Pathfinder initialization failed: {err.value.decode()}")
+            opts.inits = _dptr(init_arr)
+        elif inits is not None:
+            init_arr, init_ptr = self._prepare_inits(
+                inits, opts.chains, name="inits")
+            if init_ptr is not None:
+                opts.inits = init_ptr
+
+        metric_opts = _MetricOpts()
+        _lib.stanli_metric_opts_init(ctypes.byref(metric_opts))
+        metric_opts.metric = _METRICS[metric]
+        metric_opts.step_size = step_size_value
+        metric_opts.adapt_engaged = 1 if adapt_engaged else 0
+        metric_opts.adapt_metric = 1 if adapt_metric else 0
+        inv_metric_arr = None
+        if inv_metric is not None:
+            inv_metric_arr = _inv_metric_buffer(
+                inv_metric, metric, opts.chains, self.n_unconstrained)
+            metric_opts.inv_metric = _dptr(inv_metric_arr)
+        adapted_step = np.full(opts.chains, np.nan)
+        metric_opts.adapted_step_size = _dptr(adapted_step)
+        adapted_inv = None
+        if metric != "unit_e":
+            width = self.n_unconstrained * (
+                self.n_unconstrained if metric == "dense_e" else 1)
+            adapted_inv = np.full((opts.chains, width), np.nan)
+            metric_opts.adapted_inv_metric = _dptr(adapted_inv)
+
+        # Locals until the end of the call: opts borrows them.
+        resume_bufs = resume_ptrs = resume_lens = None
+        if resume_in is not None:
+            resume_bufs = [(ctypes.c_char * len(r)).from_buffer_copy(r)
+                           for r in resume_in]
+            resume_ptrs = (ctypes.c_void_p * opts.chains)(
+                *[ctypes.addressof(b) for b in resume_bufs])
+            resume_lens = (ctypes.c_size_t * opts.chains)(
+                *[len(r) for r in resume_in])
+            opts.resume_in = resume_ptrs
+            opts.resume_in_len = resume_lens
+        record_size = _lib.stanli_resume_size(self._handle)
+        resume_out = (ctypes.c_char * (opts.chains * record_size))()
+        opts.resume_out = ctypes.addressof(resume_out)
+
+        n_stored = _lib.stanli_n_stored_draws(ctypes.byref(opts))
+        stats = np.empty((opts.chains, n_stored, _N_SAMPLER_COLS))
+        names, variables = self._output_schema()
+        out = np.empty((opts.chains, n_stored, len(names)))
+        reports = (_SampleReport * opts.chains)()
+        err = ctypes.create_string_buffer(4096)
+
+        def progress(chain_id, iteration, total, is_warmup, n_divergent,
+                     n_max_treedepth, _user):
+            _flush_messages(show_messages)
+            _print_sample_progress(chain_id, iteration, total, is_warmup,
+                                   n_divergent, n_max_treedepth,
+                                   opts.max_depth)
+
+        def run_sampler(m, run):
+            # A typed null function pointer: ctypes does not accept Python
+            # None for a CFUNCTYPE argtype. The callback object stays in this
+            # frame until the sampler returns; ctypes callbacks are raw
+            # function pointers, so collecting it early would leave the
+            # sampler calling freed memory.
+            progress_cb = (_SampleProgressCallback(run.guarded(progress))
+                           if refresh else _SampleProgressCallback())
+            return _lib.stanli_sample_multi_metric(
+                m, ctypes.byref(opts), ctypes.byref(metric_opts), refresh,
+                None, _dptr(stats), _dptr(out), progress_cb, None, run.poll,
+                None, ctypes.byref(run.interrupted), reports, err, len(err))
+
+        failed = self._run_native(run_sampler, show_messages=show_messages)
+        del init_arr, inv_metric_arr
+        if failed < 0:
+            raise RuntimeError(err.value.decode())
+        if failed:
+            raise RuntimeError(
+                f"{failed} of {opts.chains} chains failed; first: "
+                f"{err.value.decode()}")
+
+        first_chain = opts.chain_id if opts.chain_id > 0 else 1
+        n = self.n_unconstrained
+        fit_inv_metric = None
+        if adapted_inv is not None:
+            shape = (n, n) if metric == "dense_e" else (n,)
+            fit_inv_metric = [row.reshape(shape).copy() for row in adapted_inv]
+        records = [resume_out.raw[c * record_size:(c + 1) * record_size]
+                   for c in range(opts.chains)]
+        fit = Fit(names, out, stats, opts.max_depth, seed, reports,
+                  metric=metric, step_size=adapted_step,
+                  inv_metric=fit_inv_metric, thin=opts.thin,
+                  delta=opts.delta, resume=records,
+                  threads_per_chain=threads_per_chain, variables=variables,
+                  warmup_draws=((opts.warmup + opts.thin - 1) // opts.thin
+                                if opts.save_warmup else 0))
+        if refresh:
+            _print_sample_reports(reports, first_chain,
+                                  _sampling_warnings(opts, reports, stats))
+        del resume_bufs, resume_ptrs, resume_lens
+        if continue_from is not None:
+            return _continued_fit(continue_from, fit)
+        return fit
+
+    @_one_call_at_a_time
+    def fixed_param(self, *, chains=4, seed=None, samples=1000, thin=1,
+                    inits=None, init_radius=2.0, chain_id=1,
+                    refresh=0, show_messages=True):
+        """Fixed-parameter sampling: Stan's ``fixed_param`` service.
+
+        Parameters stay at each chain's starting point and only generated
+        quantities are drawn. Works on parameter-free models (models with
+        only ``generated quantities``) as well as parameterized models.
+
+        ``inits`` is on the unconstrained scale: one vector shared by every
+        chain, or one row per chain. ``init_radius=0`` starts at the origin.
+        Returns a ``Fit`` with ``algorithm="fixed_param"`` and sampler
+        columns ``("lp__", "accept_stat__")`` (both zero by definition).
+        """
+        show_messages = _bool_arg("show_messages", show_messages)
+        refresh = _bounded_c_int("refresh", refresh, minimum=0)
+        resolved_seed = _resolve_seed(seed)
+        if inits is not None:
+            _reject_named_start("inits", inits)
+
+        opts = _FixedParamOpts()
+        _lib.stanli_fixed_param_opts_init(ctypes.byref(opts))
+        opts.seed = resolved_seed
+        opts.chains = _int_arg("chains", chains)
+        opts.chain_id = _int_arg("chain_id", chain_id)
+        opts.samples = _int_arg("samples", samples)
+        opts.thin = _int_arg("thin", thin)
+        opts.init_radius = _real_arg("init_radius", init_radius)
+        opts.refresh = refresh
+        err = ctypes.create_string_buffer(4096)
+        if _lib.stanli_fixed_param_opts_check(ctypes.byref(opts), err,
+                                              len(err)):
+            raise ValueError(err.value.decode())
+        self._prepare_run(resolved_seed, show_messages=show_messages)
+
+        init_arr, init_ptr = self._prepare_inits(inits, opts.chains,
+                                                 name="inits")
+        if init_ptr is not None:
+            opts.inits = init_ptr
+
+        n_draws = int(_lib.stanli_fixed_param_n_draws(ctypes.byref(opts)))
+        names, variables = self._output_schema()
+        out = np.empty((opts.chains, n_draws, len(names)), dtype=np.float64)
+        seconds = np.zeros(opts.chains, dtype=np.float64)
+        rc = self._run_native(
+            lambda m, run: _lib.stanli_fixed_param(
+                m, ctypes.byref(opts), _dptr(out), _dptr(seconds), run.log_cb,
+                None, run.poll, None, ctypes.byref(run.interrupted), err,
+                len(err)),
+            verbose=opts.refresh > 0, show_messages=show_messages)
+        del init_arr
+        if rc != 0:
+            raise RuntimeError(f"fixed_param failed: {err.value.decode()}")
+
+        stats = np.zeros((opts.chains, n_draws, 2), dtype=np.float64)
+        return self._service_fit(
+            names, variables, out, stats, resolved_seed,
+            algorithm="fixed_param", sampler_columns=("lp__", "accept_stat__"),
+            sampling_seconds=seconds, thin=opts.thin)
+
+    @_one_call_at_a_time
+    def laplace(self, *, seed=None, draws=1000, mode=None, jacobian=True,
+                iter=2000, init=None, init_radius=2.0, calculate_lp=True,
+                refresh=0, show_messages=True):
+        """Draws from a Laplace approximation at a posterior mode.
+
+        Runs Stan's ``laplace_sample`` service: draws from the normal
+        distribution on the unconstrained scale centered at ``mode`` with
+        covariance equal to the inverse of the negative Hessian there.
+
+        ``mode`` may be an ``OptimizeResult`` from ``optimize()``, a 1-D
+        real sequence of unconstrained parameter values, or ``None`` (the
+        default), which runs ``optimize(seed=..., iter=iter,
+        jacobian=jacobian, init=init, init_radius=init_radius,
+        show_messages=show_messages)`` first.
+
+        ``jacobian=True`` (the default, matching CmdStan) expands the
+        posterior density of the unconstrained parameters including the
+        change-of-variables Jacobian. If an ``OptimizeResult`` is passed,
+        its ``jacobian`` setting must match.
+
+        When ``calculate_lp=False``, the target log density is not evaluated
+        at each draw and ``fit["lp__"]`` is ``NaN`` while ``fit["lp_approx__"]``
+        still holds the Gaussian approximation log density.
+
+        Returns a ``Fit`` with one chain of ``draws`` draws,
+        ``algorithm="laplace"``, sampler columns ``("lp__", "lp_approx__")``,
+        and ``fit.mode`` holding the unconstrained mode vector.
+        """
+        jacobian = _bool_arg("jacobian", jacobian)
+        calculate_lp = _bool_arg("calculate_lp", calculate_lp)
+        show_messages = _bool_arg("show_messages", show_messages)
+        refresh = _bounded_c_int("refresh", refresh, minimum=0)
+        resolved_seed = _resolve_seed(seed)
+
+        opts = _LaplaceOpts()
+        _lib.stanli_laplace_opts_init(ctypes.byref(opts))
+        opts.seed = resolved_seed
+        opts.draws = _int_arg("draws", draws)
+        opts.jacobian = 1 if jacobian else 0
+        opts.calculate_lp = 1 if calculate_lp else 0
+        opts.refresh = refresh
+        err = ctypes.create_string_buffer(4096)
+        if _lib.stanli_laplace_opts_check(ctypes.byref(opts), err, len(err)):
+            raise ValueError(err.value.decode())
+
+        if mode is None:
+            mode = self.optimize(seed=resolved_seed, iter=iter,
+                                 jacobian=jacobian, init=init,
+                                 init_radius=init_radius,
+                                 show_messages=show_messages)
+        else:
+            self._prepare_run(resolved_seed, show_messages=show_messages)
+
+        if isinstance(mode, OptimizeResult):
+            if mode.jacobian is not None and bool(mode.jacobian) != jacobian:
+                raise ValueError(
+                    f"mode was found with jacobian={mode.jacobian}; pass "
+                    f"the same jacobian to laplace()")
+            raw_mode = np.asarray(mode.unconstrained)
+        else:
+            _reject_named_start("mode", mode)
+            raw_mode = np.asarray(mode)
+        if raw_mode.ndim != 1:
+            raise ValueError(
+                f"mode must be an OptimizeResult or 1-D real array of "
+                f"length {self.n_unconstrained}, got shape {raw_mode.shape}")
+        if raw_mode.dtype.kind not in ("i", "u", "f"):
+            raise TypeError(
+                f"mode must contain real numbers, got dtype {raw_mode.dtype}")
+        q_mode = _as_aligned_f64(raw_mode)
+        n = self.n_unconstrained
+        if q_mode.shape != (n,) or not np.all(np.isfinite(q_mode)):
+            raise ValueError(
+                f"mode must be an OptimizeResult or ({n},) finite "
+                f"unconstrained values, got shape {q_mode.shape}")
+
+        names, variables = self._output_schema()
+        out = np.empty((1, opts.draws, len(names)), dtype=np.float64)
+        lp = np.empty(opts.draws, dtype=np.float64)
+        lp_approx = np.empty(opts.draws, dtype=np.float64)
+        started = time.perf_counter()
+        rc = self._run_native(
+            lambda m, run: _lib.stanli_laplace_sample(
+                m, ctypes.byref(opts), _dptr(q_mode), _dptr(out), _dptr(lp),
+                _dptr(lp_approx), run.log_cb, None, run.poll, None,
+                ctypes.byref(run.interrupted), err, len(err)),
+            verbose=opts.refresh > 0, show_messages=show_messages)
+        elapsed = time.perf_counter() - started
+        if rc != 0:
+            raise RuntimeError(f"laplace failed: {err.value.decode()}")
+
+        stats = np.stack([lp, lp_approx], axis=-1)[None, :, :]
+        return self._service_fit(
+            names, variables, out, stats, resolved_seed, algorithm="laplace",
+            sampler_columns=("lp__", "lp_approx__"),
+            sampling_seconds=[elapsed], mode=q_mode.copy())
+
+    @_one_call_at_a_time
+    def pathfinder(self, *, seed=None, num_paths=1, draws=1000,
+                   max_lbfgs_iters=1000, num_elbo_draws=25, history_size=5,
+                   init_alpha=0.001, tol_obj=1e-12, tol_rel_obj=1e4,
+                   tol_grad=1e-8, tol_rel_grad=1e7, tol_param=1e-8,
+                   calculate_lp=True, init=None, init_radius=2.0,
+                   chain_id=1, refresh=0, show_messages=True):
+        """Single-path Pathfinder variational inference.
+
+        Runs Stan's ``pathfinder_lbfgs_single`` service. Multi-path
+        Pathfinder is not available in this version because Stan 2.40's
+        multi-path service reads past the end of an array while resampling;
+        ``num_paths`` must be 1.
+
+        When ``calculate_lp=False``, target log density evaluation is skipped
+        for draws beyond the ``num_elbo_draws`` ELBO draws (leaving those
+        entries of ``fit["lp__"]`` as ``NaN``), while ``fit["lp_approx__"]``
+        and ``fit["path__"]`` remain populated for every draw.
+
+        Returns a ``Fit`` with one chain of draws, ``algorithm="pathfinder"``,
+        and sampler columns ``("lp__", "lp_approx__", "path__")``.
+        """
+        calculate_lp = _bool_arg("calculate_lp", calculate_lp)
+        show_messages = _bool_arg("show_messages", show_messages)
+        refresh = _bounded_c_int("refresh", refresh, minimum=0)
+        resolved_seed = _resolve_seed(seed)
+        if init is not None:
+            _reject_named_start("init", init)
+
+        opts = _PathfinderOpts()
+        _lib.stanli_pathfinder_opts_init(ctypes.byref(opts))
+        opts.seed = resolved_seed
+        opts.chain_id = _int_arg("chain_id", chain_id)
+        opts.num_paths = _int_arg("num_paths", num_paths)
+        opts.num_draws = _int_arg("draws", draws)
+        opts.num_psis_draws = opts.num_draws
+        opts.num_elbo_draws = _int_arg("num_elbo_draws", num_elbo_draws)
+        opts.max_lbfgs_iters = _int_arg("max_lbfgs_iters", max_lbfgs_iters)
+        opts.history_size = _int_arg("history_size", history_size)
+        opts.init_alpha = _real_arg("init_alpha", init_alpha)
+        opts.tol_obj = _real_arg("tol_obj", tol_obj)
+        opts.tol_rel_obj = _real_arg("tol_rel_obj", tol_rel_obj)
+        opts.tol_grad = _real_arg("tol_grad", tol_grad)
+        opts.tol_rel_grad = _real_arg("tol_rel_grad", tol_rel_grad)
+        opts.tol_param = _real_arg("tol_param", tol_param)
+        opts.init_radius = _real_arg("init_radius", init_radius)
+        opts.psis_resample = 1
+        opts.calculate_lp = 1 if calculate_lp else 0
+        opts.refresh = refresh
+        err = ctypes.create_string_buffer(4096)
+        if _lib.stanli_pathfinder_opts_check(ctypes.byref(opts), err,
+                                             len(err)):
+            raise ValueError(err.value.decode())
+        if opts.num_paths != 1:
+            raise ValueError(
+                "multi-path Pathfinder is not available in this version: "
+                "Stan 2.40's multi-path service reads past the end of an "
+                "array while resampling. Use num_paths=1 for single-path "
+                "Pathfinder.")
+        self._prepare_run(resolved_seed, show_messages=show_messages)
+
+        init_arr, init_ptr = self._prepare_inits(init)
+        if init_ptr is not None:
+            opts.inits = init_ptr
+
+        max_draws = int(_lib.stanli_pathfinder_max_draws(ctypes.byref(opts)))
+        names, variables = self._output_schema()
+        vals = np.empty((max_draws, len(names)), dtype=np.float64)
+        lp = np.empty(max_draws, dtype=np.float64)
+        lp_approx = np.empty(max_draws, dtype=np.float64)
+        path = np.empty(max_draws, dtype=np.float64)
+        n_draws = ctypes.c_int64(0)
+        started = time.perf_counter()
+        rc = self._run_native(
+            lambda m, run: _lib.stanli_pathfinder(
+                m, ctypes.byref(opts), _dptr(vals), _dptr(lp),
+                _dptr(lp_approx), _dptr(path), ctypes.byref(n_draws),
+                run.log_cb, None, run.poll, None,
+                ctypes.byref(run.interrupted), err, len(err)),
+            verbose=opts.refresh > 0, show_messages=show_messages)
+        elapsed = time.perf_counter() - started
+        del init_arr
+        if rc != 0:
+            raise RuntimeError(f"pathfinder failed: {err.value.decode()}")
+
+        k = int(n_draws.value)
+        out = np.ascontiguousarray(vals[:k])[None, :, :]
+        stats = np.stack([lp[:k], lp_approx[:k], path[:k]], axis=-1)[None, :, :]
+        return self._service_fit(
+            names, variables, out, stats, resolved_seed,
+            algorithm="pathfinder",
+            sampler_columns=("lp__", "lp_approx__", "path__"),
+            sampling_seconds=[elapsed])
+
+    @_one_call_at_a_time
+    def variational(self, *, algorithm="meanfield", seed=None, iter=10000,
+                    grad_samples=1, elbo_samples=100, eta=1.0,
+                    adapt_engaged=True, adapt_iter=50, tol_rel_obj=0.01,
+                    eval_elbo=100, draws=1000, init=None, init_radius=2.0,
+                    chain_id=1, refresh=0, show_messages=True):
+        """Automatic Differentiation Variational Inference (ADVI).
+
+        Runs Stan's ``meanfield`` or ``fullrank`` ADVI service.
+
+        Returns a ``Fit`` with one chain of ``draws`` draws,
+        ``algorithm`` set to ``"meanfield"`` or ``"fullrank"``, sampler
+        columns ``("lp__", "lp_approx__")``, and ``fit.mean`` mapping every
+        output column name to its value at the variational mean.
+        """
+        if algorithm not in ("meanfield", "fullrank"):
+            raise ValueError(
+                f"algorithm must be 'meanfield' or 'fullrank', got {algorithm!r}")
+        adapt_engaged = _bool_arg("adapt_engaged", adapt_engaged)
+        show_messages = _bool_arg("show_messages", show_messages)
+        refresh = _bounded_c_int("refresh", refresh, minimum=0)
+        resolved_seed = _resolve_seed(seed)
+        if init is not None:
+            _reject_named_start("init", init)
+
+        opts = _VariationalOpts()
+        _lib.stanli_variational_opts_init(ctypes.byref(opts))
+        opts.seed = resolved_seed
+        opts.chain_id = _int_arg("chain_id", chain_id)
+        opts.algorithm = (_ADVI_MEANFIELD if algorithm == "meanfield"
+                          else _ADVI_FULLRANK)
+        opts.iter = _int_arg("iter", iter)
+        opts.grad_samples = _int_arg("grad_samples", grad_samples)
+        opts.elbo_samples = _int_arg("elbo_samples", elbo_samples)
+        opts.eta = _real_arg("eta", eta)
+        opts.adapt_engaged = 1 if adapt_engaged else 0
+        opts.adapt_iter = _int_arg("adapt_iter", adapt_iter)
+        opts.tol_rel_obj = _real_arg("tol_rel_obj", tol_rel_obj)
+        opts.eval_elbo = _int_arg("eval_elbo", eval_elbo)
+        opts.output_samples = _int_arg("draws", draws)
+        opts.init_radius = _real_arg("init_radius", init_radius)
+        err = ctypes.create_string_buffer(4096)
+        if _lib.stanli_variational_opts_check(ctypes.byref(opts), err,
+                                              len(err)):
+            raise ValueError(err.value.decode())
+        self._prepare_run(resolved_seed, show_messages=show_messages)
+
+        init_arr, init_ptr = self._prepare_inits(init)
+        if init_ptr is not None:
+            opts.init = init_ptr
+
+        names, variables = self._output_schema()
+        mean_buf = np.empty(len(names), dtype=np.float64)
+        out = np.empty((1, opts.output_samples, len(names)), dtype=np.float64)
+        lp = np.empty(opts.output_samples, dtype=np.float64)
+        lp_approx = np.empty(opts.output_samples, dtype=np.float64)
+        started = time.perf_counter()
+        rc = self._run_native(
+            lambda m, run: _lib.stanli_variational(
+                m, ctypes.byref(opts), _dptr(mean_buf), _dptr(out),
+                _dptr(lp), _dptr(lp_approx), run.log_cb, None, run.poll,
+                None, ctypes.byref(run.interrupted), err, len(err)),
+            verbose=refresh > 0, show_messages=show_messages)
+        elapsed = time.perf_counter() - started
+        del init_arr
+        if rc != 0:
+            raise RuntimeError(f"variational failed: {err.value.decode()}")
+
+        mean_dict = {n: float(mean_buf[i]) for i, n in enumerate(names)}
+        stats = np.stack([lp, lp_approx], axis=-1)[None, :, :]
+        return self._service_fit(
+            names, variables, out, stats, resolved_seed, algorithm=algorithm,
+            sampler_columns=("lp__", "lp_approx__"),
+            sampling_seconds=[elapsed], mean=mean_dict)
+
+
+_SAMPLE_DEFAULTS = {
+    name: param.default
+    for name, param in inspect.signature(Model.sample).parameters.items()
+}
+_CONTINUE_FIXED = {name: default for name, default in _SAMPLE_DEFAULTS.items()
+                   if name not in _CONTINUE_ALLOWED}

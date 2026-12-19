@@ -70,11 +70,11 @@ def test_function_source_file_and_cached_mir():
             from_file({"x": [1., 2., 4.], "a": 2.5, "b": -1.}), [1.5, 4, 9])
     mir = stanli.stan_to_mir(FUNCTION_SOURCE)
     # A cached function must never re-enter either compiler path.
-    with mock.patch("stanli._compile_stan", side_effect=AssertionError):
+    with mock.patch("stanli._compile._compile_stan", side_effect=AssertionError):
         cached = stanli.Function("constant", mir=mir)
         assert cached() == 3.5
     with mock.patch.object(stanli._lib, "stanli_has_embedded_stanc", return_value=0), \
-            mock.patch.object(stanli, "_subprocess_mir",
+            mock.patch.object(stanli._compile, "_subprocess_mir",
                               return_value=(mir, [])) as compiler:
         fallback = stanli.Function("constant", stan_code=FUNCTION_SOURCE)
         assert fallback() == fallback() == 3.5
@@ -1148,20 +1148,20 @@ def test_native_output_interrupt_safety():
 
     # Native TLS must be cleanly restored (nullptr), not pointing to freed q.
     assert stanli._lib.stanli_set_thread_message_queue(None) is None
-    assert getattr(stanli._thread_output, "queue", None) is None
+    assert getattr(stanli._output._thread_output, "queue", None) is None
     # Subsequent native print must succeed without crashing.
     _, out = _capture_stdout(lambda: m.log_prob_grad(np.array([0.25])))
     assert "model mu=0.25" in out, out
 
     # 2. Interrupt during __enter__ after native install.
     ctx2 = stanli._native_output(show=True)
-    orig_thread_out = stanli._thread_output
+    orig_thread_out = stanli._output._thread_output
     class _FailingLocal:
         def __setattr__(self, name, value):
             if name == "queue" and value is not None:
                 raise KeyboardInterrupt("injected during enter")
             object.__setattr__(self, name, value)
-    stanli._thread_output = _FailingLocal()
+    stanli._output._thread_output = _FailingLocal()
     try:
         try:
             ctx2.__enter__()
@@ -1170,7 +1170,7 @@ def test_native_output_interrupt_safety():
         else:
             raise AssertionError("expected KeyboardInterrupt")
     finally:
-        stanli._thread_output = orig_thread_out
+        stanli._output._thread_output = orig_thread_out
 
     assert stanli._lib.stanli_set_thread_message_queue(None) is None
     _, out2 = _capture_stdout(lambda: m.log_prob_grad(np.array([0.5])))
@@ -1828,8 +1828,8 @@ fit = m.sample(chains=2, seed=11, warmup=100, samples=50, refresh=0)
 pid = os.fork()
 if pid == 0:
     assert m._fork_error is None and m._m is not None
-    assert stanli._MODELS_LOCK.acquire(timeout=5)
-    stanli._MODELS_LOCK.release()
+    assert stanli._model._MODELS_LOCK.acquire(timeout=5)
+    stanli._model._MODELS_LOCK.release()
     acquire_on_new_thread(m._lock)
     if NATIVE_IN_CHILD:
         got = m.log_prob_grad(q)
@@ -2741,7 +2741,7 @@ def test_packaged_subprocess_includes():
             root, source, code, expanded = fixture
             shutil.copy2(compiler, pathlib.Path(tmp) / compiler.name)
             expected = stanli.Model(stan_code=expanded, seed=41).log_prob_grad([0.3])
-            with mock.patch.object(stanli, "_BIN", pathlib.Path(tmp)), \
+            with mock.patch.object(stanli._compile, "_BIN", pathlib.Path(tmp)), \
                     mock.patch.object(stanli._lib, "stanli_has_embedded_stanc", return_value=0):
                 got = stanli.Model(stan_file=source, seed=41).log_prob_grad([0.3])
                 assert got[0] == expected[0]
@@ -2786,8 +2786,8 @@ def test_subprocess_compiler_contract():
         calls = []
 
         run = _fake_compiler_run(calls, ["a successful frontend warning"])
-        with mock.patch.object(stanli, "_BIN", compiler_dir), \
-                mock.patch.object(stanli.subprocess, "run", run):
+        with mock.patch.object(stanli._compile, "_BIN", compiler_dir), \
+                mock.patch.object(subprocess, "run", run):
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
                 got = stanli._stanc_mir(source)
@@ -2805,8 +2805,8 @@ def test_subprocess_compiler_contract():
         # _compile_stan forwards model_only as --model-only and warns once.
         for model_only in (False, True):
             calls.clear()
-            with mock.patch.object(stanli, "_BIN", compiler_dir), \
-                    mock.patch.object(stanli.subprocess, "run", run), \
+            with mock.patch.object(stanli._compile, "_BIN", compiler_dir), \
+                    mock.patch.object(subprocess, "run", run), \
                     mock.patch.object(stanli._lib, "stanli_has_embedded_stanc",
                                       return_value=0):
                 with warnings.catch_warnings(record=True) as caught:
@@ -2824,8 +2824,8 @@ def test_subprocess_compiler_contract():
             calls.append(argv)
             return subprocess.CompletedProcess(argv, 1, "partial", "bad Stan")
 
-        with mock.patch.object(stanli, "_BIN", compiler_dir), \
-                mock.patch.object(stanli.subprocess, "run", failing_run):
+        with mock.patch.object(stanli._compile, "_BIN", compiler_dir), \
+                mock.patch.object(subprocess, "run", failing_run):
             try:
                 stanli._stanc_mir(source)
             except RuntimeError as exc:
@@ -2839,8 +2839,8 @@ def test_subprocess_compiler_contract():
         def silent_run(argv, **kwargs):
             return subprocess.CompletedProcess(argv, 3221225781, "", "")
 
-        with mock.patch.object(stanli, "_BIN", compiler_dir), \
-                mock.patch.object(stanli.subprocess, "run", silent_run):
+        with mock.patch.object(stanli._compile, "_BIN", compiler_dir), \
+                mock.patch.object(subprocess, "run", silent_run):
             try:
                 stanli._stanc_mir(source)
             except RuntimeError as exc:
@@ -2853,7 +2853,7 @@ def test_subprocess_compiler_contract():
 
         # A stock stanc beside the runtime is not a compiler stanli uses.
         portable.unlink()
-        with mock.patch.object(stanli, "_BIN", compiler_dir):
+        with mock.patch.object(stanli._compile, "_BIN", compiler_dir):
             try:
                 stanli._compiler_command(source)
             except RuntimeError as exc:
@@ -2875,7 +2875,7 @@ def test_subprocess_source_is_exact_utf8_and_fully_cleaned_up():
         source.with_suffix(".hpp").write_text("generated", encoding="utf-8")
         return "(fake MIR)"
 
-    with mock.patch.object(stanli, "_stanc_mir", fake_compile):
+    with mock.patch.object(stanli._compile, "_stanc_mir", fake_compile):
         assert stanli._subprocess_mir(code) == "(fake MIR)"
     assert seen["bytes"] == code.encode("utf-8")
     assert not seen["source"].parent.exists()
@@ -2913,7 +2913,7 @@ def test_windows_wheel_compiler_executes():
             portable = compiler_dir / packaged_portable.name
             shutil.copy2(packaged_portable, portable)
 
-            with mock.patch.object(stanli, "_BIN", compiler_dir):
+            with mock.patch.object(stanli._compile, "_BIN", compiler_dir):
                 mir, _messages = stanli._subprocess_mir(code)
                 payload = _portable_payload(mir)
                 assert not mir.endswith(("\n", "\r"))
@@ -3786,7 +3786,7 @@ def test_laplace_whiten_edge_cases_without_scipy():
                     clip=1e-8, dense_pattern=0, dense_hessian=0,
                     keep_precision=0)
     with mock.patch.object(lp._lib, "stanli_whitening_free", side_effect=fake_free), \
-         mock.patch.object(stanli, "_InterruptWatch", InterruptAfterCall):
+         mock.patch.object(stanli._output, "_InterruptWatch", InterruptAfterCall):
         try:
             lp._run(m, np.zeros(n), iu, opts)
             raise AssertionError("expected KeyboardInterrupt")
@@ -3823,7 +3823,7 @@ def test_whiten_frees_the_new_model_when_interrupted_after_the_call():
                            side_effect=fake_whiten), \
          mock.patch.object(stanli._lib, "stanli_model_free",
                            side_effect=fake_free), \
-         mock.patch.object(stanli, "_InterruptWatch", InterruptAfterCall):
+         mock.patch.object(stanli._output, "_InterruptWatch", InterruptAfterCall):
         warnings.simplefilter("ignore", stanli.ExperimentalWarning)
         try:
             m.whiten(np.zeros(n), np.arange(n),
@@ -4561,7 +4561,7 @@ def test_interrupt_watch_tripped_after_native_return():
         created.append(w)
         return w
 
-    stanli._InterruptWatch = make_watch
+    stanli._output._InterruptWatch = make_watch
     try:
         # _run_service_call raises KeyboardInterrupt when watch.tripped is True
         # even if native interrupted flag remained 0.
@@ -4587,7 +4587,7 @@ def test_interrupt_watch_tripped_after_native_return():
         else:
             raise AssertionError("_interruptible swallowed watch.tripped")
     finally:
-        stanli._InterruptWatch = orig_cls
+        stanli._output._InterruptWatch = orig_cls
 
 
 def test_show_messages_false_suppresses_rebuild_and_laplace_optimize():
@@ -4731,7 +4731,7 @@ def test_model_compiles_stan_once_for_rebuilds_and_bridgestan_data():
         compile_calls.append(kwargs.get("model_only", False))
         return real_compile(*args, **kwargs)
 
-    with mock.patch("stanli._compile_stan", side_effect=counting_compile):
+    with mock.patch("stanli._model._compile_stan", side_effect=counting_compile):
         model = stanli.Model(stan_code=rng_code, seed=1)
         old_handle = model._m
         # transformed data draws from the RNG, so another seed rebuilds.
@@ -4746,7 +4746,7 @@ def test_model_compiles_stan_once_for_rebuilds_and_bridgestan_data():
     seen = _recorded(lambda: built.append(stanli.Model(stan_code=warn_code)))
     assert len(seen) == 1 and "Unknown annotation '@foo'" in seen[0], seen
     warn_model = built[0]
-    with mock.patch("stanli._compile_stan",
+    with mock.patch("stanli._compile._compile_stan",
                     side_effect=AssertionError("unexpected recompile")):
         payloads = []
         re_emitted = _recorded(lambda: payloads.extend((
@@ -4800,7 +4800,8 @@ def test_model_only_compilation_prunes_unreachable_udfs_including_includes():
         assert stanli.Function("never_called_from_the_model",
                                stan_file=inc_file)(x=4.0) == 9.0
 
-        with mock.patch("stanli._compile_stan", side_effect=spy_compile):
+        with mock.patch("stanli._model._compile_stan", side_effect=spy_compile), \
+                mock.patch("stanli._compile._compile_stan", side_effect=spy_compile):
             direct_model = stanli.Model(stan_code=direct_code)
             inc_model = stanli.Model(stan_file=inc_file)
             bs_direct = stanli.bridgestan_data(stan_code=direct_code)
@@ -4833,7 +4834,7 @@ def test_model_only_compilation_prunes_unreachable_udfs_including_includes():
         # embedded one would compile for a model. Use the real stanli-compile
         # when it is here, and a stand-in that writes fake MIR otherwise.
         argvs = []
-        real_run = stanli.subprocess.run
+        real_run = subprocess.run
         portable = stanli._BIN / ("stanli-compile"
                                   + (".exe" if sys.platform == "win32" else ""))
         compiler_dir = stanli._BIN
@@ -4850,8 +4851,8 @@ def test_model_only_compilation_prunes_unreachable_udfs_including_includes():
 
         with mock.patch.object(stanli._lib, "stanli_has_embedded_stanc",
                                return_value=0), \
-                mock.patch.object(stanli, "_BIN", compiler_dir), \
-                mock.patch.object(stanli.subprocess, "run", recording_run):
+                mock.patch.object(stanli._compile, "_BIN", compiler_dir), \
+                mock.patch.object(subprocess, "run", recording_run):
             sub_full = stanli.stan_to_mir(direct_code)
             sub_bs = stanli.bridgestan_data(stan_code=direct_code)
             sub_inc_full = stanli.stan_to_mir(inc_code, include_paths=root)
@@ -4943,7 +4944,7 @@ def test_compiler_warnings_as_errors_do_not_hide_build_errors():
 def test_embedded_compilation_is_freed_when_output_delivery_fails():
     stack, handle, freed = _fake_embedded_compilation(b"(fake MIR)")
     with stack, mock.patch.object(
-            stanli, "_flush_messages",
+            stanli._output, "_flush_messages",
             side_effect=OSError("stdout is closed")):
         try:
             stanli.stan_to_mir("model {}")
@@ -5241,7 +5242,7 @@ def test_interrupted_rebuild_does_not_keep_the_old_output_schema():
                  != first.n_unconstrained)
     before = first._column_names()  # Cache the seed-1 columns.
     old_handle = first._m
-    with mock.patch.object(stanli, "_variable_columns",
+    with mock.patch.object(stanli._model, "_variable_columns",
                            side_effect=KeyboardInterrupt):
         try:
             first.sample(chains=1, seed=other, warmup=10, samples=5,
@@ -5749,7 +5750,7 @@ def test_native_output_frees_the_queue_when_the_flush_fails():
 
     with mock.patch.object(stanli._lib, "stanli_message_queue_free",
                            spy_free), \
-            mock.patch.object(stanli, "_flush_messages", broken_flush):
+            mock.patch.object(stanli._output, "_flush_messages", broken_flush):
         try:
             m.log_prob_grad(np.array([0.2]))
         except OSError:
