@@ -3,6 +3,7 @@
 // matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
 
+#include <stanli/jit_blas.hpp>
 #include <stan/math/prim/err/check_multiplicable.hpp>
 #include <stan/math/prim/err/check_symmetric.hpp>
 #include <stan/math/prim/fun/quad_form.hpp>
@@ -73,11 +74,6 @@ void qfs_bwd(KernelCtx& ctx) { qf_bwd_impl(ctx, ctx.variant & 1u); }
 
 // ---- general matrix product: out = A * B ----------------------------------
 // idata = {rows_a, cols_a, cols_b}; either side may carry adjoints.
-// Dynamic lengths can give a matrix-vector product a live row count below
-// idata[0]; the left operand then holds its live entries packed at the front.
-int64_t gemm_rows(const KernelCtx& ctx, int64_t live) {
-  return ctx.dyn_lengths ? live : ctx.idata[0];
-}
 #ifdef STANLI_ACCELERATE
 inline bool buffers_overlap(const double* a, int64_t na, const double* b,
                             int64_t nb) {
@@ -94,15 +90,24 @@ inline bool use_blas_gemm(int64_t ra, int64_t ca, int64_t cb) {
 }
 #endif
 void gemm_fwd_dynamic(KernelCtx& ctx) {
-  const int64_t ra = gemm_rows(ctx, ctx.out.len),
-                ca = live_product_cols(ctx, 3), cb = ctx.idata[2];
+  const int64_t ra = ctx.idata[0], ca = ctx.idata[1], cb = ctx.idata[2];
 #ifdef STANLI_ACCELERATE
-  if (!ctx.dyn_lengths && use_blas_gemm(ra, ca, cb) &&
+  if (use_blas_gemm(ra, ca, cb) &&
       !buffers_overlap(ctx.out.data, ra * cb, ctx.in[0].data, ra * ca) &&
       !buffers_overlap(ctx.out.data, ra * cb, ctx.in[1].data, ca * cb)) {
     blas::gemm(false, false, ra, cb, ca, 1.0, ctx.in[0].data, ra,
                ctx.in[1].data, ca, 0.0, ctx.out.data, ra);
     return;
+  }
+#elif defined(STANLI_HAS_JIT_BLAS)
+  if (jit_blas::use_gemm(ra, cb, ca) &&
+      !jit_blas::buffers_overlap(ctx.out.data, ra * cb, ctx.in[0].data,
+                                 ra * ca) &&
+      !jit_blas::buffers_overlap(ctx.out.data, ra * cb, ctx.in[1].data,
+                                 ca * cb)) {
+    if (jit_blas::gemm(false, false, ra, cb, ca, 1.0, ctx.in[0].data, ra,
+                       ctx.in[1].data, ca, 0.0, ctx.out.data, ra))
+      return;
   }
 #endif
   CMapM A(ctx.in[0].data, ra, ca);
@@ -110,10 +115,9 @@ void gemm_fwd_dynamic(KernelCtx& ctx) {
   MapM(ctx.out.data, ra, cb) = A * B;
 }
 void gemm_bwd_dynamic(KernelCtx& ctx) {
-  const int64_t ra = gemm_rows(ctx, ctx.out_adj_vec.len),
-                ca = live_product_cols(ctx, 3), cb = ctx.idata[2];
+  const int64_t ra = ctx.idata[0], ca = ctx.idata[1], cb = ctx.idata[2];
 #ifdef STANLI_ACCELERATE
-  if (!ctx.dyn_lengths && use_blas_gemm(ra, ca, cb)) {
+  if (use_blas_gemm(ra, ca, cb)) {
     const double* dO = ctx.out_adj_vec.data;
     const bool ok0 =
         !ctx.in_adj[0].data ||
@@ -133,6 +137,30 @@ void gemm_bwd_dynamic(KernelCtx& ctx) {
         blas::gemm(true, false, ca, cb, ra, 1.0, ctx.in[0].data, ra, dO, ra,
                    1.0, ctx.in_adj[1].data, ca);
       return;
+    }
+  }
+#elif defined(STANLI_HAS_JIT_BLAS)
+  if (jit_blas::use_gemm(ra, cb, ca)) {
+    const double* dO = ctx.out_adj_vec.data;
+    const bool ok0 =
+        !ctx.in_adj[0].data ||
+        (!jit_blas::buffers_overlap(ctx.in_adj[0].data, ra * ca, dO, ra * cb) &&
+         !jit_blas::buffers_overlap(ctx.in_adj[0].data, ra * ca, ctx.in[1].data,
+                                    ca * cb));
+    const bool ok1 =
+        !ctx.in_adj[1].data ||
+        (!jit_blas::buffers_overlap(ctx.in_adj[1].data, ca * cb, ctx.in[0].data,
+                                    ra * ca) &&
+         !jit_blas::buffers_overlap(ctx.in_adj[1].data, ca * cb, dO, ra * cb));
+    if (ok0 && ok1) {
+      bool ok = true;
+      if (ctx.in_adj[0].data)
+        ok = jit_blas::gemm(false, true, ra, ca, cb, 1.0, dO, ra,
+                            ctx.in[1].data, ca, 1.0, ctx.in_adj[0].data, ra);
+      if (ok && ctx.in_adj[1].data)
+        ok = jit_blas::gemm(true, false, ca, cb, ra, 1.0, ctx.in[0].data, ra,
+                            dO, ra, 1.0, ctx.in_adj[1].data, ca);
+      if (ok) return;
     }
   }
 #endif
@@ -159,6 +187,18 @@ void gemm_bwd(KernelCtx& ctx) {
 // overload computes the value.
 void crossprod_fwd(KernelCtx& ctx) {
   const int64_t rows = ctx.idata[0], cols = ctx.idata[1];
+#if defined(STANLI_HAS_JIT_BLAS) && !defined(STANLI_ACCELERATE)
+  if (jit_blas::use_gemm(cols, cols, rows) &&
+      !jit_blas::buffers_overlap(ctx.out.data, cols * cols, ctx.in[0].data,
+                                 rows * cols) &&
+      jit_blas::syrk(true, true, cols, rows, 1.0, ctx.in[0].data, rows, 0.0,
+                     ctx.out.data, cols)) {
+    for (int64_t j = 1; j < cols; ++j)
+      for (int64_t i = 0; i < j; ++i)
+        ctx.out.data[i + j * cols] = ctx.out.data[j + i * cols];
+    return;
+  }
+#endif
   const CMapM a(ctx.in[0].data, rows, cols);
   MapM(ctx.out.data, cols, cols) = a.transpose() * a;
 }

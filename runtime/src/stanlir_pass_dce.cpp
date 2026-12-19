@@ -1179,7 +1179,7 @@ bool calls_checked_math(const Op& op) {
 namespace {
 // An op whose pullback multiplies the adjoint by a partial that depends on
 // the operands' values, and so may be infinite or NaN: a scalar rule that
-// reads a primal value (unary_reads and so on, from tools/ir_schema/ops.py).
+// reads a primal value (unary_reads and so on, from stanlir_ops.hpp).
 // Additions, subtractions, negation, rounding, comparisons and the ops that
 // only move elements pass the adjoint on unchanged (or drop it).
 bool value_dependent_pullback(const Module& m, const Op& op) {

@@ -49,13 +49,13 @@ bool install_supported() noexcept;
 namespace detail {
 extern std::atomic<uint64_t> g_epoch;
 }
-// The current fork epoch: a child process of fork() sees a new value. The
-// first call registers the fork handler that changes it. Where the handler
-// cannot be registered, the value comes from the process id and install()
-// fails.
+// The current fork epoch (getpid() on POSIX, 1 elsewhere): a child process of
+// fork() sees a new value. The fork handler that updates detail::g_epoch is
+// registered once at load time (no std::call_once or mutexes). Where the
+// handler cannot be registered, install() fails.
 uint64_t fork_epoch() noexcept;
-// fork_epoch() without the registration check, for the hot path: wherever
-// a mapping from install() exists, install() has registered the handler.
+// fork_epoch() without the getpid() syscall, for the hot path: the load-time
+// fork handler updates detail::g_epoch in every forked child.
 inline uint64_t epoch_now() noexcept {
   return detail::g_epoch.load(std::memory_order_relaxed);
 }

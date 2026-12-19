@@ -131,8 +131,7 @@ int pass_sparse_data_products(Module& m, uint32_t fn_idx) {
     const KernelSite& site = m.sites[op.aux];
     const bool matvec = site.opcode == OP_MATVEC;
     if ((!matvec && site.opcode != OP_GEMM) || site.udata != nullptr ||
-        site.dyn_lengths != 0 || site.n_in != 2 ||
-        site.idata.size() < (matvec ? 2u : 3u))
+        site.n_in != 2 || site.idata.size() < (matvec ? 2u : 3u))
       continue;
     const int64_t rows = site.idata[0], cols = site.idata[1];
     if (rows <= 0 || cols <= 0 || site.in_len[0] != rows * cols) continue;

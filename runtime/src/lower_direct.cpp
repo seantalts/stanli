@@ -356,8 +356,8 @@ class DirectHost {
     }
   }
 
-  ir::MirIslandOptions base_options(bool write_array) {
-    ir::MirIslandOptions o;
+  ir::ModelLowerOptions base_options(bool write_array) {
+    ir::ModelLowerOptions o;
     o.funs = &lo_.fun_defs;
     o.in_write_array = write_array;
     o.include_jacobian = options_.include_jacobian;
@@ -614,7 +614,7 @@ class DirectHost {
     lo_.in_write_array = true;
     lo_.int_env["emit_transformed_parameters__"] = 1;
     lo_.int_env["emit_generated_quantities__"] = 1;
-    ir::MirIslandOptions o = base_options(true);
+    ir::ModelLowerOptions o = base_options(true);
     o.write_columns = true;
     const ir::LowerResult r =
         ir::lower_mir_model(p_.generate_quantities, o, passes());

@@ -471,20 +471,16 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
         (KernelCall)op.sub != KernelCall::Forward ||
         (op.flags & kEffect) != 0 || op.n_out != 1 || op.n_regions != 0)
       return no;
-    // No density site is stateful or has runtime lengths: only
-    // Lowerer::ranged_kernel (log_sum_exp, prod) sets dyn_lengths.
+    // No density site is stateful.
     const KernelSite& site = m.site(op.site_id());
-    if (site.stateful || site.make_state != nullptr || site.dyn_lengths != 0 ||
-        site.dyn_extent_in >= 0)
-      return no;
+    if (site.stateful || site.make_state != nullptr) return no;
     const DensityCallOf dc = density_call_of(site);
     if (dc.opcode == 0) return no;
     const uint16_t opcode = dc.opcode;
     const int n_int = stdlib_density_n_int(opcode);
     const DensityMode mode = dc.mode;
     const Type& out_t = m.type(m.out(op, 0));
-    if (out_t.size_class != SizeClass::Static || out_t.elem != Elem::F64)
-      return no;
+    if (out_t.elem != Elem::F64) return no;
     CallShape s;
     s.elementwise = mode.elementwise;
     if (!s.elementwise && out_t.size() != 1) return no;
@@ -512,9 +508,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
       // the slots' sources need checking.
       if (dc.ints->planned()) {
         const Type& it0 = m.type(m.in(op, 0));
-        if (it0.size_class != SizeClass::Static || it0.elem != Elem::F64 ||
-            it0.size() != n_int)
-          return no;
+        if (it0.elem != Elem::F64 || it0.size() != n_int) return no;
         for (const auto& slot : dc.ints->slots)
           if (slot.second < 0 || slot.second >= n_int) return no;
       }
@@ -540,7 +534,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
     for (int k = first_real; k < op.n_in; ++k) {
       const ValueId in_v = m.in(op, k);
       const Type& it = m.type(in_v);
-      if (it.size_class != SizeClass::Static || it.elem != Elem::F64) return no;
+      if (it.elem != Elem::F64) return no;
       if (!take(it.size())) return no;
       // An active argument that the site gives no adjoint, or that the
       // variant marks inactive (so a kernel would drop its partial): the
@@ -720,8 +714,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
     throw std::logic_error(
         std::string("pass_inline_stdlib_densities: a call of ") +
         opcode_name(opcode) + " (variant " + std::to_string(site.variant) +
-        ", inputs of length " + lens + ", dyn_lengths " +
-        std::to_string(site.dyn_lengths) + ") has no inlined form");
+        ", inputs of length " + lens + ") has no inlined form");
   });
 
   if (n_inlined == 0) return 0;

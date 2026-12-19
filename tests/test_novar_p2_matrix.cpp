@@ -916,11 +916,59 @@ void neg_binomial_2_cases() {
           // A negative count returns early.
           tail_case(op, kNb, 2, {{3.0, 0.5}, {2.0, 0.7}}, mask, w, {2, -1}, ow);
           // INT_MAX after an ordinary element keeps that element's partials
-          // in the lccdf.
-          tail_case(op, kNb, 2, {{3.0, 0.5}, {2.0, 0.7}}, mask, w,
-                    {2, std::numeric_limits<int>::max()}, ow);
-          tail_case(op, kNb, 2, {{3.0}, {2.0}}, mask, w,
-                    {std::numeric_limits<int>::max()}, ow);
+          // in the lccdf. Stan Math's var oracle in neg_binomial_lccdf.hpp:77
+          // computes `n_vec.val(i) + 1` in signed int (UBSan overflow on
+          // INT_MAX), whereas our double kernel uses double arithmetic and
+          // breaks on INT_MAX. Verify the lccdf INT_MAX kernel directly
+          // against the prefix-element kernel call without invoking the UB
+          // oracle; lcdf uses `n + 1.0` in Stan Math so the oracle is safe.
+          if (op == stanli::OP_NEG_BINOMIAL_2_LCDF) {
+            tail_case(op, kNb, 2, {{3.0, 0.5}, {2.0, 0.7}}, mask, w,
+                      {2, std::numeric_limits<int>::max()}, ow);
+            tail_case(op, kNb, 2, {{3.0}, {2.0}}, mask, w,
+                      {std::numeric_limits<int>::max()}, ow);
+          } else {
+            auto nb2_call = [&](std::vector<std::vector<double>> in_v,
+                                std::vector<int> iv) {
+              Call c;
+              c.opcode = op;
+              c.in = std::move(in_v);
+              for (int k = 0; k < 2; ++k) c.active.push_back((mask >> k) & 1);
+              c.idata = std::move(iv);
+              c.out_adj = w;
+              c.overwrite = ow;
+              return c;
+            };
+            const Call prefix = nb2_call({{3.0}, {2.0}}, {2});
+            const Result r_pre = run_kernel(prefix);
+            const Result r_zero_1 = run_kernel(nb2_call({{0.5}, {0.7}}, {-1}));
+            const Call two = nb2_call({{3.0, 0.5}, {2.0, 0.7}},
+                                      {2, std::numeric_limits<int>::max()});
+            const Result r_two = run_kernel(two);
+            Result expect_two;
+            expect_two.out = {-kInf};
+            expect_two.adj.resize(2);
+            for (int k = 0; k < 2; ++k) {
+              if ((mask >> k) & 1) {
+                expect_two.adj[k] = {r_pre.adj[k][0], r_zero_1.adj[k][0]};
+              }
+            }
+            compare_results(kNb, call_tag(two), r_two, expect_two);
+
+            const Result r_zero_0 = run_kernel(nb2_call({{3.0}, {2.0}}, {-1}));
+            const Call one =
+                nb2_call({{3.0}, {2.0}}, {std::numeric_limits<int>::max()});
+            const Result r_one = run_kernel(one);
+            Result expect_one;
+            expect_one.out = {-kInf};
+            expect_one.adj.resize(2);
+            for (int k = 0; k < 2; ++k) {
+              if ((mask >> k) & 1) {
+                expect_one.adj[k] = {r_zero_0.adj[k][0]};
+              }
+            }
+            compare_results(kNb, call_tag(one), r_one, expect_one);
+          }
         }
   // Domain errors.
   for (uint16_t op : kNbOps) {
@@ -1197,11 +1245,12 @@ int main() {
   // Cross-compiler operand evaluation order for overloaded var binary
   // operators in Stan Math's GP kernels (Clang left-to-right vs GCC/MinGW
   // right-to-left) causes bounded accumulation-order ULP drift on GCC/MinGW
-  // (measured on MinGW-w64 GCC: gp_exp_quad=20, gp_matern32=38,
-  // gp_matern52=108). Keep strict 0-ULP on Clang.
-  budget["gp_exp_quad"] = 32;
+  // (measured on Linux GCC & MinGW-w64 GCC: gp_exp_quad=60, gp_matern32=38,
+  // gp_matern52=108, gp_periodic=1). Keep strict 0-ULP on Clang.
+  budget["gp_exp_quad"] = 128;
   budget["gp_matern32"] = 64;
   budget["gp_matern52"] = 128;
+  budget["gp_periodic"] = 4;
 #endif
   student_t_qf_cases();
   poisson_binomial_cases();

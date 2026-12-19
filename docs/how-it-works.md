@@ -96,10 +96,10 @@ Everything in stanli obeys three design principles from
 
 StanLIR eliminates whole classes of structural compiler bugs by construction:
 
-- **One TableGen-lite schema ([`tools/ir_schema/ops.py`](../tools/ir_schema/ops.py)):**
+- **One C++17 op schema ([`stanlir_ops.hpp`](../runtime/include/stanli/stanlir_ops.hpp)):**
   every opcode, sub-op, `BLOCK_*` callout descriptor, effect trait (`Pure`,
   `MayThrow`, `NonDet`, `WritesAdj`), arity bound, and legal stage is declared
-  once and generated into the C++ header `stanlir_ops_gen.hpp`.
+  once with X-macros directly in C++17.
 - **Safe-by-construction C++ IR ([`stanlir.hpp`](../runtime/include/stanli/stanlir.hpp)):**
   `Module::op(OpId)` returns `Op` by value (preventing dangling references),
   typed IDs (`OpId`, `ValueId`, `RegionId`, `FuncId`, `SiteId`) prevent index

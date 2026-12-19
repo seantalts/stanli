@@ -388,7 +388,7 @@ bool flat_index_affine(const Module& m, const FnInfo& I, const Op& op,
   Affine acc;
   int64_t stride = 1;
   for (int j = 0; j < count; ++j) {
-    const int d = t.layout == 0 ? j : count - 1 - j;
+    const int d = j;
     Affine a;
     if (!affine_of(m, I, m.in(op, first + d), &a)) return false;
     if (a.lo() < 0 || a.hi() >= t.dims[(size_t)d]) return false;
@@ -1582,8 +1582,7 @@ bool density_kernel_always_checks(const Module& m, const Op& g) {
       (KernelCall)g.sub != KernelCall::Forward || g.aux >= m.sites.size())
     return false;
   const KernelSite& site = m.sites[g.aux];
-  if (site.dyn_lengths != 0 || site.dyn_extent_in >= 0 || site.out_len <= 0 ||
-      g.n_out < 1 || len(m, m.out(g, 0)) <= 0)
+  if (site.out_len <= 0 || g.n_out < 1 || len(m, m.out(g, 0)) <= 0)
     return false;
   for (int k = 0; k < site.n_in; ++k) {
     if (k >= (int)site.in_len.size() || site.in_len[(size_t)k] <= 0)
@@ -2660,8 +2659,7 @@ bool expand_to_leaf_guards(const Module& m, uint32_t fn_idx, const FnInfo& I,
 
   // Base case: stop at a small static F64 leaf value dominating the loop.
   const Type& tv = m.type(v);
-  if (tv.size_class == SizeClass::Static && tv.elem == Elem::F64 &&
-      tv.size() >= 1 && tv.size() <= 64) {
+  if (tv.elem == Elem::F64 && tv.size() >= 1 && tv.size() <= 64) {
     add_leaf_guard(leaves, v, prop);
     return true;
   }

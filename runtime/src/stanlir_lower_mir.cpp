@@ -82,8 +82,7 @@ struct Refuse {
 [[noreturn]] void refuse(std::string why) { throw Refuse{std::move(why)}; }
 
 // The first whole assignment to a container whose size is not known yet:
-// an outer name of deferred size (MirIslandOptions::deferred_outer), or a
-// local the region declares with size zero, as stanc3 declares an inlined
+// a local the region declares with size zero, as stanc3 declares an inlined
 // function's return value. Slots do not resize, so the region is lowered
 // again with the name declared at this shape, which then holds on every
 // path, as the graph lowering adopts it.
@@ -136,14 +135,8 @@ constexpr int64_t kRolledOutcomeMin = int64_t(1) << 14;
 // A loop whose body may break or return under runtime control unrolls only
 // this far: every copy nests inside an If on the flags.
 constexpr int64_t kUnrollFlagsMax = 32;
-// An island whose unrolled loops pass this many ops is lowered again with
-// every loop rolled (lower_mir_island): unrolling copies a body once per
-// trip, so nested loops of up to kUnrollMax trips and inlined functions can
-// make a module of millions of ops, which costs seconds of preparation and
-// hundreds of megabytes before it runs once. A rolled For runs the same
-// statements in the same order.
-constexpr size_t kUnrolledOpBudget = size_t(1) << 17;
-const char* const kOverOpBudget = "unrolled loops exceed the op budget";
+// Whole-model lowering keeps loops rolled first and unrolls only loops that
+// refuse in rolled form.
 // Inlining stops at this many levels of calls, the depth at which the MIR
 // interpreter stops a recursion, unless the program has more functions: a
 // call chain without recursion is at most that deep (inline_too_deep).
@@ -395,11 +388,6 @@ std::string result_key(size_t k) {
 const std::string kTargetDelta =
     "\x01"
     "target_delta";
-// Under compensate_terms: the target terms that this iteration of the
-// region map's loop has added, in order, from zero.
-const std::string kIterTerm =
-    "\x01"
-    "iteration_term";
 
 // Does the code read target(), directly or in a function it calls?
 bool reads_target(const mir::Expr& e, const FunMap* funs,
@@ -781,16 +769,13 @@ class Lowerer {
   }
   Frame& frame() { return frames_.back(); }
 
-  MirIslandOptions opts;
+  ModelLowerOptions opts;
   std::vector<std::string> assigned_outer;
   // Every name that the region's statement assigns anywhere. A loop may
   // assign a name after the statement that reads it, so only a name outside
   // this set certainly holds the caller's value throughout.
   std::set<std::string> region_assigned_;
   int64_t unroll_max = kUnrollMax;
-  // Unrolling refuses (kOverOpBudget) once the module has more ops than
-  // this; 0 means no limit.
-  size_t op_budget = 0;
   // Zero-size local declarations and the shapes that an earlier pass
   // learned for them (AdoptShape).
   std::map<std::string, OuterValue> local_shapes;
@@ -811,11 +796,6 @@ class Lowerer {
   std::map<std::string, int> decl_count_;
   // The region reads target(): target_add also updates kTargetDelta.
   bool track_target_ = false;
-  // compensate_terms: the next rolled loop is the region map's, and
-  // add_to_target then adds into kIterTerm.
-  bool compensate_next_loop_ = false;
-  // MirIslandOptions::roll_outer_loop: the next for loop stays rolled.
-  bool roll_next_loop_ = false;
   // Whole models: every for loop with known bounds stays rolled except
   // those in unroll_loops_, which a refusal inside their rolled form named.
   bool roll_first_ = false;
@@ -887,17 +867,6 @@ class Lowerer {
   // innermost statement being lowered that version_stmt could split and
   // has not yet.
   [[noreturn]] void refuse_unknown_int(std::string why);
-  bool iter_terms_ = false;
-  // Starts tracking when the code reads target().
-  void track_target(const mir::Stmt* s, const mir::Expr* e) {
-    if (opts.in_write_array) return;
-    std::set<std::string> seen;
-    if ((s && reads_target(*s, funs_, &seen)) ||
-        (e && reads_target(*e, funs_, &seen))) {
-      track_target_ = true;
-      scopes_.front()[kTargetDelta] = Binding{known_scalar(0.0, false), true};
-    }
-  }
 
   // --- values
   ValueId materialize(const Val& x);
@@ -1036,8 +1005,8 @@ class Lowerer {
   const mir::Expr& with_argument(const mir::Expr& e, size_t k,
                                  const mir::Expr& arg);
   std::deque<mir::Expr> rewritten_exprs_;
-  // A kernel whose input k is the range `rs[k]` (KernelSite
-  // kDynamicRange), for at most two ranges.
+  // A kernel call with 1 or 2 runtime ranges (OP_LOG_SUM_EXP, OP_PROD_VEC,
+  // OP_DOT), for at most two ranges.
   Val ranged_kernel(uint16_t opcode, const std::vector<RuntimeRange>& rs,
                     Val out, uint8_t variant, uint8_t adjoint_mask,
                     const std::string& name);
@@ -1078,7 +1047,6 @@ class Lowerer {
   void fold_exiting_while(const mir::Stmt& s, int64_t trip, int64_t nested);
   void unroll(const mir::Stmt& s, long k, long hi);
   void rolled_for(const mir::Stmt& s, const Val& lo, const Val& hi);
-  void compensated_for(const mir::Stmt& s, const Val& lo, const Val& hi);
   void while_loop(const mir::Stmt* for_stmt, const mir::Stmt& body,
                   const std::vector<mir::Stmt>& source_body,
                   const mir::Expr* cond, const Val* lo);
@@ -1204,7 +1172,7 @@ class Lowerer {
   Val map_rect(const mir::Expr& e);
   Val reduce_sum(const mir::Expr& e);
   // reduce_sum as an OP_REDUCE_SUM kernel over chunk programs
-  // (MirIslandOptions::reduce_sum), or nothing with a note of why not.
+  // (ModelLowerOptions::reduce_sum), or nothing with a note of why not.
   std::optional<Val> parallel_reduce_sum(const mir::Expr& e,
                                          const mir::FunDef& f,
                                          const std::vector<Val>& args,
@@ -1449,8 +1417,7 @@ class Lowerer {
     size_t columns = 0, column_info = 0, ins = 0, rolled = 0;
     size_t grad_values = 0, grad_partials = 0, grad_bodies = 0;
     RegionId reject_region;
-    bool track_target = false, compensate_next_loop = false;
-    bool roll_next_loop = false, iter_terms = false, prebinding = false;
+    bool track_target = false, prebinding = false;
     // Lowerer loop/statement/versioning logs and deferred/Jacobian state.
     size_t int_loops = 0, seen_stmts = 0;
     size_t versioned_stmts = 0, versioned_lists = 0, origin_log = 0;
@@ -1491,7 +1458,7 @@ Binding* Lowerer::find_local(const std::string& name, size_t* level,
 }
 
 Binding* Lowerer::lookup(const std::string& name) {
-  if (name == kTargetDelta || name == kIterTerm) {
+  if (name == kTargetDelta) {
     auto it = scopes_.front().find(name);
     return it == scopes_.front().end() ? nullptr : &it->second;
   }
@@ -1500,44 +1467,12 @@ Binding* Lowerer::lookup(const std::string& name) {
   return nullptr;
 }
 
-// A caller's name, bound when the region first reads it.
-Binding* Lowerer::extern_binding(const std::string& name, bool read) {
+// A caller's data name, bound when the program first reads it.
+Binding* Lowerer::extern_binding(const std::string& name, bool /*read*/) {
   if (name.empty() || (name[0] == '\x01' && name != kTargetPrefix &&
                        name.rfind(kEmptyStatusPrefix, 0) != 0))
     return nullptr;
-  const auto known = opts.known_ints.find(name);
-  if (known != opts.known_ints.end()) {
-    bind_outer(name, known_scalar((double)known->second, true), false);
-    return &scopes_.front()[name];
-  }
-  const auto known_real = opts.known_reals.find(name);
-  if (known_real != opts.known_reals.end()) {
-    bind_outer(name, known_scalar(known_real->second, false), false);
-    return &scopes_.front()[name];
-  }
-  if (Binding* data = data_binding(name)) return data;
-  OuterValue ov;
-  if (!opts.bind_extern || !opts.bind_extern(name, &ov)) return nullptr;
-  Val v;
-  v.kind = ov.kind;
-  v.leaf = ov.leaf;
-  v.len = ov.len;
-  v.rows = ov.rows;
-  v.cols = ov.cols;
-  v.dims = ov.dims;
-  v.is_int = ov.is_int;
-  if (v.kind == ViewKind::Flat && v.len != 1)
-    refuse("live-in " + name + " has no container view");
-  if (v.len == 0) {
-    v.known = true;
-  } else if (!read) {
-    v = filler(v);
-  } else {
-    v.v = param(v, ov.static_var, ov.active && !ov.is_int);
-    ins_.push_back(LiveIn{name, v.len, ov.active && !ov.is_int, ov.static_var});
-  }
-  bind_outer(name, v, ov.static_var);
-  return &scopes_.front()[name];
+  return data_binding(name);
 }
 
 Binding* Lowerer::data_binding(const std::string& name) {
@@ -1554,7 +1489,7 @@ Binding* Lowerer::data_binding(const std::string& name) {
   if (values.empty()) {
     v.known = true;
   } else if (v.scalar()) {
-    // Data never changes: a scalar folds, as known_reals does.
+    // Data never changes: a scalar folds.
     v.known = true;
     v.kv = values;
   } else {
@@ -2246,7 +2181,6 @@ std::vector<std::string> Lowerer::carried_names(const mir::Stmt& body) {
     if (empty_status(name)) carried.push_back(kEmptyStatusPrefix + name);
   }
   if (track_target_) carried.push_back(kTargetDelta);
-  if (iter_terms_) carried.push_back(kIterTerm);
   return carried;
 }
 
@@ -2289,9 +2223,7 @@ void Lowerer::for_stmt(const mir::Stmt& s) {
   const bool moving_bound = moves(s.upper) || effect_bound;
   const bool must_unroll =
       roll_first_ && unroll_loops_ && unroll_loops_->count(origin(&s)) != 0;
-  const bool roll =
-      roll_first_ ? !must_unroll : opts.roll_loops || roll_next_loop_;
-  roll_next_loop_ = false;
+  const bool roll = roll_first_ && !must_unroll;
   if (lo.known && hi.known && !roll && !moving_bound) {
     const long first = (long)lo.kv[0], last = (long)hi.kv[0];
     if (last < first) return;
@@ -2307,8 +2239,6 @@ void Lowerer::for_stmt(const mir::Stmt& s) {
       return;
     }
   }
-  if ((exits || moving_bound) && compensate_next_loop_)
-    refuse("a budget region map that may exit early");
   // A refusal inside the rolled form that lower_model would answer by
   // unrolling this loop is answered here (LoopSnapshot): when the loop
   // would unroll within the limits of a retry, and has not stayed rolled
@@ -2395,8 +2325,7 @@ void Lowerer::for_stmt(const mir::Stmt& s) {
       caught.emplace(r);
     }
     if (!caught) break;
-    if (!open.at || caught->why == kOverOpBudget ||
-        caught->refused_loop != self) {
+    if (!open.at || caught->refused_loop != self) {
       throw std::move(*caught);
     }
     // lower_model_once's exact priority: a loop nested in this one that made
@@ -2485,9 +2414,6 @@ Lowerer::LoopSnapshot Lowerer::take_snapshot() {
   at.grad_bodies = grad_values_.bodies.size();
   at.reject_region = reject_region_;
   at.track_target = track_target_;
-  at.compensate_next_loop = compensate_next_loop_;
-  at.roll_next_loop = roll_next_loop_;
-  at.iter_terms = iter_terms_;
   at.prebinding = prebinding_;
   at.int_loops = int_loops_.size();
   at.seen_stmts = seen_stmts_.size();
@@ -2537,9 +2463,6 @@ void Lowerer::restore_snapshot(const LoopSnapshot& at) {
   rolled_.resize(at.rolled);
   reject_region_ = at.reject_region;
   track_target_ = at.track_target;
-  compensate_next_loop_ = at.compensate_next_loop;
-  roll_next_loop_ = at.roll_next_loop;
-  iter_terms_ = at.iter_terms;
   prebinding_ = at.prebinding;
   int_loops_.resize(at.int_loops);
   grad_values_.values.resize(at.grad_values);
@@ -2557,7 +2480,6 @@ void Lowerer::restore_snapshot(const LoopSnapshot& at) {
 
 void Lowerer::unroll(const mir::Stmt& s, long k, long hi) {
   for (; k <= hi; ++k) {
-    if (op_budget && m_.num_ops() > op_budget) refuse(kOverOpBudget);
     push_scope();
     bind(s.loopvar, known_scalar((double)k, true), false);
     stmts(s.body);
@@ -2581,12 +2503,6 @@ void Lowerer::unroll(const mir::Stmt& s, long k, long hi) {
 }
 
 void Lowerer::rolled_for(const mir::Stmt& s, const Val& lo, const Val& hi) {
-  if (compensate_next_loop_) {
-    compensate_next_loop_ = false;
-    compensated_for(s, lo, hi);
-    return;
-  }
-
   mir::Stmt body;
   body.kind = mir::Stmt::SList;
   body.body = s.body;
@@ -2636,118 +2552,6 @@ void Lowerer::rolled_for(const mir::Stmt& s, const Val& lo, const Val& hi) {
         int_loops_.push_back(origin(&s));
         break;
       }
-}
-
-// The region map's loop under compensate_terms. Each iteration adds its
-// target terms in order, from zero, into one term (kIterTerm), and the loop
-// adds the terms as CompensatedSum does (pairwise_sum.hpp): term k goes to
-// lane k % 4 with Knuth's two-sum, and the lanes combine pairwise at the
-// end. The carried lanes rotate by one each iteration, so the term always
-// goes to the first of them; after n iterations lane j is at (j - n) mod 4.
-// Up to kPlainSumMax terms are added in order instead, as sum_grouped does.
-void Lowerer::compensated_for(const mir::Stmt& s, const Val& lo,
-                              const Val& hi) {
-  if (!lo.known || !hi.known) refuse("a budget region map needs known bounds");
-  if (track_target_) refuse("target() in a budget region map");
-  const int64_t n =
-      std::max<int64_t>(0, (int64_t)hi.kv[0] - (int64_t)lo.kv[0] + 1);
-  const bool plain = n <= kPlainSumMax;
-  mir::Stmt body;
-  body.kind = mir::Stmt::SList;
-  body.body = s.body;
-  const std::vector<std::string> names = carried_names(body);
-  std::vector<Val> shapes;
-  std::vector<ValueId> init;
-  for (const std::string& name : names) {
-    shapes.push_back(lookup(name)->val);
-    init.push_back(materialize(shapes.back()));
-  }
-  const size_t n_sums = plain ? 1 : 8;
-  for (size_t k = 0; k < n_sums; ++k) init.push_back(b_.constant(0.0));
-  const ValueId lo_v = materialize(lo), hi_v = materialize(hi);
-  const auto rebind = [&](const std::vector<ValueId>& values) {
-    for (size_t k = 0; k < names.size(); ++k) {
-      Val v = shapes[k];
-      v.known = false;
-      v.kv.clear();
-      v.v = values[k];
-      lookup(names[k])->val = v;
-    }
-  };
-  iter_terms_ = true;
-  const std::vector<ValueId> outs = b_.for_loop(
-      lo_v, hi_v, init, [&](ValueId i, const std::vector<ValueId>& carried) {
-        rebind(carried);
-        scopes_.front()[kIterTerm] = Binding{known_scalar(0.0, false), true};
-        push_scope();
-        bind(kBreak, known_scalar(0, true), false);
-        bind(kContinue, known_scalar(0, true), false);
-        Val iv;
-        iv.is_int = true;
-        iv.v = i;
-        loop_index_domain(i, lo, hi);
-        bind(s.loopvar, iv, false);
-        stmts(s.body);
-        pop_scope();
-        std::vector<ValueId> ys;
-        for (size_t k = 0; k < names.size(); ++k) {
-          const Val cur = lookup(names[k])->val;
-          if (!same_shape(cur, shapes[k]) || cur.is_int != shapes[k].is_int)
-            refuse("loop changes the type of " + names[k]);
-          ys.push_back(materialize(cur));
-        }
-        const ValueId term = materialize(scopes_.front()[kIterTerm].val);
-        const ValueId* sums = carried.data() + names.size();
-        if (plain) {
-          ys.push_back(b_.binary(BinaryOp::Add, sums[0], term));
-          return ys;
-        }
-        const ValueId a = sums[0];
-        const ValueId sum = b_.binary(BinaryOp::Add, a, term);
-        const ValueId part = b_.binary(BinaryOp::Sub, sum, a);
-        const ValueId error = b_.binary(
-            BinaryOp::Add,
-            b_.binary(BinaryOp::Sub, a, b_.binary(BinaryOp::Sub, sum, part)),
-            b_.binary(BinaryOp::Sub, term, part));
-        for (int k : {1, 2, 3}) ys.push_back(sums[k]);
-        ys.push_back(sum);
-        for (int k : {5, 6, 7}) ys.push_back(sums[k]);
-        ys.push_back(b_.binary(BinaryOp::Add, sums[4], error));
-        return ys;
-      });
-  iter_terms_ = false;
-  scopes_.front().erase(kIterTerm);
-  rebind(outs);
-  const ValueId* sums = outs.data() + names.size();
-  if (plain) {
-    b_.target_add(sums[0]);
-    return;
-  }
-  ValueId lane[4], err[4];
-  for (int j = 0; j < 4; ++j) {
-    const int at = (int)(((j - n) % 4 + 4) % 4);
-    lane[j] = sums[at];
-    err[j] = sums[4 + at];
-  }
-  for (int width = 4; width > 1; width /= 2) {
-    for (int j = 0; j < width / 2; ++j) {
-      const ValueId x = lane[2 * j], y = lane[2 * j + 1];
-      const ValueId sum = b_.binary(BinaryOp::Add, x, y);
-      const ValueId part = b_.binary(BinaryOp::Sub, sum, x);
-      const ValueId e = b_.binary(
-          BinaryOp::Add,
-          b_.binary(BinaryOp::Sub, x, b_.binary(BinaryOp::Sub, sum, part)),
-          b_.binary(BinaryOp::Sub, y, part));
-      lane[j] = sum;
-      err[j] =
-          b_.binary(BinaryOp::Add,
-                    b_.binary(BinaryOp::Add, err[2 * j], err[2 * j + 1]), e);
-    }
-  }
-  // An infinite or NaN total keeps no correction: lane - lane is NaN then.
-  const ValueId gap = b_.binary(BinaryOp::Sub, lane[0], lane[0]);
-  b_.target_add(b_.select(b_.cmp(CmpOp::Eq, gap, gap),
-                          b_.binary(BinaryOp::Add, lane[0], err[0]), lane[0]));
 }
 
 // A While for `while (cond)`, and for a for loop that may exit early or
@@ -2850,7 +2654,6 @@ void Lowerer::while_stmt(const mir::Stmt& s) {
       const Val c = expr(s.cond);
       if (!c.scalar() || !c.known) break;
       if (c.kv[0] == 0.0) return;
-      if (op_budget && m_.num_ops() > op_budget) refuse(kOverOpBudget);
       push_scope();
       stmts(s.body);
       pop_scope();
@@ -2879,7 +2682,6 @@ void Lowerer::fold_exiting_while(const mir::Stmt& s, int64_t trip,
     const Val c = expr(s.cond);
     if (!c.scalar() || !c.known) break;
     if (c.kv[0] == 0.0) return;
-    if (op_budget && m_.num_ops() > op_budget) refuse(kOverOpBudget);
     push_scope();
     stmts(s.body);
     pop_scope();
@@ -3413,18 +3215,17 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
     if (oriented(base.kind) && oriented(rhs.kind) && rhs.kind != base.kind)
       refuse("assignment logical view mismatch for " + s.lhs);
     if (base.len == 0 && !base.scalar() && rhs.len != 0) {
-      const bool deferred = outer && opts.deferred_outer.count(s.lhs);
       const auto zd = outer ? zero_decls_.end() : zero_decls_.find(s.lhs);
       const bool local = zd != zero_decls_.end();
       // stan::model::assign checks the extents that the destination has
       // before it takes the value's: an array[2] of empty matrices still
       // needs two.
       const std::string message = whole_assign_message(s.lhs, base, rhs);
-      if ((deferred || local) && !message.empty()) {
+      if (local && !message.empty()) {
         deferred_error(MessageError::InvalidArgument, message);
         return;
       }
-      if (deferred || local) {
+      if (local) {
         if (rhs.kind != base.kind || rhs.leaf != base.leaf ||
             (base.kind == ViewKind::Array &&
              rhs.dims.size() != base.dims.size()))
@@ -3452,9 +3253,7 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
       // Once an assignment of the adopted size has run on every path to
       // this one (its empty status is known 0), the container holds that
       // size here as in Stan, and Stan's check below applies.
-      const bool adopted = outer ? opts.entered_empty.count(s.lhs) != 0 ||
-                                       opts.empty_status_in.count(s.lhs) != 0
-                                 : adopted_.count(s.lhs) != 0;
+      const bool adopted = !outer && adopted_.count(s.lhs) != 0;
       const Binding* status = adopted ? empty_status(s.lhs) : nullptr;
       const bool sized = status && status->val.known && status->val.scalar() &&
                          status->val.kv[0] == 0.0;
@@ -3743,24 +3542,6 @@ void Lowerer::target_add(const mir::Stmt& s) {
 
 void Lowerer::add_to_target(const Val& v) {
   const ValueId x = materialize(v);
-  if (iter_terms_) {
-    // TargetAdd's order: the elements one at a time.
-    Binding& term = scopes_.front()[kIterTerm];
-    ValueId acc = materialize(term.val);
-    if (v.scalar()) {
-      acc = b_.binary(BinaryOp::Add, acc, x);
-    } else {
-      for (int64_t k = 0; k < v.len; ++k)
-        acc = b_.binary(BinaryOp::Add, acc,
-                        b_.extract(x, {b_.constant_i32((int32_t)k)}));
-    }
-    Val next = known_scalar(0.0, false);
-    next.known = false;
-    next.kv.clear();
-    next.v = acc;
-    term.val = next;
-    return;
-  }
   b_.target_add(x);
   if (track_target_) track_target_delta(v, x);
 }
@@ -3941,11 +3722,6 @@ Binding* Lowerer::empty_status(const std::string& name) {
   if (frames_.size() != 1) return nullptr;
   for (size_t k = 1; k < scopes_.size(); ++k)
     if (scopes_[k].count(name)) return nullptr;
-  if (opts.entered_empty.count(name)) {
-    bind_outer(key, known_scalar(1.0, false), false);
-    return &scopes_.front()[key];
-  }
-  if (opts.empty_status_in.count(name)) return extern_binding(key, true);
   return nullptr;
 }
 
@@ -6610,7 +6386,6 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
                         nullptr, &check))
     refuse(e.name + ": graph kernel is unavailable");
   if (inner.scratch_len != check.scratch_len || inner.stateful ||
-      inner.dyn_lengths != 0 ||
       (plan.activity_mask != 0 && inner.backward == nullptr))
     refuse(e.name + ": integer outcomes must be known");
   call->kernel = find_kernel(spec.opcode);
@@ -8212,17 +7987,13 @@ const mir::Expr& Lowerer::with_argument(const mir::Expr& e, size_t k,
 Val Lowerer::ranged_kernel(uint16_t opcode, const std::vector<RuntimeRange>& rs,
                            Val out, uint8_t variant, uint8_t adjoint_mask,
                            const std::string& name) {
-  // The kernel sees elements lo..hi of input k as its whole input k
-  // (apply_dynamic_range); the bounds of range k are inputs n + 2k and
-  // n + 2k + 1, read again by the backward to place the adjoint.
+  // The kernel reads elements lo..hi of input k as a slice of input k; the
+  // bounds of range k are inputs n + 2k and n + 2k + 1, read again by the
+  // backward to place the adjoint.
   const int n = (int)rs.size();
   if (n < 1 || n > 2) refuse(name + ": a kernel takes one or two ranges");
   std::vector<int64_t> lens;
-  int64_t capacity = 0;
-  for (const RuntimeRange& r : rs) {
-    lens.push_back(r.base.len);
-    capacity = std::max(capacity, r.base.len);
-  }
+  for (const RuntimeRange& r : rs) lens.push_back(r.base.len);
   lens.insert(lens.end(), (size_t)(2 * n), 1);
   KernelSite site;
   if (!bind_kernel_site(opcode, variant, lens, 1, {}, nullptr, &site))
@@ -8238,9 +8009,6 @@ Val Lowerer::ranged_kernel(uint16_t opcode, const std::vector<RuntimeRange>& rs,
   }
   site.primal_read_mask = (uint8_t)(reads | bounds);
   site.adjoint_mask = adjoint_mask & ranged;
-  site.dyn_lengths = (uint8_t)(ranged | kDynamicRange);
-  site.dyn_extent_in = (int8_t)n;
-  site.dyn_capacity = capacity;
   const uint32_t at = b_.add_site(std::move(site));
   std::vector<ValueId> bound_ins;
   for (const RuntimeRange& r : rs) {
@@ -9626,7 +9394,7 @@ Val Lowerer::call(const mir::Expr& e) {
 }
 
 // A call of data that no rule above lowers, evaluated once by the host's
-// data interpreter (MirIslandOptions::extern_value): a constant of the
+// data interpreter (ModelLowerOptions::extern_value): a constant of the
 // program.
 std::optional<Val> Lowerer::extern_value(const mir::Expr& e) {
   // stanc may mark such a call autodiffable in the model block; the host
@@ -9730,249 +9498,10 @@ std::shared_ptr<StanLirProgram> finish_program(std::shared_ptr<Module> m,
   return p;
 }
 
-// A vector live-in that the program reads only through Extracts at constant
-// positions needs only the window between the first and last of them: the
-// caller then copies that window in, and the indices count from its start.
-// Each constant belongs to one op (Builder does not share them), so an index
-// used once can move in place. Returns each live-in's offset.
-std::vector<int64_t> window_live_ins(Module& m, uint32_t fn,
-                                     std::vector<LiveIn>& ins,
-                                     std::vector<bool>* windowed) {
-  Function& f = m.functions[fn];
-  std::vector<int64_t> offsets(ins.size(), 0);
-  windowed->assign(ins.size(), false);
-  if (f.params.size() != ins.size()) return offsets;
-  std::vector<uint32_t> uses(m.types.size(), 0);
-  std::vector<OpId> def(m.types.size());
-  for (uint32_t k = 0; k < (uint32_t)m.num_ops(); ++k) {
-    const OpId id{k};
-    const Op op = m.op(id);
-    for (int i = 0; i < op.n_in; ++i) ++uses[m.in(op, i).v];
-    for (int i = 0; i < op.n_out; ++i) def[m.out(op, i).v] = id;
-  }
-  for (const ValueId& r : f.results) ++uses[r.v];
-  for (size_t k = 0; k < ins.size(); ++k) {
-    const ValueId p = f.params[k];
-    const Type t = m.type(p);
-    if (t.rank != 1 || t.elem != Elem::F64 || t.size() < 2) continue;
-    std::vector<OpId> extracts;
-    bool eligible = uses[p.v] > 0;
-    for (uint32_t j = 0; eligible && j < (uint32_t)m.num_ops(); ++j) {
-      const OpId jid{j};
-      const Op op = m.op(jid);
-      bool reads = false;
-      for (int i = 0; i < op.n_in; ++i) reads = reads || m.in(op, i) == p;
-      if (!reads) continue;
-      if (op.kind != OpKind::Extract || op.n_in != 2 || m.in(op, 0) != p ||
-          m.in(op, 1) == p) {
-        eligible = false;
-        break;
-      }
-      const ValueId at = m.in(op, 1);
-      const OpId d = def[at.v];
-      if (!d.valid() || m.op(d).kind != OpKind::Const || uses[at.v] != 1 ||
-          m.type(at).elem != Elem::I32) {
-        eligible = false;
-        break;
-      }
-      extracts.push_back(jid);
-    }
-    // Every use of the parameter is one of these Extracts.
-    if (!eligible || extracts.size() != uses[p.v]) continue;
-    int64_t lo = t.size(), hi = -1;
-    for (OpId j : extracts) {
-      const Op c = m.op(def[m.in(m.op(j), 1).v]);
-      const int64_t at = (int64_t)m.pool[c.aux];
-      lo = std::min(lo, at);
-      hi = std::max(hi, at);
-    }
-    if (lo < 0 || hi >= t.size()) continue;
-    const int64_t width = hi - lo + 1;
-    if (width >= t.size()) continue;
-    for (OpId j : extracts) {
-      const Op c = m.op(def[m.in(m.op(j), 1).v]);
-      m.pool[c.aux] -= (double)lo;
-    }
-    Type narrowed = t;
-    narrowed.dims[0] = (int32_t)width;
-    m.types[p.v] = narrowed;
-    ins[k].len = width;
-    offsets[k] = lo;
-    (*windowed)[k] = true;
-  }
-  return offsets;
-}
-
 LowerResult refused(std::string why) {
   LowerResult r;
   r.why = std::move(why);
   return r;
-}
-
-LowerResult lower_island_once(
-    const mir::Stmt* s, const mir::Expr* e, const MirIslandOptions& options,
-    ProgramKind kind, int64_t unroll_max, size_t op_budget,
-    const std::map<std::string, OuterValue>& local_shapes) {
-  auto m = std::make_shared<Module>();
-  Lowerer L(*m, options.funs);
-  L.opts = options;
-  L.unroll_max = unroll_max;
-  L.op_budget = op_budget;
-  L.local_shapes = local_shapes;
-  if (s) {
-    std::vector<std::string> names;
-    std::set<std::string> declared;
-    assigned_in(*s, &names, &declared);
-    L.region_assigned_.insert(names.begin(), names.end());
-  }
-  try {
-    L.begin(FunctionRole::LogProb);
-    Frame& top = L.frame();
-    top.propto = options.propto;
-    if (options.formal_autodiff) {
-      top.typed = true;
-      top.formals = *options.formal_autodiff;
-      top.locals = options.locals_autodiff;
-    }
-    for (const auto& entry : options.undeclared_outer)
-      L.bind_outer(entry.first, filler(val_of(entry.second)),
-                   entry.second.static_var);
-    L.track_target(s, e);
-    L.compensate_next_loop_ = options.compensate_terms;
-    L.roll_next_loop_ = options.roll_outer_loop;
-    std::vector<ValueId> results;
-    std::vector<LiveOut> outs;
-    if (s) L.stmt(*s);
-    if (L.compensate_next_loop_) refuse("the budget region map has no loop");
-    if (e) {
-      const Val v = L.expr(*e);
-      L.expr_view_ = v;
-      results.push_back(L.materialize(v));
-      outs.push_back(LiveOut{"value", v.scalar() ? 1 : v.len, v.is_int});
-    }
-    const std::vector<std::string>& names = options.live_out_names.empty()
-                                                ? L.assigned_outer
-                                                : options.live_out_names;
-    std::vector<OuterValue> views;
-    std::map<std::string, long> folded;
-    if (e) {
-      // The expression's own view was recorded with its value above.
-      const Val v = L.expr_view_;
-      OuterValue ov;
-      ov.kind = v.kind;
-      ov.leaf = v.leaf;
-      ov.len = v.scalar() ? 1 : v.len;
-      ov.rows = v.rows;
-      ov.cols = v.cols;
-      ov.dims = v.dims;
-      ov.is_int = v.is_int;
-      views.push_back(ov);
-    }
-    for (const std::string& name : names) {
-      const Binding* b = L.lookup(name);
-      if (!b) refuse("live-out " + name + " has no value");
-      const Val& v = b->val;
-      if (options.live_out_names.empty() && v.is_int && v.scalar() && v.known &&
-          v.kv.size() == 1 && options.known_ints.count(name)) {
-        folded[name] = (long)v.kv[0];
-        continue;
-      }
-      results.push_back(L.materialize(v));
-      outs.push_back(LiveOut{name, v.scalar() ? 1 : v.len, v.is_int});
-      OuterValue ov;
-      ov.kind = v.kind;
-      ov.leaf = v.leaf;
-      ov.len = v.scalar() ? 1 : v.len;
-      ov.rows = v.rows;
-      ov.cols = v.cols;
-      ov.dims = v.dims;
-      ov.is_int = v.is_int;
-      ov.static_var = b->var_type;
-      views.push_back(ov);
-    }
-    // The empty status of each live-out that a path may leave unassigned,
-    // after the values.
-    if (options.live_out_names.empty()) {
-      for (const std::string& name : names) {
-        const auto found = L.scopes_.front().find(kEmptyStatusPrefix + name);
-        if (found == L.scopes_.front().end()) continue;
-        const Val& st = found->second.val;
-        if (st.known && st.kv[0] == 0.0) continue;
-        results.push_back(L.materialize(st));
-        outs.push_back(LiveOut{kEmptyStatusPrefix + name, 1, false});
-        views.push_back(OuterValue{});
-        views.back().static_var = false;
-      }
-    }
-    L.builder().set_results(results);
-    std::vector<int64_t> in_offsets(L.ins_.size(), 0);
-    std::vector<bool> in_windowed(L.ins_.size(), false);
-    if (kind == ProgramKind::Island)
-      in_offsets = window_live_ins(*m, L.fn_, L.ins_, &in_windowed);
-    if (options.max_plain_ops != 0 && m->num_ops() > options.max_plain_ops)
-      return refused("body program too large: " + std::to_string(m->num_ops()) +
-                     " ops");
-    // A region with no live-out and no target term (a check that may
-    // reject) has no adjoint to carry: its program runs values only.
-    const bool gradient = !options.in_write_array &&
-                          (!results.empty() || has_op(*m, {OpKind::TargetAdd}));
-    auto p = finish_program(m, L.fn_, gradient, false);
-    // The cap is on the frame the program runs in: values after versions
-    // of one container share storage, and the largest adjoint array. The
-    // sum of every SSA value's size counts each Insert into a container
-    // as a whole new copy, which no buffer holds.
-    if (options.max_plain_cells != 0) {
-      int64_t n_adj = 0;
-      for (const Function& f : m->functions) n_adj = std::max(n_adj, f.n_adj);
-      const int64_t cells = m->n_vals + n_adj;
-      if (cells > options.max_plain_cells)
-        return refused("body program too large: " + std::to_string(cells) +
-                       " value cells");
-    }
-    if (options.in_write_array) p->wa_fn = L.fn_;
-    p->kind = kind;
-    p->ins = L.ins_;
-    p->outs = std::move(outs);
-    LowerResult r;
-    r.in_offsets = std::move(in_offsets);
-    r.in_windowed = std::move(in_windowed);
-    r.ok = true;
-    r.program = std::move(p);
-    r.out_views = std::move(views);
-    r.folded_ints = std::move(folded);
-    return r;
-  } catch (const Refuse& r) {
-    return refused(r.why);
-  } catch (const std::bad_alloc&) {
-    throw;
-  } catch (const std::exception& error) {
-    return refused(error.what());
-  }
-}
-
-LowerResult lower_island(const mir::Stmt* s, const mir::Expr* e,
-                         const MirIslandOptions& options, ProgramKind kind,
-                         int64_t unroll_max = kUnrollMax,
-                         size_t op_budget = 0) {
-  MirIslandOptions o = options;
-  std::map<std::string, OuterValue> local_shapes;
-  // Each pass sizes one more name, so this ends.
-  while (true) {
-    try {
-      return lower_island_once(s, e, o, kind, unroll_max, op_budget,
-                               local_shapes);
-    } catch (const AdoptShape& adopt) {
-      if (adopt.local) {
-        if (!local_shapes.emplace(adopt.name, adopt.view).second)
-          return refused("internal: " + adopt.name + " sized twice");
-      } else {
-        if (!o.deferred_outer.erase(adopt.name))
-          return refused("internal: " + adopt.name + " sized twice");
-        o.undeclared_outer[adopt.name] = adopt.view;
-        if (adopt.view.len != 0) o.entered_empty.insert(adopt.name);
-      }
-    }
-  }
 }
 
 bool supported_callback_view(const mir::UnsizedView& view) {
@@ -10187,26 +9716,6 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
 
 }  // namespace
 
-LowerResult lower_mir_island(const mir::Stmt* s, const mir::Expr* e,
-                             const MirIslandOptions& options) {
-  LowerResult r = lower_island(s, e, options, ProgramKind::Island, kUnrollMax,
-                               options.roll_loops ? 0 : kUnrolledOpBudget);
-  if (r.ok) return r;
-  if (r.why == kOverOpBudget) {
-    MirIslandOptions rolled = options;
-    rolled.roll_loops = true;
-    LowerResult small = lower_island(s, e, rolled, ProgramKind::Island);
-    if (small.ok) return small;
-    // A rolled body that needs a loop variable as a compile-time integer
-    // keeps the unrolled form.
-    r = lower_island(s, e, options, ProgramKind::Island);
-    if (r.ok) return r;
-  }
-  LowerResult unrolled =
-      lower_island(s, e, options, ProgramKind::Island, kUnrollRetryMax);
-  return unrolled.ok ? unrolled : r;
-}
-
 ValueId lower_stdlib_part(Builder& b, uint32_t fn, const mir::FunDef& f,
                           const StdlibPartCall& call) {
   Lowerer lowerer(b.module(), call.funs);
@@ -10238,7 +9747,7 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
     auto m = std::make_shared<Module>();
     Lowerer L(*m, funs);
     L.opts.funs = funs;
-    // MirIslandOptions::include_jacobian does not matter here: a partial sum
+    // ModelLowerOptions::include_jacobian does not matter here: a partial sum
     // function is an _lpdf or _lpmf function, and Stan allows `jacobian +=`
     // and calls of `_jacobian` functions only in transformed parameters and
     // in other `_jacobian` functions.
@@ -10302,8 +9811,8 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
 }
 
 LowerResult lower_model_once(
-    const std::vector<mir::Stmt>& body, const MirIslandOptions& options,
-    const ModelPasses& passes, int64_t unroll_max, size_t op_budget,
+    const std::vector<mir::Stmt>& body, const ModelLowerOptions& options,
+    const ModelPasses& passes, int64_t unroll_max,
     const std::map<std::string, OuterValue>& local_shapes,
     std::set<const mir::Stmt*>& unroll_loops,
     std::set<const mir::Stmt*>& version_stmts, const mir::Stmt** refused_loop,
@@ -10317,7 +9826,6 @@ LowerResult lower_model_once(
   *version = nullptr;
   *refused_loop = nullptr;
   L.unroll_max = unroll_max;
-  L.op_budget = op_budget;
   L.local_shapes = local_shapes;
   L.whole_model_ = true;
   L.passes_ = &passes;
@@ -10396,7 +9904,7 @@ LowerResult lower_model_once(
     run_model_pipeline(*m, L.fn_, passes, wa, !wa);
     auto p = finish_program(m, L.fn_, !wa, false, true, !wa);
     if (wa) p->wa_fn = L.fn_;
-    p->kind = ProgramKind::Island;
+    p->kind = ProgramKind::Model;
     p->ins = L.ins_;
     // Zero-length outputs have no result; the runner sees only the others.
     std::vector<LiveOut> live;
@@ -10440,10 +9948,9 @@ LowerResult lower_model_once(
 }
 
 LowerResult lower_model(const std::vector<mir::Stmt>& body,
-                        const MirIslandOptions& options,
-                        const ModelPasses& passes, int64_t unroll_max,
-                        size_t op_budget) {
-  MirIslandOptions o = options;
+                        const ModelLowerOptions& options,
+                        const ModelPasses& passes, int64_t unroll_max) {
+  ModelLowerOptions o = options;
   std::map<std::string, OuterValue> local_shapes;
   std::set<const mir::Stmt*> unroll_loops, version_stmts;
   int restarts = 0;
@@ -10451,7 +9958,7 @@ LowerResult lower_model(const std::vector<mir::Stmt>& body,
     try {
       const mir::Stmt* refused_loop = nullptr;
       const mir::Stmt* version = nullptr;
-      LowerResult r = lower_model_once(body, o, passes, unroll_max, op_budget,
+      LowerResult r = lower_model_once(body, o, passes, unroll_max,
                                        local_shapes, unroll_loops,
                                        version_stmts, &refused_loop, &version);
       // A refusal inside a rolled loop: lower again with it unrolled.
@@ -10485,11 +9992,11 @@ LowerResult lower_model(const std::vector<mir::Stmt>& body,
 }  // namespace
 
 LowerResult lower_mir_model(const std::vector<mir::Stmt>& body,
-                            const MirIslandOptions& options,
+                            const ModelLowerOptions& options,
                             const ModelPasses& passes) {
   // Loops stay rolled; lower_model unrolls the ones whose bodies refuse
   // in rolled form, one at a time.
-  return lower_model(body, options, passes, kUnrollMax, 0);
+  return lower_model(body, options, passes, kUnrollMax);
 }
 
 LowerResult compile_ode_callback(const mir::FunDef& f, const FunMap& funs,

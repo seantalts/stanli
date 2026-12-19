@@ -15,16 +15,8 @@
 namespace stanli {
 namespace {
 
-#if defined(__GNUC__) || defined(__clang__)
-#define STANLI_ALIGN_FUNCTION_64 __attribute__((aligned(64)))
-#else
-#define STANLI_ALIGN_FUNCTION_64
-#endif
-
 // OP_MATVEC: out = X * beta, X data laid out COLUMN-major (Stan/Eigen
 // convention), idata = {rows, cols}. X as a parameter is out of scope.
-// With dynamic lengths the output may carry a live row count below the
-// capacity in idata, with X's live entries packed at the front.
 #ifdef STANLI_ACCELERATE
 bool use_blas_gemv(int64_t rows, int64_t cols) {
   const blas::Thresholds& t = blas::thresholds();
@@ -37,10 +29,10 @@ bool use_blas_gemv(int64_t rows, int64_t cols) {
 void matvec_fwd(KernelCtx& ctx) {
   // A data X that pass_sparse_data_products compressed.
   if (ctx.udata != nullptr && sparse_matvec_forward(ctx)) return;
-  const int64_t rows = ctx.dyn_lengths ? ctx.out.len : ctx.idata[0];
-  const int64_t cols = live_product_cols(ctx, 2);
+  const int64_t rows = ctx.idata[0];
+  const int64_t cols = ctx.idata[1];
 #ifdef STANLI_ACCELERATE
-  if (!ctx.dyn_lengths && use_blas_gemv(rows, cols)) {
+  if (use_blas_gemv(rows, cols)) {
     blas::gemv(false, rows, cols, 1.0, ctx.in[0].data, rows, ctx.in[1].data,
                0.0, ctx.out.data);
     return;
@@ -53,11 +45,11 @@ void matvec_fwd(KernelCtx& ctx) {
 }
 void matvec_bwd(KernelCtx& ctx) {
   if (ctx.udata != nullptr && sparse_matvec_backward(ctx)) return;
-  const int64_t rows = ctx.dyn_lengths ? ctx.out_adj_vec.len : ctx.idata[0];
-  const int64_t cols = live_product_cols(ctx, 2);
+  const int64_t rows = ctx.idata[0];
+  const int64_t cols = ctx.idata[1];
   if (ctx.in_adj[1].data != nullptr) {
 #ifdef STANLI_ACCELERATE
-    if (!ctx.dyn_lengths && use_blas_gemv(rows, cols)) {
+    if (use_blas_gemv(rows, cols)) {
       blas::gemv(true, rows, cols, 1.0, ctx.in[0].data, rows,
                  ctx.out_adj_vec.data, 1.0, ctx.in_adj[1].data);
       return;
@@ -145,7 +137,11 @@ void sliding_sum_bwd(KernelCtx& ctx) {
 // ascending order and rescaled where a partial product would overflow or
 // underflow (scaled_product); 1 for an empty runtime range.
 void prod_vec_fwd(KernelCtx& ctx) {
-  ctx.out.data[0] = scaled_product(ctx.in[0].data, ctx.in[0].len);
+  const CheckedRange r =
+      ctx.n_in == 3
+          ? checked_range(ctx.in[1].data[0], ctx.in[2].data[0], ctx.in[0].len)
+          : CheckedRange{0, ctx.in[0].len};
+  ctx.out.data[0] = scaled_product(ctx.in[0].data + r.begin, r.len);
 }
 // The pullback of the plain left-to-right product x0 * x1 * ... * x(n-1),
 // for the inputs the guarded paths below refuse: non-finite values, and
@@ -154,15 +150,13 @@ void prod_vec_fwd(KernelCtx& ctx) {
 // forms, in the same order: the prefix products forward, then a suffix that
 // starts at the seed and takes in one factor per step. IEEE arithmetic then
 // gives the same NaN, infinity and zero for any number of zeros.
-void prod_vec_bwd_fallback(KernelCtx& ctx) {
-  const int64_t n = ctx.in[0].len;
-  const double* x = ctx.in[0].data;
-  double* adj = ctx.in_adj[0].data;
-  ScratchMark scratch(ctx_scratch(ctx));
+void prod_vec_bwd_fallback(const double* x, int64_t n, double dout, double* adj,
+                           ScratchArena* arena) {
+  ScratchMark scratch(arena);
   double* prefix = scratch.alloc<double>(static_cast<size_t>(n));
   prefix[0] = x[0];
   for (int64_t i = 1; i < n; ++i) prefix[i] = prefix[i - 1] * x[i];
-  double s = ctx.out_adj;
+  double s = dout;
   for (int64_t i = n - 1; i > 0; --i) {
     adj[i] += s * prefix[i - 1];
     s *= x[i];
@@ -206,20 +200,26 @@ bool prod_vec_bwd_in_range(const double* x, int64_t n, double dout,
 }
 
 void prod_vec_bwd(KernelCtx& ctx) {
-  double* adj = ctx.in_adj[0].data;
-  if (!adj) return;
-  const int64_t n = ctx.in[0].len;
+  double* adj_base = ctx.in_adj[0].data;
+  if (!adj_base) return;
+  const CheckedRange r =
+      ctx.n_in == 3
+          ? checked_range(ctx.in[1].data[0], ctx.in[2].data[0], ctx.in[0].len)
+          : CheckedRange{0, ctx.in[0].len};
+  const int64_t n = r.len;
   if (n <= 0) return;
+  double* adj = adj_base + r.begin;
   const double dout = ctx.out_adj;
   if (n == 1) {
     adj[0] += dout;
     return;
   }
-  const double* x = ctx.in[0].data;
+  const double* x = ctx.in[0].data + r.begin;
+  ScratchArena* arena = ctx_scratch(ctx);
   if (prod_vec_bwd_in_range(x, n, dout, adj)) return;
   constexpr double kMinNormal = std::numeric_limits<double>::min();
   if (!std::isfinite(dout) || (dout != 0.0 && std::fabs(dout) < kMinNormal)) {
-    prod_vec_bwd_fallback(ctx);
+    prod_vec_bwd_fallback(x, n, dout, adj, arena);
     return;
   }
   if (dout == 0.0) {
@@ -227,14 +227,14 @@ void prod_vec_bwd(KernelCtx& ctx) {
     for (int64_t i = 0; i < n; ++i) {
       const double xi = x[i];
       if (!std::isfinite(xi)) {
-        prod_vec_bwd_fallback(ctx);
+        prod_vec_bwd_fallback(x, n, dout, adj, arena);
         return;
       }
       const double ax = std::fabs(xi);
       if (ax > 1.0) {
         max_prod *= ax;
         if (!std::isfinite(max_prod)) {
-          prod_vec_bwd_fallback(ctx);
+          prod_vec_bwd_fallback(x, n, dout, adj, arena);
           return;
         }
       }
@@ -242,7 +242,7 @@ void prod_vec_bwd(KernelCtx& ctx) {
     return;
   }
 
-  ScratchMark scratch(ctx_scratch(ctx));
+  ScratchMark scratch(arena);
   double* buf = scratch.alloc<double>(static_cast<size_t>(n));
 
   double p = 1.0;
@@ -251,7 +251,7 @@ void prod_vec_bwd(KernelCtx& ctx) {
   for (int64_t i = 0; i < n; ++i) {
     const double xi = x[i];
     if (!std::isfinite(xi)) {
-      prod_vec_bwd_fallback(ctx);
+      prod_vec_bwd_fallback(x, n, dout, adj, arena);
       return;
     }
     buf[i] = p;
@@ -261,7 +261,7 @@ void prod_vec_bwd(KernelCtx& ctx) {
     } else if (!prefix_zero) {
       p *= xi;
       if (!std::isfinite(p) || std::fabs(p) < kMinNormal) {
-        prod_vec_bwd_fallback(ctx);
+        prod_vec_bwd_fallback(x, n, dout, adj, arena);
         return;
       }
     } else {
@@ -269,7 +269,7 @@ void prod_vec_bwd(KernelCtx& ctx) {
       if (ax > 1.0) {
         post_zero_max *= ax;
         if (!std::isfinite(post_zero_max)) {
-          prod_vec_bwd_fallback(ctx);
+          prod_vec_bwd_fallback(x, n, dout, adj, arena);
           return;
         }
       }
@@ -282,7 +282,7 @@ void prod_vec_bwd(KernelCtx& ctx) {
     const double c = buf[i] * s;
     if (!std::isfinite(c) ||
         (buf[i] != 0.0 && !suffix_zero && std::fabs(c) < kMinNormal)) {
-      prod_vec_bwd_fallback(ctx);
+      prod_vec_bwd_fallback(x, n, dout, adj, arena);
       return;
     }
     buf[i] = c;
@@ -293,7 +293,7 @@ void prod_vec_bwd(KernelCtx& ctx) {
     } else if (!suffix_zero) {
       s *= xi;
       if (!std::isfinite(s) || std::fabs(s) < kMinNormal) {
-        prod_vec_bwd_fallback(ctx);
+        prod_vec_bwd_fallback(x, n, dout, adj, arena);
         return;
       }
     }

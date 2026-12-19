@@ -99,8 +99,8 @@ using std::vector;
 constexpr int64_t kSroaMaxLen = kShortLogSumExp;
 
 bool sroa_type(const Type& t) {
-  return t.size_class == SizeClass::Static && t.elem == Elem::F64 &&
-         t.rank == 1 && t.size() >= 1 && t.size() <= kSroaMaxLen;
+  return t.elem == Elem::F64 && t.rank == 1 && t.size() >= 1 &&
+         t.size() <= kSroaMaxLen;
 }
 
 bool elementwise_kind(OpKind k) {

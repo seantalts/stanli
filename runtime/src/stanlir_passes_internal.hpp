@@ -63,9 +63,7 @@ inline std::vector<ValueId> outs_of(const Module& m, const Op& op) {
 }
 
 inline bool same_shape(const Type& a, const Type& b) {
-  if (a.elem != b.elem || a.rank != b.rank || a.layout != b.layout ||
-      a.size_class != b.size_class)
-    return false;
+  if (a.elem != b.elem || a.rank != b.rank) return false;
   for (int k = 0; k < a.rank; ++k)
     if (a.dims[(size_t)k] != b.dims[(size_t)k]) return false;
   return true;

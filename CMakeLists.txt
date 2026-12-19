@@ -514,6 +514,8 @@ if(STANLI_ENABLE_JIT)
 elseif(EMSCRIPTEN)
   target_link_libraries(stanli_ir_objects PRIVATE veclift)
   target_compile_definitions(stanli_ir_objects PRIVATE STANLI_HAS_WASM_JIT=1)
+else()
+  target_compile_definitions(stanli_ir_objects PRIVATE STANLI_NO_JIT_TIER1_BUILD=1)
 endif()
 if(NOT EMSCRIPTEN)
   target_link_libraries(stanli_ir_objects PRIVATE Threads::Threads)
@@ -529,6 +531,8 @@ target_include_directories(stanli_ir PUBLIC runtime/include)
 target_link_libraries(stanli_ir PUBLIC stanmath)
 if(STANLI_ENABLE_JIT OR EMSCRIPTEN)
   target_link_libraries(stanli_ir PRIVATE veclift)
+else()
+  target_compile_definitions(stanli_ir PUBLIC STANLI_NO_JIT_TIER1_BUILD=1)
 endif()
 if(NOT EMSCRIPTEN)
   target_link_libraries(stanli_ir PUBLIC Threads::Threads)
@@ -543,6 +547,13 @@ add_library(stanli_runtime_objects OBJECT ${STANLI_RUNTIME_SOURCES})
 target_include_directories(stanli_runtime_objects PRIVATE runtime/include)
 target_link_libraries(stanli_runtime_objects PRIVATE stanmath)
 target_compile_options(stanli_runtime_objects PRIVATE -fno-trapping-math)
+if(NOT STANLI_ENABLE_JIT AND NOT EMSCRIPTEN)
+  target_compile_definitions(stanli_runtime_objects PRIVATE
+                             STANLI_NO_JIT_TIER1_BUILD=1)
+endif()
+if(STANLI_ENABLE_JIT)
+  target_compile_definitions(stanli_runtime_objects PRIVATE STANLI_HAS_JIT_BLAS=1)
+endif()
 if(NOT EMSCRIPTEN)
   # Preserve Threads::Threads' compile requirements (notably -pthread on
   # Linux) now that these sources are compiled outside their final targets.
@@ -631,6 +642,8 @@ elseif(UNIX)
 endif()
 if(STANLI_ENABLE_JIT)
   target_link_libraries(stanli_shared PRIVATE veclift)
+else()
+  target_compile_definitions(stanli_shared PUBLIC STANLI_NO_JIT_TIER1_BUILD=1)
 endif()
 
 # In-process stanc3: link the OCaml-compiled embed object
@@ -741,6 +754,8 @@ if(STANLI_ENABLE_JIT OR EMSCRIPTEN)
   # PRIVATE: consumers get the archive on their link line (CMake carries a
   # static library's private links as link-only), but not its include path.
   target_link_libraries(stanli PRIVATE veclift)
+else()
+  target_compile_definitions(stanli PUBLIC STANLI_NO_JIT_TIER1_BUILD=1)
 endif()
 if(NOT EMSCRIPTEN)
   # ${CMAKE_DL_LIBS}: the embedded OCaml runtime uses dlopen. Not under
@@ -786,6 +801,9 @@ if(STANLI_SHARED_TEST_RUNTIME AND NOT STANLI_SANITIZE AND
   endif()
   if(STANLI_ENABLE_JIT)
     target_link_libraries(stanli_test_runtime PRIVATE veclift)
+  else()
+    target_compile_definitions(stanli_test_runtime PUBLIC
+                               STANLI_NO_JIT_TIER1_BUILD=1)
   endif()
   set(STANLI_TEST_RUNTIME_TARGET stanli_test_runtime)
 endif()
@@ -1334,6 +1352,10 @@ if(STANLI_ENABLE_JIT)
   # frames and the pullback bits that test_adjoint checks.
   stanli_add_test(test_stanli_jit OPTIMIZED)
 endif()
+stanli_add_test(test_jit_tier1 OPTIMIZED)
+add_test(NAME test_jit_tier1_disabled COMMAND test_jit_tier1)
+set_tests_properties(test_jit_tier1_disabled PROPERTIES
+  ENVIRONMENT "STANLI_DISABLE_JIT_TIER1=1")
 target_link_libraries(bench_grad PRIVATE stanli)
 add_dependencies(bench_grad stanli_mir_fixtures)
 add_executable(bench_mir_decode tools/bench_mir_decode.cpp
@@ -1679,6 +1701,9 @@ endif()
 stanli_add_test(test_blas_backend)
 target_compile_definitions(test_blas_backend PRIVATE
   STANLI_EXPECTED_BLAS="${STANLI_EXPECTED_BLAS}")
+if(STANLI_ENABLE_JIT)
+  stanli_add_test(test_jit_blas OPTIMIZED)
+endif()
 if(NOT EMSCRIPTEN AND NOT WIN32)
   add_test(NAME test_blas_link
            COMMAND ${CMAKE_COMMAND}
@@ -2488,9 +2513,6 @@ if(Python3_Interpreter_FOUND)
                            ENVIRONMENT "STANLI_JIT_FORCE=1")
     endforeach()
   endif()
-  add_test(NAME test_ir_schema_generated
-           COMMAND ${Python3_EXECUTABLE} tools/ir_schema/gen_ir.py --check
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   # The Stan functions of runtime/stdlib, whose portable MIR the build
   # embeds as it is (runtime/stdlib/gen), compiled by the stanli-compile
   # built beside the embedded object. The generated text is the same on

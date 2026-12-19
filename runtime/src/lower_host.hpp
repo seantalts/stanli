@@ -617,7 +617,7 @@ struct Lowering {
   std::vector<int> const_ints(const mir::Expr& e);
 
   // A higher-order call in the program, as the solver kernel's StanLIR
-  // call (MirIslandOptions::higher_order).
+  // call (ModelLowerOptions::higher_order).
   bool region_higher_order(const mir::Expr& e, ir::RegionCalls& c,
                            ir::RegionValue* out);
   bool region_variadic_algebra(const mir::Expr& e, ir::RegionCalls& c,

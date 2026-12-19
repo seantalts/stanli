@@ -293,10 +293,18 @@ void scatter_add_dense(double* slots, int64_t n_slots, int64_t n,
     int64_t k = 0;
     while (k < n) {
       const auto s = static_cast<int64_t>(slot(k));
-      double sv = slots[s], se = error[s];
+      const int64_t run_start = k;
+      const double sv0 = slots[s], se0 = error[s];
+      double sv = sv0, se = se0;
       do {
-        two_sum_finite_into(sv, value(k), se);
+        two_sum_into(sv, value(k), se);
       } while (++k < n && static_cast<int64_t>(slot(k)) == s);
+      if (!std::isfinite(sv) || !std::isfinite(se)) [[unlikely]] {
+        sv = sv0;
+        se = se0;
+        for (int64_t i = run_start; i < k; ++i)
+          two_sum_finite_into(sv, value(i), se);
+      }
       slots[s] = sv;
       error[s] = se;
     }
@@ -414,12 +422,15 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
             break;
           }
         }
-        while (k < n && static_cast<int64_t>(slot(k)) == run) {
-          if (lane_finite) {
-            two_sum_finite_into(sv_try, value(k), ce_try);
-            if (!std::isfinite(sv_try)) lane_finite = false;
+        if (lane_finite) {
+          while (k < n && static_cast<int64_t>(slot(k)) == run) {
+            two_sum_into(sv_try, value(k), ce_try);
+            ++k;
           }
-          ++k;
+          if (!std::isfinite(sv_try) || !std::isfinite(ce_try)) [[unlikely]]
+            lane_finite = false;
+        } else {
+          while (k < n && static_cast<int64_t>(slot(k)) == run) ++k;
         }
         if (lane_finite) {
           sv = sv_try;
@@ -434,10 +445,18 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
         slots[run] = sv;
         comp[run] = ce;
       } else {
-        double sv = slots[run], ce = comp[run];
+        const int64_t run_start = k;
+        const double sv0 = slots[run], ce0 = comp[run];
+        double sv = sv0, ce = ce0;
         do {
-          two_sum_finite_into(sv, value(k), ce);
+          two_sum_into(sv, value(k), ce);
         } while (++k < n && static_cast<int64_t>(slot(k)) == run);
+        if (!std::isfinite(sv) || !std::isfinite(ce)) [[unlikely]] {
+          sv = sv0;
+          ce = ce0;
+          for (int64_t i = run_start; i < k; ++i)
+            two_sum_finite_into(sv, value(i), ce);
+        }
         slots[run] = sv;
         comp[run] = ce;
       }

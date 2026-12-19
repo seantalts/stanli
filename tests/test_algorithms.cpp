@@ -11,6 +11,7 @@
 #include "density_ops.hpp"
 #include <stanli/algorithms.hpp>
 #include <stanli/compile.hpp>
+#include <stanli/estimate.hpp>
 #include "oplist.hpp"
 #include <stanli/optable.hpp>
 #include <stanli/rng_draw.hpp>
@@ -21,6 +22,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -235,11 +237,179 @@ static void test_pathfinder_single_only() {
                  std::string::npos);
 }
 
+// Initialization must poll for cancellation before evaluating the point,
+// including retries and invalid explicit inits.
+static void test_init_cancellation() {
+  using namespace stanli;
+  const int D = 2;
+  OpList g;
+  const int x = g.add_slot(D, true);
+  const int zero = g.add_slot(1, false);
+  const int one = g.add_slot(1, false);
+  const int lp = g.add_slot(1, false);
+  stanli::testutil::add_density(g, OP_NORMAL_LPDF, {x, zero, one}, lp);
+  g.result_slot = lp;
+  OpListRunner ex(std::move(g));
+  ex.value_ptr(zero)[0] = 0.0;
+  ex.value_ptr(one)[0] = 1.0;
+
+  const double nan_init[2] = {std::numeric_limits<double>::quiet_NaN(),
+                              std::numeric_limits<double>::quiet_NaN()};
+  int polls = 0;
+  AlgorithmHost host;
+  host.poll = [&]() {
+    ++polls;
+    return true;
+  };
+
+  {
+    polls = 0;
+    FixedParamConfig cfg;
+    cfg.init = nan_init;
+    cfg.samples = 5;
+    const AlgorithmResult r = run_fixed_param(ex.executor(), host, cfg);
+    expect("fixed_param invalid init interrupted",
+           r.return_code == 0 && r.interrupted && polls == 1);
+  }
+  {
+    polls = 0;
+    FixedParamConfig cfg;
+    cfg.samples = 5;
+    const AlgorithmResult r = run_fixed_param(ex.executor(), host, cfg);
+    expect("fixed_param random init interrupted",
+           r.return_code == 0 && r.interrupted && polls == 1);
+  }
+  {
+    polls = 0;
+    VariationalConfig cfg;
+    cfg.init = nan_init;
+    const AlgorithmResult r = run_variational(ex.executor(), host, cfg);
+    expect("variational invalid init interrupted",
+           r.return_code == 0 && r.interrupted && polls == 1);
+  }
+  {
+    polls = 0;
+    PathfinderRunConfig cfg;
+    cfg.inits = nan_init;
+    cfg.num_draws = 10;
+    const AlgorithmResult r = run_pathfinder_paths(ex.executor(), host, cfg);
+    expect("pathfinder invalid init interrupted",
+           r.return_code == 0 && r.interrupted && polls == 1);
+  }
+  {
+    polls = 0;
+    OptimizeConfig cfg;
+    cfg.init = nan_init;
+    const OptimizeResult r = run_optimize(ex.executor(), host, cfg);
+    expect("optimize invalid init interrupted",
+           r.return_code == 0 && r.interrupted && polls == 1);
+  }
+}
+
+// fixed_param, Laplace, and Pathfinder honor cfg.refresh: emit progress
+// messages when refresh > 0 and stay silent when refresh == 0.
+static void test_refresh_progress() {
+  using namespace stanli;
+  const int D = 2;
+  OpList g;
+  const int x = g.add_slot(D, true);
+  const int zero = g.add_slot(1, false);
+  const int one = g.add_slot(1, false);
+  const int lp = g.add_slot(1, false);
+  stanli::testutil::add_density(g, OP_NORMAL_LPDF, {x, zero, one}, lp);
+  g.result_slot = lp;
+  OpListRunner ex(std::move(g));
+  ex.value_ptr(zero)[0] = 0.0;
+  ex.value_ptr(one)[0] = 1.0;
+
+  std::vector<std::string> msgs;
+  AlgorithmHost host;
+  host.log = [&](int level, const std::string& text) {
+    if (level == 0) msgs.push_back(text);
+  };
+  const auto has = [&](const std::string& needle) {
+    for (const auto& m : msgs)
+      if (m.find(needle) != std::string::npos) return true;
+    return false;
+  };
+  const auto count = [&](const std::string& needle) {
+    int n = 0;
+    for (const auto& m : msgs)
+      if (m.find(needle) != std::string::npos) ++n;
+    return n;
+  };
+
+  // fixed_param
+  {
+    msgs.clear();
+    FixedParamConfig cfg;
+    cfg.samples = 3;
+    cfg.refresh = 1;
+    const AlgorithmResult r = run_fixed_param(ex.executor(), host, cfg);
+    expect("fixed_param refresh=1 runs: " + r.message, r.return_code == 0);
+    expect("fixed_param refresh=1 emits 3 iteration messages",
+           count("Iteration:") == 3);
+
+    msgs.clear();
+    cfg.refresh = 0;
+    const AlgorithmResult silent = run_fixed_param(ex.executor(), host, cfg);
+    expect("fixed_param refresh=0 runs: " + silent.message,
+           silent.return_code == 0);
+    expect("fixed_param refresh=0 is silent", msgs.empty());
+  }
+
+  // Laplace
+  {
+    const double mode[2] = {0.0, 0.0};
+    msgs.clear();
+    LaplaceConfig cfg;
+    cfg.draws = 3;
+    cfg.refresh = 1;
+    const AlgorithmResult r = run_laplace(ex.executor(), host, mode, cfg);
+    expect("laplace refresh=1 runs: " + r.message, r.return_code == 0);
+    expect("laplace refresh=1 emits Hessian/Cholesky/draws progress",
+           has("Calculating Hessian") &&
+               has("Calculating inverse of Cholesky factor") &&
+               has("Generating draws") && count("iteration:") == 3);
+
+    msgs.clear();
+    cfg.refresh = 0;
+    const AlgorithmResult silent = run_laplace(ex.executor(), host, mode, cfg);
+    expect("laplace refresh=0 runs: " + silent.message,
+           silent.return_code == 0);
+    expect("laplace refresh=0 is silent", msgs.empty());
+  }
+
+  // Pathfinder
+  {
+    msgs.clear();
+    PathfinderRunConfig cfg;
+    cfg.seed = 99;
+    cfg.num_draws = 10;
+    cfg.refresh = 1;
+    const AlgorithmResult r = run_pathfinder_paths(ex.executor(), host, cfg);
+    expect("pathfinder refresh=1 runs: " + r.message, r.return_code == 0);
+    expect(
+        "pathfinder refresh=1 emits init/table/best progress",
+        has("Initial log joint density") && has("Best Iter:") && has("ELBO"));
+
+    msgs.clear();
+    cfg.refresh = 0;
+    const AlgorithmResult silent =
+        run_pathfinder_paths(ex.executor(), host, cfg);
+    expect("pathfinder refresh=0 runs: " + silent.message,
+           silent.return_code == 0);
+    expect("pathfinder refresh=0 is silent", msgs.empty());
+  }
+}
+
 int main() {
   test_pathfinder_single_only();
   test_fixed_param_stream();
   test_laplace_stream();
   test_rejected_row();
+  test_init_cancellation();
+  test_refresh_progress();
   if (failures) {
     std::printf("%d failures\n", failures);
     return 1;

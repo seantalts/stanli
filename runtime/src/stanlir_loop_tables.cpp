@@ -1580,10 +1580,8 @@ class Recorder {
   // The constants of the table loops: literals by value (or container) and
   // type, and the constants that copied control ops hold, by pool offset.
   static vector<int64_t> type_key(const Type& t, int64_t x) {
-    return {x,         (int64_t)t.elem, t.rank,
-            t.layout,  t.flags,         (int64_t)t.size_class,
-            t.dims[0], t.dims[1],       t.dims[2],
-            t.dims[3]};
+    return {x,         (int64_t)t.elem, t.rank,    t.flags,
+            t.dims[0], t.dims[1],       t.dims[2], t.dims[3]};
   }
   std::map<vector<int64_t>, ValueId> literal_, cloned_;
   vector<vector<double>> big_;  // known containers
@@ -1840,9 +1838,7 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
       if (dop.kind != OpKind::Extract || dop.n_in < 2 || dop.n_out != 1)
         return false;
       const ValueId src = m.in(dop, 0);
-      if (!invariant(src) || !f64(m, src) ||
-          m.type(src).size_class != SizeClass::Static)
-        return false;
+      if (!invariant(src) || !f64(m, src)) return false;
       const int64_t fi =
           const_flat_index(m, I, dop, 1, dop.n_in - 1, m.type(src));
       if (fi < 0) return false;
@@ -2020,14 +2016,12 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
     if (op.n_out != 1 || op.n_regions != 0) continue;
     const ValueId y = m.out(op, 0);
     const int64_t L = len(m, y);
-    if (L < 2 || T > INT32_MAX / L || m.type(y).rank != 1 || !f64(m, y) ||
-        m.type(y).size_class != SizeClass::Static)
+    if (L < 2 || T > INT32_MAX / L || m.type(y).rank != 1 || !f64(m, y))
       continue;
     if (op.kind == OpKind::Gather && op.law == kGatherRun && op.n_in == 2) {
       const ValueId x = m.in(op, 0);
       Affine a;
       if (!invariant(x) || !f64(m, x) || m.type(x).rank != 1 ||
-          m.type(x).size_class != SizeClass::Static ||
           !affine_of(m, I, m.in(op, 1), &a) || a.iv != iv.v || a.coef != L)
         continue;
       const int64_t s0 = L * lo + a.off;
@@ -2042,7 +2036,7 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
     if (op.kind == OpKind::CallKernel) {
       const KernelSite& s = m.sites[op.aux];
       if ((KernelCall)op.sub != KernelCall::Forward || s.udata || s.stateful ||
-          s.dyn_lengths != 0 || s.may_throw || !s.idata.empty())
+          s.may_throw || !s.idata.empty())
         continue;
       if (op.n_in == 2 && s.variant == 0 &&
           (s.opcode == OP_ADD || s.opcode == OP_SUB || s.opcode == OP_MUL)) {
@@ -2228,7 +2222,7 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
   if (yi.kind != OpKind::Yield || yi.n_in != 1) return 0;
   const ValueId x = R.args[1], init = m.in(fo, 2), out = m.out(fo, 0);
   const Type xt = m.type(x);
-  if (!f64(m, x) || xt.size_class != SizeClass::Static) return 0;
+  if (!f64(m, x)) return 0;
   const double* data = opt.data_ptr;
   int64_t data_size = opt.data_size;
   if (!data && !m.data_pool.empty()) {
@@ -2262,9 +2256,7 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
   const auto moved_value = [&](ValueId v) {
     if (moved[v.v]) return true;
     const RegionId r = I.region_of(v);
-    if (!r.valid() || I.within(r, body) || !f64(m, v) ||
-        m.type(v).size_class != SizeClass::Static)
-      return false;
+    if (!r.valid() || I.within(r, body) || !f64(m, v)) return false;
     moved_read.insert(v.v);
     if (source_set.insert(v.v).second) sources.push_back(v);
     return true;
@@ -2512,7 +2504,6 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, int64_t* rem_doubles) {
     const Op g2 = m.op(oi);
     if (g2.kind != OpKind::Gather || g2.n_in != 2 || g2.n_out != 1) continue;
     ValueId src2 = m.in(g2, 0);
-    if (m.type(src2).size_class != SizeClass::Static) continue;
     vector<int32_t> idx2;
     if (!const_gather_indices(g2, len(m, src2), &idx2)) continue;
     // Look through size- and element-type-preserving Reshape / Copy to an
@@ -2528,10 +2519,7 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, int64_t* rem_doubles) {
         if (op.n_in != 1 || op.n_out != 1) break;
         const ValueId next = m.in(op, 0);
         const Type tc = m.type(cur), tn = m.type(next);
-        if (tc.size_class != SizeClass::Static ||
-            tn.size_class != SizeClass::Static || tc.size() != tn.size() ||
-            tc.elem != tn.elem)
-          break;
+        if (tc.size() != tn.size() || tc.elem != tn.elem) break;
         hop_ops.push_back(d);
         cur = next;
         chain_vals.push_back(cur);
@@ -2550,8 +2538,8 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, int64_t* rem_doubles) {
     const ValueId x = m.in(g1, 0);
     const ValueId out = m.out(g2, 0);
     const Type ot = m.type(out);
-    if (m.type(x).rank != 1 || m.type(x).size_class != SizeClass::Static ||
-        m.type(x).elem != m.type(cur).elem || m.type(cur).elem != ot.elem)
+    if (m.type(x).rank != 1 || m.type(x).elem != m.type(cur).elem ||
+        m.type(cur).elem != ot.elem)
       continue;
     const RegionId xr = I.region_of(x);
     if (!xr.valid() || !I.within(I.op_region[oi.v], xr)) continue;
@@ -3316,9 +3304,7 @@ class LoopDataHoistAndSpec {
     if (!ve.uniform || is_const_val_.count(old_v.v)) return false;
     const Type& t = m_.type(old_v);
     if (t.flags & kStaticVar) return false;
-    if (t.size_class != SizeClass::Static || ve.elem_len <= 0 ||
-        ve.elem_len > 64)
-      return false;
+    if (ve.elem_len <= 0 || ve.elem_len > 64) return false;
     return valid_const_elements(t.elem, ve.data.data(), ve.elem_len);
   }
 
@@ -3355,7 +3341,7 @@ class LoopDataHoistAndSpec {
     if (ve.uniform || ve.iv_deps == 0 || op.n_out != 1) return;
     const ValueId y = m_.out(op, 0);
     const Type& yt = m_.type(y);
-    if (yt.size_class != SizeClass::Static || ve.elem_len <= 0) return;
+    if (ve.elem_len <= 0) return;
     // Never replace pure integer arithmetic or a single direct Extract(data,
     // affine_iv) with a duplicate constant table: require either an expensive
     // op (Unary/CallKernel/Reduce/For/If/While) or >= 2 heavy ops (e.g.
@@ -4152,8 +4138,7 @@ class LoopDataHoistAndSpec {
       vector<uint64_t> key;
       key.reserve(8 + vals.size());
       key.push_back((uint64_t)t.elem | (uint64_t)t.rank << 8 |
-                    (uint64_t)t.layout << 16 | (uint64_t)t.flags << 24 |
-                    (uint64_t)t.size_class << 32);
+                    (uint64_t)t.flags << 16);
       for (int k = 0; k < 4; ++k) key.push_back((uint64_t)t.dims[(size_t)k]);
       for (double x : vals) key.push_back(bits_of(x));
       auto it = const_dedup.find(key);

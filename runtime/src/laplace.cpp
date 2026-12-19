@@ -2,7 +2,7 @@
 
 #include <stanli/laplace.hpp>
 
-#include <stan/optimization/bfgs.hpp>
+#include "pure_bfgs.hpp"
 
 #include <boost/random/normal_distribution.hpp>
 #include <boost/random/uniform_int_distribution.hpp>
@@ -229,7 +229,7 @@ struct Minimum {
 template <typename F>
 Minimum lbfgs(F f, VectorXd x0, int max_iterations, size_t history,
               double abs_grad, double rel_f) {
-  stan::optimization::BFGSMinimizer<F, stan::optimization::LBFGSUpdate<>> opt(
+  pure_opt::BFGSMinimizer<F, stan::optimization::LBFGSUpdate<>> opt(
       std::move(f));
   opt.get_qnupdate().set_history_size(history);
   opt._conv_opts.maxIts = (size_t)std::max(max_iterations, 1);
@@ -252,23 +252,23 @@ Minimum lbfgs(F f, VectorXd x0, int max_iterations, size_t history,
   // L-BFGS-B, which the Python builder used, decides.
   const bool started =
       max_iterations > 0 && opt.curr_g().cwiseAbs().maxCoeff() >= abs_grad;
-  int code = stan::optimization::TERM_ABSGRAD;
+  int code = pure_opt::TERM_ABSGRAD;
   if (started) {
-    while ((code = opt.step()) == stan::optimization::TERM_SUCCESS) {
+    while ((code = opt.step()) == pure_opt::TERM_SUCCESS) {
     }
     // Stan checks maxIts before rel_obj_decrease(), so a final step that
     // satisfies the configured relative-objective tolerance still reports
     // TERM_MAXIT. Recognize that convergence here.
-    if (code == stan::optimization::TERM_MAXIT &&
+    if (code == pure_opt::TERM_MAXIT &&
         opt.rel_obj_decrease() <
             opt._conv_opts.tolRelF * std::numeric_limits<double>::epsilon()) {
-      code = stan::optimization::TERM_RELF;
+      code = pure_opt::TERM_RELF;
     }
   }
   out.x = opt.curr_x();
   out.value = opt.curr_f();
   out.ok = true;
-  out.hit_max_iter = started && code == stan::optimization::TERM_MAXIT;
+  out.hit_max_iter = started && code == pure_opt::TERM_MAXIT;
   out.iterations = started ? (int64_t)opt.iter_num() : 0;
   out.message = opt.get_code_string(code);
   return out;

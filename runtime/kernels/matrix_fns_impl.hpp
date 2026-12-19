@@ -21,6 +21,8 @@
 #include <stan/math/prim/fun/Eigen.hpp>
 #include <stanli/adjoint_rules.hpp>
 
+#include <stanli/adjoint_rules.hpp>
+
 #include <algorithm>
 #include <cstring>
 #include <limits>

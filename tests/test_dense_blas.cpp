@@ -529,30 +529,6 @@ void accelerated_kernels_agree() {
     expect_true("accelerated matvec calls BLAS", fast.calls == 2);
     check_close("matvec value", fast.out, plain.out, 1e-14);
     check_close("matvec adjoint", fast.adj1, plain.adj1, 1e-14);
-    // Packed dynamic-length matvec at threshold must stay on Eigen.
-    const int d_dims[] = {(int)t.gemv_min_rows + 8, (int)t.gemv_min_cols};
-    Vec dout = Vec::Zero(t.gemv_min_rows);
-    Vec dadj = Vec::Constant(t.gemv_min_cols, 0.5);
-    Mat dseed = seed(t.gemv_min_rows, 1, 0.7);
-    KernelCtx dctx;
-    dctx.n_in = 2;
-    dctx.idata = d_dims;
-    dctx.n_idata = 2;
-    dctx.dyn_lengths = true;
-    dctx.in[0] = {const_cast<double*>(x.data()), x.size()};
-    dctx.in[1] = {const_cast<double*>(b.data()), b.size()};
-    dctx.out = {dout.data(), dout.size()};
-    dctx.in_adj[0] = {nullptr, x.size()};
-    dctx.in_adj[1] = {dadj.data(), dadj.size()};
-    dctx.out_adj_vec = {dseed.data(), dseed.size()};
-    const Kernel* mk = find_kernel(OP_MATVEC);
-    const uint64_t b_dyn = blas::call_count();
-    mk->forward(dctx);
-    mk->backward(dctx);
-    expect_true("dyn_lengths matvec makes no BLAS call",
-                blas::call_count() - b_dyn == 0);
-    check_close("dyn_lengths matvec value", dout, plain.out, 1e-14);
-    check_close("dyn_lengths matvec adjoint", dadj, plain.adj1, 1e-14);
   }
   for (int64_t n : {t.cholesky_min_n, t.cholesky_min_n + 1, int64_t(200),
                     int64_t(257), int64_t(512)}) {

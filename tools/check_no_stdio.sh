@@ -40,6 +40,7 @@ fi
 OBJECT_TARGETS=(stanli_ir_objects stanli_runtime_objects stanli_capi_objects
                 stanli_tbb_stub)
 cmake -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
   -DCMAKE_CXX_FLAGS="-DSTANLI_NO_STDIO -DNDEBUG" \
   "${EXTRA_FLAGS[@]}"
 jobs=$(tools/build_jobs.sh)

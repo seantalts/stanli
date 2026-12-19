@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -22,7 +23,8 @@ namespace stanli {
 // point"; any other error, and any error in the gradient, stops at once.
 template <typename RNG>
 void initialize_point(Executor& ex, RNG& rng, double radius, const double* init,
-                      double* q) {
+                      double* q,
+                      const std::function<void()>& check_interrupt = {}) {
   const int64_t n = ex.n_params();
   for (int64_t i = 0; i < n; ++i) q[i] = 0.0;
   const bool fixed = init != nullptr || radius == 0.0;
@@ -45,6 +47,7 @@ void initialize_point(Executor& ex, RNG& rng, double radius, const double* init,
         e.what());
   };
   const auto acceptable = [&] {
+    if (check_interrupt) check_interrupt();
     for (int64_t i = 0; i < n; ++i) ex.params_data()[i] = q[i];
     // CmdStan checks the value before the gradient. They can disagree for
     // an ODE, whose two paths solve different-sized systems.
@@ -56,6 +59,7 @@ void initialize_point(Executor& ex, RNG& rng, double radius, const double* init,
     } catch (const std::exception& e) {
       fatal(e);
     }
+    if (check_interrupt) check_interrupt();
     try {
       if (!std::isfinite(ex.gradient(grad.data()))) return false;
     } catch (const std::exception& e) {
@@ -74,6 +78,7 @@ void initialize_point(Executor& ex, RNG& rng, double radius, const double* init,
       if (acceptable()) return;
     }
   }
+  if (check_interrupt) check_interrupt();
   std::string message = "initialization failed: ";
   if (init != nullptr)
     message +=

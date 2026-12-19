@@ -1,9 +1,9 @@
 // MIR -> StanLIR.
 //
 // One lowerer serves every place that runs MIR: a whole model's log_prob and
-// write_array (lower_mir_model), statement regions (lower_mir_island),
-// solver callbacks (ODE right-hand sides, DAE residuals, algebra systems, 1D
-// integrands) and standalone functions. It writes structured StanLIR through
+// write_array (lower_mir_model), solver callbacks (ODE right-hand sides, DAE
+// residuals, algebra systems, 1D integrands) and standalone functions. It
+// writes structured StanLIR through
 // ir::Builder, runs reverse AD on it, and returns an immutable
 // StanLirProgram (stanlir_runner.hpp).
 //
@@ -89,19 +89,8 @@ struct LowerResult {
   bool ok = false;
   std::string why;  // when !ok
   std::shared_ptr<const StanLirProgram> program;
-  // Islands: the view of each live-out, parallel to program->outs. A
-  // live-out named kEmptyStatusPrefix + name is that local's empty status.
+  // View of each program output, parallel to the outputs.
   std::vector<OuterValue> out_views;
-  // Islands: outer integers (named in MirIslandOptions::known_ints) that
-  // the region assigns and that hold one known value on every path. They
-  // leave folded, as compile-time values, and not as live-outs.
-  std::map<std::string, long> folded_ints;
-  // Islands: parallel to program->ins. A live-in that the region reads only
-  // at known positions takes just the window it reads: ins[k].len values
-  // from this offset in the caller's value.
-  std::vector<int64_t> in_offsets;
-  // Parallel to program->ins: whether the live-in is such a window.
-  std::vector<bool> in_windowed;
   // Whole-model write_array programs: each column, parallel to the outputs.
   std::vector<WriteColumn> columns;
   // Whole-model log_prob programs (ReduceSumPolicy): why each reduce_sum
@@ -112,7 +101,7 @@ struct LowerResult {
   std::string reduce_sum_notice;
   // Whole-model log_prob programs: whether the model has a Jacobian term
   // (a constrained parameter, `jacobian +=` or a `_jacobian` transform),
-  // whether or not MirIslandOptions::include_jacobian added it. Without
+  // whether or not ModelLowerOptions::include_jacobian added it. Without
   // one, the programs for both settings are the same.
   bool jacobian_terms = false;
   int restarts = 0;
@@ -198,7 +187,7 @@ class RegionCalls {
 };
 
 // The live-in that holds a whole-model program's unconstrained parameters
-// (MirIslandOptions::params_len).
+// (ModelLowerOptions::params_len).
 inline const std::string kParamsIn =
     "\x01"
     "params";
@@ -226,7 +215,7 @@ struct ParamRead {
 
 // What a lowering needs from the surrounding compiler: hooks into the MIR
 // host and the options of one lowering.
-struct MirIslandOptions {
+struct ModelLowerOptions {
   const FunMap* funs = nullptr;
   bool in_write_array = false;
   // CmdStan's jacobian__: whether log_prob adds the log Jacobian of each
@@ -236,19 +225,6 @@ struct MirIslandOptions {
   bool include_jacobian = true;
   // The caller's propto__, which `_lupdf` calls inherit.
   bool propto = true;
-  // Inside a user function body that the caller is lowering: whether each
-  // formal is a var, and whether locals are (ProgramCompiler::CallTypes).
-  std::optional<std::map<std::string, bool>> formal_autodiff;
-  bool locals_autodiff = true;
-  // Compile-time integers the caller already knows.
-  std::map<std::string, long> known_ints;
-  // Real scalars the caller already knows and the region does not assign.
-  std::map<std::string, double> known_reals;
-  // A name the region reads that it did not declare: its value becomes a
-  // live-in. Return false for an unknown name. A region that reads
-  // target() asks for kTargetPrefix: the caller's target before the
-  // region.
-  std::function<bool(const std::string&, OuterValue*)> bind_extern;
   // A data-only integer read whose indices the region already resolved.
   std::function<bool(const mir::Expr&, long*)> extern_int;
   std::function<bool(const mir::Expr&, std::vector<long>*,
@@ -266,43 +242,10 @@ struct MirIslandOptions {
   // substitution of known integer locals applies as for extern_real.
   std::function<bool(const mir::Expr&, OuterValue*, std::vector<double>*)>
       extern_value;
-  // Outer locals that the region assigns but that have no value yet; the
-  // region declares them (NaN, or INT_MIN for integers) as Stan does.
-  std::map<std::string, OuterValue> undeclared_outer;
-  // Those of them whose size is not known yet (an unsized declaration, such
-  // as an inlined function's return value): the region's first whole
-  // assignment decides it.
-  std::set<std::string> deferred_outer;
-  // Outer locals that enter the region empty and take a size from it: their
-  // empty status starts at 1.
-  std::set<std::string> entered_empty;
-  // Outer locals whose empty status an earlier region left: the region reads
-  // it as the live-in kEmptyStatusPrefix + name.
-  std::set<std::string> empty_status_in;
-  // The outer names that leave the region, in order. Empty: every outer
-  // name the statement assigns, in the order it first assigns them.
-  std::vector<std::string> live_out_names;
-  // Region maps: keep loops with known bounds rolled (one For), rather than
-  // unrolling them. A body that needs the loop variable as a compile-time
-  // integer is then refused.
-  bool roll_loops = false;
-  // Keep only the statement's own loop rolled; loops inside it unroll as
-  // usual. A region map takes this form when roll_loops refuses its body.
-  bool roll_outer_loop = false;
-  // Region maps that the program budget chooses: the loop adds each
-  // iteration's target terms in order into one term, and the terms of all
-  // iterations with CompensatedSum's grouping (pairwise_sum.hpp), as a sum
-  // of more than kPlainSumMax terms is everywhere else.
-  bool compensate_terms = false;
   // Refuses a program whose plain function has more ops than this before
   // reverse-mode AD runs, so an oversized body costs no adjoint (0: no
   // limit).
   size_t max_plain_ops = 0;
-  // Refuses a program whose frame holds more value cells than this, counted
-  // after container versions share storage, plus its largest adjoint array
-  // (0: no limit): a backstop against a pathological unroll or a huge
-  // local.
-  int64_t max_plain_cells = 0;
   // Retains a higher-order call as a kernel call. Returns false for a call
   // that it does not handle, which the lowerer then refuses.
   std::function<bool(const mir::Expr&, RegionCalls&, RegionValue*)>
@@ -357,12 +300,8 @@ struct ModelPasses {
 // order into one term that is added to the target last, as CmdStan adds
 // lp__ to its accumulator.
 LowerResult lower_mir_model(const std::vector<mir::Stmt>& body,
-                            const MirIslandOptions& options,
+                            const ModelLowerOptions& options,
                             const ModelPasses& passes);
-
-// A statement region (s) or a single value (e).
-LowerResult lower_mir_island(const mir::Stmt* s, const mir::Expr* e,
-                             const MirIslandOptions& options);
 
 // One argument of a callback after its leading formals (rhs_arg.hpp)
 // RhsArg. Real arguments pack in source order into theta (is_param) or x_r

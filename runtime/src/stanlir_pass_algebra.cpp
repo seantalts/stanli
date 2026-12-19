@@ -1543,9 +1543,7 @@ struct KeyHash {
 void push_type(vector<uint64_t>& key, const Type& t,
                bool include_static_var = true) {
   const uint64_t flags = include_static_var ? (t.flags & kStaticVar) : 0u;
-  key.push_back((uint64_t)t.elem | (uint64_t)t.rank << 8 |
-                (uint64_t)t.layout << 16 | flags << 24 |
-                (uint64_t)t.size_class << 32);
+  key.push_back((uint64_t)t.elem | (uint64_t)t.rank << 8 | flags << 16);
   for (int k = 0; k < t.rank; ++k) key.push_back((uint64_t)t.dims[(size_t)k]);
 }
 
@@ -1703,9 +1701,6 @@ class Cse {
         key.push_back((uint64_t)(uintptr_t)s.adj_overwrite);
         key.push_back((uint64_t)(uintptr_t)s.udata.get());
         key.push_back((uint64_t)s.scratch_len);
-        key.push_back((uint64_t)s.dyn_lengths |
-                      (uint64_t)(uint8_t)s.dyn_extent_in << 8);
-        key.push_back((uint64_t)s.dyn_capacity);
         key.push_back((uint64_t)s.out_len);
         for (int64_t x : s.in_len) key.push_back((uint64_t)x);
         key.push_back(s.idata.size());
@@ -2043,9 +2038,6 @@ bool rebind(const KernelSite& old, uint16_t opcode, uint8_t variant,
   s.may_throw = old.may_throw;
   s.primal_read_mask = old.primal_read_mask;
   s.adjoint_mask = old.adjoint_mask;
-  s.dyn_lengths = old.dyn_lengths;
-  s.dyn_extent_in = old.dyn_extent_in;
-  s.dyn_capacity = old.dyn_capacity;
   s.rematerializable = old.rematerializable;
   *out = std::move(s);
   return true;
@@ -2144,7 +2136,7 @@ int fold_constants_post_ad(Module& m, uint32_t fn_idx) {
         if (aliased[y.v] || cell_ref[y.v] ||
             (y.v < fn.val_to_adj_cell.size() &&
              fn.val_to_adj_cell[y.v] != kNone) ||
-            m.type(y).size_class != SizeClass::Static || len(m, y) <= 0) {
+            len(m, y) <= 0) {
           out_ok = false;
           break;
         }
@@ -2283,8 +2275,7 @@ void pass_eigen_share(Module& m, uint32_t fn_idx, PassStats* stats) {
       return false;
     const KernelSite& s = m.sites[op.aux];
     if ((s.opcode != OP_EIGENVALUES_SYM && s.opcode != OP_EIGENVECTORS_SYM) ||
-        s.variant != 0 || s.idata.size() != 1 || s.udata != nullptr ||
-        s.dyn_lengths != 0 || s.dyn_extent_in >= 0)
+        s.variant != 0 || s.idata.size() != 1 || s.udata != nullptr)
       return false;
     *n = s.idata[0];
     if (*n < 2) return false;

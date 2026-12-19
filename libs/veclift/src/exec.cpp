@@ -3,7 +3,6 @@
 
 #include <atomic>
 #include <cstring>
-#include <mutex>
 
 #if (defined(__aarch64__) || defined(__x86_64__)) && \
     (defined(__APPLE__) || defined(__linux__))
@@ -29,27 +28,35 @@ std::atomic<uint64_t> g_epoch{1};
 }
 namespace {
 #ifdef VECLIFT_POSIX
-void bump_epoch() { detail::g_epoch.fetch_add(1, std::memory_order_relaxed); }
-// Set when pthread_atfork refused the handler (ENOMEM): then the epoch does
-// not change in a child, so install() maps nothing.
-std::atomic<bool> g_no_handler{false};
+uint64_t pid_epoch() noexcept { return static_cast<uint64_t>(::getpid()); }
+void sync_epoch() noexcept {
+  detail::g_epoch.store(pid_epoch(), std::memory_order_relaxed);
+}
+// Register the fork child handler once at load time (before main() and before
+// threads or fork() exist). Avoids std::call_once / mutexes, which can
+// deadlock a forked child if another thread held the init lock across fork().
+// If pthread_atfork refused the handler (e.g. ENOMEM), g_atfork_ok stays false
+// and install() maps nothing.
+std::atomic<bool> g_atfork_ok{false};
+struct AtForkRegistrar {
+  AtForkRegistrar() noexcept {
+    sync_epoch();
+    if (pthread_atfork(nullptr, nullptr, &sync_epoch) == 0)
+      g_atfork_ok.store(true, std::memory_order_relaxed);
+  }
+};
+const AtForkRegistrar g_atfork_registrar;
 #endif
 }  // namespace
 
 uint64_t fork_epoch() noexcept {
 #ifdef VECLIFT_POSIX
-  static std::once_flag once;
-  // A child of fork() gets a new epoch, so that it never runs (or unmaps)
-  // a mapping that it inherited.
-  std::call_once(once, [] {
-    if (pthread_atfork(nullptr, nullptr, &bump_epoch) != 0)
-      g_no_handler.store(true, std::memory_order_relaxed);
-  });
-  // Without the handler the process id tells a child from its parent.
-  if (g_no_handler.load(std::memory_order_relaxed))
-    return (uint64_t)getpid() << 1 | 1;
-#endif
+  const uint64_t pid = pid_epoch();
+  detail::g_epoch.store(pid, std::memory_order_relaxed);
+  return pid;
+#else
   return epoch_now();
+#endif
 }
 
 bool install(const Code& code, ExecMem& out, std::string* err) {
@@ -63,7 +70,7 @@ bool install(const Code& code, ExecMem& out, std::string* err) {
   const size_t bytes = code.bytes.size();
   const uint64_t epoch = fork_epoch();
 #if defined(VECLIFT_POSIX)
-  if (g_no_handler.load(std::memory_order_relaxed))
+  if (!g_atfork_ok.load(std::memory_order_relaxed))
     return fail("no fork handler");
   const long ps = sysconf(_SC_PAGESIZE);
   const size_t page = ps > 0 ? (size_t)ps : 16384;

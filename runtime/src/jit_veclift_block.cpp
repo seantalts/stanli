@@ -26,6 +26,7 @@
 // this file to nothing.
 #ifdef STANLI_CPPJIT_FRONTEND
 #include "jit_veclift_emit.hpp"
+#include "jit_veclift_pullbacks.hpp"
 
 #include <climits>
 #include <cmath>
@@ -727,68 +728,30 @@ struct BlockGen {
       }
       case K::AccBinary: {
         // binary_pullback_of: ca += pa, then cb += pb (or cb -= t for Sub).
-        const Value a = get(it, I.a), z = get(it, I.b), y = get(it, I.c),
-                    t = get(it, I.d);
-        Value pa = t, pb = t;
-        switch ((BinaryOp)I.sub) {
-          case BinaryOp::Mul:
-            pa = b().mul(t, z);
-            pb = b().mul(t, a);
-            break;
-          case BinaryOp::Div: {
-            pa = b().div(t, z);
-            if (I.law == kDivSafeGrouping) {
-              // div_partials: db = -out * (out == 0 ? u : u / b).
-              const Value sel =
-                  b().vselect(b().cmp(Cond::Eq, y, vsplat(0.0)), t, pa);
-              pb = b().mul(b().neg(y), sel);
-            } else {
-              // div_partials_replay.
-              const Value b2 = b().mul(z, z);
-              const Value squared = b().div(b().neg(b().mul(t, a)), b2);
-              const Value split = b().mul(b().neg(pa), b().div(a, z));
-              const Value ok =
-                  b().band(b().cmp(Cond::Lt, b().abs(b2), vsplat(kInf)),
-                           b().cmp(Cond::Ne, b2, vsplat(0.0)));
-              pb = b().vselect(ok, squared, split);
-            }
-            break;
-          }
-          case BinaryOp::MultiplyLog:  // lmultiply_rule's db (a inactive)
-            pb = b().div(b().mul(t, a), z);
-            break;
-          default:
-            break;
-        }
+        const Value t = get(it, I.d);
+        Value pa, pb;
+        bool sub_b = false;
+        emit_binary_partials(
+            b(), Type::F64V, [&](double c) { return vsplat(c); },
+            (BinaryOp)I.sub, I.law, t, [&] { return get(it, I.a); },
+            [&] { return get(it, I.b); }, [&] { return get(it, I.c); }, nullptr,
+            I.da != p.sink ? &pa : nullptr, I.db != p.sink ? &pb : nullptr,
+            &sub_b);
         if (I.da != p.sink) set(it, I.da, b().add(get(it, I.da), pa));
         if (I.db != p.sink)
           set(it, I.db,
-              (BinaryOp)I.sub == BinaryOp::Sub ? b().sub(get(it, I.db), pb)
-                                               : b().add(get(it, I.db), pb));
+              sub_b ? b().sub(get(it, I.db), pb) : b().add(get(it, I.db), pb));
         return;
       }
       case K::AccUnary: {
         // unary_pullback_of: acc += (or -=) the rule's term.
         if (I.da == p.sink) return;
-        const Value x = get(it, I.a), t = get(it, I.c), acc = get(it, I.da);
-        Value y;
-        switch ((UnaryOp)I.sub) {
-          case UnaryOp::Neg:
-            y = b().sub(acc, t);
-            break;
-          case UnaryOp::Exp:
-            y = b().add(acc, b().mul(t, get(it, I.b)));
-            break;
-          case UnaryOp::Log:
-            y = b().add(acc, b().div(t, x));
-            break;
-          case UnaryOp::Square:
-            y = b().add(acc, b().mul(b().mul(t, vsplat(2.0)), x));
-            break;
-          default:  // Log1m
-            y = b().add(acc, b().div(t, b().sub(x, vsplat(1.0))));
-            break;
-        }
+        const Value t = get(it, I.c);
+        const Value y = emit_unary_pullback_into(
+            b(), Type::F64V, [&](double c) { return vsplat(c); },
+            (UnaryOp)I.sub, t, [&] { return get(it, I.da); },
+            [&] { return get(it, I.a); }, [&] { return get(it, I.b); },
+            nullptr);
         set(it, I.da, y);
         return;
       }

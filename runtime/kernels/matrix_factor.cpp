@@ -2,6 +2,7 @@
 // from matrix_fns.cpp; see matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
 
+#include <stanli/jit_blas.hpp>
 #include <stan/math/prim/fun/abs.hpp>
 #include <stan/math/prim/fun/cholesky_decompose.hpp>
 #include <stan/math/prim/fun/inverse.hpp>
@@ -68,12 +69,59 @@ void chol_blas_bwd(KernelCtx& ctx) {
     for (int64_t r = c; r < n; ++r) adj[r + c * n] += W[r + c * n];
 }
 
+#elif defined(STANLI_HAS_JIT_BLAS)
+void chol_jit_blas_bwd(KernelCtx& ctx) {
+  const int64_t n = ctx.idata[0];
+  const double* L = ctx.out.data;
+  ScratchMark mark(ctx_scratch(ctx));
+  double* W = mark.arena()->alloc<double>(static_cast<size_t>(n * n));
+  for (int64_t c = 0; c < n; ++c)
+    for (int64_t r = 0; r < n; ++r)
+      W[r + c * n] = r >= c ? ctx.out_adj_vec.data[r + c * n] : 0.0;
+  const auto at = [n](auto* base, int64_t r, int64_t c) {
+    return base + r + c * n;
+  };
+  int64_t block = std::max<int64_t>(n / 8, 8);
+  block = std::min<int64_t>(block, 128);
+  for (int64_t k = n; k > 0; k -= block) {
+    const int64_t j = std::max<int64_t>(0, k - block);
+    const int64_t nb = k - j, mb = n - k;
+    const double* R = at(L, j, 0);
+    const double* D = at(L, j, j);
+    const double* B = at(L, k, 0);
+    const double* C = at(L, k, j);
+    double* R_adj = at(W, j, 0);
+    double* D_adj = at(W, j, j);
+    double* B_adj = at(W, k, 0);
+    double* C_adj = at(W, k, j);
+    if (mb > 0) {
+      jit_blas::trsm_lower(false, false, mb, nb, 1.0, D, n, C_adj, n);
+      jit_blas::gemm(false, false, mb, j, nb, -1.0, C_adj, n, R, n, 1.0, B_adj,
+                     n);
+      jit_blas::gemm(true, false, nb, nb, mb, -1.0, C_adj, n, C, n, 1.0, D_adj,
+                     n);
+    }
+    for (int64_t c = 1; c < nb; ++c)
+      for (int64_t r = 0; r < c; ++r) D_adj[r + c * n] = 0.0;
+    jit_blas::trmm_lower_left(true, nb, nb, 1.0, D, n, D_adj, n);
+    for (int64_t c = 1; c < nb; ++c)
+      for (int64_t r = 0; r < c; ++r) D_adj[r + c * n] = D_adj[c + r * n];
+    jit_blas::trsm_lower(true, true, nb, nb, 1.0, D, n, D_adj, n);
+    jit_blas::trsm_lower(false, false, nb, nb, 1.0, D, n, D_adj, n);
+    jit_blas::gemm(true, false, nb, j, mb, -1.0, C_adj, n, B, n, 1.0, R_adj, n);
+    jit_blas::symm_lower_left(nb, j, -1.0, D_adj, n, R, n, 1.0, R_adj, n);
+    for (int64_t d = 0; d < nb; ++d) D_adj[d + d * n] *= 0.5;
+  }
+  double* adj = ctx.in_adj[0].data;
+  for (int64_t c = 0; c < n; ++c)
+    for (int64_t r = c; r < n; ++r) adj[r + c * n] += W[r + c * n];
+}
 #endif
 
 void chol_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
 #ifdef STANLI_ACCELERATE
-  if (!ctx.dyn_lengths && use_blas_cholesky(n)) {
+  if (use_blas_cholesky(n)) {
     static constexpr const char* function = "cholesky_decompose";
     CMapM a(ctx.in[0].data, n, n);
     stan::math::check_symmetric(function, "m", a);
@@ -90,6 +138,27 @@ void chol_fwd(KernelCtx& ctx) {
       stan::math::throw_domain_error(function, "Matrix",
                                      " is not positive definite", "m");
     return;
+  }
+#elif defined(STANLI_HAS_JIT_BLAS)
+  if (jit_blas::use_cholesky(n)) {
+    static constexpr const char* function = "cholesky_decompose";
+    CMapM a(ctx.in[0].data, n, n);
+    stan::math::check_symmetric(function, "m", a);
+    stan::math::check_not_nan(function, "m", a);
+    double* l = ctx.out.data;
+    if (l != a.data()) std::copy(a.data(), a.data() + n * n, l);
+    const int info = jit_blas::potrf_lower(n, l, n);
+    if (info >= 0) {
+      bool positive = info == 0;
+      for (int64_t j = 0; j < n; ++j) {
+        positive = positive && l[j + j * n] > 0.0;
+        for (int64_t i = 0; i < j; ++i) l[i + j * n] = 0.0;
+      }
+      if (!positive)
+        stan::math::throw_domain_error(function, "Matrix",
+                                       " is not positive definite", "m");
+      return;
+    }
   }
 #endif
   // Stan Math's cholesky_decompose: the same checks and Eigen's LLT, which
@@ -182,8 +251,13 @@ void chol_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
   const int64_t n = ctx.idata[0];
 #ifdef STANLI_ACCELERATE
-  if (!ctx.dyn_lengths && use_blas_cholesky(n)) {
+  if (use_blas_cholesky(n)) {
     chol_blas_bwd(ctx);
+    return;
+  }
+#elif defined(STANLI_HAS_JIT_BLAS)
+  if (jit_blas::use_cholesky(n)) {
+    chol_jit_blas_bwd(ctx);
     return;
   }
 #endif

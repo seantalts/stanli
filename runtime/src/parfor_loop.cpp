@@ -491,7 +491,7 @@ std::optional<std::pair<int64_t, int64_t>> row_window(
     const Module& m, const std::vector<OpId>& def, OpId for_op, ValueId v,
     int64_t lo, int64_t hi) {
   const Type t = m.type(v);
-  if (t.rank != 1 || t.size_class != SizeClass::Static) return std::nullopt;
+  if (t.rank != 1) return std::nullopt;
   const Op for_ = m.op(for_op);
   const ValueId iv = m.region(for_, 0).args[0];
   int64_t kmin = std::numeric_limits<int64_t>::max();

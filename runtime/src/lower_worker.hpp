@@ -5,8 +5,6 @@
 
 #include <stanli/message_sink.hpp>
 
-#include <stan/math/rev/core/chainablestack.hpp>
-
 #include <algorithm>
 #include <cstddef>
 #include <exception>
@@ -93,7 +91,6 @@ class LowerWorker {
     fp_.apply_to_this_thread();
     const ScopedThreadMessageQueue scoped_message_queue(message_queue_);
     try {
-      stan::math::ChainableStack autodiff_stack_of_this_thread;
       body_();
     } catch (...) {
       error_ = std::current_exception();

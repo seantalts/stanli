@@ -1,16 +1,9 @@
 // Single-path Pathfinder as an algorithm service: constrained rows written
 // through the service's own generator, like the other entry points of
-// algorithms.hpp. (pathfinder.cpp is the older single-path entry point with
-// unconstrained draws and the L-BFGS path.)
+// algorithms.hpp.
 //
-// MULTI-PATH IS HELD. stan::services::pathfinder::pathfinder_lbfgs_multi in
-// Stan 2.40.0 reads one element past the end of its array of resampled draw
-// indices (stan/services/pathfinder/multi.hpp, line 348: the bound on j is
-// checked once before a loop that increments j and reads coeff(j + 1)),
-// whenever the last resampled draws are duplicates. AddressSanitizer reports
-// it as a heap-buffer-overflow. Until Stan has a fix this file must not
-// include multi.hpp or call that service; run_pathfinder_paths refuses more
-// than one path instead.
+// Multi-path remains held until a Stan release fixes the out-of-bounds read
+// in multi-path resampling.
 #include <stanli/algorithms.hpp>
 
 #include "pathfinder_single.hpp"
@@ -34,8 +27,6 @@ AlgorithmResult run_pathfinder_paths(Executor& ex, const AlgorithmHost& host,
     out.message = message;
     return true;
   };
-  // The C layer checks the ranges (stanli_pathfinder_opts_check). This is
-  // what this version cannot do.
   if (refuse(cfg.num_paths != 1,
              "multi-path Pathfinder is not available in this version: Stan "
              "2.40's multi-path service reads past the end of an array while "
@@ -45,25 +36,44 @@ AlgorithmResult run_pathfinder_paths(Executor& ex, const AlgorithmHost& host,
   const detail::ServiceHooks hooks{&host.names, host.row, host.poll};
   detail::ServiceModel model(ex, hooks);
   detail::SinkLogger logger(host.log);
-  detail::PollInterrupt interrupt(model);
   detail::RowCollector rows(3);  // lp_approx__, lp__, path__
+  const size_t ncols = model.n_columns();
+  rows.set_columns(ncols);
 
-  const auto init = detail::init_context(model, cfg.inits);
-  stan::callbacks::writer init_writer;
-  detail::PathDiagnostics diagnostics;  // records nothing
-  const detail::PathfinderTargetFor<detail::ServiceModel> target(model);
+  detail::PathfinderHooks ph;
+  ph.log_prob_elbo = [&](const Eigen::VectorXd& q) {
+    return model.log_prob_value(q);
+  };
+  ph.log_prob_opt = [&](const Eigen::VectorXd& q) {
+    return model.log_prob_value(q);
+  };
+  ph.value_and_grad = [&](const Eigen::VectorXd& q, double& lp,
+                          Eigen::VectorXd& g) {
+    model.value_and_grad(q, lp, g);
+  };
+  ph.write_row = [&](stan::rng_t& rng, const Eigen::VectorXd& q, double* row) {
+    model.write_row(rng, q.data(), row, true);
+  };
+  ph.n_columns = ncols;
+  ph.check_interrupt = [&] { model.check_interrupt(); };
+  ph.on_draw = [&](double lp_approx, double lp, double path_id,
+                   const double* row) {
+    const double lead[3] = {lp_approx, lp, path_id};
+    rows.push(lead, row, ncols);
+  };
 
   detail::run_service(out, logger, "pathfinder", [&] {
-    return detail::pathfinder_single(
-        target, *init, cfg.seed, (unsigned int)cfg.chain_id, cfg.init_radius,
-        cfg.history_size, cfg.init_alpha, cfg.tol_obj, cfg.tol_rel_obj,
-        cfg.tol_grad, cfg.tol_rel_grad, cfg.tol_param, cfg.max_lbfgs_iters,
-        cfg.num_elbo_draws, cfg.num_draws, /*save_iterations=*/false,
-        cfg.refresh, interrupt, logger, init_writer, rows, diagnostics,
-        cfg.calculate_lp);
+    const int rc = detail::run_pathfinder_single(
+        ex, ph, cfg.inits, cfg.seed, (unsigned int)cfg.chain_id,
+        cfg.init_radius, cfg.history_size, cfg.init_alpha, cfg.tol_obj,
+        cfg.tol_rel_obj, cfg.tol_grad, cfg.tol_rel_grad, cfg.tol_param,
+        cfg.max_lbfgs_iters, cfg.num_elbo_draws, cfg.num_draws,
+        /*save_iterations=*/false, logger, cfg.calculate_lp, cfg.refresh);
+    if (host.poll && host.poll()) throw detail::Interrupted{};
+    return rc;
   });
   if (out.return_code != 0 || out.interrupted) return out;
-  out.n_columns = (int64_t)model.n_columns();
+  out.n_columns = (int64_t)ncols;
   out.n_rows = (int64_t)rows.rows();
   out.lp.resize(rows.rows());
   out.lp_approx.resize(rows.rows());

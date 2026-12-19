@@ -3,6 +3,7 @@
 #include <stanli/adjoint_rules.hpp>
 #include <stanli/builtin_registry.hpp>
 #include <stanli/int_arith.hpp>
+#include <stanli/jit_tier1.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/rejection.hpp>
 #include <stanli/short_lse.hpp>
@@ -184,8 +185,16 @@ double table_value(uint32_t opcode, double x) {
                          " is not a scalar unary table row");
 }
 
-void dot_pullback(double* c, const double* x, int64_t n, double seed) noexcept {
-  for (int64_t k = 0; k < n; ++k) c[k] += 0.0 + seed * x[k];
+STANLI_ALIGN_FUNCTION_64 void dot_pullback(double* __restrict c,
+                                           const double* __restrict x,
+                                           int64_t n, double seed) noexcept {
+  if (n >= jit_tier1::kMinPullbackN) {
+    if (const auto* k = jit_tier1::dispatch()) {
+      k->dot_pullback(c, x, n, seed);
+      return;
+    }
+  }
+  for (int64_t k = 0; k < n; ++k) c[k] += seed * x[k];
 }
 
 bool is_table_unary(uint32_t opcode) {
@@ -1339,7 +1348,7 @@ struct ColdCtx {
       throw std::logic_error("StanLIR: index count does not match rank");
     int64_t flat = 0, stride = 1;
     for (int j = 0; j < count; ++j) {
-      const int d = t.layout == 0 ? j : count - 1 - j;
+      const int d = j;
       const int64_t i =
           checked_index(V(in(op, first + d))[0], t.dims[(size_t)d]);
       flat += i * stride;
@@ -1482,7 +1491,6 @@ struct ColdCtx {
         call == KernelCall::BackwardPop || call == KernelCall::BackwardRead;
     TapeArena& tape = f_.tape;
     bind_kernel_views(op, site, ctx, backward);
-    if (site.dyn_lengths) apply_dynamic_length(ctx, !backward);
     const int64_t len = site.scratch_len;
     if (backward) {
       ctx.scratch = len > 0 ? tape_pop_scratch(tape, len,
@@ -1490,8 +1498,6 @@ struct ColdCtx {
                             : nullptr;
       return stanli_ir_call(&ctx, site.backward, &f_);
     }
-    if (site.dyn_lengths)
-      std::fill(ctx.out.data + ctx.out.len, ctx.out.data + L(out(op, 0)), 0.0);
     const int64_t saved_top = tape.f64_top;
     int64_t pad = 0;
     ctx.scratch = tape_alloc_scratch(tape, len, pad);
@@ -3518,7 +3524,7 @@ class VmCompiler {
         }
         if (op.n_in == 3 && t.rank == 2 && t.dims[0] <= UINT16_MAX &&
             t.dims[1] <= UINT16_MAX) {
-          emit(VmOp::Extract2D, t.layout, (uint16_t)t.dims[1], voff(y), voff(x),
+          emit(VmOp::Extract2D, 0, (uint16_t)t.dims[1], voff(y), voff(x),
                voff(m_.in(op, 1)), voff(m_.in(op, 2)), (uint32_t)t.dims[0]);
           return;
         }
@@ -3954,7 +3960,7 @@ class VmCompiler {
       return;
     }
     const KernelSite& site = m_.sites[op.aux];
-    if (site.dyn_lengths || site.state_stack) {
+    if (site.state_stack) {
       emit_fallback(oi);
       return;
     }
@@ -4563,7 +4569,7 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   VM_NEXT()
 
   VM_CASE(SExp)
-  vals[ins.a] = std::exp(vals[ins.b]);
+  vals[ins.a] = unary_value_of<UnaryOp::Exp>(0, vals[ins.b]);
   VM_NEXT()
 
   VM_CASE(SLog)
@@ -4601,12 +4607,11 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   VM_NEXT()
 
   VM_CASE(SLog1p)
-  vals[ins.a] = ins.aux == kLog1pChecked ? stan::math::log1p(vals[ins.b])
-                                         : std::log1p(vals[ins.b]);
+  vals[ins.a] = unary_value_of<UnaryOp::Log1p>(ins.aux, vals[ins.b]);
   VM_NEXT()
 
   VM_CASE(SLog1m)
-  vals[ins.a] = stan::math::log1m(vals[ins.b]);
+  vals[ins.a] = unary_value_of<UnaryOp::Log1m>(0, vals[ins.b]);
   VM_NEXT()
 
   VM_CASE(SNot)
@@ -4795,17 +4800,9 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
 
   VM_CASE(Extract2D) {
     const int64_t d0 = (int64_t)ins.e, d1 = (int64_t)ins.aux;
-    int64_t flat;
-    if (ins.flags == 0) {
-      const int64_t i0 = vm_checked_index(vals[ins.c], d0);
-      const int64_t i1 = vm_checked_index(vals[ins.d], d1);
-      flat = i0 + i1 * d0;
-    } else {
-      const int64_t i1 = vm_checked_index(vals[ins.d], d1);
-      const int64_t i0 = vm_checked_index(vals[ins.c], d0);
-      flat = i1 + i0 * d1;
-    }
-    vals[ins.a] = vals[ins.b + flat];
+    const int64_t i0 = vm_checked_index(vals[ins.c], d0);
+    const int64_t i1 = vm_checked_index(vals[ins.d], d1);
+    vals[ins.a] = vals[ins.b + i0 + i1 * d0];
   }
   VM_NEXT()
 
@@ -6236,9 +6233,14 @@ extern "C" void jit_bulk_copy(double* dst, const double* src,
                               int64_t n) noexcept {
   std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(double));
 }
-extern "C" void jit_bulk_add_adj(double* __restrict dst,
-                                 const double* __restrict src,
-                                 int64_t n) noexcept {
+extern "C" STANLI_ALIGN_FUNCTION_64 void jit_bulk_add_adj(
+    double* __restrict dst, const double* __restrict src, int64_t n) noexcept {
+  if (n >= stanli::jit_tier1::kMinBulkAddN) {
+    if (const auto* k = stanli::jit_tier1::dispatch()) {
+      k->bulk_add_adj(dst, src, n);
+      return;
+    }
+  }
   for (int64_t k = 0; k < n; ++k) dst[k] += src[k];
 }
 

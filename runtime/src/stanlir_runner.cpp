@@ -75,7 +75,7 @@ uint32_t compile_after_runs(const StanLirProgram& p, const JitPolicy& policy) {
       return 1;
     case ProgramKind::RegionMap:
       return std::min<uint32_t>(after, 4);
-    case ProgramKind::Island:
+    case ProgramKind::Model:
     case ProgramKind::Function:
 #if defined(__EMSCRIPTEN__)
       // Emscripten compiles synchronously (no background compiler thread), so
@@ -90,8 +90,8 @@ uint32_t compile_after_runs(const StanLirProgram& p, const JitPolicy& policy) {
 
 const char* kind_name(ProgramKind kind) {
   switch (kind) {
-    case ProgramKind::Island:
-      return "island";
+    case ProgramKind::Model:
+      return "model";
     case ProgramKind::Callback:
       return "callback";
     case ProgramKind::RegionMap:

@@ -82,7 +82,8 @@ struct VmUnaryVRule {
         break;
       }
 #endif
-      for (uint32_t n = 0; n < len; ++n) yv[n] = std::exp(xv[n]);
+      for (uint32_t n = 0; n < len; ++n)
+        yv[n] = unary_value_of<UnaryOp::Exp>(0, xv[n]);
       break;
     case UnaryOp::Log:
 #if defined(__wasm_simd128__)

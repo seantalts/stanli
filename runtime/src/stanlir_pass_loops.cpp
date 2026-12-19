@@ -1177,9 +1177,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
           // The run's start is an I32 constant and its row lane an I32-sized
           // vector: a container of static length that fits in an int32_t
           // bounds both once the run is inside it.
-          if (m.type(base).size_class != SizeClass::Static ||
-              len(m, base) > INT32_MAX)
-            return 0;
+          if (len(m, base) > INT32_MAX) return 0;
           const int64_t start = w * (lo + static_off) + a.off;
           if (start < 0 || start + tile_len * w > len(m, base)) return 0;
           const Type rt = row_type(ot, w);
@@ -1253,8 +1251,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                       : row_type(m.type(z), w));
           return 1;
         }
-        const int64_t w = ot.rank == 1 && ot.size_class == SizeClass::Static &&
-                                  ot.elem == Elem::F64 && ot.size() >= 2
+        const int64_t w = ot.rank == 1 && ot.elem == Elem::F64 && ot.size() >= 2
                               ? ot.size()
                               : 0;
         if (!w) return -1;
@@ -1493,7 +1490,6 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             // allocating an index table).
             Affine a;
             if (outside(x) && len(m, out0) == 1 &&
-                m.type(x).size_class == SizeClass::Static &&
                 flat_index_affine(m, I, op, 1, op.n_in - 1, m.type(x), &a) &&
                 a.iv == iv.v && a.coef == 1 && lo + a.off >= 0 &&
                 hi + a.off < len(m, x)) {
@@ -1654,8 +1650,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             const ValueId base = m.in(op, 0), start_v = m.in(op, 1);
             const int64_t width = len(m, out0);
             Affine a;
-            if (!outside(base) || !f64(m, base) ||
-                m.type(base).size_class != SizeClass::Static || width < 2 ||
+            if (!outside(base) || !f64(m, base) || width < 2 ||
                 !affine_of(m, I, start_v, &a) || a.iv != iv.v || a.coef != 1) {
               ok = false;
               break;
@@ -1715,8 +1710,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                 op.aux < m.sites.size() ? &m.sites[op.aux] : nullptr;
             if (!kernels || !site || op.n_out != 1 ||
                 (KernelCall)op.sub != KernelCall::Forward || site->stateful ||
-                site->dyn_lengths || (op.flags & kEffect) ||
-                len(m, out0) != 1 || !f64(m, out0)) {
+                (op.flags & kEffect) || len(m, out0) != 1 || !f64(m, out0)) {
               ok = false;
               break;
             }
@@ -2162,7 +2156,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
           const KernelSite* site = call ? &m.sites[o0.aux] : nullptr;
           if (call &&
               (!has_op_trait(site->opcode, op_trait::kMergeableDensity) ||
-               !site->idata.empty() || site->stateful || site->dyn_lengths ||
+               !site->idata.empty() || site->stateful ||
                (site->variant & DensityMode::kElementwiseBit) ||
                (o0.flags & kEffect) || !f64(m, out0))) {
             ok = false;
@@ -2245,9 +2239,18 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
     // adjoints tile-sized so they fit in L2 cache and bound peak RSS.
     constexpr int64_t kStripMineTile = 4096;
     static_assert(kStripMineTile >= 2 * kFoldMinTerms);
+    static_assert(kStripMineTile / 2 >= 2 * kFoldMinTerms);
     bool done = false;
     if (loop.n_out == 0 && trip >= 2 * kStripMineTile) {
-      const int64_t tile_n = kStripMineTile;
+      // On large single-TargetAdd loops where 4096-lane tiles leave fewer
+      // than 16 full tiles (e.g. ldaK5 at N=32877 -> 7 tiles), halve the
+      // tile size to 2048 so OP_PAR_FOR gets >= 15 chunks and halves the
+      // serial tail while preserving power-of-2 alignment.
+      const bool halve_for_parfor = body_target_adds <= 1 &&
+                                    trip >= 4 * kStripMineTile &&
+                                    trip / kStripMineTile < 16;
+      const int64_t tile_n =
+          halve_for_parfor ? kStripMineTile / 2 : kStripMineTile;
       int64_t q = trip / tile_n;
       const int64_t r = trip % tile_n;
       // The static tails after the q full tiles, as (length, first trip).
@@ -2422,7 +2425,7 @@ int reroll_add_chains(Module& m, uint32_t fn_idx) {
     if (!has_op_trait(s.opcode, op_trait::kMergeableAnyDensity) ||
         s.opcode == OP_BINOMIAL_LPMF || s.opcode == OP_BINOMIAL_LOGIT_LPMF ||
         s.opcode == OP_BETA_BINOMIAL_LPMF || s.udata || s.stateful ||
-        s.dyn_lengths != 0 || DensityMode::of(s.variant).elementwise)
+        DensityMode::of(s.variant).elementwise)
       return OpId{};
     const bool outcomes =
         has_op_trait(s.opcode, op_trait::kMergeableIdataDensity);
@@ -2729,9 +2732,7 @@ int distinct_data_operands(Module& m, uint32_t fn_idx) {
         continue;
       const ValueId y = m.out(op, 0);
       const Type yt = m.type(y);
-      if (yt.elem != Elem::F64 || yt.rank != 1 ||
-          yt.size_class != SizeClass::Static)
-        continue;
+      if (yt.elem != Elem::F64 || yt.rank != 1) continue;
       const int64_t n = len(m, y);
       if (n < kDistinctDataMinLen) continue;
       int c_at = -1;
@@ -2919,8 +2920,7 @@ ValueId RowEmitter::call(const Op& o, KernelSite site,
 
 bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out,
                bool per_row) {
-  if (!s.idata.empty() || s.udata || s.stateful || s.dyn_lengths || rows < 1 ||
-      s.n_in < 1)
+  if (!s.idata.empty() || s.udata || s.stateful || rows < 1 || s.n_in < 1)
     return false;
   const int64_t w = s.in_len[(size_t)s.n_in - 1];
   if (w < 1 || rows * w > INT_MAX) return false;
@@ -3171,7 +3171,7 @@ int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
     if (gop.kind != OpKind::Gather || gop.n_in != 2 || gop.n_out != 1)
       return false;
     const ValueId x = m.in(gop, 0), idx = m.in(gop, 1);
-    if (!f64(m, x) || m.type(x).size_class != SizeClass::Static) return false;
+    if (!f64(m, x)) return false;
     if (gop.law & kGatherRun) {
       if (m.type(idx).elem != Elem::I32 || len(m, idx) != 1) return false;
       *base = x;
@@ -3199,8 +3199,7 @@ int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
         ((iop.flags & kMayThrow) && I.n_uses(x) == 1))
       return true;
     const ValueId ib = m.in(iop, 0), is = m.in(iop, 1);
-    if (!f64(m, ib) || m.type(ib).size_class != SizeClass::Static ||
-        m.type(is).elem != Elem::I32 || len(m, is) != 1)
+    if (!f64(m, ib) || m.type(is).elem != Elem::I32 || len(m, is) != 1)
       return true;
     *base = ib;
     *start = is;
@@ -3218,8 +3217,7 @@ int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
     const KernelSite& site = m.sites[op.aux];
     if (site.opcode != OP_DOT ||
         (site.variant != 0 && site.variant != kDotEigen) ||
-        site.udata != nullptr || site.stateful || site.dyn_lengths != 0 ||
-        site.scratch_len != 0)
+        site.udata != nullptr || site.stateful || site.scratch_len != 0)
       continue;
     const ValueId y = m.out(op, 0);
     const int64_t n = len(m, m.in(op, 0));
@@ -3234,7 +3232,7 @@ int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
       sd.v = m.in(op, k);
       sd.base = sd.v;
       const Type& t = m.type(sd.v);
-      if (t.elem != Elem::F64 || t.size_class != SizeClass::Static) ok = false;
+      if (t.elem != Elem::F64) ok = false;
       const OpId g = I.def(sd.v);
       if (!ok || !g.valid() || I.n_uses(sd.v) != 1 || I.op_region[g.v] != r ||
           I.op_pos[g.v] >= I.op_pos[oi.v])
@@ -3504,8 +3502,7 @@ int ifs_to_selects(Module& m, uint32_t fn_idx) {
       for (const Op* br : {&ty, &ey}) {
         const Type vt = m.type(m.in(*br, k));
         ok = ok && vt.elem == yt.elem && vt.rank == yt.rank &&
-             vt.size_class == SizeClass::Static &&
-             yt.size_class == SizeClass::Static && vt.size() == yt.size();
+             vt.size() == yt.size();
       }
     }
     if (!ok) continue;

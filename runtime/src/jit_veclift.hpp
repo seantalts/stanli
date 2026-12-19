@@ -118,11 +118,6 @@ struct KernelSlot {
   // h_fill_ctxs fills once per frame, and the site fields that it stores.
   uint32_t ctx = 0;
   uint8_t variant = 0;
-  // A site whose inputs have run-time lengths (KernelSite::dyn_lengths):
-  // h_kernel and h_kernel_dyn narrow the views as the interpreter does.
-  uint8_t dyn_lengths = 0;
-  int8_t dyn_extent_in = -1;
-  int64_t dyn_capacity = 0;
   // A kCompensated backward call (the interpreter's exec_kernel_fold): the
   // distinct cells that have a compensation, as adj offsets and lengths.
   // fold_direct: the gather pullback that takes the compensation as its
@@ -296,8 +291,6 @@ int32_t h_unary(IrFrame* f, uint32_t op, uint32_t aux, double x,
 int32_t h_binary(IrFrame* f, uint32_t op, double a, double b,
                  double* out) noexcept;
 int32_t h_kernel(IrFrame* f, const KernelSlot* s) noexcept;
-// A fast-path call of kernel fn at a site with run-time lengths.
-int32_t h_kernel_dyn(IrFrame* f, const KernelSlot* s, const void* fn) noexcept;
 int32_t h_fill_ctxs(IrFrame* f, const CtxFill* c) noexcept;
 void h_fold_cell(double* c, double* e, double x) noexcept;
 int32_t h_tape_grow(IrFrame* f, int32_t which, int64_t need) noexcept;

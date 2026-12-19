@@ -67,7 +67,7 @@ std::shared_ptr<StanLirProgram> compile_high_module(std::shared_ptr<Module> m,
   compact_pool(*m);
   assert_module_valid(*m, IrStage::Core, "test_parfor_loops");
   prog->has_target = true;
-  prog->kind = ProgramKind::Island;
+  prog->kind = ProgramKind::Model;
   prog->ins = std::move(ins);
   prog->module = std::move(m);
   return prog;
@@ -1002,7 +1002,7 @@ void check_non_unit_seed_and_if_branch() {
   compact_pool(*m);
   assert_module_valid(*m, IrStage::Core, "test_parfor_non_unit_seed");
   prog->has_target = true;
-  prog->kind = ProgramKind::Island;
+  prog->kind = ProgramKind::Model;
   prog->ins = {LiveIn{"x", 1, true, true}};
   prog->module = m;
 

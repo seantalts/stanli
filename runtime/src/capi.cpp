@@ -27,14 +27,11 @@
 #include "build_id.hpp"
 #include "mir_tuples.hpp"
 #include "copy_doubles.hpp"
-#include "lent_stack.hpp"
 #include "data_document.hpp"
 #include "rapidjson.hpp"
 #include "service_poll.hpp"
 
 #include <stan/math/prim/fun/finite_diff_stepsize.hpp>
-#include <stan/math/rev/core/empty_nested.hpp>
-#include <stan/math/rev/core/recover_memory.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -195,9 +192,6 @@ struct stanli_compilation {
 
 struct stanli_model {
   stanli::CompiledModel cm;  // graph moved out into ex
-  // Lent to calling threads that have no autodiff stack; see HandleStack.
-  std::mutex stack_mu;
-  std::vector<std::unique_ptr<stanli::LentStack>> free_stacks;
   // Declared before ex so the executor dies before its borrowed team.
   std::unique_ptr<stanli::ReduceExecutionContext> reduce_team;
   int threads_per_chain = 1;
@@ -295,47 +289,6 @@ struct stanli_model {
 namespace {
 
 using stanli::copy_doubles;
-
-// Lends the handle's stack to a calling thread that has none, for one call.
-// At most one evaluating call runs on a handle at a time, so the handle can
-// own it. A stack made for each call made a gradient 2.4x slower. The loan
-// ends without recovering the stack, as a call on the main thread leaves its
-// stack; the handle recovers it when it is freed.
-class HandleStack {
- public:
-  explicit HandleStack(stanli_model& m) {
-    if (stan::math::ChainableStack::instance_ == nullptr) lend(m);
-  }
-  ~HandleStack() {
-    if (lent_ != nullptr) {
-      if (std::uncaught_exceptions() > 0 &&
-          lent_->storage.nested_var_stack_sizes_.empty())
-        lent_->recover();
-      stan::math::ChainableStack::instance_ = nullptr;
-      std::lock_guard<std::mutex> lock(owner_->stack_mu);
-      owner_->free_stacks.push_back(std::move(lent_));
-    }
-  }
-  HandleStack(const HandleStack&) = delete;
-  HandleStack& operator=(const HandleStack&) = delete;
-
- private:
-  [[gnu::noinline]] void lend(stanli_model& m) {
-    owner_ = &m;
-    {
-      std::lock_guard<std::mutex> lock(m.stack_mu);
-      if (!m.free_stacks.empty()) {
-        lent_ = std::move(m.free_stacks.back());
-        m.free_stacks.pop_back();
-      }
-    }
-    if (!lent_) lent_ = std::make_unique<stanli::LentStack>();
-    stan::math::ChainableStack::instance_ = &lent_->storage;
-  }
-
-  stanli_model* owner_ = nullptr;
-  std::unique_ptr<stanli::LentStack> lent_;
-};
 
 void constrained_row(stanli::Executor& ex, const stanli::CompiledModel& cm,
                      const double* q, double* out) {
@@ -1809,7 +1762,6 @@ int stanli_grad_err(stanli_model* m, const double* q, double* lp, double* grad,
   copy_doubles(m->ex->params_data(), q, n);
   int status = STANLI_EVAL_OK;
   try {
-    const HandleStack stack(*m);
     *lp = grad == nullptr ? m->ex->forward() : m->ex->gradient(grad);
     return STANLI_EVAL_OK;
   } catch (const std::domain_error& e) {
@@ -1918,7 +1870,6 @@ int stanli_log_prob_batch(stanli_model* m, const double* q, int64_t n_draws,
   // The executor's stack goes with the calling thread's evaluations, and
   // compiling without the Jacobian can need it as well.
   try {
-    const HandleStack stack(*m);
     stanli::Executor& base = m->executor(jacobian != 0);
 
     int threads = n_threads < 1 ? 1 : n_threads;
@@ -1997,9 +1948,6 @@ int stanli_log_prob_batch(stanli_model* m, const double* q, int64_t n_draws,
             // only sees failures from before any point was claimed.
             try {
               const stanli::ScopedThreadMessageQueue scoped(messages);
-              // A new thread has no autodiff stack under STAN_THREADS; see
-              // run_nuts_chains.
-              stan::math::ChainableStack ad_tape_for_this_thread;
               const stanli::ParallelChainsScope parallel(threads);
               work(*clones[c], failures[c + 1]);
             } catch (...) {
@@ -2051,11 +1999,7 @@ int stanli_hessian_with_poll(stanli_model* m, const double* q, double* lp,
             "stanli_hessian needs a model, a point, lp and a Hessian buffer");
     return 1;
   }
-  // Keep the lent autodiff stack alive past the inner catch block so interrupt
-  // recovery does not dereference a null ChainableStack::instance_, while the
-  // outer try ensures OOM during stack construction never crosses extern "C".
   try {
-    const HandleStack stack(*m);
     try {
       stanli::Executor& ex = *m->ex;
       const int64_t n = ex.n_params();
@@ -2111,7 +2055,6 @@ int stanli_hessian_with_poll(stanli_model* m, const double* q, double* lp,
       if (grad != nullptr) std::copy_n(g.data(), n, grad);
       return 0;
     } catch (const stanli::detail::Interrupted&) {
-      if (stan::math::empty_nested()) stan::math::recover_memory();
       if (interrupted != nullptr) *interrupted = 1;
       return 0;
     }
@@ -2131,7 +2074,6 @@ int stanli_sample_stream_stats_init(stanli_model* m, uint32_t seed, int warmup,
                                     void* user, char* err, size_t err_len) {
   try {
     if (m == nullptr) throw std::invalid_argument("null model");
-    const HandleStack stack(*m);
     Rules rules;
     rules.at_least("warmup", warmup, 0);
     rules.at_least("samples", samples, 0);
@@ -2185,7 +2127,6 @@ int sample_walnuts_impl(stanli_model* m, uint32_t seed, int chain_id,
   if (interrupted != nullptr) *interrupted = 0;
   try {
     if (m == nullptr) throw std::invalid_argument("null model");
-    const HandleStack stack(*m);
     Rules r;
     r.chain_ids(chain_id, 1);
     r.at_least("warmup", warmup, 0);
@@ -2292,7 +2233,6 @@ int stanli_run_pathfinder(stanli_model* m, uint32_t seed, int chain_id,
                           void* user, char* err, size_t err_len) {
   try {
     if (m == nullptr) throw std::invalid_argument("null model");
-    const HandleStack stack(*m);
     Rules rules;
     rules.chain_ids(chain_id, 1);
     rules.at_least("num_draws", num_draws, 1);
@@ -2353,7 +2293,6 @@ int stanli_pathfinder_inits_with_poll(stanli_model* m, uint32_t seed,
   if (interrupted != nullptr) *interrupted = 0;
   try {
     if (m == nullptr) throw std::invalid_argument("null model");
-    const HandleStack stack(*m);
     Rules rules;
     rules.at_least("chains", chains, 1);
     rules.chain_ids(chain_id, 1);
@@ -2420,7 +2359,6 @@ int stanli_pathfinder_mean_with_poll(stanli_model* m, uint32_t seed,
   if (interrupted != nullptr) *interrupted = 0;
   try {
     if (m == nullptr) throw std::invalid_argument("null model");
-    const HandleStack stack(*m);
     const int64_t n = m->ex->n_params();
     if (num_draws == 0) num_draws = stanli::laplace::pathfinder_start_draws(n);
     Rules rules;
@@ -2625,7 +2563,6 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
       put_err(err, err_len, "null model");
       return -1;
     }
-    const HandleStack stack(*m);
     if (opts == nullptr) {
       put_err(err, err_len, "null options");
       return -1;
@@ -3160,7 +3097,6 @@ int stanli_optimize_with_poll(stanli_model* m, const stanli_optimize_opts* opts,
     if (m == nullptr) throw std::invalid_argument("null model");
     if (m->ex->n_params() > 0 && unconstrained == nullptr)
       throw std::invalid_argument("null unconstrained output buffer");
-    const HandleStack stack(*m);
     if (stanli_optimize_opts_check(opts, err, err_len) != 0) return 1;
     stanli::OptimizeConfig cfg;
     cfg.seed = opts->seed;
@@ -3229,7 +3165,6 @@ int stanli_fixed_param(stanli_model* m, const stanli_fixed_param_opts* opts,
   try {
     if (interrupted != nullptr) *interrupted = 0;
     if (m == nullptr) throw std::invalid_argument("null model");
-    const HandleStack stack(*m);
     if (stanli_fixed_param_opts_check(opts, err, err_len) != 0) return 1;
     const stanli::AlgorithmHost host =
         algorithm_host(m, log, log_user, poll, poll_user);
@@ -3297,7 +3232,6 @@ int stanli_laplace_sample(stanli_model* m, const stanli_laplace_opts* opts,
     if (m == nullptr) throw std::invalid_argument("null model");
     if (m->ex->n_params() > 0 && mode == nullptr)
       throw std::invalid_argument("null mode buffer");
-    const HandleStack stack(*m);
     if (stanli_laplace_opts_check(opts, err, err_len) != 0) return 1;
     const stanli::AlgorithmHost host =
         algorithm_host(m, log, log_user, poll, poll_user);
@@ -3364,7 +3298,6 @@ int stanli_pathfinder(stanli_model* m, const stanli_pathfinder_opts* opts,
     if (interrupted != nullptr) *interrupted = 0;
     if (n_draws != nullptr) *n_draws = 0;
     if (m == nullptr) throw std::invalid_argument("null model");
-    const HandleStack stack(*m);
     if (stanli_pathfinder_opts_check(opts, err, err_len) != 0) return 1;
     const stanli::AlgorithmHost host =
         algorithm_host(m, log, log_user, poll, poll_user);
@@ -3416,7 +3349,6 @@ int stanli_variational(stanli_model* m, const stanli_variational_opts* opts,
   try {
     if (interrupted != nullptr) *interrupted = 0;
     if (m == nullptr) throw std::invalid_argument("null model");
-    const HandleStack stack(*m);
     if (stanli_variational_opts_check(opts, err, err_len) != 0) return 1;
     const stanli::AlgorithmHost host =
         algorithm_host(m, log, log_user, poll, poll_user);
@@ -3737,7 +3669,6 @@ int stanli_wa_row(stanli_model* m, const double* q, double* out) {
       (m->wa_n > 0 && out == nullptr))
     return 1;
   try {
-    const HandleStack stack(*m);
     write_row(*m, *m->ex, m->wa_ex.get(), q, out, m->wa_rng);
     return 0;
   } catch (const std::exception&) {
@@ -3751,7 +3682,6 @@ int stanli_constrain(stanli_model* m, const double* q, double* out) {
       (m->n_con > 0 && out == nullptr))
     return 1;
   try {
-    const HandleStack stack(*m);
     constrained_row(*m->ex, m->cm, q, out);
     return 0;
   } catch (const std::exception&) {

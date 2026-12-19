@@ -19,7 +19,7 @@
 #include <stanli/message.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanli_jit.h>
-#include <stanli/stanlir_ops_gen.hpp>
+#include <stanli/stanlir_ops.hpp>
 
 #include <algorithm>
 #include <array>
@@ -69,7 +69,6 @@ inline constexpr int64_t kScratchAlignment = 8;
 using KernelFn = void (*)(KernelCtx&);
 
 enum class Elem : uint8_t { F64, I32, I1 };
-enum class SizeClass : uint8_t { Static, BoundedLive, Unbounded };
 
 // kStaticVar is the caller's static type (a Stan var, from MIR); no pass
 // changes it, and it decides overload-dependent rules such as the fmax tie
@@ -84,10 +83,8 @@ enum TypeFlags : uint8_t {
 
 struct Type {
   Elem elem = Elem::F64;
-  uint8_t rank = 0;    // 0..4
-  uint8_t layout = 0;  // 0 column-major, 1 row-major
-  uint8_t flags = 0;   // TypeFlags
-  SizeClass size_class = SizeClass::Static;
+  uint8_t rank = 0;   // 0..4
+  uint8_t flags = 0;  // TypeFlags
   // Static extent, or the proved capacity of a live extent (which is then an
   // op operand, not part of the type).
   std::array<int32_t, 4> dims{{1, 1, 1, 1}};
@@ -120,6 +117,7 @@ struct Type {
     return t;
   }
 };
+static_assert(sizeof(Type) == 20, "Type must remain compact (20 bytes)");
 
 struct ValueId {
   uint32_t v = kNone;
@@ -164,7 +162,7 @@ struct SiteId {
 // AdjMode, ForLaw, OpFlags, kOpTraits, shared law/aux/threshold constants,
 // and what each sub-op's pullback reads and writes (unary_reads,
 // unary_has_pullback, binary_reads, adj_supports_overwrite and so on) are
-// generated from tools/ir_schema/ops.py into stanlir_ops_gen.hpp.
+// defined in stanlir_ops.hpp.
 
 struct Op {
   OpKind kind = OpKind::Const;
@@ -392,15 +390,6 @@ struct KernelSite {
   MakeStateFn make_state = nullptr;
   std::array<int64_t, 6> in_len{};
   int64_t out_len = 0;
-  // dyn_lengths, dyn_extent_in and dyn_capacity name the operands that are
-  // logical views into a fixed capacity. Each call applies
-  // apply_dynamic_length to its own context; a forward zeroes the output's
-  // tail past the live length. A site of runtime ranges (kDynamicRange)
-  // checks each range against its own input's length; its dyn_capacity is
-  // the longest of those inputs.
-  uint8_t dyn_lengths = 0;
-  int8_t dyn_extent_in = -1;
-  int64_t dyn_capacity = 0;
   // A cheap, deterministic forward without a pullback (a read of an
   // immutable table). The Bwd may run it again from the same operands
   // instead of saving its result on the tape.
@@ -423,8 +412,8 @@ struct KernelSite {
 // Whether the engines call `s`'s kernels directly (KernelSite::noexcept_call
 // and none of the context fields that a direct call leaves unset).
 inline bool calls_directly(const KernelSite& s) {
-  return s.noexcept_call && !s.may_throw && s.dyn_lengths == 0 && !s.stateful &&
-         !s.make_state && s.scratch_len == 0 && !s.udata;
+  return s.noexcept_call && !s.may_throw && !s.stateful && !s.make_state &&
+         s.scratch_len == 0 && !s.udata;
 }
 
 // The shape that Kernel::scratch_size and make_state size a site's call
@@ -474,7 +463,7 @@ bool block_simd_eligible(const Module& m, const Function& fn,
 // -DBL_MAX] -> exact DBL_MAX) match bit-for-bit across all engines.
 void mark_chunk_reduce_loops(Module& m, uint32_t fn_idx);
 
-// The short log_sum_exp, of n <= kShortLogSumExp (stanlir_ops_gen.hpp)
+// The short log_sum_exp, of n <= kShortLogSumExp (stanlir_ops.hpp)
 // elements x[0, n), and its pullback: short_lse.hpp states them, and the
 // interpreter (reduce_value, reduce_pullback), its short-reduce kernels and
 // OP_REDUCE_ROWS all compute them from there, so every engine gets the same
@@ -527,12 +516,12 @@ void special_pullback(uint32_t id, double a, double b, double c, double y,
 
 // OP_DOT's forward value for a[0, n) and b[0, n) and its variant (0 or
 // kDotEigen); the kernel itself calls this function.
-double dot_value(const double* a, const double* b, int64_t n,
-                 uint32_t variant) noexcept;
-// One side of OP_DOT's pullback, scattered into a run: c[k] += 0.0 + seed
-// * x[k] for k in [0, n). The kernel adds seed * x[k] into a zeroed
-// adjoint, which a run scatter then adds into c; this is the same sum.
-void dot_pullback(double* c, const double* x, int64_t n, double seed) noexcept;
+double dot_value(const double* __restrict a, const double* __restrict b,
+                 int64_t n, uint32_t variant) noexcept;
+// One side of OP_DOT's pullback, scattered into a run: c[k] += seed * x[k]
+// for k in [0, n).
+void dot_pullback(double* __restrict c, const double* __restrict x, int64_t n,
+                  double seed) noexcept;
 
 // A KernelSite bound to the registered kernel for `opcode` and sized for
 // these input and output lengths (scratch, state, primal reads). Returns
@@ -630,22 +619,7 @@ inline BackwardPrimalReads eval_site_primal_reads(const KernelSite& s,
     return BackwardPrimalReads{static_cast<uint8_t>(s.primal_read_mask & 0x3Fu),
                                static_cast<uint8_t>(s.primal_read_mask >> 6)};
   }
-  const bool has_dyn =
-      s.dyn_lengths != 0 && s.dyn_extent_in >= 0 && s.dyn_extent_in < 6;
-  const int logical_n_in =
-      has_dyn ? static_cast<int>(s.dyn_extent_in) : n_fwd_in;
-  BackwardPrimalReads r = s.primal_reads(s.variant, in_active, logical_n_in);
-  // Dynamic-length sites read their extent/range bounds from inputs in
-  // [dyn_extent_in, n_fwd_in) inside apply_dynamic_length / live_product_cols.
-  if (has_dyn && n_fwd_in > s.dyn_extent_in) {
-    const int capped = n_fwd_in < 6 ? n_fwd_in : 6;
-    const uint8_t all_phys =
-        static_cast<uint8_t>((1u << static_cast<unsigned>(capped)) - 1u);
-    const uint8_t dyn_keep = static_cast<uint8_t>(
-        all_phys & ~((1u << static_cast<unsigned>(s.dyn_extent_in)) - 1u));
-    r.input_mask = static_cast<uint8_t>(r.input_mask | dyn_keep);
-  }
-  return r;
+  return s.primal_reads(s.variant, in_active, n_fwd_in);
 }
 
 inline BackwardPrimalReads kernel_primal_reads(const Module& m, const Op& op,

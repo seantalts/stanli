@@ -33,9 +33,6 @@ inline void init_kernel_ctx_meta(KernelCtx& ctx, const KernelSite& site,
   ctx.eval_state = eval_state;
   ctx.unit_seed = unit_seed;
   ctx.state = state;
-  ctx.dyn_lengths = site.dyn_lengths;
-  ctx.dyn_extent_in = site.dyn_lengths ? site.dyn_extent_in : (int8_t)-1;
-  ctx.dyn_capacity = site.dyn_lengths ? site.dyn_capacity : 0;
 }
 
 // Acquires the KernelState for one kernel call. Non-loop stateful sites use
@@ -164,8 +161,7 @@ inline int collect_fold_cells(uint8_t adjoint_mask, int n_in,
 inline bool kernel_fold_direct_eligible(const KernelSite& site, int n_fold) {
   return n_fold == 1 && site.opcode == OP_GATHER &&
          (site.variant == 5 || site.variant == 6) && site.scratch_len == 0 &&
-         !site.may_throw && !site.dyn_lengths && !site.stateful &&
-         !site.make_state;
+         !site.may_throw && !site.stateful && !site.make_state;
 }
 
 // The other compensated calls: each cell takes the call's terms in a

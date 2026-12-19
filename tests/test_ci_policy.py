@@ -938,7 +938,6 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
             (["web/index.html", "web/group_plots.mjs"], "false", "false", "false"),
             (["runtime/src/executor.cpp"], "true", "true", "true"),
             (["libs/veclift/src/emit_x64.cpp"], "true", "true", "true"),
-            (["tools/ir_schema/ops.py"], "true", "false", "true"),
             (["tools/stdlib_emit/density_points.py"], "true", "false", "true"),
             (["compiler/ocaml/portable_mir.ml"], "true", "true", "false"),
             (["r/inst/js/stanc.js"], "true", "false", "false"),
@@ -977,7 +976,6 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                      ".github/workflows/wheels.yml", "tools/dev_setup.sh",
                      "harnesses/conformance/build_stanc.sh"):
             san_pr = "true" if (path.startswith(("runtime/", "libs/",
-                                                 "tools/ir_schema/",
                                                  "tools/stdlib_emit/"))
                                 or path == "CMakeLists.txt") else "false"
             cases.append(([path], "true", "true", san_pr))

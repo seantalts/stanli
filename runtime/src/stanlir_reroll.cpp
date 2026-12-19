@@ -424,8 +424,7 @@ class Reroller {
   }
 
   static bool indexable(const Type& t) {
-    return t.size_class == SizeClass::Static && t.elem == Elem::F64 &&
-           (t.rank == 1 || (t.rank == 2 && t.layout == 0));
+    return t.elem == Elem::F64 && (t.rank == 1 || t.rank == 2);
   }
 
   std::vector<Chain> find_chains() const {
@@ -500,8 +499,7 @@ class Reroller {
 
   bool scalar_f64(ValueId v) const {
     const Type& t = m_.type(v);
-    return t.size() == 1 && t.elem == Elem::F64 &&
-           t.size_class == SizeClass::Static;
+    return t.size() == 1 && t.elem == Elem::F64;
   }
 
   // The site of the density call that is a TargetAdd's whole term. `rows`
@@ -521,7 +519,7 @@ class Reroller {
     if (*rows) return true;
     if (!has_op_trait(s.opcode, op_trait::kMergeableAnyDensity) ||
         has_int_groups(s.opcode) || s.udata || s.stateful ||
-        s.dyn_lengths != 0 || DensityMode::of(s.variant).elementwise)
+        DensityMode::of(s.variant).elementwise)
       return false;
     const bool outcomes =
         has_op_trait(s.opcode, op_trait::kMergeableIdataDensity);
@@ -684,9 +682,8 @@ class Reroller {
     uint32_t& slot = numbers_[v.v];
     if (slot != kUnset) return slot;
     const Type& t = m_.type(v);
-    std::vector<int64_t> key{(int64_t)t.elem, t.rank, t.layout,
-                             (int64_t)(t.flags & kStaticVar),
-                             (int64_t)t.size_class};
+    std::vector<int64_t> key{(int64_t)t.elem, t.rank,
+                             (int64_t)(t.flags & kStaticVar)};
     for (int k = 0; k < 4; ++k) key.push_back(t.dims[(size_t)k]);
     const std::optional<Op> op = def(v);
     const auto itself = [&] {
@@ -842,8 +839,7 @@ class Reroller {
               m_.type(m_.in(*g, 1)).size() == (is_run ? 1 : bt.size())) {
             const ValueId src = m_.in(*g, 0);
             const int64_t src_len = m_.type(src).size();
-            bool ok = m_.type(src).size_class == SizeClass::Static &&
-                      m_.type(src).elem == Elem::F64;
+            bool ok = m_.type(src).elem == Elem::F64;
             std::vector<int32_t> composed;
             for (int32_t i : idx) {
               const double j = is_run ? m_.pool[c->aux] + (double)i
@@ -1058,8 +1054,7 @@ class Reroller {
       return false;
     const KernelSite& s = m_.sites[op.aux];
     if (!has_op_trait(s.opcode, op_trait::kMergeableAnyDensity) || s.udata ||
-        s.stateful || s.dyn_lengths != 0 ||
-        DensityMode::of(s.variant).elementwise ||
+        s.stateful || DensityMode::of(s.variant).elementwise ||
         outcome_idata_header(s.opcode) != 0)
       return false;
     int64_t w = 1;
@@ -1071,9 +1066,7 @@ class Reroller {
     };
     for (int k = 0; k < op.n_in; ++k) {
       const Type& t = m_.type(m_.in(op, k));
-      if (t.size_class != SizeClass::Static || t.elem != Elem::F64 ||
-          !widen(t.size()))
-        return false;
+      if (t.elem != Elem::F64 || !widen(t.size())) return false;
     }
     std::vector<std::vector<int32_t>> groups;
     if (!outcome_groups(s, &groups)) return false;
@@ -1300,9 +1293,7 @@ class Reroller {
     uint8_t sv = 0;
     for (ValueId x : xs) {
       const Type& t = m_.type(x);
-      if (t.size_class != SizeClass::Static || t.elem != Elem::F64 ||
-          t.size() != w)
-        return ValueId{};
+      if (t.elem != Elem::F64 || t.size() != w) return ValueId{};
       sv |= (uint8_t)(t.flags & kStaticVar);
     }
     // A gather takes its source's kStaticVar; the lanes' values had theirs.
@@ -1345,8 +1336,7 @@ class Reroller {
         (g0->law == 0 || g0->law == kGatherRun) && g0->n_in == 2) {
       const ValueId base = m_.in(*g0, 0);
       const Type bt = m_.type(base);
-      bool ok = bt.size_class == SizeClass::Static && bt.elem == Elem::F64 &&
-                bt.rank == 1;
+      bool ok = bt.elem == Elem::F64 && bt.rank == 1;
       std::vector<int32_t> idx;
       for (size_t l = 0; ok && l < n; ++l) {
         const std::optional<Op> g = def(xs[l]);

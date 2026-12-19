@@ -1240,7 +1240,7 @@ int count_kind(const GlmFn& I, OpKind kind) {
 std::shared_ptr<ir::StanLirProgram> program_of(const GlmFn& I) {
   auto m = std::make_shared<ir::Module>(I.m);
   auto p = std::make_shared<ir::StanLirProgram>();
-  p->kind = ir::ProgramKind::Island;
+  p->kind = ir::ProgramKind::Model;
   p->plain_fn = I.fn;
   p->ad = ir::build_reverse_ad(*m, I.fn);
   ir::lower_to_core(*m);

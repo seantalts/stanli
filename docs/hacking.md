@@ -192,7 +192,7 @@ backward() -> gradient
 
 | Path | Owns |
 | --- | --- |
-| [`runtime/include/stanli/`](../runtime/include/stanli/README.md) | Public and internal headers: `capi.h` (stable C ABI), `stanlir.hpp` (IR), `stanlir_ops_gen.hpp` (generated op enums), `kernel_types.hpp` (`KernelShape`, `KernelCtx`, `ScratchArena`), `optable.hpp` (opcodes). |
+| [`runtime/include/stanli/`](../runtime/include/stanli/README.md) | Public and internal headers: `capi.h` (stable C ABI), `stanlir.hpp` (IR), `stanlir_ops.hpp` (op enums and traits), `kernel_types.hpp` (`KernelShape`, `KernelCtx`, `ScratchArena`), `optable.hpp` (opcodes). |
 | [`compiler/ocaml/`](../compiler/ocaml/), [`compiler/native/`](../compiler/native/), [`compiler/js/`](../compiler/js/) | Shared OCaml O1 + `vectorize_loops` pipeline, portable MIR encoder, native embed callback, and `js_of_ocaml` / CLI wrappers. |
 | [`runtime/src/mir_decode.cpp`](../runtime/src/mir_decode.cpp), [`mir_reader.cpp`](../runtime/src/mir_reader.cpp) | Compact portable MIR decoder, name resolution, and validation. |
 | [`runtime/src/lower.cpp`](../runtime/src/lower.cpp), [`lower_direct.cpp`](../runtime/src/lower_direct.cpp), [`lower_host.cpp`](../runtime/src/lower_host.cpp), [`lower_solver_hooks.cpp`](../runtime/src/lower_solver_hooks.cpp) | `compile_model`: data binding, transformed data, parameter layout, solver hooks. |
@@ -310,8 +310,7 @@ First decide which layer owns the function:
      `harnesses/fn_sweep.py deps/cmdstan --filter yourfn`.
 
 4. **StanLIR op schema changes.**
-   If you add or modify an IR op kind, edit `tools/ir_schema/ops.py` and run
-   `python3 tools/ir_schema/gen_ir.py` to regenerate `stanlir_ops_gen.hpp`.
+   If you add or modify an IR op kind, edit `runtime/include/stanli/stanlir_ops.hpp` directly.
 
 ## Building
 
@@ -533,7 +532,6 @@ python3 tools/verify_refs.py deps/posteriordb \
 
 # Formatting, codegen, ABI, and ISA baseline checks
 ./tools/format.sh --check
-python3 tools/ir_schema/gen_ir.py --check
 python3 tools/gen_docs.py --check
 python3 tools/stdlib_emit/gen_stdlib_mir.py --check
 tools/check_r_capi_copy.sh

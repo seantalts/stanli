@@ -679,8 +679,7 @@ class IrGlmFuser {
         (ir::KernelCall)op.sub != ir::KernelCall::Forward)
       return BinaryOp::Pow;
     const ir::KernelSite& s = m_.sites[op.aux];
-    if (s.variant != 0 || s.udata != nullptr || s.stateful ||
-        s.dyn_lengths != 0)
+    if (s.variant != 0 || s.udata != nullptr || s.stateful)
       return BinaryOp::Pow;
     return s.opcode == OP_ADD   ? BinaryOp::Add
            : s.opcode == OP_MUL ? BinaryOp::Mul
@@ -844,7 +843,7 @@ class IrGlmFuser {
       if ((KernelCall)op.sub != KernelCall::Forward) return;
       const KernelSite& s = m_.sites[op.aux];
       if (s.opcode != OP_ADD || s.variant != 0 || s.udata != nullptr ||
-          s.stateful || s.dyn_lengths != 0)
+          s.stateful)
         return;
     } else if (op.kind != OpKind::Binary || (BinaryOp)op.sub != BinaryOp::Add ||
                op.law != 0) {
@@ -1006,7 +1005,7 @@ bool IrGlmFuser::fuse_one(OpId oi) {
   const KernelSite& site = m_.sites[glm.aux];
   GlmFamily family;
   if (!family_of(site.opcode, &family) || site.udata != nullptr ||
-      site.unit_seed || site.stateful || site.dyn_lengths != 0)
+      site.unit_seed || site.stateful)
     return false;
   const GlmArgs A = glm_args(family);
   if (glm.n_in != A.n_in || len(m_.out(glm, 0)) != 1) return false;
@@ -1022,7 +1021,7 @@ bool IrGlmFuser::fuse_one(OpId oi) {
   const ValueId X = m_.in(glm, A.x), alpha = m_.in(glm, A.alpha),
                 beta = m_.in(glm, A.beta);
   if (N <= 0 || K <= 0 || layout.row_vector_design() || len(X) != N * K ||
-      m_.type(X).layout != 0 || len(beta) != K)
+      len(beta) != K)
     return false;
   if (family == GlmFamily::NormalId) {
     if (layout.n_outcomes != 0 || len(m_.in(glm, A.y)) != N) return false;
@@ -1214,8 +1213,7 @@ bool IrGlmFuser::fuse_rows(OpId oi) {
   const uint8_t variant = site.variant;
   constexpr uint8_t rows_form =
       kCategoricalScalarOutcome | kCategoricalRows | kCategoricalArgAutodiff;
-  if ((variant & rows_form) != rows_form || site.udata || site.stateful ||
-      site.dyn_lengths)
+  if ((variant & rows_form) != rows_form || site.udata || site.stateful)
     return false;
   // A rows call that returns each row's term (vectorize_loops') leaves the
   // TargetAdd to add the terms one at a time, as the loop did. Its GLMs then

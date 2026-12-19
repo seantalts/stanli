@@ -14,9 +14,9 @@ import bench_select as select
 OPS = """program log_prob forward_only=0 parallel_blas=0 slots 2 4
 function 0 role=0 params %0 results %3
   region 0 args
-    %1:e0r1l0f3s0[4] = CallKernel.0 law=0 flags=2 aux=0 (OP_ADD_DIAG) %0 %0
-    %2:e0r1l0f3s0[6] = CallKernel.0 law=0 flags=2 aux=1 (OP_ADD_DIAG) %1 %0
-    %3:e0r1l0f3s0[6] = CallKernel.0 law=0 flags=2 aux=2 (OP_TRANSPOSE) %2
+    %1:e0r1f3[4] = CallKernel.0 law=0 flags=2 aux=0 (OP_ADD_DIAG) %0 %0
+    %2:e0r1f3[6] = CallKernel.0 law=0 flags=2 aux=1 (OP_ADD_DIAG) %1 %0
+    %3:e0r1f3[6] = CallKernel.0 law=0 flags=2 aux=2 (OP_TRANSPOSE) %2
 site 0 OP_ADD_DIAG variant=0 mask=3 unit=0 udata=0 in 2 2 out 4 idata
 """
 NEW_OPS = OPS.replace("(OP_ADD_DIAG) %0 %0", "(OP_DIAG_MATRIX) %0").replace(
@@ -26,10 +26,10 @@ NEW_OPS = OPS.replace("(OP_ADD_DIAG) %0 %0", "(OP_DIAG_MATRIX) %0").replace(
 LOOP_OPS = """program log_prob forward_only=0 parallel_blas=0 slots 1 1
 function 0 role=0 params %0 results %4
   region 0 args
-    %1:e0r0l0f3s0 = For.0 law=0 flags=0 aux=0 %0
-      region 1 args %2:e1r0l0f4s0
-        %3:e0r1l0f3s0[4] = CallKernel.0 law=0 flags=2 aux=0 (OP_MATRIX_EXP) %0
-    %4:e0r0l0f3s0 = CallKernel.0 law=0 flags=2 aux=1 (OP_GATHER) %1
+    %1:e0r0f3 = For.0 law=0 flags=0 aux=0 %0
+      region 1 args %2:e1r0f4
+        %3:e0r1f3[4] = CallKernel.0 law=0 flags=2 aux=0 (OP_MATRIX_EXP) %0
+    %4:e0r0f3 = CallKernel.0 law=0 flags=2 aux=1 (OP_GATHER) %1
 """
 
 
@@ -51,7 +51,7 @@ class OpcodeTests(unittest.TestCase):
         self.assertEqual(select.split_programs(OPS), (OPS, ""))
 
     def test_named_opcodes_match_whole_names_with_or_without_the_prefix(self):
-        ops = "    %1:e0r0l0f3s0 = CallKernel.0 law=0 flags=2 aux=0 (OP_CATEGORICAL_LOGIT) %0\n"
+        ops = "    %1:e0r0f3 = CallKernel.0 law=0 flags=2 aux=0 (OP_CATEGORICAL_LOGIT) %0\n"
         self.assertEqual(select.used_opcodes(ops, ["OP_CATEGORICAL"]), [])
         self.assertEqual(select.used_opcodes(ops, ["CATEGORICAL_LOGIT"]), ["CATEGORICAL_LOGIT"])
 

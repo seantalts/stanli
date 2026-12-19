@@ -454,7 +454,6 @@ int32_t kernel_call(IrFrame* f, const KernelSlot* s) noexcept {
     const int64_t len = s->scratch_len;
     if (backward) {
       bind_seeds(f, s, ctx);
-      if (s->dyn_lengths) apply_dynamic_length(ctx, false);
       ctx.scratch = len > 0 ? tape_pop_scratch(tape, len,
                                                call == KernelCall::BackwardRead)
                             : nullptr;
@@ -462,10 +461,6 @@ int32_t kernel_call(IrFrame* f, const KernelSlot* s) noexcept {
     }
     ctx.out_adj = 0.0;
     ctx.out2_adj = 0.0;
-    if (s->dyn_lengths) {
-      apply_dynamic_length(ctx, true);
-      std::fill(ctx.out.data + ctx.out.len, ctx.out.data + s->out_len, 0.0);
-    }
     const int64_t saved_top = tape.f64_top;
     int64_t pad = 0;
     ctx.scratch = tape_alloc_scratch(tape, len, pad);
@@ -505,27 +500,6 @@ int32_t kernel_fold(IrFrame* f, const KernelSlot* s) noexcept {
 
 int32_t h_kernel(IrFrame* f, const KernelSlot* s) noexcept {
   return s->n_fold > 0 ? kernel_fold(f, s) : kernel_call(f, s);
-}
-
-// A fast-path call (lower_kernel) at a site with run-time lengths and no
-// scratch: the op's own context, which h_fill_ctxs filled, with the views
-// that the last call narrowed set back to their full length, then narrowed
-// to this call's extent as kernel_call does.
-int32_t h_kernel_dyn(IrFrame* f, const KernelSlot* s, const void* fn) noexcept {
-  KernelCtx& ctx = f->ctxs[s->ctx];
-  const bool backward = s->call >= (uint8_t)KernelCall::BackwardPop;
-  bind_views(f, s, ctx, backward);
-  ctx.dyn_lengths = s->dyn_lengths;
-  ctx.dyn_extent_in = s->dyn_extent_in;
-  ctx.dyn_capacity = s->dyn_capacity;
-  try {
-    apply_dynamic_length(ctx, !backward);
-  } catch (...) {
-    return store_exception(f);
-  }
-  if (!backward)
-    std::fill(ctx.out.data + ctx.out.len, ctx.out.data + s->out_len, 0.0);
-  return stanli_ir_call(&ctx, (KernelFn)fn, f);
 }
 
 // Stores the fields of each fast-path kernel call's own context that stay

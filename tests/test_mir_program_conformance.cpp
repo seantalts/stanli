@@ -855,8 +855,8 @@ Expr runtime_int(long k) {
 
 void test_return_without_function_scope() {
   const Stmt s = return_value(lit_real(1));
-  const stanli::ir::LowerResult r =
-      stanli::ir::lower_mir_island(&s, nullptr, stanli::ir::MirIslandOptions{});
+  const stanli::ir::LowerResult r = stanli::ir::lower_mir_model(
+      {s}, stanli::ir::ModelLowerOptions{}, stanli::ir::ModelPasses{});
   if (r.ok) {
     ++failures;
     std::printf("FAIL return without function scope: compiled\n");

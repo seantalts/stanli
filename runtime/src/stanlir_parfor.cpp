@@ -7,8 +7,6 @@
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/threading.hpp>
 
-#include <stan/math/rev/core/chainablestack.hpp>
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -82,11 +80,11 @@ bool spin_until(const Ready& ready) {
   for (unsigned k = 1;; ++k) {
     if (ready()) return true;
     cpu_relax();
-    if (k % 256 == 0) {
+    if (k % 1024 == 0) {
       if (std::chrono::steady_clock::now() >= deadline) return ready();
-      // Give the core away now and then, in case the machine runs more
+      // Give the core away occasionally, in case the machine runs more
       // threads than it has cores.
-      std::this_thread::yield();
+      if (k % 16384 == 0) std::this_thread::yield();
     }
   }
 }
@@ -197,9 +195,10 @@ struct ParForTeam::Impl {
     const auto finished = [&] {
       return finished_.load(std::memory_order_acquire) == count;
     };
+    unsigned spins = 0;
     while (!finished()) {
       cpu_relax();
-      if (!finished()) std::this_thread::yield();
+      if ((++spins & 255u) == 0 && !finished()) std::this_thread::yield();
     }
     const auto end = std::chrono::steady_clock::now();
     // The helpers did not help when the caller ran every chunk itself, or
@@ -241,17 +240,6 @@ struct ParForTeam::Impl {
   }
 
   void worker(int id) {
-    // No Stan vars survive a chunk; each thread owns its nested-tape stack.
-    std::unique_ptr<stan::math::ChainableStack> tape;
-    try {
-      tape = std::make_unique<stan::math::ChainableStack>();
-    } catch (...) {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (!startup_error_) startup_error_ = std::current_exception();
-      ++ready_;
-      done_cv_.notify_all();
-      return;
-    }
     uint32_t seen = 0;
     {
       std::lock_guard<std::mutex> lock(mu_);
@@ -467,33 +455,61 @@ void ChunkPartials::merge(ir::ParForTeam* team, int threads, void* state,
                           void (*add)(void*, size_t, int64_t, int64_t,
                                       double*)) {
   constexpr int64_t kTile = 2048;
-  struct Tiles {
+  struct Tile {
     Operand* op;
     size_t k;
+    int64_t begin;
+    int64_t end;
+  };
+  struct Batch {
+    const Tile* tiles;
     void* state;
     void (*add)(void*, size_t, int64_t, int64_t, double*);
-    static void zero_add(const Tiles& t, int64_t begin, int64_t end) {
-      double* sum = t.op->sum.data();
-      std::fill(sum + begin, sum + end, 0.0);
-      t.add(t.state, t.k, begin, end, sum);
-    }
     static void job(void* self, size_t i) {
-      const auto& t = *static_cast<const Tiles*>(self);
-      const int64_t begin = t.op->begin + (int64_t)i * kTile;
-      zero_add(t, begin, std::min(begin + kTile, t.op->end));
+      const auto& b = *static_cast<const Batch*>(self);
+      const Tile& t = b.tiles[i];
+      double* sum = t.op->sum.data();
+      std::fill(sum + t.begin, sum + t.end, 0.0);
+      b.add(b.state, t.k, t.begin, t.end, sum);
     }
   };
+  int64_t total_elems = 0;
+  size_t n_tiles = 0;
+  for (const auto& op : ops_) {
+    if (op.begin >= op.end) continue;
+    const int64_t len = op.end - op.begin;
+    total_elems += len;
+    n_tiles += (size_t)((len + kTile - 1) / kTile);
+  }
+  if (team == nullptr || threads < 2 || total_elems < 2 * kTile ||
+      n_tiles <= 1) {
+    for (size_t k = 0; k < ops_.size(); ++k) {
+      Operand& op = ops_[k];
+      if (op.begin >= op.end) continue;
+      double* sum = op.sum.data();
+      std::fill(sum + op.begin, sum + op.end, 0.0);
+      add(state, k, op.begin, op.end, sum);
+    }
+    return;
+  }
+  constexpr size_t kStackTiles = 32;
+  Tile stack_tiles[kStackTiles];
+  std::vector<Tile> heap_tiles;
+  Tile* tiles = stack_tiles;
+  if (n_tiles > kStackTiles) {
+    heap_tiles.reserve(n_tiles);
+    heap_tiles.resize(n_tiles);
+    tiles = heap_tiles.data();
+  }
+  size_t idx = 0;
   for (size_t k = 0; k < ops_.size(); ++k) {
     Operand& op = ops_[k];
     if (op.begin >= op.end) continue;
-    Tiles tiles{&op, k, state, add};
-    if (team == nullptr || threads < 2 || op.end - op.begin < 2 * kTile) {
-      Tiles::zero_add(tiles, op.begin, op.end);
-      continue;
-    }
-    team->run((size_t)((op.end - op.begin + kTile - 1) / kTile), &tiles,
-              Tiles::job, threads);
+    for (int64_t b = op.begin; b < op.end; b += kTile)
+      tiles[idx++] = {&op, k, b, std::min(b + kTile, op.end)};
   }
+  Batch batch{tiles, state, add};
+  team->run(idx, &batch, Batch::job, threads);
 }
 
 void ChunkPartials::apply(KernelCtx& ctx, double seed) const {
