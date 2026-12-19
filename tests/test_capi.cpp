@@ -43,6 +43,16 @@ static std::atomic<std::size_t> g_watch_size_a{0};
 static std::atomic<std::size_t> g_watch_size_b{0};
 static std::atomic<int64_t> g_watched_allocs{0};
 static std::atomic<int64_t> g_fail_at{0};
+
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+#define STANLI_TEST_SANITIZER_ACTIVE 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+#define STANLI_TEST_SANITIZER_ACTIVE 1
+#endif
+#endif
+
+#if !defined(STANLI_TEST_SANITIZER_ACTIVE)
 static void* test_alloc(std::size_t n) {
   if (n != 0 && (n == g_watch_size_a.load(std::memory_order_relaxed) ||
                  n == g_watch_size_b.load(std::memory_order_relaxed))) {
@@ -72,6 +82,7 @@ void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
 void operator delete[](void* p, const std::nothrow_t&) noexcept {
   std::free(p);
 }
+#endif
 
 namespace {
 
