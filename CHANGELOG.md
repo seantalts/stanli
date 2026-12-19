@@ -1,5 +1,90 @@
 # Changelog
 
+## 0.39.0
+
+`0.39.0` ships a standalone, drop-in CmdStan-compatible `stanli` CLI (with
+5-platform prebuilt release archives, `SHA256SUMS`, Homebrew formula support,
+and an optional one-line installer), completes a broad wave of 30 bug fixes
+across the runtime, `veclift`, OCaml compiler, and Python/R/JS bindings, and
+delivers major compiler, kernel, and execution-stack consolidations.
+
+### Command-line interface & distribution
+
+- **Drop-in CmdStan-compatible `stanli` CLI:** Adds the standalone `stanli`
+  command supporting CmdStan key=value syntax (`sample`, `optimize`,
+  `variational`, `pathfinder`, `laplace`, `generate_quantities`, `summary`,
+  `diagnose`), ergonomic `--flag` aliases, clock-based default seeding
+  matching CmdStan, CmdStanPy 2.0 `_config.json` metadata emission, and
+  `stanli_run` compatibility (#891, #892).
+- **Standalone 5-platform release archives & docs:** Publishes prebuilt
+  archives for macOS ARM64, macOS x86-64, Linux x86-64, Linux ARM64, and
+  Windows x86-64 alongside `SHA256SUMS`, a Homebrew formula generator
+  (`tools/gen_homebrew_formula.py`), an optional installer (`install.sh`), and
+  updated CLI installation documentation in `README.md` and `docs/cli.md`
+  (#891, #896).
+
+### Compiler, JIT, and runtime
+
+- **Smaller, faster embedded compiler (`stanc3` + `Portable_mir`):** Bypassed
+  redundant `Driver.Entry.stan2mir` and `Stan_math_backend.Transform_Mir`
+  stages and retired unsplit-tuple lowering in `Portable_mir`, shrinking
+  `stanc_embed.o` by 1.43 MB (11.03 MB to 9.61 MB) and gzipped `stanc.js` by
+  8.6% (404 KB to 370 KB) (#896).
+- **`veclift` upgrades (synced with standalone `seantalts/veclift`):**
+  Enabled memory-to-register scalar promotion on x86-64 alongside ARM64,
+  added pure-LICM hoisting with budget-ranked promotion and zero-trip
+  `kMemMovable` safety, moved compare fusion before register allocation with
+  `Select(Cmp)` fusion on A64 and x64, and removed dead emitter/optimizer
+  code (#897).
+- **StanLIR pass & execution-stack consolidation:**
+  - Lifted block-loop and fused-AD limits, enabled single-pass active CSE and
+    active algebraic/store forwarding, and fixed `Emitter::sequential_ok` for
+    shared carried loop initializers (`-1.96%` Linux x86-64 corpus geomean
+    with 25 models >10% faster) (#897).
+  - Retired the `ColdCtx` shadow tree-walker, moved `kForChunkReduce` onto
+    the VM with nested capture isolation, unified 4-way duplicated kernel
+    execution into `stanlir_kernel_exec.hpp`, and deleted dead JIT helpers
+    (`-829` net LOC) (#899).
+  - Unified `RuntimeIntDensity` / `RuntimeOutcomeCall` with
+    `DensityCallPlan::integer_slots` and kept straight-line discrete-outcome
+    loops rolled for direct vectorization (2–3x faster prep on large discrete
+    models such as `ch12_m12_4/5/7`) (#899).
+- **Kernel & parameter-transform unification:**
+  - Retired Eigen packet-phase replay, `n == 2` fixed-size matrix kernels,
+    dead elementwise kernels, and strict-tier matrix workarounds; added
+    `scaled_product.hpp` and overflow-safe `compensated_sum_short` (#898).
+  - Unified `categorical_logit_glm` and `ordered_logistic` forward paths,
+    replaced dual `rvar`/Accelerate `normal_id_glm` with one pure-double
+    kernel, and moved `binomial_logit_glm` onto a pure-double kernel (#898).
+  - Consolidated parameter-transform vocabulary, overflow-checked
+    `free_leaf_shape`, and structured constrain/unconstrain span dispatch
+    (preserving value-only non-Jacobian semantics for starting values) (#898).
+
+### Python, R, and JavaScript bindings
+
+- **Python:** Added `threads_per_chain="auto"` and shared executor queue
+  pooling, fixed warmup/fork/native-call guards and ABI alignment issues, and
+  removed obsolete compatibility shims (#893, #894).
+- **R:** Unified `stanli_fit` and compiler caching paths, fixed adapter and
+  bridge-sampling edge cases, and tightened CRAN hygiene (#893, #894).
+- **JavaScript / WASM:** Added `configure()`, `dispose()`, `chainId`, and
+  model retention to the worker pool, fixed worker leak and abort cleanup
+  bugs, and wired `test_worker_leaks.cjs` into CI (#893, #894).
+
+### Bug fixes
+
+- Fixed `cumsum_bwd` output-adjoint clobbering, `categorical_logit_glm`
+  zero-covariate division by zero, `special_ew_bwd` aliased-cell partials,
+  singleton-vector GLM bounds checks, structured unconstrain leaf-size checks,
+  TwoSum/lane overflow recovery, `veclift` Wasm/interpreter alloca frame
+  bounds, unreachable-block DCE branch arity, regalloc call-cost/reservation
+  bugs, and OCaml compiler stack-safety and tuple issues (#895, #898).
+- Fixed CLI error reporting under external compilers, `/dev/full` close-error
+  checks with `_config.json`, and deterministic seeding in `test_stanli_cli`
+  and `test_parfor_loops` (#889, #892, #894, #898).
+- Refreshed 0.38.0 corpus, interpreter/WASM, and install-size benchmarks
+  (#890).
+
 ## 0.38.0
 
 `0.38.0` replaces the Rust/Cranelift JIT and legacy browser WASM emitter with
