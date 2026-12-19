@@ -110,11 +110,33 @@ class Executor {
   // forward() and a reverse sweep seeded with 1; grad_out receives d lp / d
   // params. Returns lp.
   double gradient(double* grad_out);
+  // Direct function-pointer fast path for steady-state native gradient
+  // evaluation. Empty when unavailable (interpreter, no-JIT/WASM builds,
+  // parallel_blas, whitened model, profiling, or stateful kernel stacks).
+  struct FastGrad {
+    using Fn = int32_t (*)(void* ctx, const double* q, double* lp_out,
+                           double* grad_out) noexcept;
+    Fn fn = nullptr;
+    Fn fn_neg = nullptr;
+    void* ctx = nullptr;
+    explicit operator bool() const noexcept { return fn != nullptr; }
+  };
+  const FastGrad& fast_grad() const noexcept { return fast_grad_; }
+  void record_fast_grad() const noexcept {
+    ++n_grad_evals_;
+    reverse_ready_ = false;
+    outs_pending_ = true;
+  }
+  double handle_fast_grad_error(int32_t rc, const double* q,
+                                double* grad_out) const;
   // Consume a successful forward() with the incoming scalar adjoint.
   void reverse(double* grad_out, double seed);
   // Non-owning per-chain execution resource; copies start without one.
   void set_reduce_context(ReduceExecutionContext* context) {
-    reduce_context_ = context;
+    if (reduce_context_ != context) {
+      reduce_context_ = context;
+      fast_grad_ = FastGrad{};
+    }
   }
   int64_t n_grad_evals() const { return n_grad_evals_; }
   // Whether the last run ran generated code (StanLirRunner::engine).
@@ -122,6 +144,8 @@ class Executor {
 
  private:
   void bind_();
+  double gradient_slow_(double* grad_out);
+  void refresh_fast_grad_() const noexcept;
   double* slot_data_(int slot) const;
   const double* params_();
   void unwhiten_(double* grad);
@@ -140,9 +164,10 @@ class Executor {
   std::vector<int64_t> at_;
   double lp_ = 0.0;
   ReduceExecutionContext* reduce_context_ = nullptr;
-  bool reverse_ready_ = false;
-  int64_t n_grad_evals_ = 0;
+  mutable bool reverse_ready_ = false;
+  mutable int64_t n_grad_evals_ = 0;
   int64_t n_params_ = 0;
+  mutable FastGrad fast_grad_;
 };
 
 // Whether `chains` chains should take turns with one forward-only executor

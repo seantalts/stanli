@@ -3,6 +3,7 @@
 #include "matrix_fns_impl.hpp"
 
 #include <stanli/jit_blas.hpp>
+#include <stanli/jit_small_linalg.hpp>
 #include <stan/math/prim/fun/abs.hpp>
 #include <stan/math/prim/fun/cholesky_decompose.hpp>
 #include <stan/math/prim/fun/inverse.hpp>
@@ -161,6 +162,17 @@ void chol_fwd(KernelCtx& ctx) {
     }
   }
 #endif
+#if defined(STANLI_HAS_JIT_SMALL_LINALG)
+  // Register-resident unrolled veclift Cholesky covers n <= 4; n = 5..16 uses
+  // a generic scalar loop that is slower than Eigen LLT on x86-64 (measured
+  // +11-13% on 8x8 brms GP/cosy models).
+  if (n >= 1 && n <= 4) {
+    double* l = ctx.out.data;
+    if (jit_small_linalg::potrf_lower(n, ctx.in[0].data, n, l, n,
+                                      stan::math::CONSTRAINT_TOLERANCE) == 0)
+      return;
+  }
+#endif
   // Stan Math's cholesky_decompose: the same checks and Eigen's LLT, which
   // here factors the output in place instead of in a new matrix.
   static constexpr const char* function = "cholesky_decompose";
@@ -261,6 +273,8 @@ void chol_bwd(KernelCtx& ctx) {
     return;
   }
 #endif
+  // chol_bwd_unblocked uses the scratch bump arena and compiled -O3 loops,
+  // beating veclift's generic scalar chol_bwd_gen loop on x86-64 (n = 8).
   if (n <= 35) return chol_bwd_unblocked(ctx, n);
   chol_bwd_blocked(ctx, n);
 }

@@ -42,7 +42,9 @@ add_library(veclift STATIC
   src/emit_a64.cpp
   src/emit_x64.cpp
   src/emit_wasm.cpp
-  src/exec.cpp)
+  src/exec.cpp
+  src/blas.cpp
+  src/small_linalg.cpp)
 add_library(veclift::veclift ALIAS veclift)
 # The install rules add the installed include directory (INCLUDES
 # DESTINATION below).
@@ -155,9 +157,16 @@ if(VECLIFT_BUILD_TESTS)
         VECLIFT_WASM_RUNNER="${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm_run.cjs")
     endif()
   endforeach()
+  add_executable(test_veclift_layer2 tests/test_layer2.cpp)
+  target_link_libraries(test_veclift_layer2 PRIVATE veclift)
+  veclift_warnings(test_veclift_layer2)
+  if(_veclift_native)
+    target_compile_definitions(test_veclift_layer2 PRIVATE VECLIFT_TEST_NATIVE=1)
+  endif()
   add_test(NAME veclift_unit COMMAND test_veclift)
+  add_test(NAME veclift_layer2 COMMAND test_veclift_layer2)
   add_test(NAME veclift_fuzz COMMAND fuzz_veclift --count 5000)
-  set_tests_properties(veclift_unit veclift_fuzz
+  set_tests_properties(veclift_unit veclift_layer2 veclift_fuzz
                        PROPERTIES LABELS veclift TIMEOUT 600)
   if(_veclift_wasm)
     add_test(NAME veclift_wasm_fuzz

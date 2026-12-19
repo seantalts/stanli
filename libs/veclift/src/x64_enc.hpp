@@ -1,8 +1,9 @@
-// x86-64 instruction encoders: integer, SSE2/SSE4.1 (legacy encoding) and
-// AVX/AVX2/FMA3 (VEX encoding), with labels, rel32 branch fixups and a
-// pool of 32-byte constants addressed RIP-relative. Internal to veclift.
+// x86-64 instruction encoders: integer, SSE2/SSE4.1 (legacy encoding),
+// AVX/AVX2/FMA3 (VEX encoding) and AVX-512F/DQ/VL (EVEX encoding), with
+// labels, rel32 branch fixups and a pool of 32-byte (or 64-byte for EVEX)
+// constants addressed RIP-relative. Internal to veclift.
 //
-// Register numbers are hardware numbers (rax = 0 .. r15 = 15, xmm0-15).
+// Register numbers are hardware numbers (rax = 0 .. r15 = 15, xmm/ymm/zmm0-31).
 // The code that this assembler emits runs only after a CPUID check
 // (Target::host / host_can_run); the C++ itself is baseline x86-64.
 #ifndef VECLIFT_X64_ENC_HPP
@@ -86,7 +87,8 @@ class Asm {
  public:
   std::vector<uint8_t> b;
   std::string err;
-  bool vex = false;  // encode SSE ops with VEX (three-operand)
+  bool vex = false;   // encode SSE ops with VEX (three-operand)
+  bool evex = false;  // encode FP/vector ops with EVEX (AVX-512, zmm0-31)
 
   void fail(const char* why) {
     if (err.empty()) err = why;
@@ -130,19 +132,24 @@ class Asm {
     last_bind = b.size();
   }
   size_t last_bind = (size_t)-1;  // position of the last bound label
-  // A 32-byte constant (deduplicated); use with Mem.lit.
+  // A 32-byte (or 64-byte when evex) constant (deduplicated); use with Mem.lit.
   int literal(const uint64_t v[4]) {
+    const uint64_t v8[8] = {v[0], v[1], v[2], v[3], 0, 0, 0, 0};
+    return literal8(v8);
+  }
+  int literal8(const uint64_t v[8]) {
+    const size_t nbytes = evex ? 64 : 32;
     for (size_t i = 0; i < lits_.size(); ++i)
-      if (std::memcmp(lits_[i].v, v, 32) == 0) return (int)i;
-    Lit l;
-    std::memcpy(l.v, v, 32);
+      if (std::memcmp(lits_[i].v, v, nbytes) == 0) return (int)i;
+    Lit l{};
+    std::memcpy(l.v, v, nbytes);
     l.label = label();
     lits_.push_back(l);
     return (int)lits_.size() - 1;
   }
   int splat_literal(uint64_t x) {
-    const uint64_t v[4] = {x, x, x, x};
-    return literal(v);
+    const uint64_t v[8] = {x, x, x, x, x, x, x, x};
+    return literal8(v);
   }
   Mem lit(int i) const {
     Mem m;
@@ -152,10 +159,12 @@ class Asm {
   // Appends the literal pool and resolves every fixup.
   bool finish() {
     if (!lits_.empty()) {
-      while (b.size() % 32) b8(0xCC);
+      const size_t lit_align = evex ? 64 : 32;
+      const size_t lit_words = evex ? 8 : 4;
+      while (b.size() % lit_align) b8(0xCC);
       for (const Lit& l : lits_) {
         bind(l.label);
-        for (uint64_t x : l.v) d64(x);
+        for (size_t i = 0; i < lit_words; ++i) d64(l.v[i]);
       }
     }
     for (const Fix& f : fixes_) {
@@ -187,7 +196,8 @@ class Asm {
   }
   // ModRM, SIB and displacement; `tail` counts the immediate bytes that
   // follow (RIP-relative displacements are relative to the next insn).
-  void modrm_m(int reg, const Mem& m, int tail) {
+  // When `evex_scale > 0`, disp8 uses EVEX compressed disp8*N scaling.
+  void modrm_m(int reg, const Mem& m, int tail, int evex_scale = 0) {
     const int r = (reg & 7) << 3;
     if (m.lit >= 0) {
       b8((uint8_t)(r | 5));
@@ -196,9 +206,25 @@ class Asm {
       return;
     }
     const int bb = m.base & 7;
-    const int md = (m.disp == 0 && bb != 5)            ? 0
-                   : (m.disp >= -128 && m.disp <= 127) ? 1
-                                                       : 2;
+    int32_t disp = m.disp;
+    int md = 0;
+    if (disp == 0 && bb != 5) {
+      md = 0;
+    } else if (evex_scale > 0) {
+      if (disp % evex_scale == 0) {
+        const int32_t s = disp / evex_scale;
+        if (s >= -128 && s <= 127) {
+          md = 1;
+          disp = s;
+        } else {
+          md = 2;
+        }
+      } else {
+        md = 2;
+      }
+    } else {
+      md = (disp >= -128 && disp <= 127) ? 1 : 2;
+    }
     if (m.index >= 0) {
       b8((uint8_t)(md << 6 | r | 4));
       b8((uint8_t)(m.scale << 6 | (m.index & 7) << 3 | bb));
@@ -208,8 +234,8 @@ class Asm {
     } else {
       b8((uint8_t)(md << 6 | r | bb));
     }
-    if (md == 1) b8((uint8_t)(int8_t)m.disp);
-    if (md == 2) d32((uint32_t)m.disp);
+    if (md == 1) b8((uint8_t)(int8_t)disp);
+    if (md == 2) d32((uint32_t)disp);
   }
   // [pre] [REX] [0F [38|3A]] op ModRM; rm is a register when m is null.
   void legacy(uint8_t pre, int map, bool w, uint8_t op, int reg, int rm,
@@ -249,18 +275,104 @@ class Asm {
     else
       modrm_r(reg, rm);
   }
-  // An SSE-family op `reg = reg op rm` (legacy) or `reg = src1 op rm`
-  // (VEX, src1 = vvvv; -1 means none). imm < 0: no immediate.
+  // Returns the EVEX compressed displacement scale N (disp8*N) for a memory
+  // operand when callers omit an explicit override.
+  static int evex_disp8_scale(int pp, int map, bool w, int ll, uint8_t op) {
+    if (map == M_0F) {
+      if (pp == P_F2) {
+        if (op == 0x2A) return w ? 8 : 4;  // vcvtsi2sd r/m32 or r/m64
+        return 8;  // scalar double (vmovsd, vaddsd, vcvttsd2si, ...)
+      }
+      if (pp == P_F3 && op == 0x2A) return w ? 8 : 4;  // vcvtsi2ss
+      if (pp == P_66 && (op == 0x2E || op == 0x2F))
+        return 8;  // vucomisd / vcomisd (T1S, 64-bit)
+      if (pp == P_66 && (op == 0x6E || op == 0x7E))
+        return w ? 8 : 4;  // vmovq / vmovd
+    } else if (map == M_0F38) {
+      if (pp == P_66) {
+        if (op == 0x19 || op == 0x59) return 8;  // vbroadcastsd / vpbroadcastq
+        if (op == 0x18 || op == 0x58) return 4;  // vbroadcastss / vpbroadcastd
+        // Scalar FMA (vfmadd/vfmsub/vfnmadd/vfnmsub *sd/*ss).
+        if ((op & 0xF9) == 0x99 || (op & 0xF9) == 0xA9 || (op & 0xF9) == 0xB9)
+          return w ? 8 : 4;
+      }
+    } else if (map == M_0F3A) {
+      if (pp == P_66) {
+        if (op == 0x0B) return 8;  // vrndscalesd (T1S, 64-bit)
+        if (op == 0x0A) return 4;  // vrndscaless (T1S, 32-bit)
+        if (op == 0x18 || op == 0x19 || op == 0x38 || op == 0x39)
+          return 16;  // v{insert,extract}{f,i}64x2 (m128)
+        if (op == 0x1A || op == 0x1B || op == 0x3A || op == 0x3B)
+          return 32;  // v{insert,extract}{f,i}64x4 (m256)
+      }
+    }
+    return ll == 2 ? 64 : ll == 1 ? 32 : 16;
+  }
+  // EVEX (AVX-512): 0x62 P0 P1 P2 op ModRM.
+  //   ll: 0 = 128-bit/LIG, 1 = 256-bit, 2 = 512-bit.
+  //   vvvv: 0..31 (pass 0 when unused; emits vvvv=1111, V'=1).
+  //   aaa: opmask k0..k7 (0 = unmasked); z: zeroing-masking.
+  //   evex_scale: disp8*N scaling (< 0 derives from instruction tuple rules).
+  void evexop(int pp, int map, bool w, int ll, uint8_t op, int reg, int vvvv,
+              int rm, const Mem* m, int tail, int aaa = 0, bool z = false,
+              int evex_scale = -1) {
+    const int v = vvvv < 0 ? 0 : vvvv;
+    // For register operands, EVEX encodes bit 4 of ModRM.rm in inverted P0.X.
+    const int x_bit =
+        m ? (m->index >= 0 ? (m->index >> 3) & 1 : 0) : (rm >> 4) & 1;
+    const int b_bit =
+        m ? (m->base >= 0 ? (m->base >> 3) & 1 : 0) : (rm >> 3) & 1;
+    const int r_bit = (reg >> 3) & 1;
+    const int r4_bit = (reg >> 4) & 1;
+    const int vp_bit = (v >> 4) & 1;
+    b8(0x62);
+    b8((uint8_t)((r_bit ? 0 : 0x80) | (x_bit ? 0 : 0x40) | (b_bit ? 0 : 0x20) |
+                 (r4_bit ? 0 : 0x10) | (map & 7)));
+    b8((uint8_t)((w ? 0x80 : 0) | ((~v & 15) << 3) | 0x04 | (pp & 3)));
+    b8((uint8_t)((z ? 0x80 : 0) | ((ll & 3) << 5) | (vp_bit ? 0 : 0x08) |
+                 (aaa & 7)));
+    b8(op);
+    if (m) {
+      const int scale =
+          evex_scale >= 0 ? evex_scale : evex_disp8_scale(pp, map, w, ll, op);
+      modrm_m(reg, *m, tail, scale);
+    } else {
+      modrm_r(reg, rm);
+    }
+  }
+  // An SSE-family op `reg = reg op rm` (legacy), `reg = src1 op rm` (VEX),
+  // or EVEX (when `evex` is true; `l256` selects 512-bit, W defaults to 1).
+  // src1 = -1 means no vvvv source. imm < 0: no immediate.
   void sse(int pp, int map, uint8_t op, int reg, int src1, int rm, const Mem* m,
            bool l256 = false, bool w = false, int imm = -1) {
     const int tail = imm >= 0 ? 1 : 0;
-    if (vex) {
+    if (evex) {
+      evexop(pp, map, true, l256 ? 2 : 0, op, reg, src1 < 0 ? 0 : src1, rm, m,
+             tail);
+    } else if (vex) {
       vexop(pp, map, w, l256, op, reg, src1 < 0 ? 0 : src1, rm, m, tail);
     } else {
       static const uint8_t pre[4] = {0, 0x66, 0xF3, 0xF2};
       legacy(pre[pp], map, w, op, reg, rm, m, tail);
     }
     if (imm >= 0) b8((uint8_t)imm);
+  }
+  // AVX-512 opmask helpers (VEX-encoded kmovw, EVEX-encoded vpmov/vblendmpd).
+  void kmovw_kr(int k, int r) {
+    vexop(P_NONE, M_0F, false, false, 0x92, k, 0, r, nullptr, 0);
+  }
+  void kmovw_rk(int r, int k) {
+    vexop(P_NONE, M_0F, false, false, 0x93, r, 0, k, nullptr, 0);
+  }
+  void vpmovm2q(int zmm, int k) {
+    evexop(P_F3, M_0F38, true, 2, 0x38, zmm, 0, k, nullptr, 0);
+  }
+  void vpmovq2m(int k, int zmm) {
+    evexop(P_F3, M_0F38, true, 2, 0x39, k, 0, zmm, nullptr, 0);
+  }
+  // d = k ? a : b (EVEX.512.66.0F38.W1 65 /r, merging writemask k).
+  void vblendmpd(int d, int k, int b, int a) {
+    evexop(P_66, M_0F38, true, 2, 0x65, d, b, a, nullptr, 0, k, false);
   }
 
   // --- integer
@@ -373,13 +485,17 @@ class Asm {
     sse(P_66, M_0F, 0x11, x, -1, 0, &m, l256);
   }
   void movq_xr(int x, int r) {  // xmm = r64 (upper lanes zero)
-    if (vex)
+    if (evex)
+      evexop(P_66, M_0F, true, 0, 0x6E, x, 0, r, nullptr, 0);
+    else if (vex)
       vexop(P_66, M_0F, true, false, 0x6E, x, 0, r, nullptr, 0);
     else
       legacy(0x66, 1, true, 0x6E, x, r, nullptr, 0);
   }
   void movq_rx(int r, int x) {
-    if (vex)
+    if (evex)
+      evexop(P_66, M_0F, true, 0, 0x7E, x, 0, r, nullptr, 0);
+    else if (vex)
       vexop(P_66, M_0F, true, false, 0x7E, x, 0, r, nullptr, 0);
     else
       legacy(0x66, 1, true, 0x7E, x, r, nullptr, 0);
@@ -395,7 +511,7 @@ class Asm {
     int tail;
   };
   struct Lit {
-    uint64_t v[4];
+    uint64_t v[8];
     int label;
   };
   std::vector<int64_t> labels_;

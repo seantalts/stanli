@@ -9,6 +9,7 @@
 //
 // The partial forms are stan-math's own reverse-mode chains, written out.
 #include <stanli/stanlir_model_runner.hpp>
+#include <stanli/jit_fused_kernels.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/row_kernel.hpp>
 #include <stanli/short_lse.hpp>
@@ -149,14 +150,17 @@ void rows_fwd(const RowsOf w, const double* in, double* out, int64_t lo,
               int64_t hi) {
   if (short_lse(w)) {
     if (w.cs == 1) {
-      ir::short_lse_rows(in + lo * w.rs, w.rs, w.K, hi - lo, out + lo);
+      if (!jit_fused::short_lse_rows(in + lo * w.rs, w.rs, w.K, hi - lo,
+                                     out + lo))
+        ir::short_lse_rows(in + lo * w.rs, w.rs, w.K, hi - lo, out + lo);
       return;
     }
     alignas(64) double tile[kTileRows * ir::kShortLseMaxLen];
     for (int64_t r0 = lo; r0 < hi; r0 += kTileRows) {
       const int64_t n = std::min(kTileRows, hi - r0);
       gather_tile(w, in, r0, n, tile);
-      ir::short_lse_rows(tile, w.K, w.K, n, out + r0);
+      if (!jit_fused::short_lse_rows(tile, w.K, w.K, n, out + r0))
+        ir::short_lse_rows(tile, w.K, w.K, n, out + r0);
     }
     return;
   }
@@ -191,8 +195,11 @@ void rows_bwd(const RowsOf w, const double* in, const double* out,
   }
   if (short_lse(w)) {
     if (w.cs == 1) {
-      ir::short_lse_rows_pullback(in + lo * w.rs, w.rs, w.K, hi - lo, out + lo,
-                                  out_adj + lo, in_adj + lo * w.rs);
+      if (!jit_fused::short_lse_rows_pullback(in + lo * w.rs, w.rs, w.K,
+                                              hi - lo, out + lo, out_adj + lo,
+                                              in_adj + lo * w.rs))
+        ir::short_lse_rows_pullback(in + lo * w.rs, w.rs, w.K, hi - lo,
+                                    out + lo, out_adj + lo, in_adj + lo * w.rs);
       return;
     }
     alignas(64) double xt[kTileRows * ir::kShortLseMaxLen],
@@ -201,7 +208,10 @@ void rows_bwd(const RowsOf w, const double* in, const double* out,
       const int64_t n = std::min(kTileRows, hi - r0);
       gather_tile(w, in, r0, n, xt);
       gather_tile(w, in_adj, r0, n, ct);
-      ir::short_lse_rows_pullback(xt, w.K, w.K, n, out + r0, out_adj + r0, ct);
+      if (!jit_fused::short_lse_rows_pullback(xt, w.K, w.K, n, out + r0,
+                                              out_adj + r0, ct))
+        ir::short_lse_rows_pullback(xt, w.K, w.K, n, out + r0, out_adj + r0,
+                                    ct);
       scatter_tile(w, ct, r0, n, in_adj);
     }
     return;

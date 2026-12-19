@@ -27,9 +27,20 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 namespace stanli {
 namespace pure_mcmc {
+
+template <class Model, class = void>
+struct has_neg_log_prob_grad : std::false_type {};
+
+template <class Model>
+struct has_neg_log_prob_grad<
+    Model, std::void_t<decltype(std::declval<const Model&>().neg_log_prob_grad(
+               std::declval<const Eigen::VectorXd&>(), std::declval<double&>(),
+               std::declval<Eigen::VectorXd&>(),
+               std::declval<stan::callbacks::logger&>()))>> : std::true_type {};
 
 template <class Model, class Point, class BaseRNG>
 class base_hamiltonian {
@@ -67,14 +78,18 @@ class base_hamiltonian {
   }
 
   void update_potential_gradient(Point& z, stan::callbacks::logger& logger) {
-    try {
-      model_.log_prob_grad(z.q, z.V, z.g, logger);
-      z.V = -z.V;
-    } catch (const std::domain_error& e) {
-      this->write_error_msg_(e, logger);
-      z.V = std::numeric_limits<double>::infinity();
+    if constexpr (has_neg_log_prob_grad<Model>::value) {
+      model_.neg_log_prob_grad(z.q, z.V, z.g, logger);
+    } else {
+      try {
+        model_.log_prob_grad(z.q, z.V, z.g, logger);
+        z.V = -z.V;
+      } catch (const std::domain_error& e) {
+        this->write_error_msg_(e, logger);
+        z.V = std::numeric_limits<double>::infinity();
+      }
+      z.g = -z.g;
     }
-    z.g = -z.g;
   }
 
   void update_metric(Point&, stan::callbacks::logger&) {}
@@ -124,6 +139,9 @@ class unit_e_metric
     return Eigen::VectorXd::Zero(this->model_.num_params_r());
   }
   Eigen::VectorXd dtau_dp(stan::mcmc::unit_e_point& z) override { return z.p; }
+  void advance_q(stan::mcmc::unit_e_point& z, double epsilon) {
+    z.q.noalias() += epsilon * z.p;
+  }
   Eigen::VectorXd dphi_dq(stan::mcmc::unit_e_point& z,
                           stan::callbacks::logger&) override {
     return z.g;
@@ -156,6 +174,9 @@ class diag_e_metric
   }
   Eigen::VectorXd dtau_dp(stan::mcmc::diag_e_point& z) override {
     return z.inv_e_metric_.cwiseProduct(z.p);
+  }
+  void advance_q(stan::mcmc::diag_e_point& z, double epsilon) {
+    z.q.noalias() += epsilon * z.inv_e_metric_.cwiseProduct(z.p);
   }
   Eigen::VectorXd dphi_dq(stan::mcmc::diag_e_point& z,
                           stan::callbacks::logger&) override {
@@ -192,6 +213,10 @@ class dense_e_metric
   Eigen::VectorXd dtau_dp(stan::mcmc::dense_e_point& z) override {
     return z.inv_e_metric_ * z.p;
   }
+  void advance_q(stan::mcmc::dense_e_point& z, double epsilon) {
+    tmp_.noalias() = z.inv_e_metric_ * z.p;
+    z.q.noalias() += epsilon * tmp_;
+  }
   Eigen::VectorXd dphi_dq(stan::mcmc::dense_e_point& z,
                           stan::callbacks::logger&) override {
     return z.g;
@@ -203,35 +228,58 @@ class dense_e_metric
     for (Eigen::Index i = 0; i < u.size(); ++i) u(i) = rand_dense_gaus();
     z.p = z.inv_e_metric_.llt().matrixU().solve(u);
   }
+
+ private:
+  Eigen::VectorXd tmp_;
+};
+
+// Allocation-free explicit leapfrog matching stan::mcmc::expl_leapfrog
+// arithmetic without virtual dphi_dq/dtau_dp calls that return VectorXd by
+// value.
+template <class Hamiltonian>
+class pure_expl_leapfrog : public stan::mcmc::base_leapfrog<Hamiltonian> {
+ public:
+  void begin_update_p(typename Hamiltonian::PointType& z, Hamiltonian&,
+                      double epsilon, stan::callbacks::logger&) {
+    z.p.noalias() -= epsilon * z.g;
+  }
+
+  void update_q(typename Hamiltonian::PointType& z, Hamiltonian& hamiltonian,
+                double epsilon, stan::callbacks::logger& logger) {
+    hamiltonian.advance_q(z, epsilon);
+    hamiltonian.update_potential_gradient(z, logger);
+  }
+
+  void end_update_p(typename Hamiltonian::PointType& z, Hamiltonian&,
+                    double epsilon, stan::callbacks::logger&) {
+    z.p.noalias() -= epsilon * z.g;
+  }
 };
 
 template <class Model, class BaseRNG>
-class unit_e_nuts
-    : public stan::mcmc::base_nuts<Model, unit_e_metric,
-                                   stan::mcmc::expl_leapfrog, BaseRNG> {
+class unit_e_nuts : public stan::mcmc::base_nuts<Model, unit_e_metric,
+                                                 pure_expl_leapfrog, BaseRNG> {
  public:
   unit_e_nuts(const Model& model, BaseRNG& rng)
-      : stan::mcmc::base_nuts<Model, unit_e_metric, stan::mcmc::expl_leapfrog,
+      : stan::mcmc::base_nuts<Model, unit_e_metric, pure_expl_leapfrog,
                               BaseRNG>(model, rng) {}
 };
 
 template <class Model, class BaseRNG>
-class diag_e_nuts
-    : public stan::mcmc::base_nuts<Model, diag_e_metric,
-                                   stan::mcmc::expl_leapfrog, BaseRNG> {
+class diag_e_nuts : public stan::mcmc::base_nuts<Model, diag_e_metric,
+                                                 pure_expl_leapfrog, BaseRNG> {
  public:
   diag_e_nuts(const Model& model, BaseRNG& rng)
-      : stan::mcmc::base_nuts<Model, diag_e_metric, stan::mcmc::expl_leapfrog,
+      : stan::mcmc::base_nuts<Model, diag_e_metric, pure_expl_leapfrog,
                               BaseRNG>(model, rng) {}
 };
 
 template <class Model, class BaseRNG>
-class dense_e_nuts
-    : public stan::mcmc::base_nuts<Model, dense_e_metric,
-                                   stan::mcmc::expl_leapfrog, BaseRNG> {
+class dense_e_nuts : public stan::mcmc::base_nuts<Model, dense_e_metric,
+                                                  pure_expl_leapfrog, BaseRNG> {
  public:
   dense_e_nuts(const Model& model, BaseRNG& rng)
-      : stan::mcmc::base_nuts<Model, dense_e_metric, stan::mcmc::expl_leapfrog,
+      : stan::mcmc::base_nuts<Model, dense_e_metric, pure_expl_leapfrog,
                               BaseRNG>(model, rng) {}
 };
 

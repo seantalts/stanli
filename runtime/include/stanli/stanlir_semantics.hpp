@@ -92,7 +92,7 @@ STANLI_FOLD_OP inline double unary_value_of(uint32_t aux, double x) {
   } else if constexpr (op == UnaryOp::Exp) {
     return stanli::block_math::exp_scalar(x);
   } else if constexpr (op == UnaryOp::Log) {
-    return std::log(x);
+    return stanli::block_math::log_scalar(x);
   } else if constexpr (op == UnaryOp::Log1p) {
     if (aux == kLog1pChecked) {
       if (std::isnan(x)) return x;
@@ -100,7 +100,7 @@ STANLI_FOLD_OP inline double unary_value_of(uint32_t aux, double x) {
     }
     return stanli::block_math::log1p_scalar(x);
   } else if constexpr (op == UnaryOp::Expm1) {
-    return std::expm1(x);
+    return stanli::block_math::expm1_scalar(x);
   } else if constexpr (op == UnaryOp::Sin) {
     return std::sin(x);
   } else if constexpr (op == UnaryOp::Cos) {
@@ -416,7 +416,7 @@ STANLI_FOLD_OP inline double binary_value_of(double a, double b) {
   } else if constexpr (op == BinaryOp::Div) {
     return a / b;
   } else if constexpr (op == BinaryOp::Pow) {
-    return std::pow(a, b);
+    return stanli::block_math::pow_scalar(a, b);
   } else if constexpr (op == BinaryOp::Fmax) {
     return std::isnan(b) ? a
                          : ((a == 0.0 && b == 0.0) ? (std::signbit(a) ? b : a)

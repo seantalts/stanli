@@ -697,6 +697,8 @@ PureBinary pure_binary(uint16_t op) noexcept {
   }
 }
 
+double std_log_pure(double x) noexcept { return std::log(x); }
+
 }  // namespace cppjit
 }  // namespace ir
 }  // namespace stanli

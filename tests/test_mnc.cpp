@@ -426,31 +426,32 @@ void check_multi_normal(const std::string& tag, int n, uint8_t variant,
 }
 
 void check_multi_normal_errors() {
-  for (int scenario = 0; scenario < 7; ++scenario) {
-    Inputs x = inputs(scenario == 6 ? 0 : 3, 1, 0.21);
-    Eigen::Map<const MatD> L(x.L.data(), x.n, x.n);
-    const MatD S = L * L.transpose();
-    x.L.assign(S.data(), S.data() + S.size());
-    if (scenario == 0) x.mu[1] = std::numeric_limits<double>::infinity();
-    if (scenario == 1) x.y[1] = std::numeric_limits<double>::quiet_NaN();
-    if (scenario == 2) x.L[1] += 1;
-    if (scenario == 3) x.L[0] = -1;
-    if (scenario == 4) x.L[0] = std::numeric_limits<double>::quiet_NaN();
-    if (scenario == 5) std::fill(x.L.begin(), x.L.end(), 0.0);
-    const auto native = thrown([&] {
-      (void)run_direct(x, 7u, 1.0, std::vector<double>(x.y.size()),
-                       std::vector<double>(x.mu.size()),
-                       std::vector<double>(x.L.size()), true,
-                       stanli::OP_MULTI_NORMAL_LPDF);
-    });
-    const auto ref = thrown([&] {
-      Eigen::Map<const VecD> y(x.y.data(), x.n), mu(x.mu.data(), x.n);
-      Eigen::Map<const MatD> sigma(x.L.data(), x.n, x.n);
-      (void)stan::math::multi_normal_lpdf(y, mu, sigma);
-    });
-    check(!native.empty(), "mn invalid input rejected");
-    check(native == ref, "mn invalid input message matches Stan");
-  }
+  for (int n : {3, 9, 12, 16})
+    for (int scenario = 0; scenario < 7; ++scenario) {
+      Inputs x = inputs(scenario == 6 ? 0 : n, 1, 0.21);
+      Eigen::Map<const MatD> L(x.L.data(), x.n, x.n);
+      const MatD S = L * L.transpose();
+      x.L.assign(S.data(), S.data() + S.size());
+      if (scenario == 0) x.mu[1] = std::numeric_limits<double>::infinity();
+      if (scenario == 1) x.y[1] = std::numeric_limits<double>::quiet_NaN();
+      if (scenario == 2) x.L[1] += 1;
+      if (scenario == 3) x.L[0] = -1;
+      if (scenario == 4) x.L[0] = std::numeric_limits<double>::quiet_NaN();
+      if (scenario == 5) std::fill(x.L.begin(), x.L.end(), 0.0);
+      const auto native = thrown([&] {
+        (void)run_direct(x, 7u, 1.0, std::vector<double>(x.y.size()),
+                         std::vector<double>(x.mu.size()),
+                         std::vector<double>(x.L.size()), true,
+                         stanli::OP_MULTI_NORMAL_LPDF);
+      });
+      const auto ref = thrown([&] {
+        Eigen::Map<const VecD> y(x.y.data(), x.n), mu(x.mu.data(), x.n);
+        Eigen::Map<const MatD> sigma(x.L.data(), x.n, x.n);
+        (void)stan::math::multi_normal_lpdf(y, mu, sigma);
+      });
+      check(!native.empty(), "mn invalid input rejected");
+      check(native == ref, "mn invalid input message matches Stan");
+    }
 }
 
 // A call whose lengths do not match leaves the fast paths and raises Stan
@@ -761,7 +762,7 @@ int main() {
   check_multi_normal("mn sigma only propto", 3, 0x84u, seed);
   check_multi_normal_errors();
   check_shape_errors();
-  for (int n : {1, 2, 3, 8})
+  for (int n : {1, 2, 3, 8, 9, 12, 16})
     for (unsigned mask = 0; mask < 8; ++mask)
       for (bool propto : {false, true})
         for (int scenario = 0; scenario < 5; ++scenario)

@@ -354,6 +354,9 @@ using PureUnary = double (*)(double);
 using PureBinary = double (*)(double, double);
 PureUnary pure_unary(uint16_t op, uint32_t aux) noexcept;
 PureBinary pure_binary(uint16_t op) noexcept;
+// libm std::log for adjoint rules (pow_rule, lmultiply_rule) that call
+// std::log directly rather than unary_value_of<UnaryOp::Log>.
+double std_log_pure(double x) noexcept;
 
 }  // namespace cppjit
 #endif  // STANLI_CPPJIT_FRONTEND

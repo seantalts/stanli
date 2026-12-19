@@ -2510,6 +2510,175 @@ void test_noexcept_call_sites() {
   }
 }
 
+void test_adj_zero_range_verify() {
+  auto make_base = [](Module& m, uint32_t& fn, ValueId& cell, ValueId& lo,
+                      ValueId& hi, ValueId& dst) {
+    Builder b(m);
+    fn = b.begin_function(FunctionRole::FwdBwd);
+    ValueId x = b.param(Type::vec(8));
+    (void)x;
+    cell = b.new_value(Type::vec(8));
+    dst = b.new_value(Type::scalar());
+    lo = b.data(Type::scalar(), 0);
+    hi = b.data(Type::scalar(), 1);
+    b.emit(OpKind::AdjZero, 0, {cell, lo, hi}, {}, 0, kAdjZeroRange, kEffect);
+    Function& f = m.functions[fn];
+    f.val_to_adj_cell.assign(m.types.size(), kNone);
+    f.val_to_adj_cell[x.v] = 0;
+    f.val_to_adj_cell[cell.v] = 1;
+    f.val_to_adj_cell[dst.v] = 2;
+    f.adj_cell_offset = {0, 8, 16};
+    f.n_adj_cells = 3;
+    f.n_adj = 17;
+    f.n_adj_entry = 8;
+    f.comp_cell = {kNone, kNone, kNone};
+    return b;
+  };
+
+  // 1. AdjZeroRange(cell, 1, 0) followed by full AdjRead(cell) is rejected.
+  {
+    Module m;
+    uint32_t fn;
+    ValueId cell, lo, hi, dst;
+    Builder b = make_base(m, fn, cell, lo, hi, dst);
+    b.emit1(OpKind::AdjRead, 0, {cell}, Type::vec(8));
+    expect_invalid(m, IrStage::Core,
+                   "AdjZeroRange followed by full AdjRead rejected",
+                   "reads uninitialized adjoint cell");
+  }
+
+  // 2. AdjZeroRange(cell, lo, hi) followed by AdjAccum::Whole(cell, ...) is
+  //    rejected.
+  {
+    Module m;
+    uint32_t fn;
+    ValueId cell, lo, hi, dst;
+    Builder b = make_base(m, fn, cell, lo, hi, dst);
+    ValueId src = b.constant_vec(std::vector<double>(8, 1.0));
+    m.functions[fn].val_to_adj_cell.resize(m.types.size(), kNone);
+    b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {cell, src}, {}, 0, 0,
+           kEffect);
+    expect_invalid(m, IrStage::Core,
+                   "AdjZeroRange followed by AdjAccum::Whole rejected",
+                   "accumulates into uninitialized adjoint cell");
+  }
+
+  // 3. AdjZeroRange(cell, lo, hi) followed by InsertPull without matching LSE
+  //    BackwardPop is rejected.
+  {
+    Module m;
+    uint32_t fn;
+    ValueId cell, lo, hi, dst;
+    Builder b = make_base(m, fn, cell, lo, hi, dst);
+    ValueId idx = b.constant(0.0);
+    m.functions[fn].val_to_adj_cell.resize(m.types.size(), kNone);
+    b.emit(OpKind::AdjZero, 0, {dst}, {}, 0, 0, kEffect);
+    b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::InsertPull, {dst, cell, idx},
+           {}, 0, 0, kEffect);
+    expect_invalid(m, IrStage::Core,
+                   "AdjZeroRange followed by InsertPull without LSE rejected",
+                   "reads uninitialized adjoint cell");
+  }
+
+  // 4. AdjZeroRange(cell, lo, hi) followed by mismatched ranged LSE BackwardPop
+  //    is rejected; matching bounds succeed.
+  {
+    auto build_lse = [&](bool match_bounds) {
+      Module m;
+      uint32_t fn;
+      ValueId cell, lo, hi, dst;
+      Builder b = make_base(m, fn, cell, lo, hi, dst);
+      KernelSite lse_s;
+      expect(bind_kernel_site(stanli::OP_LOG_SUM_EXP, 0, {8, 1, 1}, 1, {},
+                              nullptr, &lse_s),
+             "bind OP_LOG_SUM_EXP");
+      lse_s.adjoint_mask = 1u;
+      const uint32_t lse_id = b.add_site(std::move(lse_s));
+      ValueId primal_v = b.constant_vec(std::vector<double>(8, 1.0));
+      ValueId out_v = b.constant(0.0);
+      ValueId out_adj = b.constant(1.0);
+      ValueId lo2 = match_bounds ? lo : b.constant(2.0);
+      m.functions[fn].val_to_adj_cell.resize(m.types.size(), kNone);
+      b.emit(OpKind::CallKernel, (uint16_t)KernelCall::BackwardPop,
+             {cell, lo, hi, primal_v, lo2, hi, out_adj, out_v}, {}, lse_id, 3,
+             kEffect);
+      return m;
+    };
+    Module bad = build_lse(false);
+    expect_invalid(bad, IrStage::Core,
+                   "AdjZeroRange with mismatched LSE bounds rejected",
+                   "accumulates into uninitialized adjoint cell");
+    Module good = build_lse(true);
+    expect_valid(good, IrStage::Core,
+                 "AdjZeroRange with matching ranged LSE BackwardPop accepted");
+  }
+
+  // 5. Unproven dynamic InsertPull after AdjZeroRange(cell, 1, 0) + matching
+  //    ranged LSE BackwardPop is rejected; constant in-bounds scalar and
+  //    kInsertRun extents succeed while out-of-bounds kInsertRun and empty
+  //    (1, 0) ranges are rejected.
+  {
+    auto build_pull = [&](bool const_bounds, double lo_val, double hi_val,
+                          bool const_idx, double idx_val, bool is_run,
+                          int32_t dst_len) {
+      Module m;
+      Builder b(m);
+      const uint32_t fn = b.begin_function(FunctionRole::FwdBwd);
+      ValueId x = b.param(Type::vec(8));
+      ValueId cell = b.new_value(Type::vec(8));
+      ValueId dst =
+          b.new_value(dst_len == 1 ? Type::scalar() : Type::vec(dst_len));
+      ValueId lo =
+          const_bounds ? b.constant(lo_val) : b.data(Type::scalar(), 0);
+      ValueId hi =
+          const_bounds ? b.constant(hi_val) : b.data(Type::scalar(), 1);
+      ValueId idx = const_idx ? b.constant(idx_val) : b.data(Type::scalar(), 2);
+      b.emit(OpKind::AdjZero, 0, {cell, lo, hi}, {}, 0, kAdjZeroRange, kEffect);
+      KernelSite lse_s;
+      expect(bind_kernel_site(stanli::OP_LOG_SUM_EXP, 0, {8, 1, 1}, 1, {},
+                              nullptr, &lse_s),
+             "bind OP_LOG_SUM_EXP");
+      lse_s.adjoint_mask = 1u;
+      const uint32_t lse_id = b.add_site(std::move(lse_s));
+      ValueId primal_v = b.constant_vec(std::vector<double>(8, 1.0));
+      ValueId out_v = b.constant(0.0);
+      ValueId out_adj = b.constant(1.0);
+      b.emit(OpKind::CallKernel, (uint16_t)KernelCall::BackwardPop,
+             {cell, lo, hi, primal_v, lo, hi, out_adj, out_v}, {}, lse_id, 3,
+             kEffect);
+      b.emit(OpKind::AdjZero, 0, {dst}, {}, 0, 0, kEffect);
+      b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::InsertPull, {dst, cell, idx},
+             {}, 0, is_run ? kInsertRun : 0, kEffect);
+      Function& f = m.functions[fn];
+      f.val_to_adj_cell.assign(m.types.size(), kNone);
+      f.val_to_adj_cell[x.v] = 0;
+      f.val_to_adj_cell[cell.v] = 1;
+      f.val_to_adj_cell[dst.v] = 2;
+      f.adj_cell_offset = {0, 8, 16};
+      f.n_adj_cells = 3;
+      f.n_adj = 16 + dst_len;
+      f.n_adj_entry = 8;
+      f.comp_cell = {kNone, kNone, kNone};
+      return m;
+    };
+    Module dyn_bad = build_pull(false, 1.0, 0.0, false, 0.0, false, 1);
+    expect_invalid(dyn_bad, IrStage::Core,
+                   "unproven dynamic InsertPull after AdjZeroRange rejected",
+                   "reads uninitialized adjoint cell");
+    Module empty_bad = build_pull(true, 1.0, 0.0, true, 0.0, false, 1);
+    expect_invalid(empty_bad, IrStage::Core,
+                   "InsertPull on empty AdjZeroRange(1,0) rejected",
+                   "reads uninitialized adjoint cell");
+    Module run_bad = build_pull(true, 1.0, 3.0, true, 1.0, true, 3);
+    expect_invalid(run_bad, IrStage::Core,
+                   "out-of-bounds kInsertRun InsertPull rejected",
+                   "reads uninitialized adjoint cell");
+    Module run_good = build_pull(true, 1.0, 3.0, true, 1.0, true, 2);
+    expect_valid(run_good, IrStage::Core,
+                 "in-bounds kInsertRun InsertPull accepted");
+  }
+}
+
 int main() {
   test_structural_bounds();
   test_stage_and_arity();
@@ -2531,6 +2700,7 @@ int main() {
   test_for_block_and_keep_unread_invariants();
   test_custom_vjp_rules();
   test_noexcept_call_sites();
+  test_adj_zero_range_verify();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;

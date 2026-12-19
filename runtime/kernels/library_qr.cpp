@@ -15,6 +15,7 @@
 #include "library_double.hpp"
 
 #include <stanli/jit_blas.hpp>
+#include <stanli/jit_small_linalg.hpp>
 #include <stan/math/prim/fun/matrix_power.hpp>
 #include <stan/math/prim/fun/qr.hpp>
 #include <stan/math/prim/fun/qr_Q.hpp>
@@ -217,26 +218,53 @@ template <bool Full>
 void qr_q_fwd(KernelCtx& ctx) {
   const int64_t m = ctx.idata[0], n = ctx.idata[1];
   const auto a = libdbl::in_mat(ctx, 0, m, n);
-#if defined(STANLI_HAS_JIT_BLAS) && !defined(STANLI_ACCELERATE)
   if constexpr (!Full) {
-    if (m >= n && n > 0 && jit_blas::use_qr(m, n)) {
-      MatD q = a;
-      std::vector<double> tau(static_cast<size_t>(n));
-      if (jit_blas::geqrf(m, n, q.data(), m, tau.data()) == 0) {
-        std::vector<bool> neg(static_cast<size_t>(n));
-        for (int64_t i = 0; i < n; ++i)
-          neg[static_cast<size_t>(i)] = q(i, i) < 0.0;
-        if (jit_blas::orgqr(m, n, n, q.data(), m, tau.data()) == 0) {
+    if (m >= n && n > 0) {
+#if defined(STANLI_HAS_JIT_SMALL_LINALG)
+      if (n <= jit_small_linalg::kMaxDim && jit_small_linalg::active()) {
+        MatD q = a;
+        double tau_buf[jit_small_linalg::kMaxDim];
+        if (jit_small_linalg::geqrf(m, n, q.data(), m, tau_buf) == 0) {
+          double max_d = 0.0, min_d = std::abs(q(0, 0));
           for (int64_t i = 0; i < n; ++i) {
-            if (neg[static_cast<size_t>(i)]) q.col(i) *= -1.0;
+            const double d = std::abs(q(i, i));
+            if (d > max_d) max_d = d;
+            if (d < min_d) min_d = d;
           }
-          libdbl::store_out(ctx, 0, q);
-          return;
+          if (max_d > 0.0 && min_d > 1e-12 * max_d) {
+            bool neg[jit_small_linalg::kMaxDim];
+            for (int64_t i = 0; i < n; ++i) neg[i] = q(i, i) < 0.0;
+            if (jit_small_linalg::orgqr(m, n, q.data(), m, tau_buf) == 0) {
+              for (int64_t i = 0; i < n; ++i) {
+                if (neg[i]) q.col(i) *= -1.0;
+              }
+              libdbl::store_out(ctx, 0, q);
+              return;
+            }
+          }
         }
       }
+#endif
+#if defined(STANLI_HAS_JIT_BLAS) && !defined(STANLI_ACCELERATE)
+      if (jit_blas::use_qr(m, n)) {
+        MatD q = a;
+        std::vector<double> tau(static_cast<size_t>(n));
+        if (jit_blas::geqrf(m, n, q.data(), m, tau.data()) == 0) {
+          std::vector<bool> neg(static_cast<size_t>(n));
+          for (int64_t i = 0; i < n; ++i)
+            neg[static_cast<size_t>(i)] = q(i, i) < 0.0;
+          if (jit_blas::orgqr(m, n, n, q.data(), m, tau.data()) == 0) {
+            for (int64_t i = 0; i < n; ++i) {
+              if (neg[static_cast<size_t>(i)]) q.col(i) *= -1.0;
+            }
+            libdbl::store_out(ctx, 0, q);
+            return;
+          }
+        }
+      }
+#endif
     }
   }
-#endif
   libdbl::store_out(ctx, 0,
                     Full ? stan::math::qr_Q(a) : stan::math::qr_thin_Q(a));
 }
@@ -244,23 +272,48 @@ template <bool Full>
 void qr_r_fwd(KernelCtx& ctx) {
   const int64_t m = ctx.idata[0], n = ctx.idata[1];
   const auto a = libdbl::in_mat(ctx, 0, m, n);
-#if defined(STANLI_HAS_JIT_BLAS) && !defined(STANLI_ACCELERATE)
   if constexpr (!Full) {
-    if (m >= n && n > 0 && jit_blas::use_qr(m, n)) {
-      MatD q = a;
-      std::vector<double> tau(static_cast<size_t>(n));
-      if (jit_blas::geqrf(m, n, q.data(), m, tau.data()) == 0) {
-        MatD r = q.topLeftCorner(n, n);
-        r.template triangularView<Eigen::StrictlyLower>().setZero();
-        for (int64_t i = 0; i < n; ++i) {
-          if (r(i, i) < 0.0) r.row(i) *= -1.0;
+    if (m >= n && n > 0) {
+#if defined(STANLI_HAS_JIT_SMALL_LINALG)
+      if (n <= jit_small_linalg::kMaxDim && jit_small_linalg::active()) {
+        MatD q = a;
+        double tau_buf[jit_small_linalg::kMaxDim];
+        if (jit_small_linalg::geqrf(m, n, q.data(), m, tau_buf) == 0) {
+          double max_d = 0.0, min_d = std::abs(q(0, 0));
+          for (int64_t i = 0; i < n; ++i) {
+            const double d = std::abs(q(i, i));
+            if (d > max_d) max_d = d;
+            if (d < min_d) min_d = d;
+          }
+          if (max_d > 0.0 && min_d > 1e-12 * max_d) {
+            MatD r = q.topLeftCorner(n, n);
+            r.template triangularView<Eigen::StrictlyLower>().setZero();
+            for (int64_t i = 0; i < n; ++i) {
+              if (r(i, i) < 0.0) r.row(i) *= -1.0;
+            }
+            libdbl::store_out(ctx, 0, r);
+            return;
+          }
         }
-        libdbl::store_out(ctx, 0, r);
-        return;
       }
+#endif
+#if defined(STANLI_HAS_JIT_BLAS) && !defined(STANLI_ACCELERATE)
+      if (jit_blas::use_qr(m, n)) {
+        MatD q = a;
+        std::vector<double> tau(static_cast<size_t>(n));
+        if (jit_blas::geqrf(m, n, q.data(), m, tau.data()) == 0) {
+          MatD r = q.topLeftCorner(n, n);
+          r.template triangularView<Eigen::StrictlyLower>().setZero();
+          for (int64_t i = 0; i < n; ++i) {
+            if (r(i, i) < 0.0) r.row(i) *= -1.0;
+          }
+          libdbl::store_out(ctx, 0, r);
+          return;
+        }
+      }
+#endif
     }
   }
-#endif
   libdbl::store_out(ctx, 0,
                     Full ? stan::math::qr_R(a) : stan::math::qr_thin_R(a));
 }

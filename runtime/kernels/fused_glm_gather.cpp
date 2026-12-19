@@ -32,6 +32,7 @@
 // Math's own double-typed function, so the error message and the order of
 // the checks are Stan Math's.
 #include <stanli/density_layout.hpp>
+#include <stanli/jit_fused_kernels.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
@@ -216,103 +217,108 @@ Site site_of(const KernelCtx& ctx) {
 [[gnu::always_inline]] inline void block_eta(const Site& s, int64_t b,
                                              int64_t m, double* eta) {
   const int64_t N = s.N, K = s.K;
-#if defined(__SSE2__)
-  // Tile columns in panels of 32 so 8-row strips (4 independent __m128d
-  // accumulators = 64 B per column) saturate SSE2 FP pipelines and avoid
-  // reloading/storing eta every 4 columns while keeping active column streams
-  // inside L1d and L1 dTLB even for wide K (e.g. K = 1536).
-  constexpr int64_t kColPanel = 32;
-  for (int64_t k0 = 0; k0 < K; k0 += kColPanel) {
-    const int64_t k1 = std::min(K, k0 + kColPanel);
-    int64_t i = 0;
-    for (; i + 8 <= m; i += 8) {
-      __m128d e0, e1, e2, e3;
-      int64_t k = k0;
-      if (k0 == 0) {
-        const double* x0 = s.X + b + i;
-        const __m128d b0 = _mm_set1_pd(s.beta[0]);
-        e0 = _mm_mul_pd(_mm_loadu_pd(x0), b0);
-        e1 = _mm_mul_pd(_mm_loadu_pd(x0 + 2), b0);
-        e2 = _mm_mul_pd(_mm_loadu_pd(x0 + 4), b0);
-        e3 = _mm_mul_pd(_mm_loadu_pd(x0 + 6), b0);
-        k = 1;
-      } else {
-        e0 = _mm_loadu_pd(eta + i);
-        e1 = _mm_loadu_pd(eta + i + 2);
-        e2 = _mm_loadu_pd(eta + i + 4);
-        e3 = _mm_loadu_pd(eta + i + 6);
-      }
-      for (; k < k1; ++k) {
-        const double* xk = s.X + k * N + b + i;
-        const __m128d bk = _mm_set1_pd(s.beta[k]);
-        e0 = sse2_madd(_mm_loadu_pd(xk), bk, e0);
-        e1 = sse2_madd(_mm_loadu_pd(xk + 2), bk, e1);
-        e2 = sse2_madd(_mm_loadu_pd(xk + 4), bk, e2);
-        e3 = sse2_madd(_mm_loadu_pd(xk + 6), bk, e3);
-      }
-      _mm_storeu_pd(eta + i, e0);
-      _mm_storeu_pd(eta + i + 2, e1);
-      _mm_storeu_pd(eta + i + 4, e2);
-      _mm_storeu_pd(eta + i + 6, e3);
-    }
-    for (; i + 2 <= m; i += 2) {
-      __m128d e0;
-      int64_t k = k0;
-      if (k0 == 0) {
-        e0 = _mm_mul_pd(_mm_loadu_pd(s.X + b + i), _mm_set1_pd(s.beta[0]));
-        k = 1;
-      } else {
-        e0 = _mm_loadu_pd(eta + i);
-      }
-      for (; k < k1; ++k) {
-        const double* xk = s.X + k * N + b + i;
-        e0 = sse2_madd(_mm_loadu_pd(xk), _mm_set1_pd(s.beta[k]), e0);
-      }
-      _mm_storeu_pd(eta + i, e0);
-    }
-    if (i < m) {
-      int64_t k = k0;
-      double e = (k0 == 0) ? (s.X[b + i] * s.beta[0]) : eta[i];
-      if (k0 == 0) k = 1;
-      for (; k < k1; ++k) e = fglm::madd(s.X[k * N + b + i], s.beta[k], e);
-      eta[i] = e;
-    }
-  }
-#else
-  int64_t k = 0;
+#if !defined(STANLI_FGLM_NEON)
+  if (!jit_fused::glm_block_eta(s.X + b, N, K, m, s.beta, eta))
+#endif
   {
-    const double* x0 = s.X + b;
-    const double b0 = s.beta[0];
-    if (K >= 4) {
+#if defined(__SSE2__)
+    // Tile columns in panels of 32 so 8-row strips (4 independent __m128d
+    // accumulators = 64 B per column) saturate SSE2 FP pipelines and avoid
+    // reloading/storing eta every 4 columns while keeping active column streams
+    // inside L1d and L1 dTLB even for wide K (e.g. K = 1536).
+    constexpr int64_t kColPanel = 32;
+    for (int64_t k0 = 0; k0 < K; k0 += kColPanel) {
+      const int64_t k1 = std::min(K, k0 + kColPanel);
+      int64_t i = 0;
+      for (; i + 8 <= m; i += 8) {
+        __m128d e0, e1, e2, e3;
+        int64_t k = k0;
+        if (k0 == 0) {
+          const double* x0 = s.X + b + i;
+          const __m128d b0 = _mm_set1_pd(s.beta[0]);
+          e0 = _mm_mul_pd(_mm_loadu_pd(x0), b0);
+          e1 = _mm_mul_pd(_mm_loadu_pd(x0 + 2), b0);
+          e2 = _mm_mul_pd(_mm_loadu_pd(x0 + 4), b0);
+          e3 = _mm_mul_pd(_mm_loadu_pd(x0 + 6), b0);
+          k = 1;
+        } else {
+          e0 = _mm_loadu_pd(eta + i);
+          e1 = _mm_loadu_pd(eta + i + 2);
+          e2 = _mm_loadu_pd(eta + i + 4);
+          e3 = _mm_loadu_pd(eta + i + 6);
+        }
+        for (; k < k1; ++k) {
+          const double* xk = s.X + k * N + b + i;
+          const __m128d bk = _mm_set1_pd(s.beta[k]);
+          e0 = sse2_madd(_mm_loadu_pd(xk), bk, e0);
+          e1 = sse2_madd(_mm_loadu_pd(xk + 2), bk, e1);
+          e2 = sse2_madd(_mm_loadu_pd(xk + 4), bk, e2);
+          e3 = sse2_madd(_mm_loadu_pd(xk + 6), bk, e3);
+        }
+        _mm_storeu_pd(eta + i, e0);
+        _mm_storeu_pd(eta + i + 2, e1);
+        _mm_storeu_pd(eta + i + 4, e2);
+        _mm_storeu_pd(eta + i + 6, e3);
+      }
+      for (; i + 2 <= m; i += 2) {
+        __m128d e0;
+        int64_t k = k0;
+        if (k0 == 0) {
+          e0 = _mm_mul_pd(_mm_loadu_pd(s.X + b + i), _mm_set1_pd(s.beta[0]));
+          k = 1;
+        } else {
+          e0 = _mm_loadu_pd(eta + i);
+        }
+        for (; k < k1; ++k) {
+          const double* xk = s.X + k * N + b + i;
+          e0 = sse2_madd(_mm_loadu_pd(xk), _mm_set1_pd(s.beta[k]), e0);
+        }
+        _mm_storeu_pd(eta + i, e0);
+      }
+      if (i < m) {
+        int64_t k = k0;
+        double e = (k0 == 0) ? (s.X[b + i] * s.beta[0]) : eta[i];
+        if (k0 == 0) k = 1;
+        for (; k < k1; ++k) e = fglm::madd(s.X[k * N + b + i], s.beta[k], e);
+        eta[i] = e;
+      }
+    }
+#else
+    int64_t k = 0;
+    {
+      const double* x0 = s.X + b;
+      const double b0 = s.beta[0];
+      if (K >= 4) {
+        const double *x1 = x0 + N, *x2 = x1 + N, *x3 = x2 + N;
+        const double b1 = s.beta[1], b2 = s.beta[2], b3 = s.beta[3];
+        for (int64_t i = 0; i < m; ++i)
+          eta[i] = fglm::madd(
+              x3[i], b3,
+              fglm::madd(x2[i], b2, fglm::madd(x1[i], b1, x0[i] * b0)));
+        k = 4;
+      } else {
+        for (int64_t i = 0; i < m; ++i) eta[i] = x0[i] * b0;
+        k = 1;
+      }
+    }
+    for (; k + 4 <= K; k += 4) {
+      const double* x0 = s.X + k * N + b;
       const double *x1 = x0 + N, *x2 = x1 + N, *x3 = x2 + N;
-      const double b1 = s.beta[1], b2 = s.beta[2], b3 = s.beta[3];
+      const double b0 = s.beta[k], b1 = s.beta[k + 1], b2 = s.beta[k + 2],
+                   b3 = s.beta[k + 3];
       for (int64_t i = 0; i < m; ++i)
         eta[i] = fglm::madd(
             x3[i], b3,
-            fglm::madd(x2[i], b2, fglm::madd(x1[i], b1, x0[i] * b0)));
-      k = 4;
-    } else {
-      for (int64_t i = 0; i < m; ++i) eta[i] = x0[i] * b0;
-      k = 1;
+            fglm::madd(x2[i], b2,
+                       fglm::madd(x1[i], b1, fglm::madd(x0[i], b0, eta[i]))));
     }
-  }
-  for (; k + 4 <= K; k += 4) {
-    const double* x0 = s.X + k * N + b;
-    const double *x1 = x0 + N, *x2 = x1 + N, *x3 = x2 + N;
-    const double b0 = s.beta[k], b1 = s.beta[k + 1], b2 = s.beta[k + 2],
-                 b3 = s.beta[k + 3];
-    for (int64_t i = 0; i < m; ++i)
-      eta[i] = fglm::madd(
-          x3[i], b3,
-          fglm::madd(x2[i], b2,
-                     fglm::madd(x1[i], b1, fglm::madd(x0[i], b0, eta[i]))));
-  }
-  for (; k < K; ++k) {
-    const double* xk = s.X + k * N + b;
-    const double bk = s.beta[k];
-    for (int64_t i = 0; i < m; ++i) eta[i] = fglm::madd(xk[i], bk, eta[i]);
-  }
+    for (; k < K; ++k) {
+      const double* xk = s.X + k * N + b;
+      const double bk = s.beta[k];
+      for (int64_t i = 0; i < m; ++i) eta[i] = fglm::madd(xk[i], bk, eta[i]);
+    }
 #endif
+  }
   // Eigen's GEMV takes the rows in pairs; an odd last row is its scalar
   // tail, which adds the rounded products without fused multiply-adds.
   if ((N & 1) && b + m == N) {
@@ -1230,6 +1236,40 @@ void fused_glm_fwd(KernelCtx& ctx) {
             sign[i] = 2.0 * y[i] - 1.0;
             eta[i] = sign[i] * (eta[i] + al[i]);
           }
+#if !defined(STANLI_FGLM_NEON)
+          {
+            static_assert(sizeof(Pair2) == 2 * sizeof(double),
+                          "Pair2 must be contiguous for JIT dispatch");
+            int did_sums = 0;
+            bool jit_ok = false;
+            const int64_t bern_cols_j = beta_sums ? std::min<int64_t>(K, 4) : 0;
+            if (beta_sums && K == 1) {
+              jit_ok = jit_fused::bernoulli_logit_block_k1(
+                  eta, sign, lp, d, m, s.X + b, std::min(m, N / 8 * 8 - b), 1,
+                  total.a, dsum.a, &col1.p[0][0], &did_sums);
+            } else {
+              const double* x_j[4] = {nullptr, nullptr, nullptr, nullptr};
+              for (int64_t c = 0; c < bern_cols_j; ++c)
+                x_j[c] = s.X + c * N + b;
+              jit_ok = jit_fused::bernoulli_logit_block(
+                  eta, sign, lp, d, m, x_j, bern_cols_j, 1, total.a, dsum.a,
+                  cols ? cols[0].a : nullptr, &did_sums);
+            }
+            if (jit_ok) {
+              if (did_sums) {
+                summed = true;
+                if (beta_sums && K > bern_cols_j && K >= 2)
+                  pair_columns_block(s.X, N, bern_cols_j, K - bern_cols_j, d, b,
+                                     m, cols);
+                break;
+              }
+              for (int64_t i = 0; i < m; ++i)
+                if (!(std::fabs(eta[i]) <= fglm::kCutoff))
+                  fglm::stan_element(eta[i], sign[i], lp[i], d[i]);
+              break;
+            }
+          }
+#endif
 #ifdef STANLI_FGLM_NEON
           if (bern_block) {
             const double* x[4];
@@ -1257,6 +1297,9 @@ void fused_glm_fwd(KernelCtx& ctx) {
         }
         case GlmFamily::PoissonLog: {
           const int* y = s.y_int + b;
+#if !defined(STANLI_FGLM_NEON)
+          if (jit_fused::poisson_log_block(eta, al, y, lp, d, m)) break;
+#endif
           int64_t i0 = 0;
 #if defined(STANLI_FGLM_NEON)
           for (; i0 + 2 <= m; i0 += 2) {
@@ -1287,10 +1330,12 @@ void fused_glm_fwd(KernelCtx& ctx) {
         case GlmFamily::NormalId: {
           const double* y = s.y_real + b;
           if (!s.aux_vec) {
-            for (int64_t i = 0; i < m; ++i) {
-              const double ys = ((y[i] - eta[i]) - al[i]) * inv_sigma;
-              lp[i] = ys * ys;
-              d[i] = inv_sigma * ys;
+            if (!jit_fused::normal_id_block(y, eta, al, inv_sigma, lp, d, m)) {
+              for (int64_t i = 0; i < m; ++i) {
+                const double ys = ((y[i] - eta[i]) - al[i]) * inv_sigma;
+                lp[i] = ys * ys;
+                d[i] = inv_sigma * ys;
+              }
             }
           } else {
             const double* sg = s.aux + b;
