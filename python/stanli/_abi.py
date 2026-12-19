@@ -442,6 +442,11 @@ PROTOTYPES = {
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
         ctypes.c_char_p, ctypes.c_size_t,
     ]),
+    "stanli_log_prob_batch": (ctypes.c_int, [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_double), ctypes.c_int64,
+        ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_size_t,
+    ]),
     "stanli_hessian": (ctypes.c_int, [
         ctypes.c_void_p, ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
