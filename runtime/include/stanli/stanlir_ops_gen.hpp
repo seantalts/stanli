@@ -949,35 +949,39 @@ struct BlockCalloutInfo {
   bool for_block_req_aux0;
   bool vec_callout;
   int32_t adj_slope_fn_id;  // -1 if none
+  // True for a slope callout that only a pullback uses, never an op.
+  bool slope_only;
 };
 
-inline constexpr size_t kBlockCalloutCount = 11;
+inline constexpr size_t kBlockCalloutCount = 12;
 inline constexpr BlockCalloutInfo kBlockCallouts[kBlockCalloutCount] = {
     {"BLOCK_LOG", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Log),
-     STANLI_JIT_FN_BLOCK_LOG, 1, false, false, -1},
+     STANLI_JIT_FN_BLOCK_LOG, 1, false, false, -1, false},
     {"BLOCK_EXP", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Exp),
-     STANLI_JIT_FN_BLOCK_EXP, 1, false, false, -1},
+     STANLI_JIT_FN_BLOCK_EXP, 1, false, false, -1, false},
     {"BLOCK_LOG1P", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Log1p),
-     STANLI_JIT_FN_BLOCK_LOG1P, 1, true, false, -1},
+     STANLI_JIT_FN_BLOCK_LOG1P, 1, true, false, -1, false},
     {"BLOCK_POW", OpKind::Binary, static_cast<uint16_t>(BinaryOp::Pow),
-     STANLI_JIT_FN_BLOCK_POW, 2, false, false, -1},
+     STANLI_JIT_FN_BLOCK_POW, 2, false, false, -1, false},
     {"BLOCK_LOG1M", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Log1m),
-     STANLI_JIT_FN_BLOCK_LOG1M, 1, false, false, -1},
+     STANLI_JIT_FN_BLOCK_LOG1M, 1, false, false, -1, false},
     {"BLOCK_LGAMMA", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Lgamma),
-     STANLI_JIT_FN_BLOCK_LGAMMA, 1, false, true, 6},
+     STANLI_JIT_FN_BLOCK_LGAMMA, 1, false, true, 6, false},
     {"BLOCK_DIGAMMA", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Digamma),
-     STANLI_JIT_FN_BLOCK_DIGAMMA, 1, false, true, -1},
+     STANLI_JIT_FN_BLOCK_DIGAMMA, 1, false, true, -1, false},
     {"BLOCK_ERFC", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Erfc),
-     STANLI_JIT_FN_BLOCK_ERFC, 1, false, true, -1},
+     STANLI_JIT_FN_BLOCK_ERFC, 1, false, true, 11, false},
     {"BLOCK_LOG1P_EXP", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Log1pExp),
-     STANLI_JIT_FN_BLOCK_LOG1P_EXP, 1, false, true, 9},
+     STANLI_JIT_FN_BLOCK_LOG1P_EXP, 1, false, true, 9, false},
     {"BLOCK_INV_LOGIT", OpKind::Unary, static_cast<uint16_t>(UnaryOp::InvLogit),
-     STANLI_JIT_FN_BLOCK_INV_LOGIT, 1, false, true, -1},
+     STANLI_JIT_FN_BLOCK_INV_LOGIT, 1, false, true, -1, false},
     {"BLOCK_LBETA", OpKind::Binary, static_cast<uint16_t>(BinaryOp::Lbeta),
-     STANLI_JIT_FN_BLOCK_LBETA, 2, false, false, -1},
+     STANLI_JIT_FN_BLOCK_LBETA, 2, false, false, -1, false},
+    {"BLOCK_ERFC_SLOPE", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Erfc),
+     STANLI_JIT_FN_BLOCK_ERFC_SLOPE, 1, false, false, -1, true},
 };
 
-static_assert(STANLI_JIT_FN_COUNT == 11,
+static_assert(STANLI_JIT_FN_COUNT == 12,
               "JIT_FNS count must match stanli_jit.h");
 static_assert(STANLI_JIT_SPECIAL_LOG_MIX == 4,
               "JIT_SPECIAL must match stanli_jit.h");
@@ -1007,6 +1011,8 @@ static_assert(STANLI_JIT_FN_BLOCK_INV_LOGIT == 9,
               "BLOCK_INV_LOGIT id must match stanli_jit.h");
 static_assert(STANLI_JIT_FN_BLOCK_LBETA == 10,
               "BLOCK_LBETA id must match stanli_jit.h");
+static_assert(STANLI_JIT_FN_BLOCK_ERFC_SLOPE == 11,
+              "BLOCK_ERFC_SLOPE id must match stanli_jit.h");
 static_assert(stanli::kCtxUnitSeed == 1u << 0,
               "kCtxUnitSeed must match kernel_types.hpp");
 static_assert(stanli::kCtxAdjOverwrite == 1u << 1,
@@ -1026,7 +1032,8 @@ static_assert(stanli::kCtxAdjOverwrite == 1u << 1,
   X(BLOCK_DIGAMMA, jit_block_digamma, block_digamma, Digamma) \
   X(BLOCK_ERFC, jit_block_erfc, block_erfc, Erfc) \
   X(BLOCK_LOG1P_EXP, jit_block_log1p_exp, block_log1p_exp, Log1pExp) \
-  X(BLOCK_INV_LOGIT, jit_block_inv_logit, block_inv_logit, InvLogit)
+  X(BLOCK_INV_LOGIT, jit_block_inv_logit, block_inv_logit, InvLogit) \
+  X(BLOCK_ERFC_SLOPE, jit_block_erfc_slope, block_erfc_slope, Erfc)
 
 #define STANLI_BLOCK_BINARY_CALLOUTS(X) \
   X(BLOCK_POW, jit_block_pow, block_pow, Pow) \
@@ -1043,7 +1050,8 @@ static_assert(stanli::kCtxAdjOverwrite == 1u << 1,
   X(BLOCK_ERFC, jit_block_erfc, block_erfc, 1, stanli_jit_block_unary_fn) \
   X(BLOCK_LOG1P_EXP, jit_block_log1p_exp, block_log1p_exp, 1, stanli_jit_block_unary_fn) \
   X(BLOCK_INV_LOGIT, jit_block_inv_logit, block_inv_logit, 1, stanli_jit_block_unary_fn) \
-  X(BLOCK_LBETA, jit_block_lbeta, block_lbeta, 2, stanli_jit_block_binary_fn)
+  X(BLOCK_LBETA, jit_block_lbeta, block_lbeta, 2, stanli_jit_block_binary_fn) \
+  X(BLOCK_ERFC_SLOPE, jit_block_erfc_slope, block_erfc_slope, 1, stanli_jit_block_unary_fn)
 // clang-format on
 
 #endif

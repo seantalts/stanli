@@ -258,10 +258,13 @@ class BlockCalloutDef:
   for_block_req_aux0: bool = False     # True if JIT kForBlock requires o.aux == 0
   vec_callout: bool = False            # True if bit-exact scalar-vector callout (ops.rs)
   adj_slope_fn: Optional[str] = None   # BLOCK_* name for UnaryRule pullback slope
+  slope_only: bool = False             # True if only an adj_slope_fn (no op's value)
 
 
 # Single-source BLOCK_* callout registry.
-# Numeric jit_fn_id values 0..10, the order of stanli_jit_fn_id.
+# Numeric jit_fn_id values 0..11, the order of stanli_jit_fn_id. A
+# slope_only entry is the slope of another entry's pullback (its
+# adj_slope_fn) and is not the callout of any op's value.
 BLOCK_CALLOUTS: Tuple[BlockCalloutDef, ...] = (
     BlockCalloutDef(
         "BLOCK_LOG", "Unary", "Log", 0, 1, "block_log", "jit_block_log",
@@ -289,7 +292,7 @@ BLOCK_CALLOUTS: Tuple[BlockCalloutDef, ...] = (
     ),
     BlockCalloutDef(
         "BLOCK_ERFC", "Unary", "Erfc", 7, 1, "block_erfc", "jit_block_erfc",
-        vec_callout=True,
+        vec_callout=True, adj_slope_fn="BLOCK_ERFC_SLOPE",
     ),
     BlockCalloutDef(
         "BLOCK_LOG1P_EXP", "Unary", "Log1pExp", 8, 1, "block_log1p_exp", "jit_block_log1p_exp",
@@ -301,6 +304,10 @@ BLOCK_CALLOUTS: Tuple[BlockCalloutDef, ...] = (
     ),
     BlockCalloutDef(
         "BLOCK_LBETA", "Binary", "Lbeta", 10, 2, "block_lbeta", "jit_block_lbeta",
+    ),
+    BlockCalloutDef(
+        "BLOCK_ERFC_SLOPE", "Unary", "Erfc", 11, 1, "block_erfc_slope",
+        "jit_block_erfc_slope", slope_only=True,
     ),
 )
 
@@ -451,7 +458,11 @@ def validate_schema() -> None:
     else:
       raise ValueError(f"BLOCK_CALLOUTS {bc.name}: invalid op_kind {bc.op_kind}")
     key = (bc.op_kind, bc.sub)
-    if key in seen_sub:
+    if bc.slope_only:
+      if not any(o.adj_slope_fn == bc.name for o in BLOCK_CALLOUTS):
+        raise ValueError(f"BLOCK_CALLOUTS {bc.name}: slope_only but no op's slope")
+      key = None
+    if key is not None and key in seen_sub:
       raise ValueError(f"BLOCK_CALLOUTS {bc.name}: duplicate (op_kind, sub) {key}")
     seen_sub.add(key)
     if bc.adj_slope_fn is not None:

@@ -1716,6 +1716,7 @@ set(STANLI_TESTS
   test_function_registry test_function_shape
   test_solve test_solve_forwards test_solve_reuse
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture
+  test_block_math_ulp
   test_stanlir test_stanlir_passes test_stanlir_verify test_stanlir_lower test_stanlir_fuse_glm
   test_stanlir_small_matrix
   test_stanlir_fuzzer

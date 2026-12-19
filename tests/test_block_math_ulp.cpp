@@ -1,0 +1,235 @@
+// Accuracy of the block math lanes (block_math_prim.hpp exp_tab,
+// block_math_special.hpp erfc, its slope and lgamma, short_lse.hpp) against
+// true values (tests/block_math_points.inc, mpmath at 160 bits), and the
+// agreement of each block helper with its lane: a block of any length, in
+// any mix of regions, gives every lane the lane function's bits.
+//
+// Each bound is the largest error measured on Darwin arm64 (FMA) and Linux
+// x86-64 (SSE2, no FMA) over these points, printed on every run as a
+// ULP_MEASURE line; a dense sweep against libm adds a million points and
+// the special values.
+#include "expect.hpp"
+
+#include <stanli/block_math.hpp>
+#include <stanli/short_lse.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+constexpr double kInf = std::numeric_limits<double>::infinity();
+
+#include "block_math_points.inc"
+
+using namespace stanli::block_math;
+
+constexpr const char* kTest = "test_block_math_ulp";
+
+// ULP distance, with NaN equal to NaN and +0 equal to -0.
+uint64_t ulps(double got, double want) {
+  if (both_nan(got, want)) return 0;
+  return ulp_distance(got, want);
+}
+
+void check_exp_tab() {
+  uint64_t worst = 0;
+  for (const auto& p : kExpPoints)
+    worst = std::max(worst, ulps(exp_tab(p.x), p.y));
+  print_ulp_measure(kTest, "exp_tab", (double)worst, 1);
+  expect_true("exp_tab within 1 ulp", worst <= 1);
+}
+
+void check_erfc() {
+  uint64_t worst_pos = 0, worst_neg = 0, worst_slope = 0;
+  std::vector<double> xs;
+  for (const auto& p : kErfcPoints) {
+    const uint64_t e = ulps(erfc_lane(p.x), p.erfc);
+    (p.x > 0 ? worst_pos : worst_neg) =
+        std::max(p.x > 0 ? worst_pos : worst_neg, e);
+    worst_slope = std::max(worst_slope, ulps(erfc_slope_lane(p.x), p.slope));
+    xs.push_back(p.x);
+  }
+  print_ulp_measure(kTest, "erfc x>0", (double)worst_pos, 2);
+  print_ulp_measure(kTest, "erfc x<=0", (double)worst_neg, 1);
+  print_ulp_measure(kTest, "erfc slope", (double)worst_slope, 1);
+  expect_true("erfc x>0 within 2 ulp", worst_pos <= 2);
+  expect_true("erfc x<=0 within 1 ulp", worst_neg <= 1);
+  expect_true("erfc slope within 1 ulp", worst_slope <= 1);
+
+  // Blocks of every length up to 64 and a long one, starting anywhere in
+  // the points (so each block holds its own mix of regions), against the
+  // lane, bit for bit; and in place. Builds without the lanes
+  // (kBlockErfcLanes) give libm's bits instead.
+  const auto want_erfc = [](double x) {
+    return kBlockErfcLanes ? erfc_lane(x) : std::erfc(x);
+  };
+  const auto want_slope = [](double x) {
+    return kBlockErfcLanes ? erfc_slope_lane(x) : stanli::erfc_slope(x);
+  };
+  int mismatches = 0;
+  std::vector<double> out(xs.size()), slope(xs.size());
+  for (int nb : {1, 3, 17, 37, 63, 64, 200}) {
+    for (size_t at = 0; at + (size_t)nb <= xs.size();
+         at += (size_t)nb * 7 + 1) {
+      block_erfc(xs.data() + at, out.data(), nb);
+      block_erfc_slope(xs.data() + at, slope.data(), nb);
+      for (int i = 0; i < nb; ++i) {
+        mismatches += !same_bits(out[i], want_erfc(xs[at + i])) &&
+                      !both_nan(out[i], want_erfc(xs[at + i]));
+        mismatches += !same_bits(slope[i], want_slope(xs[at + i])) &&
+                      !both_nan(slope[i], want_slope(xs[at + i]));
+      }
+    }
+  }
+  std::vector<double> inplace = xs;
+  block_erfc(inplace.data(), inplace.data(), (int)inplace.size());
+  for (size_t i = 0; i < xs.size(); ++i)
+    mismatches += !same_bits(inplace[i], want_erfc(xs[i])) &&
+                  !both_nan(inplace[i], want_erfc(xs[i]));
+  expect_eq("block_erfc and block_erfc_slope give the expected bits",
+            (double)mismatches, 0.0);
+
+  // Special values: libm's, exactly.
+  const double specials[] = {0.0,    -0.0,    kInf,  -kInf, 27.25,
+                             27.5,   30.0,    -30.0, 1e300, -1e300,
+                             5e-324, -5e-324, 1e-20, -1e-20};
+  for (double x : specials)
+    expect_eq("erfc special " + std::to_string(x), erfc_lane(x), std::erfc(x));
+  expect_true("erfc NaN", std::isnan(erfc_lane(kNaN)));
+  expect_true("erfc slope NaN", std::isnan(erfc_slope_lane(kNaN)));
+  expect_eq("erfc slope inf", erfc_slope_lane(kInf), -0.0);
+  expect_eq("erfc slope -inf", erfc_slope_lane(-kInf), -0.0);
+  expect_eq("erfc slope 0", erfc_slope_lane(0.0), -stanli::kTwoOverSqrtPi);
+
+  // A dense sweep against libm: a million points, uniform on [-30, 30] and
+  // log-uniform in |x| from 2^-40 to 2^5. Apple's libm erfc itself is up to
+  // 6 ULP from the true value on kErfcPoints, so this measures agreement,
+  // not accuracy.
+  uint64_t state = 99;
+  const auto uniform = [&] {
+    state = state * 6364136223846793005ull + 1442695040888963407ull;
+    return (double)(state >> 11) * 0x1.0p-53;
+  };
+  uint64_t worst_libm = 0;
+  for (int i = 0; i < 1000000; ++i) {
+    const double u = uniform();
+    const double x =
+        (i & 1) ? 60.0 * u - 30.0
+                : (uniform() < 0.5 ? -1 : 1) * std::exp2(45.0 * u - 40.0);
+    const double want = std::erfc(x);
+    if (want < 0x1p-1022) continue;  // subnormal results: see kErfcPoints
+    worst_libm = std::max(worst_libm, ulps(erfc_lane(x), want));
+  }
+  print_ulp_measure(kTest, "erfc vs libm", (double)worst_libm, 8);
+  expect_true("erfc within 8 ulp of libm", worst_libm <= 8);
+}
+
+void check_lgamma() {
+  uint64_t worst = 0;
+  double worst_x = 0;
+  std::vector<double> xs;
+  for (const auto& p : kLgammaPoints) {
+    const uint64_t e = ulps(lgamma_lane(p.x), p.y);
+    if (e > worst) worst = e, worst_x = p.x;
+    xs.push_back(p.x);
+  }
+  print_ulp_measure(kTest, "lgamma", (double)worst, 2);
+  if (worst > 2) std::printf("lgamma worst at %a\n", worst_x);
+  expect_true("lgamma within 2 ulp", worst <= 2);
+
+  // block_lgamma against the lane, bit for bit, except where it takes Stan
+  // Math's lgamma: lanes outside the vector domain and integers in [1, 512).
+  // Specials and integers are mixed into the points so blocks hold them.
+  const double specials[] = {0.0,  -0.0,   kInf,   -kInf, kNaN,  -1.0,
+                             -2.5, 5e-324, 0x1p58, 1e300, 1.0,   2.0,
+                             3.0,  7.0,    100.0,  511.0, 512.0, -0x1p-1074};
+  for (size_t i = 0, k = 0; i < xs.size(); i += 37, ++k)
+    xs.insert(xs.begin() + (long)i, specials[k % std::size(specials)]);
+  const auto expected = [](double x) {
+    const bool lane = x >= kLgammaLaneMin && x < kLgammaLaneMax &&
+                      !(x >= 1.0 && x < 512.0 && x == std::floor(x));
+    return lane ? lgamma_lane(x) : stan::math::lgamma(x);
+  };
+  int mismatches = 0;
+  std::vector<double> out(xs.size());
+  for (int nb : {1, 3, 17, 37, 63, 64, 200}) {
+    for (size_t at = 0; at + (size_t)nb <= xs.size();
+         at += (size_t)nb * 7 + 1) {
+      block_lgamma(xs.data() + at, out.data(), nb);
+      for (int i = 0; i < nb; ++i)
+        mismatches += !same_bits(out[i], expected(xs[at + i])) &&
+                      !both_nan(out[i], expected(xs[at + i]));
+    }
+  }
+  std::vector<double> inplace = xs;
+  block_lgamma(inplace.data(), inplace.data(), (int)inplace.size());
+  for (size_t i = 0; i < xs.size(); ++i)
+    mismatches += !same_bits(inplace[i], expected(xs[i])) &&
+                  !both_nan(inplace[i], expected(xs[i]));
+  expect_eq("block_lgamma gives the lanes' bits", (double)mismatches, 0.0);
+  expect_eq("lgamma(1) is 0", lgamma_lane(1.0), 0.0);
+  expect_eq("lgamma(2) is 0", lgamma_lane(2.0), 0.0);
+  expect_eq("lgamma at the smallest normal", lgamma_lane(kLgammaLaneMin),
+            std::lgamma(kLgammaLaneMin));
+
+  // A dense sweep against libm: a million points, log-uniform from 2^-1022
+  // to 2^58 and uniform on (0, 20). This measures agreement, not accuracy:
+  // the lane is within 2 ULP of the true value and Apple's libm lgamma
+  // within 3 on kLgammaPoints, and the two errors add up to 5 at some x
+  // in [8, 15].
+  uint64_t state = 7;
+  const auto uniform = [&] {
+    state = state * 6364136223846793005ull + 1442695040888963407ull;
+    return (double)(state >> 11) * 0x1.0p-53;
+  };
+  uint64_t worst_libm = 0;
+  for (int i = 0; i < 1000000; ++i) {
+    const double u = uniform();
+    double x = (i & 1) ? 20.0 * u : std::exp2(1080.0 * u - 1022.0);
+    if (!(x >= kLgammaLaneMin && x < kLgammaLaneMax)) continue;
+    worst_libm = std::max(worst_libm, ulps(lgamma_lane(x), std::lgamma(x)));
+  }
+  print_ulp_measure(kTest, "lgamma vs libm", (double)worst_libm, 5);
+  expect_true("lgamma within 5 ulp of libm", worst_libm <= 5);
+}
+
+// The short log_sum_exp's value, its error counted in spacings of the
+// larger of |m| and 1. The sum s of the exponentials lies in [1, 8] and is
+// rounded to a double, so even exact exp and log would leave m + log(s) an
+// absolute error of about 2^-53; a value that nearly cancels (y near 0) has
+// a larger error relative to itself. The libm form (one exp per element,
+// libm's log) is measured the same way on the same rows, for comparison.
+void check_short_lse() {
+  double worst = 0, worst_libm = 0;
+  for (const auto& p : kLsePoints) {
+    const double got = stanli::ir::short_lse_row(p.x, p.n);
+    double m = p.x[0];
+    for (int k = 1; k < p.n; ++k) m = std::max(m, p.x[k]);
+    double s = 0;
+    for (int k = 0; k < p.n; ++k) s += std::exp(p.x[k] - m);
+    const double libm = p.n == 2 ? m + std::log1p(s - 1.0) : m + std::log(s);
+    const double scale = std::max(std::fabs(m), 1.0);
+    const double spacing = std::nextafter(scale, kInf) - scale;
+    worst = std::max(worst, std::fabs(got - p.y) / spacing);
+    worst_libm = std::max(worst_libm, std::fabs(libm - p.y) / spacing);
+  }
+  print_ulp_measure(kTest, "short lse", worst, 2);
+  print_ulp_measure(kTest, "short lse libm form", worst_libm, 2);
+  expect_true("short lse within 2 spacings", worst <= 2);
+}
+
+}  // namespace
+
+int main() {
+  check_exp_tab();
+  check_erfc();
+  check_lgamma();
+  check_short_lse();
+  return finish("test_block_math_ulp");
+}

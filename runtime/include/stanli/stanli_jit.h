@@ -79,17 +79,18 @@ typedef struct stanli_jit_jacobian_io {
  * interpreter and the JIT share. tools/ir_schema/ops.py (BLOCK_CALLOUTS)
  * lists the same ids. */
 typedef enum stanli_jit_fn_id {
-  STANLI_JIT_FN_BLOCK_LOG = 0,   /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_EXP,       /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_LOG1P,     /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_POW,       /* stanli_jit_block_binary_fn */
-  STANLI_JIT_FN_BLOCK_LOG1M,     /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_LGAMMA,    /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_DIGAMMA,   /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_ERFC,      /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_LOG1P_EXP, /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_INV_LOGIT, /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_LBETA,     /* stanli_jit_block_binary_fn */
+  STANLI_JIT_FN_BLOCK_LOG = 0,    /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_EXP,        /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_LOG1P,      /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_POW,        /* stanli_jit_block_binary_fn */
+  STANLI_JIT_FN_BLOCK_LOG1M,      /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_LGAMMA,     /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_DIGAMMA,    /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_ERFC,       /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_LOG1P_EXP,  /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_INV_LOGIT,  /* stanli_jit_block_unary_fn */
+  STANLI_JIT_FN_BLOCK_LBETA,      /* stanli_jit_block_binary_fn */
+  STANLI_JIT_FN_BLOCK_ERFC_SLOPE, /* stanli_jit_block_unary_fn */
   STANLI_JIT_FN_COUNT
 } stanli_jit_fn_id;
 
