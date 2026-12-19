@@ -104,7 +104,7 @@ int main() {
             "quoted\"context\n",
         "JSON escapes diagnostic contexts");
 
-  // A StanLIR program still invokes a taped kernel, whose own derivative
+  // A StanLIR program still invokes a kernel, whose own derivative
   // mechanism the report names. The write_array copy runs forward only, so
   // nothing consumes a derivative there.
   const auto synthetic_report = [](bool registered_backward) {
@@ -121,8 +121,8 @@ int main() {
   check(std::string(selected["derivative"].GetString()) == "stanlir_reverse",
         "StanLIR program classification");
   check(std::string(selected["kernel_calls"][0]["derivative"].GetString()) ==
-            "nested_tape",
-        "StanLIR reverse does not hide taped child");
+            "closed form",
+        "StanLIR reverse does not hide the child's mechanism");
   auto& wa = report["write_array"]["program"];
   check(std::string(wa["derivative"].GetString()) == "not_used",
         "GQ derivative is unused");
@@ -209,8 +209,8 @@ int main() {
           "hypergeometric shared kernel is visible");
     check(has(selected, "\"value_engine\":\"stanlir\""),
           "hypergeometric StanLIR program selection");
-    check(has(selected, "nested_tape"),
-          "hypergeometric upstream derivative tape is reported");
+    check(has(selected, "closed form"),
+          "hypergeometric kernel derivative mechanism is reported");
     check(cm.interpreter_fallbacks.empty() && cm.write_array,
           "hypergeometric model and outputs are compiled");
     Executor executor(std::move(cm.program));

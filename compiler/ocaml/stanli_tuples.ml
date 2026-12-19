@@ -161,9 +161,18 @@ let has_observable_effect e =
   Analysis_and_optimization.Mir_utils.cannot_remove_expr e
   || Analysis_and_optimization.Mir_utils.cannot_duplicate_expr e
 
-let mentions names =
+let mentions_pred pred =
   exists_expr (fun e ->
-      match e.pattern with Var name -> List.mem name names | _ -> false)
+      match e.pattern with Var name -> pred name | _ -> false)
+
+let mentions names = mentions_pred (fun name -> List.mem name names)
+
+let leaf_name_opt (leaf : expr) =
+  match leaf.pattern with
+  | Var n | Indexed ({pattern= Var n; _}, _) -> Some n
+  | _ -> None
+
+let leaf_name leaf = Option.value ~default:"" (leaf_name_opt leaf)
 
 let all_single = List.for_all (function Index.Single _ -> true | _ -> false)
 
@@ -341,6 +350,17 @@ let rec nth_path tree = function
           nth_path (List.nth parts (k - 1)) rest
       | _ -> unsupported "tuple projection")
 
+(* Evaluate the components of a tuple/tree, keeping component [k] (1-based)
+   with [keep] and discarding every sibling with [discard] in left-to-right
+   order. *)
+let select_tuple_part state pre parts k ~keep ~discard =
+  let indexed_parts = List.mapi (fun i p -> (i, p)) parts in
+  let values =
+    eval_ordered ~hoist_item:(hoist_observable state) pre indexed_parts
+      (fun local (i, p) ->
+        if i = k - 1 then keep local p else discard local p) in
+  List.nth values (k - 1)
+
 (* A non-tuple expression with every tuple inside it gone. *)
 let rec rewrite state (pre : pre) (e : expr) : expr =
   if is_tuple_expr e then unsupported "a tuple value in this position";
@@ -437,6 +457,16 @@ and spread state pre args =
       else Leaf (rewrite state local a))
   |> List.concat_map leaves
 
+and rewrite_call_args state pre (kind : expr Fun_kind.t) args =
+  match kind with
+  | UserDefined _ -> spread state pre args
+  | StanLib _ when higher_order args -> spread state pre args
+  | _ when List.exists is_tuple_expr args ->
+      unsupported "a library function taking a tuple"
+  | _ ->
+      eval_ordered ~hoist_item:(hoist_observable_expr state) pre args
+        (fun local a -> rewrite state local a)
+
 and rewrite_call state pre (e : expr) kind args =
   let has_tuple_arg = List.exists is_tuple_expr args in
   let kind' =
@@ -466,29 +496,48 @@ and rewrite_call state pre (e : expr) kind args =
               {e with pattern= FunApp (kind', [first])}
           | [] -> unsupported "empty tuple")
       | _ -> unsupported "size of a tuple")
-  | UserDefined _ -> {e with pattern= FunApp (kind', spread state pre args)}
-  | StanLib _ when has_tuple_arg && higher_order args ->
-      {e with pattern= FunApp (kind', spread state pre args)}
-  | _ when has_tuple_arg -> unsupported "a library function taking a tuple"
-  | _ ->
-      let args' =
-        eval_ordered ~hoist_item:(hoist_observable_expr state) pre args
-          (fun local a -> rewrite state local a) in
-      {e with pattern= FunApp (kind', args')}
+  | _ -> {e with pattern= FunApp (kind', rewrite_call_args state pre kind args)}
 
 and project_tree state pre tree = function
   | [] -> tree
   | k :: rest -> (
       match tree with
       | Node parts when k >= 1 && k <= List.length parts ->
-          let indexed_parts = List.mapi (fun i p -> (i, p)) parts in
-          let kept =
-            eval_ordered ~hoist_item:(hoist_observable state) pre indexed_parts
-              (fun local (i, p) ->
-                if i = k - 1 then project_tree state local p rest
-                else discard_observable state local p) in
-          List.nth kept (k - 1)
+          select_tuple_part state pre parts k
+            ~keep:(fun local p -> project_tree state local p rest)
+            ~discard:(discard_observable state)
       | _ -> unsupported "tuple projection")
+
+(* Index a tuple expression (or a projection path through it, with [path = []]
+   for the full expression). Pushing [path] through [Indexed] lets split tuple
+   variables like [n[i].2[j].1] project directly to [n.2.1[i, j]] without
+   touching sibling leaves. *)
+and rewrite_indexed_tuple state pre (meta : Expr.Typed.Meta.t) base indices path
+    : expr tree =
+  let pre_base = ref [] in
+  let tree =
+    match path with
+    | [] -> value_of state pre_base base
+    | _ -> project_path state pre_base base path in
+  let pre_idxs = ref [] in
+  let indices = rewrite_indices state pre_idxs indices in
+  let tree =
+    if not (List.is_empty !pre_idxs) || index_list_has_effect indices then
+      hoist_observable state pre_base tree
+    else tree in
+  append_pre pre !pre_base;
+  let indices =
+    if List.length (leaves tree) > 1 then
+      List.map (hoist_observable_index state pre_idxs) indices
+    else indices in
+  append_pre pre !pre_idxs;
+  let typed =
+    zip_tree
+      (nth_path (type_tree meta.type_) path)
+      (nth_path (ad_tree meta.adlevel meta.type_) path) in
+  map_tree
+    (fun (leaf, (type_, adlevel)) -> index_leaf leaf indices type_ adlevel)
+    (zip_tree tree typed)
 
 (* Follow projection path [k1; k2; ...] through [inner], pushing through
    nested TupleProjection and Indexed nodes so split tuple variables like
@@ -503,38 +552,13 @@ and project_path state pre (inner : expr) path : expr tree =
       | TupleProjection (inner', k') ->
           project_path state pre inner' (k' :: path)
       | Indexed (base, indices) ->
-          let pre_base = ref [] in
-          let projected = project_path state pre_base base path in
-          let pre_idxs = ref [] in
-          let indices = rewrite_indices state pre_idxs indices in
-          let projected =
-            if not (List.is_empty !pre_idxs) || index_list_has_effect indices
-            then hoist_observable state pre_base projected
-            else projected in
-          append_pre pre !pre_base;
-          let indices =
-            if List.length (leaves projected) > 1 then
-              List.map (hoist_observable_index state pre_idxs) indices
-            else indices in
-          append_pre pre !pre_idxs;
-          let typed =
-            zip_tree
-              (nth_path (type_tree inner.meta.type_) path)
-              (nth_path (ad_tree inner.meta.adlevel inner.meta.type_) path) in
-          map_tree
-            (fun (leaf, (type_, adlevel)) ->
-              index_leaf leaf indices type_ adlevel)
-            (zip_tree projected typed)
+          rewrite_indexed_tuple state pre inner.meta base indices path
       | FunApp (CompilerInternal FnMakeTuple, parts)
         when k >= 1 && k <= List.length parts ->
-          let indexed_parts = List.mapi (fun i part -> (i, part)) parts in
-          let values =
-            eval_ordered ~hoist_item:(hoist_observable state) pre indexed_parts
-              (fun local (i, part) ->
-                if i = k - 1 then project_path state local part rest
-                else discard_observable state local (value_of state local part))
-          in
-          List.nth values (k - 1)
+          select_tuple_part state pre parts k
+            ~keep:(fun local part -> project_path state local part rest)
+            ~discard:(fun local part ->
+              discard_observable state local (value_of state local part))
       | _ -> project_tree state pre (value_of state pre inner) path)
 
 (* Component k of a tuple expression. *)
@@ -553,24 +577,7 @@ and value_of state pre (e : expr) : expr tree =
         | None -> unsupported ("tuple variable " ^ name))
     | TupleProjection (inner, k) -> project state pre inner k
     | Indexed (base, indices) ->
-        let pre_base = ref [] in
-        let tree = value_of state pre_base base in
-        let pre_idxs = ref [] in
-        let indices = rewrite_indices state pre_idxs indices in
-        let tree =
-          if not (List.is_empty !pre_idxs) || index_list_has_effect indices then
-            hoist_observable state pre_base tree
-          else tree in
-        append_pre pre !pre_base;
-        let indices =
-          if List.length (leaves tree) > 1 then
-            List.map (hoist_observable_index state pre_idxs) indices
-          else indices in
-        append_pre pre !pre_idxs;
-        let typed = zip_tree (type_tree meta.type_) (ad_tree meta.adlevel meta.type_) in
-        map_tree
-          (fun (leaf, (type_, adlevel)) -> index_leaf leaf indices type_ adlevel)
-          (zip_tree tree typed)
+        rewrite_indexed_tuple state pre meta base indices []
     | FunApp (CompilerInternal FnMakeTuple, parts) ->
         Node
           (eval_ordered ~hoist_item:(hoist_observable state) pre parts
@@ -635,17 +642,8 @@ and bind_call state pre (e : expr) =
   let meta = e.meta in
   let call =
     match e.pattern with
-    | FunApp (kind, args) -> (
-        match kind with
-        | UserDefined _ -> Expr.Pattern.FunApp (kind, spread state pre args)
-        | StanLib _ when higher_order args -> FunApp (kind, spread state pre args)
-        | _ when List.exists is_tuple_expr args ->
-            unsupported "a library function taking a tuple"
-        | _ ->
-            FunApp
-              ( kind
-              , eval_ordered ~hoist_item:(hoist_observable_expr state) pre args
-                  (fun local a -> rewrite state local a) ))
+    | FunApp (kind, args) ->
+        Expr.Pattern.FunApp (kind, rewrite_call_args state pre kind args)
     | _ -> unsupported "tuple call" in
   let ft = flat_type meta.type_ and fad = flat_ad meta.adlevel meta.type_ in
   let name = fresh state in
@@ -694,13 +692,7 @@ let decl_mentions_temporary state (s : stmt) =
   | Decl {decl_type= Sized st; _} ->
       SizedType.fold
         (fun found e ->
-          found
-          || exists_expr
-               (fun e ->
-                 match e.pattern with
-                 | Var name -> Hashtbl.mem state.temporaries name
-                 | _ -> false)
-               e)
+          found || mentions_pred (Hashtbl.mem state.temporaries) e)
         false st
   | _ -> false
 
@@ -766,9 +758,7 @@ let rec target_of state pre (lbase, indices) : expr tree =
     let indices = rewrite_indices state pre indices in
     let indices =
       if List.length (leaves tree) > 1 then
-        let names = List.filter_map (fun (l : expr) ->
-          match l.pattern with Var n | Indexed ({pattern= Var n; _}, _) -> Some n | _ -> None)
-          (leaves tree) in
+        let names = List.filter_map leaf_name_opt (leaves tree) in
         List.map
           (map_index_ltr (fun i ->
                if mentions names i then copy state pre i
@@ -793,11 +783,6 @@ let rec lvalue_root (lbase, _) =
 
 let is_projection_lvalue (lbase, _) =
   match lbase with Stmt.Pattern.LTupleProjection _ -> true | LVariable _ -> false
-
-let leaf_name (leaf : expr) =
-  match leaf.pattern with
-  | Var n | Indexed ({pattern= Var n; _}, _) -> n
-  | _ -> ""
 
 let rewrite_assignment state loc pre lvalue ut rhs =
   let root = lvalue_root lvalue in
@@ -845,6 +830,11 @@ let rewrite_assignment state loc pre lvalue ut rhs =
       | Leaf t, Leaf v -> [store loc t v]
       | _ -> assign_leaves loc target value)
 
+let tuple_component_ads adlevel parts =
+  match adlevel with
+  | UnsizedType.TupleAD l when List.length l = List.length parts -> l
+  | a -> List.map (fun _ -> a) parts
+
 (* print and reject spell a tuple as stan_print does: (a,b). An array of
    tuples is passed whole, as the tuple of its leaf arrays. *)
 let rec spell loc (t : UnsizedType.t) adlevel value =
@@ -852,10 +842,7 @@ let rec spell loc (t : UnsizedType.t) adlevel value =
   match (t, value) with
   | _, Leaf v -> [v]
   | UTuple parts, Node values when List.length parts = List.length values ->
-      let ads =
-        match adlevel with
-        | UnsizedType.TupleAD l when List.length l = List.length parts -> l
-        | a -> List.map (fun _ -> a) parts in
+      let ads = tuple_component_ads adlevel parts in
       let inner =
         List.mapi
           (fun k ((part, ad), v) ->
@@ -872,10 +859,7 @@ and array_of_tuples loc (t : UnsizedType.t) adlevel value =
   match (Portable_mir.strip_arrays 0 t, value) with
   | _, Leaf v -> v
   | (depth, UTuple parts), Node values when List.length parts = List.length values ->
-      let ads =
-        match adlevel with
-        | UnsizedType.TupleAD l when List.length l = List.length parts -> l
-        | a -> List.map (fun _ -> a) parts in
+      let ads = tuple_component_ads adlevel parts in
       make_tuple
         (List.map2
            (fun (part, ad) v -> array_of_tuples loc (wrap_array depth part) ad v)
@@ -1214,16 +1198,8 @@ and rewrite_nr_call state loc pre (kind : expr Fun_kind.t) args =
   | CompilerInternal internal, _ ->
       let internal = Internal_fun.map (rewrite state pre) internal in
       call (CompilerInternal internal)
-        (eval_ordered ~hoist_item:(hoist_observable_expr state) pre args
-           (fun local a -> rewrite state local a))
-  | UserDefined _, _ -> call kind (spread state pre args)
-  | StanLib _, _ when higher_order args -> call kind (spread state pre args)
-  | _, _ when List.exists is_tuple_expr args ->
-      unsupported "a library function taking a tuple"
-  | _, _ ->
-      call kind
-        (eval_ordered ~hoist_item:(hoist_observable_expr state) pre args
-           (fun local a -> rewrite state local a))
+        (rewrite_call_args state pre (CompilerInternal internal) args)
+  | _, _ -> call kind (rewrite_call_args state pre kind args)
 
 (* stanc3 writes each bound of a check twice: in [trans], and in [args] as
    the bound itself or, for an element of an array, the bound indexed like the

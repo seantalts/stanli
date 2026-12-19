@@ -1,35 +1,31 @@
 // CVODES adjoint-sensitivity ODE op.
 //
-// With a compiled right-hand side, the op runs CVODES itself
-// (DirectAdjoint): the forward pass integrates with checkpoints and keeps
-// them in the op's state, and the backward pass integrates the adjoint
-// problem from them, its right-hand sides and quadratures being reverse
-// sweeps of the program seeded with -yB. It takes the same steps, options
-// and arithmetic as stan-math's cvodes_integrator_adjoint_vari with every
-// input a var, which ran the forward solve again on a nested tape in the
-// backward pass; its vectors have fixed-length operations
-// (fixed_nvector.hpp). CVODES' memory, the vectors, the linear solvers, the
-// checkpoint interpolation workspace and the backward problem live in the
-// op's state and are reinitialized for each call (DirectAdjoint::start).
+// The op runs CVODES itself on doubles (DirectAdjoint), with the right-hand
+// side a compiled callback. For a gradient the forward pass integrates with
+// checkpoints and keeps them in the op's state, and the backward pass
+// integrates the adjoint problem from them, its right-hand sides and
+// quadratures being reverse sweeps of the program seeded with -yB. It takes
+// the same steps, options, checks, errors and arithmetic as Stan Math's
+// cvodes_integrator_adjoint_vari with every input a var. A value-only call
+// (no active input, a values-only evaluation, or runtime controls) is Stan
+// Math's solve with every input a double: CVode without checkpoints. Its
+// vectors have fixed-length operations (fixed_nvector.hpp). CVODES' memory,
+// the vectors, the linear solvers, the checkpoint interpolation workspace
+// and the backward problem live in the op's state and are reinitialized for
+// each call (DirectAdjoint::start); without a state, the call has its own.
 // CVodeF still allocates a checkpoint list for each solve; the backward pass
-// frees it with CVodeAdjReInit once it has used it. Anything that solve
-// would reject or fail on (invalid arguments, a CVODES error, a throwing
-// right-hand side) runs stan-math's solve instead, which raises its error.
+// frees it with CVodeAdjReInit once it has used it. A call that fails frees
+// the memory, and the next call creates it again.
+#include "solver_common.hpp"
+
 #include <stanli/fixed_nvector.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/ode_adjoint.hpp>
 #include <stanli/callback_runner.hpp>
 #include <stanli/optable.hpp>
 
+#include <stan/math/prim/err.hpp>
 #include <stan/math/prim/fun/Eigen.hpp>
-#include <stan/math/prim/fun/to_ref.hpp>
-#include <stan/math/prim/fun/value_of_rec.hpp>
-#include <stan/math/rev/core.hpp>
-#include <stan/math/rev/fun/adjoint_of.hpp>
-#include <stan/math/rev/fun/value_of_rec.hpp>
-#include <stan/math/rev/functor/cvodes_utils.hpp>
-#include <stan/math/rev/functor/ode_adjoint.hpp>
-#include <stan/math/rev/meta.hpp>
 
 #include <cvodes/cvodes.h>
 #include <nvector/nvector_serial.h>
@@ -41,58 +37,98 @@
 #include <cmath>
 #include <cstring>
 #include <exception>
-
+#include <memory>
 #include <type_traits>
 #include <vector>
 
 namespace stanli {
 namespace {
 
-using stan::math::var;
+constexpr const char* kAdjointFunction = "ode_adjoint_tol_ctl";
 
-struct AdjointRhs {
-  const OdeAdjointSpec* spec;
-  CallbackRunner* runner = nullptr;
+// The solve's options: the spec's, or the call's runtime controls.
+struct AdjointControls {
+  double relative_tolerance_forward = 0;
+  std::vector<double> absolute_tolerance_forward;
+  double relative_tolerance_backward = 0;
+  std::vector<double> absolute_tolerance_backward;
+  double relative_tolerance_quadrature = 0;
+  double absolute_tolerance_quadrature = 0;
+  long max_num_steps = 0;
+  long num_steps_between_checkpoints = 0;
+  int interpolation_polynomial = 0;
+  int solver_forward = 0;
+  int solver_backward = 0;
 
-  template <typename T_time, typename T_y, typename T_param>
-  Eigen::Matrix<
-      stan::return_type_t<T_time, typename std::decay_t<T_y>::Scalar, T_param>,
-      Eigen::Dynamic, 1>
-  operator()(const T_time& t, const T_y& y, std::ostream* msgs,
-             const std::vector<T_param>& theta, const std::vector<double>& x_r,
-             const std::vector<int>& x_i) const {
-    using T = stan::return_type_t<T_time, typename std::decay_t<T_y>::Scalar,
-                                  T_param>;
-    // y is a plain vector in every call stan-math makes; evaluate anything
-    // else once.
-    const auto& state = stan::math::to_ref(y);
-    Eigen::Matrix<T, Eigen::Dynamic, 1> out(state.size());
-    if (spec->prog) {
-      run_callback<T>(*runner, t, state.data(),
-                      static_cast<const double*>(nullptr), theta.data(),
-                      x_r.data(), out.data());
-      return out;
-    }
-    missing_callback_program("adjoint ODE function");
+  static AdjointControls of(const OdeAdjointSpec& spec) {
+    return {spec.relative_tolerance_forward,
+            spec.absolute_tolerance_forward,
+            spec.relative_tolerance_backward,
+            spec.absolute_tolerance_backward,
+            spec.relative_tolerance_quadrature,
+            spec.absolute_tolerance_quadrature,
+            spec.max_num_steps,
+            spec.num_steps_between_checkpoints,
+            spec.interpolation_polynomial,
+            spec.solver_forward,
+            spec.solver_backward};
+  }
+  // Runtime controls: rtol_f, atol_f[S], rtol_b, atol_b[S], rtol_q, atol_q,
+  // max_num_steps, num_steps_between_checkpoints, interpolation_polynomial,
+  // solver_forward, solver_backward (2 S + 9 values), as the kernel casts
+  // them for ode_adjoint_tol_ctl.
+  static AdjointControls of(const double* c, int64_t S) {
+    return {c[0],
+            std::vector<double>(c + 1, c + 1 + S),
+            c[S + 1],
+            std::vector<double>(c + S + 2, c + 2 * S + 2),
+            c[2 * S + 2],
+            c[2 * S + 3],
+            static_cast<long>(c[2 * S + 4]),
+            static_cast<long>(c[2 * S + 5]),
+            static_cast<int>(c[2 * S + 6]),
+            static_cast<int>(c[2 * S + 7]),
+            static_cast<int>(c[2 * S + 8])};
+  }
+  bool operator==(const AdjointControls& o) const {
+    return relative_tolerance_forward == o.relative_tolerance_forward &&
+           absolute_tolerance_forward == o.absolute_tolerance_forward &&
+           relative_tolerance_backward == o.relative_tolerance_backward &&
+           absolute_tolerance_backward == o.absolute_tolerance_backward &&
+           relative_tolerance_quadrature == o.relative_tolerance_quadrature &&
+           absolute_tolerance_quadrature == o.absolute_tolerance_quadrature &&
+           max_num_steps == o.max_num_steps &&
+           num_steps_between_checkpoints == o.num_steps_between_checkpoints &&
+           interpolation_polynomial == o.interpolation_polynomial &&
+           solver_forward == o.solver_forward &&
+           solver_backward == o.solver_backward;
   }
 };
-static_assert(std::is_trivially_destructible_v<AdjointRhs>);
 
-// stan-math's cvodes_integrator_adjoint_vari, for y0, t0, ts and theta all
-// vars and the right-hand side a compiled callback, with CVODES' memory and
-// vectors owned by the op's state.
+// Stan Math's cvodes_integrator_adjoint_vari, with the right-hand side a
+// compiled callback and CVODES' memory and vectors owned by the op's state:
+// with `checkpoints`, as Stan Math runs it for y0, t0, ts and theta all
+// vars; without, as it runs it for all doubles (a plain CVode solve).
 class DirectAdjoint {
  public:
+  explicit DirectAdjoint(bool checkpoints) : checkpoints_(checkpoints) {}
+  DirectAdjoint(const DirectAdjoint&) = delete;
+  DirectAdjoint& operator=(const DirectAdjoint&) = delete;
   ~DirectAdjoint() { release(); }
 
-  // The forward solve with checkpoints; false when stan-math's solve must
-  // run instead (it then raises the error).
-  bool forward(const OdeAdjointSpec& spec, const double* y0, int64_t S,
-               double t0, const double* ts, int64_t N, const double* theta,
-               int64_t P) {
+  // The forward solve. Raises Stan Math's error for a call that it rejects
+  // or fails on.
+  void forward(const OdeAdjointSpec& spec, const AdjointControls& controls,
+               const double* y0, int64_t S, double t0, const double* ts,
+               int64_t N, const double* theta, int64_t P) {
     valid_ = false;
-    if (!spec.prog || !arguments_valid(spec, y0, S, t0, ts, N, theta, P))
-      return false;
+    if (!spec.prog) missing_callback_program("adjoint ODE function");
+    check_arguments(controls, y0, S, t0, ts, N);
+    const ir::CallbackLayout& L = spec.prog->callback;
+    if (L.n_y != S || L.n_yp != 0 || L.n_theta > P ||
+        L.n_xr != (int64_t)spec.x_r.size())
+      throw std::logic_error(
+          "adjoint ODE right-hand side program and call disagree");
     spec_ = &spec;
     S_ = S;
     N_ = N;
@@ -102,10 +138,6 @@ class DirectAdjoint {
     ts_.assign(ts, ts + N);
     theta_.assign(theta, theta + P);
     if (!cb_) cb_.reset(spec.prog);
-    const ir::CallbackLayout& L = spec.prog->callback;
-    if (L.n_y != S || L.n_yp != 0 || L.n_theta > P ||
-        L.n_xr != (int64_t)spec.x_r.size())
-      return false;
     n_in_ = 1 + L.n_y + L.n_theta + L.n_xr;
     cb_.in.assign((size_t)n_in_, 0.0);
     for (int64_t i = 0; i < L.n_theta; ++i)
@@ -116,17 +148,35 @@ class DirectAdjoint {
     cb_.seed.resize((size_t)S);
     cb_.grad.resize((size_t)n_in_);
     error_ = nullptr;
+    // Stan Math checks the parameters and data once its solver exists, and
+    // the right-hand side's length at its first call; neither can fail in
+    // between.
+    stan::math::check_finite(
+        kAdjointFunction, "ode parameters and data",
+        Eigen::Map<const Eigen::VectorXd>(theta, (Eigen::Index)P));
+    stan::math::check_finite(kAdjointFunction, "ode parameters and data",
+                             spec.x_r);
+    stan::math::check_size_match(kAdjointFunction, "dy_dt",
+                                 (size_t)spec.prog->n_outputs(), "states",
+                                 (size_t)S);
     try {
-      start(spec);
+      start(controls);
       double t_init = t0;
       y_.assign((size_t)(N * S), 0.0);
       for (int64_t n = 0; n < N; ++n) {
         const double t_final = ts[n];
         if (t_final != t_init) {
-          int ncheck;
-          if (CVodeF(mem_, t_final, nv_forward_, &t_init, CV_NORMAL, &ncheck) <
-              0)
-            return release(), false;
+          if (checkpoints_) {
+            int ncheck;
+            check(
+                CVodeF(mem_, t_final, nv_forward_, &t_init, CV_NORMAL, &ncheck),
+                "CVodeF(solver_->cvodes_mem_, t_final, "
+                "solver_->nv_state_forward_, &t_init, CV_NORMAL, &ncheck)");
+          } else {
+            check(CVode(mem_, t_final, nv_forward_, &t_init, CV_NORMAL),
+                  "CVode(solver_->cvodes_mem_, t_final, "
+                  "solver_->nv_state_forward_, &t_init, CV_NORMAL)");
+          }
         }
         std::copy(state_forward_.begin(), state_forward_.end(),
                   y_.begin() + n * S);
@@ -134,16 +184,17 @@ class DirectAdjoint {
       }
     } catch (...) {
       release();
-      return false;
+      throw;
     }
     valid_ = true;
-    return true;
   }
 
-  bool holds(const double* y0, int64_t S, double t0, const double* ts,
-             int64_t N, const double* theta, int64_t P) const {
+  bool holds(const AdjointControls& controls, const double* y0, int64_t S,
+             double t0, const double* ts, int64_t N, const double* theta,
+             int64_t P) const {
     return valid_ && S == S_ && N == N_ && P == P_ && t0 == t0_ &&
-           same(y0_, y0) && same(ts_, ts) && same(theta_, theta);
+           controls == created_with_ && same(y0_, y0) && same(ts_, ts) &&
+           same(theta_, theta);
   }
   const double* solution() const { return y_.data(); }
   std::vector<double>& adjoint_buffer(int64_t n) {
@@ -152,11 +203,14 @@ class DirectAdjoint {
   }
 
   // The backward pass of cvodes_integrator_adjoint_vari::chain, the output
-  // adjoints in out_adj (N * S). Writes the inputs' adjoints, each 0 plus
-  // its integral as the var's adjoint was; false when stan-math must run.
-  bool backward(const double* out_adj, double* y0_adj, double* t0_adj,
-                double* ts_adj, double* theta_adj) {
-    if (!valid_) return false;
+  // adjoints in out_adj (N * S), after a forward with checkpoints. Writes
+  // the inputs' adjoints, each 0 plus its integral as the var's adjoint
+  // was. Raises Stan Math's error when the backward integration fails.
+  void backward(const AdjointControls& controls, const double* out_adj,
+                double* y0_adj, double* t0_adj, double* ts_adj,
+                double* theta_adj) {
+    if (!valid_ || !checkpoints_)
+      throw std::logic_error("adjoint ODE backward pass without its forward");
     valid_ = false;
     try {
       // ts: d/dts[i] = adj(y(ts[i])) . f(ts[i], y(ts[i])).
@@ -179,42 +233,31 @@ class DirectAdjoint {
         const double t_final = i > 0 ? ts_[(size_t)(i - 1)] : t0_;
         if (t_final != t_init) {
           if (!backward_initialized_) {
-            if (CVodeCreateB(mem_, spec_->solver_backward, &index_backward_) <
-                    0 ||
-                CVodeSetUserDataB(mem_, index_backward_, this) < 0 ||
-                CVodeInitB(mem_, index_backward_, &cv_rhs_adj, t_init,
-                           nv_backward_) < 0 ||
-                CVodeSVtolerancesB(mem_, index_backward_,
-                                   spec_->relative_tolerance_backward,
-                                   nv_atol_backward_) < 0 ||
-                CVodeSetMaxNumStepsB(mem_, index_backward_,
-                                     spec_->max_num_steps) < 0 ||
-                CVodeSetLinearSolverB(mem_, index_backward_, ls_backward_,
-                                      a_backward_) < 0 ||
-                CVodeSetJacFnB(mem_, index_backward_, &cv_jacobian_adj) < 0 ||
-                CVodeQuadInitB(mem_, index_backward_, &cv_quad_rhs_adj,
-                               nv_quad_) < 0 ||
-                CVodeQuadSStolerancesB(
-                    mem_, index_backward_, spec_->relative_tolerance_quadrature,
-                    spec_->absolute_tolerance_quadrature) < 0 ||
-                CVodeSetQuadErrConB(mem_, index_backward_, SUNTRUE) < 0)
-              return release(), false;
+            initialize_backward(controls, t_init);
             backward_initialized_ = true;
-          } else if (CVodeReInitB(mem_, index_backward_, t_init, nv_backward_) <
-                         0 ||
-                     CVodeQuadReInitB(mem_, index_backward_, nv_quad_) < 0) {
-            return release(), false;
+          } else {
+            check(CVodeReInitB(mem_, index_backward_, t_init, nv_backward_),
+                  "CVodeReInitB(solver_->cvodes_mem_, index_backward_, "
+                  "t_init, solver_->nv_state_backward_)");
+            check(CVodeQuadReInitB(mem_, index_backward_, nv_quad_),
+                  "CVodeQuadReInitB(solver_->cvodes_mem_, index_backward_, "
+                  "solver_->nv_quad_)");
           }
-          if (CVodeB(mem_, t_final, CV_NORMAL) < 0 ||
-              CVodeGetB(mem_, index_backward_, &t_init, nv_backward_) < 0 ||
-              CVodeGetQuadB(mem_, index_backward_, &t_init, nv_quad_) < 0)
-            return release(), false;
+          check(CVodeB(mem_, t_final, CV_NORMAL),
+                "CVodeB(solver_->cvodes_mem_, t_final, CV_NORMAL)");
+          check(CVodeGetB(mem_, index_backward_, &t_init, nv_backward_),
+                "CVodeGetB(solver_->cvodes_mem_, index_backward_, &t_init, "
+                "solver_->nv_state_backward_)");
+          check(CVodeGetQuadB(mem_, index_backward_, &t_init, nv_quad_),
+                "CVodeGetQuadB(solver_->cvodes_mem_, index_backward_, "
+                "&t_init, solver_->nv_quad_)");
         }
       }
       // The checkpoints are used up: free them now rather than at the next
       // call's start, keeping the interpolation workspace and the backward
       // problem for that call.
-      if (error_ || CVodeAdjReInit(mem_) < 0) return release(), false;
+      if (CVodeAdjReInit(mem_) < 0)
+        throw std::runtime_error("CVODES reinitialization failed");
       rhs(t_init, y0_.data(), f_.data());
       *t0_adj =
           0.0 + -Eigen::Map<const Eigen::VectorXd>(state_backward_.data(), S_)
@@ -224,9 +267,16 @@ class DirectAdjoint {
       for (int64_t s = 0; s < P_; ++s) theta_adj[s] = 0.0 + quad_[(size_t)s];
     } catch (...) {
       release();
-      return false;
+      throw;
     }
-    return true;
+  }
+
+  // Release transient checkpoint history left by an unconsumed forward (e.g.
+  // reject() or exception unwind), keeping reusable CVODES allocations intact.
+  void discard_pending() noexcept {
+    if (!valid_) return;
+    valid_ = false;
+    if (mem_ && CVodeAdjReInit(mem_) < 0) release();
   }
 
   OdeAdjointMemoryCounts counts() const { return counts_; }
@@ -236,39 +286,76 @@ class DirectAdjoint {
     return a.empty() ||
            std::memcmp(a.data(), b, a.size() * sizeof(double)) == 0;
   }
-  // The checks of cvodes_integrator_adjoint_vari's constructor, as a test.
-  static bool arguments_valid(const OdeAdjointSpec& spec, const double* y0,
-                              int64_t S, double t0, const double* ts, int64_t N,
-                              const double* theta, int64_t P) {
-    const auto finite = [](const double* x, size_t n) {
-      return std::all_of(x, x + n, [](double v) { return std::isfinite(v); });
-    };
-    const auto positive_finite = [](const std::vector<double>& x) {
-      return std::all_of(x.begin(), x.end(),
-                         [](double v) { return std::isfinite(v) && v > 0; });
-    };
-    const auto pf = [](double v) { return std::isfinite(v) && v > 0; };
-    return S > 0 && N > 0 && finite(y0, (size_t)S) && std::isfinite(t0) &&
-           finite(ts, (size_t)N) && std::is_sorted(ts, ts + N) && t0 < ts[0] &&
-           pf(spec.relative_tolerance_forward) &&
-           positive_finite(spec.absolute_tolerance_forward) &&
-           (int64_t)spec.absolute_tolerance_forward.size() == S &&
-           pf(spec.relative_tolerance_backward) &&
-           positive_finite(spec.absolute_tolerance_backward) &&
-           (int64_t)spec.absolute_tolerance_backward.size() == S &&
-           pf(spec.relative_tolerance_quadrature) &&
-           pf(spec.absolute_tolerance_quadrature) && spec.max_num_steps > 0 &&
-           spec.num_steps_between_checkpoints > 0 &&
-           (spec.interpolation_polynomial == 1 ||
-            spec.interpolation_polynomial == 2) &&
-           (spec.solver_forward == 1 || spec.solver_forward == 2) &&
-           (spec.solver_backward == 1 || spec.solver_backward == 2) &&
-           finite(theta, (size_t)P) && finite(spec.x_r.data(), spec.x_r.size());
+
+  // The checks of cvodes_integrator_adjoint_vari's constructor, in its
+  // order, with its messages.
+  static void check_arguments(const AdjointControls& c, const double* y0,
+                              int64_t S, double t0, const double* ts,
+                              int64_t N) {
+    using namespace stan::math;
+    const char* fn = kAdjointFunction;
+    const Eigen::Map<const Eigen::VectorXd> y0_map(y0, (Eigen::Index)S);
+    const std::vector<double> ts_vec(ts, ts + N);
+    const Eigen::Map<const Eigen::VectorXd> atol_f(
+        c.absolute_tolerance_forward.data(),
+        (Eigen::Index)c.absolute_tolerance_forward.size());
+    const Eigen::Map<const Eigen::VectorXd> atol_b(
+        c.absolute_tolerance_backward.data(),
+        (Eigen::Index)c.absolute_tolerance_backward.size());
+    check_finite(fn, "initial state", y0_map);
+    check_finite(fn, "initial time", t0);
+    check_finite(fn, "times", ts_vec);
+    check_nonzero_size(fn, "times", ts_vec);
+    check_nonzero_size(fn, "initial state", y0_map);
+    check_sorted(fn, "times", ts_vec);
+    check_less(fn, "initial time", t0, ts_vec[0]);
+    check_positive_finite(fn, "relative_tolerance_forward",
+                          c.relative_tolerance_forward);
+    check_positive_finite(fn, "absolute_tolerance_forward", atol_f);
+    check_size_match(fn, "absolute_tolerance_forward", atol_f.size(), "states",
+                     (size_t)S);
+    check_positive_finite(fn, "relative_tolerance_backward",
+                          c.relative_tolerance_backward);
+    check_positive_finite(fn, "absolute_tolerance_backward", atol_b);
+    check_size_match(fn, "absolute_tolerance_backward", atol_b.size(), "states",
+                     (size_t)S);
+    check_positive_finite(fn, "relative_tolerance_quadrature",
+                          c.relative_tolerance_quadrature);
+    check_positive_finite(fn, "absolute_tolerance_quadrature",
+                          c.absolute_tolerance_quadrature);
+    check_positive(fn, "max_num_steps", c.max_num_steps);
+    check_positive(fn, "num_steps_between_checkpoints",
+                   c.num_steps_between_checkpoints);
+    // for polynomial: 1=CV_HERMITE / 2=CV_POLYNOMIAL
+    if (c.interpolation_polynomial != 1 && c.interpolation_polynomial != 2)
+      invalid_argument(fn, "interpolation_polynomial",
+                       c.interpolation_polynomial, "",
+                       ", must be 1 for Hermite or 2 for polynomial "
+                       "interpolation of ODE solution");
+    // 1=Adams=CV_ADAMS, 2=BDF=CV_BDF
+    if (c.solver_forward != 1 && c.solver_forward != 2)
+      invalid_argument(fn, "solver_forward", c.solver_forward, "",
+                       ", must be 1 for Adams or 2 for BDF forward solver");
+    if (c.solver_backward != 1 && c.solver_backward != 2)
+      invalid_argument(fn, "solver_backward", c.solver_backward, "",
+                       ", must be 1 for Adams or 2 for BDF backward solver");
+  }
+
+  // A CVODES call's flag, as Stan Math's CHECK_CVODES_CALL reports it, after
+  // the exception that a callback raised inside it: Stan Math's callbacks
+  // throw through CVODES, ours return -1 and keep the exception.
+  void check(int flag, const char* call) {
+    if (error_) {
+      std::exception_ptr e = error_;
+      error_ = nullptr;
+      std::rethrow_exception(e);
+    }
+    stan::math::cvodes_check(flag, call);
   }
 
   // CVODES' memory at (t0_, y0_). The first call creates it; later calls
-  // for the same spec and sizes reinitialize it in place. CVodeReInit and
-  // CVodeAdjReInit set every field of the step, its counters and the
+  // with the same controls and sizes reinitialize it in place. CVodeReInit
+  // and CVodeAdjReInit set every field of the step, its counters and the
   // checkpoint list as CVodeInit and CVodeAdjInit do, and keep the
   // tolerances, the linear solvers, the interpolation data that each step
   // overwrites, and the backward problem, which CVodeReInitB and
@@ -277,20 +364,23 @@ class DirectAdjoint {
   // checkpoint sets the initial step to the last solve's (CVAckpntGet), so
   // the options are set again as on new memory. A solve then gives the bits
   // of a solve on new memory, without its allocations.
-  void start(const OdeAdjointSpec& spec) {
-    if (mem_ && created_for_ == &spec && created_S_ == S_ && created_P_ == P_) {
+  void start(const AdjointControls& controls) {
+    if (mem_ && controls == created_with_ && created_S_ == S_ &&
+        created_P_ == P_) {
       std::copy(y0_.begin(), y0_.end(), state_forward_.begin());
-      stan::math::cvodes_set_options(mem_, spec.max_num_steps);
-      if (CVodeReInit(mem_, t0_, nv_forward_) < 0 || CVodeAdjReInit(mem_) < 0)
+      set_cvodes_options(mem_, controls.max_num_steps);
+      if (CVodeReInit(mem_, t0_, nv_forward_) < 0 ||
+          (checkpoints_ && CVodeAdjReInit(mem_) < 0))
         throw std::runtime_error("CVODES reinitialization failed");
       ++counts_.reused;
       return;
     }
-    create(spec);
+    create(controls);
   }
 
   // CVODES' memory and vectors, as cvodes_solver sets them up.
-  void create(const OdeAdjointSpec& spec) {
+  void create(const AdjointControls& c) {
+    using stan::math::cvodes_check;
     release();
     ++counts_.created;
     if (SUNContext_Create(nullptr, &context_) != 0) throw std::bad_alloc();
@@ -298,35 +388,78 @@ class DirectAdjoint {
     state_backward_.assign((size_t)S_, 0.0);
     quad_.assign((size_t)P_, 0.0);
     f_.assign((size_t)S_, 0.0);
-    atol_forward_ = spec.absolute_tolerance_forward;
-    atol_backward_ = spec.absolute_tolerance_backward;
+    atol_forward_ = c.absolute_tolerance_forward;
+    atol_backward_ = c.absolute_tolerance_backward;
     nv_forward_ = vec(state_forward_);
     nv_backward_ = vec(state_backward_);
     nv_quad_ = vec(quad_);
     nv_atol_forward_ = vec(atol_forward_);
     nv_atol_backward_ = vec(atol_backward_);
     a_forward_ = SUNDenseMatrix(S_, S_, context_);
+    if (!a_forward_) throw std::bad_alloc();
     a_backward_ = SUNDenseMatrix(S_, S_, context_);
+    if (!a_backward_) throw std::bad_alloc();
     ls_forward_ = SUNLinSol_Dense(nv_forward_, a_forward_, context_);
+    if (!ls_forward_) throw std::bad_alloc();
     ls_backward_ = SUNLinSol_Dense(nv_backward_, a_backward_, context_);
-    mem_ = CVodeCreate(spec.solver_forward, context_);
-    if (!mem_ || !a_forward_ || !a_backward_ || !ls_forward_ || !ls_backward_)
-      throw std::bad_alloc();
-    const auto ok = [](int flag) {
-      if (flag < 0) throw std::runtime_error("CVODES setup failed");
-    };
-    ok(CVodeInit(mem_, &cv_rhs, t0_, nv_forward_));
-    ok(CVodeSetUserData(mem_, this));
-    stan::math::cvodes_set_options(mem_, spec.max_num_steps);
-    ok(CVodeSVtolerances(mem_, spec.relative_tolerance_forward,
-                         nv_atol_forward_));
-    ok(CVodeSetLinearSolver(mem_, ls_forward_, a_forward_));
-    ok(CVodeSetJacFn(mem_, &cv_jacobian));
-    ok(CVodeAdjInit(mem_, spec.num_steps_between_checkpoints,
-                    spec.interpolation_polynomial));
-    created_for_ = &spec;
+    if (!ls_backward_) throw std::bad_alloc();
+    mem_ = CVodeCreate(c.solver_forward, context_);
+    if (!mem_)
+      throw std::runtime_error("CVodeCreate failed to allocate memory");
+    CHECK_CVODES_CALL(CVodeInit(mem_, &cv_rhs, t0_, nv_forward_));
+    CHECK_CVODES_CALL(CVodeSetUserData(mem_, this));
+    set_cvodes_options(mem_, c.max_num_steps);
+    CHECK_CVODES_CALL(CVodeSVtolerances(mem_, c.relative_tolerance_forward,
+                                        nv_atol_forward_));
+    CHECK_CVODES_CALL(CVodeSetLinearSolver(mem_, ls_forward_, a_forward_));
+    CHECK_CVODES_CALL(CVodeSetJacFn(mem_, &cv_jacobian));
+    if (checkpoints_)
+      CHECK_CVODES_CALL(CVodeAdjInit(mem_, c.num_steps_between_checkpoints,
+                                     c.interpolation_polynomial));
+    created_with_ = c;
     created_S_ = S_;
     created_P_ = P_;
+  }
+  // The backward problem, as cvodes_integrator_adjoint_vari::chain sets it
+  // up at its first backward integration.
+  void initialize_backward(const AdjointControls& c, double t_init) {
+    check(CVodeCreateB(mem_, c.solver_backward, &index_backward_),
+          "CVodeCreateB(solver_->cvodes_mem_, solver_backward_, "
+          "&index_backward_)");
+    check(CVodeSetUserDataB(mem_, index_backward_, this),
+          "CVodeSetUserDataB(solver_->cvodes_mem_, index_backward_, "
+          "reinterpret_cast<void*>(this))");
+    check(CVodeInitB(mem_, index_backward_, &cv_rhs_adj, t_init, nv_backward_),
+          "CVodeInitB(solver_->cvodes_mem_, index_backward_, "
+          "&cvodes_integrator_adjoint_vari::cv_rhs_adj, t_init, "
+          "solver_->nv_state_backward_)");
+    check(CVodeSVtolerancesB(mem_, index_backward_,
+                             c.relative_tolerance_backward, nv_atol_backward_),
+          "CVodeSVtolerancesB(solver_->cvodes_mem_, index_backward_, "
+          "relative_tolerance_backward_, "
+          "solver_->nv_absolute_tolerance_backward_)");
+    check(CVodeSetMaxNumStepsB(mem_, index_backward_, c.max_num_steps),
+          "CVodeSetMaxNumStepsB(solver_->cvodes_mem_, index_backward_, "
+          "max_num_steps_)");
+    check(
+        CVodeSetLinearSolverB(mem_, index_backward_, ls_backward_, a_backward_),
+        "CVodeSetLinearSolverB(solver_->cvodes_mem_, index_backward_, "
+        "solver_->LS_backward_, solver_->A_backward_)");
+    check(CVodeSetJacFnB(mem_, index_backward_, &cv_jacobian_adj),
+          "CVodeSetJacFnB(solver_->cvodes_mem_, index_backward_, "
+          "&cvodes_integrator_adjoint_vari::cv_jacobian_rhs_adj_states)");
+    check(CVodeQuadInitB(mem_, index_backward_, &cv_quad_rhs_adj, nv_quad_),
+          "CVodeQuadInitB(solver_->cvodes_mem_, index_backward_, "
+          "&cvodes_integrator_adjoint_vari::cv_quad_rhs_adj, "
+          "solver_->nv_quad_)");
+    check(CVodeQuadSStolerancesB(mem_, index_backward_,
+                                 c.relative_tolerance_quadrature,
+                                 c.absolute_tolerance_quadrature),
+          "CVodeQuadSStolerancesB(solver_->cvodes_mem_, index_backward_, "
+          "relative_tolerance_quadrature_, absolute_tolerance_quadrature_)");
+    check(CVodeSetQuadErrConB(mem_, index_backward_, SUNTRUE),
+          "CVodeSetQuadErrConB(solver_->cvodes_mem_, index_backward_, "
+          "SUNTRUE)");
   }
   N_Vector vec(std::vector<double>& data) {
     N_Vector v =
@@ -349,12 +482,12 @@ class DirectAdjoint {
     ls_forward_ = ls_backward_ = nullptr;
     a_forward_ = a_backward_ = nullptr;
     context_ = nullptr;
-    created_for_ = nullptr;
+    created_S_ = created_P_ = -1;
     backward_initialized_ = false;
     valid_ = false;
   }
 
-  // f(t, y) at theta, as run_callback<double>.
+  // f(t, y) at theta, on doubles.
   void rhs(double t, const double* y, double* f) {
     cb_.in[0] = t;
     std::copy(y, y + S_, cb_.in.begin() + 1);
@@ -388,14 +521,10 @@ class DirectAdjoint {
   void jacobian(double t, const double* y, SUNMatrix J) {
     cb_.in[0] = t;
     std::copy(y, y + S_, cb_.in.begin() + 1);
-    cb_.forward(cb_.in.data(), cb_.out.data());
-    for (int64_t r = 0; r < S_; ++r) {
-      std::fill(cb_.seed.begin(), cb_.seed.end(), 0.0);
-      cb_.seed[(size_t)r] = 1.0;
-      cb_.backward(cb_.seed.data(), cb_.grad.data());
+    cb_.jacobian_rows(cb_.out.data(), [&](size_t r, const double* g) {
       for (int64_t c = 0; c < S_; ++c)
-        SM_ELEMENT_D(J, r, c) = 0.0 + cb_.grad[(size_t)(1 + c)];
-    }
+        SM_ELEMENT_D(J, (sunindextype)r, c) = 0.0 + g[1 + c];
+    });
   }
   static int cv_jacobian(realtype t, N_Vector y, N_Vector, SUNMatrix J,
                          void* user, N_Vector, N_Vector, N_Vector) {
@@ -407,8 +536,10 @@ class DirectAdjoint {
                         void* user) {
     return guarded(user, [&](DirectAdjoint& a) {
       const double* b = NV_DATA_S(yB);
-      for (int64_t i = 0; i < a.S_; ++i) a.cb_.seed[(size_t)i] = -b[i];
-      a.sweep(t, NV_DATA_S(y), a.cb_.seed.data());
+      std::vector<double>& seed = a.seed_;
+      seed.resize((size_t)a.S_);
+      for (int64_t i = 0; i < a.S_; ++i) seed[(size_t)i] = -b[i];
+      a.sweep(t, NV_DATA_S(y), seed.data());
       double* out = NV_DATA_S(yBdot);
       for (int64_t i = 0; i < a.S_; ++i)
         out[i] = 0.0 + a.cb_.grad[(size_t)(1 + i)];
@@ -419,8 +550,10 @@ class DirectAdjoint {
                              N_Vector qBdot, void* user) {
     return guarded(user, [&](DirectAdjoint& a) {
       const double* b = NV_DATA_S(yB);
-      for (int64_t i = 0; i < a.S_; ++i) a.cb_.seed[(size_t)i] = -b[i];
-      a.sweep(t, NV_DATA_S(y), a.cb_.seed.data());
+      std::vector<double>& seed = a.seed_;
+      seed.resize((size_t)a.S_);
+      for (int64_t i = 0; i < a.S_; ++i) seed[(size_t)i] = -b[i];
+      a.sweep(t, NV_DATA_S(y), seed.data());
       double* out = NV_DATA_S(qBdot);
       const int64_t n_theta = a.spec_->prog->callback.n_theta;
       for (int64_t s = 0; s < a.P_; ++s)
@@ -439,11 +572,12 @@ class DirectAdjoint {
     });
   }
 
+  const bool checkpoints_;
   const OdeAdjointSpec* spec_ = nullptr;
   CallbackRunner cb_;
   int64_t S_ = 0, N_ = 0, P_ = 0, n_in_ = 0;
   double t0_ = 0;
-  std::vector<double> y0_, ts_, theta_, y_, step_sens_, f_, adjoint_;
+  std::vector<double> y0_, ts_, theta_, y_, step_sens_, f_, adjoint_, seed_;
   std::vector<double> state_forward_, state_backward_, quad_, atol_forward_,
       atol_backward_;
   SUNContext context_ = nullptr;
@@ -453,8 +587,8 @@ class DirectAdjoint {
   SUNMatrix a_forward_ = nullptr, a_backward_ = nullptr;
   SUNLinearSolver ls_forward_ = nullptr, ls_backward_ = nullptr;
   // What the memory was created for (start).
-  const OdeAdjointSpec* created_for_ = nullptr;
-  int64_t created_S_ = 0, created_P_ = 0;
+  AdjointControls created_with_;
+  int64_t created_S_ = -1, created_P_ = -1;
   int index_backward_ = 0;
   bool backward_initialized_ = false;
   bool valid_ = false;
@@ -463,79 +597,50 @@ class DirectAdjoint {
 };
 
 struct OdeAdjointState : KernelState {
-  DirectAdjoint direct;
-  CallbackRunner fallback_runner;
+  // The gradient's solves, with checkpoints, and the value-only ones.
+  DirectAdjoint direct{true};
+  DirectAdjoint values{false};
+  void discard_pending() noexcept override { direct.discard_pending(); }
 };
 
 KernelState* make_ode_adjoint_state(const KernelShape&) {
   return new OdeAdjointState();
 }
 
-template <typename T_y0, typename T_t0, typename T_ts, typename T_theta>
-auto solve(const OdeAdjointSpec& spec, CallbackRunner* runner, const T_y0& y0,
-           const T_t0& t0, const std::vector<T_ts>& ts,
-           const std::vector<T_theta>& theta, const double* controls) {
-  const Eigen::Index S = y0.size();
-  Eigen::Map<const Eigen::VectorXd> atol_forward(
-      controls ? controls + 1 : spec.absolute_tolerance_forward.data(),
-      controls ? S : (Eigen::Index)spec.absolute_tolerance_forward.size());
-  Eigen::Map<const Eigen::VectorXd> atol_backward(
-      controls ? controls + S + 2 : spec.absolute_tolerance_backward.data(),
-      controls ? S : (Eigen::Index)spec.absolute_tolerance_backward.size());
-  return stan::math::ode_adjoint_tol_ctl(
-      AdjointRhs{&spec, runner}, y0, t0, ts,
-      controls ? controls[0] : spec.relative_tolerance_forward, atol_forward,
-      controls ? controls[S + 1] : spec.relative_tolerance_backward,
-      atol_backward,
-      controls ? controls[2 * S + 2] : spec.relative_tolerance_quadrature,
-      controls ? controls[2 * S + 3] : spec.absolute_tolerance_quadrature,
-      controls ? static_cast<long>(controls[2 * S + 4]) : spec.max_num_steps,
-      controls ? static_cast<long>(controls[2 * S + 5])
-               : spec.num_steps_between_checkpoints,
-      controls ? static_cast<int>(controls[2 * S + 6])
-               : spec.interpolation_polynomial,
-      controls ? static_cast<int>(controls[2 * S + 7]) : spec.solver_forward,
-      controls ? static_cast<int>(controls[2 * S + 8]) : spec.solver_backward,
-      nullptr, theta, spec.x_r, spec.x_i);
+// The solve's controls: the call's runtime controls (input 4), else the
+// spec's.
+AdjointControls adjoint_controls(const KernelCtx& ctx,
+                                 const OdeAdjointSpec& spec) {
+  const int64_t S = ctx.in[0].len;
+  if (ctx.n_in != 5) return AdjointControls::of(spec);
+  if (ctx.in[4].len != 2 * S + 9)
+    throw std::invalid_argument("adjoint ODE control count mismatch");
+  return AdjointControls::of(ctx.in[4].data, S);
 }
 
 void ode_adjoint_fwd(KernelCtx& ctx) {
   const OdeAdjointSpec& spec = *static_cast<const OdeAdjointSpec*>(ctx.udata);
   const int64_t S = ctx.in[0].len;
-  Eigen::Map<const Eigen::VectorXd> y0(ctx.in[0].data, S);
-  const double t0 = ctx.in[1].data[0];
-  std::vector<double> ts(ctx.in[2].data, ctx.in[2].data + ctx.in[2].len);
-  std::vector<double> theta(ctx.in[3].data, ctx.in[3].data + ctx.in[3].len);
-  if (ctx.n_in == 5 &&
-      (ctx.in[4].len != 2 * S + 9 || solver_activity(ctx).any()))
+  const bool active = solver_activity(ctx).any();
+  if (ctx.n_in == 5 && active)
     throw std::invalid_argument(
         "runtime adjoint ODE controls require a value-only solve");
-  if (ctx.n_in != 5 && ctx.state && solver_activity(ctx).any()) {
-    DirectAdjoint& direct = static_cast<OdeAdjointState*>(ctx.state)->direct;
-    if (direct.forward(spec, ctx.in[0].data, S, t0, ts.data(),
-                       (int64_t)ts.size(), theta.data(),
-                       (int64_t)theta.size())) {
-      if ((int64_t)ts.size() * S != ctx.out.len)
-        throw std::runtime_error(
-            "ode_adjoint_tol_ctl: result shape disagrees with output times");
-      std::copy(direct.solution(), direct.solution() + ctx.out.len,
-                ctx.out.data);
-      return;
-    }
-  }
-  CallbackRunner local_runner;
-  CallbackRunner& runner =
-      ctx.state ? static_cast<OdeAdjointState*>(ctx.state)->fallback_runner
-                : local_runner;
-  if (spec.prog) runner.bind(spec.prog);
-  const auto solution = solve(spec, &runner, y0, t0, ts, theta,
-                              ctx.n_in == 5 ? ctx.in[4].data : nullptr);
-  if ((int64_t)solution.size() * S != ctx.out.len)
+  const AdjointControls controls = adjoint_controls(ctx, spec);
+  // A gradient's forward solve keeps checkpoints, as Stan Math's does with
+  // var inputs; a value-only one is Stan Math's all-double solve.
+  const bool gradient = active && !values_only(ctx);
+  auto* state = static_cast<OdeAdjointState*>(ctx.state);
+  std::unique_ptr<DirectAdjoint> local;
+  if (!state) local = std::make_unique<DirectAdjoint>(gradient);
+  DirectAdjoint& solver =
+      state ? (gradient ? state->direct : state->values) : *local;
+  const int64_t N = ctx.in[2].len;
+  solver.forward(spec, controls, ctx.in[0].data, S, ctx.in[1].data[0],
+                 ctx.in[2].data, N, ctx.in[3].data, ctx.in[3].len);
+  if (N * S != ctx.out.len)
     throw std::runtime_error(
         "ode_adjoint_tol_ctl: result shape disagrees with output times");
-  for (size_t n = 0; n < solution.size(); ++n)
-    for (int64_t i = 0; i < S; ++i)
-      ctx.out.data[(int64_t)n * S + i] = solution[n][i];
+  std::copy(solver.solution(), solver.solution() + ctx.out.len, ctx.out.data);
 }
 
 void ode_adjoint_bwd(KernelCtx& ctx) {
@@ -545,66 +650,32 @@ void ode_adjoint_bwd(KernelCtx& ctx) {
   const int64_t S = ctx.in[0].len;
   const int64_t N = ctx.in[2].len;
   const int64_t P = ctx.in[3].len;
-
-  if (ctx.state) {
-    DirectAdjoint& direct = static_cast<OdeAdjointState*>(ctx.state)->direct;
-    const double* y0v = ctx.in[0].data;
-    const double t0v = ctx.in[1].data[0];
-    const double* tsv = ctx.in[2].data;
-    const double* thv = ctx.in[3].data;
-    if (direct.holds(y0v, S, t0v, tsv, N, thv, P) ||
-        direct.forward(spec, y0v, S, t0v, tsv, N, thv, P)) {
-      std::vector<double>& a = direct.adjoint_buffer(S + 1 + N + P);
-      if (direct.backward(ctx.out_adj_vec.data, a.data(), a.data() + S,
-                          a.data() + S + 1, a.data() + S + 1 + N)) {
-        if (active.is_active(0) && ctx.in_adj[0].data)
-          for (int64_t i = 0; i < S; ++i) ctx.in_adj[0].data[i] += a[(size_t)i];
-        if (active.is_active(1) && ctx.in_adj[1].data)
-          ctx.in_adj[1].data[0] += a[(size_t)S];
-        if (active.is_active(2) && ctx.in_adj[2].data)
-          for (int64_t i = 0; i < N; ++i)
-            ctx.in_adj[2].data[i] += a[(size_t)(S + 1 + i)];
-        if (active.is_active(3) && ctx.in_adj[3].data)
-          for (int64_t i = 0; i < P; ++i)
-            ctx.in_adj[3].data[i] += a[(size_t)(S + 1 + N + i)];
-        return;
-      }
-    }
-  }
-
-  CallbackRunner local_runner;
-  CallbackRunner& runner =
-      ctx.state ? static_cast<OdeAdjointState*>(ctx.state)->fallback_runner
-                : local_runner;
-  if (spec.prog) runner.bind(spec.prog);
-  stan::math::nested_rev_autodiff nested;
-  Eigen::Matrix<var, Eigen::Dynamic, 1> y0(S);
-  for (int64_t i = 0; i < S; ++i) y0(i) = ctx.in[0].data[i];
-  var t0 = ctx.in[1].data[0];
-  std::vector<var> ts;
-  ts.reserve((size_t)N);
-  for (int64_t i = 0; i < N; ++i) ts.emplace_back(ctx.in[2].data[i]);
-  std::vector<var> theta;
-  theta.reserve((size_t)P);
-  for (int64_t i = 0; i < P; ++i) theta.emplace_back(ctx.in[3].data[i]);
-
-  const auto solution = solve(spec, &runner, y0, t0, ts, theta, nullptr);
-  var weighted = 0.0;
-  for (int64_t n = 0; n < N; ++n)
-    for (int64_t i = 0; i < S; ++i)
-      weighted += ctx.out_adj_vec.data[n * S + i] * solution[(size_t)n][i];
-  weighted.grad();
-
+  const AdjointControls controls = adjoint_controls(ctx, spec);
+  auto* state = static_cast<OdeAdjointState*>(ctx.state);
+  std::unique_ptr<DirectAdjoint> local;
+  if (!state) local = std::make_unique<DirectAdjoint>(true);
+  DirectAdjoint& direct = state ? state->direct : *local;
+  const double* y0v = ctx.in[0].data;
+  const double t0v = ctx.in[1].data[0];
+  const double* tsv = ctx.in[2].data;
+  const double* thv = ctx.in[3].data;
+  // The forward solve of these inputs, unless the state still holds it
+  // (another call of the site may have run since).
+  if (!direct.holds(controls, y0v, S, t0v, tsv, N, thv, P))
+    direct.forward(spec, controls, y0v, S, t0v, tsv, N, thv, P);
+  std::vector<double>& a = direct.adjoint_buffer(S + 1 + N + P);
+  direct.backward(controls, ctx.out_adj_vec.data, a.data(), a.data() + S,
+                  a.data() + S + 1, a.data() + S + 1 + N);
   if (active.is_active(0) && ctx.in_adj[0].data)
-    for (int64_t i = 0; i < S; ++i) ctx.in_adj[0].data[i] += y0(i).adj();
+    for (int64_t i = 0; i < S; ++i) ctx.in_adj[0].data[i] += a[(size_t)i];
   if (active.is_active(1) && ctx.in_adj[1].data)
-    ctx.in_adj[1].data[0] += t0.adj();
+    ctx.in_adj[1].data[0] += a[(size_t)S];
   if (active.is_active(2) && ctx.in_adj[2].data)
     for (int64_t i = 0; i < N; ++i)
-      ctx.in_adj[2].data[i] += ts[(size_t)i].adj();
+      ctx.in_adj[2].data[i] += a[(size_t)(S + 1 + i)];
   if (active.is_active(3) && ctx.in_adj[3].data)
     for (int64_t i = 0; i < P; ++i)
-      ctx.in_adj[3].data[i] += theta[(size_t)i].adj();
+      ctx.in_adj[3].data[i] += a[(size_t)(S + 1 + N + i)];
 }
 
 }  // namespace

@@ -2538,6 +2538,57 @@ let model_only_annotation_tests () =
            | Error _ -> failwith "the @grad model did not compile model-only")))
     ["f_vg"; "class"]
 
+let compiler_internal_eval_order_test () =
+  let loc = Location_span.empty in
+  let mk_e pattern type_ adlevel : Expr.Typed.t =
+    {pattern; meta= Expr.Typed.Meta.create ~type_ ~adlevel ~loc ()} in
+  let bump_call =
+    mk_e
+      (FunApp (UserDefined ("bump_lp", FnTarget), [mk_e (Var "x") UReal AutoDiffable]))
+      UReal AutoDiffable in
+  let pair_call =
+    mk_e
+      (FunApp (UserDefined ("make_pair", FnPlain), [mk_e (Var "x") UReal AutoDiffable]))
+      (UTuple [UReal; UReal]) (TupleAD [AutoDiffable; AutoDiffable]) in
+  let proj = mk_e (TupleProjection (pair_call, 1)) UReal AutoDiffable in
+  let nr_stmt : Stmt.Located.t =
+    { pattern= NRFunApp (CompilerInternal FnValidateSize, [bump_call; proj])
+    ; meta= loc } in
+  let mir : Program.Typed.t =
+    { Program.functions_block= []
+    ; input_vars= []
+    ; prepare_data= []
+    ; log_prob= [nr_stmt]
+    ; generate_quantities= []
+    ; transform_inits= []
+    ; output_vars= []
+    ; prog_name= "ci_eval_order"
+    ; prog_path= ""
+    ; reverse_mode_log_prob= []
+    ; unconstrain_array= [] } in
+  let split = Stanli_tuples.scalarize mir in
+  let calls = ref [] in
+  let rec visit_expr (e : Expr.Typed.t) =
+    Expr.Pattern.fold (fun () child -> visit_expr child) () e.pattern;
+    match e.pattern with
+    | FunApp (UserDefined (name, _), _) -> calls := name :: !calls
+    | _ -> () in
+  let rec visit_stmt (s : Stmt.Located.t) =
+    match s.pattern with
+    | NRFunApp (_, args) -> List.iter visit_expr args
+    | _ ->
+        Stmt.Pattern.fold
+          (fun () e -> visit_expr e)
+          (fun () child -> visit_stmt child)
+          () s.pattern in
+  List.iter visit_stmt split.log_prob;
+  match List.rev !calls with
+  | ["bump_lp"; "make_pair"] -> ()
+  | seen ->
+      failwith
+        ("CompilerInternal eval order drifted; expected [bump_lp; make_pair], got ["
+        ^ String.concat "; " seen ^ "]")
+
 let () =
   vjp_tests ();
   pass_override_tests ();
@@ -2547,6 +2598,7 @@ let () =
   split_overload_test ();
   tuple_phase_a_tests ();
   tuple_correctness_tests ();
+  compiler_internal_eval_order_test ();
   streaming_encoder_edge_tests ();
   tuple_leaf_scope_tests ();
   repeat_compile_test ();

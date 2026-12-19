@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from common import pinned_stanc, v  # noqa: E402
+from common import pinned_compiler, v  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -41,7 +41,7 @@ def main():
     # Each worker would fail the same check and write an error JSON that a
     # rerun then skips, so check the compiler before launching any worker.
     try:
-        pinned_stanc()
+        pinned_compiler()
     except RuntimeError as e:
         sys.exit("survey.py: %s" % e)
     refs, _ = v.replay_refs(v.native_platform(), "clang")

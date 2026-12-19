@@ -1,27 +1,24 @@
 // Shared by the matrix kernel pieces (matrix_fns.cpp, matrix_product.cpp,
 // matrix_factor.cpp, matrix_spectral.cpp, matrix_gp.cpp, matrix_mvn.cpp,
-// matrix_ordered.cpp, matrix_wiener.cpp and matrix_tail_cdf.cpp): the Eigen
-// aliases, the var-tape binding and scatter helpers of the tail densities, and
-// the per-piece registration entry points. The kernels were one translation
-// unit; they are split so that no piece needs more than about 3 GB to compile
-// under GCC -g -O2. Everything here except the registration entry points has
-// internal linkage.
+// matrix_ordered.cpp, matrix_wiener.cpp and matrix_tail_cdf.cpp): pure-double
+// Eigen aliases, recorded-tail pullback helpers, and the per-piece
+// registration entry points. The kernels were one translation unit; they are
+// split so that no piece needs more than about 3 GB to compile under GCC
+// -g -O2. Everything here except the registration entry points has internal
+// linkage.
 #ifndef STANLI_KERNELS_MATRIX_FNS_IMPL_HPP
 #define STANLI_KERNELS_MATRIX_FNS_IMPL_HPP
 
-#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/density_registry.hpp>
-#include <stanli/recorder.hpp>
-#include <stanli/legacy.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
+#include <stanli/recorder.hpp>
 #include <stanli/sparse_data_product.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/stdlib_mir.hpp>
 
 #include <stan/math/prim/fun/Eigen.hpp>
-#include <stan/math/rev/core.hpp>
-#include <stan/math/rev/meta.hpp>
 #include <stanli/adjoint_rules.hpp>
 
 #include <algorithm>
@@ -29,7 +26,6 @@
 #include <limits>
 #include <type_traits>
 #include <utility>
-#include <variant>
 #include <vector>
 
 namespace stanli {
@@ -50,82 +46,8 @@ using VecD = Eigen::VectorXd;
 using MapM = Eigen::Map<MatD>;
 using CMapM = Eigen::Map<const MatD>;
 using CMapV = Eigen::Map<const VecD>;
-using VarV = Eigen::Matrix<stan::math::var, -1, 1>;
-using VarM = Eigen::Matrix<stan::math::var, -1, -1>;
 
-// Bind a slot as a var matrix or vector, and scatter the adjoints back
-// afterwards. Shared by the multivariate densities below and by the tail
-// densities further down.
-[[maybe_unused]] VarM tail_m(const KernelCtx& ctx, int k, int64_t rows,
-                             int64_t cols) {
-  assert(rows >= 0 && cols >= 0 && ctx.in[k].len >= rows * cols);
-  VarM M(rows, cols);
-  for (int64_t j = 0; j < cols; ++j)
-    for (int64_t i = 0; i < rows; ++i) M(i, j) = ctx.in[k].data[j * rows + i];
-  return M;
-}
-[[maybe_unused]] VarV tail_v(const KernelCtx& ctx, int k, int64_t n) {
-  assert(n >= 0 && ctx.in[k].len >= n);
-  VarV v(n);
-  for (int64_t i = 0; i < n; ++i) v(i) = ctx.in[k].data[i];
-  return v;
-}
-// A length-1 slot enters stan-math as a scalar rather than a
-// one-element vector: the sequence views broadcast a scalar but require
-// vectors to match sizes. Getting it wrong is not a size error -- it is
-// every observation evaluated with element 0's parameters, which is what
-// the sweep caught in the old scalar-only wiener tail.
-using TailArg = std::variant<stan::math::var, VarV>;
-[[maybe_unused]] TailArg tail_arg(const KernelCtx& ctx, int k) {
-  if (ctx.in[k].len == 1) return stan::math::var(ctx.in[k].data[0]);
-  return tail_v(ctx, k, ctx.in[k].len);
-}
-[[maybe_unused]] void tail_scatter(KernelCtx& ctx, int k, const VarM& M) {
-  if (!ctx.in_adj[k].data) return;
-  const int64_t rows = M.rows(), cols = M.cols();
-  for (int64_t j = 0; j < cols; ++j)
-    for (int64_t i = 0; i < rows; ++i)
-      ctx.in_adj[k].data[j * rows + i] += M(i, j).adj();
-}
-[[maybe_unused]] void tail_scatter(KernelCtx& ctx, int k, const VarV& v) {
-  if (!ctx.in_adj[k].data) return;
-  for (int64_t i = 0; i < v.size(); ++i) ctx.in_adj[k].data[i] += v(i).adj();
-}
-[[maybe_unused]] void tail_scatter(KernelCtx& ctx, int k,
-                                   const stan::math::var& x) {
-  if (ctx.in_adj[k].data) ctx.in_adj[k].data[0] += x.adj();
-}
-
-[[maybe_unused]] double* tail_stash(double* s, const VarM& M) {
-  for (int64_t i = 0; i < M.size(); ++i) *s++ = M.data()[i].adj();
-  return s;
-}
-[[maybe_unused]] double* tail_stash(double* s, const VarV& v) {
-  for (int64_t i = 0; i < v.size(); ++i) *s++ = v(i).adj();
-  return s;
-}
-[[maybe_unused]] double* tail_stash(double* s, const stan::math::var& x) {
-  *s++ = x.adj();
-  return s;
-}
-
-// A compact density split across the sweeps: one tape per gradient, gradded
-// in the forward with a seed of 1 and scaled by out_adj in the backward.
-// Scratch holds one partial per element of each argument, in slot order;
-// each argument must cover its slot exactly, as tail_scatter assumes.
-template <typename... Args>
-[[gnu::always_inline]] inline double tail_density_fwd(
-    KernelCtx& ctx, const stan::math::var& density, const Args&... args) {
-  const double value = density.val();
-  if (!values_only(ctx)) {
-    stan::math::grad(density.vi_);
-    double* s = ctx.scratch;
-    ((s = tail_stash(s, args)), ...);
-  }
-  return value;
-}
-
-// Mirror of tail_density_fwd's layout: one partial per element of the first
+// Mirror of recorded_tail_sink's layout: one partial per element of the first
 // NArgs inputs, in slot order.
 template <int NArgs>
 void tail_density_bwd(KernelCtx& ctx) {

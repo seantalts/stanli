@@ -260,32 +260,17 @@ and only `hp_eval.py` scores the full `A`.
 
 ## Where the MIR comes from
 
-`common.py` compiles each model with `deps/stanc3/stanc`, which
-`tools/dev_setup.sh` builds from `STANC3_SRC_SHA` in `deps/pins.env`, the
-same stanc3 that stanli embeds. Before the first compile it checks that
-`deps/stanc3/stanc.src`, the record of that build, names this revision, and
-it stops with the command that rebuilds the compiler when it does not.
-Other tools read stanli's portable MIR (`STANLI6:`). The reference reads
-stanc3's own S-expression MIR instead, so that it does not depend on
-`compiler/ocaml/portable_mir.ml`, and a bug there shows up as a difference
-from the reference.
+`common.py` compiles each model with `stanli-compile --passes none`, which
+emits stanli's versioned Portable MIR (`STANLI6:`, specified in
+`compiler/portable_ir/SCHEMA.md` and `compiler/portable_ir/wire_spec.json`).
+Before the first compile it checks the provenance stamp beside
+`stanli-compile` against `STANC3_SRC_SHA` in `deps/pins.env`, and stops with
+the command that rebuilds the compiler when it does not match.
 
-The S-expression format has no schema of its own. It is the printed form of
-stanc3's MIR types (`Program.t`, `Stmt.Fixed`, `Expr.Fixed`) at the pinned
-revision. `sexp.py` parses it into nested lists, and `mpinterp.py` reads:
-
-- the program fields `functions_block` (each with `fdname`, `fdargs` and
-  `fdbody`), `prepare_data`, `log_prob` and `generate_quantities`;
-- statements and expressions as `((pattern P) (meta M))`, where an
-  expression's meta holds its type and its autodiff level (`pat`, `meta`,
-  `ty_of` and `ad_of` in `mpinterp.py`);
-- the fields of the statement patterns, such as `decl_id`, `decl_type`
-  and `initialize` of `Decl`, `loopvar`, `lower`, `upper` and `body` of
-  `For`, `constrain` and `dims` of `FnReadParam`, and `var` of
-  `FnWriteParam`.
-
-A pin bump can change any of these. `tests/test_hp_reference.py` and
-`tests/test_hp_oracle.py` compile small models through them to catch that.
+`portable_mir.py` decodes `STANLI5:`/`STANLI6:` envelopes directly using
+`compiler/portable_ir/wire_spec.json` into typed Python dataclasses consumed by
+`mpinterp.py` and `census.py`. `tests/test_hp_reference.py` and
+`tests/test_hp_oracle.py` compile small models through this path end to end.
 
 ## Other files
 

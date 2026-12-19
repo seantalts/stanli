@@ -1,46 +1,60 @@
-// Two-argument scalar math through stan-math's own var overloads, from
-// STANLI_SCALAR_BINARY_LIST (optable.hpp). One nested tape per backward
-// call; the forward is the prim double call, which is the identical
-// computation the var overload's value constructor runs. fmax and fmin are
-// the exception on the backward side: they return one of their operands,
-// so their backward routes the adjoint directly (extremum_bwd below).
+// Two-argument scalar math, from STANLI_SCALAR_BINARY_LIST (optable.hpp).
+// The forward is the prim double call. The backward is Stan Math's own
+// reverse rule for each function, transcribed onto doubles: each rule below
+// repeats the arithmetic of the matching var overload's chain() (or
+// callback), so the gradient agrees with CmdStan's to the last bit.
 //
-// Elementwise with scalar broadcast, like the arithmetic binaries in
-// eltwise_expr.cpp. Lanes are created ascending, so the reverse sweep
-// fires their callbacks descending -- the order the per-element varis of
-// stan-math's apply_scalar_binary fire in CmdStan's generated C++, which
-// is what makes a broadcast scalar's adjoint accumulate in the same
-// order there and here.
+// The kernels also keep the shape of the var tape that they replace:
+//  - each lane's output seed starts from a fresh adjoint, so the rule sees
+//    0.0 + seed (a -0.0 seed becomes +0.0);
+//  - each operand collects its partials in its own accumulator, which
+//    starts at +0.0, and adds it to the input adjoint slot once at the end,
+//    all of a's before any of b's (the two slots can be the same);
+//  - lanes run in descending order, the order in which the reverse sweep
+//    fired the per-element varis of stan-math's apply_scalar_binary, so a
+//    broadcast operand sums its lanes in the same order as CmdStan does;
+//  - a rule that assigns NaN to an adjoint (fdim, fmod, gamma_p, ...)
+//    assigns it to the accumulator, not adds it;
+//  - each lane first computes its value, as the var constructor did, so a
+//    domain error surfaces before any adjoint changes.
+//
+// A data argument binds as double, not as a promoted var: stan-math's
+// mixed overloads are what CmdStan's generated code calls when one side is
+// data, and several of them use different arithmetic. Whether a side is
+// data comes from the adjoint slot: no in_adj means nothing upstream ever
+// propagates to it. Each rule therefore takes the activity of both sides as
+// template arguments and follows the vv, vd or dv overload.
 #include <stanli/adjoint_rules.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/builtin_registry.hpp>
 #include <stanli/optable.hpp>
 
 #include <stan/math/prim/fun/Eigen.hpp>
-#include <stan/math/prim/fun/abs.hpp>
-#include <stan/math/prim/fun/as_value_array_or_scalar.hpp>
 #include <stan/math/prim/fun/atan2.hpp>
 #include <stan/math/prim/fun/bessel_first_kind.hpp>
 #include <stan/math/prim/fun/bessel_second_kind.hpp>
 #include <stan/math/prim/fun/beta.hpp>
 #include <stan/math/prim/fun/binary_log_loss.hpp>
 #include <stan/math/prim/fun/binomial_coefficient_log.hpp>
-#include <stan/math/prim/fun/ceil.hpp>
 #include <stan/math/prim/fun/constants.hpp>
-#include <stan/math/prim/fun/divide.hpp>
+#include <stan/math/prim/fun/digamma.hpp>
+#include <stan/math/prim/fun/erf.hpp>
 #include <stan/math/prim/fun/exp.hpp>
-#include <stan/math/prim/fun/fabs.hpp>
+#include <stan/math/prim/fun/expm1.hpp>
 #include <stan/math/prim/fun/falling_factorial.hpp>
 #include <stan/math/prim/fun/fdim.hpp>
-#include <stan/math/prim/fun/floor.hpp>
 #include <stan/math/prim/fun/fmax.hpp>
 #include <stan/math/prim/fun/fmin.hpp>
 #include <stan/math/prim/fun/fmod.hpp>
 #include <stan/math/prim/fun/gamma_p.hpp>
 #include <stan/math/prim/fun/gamma_q.hpp>
+#include <stan/math/prim/fun/grad_reg_inc_gamma.hpp>
+#include <stan/math/prim/fun/grad_reg_lower_inc_gamma.hpp>
 #include <stan/math/prim/fun/hypergeometric_1F0.hpp>
 #include <stan/math/prim/fun/hypot.hpp>
 #include <stan/math/prim/fun/inv.hpp>
+#include <stan/math/prim/fun/inv_logit.hpp>
+#include <stan/math/prim/fun/is_any_nan.hpp>
 #include <stan/math/prim/fun/is_inf.hpp>
 #include <stan/math/prim/fun/lbeta.hpp>
 #include <stan/math/prim/fun/ldexp.hpp>
@@ -48,81 +62,30 @@
 #include <stan/math/prim/fun/lmgamma.hpp>
 #include <stan/math/prim/fun/lmultiply.hpp>
 #include <stan/math/prim/fun/log.hpp>
+#include <stan/math/prim/fun/log1m.hpp>
 #include <stan/math/prim/fun/log1p.hpp>
 #include <stan/math/prim/fun/log1p_exp.hpp>
 #include <stan/math/prim/fun/log_falling_factorial.hpp>
 #include <stan/math/prim/fun/log_inv_logit_diff.hpp>
+#include <stan/math/prim/fun/log_modified_bessel_first_kind.hpp>
 #include <stan/math/prim/fun/log_rising_factorial.hpp>
 #include <stan/math/prim/fun/log_sum_exp.hpp>
 #include <stan/math/prim/fun/modified_bessel_first_kind.hpp>
 #include <stan/math/prim/fun/modified_bessel_second_kind.hpp>
 #include <stan/math/prim/fun/multiply_log.hpp>
 #include <stan/math/prim/fun/owens_t.hpp>
-#include <stan/math/prim/fun/pow.hpp>
 #include <stan/math/prim/fun/rising_factorial.hpp>
-#include <stan/math/prim/fun/sin.hpp>
-#include <stan/math/prim/fun/sqrt.hpp>
 #include <stan/math/prim/fun/square.hpp>
+#include <stan/math/prim/fun/tgamma.hpp>
 #include <stan/math/prim/fun/to_int.hpp>
-#include <stan/math/prim/fun/value_of_rec.hpp>
-#include <stan/math/prim/functor/partials_propagator.hpp>
-#include <stan/math/rev/core.hpp>
-#include <stan/math/rev/fun/abs.hpp>
-#include <stan/math/rev/fun/atan2.hpp>
-#include <stan/math/rev/fun/bessel_first_kind.hpp>
-#include <stan/math/rev/fun/bessel_second_kind.hpp>
-#include <stan/math/rev/fun/beta.hpp>
-#include <stan/math/rev/fun/binary_log_loss.hpp>
-#include <stan/math/rev/fun/ceil.hpp>
-#include <stan/math/rev/fun/divide.hpp>
-#include <stan/math/rev/fun/exp.hpp>
-#include <stan/math/rev/fun/fabs.hpp>
-#include <stan/math/rev/fun/falling_factorial.hpp>
-#include <stan/math/rev/fun/fdim.hpp>
-#include <stan/math/rev/fun/floor.hpp>
-#include <stan/math/rev/fun/fmax.hpp>
-#include <stan/math/rev/fun/fmin.hpp>
-#include <stan/math/rev/fun/fmod.hpp>
-#include <stan/math/rev/fun/gamma_p.hpp>
-#include <stan/math/rev/fun/gamma_q.hpp>
-#include <stan/math/rev/fun/hypergeometric_1F0.hpp>
-#include <stan/math/rev/fun/hypot.hpp>
-#include <stan/math/rev/fun/inv.hpp>
-#include <stan/math/rev/fun/is_inf.hpp>
-#include <stan/math/rev/fun/lbeta.hpp>
-#include <stan/math/rev/fun/ldexp.hpp>
-#include <stan/math/rev/fun/lgamma.hpp>
-#include <stan/math/rev/fun/lmgamma.hpp>
-#include <stan/math/rev/fun/lmultiply.hpp>
-#include <stan/math/rev/fun/log.hpp>
-#include <stan/math/rev/fun/log1p.hpp>
-#include <stan/math/rev/fun/log1p_exp.hpp>
-#include <stan/math/rev/fun/log_falling_factorial.hpp>
-#include <stan/math/rev/fun/log_inv_logit_diff.hpp>
-#include <stan/math/rev/fun/log_rising_factorial.hpp>
-#include <stan/math/rev/fun/log_sum_exp.hpp>
-#include <stan/math/rev/fun/modified_bessel_first_kind.hpp>
-#include <stan/math/rev/fun/modified_bessel_second_kind.hpp>
-#include <stan/math/rev/fun/multiply_log.hpp>
-#include <stan/math/rev/fun/owens_t.hpp>
-#include <stan/math/rev/fun/pow.hpp>
-#include <stan/math/rev/fun/rising_factorial.hpp>
-#include <stan/math/rev/fun/sin.hpp>
-#include <stan/math/rev/fun/sqrt.hpp>
-#include <stan/math/rev/fun/square.hpp>
-#include <stan/math/rev/fun/value_of_rec.hpp>
-#include <stan/math/rev/functor/partials_propagator.hpp>
-#include <stan/math/rev/meta.hpp>
+#include <boost/math/special_functions/gamma.hpp>
+#include <boost/math/tools/rational.hpp>
 
 #include <cmath>
-#include <type_traits>
 #include <vector>
 
 namespace stanli {
 namespace {
-
-using stan::math::var;
-using VecVar = std::vector<var>;
 
 template <typename F>
 void binary_fwd(KernelCtx& ctx, F&& f) {
@@ -131,76 +94,639 @@ void binary_fwd(KernelCtx& ctx, F&& f) {
     ctx.out.data[i] = f(ctx.in[0].data[s0 ? 0 : i], ctx.in[1].data[s1 ? 0 : i]);
 }
 
-// A data argument binds as double, not a promoted var: stan-math's mixed
-// overloads are what CmdStan's generated code calls when one side is
-// data, and for the selection functions the distinction is observable --
-// fmax's var,double overload gives ties to the var, its var,var overload
-// gives them to b. Whether a side is data comes from the adjoint slot:
-// no in_adj means nothing upstream ever propagates to it.
-template <bool A0, bool A1, typename F>
-void binary_bwd_typed(KernelCtx& ctx, F&& f) {
-  using T0 = std::conditional_t<A0, var, double>;
-  using T1 = std::conditional_t<A1, var, double>;
+// Scratch for one backward call: the lane values, then one accumulator per
+// element of each operand. A scalar call stays on the stack.
+class LaneScratch {
+ public:
+  explicit LaneScratch(size_t n) {
+    if (n > kInline) {
+      heap_.assign(n, 0.0);
+      p_ = heap_.data();
+    } else {
+      for (size_t i = 0; i < n; ++i) inline_[i] = 0.0;
+      p_ = inline_;
+    }
+  }
+  double* data() { return p_; }
+
+ private:
+  static constexpr size_t kInline = 3;
+  double inline_[kInline];
+  std::vector<double> heap_;
+  double* p_;
+};
+
+// ---------------------------------------------------------------------------
+// Rules for STANLI_SCALAR_BINARY_LIST. value() is what the var overload's
+// constructor computes (and may throw); chain<A0, A1>() is its reverse
+// rule with g the lane's output adjoint and la, lb the accumulators.
+
+struct Atan2Rule {
+  static double value(double a, double b) { return std::atan2(a, b); }
+  template <bool A0, bool A1>
+  static void chain(double a, double b, double, double g, double& la,
+                    double& lb) {
+    const double a_sq_plus_b_sq = (a * a) + (b * b);
+    if constexpr (A0) la += g * b / a_sq_plus_b_sq;
+    if constexpr (A1) lb += -g * a / a_sq_plus_b_sq;
+  }
+};
+
+struct BetaRule {
+  static double value(double a, double b) { return stan::math::beta(a, b); }
+  template <bool A0, bool A1>
+  static void chain(double a, double b, double val, double g, double& la,
+                    double& lb) {
+    using stan::math::digamma;
+    if constexpr (A0 && A1) {
+      const double digamma_ab = digamma(a + b);
+      const double digamma_a = digamma(a) - digamma_ab;
+      const double digamma_b = digamma(b) - digamma_ab;
+      const double adj_val = g * val;
+      la += adj_val * digamma_a;
+      lb += adj_val * digamma_b;
+    } else if constexpr (A0) {
+      const double digamma_ab = digamma(a) - digamma(a + b);
+      la += g * digamma_ab * val;
+    } else {
+      const double digamma_ab = (digamma(b) - digamma(a + b)) * val;
+      lb += g * digamma_ab;
+    }
+  }
+};
+
+struct FdimRule {
+  static double value(double a, double b) { return a <= b ? 0.0 : a - b; }
+  template <bool A0, bool A1>
+  static void chain(double a, double b, double, double g, double& la,
+                    double& lb) {
+    // At or below the threshold the var overload returns a constant.
+    if (a <= b) return;
+    if (stan::math::is_any_nan(a, b)) {
+      if constexpr (A0) la = stan::math::NOT_A_NUMBER;
+      if constexpr (A1) lb = stan::math::NOT_A_NUMBER;
+      return;
+    }
+    if constexpr (A0) la += g;
+    if constexpr (A1) lb -= g;
+  }
+};
+
+struct FmodRule {
+  static double value(double a, double b) { return std::fmod(a, b); }
+  template <bool A0, bool A1>
+  static void chain(double a, double b, double, double g, double& la,
+                    double& lb) {
+    if (stan::math::is_any_nan(a, b)) {
+      if constexpr (A0) la = stan::math::NOT_A_NUMBER;
+      if constexpr (A1) lb = stan::math::NOT_A_NUMBER;
+      return;
+    }
+    if constexpr (A0 && A1) {
+      la += g;
+      lb -= g * std::trunc(a / b);
+    } else if constexpr (A0) {
+      la += g;
+    } else {
+      // The dv overload truncates the quotient to an int.
+      int d = static_cast<int>(std::trunc(a / b));
+      lb -= g * d;
+    }
+  }
+};
+
+struct GammaPRule {
+  static double value(double a, double b) { return stan::math::gamma_p(a, b); }
+  template <bool A0, bool A1>
+  static void chain(double a, double b, double, double g, double& la,
+                    double& lb) {
+    if (stan::math::is_inf(a) || stan::math::is_inf(b)) {
+      if constexpr (A0) la = stan::math::NOT_A_NUMBER;
+      if constexpr (A1) lb = stan::math::NOT_A_NUMBER;
+      return;
+    }
+    // Stan Math gives no gradient at all this far into the tail.
+    if (std::fabs(b / a) > 10) return;
+    if constexpr (A0) la += g * stan::math::grad_reg_lower_inc_gamma(a, b);
+    if constexpr (A1)
+      lb += g * std::exp(-b + (a - 1.0) * std::log(b) - stan::math::lgamma(a));
+  }
+};
+
+struct GammaQRule {
+  static double value(double a, double b) { return stan::math::gamma_q(a, b); }
+  template <bool A0, bool A1>
+  static void chain(double a, double b, double, double g, double& la,
+                    double& lb) {
+    if constexpr (A0)
+      la += g * stan::math::grad_reg_inc_gamma(a, b, stan::math::tgamma(a),
+                                               stan::math::digamma(a));
+    if constexpr (A1) lb -= g * boost::math::gamma_p_derivative(a, b);
+  }
+};
+
+struct HypotRule {
+  static double value(double a, double b) { return stan::math::hypot(a, b); }
+  template <bool A0, bool A1>
+  static void chain(double a, double b, double val, double g, double& la,
+                    double& lb) {
+    if constexpr (A0) la += g * a / val;
+    if constexpr (A1) {
+      // The dv overload computes its value as hypot(b, a).
+      const double v = A0 ? val : stan::math::hypot(b, a);
+      lb += g * b / v;
+    }
+  }
+};
+
+struct Hypergeometric1F0Rule {
+  static double value(double a, double z) {
+    return stan::math::hypergeometric_1F0(a, z);
+  }
+  template <bool A0, bool A1>
+  static void chain(double a, double z, double rtn, double g, double& la,
+                    double& lz) {
+    if constexpr (A0) la += g * -rtn * stan::math::log1m(z);
+    if constexpr (A1) lz += g * rtn * a * stan::math::inv(1 - z);
+  }
+};
+
+struct LbetaRule {
+  static double value(double a, double b) { return stan::math::lbeta(a, b); }
+  template <bool A0, bool A1>
+  static void chain(double a, double b, double, double g, double& la,
+                    double& lb) {
+    using stan::math::digamma;
+    if constexpr (A0 && A1) {
+      const double digamma_ab = digamma(a + b);
+      la += g * (digamma(a) - digamma_ab);
+      lb += g * (digamma(b) - digamma_ab);
+    } else if constexpr (A0) {
+      la += g * (digamma(a) - digamma(a + b));
+    } else {
+      lb += g * (digamma(b) - digamma(a + b));
+    }
+  }
+};
+
+// binomial_coefficient_log is a prim template whose var instantiation
+// builds a partials vari with one reverse callback per operand; the
+// callbacks run in reverse, so k's partial lands before n's. Above the
+// midpoint it recurses on (n, n - k), and the subtraction is a vari of its
+// own that runs after the inner call's callbacks.
+struct LchooseRule {
+  static double value(double n, double k) {
+    return stan::math::binomial_coefficient_log(n, k);
+  }
+  // Partials of the non-recursive branch, as the prim template sets them.
+  static double partial_n(double n, double k) {
+    if (n == -1.0) return k == 0 ? 0.0 : stan::math::NEGATIVE_INFTY;
+    return stan::math::digamma(n + 1) - stan::math::digamma(n + 1 - k);
+  }
+  static double partial_k(double n, double k) {
+    if (k == 0 && n == -1.0) return stan::math::NEGATIVE_INFTY;
+    if (k == -1) return stan::math::INFTY;
+    return stan::math::digamma(n + 1 - k) - stan::math::digamma(k + 1);
+  }
+  template <bool A0, bool A1>
+  static void chain(double n, double k, double, double g, double& ln,
+                    double& lk) {
+    if (stan::math::is_any_nan(n, k)) return;
+    if (n > -1 && k > n / 2.0 + 1e-8) {
+      const double m = n - k;
+      if constexpr (A0 && !A1) {
+        if (k == 0.0) {
+          // var - 0.0 returns the var itself, so both edges hit n.
+          ln += g * partial_k(n, m);
+          ln += g * partial_n(n, m);
+          return;
+        }
+      }
+      // The inner call sees n as active when it was, and n - k as active
+      // whenever either side was.
+      double lm = 0.0;
+      lm += g * partial_k(n, m);
+      if constexpr (A0) ln += g * partial_n(n, m);
+      if constexpr (A0) ln += lm;
+      if constexpr (A1) lk -= lm;
+      return;
+    }
+    if constexpr (A1) lk += g * partial_k(n, k);
+    if constexpr (A0) ln += g * partial_n(n, k);
+  }
+};
+
+struct LmultiplyRule {
+  static double value(double a, double b) {
+    return stan::math::lmultiply(a, b);
+  }
+  template <bool A0, bool A1>
+  static void chain(double a, double b, double, double g, double& la,
+                    double& lb) {
+    if constexpr (A0) la += g * std::log(b);
+    if constexpr (A1) lb += g * a / b;
+  }
+};
+
+struct LogFallingFactorialRule {
+  static double value(double a, double b) {
+    return stan::math::log_falling_factorial(a, b);
+  }
+  template <bool A0, bool A1>
+  static void chain(double a, double b, double, double g, double& la,
+                    double& lb) {
+    using stan::math::digamma;
+    if (stan::math::is_any_nan(a, b)) {
+      if constexpr (A0) la = stan::math::NOT_A_NUMBER;
+      if constexpr (A1) lb = stan::math::NOT_A_NUMBER;
+      return;
+    }
+    if constexpr (A0) la += g * (digamma(a + 1) - digamma(a - b + 1));
+    if constexpr (A1) lb += g * digamma(a - b + 1);
+  }
+};
+
+struct LogInvLogitDiffRule {
+  static double value(double a, double b) {
+    return stan::math::log_inv_logit_diff(a, b);
+  }
+  template <bool A0, bool A1>
+  static void chain(double a, double b, double, double g, double& la,
+                    double& lb) {
+    using stan::math::expm1;
+    using stan::math::inv;
+    using stan::math::inv_logit;
+    if constexpr (A0) la -= g * (inv(expm1(b - a)) + inv_logit(a));
+    if constexpr (A1) lb -= g * (inv(expm1(a - b)) + inv_logit(b));
+  }
+};
+
+struct LogRisingFactorialRule {
+  static double value(double a, double b) {
+    return stan::math::log_rising_factorial(a, b);
+  }
+  template <bool A0, bool A1>
+  static void chain(double a, double b, double, double g, double& la,
+                    double& lb) {
+    using stan::math::digamma;
+    if constexpr (A0 && A1) {
+      la += g * (digamma(a + b) - digamma(a));
+      lb += g * digamma(a + b);
+    } else if constexpr (A0) {
+      la += g * (digamma(a + b) - digamma(a));
+    } else {
+      lb += g * digamma(b + a);
+    }
+  }
+};
+
+struct OwensTRule {
+  static double value(double h, double a) { return stan::math::owens_t(h, a); }
+  template <bool A0, bool A1>
+  static void chain(double h, double a, double, double g, double& lh,
+                    double& la) {
+    using stan::math::erf;
+    using stan::math::exp;
+    using stan::math::INV_SQRT_TWO;
+    using stan::math::INV_SQRT_TWO_PI;
+    using stan::math::square;
+    using stan::math::TWO_PI;
+    if constexpr (A0 && A1) {
+      const double neg_h_sq_div_2 = -square(h) * 0.5;
+      const double one_p_a_sq = 1.0 + square(a);
+      lh += g * erf(a * h * INV_SQRT_TWO) * exp(neg_h_sq_div_2) *
+            INV_SQRT_TWO_PI * -0.5;
+      la += g * exp(neg_h_sq_div_2 * one_p_a_sq) / (one_p_a_sq * TWO_PI);
+    } else if constexpr (A0) {
+      lh += g * erf(a * h * INV_SQRT_TWO) * exp(-square(h) * 0.5) *
+            INV_SQRT_TWO_PI * -0.5;
+    } else {
+      const double one_p_a_sq = 1.0 + square(a);
+      la += g * exp(-0.5 * square(h) * one_p_a_sq) / (one_p_a_sq * TWO_PI);
+    }
+  }
+};
+
+// log_modified_bessel_first_kind has no var overload: Stan Math runs the
+// prim template on vars. This rule runs the same algorithm forward with a
+// tangent for each argument. Every value is computed with the double
+// arithmetic of the prim template, so it takes the same branches and the
+// same number of series terms; the derivative is that of the same
+// approximation, but rounds differently from the var reverse sweep.
+struct BesselDual {
+  double v, dv, dz;  // value, d/d(order), d/d(argument)
+};
+inline BesselDual bd_const(double x) { return {x, 0.0, 0.0}; }
+inline BesselDual operator+(BesselDual a, BesselDual b) {
+  return {a.v + b.v, a.dv + b.dv, a.dz + b.dz};
+}
+inline BesselDual operator-(BesselDual a, BesselDual b) {
+  return {a.v - b.v, a.dv - b.dv, a.dz - b.dz};
+}
+inline BesselDual operator*(BesselDual a, BesselDual b) {
+  return {a.v * b.v, a.dv * b.v + a.v * b.dv, a.dz * b.v + a.v * b.dz};
+}
+inline BesselDual operator/(BesselDual a, BesselDual b) {
+  const double q = a.v / b.v;
+  return {q, (a.dv - q * b.dv) / b.v, (a.dz - q * b.dz) / b.v};
+}
+inline BesselDual operator*(double c, BesselDual a) {
+  return {c * a.v, c * a.dv, c * a.dz};
+}
+inline BesselDual operator*(BesselDual a, double c) {
+  return {a.v * c, a.dv * c, a.dz * c};
+}
+inline BesselDual operator+(BesselDual a, double c) {
+  return {a.v + c, a.dv, a.dz};
+}
+inline BesselDual operator+(double c, BesselDual a) {
+  return {c + a.v, a.dv, a.dz};
+}
+inline BesselDual operator-(BesselDual a, double c) {
+  return {a.v - c, a.dv, a.dz};
+}
+inline BesselDual operator-(double c, BesselDual a) {
+  return {c - a.v, -a.dv, -a.dz};
+}
+// Chain rule for a function whose derivative at a.v is d.
+inline BesselDual bd_apply(BesselDual a, double value, double d) {
+  return {value, a.dv * d, a.dz * d};
+}
+inline BesselDual bd_log(BesselDual a) {
+  return {std::log(a.v), a.dv / a.v, a.dz / a.v};
+}
+inline BesselDual bd_log1p(BesselDual a) {
+  const double denom = 1.0 + a.v;
+  return {stan::math::log1p(a.v), a.dv / denom, a.dz / denom};
+}
+inline BesselDual bd_log1p_exp(BesselDual a) {
+  return bd_apply(a, stan::math::log1p_exp(a.v), stan::math::inv_logit(a.v));
+}
+inline BesselDual bd_multiply_log(double c, BesselDual a) {
+  return {stan::math::multiply_log(c, a.v), c * (a.dv / a.v), c * (a.dz / a.v)};
+}
+inline BesselDual bd_square(BesselDual a) {
+  return bd_apply(a, stan::math::square(a.v), 2.0 * a.v);
+}
+inline BesselDual bd_inv(BesselDual a) {
+  return {stan::math::inv(a.v), -(a.dv / a.v) / a.v, -(a.dz / a.v) / a.v};
+}
+inline BesselDual bd_sqrt(BesselDual a) {
+  const double s = std::sqrt(a.v);
+  return {s, 0.5 * (a.dv / s), 0.5 * (a.dz / s)};
+}
+inline BesselDual bd_lgamma(BesselDual a) {
+  return bd_apply(a, stan::math::lgamma(a.v), stan::math::digamma(a.v));
+}
+inline BesselDual bd_log_sum_exp(BesselDual a, BesselDual b) {
+  const double value = stan::math::log_sum_exp(a.v, b.v);
+  const double wa = stan::math::inv_logit(a.v - b.v);
+  const double wb = stan::math::inv_logit(b.v - a.v);
+  return {value, a.dv * wa + b.dv * wb, a.dz * wa + b.dz * wb};
+}
+// The value comes from boost's own evaluation, which the var instantiation
+// shares; the derivative is Horner on the derivative polynomial.
+template <size_t N>
+inline BesselDual bd_poly(const double (&p)[N], BesselDual x) {
+  const double value = boost::math::tools::evaluate_polynomial(p, x.v);
+  double d = static_cast<double>(N - 1) * p[N - 1];
+  for (size_t i = N - 1; i-- > 1;) d = d * x.v + static_cast<double>(i) * p[i];
+  return bd_apply(x, value, d);
+}
+
+inline BesselDual log_bessel_i_dual(BesselDual v, BesselDual z) {
+  using stan::math::EPSILON;
+  if (z.v == 0) {
+    if (v.v == 0) return bd_const(0.0);
+    if (v.v > 0) return bd_const(stan::math::NEGATIVE_INFTY);
+    return bd_const(stan::math::INFTY);
+  }
+  if (stan::math::is_inf(z.v)) return z;
+  if (v.v == 0) {
+    if (z.v < 7.75) {
+      static constexpr double P[15] = {
+          1.00000000000000000e+00, 2.49999999999999909e-01,
+          2.77777777777782257e-02, 1.73611111111023792e-03,
+          6.94444444453352521e-05, 1.92901234513219920e-06,
+          3.93675991102510739e-08, 6.15118672704439289e-10,
+          7.59407002058973446e-12, 7.59389793369836367e-14,
+          6.27767773636292611e-16, 4.34709704153272287e-18,
+          2.63417742690109154e-20, 1.13943037744822825e-22,
+          9.07926920085624812e-25};
+      return bd_log1p_exp(bd_multiply_log(2, z) - std::log(4.0) +
+                          bd_log(bd_poly(P, 0.25 * bd_square(z))));
+    }
+    if (z.v < 500) {
+      static constexpr double P[22] = {
+          3.98942280401425088e-01,  4.98677850604961985e-02,
+          2.80506233928312623e-02,  2.92211225166047873e-02,
+          4.44207299493659561e-02,  1.30970574605856719e-01,
+          -3.35052280231727022e+00, 2.33025711583514727e+02,
+          -1.13366350697172355e+04, 4.24057674317867331e+05,
+          -1.23157028595698731e+07, 2.80231938155267516e+08,
+          -5.01883999713777929e+09, 7.08029243015109113e+10,
+          -7.84261082124811106e+11, 6.76825737854096565e+12,
+          -4.49034849696138065e+13, 2.24155239966958995e+14,
+          -8.13426467865659318e+14, 2.02391097391687777e+15,
+          -3.08675715295370878e+15, 2.17587543863819074e+15};
+      return z + bd_log(bd_poly(P, bd_inv(z))) - bd_multiply_log(0.5, z);
+    }
+    static constexpr double P[5] = {
+        3.98942280401432905e-01, 4.98677850491434560e-02,
+        2.80506308916506102e-02, 2.92179096853915176e-02,
+        4.53371208762579442e-02};
+    return z + bd_log(bd_poly(P, bd_inv(z))) - bd_multiply_log(0.5, z);
+  }
+  if (v.v == 1) {
+    if (z.v < 7.75) {
+      static constexpr double P[13] = {
+          8.333333333333333803e-02, 6.944444444444341983e-03,
+          3.472222222225921045e-04, 1.157407407354987232e-05,
+          2.755731926254790268e-07, 4.920949692800671435e-09,
+          6.834657311305621830e-11, 7.593969849687574339e-13,
+          6.904822652741917551e-15, 5.220157095351373194e-17,
+          3.410720494727771276e-19, 1.625212890947171108e-21,
+          1.332898928162290861e-23};
+      const BesselDual a = bd_square(z) * 0.25;
+      const BesselDual p = bd_poly(P, a);
+      // Q(a) = 1 + 0.5 a + p a^2, with p itself a function of a.
+      const double q_coef[3] = {1, 0.5, p.v};
+      const double q = boost::math::tools::evaluate_polynomial(q_coef, a.v);
+      const BesselDual q_dual{
+          q, 0.5 * a.dv + p.dv * a.v * a.v + 2.0 * p.v * a.v * a.dv,
+          0.5 * a.dz + p.dz * a.v * a.v + 2.0 * p.v * a.v * a.dz};
+      return bd_log(z) + bd_log(q_dual) - stan::math::LOG_TWO;
+    }
+    if (z.v < 500) {
+      static constexpr double P[22] = {
+          3.989422804014406054e-01,  -1.496033551613111533e-01,
+          -4.675104253598537322e-02, -4.090895951581637791e-02,
+          -5.719036414430205390e-02, -1.528189554374492735e-01,
+          3.458284470977172076e+00,  -2.426181371595021021e+02,
+          1.178785865993440669e+04,  -4.404655582443487334e+05,
+          1.277677779341446497e+07,  -2.903390398236656519e+08,
+          5.192386898222206474e+09,  -7.313784438967834057e+10,
+          8.087824484994859552e+11,  -6.967602516005787001e+12,
+          4.614040809616582764e+13,  -2.298849639457172489e+14,
+          8.325554073334618015e+14,  -2.067285045778906105e+15,
+          3.146401654361325073e+15,  -2.213318202179221945e+15};
+      return z + bd_log(bd_poly(P, bd_inv(z))) - bd_multiply_log(0.5, z);
+    }
+    static constexpr double P[5] = {
+        3.989422804014314820e-01, -1.496033551467584157e-01,
+        -4.675105322571775911e-02, -4.090421597376992892e-02,
+        -5.843630344778927582e-02};
+    return z + bd_log(bd_poly(P, bd_inv(z))) - bd_multiply_log(0.5, z);
+  }
+  if (z.v > 100) {
+    const double lim =
+        std::pow((stan::math::square(v.v) + 2.5) / (2 * z.v), 3) / 24;
+    if (lim < (EPSILON * 10)) {
+      BesselDual s = bd_const(1);
+      const BesselDual mu = 4 * bd_square(v);
+      const BesselDual ex = 8 * z;
+      BesselDual num = mu - 1;
+      BesselDual denom = ex;
+      s = s - num / denom;
+      num = num * (mu - 9);
+      denom = denom * (ex * 2);
+      s = s + num / denom;
+      num = num * (mu - 25);
+      denom = denom * (ex * 3);
+      s = s - num / denom;
+      return z - bd_log(bd_sqrt(z * stan::math::TWO_PI)) + bd_log(s);
+    }
+  }
+  const BesselDual log_half_z = bd_log(0.5 * z);
+  BesselDual lgam = v.v > -1 ? bd_lgamma(v + 1.0) : bd_const(0);
+  BesselDual lcons = (2.0 + v) * log_half_z;
+  BesselDual out;
+  if (v.v > -1) {
+    out = bd_log_sum_exp(v * log_half_z - lgam, lcons - bd_lgamma(v + 2));
+    lgam = lgam + bd_log1p(v);
+  } else {
+    out = lcons;
+  }
+  double m = 2;
+  double lfac = 0;
+  BesselDual old_out;
+  do {
+    lfac += std::log(m);
+    lgam = lgam + bd_log(v + m);
+    lcons = lcons + 2 * log_half_z;
+    old_out = out;
+    out = bd_log_sum_exp(out, lcons - lfac - lgam);
+    m++;
+  } while (out.v > old_out.v || out.v < old_out.v);
+  return out;
+}
+
+struct LogModifiedBessel1Rule {
+  static double value(double v, double z) {
+    return stan::math::log_modified_bessel_first_kind(v, z);
+  }
+  template <bool A0, bool A1>
+  static void chain(double v, double z, double, double g, double& lv,
+                    double& lz) {
+    // Where the approximation is a constant or ignores the order, the var
+    // tape never reaches that argument, so even a non-finite seed leaves
+    // its adjoint alone. Seed the dual pass with g directly so divisions such
+    // as g / z avoid overflowing an intermediate 1 / z before scaling by g.
+    const bool reaches_z = z != 0;
+    const bool reaches_v =
+        reaches_z && !stan::math::is_inf(z) && v != 0 && v != 1;
+    // Seed directly with g when |g| <= 1 so divisions like g / z avoid
+    // overflowing 1 / z for subnormal z, and seed with 1.0 when |g| > 1
+    // (scaling after) so large seeds like 1e308 do not overflow intermediate
+    // polynomial terms such as bd_square.
+    const bool scale_after = std::fabs(g) > 1.0;
+    const double seed = scale_after ? 1.0 : g;
+    const BesselDual r =
+        log_bessel_i_dual({v, (A0 && reaches_v) ? seed : 0.0, 0.0},
+                          {z, 0.0, (A1 && reaches_z) ? seed : 0.0});
+    if constexpr (A0) {
+      if (reaches_v) lv += scale_after ? g * r.dv : r.dv;
+    }
+    if constexpr (A1) {
+      if (reaches_z) lz += scale_after ? g * r.dz : r.dz;
+    }
+  }
+};
+
+// The rule for each opcode of STANLI_SCALAR_BINARY_LIST. fmax and fmin
+// take extremum_bwd instead, so they have none.
+template <uint16_t Code>
+struct BinaryRule;
+#define STANLI_BINARY_RULE(code, rule) \
+  template <>                          \
+  struct BinaryRule<code> : rule {};
+STANLI_BINARY_RULE(OP_ATAN2, Atan2Rule)
+STANLI_BINARY_RULE(OP_BETA_FN, BetaRule)
+STANLI_BINARY_RULE(OP_FDIM, FdimRule)
+STANLI_BINARY_RULE(OP_FMOD, FmodRule)
+STANLI_BINARY_RULE(OP_GAMMA_P, GammaPRule)
+STANLI_BINARY_RULE(OP_GAMMA_Q, GammaQRule)
+STANLI_BINARY_RULE(OP_HYPOT, HypotRule)
+STANLI_BINARY_RULE(OP_HYPERGEOMETRIC_1F0, Hypergeometric1F0Rule)
+STANLI_BINARY_RULE(OP_LBETA, LbetaRule)
+STANLI_BINARY_RULE(OP_LCHOOSE, LchooseRule)
+STANLI_BINARY_RULE(OP_LMULTIPLY, LmultiplyRule)
+STANLI_BINARY_RULE(OP_LOG_FALLING_FACTORIAL, LogFallingFactorialRule)
+STANLI_BINARY_RULE(OP_LOG_INV_LOGIT_DIFF, LogInvLogitDiffRule)
+STANLI_BINARY_RULE(OP_LOG_MODIFIED_BESSEL_1, LogModifiedBessel1Rule)
+STANLI_BINARY_RULE(OP_LOG_RISING_FACTORIAL, LogRisingFactorialRule)
+STANLI_BINARY_RULE(OP_OWENS_T, OwensTRule)
+#undef STANLI_BINARY_RULE
+
+template <typename Rule, bool A0, bool A1>
+void binary_rule_bwd_typed(KernelCtx& ctx) {
   const bool s0 = ctx.in[0].len == 1, s1 = ctx.in[1].len == 1;
   const int64_t n = ctx.out.len;
-  stan::math::nested_rev_autodiff nested;
-  // A broadcast scalar is ONE var shared across lanes, so per-lane
-  // partials accumulate into a single adjoint, exactly as stan-math's
-  // scalar-vs-vector overloads accumulate theirs.
-  // These handle/value buffers live exactly as long as the nested tape. Arena
-  // allocation keeps the same construction and reverse order without three
-  // small heap allocations for every scalar CALL.
-  std::vector<T0, stan::math::arena_allocator<T0>> a;
-  std::vector<T1, stan::math::arena_allocator<T1>> b;
-  std::vector<var, stan::math::arena_allocator<var>> y;
-  a.reserve(s0 ? 1 : n);
-  b.reserve(s1 ? 1 : n);
-  y.reserve(n);
-  if (s0) a.emplace_back(ctx.in[0].data[0]);
-  if (s1) b.emplace_back(ctx.in[1].data[0]);
-  for (int64_t i = 0; i < n; ++i) {
-    if (!s0) a.emplace_back(ctx.in[0].data[i]);
-    if (!s1) b.emplace_back(ctx.in[1].data[i]);
-    y.push_back(f(a[s0 ? 0 : i], b[s1 ? 0 : i]));
-  }
-  // Seed the existing tape directly, without building sum(y[i] * dout[i]).
-  // That graph's reverse sweep deposits dout[i] in descending lane order
-  // before any function callbacks run. Preserve both the order (selection
-  // functions can return the same broadcast var in several lanes) and +=
-  // semantics (including signed zero), then run Stan's own reverse sweep.
+  const int64_t na = s0 ? 1 : n, nb = s1 ? 1 : n;
+  const double* x = ctx.in[0].data;
+  const double* y = ctx.in[1].data;
+  LaneScratch scratch(static_cast<size_t>(n + na + nb));
+  double* val = scratch.data();
+  double* la = val + n;
+  double* lb = la + na;
+  for (int64_t i = 0; i < n; ++i)
+    val[i] = Rule::value(x[s0 ? 0 : i], y[s1 ? 0 : i]);
   const double* dout = n == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
-  for (int64_t i = n; i-- > 0;) y[i].adj() += dout[i];
-  stan::math::grad();
+  for (int64_t i = n; i-- > 0;) {
+    const double g = 0.0 + dout[i];
+    Rule::template chain<A0, A1>(x[s0 ? 0 : i], y[s1 ? 0 : i], val[i], g,
+                                 la[s0 ? 0 : i], lb[s1 ? 0 : i]);
+  }
   if constexpr (A0) {
-    for (size_t i = 0; i < a.size(); ++i) ctx.in_adj[0].data[i] += a[i].adj();
+    for (int64_t i = 0; i < na; ++i) ctx.in_adj[0].data[i] += la[i];
   }
   if constexpr (A1) {
-    for (size_t i = 0; i < b.size(); ++i) ctx.in_adj[1].data[i] += b[i].adj();
+    for (int64_t i = 0; i < nb; ++i) ctx.in_adj[1].data[i] += lb[i];
   }
 }
 
-template <typename F>
-void binary_bwd(KernelCtx& ctx, F&& f) {
+template <typename Rule>
+void binary_rule_bwd(KernelCtx& ctx) {
   const bool a0 = ctx.in_adj[0].data != nullptr;
   const bool a1 = ctx.in_adj[1].data != nullptr;
   if (a0 && a1) {
-    binary_bwd_typed<true, true>(ctx, f);
+    binary_rule_bwd_typed<Rule, true, true>(ctx);
   } else if (a0) {
-    binary_bwd_typed<true, false>(ctx, f);
+    binary_rule_bwd_typed<Rule, true, false>(ctx);
   } else if (a1) {
-    binary_bwd_typed<false, true>(ctx, f);
+    binary_rule_bwd_typed<Rule, false, true>(ctx);
   }
 }
 
-// fmax/fmin without a tape. stan-math's overloads return one of the operand
-// vars (or a fresh constant), so the nested tape above only moves each
-// lane's seed onto the operand that won, as extremum_route decides. This
-// reproduces that tape's arithmetic exactly:
+// fmax and fmin. stan-math's overloads return one of the operand vars (or a
+// fresh constant), so on a var tape each lane's seed only moves onto the
+// operand that won, as extremum_route decides. This reproduces that tape's
+// arithmetic exactly:
 //  - each operand's adjoint starts from a fresh vari's +0.0 and is added to
 //    the slot once, so a losing lane still adds +0.0 and a -0.0 seed
 //    becomes +0.0;
 //  - a broadcast operand sums its winning lanes in descending order, the
-//    order in which binary_bwd_typed seeds them;
+//    order in which the tape seeded them;
 //  - a lane with two NaN operands assigns NaN to each active operand after
 //    all seeds land, which leaves that operand's adjoint NaN;
 //  - all of a's adjoints are added before b's, which matters when both
@@ -252,15 +778,15 @@ void extremum_bwd(KernelCtx& ctx) {
   if (a1) extremum_side<Maximum>(ctx, 1, a0, a1);
 }
 
-// The selection functions take the direct backward; the discarded branch
-// keeps their nested-tape instantiation out of the binary. A model's
-// log_inv_logit_diff runs runtime/stdlib's @vjp function. The opcode is
-// left for two cases: a call whose sizes Stan Math's check rejects, and a
-// call in a solver callback, which calls Stan Math's function because the
-// solver's AD cannot run a pullback (stdlib_reaches_vjp). The callback's
-// gradient comes from the generic nested-tape backward below.
-template <uint16_t Code, typename F>
-void binary_bwd_for(KernelCtx& ctx, F&& f) {
+// fmax and fmin route the seed to the winning operand (extremum_bwd). A
+// model's log_inv_logit_diff runs runtime/stdlib's @vjp function. The
+// opcode is left for two cases: a call whose sizes Stan Math's check
+// rejects, and a call in a solver callback, which calls Stan Math's
+// function because the solver's AD cannot run a pullback
+// (stdlib_reaches_vjp). log_modified_bessel_first_kind with a data order of
+// zero everywhere takes the closed form d/dz log I_0(z) = I_1(z) / I_0(z).
+template <uint16_t Code>
+void binary_bwd_for(KernelCtx& ctx) {
   if constexpr (Code == OP_FMAX)
     extremum_bwd<true>(ctx);
   else if constexpr (Code == OP_FMIN)
@@ -278,7 +804,10 @@ void binary_bwd_for(KernelCtx& ctx, F&& f) {
       }
       if (all_zero_order) {
         const double* dout = n == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
+        // At z = 0 the value is a constant that the var tape never
+        // connects to z, so that lane adds nothing, whatever its seed.
         if (s1) {
+          if (ctx.in[1].data[0] == 0.0) return;
           const double deriv = log_bessel_i0_deriv(ctx.in[1].data[0]);
           double acc = 0.0;
           for (int64_t i = n; i-- > 0;) acc += dout[i];
@@ -286,7 +815,7 @@ void binary_bwd_for(KernelCtx& ctx, F&& f) {
         } else {
           for (int64_t i = n; i-- > 0;) {
             const double d = dout[i];
-            if (d != 0.0)
+            if (d != 0.0 && ctx.in[1].data[i] != 0.0)
               ctx.in_adj[1].data[i] +=
                   d * log_bessel_i0_deriv(ctx.in[1].data[i]);
           }
@@ -294,26 +823,16 @@ void binary_bwd_for(KernelCtx& ctx, F&& f) {
         return;
       }
     }
-    binary_bwd(ctx, f);
+    binary_rule_bwd<BinaryRule<Code>>(ctx);
   } else
-    binary_bwd(ctx, f);
-}
-
-constexpr bool direct_binary_backward(uint16_t code) {
-  return code == OP_FMAX || code == OP_FMIN || code == OP_LOG_INV_LOGIT_DIFF;
+    binary_rule_bwd<BinaryRule<Code>>(ctx);
 }
 
 #define STANLI_DEFINE_BINARY(code, name, fn)                                  \
   void name##_2fwd(KernelCtx& ctx) {                                          \
     binary_fwd(ctx, [](double x, double z) { return stan::math::fn(x, z); }); \
   }                                                                           \
-  void name##_2bwd(KernelCtx& ctx) {                                          \
-    /* Generic on purpose: each side is var or double per the dispatch     */ \
-    /* above, so stan-math picks the same overload CmdStan's C++ would.    */ \
-    binary_bwd_for<code>(ctx, [](const auto& x, const auto& z) -> var {       \
-      return stan::math::fn(x, z);                                            \
-    });                                                                       \
-  }
+  void name##_2bwd(KernelCtx& ctx) { binary_bwd_for<code>(ctx); }
 STANLI_SCALAR_BINARY_LIST(STANLI_DEFINE_BINARY)
 #undef STANLI_DEFINE_BINARY
 
@@ -374,12 +893,129 @@ struct IntLane {
   }
 };
 
+// ---------------------------------------------------------------------------
+// Rules for the lists with one int argument. value(x, k) and chain(x, k, ...)
+// take the real side first whatever the function's own argument order; the
+// int side never has an adjoint.
+
+struct BesselFirstKindRule {
+  static double value(double a, int v) {
+    return stan::math::bessel_first_kind(v, a);
+  }
+  static void chain(double a, int v, double ret_val, double g, double& la) {
+    const double precomp_bessel =
+        v * ret_val / a - stan::math::bessel_first_kind(v + 1, a);
+    la += g * precomp_bessel;
+  }
+};
+
+struct BesselSecondKindRule {
+  static double value(double a, int v) {
+    return stan::math::bessel_second_kind(v, a);
+  }
+  static void chain(double a, int v, double ret_val, double g, double& la) {
+    const double precomp_bessel =
+        v * ret_val / a - stan::math::bessel_second_kind(v + 1, a);
+    la += g * precomp_bessel;
+  }
+};
+
+// The modified Bessel varis keep the order as a double.
+struct ModifiedBesselFirstKindRule {
+  static double value(double b, int v) {
+    return stan::math::modified_bessel_first_kind(v, b);
+  }
+  static void chain(double b, int v, double, double g, double& lb) {
+    const double ad = v;
+    lb += g * (-ad * stan::math::modified_bessel_first_kind(v, b) / b +
+               stan::math::modified_bessel_first_kind(v - 1, b));
+  }
+};
+
+struct ModifiedBesselSecondKindRule {
+  static double value(double b, int v) {
+    return stan::math::modified_bessel_second_kind(v, b);
+  }
+  static void chain(double b, int v, double, double g, double& lb) {
+    const double ad = v;
+    lb -= g * (ad * stan::math::modified_bessel_second_kind(v, b) / b +
+               stan::math::modified_bessel_second_kind(v - 1, b));
+  }
+};
+
+struct BinaryLogLossRule {
+  static double value(double y_hat, int y) {
+    return y == 0 ? -stan::math::log1p(-y_hat) : -std::log(y_hat);
+  }
+  static void chain(double y_hat, int y, double, double g, double& l) {
+    if (y == 0)
+      l += g / (1.0 - y_hat);
+    else
+      l -= g / y_hat;
+  }
+};
+
+struct LmgammaRule {
+  static double value(double b, int k) { return stan::math::lmgamma(k, b); }
+  static void chain(double b, int k, double, double g, double& lb) {
+    const double ad = k;
+    double deriv = 0;
+    for (int i = 1; i < ad + 1; i++)
+      deriv += stan::math::digamma(b + (1.0 - i) / 2.0);
+    lb += g * deriv;
+  }
+};
+
+struct FallingFactorialRule {
+  static double value(double a, int b) {
+    return stan::math::falling_factorial(a, b);
+  }
+  static void chain(double a, int b, double val, double g, double& la) {
+    const double digamma_ab =
+        stan::math::digamma(a + 1) - stan::math::digamma(a - b + 1);
+    la += g * val * digamma_ab;
+  }
+};
+
+struct RisingFactorialRule {
+  static double value(double a, int b) {
+    return stan::math::rising_factorial(a, b);
+  }
+  static void chain(double a, int b, double, double g, double& la) {
+    const double bd = b;
+    la += g * stan::math::rising_factorial(a, b) *
+          (stan::math::digamma(a + bd) - stan::math::digamma(a));
+  }
+};
+
+struct LdexpRule {
+  static double value(double a, int b) { return stan::math::ldexp(a, b); }
+  static void chain(double, int b, double, double g, double& la) {
+    la += stan::math::ldexp(g, b);
+  }
+};
+
+template <uint16_t Code>
+struct IntRule;
+#define STANLI_INT_RULE(code, rule) \
+  template <>                       \
+  struct IntRule<code> : rule {};
+STANLI_INT_RULE(OP_BESSEL_1, BesselFirstKindRule)
+STANLI_INT_RULE(OP_BESSEL_2, BesselSecondKindRule)
+STANLI_INT_RULE(OP_MODIFIED_BESSEL_1, ModifiedBesselFirstKindRule)
+STANLI_INT_RULE(OP_MODIFIED_BESSEL_2, ModifiedBesselSecondKindRule)
+STANLI_INT_RULE(OP_BINARY_LOG_LOSS, BinaryLogLossRule)
+STANLI_INT_RULE(OP_LMGAMMA, LmgammaRule)
+STANLI_INT_RULE(OP_FALLING_FACTORIAL, FallingFactorialRule)
+STANLI_INT_RULE(OP_RISING_FACTORIAL, RisingFactorialRule)
+STANLI_INT_RULE(OP_LDEXP, LdexpRule)
+#undef STANLI_INT_RULE
+
 // The int side never carries an adjoint -- Stan integers are data -- so
-// unlike binary_bwd there is nothing to dispatch on: one nested tape, one
-// var per real lane. Lanes are created ascending for the same reason the
-// var,var kernel does it.
-template <bool IntFirst, typename F>
-void binary_int_bwd(KernelCtx& ctx, F&& f) {
+// unlike binary_rule_bwd there is nothing to dispatch on. The lane order
+// and the accumulators follow binary_rule_bwd_typed.
+template <bool IntFirst, typename Rule>
+void binary_int_bwd(KernelCtx& ctx) {
   const Desc& re = ctx.in[IntFirst ? 1 : 0];
   const Desc& iv = ctx.in[IntFirst ? 0 : 1];
   double* re_adj = ctx.in_adj[IntFirst ? 1 : 0].data;
@@ -387,20 +1023,19 @@ void binary_int_bwd(KernelCtx& ctx, F&& f) {
   const IntLane lane = IntLane::of(ctx, iv);
   const bool rs = re.len == 1;
   const int64_t n = ctx.out.len;
-  stan::math::nested_rev_autodiff nested;
-  VecVar a, y;
-  a.reserve(rs ? 1 : n);
-  y.reserve(n);
-  if (rs) a.emplace_back(re.data[0]);
-  for (int64_t i = 0; i < n; ++i) {
-    if (!rs) a.emplace_back(re.data[i]);
-    y.push_back(f(a[rs ? 0 : i], as_int(iv.data[lane(i)])));
-  }
-  var seeded = 0.0;
+  const int64_t nr = rs ? 1 : n;
+  LaneScratch scratch(static_cast<size_t>(n + nr));
+  double* val = scratch.data();
+  double* acc = val + n;
+  for (int64_t i = 0; i < n; ++i)
+    val[i] = Rule::value(re.data[rs ? 0 : i], as_int(iv.data[lane(i)]));
   const double* dout = n == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
-  for (int64_t i = 0; i < n; ++i) seeded += y[i] * dout[i];
-  stan::math::grad(seeded.vi_);
-  for (size_t i = 0; i < a.size(); ++i) re_adj[i] += a[i].adj();
+  for (int64_t i = n; i-- > 0;) {
+    const double g = 0.0 + dout[i];
+    Rule::chain(re.data[rs ? 0 : i], as_int(iv.data[lane(i)]), val[i], g,
+                acc[rs ? 0 : i]);
+  }
+  for (int64_t i = 0; i < nr; ++i) re_adj[i] += acc[i];
 }
 
 template <bool IntFirst, typename F>
@@ -415,26 +1050,22 @@ void binary_int_fwd(KernelCtx& ctx, F&& f) {
 
 // Both macros hand their lambda (real, int) and put the two back in the
 // function's own order, so the kernel templates stay ignorant of it.
-#define STANLI_DEFINE_BINARY_INT_FIRST(code, name, fn)                  \
-  void name##_2fwd(KernelCtx& ctx) {                                    \
-    binary_int_fwd<true>(                                               \
-        ctx, [](double x, int k) { return stan::math::fn(k, x); });     \
-  }                                                                     \
-  void name##_2bwd(KernelCtx& ctx) {                                    \
-    binary_int_bwd<true>(                                               \
-        ctx, [](const var& x, int k) { return stan::math::fn(k, x); }); \
-  }
+#define STANLI_DEFINE_BINARY_INT_FIRST(code, name, fn)              \
+  void name##_2fwd(KernelCtx& ctx) {                                \
+    binary_int_fwd<true>(                                           \
+        ctx, [](double x, int k) { return stan::math::fn(k, x); }); \
+  }                                                                 \
+  void name##_2bwd(KernelCtx& ctx) { binary_int_bwd<true, IntRule<code>>(ctx); }
 STANLI_SCALAR_BINARY_INT_FIRST_LIST(STANLI_DEFINE_BINARY_INT_FIRST)
 #undef STANLI_DEFINE_BINARY_INT_FIRST
 
-#define STANLI_DEFINE_BINARY_INT_SECOND(code, name, fn)                 \
-  void name##_2fwd(KernelCtx& ctx) {                                    \
-    binary_int_fwd<false>(                                              \
-        ctx, [](double x, int k) { return stan::math::fn(x, k); });     \
-  }                                                                     \
-  void name##_2bwd(KernelCtx& ctx) {                                    \
-    binary_int_bwd<false>(                                              \
-        ctx, [](const var& x, int k) { return stan::math::fn(x, k); }); \
+#define STANLI_DEFINE_BINARY_INT_SECOND(code, name, fn)             \
+  void name##_2fwd(KernelCtx& ctx) {                                \
+    binary_int_fwd<false>(                                          \
+        ctx, [](double x, int k) { return stan::math::fn(x, k); }); \
+  }                                                                 \
+  void name##_2bwd(KernelCtx& ctx) {                                \
+    binary_int_bwd<false, IntRule<code>>(ctx);                      \
   }
 STANLI_SCALAR_BINARY_INT_SECOND_LIST(STANLI_DEFINE_BINARY_INT_SECOND)
 #undef STANLI_DEFINE_BINARY_INT_SECOND
@@ -442,12 +1073,11 @@ STANLI_SCALAR_BINARY_INT_SECOND_LIST(STANLI_DEFINE_BINARY_INT_SECOND)
 }  // namespace
 
 void register_scalar_binary_kernels() {
-#define STANLI_REGISTER_BINARY(code, name, fn)                        \
-  {                                                                   \
-    Kernel k{name##_2fwd, name##_2bwd, nullptr};                      \
-    k.derivative_mechanism =                                          \
-        direct_binary_backward(code) ? "closed form" : "nested_tape"; \
-    register_kernel(code, k);                                         \
+#define STANLI_REGISTER_BINARY(code, name, fn)   \
+  {                                              \
+    Kernel k{name##_2fwd, name##_2bwd, nullptr}; \
+    k.derivative_mechanism = "closed form";      \
+    register_kernel(code, k);                    \
   }
   STANLI_SCALAR_BINARY_LIST(STANLI_REGISTER_BINARY)
   STANLI_SCALAR_BINARY_INT_FIRST_LIST(STANLI_REGISTER_BINARY)

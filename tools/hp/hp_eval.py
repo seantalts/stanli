@@ -65,7 +65,7 @@ import traceback
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import contract  # noqa: E402
 import metrics  # noqa: E402
-from common import REPO, compile_mir, load_case, pinned_stanc, v  # noqa: E402
+from common import REPO, compile_mir, load_case, pinned_compiler, v  # noqa: E402
 from mpmath import mp, mpf  # noqa: E402
 from mpinterp import Interp  # noqa: E402
 from mpvals import StanReject, Unsupported  # noqa: E402
@@ -417,7 +417,7 @@ def main():
     # stops the run with the command that rebuilds it instead of writing an
     # error JSON for every model.
     try:
-        pinned_stanc()
+        pinned_compiler()
     except RuntimeError as e:
         sys.exit("hp_eval.py: %s" % e)
     refs, _ = v.replay_refs(v.native_platform(), "clang")

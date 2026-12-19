@@ -119,12 +119,12 @@ let propto = function
 let operator_name op = Sexplib0.Sexp.to_string (Operator.sexp_of_t op) ^ "__"
 
 let suffix_tag : Fun_kind.suffix -> int = function
-  | Fun_kind.FnPlain -> 0
-  | FnRng -> 1
-  | FnDist (Density, _) -> 2
-  | FnDist (Mass, _) -> 3
-  | FnTarget -> 4
-  | FnJacobian -> 5
+  | Fun_kind.FnPlain -> Portable_mir_tags.suffix_plain
+  | FnRng -> Portable_mir_tags.suffix_rng
+  | FnDist (Density, _) -> Portable_mir_tags.suffix_lpdf
+  | FnDist (Mass, _) -> Portable_mir_tags.suffix_lpmf
+  | FnTarget -> Portable_mir_tags.suffix_target
+  | FnJacobian -> Portable_mir_tags.suffix_jacobian
 
 (* The encoder reads the MIR that Stanli_tuples.scalarize writes, in which a
    tuple remains only in three forms: a flat temporary of two or more
@@ -331,19 +331,18 @@ let add_optional add_value w = function
       add_u8 w 1;
       add_value w value
 
-(* A tuple type is written as Unknown (tag 0): after the compiler splits
-   tuples, a procedure holds none, and the expression's raw spells the stanc3
-   type. *)
+(* A tuple type is written as Unknown: after the compiler splits tuples, a
+   procedure holds none, and the expression's raw spells the stanc3 type. *)
 let unsized_leaf_tag = function
-  | UnsizedType.UInt -> 1
-  | UReal -> 2
-  | UComplex -> 3
-  | UVector -> 4
-  | URowVector -> 5
-  | UMatrix -> 6
+  | UnsizedType.UInt -> Portable_mir_tags.leaf_int
+  | UReal -> Portable_mir_tags.leaf_real
+  | UComplex -> Portable_mir_tags.leaf_complex
+  | UVector -> Portable_mir_tags.leaf_vector
+  | URowVector -> Portable_mir_tags.leaf_row_vector
+  | UMatrix -> Portable_mir_tags.leaf_matrix
   | UTuple _ | UComplexVector | UComplexRowVector | UComplexMatrix | UFun _
    |UMathLibraryFunction ->
-      0
+      Portable_mir_tags.leaf_unknown
   | UArray _ -> assert false
 
 let unsized_depth_and_tag typ =
@@ -367,8 +366,7 @@ let write_default_meta w =
   add_bool w false;
   add_empty_string w
 
-let write_meta w ~outer_meta ~promoted ~override_raw ~inner_type ~inner_adlevel
-    ~base_raw =
+let write_meta_header w ~outer_meta ~promoted ~inner_type ~inner_adlevel =
   let inner_depth, inner_tag = unsized_depth_and_tag inner_type in
   (match outer_meta with
   | Some (meta : Expr.Typed.Meta.t) ->
@@ -379,57 +377,56 @@ let write_meta w ~outer_meta ~promoted ~override_raw ~inner_type ~inner_adlevel
       add_u8 w inner_tag;
       add_bool w (is_data_only inner_adlevel));
   add_bool w promoted;
+  inner_tag
+
+let write_meta w ~outer_meta ~promoted ~override_raw ~inner_type ~inner_adlevel
+    ~base_raw =
+  let inner_tag =
+    write_meta_header w ~outer_meta ~promoted ~inner_type ~inner_adlevel in
   match override_raw with
   | Some raw -> add_string w raw
   | None ->
-      if inner_tag = 0 then add_string w (raw_unsized inner_type)
+      if inner_tag = Portable_mir_tags.leaf_unknown then
+        add_string w (raw_unsized inner_type)
       else add_string w base_raw
 
 let write_unsupported_expr w ~outer_meta ~promoted ~override_raw
     (expr : Expr.Typed.t) =
-  add_u8 w 10;
-  let inner_depth, inner_tag = unsized_depth_and_tag expr.meta.type_ in
-  (match outer_meta with
-  | Some (meta : Expr.Typed.Meta.t) ->
-      write_unsized_view w meta.type_;
-      add_bool w (is_data_only meta.adlevel)
-  | None ->
-      add_u8 w inner_depth;
-      add_u8 w inner_tag;
-      add_bool w (is_data_only expr.meta.adlevel));
-  add_bool w promoted;
+  add_u8 w Portable_mir_tags.expr_unsupported;
+  ignore
+    (write_meta_header w ~outer_meta ~promoted ~inner_type:expr.meta.type_
+       ~inner_adlevel:expr.meta.adlevel);
   match override_raw with
   | Some raw -> add_string w raw
   | None -> add_string w (raw_expr_pattern expr.pattern)
 
+let write_fun_kind_header w kind =
+  match kind with
+  | Fun_kind.StanLib (name, suffix) ->
+      add_u8 w Portable_mir_tags.lib_stan_lib;
+      add_string w name;
+      add_u8 w (suffix_tag suffix);
+      (propto suffix, "")
+  | Operator op ->
+      add_u8 w Portable_mir_tags.lib_stan_lib;
+      add_string w (operator_name op);
+      add_u8 w Portable_mir_tags.suffix_plain;
+      (false, "")
+  | CompilerInternal internal ->
+      add_u8 w Portable_mir_tags.lib_internal;
+      add_string w (internal_name internal);
+      add_u8 w Portable_mir_tags.suffix_plain;
+      (false, if internal_has_payload internal then raw_internal internal else "")
+  | UserDefined (name, suffix) ->
+      add_u8 w Portable_mir_tags.lib_user_defined;
+      add_string w name;
+      add_u8 w (suffix_tag suffix);
+      (propto suffix, "")
+
 let rec write_fun_app_body w (env : env) kind args =
-  add_u8 w 4;
-  let base_raw =
-    match kind with
-    | Fun_kind.StanLib (name, suffix) ->
-        add_u8 w 0;
-        add_string w name;
-        add_u8 w (suffix_tag suffix);
-        add_bool w (propto suffix);
-        ""
-    | Operator op ->
-        add_u8 w 0;
-        add_string w (operator_name op);
-        add_u8 w 0;
-        add_bool w false;
-        ""
-    | CompilerInternal internal ->
-        add_u8 w 1;
-        add_string w (internal_name internal);
-        add_u8 w 0;
-        add_bool w false;
-        if internal_has_payload internal then raw_internal internal else ""
-    | UserDefined (name, suffix) ->
-        add_u8 w 2;
-        add_string w name;
-        add_u8 w (suffix_tag suffix);
-        add_bool w (propto suffix);
-        "" in
+  add_u8 w Portable_mir_tags.expr_fun_app;
+  let is_propto, base_raw = write_fun_kind_header w kind in
+  add_bool w is_propto;
   add_list (fun b arg -> write_expr b env arg) w args;
   base_raw
 
@@ -440,7 +437,7 @@ and write_expr_inner w (env : env) ~outer_meta ~promoted ~override_raw
   | TupleProjection ({pattern= Var name; _}, component) -> (
       match String.Map.find_opt name env with
       | Some leaves when component >= 1 && component <= List.length leaves ->
-          add_u8 w 0;
+          add_u8 w Portable_mir_tags.expr_var;
           add_string w (fst (List.nth leaves (component - 1)));
           add_u8 w 0;
           write_meta w ~outer_meta ~promoted ~override_raw
@@ -458,14 +455,17 @@ and write_expr_inner w (env : env) ~outer_meta ~promoted ~override_raw
       let override_raw =
         match override_raw with
         | Some _ -> override_raw
-        | None -> if tag = 0 then Some (raw_unsized expr.meta.type_) else None
+        | None ->
+            if tag = Portable_mir_tags.leaf_unknown then
+              Some (raw_unsized expr.meta.type_)
+            else None
       in
       write_expr_inner w env ~outer_meta ~promoted:true ~override_raw inner
   | Var name ->
       (* A density passed as `foo_lupdf` names the definition foo_lpdf and
          asks for its unnormalized form, as stanc3's C++ generation reads
          it. *)
-      add_u8 w 0;
+      add_u8 w Portable_mir_tags.expr_var;
       (match expr.meta.type_ with
       | UnsizedType.UFun (args, _, suffix, _) ->
           let unnormalized = propto suffix in
@@ -484,19 +484,19 @@ and write_expr_inner w (env : env) ~outer_meta ~promoted ~override_raw
         ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
         ~base_raw:""
   | Lit (Int, spelling) ->
-      add_u8 w 1;
+      add_u8 w Portable_mir_tags.expr_lit_int;
       add_i32 w (parse_int32 spelling);
       write_meta w ~outer_meta ~promoted ~override_raw
         ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
         ~base_raw:""
   | Lit (Real, spelling) ->
-      add_u8 w 2;
+      add_u8 w Portable_mir_tags.expr_lit_real;
       add_i64_bits w (float_of_literal spelling);
       write_meta w ~outer_meta ~promoted ~override_raw
         ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
         ~base_raw:""
   | Lit ((Imaginary | Str), spelling) ->
-      add_u8 w 3;
+      add_u8 w Portable_mir_tags.expr_lit_str;
       add_string w spelling;
       write_meta w ~outer_meta ~promoted ~override_raw
         ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
@@ -506,7 +506,7 @@ and write_expr_inner w (env : env) ~outer_meta ~promoted ~override_raw
       write_meta w ~outer_meta ~promoted ~override_raw
         ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel ~base_raw
   | TernaryIf (cond, if_true, if_false) ->
-      add_u8 w 7;
+      add_u8 w Portable_mir_tags.expr_ternary_if;
       add_u32 w 3;
       write_expr w env cond;
       write_expr w env if_true;
@@ -515,7 +515,7 @@ and write_expr_inner w (env : env) ~outer_meta ~promoted ~override_raw
         ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
         ~base_raw:""
   | EOr (lhs, rhs) ->
-      add_u8 w 8;
+      add_u8 w Portable_mir_tags.expr_e_or;
       add_u32 w 2;
       write_expr w env lhs;
       write_expr w env rhs;
@@ -523,7 +523,7 @@ and write_expr_inner w (env : env) ~outer_meta ~promoted ~override_raw
         ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
         ~base_raw:""
   | EAnd (lhs, rhs) ->
-      add_u8 w 9;
+      add_u8 w Portable_mir_tags.expr_e_and;
       add_u32 w 2;
       write_expr w env lhs;
       write_expr w env rhs;
@@ -531,7 +531,7 @@ and write_expr_inner w (env : env) ~outer_meta ~promoted ~override_raw
         ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
         ~base_raw:""
   | Indexed (base, indices) ->
-      add_u8 w 6;
+      add_u8 w Portable_mir_tags.expr_indexed;
       add_u32 w (1 + List.length indices);
       write_expr w env base;
       List.iter indices ~f:(write_index w env);
@@ -545,27 +545,27 @@ and write_expr w env expr =
 
 and write_index w env = function
   | Index.All ->
-      add_u8 w 11;
+      add_u8 w Portable_mir_tags.expr_index_all;
       add_u32 w 0;
       write_default_meta w
   | Single expr ->
-      add_u8 w 12;
+      add_u8 w Portable_mir_tags.expr_index_single;
       add_u32 w 1;
       write_expr w env expr;
       write_default_meta w
   | Upfrom expr ->
-      add_u8 w 13;
+      add_u8 w Portable_mir_tags.expr_index_upfrom;
       add_u32 w 1;
       write_expr w env expr;
       write_default_meta w
   | Between (lower, upper) ->
-      add_u8 w 14;
+      add_u8 w Portable_mir_tags.expr_index_between;
       add_u32 w 2;
       write_expr w env lower;
       write_expr w env upper;
       write_default_meta w
   | MultiIndex expr ->
-      add_u8 w 15;
+      add_u8 w Portable_mir_tags.expr_index_multi;
       add_u32 w 1;
       write_expr w env expr;
       write_default_meta w
@@ -581,50 +581,34 @@ let tuple_call_parts (expr : Expr.Typed.t) =
 
 (* [targets] = call(...), one target per component. *)
 let write_multi_assign w env targets (expr : Expr.Typed.t) kind args =
-  add_u8 w 15;
+  add_u8 w Portable_mir_tags.stmt_multi_assign;
   add_list add_string w targets;
   let base_raw = write_fun_app_body w env kind args in
   write_meta w ~outer_meta:None ~promoted:false ~override_raw:None
     ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel ~base_raw;
   add_empty_string w
 
+let sized_leaf_parts = function
+  | SizedType.SInt -> ("SInt", [], None, "")
+  | SReal -> ("SReal", [], None, "")
+  | SComplex -> ("SComplex", [], None, "")
+  | SVector (_, dim) -> ("SVector", [dim], None, "")
+  | SRowVector (_, dim) -> ("SRowVector", [dim], None, "")
+  | SMatrix (_, rows, cols) -> ("SMatrix", [rows; cols], None, "")
+  | STuple components -> ("STuple", [], Some components, "")
+  | SComplexVector _ as t -> ("SComplexVector", [], None, raw_sized t)
+  | SComplexRowVector _ as t -> ("SComplexRowVector", [], None, raw_sized t)
+  | SComplexMatrix _ as t -> ("SComplexMatrix", [], None, raw_sized t)
+  | SArray _ -> assert false
+
 let rec write_sized w env sized =
-  let write_simple base dims raw =
-    add_string w base;
-    add_list (fun b d -> write_expr b env d) w dims;
-    add_empty_string w;
-    add_string w raw in
   match sized with
-  | SizedType.STuple components ->
-      add_string w "STuple";
-      add_u32 w 0;
-      add_empty_string w;
-      add_empty_string w;
-      add_list (fun b c -> write_sized b env c) w components
-  | SInt -> write_simple "SInt" [] ""
-  | SReal -> write_simple "SReal" [] ""
-  | SComplex -> write_simple "SComplex" [] ""
-  | SVector (_, dim) -> write_simple "SVector" [dim] ""
-  | SRowVector (_, dim) -> write_simple "SRowVector" [dim] ""
-  | SMatrix (_, rows, cols) -> write_simple "SMatrix" [rows; cols] ""
-  | SArray (inner, dim) ->
+  | SizedType.SArray (inner, dim) ->
       let rec unwind dims = function
         | SizedType.SArray (next, d) -> unwind (d :: dims) next
         | elem -> (List.rev dims, elem) in
       let array_dims, elem = unwind [dim] inner in
-      let elem_base, elem_dims, elem_components =
-        match elem with
-        | SizedType.SInt -> ("SInt", [], None)
-        | SReal -> ("SReal", [], None)
-        | SComplex -> ("SComplex", [], None)
-        | SVector (_, d) -> ("SVector", [d], None)
-        | SRowVector (_, d) -> ("SRowVector", [d], None)
-        | SMatrix (_, rows, cols) -> ("SMatrix", [rows; cols], None)
-        | STuple components -> ("STuple", [], Some components)
-        | SComplexVector _ -> ("SComplexVector", [], None)
-        | SComplexRowVector _ -> ("SComplexRowVector", [], None)
-        | SComplexMatrix _ -> ("SComplexMatrix", [], None)
-        | SArray _ -> assert false in
+      let elem_base, elem_dims, elem_components, _ = sized_leaf_parts elem in
       add_string w "SArray";
       add_u32 w (List.length array_dims + List.length elem_dims);
       List.iter array_dims ~f:(write_expr w env);
@@ -633,15 +617,14 @@ let rec write_sized w env sized =
       add_empty_string w;
       Option.iter elem_components ~f:(fun components ->
           add_list (fun b c -> write_sized b env c) w components)
-  | (SComplexVector _ | SComplexRowVector _ | SComplexMatrix _) as unsupported
-    ->
-      let base =
-        match unsupported with
-        | SComplexVector _ -> "SComplexVector"
-        | SComplexRowVector _ -> "SComplexRowVector"
-        | SComplexMatrix _ -> "SComplexMatrix"
-        | _ -> assert false in
-      write_simple base [] (raw_sized unsupported)
+  | non_array ->
+      let base, dims, components, raw = sized_leaf_parts non_array in
+      add_string w base;
+      add_list (fun b d -> write_expr b env d) w dims;
+      add_empty_string w;
+      add_string w raw;
+      Option.iter components ~f:(fun components ->
+          add_list (fun b c -> write_sized b env c) w components)
 
 let write_transform w env transform =
   let atom tag raw =
@@ -660,25 +643,33 @@ let write_transform w env transform =
     write_expr w env second;
     add_empty_string w in
   match transform with
-  | Transformation.Identity -> atom 0 "Identity"
-  | Lower arg -> unary 1 arg
-  | Upper arg -> unary 2 arg
-  | LowerUpper (lower, upper) -> binary 3 lower upper
-  | Offset arg -> unary 4 arg
-  | Multiplier arg -> unary 5 arg
-  | OffsetMultiplier (offset, multiplier) -> binary 6 offset multiplier
-  | Simplex -> atom 7 "Simplex"
-  | Ordered -> atom 8 "Ordered"
-  | PositiveOrdered -> atom 9 "PositiveOrdered"
-  | CholeskyCorr -> atom 10 "CholeskyCorr"
-  | UnitVector -> atom 11 "UnitVector"
-  | SumToZero -> atom 12 "SumToZero"
-  | Correlation -> atom 13 "Correlation"
-  | Covariance -> atom 14 "Covariance"
-  | CholeskyCov -> atom 15 "CholeskyCov"
-  | StochasticColumn -> atom 16 "StochasticColumn"
-  | StochasticRow -> atom 17 "StochasticRow"
-  | TupleTransformation _ -> atom 18 (raw_transform transform)
+  | Transformation.Identity ->
+      atom Portable_mir_tags.transform_identity "Identity"
+  | Lower arg -> unary Portable_mir_tags.transform_lower arg
+  | Upper arg -> unary Portable_mir_tags.transform_upper arg
+  | LowerUpper (lower, upper) ->
+      binary Portable_mir_tags.transform_lower_upper lower upper
+  | Offset arg -> unary Portable_mir_tags.transform_offset arg
+  | Multiplier arg -> unary Portable_mir_tags.transform_multiplier arg
+  | OffsetMultiplier (offset, multiplier) ->
+      binary Portable_mir_tags.transform_offset_multiplier offset multiplier
+  | Simplex -> atom Portable_mir_tags.transform_simplex "Simplex"
+  | Ordered -> atom Portable_mir_tags.transform_ordered "Ordered"
+  | PositiveOrdered ->
+      atom Portable_mir_tags.transform_positive_ordered "PositiveOrdered"
+  | CholeskyCorr ->
+      atom Portable_mir_tags.transform_cholesky_corr "CholeskyCorr"
+  | UnitVector -> atom Portable_mir_tags.transform_unit_vector "UnitVector"
+  | SumToZero -> atom Portable_mir_tags.transform_sum_to_zero "SumToZero"
+  | Correlation -> atom Portable_mir_tags.transform_correlation "Correlation"
+  | Covariance -> atom Portable_mir_tags.transform_covariance "Covariance"
+  | CholeskyCov -> atom Portable_mir_tags.transform_cholesky_cov "CholeskyCov"
+  | StochasticColumn ->
+      atom Portable_mir_tags.transform_stochastic_column "StochasticColumn"
+  | StochasticRow ->
+      atom Portable_mir_tags.transform_stochastic_row "StochasticRow"
+  | TupleTransformation _ ->
+      atom Portable_mir_tags.transform_unsupported (raw_transform transform)
 
 let read_param_fields (expr : Expr.Typed.t) =
   match expr.pattern with
@@ -688,9 +679,9 @@ let read_param_fields (expr : Expr.Typed.t) =
   | _ -> (None, [])
 
 let rec add_print_item w = function
-  | Print_arg -> add_u8 w 0
+  | Print_arg -> add_u8 w Portable_mir_tags.print_item_arg
   | Print_tuple (depth, components) ->
-      add_u8 w 1;
+      add_u8 w Portable_mir_tags.print_item_tuple;
       add_u8 w depth;
       add_list add_print_item w components
 
@@ -753,26 +744,27 @@ let write_print_value w env (expr : Expr.Typed.t) =
         (1, [Print_arg])
 
 let write_unsupported_stmt w stmt =
-  add_u8 w 13;
+  add_u8 w Portable_mir_tags.stmt_unsupported;
   add_string w (raw_stmt stmt)
 
 (* stanc3 declares optimizer temporaries, such as an inlined function's result,
    without sizes; the first whole assignment gives them a shape. *)
 let write_decl_type w env = function
   | Type.Sized sized ->
-      add_u8 w 0;
+      add_u8 w Portable_mir_tags.decl_sized;
       write_sized w env sized
   | Unsized unsized ->
-      add_u8 w 1;
+      add_u8 w Portable_mir_tags.decl_unsized;
       let depth, tag = unsized_depth_and_tag unsized in
       add_u8 w depth;
       add_u8 w tag;
-      if tag = 0 then add_string w (raw_unsized unsized)
+      if tag = Portable_mir_tags.leaf_unknown then
+        add_string w (raw_unsized unsized)
       else add_empty_string w
 
 let write_decl_stmt w env ~decl_id ~decl_type ~data_only ~init ~read_transform
     ~read_dims =
-  add_u8 w 0;
+  add_u8 w Portable_mir_tags.stmt_decl;
   add_string w decl_id;
   write_decl_type w env decl_type;
   add_bool w data_only;
@@ -786,13 +778,10 @@ let write_decl_stmt w env ~decl_id ~decl_type ~data_only ~init ~read_transform
   add_empty_string w
 
 let write_nr_fun_app w env kind args =
-  add_u8 w 8;
+  add_u8 w Portable_mir_tags.stmt_nr_fun_app;
+  ignore (write_fun_kind_header w kind);
   match kind with
-  | Fun_kind.CompilerInternal ((FnPrint | FnReject | FnFatalError) as internal)
-    ->
-      add_u8 w 1;
-      add_string w (internal_name internal);
-      add_u8 w 0;
+  | Fun_kind.CompilerInternal (FnPrint | FnReject | FnFatalError) ->
       let count_pos = reserve_u32 w in
       let count, rev_layout =
         List.fold_left args ~init:(0, []) ~f:(fun (count, rev_layout) arg ->
@@ -801,26 +790,23 @@ let write_nr_fun_app w env kind args =
       patch_u32 w count_pos count;
       let layout = List.rev rev_layout in
       if List.exists layout ~f:is_tuple_item then (
-        add_u8 w 3;
+        add_u8 w Portable_mir_tags.stmt_payload_print_layout;
         add_list add_print_item w layout)
-      else add_u8 w 0;
+      else add_u8 w Portable_mir_tags.stmt_payload_none;
       add_empty_string w
   | Fun_kind.CompilerInternal internal ->
-      add_u8 w 1;
-      add_string w (internal_name internal);
-      add_u8 w 0;
       add_list (fun b a -> write_expr b env a) w args;
       (* transform_inits' FnWriteParam names the transform to INVERT, turning an
          already-constrained value into a free one; write_array's own carries
          none, its value being constrained already. *)
       (match internal with
       | Internal_fun.FnCheck {trans; var_name; var} ->
-          add_u8 w 1;
+          add_u8 w Portable_mir_tags.stmt_payload_check;
           write_transform w env trans;
           add_string w var_name;
           write_expr w env var
       | FnWriteParam {var; unconstrain_opt} ->
-          add_u8 w 2;
+          add_u8 w Portable_mir_tags.stmt_payload_write_param;
           add_optional (fun b tr -> write_transform b env tr) w unconstrain_opt;
           write_expr w env var
       | FnLength | FnMakeArray | FnMakeTuple | FnMakeRowVec | FnNegInf
@@ -828,28 +814,11 @@ let write_nr_fun_app w env kind args =
        |FnValidateSizePositive | FnValidateSizeUnitVector | FnPrint | FnReject
        |FnFatalError | FnResizeToMatch | FnNaN | FnDeepCopy
        |FnReadWriteEventsOpenCL _ | FnToRef | FnReturnSoA _ ->
-          add_u8 w 0);
+          add_u8 w Portable_mir_tags.stmt_payload_none);
       add_empty_string w
-  | StanLib (name, suffix) ->
-      add_u8 w 0;
-      add_string w name;
-      add_u8 w (suffix_tag suffix);
+  | StanLib _ | Operator _ | UserDefined _ ->
       add_list (fun b a -> write_expr b env a) w args;
-      add_u8 w 0;
-      add_empty_string w
-  | Operator op ->
-      add_u8 w 0;
-      add_string w (operator_name op);
-      add_u8 w 0;
-      add_list (fun b a -> write_expr b env a) w args;
-      add_u8 w 0;
-      add_empty_string w
-  | UserDefined (name, suffix) ->
-      add_u8 w 2;
-      add_string w name;
-      add_u8 w (suffix_tag suffix);
-      add_list (fun b a -> write_expr b env a) w args;
-      add_u8 w 0;
+      add_u8 w Portable_mir_tags.stmt_payload_none;
       add_empty_string w
 
 (* A declaration of a flat tuple temporary, left uninitialized or assigned a
@@ -890,7 +859,7 @@ and write_scoped_stmts w env stmts = ignore (write_stmts w env stmts)
    several, kept together in an SList. *)
 and write_single_stmt w env (stmt : Stmt.Located.t) =
   if Option.is_some (splittable_tuple_decl stmt) then (
-    add_u8 w 4;
+    add_u8 w Portable_mir_tags.stmt_s_list;
     let count_pos = reserve_u32 w in
     let _, count = write_stmt w env stmt in
     patch_u32 w count_pos count;
@@ -956,7 +925,7 @@ and write_stmt w (env : env) (stmt : Stmt.Located.t) : env * int =
       write_unsupported_stmt w stmt;
       (env, 1)
   | Assignment ((LVariable lhs, indices), _, rhs) ->
-      add_u8 w 1;
+      add_u8 w Portable_mir_tags.stmt_assignment;
       add_string w lhs;
       add_list (fun b idx -> write_index b env idx) w indices;
       write_expr w env rhs;
@@ -966,23 +935,23 @@ and write_stmt w (env : env) (stmt : Stmt.Located.t) : env * int =
       write_unsupported_stmt w stmt;
       (env, 1)
   | TargetPE expr ->
-      add_u8 w 2;
+      add_u8 w Portable_mir_tags.stmt_target_pe;
       write_expr w env expr;
       add_empty_string w;
       (env, 1)
   | Block body ->
-      add_u8 w 3;
+      add_u8 w Portable_mir_tags.stmt_block;
       write_scoped_stmts w env body;
       add_empty_string w;
       (env, 1)
   | SList body ->
       (* An SList is not a scope: its declarations stay visible after it. *)
-      add_u8 w 4;
+      add_u8 w Portable_mir_tags.stmt_s_list;
       let env = write_stmts w env body in
       add_empty_string w;
       (env, 1)
   | For {loopvar; lower; upper; body} ->
-      add_u8 w 5;
+      add_u8 w Portable_mir_tags.stmt_for;
       add_string w loopvar;
       write_expr w env lower;
       write_expr w env upper;
@@ -994,33 +963,33 @@ and write_stmt w (env : env) (stmt : Stmt.Located.t) : env * int =
       write_if_chain w env stmt;
       (env, 1)
   | While (cond, body) ->
-      add_u8 w 7;
+      add_u8 w Portable_mir_tags.stmt_while;
       write_expr w env cond;
       add_u32 w 1;
       write_single_stmt w env body;
       add_empty_string w;
       (env, 1)
   | Return None ->
-      add_u8 w 9;
+      add_u8 w Portable_mir_tags.stmt_return;
       add_u32 w 0;
       add_empty_string w;
       (env, 1)
   | Return (Some expr) ->
       (match return_values expr with
       | Some values ->
-          add_u8 w 9;
+          add_u8 w Portable_mir_tags.stmt_return;
           add_list (fun b v -> write_expr b env v) w values;
           add_empty_string w
       | None -> write_unsupported_stmt w stmt);
       (env, 1)
   | Break ->
-      add_u8 w 10;
+      add_u8 w Portable_mir_tags.stmt_break;
       (env, 1)
   | Continue ->
-      add_u8 w 11;
+      add_u8 w Portable_mir_tags.stmt_continue;
       (env, 1)
   | Skip ->
-      add_u8 w 12;
+      add_u8 w Portable_mir_tags.stmt_skip;
       add_empty_string w;
       (env, 1)
   | NRFunApp (kind, args) ->
@@ -1029,12 +998,12 @@ and write_stmt w (env : env) (stmt : Stmt.Located.t) : env * int =
   | Profile (_, body) ->
       (* The profile name is only for stanc's own timing output, which stanli
          does not produce; unwrap to the plain block it wraps. *)
-      add_u8 w 3;
+      add_u8 w Portable_mir_tags.stmt_block;
       write_scoped_stmts w env body;
       add_empty_string w;
       (env, 1)
   | JacobianPE expr ->
-      add_u8 w 14;
+      add_u8 w Portable_mir_tags.stmt_jacobian_pe;
       write_expr w env expr;
       add_empty_string w;
       (env, 1)
@@ -1055,7 +1024,7 @@ and write_if_chain w env (stmt : Stmt.Located.t) =
     let stmt = !current in
     match stmt.pattern with
     | IfElse (cond, if_true, if_false) -> (
-        add_u8 w 6;
+        add_u8 w Portable_mir_tags.stmt_if_else;
         write_expr w env cond;
         add_u32 w (if Option.is_some if_false then 2 else 1);
         write_single_stmt w env if_true;
@@ -1068,7 +1037,7 @@ and write_if_chain w env (stmt : Stmt.Located.t) =
                 current := if_false;
                 more := true
             | Block [next] when is_if_else next ->
-                add_u8 w 3;
+                add_u8 w Portable_mir_tags.stmt_block;
                 closers := Some (reserve_u32 w) :: !closers;
                 current := next;
                 more := true
@@ -1108,22 +1077,24 @@ let write_fun w (definition : Stmt.Located.t Program.fun_def) =
     w definition.fdannotations
 
 let block_tag = function
-  | Program.Parameters -> 0
-  | TransformedParameters -> 1
-  | GeneratedQuantities -> 2
+  | Program.Parameters -> Portable_mir_tags.block_parameters
+  | TransformedParameters -> Portable_mir_tags.block_transformed_parameters
+  | GeneratedQuantities -> Portable_mir_tags.block_generated_quantities
 
 let base64_alphabet =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
 let encode_envelope (w : writer) =
   let length = w.len in
-  if length > 201_326_586 then
+  if length > Portable_mir_tags.envelope_max_payload_bytes then
     invalid_arg "portable MIR: payload exceeds envelope limit";
   let input = w.buf in
-  let out_len = 8 + ((length + 2) / 3 * 4) in
+  let magic = Portable_mir_tags.magic_v6 in
+  let magic_len = Portable_mir_tags.magic_size in
+  let out_len = magic_len + ((length + 2) / 3 * 4) in
   let output = Stdlib.Bytes.create out_len in
-  Stdlib.Bytes.blit_string "STANLI6:" 0 output 0 8;
-  let pos = ref 8 in
+  Stdlib.Bytes.blit_string magic 0 output 0 magic_len;
+  let pos = ref magic_len in
   let emit value =
     Stdlib.Bytes.set output !pos base64_alphabet.[value];
     incr pos in

@@ -668,6 +668,40 @@ class Interpreter(unittest.TestCase):
                 - (1 / x) ** 2 / 2 - mp.log(x * x))
         self.assertLess(abs(it.logp([x]) - want), mpf(10) ** -45)
 
+    def test_exact_decimal_literal_precision(self):
+        mp.dps = 80
+        it = interp(
+            "parameters { real x; } model { target += (1.00000000000000000001 - 1) * x; }",
+            {},
+        )
+        got = it.logp([mpf(1)])
+        want = mpf("1e-20")
+        self.assertLess(abs(got - want), mpf(10) ** -75)
+
+        it_both = interp(
+            "parameters { real x; } model { target += (1.00000000000000000001 - 1.0) * x; }",
+            {},
+        )
+        self.assertLess(abs(it_both.logp([mpf(1)]) - want), mpf(10) ** -75)
+
+        it_neg = interp(
+            "parameters { real x; } model { target += (-1.00000000000000000001 + 1.0) * x; }",
+            {},
+        )
+        self.assertLess(abs(it_neg.logp([mpf(1)]) + want), mpf(10) ** -75)
+
+        it_str = interp(
+            'parameters { real x; } model { print("1.0"); target += (1.00000000000000000001 - 1.0) * x; }',
+            {},
+        )
+        self.assertLess(abs(it_str.logp([mpf(1)]) - want), mpf(10) ** -75)
+
+        it_tup = interp(
+            "parameters { real x; } model { tuple(real, real) p = (1.00000000000000000001, 2.0); target += (p.1 - 1.0) * x; }",
+            {},
+        )
+        self.assertLess(abs(it_tup.logp([mpf(1)]) - want), mpf(10) ** -75)
+
     def test_write_array_row(self):
         mp.dps = 50
         it = interp(WRITE_ARRAY_MODEL, {"N": 3})
@@ -695,47 +729,34 @@ class HpOracleFixes(unittest.TestCase):
     def test_common_paths_are_repo_relative(self):
         import common
         self.assertEqual(common.PDB, REPO / "deps" / "posteriordb" / "posterior_database")
-        exe = "stanc.exe" if os.name == "nt" else "stanc"
-        self.assertEqual(common.STANC, REPO / "deps" / "stanc3" / exe)
-        self.assertEqual(common.STANC_RECORD, REPO / "deps" / "stanc3" / "stanc.src")
+        self.assertTrue(common.STANC.is_relative_to(REPO / "deps" / "stanc3"))
         self.assertEqual(common.PIN_KEY, "STANC3_SRC_SHA")
 
-    def test_a_stanc_that_the_pins_do_not_name_is_refused(self):
+    def test_a_compiler_that_the_pins_do_not_name_is_refused(self):
         import tempfile
         import common
         with tempfile.TemporaryDirectory() as d:
-            stanc, record = pathlib.Path(d) / "stanc", pathlib.Path(d) / "stanc.src"
+            compiler = pathlib.Path(d) / "stanli-compile"
+            stamp = pathlib.Path(d) / "stanli-compile.stamp"
             with self.assertRaisesRegex(RuntimeError, "missing"):
-                common.check_stanc(stanc, record, "abc")
-            stanc.write_text("")
+                common.check_compiler(compiler, stamp, "abc")
+            compiler.write_text("")
             with self.assertRaisesRegex(RuntimeError, "built from no record"):
-                common.check_stanc(stanc, record, "abc")
-            record.write_text("def\n")
+                common.check_compiler(compiler, stamp, "abc")
+            stamp.write_text("stanc3_src_sha=def\n")
             with self.assertRaisesRegex(RuntimeError, "built from def, not STANC3_SRC_SHA=abc"):
-                common.check_stanc(stanc, record, "abc")
-            record.write_text("abc\n")
-            self.assertEqual(common.check_stanc(stanc, record, "abc"), stanc)
+                common.check_compiler(compiler, stamp, "abc")
+            stamp.write_text("stanc3_src_sha=abc\n")
+            self.assertEqual(common.check_compiler(compiler, stamp, "abc"), compiler)
 
     def test_the_host_executable_is_chosen_when_both_exist(self):
         import tempfile
         import common
-        import toolchain
-        self.addCleanup(common.pinned_stanc.cache_clear)
         with tempfile.TemporaryDirectory() as d:
             root = pathlib.Path(d)
-            (root / "deps" / "stanc3").mkdir(parents=True)
-            for name in ("stanc", "stanc.exe"):
-                (root / "deps" / "stanc3" / name).write_text("")
-            (root / "deps" / "stanc3" / "stanc.src").write_text("abc\n")
-            for windows, name in ((True, "stanc.exe"), (False, "stanc")):
+            for windows, name in ((True, "stanli-compile.exe"), (False, "stanli-compile")):
                 want = root / "deps" / "stanc3" / name
-                self.assertEqual(common.stanc_path(root, windows=windows), want)
-                common.pinned_stanc.cache_clear()
-                with mock.patch.object(common, "REPO", root), \
-                     mock.patch.object(common, "STANC_RECORD", root / "deps" / "stanc3" / "stanc.src"), \
-                     mock.patch.object(common, "_windows", return_value=windows), \
-                     mock.patch.object(toolchain, "pins", return_value={common.PIN_KEY: "abc"}):
-                    self.assertEqual(common.pinned_stanc(), want)
+                self.assertEqual(common.compiler_path(root, windows=windows), want)
 
     def test_a_failed_pin_check_stops_before_any_model(self):
         import tempfile
@@ -743,11 +764,11 @@ class HpOracleFixes(unittest.TestCase):
         import hp_eval
         import survey
         import toolchain
-        self.addCleanup(common.pinned_stanc.cache_clear)
+        self.addCleanup(common.pinned_compiler.cache_clear)
         for mod, argv, worker in ((hp_eval, ["hp_eval.py", "m1", "m2", "--out"], "run_model"),
                                   (survey, ["survey.py", "--out"], "one")):
             with tempfile.TemporaryDirectory() as out:
-                common.pinned_stanc.cache_clear()
+                common.pinned_compiler.cache_clear()
                 with mock.patch.object(toolchain, "pins",
                                        return_value={common.PIN_KEY: "not-the-pin"}), \
                      mock.patch.object(sys, "argv", argv + [out]), \
@@ -756,7 +777,7 @@ class HpOracleFixes(unittest.TestCase):
                     with self.assertRaises(SystemExit) as cm:
                         mod.main()
                 self.assertNotIn(cm.exception.code, (0, None))
-                self.assertIn(common.STANC_FIX, str(cm.exception.code))
+                self.assertIn(common.COMPILE_FIX, str(cm.exception.code))
                 replay.assert_not_called()
                 run.assert_not_called()
                 self.assertEqual(list(pathlib.Path(out).rglob("*.json")), [])
@@ -768,7 +789,7 @@ class HpOracleFixes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             with mock.patch.object(tempfile, "tempdir", root):
                 common.compile_code("parameters { real x; } model { x ~ normal(0, 1); }")
-                with self.assertRaisesRegex(RuntimeError, "stanc failed"):
+                with self.assertRaisesRegex(RuntimeError, "stanli-compile failed"):
                     common.compile_code("parameters { real x; } model { x ~ ; }")
             self.assertEqual(list(pathlib.Path(root).iterdir()), [])
 

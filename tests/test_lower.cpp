@@ -3587,7 +3587,7 @@ int main() {
     check(rewrite_udf_rows_slice_to_upfrom(upfrom_program) == 2,
           "udf fixture has two W[1:rows(W), k] slices to rewrite");
     CompiledModel upfrom_model =
-        compile_model(portable_writer::write_v2(upfrom_program), d);
+        compile_model(portable_writer::write_portable(upfrom_program), d);
     CompiledModel between_model = compile_model(between_mir, d);
     check(same_program(upfrom_model, between_model),
           "W[k:] and W[k:rows(W)] on a UDF formal lower identically");
@@ -3734,7 +3734,7 @@ int main() {
       if (s.read_transform && s.read_transform->kind == mir::Transform::Simplex)
         s.read_transform->kind = mir::Transform::Identity;
     });
-    const std::string mir = portable_writer::write_v2(program);
+    const std::string mir = portable_writer::write_portable(program);
 
     DataMap d;
     d.set_int("K", 2);
@@ -3772,7 +3772,7 @@ int main() {
         if (portable_writer::calls(e, "categorical_logit_lpmf"))
           e.fn_propto = true;
       });
-    const std::string mir = portable_writer::write_v2(program);
+    const std::string mir = portable_writer::write_portable(program);
 
     DataMap d = DataMap::from_json(R"({"K":3,"y":2,"ys":[3,1,3]})");
     CompiledModel lm = compile_model(mir, d);
@@ -3940,7 +3940,8 @@ int main() {
   // value and supplies the same pullback as Stan Math.
   for (const std::string& fn : {"categorical_lpmf", "categorical_logit_lpmf"}) {
     const std::string mir = categorical_parameter_effect_mir(
-        portable_writer::write_v2(cat_program(fn == "categorical_logit_lpmf")),
+        portable_writer::write_portable(
+            cat_program(fn == "categorical_logit_lpmf")),
         fn);
     DataMap d = DataMap::from_json(R"({"K":3,"y":2,"ys":[3,1,3]})");
     std::optional<CompiledModel> lm;
@@ -4089,7 +4090,7 @@ int main() {
         program.generate_quantities, categorical_mir::calls(fn),
         "no generated categorical density");
     density.args.at(0).args.at(0).lit_i = 4;
-    const std::string mir = portable_writer::write_v2(program);
+    const std::string mir = portable_writer::write_portable(program);
     DataMap d = DataMap::from_json(R"({"K":3,"y":2,"ys":[3,1,3]})");
     CompiledModel lm = compile_model(mir, d);
     WaRng rng_state(1234);
@@ -4122,7 +4123,7 @@ int main() {
             .args.at(1);
     arg = portable_writer::call("Times__", arg.unsized,
                                 {portable_writer::lit_real(1.0), arg});
-    const std::string mir = portable_writer::write_v2(program);
+    const std::string mir = portable_writer::write_portable(program);
     DataMap d = DataMap::from_json(R"({"K":1,"y":1,"ys":[1,1,1]})");
     CompiledModel lm = compile_model(mir, d);
     WaRng rng(1234);
@@ -4151,7 +4152,7 @@ int main() {
     arg =
         pw::call("Times__", arg.unsized,
                  {draw, pw::call("head", arg.unsized, {arg, pw::lit_int(0)})});
-    const std::string mir = pw::write_v2(program);
+    const std::string mir = pw::write_portable(program);
     DataMap d = DataMap::from_json(R"({"K":3,"y":2,"ys":[3,1,3]})");
     CompiledModel lm = compile_model(mir, d);
     WaRng rng(1234);
@@ -8804,7 +8805,7 @@ int main() {
       DataMap malformed_data;
       malformed_data.set_int("outcome", 2);
       malformed_data.set_real_array("arg", {0.2, 0.3, 0.5});
-      refused(pw::write_v2(program), malformed_data,
+      refused(pw::write_portable(program), malformed_data,
               "categorical argument type disagrees with its binding",
               "categorical rejects data-only parameter outcome metadata");
     }
@@ -8814,7 +8815,7 @@ int main() {
       DataMap malformed_data;
       malformed_data.set_real("outcome", 2.0);
       malformed_data.set_real_array("arg", {0.2, 0.3, 0.5});
-      refused(pw::write_v2(program), malformed_data,
+      refused(pw::write_portable(program), malformed_data,
               "categorical argument type disagrees with its binding",
               "categorical rejects real binding with integer metadata");
     }
@@ -8828,7 +8829,7 @@ int main() {
           },
           "no autodiff theta");
       theta.data_only = true;
-      refused(pw::write_v2(program), cat_data, "categorical",
+      refused(pw::write_portable(program), cat_data, "categorical",
               "categorical rejects data-only parameter vector metadata");
     }
     {
@@ -8862,7 +8863,7 @@ int main() {
               cm::calls(data_udf ? "data_categorical" : "categorical_lpmf"),
               "no generated categorical");
           change(program, call);
-          return pw::write_v2(program);
+          return pw::write_portable(program);
         };
     refused(generated(false,
                       [](mir::Program&, mir::Expr& call) {
@@ -8965,7 +8966,7 @@ int main() {
     portable_writer::visit_exprs(program, [](mir::Expr& e) {
       if (portable_writer::calls(e, "normal_lpdf")) e.name = "not_a_real_fn";
     });
-    const std::string txt = portable_writer::write_v2(program);
+    const std::string txt = portable_writer::write_portable(program);
     bool threw2 = false;
     try {
       compile_model(txt, data);
@@ -9727,7 +9728,7 @@ int main() {
       bool refused_cleanly = false;
       std::string got_msg;
       try {
-        (void)compile_model(pw::write_v2(prog), DataMap());
+        (void)compile_model(pw::write_portable(prog), DataMap());
       } catch (const std::exception& e) {
         got_msg = e.what();
         refused_cleanly =
@@ -9777,7 +9778,7 @@ int main() {
       bool refused_cleanly = false;
       std::string got_msg;
       try {
-        (void)compile_model(pw::write_v2(prog), DataMap());
+        (void)compile_model(pw::write_portable(prog), DataMap());
       } catch (const std::exception& e) {
         got_msg = e.what();
         // mut_a -> mut_b -> mut_a: mut_a's second frame is outermost.
@@ -9805,7 +9806,7 @@ int main() {
     };
     auto refusal = [&](mir::Program prog) {
       try {
-        (void)compile_model(pw::write_v2(prog), DataMap());
+        (void)compile_model(pw::write_portable(prog), DataMap());
       } catch (const std::exception& e) {
         return std::string(e.what());
       }
@@ -9882,7 +9883,7 @@ int main() {
       prog.log_prob.push_back(
           target_pe(user_fn_call("rec", {pw::lit_int(40), param_var("mu")})));
 
-      CompiledModel cm = compile_model(pw::write_v2(prog), DataMap());
+      CompiledModel cm = compile_model(pw::write_portable(prog), DataMap());
       Executor ex(std::move(cm.program));
       ex.params_data()[0] = 0.5;
       double grad = 0.0;
@@ -10400,7 +10401,7 @@ int main() {
 
       DataMap d;
       d.set_int("x_int", kMin);
-      CompiledModel cm = compile_model(pw::write_v2(prog), d);
+      CompiledModel cm = compile_model(pw::write_portable(prog), d);
       bool saw_iabs = false;
       const auto& mod = *cm.program.program->module;
       for (uint32_t i = 0; i < mod.num_ops(); ++i) {

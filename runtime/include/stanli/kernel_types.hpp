@@ -31,6 +31,10 @@ struct KernelState {
   // refusal must leave the destination fresh and the source untouched.
   // Implementations must relocate every mutable pointer into private storage.
   virtual bool clone_from(const KernelState&) { return false; }
+  // Releases any transient forward state left unconsumed when an evaluation
+  // unwinds (e.g. reject() or an exception before backward runs), while
+  // keeping reusable solver allocations intact.
+  virtual void discard_pending() noexcept {}
 };
 
 // Reusable 64-byte-aligned bump allocator for kernel scratch buffers.

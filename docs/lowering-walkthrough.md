@@ -167,9 +167,7 @@ StanLIR-High function once at load time into two fixed functions:
   [`runtime/kernels/`](../runtime/kernels/) or recording-scalar kernel
   ([`runtime/include/stanli/recorder.hpp`](../runtime/include/stanli/recorder.hpp))
   computes both the value and partials in plain doubles using `EvalState`'s
-  `ScratchArena`. (Long-tail functions with no analytic or recorder path use a
-  localized nested Stan Math tape in
-  [`runtime/include/stanli/legacy.hpp`](../runtime/include/stanli/legacy.hpp).)
+  `ScratchArena`.
 - **Backward function:** seeds the log density adjoint with `1.0` and walks the
   operations in reverse:
   - target additions pass the adjoint unchanged to each term;

@@ -4,7 +4,9 @@
 
 #include <stanli/optable.hpp>
 
-#include <stan/math/rev/core.hpp>
+#include <stan/math/prim/err/check_flag_sundials.hpp>
+
+#include <cvodes/cvodes.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -27,29 +29,6 @@ decltype(auto) dispatch_bool_mask_impl(uint8_t mask, F&& fn) {
     }
     return dispatch_bool_mask_impl<Remaining - 1, Bit + 1, Bits..., false>(
         mask, std::forward<F>(fn));
-  }
-}
-
-template <typename T>
-void harvest_var_element(double& dst, const T& x) {
-  if constexpr (std::is_same_v<std::decay_t<T>, stan::math::var>) {
-    dst = x.adj();
-    x.vi_->adj_ = 0.0;
-  } else {
-    dst = 0.0;
-  }
-}
-
-template <typename Container>
-void harvest_var_slice(double* dst, const Container& values, int64_t len) {
-  using Elem = std::decay_t<decltype(values[0])>;
-  if constexpr (std::is_same_v<Elem, stan::math::var>) {
-    for (int64_t i = 0; i < len; ++i) {
-      dst[i] = values[i].adj();
-      values[i].vi_->adj_ = 0.0;
-    }
-  } else {
-    std::fill_n(dst, len, 0.0);
   }
 }
 
@@ -108,16 +87,17 @@ inline void scatter_jacobian_bwd(const KernelCtx& ctx, int begin_in, int end_in,
   }
 }
 
-// Harvest one row of a Stan Math precomputed-gradient output vari into `row`.
-// Chains only `output` and resets `output->adj_` after `harvest_inputs(row)`
-// reads and clears each active input vari's adjoint.
-template <typename HarvestInputs>
-void harvest_precomputed_jacobian_row(stan::math::vari* output, double* row,
-                                      HarvestInputs&& harvest_inputs) {
-  output->adj_ = 1.0;
-  output->chain();
-  harvest_inputs(row);
-  output->adj_ = 0.0;
+// The optional inputs that Stan Math's cvodes_set_options gives every CVODES
+// solve (in its reverse-mode cvodes_utils.hpp), with its checks.
+inline void set_cvodes_options(void* cvodes_mem, long max_num_steps) {
+  using stan::math::cvodes_check;
+  CHECK_CVODES_CALL(CVodeSetMaxNumSteps(cvodes_mem, max_num_steps));
+  double init_step = 0;
+  CHECK_CVODES_CALL(CVodeSetInitStep(cvodes_mem, init_step));
+  long max_err_test_fails = 20;  // NOLINT(runtime/int)
+  CHECK_CVODES_CALL(CVodeSetMaxErrTestFails(cvodes_mem, max_err_test_fails));
+  long max_conv_fails = 50;  // NOLINT(runtime/int)
+  CHECK_CVODES_CALL(CVodeSetMaxConvFails(cvodes_mem, max_conv_fails));
 }
 
 }  // namespace stanli

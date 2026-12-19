@@ -1,0 +1,1133 @@
+// Stateful solver kernels (ode_rk45, ode_bdf, ode_adams, ode_adjoint_tol_ctl,
+// algebra_solver, dae_tol) inside loops with parameter arguments: per-site
+// LIFO state stack matching across For, While, nested loops, and conditional
+// branches; clean reset on reject() and callback errors; parity against
+// unrolled models and finite differences; non-loop single-slot preservation;
+// and OP_PAR_FOR keeping stateful loops sequential.
+#include "expect.hpp"
+#include "stanlir_census.hpp"
+
+#include <stanli/compile.hpp>
+#include <stanli/data.hpp>
+#include <stanli/parfor_loop.hpp>
+#include <stanli/stanc_result.hpp>
+#include <stanli/stanlir.hpp>
+#include <stanli/stanlir_core.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_model_runner.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace stanli;
+
+namespace {
+
+std::string stanc(const std::string& name, const std::string& src) {
+  const StancResult r = embedded_stanc_compile(
+      src.c_str(), (name + ".stan").c_str(), nullptr, 0, 0);
+  if (!r.mir) {
+    std::fprintf(stderr, "%s: stanc3: %s\n", name.c_str(), r.error.c_str());
+    throw std::runtime_error(name + " did not compile");
+  }
+  return *r.mir;
+}
+
+CompiledModel compile_source(const std::string& name, const std::string& src,
+                             const std::string& data_json = "{}") {
+  return compile_model(stanc(name, src), DataMap::from_json(data_json));
+}
+
+struct Eval {
+  double lp = 0.0;
+  std::vector<double> grad;
+};
+
+Eval eval_grad(Executor& ex, const std::vector<double>& params) {
+  Eval out;
+  out.grad.assign(params.size(), 0.0);
+  ex.set_values(0, params.data(), params.size());
+  out.lp = ex.gradient(out.grad.data());
+  return out;
+}
+
+double eval_values_only(Executor& ex, const std::vector<double>& params) {
+  ex.set_values(0, params.data(), params.size());
+  return ex.forward_value_only();
+}
+
+std::vector<double> finite_diff_grad(Executor& ex,
+                                     const std::vector<double>& params,
+                                     double h = 1e-6) {
+  std::vector<double> g(params.size(), 0.0);
+  std::vector<double> p = params;
+  for (size_t i = 0; i < params.size(); ++i) {
+    p[i] = params[i] + h;
+    const double lp_plus = eval_values_only(ex, p);
+    p[i] = params[i] - h;
+    const double lp_minus = eval_values_only(ex, p);
+    p[i] = params[i];
+    g[i] = (lp_plus - lp_minus) / (2.0 * h);
+  }
+  return g;
+}
+
+void check_close_vec(const std::string& label, const std::vector<double>& got,
+                     const std::vector<double>& want, double tol) {
+  if (got.size() != want.size()) {
+    expect_true(label + " size mismatch", false);
+    return;
+  }
+  for (size_t i = 0; i < got.size(); ++i) {
+    const double scale = 1.0 + std::fabs(want[i]);
+    const double err = std::fabs(got[i] - want[i]);
+    if (!(err <= tol * scale)) {
+      std::fprintf(stderr, "  %s[%zu]: got=%.17g want=%.17g err=%.3e\n",
+                   label.c_str(), i, got[i], want[i], err);
+      expect_true(label + " within tolerance", false);
+      return;
+    }
+  }
+  expect_true(label + " within tolerance", true);
+}
+
+void check_close_scalar(const std::string& label, double got, double want,
+                        double tol) {
+  const double err = std::fabs(got - want);
+  const double scale = 1.0 + std::fabs(want);
+  if (!(err <= tol * scale)) {
+    std::fprintf(stderr, "  %s: got=%.17g want=%.17g err=%.3e\n", label.c_str(),
+                 got, want, err);
+  }
+  expect_true(label + " within tolerance", err <= tol * scale);
+}
+
+bool any_site_has_state_stack(const CompiledModel& cm, uint16_t opcode) {
+  for (const ir::KernelSite* s : testutil::direct_sites(cm.program))
+    if (s->opcode == opcode && s->state_stack) return true;
+  return false;
+}
+
+std::string make_decay_data(int n) {
+  std::string ts = "[";
+  std::string y = "[";
+  for (int i = 0; i < n; ++i) {
+    if (i > 0) {
+      ts += ", ";
+      y += ", ";
+    }
+    const double t = 0.1 * (i + 1);
+    const double val = std::exp(-0.4 * t) + 0.02 * std::sin(1.3 * i);
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.12g", t);
+    ts += buf;
+    std::snprintf(buf, sizeof(buf), "%.12g", val);
+    y += buf;
+  }
+  ts += "]";
+  y += "]";
+  return "{\"N\": " + std::to_string(n) + ", \"ts\": " + ts +
+         ", \"yobs\": " + y + "}";
+}
+
+std::string make_decay_loop_stan(const std::string& solver_call) {
+  return R"(
+functions {
+  vector decay(real t, vector y, real k) {
+    vector[1] dy;
+    dy[1] = -k * y[1];
+    return dy;
+  }
+}
+data {
+  int<lower=1> N;
+  array[N] real ts;
+  array[N] real yobs;
+}
+parameters {
+  real<lower=0> k;
+  real<lower=0> s;
+}
+model {
+  vector[1] y0 = [1.0]';
+  k ~ normal(0.5, 1.0);
+  s ~ normal(0.2, 0.5);
+  for (n in 1:N) {
+    array[1] vector[1] yh = )" +
+         solver_call + R"(;
+    yobs[n] ~ normal(yh[1][1], s);
+  }
+}
+)";
+}
+
+std::string make_decay_unrolled_stan(int n, const std::string& solver_call) {
+  // Replace ts[n] with ts[i] inside each unrolled block.
+  std::string unrolled;
+  for (int i = 1; i <= n; ++i) {
+    std::string call = solver_call;
+    const std::string needle = "ts[n]";
+    const size_t pos = call.find(needle);
+    if (pos != std::string::npos)
+      call.replace(pos, needle.size(), "ts[" + std::to_string(i) + "]");
+    unrolled += "  {\n    array[1] vector[1] yh = " + call + ";\n    yobs[" +
+                std::to_string(i) + "] ~ normal(yh[1][1], s);\n  }\n";
+  }
+  return R"(
+functions {
+  vector decay(real t, vector y, real k) {
+    vector[1] dy;
+    dy[1] = -k * y[1];
+    return dy;
+  }
+}
+data {
+  int<lower=1> N;
+  array[N] real ts;
+  array[N] real yobs;
+}
+parameters {
+  real<lower=0> k;
+  real<lower=0> s;
+}
+model {
+  vector[1] y0 = [1.0]';
+  k ~ normal(0.5, 1.0);
+  s ~ normal(0.2, 0.5);
+)" + unrolled +
+         "}\n";
+}
+
+void test_ode_for_loop(const std::string& label, const std::string& call, int n,
+                       double unroll_tol, double fd_tol,
+                       bool check_not_parfor = false) {
+  const std::string data = make_decay_data(n);
+  CompiledModel loop_cm = [&] {
+    if (!check_not_parfor)
+      return compile_source(label + "_loop", make_decay_loop_stan(call), data);
+    // Force aggressive loop outlining threshold to confirm stateful ODE loops
+    // are still kept sequential.
+    ChunkScope force(ChunkLayer::Loop, 4);
+    return compile_source(label + "_loop", make_decay_loop_stan(call), data);
+  }();
+  expect_true(label + " enables state_stack",
+              any_site_has_state_stack(loop_cm, OP_ODE) ||
+                  any_site_has_state_stack(loop_cm, OP_ODE_ADJOINT));
+  if (check_not_parfor)
+    expect_true(label + " stays sequential (not outlined into OP_PAR_FOR)",
+                loop_cm.parfor_chunks.empty());
+
+  CompiledModel unrolled_cm = compile_source(
+      label + "_unrolled", make_decay_unrolled_stan(n, call), data);
+  expect_true(label + " unrolled stays single-slot (state_stack == false)",
+              !any_site_has_state_stack(unrolled_cm, OP_ODE) &&
+                  !any_site_has_state_stack(unrolled_cm, OP_ODE_ADJOINT));
+
+  Executor loop_ex(std::move(loop_cm.program));
+  Executor unrolled_ex(std::move(unrolled_cm.program));
+
+  const std::vector<std::vector<double>> pts = {
+      {std::log(0.45), std::log(0.15)},
+      {std::log(1.2), std::log(0.3)},
+      {std::log(0.12), std::log(0.08)},
+  };
+  for (size_t i = 0; i < pts.size(); ++i) {
+    const std::string tag = label + " pt" + std::to_string(i);
+    // Interleave values-only log_prob calls with gradient calls to confirm
+    // plain Forward calls do not push or corrupt the state stack.
+    const double lp_only = eval_values_only(loop_ex, pts[i]);
+    const Eval got = eval_grad(loop_ex, pts[i]);
+    const Eval want = eval_grad(unrolled_ex, pts[i]);
+    check_close_scalar(tag + " values_only vs grad lp", lp_only, got.lp, 1e-6);
+    check_close_scalar(tag + " lp vs unrolled", got.lp, want.lp, unroll_tol);
+    check_close_vec(tag + " grad vs unrolled", got.grad, want.grad, unroll_tol);
+    if (i == 0) {
+      const std::vector<double> fd = finite_diff_grad(loop_ex, pts[i]);
+      check_close_vec(tag + " grad vs fd", got.grad, fd, fd_tol);
+    }
+  }
+}
+
+void test_conditional_if_in_loop() {
+  const std::string src = R"(
+functions {
+  vector decay(real t, vector y, real k) {
+    vector[1] dy;
+    dy[1] = -k * y[1];
+    return dy;
+  }
+}
+data {
+  int<lower=1> N;
+  array[N] int use_ode;
+  array[N] real ts;
+  array[N] real yobs;
+}
+parameters {
+  real<lower=0> k;
+  real<lower=0> s;
+}
+model {
+  vector[1] y0 = [1.0]';
+  k ~ normal(0.5, 1.0);
+  s ~ normal(0.2, 0.5);
+  for (n in 1:N) {
+    if (use_ode[n]) {
+      array[1] vector[1] yh = ode_rk45(decay, y0, 0.0, {ts[n]}, k);
+      yobs[n] ~ normal(yh[1][1] * (1.0 + 0.1 * n), s);
+    } else {
+      yobs[n] ~ normal(exp(-0.3 * ts[n]), s);
+    }
+  }
+}
+)";
+  const std::string unrolled_src = R"(
+functions {
+  vector decay(real t, vector y, real k) {
+    vector[1] dy;
+    dy[1] = -k * y[1];
+    return dy;
+  }
+}
+data {
+  int<lower=1> N;
+  array[N] int use_ode;
+  array[N] real ts;
+  array[N] real yobs;
+}
+parameters {
+  real<lower=0> k;
+  real<lower=0> s;
+}
+model {
+  vector[1] y0 = [1.0]';
+  k ~ normal(0.5, 1.0);
+  s ~ normal(0.2, 0.5);
+  { array[1] vector[1] yh = ode_rk45(decay, y0, 0.0, {ts[1]}, k); yobs[1] ~ normal(yh[1][1] * 1.1, s); }
+  yobs[2] ~ normal(exp(-0.3 * ts[2]), s);
+  { array[1] vector[1] yh = ode_rk45(decay, y0, 0.0, {ts[3]}, k); yobs[3] ~ normal(yh[1][1] * 1.3, s); }
+  { array[1] vector[1] yh = ode_rk45(decay, y0, 0.0, {ts[4]}, k); yobs[4] ~ normal(yh[1][1] * 1.4, s); }
+  yobs[5] ~ normal(exp(-0.3 * ts[5]), s);
+  yobs[6] ~ normal(exp(-0.3 * ts[6]), s);
+  { array[1] vector[1] yh = ode_rk45(decay, y0, 0.0, {ts[7]}, k); yobs[7] ~ normal(yh[1][1] * 1.7, s); }
+  yobs[8] ~ normal(exp(-0.3 * ts[8]), s);
+}
+)";
+  const std::string data =
+      R"({"N": 8, "use_ode": [1, 0, 1, 1, 0, 0, 1, 0],
+           "ts": [0.15, 0.3, 0.45, 0.7, 0.9, 1.1, 1.4, 1.6],
+           "yobs": [0.95, 0.91, 0.85, 0.78, 0.74, 0.70, 0.65, 0.60]})";
+  CompiledModel loop_cm = compile_source("if_ode_loop", src, data);
+  CompiledModel unrolled_cm =
+      compile_source("if_ode_unrolled", unrolled_src, data);
+  Executor loop_ex(std::move(loop_cm.program));
+  Executor unrolled_ex(std::move(unrolled_cm.program));
+
+  const std::vector<double> p = {std::log(0.6), std::log(0.2)};
+  const Eval got = eval_grad(loop_ex, p);
+  const Eval want = eval_grad(unrolled_ex, p);
+  const std::vector<double> fd = finite_diff_grad(loop_ex, p);
+  check_close_scalar("if_in_loop lp vs unrolled", got.lp, want.lp, 1e-12);
+  check_close_vec("if_in_loop grad vs unrolled", got.grad, want.grad, 1e-12);
+  check_close_vec("if_in_loop grad vs fd", got.grad, fd, 1e-5);
+}
+
+void test_nested_loops() {
+  const std::string src = R"(
+functions {
+  vector decay(real t, vector y, real k) {
+    vector[1] dy;
+    dy[1] = -k * y[1];
+    return dy;
+  }
+}
+data {
+  int<lower=1> G;
+  int<lower=1> N;
+  array[G, N] real ts;
+  array[G, N] real yobs;
+}
+parameters {
+  vector<lower=0>[G] k;
+  real<lower=0> s;
+}
+model {
+  vector[1] y0 = [1.0]';
+  k ~ normal(0.5, 1.0);
+  s ~ normal(0.2, 0.5);
+  for (g in 1:G) {
+    for (n in 1:N) {
+      array[1] vector[1] yh = ode_rk45(decay, y0, 0.0, {ts[g, n]}, k[g]);
+      yobs[g, n] ~ normal(yh[1][1], s);
+    }
+  }
+}
+)";
+  const std::string unrolled_src = R"(
+functions {
+  vector decay(real t, vector y, real k) {
+    vector[1] dy;
+    dy[1] = -k * y[1];
+    return dy;
+  }
+}
+data {
+  int<lower=1> G;
+  int<lower=1> N;
+  array[G, N] real ts;
+  array[G, N] real yobs;
+}
+parameters {
+  vector<lower=0>[G] k;
+  real<lower=0> s;
+}
+model {
+  vector[1] y0 = [1.0]';
+  k ~ normal(0.5, 1.0);
+  s ~ normal(0.2, 0.5);
+  { array[1] vector[1] yh = ode_rk45(decay, y0, 0.0, {ts[1, 1]}, k[1]); yobs[1, 1] ~ normal(yh[1][1], s); }
+  { array[1] vector[1] yh = ode_rk45(decay, y0, 0.0, {ts[1, 2]}, k[1]); yobs[1, 2] ~ normal(yh[1][1], s); }
+  { array[1] vector[1] yh = ode_rk45(decay, y0, 0.0, {ts[1, 3]}, k[1]); yobs[1, 3] ~ normal(yh[1][1], s); }
+  { array[1] vector[1] yh = ode_rk45(decay, y0, 0.0, {ts[2, 1]}, k[2]); yobs[2, 1] ~ normal(yh[1][1], s); }
+  { array[1] vector[1] yh = ode_rk45(decay, y0, 0.0, {ts[2, 2]}, k[2]); yobs[2, 2] ~ normal(yh[1][1], s); }
+  { array[1] vector[1] yh = ode_rk45(decay, y0, 0.0, {ts[2, 3]}, k[2]); yobs[2, 3] ~ normal(yh[1][1], s); }
+  { array[1] vector[1] yh = ode_rk45(decay, y0, 0.0, {ts[3, 1]}, k[3]); yobs[3, 1] ~ normal(yh[1][1], s); }
+  { array[1] vector[1] yh = ode_rk45(decay, y0, 0.0, {ts[3, 2]}, k[3]); yobs[3, 2] ~ normal(yh[1][1], s); }
+  { array[1] vector[1] yh = ode_rk45(decay, y0, 0.0, {ts[3, 3]}, k[3]); yobs[3, 3] ~ normal(yh[1][1], s); }
+}
+)";
+  const std::string data =
+      R"({"G": 3, "N": 3,
+           "ts": [[0.2, 0.5, 0.9], [0.1, 0.4, 0.8], [0.3, 0.7, 1.2]],
+           "yobs": [[0.92, 0.82, 0.70], [0.95, 0.80, 0.63], [0.78, 0.55, 0.36]]})";
+  CompiledModel loop_cm = compile_source("nested_ode_loop", src, data);
+  CompiledModel unrolled_cm =
+      compile_source("nested_ode_unrolled", unrolled_src, data);
+  Executor loop_ex(std::move(loop_cm.program));
+  Executor unrolled_ex(std::move(unrolled_cm.program));
+
+  const std::vector<double> p = {std::log(0.35), std::log(0.55), std::log(0.85),
+                                 std::log(0.18)};
+  const Eval got = eval_grad(loop_ex, p);
+  const Eval want = eval_grad(unrolled_ex, p);
+  const std::vector<double> fd = finite_diff_grad(loop_ex, p);
+  check_close_scalar("nested_loops lp vs unrolled", got.lp, want.lp, 1e-12);
+  check_close_vec("nested_loops grad vs unrolled", got.grad, want.grad, 1e-12);
+  check_close_vec("nested_loops grad vs fd", got.grad, fd, 1e-5);
+}
+
+void test_while_loop() {
+  const std::string src = R"(
+functions {
+  vector decay(real t, vector y, real k) {
+    vector[1] dy;
+    dy[1] = -k * y[1];
+    return dy;
+  }
+}
+data {
+  int<lower=1> N;
+  array[N] real ts;
+  array[N] real yobs;
+}
+parameters {
+  real<lower=0> k;
+  real<lower=0> s;
+}
+model {
+  vector[1] y0 = [1.0]';
+  k ~ normal(0.5, 1.0);
+  s ~ normal(0.2, 0.5);
+  int n = 1;
+  while (n <= N) {
+    array[1] vector[1] yh = ode_rk45(decay, y0, 0.0, {ts[n]}, k);
+    yobs[n] ~ normal(yh[1][1], s);
+    n += 1;
+  }
+}
+)";
+  const std::string data = make_decay_data(6);
+  CompiledModel loop_cm = compile_source("while_ode_loop", src, data);
+  CompiledModel unrolled_cm = compile_source(
+      "while_ode_unrolled",
+      make_decay_unrolled_stan(6, "ode_rk45(decay, y0, 0.0, {ts[n]}, k)"),
+      data);
+  Executor loop_ex(std::move(loop_cm.program));
+  Executor unrolled_ex(std::move(unrolled_cm.program));
+
+  const std::vector<double> p = {std::log(0.5), std::log(0.2)};
+  const Eval got = eval_grad(loop_ex, p);
+  const Eval want = eval_grad(unrolled_ex, p);
+  const std::vector<double> fd = finite_diff_grad(loop_ex, p);
+  check_close_scalar("while_loop lp vs unrolled", got.lp, want.lp, 1e-12);
+  check_close_vec("while_loop grad vs unrolled", got.grad, want.grad, 1e-12);
+  check_close_vec("while_loop grad vs fd", got.grad, fd, 1e-5);
+}
+
+void test_reject_and_recovery(const std::string& label,
+                              const std::string& solver_call, bool use_rhs_fail,
+                              double tol) {
+  const std::string src =
+      R"(
+functions {
+  vector decay(real t, vector y, real k, int fail_now) {
+    if (fail_now && k > 1.5)
+      reject("rhs rejected mid-loop");
+    vector[1] dy;
+    dy[1] = -k * y[1];
+    return dy;
+  }
+}
+data {
+  int<lower=1> N;
+  array[N] real ts;
+  array[N] real yobs;
+}
+parameters {
+  real<lower=0> k;
+  real<lower=0> s;
+}
+model {
+  vector[1] y0 = [1.0]';
+  k ~ normal(0.5, 1.0);
+  s ~ normal(0.2, 0.5);
+  for (n in 1:N) {
+    int fail_now = )" +
+      std::string(use_rhs_fail ? "n == 5" : "0") +
+      R"(;
+    array[1] vector[1] yh = )" +
+      solver_call + R"(;
+)" +
+      (use_rhs_fail
+           ? ""
+           : "    if (n == 5 && k > 1.5) reject(\"mid-loop reject\");\n") +
+      R"(    yobs[n] ~ normal(yh[1][1], s);
+  }
+}
+)";
+  const std::string data = make_decay_data(10);
+  CompiledModel cm = compile_source(label, src, data);
+  Executor ex(std::move(cm.program));
+
+  const std::vector<double> good_p = {std::log(0.45), std::log(0.15)};
+  const std::vector<double> bad_p = {std::log(2.5), std::log(0.15)};
+
+  const Eval baseline = eval_grad(ex, good_p);
+  const double baseline_val = eval_values_only(ex, good_p);
+  // Trigger mid-loop rejection multiple times (both grad and values-only).
+  for (int rep = 0; rep < 3; ++rep) {
+    bool threw_val = false;
+    try {
+      (void)eval_values_only(ex, bad_p);
+    } catch (const std::exception&) {
+      threw_val = true;
+    }
+    expect_true(
+        label + " values_only throws on bad_p rep " + std::to_string(rep),
+        threw_val);
+
+    const double lp_after_val = eval_values_only(ex, good_p);
+    check_close_scalar(
+        label + " values_only recovered rep " + std::to_string(rep),
+        lp_after_val, baseline_val, tol);
+
+    bool threw_grad = false;
+    try {
+      (void)eval_grad(ex, bad_p);
+    } catch (const std::exception&) {
+      threw_grad = true;
+    }
+    expect_true(label + " grad throws on bad_p rep " + std::to_string(rep),
+                threw_grad);
+
+    const Eval after = eval_grad(ex, good_p);
+    check_close_scalar(label + " lp recovered rep " + std::to_string(rep),
+                       after.lp, baseline.lp, tol);
+    check_close_vec(label + " grad recovered rep " + std::to_string(rep),
+                    after.grad, baseline.grad, tol);
+  }
+}
+
+void test_algebra_solver_in_loop() {
+  const std::string src = R"(
+functions {
+  vector sys(vector y, vector theta, data array[] real x_r,
+             data array[] int x_i) {
+    vector[1] res;
+    res[1] = y[1] * y[1] - theta[1];
+    return res;
+  }
+}
+data {
+  int<lower=1> N;
+  array[N] real scale;
+  array[N] real yobs;
+}
+transformed data {
+  array[0] real x_r;
+  array[0] int x_i;
+}
+parameters {
+  real<lower=0> a;
+  real<lower=0> s;
+}
+model {
+  a ~ normal(2.0, 1.0);
+  s ~ normal(0.2, 0.5);
+  vector[1] y_guess = [1.5]';
+  for (n in 1:N) {
+    vector[1] sol = algebra_solver(sys, y_guess, [a * scale[n]]', x_r, x_i);
+    yobs[n] ~ normal(sol[1], s);
+  }
+}
+)";
+  const std::string data =
+      R"({"N": 5, "scale": [0.5, 1.0, 1.5, 2.0, 2.5],
+           "yobs": [1.0, 1.41, 1.73, 2.0, 2.24]})";
+  CompiledModel cm = compile_source("algebra_in_loop", src, data);
+  expect_true("algebra_solver enables state_stack",
+              any_site_has_state_stack(cm, OP_ALGEBRA_SOLVER));
+  Executor ex(std::move(cm.program));
+  const std::vector<double> p = {std::log(2.1), std::log(0.2)};
+  const Eval got = eval_grad(ex, p);
+  const std::vector<double> fd = finite_diff_grad(ex, p);
+  check_close_vec("algebra_in_loop grad vs fd", got.grad, fd, 1e-5);
+}
+
+void test_dae_in_loop() {
+  const std::string src = R"(
+functions {
+  vector res_fn(real t, vector yy, vector yp, real k) {
+    vector[1] r;
+    r[1] = yp[1] + k * yy[1];
+    return r;
+  }
+}
+data {
+  int<lower=1> N;
+  array[N] real yobs;
+}
+parameters {
+  real<lower=0> k;
+  real<lower=0> s;
+}
+model {
+  k ~ normal(0.5, 1.0);
+  s ~ normal(0.2, 0.5);
+  for (n in 1:N) {
+    vector[1] yy0 = [1.0 + 0.1 * n]';
+    vector[1] yp0 = [-k * (1.0 + 0.1 * n)]';
+    array[1] vector[1] sol = dae(res_fn, yy0, yp0, 0.0, {0.5}, k);
+    yobs[n] ~ normal(sol[1][1], s);
+  }
+}
+)";
+  const std::string data = R"({"N": 4, "yobs": [0.85, 0.92, 1.01, 1.09]})";
+  CompiledModel cm = compile_source("dae_in_loop", src, data);
+  expect_true("dae enables state_stack", any_site_has_state_stack(cm, OP_DAE));
+  Executor ex(std::move(cm.program));
+  const std::vector<double> p = {std::log(0.5), std::log(0.2)};
+  const Eval got = eval_grad(ex, p);
+  const std::vector<double> fd = finite_diff_grad(ex, p);
+  check_close_vec("dae_in_loop grad vs fd", got.grad, fd, 1e-5);
+}
+
+// Instrumented stateful kernel that records a unique trip marker per forward
+// call into its KernelState and verifies strict LIFO matching on backward, as
+// well as discard_pending() on reject/reset unwind.
+struct TripLog {
+  std::vector<int64_t> pushed;
+  std::vector<int64_t> popped;
+  int64_t discarded = 0;
+  int64_t mismatch = 0;
+
+  void reset() {
+    pushed.clear();
+    popped.clear();
+    discarded = 0;
+    mismatch = 0;
+  }
+};
+
+struct TripState : KernelState {
+  TripLog* log = nullptr;
+  int64_t marker = -1;
+  bool active = false;
+
+  explicit TripState(TripLog* l) : log(l) {}
+
+  void discard_pending() noexcept override {
+    if (active) {
+      if (log) ++log->discarded;
+      active = false;
+      marker = -1;
+    }
+  }
+};
+
+KernelState* make_trip_state(const KernelShape& shape) {
+  auto* log = static_cast<TripLog*>(const_cast<void*>(shape.udata));
+  return new TripState(log);
+}
+
+void trip_fwd(KernelCtx& ctx) {
+  const double x = ctx.in[0].data[0];
+  const double tag = ctx.in[1].data[0];
+  ctx.out.data[0] = x * tag;
+  if (ctx.state && !values_only(ctx)) {
+    auto* st = static_cast<TripState*>(ctx.state);
+    const int64_t marker = static_cast<int64_t>(std::llround(tag));
+    st->marker = marker;
+    st->active = true;
+    if (st->log) st->log->pushed.push_back(marker);
+  }
+}
+
+void trip_bwd(KernelCtx& ctx) {
+  const double tag = ctx.in[1].data[0];
+  const int64_t expected = static_cast<int64_t>(std::llround(tag));
+  if (ctx.state) {
+    auto* st = static_cast<TripState*>(ctx.state);
+    if (!st->active || st->marker != expected) {
+      std::fprintf(stderr,
+                   "trip_bwd LIFO mismatch: active=%d got=%lld want=%lld\n",
+                   (int)st->active, (long long)st->marker, (long long)expected);
+      if (st->log) ++st->log->mismatch;
+    }
+    if (st->log) st->log->popped.push_back(st->marker);
+  } else {
+    std::fprintf(stderr, "trip_bwd missing KernelState\n");
+  }
+  if (ctx.in_adj[0].data) ctx.in_adj[0].data[0] += ctx.out_adj * tag;
+}
+
+uint32_t add_trip_site(ir::Builder& b, TripLog* log) {
+  ir::KernelSite site;
+  site.opcode = OP_ADD;
+  site.n_in = 2;
+  site.in_len[0] = 1;
+  site.in_len[1] = 1;
+  site.out_len = 1;
+  site.scratch_len = 0;
+  site.adjoint_mask = 0x1;
+  site.stateful = true;
+  site.forward = trip_fwd;
+  site.backward = trip_bwd;
+  site.make_state = make_trip_state;
+  site.udata = std::shared_ptr<const void>(log, [](const void*) {});
+  return b.add_site(std::move(site));
+}
+
+void expect_lifo_order(const std::string& label, const TripLog& log,
+                       const std::vector<int64_t>& want_pushed,
+                       size_t sweeps = 1) {
+  expect_true(label + " no LIFO mismatch", log.mismatch == 0);
+  expect_true(label + " pushed sequence matches", log.pushed == want_pushed);
+  std::vector<int64_t> want_popped;
+  want_popped.reserve(want_pushed.size() * sweeps);
+  for (size_t s = 0; s < sweeps; ++s)
+    for (auto it = want_pushed.rbegin(); it != want_pushed.rend(); ++it)
+      want_popped.push_back(*it);
+  expect_true(label + " popped LIFO sequence matches",
+              log.popped == want_popped);
+}
+
+void attach_jit_if_enabled(ir::InterpRunner& runner, const ir::Module& m,
+                           const ir::AdResult& ad, uint32_t plain_fn,
+                           const char* label, bool jacobian = false) {
+  const char* force = std::getenv("STANLI_JIT_FORCE");
+  if (!force || std::string(force) == "0" || !ir::jit_available()) return;
+  ir::JitPolicy pol;
+  pol.mode = ir::JitMode::Force;
+  ir::JitEntries e;
+  e.fwd = ad.fwdbwd_fn != ir::kNone ? ad.fwdbwd_fn : ad.fwd_fn;
+  e.bwd = ad.fwdbwd_fn != ir::kNone ? ir::kNone : ad.bwd_fn;
+  e.write_array = plain_fn;
+  e.jacobian = jacobian;
+  auto code = ir::JitRunner::compile(m, e, pol, label);
+  expect_true(std::string(label) + " JIT compiled", code && code->compiled());
+  if (code) runner.set_jit(std::move(code));
+}
+
+void test_instrumented_break_continue() {
+  using namespace ir;
+  TripLog log;
+  Module m;
+  Builder b(m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId x = b.param(Type::scalar(), true, true);
+  const uint32_t sid = add_trip_site(b, &log);
+  const ValueId zero = b.constant_i32(0);
+  const ValueId one = b.constant_i32(1);
+  const ValueId two = b.constant_i32(2);
+  const ValueId five = b.constant_i32(5);
+  const ValueId six = b.constant_i32(6);
+  const ValueId eight = b.constant_i32(8);
+  const ValueId base = b.constant(100.0);
+
+  // while (i < 8 && active):
+  //   if (i == 2 || i == 5) continue;
+  //   if (i == 6) break;
+  //   target += trip(x, 100 + i);
+  b.while_loop(
+      {zero, one},
+      [&](const std::vector<ValueId>& c)
+          -> std::pair<ValueId, std::vector<ValueId>> {
+        const ValueId lt = b.cmp(CmpOp::Lt, c[0], eight);
+        const ValueId act = b.cmp(CmpOp::Ne, c[1], zero);
+        const ValueId go = b.select(lt, act, lt);
+        return {go, c};
+      },
+      [&](const std::vector<ValueId>& c) -> std::vector<ValueId> {
+        const ValueId i = c[0];
+        const ValueId active = c[1];
+        const ValueId is_break = b.cmp(CmpOp::Eq, i, six);
+        const ValueId next_active = b.select(is_break, zero, active);
+        const ValueId skip2 = b.cmp(CmpOp::Eq, i, two);
+        const ValueId skip5 = b.cmp(CmpOp::Eq, i, five);
+        const ValueId skip = b.select(skip2, skip2, skip5);
+        const ValueId suppress = b.select(skip, skip, is_break);
+        b.if_else(
+            suppress, [&] { return std::vector<ValueId>{}; },
+            [&] {
+              const ValueId tag =
+                  b.binary(BinaryOp::Add, base, b.cast(CastOp::ToF64, i));
+              const ValueId y =
+                  b.call_kernel(sid, {x, tag}, {Type::scalar()})[0];
+              b.target_add(y);
+              return std::vector<ValueId>{};
+            });
+        return {b.binary(BinaryOp::IAdd, i, one), next_active};
+      });
+  b.set_results({});
+  const AdResult ad = build_reverse_ad(m, fn);
+  lower_to_core(m);
+  expect_true("break_continue enables state_stack", m.sites[sid].state_stack);
+
+  InterpRunner runner(m, ad, fn);
+  attach_jit_if_enabled(runner, m, ad, fn, "break_continue");
+  const double p = 1.7;
+  double grad = 0.0;
+  log.reset();
+  const double lp = runner.gradient(&p, 1.0, &grad);
+  const std::vector<int64_t> want = {100, 101, 103, 104};
+  expect_lifo_order("break_continue", log, want);
+  expect_true("break_continue normal completion has 0 discards",
+              log.discarded == 0);
+  const double sum_tags = 100.0 + 101.0 + 103.0 + 104.0;
+  check_close_scalar("break_continue lp", lp, p * sum_tags, 1e-12);
+  check_close_scalar("break_continue grad", grad, sum_tags, 1e-12);
+}
+
+void test_instrumented_zero_trip() {
+  using namespace ir;
+  TripLog log;
+  Module m;
+  Builder b(m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId x = b.param(Type::scalar(), true, true);
+  const uint32_t sid = add_trip_site(b, &log);
+  const ValueId zero = b.constant_i32(0);
+  const ValueId one = b.constant_i32(1);
+
+  // Zero-trip for_loop (1:0).
+  b.for_loop(one, zero, {}, [&](ValueId iv, const std::vector<ValueId>&) {
+    const ValueId tag =
+        b.binary(BinaryOp::Add, b.constant(200.0), b.cast(CastOp::ToF64, iv));
+    b.target_add(b.call_kernel(sid, {x, tag}, {Type::scalar()})[0]);
+    return std::vector<ValueId>{};
+  });
+  // Zero-trip while_loop (condition false on entry).
+  b.while_loop(
+      {zero},
+      [&](const std::vector<ValueId>& c)
+          -> std::pair<ValueId, std::vector<ValueId>> {
+        return {b.cmp(CmpOp::Lt, c[0], zero), c};
+      },
+      [&](const std::vector<ValueId>& c) -> std::vector<ValueId> {
+        b.target_add(
+            b.call_kernel(sid, {x, b.constant(300.0)}, {Type::scalar()})[0]);
+        return c;
+      });
+  b.target_add(b.binary(BinaryOp::Mul, x, b.constant(2.5)));
+  b.set_results({});
+  const AdResult ad = build_reverse_ad(m, fn);
+  lower_to_core(m);
+  expect_true("zero_trip enables state_stack", m.sites[sid].state_stack);
+
+  InterpRunner runner(m, ad, fn);
+  attach_jit_if_enabled(runner, m, ad, fn, "zero_trip");
+  const double p = 3.0;
+  double grad = 0.0;
+  log.reset();
+  const double lp = runner.gradient(&p, 1.0, &grad);
+  expect_lifo_order("zero_trip", log, {});
+  expect_true("zero_trip has 0 discards", log.discarded == 0);
+  check_close_scalar("zero_trip lp", lp, 7.5, 1e-12);
+  check_close_scalar("zero_trip grad", grad, 2.5, 1e-12);
+}
+
+void test_instrumented_shared_site() {
+  using namespace ir;
+  TripLog log;
+  Module m;
+  Builder b(m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId x = b.param(Type::scalar(), true, true);
+  const uint32_t sid = add_trip_site(b, &log);
+
+  // Non-repeated call BEFORE any repeated region: exercises plan_rev flipping
+  // state_stack from false to true mid-analysis and clone_into updating it.
+  b.target_add(b.call_kernel(sid, {x, b.constant(10.0)}, {Type::scalar()})[0]);
+
+  // Repeated for_loop (20, 21, 22).
+  b.for_loop(b.constant_i32(0), b.constant_i32(2), {},
+             [&](ValueId iv, const std::vector<ValueId>&) {
+               const ValueId tag = b.binary(BinaryOp::Add, b.constant(20.0),
+                                            b.cast(CastOp::ToF64, iv));
+               b.target_add(b.call_kernel(sid, {x, tag}, {Type::scalar()})[0]);
+               return std::vector<ValueId>{};
+             });
+
+  // Parameter-dependent branch with shared site on both arms (30 vs 40).
+  const ValueId take_then = b.cmp(CmpOp::Gt, x, b.constant(0.0));
+  b.if_else(
+      take_then,
+      [&] {
+        b.target_add(
+            b.call_kernel(sid, {x, b.constant(30.0)}, {Type::scalar()})[0]);
+        return std::vector<ValueId>{};
+      },
+      [&] {
+        b.target_add(
+            b.call_kernel(sid, {x, b.constant(40.0)}, {Type::scalar()})[0]);
+        return std::vector<ValueId>{};
+      });
+
+  // Nested repeated loop sharing the same site (50, 51, 60, 61).
+  b.for_loop(
+      b.constant_i32(0), b.constant_i32(1), {},
+      [&](ValueId g, const std::vector<ValueId>&) {
+        const ValueId gbase = b.binary(BinaryOp::Add, b.constant(50.0),
+                                       b.binary(BinaryOp::Mul, b.constant(10.0),
+                                                b.cast(CastOp::ToF64, g)));
+        b.for_loop(
+            b.constant_i32(0), b.constant_i32(1), {},
+            [&](ValueId n, const std::vector<ValueId>&) {
+              const ValueId tag =
+                  b.binary(BinaryOp::Add, gbase, b.cast(CastOp::ToF64, n));
+              b.target_add(b.call_kernel(sid, {x, tag}, {Type::scalar()})[0]);
+              return std::vector<ValueId>{};
+            });
+        return std::vector<ValueId>{};
+      });
+
+  b.set_results({});
+  const AdResult ad = build_reverse_ad(m, fn);
+  lower_to_core(m);
+  expect_true("shared_site enables state_stack", m.sites[sid].state_stack);
+
+  InterpRunner runner(m, ad, fn);
+  attach_jit_if_enabled(runner, m, ad, fn, "shared_site");
+  {
+    const double p = 1.5;
+    double grad = 0.0;
+    log.reset();
+    const double lp = runner.gradient(&p, 1.0, &grad);
+    const std::vector<int64_t> want = {10, 20, 21, 22, 30, 50, 51, 60, 61};
+    expect_lifo_order("shared_site then-branch", log, want);
+    const double sum = 10 + 20 + 21 + 22 + 30 + 50 + 51 + 60 + 61;
+    check_close_scalar("shared_site then lp", lp, p * sum, 1e-12);
+    check_close_scalar("shared_site then grad", grad, sum, 1e-12);
+  }
+  {
+    const double p = -1.5;
+    double grad = 0.0;
+    log.reset();
+    const double lp = runner.gradient(&p, 1.0, &grad);
+    const std::vector<int64_t> want = {10, 20, 21, 22, 40, 50, 51, 60, 61};
+    expect_lifo_order("shared_site else-branch", log, want);
+    const double sum = 10 + 20 + 21 + 22 + 40 + 50 + 51 + 60 + 61;
+    check_close_scalar("shared_site else lp", lp, p * sum, 1e-12);
+    check_close_scalar("shared_site else grad", grad, sum, 1e-12);
+  }
+}
+
+void test_instrumented_multi_sweep_jacobian() {
+  using namespace ir;
+  TripLog log;
+  Module m;
+  Builder b(m);
+  const uint32_t fn = b.begin_function(FunctionRole::Callback);
+  const ValueId x0 = b.param(Type::scalar(), true, true);
+  const ValueId x1 = b.param(Type::scalar(), true, true);
+  const uint32_t sid = add_trip_site(b, &log);
+
+  // Compute y0 from a loop over x0 (tags 11, 12, 13), y1 from a loop over x1
+  // (tags 21, 22), and y2 = y0 * 2 + y1.
+  const ValueId y0 = b.for_loop(
+      b.constant_i32(1), b.constant_i32(3), {b.constant(0.0)},
+      [&](ValueId iv, const std::vector<ValueId>& acc) {
+        const ValueId tag = b.binary(BinaryOp::Add, b.constant(10.0),
+                                     b.cast(CastOp::ToF64, iv));
+        const ValueId t = b.call_kernel(sid, {x0, tag}, {Type::scalar()})[0];
+        return std::vector<ValueId>{b.binary(BinaryOp::Add, acc[0], t)};
+      })[0];
+  const ValueId y1 = b.for_loop(
+      b.constant_i32(1), b.constant_i32(2), {b.constant(0.0)},
+      [&](ValueId iv, const std::vector<ValueId>& acc) {
+        const ValueId tag = b.binary(BinaryOp::Add, b.constant(20.0),
+                                     b.cast(CastOp::ToF64, iv));
+        const ValueId t = b.call_kernel(sid, {x1, tag}, {Type::scalar()})[0];
+        return std::vector<ValueId>{b.binary(BinaryOp::Add, acc[0], t)};
+      })[0];
+  const ValueId y2 =
+      b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, y0, b.constant(2.0)), y1);
+  b.set_results({y0, y1, y2});
+
+  AdOptions opt;
+  opt.multi_sweep = true;
+  const AdResult ad = build_reverse_ad(m, fn, opt);
+  lower_to_core(m);
+  expect_true("multi_sweep enables state_stack", m.sites[sid].state_stack);
+
+  InterpRunner runner(m, ad, fn);
+  attach_jit_if_enabled(runner, m, ad, fn, "multi_sweep_jac", true);
+  const double in0 = 1.25, in1 = -0.5;
+  const double* inputs[2] = {&in0, &in1};
+  double res[3] = {};
+  double col0[3] = {}, col1[3] = {};
+  double* cols[2] = {col0, col1};
+  const int64_t strides[2] = {1, 1};
+  JacobianIo io{inputs, res, cols, strides};
+
+  const std::vector<int64_t> want_pushed = {11, 12, 13, 21, 22};
+  for (int call = 0; call < 2; ++call) {
+    log.reset();
+    runner.callback_jacobian(io);
+    expect_lifo_order("multi_sweep_jac call" + std::to_string(call), log,
+                      want_pushed, /*sweeps=*/3);
+    // On the second call, prepare() must discard the 5 slots retained from
+    // call 0's multi-sweep forward.
+    expect_true("multi_sweep_jac call" + std::to_string(call) + " discards",
+                log.discarded == (call == 0 ? 0 : (int64_t)want_pushed.size()));
+    check_close_scalar("jac res[0]", res[0], in0 * 36.0, 1e-12);
+    check_close_scalar("jac res[1]", res[1], in1 * 43.0, 1e-12);
+    check_close_scalar("jac res[2]", res[2], in0 * 72.0 + in1 * 43.0, 1e-12);
+    check_close_scalar("jac (0,0)", col0[0], 36.0, 1e-12);
+    check_close_scalar("jac (0,1)", col1[0], 0.0, 1e-12);
+    check_close_scalar("jac (1,0)", col0[1], 0.0, 1e-12);
+    check_close_scalar("jac (1,1)", col1[1], 43.0, 1e-12);
+    check_close_scalar("jac (2,0)", col0[2], 72.0, 1e-12);
+    check_close_scalar("jac (2,1)", col1[2], 43.0, 1e-12);
+  }
+}
+
+void test_instrumented_reject_discards_pending() {
+  using namespace ir;
+  TripLog log;
+  Module m;
+  Builder b(m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId x = b.param(Type::scalar(), true, true);
+  const uint32_t sid = add_trip_site(b, &log);
+
+  // Push 5 trips (0..4); reject when iv == 3 && x < 0 (after pushing 0, 1, 2).
+  b.for_loop(b.constant_i32(0), b.constant_i32(4), {},
+             [&](ValueId iv, const std::vector<ValueId>&) {
+               const ValueId is_trip3 = b.cmp(CmpOp::Eq, iv, b.constant_i32(3));
+               const ValueId is_bad_x = b.cmp(CmpOp::Lt, x, b.constant(0.0));
+               const ValueId fail = b.select(is_trip3, is_bad_x, is_trip3);
+               b.if_else(
+                   fail,
+                   [&] {
+                     b.reject("mid-loop instrumented reject");
+                     return std::vector<ValueId>{};
+                   },
+                   [&] { return std::vector<ValueId>{}; });
+               const ValueId tag = b.binary(BinaryOp::Add, b.constant(40.0),
+                                            b.cast(CastOp::ToF64, iv));
+               b.target_add(b.call_kernel(sid, {x, tag}, {Type::scalar()})[0]);
+               return std::vector<ValueId>{};
+             });
+  b.set_results({});
+  const AdResult ad = build_reverse_ad(m, fn);
+  lower_to_core(m);
+  expect_true("reject_discard enables state_stack", m.sites[sid].state_stack);
+
+  InterpRunner runner(m, ad, fn);
+  attach_jit_if_enabled(runner, m, ad, fn, "reject_discards");
+  log.reset();
+  const double bad_p = -1.0;
+  double grad = 0.0;
+  bool threw = false;
+  try {
+    (void)runner.gradient(&bad_p, 1.0, &grad);
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  expect_true("reject_discard throws mid-loop", threw);
+  expect_true("reject_discard pushed 3 slots",
+              log.pushed == std::vector<int64_t>({40, 41, 42}));
+  expect_true("reject_discard called discard_pending on all 3 unconsumed slots",
+              log.discarded == 3);
+  expect_true("reject_discard popped 0 slots", log.popped.empty());
+
+  // Subsequent good evaluation must run cleanly with exact LIFO order.
+  log.reset();
+  const double good_p = 2.0;
+  const double lp = runner.gradient(&good_p, 1.0, &grad);
+  expect_lifo_order("reject_discard recovery", log, {40, 41, 42, 43, 44});
+  expect_true("reject_discard recovery has 0 discards", log.discarded == 0);
+  check_close_scalar("reject_discard recovery lp", lp, 2.0 * 210.0, 1e-12);
+  check_close_scalar("reject_discard recovery grad", grad, 210.0, 1e-12);
+}
+
+}  // namespace
+
+int main() {
+  test_ode_for_loop("ode_rk45_n24", "ode_rk45(decay, y0, 0.0, {ts[n]}, k)", 24,
+                    1e-12, 1e-5, /*check_not_parfor=*/true);
+  test_ode_for_loop("ode_bdf_n24", "ode_bdf(decay, y0, 0.0, {ts[n]}, k)", 24,
+                    1e-12, 1e-5, /*check_not_parfor=*/true);
+  test_ode_for_loop("ode_adams_n8", "ode_adams(decay, y0, 0.0, {ts[n]}, k)", 8,
+                    1e-12, 1e-5);
+  test_ode_for_loop(
+      "ode_adjoint_n8",
+      "ode_adjoint_tol_ctl(decay, y0, 0.0, {ts[n]}, 1e-9, [1e-9]', 1e-9, "
+      "[1e-9]', 1e-9, 1e-9, 10000, 10, 1, 2, 2, k)",
+      8, 1e-7, 1e-5);
+  test_conditional_if_in_loop();
+  test_nested_loops();
+  test_while_loop();
+  test_reject_and_recovery("rk45_body_reject",
+                           "ode_rk45(decay, y0, 0.0, {ts[n]}, k, fail_now)",
+                           /*use_rhs_fail=*/false, 1e-12);
+  test_reject_and_recovery("rk45_rhs_reject",
+                           "ode_rk45(decay, y0, 0.0, {ts[n]}, k, fail_now)",
+                           /*use_rhs_fail=*/true, 1e-12);
+  test_reject_and_recovery("bdf_body_reject",
+                           "ode_bdf(decay, y0, 0.0, {ts[n]}, k, fail_now)",
+                           /*use_rhs_fail=*/false, 1e-12);
+  test_reject_and_recovery(
+      "adjoint_body_reject",
+      "ode_adjoint_tol_ctl(decay, y0, 0.0, {ts[n]}, 1e-9, [1e-9]', 1e-9, "
+      "[1e-9]', 1e-9, 1e-9, 10000, 10, 1, 2, 2, k, fail_now)",
+      /*use_rhs_fail=*/false, 1e-7);
+  test_algebra_solver_in_loop();
+  test_dae_in_loop();
+  test_instrumented_break_continue();
+  test_instrumented_zero_trip();
+  test_instrumented_shared_site();
+  test_instrumented_multi_sweep_jacobian();
+  test_instrumented_reject_discards_pending();
+  return finish("test_stateful_loops");
+}

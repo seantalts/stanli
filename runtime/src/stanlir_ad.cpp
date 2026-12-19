@@ -2848,15 +2848,13 @@ bool ReverseAd::plan_rev(OpId oi) {
       }
     }
   }
-  if (op.kind == OpKind::CallKernel && pb_[oi.v] &&
-      m_.sites[op.aux].scratch_len > 0)
-    scratch_push_[oi.v] = 1;
-  // One KernelState per site and runner: a second trip would overwrite the
-  // state that the reverse of the first trip needs (plan section 2.4).
-  if (op.kind == OpKind::CallKernel && pb_[oi.v] && m_.sites[op.aux].stateful &&
-      info_.region_repeated[info_.op_region[oi.v].v])
-    throw std::logic_error(
-        "StanLIR: a stateful kernel inside a loop has no reverse sweep");
+  if (op.kind == OpKind::CallKernel && pb_[oi.v]) {
+    if (m_.sites[op.aux].stateful &&
+        info_.region_repeated[info_.op_region[oi.v].v])
+      m_.sites[op.aux].state_stack = true;
+    if (m_.sites[op.aux].scratch_len > 0 || m_.sites[op.aux].state_stack)
+      scratch_push_[oi.v] = 1;
+  }
   rev_[oi.v] = rev ? 1 : 0;
   return rev;
 }
@@ -3561,7 +3559,9 @@ void ReverseAd::clone_into(RegionId src, RegionId dst, bool emit_yield) {
     } else if (op.kind == OpKind::Insert && save_old_[oi.v]) {
       op.law |= kInsertSaveOld;
       changed = true;
-    } else if (op.kind == OpKind::CallKernel && scratch_push_[oi.v]) {
+    } else if (op.kind == OpKind::CallKernel &&
+               (scratch_push_[oi.v] ||
+                (pb_[oi.v] && m_.sites[op.aux].state_stack))) {
       op.sub = (uint16_t)KernelCall::ForwardSaveScratch;
       op.flags |= kEffect;
       changed = true;

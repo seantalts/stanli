@@ -1343,7 +1343,7 @@ void test_categorical_rng_lowering_guards() {
     if (call == nullptr || call->args.size() != 1)
       throw std::logic_error("categorical lowering guard fixture has no call");
     change(*call);
-    return portable_writer::write_v2(program);
+    return portable_writer::write_portable(program);
   };
 
   DataMap guard_data;
@@ -1630,7 +1630,7 @@ void test_multi_normal_rng_lowering_guards() {
           throw std::logic_error(
               "multi-normal lowering guard fixture has no call");
         change(program, *call);
-        return portable_writer::write_v2(program);
+        return portable_writer::write_portable(program);
       };
   const auto declaration = [](mir::Program& program, const std::string& name) {
     mir::Stmt* decl =
@@ -1869,7 +1869,7 @@ void test_binomial_rng_lowering_guards() {
         call->args[0].kind != mir::Expr::LitInt || call->args[0].lit_i != 5)
       throw std::logic_error("binomial lowering guard fixture has no call");
     change(*call);
-    return portable_writer::write_v2(program);
+    return portable_writer::write_portable(program);
   };
   const auto expect_refused = [](const std::string& mir,
                                  const std::string& reason, const char* what) {
@@ -2439,7 +2439,7 @@ void test_gq_extrema_lowering_guards() {
         call->args[0].kind != mir::Expr::Var || call->args[0].name != "x")
       throw std::logic_error("extrema guard fixture has no direct min call");
     change(*call);
-    return portable_writer::write_v2(program);
+    return portable_writer::write_portable(program);
   };
   const auto literal = [](long value) {
     mir::Expr e;
@@ -2508,7 +2508,7 @@ void test_gq_extrema_lowering_guards() {
   } else {
     inlined->fn_lib = mir::Expr::Lib::UserDefined;
     inlined->name = "vector_min";
-    expect_compiled(portable_writer::write_v2(udf), extrema_guard_data(),
+    expect_compiled(portable_writer::write_portable(udf), extrema_guard_data(),
                     "dynamic UDF extrema");
   }
 
@@ -2831,7 +2831,7 @@ void test_gq_reduction_lowering_guards() {
       DataMap no_data;
       std::string thrown;
       try {
-        CompiledModel cm = compile_model(pw::write_v2(program), no_data);
+        CompiledModel cm = compile_model(pw::write_portable(program), no_data);
         if (cm.write_array) {
           Executor wex(std::move(cm.write_array->program));
           WaRng rng(1234);
@@ -2868,7 +2868,7 @@ void test_gq_reduction_lowering_guards() {
     } else {
       inlined->fn_lib = mir::Expr::Lib::UserDefined;
       inlined->name = "vector_product";
-      expect_compiled(pw::write_v2(program), reduction_data(),
+      expect_compiled(pw::write_portable(program), reduction_data(),
                       "dynamic UDF product");
     }
   }
@@ -2895,7 +2895,7 @@ void test_gq_reduction_lowering_guards() {
         pw::find_expr(*pw::find_stmt(program, assignment_to("pr")),
                       [](const mir::Expr& e) { return calls(e, "prod"); });
     change(*prod);
-    return pw::write_v2(program);
+    return pw::write_portable(program);
   };
   // The same with its argument x replaced by `make(x)`.
   const auto product_of =
@@ -3033,7 +3033,7 @@ void test_gq_reduction_lowering_guards() {
       log_prod->args[0].data_only = false;
       try {
         CompiledModel model =
-            compile_model(pw::write_v2(program), reduction_data());
+            compile_model(pw::write_portable(program), reduction_data());
         compiled = testutil::count_direct_sites(model.program, OP_PROD_VEC) > 0;
       } catch (const CompileError&) {
       }
@@ -3051,7 +3051,7 @@ void test_gq_reduction_lowering_guards() {
         const auto [body, at] =
             pw::find_position(program.generate_quantities, assignment_to("pr"));
         change(*body, at);
-        return pw::write_v2(program);
+        return pw::write_portable(program);
       };
   // The assignments to z after the product, in order.
   const auto z_writes = [&](std::vector<mir::Stmt>& body, size_t from) {
@@ -3276,7 +3276,7 @@ static std::string after_total(const stanli::mir::Stmt& statement) {
   if (body == nullptr)
     throw std::logic_error("reductions fixture has no total assignment");
   body->insert(body->begin() + static_cast<std::ptrdiff_t>(at) + 1, statement);
-  return portable_writer::write_v2(program);
+  return portable_writer::write_portable(program);
 }
 
 void test_runtime_int_sum_is_not_compile_time() {
@@ -3762,7 +3762,7 @@ void test_integer_expressions() {
       return std::string();
     }
     change(*found);
-    return portable_writer::write_v2(program);
+    return portable_writer::write_portable(program);
   };
   // choice = poisson_log_rng(inv_logit(x)) is not proved to be 0 or 1.
   variant(mutated(

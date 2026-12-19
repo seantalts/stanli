@@ -1,11 +1,14 @@
-// The adjoint ODE op's direct solve (ode_adjoint.cpp, DirectAdjoint) against
-// stan-math's cvodes_integrator_adjoint_vari, which the op runs without a
-// kernel state: the same input adjoints, bit for bit, and the values of its
-// checkpointed forward solve rather than of a separate value-only one; also
-// when the site runs again with other inputs before its backward pass, and the
-// same error. And a var call of a callback (callback_runner.hpp): the
-// adjoints that one grad() with every output's adjoint set leaves are one
-// reverse sweep of the program seeded with those adjoints.
+// The adjoint ODE op's direct solve (ode_adjoint.cpp, DirectAdjoint) with a
+// kernel state against the same op without one, which solves on its own
+// memory: the same input adjoints, bit for bit, and the values of Stan
+// Math's checkpointed forward solve (cvodes_integrator_adjoint_vari with var
+// inputs) rather than of a separate value-only one; also when the site runs
+// again with other inputs before its backward pass, and the same error. And
+// a var call of a callback (callback_var_oracle.hpp): the adjoints that one
+// grad() with every output's adjoint set leaves are one reverse sweep of the
+// program seeded with those adjoints. test_novar_p3 checks the op against
+// Stan Math's own solver.
+#include "callback_var_oracle.hpp"
 #include "expect.hpp"
 #include "stanlir_census.hpp"
 
@@ -67,7 +70,8 @@ KernelCtx context(const Site& s, Inputs& in, Run& r,
   return ctx;
 }
 
-// Forward then backward of one call; `state` null runs stan-math's solve.
+// Forward then backward of one call; `state` null solves on the call's own
+// memory.
 Run run(const Site& s, Inputs in, const std::vector<double>& weights,
         KernelState* state, const Inputs* between = nullptr) {
   Run r;
@@ -102,9 +106,9 @@ struct Rhs {
     using T = stan::return_type_t<T_t, typename T_y::Scalar, T_p>;
     const auto& state = stan::math::to_ref(y);
     Eigen::Matrix<T, -1, 1> out(state.size());
-    run_callback<T>(*runner, t, state.data(),
-                    static_cast<const double*>(nullptr), theta.data(),
-                    x_r.data(), out.data());
+    testing::run_callback_var<T>(*runner, t, state.data(),
+                                 static_cast<const double*>(nullptr),
+                                 theta.data(), x_r.data(), out.data());
     return out;
   }
 };
@@ -312,9 +316,9 @@ void check_vjp(const Site& s) {
     CallbackRunner cb(spec.prog);
     std::vector<stan::math::var> yv(y.begin(), y.end()),
         thv(th.begin(), th.end()), out(L.n_y);
-    run_callback<stan::math::var>(cb, t, yv.data(),
-                                  static_cast<const double*>(nullptr),
-                                  thv.data(), spec.x_r.data(), out.data());
+    testing::run_callback_var<stan::math::var>(
+        cb, t, yv.data(), static_cast<const double*>(nullptr), thv.data(),
+        spec.x_r.data(), out.data());
     for (int64_t r = 0; r < L.n_y; ++r) out[(size_t)r].adj() = seed[(size_t)r];
     stan::math::grad();
     for (int64_t i = 0; i < L.n_y; ++i)

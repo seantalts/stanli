@@ -895,21 +895,34 @@ add_subdirectory(libs/veclift)
 # checkout.
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 set(STANLI_FIXTURE_PYTHON "${Python3_EXECUTABLE}")
-if(WIN32)
+set(_stanli_stanc_legacy
+    "${CMAKE_CURRENT_SOURCE_DIR}/deps/stanc3/stanc${CMAKE_EXECUTABLE_SUFFIX}")
+set(_stanli_stanc_default "")
+if(STANLI_EMBED_OBJECT)
+  get_filename_component(_stanli_sig_embed_dir "${STANLI_EMBED_OBJECT}" DIRECTORY)
+  if(EXISTS "${_stanli_sig_embed_dir}/stanli-compile${CMAKE_EXECUTABLE_SUFFIX}")
+    set(_stanli_stanc_default
+        "${_stanli_sig_embed_dir}/stanli-compile${CMAKE_EXECUTABLE_SUFFIX}")
+  endif()
+endif()
+if(NOT _stanli_stanc_default
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deps/stanc3/stanli-compile${CMAKE_EXECUTABLE_SUFFIX}")
   set(_stanli_stanc_default
-      "${CMAKE_CURRENT_SOURCE_DIR}/deps/stanc3/stanc.exe")
-else()
-  set(_stanli_stanc_default
-      "${CMAKE_CURRENT_SOURCE_DIR}/deps/stanc3/stanc")
+      "${CMAKE_CURRENT_SOURCE_DIR}/deps/stanc3/stanli-compile${CMAKE_EXECUTABLE_SUFFIX}")
+endif()
+if(NOT _stanli_stanc_default AND EXISTS "${_stanli_stanc_legacy}")
+  set(_stanli_stanc_default "${_stanli_stanc_legacy}")
 endif()
 set(STANLI_STANC_EXECUTABLE "${_stanli_stanc_default}" CACHE FILEPATH
-    "Pinned stanc executable used by the signature model generators")
-if(NOT EXISTS "${STANLI_STANC_EXECUTABLE}")
-  message(FATAL_ERROR
-    "Pinned stanc not found at ${STANLI_STANC_EXECUTABLE}; "
-    "run tools/dev_setup.sh --no-build or set STANLI_STANC_EXECUTABLE")
+    "Compiler executable (stanli-compile or pinned stanc) used by the signature model generators")
+if(STANLI_STANC_EXECUTABLE STREQUAL _stanli_stanc_legacy
+   AND EXISTS "${_stanli_stanc_legacy}")
+  stanli_check_default_stanc("${_stanli_stanc_legacy}")
+elseif(NOT STANLI_STANC_EXECUTABLE OR NOT EXISTS "${STANLI_STANC_EXECUTABLE}")
+  message(WARNING
+    "No stanli-compile or pinned stanc found for signature model generation; "
+    "runtime object targets still configure, or pass -DSTANLI_STANC_EXECUTABLE=...")
 endif()
-stanli_check_default_stanc("${_stanli_stanc_default}")
 # Keep additions and removals configuration-visible, then ask the fixture
 # generator for the authoritative subset. Generated signature models replay
 # against CmdStan references below and must not inflate this corpus.
@@ -1558,43 +1571,46 @@ foreach(_stanli_signature_model IN LISTS _stanli_signature_model_files)
          "${CMAKE_CURRENT_SOURCE_DIR}/${_stanli_signature_model}")
   endif()
 endforeach()
-set(_stanli_signature_common_dependencies
-    dump_function_specs
-    "${STANLI_STANC_EXECUTABLE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/tools/function_signature_common.py")
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deps/stanc3/stanc.src")
-  list(APPEND _stanli_signature_common_dependencies
-       "${CMAKE_CURRENT_SOURCE_DIR}/deps/stanc3/stanc.src")
+if(STANLI_STANC_EXECUTABLE AND EXISTS "${STANLI_STANC_EXECUTABLE}")
+  set(_stanli_signature_common_dependencies
+      dump_function_specs
+      "${STANLI_STANC_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tools/function_signature_common.py")
+  if(STANLI_STANC_EXECUTABLE STREQUAL _stanli_stanc_legacy
+     AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deps/stanc3/stanc.src")
+    list(APPEND _stanli_signature_common_dependencies
+         "${CMAKE_CURRENT_SOURCE_DIR}/deps/stanc3/stanc.src")
+  endif()
+  add_custom_command(
+    OUTPUT ${STANLI_BUILTIN_SIGNATURE_MODELS}
+    COMMAND ${STANLI_FIXTURE_PYTHON}
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_builtin_signature_models.py"
+            --stanc "${STANLI_STANC_EXECUTABLE}"
+            --registry $<TARGET_FILE:dump_function_specs>
+            --manifest
+            "${CMAKE_BINARY_DIR}/signature_manifests/builtin_signatures_manifest.json"
+    DEPENDS ${_stanli_signature_common_dependencies}
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_builtin_signature_models.py"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    COMMENT "Generating builtin signature models"
+    VERBATIM)
+  add_custom_command(
+    OUTPUT ${STANLI_DENSITY_SIGNATURE_MODELS}
+    COMMAND ${STANLI_FIXTURE_PYTHON}
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_density_signature_model.py"
+            --stanc "${STANLI_STANC_EXECUTABLE}"
+            --registry $<TARGET_FILE:dump_function_specs>
+            --manifest
+            "${CMAKE_BINARY_DIR}/signature_manifests/density_signatures_manifest.json"
+    DEPENDS ${_stanli_signature_common_dependencies}
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_density_signature_model.py"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    COMMENT "Generating density signature models"
+    VERBATIM)
+  add_custom_target(stanli_signature_models ALL
+    DEPENDS ${STANLI_BUILTIN_SIGNATURE_MODELS}
+            ${STANLI_DENSITY_SIGNATURE_MODELS})
 endif()
-add_custom_command(
-  OUTPUT ${STANLI_BUILTIN_SIGNATURE_MODELS}
-  COMMAND ${STANLI_FIXTURE_PYTHON}
-          "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_builtin_signature_models.py"
-          --stanc "${STANLI_STANC_EXECUTABLE}"
-          --registry $<TARGET_FILE:dump_function_specs>
-          --manifest
-          "${CMAKE_BINARY_DIR}/signature_manifests/builtin_signatures_manifest.json"
-  DEPENDS ${_stanli_signature_common_dependencies}
-          "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_builtin_signature_models.py"
-  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-  COMMENT "Generating builtin signature models"
-  VERBATIM)
-add_custom_command(
-  OUTPUT ${STANLI_DENSITY_SIGNATURE_MODELS}
-  COMMAND ${STANLI_FIXTURE_PYTHON}
-          "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_density_signature_model.py"
-          --stanc "${STANLI_STANC_EXECUTABLE}"
-          --registry $<TARGET_FILE:dump_function_specs>
-          --manifest
-          "${CMAKE_BINARY_DIR}/signature_manifests/density_signatures_manifest.json"
-  DEPENDS ${_stanli_signature_common_dependencies}
-          "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_density_signature_model.py"
-  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-  COMMENT "Generating density signature models"
-  VERBATIM)
-add_custom_target(stanli_signature_models ALL
-  DEPENDS ${STANLI_BUILTIN_SIGNATURE_MODELS}
-          ${STANLI_DENSITY_SIGNATURE_MODELS})
 
 # Installable: the native sampler, the parity checker, the shared
 # library the language bindings load, and the headers a C++ caller
@@ -1634,17 +1650,23 @@ install(DIRECTORY runtime/include/stanli
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
 if(STANLI_EMBED_OBJECT OR STANLI_PORTABLE_COMPILER)
-  add_test(NAME test_compiler_deployment
-           COMMAND ${CMAKE_COMMAND}
-                   -DBUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}
-                   -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
-                   -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/compiler-deployment
-                   -DBINDIR=${CMAKE_INSTALL_BINDIR}
-                   -DCONFIG=$<CONFIG>
-                   -DEXE_SUFFIX=${CMAKE_EXECUTABLE_SUFFIX}
-                   -DEMBEDDED=$<BOOL:${STANLI_EMBED_OBJECT}>
-                   -DSTANC=${STANLI_STANC_EXECUTABLE}
-                   -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_compiler_deployment.cmake)
+  set(_stanli_deploy_stanc "${_stanli_stanc_legacy}")
+  if(NOT EXISTS "${_stanli_deploy_stanc}")
+    set(_stanli_deploy_stanc "${STANLI_STANC_EXECUTABLE}")
+  endif()
+  if(EXISTS "${_stanli_deploy_stanc}")
+    add_test(NAME test_compiler_deployment
+             COMMAND ${CMAKE_COMMAND}
+                     -DBUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                     -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+                     -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/compiler-deployment
+                     -DBINDIR=${CMAKE_INSTALL_BINDIR}
+                     -DCONFIG=$<CONFIG>
+                     -DEXE_SUFFIX=${CMAKE_EXECUTABLE_SUFFIX}
+                     -DEMBEDDED=$<BOOL:${STANLI_EMBED_OBJECT}>
+                     -DSTANC=${_stanli_deploy_stanc}
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_compiler_deployment.cmake)
+  endif()
 endif()
 
 # The BLAS provider the build was configured for, checked against what the
@@ -1703,10 +1725,12 @@ set(STANLI_TESTS
   test_model_adapter test_sampler_parity
   test_mir test_mir_decode test_transforms test_eltwise test_sort test_scalar_binary
   test_kernel_dynamic_length
+  test_novar_p2
   test_sum_accuracy
   test_lower
   test_lower_views
-  test_native_matrix_pullbacks test_gp_cross
+  test_native_matrix_pullbacks test_gp_cross test_novar_p2_matrix
+  test_novar_p1
   test_dlm_obs
   test_data test_e2e test_sampling
   test_ode_prog test_mir_program_conformance test_fixed_nvector
@@ -1729,7 +1753,8 @@ set(STANLI_TESTS
   test_udf_activity
   test_reduce_sum test_row_kernel test_parfor_loops
   test_structured_arrays test_pathfinder test_algorithms test_unconstrain
-  test_init_interp test_constrain_structured test_csr_times_vector
+  test_init_interp test_constrain_structured test_novar_p2_constrain
+  test_csr_times_vector
   test_hmm_marginal
   test_laplace
   test_sparse_indicator_mv
@@ -1807,11 +1832,25 @@ if(STANLI_EMBED_OBJECT)
   stanli_embed_stanc(test_quadrature)
   set_tests_properties(test_quadrature PROPERTIES ENVIRONMENT
                        "STANLI_DISABLE_JIT=1")
+  # The ODE, adjoint ODE, algebra and DAE kernels, which run on doubles
+  # only, against Stan Math's var solvers: values, adjoints and errors.
+  stanli_add_test(test_novar_p3)
+  stanli_embed_stanc(test_novar_p3)
   if(STANLI_ENABLE_JIT)
     add_test(NAME test_quadrature_jit COMMAND test_quadrature
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(test_quadrature_jit PROPERTIES ENVIRONMENT
                          "STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
+  endif()
+  stanli_add_test(test_stateful_loops)
+  stanli_embed_stanc(test_stateful_loops)
+  set_tests_properties(test_stateful_loops PROPERTIES ENVIRONMENT
+                       "STANLI_VERIFY_IR=1;STANLI_DISABLE_JIT=1")
+  if(STANLI_ENABLE_JIT)
+    add_test(NAME test_stateful_loops_jit COMMAND test_stateful_loops
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_stateful_loops_jit PROPERTIES ENVIRONMENT
+                         "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
   endif()
   # @grad functions: the same two engines, and each model on both engines
   # in one process (engines_match).
@@ -2193,15 +2232,21 @@ if(Python3_Interpreter_FOUND)
                      $<TARGET_FILE:stanli_cli> $<TARGET_FILE:stanli_shared>
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   endif()
+  add_test(NAME test_portable_mir_tags_generation
+           COMMAND ${Python3_EXECUTABLE} compiler/portable_ir/gen_wire_tags.py
+                   --check
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_function_model_generation
            COMMAND ${Python3_EXECUTABLE} tools/gen_function_models.py --check
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME test_density_signature_model_generation
-           COMMAND ${Python3_EXECUTABLE}
-                   tools/generate_density_signature_model.py
-                   --stanc ${STANLI_STANC_EXECUTABLE}
-                   --registry $<TARGET_FILE:dump_function_specs> --check
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  if(STANLI_STANC_EXECUTABLE AND EXISTS "${STANLI_STANC_EXECUTABLE}")
+    add_test(NAME test_density_signature_model_generation
+             COMMAND ${Python3_EXECUTABLE}
+                     tools/generate_density_signature_model.py
+                     --stanc ${STANLI_STANC_EXECUTABLE}
+                     --registry $<TARGET_FILE:dump_function_specs> --check
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  endif()
   add_test(NAME test_sized_functions_reference
            COMMAND ${Python3_EXECUTABLE} tools/verify_refs.py --corpus sized_functions
                    --check $<TARGET_FILE:stanli_check>
@@ -2237,12 +2282,14 @@ if(Python3_Interpreter_FOUND)
                    --check $<TARGET_FILE:stanli_check>
                    --fixture-passes
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME test_builtin_signature_model_generation
-           COMMAND ${Python3_EXECUTABLE}
-                   tools/generate_builtin_signature_models.py
-                   --stanc ${STANLI_STANC_EXECUTABLE}
-                   --registry $<TARGET_FILE:dump_function_specs> --check
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  if(STANLI_STANC_EXECUTABLE AND EXISTS "${STANLI_STANC_EXECUTABLE}")
+    add_test(NAME test_builtin_signature_model_generation
+             COMMAND ${Python3_EXECUTABLE}
+                     tools/generate_builtin_signature_models.py
+                     --stanc ${STANLI_STANC_EXECUTABLE}
+                     --registry $<TARGET_FILE:dump_function_specs> --check
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  endif()
   add_test(NAME test_signature_manifests
            COMMAND ${Python3_EXECUTABLE} tests/test_signature_manifests.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

@@ -1,6 +1,8 @@
 let () =
   let model_only = ref false in
   let stdlib_mode = ref false in
+  let dump_stan_math_signatures = ref false in
+  let print_version = ref false in
   let include_paths = ref [] in
   let filename = ref None in
   let messages_json = ref None in
@@ -8,16 +10,20 @@ let () =
   let model = ref None in
   let passes = ref None in
   let usage =
-    "usage: stanli-compile [--model-only] [--stdlib] [--passes SPEC] \
-     [--include-path DIR]... [--filename NAME] [--messages-json PATH] \
-     [-o|--output PATH] MODEL.stan" in
+    "usage: stanli-compile [--version] [--dump-stan-math-signatures] \
+     [--model-only] [--stdlib] [--passes SPEC] [--include-path DIR]... \
+     [--filename NAME] [--messages-json PATH] [-o|--output PATH] MODEL.stan" in
   let set_passes spec =
     match Stanli_pipeline.parse_pass_override spec with
     | Ok selected -> passes := Some selected
     | Error message -> raise (Arg.Bad ("--passes: " ^ message)) in
   let set_output path = output := Some path in
   Arg.parse
-    [ ("--model-only", Arg.Set model_only, "compile only model entry points")
+    [ ("--version", Arg.Set print_version, "print compiler version and exit")
+    ; ( "--dump-stan-math-signatures"
+      , Arg.Set dump_stan_math_signatures
+      , "dump Stan Math function signatures to stdout and exit" )
+    ; ("--model-only", Arg.Set model_only, "compile only model entry points")
     ; ( "--stdlib"
       , Arg.Set stdlib_mode
       , "compile stanli's Stan standard library (stanc3's --stdlib)" )
@@ -48,6 +54,13 @@ let () =
       | None -> model := Some path
       | Some _ -> raise (Arg.Bad "expected exactly one Stan source file"))
     usage;
+  if !print_version then (
+    Printf.printf "%s (%s)\n" Driver.Entry.version Sys.os_type;
+    exit 0);
+  if !dump_stan_math_signatures then (
+    Stan_math_signatures.pretty_print_all_math_sigs Format.std_formatter ();
+    Format.pp_print_flush Format.std_formatter ();
+    exit 0);
   if Option.is_none !model then (
     prerr_endline usage;
     exit 2);

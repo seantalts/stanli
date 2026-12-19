@@ -1475,7 +1475,8 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
       (!site.dyn_lengths &&
        (op.sub == (uint16_t)KernelCall::ForwardSaveScratch ||
         op.sub == (uint16_t)KernelCall::BackwardPop));
-  const bool fast = fill_ != nullptr && k.n_fold == 0 && scratch_ok;
+  const bool fast =
+      fill_ != nullptr && k.n_fold == 0 && scratch_ok && !site.state_stack;
   if (!fast) {
     const Value rc = b().call((const void*)&h_kernel, mj::sig_of(&h_kernel),
                               {F_, ptr(ks.get())});

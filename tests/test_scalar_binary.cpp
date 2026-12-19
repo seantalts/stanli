@@ -20,6 +20,32 @@
 
 using stan::math::var;
 
+// ULP budget for gradients, zero (bitwise) for every op but one. Stan Math
+// has no var overload for log_modified_bessel_first_kind: its gradient is
+// the reverse sweep of the prim template, and the kernel differentiates the
+// same approximation in forward mode instead. The two round differently:
+// up to 4 ULP per partial on the cases here, and 12 ULP where the aliased
+// slot sums two partials that nearly cancel. test_novar_p2 measures both
+// against an mpmath reference.
+static uint64_t g_grad_ulps = 0;
+
+static void expect_grad(const std::string& what, double got, double want,
+                        bool nan_ok = true) {
+  if (g_grad_ulps == 0) {
+    if (nan_ok)
+      expect_eq_or_both_nan(what, got, want);
+    else
+      expect_eq(what, got, want);
+    return;
+  }
+  if (!std::isfinite(got) || !std::isfinite(want)) {
+    expect_true(what + " non-finite agrees",
+                std::isfinite(got) == std::isfinite(want));
+    return;
+  }
+  expect_ulp_measured("test_scalar_binary", what, got, want, g_grad_ulps);
+}
+
 // Exercise arbitrary upstream seeds and mixed activity through Stan's own
 // weighted expression. An outer tape must survive both success and rejection;
 // kernels must accumulate into existing adjoints, including aliased slots.
@@ -69,8 +95,8 @@ static void check_seeded_scalar(const std::string& tag, uint16_t opcode,
   }
   expect_eq(tag + " rejection", got_threw, ref_threw);
   if (!ref_threw && !got_threw) {
-    expect_eq_or_both_nan(tag + " da", got_a, want_a);
-    expect_eq_or_both_nan(tag + " db", got_b, want_b);
+    expect_grad(tag + " da", got_a, want_a);
+    expect_grad(tag + " db", got_b, want_b);
     // Existing nonzero adjoints must accumulate on a subsequent invocation.
     if (std::isfinite(got_a) && std::isfinite(got_b)) {
       got_a = 0.25;
@@ -79,8 +105,8 @@ static void check_seeded_scalar(const std::string& tag, uint16_t opcode,
       // The alias case rounds twice, so its zero-seed oracle above is the
       // relevant contract; check nonzero accumulation with separate slots.
       if (!alias) {
-        expect_eq_or_both_nan(tag + " accumulate da", got_a, 0.25 + want_a);
-        expect_eq_or_both_nan(tag + " accumulate db", got_b, -0.75 + want_b);
+        expect_grad(tag + " accumulate da", got_a, 0.25 + want_a);
+        expect_grad(tag + " accumulate db", got_b, -0.75 + want_b);
       }
     }
   }
@@ -159,11 +185,11 @@ static void check_shape(const std::string& tag, uint16_t opcode,
   expect_eq(tag + " lp", r.value, lp.val());
   size_t gi = 0;
   for (const auto& x : a) {
-    expect_eq(tag + " g" + std::to_string(gi), r.grad[gi], x.adj());
+    expect_grad(tag + " g" + std::to_string(gi), r.grad[gi], x.adj(), false);
     ++gi;
   }
   for (const auto& x : b) {
-    expect_eq(tag + " g" + std::to_string(gi), r.grad[gi], x.adj());
+    expect_grad(tag + " g" + std::to_string(gi), r.grad[gi], x.adj(), false);
     ++gi;
   }
   stan::math::recover_memory();
@@ -260,8 +286,10 @@ int main() {
            F(log_falling_factorial));
   check_fn("log_inv_logit_diff", OP_LOG_INV_LOGIT_DIFF, hi, lo,
            F(log_inv_logit_diff));
+  g_grad_ulps = 16;
   check_fn("log_modified_bessel_first_kind", OP_LOG_MODIFIED_BESSEL_1, ps, qs,
            F(log_modified_bessel_first_kind));
+  g_grad_ulps = 0;
   check_fn("log_rising_factorial", OP_LOG_RISING_FACTORIAL, ps, qs,
            F(log_rising_factorial));
   check_fn("owens_t", OP_OWENS_T, xs, ys, F(owens_t));
@@ -271,9 +299,11 @@ int main() {
   // Some functions reject this common input: rejection and tape recovery
   // must agree too. The in-support shape checks above remain independent.
 #define SEEDED(code, name, fn)                                                 \
+  g_grad_ulps = code == OP_LOG_MODIFIED_BESSEL_1 ? 16 : 0;                     \
   check_seeds(#name, code, 1.5, 0.5, [](const auto& a, const auto& b) -> var { \
     return stan::math::fn(a, b);                                               \
-  });
+  });                                                                          \
+  g_grad_ulps = 0;
   STANLI_SCALAR_BINARY_LIST(SEEDED)
 #undef SEEDED
   // Non-unit seeds must reach shared broadcast vars in reverse lane order.
@@ -404,8 +434,7 @@ int main() {
     check_weighted_shape<true, true>("fmin empty", OP_FMIN, {}, {}, {},
                                      minimum);
   }
-  // The direct backward is registered as closed form; the rest of the list
-  // keeps its nested tape.
+  // Every backward in the list is a closed-form rule now.
   expect_true("fmax mechanism",
               std::string(stanli::kernel(OP_FMAX).derivative_mechanism) ==
                   "closed form");
@@ -414,7 +443,7 @@ int main() {
                   "closed form");
   expect_true("fdim mechanism",
               std::string(stanli::kernel(OP_FDIM).derivative_mechanism) ==
-                  "nested_tape");
+                  "closed form");
 
   // The int-argument functions. Domains: the second-kind Bessels and
   // lmgamma need a positive argument (lmgamma a positive one past

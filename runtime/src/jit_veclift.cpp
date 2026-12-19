@@ -369,7 +369,10 @@ Compiled compile(const Module& m,
     code->m = &m;
     const mj::Target target = pick_target();
     code->target = target;
-    if (jacobian && want[0] != kNone && want[1] != kNone) {
+    const bool has_state_stack =
+        std::any_of(m.sites.begin(), m.sites.end(),
+                    [](const KernelSite& s) { return s.state_stack; });
+    if (jacobian && !has_state_stack && want[0] != kNone && want[1] != kNone) {
       auto plan = std::make_unique<JacPlan>();
       const Function& fwd = m.functions[want[0]];
       const Function& bwd = m.functions[want[1]];

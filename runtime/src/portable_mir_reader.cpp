@@ -2,6 +2,7 @@
 #include "mir_tuples.hpp"
 
 #include <stanli/large_stack.hpp>
+#include <stanli/portable_mir_tags.hpp>
 
 #include <algorithm>
 #include <array>
@@ -23,10 +24,9 @@ namespace detail {
 namespace {
 
 // The envelope of each version that wire_version accepts.
-constexpr std::string_view kMagicV5 = "STANLI5:";
-constexpr std::string_view kMagicV6 = "STANLI6:";
-constexpr size_t kMagicSize = 8;
-static_assert(kMagicV5.size() == kMagicSize && kMagicV6.size() == kMagicSize);
+using wire::kMagicSize;
+using wire::kMagicV5;
+using wire::kMagicV6;
 constexpr size_t kMaxInputBytes = size_t{256} * 1024 * 1024;
 constexpr size_t kMaxStringBytes = size_t{16} * 1024 * 1024;
 constexpr size_t kMaxTotalStringBytes = size_t{256} * 1024 * 1024;
@@ -282,25 +282,57 @@ T read_tag(Reader& reader, uint8_t tag, const std::array<T, N>& values,
   return values[tag];
 }
 
-constexpr std::array<UnsizedLeaf, 7> kLeafTags = {
+constexpr std::array<UnsizedLeaf, wire::kLeafCount> kLeafTags = {
     UnsizedLeaf::Unknown, UnsizedLeaf::Int,    UnsizedLeaf::Real,
     UnsizedLeaf::Complex, UnsizedLeaf::Vector, UnsizedLeaf::RowVector,
     UnsizedLeaf::Matrix};
+static_assert(kLeafTags[wire::kLeafUnknown] == UnsizedLeaf::Unknown);
+static_assert(kLeafTags[wire::kLeafInt] == UnsizedLeaf::Int);
+static_assert(kLeafTags[wire::kLeafReal] == UnsizedLeaf::Real);
+static_assert(kLeafTags[wire::kLeafComplex] == UnsizedLeaf::Complex);
+static_assert(kLeafTags[wire::kLeafVector] == UnsizedLeaf::Vector);
+static_assert(kLeafTags[wire::kLeafRowVector] == UnsizedLeaf::RowVector);
+static_assert(kLeafTags[wire::kLeafMatrix] == UnsizedLeaf::Matrix);
 
-constexpr std::array<Expr::Kind, 16> kExprTags = {
+constexpr std::array<Expr::Kind, wire::kExprCount> kExprTags = {
     Expr::Var,         Expr::LitInt,      Expr::LitReal,      Expr::LitStr,
     Expr::FunApp,      Expr::Promotion,   Expr::Indexed,      Expr::TernaryIf,
     Expr::EOr,         Expr::EAnd,        Expr::Unsupported,  Expr::IndexAll,
     Expr::IndexSingle, Expr::IndexUpfrom, Expr::IndexBetween, Expr::IndexMulti};
+static_assert(kExprTags[wire::kExprVar] == Expr::Var);
+static_assert(kExprTags[wire::kExprLitInt] == Expr::LitInt);
+static_assert(kExprTags[wire::kExprLitReal] == Expr::LitReal);
+static_assert(kExprTags[wire::kExprLitStr] == Expr::LitStr);
+static_assert(kExprTags[wire::kExprFunApp] == Expr::FunApp);
+static_assert(kExprTags[wire::kExprPromotion] == Expr::Promotion);
+static_assert(kExprTags[wire::kExprIndexed] == Expr::Indexed);
+static_assert(kExprTags[wire::kExprTernaryIf] == Expr::TernaryIf);
+static_assert(kExprTags[wire::kExprEOr] == Expr::EOr);
+static_assert(kExprTags[wire::kExprEAnd] == Expr::EAnd);
+static_assert(kExprTags[wire::kExprUnsupported] == Expr::Unsupported);
+static_assert(kExprTags[wire::kExprIndexAll] == Expr::IndexAll);
+static_assert(kExprTags[wire::kExprIndexSingle] == Expr::IndexSingle);
+static_assert(kExprTags[wire::kExprIndexUpfrom] == Expr::IndexUpfrom);
+static_assert(kExprTags[wire::kExprIndexBetween] == Expr::IndexBetween);
+static_assert(kExprTags[wire::kExprIndexMulti] == Expr::IndexMulti);
 
-constexpr std::array<Expr::Lib, 3> kLibraryTags = {
+constexpr std::array<Expr::Lib, wire::kLibCount> kLibraryTags = {
     Expr::Lib::StanLib, Expr::Lib::Internal, Expr::Lib::UserDefined};
+static_assert(kLibraryTags[wire::kLibStanLib] == Expr::Lib::StanLib);
+static_assert(kLibraryTags[wire::kLibInternal] == Expr::Lib::Internal);
+static_assert(kLibraryTags[wire::kLibUserDefined] == Expr::Lib::UserDefined);
 
-constexpr std::array<FnSuffix, 6> kSuffixTags = {
+constexpr std::array<FnSuffix, wire::kSuffixCount> kSuffixTags = {
     FnSuffix::Plain, FnSuffix::Rng,    FnSuffix::Lpdf,
     FnSuffix::Lpmf,  FnSuffix::Target, FnSuffix::Jacobian};
+static_assert(kSuffixTags[wire::kSuffixPlain] == FnSuffix::Plain);
+static_assert(kSuffixTags[wire::kSuffixRng] == FnSuffix::Rng);
+static_assert(kSuffixTags[wire::kSuffixLpdf] == FnSuffix::Lpdf);
+static_assert(kSuffixTags[wire::kSuffixLpmf] == FnSuffix::Lpmf);
+static_assert(kSuffixTags[wire::kSuffixTarget] == FnSuffix::Target);
+static_assert(kSuffixTags[wire::kSuffixJacobian] == FnSuffix::Jacobian);
 
-constexpr std::array<Transform::Kind, 19> kTransformTags = {
+constexpr std::array<Transform::Kind, wire::kTransformCount> kTransformTags = {
     Transform::Identity,
     Transform::Lower,
     Transform::Upper,
@@ -320,14 +352,61 @@ constexpr std::array<Transform::Kind, 19> kTransformTags = {
     Transform::StochasticColumn,
     Transform::StochasticRow,
     Transform::Unsupported};
+static_assert(kTransformTags[wire::kTransformIdentity] == Transform::Identity);
+static_assert(kTransformTags[wire::kTransformLower] == Transform::Lower);
+static_assert(kTransformTags[wire::kTransformUpper] == Transform::Upper);
+static_assert(kTransformTags[wire::kTransformLowerUpper] ==
+              Transform::LowerUpper);
+static_assert(kTransformTags[wire::kTransformOffset] == Transform::Offset);
+static_assert(kTransformTags[wire::kTransformMultiplier] ==
+              Transform::Multiplier);
+static_assert(kTransformTags[wire::kTransformOffsetMultiplier] ==
+              Transform::OffsetMultiplier);
+static_assert(kTransformTags[wire::kTransformSimplex] == Transform::Simplex);
+static_assert(kTransformTags[wire::kTransformOrdered] == Transform::Ordered);
+static_assert(kTransformTags[wire::kTransformPositiveOrdered] ==
+              Transform::PositiveOrdered);
+static_assert(kTransformTags[wire::kTransformCholeskyCorr] ==
+              Transform::CholeskyCorr);
+static_assert(kTransformTags[wire::kTransformUnitVector] ==
+              Transform::UnitVector);
+static_assert(kTransformTags[wire::kTransformSumToZero] ==
+              Transform::SumToZero);
+static_assert(kTransformTags[wire::kTransformCorrelation] ==
+              Transform::Correlation);
+static_assert(kTransformTags[wire::kTransformCovariance] ==
+              Transform::Covariance);
+static_assert(kTransformTags[wire::kTransformCholeskyCov] ==
+              Transform::CholeskyCov);
+static_assert(kTransformTags[wire::kTransformStochasticColumn] ==
+              Transform::StochasticColumn);
+static_assert(kTransformTags[wire::kTransformStochasticRow] ==
+              Transform::StochasticRow);
+static_assert(kTransformTags[wire::kTransformUnsupported] ==
+              Transform::Unsupported);
 
-// Tag 14 is `jacobian +=`, a TargetPE with its jacobian flag set.
-constexpr uint8_t kJacobianPETag = 14;
-constexpr std::array<Stmt::Kind, 16> kStmtTags = {
+// kStmtJacobianPE is `jacobian +=`, a TargetPE with its jacobian flag set.
+constexpr std::array<Stmt::Kind, wire::kStmtCount> kStmtTags = {
     Stmt::Decl,     Stmt::Assignment,  Stmt::TargetPE, Stmt::Block,
     Stmt::SList,    Stmt::For,         Stmt::IfElse,   Stmt::While,
     Stmt::NRFunApp, Stmt::Return,      Stmt::Break,    Stmt::Continue,
     Stmt::Skip,     Stmt::Unsupported, Stmt::TargetPE, Stmt::MultiAssign};
+static_assert(kStmtTags[wire::kStmtDecl] == Stmt::Decl);
+static_assert(kStmtTags[wire::kStmtAssignment] == Stmt::Assignment);
+static_assert(kStmtTags[wire::kStmtTargetPE] == Stmt::TargetPE);
+static_assert(kStmtTags[wire::kStmtBlock] == Stmt::Block);
+static_assert(kStmtTags[wire::kStmtSList] == Stmt::SList);
+static_assert(kStmtTags[wire::kStmtFor] == Stmt::For);
+static_assert(kStmtTags[wire::kStmtIfElse] == Stmt::IfElse);
+static_assert(kStmtTags[wire::kStmtWhile] == Stmt::While);
+static_assert(kStmtTags[wire::kStmtNRFunApp] == Stmt::NRFunApp);
+static_assert(kStmtTags[wire::kStmtReturn] == Stmt::Return);
+static_assert(kStmtTags[wire::kStmtBreak] == Stmt::Break);
+static_assert(kStmtTags[wire::kStmtContinue] == Stmt::Continue);
+static_assert(kStmtTags[wire::kStmtSkip] == Stmt::Skip);
+static_assert(kStmtTags[wire::kStmtUnsupported] == Stmt::Unsupported);
+static_assert(kStmtTags[wire::kStmtJacobianPE] == Stmt::TargetPE);
+static_assert(kStmtTags[wire::kStmtMultiAssign] == Stmt::MultiAssign);
 
 UnsizedView read_view(Reader& reader) {
   UnsizedView view;
@@ -472,11 +551,13 @@ SizedType read_sized(Reader& reader) {
   return value;
 }
 
-// A declaration's type: tag 0 is sized, tag 1 unsized.
+// A declaration's type: wire::kDeclTypeSized is sized, wire::kDeclTypeUnsized
+// unsized.
 SizedType read_decl_type(Reader& reader) {
   const uint8_t tag = reader.u8();
-  if (tag == 0) return read_sized(reader);
-  if (tag != 1) reader.fail("unknown declaration-type tag");
+  if (tag == wire::kDeclTypeSized) return read_sized(reader);
+  if (tag != wire::kDeclTypeUnsized)
+    reader.fail("unknown declaration-type tag");
   const UnsizedView view = read_view(reader);
   std::string raw = reader.string();
   return unsized_declaration(view, std::move(raw));
@@ -490,8 +571,9 @@ PrintItem read_print_item(Reader& reader) {
   Reader::Depth depth(reader);
   PrintItem item;
   const uint8_t kind = reader.u8();
-  if (kind > 1) reader.fail("unknown print-item tag");
-  if (kind == 1) {
+  if (kind != wire::kPrintItemArg && kind != wire::kPrintItemTuple)
+    reader.fail("unknown print-item tag");
+  if (kind == wire::kPrintItemTuple) {
     item.kind = PrintItem::Kind::Tuple;
     item.depth = reader.u8();
     item.components =
@@ -513,7 +595,7 @@ Stmt read_stmt(Reader& reader) {
   Stmt value;
   const uint8_t tag = reader.u8();
   value.kind = read_tag(reader, tag, kStmtTags, "unknown statement tag");
-  value.jacobian = tag == kJacobianPETag;
+  value.jacobian = tag == wire::kStmtJacobianPE;
   switch (value.kind) {
     case Stmt::Decl:
       value.decl_id = reader.string();
@@ -566,21 +648,24 @@ Stmt read_stmt(Reader& reader) {
       const std::string_view internal = internal_name(value);
       const bool prints = internal == "FnPrint" || internal == "FnReject" ||
                           internal == "FnFatalError";
-      if (payload != (internal == "FnCheck"        ? 1
-                      : internal == "FnWriteParam" ? 2
-                      : prints && payload == 3     ? 3
-                                                   : 0))
+      if (payload != (internal == "FnCheck" ? wire::kStmtPayloadCheck
+                      : internal == "FnWriteParam"
+                          ? wire::kStmtPayloadWriteParam
+                      : prints && payload == wire::kStmtPayloadPrintLayout
+                          ? wire::kStmtPayloadPrintLayout
+                          : wire::kStmtPayloadNone))
         reader.fail("statement payload does not match its function");
-      if (payload == 3) {
+      if (payload == wire::kStmtPayloadPrintLayout) {
         value.print_layout = read_print_layout(reader);
         if (value.print_layout.empty()) reader.fail("empty print layout");
-      } else if (payload == 1) {
+      } else if (payload == wire::kStmtPayloadCheck) {
         value.check_transform = read_transform(reader);
         value.check_var_name = reader.string();
-      } else if (payload == 2) {
+      } else if (payload == wire::kStmtPayloadWriteParam) {
         value.write_transform = read_optional_transform(reader);
       }
-      if (payload == 1 || payload == 2)
+      if (payload == wire::kStmtPayloadCheck ||
+          payload == wire::kStmtPayloadWriteParam)
         value.fn_args.insert(value.fn_args.begin(), read_expr(reader));
       value.raw = reader.string();
       break;
@@ -652,9 +737,15 @@ FunDef read_fun(Reader& reader, WireVersion version) {
   return value;
 }
 
-constexpr std::array<OutputVar::Block, 3> kBlockTags = {
+constexpr std::array<OutputVar::Block, wire::kBlockCount> kBlockTags = {
     OutputVar::Block::Parameters, OutputVar::Block::TransformedParameters,
     OutputVar::Block::GeneratedQuantities};
+static_assert(kBlockTags[wire::kBlockParameters] ==
+              OutputVar::Block::Parameters);
+static_assert(kBlockTags[wire::kBlockTransformedParameters] ==
+              OutputVar::Block::TransformedParameters);
+static_assert(kBlockTags[wire::kBlockGeneratedQuantities] ==
+              OutputVar::Block::GeneratedQuantities);
 
 // The tuple types of the input and output variables, which stay out of
 // the program's SizedTypes.

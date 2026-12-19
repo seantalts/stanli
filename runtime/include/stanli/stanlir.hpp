@@ -405,6 +405,11 @@ struct KernelSite {
   // immutable table). The Bwd may run it again from the same operands
   // instead of saving its result on the tape.
   bool rematerializable = false;
+  // True when a stateful site appears inside a repeated region with a reverse
+  // sweep: ForwardSaveScratch pushes a pooled per-trip KernelState and
+  // BackwardPop / BackwardRead pops or reads it in LIFO order. Non-loop
+  // stateful sites stay false and use the single slot in SiteStorage::states_.
+  bool state_stack = false;
   // The engines may call forward and backward directly, without the
   // stanli_ir_call trampoline that catches exceptions: both are noexcept
   // and allocate nothing, and they read only the context's inputs, output,
@@ -817,6 +822,9 @@ struct IrFrame {
   // owned by the SiteStorage that bound the frame; null for a frame that
   // has none, whose fallback ops run uncached.
   void* op_cache = nullptr;
+  // Per-site LIFO KernelState stacks (one per KernelSite when any site in the
+  // module has KernelSite::state_stack; otherwise null).
+  struct KernelStateStack* state_stacks = nullptr;
 };
 
 static_assert(std::is_standard_layout<TapeArena>::value,
@@ -1087,6 +1095,41 @@ struct FrameOpCache {
   int64_t block_bank_cap = 0;
 };
 
+// Per-site LIFO pool of KernelState instances for stateful kernels called
+// inside loops with reverse sweeps. Slots stay allocated across evaluations
+// for reuse and are reset to top = cursor = 0 on prepare() / unwind.
+struct KernelStateStack {
+  std::vector<std::unique_ptr<KernelState>> pool;
+  int64_t top = 0;
+  int64_t cursor = 0;
+
+  KernelState* acquire_push_slot(const KernelSite& site) {
+    if (top < 0) [[unlikely]]
+      throw std::logic_error("StanLIR: kernel state stack corrupted");
+    if ((size_t)top >= pool.size()) {
+      std::unique_ptr<KernelState> state(site.make_state(kernel_shape(site)));
+      pool.push_back(std::move(state));
+    }
+    return pool[(size_t)top].get();
+  }
+
+  void commit_push() noexcept { ++top; }
+
+  KernelState* pop(bool read) {
+    int64_t& pos = read ? cursor : top;
+    if (pos < 1) [[unlikely]]
+      throw std::logic_error("StanLIR: kernel state stack underflow");
+    return pool[(size_t)--pos].get();
+  }
+
+  void reset() noexcept {
+    for (int64_t i = 0; i < top; ++i)
+      if (pool[(size_t)i]) pool[(size_t)i]->discard_pending();
+    top = cursor = 0;
+  }
+  void rewind_cursor() noexcept { cursor = top; }
+};
+
 class SiteStorage {
  public:
   explicit SiteStorage(const Module& m);
@@ -1095,11 +1138,16 @@ class SiteStorage {
   // Points `frame` at this storage and at the module's pool, data and
   // EvalState `eval`.
   void bind(const Module& m, IrFrame& frame, EvalState& eval);
+  // Empties every per-site state stack while retaining pooled instances.
+  void reset_state_stacks() noexcept;
+  // Rewinds every per-site state stack read cursor for a multi-sweep backward.
+  void rewind_state_stacks() noexcept;
 
  private:
   std::vector<KernelCtx> ctxs_;
   std::vector<std::unique_ptr<KernelState>> states_;
   std::vector<KernelState*> state_ptrs_;
+  std::vector<KernelStateStack> state_stacks_;
   ScratchArena scratch_;
   FrameOpCache op_cache_;
 };

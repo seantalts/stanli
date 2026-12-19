@@ -176,9 +176,9 @@ inline std::string categorical_check_mir(const std::string& function,
                                          bool autodiff_local_arg = false,
                                          bool nested_outcome_binding = false,
                                          bool wrap_density_udf = false) {
-  return pw::write_v2(check_program(function, scalar_outcome, outcome_size,
-                                    arg_size, propto, autodiff_local_arg,
-                                    nested_outcome_binding, wrap_density_udf));
+  return pw::write_portable(check_program(
+      function, scalar_outcome, outcome_size, arg_size, propto,
+      autodiff_local_arg, nested_outcome_binding, wrap_density_udf));
 }
 
 // The scalar outcome goes through int noisy(int), which prints.
@@ -189,7 +189,7 @@ inline std::string categorical_effect_check_mir() {
       expect_expr(p.log_prob, is_var("outcome"), "no categorical outcome");
   outcome =
       pw::call("noisy", int_view(), {outcome}, mir::Expr::Lib::UserDefined);
-  return pw::write_v2(p);
+  return pw::write_portable(p);
 }
 
 // target += identity_real(function(outcome | arg)), with
@@ -200,7 +200,7 @@ inline std::string categorical_udf_actual_mir(const std::string& function) {
   p.fun_defs = {categorical_mir::function(
       "identity_real", {"x"}, {real_view()}, {true}, real_view(),
       {return_value(pw::var("x", real_view()))})};
-  return pw::write_v2(p);
+  return pw::write_portable(p);
 }
 
 // The name of the user density that wraps `function`.
@@ -244,8 +244,8 @@ inline std::string categorical_udf_mir(const std::string& function, bool propto,
                                        bool autodiff_local_arg,
                                        bool udf_body_local = false,
                                        bool data_formal = false) {
-  return pw::write_v2(udf_program(function, propto, autodiff_local_arg,
-                                  udf_body_local, data_formal));
+  return pw::write_portable(udf_program(function, propto, autodiff_local_arg,
+                                        udf_body_local, data_formal));
 }
 
 // The vector argument is choose_vector(local_arg, arg), with
@@ -262,7 +262,7 @@ inline std::string categorical_udf_return_mir(const std::string& function) {
   arg = autodiff(pw::call("choose_vector", vector_view(),
                           {arg, pw::var("arg", vector_view())},
                           mir::Expr::Lib::UserDefined));
-  return pw::write_v2(p);
+  return pw::write_portable(p);
 }
 
 // The user density takes an extra unused real formal, the caller passes
@@ -288,7 +288,7 @@ inline mir::Program udf_ternary_type_program(const std::string& function) {
 
 inline std::string categorical_udf_ternary_type_mir(
     const std::string& function) {
-  return pw::write_v2(udf_ternary_type_program(function));
+  return pw::write_portable(udf_ternary_type_program(function));
 }
 
 // The same, with the int outcome promoted to real as the extra actual.
@@ -301,7 +301,7 @@ inline std::string categorical_udf_promoted_actual_mir(
   promoted.unsized = real_view();
   promoted.promoted = true;
   caller.args.back() = promoted;
-  return pw::write_v2(p);
+  return pw::write_portable(p);
 }
 
 // data { int flag; ... } and the vector argument flag ? arg : local_arg.
@@ -321,7 +321,7 @@ inline std::string categorical_promoted_ternary_mir(const std::string& function,
   ternary.args = {pw::var("flag", int_view()), pw::var("arg", vector_view()),
                   arg};
   arg = ternary;
-  return pw::write_v2(p);
+  return pw::write_portable(p);
 }
 
 // `mir` with the scalar outcome of its log density's `function` call passed
@@ -335,7 +335,7 @@ inline std::string categorical_parameter_effect_mir(
   mir::Expr& outcome = call.args.at(0);
   outcome =
       pw::call("noisy", int_view(), {outcome}, mir::Expr::Lib::UserDefined);
-  return pw::write_v2(p);
+  return pw::write_portable(p);
 }
 
 // `mir` with a last generated quantity
@@ -408,9 +408,9 @@ inline std::string categorical_write_array_mir(
     const std::string& mir, const std::string& function, bool propto,
     bool island_arg = false, bool data_udf = false, bool force_interp = false,
     int forced_outcome_count = 1) {
-  return pw::write_v2(write_array_program(mir, function, propto, island_arg,
-                                          data_udf, force_interp,
-                                          forced_outcome_count));
+  return pw::write_portable(
+      write_array_program(mir, function, propto, island_arg, data_udf,
+                          force_interp, forced_outcome_count));
 }
 
 // data { real source; int outcome; vector[3] arg; }
@@ -441,7 +441,7 @@ inline mir::Program transformed_data_mismatch_program(bool in_gq) {
 }
 
 inline std::string categorical_transformed_data_mismatch_mir(bool in_gq) {
-  return pw::write_v2(transformed_data_mismatch_program(in_gq));
+  return pw::write_portable(transformed_data_mismatch_program(in_gq));
 }
 
 }  // namespace categorical_mir

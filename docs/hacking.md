@@ -299,10 +299,9 @@ First decide which layer owns the function:
      the opcode, registration, and
      [`function_registry.cpp`](../runtime/src/function_registry.cpp) entry
      together.
-   - For general kernels: add an opcode in `optable.hpp`, implement the kernel
-     in [`runtime/kernels/`](../runtime/kernels/) (wrapping Stan Math via
-     [`legacy.hpp`](../runtime/include/stanli/legacy.hpp) when a native port is
-     not yet needed), register its signature in `function_specs()` in
+   - For general kernels: add an opcode in `optable.hpp`, implement the pure-double
+     forward and analytic pullback kernel in [`runtime/kernels/`](../runtime/kernels/),
+     register its signature in `function_specs()` in
      `function_registry.cpp`, and add a parity test (see
      [`tests/test_lower.cpp`](../tests/test_lower.cpp) and
      [`tests/test_adjoint.cpp`](../tests/test_adjoint.cpp)).

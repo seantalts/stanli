@@ -34,11 +34,6 @@ EXTRA_FLAGS=()
 if command -v ccache >/dev/null 2>&1; then
   EXTRA_FLAGS+=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
 fi
-# Configuration insists on the pinned compiler, but the runtime objects never
-# run it; a stub keeps this check independent of the OCaml build.
-if [ ! -x deps/stanc3/stanc ]; then
-  EXTRA_FLAGS+=(-DSTANLI_STANC_EXECUTABLE=/usr/bin/true)
-fi
 
 # Building the object libraries compiles everything the shared library
 # links without linking it (and so without the embedded compiler).

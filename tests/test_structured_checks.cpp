@@ -548,7 +548,7 @@ void test_data_arrays() {
         };
     visit(program.generate_quantities);
     if (!found) throw std::logic_error("no gq_sum_to_zero check to change");
-    return stanli::portable_writer::write_v2(program);
+    return stanli::portable_writer::write_portable(program);
   };
   const auto rejected = [&](const std::string& changed) {
     return outcome([&] {
