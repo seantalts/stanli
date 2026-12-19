@@ -1,5 +1,89 @@
 # Changelog
 
+## 0.40.0
+
+`0.40.0` completes the transition to a 100% pure-`double` Stanli runtime with
+zero `stan/math/rev/` or `stan::math::var` dependencies (`0/80` runtime
+translation units), switches the CRAN source package to `LinkingTo: RcppEigen`
+with zero bundled Eigen headers (cutting serial Linux GCC install time nearly
+in half to 652 s — faster than `rstanarm`), introduces process-once `veclift`
+JIT micro-kernels for Tier 1 dot/block math, BLIS BLAS/LAPACK, fused GLMs,
+mixtures, and small-matrix linear algebra, and promotes `veclift`'s shared
+Layer 2 library to standalone `seantalts/veclift`.
+
+### Performance
+
+- **Process-once `veclift` JIT Tier 1 & BLIS BLAS/LAPACK:** Runtime-ISA-dispatched
+  AVX2+FMA / NEON `veclift` micro-kernels for dot products, block math (`exp`,
+  `log`, `log1p`, `lgamma`, `erfc`, `logit`, `inv_logit`), and a zero-spill
+  BLIS `gebp` GEMM / `dsyrk` / `dtrsm` / `dpotrf` / `dgeqrf` driver (`50+ GF/s`
+  with zero external BLAS dependencies; `nn_rbm1bJ100` `2.29x`,
+  `beeguts_guts_sd` `1.58x`, `ch14_m14_10` `1.48x`, `aalto_gpareto` `1.22x`,
+  cutting 400-model Linux x86-64 corpus wall-clock time by `54.7%`) (#908).
+- **Small-matrix linear algebra, fused GLM/mixture micro-kernels, and inline
+  scalar math:** Register-resident `veclift` micro-kernels for small Cholesky,
+  SPD/QR solves, TRSM, and `multi_normal_cholesky` (`ctsem_ctsm` `2.17x`,
+  `ctsem_ctsm_400` `2.15x`), process-once `veclift` micro-kernels for
+  `fused_glm_gather` and `mixture::rows`/`short_lse` (`s2_com_poisson` `3.30x`,
+  `wells_dist100_model` `2.02x`, `wells_interaction_model` `1.70x`), and
+  inlined canonical scalar `exp`, `log`, `log1p`, `expm1`, and small-integer
+  `pow` in `veclift` JIT (#908, #909).
+- **Memory & tiny-model dispatch optimizations:** Eliminated hot
+  `memmove`/`memcpy`/`memset`/`malloc` via full-overwrite zero-init skip,
+  alias elision, and zero-malloc `mn_single_fwd`; collapsed tiny-model leapfrog
+  dispatch onto a direct function-pointer fast path; improved `OP_PAR_FOR`
+  strip-mined scaling and `veclift` rematerialization / x86-64 `mem_idx`
+  folding (`+5.43%` cumulative Linux x86-64 corpus geomean over `0.39.0`)
+  (#902, #906, #908, #909).
+- **Opt-in AVX-512 backend in `veclift`:** Added `x64-avx512` (`zmm`, `W=8`,
+  32 vector registers) EVEX codegen verified against GNU `as`/`objdump` across
+  1,381 instructions; kept off by default pending live silicon verification
+  (opt-in via `VECLIFT_AVX512=1`) (#909).
+
+### Zero-`var` runtime & CRAN readiness
+
+- **Zero `stan/math/rev/` across the entire runtime:** Replaced all remaining
+  `stan::math::var` kernel pullbacks (matrix ops, spectral/QR/matrix-exp,
+  constrain/unconstrain, GP covariances, tail CDFs, ODE/ODE-adjoint, Powell /
+  KINSOL algebra solvers, IDAS DAE) and service adapters (NUTS, L-BFGS,
+  Pathfinder, ADVI, Laplace, `fixed_param`) with pure-double analytic
+  implementations; deleted `legacy.hpp`, `CallbackVjpVari`, `model_adapter.hpp`,
+  and `lent_stack.hpp`; added `tools/check_no_rev.sh --deps` CI enforcement
+  (#906, #907, #908).
+- **CRAN `LinkingTo: RcppEigen` & polish:** Removed all bundled Eigen headers
+  from the CRAN source tarball (`2.91 MB`, 68 staged C/C++ sources), resolved
+  all `-Wall -Wpedantic` and `-Wextra` warnings on Clang 21 and GCC 16,
+  documented offline native JIT support in the CRAN package, and cut serial
+  Linux GCC `-g -O2` install time from `1,191 s` to `652 s` (peak RSS
+  `2.62 GiB`) (#903, #908, #910).
+
+### Features
+
+- **Stateful solver calls inside loops:** Enabled `ode_rk45`/`ode_bdf`/solver
+  kernels with parameter arguments inside reverse-AD loops via
+  `KernelStateStack` (#907).
+- **Batched log-prob & ecosystem helpers:** Added `stanli_log_prob_batch` and
+  fork-safe `bridge_sampler` support (#901), R numerical stability contract and
+  downstream testing helpers (#904), `stanc.js` `#include` callbacks (#905),
+  whitening Jacobian support and WALNUTS/JS cooperative abort (#906), and
+  upgraded the wall-clock time-saved benchmark chart (`benchmark-time-saved.svg`)
+  to a log-log speedup vs CmdStan time scatter with iso-Stanli-time lines and
+  binned median curve (#910).
+
+### Fixes & Internal
+
+- **`veclift` Layer 2 promotion:** Moved shared process-once cache, loop
+  combinators, canonical math tables/emitters, BLIS BLAS, and small-matrix
+  linear algebra into `libs/veclift` and exported to standalone
+  `seantalts/veclift` (`c8cd472`) (#909, #910).
+- **Architecture & compiler cleanups:** Generated OCaml/C++ Portable MIR
+  wire-tag constants from one declarative spec under `compiler/portable_ir/`,
+  migrated `tools/hp` onto `STANLI6` MIR, retired `tools/ir_schema/` in favor
+  of C++17 `stanlir_ops.hpp`, shrank StanLIR `Type` to 20 B, unified Python
+  `ctypes` ABI bindings, and fixed AArch64 `x29` >32 KiB frame offsets,
+  `block_erfc` overlap tail dispatch, and Pathfinder post-run poll flushing
+  (#901, #905, #906, #907, #908, #909).
+
 ## 0.39.0
 
 `0.39.0` ships a standalone, drop-in CmdStan-compatible `stanli` CLI (with

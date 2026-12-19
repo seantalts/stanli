@@ -81,7 +81,9 @@ class RenderTests(unittest.TestCase):
     def test_time_saved_handles_wins_losses_and_setup_breakdown(self):
         text = self.out["benchmark-time-saved.svg"]
         self.assertIn("Faster on 5 of 5 models", text)
-        self.assertIn("median +21s saved", text)
+        self.assertIn("median 22x (+21s saved)", text)
+        self.assertIn("Binned median", text)
+        self.assertIn("Constant Stanli time", text)
         mixed = [
             {"model": "win_compile", "paired_speedup": "2",
              "cmdstan_stanc_s": "0.5", "cmdstan_build_s": "4.5",
@@ -103,9 +105,88 @@ class RenderTests(unittest.TestCase):
         self.assertIn("Mostly sampling time saved (1)", svg)
         self.assertIn("2/3 faster", svg)
         self.assertIn("1 slower", svg)
-        loss_bars = [e for e in root.iter("{http://www.w3.org/2000/svg}rect")
-                     if e.get("class") == "loss" and e.get("rx") == "1"]
-        self.assertEqual(len(loss_bars), 1)
+        self.assertIn("prefers-color-scheme:dark", svg)
+        loss_dots = [e for e in root.iter("{http://www.w3.org/2000/svg}circle")
+                     if e.get("class") == "loss" and e.get("r") == "3.2"]
+        grad_dots = [e for e in root.iter("{http://www.w3.org/2000/svg}circle")
+                     if e.get("class") == "grad" and e.get("r") == "3.2"]
+        total_dots = [e for e in root.iter("{http://www.w3.org/2000/svg}circle")
+                      if e.get("class") == "total" and e.get("r") == "3.2"]
+        self.assertEqual((len(grad_dots), len(total_dots), len(loss_dots)), (1, 1, 1))
+        # Constant Stanli-time iso-lines are clipped to the plot area.
+        clips = list(root.iter("{http://www.w3.org/2000/svg}clipPath"))
+        self.assertEqual(len(clips), 1)
+        clipped_iso = [e for e in root.findall(".//{http://www.w3.org/2000/svg}g[@clip-path]/"
+                                                "{http://www.w3.org/2000/svg}line")
+                       if e.get("class") == "iso"]
+        self.assertGreaterEqual(len(clipped_iso), 1)
+
+    def test_time_saved_binned_median_curve_and_edge_cases(self):
+        # Empty / invalid rows render a clean placeholder SVG.
+        for bad in ([], [row("a", 2)],
+                    [{"model": "zero", "cmdstan_estimated_s": "0", "stanli_estimated_s": "1"}],
+                    [{"model": "neg", "cmdstan_estimated_s": "5", "stanli_estimated_s": "-1"}]):
+            svg = charts.render_time_saved(bad)
+            ET.fromstring(svg)
+            self.assertIn("No total sampling estimates available.", svg)
+        # Single row and identical rows render without division-by-zero.
+        single = charts.render_time_saved([row("only", 2, total=10)])
+        ET.fromstring(single)
+        self.assertIn("All 1 models:", single)
+        identical = charts.render_time_saved([row(f"m{i}", 2, total=10) for i in range(6)])
+        ET.fromstring(identical)
+        self.assertIn("All 6 models:", identical)
+        # Larger dataset draws a crisp binned median polyline with markers.
+        spread = [{"model": f"m{i}", "paired_speedup": "2",
+                   "cmdstan_estimated_s": str(2.0 * (1.8 ** i)),
+                   "stanli_estimated_s": str(0.1 * (1.5 ** i))}
+                  for i in range(20)]
+        svg = charts.render_time_saved(spread)
+        root = ET.fromstring(svg)
+        medlines = [e for e in root.iter("{http://www.w3.org/2000/svg}polyline")
+                    if e.get("class") == "medline"]
+        self.assertEqual(len(medlines), 1)
+        meddots = [e for e in root.iter("{http://www.w3.org/2000/svg}circle")
+                   if e.get("class") == "meddot" and e.get("r") == "3.4"]
+        self.assertGreaterEqual(len(meddots), 2)
+        self.assertEqual(len(medlines[0].get("points").split()), len(meddots))
+
+    def test_time_saved_corpus_callouts_do_not_overlap(self):
+        with (REPO / "output/corpus-performance/benchmark-summary.tsv").open(newline="") as stream:
+            rows = list(csv.DictReader(stream, delimiter="\t"))
+        svg = charts.render_time_saved(rows)
+        root = ET.fromstring(svg)
+        self.assertIn("24.8h → 5.5h (19.3h saved, 78%)", svg)
+        card = next(e for e in root.iter("{http://www.w3.org/2000/svg}rect")
+                    if e.get("class") == "card")
+        cx, cy = float(card.get("x")), float(card.get("y"))
+        card_rect = (cx, cy, cx + float(card.get("width")), cy + float(card.get("height")))
+        callouts = {}
+        for t in root.iter("{http://www.w3.org/2000/svg}text"):
+            if "halo" not in (t.get("class") or "").split():
+                continue
+            x, y = float(t.get("x")), float(t.get("y"))
+            w = len(t.text) * 6.0 + 4.0
+            anchor = t.get("text-anchor", "start")
+            if anchor == "start":
+                rect = (x, y - 10.0, x + w, y + 3.0)
+            elif anchor == "end":
+                rect = (x - w, y - 10.0, x, y + 3.0)
+            else:
+                rect = (x - w / 2, y - 10.0, x + w / 2, y + 3.0)
+            callouts[t.text] = rect
+        self.assertIn("cm_ddm", callouts)
+        self.assertIn("ctsem_ctsm_400", callouts)
+        names = sorted(callouts)
+        for name, rect in callouts.items():
+            self.assertFalse(charts._rects_overlap(rect, card_rect),
+                             f"{name} overlaps summary card")
+            self.assertGreaterEqual(rect[0], 58.0, f"{name} clips left axis")
+            self.assertLessEqual(rect[2], 828.0, f"{name} clips right plot edge")
+        for i, a in enumerate(names):
+            for b in names[i + 1:]:
+                self.assertFalse(charts._rects_overlap(callouts[a], callouts[b]),
+                                 f"{a} overlaps {b}")
 
     def test_hours_keep_one_decimal_below_100h(self):
         # A summed total keeps the precision of its parts: 5.5h + 19.3h
@@ -120,6 +201,33 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(charts.format_duration(99.94 * hour), "99.9h")
         self.assertEqual(charts.format_duration(123.4 * hour), "123h")
         self.assertEqual(charts.format_duration(25 * hour, tick=True), "25h")
+
+    def test_singleton_has_x_axis_ticks_and_card_avoids_curve(self):
+        ns = "{http://www.w3.org/2000/svg}"
+        for cs in (0.001, 5.0, 60.0, 1000.0, 1e6):
+            svg = charts.render_time_saved([
+                dict(model="one", cmdstan_estimated_s=str(cs),
+                     stanli_estimated_s=str(cs / 2.0)),
+            ])
+            root = ET.fromstring(svg)
+            xticks = [e.text for e in root.iter(ns + "text") if e.get("y") == "433"]
+            self.assertTrue(xticks, f"missing x-axis tick for singleton cs={cs}")
+
+        spread = [
+            dict(model=f"m{i}", cmdstan_estimated_s=str(2 * 1.8 ** i),
+                 stanli_estimated_s=str(0.1 * 1.5 ** i))
+            for i in range(20)
+        ]
+        root = ET.fromstring(charts.render_time_saved(spread))
+        card = next(e for e in root.iter(ns + "rect") if e.get("class") == "card")
+        cx, cy = float(card.get("x")), float(card.get("y"))
+        cw, ch = float(card.get("width")), float(card.get("height"))
+        card_rect = (cx, cy, cx + cw, cy + ch)
+        for dot in root.iter(ns + "circle"):
+            if dot.get("class") in ("grad", "total", "loss"):
+                px, py = float(dot.get("cx")), float(dot.get("cy"))
+                self.assertFalse(cx <= px <= cx + cw and cy <= py <= cy + ch,
+                                 f"dot ({px},{py}) overlaps summary card {card_rect}")
 
     def test_by_category_orders_rows_by_median(self):
         text = self.out["benchmark-by-category.svg"]

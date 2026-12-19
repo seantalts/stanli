@@ -134,10 +134,10 @@ class BFGSMinimizer {
             typename QnUpdater>
   BFGSMinimizer(Func&& f, LSOpt&& ls_opt, ConvergeOpt&& conv_opt,
                 QnUpdater&& updater)
-      : _func(std::forward<Func>(f)),
-        _qn(std::forward<QnUpdater>(updater)),
-        _ls_opts(std::forward<LSOpt>(ls_opt)),
-        _conv_opts(std::forward<ConvergeOpt>(conv_opt)) {}
+      : _ls_opts(std::forward<LSOpt>(ls_opt)),
+        _conv_opts(std::forward<ConvergeOpt>(conv_opt)),
+        _func(std::forward<Func>(f)),
+        _qn(std::forward<QnUpdater>(updater)) {}
 
   template <typename Vec>
   void initialize(const Vec& x0) {

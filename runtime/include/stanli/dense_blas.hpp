@@ -113,8 +113,8 @@ class BlasCallThreads {
   static uint64_t threaded_count();
 
  private:
-  unsigned saved_ = 0;
-  bool restore_ = false;
+  [[maybe_unused]] unsigned saved_ = 0;
+  [[maybe_unused]] bool restore_ = false;
 };
 
 // Whether large dense ops dispatch to Accelerate BLAS/LAPACK now: false in a

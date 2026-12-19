@@ -326,7 +326,7 @@ MarginalMode marginal_mode(Gradient& grad, const VectorXd& q_start,
   const auto inner = [&](const VectorXd& theta, double& lp) {
     VectorXd q = VectorXd::Zero(n);
     for (size_t k = 0; k < it.size(); ++k) q[it[k]] = theta[(Eigen::Index)k];
-    const Minimum r = lbfgs(InnerObjective{&grad, q, &iu}, u_cache,
+    const Minimum r = lbfgs(InnerObjective{&grad, q, &iu, {}, {}}, u_cache,
                             o.inner_iter, 20, 1e-8, 1e-14);
     for (size_t k = 0; k < iu.size(); ++k) q[iu[k]] = r.x[(Eigen::Index)k];
     lp = r.ok ? -r.value : -std::numeric_limits<double>::infinity();

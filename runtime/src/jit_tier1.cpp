@@ -71,19 +71,18 @@ constexpr MemTag kConstTag{1, /*readonly=*/true, /*movable=*/false};
 constexpr MemTag kInTag{0, /*readonly=*/false, /*movable=*/false};
 constexpr MemTag kOutTag{0, /*readonly=*/false, /*movable=*/false};
 
+#if defined(__x86_64__) || defined(_M_X64)
 #if defined(__FMA__)
-constexpr bool kAotHasFma = true;
-#elif defined(__aarch64__) || defined(_M_ARM64)
 constexpr bool kAotHasFma = true;
 #else
 constexpr bool kAotHasFma = false;
+#endif
 #endif
 
 // Cold scalar libm wrappers (avoids taking address of overloaded std:: funcs).
 double cold_exp(double x) noexcept { return std::exp(x); }
 double cold_log(double x) noexcept { return std::log(x); }
 double cold_log1p(double x) noexcept { return std::log1p(x); }
-double cold_erfc(double x) noexcept { return std::erfc(x); }
 double cold_lgamma(double x) noexcept { return std::lgamma(x); }
 
 double cold_inv_logit_fallback(double x) noexcept {

@@ -149,7 +149,7 @@ const char* uni_read_label(const mir::Expr& e, size_t dim, size_t indices) {
     case mir::UnsizedLeaf::RowVector:
       return "vector[uni] indexing";
     case mir::UnsizedLeaf::Matrix:
-      if (indices < base.depth + 2) return "matrix[uni] indexing";
+      if (indices < base.depth + size_t{2}) return "matrix[uni] indexing";
       return dim == base.depth ? "matrix[uni,uni] row indexing"
                                : "matrix[uni,uni] column indexing";
     default:

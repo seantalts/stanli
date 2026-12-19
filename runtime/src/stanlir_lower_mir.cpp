@@ -1128,7 +1128,6 @@ class Lowerer {
     std::map<uint32_t, long> terms;
   };
   bool affine_int(const mir::Expr& e, Affine* out);
-  std::vector<long> ints_of(const mir::Expr& e);
 
   // Index resolution: a flat 0-based offset per selected cell, and the view
   // of the selection.
@@ -4249,12 +4248,6 @@ bool Lowerer::try_int(const mir::Expr& e, long* out) {
   }
 }
 
-std::vector<long> Lowerer::ints_of(const mir::Expr& e) {
-  const Val v = expr(e);
-  if (!v.known || !v.is_int) refuse_unknown_int("integer values must be known");
-  return std::vector<long>(v.kv.begin(), v.kv.end());
-}
-
 Val Lowerer::indexed(const mir::Expr& e) {
   if (e.args.empty()) refuse("malformed index expression");
   // x[i][j] where x[i] takes array axes with single indices reads what
@@ -5887,7 +5880,7 @@ Val Lowerer::elementwise_binary(BinaryOp op, const Val& a, const Val& b,
       if (!def.valid()) return false;
       const Op d = m_.op(def);
       if (d.kind != OpKind::Const || m_.type(idx).size() != n * n ||
-          d.aux + n * n > m_.pool.size())
+          static_cast<uint64_t>(d.aux + n * n) > m_.pool.size())
         return false;
       for (int64_t k = 0; k < n * n; ++k)
         if (m_.pool[d.aux + (size_t)k] != (double)((k % n) * n + k / n))

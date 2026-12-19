@@ -22,10 +22,6 @@ bool scalar_view(const UnsizedView& v) {
          (v.leaf == UnsizedLeaf::Int || v.leaf == UnsizedLeaf::Real);
 }
 
-bool same_view(const UnsizedView& a, const UnsizedView& b) {
-  return a.depth == b.depth && a.leaf == b.leaf;
-}
-
 bool ends_with(const std::string& s, const std::string& suffix) {
   return s.size() >= suffix.size() &&
          s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;

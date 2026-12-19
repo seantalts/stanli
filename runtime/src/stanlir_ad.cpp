@@ -1009,9 +1009,10 @@ int64_t static_trips(const Module& m, const std::vector<OpId>& def_op,
     const int64_t n = m.type(v).size();
     switch (d.kind) {
       case OpKind::Const:
-        return d.aux + n <= m.pool.size() && values(m.pool.data() + d.aux, n);
+        return static_cast<uint64_t>(d.aux + n) <= m.pool.size() &&
+               values(m.pool.data() + d.aux, n);
       case OpKind::Arg:
-        return d.aux + n <= m.data_pool.size() &&
+        return static_cast<uint64_t>(d.aux + n) <= m.data_pool.size() &&
                values(m.data_pool.data() + d.aux, n);
       case OpKind::Cast:
         return d.sub != (uint16_t)CastOp::ToI1 &&
@@ -1023,10 +1024,10 @@ int64_t static_trips(const Module& m, const std::vector<OpId>& def_op,
         const Op da = m.op(def_op[a.v]);
         const int64_t na = m.type(a).size();
         if (da.kind == OpKind::Const)
-          return da.aux + na <= m.pool.size() &&
+          return static_cast<uint64_t>(da.aux + na) <= m.pool.size() &&
                  values(m.pool.data() + da.aux, na);
         if (da.kind == OpKind::Arg)
-          return da.aux + na <= m.data_pool.size() &&
+          return static_cast<uint64_t>(da.aux + na) <= m.data_pool.size() &&
                  values(m.data_pool.data() + da.aux, na);
         return false;
       }

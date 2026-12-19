@@ -866,7 +866,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         int64_t width;
       };
       std::unordered_map<uint32_t, SlidingGather> sliding_gathers;
-      int target_adds = 0, interleave_throwing = 0;
+      int interleave_throwing = 0;
       // The ops of the body that may throw, in body order, and whether each
       // throws on every trip or on none (its lanes are finite data that it
       // accepts whatever their values).
@@ -1993,7 +1993,6 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
           case OpKind::TargetAdd: {
             const auto rt = repeated.find(m.in(op, 0).v);
             if (rt != repeated.end()) {
-              ++target_adds;
               for (const auto& [t, count] : rt->second) {
                 ValueId term = t;
                 if (count != 1.0) {
@@ -2014,7 +2013,6 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
               ok = false;
               break;
             }
-            ++target_adds;
             // A density term that only this TargetAdd reads
             // becomes the density's vector call, which adds the trips' terms
             // in its own order, as pass_reroll_densities' call does for the
