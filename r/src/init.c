@@ -3,11 +3,13 @@
 #include <R.h>
 #include <Rinternals.h>
 #include <R_ext/Rdynload.h>
+#include <stdint.h>
 
 extern SEXP stanli_bridge_load(SEXP);
 extern SEXP stanli_bridge_loaded(void);
 extern SEXP stanli_bridge_load_builtin(void);
 extern SEXP stanli_bridge_info(void);
+static SEXP stanli_bridge_schema_id(void);
 extern SEXP stanli_r_model_new(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_variables(SEXP, SEXP);
 extern SEXP stanli_r_reduce_sum_count(SEXP);
@@ -58,6 +60,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"stanli_bridge_loaded", (DL_FUNC)&stanli_bridge_loaded, 0},
     {"stanli_bridge_load_builtin", (DL_FUNC)&stanli_bridge_load_builtin, 0},
     {"stanli_bridge_info", (DL_FUNC)&stanli_bridge_info, 0},
+    {"stanli_bridge_schema_id", (DL_FUNC)&stanli_bridge_schema_id, 0},
     {"stanli_r_model_new", (DL_FUNC)&stanli_r_model_new, 6},
     {"stanli_r_variables", (DL_FUNC)&stanli_r_variables, 2},
     {"stanli_r_reduce_sum_count", (DL_FUNC)&stanli_r_reduce_sum_count, 1},
@@ -110,6 +113,33 @@ static const R_CallMethodDef CallEntries[] = {
     {"stanli_r_variational", (DL_FUNC)&stanli_r_variational, 3},
     {"stanli_r_to_json", (DL_FUNC)&stanli_r_to_json, 1},
     {NULL, NULL, 0}};
+
+static void fnv1a_byte(uint64_t* h, unsigned char b) {
+  *h ^= (uint64_t)b;
+  *h *= UINT64_C(1099511628211);
+}
+
+static SEXP stanli_bridge_schema_id(void) {
+  uint64_t h = UINT64_C(14695981039346656037);
+  for (size_t i = 0; CallEntries[i].name != NULL; ++i) {
+    const unsigned char* p = (const unsigned char*)CallEntries[i].name;
+    while (*p != '\0') fnv1a_byte(&h, *p++);
+    fnv1a_byte(&h, 0);
+    uint32_t arity = (uint32_t)CallEntries[i].numArgs;
+    fnv1a_byte(&h, (unsigned char)(arity & 0xffU));
+    fnv1a_byte(&h, (unsigned char)((arity >> 8) & 0xffU));
+    fnv1a_byte(&h, (unsigned char)((arity >> 16) & 0xffU));
+    fnv1a_byte(&h, (unsigned char)((arity >> 24) & 0xffU));
+  }
+  static const char hex[] = "0123456789abcdef";
+  char out[17];
+  for (int i = 15; i >= 0; --i) {
+    out[i] = hex[h & 0xfU];
+    h >>= 4;
+  }
+  out[16] = '\0';
+  return mkString(out);
+}
 
 void R_init_stanli(DllInfo* dll) {
   R_registerRoutines(dll, NULL, CallEntries, NULL, NULL);

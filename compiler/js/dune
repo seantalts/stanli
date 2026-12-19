@@ -12,7 +12,7 @@
 
 (executable
  (name stanli_stancjs)
- (libraries std fmt js_of_ocaml frontend stanli_compiler)
+ (libraries std fmt grace js_of_ocaml frontend stanli_compiler)
  (modules stanli_stancjs)
  (preprocess
   (pps js_of_ocaml-ppx))

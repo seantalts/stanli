@@ -97,8 +97,16 @@ test_that("the R JavaScript compiler uses Stan's nested include semantics", {
   # Comments and string literals must never become filesystem dependencies.
   harmless <- paste0('/* #include absent.stan */\n// #include absent.stan\n',
                       'model { print("#include absent.stan"); }')
-  expect_identical(stanli:::stan_include_sources(harmless, f$root), list())
-  expect_true(startsWith(compile(harmless), "STANLI6:"))
+  looked_up <- character()
+  with_mocked_bindings(
+    lookup_include_file = function(name, include_paths) {
+      looked_up <<- c(looked_up, name)
+      NULL
+    },
+    .package = "stanli",
+    expect_true(startsWith(compile(harmless), "STANLI6:"))
+  )
+  expect_identical(looked_up, character())
   expect_error(compile("#include absent.stan\n"), "absent.stan", fixed = TRUE)
   writeLines("#include cycle.stan", file.path(f$root, "cycle.stan"))
   expect_error(compile("#include cycle.stan\n"), "recursively included", fixed = TRUE)

@@ -966,3 +966,126 @@ test_that("each JavaScript path reports a missing stanc.js the same way", {
   expect_error(stanli:::require_stanc_js(),
                "the bundled stanc.js is missing", fixed = TRUE)
 })
+
+test_that("stanc.js host lookup handles nested includes, ignores comments, and blocks traversal", {
+  skip_without_js_compiler()
+  root <- tempfile("stanli-stanc-includes-")
+  outside <- tempfile("stanli-stanc-outside-")
+  dir.create(file.path(root, "sub", "deep"), recursive = TRUE)
+  dir.create(outside, recursive = TRUE)
+  on.exit(unlink(c(root, outside), recursive = TRUE), add = TRUE)
+
+  writeLines("real leaf_val() { return 3.0; }",
+             file.path(root, "sub", "deep", "leaf.stanfunctions"))
+  writeLines("#include <sub/deep/leaf.stanfunctions>\nreal mid_val() { return leaf_val() + 1.0; }",
+             file.path(root, "sub", "mid.stanfunctions"))
+  writeLines("real secret() { return 99.0; }", file.path(outside, "secret.stan"))
+
+  # Multi-level nested #include resolves on demand.
+  nested_code <- paste0(
+    "functions {\n",
+    "  // #include nonexistent_line_comment.stan\n",
+    "  /* #include nonexistent_block_comment.stan */\n",
+    "  #include \"sub/mid.stanfunctions\"\n",
+    "}\n",
+    "parameters { real mu; }\n",
+    "model {\n",
+    "  print(\"#include nonexistent_string_literal.stan\");\n",
+    "  mu ~ normal(mid_val(), 1);\n",
+    "}\n"
+  )
+  requested <- character()
+  real_lookup <- stanli:::lookup_include_file
+  with_mocked_bindings(
+    lookup_include_file = function(name, include_paths) {
+      requested <<- c(requested, name)
+      real_lookup(name, include_paths)
+    },
+    .package = "stanli",
+    {
+      mir <- stanli:::mir_from_js(nested_code, include_paths = root)
+      expect_true(startsWith(mir, "STANLI6:"))
+    }
+  )
+  expect_identical(requested, c("sub/mid.stanfunctions", "sub/deep/leaf.stanfunctions"))
+
+  # Comments containing #include never trigger host lookups.
+  requested <- character()
+  comment_only <- paste0(
+    "// #include missing_one.stan\n",
+    "/*\n * #include missing_two.stan\n */\n",
+    "parameters { real mu; }\n",
+    "model { mu ~ normal(0, 1); }\n"
+  )
+  with_mocked_bindings(
+    lookup_include_file = function(name, include_paths) {
+      requested <<- c(requested, name)
+      real_lookup(name, include_paths)
+    },
+    .package = "stanli",
+    {
+      expect_true(startsWith(stanli:::mir_from_js(comment_only, include_paths = root),
+                             "STANLI6:"))
+    }
+  )
+  expect_identical(requested, character())
+
+  # Missing include produces a clean compiler error naming the file and is looked up once.
+  requested <- character()
+  with_mocked_bindings(
+    lookup_include_file = function(name, include_paths) {
+      requested <<- c(requested, name)
+      real_lookup(name, include_paths)
+    },
+    .package = "stanli",
+    {
+      expect_error(
+        stanli:::mir_from_js("#include absent_header.stan\nparameters { real mu; } model {}",
+                             include_paths = root, file = "models/top.stan"),
+        "Could not find include file 'absent_header.stan'", fixed = TRUE
+      )
+    }
+  )
+  expect_identical(requested, "absent_header.stan")
+
+  # Traversal and absolute paths are refused by lookup_include_file.
+  rel_escape <- file.path("..", basename(outside), "secret.stan")
+  abs_escape <- file.path(outside, "secret.stan")
+  expect_null(stanli:::lookup_include_file(rel_escape, root))
+  expect_null(stanli:::lookup_include_file(abs_escape, root))
+  expect_error(
+    stanli:::mir_from_js(sprintf("#include \"%s\"\nmodel {}", rel_escape),
+                         include_paths = root),
+    "Could not find include file", fixed = TRUE
+  )
+  expect_error(
+    stanli:::mir_from_js(sprintf("#include \"%s\"\nmodel {}", abs_escape),
+                         include_paths = root),
+    "Could not find include file", fixed = TRUE
+  )
+
+  # Direct JS callback resolver works in stanli_compile() itself, alongside static maps.
+  for (engine in installed_js_engines()) {
+    js <- bare_js_context(engine)
+    js$ctx$source(stanli:::stanc_js_path())
+    js$eval("
+      var cbCalls = [];
+      var files = {'a.stan': '#include b.stan', 'b.stan': 'parameters { real theta; } model { theta ~ normal(0, 1); }'};
+      globalThis.__cb_res = stanli_compile('cb_model', '#include a.stan', function(f) {
+        cbCalls.push(f);
+        return Object.prototype.hasOwnProperty.call(files, f) ? files[f] : null;
+      });
+      globalThis.__cb_calls = cbCalls;
+      globalThis.__map_res = stanli_compile('map_model', '#include a.stan', files);
+      globalThis.__miss_res = stanli_compile('miss_model', '#include nope.stan', function() { return null; });
+      0;
+    ")
+    cb_calls <- jsonlite::fromJSON(js$eval("JSON.stringify(globalThis.__cb_calls)"))
+    expect_identical(cb_calls, c("a.stan", "b.stan"))
+    cb_mir <- js$eval("globalThis.__cb_res.result")
+    map_mir <- js$eval("globalThis.__map_res.result")
+    expect_true(startsWith(cb_mir, "STANLI6:"))
+    expect_identical(cb_mir, map_mir)
+    expect_identical(js$eval("globalThis.__miss_res.missingInclude"), "nope.stan")
+  }
+})

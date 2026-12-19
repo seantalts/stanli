@@ -407,39 +407,27 @@ with_commit_note <- function(expr, note = commit_mismatch_note()) {
 
 native_state <- new.env(parent = emptyenv())
 
-# The .Call routines named anywhere in this package's R code.
-native_routines_used <- function() {
-  ns <- asNamespace("stanli")
-  names <- lapply(ls(ns, all.names = TRUE), function(name) {
-    f <- get(name, envir = ns)
-    if (!is.function(f)) return(NULL)
-    text <- paste(deparse(f), collapse = "\n")
-    found <- regmatches(text, gregexpr('\\.Call\\("[A-Za-z0-9_]+"', text))[[1]]
-    sub('^\\.Call\\("', "", sub('"$', "", found))
-  })
-  sort(unique(unlist(names)))
-}
-
-native_routines_registered <- function() {
-  names(getDLLRegisteredRoutines(getLoadedDLLs()[["stanli"]])$.Call)
-}
-
-missing_native_routines <- function(registered = native_routines_registered()) {
-  setdiff(native_routines_used(), registered)
-}
+# FNV-1a 64-bit hash of the ordered CallEntries (name, NUL, uint32le arity)
+# in r/src/init.c. Verified against the live DLL and AST walker in
+# tests/testthat/test-native-routines.R.
+bridge_schema_id <- "179197e49e4ce524"
 
 # Updating stanli while it is loaded can leave R code from the new install
 # calling compiled code from the old one, which fails with "not resolved
-# from current namespace". Say what happened instead.
-check_native_routines <- function(registered = native_routines_registered()) {
-  missing <- missing_native_routines(registered)
-  if (length(missing))
-    stop("stanli's R code and its compiled code come from different ",
-         "installs (the compiled code lacks ", paste(missing, collapse = ", "),
-         "). This happens when stanli is updated while it is loaded. ",
-         "Please restart R; if the error persists, reinstall stanli.",
-         call. = FALSE)
-  invisible(TRUE)
+# from current namespace" or calls a routine with the wrong arity. Compare
+# the compiled CallEntries schema hash once in O(1) instead of scanning the
+# namespace.
+check_native_routines <- function(
+    schema_id = tryCatch(.Call("stanli_bridge_schema_id"),
+                         error = function(e) NA_character_)) {
+  if (identical(schema_id, bridge_schema_id)) return(invisible(TRUE))
+  found <- if (is.character(schema_id) && length(schema_id) == 1L &&
+               !is.na(schema_id) && nzchar(schema_id)) schema_id else "none"
+  stop("stanli's R code and its compiled code come from different ",
+       "installs (expected bridge schema ", bridge_schema_id, ", got ", found,
+       "). This happens when stanli is updated while it is loaded. ",
+       "Please restart R; if the error persists, reinstall stanli.",
+       call. = FALSE)
 }
 
 # Bind the C ABI. Idempotent: the bridge returns immediately once loaded.
