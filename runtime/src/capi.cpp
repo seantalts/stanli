@@ -30,6 +30,7 @@
 #include "data_document.hpp"
 #include "rapidjson.hpp"
 #include "service_poll.hpp"
+#include "x87_control.hpp"
 
 #include <stan/math/prim/fun/finite_diff_stepsize.hpp>
 
@@ -1938,15 +1939,17 @@ int stanli_log_prob_batch(stanli_model* m, const double* q, int64_t n_draws,
             if (th.joinable()) th.join();
         }
       } join_all{pool};
+      const auto x87 = stanli::detail::X87ControlWord::of_this_thread();
       pool.reserve(clones.size());
       for (size_t c = 0; c < clones.size(); ++c) {
         try {
-          pool.emplace_back([&, c] {
+          pool.emplace_back([&, c, x87] {
             // A worker that cannot set itself up leaves its share to the
             // others: points are handed out one at a time, and work() writes
             // every point that it claims without throwing, so this catch
             // only sees failures from before any point was claimed.
             try {
+              x87.apply_to_this_thread();
               const stanli::ScopedThreadMessageQueue scoped(messages);
               const stanli::ParallelChainsScope parallel(threads);
               work(*clones[c], failures[c + 1]);
