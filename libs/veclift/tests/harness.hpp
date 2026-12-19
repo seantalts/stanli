@@ -48,11 +48,18 @@ struct Rng {
   bool coin(uint32_t pct) { return below(100) < pct; }
 };
 
+// A build configured with VECLIFT_TEST_NATIVE on must run native code,
+// which needs the checking trampoline.
+#if defined(VECLIFT_TEST_NATIVE) && !defined(VLT_HAVE_CALL_CHECKED)
+#error "VECLIFT_TEST_NATIVE: abi_call.hpp has no trampoline for this compiler"
+#endif
+
 // The targets this machine runs, for functions with `lanes` lanes (none
-// without the checking trampoline: only the interpreter runs then).
+// in a build configured without native tests: only the interpreter runs
+// then).
 inline std::vector<Target> runnable_targets(int lanes) {
   std::vector<Target> all;
-#ifndef VLT_HAVE_CALL_CHECKED
+#if !defined(VLT_HAVE_CALL_CHECKED) || !defined(VECLIFT_TEST_NATIVE)
   (void)lanes;
   return all;
 #endif
@@ -74,6 +81,26 @@ inline std::vector<Target> runnable_targets(int lanes) {
       out.push_back(t);
     }
   return out;
+}
+
+// Prints one line about native runs and returns the failures: 1 when the
+// build should run native code (VECLIFT_TEST_NATIVE), some case had a
+// target to run on (`expected`), and no case ran natively.
+inline int native_report(const char* who, int runs, bool expected = true) {
+#ifdef VECLIFT_TEST_NATIVE
+  if (expected && runs == 0) {
+    std::printf(
+        "%s native: FAILED: configured to run native code, but no "
+        "case ran on a native target\n",
+        who);
+    return 1;
+  }
+#else
+  (void)expected;
+  if (runs == 0)
+    std::printf("%s native: off (configured without native tests)\n", who);
+#endif
+  return 0;
 }
 
 inline uint64_t canon(uint64_t b) {

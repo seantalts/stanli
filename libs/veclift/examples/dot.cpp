@@ -106,8 +106,8 @@ int main() {
 #ifndef __EMSCRIPTEN__
   // e.g. Windows on ARM64, where install() has no implementation
   if (!install_supported() || !host_can_run(Target::host())) {
-    std::printf("veclift cannot run native code on this host\n");
-    return 77;
+    std::fprintf(stderr, "veclift cannot run native code on this host\n");
+    return 1;
   }
 #endif
   const int64_t len = 1003;

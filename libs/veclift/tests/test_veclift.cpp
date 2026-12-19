@@ -4385,6 +4385,7 @@ int main() {
   test_x64_addr_fold_alloc();
   test_x64_mem_encodings();
   g_fail += wasm_report("veclift unit");
+  g_fail += native_report("veclift unit", g_runs);
   std::printf("veclift unit: %d cases, %d native runs on", g_cases, g_runs);
   for (const std::string& n : g_targets) std::printf(" %s", n.c_str());
   std::printf("; %d failed\n", g_fail);

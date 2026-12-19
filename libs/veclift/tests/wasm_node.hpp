@@ -7,8 +7,10 @@
 // builtin run as JavaScript behind a function table.
 //
 // Node comes from $VECLIFT_NODE, else the node that CMake found
-// (VECLIFT_NODE_DEFAULT). Without one, nothing runs and wasm_report()
-// says so.
+// (VECLIFT_NODE_DEFAULT). A build configured with VECLIFT_TEST_WASM on
+// (the macro VECLIFT_TEST_WASM) must run the modules: wasm_report() fails
+// when it ran none. A build configured without it runs none, and fails
+// when $VECLIFT_NODE asks for them.
 #ifndef VECLIFT_TESTS_WASM_NODE_HPP
 #define VECLIFT_TESTS_WASM_NODE_HPP
 
@@ -311,19 +313,42 @@ inline void wasm_enable(const std::string& who) {
   };
 }
 
-// Flushes and prints one line; returns the failures (0 when Node is
-// missing, which the line says).
-inline int wasm_report(const char* who) {
+// Flushes and prints one line; returns the failures. A build that should
+// run WebAssembly and ran none although some W = 2 program was queued
+// (`expected`) fails, as does one that $VECLIFT_NODE asks to run it but
+// that was configured without it.
+inline int wasm_report(const char* who, bool expected = true) {
   WasmState& st = wasm_state();
   if (!st.on) {
-    std::printf("%s wasm: not run (no node; set VECLIFT_NODE)\n", who);
+#ifdef VECLIFT_TEST_WASM
+    std::printf(
+        "%s wasm: FAILED: configured to run WebAssembly under Node, "
+        "but no node is set\n",
+        who);
+    return 1;
+#else
+    const char* env = std::getenv("VECLIFT_NODE");
+    if (env && *env) {
+      std::printf(
+          "%s wasm: FAILED: VECLIFT_NODE is set, but this build was "
+          "configured without WebAssembly tests (configure with "
+          "VECLIFT_TEST_WASM=ON)\n",
+          who);
+      return 1;
+    }
+    std::printf("%s wasm: off (configured without Node)\n", who);
     return 0;
+#endif
   }
   wasm_flush();
   std::printf(
       "%s wasm: %d programs, %d runs in node (%d batches), %d over the "
       "size limit; %d failed\n",
       who, st.programs, st.runs, st.batches, st.declined, st.fails);
+  if (expected && st.runs == 0) {
+    std::printf("%s wasm: FAILED: no module ran\n", who);
+    return st.fails + 1;
+  }
   return st.fails;
 }
 

@@ -66,7 +66,11 @@ int main(int argc, char** argv) {
       if (fails >= 10) break;
     }
   }
-  fails += wasm_report("veclift fuzz");
+  // W = 2 programs run natively on every native host and as WebAssembly
+  // (W = 4 needs AVX2, and no target runs W = 8).
+  const bool w2 = programs.count(2) != 0;
+  fails += wasm_report("veclift fuzz", w2);
+  fails += native_report("veclift fuzz", runs, w2);
   std::printf("veclift fuzz: %d programs (", count);
   for (const auto& p : programs) std::printf(" W=%d:%d", p.first, p.second);
   std::printf(" ), %d native runs on", runs);

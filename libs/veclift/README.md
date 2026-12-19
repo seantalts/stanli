@@ -224,6 +224,14 @@ cd build && ctest --output-on-failure
   `tests/wasm_run.cjs`). The call targets there are JavaScript functions
   in a table. `veclift_wasm_fuzz` runs 6,000 W = 2 programs. Set
   `VECLIFT_NODE` to use another Node.
+- Two CMake options choose what the tests run besides the interpreter:
+  `VECLIFT_TEST_NATIVE` (native code) and `VECLIFT_TEST_WASM`
+  (WebAssembly under Node). Each one is `AUTO` (the default: on where the
+  host, compiler and Node allow it), `ON` (configure fails where it cannot
+  run) or `OFF`. A test that is configured to run native code or
+  WebAssembly fails when it runs none, so a missing Node or target never
+  passes as a skip. Configuring without Node does not register
+  `veclift_wasm_fuzz`.
 - Native calls in the tests go through an assembly trampoline
   (`tests/abi_call.hpp`). It fails a run when the generated code changes a
   callee-saved register.
@@ -235,7 +243,10 @@ cd build && ctest --output-on-failure
   against it through `find_package`, `add_subdirectory` and FetchContent.
 - Built with MSVC, the unit and fuzz tests compile and run, but they
   execute no native code: the checking trampoline is written in GNU
-  assembler. The MinGW-w64 build runs them natively on Windows.
+  assembler, so `VECLIFT_TEST_NATIVE` is off there (`ON` fails to
+  configure). The MinGW-w64 build runs them natively on Windows.
+- `veclift_example` is registered only where it can run: on a host that
+  runs native code, or under Emscripten.
 
 ## License
 
