@@ -106,12 +106,15 @@ default_js_engine <- function(
 # __stanli_invoke() calls the stanli_compile() export, or stanli_compile_model()
 # when modelOnly is true, looked up on every call, and returns
 # {ok, result, warnings}, {ok: false, missingInclude}, or {ok: false, error}.
-# When resolveMissing is true, it passes a lookup callback so stanc3 itself
-# parses #include syntax and asks the host for files on demand. It is ES5 so
-# that every engine runs it; the V8/QuickJSR and webR adapters below differ
-# only in how the request and the outcome travel.
+# When syncLookup is a function, it is passed straight through so stanc3
+# resolves all #include directives in a single pass. When resolveMissing is
+# true instead (webR or a context without synchronous callbacks), it records
+# the first missing file and returns {ok: false, missingInclude} so the host
+# retries with that file. It is ES5 so that every engine runs it; the
+# V8/QuickJSR and webR adapters below differ only in how the request and the
+# outcome travel.
 js_compile_core <- "function __stanli_invoke(name, src, includes, file, modelOnly,
-                                          resolveMissing, notFound) {
+                                          resolveMissing, notFound, syncLookup) {
   var fn = modelOnly ? 'stanli_compile_model' : 'stanli_compile';
   var g = globalThis, compile;
   var has = Object.prototype.hasOwnProperty, common;
@@ -125,7 +128,8 @@ js_compile_core <- "function __stanli_invoke(name, src, includes, file, modelOnl
   var missing = null;
   var cache = includes || Object.create(null);
   var skip = notFound || [];
-  var includeArg = resolveMissing ? function (fname) {
+  var useSync = typeof syncLookup === 'function';
+  var includeArg = useSync ? syncLookup : resolveMissing ? function (fname) {
     if (has.call(cache, fname)) return cache[fname];
     if (skip.indexOf(fname) !== -1) return null;
     missing = fname;
@@ -136,7 +140,7 @@ js_compile_core <- "function __stanli_invoke(name, src, includes, file, modelOnl
                           : compile(name, src, includeArg, file);
     if (!r || typeof r !== 'object')
       return fail('compiler returned no result object');
-    if (resolveMissing && missing !== null)
+    if (!useSync && resolveMissing && missing !== null)
       return {ok: false, missingInclude: missing};
     if (r.errors) return fail(String(r.errors));
     if (typeof r.result === 'undefined') return fail('compiler returned no MIR');
@@ -153,13 +157,40 @@ js_compile_wrapper <- paste0("globalThis.__stanli_r_compile = (function () {
 ", js_compile_core, "
   return function (request) {
     var q = JSON.parse(request);
+    var syncLookup = null;
+    if (q.sync_lookup === true) {
+      if (typeof globalThis.__stanli_r_lookup === 'function') {
+        syncLookup = globalThis.__stanli_r_lookup;
+      } else if (q.v8_lookup_token !== undefined && q.v8_lookup_token !== null &&
+                 typeof console !== 'undefined' && console.r &&
+                 typeof console.r.call === 'function') {
+        var token = q.v8_lookup_token;
+        syncLookup = function (fname) {
+          var r = console.r.call('stanli:::v8_lookup_include',
+                                 {token: token, name: fname});
+          return r && r.found && r.found[0] ? r.source[0] : null;
+        };
+      }
+    }
     return JSON.stringify(__stanli_invoke(q.name, q.src, q.includes,
                                           q.named ? q.file : null,
                                           q.model_only === true,
                                           q.resolve_missing === true,
-                                          q.not_found || []));
+                                          q.not_found || [],
+                                          syncLookup));
   };
 })();")
+
+# V8's console.r.call() resolves names in the global environment, so active
+# per-call lookup closures are parked here under a monotonic integer token
+# (never touching .Random.seed) and removed on exit.
+v8_lookup_include <- function(token, name) {
+  fn <- stanc_js_ctx$v8_lookups[[as.character(token)]]
+  if (!is.function(fn)) return(list(found = FALSE))
+  source <- fn(as.character(name))
+  if (is.null(source)) list(found = FALSE)
+  else list(found = TRUE, source = enc2utf8(source))
+}
 
 # Defines the wrapper in ctx, a context of the given engine, and caches the
 # function that calls it as the session's compiler for that engine.
@@ -167,6 +198,8 @@ js_compiler_init <- function(engine, ctx) {
   if (identical(engine, "V8")) ctx$eval(js_compile_wrapper)
   else ctx$source(code = js_compile_wrapper)
   compile <- function(request) ctx$call("__stanli_r_compile", request)
+  if (!identical(engine, "V8"))
+    attr(compile, "set_lookup") <- function(fn) ctx$assign("__stanli_r_lookup", fn)
   if (is.null(stanc_js_ctx$compilers)) stanc_js_ctx$compilers <- list()
   stanc_js_ctx$compilers[[engine]] <- compile
   compile
@@ -302,6 +335,26 @@ mir_from_js <- function(code, name = "stanli_model", include_paths = character()
   includes <- list()
   not_found <- character()
   resolve_missing <- length(include_paths) > 0L
+  sync_lookup <- FALSE
+  v8_lookup_token <- NULL
+  if (resolve_missing) {
+    lookup_fn <- function(fname) lookup_include_file(as.character(fname), include_paths)
+    set_lookup <- attr(compile, "set_lookup")
+    if (is.function(set_lookup)) {
+      set_lookup(lookup_fn)
+      on.exit(tryCatch(set_lookup(NULL), error = function(e) NULL), add = TRUE)
+      sync_lookup <- TRUE
+    } else if (identical(engine, "V8")) {
+      if (is.null(stanc_js_ctx$v8_lookups)) stanc_js_ctx$v8_lookups <- list()
+      seq_id <- if (is.null(stanc_js_ctx$v8_lookup_seq)) 1L else
+        stanc_js_ctx$v8_lookup_seq + 1L
+      stanc_js_ctx$v8_lookup_seq <- seq_id
+      v8_lookup_token <- as.character(seq_id)
+      stanc_js_ctx$v8_lookups[[v8_lookup_token]] <- lookup_fn
+      on.exit(stanc_js_ctx$v8_lookups[[v8_lookup_token]] <- NULL, add = TRUE)
+      sync_lookup <- TRUE
+    }
+  }
   drop_compiler <- function() stanc_js_ctx$compilers[[engine]] <- NULL
   repeat {
     # An empty list would become a JSON array.
@@ -313,6 +366,8 @@ mir_from_js <- function(code, name = "stanli_model", include_paths = character()
            file = if (is.null(file)) "" else enc2utf8(file),
            model_only = isTRUE(model_only),
            resolve_missing = resolve_missing,
+           sync_lookup = sync_lookup,
+           v8_lookup_token = v8_lookup_token,
            not_found = I(enc2utf8(not_found))),
       auto_unbox = TRUE)
     out <- preserve_random_seed(tryCatch(compile(as.character(request)),

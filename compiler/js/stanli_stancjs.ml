@@ -118,27 +118,54 @@ let js_error ?printed_filename ?code ?missing_include ~warnings message :
       [@@optdef]
   end
 
+(* Pre-scan includes with stanc3's own lexer/preprocessor so that a callback
+   resolver fills the in-memory include map in a single pass instead of
+   re-parsing the program once per missing include. *)
+let collect_includes code resolve =
+  Frontend.Input_warnings.init ();
+  let lexbuf = Lexing.from_string code in
+  Frontend.Preprocessor.init lexbuf "string";
+  let cache = ref String.Map.empty in
+  Frontend.Include_files.include_provider :=
+    Frontend.Include_files.InMemory !cache;
+  let rec drain () =
+    match
+      Frontend.Syntax_error.try_with (fun () ->
+          Frontend.Lexer.token (Frontend.Preprocessor.current_buffer ()))
+    with
+    | Ok Frontend.Parser.EOF -> ()
+    | Ok _ -> drain ()
+    | Error err -> (
+        match
+          missing_include_of_error ~code (Frontend.Errors.Syntax_error err)
+        with
+        | Some fname when not (String.Map.mem fname !cache) -> (
+            match resolve fname with
+            | Some source -> (
+                cache := String.Map.add !cache ~key:fname ~data:source;
+                Frontend.Include_files.include_provider :=
+                  Frontend.Include_files.InMemory !cache;
+                (* Push the resolved buffer onto include_stack and continue
+                   lexing; recursive include errors stop the pre-scan so the
+                   real compilation reports them. *)
+                match
+                  Frontend.Syntax_error.try_with (fun () ->
+                      Frontend.Preprocessor.try_get_new_lexbuf fname)
+                with
+                | Ok _ -> drain ()
+                | Error _ -> ())
+            | None -> ())
+        | _ -> ()) in
+  drain ();
+  !cache
+
 let compile_with_includes ~model_only ~model_name code include_input =
-  match include_input with
-  | Static includes ->
-      Stanli_pipeline.compile_portable ~model_only ~model_name code
-        ~include_source:(Frontend.Include_files.InMemory includes)
-  | Resolver resolve ->
-      let rec loop cache =
-        let compilation =
-          Stanli_pipeline.compile_portable ~model_only ~model_name code
-            ~include_source:(Frontend.Include_files.InMemory cache) in
-        match compilation.result with
-        | Error (Stanli_pipeline.Frontend_error error) -> (
-            match missing_include_of_error ~code error with
-            | Some fname when not (String.Map.mem fname cache) -> (
-                match resolve fname with
-                | Some source ->
-                    loop (String.Map.add cache ~key:fname ~data:source)
-                | None -> compilation)
-            | _ -> compilation)
-        | _ -> compilation in
-      loop String.Map.empty
+  let includes =
+    match include_input with
+    | Static includes -> includes
+    | Resolver resolve -> collect_includes code resolve in
+  Stanli_pipeline.compile_portable ~model_only ~model_name code
+    ~include_source:(Frontend.Include_files.InMemory includes)
 
 let compile_portable ~model_only name code includes filename : stancReturn Js.t
     =

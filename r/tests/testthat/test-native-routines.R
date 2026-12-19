@@ -48,7 +48,9 @@ dot_call_arity <- function(expr) {
   if (!length(args)) return(0L)
   nms <- names(args)
   if (!is.null(nms)) {
-    args <- args[!(nms %in% c("PACKAGE", "COPY", "NAOK", "DUP"))]
+    # Only PACKAGE is consumed by .Call() itself; COPY, NAOK, and DUP are
+    # forwarded as native arguments.
+    args <- args[!(nms %in% "PACKAGE")]
   }
   if (any(vapply(args, identical, logical(1), as.name("...")))) return(NA_integer_)
   length(args)
@@ -118,6 +120,13 @@ test_that("AST walker handles wrapped calls, nested lambdas, and local blocks", 
       list(context = "f", name = "local_routine", arity = 0L)
     )
   )
+})
+
+test_that("dot_call_arity excludes only PACKAGE, not COPY/NAOK/DUP", {
+  expect_identical(dot_call_arity(quote(.Call("fn", NAOK = TRUE))), 1L)
+  expect_identical(dot_call_arity(quote(.Call("fn", COPY = TRUE, DUP = FALSE))), 2L)
+  expect_identical(dot_call_arity(quote(.Call("fn", x, PACKAGE = "stanli"))), 1L)
+  expect_identical(dot_call_arity(quote(.Call("fn", NAOK = TRUE, PACKAGE = "stanli"))), 1L)
 })
 
 test_that("every .Call in the stanli namespace matches init.c name and arity", {

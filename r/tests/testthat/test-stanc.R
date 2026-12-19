@@ -1089,3 +1089,64 @@ test_that("stanc.js host lookup handles nested includes, ignores comments, and b
     expect_identical(js$eval("globalThis.__miss_res.missingInclude"), "nope.stan")
   }
 })
+
+test_that("mir_from_js resolves many includes in one synchronous pass on each engine", {
+  skip_without_js_compiler()
+  root <- tempfile("stanli-stanc-many-includes-")
+  dir.create(root)
+  on.exit(unlink(root, recursive = TRUE), add = TRUE)
+
+  n <- 50L
+  expected_names <- sprintf("f%02d.stanfunctions", seq_len(n))
+  for (i in seq_len(n)) {
+    writeLines(sprintf("real f%02d() { return %d.0; }", i, i),
+               file.path(root, expected_names[[i]]))
+  }
+  code <- paste0(
+    "functions {\n",
+    paste(sprintf('#include "%s"', expected_names), collapse = "\n"),
+    "\n}\nparameters { real theta; }\nmodel { theta ~ normal(0, 1); }\n"
+  )
+
+  real_lookup <- stanli:::lookup_include_file
+  mirs <- list()
+  for (engine in installed_js_engines()) {
+    requested <- character()
+    with_mocked_bindings(
+      lookup_include_file = function(name, include_paths) {
+        requested <<- c(requested, name)
+        real_lookup(name, include_paths)
+      },
+      .package = "stanli",
+      {
+        mir <- stanli:::mir_from_js(code, include_paths = root, engine = engine)
+        expect_true(startsWith(mir, "STANLI6:"))
+        mirs[[engine]] <- mir
+      }
+    )
+    expect_identical(requested, expected_names)
+    if (identical(engine, "V8"))
+      expect_length(stanli:::stanc_js_ctx$v8_lookups, 0L)
+  }
+  if (length(mirs) > 1L)
+    expect_identical(mirs[[1L]], mirs[[2L]])
+})
+
+test_that("mir_from_js V8 fallback works when console.r is unavailable", {
+  skip_if_not_installed("V8")
+  skip_without_js_compiler()
+  root <- tempfile("stanli-v8-noconsole-")
+  dir.create(root)
+  on.exit(unlink(root, recursive = TRUE), add = TRUE)
+  writeLines("real helper() { return 1.0; }", file.path(root, "h.stanfunctions"))
+  code <- "functions { #include \"h.stanfunctions\" }\nparameters { real x; }\nmodel { x ~ normal(helper(), 1); }\n"
+
+  ctx <- V8::v8(console = FALSE)
+  ctx$source(stanli:::stanc_js_path())
+  restore <- use_js_compiler("V8", ctx)
+  on.exit(restore(), add = TRUE)
+
+  mir <- stanli:::mir_from_js(code, include_paths = root, engine = "V8")
+  expect_true(startsWith(mir, "STANLI6:"))
+  expect_length(stanli:::stanc_js_ctx$v8_lookups, 0L)
+})
