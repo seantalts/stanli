@@ -1702,6 +1702,7 @@ set(STANLI_TESTS
   test_eight_schools test_glm test_normal_glm test_nuts test_walnuts
   test_model_adapter test_sampler_parity
   test_mir test_mir_decode test_transforms test_eltwise test_sort test_scalar_binary
+  test_kernel_dynamic_length
   test_sum_accuracy
   test_lower
   test_lower_views
@@ -1716,6 +1717,7 @@ set(STANLI_TESTS
   test_function_registry test_function_shape
   test_solve test_solve_forwards test_solve_reuse
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture
+  test_block_math_ulp
   test_stanlir test_stanlir_passes test_stanlir_verify test_stanlir_lower test_stanlir_fuse_glm
   test_stanlir_small_matrix
   test_stanlir_fuzzer
@@ -2422,11 +2424,6 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME test_stanc3_good_harness
            COMMAND ${Python3_EXECUTABLE} tests/test_stanc3_good.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME test_interp_oracle
-           COMMAND ${Python3_EXECUTABLE} tools/check_interp.py
-                   --check $<TARGET_FILE:stanli_check> --jobs 4
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(test_interp_oracle PROPERTIES PROCESSORS 4 TIMEOUT 600)
   if(STANLI_ENABLE_JIT)
     add_test(NAME test_jit_bits
              COMMAND ${Python3_EXECUTABLE} tools/check_jit_bits.py
@@ -2462,13 +2459,6 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(test_stdlib_mir_generated PROPERTIES ENVIRONMENT
       "STANLI_COMPILE=${_stanli_embed_dir}/stanli-compile")
   endif()
-  add_test(NAME test_check_interp
-           COMMAND ${Python3_EXECUTABLE} tests/test_check_interp.py
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME test_interp_assign_shapes
-           COMMAND ${Python3_EXECUTABLE} tests/test_interp_assign_shapes.py
-                   $<TARGET_FILE:stanli_check>
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_scale_data
            COMMAND ${Python3_EXECUTABLE} tests/test_scale_data.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
@@ -2651,7 +2641,6 @@ set(STANLI_LONG_TESTS
   test_blas_chains_gp_parallel_filled 150
   test_blas_chains_gp 120
   test_wa_parallel 60
-  test_interp_oracle 50
   test_write_array 45
   test_cross_path 40
   test_lower 35

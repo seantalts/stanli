@@ -6,7 +6,7 @@
 #include <stanli/scaled_product.hpp>
 #include <stanli/sparse_data_product.hpp>
 
-#include <stan/math/rev/core.hpp>
+#include <stan/math/prim/fun/Eigen.hpp>
 
 #include <cmath>
 #include <limits>
@@ -147,16 +147,27 @@ void sliding_sum_bwd(KernelCtx& ctx) {
 void prod_vec_fwd(KernelCtx& ctx) {
   ctx.out.data[0] = scaled_product(ctx.in[0].data, ctx.in[0].len);
 }
+// The pullback of the plain left-to-right product x0 * x1 * ... * x(n-1),
+// for the inputs the guarded paths below refuse: non-finite values, and
+// partial products or seeds that overflow, underflow or go subnormal. It
+// forms the products that a reverse pass over that chain of multiplications
+// forms, in the same order: the prefix products forward, then a suffix that
+// starts at the seed and takes in one factor per step. IEEE arithmetic then
+// gives the same NaN, infinity and zero for any number of zeros.
 void prod_vec_bwd_fallback(KernelCtx& ctx) {
-  stan::math::nested_rev_autodiff nested;
-  Eigen::Matrix<stan::math::var, Eigen::Dynamic, 1> input(ctx.in[0].len);
-  for (int64_t i = 0; i < ctx.in[0].len; ++i) input(i) = ctx.in[0].data[i];
-  stan::math::var product = input(0);
-  for (int64_t i = 1; i < ctx.in[0].len; ++i) product *= input(i);
-  stan::math::var seeded = product * ctx.out_adj;
-  stan::math::grad(seeded.vi_);
-  for (int64_t i = 0; i < ctx.in[0].len; ++i)
-    ctx.in_adj[0].data[i] += input(i).adj();
+  const int64_t n = ctx.in[0].len;
+  const double* x = ctx.in[0].data;
+  double* adj = ctx.in_adj[0].data;
+  ScratchMark scratch(ctx_scratch(ctx));
+  double* prefix = scratch.alloc<double>(static_cast<size_t>(n));
+  prefix[0] = x[0];
+  for (int64_t i = 1; i < n; ++i) prefix[i] = prefix[i - 1] * x[i];
+  double s = ctx.out_adj;
+  for (int64_t i = n - 1; i > 0; --i) {
+    adj[i] += s * prefix[i - 1];
+    s *= x[i];
+  }
+  adj[0] += s;
 }
 
 // The products of prod_vec_bwd below without its checks, when no check can

@@ -2654,6 +2654,134 @@ void test_large_frames() {
   });
 }
 
+// Whether A64 instruction w writes general register x29 (the frame
+// pointer), counting only the classes that the emitter produces: integer
+// data processing, GP loads (single, pair, and base writeback), FP to
+// integer conversions and moves, and SIMD element moves to a GP register.
+// v29 is an FP scratch register, so FP and vector destinations do not
+// count.
+bool a64_writes_x29(uint32_t w) {
+  const uint32_t rd = w & 31, rn = w >> 5 & 31, rt2 = w >> 10 & 31;
+  if ((w >> 26 & 7) == 4) return rd == 29;  // data processing, immediate
+  if ((w >> 25 & 7) == 5) return rd == 29;  // data processing, register
+  if ((w >> 25 & 5) == 4) {                 // loads and stores
+    const bool simd = w >> 26 & 1;
+    if ((w >> 27 & 7) == 5) {  // pairs: L is bit 22, writeback bit 23
+      const bool load = w >> 22 & 1, wb = w >> 23 & 1;
+      return (wb && rn == 29) || (load && !simd && (rd == 29 || rt2 == 29));
+    }
+    if ((w >> 27 & 7) == 7) {  // single register
+      const bool load = (w >> 22 & 3) != 0;
+      // Pre- and post-index forms (bit 24 clear, bit 21 clear, bit 10 set)
+      // write the base back.
+      const bool wb = !(w >> 24 & 1) && !(w >> 21 & 1) && (w >> 10 & 1);
+      return (wb && rn == 29) || (load && !simd && rd == 29);
+    }
+    if ((w >> 24 & 0x3B) == 0x18)  // load literal (bits 29:27 = 011)
+      return !simd && rd == 29;
+    return false;
+  }
+  // FP <-> integer conversions: fcvt*, fcvta* and fmov to GP write Rd.
+  if ((w & 0x5F20FC00u) == 0x1E200000u) {
+    const uint32_t opcode = w >> 16 & 7;
+    return rd == 29 && (opcode == 0 || opcode == 1 || opcode == 4 ||
+                        opcode == 5 || opcode == 6);
+  }
+  // smov / umov (Advanced SIMD copy, imm4 = 01x1).
+  if ((w & 0xBFE08400u) == 0x0E000400u && (w >> 11 & 0xD) == 0x5)
+    return rd == 29;
+  return false;
+}
+
+// Spill slots beyond the 32 KB reach of a scaled a64 load or store go
+// through a register that holds the slot's 4 KB page. That register was
+// once x29, which left the frame pointer pointing into the frame's
+// middle, so a profiler or unwinder walking the frame chain then read
+// garbage. Shapes whose operands fill all three GP scratch registers
+// (select, an indexed store with a spilled index, block arguments, a call)
+// run natively where the host can, and the code for both a64 ABIs must
+// write x29 only in the prologue (mov x29, sp) and epilogue (ldp).
+void test_a64_far_slots_keep_fp() {
+  const BuildFn body = [](Builder& b, bool ms) {
+    std::vector<Value> f, n, v;
+    for (int i = 0; i < 3000; ++i)
+      f.push_back(b.mul(ld(b, Type::F64, i), ld(b, Type::F64, i + 7)));
+    for (int i = 0; i < 1500; ++i)
+      n.push_back(b.add(ld(b, Type::I64, i), ld(b, Type::I64, i + 3)));
+    for (int i = 0; i < 800; ++i)
+      v.push_back(b.mul(ld(b, Type::F64V, i), ld(b, Type::F64V, i + 5)));
+    // Three spilled GP operands at once.
+    Value sel = b.select(b.cmp(Cond::Lt, n[10], n[20]), n[30], n[40]);
+    // An indexed store of a spilled value at a spilled index.
+    Value p = b.alloca_(64, 16);
+    for (int i = 0; i < 8; ++i) b.store(b.ci64(0), p, 8 * i);
+    b.store_idx(n[50], p, b.band(n[60], b.ci64(7)), 3);
+    b.store_idx(f[70], p, b.band(n[80], b.ci64(7)), 3);
+    // A call: values live across it are saved around it.
+    Value c = call_h(b, ms, 0, {f[90], f[100]});
+    // A loop whose block arguments come from far slots.
+    Block loop = b.block({Type::F64, Type::I64, Type::I64}),
+          done = b.block({Type::F64, Type::I64});
+    b.br(loop, {f[110], n[120], b.ci64(0)});
+    b.set_block(loop);
+    Value acc = b.add(b.param(loop, 0), f[2900]);
+    Value g = b.add(b.param(loop, 1), n[1400]);
+    Value k = b.add(b.param(loop, 2), b.ci64(1));
+    b.br_cond(b.cmp(Cond::Lt, k, b.ci64(3)), loop, {acc, g, k}, done, {acc, g});
+    b.set_block(done);
+    Value s = b.add(b.param(done, 0), c), t = b.add(b.param(done, 1), sel);
+    for (int i = 0; i < 8; ++i) t = b.add(t, b.load(Type::I64, p, 8 * i));
+    Value w = v.back();
+    for (size_t i = f.size() - 1; i-- > 0;) s = b.add(s, f[i]);
+    for (size_t i = n.size() - 1; i-- > 0;) t = b.add(t, n[i]);
+    for (size_t i = v.size() - 1; i-- > 0;) w = b.add(w, v[i]);
+    st(b, s, 0);
+    st(b, t, 1);
+    st(b, w, 2);
+    b.ret();
+  };
+  const std::string what = "a64 far slots keep x29";
+  check_ms(what, body);
+  for (Abi abi : {Abi::Apple64, Abi::AAPCS64}) {
+    const Target t = Target::a64_neon(abi);
+    Function fn;
+    build_fn(fn, body, Sig{Type::Void, {Type::I64, Type::I64}}, 2, false);
+    for (int o = 0; o < 4; ++o) {
+      CompileOptions co;
+      co.optimize = o >= 1;
+      if (o >= 2) co.regalloc_stress = 0x51ED * (uint64_t)o;
+      co.far_branches = o == 3;
+      Code code;
+      std::string err;
+      const std::string on = what + " [" + t.name() +
+                             (abi == Abi::Apple64 ? " apple" : "") +
+                             " opt=" + std::to_string(o) + "]";
+      if (!compile(fn, t, code, &err, co)) {
+        expect(false, on + ": compile: " + err);
+        continue;
+      }
+      expect(code.frame_bytes > 32768, on + ": frame beyond 32 KB");
+      const size_t nw = code.bytes.size() / 4;
+      int far = 0, bad = 0;
+      size_t first_bad = 0;
+      for (size_t i = 0; i < nw; ++i) {
+        uint32_t w;
+        std::memcpy(&w, &code.bytes[4 * i], 4);
+        // add x30, sp, #imm, lsl #12: the page of a far slot.
+        far += (w & 0xFFC003FFu) == 0x914003FEu;
+        if (!a64_writes_x29(w)) continue;
+        if (i == 1 && w == 0x910003FDu) continue;  // mov x29, sp
+        if (w == 0xA8C17BFDu) continue;            // ldp x29, x30, [sp], #16
+        if (!bad++) first_bad = i;
+      }
+      expect(far > 0, on + ": reaches slots beyond 32 KB");
+      expect(bad == 0, on + ": " + std::to_string(bad) +
+                           " writes to x29 in the body (first at word " +
+                           std::to_string(first_bad) + ")");
+    }
+  }
+}
+
 // Decodes the Win64 UNWIND_INFO of c and checks each code against the
 // prologue instruction that ends at its offset.
 bool check_unwind(const Code& c, std::string* why) {
@@ -4250,12 +4378,14 @@ int main() {
   test_opt_options_order();
   test_wide_args();
   test_large_frames();
+  test_a64_far_slots_keep_fp();
   test_frame_limit();
   test_remat();
   test_x64_addr_fold();
   test_x64_addr_fold_alloc();
   test_x64_mem_encodings();
   g_fail += wasm_report("veclift unit");
+  g_fail += native_report("veclift unit", g_runs);
   std::printf("veclift unit: %d cases, %d native runs on", g_cases, g_runs);
   for (const std::string& n : g_targets) std::printf(" %s", n.c_str());
   std::printf("; %d failed\n", g_fail);

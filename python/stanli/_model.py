@@ -697,8 +697,10 @@ class Model:
         ``(P v)[i] = v[perm[i]]`` and ``L`` is a lower triangular Cholesky
         factor with ``P Q P.T = L L.T``; Q is typically the negative Hessian
         of the log density at ``q_hat``, so z is close to standard normal.
-        The log density is this model's at q(z) with the constant
-        ``log|det L|`` dropped. Every algorithm (sample, optimize, pathfinder,
+        The log density is this model's at q(z) plus the constant
+        ``log|det(dq/dz)| = -log|det L|`` (and ``- sum(log|c|)`` with
+        ``lowrank``), so it is a density over z with this model's
+        normalizing constant. Every algorithm (sample, optimize, pathfinder,
         laplace, log_prob_grad, log_prob_hessian) runs on z unchanged, and
         sampler settings such as ``metric="unit_e"`` apply to z.
 

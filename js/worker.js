@@ -101,18 +101,61 @@ function chainIdOf(req) {
 // The stanli compiler (stanc3 plus the portable-MIR encoder) loads only when
 // a request arrives with Stan source. Apps that ship a fixed model compile it
 // to MIR ahead of time and never pay for the compiler.
-function ensureStanc() {
-  if (typeof globalThis.stanli_compile !== "function")
-    importScripts("stanli-compiler.js");
+function hasStanc() {
+  return typeof globalThis.stanli_compile === "function" &&
+      typeof globalThis.stanli_compile_model === "function";
 }
 
-// The MIR and the compiler's warnings. Throws on a compile error.
-function compileMir(code) {
+function ensureStanc() {
+  if (!hasStanc()) importScripts("stanli-compiler.js");
+}
+
+// The MIR and the compiler's warnings. Defaults to stanli_compile_model
+// (model_only: true), which lets stanc3 prune helper UDFs unreachable from
+// the model; callers exporting standalone UDFs pass modelOnly: false.
+// Throws on a compile error.
+function compileMir(code, modelOnly = true) {
   ensureStanc();
-  const sc = globalThis.stanli_compile("embedded_model", code);
+  const fnName = modelOnly ? "stanli_compile_model" : "stanli_compile";
+  const fn = globalThis[fnName];
+  if (typeof fn !== "function")
+    throw new Error("stanli-compiler.js has no " + fnName + "() export");
+  const sc = fn("embedded_model", code);
   if (sc.errors) throw new Error(Array.from(sc.errors).join("\n"));
   const warnings = Array.from(sc.warnings || [], String);
   return { mir: String(sc.result), warnings };
+}
+
+// Cooperative abort flag backed by an optional 4-byte SharedArrayBuffer.
+// Read via Atomics.load inside C poll callbacks and between phases so Stop
+// leaves warmed workers, WASM memory, JIT code, and stanc3 intact.
+function cancelProbe(req) {
+  const view = req.cancel ? new Int32Array(req.cancel) : null;
+  return {
+    active: view !== null,
+    isCancelled: () => view !== null && Atomics.load(view, 0) !== 0,
+  };
+}
+
+function withCancelReady(cancel, fn) {
+  if (!cancel.active) return fn();
+  postMessage({ cancelReady: true });
+  try {
+    return fn();
+  } finally {
+    postMessage({ cancelReady: false });
+  }
+}
+
+// Transpose row-major `samples x width` doubles straight out of WASM memory
+// into column-major JS storage, avoiding an extra draw-major copy.
+function transposeCols(M, valuesPtr, samples, width) {
+  const cols = new Float64Array(width * samples);
+  const heap = M.HEAPF64;
+  for (let s = 0, at = valuesPtr / 8; s < samples; ++s)
+    for (let i = 0; i < width; ++i, ++at)
+      cols[i * samples + s] = heap[at];
+  return cols;
 }
 
 // Reuse the native report (including rank-normalized R-hat and bulk/tail
@@ -189,20 +232,34 @@ function runPathfinder(M, model, req, numDraws, drawsPtr, errPtr, errLen) {
 // this worker's NUTS chain. A page runs chains in separate workers, each
 // with its own (seed, chain id), so the starts and subsequent chains
 // reproduce together without sharing mutable WASM state.
-function runPathfinderInit(M, model, req, initPtr, errPtr, errLen) {
+function runPathfinderInit(M, model, req, initPtr, cancel, errPtr, errLen) {
   const opts = req.pathfinderInit;
-  withWasmScope(M, ({ addFn }) => {
+  return withWasmScope(M, ({ alloc, addFn }) => {
     const cbPtr = addFn((iter, lp) => {
-      if (req.live)
+      if (req.live && !cancel.isCancelled())
         postMessage({ live: { phase: "pathfinder-init", iter, lp } });
     }, "vidi");
-    const rc = M._stanli_pathfinder_inits(
-        model, req.seed >>> 0, chainIdOf(req), 1, opts.numIterations,
-        opts.numElboDraws,
-        opts.historySize, opts.initRadius, initPtr, cbPtr, 0, errPtr, errLen);
+    let rc;
+    let interrupted = 0;
+    if (cancel.active) {
+      const interruptedPtr = alloc(4);
+      new Int32Array(M.HEAPF64.buffer, interruptedPtr, 1)[0] = 0;
+      const pollPtr = addFn(() => cancel.isCancelled() ? 1 : 0, "ii");
+      rc = withCancelReady(cancel, () => M._stanli_pathfinder_inits_with_poll(
+          model, req.seed >>> 0, chainIdOf(req), 1, opts.numIterations,
+          opts.numElboDraws, opts.historySize, opts.initRadius, initPtr, cbPtr,
+          0, pollPtr, 0, interruptedPtr, errPtr, errLen));
+      interrupted = new Int32Array(M.HEAPF64.buffer, interruptedPtr, 1)[0];
+    } else {
+      rc = M._stanli_pathfinder_inits(
+          model, req.seed >>> 0, chainIdOf(req), 1, opts.numIterations,
+          opts.numElboDraws, opts.historySize, opts.initRadius, initPtr, cbPtr,
+          0, errPtr, errLen);
+    }
     if (rc !== 0)
       throw new Error("Pathfinder initialization failed: " +
                       M.UTF8ToString(errPtr));
+    return interrupted !== 0;
   });
 }
 
@@ -242,7 +299,7 @@ function readLayout(M, type) {
 // columns (column-major, one column of `samples` draws after another), the
 // sampler columns (draw-major), and the run's maximum treedepth.
 function sampleNuts(M, model, req, warmup, samples, initPtr, width, live,
-                    errPtr, errLen) {
+                    cancel, errPtr, errLen) {
   return withWasmScope(M, ({ alloc, addFn }) => {
     const so = structLayout(M, "stanli_sample_opts");
     const mo = structLayout(M, "stanli_metric_opts");
@@ -268,26 +325,29 @@ function sampleNuts(M, model, req, warmup, samples, initPtr, width, live,
 
     const valuesPtr = alloc(8 * samples * width);
     const statsPtr = alloc(8 * samples * 7);
+    const interruptedPtr = cancel.active ? alloc(4) : 0;
+    if (interruptedPtr)
+      new Int32Array(M.HEAPF64.buffer, interruptedPtr, 1)[0] = 0;
+    const pollPtr = cancel.active
+        ? addFn(() => cancel.isCancelled() ? 1 : 0, "ii") : 0;
     // refresh 1 calls back after every transition; the row of a sampling
     // transition is already in `values` then.
     const cbPtr = !live ? 0 : addFn((chain, iteration, total, isWarmup) => {
+      if (cancel.isCancelled()) return;
       const i = Number(iteration) - 1;
       if (isWarmup) live.onWarmup(i);
       else live.onRow(i - warmup, valuesPtr + 8 * (i - warmup) * width);
     }, "vijjijji");
-    const rc = M._stanli_sample_multi_metric(
+    const rc = withCancelReady(cancel, () => M._stanli_sample_multi_metric(
         model, optsPtr, metricPtr, live ? 1 : 0, 0, statsPtr, valuesPtr,
-        cbPtr, 0, 0, 0, 0, 0, errPtr, errLen);
+        cbPtr, 0, pollPtr, 0, interruptedPtr, 0, errPtr, errLen));
     if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
-    // Transpose straight out of WASM memory, so that no draw-major copy of
-    // the draws exists in JS memory.
-    const cols = new Float64Array(width * samples);
-    const heap = M.HEAPF64;
-    for (let s = 0, at = valuesPtr / 8; s < samples; ++s)
-      for (let i = 0; i < width; ++i, ++at)
-        cols[i * samples + s] = heap[at];
+    if (interruptedPtr &&
+        new Int32Array(M.HEAPF64.buffer, interruptedPtr, 1)[0] !== 0)
+      return { cancelled: true };
     return {
-      cols,
+      cancelled: false,
+      cols: transposeCols(M, valuesPtr, samples, width),
       stats: M.HEAPF64.slice(statsPtr / 8, statsPtr / 8 + samples * 7),
       maxDepth: new Int32Array(M.HEAPF64.buffer,
                                optsPtr + so.fields.max_depth, 1)[0],
@@ -337,73 +397,67 @@ function liveStream(M, names, nLive, warmup, samples) {
   };
 }
 
-// WALNUTS or Pathfinder. Both return unconstrained draws, and the output
-// rows are written from them afterwards. WALNUTS's tunable is the max
-// Hamiltonian error per macro step, and 0 asks the runtime for its default.
-// Returns the output columns, column-major, and Pathfinder's summary.
+// WALNUTS or Pathfinder. WALNUTS writes output rows (write_array when present,
+// constrained parameters otherwise) directly into `valuesPtr` BEFORE firing
+// the draw callback, matching NUTS and avoiding callback re-entrancy on the
+// model handle. Pathfinder returns unconstrained draws, and the output rows
+// are written from them afterwards. WALNUTS's tunable is the max Hamiltonian
+// error per macro step, and 0 asks the runtime for its default.
+// Returns the output columns (column-major), Pathfinder's summary, and
+// whether cooperative abort interrupted WALNUTS.
 function sampleUnconstrained(M, model, req, sampler, warmup, samples, out,
-                             live, errPtr, errLen) {
+                             live, cancel, errPtr, errLen) {
   const { n, nCon, useWa } = out;
   return withWasmScope(M, ({ alloc, addFn }) => {
-    const drawsPtr = alloc(8 * samples * n);
-    let rowPtr = 0;
-    let cols = null;
-    let pf = null;
-    // Scatter the output row at rowPtr into column-major `cols` as draw s.
-    const keepRow = (s) => {
-      for (let i = 0, at = rowPtr / 8, heap = M.HEAPF64; i < nCon; ++i)
-        cols[i * samples + s] = heap[at + i];
-    };
-    if (sampler === "pathfinder") {
-      pf = runPathfinder(M, model, req, samples, drawsPtr, errPtr, errLen);
-    } else {
-      // The draw whose constrain call failed in the live callback. The
-      // callback runs inside the sampler's WASM frames, so it records the
-      // failure and the error is raised once the sampler has returned.
-      let badDraw = -1;
-      let cbPtr = 0;
-      if (live) {
-        rowPtr = alloc(8 * nCon);
-        // When the model has no write_array, the live callback already
-        // constrains every output column; record `cols` once instead of
-        // calling _stanli_constrain a second time after sampling.
-        if (!useWa) cols = new Float64Array(nCon * samples);
-        cbPtr = addFn((i, wu) => {
-          if (wu) return live.onWarmup(i);
-          if (badDraw >= 0) return;
-          if (M._stanli_constrain(model, drawsPtr + 8 * i * n, rowPtr) !== 0) {
-            badDraw = i;
-            return;
-          }
-          if (!useWa) keepRow(i);
-          live.onRow(i, rowPtr);
-        }, "viii");
-      }
+    if (sampler === "walnuts") {
+      const valuesPtr = alloc(8 * samples * nCon);
+      const interruptedPtr = cancel.active ? alloc(4) : 0;
+      if (interruptedPtr)
+        new Int32Array(M.HEAPF64.buffer, interruptedPtr, 1)[0] = 0;
+      const pollPtr = cancel.active
+          ? addFn(() => cancel.isCancelled() ? 1 : 0, "ii") : 0;
+      const cbPtr = !live ? 0 : addFn((i, wu) => {
+        if (cancel.isCancelled()) return;
+        if (wu) live.onWarmup(i);
+        else live.onRow(i, valuesPtr + 8 * i * nCon);
+      }, "viii");
       // The start is drawn in (-2, 2) as for NUTS. WALNUTS has no
       // counterpart for most NUTS sampler columns, so it returns no stats.
-      const rc = M._stanli_sample_walnuts_stats_init(
-          model, req.seed >>> 0, chainIdOf(req), warmup, samples,
-          +req.maxError || 0, 2, 0, drawsPtr, 0, cbPtr, 0, errPtr, errLen);
+      const rc = withCancelReady(
+          cancel,
+          () => M._stanli_sample_walnuts_values_with_poll(
+              model, req.seed >>> 0, chainIdOf(req), warmup, samples,
+              +req.maxError || 0, 2, 0, 0, 0, valuesPtr, cbPtr, 0, pollPtr, 0,
+              interruptedPtr, errPtr, errLen));
       if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
-      if (badDraw >= 0) throw new Error("constrain failed on draw " + badDraw);
+      if (interruptedPtr &&
+          new Int32Array(M.HEAPF64.buffer, interruptedPtr, 1)[0] !== 0)
+        return { cancelled: true, cols: null, pf: null };
+      return {
+        cancelled: false,
+        cols: transposeCols(M, valuesPtr, samples, nCon),
+        pf: null,
+      };
     }
-    if (!cols) {
-      cols = new Float64Array(nCon * samples);
-      if (!rowPtr) rowPtr = alloc(8 * nCon);
-      if (useWa)
-        M._stanli_wa_seed_chain(model, req.seed >>> 0, chainIdOf(req));
-      for (let s = 0; s < samples; ++s) {
-        if (useWa) {
-          if (M._stanli_wa_row(model, drawsPtr + 8 * s * n, rowPtr) !== 0)
-            throw new Error("write_array failed on draw " + s);
-        } else if (M._stanli_constrain(model, drawsPtr + 8 * s * n,
-                                       rowPtr) !== 0) {
-          throw new Error("constrain failed on draw " + s);
-        }
-        keepRow(s);
+
+    const drawsPtr = alloc(8 * samples * n);
+    const pf = runPathfinder(M, model, req, samples, drawsPtr, errPtr, errLen);
+    const cols = new Float64Array(nCon * samples);
+    const rowPtr = alloc(8 * nCon);
+    if (useWa)
+      M._stanli_wa_seed_chain(model, req.seed >>> 0, chainIdOf(req));
+    for (let s = 0; s < samples; ++s) {
+      if (useWa) {
+        if (M._stanli_wa_row(model, drawsPtr + 8 * s * n, rowPtr) !== 0)
+          throw new Error("write_array failed on draw " + s);
+      } else if (M._stanli_constrain(model, drawsPtr + 8 * s * n,
+                                     rowPtr) !== 0) {
+        throw new Error("constrain failed on draw " + s);
       }
+      for (let i = 0, at = rowPtr / 8, heap = M.HEAPF64; i < nCon; ++i)
+        cols[i * samples + s] = heap[at + i];
     }
-    return { cols, pf };
+    return { cancelled: false, cols, pf };
   });
 }
 
@@ -458,8 +512,8 @@ function modelFor(M, mir, dataJson, seed, errPtr, errLen, say) {
 }
 
 // Runs the requested sampler on the model for `mir` and the request's data,
-// then posts the {done} message.
-function runModel(M, req, mir, t0, tStanc, say) {
+// then posts the {done} (or {cancelled}) message.
+function runModel(M, req, mir, t0, tStanc, say, cancel) {
   const errLen = 8192;
   try {
     withWasmScope(M, ({ alloc }) => {
@@ -468,6 +522,13 @@ function runModel(M, req, mir, t0, tStanc, say) {
           M, mir, req.dataJson || "{}", (req.seed ?? 1) >>> 0, errPtr, errLen,
           say);
       const tCompile = reused ? tStanc : performance.now();
+      const postCancelled = () => {
+        postMessage({ cancelled: true, stanc: hasStanc(), tdRng });
+      };
+      if (cancel.isCancelled()) {
+        postCancelled();
+        return;
+      }
 
       const n = Number(M._stanli_n_unconstrained(model));
       const samples = req.samples | 0;
@@ -503,18 +564,32 @@ function runModel(M, req, mir, t0, tStanc, say) {
       let maxDepth = null;  // NUTS only
       let cols = null;  // output columns, column-major
       if (sampler !== "nuts") {
-        ({ cols, pf } = sampleUnconstrained(
+        const run = sampleUnconstrained(
             M, model, req, sampler, warmup, samples, { n, nCon, useWa }, live,
-            errPtr, errLen));
+            cancel, errPtr, errLen);
+        if (run.cancelled || cancel.isCancelled()) {
+          postCancelled();
+          return;
+        }
+        cols = run.cols;
+        pf = run.pf;
       } else {
         const initPtr = req.pathfinderInit ? alloc(8 * n) : 0;
         if (req.pathfinderInit) {
           say("Pathfinder initialization: fitting approximation");
-          runPathfinderInit(M, model, req, initPtr, errPtr, errLen);
+          if (runPathfinderInit(M, model, req, initPtr, cancel, errPtr,
+                                errLen) || cancel.isCancelled()) {
+            postCancelled();
+            return;
+          }
           say("Pathfinder initialization complete; starting NUTS");
         }
         const run = sampleNuts(M, model, req, warmup, samples, initPtr, nCon,
-                               live, errPtr, errLen);
+                               live, cancel, errPtr, errLen);
+        if (run.cancelled || cancel.isCancelled()) {
+          postCancelled();
+          return;
+        }
         cols = run.cols;
         samplerStats = run.stats;
         maxDepth = run.maxDepth;
@@ -549,7 +624,12 @@ onmessage = async (e) => {
   const req = e.data;
   const t0 = performance.now();
   const say = (status) => postMessage({ status });
+  const cancel = cancelProbe(req);
   try {
+    if (cancel.isCancelled()) {
+      postMessage({ cancelled: true, stanc: hasStanc() });
+      return;
+    }
     if (req.cmd === "preload") {
       // Warm the worker before anyone needs it: instantiate the wasm
       // runtime and, when asked, parse the 3.0 MB compiler. Sent by the
@@ -557,7 +637,7 @@ onmessage = async (e) => {
       if (req.stanc) ensureStanc();
       await runtime();
       postMessage({ done: { warmed: true,
-                            stanc: typeof globalThis.stanli_compile === "function",
+                            stanc: hasStanc(),
                             ms: { preload: performance.now() - t0 } } });
       return;
     }
@@ -565,7 +645,7 @@ onmessage = async (e) => {
       // Compile once here, sample everywhere: chain workers take the MIR
       // and never load the compiler.
       say("compiling Stan -> MIR (stanc3)");
-      const sc = compileMir(req.code);
+      const sc = compileMir(req.code, req.modelOnly !== false);
       postMessage({ done: { mir: sc.mir,
                             warnings: sc.warnings,
                             ms: { stanc: performance.now() - t0 } } });
@@ -576,23 +656,31 @@ onmessage = async (e) => {
       postMessage({ done: diagnose(M, req) });
       return;
     }
+    if (cancel.isCancelled()) {
+      postMessage({ cancelled: true, stanc: hasStanc() });
+      return;
+    }
     let mir = req.mir;
     if (!mir) {
       say("compiling Stan -> MIR (stanc3)");
       try {
-        ({ mir } = compileMir(req.code));
+        ({ mir } = compileMir(req.code, req.modelOnly !== false));
       } catch (err) {
         // A failed run keeps no model, whatever the step that failed: the
         // page forgets this worker's model on any error reply.
         releaseModel(M);
         throw err;
       }
+      if (cancel.isCancelled()) {
+        postMessage({ cancelled: true, stanc: hasStanc() });
+        return;
+      }
     }
-    runModel(M, req, mir, t0, performance.now(), say);
+    runModel(M, req, mir, t0, performance.now(), say, cancel);
   } catch (err) {
     // `stanc` tells the page whether this worker has the compiler, so a
     // compiler that failed to load is loaded again by the next request.
     postMessage({ error: String(err && err.message || err),
-                  stanc: typeof globalThis.stanli_compile === "function" });
+                  stanc: hasStanc() });
   }
 };

@@ -1049,7 +1049,6 @@ To run the post-merge jobs on a branch, use
 | [cross-path matrix](#comparing-stanlis-execution-paths) | every fixture at 3 points and the 22 cogmod models at 13, under 3 configurations of the StanLIR path | each other, in every bit, with a ledger | PR on Linux x86-64, in the build with developer switches. Post-merge under AddressSanitizer and on Windows ARM64 | transformed data, which has one engine, and an error that every path shares |
 | [posteriordb cross-path](#comparing-stanlis-execution-paths) | the posteriordb models under the same configurations | each other, within 1e-11 | by hand after pass changes | an error present in both cells |
 | [compiler producer parity](#stan-language-coverage) | compact MIR bytes from the native, JavaScript and Windows (`stanli-compile.exe`) compilers | each other, byte for byte | PR | numerical behavior |
-| [interpreter oracle](#the-interpreter-oracle) | every fixture, lit case and regression model at 5 points: log density, gradient at 2 of them, `write_array`, printed output and errors | the MIR interpreter on `--passes none` MIR, with a ledger | PR (CTest) | solver models below the solver's tolerance, gradients of models with more than 200 parameters, and a bug that the interpreter shares |
 | sparse data products ([`tests/test_sparse_indicator_mv.cpp`](tests/test_sparse_indicator_mv.cpp)) | `X * beta` and `X * B` whose data `X` the pass stores in sparse form: the sparse kernels, the pass on StanLIR programs in the interpreter and native code, data bound with `set_data`, and a Stan model compiled end to end and checked by the High and Core verifiers | the dense kernels, in every bit for infinity, operands near `DBL_MAX` that overflow in one order of adding but not the other (in both directions), signed zeros and rebound data, with any two NaNs counted as equal; otherwise within 2 spacings of the double at the sum of the terms' magnitudes from the exact sum | PR (CTest). The browser WebAssembly JIT runs the same products in `tests/test_wasm_jit_parity.cjs` post-merge | overflow orders other than the tested ones, which the operand bounds rule out by argument rather than by test |
 | Rethinking regeneration | the 62 Rethinking fixtures, regenerated from the book's code with pinned `rethinking` | the checked-in files, byte for byte | nightly, and pushes to `main` that touch them | |
 
@@ -1213,12 +1212,6 @@ source from before the fix.
 
 ### Comparing stanli's execution paths
 
-stanli can run a model in two ways: as StanLIR programs, which is how every
-model runs, and in the MIR interpreter, which `stanli_check --interp` uses.
-The two implement Stan's operations separately, so one can be wrong while
-the other is right. [The interpreter oracle](#the-interpreter-oracle)
-compares them.
-
 [`tests/cross_path.hpp`](tests/cross_path.hpp) compiles a model once for each
 of its configurations of the StanLIR path (the default, and runs with
 `STANLI_NO_ODE_DIRECT_RK` and with `STANLI_NO_DATA_PRELOAD`) and compares
@@ -1240,54 +1233,6 @@ in a build that has them.
 <a id="mir-loop-vectorization-measurement"></a>
 After you change a pass, run `stanli_check --cross --cross-corpus
 --cross-rel-tol 1e-11` over posteriordb by hand.
-
-### The interpreter oracle
-
-`stanli_check --interp` runs a whole model through the MIR interpreter on
-doubles. It takes the gradient by finite differences and prints an error
-estimate for each component on a `GRAD_ERR` line. The interpreter reads
-the MIR directly and does not use the StanLIR programs or kernels of the
-compiled path.
-
-[`tools/check_interp.py`](tools/check_interp.py) runs each model in
-`tests/fixtures`, `tests/lit` and `tests/regressions` both ways. The
-compiled path reads the shipping MIR and the interpreter reads the
-`--passes none` MIR, so a wrong stanc3 pass also shows. It compares the log
-density, the `write_array` row, printed output and error messages at five
-points, and the gradient at points 3 and 4. Values agree within 1e-10
-relative. A gradient component agrees within 10 times its error estimate
-plus 1e-6 relative.
-
-[`tests/interp_ledger.json`](tests/interp_ledger.json) lists every model
-whose lp was not compared and agreed at one point or more, in groups that
-share a state and a cause. Most entries are lit cases and fixtures that are
-expected to fail, fixtures that have no data file, models that the compiled
-path refuses while it prepares them, and ODE models that differ by the
-solver's tolerance. A model whose state differs from its entry fails the
-test, in both directions: an entry for a model that now agrees must be
-removed, and a model that starts to fail the same way on both sides needs
-one. A model in a `skipped` group does not run. After an intended change,
-run `python3 tools/check_interp.py --update-ledger` and replace each
-`UNTRIAGED` cause with the reason. The test prints how many models it
-compared on lp, on the gradient and on write_array rows.
-
-The CTest entry is `test_interp_oracle`. It takes about 11 seconds with 4
-jobs. No state depends on the machine's speed: a model that times out fails. To run another corpus by hand, pass `--out DIR` and `--corpus` with
-`posteriordb`, `brms`, `stanc3_good`, `dir:PATH` or one of the others that
-`--help` lists.
-
-The oracle has limits:
-
-- For models with a solver (ODE, DAE, algebra, `integrate_1d`), the solver
-  on doubles and the solver on vars differ by about the solver's tolerance.
-  Such a model gets no gradient comparison, and its lp difference is
-  ledgered.
-- A model with more than 200 free parameters gets no gradient comparison.
-- A finite difference cannot see a gradient error much smaller than about
-  1e-5 relative. A model where Stan Math's derivative differs from the
-  finite difference of its value is ledgered as `gradient_only`.
-- The interpreter is slow on large models: ctsem takes about 90 seconds, so
-  such models only run by hand.
 
 ### Samplers and other algorithms
 

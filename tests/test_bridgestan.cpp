@@ -25,6 +25,7 @@
 #include <stanli/rng_draw.hpp>
 #include <stanli/whiten.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -1162,6 +1163,10 @@ void check_whitened_bridge(const std::string& label, int64_t k) {
     for (int64_t i = 0; i < n; ++i) ref.params_data()[i] = z[(size_t)i];
     std::vector<double> want_g((size_t)n);
     const double want_lp = ref.gradient(want_g.data());
+    // Every value path of the executor adds the same whitening constant.
+    expect_bitwise(at + " forward() lp", ref.forward(), want_lp);
+    expect_bitwise(at + " forward_value_only() lp", ref.forward_value_only(),
+                   want_lp);
     double lp = 0;
     std::vector<double> g((size_t)n);
     expect_eq_int(
@@ -1175,6 +1180,19 @@ void check_whitened_bridge(const std::string& label, int64_t k) {
 
     std::vector<double> q((size_t)n);
     spec->to_q(z.data(), q.data());
+    // q = q_hat + P^T L^{-T} C^{-T} z: the whitened density adds
+    // log|det dq/dz| = -(sum log|L_jj| + sum log|c_j|) to the plain one.
+    const double log_det = -(std::log(1.3) + std::log(0.9) +
+                             (k > 0 ? std::log(1.1) + std::log(0.8) : 0.0));
+    if (!(std::abs(spec->log_det_jac - log_det) <= 1e-15 * std::abs(log_det)))
+      fail(at + " log_det_jac");
+    double plain_lp = 0;
+    expect_eq_int(at + " plain log_density rc",
+                  bs_log_density(plain, true, true, q.data(), &plain_lp, &err),
+                  0);
+    if (!(std::abs(lp - (plain_lp + log_det)) <=
+          1e-12 * std::max(1.0, std::abs(plain_lp))))
+      fail(at + " lp = plain lp + log|det dq/dz|");
     const int cols = bs_param_num(plain, true, true);
     std::vector<double> want_row((size_t)cols), row((size_t)cols);
     bs_rng* rng = bs_rng_construct(1, &err);

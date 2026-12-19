@@ -411,10 +411,8 @@ the `STANLI_JIT_FORCE`, `STANLI_JIT_SYNC`, `STANLI_JIT_STATS` and
 ## Debugging, inspection, and profiling
 
 - **`stanli_check`** ([`tools/stanli_check.cpp`](../tools/stanli_check.cpp)):
-  runs one deterministic gradient evaluation. Pass `--interp` to compare
-  against the MIR interpreter with finite differences
-  ([`tools/check_interp.py`](../tools/check_interp.py)), or `--cross` for
-  cross-path checks.
+  runs one deterministic gradient evaluation. Pass `--cross` for cross-path
+  checks.
 - **`stanli`** and **`stanli_run`** ([`tools/stanli_run.cpp`](../tools/stanli_run.cpp),
   [`tools/cli/`](../tools/cli/)): one program under two names. It runs a
   model with CmdStan's arguments and every method, writes CmdStan CSV files

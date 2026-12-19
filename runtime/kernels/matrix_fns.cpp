@@ -18,8 +18,6 @@
 
 #include <stan/math/prim/fun/log_softmax.hpp>
 #include <stan/math/prim/fun/softmax.hpp>
-#include <stan/math/rev/fun/log_softmax.hpp>
-#include <stan/math/rev/fun/softmax.hpp>
 
 namespace stanli {
 namespace {

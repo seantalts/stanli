@@ -11,6 +11,7 @@
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/row_kernel.hpp>
+#include <stanli/short_lse.hpp>
 #include <stanli/stanlir.hpp>
 
 #include <stan/math/prim/fun/Eigen.hpp>
@@ -111,10 +112,47 @@ void over_rows(KernelCtx& ctx, F&& f) {
   row_for(ctx, plan, chunk);
 }
 
+// A log_sum_exp of rows short enough for short_lse.hpp's tiles.
+bool short_lse(const RowsOf& w) {
+  return w.op == ir::ReduceOp::LogSumExp && w.K <= ir::kShortLogSumExp;
+}
+
+// tile[r * K + k] = element k of row r0 + r, for r in [0, n): a strided
+// row tile made row-major.
+void gather_tile(const RowsOf& w, const double* in, int64_t r0, int64_t n,
+                 double* tile) {
+  for (int64_t k = 0; k < w.K; ++k) {
+    const double* col = in + r0 * w.rs + k * w.cs;
+    for (int64_t r = 0; r < n; ++r) tile[r * w.K + k] = col[r * w.rs];
+  }
+}
+
+// The inverse of gather_tile.
+void scatter_tile(const RowsOf& w, const double* tile, int64_t r0, int64_t n,
+                  double* in) {
+  for (int64_t k = 0; k < w.K; ++k) {
+    double* col = in + r0 * w.rs + k * w.cs;
+    for (int64_t r = 0; r < n; ++r) col[r * w.rs] = tile[r * w.K + k];
+  }
+}
+
 // Rows [lo, hi), with every operand in a local: a lambda's captures would
 // be loaded again after each store.
 void rows_fwd(const RowsOf w, const double* in, double* out, int64_t lo,
               int64_t hi) {
+  if (short_lse(w)) {
+    if (w.cs == 1) {
+      ir::short_lse_rows(in + lo * w.rs, w.rs, w.K, hi - lo, out + lo);
+      return;
+    }
+    alignas(64) double tile[kTileRows * ir::kShortLseMaxLen];
+    for (int64_t r0 = lo; r0 < hi; r0 += kTileRows) {
+      const int64_t n = std::min(kTileRows, hi - r0);
+      gather_tile(w, in, r0, n, tile);
+      ir::short_lse_rows(tile, w.K, w.K, n, out + r0);
+    }
+    return;
+  }
   if (w.cs == 1) {
     for (int64_t r = lo; r < hi; ++r)
       out[r] = ir::reduce_row_value(w.op, w.law, w.aux, in + r * w.rs, w.K);
@@ -141,6 +179,23 @@ void rows_bwd(const RowsOf w, const double* in, const double* out,
       const double scale = out_adj[r];
       double* row = in_adj + r * w.rs;
       for (int64_t k = 0; k < w.K; ++k) row[k * w.cs] += scale;
+    }
+    return;
+  }
+  if (short_lse(w)) {
+    if (w.cs == 1) {
+      ir::short_lse_rows_pullback(in + lo * w.rs, w.rs, w.K, hi - lo, out + lo,
+                                  out_adj + lo, in_adj + lo * w.rs);
+      return;
+    }
+    alignas(64) double xt[kTileRows * ir::kShortLseMaxLen],
+        ct[kTileRows * ir::kShortLseMaxLen];
+    for (int64_t r0 = lo; r0 < hi; r0 += kTileRows) {
+      const int64_t n = std::min(kTileRows, hi - r0);
+      gather_tile(w, in, r0, n, xt);
+      gather_tile(w, in_adj, r0, n, ct);
+      ir::short_lse_rows_pullback(xt, w.K, w.K, n, out + r0, out_adj + r0, ct);
+      scatter_tile(w, ct, r0, n, in_adj);
     }
     return;
   }

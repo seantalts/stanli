@@ -2,58 +2,63 @@
 
 #include "dlm_obs_impl.hpp"
 
-#include <stan/math/prim/err/check_pos_semidefinite.hpp>
-#include <stan/math/prim/fun/abs.hpp>
-#include <stan/math/prim/fun/dot_product.hpp>
-#include <stan/math/prim/fun/log.hpp>
-#include <stan/math/prim/fun/log_determinant_spd.hpp>
-#include <stan/math/prim/fun/quad_form_sym.hpp>
-#include <stan/math/prim/fun/square.hpp>
-#include <stan/math/prim/fun/trace_quad_form.hpp>
-#include <stan/math/prim/fun/value_of_rec.hpp>
-#include <stan/math/prim/prob/gaussian_dlm_obs_lpdf.hpp>
-#include <stan/math/rev/fun/abs.hpp>
-#include <stan/math/rev/fun/dot_product.hpp>
-#include <stan/math/rev/fun/log.hpp>
-#include <stan/math/rev/fun/log_determinant_spd.hpp>
-#include <stan/math/rev/fun/quad_form_sym.hpp>
-#include <stan/math/rev/fun/square.hpp>
-#include <stan/math/rev/fun/trace_quad_form.hpp>
-#include <stan/math/rev/fun/value_of_rec.hpp>
+#include <vector>
 
 namespace stanli {
 namespace dlm {
 namespace {
 
-// Non-finite fallback (mirrors log_det_spd_bwd / norm2_bwd in library_fns.cpp):
-// only reached when out_adj or forward output is non-finite (e.g., NaN/Inf).
-void gaussian_dlm_obs_bwd_fallback(KernelCtx& ctx, const DlmDims& d) {
-  using stan::math::var;
-  using MatV = Eigen::Matrix<var, Eigen::Dynamic, Eigen::Dynamic>;
-  using VecV = Eigen::Matrix<var, Eigen::Dynamic, 1>;
-  nary_bwd(ctx, [&](std::vector<VecV>& xs) {
-    const var* packed = xs[1].data();
-    const MatV y = Eigen::Map<const MatV>(xs[0].data(), d.r, d.T);
-    const MatV F = Eigen::Map<const MatV>(packed, d.n, d.r);
-    packed += d.n * d.r;
-    const MatV G = Eigen::Map<const MatV>(packed, d.n, d.n);
-    packed += d.n * d.n;
-    const var* v = packed;
-    packed += d.v_size;
-    const MatV W = Eigen::Map<const MatV>(packed, d.n, d.n);
-    packed += d.n * d.n;
-    const VecV m0 = Eigen::Map<const VecV>(packed, d.n);
-    packed += d.n;
-    const MatV C0 = Eigen::Map<const MatV>(packed, d.n, d.n);
-    const auto call = [&](const auto& V) {
-      return d.propto ? stan::math::gaussian_dlm_obs_lpdf<true>(y, F, G, V, W,
-                                                                m0, C0)
-                      : stan::math::gaussian_dlm_obs_lpdf<false>(y, F, G, V, W,
-                                                                 m0, C0);
-    };
-    return d.v_matrix ? call(MatV(Eigen::Map<const MatV>(v, d.r, d.r)))
-                      : call(VecV(Eigen::Map<const VecV>(v, d.r)));
-  });
+// The closed-form backward reads the forward's stash. When the forward kept
+// none (no scratch), or its value or the seed is not finite, replay the
+// forward into a local stash and run the same backward on it, so a NaN or
+// infinity in the inputs propagates through the same closed form as finite
+// values do. A non-finite seed multiplies the gradient at seed 1, so each
+// adjoint is the seed times its gradient (NaN where that gradient is 0).
+void gaussian_dlm_obs_bwd_replay(KernelCtx& ctx, const DlmDims& d) {
+  const int64_t per_step =
+      d.v_matrix ? mat_per_step(d.n, d.r) : vec_per_step(d.n, d.r);
+  std::vector<double> stash(static_cast<size_t>(d.T * per_step));
+  const double* p = ctx.in[1].data;
+  const double* const F_ptr = p;
+  p += d.n * d.r;
+  const double* const G_ptr = p;
+  p += d.n * d.n;
+  const double* const V_ptr = p;
+  p += d.v_size;
+  const double* const W_ptr = p;
+  p += d.n * d.n;
+  const double* const m0_ptr = p;
+  p += d.n;
+  const double* const C0_ptr = p;
+  KernelCtx replay = ctx;
+  replay.scratch = stash.data();
+  const bool unit_seed = !std::isfinite(ctx.out_adj);
+  std::vector<double> y_grad, packed_grad;
+  if (unit_seed) {
+    replay.out_adj = 1.0;
+    if (ctx.in_adj[0].data) {
+      y_grad.assign(static_cast<size_t>(ctx.in[0].len), 0.0);
+      replay.in_adj[0].data = y_grad.data();
+    }
+    if (ctx.in_adj[1].data) {
+      packed_grad.assign(static_cast<size_t>(ctx.in[1].len), 0.0);
+      replay.in_adj[1].data = packed_grad.data();
+    }
+  }
+  if (d.v_matrix) {
+    mat_forward(replay, d, true, ctx.in[0].data, F_ptr, G_ptr, V_ptr, W_ptr,
+                m0_ptr, C0_ptr);
+    mat_backward(replay, d, F_ptr, G_ptr);
+  } else {
+    vec_forward(replay, d, true, ctx.in[0].data, F_ptr, G_ptr, V_ptr, W_ptr,
+                m0_ptr, C0_ptr);
+    vec_backward(replay, d, F_ptr, G_ptr);
+  }
+  if (!unit_seed) return;
+  for (size_t i = 0; i < y_grad.size(); ++i)
+    ctx.in_adj[0].data[i] += ctx.out_adj * y_grad[i];
+  for (size_t i = 0; i < packed_grad.size(); ++i)
+    ctx.in_adj[1].data[i] += ctx.out_adj * packed_grad[i];
 }
 
 }  // namespace
@@ -152,7 +157,7 @@ void gaussian_dlm_obs_bwd(KernelCtx& ctx) {
 
   if (!std::isfinite(ctx.out_adj) || ctx.out.data == nullptr ||
       !std::isfinite(ctx.out.data[0]) || ctx.scratch == nullptr) {
-    gaussian_dlm_obs_bwd_fallback(ctx, d);
+    gaussian_dlm_obs_bwd_replay(ctx, d);
     return;
   }
   if (ctx.out_adj == 0.0) return;

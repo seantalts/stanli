@@ -102,6 +102,18 @@ test_that("bridge sampling on a whitened model includes the whitening Jacobian",
                  label = name)
     expect_equal(bridge$logml, plain$logml, tolerance = 0.05, scale = 1,
                  label = name)
+    if (requireNamespace("rstan", quietly = TRUE)) {
+      # rstan's log_prob on the stanfit is the whitened density too, so
+      # bridgesampling's stanfit method gets the same answer.
+      sf <- suppressMessages(as_stanfit(fit))
+      z <- c(0.3, -0.4)
+      expect_equal(rstan::log_prob(sf, z), log_prob_grad(whitened, z)$lp,
+                   label = name)
+      set.seed(1)
+      via_stanfit <- bridgesampling::bridge_sampler(sf, silent = TRUE)
+      expect_equal(via_stanfit$logml, exact, tolerance = 0.05, scale = 1,
+                   label = name)
+    }
   }
 })
 
@@ -141,8 +153,7 @@ test_that("bridge sampling on a laplace_whiten() model includes the Jacobian", {
       target += normal_lpdf(y | a, 1);
     }", data = list(J = J, y = y))
   out <- suppressMessages(suppressWarnings(laplace_whiten(model, seed = 3)))
-  jacobian <- stanli:::whitening_log_jacobian(out$model$whitening, J + 1L)
-  expect_gt(abs(jacobian), 1)
+  expect_gt(abs(whitening_log_det(out$model$whitening)), 1)
   set.seed(1)
   plain <- bridgesampling::bridge_sampler(
     sample_model(model, seed = 1, refresh = 0), silent = TRUE)
@@ -269,8 +280,8 @@ test_that("bridge_sampler() on a model that runs threads uses native threads", {
 
 test_that("bridge_sampler()'s precomputed draws are the ones it is asked for", {
   ahead <- list(points = matrix(c(1, 2, 3, 4), 2), lp = c(-1, -2))
-  log_posterior <- stanli:::bridge_log_posterior(0.5, ahead)
+  log_posterior <- stanli:::bridge_log_posterior(ahead)
   model <- list(ptr = NULL)
-  expect_identical(log_posterior(c(x1 = 1, x2 = 2), model), -0.5)
-  expect_identical(log_posterior(c(x1 = 3, x2 = 4), model), -1.5)
+  expect_identical(log_posterior(c(x1 = 1, x2 = 2), model), -1)
+  expect_identical(log_posterior(c(x1 = 3, x2 = 4), model), -2)
 })

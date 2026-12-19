@@ -10,6 +10,7 @@
 #define STANLI_BLOCK_MATH_HPP
 
 #include <stanli/block_math_prim.hpp>
+#include <stanli/block_math_special.hpp>
 #include <stanli/optable.hpp>
 
 #include <stan/math/prim/fun/Eigen.hpp>
@@ -306,22 +307,76 @@ inline const double* stan_lgamma_int_table() noexcept {
   return kTable.v;
 }
 
-inline void block_lgamma(const double* in, double* out, int nb) noexcept {
+// lgamma over a block: per 64-lane chunk, one vectorized loop for each
+// region of lgamma_lane that some lane falls in (block_math_special.hpp),
+// blended by lane. Lanes outside the vector domain take Stan Math's lgamma,
+// and integer lanes in [1, 512) take Stan Math's bits from a table.
+STANLI_BLOCK_NOINLINE inline void block_lgamma(const double* in, double* out,
+                                               int nb) noexcept {
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_lgamma);
     return;
   }
   const double* tbl = stan_lgamma_int_table();
-  for (int i = 0; i < nb; ++i) {
-    const double x = in[i];
-    if (x >= 1.0 && x < 512.0) {
-      const int k = static_cast<int>(x);
-      if (static_cast<double>(k) == x) {
-        out[i] = tbl[static_cast<size_t>(k)];
-        continue;
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    const double* x = in + off;
+    double* y = out + off;
+    int small = 0, mid = 0, big = 0, other = 0, whole = 0;
+    for (int i = 0; i < m; ++i) {
+      const double v = x[i];
+      const bool in_domain = v >= kLgammaLaneMin && v < kLgammaLaneMax;
+      small |= (in_domain && v < 2.0) ? 1 : 0;
+      mid |= (v >= 2.0 && v < 8.0) ? 1 : 0;
+      big |= (v >= 8.0 && v < kLgammaLaneMax) ? 1 : 0;
+      other |= in_domain ? 0 : 1;
+      whole |= (v >= 1.0 && v < 512.0 && v == std::floor(v)) ? 1 : 0;
+    }
+    bool first = true;
+    if (small) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = lgamma_lane_small(x[i]);
+      first = false;
+    }
+    if (mid) {
+      if (first) {
+        STANLI_LANES
+        for (int i = 0; i < m; ++i) y[i] = lgamma_lane_mid(x[i]);
+      } else {
+        STANLI_LANES
+        for (int i = 0; i < m; ++i) {
+          const double v = lgamma_lane_mid(x[i]);
+          y[i] = x[i] >= 2.0 ? v : y[i];
+        }
+      }
+      first = false;
+    }
+    if (big) {
+      if (first) {
+        STANLI_LANES
+        for (int i = 0; i < m; ++i) y[i] = lgamma_lane_big(x[i]);
+      } else {
+        STANLI_LANES
+        for (int i = 0; i < m; ++i) {
+          const double v = lgamma_lane_big(x[i]);
+          y[i] = x[i] >= 8.0 ? v : y[i];
+        }
       }
     }
-    out[i] = stan::math::lgamma(x);
+    if (other) {
+      for (int i = 0; i < m; ++i) {
+        const double v = x[i];
+        if (!(v >= kLgammaLaneMin && v < kLgammaLaneMax))
+          y[i] = stan::math::lgamma(v);
+      }
+    }
+    if (whole) {
+      for (int i = 0; i < m; ++i) {
+        const double v = x[i];
+        if (v >= 1.0 && v < 512.0 && v == std::floor(v))
+          y[i] = tbl[static_cast<size_t>(v)];
+      }
+    }
   }
 }
 
@@ -413,41 +468,79 @@ STANLI_BLOCK_NOINLINE inline void block_inv_logit(const double* in, double* out,
   }
 }
 
-// erfc of a block's lanes, isolated out of arithmetic loops so the surrounding
-// arithmetic vectorizes under STANLI_LANES.
+// Whether block_erfc and block_erfc_slope run the vectorized lanes of
+// block_math_special.hpp. On baseline x86-64 the compilers vectorize them
+// only 2 wide, without a table gather, and libm's erfc and exp are faster,
+// so those builds call libm per lane, as the scalar ops do. Builds for
+// AVX2 (-march=native and the like), arm64 and WASM run the lanes.
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__AVX2__)
+inline constexpr bool kBlockErfcLanes = false;
+#else
+inline constexpr bool kBlockErfcLanes = true;
+#endif
+
+// erfc of a block's lanes (erfc_lane, block_math_special.hpp). The lanes
+// of |x| < 1.25 and the others take different halves of the arithmetic, and
+// one loop with both spills on 32-register targets (8.4 ns an element on an
+// Apple M-series core, against 1.7 and 4.3 ns for the halves alone and 8 for
+// libm). So a block runs the half that its lanes need, or for a mix both
+// halves into separate buffers and a select: each lane gets erfc_lane's bits
+// whichever loop computes it.
 STANLI_BLOCK_NOINLINE inline void block_erfc(const double* in, double* out,
                                              int nb) noexcept {
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_erfc);
     return;
   }
-  for (int i = 0; i < nb; ++i) out[i] = std::erfc(in[i]);
+  if constexpr (!kBlockErfcLanes) {
+    for (int i = 0; i < nb; ++i) out[i] = std::erfc(in[i]);
+    return;
+  }
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    const double* x = in + off;
+    double* y = out + off;
+    int near = 0, far = 0;
+    for (int i = 0; i < m; ++i) {
+      const bool n = std::fabs(x[i]) < kErfcNearMax;
+      near |= n ? 1 : 0;
+      far |= n ? 0 : 1;
+    }
+    if (!far) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = erfc_near(x[i]);
+    } else if (!near) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = erfc_far(x[i]);
+    } else {
+      alignas(64) double f[kB];
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = erfc_near(x[i]);
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) f[i] = erfc_far(x[i]);
+      STANLI_LANES
+      for (int i = 0; i < m; ++i)
+        y[i] = std::fabs(x[i]) < kErfcNearMax ? y[i] : f[i];
+    }
+  }
 }
 
-// Pullback of erfc(x) over a block's lanes using packet exp(-x^2) and the
-// shared erfc_slope_from_exp Dekker square-error correction for |x| > 2.
-STANLI_BLOCK_NOINLINE inline void block_erfc_pullback(const double* x,
-                                                      const double* seed,
-                                                      double* acc, int nb) {
-  alignas(64) double neg_x2[kB], ex[kB];
-  bool any_large = false;
-  STANLI_LANES
-  for (int i = 0; i < nb; ++i) {
-    neg_x2[i] = -(x[i] * x[i]);
-    any_large |= std::fabs(x[i]) > 2.0;
+// The slope of erfc's pullback over a block's lanes, -2/sqrt(pi) exp(-x^2)
+// (erfc_slope_lane): BLOCK_ERFC's adj_slope_fn, so a block of erfc's
+// pullback takes one vectorized loop instead of a libm exp per lane.
+STANLI_BLOCK_NOINLINE inline void block_erfc_slope(const double* in,
+                                                   double* out,
+                                                   int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_erfc_slope);
+    return;
   }
-  block_exp(neg_x2, ex, nb);
-  if (!any_large) {
-    STANLI_LANES
-    for (int i = 0; i < nb; ++i) {
-      const double slope = ex[i] == 0.0 ? -0.0 : -kTwoOverSqrtPi * ex[i];
-      acc[i] += seed[i] * slope;
-    }
+  if constexpr (!kBlockErfcLanes) {
+    for (int i = 0; i < nb; ++i) out[i] = erfc_slope(in[i]);
     return;
   }
   STANLI_LANES
-  for (int i = 0; i < nb; ++i)
-    acc[i] += seed[i] * erfc_slope_from_exp(x[i], ex[i]);
+  for (int i = 0; i < nb; ++i) out[i] = erfc_slope_lane(in[i]);
 }
 
 }  // namespace block_math

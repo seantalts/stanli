@@ -24,15 +24,6 @@
 #include <stan/math/prim/fun/trace_gen_quad_form.hpp>
 #include <stan/math/prim/fun/trace_quad_form.hpp>
 #include <stan/math/prim/prob/hmm_hidden_state_prob.hpp>
-#include <stan/math/rev/fun/csr_matrix_times_vector.hpp>
-#include <stan/math/rev/fun/determinant.hpp>
-#include <stan/math/rev/fun/log_mix.hpp>
-#include <stan/math/rev/fun/log_sum_exp.hpp>
-#include <stan/math/rev/fun/norm1.hpp>
-#include <stan/math/rev/fun/norm2.hpp>
-#include <stan/math/rev/fun/trace_dot.hpp>
-#include <stan/math/rev/fun/trace_gen_quad_form.hpp>
-#include <stan/math/rev/fun/trace_quad_form.hpp>
 
 namespace stanli {
 namespace {

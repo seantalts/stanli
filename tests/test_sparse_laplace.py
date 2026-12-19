@@ -133,11 +133,14 @@ def check_kernel_against_dense_c(inner, seed):
         q[perm] += w
         return q
 
+    # det C = prod(c), so log|det dq/dz| = -(log|det L| + sum(log|c|)).
+    log_det = -(np.sum(np.log(np.abs(np.diag(L)))) + np.sum(np.log(c)))
     for _ in range(4):
         z = 0.4 * rng.randn(n)
         lp_z, g_z = whitened.log_prob_grad(z)
         lp_q, g_q = inner.log_prob_grad(q_of_z(z))
-        assert abs(lp_z - lp_q) <= 1e-10 * max(1, abs(lp_q)), (lp_z, lp_q)
+        assert abs(lp_z - (lp_q + log_det)) <= 1e-10 * max(1, abs(lp_q)), (
+            lp_z, lp_q, log_det)
         want = scipy.linalg.solve_triangular(
             C, scipy.linalg.solve_triangular(L, g_q[perm], lower=True),
             lower=True)

@@ -5,6 +5,7 @@
 // standard never touches the rest of the build.
 #include <stanli/rejection.hpp>
 #include <stanli/walnuts.hpp>
+#include "service_poll.hpp"
 
 #include <Eigen/Dense>
 
@@ -28,9 +29,24 @@ namespace {
 // way the LogpGrad concept wants; the arenas are per-evaluation state.
 struct ExecLogpGrad {
   Executor* ex;
+  detail::ThrottledPoll* throttle = nullptr;
+  bool* stopped = nullptr;
   void operator()(const Eigen::VectorXd& x, double& logp,
                   Eigen::VectorXd& grad) const {
     const int64_t n = ex->n_params();
+    if (stopped != nullptr && *stopped) {
+      logp = -std::numeric_limits<double>::infinity();
+      grad.resize(n);
+      grad.setZero();
+      return;
+    }
+    if (throttle != nullptr && throttle->stop_requested()) {
+      if (stopped != nullptr) *stopped = true;
+      logp = -std::numeric_limits<double>::infinity();
+      grad.resize(n);
+      grad.setZero();
+      return;
+    }
     for (int64_t i = 0; i < n; ++i) ex->params_data()[i] = x(i);
     grad.resize(n);
     // The catch matters when this callable is used directly (the step
@@ -71,12 +87,14 @@ struct CollectHandler {
   std::vector<std::vector<double>>* out;
   SamplerStats* stats;
   const DrawObserver* observe;
+  bool* stopped = nullptr;
   int64_t warm_i = 0;
   int64_t samp_i = 0;
   double cur_step = std::numeric_limits<double>::quiet_NaN();
 
   void on_warmup(const Eigen::VectorXd& q, double /*lp*/, double step,
                  const Eigen::VectorXd& /*inv_mass*/) {
+    if (stopped != nullptr && *stopped) return;
     cur_step = step;
     if (*observe) (*observe)(warm_i, true, q.data());
     ++warm_i;
@@ -85,6 +103,7 @@ struct CollectHandler {
     cur_step = step;
   }
   void on_sample(const Eigen::VectorXd& q, double lp) {
+    if (stopped != nullptr && *stopped) return;
     out->emplace_back(q.data(), q.data() + q.size());
     if (stats) {
       const double nan = std::numeric_limits<double>::quiet_NaN();
@@ -113,6 +132,15 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
                                              SamplerStats* stats,
                                              const DrawObserver& observe) {
   const int64_t n = ex.n_params();
+  if (cfg.interrupted != nullptr) *cfg.interrupted = false;
+  bool stopped = false;
+  detail::ThrottledPoll throttle(&cfg.poll);
+  std::vector<std::vector<double>> draws;
+  const auto finish_interrupted = [&]() {
+    if (cfg.interrupted != nullptr) *cfg.interrupted = true;
+    return draws;
+  };
+  if (cfg.poll && throttle.stop_requested()) return finish_interrupted();
 
   // The sampler's generator, a distinct stream per (seed, chain) pair.
   // The INIT does not come from here -- it comes from the CmdStan stream
@@ -136,10 +164,9 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
   Eigen::VectorXd q =
       Eigen::Map<const Eigen::VectorXd>(q0.data(), (Eigen::Index)n);
 
-  std::vector<std::vector<double>> draws;
   draws.reserve((size_t)cfg.samples);
-  CollectHandler handler{&draws, stats, &observe};
-  ExecLogpGrad logp_grad{&ex};
+  CollectHandler handler{&draws, stats, &observe, &stopped};
+  ExecLogpGrad logp_grad{&ex, cfg.poll ? &throttle : nullptr, &stopped};
 
   // Stan's find_reasonable_epsilon, on the unit metric: one leapfrog step
   // from the init, double or halve until the Hamiltonian error crosses
@@ -173,12 +200,15 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
     constexpr double kMaxStep = 1e7;
     constexpr double kMinStep = 1e-16;
     for (int it = 0; it < 60; ++it) {
+      if (stopped) return finish_interrupted();
       const double err = std::fabs(h_err(step0));
+      if (stopped) return finish_interrupted();
       if (shrink ? (err < thresh) : (!(err <= thresh))) break;
       const double next = step0 * (shrink ? 0.5 : 2.0);
       if (shrink ? (next < kMinStep) : (next > kMaxStep)) break;
       step0 = next;
     }
+    if (stopped) return finish_interrupted();
     // Growing overshoots by construction: the loop stops at the first
     // step past the threshold, so hand back the last one under it.
     if (!shrink) step0 *= 0.5;
@@ -203,8 +233,11 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
   walnutpie::AdaptiveWalnuts<ExecLogpGrad, std::mt19937_64, CollectHandler>
       adaptive(rng, handler, logp_grad, init_cfg, warmup_cfg, sampling_cfg);
   for (int i = 0; i < cfg.warmup; ++i) {
+    if (stopped || (cfg.poll && throttle.stop_requested()))
+      return finish_interrupted();
     adaptive();
     handler.rethrow_fatal();
+    if (stopped) return finish_interrupted();
   }
 
   // sampler() freezes the adapted step size, mass matrix, and micro-step
@@ -212,8 +245,11 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
   // Markov chain.
   auto sampler = adaptive.sampler();
   for (int i = 0; i < cfg.samples; ++i) {
+    if (stopped || (cfg.poll && throttle.stop_requested()))
+      return finish_interrupted();
     sampler();
     handler.rethrow_fatal();
+    if (stopped) return finish_interrupted();
   }
 
   return draws;

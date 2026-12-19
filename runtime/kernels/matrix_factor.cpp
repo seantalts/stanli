@@ -7,10 +7,6 @@
 #include <stan/math/prim/fun/inverse.hpp>
 #include <stan/math/prim/fun/inverse_spd.hpp>
 #include <stan/math/prim/fun/log_determinant.hpp>
-#include <stan/math/rev/fun/abs.hpp>
-#include <stan/math/rev/fun/cholesky_decompose.hpp>
-#include <stan/math/rev/fun/inverse.hpp>
-#include <stan/math/rev/fun/log_determinant.hpp>
 
 namespace stanli {
 namespace {
@@ -110,14 +106,6 @@ void chol_fwd(KernelCtx& ctx) {
                                    " is not positive definite", "m");
   l.triangularView<Eigen::StrictlyUpper>().setZero();
 }
-// Minimal adjoint views let the pinned Stan Math pullbacks operate directly
-// on the saved factor and executor adjoints, with no vari or nested tape.
-struct MatrixAdjointView {
-  MapM storage;
-  Eigen::Index rows() const { return storage.rows(); }
-  Eigen::Index cols() const { return storage.cols(); }
-  MapM& adj() { return storage; }
-};
 // Stan Math's unblocked_cholesky_lambda step for step, with its two working
 // matrices in the scratch arena instead of on the heap.
 void chol_bwd_unblocked(KernelCtx& ctx, int64_t n) {
@@ -148,6 +136,48 @@ void chol_bwd_unblocked(KernelCtx& ctx, int64_t n) {
   double* adj = ctx.in_adj[0].data;
   for (int64_t k = 0; k < n * n; ++k) adj[k] += adjA[k];
 }
+// Stan Math's blocked cholesky_lambda (Iain Murray, "Differentiation of
+// the Cholesky decomposition", 2016) expression for expression, on the
+// saved factor and the executor's adjoints.
+void chol_bwd_blocked(KernelCtx& ctx, int64_t n) {
+  using Eigen::Lower;
+  using Eigen::StrictlyUpper;
+  using Eigen::Upper;
+  const CMapM L_A(ctx.out.data, n, n);
+  Eigen::MatrixXd L_adj = Eigen::MatrixXd::Zero(n, n);
+  L_adj.triangularView<Lower>() = CMapM(ctx.out_adj_vec.data, n, n);
+  const int M_ = static_cast<int>(n);
+  int block_size_ = std::max(M_ / 8, 8);
+  block_size_ = std::min(block_size_, 128);
+  for (int k = M_; k > 0; k -= block_size_) {
+    int j = std::max(0, k - block_size_);
+    auto R = L_A.block(j, 0, k - j, j);
+    auto D = L_A.block(j, j, k - j, k - j).eval();
+    auto B = L_A.block(k, 0, M_ - k, j);
+    auto C = L_A.block(k, j, M_ - k, k - j);
+    auto R_adj = L_adj.block(j, 0, k - j, j);
+    auto D_adj = L_adj.block(j, j, k - j, k - j);
+    auto B_adj = L_adj.block(k, 0, M_ - k, j);
+    auto C_adj = L_adj.block(k, j, M_ - k, k - j);
+    D.transposeInPlace();
+    if (C_adj.size() > 0) {
+      C_adj = D.template triangularView<Upper>()
+                  .solve(C_adj.transpose())
+                  .transpose();
+      B_adj.noalias() -= C_adj * R;
+      D_adj.noalias() -= C_adj.transpose() * C;
+    }
+    D_adj = (D * D_adj.template triangularView<Lower>()).eval();
+    D_adj.template triangularView<StrictlyUpper>() =
+        D_adj.adjoint().template triangularView<StrictlyUpper>();
+    D.template triangularView<Upper>().solveInPlace(D_adj);
+    D.template triangularView<Upper>().solveInPlace(D_adj.transpose());
+    R_adj.noalias() -= C_adj.transpose() * B;
+    R_adj.noalias() -= D_adj.template selfadjointView<Lower>() * R;
+    D_adj.diagonal() *= 0.5;
+  }
+  MapM(ctx.in_adj[0].data, n, n).triangularView<Lower>() += L_adj;
+}
 void chol_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
   const int64_t n = ctx.idata[0];
@@ -158,28 +188,25 @@ void chol_bwd(KernelCtx& ctx) {
   }
 #endif
   if (n <= 35) return chol_bwd_unblocked(ctx, n);
-  CMapM factor(ctx.out.data, n, n);
-  MatrixAdjointView out{MapM(ctx.out_adj_vec.data, n, n)};
-  MatrixAdjointView in{MapM(ctx.in_adj[0].data, n, n)};
-  stan::math::internal::cholesky_lambda(factor, out, in)();
+  chol_bwd_blocked(ctx, n);
 }
 
 // ---- inverse / inverse_spd / log_determinant -----------------------------
-// All three use Stan Math itself in both sweeps. Inverse and log_determinant
-// have specialized rev overloads whose forward values are their double
-// implementations. inverse_spd is a scalar-templated LDLT, so its active
-// forward must run on Matrix<var> too: Eigen can otherwise choose different
-// packet arithmetic from the CmdStan expression.
+// The forwards are Stan Math's double overloads. The backwards are Stan
+// Math's closed-form adjoints in double, with no nested var tape: the
+// inverse's backward reads its saved output, and log_determinant's
+// recomputes the column-pivoted QR that its rev overload keeps.
 void inverse_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
   MapM(ctx.out.data, n, n) = stan::math::inverse(CMapM(ctx.in[0].data, n, n));
 }
+// For Y = A^-1: adj(A) -= Y' adj(Y) Y', as stan/math/rev/fun/inverse.hpp.
 void inverse_bwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
-  nary_bwd(ctx, [n](std::vector<VarV>& xs) {
-    Eigen::Map<VarM> a(xs[0].data(), n, n);
-    return stan::math::inverse(a);
-  });
+  if (!ctx.in_adj[0].data || n == 0) return;
+  const CMapM y(ctx.out.data, n, n);
+  const CMapM g(ctx.out_adj_vec.data, n, n);
+  MapM(ctx.in_adj[0].data, n, n) -= y.transpose() * g * y.transpose();
 }
 
 void inverse_spd_fwd(KernelCtx& ctx) {
@@ -187,24 +214,32 @@ void inverse_spd_fwd(KernelCtx& ctx) {
   MapM(ctx.out.data, n, n) =
       stan::math::inverse_spd(CMapM(ctx.in[0].data, n, n));
 }
+// inverse_spd inverts M = (A + A') / 2, so with Y = M^-1 the adjoint of M is
+// -Y' adj(Y) Y', and A takes its symmetric part. Stan Math's var overload
+// differentiates the LDLT solve step by step; this is the same derivative
+// without the tape, and it agrees to rounding.
 void inverse_spd_bwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
-  nary_bwd(ctx, [n](std::vector<VarV>& xs) {
-    Eigen::Map<VarM> a(xs[0].data(), n, n);
-    return stan::math::inverse_spd(a);
-  });
+  if (!ctx.in_adj[0].data || n == 0) return;
+  const CMapM y(ctx.out.data, n, n);
+  const CMapM g(ctx.out_adj_vec.data, n, n);
+  const MatD adj_m = -(y.transpose() * g * y.transpose());
+  // Halve before adding: (x + x) / 2 overflows for a finite x near the
+  // double maximum, while x / 2 + x / 2 is x exactly.
+  MapM(ctx.in_adj[0].data, n, n) += 0.5 * adj_m + 0.5 * adj_m.transpose();
 }
 
 void log_det_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
   ctx.out.data[0] = stan::math::log_determinant(CMapM(ctx.in[0].data, n, n));
 }
+// adj(A) += adj(out) A^-T, with A^-1 from the column-pivoted QR, as
+// stan/math/rev/fun/log_determinant.hpp.
 void log_det_bwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
-  nary_bwd(ctx, [n](std::vector<VarV>& xs) {
-    Eigen::Map<VarM> a(xs[0].data(), n, n);
-    return stan::math::log_determinant(a);
-  });
+  if (!ctx.in_adj[0].data || n == 0) return;
+  const MatD inv = CMapM(ctx.in[0].data, n, n).colPivHouseholderQr().inverse();
+  MapM(ctx.in_adj[0].data, n, n) += ctx.out_adj * inv.transpose();
 }
 
 // ---- ldlt_d(matrix): the D of Eigen's pivoted LDLT (stdlib_ldlt_d) -----
@@ -222,10 +257,10 @@ void register_matrix_factor_kernels() {
   register_kernel(OP_CHOLESKY, Kernel{chol_fwd, chol_bwd, nullptr, nullptr,
                                       backward_reads_out0_only});
   register_kernel(OP_INVERSE, Kernel{inverse_fwd, inverse_bwd, nullptr, nullptr,
-                                     backward_reads_in0_only});
+                                     backward_reads_out0_only});
   register_kernel(OP_INVERSE_SPD,
                   Kernel{inverse_spd_fwd, inverse_spd_bwd, nullptr, nullptr,
-                         backward_reads_in0_only});
+                         backward_reads_out0_only});
   register_kernel(OP_LOG_DETERMINANT, Kernel{log_det_fwd, log_det_bwd, nullptr,
                                              nullptr, backward_reads_in0_only});
 }

@@ -59,16 +59,66 @@ test_that("whitening says once per session that it is experimental", {
   expect_no_message(whiten_fixture(inner, 2))
 })
 
-test_that("whitened log density differs from the inner one by a constant", {
+test_that("whitened log density adds log|det dq/dz| to the inner one", {
   skip_without_whiten()
   fx <- whiten_fixture(es_whiten_model(), 1)
-  diffs <- vapply(fx$points(), function(z) {
+  # q = q_hat + P' L^-T z, so log|det dq/dz| = -sum(log|diag(L)|).
+  log_det <- -sum(log(abs(diag(fx$dense))))
+  expect_gt(abs(log_det), 0.5)
+  for (z in fx$points()) {
     lp_z <- log_prob_grad(fx$model, z)$lp
     lp_q <- log_prob_grad(fx$inner, fx$q_of_z(z))$lp
-    expect_lte(abs(lp_z - lp_q), 1e-10 * max(1, abs(lp_q)))
-    lp_z - lp_q
-  }, numeric(1))
-  expect_lte(diff(range(diffs)), 1e-10 * 10)
+    expect_lte(abs(lp_z - (lp_q + log_det)), 1e-10 * max(1, abs(lp_q)))
+    expect_lte(abs(log_prob_batch(fx$model, z) - lp_z),
+               1e-10 * max(1, abs(lp_z)))
+    # tau > 0 gives this model Jacobian terms. Without them the whitened
+    # density still adds the constant, so it differs from the inner one by
+    # the same amount with either jacobian setting.
+    lp_z0 <- log_prob_batch(fx$model, z, jacobian = FALSE)
+    lp_q0 <- log_prob_batch(fx$inner, fx$q_of_z(z), jacobian = FALSE)
+    expect_false(isTRUE(all.equal(lp_q0, lp_q)))
+    expect_lte(abs(lp_z0 - (lp_q0 + log_det)), 1e-10 * max(1, abs(lp_q0)))
+  }
+})
+
+test_that("a whitened normal density still integrates to one", {
+  skip_without_whiten()
+  # x ~ normal(1, 2) and y ~ normal(-1, 0.5), whitened with |det| far from 1,
+  # a permutation, an off-diagonal L and a low-rank C with a negative c. A
+  # wrong sign of the whitening Jacobian misses log Z = 0 by 2 log|det(L C)|.
+  inner <- suppressMessages(stanli_model(code = "
+    parameters { real x; real y; }
+    model {
+      target += normal_lpdf(x | 1, 2);
+      target += normal_lpdf(y | -1, 0.5);
+    }"))
+  L <- Matrix::Matrix(matrix(c(0.25, 0.4, 0, 1.5), 2), sparse = TRUE)
+  lowrank <- list(c = c(0.5, -3), b = matrix(c(0.7, 0.2)),
+                  w = matrix(c(-0.4, 0.9)))
+  model <- suppressMessages(whiten(inner, c(0.8, -0.9), c(2L, 1L), L,
+                                   lowrank = lowrank))
+  log_det <- -(log(0.25 * 1.5) + log(0.5 * 3))
+  # The density over z is normal with covariance A Sigma A', A = C' L' P,
+  # whose principal standard deviations are about 9.3 and 0.06. The
+  # trapezoid rule on this grid gives log Z within 1e-10 for that exact
+  # normal density.
+  g <- seq(-60, 60, length.out = 1201)
+  h <- g[2] - g[1]
+  pts <- as.matrix(expand.grid(g, g))
+  lp <- log_prob_batch(model, pts)
+  log_z <- log(sum(exp(lp)) * h * h)
+  expect_lt(abs(log_z), 1e-6)
+  # The same model without the constant would integrate to -log_det.
+  expect_gt(abs(log_det), 0.5)
+  inner_lp <- log_prob_batch(inner, c(0.3, -1.1))
+  q_point <- unconstrain(inner, list(x = 0.3, y = -1.1))
+  z_point <- unconstrain(model, list(x = 0.3, y = -1.1))
+  expect_equal(q_point, c(0.3, -1.1), ignore_attr = TRUE)
+  expect_equal(log_prob_batch(model, z_point), inner_lp + log_det,
+               tolerance = 1e-12, scale = 1)
+  # A model without Jacobian terms has one density for both settings.
+  expect_identical(log_prob_batch(model, z_point, jacobian = FALSE),
+                   log_prob_batch(model, z_point))
 })
 
 test_that("the whitened gradient is L^-1 P times the inner gradient", {
@@ -240,8 +290,11 @@ test_that("laplace_whiten finds the latent block and whitens around the mode", {
   expect_lt(abs(r$q_hat[2]) , 10)
   z <- numeric(15)
   expect_true(is.finite(log_prob_grad(out$model, z)$lp))
+  # At z = 0, q = q_hat; the whitened density adds log|det dq/dz|.
+  log_det <- whitening_log_det(out$model$whitening)
+  expect_gt(abs(log_det), 1)
   expect_equal(log_prob_grad(out$model, z)$lp,
-               log_prob_grad(m, r$q_hat)$lp - 0 * 1, tolerance = 1e-9)
+               log_prob_grad(m, r$q_hat)$lp + log_det, tolerance = 1e-9)
   expect_identical(out$model$columns, m$columns)
 })
 

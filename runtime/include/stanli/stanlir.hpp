@@ -470,14 +470,10 @@ bool block_simd_eligible(const Module& m, const Function& fn,
 void mark_chunk_reduce_loops(Module& m, uint32_t fn_idx);
 
 // The short log_sum_exp, of n <= kShortLogSumExp (stanlir_ops_gen.hpp)
-// elements x[0, n), which the interpreter (reduce_value, reduce_pullback) and
-// generated code (lower.rs) each compute, with the same bits: n == 0 gives
-// -inf. Otherwise m is x[0], replaced in order of k by each x[k] > m. When m
-// is not finite, the value y is the first NaN element, or m when there is none
-// (a NaN m means x[0] is one); else y = m + log(s), where s adds
-// exp(x[k] - m) in order of k starting from 0. The pullback with seed t
-// adds t * exp(x[k] - y) to element k, in order of k. Each exp and log is
-// one libm call. A longer log_sum_exp takes Stan Math's form.
+// elements x[0, n), and its pullback: short_lse.hpp states them, and the
+// interpreter (reduce_value, reduce_pullback), its short-reduce kernels and
+// OP_REDUCE_ROWS all compute them from there, so every engine gets the same
+// bits. A longer log_sum_exp takes Stan Math's form.
 
 // The Reduce op `op` with law `law` and aux `aux` over x[0, n), and its
 // pullback with result y and seed t into c[0, n): the interpreter's own

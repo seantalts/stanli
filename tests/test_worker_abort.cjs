@@ -724,6 +724,138 @@ function counted(signal, n = { added: 0, removed: 0 }) {
   assert.equal(posted(), postsBeforeBad, "an invalid chainId reached a worker");
   dispose();
 
+  // Cooperative SharedArrayBuffer abort: when the worker announces
+  // cancelReady: true and SharedArrayBuffer is available, AbortSignal sets
+  // the Int32 flag via Atomics.store instead of terminating the worker, so
+  // the warmed worker stays alive and is reused by the next sample() call.
+  {
+    const beforeTerms = terminations;
+    const beforeCreated = created.length;
+    const ac = new AbortController();
+    const n = counted(ac.signal);
+    const p = sample({ mir: "keep-coop", seed: 40, signal: ac.signal });
+    await tick();
+    const w = holder(40);
+    const runMsg = w.posted[w.posted.length - 1];
+    assert.ok(runMsg.cancel instanceof SharedArrayBuffer,
+              "expected SharedArrayBuffer cancel flag on run message");
+    assert.equal(Atomics.load(new Int32Array(runMsg.cancel), 0), 0);
+    w.onmessage({ data: { cancelReady: true } });
+    ac.abort();
+    assert.equal(Atomics.load(new Int32Array(runMsg.cancel), 0), 1,
+                 "abort must set the SharedArrayBuffer flag");
+    assert.equal(w.terminated, false,
+                 "cooperative abort must not terminate the worker");
+    assert.equal(terminations, beforeTerms);
+    // Worker answers cancelled after exiting its poll callback.
+    w.onmessage({ data: { cancelReady: false } });
+    w.onmessage({ data: { cancelled: true, stanc: false, tdRng: false } });
+    await assert.rejects(p, isAbort);
+    assert.equal(w.terminated, false);
+    assert.equal(terminations, beforeTerms);
+    assert.equal(n.added, n.removed, "listener leaked on cooperative abort");
+    // Next call reuses the exact same warmed worker (no second spawn).
+    const next = await sample({ mir: "keep-coop", seed: 99 });
+    assert.deepEqual(Array.from(next.columns.x), [1.5]);
+    assert.equal(created.length, beforeCreated + 1, "worker should be reused");
+    assert.equal(w.posted[w.posted.length - 1].mir, "keep-coop");
+    dispose();
+  }
+
+  // Fallback when SharedArrayBuffer is unavailable (e.g. non-isolated host):
+  // no cancel buffer is sent and AbortSignal terminates the worker.
+  {
+    const savedSAB = globalThis.SharedArrayBuffer;
+    globalThis.SharedArrayBuffer = undefined;
+    try {
+      const beforeTerms = terminations;
+      const ac = new AbortController();
+      const p = sample({ mir: "m", seed: 41, signal: ac.signal });
+      await tick();
+      const w = holder(41);
+      const runMsg = w.posted[w.posted.length - 1];
+      assert.equal(runMsg.cancel, undefined,
+                   "must not attach cancel flag without SharedArrayBuffer");
+      w.onmessage({ data: { cancelReady: true } });
+      ac.abort();
+      await assert.rejects(p, isAbort);
+      assert.equal(w.terminated, true,
+                   "without SharedArrayBuffer abort must terminate worker");
+      assert.equal(terminations, beforeTerms + 1);
+    } finally {
+      globalThis.SharedArrayBuffer = savedSAB;
+    }
+    dispose();
+  }
+
+  // Race: abort before cancelReady: true (e.g. during compile/lowering)
+  // falls back immediately to terminate().
+  {
+    const ac = new AbortController();
+    const p = sample({ mir: "m", seed: 42, signal: ac.signal });
+    await tick();
+    const w = holder(42);
+    assert.ok(w.posted[w.posted.length - 1].cancel instanceof SharedArrayBuffer);
+    ac.abort();
+    await assert.rejects(p, isAbort);
+    assert.equal(w.terminated, true,
+                 "abort before cancelReady must terminate immediately");
+    dispose();
+  }
+
+  // Race: {done} arriving after cooperative abort still rejects with the
+  // abort reason and keeps the worker alive.
+  {
+    const beforeTerms = terminations;
+    const ac = new AbortController();
+    const p = sample({ mir: "m", seed: 43, signal: ac.signal });
+    await tick();
+    const w = holder(43);
+    w.onmessage({ data: { cancelReady: true } });
+    ac.abort();
+    assert.equal(w.terminated, false);
+    w.reply();
+    await assert.rejects(p, isAbort);
+    assert.equal(w.terminated, false);
+    assert.equal(terminations, beforeTerms);
+    dispose();
+  }
+
+  // Race: dispose() while cooperative abort is waiting terminates the worker
+  // immediately and cleans up signal listeners.
+  {
+    const ac = new AbortController();
+    const n = counted(ac.signal);
+    const p = sample({ mir: "m", seed: 44, signal: ac.signal });
+    await tick();
+    const w = holder(44);
+    w.onmessage({ data: { cancelReady: true } });
+    ac.abort();
+    assert.equal(w.terminated, false);
+    const err = new Error("pool disposed");
+    dispose(err);
+    await assert.rejects(p, (e) => e === err);
+    assert.equal(w.terminated, true);
+    assert.equal(n.added, n.removed);
+  }
+
+  // modelOnly defaults to true and propagates explicit false.
+  {
+    await compile({ code: "ok" });
+    let last = postLog[postLog.length - 1].msg;
+    assert.equal(last.modelOnly, true);
+    await compile({ code: "ok", modelOnly: false });
+    last = postLog[postLog.length - 1].msg;
+    assert.equal(last.modelOnly, false);
+    await sample({ code: "keep-m", seed: 99 });
+    last = postLog[postLog.length - 1].msg;
+    assert.equal(last.modelOnly, true);
+    await sample({ code: "keep-m", modelOnly: false, seed: 99 });
+    last = postLog[postLog.length - 1].msg;
+    assert.equal(last.modelOnly, false);
+    dispose();
+  }
+
   completed = true;
   console.log("test_worker_abort: ok");
 })().catch((e) => {

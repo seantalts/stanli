@@ -469,6 +469,18 @@ inline void apply_dynamic_range(KernelCtx& c, bool forward) {
   c.n_in = c.dyn_extent_in;
 }
 
+// A logical extent read from a double: a whole number in [0, capacity].
+// The range check runs before the cast, which is undefined for NaN,
+// infinities and values outside int64_t.
+inline int64_t checked_live_extent(double raw, int64_t capacity) {
+  if (!(raw >= 0) || !(raw < 0x1p63))
+    throw std::domain_error("logical extent exceeds graph capacity");
+  const int64_t live = static_cast<int64_t>(raw);
+  if (live > capacity || static_cast<double>(live) != raw)
+    throw std::domain_error("logical extent exceeds graph capacity");
+  return live;
+}
+
 // `forward`: a forward call, whose in_adj the kernel does not read.
 inline void apply_dynamic_length(KernelCtx& c, bool forward) {
   if (c.dyn_lengths & kDynamicRange) {
@@ -477,10 +489,7 @@ inline void apply_dynamic_length(KernelCtx& c, bool forward) {
   }
   assert(c.in[c.dyn_extent_in].len == 1);
   const double raw = c.in[c.dyn_extent_in].data[0];
-  const int64_t live = static_cast<int64_t>(raw);
-  if (!(raw >= 0) || raw > static_cast<double>(c.dyn_capacity) ||
-      static_cast<double>(live) != raw)
-    throw std::domain_error("logical extent exceeds graph capacity");
+  const int64_t live = checked_live_extent(raw, c.dyn_capacity);
   for (size_t k = 0; k < sizeof(c.in) / sizeof(c.in[0]); ++k)
     if (c.dyn_lengths & (1u << k)) {
       c.in[k].len = live;
@@ -499,15 +508,18 @@ inline void apply_dynamic_length(KernelCtx& c, bool forward) {
 inline int64_t live_product_cols(const KernelCtx& c, int64_t flag) {
   if (!c.dyn_lengths || c.n_idata <= flag || !c.idata[flag]) return c.idata[1];
   const double cols = c.in[3].data[0], rows = c.in[4].data[0];
-  const int64_t live = static_cast<int64_t>(cols);
-  if (!(cols >= 0) || cols > static_cast<double>(c.idata[1]) ||
-      static_cast<double>(live) != cols)
-    throw std::domain_error("logical extent exceeds graph capacity");
-  if (rows != cols)
-    throw std::invalid_argument("multiply: Columns of m1 (" +
-                                std::to_string(live) + ") and Rows of m2 (" +
-                                std::to_string(static_cast<int64_t>(rows)) +
-                                ") must match in size");
+  const int64_t live = checked_live_extent(cols, c.idata[1]);
+  if (rows != cols) {
+    // rows may be any double here; cast it only when that is exact.
+    const bool whole =
+        rows >= -0x1p63 && rows < 0x1p63 && rows == std::trunc(rows);
+    throw std::invalid_argument(
+        "multiply: Columns of m1 (" + std::to_string(live) +
+        ") and Rows of m2 (" +
+        (whole ? std::to_string(static_cast<int64_t>(rows))
+               : std::to_string(rows)) +
+        ") must match in size");
+  }
   return live;
 }
 

@@ -964,7 +964,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                      "tools/stanc_embed/install_overlay.sh",
                      "tools/stanli_check.cpp", "tools/stanc_process.cpp",
                      "tools/json_value.hpp",
-                     "tools/interp_oracle.hpp", "tests/cross_path.hpp",
+                     "tests/cross_path.hpp",
                      "tests/env_helpers.hpp", "tests/tbb_stub.cpp",
                      "tools/verify_refs.py", "tools/numerical_gates.py",
                      "tools/corpus_inventory.py",

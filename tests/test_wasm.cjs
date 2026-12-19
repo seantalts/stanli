@@ -120,6 +120,43 @@ createStanli().then((M) => {
   const muW = muSumW / samples;
   if (!(muW > 3.0 && muW < 6.0)) fail("walnuts mu " + muW + " outside (3, 6)");
 
+  // WALNUTS values_with_poll: writes output rows before the draw callback
+  // fires (no re-entrant stanli_constrain) and supports cooperative poll.
+  const nOut = Number(M._stanli_n_output_columns(model));
+  const valuesPtr = M._malloc(8 * samples * nOut);
+  let seenCb = 0;
+  let allWritten = true;
+  const wCb = M.addFunction((i, wu) => {
+    if (wu) return;
+    ++seenCb;
+    for (let j = 0; j < nOut; ++j)
+      if (!Number.isFinite(M.HEAPF64[valuesPtr / 8 + i * nOut + j]))
+        allWritten = false;
+  }, "viii");
+  const intrPtr = M._malloc(4);
+  new Int32Array(M.HEAPF64.buffer, intrPtr, 1)[0] = -1;
+  const rcWV = M._stanli_sample_walnuts_values_with_poll(
+      model, 1, 1, warmup, samples, 0, 2, 0, 0, 0, valuesPtr, wCb, 0, 0, 0,
+      intrPtr, errPtr, errLen);
+  M.removeFunction(wCb);
+  if (rcWV !== 0) fail("walnuts_values_with_poll: " + M.UTF8ToString(errPtr));
+  if (new Int32Array(M.HEAPF64.buffer, intrPtr, 1)[0] !== 0)
+    fail("walnuts_values_with_poll unexpectedly interrupted");
+  if (seenCb !== samples || !allWritten)
+    fail("walnuts_values_with_poll did not write rows before callback");
+  let pollCalls = 0;
+  const stopPoll = M.addFunction(() => { ++pollCalls; return 1; }, "ii");
+  new Int32Array(M.HEAPF64.buffer, intrPtr, 1)[0] = 0;
+  const rcWP = M._stanli_sample_walnuts_values_with_poll(
+      model, 1, 1, warmup, samples, 0, 2, 0, 0, 0, valuesPtr, 0, 0, stopPoll,
+      0, intrPtr, errPtr, errLen);
+  M.removeFunction(stopPoll);
+  if (rcWP !== 0 || new Int32Array(M.HEAPF64.buffer, intrPtr, 1)[0] !== 1 ||
+      pollCalls < 1)
+    fail("walnuts_values_with_poll cooperative poll failed");
+  M._free(intrPtr);
+  M._free(valuesPtr);
+
   // Pathfinder through the entry the worker calls, including the
   // per-iterate callback: the path is the only way that data leaves the
   // service, so a silent no-op callback would be an empty plot with no

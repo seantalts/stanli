@@ -14,14 +14,6 @@
 #include <stan/math/prim/fun/sum.hpp>
 #include <stan/math/prim/prob/multi_normal_cholesky_lpdf.hpp>
 #include <stan/math/prim/prob/multi_normal_lpdf.hpp>
-#include <stan/math/rev/fun/LDLT_factor.hpp>
-#include <stan/math/rev/fun/dot_product.hpp>
-#include <stan/math/rev/fun/dot_self.hpp>
-#include <stan/math/rev/fun/log.hpp>
-#include <stan/math/rev/fun/log_determinant_ldlt.hpp>
-#include <stan/math/rev/fun/mdivide_left_ldlt.hpp>
-#include <stan/math/rev/fun/mdivide_left_tri.hpp>
-#include <stan/math/rev/fun/sum.hpp>
 
 namespace stanli {
 namespace {

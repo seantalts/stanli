@@ -3,14 +3,19 @@
 // With q the original unconstrained vector, a point q_hat, and a sparse lower
 // triangular L with fill-reducing permutation P, the whitened model has
 // coordinates z with q = q_hat + P^T L^{-T} z, where (P v)[i] = v[perm[i]].
-// Its log density is the original one at q(z); the constant log|det| is
-// dropped.
+// Its log density is the original one at q(z) plus the constant
+// log|det dq/dz| = -log|det L| (log_det_jac), so that it stays a density over
+// z: it integrates to the same normalizing constant, as Stan's log_prob with
+// the Jacobian does. The executor adds it to every log density value, with
+// or without CmdStan's jacobian flag, since a model without Jacobian terms
+// has one program for both settings.
 //
 // A spec may also carry a diagonal-plus-low-rank right factor: C =
 // diag(c) + tril(W B^T, -1), with W and B of size n by k, so that
 // q = q_hat + P^T L^{-T} C^{-T} z. Then L is typically unit lower triangular
 // and C C^T = D + W W^T, which makes the implied precision
-// P^T L (D + W W^T) L^T P.
+// P^T L (D + W W^T) L^T P. det C = prod(c), so log_det_jac is then
+// -(log|det L| + sum log|c_j|).
 #ifndef STANLI_WHITEN_HPP
 #define STANLI_WHITEN_HPP
 
@@ -37,6 +42,10 @@ struct WhitenSpec {
   std::vector<double> c;
   std::vector<double> cb;
   std::vector<double> cw;
+
+  // log|det dq/dz| = -(sum log|L_jj| + sum log|c_j|), set once by
+  // make_whiten_spec.
+  double log_det_jac = 0;
 
   bool has_c() const { return !c.empty(); }
   // x <- C^{-T} x, x <- C^{-1} x, x <- C^T x
