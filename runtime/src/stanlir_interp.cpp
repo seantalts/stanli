@@ -5,6 +5,7 @@
 #include <stanli/int_arith.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/rejection.hpp>
+#include <stanli/short_lse.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_block_plan.hpp>
 #include <stanli/stanlir_verify.hpp>
@@ -364,32 +365,11 @@ void run_message(const Module& m, int32_t kind, uint32_t aux,
   index_error((int64_t)raw - 1, size);
 }
 
-// The short log_sum_exp that stanlir.hpp states (kShortLogSumExp). One libm
-// call per element costs less than Eigen's array exp and redux on a few
-// elements.
+// The short log_sum_exp that stanlir.hpp states (kShortLogSumExp), from
+// short_lse.hpp: inline vectorizable exponentials cost less than a libm call
+// per element, and less than Eigen's array exp and redux on a few elements.
 double short_log_sum_exp(const double* x, int64_t n) {
-  if (n == 2) {
-    const double a = x[0], b = x[1];
-    const bool b_gt = b > a;
-    const double m = b_gt ? b : a;
-    if (!std::isfinite(m)) [[unlikely]] {
-      return std::isnan(a) ? a : std::isnan(b) ? b : m;
-    }
-    const double lo = b_gt ? a : b;
-    return m + std::log(1.0 + std::exp(lo - m));
-  }
-  if (n == 0) return -std::numeric_limits<double>::infinity();
-  double m = x[0];
-  for (int64_t k = 1; k < n; ++k)
-    if (x[k] > m) m = x[k];
-  if (!std::isfinite(m)) [[unlikely]] {
-    for (int64_t k = 0; k < n; ++k)
-      if (std::isnan(x[k])) return x[k];
-    return m;
-  }
-  double s = 0;
-  for (int64_t k = 0; k < n; ++k) s += std::exp(x[k] - m);
-  return m + std::log(s);
+  return short_lse_row(x, n);
 }
 
 }  // namespace
@@ -457,7 +437,7 @@ void reduce_pullback(ReduceOp op, const double* x, int64_t n, double y,
       return;
     case ReduceOp::LogSumExp: {
       if (n <= kShortLogSumExp) {
-        for (int64_t k = 0; k < n; ++k) c[k] += t * std::exp(x[k] - y);
+        short_lse_row_pullback(x, n, y, t, c);
         return;
       }
       // Stan Math's reverse mode (and OP_LOG_SUM_EXP) takes the partials as
@@ -610,7 +590,8 @@ const CachedBlockPlan& find_or_plan_block_loop(const Module& m,
 
 const BlockCalloutInfo* find_block_callout(OpKind kind, uint16_t sub) {
   for (const auto& info : kBlockCallouts) {
-    if (info.op_kind == kind && info.sub == sub) return &info;
+    if (info.op_kind == kind && info.sub == sub && !info.slope_only)
+      return &info;
   }
   return nullptr;
 }
@@ -2656,12 +2637,7 @@ void reduce_short_lse_bwd_kernel(KernelCtx& ctx) noexcept {
   const int64_t n = ctx.in_adj[0].len;
   const double y = ctx.out.data[0];
   const double t = ctx.in[1].data[0];
-  if (n == 2) {
-    c[0] += t * std::exp(x[0] - y);
-    c[1] += t * std::exp(x[1] - y);
-    return;
-  }
-  for (int64_t k = 0; k < n; ++k) c[k] += t * std::exp(x[k] - y);
+  short_lse_row_pullback(x, n, y, t, c);
 }
 
 void reduce_plain_sum_fwd_kernel(KernelCtx& ctx) noexcept {

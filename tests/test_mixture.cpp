@@ -10,6 +10,7 @@
 #include "expect.hpp"
 #include "oplist.hpp"
 
+#include <stanli/short_lse.hpp>
 #include <stanli/stanlir.hpp>
 
 #include <stan/math.hpp>
@@ -519,36 +520,70 @@ static void check_special_aliased_adjoints() {
                                 {whole, {n, n}, {1, 1}}, 2 * n);
 }
 
+// The short log_sum_exp (up to 8 elements, short_lse.hpp): a tile of rows
+// (short_lse_rows, what OP_REDUCE_ROWS runs) has, row for row, the bits of
+// reduce_row_value and reduce_row_pullback, special values included, and the
+// edge cases keep Stan Math's values. test_block_math_ulp measures accuracy.
 static void check_short_log_sum_exp() {
   const auto op = stanli::ir::ReduceOp::LogSumExp;
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
   uint64_t state = 12345;
   const auto uniform = [&] {
     state = state * 6364136223846793005ull + 1442695040888963407ull;
     return (double)(state >> 11) * 0x1.0p-53;
   };
-  int value_bits = 0, adj_bits = 0;
+  // Rows of K elements, R of them, in row-major order: spreads of a few
+  // units to over a thousand (zero, underflowing and libm lanes), and now
+  // and then an infinity or a NaN.
+  const int R = 300;
   for (int K = 1; K <= 8; ++K)
-    for (int rep = 0; rep < 4000; ++rep) {
-      double x[8], c[8], want[8];
-      for (int i = 0; i < K; ++i) {
-        x[i] = 40 * uniform() - 30;
-        c[i] = want[i] = uniform() - 0.5;
+    for (int rep = 0; rep < 40; ++rep) {
+      std::vector<double> x((size_t)(R * K)), y((size_t)R), t((size_t)R);
+      const double spread = rep % 4 == 0 ? 2000.0 : rep % 4 == 1 ? 60.0 : 8.0;
+      for (auto& v : x) v = spread * uniform() - 0.6 * spread + 0.25 * rep;
+      if (rep % 5 == 4) {
+        for (int i = 0; i < R * K; i += 37) {
+          const double u = uniform();
+          x[(size_t)i] = u < 0.4 ? -inf : u < 0.7 ? inf : nan;
+        }
       }
-      const double v = stanli::ir::reduce_row_value(op, 0, 0, x, K);
-      double m = x[0];
-      for (int i = 1; i < K; ++i) m = x[i] > m ? x[i] : m;
-      double s = 0;
-      for (int i = 0; i < K; ++i) s += std::exp(x[i] - m);
-      value_bits += v != m + std::log(s);
-      const double t = uniform() - 0.25;
-      stanli::ir::reduce_row_pullback(op, x, K, v, t, c);
-      for (int i = 0; i < K; ++i) {
-        want[i] += t * std::exp(x[i] - v);
-        adj_bits += c[i] != want[i];
+      for (auto& v : t) v = uniform() - 0.25;
+      stanli::ir::short_lse_rows(x.data(), K, K, R, y.data());
+      std::vector<double> c((size_t)(R * K), 0.0), want = c;
+      stanli::ir::short_lse_rows_pullback(x.data(), K, K, R, y.data(), t.data(),
+                                          c.data());
+      int value_bits = 0, adj_bits = 0;
+      for (int r = 0; r < R; ++r) {
+        const double* row = x.data() + r * K;
+        const double v = stanli::ir::reduce_row_value(op, 0, 0, row, K);
+        value_bits += !same_bits(v, y[(size_t)r]) && !both_nan(v, y[(size_t)r]);
+        stanli::ir::reduce_row_pullback(op, row, K, v, t[(size_t)r],
+                                        want.data() + r * K);
       }
+      for (size_t i = 0; i < c.size(); ++i)
+        adj_bits += !same_bits(c[i], want[i]) && !both_nan(c[i], want[i]);
+      const std::string tag =
+          "short lse K=" + std::to_string(K) + " rep " + std::to_string(rep);
+      expect_true(tag + " tile value bits", value_bits == 0);
+      expect_true(tag + " tile pullback bits", adj_bits == 0);
     }
-  expect_eq("short lse value bits", value_bits, 0);
-  expect_eq("short lse pullback bits", adj_bits, 0);
+
+  // Edge cases: empty, one element, all -inf, +inf with -inf, a NaN first
+  // or later, and terms far below the maximum.
+  const auto row_value = [&](std::vector<double> v) {
+    return stanli::ir::reduce_row_value(op, 0, 0, v.data(), (int64_t)v.size());
+  };
+  expect_eq("short lse empty", row_value({}), -inf);
+  expect_eq("short lse one", row_value({-3.5}), -3.5);
+  expect_eq("short lse all -inf", row_value({-inf, -inf, -inf}), -inf);
+  expect_eq("short lse +inf", row_value({1.0, inf, -inf}), inf);
+  expect_true("short lse NaN first", std::isnan(row_value({nan, 1.0, 2.0})));
+  expect_true("short lse NaN later", std::isnan(row_value({1.0, nan, 2.0})));
+  expect_true("short lse NaN pair", std::isnan(row_value({1.0, nan})));
+  expect_eq("short lse far terms", row_value({0.0, -800.0, -745.0, -1e300}),
+            0.0);
+  expect_eq("short lse pair", row_value({0.0, 0.0}), std::log(2.0));
 }
 
 int main() {

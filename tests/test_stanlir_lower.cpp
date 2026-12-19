@@ -1469,8 +1469,11 @@ void expect_values(const std::string& what, const std::vector<double>& xs,
 // lgamma's native op gives stan::math::lgamma's bits, and its pullback
 // seed * stan::math::digamma's, in the interpreter and in generated code,
 // for scalars and for a vector. block_lgamma, the block loops' callout,
-// looks positive integers below 512 up in a table: it gives the same bits
-// for every element, in a block and alone.
+// gives the same bits for every element, in a block and alone: those of
+// the vectorized lane (block_math_special.hpp, within 2 ULP of the true
+// value, test_block_math_ulp) for positive normal x below 2^58, and Stan
+// Math's for the rest and for integers below 512, which it looks up in a
+// table.
 void test_lgamma_bits() {
   const double den = std::numeric_limits<double>::denorm_min();
   const double dmax = std::numeric_limits<double>::max();
@@ -1500,11 +1503,18 @@ void test_lgamma_bits() {
     dwant[k] = 1.0 * stan::math::digamma(xs[k]);
   }
   {
-    std::vector<double> got(n), one(n);
+    std::vector<double> got(n), one(n), bwant(n);
+    for (size_t k = 0; k < n; ++k) {
+      const double x = xs[k];
+      const bool lane = x >= block_math::kLgammaLaneMin &&
+                        x < block_math::kLgammaLaneMax &&
+                        !(x < 512.0 && x == std::floor(x));
+      bwant[k] = lane ? block_math::lgamma_lane(x) : want[k];
+    }
     block_math::block_lgamma(xs.data(), got.data(), (int)n);
-    expect_values("block_lgamma", xs, got, want);
+    expect_values("block_lgamma", xs, got, bwant);
     for (size_t k = 0; k < n; ++k) block_math::block_lgamma(&xs[k], &one[k], 1);
-    expect_values("block_lgamma alone", xs, one, want);
+    expect_values("block_lgamma alone", xs, one, bwant);
   }
   Stmt vs = block({assign("r", fun("lgamma", {var("v", kVec)}, kVec))});
   Island vec =
@@ -2245,9 +2255,15 @@ void test_callback_parity() {
   bodies.push_back(
       {"max_lse",
        pair(fun("max", {var("y", kVec)}), fun("log_sum_exp", {var("y", kVec)})),
+       // A log_sum_exp of up to 8 elements is the short form
+       // (short_lse.hpp), which every engine computes; at (1.25, -0.375) it
+       // is the correctly rounded value, where Stan Math's is 1 ULP off.
        [&](double a, double b, double) {
          const Eigen::VectorXd y = vec2(a, b);
-         return std::vector<double>{sm::max(y), sm::log_sum_exp(y)};
+         return std::vector<double>{
+             sm::max(y),
+             stanli::ir::reduce_row_value(stanli::ir::ReduceOp::LogSumExp, 0, 0,
+                                          y.data(), 2)};
        }});
   bodies.push_back({"fma_pow",
                     pair(fun("fma", {y1(), var("theta"), y2()}),

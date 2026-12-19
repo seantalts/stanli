@@ -27,7 +27,8 @@ namespace {
 
 const BlockCalloutInfo* find_block_callout(OpKind kind, uint16_t sub) {
   for (const auto& info : kBlockCallouts) {
-    if (info.op_kind == kind && info.sub == sub) return &info;
+    if (info.op_kind == kind && info.sub == sub && !info.slope_only)
+      return &info;
   }
   return nullptr;
 }

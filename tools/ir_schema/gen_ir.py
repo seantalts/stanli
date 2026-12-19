@@ -318,6 +318,8 @@ def gen_cpp() -> str:
       "  bool for_block_req_aux0;",
       "  bool vec_callout;",
       "  int32_t adj_slope_fn_id;  // -1 if none",
+      "  // True for a slope callout that only a pullback uses, never an op.",
+      "  bool slope_only;",
       "};",
       "",
       f"inline constexpr size_t kBlockCalloutCount = {len(ops.BLOCK_CALLOUTS)};",
@@ -337,7 +339,8 @@ def gen_cpp() -> str:
         f'    {{"{bc.name}", OpKind::{bc.op_kind}, {sub_expr},'
     )
     parts.append(
-        f"     STANLI_JIT_FN_{bc.name}, {bc.arity}, {req_aux0}, {vec_c}, {slope_id}}},"
+        f"     STANLI_JIT_FN_{bc.name}, {bc.arity}, {req_aux0}, {vec_c}, {slope_id},"
+        f" {'true' if bc.slope_only else 'false'}}},"
     )
   parts.append("};")
   parts.append("")
