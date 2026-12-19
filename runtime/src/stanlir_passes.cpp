@@ -10,6 +10,7 @@
 //                             folding, gather and elementwise kernels
 //   stanlir_pass_loops.cpp    vectorization, block loops, rerolling,
 //                             unrolling, run dots, unswitching
+//   stanlir_pass_sroa.cpp     scalar replacement of short carried vectors
 // and stanlir_passes_internal.hpp declares what they share.
 //
 //

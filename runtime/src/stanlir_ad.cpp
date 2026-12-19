@@ -1116,6 +1116,7 @@ class ReverseAd {
   void flush_all_recips();
   bool pullback(const Op& op) const;
   void mark_reads(OpId oi);
+  bool immutable_table(ValueId x) const;
   bool remat_op(OpId oi) const;
   bool plan_remat();
   bool has_reverse(OpId oi) const;
@@ -2466,23 +2467,43 @@ void ReverseAd::mark_reads(OpId oi) {
   }
 }
 
+// Whether x is an Arg or a Const outside every loop, which nothing writes.
+bool ReverseAd::immutable_table(ValueId x) const {
+  const OpId d = info_.def_op[x.v];
+  if (!d.valid() || tape_repeated_[info_.def_region[x.v].v]) return false;
+  const OpKind k = m_.op(d).kind;
+  return k == OpKind::Arg || k == OpKind::Const;
+}
+
 // Whether the Bwd may recompute op `oi` from its operands instead of saving
-// its result: a read of an immutable table (an Arg or Const outside every
-// loop) or exact integer index arithmetic. Neither can fail in the Bwd,
-// since the Fwd computed the same op from the same operands.
+// its result: a read of an immutable table at scalar indexes or at an
+// immutable index vector, or exact scalar integer index arithmetic, a
+// comparison of two scalar integers included (the tests of a Select chain
+// over an index). Neither can fail in the Bwd, since the Fwd computed the
+// same op from the same operands. A vector that a loop computes is never an
+// operand, since an Insert may overwrite it in place before the Bwd runs.
 bool ReverseAd::remat_op(OpId oi) const {
   const Op op = m_.op(oi);
   if (op.n_out != 1 || op.n_regions != 0) return false;
   switch (op.kind) {
     case OpKind::Extract:
     case OpKind::Gather: {
-      const ValueId x = m_.in(op, 0);
-      const OpId d = info_.def_op[x.v];
-      if (!d.valid() || tape_repeated_[info_.def_region[x.v].v]) return false;
-      const OpKind k = m_.op(d).kind;
-      return k == OpKind::Arg || k == OpKind::Const;
+      // The table must be immutable, and so must each index that is not a
+      // scalar: an Insert may write a vector in place after the Fwd reads
+      // it, and the Bwd would then read the vector it wrote.
+      if (!immutable_table(m_.in(op, 0))) return false;
+      for (int k = 1; k < op.n_in; ++k) {
+        const ValueId i = m_.in(op, k);
+        if (m_.type(i).rank != 0 && !immutable_table(i)) return false;
+      }
+      return true;
     }
     case OpKind::Binary:
+      // Scalars only (check operand ranks too, since length-1 vector operands
+      // can yield a scalar result type).
+      if (m_.type(m_.out(op)).rank != 0 || m_.type(m_.in(op, 0)).rank != 0 ||
+          m_.type(m_.in(op, 1)).rank != 0)
+        return false;
       switch ((BinaryOp)op.sub) {
         case BinaryOp::IAdd:
         case BinaryOp::ISub:
@@ -2493,15 +2514,22 @@ bool ReverseAd::remat_op(OpId oi) const {
       }
     case OpKind::Const:
     case OpKind::Arg:
-    case OpKind::CheckIndex:
       return true;
+    case OpKind::CheckIndex:
+      return m_.type(m_.in(op, 0)).rank == 0;
+    case OpKind::Cmp: {
+      // Scalars only, for the same reason.
+      const Type& a = m_.type(m_.in(op, 0));
+      const Type& b = m_.type(m_.in(op, 1));
+      return a.elem == Elem::I32 && b.elem == Elem::I32 && a.rank == 0 &&
+             b.rank == 0;
+    }
     case OpKind::CallKernel:
       return op.sub == (uint16_t)KernelCall::Forward &&
              m_.sites[op.aux].rematerializable &&
              m_.sites[op.aux].backward == nullptr;
     case OpKind::Unary:
     case OpKind::Ternary:
-    case OpKind::Cmp:
     case OpKind::Select:
     case OpKind::Cast:
     case OpKind::Copy:
