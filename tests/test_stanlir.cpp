@@ -7,6 +7,7 @@
 
 #include <stanli/block_spans.hpp>
 #include <stanli/density_layout.hpp>
+#include <stanli/density_registry.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
@@ -35,6 +36,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <typeinfo>
 #include <vector>
 
 using namespace stanli;
@@ -10270,6 +10272,457 @@ void test_vm_frame_and_chunk_edges() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// pass_sroa_small_vectors (stanlir_pass_sroa.cpp). A trial loop of a
+// learning model: ev, a vector of K values, starts from constants or
+// parameters; each trial t reads ev[choice[t]], scores choice[t] with
+// categorical_logit(beta * ev), and writes ev[choice[t]] back. The oracle
+// is the same program without the pass: the pass's program throws what it
+// throws, with the same message, and otherwise gives its log density and
+// gradient within 1e-12 of its value relative to max(1, |value|) on the
+// interpreter (the inlined log_sum_exp sums in another order than Eigen's);
+// generated code must give the interpreter's bits; and the gradient matches
+// central finite differences.
+
+struct SroaCase {
+  int K = 4;
+  std::vector<int32_t> choice{1, 3, 2, 3, 4, 1, 1, 2};  // 1-based
+  std::vector<double> reward{1.0, -0.5, 0.25, 2.0, -1.0, 0.5, 0.0, 1.5};
+  bool categorical = true;  // choice[t] ~ categorical_logit(beta * ev)
+  bool propto = false;
+  bool lse = false;             // target += log_sum_exp(ev) on every trial
+  bool sum = false;             // target += sum(ev) on every trial
+  bool dot = false;             // target += dot(w, ev) on every trial
+  bool softmax = false;         // target += dot(w, softmax(ev)) on every trial
+  bool branches = false;        // the write in an If; one branch writes into
+                                // the constant initial values instead
+  bool post_loop = true;        // target += dot(w, ev) after the loop
+  bool param_index = false;     // the index is floor(theta[2]): not proved
+  bool param_init = false;      // ev starts from theta[3 .. 3 + K)
+  bool const_index = false;     // every trial reads and writes ev[2]
+  int outer = 1;                // trips of a loop around the trial loop
+  bool nested_read = false;     // a loop of K trips reads ev[K - 1] each trial
+  bool sweep_read = false;      // a loop of K trips reads ev[k] each trial
+  bool escape_history = false;  // ev is copied whole into a carried history
+  bool escape_swap = false;     // two vectors trade places every trial
+};
+
+struct SroaProg {
+  Module m;
+  uint32_t fn = kNone;
+  int64_t n_params = 0;
+};
+
+SroaProg sroa_program(const SroaCase& c) {
+  SroaProg p;
+  Builder b(p.m);
+  p.fn = b.begin_function(FunctionRole::LogProb);
+  const int K = c.K;
+  p.n_params = 3 + (c.param_init ? K : 0);
+  const ValueId th = b.param(Type::vec((int32_t)p.n_params));
+  const auto at = [&](int k) { return b.extract(th, {b.constant_i32(k)}); };
+  const ValueId rate = at(0), beta = at(1);
+  const int T = (int)c.choice.size();
+  const ValueId choice = b.constant_ivec(c.choice);
+  const ValueId reward = b.constant_vec(c.reward);
+  std::vector<double> v0((size_t)K), w((size_t)K);
+  for (int k = 0; k < K; ++k) {
+    v0[(size_t)k] = 0.125 * (double)k - 0.25;
+    w[(size_t)k] = 0.5 + 0.25 * (double)k;
+  }
+  // A one-element constant_vec is a scalar; Stan's vector[1] is a vector.
+  const ValueId init_c =
+      K == 1 ? b.reshape(b.constant(v0[0]), Type::vec(1)) : b.constant_vec(v0);
+  KernelSite site;
+  const uint8_t variant = kCategoricalArgAutodiff | kCategoricalLogit |
+                          kCategoricalScalarOutcome |
+                          (c.propto ? kCategoricalPropto : 0);
+  if (!bind_kernel_site(OP_CATEGORICAL, variant, {1, K}, 1, {}, nullptr, &site))
+    throw std::logic_error("no categorical kernel");
+  site.adjoint_mask = 2;
+  const uint32_t cat = b.add_site(std::move(site));
+  KernelSite sm_site;
+  if (!bind_kernel_site(OP_SOFTMAX, 0, {K}, K, {}, nullptr, &sm_site))
+    throw std::logic_error("no softmax kernel");
+  sm_site.adjoint_mask = 1;
+  const uint32_t sm = b.add_site(std::move(sm_site));
+  const auto dot_w = [&](ValueId v) {
+    return b.reduce(ReduceOp::Sum,
+                    b.binary(BinaryOp::Mul, v, b.constant_vec(w)));
+  };
+  b.for_loop(
+      b.constant_i32(0), b.constant_i32(c.outer - 1), {},
+      [&](ValueId, const std::vector<ValueId>&) {
+        const ValueId init =
+            c.param_init ? b.gather_run(th, b.constant_i32(3), K) : init_c;
+        std::vector<ValueId> carry{init};
+        if (c.escape_history)
+          carry.push_back(
+              b.constant_vec(std::vector<double>((size_t)(2 * K), 0.0)));
+        if (c.escape_swap) carry.push_back(init_c);
+        const std::vector<ValueId> fin = b.for_loop(
+            b.constant_i32(0), b.constant_i32(T - 1), carry,
+            [&](ValueId t, const std::vector<ValueId>& cv) {
+              const ValueId ev = cv[0];
+              ValueId ch = b.extract(choice, {t});
+              ValueId idx = b.binary(BinaryOp::ISub, ch, b.constant_i32(1));
+              if (c.param_index) {
+                idx = b.cast(CastOp::ToI32, b.unary(UnaryOp::Floor, at(2)));
+                ch = b.binary(BinaryOp::IAdd, idx, b.constant_i32(1));
+              }
+              if (c.const_index) {
+                idx = b.constant_i32(1);
+                ch = b.constant_i32(2);
+              }
+              if (c.categorical) {
+                const ValueId eta = b.binary(BinaryOp::Mul, beta, ev);
+                b.target_add(b.call_kernel(cat,
+                                           {b.cast(CastOp::ToF64, ch), eta},
+                                           {Type::scalar()})[0]);
+              }
+              if (c.lse) b.target_add(b.reduce(ReduceOp::LogSumExp, ev));
+              if (c.sum) b.target_add(b.reduce(ReduceOp::Sum, ev));
+              if (c.dot) b.target_add(dot_w(ev));
+              if (c.softmax)
+                b.target_add(
+                    dot_w(b.call_kernel(sm, {ev}, {Type::vec((int32_t)K)})[0]));
+              const ValueId old = b.extract(ev, {idx});
+              if (c.nested_read || c.sweep_read) {
+                const ValueId s = b.for_loop(
+                    b.constant_i32(0), b.constant_i32(K - 1), {b.constant(0.0)},
+                    [&](ValueId k, const std::vector<ValueId>& acc) {
+                      const ValueId at_k =
+                          c.sweep_read ? k : b.constant_i32(K - 1);
+                      return std::vector<ValueId>{b.fma(
+                          b.extract(ev, {at_k}), b.constant(0.125), acc[0])};
+                    })[0];
+                b.target_add(s);
+              }
+              const ValueId r = b.extract(reward, {t});
+              const ValueId upd =
+                  b.binary(BinaryOp::Add, old,
+                           b.binary(BinaryOp::Mul, rate,
+                                    b.binary(BinaryOp::Sub, r, old)));
+              ValueId next;
+              if (c.branches) {
+                next = b.if_else(
+                    b.cmp(CmpOp::Ge, r, b.constant(0.0)),
+                    [&] {
+                      return std::vector<ValueId>{b.insert(ev, {idx}, upd)};
+                    },
+                    [&] {
+                      return std::vector<ValueId>{b.insert(
+                          init_c, {idx},
+                          b.binary(BinaryOp::Mul, upd, b.constant(0.5)))};
+                    })[0];
+              } else {
+                next = b.insert(ev, {idx}, upd);
+              }
+              std::vector<ValueId> out{next};
+              if (c.escape_history)
+                out.push_back(b.insert_run(cv[1], b.constant_i32(0), next));
+              if (c.escape_swap) {
+                out[0] = cv[1];
+                out.push_back(next);
+              }
+              return out;
+            });
+        if (c.post_loop) b.target_add(dot_w(fin[0]));
+        if (c.escape_history) b.target_add(b.reduce(ReduceOp::Sum, fin[1]));
+        return std::vector<ValueId>{};
+      });
+  return p;
+}
+
+struct SroaRun {
+  std::unique_ptr<Module> m;
+  AdResult ad;
+  std::unique_ptr<InterpRunner> r;
+  bool native = false;
+};
+
+std::unique_ptr<SroaRun> sroa_run(const SroaProg& p, bool native) {
+  auto c = std::make_unique<SroaRun>();
+  c->m = std::make_unique<Module>(p.m);
+  c->ad = build_reverse_ad(*c->m, p.fn);
+  lower_to_core(*c->m);
+  c->r = std::make_unique<InterpRunner>(*c->m, c->ad, p.fn);
+  if (native && jit_available()) {
+    JitPolicy policy;
+    policy.mode = JitMode::Force;
+    JitEntries e;
+    e.fwd = c->ad.fwd_fn;
+    e.bwd = c->ad.bwd_fn;
+    auto code = JitRunner::compile(*c->m, e, policy, "test_sroa");
+    if (code && code->compiled()) {
+      c->r->set_jit(code);
+      c->native = true;
+    }
+  }
+  return c;
+}
+
+struct SroaOutcome {
+  std::string error, error_double;
+  double lp = 0, lp_double = 0;
+  std::vector<double> grad;
+};
+
+SroaOutcome sroa_eval(SroaRun& c, const std::vector<double>& x) {
+  SroaOutcome o;
+  try {
+    o.lp = c.r->forward(x.data());
+    o.grad.assign(x.size(), 0.0);
+    c.r->backward(o.grad.data());
+  } catch (const std::exception& e) {
+    o.error = std::string(typeid(e).name()) + ": " + e.what();
+  }
+  try {
+    o.lp_double = c.r->forward_double(x.data());
+  } catch (const std::exception& e) {
+    o.error_double = std::string(typeid(e).name()) + ": " + e.what();
+  }
+  return o;
+}
+
+bool sroa_close(double got, double want, double rtol) {
+  if (std::isnan(got) || std::isnan(want))
+    return std::isnan(got) && std::isnan(want);
+  if (got == want) return true;
+  return std::fabs(got - want) <= rtol * std::max(1.0, std::fabs(want));
+}
+
+void sroa_expect_text(const std::string& what, const std::string& got,
+                      const std::string& want) {
+  if (got == want) return;
+  ++failures;
+  std::printf("FAIL %s: '%s' want '%s'\n", what.c_str(), got.c_str(),
+              want.c_str());
+}
+
+void sroa_compare(const std::string& at, const SroaOutcome& got,
+                  const SroaOutcome& want, double rtol) {
+  sroa_expect_text(at + " error", got.error, want.error);
+  sroa_expect_text(at + " double error", got.error_double, want.error_double);
+  if (got.error.empty() && want.error.empty()) {
+    if (!sroa_close(got.lp, want.lp, rtol))
+      report_mismatch(at + " lp", got.lp, want.lp, "differs");
+    if (std::isfinite(want.lp))
+      for (size_t k = 0; k < want.grad.size(); ++k)
+        if (!sroa_close(got.grad[k], want.grad[k], rtol))
+          report_mismatch(at + " grad[" + std::to_string(k) + "]", got.grad[k],
+                          want.grad[k], "differs");
+  }
+  if (got.error_double.empty() && want.error_double.empty() &&
+      !sroa_close(got.lp_double, want.lp_double, rtol))
+    report_mismatch(at + " lp_double", got.lp_double, want.lp_double,
+                    "differs");
+}
+
+// Runs the pass on case `c`, which must replace `webs` carried vectors, and
+// compares the programs at `points`, of which `throwing` must throw.
+SroaProg sroa_check(const std::string& name, const SroaCase& c,
+                    const std::vector<std::vector<double>>& points, int webs,
+                    int throwing = 0) {
+  const SroaProg before = sroa_program(c);
+  SroaProg after = before;
+  const int done = pass_sroa_small_vectors(after.m, after.fn);
+  expect_eq(name + ": vectors replaced", done, webs);
+  VerifyError err;
+  expect_true(name + ": verifies (" + err.message + ")",
+              verify_function(after.m, FuncId{after.fn}, IrStage::High, &err));
+  const RegionId body = after.m.functions[after.fn].body;
+  if (webs > 0)
+    expect_eq(name + ": no Insert left",
+              count_kind(after.m, body, OpKind::Insert), 0);
+  else
+    expect_eq(name + ": unchanged", (double)after.m.num_ops(),
+              (double)before.m.num_ops());
+  auto a = sroa_run(before, false);
+  auto b = sroa_run(after, false);
+  auto j = sroa_run(after, true);
+  if (jit_available()) expect_true(name + ": runs generated code", j->native);
+  int threw = 0;
+  for (size_t p = 0; p < points.size(); ++p) {
+    const std::string at = name + " point " + std::to_string(p);
+    const SroaOutcome want = sroa_eval(*a, points[p]);
+    const SroaOutcome got = sroa_eval(*b, points[p]);
+    threw += !want.error.empty();
+    sroa_compare(at, got, want, 1e-12);
+    sroa_compare(at + " (native)", sroa_eval(*j, points[p]), got, 0.0);
+    if (got.error.empty() && std::isfinite(got.lp))
+      check_fd(at, *b->r, points[p], 1e-5);
+  }
+  expect_eq(name + ": points that throw", threw, throwing);
+  return after;
+}
+
+std::vector<double> sroa_point(const SroaCase& c, double rate, double beta,
+                               double index = 0.0, double init_scale = 1.0) {
+  std::vector<double> x{rate, beta, index};
+  if (c.param_init)
+    for (int k = 0; k < c.K; ++k)
+      x.push_back(init_scale * (0.3 * (double)k - 0.4));
+  return x;
+}
+
+// K = 1, 2, 4 and 8: the reads, writes and categorical_logit of the trial
+// loop become scalar ops, and the final vector its Concat.
+void test_sroa_lengths() {
+  for (int K : {1, 2, 4, 8}) {
+    SroaCase c;
+    c.K = K;
+    c.choice.clear();
+    for (int t = 0; t < 11; ++t) c.choice.push_back(1 + (t * 5 + 3) % K);
+    c.reward.assign(c.choice.size(), 0.0);
+    for (size_t t = 0; t < c.reward.size(); ++t)
+      c.reward[t] = 0.75 * std::sin(1.3 * (double)t);
+    const std::string name = "sroa K=" + std::to_string(K);
+    const SroaProg after = sroa_check(
+        name, c, {sroa_point(c, 0.3, 1.7), sroa_point(c, 0.9, -2.5)}, 1);
+    const RegionId body = after.m.functions[after.fn].body;
+    // The kernel stays only in the cold branch.
+    expect_eq(name + ": one guarded kernel call",
+              count_kind(after.m, body, OpKind::CallKernel), 1);
+    if (K > 1)
+      expect_true(name + ": Select chains",
+                  count_kind(after.m, body, OpKind::Select) >= 2 * (K - 1));
+    expect_eq(name + ": inlined log_sum_exp",
+              count_kind(after.m, body, OpKind::Reduce), K == 1 ? 1 : 2);
+    // The dot product after the loop reads the elements put back together:
+    // one Concat more than when nothing uses the vector after the loop.
+    c.post_loop = false;
+    const SroaProg no_post = sroa_check(name + " no use after the loop", c,
+                                        {sroa_point(c, 0.3, 1.7)}, 1);
+    expect_eq(name + ": Concat after the loop",
+              count_kind(after.m, body, OpKind::Concat) -
+                  count_kind(no_post.m, no_post.m.functions[no_post.fn].body,
+                             OpKind::Concat),
+              1);
+    c.post_loop = true;
+    c.propto = true;
+    sroa_check(name + " propto", c, {sroa_point(c, 0.3, 1.7)}, 1);
+  }
+}
+
+// Reads and writes at an index that the pass cannot prove in range keep the
+// error of an index outside 1..K; an outcome outside 1..K and a logit that
+// is not finite raise categorical_logit_lpmf's own errors.
+void test_sroa_errors() {
+  {
+    SroaCase c;
+    c.param_index = true;
+    c.categorical = false;
+    c.lse = true;
+    sroa_check("sroa unproved index", c,
+               {sroa_point(c, 0.3, 1.7, 2.5), sroa_point(c, 0.3, 1.7, 0.25),
+                sroa_point(c, 0.3, 1.7, 3.9), sroa_point(c, 0.3, 1.7, 4.5),
+                sroa_point(c, 0.3, 1.7, -0.5), sroa_point(c, 0.3, 1.7, 40.0)},
+               1, 3);
+    c.categorical = true;
+    c.lse = false;
+    sroa_check("sroa unproved outcome", c,
+               {sroa_point(c, 0.3, 1.7, 1.5), sroa_point(c, 0.3, 1.7, 4.5),
+                sroa_point(c, 0.3, 1.7, -0.5)},
+               1, 2);
+  }
+  {
+    // Outcomes 0 and K + 1 in the data: the proof fails, so the index
+    // reads keep their checks, but the kernel rejects the outcome first.
+    SroaCase c;
+    c.choice = {2, 5, 1};
+    c.reward = {0.5, 1.0, -1.0};
+    sroa_check("sroa outcome above K", c, {sroa_point(c, 0.3, 1.7)}, 1, 1);
+    c.choice = {2, 0, 1};
+    sroa_check("sroa outcome 0", c, {sroa_point(c, 0.3, 1.7)}, 1, 1);
+  }
+  {
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    SroaCase c;
+    c.param_init = true;
+    std::vector<std::vector<double>> points{sroa_point(c, 0.3, 1.7)};
+    for (int k : {0, 2, 3})
+      for (double bad : {inf, -inf, nan}) {
+        std::vector<double> x = sroa_point(c, 0.3, 1.7);
+        x[(size_t)(3 + k)] = bad;
+        points.push_back(x);
+      }
+    points.push_back(sroa_point(c, 0.3, inf));
+    points.push_back(sroa_point(c, 0.3, nan));
+    // Both faults at once: the kernel checks the outcome first.
+    c.choice = {5, 1};
+    c.reward = {0.5, 1.0};
+    std::vector<double> both = sroa_point(c, 0.3, 1.7);
+    both[4] = inf;
+    sroa_check("sroa outcome and logit", c, {both}, 1, 1);
+    c.choice = SroaCase{}.choice;
+    c.reward = SroaCase{}.reward;
+    sroa_check("sroa nonfinite logits", c, points, 1, (int)points.size() - 1);
+  }
+}
+
+// A reader that the pass does not write out (log_sum_exp, sum or softmax
+// on every trial, a dot product after the loop) reads the Concat of the
+// elements; a dot product on every trial becomes scalar products; an
+// update in an If, whose other branch writes into the constant initial
+// values, gives the If one result per element; a trial loop inside an
+// outer loop, and a loop inside the trial that reads ev[k], read the
+// scalars.
+void test_sroa_shapes() {
+  SroaCase c;
+  c.lse = true;
+  sroa_check("sroa log_sum_exp", c, {sroa_point(c, 0.3, 1.7)}, 1);
+  for (int r = 0; r < 3; ++r) {
+    c = SroaCase{};
+    (r == 0 ? c.sum : r == 1 ? c.dot : c.softmax) = true;
+    sroa_check(r == 0   ? "sroa sum"
+               : r == 1 ? "sroa dot"
+                        : "sroa softmax",
+               c, {sroa_point(c, 0.3, 1.7), sroa_point(c, 0.8, -0.6)}, 1);
+  }
+  c = SroaCase{};
+  c.branches = true;
+  c.param_init = true;
+  sroa_check("sroa branches", c,
+             {sroa_point(c, 0.3, 1.7), sroa_point(c, 0.6, 0.4, 0.0, -2.0)}, 1);
+  c = SroaCase{};
+  c.outer = 3;
+  c.nested_read = true;
+  c.param_init = true;
+  sroa_check("sroa nested", c, {sroa_point(c, 0.3, 1.7)}, 1);
+}
+
+// A vector that escapes the forms that the pass writes out stays a vector:
+// one copied whole into another container, and two that trade places. So
+// does one that the pass would make slower: a vector whose elements a loop
+// sweeps (K - 1 Selects for each), and one that the trial loop reads and
+// writes only element by element (a Select chain for each access, where the
+// vector costs one), and one read and written only at constant indexes.
+// So does a vector longer than 8.
+void test_sroa_escapes() {
+  SroaCase c;
+  c.sweep_read = true;
+  sroa_check("sroa sweep", c, {sroa_point(c, 0.3, 1.7)}, 0);
+  c = SroaCase{};
+  c.categorical = false;
+  sroa_check("sroa single elements", c, {sroa_point(c, 0.3, 1.7)}, 0);
+  c = SroaCase{};
+  c.escape_history = true;
+  sroa_check("sroa escape into history", c, {sroa_point(c, 0.3, 1.7)}, 0);
+  c = SroaCase{};
+  c.escape_swap = true;
+  sroa_check("sroa escape by swap", c, {sroa_point(c, 0.3, 1.7)}, 0);
+  c = SroaCase{};
+  c.const_index = true;
+  sroa_check("sroa constant indexes", c, {sroa_point(c, 0.3, 1.7)}, 0);
+  c = SroaCase{};
+  c.K = 9;
+  c.choice = {1, 9, 4, 6};
+  c.reward = {0.5, -1.0, 2.0, 0.25};
+  sroa_check("sroa K=9", c, {sroa_point(c, 0.3, 1.7)}, 0);
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -10343,6 +10796,10 @@ int main() {
       {"cpp_jit_matvec", test_cpp_jit_matvec},
       {"cpp_jit_gemm_column", test_cpp_jit_gemm_column},
       {"for_shared_carried_init", test_for_shared_carried_init},
+      {"sroa_lengths", test_sroa_lengths},
+      {"sroa_errors", test_sroa_errors},
+      {"sroa_shapes", test_sroa_shapes},
+      {"sroa_escapes", test_sroa_escapes},
   };
   for (const auto& c : cases) {
     const int before = failures;

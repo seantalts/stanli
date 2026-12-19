@@ -2468,8 +2468,9 @@ void ReverseAd::mark_reads(OpId oi) {
 
 // Whether the Bwd may recompute op `oi` from its operands instead of saving
 // its result: a read of an immutable table (an Arg or Const outside every
-// loop) or exact integer index arithmetic. Neither can fail in the Bwd,
-// since the Fwd computed the same op from the same operands.
+// loop) or exact integer index arithmetic, a comparison of two integers
+// included (the tests of a Select chain over an index). Neither can fail in
+// the Bwd, since the Fwd computed the same op from the same operands.
 bool ReverseAd::remat_op(OpId oi) const {
   const Op op = m_.op(oi);
   if (op.n_out != 1 || op.n_regions != 0) return false;
@@ -2495,13 +2496,15 @@ bool ReverseAd::remat_op(OpId oi) const {
     case OpKind::Arg:
     case OpKind::CheckIndex:
       return true;
+    case OpKind::Cmp:
+      return m_.type(m_.in(op, 0)).elem == Elem::I32 &&
+             m_.type(m_.in(op, 1)).elem == Elem::I32;
     case OpKind::CallKernel:
       return op.sub == (uint16_t)KernelCall::Forward &&
              m_.sites[op.aux].rematerializable &&
              m_.sites[op.aux].backward == nullptr;
     case OpKind::Unary:
     case OpKind::Ternary:
-    case OpKind::Cmp:
     case OpKind::Select:
     case OpKind::Cast:
     case OpKind::Copy:

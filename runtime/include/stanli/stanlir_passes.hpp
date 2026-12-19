@@ -552,6 +552,16 @@ int pass_fuse_elementwise_into_loops(Module& m, uint32_t fn_idx,
                                      const PassOptions& opt = {},
                                      PassStats* stats = nullptr);
 
+// Scalar replacement of a short vector that a For loop carries
+// (stanlir_pass_sroa.cpp): a real vector of static length at most 8 whose
+// versions in the loop body are only read and updated element by element,
+// combined elementwise, branched on by If and read by
+// categorical_logit_lpmf, becomes one carried scalar per element. Dynamic
+// reads and writes become Select chains; a checked index stays checked.
+// Returns the number of carried vectors replaced.
+int pass_sroa_small_vectors(Module& m, uint32_t fn_idx,
+                            const PassOptions& opt = {});
+
 // Every enabled pass in order. Functions with the role Fwd, Bwd or Jvp
 // (already differentiated) are left alone.
 PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,

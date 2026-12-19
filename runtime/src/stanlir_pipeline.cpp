@@ -15,6 +15,8 @@
 //                    the passes that the inlined loops expose run again.
 //   4b. Small-Matrix matrix kernels of at most 6 x 6 become scalar ops
 //                    (stanlir_small_matrix.hpp).
+//   4c. SROA         a short vector that a loop carries becomes one carried
+//                    scalar per element (stanlir_pass_sroa.cpp).
 //   5. Loop cleanup  elementwise fusion and the hoists that need the fused
 //                    loops; then whole-container gathers become kernels.
 //                    A product of a sparse data matrix carries the matrix
@@ -70,6 +72,7 @@ class ModelPipeline {
     scalar_and_loop();
     const int n_inlined = stdlib_inline();
     small_matrix();
+    sroa();
     loop_cleanup(n_inlined);
     if (outline_parfor) pass_outline_parfor_loops(m_, fn_);
   }
@@ -203,6 +206,14 @@ class ModelPipeline {
   void small_matrix() {
     if (pass_inline_small_matrix(m_, fn_, opt_) > 0)
       stage("inline_small_matrix");
+  }
+
+  // 4c. SROA: a short vector that a trial loop carries becomes one carried
+  // scalar per element (stanlir_pass_sroa.cpp). After the fixed point and
+  // the GLM fusions, which match the categorical_logit calls that it
+  // inlines, and before the loop cleanup.
+  void sroa() {
+    if (pass_sroa_small_vectors(m_, fn_, opt_) > 0) stage("sroa_small_vectors");
   }
 
   // 5. Loop cleanup.
