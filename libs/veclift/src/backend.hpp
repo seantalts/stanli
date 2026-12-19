@@ -90,8 +90,9 @@ class Emitter {
   virtual size_t code_pos() const = 0;
   virtual size_t last_bind() const = 0;  // where the last label was bound
   virtual void emit_fail(const char* msg) = 0;
-  // Builds the constant that instruction v defines in register r of class
-  // cls, leaving the condition flags as they are.
+  // Builds the value that instruction v defines (remat_inst) in register r
+  // of class cls, with no other register, leaving the condition flags as
+  // they are.
   virtual void emit_imm(int r, uint32_t v, int cls) = 0;
   // Register copy: the whole register, except a 4-byte GP copy, which
   // zero-extends as a 4-byte load does.

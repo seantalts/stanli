@@ -148,11 +148,38 @@ class X64Emitter final : public Emitter {
   size_t last_bind() const override { return as_.last_bind; }
   void emit_fail(const char* msg) override { as_.fail(msg); }
   void emit_imm(int r, uint32_t v, int cls) override {
+    const Inst& in = I(v);
+    switch (remat_inst(*fn_, in, ri_)) {
+      case Remat::Alloca:
+        return as_.lea(r, mem(RSP, al_->alloca_off[v]));
+      case Remat::Splat: {
+        // A literal of W copies; xorpd for zero. Neither touches the flags.
+        const uint64_t bits = fn_->const_bits(in.a);
+        if (bits == 0) return as_.sse(P_66, M_0F, 0x57, r, r, r, nullptr);
+        return as_.movupd_load(r, as_.lit(as_.splat_literal(bits)), wide_);
+      }
+      case Remat::Add: {
+        // lea, not add: flags may be live here. An i32 takes the 64-bit
+        // sum, whose low half is the i32 sum.
+        int64_t k = 0;
+        imm_b(*fn_, in, ri_, &k);
+        // base in its register, else loaded or built in r (a folded
+        // address Add's base may be in a slot).
+        int base = r;
+        if (L(in.a).kind == Loc::Reg)
+          base = L(in.a).reg;
+        else
+          move(Loc::r(r), L(in.a), 0, vb(in.a));
+        return as_.lea(r, mem(base, (int32_t)k));
+      }
+      default:
+        break;
+    }
     const uint64_t bits = fn_->const_bits(v);
     if (cls)
       fconst(r, bits);
     else  // mov, not xor: flags may be live here
-      as_.mov_ri(r, I(v).type == Type::I32 ? (uint32_t)bits : bits);
+      as_.mov_ri(r, in.type == Type::I32 ? (uint32_t)bits : bits);
   }
   void emit_reg_move(int d, int s, int cls, int bytes) override {
     if (cls)
@@ -209,6 +236,52 @@ class X64Emitter final : public Emitter {
       as_.sse(P_66, M_0F, 0x57, d, d, d, nullptr);  // xorpd
     else
       as_.movsd_load(d, as_.lit(as_.splat_literal(bits)));
+  }
+  // An address operand that is built where it is used (Loc::Imm), as a
+  // register (or sp) plus a displacement: an Add of an immediate to a
+  // register (regalloc: that register holds its value all along) or an
+  // alloca, down the chain. Stops at anything else, which G() loads. The
+  // sum stays far inside int64_t: each step adds less than 2^31 in size.
+  struct Folded {
+    uint32_t v;    // the value left to load (kNone: reg is sp)
+    int64_t disp;  // added to it
+  };
+  Folded fold_addr(uint32_t v, bool allow_sp) const {
+    int64_t disp = 0;
+    for (int n = 0; n < 64 && L(v).kind == Loc::Imm; ++n) {
+      const Inst& in = I(v);
+      const Remat r = remat_inst(*fn_, in, ri_);
+      if (r == Remat::Add && in.type == Type::I64) {
+        int64_t k = 0;
+        imm_b(*fn_, in, ri_, &k);
+        disp += k;
+        v = in.a;
+      } else if (r == Remat::Alloca && allow_sp) {
+        return {kNone, disp + al_->alloca_off[v]};
+      } else {
+        break;
+      }
+    }
+    return {v, disp};
+  }
+  // The memory operand of Load/Store `in`: [base + disp] or [base + index
+  // << scale], with the Adds and allocas of fold_addr folded into base,
+  // index and displacement when the displacement still fits in 32 bits.
+  // The base may be sp (an alloca; sp is never an index); rbp and r13 as
+  // a base, and rsp and r12, have their own encodings (x64::Asm).
+  Mem address(const Inst& in) {
+    const bool idx = (in.aux2 & kMemIndexed) != 0;
+    const Folded b = fold_addr(in.a, true);
+    const Folded x = idx ? fold_addr(in.b, false) : Folded{kNone, 0};
+    const int64_t disp = (idx ? 0 : (int64_t)(int32_t)in.b) + b.disp +
+                         x.disp * ((int64_t)1 << in.aux);
+    if (disp >= INT32_MIN && disp <= INT32_MAX) {
+      const int base = b.v == kNone ? RSP : G(b.v, 0);
+      return idx ? mem_idx(base, G(x.v, 1), in.aux, (int32_t)disp)
+                 : mem(base, (int32_t)disp);
+    }
+    const int base = G(in.a, 0);
+    return idx ? mem_idx(base, G(in.b, 1), in.aux) : mem(base, (int32_t)in.b);
   }
   // Copies value v into GP register r.
   void gload(int r, uint32_t v) {
@@ -841,9 +914,7 @@ void X64Emitter::inst(uint32_t id) {
     case Op::Load:
     case Op::Store: {
       const bool load = in.op == Op::Load;
-      const int base = G(in.a, 0);
-      Mem m = (in.aux2 & kMemIndexed) ? mem_idx(base, G(in.b, 1), in.aux)
-                                      : mem(base, (int32_t)in.b);
+      const Mem m = address(in);
       const int cls = reg_class(t);
       const int r = load ? D(id, cls) : cls ? F(in.c, 2) : G(in.c, 2);
       switch (t) {

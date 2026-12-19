@@ -246,7 +246,7 @@ int main() {
   std::mt19937 rng(5183);
   std::uniform_real_distribution<double> draw(-0.4, 0.4);
   for (auto kind : {Kind::Plain, Kind::Spd, Kind::Tri})
-    for (int n : {0, 1, 2, 5, 10, 20, 55})
+    for (int n : {0, 1, 2, 5, 8, 9, 10, 20, 55})
       for (int k : {0, 1, 3, n})
         for (int repetition = 0; repetition < 2; ++repetition) {
           Mat a(n, n), b(n, k);
@@ -256,9 +256,20 @@ int main() {
           a.diagonal().array() += n + 1.0;
           both_sides(kind, a, b, repetition);
         }
+  // One extent on each side of the cutoff for bounded storage
+  // (kSmallSolve = 8).
+  for (auto kind : {Kind::Plain, Kind::Spd, Kind::Tri})
+    for (auto [n, k] : {std::pair{8, 9}, {9, 8}}) {
+      Mat a(n, n), b(n, k);
+      for (int i = 0; i < a.size(); ++i) a.data()[i] = draw(rng);
+      for (int i = 0; i < b.size(); ++i) b.data()[i] = draw(rng);
+      if (kind == Kind::Spd) a = (a * a.transpose()).eval();
+      a.diagonal().array() += n + 1.0;
+      both_sides(kind, a, b, 2);
+    }
 
   for (auto kind : {Kind::Plain, Kind::Spd, Kind::Tri})
-    for (int n : {1, 5, 10})
+    for (int n : {1, 5, 8, 9, 10})
       for (int fixture = 0; fixture < 10; ++fixture) {
         Mat a(n, n), b(n, 1);
         for (int j = 0; j < n; ++j)

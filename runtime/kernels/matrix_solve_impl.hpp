@@ -32,19 +32,23 @@ using MapM = Eigen::Map<MatD>;
 using CMapM = Eigen::Map<const MatD>;
 using CMapV = Eigen::Map<const VecD>;
 constexpr int kDyn = Eigen::Dynamic;
+// A solve whose divisor order n and dividend extent k are both at most
+// kSmallSolve runs on matrices of bounded storage (FMat<..., kSmallSolve>).
+// Eigen keeps such a matrix, and every temporary of its factorisations and
+// products, on the stack, where the dynamic types allocate on the heap; the
+// algorithms are the same. The hot small solves (state-space models, 2 x 2
+// covariances) take no heap allocation.
+constexpr int kSmallSolve = 8;
 template <int R, int C>
 constexpr int fmat_options =
     (R == 1 && C != 1) ? Eigen::RowMajor : Eigen::ColMajor;
-// A dynamic extent next to a fixed 2 gets a compile-time bound of 2: Eigen
-// then picks the same product algorithm as the all-dynamic type, without heap.
-template <int Self, int Other>
-constexpr int fmat_bound = (Self == kDyn && Other == 2) ? 2 : Self;
+// FMat<R, C, B>: a dynamic extent gets the compile-time bound B (none for
+// B == kDyn).
 template <int R, int C, int B = kDyn>
-using FMat = Eigen::Matrix<double, R, C, fmat_options<R, C>,
-                           (R == kDyn && B != kDyn) ? B : fmat_bound<R, C>,
-                           (C == kDyn && B != kDyn) ? B : fmat_bound<C, R>>;
-template <int R, int C>
-using FMap = Eigen::Map<FMat<R, C>>;
+using FMat = Eigen::Matrix<double, R, C, fmat_options<R, C>, R == kDyn ? B : R,
+                           C == kDyn ? B : C>;
+template <int R, int C, int B = kDyn>
+using FMap = Eigen::Map<FMat<R, C, B>>;
 template <int R, int C, int B = kDyn>
 using FCMap = Eigen::Map<const FMat<R, C, B>>;
 
@@ -143,15 +147,17 @@ void left_adjoint(const FMat<N, N, B>& a, const FMat<N, K, B>& x,
   }
 }
 
-template <SolveKind Kind, int N = kDyn, int K = kDyn>
-void right_adjoint(const FMat<N, N>& a, const FMat<K, N>& x,
-                   const FMat<K, N>& g, bool divisor_var, bool dividend_var,
-                   FMat<N, N>* adj_a, FMat<K, N>* adj_b) {
+template <SolveKind Kind, int B>
+void right_adjoint(const FMat<kDyn, kDyn, B>& a, const FMat<kDyn, kDyn, B>& x,
+                   const FMat<kDyn, kDyn, B>& g, bool divisor_var,
+                   bool dividend_var, FMat<kDyn, kDyn, B>* adj_a,
+                   FMat<kDyn, kDyn, B>* adj_b) {
+  using Mat = FMat<kDyn, kDyn, B>;
   constexpr Eigen::UpLoType kFlipped =
       Kind == SolveKind::TriLow ? Eigen::Upper : Eigen::Lower;
-  FMat<N, N> adj_a_t = FMat<N, N>::Zero(a.cols(), a.rows());
-  FMat<N, K> adj_b_t = FMat<N, K>::Zero(x.cols(), x.rows());
-  left_adjoint<Kind, kFlipped, N, K>(
+  Mat adj_a_t = Mat::Zero(a.cols(), a.rows());
+  Mat adj_b_t = Mat::Zero(x.cols(), x.rows());
+  left_adjoint<Kind, kFlipped, kDyn, kDyn, B>(
       a.transpose(), x.transpose(), g.transpose(), divisor_var, dividend_var,
       divisor_var ? &adj_a_t : nullptr, dividend_var ? &adj_b_t : nullptr);
   if (divisor_var) {
@@ -164,10 +170,124 @@ void right_adjoint(const FMat<N, N>& a, const FMat<K, N>& x,
   if (dividend_var) *adj_b += adj_b_t.transpose();
 }
 
-// The solve's value. An active plain left solve factors A with HouseholderQR,
-// as its backward does, keeps the factors in scratch for the backward
-// (left_solve_scratch) and solves with them; every other solve calls Stan
-// Math's double overload.
+// Whether a solve of divisor order n and dividend extent k takes the bounded
+// storage of kSmallSolve.
+inline bool small_solve(int64_t n, int64_t k) {
+  return n > 0 && k > 0 && n <= kSmallSolve && k <= kSmallSolve;
+}
+
+// The active plain left solve's forward: HouseholderQR of A, as its backward
+// does, with the factors kept in scratch for the backward
+// (left_solve_scratch). Sq and Vec are the matrix and vector types that it
+// works in.
+template <typename Sq, typename Vec>
+void qr_solve_fwd(KernelCtx& ctx, const CMapM& a, const CMapM& b) {
+  const int64_t n = a.rows();
+  const Eigen::HouseholderQR<Sq> factor(a);
+  if (ctx.scratch != nullptr) {
+    MapM(ctx.scratch, n, n) = factor.matrixQR();
+    Eigen::Map<VecD>(ctx.scratch + n * n, n) = factor.hCoeffs();
+  }
+  // A vector dividend solves as a vector, as in Stan Math's var overload:
+  // Eigen's triangular solve of a vector skips a zero entry, so A = [0],
+  // b = [0] gives 0, where a one-column matrix gives NaN.
+  // On bounded storage the dividend is copied to Sq first. Eigen's solve
+  // copies its right-hand side to the side's plain type and sizes the
+  // Householder workspace from it, and the plain type of a map is dynamic.
+  if (ctx.variant & 2u)
+    Eigen::Map<VecD>(ctx.out.data, n) = factor.solve(Vec(b));
+  else if constexpr (Sq::MaxRowsAtCompileTime != kDyn)
+    MapM(ctx.out.data, n, b.cols()) = factor.solve(Sq(b));
+  else
+    MapM(ctx.out.data, n, b.cols()) = factor.solve(b);
+}
+
+// The right-hand side of the factor's solve, as the type Plain: B for A \ B,
+// B' for B / A.
+template <bool Left, typename Plain>
+Plain solve_rhs(const CMapM& b) {
+  if constexpr (Left) {
+    return Plain(b);
+  } else {
+    return Plain(b.transpose());
+  }
+}
+
+// The double overload of Stan Math that solve_at calls, for a small solve:
+// its checks, in its order and with its messages, then its factorisation
+// and solve, on bounded storage. The dividend takes the type that the
+// overload gives it: a vector stays a vector in the SPD solves and the plain
+// left solve, and is a one-column matrix in the others (Eigen's triangular
+// solve of a vector skips a zero entry, where a matrix's divides it).
+template <bool Left, SolveKind Kind>
+void small_solve_fwd(KernelCtx& ctx, const CMapM& a, const CMapM& b) {
+  using Sq = FMat<kDyn, kDyn, kSmallSolve>;
+  using Vec = FMat<kDyn, 1, kSmallSolve>;
+  const int64_t n = a.rows();
+  const bool vector = ctx.variant & 2u;
+  // y solves the factor for solve_rhs: the output for A \ B, its transpose
+  // for B / A.
+  const auto store = [&](const auto& y) {
+    if constexpr (Left) {
+      MapM(ctx.out.data, n, y.cols()) = y;
+    } else {
+      MapM(ctx.out.data, y.cols(), n) = y.transpose();
+    }
+  };
+  if constexpr (Kind == SolveKind::Spd) {
+    constexpr const char* fn = Left ? "mdivide_left_spd" : "mdivide_right_spd";
+    if constexpr (Left) {
+      stan::math::check_multiplicable(fn, "A", a, "b", b);
+    } else {
+      stan::math::check_multiplicable(fn, "b", b, "A", a);
+    }
+    stan::math::check_symmetric(fn, "A", a);
+    stan::math::check_not_nan(fn, "A", a);
+    const Eigen::LLT<Sq> llt(a);
+    // mdivide_right_spd factors in mdivide_left_spd, whose name the message
+    // carries.
+    stan::math::check_pos_definite("mdivide_left_spd", "A", llt);
+    if (vector)
+      store(Vec(llt.solve(solve_rhs<Left, Vec>(b))));
+    else
+      store(Sq(llt.solve(solve_rhs<Left, Sq>(b))));
+  } else if constexpr (Kind == SolveKind::TriLow) {
+    constexpr const char* fn =
+        Left ? "mdivide_left_tri_low" : "mdivide_right_tri";
+    stan::math::check_square(fn, "A", a);
+    if constexpr (Left) {
+      stan::math::check_multiplicable(fn, "A", a, "b", b);
+    } else {
+      stan::math::check_multiplicable(fn, "b", b, "A", a);
+    }
+    const Sq lower(a);
+    Sq y = solve_rhs<Left, Sq>(b);
+    if constexpr (Left) {
+      lower.template triangularView<Eigen::Lower>().solveInPlace(y);
+    } else {
+      lower.template triangularView<Eigen::Lower>().transpose().solveInPlace(y);
+    }
+    store(y);
+  } else {
+    constexpr const char* fn = Left ? "mdivide_left" : "mdivide_right";
+    stan::math::check_square(fn, "A", a);
+    if constexpr (Left) {
+      stan::math::check_multiplicable(fn, "A", a, "b", b);
+      const auto lu = Sq(a).lu();
+      if (vector)
+        store(Vec(lu.solve(Vec(b))));
+      else
+        store(Sq(lu.solve(Sq(b))));
+    } else {
+      stan::math::check_multiplicable(fn, "b", b, "A", a);
+      store(Sq(Sq(a).transpose().lu().solve(solve_rhs<false, Sq>(b))));
+    }
+  }
+}
+
+// The solve's value. An active plain left solve runs qr_solve_fwd; every
+// other solve runs Stan Math's double overload, or small_solve_fwd, its
+// arithmetic on bounded storage.
 template <bool Left, SolveKind Kind = SolveKind::Plain>
 void solve_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0], k = ctx.idata[1];
@@ -175,26 +295,22 @@ void solve_fwd(KernelCtx& ctx) {
   const int64_t br = Left ? n : k, bc = Left ? k : n;
   const CMapM a(ctx.in[ai].data, n, n);
   const CMapM b(ctx.in[bi].data, br, bc);
-  MapM out(ctx.out.data, br, bc);
+  const bool small = small_solve(n, k);
   if constexpr (Left && Kind == SolveKind::Plain) {
     if ((ctx.variant & 1u) && !values_only(ctx) && n > 0) {
       stan::math::check_square("mdivide_left", "A", a);
       stan::math::check_multiplicable("mdivide_left", "A", a, "B", b);
-      const Eigen::HouseholderQR<MatD> factor(a);
-      if (ctx.scratch != nullptr) {
-        MapM(ctx.scratch, n, n) = factor.matrixQR();
-        Eigen::Map<VecD>(ctx.scratch + n * n, n) = factor.hCoeffs();
-      }
-      // A vector dividend solves as a vector, as in Stan Math's var
-      // overload: Eigen's triangular solve of a vector skips a zero entry,
-      // so A = [0], b = [0] gives 0, where a one-column matrix gives NaN.
-      if (ctx.variant & 2u)
-        Eigen::Map<VecD>(ctx.out.data, n) =
-            factor.solve(VecD(CMapV(ctx.in[bi].data, n)));
+      if (small)
+        qr_solve_fwd<FMat<kDyn, kDyn, kSmallSolve>, FMat<kDyn, 1, kSmallSolve>>(
+            ctx, a, b);
       else
-        out = factor.solve(b);
+        qr_solve_fwd<MatD, VecD>(ctx, a, b);
       return;
     }
+  }
+  if (small) {
+    small_solve_fwd<Left, Kind>(ctx, a, b);
+    return;
   }
   // A vector dividend (variant bit 1) keeps its Eigen vector type, whose
   // solve rounds differently from a one-column matrix's.
@@ -210,11 +326,12 @@ void solve_fwd(KernelCtx& ctx) {
         solve_at<Left, Kind>(MatD(a), Eigen::RowVectorXd(b))));
 }
 
-template <bool Left, SolveKind Kind, int N, int K>
+// The backward, in matrices of bound B (kDyn for none).
+template <bool Left, SolveKind Kind, int B>
 void solve_bwd_t(KernelCtx& ctx) {
+  using Mat = FMat<kDyn, kDyn, B>;
   const int64_t n = ctx.idata[0], k = ctx.idata[1];
   const int ai = Left ? 0 : 1, bi = Left ? 1 : 0;
-  constexpr int BR = Left ? N : K, BC = Left ? K : N;
   const int64_t br = Left ? n : k, bc = Left ? k : n;
   bool divisor_var = true, dividend_var = true;
   switch ((ctx.variant >> 2u) & 3u) {
@@ -232,54 +349,49 @@ void solve_bwd_t(KernelCtx& ctx) {
   if (!divisor_var && !dividend_var) return;
   const double* qr_scratch =
       (ctx.variant & 1u) && n > 0 ? ctx.scratch : nullptr;
-  if constexpr (Left && Kind == SolveKind::Plain && K == kDyn) {
+  const Mat a = CMapM(ctx.in[ai].data, n, n);
+  if constexpr (Left && Kind == SolveKind::Plain) {
     if (ctx.variant & 2u) {
       // mdivide_left's pullback solves a dynamic vector here. Eigen's
       // dynamic vector triangular solve leaves a zero right-hand side zero,
       // where the matrix and fixed-size solves divide it by a zero pivot.
-      using Sq = FMat<kDyn, kDyn, N>;
-      using Vec = FMat<kDyn, 1, N>;
-      const Sq a = FCMap<kDyn, kDyn, N>(ctx.in[ai].data, n, n);
-      const Vec x = divisor_var ? Vec(FCMap<kDyn, 1, N>(ctx.out.data, n, 1))
-                                : Vec::Zero(n);
-      const Vec g = FCMap<kDyn, 1, N>(ctx.out_adj_vec.data, n, 1);
-      Sq adj_a = Sq::Zero(n, n);
+      using Vec = FMat<kDyn, 1, B>;
+      const Vec x = divisor_var ? Vec(CMapV(ctx.out.data, n)) : Vec::Zero(n);
+      const Vec g = CMapV(ctx.out_adj_vec.data, n);
+      Mat adj_a = Mat::Zero(n, n);
       Vec adj_b = Vec::Zero(n);
-      left_adjoint<Kind, Eigen::Lower, kDyn, 1, N>(
+      left_adjoint<Kind, Eigen::Lower, kDyn, 1, B>(
           a, x, g, divisor_var, dividend_var, divisor_var ? &adj_a : nullptr,
           dividend_var ? &adj_b : nullptr, qr_scratch);
-      if (divisor_var && ctx.in_adj[ai].data)
-        FMap<N, N>(ctx.in_adj[ai].data, n, n) += adj_a;
-      if (dividend_var && ctx.in_adj[bi].data)
-        FMap<BR, BC>(ctx.in_adj[bi].data, br, bc) += adj_b;
+      if (divisor_var) MapM(ctx.in_adj[ai].data, n, n) += adj_a;
+      if (dividend_var) Eigen::Map<VecD>(ctx.in_adj[bi].data, n) += adj_b;
       return;
     }
   }
-  const FMat<N, N> a = FCMap<N, N>(ctx.in[ai].data, n, n);
-  const FMat<BR, BC> x = divisor_var
-                             ? FMat<BR, BC>(FCMap<BR, BC>(ctx.out.data, br, bc))
-                             : FMat<BR, BC>::Zero(br, bc);
-  const FMat<BR, BC> g = FCMap<BR, BC>(ctx.out_adj_vec.data, br, bc);
-  FMat<N, N> adj_a = FMat<N, N>::Zero(n, n);
-  FMat<BR, BC> adj_b = FMat<BR, BC>::Zero(br, bc);
+  const Mat x =
+      divisor_var ? Mat(CMapM(ctx.out.data, br, bc)) : Mat(Mat::Zero(br, bc));
+  const Mat g = CMapM(ctx.out_adj_vec.data, br, bc);
+  Mat adj_a = Mat::Zero(n, n);
+  Mat adj_b = Mat::Zero(br, bc);
   if constexpr (Left) {
-    left_adjoint<Kind, Eigen::Lower, N, K>(
+    left_adjoint<Kind, Eigen::Lower, kDyn, kDyn, B>(
         a, x, g, divisor_var, dividend_var, divisor_var ? &adj_a : nullptr,
         dividend_var ? &adj_b : nullptr, qr_scratch);
   } else {
-    right_adjoint<Kind, N, K>(a, x, g, divisor_var, dividend_var,
-                              divisor_var ? &adj_a : nullptr,
-                              dividend_var ? &adj_b : nullptr);
+    right_adjoint<Kind, B>(a, x, g, divisor_var, dividend_var,
+                           divisor_var ? &adj_a : nullptr,
+                           dividend_var ? &adj_b : nullptr);
   }
-  if (divisor_var && ctx.in_adj[ai].data)
-    FMap<N, N>(ctx.in_adj[ai].data, n, n) += adj_a;
-  if (dividend_var && ctx.in_adj[bi].data)
-    FMap<BR, BC>(ctx.in_adj[bi].data, br, bc) += adj_b;
+  if (divisor_var) MapM(ctx.in_adj[ai].data, n, n) += adj_a;
+  if (dividend_var) MapM(ctx.in_adj[bi].data, br, bc) += adj_b;
 }
 
 template <bool Left, SolveKind Kind = SolveKind::Plain>
 void solve_bwd(KernelCtx& ctx) {
-  solve_bwd_t<Left, Kind, kDyn, kDyn>(ctx);
+  if (small_solve(ctx.idata[0], ctx.idata[1]))
+    solve_bwd_t<Left, Kind, kSmallSolve>(ctx);
+  else
+    solve_bwd_t<Left, Kind, kDyn>(ctx);
 }
 
 template <bool Left>

@@ -36,6 +36,22 @@ enum Cond : uint32_t {
 inline Cond invert(Cond c) { return (Cond)((uint32_t)c ^ 1u); }
 constexpr int ZR = 31, SP = 31;
 
+// Whether fmov's 8-bit immediate (sign, 3 exponent bits, 4 mantissa bits:
+// +-(16 + m) / 16 * 2^e for e in [-3, 4]) gives the f64 with these bits;
+// *imm8 gets it.
+inline bool fp_imm8(uint64_t bits, uint32_t* imm8) {
+  for (uint32_t i = 0; i < 256; ++i) {
+    const uint64_t sign = i >> 7, b = (i >> 6) & 1u, cd = (i >> 4) & 3u,
+                   mant = i & 15u;
+    const uint64_t exp = (b ^ 1u) << 10 | (b ? 0xFFu : 0u) << 2 | cd;
+    if ((sign << 63 | exp << 52 | mant << 48) == bits) {
+      *imm8 = i;
+      return true;
+    }
+  }
+  return false;
+}
+
 class Asm {
  public:
   std::vector<uint32_t> w;
@@ -402,7 +418,12 @@ class Asm {
   }
   void dup_x(int d, int n) { f1(0x4E080C00u, d, n); }      // vd.2d = xn
   void dup_elem0(int d, int n) { f1(0x4E080400u, d, n); }  // vd.2d = vn.d[0]
-  void ins_x(int d, int lane, int n) {                     // vd.d[lane] = xn
+  void movi_2d_zero(int d) { put(0x6F00E400u | (uint32_t)d); }  // vd.2d = 0
+  // vd.2d = the f64 of fmov's 8-bit immediate in each lane (fp_imm8).
+  void fmov_2d(int d, uint32_t imm8) {
+    put(0x6F00F400u | (imm8 >> 5 & 7u) << 16 | (imm8 & 31u) << 5 | (uint32_t)d);
+  }
+  void ins_x(int d, int lane, int n) {  // vd.d[lane] = xn
     f1(lane ? 0x4E181C00u : 0x4E081C00u, d, n);
   }
   void ins_elem(int d, int lane, int n,

@@ -7,6 +7,8 @@
 #include <map>
 #include <queue>
 
+#include "a64_enc.hpp"
+
 namespace veclift {
 
 // Frames stay far below 2^31 bytes, so that the emitters' sums of frame,
@@ -46,6 +48,38 @@ bool imm_b(const Function& fn, const Inst& in, const RegInfo& ri, int64_t* v) {
     ok = x >= INT32_MIN && x <= INT32_MAX;
   if (ok && v) *v = x;
   return ok;
+}
+
+bool addr_fold(const Function& fn, const Inst& in, const RegInfo& ri) {
+  return !ri.a64 && in.op == Op::Add && in.type == Type::I64 &&
+         in.a < fn.insts.size() && fn.insts[in.a].op != Op::Add &&
+         imm_b(fn, in, ri);
+}
+
+Remat remat_inst(const Function& fn, const Inst& in, const RegInfo& ri) {
+  switch (in.op) {
+    case Op::ConstI32:
+    case Op::ConstI64:
+    case Op::ConstF64:
+      return Remat::Const;
+    case Op::Alloca:
+      return Remat::Alloca;
+    case Op::Vsplat: {
+      // x86-64 loads any splat from a literal. AArch64 builds only the
+      // constants that one instruction gives (movi, fmov): two (the scalar,
+      // then dup) would cost more than a reload from the slot.
+      if (in.a >= fn.insts.size() || !fn.is_const(in.a)) return Remat::None;
+      const uint64_t bits = fn.const_bits(in.a);
+      uint32_t imm8;
+      return !ri.a64 || bits == 0 || a64::fp_imm8(bits, &imm8) ? Remat::Splat
+                                                               : Remat::None;
+    }
+    case Op::Add:
+      return is_int_scalar(in.type) && imm_b(fn, in, ri) ? Remat::Add
+                                                         : Remat::None;
+    default:
+      return Remat::None;
+  }
 }
 
 bool can_fuse_cmp(const Function& fn, const Inst& user, uint32_t cmp,
@@ -320,13 +354,34 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
           out.fused[is[i - 1]] = 1;
     }
   }
+  // Address Adds that x86-64 folds into every access that uses them
+  // (addr_fold). Such an Add gets no interval and no code: each access
+  // reads its base instead.
+  std::vector<uint8_t> afold(nv, 0);
+  if (!ri.a64) {
+    for (uint32_t b : order)
+      for (uint32_t id : fn.blocks[b].insts)
+        if (addr_fold(fn, fn.insts[id], ri)) afold[id] = 1;
+    for (uint32_t b : order)
+      for (uint32_t id : fn.blocks[b].insts) {
+        const Inst& in = fn.insts[id];
+        const bool mem = in.op == Op::Load || in.op == Op::Store;
+        for_each_operand(fn, in, [&](uint32_t u) {
+          if (!mem || (in.op == Op::Store && u == in.c)) afold[u] = 0;
+        });
+      }
+  }
   // Calls f(u, late) for each register operand u of instruction id, with
   // late = 2 when the next instruction (2 positions on) reads it for a
-  // fused Cmp id. A fused Cmp operand is never read from a register.
+  // fused Cmp id. A fused Cmp operand is never read from a register; for a
+  // folded address Add, its base is read.
   auto reads = [&](uint32_t id, auto&& f) {
     const int32_t late = out.fused[id] ? 2 : 0;
     for_each_reg_operand(fn, fn.insts[id], ri, [&](uint32_t u) {
-      if (!out.fused[u]) f(u, late);
+      if (afold[u])
+        f(fn.insts[u].a, late);
+      else if (!out.fused[u])
+        f(u, late);
     });
   };
 
@@ -368,7 +423,8 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     }
     for (uint32_t id : bd.insts) {
       const Inst& in = fn.insts[id];
-      if (in.type != Type::Void && in.op != Op::Store && !out.fused[id]) {
+      if (in.type != Type::Void && in.op != Op::Store && !out.fused[id] &&
+          !afold[id]) {
         start[id] = end[id] = ipos[id];
         weight[id] += f;
       }
@@ -538,9 +594,35 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   auto spill_weight = [&](uint32_t v) {
     return weight[v] / (double)(end[v] - start[v] + 2);
   };
-  // Constants, which a move builds in its destination register alone (an
-  // f64 from an immediate or a pc-relative literal pool).
-  auto remat = [&](uint32_t v) { return fn.is_const(v); };
+  // Values that a move builds in its destination register alone, from
+  // nothing but registers that hold their values all along (remat_inst):
+  // constants (an f64 from an immediate or a pc-relative literal pool),
+  // allocas (sp plus an offset), splats of a constant, and Add(base, k)
+  // for an immediate k. An Add qualifies only while base outlives it, so
+  // that base's location is valid at each of its uses; base must also end
+  // in a register, or be built again itself (checked after the scan).
+  // Branch and call arguments are moved in parallel with other values,
+  // and such a move could overwrite base before the Add reads it: an Add
+  // used there keeps a stack slot.
+  std::vector<uint8_t> arg_use(nv, 0);
+  for (uint32_t b : order)
+    for (uint32_t id : fn.blocks[b].insts) {
+      const Inst& in = fn.insts[id];
+      if (in.op == Op::Call || in.op == Op::Br || in.op == Op::BrCond)
+        for_each_operand(fn, in, [&](uint32_t u) { arg_use[u] = 1; });
+    }
+  auto remat = [&](uint32_t v) {
+    const Inst& in = fn.insts[v];
+    switch (remat_inst(fn, in, ri)) {
+      case Remat::None:
+        return false;
+      case Remat::Add:
+        return !arg_use[v] && start[in.a] >= 0 && start[in.a] <= start[v] &&
+               end[in.a] > end[v];
+      default:
+        return true;
+    }
+  };
 
   // How many callee-saved registers each class can allocate.
   int callee_count[2] = {0, 0};
@@ -693,6 +775,12 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     const std::vector<uint8_t> pick = pick_intervals(cs, ce, cw, k);
     for (size_t j = 0; j < cand.size(); ++j) keep[cand[j]] = pick[j];
   }
+  // A value that is built again where it is used costs little to spill,
+  // where another value costs a store and a load at each use: when the
+  // scan must spill, such a value goes with the values outside the kept
+  // set. (Constants keep their place; they usually die soon.)
+  for (uint32_t v : ivs)
+    if (remat(v) && !fn.is_const(v)) keep[v] = 0;
   // A value that holds a reservation but is not kept gives it up: the
   // kept values save more, and its reservation would keep them off the
   // register before it starts.
@@ -855,7 +943,14 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   }
 
   for (uint32_t v = 0; v < nv; ++v)
+    if (afold[v]) out.loc[v] = Loc::imm(v);
+  // In start order, so that an Add's base has its location first.
+  for (uint32_t v : ivs)
     if (spilled[v] && remat(v)) {
+      const Inst& in = fn.insts[v];
+      if (in.op == Op::Add && out.loc[in.a].kind != Loc::Reg &&
+          out.loc[in.a].kind != Loc::Imm)
+        continue;  // base is in a slot: v keeps one too
       spilled[v] = 0;
       out.loc[v] = Loc::imm(v);
     }

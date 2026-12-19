@@ -18,6 +18,8 @@
 #include <functional>
 
 #include "../src/regalloc.hpp"
+#include "../src/a64_enc.hpp"
+#include "../src/x64_enc.hpp"
 #include "fuzz_gen.hpp"
 #include "wasm_node.hpp"
 
@@ -1320,6 +1322,466 @@ void test_select_on_any_compare() {
 
 // Integer operands that the emitters encode as immediates, at the edges
 // of each form's range, next to values just past them.
+// --- values built again at their uses (Loc::Imm) ----------------------------
+
+// n i64 values live at once, then their sum: more than there are general
+// registers on any target.
+void gp_burst(Builder& b, int n, int o) {
+  std::vector<Value> t;
+  for (int j = 0; j < n; ++j) t.push_back(ld(b, Type::I64, 1 + j));
+  Value s = t[0];
+  for (int j = 1; j < n; ++j) s = b.add(s, t[(size_t)j]);
+  st(b, s, o);
+}
+// The same for vectors (F64V).
+void vec_burst(Builder& b, int n, int o) {
+  std::vector<Value> t;
+  for (int j = 0; j < n; ++j) t.push_back(ld(b, Type::F64V, j));
+  Value s = t[0];
+  for (int j = 1; j < n; ++j) s = b.add(s, t[(size_t)j]);
+  st(b, s, o);
+}
+
+const Target kRematTargets[] = {
+    Target::x64_sse2(Abi::SysV), Target::x64_avx2(Abi::Win64),
+    Target::a64_neon(Abi::AAPCS64), Target::a64_neon(Abi::Apple64)};
+
+// Allocates fn for t (no optimizer, as compile() with optimize off).
+bool alloc_for(const Function& fn, const Target& t, Allocation& a) {
+  std::string err;
+  const bool ok = allocate(fn, reg_info(t), 0, a, &err);
+  expect(ok, std::string("allocate on ") + t.name() + ": " + err);
+  return ok;
+}
+
+// Under register pressure an alloca, a splat of a constant and Add(base,
+// k) are built again at each use instead of taking stack slots, when base
+// outlives the Add. Where base dies with the Add or before it, or the Add
+// is passed to a block or a call, the Add keeps a slot: base's register
+// may hold something else by then, or a parallel move may overwrite it.
+void test_remat() {
+  for (int W : {2, 4}) {
+    Value slot, live, splat, zsplat, isplat, dead, same_end, to_block, to_call;
+    // Big allocas first: `slot` then sits past add's 12-bit immediate on
+    // a64, and is built with a move and an add of sp.
+    auto body = [&](Builder& b, bool ms) {
+      const Value base = b.arg(0);
+      const Value big = b.alloca_(70000, 16);
+      slot = b.alloca_(24, 8);
+      b.store(ld(b, Type::F64, 2), slot, 0);
+      b.store(ld(b, Type::F64, 3), slot, 16);
+      b.store(ld(b, Type::F64, 4), big, 69992);
+      live = b.add(base, b.ci64(8 * 5));
+      splat = b.splat(b.cf64(2.5));
+      zsplat = b.splat(b.cf64(0.0));             // xorpd; fmov from xzr
+      isplat = b.splat(b.ci64(-0x123456789LL));  // i64 lanes
+      const Value t = ld(b, Type::I64, 3), t2 = ld(b, Type::I64, 4);
+      dead = b.add(t, b.ci64(100));      // t dies here
+      same_end = b.add(t2, b.ci64(-7));  // t2 dies with it
+      to_block = b.add(base, b.ci64(16));
+      to_call = b.add(base, b.ci64(24));
+      gp_burst(b, 40, 0);
+      vec_burst(b, 40, 1);
+      st(b, b.load(Type::F64, slot, 0), 2);
+      st(b, b.load(Type::F64, slot, 16), 3);
+      st(b, b.load(Type::F64, big, 69992), 4);
+      st(b, b.load(Type::F64, live, 0), 5);
+      st(b, b.mul(ld(b, Type::F64V, 9), splat), 6);
+      st(b, b.sub(zsplat, ld(b, Type::F64V, 10)), 12);
+      st(b, b.add(ld(b, Type::I64V, 11), isplat), 13);
+      st(b, dead, 7);
+      st(b, b.add(same_end, t2), 8);
+      const Block next = b.block({Type::I64});
+      b.br(next, {to_block});
+      b.set_block(next);
+      st(b, b.load(Type::F64, b.param(next, 0), 0), 9);
+      // h_ll(a, 0) is 3a: pointers differ from run to run, so only the
+      // difference of two results is stored.
+      st(b,
+         b.sub(call_h(b, ms, 1, {to_call, b.ci64(0)}),
+               call_h(b, ms, 1, {base, b.ci64(0)})),
+         10);
+      st(b, b.load(Type::F64, base, 8 * 7), 11);  // base lives to here
+      b.ret();
+    };
+    check_ms("remat under pressure W=" + std::to_string(W), body, Type::Void,
+             W);
+    for (const Target& t : kRematTargets) {
+      if (t.f64_lanes() != W) continue;
+      Function fn;
+      build_fn(fn, body, Sig{Type::Void, {Type::I64, Type::I64}}, W, false);
+      Allocation a;
+      if (!alloc_for(fn, t, a)) continue;
+      auto kind = [&](Value v) { return a.loc[v.id].kind; };
+      const std::string on = std::string(" on ") + t.name();
+      expect(kind(slot) == Loc::Imm, "alloca built at its uses" + on);
+      // AArch64 builds only the splats that one instruction gives.
+      expect(kind(splat) == Loc::Imm && kind(zsplat) == Loc::Imm &&
+                 (kind(isplat) == Loc::Imm) == (t.isa == Isa::X64),
+             "splats of f64, zero and i64 constants built" + on);
+      expect(kind(live) == Loc::Imm, "add of a live base built" + on);
+      expect(kind(dead) != Loc::Imm, "add of a dead base not built" + on);
+      expect(kind(same_end) != Loc::Imm,
+             "add whose base dies with it not built" + on);
+      expect(kind(to_block) != Loc::Imm, "branch argument not built" + on);
+      expect(kind(to_call) != Loc::Imm, "call argument not built" + on);
+      // Code for every target, even where this host cannot run it.
+      for (bool opt : {false, true}) {
+        Code code;
+        std::string err;
+        CompileOptions co;
+        co.optimize = opt;
+        expect(compile(fn, t, code, &err, co),
+               "compile remat" + on + (opt ? " opt: " : ": ") + err);
+        if (t.isa != Isa::A64 || opt) continue;
+        // add xd, sp, xd (uxtx): an alloca beyond the immediate built in its
+        // destination register alone.
+        bool own = false;
+        for (size_t i = 0; i + 4 <= code.bytes.size(); i += 4) {
+          uint32_t w;
+          std::memcpy(&w, &code.bytes[i], 4);
+          own |= (w & 0xFFE0FFE0u) == 0x8B2063E0u && (w & 31) == (w >> 16 & 31);
+        }
+        expect(own, "a64 alloca beyond the immediate in one register" + on);
+      }
+    }
+  }
+
+  // After a call, codegen reloads a value saved around it, unless no
+  // instruction reads the value before the next call. A use of an Add that
+  // is built again (or folded into an address) reads that Add's base, so
+  // it counts as a read of base. Here 12 values that cross more calls take
+  // the callee-saved registers, so base lives in a register that the calls
+  // do not preserve, saved once where it is defined; in the loop, the only
+  // read of base between the two calls is through p.
+  Value base, p;
+  auto after_call = [&](Builder& b, bool ms) {
+    const Value in = b.arg(0);
+    std::vector<Value> hot;
+    for (int i = 0; i < 12; ++i) hot.push_back(ld(b, Type::I64, 30 + i));
+    auto loop = [&](int which) {
+      Block head = b.block({Type::I64, Type::I64}), body = b.block(),
+            done = b.block({Type::I64});
+      b.br(head, {b.ci64(0), b.ci64(which)});
+      b.set_block(head);
+      const Value n = b.param(head, 0), acc = b.param(head, 1);
+      b.br_cond(b.cmp(Cond::Lt, n, b.ci64(4)), body, {}, done, {acc});
+      b.set_block(body);
+      Value a = acc;
+      if (which == 0) {
+        a = b.bxor(a, call_h(b, ms, 1, {n, b.ci64(5)}));
+      } else {
+        // h_clobber overwrites every register that a call may change.
+        const Value c1 = call_h(b, ms, 7, {b.i64_to_f64(n)});
+        const Value x = b.load(Type::I64, p, 0);  // reads base
+        const Value c2 = call_h(b, ms, 1, {x, b.f64_to_i64(c1)});
+        a = b.bxor(b.bxor(a, c2), b.load(Type::I64, base, 8 * 65));
+        a = b.add(a, b.load(Type::I64, base, 8 * 66));
+        for (int r = 0; r < 3; ++r)
+          for (const Value h : hot) a = b.bxor(b.add(a, h), h);
+      }
+      b.br(head, {b.add(n, b.ci64(1)), a});
+      b.set_block(done);
+      return b.param(done, 0);
+    };
+    st(b, loop(0), 0);
+    // base = in + 0, with the 0 loaded: not an Add of an immediate.
+    base = b.add(in, ld(b, Type::I64, 0));
+    p = b.add(base, b.ci64(8 * 64));
+    st(b, loop(1), 1);
+    for (int i = 0; i < 12; ++i) st(b, hot[(size_t)i], 2 + i);
+    st(b, b.load(Type::I64, base, 8 * 67), 20);  // base outlives p
+    b.ret();
+  };
+  check_ms("remat add after a call", after_call);
+  // The case needs base in a register that the calls do not preserve,
+  // which the plain allocation does not give here (base wins a callee-saved
+  // one): try allocation stress seeds until one reaches it, then run that
+  // code against the interpreter.
+  for (const Target& t : runnable_targets(2)) {
+    const bool ms = t.abi == Abi::Win64 && Target::host_abi() != Abi::Win64;
+    const Sig sig{Type::Void, {Type::I64, Type::I64}};
+    Function ref_fn, fn;
+    build_fn(ref_fn, after_call, sig, 2, false);
+    build_fn(fn, after_call, sig, 2, ms);
+    Function closed = fn;  // as compile() allocates it
+    close_loops(closed);
+    uint64_t seed = 0;
+    for (uint64_t s = 1; s < 4000 && !seed; ++s) {
+      Allocation a;
+      std::string err;
+      if (allocate(closed, reg_info(t), 0, a, &err, s) &&
+          a.loc[p.id].kind == Loc::Imm && a.loc[base.id].kind == Loc::Reg &&
+          a.save_slot[base.id] >= 0 && a.save_at_def[base.id])
+        seed = s;
+    }
+    const std::string on = std::string(" on ") + t.name();
+    expect(seed != 0, "a stress seed saves base once around the calls" + on);
+    if (!seed) continue;
+    CompileOptions co;
+    co.optimize = false;
+    co.regalloc_stress = seed;
+    Code code;
+    std::string err;
+    if (!compile(fn, t, code, &err, co)) {
+      expect(false, "compile remat add after a call" + on + ": " + err);
+      continue;
+    }
+    const Buffers bu = make_buffers();
+    std::vector<uint64_t> in = bu.in, want = bu.out, in2 = bu.in, got = bu.out;
+    const uint64_t args[2] = {(uint64_t)(uintptr_t)in.data(),
+                              (uint64_t)(uintptr_t)want.data()};
+    uint64_t r = 0;
+    const bool ran = interp(ref_fn, 2, args, &r, &err, helper_thunks()) &&
+                     run_code(code, sig,
+                              {(uint64_t)(uintptr_t)in2.data(),
+                               (uint64_t)(uintptr_t)got.data()},
+                              &r, &err, seed);
+    expect(ran && got == want, "remat add after a call, stress seed " +
+                                   std::to_string(seed) + on +
+                                   (ran ? "" : ": " + err));
+  }
+
+  // Chains: an Add of an Add, and an Add of an alloca, all built again.
+  check("remat chains", [](Builder& b) {
+    const Value base = b.arg(0);
+    const Value s = b.alloca_(64, 16);
+    for (int i = 0; i < 8; ++i) b.store(ld(b, Type::F64, 10 + i), s, 8 * i);
+    const Value a1 = b.add(base, b.ci64(8 * 2));
+    const Value a2 = b.add(a1, b.ci64(8 * 3));
+    const Value s1 = b.add(s, b.ci64(8));
+    const Value s2 = b.add(s1, b.ci64(16));
+    gp_burst(b, 40, 0);
+    st(b, b.load(Type::F64, a2, 0), 1);
+    st(b, b.load_idx(Type::F64, s2, ld(b, Type::I64, 2), 3), 2);
+    st(b, b.load(Type::F64, s1, 8), 3);
+    st(b, b.load(Type::F64, a1, 0), 4);
+    st(b, b.load(Type::F64, base, 0), 5);
+    b.ret();
+  });
+}
+
+// x86-64 folds Adds that it builds again into the memory operand of a
+// load or store: [base + k1 + (j + k2) << 3] as [base + j * 8 + k1 + 8 k2]
+// when that displacement fits in 32 bits, and the plain operands when it
+// does not. Each case passes j so that the address is element e of the
+// input (or output). Runs natively on every target; the x86-64 code is
+// also checked for the folded displacement.
+void test_x64_addr_fold() {
+  struct Case {
+    int32_t k1, k2;
+    bool fits;
+  };
+  const Case cases[] = {
+      {8, 268435454, true},     // 8 + 8 * k2 = 2^31 - 8
+      {16, 268435455, false},   // 2^31 + 8: past INT32_MAX
+      {8, -268435456, true},    // 8 - 2^31
+      {-8, -268435456, false},  // -2^31 - 8: past INT32_MIN
+      {-2147483647 - 1, 0, true}, {2147483647 - 7, 1, false}, {24, 3, true},
+  };
+  const int e = 5;
+  for (const Case& c : cases) {
+    const int64_t j = e - (int64_t)c.k2 - c.k1 / 8;
+    Value p, q, ps, qs;
+    auto body = [&](Builder& b, bool) {
+      const Value in = b.arg(0), out = b.arg(1), jv = b.arg(2);
+      p = b.add(in, b.ci64(c.k1));
+      q = b.add(jv, b.ci64(c.k2));
+      ps = b.add(out, b.ci64(c.k1));
+      qs = b.add(jv, b.ci64(c.k2 + 1));  // output word e + 1
+      gp_burst(b, 40, 0);
+      const Value x = b.load_idx(Type::F64, p, q, 3);
+      st(b, x, 1);
+      b.store_idx(b.add(x, x), ps, qs, 3);
+      // A vector and an i64 through the same folded addresses: lanes e and
+      // e + 1 of the input, and the i64 bits of word e.
+      st(b, b.load_idx(Type::F64V, p, q, 3), 4);
+      st(b, b.load_idx(Type::I64, p, q, 3), 5);
+      // in, out and j outlive the Adds.
+      st(b, b.load(Type::F64, in, 8 * 6), 2);
+      st(b, b.sub(jv, b.ci64(j)), 3);
+      b.ret();
+    };
+    const std::string what = "x64 address fold k1=" + std::to_string(c.k1) +
+                             " k2=" + std::to_string(c.k2);
+    const Sig sig{Type::Void, {Type::I64, Type::I64, Type::I64}};
+    check_sig(what, body, sig, 2, {(uint64_t)j});
+    const int32_t disp = (int32_t)(uint32_t)((uint64_t)(int64_t)c.k1 +
+                                             8 * (uint64_t)(int64_t)c.k2);
+    for (const Target& t :
+         {Target::x64_sse2(Abi::SysV), Target::x64_avx2(Abi::Win64)}) {
+      Function fn;
+      build_fn(fn, body, sig, t.f64_lanes(), false);
+      Allocation a;
+      if (!alloc_for(fn, t, a)) continue;
+      const std::string on = what + " on " + t.name();
+      expect(a.loc[p.id].kind == Loc::Imm && a.loc[q.id].kind == Loc::Imm &&
+                 a.loc[ps.id].kind == Loc::Imm && a.loc[qs.id].kind == Loc::Imm,
+             "address Adds built at their uses: " + on);
+      Code code;
+      std::string err;
+      CompileOptions co;
+      co.optimize = false;
+      if (!compile(fn, t, code, &err, co)) {
+        expect(false, "compile " + on + ": " + err);
+        continue;
+      }
+      uint8_t d[4];
+      std::memcpy(d, &disp, 4);
+      const bool found = std::search(code.bytes.begin(), code.bytes.end(), d,
+                                     d + 4) != code.bytes.end();
+      // A displacement outside int8 is encoded as 4 bytes.
+      if (c.fits && (disp < -128 || disp > 127))
+        expect(found, "folded displacement in the code: " + on);
+    }
+  }
+  // An alloca as the base of an indexed access: [rsp + j * 8 + off].
+  check_sig("x64 alloca fold",
+            [](Builder& b, bool) {
+              const Value s = b.alloca_(64, 16), jv = b.arg(2);
+              for (int i = 0; i < 8; ++i)
+                b.store_idx(ld(b, Type::F64, 20 + i), s, b.add(jv, b.ci64(i)),
+                            3);
+              gp_burst(b, 40, 0);
+              st(b, b.load_idx(Type::F64, s, b.add(jv, b.ci64(3)), 3), 1);
+              st(b, b.load_idx(Type::F64, b.add(s, b.ci64(16)), jv, 3), 2);
+              st(b, jv, 3);
+              b.ret();
+            },
+            Sig{Type::Void, {Type::I64, Type::I64, Type::I64}}, 2, {0});
+}
+
+// An address Add that only loads and stores use is folded into them on
+// x86-64 even without register pressure: it takes no register and no code
+// (Loc::Imm), and its base lives to the last access. An Add that is also
+// stored as a value, or that another instruction reads, keeps a register.
+// AArch64 folds none.
+void test_x64_addr_fold_alloc() {
+  Value only_mem, idx_only, stored, other;
+  auto body = [&](Builder& b, bool) {
+    const Value in = b.arg(0), out = b.arg(1);
+    only_mem = b.add(in, b.ci64(8 * 3));
+    const Value i = ld(b, Type::I64, 1);  // 1
+    idx_only = b.add(i, b.ci64(2));
+    stored = b.add(out, b.ci64(8 * 200));
+    other = b.add(in, b.ci64(8 * 4));
+    const Value x = b.load(Type::F64, only_mem, 8);
+    b.store(x, out, 8 * 5);
+    b.store(b.load_idx(Type::F64, in, idx_only, 3), only_mem, 0);
+    b.store(stored, out, 8 * 200);  // a pointer as a stored value
+    st(b, b.sub(other, in), 6);
+    b.ret();
+  };
+  for (const Target& t : kRematTargets) {
+    Function fn;
+    build_fn(fn, body, Sig{Type::Void, {Type::I64, Type::I64}}, t.f64_lanes(),
+             false);
+    Allocation a;
+    if (!alloc_for(fn, t, a)) continue;
+    const std::string on = std::string(" on ") + t.name();
+    const bool x64 = t.isa == Isa::X64;
+    expect((a.loc[only_mem.id].kind == Loc::Imm) == x64 &&
+               (a.loc[idx_only.id].kind == Loc::Imm) == x64,
+           "address Adds folded only on x86-64" + on);
+    expect(
+        a.loc[stored.id].kind == Loc::Reg && a.loc[other.id].kind == Loc::Reg,
+        "an Add read as a value keeps a register" + on);
+  }
+}
+
+// x86-64 memory operands with a base, an index and a displacement: rsp
+// and r12 as a base need a SIB byte, rbp and r13 a displacement even when
+// it is zero, and r12 and r13 as an index need REX.X. Then the AArch64
+// vector immediates. Bytes from llvm-mc.
+void test_x64_mem_encodings() {
+  using namespace veclift::x64;
+  struct Case {
+    const char* what;
+    bool vex;
+    std::function<void(Asm&)> f;
+    std::vector<uint8_t> want;
+  };
+  const Case cases[] = {
+      {"movsd xmm1, [rsp + 8*r12 + 16]",
+       false,
+       [](Asm& a) { a.movsd_load(1, mem_idx(RSP, R12, 3, 16)); },
+       {0xf2, 0x42, 0x0f, 0x10, 0x4c, 0xe4, 0x10}},
+      {"movsd xmm1, [rbp + 8*rax]",
+       false,
+       [](Asm& a) { a.movsd_load(1, mem_idx(RBP, RAX, 3)); },
+       {0xf2, 0x0f, 0x10, 0x4c, 0xc5, 0x00}},
+      {"movsd xmm1, [r13 + 8*rcx]",
+       false,
+       [](Asm& a) { a.movsd_load(1, mem_idx(R13, RCX, 3)); },
+       {0xf2, 0x41, 0x0f, 0x10, 0x4c, 0xcd, 0x00}},
+      {"movsd xmm1, [r12 + 8*r13 + 2147483647]",
+       false,
+       [](Asm& a) { a.movsd_load(1, mem_idx(R12, R13, 3, INT32_MAX)); },
+       {0xf2, 0x43, 0x0f, 0x10, 0x8c, 0xec, 0xff, 0xff, 0xff, 0x7f}},
+      {"mov rax, [r12 - 2147483648]",
+       false,
+       [](Asm& a) { a.load(true, RAX, mem(R12, INT32_MIN)); },
+       {0x49, 0x8b, 0x84, 0x24, 0x00, 0x00, 0x00, 0x80}},
+      {"mov rax, [r13]",
+       false,
+       [](Asm& a) { a.load(true, RAX, mem(R13, 0)); },
+       {0x49, 0x8b, 0x45, 0x00}},
+      {"lea rdx, [rsp + 128]",
+       false,
+       [](Asm& a) { a.lea(RDX, mem(RSP, 128)); },
+       {0x48, 0x8d, 0x94, 0x24, 0x80, 0x00, 0x00, 0x00}},
+      {"movsd xmm9, [r13 + r12 - 1]",
+       false,
+       [](Asm& a) { a.movsd_load(9, mem_idx(R13, R12, 0, -1)); },
+       {0xf2, 0x47, 0x0f, 0x10, 0x4c, 0x25, 0xff}},
+      {"mov [rsp + 4*r13 - 129], r11",
+       false,
+       [](Asm& a) { a.store(true, mem_idx(RSP, R13, 2, -129), R11); },
+       {0x4e, 0x89, 0x9c, 0xac, 0x7f, 0xff, 0xff, 0xff}},
+      {"vmovsd xmm1, [r12 + 8*r13 + 8]",
+       true,
+       [](Asm& a) { a.movsd_load(1, mem_idx(R12, R13, 3, 8)); },
+       {0xc4, 0x81, 0x7b, 0x10, 0x4c, 0xec, 0x08}},
+      {"vmovupd [r13 + 8*r12], xmm10",
+       true,
+       [](Asm& a) { a.movupd_store(mem_idx(R13, R12, 3), 10, false); },
+       {0xc4, 0x01, 0x79, 0x11, 0x54, 0xe5, 0x00}},
+  };
+  for (const Case& c : cases) {
+    Asm a;
+    a.vex = c.vex;
+    c.f(a);
+    expect(a.b == c.want, std::string("x64 encoding: ") + c.what);
+  }
+  // The AArch64 splats that a move builds in one instruction.
+  struct A64Case {
+    const char* what;
+    std::function<void(a64::Asm&)> f;
+    uint32_t want;
+  };
+  uint32_t half = 0, m2 = 0, one = 0;
+  expect(a64::fp_imm8(0x3FE0000000000000ull, &half) &&
+             a64::fp_imm8(0xC000000000000000ull, &m2) &&
+             a64::fp_imm8(0x3FF0000000000000ull, &one) &&
+             !a64::fp_imm8(0x400921FB54442D18ull, &one),
+         "a64 fmov immediates");
+  const A64Case a64_cases[] = {
+      {"movi v3.2d, #0", [](a64::Asm& a) { a.movi_2d_zero(3); }, 0x6f00e403},
+      {"fmov v3.2d, #0.5", [&](a64::Asm& a) { a.fmov_2d(3, half); },
+       0x6f03f403},
+      {"fmov v17.2d, #-2.0", [&](a64::Asm& a) { a.fmov_2d(17, m2); },
+       0x6f04f411},
+      {"fmov v31.2d, #1.0", [](a64::Asm& a) { a.fmov_2d(31, 0x70); },
+       0x6f03f61f},
+  };
+  for (const A64Case& c : a64_cases) {
+    a64::Asm a;
+    c.f(a);
+    expect(a.w.size() == 1 && a.w[0] == c.want,
+           std::string("a64 encoding: ") + c.what);
+  }
+}
+
 void test_const_operands() {
   const int64_t ks[] = {0,
                         1,
@@ -3789,6 +4251,10 @@ int main() {
   test_wide_args();
   test_large_frames();
   test_frame_limit();
+  test_remat();
+  test_x64_addr_fold();
+  test_x64_addr_fold_alloc();
+  test_x64_mem_encodings();
   g_fail += wasm_report("veclift unit");
   std::printf("veclift unit: %d cases, %d native runs on", g_cases, g_runs);
   for (const std::string& n : g_targets) std::printf(" %s", n.c_str());

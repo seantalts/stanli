@@ -174,6 +174,41 @@ class A64Emitter final : public Emitter {
   size_t last_bind() const override { return as_.last_bind; }
   void emit_fail(const char* msg) override { as_.fail(msg); }
   void emit_imm(int r, uint32_t v, int cls) override {
+    const Inst& in = I(v);
+    switch (remat_inst(*fn_, in, ri_)) {
+      case Remat::Alloca:
+        return alloca_addr(r, al_->alloca_off[v]);
+      case Remat::Splat: {
+        // One instruction (remat_inst admits no other constant): movi for
+        // zero, else fmov. Otherwise the scalar, then a lane copy.
+        const uint64_t bits = fn_->const_bits(in.a);
+        uint32_t imm8 = 0;
+        if (bits == 0) return as_.movi_2d_zero(r);
+        if (a64::fp_imm8(bits, &imm8)) return as_.fmov_2d(r, imm8);
+        fconst(r, bits);
+        return as_.dup_elem0(r, r);
+      }
+      case Remat::Add: {
+        // add/sub immediate, which leave the flags as they are (|k| <
+        // 4096). An i32 takes the 64-bit sum, whose low half is the i32 sum.
+        int64_t k = 0;
+        imm_b(*fn_, in, ri_, &k);
+        // base in its register, else loaded or built in r (a folded
+        // address Add's base may be in a slot).
+        int base = r;
+        if (L(in.a).kind == Loc::Reg)
+          base = L(in.a).reg;
+        else
+          move(Loc::r(r), L(in.a), 0, vb(in.a));
+        if (k < 0)
+          as_.sub_imm(true, r, base, (uint32_t)-k);
+        else
+          as_.add_imm(true, r, base, (uint32_t)k);
+        return;
+      }
+      default:
+        break;
+    }
     const uint64_t bits = fn_->const_bits(v);
     if (cls)
       fconst(r, bits);
@@ -220,6 +255,14 @@ class A64Emitter final : public Emitter {
     if (lo) as_.add_imm(true, 29, 29, lo);
   }
   void fconst(int d, uint64_t bits);
+  // d = sp + off (an alloca's address), with no other register: an offset
+  // beyond add's immediate goes into d first (add with an extended
+  // register reads it before writing d).
+  void alloca_addr(int d, int32_t off) {
+    if (as_.add_imm(true, d, SP, (uint32_t)off)) return;
+    as_.mov_imm(d, (uint64_t)(uint32_t)off);
+    as_.add_ext(d, SP, d);
+  }
   // Sets the flags as scalar Cmp `in` and returns its condition. Moves,
   // loads and constants (mov_imm, fconst) leave the flags as they are.
   a64::Cond cmp_flags(const Inst& in) {
@@ -244,13 +287,9 @@ class A64Emitter final : public Emitter {
 
 void A64Emitter::fconst(int d, uint64_t bits) {
   if (bits == 0) return as_.f1(Asm::FMOV_DX, d, ZR);
-  for (uint32_t imm8 = 0; imm8 < 256; ++imm8) {
-    const uint64_t sign = imm8 >> 7, b = (imm8 >> 6) & 1u,
-                   cd = (imm8 >> 4) & 3u, mant = imm8 & 15u;
-    const uint64_t exp = (b ^ 1u) << 10 | (b ? 0xFFu : 0u) << 2 | cd;
-    if ((sign << 63 | exp << 52 | mant << 48) == bits)
-      return as_.put(0x1E601000u | imm8 << 13 | (uint32_t)d);
-  }
+  uint32_t imm8;
+  if (a64::fp_imm8(bits, &imm8))
+    return as_.put(0x1E601000u | imm8 << 13 | (uint32_t)d);
   as_.ldr_lit_d(d, bits);
 }
 
@@ -644,11 +683,7 @@ void A64Emitter::inst(uint32_t id) {
     }
     case Op::Alloca: {
       const int d = D(id, 0);
-      const int32_t off = al_->alloca_off[id];
-      if (!as_.add_imm(true, d, SP, (uint32_t)off)) {
-        as_.mov_imm(scratch(0, 1), (uint64_t)off);
-        as_.add_ext(d, SP, scratch(0, 1));
-      }
+      alloca_addr(d, al_->alloca_off[id]);
       return W(id, d);
     }
     case Op::Vsplat: {

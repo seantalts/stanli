@@ -577,9 +577,11 @@ class Emitter {
   // Adjoint cells (memory only; the adjoint array is not in the env).
   mj::Value adj_addr(int64_t byte_off);
   // Element idx + elem of the f64 array at root (V_ or A_), as the base and
-  // index of a load_idx/store_idx with scale 3. On x86-64 the offset goes
-  // into the index: a pointer root + 8 * elem would be one value for the
-  // whole function after GVN, and with 16 general registers it spills.
+  // index of a load_idx/store_idx with scale 3: base root + 8 * elem. After
+  // GVN that pointer can be one value for the whole function. x86-64 folds
+  // it into each access, and builds it again where registers run short,
+  // unless a call or a branch takes it as an argument. AArch64 builds it
+  // again only when 8 * elem is below 4096 (an add immediate).
   struct ElemAddr {
     mj::Value base, idx;
   };

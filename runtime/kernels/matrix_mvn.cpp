@@ -216,6 +216,39 @@ void mnc_checks(const CMapV& y, const CMapV& mu, const CMapM& L) {
   return logp;
 }
 
+// Triangular solves of order n <= kSmallTriSolve in plain loops: x = L \ x
+// and x = L' \ x, for L lower triangular (n x n, column-major) and x with m
+// columns. They are Eigen's triangular_solve_matrix for one panel
+// (trsmKernelL), which a solve of this order is on arm64: each multiplies by
+// the reciprocal of the pivot and never skips a zero entry, so 0 / 0 gives
+// NaN, and each rounds as Eigen does. At these orders Eigen's blocking and
+// packing cost more than the arithmetic.
+constexpr int64_t kSmallTriSolve = 8;
+void lower_solve_small(const double* L, int64_t n, double* x, int64_t m) {
+  for (int64_t i = 0; i < n; ++i) {
+    const double a = 1.0 / L[i + i * n];
+    for (int64_t j = 0; j < m; ++j) {
+      double* xj = x + j * n;
+      const double b = (xj[i] *= a);
+      for (int64_t r = i + 1; r < n; ++r) xj[r] -= b * L[r + i * n];
+    }
+  }
+}
+// L' is upper triangular and row-major, so Eigen's kernel forms each entry
+// from a dot product with the entries already solved.
+void lower_transpose_solve_small(const double* L, int64_t n, double* x,
+                                 int64_t m) {
+  for (int64_t i = n; i-- > 0;) {
+    const double a = 1.0 / L[i + i * n];
+    for (int64_t j = 0; j < m; ++j) {
+      double* xj = x + j * n;
+      double b = 0;
+      for (int64_t r = i + 1; r < n; ++r) b += L[r + i * n] * xj[r];
+      xj[i] = (xj[i] - b) * a;
+    }
+  }
+}
+
 // The overload's arithmetic, with its temporaries in the scratch arena so
 // that no size allocates. The value takes two triangular solves whatever
 // the activity of L, and only L's partial forms the explicit inverse. The
@@ -268,9 +301,13 @@ double mnc_direct_fwd(KernelCtx& ctx) {
   // and mdivide_right_tri do. Eigen's triangular solve of a vector skips a
   // zero entry, which turns 0 / 0 into 0: with L = [0] and y = mu, Stan
   // Math's value is NaN.
+  const bool small = n <= kSmallTriSolve;
   Eigen::Map<MatD> half(mark.alloc<double>(static_cast<size_t>(n)), n, 1);
   half = y - mu;
-  lower.solveInPlace(half);
+  if (small)
+    lower_solve_small(L.data(), n, half.data(), 1);
+  else
+    lower.solveInPlace(half);
   if (!propto || (mask & 4u))
     logp -= stan::math::sum(stan::math::log(L.diagonal()));
   logp -= 0.5 * half.squaredNorm();
@@ -282,16 +319,25 @@ double mnc_direct_fwd(KernelCtx& ctx) {
   Eigen::Map<MatD> scaled_diff(mark.alloc<double>(static_cast<size_t>(n)), n,
                                1);
   scaled_diff = half;
-  lower.transpose().solveInPlace(scaled_diff);
+  if (small)
+    lower_transpose_solve_small(L.data(), n, scaled_diff.data(), 1);
+  else
+    lower.transpose().solveInPlace(scaled_diff);
   if (mask & 1u) Eigen::Map<VecD>(ctx.scratch, n) -= scaled_diff.col(0);
   if (mask & 2u) Eigen::Map<VecD>(ctx.scratch + n, n) += scaled_diff.col(0);
   if (mask & 4u) {
     Eigen::Map<MatD> inv_L(mark.alloc<double>(static_cast<size_t>(n * n)), n,
                            n);
     inv_L.setIdentity();
-    lower.solveInPlace(inv_L);
+    if (small)
+      lower_solve_small(L.data(), n, inv_L.data(), n);
+    else
+      lower.solveInPlace(inv_L);
+    // partial starts at zero, so this is partial += s h' - inv_L', without
+    // the heap temporary that Eigen gives the product inside that sum.
     MapM partial(ctx.scratch + 2 * n, n, n);
-    partial += scaled_diff * half.transpose() - inv_L.transpose();
+    partial.noalias() += scaled_diff * half.transpose();
+    partial -= inv_L.transpose();
     if (!partial.allFinite() || !scaled_diff.allFinite())
       return mnc_inverse_fwd(ctx, n, propto, mask, record);
   }

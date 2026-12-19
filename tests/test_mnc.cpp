@@ -636,7 +636,7 @@ void compare_mask(const std::string& tag, const Inputs& x, uint8_t variant,
 // stress case, against the Stan Math oracle. With n = 1, scenario 10 is
 // L = [0] and y = mu.
 void check_direct_paths() {
-  for (int n : {0, 1, 2, 3, 4, 5, 8, 11})
+  for (int n : {0, 1, 2, 3, 4, 5, 8, 9, 11})
     for (unsigned mask = 0; mask < 8; ++mask)
       for (bool propto : {false, true})
         for (int scenario = 0; scenario < 11; ++scenario)

@@ -39,7 +39,10 @@
 // is a store before each call, or one store where the value is defined
 // when that runs less often than the calls. A constant that would be
 // spilled, or saved around calls, is instead built again where it is used
-// (Loc::Imm), when that needs no register besides its destination.
+// (Loc::Imm), when that needs no register besides its destination. So
+// is an alloca, a splat of a constant, and an Add of a register and an
+// immediate whose register outlives it (remat_inst), unless a branch or
+// call passes it on; where the scan must spill, these go first.
 #ifndef VECLIFT_REGALLOC_HPP
 #define VECLIFT_REGALLOC_HPP
 
@@ -53,8 +56,8 @@
 namespace veclift {
 
 struct Loc {
-  // Sp/Fp: [sp/fp + off]. Imm: the constant that instruction `off`
-  // defines, built in place (only ever a move's source).
+  // Sp/Fp: [sp/fp + off]. Imm: the value that instruction `off` defines,
+  // built in place (remat_inst; only ever a move's source).
   enum Kind : uint8_t { None, Reg, Sp, Fp, Imm };
   Kind kind = None;
   int8_t reg = -1;
@@ -126,6 +129,29 @@ struct Allocation {
 // an operand needs no register. *v gets its value.
 bool imm_b(const Function& fn, const Inst& in, const RegInfo& ri,
            int64_t* v = nullptr);
+
+// How a move can build the value that `in` defines in its destination
+// register alone, without changing the condition flags (Loc::Imm): a
+// constant; an Alloca (sp + its offset); a Vsplat of a constant (x86-64:
+// from a literal; AArch64: only zero, movi, or an fmov immediate); or
+// Add(base, k) for a k that
+// imm_b encodes (lea, or add/sub immediate), reading base from its own
+// location: a register or another such value, or also a slot for an Add
+// that x86-64 folds into addresses (addr_fold). The allocator decides
+// which values it builds this way (allocate()).
+enum class Remat : uint8_t { None, Const, Alloca, Splat, Add };
+Remat remat_inst(const Function& fn, const Inst& in, const RegInfo& ri);
+
+// Whether x86-64 may fold Add `in` = base + k (an i64, k an imm_b
+// immediate, base not itself an Add) into the memory operands of the
+// loads and stores that use it, as [base + index << scale + k + disp].
+// The allocator folds such an Add when loads and stores are its only
+// uses, and it is not a store's stored value: the Add then has no
+// interval and no code (Loc::Imm), and each access reads base in its
+// place. An access whose displacement would not fit in 32 bits builds
+// the Add in a scratch register instead (lea), which reads base there
+// too.
+bool addr_fold(const Function& fn, const Inst& in, const RegInfo& ri);
 
 // Whether the emitters lower Cmp `cmp`, which `user` (the instruction
 // right after it) alone reads, together with `user`, without the Cmp's
