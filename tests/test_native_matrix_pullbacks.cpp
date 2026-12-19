@@ -768,7 +768,7 @@ static void solve_case(bool left, SolveKindTag kind, uint16_t opcode, int n,
 
 static void solve_family(bool left, SolveKindTag kind, uint16_t opcode,
                          int64_t max_ulp) {
-  for (int n : {1, 2, 5, 10, 20})
+  for (int n : {1, 2, 5, 8, 9, 10, 20})
     for (int k : {1, n})
       for (bool vec :
            (k == 1 ? std::vector<bool>{false, true} : std::vector<bool>{false}))

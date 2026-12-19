@@ -246,7 +246,7 @@ int main() {
   std::mt19937 rng(5183);
   std::uniform_real_distribution<double> draw(-0.4, 0.4);
   for (auto kind : {Kind::Plain, Kind::Spd, Kind::Tri})
-    for (int n : {0, 1, 2, 5, 10, 20, 55})
+    for (int n : {0, 1, 2, 5, 8, 9, 10, 20, 55})
       for (int k : {0, 1, 3, n})
         for (int repetition = 0; repetition < 2; ++repetition) {
           Mat a(n, n), b(n, k);
@@ -258,7 +258,7 @@ int main() {
         }
 
   for (auto kind : {Kind::Plain, Kind::Spd, Kind::Tri})
-    for (int n : {1, 5, 10})
+    for (int n : {1, 5, 8, 9, 10})
       for (int fixture = 0; fixture < 10; ++fixture) {
         Mat a(n, n), b(n, 1);
         for (int j = 0; j < n; ++j)
