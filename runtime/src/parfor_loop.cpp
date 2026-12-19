@@ -210,6 +210,12 @@ double kernel_site_work_ns(const KernelSite& s) {
 }
 
 struct BodyCheck {
+  // The trips assumed for an inner For with bounds that are not constants
+  // and for a While.
+  static constexpr int64_t kUnknownTrips = 8;
+
+  explicit BodyCheck(const StageMap& stage) : stage(stage) {}
+  const StageMap& stage;
   bool safe = true;
   bool has_target_add = false;
   std::string reason;
@@ -263,6 +269,11 @@ struct BodyCheck {
             return ns;
           }
           const KernelSite& s = m.sites[op.aux];
+          // A runner has one state per kernel site, so a second trip would
+          // overwrite the state that the first trip's reverse sweep needs:
+          // reverse AD refuses a stateful kernel inside a loop, in a child
+          // program as in the parent. Every solver (ODE, DAE, algebra,
+          // quadrature) has such state.
           if (s.stateful || s.make_state != nullptr) {
             refuse("body contains stateful kernel site");
             return ns;
@@ -276,7 +287,7 @@ struct BodyCheck {
         }
         case OpKind::For: {
           int64_t lo = 0, hi = 0;
-          int64_t trips = 8;
+          int64_t trips = kUnknownTrips;
           if (const_int_value(m, def, m.in(op, 0), &lo) &&
               const_int_value(m, def, m.in(op, 1), &hi) && fits_int32(lo) &&
               fits_int32(hi)) {
@@ -286,9 +297,32 @@ struct BodyCheck {
           ns += (double)trips * inner_ns;
           break;
         }
-        case OpKind::While:
-          refuse("body contains While loop");
-          return ns;
+        case OpKind::While: {
+          // Its state is the loop's own (carried values and region-local
+          // temporaries), so each chunk's runner has a copy. But chunks run
+          // past a trip that throws, where a serial loop stops: a While
+          // whose end depends on a parameter could then run forever in a
+          // later trip that a reject() in an earlier one kept a serial loop
+          // from reaching. A condition that reads no parameter takes the
+          // same values at every point, so such a While ends wherever the
+          // serial loop's does. Its trip count is unknown until it runs; an
+          // estimate that is too low only keeps a loop serial.
+          const Region& before = m.region(op, 0);
+          if (before.ops.empty() ||
+              m.op(before.ops.back()).kind != OpKind::Yield ||
+              m.op(before.ops.back()).n_in < 1 ||
+              stage.of(m.in(m.op(before.ops.back()), 0)).kind ==
+                  Stage::Gradient) {
+            refuse(
+                "body contains a While loop whose condition reads a "
+                "parameter");
+            return ns;
+          }
+          const double before_ns = walk_region(m, def, op.region_id(0));
+          const double after_ns = walk_region(m, def, op.region_id(1));
+          ns += (double)kUnknownTrips * (before_ns + after_ns);
+          break;
+        }
         case OpKind::If: {
           const double then_ns = walk_region(m, def, op.region_id(0));
           const double else_ns = walk_region(m, def, op.region_id(1));
@@ -360,7 +394,7 @@ struct BodyCheck {
 
 ParForAnalysis analyze_parfor_loop_impl(const Module& m,
                                         const std::vector<OpId>& def,
-                                        OpId for_op) {
+                                        const StageMap& stage, OpId for_op) {
   ParForAnalysis res;
   if (!for_op.valid() || for_op.v >= m.num_ops()) {
     res.reason = "invalid op id";
@@ -405,7 +439,7 @@ ParForAnalysis analyze_parfor_loop_impl(const Module& m,
     res.reason = "For trip count is less than 2";
     return res;
   }
-  BodyCheck check;
+  BodyCheck check(stage);
   check.trip_work_ns = check.walk_region(m, def, op.region_id(0));
   if (!check.safe) {
     res.reason = check.reason;
@@ -874,9 +908,14 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
 
 ParForAnalysis analyze_parfor_loop(const ir::Module& m, uint32_t fn_idx,
                                    ir::OpId for_op) {
-  (void)fn_idx;
+  if (fn_idx >= m.functions.size()) {
+    ParForAnalysis res;
+    res.reason = "invalid function index";
+    return res;
+  }
   const std::vector<ir::OpId> def = build_def_map(m);
-  return analyze_parfor_loop_impl(m, def, for_op);
+  const ir::StageMap stage(m, fn_idx);
+  return analyze_parfor_loop_impl(m, def, stage, for_op);
 }
 
 int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
@@ -915,7 +954,7 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
       // chunk-buffer copy overhead. An explicit ChunkScope still outlines them
       // for tests.
       if (override_chunks == 0 && (op.law & kForBlock) != 0) continue;
-      const ParForAnalysis info = analyze_parfor_loop_impl(m, def, oi);
+      const ParForAnalysis info = analyze_parfor_loop_impl(m, def, stage, oi);
       if (!info.safe) continue;
       int64_t chunks = 1;
       if (override_chunks > 0) {
@@ -1182,12 +1221,17 @@ struct ParForState : KernelState {
   bool recheck_native = false;
   // The site has already timed its loop again once for this context.
   bool rechecked = false;
+  // While serial: the gradient runs since the site chose to stay serial,
+  // and how many it waits before it times its loop again.
+  int64_t serial_runs = 0;
+  int64_t recheck_after = 0;
 
   // Starts the choice afresh for the context `id`.
   void reset_gate(uint64_t id) {
     gate = AutoGate::Probing;
     gate_context = id;
     rechecked = false;
+    recheck_after = 0;
     restart_probes();
   }
 
@@ -1212,7 +1256,7 @@ struct ParForState : KernelState {
 
   // Records one timed serial run of the whole loop and chooses once there
   // are enough (kParForAutoProbes, kParForAutoMaxProbes). The team is worth
-  // waking at kParallelDispatchMinNs of measured work, as of estimated work.
+  // waking at kParForAutoMinNs of measured work.
   void record_probe(double ns, bool native) {
     if (native) {
       best_native_ns = std::min(best_native_ns, ns);
@@ -1229,7 +1273,7 @@ struct ParForState : KernelState {
     } else {
       return;
     }
-    if (best >= kParallelDispatchMinNs) {
+    if (best >= kParForAutoMinNs) {
       gate = AutoGate::Team;
       recheck_native = probes_native < kParForAutoProbes && !rechecked;
     } else {
@@ -1238,11 +1282,26 @@ struct ParForState : KernelState {
   }
 
   // Chooses the chain's thread, and counts the choice once: the runs after
-  // it touch no shared counter.
+  // it touch no shared counter. The site times its loop again after
+  // recheck_after more gradient runs: kParForAutoRecheckRuns the first
+  // time, twice the last wait after that, at most kParForAutoRecheckMaxRuns.
   void decline() {
     gate = AutoGate::Serial;
     recheck_native = false;
+    serial_runs = 0;
+    recheck_after = recheck_after == 0 ? kParForAutoRecheckRuns
+                                       : std::min(2 * recheck_after,
+                                                  kParForAutoRecheckMaxRuns);
     count_dispatch(ChunkLayer::Loop, DispatchKind::AutoDeclined);
+  }
+
+  // A gradient run of a site that chose to stay serial: whether the wait
+  // is over, and the site times this run for a new choice.
+  bool recheck_due() {
+    if (++serial_runs < recheck_after) return false;
+    gate = AutoGate::Probing;
+    restart_probes();
+    return true;
   }
 
   ParForState(const ParForSpec& s, const KernelShape& shape) : spec(s) {
@@ -1398,7 +1457,12 @@ void parfor_forward(KernelCtx& c) {
       // sweep and would make the loop look cheaper than a sampler sees it.
       probe = !state.values_only;
     } else if (on_auto && state.gate == Gate::Serial) {
-      declined = true;
+      // The wait counts gradient runs only, as the probes do.
+      if (!state.values_only && state.recheck_due()) {
+        probe = true;
+      } else {
+        declined = true;
+      }
     } else {
       // The thread count comes first, so that an auto chain starts its
       // team's threads only when it will use them.
