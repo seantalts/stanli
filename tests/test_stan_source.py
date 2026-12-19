@@ -72,6 +72,20 @@ class CommentAndBlockTest(unittest.TestCase):
         self.assertEqual(stan_source.function_body(functions, "foo").strip(), "return x + 1;")
         self.assertEqual(stan_source.function_body(functions, "missing"), "")
 
+    def test_function_body_skips_string_literals(self):
+        functions = (
+            'void log_it() {\n'
+            '  print("partial(\\"");\n'
+            '  print("partial(\\\\");\n'
+            '  print("partial(");\n'
+            '}\n'
+            'real partial(array[] real y, int start, int end) { print("}"); return 0; }\n'
+        )
+        self.assertEqual(
+            stan_source.function_body(functions, "partial").strip(),
+            'print("}"); return 0;',
+        )
+
     def test_unbalanced_bracket_raises(self):
         with self.assertRaisesRegex(ValueError, "unbalanced bracket"):
             stan_source.blocks("data { int N;")

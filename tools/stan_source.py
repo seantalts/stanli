@@ -281,14 +281,29 @@ def parse_dims_elsewhere(stan_text: str) -> list[str]:
     return dims
 
 
+def _mask_strings(text: str) -> str:
+    """Replace string literals with spaces, preserving character indices."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if text[i] == '"':
+            end = _skip_string(text, i)
+            out.append(" " * (end - i))
+            i = end
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
 def function_body(functions: str, name: str) -> str:
     """Return the body inside `{ ... }` of the named function in functions."""
+    masked = _mask_strings(functions)
     pattern = re.compile(r"\b" + re.escape(name) + r"\s*\(")
-    for m in pattern.finditer(functions):
-        params_end = find_closing(functions, m.end() - 1)
-        tail = functions[params_end:].lstrip()
+    for m in pattern.finditer(masked):
+        params_end = find_closing(masked, m.end() - 1)
+        tail = masked[params_end:].lstrip()
         if tail.startswith("{"):
-            brace = params_end + (len(functions[params_end:]) - len(tail))
-            end = find_closing(functions, brace)
+            brace = params_end + (len(masked[params_end:]) - len(tail))
+            end = find_closing(masked, brace)
             return functions[brace + 1:end - 1]
     return ""

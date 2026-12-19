@@ -61,6 +61,17 @@ hashes <- c(
 )
 stopifnot(all(grepl("^[0-9a-f]{64}$", hashes)))
 
+# stderr warnings (e.g., locale warnings from perl/shasum) must not pollute digest
+bad_locale_hash <- local({
+  old_lc <- Sys.getenv("LC_ALL", unset = NA_character_)
+  on.exit({
+    if (is.na(old_lc)) Sys.unsetenv("LC_ALL") else Sys.setenv(LC_ALL = old_lc)
+  }, add = TRUE)
+  Sys.setenv(LC_ALL = "C_INVALID_LOCALE_TEST")
+  sha256_file(file.path(tmp, "main.stan"))
+})
+stopifnot(identical(bad_locale_hash, unname(hashes[["main.stan"]])))
+
 reader <- make_checked_reader(tmp, hashes, "testpkg 1.0")
 bad_hashes <- hashes
 bad_hashes[["include/b.stan"]] <- strrep("0", 64)

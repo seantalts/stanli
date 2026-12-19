@@ -92,12 +92,22 @@ sha256_file <- function(path) {
   if (!file.exists(path)) stop("file does not exist: ", path)
   tool <- if (nzchar(Sys.which("shasum"))) "shasum" else "sha256sum"
   args <- if (tool == "shasum") c("-a", "256", path) else path
-  out <- system2(tool, args, stdout = TRUE, stderr = TRUE)
+  err_file <- tempfile()
+  on.exit(unlink(err_file), add = TRUE)
+  out <- system2(tool, args, stdout = TRUE, stderr = err_file)
   status <- attr(out, "status")
   if (!is.null(status) && status != 0) {
-    stop(tool, " failed for ", path, ": ", paste(out, collapse = "\n"))
+    err <- if (file.exists(err_file)) readLines(err_file, warn = FALSE) else character(0)
+    stop(tool, " failed for ", path, ": ", paste(c(out, err), collapse = "\n"))
   }
-  strsplit(trimws(out[1]), "[[:space:]]+")[[1]][1]
+  first <- if (length(out) >= 1) trimws(out[1]) else ""
+  m <- regmatches(first, regexec("^\\\\?([0-9a-fA-F]{64})([[:space:]]|$)", first))[[1]]
+  if (length(m) < 2) {
+    err <- if (file.exists(err_file)) readLines(err_file, warn = FALSE) else character(0)
+    stop(tool, " produced unexpected output for ", path, ": ",
+         paste(c(out, err), collapse = "\n"))
+  }
+  tolower(m[2])
 }
 
 make_checked_reader <- function(root, hashes, pkg_label, subdir = "inst/stan") {
