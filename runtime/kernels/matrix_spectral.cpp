@@ -2,6 +2,8 @@
 // see matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
 
+#include <algorithm>
+
 #include <stan/math/prim/fun/eigenvalues_sym.hpp>
 #include <stan/math/prim/fun/matrix_exp.hpp>
 #include <stan/math/rev/fun/eigenvalues_sym.hpp>
@@ -152,13 +154,27 @@ void exp_2x2_coefs(double z, double* f0, double* f1, double* f1p) {
   *f1p = sum;
 }
 
+// Scales m in place by a power of 2 so that its largest magnitude lies in
+// [0.5, 1), adding the exponent to *shift, when that magnitude is finite,
+// nonzero and outside [1e-100, 1e100]. The scaling is exact, and the
+// pullbacks are linear in the seed, so callers undo it with ldexp at the end.
+template <typename M>
+void normalize_pow2(M& m, int* shift) {
+  const double mx = m.cwiseAbs().maxCoeff();
+  if (!(mx > 0) || !std::isfinite(mx) || (mx >= 1e-100 && mx <= 1e100)) return;
+  int k;
+  std::frexp(mx, &k);
+  m = m.unaryExpr([k](double x) { return std::ldexp(x, -k); });
+  *shift += k;
+}
+
 // The reverse of the forward's 2 x 2 closed form. Returns false, with no
 // adjoint added, when the closed form gives a NaN and the forward fell back
 // to the Pade approximant. The closed form divides by delta = 2 sqrt(z), and
 // differentiating through delta divides by it again, which loses all
-// accuracy as the eigenvalues meet (z -> 0). This differentiates
+// accuracy as the eigenvalues meet (z -> 0). For |z| < 1 this differentiates
 // e^mu (f0(z) I + f1(z) N) in z instead, which has no such division.
-bool matrix_exp_2x2_bwd(const double* m, const double* g, double* adj) {
+bool matrix_exp_2x2_bwd(const double* m, const double* g_in, double* adj) {
   // Column-major: m = {a, c, b, d} for [[a, b], [c, d]].
   const double a = m[0], c = m[1], b = m[2], d = m[3];
   {
@@ -172,26 +188,76 @@ bool matrix_exp_2x2_bwd(const double* m, const double* g, double* adj) {
         std::isnan(c * tes) || std::isnan(e * (dc - ads)))
       return false;
   }
+  // The pullback is linear in G, so a G near the double range limits runs
+  // scaled by a power of 2 (1e308 I overflowed g00 + g11).
+  Eigen::Matrix2d gs = Eigen::Map<const Eigen::Matrix2d>(g_in);
+  int shift = 0;
+  normalize_pow2(gs, &shift);
+  const double* g = gs.data();
   const double half_diff = 0.5 * (a - d);
-  const double z = half_diff * half_diff + b * c;
-  double f0, f1, f1p;
-  exp_2x2_coefs(z, &f0, &f1, &f1p);
-  const double e = std::exp(0.5 * (a + d));
-  // L = <G, exp(A)> = e^mu (f0 s + f1 t), s = tr G,
-  // t = <G, N> = half_diff (g00 - g11) + b g01 + c g10.
+  const double bc = b * c;
+  const double z = half_diff * half_diff + bc;
   const double g00 = g[0], g10 = g[1], g01 = g[2], g11 = g[3];
-  const double gd = g00 - g11;
-  const double s = g00 + g11;
-  const double t = half_diff * gd + b * g01 + c * g10;
-  const double mu_b = e * (f0 * s + f1 * t);        // dL/dmu
-  const double z_b = e * (0.5 * f1 * s + f1p * t);  // dL/dz
-  const double ef1 = e * f1;                        // dL/dN, times G
-  // mu = (a + d) / 2, z = half_diff^2 + b c, N = [[hd, b], [c, -hd]].
-  const double hd_b = 2 * half_diff * z_b + ef1 * gd;
-  adj[0] += 0.5 * mu_b + 0.5 * hd_b;
-  adj[1] += z_b * b + ef1 * g10;
-  adj[2] += z_b * c + ef1 * g01;
-  adj[3] += 0.5 * mu_b - 0.5 * hd_b;
+  Eigen::Matrix2d r;
+  if (z >= 1) {
+    // Distinct real eigenvalues lam1,2 = mu +- delta, delta = sqrt(z) >= 1.
+    // e^mu (cosh(delta) s + sinh(delta) / delta t) cancels when the
+    // eigenvalues are far apart: A = diag(40, 0), G = diag(0, 1) gave
+    // (-4, 4) for (0, 1). So use the spectral form exp(A) = e1 P1 + e2 P2,
+    // with P1 = I / 2 + N / (2 delta) and P2 = I - P1, whose adjoint is
+    // e1 P1' G P1' + e2 P2' G P2' + D (P1' G P2' + P2' G P1') for the
+    // divided difference D = (e1 - e2) / (2 delta). The diagonals of P1
+    // that are near 0 come from 1/2 - |hd| / (2 delta) =
+    // b c / (2 delta (delta + |hd|)), which does not cancel.
+    // The eigenvalue nearer 0 is det / (the other one), as for the roots of
+    // a quadratic: mu - delta cancelled for A = [[10, 2], [3, -590]].
+    const double delta = std::sqrt(z);
+    const double mu = 0.5 * (a + d);
+    const double bc_err = std::fma(-b, c, bc);
+    const double det = std::fma(a, d, -bc) + bc_err;
+    double lam1 = mu + delta, lam2 = mu - delta;
+    if (std::isfinite(det)) {
+      if (mu >= 0)
+        lam2 = det / lam1;
+      else
+        lam1 = det / lam2;
+    }
+    const double e1 = std::exp(lam1), e2 = std::exp(lam2);
+    const double dd = e1 * (-std::expm1(-2 * delta)) / (2 * delta);
+    const double inv = 1 / (2 * delta);
+    Eigen::Matrix2d p1;
+    if (half_diff >= 0) {
+      p1(0, 0) = 0.5 + half_diff * inv;
+      p1(1, 1) = bc / (2 * delta * (delta + half_diff));
+    } else {
+      p1(0, 0) = bc / (2 * delta * (delta - half_diff));
+      p1(1, 1) = 0.5 - half_diff * inv;
+    }
+    p1(0, 1) = b * inv;
+    p1(1, 0) = c * inv;
+    Eigen::Matrix2d p2;
+    p2 << p1(1, 1), -p1(0, 1), -p1(1, 0), p1(0, 0);
+    const Eigen::Matrix2d q1 = p1.transpose(), q2 = p2.transpose();
+    r = e1 * (q1 * gs * q1) + e2 * (q2 * gs * q2) +
+        dd * (q1 * gs * q2 + q2 * gs * q1);
+  } else {
+    double f0, f1, f1p;
+    exp_2x2_coefs(z, &f0, &f1, &f1p);
+    const double e = std::exp(0.5 * (a + d));
+    // L = <G, exp(A)> = e^mu (f0 s + f1 t), s = tr G,
+    // t = <G, N> = half_diff (g00 - g11) + b g01 + c g10.
+    const double gd = g00 - g11;
+    const double s = g00 + g11;
+    const double t = half_diff * gd + b * g01 + c * g10;
+    const double mu_b = e * (f0 * s + f1 * t);        // dL/dmu
+    const double z_b = e * (0.5 * f1 * s + f1p * t);  // dL/dz
+    const double ef1 = e * f1;                        // dL/dN, times G
+    // mu = (a + d) / 2, z = half_diff^2 + b c, N = [[hd, b], [c, -hd]].
+    const double hd_b = 2 * half_diff * z_b + ef1 * gd;
+    r << 0.5 * mu_b + 0.5 * hd_b, z_b * c + ef1 * g01, z_b * b + ef1 * g10,
+        0.5 * mu_b - 0.5 * hd_b;
+  }
+  for (int i = 0; i < 4; ++i) adj[i] += std::ldexp(r.data()[i], shift);
   return true;
 }
 
@@ -298,31 +364,30 @@ void matrix_exp_pade_bwd(const CMapM& a_in, const CMapM& g, MapM adj) {
   for (int k = 1; k < s; ++k) r[k] = r[k - 1] * r[k - 1];
 
   // Reverse: r[k] = r[k-1]^2, so adj r[k-1] = G r[k-1]' + r[k-1]' G.
-  // The reverse is linear in G, so an exact power-of-2 scale of G is free,
-  // and it absorbs the 2^-s of A = 2^-s A_in. The adjoints move from about
-  // |G| toward |G| |exp(A)| as they run back through the squarings, and the
-  // Pade adjoints scale them by up to 6e16 either way. A fixed target for G
-  // fails at one end of the range: scaling G to 1 overflowed for A = 709,
-  // G = 1e-200 (pullback 8.2e107), and leaving G alone overflowed for
-  // A = 700, G = 1.5e4 (pullback 1.5e308) once the squarings had grown it
-  // by 2^s. So G is scaled until |G| and |G| |exp(A)| sit either side of
-  // 1, with log2 |exp(A)| estimated from the approximant squared s - 1
-  // times. Both then lie within about 2^±520 of 1.
-  const double rmax = r[s > 0 ? s - 1 : 0].cwiseAbs().maxCoeff();
-  const double gmax = g.cwiseAbs().maxCoeff();
-  int log2_exp = 0;
-  if (rmax > 0 && std::isfinite(rmax))
-    log2_exp = (s > 0 ? 2 : 1) * std::ilogb(rmax);
-  int exp_g = 0;  // G is scaled by 2^-exp_g
-  if (gmax > 0 && std::isfinite(gmax))
-    exp_g = std::ilogb(gmax) + log2_exp / 2 + s;
-  MatD gk = g.unaryExpr([exp_g](double x) { return std::ldexp(x, -exp_g); });
+  // The reverse is linear in G, so the adjoints may carry an exact power
+  // of 2: the true adjoint is the computed one times 2^shift, and shift
+  // starts at -s for the 2^-s of A = 2^-s A_in. The
+  // adjoints move from about |G| toward |G| |exp(A)| through the squarings,
+  // and the directions that exp(A) contracts and expands can differ by far
+  // more than the double range, so any one scale chosen up front fails for
+  // some G: A = 709, G = 1e-200 overflowed, and scaling G by |exp(A)| set
+  // the pullback of A = diag(700, -700, 0), G = diag(0, 1e300, 0) to 0
+  // rather than 9.9e-5. So the adjoint is renormalized whenever its largest
+  // entry leaves [1e-100, 1e100], at the start and after each step. One
+  // scale still cannot hold entries of G further apart than the double
+  // range: G = diag(1e-300, 1e300, 0) on the same A loses the 1e-300 entry,
+  // whose pullback is 1.0e4.
+  int shift = -s;
+  MatD gk = g;
+  normalize_pow2(gk, &shift);
   for (int k = s; k >= 1; --k) {
     const MatD& prev = r[k - 1];
     gk = (gk * prev.transpose() + prev.transpose() * gk).eval();
+    normalize_pow2(gk, &shift);
   }
   // R = D^-1 N, N = U + V, D = V - U: W = D^-T G, adj N = W, adj D = -W R'.
-  const MatD w = denom.transpose().solve(gk);
+  MatD w = denom.transpose().solve(gk);
+  normalize_pow2(w, &shift);
   const MatD w_rt = w * r[0].transpose();
   const MatD u_b = w + w_rt;
   const MatD v_b = w - w_rt;
@@ -346,14 +411,16 @@ void matrix_exp_pade_bwd(const CMapM& a_in, const CMapM& g, MapM adj) {
   }
   // A2 = A A.
   a_b += p_b[1] * a.transpose() + a.transpose() * p_b[1];
-  // A = 2^-s A_in, and G was scaled by 2^-exp_g.
-  const int back = exp_g - s;
-  adj += a_b.unaryExpr([back](double x) { return std::ldexp(x, back); });
+  // Undo the power-of-2 scaling, including the 2^-s of A = 2^-s A_in.
+  adj += a_b.unaryExpr([shift](double x) { return std::ldexp(x, shift); });
 }
 
 void matrix_exp_bwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
   if (!ctx.in_adj[0].data || n == 0) return;
+  // A zero seed pulls back to exactly zero, even where exp(A) overflows.
+  const double* gp = ctx.out_adj_vec.data;
+  if (std::all_of(gp, gp + n * n, [](double x) { return x == 0; })) return;
   const CMapM a(ctx.in[0].data, n, n);
   const double* m = ctx.in[0].data;
   // The forward's choice in stan::math::matrix_exp.

@@ -935,6 +935,7 @@ static void expect_pullback(const char* what, const Mat& adj,
 // backwards. The matrix_exp values are the upper right block of the
 // exponential of [[A', G], [0, A']], computed with mpmath at 80 digits.
 static void test_matrix_pullback_edges() {
+  constexpr double ME_TOL = 4e-16;
   using namespace stanli;
   // Nearly repeated real eigenvalues: the forward takes the 2 x 2 closed
   // form, whose own derivative divides by the eigenvalue gap twice (it gave
@@ -1006,6 +1007,125 @@ static void test_matrix_pullback_edges() {
   expect_pullback("matrix_exp A=709 G=1",
                   square_pullback(OP_MATRIX_EXP, 1, {709}, {1}),
                   {8.2184074615549724e+307}, 5e-13);
+  // Real eigenvalues far apart take the 2 x 2 closed form, whose
+  // e^mu (cosh(delta) s + sinh(delta) / delta t) cancelled terms of 1e17
+  // here: A = diag(40, 0), G = diag(0, 1) gave (-4, 4) for (0, 1).
+  const std::initializer_list<double> e22 = {0, 0, 0, 1};
+  expect_pullback("matrix_exp diag(40, 0) G=E22",
+                  square_pullback(OP_MATRIX_EXP, 2, {40, 0, 0, 0}, e22),
+                  {0, 0, 0, 1}, 0);
+  expect_pullback(
+      "matrix_exp diag(0, 40) G=E11",
+      square_pullback(OP_MATRIX_EXP, 2, {0, 0, 0, 40}, {1, 0, 0, 0}),
+      {1, 0, 0, 0}, 0);
+  expect_pullback("matrix_exp diag(40, 0)",
+                  square_pullback(OP_MATRIX_EXP, 2, {40, 0, 0, 0}, g),
+                  {2.3538526683701998541e+17, 7.6500211722031497546e+15,
+                   -4.1192421696478494658e+15, 0.4000000000000000222},
+                  ME_TOL);
+  expect_pullback("matrix_exp [[40, 1], [0, 0]] G=E22",
+                  square_pullback(OP_MATRIX_EXP, 2, {40, 1, 0, 0}, e22),
+                  {0, 0, 1.4711579177313746525e+14, 1.0}, ME_TOL);
+  {
+    // Relative to the small entry, not the largest.
+    const Mat adj = square_pullback(OP_MATRIX_EXP, 2, {40, 1, 0, 0}, e22);
+    if (!(std::abs(adj(1, 1) - 1) <= ME_TOL) && ++failures < 12)
+      std::printf("FAIL matrix_exp [[40, 1], [0, 0]] (1,1) got %.17g\n",
+                  adj(1, 1));
+  }
+  expect_pullback("matrix_exp [[40, 1], [0, 0]]",
+                  square_pullback(OP_MATRIX_EXP, 2, {40, 1, 0, 0}, g),
+                  {2.4284403747991805645e+17, 7.6500211722031497546e+15,
+                   1.8588080290535924768e+15, 1.9125052930507911136e+14},
+                  ME_TOL);
+  expect_pullback("matrix_exp [[40, 1e-10], [1e-10, 0]]",
+                  square_pullback(OP_MATRIX_EXP, 2, {40, 1e-10, 1e-10, 0}, g),
+                  {2.3538526683736423636e+17, 7.6500211727827859742e+15,
+                   -4.1192421690682132462e+15, 8827.3475078152727238},
+                  ME_TOL);
+  expect_pullback("matrix_exp [[40, 1e-10], [1e-10, 0]] G=E22",
+                  square_pullback(OP_MATRIX_EXP, 2, {40, 1e-10, 1e-10, 0}, e22),
+                  {1.3976000218448062718e-6, 14711.579177313747061,
+                   14711.579177313747061, 1.0000000735578958866},
+                  ME_TOL);
+  // Non-normal matrices with delta = 15.6, 47.4 and 300, with both signs of
+  // a - d. exp(lambda) is only as accurate as lambda, and an ulp of A moves
+  // lambda by about eps |lambda|: 6.6e-15 at lambda = 29.6 and 1.3e-14 at
+  // 58.4. The kernel measured 6.4e-16 and 2.8e-15 of scale here, and 4.9e-16
+  // for the lambda = 10 of the matrices with a -590 on the diagonal.
+  expect_pullback("matrix_exp [[30, 4], [-3, -2]]",
+                  square_pullback(OP_MATRIX_EXP, 2, {30, 4, -3, -2}, g),
+                  {9.1242696720821161574e+12, -5.427382028722056475e+11,
+                   9.6549473263261319301e+11, -5.0750961796823130928e+10},
+                  1e-15);
+  expect_pullback("matrix_exp [[60, -5], [30, -38]]",
+                  square_pullback(OP_MATRIX_EXP, 2, {60, -5, 30, -38}, g),
+                  {1.7715903288274350898e+25, 5.8157209002431446304e+24,
+                   -1.0920990795464553474e+24, -3.5552097059241259831e+23},
+                  4e-15);
+  expect_pullback("matrix_exp [[10, 2], [3, -590]]",
+                  square_pullback(OP_MATRIX_EXP, 2, {10, 2, 3, -590}, g),
+                  {22265.747284023687843, 159.4175235212782199,
+                   48.188724626168060858, 0.40123907765184234096},
+                  1e-15);
+  expect_pullback("matrix_exp [[-590, 3], [2, 10]]",
+                  square_pullback(OP_MATRIX_EXP, 2, {-590, 3, 2, 10}, g),
+                  {0.30508493319784006792, 78.247656400959110002,
+                   19.113502923834730985, 8991.7462907786298547},
+                  1e-15);
+  expect_pullback(
+      "matrix_exp [[-590, 3], [2, 10]] G=E11",
+      square_pullback(OP_MATRIX_EXP, 2, {-590, 3, 2, 10}, {1, 0, 0, 0}),
+      {0.0012420463992445219695, 0.12482259405368497093, 0.1872338910805274564,
+       0.36953661057872327555},
+      1e-15);
+  // Seeds near the double range limits in the 2 x 2 closed form: g00 + g11
+  // overflowed for 1e308 I.
+  expect_pullback(
+      "matrix_exp diag(-1, -2) G=1e308 I",
+      square_pullback(OP_MATRIX_EXP, 2, {-1, 0, 0, -2}, {1e308, 0, 0, 1e308}),
+      {3.6787944117144232563e+307, 0, 0, 1.3533528323661269338e+307}, ME_TOL);
+  // Subnormal results: the bound is half the spacing of subnormals,
+  // 2.5e-324, against 3.7e-311.
+  expect_pullback(
+      "matrix_exp diag(-1, -2) G=1e-310 I",
+      square_pullback(OP_MATRIX_EXP, 2, {-1, 0, 0, -2}, {1e-310, 0, 0, 1e-310}),
+      {3.678794411714411977e-311, 0, 0, 1.3533528323661227844e-311}, 1e-13);
+  // Eigenvalues that expand and contract past the double range: scaling G
+  // by |exp(A)| up front set the contracting direction's pullback to 0.
+  expect_pullback(
+      "matrix_exp diag(700, -700, 0) G=1e300 E22",
+      square_pullback(OP_MATRIX_EXP, 3, {700, 0, 0, 0, -700, 0, 0, 0, 0},
+                      {0, 0, 0, 0, 1e300, 0, 0, 0, 0}),
+      {0, 0, 0, 0, 9.8596765437597713744e-5, 0, 0, 0, 0}, 5e-13);
+  expect_pullback(
+      "matrix_exp diag(700, -700, 0) G=1e-300 E11",
+      square_pullback(OP_MATRIX_EXP, 3, {700, 0, 0, 0, -700, 0, 0, 0, 0},
+                      {1e-300, 0, 0, 0, 0, 0, 0, 0, 0}),
+      {10142.320547350045349, 0, 0, 0, 0, 0, 0, 0, 0}, 5e-13);
+  // A zero seed pulls back to exactly zero, with no NaN from the scaling.
+  for (int n : {1, 2, 3}) {
+    const Mat a = Mat::Constant(n, n, 700.0) + 3 * Mat::Identity(n, n);
+    Mat g0 = Mat::Zero(n, n), out(n, n), adj = Mat::Zero(n, n);
+    for (const Mat& am : {a, Mat(-a), Mat(Mat::Identity(n, n))}) {
+      Mat ac = am;
+      KernelCtx ctx;
+      int dims[] = {n};
+      ctx.n_in = 1;
+      ctx.idata = dims;
+      ctx.n_idata = 1;
+      ctx.in[0] = {ac.data(), n * n};
+      ctx.in_adj[0] = {adj.data(), n * n};
+      ctx.out = {out.data(), n * n};
+      ctx.out_adj_vec = {g0.data(), n * n};
+      const Kernel& k = *find_kernel(OP_MATRIX_EXP);
+      k.forward(ctx);
+      k.backward(ctx);
+      for (int i = 0; i < n * n; ++i)
+        if (adj.data()[i] != 0 && ++failures < 12)
+          std::printf("FAIL matrix_exp n=%d G=0 got %.17g\n", n, adj.data()[i]);
+    }
+  }
   // inverse_spd symmetrizes its adjoint; (x + x) / 2 overflowed a finite
   // diagonal adjoint near the double maximum.
   const Mat spd = square_pullback(OP_INVERSE_SPD, 1, {1}, {1e308});
