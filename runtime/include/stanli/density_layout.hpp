@@ -201,24 +201,6 @@ inline void append_vectorized_layout(std::vector<int>& idata, int width,
   return v;
 }
 
-struct Kernel;
-struct KernelCtx;
-
-// Payload of a scalar/vector discrete density call in log_prob whose integer
-// arguments are runtime values (e.g., y[i] inside a rolled loop).
-struct RuntimeOutcomeCall {
-  const Kernel* kernel = nullptr;
-  uint16_t opcode = 0;
-  uint8_t variant = 0;
-  int n_int = 0;
-  std::vector<int> idata;
-  std::vector<std::pair<int32_t, int32_t>> slots;
-};
-
-namespace ir {
-void runtime_outcome_fwd(KernelCtx& ctx);
-}
-
 }  // namespace stanli
 
 #endif

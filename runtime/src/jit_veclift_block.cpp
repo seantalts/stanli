@@ -1601,7 +1601,7 @@ struct BlockGen {
     }
     plan_runs();
 
-    // lo, hi -> trip as ForBlockCheck and exec_for_64 compute them.
+    // lo, hi -> trip as ForBlockCheck and ForFwdInit compute them.
     const Value lo = b().f64_to_i64(e.get(e.in(op, 0)));
     const Value hi = b().f64_to_i64(e.get(e.in(op, 1)));
     lo_ = lo;

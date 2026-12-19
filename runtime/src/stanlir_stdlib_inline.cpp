@@ -399,29 +399,23 @@ ValueId emit_mir_density_empty(const StdlibDensity& d, Builder& b, uint32_t fn,
 namespace {
 
 // The stdlib density that a kernel call computes, and how its integer
-// arguments arrive: in the site's idata, as runtime values of input 0 in
-// log_prob (RuntimeOutcomeCall), or as runtime values of input 0 in
-// write_array (RuntimeIntDensity). opcode is 0 for any other call.
+// arguments arrive: in the site's idata, or as runtime values of input 0
+// (RuntimeIntDensity, planned in log_prob or unplanned in write_array).
+// opcode is 0 for any other call.
 struct DensityCallOf {
   uint16_t opcode = 0;
   DensityMode mode;
-  const RuntimeOutcomeCall* outcome = nullptr;
   const RuntimeIntDensity* ints = nullptr;
 };
 DensityCallOf density_call_of(const KernelSite& site) {
   DensityCallOf dc;
   if (site.opcode == OP_RUNTIME_INT_DENSITY) {
     if (site.udata == nullptr) return dc;
-    if (site.forward == &runtime_outcome_fwd) {
-      dc.outcome = static_cast<const RuntimeOutcomeCall*>(site.udata.get());
-      dc.opcode = dc.outcome->opcode;
-      dc.mode = DensityMode::of(dc.outcome->variant);
-    } else {
-      dc.ints = static_cast<const RuntimeIntDensity*>(site.udata.get());
-      dc.opcode = dc.ints->spec->opcode;
-      // write_array: no autodiff argument.
-      dc.mode = DensityMode{0, false, dc.ints->propto};
-    }
+    dc.ints = static_cast<const RuntimeIntDensity*>(site.udata.get());
+    dc.opcode = dc.ints->opcode();
+    // write_array: no autodiff argument.
+    dc.mode = dc.ints->planned() ? DensityMode::of(dc.ints->variant)
+                                 : DensityMode{0, false, dc.ints->propto};
   } else {
     dc.opcode = site.opcode;
     dc.mode = DensityMode::of(site.variant);
@@ -487,7 +481,6 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
     if (dc.opcode == 0) return no;
     const uint16_t opcode = dc.opcode;
     const int n_int = stdlib_density_n_int(opcode);
-    const RuntimeOutcomeCall* rcall = dc.outcome;
     const DensityMode mode = dc.mode;
     const Type& out_t = m.type(m.out(op, 0));
     if (out_t.size_class != SizeClass::Static || out_t.elem != Elem::F64)
@@ -511,14 +504,20 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
         if (dc.ints->arguments[(size_t)k].integer != (k < n_int)) return no;
       for (int k = 0; k < n_int; ++k)
         if (!take(dc.ints->arguments[(size_t)k].len)) return no;
-      first_real = 1;
-    } else if (rcall) {
-      // Lowerer::runtime_outcome_density takes scalar integers only.
-      if (rcall->n_int != n_int || op.n_in < 1) return no;
-      const Type& it0 = m.type(m.in(op, 0));
-      if (it0.size_class != SizeClass::Static || it0.elem != Elem::F64 ||
-          (int)rcall->slots.size() != n_int || it0.size() != n_int)
-        return no;
+      // A planned call takes one scalar per integer argument. Its slots
+      // write each of them into idata any number of times: once per element
+      // of a vector argument that the outcome broadcasts over, or never
+      // when that vector is empty. The inlined form reads the integers from
+      // input 0 itself and broadcasts them as the density does, so only
+      // the slots' sources need checking.
+      if (dc.ints->planned()) {
+        const Type& it0 = m.type(m.in(op, 0));
+        if (it0.size_class != SizeClass::Static || it0.elem != Elem::F64 ||
+            it0.size() != n_int)
+          return no;
+        for (const auto& slot : dc.ints->slots)
+          if (slot.second < 0 || slot.second >= n_int) return no;
+      }
       first_real = 1;
     } else if (n_int == 1) {
       if (!take((int64_t)site.idata.size())) return no;
@@ -634,40 +633,20 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
         const bool int_is_data = stage.of(ins[0]).kind != Stage::Gradient;
         for (int j = 0; j < n_int; ++j) {
           const RuntimeIntDensity::Argument& a = dc.ints->arguments[(size_t)j];
-          const ValueId v =
-              a.len == 1
-                  ? b.emit1(OpKind::Extract, 0,
-                            {ins[0], b.constant_i32((int32_t)a.offset)},
-                            Type::scalar(Elem::F64))
-                  : b.gather_run(ins[0], b.constant_i32((int32_t)a.offset),
-                                 (int32_t)a.len);
+          ValueId v = ins[0];
+          if (a.len != 1)
+            v = b.gather_run(ins[0], b.constant_i32((int32_t)a.offset),
+                             (int32_t)a.len);
+          else if (m.type(ins[0]).rank != 0)
+            v = b.emit1(OpKind::Extract, 0,
+                        {ins[0], b.constant_i32((int32_t)a.offset)},
+                        Type::scalar(Elem::F64));
           full_args.push_back(b.cast(CastOp::ToI32, v));
           if (int_is_data) data_mask |= 1u << j;
         }
         for (size_t k = 1; k < ins.size(); ++k) {
           if (stage.of(ins[k]).kind != Stage::Gradient)
             data_mask |= 1u << (n_int + (int)(k - 1));
-          full_args.push_back(ins[k]);
-        }
-      } else if (dc.outcome) {
-        const RuntimeOutcomeCall& call = *dc.outcome;
-        full_active = (uint8_t)(mode.active << call.n_int);
-        const bool int_is_data = stage.of(ins[0]).kind != Stage::Gradient;
-        if (call.n_int == 1) {
-          full_args.push_back(b.cast(CastOp::ToI32, ins[0]));
-          if (int_is_data) data_mask |= 1u;
-        } else {
-          for (int j = 0; j < call.n_int; ++j) {
-            const ValueId elem =
-                b.emit1(OpKind::Extract, 0, {ins[0], b.constant_i32(j)},
-                        Type::scalar(Elem::F64));
-            full_args.push_back(b.cast(CastOp::ToI32, elem));
-            if (int_is_data) data_mask |= 1u << j;
-          }
-        }
-        for (size_t k = 1; k < ins.size(); ++k) {
-          if (stage.of(ins[k]).kind != Stage::Gradient)
-            data_mask |= 1u << (call.n_int + (int)(k - 1));
           full_args.push_back(ins[k]);
         }
       } else {

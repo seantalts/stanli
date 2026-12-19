@@ -8,6 +8,7 @@
 #include "expect.hpp"
 
 #include <stanli/block_math.hpp>
+#include <stanli/density_registry.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
@@ -4053,6 +4054,614 @@ void test_model_loop_snapshot_unroll() {
   }
 }
 
+// A rolled loop of discrete densities whose outcomes are data (y[i]) keeps
+// the loop: lowering passes the outcomes as runtime values
+// (OP_RUNTIME_INT_DENSITY), and vectorize_loops packs the trips' outcomes
+// into the idata of one vector call, as pass_reroll_densities did for the
+// unrolled copies. When only the outcome varies by trip, each distinct
+// outcome takes one scalar call, which the target adds times its count.
+void test_model_rolled_discrete_outcomes() {
+  constexpr int N = 5;
+  const UnsizedView kIntArr{1, UnsizedLeaf::Int};
+  const std::vector<long> y01{1, 0, 0, 1, 1}, yb{2, 0, 3, 1, 4},
+      trials{3, 2, 5, 1, 4}, yo{1, 3, 1, 2, 3};
+  const std::vector<double> xs{0.3, -1.2, 0.8, 0.1, -0.4}, cuts{-0.5, 0.7};
+  const double a = 0.25;
+  auto at_i = [&](const char* name, UnsizedView t, bool data) {
+    return index(var(name, t, data), {single(var("i", kInt))},
+                 t.leaf == UnsizedLeaf::Int ? kInt : kReal);
+  };
+  struct Case {
+    std::string name;
+    Expr call;
+    uint16_t opcode;
+    // The vector call's idata, or empty for the repeated-outcome case.
+    std::vector<int32_t> idata;
+    int scalar_calls;
+    double want_lp;
+  };
+  std::vector<Case> cases;
+  {
+    Expr call = fun(
+        "bernoulli_logit_lpmf",
+        {at_i("y01", kIntArr, true), add(var("a"), at_i("x", kVec, false))});
+    call.fn_suffix = mir::FnSuffix::Lpmf;
+    double lp = 0;
+    for (int i = 0; i < N; ++i)
+      lp += stan::math::bernoulli_logit_lpmf((int)y01[i], a + xs[i]);
+    cases.push_back({"bernoulli_logit",
+                     call,
+                     OP_BERNOULLI_LOGIT_LPMF,
+                     {1, 0, 0, 1, 1},
+                     0,
+                     lp});
+  }
+  {
+    Expr call = fun("binomial_logit_lpmf",
+                    {at_i("yb", kIntArr, true), at_i("trials", kIntArr, true),
+                     at_i("x", kVec, false)});
+    call.fn_suffix = mir::FnSuffix::Lpmf;
+    double lp = 0;
+    for (int i = 0; i < N; ++i)
+      lp += stan::math::binomial_logit_lpmf((int)yb[i], (int)trials[i], xs[i]);
+    cases.push_back({"binomial_logit",
+                     call,
+                     OP_BINOMIAL_LOGIT_LPMF,
+                     {N, 2, 0, 3, 1, 4, N, 3, 2, 5, 1, 4, 0},
+                     0,
+                     lp});
+  }
+  {
+    Expr call = fun("ordered_logistic_lpmf",
+                    {at_i("yo", kIntArr, true), var("a"), var("c", kVec)});
+    call.fn_suffix = mir::FnSuffix::Lpmf;
+    Eigen::VectorXd c(2);
+    c << cuts[0], cuts[1];
+    double lp = 0;
+    for (int i = 0; i < N; ++i)
+      lp += stan::math::ordered_logistic_lpmf((int)yo[i], a, c);
+    cases.push_back(
+        {"ordered_logistic", call, OP_ORDERED_LOGISTIC_LPMF, {}, 3, lp});
+  }
+  for (const Case& cv : cases) {
+    const std::string what = "rolled discrete outcomes " + cv.name;
+    std::vector<Stmt> body = {
+        for_("i", lit_int(1), lit_int(N), {target(cv.call)})};
+    MirIslandOptions o;
+    o.bind_extern = [](const std::string& name, OuterValue* ov) {
+      if (name == "a") {
+        *ov = scalar_in();
+        return true;
+      }
+      if (name == "x") {
+        *ov = vector_in(N);
+        return true;
+      }
+      if (name == "c") {
+        *ov = vector_in(2);
+        return true;
+      }
+      return false;
+    };
+    o.extern_ints = [&](const Expr& e, std::vector<long>* vals,
+                        std::vector<int64_t>* dims) {
+      if (e.kind != Expr::Var) return false;
+      const std::map<std::string, const std::vector<long>*> ints = {
+          {"y01", &y01}, {"yb", &yb}, {"trials", &trials}, {"yo", &yo}};
+      const auto it = ints.find(e.name);
+      if (it == ints.end()) return false;
+      *vals = *it->second;
+      *dims = {N};
+      return true;
+    };
+    ModelPasses passes;
+    passes.enabled = true;
+    passes.vectorize_for_interp = true;
+    int lowered_runtime = 0, vectorized_runtime = -1, vector_calls = 0,
+        scalar_calls = 0;
+    passes.after_stage = [&](const char* name, const Module& m, uint32_t fn) {
+      const std::string stage = name;
+      if (stage != "lower" && stage != "vectorize_for_interp") return;
+      std::vector<ir::Op> calls;
+      const std::function<void(RegionId)> walk = [&](RegionId r) {
+        for (OpId oi : m.region(r).ops) {
+          const ir::Op op = m.op(oi);
+          if (op.kind == OpKind::CallKernel) calls.push_back(op);
+          for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+        }
+      };
+      walk(m.functions[fn].body);
+      int runtime = 0;
+      for (const ir::Op& op : calls) {
+        const KernelSite& site = m.sites[op.aux];
+        runtime += site.opcode == OP_RUNTIME_INT_DENSITY;
+        if (stage != "vectorize_for_interp" || site.opcode != cv.opcode)
+          continue;
+        if (!cv.idata.empty() &&
+            std::vector<int32_t>(site.idata.begin(), site.idata.end()) ==
+                cv.idata)
+          ++vector_calls;
+        if (site.in_len[0] == 1) ++scalar_calls;
+      }
+      (stage == "lower" ? lowered_runtime : vectorized_runtime) = runtime;
+    };
+    Island is;
+    is.res = lower_mir_model(body, o, passes);
+    is.values = {{"a", {a}}, {"x", xs}, {"c", cuts}};
+    if (!lowered(what, is)) continue;
+    expect_true(what + ": the loop stays rolled", lowered_runtime >= 1);
+    expect_eq(what + ": no runtime outcome after vectorizing",
+              vectorized_runtime, 0);
+    if (cv.idata.empty())
+      expect_eq(what + ": one call per distinct outcome", scalar_calls,
+                cv.scalar_calls);
+    else
+      expect_true(what + ": one vector call", vector_calls >= 1);
+    const Run r = run(is, is.inputs(), {});
+    close(what + " lp", r.lp, cv.want_lp, 1e-12);
+    check_fd(what, is, is.inputs(), {});
+  }
+  // A body that branches on the outcome unrolls, so that each copy folds
+  // its branch: no runtime outcome reaches the lowered program.
+  {
+    const std::string what = "rolled discrete outcomes branch";
+    Expr call = fun("bernoulli_logit_lpmf",
+                    {at_i("y01", kIntArr, true), at_i("x", kVec, false)});
+    call.fn_suffix = mir::FnSuffix::Lpmf;
+    std::vector<Stmt> body = {
+        for_("i", lit_int(1), lit_int(N),
+             {if_(cmp("Equals__", at_i("y01", kIntArr, true), lit_int(1)),
+                  {target(call)})})};
+    MirIslandOptions o;
+    o.bind_extern = [](const std::string& name, OuterValue* ov) {
+      if (name != "x") return false;
+      *ov = vector_in(N);
+      return true;
+    };
+    o.extern_ints = [&](const Expr& e, std::vector<long>* vals,
+                        std::vector<int64_t>* dims) {
+      if (e.kind != Expr::Var || e.name != "y01") return false;
+      *vals = y01;
+      *dims = {N};
+      return true;
+    };
+    ModelPasses passes;
+    passes.enabled = true;
+    passes.vectorize_for_interp = true;
+    int runtime = -1;
+    passes.after_stage = [&](const char* name, const Module& m, uint32_t fn) {
+      if (std::string(name) != "lower") return;
+      runtime = 0;
+      const std::function<void(RegionId)> walk = [&](RegionId r) {
+        for (OpId oi : m.region(r).ops) {
+          const ir::Op op = m.op(oi);
+          runtime += op.kind == OpKind::CallKernel &&
+                     m.sites[op.aux].opcode == OP_RUNTIME_INT_DENSITY;
+          for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+        }
+      };
+      walk(m.functions[fn].body);
+    };
+    Island is;
+    is.res = lower_mir_model(body, o, passes);
+    is.values = {{"x", xs}};
+    if (lowered(what, is)) {
+      expect_eq(what + ": the loop unrolls", runtime, 0);
+      double lp = 0;
+      for (int i = 0; i < N; ++i)
+        if (y01[i] == 1) lp += stan::math::bernoulli_logit_lpmf(1, xs[i]);
+      close(what + " lp", run(is, is.inputs(), {}).lp, lp, 1e-12);
+    }
+  }
+}
+
+// Rolled discrete-outcome loops at the edges of what
+// runtime_outcome_density and vectorize_loops take. Each case lowers the
+// loop twice: as the vectorizer leaves it, and with vectorize_for_interp
+// off, where each trip makes its own call, as Stan does. The two must give
+// the same target and gradient.
+struct RolledOutcomeModel {
+  Island is;
+  // OP_RUNTIME_INT_DENSITY calls after lowering and after stdlib inlining
+  // (-1: the stage did not run), and in the final program.
+  int lowered = -1;
+  int after_inline = -1;
+  int in_program = 0;
+  // Of those in the final program, the planned calls with a backward
+  // (runtime_int_density_bwd).
+  int planned_bwd = 0;
+  // Kernel calls of `opcode` after the vectorizer: all, and scalar ones.
+  int vector_calls = 0;
+  int scalar_calls = 0;
+};
+
+int count_runtime_int_densities(const Module& m, RegionId r,
+                                int* planned_bwd = nullptr) {
+  int n = 0;
+  for (OpId oi : m.region(r).ops) {
+    const ir::Op op = m.op(oi);
+    if (op.kind == OpKind::CallKernel &&
+        m.sites[op.aux].opcode == OP_RUNTIME_INT_DENSITY) {
+      ++n;
+      if (planned_bwd && m.sites[op.aux].backward == &runtime_int_density_bwd)
+        ++*planned_bwd;
+    }
+    for (int k = 0; k < op.n_regions; ++k)
+      n += count_runtime_int_densities(m, op.region_id(k), planned_bwd);
+  }
+  return n;
+}
+
+RolledOutcomeModel lower_rolled_outcomes(
+    const std::vector<Stmt>& body, const std::map<std::string, OuterValue>& ext,
+    const std::map<std::string, std::vector<long>>& ints,
+    const std::map<std::string, std::vector<double>>& values, bool vectorize,
+    uint16_t opcode = 0, const FunMap* funs = nullptr) {
+  RolledOutcomeModel out;
+  MirIslandOptions o;
+  o.funs = funs;
+  o.bind_extern = [ext](const std::string& name, OuterValue* ov) {
+    const auto it = ext.find(name);
+    if (it == ext.end()) return false;
+    *ov = it->second;
+    return true;
+  };
+  o.extern_ints = [ints](const Expr& e, std::vector<long>* vals,
+                         std::vector<int64_t>* dims) {
+    if (e.kind != Expr::Var) return false;
+    const auto it = ints.find(e.name);
+    if (it == ints.end()) return false;
+    *vals = it->second;
+    *dims = {(int64_t)it->second.size()};
+    return true;
+  };
+  ModelPasses passes;
+  passes.enabled = true;
+  passes.vectorize_for_interp = vectorize;
+  passes.after_stage = [&](const char* name, const Module& m, uint32_t fn) {
+    const std::string stage = name;
+    if (stage == "lower")
+      out.lowered = count_runtime_int_densities(m, m.functions[fn].body);
+    if (stage == "inline_stdlib_densities")
+      out.after_inline = count_runtime_int_densities(m, m.functions[fn].body);
+    if (stage != "vectorize_for_interp" || opcode == 0) return;
+    const std::function<void(RegionId)> walk = [&](RegionId r) {
+      for (OpId oi : m.region(r).ops) {
+        const ir::Op op = m.op(oi);
+        if (op.kind == OpKind::CallKernel && m.sites[op.aux].opcode == opcode) {
+          ++out.vector_calls;
+          out.scalar_calls += m.sites[op.aux].in_len[0] == 1;
+        }
+        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      }
+    };
+    walk(m.functions[fn].body);
+  };
+  out.is.res = lower_mir_model(body, o, passes);
+  out.is.values = values;
+  if (out.is.res.ok) {
+    const Module& m = *out.is.res.program->module;
+    for (const auto& f : m.functions)
+      out.in_program +=
+          count_runtime_int_densities(m, f.body, &out.planned_bwd);
+  }
+  return out;
+}
+
+// Equal, NaN equal to NaN and -inf to -inf.
+void same(const std::string& what, double got, double want, double rtol) {
+  if (std::isnan(got) && std::isnan(want)) return;
+  if (std::isinf(want) && got == want) return;
+  close(what, got, want, rtol);
+}
+
+// Lowers the loop with and without the vectorizer, checks both against
+// want_lp, and (with same_grad) checks that they give the same gradient.
+// Returns the vectorized model.
+RolledOutcomeModel check_rolled_outcomes(
+    const std::string& what, const std::vector<Stmt>& body,
+    const std::map<std::string, OuterValue>& ext,
+    const std::map<std::string, std::vector<long>>& ints,
+    const std::map<std::string, std::vector<double>>& values, double want_lp,
+    uint16_t opcode = 0, const FunMap* funs = nullptr, bool same_grad = true) {
+  RolledOutcomeModel vec =
+      lower_rolled_outcomes(body, ext, ints, values, true, opcode, funs);
+  const RolledOutcomeModel ref =
+      lower_rolled_outcomes(body, ext, ints, values, false, 0, funs);
+  if (!lowered(what + " (vectorized)", vec.is) ||
+      !lowered(what + " (per trip)", ref.is))
+    return vec;
+  const Run rv = run(vec.is, vec.is.inputs(), {});
+  const Run rr = run(ref.is, ref.is.inputs(), {});
+  same(what + " lp (vectorized)", rv.lp, want_lp, 1e-12);
+  same(what + " lp (per trip)", rr.lp, want_lp, 1e-12);
+  expect_eq(what + " gradient size", rv.grad.size(), rr.grad.size());
+  for (size_t k = 0; same_grad && k < rv.grad.size() && k < rr.grad.size(); ++k)
+    same(what + " grad[" + std::to_string(k) + "]", rv.grad[k], rr.grad[k],
+         1e-10);
+  if (std::isfinite(want_lp)) {
+    check_fd(what + " (vectorized)", vec.is, vec.is.inputs(), {});
+    check_fd(what + " (per trip)", ref.is, ref.is.inputs(), {});
+  }
+  return vec;
+}
+
+void test_model_rolled_discrete_outcome_edges() {
+  const UnsizedView kIntArr{1, UnsizedLeaf::Int};
+  auto at_i = [](const char* name, UnsizedView t) {
+    return index(var(name, t, t.leaf == UnsizedLeaf::Int),
+                 {single(var("i", kInt))},
+                 t.leaf == UnsizedLeaf::Int ? kInt : kReal);
+  };
+  auto lpmf = [](const char* name, std::vector<Expr> args) {
+    Expr call = fun(name, std::move(args));
+    call.fn_suffix = mir::FnSuffix::Lpmf;
+    return call;
+  };
+  auto loop = [](int n, std::vector<Stmt> body) {
+    return std::vector<Stmt>{
+        for_("i", lit_int(1), lit_int(n), std::move(body))};
+  };
+
+  // (a) A scalar outcome with a vector rate: Stan broadcasts the outcome
+  // over the rate's elements, so the planned call writes it into idata once
+  // per element, or not at all for an empty vector.
+  {
+    const std::vector<long> y{2, 0, 3};
+    const std::vector<double> a{0.3, -0.7};
+    double lp = 0;
+    for (long yi : y)
+      for (double aj : a) lp += stan::math::poisson_lpmf((int)yi, std::exp(aj));
+    const std::vector<Stmt> body = loop(
+        3,
+        {target(lpmf("poisson_lpmf", {at_i("y", kIntArr),
+                                      fun("exp", {var("a", kVec)}, kVec)}))});
+    const RolledOutcomeModel m = check_rolled_outcomes(
+        "rolled outcome broadcast", body, {{"a", vector_in(2)}}, {{"y", y}},
+        {{"a", a}}, lp);
+    expect_eq("rolled outcome broadcast: no runtime call after inlining",
+              m.after_inline, 0);
+  }
+  {
+    const std::vector<Stmt> body = loop(
+        3,
+        {target(lpmf("poisson_lpmf", {at_i("y", kIntArr),
+                                      fun("exp", {var("a", kVec)}, kVec)}))});
+    check_rolled_outcomes("rolled outcome empty rate", body,
+                          {{"a", vector_in(0)}}, {{"y", {2, 0, 3}}},
+                          {{"a", {}}}, 0.0);
+  }
+  // Two integer arguments with a vector probability as long as the loop,
+  // and one longer than it.
+  for (int trips : {2, 3}) {
+    const std::vector<long> y{1, 0, 2}, n{2, 1, 3};
+    const std::vector<double> v{0.4, -1.1};
+    double lp = 0;
+    for (int i = 0; i < trips; ++i)
+      for (double vj : v)
+        lp += stan::math::binomial_logit_lpmf((int)y[i], (int)n[i], vj);
+    const std::vector<Stmt> body = loop(
+        trips, {target(lpmf(
+                   "binomial_logit_lpmf",
+                   {at_i("y", kIntArr), at_i("n", kIntArr), var("v", kVec)}))});
+    check_rolled_outcomes(
+        "rolled outcome broadcast binomial_logit " + std::to_string(trips),
+        body, {{"v", vector_in(2)}}, {{"y", y}, {"n", n}}, {{"v", v}}, lp);
+  }
+
+  // (b) Support boundaries. poisson at a rate of 0 with an outcome of 1 is
+  // -inf. That boundary depends on a parameter, so the vector call returns
+  // -inf for the whole loop, as it does for a loop whose outcome is a
+  // constant and as pass_reroll_densities' call does for an unrolled loop:
+  // the target matches, and the gradient at a target of -inf is not used.
+  {
+    const std::vector<Stmt> body = loop(
+        2, {target(lpmf("poisson_lpmf",
+                        {at_i("y", kIntArr), mul(var("a"), var("i", kInt))}))});
+    check_rolled_outcomes("rolled outcome poisson rate 0", body,
+                          {{"a", scalar_in()}}, {{"y", {1, 0}}}, {{"a", {0.0}}},
+                          -std::numeric_limits<double>::infinity(), 0, nullptr,
+                          false);
+  }
+  // The same boundary on trip 1 only (rate a * (i - 1)): the vector call
+  // drops the partials of trips 2 and 3, which the trip-by-trip loop keeps,
+  // for a constant outcome and for a runtime one alike.
+  {
+    auto vector_grad = [&](const Expr& outcome, const std::vector<long>& y,
+                           bool vectorize, int* lowered_runtime) {
+      const Expr rate = mul(var("a"), sub(var("i", kInt), lit_int(1), kInt));
+      const RolledOutcomeModel m = lower_rolled_outcomes(
+          loop(3, {target(lpmf("poisson_lpmf", {outcome, rate}))}),
+          {{"a", scalar_in()}}, {{"y", y}}, {{"a", {0.5}}}, vectorize);
+      if (!lowered("rolled outcome poisson boundary", m.is))
+        return std::numeric_limits<double>::quiet_NaN();
+      const Run r = run(m.is, m.is.inputs(), {});
+      expect_true("rolled outcome poisson boundary lp",
+                  r.lp == -std::numeric_limits<double>::infinity());
+      if (lowered_runtime) *lowered_runtime = m.lowered;
+      return r.grad[0];
+    };
+    int runtime = 0;
+    const double constant = vector_grad(lit_int(1), {}, true, nullptr);
+    const double rolled =
+        vector_grad(at_i("y", kIntArr), {1, 2, 1}, true, &runtime);
+    expect_true("rolled outcome poisson boundary: a runtime outcome",
+                runtime >= 1);
+    same("rolled outcome poisson boundary: as for a constant outcome", rolled,
+         constant, 0);
+    expect_true(
+        "rolled outcome poisson boundary: per trip keeps partials",
+        vector_grad(at_i("y", kIntArr), {1, 2, 1}, false, nullptr) != 0);
+  }
+  // A loop that adds a broadcast term and a per-trip term.
+  {
+    const std::vector<long> y{2, 0, 3};
+    const std::vector<double> a{0.3, -0.7}, x{0.5, -0.2, 0.9};
+    double lp = 0;
+    for (size_t i = 0; i < y.size(); ++i) {
+      for (double aj : a)
+        lp += stan::math::poisson_lpmf((int)y[i], std::exp(aj));
+      lp += stan::math::poisson_lpmf((int)y[i], std::exp(x[i]));
+    }
+    const std::vector<Stmt> body = loop(
+        3, {target(lpmf("poisson_lpmf", {at_i("y", kIntArr),
+                                         fun("exp", {var("a", kVec)}, kVec)})),
+            target(lpmf("poisson_lpmf",
+                        {at_i("y", kIntArr), fun("exp", {at_i("x", kVec)})}))});
+    check_rolled_outcomes("rolled outcome broadcast and per trip", body,
+                          {{"a", vector_in(2)}, {"x", vector_in(3)}},
+                          {{"y", y}}, {{"a", a}, {"x", x}}, lp);
+  }
+  // beta_binomial returns -inf for an outcome outside 0..N, which the data
+  // decide: each trip keeps its own call, so the other trips keep their
+  // partials.
+  {
+    const std::vector<long> y{2, -1, 0, 1}, n{3, 2, 0, 4};
+    const double inf = std::numeric_limits<double>::infinity();
+    // Loop-invariant shapes: one call per distinct outcome.
+    const std::vector<Stmt> body =
+        loop(4, {target(lpmf("beta_binomial_lpmf",
+                             {at_i("y", kIntArr), at_i("n", kIntArr), var("al"),
+                              var("be")}))});
+    check_rolled_outcomes("rolled outcome beta_binomial negative", body,
+                          {{"al", scalar_in()}, {"be", scalar_in()}},
+                          {{"y", y}, {"n", n}}, {{"al", {1.5}}, {"be", {0.7}}},
+                          -inf);
+    // Shapes that vary by trip: one vector call.
+    const std::vector<Stmt> varying =
+        loop(4, {target(lpmf("beta_binomial_lpmf",
+                             {at_i("y", kIntArr), at_i("n", kIntArr),
+                              fun("exp", {at_i("x", kVec)}), var("be")}))});
+    const std::vector<double> x{0.2, -0.3, 0.5, 0.1};
+    check_rolled_outcomes("rolled outcome beta_binomial negative varying",
+                          varying, {{"x", vector_in(4)}, {"be", scalar_in()}},
+                          {{"y", y}, {"n", n}}, {{"x", x}, {"be", {0.7}}},
+                          -inf);
+    // The same trips without the negative outcome, zero trials included.
+    const std::vector<long> y_ok{2, 1, 0, 1};
+    double lp = 0;
+    for (int i = 0; i < 4; ++i)
+      lp += stan::math::beta_binomial_lpmf((int)y_ok[i], (int)n[i],
+                                           std::exp(x[(size_t)i]), 0.7);
+    const RolledOutcomeModel zero = check_rolled_outcomes(
+        "rolled outcome beta_binomial zero trials", varying,
+        {{"x", vector_in(4)}, {"be", scalar_in()}}, {{"y", y_ok}, {"n", n}},
+        {{"x", x}, {"be", {0.7}}}, lp, OP_BETA_BINOMIAL_LPMF);
+    expect_eq("rolled outcome beta_binomial zero trials: one vector call",
+              zero.vector_calls, 1);
+  }
+
+  // (c) Two integer arguments where only they vary: each distinct (y, n)
+  // pair takes one scalar call, added times its count. (1, 3) and (1, 4)
+  // share y but not n, so they stay apart.
+  {
+    const std::vector<long> y{1, 1, 1, 2, 1, 2}, n{3, 3, 4, 4, 3, 4};
+    const double th = 0.35;
+    double lp = 0;
+    for (size_t i = 0; i < y.size(); ++i)
+      lp += stan::math::binomial_logit_lpmf((int)y[i], (int)n[i], th);
+    const std::vector<Stmt> body = loop(
+        6, {target(lpmf("binomial_logit_lpmf",
+                        {at_i("y", kIntArr), at_i("n", kIntArr), var("th")}))});
+    const RolledOutcomeModel m = check_rolled_outcomes(
+        "rolled outcome repeated pairs", body, {{"th", scalar_in()}},
+        {{"y", y}, {"n", n}}, {{"th", {th}}}, lp, OP_BINOMIAL_LOGIT_LPMF);
+    expect_eq("rolled outcome repeated pairs: one call per pair",
+              m.scalar_calls, 3);
+    expect_eq("rolled outcome repeated pairs: no runtime call left",
+              m.in_program, 0);
+  }
+
+  // (d) A rate read from rep_matrix(alpha', N): the vectorizer reads alpha
+  // at the composed indices.
+  {
+    constexpr int N = 4;
+    const std::vector<long> y{0, 3, 1, 2};
+    const std::vector<double> alpha{0.2, -0.4}, x{0.1, 0.6, -0.5, 0.3};
+    double lp = 0;
+    for (int i = 0; i < N; ++i)
+      lp += stan::math::poisson_log_lpmf((int)y[(size_t)i],
+                                         alpha[1] + x[(size_t)i]);
+    const std::vector<Stmt> body = {
+        decl("M", "SMatrix", {lit_int(N), lit_int(2)}),
+        assign("M", fun("rep_matrix",
+                        {fun("transpose", {var("alpha", kVec)}, kRowVec),
+                         lit_int(N)},
+                        kMat)),
+        for_("i", lit_int(1), lit_int(N),
+             {target(lpmf("poisson_log_lpmf",
+                          {at_i("y", kIntArr),
+                           add(index(var("M", kMat), {single(var("i", kInt)),
+                                                      single(lit_int(2))}),
+                               at_i("x", kVec))}))})};
+    const RolledOutcomeModel m = check_rolled_outcomes(
+        "rolled outcome rep_matrix", body,
+        {{"alpha", vector_in(2)}, {"x", vector_in(N)}}, {{"y", y}},
+        {{"alpha", alpha}, {"x", x}}, lp, OP_POISSON_LOG_LPMF);
+    expect_true("rolled outcome rep_matrix: the loop stays rolled",
+                m.lowered >= 1);
+    expect_eq("rolled outcome rep_matrix: one vector call", m.vector_calls, 1);
+  }
+
+  // (e) A loop whose body calls foo_lp(y[i], x[i]), a statement that
+  // branches on the outcome inside the function: the loop unrolls, so each
+  // copy folds the branch.
+  {
+    constexpr int N = 5;
+    const std::vector<long> y{1, 0, 0, 1, 1};
+    const std::vector<double> x{0.3, -1.2, 0.8, 0.1, -0.4};
+    FunDef foo;
+    foo.name = "foo_lp";
+    foo.arg_names = {"yy", "xx"};
+    foo.arg_views = {kInt, kReal};
+    foo.arg_data_only = {true, false};
+    foo.body = {if_(cmp("Equals__", var("yy", kInt, true), lit_int(1)),
+                    {target(lpmf("bernoulli_logit_lpmf",
+                                 {var("yy", kInt, true), var("xx")}))})};
+    const FunMap funs{{"foo_lp", &foo}};
+    Stmt call;
+    call.kind = Stmt::NRFunApp;
+    call.fn_lib = Expr::Lib::UserDefined;
+    call.fn_name = "foo_lp";
+    call.fn_suffix = mir::FnSuffix::Target;
+    call.fn_args = {at_i("y", kIntArr), at_i("x", kVec)};
+    double lp = 0;
+    for (int i = 0; i < N; ++i)
+      if (y[(size_t)i] == 1)
+        lp += stan::math::bernoulli_logit_lpmf(1, x[(size_t)i]);
+    const RolledOutcomeModel m = check_rolled_outcomes(
+        "rolled outcome branched foo_lp", loop(N, {call}),
+        {{"x", vector_in(N)}}, {{"y", y}}, {{"x", x}}, lp, 0, &funs);
+    expect_eq("rolled outcome branched foo_lp: the loop unrolls", m.lowered, 0);
+  }
+
+  // (f) A planned call that stays to the end: poisson_lcdf has a kernel of
+  // its own, not a stdlib definition, so no pass replaces the call, and the
+  // gradient runs runtime_int_density_bwd. With a vector rate, the call
+  // writes each trip's outcome into idata once per element of the rate.
+  {
+    const std::vector<long> y{2, 0, 4, 1};
+    const std::vector<double> v{0.4, -0.9};
+    double lp = 0;
+    for (long yi : y)
+      for (double vj : v) lp += stan::math::poisson_lcdf((int)yi, std::exp(vj));
+    const std::vector<Stmt> body = loop(
+        4, {target(fun("poisson_lcdf", {at_i("y", kIntArr),
+                                        fun("exp", {var("v", kVec)}, kVec)}))});
+    for (bool vectorize : {false, true}) {
+      const std::string what = std::string("rolled outcome planned kernel") +
+                               (vectorize ? " (vectorized)" : "");
+      const RolledOutcomeModel m = lower_rolled_outcomes(
+          body, {{"v", vector_in(2)}}, {{"y", y}}, {{"v", v}}, vectorize);
+      if (!lowered(what, m.is)) continue;
+      expect_true(what + ": the loop stays rolled", m.lowered >= 1);
+      expect_true(what + ": runtime_int_density_bwd runs", m.planned_bwd >= 1);
+      close(what + " lp", run(m.is, m.is.inputs(), {}).lp, lp, 1e-12);
+      check_fd(what, m.is, m.is.inputs(), {});
+    }
+  }
+}
+
 void test_post_stdlib_target_fold() {
   // Lower a counted loop calling normal_lpdf(1.0 / i | mu, 1.3) with
   // vectorize_for_interp = false so the scalar density stays in the loop until
@@ -4478,6 +5087,9 @@ int main() {
       {"loops", test_loops},
       {"model_loop_refusal", test_model_loop_refusal},
       {"model_loop_snapshot_unroll", test_model_loop_snapshot_unroll},
+      {"model_rolled_discrete_outcomes", test_model_rolled_discrete_outcomes},
+      {"model_rolled_discrete_outcome_edges",
+       test_model_rolled_discrete_outcome_edges},
       {"model_loop_refusal_no_tls", test_model_loop_refusal_no_tls},
       {"break_continue", test_break_continue},
       {"function_return", test_function_return},

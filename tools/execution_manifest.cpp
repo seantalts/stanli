@@ -69,18 +69,11 @@ std::string type_text(const stanli::ir::Type& t) {
   return o.str();
 }
 
-// The density kernel inside an OP_RUNTIME_INT_DENSITY site, or 0. Two
-// payloads share the opcode, told apart by the forward function as
-// stanlir_stdlib_inline.cpp tells them apart: log_prob's RuntimeOutcomeCall
-// and write_array's RuntimeIntDensity.
+// The density kernel inside an OP_RUNTIME_INT_DENSITY site, or 0.
 uint16_t wrapped_density(const stanli::ir::KernelSite& site) {
   if (site.opcode != stanli::OP_RUNTIME_INT_DENSITY || !site.udata) return 0;
-  if (site.forward == &stanli::ir::runtime_outcome_fwd)
-    return static_cast<const stanli::RuntimeOutcomeCall*>(site.udata.get())
-        ->opcode;
-  const auto* call =
-      static_cast<const stanli::RuntimeIntDensity*>(site.udata.get());
-  return call->spec ? call->spec->opcode : 0;
+  return static_cast<const stanli::RuntimeIntDensity*>(site.udata.get())
+      ->opcode();
 }
 
 void print_region(std::ostringstream& o, const stanli::ir::Module& m,
@@ -202,19 +195,16 @@ void site_children(std::ostringstream& o, const stanli::ir::KernelSite& site,
     const uint16_t inner = wrapped_density(site);
     o << "runtime_int_density " << k
       << " inner=" << (inner ? stanli::opcode_name(inner) : "none");
-    if (site.forward == &stanli::ir::runtime_outcome_fwd) {
-      const auto& call = *static_cast<const stanli::RuntimeOutcomeCall*>(data);
-      o << " variant=" << (int)call.variant << " n_int=" << call.n_int
-        << " idata";
+    const auto& call = *static_cast<const stanli::RuntimeIntDensity*>(data);
+    o << " name=" << call.name << " propto=" << call.propto << " args";
+    for (const auto& a : call.arguments)
+      o << " " << (a.integer ? "int" : "real") << "(" << a.scalar << ","
+        << a.data_only << "," << a.offset << "," << a.len << ")";
+    if (call.planned()) {
+      o << " variant=" << (int)call.variant << " idata";
       for (int v : call.idata) o << " " << v;
       o << " slots";
       for (const auto& [at, arg] : call.slots) o << " " << at << ":" << arg;
-    } else {
-      const auto& call = *static_cast<const stanli::RuntimeIntDensity*>(data);
-      o << " name=" << call.name << " propto=" << call.propto << " args";
-      for (const auto& a : call.arguments)
-        o << " " << (a.integer ? "int" : "real") << "(" << a.scalar << ","
-          << a.data_only << "," << a.offset << "," << a.len << ")";
     }
     o << "\n";
   } else if (const stanli::RetainedCallback* cb =

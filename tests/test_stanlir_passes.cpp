@@ -8360,19 +8360,25 @@ void test_inline_int_error_messages() {
             expect_true(std::string(label) + " bind inner",
                         bind_kernel_site(OP_POISSON_LPMF, mode, {1}, 1, {0},
                                          nullptr, &inner));
-            auto payload = std::make_shared<RuntimeOutcomeCall>();
+            static const DensitySpec poisson{OP_POISSON_LPMF, 2, 1};
+            auto payload = std::make_shared<RuntimeIntDensity>();
+            payload->spec = &poisson;
+            payload->name = "poisson_lpmf";
+            RuntimeIntDensity::Argument y, lambda;
+            y.integer = y.scalar = true;
+            y.len = 1;
+            lambda.scalar = true;
+            payload->arguments = {y, lambda};
             payload->kernel = find_kernel(OP_POISSON_LPMF);
-            payload->opcode = OP_POISSON_LPMF;
             payload->variant = mode;
-            payload->n_int = 1;
             payload->idata = {0};
             payload->slots = {{0, 0}};
             KernelSite rt;
             rt.opcode = OP_RUNTIME_INT_DENSITY;
             rt.n_in = 2;
             rt.variant = mode;
-            rt.forward = &runtime_outcome_fwd;
-            rt.backward = inner.backward;
+            rt.forward = find_kernel(OP_RUNTIME_INT_DENSITY)->forward;
+            rt.backward = runtime_int_density_bwd;
             rt.scratch_len = inner.scratch_len;
             rt.in_len[0] = 1;
             rt.in_len[1] = 1;

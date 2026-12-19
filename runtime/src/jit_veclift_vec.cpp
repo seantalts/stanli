@@ -66,9 +66,10 @@ void h_pow_pb1(double* ca, double* cb, double a, double b, double y, double t,
   pow_rule((uint8_t)law, t, a, b, y, ca ? *ca : sink_a, cb ? *cb : sink_b);
 }
 
-// A compensated LogMix TernaryRule, as fold_each runs it: per element, the
-// three partials of log_mix_rule added to -0.0, each folded into its active
-// cell (and its compensation cell, if any). log_mix_rule cannot throw.
+// A compensated LogMix TernaryRule, as ColdCtx::exec_adj_accum runs it: per
+// element, the three partials of log_mix_rule added to -0.0, each folded into
+// its active cell (and its compensation cell, if any). log_mix_rule cannot
+// throw.
 void h_log_mix_fold(IrFrame* f, const AdjRuleSlot* r) noexcept {
   const double* const v = f->vals;
   double* const adj = f->adj;
@@ -571,8 +572,8 @@ struct VecGen {
     return true;
   }
 
-  // exec_adj_accum_cold's Scatter. Its running sum over equal consecutive
-  // indices adds in the same order as one add per element.
+  // The interpreter's Scatter (ColdCtx::exec_adj_accum): one add per
+  // element, in index order.
   bool adj_scatter(OpId oi, const Op& op, int depth) {
     if (op.n_in != 3) return false;
     const ValueId d = e.in(op, 0), s = e.in(op, 1), idx = e.in(op, 2);
@@ -1006,7 +1007,8 @@ struct VecGen {
   }
 
   // A compensated InsertPull with one scalar index into a scalar cell:
-  // fold_add(c, cx[at], e), then cx[at] = 0 (the interpreter's fold_each).
+  // fold_add(c, cx[at], e), then cx[at] = 0 (the interpreter's
+  // ColdCtx::exec_adj_accum).
   bool adj_fold_pull(OpId oi, const Op& op, int depth) {
     const ValueId d = e.in(op, 0), xp = e.in(op, 1);
     if (!e.has_cell(d) || !e.has_cell(xp) || op.n_in != 3 ||
@@ -1052,8 +1054,8 @@ struct VecGen {
     return true;
   }
 
-  // Compensated Whole, Slice and 1-D Index: fold_each's fold_add per term
-  // (a plain add where the cell has no compensation cell).
+  // Compensated Whole, Slice and 1-D Index: ColdCtx::exec_adj_accum's fold_add
+  // per term (a plain add where the cell has no compensation cell).
   bool adj_fold(OpId oi, const Op& op, int depth) {
     const AdjMode mode = (AdjMode)op.sub;
     if (mode == AdjMode::InsertPull) return adj_fold_pull(oi, op, depth);
@@ -1326,9 +1328,9 @@ struct VecGen {
   }
 
   // AdjAccum.DotRule: per active side, dot_pullback of the seed t and the
-  // other operand's run into the side's cells, as exec_adj_accum_cold runs
-  // it (c[k] += 0.0 + t * x[k]); compensated, as fold_each runs it: each
-  // -0.0 + (0.0 + t * x[k]) folded into its cell.
+  // other operand's run into the side's cells, as ColdCtx::exec_adj_accum
+  // runs it (c[k] += 0.0 + t * x[k]); compensated, as ColdCtx::exec_adj_accum
+  // runs it: each -0.0 + (0.0 + t * x[k]) folded into its cell.
   bool adj_dot(const Op& op) {
     if (op.n_in != 7) return false;
     const int64_t n = (int64_t)op.aux;

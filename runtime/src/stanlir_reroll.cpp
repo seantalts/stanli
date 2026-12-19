@@ -2,12 +2,15 @@
 // calls that an unrolled loop added to the target becomes one vector call.
 //
 // Lowering unrolls a loop whose rolled body needs the loop variable as a
-// compile-time integer, such as an integer outcome y[i] or a data index
-// x[g[i]]. Each trip then leaves a copy of the body in the function's
-// top-level region: a scalar density call whose result only its TargetAdd
-// reads, and the scalar ops that compute the call's arguments. The trips of
-// one loop are lanes of the same computation, so the k-th argument of every
-// lane can be computed as one vector:
+// compile-time integer, such as a data index x[g[i]], or an integer outcome
+// y[i] in a loop that branches, is nested or lies in an unrolled loop. (A
+// straight-line loop passes y[i] as a runtime value; see
+// Lowerer::runtime_outcome_density.) Each trip then leaves a copy of the
+// body in the function's top-level region: a scalar density call whose
+// result only its TargetAdd reads, and the scalar ops that compute the
+// call's arguments. The trips of one loop are lanes of the same
+// computation, so the k-th argument of every lane can be computed as one
+// vector:
 //
 //   - the same value in every lane stays one scalar, which the vector call
 //     broadcasts;

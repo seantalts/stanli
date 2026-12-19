@@ -168,6 +168,91 @@ static void check_density_activity_guard() {
   }
 }
 
+// DensityCallPlan::integer_slots names every idata position that holds an
+// integer argument's value, for each density whose integer arguments a
+// planned OP_RUNTIME_INT_DENSITY call may read at run time: planning with
+// other integers changes only those positions.
+static void check_density_integer_slots() {
+  using namespace stanli;
+  const auto real = [](int64_t n) {
+    DensityCallArgument a;
+    a.shape.value = FunctionArgumentKind::Real;
+    a.shape.container =
+        n == 0 ? FunctionContainerKind::Scalar : FunctionContainerKind::Vector;
+    if (n > 0) a.shape.dimensions = {n};
+    a.shape.storage_size = n == 0 ? 1 : n;
+    a.scalar = n == 0;
+    return a;
+  };
+  int planned = 0;
+  for (const FunctionSpec& fs : function_specs()) {
+    const DensitySpec* spec = fs.density();
+    if (spec == nullptr || spec->integer_args < 1 ||
+        spec->evaluation != DensityEvaluationPolicy::GraphKernel ||
+        spec->glm_layout || spec->shape == DensityShape::PoissonBinomial)
+      continue;
+    const int n_real = spec->arity - spec->integer_args;
+    // Every real argument a scalar; the first a vector of 3; all vectors.
+    for (int config = 0; config < 3; ++config) {
+      const auto plan_with = [&](int base, DensityCallPlan* out) {
+        std::vector<DensityCallArgument> args;
+        for (int k = 0; k < spec->integer_args; ++k)
+          args.push_back(integer_density_argument({base + 4 * k}, true, true));
+        for (int k = 0; k < n_real; ++k)
+          args.push_back(real(config == 2 || (config == 1 && k == 0) ? 3 : 0));
+        try {
+          *out = density_call_plan(*spec, args, false);
+        } catch (const std::exception&) {
+          return false;
+        }
+        return true;
+      };
+      DensityCallPlan a, b;
+      if (!plan_with(1, &a)) continue;
+      const std::string at =
+          std::string(fs.name) + " config " + std::to_string(config);
+      if (!plan_with(2, &b)) {
+        ++failures;
+        std::printf("FAIL integer slots %s: plans only some integers\n",
+                    at.c_str());
+        continue;
+      }
+      ++planned;
+      if (a.idata.size() != b.idata.size() || a.variant != b.variant ||
+          a.activity_mask != b.activity_mask ||
+          a.empty_result != b.empty_result ||
+          a.integer_slots != b.integer_slots) {
+        ++failures;
+        std::printf("FAIL integer slots %s: plans differ\n", at.c_str());
+        continue;
+      }
+      std::vector<bool> slot(a.idata.size(), false);
+      for (const auto& [pos, from] : a.integer_slots) {
+        if (pos < 0 || (size_t)pos >= a.idata.size() || from < 0 ||
+            from >= spec->integer_args ||
+            a.idata[(size_t)pos] != 1 + 4 * from ||
+            b.idata[(size_t)pos] != 2 + 4 * from) {
+          ++failures;
+          std::printf("FAIL integer slots %s: slot %d does not hold %d\n",
+                      at.c_str(), pos, from);
+        } else {
+          slot[(size_t)pos] = true;
+        }
+      }
+      for (size_t pos = 0; pos < a.idata.size(); ++pos)
+        if (!slot[pos] && a.idata[pos] != b.idata[pos]) {
+          ++failures;
+          std::printf("FAIL integer slots %s: idata[%zu] is no slot\n",
+                      at.c_str(), pos);
+        }
+    }
+  }
+  if (planned < 20) {
+    ++failures;
+    std::printf("FAIL integer slots: only %d plans checked\n", planned);
+  }
+}
+
 static std::vector<int> testutil_vectorized(int width,
                                             const std::vector<int>& counts,
                                             int array_mask) {
@@ -530,6 +615,7 @@ int main() {
   using namespace stanli;
   check_density_layouts();
   check_glm_singleton_vectors();
+  check_density_integer_slots();
   check_density_size_names();
   std::set<std::string> keys;
   std::set<const FunctionSpec*> canonical_entries;

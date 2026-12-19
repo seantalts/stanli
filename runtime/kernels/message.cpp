@@ -632,10 +632,51 @@ void all_integer_density_fwd(KernelCtx& ctx) {
 
 void all_integer_density_bwd(KernelCtx&) {}
 
-// OP_RUNTIME_INT_DENSITY (density_registry.hpp): plan the call on the
-// integers this evaluation holds, then run the registered kernel forward.
+// A planned OP_RUNTIME_INT_DENSITY call (density_registry.hpp): runs the
+// density kernel's forward or backward on a context whose idata holds this
+// evaluation's integers. The idata lives on this stack frame, so runners
+// that share the site do not share it.
+void run_planned_int_density(KernelCtx& ctx, bool backward) {
+  const auto& call = *static_cast<const RuntimeIntDensity*>(ctx.udata);
+  constexpr size_t kStack = 64;
+  int stack[kStack];
+  std::vector<int> heap;
+  int* idata = stack;
+  if (call.idata.size() > kStack) {
+    heap.resize(call.idata.size());
+    idata = heap.data();
+  }
+  std::copy(call.idata.begin(), call.idata.end(), idata);
+  for (const auto& [at, from] : call.slots)
+    idata[at] = static_cast<int>(ctx.in[0].data[from]);
+  KernelCtx inner = ctx;
+  inner.n_in = ctx.n_in - 1;
+  for (int k = 0; k + 1 < ctx.n_in; ++k) {
+    inner.in[k] = ctx.in[k + 1];
+    inner.in_adj[k] = ctx.in_adj[k + 1];
+  }
+  inner.in[inner.n_in] = Desc{nullptr, 0};
+  inner.in_adj[inner.n_in] = Desc{nullptr, 0};
+  inner.variant = call.variant;
+  inner.idata = call.idata.empty() ? nullptr : idata;
+  inner.n_idata = (int64_t)call.idata.size();
+  inner.udata = nullptr;
+  inner.state = nullptr;
+  if (backward)
+    call.kernel->backward(inner);
+  else
+    call.kernel->forward(inner);
+}
+
+// OP_RUNTIME_INT_DENSITY (density_registry.hpp). An unplanned call plans
+// the density on the integers this evaluation holds, then runs the
+// registered kernel forward.
 void runtime_int_density_fwd(KernelCtx& ctx) {
   const auto& call = *static_cast<const RuntimeIntDensity*>(ctx.udata);
+  if (call.planned()) {
+    run_planned_int_density(ctx, false);
+    return;
+  }
   const DensitySpec& spec = *call.spec;
   std::vector<DensityCallArgument> arguments;
   arguments.reserve(call.arguments.size());
@@ -698,6 +739,10 @@ void runtime_int_density_fwd(KernelCtx& ctx) {
 }
 
 }  // namespace
+
+void runtime_int_density_bwd(KernelCtx& ctx) {
+  run_planned_int_density(ctx, true);
+}
 
 void register_message_kernels() {
   register_kernel(OP_CHECK_STRUCTURED,

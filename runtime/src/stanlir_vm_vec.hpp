@@ -9,6 +9,8 @@
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_semantics.hpp>
 
+#include "stanlir_block_prog.hpp"
+
 #include <cmath>
 #include <cstdint>
 
@@ -126,104 +128,49 @@ struct VmUnaryVRule {
   for (uint32_t n = 0; n < len; ++n) yv[n] = unary_value(uop, uaux, xv[n]);
 }
 
-[[gnu::noinline]] inline void vm_vadd_disjoint(double* __restrict yv,
-                                               const double* __restrict av,
-                                               const double* __restrict bv,
-                                               uint32_t len, uint8_t flags) {
-  if (flags == 3) {
-    for (uint32_t n = 0; n < len; ++n) yv[n] = av[n] + bv[n];
-  } else if (flags == 2) {
-    const double b0 = bv[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = av[n] + b0;
-  } else if (flags == 1) {
-    const double a0 = av[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = a0 + bv[n];
+// y = a OP b over len elements for OP one of Add, Sub, Mul and Div. Bit 1
+// of strides is a's stride and bit 0 is b's (0: a broadcast scalar).
+template <BinaryOp OP>
+[[gnu::always_inline]] inline double vbin_apply(double a, double b) {
+  if constexpr (OP == BinaryOp::Add) {
+    return a + b;
+  } else if constexpr (OP == BinaryOp::Sub) {
+    return a - b;
+  } else if constexpr (OP == BinaryOp::Mul) {
+    return a * b;
   } else {
-    const double r = av[0] + bv[0];
+    static_assert(OP == BinaryOp::Div, "Add, Sub, Mul or Div");
+    return a / b;
+  }
+}
+
+template <BinaryOp OP>
+[[gnu::noinline]] void vm_vbin_disjoint(double* __restrict yv,
+                                        const double* __restrict av,
+                                        const double* __restrict bv,
+                                        uint32_t len, uint8_t strides) {
+  if (strides == 3) {
+    for (uint32_t n = 0; n < len; ++n) yv[n] = vbin_apply<OP>(av[n], bv[n]);
+  } else if (strides == 2) {
+    const double b0 = bv[0];
+    for (uint32_t n = 0; n < len; ++n) yv[n] = vbin_apply<OP>(av[n], b0);
+  } else if (strides == 1) {
+    const double a0 = av[0];
+    for (uint32_t n = 0; n < len; ++n) yv[n] = vbin_apply<OP>(a0, bv[n]);
+  } else {
+    const double r = vbin_apply<OP>(av[0], bv[0]);
     for (uint32_t n = 0; n < len; ++n) yv[n] = r;
   }
 }
 
-[[gnu::noinline]] inline void vm_vadd_alias(double* yv, const double* av,
-                                            const double* bv, uint32_t len,
-                                            uint8_t flags) {
-  const uint32_t sa = (flags >> 1) & 1u, sb = flags & 1u;
-  for (uint32_t n = 0; n < len; ++n) yv[n] = av[n * sa] + bv[n * sb];
-}
-
-[[gnu::noinline]] inline void vm_vsub_disjoint(double* __restrict yv,
-                                               const double* __restrict av,
-                                               const double* __restrict bv,
-                                               uint32_t len, uint8_t flags) {
-  if (flags == 3) {
-    for (uint32_t n = 0; n < len; ++n) yv[n] = av[n] - bv[n];
-  } else if (flags == 2) {
-    const double b0 = bv[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = av[n] - b0;
-  } else if (flags == 1) {
-    const double a0 = av[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = a0 - bv[n];
-  } else {
-    const double r = av[0] - bv[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = r;
-  }
-}
-
-[[gnu::noinline]] inline void vm_vsub_alias(double* yv, const double* av,
-                                            const double* bv, uint32_t len,
-                                            uint8_t flags) {
-  const uint32_t sa = (flags >> 1) & 1u, sb = flags & 1u;
-  for (uint32_t n = 0; n < len; ++n) yv[n] = av[n * sa] - bv[n * sb];
-}
-
-[[gnu::noinline]] inline void vm_vmul_disjoint(double* __restrict yv,
-                                               const double* __restrict av,
-                                               const double* __restrict bv,
-                                               uint32_t len, uint8_t flags) {
-  if (flags == 3) {
-    for (uint32_t n = 0; n < len; ++n) yv[n] = av[n] * bv[n];
-  } else if (flags == 2) {
-    const double b0 = bv[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = av[n] * b0;
-  } else if (flags == 1) {
-    const double a0 = av[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = a0 * bv[n];
-  } else {
-    const double r = av[0] * bv[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = r;
-  }
-}
-
-[[gnu::noinline]] inline void vm_vmul_alias(double* yv, const double* av,
-                                            const double* bv, uint32_t len,
-                                            uint8_t flags) {
-  const uint32_t sa = (flags >> 1) & 1u, sb = flags & 1u;
-  for (uint32_t n = 0; n < len; ++n) yv[n] = av[n * sa] * bv[n * sb];
-}
-
-[[gnu::noinline]] inline void vm_vdiv_disjoint(double* __restrict yv,
-                                               const double* __restrict av,
-                                               const double* __restrict bv,
-                                               uint32_t len, uint8_t flags) {
-  if (flags == 3) {
-    for (uint32_t n = 0; n < len; ++n) yv[n] = av[n] / bv[n];
-  } else if (flags == 2) {
-    const double b0 = bv[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = av[n] / b0;
-  } else if (flags == 1) {
-    const double a0 = av[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = a0 / bv[n];
-  } else {
-    const double r = av[0] / bv[0];
-    for (uint32_t n = 0; n < len; ++n) yv[n] = r;
-  }
-}
-
-[[gnu::noinline]] inline void vm_vdiv_alias(double* yv, const double* av,
-                                            const double* bv, uint32_t len,
-                                            uint8_t flags) {
-  const uint32_t sa = (flags >> 1) & 1u, sb = flags & 1u;
-  for (uint32_t n = 0; n < len; ++n) yv[n] = av[n * sa] / bv[n * sb];
+// The same where y may overlap a or b.
+template <BinaryOp OP>
+[[gnu::noinline]] void vm_vbin_alias(double* yv, const double* av,
+                                     const double* bv, uint32_t len,
+                                     uint8_t strides) {
+  const uint32_t sa = (strides >> 1) & 1u, sb = strides & 1u;
+  for (uint32_t n = 0; n < len; ++n)
+    yv[n] = vbin_apply<OP>(av[n * sa], bv[n * sb]);
 }
 
 [[gnu::noinline]] inline void vm_vfma_disjoint(double* __restrict yv,
@@ -303,208 +250,102 @@ struct VmUnaryVRule {
   }
 }
 
+// One operand of vm_adj_fma_fold: adds -0.0 + prod(n) (or -0.0 - prod(n)
+// when kNeg) into the cell c, compensated into e when e is non-null. A
+// cell of one element (c_vec false) takes every term.
+template <bool kNeg, typename Prod>
+[[gnu::always_inline]] inline void fma_fold_loops(double* __restrict c,
+                                                  double* __restrict e,
+                                                  bool c_vec, uint32_t len,
+                                                  Prod prod) {
+  const auto term = [](double p) __attribute__((always_inline)) {
+    return kNeg ? -0.0 - p : -0.0 + p;
+  };
+  if (!c_vec) {
+    double c0 = c[0];
+    if (e) {
+      double e0 = e[0];
+      for (uint32_t n = 0; n < len; ++n) fold_add(c0, term(prod(n)), e0);
+      e[0] = e0;
+    } else {
+      for (uint32_t n = 0; n < len; ++n) c0 += term(prod(n));
+    }
+    c[0] = c0;
+  } else if (e) {
+    for (uint32_t n = 0; n < len; ++n) fold_add(c[n], term(prod(n)), e[n]);
+  } else {
+    for (uint32_t n = 0; n < len; ++n) c[n] += term(prod(n));
+  }
+}
+
+// prod(n) = seed[n] * f[n * f_stride], or seed[n] when f is null (the
+// addend's operand).
+[[gnu::always_inline]] inline void fma_fold_side(
+    double* c, double* e, bool c_vec, const double* __restrict sv,
+    const double* __restrict f, bool f_vec, uint32_t len, bool neg) {
+  const auto run = [&](auto prod) __attribute__((always_inline)) {
+    if (neg)
+      fma_fold_loops<true>(c, e, c_vec, len, prod);
+    else
+      fma_fold_loops<false>(c, e, c_vec, len, prod);
+  };
+  if (!f) {
+    run([sv](uint32_t n) __attribute__((always_inline)) { return sv[n]; });
+  } else if (f_vec) {
+    run([sv, f](uint32_t n)
+            __attribute__((always_inline)) { return sv[n] * f[n]; });
+  } else {
+    const double f0 = f[0];
+    run([sv, f0](uint32_t n)
+            __attribute__((always_inline)) { return sv[n] * f0; });
+  }
+}
+
 [[gnu::noinline]] inline void vm_adj_fma_fold(const VmFmaFoldRule& r,
                                               const double* __restrict vals,
                                               double* __restrict adj) {
   const double* const sv = vals + r.vseed;
-  const uint32_t len = r.len;
   const bool neg_p = (r.flags & 1u) != 0;
   const bool neg_c = (r.flags & 2u) != 0;
-
-  if (r.ca != kNone) {
-    const double* const bv = vals + r.vb;
-    double* const c = adj + r.ca;
-    double* const e = r.ea != kNone ? (adj + r.ea) : nullptr;
-    if (r.sa == 0) {
-      double c0 = c[0];
-      if (e) {
-        double e0 = e[0];
-        if (r.sb) {
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n)
-              fold_add(c0, -0.0 + sv[n] * bv[n], e0);
-          } else {
-            for (uint32_t n = 0; n < len; ++n)
-              fold_add(c0, -0.0 - sv[n] * bv[n], e0);
-          }
-        } else {
-          const double b0 = bv[0];
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n)
-              fold_add(c0, -0.0 + sv[n] * b0, e0);
-          } else {
-            for (uint32_t n = 0; n < len; ++n)
-              fold_add(c0, -0.0 - sv[n] * b0, e0);
-          }
-        }
-        e[0] = e0;
-      } else {
-        if (r.sb) {
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n) c0 += -0.0 + sv[n] * bv[n];
-          } else {
-            for (uint32_t n = 0; n < len; ++n) c0 += -0.0 - sv[n] * bv[n];
-          }
-        } else {
-          const double b0 = bv[0];
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n) c0 += -0.0 + sv[n] * b0;
-          } else {
-            for (uint32_t n = 0; n < len; ++n) c0 += -0.0 - sv[n] * b0;
-          }
-        }
-      }
-      c[0] = c0;
-    } else {
-      if (e) {
-        if (r.sb) {
-          for (uint32_t n = 0; n < len; ++n) {
-            const double p = sv[n] * bv[n];
-            fold_add(c[n], neg_p ? -0.0 - p : -0.0 + p, e[n]);
-          }
-        } else {
-          const double b0 = bv[0];
-          for (uint32_t n = 0; n < len; ++n) {
-            const double p = sv[n] * b0;
-            fold_add(c[n], neg_p ? -0.0 - p : -0.0 + p, e[n]);
-          }
-        }
-      } else {
-        if (r.sb) {
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n) c[n] += -0.0 + sv[n] * bv[n];
-          } else {
-            for (uint32_t n = 0; n < len; ++n) c[n] += -0.0 - sv[n] * bv[n];
-          }
-        } else {
-          const double b0 = bv[0];
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n) c[n] += -0.0 + sv[n] * b0;
-          } else {
-            for (uint32_t n = 0; n < len; ++n) c[n] += -0.0 - sv[n] * b0;
-          }
-        }
-      }
-    }
-  }
-
-  if (r.cb != kNone) {
-    const double* const av = vals + r.va;
-    double* const c = adj + r.cb;
-    double* const e = r.eb != kNone ? (adj + r.eb) : nullptr;
-    if (r.sb == 0) {
-      double c0 = c[0];
-      if (e) {
-        double e0 = e[0];
-        if (r.sa) {
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n)
-              fold_add(c0, -0.0 + sv[n] * av[n], e0);
-          } else {
-            for (uint32_t n = 0; n < len; ++n)
-              fold_add(c0, -0.0 - sv[n] * av[n], e0);
-          }
-        } else {
-          const double a0 = av[0];
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n)
-              fold_add(c0, -0.0 + sv[n] * a0, e0);
-          } else {
-            for (uint32_t n = 0; n < len; ++n)
-              fold_add(c0, -0.0 - sv[n] * a0, e0);
-          }
-        }
-        e[0] = e0;
-      } else {
-        if (r.sa) {
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n) c0 += -0.0 + sv[n] * av[n];
-          } else {
-            for (uint32_t n = 0; n < len; ++n) c0 += -0.0 - sv[n] * av[n];
-          }
-        } else {
-          const double a0 = av[0];
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n) c0 += -0.0 + sv[n] * a0;
-          } else {
-            for (uint32_t n = 0; n < len; ++n) c0 += -0.0 - sv[n] * a0;
-          }
-        }
-      }
-      c[0] = c0;
-    } else {
-      if (e) {
-        if (r.sa) {
-          for (uint32_t n = 0; n < len; ++n) {
-            const double p = sv[n] * av[n];
-            fold_add(c[n], neg_p ? -0.0 - p : -0.0 + p, e[n]);
-          }
-        } else {
-          const double a0 = av[0];
-          for (uint32_t n = 0; n < len; ++n) {
-            const double p = sv[n] * a0;
-            fold_add(c[n], neg_p ? -0.0 - p : -0.0 + p, e[n]);
-          }
-        }
-      } else {
-        if (r.sa) {
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n) c[n] += -0.0 + sv[n] * av[n];
-          } else {
-            for (uint32_t n = 0; n < len; ++n) c[n] += -0.0 - sv[n] * av[n];
-          }
-        } else {
-          const double a0 = av[0];
-          if (!neg_p) {
-            for (uint32_t n = 0; n < len; ++n) c[n] += -0.0 + sv[n] * a0;
-          } else {
-            for (uint32_t n = 0; n < len; ++n) c[n] += -0.0 - sv[n] * a0;
-          }
-        }
-      }
-    }
-  }
-
-  if (r.cc != kNone) {
-    double* const c = adj + r.cc;
-    double* const e = r.ec != kNone ? (adj + r.ec) : nullptr;
-    if (r.sc == 0) {
-      double c0 = c[0];
-      if (e) {
-        double e0 = e[0];
-        if (!neg_c) {
-          for (uint32_t n = 0; n < len; ++n) fold_add(c0, -0.0 + sv[n], e0);
-        } else {
-          for (uint32_t n = 0; n < len; ++n) fold_add(c0, -0.0 - sv[n], e0);
-        }
-        e[0] = e0;
-      } else {
-        if (!neg_c) {
-          for (uint32_t n = 0; n < len; ++n) c0 += -0.0 + sv[n];
-        } else {
-          for (uint32_t n = 0; n < len; ++n) c0 += -0.0 - sv[n];
-        }
-      }
-      c[0] = c0;
-    } else {
-      if (e) {
-        if (!neg_c) {
-          for (uint32_t n = 0; n < len; ++n) fold_add(c[n], -0.0 + sv[n], e[n]);
-        } else {
-          for (uint32_t n = 0; n < len; ++n) fold_add(c[n], -0.0 - sv[n], e[n]);
-        }
-      } else {
-        if (!neg_c) {
-          for (uint32_t n = 0; n < len; ++n) c[n] += -0.0 + sv[n];
-        } else {
-          for (uint32_t n = 0; n < len; ++n) c[n] += -0.0 - sv[n];
-        }
-      }
-    }
-  }
+  const auto comp = [adj](uint32_t off) {
+    return off != kNone ? adj + off : nullptr;
+  };
+  if (r.ca != kNone)
+    fma_fold_side(adj + r.ca, comp(r.ea), r.sa, sv, vals + r.vb, r.sb, r.len,
+                  neg_p);
+  if (r.cb != kNone)
+    fma_fold_side(adj + r.cb, comp(r.eb), r.sb, sv, vals + r.va, r.sa, r.len,
+                  neg_p);
+  if (r.cc != kNone)
+    fma_fold_side(adj + r.cc, comp(r.ec), r.sc, sv, nullptr, false, r.len,
+                  neg_c);
 }
 
-[[gnu::noinline]] inline void vm_adj_bin_gen(const VmBinRule& r,
+// OP of the pullback helpers below: a UnaryOp or BinaryOp fixed at compile
+// time, or kAnyOp for the op that the rule holds.
+inline constexpr int kAnyOp = -1;
+
+template <int OP>
+[[gnu::always_inline]] inline void unary_pb(uint32_t op_aux, double x, double y,
+                                            double t, double& acc) {
+  if constexpr (OP == kAnyOp)
+    unary_pullback((UnaryOp)(op_aux & 0xFFFFu), op_aux >> 16, x, y, t, acc);
+  else
+    unary_pullback_of<(UnaryOp)OP>(op_aux >> 16, x, y, t, acc);
+}
+
+template <int OP>
+[[gnu::always_inline]] inline void binary_pb(BinaryOp bop, uint8_t law,
+                                             double a, double b, double y,
+                                             double t, double& ra, double& rb) {
+  if constexpr (OP == kAnyOp)
+    binary_pullback(bop, law, a, b, y, t, ra, rb);
+  else
+    binary_pullback_of<(BinaryOp)OP>(law, a, b, y, t, ra, rb);
+}
+
+template <int OP>
+[[gnu::always_inline]] inline void adj_bin_v(const VmBinRule& r,
                                              const double* __restrict vals,
                                              double* __restrict adj) {
   double* const ca = r.ca != kNone ? (adj + r.ca) : nullptr;
@@ -513,7 +354,7 @@ struct VmUnaryVRule {
   const double* const bv = vals + r.vb;
   const double* const yv = vals + r.vy;
   const double* const sv = vals + r.vseed;
-  const BinaryOp bop = (BinaryOp)r.bop;
+  const BinaryOp bop = OP == kAnyOp ? (BinaryOp)r.bop : (BinaryOp)OP;
   if (r.ow) {
     for (uint32_t n = 0; n < r.len; ++n) {
       const uint32_t ia = n * r.sa, ib = n * r.sb;
@@ -532,7 +373,7 @@ struct VmUnaryVRule {
           rb = sv[n] * av[ia];
           break;
         default:
-          binary_pullback(bop, r.law, av[ia], bv[ib], yv[n], sv[n], ra, rb);
+          binary_pb<OP>(bop, r.law, av[ia], bv[ib], yv[n], sv[n], ra, rb);
           break;
       }
       if (ca) ca[ia] = ra;
@@ -565,11 +406,17 @@ struct VmUnaryVRule {
           const uint32_t ia = n * r.sa, ib = n * r.sb;
           double& ra = ca ? ca[ia] : sink_a;
           double& rb = cb ? cb[ib] : sink_b;
-          binary_pullback(bop, r.law, av[ia], bv[ib], yv[n], sv[n], ra, rb);
+          binary_pb<OP>(bop, r.law, av[ia], bv[ib], yv[n], sv[n], ra, rb);
         }
         break;
     }
   }
+}
+
+[[gnu::noinline]] inline void vm_adj_bin_gen(const VmBinRule& r,
+                                             const double* __restrict vals,
+                                             double* __restrict adj) {
+  adj_bin_v<kAnyOp>(r, vals, adj);
 }
 
 [[gnu::noinline]] inline void vm_adj_fma_rule(const VmFmaRule& r,
@@ -614,25 +461,52 @@ struct VmUnaryVRule {
   }
 }
 
-[[gnu::noinline]] inline void vm_adj_unary_v(const VmUnaryVRule& r,
-                                             const double* __restrict vals,
-                                             double* __restrict adj) {
+template <int OP>
+[[gnu::always_inline]] inline void adj_unary_v(const VmUnaryVRule& r,
+                                               const double* __restrict vals,
+                                               double* __restrict adj) {
   double* const c = adj + r.c_dst;
   const double* const xv = vals + r.vx;
   const double* const yv = vals + r.vy;
   const double* const sv = vals + r.vseed;
-  const UnaryOp uop = (UnaryOp)(r.op_aux & 0xFFFFu);
-  const uint32_t uaux = r.op_aux >> 16;
+  const UnaryOp uop =
+      OP == kAnyOp ? (UnaryOp)(r.op_aux & 0xFFFFu) : (UnaryOp)OP;
+  if (uop == UnaryOp::Log1pExp) {
+    // The pullback is seed * inv_logit(x). block_inv_logit computes each
+    // lane with the same inv_logit_lane (and Stan Math's inv_logit past
+    // |x| > 700) that the scalar rule uses, so the bits are the same.
+    double g[64];
+    for (size_t n0 = 0; n0 < r.len; n0 += 64) {
+      const uint32_t k = (uint32_t)(r.len - n0 < 64 ? r.len - n0 : 64);
+      block_math::block_inv_logit(xv + n0, g, (int)k);
+      if (r.ow) {
+        for (uint32_t i = 0; i < k; ++i) {
+          double acc = 0.0;
+          acc += sv[n0 + i] * g[i];
+          c[n0 + i] = acc;
+        }
+      } else {
+        for (uint32_t i = 0; i < k; ++i) c[n0 + i] += sv[n0 + i] * g[i];
+      }
+    }
+    return;
+  }
   if (r.ow) {
     for (uint32_t n = 0; n < r.len; ++n) {
       double acc = 0.0;
-      unary_pullback(uop, uaux, xv[n], yv[n], sv[n], acc);
+      unary_pb<OP>(r.op_aux, xv[n], yv[n], sv[n], acc);
       c[n] = acc;
     }
   } else {
     for (uint32_t n = 0; n < r.len; ++n)
-      unary_pullback(uop, uaux, xv[n], yv[n], sv[n], c[n]);
+      unary_pb<OP>(r.op_aux, xv[n], yv[n], sv[n], c[n]);
   }
+}
+
+[[gnu::noinline]] inline void vm_adj_unary_v(const VmUnaryVRule& r,
+                                             const double* __restrict vals,
+                                             double* __restrict adj) {
+  adj_unary_v<kAnyOp>(r, vals, adj);
 }
 
 }  // namespace vmvec
