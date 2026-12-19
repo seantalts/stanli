@@ -27,10 +27,7 @@ namespace block_math {
 // bits until the caller scales it back by 2^-bias, once.
 template <int bias>
 STANLI_BLOCK_ALWAYS_INLINE double exp_tab_dd(double hi, double lo) noexcept {
-  constexpr double kInvLn2N = 0x1.71547652b82fep+7;  // 128 / ln 2
-  constexpr double kExpTabHi = 0x1.62e42fee00000p-8;
-  constexpr double kExpTabLo = 0x1.a39ef35793c76p-40;
-  const double z = (hi + lo) * kInvLn2N + kRoundShift;
+  const double z = (hi + lo) * kExpInvLn2N + kRoundShift;
   const double kd = z - kRoundShift;
   const uint64_t ki = double_bits(z) - double_bits(kRoundShift);
   const double r = (hi - kd * kExpTabHi) + (lo - kd * kExpTabLo);
@@ -38,8 +35,8 @@ STANLI_BLOCK_ALWAYS_INLINE double exp_tab_dd(double hi, double lo) noexcept {
   const double s =
       bits_double(e.sbits + (ki << 45) + (static_cast<uint64_t>(bias) << 52));
   const double r2 = r * r;
-  const double p = e.tail + r + r2 * madd(r, 1.0 / 6.0, 0.5) +
-                   (r2 * r2) * madd(r, 1.0 / 120.0, 1.0 / 24.0);
+  const double p = e.tail + r + r2 * madd(r, kExpC3, kExpC2) +
+                   (r2 * r2) * madd(r, kExpC5, kExpC4);
   return madd(s, p, s);
 }
 
@@ -67,56 +64,22 @@ STANLI_BLOCK_ALWAYS_INLINE double exp_tab_dd(double hi, double lo) noexcept {
 // for x > 0 and 1 ULP for x < 0, where Apple's libm erfc reaches 6.
 // ---------------------------------------------------------------------------
 
-inline constexpr double kErfcNearMax = 1.25;
-inline constexpr double kErfcR0Thresh = 0.84375;
-inline constexpr double kErfcR2Thresh = 2.857142857142857;
-inline constexpr double kErfcClamp = 27.5;
-inline constexpr double kErfcErx = 8.45062911510467529297e-01;
-inline constexpr double kErfcHiOff = 0.5625;
-inline constexpr int kErfcExpBias = 600;
-inline constexpr double kErfcExpUnscale = 0x1p-600;
-
-inline constexpr double kErfcNearN0[7] = {1.28379167095512558561e-01,
-                                          -3.25042107247001499370e-01,
-                                          -2.84817495755985104766e-02,
-                                          -5.77027029648944159157e-03,
-                                          -2.37630166566501626084e-05,
-                                          0.0,
-                                          0.0};
-inline constexpr double kErfcNearN1[7] = {
-    -2.36211856075265944077e-03, 4.14856118683748331666e-01,
-    -3.72207876035701323847e-01, 3.18346619901161753674e-01,
-    -1.10894694282396677476e-01, 3.54783043256182359371e-02,
-    -2.16637559486879084300e-03};
-inline constexpr double kErfcNearD0[6] = {
-    3.97917223959155352819e-01,  6.50222499887672944485e-02,
-    5.08130628187576562776e-03,  1.32494738004321644526e-04,
-    -3.96022827877536812320e-06, 0.0};
-inline constexpr double kErfcNearD1[6] = {
-    1.06420880400844228286e-01, 5.40397917702171048937e-01,
-    7.18286544141962662868e-02, 1.26171219808761642112e-01,
-    1.36370839120290507362e-02, 1.19844998467991074170e-02};
-
-inline constexpr double kErfcFarN2[8] = {
-    -9.86494403484714822705e-03, -6.93858572707181764372e-01,
-    -1.05586262253232909814e+01, -6.23753324503260060396e+01,
-    -1.62396669462573470355e+02, -1.84605092906711035994e+02,
-    -8.12874355063065934246e+01, -9.81432934416914548592e+00};
-inline constexpr double kErfcFarN3[8] = {
-    -9.86494292470009928597e-03, -7.99283237680523006574e-01,
-    -1.77579549177547519889e+01, -1.60636384855821916062e+02,
-    -6.37566443368389627722e+02, -1.02509513161107724954e+03,
-    -4.83519191608651397019e+02, 0.0};
-inline constexpr double kErfcFarD2[8] = {
-    1.96512716674392571292e+01, 1.37657754143519042600e+02,
-    4.34565877475229228821e+02, 6.45387271733267880336e+02,
-    4.29008140027567833386e+02, 1.08635005541779435134e+02,
-    6.57024977031928170135e+00, -6.04244152148580987438e-02};
-inline constexpr double kErfcFarD3[8] = {
-    3.03380607434824582924e+01,  3.25792512996573918826e+02,
-    1.53672958608443695994e+03,  3.19985821950859553908e+03,
-    2.55305040643316442583e+03,  4.74528541206955367215e+02,
-    -2.24409524465858183362e+01, 0.0};
+using veclift::math_tables::kErfcClamp;
+using veclift::math_tables::kErfcErx;
+using veclift::math_tables::kErfcExpBias;
+using veclift::math_tables::kErfcExpUnscale;
+using veclift::math_tables::kErfcFarD2;
+using veclift::math_tables::kErfcFarD3;
+using veclift::math_tables::kErfcFarN2;
+using veclift::math_tables::kErfcFarN3;
+using veclift::math_tables::kErfcHiOff;
+using veclift::math_tables::kErfcNearD0;
+using veclift::math_tables::kErfcNearD1;
+using veclift::math_tables::kErfcNearMax;
+using veclift::math_tables::kErfcNearN0;
+using veclift::math_tables::kErfcNearN1;
+using veclift::math_tables::kErfcR0Thresh;
+using veclift::math_tables::kErfcR2Thresh;
 
 STANLI_BLOCK_ALWAYS_INLINE double erfc_sel(bool c, double a, double b) {
   return c ? a : b;
@@ -230,60 +193,27 @@ STANLI_BLOCK_ALWAYS_INLINE double erfc_slope_lane(double x) noexcept {
 // lgamma_lane_big for [8, kLgammaLaneMax). Each is within 2 ULP of the
 // exact value (tests/test_block_math_ulp.cpp). Other arguments (zero,
 // subnormal, negative, huge, inf and NaN) go to Stan Math's lgamma.
-inline constexpr double kLgammaLaneMin = 0x1p-1022;
-inline constexpr double kLgammaLaneMax = 0x1p58;
+using veclift::math_tables::kLgammaA;
+using veclift::math_tables::kLgammaHiI0Hi;
+using veclift::math_tables::kLgammaHiI1Hi;
+using veclift::math_tables::kLgammaLaneMax;
+using veclift::math_tables::kLgammaLaneMin;
+using veclift::math_tables::kLgammaLoI0Hi;
+using veclift::math_tables::kLgammaLoI1Hi;
+using veclift::math_tables::kLgammaLoMaxHi;
+using veclift::math_tables::kLgammaR;
+using veclift::math_tables::kLgammaS;
+using veclift::math_tables::kLgammaT;
+using veclift::math_tables::kLgammaTC;
+using veclift::math_tables::kLgammaTF;
+using veclift::math_tables::kLgammaTT;
+using veclift::math_tables::kLgammaU;
+using veclift::math_tables::kLgammaV;
+using veclift::math_tables::kLgammaW;
 
 STANLI_BLOCK_ALWAYS_INLINE uint32_t high_word(double x) noexcept {
   return static_cast<uint32_t>(double_bits(x) >> 32);
 }
-
-inline constexpr uint32_t kLgammaLoMaxHi = 0x3fecccccU;
-inline constexpr uint32_t kLgammaLoI0Hi = 0x3FE76944U;
-inline constexpr uint32_t kLgammaLoI1Hi = 0x3FCDA661U;
-inline constexpr uint32_t kLgammaHiI0Hi = 0x3FFBB4C3U;
-inline constexpr uint32_t kLgammaHiI1Hi = 0x3FF3B4C4U;
-
-inline constexpr double kLgammaA[12] = {
-    7.72156649015328655494e-02, 3.22467033424113591611e-01,
-    6.73523010531292681824e-02, 2.05808084325167332806e-02,
-    7.38555086081402883957e-03, 2.89051383673415629091e-03,
-    1.19270763183362067845e-03, 5.10069792153511336608e-04,
-    2.20862790713908385557e-04, 1.08011567247583939954e-04,
-    2.52144565451257326939e-05, 4.48640949618915160150e-05};
-inline constexpr double kLgammaTC = 1.46163214496836224576e+00;
-inline constexpr double kLgammaTF = -1.21486290535849611461e-01;
-inline constexpr double kLgammaTT = -3.63867699703950536541e-18;
-inline constexpr double kLgammaT[15] = {
-    4.83836122723810047042e-01, -1.47587722994593911752e-01,
-    6.46249402391333854778e-02, -3.27885410759859649565e-02,
-    1.79706750811820387126e-02, -1.03142241298341437450e-02,
-    6.10053870246291332635e-03, -3.68452016781138256760e-03,
-    2.25964780900612472250e-03, -1.40346469989232843813e-03,
-    8.81081882437654011382e-04, -5.38595305356740546715e-04,
-    3.15632070903625950361e-04, -3.12754168375120860518e-04,
-    3.35529192635519073543e-04};
-inline constexpr double kLgammaU[6] = {
-    -7.72156649015328655494e-02, 6.32827064025093366517e-01,
-    1.45492250137234768737e+00,  9.77717527963372745603e-01,
-    2.28963728064692451092e-01,  1.33810918536787660377e-02};
-inline constexpr double kLgammaV[5] = {
-    2.45597793713041134822e+00, 2.12848976379893395361e+00,
-    7.69285150456672783825e-01, 1.04222645593369134254e-01,
-    3.21709242282423911810e-03};
-inline constexpr double kLgammaS[7] = {
-    -7.72156649015328655494e-02, 2.14982415960608852501e-01,
-    3.25778796408930981787e-01,  1.46350472652464452805e-01,
-    2.66422703033638609560e-02,  1.84028451407337715652e-03,
-    3.19475326584100867617e-05};
-inline constexpr double kLgammaR[6] = {
-    1.39200533467621045958e+00, 7.21935547567138069525e-01,
-    1.71933865632803078993e-01, 1.86459191715652901344e-02,
-    7.77942496381893596434e-04, 7.32668430744625636189e-06};
-inline constexpr double kLgammaW[7] = {
-    4.18938533204672725052e-01,  8.33333333333329678849e-02,
-    -2.77777777728775536470e-03, 7.93650558643019558500e-04,
-    -5.95187557450339963135e-04, 8.36339918996282139126e-04,
-    -1.63092934096575273989e-03};
 
 // lgamma(x) for kLgammaLaneMin <= x < 2: lgamma(x) = -log(x) + lgamma(x + 1)
 // below 0.9, then one of three expansions, around 1, around the minimum at

@@ -2451,8 +2451,8 @@ void test_scalar_exp_log1p_jit_parity() {
                       fi.lp, yi, fj.lp, yj);
         ++bad;
       }
-      if (rci == 0 && u == UnaryOp::Log1p && same_bits(xv, -0.0) &&
-          !same_bits(yj, -0.0)) {
+      if (rci == 0 && (u == UnaryOp::Log1p || u == UnaryOp::Expm1) &&
+          same_bits(xv, -0.0) && !same_bits(yj, -0.0)) {
         if (bad < 5)
           std::printf("SIGNBIT MISMATCH %s x=-0.0 jit=%a\n", label, yj);
         ++bad;
@@ -2574,6 +2574,159 @@ void test_scalar_exp_log1p_jit_parity() {
   check_op("scalar_log1p_checked_parity", UnaryOp::Log1p, kLog1pChecked,
            log1p_xs);
   check_op("scalar_log1m_parity", UnaryOp::Log1m, 0, log1m_xs);
+
+  std::vector<double> log_xs = {
+      kNaN,
+      kInf,
+      -kInf,
+      0.0,
+      -0.0,
+      -1.0,
+      -1e-100,
+      kDen,
+      std::nextafter(kMin, 0.0),
+      kMin,
+      std::nextafter(kMin, 1.0),
+      0.5,
+      std::nextafter(0.5, 0.0),
+      std::nextafter(0.5, 1.0),
+      1.0 - block_math::kLog1pTinyMax,
+      std::nextafter(1.0 - block_math::kLog1pTinyMax, 0.0),
+      std::nextafter(1.0 - block_math::kLog1pTinyMax, 1.0),
+      std::nextafter(1.0, 0.0),
+      1.0,
+      std::nextafter(1.0, 2.0),
+      1.0 + block_math::kLog1pTinyMax,
+      std::nextafter(1.0 + block_math::kLog1pTinyMax, 0.0),
+      std::nextafter(1.0 + block_math::kLog1pTinyMax, 2.0),
+      2.0,
+      1e100,
+      kMax};
+  std::vector<double> expm1_xs = {
+      kNaN,
+      kInf,
+      -kInf,
+      0.0,
+      -0.0,
+      kDen,
+      -kDen,
+      0x1.0p-54,
+      -0x1.0p-54,
+      0x1.0p-53,
+      -0x1.0p-53,
+      block_math::kExpm1TinyMax,
+      -block_math::kExpm1TinyMax,
+      std::nextafter(block_math::kExpm1TinyMax, 0.0),
+      std::nextafter(block_math::kExpm1TinyMax, 1.0),
+      std::nextafter(-block_math::kExpm1TinyMax, 0.0),
+      std::nextafter(-block_math::kExpm1TinyMax, -1.0),
+      -0.5,
+      0.5,
+      -1.0,
+      1.0,
+      -37.0,
+      -37.43,
+      -38.0,
+      -40.0,
+      -700.0,
+      700.0,
+      std::nextafter(-700.0, -kInf),
+      std::nextafter(700.0, kInf),
+      -709.0,
+      709.0,
+      kMax,
+      -kMax};
+  for (int i = 0; i < 200000; ++i) {
+    const double u = uniform();
+    double lx;
+    switch (i & 3) {
+      case 0:
+        lx = 0.5 + 1.5 * u;
+        break;
+      case 1:
+        lx = 1.0 + (uniform() < 0.5 ? -1.0 : 1.0) * std::exp2(52.0 * u - 52.0);
+        break;
+      case 2:
+        lx = std::exp2(2044.0 * u - 1021.0);
+        break;
+      default:
+        lx = 0.9 + 0.2 * u;
+        break;
+    }
+    log_xs.push_back(lx);
+    expm1_xs.push_back((i & 1) ? 1400.0 * u - 700.0
+                               : (uniform() < 0.5 ? -1.0 : 1.0) *
+                                     std::exp2(60.0 * u - 60.0));
+  }
+  check_op("scalar_log_parity", UnaryOp::Log, 0, log_xs);
+  check_op("scalar_expm1_parity", UnaryOp::Expm1, 0, expm1_xs);
+
+  const std::vector<double> pow_xs = {
+      kNaN,  kInf,     -kInf,     0.0,     -0.0,    1.0,      -1.0,
+      2.0,   -2.0,     0.5,       -0.5,    kDen,    -kDen,    kMin,
+      -kMin, kMax,     -kMax,     1e155,   -1e155,  1e-155,   -1e-155,
+      1e200, -1e200,   1e-200,    -1e-200, 3.14159, -3.14159, 0.37,
+      -0.37, 1.5e-154, -1.5e-154, 1.3e154, -1.3e154};
+  const double pow_exps[] = {0.0, -0.0, 1.0,  2.0, -1.0, -2.0, 3.0,  -3.0,
+                             4.0, 0.5,  -0.5, 1.5, 1.3,  kNaN, kInf, -kInf};
+  for (double ev : pow_exps) {
+    for (int mode = 0; mode < 2; ++mode) {
+      Module m;
+      Builder b(m);
+      const uint32_t fn_idx = b.begin_function(FunctionRole::LogProb);
+      const ValueId x = b.param(Type::scalar());
+      const ValueId e_val =
+          mode == 0 ? b.constant(ev) : b.param(Type::scalar());
+      const ValueId y = b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Pow,
+                                {x, e_val}, Type::scalar());
+      b.set_results({y});
+      b.target_add(y);
+      layout_values(m);
+
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries je;
+      je.fwd = fn_idx;
+      const std::string label =
+          std::string(mode == 0 ? "scalar_pow_const_" : "scalar_pow_dyn_") +
+          std::to_string(ev);
+      auto code = JitRunner::compile(m, je, pol, label.c_str());
+      expect_true(label + " JIT compiles", code && code->compiled());
+      if (!code || !code->compiled()) continue;
+
+      const size_t y_off = (size_t)m.val_offset[y.v];
+      int bad = 0;
+      for (double xv : pow_xs) {
+        std::vector<double> vi((size_t)m.n_vals, 0.0), vj;
+        vi[(size_t)m.val_offset[x.v]] = xv;
+        if (mode == 1) vi[(size_t)m.val_offset[e_val.v]] = ev;
+        vj = vi;
+        IrFrame fi, fj;
+        fi.vals = vi.data();
+        fi.n_vals = m.n_vals;
+        fi.pool = m.pool.data();
+        fj.vals = vj.data();
+        fj.n_vals = m.n_vals;
+        fj.pool = m.pool.data();
+        const int32_t rci = interpret(m, fn_idx, fi);
+        const int32_t rcj = code->run(m, fn_idx, fj);
+        if (rci != rcj) {
+          ++bad;
+          continue;
+        }
+        const double yi = vi[y_off], yj = vj[y_off];
+        if (rci == 0 &&
+            ((!same_bits(fi.lp, fj.lp) && !both_nan(fi.lp, fj.lp)) ||
+             (!same_bits(yi, yj) && !both_nan(yi, yj)))) {
+          if (bad < 5)
+            std::printf("MISMATCH %s x=%a e=%a interp=%a/%a jit=%a/%a\n",
+                        label.c_str(), xv, ev, fi.lp, yi, fj.lp, yj);
+          ++bad;
+        }
+      }
+      expect_eq(label + " interp==JIT bits", (double)bad, 0.0);
+    }
+  }
 }
 
 }  // namespace
@@ -5064,7 +5217,7 @@ void test_block_simd_parity() {
     M->lp = b.begin_function(FunctionRole::LogProb);
     const ValueId x = b.param(Type::vec(N), true, false);
     const ValueId a = b.param(Type::vec(1), true, false);
-    const double scalar_log = std::log(0.02096);
+    const double scalar_log = unary_value_of<UnaryOp::Log>(0, 0.02096);
     b.for_loop(
         b.constant_i32(0), b.constant_i32(N - 1), {},
         [&](ValueId iv, const std::vector<ValueId>&) {

@@ -194,6 +194,268 @@ void check_exp_log1p_scalar() {
   }
   print_ulp_measure(kTest, "log1p_scalar vs libm", (double)worst_log1p, 1);
   expect_true("log1p_scalar within 1 ulp of libm", worst_log1p <= 1);
+
+  const double log_specials[] = {kNaN,
+                                 kInf,
+                                 -kInf,
+                                 0.0,
+                                 -0.0,
+                                 -1.0,
+                                 -1e-100,
+                                 kDen,
+                                 std::nextafter(kMin, 0.0),
+                                 kMin,
+                                 std::nextafter(kMin, 1.0),
+                                 0.5,
+                                 std::nextafter(0.5, 0.0),
+                                 std::nextafter(0.5, 1.0),
+                                 1.0 - kLog1pTinyMax,
+                                 std::nextafter(1.0 - kLog1pTinyMax, 0.0),
+                                 std::nextafter(1.0 - kLog1pTinyMax, 1.0),
+                                 std::nextafter(1.0, 0.0),
+                                 1.0,
+                                 std::nextafter(1.0, 2.0),
+                                 1.0 + kLog1pTinyMax,
+                                 std::nextafter(1.0 + kLog1pTinyMax, 0.0),
+                                 std::nextafter(1.0 + kLog1pTinyMax, 2.0),
+                                 2.0,
+                                 1e100,
+                                 kMax};
+  for (double x : log_specials) {
+    const double got = log_scalar(x);
+    const double want = std::log(x);
+    if (both_nan(got, want)) continue;
+    if (x == 1.0)
+      expect_true("log_scalar(1.0) == +0.0", same_bits(got, 0.0));
+    else if (x >= kMin && x < kInf)
+      expect_true("log_scalar special within 1 ulp", ulps(got, want) <= 1);
+    else
+      expect_true("log_scalar fallback exact bits", same_bits(got, want));
+  }
+
+  uint64_t worst_log = 0;
+  for (int i = 0; i < 200000; ++i) {
+    const double u = uniform();
+    double x;
+    switch (i & 3) {
+      case 0:
+        x = 0.5 + 1.5 * u;
+        break;
+      case 1:
+        x = 1.0 + (uniform() < 0.5 ? -1.0 : 1.0) * std::exp2(52.0 * u - 52.0);
+        break;
+      case 2:
+        x = std::exp2(2044.0 * u - 1021.0);
+        break;
+      default:
+        x = 0.9 + 0.2 * u;
+        break;
+    }
+    worst_log = std::max(worst_log, ulps(log_scalar(x), std::log(x)));
+  }
+  print_ulp_measure(kTest, "log_scalar vs libm", (double)worst_log, 1);
+  expect_true("log_scalar within 1 ulp of libm", worst_log <= 1);
+
+  const double expm1_specials[] = {kNaN,
+                                   kInf,
+                                   -kInf,
+                                   0.0,
+                                   -0.0,
+                                   kDen,
+                                   -kDen,
+                                   0x1.0p-54,
+                                   -0x1.0p-54,
+                                   0x1.0p-53,
+                                   -0x1.0p-53,
+                                   kExpm1TinyMax,
+                                   -kExpm1TinyMax,
+                                   std::nextafter(kExpm1TinyMax, 0.0),
+                                   std::nextafter(kExpm1TinyMax, 1.0),
+                                   std::nextafter(-kExpm1TinyMax, 0.0),
+                                   std::nextafter(-kExpm1TinyMax, -1.0),
+                                   -0.5,
+                                   0.5,
+                                   -1.0,
+                                   1.0,
+                                   -37.0,
+                                   -37.43,
+                                   -38.0,
+                                   -40.0,
+                                   -700.0,
+                                   700.0,
+                                   std::nextafter(-700.0, -kInf),
+                                   std::nextafter(700.0, kInf),
+                                   -709.0,
+                                   709.0,
+                                   kMax,
+                                   -kMax};
+  for (double x : expm1_specials) {
+    const double got = expm1_scalar(x);
+    const double want = std::expm1(x);
+    if (both_nan(got, want)) continue;
+    if (x == 0.0)
+      expect_true("expm1_scalar preserves signed zero", same_bits(got, x));
+    else if (std::fabs(x) <= kExpTabMaxAbs)
+      expect_true("expm1_scalar special within 1 ulp", ulps(got, want) <= 1);
+    else
+      expect_true("expm1_scalar fallback exact bits", same_bits(got, want));
+  }
+
+  uint64_t worst_expm1 = 0;
+  for (int i = 0; i < 200000; ++i) {
+    const double u = uniform();
+    double x;
+    switch (i & 3) {
+      case 0:
+        x = 1400.0 * u - 700.0;
+        break;
+      case 1:
+        x = 2.0 * u - 1.0;
+        break;
+      case 2:
+        x = (uniform() < 0.5 ? -1.0 : 1.0) * std::exp2(60.0 * u - 60.0);
+        break;
+      default:
+        x = -40.0 + 5.0 * u;
+        break;
+    }
+    worst_expm1 = std::max(worst_expm1, ulps(expm1_scalar(x), std::expm1(x)));
+  }
+  print_ulp_measure(kTest, "expm1_scalar vs libm", (double)worst_expm1, 1);
+  expect_true("expm1_scalar within 1 ulp of libm", worst_expm1 <= 1);
+
+  const double sqrt_max = std::sqrt(kMax);
+  const double cbrt_max = std::cbrt(kMax);
+  const double qrt_max = std::sqrt(std::sqrt(kMax));
+  const double pow_exps[] = {0.0, -0.0, 1.0,  2.0, -1.0, -2.0, 3.0,  -3.0,
+                             4.0, 0.5,  -0.5, 1.5, 1.3,  kNaN, kInf, -kInf};
+  const double pow_specials[] = {kNaN,
+                                 kInf,
+                                 -kInf,
+                                 0.0,
+                                 -0.0,
+                                 1.0,
+                                 -1.0,
+                                 2.0,
+                                 -2.0,
+                                 0.5,
+                                 -0.5,
+                                 kDen,
+                                 -kDen,
+                                 kMin,
+                                 -kMin,
+                                 kMax,
+                                 -kMax,
+                                 std::nextafter(kMax, 0.0),
+                                 -std::nextafter(kMax, 0.0),
+                                 sqrt_max,
+                                 std::nextafter(sqrt_max, 0.0),
+                                 std::nextafter(sqrt_max, kInf),
+                                 -sqrt_max,
+                                 std::nextafter(-sqrt_max, 0.0),
+                                 std::nextafter(-sqrt_max, -kInf),
+                                 cbrt_max,
+                                 std::nextafter(cbrt_max, 0.0),
+                                 std::nextafter(cbrt_max, kInf),
+                                 -cbrt_max,
+                                 std::nextafter(-cbrt_max, 0.0),
+                                 std::nextafter(-cbrt_max, -kInf),
+                                 qrt_max,
+                                 std::nextafter(qrt_max, 0.0),
+                                 std::nextafter(qrt_max, kInf),
+                                 -qrt_max,
+                                 std::nextafter(-qrt_max, 0.0),
+                                 std::nextafter(-qrt_max, -kInf),
+                                 1e155,
+                                 -1e155,
+                                 1e-155,
+                                 -1e-155,
+                                 1e200,
+                                 -1e200,
+                                 1e-200,
+                                 -1e-200};
+  uint64_t worst_pow_exact = 0, worst_pow_inv = 0, worst_pow_4 = 0;
+  bool pow_class_ok = true;
+  for (double y : pow_exps) {
+    for (double x : pow_specials) {
+      const double got = pow_scalar(x, y);
+      const double want = std::pow(x, y);
+      if (both_nan(got, want)) continue;
+      // Assert matching finite/inf class before ULP comparison, since
+      // ulp_distance treats DBL_MAX and +Inf as 1 ULP apart.
+      const bool class_ok =
+          std::isfinite(got) == std::isfinite(want) &&
+          std::isinf(got) == std::isinf(want) &&
+          (!std::isinf(want) || std::signbit(got) == std::signbit(want));
+      expect_true("pow_scalar special matching finite/inf class", class_ok);
+      if (y == 0.0 || y == 1.0 || y == 2.0 || y == 1.5 || !is_fast_pow_exp(y))
+        expect_true("pow_scalar exact special bits", same_bits(got, want));
+      else if (x == 0.0 || !std::isfinite(x) ||
+               ((y == 0.5 || y == -0.5) && x < 0))
+        expect_true("pow_scalar edge special bits", same_bits(got, want));
+      else if (y == -1.0) {
+        // 1.0 / x is correctly rounded IEEE 754; libm std::pow(x, -1) can be
+        // 1 ULP off on values like 0x1.fffffffffffffp+255 / +511.
+        expect_true("pow_scalar(-1) exact reciprocal bits",
+                    same_bits(got, 1.0 / x));
+        expect_true("pow_scalar(-1) special within 1 ulp",
+                    ulps(got, want) <= 1);
+      } else
+        expect_true("pow_scalar special within 2 ulp", ulps(got, want) <= 2);
+    }
+    for (int i = 0; i < 20000; ++i) {
+      const double u = uniform();
+      const double sign = (y == 0.5 || y == -0.5 || y == 1.5)
+                              ? 1.0
+                              : (uniform() < 0.5 ? -1.0 : 1.0);
+      const double x = sign * std::exp2(200.0 * u - 100.0);
+      const double got = pow_scalar(x, y);
+      const double want = std::pow(x, y);
+      if (!both_nan(got, want) &&
+          (std::isfinite(got) != std::isfinite(want) ||
+           std::isinf(got) != std::isinf(want) ||
+           (std::isinf(want) && std::signbit(got) != std::signbit(want))))
+        pow_class_ok = false;
+      const uint64_t d = ulps(got, want);
+      if (y == 0.0 || y == 1.0 || y == 2.0 || y == -1.0 || y == 0.5 ||
+          y == 1.5 || !is_fast_pow_exp(y))
+        worst_pow_exact = std::max(worst_pow_exact, d);
+      else if (y == -2.0 || y == 3.0 || y == -0.5)
+        worst_pow_inv = std::max(worst_pow_inv, d);
+      else
+        worst_pow_4 = std::max(worst_pow_4, d);
+    }
+  }
+  expect_true("pow_scalar sweep matching finite/inf class", pow_class_ok);
+  // Explicit checks for key nonfinite-exponent identities.
+  expect_true("pow_scalar(1, NaN) == 1", same_bits(pow_scalar(1.0, kNaN), 1.0));
+  expect_true("pow_scalar(NaN, 0) == 1", same_bits(pow_scalar(kNaN, 0.0), 1.0));
+  expect_true("pow_scalar(NaN, -0) == 1",
+              same_bits(pow_scalar(kNaN, -0.0), 1.0));
+  expect_true("pow_scalar(-inf, 3) == -inf",
+              same_bits(pow_scalar(-kInf, 3.0), -kInf));
+  expect_true("pow_scalar(-inf, 4) == +inf",
+              same_bits(pow_scalar(-kInf, 4.0), kInf));
+  expect_true("pow_scalar(-inf, -3) == -0",
+              same_bits(pow_scalar(-kInf, -3.0), -0.0));
+  expect_true("pow_scalar(-inf, -2) == +0",
+              same_bits(pow_scalar(-kInf, -2.0), 0.0));
+  expect_true("pow_scalar(-inf, 0.5) == +inf",
+              same_bits(pow_scalar(-kInf, 0.5), kInf));
+  expect_true("pow_scalar(-inf, -0.5) == +0",
+              same_bits(pow_scalar(-kInf, -0.5), 0.0));
+  expect_true("pow_scalar(-1, +inf) == 1",
+              same_bits(pow_scalar(-1.0, kInf), 1.0));
+  expect_true("pow_scalar(-1, -inf) == 1",
+              same_bits(pow_scalar(-1.0, -kInf), 1.0));
+  print_ulp_measure(kTest, "pow_scalar exact vs libm", (double)worst_pow_exact,
+                    1);
+  print_ulp_measure(kTest, "pow_scalar {-2,3,-0.5} vs libm",
+                    (double)worst_pow_inv, 1);
+  print_ulp_measure(kTest, "pow_scalar {-3,4} vs libm", (double)worst_pow_4, 2);
+  expect_true("pow_scalar exact within 1 ulp", worst_pow_exact <= 1);
+  expect_true("pow_scalar {-2,3,-0.5} within 1 ulp", worst_pow_inv <= 1);
+  expect_true("pow_scalar {-3,4} within 2 ulp", worst_pow_4 <= 2);
 }
 
 void check_erfc() {

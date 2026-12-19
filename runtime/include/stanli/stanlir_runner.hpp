@@ -135,6 +135,11 @@ class StanLirRunner {
   // set_reduce_context(context), forward(in, out), reverse(nullptr, 1, grad).
   double gradient(ReduceExecutionContext* context, const double* in,
                   double* out, double* grad);
+  // Direct function-pointer fast path for steady-state native gradient
+  // evaluation once the main JIT group is attached. Empty when unavailable.
+  FastGradFn fast_grad() const noexcept;
+  // Rethrows the stored exception after a FastGradFn call returned 1.
+  [[noreturn]] void rethrow_failure();
   // One reverse sweep after forward: out_adj seeds the outputs (null:
   // zero), lp_adj the target. Writes d/d(in) into in_adj (overwrites).
   void reverse(const double* out_adj, double lp_adj, double* in_adj);

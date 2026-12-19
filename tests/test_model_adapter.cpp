@@ -5,14 +5,21 @@
 
 #include "../runtime/src/pure_executor_model.hpp"
 #include <stanli/compile.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 
 #include <stan/callbacks/logger.hpp>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 static int failures = 0;
 static void expect(const std::string& what, bool ok) {
@@ -25,6 +32,23 @@ static void expect_eq(const std::string& what, double got, double want) {
   if (got != want) {
     ++failures;
     std::printf("FAIL %-20s got %.17g want %.17g\n", what.c_str(), got, want);
+  }
+}
+static bool bit_eq(double a, double b) {
+  uint64_t ab = 0, bb = 0;
+  std::memcpy(&ab, &a, sizeof(ab));
+  std::memcpy(&bb, &b, sizeof(bb));
+  return ab == bb;
+}
+static void expect_bit_eq(const std::string& what, double got, double want) {
+  if (!bit_eq(got, want)) {
+    uint64_t gb = 0, wb = 0;
+    std::memcpy(&gb, &got, sizeof(gb));
+    std::memcpy(&wb, &want, sizeof(wb));
+    ++failures;
+    std::printf("FAIL %-20s got %.17g (0x%016llx) want %.17g (0x%016llx)\n",
+                what.c_str(), got, static_cast<unsigned long long>(gb), want,
+                static_cast<unsigned long long>(wb));
   }
 }
 static std::string slurp(const std::string& p) {
@@ -191,6 +215,178 @@ int main() {
         expect_eq(tag + " g" + std::to_string(i), grad(i), g_fresh(i));
       }
     }
+  }
+
+  // Exercise the steady-state native FastGradFn path: engagement after JIT
+  // compiles, bitwise parity for log_prob_grad and neg_log_prob_grad (including
+  // signed zero on rejection), single-eval rejection counting, error logging,
+  // reverse() gate clearing, lazy output readback, reduce-context invalidation,
+  // and POSIX fork recovery.
+  {
+    const std::string mir = slurp("tests/fixtures/island_guard_chain.mir");
+    const std::string data = slurp("tests/fixtures/island_guard_chain.json");
+    ir::set_jit_compile_default(ir::JitCompile::Inline);
+    CompiledModel cm = compile_model(mir, DataMap::from_json(data));
+    Executor ex(std::move(cm.program));
+    PureExecutorModel model(ex);
+    const int64_t n = ex.n_params();
+    expect("fastgrad: two parameters", n == 2);
+
+    struct CaptureLogger : stan::callbacks::logger {
+      int errors = 0;
+      void error(const std::string&) override { ++errors; }
+    };
+
+    Eigen::VectorXd q_ok(n), q_bad(n), q_ok2(n);
+    q_ok << -1.5, 2.0;
+    q_bad << 0.0, -1.0;
+    q_ok2 << 3.0, 1.5;
+
+    // Baseline values before JIT compiles (or with interpreter).
+    double f_ref = 0.0, f_ref2 = 0.0;
+    Eigen::VectorXd g_ref(n), g_ref2(n);
+    CaptureLogger ref_log;
+    model.log_prob_grad(q_ok, f_ref, g_ref, ref_log);
+    model.log_prob_grad(q_ok2, f_ref2, g_ref2, ref_log);
+
+    // Warm until JIT compiles and binds fast_grad (Auto compiles at run 16).
+    double f = 0.0;
+    Eigen::VectorXd g(n);
+    CaptureLogger log;
+    for (int i = 0; i < 20; ++i) model.log_prob_grad(q_ok, f, g, log);
+    if (ir::jit_available()) {
+      expect("fastgrad: engaged after native JIT compile",
+             static_cast<bool>(ex.fast_grad()));
+    }
+
+    // Valid call on fast path matches reference bit-for-bit.
+    const int64_t before_valid = ex.n_grad_evals();
+    model.log_prob_grad(q_ok, f, g, log);
+    expect("fastgrad: valid eval counted once",
+           ex.n_grad_evals() == before_valid + 1);
+    expect_bit_eq("fastgrad: lp", f, f_ref);
+    for (int64_t i = 0; i < n; ++i)
+      expect_bit_eq("fastgrad: g" + std::to_string(i), g(i), g_ref(i));
+
+    // Negated path matches negated reference bit-for-bit.
+    double nf = 0.0;
+    Eigen::VectorXd ng(n);
+    model.neg_log_prob_grad(q_ok, nf, ng, log);
+    expect_bit_eq("fastgrad: neg lp", nf, -f_ref);
+    for (int64_t i = 0; i < n; ++i)
+      expect_bit_eq("fastgrad: neg g" + std::to_string(i), ng(i), -g_ref(i));
+
+    // reverse() must fail because fast grad leaves reverse_ready_ false.
+    bool rev_threw = false;
+    try {
+      double tmp[2] = {};
+      ex.reverse(tmp, 1.0);
+    } catch (const std::logic_error&) {
+      rev_threw = true;
+    }
+    expect("fastgrad: reverse requires fresh forward", rev_threw);
+
+    // Lazy output readback after fast grad reflects q_ok2 (not q_ok), and
+    // ex.params_data() stays coherent so a bare ex.forward() matches.
+    model.log_prob_grad(q_ok2, f, g, log);
+    expect_bit_eq("fastgrad: ok2 lp", f, f_ref2);
+    for (int64_t i = 0; i < n; ++i)
+      expect_bit_eq("fastgrad: params q_ok2[" + std::to_string(i) + "]",
+                    ex.params_data()[i], q_ok2(i));
+    if (ex.model().slot_lens.size() > 1 && ex.model().slot_lens[1] > 0) {
+      const double* out_fast = ex.value_ptr(1);
+      const int64_t out_len = ex.model().slot_lens[1];
+      std::vector<double> fast_vals(out_fast, out_fast + out_len);
+      (void)ex.forward();
+      const double* out_fwd = ex.value_ptr(1);
+      for (int64_t i = 0; i < out_len; ++i)
+        expect_bit_eq("fastgrad: out" + std::to_string(i), fast_vals[i],
+                      out_fwd[i]);
+    }
+
+    // Re-engage fast path after forward(), then test rejection: must NOT
+    // re-evaluate the model (n_grad_evals increments by exactly 1), must log,
+    // leave params_data() coherent with q_bad, and neg_log_prob_grad must
+    // preserve +inf and -0.0.
+    model.log_prob_grad(q_ok, f, g, log);
+    const int64_t before_rej = ex.n_grad_evals();
+    CaptureLogger rej_log;
+    model.neg_log_prob_grad(q_bad, nf, ng, rej_log);
+    expect("fastgrad: reject counted once",
+           ex.n_grad_evals() == before_rej + 1);
+    expect("fastgrad: reject logged", rej_log.errors > 0);
+    for (int64_t i = 0; i < n; ++i)
+      expect_bit_eq("fastgrad: params q_bad[" + std::to_string(i) + "]",
+                    ex.params_data()[i], q_bad(i));
+    expect("fastgrad: reject neg lp is +inf", std::isinf(nf) && nf > 0);
+    for (int64_t i = 0; i < n; ++i) {
+      expect("fastgrad: reject neg g is -0.0",
+             ng(i) == 0.0 && std::signbit(ng(i)));
+    }
+
+    // Recovery on valid point immediately after rejection matches bitwise.
+    model.log_prob_grad(q_ok2, f, g, log);
+    expect_bit_eq("fastgrad: post-reject lp", f, f_ref2);
+    for (int64_t i = 0; i < n; ++i)
+      expect_bit_eq("fastgrad: post-reject g" + std::to_string(i), g(i),
+                    g_ref2(i));
+
+    // set_reduce_context() change invalidates fast_grad().
+    auto* dummy_ctx = reinterpret_cast<ReduceExecutionContext*>(uintptr_t{1});
+    ex.set_reduce_context(dummy_ctx);
+    expect("fastgrad: cleared on reduce context change", !ex.fast_grad());
+    ex.set_reduce_context(nullptr);
+    model.log_prob_grad(q_ok, f, g, log);
+    expect_bit_eq("fastgrad: post-reduce lp", f, f_ref);
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+    if (ex.fast_grad()) {
+      const pid_t pid = fork();
+      expect("fastgrad: fork succeeded", pid >= 0);
+      if (pid == 0) {
+        double cf = 0.0;
+        Eigen::VectorXd cg(n);
+        CaptureLogger clog;
+        model.neg_log_prob_grad(q_ok, cf, cg, clog);
+        bool ok = bit_eq(cf, -f_ref);
+        for (int64_t i = 0; i < n; ++i) ok = ok && bit_eq(cg(i), -g_ref(i));
+        _exit(ok ? 0 : 1);
+      } else if (pid > 0) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+        expect("fastgrad: child recovered after fork",
+               WIFEXITED(status) && WEXITSTATUS(status) == 0);
+      }
+
+      // Reproduce fork recovery through forward() + reverse() before calling
+      // gradient() / log_prob_grad() on the previously cached FastGradFn ctx.
+      const pid_t pid2 = fork();
+      expect("fastgrad: fork2 succeeded", pid2 >= 0);
+      if (pid2 == 0) {
+        Eigen::Map<Eigen::VectorXd>(ex.params_data(), n) = q_ok;
+        const double fwd_lp = ex.forward();
+        Eigen::VectorXd rg(n), cg(n), cg2(n);
+        ex.reverse(rg.data(), 1.0);
+        bool ok = bit_eq(fwd_lp, f_ref);
+        for (int64_t i = 0; i < n; ++i) ok = ok && bit_eq(rg(i), g_ref(i));
+        double cf = 0.0;
+        CaptureLogger clog;
+        model.log_prob_grad(q_ok2, cf, cg, clog);
+        ok = ok && bit_eq(cf, f_ref2);
+        for (int64_t i = 0; i < n; ++i) ok = ok && bit_eq(cg(i), g_ref2(i));
+        Eigen::Map<Eigen::VectorXd>(ex.params_data(), n) = q_ok;
+        const double gf = ex.gradient(cg2.data());
+        ok = ok && bit_eq(gf, f_ref);
+        for (int64_t i = 0; i < n; ++i) ok = ok && bit_eq(cg2(i), g_ref(i));
+        _exit(ok ? 0 : 1);
+      } else if (pid2 > 0) {
+        int status = 0;
+        waitpid(pid2, &status, 0);
+        expect("fastgrad: child recovered after fork + forward/reverse",
+               WIFEXITED(status) && WEXITSTATUS(status) == 0);
+      }
+    }
+#endif
   }
 
   if (failures == 0) std::printf("test_model_adapter OK\n");

@@ -1046,6 +1046,22 @@ struct JitDirect {
   explicit operator bool() const { return fwd != nullptr; }
 };
 
+// Direct function-pointer fast path for steady-state native gradient
+// evaluation on a bound runner. Returns:
+//   0  success (*lp_out and grad_out[0..n_params-1] written; negated by fn_neg)
+//   1  model threw an exception (stored in frame.exception; caller must call
+//      rethrow_failure() and must not re-run the model)
+//  -1  fast path stale (e.g., fork epoch changed or data rebound; caller falls
+//      back to the normal gradient path).
+struct FastGradFn {
+  using Fn = int32_t (*)(void* ctx, const double* q, double* lp_out,
+                         double* grad_out) noexcept;
+  Fn fn = nullptr;
+  Fn fn_neg = nullptr;
+  void* ctx = nullptr;
+  explicit operator bool() const noexcept { return fn != nullptr; }
+};
+
 // Owns one IrFrame and runs the functions of an AD pair (and, optionally,
 // the plain log density and a write_array function) on it.
 class OpProfile;
@@ -1213,6 +1229,12 @@ class InterpRunner {
   const JitRunner* jit() const { return jit_ ? jit_.get() : values_jit_.get(); }
   // set_jit's code alone, which runs the gradient; null until there is some.
   const JitRunner* gradient_jit() const { return jit_.get(); }
+  // Direct function-pointer fast path for steady-state native gradient
+  // evaluation. Empty when unavailable (interpreter, profiling, stateful
+  // kernel stacks, or no current native direct entries).
+  FastGradFn fast_grad() const noexcept;
+  // Rethrows frame.exception after a FastGradFn call returned 1.
+  [[noreturn]] void rethrow_failure() { throw_failure(); }
   // Counts and times every op of every run in `prof` (stanlir_profile.hpp),
   // which must come from profile_open for this runner's module. Generated
   // code is not profiled: a profiled runner must not have set_jit's code.
@@ -1234,6 +1256,7 @@ class InterpRunner {
   void note_zeroed(int64_t n, uint64_t since);
   void run_backward(const double* seeds, double lp_adj, double* grad,
                     bool continue_params = false);
+  void update_fast_grad();
   [[noreturn]] void throw_failure();
 
   const Module& m_;
@@ -1279,6 +1302,11 @@ class InterpRunner {
   // Lazily compiled flat bytecode per function (stanlir_interp.cpp).
   struct VmCache;
   std::shared_ptr<VmCache> vm_cache_;
+  // Pre-validated state for fast_grad() (stanlir_interp.cpp). Allocated at
+  // most once and updated in place so borrowed FastGradFn::ctx pointers never
+  // dangle across set_jit(), set_profile(), or fork recovery.
+  struct FastGradState;
+  std::shared_ptr<FastGradState> fast_grad_;
 };
 
 }  // namespace ir

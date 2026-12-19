@@ -50,6 +50,12 @@ bool active() noexcept;
 // if not yet initialized and not disabled).
 Info info() noexcept;
 
+// Compiles the gebp micro-kernel for an explicit target name (e.g.
+// "x64-avx512", "x64-avx2", "x64-sse2", "a64-neon") without installing or
+// executing it. mr/nr = 0 selects the target's default tile. Used by tests to
+// verify codegen and register-allocator spill counts on cross targets.
+Info compile_info(const char* target_name, int mr = 0, int nr = 0) noexcept;
+
 inline bool buffers_overlap(const double* a, int64_t na, const double* b,
                             int64_t nb) noexcept {
   if (na <= 0 || nb <= 0 || a == nullptr || b == nullptr) return false;

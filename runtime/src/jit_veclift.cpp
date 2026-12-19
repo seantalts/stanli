@@ -135,8 +135,8 @@ bool wasm_compile(const std::vector<mj::WasmFunc>& fns,
 const Sig kEntrySig{Type::I32, {Type::I64, Type::I64}, 0b11};
 
 // The target: the host's best tier, or the one that the debug switch
-// STANLI_CPP_JIT_TARGET names (sse2, sse41, avx2 on x86-64) when the host
-// can run it. An Emscripten build emits WebAssembly with SIMD128.
+// STANLI_CPP_JIT_TARGET names (sse2, sse41, avx2, avx512 on x86-64) when the
+// host can run it. An Emscripten build emits WebAssembly with SIMD128.
 mj::Target pick_target() {
 #if defined(__wasm__)
   return mj::Target::wasm_simd128();
@@ -152,6 +152,8 @@ mj::Target pick_target() {
     want = mj::Target::x64_sse41(t.abi);
   else if (s == "avx2")
     want = mj::Target::x64_avx2(t.abi);
+  else if (s == "avx512")
+    want = mj::Target::x64_avx512(t.abi);
   return mj::host_can_run(want) ? want : t;
 #endif
 }
@@ -854,6 +856,7 @@ bool Emitter::build(mj::Function& out) {
   mj::Builder builder(out, W_, kEntrySig);
   b_ = &builder;
   build_defer();
+  plan_adj_read_aliases();
   remaining_ = defer_.readers;
   F_ = b().arg(0);
   V_ = load_ptr(F_, fo::vals, kFramePtrTag);
@@ -2023,6 +2026,86 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
 // The walker
 // ===========================================================================
 
+void Emitter::plan_adj_read_aliases() {
+  if (native_limit_ >= 0 || force_slow_) return;
+  std::unordered_map<uint32_t, uint32_t> uses;
+  std::unordered_map<uint32_t, uint32_t> defs;
+  auto scan_counts = [&](auto&& self, RegionId r) -> void {
+    for (OpId oi : m_.region(r).ops) {
+      const Op op = m_.op(oi);
+      for (int k = 0; k < op.n_in; ++k) ++uses[in(op, k).v];
+      for (int k = 0; k < op.n_out; ++k) ++defs[out(op, k).v];
+      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+    }
+  };
+  scan_counts(scan_counts, fn_.body);
+  for (ValueId rv : fn_.results) ++uses[rv.v];
+  for (const Region& rg : m_.regions)
+    for (ValueId a : rg.args) ++defs[a.v];
+  for (ValueId p : fn_.params) ++defs[p.v];
+
+  auto scan_regions = [&](auto&& self, RegionId r) -> void {
+    const auto& ops = m_.region(r).ops;
+    for (size_t i = 0; i < ops.size(); ++i) {
+      const OpId oi = ops[i];
+      const Op op = m_.op(oi);
+      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+      if (op.kind != OpKind::AdjRead || op.n_in != 1 || op.n_out != 1) continue;
+      const ValueId v = in(op, 0), y = out(op, 0);
+      if (!has_cell(v) || L(y) < 16 || L(v) < L(y) || defs[y.v] != 1) continue;
+      const int64_t vc0 = coff(v);
+      struct Span {
+        int64_t lo, hi;
+      };
+      std::vector<Span> dst_spans, src_spans;
+      size_t run = 0;
+      bool alias_ok = true;
+      for (size_t j = i + 1; j < ops.size(); ++j) {
+        const Op q = m_.op(ops[j]);
+        if (q.kind != OpKind::AdjAccum || (q.flags & kCompensated) != 0 ||
+            q.n_in != 2)
+          break;
+        const AdjMode mode = (AdjMode)q.sub;
+        if (mode != AdjMode::Slice && mode != AdjMode::Whole &&
+            mode != AdjMode::Assign)
+          break;
+        const ValueId d = in(q, 0), s = in(q, 1);
+        if (s.v != y.v || !has_cell(d)) break;
+        const int64_t ld = L(d);
+        if (ld <= 16) break;  // keep small ops in lower_adj_accum
+        const int64_t off = mode == AdjMode::Slice ? (int64_t)q.aux : 0;
+        if (mode == AdjMode::Slice) {
+          if (L(y) < off + ld) break;
+        } else {
+          if (L(y) != ld) break;
+        }
+        const int64_t dc0 = coff(d), sc0 = vc0 + off;
+        const Span ds{dc0, dc0 + ld}, ss{sc0, sc0 + ld};
+        if (ds.lo < ss.hi && ss.lo < ds.hi) {
+          alias_ok = false;
+          break;
+        }
+        // Reject if any earlier destination in this run overlaps this read.
+        for (const Span& prev_d : dst_spans) {
+          if (prev_d.lo < ss.hi && ss.lo < prev_d.hi) {
+            alias_ok = false;
+            break;
+          }
+        }
+        if (!alias_ok) break;
+        dst_spans.push_back(ds);
+        src_spans.push_back(ss);
+        ++run;
+      }
+      if (alias_ok && run > 0 && uses[y.v] == run) {
+        skip_adj_read_.insert(oi.v);
+        adj_read_src_.emplace(y.v, v);
+      }
+    }
+  };
+  scan_regions(scan_regions, fn_.body);
+}
+
 void Emitter::emit_region(RegionId r, OpId* yield, int depth) {
   *yield = OpId{};
   for (OpId oi : m_.region(r).ops) {
@@ -2051,6 +2134,7 @@ void Emitter::emit_op(OpId oi, const Op& op, int depth) {
     ~DepthScope() { d = old; }
   } depth_scope{depth_, depth_};
   depth_ = depth;
+  if (skip_adj_read_.count(oi.v)) return;
   if ((op.kind == OpKind::Const && skip_[oi.v] == 1) ||
       (op.kind == OpKind::Arg && skip_[oi.v] == 2)) {
     if (op.kind == OpKind::Arg) code_.needs_own_data = true;

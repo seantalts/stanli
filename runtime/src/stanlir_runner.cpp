@@ -692,6 +692,13 @@ double StanLirRunner::gradient(ReduceExecutionContext* context,
   return lp;
 }
 
+FastGradFn StanLirRunner::fast_grad() const noexcept {
+  if (impl_->slot && !impl_->attached[kMainGroup]) return FastGradFn{};
+  return impl_->interp.fast_grad();
+}
+
+void StanLirRunner::rethrow_failure() { impl_->interp.rethrow_failure(); }
+
 void StanLirRunner::reverse_continue(const double* out_adj, double lp_adj,
                                      double* in_adj) {
   if (impl_->program->ad.bwd_fn == kNone)

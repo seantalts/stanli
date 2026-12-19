@@ -15,6 +15,8 @@
 #include <stanli/kernel_call.hpp>
 #include <stanli/stanlir_semantics.hpp>
 
+#include <veclift/math.hpp>
+
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -40,6 +42,9 @@ constexpr double kInf = std::numeric_limits<double>::infinity();
 
 double cold_std_exp(double x) noexcept { return std::exp(x); }
 double cold_std_log1p(double x) noexcept { return std::log1p(x); }
+double cold_std_log(double x) noexcept { return std::log(x); }
+double cold_std_expm1(double x) noexcept { return std::expm1(x); }
+double cold_std_pow(double x, double y) noexcept { return std::pow(x, y); }
 }  // namespace
 
 int64_t Emitter::elementwise_len(const Op& op) const {
@@ -194,6 +199,37 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
         }
         return true;
       }
+      if (op.law & kAdjZeroRange) {
+        if (op.n_in != 3 || !has_cell(in(op, 0)) || L(in(op, 1)) != 1 ||
+            L(in(op, 2)) != 1)
+          return false;
+        const int64_t size = L(in(op, 0)), c = coff(in(op, 0));
+        with_slow_path(
+            oi, op, depth,
+            [&](mj::Block slow) {
+              const Value lo = get(in(op, 1));
+              const Value hi = get(in(op, 2));
+              const Value hi_i = b().f64_to_i64(hi);
+              const Value ok = b().band(
+                  b().cmp(mj::Cond::Eq, lo, cf(1.0)),
+                  b().band(b().cmp(mj::Cond::Eq, b().i64_to_f64(hi_i), hi),
+                           b().cmp(mj::Cond::Ule, hi_i, ci(size))));
+              const mj::Block cont = block();
+              b().br_cond(ok, cont, {}, slow, {});
+              b().set_block(cont);
+              const mj::Block do_zero = block(), done = block();
+              b().br_cond(b().cmp(mj::Cond::Gt, hi_i, ci(0)), do_zero, {}, done,
+                          {});
+              b().set_block(do_zero);
+              call_pure((const void*)&h_zero, mj::sig_of(&h_zero),
+                        {adj_addr(c * 8), hi_i});
+              last_adj_ = LastAdj{};
+              b().br(done, {});
+              b().set_block(done);
+            },
+            false);
+        return true;
+      }
       if (op.n_in != 1 || !has_cell(in(op, 0))) return false;
       const int64_t n = L(in(op, 0)), c = coff(in(op, 0));
       if (n <= 16) {
@@ -230,134 +266,65 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
 // ---------------------------------------------------------------------------
 
 Value Emitter::emit_exp_scalar(Value x) {
-  const auto bm_madd = [&](Value a, Value c, Value d) {
-    return block_math::kBlockMathUseFma ? b().fma(a, c, d)
-                                        : b().add(b().mul(a, c), d);
-  };
-  const Value ok = b().cmp(Cond::Le, b().abs(x), cf(block_math::kExpTabMaxAbs));
-  const mj::Block cold = block({}, true);
-  const mj::Block hot = block();
-  const mj::Block done = block({Type::F64});
-  b().br_cond(ok, hot, {}, cold, {});
+  return mj::math::MathEmitter::scalar(b(), block_math::kBlockMathUseFma)
+      .exp_scalar(x, (const void*)&cold_std_exp, kConstTag);
+}
 
-  b().set_block(cold);
-  const Value r_cold =
-      b().call((const void*)&cold_std_exp, kSigUnary, {x}, /*nomem=*/true);
-  b().br(done, {r_cold});
-
-  b().set_block(hot);
-  // Mirror block_math::exp_tab op-for-op (unfused z and r; madd matches
-  // block_math::madd via kBlockMathUseFma) for bitwise parity with interpreter.
-  const Value z = b().add(b().mul(x, cf(block_math::kExpInvLn2N)),
-                          cf(block_math::kRoundShift));
-  const Value kd = b().sub(z, cf(block_math::kRoundShift));
-  const Value round_bits =
-      ci((int64_t)block_math::double_bits(block_math::kRoundShift));
-  const Value ki = b().sub(b().bitcast(z, Type::I64), round_bits);
-  const Value r = b().sub(b().sub(x, b().mul(kd, cf(block_math::kExpTabHi))),
-                          b().mul(kd, cf(block_math::kExpTabLo)));
-  const Value idx = b().band(ki, ci(127));
-  const Value entry = b().add(ptr(block_math::kExpTab), b().shl(idx, ci(4)));
-  const Value tail = b().load(Type::F64, entry, 0, kConstTag);
-  const Value sbits = b().load(Type::I64, entry, 8, kConstTag);
-  const Value s = b().bitcast(b().add(sbits, b().shl(ki, ci(45))), Type::F64);
-  const Value r2 = b().mul(r, r);
-  const Value c23 = bm_madd(r, cf(block_math::kExpC3), cf(block_math::kExpC2));
-  const Value c45 = bm_madd(r, cf(block_math::kExpC5), cf(block_math::kExpC4));
-  const Value p = b().add(b().add(b().add(tail, r), b().mul(r2, c23)),
-                          b().mul(b().mul(r2, r2), c45));
-  const Value r_hot = bm_madd(s, p, s);
-  b().br(done, {r_hot});
-
-  b().set_block(done);
-  return b().param(done, 0);
+Value Emitter::emit_log1p_tiny(Value x) {
+  return mj::math::MathEmitter::scalar(b(), block_math::kBlockMathUseFma)
+      .log1p_tiny(x);
 }
 
 Value Emitter::emit_log1p_scalar(Value x) {
-  const auto bm_madd = [&](Value a, Value c, Value d) {
-    return block_math::kBlockMathUseFma ? b().fma(a, c, d)
-                                        : b().add(b().mul(a, c), d);
-  };
-  const Value in_dom =
-      b().band(b().cmp(Cond::Gt, x, cf(-1.0)), b().cmp(Cond::Lt, x, cf(kInf)));
+  return mj::math::MathEmitter::scalar(b(), block_math::kBlockMathUseFma)
+      .log1p_scalar(x, (const void*)&cold_std_log1p, kConstTag);
+}
+
+Value Emitter::emit_log_scalar(Value x) {
+  return mj::math::MathEmitter::scalar(b(), block_math::kBlockMathUseFma)
+      .log_scalar(x, (const void*)&cold_std_log, kConstTag);
+}
+
+Value Emitter::emit_expm1_scalar(Value x) {
+  return mj::math::MathEmitter::scalar(b(), block_math::kBlockMathUseFma)
+      .expm1_scalar(x, (const void*)&cold_std_expm1, kConstTag);
+}
+
+Value Emitter::emit_pow_const(Value x, double y) {
+  // Mirror block_math::pow_scalar op-for-op for constant y.
+  if (y == 0.0) return cf(1.0);
+  if (y == 1.0) return x;
+  if (y == 2.0) return b().mul(x, x);
+  if (y == -1.0) return b().div(cf(1.0), x);
+  if (y == 3.0) return b().mul(b().mul(x, x), x);
+  if (y == 4.0) {
+    const Value x2 = b().mul(x, x);
+    return b().mul(x2, x2);
+  }
+  constexpr double kMin = std::numeric_limits<double>::min();
   const mj::Block cold = block({}, true);
-  const mj::Block fast = block();
-  const mj::Block tiny = block();
-  const mj::Block tab = block();
+  const mj::Block hot = block();
   const mj::Block done = block({Type::F64});
-  b().br_cond(in_dom, fast, {}, cold, {});
-
-  b().set_block(cold);
-  const Value r_cold =
-      b().call((const void*)&cold_std_log1p, kSigUnary, {x}, /*nomem=*/true);
-  b().br(done, {r_cold});
-
-  // Mirror block_math::log1p_scalar op-for-op (division-free).
-  b().set_block(fast);
-  const Value is_tiny =
-      b().cmp(Cond::Lt, b().abs(x), cf(block_math::kLog1pTinyMax));
-  b().br_cond(is_tiny, tiny, {}, tab, {});
-
-  b().set_block(tiny);
-  const Value x2 = b().mul(x, x);
-  const Value x4 = b().mul(x2, x2);
-  const Value p23 =
-      bm_madd(x, cf(block_math::kLog1pT3), cf(block_math::kLog1pT2));
-  const Value p45 =
-      bm_madd(x, cf(block_math::kLog1pT5), cf(block_math::kLog1pT4));
-  const Value p67 =
-      bm_madd(x, cf(block_math::kLog1pT7), cf(block_math::kLog1pT6));
-  const Value p89 =
-      bm_madd(x, cf(block_math::kLog1pT9), cf(block_math::kLog1pT8));
-  const Value p1011 =
-      bm_madd(x, cf(block_math::kLog1pT11), cf(block_math::kLog1pT10));
-  const Value p1213 =
-      bm_madd(x, cf(block_math::kLog1pT13), cf(block_math::kLog1pT12));
-  const Value q25 = bm_madd(x2, p45, p23);
-  const Value q69 = bm_madd(x2, p89, p67);
-  const Value q1013 = bm_madd(x2, p1213, p1011);
-  const Value pt = bm_madd(x4, bm_madd(x4, q1013, q69), q25);
-  b().br(done, {bm_madd(x2, pt, x)});
-
-  b().set_block(tab);
-  const Value one = cf(1.0);
-  const Value u = b().add(one, x);
-  const Value c_gt = b().sub(one, b().sub(u, x));
-  const Value c_le = b().sub(x, b().sub(u, one));
-  const Value c = b().select(b().cmp(Cond::Gt, x, one), c_gt, c_le);
-  const Value ix = b().bitcast(u, Type::I64);
-  const Value k = b().sub(b().band(b().lshr(ix, ci(52)), ci(0x7ff)), ci(1023));
-  const Value mant = b().band(ix, ci(0x000fffffffffffffLL));
-  const Value idx = b().band(b().lshr(mant, ci(45)), ci(127));
-  const Value one_bits = ci(0x3ff0000000000000LL);
-  const Value m = b().bitcast(b().bor(mant, one_bits), Type::F64);
-  const Value ci_val = b().bitcast(
-      b().bor(b().bor(one_bits, b().shl(idx, ci(45))), ci(1LL << 44)),
-      Type::F64);
-  const Value off = b().shl(b().add(idx, b().shl(idx, ci(1))), ci(3));
-  const Value entry = b().add(ptr(block_math::kLogTab), off);
-  const Value inv_c = b().load(Type::F64, entry, 0, kConstTag);
-  const Value log_hi = b().load(Type::F64, entry, 8, kConstTag);
-  const Value log_lo = b().load(Type::F64, entry, 16, kConstTag);
-  const Value r = b().mul(b().sub(m, ci_val), inv_c);
-  const Value inv2k =
-      b().bitcast(b().shl(b().sub(ci(1023), k), ci(52)), Type::F64);
-  const Value cu = b().mul(b().mul(c, inv2k), inv_c);
-  const Value r2 = b().mul(r, r);
-  const Value p = b().mul(
-      r2,
-      b().add(bm_madd(r, cf(block_math::kLog1pT3), cf(block_math::kLog1pT2)),
-              b().mul(r2, b().add(bm_madd(r, cf(block_math::kLog1pT5),
-                                          cf(block_math::kLog1pT4)),
-                                  b().mul(r2, cf(block_math::kLog1pT6))))));
-  const Value dk = b().i64_to_f64(k);
-  const Value hi = b().add(b().mul(dk, cf(block_math::kLn2Hi)), log_hi);
-  const Value lo = b().add(
-      b().add(b().add(b().add(b().mul(dk, cf(block_math::kLn2Lo)), log_lo), cu),
-              r),
-      p);
-  b().br(done, {b().add(hi, lo)});
-
+  if (y == 0.5 || y == -0.5) {
+    b().br_cond(b().cmp(Cond::Ge, x, cf(0.0)), hot, {}, cold, {});
+    b().set_block(cold);
+    b().br(done, {b().call((const void*)&cold_std_pow, kSigBinary, {x, cf(y)},
+                           /*nomem=*/true)});
+    b().set_block(hot);
+    const Value s = b().sqrt(b().add(x, cf(0.0)));
+    b().br(done, {y == 0.5 ? s : b().div(cf(1.0), s)});
+  } else {
+    const Value t = y == -2.0 ? b().mul(x, x) : b().mul(b().mul(x, x), x);
+    const Value at = y == -2.0 ? t : b().abs(t);
+    const Value ok = b().band(b().cmp(Cond::Ge, at, cf(kMin)),
+                              b().cmp(Cond::Lt, at, cf(kInf)));
+    b().br_cond(ok, hot, {}, cold, {});
+    b().set_block(cold);
+    b().br(done, {b().call((const void*)&cold_std_pow, kSigBinary, {x, cf(y)},
+                           /*nomem=*/true)});
+    b().set_block(hot);
+    b().br(done, {b().div(cf(1.0), t)});
+  }
   b().set_block(done);
   return b().param(done, 0);
 }
@@ -449,10 +416,19 @@ bool Emitter::lower_unary(const Op& op) {
         }
         return true;
       }
-      if (n == 1 && (u == UnaryOp::Exp || u == UnaryOp::Log1p)) {
+      if (n == 1 && (u == UnaryOp::Exp || u == UnaryOp::Log1p ||
+                     u == UnaryOp::Log || u == UnaryOp::Expm1)) {
         const Value x = el(in(op, 0), 0);
-        put(out(op), 0,
-            u == UnaryOp::Exp ? emit_exp_scalar(x) : emit_log1p_scalar(x));
+        Value y;
+        if (u == UnaryOp::Exp)
+          y = emit_exp_scalar(x);
+        else if (u == UnaryOp::Log1p)
+          y = emit_log1p_scalar(x);
+        else if (u == UnaryOp::Log)
+          y = emit_log_scalar(x);
+        else
+          y = emit_expm1_scalar(x);
+        put(out(op), 0, y);
         return true;
       }
       // A libm function that cannot throw: call it directly, as the
@@ -531,6 +507,31 @@ bool Emitter::lower_binary(const Op& op) {
       const Value x = truth01(in(op, 0)), z = truth01(in(op, 1));
       const Value w = bop == BinaryOp::And ? b().band(x, z) : b().bor(x, z);
       put(out(op), 0, b().i32_to_f64(w), w, true);
+      return true;
+    }
+    case BinaryOp::Pow: {
+      const auto it = L(in(op, 1)) == 1 ? fn_consts_.vals.find(in(op, 1).v)
+                                        : fn_consts_.vals.end();
+      if (it != fn_consts_.vals.end()) {
+        const double cv = it->second;
+        if (block_math::is_fast_pow_exp(cv)) {
+          for (int64_t k = 0; k < n; ++k)
+            put(out(op), k, emit_pow_const(el(in(op, 0), k), cv));
+          return true;
+        }
+        // Known exponent outside the inline set: call std::pow directly
+        // instead of re-running pow_scalar's runtime dispatch.
+        for (int64_t k = 0; k < n; ++k)
+          put(out(op), k,
+              b().call((const void*)&cold_std_pow, kSigBinary,
+                       {el(in(op, 0), k), cf(cv)}, /*nomem=*/true));
+        return true;
+      }
+      const PureBinary f = pure_binary(op.sub);
+      for (int64_t k = 0; k < n; ++k)
+        put(out(op), k,
+            call_pure((const void*)f, kSigBinary,
+                      {el(in(op, 0), k), el(in(op, 1), k)}));
       return true;
     }
     default: {
@@ -768,7 +769,7 @@ bool Emitter::lower_insert(OpId oi, const Op& op, int depth) {
           const ElemAddr o = elem_addr(V_, voff(x), at);
           push_tape_f64(b().load_idx(Type::F64, o.base, o.idx, 3, vtag_idx(x)));
         }
-        if (voff(y) != voff(x)) {
+        if (!(op.law & kInsertSkipBase) && voff(y) != voff(x)) {
           if (size <= kMaxUnroll) {
             for (int64_t k = 0; k < size; ++k) {
               const Value e =
@@ -1089,9 +1090,7 @@ bool Emitter::lower_adj_accum(const Op& op) {
             [&] { return get(va); }, [&] { return get(vb); },
             [&] { return get(vy); },
             [&](Value rb) {
-              return call_pure(
-                  (const void*)pure_unary((uint16_t)UnaryOp::Log, 0), kSigUnary,
-                  {rb});
+              return call_pure((const void*)&std_log_pure, kSigUnary, {rb});
             },
             ca >= 0 ? &pa : nullptr, cb >= 0 ? &pb : nullptr, nullptr);
         const auto into = [&](int64_t c, Value x) {

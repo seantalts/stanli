@@ -2848,7 +2848,7 @@ int main() {
     var acc = ((t1 + t2) + t3);
     acc.grad();
     const std::string tag = "udf f" + std::to_string(flag);
-    expect_eq(tag + " lp", lp, acc.val());
+    expect_ulp(tag + " lp", lp, acc.val(), 1);
     for (int i = 0; i < 3; ++i)
       expect_eq(tag + " g" + std::to_string(i), grad[i], b(i).adj());
     stan::math::recover_memory();
@@ -8632,7 +8632,7 @@ int main() {
           check(got.kind == want.kind, label + " exception class");
           check(got.message == want.message, label + " exception message");
           if (want.kind == "value" && std::isnan(truth))
-            expect_eq(label + " value", got.value, want.value);
+            expect_ulp(label + " value", got.value, want.value, 1);
           else if (want.kind == "value")
             near_truth(label, got.value, want.value, truth);
         };

@@ -815,6 +815,10 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
         return;
       }
       case OpKind::AdjZero:
+        if (x.law & kAdjZeroRange) {
+          ok = false;
+          return;
+        }
         I.k = K::AdjZero;
         I.da = local_cell(in(0));
         if (I.da < 0) ok = false;
@@ -1398,7 +1402,8 @@ struct ColdCtx {
     } else {
       const int64_t at = flat_index(op, 1, n_idx, m_.type(x));
       if (op.law & kInsertSaveOld) f_.tape.push_f64(V(x) + at, 1);
-      if (V(y) != V(x)) std::memcpy(V(y), V(x), (size_t)size * sizeof(double));
+      if (!(op.law & kInsertSkipBase) && V(y) != V(x))
+        std::memcpy(V(y), V(x), (size_t)size * sizeof(double));
       V(y)[at] = V(v)[0];
     }
   }
@@ -1939,6 +1944,10 @@ struct ColdCtx {
         double* c = C(v);
         if (op.n_in == 1) {
           std::fill(c, c + L(v), 0.0);
+        } else if (op.law & kAdjZeroRange) {
+          const CheckedRange r =
+              checked_range(V(in(op, 1))[0], V(in(op, 2))[0], L(v));
+          if (r.len > 0) std::fill(c + r.begin, c + r.begin + r.len, 0.0);
         } else if (op.law & kInsertRun) {
           const int64_t size = L(v), n = (int64_t)op.aux;
           const int64_t start = checked_index(V(in(op, 1))[0], size);
@@ -2743,24 +2752,79 @@ struct InterpRunner::Prefill {
 // lets a runner fill once; 0 otherwise. Empty when there is none.
 std::vector<uint8_t> fill_once_ops(const Module& m) {
   const size_t nv = m.types.size();
-  std::vector<uint8_t> writers(nv, 0);
-  const auto bump = [&](ValueId v, int n) {
-    if (v.v < nv) writers[v.v] = (uint8_t)std::min(2, writers[v.v] + n);
+  // Walk only reachable ops in m.functions: m.ops is append-only and retains
+  // superseded ops (for example, a Gather constant-folded into a Const).
+  std::vector<OpId> live_ops;
+  std::vector<uint8_t> live_val(nv, 0);
+  auto mark_val = [&](ValueId v) {
+    if (v.v < nv) live_val[v.v] = 1;
   };
-  for (uint32_t oi = 0; oi < (uint32_t)m.num_ops(); ++oi) {
-    const Op op = m.op(OpId{oi});
-    for (int k = 0; k < op.n_out; ++k) bump(m.out(op, k), 1);
-  }
-  for (const Region& r : m.regions)
-    for (ValueId a : r.args) bump(a, 1);
+  std::vector<RegionId> stack;
+  std::vector<uint8_t> seen_reg(m.regions.size(), 0);
   for (const Function& f : m.functions) {
-    for (ValueId p : f.params) bump(p, 2);
-    for (ValueId r : f.results) bump(r, 2);
+    for (ValueId p : f.params) mark_val(p);
+    for (ValueId r : f.results) mark_val(r);
+    if (f.body.valid() && !seen_reg[f.body.v]) {
+      seen_reg[f.body.v] = 1;
+      stack.push_back(f.body);
+    }
   }
-  // Values that share a slot with another value.
+  while (!stack.empty()) {
+    const Region& r = m.region(stack.back());
+    stack.pop_back();
+    for (ValueId a : r.args) mark_val(a);
+    for (OpId oi : r.ops) {
+      live_ops.push_back(oi);
+      const Op op = m.op(oi);
+      for (int k = 0; k < op.n_in; ++k) mark_val(m.in(op, k));
+      for (int k = 0; k < op.n_out; ++k) mark_val(m.out(op, k));
+      for (int k = 0; k < op.n_regions; ++k) {
+        const RegionId cr = op.region_id(k);
+        if (cr.valid() && !seen_reg[cr.v]) {
+          seen_reg[cr.v] = 1;
+          stack.push_back(cr);
+        }
+      }
+    }
+  }
+
+  // 0 = unseen, 1 = all writers are identical Const ops,
+  // 2 = all writers are identical Arg ops, 3 = disqualified.
+  std::vector<uint8_t> state(nv, 0);
+  std::vector<uint32_t> aux(nv, 0);
+  auto disqualify = [&](ValueId v) {
+    if (v.v < nv) state[v.v] = 3;
+  };
+  for (OpId oi : live_ops) {
+    const Op op = m.op(oi);
+    if ((op.kind == OpKind::Const || op.kind == OpKind::Arg) && op.n_out == 1) {
+      const ValueId y = m.out(op, 0);
+      if (y.v < nv) {
+        const uint8_t want = op.kind == OpKind::Const ? 1 : 2;
+        if (state[y.v] == 0) {
+          state[y.v] = want;
+          aux[y.v] = op.aux;
+        } else if (state[y.v] != want || aux[y.v] != op.aux) {
+          state[y.v] = 3;
+        }
+      }
+      continue;
+    }
+    for (int k = 0; k < op.n_out; ++k) disqualify(m.out(op, k));
+  }
+  for (size_t ri = 0; ri < m.regions.size(); ++ri) {
+    if (!seen_reg[ri]) continue;
+    for (ValueId a : m.regions[ri].args) disqualify(a);
+  }
+  for (const Function& f : m.functions) {
+    for (ValueId p : f.params) disqualify(p);
+    for (ValueId r : f.results) disqualify(r);
+  }
+  // Values that share a slot with another live value.
   std::vector<uint32_t> by_start;
   for (uint32_t v = 0; v < (uint32_t)nv; ++v)
-    if (m.types[v].size() > 0) by_start.push_back(v);
+    if (live_val[v] && m.types[v].size() > 0 && m.val_offset[v] >= 0)
+      by_start.push_back(v);
   std::sort(by_start.begin(), by_start.end(), [&](uint32_t a, uint32_t b) {
     return m.val_offset[a] < m.val_offset[b];
   });
@@ -2775,20 +2839,21 @@ std::vector<uint8_t> fill_once_ops(const Module& m) {
     reach = std::max(reach, end);
   }
   std::vector<uint8_t> skip;
-  for (uint32_t oi = 0; oi < (uint32_t)m.num_ops(); ++oi) {
-    const Op op = m.op(OpId{oi});
-    if ((op.kind != OpKind::Const && op.kind != OpKind::Arg) || op.n_out < 1)
+  for (OpId oi : live_ops) {
+    const Op op = m.op(oi);
+    if ((op.kind != OpKind::Const && op.kind != OpKind::Arg) || op.n_out != 1)
       continue;
     const ValueId y = m.out(op, 0);
+    if (y.v >= nv || (state[y.v] != 1 && state[y.v] != 2)) continue;
     const int64_t len = m.types[y.v].size();
-    if (len < 1 || writers[y.v] != 1 || overlaps[y.v] ||
+    if (len < 1 || m.val_offset[y.v] < 0 || overlaps[y.v] ||
         m.val_offset[y.v] + len > m.n_vals)
       continue;
     if (op.kind == OpKind::Const &&
         (int64_t)op.aux + len > (int64_t)m.pool.size())
       continue;
     if (skip.empty()) skip.assign(m.num_ops(), 0);
-    skip[oi] = op.kind == OpKind::Const ? 1 : 2;
+    skip[oi.v] = state[y.v];
   }
   return skip;
 }
@@ -4573,7 +4638,7 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   VM_NEXT()
 
   VM_CASE(SLog)
-  vals[ins.a] = std::log(vals[ins.b]);
+  vals[ins.a] = unary_value_of<UnaryOp::Log>(0, vals[ins.b]);
   VM_NEXT()
 
   VM_CASE(SSqrt)
@@ -4648,7 +4713,7 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   VM_NEXT()
 
   VM_CASE(SPow)
-  vals[ins.a] = std::pow(vals[ins.b], vals[ins.c]);
+  vals[ins.a] = binary_value_of<BinaryOp::Pow>(vals[ins.b], vals[ins.c]);
   VM_NEXT()
 
   VM_CASE(SBinGen)
@@ -5697,18 +5762,24 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
   std::vector<uint8_t> skip = fill_once_ops(m);
   if (!skip.empty()) {
     prefill_ = std::make_shared<Prefill>();
+    std::vector<uint8_t> filled(m.types.size(), 0);
     for (uint32_t oi = 0; oi < (uint32_t)skip.size(); ++oi) {
       if (!skip[oi]) continue;
       const Op op = m.op(OpId{oi});
       const ValueId y = m.out(op, 0);
+      if (filled[y.v]) continue;
+      filled[y.v] = 1;
       const int64_t off = m.val_offset[y.v], len = m.types[y.v].size();
       if (skip[oi] == 1)
         std::memcpy(vals_.data() + off, m.pool.data() + op.aux,
                     (size_t)len * sizeof(double));
       else if ((size_t)op.aux + (size_t)len <= m.data_pool.size())
         prefill_->args.push_back({off, len, op.aux});
-      else
-        skip[oi] = 0;  // outside the module's data: the op copies
+      else {
+        // Outside the module's data: every duplicate op for y.v must copy.
+        for (uint32_t oj = 0; oj < (uint32_t)skip.size(); ++oj)
+          if (skip[oj] == 2 && m.out(m.op(OpId{oj}), 0).v == y.v) skip[oj] = 0;
+      }
     }
     // Generated code reads values of two or more elements in place.
     for (uint32_t oi = 0; oi < (uint32_t)skip.size(); ++oi) {
@@ -5786,9 +5857,11 @@ inline void copy_values(double* dst, const double* src, int64_t n) {
       if (direct_.entry(&frame_, direct_.base) != 0) throw_failure();          \
     } else if (direct_) {                                                      \
       direct_ = JitDirect();                                                   \
+      update_fast_grad();                                                      \
       run_or_throw(fn);                                                        \
       direct_ = ad_.fwdbwd_fn != kNone ? jit_->direct(ad_.fwdbwd_fn, kNone)    \
                                        : jit_->direct(ad_.fwd_fn, ad_.bwd_fn); \
+      update_fast_grad();                                                      \
     } else {                                                                   \
       run_or_throw(fn);                                                        \
     }                                                                          \
@@ -5802,8 +5875,207 @@ void InterpRunner::load_params(const Function& fn, const double* params) {
   }
 }
 
+struct InterpRunner::FastGradState {
+  static constexpr size_t kMaxInlineScalars = 16;
+
+  IrFrame* frame = nullptr;
+  EvalState* eval = nullptr;
+  JitDirect::EntryFn fwd = nullptr;
+  JitDirect::EntryFn bwd = nullptr;
+  const void* base = nullptr;
+  const void* exec = nullptr;
+  const double* expected_data = nullptr;
+  double* vals = nullptr;
+  double* adj = nullptr;
+  size_t adj_zero = 0;
+  const CellAt* param_vals = nullptr;
+  const CellAt* param_cells = nullptr;
+  size_t n_param_vals = 0;
+  size_t n_param_cells = 0;
+  size_t n_scalar = 0;
+  int64_t val_offs[kMaxInlineScalars]{};
+  int64_t adj_offs[kMaxInlineScalars]{};
+  FastGradFn fn;
+
+#ifdef STANLI_HAS_JIT
+  static inline bool current(const FastGradState& s) noexcept {
+    return s.exec != nullptr &&
+           cppjit::is_current(*static_cast<const cppjit::ExecMem*>(s.exec)) &&
+           s.frame->data == s.expected_data;
+  }
+
+  static inline void prepare(const FastGradState& s) noexcept {
+    IrFrame* f = s.frame;
+    f->reverse_ready = false;
+    if (f->exception) [[unlikely]]
+      f->exception = nullptr;
+    EvalState* ev = s.eval;
+    ev->values_only = false;
+    ev->no_reverse = false;
+    ev->wa_rng = nullptr;
+    f->tape.reset();
+    f->lp = 0.0;
+    f->lp_adj = 1.0;
+    f->mode = 0;
+  }
+
+  template <bool Negate>
+  static int32_t joint_scalar(void* ctx, const double* q, double* lp_out,
+                              double* grad_out) noexcept {
+    const auto& s = *static_cast<const FastGradState*>(ctx);
+    if (!current(s)) [[unlikely]]
+      return -1;
+    prepare(s);
+    double* vals = s.vals;
+    double* adj = s.adj;
+    const size_t n = s.n_scalar;
+    for (size_t i = 0; i < n; ++i) vals[s.val_offs[i]] = q[i];
+    zero_values(adj, s.adj_zero);
+    if (s.fwd(s.frame, s.base) != 0) [[unlikely]]
+      return 1;
+    if constexpr (Negate) {
+      for (size_t i = 0; i < n; ++i) grad_out[i] = -adj[s.adj_offs[i]];
+      *lp_out = -s.frame->lp;
+    } else {
+      for (size_t i = 0; i < n; ++i) grad_out[i] = adj[s.adj_offs[i]];
+      *lp_out = s.frame->lp;
+    }
+    return 0;
+  }
+
+  template <bool Negate>
+  static void write_out(const FastGradState& s, double* lp_out,
+                        double* grad_out) noexcept {
+    double* adj = s.adj;
+    for (size_t i = 0; i < s.n_param_cells; ++i) {
+      const auto p = s.param_cells[i];
+      if (p.off >= 0) {
+        if constexpr (Negate) {
+          for (int64_t k = 0; k < p.len; ++k) grad_out[k] = -adj[p.off + k];
+        } else {
+          copy_values(grad_out, adj + p.off, p.len);
+        }
+      } else {
+        for (int64_t k = 0; k < p.len; ++k) grad_out[k] = Negate ? -0.0 : 0.0;
+      }
+      grad_out += p.len;
+    }
+    *lp_out = Negate ? -s.frame->lp : s.frame->lp;
+  }
+
+  template <bool Negate>
+  static int32_t joint(void* ctx, const double* q, double* lp_out,
+                       double* grad_out) noexcept {
+    const auto& s = *static_cast<const FastGradState*>(ctx);
+    if (!current(s)) [[unlikely]]
+      return -1;
+    prepare(s);
+    double* vals = s.vals;
+    for (size_t i = 0; i < s.n_param_vals; ++i) {
+      const auto p = s.param_vals[i];
+      copy_values(vals + p.off, q, p.len);
+      q += p.len;
+    }
+    zero_values(s.adj, s.adj_zero);
+    if (s.fwd(s.frame, s.base) != 0) [[unlikely]]
+      return 1;
+    write_out<Negate>(s, lp_out, grad_out);
+    return 0;
+  }
+
+  template <bool Negate>
+  static int32_t split(void* ctx, const double* q, double* lp_out,
+                       double* grad_out) noexcept {
+    const auto& s = *static_cast<const FastGradState*>(ctx);
+    if (!current(s)) [[unlikely]]
+      return -1;
+    prepare(s);
+    double* vals = s.vals;
+    for (size_t i = 0; i < s.n_param_vals; ++i) {
+      const auto p = s.param_vals[i];
+      copy_values(vals + p.off, q, p.len);
+      q += p.len;
+    }
+    if (s.fwd(s.frame, s.base) != 0) [[unlikely]]
+      return 1;
+    zero_values(s.adj, s.adj_zero);
+    s.frame->lp_adj = 1.0;
+    s.frame->mode = 0;
+    if (s.bwd(s.frame, s.base) != 0) [[unlikely]]
+      return 1;
+    write_out<Negate>(s, lp_out, grad_out);
+    return 0;
+  }
+#endif
+};
+
+void InterpRunner::update_fast_grad() {
+  if (fast_grad_) {
+    fast_grad_->exec = nullptr;
+    fast_grad_->fwd = nullptr;
+    fast_grad_->bwd = nullptr;
+    fast_grad_->base = nullptr;
+    fast_grad_->fn = FastGradFn{};
+  }
+#ifdef STANLI_HAS_JIT
+  if (!direct_ || !jit_ || prof_ || frame_.state_stacks || frame_.multi_sweep)
+    return;
+  if (prefill_ && frame_.data != prefill_->data) return;
+  if (ad_.fwdbwd_fn == kNone &&
+      (ad_.fwd_fn == kNone || ad_.bwd_fn == kNone || !direct_.bwd))
+    return;
+  if (!JitRunner::current(direct_)) return;
+  if (!fast_grad_) fast_grad_ = std::make_shared<FastGradState>();
+  FastGradState* s = fast_grad_.get();
+  s->frame = &frame_;
+  s->eval = &eval_;
+  s->fwd = direct_.fwd;
+  s->bwd = ad_.fwdbwd_fn != kNone ? nullptr : direct_.bwd;
+  s->base = direct_.base;
+  s->expected_data = frame_.data;
+  s->vals = vals_.data();
+  s->adj = adj_.data();
+  s->adj_zero = static_cast<size_t>(adj_zero_);
+  s->param_vals = param_vals_.data();
+  s->param_cells = param_cells_.data();
+  s->n_param_vals = param_vals_.size();
+  s->n_param_cells = param_cells_.size();
+  s->fn.ctx = s;
+  if (ad_.fwdbwd_fn != kNone) {
+    bool scalar_ok = param_vals_.size() == param_cells_.size() &&
+                     param_vals_.size() <= FastGradState::kMaxInlineScalars;
+    for (size_t i = 0; scalar_ok && i < param_vals_.size(); ++i) {
+      if (param_vals_[i].len != 1 || param_cells_[i].len != 1 ||
+          param_cells_[i].off < 0)
+        scalar_ok = false;
+    }
+    if (scalar_ok) {
+      s->n_scalar = param_vals_.size();
+      for (size_t i = 0; i < s->n_scalar; ++i) {
+        s->val_offs[i] = param_vals_[i].off;
+        s->adj_offs[i] = param_cells_[i].off;
+      }
+      s->fn.fn = &FastGradState::joint_scalar<false>;
+      s->fn.fn_neg = &FastGradState::joint_scalar<true>;
+    } else {
+      s->fn.fn = &FastGradState::joint<false>;
+      s->fn.fn_neg = &FastGradState::joint<true>;
+    }
+  } else {
+    s->fn.fn = &FastGradState::split<false>;
+    s->fn.fn_neg = &FastGradState::split<true>;
+  }
+  s->exec = direct_.exec;
+#endif
+}
+
+FastGradFn InterpRunner::fast_grad() const noexcept {
+  return fast_grad_ ? fast_grad_->fn : FastGradFn{};
+}
+
 void InterpRunner::set_profile(std::shared_ptr<OpProfile> prof) {
   prof_ = std::move(prof);
+  if (prof_) update_fast_grad();
 }
 
 void InterpRunner::note_zeroed(int64_t n, uint64_t since) {
@@ -5824,6 +6096,7 @@ void InterpRunner::set_jit(std::shared_ptr<const JitRunner> code) {
     else if (ad_.fwd_fn != kNone && ad_.bwd_fn != kNone)
       direct_ = jit_->direct(ad_.fwd_fn, ad_.bwd_fn);
   }
+  update_fast_grad();
 }
 
 void InterpRunner::set_values_jit(std::shared_ptr<const JitRunner> code) {

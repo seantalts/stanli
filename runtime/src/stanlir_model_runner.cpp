@@ -140,6 +140,7 @@ void Executor::run_forward_only() {
 
 void Executor::run_forward_only(EvalState state) {
   reverse_ready_ = false;
+  if (state.reduce != reduce_context_) fast_grad_ = FastGrad{};
   const BlasScopeIf parallel_blas(model_->parallel_blas);
   runner_->set_reduce_context(state.reduce);
   outs_pending_ = false;
@@ -173,7 +174,48 @@ bool Executor::runs_native() const {
   return runner_->engine() == ir::Engine::Native;
 }
 
+void Executor::refresh_fast_grad_() const noexcept {
+  if (model_->forward_only || model_->parallel_blas || model_->whiten) {
+    fast_grad_ = FastGrad{};
+    return;
+  }
+  const ir::FastGradFn fg = runner_->fast_grad();
+  fast_grad_ = FastGrad{fg.fn, fg.fn_neg, fg.ctx};
+}
+
+double Executor::handle_fast_grad_error(int32_t rc, const double* q,
+                                        double* grad_out) const {
+  if (rc == 1) {
+    reverse_ready_ = false;
+    outs_pending_ = false;
+    ++n_grad_evals_;
+    runner_->rethrow_failure();
+  }
+  auto* self = const_cast<Executor*>(this);
+  self->fast_grad_ = FastGrad{};
+  if (q != self->in_.data() && n_params_ > 0) {
+    std::copy_n(q, static_cast<size_t>(n_params_), self->in_.data());
+  }
+  return self->gradient_slow_(grad_out);
+}
+
 double Executor::gradient(double* grad_out) {
+  if (fast_grad_) [[likely]] {
+    double* grad = grad_out ? grad_out : grad_.data();
+    double lp = 0.0;
+    const int32_t rc = fast_grad_.fn(fast_grad_.ctx, in_.data(), &lp, grad);
+    if (rc == 0) [[likely]] {
+      ++n_grad_evals_;
+      reverse_ready_ = false;
+      outs_pending_ = true;
+      return lp;
+    }
+    return handle_fast_grad_error(rc, in_.data(), grad);
+  }
+  return gradient_slow_(grad_out);
+}
+
+double Executor::gradient_slow_(double* grad_out) {
   if (model_->forward_only)
     throw std::logic_error("a forward-only program has no gradient");
   ++n_grad_evals_;
@@ -189,6 +231,7 @@ double Executor::gradient(double* grad_out) {
       runner_->gradient(reduce_context_, params_(), nullptr, grad);
   outs_pending_ = true;
   unwhiten_(grad);
+  refresh_fast_grad_();
   return lp + whiten_log_jacobian_();
 }
 

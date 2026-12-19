@@ -2,6 +2,7 @@
 #include <stanli/stanlir_verify.hpp>
 
 #include <stanli/message_sink.hpp>
+#include <stanli/optable.hpp>
 
 #include <cctype>
 #include <cstdlib>
@@ -1064,6 +1065,15 @@ struct Verifier {
             return fail("AdjZero operand 0 has no valid adjoint cell", fn_id, r,
                         oi);
           }
+          if (op.law & kAdjZeroRange) {
+            if (op.n_in != 3 || (op.law & kInsertRun) != 0 ||
+                m.type(m.in(op, 1)).size() != 1 ||
+                m.type(m.in(op, 2)).size() != 1) {
+              pop_scope();
+              return fail("malformed kAdjZeroRange AdjZero", fn_id, r, oi);
+            }
+            break;
+          }
           if (op.law & kInsertRun) {
             if (op.n_in != 2 || m.type(m.in(op, 1)).size() != 1 ||
                 op.aux == 0 || (int64_t)op.aux > m.type(m.in(op, 0)).size()) {
@@ -1144,6 +1154,13 @@ struct Verifier {
           if (compensated) {
             pop_scope();
             return fail("Insert cannot carry kCompensated", fn_id, r, oi);
+          }
+          if (op.law & kInsertSkipBase) {
+            if (op.n_in != 3 || (op.law & (kInsertRun | kInsertSaveOld)) != 0 ||
+                m.type(m.in(op, 0)).size() < 1) {
+              pop_scope();
+              return fail("malformed kInsertSkipBase Insert", fn_id, r, oi);
+            }
           }
           if (op.law & kInsertRun) {
             if (op.n_in != 3 || m.type(m.in(op, 1)).size() != 1 ||
@@ -1424,7 +1441,274 @@ struct Verifier {
       return f.val_to_adj_cell[v.v];
     };
 
+    struct RangeInit {
+      ValueId lo{};
+      ValueId hi{};
+      ValueId lse_vec{};
+      bool valid = false;
+      bool lse_popped = false;
+    };
+    std::vector<RangeInit> range_init_root(nc);
+    std::vector<OpId> def_op(m.types.size());
+    {
+      auto index_defs = [&](auto&& self, RegionId r) -> void {
+        for (OpId oi : m.regions[r.v].ops) {
+          const Op op = m.op(oi);
+          for (int k = 0; k < op.n_out; ++k) {
+            const ValueId ov = m.out(op, k);
+            if (ov.v < def_op.size()) def_op[ov.v] = oi;
+          }
+          for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+        }
+      };
+      index_defs(index_defs, f.body);
+    }
+    auto const_scalar = [&](ValueId v, double* out) -> bool {
+      if (!v.valid() || v.v >= m.types.size() || m.types[v.v].size() != 1)
+        return false;
+      const OpId oi = def_op[v.v];
+      if (!oi.valid()) return false;
+      const Op op = m.op(oi);
+      if (op.kind != OpKind::Const || op.n_out != 1 || op.aux >= m.pool.size())
+        return false;
+      *out = m.pool[op.aux];
+      return true;
+    };
+    auto is_matching_ranged_lse = [&](const Op& op, uint32_t c,
+                                      const RangeInit& ri) -> bool {
+      if (!ri.valid || op.kind != OpKind::CallKernel ||
+          (op.sub != static_cast<uint16_t>(KernelCall::BackwardPop) &&
+           op.sub != static_cast<uint16_t>(KernelCall::BackwardRead)) ||
+          (op.flags & kCompensated) != 0 || op.law != 3 || op.n_in < 6 ||
+          op.aux >= m.sites.size() ||
+          m.sites[op.aux].opcode != OP_LOG_SUM_EXP) {
+        return false;
+      }
+      return cell_of(m.in(op, 0)) == c && cell_of(m.in(op, 1)) != c &&
+             cell_of(m.in(op, 2)) != c && m.in(op, 4).v == ri.lo.v &&
+             m.in(op, 5).v == ri.hi.v;
+    };
+    auto strip_check = [&](ValueId v) -> ValueId {
+      for (int step = 0; step < 4 && v.valid() && v.v < def_op.size(); ++step) {
+        const OpId oi = def_op[v.v];
+        if (!oi.valid()) break;
+        const Op d = m.op(oi);
+        if (d.kind == OpKind::CheckIndex && d.n_in == 1)
+          v = m.in(d, 0);
+        else
+          break;
+      }
+      return v;
+    };
+    auto is_int_offset = [&](ValueId v, ValueId base, double delta) -> bool {
+      v = strip_check(v);
+      if (!v.valid() || v.v >= def_op.size() || !def_op[v.v].valid())
+        return false;
+      const Op d = m.op(def_op[v.v]);
+      if (d.kind != OpKind::Binary || d.n_in != 2) return false;
+      double cval = 0.0;
+      if (static_cast<BinaryOp>(d.sub) == BinaryOp::IAdd) {
+        return (strip_check(m.in(d, 0)).v == base.v &&
+                const_scalar(m.in(d, 1), &cval) && cval == delta) ||
+               (strip_check(m.in(d, 1)).v == base.v &&
+                const_scalar(m.in(d, 0), &cval) && cval == delta);
+      }
+      if (static_cast<BinaryOp>(d.sub) == BinaryOp::ISub) {
+        return strip_check(m.in(d, 0)).v == base.v &&
+               const_scalar(m.in(d, 1), &cval) && cval == -delta;
+      }
+      return false;
+    };
+    auto is_bound_from_const = [&](ValueId v, double want) -> bool {
+      double x = 0.0;
+      if (const_scalar(v, &x) && x == want) return true;
+      if (!v.valid() || v.v >= def_op.size() || !def_op[v.v].valid())
+        return false;
+      const Op d = m.op(def_op[v.v]);
+      if (d.kind == OpKind::Cast &&
+          static_cast<CastOp>(d.sub) == CastOp::ToF64 && d.n_in == 1) {
+        v = m.in(d, 0);
+        if (const_scalar(v, &x) && x == want) return true;
+        if (!v.valid() || v.v >= def_op.size() || !def_op[v.v].valid())
+          return false;
+      }
+      const Op d2 = m.op(def_op[v.v]);
+      if (d2.kind != OpKind::If || d2.n_regions != 2) return false;
+      int slot = -1;
+      for (int k = 0; k < d2.n_out; ++k)
+        if (m.out(d2, k).v == v.v) slot = k;
+      if (slot < 0) return false;
+      for (int arm = 0; arm < 2; ++arm) {
+        const auto& ops = m.regions[d2.region_id(arm).v].ops;
+        if (ops.empty()) return false;
+        const Op yop = m.op(ops.back());
+        if (yop.kind != OpKind::Yield || slot >= yop.n_in ||
+            !const_scalar(m.in(yop, slot), &x) || x != want)
+          return false;
+      }
+      return true;
+    };
+    auto is_bound_from_k = [&](ValueId v, ValueId k_out) -> bool {
+      if (strip_check(v).v == k_out.v) return true;
+      if (!v.valid() || v.v >= def_op.size() || !def_op[v.v].valid())
+        return false;
+      const Op d = m.op(def_op[v.v]);
+      if (d.kind == OpKind::Cast &&
+          static_cast<CastOp>(d.sub) == CastOp::ToF64 && d.n_in == 1) {
+        v = m.in(d, 0);
+        if (strip_check(v).v == k_out.v) return true;
+        if (!v.valid() || v.v >= def_op.size() || !def_op[v.v].valid())
+          return false;
+      }
+      const Op d2 = m.op(def_op[v.v]);
+      if (d2.kind != OpKind::If || d2.n_regions != 2) return false;
+      int slot = -1;
+      for (int k = 0; k < d2.n_out; ++k)
+        if (m.out(d2, k).v == v.v) slot = k;
+      if (slot < 0) return false;
+      for (int arm = 0; arm < 2; ++arm) {
+        const auto& ops = m.regions[d2.region_id(arm).v].ops;
+        if (ops.empty()) return false;
+        const Op yop = m.op(ops.back());
+        if (yop.kind != OpKind::Yield || slot >= yop.n_in ||
+            strip_check(m.in(yop, slot)).v != k_out.v)
+          return false;
+      }
+      return true;
+    };
+    // Dynamic InsertPull on a RangeInit cell is only allowed when it matches
+    // the proven sequential-Insert + While -> OP_LOG_SUM_EXP(1, k_out) pattern:
+    // - ri.lo and ri.hi are outputs of a TapePopF64/TapeReadF64 op (matching
+    //   the BackwardPop(OP_LOG_SUM_EXP) on ri.lse_vec);
+    // - ri.lse_vec is output 1 of a While starting at const K >= 2 (fed by
+    //   chain[0..K-1] Inserts) with body step k_next = k + 1 and Insert at
+    //   k_next - 1, feeding a Forward/ForwardSaveScratch OP_LOG_SUM_EXP(1,
+    //   k_out);
+    // - InsertPull reads src = one of those Inserts at its matching index.
+    auto is_proven_dynamic_range_pull = [&](const Op& op, uint32_t c,
+                                            const RangeInit& ri) -> bool {
+      if (!ri.valid || !ri.lse_popped || !ri.lse_vec.valid() ||
+          ri.lse_vec.v >= def_op.size() || !def_op[ri.lse_vec.v].valid())
+        return false;
+      if (!ri.lo.valid() || !ri.hi.valid() || ri.lo.v >= def_op.size() ||
+          ri.hi.v >= def_op.size() || !def_op[ri.lo.v].valid() ||
+          !def_op[ri.hi.v].valid())
+        return false;
+      const Op lo_op = m.op(def_op[ri.lo.v]);
+      const Op hi_op = m.op(def_op[ri.hi.v]);
+      if ((lo_op.kind != OpKind::TapePopF64 &&
+           lo_op.kind != OpKind::TapeReadF64) ||
+          (hi_op.kind != OpKind::TapePopF64 &&
+           hi_op.kind != OpKind::TapeReadF64) ||
+          def_op[ri.lo.v].v != def_op[ri.hi.v].v)
+        return false;
+      const Op wop = m.op(def_op[ri.lse_vec.v]);
+      if (wop.kind != OpKind::While || wop.n_in != 3 || wop.n_out != 3 ||
+          wop.n_regions != 2 || m.out(wop, 1).v != ri.lse_vec.v)
+        return false;
+      double k_init_v = 0.0;
+      if (!const_scalar(m.in(wop, 0), &k_init_v) || k_init_v < 2.0 ||
+          k_init_v > 16.0 || k_init_v != std::floor(k_init_v))
+        return false;
+      const int64_t k_init = static_cast<int64_t>(k_init_v);
+      const ValueId k_out = m.out(wop, 0);
+      // Verify ri.lse_vec feeds a Forward/ForwardSaveScratch OP_LOG_SUM_EXP
+      // with bounds (1.0, k_out).
+      bool saw_fwd_lse = false;
+      auto find_fwd_lse = [&](auto&& self, RegionId cr) -> void {
+        if (saw_fwd_lse) return;
+        for (OpId oi : m.regions[cr.v].ops) {
+          const Op q = m.op(oi);
+          if (q.kind == OpKind::CallKernel &&
+              (q.sub == static_cast<uint16_t>(KernelCall::Forward) ||
+               q.sub ==
+                   static_cast<uint16_t>(KernelCall::ForwardSaveScratch)) &&
+              q.n_in == 3 && q.aux < m.sites.size() &&
+              m.sites[q.aux].opcode == OP_LOG_SUM_EXP &&
+              m.in(q, 0).v == ri.lse_vec.v &&
+              is_bound_from_const(m.in(q, 1), 1.0) &&
+              is_bound_from_k(m.in(q, 2), k_out)) {
+            saw_fwd_lse = true;
+            return;
+          }
+          for (int k = 0; k < q.n_regions; ++k) self(self, q.region_id(k));
+        }
+      };
+      find_fwd_lse(find_fwd_lse, f.body);
+      if (!saw_fwd_lse) return false;
+      // Walk the pre-loop Insert chain backwards from wop.in(1).
+      const ValueId src = m.in(op, 1);
+      const ValueId idx = m.in(op, 2);
+      ValueId cur = m.in(wop, 1);
+      for (int64_t t = k_init - 1; t >= 0; --t) {
+        if (!cur.valid() || cur.v >= def_op.size() || !def_op[cur.v].valid())
+          return false;
+        const Op ins = m.op(def_op[cur.v]);
+        if (ins.kind != OpKind::Insert || ins.n_in != 3 || ins.n_out != 1 ||
+            (ins.law & (kInsertRun | kInsertSaveOld)) != 0 || cell_of(cur) != c)
+          return false;
+        double ins_idx = 0.0;
+        if (!const_scalar(m.in(ins, 1), &ins_idx) ||
+            ins_idx != static_cast<double>(t))
+          return false;
+        if (cur.v == src.v) {
+          double pull_idx = 0.0;
+          return const_scalar(idx, &pull_idx) && pull_idx == ins_idx;
+        }
+        cur = m.in(ins, 0);
+      }
+      // Otherwise src must be the While body's conditional Insert at k_next-1.
+      const RegionId body_r = wop.region_id(1);
+      if (m.regions[body_r.v].args.size() != 3 ||
+          m.regions[body_r.v].ops.empty())
+        return false;
+      const Op by = m.op(m.regions[body_r.v].ops.back());
+      if (by.kind != OpKind::Yield || by.n_in != 3) return false;
+      const ValueId k_b = m.regions[body_r.v].args[0];
+      const ValueId k_next = m.in(by, 0), vec_next = m.in(by, 1);
+      if (!is_int_offset(k_next, k_b, 1.0) || !vec_next.valid() ||
+          vec_next.v >= def_op.size() || !def_op[vec_next.v].valid())
+        return false;
+      const Op if_op = m.op(def_op[vec_next.v]);
+      if (if_op.kind != OpKind::If || if_op.n_regions != 2 || if_op.n_out != 2)
+        return false;
+      const auto& then_ops = m.regions[if_op.region_id(0).v].ops;
+      if (then_ops.empty()) return false;
+      const Op ty = m.op(then_ops.back());
+      if (ty.kind != OpKind::Yield || ty.n_in != 2) return false;
+      const ValueId ins_v = m.in(ty, 0);
+      if (src.v != ins_v.v || !ins_v.valid() || ins_v.v >= def_op.size() ||
+          !def_op[ins_v.v].valid())
+        return false;
+      const Op ins = m.op(def_op[ins_v.v]);
+      if (ins.kind != OpKind::Insert || ins.n_in != 3 ||
+          (ins.law & (kInsertRun | kInsertSaveOld)) != 0 ||
+          !is_int_offset(m.in(ins, 1), k_next, -1.0))
+        return false;
+      // Match pull index: ISub(IAdd(k_prev, 1), 1) where k_prev is a While
+      // backward-loop counter arg or non-const scalar derived from the pop.
+      const ValueId sidx = strip_check(idx);
+      if (!sidx.valid() || sidx.v >= def_op.size() || !def_op[sidx.v].valid())
+        return false;
+      const Op sd = m.op(def_op[sidx.v]);
+      double one = 0.0;
+      if (sd.kind != OpKind::Binary ||
+          static_cast<BinaryOp>(sd.sub) != BinaryOp::ISub || sd.n_in != 2 ||
+          !const_scalar(m.in(sd, 1), &one) || one != 1.0)
+        return false;
+      const ValueId inner = strip_check(m.in(sd, 0));
+      if (!inner.valid() || inner.v >= def_op.size() ||
+          !def_op[inner.v].valid())
+        return false;
+      const Op id_op = m.op(def_op[inner.v]);
+      return id_op.kind == OpKind::Binary &&
+             static_cast<BinaryOp>(id_op.sub) == BinaryOp::IAdd &&
+             id_op.n_in == 2 && const_scalar(m.in(id_op, 1), &one) &&
+             one == 1.0;
+    };
+
     auto check_region = [&](auto&& self, RegionId r, std::vector<uint8_t>& cur,
+                            std::vector<RangeInit>& rinit,
                             bool& reachable) -> bool {
       for (OpId oi : m.regions[r.v].ops) {
         if (!reachable) break;
@@ -1435,15 +1719,40 @@ struct Verifier {
         }
         if (op.kind == OpKind::If) {
           std::vector<uint8_t> t_init = cur, e_init = cur;
+          std::vector<RangeInit> t_range = rinit, e_range = rinit;
           bool t_reach = true, e_reach = true;
-          if (!self(self, op.region_id(0), t_init, t_reach)) return false;
-          if (!self(self, op.region_id(1), e_init, e_reach)) return false;
+          if (!self(self, op.region_id(0), t_init, t_range, t_reach))
+            return false;
+          if (!self(self, op.region_id(1), e_init, e_range, e_reach))
+            return false;
           if (t_reach && e_reach) {
-            for (uint32_t c = 0; c < nc; ++c) cur[c] = t_init[c] & e_init[c];
+            for (uint32_t c = 0; c < nc; ++c) {
+              cur[c] = t_init[c] & e_init[c];
+              if (cur[c]) {
+                rinit[c] = {};
+              } else if (t_range[c].valid && e_range[c].valid &&
+                         t_range[c].lo.v == e_range[c].lo.v &&
+                         t_range[c].hi.v == e_range[c].hi.v) {
+                rinit[c] = {t_range[c].lo, t_range[c].hi,
+                            (t_range[c].lse_vec.v == e_range[c].lse_vec.v)
+                                ? t_range[c].lse_vec
+                                : ValueId{},
+                            true,
+                            t_range[c].lse_popped && e_range[c].lse_popped};
+              } else if (t_init[c] && e_range[c].valid) {
+                rinit[c] = e_range[c];
+              } else if (e_init[c] && t_range[c].valid) {
+                rinit[c] = t_range[c];
+              } else {
+                rinit[c] = {};
+              }
+            }
           } else if (t_reach) {
             cur = std::move(t_init);
+            rinit = std::move(t_range);
           } else if (e_reach) {
             cur = std::move(e_init);
+            rinit = std::move(e_range);
           } else {
             reachable = false;
           }
@@ -1452,8 +1761,9 @@ struct Verifier {
         if (op.kind == OpKind::For || op.kind == OpKind::While) {
           for (int k = 0; k < op.n_regions; ++k) {
             std::vector<uint8_t> loop_init = cur;
+            std::vector<RangeInit> loop_range = rinit;
             bool loop_reach = true;
-            if (!self(self, op.region_id(k), loop_init, loop_reach))
+            if (!self(self, op.region_id(k), loop_init, loop_range, loop_reach))
               return false;
           }
           continue;
@@ -1465,6 +1775,34 @@ struct Verifier {
         // reads for kCompensated ops).
         for (uint32_t c : eff.reads) {
           if (!cur[c]) {
+            bool allowed = false;
+            if (op.kind == OpKind::AdjAccum &&
+                static_cast<AdjMode>(op.sub) == AdjMode::InsertPull &&
+                op.n_in == 3 && (op.flags & kCompensated) == 0 &&
+                cell_of(m.in(op, 1)) == c && cell_of(m.in(op, 0)) != c &&
+                rinit[c].valid && rinit[c].lse_popped) {
+              const ValueId dst_v = m.in(op, 0);
+              const ValueId idx_v_id = m.in(op, 2);
+              const bool is_run = (op.law & kInsertRun) != 0;
+              const int64_t len =
+                  (dst_v.v < m.types.size()) ? m.types[dst_v.v].size() : 0;
+              if (idx_v_id.v < m.types.size() &&
+                  m.types[idx_v_id.v].size() == 1 && len >= 1 &&
+                  (is_run || len == 1)) {
+                double lo_v = 0.0, hi_v = 0.0, idx_v = 0.0;
+                if (const_scalar(rinit[c].lo, &lo_v) &&
+                    const_scalar(rinit[c].hi, &hi_v) &&
+                    const_scalar(idx_v_id, &idx_v)) {
+                  allowed = std::isfinite(lo_v) && std::isfinite(hi_v) &&
+                            std::isfinite(idx_v) && lo_v <= hi_v &&
+                            idx_v >= lo_v - 1.0 &&
+                            idx_v + static_cast<double>(len) <= hi_v;
+                } else if (!is_run) {
+                  allowed = is_proven_dynamic_range_pull(op, c, rinit[c]);
+                }
+              }
+            }
+            if (allowed) continue;
             if ((op.flags & kCompensated) != 0) {
               for (const AdjOpEffects::Write& w : eff.writes) {
                 if (w.cell < f.comp_cell.size() && f.comp_cell[w.cell] == c) {
@@ -1484,11 +1822,32 @@ struct Verifier {
         if (op.kind == OpKind::AdjZero) {
           if (eff.prefix_zero_len >= 0) {
             for (uint32_t c = 0; c < nc; ++c) {
-              if (f.adj_cell_offset[c] + cell_len[c] <= eff.prefix_zero_len)
+              if (f.adj_cell_offset[c] + cell_len[c] <= eff.prefix_zero_len) {
                 cur[c] = 1;
+                rinit[c] = {};
+              }
+            }
+          } else if ((op.law & kAdjZeroRange) != 0) {
+            // Partial range zero does not establish whole-cell initialization;
+            // track the exact bound pair so only matching ranged LSE backward
+            // pops (and subsequent InsertPull reads) may touch this cell.
+            for (const AdjOpEffects::Write& w : eff.writes) {
+              if (!cur[w.cell])
+                rinit[w.cell] = {m.in(op, 1), m.in(op, 2), ValueId{}, true,
+                                 false};
             }
           } else if (eff.unconditional_overwrite && eff.can_overwrite) {
-            for (const AdjOpEffects::Write& w : eff.writes) cur[w.cell] = 1;
+            for (const AdjOpEffects::Write& w : eff.writes) {
+              const int64_t lo = f.adj_cell_offset[w.cell];
+              const int64_t hi = lo + cell_len[w.cell];
+              for (uint32_t c = 0; c < nc; ++c) {
+                if (f.adj_cell_offset[c] >= lo &&
+                    f.adj_cell_offset[c] + cell_len[c] <= hi) {
+                  cur[c] = 1;
+                  rinit[c] = {};
+                }
+              }
+            }
           }
           continue;
         }
@@ -1502,10 +1861,25 @@ struct Verifier {
                   "kAdjOverwrite/Assign does not cover full adjoint cell",
                   fn_id, r, oi);
             }
-            for (const AdjOpEffects::Write& w : eff.writes) cur[w.cell] = 1;
+            for (const AdjOpEffects::Write& w : eff.writes) {
+              const int64_t lo = f.adj_cell_offset[w.cell];
+              const int64_t hi = lo + cell_len[w.cell];
+              for (uint32_t c = 0; c < nc; ++c) {
+                if (f.adj_cell_offset[c] >= lo &&
+                    f.adj_cell_offset[c] + cell_len[c] <= hi) {
+                  cur[c] = 1;
+                  rinit[c] = {};
+                }
+              }
+            }
           } else {
             for (const AdjOpEffects::Write& w : eff.writes) {
               if (!cur[w.cell]) {
+                if (is_matching_ranged_lse(op, w.cell, rinit[w.cell])) {
+                  rinit[w.cell].lse_popped = true;
+                  rinit[w.cell].lse_vec = m.in(op, 0);
+                  continue;
+                }
                 return fail("op accumulates into uninitialized adjoint cell " +
                                 std::to_string(w.cell),
                             fn_id, r, oi);
@@ -1518,7 +1892,8 @@ struct Verifier {
     };
 
     bool reachable = true;
-    if (!check_region(check_region, f.body, init, reachable)) return false;
+    if (!check_region(check_region, f.body, init, range_init_root, reachable))
+      return false;
     if (reachable) {
       for (ValueId p : f.params) {
         const uint32_t c = cell_of(p);

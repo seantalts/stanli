@@ -3,6 +3,8 @@
 #include "matrix_fns_impl.hpp"
 
 #include <stanli/jit_blas.hpp>
+#include <stanli/jit_small_linalg.hpp>
+#include <stan/math/prim/err/throw_domain_error.hpp>
 #include <stan/math/prim/fun/LDLT_factor.hpp>
 #include <stan/math/prim/fun/constants.hpp>
 #include <stan/math/prim/fun/dot_product.hpp>
@@ -61,6 +63,53 @@ bool mn_single_shape(const KernelCtx& ctx) {
 // three var operands and traversing their tape. The value always solves
 // with the LDLT factor; an active covariance also needs the inverse for its
 // partial. The shape gate proves the overload's three size comparisons.
+template <int MaxN>
+double mn_single_fwd_stack(KernelCtx& ctx, int64_t n, bool propto,
+                           unsigned mask, bool record) {
+  static constexpr const char* function = "multi_normal_lpdf";
+  using SMat =
+      Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, 0, MaxN, MaxN>;
+  using SVec = Eigen::Matrix<double, Eigen::Dynamic, 1, 0, MaxN, 1>;
+  CMapV y(ctx.in[0].data, n), mu(ctx.in[1].data, n);
+  CMapM sigma(ctx.in[2].data, n, n);
+  Eigen::LDLT<SMat> ldlt(sigma);
+  if (!(ldlt.info() == Eigen::Success && ldlt.isPositive() &&
+        (ldlt.vectorD().array() > 0).all())) {
+    stan::math::throw_domain_error(
+        function, "LDLT_Factor of covariance parameter",
+        ldlt.vectorD().tail(1)(0),
+        "is not positive definite.  last conditional variance is ", ".");
+  }
+  double logp = 0.0;
+  if (!propto) logp += stan::math::NEG_LOG_SQRT_TWO_PI * n;
+  if (mask != 0 || !propto) {
+    const SVec difference = y - mu;
+    SVec half = difference;
+    ldlt.solveInPlace(half);
+    if (!propto || (mask & 4u))
+      logp += -0.5 * ldlt.vectorD().array().log().sum();
+    if (record) {
+      if (!(mask & 1u)) std::fill_n(ctx.scratch, n, 0.0);
+      if (!(mask & 2u)) std::fill_n(ctx.scratch + n, n, 0.0);
+      if (!(mask & 4u)) std::fill_n(ctx.scratch + 2 * n, n * n, 0.0);
+    }
+    if (record && (mask & 4u)) {
+      SMat inverse = SMat::Identity(n, n);
+      ldlt.solveInPlace(inverse);
+      if (!inverse.allFinite() || !half.allFinite()) [[unlikely]]
+        half.noalias() = inverse * difference;
+      MapM(ctx.scratch + 2 * n, n, n) =
+          0.5 * (half * half.transpose() - inverse);
+    }
+    logp += -0.5 * difference.dot(half);
+    if (record && (mask & 1u)) Eigen::Map<VecD>(ctx.scratch, n) = -half;
+    if (record && (mask & 2u)) Eigen::Map<VecD>(ctx.scratch + n, n) = half;
+  } else if (record) {
+    std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
+  }
+  return logp;
+}
+
 double mn_single_fwd(KernelCtx& ctx) {
   static constexpr const char* function = "multi_normal_lpdf";
   const int64_t n = vectorized_layout(ctx.idata, ctx.n_idata, 2).width;
@@ -74,6 +123,8 @@ double mn_single_fwd(KernelCtx& ctx) {
   stan::math::check_finite(function, "Location parameter", mu);
   stan::math::check_not_nan(function, "Random variable", y);
   stan::math::check_symmetric(function, "Covariance matrix", sigma);
+  if (n <= 4) return mn_single_fwd_stack<4>(ctx, n, propto, mask, record);
+  if (n <= 8) return mn_single_fwd_stack<8>(ctx, n, propto, mask, record);
 #ifdef STANLI_ACCELERATE
   // For an active covariance above the BLAS threshold, compute the inverse via
   // LAPACK dpotrf + dpotri when the matrix is well-conditioned enough that
@@ -81,7 +132,9 @@ double mn_single_fwd(KernelCtx& ctx) {
   // LDLT path for Stan Math's exact result and error message.
   if ((mask & 4u) && !mode.elementwise &&
       n >= blas::thresholds().mn_cov_min_n && blas::active()) {
-    MatD inverse = MatD::Zero(n, n);
+    ScratchMark mark(ctx_scratch(ctx));
+    MapM inverse(mark.alloc<double>(static_cast<size_t>(n * n)), n, n);
+    inverse.setZero();
     inverse.triangularView<Eigen::Lower>() =
         sigma.triangularView<Eigen::Lower>();
     if (blas::potrf_lower(n, inverse.data(), n) == 0) {
@@ -101,21 +154,26 @@ double mn_single_fwd(KernelCtx& ctx) {
         const double cond_limit =
             1.0 / (1e4 * double(n) * std::numeric_limits<double>::epsilon());
         if (cond < cond_limit && std::isfinite(log_det)) {
-          if (record) std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
+          if (record) {
+            if (!(mask & 1u)) std::fill_n(ctx.scratch, n, 0.0);
+            if (!(mask & 2u)) std::fill_n(ctx.scratch + n, n, 0.0);
+          }
           double logp = 0.0;
           if (!propto) logp += stan::math::NEG_LOG_SQRT_TWO_PI * n;
-          VecD difference = (y - mu).eval();
-          VecD half(n);
+          Eigen::Map<VecD> difference(
+              mark.alloc<double>(static_cast<size_t>(n)), n);
+          difference = y - mu;
+          Eigen::Map<VecD> half(mark.alloc<double>(static_cast<size_t>(n)), n);
           blas::gemv(false, n, n, 1.0, inverse.data(), n, difference.data(),
                      0.0, half.data());
           logp += -0.5 * log_det;
           if (record)
-            MapM(ctx.scratch + 2 * n, n, n) +=
+            MapM(ctx.scratch + 2 * n, n, n) =
                 0.5 * (half * half.transpose() - inverse);
           logp += -0.5 * stan::math::dot_product(difference, half);
-          if (record && (mask & 1u)) Eigen::Map<VecD>(ctx.scratch, n) += -half;
+          if (record && (mask & 1u)) Eigen::Map<VecD>(ctx.scratch, n) = -half;
           if (record && (mask & 2u))
-            Eigen::Map<VecD>(ctx.scratch + n, n) += half;
+            Eigen::Map<VecD>(ctx.scratch + n, n) = half;
           return logp;
         }
       }
@@ -171,32 +229,116 @@ double mn_single_fwd(KernelCtx& ctx) {
     }
   }
 #endif
-  auto factor = stan::math::make_ldlt_factor(sigma);
-  stan::math::check_ldlt_factor(function, "LDLT_Factor of covariance parameter",
-                                factor);
-  if (record) std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
+  ScratchMark mark(ctx_scratch(ctx));
+  MapM sigma_copy(mark.alloc<double>(static_cast<size_t>(n * n)), n, n);
+  sigma_copy = sigma;
+  // Eigen::LLT<Eigen::Ref<MatD>> stores only the Ref (zero heap allocation),
+  // unlike Eigen::LDLT<Eigen::Ref<MatD>> which allocates m_transpositions and
+  // m_temporary. Fall back to LDLT on failure, numerical rank deficiency, or
+  // non-finite outputs to match Stan Math's exact error messages and handling.
+  {
+    Eigen::LLT<Eigen::Ref<MatD>> llt(sigma_copy);
+    bool llt_ok = llt.info() == Eigen::Success;
+    double log_det_half = 0.0;
+    if (llt_ok) {
+      for (int64_t i = 0; i < n; ++i) {
+        const double lii = sigma_copy(i, i);
+        const double aii = sigma(i, i);
+        if (!(lii > 0.0 && std::isfinite(lii)) ||
+            !(aii > 0.0 && lii * lii > 1e-12 * aii)) {
+          llt_ok = false;
+          break;
+        }
+        log_det_half += std::log(lii);
+      }
+      if (!std::isfinite(log_det_half)) llt_ok = false;
+    }
+    if (llt_ok) {
+      double logp = 0.0;
+      if (!propto) logp += stan::math::NEG_LOG_SQRT_TWO_PI * n;
+      if (mask != 0 || !propto) {
+        Eigen::Map<VecD> difference(mark.alloc<double>(static_cast<size_t>(n)),
+                                    n);
+        difference = y - mu;
+        Eigen::Map<VecD> half(mark.alloc<double>(static_cast<size_t>(n)), n);
+        half = difference;
+        llt.solveInPlace(half);
+        if (!propto || (mask & 4u)) logp += -log_det_half;
+        if (record && (mask & 4u)) {
+          MapM inverse(mark.alloc<double>(static_cast<size_t>(n * n)), n, n);
+          inverse.setIdentity();
+          llt.solveInPlace(inverse);
+          if (!inverse.allFinite() || !half.allFinite()) [[unlikely]] {
+            // Fall through to LDLT below for Stan Math's exact non-finite path.
+            llt_ok = false;
+          } else {
+            if (!(mask & 1u)) std::fill_n(ctx.scratch, n, 0.0);
+            if (!(mask & 2u)) std::fill_n(ctx.scratch + n, n, 0.0);
+            MapM(ctx.scratch + 2 * n, n, n) =
+                0.5 * (half * half.transpose() - inverse);
+          }
+        } else if (!half.allFinite()) [[unlikely]] {
+          llt_ok = false;
+        } else if (record) {
+          if (!(mask & 1u)) std::fill_n(ctx.scratch, n, 0.0);
+          if (!(mask & 2u)) std::fill_n(ctx.scratch + n, n, 0.0);
+          if (!(mask & 4u)) std::fill_n(ctx.scratch + 2 * n, n * n, 0.0);
+        }
+        if (llt_ok) {
+          logp += -0.5 * stan::math::dot_product(difference, half);
+          if (record && (mask & 1u)) Eigen::Map<VecD>(ctx.scratch, n) = -half;
+          if (record && (mask & 2u))
+            Eigen::Map<VecD>(ctx.scratch + n, n) = half;
+          return logp;
+        }
+      } else {
+        if (record) std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
+        return logp;
+      }
+    }
+  }
+  sigma_copy = sigma;
+  Eigen::LDLT<Eigen::Ref<MatD>> ldlt(sigma_copy);
+  if (!(ldlt.info() == Eigen::Success && ldlt.isPositive() &&
+        (ldlt.vectorD().array() > 0).all())) {
+    stan::math::throw_domain_error(
+        function, "LDLT_Factor of covariance parameter",
+        ldlt.vectorD().tail(1)(0),
+        "is not positive definite.  last conditional variance is ", ".");
+  }
 
   double logp = 0.0;
   if (!propto) logp += stan::math::NEG_LOG_SQRT_TWO_PI * n;
   if (mask != 0 || !propto) {
-    const VecD difference = (y - mu).eval();
-    VecD half = stan::math::mdivide_left_ldlt(factor, difference);
+    Eigen::Map<VecD> difference(mark.alloc<double>(static_cast<size_t>(n)), n);
+    difference = y - mu;
+    Eigen::Map<VecD> half(mark.alloc<double>(static_cast<size_t>(n)), n);
+    half = difference;
+    ldlt.solveInPlace(half);
     if (!propto || (mask & 4u))
-      logp += -0.5 * stan::math::log_determinant_ldlt(factor);
+      logp += -0.5 * ldlt.vectorD().array().log().sum();
+    if (record) {
+      if (!(mask & 1u)) std::fill_n(ctx.scratch, n, 0.0);
+      if (!(mask & 2u)) std::fill_n(ctx.scratch + n, n, 0.0);
+      if (!(mask & 4u)) std::fill_n(ctx.scratch + 2 * n, n * n, 0.0);
+    }
     if (record && (mask & 4u)) {
-      const MatD inverse =
-          stan::math::mdivide_left_ldlt(factor, MatD::Identity(n, n));
+      MapM inverse(mark.alloc<double>(static_cast<size_t>(n * n)), n, n);
+      inverse.setIdentity();
+      ldlt.solveInPlace(inverse);
       // An inverse or solution that is not finite: take Stan Math's product
       // with the inverse, so that the value and partials are infinite or NaN
       // where CmdStan's are (a solve turns an infinite y into NaN).
       if (!inverse.allFinite() || !half.allFinite()) [[unlikely]]
         half.noalias() = inverse * difference;
-      MapM(ctx.scratch + 2 * n, n, n) +=
+      MapM(ctx.scratch + 2 * n, n, n) =
           0.5 * (half * half.transpose() - inverse);
     }
     logp += -0.5 * stan::math::dot_product(difference, half);
-    if (record && (mask & 1u)) Eigen::Map<VecD>(ctx.scratch, n) += -half;
-    if (record && (mask & 2u)) Eigen::Map<VecD>(ctx.scratch + n, n) += half;
+    if (record && (mask & 1u)) Eigen::Map<VecD>(ctx.scratch, n) = -half;
+    if (record && (mask & 2u)) Eigen::Map<VecD>(ctx.scratch + n, n) = half;
+  } else if (record) {
+    std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
   }
   return logp;
 }
@@ -334,6 +476,20 @@ double mnc_direct_fwd(KernelCtx& ctx) {
     }
     logp -= 0.5 * stan::math::sum(stan::math::dot_self(half_v));
     return logp;
+  }
+#endif
+
+#if defined(STANLI_HAS_JIT_SMALL_LINALG)
+  // Register-resident unrolled veclift multi_normal_cholesky covers n <= 4;
+  // n = 5..16 already runs zero-heap lower_solve_small on the scratch arena
+  // and beats veclift's generic scalar mnc_fwd_gen loop on x86-64.
+  if (n >= 1 && n <= 4) {
+    double logp = 0.0;
+    if (jit_small_linalg::mnc_fwd(n, ctx.in[0].data, ctx.in[1].data,
+                                  ctx.in[2].data, mask, propto, record,
+                                  ctx.scratch, &logp) == 0) {
+      return logp;
+    }
   }
 #endif
 

@@ -274,6 +274,12 @@ class Emitter {
     return it == table_reads_.end() ? nullptr : &it->second;
   }
   BlockPlanCache block_plans_;
+  // AdjRead(v) -> y elided when every use of y in fn_ is a contiguous run of
+  // non-overlapping AdjAccum::{Slice,Whole,Assign} ops reading y directly
+  // after the AdjRead, before any write to v's cell.
+  std::unordered_map<uint32_t, ValueId> adj_read_src_;
+  std::unordered_set<uint32_t> skip_adj_read_;
+  void plan_adj_read_aliases();
   std::string err_;
 
   // --- memory tags (see kAliasFrame) ---------------------------------------
@@ -511,7 +517,11 @@ class Emitter {
   bool lower_unary(const Op& op);
   bool lower_binary(const Op& op);
   mj::Value emit_exp_scalar(mj::Value x);
+  mj::Value emit_log1p_tiny(mj::Value x);
   mj::Value emit_log1p_scalar(mj::Value x);
+  mj::Value emit_log_scalar(mj::Value x);
+  mj::Value emit_expm1_scalar(mj::Value x);
+  mj::Value emit_pow_const(mj::Value x, double y);
   bool lower_extract(OpId oi, const Op& op, int depth);
   bool lower_check_index(OpId oi, const Op& op, int depth);
   bool lower_insert(OpId oi, const Op& op, int depth);
