@@ -87,3 +87,63 @@ write_json <- function(sd, code, path) {
   }, character(1))
   writeLines(paste0("{", paste(parts, collapse = ","), "}"), path)
 }
+
+sha256_file <- function(path) {
+  if (!file.exists(path)) stop("file does not exist: ", path)
+  tool <- if (nzchar(Sys.which("shasum"))) "shasum" else "sha256sum"
+  args <- if (tool == "shasum") c("-a", "256", path) else path
+  out <- system2(tool, args, stdout = TRUE, stderr = TRUE)
+  status <- attr(out, "status")
+  if (!is.null(status) && status != 0) {
+    stop(tool, " failed for ", path, ": ", paste(out, collapse = "\n"))
+  }
+  strsplit(trimws(out[1]), "[[:space:]]+")[[1]][1]
+}
+
+make_checked_reader <- function(root, hashes, pkg_label, subdir = "inst/stan") {
+  function(rel) {
+    path <- file.path(root, rel)
+    if (!file.exists(path)) {
+      stop(pkg_label, " has no ", file.path(subdir, rel))
+    }
+    entry <- hashes[rel]
+    if (length(entry) == 0 || is.null(entry[[1]]) || is.na(entry[[1]])) {
+      stop("no recorded hash for ", file.path(subdir, rel))
+    }
+    expected <- as.character(entry[[1]])
+    actual <- sha256_file(path)
+    if (actual != expected) {
+      stop(pkg_label, "'s ", rel, " does not match expected hash\n",
+           "  expected sha256 ", expected, "\n  actual   sha256 ", actual)
+    }
+    readLines(path, warn = FALSE)
+  }
+}
+
+inline_stan_includes <- function(read_fn, entry, recursive = FALSE) {
+  expand <- function(rel, stack) {
+    if (rel %in% stack) {
+      stop("cyclic #include: ", paste(c(stack, rel), collapse = " -> "))
+    }
+    out <- character(0)
+    for (line in read_fn(rel)) {
+      m <- regmatches(line, regexec("^\\s*#include\\s+/?(\\S+)\\s*$", line))[[1]]
+      if (length(m) == 2) {
+        inc_rel <- m[2]
+        if (recursive) {
+          out <- c(out, expand(inc_rel, c(stack, rel)))
+        } else {
+          inc <- read_fn(inc_rel)
+          if (any(grepl("^\\s*#include", inc))) {
+            stop(inc_rel, " has nested includes")
+          }
+          out <- c(out, inc)
+        }
+      } else {
+        out <- c(out, line)
+      }
+    }
+    out
+  }
+  expand(entry, character(0))
+}

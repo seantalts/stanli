@@ -120,27 +120,10 @@ suppressPackageStartupMessages({
 stopifnot(packageDescription("rstanarm")$Version == "2.32.2")
 
 stan_dir <- system.file("stan", package = "rstanarm")
-sha_tool <- if (nzchar(Sys.which("shasum"))) "shasum" else "sha256sum"
-read_checked <- function(rel) {
-  path <- file.path(stan_dir, rel)
-  if (!file.exists(path)) stop("installed rstanarm has no inst/stan/", rel)
-  if (is.na(SHA256[rel])) stop("no recorded hash for inst/stan/", rel)
-  sha_args <- if (sha_tool == "shasum") c("-a", "256", path) else path
-  actual <- strsplit(system2(sha_tool, sha_args, stdout = TRUE), " ")[[1]][1]
-  if (actual != SHA256[[rel]]) {
-    stop("installed rstanarm's ", rel, " does not match 2.32.2\n",
-         "  expected sha256 ", SHA256[[rel]], "\n  actual   sha256 ", actual)
-  }
-  readLines(path, warn = FALSE)
-}
+read_checked <- make_checked_reader(stan_dir, SHA256, "installed rstanarm 2.32.2")
 
 inline <- function(rel) {
-  out <- character(0)
-  for (line in read_checked(rel)) {
-    m <- regmatches(line, regexec("^\\s*#include\\s+/?(\\S+)\\s*$", line))[[1]]
-    out <- c(out, if (length(m) == 2) inline(m[2]) else line)
-  }
-  out
+  inline_stan_includes(read_checked, rel, recursive = TRUE)
 }
 
 CODOLS_DECL <- "  vector CODOLS(matrix X, vector y); // implemented in C++"

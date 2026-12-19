@@ -422,7 +422,7 @@ def stanli_compile(name, stan, work, runner, args, setup):
     source, mir = work / f"{name}.stan", work / "model.sexp"
     source.write_bytes(stan.read_bytes())
     setup_phase(runner, setup, "stanli_compile", f"{name}/stanli-mir",
-        [args.stanli_compile, "--output", mir, source],
+        [args.stanli_compile, "--model-only", "--output", mir, source],
         args.build_timeout)
     return mir, source
 

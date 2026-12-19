@@ -46,20 +46,8 @@ suppressPackageStartupMessages(library(rbioacc))
 stopifnot(packageDescription("rbioacc")$Version == "1.3.1")
 
 stan_dir <- system.file("stan", package = "rbioacc")
-sha_tool <- if (nzchar(Sys.which("shasum"))) "shasum" else "sha256sum"
-read_checked <- function(rel) {
-  path <- file.path(stan_dir, rel)
-  if (!file.exists(path)) stop("installed rbioacc has no inst/stan/", rel)
-  sha_args <- if (sha_tool == "shasum") c("-a", "256", path) else path
-  actual <- strsplit(system2(sha_tool, sha_args, stdout = TRUE), " ")[[1]][1]
-  if (actual != SHA256[[rel]]) {
-    stop("installed rbioacc's ", rel, " does not match 1.3.1\n",
-         "  expected sha256 ", SHA256[[rel]], "\n  actual   sha256 ", actual)
-  }
-  readLines(path, warn = FALSE)
-}
+read_checked <- make_checked_reader(stan_dir, SHA256, "installed rbioacc 1.3.1")
 model <- read_checked("odeTK.stan")
-interp <- read_checked("include/linear_interpolation.stan")
 license <- read_checked("include/license.stan")
 
 inc <- grep("^#include", model)
@@ -67,7 +55,9 @@ if (length(inc) != 1 ||
     trimws(model[inc]) != "#include /include/linear_interpolation.stan") {
   stop("expected exactly one #include of /include/linear_interpolation.stan")
 }
-code_lines <- c(license, model[seq_len(inc - 1)], interp, model[-seq_len(inc)])
+code_lines <- c(license,
+                inline_stan_includes(read_checked, "odeTK.stan",
+                                     recursive = FALSE))
 code <- paste(code_lines, collapse = "\n")
 
 data("Exposure_Sialis_lutaria", package = "rbioacc", envir = environment())
