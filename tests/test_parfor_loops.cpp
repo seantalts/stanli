@@ -2,10 +2,14 @@
 // static analysis acceptance/refusal, outlining, bit-exact lp/grad across
 // tpc = 1, 2, 4, 8, deterministic lowest-failing-iteration Reject/FatalError,
 // and byte-identical MCMC draws across tpc = 1, 2, 4; loop bodies with
-// per-trip scratch, inner loops and branch targets; and the spare-core
-// budget and measured gate of threads_per_chain on auto.
+// per-trip scratch, inner loops and branch targets (with While refused); the
+// spare-core budget and measured gate of threads_per_chain on auto, which
+// looks again after choosing to stay serial; and Stan models compiled end
+// to end, bit-identical across tpc = 1, 2, 4, 8.
 #include "expect.hpp"
 
+#include <stanli/compile.hpp>
+#include <stanli/data.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/nuts.hpp>
@@ -27,6 +31,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -211,7 +216,8 @@ void check_analysis() {
     expect_true("Rng in body refused", !a.safe);
   }
 
-  // (e) Nested OP_REDUCE_SUM or stateful kernel site: refused.
+  // (e) Nested OP_REDUCE_SUM or stateful kernel site: refused. A runner has
+  // one state per site, which a loop's trips would share.
   for (bool stateful : {false, true}) {
     Module m;
     Builder b(m);
@@ -238,33 +244,45 @@ void check_analysis() {
         !a.safe);
   }
 
-  // (f) Nested While inside body (even pure, without side effects): refused
-  // unconditionally to prevent non-termination in later chunks after an earlier
-  // chunk rejects.
-  {
+  // (f) Nested While inside the body: refused unconditionally, even when the
+  // condition reads no parameter. Parallel chunks execute past an earlier
+  // trip's reject() or domain error, so a data-dependent While on a later trip
+  // that a serial loop never reaches could loop forever and hang waiting to
+  // join before rethrowing the earlier error.
+  for (int variant = 0; variant < 4; ++variant) {
     Module m;
+    m.data_pool = {3.0};
     Builder b(m);
     const uint32_t fn = b.begin_function(FunctionRole::LogProb);
     const ValueId x = b.param(Type::scalar(), true, true);
     const ValueId lo = b.constant_i32(0);
     const ValueId hi = b.constant_i32(15);
     b.for_loop(lo, hi, {}, [&](ValueId, const std::vector<ValueId>&) {
+      const ValueId limit = variant == 1   ? b.data(Type::scalar(), 0)
+                            : variant == 2 ? b.unary(UnaryOp::Exp, x)
+                                           : b.constant(2.0);
       const auto w = b.while_loop(
-          {b.constant_i32(0)},
+          {b.constant(0.0), x},
           [&](const std::vector<ValueId>& c) {
-            return std::make_pair(b.cmp(CmpOp::Lt, c[0], b.constant_i32(2)), c);
+            return std::make_pair(b.cmp(CmpOp::Lt, c[0], limit), c);
           },
           [&](const std::vector<ValueId>& c) {
-            return std::vector<ValueId>{
-                b.binary(BinaryOp::IAdd, c[0], b.constant_i32(1))};
+            ValueId next = b.binary(BinaryOp::Add, c[0], b.constant(1.0));
+            if (variant == 3)
+              next = b.if_else(
+                  b.cmp(CmpOp::Gt, x, b.constant(0.0)),
+                  [&] { return std::vector<ValueId>{next}; },
+                  [&] { return std::vector<ValueId>{c[0]}; })[0];
+            return std::vector<ValueId>{next, b.unary(UnaryOp::Exp, c[1])};
           });
-      (void)w;
-      b.target_add(x);
+      b.target_add(w[1]);
       return std::vector<ValueId>{};
     });
     b.set_results({});
     const ParForAnalysis a = analyze_parfor_loop(m, fn, first_for(m));
-    expect_true("pure nested While refused unconditionally", !a.safe);
+    expect_true(
+        "While in body refused (variant " + std::to_string(variant) + ")",
+        !a.safe && a.reason.find("While") != std::string::npos);
   }
 
   // (g) Runtime (non-constant) bounds: refused.
@@ -1913,6 +1931,75 @@ void check_auto_measured_gate() {
         after.auto_declined - mid.auto_declined == 1 && after.team == mid.team);
   }
 
+  // A choice to stay serial is not final: the first gradients of a chain
+  // (initialization, the first warmup steps) can be far cheaper than the
+  // ones after them. The site times its loop again after
+  // kParForAutoRecheckRuns more gradient runs, and the wait doubles after
+  // each further choice to stay serial.
+  if (threads) {
+    ReduceExecutionContext spare(4, ReduceExecutionContext::ParForOnly{});
+    StanLirRunner runner(prog);
+    const auto grad = [&] {
+      std::vector<double> g(2, 0.0);
+      const double lp = runner.gradient(&spare, x.data(), nullptr, g.data());
+      expect_true("auto recheck: bits", bits_equal(lp, ref_lp) &&
+                                            bits_equal(g[0], ref_grad[0]) &&
+                                            bits_equal(g[1], ref_grad[1]));
+    };
+    const auto runs = [&](int n) {
+      for (int e = 0; e < n; ++e) grad();
+    };
+    const bool can_thread = row_threads(4) > 1;
+    const DispatchCounts before = dispatch_counts(ChunkLayer::Loop);
+    {
+      // Short at first: two probes, a choice to stay serial, then one run
+      // short of the wait.
+      ParForCostScope short_loop(1000.0);
+      runs(kParForAutoProbes + (int)kParForAutoRecheckRuns - 1);
+    }
+    const DispatchCounts mid = dispatch_counts(ChunkLayer::Loop);
+    expect_true("auto recheck: no new probe before the wait is over",
+                mid.auto_probe - before.auto_probe == kParForAutoProbes &&
+                    mid.auto_declined - before.auto_declined == 1 &&
+                    mid.team == before.team);
+    {
+      // Long later: the next run starts the new probes, which pick the team.
+      ParForCostScope long_loop(1e6);
+      runs(kParForAutoProbes + 3);
+    }
+    const DispatchCounts after = dispatch_counts(ChunkLayer::Loop);
+    expect_true("auto recheck: timed the loop again",
+                after.auto_probe - mid.auto_probe == kParForAutoProbes);
+    expect_true("auto recheck: then the team",
+                after.auto_declined == mid.auto_declined &&
+                    after.team - mid.team == (can_thread ? 3 : 0));
+  }
+  if (threads) {
+    ReduceExecutionContext spare(4, ReduceExecutionContext::ParForOnly{});
+    StanLirRunner runner(prog);
+    ParForCostScope short_loop(1000.0);
+    const DispatchCounts before = dispatch_counts(ChunkLayer::Loop);
+    const auto run_n = [&](int64_t n) {
+      for (int64_t e = 0; e < n; ++e) {
+        std::vector<double> g(2, 0.0);
+        runner.gradient(&spare, x.data(), nullptr, g.data());
+      }
+    };
+    // Probes, the first wait, the second probes, then the doubled wait
+    // less one run: no third look yet.
+    run_n(kParForAutoProbes + kParForAutoRecheckRuns + kParForAutoProbes - 1 +
+          2 * kParForAutoRecheckRuns - 1);
+    const DispatchCounts mid = dispatch_counts(ChunkLayer::Loop);
+    expect_true("auto recheck backoff: two looks, two choices to stay serial",
+                mid.auto_probe - before.auto_probe == 2 * kParForAutoProbes &&
+                    mid.auto_declined - before.auto_declined == 2);
+    run_n(1);
+    const DispatchCounts after = dispatch_counts(ChunkLayer::Loop);
+    expect_true(
+        "auto recheck backoff: the third look after twice the wait",
+        after.auto_probe - mid.auto_probe == 1 && after.team == before.team);
+  }
+
   // Without generated code a site waits for kParForAutoMaxProbes timed
   // runs; with the clock (no cost override) it still gives the same bits.
   {
@@ -2132,6 +2219,301 @@ void check_blas_chunks_same_policy() {
               BlasCallThreads::threaded_count() == threaded_before);
 }
 
+// ---------------------------------------------------------------------------
+// A parameter-free data-dependent While on a later trip must not speculate
+// past an earlier trip's reject(): with spin = [0, 1, ..., 1], trip 0 rejects
+// "first" when theta > 0 before reaching trip 1..N-1. Refusing While keeps
+// the loop serial so both 1 and 2 threads return "first" promptly.
+// ---------------------------------------------------------------------------
+void check_while_after_reject_does_not_hang() {
+  constexpr int64_t N = 16;
+  auto m = std::make_shared<Module>();
+  m->data_pool.assign((size_t)N, 1.0);
+  m->data_pool[0] = 0.0;
+  Builder b(*m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId theta = b.param(Type::scalar(), true, true);
+  const ValueId spin = b.data(Type::vec((int32_t)N), 0);
+  const ValueId lo = b.constant_i32(0);
+  const ValueId hi = b.constant_i32((int32_t)(N - 1));
+  b.for_loop(lo, hi, {}, [&](ValueId iv, const std::vector<ValueId>&) {
+    const ValueId first = b.cmp(CmpOp::Eq, iv, b.constant_i32(0));
+    const ValueId pos = b.cmp(CmpOp::Gt, theta, b.constant(0.0));
+    const ValueId should_reject = b.binary(BinaryOp::And, first, pos);
+    b.if_else(
+        should_reject,
+        [&]() {
+          b.reject("first");
+          return std::vector<ValueId>{};
+        },
+        [&]() { return std::vector<ValueId>{}; });
+    const ValueId s = b.extract(spin, {iv});
+    const auto w = b.while_loop(
+        {b.constant(0.0)},
+        [&](const std::vector<ValueId>& c) {
+          return std::make_pair(b.cmp(CmpOp::Ne, s, b.constant(0.0)), c);
+        },
+        [&](const std::vector<ValueId>& c) {
+          return std::vector<ValueId>{
+              b.binary(BinaryOp::Add, c[0], b.constant(1.0))};
+        });
+    const ValueId term =
+        b.binary(BinaryOp::Add,
+                 b.unary(UnaryOp::Neg, b.unary(UnaryOp::Square, theta)), w[0]);
+    b.target_add(term);
+    return std::vector<ValueId>{};
+  });
+  b.set_results({});
+
+  ChunkScope force(ChunkLayer::Loop, 4);
+  expect_true("reject+while loop is not outlined",
+              pass_outline_parfor_loops(*m, fn) == 0);
+  auto prog = compile_high_module(m, fn, {LiveIn{"theta", 1, true, true}});
+
+  const std::vector<int> tpcs =
+      thread_safe_build() ? std::vector<int>{1, 2} : std::vector<int>{1};
+  for (int tpc : tpcs) {
+    std::unique_ptr<ReduceExecutionContext> team;
+    if (tpc > 1) team = std::make_unique<ReduceExecutionContext>(tpc);
+    StanLirRunner runner(prog);
+    const double theta_val = 1.0;
+    double grad = 0.0;
+    std::string caught;
+    try {
+      (void)runner.gradient(team.get(), &theta_val, nullptr, &grad);
+    } catch (const std::exception& e) {
+      caught = e.what();
+    }
+    expect_true("reject+while tpc=" + std::to_string(tpc) +
+                    " throws \"first\" (" + caught + ")",
+                caught.find("first") != std::string::npos);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Stan models (tests/fixtures/parfor_*.stan) through the whole compiler: a
+// loop with a per-trip local vector, an inner loop and log_sum_exp; one with
+// matrix callouts and a While that reads only data (whose While remains in the
+// parent and never enters an OP_PAR_FOR child); one of density callouts; one
+// whose trips reject or raise domain errors at scattered trips. With the loop
+// cut into 8 chunks, lp, gradient and the error that reaches the caller are
+// bit-identical at threads_per_chain 1, 2, 4 and 8, over points visited
+// forward, backward and forward again, so that every runner sees chunks that
+// another runner ran before. Loops that must stay serial (a value carried from
+// trip to trip, a While inside the loop body, and a solver call, whose kernel
+// state one runner keeps per site) are not outlined even when outlining is
+// forced, and still give the same bits.
+// ---------------------------------------------------------------------------
+struct StanParforCase {
+  std::string name;
+  bool outlined = true;
+  // Unconstrained points; empty: generated from the parameter count.
+  std::vector<std::vector<double>> points;
+};
+
+// Each fixture's data is tests/fixtures/<name>.json.
+std::vector<StanParforCase> stan_parfor_cases() {
+  StanParforCase reject{"parfor_reject"};
+  // (mu, nu): no failure, rejects, domain errors, and both at once, at
+  // trips scattered over the chunks.
+  reject.points = {
+      {-3.0, 0.0}, {1.0, 0.0}, {-3.0, -1.5}, {0.9, -1.3}, {0.6, -0.8}};
+  return {{"parfor_mixture_scratch"}, {"parfor_while_matrix"},
+          {"parfor_densities"},       reject,
+          {"parfor_carried", false},  {"parfor_while_param", false},
+          {"parfor_integrate", false}};
+}
+
+struct StanParforEval {
+  double lp = 0.0;
+  std::vector<double> grad;
+  std::string error;
+};
+
+bool same_eval(const StanParforEval& a, const StanParforEval& b) {
+  if (a.error != b.error || a.grad.size() != b.grad.size()) return false;
+  if (!a.error.empty()) return true;
+  if (!bits_equal(a.lp, b.lp)) return false;
+  for (size_t i = 0; i < a.grad.size(); ++i)
+    if (!bits_equal(a.grad[i], b.grad[i])) return false;
+  return true;
+}
+
+// The first trip n of parfor_reject that fails at (mu, nu), and whether it
+// rejects (rather than raising a domain error), as a serial loop sees it.
+// The fixture's data is y[n] = 2 sin(1.3 n).
+std::pair<int, bool> first_reject_failure(double mu, double nu) {
+  for (int n = 1; n <= 200; ++n) {
+    const double y = 2 * std::sin(1.3 * n);
+    if (y + mu > 2.5) return {n, true};
+    if (!(nu + 3 - y > 0)) return {n, false};
+  }
+  return {0, false};
+}
+
+// The gradients of `ex` at the case's points, visited forward, backward and
+// forward again.
+std::vector<StanParforEval> evaluate_points(const StanParforCase& c,
+                                            Executor& ex) {
+  const int64_t n = ex.n_params();
+  std::vector<std::vector<double>> points = c.points;
+  if (points.empty())
+    for (int p = 0; p < 4; ++p) {
+      std::vector<double> q((size_t)n);
+      for (int64_t i = 0; i < n; ++i)
+        q[(size_t)i] = 0.4 * std::sin(1.3 * (double)i + 0.7 * p + 0.2);
+      points.push_back(q);
+    }
+  std::vector<size_t> order;
+  for (size_t p = 0; p < points.size(); ++p) order.push_back(p);
+  for (size_t p = points.size(); p-- > 0;) order.push_back(p);
+  for (size_t p = 0; p < points.size(); ++p) order.push_back(p);
+  std::vector<StanParforEval> evals;
+  for (size_t p : order) {
+    StanParforEval e;
+    e.grad.assign((size_t)n, 0.0);
+    std::copy(points[p].begin(), points[p].end(), ex.params_data());
+    try {
+      e.lp = ex.gradient(e.grad.data());
+    } catch (const std::domain_error& err) {
+      e.error = std::string("domain: ") + err.what();
+    } catch (const std::exception& err) {
+      e.error = std::string("error: ") + err.what();
+    }
+    evals.push_back(std::move(e));
+  }
+  return evals;
+}
+
+void check_stan_models_threads_bit_exact() {
+  const std::vector<int> thread_counts =
+      thread_safe_build() ? std::vector<int>{1, 2, 4, 8} : std::vector<int>{1};
+  for (const StanParforCase& c : stan_parfor_cases()) {
+    const std::string mir = slurp("tests/fixtures/" + c.name + ".mir");
+    const DataMap data =
+        DataMap::from_json(slurp("tests/fixtures/" + c.name + ".json"));
+    std::vector<StanParforEval> reference;
+    {
+      // 8 chunks whatever the loop's estimated work, so that small data
+      // reaches every thread count.
+      ChunkScope force(ChunkLayer::Loop, 8);
+      for (int tpc : thread_counts) {
+        const std::string tag = c.name + " tpc=" + std::to_string(tpc);
+        CompiledModel cm;
+        try {
+          cm = compile_model(mir, data, 1, CompileOptions{});
+        } catch (const std::exception& e) {
+          expect_true(tag + ": compiles (" + e.what() + ")", false);
+          break;
+        }
+        expect_true(
+            tag + (c.outlined ? ": loop outlined" : ": loop not outlined"),
+            c.outlined == !cm.parfor_chunks.empty());
+        const size_t sites = cm.parfor_chunks.size();
+        // No outlined OP_PAR_FOR child may contain a While loop.
+        if (cm.program.program && cm.program.program->module) {
+          bool any_child_while = false;
+          for (const auto& s : cm.program.program->module->sites) {
+            if (s.opcode != OP_PAR_FOR) continue;
+            const auto* spec = static_cast<const ParForSpec*>(s.udata.get());
+            if (!spec || !spec->program || !spec->program->module) continue;
+            const Module& cmod = *spec->program->module;
+            for (uint32_t oi = 0; oi < cmod.num_ops(); ++oi)
+              if (cmod.op(OpId{oi}).kind == OpKind::While)
+                any_child_while = true;
+          }
+          expect_true(tag + ": no OP_PAR_FOR child contains a While loop",
+                      !any_child_while);
+        }
+        Executor ex(std::move(cm.program));
+        ReduceExecutionContext team(tpc);
+        if (tpc > 1) ex.set_reduce_context(&team);
+        const DispatchCounts before = dispatch_counts(ChunkLayer::Loop);
+        const std::vector<StanParforEval> evals = evaluate_points(c, ex);
+        const DispatchCounts after = dispatch_counts(ChunkLayer::Loop);
+        if (!c.outlined) {
+          expect_true(
+              tag + ": no OP_PAR_FOR ran",
+              after.team == before.team && after.serial == before.serial);
+        } else if (tpc > 1 && row_threads(tpc) > 1) {
+          // Every run of every outlined loop, failing evaluations included
+          // up to the loop that throws: at least one per evaluation, at
+          // most one per evaluation and site, and none on the calling
+          // thread.
+          const int64_t runs = after.team - before.team;
+          expect_true(tag + ": every outlined loop ran on the team",
+                      runs >= (int64_t)evals.size() &&
+                          runs <= (int64_t)(evals.size() * sites) &&
+                          after.serial == before.serial);
+        }
+        if (tpc == 1) {
+          reference = evals;
+          bool any_ok = false;
+          for (const auto& e : evals) any_ok = any_ok || e.error.empty();
+          expect_true(tag + ": some point evaluates", any_ok);
+          continue;
+        }
+        bool all_same = evals.size() == reference.size();
+        for (size_t k = 0; all_same && k < evals.size(); ++k)
+          all_same = same_eval(evals[k], reference[k]);
+        expect_true(tag + ": lp, gradient and errors bit-identical to tpc=1",
+                    all_same);
+      }
+    }
+    if (c.outlined && !reference.empty()) {
+      // An independent reference: the same model with outlining off, so
+      // that every loop runs in place. The outlined loop sums its chunks in
+      // another order, so values agree to rounding; the error that reaches
+      // the caller is the same.
+      ChunkScope in_place(ChunkLayer::Loop, -1);
+      CompiledModel cm = compile_model(mir, data, 1, CompileOptions{});
+      expect_true(c.name + ": not outlined with outlining off",
+                  cm.parfor_chunks.empty());
+      Executor ex(std::move(cm.program));
+      const std::vector<StanParforEval> serial = evaluate_points(c, ex);
+      bool close = serial.size() == reference.size();
+      for (size_t k = 0; close && k < serial.size(); ++k) {
+        const StanParforEval& a = reference[k];
+        const StanParforEval& b = serial[k];
+        close = a.error == b.error && a.grad.size() == b.grad.size();
+        if (!close || !a.error.empty()) continue;
+        close = std::fabs(a.lp - b.lp) <= 1e-12 * (1.0 + std::fabs(b.lp));
+        for (size_t i = 0; close && i < a.grad.size(); ++i)
+          close = std::fabs(a.grad[i] - b.grad[i]) <=
+                  1e-12 * (1.0 + std::fabs(b.grad[i]));
+      }
+      expect_true(c.name + ": outlined loop agrees with the loop in place",
+                  close);
+    }
+    if (c.name == "parfor_reject" && !reference.empty()) {
+      // The serial loop's first failure is what every thread count reports.
+      for (size_t p = 0; p < c.points.size(); ++p) {
+        const auto [trip, rejects] =
+            first_reject_failure(c.points[p][0], c.points[p][1]);
+        const std::string& err = reference[p].error;
+        if (trip == 0) {
+          expect_true("parfor_reject: point " + std::to_string(p) + " passes",
+                      err.empty());
+        } else if (rejects) {
+          expect_true("parfor_reject: point " + std::to_string(p) +
+                          " rejects at trip " + std::to_string(trip),
+                      err.find("trip " + std::to_string(trip) + " rejected") !=
+                          std::string::npos);
+        } else {
+          const double scale = c.points[p][1] + 3 - 2 * std::sin(1.3 * trip);
+          char want[64];
+          std::snprintf(want, sizeof want, "is %g,", scale);
+          expect_true("parfor_reject: point " + std::to_string(p) +
+                          " domain error at trip " + std::to_string(trip),
+                      err.rfind("domain: ", 0) == 0 &&
+                          err.find("Scale parameter") != std::string::npos &&
+                          err.find(want) != std::string::npos);
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2153,5 +2535,7 @@ int main() {
   check_tiny_loop_stays_serial();
   check_auto_multichain_draws();
   check_blas_chunks_same_policy();
+  check_while_after_reject_does_not_hang();
+  check_stan_models_threads_bit_exact();
   return finish("test_parfor_loops");
 }

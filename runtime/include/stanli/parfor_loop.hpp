@@ -18,7 +18,7 @@
 //
 // threads_per_chain left on auto (capi.h) gives a sampling chain spare
 // cores only for these loops (auto_threads_per_chain), and a loop uses
-// them only once its measured serial time reaches kParallelDispatchMinNs. A
+// them only once its measured serial time reaches kParForAutoMinNs. A
 // model with no outlined loop never builds a team.
 #ifndef STANLI_PARFOR_LOOP_HPP
 #define STANLI_PARFOR_LOOP_HPP
@@ -44,10 +44,16 @@ namespace stanli {
 // On a chain whose threads_per_chain was left on auto (a ParForOnly
 // ReduceExecutionContext), an OP_PAR_FOR site first runs its chunks in
 // order on the chain's thread and times the whole loop. Only when the
-// fastest of those runs took at least kParallelDispatchMinNs does the site
-// use the team; otherwise it stays serial for the rest of the chain. The
-// choice only changes which thread runs a chunk: the chunks, and so every
-// bit of the result, are the same either way.
+// fastest of those runs took at least kParForAutoMinNs does the site use
+// the team. Otherwise it stays serial, but not for good: the cost of a
+// loop can depend on the parameters, and the first gradients of a chain
+// (initialization, the first warmup steps) may be far cheaper than the
+// gradients that follow. So after kParForAutoRecheckRuns more gradient
+// runs the site times its loop again, and the wait doubles after every
+// further choice to stay serial, up to kParForAutoRecheckMaxRuns. Timing a
+// serial run costs two clock reads. A site that chose the team keeps it.
+// The choice only changes which thread runs a chunk: the chunks, and so
+// every bit of the result, are the same either way.
 // The gradient runs that a site times before it chooses: kParForAutoProbes
 // runs of generated code, or kParForAutoMaxProbes runs of any engine when
 // no generated code arrives (a build or program without the JIT), since an
@@ -58,6 +64,19 @@ namespace stanli {
 // chooses afresh.
 inline constexpr int kParForAutoProbes = 2;
 inline constexpr int kParForAutoMaxProbes = 16;
+// The measured serial time of a whole loop at which an auto chain's site
+// uses the team. It is lower than kParallelDispatchMinNs, which applies to
+// static estimates: a measured time is a real one, and the team's workers
+// spin between the gradients of a sampler, so a dispatch costs a few
+// microseconds. On an Apple M3 Ultra, models whose whole gradient took 50
+// to 140 us with one thread (cogmod's exwald, lnr and rdm) sampled 2.5x to
+// 3.8x faster with 8 threads.
+inline constexpr double kParForAutoMinNs = 50'000;
+// The gradient runs that a site which chose to stay serial waits before it
+// times its loop again: kParForAutoRecheckRuns after the first such choice,
+// twice as many after each further one, at most kParForAutoRecheckMaxRuns.
+inline constexpr int64_t kParForAutoRecheckRuns = 64;
+inline constexpr int64_t kParForAutoRecheckMaxRuns = 8192;
 
 // Immutable specification attached to an OP_PAR_FOR KernelSite::udata.
 struct ParForSpec {

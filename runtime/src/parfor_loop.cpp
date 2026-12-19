@@ -210,6 +210,9 @@ double kernel_site_work_ns(const KernelSite& s) {
 }
 
 struct BodyCheck {
+  // The trips assumed for an inner For with bounds that are not constants.
+  static constexpr int64_t kUnknownTrips = 8;
+
   bool safe = true;
   bool has_target_add = false;
   std::string reason;
@@ -263,6 +266,11 @@ struct BodyCheck {
             return ns;
           }
           const KernelSite& s = m.sites[op.aux];
+          // A runner has one state per kernel site, so a second trip would
+          // overwrite the state that the first trip's reverse sweep needs:
+          // reverse AD refuses a stateful kernel inside a loop, in a child
+          // program as in the parent. Every solver (ODE, DAE, algebra,
+          // quadrature) has such state.
           if (s.stateful || s.make_state != nullptr) {
             refuse("body contains stateful kernel site");
             return ns;
@@ -276,7 +284,7 @@ struct BodyCheck {
         }
         case OpKind::For: {
           int64_t lo = 0, hi = 0;
-          int64_t trips = 8;
+          int64_t trips = kUnknownTrips;
           if (const_int_value(m, def, m.in(op, 0), &lo) &&
               const_int_value(m, def, m.in(op, 1), &hi) && fits_int32(lo) &&
               fits_int32(hi)) {
@@ -287,6 +295,12 @@ struct BodyCheck {
           break;
         }
         case OpKind::While:
+          // Refuse While loops unconditionally, even when the condition reads
+          // no parameter: parallel chunks run past an earlier trip's reject()
+          // or domain error, so a data-dependent While on a later trip that a
+          // serial loop never reaches could loop forever and hang waiting to
+          // join before rethrowing the earlier error. Allowing While safely
+          // requires a termination proof or chunk cancellation.
           refuse("body contains While loop");
           return ns;
         case OpKind::If: {
@@ -1182,12 +1196,17 @@ struct ParForState : KernelState {
   bool recheck_native = false;
   // The site has already timed its loop again once for this context.
   bool rechecked = false;
+  // While serial: the gradient runs since the site chose to stay serial,
+  // and how many it waits before it times its loop again.
+  int64_t serial_runs = 0;
+  int64_t recheck_after = 0;
 
   // Starts the choice afresh for the context `id`.
   void reset_gate(uint64_t id) {
     gate = AutoGate::Probing;
     gate_context = id;
     rechecked = false;
+    recheck_after = 0;
     restart_probes();
   }
 
@@ -1212,7 +1231,7 @@ struct ParForState : KernelState {
 
   // Records one timed serial run of the whole loop and chooses once there
   // are enough (kParForAutoProbes, kParForAutoMaxProbes). The team is worth
-  // waking at kParallelDispatchMinNs of measured work, as of estimated work.
+  // waking at kParForAutoMinNs of measured work.
   void record_probe(double ns, bool native) {
     if (native) {
       best_native_ns = std::min(best_native_ns, ns);
@@ -1229,7 +1248,7 @@ struct ParForState : KernelState {
     } else {
       return;
     }
-    if (best >= kParallelDispatchMinNs) {
+    if (best >= kParForAutoMinNs) {
       gate = AutoGate::Team;
       recheck_native = probes_native < kParForAutoProbes && !rechecked;
     } else {
@@ -1238,11 +1257,26 @@ struct ParForState : KernelState {
   }
 
   // Chooses the chain's thread, and counts the choice once: the runs after
-  // it touch no shared counter.
+  // it touch no shared counter. The site times its loop again after
+  // recheck_after more gradient runs: kParForAutoRecheckRuns the first
+  // time, twice the last wait after that, at most kParForAutoRecheckMaxRuns.
   void decline() {
     gate = AutoGate::Serial;
     recheck_native = false;
+    serial_runs = 0;
+    recheck_after = recheck_after == 0 ? kParForAutoRecheckRuns
+                                       : std::min(2 * recheck_after,
+                                                  kParForAutoRecheckMaxRuns);
     count_dispatch(ChunkLayer::Loop, DispatchKind::AutoDeclined);
+  }
+
+  // A gradient run of a site that chose to stay serial: whether the wait
+  // is over, and the site times this run for a new choice.
+  bool recheck_due() {
+    if (++serial_runs < recheck_after) return false;
+    gate = AutoGate::Probing;
+    restart_probes();
+    return true;
   }
 
   ParForState(const ParForSpec& s, const KernelShape& shape) : spec(s) {
@@ -1398,7 +1432,12 @@ void parfor_forward(KernelCtx& c) {
       // sweep and would make the loop look cheaper than a sampler sees it.
       probe = !state.values_only;
     } else if (on_auto && state.gate == Gate::Serial) {
-      declined = true;
+      // The wait counts gradient runs only, as the probes do.
+      if (!state.values_only && state.recheck_due()) {
+        probe = true;
+      } else {
+        declined = true;
+      }
     } else {
       // The thread count comes first, so that an auto chain starts its
       // team's threads only when it will use them.

@@ -110,7 +110,13 @@ loop-carried state (pure `TargetAdd` reductions with no `print`, RNG, stateful,
 or nested-parallel effects) and static estimated work above 200 us are outlined
 once in high IR into a single child `StanLirProgram` invoked via `OP_PAR_FOR`
 (targeting ~30 us per chunk, up to 32 chunks). Small-N loops stay inline with
-zero overhead.
+zero overhead. A loop body may hold inner loops, per-trip local variables,
+`log_sum_exp`, matrix functions and density calls. `while` loops inside
+outlined bodies remain refused: parallel chunks run past a trip that rejects or
+raises a domain error, so even a parameter-free data-dependent `while` on a
+later trip that a serial loop never reaches could loop forever and hang waiting
+to join before rethrowing the earlier error. Solver calls (ODEs, DAEs,
+algebraic solvers, `integrate_1d`) keep the loop serial too.
 
 When `threads_per_chain > 1`, `OP_PAR_FOR` dispatches chunks across the chain's
 worker team (`ParForTeam`); when `threads_per_chain == 1`, it runs the same
@@ -142,11 +148,14 @@ Only `OP_PAR_FOR` loops use these threads; `reduce_sum` and row kernels run
 their chunks in order on the chain's own thread. A loop uses the threads only
 after timing its first gradient evaluations on the chain's own thread: two runs
 of generated code (or 16 runs of any kind when no generated code arrives), and
-only if the fastest took at least 200 us. Otherwise the loop stays on the
-chain's thread for the rest of the run, the team's threads never start, and
-the later evaluations cost what they cost with `threads_per_chain = 1`. A loop
-that chose the team from interpreted runs alone times itself once more when
-generated code arrives. Each sampling call chooses afresh. The timing decides
+only if the fastest took at least 50 us. Otherwise the loop stays on the
+chain's thread, the team's threads do not start, and those evaluations cost
+what they cost with `threads_per_chain = 1`. The first gradients of a chain
+can be much cheaper than the later ones, so a loop that stayed on the chain's
+thread times itself again after 64 more gradient evaluations, and again after
+twice as many each time it stays, up to 8192. A loop that chose the team keeps
+it. A loop that chose the team from interpreted runs alone times itself once
+more when generated code arrives. Each sampling call chooses afresh. The timing decides
 only which thread runs a chunk, never the chunks, so draws are the same bits as
 with `threads_per_chain = 1`.
 
