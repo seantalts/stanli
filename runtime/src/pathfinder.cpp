@@ -108,6 +108,10 @@ PathfinderResult run_pathfinder(Executor& ex, const PathfinderConfig& cfg,
         cfg.num_iterations, cfg.num_elbo_draws,
         std::max(cfg.num_draws, cfg.num_elbo_draws), /*save_iterations=*/true,
         logger, /*calculate_lp=*/true);
+    // initialize_point consumes ThrottledPoll's initial unthrottled check
+    // before the model evaluates; poll once more before returning so fast
+    // (<100 ms) runs still flush buffered print output via the host callback.
+    if (cfg.poll && cfg.poll()) throw detail::Interrupted{};
   } catch (const detail::Interrupted&) {
     out.interrupted = true;
     return out;

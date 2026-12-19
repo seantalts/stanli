@@ -63,12 +63,14 @@ AlgorithmResult run_pathfinder_paths(Executor& ex, const AlgorithmHost& host,
   };
 
   detail::run_service(out, logger, "pathfinder", [&] {
-    return detail::run_pathfinder_single(
+    const int rc = detail::run_pathfinder_single(
         ex, ph, cfg.inits, cfg.seed, (unsigned int)cfg.chain_id,
         cfg.init_radius, cfg.history_size, cfg.init_alpha, cfg.tol_obj,
         cfg.tol_rel_obj, cfg.tol_grad, cfg.tol_rel_grad, cfg.tol_param,
         cfg.max_lbfgs_iters, cfg.num_elbo_draws, cfg.num_draws,
         /*save_iterations=*/false, logger, cfg.calculate_lp, cfg.refresh);
+    if (host.poll && host.poll()) throw detail::Interrupted{};
+    return rc;
   });
   if (out.return_code != 0 || out.interrupted) return out;
   out.n_columns = (int64_t)ncols;
