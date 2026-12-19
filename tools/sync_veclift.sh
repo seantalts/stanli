@@ -33,6 +33,11 @@ usage() {
   exit 2
 }
 
+die() {
+  echo "$*" >&2
+  exit 1
+}
+
 mode=pull
 case "${1:-}" in
   --hygiene | --check | --export | --record | --pull)
@@ -42,8 +47,11 @@ case "${1:-}" in
   -*) usage ;;
 esac
 
-root="$(cd "$(dirname "$0")/.." && pwd)"
+root=$(cd "$(dirname "$0")/.." && pwd -P)
 lib="$root/libs/veclift"
+if [ -d "$lib" ]; then
+  lib=$(cd "$lib" && pwd -P)
+fi
 
 # Everything that the veclift repository has, except its CI, editor and
 # git configuration.
@@ -53,15 +61,18 @@ files=(CMakeLists.txt LICENSE README.md)
 hygiene() {
   # Code only: the README may say that stanli uses veclift.
   local pattern='\b(stanli|stan|stanlir)(::|/)|\bSTANLI_|\bstanli_|StanLIR|jit_veclift|\.\./\.\./'
-  local hits
+  local hits rc=0
   hits=$(grep -rnIE "$pattern" "$lib" \
     --include='*.cpp' --include='*.hpp' --include='*.h' --include='*.cjs' \
     --include='*.js' --include='*.sh' --include='*.cmake' --include='*.in' \
-    --include='CMakeLists.txt' || true)
-  if [ -n "$hits" ]; then
+    --include='CMakeLists.txt') || rc=$?
+  if [ "$rc" -eq 0 ]; then
     echo "libs/veclift refers to stanli; veclift must build on its own:" >&2
     echo "${hits//"$root"\//}" >&2
     return 1
+  elif [ "$rc" -ne 1 ]; then
+    echo "hygiene check failed (grep exited with status $rc)" >&2
+    return "$rc"
   fi
   echo "libs/veclift has no stanli headers, symbols or paths"
 }
@@ -75,7 +86,7 @@ fi
 if [ $# -ne 1 ] || [ ! -f "$1/include/veclift/ir.hpp" ]; then
   usage
 fi
-src=$(cd "$1" && pwd)
+src=$(cd "$1" && pwd -P)
 
 # Differences between libs/veclift and the checkout, as diff prints them.
 compare() {
@@ -96,10 +107,33 @@ compare() {
   return "$status"
 }
 
+paths_overlap() {
+  local a="$1" b="$2"
+  [ "$a" = "$b" ] || [[ "$a/" == "$b/"* ]] || [[ "$b/" == "$a/"* ]]
+}
+
+require_separate_checkout() {
+  local dest_top root_top
+  dest_top=$(git -C "$src" rev-parse --show-toplevel) ||
+    die "$src is not a git repository"
+  dest_top=$(cd "$dest_top" && pwd -P)
+  if [ "$dest_top" != "$src" ]; then
+    die "$src is not the root of a git checkout (repository root is $dest_top)"
+  fi
+  root_top=$(git -C "$root" rev-parse --show-toplevel) ||
+    die "$root is not a git repository"
+  root_top=$(cd "$root_top" && pwd -P)
+  if paths_overlap "$src" "$root_top" || paths_overlap "$src" "$lib"; then
+    die "$src overlaps with this repository ($root_top); refusing to proceed"
+  fi
+}
+
 require_clean() {
-  if [ -n "$(git -C "$src" status --porcelain)" ]; then
-    echo "$src has uncommitted changes; $1" >&2
-    exit 1
+  local status_out
+  status_out=$(git -C "$src" status --porcelain) ||
+    die "failed to inspect git status of $src"
+  if [ -n "$status_out" ]; then
+    die "$src has uncommitted changes; $1"
   fi
 }
 
@@ -124,19 +158,29 @@ case "$mode" in
     compare && echo "libs/veclift matches $src"
     ;;
   export)
+    require_separate_checkout
     hygiene
     # Only what stanli tracks goes out: no untracked or ignored files.
-    if [ -n "$(git -C "$root" status --porcelain --ignored -- libs/veclift)" ]; then
-      git -C "$root" status --short --ignored -- libs/veclift >&2
-      echo "libs/veclift has uncommitted, untracked or ignored files; commit or remove them first" >&2
-      exit 1
+    lib_status=$(git -C "$root" status --porcelain --ignored -- libs/veclift) ||
+      die "failed to inspect git status of libs/veclift"
+    if [ -n "$lib_status" ]; then
+      printf '%s\n' "$lib_status" >&2
+      die "libs/veclift has uncommitted, untracked or ignored files; commit or remove them first"
     fi
     require_clean "commit or stash them before exporting into it"
+    dest_ignored=$(git -C "$src" status --porcelain --ignored=matching -- "${dirs[@]}" "${files[@]}") ||
+      die "failed to inspect ignored files in $src"
+    if [ -n "$dest_ignored" ]; then
+      printf '%s\n' "$dest_ignored" >&2
+      die "$src has ignored files in synced paths; remove them before exporting into it"
+    fi
     copy_tree "$lib" "$src"
-    if [ -z "$(git -C "$src" status --porcelain)" ]; then
+    post_status=$(git -C "$src" status --porcelain) ||
+      die "failed to inspect git status of $src after export"
+    if [ -z "$post_status" ]; then
       echo "$src already matches libs/veclift"
     else
-      git -C "$src" status --short
+      printf '%s\n' "$post_status"
       echo "Exported libs/veclift into $src. Review and commit there, then"
       echo "run: tools/sync_veclift.sh --record $src"
     fi
@@ -147,13 +191,16 @@ case "$mode" in
       echo "libs/veclift differs from $src (run --check to see how)" >&2
       exit 1
     }
-    commit=$(git -C "$src" rev-parse HEAD)
+    commit=$(git -C "$src" rev-parse HEAD) ||
+      die "failed to resolve HEAD in $src"
     record "$commit"
     echo "UPSTREAM.md now records veclift $commit"
     ;;
   pull)
+    require_separate_checkout
     require_clean "commit them in veclift first"
-    commit=$(git -C "$src" rev-parse HEAD)
+    commit=$(git -C "$src" rev-parse HEAD) ||
+      die "failed to resolve HEAD in $src"
     copy_tree "$src" "$lib"
     record "$commit"
     echo "libs/veclift now matches veclift $commit"
