@@ -215,6 +215,14 @@ std::shared_ptr<const WhitenSpec> make_whiten_spec(
       if (!std::isfinite(v))
         throw std::invalid_argument("the low-rank factor W is not finite");
   }
+  // q = q_hat + P^T L^{-T} C^{-T} z, and L and C are triangular with
+  // det C = prod(c), so log|det dq/dz| = -(sum log|L_jj| + sum log|c_j|).
+  double log_det = 0;
+  for (int64_t j = 0; j < n; ++j)
+    log_det +=
+        std::log(std::abs(spec->values[(size_t)spec->col_ptr[(size_t)j]]));
+  for (double v : spec->c) log_det += std::log(std::abs(v));
+  spec->log_det_jac = -log_det;
   return spec;
 }
 

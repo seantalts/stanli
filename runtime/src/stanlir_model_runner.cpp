@@ -91,6 +91,13 @@ void Executor::unwhiten_(double* grad) {
   std::copy_n(w, s->n, grad);
 }
 
+// The whitening's constant log|det dq/dz|, which every log density value of
+// a whitened model includes (WhitenSpec::log_det_jac).
+double Executor::whiten_log_jacobian_() const {
+  const WhitenSpec* s = model_->whiten.get();
+  return s ? s->log_det_jac : 0.0;
+}
+
 double* Executor::slot_data_(int slot) const {
   auto* self = const_cast<Executor*>(this);
   if (slot == 0) return self->in_.data();
@@ -146,6 +153,7 @@ double Executor::forward_value_only() {
   EvalState state{nullptr, reduce_context_};
   state.values_only = true;
   run_forward_only(state);
+  lp_ += whiten_log_jacobian_();
   return lp_;
 }
 
@@ -156,7 +164,7 @@ double Executor::forward() {
   const BlasScopeIf parallel_blas(model_->parallel_blas);
   runner_->set_reduce_context(reduce_context_);
   outs_pending_ = false;
-  lp_ = runner_->forward(params_(), out_.data());
+  lp_ = runner_->forward(params_(), out_.data()) + whiten_log_jacobian_();
   reverse_ready_ = true;
   return lp_;
 }
@@ -181,7 +189,7 @@ double Executor::gradient(double* grad_out) {
       runner_->gradient(reduce_context_, params_(), nullptr, grad);
   outs_pending_ = true;
   unwhiten_(grad);
-  return lp;
+  return lp + whiten_log_jacobian_();
 }
 
 void Executor::reverse(double* grad_out, double seed) {

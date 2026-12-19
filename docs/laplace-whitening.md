@@ -127,6 +127,14 @@ The returned whitened model works with `log_prob`, `unconstrain`,
 `stanli_model_bridgestan_data` API). In R, the model also keeps its whitening
 when `sample_model()` rebuilds it for a new seed.
 
+Its log density is the original model's at `q(z)` plus the constant
+`log|det(dq/dz)| = -(sum(log|diag(L)|) + sum(log|c|))`, the change of variables
+from `q` to `z`. So it is a density over `z` with the original normalizing
+constant, and `lp__`, `log_prob`, BridgeStan's `log_density` and bridge
+sampling (`bridge_sampler()` on a fit or on `as_stanfit()`) all give values
+consistent with the unwhitened model. The constant is included with and
+without the `jacobian` flag; it does not change the mode or the gradient.
+
 ## Reading the report
 
 `report` holds:

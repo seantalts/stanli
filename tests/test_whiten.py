@@ -139,14 +139,16 @@ def wa_row(model, q):
 
 
 def check_lp_constant(fx):
-    diffs = []
+    # q = q_hat + P^T L^{-T} z, so lp_z = lp_q + log|det dq/dz| with
+    # log|det dq/dz| = -sum(log|diag(L)|).
+    log_det = -np.sum(np.log(np.abs(np.diag(fx.dense))))
+    assert abs(log_det) > 0.1, log_det
     for z in fx.points():
         lp_z, _ = fx.model.log_prob_grad(z)
         lp_q, _ = fx.inner.log_prob_grad(fx.q_of_z(z))
         scale = max(1.0, abs(lp_q))
-        assert abs(lp_z - lp_q) <= 1e-10 * scale, (lp_z, lp_q)
-        diffs.append(lp_z - lp_q)
-    assert max(diffs) - min(diffs) <= 1e-10 * max(1.0, abs(lp_q)), diffs
+        assert abs(lp_z - (lp_q + log_det)) <= 1e-10 * scale, (
+            lp_z, lp_q, log_det)
 
 
 def check_gradient(fx):
@@ -342,6 +344,46 @@ def test_es_sampling_matches_default_sampler():
 
 def test_radon_sampling_matches_default_sampler():
     check_posterior_means(radon_model())
+
+
+def test_whitened_normal_integrates_to_one():
+    # x ~ normal(1, 2), y ~ normal(-1, 0.5), whitened with a permutation, an
+    # off-diagonal L and a low-rank C with a negative c. log|det dq/dz| is
+    # about -1.40, so a dropped or flipped whitening Jacobian moves log Z by
+    # 1.40 or 2.80.
+    inner = stanli.Model(stan_code="""
+    parameters { real x; real y; }
+    model {
+      target += normal_lpdf(x | 1, 2);
+      target += normal_lpdf(y | -1, 0.5);
+    }
+    """, data={})
+    L = np.array([[3.0, 0.0], [0.4, 0.75]])
+    c = np.array([1.5, -1.2])
+    b = np.array([[0.7], [0.2]])
+    w = np.array([[-0.4], [0.9]])
+    model = inner.whiten(np.array([0.8, -0.9]), np.array([1, 0]),
+                         scipy.sparse.csc_matrix(L), lowrank=(c, b, w))
+    log_det = -np.log(abs(np.linalg.det(L)) * np.prod(np.abs(c)))
+    # lp_z = lp_q + log|det dq/dz| at a matching pair of points.
+    C = np.diag(c) + np.tril(w @ b.T, -1)
+    z = np.array([0.3, -0.7])
+    q = np.array([0.8, -0.9])
+    q[[1, 0]] += np.linalg.solve(L.T, np.linalg.solve(C.T, z))
+    lp_z, _ = model.log_prob_grad(z)
+    lp_q, _ = inner.log_prob_grad(q)
+    assert abs(lp_z - (lp_q + log_det)) < 1e-12, (lp_z, lp_q, log_det)
+    # The density over z is normal with principal standard deviations of
+    # about 3.4 and 1.2; the trapezoid rule on this grid gives log Z within
+    # 1e-13 for that exact density.
+    g = np.linspace(-25.0, 25.0, 201)
+    h = g[1] - g[0]
+    total = 0.0
+    for z0 in g:
+        for z1 in g:
+            total += np.exp(model.log_prob_grad(np.array([z0, z1]))[0])
+    log_z = np.log(total * h * h)
+    assert abs(log_z) < 1e-6, log_z
 
 
 def test_whiten_preserves_construct_opts_and_log_prob_grad_scratch():

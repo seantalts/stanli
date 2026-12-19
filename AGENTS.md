@@ -27,6 +27,7 @@ so far:
   stated in the IR, so the interpreter and the JIT give the same bits on
   the same prepared program.
 - **One fact, one place.** State a threshold, a predicate or a function's meaning once. Passes share it, and the runtime and the code that the JIT generates share it through `stanli_jit.h`.
+- **One source of truth for each numeric building block.** Never maintain duplicate implementations of transcendentals (exp, log1p, table/SIMD math), special functions (std_normal_lcdf), AD pullback formulas, compensated summation, or distribution/GLM family math across C++ kernels, Stan stdlib (.stanfunctions), block_math, and JIT emitters. Share one canonical implementation or generate all targets from one specification.
 - **Remove the bug class.** When a bug appears twice, make it hard to write. Example: do not hold a reference into `Module::ops` across a call that can grow it.
 - **A check covers only what it runs.** Run sanitizers with the changed code switched on. Test accuracy in the tails. Report only runs that finished at the final commit.
 - **Fix the cause before adding a cap.** If a cutoff or a list of opcodes stays, put the measurement that justifies it next to it.
