@@ -680,8 +680,8 @@ class CompilerSelectionTests(unittest.TestCase):
                 commands, _ = build_model("m", source, root / "data.json",
                                            root / "build", runner, args)
             calls = runner.run.call_args_list
-            self.assertEqual(calls[0].args[1][:2],
-                             [args.stanli_compile, "--output"])
+            self.assertEqual(calls[0].args[1][:3],
+                             [args.stanli_compile, "--model-only", "--output"])
             self.assertEqual(calls[1].args[1][0], args.stanc)
             self.assertEqual(calls[1].args[1][-2:], ["--O1", "--vectorize-loops"])
             self.assertEqual(commands["stanli"][0], args.bench)

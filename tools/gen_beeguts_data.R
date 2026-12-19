@@ -48,31 +48,8 @@ suppressPackageStartupMessages(library(BeeGUTS))
 stopifnot(packageDescription("BeeGUTS")$Version == "1.5.0")
 
 stan_dir <- system.file("stan", package = "BeeGUTS")
-sha_tool <- if (nzchar(Sys.which("shasum"))) "shasum" else "sha256sum"
-read_checked <- function(rel) {
-  path <- file.path(stan_dir, rel)
-  if (!file.exists(path)) stop("installed BeeGUTS has no inst/stan/", rel)
-  if (is.na(SHA256[rel])) stop("no recorded hash for inst/stan/", rel)
-  sha_args <- if (sha_tool == "shasum") c("-a", "256", path) else path
-  actual <- strsplit(system2(sha_tool, sha_args, stdout = TRUE), " ")[[1]][1]
-  if (actual != SHA256[[rel]]) {
-    stop("installed BeeGUTS's ", rel, " does not match 1.5.0\n",
-         "  expected sha256 ", SHA256[[rel]], "\n  actual   sha256 ", actual)
-  }
-  readLines(path, warn = FALSE)
-}
-
-code_lines <- character(0)
-for (l in read_checked("GUTS_SD.stan")) {
-  if (grepl("^\\s*#include", l)) {
-    rel <- sub("^/", "", trimws(sub("^\\s*#include", "", l)))
-    inc <- read_checked(rel)
-    if (any(grepl("^\\s*#include", inc))) stop(rel, " has nested includes")
-    code_lines <- c(code_lines, inc)
-  } else {
-    code_lines <- c(code_lines, l)
-  }
-}
+read_checked <- make_checked_reader(stan_dir, SHA256, "installed BeeGUTS 1.5.0")
+code_lines <- inline_stan_includes(read_checked, "GUTS_SD.stan", recursive = FALSE)
 code <- paste(code_lines, collapse = "\n")
 
 captured <- NULL

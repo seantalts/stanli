@@ -46,45 +46,29 @@ resolve_include_paths <- function(code, include_paths = NULL, file = NULL) {
   unique(normalizePath(c(include_paths, fallback), winslash = "/", mustWork = TRUE))
 }
 
-# stanc.js accepts an in-memory filename -> source map. Discover candidate
-# dependencies without expanding or rewriting source; Stan's own preprocessor
-# still handles nesting, repeated includes, cycles, and source locations.
-# Skip comments and string literals using the pinned Stan lexer's token forms.
-# Missing files stay absent so the compiler reports the include's location.
-stan_include_sources <- function(code, include_paths) {
-  if (!grepl("#include", code, fixed = TRUE)) return(list())
-  # OCamllex chooses the longest token. A quoted/bracketed name can beat the
-  # bare form only if it contains whitespace; otherwise match the entire bare
-  # token first and remove delimiters only when they enclose that whole token.
-  tokens <- paste0('(?s)/\\*.*?(?:\\*/|$)|//[^\\r\\n]*|"[^"\\r\\n]*"|',
-    '#include[ \\t\\f\\r\\n]+(?:"[^"\\r\\n]*[ \\t\\f][^"\\r\\n]*"|',
-    '<[^>\\r\\n]*[ \\t\\f][^>\\r\\n]*>|[^ \\t\\f\\r\\n]*)')
-  sources <- list()
-  pending <- list(code)
-  seen <- character()
-  while (length(pending)) {
-    text <- pending[[1L]]
-    pending <- pending[-1L]
-    matches <- regmatches(text, gregexpr(tokens, text, perl = TRUE))[[1L]]
-    for (token in matches[startsWith(matches, "#include")]) {
-      name <- sub("^#include[ \\t\\f\\r\\n]+", "", token, perl = TRUE)
-      if (grepl('^("[^"\\r\\n]*"|<[^>\\r\\n]*>)$', name, perl = TRUE))
-        name <- substring(name, 2L, nchar(name) - 1L)
-      if (!nzchar(name) || name %in% seen) next
-      seen <- c(seen, name)
-      for (directory in include_paths) {
-        # Concatenation matches stanc's search, including absolute-looking names.
-        path <- paste0(directory, "/", name)
-        if (!file.exists(path) || dir.exists(path)) next
-        source <- tryCatch(read_utf8_file(path), error = function(e) NULL)
-        if (is.null(source)) next
-        sources[[name]] <- source
-        pending[[length(pending) + 1L]] <- source
-        break
-      }
-    }
+# Look up one #include target requested by stanc.js within include_paths.
+# Canonicalizes candidate paths and refuses escapes outside include_paths
+# (e.g. ".." traversal or absolute paths). Returns NULL when absent or unsafe
+# so stanc3 reports the missing include with its own source location.
+lookup_include_file <- function(name, include_paths) {
+  if (!is.character(name) || length(name) != 1L || is.na(name) || !nzchar(name))
+    return(NULL)
+  if (!length(include_paths)) return(NULL)
+  # Reject absolute Unix or Windows drive/UNC paths.
+  if (startsWith(name, "/") || grepl("^([A-Za-z]:|\\\\\\\\)", name))
+    return(NULL)
+  for (directory in include_paths) {
+    root <- normalizePath(directory, winslash = "/", mustWork = FALSE)
+    if (!nzchar(root) || !dir.exists(root)) next
+    candidate <- paste0(root, "/", name)
+    if (!file.exists(candidate) || dir.exists(candidate)) next
+    resolved <- normalizePath(candidate, winslash = "/", mustWork = FALSE)
+    prefix <- if (endsWith(root, "/")) root else paste0(root, "/")
+    if (!startsWith(resolved, prefix)) next
+    source <- tryCatch(read_utf8_file(resolved), error = function(e) NULL)
+    if (!is.null(source)) return(source)
   }
-  sources
+  NULL
 }
 
 warn_compiler <- function(text) {
@@ -121,10 +105,16 @@ default_js_engine <- function(
 
 # __stanli_invoke() calls the stanli_compile() export, or stanli_compile_model()
 # when modelOnly is true, looked up on every call, and returns
-# {ok, result, warnings} or {ok: false, error}. It is ES5 so that every
-# engine runs it; the V8/QuickJSR and webR adapters below differ only in how
-# the request and the outcome travel.
-js_compile_core <- "function __stanli_invoke(name, src, includes, file, modelOnly) {
+# {ok, result, warnings}, {ok: false, missingInclude}, or {ok: false, error}.
+# When syncLookup is a function, it is passed straight through so stanc3
+# resolves all #include directives in a single pass. When resolveMissing is
+# true instead (webR or a context without synchronous callbacks), it records
+# the first missing file and returns {ok: false, missingInclude} so the host
+# retries with that file. It is ES5 so that every engine runs it; the
+# V8/QuickJSR and webR adapters below differ only in how the request and the
+# outcome travel.
+js_compile_core <- "function __stanli_invoke(name, src, includes, file, modelOnly,
+                                          resolveMissing, notFound, syncLookup) {
   var fn = modelOnly ? 'stanli_compile_model' : 'stanli_compile';
   var g = globalThis, compile;
   var has = Object.prototype.hasOwnProperty, common;
@@ -135,11 +125,23 @@ js_compile_core <- "function __stanli_invoke(name, src, includes, file, modelOnl
                error: 'JavaScript compiler: no ' + fn + '() export'};
   function fail(message) { return {ok: false, error: fn + ': ' + message}; }
   if (typeof compile !== 'function') return fail('export is not a function');
+  var missing = null;
+  var cache = includes || Object.create(null);
+  var skip = notFound || [];
+  var useSync = typeof syncLookup === 'function';
+  var includeArg = useSync ? syncLookup : resolveMissing ? function (fname) {
+    if (has.call(cache, fname)) return cache[fname];
+    if (skip.indexOf(fname) !== -1) return null;
+    missing = fname;
+    return null;
+  } : cache;
   try {
-    var r = file === null ? compile(name, src, includes)
-                          : compile(name, src, includes, file);
+    var r = file === null ? compile(name, src, includeArg)
+                          : compile(name, src, includeArg, file);
     if (!r || typeof r !== 'object')
       return fail('compiler returned no result object');
+    if (!useSync && resolveMissing && missing !== null)
+      return {ok: false, missingInclude: missing};
     if (r.errors) return fail(String(r.errors));
     if (typeof r.result === 'undefined') return fail('compiler returned no MIR');
     return {ok: true, result: String(r.result),
@@ -155,11 +157,40 @@ js_compile_wrapper <- paste0("globalThis.__stanli_r_compile = (function () {
 ", js_compile_core, "
   return function (request) {
     var q = JSON.parse(request);
+    var syncLookup = null;
+    if (q.sync_lookup === true) {
+      if (typeof globalThis.__stanli_r_lookup === 'function') {
+        syncLookup = globalThis.__stanli_r_lookup;
+      } else if (q.v8_lookup_token !== undefined && q.v8_lookup_token !== null &&
+                 typeof console !== 'undefined' && console.r &&
+                 typeof console.r.call === 'function') {
+        var token = q.v8_lookup_token;
+        syncLookup = function (fname) {
+          var r = console.r.call('stanli:::v8_lookup_include',
+                                 {token: token, name: fname});
+          return r && r.found && r.found[0] ? r.source[0] : null;
+        };
+      }
+    }
     return JSON.stringify(__stanli_invoke(q.name, q.src, q.includes,
                                           q.named ? q.file : null,
-                                          q.model_only === true));
+                                          q.model_only === true,
+                                          q.resolve_missing === true,
+                                          q.not_found || [],
+                                          syncLookup));
   };
 })();")
+
+# V8's console.r.call() resolves names in the global environment, so active
+# per-call lookup closures are parked here under a monotonic integer token
+# (never touching .Random.seed) and removed on exit.
+v8_lookup_include <- function(token, name) {
+  fn <- stanc_js_ctx$v8_lookups[[as.character(token)]]
+  if (!is.function(fn)) return(list(found = FALSE))
+  source <- fn(as.character(name))
+  if (is.null(source)) list(found = FALSE)
+  else list(found = TRUE, source = enc2utf8(source))
+}
 
 # Defines the wrapper in ctx, a context of the given engine, and caches the
 # function that calls it as the session's compiler for that engine.
@@ -167,6 +198,8 @@ js_compiler_init <- function(engine, ctx) {
   if (identical(engine, "V8")) ctx$eval(js_compile_wrapper)
   else ctx$source(code = js_compile_wrapper)
   compile <- function(request) ctx$call("__stanli_r_compile", request)
+  if (!identical(engine, "V8"))
+    attr(compile, "set_lookup") <- function(fn) ctx$assign("__stanli_r_lookup", fn)
   if (is.null(stanc_js_ctx$compilers)) stanc_js_ctx$compilers <- list()
   stanc_js_ctx$compilers[[engine]] <- compile
   compile
@@ -299,23 +332,61 @@ mir_from_js <- function(code, name = "stanli_model", include_paths = character()
   # Compiling a model must leave .Random.seed as it was, which
   # stanli_model(seed = NULL) checks, so both steps restore it.
   compile <- preserve_random_seed(js_compiler(engine))
-  includes <- stan_include_sources(code, include_paths)
-  # An empty list would become a JSON array.
-  if (!length(includes)) includes <- structure(list(), names = character())
-  request <- jsonlite::toJSON(
-    list(src = enc2utf8(code),
-         name = enc2utf8(name), includes = includes, named = !is.null(file),
-         file = if (is.null(file)) "" else enc2utf8(file),
-         model_only = isTRUE(model_only)),
-    auto_unbox = TRUE)
+  includes <- list()
+  not_found <- character()
+  resolve_missing <- length(include_paths) > 0L
+  sync_lookup <- FALSE
+  v8_lookup_token <- NULL
+  if (resolve_missing) {
+    lookup_fn <- function(fname) lookup_include_file(as.character(fname), include_paths)
+    set_lookup <- attr(compile, "set_lookup")
+    if (is.function(set_lookup)) {
+      set_lookup(lookup_fn)
+      on.exit(tryCatch(set_lookup(NULL), error = function(e) NULL), add = TRUE)
+      sync_lookup <- TRUE
+    } else if (identical(engine, "V8")) {
+      if (is.null(stanc_js_ctx$v8_lookups)) stanc_js_ctx$v8_lookups <- list()
+      seq_id <- if (is.null(stanc_js_ctx$v8_lookup_seq)) 1L else
+        stanc_js_ctx$v8_lookup_seq + 1L
+      stanc_js_ctx$v8_lookup_seq <- seq_id
+      v8_lookup_token <- as.character(seq_id)
+      stanc_js_ctx$v8_lookups[[v8_lookup_token]] <- lookup_fn
+      on.exit(stanc_js_ctx$v8_lookups[[v8_lookup_token]] <- NULL, add = TRUE)
+      sync_lookup <- TRUE
+    }
+  }
   drop_compiler <- function() stanc_js_ctx$compilers[[engine]] <- NULL
-  out <- preserve_random_seed(tryCatch(compile(as.character(request)),
-    error = function(e)
-      fail_js_compile(conditionMessage(e), engine, drop_compiler, e)))
-  parsed <- jsonlite::fromJSON(out, simplifyVector = TRUE)
-  if (!isTRUE(parsed$ok)) fail_js_compile(parsed$error, engine, drop_compiler)
-  warn_compiler(parsed$warnings)
-  parsed$result
+  repeat {
+    # An empty list would become a JSON array.
+    inc_arg <- if (length(includes)) includes else
+      structure(list(), names = character())
+    request <- jsonlite::toJSON(
+      list(src = enc2utf8(code),
+           name = enc2utf8(name), includes = inc_arg, named = !is.null(file),
+           file = if (is.null(file)) "" else enc2utf8(file),
+           model_only = isTRUE(model_only),
+           resolve_missing = resolve_missing,
+           sync_lookup = sync_lookup,
+           v8_lookup_token = v8_lookup_token,
+           not_found = I(enc2utf8(not_found))),
+      auto_unbox = TRUE)
+    out <- preserve_random_seed(tryCatch(compile(as.character(request)),
+      error = function(e)
+        fail_js_compile(conditionMessage(e), engine, drop_compiler, e)))
+    parsed <- jsonlite::fromJSON(out, simplifyVector = TRUE)
+    if (resolve_missing && !is.null(parsed$missingInclude) &&
+        !(parsed$missingInclude %in% names(includes)) &&
+        !(parsed$missingInclude %in% not_found)) {
+      fname <- as.character(parsed$missingInclude)
+      source <- lookup_include_file(fname, include_paths)
+      if (is.null(source)) not_found <- c(not_found, fname)
+      else includes[[fname]] <- source
+      next
+    }
+    if (!isTRUE(parsed$ok)) fail_js_compile(parsed$error, engine, drop_compiler)
+    warn_compiler(parsed$warnings)
+    return(parsed$result)
+  }
 }
 
 # The stanli-compile executable beside the runtime, or NULL. It is only
@@ -450,58 +521,85 @@ mir_from_webr <- function(eval_js, code, name = "stanli_model",
   }
   src <- tempfile(fileext = ".stan")
   mirf <- tempfile(fileext = ".mir")
-  on.exit(unlink(c(src, mirf)), add = TRUE)
-  write_utf8_file(src, code)
-  includes <- stan_include_sources(code, include_paths)
-  # Keep the existing file transport for potentially large source mappings too.
   incfiles <- character()
-  on.exit(unlink(incfiles), add = TRUE)
-  include_js <- vapply(names(includes), function(name) {
-    path <- tempfile(fileext = ".stan")
-    incfiles <<- c(incfiles, path)
-    write_utf8_file(path, includes[[name]])
-    sprintf("includes[%s] = Module.FS.readFile(%s, {encoding: 'utf8'});",
-            js_string_literal(name), js_string_literal(path))
-  }, character(1))
+  on.exit(unlink(c(src, mirf, incfiles)), add = TRUE)
+  write_utf8_file(src, code)
+  includes <- list()
+  not_found <- character()
+  resolve_missing <- length(include_paths) > 0L
   drop_compiler <- function() stanc_js_ctx$webr_loaded <- NULL
   # The script leaves __stanli_invoke()'s outcome in globalThis.__stanli_webr
-  # and returns whether compilation failed; the error and each warning are
-  # then read as separate values, since eval_js converts only scalars. The
-  # core travels with every script, so no earlier evaluation is assumed.
-  # After an overflow, or an error that eval_js() raises, the compiler is
-  # loaded again before the next compilation.
-  failed <- tryCatch(eval_js(sprintf("(function () {
-    %s
-    var src = Module.FS.readFile(%s, {encoding: 'utf8'});
-    var includes = Object.create(null);
-    %s
-    var o = __stanli_invoke(%s, src, includes, %s, %s);
-    if (o.ok) {
-      try {
-        Module.FS.writeFile(%s, o.result);
-      } catch (e) {
-        o = {ok: false, error: 'stanli_compile: could not write the MIR: ' +
-                               String(e)};
+  # and returns whether compilation failed; the error, missingInclude, and each
+  # warning are then read as separate values, since eval_js converts only
+  # scalars. The core travels with every script, so no earlier evaluation is
+  # assumed. After an overflow, or an error that eval_js() raises, the compiler
+  # is loaded again before the next compilation.
+  repeat {
+    # Keep the existing file transport for potentially large include sources.
+    include_js <- vapply(names(includes), function(inc_name) {
+      sprintf("includes[%s] = Module.FS.readFile(%s, {encoding: 'utf8'});",
+              js_string_literal(inc_name),
+              js_string_literal(includes[[inc_name]]))
+    }, character(1))
+    not_found_js <- if (length(not_found))
+      paste0("[", paste(vapply(not_found, js_string_literal, character(1)),
+                        collapse = ", "), "]")
+    else "[]"
+    failed <- tryCatch(eval_js(sprintf("(function () {
+      %s
+      var src = Module.FS.readFile(%s, {encoding: 'utf8'});
+      var includes = Object.create(null);
+      %s
+      var o = __stanli_invoke(%s, src, includes, %s, %s, %s, %s);
+      if (o.ok) {
+        try {
+          Module.FS.writeFile(%s, o.result);
+        } catch (e) {
+          o = {ok: false, error: 'stanli_compile: could not write the MIR: ' +
+                                 String(e)};
+        }
       }
+      o.result = null;
+      globalThis.__stanli_webr = o;
+      return !o.ok;
+    })()", js_compile_core, js_string_literal(src),
+      paste(include_js, collapse = "\n"), js_string_literal(name),
+      if (is.null(file)) "null" else js_string_literal(file),
+      if (isTRUE(model_only)) "true" else "false",
+      if (resolve_missing) "true" else "false",
+      not_found_js,
+      js_string_literal(mirf))), error = function(e)
+        fail_js_compile(conditionMessage(e), "webR", drop_compiler, e))
+    # V8 hands every value back as a string, webR as the R scalar.
+    if (isTRUE(as.logical(failed))) {
+      if (resolve_missing) {
+        missing_inc <- eval_js(
+          "globalThis.__stanli_webr.missingInclude || ''")
+        if (is.character(missing_inc) && length(missing_inc) == 1L &&
+            !is.na(missing_inc) && nzchar(missing_inc) &&
+            !(missing_inc %in% names(includes)) &&
+            !(missing_inc %in% not_found)) {
+          source <- lookup_include_file(missing_inc, include_paths)
+          if (is.null(source)) {
+            not_found <- c(not_found, missing_inc)
+          } else {
+            path <- tempfile(fileext = ".stan")
+            incfiles <- c(incfiles, path)
+            write_utf8_file(path, source)
+            includes[[missing_inc]] <- path
+          }
+          next
+        }
+      }
+      fail_js_compile(eval_js("globalThis.__stanli_webr.error"), "webR",
+                      drop_compiler)
     }
-    o.result = null;
-    globalThis.__stanli_webr = o;
-    return !o.ok;
-  })()", js_compile_core, js_string_literal(src),
-    paste(include_js, collapse = "\n"), js_string_literal(name),
-    if (is.null(file)) "null" else js_string_literal(file),
-    if (isTRUE(model_only)) "true" else "false",
-    js_string_literal(mirf))), error = function(e)
-      fail_js_compile(conditionMessage(e), "webR", drop_compiler, e))
-  # V8 hands every value back as a string, webR as the R scalar.
-  if (isTRUE(as.logical(failed)))
-    fail_js_compile(eval_js("globalThis.__stanli_webr.error"), "webR",
-                    drop_compiler)
-  n <- as.integer(eval_js("globalThis.__stanli_webr.warnings.length"))
-  warn_compiler(vapply(seq_len(n) - 1L, function(i)
-    eval_js(sprintf("globalThis.__stanli_webr.warnings[%d]", i)),
-    character(1)))
-  read_compiler_output(mirf)
+    n <- as.integer(eval_js("globalThis.__stanli_webr.warnings.length"))
+    warn_compiler(vapply(seq_len(n) - 1L, function(i)
+      eval_js(sprintf("globalThis.__stanli_webr.warnings[%d]", i)),
+      character(1)))
+    return(read_compiler_output(mirf))
+  }
 }
 
 stanc_mir <- function(code, include_paths = character(),

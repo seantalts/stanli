@@ -24,15 +24,45 @@ import re
 import statistics
 import sys
 
-IDENT = r"[A-Za-z_]\w*"
-VECTOR_TYPES = {"vector", "row_vector", "simplex", "unit_vector",
-                "sum_to_zero_vector", "ordered", "positive_ordered",
-                "complex_vector", "complex_row_vector"}
-MATRIX_TYPES = {"matrix", "complex_matrix", "sum_to_zero_matrix",
-                "column_stochastic_matrix", "row_stochastic_matrix"}
-SQUARE_TYPES = {"cov_matrix", "corr_matrix", "cholesky_factor_corr"}
-BASETYPES = ({"int", "real", "complex", "cholesky_factor_cov"}
-             | VECTOR_TYPES | MATRIX_TYPES | SQUARE_TYPES)
+try:
+    from stan_source import (
+        BASETYPES,
+        IDENT,
+        MATRIX_TYPES,
+        SQUARE_TYPES,
+        VECTOR_TYPES,
+        Decl,
+        blocks,
+        find_closing as _close,
+        parse_data_block,
+        parse_decl,
+        parse_dims_elsewhere,
+        split_angle as _angle,
+        split_brackets as _brackets,
+        split_top as _split,
+        strip_comments,
+        type_axes as _type_axes,
+    )
+except ImportError:
+    from .stan_source import (
+        BASETYPES,
+        IDENT,
+        MATRIX_TYPES,
+        SQUARE_TYPES,
+        VECTOR_TYPES,
+        Decl,
+        blocks,
+        find_closing as _close,
+        parse_data_block,
+        parse_decl,
+        parse_dims_elsewhere,
+        split_angle as _angle,
+        split_brackets as _brackets,
+        split_top as _split,
+        strip_comments,
+        type_axes as _type_axes,
+    )
+
 # Tiling these along their own dimensions breaks the constraint.
 CONSTRAINED = {"simplex", "unit_vector", "sum_to_zero_vector", "ordered",
                "positive_ordered", "sum_to_zero_matrix",
@@ -43,35 +73,12 @@ MODES = ("tile", "resample")
 NOISE = 0.01
 REAL_TYPES = {"real", "vector", "row_vector", "matrix"}
 KIND_ORDER = {"groups": 0, "rows": 1, "columns": 2}
-BLOCK_RE = re.compile(r"\b(functions|transformed\s+data|data|transformed\s+"
-                      r"parameters|parameters|model|generated\s+quantities)"
-                      r"\s*\{")
-OPEN, CLOSE = "([{", ")]}"
 
 
 class Refused(Exception):
     @property
     def reason(self):
         return self.args[0]
-
-
-@dataclass
-class Decl:
-    name: str
-    basetype: str
-    array_dims: list = field(default_factory=list)
-    type_dims: list = field(default_factory=list)
-    lower: str | None = None
-    upper: str | None = None
-    offset: str | None = None
-    multiplier: str | None = None
-    axes: list = field(default_factory=list)
-    unsupported: str | None = None
-    text: str = ""
-
-    def bounds(self):
-        return [b for b in (self.lower, self.upper, self.offset,
-                            self.multiplier) if b is not None]
 
 
 @dataclass
@@ -83,148 +90,6 @@ class SizeVar:
     upper: int | None
     inferred: bool = False
     refused: str | None = None
-
-
-def strip_comments(text):
-    out, i = [], 0
-    while i < len(text):
-        if text.startswith("//", i):
-            i = text.find("\n", i)
-            i = len(text) if i < 0 else i
-        elif text.startswith("/*", i):
-            end = text.find("*/", i + 2)
-            i = len(text) if end < 0 else end + 2
-            out.append(" ")
-        elif text[i] == '"':
-            end = text.find('"', i + 1)
-            end = len(text) - 1 if end < 0 else end
-            out.append(text[i:end + 1])
-            i = end + 1
-        else:
-            out.append(text[i])
-            i += 1
-    return "".join(out)
-
-
-def _close(text, i):
-    """Index just past the bracket that closes the one at text[i]."""
-    depth = 0
-    for j in range(i, len(text)):
-        if text[j] in OPEN:
-            depth += 1
-        elif text[j] in CLOSE:
-            depth -= 1
-            if depth == 0:
-                return j + 1
-    raise ValueError(f"unbalanced bracket in {text[i:i + 40]!r}")
-
-
-def _split(text, sep=","):
-    parts, depth, start = [], 0, 0
-    for j, c in enumerate(text):
-        if c in OPEN:
-            depth += 1
-        elif c in CLOSE:
-            depth -= 1
-        elif c == sep and depth == 0:
-            parts.append(text[start:j])
-            start = j + 1
-    parts.append(text[start:])
-    return [" ".join(p.split()) for p in parts if p.strip()]
-
-
-def blocks(stan_text):
-    text, out, pos = strip_comments(stan_text), {}, 0
-    while m := BLOCK_RE.search(text, pos):
-        end = _close(text, m.end() - 1)
-        out[" ".join(m.group(1).split())] = text[m.end():end - 1]
-        pos = end
-    return out
-
-
-def _angle(s):
-    """Split '<...>rest' at the '>' that closes the constraint list."""
-    depth = 0
-    for j in range(1, len(s)):
-        if s[j] in OPEN:
-            depth += 1
-        elif s[j] in CLOSE:
-            depth -= 1
-        elif s[j] == ">" and depth == 0:
-            return s[1:j], s[j + 1:].lstrip()
-    raise ValueError(f"unclosed constraint in {s!r}")
-
-
-def _brackets(s):
-    end = _close(s, 0)
-    return _split(s[1:end - 1]), s[end:].lstrip()
-
-
-def _type_axes(basetype, dims):
-    if basetype in SQUARE_TYPES or (basetype == "cholesky_factor_cov"
-                                    and len(dims) == 1):
-        return [dims[0], dims[0]]
-    return list(dims) + (["2"] if basetype.startswith("complex") else [])
-
-
-def parse_decl(stmt):
-    s = " ".join(stmt.split())
-    if not s:
-        return None
-    array_dims = []
-    if re.match(r"array\s*\[", s):
-        array_dims, s = _brackets(s[s.index("["):])
-    m = re.match(IDENT, s)
-    if not m:
-        raise ValueError(f"cannot parse declaration {stmt.strip()!r}")
-    basetype, s = m.group(), s[m.end():].lstrip()
-    if basetype not in BASETYPES:
-        name = re.findall(IDENT, s.split("=")[0]) or [basetype]
-        return Decl(name[-1], basetype, array_dims, unsupported=(
-            f"{basetype} types are not supported"), text=stmt)
-    d = Decl("", basetype, array_dims, text=stmt)
-    if s.startswith("<"):
-        inner, s = _angle(s)
-        for part in _split(inner):
-            key, _, value = part.partition("=")
-            setattr(d, key.strip(), " ".join(value.split()))
-    if s.startswith("["):
-        d.type_dims, s = _brackets(s)
-    m = re.match(IDENT, s)
-    if not m:
-        raise ValueError(f"cannot parse declaration {stmt.strip()!r}")
-    d.name, s = m.group(), s[m.end():].lstrip()
-    if s.startswith("["):
-        d.array_dims, s = _brackets(s)
-    d.axes = d.array_dims + _type_axes(basetype, d.type_dims)
-    return d
-
-
-def parse_data_block(stan_text):
-    body = blocks(stan_text).get("data", "")
-    return [d for d in map(parse_decl, _split(body, ";")) if d]
-
-
-def parse_dims_elsewhere(stan_text):
-    """Dimension expressions declared outside the data block, best effort."""
-    dims = []
-    for name, body in blocks(stan_text).items():
-        if name in ("data", "functions"):
-            continue
-        for m in re.finditer(r"\barray\s*(?=\[)", body):
-            dims += _brackets(body[m.end():])[0]
-        types = "|".join(sorted(BASETYPES - {"int", "real", "complex"}))
-        for m in re.finditer(rf"\b(?:{types}|int|real|complex)\b", body):
-            s = body[m.end():].lstrip()
-            if s.startswith("<"):
-                s = _angle(s)[1]
-            if s.startswith("["):
-                found, s = _brackets(s)
-                dims += found
-            m2 = re.match(rf"({IDENT})\s*(?=\[)", s)
-            if m2 and m2.group(1) not in BASETYPES:
-                dims += _brackets(s[m2.end():])[0]
-    return dims
 
 
 def _idents(expr):

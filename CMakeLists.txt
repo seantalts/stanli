@@ -2472,6 +2472,9 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME test_scale_data
            COMMAND ${Python3_EXECUTABLE} tests/test_scale_data.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME test_stan_source
+           COMMAND ${Python3_EXECUTABLE} tests/test_stan_source.py
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   # It picks the passes, so it needs the compiler executable.
   set(_stanli_compile
       "${CMAKE_CURRENT_SOURCE_DIR}/deps/stanc3/stanli-compile${CMAKE_EXECUTABLE_SUFFIX}")

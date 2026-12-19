@@ -53,20 +53,8 @@ suppressPackageStartupMessages(library(OncoBayes2))
 stopifnot(packageDescription("OncoBayes2")$Version == "0.10-0")
 
 stan_dir <- system.file("stan", package = "OncoBayes2")
-sha_tool <- if (nzchar(Sys.which("shasum"))) "shasum" else "sha256sum"
-read_checked <- function(rel) {
-  path <- file.path(stan_dir, rel)
-  if (!file.exists(path)) stop("installed OncoBayes2 has no inst/stan/", rel)
-  sha_args <- if (sha_tool == "shasum") c("-a", "256", path) else path
-  actual <- strsplit(system2(sha_tool, sha_args, stdout = TRUE), " ")[[1]][1]
-  if (actual != SHA256[[rel]]) {
-    stop("installed OncoBayes2's ", rel, " does not match 0.10-0\n",
-         "  expected sha256 ", SHA256[[rel]], "\n  actual   sha256 ", actual)
-  }
-  readLines(path, warn = FALSE)
-}
+read_checked <- make_checked_reader(stan_dir, SHA256, "installed OncoBayes2 0.10-0")
 model <- read_checked("blrm_exnex.stan")
-utils <- read_checked("include/utils.stan")
 copyright <- read_checked("include/copyright_novartis.stan")
 license <- read_checked("include/license.stan")
 
@@ -74,8 +62,9 @@ inc <- grep("^#include", model)
 if (length(inc) != 1 || trimws(model[inc]) != "#include /include/utils.stan") {
   stop("expected exactly one #include of /include/utils.stan in blrm_exnex.stan")
 }
-code_lines <- c(copyright, license, model[seq_len(inc - 1)], utils,
-                model[-seq_len(inc)])
+code_lines <- c(copyright, license,
+                inline_stan_includes(read_checked, "blrm_exnex.stan",
+                                     recursive = FALSE))
 code <- paste(code_lines, collapse = "\n")
 
 options(OncoBayes2.MC.warmup = 10, OncoBayes2.MC.iter = 20,

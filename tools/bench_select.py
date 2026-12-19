@@ -143,11 +143,11 @@ def resolve_compiler(embed_dir):
     embed_dir = pathlib.Path(embed_dir)
     cli = embed_dir / "stanli-compile"
     if cli.exists():
-        return cli, []
+        return cli, ["--model-only"]
     probe = embed_dir / "stanli-vectorize-probe"
     if probe.exists():
         return probe, ["--vectorize-loops", "on"]
-    return cli, []
+    return cli, ["--model-only"]
 
 
 def arm_tools(build):

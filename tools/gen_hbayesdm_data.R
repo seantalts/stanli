@@ -47,18 +47,13 @@ MODELS <- list(
   dd_hyperbolic = list(
     sha = "efa6626ea5b026b234055e10a2a135e219806660287fff5523c0b35b4b41ca72", data = "dd_exampleData.txt", func = "dd_preprocess_func"))
 
-sha_tool <- if (nzchar(Sys.which("shasum"))) "shasum" else "sha256sum"
-sha256 <- function(path) {
-  a <- if (sha_tool == "shasum") c("-a", "256", path) else path
-  strsplit(system2(sha_tool, a, stdout = TRUE), " ")[[1]][1]
-}
-
 source(file.path(PKG, "R", "preprocess_funcs.R"))
 
 for (name in names(MODELS)) {
   m <- MODELS[[name]]
   src <- file.path(PKG, "inst", "stan_files", paste0(name, ".stan"))
-  if (sha256(src) != m$sha)
+  actual_sha <- sha256_file(src)
+  if (actual_sha != m$sha)
     stop(name, ".stan does not match the recorded hash")
   stan <- file.path(OUT, paste0("hbayesdm_", name, ".stan"))
   file.copy(src, stan, overwrite = TRUE)
@@ -72,5 +67,5 @@ for (name in names(MODELS)) {
   data_list <- do.call(get(m$func), c(list(raw_data, general_info), m$extra))
   write_json(data_list, paste(readLines(stan), collapse = "\n"),
              file.path(OUT, paste0("hbayesdm_", name, ".json")))
-  cat(name, sha256(src), "\n")
+  cat(name, actual_sha, "\n")
 }
