@@ -10135,7 +10135,7 @@ void test_vm_frame_and_chunk_edges() {
                  return std::vector<ValueId>{};
                });
     const OpId fi = cm.region(cm.functions[fn].body).ops.back();
-    cm.set_op_law(fi, cm.op(fi).law | kForChunkReduce);
+    cm.set_op_law(fi, cm.op(fi).law | kForBlock | kForChunkReduce);
     layout_values(cm);
     AdResult cad;
     cad.fwd_fn = fn;
@@ -10214,7 +10214,8 @@ void test_vm_frame_and_chunk_edges() {
                  });
       if (chunk)
         for (OpId oi : m.region(m.functions[fn_idx].body).ops)
-          if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForChunkReduce);
+          if (m.op(oi).kind == OpKind::For)
+            m.or_op_law(oi, kForBlock | kForChunkReduce);
       Function& fn = m.functions[fn_idx];
       fn.val_to_adj_cell.assign(m.types.size(), kNone);
       fn.val_to_adj_cell[s.v] = 0;
