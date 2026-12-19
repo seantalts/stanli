@@ -17,11 +17,35 @@ using stan::math::ChainableStack;
 
 }  // namespace
 
+// The autodiff stack that an entry lends to a thread without one, for the
+// span of that thread's leases. The thread may still be using it after it
+// has given the entry back, and after the entry's pool is gone, so the
+// stack is counted: the entry holds one reference and the thread that has
+// it installed holds another. Whichever lets go last frees it. `lent` is
+// set while a thread has it installed, so that no second thread installs
+// the same stack.
+struct ExecutorPool::Stack {
+  LentStack lent_stack;
+  std::atomic<int> refs{1};
+  std::atomic<bool> lent{false};
+
+  void unref() {
+    if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
+  }
+};
+
 struct ExecutorPool::Entry {
   alignas(128) std::atomic<bool> busy{true};
   std::unique_ptr<Executor> ex;
-  // The stack a thread without one installs for the span of its leases.
-  std::unique_ptr<LentStack> tape;
+  // One reference, or null until a stackless thread first leases this entry.
+  Stack* stack = nullptr;
+
+  Entry() = default;
+  Entry(const Entry&) = delete;
+  Entry& operator=(const Entry&) = delete;
+  ~Entry() {
+    if (stack) stack->unref();
+  }
 };
 
 struct ExecutorPool::Slot {
@@ -33,10 +57,12 @@ struct ExecutorPool::Slot {
 struct ExecutorPool::Tls {
   Slot slots[kSlots];
   size_t next;
-  // The entry whose tape is installed on this thread. It stays busy until
-  // the last lease sharing the tape ends, so no other thread can touch it.
-  Entry* tape_owner;
-  size_t tape_leases;
+  // The stack installed on this thread, with this thread's reference, and
+  // the number of leases sharing it. Only the stack is shared between those
+  // leases: each gives its own entry back when it ends, so an entry's pool
+  // can be destroyed while another pool's lease still uses the stack.
+  Stack* stack;
+  size_t stack_leases;
 };
 
 ExecutorPool::Tls& ExecutorPool::tls() {
@@ -122,14 +148,31 @@ ExecutorPool::Lease ExecutorPool::acquire() {
   if (slot) slot->held = true;
 
   bool counted = false;
-  if (t.tape_owner) {
-    ++t.tape_leases;
+  if (t.stack) {
+    ++t.stack_leases;
     counted = true;
   } else if (ChainableStack::instance_ == nullptr) {
-    if (!e->tape) e->tape = std::make_unique<LentStack>();
-    ChainableStack::instance_ = &e->tape->storage;
-    t.tape_owner = e;
-    t.tape_leases = 1;
+    Stack* s = e->stack;
+    // A stack still lent is installed on a thread that gave this entry back
+    // before its last lease ended. Leave it to that thread and start a new
+    // one here.
+    if (s == nullptr || s->lent.exchange(true, std::memory_order_acquire)) {
+      e->stack = nullptr;
+      if (s) s->unref();
+      try {
+        s = new Stack;
+      } catch (...) {
+        if (slot) slot->held = false;
+        e->busy.store(false, std::memory_order_release);
+        throw;
+      }
+      s->lent.store(true, std::memory_order_relaxed);
+      e->stack = s;
+    }
+    s->refs.fetch_add(1, std::memory_order_relaxed);
+    ChainableStack::instance_ = &s->lent_stack.storage;
+    t.stack = s;
+    t.stack_leases = 1;
     counted = true;
   }
   return Lease(e->ex.get(), e, slot, counted);
@@ -145,16 +188,17 @@ ExecutorPool::Lease::~Lease() {
   if (!entry_) return;
   Tls& t = tls();
   if (slot_) slot_->held = false;
-  Entry* owner = nullptr;
-  if (counted_ && --t.tape_leases == 0) {
-    owner = t.tape_owner;
-    t.tape_owner = nullptr;
+  if (counted_ && --t.stack_leases == 0) {
+    Stack* s = t.stack;
+    t.stack = nullptr;
     ChainableStack::instance_ = nullptr;
-    owner->tape->recover();
-    owner->busy.store(false, std::memory_order_release);
+    s->lent_stack.recover();
+    // Before the entry goes back, so that the next lease of this entry
+    // finds its stack free.
+    s->lent.store(false, std::memory_order_release);
+    s->unref();
   }
-  if (entry_ != owner && !(counted_ && entry_ == t.tape_owner))
-    entry_->busy.store(false, std::memory_order_release);
+  entry_->busy.store(false, std::memory_order_release);
 }
 
 }  // namespace stanli

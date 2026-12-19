@@ -45,6 +45,7 @@ extern SEXP stanli_r_optimize(SEXP, SEXP, SEXP);
 extern SEXP stanli_r_model_alive(SEXP);
 extern SEXP stanli_r_write_array(SEXP, SEXP);
 extern SEXP stanli_r_log_prob(SEXP, SEXP);
+extern SEXP stanli_r_log_prob_batch(SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_fixed_param(SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_walnuts(SEXP, SEXP, SEXP);
 extern SEXP stanli_r_laplace(SEXP, SEXP, SEXP);
@@ -101,6 +102,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"stanli_r_model_alive", (DL_FUNC)&stanli_r_model_alive, 1},
     {"stanli_r_write_array", (DL_FUNC)&stanli_r_write_array, 2},
     {"stanli_r_log_prob", (DL_FUNC)&stanli_r_log_prob, 2},
+    {"stanli_r_log_prob_batch", (DL_FUNC)&stanli_r_log_prob_batch, 4},
     {"stanli_r_fixed_param", (DL_FUNC)&stanli_r_fixed_param, 4},
     {"stanli_r_walnuts", (DL_FUNC)&stanli_r_walnuts, 3},
     {"stanli_r_laplace", (DL_FUNC)&stanli_r_laplace, 3},

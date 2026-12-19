@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,6 +24,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <new>
 #include <random>
 #include <sstream>
 #include <string>
@@ -31,6 +33,56 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+// operator new counts the requests whose size is g_watch_size_a or
+// g_watch_size_b, on every thread, and throws std::bad_alloc for the one
+// whose 1-based number is g_fail_at (0 never throws). The replacement routes
+// every form through malloc and free so that allocations inside the runtime
+// library are seen too. Tests use it to make copying one message fail.
+static std::atomic<std::size_t> g_watch_size_a{0};
+static std::atomic<std::size_t> g_watch_size_b{0};
+static std::atomic<int64_t> g_watched_allocs{0};
+static std::atomic<int64_t> g_fail_at{0};
+
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+#define STANLI_TEST_SANITIZER_ACTIVE 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+#define STANLI_TEST_SANITIZER_ACTIVE 1
+#endif
+#endif
+
+#if !defined(STANLI_TEST_SANITIZER_ACTIVE)
+static void* test_alloc(std::size_t n) {
+  if (n != 0 && (n == g_watch_size_a.load(std::memory_order_relaxed) ||
+                 n == g_watch_size_b.load(std::memory_order_relaxed))) {
+    const int64_t k = ++g_watched_allocs;
+    if (k == g_fail_at.load(std::memory_order_relaxed)) throw std::bad_alloc();
+  }
+  if (void* p = std::malloc(n == 0 ? 1 : n)) return p;
+  throw std::bad_alloc();
+}
+void* operator new(std::size_t n) { return test_alloc(n); }
+void* operator new[](std::size_t n) { return test_alloc(n); }
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
+  try {
+    return test_alloc(n);
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+}
+void* operator new[](std::size_t n, const std::nothrow_t& tag) noexcept {
+  return operator new(n, tag);
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept {
+  std::free(p);
+}
+#endif
 
 namespace {
 
@@ -6023,6 +6075,341 @@ void test_grad_messages() {
   }
 }
 
+// stanli_log_prob_batch gives each point the bits of stanli_grad_err
+// without a gradient, the same status, and the lowest-numbered failure's
+// message, whatever the number of threads.
+void test_log_prob_batch() {
+  stanli_model* m = from_stan(
+      "parameters { real<lower=0> s; real x; }\n"
+      "model {\n"
+      "  array[2] real a = {1.0, 2.0};\n"
+      "  int i = 1;\n"
+      "  if (x < -1) i = 3;\n"
+      "  if (x > 1) reject(\"x is too big: \", x);\n"
+      "  target += a[i];\n"
+      "  x ~ normal(0, 1);\n"
+      "  s ~ exponential(1);\n"
+      "}\n");
+  if (m == nullptr) return;
+  const int64_t n = stanli_n_unconstrained(m);
+  const int64_t kDraws = 64;
+  // x in (-1, 1) except point 9, which rejects, and point 17, which reads
+  // out of range.
+  std::vector<double> q((size_t)(kDraws * n));
+  for (int64_t d = 0; d < kDraws; ++d) {
+    q[(size_t)(d * n)] = -1.5 + 0.05 * (double)d;
+    q[(size_t)(d * n + 1)] = -0.9 + 0.025 * (double)d;
+  }
+  q[(size_t)(9 * n + 1)] = 1.5;
+  q[(size_t)(17 * n + 1)] = -1.5;
+  std::vector<double> want_lp((size_t)kDraws);
+  std::vector<int> want_status((size_t)kDraws);
+  char err[512];
+  for (int64_t d = 0; d < kDraws; ++d)
+    want_status[(size_t)d] = stanli_grad_err(
+        m, &q[(size_t)(d * n)], &want_lp[(size_t)d], nullptr, err, sizeof err);
+  expect_true("the batch test has a rejected and a failed point",
+              want_status[9] == STANLI_EVAL_REJECTED &&
+                  want_status[17] == STANLI_EVAL_FAILED);
+
+  for (int threads : {-3, 0, 1, 2, 4, 7, 64, 1000}) {
+    for (int rep = 0; rep < (threads > 1 ? 10 : 1); ++rep) {
+      std::vector<double> lp((size_t)kDraws, 12345.0);
+      std::vector<int> status((size_t)kDraws, -7);
+      std::snprintf(err, sizeof err, "untouched");
+      const int rc =
+          stanli_log_prob_batch(m, q.data(), kDraws, 1, threads, lp.data(),
+                                status.data(), err, sizeof err);
+      const std::string label =
+          "log_prob_batch on " + std::to_string(threads) + " threads";
+      expect_true(
+          label + " returns the lowest failure: " + err,
+          rc == STANLI_EVAL_REJECTED &&
+              std::string(err).find("x is too big: 1.5") != std::string::npos);
+      expect_true(label + " matches grad_err bit for bit",
+                  std::memcmp(lp.data(), want_lp.data(),
+                              sizeof(double) * (size_t)kDraws) == 0);
+      expect_true(label + " gives each point its status",
+                  status == want_status);
+    }
+  }
+
+  // The lowest-numbered failure wins even when a later one is a different
+  // kind, and a null status array is allowed.
+  {
+    std::vector<double> q2(q.begin() + 10 * n, q.end());
+    std::vector<double> lp((size_t)(kDraws - 10));
+    const int rc = stanli_log_prob_batch(m, q2.data(), kDraws - 10, 1, 4,
+                                         lp.data(), nullptr, err, sizeof err);
+    expect_true(std::string("log_prob_batch reports point 7's failure: ") + err,
+                rc == STANLI_EVAL_FAILED &&
+                    std::string(err).find("index") != std::string::npos &&
+                    lp[7] == -std::numeric_limits<double>::infinity() &&
+                    lp[0] == want_lp[10]);
+  }
+
+  // Every point inside the support: OK, and err is left alone.
+  {
+    std::vector<double> lp(8);
+    std::vector<int> status(8, -7);
+    std::snprintf(err, sizeof err, "untouched");
+    const int rc = stanli_log_prob_batch(m, q.data(), 8, 1, 4, lp.data(),
+                                         status.data(), err, sizeof err);
+    expect_true(
+        "log_prob_batch succeeds inside the support",
+        rc == STANLI_EVAL_OK && std::string(err) == "untouched" &&
+            std::memcmp(lp.data(), want_lp.data(), 8 * sizeof(double)) == 0 &&
+            std::vector<int>(8, STANLI_EVAL_OK) == status);
+  }
+
+  // One point is stanli_grad_err itself.
+  {
+    double lp = 0;
+    int status = -7;
+    const int rc = stanli_log_prob_batch(m, &q[(size_t)(3 * n)], 1, 1, 4, &lp,
+                                         &status, err, sizeof err);
+    expect_true("log_prob_batch of one point",
+                rc == STANLI_EVAL_OK && status == STANLI_EVAL_OK &&
+                    std::memcmp(&lp, &want_lp[3], sizeof lp) == 0);
+  }
+
+  // Without the Jacobian the density drops log|ds/du| = u for s = exp(u).
+  // The second call reuses the program that the first one compiled.
+  for (int threads : {1, 4}) {
+    std::vector<double> lp((size_t)kDraws);
+    std::vector<int> status((size_t)kDraws);
+    stanli_log_prob_batch(m, q.data(), kDraws, 0, threads, lp.data(),
+                          status.data(), err, sizeof err);
+    expect_true("log_prob_batch without the Jacobian keeps the statuses",
+                status == want_status);
+    for (int64_t d = 0; d < kDraws; ++d)
+      if (want_status[(size_t)d] == STANLI_EVAL_OK)
+        expect_near(
+            "log_prob_batch without the Jacobian at point " + std::to_string(d),
+            lp[(size_t)d] + q[(size_t)(d * n)], want_lp[(size_t)d]);
+  }
+
+  // No points: OK, and nothing is read or written.
+  std::snprintf(err, sizeof err, "untouched");
+  expect_true("log_prob_batch of no points",
+              stanli_log_prob_batch(m, nullptr, 0, 1, 4, nullptr, nullptr, err,
+                                    sizeof err) == STANLI_EVAL_OK &&
+                  std::string(err) == "untouched");
+
+  // Arguments it cannot use fail before writing anything.
+  {
+    double lp[2] = {7.0, 7.0};
+    int status[2] = {-7, -7};
+    const auto untouched = [&] {
+      return lp[0] == 7.0 && lp[1] == 7.0 && status[0] == -7 && status[1] == -7;
+    };
+    err[0] = '\0';
+    expect_true("log_prob_batch refuses a null model",
+                stanli_log_prob_batch(nullptr, q.data(), 2, 1, 1, lp, status,
+                                      err, sizeof err) == STANLI_EVAL_FAILED &&
+                    std::string(err).find("null model") != std::string::npos &&
+                    untouched());
+    err[0] = '\0';
+    expect_true("log_prob_batch refuses a negative count",
+                stanli_log_prob_batch(m, q.data(), -1, 1, 1, lp, status, err,
+                                      sizeof err) == STANLI_EVAL_FAILED &&
+                    std::string(err).find("negative") != std::string::npos &&
+                    untouched());
+    err[0] = '\0';
+    expect_true("log_prob_batch refuses a null lp",
+                stanli_log_prob_batch(m, q.data(), 2, 1, 1, nullptr, status,
+                                      err, sizeof err) == STANLI_EVAL_FAILED &&
+                    std::string(err).find("null lp") != std::string::npos &&
+                    untouched());
+    err[0] = '\0';
+    expect_true(
+        "log_prob_batch refuses null points",
+        stanli_log_prob_batch(m, nullptr, 2, 1, 1, lp, status, err,
+                              sizeof err) == STANLI_EVAL_FAILED &&
+            std::string(err).find("null parameter") != std::string::npos &&
+            untouched());
+  }
+
+  // Counts whose buffers could not exist fail before any buffer is touched.
+  // lp and status hold two elements, so a write past them is a bug that
+  // ASan reports. The second count fits by itself but n_draws * n does not.
+  {
+    double lp[2] = {7.0, 7.0};
+    int status[2] = {-7, -7};
+    const int64_t too_many_points =
+        (int64_t)(std::min<uint64_t>(SIZE_MAX, PTRDIFF_MAX) / sizeof(double) /
+                  (uint64_t)n) +
+        1;
+    for (int64_t count : {INT64_MAX, too_many_points}) {
+      err[0] = '\0';
+      expect_true(
+          "log_prob_batch refuses n_draws = " + std::to_string(count),
+          stanli_log_prob_batch(m, q.data(), count, 1, 4, lp, status, err,
+                                sizeof err) == STANLI_EVAL_FAILED &&
+              std::string(err).find("too large") != std::string::npos &&
+              lp[0] == 7.0 && lp[1] == 7.0 && status[0] == -7 &&
+              status[1] == -7);
+    }
+  }
+
+  // When copying a point's error message runs out of memory, that point
+  // still gets -inf and a failing status, and the call does not report OK.
+  // Point 9 rejects with a long message, and allocations of the sizes that
+  // libc++ and libstdc++ request to copy it fail.
+  if (stanli_has_embedded_stanc()) {
+    const std::string tail(300, 'z');
+    const std::string code =
+        "parameters { real x; }\n"
+        "model {\n"
+        "  if (x > 1) reject(\"" +
+        tail +
+        "\");\n"
+        "  x ~ normal(0, 1);\n"
+        "}\n";
+    stanli_model* long_reject = from_stan(code.c_str());
+    if (long_reject != nullptr) {
+      std::vector<double> pts(16);
+      for (size_t d = 0; d < pts.size(); ++d) pts[d] = -0.5 + 0.05 * (double)d;
+      pts[9] = 1.5;
+      std::string want_err;
+      {
+        double one_lp = 0;
+        char one_err[1024];
+        stanli_grad_err(long_reject, &pts[9], &one_lp, nullptr, one_err,
+                        sizeof one_err);
+        want_err = one_err;
+      }
+      // Count the requests of the message's size that one batch makes; the
+      // last of them is the copy into the batch's failure record.
+      // libstdc++ asks for length + 1 bytes; libc++ rounds that up to a
+      // multiple of 16.
+      const auto run = [&](int threads, int64_t fail_at,
+                           std::vector<double>& lp, std::vector<int>& status) {
+        g_watched_allocs = 0;
+        g_fail_at = fail_at;
+        g_watch_size_a = want_err.size() + 1;
+        g_watch_size_b = (want_err.size() + 1 + 15) / 16 * 16;
+        const int rc = stanli_log_prob_batch(
+            long_reject, pts.data(), (int64_t)pts.size(), 1, threads, lp.data(),
+            status.data(), err, sizeof err);
+        g_watch_size_a = 0;
+        g_watch_size_b = 0;
+        g_fail_at = 0;
+        return rc;
+      };
+      // Other threads (a background compile, say) can make requests of the
+      // same size, so the count varies a little between calls. Fail each
+      // request in turn: whichever one fails, every point is written and
+      // point 9 fails, and failing the copy gives the fixed message.
+      for (int threads : {1, 4}) {
+        std::vector<double> lp(pts.size());
+        std::vector<int> status(pts.size());
+        run(threads, 0, lp, status);
+        run(threads, 0, lp, status);
+        const int64_t requests = g_watched_allocs.load();
+        const std::string label = "log_prob_batch on " +
+                                  std::to_string(threads) +
+                                  " threads when a message cannot be copied";
+        bool all_written = true;
+        bool saw_fixed = false;
+        for (int64_t k = 1; k <= requests + 2; ++k) {
+          std::fill(lp.begin(), lp.end(), 12345.0);
+          std::fill(status.begin(), status.end(), -7);
+          std::snprintf(err, sizeof err, "untouched");
+          const int rc = run(threads, k, lp, status);
+          bool written = rc != STANLI_EVAL_OK && status[9] != STANLI_EVAL_OK &&
+                         lp[9] == -std::numeric_limits<double>::infinity() &&
+                         std::string(err) != "untouched" && err[0] != '\0';
+          for (size_t d = 0; d < pts.size(); ++d)
+            written = written && status[d] != -7 && lp[d] != 12345.0 &&
+                      (status[d] == STANLI_EVAL_OK) == std::isfinite(lp[d]);
+          if (!written)
+            std::printf(
+                "  failing request %lld of %lld left a point "
+                "unwritten or OK: %s\n",
+                (long long)k, (long long)requests, err);
+          all_written = all_written && written;
+          saw_fixed = saw_fixed || std::string(err).find("could not record") !=
+                                       std::string::npos;
+        }
+        expect_true(label + " writes every point", all_written);
+        // The replacement operator new reaches the library only when both
+        // share one C++ runtime: not on Windows, nor on Linux, where the
+        // library links libstdc++ statically.
+        if (requests > 0)
+          expect_true(label + " reports the fixed message", saw_fixed);
+      }
+      stanli_model_free(long_reject);
+    }
+  }
+  stanli_model_free(m);
+
+  // A model without parameters needs no points.
+  if (stanli_model* empty = from_stan("model { }\n")) {
+    double lp[3] = {7, 7, 7};
+    expect_true("log_prob_batch of a model without parameters",
+                stanli_log_prob_batch(empty, nullptr, 3, 1, 2, lp, nullptr, err,
+                                      sizeof err) == STANLI_EVAL_OK &&
+                    lp[0] == 0 && lp[1] == 0 && lp[2] == 0);
+    stanli_model_free(empty);
+  }
+
+  // A model whose reduce_sum runs on a team: every copy gets a team of its
+  // own, and the answers still match one thread's.
+  if (stanli_has_embedded_stanc()) {
+    const char* code = R"(
+      functions {
+        real psum(array[] real y, int start, int end, real mu, real sigma) {
+          return normal_lpdf(y | mu, sigma);
+        }
+      }
+      data { int<lower=1> N; array[N] real y; }
+      parameters { real mu; real<lower=0> sigma; }
+      model {
+        mu ~ std_normal();
+        sigma ~ exponential(1);
+        target += reduce_sum(psum, y, 1000, mu, sigma);
+      }
+    )";
+    // Long enough that the reduce_sum runs on a team rather than falling
+    // back to one thread.
+    std::string data = "{\"N\":100000,\"y\":[";
+    for (int i = 0; i < 100000; ++i)
+      data += (i ? "," : "") + std::to_string(0.1 * (i % 9) - 0.3);
+    data += "]}";
+    stanli_model_opts mopts;
+    stanli_model_opts_init(&mopts);
+    mopts.threads_per_chain = stanli_thread_safe() ? 2 : 1;
+    char build_err[8192]{};
+    stanli_model* rs = stanli_model_new_from_stan_with_opts(
+        code, data.c_str(), &mopts, build_err, sizeof build_err);
+    expect_true(std::string("reduce_sum batch model builds: ") + build_err,
+                rs != nullptr);
+    if (rs != nullptr) {
+      expect_true(
+          "the batch reduce_sum model runs on a team",
+          stanli_reduce_sum_count(rs) == (stanli_thread_safe() ? 1 : 0));
+      const int64_t k = 48;
+      std::vector<double> pts((size_t)(2 * k));
+      for (int64_t d = 0; d < k; ++d) {
+        pts[(size_t)(2 * d)] = -1 + 0.04 * (double)d;
+        pts[(size_t)(2 * d + 1)] = -0.5 + 0.02 * (double)d;
+      }
+      std::vector<double> want((size_t)k), got((size_t)k);
+      for (int64_t d = 0; d < k; ++d)
+        stanli_grad_err(rs, &pts[(size_t)(2 * d)], &want[(size_t)d], nullptr,
+                        err, sizeof err);
+      const int rc = stanli_log_prob_batch(rs, pts.data(), k, 1, 4, got.data(),
+                                           nullptr, err, sizeof err);
+      expect_true(
+          "log_prob_batch with reduce_sum teams matches grad_err",
+          rc == STANLI_EVAL_OK && std::memcmp(got.data(), want.data(),
+                                              sizeof(double) * (size_t)k) == 0);
+      stanli_model_free(rs);
+    }
+  }
+}
+
 // A zero-size local takes the size of its first assignment. stanli gives it
 // one size when it compiles the model, so when a branch on a parameter makes
 // that assignment and does not run, a later read is an error that stops
@@ -6439,6 +6826,14 @@ generated quantities {
        [&](std::vector<double>& out) {
          out.assign((size_t)n + 1, 0.0);
          return stanli_grad(m, q.data(), &out[(size_t)n], out.data());
+       }},
+      {"stanli_log_prob_batch",
+       [&](std::vector<double>& out) {
+         std::vector<double> qq = q;
+         qq.insert(qq.end(), q.begin(), q.end());
+         out.assign(2, 0.0);
+         return stanli_log_prob_batch(m, qq.data(), 2, 1, 2, out.data(),
+                                      nullptr, err, sizeof err);
        }},
       {"stanli_hessian",
        [&](std::vector<double>& out) {
@@ -7052,6 +7447,7 @@ int main() {
   test_init_retries_only_rejections();
   test_out_of_range_accessors();
   test_grad_messages();
+  test_log_prob_batch();
   test_branch_sized_locals();
   test_shared_write_array_executor();
   test_sampled_write_array_rows_match_draws();

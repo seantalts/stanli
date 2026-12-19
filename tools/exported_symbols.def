@@ -56,6 +56,7 @@ EXPORTS
   stanli_unconstrain_inits_partial
   stanli_grad
   stanli_grad_err
+  stanli_log_prob_batch
   stanli_hessian
   stanli_hessian_with_poll
   stanli_model_whiten

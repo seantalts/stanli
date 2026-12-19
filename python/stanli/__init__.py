@@ -27,6 +27,8 @@ import weakref
 
 import numpy as np
 
+from . import _abi
+
 __all__ = ["Model", "Function", "Fit", "Summary", "OptimizeResult",
            "laplace_whiten", "LaplaceWhitenReport",
            "exact_lp", "thread_safe", "stan_to_mir", "build_id",
@@ -39,21 +41,21 @@ __version__ = "0.39.0"
 
 _BIN = pathlib.Path(__file__).parent / "_bin"
 
-# The C ABI this module's ctypes declarations are written against: must
-# equal STANLI_ABI_VERSION in runtime/include/stanli/capi.h.
-_ABI_VERSION = 8
+# The C ABI that _abi.py was generated from. The runtime must report the
+# same version.
+_ABI_VERSION = _abi.STANLI_ABI_VERSION
 
-# stanli_compiler_message_kind in capi.h.
-_COMPILER_WARNING = 0
+_COMPILER_WARNING = _abi.STANLI_COMPILER_WARNING
 # The column sets of stanli_n_variables.
-_CONSTRAINED_COLUMNS = 0
-_OUTPUT_COLUMNS = 2
-# stanli_eval_status in capi.h, as the start of an error message.
+_CONSTRAINED_COLUMNS = _abi.STANLI_CONSTRAINED_COLUMNS
+_OUTPUT_COLUMNS = _abi.STANLI_OUTPUT_COLUMNS
+# stanli_eval_status, as the start of an error message.
 _EVAL_FAILURE = {
-    1: "the log density rejected this point",
-    2: "log density evaluation failed at this point",
-    3: "log density evaluation failed inside stanli at this point (this is "
-       "a bug in stanli; please report it)",
+    _abi.STANLI_EVAL_REJECTED: "the log density rejected this point",
+    _abi.STANLI_EVAL_FAILED: "log density evaluation failed at this point",
+    _abi.STANLI_EVAL_INTERNAL_ERROR:
+        "log density evaluation failed inside stanli at this point (this is "
+        "a bug in stanli; please report it)",
 }
 
 
@@ -76,203 +78,43 @@ _LAPLACE_WHITENING_ADVICE = (
     "against one fit with the default sampler. See docs/laplace-whitening.md.")
 
 
-_MIRRORS = {}
+# The C structs and callback types, generated from the C headers into
+# _abi.py. A struct mirror that is wrong does not fail: the run reads the
+# wrong bytes and runs with the wrong settings. So _check_layouts compares
+# each one with the runtime's own layout table when the library loads, and
+# tests/test_python.py checks the defaults that the opts structs come back
+# with against the documented ones.
+_OptimizeOpts = _abi.stanli_optimize_opts
+_SampleOpts = _abi.stanli_sample_opts
+_SampleReport = _abi.stanli_sample_report
+_MetricOpts = _abi.stanli_metric_opts
+_FixedParamOpts = _abi.stanli_fixed_param_opts
+_LaplaceOpts = _abi.stanli_laplace_opts
+_PathfinderOpts = _abi.stanli_pathfinder_opts
+_VariationalOpts = _abi.stanli_variational_opts
+_ModelOpts = _abi.stanli_model_opts
+_FieldLayout = _abi.stanli_field_layout
+_SampleProgressCallback = _abi.stanli_sample_progress_cb
+_SamplePollCallback = _abi.stanli_sample_poll_cb
+_LogCallback = _abi.stanli_log_cb
 
+# Each struct that the runtime lists in its layout table, by C name: all but
+# the table's own row type.
+_MIRRORS = {name: cls for name, cls in _abi.STRUCTS.items()
+            if cls is not _FieldLayout}
 
-def _register_mirror(c_type_name):
-    """Register a ctypes.Structure mirror and verify its ABI layout."""
-    def decorator(cls):
-        _MIRRORS[c_type_name] = cls
-        lib = globals().get("_lib")
-        if lib is not None:
-            _check_layouts(lib, {c_type_name: cls})
-        return cls
-    return decorator
+# stanli_metric_opts.metric for each metric name.
+_METRICS = {"unit_e": _abi.STANLI_METRIC_UNIT,
+            "diag_e": _abi.STANLI_METRIC_DIAG,
+            "dense_e": _abi.STANLI_METRIC_DENSE}
 
-
-@_register_mirror("stanli_optimize_opts")
-class _OptimizeOpts(ctypes.Structure):
-    """Mirrors stanli_optimize_opts in runtime/include/stanli/capi.h."""
-    _fields_ = [
-        ("seed", ctypes.c_uint32),
-        ("chain_id", ctypes.c_int),
-        ("iter", ctypes.c_int),
-        ("jacobian", ctypes.c_int),
-        ("init_alpha", ctypes.c_double),
-        ("tol_obj", ctypes.c_double),
-        ("tol_rel_obj", ctypes.c_double),
-        ("tol_grad", ctypes.c_double),
-        ("tol_rel_grad", ctypes.c_double),
-        ("tol_param", ctypes.c_double),
-        ("history_size", ctypes.c_int),
-        ("init_radius", ctypes.c_double),
-        ("init", ctypes.POINTER(ctypes.c_double)),
-    ]
-
-
-@_register_mirror("stanli_sample_opts")
-class _SampleOpts(ctypes.Structure):
-    """Mirrors stanli_sample_opts in runtime/include/stanli/capi.h.
-
-    Field order and types must match the header exactly. A mismatch is a
-    silent misread rather than an error -- the run samples successfully
-    from the wrong configuration -- so tests/test_python.py checks the
-    defaults this struct comes back with against the documented ones.
-    """
-    _fields_ = [
-        ("seed", ctypes.c_uint32),
-        ("chains", ctypes.c_int),
-        ("chain_id", ctypes.c_int),
-        ("warmup", ctypes.c_int),
-        ("samples", ctypes.c_int),
-        ("thin", ctypes.c_int),
-        ("delta", ctypes.c_double),
-        ("max_depth", ctypes.c_int),
-        ("save_warmup", ctypes.c_int),
-        ("init_radius", ctypes.c_double),
-        ("inits", ctypes.POINTER(ctypes.c_double)),
-        ("num_threads", ctypes.c_int),
-        ("resume_in", ctypes.POINTER(ctypes.c_void_p)),
-        ("resume_in_len", ctypes.POINTER(ctypes.c_size_t)),
-        ("resume_out", ctypes.c_void_p),
-    ]
-
-
-@_register_mirror("stanli_sample_report")
-class _SampleReport(ctypes.Structure):
-    """Mirrors stanli_sample_report in runtime/include/stanli/capi.h."""
-    _fields_ = [
-        ("warmup_seconds", ctypes.c_double),
-        ("sampling_seconds", ctypes.c_double),
-        ("n_divergent", ctypes.c_int64),
-        ("n_max_treedepth", ctypes.c_int64),
-    ]
-
-
-_SampleProgressCallback = ctypes.CFUNCTYPE(
-    None, ctypes.c_int32, ctypes.c_int64, ctypes.c_int64, ctypes.c_int32,
-    ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p)
-_SamplePollCallback = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
-
-
-@_register_mirror("stanli_metric_opts")
-class _MetricOpts(ctypes.Structure):
-    """Mirrors stanli_metric_opts in runtime/include/stanli/capi.h."""
-    _fields_ = [
-        ("metric", ctypes.c_int),
-        ("inv_metric", ctypes.POINTER(ctypes.c_double)),
-        ("step_size", ctypes.c_double),
-        ("adapt_engaged", ctypes.c_int),
-        ("adapt_metric", ctypes.c_int),
-        ("adapted_step_size", ctypes.POINTER(ctypes.c_double)),
-        ("adapted_inv_metric", ctypes.POINTER(ctypes.c_double)),
-    ]
-
-
-_METRICS = ("unit_e", "diag_e", "dense_e")
-
-
-_LogCallback = ctypes.CFUNCTYPE(None, ctypes.c_int32, ctypes.c_char_p,
-                                ctypes.c_void_p)
-
-
-@_register_mirror("stanli_fixed_param_opts")
-class _FixedParamOpts(ctypes.Structure):
-    """Mirrors stanli_fixed_param_opts in runtime/include/stanli/capi.h."""
-    _fields_ = [
-        ("seed", ctypes.c_uint32),
-        ("chains", ctypes.c_int),
-        ("chain_id", ctypes.c_int),
-        ("samples", ctypes.c_int),
-        ("thin", ctypes.c_int),
-        ("init_radius", ctypes.c_double),
-        ("inits", ctypes.POINTER(ctypes.c_double)),
-        ("refresh", ctypes.c_int),
-    ]
-
-
-@_register_mirror("stanli_laplace_opts")
-class _LaplaceOpts(ctypes.Structure):
-    """Mirrors stanli_laplace_opts in runtime/include/stanli/capi.h."""
-    _fields_ = [
-        ("seed", ctypes.c_uint32),
-        ("draws", ctypes.c_int),
-        ("jacobian", ctypes.c_int),
-        ("calculate_lp", ctypes.c_int),
-        ("refresh", ctypes.c_int),
-    ]
-
-
-@_register_mirror("stanli_pathfinder_opts")
-class _PathfinderOpts(ctypes.Structure):
-    """Mirrors stanli_pathfinder_opts in runtime/include/stanli/capi.h."""
-    _fields_ = [
-        ("seed", ctypes.c_uint32),
-        ("chain_id", ctypes.c_int),
-        ("num_paths", ctypes.c_int),
-        ("num_draws", ctypes.c_int),
-        ("num_psis_draws", ctypes.c_int),
-        ("num_elbo_draws", ctypes.c_int),
-        ("max_lbfgs_iters", ctypes.c_int),
-        ("history_size", ctypes.c_int),
-        ("init_alpha", ctypes.c_double),
-        ("tol_obj", ctypes.c_double),
-        ("tol_rel_obj", ctypes.c_double),
-        ("tol_grad", ctypes.c_double),
-        ("tol_rel_grad", ctypes.c_double),
-        ("tol_param", ctypes.c_double),
-        ("init_radius", ctypes.c_double),
-        ("inits", ctypes.POINTER(ctypes.c_double)),
-        ("psis_resample", ctypes.c_int),
-        ("calculate_lp", ctypes.c_int),
-        ("refresh", ctypes.c_int),
-    ]
-
-
-_ADVI_MEANFIELD = 0
-_ADVI_FULLRANK = 1
-
-
-@_register_mirror("stanli_variational_opts")
-class _VariationalOpts(ctypes.Structure):
-    """Mirrors stanli_variational_opts in runtime/include/stanli/capi.h."""
-    _fields_ = [
-        ("seed", ctypes.c_uint32),
-        ("chain_id", ctypes.c_int),
-        ("algorithm", ctypes.c_int),
-        ("iter", ctypes.c_int),
-        ("grad_samples", ctypes.c_int),
-        ("elbo_samples", ctypes.c_int),
-        ("eta", ctypes.c_double),
-        ("adapt_engaged", ctypes.c_int),
-        ("adapt_iter", ctypes.c_int),
-        ("tol_rel_obj", ctypes.c_double),
-        ("eval_elbo", ctypes.c_int),
-        ("output_samples", ctypes.c_int),
-        ("init_radius", ctypes.c_double),
-        ("init", ctypes.POINTER(ctypes.c_double)),
-    ]
-
-
-@_register_mirror("stanli_model_opts")
-class _ModelOpts(ctypes.Structure):
-    """Mirrors stanli_model_opts in runtime/include/stanli/capi.h."""
-    _fields_ = [("seed", ctypes.c_uint32),
-                ("threads_per_chain", ctypes.c_int),
-                ("allow_interpreter", ctypes.c_int),
-                ("execution_report", ctypes.c_int),
-                ("parallel_write_array", ctypes.c_int),
-                ("parallel_blas", ctypes.c_int)]
-
+_ADVI_MEANFIELD = _abi.STANLI_ADVI_MEANFIELD
+_ADVI_FULLRANK = _abi.STANLI_ADVI_FULLRANK
 
 # stanli_parallel_wa: where write_array is lowered while a model is built.
-_PARALLEL_WRITE_ARRAY = {"auto": 0, "off": 1, "force": 2}
-
-
-class _FieldLayout(ctypes.Structure):
-    _fields_ = [("type", ctypes.c_char_p), ("field", ctypes.c_char_p),
-                ("offset", ctypes.c_size_t), ("size", ctypes.c_size_t),
-                ("type_size", ctypes.c_size_t)]
+_PARALLEL_WRITE_ARRAY = {"auto": _abi.STANLI_PARALLEL_WA_AUTO,
+                         "off": _abi.STANLI_PARALLEL_WA_OFF,
+                         "force": _abi.STANLI_PARALLEL_WA_FORCE}
 
 
 def _check_layouts(lib, mirrors=None):
@@ -282,8 +124,6 @@ def _check_layouts(lib, mirrors=None):
     the wrong bytes and runs with the wrong settings.
     """
     mirrors = _MIRRORS if mirrors is None else mirrors
-    lib.stanli_n_field_layouts.restype = ctypes.c_int64
-    lib.stanli_field_layouts.restype = ctypes.POINTER(_FieldLayout)
     table = lib.stanli_field_layouts()
     runtime = {}
     for i in range(lib.stanli_n_field_layouts()):
@@ -316,245 +156,12 @@ def runtime_path() -> pathlib.Path:
 
 
 def _load_lib():
-    lib = ctypes.CDLL(str(runtime_path()))
-    lib.stanli_abi_version.restype = ctypes.c_int
+    lib = _abi.bind(ctypes.CDLL(str(runtime_path())))
     if lib.stanli_abi_version() != _ABI_VERSION:
         raise ImportError(
             f"the stanli runtime speaks C ABI {lib.stanli_abi_version()}, "
             f"this package {_ABI_VERSION}; reinstall stanli")
     _check_layouts(lib)
-    lib.stanli_model_free.argtypes = [ctypes.c_void_p]
-    lib.stanli_n_unconstrained.restype = ctypes.c_int64
-    lib.stanli_n_unconstrained.argtypes = [ctypes.c_void_p]
-    lib.stanli_grad_err.restype = ctypes.c_int
-    lib.stanli_grad_err.argtypes = [ctypes.c_void_p,
-                                    ctypes.POINTER(ctypes.c_double),
-                                    ctypes.POINTER(ctypes.c_double),
-                                    ctypes.POINTER(ctypes.c_double),
-                                    ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_hessian_with_poll.restype = ctypes.c_int
-    lib.stanli_hessian_with_poll.argtypes = [
-        ctypes.c_void_p, ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), _SamplePollCallback, ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_model_whiten_lowrank.restype = ctypes.c_void_p
-    lib.stanli_model_whiten_lowrank.argtypes = [
-        ctypes.c_void_p, ctypes.POINTER(ctypes.c_double), ctypes.c_int64,
-        ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64),
-        ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_double),
-        ctypes.c_int64, ctypes.c_int64, ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_unconstrain_inits.restype = ctypes.c_int
-    lib.stanli_unconstrain_inits.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
-                                             ctypes.POINTER(ctypes.c_double),
-                                             ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_n_param_blocks.restype = ctypes.c_int64
-    lib.stanli_n_param_blocks.argtypes = [ctypes.c_void_p]
-    lib.stanli_param_block_name.restype = ctypes.c_char_p
-    lib.stanli_param_block_name.argtypes = [ctypes.c_void_p, ctypes.c_int64]
-    lib.stanli_param_block_size.restype = ctypes.c_int64
-    lib.stanli_param_block_size.argtypes = [ctypes.c_void_p, ctypes.c_int64]
-    lib.stanli_has_embedded_stanc.restype = ctypes.c_int
-    lib.stanli_exact_lp.restype = ctypes.c_int
-    lib.stanli_reduce_sum_count.restype = ctypes.c_int
-    lib.stanli_reduce_sum_count.argtypes = [ctypes.c_void_p]
-    lib.stanli_n_reduce_sum_fallbacks.restype = ctypes.c_int64
-    lib.stanli_n_reduce_sum_fallbacks.argtypes = [ctypes.c_void_p]
-    lib.stanli_reduce_sum_fallback.restype = ctypes.c_char_p
-    lib.stanli_reduce_sum_fallback.argtypes = [ctypes.c_void_p, ctypes.c_int64]
-    lib.stanli_model_opts_init.restype = None
-    lib.stanli_model_opts_init.argtypes = [ctypes.POINTER(_ModelOpts)]
-    lib.stanli_model_new_with_opts.restype = ctypes.c_void_p
-    lib.stanli_model_new_with_opts.argtypes = [
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(_ModelOpts),
-        ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_compile_stan.restype = ctypes.c_void_p
-    lib.stanli_compile_stan.argtypes = [
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_char_p),
-        ctypes.c_size_t]
-    lib.stanli_compile_stan_for_model.restype = ctypes.c_void_p
-    lib.stanli_compile_stan_for_model.argtypes = [
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_char_p),
-        ctypes.c_size_t]
-    lib.stanli_compilation_mir.restype = ctypes.c_char_p
-    lib.stanli_compilation_mir.argtypes = [ctypes.c_void_p]
-    lib.stanli_compilation_error.restype = ctypes.c_char_p
-    lib.stanli_compilation_error.argtypes = [ctypes.c_void_p]
-    lib.stanli_compilation_n_messages.restype = ctypes.c_int64
-    lib.stanli_compilation_n_messages.argtypes = [ctypes.c_void_p]
-    lib.stanli_compilation_message_kind.restype = ctypes.c_int
-    lib.stanli_compilation_message_kind.argtypes = [ctypes.c_void_p,
-                                                    ctypes.c_int64]
-    lib.stanli_compilation_message.restype = ctypes.c_char_p
-    lib.stanli_compilation_message.argtypes = [ctypes.c_void_p,
-                                               ctypes.c_int64]
-    lib.stanli_compilation_free.argtypes = [ctypes.c_void_p]
-    lib.stanli_n_variables.restype = ctypes.c_int64
-    lib.stanli_n_variables.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    lib.stanli_variable_name.restype = ctypes.c_char_p
-    lib.stanli_variable_name.argtypes = [ctypes.c_void_p, ctypes.c_int,
-                                         ctypes.c_int64]
-    lib.stanli_variable_n_dims.restype = ctypes.c_int64
-    lib.stanli_variable_n_dims.argtypes = [ctypes.c_void_p, ctypes.c_int,
-                                           ctypes.c_int64]
-    lib.stanli_variable_dim.restype = ctypes.c_int64
-    lib.stanli_variable_dim.argtypes = [ctypes.c_void_p, ctypes.c_int,
-                                        ctypes.c_int64, ctypes.c_int64]
-    lib.stanli_variable_n_annotations.restype = ctypes.c_int64
-    lib.stanli_variable_n_annotations.argtypes = [ctypes.c_void_p,
-                                                  ctypes.c_int, ctypes.c_int64]
-    lib.stanli_variable_annotation.restype = ctypes.c_char_p
-    lib.stanli_variable_annotation.argtypes = [ctypes.c_void_p, ctypes.c_int,
-                                               ctypes.c_int64, ctypes.c_int64]
-    lib.stanli_string_free.argtypes = [ctypes.c_void_p]
-    lib.stanli_capture_messages.argtypes = [ctypes.c_int]
-    lib.stanli_take_messages.restype = ctypes.c_void_p
-    lib.stanli_take_messages.argtypes = []
-    lib.stanli_message_queue_new.restype = ctypes.c_void_p
-    lib.stanli_message_queue_new.argtypes = []
-    lib.stanli_message_queue_free.restype = None
-    lib.stanli_message_queue_free.argtypes = [ctypes.c_void_p]
-    lib.stanli_message_queue_take.restype = ctypes.c_void_p
-    lib.stanli_message_queue_take.argtypes = [ctypes.c_void_p]
-    lib.stanli_set_thread_message_queue.restype = ctypes.c_void_p
-    lib.stanli_set_thread_message_queue.argtypes = [ctypes.c_void_p]
-    lib.stanli_build_id.restype = ctypes.c_char_p
-    lib.stanli_build_id.argtypes = []
-    lib.stanli_bridgestan_data.restype = ctypes.c_void_p
-    lib.stanli_bridgestan_data.argtypes = [
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
-        ctypes.c_char_p, ctypes.c_size_t]
-    model_bs_data = getattr(lib, "stanli_model_bridgestan_data", None)
-    if model_bs_data is not None:
-        model_bs_data.restype = ctypes.c_void_p
-        model_bs_data.argtypes = [
-            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
-            ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_warnings.restype = ctypes.c_char_p
-    lib.stanli_warnings.argtypes = [ctypes.c_void_p]
-    lib.stanli_transformed_data_rng.restype = ctypes.c_int
-    lib.stanli_transformed_data_rng.argtypes = [ctypes.c_void_p]
-    lib.stanli_wa_row.restype = ctypes.c_int
-    lib.stanli_wa_row.argtypes = [ctypes.c_void_p,
-                                  ctypes.POINTER(ctypes.c_double),
-                                  ctypes.POINTER(ctypes.c_double)]
-    # Multi-chain sampling, summaries, diagnostics.
-    lib.stanli_sample_opts_init.argtypes = [ctypes.POINTER(_SampleOpts)]
-    lib.stanli_sample_opts_check.restype = ctypes.c_int
-    lib.stanli_sample_opts_check.argtypes = [
-        ctypes.POINTER(_SampleOpts), ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_n_stored_draws.restype = ctypes.c_int64
-    lib.stanli_n_stored_draws.argtypes = [ctypes.POINTER(_SampleOpts)]
-    lib.stanli_thread_safe.restype = ctypes.c_int
-    lib.stanli_resume_size.restype = ctypes.c_size_t
-    lib.stanli_resume_size.argtypes = [ctypes.c_void_p]
-    lib.stanli_metric_opts_init.argtypes = [ctypes.POINTER(_MetricOpts)]
-    lib.stanli_sample_multi_metric.restype = ctypes.c_int
-    lib.stanli_sample_multi_metric.argtypes = [
-        ctypes.c_void_p, ctypes.POINTER(_SampleOpts),
-        ctypes.POINTER(_MetricOpts), ctypes.c_int,
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        _SampleProgressCallback, ctypes.c_void_p, _SamplePollCallback,
-        ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(_SampleReport), ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_pathfinder_inits_with_poll.restype = ctypes.c_int
-    lib.stanli_pathfinder_inits_with_poll.argtypes = [
-        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_double,
-        ctypes.POINTER(ctypes.c_double), ctypes.c_void_p, ctypes.c_void_p,
-        _SamplePollCallback, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
-        ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_summary_stats.restype = ctypes.c_int
-    lib.stanli_summary_stats.argtypes = [ctypes.POINTER(ctypes.c_double),
-                                         ctypes.c_int64, ctypes.c_int64,
-                                         ctypes.c_int64,
-                                         ctypes.POINTER(ctypes.c_double)]
-    lib.stanli_optimize_opts_init.argtypes = [ctypes.POINTER(_OptimizeOpts)]
-    lib.stanli_optimize_opts_check.restype = ctypes.c_int
-    lib.stanli_optimize_opts_check.argtypes = [ctypes.POINTER(_OptimizeOpts),
-                                               ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_optimize_with_poll.restype = ctypes.c_int
-    lib.stanli_optimize_with_poll.argtypes = [
-        ctypes.c_void_p, ctypes.POINTER(_OptimizeOpts),
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), _SamplePollCallback, ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_diagnose_text.restype = ctypes.c_int64
-    lib.stanli_diagnose_text.argtypes = [ctypes.POINTER(ctypes.c_double),
-                                         ctypes.c_int64, ctypes.c_int64,
-                                         ctypes.c_int64,
-                                         ctypes.POINTER(ctypes.c_char_p),
-                                         ctypes.POINTER(ctypes.c_double),
-                                         ctypes.c_int, ctypes.c_char_p,
-                                         ctypes.c_size_t]
-    lib.stanli_sampling_warnings.restype = ctypes.c_int64
-    lib.stanli_sampling_warnings.argtypes = [
-        ctypes.POINTER(_SampleOpts), ctypes.POINTER(_SampleReport),
-        ctypes.POINTER(ctypes.c_double), ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_sampler_column_name.restype = ctypes.c_char_p
-    lib.stanli_sampler_column_name.argtypes = [ctypes.c_int]
-    lib.stanli_summary_stat_name.restype = ctypes.c_char_p
-    lib.stanli_summary_stat_name.argtypes = [ctypes.c_int]
-    # fixed_param, Laplace, Pathfinder, and ADVI services.
-    lib.stanli_fixed_param_opts_init.restype = None
-    lib.stanli_fixed_param_opts_init.argtypes = [
-        ctypes.POINTER(_FixedParamOpts)]
-    lib.stanli_fixed_param_opts_check.restype = ctypes.c_int
-    lib.stanli_fixed_param_opts_check.argtypes = [
-        ctypes.POINTER(_FixedParamOpts), ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_fixed_param_n_draws.restype = ctypes.c_int64
-    lib.stanli_fixed_param_n_draws.argtypes = [ctypes.POINTER(_FixedParamOpts)]
-    lib.stanli_fixed_param.restype = ctypes.c_int
-    lib.stanli_fixed_param.argtypes = [
-        ctypes.c_void_p, ctypes.POINTER(_FixedParamOpts),
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        _LogCallback, ctypes.c_void_p, _SamplePollCallback, ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_laplace_opts_init.restype = None
-    lib.stanli_laplace_opts_init.argtypes = [ctypes.POINTER(_LaplaceOpts)]
-    lib.stanli_laplace_opts_check.restype = ctypes.c_int
-    lib.stanli_laplace_opts_check.argtypes = [
-        ctypes.POINTER(_LaplaceOpts), ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_laplace_sample.restype = ctypes.c_int
-    lib.stanli_laplace_sample.argtypes = [
-        ctypes.c_void_p, ctypes.POINTER(_LaplaceOpts),
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        _LogCallback, ctypes.c_void_p, _SamplePollCallback, ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_pathfinder_opts_init.restype = None
-    lib.stanli_pathfinder_opts_init.argtypes = [
-        ctypes.POINTER(_PathfinderOpts)]
-    lib.stanli_pathfinder_opts_check.restype = ctypes.c_int
-    lib.stanli_pathfinder_opts_check.argtypes = [
-        ctypes.POINTER(_PathfinderOpts), ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_pathfinder_max_draws.restype = ctypes.c_int64
-    lib.stanli_pathfinder_max_draws.argtypes = [
-        ctypes.POINTER(_PathfinderOpts)]
-    lib.stanli_pathfinder.restype = ctypes.c_int
-    lib.stanli_pathfinder.argtypes = [
-        ctypes.c_void_p, ctypes.POINTER(_PathfinderOpts),
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_int64), _LogCallback, ctypes.c_void_p,
-        _SamplePollCallback, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
-        ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_variational_opts_init.restype = None
-    lib.stanli_variational_opts_init.argtypes = [
-        ctypes.POINTER(_VariationalOpts)]
-    lib.stanli_variational_opts_check.restype = ctypes.c_int
-    lib.stanli_variational_opts_check.argtypes = [
-        ctypes.POINTER(_VariationalOpts), ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_variational.restype = ctypes.c_int
-    lib.stanli_variational.argtypes = [
-        ctypes.c_void_p, ctypes.POINTER(_VariationalOpts),
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        _LogCallback, ctypes.c_void_p, _SamplePollCallback, ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_size_t]
     return lib
 
 
@@ -3239,7 +2846,7 @@ class Model:
                     m, opts.seed, opts.chain_id, opts.chains,
                     pf["num_iterations"], pf["num_elbo_draws"],
                     pf["history_size"], pf["init_radius"], _dptr(init_arr),
-                    None, None, run.poll, None,
+                    _abi.stanli_path_cb(), None, run.poll, None,
                     ctypes.byref(run.interrupted), err, len(err)),
                 show_messages=show_messages)
             if rc != 0:
@@ -3254,7 +2861,7 @@ class Model:
 
         metric_opts = _MetricOpts()
         _lib.stanli_metric_opts_init(ctypes.byref(metric_opts))
-        metric_opts.metric = _METRICS.index(metric)
+        metric_opts.metric = _METRICS[metric]
         metric_opts.step_size = step_size_value
         metric_opts.adapt_engaged = 1 if adapt_engaged else 0
         metric_opts.adapt_metric = 1 if adapt_metric else 0

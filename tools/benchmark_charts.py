@@ -164,7 +164,9 @@ def format_duration(seconds, signed=False, tick=False):
     hours = a / 3600
     if tick and abs(hours - round(hours)) < 1e-6:
         return f"{sign}{int(round(hours))}h"
-    return f"{sign}{hours:.1f}h" if hours < 20 else f"{sign}{hours:.0f}h"
+    # One decimal up to 100h, so a total renders with the same precision
+    # as the parts that it sums (5.5h + 19.3h = 24.8h, not 25h).
+    return f"{sign}{hours:.1f}h" if hours < 100 else f"{sign}{hours:.0f}h"
 
 
 def _symlog(value):

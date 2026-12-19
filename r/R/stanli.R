@@ -583,6 +583,63 @@ log_prob_grad <- function(model, q) {
   .Call("stanli_r_grad", model$ptr, as.double(q))
 }
 
+#' Log density at many points
+#'
+#' The log density of [log_prob_grad()] at every row of `q`, evaluated by the
+#' runtime on `cores` native threads of this R process. Nothing is forked, so
+#' this is safe for models that run threads of their own (`threads_per_chain`,
+#' `reduce_sum` or `parallel_blas`), and it works the same way on Windows.
+#' Each value has the same bits as one evaluation at that point, whatever
+#' `cores` is. (With `parallel_blas = TRUE` the results can differ by rounding,
+#' as [stanli_model()] describes.)
+#'
+#' @param model A `stanli_model`.
+#' @param q A matrix of points on the unconstrained scale, one per row, with
+#'   one column per unconstrained parameter. A vector is one point.
+#' @param jacobian `TRUE` (default) for the density of [log_prob_grad()], with
+#'   the Jacobian of the parameter transforms. `FALSE` leaves it out, as
+#'   CmdStan's `jacobian = false` does; a model with Jacobian terms compiles
+#'   its density without them the first time it is asked.
+#' @param cores The number of threads, at least 1. The runtime uses no more
+#'   threads than there are points, and one in a build without threads (see
+#'   [stanli_thread_safe()]).
+#' @return A numeric vector with one log density per row of `q`. A point
+#'   where the model rejects the parameters or cannot be evaluated has `-Inf`,
+#'   and a warning gives the number of such points and the first message.
+#' @export
+log_prob_batch <- function(model, q, jacobian = TRUE, cores = 1L) {
+  if (!model_is_live(model))
+    stop("model must be a live stanli_model", call. = FALSE)
+  check_flag(jacobian, "jacobian")
+  check_integer(cores, "cores", min = 1L)
+  res <- log_prob_batch_raw(model, q, jacobian, cores)
+  failed <- which(res$status != 0L)
+  if (length(failed))
+    warning(length(failed), " of ", length(res$lp), " points could not be ",
+            "evaluated and have log density -Inf. The first, point ",
+            failed[[1L]], ": ", res$message, call. = FALSE)
+  res$lp
+}
+
+# stanli_log_prob_batch on the rows of q. A list of lp, status and message.
+log_prob_batch_raw <- function(model, q, jacobian = TRUE, cores = 1L) {
+  n <- model$n_unconstrained
+  if (!is.matrix(q)) {
+    if (!is.numeric(q) || length(q) != n)
+      stop("q must be a matrix with ", n, " columns or a vector of ", n,
+           " values", call. = FALSE)
+    q <- matrix(q, nrow = 1L)
+  }
+  if (!is.numeric(q) || ncol(q) != n)
+    stop("q must be a matrix with ", n, " columns", call. = FALSE)
+  # The runtime reads one point after another, which is R's column order of
+  # the transpose.
+  points <- t(unname(q))
+  storage.mode(points) <- "double"
+  .Call("stanli_r_log_prob_batch", model$ptr, points, jacobian,
+        as.integer(cores))
+}
+
 #' Log density, gradient and Hessian
 #'
 #' The density and gradient of [log_prob_grad()] plus the Hessian at `q`. The

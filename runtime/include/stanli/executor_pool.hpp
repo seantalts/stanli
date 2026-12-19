@@ -35,6 +35,7 @@ namespace stanli {
 class ExecutorPool {
   struct Entry;
   struct Slot;
+  struct Stack;
   struct Tls;
 
  public:
@@ -74,8 +75,9 @@ class ExecutorPool {
   // every thread that builds a nested tape and does not create by itself:
   // a thread without one gets a pool-owned stack for as long as it holds
   // any lease, and must release every lease on the thread that acquired it.
-  // That stack belongs to the entry that installed it, so a pool must not be
-  // destroyed while a lease of another pool still shares its stack.
+  // Leases of several pools on one thread share that stack. It is counted,
+  // so a pool may be destroyed once its own leases have ended, even while a
+  // lease of another pool still uses the stack that it lent.
   Lease acquire();
 
   uint64_t generation() const { return gen_; }

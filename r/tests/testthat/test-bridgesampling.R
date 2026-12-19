@@ -152,3 +152,125 @@ test_that("bridge sampling on a laplace_whiten() model includes the Jacobian", {
   expect_equal(plain$logml, exact, tolerance = 0.05, scale = 1)
   expect_equal(whitened$logml, exact, tolerance = 0.05, scale = 1)
 })
+
+test_that("log_prob_batch() matches one evaluation per point, bit for bit", {
+  skip_without_runtime()
+  model <- stanli_model(code = "
+    parameters { real<lower=0> s; real x; }
+    model {
+      if (x > 1) reject(\"x is too big\");
+      target += exponential_lpdf(s | 1);
+      target += normal_lpdf(x | 0, 1);
+    }")
+  q <- cbind(seq(-1.5, 1.5, length.out = 40), seq(-0.9, 0.9, length.out = 40))
+  one <- vapply(seq_len(nrow(q)), function(i)
+    .Call("stanli_r_log_prob", model$ptr, q[i, ]), numeric(1))
+  for (cores in c(1L, 2L, 4L, 64L))
+    expect_identical(log_prob_batch(model, q, cores = cores), one)
+  expect_identical(log_prob_batch(model, q[3, ]), one[[3]])
+  expect_identical(log_prob_batch(model, q[0, , drop = FALSE]), numeric(0))
+  # Without the Jacobian the density drops log|ds/du| = u.
+  expect_equal(log_prob_batch(model, q, jacobian = FALSE, cores = 4L) + q[, 1],
+               one, tolerance = 1e-12)
+  bad <- q
+  bad[c(5, 9), 2] <- 2
+  expect_warning(lp <- log_prob_batch(model, bad, cores = 4L),
+                 "2 of 40 points.*point 5: x is too big")
+  expect_identical(lp[-c(5, 9)], one[-c(5, 9)])
+  expect_identical(lp[c(5, 9)], c(-Inf, -Inf))
+  expect_error(log_prob_batch(model, q[, 1]), "matrix with 2 columns")
+  expect_error(log_prob_batch(model, q, cores = 0), "cores")
+  expect_error(log_prob_batch(model, q, jacobian = NA), "jacobian")
+})
+
+test_that("bridge_sampler() never forks over a model that runs threads", {
+  plain <- list(threads_per_chain = 1L, reduce_sum_count = 0L,
+                parallel_blas = FALSE)
+  expect_identical(stanli:::bridge_cores(plain, 1, os = "unix"),
+                   list(fork = 1L, native = 1L))
+  expect_identical(stanli:::bridge_cores(plain, 4, os = "unix"),
+                   list(fork = 4L, native = 1L))
+  expect_no_warning(native <- stanli:::bridge_cores(plain, 4, os = "windows"))
+  expect_identical(native, list(fork = 1L, native = 4L))
+  threaded <- list(
+    threads = modifyList(plain, list(threads_per_chain = 2L)),
+    reduce_sum = modifyList(plain, list(reduce_sum_count = 1L)),
+    blas = modifyList(plain, list(parallel_blas = TRUE)))
+  for (name in names(threaded)) {
+    expect_warning(plan <- stanli:::bridge_cores(threaded[[name]], 3,
+                                                 os = "unix"),
+                   "does not fork", label = name)
+    expect_identical(plan, list(fork = 1L, native = 3L), label = name)
+  }
+  expect_error(stanli:::bridge_cores(plain, 0), "cores")
+})
+
+test_that("bridge_sampler() on a model that runs threads uses native threads", {
+  skip_without_runtime()
+  skip_without_threads()
+  skip_if_not_installed("bridgesampling")
+  # Long enough that the reduce_sum runs on the model's team.
+  y <- seq(-1, 2, length.out = 100000)
+  model <- stanli_model(code = "
+    functions {
+      real part(array[] real y, int start, int end, real mu) {
+        return normal_lpdf(y | mu, 1);
+      }
+    }
+    data { int N; array[N] real y; }
+    parameters { real mu; }
+    model {
+      target += normal_lpdf(mu | 0, 1);
+      target += reduce_sum(part, y, 1000, mu);
+    }", data = list(N = length(y), y = y), threads_per_chain = 2)
+  expect_equal(model$reduce_sum_count, 1L)
+  fit <- sample_model(model, seed = 1, chains = 2, warmup = 200,
+                      samples = 200, refresh = 0)
+  # bridgesampling must be asked for one core, and the points evaluated
+  # ahead must be the ones that it asks for, in its order.
+  seen_cores <- NULL
+  hits <- NA
+  ahead <- NA
+  real <- bridgesampling::bridge_sampler
+  local_mocked_bindings(
+    bridge_sampler = function(samples, ...) {
+      if (inherits(samples, "mcmc.list")) {
+        args <- list(...)
+        seen_cores <<- args$cores
+        state <- environment(args$log_posterior)
+        on.exit({
+          hits <<- state$next_point - 1L
+          ahead <<- length(state$ahead$lp)
+        })
+      }
+      real(samples, ...)
+    },
+    .package = "bridgesampling")
+  set.seed(1)
+  serial <- bridgesampling::bridge_sampler(fit, silent = TRUE)
+  expect_identical(seen_cores, 1L)
+  expect_identical(c(hits, ahead), c(0L, 0L))
+  set.seed(1)
+  if (.Platform$OS.type == "unix") {
+    expect_warning(threaded <- bridgesampling::bridge_sampler(
+      fit, cores = 4, silent = TRUE), "does not fork")
+  } else {
+    threaded <- bridgesampling::bridge_sampler(fit, cores = 4, silent = TRUE)
+  }
+  expect_identical(seen_cores, 1L)
+  expect_gt(ahead, 0L)
+  expect_identical(hits, ahead)
+  expect_identical(threaded$logml, serial$logml)
+  # y ~ normal(0, I + 1 1'), by Sherman-Morrison.
+  N <- length(y)
+  exact <- -0.5 * (N * log(2 * pi) + log1p(N) + sum(y^2) - sum(y)^2 / (1 + N))
+  expect_equal(threaded$logml, exact, tolerance = 0.05, scale = 1)
+})
+
+test_that("bridge_sampler()'s precomputed draws are the ones it is asked for", {
+  ahead <- list(points = matrix(c(1, 2, 3, 4), 2), lp = c(-1, -2))
+  log_posterior <- stanli:::bridge_log_posterior(0.5, ahead)
+  model <- list(ptr = NULL)
+  expect_identical(log_posterior(c(x1 = 1, x2 = 2), model), -0.5)
+  expect_identical(log_posterior(c(x1 = 3, x2 = 4), model), -1.5)
+})

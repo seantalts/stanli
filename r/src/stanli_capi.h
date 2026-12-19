@@ -8,18 +8,18 @@
  * construction and compilation included (the embedded compiler runs one
  * compilation at a time by itself). One handle is NOT safe for concurrent
  * use. A call that evaluates the model (stanli_grad, stanli_grad_err,
- * stanli_hessian*, stanli_constrain, stanli_wa_row, stanli_wa_seed*,
- * stanli_unconstrain_inits, the samplers, optimize, stanli_laplace_whiten
- * and the other algorithms) uses the handle's own executors and its
- * stanli_wa_seed stream, so at most one such call may run on a handle at a
- * time, and none while stanli_model_free runs. Calls that only read what
- * construction fixed (counts, names, variables, layouts, warnings, messages,
- * stanli_resume_size) may run at any time while the handle lives. A call's
- * callbacks (progress, poll, log) run on the calling thread during the call
- * and must not evaluate the same handle. A sampling call runs its chains on
- * threads of its own; that is internal to the call. To evaluate one model
- * on several threads at once, build one handle per thread, or use the
- * BridgeStan facade, whose handles lend each call an executor of its own.
+ * stanli_log_prob_batch, stanli_hessian*, stanli_constrain, stanli_wa_row,
+ * stanli_wa_seed*, stanli_unconstrain_inits, the samplers, optimize,
+ * stanli_laplace_whiten and the other algorithms) uses the handle's own
+ * executors and its stanli_wa_seed stream, so at most one such call may run on
+ * a handle at a time, and none while stanli_model_free runs. Calls that only
+ * read what construction fixed (counts, names, variables, layouts, warnings,
+ * messages, stanli_resume_size) may run at any time while the handle lives. A
+ * call's callbacks (progress, poll, log) run on the calling thread during the
+ * call and must not evaluate the same handle. A sampling call runs its chains
+ * on threads of its own; that is internal to the call. To evaluate one model on
+ * several threads at once, build one handle per thread, or use the BridgeStan
+ * facade, whose handles lend each call an executor of its own.
  *
  * Indexed accessors (name i of n, message i of n, ...) answer an index
  * outside [0, n) with null for a string, 0 for a count or dimension, -1 for
@@ -424,6 +424,51 @@ typedef enum {
  * and sets *lp to -inf. err is not touched on success. */
 int stanli_grad_err(stanli_model* m, const double* q, double* lp, double* grad,
                     char* err, size_t err_len);
+
+/* The log density at many unconstrained points in one call, optionally on
+ * several threads. Each value is the one that stanli_grad_err returns
+ * without a gradient at the same point, bit for bit, whatever n_threads is.
+ * (With parallel_blas on, results can still differ by rounding, as that
+ * option describes.)
+ *
+ * q holds n_draws points of n = stanli_n_unconstrained(m) values each, one
+ * after another: point d is q[d * n] to q[d * n + n - 1]. In C that is a
+ * row-major n_draws x n matrix, and in R or Fortran an n x n_draws matrix
+ * with one point per column. lp receives n_draws values.
+ *
+ * jacobian nonzero gives stanli_grad's density, with the Jacobian of the
+ * parameter transforms. jacobian 0 leaves the Jacobian out, as CmdStan's
+ * jacobian = false does; a model with Jacobian terms then compiles its log
+ * density without them on the first call that asks, as stanli_optimize
+ * does, and keeps that program for later calls.
+ *
+ * n_threads 1 or less evaluates every point on the calling thread. A larger
+ * value uses that many threads, the calling thread among them, but never
+ * more threads than points, and only one in a build without threads
+ * (stanli_thread_safe() == 0). Each thread beyond the first evaluates on a
+ * copy of the model's executor that the call makes and frees. When the
+ * model runs loops on a team of threads_per_chain threads, each copy gets a
+ * team of its own, as each sampling chain does. The call never forks.
+ *
+ * status may be null. Otherwise it receives n_draws stanli_eval_status
+ * values, one per point. A point that fails has lp -inf. A failed point
+ * does not stop the others.
+ *
+ * Returns STANLI_EVAL_OK when every point evaluated. Otherwise returns the
+ * status of the lowest-numbered point that failed and writes that point's
+ * message into err, so the answer does not depend on which thread got there
+ * first. err is not touched on success. Arguments that cannot be used (a
+ * null m, a negative n_draws, a null lp with n_draws > 0, a null q with
+ * n_draws > 0 and n > 0, or an n_draws so large that n_draws * n doubles,
+ * n_draws doubles or n_draws ints would not fit in size_t or ptrdiff_t)
+ * return STANLI_EVAL_FAILED with a message and write nothing else. When the
+ * call cannot evaluate at all (the model cannot compile its density without the
+ * Jacobian, say), it returns that error's status with its message, and every
+ * point fails with that status. n_draws 0 returns STANLI_EVAL_OK and writes
+ * nothing. */
+int stanli_log_prob_batch(stanli_model* m, const double* q, int64_t n_draws,
+                          int jacobian, int n_threads, double* lp, int* status,
+                          char* err, size_t err_len);
 
 /* The log density of stanli_grad, its gradient, and the n_unconstrained by
  * n_unconstrained Hessian at unconstrained q[n]. The Hessian is symmetric, so
