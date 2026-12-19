@@ -222,8 +222,18 @@ bool matrix_exp_2x2_bwd(const double* m, const double* g_in, double* adj) {
       else
         lam1 = det / lam2;
     }
-    const double e1 = std::exp(lam1), e2 = std::exp(lam2);
-    const double dd = e1 * (-std::expm1(-2 * delta)) / (2 * delta);
+    double e1 = std::exp(lam1), e2 = std::exp(lam2);
+    double dd = e1 * (-std::expm1(-2 * delta)) / (2 * delta);
+    // Keep exp(lam1) near unity so multiplying by normalized G and P1/P2
+    // cannot overflow when lam1 ~ 708 and G was scaled up from a tiny seed.
+    if (std::isfinite(e1) && e1 > 0) {
+      int eshift = 0;
+      (void)std::frexp(e1, &eshift);
+      e1 = std::ldexp(e1, -eshift);
+      e2 = std::ldexp(e2, -eshift);
+      dd = std::ldexp(dd, -eshift);
+      shift += eshift;
+    }
     const double inv = 1 / (2 * delta);
     Eigen::Matrix2d p1;
     if (half_diff >= 0) {
@@ -243,7 +253,13 @@ bool matrix_exp_2x2_bwd(const double* m, const double* g_in, double* adj) {
   } else {
     double f0, f1, f1p;
     exp_2x2_coefs(z, &f0, &f1, &f1p);
-    const double e = std::exp(0.5 * (a + d));
+    double e = std::exp(0.5 * (a + d));
+    if (std::isfinite(e) && e > 0) {
+      int eshift = 0;
+      (void)std::frexp(e, &eshift);
+      e = std::ldexp(e, -eshift);
+      shift += eshift;
+    }
     // L = <G, exp(A)> = e^mu (f0 s + f1 t), s = tr G,
     // t = <G, N> = half_diff (g00 - g11) + b g01 + c g10.
     const double gd = g00 - g11;

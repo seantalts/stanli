@@ -1043,6 +1043,15 @@ static void test_matrix_pullback_edges() {
                   {2.3538526683736423636e+17, 7.6500211727827859742e+15,
                    -4.1192421690682132462e+15, 8827.3475078152727238},
                   ME_TOL);
+  // Tiny seed against a 2x2 matrix whose exp(lam1) is near DBL_MAX: scaling
+  // only G up without also scaling exp(lam1) overflowed spectral products to
+  // +inf - inf = NaN.
+  expect_pullback(
+      "matrix_exp [[708, 6], [0, 706]] G=1e-200*E12",
+      square_pullback(OP_MATRIX_EXP, 2, {708, 6, 0, 706}, {0, 1e-200, 0, 0}),
+      {5.148830337659183e+107, 1.3071063650563273e+107, 7.36506745494121e+107,
+       2.69380785267878e+107},
+      1e-13);
   expect_pullback("matrix_exp [[40, 1e-10], [1e-10, 0]] G=E22",
                   square_pullback(OP_MATRIX_EXP, 2, {40, 1e-10, 1e-10, 0}, e22),
                   {1.3976000218448062718e-6, 14711.579177313747061,
