@@ -775,6 +775,11 @@ static void solve_family(bool left, SolveKindTag kind, uint16_t opcode,
         for (int activity : {0, 1, 2, 3})
           for (unsigned s = 1; s <= 2; ++s)
             solve_case(left, kind, opcode, n, k, vec, activity, s, max_ulp);
+  // Each side of the cutoff for bounded storage (kSmallSolve = 8), so that
+  // one extent is small and the other is not, and empty operands.
+  for (auto [n, k] : {std::pair{8, 9}, {9, 8}, {0, 0}, {0, 3}, {3, 0}})
+    for (int activity : {0, 1, 2, 3})
+      solve_case(left, kind, opcode, n, k, false, activity, 3, max_ulp);
 }
 
 double g_max_qf_ulp = 0;

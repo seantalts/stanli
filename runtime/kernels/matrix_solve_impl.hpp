@@ -191,8 +191,13 @@ void qr_solve_fwd(KernelCtx& ctx, const CMapM& a, const CMapM& b) {
   // A vector dividend solves as a vector, as in Stan Math's var overload:
   // Eigen's triangular solve of a vector skips a zero entry, so A = [0],
   // b = [0] gives 0, where a one-column matrix gives NaN.
+  // On bounded storage the dividend is copied to Sq first. Eigen's solve
+  // copies its right-hand side to the side's plain type and sizes the
+  // Householder workspace from it, and the plain type of a map is dynamic.
   if (ctx.variant & 2u)
     Eigen::Map<VecD>(ctx.out.data, n) = factor.solve(Vec(b));
+  else if constexpr (Sq::MaxRowsAtCompileTime != kDyn)
+    MapM(ctx.out.data, n, b.cols()) = factor.solve(Sq(b));
   else
     MapM(ctx.out.data, n, b.cols()) = factor.solve(b);
 }

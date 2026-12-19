@@ -256,6 +256,17 @@ int main() {
           a.diagonal().array() += n + 1.0;
           both_sides(kind, a, b, repetition);
         }
+  // One extent on each side of the cutoff for bounded storage
+  // (kSmallSolve = 8).
+  for (auto kind : {Kind::Plain, Kind::Spd, Kind::Tri})
+    for (auto [n, k] : {std::pair{8, 9}, {9, 8}}) {
+      Mat a(n, n), b(n, k);
+      for (int i = 0; i < a.size(); ++i) a.data()[i] = draw(rng);
+      for (int i = 0; i < b.size(); ++i) b.data()[i] = draw(rng);
+      if (kind == Kind::Spd) a = (a * a.transpose()).eval();
+      a.diagonal().array() += n + 1.0;
+      both_sides(kind, a, b, 2);
+    }
 
   for (auto kind : {Kind::Plain, Kind::Spd, Kind::Tri})
     for (int n : {1, 5, 8, 9, 10})
