@@ -746,7 +746,6 @@ Value Emitter::adj_addr(int64_t byte_off) { return b().add(A_, ci(byte_off)); }
 
 Emitter::ElemAddr Emitter::elem_addr(Value root, int64_t elem, Value idx) {
   if (elem == 0) return {root, idx};
-  if (target_.isa == mj::Isa::X64) return {root, b().add(idx, ci(elem))};
   return {b().add(root, ci(elem * 8)), idx};
 }
 

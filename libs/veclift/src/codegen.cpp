@@ -487,6 +487,13 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
         em->move(Loc::sp(al.save_slot[v]), al.loc[v],
                  reg_class(fn.insts[v].type), bytes_of(v));
     };
+    // An operand that is built where it is used (Loc::Imm) from an Add
+    // reads that Add's base, and so on down the chain.
+    auto reads_value = [&](uint32_t u, uint32_t v) {
+      while (u != v && al.loc[u].kind == Loc::Imm && fn.insts[u].op == Op::Add)
+        u = fn.insts[u].a;
+      return u == v;
+    };
     // Whether value v, saved around the call at index i of block b, must
     // be reloaded after it. Not when its slot holds it for good
     // (save_at_def) and the next instruction of the block that reads v or
@@ -500,7 +507,8 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
       for (size_t j = i + 1; j < is.size(); ++j) {
         const Inst& n = fn.insts[is[j]];
         bool reads = false;
-        for_each_operand(fn, n, [&](uint32_t u) { reads |= u == v; });
+        for_each_operand(fn, n,
+                         [&](uint32_t u) { reads |= reads_value(u, v); });
         if (reads) return true;
         if (n.op == Op::Call) return false;
       }
